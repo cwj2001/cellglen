@@ -1,0 +1,21 @@
+validation/lifetime-control/test_owner.py
+  s_a7503316bd75f2::t_01515dbf5a2191 680-685,697,703-704,908-910
+validation/http-publication/README.md
+  s_a7503316bd75f2::t_75599864887f69 115-122,172-176
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d4cb6357d1becd86939176977f5b3138ab75376c",
+  "prompts": {},
+  "sessions": {
+    "s_a7503316bd75f2": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18656-de22-7783-a979-f72ae6ca37f3",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
