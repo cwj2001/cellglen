@@ -1,0 +1,26 @@
+PROJECT_POSITIONING.md
+  s_c9cee1a641155f::t_1fa6d387af71aa 141-144
+  s_c9cee1a641155f::t_566cbac259e6e4 1,35,44,90,100-136,204,235
+  s_c9cee1a641155f::t_e99ca9ab727d39 7,86
+  s_c9cee1a641155f::t_3f8b3539cab769 2-6,9-10,12,14,16-34,36-38,40-43,45,47,49-84,87-89,91-99,161-203,205-234,236,238-241
+  s_c9cee1a641155f::t_27e5c881327536 11,13,15,39,46,48,137-140,145-160,237,242
+  s_c9cee1a641155f::t_254065f518f268 8,85
+SANDBOX_PLAN.md
+  s_c9cee1a641155f::t_fa9dcb0dc6d419 3-4
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8f8260e53ba6ebefb0cbc3abbe45385fd44c689f",
+  "prompts": {},
+  "sessions": {
+    "s_c9cee1a641155f": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14af3-4153-7665-a6a0-ccef063a56c1",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    }
+  }
+}
