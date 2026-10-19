@@ -1,0 +1,62 @@
+go.mod
+  s_12d235ade13ee4::t_5d293224cc00ee 48
+patches/envd-storage-bootstrap.patch
+  s_0a9554fa6c93f7::t_503f5188070a82 288
+  s_2c7ea91740c06a::t_522ca9eeda48fd 1-287,289-295
+SANDBOX_PLAN.md
+  s_0a9554fa6c93f7::t_d03e552256a1ae 1695-1763
+scripts/prepare-sdk-s3-template.py
+  s_2c7ea91740c06a::t_11c04fef05ddff 21-26,29,296-361,368,404-408,411-413
+internal/worker/bootstrap_test.go
+  s_2c7ea91740c06a::t_622a807096f9b5 9-10,148-184,186-194
+  s_2c7ea91740c06a::t_d28e0b88e71353 185
+  s_2c7ea91740c06a::t_9de526d1636b71 6,20-23,36-37,40,42-43,48-49,54,58,63-65,71-76,78-82,85,89,94-97,100,102
+  s_2c7ea91740c06a::t_fcad086cc9ac6c 24-27,29-35,45-46,51,106-109,111,115,119,128,133,139,142
+  s_2c7ea91740c06a::t_fc3ee6e02c0161 147
+internal/worker/bootstrap.go
+  s_2c7ea91740c06a::t_5fd030a11e780f 10,17-18,41-43,48-53,55-63,66-76,82,84,86,88-95,97-101
+scripts/build-envd-rotation.sh
+  s_339ba1cb5e00cf::t_50b3dcf84bfcef 10,18,30-31,33,42,49,57,59
+internal/worker/lifecycle.go
+  s_2c7ea91740c06a::t_d02bb848820eaa 193-194
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "152c98c104cd3f1935998d478ab80a3d6ca78fbf",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    },
+    "s_12d235ade13ee4": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13f24-ecb1-7151-894c-6f2cb19f35ee",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    },
+    "s_2c7ea91740c06a": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a144bf-7148-730d-bc68-b3c55ae1d55d",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    },
+    "s_339ba1cb5e00cf": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14384-4e92-7053-9cbf-929f21d1ce94",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    }
+  }
+}
