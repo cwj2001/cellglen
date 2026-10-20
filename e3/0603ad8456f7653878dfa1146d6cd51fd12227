@@ -1,0 +1,62 @@
+internal/worker/checkpoint_header_test.go
+  s_3eab746bfad563::t_bbd7f614be24eb 64-78,183,186,189,336,340,342-346,350
+  s_3eab746bfad563::t_780642c7bd452f 180-181,185,190-216,224,227-252,254-290,292-301,305-307,310-311,314,317,321-330,332
+  s_3eab746bfad563::t_7e33e5b8fdb577 182
+  s_3eab746bfad563::t_a49f77fcd3bd01 184
+  s_3eab746bfad563::t_1d9bfb41ddd3f2 187-188
+  s_3eab746bfad563::t_f79341aaf94138 177-178
+internal/worker/stopped_pool_test.go
+  s_3eab746bfad563::t_fec894fad77e47 163-166,170,173,176,179,182,185,188,192,195
+  s_3eab746bfad563::t_1d2c79d5a59604 160-162
+  s_3eab746bfad563::t_d03e122a12ddfd 167-169
+  s_3eab746bfad563::t_52edada3bdc785 171-172
+  s_3eab746bfad563::t_79dac3c6ae938f 174-175
+  s_3eab746bfad563::t_a10affa7986a10 177-178
+  s_3eab746bfad563::t_c457c9f001f830 180-181
+  s_3eab746bfad563::t_795aa7cf432b65 183-184
+  s_3eab746bfad563::t_34e782d3142ef3 186-187
+  s_3eab746bfad563::t_4da0039491b6a8 189-191
+  s_3eab746bfad563::t_07d0ff51c82d24 193-194
+  s_3eab746bfad563::t_b659afaf35ba24 196
+  s_3eab746bfad563::t_4307696b749631 158-159
+cmd/node-agent/recovery.go
+  s_3eab746bfad563::t_c3736a15acfaba 115-124
+  s_3eab746bfad563::t_335feec9fb6fca 125-127
+  s_3eab746bfad563::t_8649a5287bc0b2 128-131
+cmd/node-agent/reconcile_stopped_test.go
+  s_3eab746bfad563::t_4a81caa9d92aa5 4,152-166,170,190-304
+cmd/node-agent/main.go
+  s_3eab746bfad563::t_3fc8cd5002136c 33-35,41
+internal/worker/native.go
+  s_0a9554fa6c93f7::t_f839f5353c4a6f 28-32,73-79,84-91,95,142-146
+internal/worker/checkpoint_header.go
+  s_3eab746bfad563::t_f16aa3c53e616d 123,131,155-161,186,204,209,218-222,240-244,246-248,250
+internal/worker/proof_worker.go
+  s_3eab746bfad563::t_7675676f56f908 3,8-9,11
+internal/worker/stopped_pool.go
+  s_3eab746bfad563::t_0bda30f9cc8c12 134-138
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e30603ad8456f7653878dfa1146d6cd51fd12227",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_3eab746bfad563": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a158e3-c4f3-7201-a56b-7b80afbd5cb9",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
