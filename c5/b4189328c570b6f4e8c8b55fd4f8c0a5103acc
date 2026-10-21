@@ -1,0 +1,19 @@
+SANDBOX_PLAN.md
+  s_cac23895a187fd::t_aa62d8f880c6b6 3024-3035
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c5b4189328c570b6f4e8c8b55fd4f8c0a5103acc",
+  "prompts": {},
+  "sessions": {
+    "s_cac23895a187fd": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15e03-4936-751d-9e04-d7936ef76fdf",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
