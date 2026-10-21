@@ -137,6 +137,7 @@ internal/nodeagent/templates_test.go
 internal/worker/resources_empty_test.go
   s_9ba6ca7899e56f::t_b58c0994358550 1-9,11-12,13-14,17-19,21
   s_9ba6ca7899e56f::t_23f649b4a22730 29-31
+  s_9ba6ca7899e56f::t_49928a228ca6c4 36,41,46,50
 internal/worker/application_test.go
   s_5b54b60414c0f3::t_b3f449dfc3c48f 1-6,8-177,179-180,183-184,187-188,190-191,196-205,208-218,220-227,229-232,234-236,246-282,284,302-303
   s_5b54b60414c0f3::t_09f63e830732f1 206-207
