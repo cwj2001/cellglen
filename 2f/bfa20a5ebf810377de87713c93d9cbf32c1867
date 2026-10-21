@@ -1,0 +1,121 @@
+scripts/test_prepare_sdk_s3_template.py
+  s_f0b1a5ca4ee365::t_88edddd4def7a4 1-27,35-37,44-142,157-181,183-198,201-239,286-342
+  s_f0b1a5ca4ee365::t_af2648971108fa 28-34,38-43,143-156,182,199-200,240,280-285
+  s_f0b1a5ca4ee365::t_bcae9f249c49fe 241-279
+scripts/prepare-sdk-s3-template.py
+  s_f0b1a5ca4ee365::t_a2e898330081c4 342-343,501,658-665,667-696,711-712,715-716,722,766-767,780-787,793-798
+  s_f0b1a5ca4ee365::t_a11c840f40654d 7-8
+  s_f0b1a5ca4ee365::t_e46af6d6e299dc 2,14-16
+  s_f0b1a5ca4ee365::t_effe473ea9c75c 492,530-533,801-802,813
+  s_f0b1a5ca4ee365::t_a099aeaafec8a9 348-350,411-412,666,723-733
+  s_f0b1a5ca4ee365::t_4f5933972dbf78 9-13,27-30,294-341,344-347,351-410,413-490,493-500,502,505-508,510-513,516-522,526-529,534-560
+  s_f0b1a5ca4ee365::t_31fa9811869eb9 207-210,214,216,491,503-504,509,514-515,523-525
+  s_f0b1a5ca4ee365::t_cf47c4cee423f2 612
+  s_f0b1a5ca4ee365::t_3e9a4701f39c51 561
+internal/worker/template_install.go
+  s_b0d2ab1d342516::t_a381ab4bfff6cc 158-160
+  s_b0d2ab1d342516::t_0b62d4bbcfcaf8 1-125,127-157,161-168,170-172,174-184,188-225,227-232,235-250
+  s_b0d2ab1d342516::t_ec531f59dbbcf6 169,173,185-187
+  s_b0d2ab1d342516::t_a7a5f8743cd676 226,233-234
+cmd/qualification-fixture/storage_port_test.go
+  s_e671bca8b6ec1a::t_a332debaec0c19 13,56,70-72
+  s_e671bca8b6ec1a::t_4c051a566b6e7e 49,79-80,83
+  s_e671bca8b6ec1a::t_b1288d461bd609 1-12,14-48,50-55,57-69,73-78,81-82,84-88
+validation/templates/acceptance.py
+  s_732e17047ccc19::t_96dd3af612e3f9 1-73,77-80,90-91,93-95,97,99-105,124-127,134-136,138-139,141-151
+  s_732e17047ccc19::t_19bb96fa7a2257 132-133,137
+  s_732e17047ccc19::t_4d4b1211daccb2 74,81-85,87-89,92,96,98,106,128-131
+  s_732e17047ccc19::t_9bd8f1c01967b0 75-76,86,107-123,140
+cmd/qualification-fixture/postgres_test.go
+  s_e671bca8b6ec1a::t_c2b167ef9db49d 41-45,58-77
+internal/worker/native.go
+  s_b0d2ab1d342516::t_73a7cad603b460 102-113,115,118
+  s_b0d2ab1d342516::t_a079caa7201d60 99-101,240
+  s_732e17047ccc19::t_e8185e5244d6d0 116-117,119-120,239
+internal/nodeagent/journal.go
+  s_732e17047ccc19::t_09082c7ef45113 18,30-37,145-159,162-172
+  s_732e17047ccc19::t_e400732e07979a 12
+internal/worker/template_install_test.go
+  s_b0d2ab1d342516::t_ee6c5b051d7967 55-65,69,98-99,136,223,230
+  s_b0d2ab1d342516::t_554ba3699596f0 482-523
+  s_b0d2ab1d342516::t_b742e4623d4320 7,88-94,172-190,344-360,364-405
+  s_b0d2ab1d342516::t_90f03e6d1f6949 49-54,406-480
+  s_b0d2ab1d342516::t_0e90e0428ed82b 1-6,8-48,66-68,70-87,95-97,100-135,137-171,191-222,224-229,231-343,361-363,481
+internal/worker/template_source_test.go
+  s_b0d2ab1d342516::t_c9053deaad6f39 190-204,293-294
+  s_b0d2ab1d342516::t_840c1c6477f0ef 125-189
+  s_b0d2ab1d342516::t_02c160bb90295b 12,15,17,205-292
+  s_b0d2ab1d342516::t_da5a8ccc26d210 1-11,13-14,16,18-26,28-124
+internal/worker/config.go
+  s_b0d2ab1d342516::t_21f56e72e5780b 10-33
+  s_732e17047ccc19::t_0a481469a9a589 6-9
+SANDBOX_PLAN.md
+  s_732e17047ccc19::t_92c408a114c5ba 3041,3043,3048,3050,3052,3054,3062,3064,3066,3068,3195,3197,3199,3201,3205,3207,3209,3213,3215
+  s_732e17047ccc19::t_af34a731f34df3 3203,3211
+  s_732e17047ccc19::t_5e1ba15cfcb16e 3196,3200,3202,3204,3206
+internal/worker/template_source.go
+  s_b0d2ab1d342516::t_094b593d50a3c4 193-195
+  s_b0d2ab1d342516::t_ad5d37a74ca9f2 221-226,262-267
+  s_b0d2ab1d342516::t_e24711fc175325 1-20,21-83,85-125,128-162,167-192,196-206,208-220,227-238,240-261,268-276
+  s_b0d2ab1d342516::t_7ad0ca1ded6558 163-166
+  s_b0d2ab1d342516::t_973047c0b1903e 207,239
+  s_b0d2ab1d342516::t_b163db2f79e508 126-127
+internal/nodeagent/template_delivery_native_test.go
+  s_732e17047ccc19::t_614aa9a042aeee 25-27,30,32-35,40-48,50-62,64-88,90-98,235,254
+  s_732e17047ccc19::t_bec446bca9f59d 17,105-116,164-176,179,181-209,218,220,232,244,259,266-268,279,284,289,295,302,305
+  s_732e17047ccc19::t_75e67e185649cc 226-231
+  s_732e17047ccc19::t_93d2e14ea8e466 14,180
+  s_732e17047ccc19::t_c29265545b942f 1-13,16,19-24,28-29,31,36-39,49,63,89,99-104,117-163,177-178,322
+  s_732e17047ccc19::t_0898e244739889 274,276,281,286,292,297,310-321
+  s_732e17047ccc19::t_e51542b53166af 15,18,210-217,219,221-225,233-234,236-243,245-253,255-258,260-265,269-273,275,277-278,280,282-283,285,287-288,290-291,293-294,296,298-301,303-304,306-309,323-327
+internal/nodeagent/agent.go
+  s_732e17047ccc19::t_a99837fe824dbc 102
+cmd/qualification-fixture/main.go
+  s_e671bca8b6ec1a::t_01dd113753a868 12,15,27-28,38,76-116,137-140,163-166,185,227-228,353,364,380
+cmd/qualification-fixture/process.go
+  s_e671bca8b6ec1a::t_87f71a9a4efb62 78,115
+cmd/qualification-fixture/readiness.go
+  s_e671bca8b6ec1a::t_09adabc4a77a37 31-32
+cmd/qualification-fixture/storage.go
+  s_e671bca8b6ec1a::t_809632e2ada62c 23-26,31,34-37,42,168,186
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2fbfa20a5ebf810377de87713c93d9cbf32c1867",
+  "prompts": {},
+  "sessions": {
+    "s_732e17047ccc19": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f92-86d6-765f-8e11-12a718985fec",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_b0d2ab1d342516": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a159bd-7f3b-73a0-b9c9-d5ee4b07c2eb",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_e671bca8b6ec1a": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a159d8-cf86-76d5-9d0b-51d34cf7470b",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_f0b1a5ca4ee365": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a159bd-7f11-7476-9cee-ab9a758e8c3b",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
