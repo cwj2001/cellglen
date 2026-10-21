@@ -1,0 +1,80 @@
+scripts/prepare-sdk-s3-template.py
+  s_59ab3efc108787::t_c8313ca02f92a2 12-14,58-59,491-509,512-514,517-531,533,553,840,859-879,881-896,898-911,913-932,934-1041,1043-1051,1053-1057,1089
+  s_59ab3efc108787::t_c49a928ccd4491 515-516
+  s_59ab3efc108787::t_7760fa32b44db3 510-511
+  s_59ab3efc108787::t_6df602fbb52ace 1090-1092
+  s_e7f84072407e8d::t_4b4ede2c15a89b 1086
+validation/image-deployments/acceptance.py
+  s_732e17047ccc19::t_f977cc5c02a2bd 401-402,808
+  s_71477fc35c7127::t_59edee8066000a 180-182
+  s_71477fc35c7127::t_05527c1628c6d5 65-72,173-177,179,183-184,437-438,478-479,723,730-732,743-745,750,760,791,809-810,819-820,827-830,880-881,883
+  s_71477fc35c7127::t_cf5389925c9fe2 30-35,882
+validation/image-deployments/test_acceptance.py
+  s_71477fc35c7127::t_30e23811f5fb74 1-96
+internal/imagedeploy/builder_test.go
+  s_ee1e52bdbe2d6c::t_751a5807f16f8b 5,7-8,12,15,123-359
+  s_ee1e52bdbe2d6c::t_6d1a62266d890d 403-409
+  s_ee1e52bdbe2d6c::t_0643f8b4378879 360
+scripts/test_prepare_sdk_s3_template.py
+  s_59ab3efc108787::t_c57a0361af5b62 24,276-286,288-305
+  s_59ab3efc108787::t_6059e12600d8bd 368
+  s_59ab3efc108787::t_ab212a91b826d9 1-8,287,389-390,492-568,572-576,578-586
+  s_59ab3efc108787::t_f6b099f2240941 350-351
+  s_59ab3efc108787::t_1e132fae78b910 17,312,342,344-349,352-362,394-395,405,410,430-453
+  s_59ab3efc108787::t_f954b91cfdb7dd 569-571,577
+  s_59ab3efc108787::t_f15bf87209d7c5 307-311,313-341,343,363-367,369-388,391-393,396-404,406-409,411-429,454-491,587
+  s_59ab3efc108787::t_cf061ae00345e1 306
+  s_59ab3efc108787::t_75f7e61944bb60 588
+internal/imagedeploy/builder.go
+  s_ee1e52bdbe2d6c::t_3aaf3f0dbb64ec 113-116
+  s_ee1e52bdbe2d6c::t_e032056c9ab772 11-12,21,43-45,66-68,89-112,117-119,121-135,264-266
+  s_ee1e52bdbe2d6c::t_24d843432d538b 120
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "08f458e3146a862c5adcba60d7f87ce979a15cdc",
+  "prompts": {},
+  "sessions": {
+    "s_59ab3efc108787": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15f0e-d819-73fd-b0ff-fa4f708aa88f",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_71477fc35c7127": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15d59-70a8-7763-a8d4-d074b3cc30da",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_732e17047ccc19": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f92-86d6-765f-8e11-12a718985fec",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_e7f84072407e8d": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15f14-40aa-74ce-9e77-f4cad5121687",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_ee1e52bdbe2d6c": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15f0e-d7e9-707f-aa7e-25839bd8dabd",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
