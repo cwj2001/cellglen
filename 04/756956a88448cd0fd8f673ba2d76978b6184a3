@@ -1,0 +1,16 @@
+MERGE_POLICY.md
+  h_80542e13e8372a 96-97
+scripts/merge-gate.sh
+  h_80542e13e8372a 31,33-34
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "04756956a88448cd0fd8f673ba2d76978b6184a3",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
