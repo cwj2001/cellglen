@@ -1,0 +1,47 @@
+validation/native/main.go
+  s_080c47ef9b9391::t_3be7661d57cb55 629-632
+  s_080c47ef9b9391::t_5fdd34f60991dc 617-619
+  s_080c47ef9b9391::t_68f0c774598310 620-628
+  s_080c47ef9b9391::t_2e337196666d0d 15,69-71,258-264,297,299-305,308-315,324-330,336-339,351-354,356-365,372,374,376-377,381,385,393,402,423,449,467,473,480,494,507-508,510,514,521,528,532,541,548,609,635-637,647
+validation/native/management.go
+  s_080c47ef9b9391::t_58446ec720da27 20,177-181,212-223
+  s_080c47ef9b9391::t_d3a924ced78259 1-19,21-176,182-211,224-290
+validation/qualification/run.py
+  s_080c47ef9b9391::t_e04c391eb2fdde 246-264,267,278,320-323
+validation/native/management_test.go
+  s_080c47ef9b9391::t_b5856fef30e06e 1-345,351-355,357-362,369-455
+  s_080c47ef9b9391::t_c933e6cb5205db 346-350,356,363-368
+validation/qualification/test_run.py
+  s_080c47ef9b9391::t_7b4772e6a2d6bd 346-366
+  s_080c47ef9b9391::t_8dd5af0146fbf8 117-173,180
+build/native-management-api-20261022/local-checks.json
+  s_0a9554fa6c93f7::t_e4469a1e8d34ae 1-14
+validation/qualification/README.md
+  s_080c47ef9b9391::t_cf2337d899f9c2 10-15,87,238-307,315-316,322-325,359-361
+validation/native/main_test.go
+  s_080c47ef9b9391::t_c3fc110296f711 64
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3823410de88944035f176d7fa44370beaaadd12b",
+  "prompts": {},
+  "sessions": {
+    "s_080c47ef9b9391": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16256-0931-7127-8708-04fbf68e4c35",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
