@@ -1,0 +1,19 @@
+AGENTS.md
+  s_57356b97f3f2aa::t_2aaa7e7189e5cd 35-37
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "17658c0a8d26116bd67e8f802c102c0fc6d5d0ab",
+  "prompts": {},
+  "sessions": {
+    "s_57356b97f3f2aa": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a162be-3a32-7318-a1d7-780c17aa75d8",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
