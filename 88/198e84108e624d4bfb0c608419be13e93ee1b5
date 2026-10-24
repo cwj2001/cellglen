@@ -1,0 +1,26 @@
+operations/resource-windows.md
+  s_9b8faa00660180::t_dd735e41f4ee89 90-101
+  s_9b8faa00660180::t_6871c865915ecc 202-215
+scripts/test_resource_window.py
+  s_9b8faa00660180::t_ffb3691582753d 28-35,503,509-511,517,523-525,527,529-534,536,550-564,568-591
+  s_9b8faa00660180::t_cdd23c6ae18b75 27,504-508,514,520,535,537-549
+scripts/resource_window.py
+  s_9b8faa00660180::t_a9b8a526d4d9aa 645-648,657,701,704
+  s_9b8faa00660180::t_0a7fb66598c251 702-703
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "88198e84108e624d4bfb0c608419be13e93ee1b5",
+  "prompts": {},
+  "sessions": {
+    "s_9b8faa00660180": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1614f-3015-71c3-a660-b8a609881665",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
