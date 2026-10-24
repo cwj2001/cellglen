@@ -1,0 +1,57 @@
+.github/workflows/regression.yml
+  s_9b8faa00660180::t_728cb732d3e06f 44,56,61-62,66-72,88-99,102
+SANDBOX_PLAN.md
+  s_9b8faa00660180::t_a16db4409a19a6 3674-3675
+operations/cache-budget-contract.md
+  s_9b8faa00660180::t_790af70e4f0f6c 9
+operations/controller-ha-contract.md
+  s_9b8faa00660180::t_aca9832aed21d0 1-121
+operations/controller-host-capacity-contract.md
+  s_9b8faa00660180::t_9a2b9284fccddc 1-97
+operations/envd-version-contract.md
+  s_9b8faa00660180::t_ef573da0f7ba2a 1-150
+operations/release-chain-trust.md
+  s_9b8faa00660180::t_ea3b46cfe04b90 1-158
+scripts/resource_window.py
+  s_9b8faa00660180::t_e2fcd6ad567c92 645-648,657,701-704
+scripts/test_resource_window.py
+  s_9b8faa00660180::t_5b4a18860cd4d4 27-35,503-511,514,517,520,523-525,527,529-564,568-591
+validation/qualification/Makefile
+  s_9b8faa00660180::t_904ed8eabac63a 1-11
+validation/qualification/README.md
+  s_9b8faa00660180::t_ced024a7cd4254 1-271
+validation/qualification/ci_pg_gate.py
+  s_9b8faa00660180::t_59aca5300c6e98 1-248
+validation/qualification/run.py
+  s_9b8faa00660180::t_ed0c42a24862e1 1-472
+validation/qualification/test_ci_pg_gate.py
+  s_9b8faa00660180::t_587215db9302ad 1-184
+validation/qualification/test_run.py
+  s_9b8faa00660180::t_5e2168544b3903 1-858
+operations/resource-windows.md
+  s_732e17047ccc19::t_be9c89bd84ab59 90-101,202-215
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f39b7d9b6cb036cbbdaaca18d834ffbee7556117",
+  "prompts": {},
+  "sessions": {
+    "s_732e17047ccc19": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f92-86d6-765f-8e11-12a718985fec",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_9b8faa00660180": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1614f-3015-71c3-a660-b8a609881665",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
