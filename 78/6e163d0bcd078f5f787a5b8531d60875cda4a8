@@ -4,6 +4,7 @@ validation/native/test_explicit_suspension.py
   s_c972fdaa63c6a0::t_6fc29185d4f2b2 205-207
   s_c972fdaa63c6a0::t_39d2352ac63b8a 239-241,259-261
   s_c972fdaa63c6a0::t_a9b9f8d7abd260 267-269
+  s_c972fdaa63c6a0::t_426e1fdbc0df44 2,9-12,165-204,242-258,270-295
 SANDBOX_PLAN.md
   s_1e1327e6e5fb99::t_be4a27a1da02b0 4766-4822
 operations/README.md
