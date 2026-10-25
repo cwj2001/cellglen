@@ -1,0 +1,19 @@
+internal/server/node_observer_test.go
+  s_2cc5d2ba3c0e1f::t_f83a7e6a2f9463 1-86
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0fd7506d8efe6203886617aec56faa87600b1ac4",
+  "prompts": {},
+  "sessions": {
+    "s_2cc5d2ba3c0e1f": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a172f3-3549-73f0-b82c-abf3684eb5e5",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
