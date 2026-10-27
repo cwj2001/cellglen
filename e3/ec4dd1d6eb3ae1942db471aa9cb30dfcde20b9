@@ -157,6 +157,7 @@ internal/server/image_deployments_test.go
 internal/nodeagent/envd_codec_test.go
   s_decc202ff4aa65::t_0ab4106ef3e90f 1-9,13-20,22,24-70
   s_cac23895a187fd::t_f6231dff070f60 71-72
+  s_7c9d3cc7e424ff::t_89a95ecaecbc27 136
 internal/checkpointstore/store.go
   s_cac23895a187fd::t_82b1d5471cfffb 43,45-46,49-51,81
 internal/imagedeploy/diagnostics_test.go
@@ -215,6 +216,8 @@ internal/worker/engine.go
   s_cac23895a187fd::t_ae9a6f355f2bd3 12-13
 internal/worker/resource_policy_regression_test.go
   s_cac23895a187fd::t_5f2b41acb2d439 82,208
+cmd/node-agent/native_absence_recovery_test.go
+  s_dd0a1f9cafe4dc::t_ae5d900088371c 33,35
 ---
 {
   "schema_version": "authorship/3.0.0",
@@ -222,6 +225,14 @@ internal/worker/resource_policy_regression_test.go
   "base_commit_sha": "e3ec4dd1d6eb3ae1942db471aa9cb30dfcde20b9",
   "prompts": {},
   "sessions": {
+    "s_7c9d3cc7e424ff": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17ca1-559b-745b-9578-45fc76b2ba3a",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
     "s_9c87908270c413": {
       "agent_id": {
         "tool": "pi",
@@ -250,6 +261,14 @@ internal/worker/resource_policy_regression_test.go
       "agent_id": {
         "tool": "pi",
         "id": "01a15e03-4936-751d-9e04-d7936ef76fdf",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_dd0a1f9cafe4dc": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17ca1-559b-745d-8c45-38208f1a0749",
         "model": "gpt-6.1-sol"
       },
       "human_author": "cwj2001 <2965241316@qq.com>"
