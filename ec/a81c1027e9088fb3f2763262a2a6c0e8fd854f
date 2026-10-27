@@ -1,0 +1,66 @@
+scripts/build-envd-rotation.sh
+  s_c179236c52073f::t_8a86ec03247e50 63-67,78
+  s_c179236c52073f::t_355a5be1162b2b 6,14,25,43-44,58,70,80
+operations/envd-version-contract.md
+  s_cac23895a187fd::t_db18caa6e1cd95 11-23,212-224,267-275
+  s_cac23895a187fd::t_92de22c3458119 25-55
+  s_cac23895a187fd::t_1f425d9cf59db2 24
+patches/envd-health-version.patch
+  s_c179236c52073f::t_3bcdb22813f224 1-90
+internal/worker/template_runtime_test.go
+  s_9d19881ace2da0::t_f676134f52fcd1 82-158
+docs/reference/api.md
+  s_cac23895a187fd::t_49b6bd987fbda0 116,120-126
+docs/reference/compatibility.md
+  s_cac23895a187fd::t_d649c98887cb7d 30-39
+internal/worker/template_install_test.go
+  s_2b63ee15eb7a7d::t_0a7ad1fa6dbe83 413-514
+internal/worker/template_source.go
+  s_cac23895a187fd::t_d2eb094de1f164 26-31,68
+internal/worker/template_source_test.go
+  s_2b63ee15eb7a7d::t_8f9df275b36e0e 59-66
+operations/sdk-support.md
+  s_cac23895a187fd::t_50e57fce9e67af 101
+scripts/prepare-sdk-s3-template.py
+  s_cac23895a187fd::t_96b6437a8ff585 61
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "eca81c1027e9088fb3f2763262a2a6c0e8fd854f",
+  "prompts": {},
+  "sessions": {
+    "s_2b63ee15eb7a7d": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17ba4-509b-75a8-83c4-c183c00a08ce",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_9d19881ace2da0": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17ba7-2755-77c0-99f9-9c9b1dda19c6",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_c179236c52073f": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17b9f-ccfd-7464-96bf-fce5ff5b2eea",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_cac23895a187fd": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15e03-4936-751d-9e04-d7936ef76fdf",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
