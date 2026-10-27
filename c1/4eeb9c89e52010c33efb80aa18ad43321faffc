@@ -1,0 +1,19 @@
+internal/server/node_observer_native_image_test.go
+  s_0d2cd4d3236cb1::t_d1f2dda85e60ab 3269-3275
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c14eeb9c89e52010c33efb80aa18ad43321faffc",
+  "prompts": {},
+  "sessions": {
+    "s_0d2cd4d3236cb1": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16e61-c5e4-7011-8fcb-8aeafb69eadd",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
