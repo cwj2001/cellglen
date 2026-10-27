@@ -1,0 +1,86 @@
+internal/worker/resident_control_linux_test.go
+  s_1e1327e6e5fb99::t_15378535ddaaa1 1439
+  s_1e1327e6e5fb99::t_483a2bde24406e 52,56,70,75-82,85,95
+  s_1e1327e6e5fb99::t_4d898022f544e5 429-434,437,710,712-724,727-728,730-745,774-790,794-803,814-832
+  s_1e1327e6e5fb99::t_793c4e4946773e 1199-1255,1257-1260,1267-1279,1281-1324,1327-1348,1352-1368
+  s_1e1327e6e5fb99::t_591761d232e3cc 1263,1266,1369-1412
+  s_1e1327e6e5fb99::t_f871fe9c2c23ee 725,791-793,804-813
+  s_1e1327e6e5fb99::t_9d2225e25c62c5 833-834,1413-1438,1440-1464
+  s_1e1327e6e5fb99::t_837aa1086be8f1 711,726,729,746-773
+  s_ab4906b5726335::t_8acd1508b32d4e 835,1256,1261-1262,1264-1265,1280,1325-1326,1349-1351
+SANDBOX_PLAN.md
+  s_1e1327e6e5fb99::t_71a354913025a3 4491-4528
+internal/worker/resident_control_linux.go
+  s_1e1327e6e5fb99::t_c666607011784e 17,36-41,43-68,70-77,79-91,104-110,113,117,119-120,125-129,136-139,143,151-177,196-198,268-270,281,480-483,487,489,495,498,500,517-524,526,528-529,531-549
+  s_1e1327e6e5fb99::t_f2c4d6cc458e0d 42,69,122-123,140-142,144-146,150
+  s_1e1327e6e5fb99::t_3c28edbdf60ad7 78,118,239,243,247,250-252,257
+  s_1e1327e6e5fb99::t_001c516401fe93 92-103,121,124,274,306,488
+  s_1e1327e6e5fb99::t_9fc0f913afdb41 111-112,130-135,147-149
+  s_732e17047ccc19::t_7db67a059d469b 114-116,271,452,474-479,484-486,490-494,496-497,499,501,525,527,530,550
+internal/nodeagent/diagnostics_test.go
+  s_1e1327e6e5fb99::t_74659aa4cd8bdd 72-75
+internal/worker/engine.go
+  s_1e1327e6e5fb99::t_751b63954ccf05 38-41
+internal/nodeagent/suspension.go
+  s_ab4906b5726335::t_7f52649dfd9cbc 448-456
+internal/server/suspension_test.go
+  s_ab4906b5726335::t_5ab826fd925ede 22-25
+internal/worker/native.go
+  s_ab4906b5726335::t_3bc08c275679e2 269-271
+internal/worker/resident_control_catalog_linux.go
+  s_396514573b94c5::t_afdf15f82b49ed 62-67
+internal/worker/suspension.go
+  s_ab4906b5726335::t_4fefd13fb2bb54 376-378,561-563
+internal/worker/suspension_test.go
+  s_06a1a001379559::t_e8c6ad2b727631 1315-1361
+internal/nodeagent/suspension_test.go
+  s_1e1327e6e5fb99::t_1ddbffba7ac6a9 50-52
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ea4cf2bce57317c296d3627a6285464044ce1546",
+  "prompts": {},
+  "sessions": {
+    "s_06a1a001379559": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17ce0-f0be-7015-9cb5-90e4867d7a32",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_396514573b94c5": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17cad-8530-7565-a872-32ab4a332fc9",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_732e17047ccc19": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f92-86d6-765f-8e11-12a718985fec",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_ab4906b5726335": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17c00-f69b-72c8-b49d-e394e01b833e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
