@@ -1,0 +1,48 @@
+cmd/native-state-proof/c04_policy_test.go
+  s_732e17047ccc19::t_ded806735a8e62 80
+  s_732e17047ccc19::t_0ca76de330cd48 79
+  s_732e17047ccc19::t_03a1945a75f126 14,17-28,40,58
+cmd/native-state-proof/host.go
+  s_732e17047ccc19::t_3c43a4d4fbe5d2 169
+cmd/native-state-proof/main.go
+  s_732e17047ccc19::t_e1666b99e4fce0 25
+  s_732e17047ccc19::t_ba62e23ff27440 1-2,28-30,47,50-52,54,59,61-62
+cmd/native-state-proof/supported_profile_test.go
+  s_732e17047ccc19::t_776fa100db7c2e 25,70-71,76,82,87,89,107,128,130,160,167,169
+  s_732e17047ccc19::t_65ca1a2309c109 173,198,325-326,328,332-334,342-344,371
+cmd/native-state-proof/verify.go
+  s_732e17047ccc19::t_d372835b8fdf3e 105,131,136,138-140,143,146,148,159,162,164,173,233
+  s_732e17047ccc19::t_957f2c3f294bdb 22-39,49,67,69-71,74,77,80,83,85-87,98-99,102,242,250
+cmd/native-state-proof/main_test.go
+  s_732e17047ccc19::t_a02503ad5fb064 228-248
+  s_732e17047ccc19::t_8d5c05dcee1da7 65,67,71,92,106,115
+  s_cac23895a187fd::t_a136c7695ad92f 35,46
+operations/staging-profile.md
+  s_732e17047ccc19::t_fd73bebfc1cd35 63-125
+cmd/native-state-proof/manifest.go
+  s_732e17047ccc19::t_904f5faa9a26f2 32,40-45
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2e4c07a32c5f3652b8e08c8f7810c723a35af5fb",
+  "prompts": {},
+  "sessions": {
+    "s_732e17047ccc19": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f92-86d6-765f-8e11-12a718985fec",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_cac23895a187fd": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15e03-4936-751d-9e04-d7936ef76fdf",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
