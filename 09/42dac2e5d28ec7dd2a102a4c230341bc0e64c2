@@ -9,6 +9,7 @@ internal/nodeagent/agent.go
 internal/nodeagent/catalog.go
   s_164e389b4464cc::t_4151bd97823439 195,197,206,208-209
   s_164e389b4464cc::t_fe7c81455ebf6a 153,178,196
+  s_cac23895a187fd::t_a9448ae72f1f0f 154,179,198-205,207
 internal/nodeagent/envd_codec_test.go
   s_164e389b4464cc::t_b74e7774366980 12,177,209-214,230-251,253-254
   s_164e389b4464cc::t_265ae35aec83bb 161-176,178-208,215-229,252
