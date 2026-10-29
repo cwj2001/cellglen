@@ -13,6 +13,7 @@ internal/worker/storage_test.go
   s_decc202ff4aa65::t_3e71ca19082cc6 208-210
 internal/worker/execution_proof.go
   s_cac23895a187fd::t_687c4d479433b9 6,11-51,58,62,69,83,93,101,103
+  s_cac23895a187fd::t_08d24e831ff49d 73,97
 internal/worker/storage.go
   s_decc202ff4aa65::t_d9db9ddce645f9 156-158,181
 ---
