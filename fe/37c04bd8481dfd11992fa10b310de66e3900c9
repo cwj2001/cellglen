@@ -1,0 +1,38 @@
+internal/nodeagent/suspension_native_test.go
+  s_0a9554fa6c93f7::t_6deccec4ce90fc 24-25,47,170-172,211-214
+  s_0a9554fa6c93f7::t_8342048d153da2 55-56
+  s_0a9554fa6c93f7::t_0b3e6977c17a9f 26
+  s_0a9554fa6c93f7::t_a9a9ce08c419b0 67,69-74
+  s_0a9554fa6c93f7::t_2153a14a0fa3c1 68
+  s_0a9554fa6c93f7::t_97fcdccbcdfa5e 32-34
+  s_0a9554fa6c93f7::t_591101ae4fb027 64-66
+internal/nodeagent/lifetime_native_test.go
+  s_0a9554fa6c93f7::t_47da0fde500a27 309-311,326,419,422,429-430
+  s_0a9554fa6c93f7::t_f0a23cb0a43650 1-3,5-11,13-15,20-24,26-28,31,36-121,130,132-284,532
+  s_0a9554fa6c93f7::t_03cb321fcc5f5e 17,25,34-35,128-129,433-442,444-469,486-491,497-531
+  s_0a9554fa6c93f7::t_b0dfee4483ffec 12,495-496
+  s_0a9554fa6c93f7::t_719cda00c39782 443,470-485,492-494
+  s_0a9554fa6c93f7::t_2a7cd9a71a2448 4,16,18-19,29-30,32-33,122-127,131,285-308,312-325,327-418,420-421,423-428,431-432
+internal/nodeagent/suspension_native_fixture_test.go
+  s_0a9554fa6c93f7::t_b5909f81c71fd9 139,159-161,327
+  s_0a9554fa6c93f7::t_37fa46eca38e3a 362-363,379-383
+operations/sdk-support.md
+  s_0a9554fa6c93f7::t_e49672361daed6 205-213,217,220-224,226-240
+  s_0a9554fa6c93f7::t_57e7590b6cd99b 214-216,218-219,225
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "fe37c04bd8481dfd11992fa10b310de66e3900c9",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
