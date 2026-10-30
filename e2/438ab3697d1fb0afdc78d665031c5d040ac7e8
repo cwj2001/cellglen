@@ -1,0 +1,22 @@
+internal/nodeagent/suspension_native_fixture_test.go
+  s_d0c803ec93c16e::t_e697111bfaee6f 19,1090-1091,1095-1098,1115,1119-1270
+  s_d0c803ec93c16e::t_cf0ecfae12eebd 1271
+internal/nodeagent/remote_suspension_test.go
+  s_d0c803ec93c16e::t_c9848bd318a16a 1963-1986,2019-2074,2085,2093-2094
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e2438ab3697d1fb0afdc78d665031c5d040ac7e8",
+  "prompts": {},
+  "sessions": {
+    "s_d0c803ec93c16e": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a186e2-f368-7634-bfdc-92ba59264756",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
