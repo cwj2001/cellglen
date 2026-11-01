@@ -1,0 +1,83 @@
+internal/server/outstanding_selection_test.go
+  s_5f7520f373da2f::t_3a1ad8c1425452 177,534-536,584
+  s_5f7520f373da2f::t_52a0e2ef4a81d5 4,8,150-176,180-182,192,199
+  s_5f7520f373da2f::t_3ad3a37fbf29c0 6-7,9-13,18,62-149,178-179,183-185,187-191,193-198,200-234,236,238-359
+  s_42e6fedded1019::t_dea8980e8a8cfa 186
+  s_5f7520f373da2f::t_c2f9af4fb54c1a 56-58,599-660
+  s_5f7520f373da2f::t_08522480e0a4e5 17
+  s_5f7520f373da2f::t_cb8277193e5905 235,360-416,424-430,442-443
+  s_5f7520f373da2f::t_cb7988d7dcdfa0 417-423,431-441
+  s_5f7520f373da2f::t_7a2644df12dc89 446-465,467-533,537-566,568-583,585-598
+  s_42e6fedded1019::t_c3044afa554d6c 1-3,5,14-16,19-34,36-38,40-44,46-48,50-51,444-445
+  s_42e6fedded1019::t_8a1cda36763e03 35
+  s_42e6fedded1019::t_7dc95b4b17afca 39
+  s_42e6fedded1019::t_71b8ff322f31c1 45
+  s_42e6fedded1019::t_9027618e500586 49
+  s_5f7520f373da2f::t_60c57fc307284a 59-61
+  s_5f7520f373da2f::t_e3984803fda510 237
+  s_5f7520f373da2f::t_c1a3a64b89d73c 466
+  s_5f7520f373da2f::t_c29ce5b8bbfbe0 567
+internal/server/execution.go
+  s_5f7520f373da2f::t_1c670ce96eafdd 32-34,50,111-121,123-124,134,138-140,149-153,164-174,176,183-191,193-195,207-208,215,220-221,230-235,243-250,253,255,258,260,283-302,304,307-308,310
+  s_5f7520f373da2f::t_f9c23352b6e33d 141-148,222-229
+  s_5f7520f373da2f::t_bdd7633a0a48b4 29-31
+  s_5f7520f373da2f::t_4ea07711a8f310 125
+  s_5f7520f373da2f::t_8ff82451008526 303
+  s_5f7520f373da2f::t_f7bb296554237c 305-306
+  s_5f7520f373da2f::t_28bbea165c2123 309
+  s_5f7520f373da2f::t_2ee4559b1dc023 311-313
+internal/imagedeploy/manager_test.go
+  s_5f7520f373da2f::t_c3f848f3bc62ed 119-120,789-864
+  s_deb394f1426d96::t_efbb5fa827809f 106,109,113-118,121
+internal/server/execution_selection.go
+  s_5f7520f373da2f::t_25a1f94337213a 1-137
+operations/placement-contract.md
+  s_42e6fedded1019::t_d33ad96491e5df 7-8,100-111
+  s_42e6fedded1019::t_fd37deec0051e6 112
+internal/imagedeploy/manager.go
+  s_1e1327e6e5fb99::t_96c11cca338a0b 372,377
+internal/imagedeploy/model.go
+  s_1e1327e6e5fb99::t_144dc109c0843e 88-89,91
+internal/server/image_deployments.go
+  s_1e1327e6e5fb99::t_34a068a9b9edb3 197-198,200,204-205,209-210,212
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3a646a8db327b3ad66d5405186d1f9002c33a197",
+  "prompts": {},
+  "sessions": {
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_42e6fedded1019": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1859b-9b29-72c3-8aab-15593c65d209",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_5f7520f373da2f": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1963b-6327-739b-b3c8-5d78068c16ae",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_deb394f1426d96": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16a94-7cfd-77a1-8ecc-3916e2a20334",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
