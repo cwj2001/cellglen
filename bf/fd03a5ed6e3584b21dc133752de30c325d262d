@@ -1,0 +1,18 @@
+internal/server/outstanding_selection_test.go
+  h_80542e13e8372a 149-165,202,417,425
+operations/config_test.go
+  h_80542e13e8372a 93-94
+validation/gateway-redundancy/test_window_verifier.py
+  h_80542e13e8372a 2083-2085
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "bffd03a5ed6e3584b21dc133752de30c325d262d",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
