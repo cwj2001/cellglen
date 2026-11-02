@@ -1,0 +1,37 @@
+internal/nodeagent/checkpoint_sqlite.go
+  s_584de15ece83cf::t_4df5b48ec064c1 62
+  s_584de15ece83cf::t_54b626c07a7edc 60-61
+  s_584de15ece83cf::t_2a04d40d49d50d 63-64
+  s_584de15ece83cf::t_e27d2972508d0b 19-42
+docs/operations/upgrades.md
+  s_584de15ece83cf::t_53d404356f2eb5 156-166,201-205
+internal/nodeagent/paired_checkpoint_test.go
+  s_584de15ece83cf::t_ba082cf798be61 60,70-140,154,160-215,331-333
+  s_584de15ece83cf::t_a982eda23f21d4 61-69,141-153,155-159,216-330
+internal/nodeagent/paired_scope.go
+  s_312d43f734ff42::t_5278e245bed3c4 17
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "cd778dbbd5f436a1b0d88b6326a42ded1a784fff",
+  "prompts": {},
+  "sessions": {
+    "s_312d43f734ff42": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1980a-72c1-7188-b6ba-222e3effb27e",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_584de15ece83cf": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1988b-29e9-74d8-955f-a99f60db4ca4",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
