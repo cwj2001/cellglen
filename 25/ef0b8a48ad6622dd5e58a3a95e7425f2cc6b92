@@ -1,0 +1,32 @@
+internal/nodeagent/diagnostic_provenance.go
+  s_db43e099607db3::t_4d59ddb6df193a 1-126
+  s_de0d02a53d7492::t_67da287f6c1433 127-184
+internal/nodeagent/forwarding_budget.go
+  s_de0d02a53d7492::t_062196f22b0fa4 90-96,101-109,132-134,142-144
+internal/nodeagent/management_ingestion_test.go
+  s_de0d02a53d7492::t_45c4bdb375c377 124-126,148-149,172-174,185,190,195
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "25ef0b8a48ad6622dd5e58a3a95e7425f2cc6b92",
+  "prompts": {},
+  "sessions": {
+    "s_db43e099607db3": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a19b35-99dc-72a3-9b60-44a73a32c3d7",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    },
+    "s_de0d02a53d7492": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18f96-8f85-7086-a7ff-af9b6a6f75e4",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    }
+  }
+}
