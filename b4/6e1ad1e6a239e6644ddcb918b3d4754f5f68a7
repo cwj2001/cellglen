@@ -1,0 +1,21 @@
+validation/sdk/package.json
+  s_1b99dfe94f3a05::t_da612cfdf02e0a 10
+operations/README.md
+  s_1b99dfe94f3a05::t_95d6a2c8a3daff 1044
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b46e1ad1e6a239e6644ddcb918b3d4754f5f68a7",
+  "prompts": {},
+  "sessions": {
+    "s_1b99dfe94f3a05": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a191d8-0dbf-74cc-979b-f670bb170903",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
