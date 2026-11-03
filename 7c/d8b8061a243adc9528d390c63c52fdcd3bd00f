@@ -1,0 +1,30 @@
+validation/sdk-interactions/run.mjs
+  s_1b99dfe94f3a05::t_5ee3ad343f78fa 130-134,138,199,275
+validation/guest-observation/source-evidence.json
+  s_1b99dfe94f3a05::t_1ffed4b01ee5b7 8
+operations/sdk-support.md
+  s_1b99dfe94f3a05::t_1740b8fc6e22b1 332-338
+operations/README.md
+  s_1b99dfe94f3a05::t_590b7b1e95f2ca 1074-1081
+validation/guest-observation/acceptance.test.mjs
+  s_1b99dfe94f3a05::t_6d18324d711a1b 87-108
+  s_1b99dfe94f3a05::t_107480fb52dd34 25
+validation/guest-observation/acceptance.mjs
+  s_1b99dfe94f3a05::t_7fab8bcbcb962a 62,65-66,162,170-177,182-183,190,198
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7cd8b8061a243adc9528d390c63c52fdcd3bd00f",
+  "prompts": {},
+  "sessions": {
+    "s_1b99dfe94f3a05": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a191d8-0dbf-74cc-979b-f670bb170903",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
