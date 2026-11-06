@@ -1,0 +1,19 @@
+internal/server/controller_http_test.go
+  s_de0d02a53d7492::t_15afc2b23f16fa 736-741,745-755
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0df74c485476c933b0e7d3b88796fb698f98f2f3",
+  "prompts": {},
+  "sessions": {
+    "s_de0d02a53d7492": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18f96-8f85-7086-a7ff-af9b6a6f75e4",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
