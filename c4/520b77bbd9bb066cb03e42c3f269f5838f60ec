@@ -1,0 +1,49 @@
+cmd/vmm-helper/authority_test.go
+  s_d225c8a1a546a2::t_4b152e3d344e9e 464
+  s_d225c8a1a546a2::t_5a4e1ec9e98f72 419-463,465-503
+  s_d225c8a1a546a2::t_2e186ae775baa1 504-505
+cmd/vmm-helper/lifecycle.go
+  s_d225c8a1a546a2::t_a68e9c022be841 8,27-95,369,371,415-432,483,486,488
+  s_d225c8a1a546a2::t_e26169e8da6c47 433,480-482,484-485,487
+internal/vmm/firecracker/live_test.go
+  s_d225c8a1a546a2::t_7b55e6ac675bff 28-45,376
+  s_d225c8a1a546a2::t_7370cdb57e332b 6,9,24,48,50,107,111-126,170-206,299-319,367-375
+  s_d225c8a1a546a2::t_7a5a1acb2ffe5e 46-47,49,51,108-110,377-384
+cmd/vmm-helper/main_test.go
+  s_d225c8a1a546a2::t_e1650cba404ab8 3-31
+  s_d225c8a1a546a2::t_3a8cd263a9599f 32-37
+cmd/vmm-helper/adopt_test.go
+  s_d225c8a1a546a2::t_1ad8dd585c4fb9 388
+  s_d225c8a1a546a2::t_36e4e221926629 60-61,68-69,71-72,134-167,190-191,193,221,224-225,234,237,240,243
+  s_d225c8a1a546a2::t_ca831fcd664318 27,56-59,62-67,70,73,183-189,192,222-223,226-233,235-236,238-239,241-242,244-246,315-387
+cmd/vmm-helper/authority.go
+  s_d225c8a1a546a2::t_d254cb6c2c4b0b 19-20,83-101,111-113,126-132
+docs/getting-started/installation.md
+  s_d225c8a1a546a2::t_9042c340b66145 117-148
+docs/operations/troubleshooting.md
+  s_d225c8a1a546a2::t_fddadcf55857b0 177-198
+docs/reference/configuration.md
+  s_d225c8a1a546a2::t_1578ca571b93f6 336,340-357,377-381
+internal/vmm/firecracker/doc.go
+  s_d225c8a1a546a2::t_251d6ce5eb2eb8 6-8,33-34
+validation/merge_gate.py
+  s_d225c8a1a546a2::t_3f026b924d1afa 30-32
+validation/test_merge_gate.py
+  s_d225c8a1a546a2::t_0a9a7b6ac8c581 84-86
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c4520b77bbd9bb066cb03e42c3f269f5838f60ec",
+  "prompts": {},
+  "sessions": {
+    "s_d225c8a1a546a2": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1bbf1-cdab-74cf-a399-4e978f3ae999",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
