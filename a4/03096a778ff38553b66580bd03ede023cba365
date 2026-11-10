@@ -1,0 +1,60 @@
+internal/nodeagent/data.go
+  s_457cd36d83e241::t_12d0cf4a6f5a91 69
+cmd/vmm-helper/preboot_policy_test.go
+  s_457cd36d83e241::t_4e645ddd6b83da 1-35
+  s_457cd36d83e241::t_f8bf8412ef3a5d 36-45
+internal/vmm/firecracker/audit.go
+  s_457cd36d83e241::t_b81022807e2ef6 19-49,130,171-173
+  s_457cd36d83e241::t_8b022b8c0fcbdc 174,198,203
+internal/worker/fc_engine.go
+  s_457cd36d83e241::t_af7b3bd22d50bc 130,616-622,627
+  s_457cd36d83e241::t_a7bd13d0592a3a 128-129
+internal/nodeagent/egress_audit.go
+  s_457cd36d83e241::t_6441887b50213d 69-82,87-89,101-103,115-120,132-133,135-137,194-195,200-201,212-221,253
+internal/nodeagent/egress_integrity.go
+  s_457cd36d83e241::t_8478425a6a8e71 76
+  s_457cd36d83e241::t_1aef6b2b71f6fe 100-126
+  s_457cd36d83e241::t_bf786b848eb36e 1-64,66-75,77-99
+  s_457cd36d83e241::t_0d3725afa0ea21 65,127-150
+internal/nodeagent/egress_restart_test.go
+  s_457cd36d83e241::t_7d986e51d71978 6-7
+  s_457cd36d83e241::t_10fb75e616d2b6 36,56,58,62-67,107-112,160-197
+  s_457cd36d83e241::t_d061d779f2ce98 272
+  s_457cd36d83e241::t_803752be650eba 198,269,271,275,277-300
+  s_457cd36d83e241::t_4c761605e9ffac 199-237,267,276
+  s_457cd36d83e241::t_0065cb30e173ad 5,238-266,270,273
+  s_457cd36d83e241::t_2204332b7bca24 15,268,274,301-305
+cmd/vmm-helper/network_policy.go
+  s_457cd36d83e241::t_95fbf0a6759fed 205,207,212,215,218-229,393-402,406-407,409-411,413
+  s_457cd36d83e241::t_ac5cc18773d9a8 403-405
+  s_457cd36d83e241::t_2e5ff9c50af7a6 408
+  s_457cd36d83e241::t_555e180a5066f5 412
+  s_457cd36d83e241::t_d6522295a1aa41 414
+internal/vmm/firecracker/audit_errors_test.go
+  s_457cd36d83e241::t_0cfaf9eb05358c 5,16-18,38-40
+  s_457cd36d83e241::t_bd27950e412d3d 41
+internal/diagnostics/model.go
+  s_457cd36d83e241::t_41a7f2670550e2 91-102
+internal/nodeagent/placement.go
+  s_457cd36d83e241::t_32a9eae5333b7c 60,112-114,163-165,238-241,262-263,283,317,336
+cmd/vmm-helper/lifecycle.go
+  s_457cd36d83e241::t_3e662af6893c63 148
+internal/nodeagent/checkpoint_egress_test.go
+  s_457cd36d83e241::t_49800e5932ca66 5,29-32
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a403096a778ff38553b66580bd03ede023cba365",
+  "prompts": {},
+  "sessions": {
+    "s_457cd36d83e241": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c526-5492-7229-8234-be841fb0636d",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
