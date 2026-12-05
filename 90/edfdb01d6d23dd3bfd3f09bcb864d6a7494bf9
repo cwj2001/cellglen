@@ -1,0 +1,20 @@
+internal/egressdns/netlink_linux.go
+  h_80542e13e8372a 1-469
+internal/egressdns/netlink_linux_test.go
+  h_80542e13e8372a 1-275
+internal/egressdns/nft.go
+  h_80542e13e8372a 1-347
+internal/egressdns/nft_test.go
+  h_80542e13e8372a 1-247
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "90edfdb01d6d23dd3bfd3f09bcb864d6a7494bf9",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
