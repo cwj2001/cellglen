@@ -1,0 +1,44 @@
+docs/getting-started/quickstart.md
+  s_4b049c4addf445::t_f084d37af4ad97 16
+internal/cli/init_test.go
+  s_4b049c4addf445::t_b07058daadbae5 151-153,187-193,390-396
+internal/cli/init.go
+  s_4b049c4addf445::t_88522f7de5e690 286-288,836
+  s_4b049c4addf445::t_e5a6c2d8e5eb08 70-72,124-126,158-161,219-221,317-326,478-480,509-514,596,831-834,842,860-863
+docs/getting-started/installation.md
+  s_4b049c4addf445::t_c55d28d0aca6f1 87,89,92-94,97-98
+  s_4b049c4addf445::t_c8d57aadfb9735 74,95-96
+internal/cli/lifecycle_storage_test.go
+  s_4b049c4addf445::t_2641d39bcafa21 1-89
+internal/cli/lifecycle.go
+  s_4b049c4addf445::t_f6707df93b23ef 113-114,137,151,158-175,178
+cmd/deployment-check/local_profile_test.go
+  s_4b049c4addf445::t_79de6dc0763e98 102-115,170-171
+  s_8273a95aac49c1::t_92d20bac2f2ac2 172
+internal/cli/cli.go
+  s_4b049c4addf445::t_7822161ddc9106 34
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "fb95ba3e6428068e1890d34381177834d7447753",
+  "prompts": {},
+  "sessions": {
+    "s_4b049c4addf445": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "1abb72cd-e0f0-4537-9c7b-2a94e0876aa9",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_8273a95aac49c1": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "de8e05f8-6acc-469d-928f-3d29c1d5da0b",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
