@@ -1,0 +1,51 @@
+internal/checkpointstore/store.go
+  s_2a8bb2d0e41668::t_3c45b2e908f56b 63
+internal/vmm/firecracker/driver.go
+  s_2a8bb2d0e41668::t_cb5939e55e9418 126
+internal/checkpointstore/filesystem.go
+  s_2a8bb2d0e41668::t_798487a87173e0 76-150
+internal/vmm/firecracker/live_test.go
+  s_2a8bb2d0e41668::t_1607b45760ce01 156,330
+internal/checkpointstore/config_fields.go
+  s_2a8bb2d0e41668::t_45d611ede2effa 20,24
+  s_634dd0012a9765::t_3870fa16d4a351 25-26
+cmd/fc-template/main.go
+  s_2a8bb2d0e41668::t_1e847911222076 269,276
+internal/worker/fc_engine.go
+  s_2a8bb2d0e41668::t_7bd701ade357dc 416
+internal/worker/fc_config_test.go
+  s_2a8bb2d0e41668::t_8ab2ded9b8c1ad 53-119
+  s_2a8bb2d0e41668::t_2af61f81ab1c97 3-10
+internal/checkpointstore/config.go
+  s_2a8bb2d0e41668::t_0171f5a0e1a2af 10,24,26-30,52-56,59-70,76-80,84,110,119-120,122-124,128
+internal/checkpointstore/types.go
+  s_2a8bb2d0e41668::t_22c6ad8dd9909c 20-24,34-36
+internal/checkpointstore/store_test.go
+  s_2a8bb2d0e41668::t_756260332030cb 18,105-111,162-189
+  s_2a8bb2d0e41668::t_5f4a4b95a84b2d 12,190,639-859
+  s_2a8bb2d0e41668::t_2b9dc29ff2eb13 860
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8328ebb60cd09b2cbf414db557850788163da203",
+  "prompts": {},
+  "sessions": {
+    "s_2a8bb2d0e41668": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "15435a45-0eac-442a-8847-7b056966e091",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_634dd0012a9765": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "f4a94a0d-10be-4f13-b84f-3e0490deb592",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
