@@ -1,0 +1,35 @@
+internal/server/controller_http_test.go
+  s_a89da1666f69a0::t_894380ea3393bc 1259,1261-1263,1273-1277
+  s_a89da1666f69a0::t_3675ed6cd10312 1227,1258,1260,1264-1272,1278-1281
+  s_a89da1666f69a0::t_2dbef32e8578ef 1228-1257
+docs/reference/compatibility.md
+  s_a89da1666f69a0::t_c5c6c639b3fe5a 20,28,30,32-33,35,37,44-48,54-57,67,88
+docs/guides/pty-and-watch.md
+  s_a89da1666f69a0::t_f82d04ebb6e3b9 5,17,22
+ROADMAP.md
+  s_a89da1666f69a0::t_c640893016e012 13
+internal/envd/server_test.go
+  s_a89da1666f69a0::t_c0621207d6ab30 565-578,580-584
+internal/server/server.go
+  s_a89da1666f69a0::t_b1d1cd8ac7409d 4,329-347,375
+internal/envd/filesystem.go
+  s_a89da1666f69a0::t_8adc7bb7196ec0 587,599,609,624
+docs/reference/limits.md
+  s_a89da1666f69a0::t_ad4062384888b2 14
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f0bb0d4c3430eda20e12b01b72ba92a85e8f3475",
+  "prompts": {},
+  "sessions": {
+    "s_a89da1666f69a0": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7566dab8-899d-418d-acc2-15249d3817a7",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
