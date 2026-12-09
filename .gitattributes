@@ -1,0 +1,3 @@
+# Unified-diff context markers precede blank lines and Go indentation.
+# These are patch syntax, not whitespace in the applied source files.
+*.patch whitespace=-blank-at-eol,-space-before-tab

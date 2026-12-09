@@ -1,0 +1,10 @@
+flowchart TB
+    accTitle: One controller and one execution node
+    accDescr: The application sends management requests to sandboxd. PostgreSQL holds controller policy. The node owns execution and starts a guest from a pristine Full template. The guest may read an external dataset. Local mode embeds the node service in sandboxd instead.
+    %% Sources: internal/server/server.go:145-166; internal/server/nodes.go:115-197; internal/worker/config.go:3-14; internal/server/server.go:392-407
+    app["Application"] -->|"management HTTPS"| controller["Controller<br/>sandboxd"]
+    controller -->|"policy"| postgres["PostgreSQL"]
+    controller -->|"private role mTLS"| node["Execution node<br/>node-agent + native runtime"]
+    template["Pristine Full template"] -->|"starting artifact"| node
+    node -->|"starts and owns"| guest["Guest VM<br/>envd + private disk"]
+    guest -->|"optional read-only mount"| dataset["External dataset"]

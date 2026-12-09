@@ -1,0 +1,200 @@
+package worker
+
+import (
+	"context"
+	"errors"
+	"math"
+	"testing"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/diagnostics"
+)
+
+func TestOvercommittedMemoryBudgetDoesNotOverflow(t *testing.T) {
+	n, _ := diagnosticResourcePool(t)
+	n.mu.Lock()
+	n.committed = math.MaxInt64
+	_, uncredited := n.prospectiveBudgetLocked(0)
+	_, credited := n.prospectiveBudgetLocked(math.MaxInt64)
+	pool := n.cfg.MemoryPoolBytes
+	n.publishCapacityLocked()
+	n.mu.Unlock()
+	if uncredited != pool-math.MaxInt64 || uncredited >= 0 || credited != pool {
+		t.Fatalf("overcommitment wrapped headroom: uncredited=%d credited=%d pool=%d", uncredited, credited, pool)
+	}
+	if a := n.Admission(1, 1<<20); a.Accepting || a.AvailableMemoryBytes != uncredited {
+		t.Fatalf("extreme overcommitment admitted new work: %+v", a)
+	}
+	for _, observe := range []func(context.Context) diagnostics.Capacity{n.ObserveCapacity, n.DiagnosticSnapshot} {
+		capacity := observe(context.Background())
+		if capacity.Availability != "available" || capacity.AvailableMemoryBytes != 0 || capacity.CommittedMemoryBytes != math.MaxInt64 {
+			t.Fatalf("overcommitment became invalid instead of full: %+v", capacity)
+		}
+	}
+}
+
+func TestCachedCapacityRemainsUsableWhileResidentSQLIsBusy(t *testing.T) {
+	n, _ := diagnosticResourcePool(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	n.db.SetMaxOpenConns(1)
+	conn, err := n.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	observed := make(chan diagnostics.Capacity, 1)
+	go func() { observed <- n.ObserveCapacity(ctx) }()
+	select {
+	case snapshot := <-observed:
+		if snapshot.Availability != "available" || snapshot.Stale || snapshot.AvailableCPUMilli != 4000 || snapshot.AvailableMemoryBytes != 2<<30 || snapshot.TrackedResidents != nil {
+			t.Fatalf("busy resident SQL changed independent cached headroom: %+v", snapshot)
+		}
+	case <-ctx.Done():
+		t.Fatal("cached resource observation waited for a resident SQL connection")
+	}
+}
+
+func TestCachedCapacityClampsDeficitsWithoutChangingSignedAdmission(t *testing.T) {
+	n, _ := diagnosticResourcePool(t)
+	claim := acquireResource(t, n, "pending", 1000, 1<<30)
+	n.mu.Lock()
+	n.frame.freeCPU = 999
+	n.frame.memory = systemReserveBytes + (1 << 30) - 1
+	n.publishCapacityLocked()
+	n.mu.Unlock()
+	before := n.Admission(1, 1)
+	if before.Accepting || before.AvailableCPU != -1 || before.AvailableMemoryBytes != -1 {
+		t.Fatalf("admission lost signed startup deficits: %+v", before)
+	}
+	for _, observe := range []func(context.Context) diagnostics.Capacity{n.ObserveCapacity, n.DiagnosticSnapshot} {
+		cached := observe(context.Background())
+		assertResourceDiagnosticSafe(t, cached)
+		if cached.Availability != "available" || cached.AvailableCPUMilli != 0 || cached.AvailableMemoryBytes != 0 || cached.CommittedMemoryBytes != 1<<30 || cached.PendingMemoryBytes != 1<<30 || cached.ClaimedCPUMilli != 1000 {
+			t.Fatalf("diagnostic projection exposed negative headroom or lost pending accounting: %+v", cached)
+		}
+	}
+	if after := n.Admission(1, 1); after != before {
+		t.Fatalf("nonnegative diagnostics changed signed admission: before=%+v after=%+v", before, after)
+	}
+	finishResource(t, claim, false, false)
+}
+
+func TestCachedCapacityRemainsAvailableWhileAdmissionMutexIsHeld(t *testing.T) {
+	n, _ := diagnosticResourcePool(t)
+	claim := acquireResource(t, n, "starting", 1000, 512<<20)
+	defer finishResource(t, claim, false, false)
+	held, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		n.mu.Lock()
+		close(held)
+		<-release
+		n.mu.Unlock()
+		close(done)
+	}()
+	<-held
+	defer func() { close(release); <-done }()
+	observed := make(chan PlacementCapacityObservation, 1)
+	go func() { observed <- n.ObservePlacementCapacity(context.Background()) }()
+	select {
+	case observation := <-observed:
+		c := observation.Capacity
+		if c.Availability != "available" || c.Stale || c.CommittedMemoryBytes != 512<<20 || c.PendingMemoryBytes != 512<<20 || c.ClaimedCPUMilli != 1000 || c.AvailableCPUMilli != 3000 || c.AvailableMemoryBytes != 1536<<20 || c.Waiting != 0 || observation.ActiveStartupClaims != 1 || observation.ResourceEpoch == "" || observation.ResourceSequence == 0 {
+			t.Fatalf("contended admission hid consistent usable capacity: %+v", observation)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("capacity observation joined the admission mutex queue")
+	}
+}
+
+func TestContendedCapacityStillRejectsInvalidPublishedEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, availability, reason string
+		mutate                     func(*NodeResources)
+	}{
+		{"stale", "partial", "resource_stale", func(n *NodeResources) { n.frame.at = time.Now().Add(-4 * n.cadence) }},
+		{"ledger", "partial", "ledger_unavailable", func(n *NodeResources) { n.ledgerErr = errors.New("ledger unavailable") }},
+		{"future-clock", "unavailable", "resource_unavailable", func(n *NodeResources) { n.frame.at = time.Now().Add(time.Hour) }},
+		{"invalid-pending", "unavailable", "resource_unavailable", func(n *NodeResources) { n.pending = 1 }},
+		{"invalid-claims", "unavailable", "resource_unavailable", func(n *NodeResources) { n.cpu = 1000 }},
+		{"invalid-denominator", "unavailable", "resource_unavailable", func(n *NodeResources) { n.frame.capacity = 0 }},
+		{"sequence-exhausted", "unavailable", "resource_unavailable", func(n *NodeResources) { n.placementSequence.Store(math.MaxUint64) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, _ := diagnosticResourcePool(t)
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			tc.mutate(n)
+			n.publishCapacityLocked()
+			observed := make(chan PlacementCapacityObservation, 1)
+			go func() { observed <- n.ObservePlacementCapacity(context.Background()) }()
+			select {
+			case observation := <-observed:
+				c := observation.Capacity
+				if c.Availability != tc.availability || c.ReasonCode != tc.reason || observation.ResourceEpoch != "" || observation.ResourceSequence != 0 || observation.ActiveStartupClaims != 0 {
+					t.Fatalf("contended read advertised invalid placement evidence: %+v", observation)
+				}
+				if (tc.name == "stale" || tc.name == "ledger") && n.ObserveCapacity(context.Background()).ReasonCode != tc.reason {
+					t.Fatal("cached diagnostics lost the published authority failure")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("invalid capacity read joined the admission mutex queue")
+			}
+		})
+	}
+}
+
+func TestCapacityTracksAcquireBlockedOnLedgerAndFinish(t *testing.T) {
+	n, _ := diagnosticResourcePool(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	conn, err := n.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	type acquired struct {
+		claim *StartupClaim
+		err   error
+	}
+	result := make(chan acquired, 1)
+	go func() {
+		claim, err := n.Acquire(ctx, "ledger-waiter", "/owned/home", 1000, 512<<20)
+		result <- acquired{claim, err}
+	}()
+	for {
+		observation := n.ObservePlacementCapacity(ctx)
+		c := observation.Capacity
+		if c.Waiting == 1 {
+			if c.Availability != "available" || c.CommittedMemoryBytes != 0 || c.PendingMemoryBytes != 0 || c.ClaimedCPUMilli != 0 || c.AvailableCPUMilli != 4000 || c.AvailableMemoryBytes != 2<<30 || observation.ActiveStartupClaims != 0 {
+				t.Fatalf("ledger wait hid queued but unreserved capacity: %+v", observation)
+			}
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("queued Acquire never published its usable capacity")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	conn.Close()
+	var claim *StartupClaim
+	select {
+	case acquired := <-result:
+		if acquired.err != nil {
+			t.Fatal(acquired.err)
+		}
+		claim = acquired.claim
+	case <-ctx.Done():
+		t.Fatal("Acquire did not finish after releasing the ledger")
+	}
+	c := n.ObservePlacementCapacity(ctx)
+	if c.Capacity.Waiting != 0 || c.Capacity.CommittedMemoryBytes != 512<<20 || c.Capacity.PendingMemoryBytes != 512<<20 || c.Capacity.ClaimedCPUMilli != 1000 || c.ActiveStartupClaims != 1 {
+		t.Fatalf("durable Acquire did not publish its reservation: %+v", c)
+	}
+	finishResource(t, claim, false, false)
+	c = n.ObservePlacementCapacity(ctx)
+	if c.Capacity.Availability != "available" || c.Capacity.CommittedMemoryBytes != 0 || c.Capacity.PendingMemoryBytes != 0 || c.Capacity.ClaimedCPUMilli != 0 || c.Capacity.AvailableCPUMilli != 4000 || c.Capacity.AvailableMemoryBytes != 2<<30 || c.ActiveStartupClaims != 0 {
+		t.Fatalf("Finish retained phantom reservations: %+v", c)
+	}
+}

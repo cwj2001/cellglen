@@ -1,0 +1,129 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+)
+
+const maxResponse = 4 << 20
+
+// newClient never imports proxy/key-log environment or shares credential state
+// between management, role and sandbox data requests.
+func newClient(p profile, authority string) (*http.Client, string, error) {
+	ca, e := trustRead(p.CAFile)
+	if e != nil {
+		return nil, "", e
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(ca) {
+		return nil, "", hintErr("CA file contains no valid PEM certificate: " + safePathForDiag(p.CAFile))
+	}
+	tc := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}
+	key := ""
+	switch authority {
+	case "role":
+		cert, e := privateRead(p.OperatorTLS.CertFile)
+		if e != nil {
+			return nil, "", e
+		}
+		priv, e := privateRead(p.OperatorTLS.KeyFile)
+		if e != nil {
+			return nil, "", e
+		}
+		pair, e := tls.X509KeyPair(cert, priv)
+		if e != nil {
+			return nil, "", hintErr("operator TLS cert/key pair is invalid or mismatched")
+		}
+		tc.Certificates = []tls.Certificate{pair}
+	case "management":
+		b, e := privateRead(p.ManagementKeyFile)
+		if e != nil {
+			return nil, "", e
+		}
+		key = strings.TrimSpace(string(b))
+		if key == "" || strings.ContainsAny(key, "\r\n\x00") {
+			return nil, "", hintErr("management API key file is empty or contains invalid characters")
+		}
+	case "data":
+	default:
+		return nil, "", errInput
+	}
+	t := &http.Transport{Proxy: nil, TLSClientConfig: tc, DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext, TLSHandshakeTimeout: 5 * time.Second, ResponseHeaderTimeout: time.Duration(p.Timeout) * time.Second, MaxResponseHeaderBytes: 64 << 10, DisableKeepAlives: true}
+	return &http.Client{Transport: t, Timeout: time.Duration(p.Timeout) * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, key, nil
+}
+func closeClient(c *http.Client) { c.CloseIdleConnections() }
+func decodeResponse(b []byte) (any, error) {
+	var data any
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.UseNumber()
+	if e := d.Decode(&data); e != nil {
+		return nil, e
+	}
+	var extra any
+	if d.Decode(&extra) != io.EOF {
+		return nil, errInput
+	}
+	return data, nil
+}
+func refusal(status int) int {
+	switch {
+	case status == 401 || status == 403:
+		return 3
+	case status == 404:
+		return 4
+	case status >= 500:
+		return 8
+	default:
+		return 5
+	}
+}
+func readRemote(ctx context.Context, p profile, path string, role, raw bool) (any, int, string, string, int) {
+	authority := "management"
+	if role {
+		authority = "role"
+	}
+	client, key, e := newClient(p, authority)
+	if e != nil {
+		return nil, 0, "invalid_credentials_or_trust", errorHint(e), 2
+	}
+	defer closeClient(client)
+	req, e := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(p.ManagementOrigin, "/")+path, nil)
+	if e != nil {
+		return nil, 0, "invalid_request", "", 2
+	}
+	if !role {
+		req.Header.Set("X-API-KEY", key)
+	}
+	resp, e := client.Do(req)
+	if e != nil {
+		return nil, 0, "observation_unavailable", "", 8
+	}
+	defer resp.Body.Close()
+	status := resp.StatusCode
+	if status < 200 || status >= 300 {
+		return nil, status, "remote_refusal", "", refusal(status)
+	}
+	b, e := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	if e != nil || len(b) > maxResponse {
+		return nil, status, "invalid_response", "", 8
+	}
+	if raw {
+		return string(b), status, "", "", 0
+	}
+	data, e := decodeResponse(b)
+	if e != nil {
+		return nil, status, "invalid_response", "", 8
+	}
+	if m, ok := data.(map[string]any); strings.HasPrefix(path, "/v1/diagnostics/") && ok && (m["availability"] == "partial" || m["availability"] == "unavailable") {
+		return data, status, "observation_partial_or_unavailable", "", 8
+	}
+	return data, status, "", "", 0
+}

@@ -1,0 +1,1412 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/cwj2001/cellglen/internal/datagateway"
+	"github.com/cwj2001/cellglen/internal/deploymentcheck"
+	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/server"
+	"github.com/cwj2001/cellglen/internal/store"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"github.com/cwj2001/cellglen/internal/worker"
+)
+
+const doctorHelp = `Usage: cellglen doctor [OPTIONS]
+
+Run unprivileged read-only host and deployment readiness checks.
+Automatically adapts to the role detected in --dir:
+  - local (sandboxd.json) & node-agent (node-agent.json): /dev/kvm, nftables,
+    fs.protected_hardlinks, reflink CoW, vmm-helper binary & policy, nosuid/noexec
+    stateDir, delegated cgroup v2, pinned Firecracker/vmlinux/envd, host FORWARD
+    policy check (Issue #158), and offline config validation.
+  - controller (controller.json) & data-gateway (data-gateway.json): skips KVM
+    checks and validates role config, TLS material, binaries, and systemd unit.
+
+Options:
+  --dir ABS_DIR            Optional deployment directory (local, node-agent, controller, or data-gateway)
+  --helper ABS_FILE        vmm-helper binary path (default: from config or /usr/local/bin/vmm-helper)
+  --helper-config ABS_FILE Installed helper policy JSON (default: /etc/cellglen/vmm-helper.json)
+  --firecracker ABS_FILE   Firecracker binary path (default: from config or /opt/cellglen/firecracker)
+  --kernel ABS_FILE        Guest vmlinux kernel path (default: from config or /opt/cellglen/vmlinux)
+  --envd ABS_FILE          Native envd binary path (auto-detected if omitted)
+`
+
+type doctorOptions struct {
+	dir          string
+	helper       string
+	helperConfig string
+	firecracker  string
+	kernel       string
+	envd         string
+}
+
+type doctorCheck struct {
+	Name     string `json:"name"`
+	Status   string `json:"status"` // "pass", "warn", "fail"
+	Required bool   `json:"required"`
+	Detail   string `json:"detail"`
+	Fix      string `json:"fix,omitempty"`
+}
+
+type doctorResult struct {
+	OK     bool          `json:"ok"`
+	Role   string        `json:"role,omitempty"`
+	Passed int           `json:"passed"`
+	Warned int           `json:"warned"`
+	Failed int           `json:"failed"`
+	Dir    string        `json:"dir,omitempty"`
+	Checks []doctorCheck `json:"checks"`
+}
+
+type fileMeta struct {
+	Exists bool
+	IsDir  bool
+	IsReg  bool
+	IsChar bool
+	IsLink bool
+	Mode   os.FileMode
+	UID    uint32
+	Size   int64
+}
+
+type doctorEnv struct {
+	lstat                func(string) (fileMeta, error)
+	statfsFlags          func(string) (int64, error)
+	readFile             func(string) ([]byte, error)
+	accessRW             func(string) error
+	lookTool             func(string) (string, error)
+	probeReflink         func(string) error
+	sha256File           func(string) (string, error)
+	geteuid              func() int
+	executable           func() (string, error)
+	checkDeploy          func(deploymentcheck.Options) deploymentcheck.Result
+	inspectForwardPolicy func() (string, bool)
+	readPostgresConfig   func(path, policy string) error
+}
+
+func defaultDoctorEnv() doctorEnv {
+	return doctorEnv{
+		lstat:        osLstatMeta,
+		statfsFlags:  osStatfsFlags,
+		readFile:     os.ReadFile,
+		accessRW:     func(p string) error { return unix.Access(p, unix.R_OK|unix.W_OK) },
+		lookTool:     locateSystemTool,
+		probeReflink: osProbeReflink,
+		sha256File: func(p string) (string, error) {
+			sum, _, exists, err := fileSHA256(p)
+			if err != nil {
+				return "", err
+			}
+			if !exists {
+				return "", os.ErrNotExist
+			}
+			return sum, nil
+		},
+		geteuid:              os.Geteuid,
+		executable:           os.Executable,
+		checkDeploy:          deploymentcheck.Check,
+		inspectForwardPolicy: osInspectForwardPolicy,
+		readPostgresConfig: func(path, policy string) error {
+			_, err := store.ReadPostgresConfigWithPolicy(path, policy)
+			return err
+		},
+	}
+}
+
+func osInspectForwardPolicy() (string, bool) {
+	runQuick := func(bin string, args ...string) (string, bool) {
+		p, err := locateSystemTool(bin)
+		if err != nil {
+			return "", false
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, p, args...).Output()
+		if err != nil {
+			return "", false
+		}
+		return string(out), true
+	}
+	sawAccept := false
+	if out, ok := runQuick("iptables", "-S", "FORWARD"); ok {
+		for _, line := range strings.Split(out, "\n") {
+			f := strings.Fields(line)
+			if len(f) >= 3 && f[0] == "-P" && f[1] == "FORWARD" {
+				if strings.EqualFold(f[2], "DROP") {
+					return "DROP", true
+				}
+				if strings.EqualFold(f[2], "ACCEPT") {
+					sawAccept = true
+				}
+			}
+		}
+	}
+	for _, args := range [][]string{
+		{"list", "chain", "ip", "filter", "FORWARD"},
+		{"list", "chain", "inet", "filter", "forward"},
+	} {
+		if out, ok := runQuick("nft", args...); ok {
+			lower := strings.ToLower(out)
+			if strings.Contains(lower, "policy drop") {
+				return "DROP", true
+			}
+			if strings.Contains(lower, "policy accept") {
+				sawAccept = true
+			}
+		}
+	}
+	if sawAccept {
+		return "ACCEPT", true
+	}
+	return "", false
+}
+
+func osLstatMeta(path string) (fileMeta, error) {
+	st, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fileMeta{}, nil
+		}
+		return fileMeta{}, err
+	}
+	var uid uint32
+	if raw, ok := st.Sys().(*syscall.Stat_t); ok {
+		uid = raw.Uid
+	}
+	mode := st.Mode()
+	return fileMeta{
+		Exists: true,
+		IsDir:  mode.IsDir(),
+		IsReg:  mode.IsRegular(),
+		IsChar: mode&os.ModeCharDevice != 0,
+		IsLink: mode&os.ModeSymlink != 0,
+		Mode:   mode.Perm(),
+		UID:    uid,
+		Size:   st.Size(),
+	}, nil
+}
+
+func osStatfsFlags(path string) (int64, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(path, &st); err != nil {
+		return 0, err
+	}
+	return int64(st.Flags), nil
+}
+
+func locateSystemTool(name string) (string, error) {
+	if p, err := exec.LookPath(name); err == nil {
+		return p, nil
+	}
+	for _, dir := range []string{"/usr/sbin", "/sbin", "/usr/bin", "/bin"} {
+		cand := filepath.Join(dir, name)
+		if isRegularExecutable(cand) {
+			return cand, nil
+		}
+	}
+	return "", fmt.Errorf("%s not found", name)
+}
+
+var errReflinkUnsupported = errors.New("filesystem lacks CoW reflink")
+
+func isReflinkUnsupportedErrno(err error) bool {
+	return errors.Is(err, syscall.EOPNOTSUPP) ||
+		errors.Is(err, syscall.ENOTSUP) ||
+		errors.Is(err, syscall.EINVAL) ||
+		errors.Is(err, syscall.ENOTTY) ||
+		errors.Is(err, syscall.EXDEV) ||
+		errors.Is(err, syscall.ENOSYS)
+}
+
+func osProbeReflink(dir string) error {
+	base := dir
+	for base != "/" && base != "." {
+		if st, err := os.Stat(base); err == nil && st.IsDir() {
+			break
+		}
+		base = filepath.Dir(base)
+	}
+	probeDir, err := os.MkdirTemp(base, ".cellglen-reflink-probe-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(probeDir)
+	srcPath := filepath.Join(probeDir, "src")
+	dstPath := filepath.Join(probeDir, "dst")
+	payload := []byte("cellglen-reflink-probe\n")
+	src, err := os.OpenFile(srcPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err := src.Write(payload); err != nil {
+		_ = src.Close()
+		return err
+	}
+	dst, err := os.OpenFile(dstPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		_ = src.Close()
+		return err
+	}
+	cloneErr := unix.IoctlFileClone(int(dst.Fd()), int(src.Fd()))
+	_ = dst.Close()
+	_ = src.Close()
+	if cloneErr == nil {
+		return nil
+	}
+	if !isReflinkUnsupportedErrno(cloneErr) {
+		return cloneErr
+	}
+	// Verify sparse copy fallback succeeds so unwritable/broken filesystems still fail hard.
+	fallbackPath := filepath.Join(probeDir, "fallback")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := exec.CommandContext(ctx, "cp", "--reflink=auto", "--sparse=always", "--", srcPath, fallbackPath).Run(); err != nil {
+		return fmt.Errorf("sparse copy fallback failed: %w", err)
+	}
+	got, err := os.ReadFile(fallbackPath)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(got, payload) {
+		return errors.New("sparse copy fallback verification mismatch")
+	}
+	return fmt.Errorf("%w: %v", errReflinkUnsupported, cloneErr)
+}
+
+func parseDoctorArgs(args []string) (doctorOptions, helpKind, error) {
+	var o doctorOptions
+	if hk := checkSubHelp(args); hk != helpNone {
+		return o, hk, nil
+	}
+	f := flags("doctor")
+	f.StringVar(&o.dir, "dir", "", "")
+	f.StringVar(&o.helper, "helper", "", "")
+	f.StringVar(&o.helperConfig, "helper-config", firecracker.JailConfigPath, "")
+	f.StringVar(&o.firecracker, "firecracker", "", "")
+	f.StringVar(&o.kernel, "kernel", "", "")
+	f.StringVar(&o.envd, "envd", "", "")
+	if err := f.Parse(args); err != nil {
+		return o, helpNone, flagParseHint(err)
+	}
+	if f.NArg() != 0 {
+		return o, helpNone, hintErr("unexpected positional argument")
+	}
+	for _, p := range []string{o.dir, o.helper, o.helperConfig, o.firecracker, o.kernel, o.envd} {
+		if p != "" && !isCanonicalAbs(p) {
+			return o, helpNone, hintErr("path flags must be absolute canonical paths")
+		}
+	}
+	return o, helpNone, nil
+}
+
+func runDoctor(_ context.Context, args []string, mode string, out, diag io.Writer) int {
+	opts, hk, err := parseDoctorArgs(args)
+	if hk == helpAdv {
+		return writeHelp(out, doctorHelp)
+	}
+	if hk == helpPrimary {
+		return writeHelp(out, doctorPrimaryHelp)
+	}
+	emitDoc := func(data any, code, hint string, exit int) int {
+		r := envelope{SchemaVersion: 1, Command: "doctor", Status: "succeeded", Data: data}
+		if code != "" {
+			r.Status = "failed"
+			r.Error = &safeError{code}
+		}
+		var e error
+		switch mode {
+		case "json":
+			e = json.NewEncoder(out).Encode(r)
+		case "table":
+			if res, ok := data.(doctorResult); ok {
+				e = writeDoctorTable(out, res)
+			} else if code != "" {
+				e = writeDiagError(diag, code, hint)
+			}
+		default:
+			_, _ = fmt.Fprintln(diag, "unsupported_output")
+			return 2
+		}
+		if e != nil {
+			return 1
+		}
+		return exit
+	}
+	if mode != "table" && mode != "json" {
+		return emitDoc(nil, "unsupported_output", "", 2)
+	}
+	if err != nil {
+		return emitDoc(nil, "invalid_arguments", errorHint(err), 2)
+	}
+	res := executeDoctor(opts, defaultDoctorEnv())
+	if !res.OK {
+		return emitDoc(res, "host_not_ready", "", 1)
+	}
+	return emitDoc(res, "", "", 0)
+}
+
+func writeDoctorTable(out io.Writer, res doctorResult) error {
+	var b strings.Builder
+	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
+	for _, c := range res.Checks {
+		tag := "[PASS]"
+		switch c.Status {
+		case "warn":
+			tag = "[WARN]"
+		case "fail":
+			tag = "[FAIL]"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", tag, c.Name, c.Detail)
+		if c.Fix != "" && c.Status != "pass" {
+			fmt.Fprintf(tw, "\t\tfix: %s\n", c.Fix)
+		}
+	}
+	_ = tw.Flush()
+	fmt.Fprintf(&b, "\nDoctor summary: %d passed, %d warnings, %d failed\n", res.Passed, res.Warned, res.Failed)
+	_, err := io.WriteString(out, b.String())
+	return err
+}
+
+func parseFiniteCPUMax(raw string) (uint64, uint64, bool) {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) != 2 || fields[0] == "max" {
+		return 0, 0, false
+	}
+	quota, err1 := strconv.ParseUint(fields[0], 10, 64)
+	period, err2 := strconv.ParseUint(fields[1], 10, 64)
+	if err1 != nil || err2 != nil || quota < 1000 || period < 1000 || period > 1000000 {
+		return 0, 0, false
+	}
+	return quota, period, true
+}
+
+func detectDoctorRole(dir string, env doctorEnv) (string, string, string, []string) {
+	candidates := []struct {
+		role     string
+		cfgFile  string
+		unitName string
+	}{
+		{"local", "sandboxd.json", "cellglen-local.service"},
+		{"node-agent", "node-agent.json", "cellglen-node-agent.service"},
+		{"controller", "controller.json", "cellglen-controller.service"},
+		{"data-gateway", "data-gateway.json", "cellglen-data-gateway.service"},
+	}
+	var roles []string
+	var role, cfgPath, unitName string
+	for _, c := range candidates {
+		p := filepath.Join(dir, "config", c.cfgFile)
+		exists := false
+		if m, err := env.lstat(p); err == nil && m.Exists && !m.IsDir {
+			exists = true
+		} else if _, err := env.readFile(p); err == nil {
+			exists = true
+		}
+		if exists {
+			roles = append(roles, c.role)
+			role = c.role
+			cfgPath = p
+			unitName = c.unitName
+		}
+	}
+	if len(roles) == 1 {
+		return role, cfgPath, unitName, roles
+	}
+	if len(roles) > 1 {
+		return "", "", "", roles
+	}
+	return "local", filepath.Join(dir, "config", "sandboxd.json"), "cellglen-local.service", nil
+}
+
+func summarizeDoctor(dir, role string, checks []doctorCheck) doctorResult {
+	res := doctorResult{OK: true, Role: role, Dir: dir, Checks: checks}
+	for _, c := range checks {
+		switch c.Status {
+		case "pass":
+			res.Passed++
+		case "warn":
+			res.Warned++
+		case "fail":
+			res.Failed++
+			if c.Required {
+				res.OK = false
+			}
+		}
+	}
+	return res
+}
+
+func checkDoctorForwardPolicy(env doctorEnv) doctorCheck {
+	if env.inspectForwardPolicy != nil {
+		if policy, ok := env.inspectForwardPolicy(); ok {
+			if strings.EqualFold(policy, "DROP") {
+				return doctorCheck{
+					Name:     "host_forward_policy",
+					Status:   "warn",
+					Required: false,
+					Detail:   "host FORWARD chain policy is DROP (common when Docker is installed); permitted N1 sandbox egress may be dropped (see Issue #158)",
+					Fix:      "Allow cgv+ interfaces in host FORWARD chain (e.g. sudo iptables -I FORWARD -i cgv+ -j ACCEPT && sudo iptables -I FORWARD -o cgv+ -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT)",
+				}
+			}
+			return doctorCheck{
+				Name:     "host_forward_policy",
+				Status:   "pass",
+				Required: false,
+				Detail:   "host FORWARD chain policy is " + strings.ToUpper(policy),
+			}
+		}
+	}
+	if m, err := env.lstat("/sys/class/net/docker0"); err == nil && m.Exists {
+		return doctorCheck{
+			Name:     "host_forward_policy",
+			Status:   "warn",
+			Required: false,
+			Detail:   "docker0 bridge detected and host FORWARD policy unreadable without root; Docker commonly sets FORWARD policy to DROP, which can drop permitted N1 sandbox egress (see Issue #158)",
+			Fix:      "Verify with: sudo iptables -S FORWARD (or sudo nft list ruleset); if policy is DROP, allow cgv+ forwarding",
+		}
+	}
+	return doctorCheck{
+		Name:     "host_forward_policy",
+		Status:   "pass",
+		Required: false,
+		Detail:   "host FORWARD policy not observable without root (no docker0 bridge detected)",
+	}
+}
+
+func checkDoctorRoleBinary(name, binName, defaultPath string, env doctorEnv) doctorCheck {
+	binPath := defaultPath
+	m, err := env.lstat(binPath)
+	if err != nil || !m.Exists {
+		if found, lerr := env.lookTool(binName); lerr == nil && found != "" {
+			binPath = found
+			m, err = env.lstat(binPath)
+		}
+	}
+	if err != nil || !m.Exists || !m.IsReg || m.IsLink {
+		return doctorCheck{
+			Name:     name,
+			Status:   "warn",
+			Required: false,
+			Detail:   binPath + " not found",
+			Fix:      "Install CellGlen binaries via scripts/install.sh",
+		}
+	}
+	if m.Mode&0111 == 0 {
+		return doctorCheck{
+			Name:     name,
+			Status:   "fail",
+			Required: true,
+			Detail:   binPath + " is not executable",
+			Fix:      "sudo chmod 0755 " + binPath,
+		}
+	}
+	return doctorCheck{
+		Name:     name,
+		Status:   "pass",
+		Required: true,
+		Detail:   binPath + " available",
+	}
+}
+
+func checkDoctorTLSFiles(name string, files nodeagent.TLSFiles, expectedCN string, env doctorEnv) doctorCheck {
+	for _, p := range []string{files.CertFile, files.KeyFile, files.CAFile} {
+		m, err := env.lstat(p)
+		if err != nil || !m.Exists || !m.IsReg || m.IsLink {
+			return doctorCheck{
+				Name:     name,
+				Status:   "fail",
+				Required: true,
+				Detail:   p + " missing or not a regular file",
+				Fix:      "Regenerate deployment TLS files via cellglen cluster init/controller-bundle/node-bundle/gateway-bundle",
+			}
+		}
+	}
+	km, _ := env.lstat(files.KeyFile)
+	if km.Mode&0077 != 0 {
+		return doctorCheck{
+			Name:     name,
+			Status:   "fail",
+			Required: true,
+			Detail:   fmt.Sprintf("%s must be mode 0600 (got %04o)", files.KeyFile, km.Mode),
+			Fix:      "chmod 0600 " + files.KeyFile,
+		}
+	}
+	if expectedCN != "" {
+		if _, err := nodeagent.ClientTLS(files, expectedCN); err != nil {
+			return doctorCheck{
+				Name:     name,
+				Status:   "fail",
+				Required: true,
+				Detail:   "TLS client identity validation failed for " + expectedCN,
+				Fix:      "Verify certificate CN, key permissions (0600), and CA chain",
+			}
+		}
+	}
+	return doctorCheck{
+		Name:     name,
+		Status:   "pass",
+		Required: true,
+		Detail:   "TLS cert, 0600 key, and CA valid",
+	}
+}
+
+func executeControllerDoctor(dir, cfgPath, unitName string, env doctorEnv) doctorResult {
+	var checks []doctorCheck
+	add := func(c doctorCheck) { checks = append(checks, c) }
+
+	raw, err := env.readFile(cfgPath)
+	if err != nil {
+		add(doctorCheck{
+			Name:     "controller_config",
+			Status:   "fail",
+			Required: true,
+			Detail:   cfgPath + " unreadable",
+			Fix:      "Run cellglen cluster init --dir " + dir + " ...",
+		})
+		return summarizeDoctor(dir, "controller", checks)
+	}
+	var cfg server.Config
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		add(doctorCheck{
+			Name:     "controller_config",
+			Status:   "fail",
+			Required: true,
+			Detail:   cfgPath + " failed strict JSON decode",
+			Fix:      "Inspect controller.json schema",
+		})
+		return summarizeDoctor(dir, "controller", checks)
+	}
+	cfg, err = server.NormalizeConfigFields(cfg)
+	if err != nil {
+		add(doctorCheck{
+			Name:     "controller_config",
+			Status:   "fail",
+			Required: true,
+			Detail:   cfgPath + " failed field validation: " + err.Error(),
+			Fix:      "Correct controller.json fields",
+		})
+		return summarizeDoctor(dir, "controller", checks)
+	}
+	add(doctorCheck{
+		Name:     "controller_config",
+		Status:   "pass",
+		Required: true,
+		Detail:   fmt.Sprintf("%s valid (cluster=%s, listen=%s)", cfgPath, cfg.ClusterID, cfg.Listen),
+	})
+
+	if cfg.TLS == nil {
+		add(doctorCheck{Name: "tls_material", Status: "fail", Required: true, Detail: "controller.json missing tls section", Fix: "Configure TLS in controller.json"})
+	} else {
+		add(checkDoctorTLSFiles("tls_material", *cfg.TLS, cfg.ControllerIdentity, env))
+	}
+
+	if cfg.PostgresDSNFile == "" {
+		add(doctorCheck{Name: "postgres_dsn_file", Status: "fail", Required: true, Detail: "controller.json missing postgresDsnFile", Fix: "Set postgresDsnFile in controller.json"})
+	} else {
+		pgPolicy, _ := store.NormalizeTLSPolicy(cfg.PostgresTLSPolicy)
+		readPG := env.readPostgresConfig
+		if readPG == nil {
+			readPG = func(path, policy string) error {
+				_, err := store.ReadPostgresConfigWithPolicy(path, policy)
+				return err
+			}
+		}
+		if err := readPG(cfg.PostgresDSNFile, pgPolicy); err != nil {
+			add(doctorCheck{
+				Name:     "postgres_dsn_file",
+				Status:   "fail",
+				Required: true,
+				Detail:   cfg.PostgresDSNFile + ": " + err.Error(),
+				Fix:      "Store a valid PostgreSQL URI matching postgresTlsPolicy=" + pgPolicy + " (strict: sslmode=verify-full remotely, or sslmode=disable strictly on loopback) in a caller-owned 0600 file inside a 0700 directory at " + cfg.PostgresDSNFile,
+			})
+		} else {
+			detail := cfg.PostgresDSNFile + " valid (private 0600, URI/TLS verified)"
+			if pgPolicy == store.PostgresTLSVerifyCA {
+				detail = cfg.PostgresDSNFile + " valid (private 0600, policy=verify-ca: verifies CA without hostname check)"
+			} else if pgPolicy == store.PostgresTLSInsecure {
+				detail = cfg.PostgresDSNFile + " valid under opt-in policy=insecure (private 0600)"
+			}
+			add(doctorCheck{Name: "postgres_dsn_file", Status: "pass", Required: true, Detail: detail})
+		}
+		if pgPolicy == store.PostgresTLSInsecure {
+			add(doctorCheck{
+				Name:     "postgres_tls_policy",
+				Status:   "warn",
+				Required: false,
+				Detail:   "postgresTlsPolicy is set to insecure (weakened PostgreSQL TLS verification; suitable only for temporary LAN testing/benchmarks, never production)",
+				Fix:      "Configure PostgreSQL TLS certificates and set postgresTlsPolicy to strict (default) or verify-ca in controller.json",
+			})
+		}
+	}
+
+	if len(cfg.Nodes) == 0 {
+		add(doctorCheck{
+			Name:     "cluster_nodes",
+			Status:   "warn",
+			Required: false,
+			Detail:   "no worker nodes registered yet in controller.json",
+			Fix:      "Run: cellglen cluster node-bundle --cluster-dir " + dir + " --node-id worker-1 --advertise <IP>:9443 --out /tmp/worker-1.tar.gz",
+		})
+	} else {
+		add(doctorCheck{
+			Name:     "cluster_nodes",
+			Status:   "pass",
+			Required: true,
+			Detail:   fmt.Sprintf("%d worker node(s) registered in controller.json", len(cfg.Nodes)),
+		})
+	}
+
+	add(checkDoctorRoleBinary("controller_binary", "cellglen", "/usr/local/bin/cellglen", env))
+	unitPath := filepath.Join(dir, "config", unitName)
+	if m, err := env.lstat(unitPath); err != nil || !m.Exists || !m.IsReg || m.IsLink {
+		add(doctorCheck{Name: "systemd_unit", Status: "warn", Required: false, Detail: unitPath + " not found", Fix: "Run cellglen cluster init"})
+	} else {
+		add(doctorCheck{Name: "systemd_unit", Status: "pass", Required: false, Detail: unitPath + " present"})
+	}
+
+	return summarizeDoctor(dir, "controller", checks)
+}
+
+func executeGatewayDoctor(dir, cfgPath, unitName string, env doctorEnv) doctorResult {
+	var checks []doctorCheck
+	add := func(c doctorCheck) { checks = append(checks, c) }
+
+	raw, err := env.readFile(cfgPath)
+	if err != nil {
+		add(doctorCheck{
+			Name:     "gateway_config",
+			Status:   "fail",
+			Required: true,
+			Detail:   cfgPath + " unreadable",
+			Fix:      "Run cellglen cluster join --bundle <gateway-bundle.tar.gz> --dir " + dir,
+		})
+		return summarizeDoctor(dir, "data-gateway", checks)
+	}
+	var cfg datagateway.Config
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		add(doctorCheck{Name: "gateway_config", Status: "fail", Required: true, Detail: cfgPath + " failed strict JSON decode", Fix: "Inspect data-gateway.json"})
+		return summarizeDoctor(dir, "data-gateway", checks)
+	}
+	cfg, err = datagateway.NormalizeConfigFields(cfg)
+	if err != nil {
+		add(doctorCheck{Name: "gateway_config", Status: "fail", Required: true, Detail: cfgPath + " failed field validation: " + err.Error(), Fix: "Inspect data-gateway.json"})
+		return summarizeDoctor(dir, "data-gateway", checks)
+	}
+	add(doctorCheck{
+		Name:     "gateway_config",
+		Status:   "pass",
+		Required: true,
+		Detail:   fmt.Sprintf("%s valid (cluster=%s, listen=%s, nodes=%d)", cfgPath, cfg.ClusterID, cfg.Listen, len(cfg.Nodes)),
+	})
+
+	// Verify both internal mTLS and public TLS material.
+	tlsChk := checkDoctorTLSFiles("tls_material", cfg.TLS, cfg.GatewayIdentity, env)
+	if tlsChk.Status == "pass" {
+		for _, p := range []string{cfg.PublicTLS.CertFile, cfg.PublicTLS.KeyFile} {
+			m, err := env.lstat(p)
+			if err != nil || !m.Exists || !m.IsReg || m.IsLink {
+				tlsChk = doctorCheck{Name: "tls_material", Status: "fail", Required: true, Detail: p + " missing or not a regular file", Fix: "Re-extract gateway bundle"}
+				break
+			}
+		}
+		if tlsChk.Status == "pass" {
+			if km, _ := env.lstat(cfg.PublicTLS.KeyFile); km.Mode&0077 != 0 {
+				tlsChk = doctorCheck{Name: "tls_material", Status: "fail", Required: true, Detail: fmt.Sprintf("%s must be mode 0600 (got %04o)", cfg.PublicTLS.KeyFile, km.Mode), Fix: "chmod 0600 " + cfg.PublicTLS.KeyFile}
+			} else if _, err := tls.LoadX509KeyPair(cfg.PublicTLS.CertFile, cfg.PublicTLS.KeyFile); err != nil {
+				tlsChk = doctorCheck{Name: "tls_material", Status: "fail", Required: true, Detail: "gateway publicTls cert/key pair invalid", Fix: "Regenerate gateway bundle"}
+			}
+		}
+	}
+	add(tlsChk)
+
+	var pending []string
+	for _, n := range cfg.Nodes {
+		if strings.HasPrefix(n.Incarnation, "pending-") {
+			pending = append(pending, n.ID)
+		}
+	}
+	if len(pending) > 0 {
+		add(doctorCheck{
+			Name:     "gateway_nodes",
+			Status:   "warn",
+			Required: false,
+			Detail:   fmt.Sprintf("node(s) [%s] still have pending incarnations (fail-closed until pinned)", strings.Join(pending, ", ")),
+			Fix:      "After worker nodes are registered, get incarnations via 'cellglen node list' and regenerate gateway-bundle with --node-incarnation <id>=<incarnation>",
+		})
+	} else {
+		add(doctorCheck{Name: "gateway_nodes", Status: "pass", Required: true, Detail: fmt.Sprintf("%d pinned node incarnation(s) configured", len(cfg.Nodes))})
+	}
+
+	add(checkDoctorRoleBinary("gateway_binary", "cellglen", "/usr/local/bin/cellglen", env))
+	unitPath := filepath.Join(dir, "config", unitName)
+	if m, err := env.lstat(unitPath); err != nil || !m.Exists || !m.IsReg || m.IsLink {
+		add(doctorCheck{Name: "systemd_unit", Status: "warn", Required: false, Detail: unitPath + " not found", Fix: "Re-extract gateway bundle"})
+	} else {
+		add(doctorCheck{Name: "systemd_unit", Status: "pass", Required: false, Detail: unitPath + " present"})
+	}
+
+	return summarizeDoctor(dir, "data-gateway", checks)
+}
+
+func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
+	role := ""
+	var roleCfgPath string
+	if opts.dir != "" {
+		var unitName string
+		var matchedRoles []string
+		role, roleCfgPath, unitName, matchedRoles = detectDoctorRole(opts.dir, env)
+		if len(matchedRoles) > 1 {
+			return summarizeDoctor(opts.dir, "", []doctorCheck{{
+				Name:     "deployment_role",
+				Status:   "fail",
+				Required: true,
+				Detail:   fmt.Sprintf("ambiguous deployment directory %s contains multiple role configs (%s)", opts.dir, strings.Join(matchedRoles, ", ")),
+				Fix:      "Keep exactly one role config (sandboxd.json, node-agent.json, controller.json, or data-gateway.json) per deployment directory",
+			}})
+		}
+		if role == "controller" {
+			return executeControllerDoctor(opts.dir, roleCfgPath, unitName, env)
+		}
+		if role == "data-gateway" {
+			return executeGatewayDoctor(opts.dir, roleCfgPath, unitName, env)
+		}
+	}
+
+	pinned, _ := decodePinnedArtifacts(embeddedArtifactsJSON)
+
+	helperPath := "/usr/local/bin/vmm-helper"
+	stateDir := "/var/lib/cellglen-vmm"
+	cgroupRoot := "/sys/fs/cgroup/cellglen-workload"
+	expectedNodeUID := uint32(env.geteuid())
+	fcPath := "/opt/cellglen/firecracker"
+	kernelPath := "/opt/cellglen/vmlinux"
+	reflinkTarget := os.TempDir()
+	if reflinkTarget == "" {
+		reflinkTarget = "/tmp"
+	}
+
+	// Read candidate deployment config from --dir if present (best-effort to select exact target paths).
+	var initSandboxd server.Config
+	var hasInitSandboxd bool
+	var initNode nodeagent.Config
+	var hasInitNode bool
+	if opts.dir != "" {
+		reflinkTarget = filepath.Join(opts.dir, "home")
+		if role == "node-agent" {
+			if raw, err := env.readFile(roleCfgPath); err == nil {
+				if json.Unmarshal(raw, &initNode) == nil {
+					hasInitNode = true
+					if isCanonicalAbs(initNode.Worker.Helper) {
+						helperPath = initNode.Worker.Helper
+					}
+					if isCanonicalAbs(initNode.Worker.Firecracker) {
+						fcPath = initNode.Worker.Firecracker
+					}
+					if isCanonicalAbs(initNode.Worker.Kernel) {
+						kernelPath = initNode.Worker.Kernel
+					}
+					if isCanonicalAbs(initNode.Worker.Home) {
+						reflinkTarget = initNode.Worker.Home
+					}
+					if initNode.NodeResources.RuntimeCPU != nil && isCanonicalAbs(initNode.NodeResources.RuntimeCPU.Root) {
+						cgroupRoot = initNode.NodeResources.RuntimeCPU.Root
+					}
+				}
+			}
+		} else {
+			if raw, err := env.readFile(filepath.Join(opts.dir, "config", "sandboxd.json")); err == nil {
+				if json.Unmarshal(raw, &initSandboxd) == nil {
+					hasInitSandboxd = true
+					if isCanonicalAbs(initSandboxd.Worker.Helper) {
+						helperPath = initSandboxd.Worker.Helper
+					}
+					if isCanonicalAbs(initSandboxd.Worker.Firecracker) {
+						fcPath = initSandboxd.Worker.Firecracker
+					}
+					if isCanonicalAbs(initSandboxd.Worker.Kernel) {
+						kernelPath = initSandboxd.Worker.Kernel
+					}
+					if isCanonicalAbs(initSandboxd.Worker.Home) {
+						reflinkTarget = initSandboxd.Worker.Home
+					}
+					if initSandboxd.NodeResources.RuntimeCPU != nil && isCanonicalAbs(initSandboxd.NodeResources.RuntimeCPU.Root) {
+						cgroupRoot = initSandboxd.NodeResources.RuntimeCPU.Root
+					}
+				}
+			}
+		}
+		if raw, err := env.readFile(filepath.Join(opts.dir, "config", "vmm-helper.json")); err == nil {
+			if jc, err := firecracker.DecodeJailConfig(raw); err == nil {
+				stateDir = jc.StateDir
+				cgroupRoot = jc.CgroupRoot
+				expectedNodeUID = uint32(jc.NodeUID)
+				fcPath = jc.Firecracker
+				kernelPath = jc.Kernel
+				reflinkTarget = jc.Home
+			}
+		}
+	}
+
+	hostSetupFix := "sudo cellglen host setup --dir <INIT_DIR>"
+	if opts.dir != "" {
+		hostSetupFix = "sudo cellglen host setup --dir " + opts.dir
+	}
+
+	// Inspect installed /etc/cellglen/vmm-helper.json first so its fields guide stateDir/cgroup/home checks.
+	helperCfgPath := opts.helperConfig
+	var helperCfgCheck doctorCheck
+	var hasJail bool
+	var jailCredentialRoutes []string
+	if m, err := env.lstat(helperCfgPath); err != nil || !m.Exists || !m.IsReg || m.IsLink {
+		helperCfgCheck = doctorCheck{
+			Name:     "vmm_helper_config",
+			Status:   "fail",
+			Required: true,
+			Detail:   helperCfgPath + " missing or not a regular file",
+			Fix:      hostSetupFix,
+		}
+	} else if m.UID != 0 || m.Mode&0022 != 0 {
+		helperCfgCheck = doctorCheck{
+			Name:     "vmm_helper_config",
+			Status:   "fail",
+			Required: true,
+			Detail:   fmt.Sprintf("%s must be root-owned and not group/world writable (uid=%d mode=%04o)", helperCfgPath, m.UID, m.Mode),
+			Fix:      hostSetupFix,
+		}
+	} else if raw, err := env.readFile(helperCfgPath); err != nil {
+		helperCfgCheck = doctorCheck{
+			Name:     "vmm_helper_config",
+			Status:   "fail",
+			Required: true,
+			Detail:   helperCfgPath + " unreadable",
+			Fix:      "sudo chmod 0644 " + helperCfgPath,
+		}
+	} else if jc, err := firecracker.DecodeJailConfig(raw); err != nil {
+		helperCfgCheck = doctorCheck{
+			Name:     "vmm_helper_config",
+			Status:   "fail",
+			Required: true,
+			Detail:   helperCfgPath + " failed strict jail schema validation",
+			Fix:      "sudo cellglen host policy-apply --file <vmm-helper.json>",
+		}
+	} else {
+		stateDir = jc.StateDir
+		cgroupRoot = jc.CgroupRoot
+		expectedNodeUID = uint32(jc.NodeUID)
+		fcPath = jc.Firecracker
+		kernelPath = jc.Kernel
+		hasJail = true
+		jailCredentialRoutes = jc.Egress.CredentialRoutes
+		if opts.dir == "" {
+			reflinkTarget = jc.Home
+		}
+		helperCfgCheck = doctorCheck{Name: "vmm_helper_config", Status: "pass", Required: true, Detail: helperCfgPath + " valid (root-owned)"}
+	}
+
+	var checks []doctorCheck
+	add := func(c doctorCheck) { checks = append(checks, c) }
+
+	// 1. /dev/kvm
+	if m, err := env.lstat("/dev/kvm"); err != nil || !m.Exists || !m.IsChar {
+		add(doctorCheck{
+			Name:     "kvm",
+			Status:   "fail",
+			Required: true,
+			Detail:   "/dev/kvm character device not found",
+			Fix:      "Enable hardware virtualization (KVM) in BIOS/hypervisor and load kvm_intel or kvm_amd",
+		})
+	} else if err := env.accessRW("/dev/kvm"); err != nil {
+		add(doctorCheck{
+			Name:     "kvm",
+			Status:   "fail",
+			Required: true,
+			Detail:   "/dev/kvm exists but current user lacks R/W access",
+			Fix:      "sudo usermod -aG kvm $USER (then re-login or run service under kvm group)",
+		})
+	} else {
+		add(doctorCheck{Name: "kvm", Status: "pass", Required: true, Detail: "/dev/kvm present and R/W accessible"})
+	}
+
+	// 2. nft binary
+	if nftPath, err := env.lookTool("nft"); err != nil {
+		add(doctorCheck{
+			Name:     "nftables",
+			Status:   "fail",
+			Required: true,
+			Detail:   "nft binary not found in PATH or /usr/sbin",
+			Fix:      "sudo apt-get install -y nftables  # or: sudo dnf install -y nftables",
+		})
+	} else {
+		add(doctorCheck{Name: "nftables", Status: "pass", Required: true, Detail: "nft available at " + nftPath})
+	}
+
+	// 3. fs.protected_hardlinks
+	if raw, err := env.readFile("/proc/sys/fs/protected_hardlinks"); err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			add(doctorCheck{
+				Name:     "protected_hardlinks",
+				Status:   "warn",
+				Required: false,
+				Detail:   "/proc/sys/fs/protected_hardlinks unreadable without root",
+				Fix:      "sudo sysctl fs.protected_hardlinks (must equal 1; set via " + hostSetupFix + ")",
+			})
+		} else {
+			add(doctorCheck{
+				Name:     "protected_hardlinks",
+				Status:   "fail",
+				Required: true,
+				Detail:   "failed to read /proc/sys/fs/protected_hardlinks",
+				Fix:      "sudo sysctl -w fs.protected_hardlinks=1",
+			})
+		}
+	} else if strings.TrimSpace(string(raw)) != "1" {
+		add(doctorCheck{
+			Name:     "protected_hardlinks",
+			Status:   "fail",
+			Required: true,
+			Detail:   "fs.protected_hardlinks=" + strings.TrimSpace(string(raw)) + " (must be 1)",
+			Fix:      "sudo sysctl -w fs.protected_hardlinks=1  # or: " + hostSetupFix,
+		})
+	} else {
+		add(doctorCheck{Name: "protected_hardlinks", Status: "pass", Required: true, Detail: "fs.protected_hardlinks=1"})
+	}
+
+	// 4. Reflink CoW support (uses jc.Home when --dir is omitted and helper config is valid)
+	if err := env.probeReflink(reflinkTarget); err != nil {
+		if errors.Is(err, errReflinkUnsupported) {
+			add(doctorCheck{
+				Name:     "reflink",
+				Status:   "warn",
+				Required: false,
+				Detail:   "filesystem lacks CoW reflink; rootfs clones fall back to sparse copy — XFS reflink=1 or btrfs recommended for instant clones",
+				Fix:      "Place deployment directory / worker.home on an XFS (reflink=1) or btrfs filesystem for instant zero-copy clones",
+			})
+		} else {
+			add(doctorCheck{
+				Name:     "reflink",
+				Status:   "fail",
+				Required: true,
+				Detail:   "cannot clone rootfs files on " + reflinkTarget + " (" + err.Error() + ")",
+				Fix:      "Ensure deployment directory / worker.home is writable and has sufficient free space",
+			})
+		}
+	} else {
+		add(doctorCheck{Name: "reflink", Status: "pass", Required: true, Detail: "reflink CoW supported on " + reflinkTarget})
+	}
+
+	// 5. Installed /etc/cellglen/vmm-helper.json
+	add(helperCfgCheck)
+
+	// Apply explicit CLI overrides after config inference.
+	if opts.helper != "" {
+		helperPath = opts.helper
+	}
+	if opts.firecracker != "" {
+		fcPath = opts.firecracker
+	}
+	if opts.kernel != "" {
+		kernelPath = opts.kernel
+	}
+
+	// 6. vmm-helper binary
+	if m, err := env.lstat(helperPath); err != nil || !m.Exists || !m.IsReg || m.IsLink {
+		add(doctorCheck{
+			Name:     "vmm_helper_binary",
+			Status:   "fail",
+			Required: true,
+			Detail:   helperPath + " missing or not a regular file",
+			Fix:      "sudo install -o root -g root -m 0755 vmm-helper " + helperPath,
+		})
+	} else if m.UID != 0 || m.Mode&0022 != 0 || m.Mode&0111 == 0 {
+		add(doctorCheck{
+			Name:     "vmm_helper_binary",
+			Status:   "fail",
+			Required: true,
+			Detail:   fmt.Sprintf("%s must be root-owned executable mode 0755 (uid=%d mode=%04o)", helperPath, m.UID, m.Mode),
+			Fix:      "sudo chown root:root " + helperPath + " && sudo chmod 0755 " + helperPath,
+		})
+	} else {
+		add(doctorCheck{Name: "vmm_helper_binary", Status: "pass", Required: true, Detail: helperPath + " root-owned executable"})
+	}
+
+	// 7. vmm-helper stateDir (root-owned mode 0711 or stricter + nosuid,noexec mount)
+	if m, err := env.lstat(stateDir); err != nil || !m.Exists || !m.IsDir || m.IsLink {
+		add(doctorCheck{
+			Name:     "vmm_state_dir",
+			Status:   "fail",
+			Required: true,
+			Detail:   stateDir + " missing or not a directory",
+			Fix:      hostSetupFix,
+		})
+	} else if m.UID != 0 || m.Mode&0066 != 0 {
+		add(doctorCheck{
+			Name:     "vmm_state_dir",
+			Status:   "fail",
+			Required: true,
+			Detail:   fmt.Sprintf("%s must be root-owned mode 0711 or stricter (uid=%d mode=%04o)", stateDir, m.UID, m.Mode),
+			Fix:      hostSetupFix,
+		})
+	} else if flags, err := env.statfsFlags(stateDir); err != nil || flags&(unix.ST_NOSUID|unix.ST_NOEXEC) != (unix.ST_NOSUID|unix.ST_NOEXEC) {
+		add(doctorCheck{
+			Name:     "vmm_state_dir",
+			Status:   "fail",
+			Required: true,
+			Detail:   stateDir + " is not mounted with both nosuid and noexec",
+			Fix:      hostSetupFix,
+		})
+	} else {
+		add(doctorCheck{Name: "vmm_state_dir", Status: "pass", Required: true, Detail: stateDir + " root-owned on nosuid,noexec mount"})
+	}
+
+	// 8. Delegated cgroup v2 subtree (+cpu in parent & subtree, finite cpu.max, nodeUID ownership)
+	add(checkDoctorCgroup(cgroupRoot, expectedNodeUID, hostSetupFix, env))
+
+	// 9. Pinned Firecracker binary (must be root-owned per cmd/vmm-helper/authority.go)
+	add(checkDoctorArtifact("firecracker", fcPath, true, pinned.FirecrackerSHA256, "sudo cellglen artifacts fetch --out "+filepath.Dir(fcPath), env))
+
+	// 10. Pinned vmlinux kernel (must be root-owned per cmd/vmm-helper/authority.go)
+	add(checkDoctorArtifact("kernel", kernelPath, false, pinned.KernelSHA256, "sudo cellglen artifacts fetch --out "+filepath.Dir(kernelPath), env))
+
+	// 11. Native envd binary
+	add(checkDoctorEnvd(opts.envd, env))
+
+	// 12. Host FORWARD policy warning (Issue #158: Docker sets FORWARD DROP)
+	add(checkDoctorForwardPolicy(env))
+
+	// 13. Optional --dir offline deployment / role config check
+	if opts.dir != "" {
+		if role == "node-agent" {
+			raw, err := env.readFile(roleCfgPath)
+			if err != nil {
+				add(doctorCheck{Name: "deployment_config", Status: "fail", Required: true, Detail: roleCfgPath + " unreadable", Fix: "Run cellglen cluster join"})
+			} else {
+				var cfg nodeagent.Config
+				dec := json.NewDecoder(bytes.NewReader(raw))
+				dec.DisallowUnknownFields()
+				if err := dec.Decode(&cfg); err != nil {
+					add(doctorCheck{Name: "deployment_config", Status: "fail", Required: true, Detail: roleCfgPath + " failed strict JSON decode", Fix: "Inspect node-agent.json"})
+				} else if _, err := nodeagent.NormalizeConfigFields(cfg, false); err != nil {
+					add(doctorCheck{Name: "deployment_config", Status: "fail", Required: true, Detail: roleCfgPath + " invalid fields: " + err.Error(), Fix: "Inspect node-agent.json"})
+				} else if err := worker.ValidateConfigFields(cfg.Worker); err != nil {
+					add(doctorCheck{Name: "deployment_config", Status: "fail", Required: true, Detail: roleCfgPath + " invalid worker config: " + err.Error(), Fix: "Inspect node-agent.json"})
+				} else if _, err := worker.NormalizeResourceConfigFields(cfg.NodeResources); err != nil {
+					add(doctorCheck{Name: "deployment_config", Status: "fail", Required: true, Detail: roleCfgPath + " invalid nodeResources: " + err.Error(), Fix: "Inspect node-agent.json"})
+				} else {
+					detail := roleCfgPath + " passed offline node-agent validation"
+					if hasInitNode && initNode.ID != "" {
+						detail += " (node=" + initNode.ID + ", template=" + initNode.TemplateID + ")"
+					}
+					add(doctorCheck{Name: "deployment_config", Status: "pass", Required: true, Detail: detail})
+					if cfg.EgressBroker != nil {
+						add(checkDoctorEgressBroker(*cfg.EgressBroker, expectedNodeUID, hasJail, jailCredentialRoutes, helperCfgPath, env))
+					}
+				}
+			}
+		} else {
+			sandboxdPath := filepath.Join(opts.dir, "config", "sandboxd.json")
+			chk := env.checkDeploy(deploymentcheck.Options{Controller: sandboxdPath, Local: true})
+			if chk.OK {
+				detail := sandboxdPath + " passed offline local deployment check"
+				if hasInitSandboxd && initSandboxd.TemplateID != "" {
+					detail += " (template=" + initSandboxd.TemplateID + ")"
+				}
+				add(doctorCheck{Name: "deployment_config", Status: "pass", Required: true, Detail: detail})
+				if hasInitSandboxd && initSandboxd.EgressBroker != nil {
+					add(checkDoctorEgressBroker(*initSandboxd.EgressBroker, expectedNodeUID, hasJail, jailCredentialRoutes, helperCfgPath, env))
+				}
+			} else {
+				codes := make([]string, 0, len(chk.Problems))
+				for _, pr := range chk.Problems {
+					codes = append(codes, pr.Role+":"+pr.Code)
+				}
+				add(doctorCheck{
+					Name:     "deployment_config",
+					Status:   "fail",
+					Required: true,
+					Detail:   fmt.Sprintf("%s failed deployment check (%s)", sandboxdPath, strings.Join(codes, ", ")),
+					Fix:      "cellglen config check --local --controller " + sandboxdPath,
+				})
+			}
+		}
+	}
+
+	return summarizeDoctor(opts.dir, role, checks)
+}
+
+func checkDoctorEgressBroker(cfg egressbroker.Config, expectedNodeUID uint32, hasJail bool, jailCredentialRoutes []string, helperCfgPath string, env doctorEnv) doctorCheck {
+	norm, err := egressbroker.NormalizeConfig(cfg)
+	if err != nil {
+		return doctorCheck{
+			Name:     "egress_broker",
+			Status:   "fail",
+			Required: true,
+			Detail:   "egressBroker config invalid: " + err.Error(),
+			Fix:      "Review egressBroker routes in node-agent.json / sandboxd.json",
+		}
+	}
+	for _, r := range norm.Routes {
+		m, lerr := env.lstat(r.SecretFile)
+		if lerr != nil || !m.Exists || !m.IsReg || m.IsLink {
+			return doctorCheck{
+				Name:     "egress_broker",
+				Status:   "fail",
+				Required: true,
+				Detail:   fmt.Sprintf("egressBroker route %q secretFile missing or not a regular non-symlink file", r.Name),
+				Fix:      "Create private 0600 secret file owned by node UID",
+			}
+		}
+		if m.UID != expectedNodeUID {
+			return doctorCheck{
+				Name:     "egress_broker",
+				Status:   "fail",
+				Required: true,
+				Detail:   fmt.Sprintf("egressBroker route %q secretFile uid %d must match node UID %d", r.Name, m.UID, expectedNodeUID),
+				Fix:      fmt.Sprintf("chown %d on the route secretFile", expectedNodeUID),
+			}
+		}
+		if m.Mode&0o777 != 0o600 {
+			return doctorCheck{
+				Name:     "egress_broker",
+				Status:   "fail",
+				Required: true,
+				Detail:   fmt.Sprintf("egressBroker route %q secretFile mode %04o must be 0600", r.Name, m.Mode&0o777),
+				Fix:      "chmod 0600 on the route secretFile",
+			}
+		}
+		if r.CAFile != "" {
+			cm, cerr := env.lstat(r.CAFile)
+			if cerr != nil || !cm.Exists || !cm.IsReg || cm.IsLink || cm.Mode&0o022 != 0 {
+				return doctorCheck{
+					Name:     "egress_broker",
+					Status:   "fail",
+					Required: true,
+					Detail:   fmt.Sprintf("egressBroker route %q caFile missing or writable by group/others", r.Name),
+					Fix:      "Install regular non-symlink caFile with mode 0644 or stricter",
+				}
+			}
+		}
+		if hasJail && !slices.Contains(jailCredentialRoutes, r.Name) {
+			return doctorCheck{
+				Name:     "egress_broker",
+				Status:   "fail",
+				Required: true,
+				Detail:   fmt.Sprintf("egressBroker route %q is missing from %s egress.credentialRoutes", r.Name, helperCfgPath),
+				Fix:      "Add route to egress.credentialRoutes and run sudo cellglen host policy-apply",
+			}
+		}
+	}
+	return doctorCheck{
+		Name:     "egress_broker",
+		Status:   "pass",
+		Required: true,
+		Detail:   fmt.Sprintf("egressBroker validated (%d route(s), secretFile 0600 and UID verified)", len(norm.Routes)),
+	}
+}
+
+func checkDoctorCgroup(cgroupRoot string, nodeUID uint32, fix string, env doctorEnv) doctorCheck {
+	if !strings.HasPrefix(cgroupRoot, "/sys/fs/cgroup/") {
+		return doctorCheck{
+			Name:     "cgroup_v2",
+			Status:   "fail",
+			Required: true,
+			Detail:   cgroupRoot + " is not beneath /sys/fs/cgroup/",
+			Fix:      fix,
+		}
+	}
+	m, err := env.lstat(cgroupRoot)
+	if err != nil || !m.Exists || !m.IsDir || m.IsLink {
+		return doctorCheck{
+			Name:     "cgroup_v2",
+			Status:   "fail",
+			Required: true,
+			Detail:   cgroupRoot + " does not exist",
+			Fix:      fix,
+		}
+	}
+	if m.UID != nodeUID {
+		return doctorCheck{
+			Name:     "cgroup_v2",
+			Status:   "fail",
+			Required: true,
+			Detail:   fmt.Sprintf("%s owned by UID %d, expected node UID %d", cgroupRoot, m.UID, nodeUID),
+			Fix:      fix,
+		}
+	}
+	parentControl, err := env.readFile(filepath.Join(filepath.Dir(cgroupRoot), "cgroup.subtree_control"))
+	if err != nil || !slices.Contains(strings.Fields(string(parentControl)), "cpu") {
+		return doctorCheck{
+			Name:     "cgroup_v2",
+			Status:   "fail",
+			Required: true,
+			Detail:   filepath.Join(filepath.Dir(cgroupRoot), "cgroup.subtree_control") + " missing +cpu delegation",
+			Fix:      fix,
+		}
+	}
+	subControl, err := env.readFile(filepath.Join(cgroupRoot, "cgroup.subtree_control"))
+	if err != nil || !slices.Contains(strings.Fields(string(subControl)), "cpu") {
+		return doctorCheck{
+			Name:     "cgroup_v2",
+			Status:   "fail",
+			Required: true,
+			Detail:   filepath.Join(cgroupRoot, "cgroup.subtree_control") + " missing +cpu controller",
+			Fix:      fix,
+		}
+	}
+	cpuMaxRaw, err := env.readFile(filepath.Join(cgroupRoot, "cpu.max"))
+	if err != nil {
+		return doctorCheck{
+			Name:     "cgroup_v2",
+			Status:   "fail",
+			Required: true,
+			Detail:   filepath.Join(cgroupRoot, "cpu.max") + " unreadable",
+			Fix:      fix,
+		}
+	}
+	quota, period, ok := parseFiniteCPUMax(string(cpuMaxRaw))
+	if !ok {
+		return doctorCheck{
+			Name:     "cgroup_v2",
+			Status:   "fail",
+			Required: true,
+			Detail:   fmt.Sprintf("%s/cpu.max must be finite (got %q)", cgroupRoot, strings.TrimSpace(string(cpuMaxRaw))),
+			Fix:      fix,
+		}
+	}
+	return doctorCheck{
+		Name:     "cgroup_v2",
+		Status:   "pass",
+		Required: true,
+		Detail:   fmt.Sprintf("%s delegated to UID %d (+cpu, cpu.max=%d %d)", cgroupRoot, nodeUID, quota, period),
+	}
+}
+
+func checkDoctorArtifact(name, path string, needExec bool, pinnedSHA, fix string, env doctorEnv) doctorCheck {
+	m, err := env.lstat(path)
+	if err != nil || !m.Exists || !m.IsReg || m.IsLink {
+		return doctorCheck{
+			Name:     name,
+			Status:   "fail",
+			Required: true,
+			Detail:   path + " missing or not a regular file",
+			Fix:      fix,
+		}
+	}
+	if m.UID != 0 || m.Mode&0022 != 0 {
+		modeStr := "0644"
+		if needExec {
+			modeStr = "0755"
+		}
+		return doctorCheck{
+			Name:     name,
+			Status:   "fail",
+			Required: true,
+			Detail:   fmt.Sprintf("%s must be root-owned and not group/world writable (uid=%d mode=%04o)", path, m.UID, m.Mode),
+			Fix:      "sudo chown root:root " + path + " && sudo chmod " + modeStr + " " + path,
+		}
+	}
+	if needExec && m.Mode&0111 == 0 {
+		return doctorCheck{
+			Name:     name,
+			Status:   "fail",
+			Required: true,
+			Detail:   path + " is not executable",
+			Fix:      "sudo chmod 0755 " + path,
+		}
+	}
+	sum, err := env.sha256File(path)
+	if err != nil {
+		return doctorCheck{
+			Name:     name,
+			Status:   "fail",
+			Required: true,
+			Detail:   path + " unreadable",
+			Fix:      fix,
+		}
+	}
+	if pinnedSHA != "" && sum != pinnedSHA {
+		return doctorCheck{
+			Name:     name,
+			Status:   "warn",
+			Required: false,
+			Detail:   fmt.Sprintf("%s present (sha256=%s.. differs from default pinned %s..)", path, sum[:12], pinnedSHA[:12]),
+			Fix:      fix,
+		}
+	}
+	return doctorCheck{
+		Name:     name,
+		Status:   "pass",
+		Required: true,
+		Detail:   fmt.Sprintf("%s verified (sha256=%s..)", path, sum[:12]),
+	}
+}
+
+func envdSearchCandidates(exePath string) []string {
+	var out []string
+	if exePath != "" {
+		out = append(out, filepath.Clean(filepath.Join(filepath.Dir(exePath), "..", "share", "cellglen", "envd")))
+	}
+	out = append(out, "/usr/local/share/cellglen/envd", "/opt/cellglen/envd")
+	return out
+}
+
+func checkDoctorEnvd(explicit string, env doctorEnv) doctorCheck {
+	fix := "Install release bundle with bundled envd (scripts/install.sh) or build native envd: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '-s -w' -o /usr/local/share/cellglen/envd ./cmd/cellglen-envd"
+	candidates := []string{explicit}
+	if explicit == "" {
+		exe, _ := env.executable()
+		candidates = envdSearchCandidates(exe)
+	}
+	for _, cand := range candidates {
+		if cand == "" {
+			continue
+		}
+		m, err := env.lstat(cand)
+		if err != nil || !m.Exists {
+			continue
+		}
+		if !m.IsReg || m.IsLink || m.Mode&0022 != 0 || m.Mode&0111 == 0 {
+			return doctorCheck{
+				Name:     "envd",
+				Status:   "fail",
+				Required: true,
+				Detail:   fmt.Sprintf("%s must be a non-writable regular executable (mode=%04o)", cand, m.Mode),
+				Fix:      "sudo chmod 0755 " + cand,
+			}
+		}
+		return doctorCheck{
+			Name:     "envd",
+			Status:   "pass",
+			Required: true,
+			Detail:   "native envd available at " + cand,
+		}
+	}
+	return doctorCheck{
+		Name:     "envd",
+		Status:   "fail",
+		Required: true,
+		Detail:   "native envd binary not found in standard paths",
+		Fix:      fix,
+	}
+}

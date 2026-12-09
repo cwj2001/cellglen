@@ -1,0 +1,27 @@
+---
+config:
+  flowchart:
+    nodeSpacing: 12
+    rankSpacing: 26
+    padding: 8
+---
+flowchart TD
+    accTitle: Choose observation or recovery without replay
+    accDescr: Conceptual operator decisions, not API states. A known failure permits correcting its established cause. An unknown original outcome requires observing the same owner and original identity while preserving resources, never replaying it. A separately established recovery need selects stopped paired metadata transfer or committed Full restore with a new sandbox identity and separately recovered external data. Established results still require independent guest, policy and resource checks.
+    outcome("Outcome<br/>known?")
+    unknown["Observe<br/>same ID<br/>Keep custody<br/>No replay"]
+    recovery("Recovery<br/>needed?")
+    known["Fix proven<br/>cause"]
+    domain("Which<br/>state?")
+    metadata["Metadata<br/>Stop pool<br/>Paired restore"]
+    full["Guest state<br/>Committed Full<br/>New SID<br/>New token"]
+    outcome -->|No| unknown
+    outcome -->|Yes| recovery
+    recovery -->|No| known
+    recovery -->|Yes| domain
+    domain -->|Metadata| metadata
+    domain -->|Guest| full
+    %% Invisible edges align alternatives; they are not recovery transitions.
+    unknown ~~~ recovery
+    known ~~~ domain
+    metadata ~~~ full

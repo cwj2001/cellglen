@@ -1,0 +1,10 @@
+/build/
+/validation/sdk/node_modules
+__pycache__/
+.env
+.env.*
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.key
+/.fcwork/

@@ -1,0 +1,319 @@
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+
+	"github.com/cwj2001/cellglen/internal/fctemplate"
+	"github.com/cwj2001/cellglen/internal/imagespec"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"golang.org/x/sys/unix"
+)
+
+type fcValidatedTemplate struct {
+	id          string
+	sourceDir   string
+	cacheDir    string
+	identity    string
+	manifest    fctemplate.Manifest
+	appManifest imagespec.Manifest
+}
+
+// loadFCTemplate validates operator inputs before creating runtime directories.
+// The returned value is the identity of the validated published cache, retained
+// in memory rather than re-read from a mutable operator template later.
+func loadFCTemplate(c Config) (fctemplate.Manifest, string, error) {
+	return loadFCTemplateWithQuota(c, nil)
+}
+
+func loadFCTemplateWithQuota(c Config, resources *NodeResources) (fctemplate.Manifest, string, error) {
+	loaded, err := loadFCTemplatesWithQuota(c, resources)
+	if err != nil {
+		return fctemplate.Manifest{}, "", err
+	}
+	return loaded[0].manifest, loaded[0].cacheDir, nil
+}
+
+// loadFCTemplates validates every configured operator template (manifest,
+// geometry, pinned VMM/kernel, restore artifacts and optional application launch
+// contract) before creating any runtime directories or publishing cache entries.
+func loadFCTemplates(c Config) ([]fcValidatedTemplate, error) {
+	return loadFCTemplatesWithQuota(c, nil)
+}
+
+func loadFCTemplatesWithQuota(c Config, resources *NodeResources) ([]fcValidatedTemplate, error) {
+	specs := NormalizeTemplates(c.Templates)
+	if len(specs) == 0 {
+		specs = []TemplateConfig{{Dir: c.TemplateDir, CPUCount: c.CPUCount, MemoryMB: c.MemoryMB, DiskSizeMB: c.DiskSizeMB}}
+	}
+	validated := make([]fcValidatedTemplate, 0, len(specs))
+	for _, spec := range specs {
+		m, err := fctemplate.Read(spec.Dir)
+		if err != nil {
+			return nil, err
+		}
+		if m.VCPUs != spec.CPUCount || m.MemMiB != spec.MemoryMB || m.DiskSizeMB != spec.DiskSizeMB {
+			return nil, errors.New("Firecracker template CPU, memory or raw disk geometry does not match worker")
+		}
+		for _, a := range [][2]string{{c.Firecracker, m.FirecrackerSHA256}, {c.Kernel, m.KernelSHA256}} {
+			if err = pinnedFile(a[0], a[1]); err != nil {
+				return nil, err
+			}
+		}
+		if err = m.ValidateArtifacts(spec.Dir); err != nil {
+			return nil, err
+		}
+		if resources != nil && resources.DiskQuotaEnabled() {
+			if _, err = validateFCRootfsWithQuota(spec.Dir, spec.DiskSizeMB, resources); err != nil {
+				return nil, err
+			}
+		}
+		identity, err := m.Identity()
+		if err != nil {
+			return nil, err
+		}
+		appManifest, err := loadFCAppManifest(spec.Dir)
+		if err != nil {
+			return nil, err
+		}
+		validated = append(validated, fcValidatedTemplate{
+			id:          spec.ID,
+			sourceDir:   spec.Dir,
+			identity:    identity,
+			manifest:    m,
+			appManifest: appManifest,
+		})
+	}
+	// worker-private holds suspension witnesses (Worker.suspensionPath).
+	for _, dir := range []string{c.Home, filepath.Join(c.Home, "vms"), filepath.Join(c.Home, "networks"), filepath.Join(c.Home, "snapshots"), filepath.Join(c.Home, "worker-private")} {
+		if err := privateDir(dir); err != nil {
+			return nil, err
+		}
+	}
+	if resources != nil {
+		if err := resources.VerifyStoragePath(c.Home); err != nil {
+			return nil, err
+		}
+	}
+	for idx := range validated {
+		dest, err := publishFCTemplateDirWithQuota(c.Home, validated[idx].sourceDir, validated[idx].manifest, resources)
+		if err != nil {
+			return nil, err
+		}
+		validated[idx].cacheDir = dest
+		validated[idx].sourceDir = "" // never re-read mutable operator directory later
+	}
+	return validated, nil
+}
+
+func loadFCAppManifest(dir string) (imagespec.Manifest, error) {
+	var manifest imagespec.Manifest
+	f, err := os.OpenFile(filepath.Join(dir, "manifest.json"), os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if os.IsNotExist(err) {
+		return manifest, nil
+	}
+	if err != nil {
+		return manifest, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return manifest, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > 1<<16 {
+		return manifest, errors.New("invalid Firecracker application manifest")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 1<<16+1))
+	if err != nil || len(b) > 1<<16 || json.Unmarshal(b, &manifest) != nil || (manifest.Launch != nil && !validRuntimePlan(manifest.Launch)) {
+		return imagespec.Manifest{}, errors.New("invalid Firecracker application manifest")
+	}
+	return manifest, nil
+}
+
+func validateFCCache(dir string, expected fctemplate.Manifest) error {
+	actual, err := fctemplate.Read(dir)
+	if err != nil {
+		return err
+	}
+	if actual != expected {
+		return errors.New("Firecracker cached template identity mismatch")
+	}
+	return expected.ValidateArtifacts(dir)
+}
+
+func fcTemplateCacheBytes(m fctemplate.Manifest) (int64, error) {
+	total, ok := addInt64Checked(m.RootfsBytes, m.SnapshotMemBytes)
+	if !ok {
+		return 0, errors.New("Firecracker template cache size overflows int64")
+	}
+	total, ok = addInt64Checked(total, m.SnapshotStateBytes)
+	if !ok {
+		return 0, errors.New("Firecracker template cache size overflows int64")
+	}
+	// Include bounded metadata overhead for template.json and directory entries.
+	total, ok = addInt64Checked(total, 64<<10)
+	if !ok {
+		return 0, errors.New("Firecracker template cache size overflows int64")
+	}
+	return total, nil
+}
+
+func publishFCTemplateDirWithQuota(home, sourceDir string, m fctemplate.Manifest, resources *NodeResources) (string, error) {
+	identity, err := m.Identity()
+	if err != nil {
+		return "", err
+	}
+	parent := filepath.Join(home, "snapshots")
+	dest := filepath.Join(parent, "template-"+identity)
+	var cacheClaim *DiskCacheClaim
+	if resources != nil && resources.DiskQuotaEnabled() {
+		cacheBytes, err := fcTemplateCacheBytes(m)
+		if err != nil {
+			return "", err
+		}
+		cacheClaim, err = resources.ReserveCache(context.Background(), "template:"+identity, DiskCacheTemplate, home, cacheBytes, DefaultTemplateCacheHostInodes)
+		if err != nil {
+			return "", err
+		}
+	}
+	published := false
+	staging := ""
+	defer func() {
+		var stagingRmErr error
+		if staging != "" {
+			stagingRmErr = os.RemoveAll(staging)
+		}
+		if cacheClaim != nil && !published {
+			stagingGone := staging == ""
+			if !stagingGone {
+				_, statErr := os.Lstat(staging)
+				stagingGone = stagingRmErr == nil && os.IsNotExist(statErr)
+			}
+			_, destErr := os.Lstat(dest)
+			if stagingGone && os.IsNotExist(destErr) {
+				_ = cacheClaim.Release()
+			} else {
+				_ = cacheClaim.MarkUnknown("template-cache-publish-incomplete")
+			}
+		}
+	}()
+	if _, err = os.Lstat(dest); err == nil {
+		if err = validateFCCache(dest, m); err != nil {
+			return "", fmt.Errorf("refusing invalid Firecracker template cache: %w", err)
+		}
+		if err = syncFCPath(parent); err != nil {
+			return "", err
+		}
+		if cacheClaim != nil {
+			if err = cacheClaim.Commit(0, 5); err != nil {
+				return "", err
+			}
+		}
+		published = true
+		return dest, nil
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	staging, err = os.MkdirTemp(parent, ".template-")
+	if err != nil {
+		return "", err
+	}
+	for _, name := range []string{"rootfs.ext4", "snapshot.mem", "snapshot.state"} {
+		path := filepath.Join(staging, name)
+		if err = reflink(context.Background(), filepath.Join(sourceDir, name), path); err != nil {
+			return "", err
+		}
+		if err = os.Chmod(path, firecracker.RestoreInputMode); err != nil {
+			return "", err
+		}
+		if err = syncFCPath(path); err != nil {
+			return "", err
+		}
+	}
+	encoded, err := json.Marshal(m)
+	if err != nil {
+		return "", err
+	}
+	if err = os.WriteFile(filepath.Join(staging, "template.json"), append(encoded, '\n'), 0400); err != nil {
+		return "", err
+	}
+	if err = syncFCPath(filepath.Join(staging, "template.json")); err != nil {
+		return "", err
+	}
+	// Validate the actual copies too: source files may have changed since their
+	// first validation, and no incomplete copy may become a published entry.
+	if err = validateFCCache(staging, m); err != nil {
+		return "", err
+	}
+	if err = syncFCPath(staging); err != nil {
+		return "", err
+	}
+	// NOREPLACE also refuses an empty/incomplete destination. Concurrent producers
+	// may use the winner only after checking its entire artifact set themselves.
+	err = unix.Renameat2(unix.AT_FDCWD, staging, unix.AT_FDCWD, dest, unix.RENAME_NOREPLACE)
+	if errors.Is(err, unix.EEXIST) {
+		if err = validateFCCache(dest, m); err != nil {
+			return "", fmt.Errorf("refusing invalid concurrent Firecracker template cache: %w", err)
+		}
+	} else if err != nil {
+		return "", err
+	}
+	if err = syncFCPath(parent); err != nil {
+		return "", err
+	}
+	if cacheClaim != nil {
+		if err = cacheClaim.Commit(0, 5); err != nil {
+			return "", err
+		}
+	}
+	published = true
+	return dest, nil
+}
+
+func syncFCPath(path string) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	return errors.Join(file.Sync(), file.Close())
+}
+
+func validateFCRootfs(dir string, diskMiB int) error {
+	if diskMiB < 1 || int64(diskMiB) > (1<<63-1)/fctemplate.MiB {
+		return errors.New("invalid Firecracker raw disk geometry")
+	}
+	file, err := os.OpenFile(filepath.Join(dir, "rootfs.ext4"), os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() != int64(diskMiB)*fctemplate.MiB {
+		return errors.New("Firecracker rootfs raw device length does not match diskSizeMB")
+	}
+	return nil
+}
+
+func validateFCRootfsWithQuota(dir string, diskMiB int, resources *NodeResources) (firecracker.RootfsGeometry, error) {
+	if resources == nil || !resources.DiskQuotaEnabled() {
+		return firecracker.RootfsGeometry{}, validateFCRootfs(dir, diskMiB)
+	}
+	if diskMiB < 1 || int64(diskMiB) > (1<<63-1)/fctemplate.MiB {
+		return firecracker.RootfsGeometry{}, errors.New("invalid Firecracker raw disk geometry")
+	}
+	diskCfg, _ := resources.DiskQuota()
+	return firecracker.ValidateRootfsQuota(
+		filepath.Join(dir, "rootfs.ext4"),
+		int64(diskMiB)*fctemplate.MiB,
+		diskCfg.MaxSandboxDiskBytes,
+		diskCfg.MaxSandboxInodes,
+	)
+}

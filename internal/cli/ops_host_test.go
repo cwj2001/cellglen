@@ -1,0 +1,1300 @@
+package cli
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/cwj2001/cellglen/internal/deploymentcheck"
+)
+
+func sha256Hex(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
+}
+
+func makeFirecrackerTarGz(t *testing.T, entryName string, payload []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	hdr := &tar.Header{
+		Name:     entryName,
+		Mode:     0755,
+		Size:     int64(len(payload)),
+		Typeflag: tar.TypeReg,
+	}
+	if err := tw.WriteHeader(hdr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestEmbeddedArtifactsMatchesRepoFile(t *testing.T) {
+	repoFile := filepath.Join("..", "..", "scripts", "fc-template", "artifacts.json")
+	repoBytes, err := os.ReadFile(repoFile)
+	if err != nil {
+		t.Fatalf("read %s: %v", repoFile, err)
+	}
+	want, err := decodePinnedArtifacts(repoBytes)
+	if err != nil {
+		t.Fatalf("decode repo artifacts.json: %v", err)
+	}
+	got, err := decodePinnedArtifacts(embeddedArtifactsJSON)
+	if err != nil {
+		t.Fatalf("decode embedded artifacts_pinned.json: %v", err)
+	}
+	if got != want {
+		t.Fatalf("embedded artifacts_pinned.json drifted from scripts/fc-template/artifacts.json:\ngot:  %+v\nwant: %+v", got, want)
+	}
+}
+
+func TestArtifactsClientProxyAndRedirectPolicy(t *testing.T) {
+	c := newDefaultArtifactsClient()
+	tr, ok := c.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("expected *http.Transport, got %T", c.Transport)
+	}
+	if tr.Proxy == nil {
+		t.Fatal("artifacts client Transport.Proxy is nil; must honor ProxyFromEnvironment")
+	}
+	if reflect.ValueOf(tr.Proxy).Pointer() != reflect.ValueOf(http.ProxyFromEnvironment).Pointer() {
+		t.Fatal("artifacts client Transport.Proxy is not http.ProxyFromEnvironment")
+	}
+	if tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("expected TLS 1.2+ config, got %+v", tr.TLSClientConfig)
+	}
+
+	// Verify CheckRedirect permits bounded HTTPS redirects and refuses downgrades, userinfo, and excess hops.
+	httpsReq := &http.Request{URL: &url.URL{Scheme: "https", Host: "objects.githubusercontent.com", Path: "/asset"}}
+	if err := c.CheckRedirect(httpsReq, make([]*http.Request, maxArtifactRedirects-1)); err != nil {
+		t.Fatalf("expected valid HTTPS redirect to succeed, got %v", err)
+	}
+	if err := c.CheckRedirect(httpsReq, make([]*http.Request, maxArtifactRedirects)); err == nil {
+		t.Fatal("expected excess redirect hop to be refused")
+	}
+	httpReq := &http.Request{URL: &url.URL{Scheme: "http", Host: "example.com", Path: "/asset"}}
+	if err := c.CheckRedirect(httpReq, make([]*http.Request, 1)); err == nil {
+		t.Fatal("expected HTTP downgrade redirect to be refused")
+	}
+	userInfoReq := &http.Request{URL: &url.URL{Scheme: "https", User: url.User("u"), Host: "example.com", Path: "/asset"}}
+	if err := c.CheckRedirect(userInfoReq, make([]*http.Request, 1)); err == nil {
+		t.Fatal("expected userinfo HTTPS redirect to be refused")
+	}
+}
+
+func TestArtifactsFetchHappyPathIdempotentSkipAndMismatch(t *testing.T) {
+	fcBytes := []byte("#!/bin/sh\necho firecracker-v1.17.0\n")
+	kernelBytes := []byte("ELF-fake-fuse-vmlinux-6.18.56")
+	archiveBytes := makeFirecrackerTarGz(t, "release-v1.17.0-x86_64/firecracker-v1.17.0-x86_64", fcBytes)
+
+	var hits atomic.Int64
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		switch r.URL.Path {
+		case "/firecracker.tgz":
+			_, _ = w.Write(archiveBytes)
+		case "/vmlinux":
+			_, _ = w.Write(kernelBytes)
+		case "/redirect-http":
+			http.Redirect(w, r, "http://127.0.0.1/downgrade", http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	origFactory := artifactsHTTPClientFactory
+	artifactsHTTPClientFactory = func() *http.Client {
+		c := srv.Client()
+		c.CheckRedirect = newDefaultArtifactsClient().CheckRedirect
+		return c
+	}
+	t.Cleanup(func() { artifactsHTTPClientFactory = origFactory })
+
+	dir := t.TempDir()
+	outDir := filepath.Join(dir, "opt-cellglen")
+	manifestPath := filepath.Join(dir, "artifacts.json")
+	manifest := pinnedArtifacts{
+		FirecrackerVersion:   "v1.17.0",
+		ArchiveURL:           srv.URL + "/firecracker.tgz",
+		ArchiveSHA256:        sha256Hex(archiveBytes),
+		FirecrackerSHA256:    sha256Hex(fcBytes),
+		KernelURL:            srv.URL + "/vmlinux",
+		KernelEmbeddedConfig: "CONFIG_FUSE_FS=y",
+		KernelSHA256:         sha256Hex(kernelBytes),
+	}
+	mBytes, _ := json.Marshal(manifest)
+	if err := os.WriteFile(manifestPath, mBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. --dry-run makes zero HTTP requests and creates no files.
+	var out, diag bytes.Buffer
+	code := Run(context.Background(), []string{"-o", "json", "artifacts", "fetch", "--out", outDir, "--artifacts-file", manifestPath, "--dry-run"}, bytes.NewReader(nil), &out, &diag)
+	if code != 0 || hits.Load() != 0 {
+		t.Fatalf("dry-run failed: code=%d hits=%d out=%s diag=%s", code, hits.Load(), out.String(), diag.String())
+	}
+	if _, err := os.Lstat(outDir); !os.IsNotExist(err) {
+		t.Fatal("dry-run created output directory")
+	}
+
+	// 2. First fetch downloads, verifies SHA-256, and atomically installs firecracker (0755) + vmlinux (0644).
+	out.Reset()
+	diag.Reset()
+	code = Run(context.Background(), []string{"-o", "json", "artifacts", "fetch", "--out", outDir, "--artifacts-file", manifestPath}, bytes.NewReader(nil), &out, &diag)
+	if code != 0 || hits.Load() != 2 {
+		t.Fatalf("first fetch failed: code=%d hits=%d out=%s diag=%s", code, hits.Load(), out.String(), diag.String())
+	}
+	fcSt, err := os.Lstat(filepath.Join(outDir, "firecracker"))
+	if err != nil || fcSt.Mode().Perm() != 0755 {
+		t.Fatalf("firecracker mode wrong: st=%v err=%v", fcSt, err)
+	}
+	kSt, err := os.Lstat(filepath.Join(outDir, "vmlinux"))
+	if err != nil || kSt.Mode().Perm() != 0644 {
+		t.Fatalf("vmlinux mode wrong: st=%v err=%v", kSt, err)
+	}
+	gotFC, _ := os.ReadFile(filepath.Join(outDir, "firecracker"))
+	gotK, _ := os.ReadFile(filepath.Join(outDir, "vmlinux"))
+	if !bytes.Equal(gotFC, fcBytes) || !bytes.Equal(gotK, kernelBytes) {
+		t.Fatal("installed artifact bytes mismatch")
+	}
+
+	// 3. Second fetch skips both files with ZERO network requests!
+	out.Reset()
+	diag.Reset()
+	code = Run(context.Background(), []string{"-o", "json", "artifacts", "fetch", "--out", outDir, "--artifacts-file", manifestPath}, bytes.NewReader(nil), &out, &diag)
+	if code != 0 || hits.Load() != 2 {
+		t.Fatalf("idempotent skip failed: code=%d hits=%d out=%s", code, hits.Load(), out.String())
+	}
+	var skipEnv struct {
+		Data artifactsFetchResult `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &skipEnv); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range skipEnv.Data.Items {
+		if item.Action != "skipped" {
+			t.Fatalf("expected skipped action, got %+v", item)
+		}
+	}
+
+	// 4. SHA-256 mismatch refuses cleanly and leaves existing target bytes completely untouched!
+	for _, tc := range []struct {
+		name     string
+		mutate   func(*pinnedArtifacts)
+		wantCode string
+	}{
+		{"archive-mismatch", func(p *pinnedArtifacts) {
+			p.ArchiveSHA256 = strings.Repeat("0", 64)
+			p.FirecrackerSHA256 = strings.Repeat("1", 64)
+		}, "archive_sha256_mismatch"},
+		{"binary-mismatch", func(p *pinnedArtifacts) { p.FirecrackerSHA256 = strings.Repeat("2", 64) }, "firecracker_sha256_mismatch"},
+		{"kernel-mismatch", func(p *pinnedArtifacts) { p.KernelSHA256 = strings.Repeat("3", 64) }, "kernel_sha256_mismatch"},
+		{"http-redirect-downgrade", func(p *pinnedArtifacts) {
+			p.KernelURL = srv.URL + "/redirect-http"
+			p.KernelSHA256 = strings.Repeat("4", 64)
+		}, "artifact_download_failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := manifest
+			tc.mutate(&bad)
+			badFile := filepath.Join(dir, tc.name+".json")
+			b, _ := json.Marshal(bad)
+			_ = os.WriteFile(badFile, b, 0644)
+			var bOut, bDiag bytes.Buffer
+			gotCode := Run(context.Background(), []string{"-o", "json", "artifacts", "fetch", "--out", outDir, "--artifacts-file", badFile}, bytes.NewReader(nil), &bOut, &bDiag)
+			if gotCode != 1 || !strings.Contains(bOut.String(), tc.wantCode) {
+				t.Fatalf("%s: exit=%d out=%s want error %q", tc.name, gotCode, bOut.String(), tc.wantCode)
+			}
+			// Existing verified files MUST remain intact!
+			curFC, _ := os.ReadFile(filepath.Join(outDir, "firecracker"))
+			curK, _ := os.ReadFile(filepath.Join(outDir, "vmlinux"))
+			if !bytes.Equal(curFC, fcBytes) || !bytes.Equal(curK, kernelBytes) {
+				t.Fatalf("%s corrupted existing verified targets", tc.name)
+			}
+		})
+	}
+}
+
+func healthyDoctorEnv(t *testing.T, initDir string) (doctorEnv, map[string]fileMeta, map[string][]byte, map[string]string) {
+	t.Helper()
+	pinned, err := decodePinnedArtifacts(embeddedArtifactsJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	helperCfgBytes, err := os.ReadFile(filepath.Join(initDir, "config", "vmm-helper.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sandboxdBytes, err := os.ReadFile(filepath.Join(initDir, "config", "sandboxd.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	uid := uint32(os.Geteuid())
+	metas := map[string]fileMeta{
+		"/dev/kvm":                         {Exists: true, IsChar: true, Mode: 0660},
+		"/usr/local/bin/vmm-helper":        {Exists: true, IsReg: true, Mode: 0755, UID: 0},
+		"/etc/cellglen/vmm-helper.json":    {Exists: true, IsReg: true, Mode: 0644, UID: 0},
+		"/var/lib/cellglen-vmm":            {Exists: true, IsDir: true, Mode: 0711, UID: 0},
+		"/sys/fs/cgroup/cellglen-workload": {Exists: true, IsDir: true, Mode: 0755, UID: uid},
+		"/opt/cellglen/firecracker":        {Exists: true, IsReg: true, Mode: 0755, UID: 0},
+		"/opt/cellglen/vmlinux":            {Exists: true, IsReg: true, Mode: 0644, UID: 0},
+		"/usr/local/share/cellglen/envd":   {Exists: true, IsReg: true, Mode: 0755, UID: 0},
+	}
+	files := map[string][]byte{
+		"/proc/sys/fs/protected_hardlinks":                        []byte("1\n"),
+		"/etc/cellglen/vmm-helper.json":                           helperCfgBytes,
+		filepath.Join(initDir, "config", "vmm-helper.json"):       helperCfgBytes,
+		filepath.Join(initDir, "config", "sandboxd.json"):         sandboxdBytes,
+		"/sys/fs/cgroup/cgroup.subtree_control":                   []byte("cpu memory pids\n"),
+		"/sys/fs/cgroup/cellglen-workload/cgroup.subtree_control": []byte("cpu\n"),
+		"/sys/fs/cgroup/cellglen-workload/cpu.max":                []byte("800000 100000\n"),
+	}
+	hashes := map[string]string{
+		"/opt/cellglen/firecracker": pinned.FirecrackerSHA256,
+		"/opt/cellglen/vmlinux":     pinned.KernelSHA256,
+	}
+
+	env := doctorEnv{
+		lstat: func(p string) (fileMeta, error) {
+			if m, ok := metas[p]; ok {
+				return m, nil
+			}
+			return fileMeta{}, nil
+		},
+		statfsFlags: func(p string) (int64, error) {
+			if p == "/var/lib/cellglen-vmm" {
+				return unix.ST_NOSUID | unix.ST_NOEXEC, nil
+			}
+			return 0, errors.New("not mounted")
+		},
+		readFile: func(p string) ([]byte, error) {
+			if b, ok := files[p]; ok {
+				return b, nil
+			}
+			return nil, os.ErrNotExist
+		},
+		accessRW:     func(p string) error { return nil },
+		lookTool:     func(name string) (string, error) { return "/usr/sbin/" + name, nil },
+		probeReflink: func(dir string) error { return nil },
+		sha256File: func(p string) (string, error) {
+			if s, ok := hashes[p]; ok {
+				return s, nil
+			}
+			return "", os.ErrNotExist
+		},
+		geteuid:              func() int { return int(uid) },
+		executable:           func() (string, error) { return "/usr/local/bin/cellglen", nil },
+		checkDeploy:          deploymentcheck.Check,
+		inspectForwardPolicy: func() (string, bool) { return "ACCEPT", true },
+	}
+	return env, metas, files, hashes
+}
+
+func TestDoctorHealthyAndFailingStates(t *testing.T) {
+	parent := t.TempDir()
+	_ = os.Chmod(parent, 0700)
+	initDir := filepath.Join(parent, "local")
+	var out, diag bytes.Buffer
+	if code := Run(context.Background(), []string{"init", "--dir", initDir}, bytes.NewReader(nil), &out, &diag); code != 0 {
+		t.Fatalf("init failed: %s %s", out.String(), diag.String())
+	}
+
+	// 1. All checks pass (with --dir: 13 checks including host_forward_policy; without --dir: 12 checks, probing jc.Home for reflink).
+	env, _, _, _ := healthyDoctorEnv(t, initDir)
+	res := executeDoctor(doctorOptions{dir: initDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, env)
+	if !res.OK || res.Failed != 0 || res.Warned != 0 || res.Passed != 13 {
+		t.Fatalf("expected all 13 checks passing, got %+v", res)
+	}
+	var probedNoDir string
+	envNoDir, _, _, _ := healthyDoctorEnv(t, initDir)
+	envNoDir.probeReflink = func(dir string) error {
+		probedNoDir = dir
+		return nil
+	}
+	resNoDir := executeDoctor(doctorOptions{helperConfig: "/etc/cellglen/vmm-helper.json"}, envNoDir)
+	if !resNoDir.OK || resNoDir.Failed != 0 || resNoDir.Warned != 0 || resNoDir.Passed != 12 {
+		t.Fatalf("expected all 12 no-dir checks passing, got %+v", resNoDir)
+	}
+	wantHome := filepath.Join(initDir, "home")
+	if probedNoDir != wantHome {
+		t.Fatalf("doctor without --dir probed %q for reflink, want jc.Home %q", probedNoDir, wantHome)
+	}
+	var tbl bytes.Buffer
+	if err := writeDoctorTable(&tbl, res); err != nil || !strings.Contains(tbl.String(), "13 passed, 0 warnings, 0 failed") {
+		t.Fatalf("unexpected doctor table: %v\n%s", err, tbl.String())
+	}
+
+	// 1b. Host FORWARD DROP policy emits non-fatal warning referencing Issue #158 (still OK=true).
+	envDrop, _, _, _ := healthyDoctorEnv(t, initDir)
+	envDrop.inspectForwardPolicy = func() (string, bool) { return "DROP", true }
+	resDrop := executeDoctor(doctorOptions{dir: initDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, envDrop)
+	if !resDrop.OK || resDrop.Failed != 0 || resDrop.Warned != 1 {
+		t.Fatalf("expected 1 non-fatal FORWARD DROP warning, got %+v", resDrop)
+	}
+	found158 := false
+	for _, c := range resDrop.Checks {
+		if c.Name == "host_forward_policy" && c.Status == "warn" && strings.Contains(c.Detail, "#158") && strings.Contains(c.Fix, "cgv+") {
+			found158 = true
+		}
+	}
+	if !found158 {
+		t.Fatalf("expected host_forward_policy warn referencing #158 and cgv+, got %+v", resDrop.Checks)
+	}
+
+	// 1c. Unobservable FORWARD policy with docker0 present also emits non-fatal #158 warning.
+	envDocker, metasDocker, _, _ := healthyDoctorEnv(t, initDir)
+	envDocker.inspectForwardPolicy = func() (string, bool) { return "", false }
+	metasDocker["/sys/class/net/docker0"] = fileMeta{Exists: true, IsDir: true, Mode: 0755}
+	resDocker := executeDoctor(doctorOptions{dir: initDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, envDocker)
+	if !resDocker.OK || resDocker.Failed != 0 || resDocker.Warned != 1 {
+		t.Fatalf("expected 1 non-fatal docker0 FORWARD warning, got %+v", resDocker)
+	}
+
+	// 2. Non-default firecracker digest produces warning only (still OK=true).
+	envWarn, _, _, hashesWarn := healthyDoctorEnv(t, initDir)
+	hashesWarn["/opt/cellglen/firecracker"] = strings.Repeat("f", 64)
+	resWarn := executeDoctor(doctorOptions{dir: initDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, envWarn)
+	if !resWarn.OK || resWarn.Warned != 1 || resWarn.Failed != 0 {
+		t.Fatalf("expected 1 warning with OK=true, got %+v", resWarn)
+	}
+
+	// 2b. Missing CoW reflink (e.g. ext4 with working sparse copy fallback) emits non-fatal warn (OK=true).
+	envExt4, _, _, _ := healthyDoctorEnv(t, initDir)
+	envExt4.probeReflink = func(string) error { return fmt.Errorf("%w: operation not supported", errReflinkUnsupported) }
+	resExt4 := executeDoctor(doctorOptions{dir: initDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, envExt4)
+	if !resExt4.OK || resExt4.Warned != 1 || resExt4.Failed != 0 {
+		t.Fatalf("expected ext4 reflink fallback to warn with OK=true, got %+v", resExt4)
+	}
+	foundReflinkWarn := false
+	for _, c := range resExt4.Checks {
+		if c.Name == "reflink" && c.Status == "warn" && !c.Required && strings.Contains(c.Detail, "sparse copy") {
+			foundReflinkWarn = true
+		}
+	}
+	if !foundReflinkWarn {
+		t.Fatalf("expected friendly reflink sparse-copy warn check in %+v", resExt4.Checks)
+	}
+
+	// 3. Individual required failure cases set OK=false with actionable fix.
+	for _, tc := range []struct {
+		name      string
+		checkName string
+		breakEnv  func(*doctorEnv, map[string]fileMeta, map[string][]byte)
+	}{
+		{"missing-kvm", "kvm", func(e *doctorEnv, m map[string]fileMeta, _ map[string][]byte) { delete(m, "/dev/kvm") }},
+		{"kvm-eacces", "kvm", func(e *doctorEnv, _ map[string]fileMeta, _ map[string][]byte) {
+			e.accessRW = func(string) error { return os.ErrPermission }
+		}},
+		{"missing-nft", "nftables", func(e *doctorEnv, _ map[string]fileMeta, _ map[string][]byte) {
+			e.lookTool = func(string) (string, error) { return "", errors.New("not found") }
+		}},
+		{"hardlinks-zero", "protected_hardlinks", func(_ *doctorEnv, _ map[string]fileMeta, f map[string][]byte) {
+			f["/proc/sys/fs/protected_hardlinks"] = []byte("0\n")
+		}},
+		{"reflink-unwritable", "reflink", func(e *doctorEnv, _ map[string]fileMeta, _ map[string][]byte) {
+			e.probeReflink = func(string) error { return os.ErrPermission }
+		}},
+		{"state-dir-missing-noexec", "vmm_state_dir", func(e *doctorEnv, _ map[string]fileMeta, _ map[string][]byte) {
+			e.statfsFlags = func(string) (int64, error) { return unix.ST_NOSUID, nil }
+		}},
+		{"state-dir-mode-0755", "vmm_state_dir", func(_ *doctorEnv, m map[string]fileMeta, _ map[string][]byte) {
+			sd := m["/var/lib/cellglen-vmm"]
+			sd.Mode = 0755
+			m["/var/lib/cellglen-vmm"] = sd
+		}},
+		{"firecracker-non-root", "firecracker", func(_ *doctorEnv, m map[string]fileMeta, _ map[string][]byte) {
+			fc := m["/opt/cellglen/firecracker"]
+			fc.UID = 1000
+			m["/opt/cellglen/firecracker"] = fc
+		}},
+		{"kernel-non-root", "kernel", func(_ *doctorEnv, m map[string]fileMeta, _ map[string][]byte) {
+			k := m["/opt/cellglen/vmlinux"]
+			k.UID = 1000
+			m["/opt/cellglen/vmlinux"] = k
+		}},
+		{"firecracker-missing-fix-has-sudo", "firecracker", func(_ *doctorEnv, m map[string]fileMeta, _ map[string][]byte) {
+			delete(m, "/opt/cellglen/firecracker")
+		}},
+		{"cgroup-unlimited-cpu-max", "cgroup_v2", func(_ *doctorEnv, _ map[string]fileMeta, f map[string][]byte) {
+			f["/sys/fs/cgroup/cellglen-workload/cpu.max"] = []byte("max 100000\n")
+		}},
+		{"cgroup-missing-parent-cpu", "cgroup_v2", func(_ *doctorEnv, _ map[string]fileMeta, f map[string][]byte) {
+			f["/sys/fs/cgroup/cgroup.subtree_control"] = []byte("memory pids\n")
+		}},
+		{"helper-not-root-owned", "vmm_helper_binary", func(_ *doctorEnv, m map[string]fileMeta, _ map[string][]byte) {
+			h := m["/usr/local/bin/vmm-helper"]
+			h.UID = 1000
+			m["/usr/local/bin/vmm-helper"] = h
+		}},
+		{"missing-envd", "envd", func(_ *doctorEnv, m map[string]fileMeta, _ map[string][]byte) {
+			delete(m, "/usr/local/share/cellglen/envd")
+		}},
+		{"bad-deployment-config", "deployment_config", func(e *doctorEnv, _ map[string]fileMeta, _ map[string][]byte) {
+			e.checkDeploy = func(deploymentcheck.Options) deploymentcheck.Result {
+				return deploymentcheck.Result{OK: false, Problems: []deploymentcheck.Problem{{Role: "controller", Code: "invalid_fields"}}}
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, m, f, _ := healthyDoctorEnv(t, initDir)
+			tc.breakEnv(&e, m, f)
+			r := executeDoctor(doctorOptions{dir: initDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, e)
+			if r.OK || r.Failed == 0 {
+				t.Fatalf("%s: expected doctor failure, got %+v", tc.name, r)
+			}
+			found := false
+			for _, c := range r.Checks {
+				if c.Name == tc.checkName && c.Status == "fail" && c.Fix != "" {
+					if tc.name == "firecracker-missing-fix-has-sudo" && !strings.Contains(c.Fix, "sudo cellglen artifacts fetch") {
+						t.Fatalf("firecracker missing fix lacks sudo: %q", c.Fix)
+					}
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("%s: expected failed check %q with fix in %+v", tc.name, tc.checkName, r.Checks)
+			}
+		})
+	}
+}
+
+func TestDoctorProbeReflinkRealFS(t *testing.T) {
+	// Read-only directory must fail hard (NOT errReflinkUnsupported).
+	roDir := filepath.Join(t.TempDir(), "ro")
+	if err := os.Mkdir(roDir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(roDir, 0700) })
+	if os.Geteuid() != 0 {
+		err := osProbeReflink(roDir)
+		if err == nil || errors.Is(err, errReflinkUnsupported) {
+			t.Fatalf("unwritable directory should fail hard, got err=%v", err)
+		}
+	}
+
+	// Standard temp dir succeeds (nil on XFS/btrfs, errReflinkUnsupported on ext4/tmpfs).
+	if err := osProbeReflink(t.TempDir()); err != nil && !errors.Is(err, errReflinkUnsupported) {
+		t.Fatalf("unexpected osProbeReflink error on writable dir: %v", err)
+	}
+
+	// Real non-reflink tmpfs (/dev/shm) must classify as errReflinkUnsupported when sparse copy succeeds.
+	if shmDir, err := os.MkdirTemp("/dev/shm", "cellglen-doctor-reflink-*"); err == nil {
+		t.Cleanup(func() { _ = os.RemoveAll(shmDir) })
+		if err := osProbeReflink(shmDir); !errors.Is(err, errReflinkUnsupported) {
+			t.Fatalf("expected errReflinkUnsupported on tmpfs %s, got %v", shmDir, err)
+		}
+	}
+}
+
+type fakeHostFS struct {
+	files      map[string][]byte
+	metas      map[string]fileMeta
+	mountFlags map[string]int64
+	cmds       []string
+	visudoFail bool
+	tmpSeq     int
+}
+
+func newFakeHostEnv(t *testing.T, initDir string, uid int) (hostEnv, *fakeHostFS) {
+	t.Helper()
+	fs := &fakeHostFS{
+		files:      map[string][]byte{},
+		metas:      map[string]fileMeta{},
+		mountFlags: map[string]int64{},
+	}
+	for _, rel := range []string{"config/sandboxd.json", "config/vmm-helper.json", "config/cellglen-local.service"} {
+		full := filepath.Join(initDir, rel)
+		b, err := os.ReadFile(full)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fs.files[full] = b
+		fs.metas[full] = fileMeta{Exists: true, IsReg: true, Mode: 0600, UID: uint32(os.Geteuid()), Size: int64(len(b))}
+	}
+	fs.files["/proc/sys/fs/protected_hardlinks"] = []byte("0\n")
+
+	env := hostEnv{
+		getuid:  func() int { return uid },
+		geteuid: func() int { return uid },
+		lstat: func(p string) (fileMeta, error) {
+			if m, ok := fs.metas[p]; ok {
+				return m, nil
+			}
+			return fileMeta{}, nil
+		},
+		statfsFlags: func(p string) (int64, error) {
+			return fs.mountFlags[p], nil
+		},
+		readFile: func(p string) ([]byte, error) {
+			if b, ok := fs.files[p]; ok {
+				return append([]byte(nil), b...), nil
+			}
+			return nil, os.ErrNotExist
+		},
+		writeFile: func(p string, b []byte, mode os.FileMode) error {
+			// Emulate kernel cgroup.subtree_control "+cpu\n" -> "cpu\n"
+			data := append([]byte(nil), b...)
+			if strings.HasSuffix(p, "/cgroup.subtree_control") && strings.TrimSpace(string(b)) == "+cpu" {
+				data = []byte("cpu\n")
+			}
+			fs.files[p] = data
+			fs.metas[p] = fileMeta{Exists: true, IsReg: true, Mode: mode, UID: uint32(uid), Size: int64(len(data))}
+			return nil
+		},
+		mkdirAll: func(p string, mode os.FileMode) error {
+			if _, ok := fs.metas[p]; !ok {
+				fs.metas[p] = fileMeta{Exists: true, IsDir: true, Mode: mode, UID: uint32(uid)}
+			}
+			return nil
+		},
+		chown: func(p string, owner, _ int) error {
+			if m, ok := fs.metas[p]; ok {
+				m.UID = uint32(owner)
+				fs.metas[p] = m
+			}
+			return nil
+		},
+		chmod: func(p string, mode os.FileMode) error {
+			if m, ok := fs.metas[p]; ok {
+				m.Mode = mode
+				fs.metas[p] = m
+			}
+			return nil
+		},
+		createTemp: func(dir, pattern string) (string, error) {
+			fs.tmpSeq++
+			name := filepath.Join(dir, strings.ReplaceAll(pattern, "*", "")+string(rune('a'+fs.tmpSeq)))
+			fs.files[name] = nil
+			fs.metas[name] = fileMeta{Exists: true, IsReg: true, Mode: 0600, UID: uint32(uid)}
+			return name, nil
+		},
+		rename: func(oldPath, newPath string) error {
+			fs.files[newPath] = fs.files[oldPath]
+			fs.metas[newPath] = fs.metas[oldPath]
+			delete(fs.files, oldPath)
+			delete(fs.metas, oldPath)
+			return nil
+		},
+		remove: func(p string) error {
+			delete(fs.files, p)
+			delete(fs.metas, p)
+			return nil
+		},
+		lookTool:  func(name string) (string, error) { return "/usr/sbin/" + name, nil },
+		lookupGID: func(u int) int { return u },
+		runCmd: func(_ context.Context, name string, args []string, stdin []byte) ([]byte, []byte, error) {
+			fs.cmds = append(fs.cmds, filepath.Base(name)+" "+strings.Join(args, " "))
+			switch filepath.Base(name) {
+			case "mount":
+				if len(args) >= 3 && args[0] == "-o" && strings.Contains(args[1], "nosuid") && strings.Contains(args[1], "noexec") {
+					fs.mountFlags[args[2]] = unix.ST_NOSUID | unix.ST_NOEXEC
+				}
+			case "visudo":
+				if fs.visudoFail {
+					return nil, []byte("syntax error"), errors.New("visudo rejected")
+				}
+			}
+			return nil, nil, nil
+		},
+		replacePolicy: func(path string, input io.Reader, initial bool) error {
+			data, err := io.ReadAll(input)
+			if err != nil {
+				return err
+			}
+			cmd := "policy-replace"
+			if initial {
+				cmd += " --initial"
+			}
+			fs.cmds = append(fs.cmds, cmd)
+			fs.files[path] = data
+			fs.metas[path] = fileMeta{Exists: true, IsReg: true, Mode: 0644, UID: 0, Size: int64(len(data))}
+			return nil
+		},
+		jailConfigPath: "/etc/cellglen/vmm-helper.json",
+		hardlinksPath:  "/proc/sys/fs/protected_hardlinks",
+		systemdUnitDst: "/etc/systemd/system/cellglen-local.service",
+	}
+	return env, fs
+}
+
+func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
+	parent := t.TempDir()
+	_ = os.Chmod(parent, 0700)
+	initDir := filepath.Join(parent, "deploy")
+	var out, diag bytes.Buffer
+	if code := Run(context.Background(), []string{"init", "--dir", initDir}, bytes.NewReader(nil), &out, &diag); code != 0 {
+		t.Fatalf("init failed: %s %s", out.String(), diag.String())
+	}
+
+	// 1. --dry-run works as non-root and produces complete 6-step plan without mutating anything.
+	nonRootEnv, nonRootFS := newFakeHostEnv(t, initDir, 1000)
+	dryRes, code, exit := executeHostSetup(context.Background(), hostSetupOptions{
+		dir:            initDir,
+		dryRun:         true,
+		installSystemd: true,
+		sudoersFile:    "/etc/sudoers.d/cellglen",
+	}, nonRootEnv)
+	if exit != 0 || code != "" || len(dryRes.Steps) != 6 || len(nonRootFS.cmds) != 0 {
+		t.Fatalf("dry-run unexpected: exit=%d code=%s steps=%d cmds=%v", exit, code, len(dryRes.Steps), nonRootFS.cmds)
+	}
+
+	// 2. Without --dry-run, non-root is immediately refused with root_required exit 3.
+	_, code, exit = executeHostSetup(context.Background(), hostSetupOptions{
+		dir:         initDir,
+		sudoersFile: "/etc/sudoers.d/cellglen",
+	}, nonRootEnv)
+	if exit != 3 || code != "root_required" {
+		t.Fatalf("non-root host setup not refused: exit=%d code=%s", exit, code)
+	}
+
+	// 3. Full root execution runs all 6 steps cleanly and validates sudoers NEVER includes cellglen or vmm-helper-admin!
+	rootEnv, rootFS := newFakeHostEnv(t, initDir, 0)
+	res, code, exit := executeHostSetup(context.Background(), hostSetupOptions{
+		dir:            initDir,
+		installSystemd: true,
+		sudoersFile:    "/etc/sudoers.d/cellglen",
+	}, rootEnv)
+	if exit != 0 || code != "" || len(res.Steps) != 6 {
+		t.Fatalf("root host setup failed: exit=%d code=%s res=%+v", exit, code, res)
+	}
+	sudoersContent := string(rootFS.files["/etc/sudoers.d/cellglen"])
+	if !strings.Contains(sudoersContent, "NOPASSWD: /usr/local/bin/vmm-helper\n") {
+		t.Fatalf("sudoers missing exact vmm-helper rule: %q", sudoersContent)
+	}
+	for _, line := range strings.Split(sudoersContent, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "#") && strings.Contains(line, "NOPASSWD:") && !strings.HasPrefix(strings.TrimSpace(line), "# Managed") {
+			if strings.Contains(line, "vmm-helper-admin") || strings.Contains(line, "/cellglen") {
+				t.Fatalf("sudoers rule dangerously grants non-helper binary: %q", line)
+			}
+		}
+	}
+	if rootFS.metas["/etc/sudoers.d/cellglen"].Mode != 0440 {
+		t.Fatalf("sudoers mode wrong: %04o", rootFS.metas["/etc/sudoers.d/cellglen"].Mode)
+	}
+	if strings.TrimSpace(string(rootFS.files["/sys/fs/cgroup/cellglen-workload/cpu.max"])) != "800000 100000" {
+		t.Fatalf("cpu.max wrong: %q", string(rootFS.files["/sys/fs/cgroup/cellglen-workload/cpu.max"]))
+	}
+	if !bytes.Equal(rootFS.files["/etc/cellglen/vmm-helper.json"], rootFS.files[filepath.Join(initDir, "config", "vmm-helper.json")]) {
+		t.Fatal("vmm-helper.json not published identically")
+	}
+	if rootFS.metas["/etc/systemd/system/cellglen-local.service"].Mode != 0644 {
+		t.Fatalf("systemd unit mode wrong: %04o", rootFS.metas["/etc/systemd/system/cellglen-local.service"].Mode)
+	}
+
+	// 4. Re-running host setup (including --install-systemd) is idempotent: all 6 steps skipped, zero commands executed.
+	rootFS.cmds = nil
+	res2, code, exit := executeHostSetup(context.Background(), hostSetupOptions{
+		dir:            initDir,
+		installSystemd: true,
+		sudoersFile:    "/etc/sudoers.d/cellglen",
+	}, rootEnv)
+	if exit != 0 || code != "" || len(res2.Steps) != 6 {
+		t.Fatalf("idempotent re-run failed: exit=%d code=%s res=%+v", exit, code, res2)
+	}
+	if len(rootFS.cmds) != 0 {
+		t.Fatalf("idempotent re-run unexpectedly ran commands: %v", rootFS.cmds)
+	}
+	for _, s := range res2.Steps {
+		if s.Status != "skipped" {
+			t.Fatalf("idempotent re-run expected all 6 steps skipped, got %+v", s)
+		}
+	}
+
+	// 4b. Already-mounted nosuid,noexec stateDir with mode 0755 fixes mode in place WITHOUT running mount!
+	fixPermEnv, fixPermFS := newFakeHostEnv(t, initDir, 0)
+	fixPermFS.metas["/var/lib/cellglen-vmm"] = fileMeta{Exists: true, IsDir: true, Mode: 0755, UID: 1000}
+	fixPermFS.mountFlags["/var/lib/cellglen-vmm"] = unix.ST_NOSUID | unix.ST_NOEXEC
+	fixPermRes, gotCode, gotExit := executeHostSetup(context.Background(), hostSetupOptions{
+		dir:         initDir,
+		sudoersFile: "/etc/sudoers.d/cellglen",
+	}, fixPermEnv)
+	if gotExit != 0 || gotCode != "" {
+		t.Fatalf("in-place stateDir perm fix failed: exit=%d code=%s res=%+v", gotExit, gotCode, fixPermRes)
+	}
+	if fixPermFS.metas["/var/lib/cellglen-vmm"].Mode != 0711 || fixPermFS.metas["/var/lib/cellglen-vmm"].UID != 0 {
+		t.Fatalf("stateDir not fixed in place to 0:0 0711: %+v", fixPermFS.metas["/var/lib/cellglen-vmm"])
+	}
+	for _, cmd := range fixPermFS.cmds {
+		if strings.HasPrefix(cmd, "mount ") {
+			t.Fatalf("host setup stacked duplicate mount on already-mounted stateDir: %v", fixPermFS.cmds)
+		}
+	}
+
+	// 4c. --replace on a fresh host with absent /etc/cellglen/vmm-helper.json STILL passes --initial!
+	freshReplaceEnv, freshReplaceFS := newFakeHostEnv(t, initDir, 0)
+	if _, gotCode, gotExit := executeHostSetup(context.Background(), hostSetupOptions{
+		dir:         initDir,
+		sudoersFile: "/etc/sudoers.d/cellglen",
+		replace:     true,
+	}, freshReplaceEnv); gotExit != 0 || gotCode != "" {
+		t.Fatalf("--replace on absent policy failed: exit=%d code=%s", gotExit, gotCode)
+	}
+	sawInitial := false
+	for _, cmd := range freshReplaceFS.cmds {
+		if cmd == "policy-replace --initial" {
+			sawInitial = true
+		}
+	}
+	if !sawInitial {
+		t.Fatalf("--replace on absent policy did not pass --initial: %v", freshReplaceFS.cmds)
+	}
+
+	// 4d. Symlink at /etc/cellglen/vmm-helper.json is refused cleanly!
+	symPolicyEnv, symPolicyFS := newFakeHostEnv(t, initDir, 0)
+	symPolicyFS.metas["/etc/cellglen/vmm-helper.json"] = fileMeta{Exists: true, IsLink: true, Mode: 0777}
+	if _, gotCode, gotExit := executeHostSetup(context.Background(), hostSetupOptions{
+		dir:         initDir,
+		sudoersFile: "/etc/sudoers.d/cellglen",
+		replace:     true,
+	}, symPolicyEnv); gotExit != 1 || gotCode != "helper_policy_failed" {
+		t.Fatalf("symlink policy target was not refused: exit=%d code=%s", gotExit, gotCode)
+	}
+
+	// 4e. Symlinked sudoersDir and unitDir are refused cleanly!
+	symSudoDirEnv, symSudoDirFS := newFakeHostEnv(t, initDir, 0)
+	symSudoDirFS.metas["/etc/sudoers.d"] = fileMeta{Exists: true, IsLink: true, Mode: 0777}
+	if _, gotCode, gotExit := executeHostSetup(context.Background(), hostSetupOptions{
+		dir:         initDir,
+		sudoersFile: "/etc/sudoers.d/cellglen",
+	}, symSudoDirEnv); gotExit != 1 || gotCode != "sudoers_write_failed" {
+		t.Fatalf("symlink sudoersDir was not refused: exit=%d code=%s", gotExit, gotCode)
+	}
+	symUnitDirEnv, symUnitDirFS := newFakeHostEnv(t, initDir, 0)
+	symUnitDirFS.metas["/etc/systemd/system"] = fileMeta{Exists: true, IsLink: true, Mode: 0777}
+	if _, gotCode, gotExit := executeHostSetup(context.Background(), hostSetupOptions{
+		dir:            initDir,
+		installSystemd: true,
+		sudoersFile:    "/etc/sudoers.d/cellglen",
+	}, symUnitDirEnv); gotExit != 1 || gotCode != "systemd_install_failed" {
+		t.Fatalf("symlink unitDir was not refused: exit=%d code=%s", gotExit, gotCode)
+	}
+
+	// 4f. worker.helper pointing at anything other than vmm-helper (cellglen, vmm-helper-admin, /bin/sh) is hard-refused!
+	sbPath := filepath.Join(initDir, "config", "sandboxd.json")
+	for _, badHelper := range []string{"/usr/local/bin/cellglen", "/usr/local/bin/vmm-helper-admin", "/bin/sh"} {
+		adminHelperEnv, adminHelperFS := newFakeHostEnv(t, initDir, 0)
+		adminHelperFS.files[sbPath] = bytes.ReplaceAll(adminHelperFS.files[sbPath], []byte(`"/usr/local/bin/vmm-helper"`), []byte(`"`+badHelper+`"`))
+		if _, gotCode, gotExit := executeHostSetup(context.Background(), hostSetupOptions{dir: initDir, dryRun: true, sudoersFile: "/etc/sudoers.d/cellglen"}, adminHelperEnv); gotExit != 2 || gotCode != "unsafe_helper_path" {
+			t.Fatalf("%s as worker.helper was not refused: exit=%d code=%s", badHelper, gotExit, gotCode)
+		}
+	}
+
+	// 4g. Symlinked stateDir is refused before mount/chown.
+	symEnv, symFS := newFakeHostEnv(t, initDir, 0)
+	symFS.metas["/var/lib/cellglen-vmm"] = fileMeta{Exists: true, IsLink: true, Mode: 0777}
+	if _, gotCode, gotExit := executeHostSetup(context.Background(), hostSetupOptions{dir: initDir, sudoersFile: "/etc/sudoers.d/cellglen"}, symEnv); gotExit != 1 || gotCode != "state_dir_setup_failed" {
+		t.Fatalf("symlinked stateDir was not refused: exit=%d code=%s", gotExit, gotCode)
+	}
+
+	// 5. visudo -cf rejection deletes temp file and NEVER writes target sudoers!
+	failEnv, failFS := newFakeHostEnv(t, initDir, 0)
+	failFS.visudoFail = true
+	_, code, exit = executeHostSetup(context.Background(), hostSetupOptions{
+		dir:         initDir,
+		sudoersFile: "/etc/sudoers.d/cellglen",
+	}, failEnv)
+	if exit != 1 || code != "sudoers_validation_failed" {
+		t.Fatalf("visudo failure did not abort: exit=%d code=%s", exit, code)
+	}
+	if _, exists := failFS.files["/etc/sudoers.d/cellglen"]; exists {
+		t.Fatal("visudo-rejected sudoers file was installed")
+	}
+
+	// 6. Existing DIFFERENT /etc/cellglen/vmm-helper.json requires --replace!
+	rootFS.files["/etc/cellglen/vmm-helper.json"] = []byte(`{"different":true}`)
+	_, code, exit = executeHostSetup(context.Background(), hostSetupOptions{
+		dir:         initDir,
+		sudoersFile: "/etc/sudoers.d/cellglen",
+	}, rootEnv)
+	if exit != 2 || code != "helper_policy_exists_differs" {
+		t.Fatalf("existing differing policy should refuse without --replace: exit=%d code=%s", exit, code)
+	}
+	rootFS.cmds = nil
+	_, code, exit = executeHostSetup(context.Background(), hostSetupOptions{
+		dir:         initDir,
+		sudoersFile: "/etc/sudoers.d/cellglen",
+		replace:     true,
+	}, rootEnv)
+	if exit != 0 || code != "" || len(rootFS.cmds) != 1 || rootFS.cmds[0] != "policy-replace" {
+		t.Fatalf("--replace failed: exit=%d code=%s cmds=%v", exit, code, rootFS.cmds)
+	}
+
+	// 7. host policy-apply: dry-run validates locally; invalid JSON refused; non-root refused; root applies in-process.
+	policyFile := filepath.Join(initDir, "config", "vmm-helper.json")
+	applyRes, code, exit := executeHostPolicyApply(context.Background(), hostPolicyApplyOptions{
+		file:    policyFile,
+		initial: true,
+		dryRun:  true,
+	}, nonRootEnv)
+	if exit != 0 || code != "" || applyRes.Action != "planned" {
+		t.Fatalf("policy-apply dry-run failed: exit=%d code=%s res=%+v", exit, code, applyRes)
+	}
+	_, code, exit = executeHostPolicyApply(context.Background(), hostPolicyApplyOptions{
+		file: policyFile,
+	}, nonRootEnv)
+	if exit != 3 || code != "root_required" {
+		t.Fatalf("non-root policy-apply not refused: exit=%d code=%s", exit, code)
+	}
+	rootFS.cmds = nil
+	applyRes, code, exit = executeHostPolicyApply(context.Background(), hostPolicyApplyOptions{
+		file:    policyFile,
+		initial: true,
+	}, rootEnv)
+	if exit != 0 || code != "" || applyRes.Action != "applied" || len(rootFS.cmds) != 1 || rootFS.cmds[0] != "policy-replace --initial" {
+		t.Fatalf("root policy-apply failed: exit=%d code=%s cmds=%v", exit, code, rootFS.cmds)
+	}
+
+	// Symlinked policyDir in host policy-apply is refused BEFORE chown/chmod/replacePolicy!
+	symPolicyDirEnv, symPolicyDirFS := newFakeHostEnv(t, initDir, 0)
+	symPolicyDirFS.metas["/etc/cellglen"] = fileMeta{Exists: true, IsLink: true, Mode: 0777, UID: 1000}
+	mutated := false
+	origChown := symPolicyDirEnv.chown
+	symPolicyDirEnv.chown = func(p string, uid, gid int) error {
+		mutated = true
+		return origChown(p, uid, gid)
+	}
+	origChmod := symPolicyDirEnv.chmod
+	symPolicyDirEnv.chmod = func(p string, mode os.FileMode) error {
+		mutated = true
+		return origChmod(p, mode)
+	}
+	if _, gotCode, gotExit := executeHostPolicyApply(context.Background(), hostPolicyApplyOptions{
+		file:    policyFile,
+		initial: true,
+	}, symPolicyDirEnv); gotExit != 1 || gotCode != "helper_policy_failed" || mutated || len(symPolicyDirFS.cmds) != 0 {
+		t.Fatalf("symlink policyDir in policy-apply was not safely refused: exit=%d code=%s mutated=%v cmds=%v", gotExit, gotCode, mutated, symPolicyDirFS.cmds)
+	}
+
+	// Bad jail JSON rejected locally even in --dry-run!
+	badPolicy := filepath.Join(initDir, "config", "bad-helper.json")
+	nonRootFS.files[badPolicy] = []byte(`{"uidBase":1}`)
+	nonRootFS.metas[badPolicy] = fileMeta{Exists: true, IsReg: true, Mode: 0600, Size: 13}
+	_, code, exit = executeHostPolicyApply(context.Background(), hostPolicyApplyOptions{
+		file:   badPolicy,
+		dryRun: true,
+	}, nonRootEnv)
+	if exit != 2 || code != "invalid_helper_config" {
+		t.Fatalf("invalid helper JSON not rejected: exit=%d code=%s", exit, code)
+	}
+
+	// 8. Underlying helperpolicy.Replace errors are surfaced in BOTH host setup --replace and host policy-apply!
+	const legacyErr = "current policy invalid; drained bootstrap requires --initial"
+	replaceErrEnv, replaceErrFS := newFakeHostEnv(t, initDir, 0)
+	replaceErrFS.files["/etc/cellglen/vmm-helper.json"] = []byte(`{"legacy":true}`)
+	replaceErrFS.metas["/etc/cellglen/vmm-helper.json"] = fileMeta{Exists: true, IsReg: true, UID: 0, Mode: 0644, Size: 15}
+	replaceErrEnv.replacePolicy = func(string, io.Reader, bool) error {
+		return errors.New(legacyErr)
+	}
+	setupRes, code, exit := executeHostSetup(context.Background(), hostSetupOptions{
+		dir:         initDir,
+		sudoersFile: "/etc/sudoers.d/cellglen",
+		replace:     true,
+	}, replaceErrEnv)
+	if exit != 1 || code != "helper_policy_failed" {
+		t.Fatalf("expected helper_policy_failed on replacePolicy error, got exit=%d code=%s", exit, code)
+	}
+	lastStep := setupRes.Steps[len(setupRes.Steps)-1]
+	if lastStep.Step != "helper_policy" || !strings.Contains(lastStep.Detail, legacyErr) {
+		t.Fatalf("host setup hid replacePolicy error detail: %+v", lastStep)
+	}
+	applyErrRes, code, exit := executeHostPolicyApply(context.Background(), hostPolicyApplyOptions{
+		file: policyFile,
+	}, replaceErrEnv)
+	if exit != 1 || code != "helper_policy_failed" || !strings.Contains(applyErrRes.Detail, legacyErr) {
+		t.Fatalf("host policy-apply hid replacePolicy error detail: exit=%d code=%s res=%+v", exit, code, applyErrRes)
+	}
+}
+
+func TestAdministratorRequiresRealAndEffectiveRoot(t *testing.T) {
+	for _, ids := range [][2]int{{1004, 1004}, {0, 1004}, {1004, 0}} {
+		if err := requireAdministratorRoot(ids[0], ids[1]); err == nil {
+			t.Fatalf("accepted non-root credentials %v", ids)
+		}
+	}
+	t.Setenv("SUDO_UID", "1004")
+	if err := requireAdministratorRoot(0, 0); err != nil {
+		t.Fatalf("administrator authority depends on sudo environment: %v", err)
+	}
+}
+
+func TestAdministratorRefusesNonRootPolicyReplace(t *testing.T) {
+	if os.Getuid() == 0 && os.Geteuid() == 0 {
+		t.Skip("non-root entrypoint test")
+	}
+	env := defaultHostEnv()
+	if err := env.replacePolicy("/etc/cellglen/vmm-helper.json", strings.NewReader("{}"), true); err == nil || !strings.Contains(err.Error(), "real UID and effective UID 0") {
+		t.Fatalf("non-root administration accepted: %v", err)
+	}
+}
+
+func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctrlDir := filepath.Join(root, "controller")
+	pgDir := filepath.Join(root, "pg-private")
+	if err := os.Mkdir(pgDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	pgDSN := filepath.Join(pgDir, "pg.dsn")
+	if err := os.WriteFile(pgDSN, []byte("postgres://cellglen@127.0.0.1:5432/cellglen?sslmode=disable\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out, diag bytes.Buffer
+	if exit := runCluster(context.Background(), []string{"init", "--dir", ctrlDir, "--advertise", "127.0.0.1:8443", "--postgres-dsn-file", pgDSN}, "json", &out, &diag); exit != 0 {
+		t.Fatalf("cluster init failed: %s", out.String())
+	}
+	nodeBundle := filepath.Join(root, "w1.tar.gz")
+	out.Reset()
+	if exit := runCluster(context.Background(), []string{"node-bundle", "--cluster-dir", ctrlDir, "--node-id", "w1", "--advertise", "127.0.0.1:9443", "--out", nodeBundle}, "json", &out, &diag); exit != 0 {
+		t.Fatalf("node-bundle failed: %s", out.String())
+	}
+	gwBundle := filepath.Join(root, "gw.tar.gz")
+	out.Reset()
+	if exit := runCluster(context.Background(), []string{"gateway-bundle", "--cluster-dir", ctrlDir, "--advertise", "127.0.0.1:8444", "--out", gwBundle}, "json", &out, &diag); exit != 0 {
+		t.Fatalf("gateway-bundle failed: %s", out.String())
+	}
+	nodeDir := filepath.Join(root, "worker-1")
+	gwDir := filepath.Join(root, "gateway")
+	out.Reset()
+	if exit := runCluster(context.Background(), []string{"join", "--bundle", nodeBundle, "--dir", nodeDir}, "json", &out, &diag); exit != 0 {
+		t.Fatalf("join node failed: %s", out.String())
+	}
+	out.Reset()
+	if exit := runCluster(context.Background(), []string{"join", "--bundle", gwBundle, "--dir", gwDir}, "json", &out, &diag); exit != 0 {
+		t.Fatalf("join gateway failed: %s", out.String())
+	}
+
+	// Helper to load real files from a directory into a fakeHostEnv.
+	loadRoleFakeHost := func(dir string, rels []string, uid int) (hostEnv, *fakeHostFS) {
+		t.Helper()
+		dummyInit := filepath.Join(root, "dummy-init-"+filepath.Base(dir))
+		if _, err := os.Stat(dummyInit); os.IsNotExist(err) {
+			var o, d bytes.Buffer
+			if code := Run(context.Background(), []string{"init", "--dir", dummyInit}, bytes.NewReader(nil), &o, &d); code != 0 {
+				t.Fatalf("dummy init failed: %s %s", o.String(), d.String())
+			}
+		}
+		env, fs := newFakeHostEnv(t, dummyInit, uid)
+		for _, rel := range rels {
+			full := filepath.Join(dir, rel)
+			b, err := os.ReadFile(full)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fs.files[full] = b
+			fs.metas[full] = fileMeta{Exists: true, IsReg: true, Mode: 0600, UID: uint32(os.Geteuid()), Size: int64(len(b))}
+		}
+		return env, fs
+	}
+
+	// 1. host setup on node-agent dir runs all 6 KVM steps and installs cellglen-node-agent.service!
+	nodeHostEnv, nodeFS := loadRoleFakeHost(nodeDir, []string{"config/node-agent.json", "config/vmm-helper.json", "config/cellglen-node-agent.service"}, 0)
+	nodeRes, code, exit := executeHostSetup(context.Background(), hostSetupOptions{
+		dir:            nodeDir,
+		installSystemd: true,
+		sudoersFile:    "/etc/sudoers.d/cellglen",
+	}, nodeHostEnv)
+	if exit != 0 || code != "" || nodeRes.Role != "node-agent" || len(nodeRes.Steps) != 6 {
+		t.Fatalf("node-agent host setup failed: exit=%d code=%s res=%+v", exit, code, nodeRes)
+	}
+	if !nodeFS.metas["/etc/systemd/system/cellglen-node-agent.service"].Exists {
+		t.Fatal("cellglen-node-agent.service not installed")
+	}
+
+	// 2. host setup on controller dir skips KVM steps and installs ONLY cellglen-controller.service!
+	ctrlHostEnv, ctrlFS := loadRoleFakeHost(ctrlDir, []string{"config/controller.json", "config/cellglen-controller.service"}, 0)
+	ctrlRes, code, exit := executeHostSetup(context.Background(), hostSetupOptions{
+		dir:            ctrlDir,
+		installSystemd: true,
+		sudoersFile:    "/etc/sudoers.d/cellglen",
+	}, ctrlHostEnv)
+	if exit != 0 || code != "" || ctrlRes.Role != "controller" || len(ctrlRes.Steps) != 1 || ctrlRes.Steps[0].Step != "systemd_unit" || ctrlRes.Steps[0].Status != "applied" {
+		t.Fatalf("controller host setup failed: exit=%d code=%s res=%+v", exit, code, ctrlRes)
+	}
+	if !ctrlFS.metas["/etc/systemd/system/cellglen-controller.service"].Exists || ctrlFS.metas["/etc/sudoers.d/cellglen"].Exists {
+		t.Fatal("controller host setup should install controller unit and skip sudoers/KVM")
+	}
+
+	// 3. host setup on data-gateway dir skips KVM steps and installs ONLY cellglen-data-gateway.service!
+	gwHostEnv, gwFS := loadRoleFakeHost(gwDir, []string{"config/data-gateway.json", "config/cellglen-data-gateway.service"}, 0)
+	gwRes, code, exit := executeHostSetup(context.Background(), hostSetupOptions{
+		dir:            gwDir,
+		installSystemd: true,
+		sudoersFile:    "/etc/sudoers.d/cellglen",
+	}, gwHostEnv)
+	if exit != 0 || code != "" || gwRes.Role != "data-gateway" || len(gwRes.Steps) != 1 || gwRes.Steps[0].Step != "systemd_unit" || gwRes.Steps[0].Status != "applied" {
+		t.Fatalf("gateway host setup failed: exit=%d code=%s res=%+v", exit, code, gwRes)
+	}
+	if !gwFS.metas["/etc/systemd/system/cellglen-data-gateway.service"].Exists || gwFS.metas["/etc/sudoers.d/cellglen"].Exists {
+		t.Fatal("gateway host setup should install data-gateway unit and skip sudoers/KVM")
+	}
+
+	// 4. Ambiguous directory with two role configs refused cleanly.
+	ctrlFS.metas[filepath.Join(ctrlDir, "config", "sandboxd.json")] = fileMeta{Exists: true, IsReg: true, Mode: 0600}
+	if _, code, exit := executeHostSetup(context.Background(), hostSetupOptions{dir: ctrlDir, dryRun: true}, ctrlHostEnv); exit != 2 || code != "ambiguous_role" {
+		t.Fatalf("expected ambiguous_role exit 2, got exit=%d code=%s", exit, code)
+	}
+
+	// 5. doctor --dir on controller skips KVM checks and validates controller.json + TLS + PG DSN.
+	ctrlDocEnv := defaultDoctorEnv()
+	ctrlDocEnv.lookTool = func(string) (string, error) { return "", errors.New("not found") }
+	ctrlDoc := executeDoctor(doctorOptions{dir: ctrlDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, ctrlDocEnv)
+	if !ctrlDoc.OK || ctrlDoc.Role != "controller" || ctrlDoc.Failed != 0 {
+		t.Fatalf("controller doctor failed: %+v", ctrlDoc)
+	}
+	for _, c := range ctrlDoc.Checks {
+		if c.Name == "kvm" || c.Name == "reflink" || c.Name == "vmm_helper_config" {
+			t.Fatalf("controller doctor unexpectedly ran KVM check %q", c.Name)
+		}
+	}
+
+	// sslmode=require fails controller doctor via store.ReadPostgresConfig (matching sandboxd startup!).
+	if err := os.WriteFile(pgDSN, []byte("postgres://cellglen@127.0.0.1:5432/cellglen?sslmode=require\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctrlDocSSL := executeDoctor(doctorOptions{dir: ctrlDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, ctrlDocEnv)
+	if ctrlDocSSL.OK || ctrlDocSSL.Failed == 0 {
+		t.Fatalf("controller doctor falsely passed sslmode=require: %+v", ctrlDocSSL)
+	}
+	sawPGFail := false
+	for _, c := range ctrlDocSSL.Checks {
+		if c.Name == "postgres_dsn_file" && c.Status == "fail" && strings.Contains(c.Detail, "sslmode=verify-full") && !strings.Contains(c.Detail, "postgres://") {
+			sawPGFail = true
+		}
+	}
+	if !sawPGFail {
+		t.Fatalf("expected secret-free sslmode=verify-full failure in postgres_dsn_file check, got %+v", ctrlDocSSL.Checks)
+	}
+
+	// Non-private parent directory (0755) for PG DSN fails controller doctor via store.ReadPostgresConfig.
+	if err := os.WriteFile(pgDSN, []byte("postgres://cellglen@127.0.0.1:5432/cellglen?sslmode=disable\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(pgDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	ctrlDocPerm := executeDoctor(doctorOptions{dir: ctrlDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, ctrlDocEnv)
+	if ctrlDocPerm.OK || ctrlDocPerm.Failed == 0 {
+		t.Fatalf("controller doctor falsely passed 0755 PG DSN parent dir: %+v", ctrlDocPerm)
+	}
+	_ = os.Chmod(pgDir, 0700)
+
+	// Missing PG DSN file fails controller doctor cleanly.
+	_ = os.Remove(pgDSN)
+	ctrlDocFail := executeDoctor(doctorOptions{dir: ctrlDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, ctrlDocEnv)
+	if ctrlDocFail.OK || ctrlDocFail.Failed == 0 {
+		t.Fatalf("controller doctor did not fail on missing PG DSN: %+v", ctrlDocFail)
+	}
+
+	// Ambiguous deployment directory with >1 role config fails doctor explicitly (never silently falls back to local).
+	ambigDir := filepath.Join(root, "ambiguous-doctor")
+	_ = os.MkdirAll(filepath.Join(ambigDir, "config"), 0700)
+	_ = os.WriteFile(filepath.Join(ambigDir, "config", "controller.json"), []byte("{}"), 0600)
+	_ = os.WriteFile(filepath.Join(ambigDir, "config", "sandboxd.json"), []byte("{}"), 0600)
+	ambigDoc := executeDoctor(doctorOptions{dir: ambigDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, ctrlDocEnv)
+	if ambigDoc.OK || ambigDoc.Failed != 1 || len(ambigDoc.Checks) != 1 || ambigDoc.Checks[0].Name != "deployment_role" || !strings.Contains(ambigDoc.Checks[0].Detail, "ambiguous") {
+		t.Fatalf("doctor did not explicitly fail on ambiguous multi-role dir: %+v", ambigDoc)
+	}
+
+	// 6. doctor --dir on data-gateway skips KVM checks, validates TLS, and warns on pending incarnation.
+	gwDoc := executeDoctor(doctorOptions{dir: gwDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, ctrlDocEnv)
+	if !gwDoc.OK || gwDoc.Role != "data-gateway" || gwDoc.Failed != 0 || gwDoc.Warned == 0 {
+		t.Fatalf("gateway doctor unexpected: %+v", gwDoc)
+	}
+	sawPendingWarn := false
+	for _, c := range gwDoc.Checks {
+		if c.Name == "kvm" || c.Name == "reflink" {
+			t.Fatalf("gateway doctor unexpectedly ran KVM check %q", c.Name)
+		}
+		if c.Name == "gateway_nodes" && c.Status == "warn" {
+			sawPendingWarn = true
+		}
+	}
+	if !sawPendingWarn {
+		t.Fatalf("gateway doctor did not warn on pending incarnation: %+v", gwDoc.Checks)
+	}
+
+	// 7. doctor --dir on node-agent runs KVM checks + node-agent.json validation!
+	nodeDocEnv, nodeMetas, nodeFiles, _ := healthyDoctorEnv(t, filepath.Join(root, "dummy-init-worker-1"))
+	nodeCfgBytes, _ := os.ReadFile(filepath.Join(nodeDir, "config", "node-agent.json"))
+	nodeHelperBytes, _ := os.ReadFile(filepath.Join(nodeDir, "config", "vmm-helper.json"))
+	nodeFiles[filepath.Join(nodeDir, "config", "node-agent.json")] = nodeCfgBytes
+	nodeFiles[filepath.Join(nodeDir, "config", "vmm-helper.json")] = nodeHelperBytes
+	nodeFiles["/etc/cellglen/vmm-helper.json"] = nodeHelperBytes
+	nodeMetas[filepath.Join(nodeDir, "config", "node-agent.json")] = fileMeta{Exists: true, IsReg: true, Mode: 0600}
+	cg := nodeMetas["/sys/fs/cgroup/cellglen-workload"]
+	cg.UID = 1000
+	nodeMetas["/sys/fs/cgroup/cellglen-workload"] = cg
+	nodeDoc := executeDoctor(doctorOptions{dir: nodeDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, nodeDocEnv)
+	if !nodeDoc.OK || nodeDoc.Role != "node-agent" || nodeDoc.Failed != 0 || nodeDoc.Passed != 13 {
+		t.Fatalf("node-agent doctor failed: %+v", nodeDoc)
+	}
+}
+
+func TestDoctorEgressBrokerSecretFilePermissionsCheck(t *testing.T) {
+	parent := t.TempDir()
+	_ = os.Chmod(parent, 0700)
+	initDir := filepath.Join(parent, "local-broker-doc")
+	var out, diag bytes.Buffer
+	if code := Run(context.Background(), []string{"init", "--dir", initDir}, bytes.NewReader(nil), &out, &diag); code != 0 {
+		t.Fatalf("init failed: %s %s", out.String(), diag.String())
+	}
+
+	// Inject egressBroker into sandboxd.json on disk.
+	cfgPath := filepath.Join(initDir, "config", "sandboxd.json")
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfgMap map[string]any
+	if err := json.Unmarshal(raw, &cfgMap); err != nil {
+		t.Fatal(err)
+	}
+	secretPath := "/etc/cellglen/secrets/openai.secret"
+	caPath := "/etc/cellglen/secrets/internal-ca.pem"
+	cfgMap["egressBroker"] = map[string]any{
+		"routes": []map[string]any{{
+			"name":       "openai",
+			"origin":     "https://api.openai.com",
+			"headerName": "Authorization",
+			"secretFile": secretPath,
+			"caFile":     caPath,
+			"envVar":     "OPENAI_API_KEY",
+		}},
+	}
+	updated, err := json.MarshalIndent(cfgMap, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, updated, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Helper helperCfg updater so we can test with and without egress.credentialRoutes in vmm-helper.json.
+	setHelperRoutes := func(files map[string][]byte, routes []string) {
+		var hm map[string]any
+		if err := json.Unmarshal(files["/etc/cellglen/vmm-helper.json"], &hm); err != nil {
+			t.Fatal(err)
+		}
+		eg := hm["egress"].(map[string]any)
+		if len(routes) > 0 {
+			eg["credentialRoutes"] = routes
+		} else {
+			delete(eg, "credentialRoutes")
+		}
+		b, err := json.Marshal(hm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files["/etc/cellglen/vmm-helper.json"] = b
+	}
+
+	// 1. Healthy 0600 secretFile owned by node UID + 0644 caFile + matching jail ceiling passes with 14 checks.
+	env, metas, files, _ := healthyDoctorEnv(t, initDir)
+	setHelperRoutes(files, []string{"openai"})
+	metas[secretPath] = fileMeta{Exists: true, IsReg: true, Mode: 0600, UID: uint32(os.Geteuid())}
+	metas[caPath] = fileMeta{Exists: true, IsReg: true, Mode: 0644, UID: 0}
+	res := executeDoctor(doctorOptions{dir: initDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, env)
+	if !res.OK || res.Failed != 0 || res.Passed != 14 {
+		t.Fatalf("expected healthy doctor with egress_broker to pass 14 checks, got %+v", res)
+	}
+	foundPass := false
+	for _, c := range res.Checks {
+		if c.Name == "egress_broker" && c.Status == "pass" {
+			foundPass = true
+		}
+	}
+	if !foundPass {
+		t.Fatalf("missing passing egress_broker check: %+v", res.Checks)
+	}
+
+	// 2. Permissive 0644 secretFile fails egress_broker check cleanly with chmod 0600 fix.
+	envBad, metasBad, filesBad, _ := healthyDoctorEnv(t, initDir)
+	setHelperRoutes(filesBad, []string{"openai"})
+	metasBad[secretPath] = fileMeta{Exists: true, IsReg: true, Mode: 0644, UID: uint32(os.Geteuid())}
+	metasBad[caPath] = fileMeta{Exists: true, IsReg: true, Mode: 0644, UID: 0}
+	resBad := executeDoctor(doctorOptions{dir: initDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, envBad)
+	if resBad.OK || resBad.Failed == 0 {
+		t.Fatalf("expected 0644 broker secretFile to fail doctor: %+v", resBad)
+	}
+	foundFail := false
+	for _, c := range resBad.Checks {
+		if c.Name == "egress_broker" && c.Status == "fail" && strings.Contains(c.Fix, "chmod 0600") {
+			foundFail = true
+		}
+	}
+	if !foundFail {
+		t.Fatalf("expected failing egress_broker check with chmod 0600 fix: %+v", resBad.Checks)
+	}
+
+	// 3. Wrong owner UID on secretFile fails egress_broker check cleanly with chown fix.
+	envUID, metasUID, filesUID, _ := healthyDoctorEnv(t, initDir)
+	setHelperRoutes(filesUID, []string{"openai"})
+	metasUID[secretPath] = fileMeta{Exists: true, IsReg: true, Mode: 0600, UID: uint32(os.Geteuid()) + 99}
+	metasUID[caPath] = fileMeta{Exists: true, IsReg: true, Mode: 0644, UID: 0}
+	resUID := executeDoctor(doctorOptions{dir: initDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, envUID)
+	if resUID.OK || resUID.Failed == 0 {
+		t.Fatalf("expected mismatched UID secretFile to fail doctor: %+v", resUID)
+	}
+	foundUIDFail := false
+	for _, c := range resUID.Checks {
+		if c.Name == "egress_broker" && c.Status == "fail" && strings.Contains(c.Fix, "chown") {
+			foundUIDFail = true
+		}
+	}
+	if !foundUIDFail {
+		t.Fatalf("expected failing egress_broker UID check with chown fix: %+v", resUID.Checks)
+	}
+
+	// 4. Route configured in egressBroker but missing from vmm-helper.json egress.credentialRoutes fails cleanly.
+	envMissingRoute, metasMissing, filesMissing, _ := healthyDoctorEnv(t, initDir)
+	setHelperRoutes(filesMissing, nil)
+	metasMissing[secretPath] = fileMeta{Exists: true, IsReg: true, Mode: 0600, UID: uint32(os.Geteuid())}
+	metasMissing[caPath] = fileMeta{Exists: true, IsReg: true, Mode: 0644, UID: 0}
+	resMissing := executeDoctor(doctorOptions{dir: initDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, envMissingRoute)
+	if resMissing.OK || resMissing.Failed == 0 {
+		t.Fatalf("expected route missing from vmm-helper.json ceiling to fail doctor: %+v", resMissing)
+	}
+	foundCeilingFail := false
+	for _, c := range resMissing.Checks {
+		if c.Name == "egress_broker" && c.Status == "fail" && strings.Contains(c.Detail, "egress.credentialRoutes") {
+			foundCeilingFail = true
+		}
+	}
+	if !foundCeilingFail {
+		t.Fatalf("expected failing egress_broker ceiling check: %+v", resMissing.Checks)
+	}
+}

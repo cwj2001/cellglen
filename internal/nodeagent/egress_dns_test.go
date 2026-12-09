@@ -1,0 +1,657 @@
+package nodeagent
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/egressdns"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"github.com/cwj2001/cellglen/internal/worker"
+	"golang.org/x/net/dns/dnsmessage"
+)
+
+func domainTestCeiling() egress.Ceiling {
+	return egress.Ceiling{
+		Version:    egress.SchemaVersion,
+		Mode:       egress.Allowlist,
+		DNSServers: []netip.Addr{netip.MustParseAddr("192.0.2.53")},
+		Domains: []egress.DomainRule{
+			{Domain: "*.example.com", Protocol: egress.TCP, Ports: []egress.PortRange{{443, 443}}},
+		},
+	}
+}
+
+func domainTestReceipt(birth, policyDigest string) firecracker.NetworkReceipt {
+	return firecracker.NetworkReceipt{
+		Version:           1,
+		Birth:             birth,
+		BootID:            "00000000-0000-0000-0000-000000000001",
+		NamespaceDevice:   7,
+		NamespaceInode:    100,
+		PolicyDigest:      policyDigest,
+		CompilerVersion:   egress.CompilerVersion,
+		PlanDigest:        strings.Repeat("a", 64),
+		EnforcementDigest: strings.Repeat("b", 64),
+		Generation:        1,
+	}
+}
+
+func makeDNSQueryBytes(t *testing.T, id uint16, name string) []byte {
+	t.Helper()
+	wire, err := egressdns.BuildUpstreamQuery(id, name, dnsmessage.TypeA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return wire
+}
+
+func makeDNSAReplyBytes(query []byte, ip [4]byte) []byte {
+	var p dnsmessage.Parser
+	h, err := p.Start(query)
+	if err != nil {
+		panic(err)
+	}
+	q, err := p.Question()
+	if err != nil {
+		panic(err)
+	}
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+		ID:                 h.ID,
+		Response:           true,
+		RecursionDesired:   true,
+		RecursionAvailable: true,
+	})
+	_ = b.StartQuestions()
+	_ = b.Question(q)
+	_ = b.StartAnswers()
+	_ = b.AResource(dnsmessage.ResourceHeader{
+		Name:  q.Name,
+		Type:  dnsmessage.TypeA,
+		Class: dnsmessage.ClassINET,
+		TTL:   30,
+	}, dnsmessage.AResource{A: ip})
+	out, err := b.Finish()
+	if err != nil {
+		panic(err)
+	}
+	return out
+}
+
+func sendLoopbackUDP(t *testing.T, target netip.AddrPort, payload []byte) dnsmessage.Header {
+	t.Helper()
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.WriteToUDPAddrPort(payload, target); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, egressdns.MaxTCPResponseBytes)
+	n, _, err := conn.ReadFromUDPAddrPort(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p dnsmessage.Parser
+	h, err := p.Start(buf[:n])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func sendLoopbackTCP(t *testing.T, target netip.AddrPort, payload []byte) dnsmessage.Header {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp4", target.String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	framed := make([]byte, 2+len(payload))
+	binary.BigEndian.PutUint16(framed[:2], uint16(len(payload)))
+	copy(framed[2:], payload)
+	if _, err := conn.Write(framed); err != nil {
+		t.Fatal(err)
+	}
+	var lenBuf [2]byte
+	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+		t.Fatal(err)
+	}
+	resp := make([]byte, binary.BigEndian.Uint16(lenBuf[:]))
+	if _, err := io.ReadFull(conn, resp); err != nil {
+		t.Fatal(err)
+	}
+	var p dnsmessage.Parser
+	h, err := p.Start(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func loopbackDNSListen(slot int, handler egressdns.QueryHandler) (slotDNSListener, error) {
+	return egressdns.ListenSlot(egressdns.SlotListenerConfig{
+		ListenAddr:   netip.MustParseAddrPort("127.0.0.1:0"),
+		PinnedPeer:   netip.MustParseAddr("127.0.0.1"),
+		Handler:      handler,
+		MaxInFlight:  egressdns.DefaultMaxInFlight,
+		QueryTimeout: 2 * time.Second,
+	})
+}
+
+func installLoopbackDNSHooks(t *testing.T, queryFn func(context.Context, string, string, int, firecracker.DomainDNSRequest) (firecracker.DomainDNSResponse, error)) {
+	t.Helper()
+	origListen, origQuery := defaultEgressDNSListen, defaultEgressDNSQuery
+	defaultEgressDNSListen = loopbackDNSListen
+	defaultEgressDNSQuery = queryFn
+	t.Cleanup(func() {
+		defaultEgressDNSListen = origListen
+		defaultEgressDNSQuery = origQuery
+	})
+}
+
+type domainLifecycleEngine struct {
+	*suspensionStateEngine
+	ceiling        egress.Ceiling
+	helper         string
+	mu             sync.Mutex
+	nextSlot       int
+	slots          map[string]int
+	births         map[string]string
+	attach         func(context.Context, string, string, int, firecracker.NetworkReceipt) error
+	detach         func(int, string)
+	reattachID     string
+	reattachDigest string
+}
+
+func (e *domainLifecycleEngine) PlanEgress(_ context.Context, _ string, req egress.Request, _ string, _ core.Storage) (egress.Captured, error) {
+	e.mu.Lock()
+	c := e.ceiling
+	e.mu.Unlock()
+	return egress.Resolve(c, req)
+}
+
+func (e *domainLifecycleEngine) CheckEgressRestore(_ context.Context, _ string, captured egress.Captured, _ string, _ core.Storage) error {
+	e.mu.Lock()
+	c := e.ceiling
+	e.mu.Unlock()
+	return egress.CheckRestore(c, captured)
+}
+
+func (e *domainLifecycleEngine) SetEgressAuditObserver(attach func(context.Context, string, string, int, firecracker.NetworkReceipt) error, detach func(int, string)) error {
+	e.mu.Lock()
+	e.attach, e.detach = attach, detach
+	id := e.reattachID
+	digest := e.reattachDigest
+	slot := e.slots[id]
+	birth := e.births[id]
+	helper := e.helper
+	e.mu.Unlock()
+	if id != "" && slot > 0 && birth != "" && digest != "" {
+		return attach(context.Background(), helper, id, slot, domainTestReceipt(birth, digest))
+	}
+	return nil
+}
+
+func (e *domainLifecycleEngine) attachNewSlot(ctx context.Context, i core.Instance) error {
+	e.mu.Lock()
+	e.nextSlot++
+	slot := e.nextSlot
+	birth := "birth-slot-" + string(rune('0'+slot))
+	e.slots[i.ID] = slot
+	e.births[i.ID] = birth
+	attach := e.attach
+	helper := e.helper
+	e.mu.Unlock()
+	if attach != nil {
+		return attach(ctx, helper, i.ID, slot, domainTestReceipt(birth, i.Egress.Digest))
+	}
+	return nil
+}
+
+func (e *domainLifecycleEngine) Provision(ctx context.Context, i core.Instance, s core.Storage) (core.LifecycleResult, error) {
+	if err := e.attachNewSlot(ctx, i); err != nil {
+		return core.LifecycleResult{}, err
+	}
+	return e.suspensionStateEngine.Provision(ctx, i, s)
+}
+
+func (e *domainLifecycleEngine) RestoreSuspended(ctx context.Context, i core.Instance, s core.Storage, snap core.Snapshot, intent worker.SuspensionIntent) error {
+	if err := e.attachNewSlot(ctx, i); err != nil {
+		return err
+	}
+	return e.suspensionStateEngine.RestoreSuspended(ctx, i, s, snap, intent)
+}
+
+func (e *domainLifecycleEngine) Remove(ctx context.Context, i core.Instance) error {
+	e.mu.Lock()
+	slot := e.slots[i.ID]
+	birth := e.births[i.ID]
+	detach := e.detach
+	delete(e.slots, i.ID)
+	delete(e.births, i.ID)
+	e.mu.Unlock()
+	if detach != nil && birth != "" {
+		detach(slot, birth)
+	}
+	return e.suspensionStateEngine.Remove(ctx, i)
+}
+
+func TestEgressDNSLifecyclePauseResumeHibernateRestoreExpiryAndDelete(t *testing.T) {
+	var (
+		queryMu    sync.Mutex
+		queryCalls []firecracker.DomainDNSRequest
+		querySlots []int
+	)
+	installLoopbackDNSHooks(t, func(_ context.Context, _ string, _ string, slot int, req firecracker.DomainDNSRequest) (firecracker.DomainDNSResponse, error) {
+		queryMu.Lock()
+		queryCalls = append(queryCalls, req)
+		querySlots = append(querySlots, slot)
+		queryMu.Unlock()
+		return firecracker.DomainDNSResponse{
+			Version: 1,
+			Reply:   makeDNSAReplyBytes(req.Query, [4]byte{198, 51, 100, 10}),
+			RCode:   0,
+		}, nil
+	})
+
+	// Fake sudo/helper for OpenAudit: immediately returns a non-integrity exit
+	// during startup or open? Wait: for fresh create OpenAudit MUST succeed so
+	// AttachEgressAudit passes! Provide a tiny fake audit stream helper that
+	// emits a valid "attached" line with the exact birth/receipt and blocks until killed.
+	h := recoveryHarness(t)
+	ctx := context.Background()
+	model := &suspensionStateEngine{
+		stateEngine: h.engine,
+		paused:      make(map[string]bool),
+		freeze:      make(map[string]string),
+		pauseACK:    make(map[string]bool),
+		completed:   make(map[string]worker.SuspensionIntent),
+	}
+	model.mu.Lock()
+	model.version = "0.11.0"
+	model.mu.Unlock()
+
+	engine := &domainLifecycleEngine{
+		suspensionStateEngine: model,
+		ceiling:               domainTestCeiling(),
+		helper:                filepath.Join(t.TempDir(), "unused-helper"),
+		slots:                 make(map[string]int),
+		births:                make(map[string]string),
+	}
+
+	// Set controllable wall clock on agent so expiry is deterministic.
+	var clockMu sync.Mutex
+	now := time.Now().UTC()
+	h.agent.wallNow = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	h.agent.mu.Lock()
+	h.agent.engine = engine
+	h.agent.egressDNS.listen = loopbackDNSListen
+	h.agent.egressDNS.query = defaultEgressDNSQuery
+	mustOK(t, h.agent.loadEgressCustody(ctx))
+	h.agent.mu.Unlock()
+
+	// Wire engine attach directly to BindEgressReceipt + attachEgressDNS (mirroring
+	// AttachEgressAudit without requiring root net-audit subprocess) and DetachEgressAudit.
+	mustOK(t, engine.SetEgressAuditObserver(func(c context.Context, helper, id string, slot int, receipt firecracker.NetworkReceipt) error {
+		if err := h.agent.BindEgressReceipt(id, slot, receipt); err != nil {
+			return err
+		}
+		return h.agent.attachEgressDNS(c, helper, id, slot, receipt)
+	}, h.agent.DetachEgressAudit))
+
+	// 1. Numeric-only sandbox attaches ZERO DNS listeners.
+	numReq := h.request()
+	numInst, err := h.client.Create(ctx, numReq)
+	mustOK(t, err)
+	h.agent.egressDNS.mu.Lock()
+	numListeners := len(h.agent.egressDNS.listeners)
+	h.agent.egressDNS.mu.Unlock()
+	if numListeners != 0 {
+		t.Fatalf("numeric sandbox attached %d DNS listeners", numListeners)
+	}
+	mustOK(t, h.client.Remove(ctx, numInst.ID))
+
+	// 2. Domain-bearing sandbox attaches a real UDP+TCP listener on slot 2 before ready.
+	domReq := h.request()
+	yes := true
+	domReq.Egress.Internet = &yes
+	domInst, err := h.client.Create(ctx, domReq)
+	mustOK(t, err)
+
+	engine.mu.Lock()
+	slot1 := engine.slots[domInst.ID]
+	birth1 := engine.births[domInst.ID]
+	engine.mu.Unlock()
+
+	h.agent.egressDNS.mu.Lock()
+	binding1 := h.agent.egressDNS.listeners[birth1]
+	h.agent.egressDNS.mu.Unlock()
+	if binding1 == nil {
+		t.Fatal("domain sandbox did not attach per-slot DNS listener")
+	}
+
+	// Both UDP and TCP DNS queries succeed and carry exact receipt + cutoff + TCP flag.
+	if hdr := sendLoopbackUDP(t, binding1.listener.UDPAddr(), makeDNSQueryBytes(t, 0x1001, "api.example.com")); hdr.ID != 0x1001 || hdr.RCode != dnsmessage.RCodeSuccess {
+		t.Fatalf("UDP query failed while ready: %+v", hdr)
+	}
+	if hdr := sendLoopbackTCP(t, binding1.listener.TCPAddr(), makeDNSQueryBytes(t, 0x1002, "api.example.com")); hdr.ID != 0x1002 || hdr.RCode != dnsmessage.RCodeSuccess {
+		t.Fatalf("TCP query failed while ready: %+v", hdr)
+	}
+	queryMu.Lock()
+	if len(queryCalls) != 2 || queryCalls[0].TCP || !queryCalls[1].TCP || queryCalls[0].Receipt.Birth != birth1 || !queryCalls[0].ExecutionCutoff.Equal(domInst.ExpiresAt) || querySlots[0] != slot1 {
+		t.Fatalf("unexpected helper requests: calls=%+v slots=%v", queryCalls, querySlots)
+	}
+	queryMu.Unlock()
+
+	// 3. Resident pause: listener stays bound, queries immediately REFUSED locally without calling helper!
+	_, err = h.agent.Suspend(ctx, domInst.ID, "resident", "dns-pause-1")
+	mustOK(t, err)
+	if hdr := sendLoopbackUDP(t, binding1.listener.UDPAddr(), makeDNSQueryBytes(t, 0x1003, "api.example.com")); hdr.ID != 0x1003 || hdr.RCode != dnsmessage.RCodeRefused {
+		t.Fatalf("paused sandbox must REFUSE DNS locally, got %+v", hdr)
+	}
+	queryMu.Lock()
+	callsWhilePaused := len(queryCalls)
+	queryMu.Unlock()
+	if callsWhilePaused != 2 {
+		t.Fatalf("paused sandbox invoked root helper (%d calls)", callsWhilePaused)
+	}
+
+	// 4. Resident resume: queries succeed again on the SAME slot & receipt!
+	_, err = h.agent.Resume(ctx, domInst.ID, "dns-resume-1")
+	mustOK(t, err)
+	if hdr := sendLoopbackUDP(t, binding1.listener.UDPAddr(), makeDNSQueryBytes(t, 0x1004, "api.example.com")); hdr.ID != 0x1004 || hdr.RCode != dnsmessage.RCodeSuccess {
+		t.Fatalf("resumed sandbox failed DNS: %+v", hdr)
+	}
+
+	// 5. Hibernate detaches and closes old slot listener completely!
+	_, err = h.agent.Suspend(ctx, domInst.ID, "hibernate", "dns-hib-1")
+	mustOK(t, err)
+	h.agent.egressDNS.mu.Lock()
+	hibListeners := len(h.agent.egressDNS.listeners)
+	h.agent.egressDNS.mu.Unlock()
+	if hibListeners != 0 {
+		t.Fatalf("hibernated sandbox retained %d active DNS listeners", hibListeners)
+	}
+
+	// 6. Hibernate restore attaches brand-new slot listener and routes queries with new slot/receipt!
+	_, err = h.agent.Resume(ctx, domInst.ID, "dns-hib-restore-1")
+	mustOK(t, err)
+	engine.mu.Lock()
+	slot2 := engine.slots[domInst.ID]
+	birth2 := engine.births[domInst.ID]
+	engine.mu.Unlock()
+	if slot2 == slot1 || birth2 == birth1 {
+		t.Fatalf("hibernate restore did not allocate new slot/birth: slot1=%d slot2=%d", slot1, slot2)
+	}
+	h.agent.egressDNS.mu.Lock()
+	binding2 := h.agent.egressDNS.listeners[birth2]
+	h.agent.egressDNS.mu.Unlock()
+	if binding2 == nil {
+		t.Fatal("hibernate restore did not attach new slot DNS listener")
+	}
+	if hdr := sendLoopbackUDP(t, binding2.listener.UDPAddr(), makeDNSQueryBytes(t, 0x1005, "api.example.com")); hdr.ID != 0x1005 || hdr.RCode != dnsmessage.RCodeSuccess {
+		t.Fatalf("restored sandbox failed DNS: %+v", hdr)
+	}
+	queryMu.Lock()
+	lastSlot := querySlots[len(querySlots)-1]
+	lastBirth := queryCalls[len(queryCalls)-1].Receipt.Birth
+	callsBeforeExpiry := len(queryCalls)
+	queryMu.Unlock()
+	if lastSlot != slot2 || lastBirth != birth2 {
+		t.Fatalf("restored DNS query used stale slot/birth: slot=%d birth=%s", lastSlot, lastBirth)
+	}
+
+	// 7. Wall-clock expiry immediately refuses DNS locally without invoking root helper!
+	clockMu.Lock()
+	now = domInst.ExpiresAt.Add(time.Second)
+	clockMu.Unlock()
+	if hdr := sendLoopbackUDP(t, binding2.listener.UDPAddr(), makeDNSQueryBytes(t, 0x1006, "api.example.com")); hdr.ID != 0x1006 || hdr.RCode != dnsmessage.RCodeRefused {
+		t.Fatalf("expired sandbox must REFUSE DNS locally, got %+v", hdr)
+	}
+	queryMu.Lock()
+	callsAfterExpiry := len(queryCalls)
+	queryMu.Unlock()
+	if callsAfterExpiry != callsBeforeExpiry {
+		t.Fatalf("expired sandbox invoked root helper (%d -> %d)", callsBeforeExpiry, callsAfterExpiry)
+	}
+
+	// 8. Delete retires listener cleanly with zero residual entries.
+	mustOK(t, h.client.Remove(ctx, domInst.ID))
+	h.agent.egressDNS.mu.Lock()
+	finalListeners := len(h.agent.egressDNS.listeners)
+	h.agent.egressDNS.mu.Unlock()
+	if finalListeners != 0 {
+		t.Fatalf("deleted sandbox retained %d DNS listeners", finalListeners)
+	}
+}
+
+func TestEgressDNSNodeRestartReattachesAndIntegrityFailureFencesBinding(t *testing.T) {
+	var failIntegrity atomic.Bool
+	installLoopbackDNSHooks(t, func(_ context.Context, _ string, _ string, _ int, req firecracker.DomainDNSRequest) (firecracker.DomainDNSResponse, error) {
+		if failIntegrity.Load() {
+			return firecracker.DomainDNSResponse{}, errors.Join(firecracker.ErrNetworkIntegrity, errors.New("installed network policy mismatch"))
+		}
+		return firecracker.DomainDNSResponse{
+			Version: 1,
+			Reply:   makeDNSAReplyBytes(req.Query, [4]byte{198, 51, 100, 20}),
+			RCode:   0,
+		}, nil
+	})
+
+	h := recoveryHarness(t)
+	ctx := context.Background()
+	model := &suspensionStateEngine{
+		stateEngine: h.engine,
+		paused:      make(map[string]bool),
+		freeze:      make(map[string]string),
+		pauseACK:    make(map[string]bool),
+		completed:   make(map[string]worker.SuspensionIntent),
+	}
+	model.mu.Lock()
+	model.version = "0.11.0"
+	model.mu.Unlock()
+
+	bin := t.TempDir()
+	// Non-integrity sudo failure for net-audit during restart proves that audit
+	// reader outage on restart does NOT revoke a surviving domain sandbox's DNS proxy!
+	mustOK(t, os.WriteFile(filepath.Join(bin, "sudo"), []byte("#!/bin/sh\nexit 1\n"), 0700))
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+
+	engine := &domainLifecycleEngine{
+		suspensionStateEngine: model,
+		ceiling:               domainTestCeiling(),
+		helper:                filepath.Join(bin, "vmm-helper"),
+		slots:                 make(map[string]int),
+		births:                make(map[string]string),
+	}
+	h.agent.mu.Lock()
+	h.agent.engine = engine
+	mustOK(t, h.agent.loadEgressCustody(ctx))
+	h.agent.mu.Unlock()
+
+	req := h.request()
+	yes := true
+	req.Egress.Internet = &yes
+	inst, err := h.client.Create(ctx, req)
+	mustOK(t, err)
+
+	// Record surviving slot custody before restarting node agent.
+	engine.mu.Lock()
+	engine.slots[inst.ID] = 1
+	engine.births[inst.ID] = "restart-birth-1"
+	engine.reattachID = inst.ID
+	engine.reattachDigest = inst.Egress.Digest
+	engine.mu.Unlock()
+	h.stop()
+
+	// Reopen node agent: SetEgressAuditObserver runs during New(), reattaching
+	// the domain DNS listener even though net-audit helper is unavailable!
+	reopened, err := New(h.cfg, engine, h.resources)
+	mustOK(t, err)
+	defer reopened.Close()
+
+	reopened.egressDNS.mu.Lock()
+	binding := reopened.egressDNS.listeners["restart-birth-1"]
+	reopened.egressDNS.mu.Unlock()
+	if binding == nil {
+		t.Fatal("node restart did not reattach surviving domain DNS listener")
+	}
+
+	// Surviving sandbox resolves DNS immediately after restart!
+	if hdr := sendLoopbackUDP(t, binding.listener.UDPAddr(), makeDNSQueryBytes(t, 0x2001, "api.example.com")); hdr.ID != 0x2001 || hdr.RCode != dnsmessage.RCodeSuccess {
+		t.Fatalf("restarted sandbox DNS failed: %+v", hdr)
+	}
+
+	// If root net-dns reports ErrNetworkIntegrity, nodeagent MUST durably fence
+	// the sandbox UNKNOWN, retire its DNS listener, block data access, and keep exact Remove working!
+	// Because fencing immediately tears down the slot listener, the guest MUST
+	// never receive a positive reply (either SERVFAIL or closed/dropped socket).
+	failIntegrity.Store(true)
+	{
+		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		mustOK(t, err)
+		_ = conn.SetDeadline(time.Now().Add(300 * time.Millisecond))
+		_, err = conn.WriteToUDPAddrPort(makeDNSQueryBytes(t, 0x2002, "api.example.com"), binding.listener.UDPAddr())
+		mustOK(t, err)
+		buf := make([]byte, egressdns.MaxTCPResponseBytes)
+		if n, _, readErr := conn.ReadFromUDPAddrPort(buf); readErr == nil {
+			var p dnsmessage.Parser
+			hdr, perr := p.Start(buf[:n])
+			if perr != nil || hdr.RCode != dnsmessage.RCodeServerFailure {
+				t.Fatalf("integrity failure emitted non-SERVFAIL reply: %+v err=%v", hdr, perr)
+			}
+		}
+		_ = conn.Close()
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		reopened.egressDNS.mu.Lock()
+		rem := len(reopened.egressDNS.listeners)
+		reopened.egressDNS.mu.Unlock()
+		if rem == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("integrity-fenced sandbox retained %d DNS listeners", rem)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	current, readErr := reopened.Instance(ctx, inst.ID)
+	if readErr == nil || current.State != "unknown" {
+		t.Fatalf("net-dns integrity error did not fence sandbox UNKNOWN: state=%s err=%v", current.State, readErr)
+	}
+	if _, _, err := reopened.DataTarget(ctx, inst.ID, inst.AccessToken, core.EnvdPort); err == nil {
+		t.Fatal("integrity-fenced sandbox retained data-plane access")
+	}
+
+	// Exact-ID deletion remains available after integrity fence.
+	mustOK(t, reopened.Remove(ctx, inst.ID))
+}
+
+func TestEgressDNSAllowsSuspensionPendingRunningStageAndRefusesPauseIntent(t *testing.T) {
+	installLoopbackDNSHooks(t, func(_ context.Context, _ string, _ string, _ int, req firecracker.DomainDNSRequest) (firecracker.DomainDNSResponse, error) {
+		return firecracker.DomainDNSResponse{
+			Version: 1,
+			Reply:   makeDNSAReplyBytes(req.Query, [4]byte{198, 51, 100, 30}),
+			RCode:   0,
+		}, nil
+	})
+
+	h := recoveryHarness(t)
+	ctx := context.Background()
+	model := &suspensionStateEngine{
+		stateEngine: h.engine,
+		paused:      make(map[string]bool),
+		freeze:      make(map[string]string),
+		pauseACK:    make(map[string]bool),
+		completed:   make(map[string]worker.SuspensionIntent),
+	}
+	model.mu.Lock()
+	model.version = "0.11.0"
+	model.mu.Unlock()
+	engine := &domainLifecycleEngine{
+		suspensionStateEngine: model,
+		ceiling:               domainTestCeiling(),
+		helper:                filepath.Join(t.TempDir(), "unused-helper"),
+		slots:                 make(map[string]int),
+		births:                make(map[string]string),
+	}
+	h.agent.mu.Lock()
+	h.agent.engine = engine
+	h.agent.egressDNS.listen = loopbackDNSListen
+	h.agent.egressDNS.query = defaultEgressDNSQuery
+	mustOK(t, h.agent.loadEgressCustody(ctx))
+	h.agent.mu.Unlock()
+
+	req := h.request()
+	yes := true
+	req.Egress.Internet = &yes
+	inst, err := h.client.Create(ctx, req)
+	mustOK(t, err)
+
+	receipt := domainTestReceipt("birth-stage-1", inst.Egress.Digest)
+	mustOK(t, h.agent.BindEgressReceipt(inst.ID, 1, receipt))
+	mustOK(t, h.agent.attachEgressDNS(ctx, engine.helper, inst.ID, 1, receipt))
+
+	h.agent.mu.Lock()
+	tx, err := h.agent.journal.db.Begin()
+	mustOK(t, err)
+	_, err = tx.Exec("UPDATE bindings SET phase='suspension-pending' WHERE id=?", inst.ID)
+	mustOK(t, err)
+	mustOK(t, putSuspension(tx, inst.ID, suspensionRecord{
+		Key:       "resume-op-1",
+		Digest:    strings.Repeat("a", 64),
+		Stage:     "running",
+		Origin:    "paused",
+		FreezeKey: "freeze-op-1",
+	}))
+	mustOK(t, tx.Commit())
+	h.agent.mu.Unlock()
+
+	if _, ok := h.agent.authorizeEgressDNSQuery(1, receipt.Birth); !ok {
+		t.Fatal("suspension-pending with stage=running must remain authorized for DNS")
+	}
+
+	h.agent.mu.Lock()
+	tx2, err := h.agent.journal.db.Begin()
+	mustOK(t, err)
+	mustOK(t, putSuspension(tx2, inst.ID, suspensionRecord{
+		Key:       "pause-op-1",
+		Digest:    strings.Repeat("b", 64),
+		Stage:     "pause-intent",
+		Origin:    "ready",
+		FreezeKey: "pause-op-1",
+	}))
+	mustOK(t, tx2.Commit())
+	h.agent.mu.Unlock()
+
+	if _, ok := h.agent.authorizeEgressDNSQuery(1, receipt.Birth); ok {
+		t.Fatal("suspension-pending with stage=pause-intent must refuse DNS")
+	}
+
+	h.agent.DetachEgressAudit(1, receipt.Birth)
+}

@@ -1,0 +1,614 @@
+package worker
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// RunIdentity is the native accepted-current-run v2 receipt, not an ownership ACK.
+type RunIdentity struct {
+	PID        uint32 `json:"pid"`
+	StartTicks uint64 `json:"start_ticks"`
+	UID        uint32 `json:"uid"`
+}
+type processCounters struct{ start, user, system, guest uint64 }
+type cpuDomain struct {
+	path                 string
+	quota                int64
+	usage                uint64
+	excludeStartingGuest bool // enabled management-only domain; legacy zero preserves guest credit
+}
+type linuxSnapshot struct {
+	at      time.Time
+	busy    uint64
+	domains []cpuDomain
+	runs    map[string]processCounters
+}
+type linuxResourceReader struct {
+	affinity        unix.CPUSet
+	cpus            []int
+	cgroup          string
+	previous        *linuxSnapshot
+	runtimeCPU      *RuntimeCPURoot
+	runtimeCPUPaths []runtimeCPUAccountingPath
+	disk            *diskDomainMonitor
+}
+
+func (r *linuxResourceReader) configureDiskMonitor(m *diskDomainMonitor) {
+	r.disk = m
+}
+
+func newLinuxResourceReader() (*linuxResourceReader, error) {
+	r := &linuxResourceReader{}
+	if err := unix.SchedGetaffinity(0, &r.affinity); err != nil {
+		return nil, errors.New("cannot read node CPU affinity")
+	}
+	for cpu := range 1024 {
+		if r.affinity.IsSet(cpu) {
+			r.cpus = append(r.cpus, cpu)
+		}
+	}
+	if len(r.cpus) == 0 {
+		return nil, errors.New("node CPU affinity is empty")
+	}
+	path, err := processCgroup("self")
+	if err != nil {
+		return nil, err
+	}
+	r.cgroup = path
+	status, err := os.ReadFile("/proc/self/status")
+	if err != nil || !samePIDCoordinates(status, os.Getpid()) {
+		return nil, errors.New("node resource admission requires matching procfs and active PID namespaces")
+	}
+	var fs unix.Statfs_t
+	if unix.Statfs(r.cgroup, &fs) != nil || fs.Type != unix.CGROUP2_SUPER_MAGIC {
+		return nil, errors.New("assigned node cgroup is not on cgroup v2")
+	}
+	member, err := cgroupHasThread(r.cgroup, uint32(os.Getpid()))
+	if err != nil || !member {
+		return nil, errors.New("cannot prove node leader membership in assigned cgroup")
+	}
+	// Fail before Ready on unsupported/unknown resource accounting; no fake zeros.
+	if _, _, err = r.readMemory(); err != nil {
+		return nil, err
+	}
+	if _, err = r.readDomains(); err != nil {
+		return nil, err
+	}
+	if _, err = r.readBusy(); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+func processCgroup(pid string) (string, error) {
+	b, err := os.ReadFile("/proc/" + pid + "/cgroup")
+	if err != nil {
+		return "", errors.New("cannot read process cgroup membership")
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(line, "0::/") {
+			p := strings.TrimPrefix(line, "0::")
+			if filepath.Clean(p) != p || strings.Contains(p, "..") {
+				return "", errors.New("invalid unified cgroup membership")
+			}
+			return filepath.Join("/sys/fs/cgroup", p), nil
+		}
+	}
+	return "", errors.New("node resource admission requires unified cgroup v2 accounting")
+}
+
+// NStgid lists IDs from the procfs mount's PID namespace through the active one.
+// One matching entry proves that proc-derived PIDs and cgroup output agree.
+func samePIDCoordinates(status []byte, pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	var buffer [20]byte
+	expected := strconv.AppendInt(buffer[:0], int64(pid), 10)
+	found := false
+	for line := range bytes.SplitSeq(status, []byte{'\n'}) {
+		if !bytes.HasPrefix(line, []byte("NStgid:")) {
+			continue
+		}
+		fields := bytes.Fields(line)
+		if found || len(fields) != 2 || !bytes.Equal(fields[1], expected) {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+// cgroup.threads reports exact task membership, including threaded hierarchies.
+// Read it afresh at every proof cutpoint; cgroup.procs can aggregate a subtree.
+func cgroupHasThread(group string, tid uint32) (bool, error) {
+	members, err := os.ReadFile(filepath.Join(group, "cgroup.threads"))
+	if err != nil {
+		return false, errors.New("cannot read assigned cgroup thread membership")
+	}
+	var buffer [10]byte
+	expected := strconv.AppendUint(buffer[:0], uint64(tid), 10)
+	found := false
+	for len(members) > 0 {
+		line, rest, complete := bytes.Cut(members, []byte{'\n'})
+		if !complete || len(line) == 0 {
+			return false, errors.New("incomplete assigned cgroup thread membership")
+		}
+		for _, digit := range line {
+			if digit < '0' || digit > '9' {
+				return false, errors.New("malformed assigned cgroup thread membership")
+			}
+		}
+		if bytes.Equal(line, expected) {
+			found = true
+		}
+		members = rest
+	}
+	return found, nil
+}
+func readUintFile(path string) (uint64, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0, errors.New("resource counter unavailable")
+	}
+	v, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
+	if err != nil {
+		return 0, errors.New("invalid resource counter")
+	}
+	return v, nil
+}
+
+// A missing nonroot max file is unlimited only when the parent explicitly
+// proves that controller is disabled for its children. Unknown is never idle.
+func readCgroupLimit(path, controller, name string) (string, bool, error) {
+	b, err := os.ReadFile(filepath.Join(path, name))
+	if err == nil {
+		return strings.TrimSpace(string(b)), false, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", false, errors.New("cgroup limit unavailable")
+	}
+	if path == "/sys/fs/cgroup" {
+		if _, err = os.ReadFile(filepath.Join(path, "cgroup.controllers")); err != nil {
+			return "", false, errors.New("unified cgroup v2 root unavailable")
+		}
+		return "", true, nil
+	}
+	b, err = os.ReadFile(filepath.Join(filepath.Dir(path), "cgroup.subtree_control"))
+	if err != nil {
+		return "", false, errors.New("cgroup controller inheritance unavailable")
+	}
+	for _, enabled := range strings.Fields(string(b)) {
+		if enabled == controller {
+			return "", false, errors.New("enabled cgroup controller limit missing")
+		}
+	}
+	return "", true, nil
+}
+func (r *linuxResourceReader) readMemory() (int64, int64, error) {
+	b, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0, 0, errors.New("cannot read node memory counters")
+	}
+	var available, total int64
+	var foundAvailable, foundTotal bool
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) != 3 || (f[0] != "MemAvailable:" && f[0] != "MemTotal:") {
+			continue
+		}
+		v, e := strconv.ParseInt(f[1], 10, 64)
+		if e != nil || v < 0 || v > ((1<<63)-1)/1024 {
+			return 0, 0, errors.New("invalid memory counters")
+		}
+		if f[0] == "MemAvailable:" {
+			available = v * 1024
+			foundAvailable = true
+		} else {
+			total = v * 1024
+			foundTotal = true
+		}
+	}
+	if !foundAvailable || !foundTotal || total <= 0 || available > total {
+		return 0, 0, errors.New("missing or inconsistent node memory counters")
+	}
+	for index, p := 0, r.cgroup; ; index++ {
+		text, inherited, e := readCgroupLimit(p, "memory", "memory.max")
+		if e != nil {
+			return 0, 0, e
+		}
+		if !inherited && text != "max" {
+			limit, e := strconv.ParseInt(text, 10, 64)
+			if e != nil || limit <= 0 {
+				return 0, 0, errors.New("invalid cgroup memory limit")
+			}
+			used, e := readUintFile(filepath.Join(p, "memory.current"))
+			if e != nil {
+				return 0, 0, e
+			}
+			if used > (1<<63)-1 {
+				return 0, 0, errors.New("invalid cgroup memory usage")
+			}
+			free := limit - int64(used)
+			if free < available {
+				available = free
+			}
+			if limit < total {
+				total = limit
+			}
+		}
+		if r.runtimeCPUPaths != nil {
+			if index+1 == len(r.runtimeCPUPaths) {
+				break
+			}
+			p = r.runtimeCPUPaths[index+1].path
+			continue
+		}
+		if p == "/sys/fs/cgroup" {
+			break
+		}
+		if !strings.HasPrefix(p, "/sys/fs/cgroup/") {
+			return 0, 0, errors.New("cgroup memory path escapes unified hierarchy")
+		}
+		p = filepath.Dir(p)
+	}
+	return available, total, nil
+}
+func (r *linuxResourceReader) readDomains() ([]cpuDomain, error) {
+	var result []cpuDomain
+	for index, p := 0, r.cgroup; ; index++ {
+		text, inherited, err := readCgroupLimit(p, "cpu", "cpu.max")
+		if err != nil {
+			return nil, err
+		}
+		if !inherited {
+			f := strings.Fields(text)
+			if len(f) != 2 {
+				return nil, errors.New("invalid cgroup CPU quota")
+			}
+			if f[0] != "max" {
+				q, e := strconv.ParseUint(f[0], 10, 64)
+				period, e2 := strconv.ParseUint(f[1], 10, 64)
+				if e != nil || e2 != nil || q == 0 || period == 0 || q > ((1<<63)-1)/1000 {
+					return nil, errors.New("invalid cgroup CPU quota")
+				}
+				b, e := os.ReadFile(filepath.Join(p, "cpu.stat"))
+				if e != nil {
+					return nil, errors.New("cannot read cgroup CPU usage")
+				}
+				found := false
+				var usage uint64
+				for _, line := range strings.Split(string(b), "\n") {
+					fields := strings.Fields(line)
+					if len(fields) == 2 && fields[0] == "usage_usec" {
+						usage, e = strconv.ParseUint(fields[1], 10, 64)
+						found = e == nil
+					}
+				}
+				if !found {
+					return nil, errors.New("invalid cgroup CPU usage")
+				}
+				exclude := r.runtimeCPUPaths != nil && r.runtimeCPUPaths[index].excludeStartingGuest
+				result = append(result, cpuDomain{path: p, quota: int64(q * 1000 / period), usage: usage, excludeStartingGuest: exclude})
+			}
+		}
+		if r.runtimeCPUPaths != nil {
+			if index+1 == len(r.runtimeCPUPaths) {
+				break
+			}
+			p = r.runtimeCPUPaths[index+1].path
+			continue
+		}
+		if p == "/sys/fs/cgroup" {
+			break
+		}
+		if !strings.HasPrefix(p, "/sys/fs/cgroup/") {
+			return nil, errors.New("cgroup CPU path escapes unified hierarchy")
+		}
+		p = filepath.Dir(p)
+	}
+	return result, nil
+}
+func (r *linuxResourceReader) readBusy() (uint64, error) {
+	b, err := os.ReadFile("/proc/stat")
+	if err != nil {
+		return 0, errors.New("cannot read node CPU counters")
+	}
+	var sum uint64
+	seen := 0
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 9 || !strings.HasPrefix(f[0], "cpu") || f[0] == "cpu" {
+			continue
+		}
+		cpu, e := strconv.Atoi(strings.TrimPrefix(f[0], "cpu"))
+		if e != nil || !r.affinity.IsSet(cpu) {
+			continue
+		}
+		// Linux USER_HZ=100. guest/guest_nice are already included in user/nice.
+		for _, i := range []int{1, 2, 3, 6, 7, 8} {
+			v, e := strconv.ParseUint(f[i], 10, 64)
+			if e != nil || v > ^uint64(0)-sum {
+				return 0, errors.New("invalid host CPU counters")
+			}
+			sum += v
+		}
+		seen++
+	}
+	if seen != len(r.cpus) {
+		return 0, errors.New("assigned CPU counters unavailable")
+	}
+	return sum, nil
+}
+
+// readProcessStartTicks validates only liveness and process start time from
+// /proc/<pid>/stat. On Linux KVM, utime/stime go through task_cputime_adjusted()
+// while guest_time is raw cputime_to_clock_t(t->gtime), so guest_time can
+// legitimately exceed utime+stime by 1-2 ticks; identity checks must not fail
+// on that guest CPU accounting skew.
+func readProcessStartTicks(pid uint32) (uint64, error) {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0, errors.New("accepted native run unavailable")
+	}
+	return parseProcessStartTicks(b)
+}
+func parseProcessStartTicks(b []byte) (uint64, error) {
+	end := strings.LastIndexByte(string(b), ')')
+	if end < 0 {
+		return 0, errors.New("invalid native process counters")
+	}
+	f := strings.Fields(string(b[end+1:]))
+	if len(f) < 20 || f[0] == "Z" || f[0] == "X" {
+		return 0, errors.New("accepted native run exited or counters missing")
+	}
+	start, err := strconv.ParseUint(f[19], 10, 64)
+	if err != nil {
+		return 0, errors.New("invalid native process counters")
+	}
+	if start == 0 {
+		return 0, errors.New("inconsistent native process start ticks")
+	}
+	return start, nil
+}
+func readProcessCounters(pid uint32) (processCounters, error) {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return processCounters{}, errors.New("accepted native run unavailable")
+	}
+	return parseProcessCounters(b)
+}
+func parseProcessCounters(b []byte) (processCounters, error) {
+	var c processCounters
+	end := strings.LastIndexByte(string(b), ')')
+	if end < 0 {
+		return c, errors.New("invalid native process counters")
+	}
+	f := strings.Fields(string(b[end+1:]))
+	if len(f) < 41 || f[0] == "Z" || f[0] == "X" {
+		return c, errors.New("accepted native run exited or counters missing")
+	}
+	for _, field := range []struct {
+		index int
+		dst   *uint64
+	}{{11, &c.user}, {12, &c.system}, {19, &c.start}, {40, &c.guest}} {
+		v, e := strconv.ParseUint(f[field.index], 10, 64)
+		if e != nil {
+			return c, errors.New("invalid native process counters")
+		}
+		*field.dst = v
+	}
+	if c.start == 0 || c.user > ^uint64(0)-c.system || c.guest > c.user+c.system {
+		return c, errors.New("inconsistent native guest CPU counters")
+	}
+	return c, nil
+}
+func (r *linuxResourceReader) validate(id RunIdentity, executable string) (executableIdentity, error) {
+	return r.validateRuntimeCPU(id, executable, nil)
+}
+
+// validateRuntimeCPU changes only membership proof for an original owned child;
+// all native identity and affinity checks remain identical to the legacy path.
+func (r *linuxResourceReader) validateRuntimeCPU(id RunIdentity, executable string, owned *RuntimeCPURun) (executableIdentity, error) {
+	var proof executableIdentity
+	accepted, jailed := runUID(id.UID)
+	if id.PID <= 1 || id.StartTicks == 0 || !accepted {
+		return proof, errors.New("native accepted run identity is invalid or foreign")
+	}
+	beforeStart, err := readProcessStartTicks(id.PID)
+	if err != nil || beforeStart != id.StartTicks {
+		return proof, errors.New("native accepted run identity changed")
+	}
+	path := fmt.Sprintf("/proc/%d", id.PID)
+	var st, expected, actual unix.Stat_t
+	if unix.Stat(path, &st) != nil || st.Uid != id.UID {
+		return proof, errors.New("native accepted run UID mismatch")
+	}
+	if unix.Stat(executable, &expected) != nil {
+		return proof, errors.New("native accepted run executable mismatch")
+	}
+	if jailed {
+		actual = expected
+	} else if unix.Stat(path+"/exe", &actual) != nil || expected.Dev != actual.Dev || expected.Ino != actual.Ino {
+		return proof, errors.New("native accepted run executable mismatch")
+	}
+	if owned == nil {
+		member, err := cgroupHasThread(r.cgroup, id.PID)
+		if err != nil || !member {
+			return proof, errors.New("native accepted run outside assigned node cgroup")
+		}
+	} else if err := runtimeCPUValidateMembership(owned, id.PID); err != nil {
+		return proof, err
+	}
+	var affinity unix.CPUSet
+	if unix.SchedGetaffinity(int(id.PID), &affinity) != nil || affinity != r.affinity {
+		return proof, errors.New("native accepted run CPU affinity differs from assigned node")
+	}
+	afterStart, err := readProcessStartTicks(id.PID)
+	if err != nil || afterStart != beforeStart {
+		return proof, errors.New("native accepted run changed during identity validation")
+	}
+	if owned != nil {
+		if err := runtimeCPUValidateMembership(owned, id.PID); err != nil {
+			return proof, err
+		}
+	}
+	return executableIdentity{device: actual.Dev, inode: actual.Ino}, nil
+}
+
+func (r *linuxResourceReader) validateSelfScope() error {
+	var affinity unix.CPUSet
+	if unix.SchedGetaffinity(0, &affinity) != nil || affinity != r.affinity {
+		return errors.New("assigned node CPU affinity changed")
+	}
+	cg, err := processCgroup("self")
+	if err != nil || cg != r.cgroup {
+		return errors.New("assigned node cgroup changed")
+	}
+	if r.runtimeCPU != nil {
+		return r.validateRuntimeCPUAccounting()
+	}
+	return nil
+}
+
+func (r *linuxResourceReader) readStartingCounters(frame *resourceFrame, runs map[string]*startingRun) map[string]processCounters {
+	counters := make(map[string]processCounters, len(runs))
+	for sid, run := range runs {
+		if _, err := r.validateRuntimeCPU(run.identity, run.executable, run.runtimeCPU); err != nil {
+			frame.reason = "starting native identity/scope unavailable; no guest credit"
+			continue
+		}
+		c, err := readProcessCounters(run.identity.PID)
+		if err != nil || c.start != run.identity.StartTicks {
+			frame.reason = "starting native counters unavailable or replaced; no guest credit"
+			continue
+		}
+		counters[sid] = c
+	}
+	return counters
+}
+
+func (r *linuxResourceReader) sample(now time.Time, runs map[string]*startingRun) resourceFrame {
+	frame := resourceFrame{at: now, capacity: int64(len(r.cpus)) * 1000}
+	invalid := func(reason string) resourceFrame { frame.err = errors.New(reason); r.previous = nil; return frame }
+	if err := r.validateSelfScope(); err != nil {
+		return invalid(err.Error())
+	}
+	available, total, err := r.readMemory()
+	frame.memory = available
+	frame.memoryTotal = total
+	if err != nil {
+		return invalid(err.Error())
+	}
+	if r.disk != nil {
+		df, err := r.disk.sample()
+		if err != nil {
+			return invalid(err.Error())
+		}
+		frame.disk = df
+	}
+	busy, err := r.readBusy()
+	if err != nil {
+		return invalid(err.Error())
+	}
+	domains, err := r.readDomains()
+	if err != nil {
+		return invalid(err.Error())
+	}
+	for _, d := range domains {
+		if d.quota < frame.capacity {
+			frame.capacity = d.quota
+		}
+	}
+	current := &linuxSnapshot{at: now, busy: busy, domains: domains, runs: r.readStartingCounters(&frame, runs)}
+	previous := r.previous
+	r.previous = current
+	return cpuHeadroom(frame, current, previous, int64(len(r.cpus))*1000)
+}
+
+func cpuHeadroom(frame resourceFrame, current, previous *linuxSnapshot, physicalCapacity int64) resourceFrame {
+	frame.current = current
+	frame.previous = previous
+	frame.physicalCapacity = physicalCapacity
+	if previous == nil {
+		frame.err = errors.New("awaiting first complete CPU observation")
+		return frame
+	}
+	elapsed := current.at.Sub(previous.at).Nanoseconds()
+	if elapsed <= 0 || elapsed > int64(time.Second) || current.busy < previous.busy || len(current.domains) != len(previous.domains) {
+		frame.err = errors.New("CPU observation interval/counters reset or stale")
+		return frame
+	}
+	var guestTicks uint64
+	for sid, c := range current.runs {
+		old, ok := previous.runs[sid]
+		if !ok {
+			continue
+		}
+		if c.start != old.start || c.user < old.user || c.system < old.system || c.guest < old.guest || c.user-old.user > ^uint64(0)-(c.system-old.system) || c.guest-old.guest > (c.user-old.user)+(c.system-old.system) {
+			frame.reason = "invalid starting guest counters; no guest credit"
+			continue
+		}
+		delta := c.guest - old.guest
+		if delta > ^uint64(0)-guestTicks {
+			frame.err = errors.New("starting guest CPU counters overflow")
+			return frame
+		}
+		guestTicks += delta
+	}
+	hostTicks := current.busy - previous.busy
+	if hostTicks > (^uint64(0)-uint64(elapsed)+1)/(10_000_000*1000) {
+		frame.err = errors.New("host CPU counter delta overflow")
+		return frame
+	}
+	if guestTicks > hostTicks {
+		frame.err = errors.New("starting guest CPU exceeds assigned host busy observation")
+		return frame
+	}
+	// busy includes starting guest actual CPU; replace only validated guest time with
+	// the independently reserved full maximum forecast. VMM host time stays busy.
+	hostRate := ((hostTicks-guestTicks)*10_000_000*1000 + uint64(elapsed) - 1) / uint64(elapsed)
+	if hostRate > (1<<63)-1 {
+		frame.err = errors.New("host CPU rate overflow")
+		return frame
+	}
+	frame.freeCPU = physicalCapacity - int64(hostRate)
+	for j, d := range current.domains {
+		old := previous.domains[j]
+		if d.path != old.path || d.quota != old.quota || d.excludeStartingGuest != old.excludeStartingGuest || d.usage < old.usage {
+			frame.err = errors.New("cgroup quota/usage changed or reset")
+			return frame
+		}
+		delta := d.usage - old.usage
+		if delta > (^uint64(0)-uint64(elapsed)+1)/1_000_000 {
+			frame.err = errors.New("cgroup CPU counter delta overflow")
+			return frame
+		}
+		guestUS := guestTicks * 10_000
+		if d.excludeStartingGuest {
+			guestUS = 0
+		}
+		if guestUS > delta {
+			frame.err = errors.New("starting guest CPU exceeds assigned cgroup usage observation")
+			return frame
+		}
+		rate := ((delta-guestUS)*1_000_000 + uint64(elapsed) - 1) / uint64(elapsed)
+		if rate > (1<<63)-1 {
+			frame.err = errors.New("cgroup CPU rate overflow")
+			return frame
+		}
+		free := d.quota - int64(rate)
+		if free < frame.freeCPU {
+			frame.freeCPU = free
+		}
+	}
+	return frame
+}

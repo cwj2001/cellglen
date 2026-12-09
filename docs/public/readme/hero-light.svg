@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 300" role="img" aria-labelledby="title description" style="--fg:#142746;--muted:#586C86;--accent:#235CD7;--border:#C9D8ED;--surface:#EDF3FF">
+  <title id="title">CellGlen</title>
+  <desc id="description">Self-hosted MicroVM sandbox infrastructure for agent workloads. MicroVM sandboxes on your infrastructure, illustrated as separate geometric cells.</desc>
+  <g fill="none" stroke="var(--border)" stroke-width="1.2">
+    <path d="M586 80h58m-29-29v58M898 47h30m-15-15v30M915 245h35m-17-17v34"/>
+    <path d="m630 215 88-50m130 24 48 28" stroke-dasharray="4 6"/>
+    <circle cx="626" cy="217" r="4"/><circle cx="900" cy="219" r="4"/>
+  </g>
+  <g font-family="Segoe UI,Helvetica Neue,Arial,sans-serif">
+    <text x="42" y="48" font-size="17" fill="var(--muted)">Self-hosted agent infrastructure</text>
+    <text x="36" y="140" font-size="88" font-weight="650" letter-spacing="-5" fill="var(--fg)">CellGlen</text>
+    <text x="42" y="192" font-size="27" font-weight="500" fill="var(--fg)">MicroVM sandboxes.</text>
+    <text x="42" y="228" font-size="27" font-weight="500" fill="var(--fg)">On your infrastructure.</text>
+    <text x="43" y="271" font-size="16" fill="var(--muted)">Isolated execution. Explicit ownership.</text>
+  </g>
+  <g transform="translate(710 46) scale(6)" stroke-linejoin="round">
+    <path d="M16 3 28 10v12L16 29 4 22V10Z" fill="var(--surface)" stroke="var(--accent)" stroke-width=".7"/>
+    <path d="m4 10 12 7 12-7M16 17v12" fill="none" stroke="var(--accent)" stroke-width=".6"/>
+    <path d="m10 7 12 7v7l-6 4" fill="none" stroke="var(--fg)" stroke-width="1.1"/>
+    <path d="m19 5 6 3.5" fill="none" stroke="var(--accent)" stroke-width="1.2"/>
+  </g>
+  <g transform="translate(594 170) scale(2.8)" fill="none" stroke="var(--accent)" stroke-width=".9" stroke-linejoin="round">
+    <path d="M16 3 28 10v12L16 29 4 22V10Z"/><path d="m4 10 12 7 12-7M16 17v12"/>
+  </g>
+  <g transform="translate(880 182) scale(2.15)" fill="var(--surface)" stroke="var(--muted)" stroke-width="1" stroke-linejoin="round">
+    <path d="M16 3 28 10v12L16 29 4 22V10Z"/><path d="m4 10 12 7 12-7M16 17v12" fill="none"/>
+  </g>
+</svg>

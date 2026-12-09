@@ -1,0 +1,250 @@
+package server
+
+import (
+	"errors"
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/imagespec"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"net/http"
+)
+
+func (s *sandboxGateway) registerCheckpointRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("POST /v1/snapshots/{id}/publish", s.api(s.publishCheckpoint))
+	mux.HandleFunc("GET /v1/checkpoints/{id}", s.api(s.checkpointInfo))
+	mux.HandleFunc("POST /v1/checkpoints/{id}/restore", s.api(s.restoreCheckpoint))
+}
+
+// These handlers use only the immutable node locator and receiver authority.
+// They never read PostgreSQL, proxy data traffic, or contact the source after a
+// committed shared receipt. An uncertain receiver is NEVER replaced by another.
+type checkpointPublishRequest struct {
+	Version         int    `json:"version,omitempty"`
+	SnapshotID      string `json:"snapshotID,omitempty"`
+	OperationID     string `json:"operationID"`
+	NodeID          string `json:"nodeID,omitempty"`
+	NodeIncarnation string `json:"nodeIncarnation,omitempty"`
+	Generation      uint64 `json:"generation,omitempty"`
+	State           string `json:"state,omitempty"`
+}
+
+func (s *sandboxGateway) publishCheckpoint(w http.ResponseWriter, r *http.Request) {
+	var request checkpointPublishRequest
+	if r.ContentLength != 0 {
+		if decode(w, r, &request) != nil {
+			reject(w, 400, "invalid checkpoint publication request")
+			return
+		}
+	}
+	id := r.PathValue("id")
+	if request.OperationID == "" {
+		request.OperationID = id
+	}
+	if len(request.OperationID) > 200 {
+		reject(w, 400, "invalid publication identity")
+		return
+	}
+	node, err := s.router.resolve(id)
+	if err != nil {
+		s.instanceError(w, err)
+		return
+	}
+	if (request.Version != 0 && request.Version != 1) || (request.SnapshotID != "" && request.SnapshotID != id) || (request.NodeID != "" && request.NodeID != node.config.ID) || (request.NodeIncarnation != "" && request.NodeIncarnation != node.info.Owner.Incarnation) || (request.Generation != 0 && request.Generation != node.info.Owner.Generation) {
+		reject(w, 409, "saved publication owner changed")
+		return
+	}
+	receipt, err := node.service.PublishCheckpoint(r.Context(), id, request.OperationID)
+	if err != nil {
+		var execution *nodeagent.Error
+		if errors.As(err, &execution) && execution.Pending {
+			writeJSON(w, http.StatusAccepted, checkpointPublishRequest{Version: 1, SnapshotID: id, OperationID: request.OperationID, NodeID: node.config.ID, NodeIncarnation: node.info.Owner.Incarnation, Generation: node.info.Owner.Generation, State: "unknown"})
+			return
+		}
+		s.checkpointError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, receipt)
+}
+
+type checkpointRestoreRequest struct {
+	Version          int      `json:"version,omitempty"`
+	State            string   `json:"state,omitempty"`
+	CheckpointID     string   `json:"checkpointID,omitempty"`
+	NodeIncarnation  string   `json:"nodeIncarnation,omitempty"`
+	Generation       uint64   `json:"generation,omitempty"`
+	TemplateID       string   `json:"templateID,omitempty"`
+	CPUCount         int      `json:"cpuCount,omitempty"`
+	MemoryMB         int      `json:"memoryMB,omitempty"`
+	DiskSizeMB       int      `json:"diskSizeMB,omitempty"`
+	ManifestSHA256   string   `json:"manifestSHA256"`
+	Timeout          *int     `json:"timeout"`
+	NodeID           string   `json:"nodeID"`
+	OperationID      string   `json:"operationID"`
+	SandboxID        string   `json:"sandboxID"`
+	StorageBindingID string   `json:"storageBindingID"`
+	StorageMode      string   `json:"storageMode,omitempty"`
+	CredentialRoutes []string `json:"credentialRoutes,omitempty"`
+}
+
+func (d *executionRouter) checkpointReceiver(id string) (*executionNode, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	node := d.byID[id]
+	if node == nil {
+		return nil, nodeagent.ErrNotFound
+	}
+	return node, nil
+}
+func (s *sandboxGateway) restoreCheckpoint(w http.ResponseWriter, r *http.Request) {
+	var request checkpointRestoreRequest
+	if decode(w, r, &request) != nil || request.ManifestSHA256 == "" {
+		reject(w, 400, "invalid checkpoint restore request")
+		return
+	}
+	var restoreRoutes []string
+	if len(request.CredentialRoutes) > 0 {
+		var routeErr error
+		restoreRoutes, routeErr = egress.NormalizeCredentialRoutes(request.CredentialRoutes)
+		if routeErr != nil {
+			reject(w, 400, "invalid checkpoint restore request")
+			return
+		}
+	}
+	seconds, err := s.timeout(request.Timeout)
+	if err != nil {
+		reject(w, 400, "timeout outside configured limits")
+		return
+	}
+	if request.OperationID != "" && request.NodeID == "" && request.SandboxID == "" {
+		reject(w, 400, "stable restore operation requires nodeID or saved sandboxID")
+		return
+	}
+	if len(request.OperationID) > 180 {
+		reject(w, 400, "invalid restore identity")
+		return
+	}
+	var node *executionNode
+	if request.SandboxID != "" {
+		node, err = s.router.resolve(request.SandboxID)
+		if err == nil && request.NodeID != "" && node.config.ID != request.NodeID {
+			reject(w, 409, "saved restore target conflicts with requested node")
+			return
+		}
+	} else if request.NodeID != "" {
+		node, err = s.router.checkpointReceiver(request.NodeID)
+	} else {
+		node, err = s.router.candidateFor(r.Context(), request.TemplateID)
+	}
+	if err != nil {
+		s.checkpointError(w, err)
+		return
+	}
+	selectedTemplate := request.TemplateID
+	var profileCPU, profileMem, profileDisk int
+	if selectedTemplate != "" {
+		tpl, ok := s.router.nodeTemplate(node, selectedTemplate)
+		if !ok {
+			reject(w, 409, "saved restore owner or profile changed")
+			return
+		}
+		profileCPU, profileMem, profileDisk = tpl.Profile.CPUCount, tpl.Profile.MemoryMB, tpl.Profile.DiskSizeMB
+	} else {
+		var profile imagespec.Profile
+		var ok bool
+		selectedTemplate, profile, ok = s.router.nodeDefaultCheckpointTemplate(node)
+		if !ok {
+			reject(w, 409, "saved restore owner or profile changed")
+			return
+		}
+		profileCPU, profileMem, profileDisk = profile.CPUCount, profile.MemoryMB, profile.DiskSizeMB
+	}
+	if (request.Version != 0 && request.Version != 1) || (request.CheckpointID != "" && request.CheckpointID != r.PathValue("id")) || (request.NodeIncarnation != "" && request.NodeIncarnation != node.info.Owner.Incarnation) || (request.Generation != 0 && request.Generation != node.info.Owner.Generation) || (request.CPUCount != 0 && request.CPUCount != profileCPU) || (request.MemoryMB != 0 && request.MemoryMB != profileMem) || (request.DiskSizeMB != 0 && request.DiskSizeMB != profileDisk) {
+		reject(w, 409, "saved restore owner or profile changed")
+		return
+	}
+	command := nodeagent.CreateRequest{TemplateID: selectedTemplate, TimeoutSeconds: seconds}
+	if request.SandboxID != "" {
+		command.ID = request.SandboxID
+		command.OperationID = request.OperationID
+		if command.OperationID == "" {
+			command.OperationID = request.SandboxID
+		}
+	} else if request.OperationID != "" {
+		command.OperationID = request.OperationID
+		command.ID, err = core.ExecutionIDForOperation(node.info.RouteTag, false, "checkpoint-restore:"+request.OperationID)
+		if err != nil {
+			reject(w, 400, "invalid restore operation identity")
+			return
+		}
+	} else {
+		command, err = s.requestForTemplate(node, selectedTemplate, seconds)
+		if err != nil {
+			reject(w, 503, "sandbox identity unavailable")
+			return
+		}
+	}
+	command.StorageBindingID = request.StorageBindingID
+	command.StorageMode = request.StorageMode
+	if len(restoreRoutes) > 0 {
+		command.Egress = egress.Request{Native: &egress.Selection{Mode: egress.Deny, CredentialRoutes: restoreRoutes}}
+	}
+	receipt := checkpointstore.Receipt{Version: 1, ID: r.PathValue("id"), ManifestSHA256: request.ManifestSHA256}
+	instance, err := node.service.RestoreCheckpoint(r.Context(), receipt, command)
+	if err != nil {
+		var execution *nodeagent.Error
+		if errors.As(err, &execution) && execution.Pending {
+			writeJSON(w, http.StatusAccepted, checkpointRestoreRequest{Version: 1, State: "unknown", CheckpointID: receipt.ID, ManifestSHA256: receipt.ManifestSHA256, Timeout: &seconds, NodeID: node.config.ID, NodeIncarnation: node.info.Owner.Incarnation, Generation: node.info.Owner.Generation, TemplateID: command.TemplateID, CPUCount: profileCPU, MemoryMB: profileMem, DiskSizeMB: profileDisk, OperationID: command.OperationID, SandboxID: command.ID, StorageBindingID: command.StorageBindingID, StorageMode: command.StorageMode, CredentialRoutes: restoreRoutes})
+			return
+		}
+		s.checkpointError(w, err)
+		return
+	}
+	s.writeDescriptor(w, http.StatusCreated, instance, false, "restore:"+command.OperationID)
+}
+func (s *sandboxGateway) checkpointInfo(w http.ResponseWriter, r *http.Request) {
+	if len(r.URL.Query()) > 2 || r.URL.Query().Get("manifestSHA256") == "" {
+		reject(w, 400, "checkpoint receipt digest required")
+		return
+	}
+	var node *executionNode
+	var err error
+	if id := r.URL.Query().Get("nodeID"); id != "" {
+		node, err = s.router.checkpointReceiver(id)
+	} else {
+		node, err = s.router.candidate(r.Context())
+	}
+	if err != nil {
+		s.checkpointError(w, err)
+		return
+	}
+	descriptor, err := node.service.CheckpointInfo(r.Context(), checkpointstore.Receipt{Version: 1, ID: r.PathValue("id"), ManifestSHA256: r.URL.Query().Get("manifestSHA256")})
+	if err != nil {
+		s.checkpointError(w, err)
+		return
+	}
+	writeJSON(w, 200, descriptor)
+}
+func (s *sandboxGateway) checkpointError(w http.ResponseWriter, err error) {
+	var execution *nodeagent.Error
+	if errors.As(err, &execution) {
+		switch execution.Code {
+		case "checkpoint_unsupported":
+			reject(w, 501, "shared checkpoints are not configured on this node")
+			return
+		case "checkpoint_runtime_unproven":
+			reject(w, 409, "artifact lacks capture-time runtime evidence")
+			return
+		case "checkpoint_not_found":
+			reject(w, 404, "checkpoint is not published")
+			return
+		case "checkpoint_invalid", "invalid_request":
+			reject(w, 400, "invalid checkpoint request")
+			return
+		case "checkpoint_incompatible", "checkpoint_corrupt", "checkpoint_conflict", "operation_conflict", "snapshot_binding_mismatch", "instance_cancelled", "instance_conflict":
+			reject(w, 409, "checkpoint identity, compatibility or target binding conflict")
+			return
+		}
+	}
+	s.operationError(w, err, "checkpoint operation unavailable")
+}

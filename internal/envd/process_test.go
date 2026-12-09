@@ -1,0 +1,494 @@
+// Copyright 2026 CellGlen contributors.
+// SPDX-License-Identifier: Apache-2.0
+
+package envd
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
+)
+
+func connectFrame(payload []byte) []byte {
+	out := make([]byte, 5+len(payload))
+	binary.BigEndian.PutUint32(out[1:5], uint32(len(payload)))
+	copy(out[5:], payload)
+	return out
+}
+
+type parsedStreamEvent struct {
+	Event struct {
+		Start *struct {
+			PID uint32 `json:"pid"`
+		} `json:"start"`
+		Data *struct {
+			Stdout []byte `json:"stdout"`
+			Stderr []byte `json:"stderr"`
+			PTY    []byte `json:"pty"`
+		} `json:"data"`
+		End *struct {
+			ExitCode int32   `json:"exitCode"`
+			Exited   bool    `json:"exited"`
+			Status   string  `json:"status"`
+			Error    *string `json:"error"`
+		} `json:"end"`
+		KeepAlive *struct{} `json:"keepalive"`
+	} `json:"event"`
+}
+
+func readAllConnectJSONFrames(t *testing.T, body io.Reader) ([]parsedStreamEvent, map[string]any) {
+	t.Helper()
+	var events []parsedStreamEvent
+	var endFrame map[string]any
+	for {
+		var hdr [5]byte
+		_, err := io.ReadFull(body, hdr[:])
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("read frame header: %v", err)
+		}
+		n := binary.BigEndian.Uint32(hdr[1:5])
+		raw := make([]byte, n)
+		if _, err := io.ReadFull(body, raw); err != nil {
+			t.Fatalf("read frame payload: %v", err)
+		}
+		if hdr[0]&connectFlagEndStream != 0 {
+			if err := json.Unmarshal(raw, &endFrame); err != nil {
+				t.Fatalf("decode end frame %q: %v", string(raw), err)
+			}
+			break
+		}
+		var ev parsedStreamEvent
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			t.Fatalf("decode event frame %q: %v", string(raw), err)
+		}
+		events = append(events, ev)
+	}
+	return events, endFrame
+}
+
+func TestProcessStartCleanEnvAndNonZeroExit(t *testing.T) {
+	_, h, curUser := newTestServer(t)
+	dir := t.TempDir()
+	initTestServer(t, h, testTokenA, curUser, dir, map[string]string{"DEFAULT_CANARY": "present"})
+	ts := httptest.NewServer(h)
+	t.Cleanup(ts.Close)
+
+	// 1. Default env merge + stdout/stderr separation + non-zero exit code.
+	startBody, _ := json.Marshal(map[string]any{
+		"process": map[string]any{
+			"cmd":  "/bin/sh",
+			"args": []string{"-c", `printf "out:%s\n" "$DEFAULT_CANARY:$OVERRIDE"; printf "err:exact\n" >&2; exit 37`},
+			"envs": map[string]string{"OVERRIDE": "val"},
+			"cwd":  dir,
+		},
+		"stdin": false,
+	})
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/process.Process/Start", bytes.NewReader(connectFrame(startBody)))
+	req.Header.Set("Content-Type", "application/connect+json")
+	req.Header.Set("X-Access-Token", testTokenA)
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("Start status=%d", resp.StatusCode)
+	}
+	events, endFrame := readAllConnectJSONFrames(t, resp.Body)
+	if endFrame["error"] != nil {
+		t.Fatalf("unexpected end stream error: %v", endFrame)
+	}
+	var stdout, stderr bytes.Buffer
+	var pid uint32
+	var exitCode int32
+	var exited bool
+	var endErr *string
+	for _, ev := range events {
+		if ev.Event.Start != nil {
+			pid = ev.Event.Start.PID
+		}
+		if ev.Event.Data != nil {
+			stdout.Write(ev.Event.Data.Stdout)
+			stderr.Write(ev.Event.Data.Stderr)
+		}
+		if ev.Event.End != nil {
+			exitCode = ev.Event.End.ExitCode
+			exited = ev.Event.End.Exited
+			endErr = ev.Event.End.Error
+		}
+	}
+	if pid == 0 || stdout.String() != "out:present:val\n" || stderr.String() != "err:exact\n" || exitCode != 37 || !exited || endErr == nil {
+		t.Fatalf("unexpected result: pid=%d out=%q err=%q exit=%d exited=%t endErr=%v", pid, stdout.String(), stderr.String(), exitCode, exited, endErr)
+	}
+
+	// 2. clearEnv=true drops ALL server/default env vars (exact explicit-v1 contract).
+	cleanBody, _ := json.Marshal(map[string]any{
+		"process": map[string]any{
+			"cmd":      "/bin/sh",
+			"args":     []string{"-c", `printf "%s|%s|%s\n" "${DEFAULT_CANARY:-NONE}" "${E2B_SANDBOX:-NONE}" "${ONLY_EXPLICIT:-NONE}"`},
+			"envs":     map[string]string{"ONLY_EXPLICIT": "yes"},
+			"cwd":      "/",
+			"clearEnv": true,
+		},
+		"tag":   "_system",
+		"stdin": false,
+	})
+	req2, _ := http.NewRequest(http.MethodPost, ts.URL+"/process.Process/Start", bytes.NewReader(connectFrame(cleanBody)))
+	req2.Header.Set("Content-Type", "application/connect+json")
+	req2.Header.Set("X-Access-Token", testTokenA)
+	resp2, err := ts.Client().Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	events2, _ := readAllConnectJSONFrames(t, resp2.Body)
+	var cleanOut bytes.Buffer
+	for _, ev := range events2 {
+		if ev.Event.Data != nil {
+			cleanOut.Write(ev.Event.Data.Stdout)
+		}
+	}
+	if cleanOut.String() != "NONE|NONE|yes\n" {
+		t.Fatalf("clearEnv leaked environment: %q", cleanOut.String())
+	}
+}
+
+func TestProcessProtoCodecStdinConnectSignalAndTimeout(t *testing.T) {
+	_, h, curUser := newTestServer(t)
+	dir := t.TempDir()
+	initTestServer(t, h, testTokenA, curUser, dir, nil)
+	ts := httptest.NewServer(h)
+	t.Cleanup(ts.Close)
+
+	// Start a tagged process using protobuf wire framing (application/connect+proto)!
+	tag := "proto-tag-1"
+	stdinTrue := true
+	startReq := &StartRequest{
+		Process: &ProcessConfig{
+			Cmd:  "/bin/sh",
+			Args: []string{"-c", `trap 'printf "TRAPPED\n"; exit 42' TERM; printf "READY\n"; while IFS= read -r line; do printf "ECHO:%s\n" "$line"; done; printf "EOF\n"`},
+			Cwd:  &dir,
+		},
+		Tag:   &tag,
+		Stdin: &stdinTrue,
+	}
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/process.Process/Start", bytes.NewReader(connectFrame(startReq.marshalProto())))
+	req.Header.Set("Content-Type", "application/connect+proto")
+	req.Header.Set("X-Access-Token", testTokenA)
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "application/connect+proto" {
+		t.Fatalf("proto Start status=%d ct=%s", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+
+	// Read first proto frame -> StartEvent with PID.
+	flags, firstPayload, err := readConnectFrame(resp.Body, "")
+	if err != nil || flags != 0 {
+		t.Fatalf("read first proto frame: flags=%d err=%v", flags, err)
+	}
+	if len(firstPayload) == 0 {
+		t.Fatal("empty proto StartResponse")
+	}
+
+	// List via proto unary codec to verify PID + tag.
+	listReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/process.Process/List", bytes.NewReader((&ListRequest{}).marshalProto()))
+	listReq.Header.Set("Content-Type", "application/proto")
+	listReq.Header.Set("X-Access-Token", testTokenA)
+	listResp, err := ts.Client().Do(listReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listRaw, _ := io.ReadAll(listResp.Body)
+	_ = listResp.Body.Close()
+	var listMsg ListResponse
+	if err := listMsg.unmarshalProto(listRaw); err != nil {
+		t.Fatal(err)
+	}
+	if len(listMsg.Processes) != 1 || listMsg.Processes[0].Tag == nil || *listMsg.Processes[0].Tag != tag {
+		t.Fatalf("unexpected ListResponse: %+v", listMsg.Processes)
+	}
+	pid := listMsg.Processes[0].PID
+
+	// Connect with a short Connect-Timeout-Ms -> must expire with deadline_exceeded WITHOUT killing process!
+	connReqBody, _ := json.Marshal(map[string]any{"process": map[string]any{"tag": tag}})
+	connReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/process.Process/Connect", bytes.NewReader(connectFrame(connReqBody)))
+	connReq.Header.Set("Content-Type", "application/connect+json")
+	connReq.Header.Set("Connect-Timeout-Ms", "150")
+	connReq.Header.Set("X-Access-Token", testTokenA)
+	connResp, err := ts.Client().Do(connReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, connEnd := readAllConnectJSONFrames(t, connResp.Body)
+	_ = connResp.Body.Close()
+	if errObj, ok := connEnd["error"].(map[string]any); !ok || errObj["code"] != connectDeadlineExceeded {
+		t.Fatalf("expected deadline_exceeded from short Connect, got %v", connEnd)
+	}
+
+	// SendInput via JSON unary + StreamInput via connect+json client stream.
+	sendReqBody, _ := json.Marshal(map[string]any{
+		"process": map[string]any{"pid": pid},
+		"input":   map[string]any{"stdin": []byte("hello-1\n")},
+	})
+	sr := doReq(t, h, http.MethodPost, "/process.Process/SendInput", testTokenA, bytes.NewReader(sendReqBody), map[string]string{"Content-Type": "application/json"})
+	if sr.Code != http.StatusOK {
+		t.Fatalf("SendInput status=%d body=%s", sr.Code, sr.Body.String())
+	}
+
+	// StreamInput client stream.
+	f1, _ := json.Marshal(map[string]any{"start": map[string]any{"process": map[string]any{"tag": tag}}})
+	f2, _ := json.Marshal(map[string]any{"data": map[string]any{"input": map[string]any{"stdin": []byte("hello-2\n")}}})
+	streamBody := append(connectFrame(f1), connectFrame(f2)...)
+	sir := doReq(t, h, http.MethodPost, "/process.Process/StreamInput", testTokenA, bytes.NewReader(streamBody), map[string]string{"Content-Type": "application/connect+json"})
+	if sir.Code != http.StatusOK {
+		t.Fatalf("StreamInput status=%d body=%s", sir.Code, sir.Body.String())
+	}
+
+	// SendSignal with unsupported signal 0 -> HTTP 501 unimplemented.
+	badSig := doReq(t, h, http.MethodPost, "/process.Process/SendSignal", testTokenA, strings.NewReader(`{"process":{"tag":"`+tag+`"},"signal":0}`), map[string]string{"Content-Type": "application/json"})
+	if badSig.Code != http.StatusNotImplemented || !strings.Contains(badSig.Body.String(), `"unimplemented"`) {
+		t.Fatalf("invalid signal status=%d body=%s", badSig.Code, badSig.Body.String())
+	}
+
+	// CloseStdin -> causes shell loop to hit EOF and exit cleanly with 0!
+	closeRec := doReq(t, h, http.MethodPost, "/process.Process/CloseStdin", testTokenA, strings.NewReader(`{"process":{"tag":"`+tag+`"}}`), map[string]string{"Content-Type": "application/json"})
+	if closeRec.Code != http.StatusOK {
+		t.Fatalf("CloseStdin status=%d body=%s", closeRec.Code, closeRec.Body.String())
+	}
+
+	// Drain remaining proto frames until EndStream.
+	var sawEnd bool
+	for {
+		fl, pl, err := readConnectFrame(resp.Body, "")
+		if err != nil {
+			t.Fatalf("drain proto stream: %v", err)
+		}
+		if fl&connectFlagEndStream != 0 {
+			sawEnd = true
+			if string(pl) != "{}" {
+				t.Fatalf("unexpected proto end stream payload: %s", string(pl))
+			}
+			break
+		}
+	}
+	if !sawEnd {
+		t.Fatal("missing EndStream frame")
+	}
+
+	// Exited process must be unlisted and missing PID kill returns 404 not_found.
+	listRec2 := doReq(t, h, http.MethodPost, "/process.Process/List", testTokenA, strings.NewReader("{}"), map[string]string{"Content-Type": "application/json"})
+	if !strings.Contains(listRec2.Body.String(), "{}") && strings.Contains(listRec2.Body.String(), tag) {
+		t.Fatalf("exited process still listed: %s", listRec2.Body.String())
+	}
+	missSig := doReq(t, h, http.MethodPost, "/process.Process/SendSignal", testTokenA, strings.NewReader(`{"process":{"pid":4294967295},"signal":"SIGNAL_SIGKILL"}`), map[string]string{"Content-Type": "application/json"})
+	if missSig.Code != http.StatusNotFound || !strings.Contains(missSig.Body.String(), `"not_found"`) {
+		t.Fatalf("missing PID signal status=%d body=%s", missSig.Code, missSig.Body.String())
+	}
+}
+
+func TestProcessPTYResizeDisconnectReconnectAndKill(t *testing.T) {
+	_, h, curUser := newTestServer(t)
+	dir := t.TempDir()
+	initTestServer(t, h, testTokenA, curUser, dir, nil)
+	ts := httptest.NewServer(h)
+	t.Cleanup(ts.Close)
+
+	startBody, _ := json.Marshal(map[string]any{
+		"process": map[string]any{
+			"cmd":  "/bin/sh",
+			"args": []string{},
+			"cwd":  dir,
+			"envs": map[string]string{"PS1": ""},
+		},
+		"pty": map[string]any{"size": map[string]any{"cols": 91, "rows": 27}},
+	})
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	req, _ := http.NewRequestWithContext(ctx1, http.MethodPost, ts.URL+"/process.Process/Start", bytes.NewReader(connectFrame(startBody)))
+	req.Header.Set("Content-Type", "application/connect+json")
+	req.Header.Set("X-Access-Token", testTokenA)
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Read StartEvent to get PID.
+	_, rawStart, err := readConnectFrame(resp.Body, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var startEv parsedStreamEvent
+	if err := json.Unmarshal(rawStart, &startEv); err != nil || startEv.Event.Start == nil || startEv.Event.Start.PID == 0 {
+		t.Fatalf("invalid PTY start event: %s (%v)", string(rawStart), err)
+	}
+	pid := startEv.Event.Start.PID
+
+	// Collect PTY output asynchronously.
+	outCh := make(chan string, 64)
+	go func() {
+		defer close(outCh)
+		for {
+			fl, raw, err := readConnectFrame(resp.Body, "")
+			if err != nil || fl&connectFlagEndStream != 0 {
+				return
+			}
+			var ev parsedStreamEvent
+			if json.Unmarshal(raw, &ev) == nil && ev.Event.Data != nil && len(ev.Event.Data.PTY) > 0 {
+				outCh <- string(ev.Event.Data.PTY)
+			}
+		}
+	}()
+
+	waitForSubstr := func(ch <-chan string, want string) {
+		t.Helper()
+		var acc strings.Builder
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case chunk, ok := <-ch:
+				if !ok {
+					t.Fatalf("stream closed waiting for %q (got %q)", want, acc.String())
+				}
+				acc.WriteString(chunk)
+				if strings.Contains(acc.String(), want) {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timeout waiting for %q (got %q)", want, acc.String())
+			}
+		}
+	}
+
+	sendPTY := func(s string) {
+		t.Helper()
+		b, _ := json.Marshal(map[string]any{
+			"process": map[string]any{"pid": pid},
+			"input":   map[string]any{"pty": []byte(s)},
+		})
+		r := doReq(t, h, http.MethodPost, "/process.Process/SendInput", testTokenA, bytes.NewReader(b), map[string]string{"Content-Type": "application/json"})
+		if r.Code != http.StatusOK {
+			t.Fatalf("PTY SendInput failed: %d %s", r.Code, r.Body.String())
+		}
+	}
+
+	// Verify initial PTY size 27x91.
+	sendPTY("stty -echo; printf 'SIZE1:%s\\n' \"$(stty size)\"\n")
+	waitForSubstr(outCh, "SIZE1:27 91")
+
+	// Resize PTY to 39x113 via Update RPC.
+	resizeBody, _ := json.Marshal(map[string]any{
+		"process": map[string]any{"pid": pid},
+		"pty":     map[string]any{"size": map[string]any{"cols": 113, "rows": 39}},
+	})
+	if r := doReq(t, h, http.MethodPost, "/process.Process/Update", testTokenA, bytes.NewReader(resizeBody), map[string]string{"Content-Type": "application/json"}); r.Code != http.StatusOK {
+		t.Fatalf("PTY Update failed: %d %s", r.Code, r.Body.String())
+	}
+	sendPTY("printf 'SIZE2:%s\\n' \"$(stty size)\"\n")
+	waitForSubstr(outCh, "SIZE2:39 113")
+
+	// Disconnect first stream — PTY shell must survive!
+	cancel1()
+	_ = resp.Body.Close()
+
+	// Reconnect via Connect RPC and verify live shell responds.
+	connBody, _ := json.Marshal(map[string]any{"process": map[string]any{"pid": pid}})
+	req2, _ := http.NewRequest(http.MethodPost, ts.URL+"/process.Process/Connect", bytes.NewReader(connectFrame(connBody)))
+	req2.Header.Set("Content-Type", "application/connect+json")
+	req2.Header.Set("X-Access-Token", testTokenA)
+	resp2, err := ts.Client().Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	_, rawConnStart, err := readConnectFrame(resp2.Body, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var connEv parsedStreamEvent
+	if err := json.Unmarshal(rawConnStart, &connEv); err != nil || connEv.Event.Start == nil || connEv.Event.Start.PID != pid {
+		t.Fatalf("unexpected PTY reconnect start: %s", string(rawConnStart))
+	}
+	outCh2 := make(chan string, 64)
+	done2 := make(chan bool, 1)
+	go func() {
+		defer close(outCh2)
+		for {
+			fl, raw, err := readConnectFrame(resp2.Body, "")
+			if err != nil || fl&connectFlagEndStream != 0 {
+				return
+			}
+			var ev parsedStreamEvent
+			if json.Unmarshal(raw, &ev) == nil {
+				if ev.Event.Data != nil && len(ev.Event.Data.PTY) > 0 {
+					outCh2 <- string(ev.Event.Data.PTY)
+				}
+				if ev.Event.End != nil {
+					done2 <- ev.Event.End.ExitCode != 0
+				}
+			}
+		}
+	}()
+	sendPTY("printf 'RECONNECTED_OK\\n'\n")
+	waitForSubstr(outCh2, "RECONNECTED_OK")
+
+	// Kill PTY with SIGKILL and confirm non-zero terminal event.
+	killBody, _ := json.Marshal(map[string]any{"process": map[string]any{"pid": pid}, "signal": "SIGNAL_SIGKILL"})
+	if r := doReq(t, h, http.MethodPost, "/process.Process/SendSignal", testTokenA, bytes.NewReader(killBody), map[string]string{"Content-Type": "application/json"}); r.Code != http.StatusOK {
+		t.Fatalf("PTY SIGKILL status=%d body=%s", r.Code, r.Body.String())
+	}
+	select {
+	case nonZero := <-done2:
+		if !nonZero {
+			t.Fatal("expected non-zero exit code on SIGKILL")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for PTY EndEvent after SIGKILL")
+	}
+}
+
+func TestH2CConnectRPCRoundtrip(t *testing.T) {
+	_, h, curUser := newTestServer(t)
+	initTestServer(t, h, testTokenA, curUser, t.TempDir(), nil)
+
+	ts := httptest.NewServer(h2c.NewHandler(h, &http2.Server{}))
+	t.Cleanup(ts.Close)
+
+	h2Client := &http.Client{
+		Transport: &http2.Transport{
+			AllowHTTP: true,
+			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, addr)
+			},
+		},
+	}
+
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/process.Process/List", strings.NewReader("{}"))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Access-Token", testTokenA)
+	resp, err := h2Client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.ProtoMajor != 2 || resp.StatusCode != http.StatusOK {
+		t.Fatalf("h2c expected HTTP/2 200, got HTTP/%d %d", resp.ProtoMajor, resp.StatusCode)
+	}
+}

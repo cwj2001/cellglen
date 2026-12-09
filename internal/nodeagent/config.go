@@ -1,0 +1,186 @@
+package nodeagent
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/managementjson"
+	"github.com/cwj2001/cellglen/internal/worker"
+	"golang.org/x/sys/unix"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"time"
+)
+
+var identifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,100}$`)
+
+type TLSFiles struct {
+	CertFile string `json:"certFile"`
+	KeyFile  string `json:"keyFile"`
+	CAFile   string `json:"caFile"`
+}
+type Config struct {
+	ID                           string                    `json:"id"`
+	StateDir                     string                    `json:"stateDir"`
+	Listen                       string                    `json:"listen"`
+	ControlPlaneURL              string                    `json:"controlPlaneUrl"`
+	ControllerIdentity           string                    `json:"controllerIdentity"`
+	DataGatewayIdentities        []string                  `json:"dataGatewayIdentities,omitempty"`
+	ClusterID                    string                    `json:"clusterId"`
+	TemplateID                   string                    `json:"templateId"`
+	TLS                          TLSFiles                  `json:"tls"`
+	Worker                       worker.Config             `json:"worker"`
+	NodeResources                worker.NodeResourceConfig `json:"nodeResources"`
+	StorageBindings              []core.StorageBinding     `json:"storageBindings"`
+	CheckpointStore              *checkpointstore.Config   `json:"checkpointStore,omitempty"`
+	EgressBroker                 *egressbroker.Config      `json:"egressBroker,omitempty"`
+	HeartbeatIntervalSeconds     int                       `json:"heartbeatIntervalSeconds"`
+	ManagementBodyTimeoutSeconds int                       `json:"managementBodyTimeoutSeconds"`
+	PortMin                      int                       `json:"portMin"`
+	PortMax                      int                       `json:"portMax"`
+	HTTPPorts                    []int                     `json:"httpPorts,omitempty"`
+	MaxInstances                 int                       `json:"maxInstances"`
+	MaxSnapshots                 int                       `json:"maxSnapshots"`
+
+	// MaxConcurrentGuestRequests bounds live node-to-guest requests; zero uses 64.
+	// This transient forwarding limit is not part of durable execution identity.
+	MaxConcurrentGuestRequests int `json:"maxConcurrentGuestRequests,omitempty"`
+}
+type ClientConfig struct {
+	Address            string        `json:"address"`
+	TLS                TLSFiles      `json:"tls"`
+	NodeID             string        `json:"nodeId"`
+	Incarnation        string        `json:"incarnation"`
+	ControllerIdentity string        `json:"controllerIdentity"`
+	ClusterID          string        `json:"clusterId"`
+	Worker             worker.Config `json:"worker"`
+	Generation         uint64        `json:"generation,omitempty"`
+}
+
+const maximumNodeConfigBytes = 2 << 20
+
+func privateFile(name string) (*os.File, error) {
+	f, e := os.OpenFile(name, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if e != nil {
+		return nil, errors.New("cannot open private file")
+	}
+	var s unix.Stat_t
+	if unix.Fstat(int(f.Fd()), &s) != nil || s.Mode&unix.S_IFMT != unix.S_IFREG || s.Mode&0777 != 0600 || s.Uid != uint32(os.Geteuid()) || s.Nlink != 1 {
+		f.Close()
+		return nil, errors.New("private file requires owned regular0600 single-link file")
+	}
+	return f, nil
+}
+
+func Load(path string) (Config, error) {
+	f, e := privateFile(path)
+	if e != nil {
+		return Config{}, e
+	}
+	defer f.Close()
+	return decodeNodeConfig(io.LimitReader(f, maximumNodeConfigBytes))
+}
+
+func decodeNodeConfig(source io.Reader) (Config, error) {
+	var c Config
+	d := json.NewDecoder(source)
+	d.DisallowUnknownFields()
+	if d.Decode(&c) != nil {
+		return c, errors.New("invalid node agent configuration")
+	}
+	var extra any
+	if d.Decode(&extra) != io.EOF {
+		return c, errors.New("invalid node agent configuration")
+	}
+	if c.MaxConcurrentGuestRequests < 0 {
+		return c, errors.New("invalid maximum concurrent guest requests")
+	}
+	if c.Listen != "" || c.ManagementBodyTimeoutSeconds != 0 {
+		if _, err := managementjson.Allowance(c.ManagementBodyTimeoutSeconds); err != nil {
+			return c, err
+		}
+	}
+	return c, nil
+}
+func endpoint(raw string) (*url.URL, error) {
+	u, e := url.Parse(raw)
+	if e != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return nil, errors.New("node endpoint must be fixed HTTPS origin")
+	}
+	u.Path = ""
+	return u, nil
+}
+func tlsMaterial(c TLSFiles, own string) (*tls.Config, error) {
+	f, e := privateFile(c.KeyFile)
+	if e != nil {
+		return nil, e
+	}
+	f.Close()
+	cert, e := tls.LoadX509KeyPair(c.CertFile, c.KeyFile)
+	if e != nil {
+		return nil, errors.New("cannot load node TLS identity")
+	}
+	leaf, e := x509.ParseCertificate(cert.Certificate[0])
+	if e != nil || leaf.Subject.CommonName == "" || (own != "" && leaf.Subject.CommonName != own) {
+		return nil, errors.New("TLS certificate role identity mismatch")
+	}
+	data, e := os.ReadFile(c.CAFile)
+	if e != nil {
+		return nil, errors.New("cannot load node TLS trust")
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(data) {
+		return nil, errors.New("invalid node TLS trust")
+	}
+	return &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, RootCAs: roots, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert}, nil
+}
+
+// ServerTLS permits public clients without certificates; private handlers must
+// independently require a verified certificate and the configured role.
+func ServerTLS(c TLSFiles) (*tls.Config, error) {
+	tc, e := tlsMaterial(c, "")
+	if e == nil {
+		tc.ClientAuth = tls.VerifyClientCertIfGiven
+	}
+	return tc, e
+}
+func ClientTLS(c TLSFiles, ownIdentity string) (*tls.Config, error) {
+	if ownIdentity == "" {
+		return nil, errors.New("TLS identity required")
+	}
+	return tlsMaterial(c, ownIdentity)
+}
+func transport(c TLSFiles, own, peer string) (*http.Transport, error) {
+	tc, e := tlsMaterial(c, own)
+	if e != nil {
+		return nil, e
+	}
+	tc.VerifyConnection = func(s tls.ConnectionState) error {
+		if len(s.VerifiedChains) == 0 || len(s.PeerCertificates) == 0 || s.PeerCertificates[0].Subject.CommonName != peer {
+			return errors.New("TLS peer role mismatch")
+		}
+		return nil
+	}
+	return &http.Transport{TLSClientConfig: tc, Proxy: nil, ForceAttemptHTTP2: true, MaxIdleConns: 64, MaxIdleConnsPerHost: 16, IdleConnTimeout: 60 * time.Second, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 0}, nil
+}
+func protectedDir(dir string) error {
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+		return errors.New("agent stateDir must be canonical absolute path")
+	}
+	if e := os.MkdirAll(dir, 0700); e != nil {
+		return errors.New("cannot create agent private directory")
+	}
+	var s unix.Stat_t
+	if unix.Lstat(dir, &s) != nil || s.Mode&unix.S_IFMT != unix.S_IFDIR || s.Mode&0777 != 0700 || s.Uid != uint32(os.Geteuid()) {
+		return errors.New("agent stateDir requires owned directory0700")
+	}
+	return nil
+}

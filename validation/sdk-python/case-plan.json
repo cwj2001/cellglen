@@ -1,0 +1,246 @@
+{
+  "version": 1,
+  "status": "firecracker_harness_ready_real_vm_qualification_pending",
+  "targetEngine": {
+    "runtime": "firecracker_jailed_vmm_helper_plus_envd",
+    "templateFormat": "firecracker.template/2",
+    "nodeJournalVersion": 8,
+    "baselineMain": "74d1844ca13b48e06efd10b98bca06a1c6aacee7",
+    "mergedPlatformCapabilities": [
+      "A1_stream_authorization_and_revocation",
+      "T1_multi_template_catalog",
+      "R1_ext4_disk_and_inode_quota",
+      "N1_egress_policy_domain_dns_proxy_and_audit",
+      "C1_cellglen_cli"
+    ],
+    "watchObserverEnvdPin": "operator_template_manifest_64hex_sha256"
+  },
+  "scope": "official_multilingual_core_stat_filesystem_watch_and_n1_egress_selectors",
+  "execution": "direct_consumer_with_owned_independent_backend_inputs_no_developer_queue",
+  "historicalOutcome": "Historical pre-Firecracker-cutover records do NOT qualify the current Firecracker + vmm-helper + cellglen-envd execution chain (see docs/reference/compatibility.md).",
+  "bounds": {
+    "createsTotal": 4,
+    "maxAlive": 1,
+    "fullStorage": 0,
+    "createRetries": 0,
+    "requestSeconds": 10,
+    "bridgeSeconds": 100,
+    "listPages": 10,
+    "listPageItems": 100,
+    "binaryInitialBytes": 768
+  },
+  "separateRequiredProfile": {
+    "profile": "core",
+    "createsTotal": 3,
+    "fullStorage": 1,
+    "status": "not_covered_by_this_consumer"
+  },
+  "statOperation": "envd-filesystem:filesystem.Filesystem/Stat",
+  "statScope": {
+    "entries": ["regular_file", "empty_file_permission0", "directory"],
+    "fields": ["name", "path", "type", "size", "mode", "permissions", "owner", "group", "modifiedTime"],
+    "mtimePrecision": "controlled_whole_seconds",
+    "excluded": ["symlinks", "xattr_mutation", "recursive_listing", "large_transfer", "atomicity", "crash_durability"]
+  },
+  "filesystemOperations": [
+    "envd-filesystem:filesystem.Filesystem/MakeDir",
+    "envd-filesystem:filesystem.Filesystem/ListDir",
+    "envd-filesystem:filesystem.Filesystem/Move",
+    "envd-filesystem:filesystem.Filesystem/Remove"
+  ],
+  "filesystemScope": {
+    "user": "user",
+    "listingDepth": 1,
+    "renameDestination": "absent_same_filesystem_sibling",
+    "negativeMoveParent": "already_existing",
+    "removeScope": "small_exact_owned_subtree",
+    "deniedMutationProof": "independent_guest_membership_mode_size_and_file_hash_unchanged",
+    "exclusions": ["symlinks", "xattrs", "large_recursive_capacity", "overwrite", "cross_filesystem_rename", "atomicity", "crash_durability"]
+  },
+  "watchOperations": [
+    "envd-filesystem:filesystem.Filesystem/WatchDir",
+    "envd-filesystem:filesystem.Filesystem/CreateWatcher",
+    "envd-filesystem:filesystem.Filesystem/GetWatcherEvents",
+    "envd-filesystem:filesystem.Filesystem/RemoveWatcher"
+  ],
+  "watchScope": {
+    "recursive": false,
+    "pythonSync": "polling",
+    "pythonAsyncAndJavascript": "streaming",
+    "eventAssertions": "stage_local_presence_plus_actual_guest_bytes_modes_and_namespace",
+    "resourceAuthority": "complete_guest_kernel_proc_inventory_with_process_executable_and_retained_directory_identity",
+    "observationTransport": "same_retained_public_sdk_command_handle_root_finite10s",
+    "startProof": "one_additional_dedicated_instance_and_attributable_root_mark",
+    "stopProof": "actual_baseline_inventory_under_unchanged_identities_not_empty_marks_or_fd_counts",
+    "rawLogicalProof": "own_public_create_id_remove_then_sequential_get_not_found",
+    "unknownEffects": "no_blind_replay_original_vm_retains_cleanup_custody",
+    "excluded": [
+      "independent_native_or_sdk_transport",
+      "sdk_private_watcher_id_or_registry",
+      "go_map_heap_goroutine_or_buffer_reclamation",
+      "abandoned_polling_ttl",
+      "recursive_or_network_filesystem_coverage",
+      "exact_event_counts_global_order_deduplication_or_losslessness"
+    ]
+  },
+  "watchSampling": {
+    "observationVersion": 2,
+    "maxReadAttempts": 3,
+    "retryable": "only_fixed_exit75_empty_stdout_sampler_fd_disappearance_or_coherence_marker",
+    "evidence": "all_prior_incomplete_attempts_retained_with_final_complete_snapshot",
+    "hardFailuresNotRetried": [
+      "root_tools_permissions",
+      "process_executable_hash_or_identity",
+      "retained_directory_identity",
+      "unknown_format",
+      "arbitrary_sdk_error"
+    ],
+    "neverRetried": ["watch_create", "destructive_get", "remove", "sandbox_create"]
+  },
+  "watchCaseRequirements": {
+    "python-sync": [
+      "public_sync_polling_and_javascript_stream_events",
+      "stop_cancellation_and_finite_stream_deadline",
+      "attributable_kernel_start_and_midlife_closure_before_directory_removal"
+    ],
+    "python-async": [
+      "public_async_and_javascript_stream_events",
+      "stop_cancellation_and_finite_stream_deadline",
+      "attributable_kernel_start_and_midlife_closure_before_directory_removal"
+    ],
+    "javascript-create": [
+      "public_javascript_sync_and_async_watch_on_same_original_vm",
+      "attributable_kernel_start_and_midlife_closure_before_directory_removal"
+    ],
+    "original-expiry": [
+      "positive_raw_polling_own_id_and_framed_stream_lifecycle",
+      "wrong_and_stale_token_per_rpc_refusal_without_queued_name_disclosure_drain_or_resource_effect",
+      "retained_original_polling_handles_and_raw_token_expiry_refusal",
+      "original_deadline_unchanged_and_outer_physical_zero_separate_from_api_absence"
+    ]
+  },
+  "egressSelectorLane": {
+    "script": "network_selectors.py",
+    "cases": ["false", "true", "overlap", "domain", "invalid_domain"],
+    "rejected400Cases": ["true", "invalid_domain"],
+    "offlineWireProof": "sync_and_async_official_e2b_2.55.0_mock_transport_no_network",
+    "realMode": "opt_in_operator_invoked_numeric_plus_optional_domainSelector_against_node_ceiling"
+  },
+  "cases": [
+    {
+      "id": "python-sync",
+      "birth": "official_python_sync_create",
+      "required": [
+        "original_metadata_info_list_identity",
+        "exact_stdout_stderr_exit23",
+        "guest_random_binary_bytes",
+        "python_binary_write",
+        "official_javascript_public_connect_same_sid",
+        "live_guest_pid_and_nonce",
+        "javascript_binary_read_modify_write",
+        "python_exact_readback",
+        "public_sync_and_javascript_stat_matches_independent_guest",
+        "stat_zero_size_permission0_and_directory",
+        "fresh_stat_after_metadata_mutation",
+        "typed_missing_path_stat_rejection",
+        "public_sync_and_javascript_make_dir_list_rename_remove",
+        "complete_direct_child_inventory_without_duplicates",
+        "rename_exact_bytes_source_absence_and_sibling_invariants",
+        "failed_operations_preserve_selected_namespace",
+        "scoped_nonempty_remove_and_absent_repeat",
+        "original_deadline_unchanged",
+        "exact_owned_cleanup"
+      ]
+    },
+    {
+      "id": "python-async",
+      "birth": "official_python_async_create",
+      "required": [
+        "async_original_metadata_info_list_identity",
+        "async_exact_stdout_stderr_exit23",
+        "async_guest_random_binary_read_write",
+        "official_javascript_public_connect_same_sid",
+        "live_guest_pid_and_nonce",
+        "javascript_binary_read_modify_write",
+        "async_exact_readback",
+        "public_async_and_javascript_stat_matches_independent_guest",
+        "stat_zero_size_permission0_and_directory",
+        "fresh_stat_after_metadata_mutation",
+        "typed_missing_path_stat_rejection",
+        "public_async_and_javascript_make_dir_list_rename_remove",
+        "complete_direct_child_inventory_without_duplicates",
+        "rename_exact_bytes_source_absence_and_sibling_invariants",
+        "failed_operations_preserve_selected_namespace",
+        "scoped_nonempty_remove_and_absent_repeat",
+        "original_deadline_unchanged",
+        "exact_owned_cleanup"
+      ]
+    },
+    {
+      "id": "javascript-create",
+      "birth": "official_javascript_create",
+      "required": [
+        "independent_durable_bridge_intent_and_accepted_sid",
+        "official_python_sync_public_connect_same_sid",
+        "official_python_async_public_connect_same_sid",
+        "exact_original_guest_bytes_pid_nonce_start_ticks",
+        "sync_then_async_binary_and_command_stdin_state_mutation",
+        "sync_async_exact_stdout_stderr_exit23",
+        "javascript_readback_of_both_python_mutations",
+        "public_javascript_sync_async_stat_on_same_vm",
+        "stat_matches_guest_and_observes_metadata_mutation",
+        "typed_missing_path_stat_rejection",
+        "public_javascript_sync_async_make_dir_list_rename_remove",
+        "actual_guest_content_membership_and_sibling_checks",
+        "original_deadline_unchanged",
+        "exact_owned_cleanup"
+      ]
+    },
+    {
+      "id": "original-expiry",
+      "birth": "official_python_sync_short_original_grant",
+      "required": [
+        "sync_async_handles_before_original_expiry",
+        "wrong_deployment_credential_rejection",
+        "wrong_token_file_process_and_stat_rejection",
+        "stale_prior_killed_instance_token_file_process_and_stat_rejection",
+        "per_filesystem_rpc_positive_original_token_evidence",
+        "wrong_stale_token_filesystem_rpc_denial_with_actual_guest_no_effect",
+        "unchanged_original_deadline",
+        "separate_public_http_descriptor_and_preexpiry_observed_token_stability",
+        "positive_same_token_raw_stat_before_expiry",
+        "retained_original_sync_async_handle_process_file_stat_and_filesystem_expiry_denial",
+        "same_preexpiry_observed_http_token_file_process_stat_and_filesystem_expiry_denial",
+        "remove_absent_success_is_not_authentication_denial",
+        "sdk_denial_classification_typed_or_opaque_paired_with_raw_proof",
+        "stat_not_found_alone_is_not_expiry_proof",
+        "api_absence_separate_from_physical_zero"
+      ]
+    }
+  ],
+  "offlineRegressions": {
+    "classification": "real_loopback_http_observer_NOT_product_E2E",
+    "cases": [
+      "binding_backed_private_fixture_preflight_and_run_admission",
+      "firecracker_template_manifest_envd_sha256_validation",
+      "accepted_create_no_replay_cleanup_resume",
+      "lost_create_reply_owned_unknown_no_replay",
+      "exact_sid_foreign_metadata_cleanup_refusal",
+      "successful_required_negative_operation_is_failure",
+      "incomplete_required_case_set_is_failure",
+      "real_child_accepted_custody_survives_subprocess_exit_and_missing_result",
+      "opaque_sdk_error_with_raw_success_fails",
+      "typed_opaque_and_arbitrary_error_classification",
+      "public_failure_redaction",
+      "n1_numeric_and_domain_selector_effective_policy_and_leak_refusal",
+      "docs_python_sync_and_async_examples_offline_mock_execution"
+    ]
+  },
+  "qualificationGaps": [
+    "No Firecracker native E2E result is supplied by source completion, offline regressions, or historical pre-cutover records",
+    "An authorized Firecracker backend (jailed vmm-helper, firecracker.template/2, journal v8) must enforce real one-slot admission and independent owned-resource cleanup",
+    "The separate core chain (validation/sdk/acceptance.mjs) requires owned catalog/state and two-instance capacity; ports alone do not allocate a physical pool",
+    "Upstream empty-connect can extend TTL to minimum 300 seconds; CellGlen intentionally keeps omitted-timeout connect read-only (explicit timeout and setTimeout are extend-only journal operations)",
+    "SDK Python has no public token property; public HTTP token observations do not qualify a private SDK token member"
+  ]
+}

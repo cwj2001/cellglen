@@ -1,0 +1,17 @@
+---
+config:
+  flowchart:
+    nodeSpacing: 16
+    rankSpacing: 28
+    padding: 8
+---
+flowchart TB
+  accTitle: Example capture and restore timeline
+  accDescr: Conceptual sequence, not measured latency. A source with private file A and a running process is frozen for Full RAM and private disk capture, then thawed. The source continues to file B while the captured copy stays at A. Optional shared publication commits a receipt and complete graph. Restore uses a compatible receiver and creates a new sandbox identity. The fork observes A and process continuity; external data and business effects require separate coordination.
+  A["Before capture<br/>File A · process P"] --> B["Full capture<br/>RAM + private disk<br/>Source thaws"]
+  B --> C["Source<br/>File B<br/>Process P"]
+  B --> D["Captured copy A<br/>Optional shared<br/>graph + receipt"]
+  D --> E["Restore<br/>New SID<br/>New token"]
+  E --> F["Fork<br/>File A<br/>Process P"]
+  C --> G["Fence effects<br/>External dataset<br/>not rolled back"]
+  F --> G

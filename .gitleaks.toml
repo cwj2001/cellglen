@@ -1,0 +1,60 @@
+title = "CellGlen secret scanning"
+minVersion = "v8.30.1"
+
+# Official Gitleaks v8.30.1, source commit
+# 83d9cd684c87d95d656c1458ef04895a7f1cbd8e. Preserve upstream rules.
+[extend]
+useDefault = true
+
+# Historical build/ paths in git history remain deliberately scanned.
+[[allowlists]]
+description = "Generated dependencies, Python caches, Git metadata and VitePress output"
+paths = [
+  '''(?:^|[\\/])(?:node_modules|\.git|__pycache__)(?:[\\/]|$)''',
+  '''(?:^|[\\/])\.vitepress[\\/](?:cache|dist)(?:[\\/]|$)''',
+]
+
+# These three matches are prose labels, not credential values. Restrict each
+# exception to the observed rule, root-relative file and exact extracted text.
+[[allowlists]]
+description = "Checkpoint guide's bucket/prefix prose"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "secret"
+paths = ['''^docs[\\/]guides[\\/]checkpoints\.md$''']
+regexes = ['''^bucket/prefix$''']
+
+[[allowlists]]
+description = "Historical controller capability prose"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "secret"
+paths = ['''^operations[\\/]README\.md$''']
+regexes = ['''^numeric/sanitized$''']
+
+[[allowlists]]
+description = "Roadmap's corrupt/incompatible artifact prose in history (file since removed)"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "secret"
+paths = ['''^SANDBOX_PLAN\.md$''']
+regexes = ['''^corrupt/incompatible$''']
+
+[[allowlists]]
+description = "Deliberate privacy fixture: followed child's inherited FD2 marker, not authentication material"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "secret"
+paths = ['''^validation[\\/]native-error-evidence[\\/]test_trace\.py$''']
+regexes = ['''^PRIVATE_FOLLOWED_CHILD_STDERR_781ba063$''']
+
+[[allowlists]]
+description = "Public Rust migration source SHA256 fingerprints in history (file since removed), not authentication material"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "secret"
+paths = ['''^validation[\\/]native-state-proof[\\/]enroll_schema\.py$''']
+regexes = [
+  '''^bd36dfc0b3ad3a8f2e08f7562918ad19b70201bd513d16583283c1568205bfc9$''',
+  '''^0f94b9b2f71991df121d1a3e8ee31f8f77b25271d46c65795202e752fa574f0e$''',
+]

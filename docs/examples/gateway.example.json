@@ -1,0 +1,22 @@
+{
+  "listen": "0.0.0.0:8444",
+  "publicTls": {
+    "certFile": "/srv/cellglen/private/data-public-cert.pem",
+    "keyFile": "/srv/cellglen/private/data-public-key.pem"
+  },
+  "clusterId": "example-cluster",
+  "gatewayIdentity": "data-relay-a",
+  "tls": {
+    "certFile": "/srv/cellglen/private/data-role-cert.pem",
+    "keyFile": "/srv/cellglen/private/data-role-key.pem",
+    "caFile": "/srv/cellglen/private/role-ca.pem"
+  },
+  "nodes": [
+    {
+      "id": "node-a",
+      "identity": "node-a",
+      "incarnation": "REPLACE_WITH_REGISTERED_NODE_INCARNATION",
+      "url": "https://node-a.example.test:9443"
+    }
+  ]
+}

@@ -1,0 +1,307 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/imagespec"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/store"
+)
+
+func configurationRouter(cfg Config) *executionRouter {
+	d := newExecutionRouter(time.Duration(cfg.NodeLeaseSeconds) * time.Second)
+	d.placementProfile = cfg.PlacementProfile
+	d.cluster = cfg.ClusterID
+	d.defaultProfile = imagespec.Profile{CPUCount: cfg.Worker.CPUCount, MemoryMB: cfg.Worker.MemoryMB, DiskSizeMB: cfg.Worker.DiskSizeMB}
+	return d
+}
+
+func clusterConfiguration(cfg Config) store.ClusterConfiguration {
+	return store.ClusterConfiguration{ClusterID: cfg.ClusterID, ControllerIdentity: cfg.ControllerIdentity, Nodes: cfg.Nodes, MaxSnapshots: cfg.MaxSnapshots}
+}
+
+func (s *Server) joinDirectory(ctx context.Context) error {
+	nodes, err := s.policy.db.Nodes(ctx)
+	if err != nil {
+		return err
+	}
+	owners := make(map[string]core.ExecutionOwner, len(nodes))
+	for _, n := range nodes {
+		if n.Incarnation != "" {
+			owners[n.ID] = core.ExecutionOwner{NodeID: n.ID, Incarnation: n.Incarnation, Generation: 1}
+		}
+	}
+	for _, n := range s.cfg.Nodes {
+		if owners[n.ID].Incarnation == "" {
+			return fmt.Errorf("node %s has no published registration: %w", n.ID, store.ErrConfigurationConflict)
+		}
+	}
+	publication, err := s.policy.db.JoinConfiguration(ctx, clusterConfiguration(s.cfg))
+	if err != nil {
+		return err
+	}
+	s.router = configurationRouter(s.cfg)
+	s.policyPublication = &publication
+	return nil
+}
+
+func (s *Server) configureLocalDirectory(ctx context.Context) error {
+	cluster := s.cfg.ClusterID
+	if cluster == "" {
+		var err error
+		cluster, err = s.policy.db.ClusterID(ctx)
+		if errors.Is(err, store.ErrNotFound) {
+			cluster, err = newSecret("cluster-", 16)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := s.policy.db.ConfigureClusterID(ctx, cluster); err != nil {
+		return err
+	}
+	s.cfg.ClusterID = cluster
+	s.router = configurationRouter(s.cfg)
+	configs := []core.NodeConfig{{ID: "local", TemplateID: s.cfg.TemplateID, MaxInstances: s.cfg.MaxInstances, PortMin: s.cfg.PortMin, PortMax: s.cfg.PortMax, CPUCount: s.cfg.Worker.CPUCount, MemoryMB: s.cfg.Worker.MemoryMB, DiskSizeMB: s.cfg.Worker.DiskSizeMB}}
+	previous, err := s.policy.db.Nodes(ctx)
+	if err != nil {
+		return err
+	}
+	var proofs []store.NodeProof
+	for _, old := range previous {
+		if old.Incarnation == "" {
+			continue
+		}
+		if old.ID == configs[0].ID && sameConfigurationGeometry(configs[0], old.NodeConfig) {
+			continue
+		}
+		if old.Address == "" {
+			return errors.New("local node profile change requires stopped migration")
+		}
+		client, e := s.remoteClient(old.NodeConfig, old.Incarnation)
+		if e != nil {
+			return e
+		}
+		info, e := nodeagent.ProveQuiescent(ctx, client)
+		client.Close()
+		if e != nil {
+			return errors.New("old node ownership proof unavailable")
+		}
+		if err = validateNodeInfo(old.NodeConfig, info, cluster); err != nil {
+			return err
+		}
+		proofs = append(proofs, configurationNodeProof(info))
+	}
+	if err = s.policy.db.ConfigureNodes(ctx, configs, proofs...); err != nil {
+		return err
+	}
+	return s.policy.db.ConfigureSnapshotLimit(ctx, s.cfg.MaxSnapshots)
+}
+
+func sameConfigurationGeometry(a, b core.NodeConfig) bool {
+	a.MaxInstances = b.MaxInstances
+	return a == b
+}
+
+func configurationNodeProof(info nodeagent.NodeInfo) store.NodeProof {
+	return store.NodeProof{Owner: info.Owner, PoolIdentity: info.PoolIdentity, NativeHomeIdentity: info.NativeHomeIdentity, Quiescent: info.Quiescent, Heartbeat: info.Heartbeat}
+}
+
+// publicationInfo learns identity through authenticated Info, then observes it
+// again with the complete owner pinned. A failed observation is never readiness.
+func publicationInfo(ctx context.Context, cfg Config, node core.NodeConfig, incarnation string) (nodeagent.NodeInfo, error) {
+	observe := func(pin string) (nodeagent.NodeInfo, error) {
+		client, err := remoteOwnerClient(cfg, node, core.ExecutionOwner{NodeID: node.ID, Incarnation: pin, Generation: 1})
+		if err != nil {
+			return nodeagent.NodeInfo{}, err
+		}
+		probe, cancel := context.WithTimeout(ctx, observationTimeout)
+		info, err := client.Info(probe)
+		cancel()
+		client.Close()
+		if err == nil {
+			err = validateNodeInfo(node, info, cfg.ClusterID)
+		}
+		return info, err
+	}
+	if incarnation != "" {
+		info, err := observe(incarnation)
+		if err == nil || info.Owner.Incarnation != "" {
+			return info, err
+		}
+	}
+	info, err := observe("")
+	if err != nil {
+		return info, err
+	}
+	return observe(info.Owner.Incarnation)
+}
+
+// PublishConfiguration performs explicit stopped-coordinated maintenance. It
+// opens only the policy store and authenticated node clients, never a controller
+// runtime. A nonzero receipt remains authoritative even if registration fails.
+func PublishConfiguration(ctx context.Context, cfg Config, expectedRevision uint64) (store.ConfigurationPublication, error) {
+	var receipt store.ConfigurationPublication
+	var err error
+	cfg, err = NormalizeConfigFields(cfg)
+	if err != nil {
+		return receipt, err
+	}
+	if len(cfg.Nodes) == 0 {
+		return receipt, errors.New("configuration publication requires remote execution nodes")
+	}
+	if _, err = nodeagent.ClientTLS(*cfg.TLS, cfg.ControllerIdentity); err != nil {
+		return receipt, err
+	}
+	if _, err = nodeagent.ServerTLS(*cfg.TLS); err != nil {
+		return receipt, err
+	}
+	policy, err := openClusterPolicy(ctx, cfg)
+	if err != nil {
+		return receipt, err
+	}
+	defer policy.Close()
+	latest, err := policy.db.Configuration(ctx)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return receipt, err
+	}
+	recovery := latest.Revision > expectedRevision
+	if recovery {
+		// Resolve the immutable decision before contacting owners that may have
+		// been retired by a later publication. This call cannot publish a new
+		// decision at the already superseded expected revision.
+		receipt, err = policy.db.PublishConfiguration(ctx, expectedRevision, clusterConfiguration(cfg))
+		if err != nil {
+			return receipt, err
+		}
+		latest, err = policy.db.Configuration(ctx)
+		if err != nil {
+			return receipt, err
+		}
+		if latest.Revision != receipt.Revision || latest.ID != receipt.ID {
+			return receipt, nil
+		}
+	}
+	previous, err := policy.db.Nodes(ctx)
+	if err != nil {
+		return receipt, err
+	}
+	oldByID := make(map[string]core.Node, len(previous))
+	wanted := make(map[string]core.NodeConfig, len(cfg.Nodes))
+	for _, n := range previous {
+		oldByID[n.ID] = n
+	}
+	for _, n := range cfg.Nodes {
+		wanted[n.ID] = n
+	}
+	var proofs []store.NodeProof
+	if !recovery {
+		for _, old := range previous {
+			next, exists := wanted[old.ID]
+			if old.Incarnation == "" || (exists && sameConfigurationGeometry(next, old.NodeConfig)) {
+				continue
+			}
+			if old.Address == "" {
+				return receipt, errors.New("local node profile change requires stopped migration")
+			}
+			client, e := remoteOwnerClient(cfg, old.NodeConfig, core.ExecutionOwner{NodeID: old.ID, Incarnation: old.Incarnation, Generation: 1})
+			if e != nil {
+				return receipt, e
+			}
+			probe, cancel := context.WithTimeout(ctx, observationTimeout)
+			info, e := nodeagent.ProveQuiescent(probe, client)
+			cancel()
+			client.Close()
+			if e != nil {
+				return receipt, errors.New("old node ownership proof unavailable")
+			}
+			if e = validateNodeInfo(old.NodeConfig, info, cfg.ClusterID); e != nil {
+				return receipt, e
+			}
+			proofs = append(proofs, configurationNodeProof(info))
+		}
+	}
+	observed := make(map[string]nodeagent.NodeInfo, len(cfg.Nodes))
+	var observationErr error
+	for _, n := range cfg.Nodes {
+		old := oldByID[n.ID]
+		info, e := publicationInfo(ctx, cfg, n, old.Incarnation)
+		if e != nil {
+			if info.Owner.Incarnation != "" || old.Incarnation == "" || old.NodeConfig != n {
+				observationErr = fmt.Errorf("node %s identity unavailable: %w", n.ID, e)
+			}
+			continue
+		}
+		if old.Incarnation != "" {
+			view, e := policy.db.ReadNodePolicy(ctx, n.ID)
+			if e != nil {
+				return receipt, e
+			}
+			if info.PoolIdentity != view.PoolIdentity || info.NativeHomeIdentity != view.NativeHomeIdentity {
+				observationErr = store.ErrOwnerMismatch
+				continue
+			}
+			if old.Incarnation != info.Owner.Incarnation {
+				client, e := remoteOwnerClient(cfg, n, info.Owner)
+				if e != nil {
+					return receipt, e
+				}
+				probe, cancel := context.WithTimeout(ctx, observationTimeout)
+				info, e = nodeagent.ProveQuiescent(probe, client)
+				cancel()
+				client.Close()
+				if e != nil || !info.Quiescent || validateNodeInfo(n, info, cfg.ClusterID) != nil || info.PoolIdentity != view.PoolIdentity || info.NativeHomeIdentity != view.NativeHomeIdentity {
+					observationErr = store.ErrOwnerMismatch
+					continue
+				}
+			}
+		}
+		observed[n.ID] = info
+	}
+	if observationErr != nil {
+		return receipt, observationErr
+	}
+	if !recovery {
+		receipt, err = policy.db.PublishConfiguration(ctx, expectedRevision, clusterConfiguration(cfg), proofs...)
+		if err != nil {
+			return receipt, err
+		}
+	}
+	latest, err = policy.db.Configuration(ctx)
+	if err != nil {
+		return receipt, err
+	}
+	if latest.Revision != receipt.Revision || latest.ID != receipt.ID {
+		return receipt, nil
+	}
+	for _, n := range cfg.Nodes {
+		info, ok := observed[n.ID]
+		if !ok {
+			continue // An unchanged unavailable registration remains unchanged.
+		}
+		current, e := policy.db.Node(ctx, n.ID)
+		if e != nil {
+			return receipt, e
+		}
+		if current.Incarnation == info.Owner.Incarnation {
+			continue
+		}
+		// Check again before each registration; historical receipts must never
+		// bootstrap a configuration superseded by another maintenance operation.
+		latest, e = policy.db.Configuration(ctx)
+		if e != nil {
+			return receipt, e
+		}
+		if latest.Revision != receipt.Revision || latest.ID != receipt.ID {
+			return receipt, nil
+		}
+		if _, e = policy.db.RegisterPublishedNode(ctx, receipt.Revision, configurationNodeProof(info)); e != nil {
+			return receipt, e
+		}
+	}
+	return receipt, nil
+}

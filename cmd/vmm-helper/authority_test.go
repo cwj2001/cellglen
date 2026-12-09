@@ -1,0 +1,597 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"golang.org/x/sys/unix"
+)
+
+func init() {
+	if os.Getenv("HELPER_TEST_EXIT_LEADER") != "1" {
+		return
+	}
+	runtime.LockOSThread()
+	go func() {
+		time.Sleep(30 * time.Second)
+		os.Exit(2)
+	}()
+	unix.RawSyscall(unix.SYS_EXIT, 0, 0, 0)
+	panic("thread exit returned")
+}
+
+func TestHelperRetainsCustodyWithExitedLeader(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd.Env = append(os.Environ(), "HELPER_TEST_EXIT_LEADER=1")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		stat, err := os.ReadFile("/proc/" + strconv.Itoa(cmd.Process.Pid) + "/stat")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Fields(string(stat[strings.LastIndexByte(string(stat), ')')+1:]))[0] == "Z" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("initial thread did not exit")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	r, _, err := firecracker.ProcessIdentity(cmd.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if alive, err := live(r); err != nil || !alive {
+		t.Fatalf("worker thread lost custody: alive=%v err=%v", alive, err)
+	}
+	s := state{ID: "vm", Index: 3, VMM: r}
+	if err := requireDead(s); err == nil {
+		t.Fatal("authorized teardown while worker thread survives")
+	}
+	if err := firecracker.KillIdentity(r); err != nil {
+		t.Fatal(err)
+	}
+	if err := requireDead(s); err != nil {
+		t.Fatal("whole-group exit did not authorize teardown:", err)
+	}
+}
+
+func TestHelperRejectsForeignSudoUID(t *testing.T) {
+	t.Setenv("SUDO_UID", "1005")
+	t.Setenv("SUDO_GID", "1004")
+	if _, _, err := nodeIDs(firecracker.JailConfig{NodeUID: 1004}); err == nil {
+		t.Fatal("foreign SUDO_UID accepted")
+	}
+	t.Setenv("SUDO_UID", "1004")
+	if _, _, err := nodeIDs(firecracker.JailConfig{NodeUID: 1004}); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestHelperRejectsInvalidIdentifiers(t *testing.T) {
+	for _, id := range []string{"", "../foreign", "a/b", "a b", "-bad", string(make([]byte, 65))} {
+		if identifier.MatchString(id) {
+			t.Fatalf("accepted %q", id)
+		}
+	}
+	for _, id := range []string{"vm", "A_1-z"} {
+		if !identifier.MatchString(id) {
+			t.Fatalf("rejected %q", id)
+		}
+	}
+}
+
+func TestHelperCanonicalTemplateSnapshotIdentifier(t *testing.T) {
+	slots, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slots.Close()
+	previous := current
+	current = &authority{slots: slots}
+	t.Cleanup(func() { current = previous })
+	canonical := "template-" + strings.Repeat("a", 64)
+	for _, snapshot := range []string{"capture", canonical} {
+		// A valid identifier reaches the missing slot record, never a native
+		// effect. This exercises spawn's own validation, not a duplicate regex.
+		if err := spawn(spawnSpec{ID: "vm", Index: 1, Snapshot: snapshot}); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("supported snapshot rejected before record lookup: %q: %v", snapshot, err)
+		}
+		if err := adopt(state{ID: "vm"}, snapshot); err == nil || !strings.Contains(err.Error(), "network slot outside") {
+			t.Fatalf("supported adoption snapshot rejected before slot validation: %q: %v", snapshot, err)
+		}
+	}
+	if err := spawn(spawnSpec{ID: canonical, Index: 1, Snapshot: "capture"}); err == nil || !strings.Contains(err.Error(), "invalid id") {
+		t.Fatalf("snapshot exception broadened native ID grammar: %v", err)
+	}
+	for _, snapshot := range []string{
+		strings.Repeat("a", 65), "template-" + strings.Repeat("a", 63),
+		"template-" + strings.Repeat("a", 65), "template-" + strings.Repeat("A", 64),
+		"template-" + strings.Repeat("g", 64), "../" + canonical, canonical + "/foreign",
+	} {
+		if err := spawn(spawnSpec{ID: "vm", Index: 1, Snapshot: snapshot}); err == nil || !strings.Contains(err.Error(), "invalid id or snapshot") {
+			t.Fatalf("unsupported snapshot reached authority lookup: %q: %v", snapshot, err)
+		}
+		if err := adopt(state{ID: "vm"}, snapshot); err == nil || err.Error() != "invalid snapshot" {
+			t.Fatalf("unsupported adoption snapshot reached authority lookup: %q: %v", snapshot, err)
+		}
+	}
+}
+func TestHelperRejectsUnsafeInputs(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("input ownership checks require root")
+	}
+	for _, attack := range []string{"disk-symlink", "restore-symlink", "intermediate-symlink", "disk-hardlink", "restore-hardlink", "restore-writable", "foreign-owner"} {
+		t.Run(attack, func(t *testing.T) {
+			h := helperFixture(t)
+			name := "vms/vm/rootfs.ext4"
+			restore := false
+			if attack == "restore-symlink" || attack == "restore-hardlink" || attack == "restore-writable" {
+				name = "snapshots/capture/snapshot.mem"
+				restore = true
+			}
+			p := nodeFile(t, h, name)
+			switch attack {
+			case "disk-symlink", "restore-symlink":
+				if err := os.Rename(p, p+"-target"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(p+"-target", p); err != nil {
+					t.Fatal(err)
+				}
+			case "intermediate-symlink":
+				parent := filepath.Dir(p)
+				if err := os.Rename(parent, parent+"-target"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(parent+"-target", parent); err != nil {
+					t.Fatal(err)
+				}
+			case "disk-hardlink", "restore-hardlink":
+				if err := os.Link(p, p+"-link"); err != nil {
+					t.Fatal(err)
+				}
+			case "restore-writable":
+				if err := os.Chmod(p, 0666); err != nil {
+					t.Fatal(err)
+				}
+			case "foreign-owner":
+				if err := os.Chown(p, 1005, 1005); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f, err := input(name, restore)
+			if f != nil {
+				f.Close()
+			}
+			if err == nil {
+				t.Fatal("unsafe input accepted")
+			}
+		})
+	}
+}
+func TestHelperUsesPinnedInput(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("input ownership checks require root")
+	}
+	h := helperFixture(t)
+	name := "vms/vm/rootfs.ext4"
+	p := nodeFile(t, h, name)
+	f, err := input(name, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err = os.Rename(p, p+"-pinned"); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Symlink(h.config.Kernel, p); err != nil {
+		t.Fatal(err)
+	}
+	if err = setOwnerMode(f, 2000003, 1004, 0660); err != nil {
+		t.Fatal(err)
+	}
+	if owner(t, h.config.Kernel) != 0 || owner(t, p+"-pinned") != 2000003 {
+		t.Fatal("ownership followed replacement")
+	}
+}
+func TestHelperRefusesExistingVMDirectory(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("state ownership checks require root")
+	}
+	h := helperFixture(t)
+	vm, err := newVM("vm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm.Close()
+	sentinel := filepath.Join(h.config.StateDir, "vms", "vm", "keep")
+	if err = os.WriteFile(sentinel, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := newVM("vm"); err == nil {
+		f.Close()
+		t.Fatal("accepted existing VM state directory")
+	}
+	if _, err = os.Stat(sentinel); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestHelperSlotCustody(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("slot ownership checks require root")
+	}
+	h := helperFixture(t)
+	c := exec.Command("/usr/bin/sleep", "60")
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Process.Kill(); _ = c.Wait() }()
+	r, _, err := firecracker.ProcessIdentity(c.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = save(state{ID: "vm", Index: 3, VMM: r}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"foreign", "unknown"} {
+		for _, verb := range []string{"kill", "clean", "net-down", "spawn"} {
+			invoked := false
+			err = withID(id, 3, func(s state) error {
+				invoked = true
+				switch verb {
+				case "kill":
+					return firecracker.KillIdentity(s.VMM)
+				case "clean":
+					return clean(s)
+				case "net-down":
+					return down(s.ID, s.Index)
+				case "spawn":
+					return spawn(spawnSpec{ID: id, Index: 3})
+				}
+				return nil
+			})
+			if err == nil || invoked {
+				t.Fatalf("%s %s crossed foreign slot", verb, id)
+			}
+		}
+		if err = withID(id, 0, func(state) error { return nil }); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unknown id was found: %v", err)
+		}
+	}
+	if _, alive, _ := firecracker.ProcessIdentity(r.PID); !alive {
+		t.Fatal("foreign process was signaled")
+	}
+	s, err := load(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = clean(s); err == nil {
+		t.Fatal("clean accepted live VMM")
+	}
+	if err = down("vm", 3); err == nil {
+		t.Fatal("net-down accepted live VMM")
+	}
+	if err = spawn(spawnSpec{ID: "vm", Index: 3}); err == nil {
+		t.Fatal("spawn accepted live VMM")
+	}
+	if err = withID("vm", 3, func(s state) error { return firecracker.KillIdentity(s.VMM) }); err != nil {
+		t.Fatal(err)
+	}
+	if alive, err := live(r); err != nil || alive {
+		t.Fatalf("recorded VMM survived: %v %v", alive, err)
+	}
+	if _, err = os.Stat(filepath.Join(h.config.StateDir, "slots", "3.json")); err != nil {
+		t.Fatal("kill lost custody record", err)
+	}
+}
+func TestHelperCleanDoesNotFollowSymlinks(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("state ownership checks require root")
+	}
+	h := helperFixture(t)
+	outside := t.TempDir()
+	sentinel := filepath.Join(outside, "keep")
+	if err := os.WriteFile(sentinel, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	vm, err := newVM("vm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm.Close()
+	if err = os.Symlink(outside, filepath.Join(h.config.StateDir, "vms", "vm", "root")); err != nil {
+		t.Fatal(err)
+	}
+	if err = clean(state{ID: "vm", Index: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stat(sentinel); err != nil {
+		t.Fatal("clean followed symlink", err)
+	}
+}
+func TestHelperRejectsUnsafeCgroups(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("cgroup authority checks require root")
+	}
+	h := helperFixture(t)
+	for _, name := range []string{"../", "../cgroup", "a/../b", "/sys/fs/cgroup"} {
+		if f, err := placementFD(name); err == nil {
+			f.Close()
+			t.Fatalf("accepted %q", name)
+		}
+	}
+	// A symlink to a real cgroup would pass the filesystem-magic check if the
+	// beneath/no-symlinks resolution policy were removed.
+	fake := t.TempDir()
+	if err := os.Symlink(h.config.CgroupRoot, filepath.Join(fake, "link")); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.Open(fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	original := h.cgroup
+	h.cgroup = root
+	defer func() { h.cgroup = original }()
+	if f, err := placementFD("link"); err == nil {
+		f.Close()
+		t.Fatal("accepted cgroup symlink")
+	}
+	if f, err := placementFD("."); err == nil {
+		f.Close()
+		t.Fatal("accepted ordinary filesystem as cgroup")
+	}
+}
+func TestHelperAuthorityRejectsWritableAssets(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("authority ownership checks require root")
+	}
+	h := helperFixture(t)
+	for _, path := range []string{h.config.Firecracker, h.config.Kernel} {
+		if err := os.Chmod(path, 0666); err != nil {
+			t.Fatal(err)
+		}
+		if other, err := openAuthority(); err == nil {
+			other.close()
+			t.Fatal("accepted writable asset")
+		}
+		if err := os.Chmod(path, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("SUDO_UID", "1005")
+	if other, err := openAuthority(); err == nil {
+		other.close()
+		t.Fatal("accepted foreign configured caller")
+	}
+	t.Setenv("SUDO_UID", "1004")
+	if err := h.slots.Chmod(0755); err != nil {
+		t.Fatal(err)
+	}
+	if other, err := openAuthority(); err == nil {
+		other.close()
+		t.Fatal("accepted listable slots directory")
+	}
+	if err := h.slots.Chmod(0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(h.config.StateDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if other, err := openAuthority(); err == nil {
+		other.close()
+		t.Fatal("accepted listable stateDir")
+	}
+}
+func TestHelperRejectsLegacyPathFlags(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("CLI authority checks require root")
+	}
+	_ = helperFixture(t)
+	previous := os.Args
+	defer func() { os.Args = previous }()
+	for _, flag := range []string{"dir", "disk", "binary", "kernel", "dest", "pid", "start", "cgroup", "cgroup-dev", "cgroup-ino", "index", "mem", "state", "spec"} {
+		os.Args = []string{"vmm-helper", "spawn", "--id", "vm", "--slot", strconv.Itoa(3), "--" + flag, "/tmp/foreign"}
+		if err := mainErr(); err == nil || !strings.Contains(err.Error(), "flag provided but not defined") {
+			t.Fatalf("legacy --%s was not rejected by the CLI: %v", flag, err)
+		}
+	}
+}
+func TestHelperDescriptorLookupsRejectMagiclinks(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("descriptor checks require root")
+	}
+	h := helperFixture(t)
+	p := nodeFile(t, h, "vms/vm/rootfs.ext4")
+	f, err := os.Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	link := filepath.Join(h.config.Home, "magic")
+	if err = os.Symlink("/proc/self/fd/"+strconv.Itoa(int(f.Fd())), link); err != nil {
+		t.Fatal(err)
+	}
+	if opened, err := beneath(h.home, "magic", unix.O_RDONLY, 0); err == nil {
+		opened.Close()
+		t.Fatal("magiclink accepted")
+	}
+}
+
+func TestHelperInternalRejectsPipe(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	if err = json.NewEncoder(w).Encode(42); err != nil {
+		t.Fatal(err)
+	}
+	var value int
+	if err = readChildRequest(r, &value); err == nil {
+		t.Fatal("pipe authorized internal child")
+	}
+}
+func TestHelperInternalRequiresRootSocketpair(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("root peer fixture requires root")
+	}
+	parent, child, err := requestSocket()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+	defer child.Close()
+	if err = json.NewEncoder(parent).Encode(42); err != nil {
+		t.Fatal(err)
+	}
+	var value int
+	if err = readChildRequest(child, &value); err != nil || value != 42 {
+		t.Fatalf("root socketpair refused: %d %v", value, err)
+	}
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(t.TempDir(), "named.sock"), Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	conn, err := net.DialUnix("unix", nil, listener.Addr().(*net.UnixAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	peer, err := listener.AcceptUnix()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	f, err := conn.File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err = json.NewEncoder(peer).Encode(42); err != nil {
+		t.Fatal(err)
+	}
+	if err = readChildRequest(f, &value); err == nil {
+		t.Fatal("named root service authorized internal child")
+	}
+}
+
+func TestHelperReservesOneSlotPerID(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("slot authority fixture requires root")
+	}
+	_ = helperFixture(t)
+	if err := reserveSlot(state{ID: "vm", Index: 4}); err == nil {
+		t.Fatal("duplicate id acquired another slot")
+	}
+	if err := reserveSlot(state{ID: "new", Index: 4}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reserveSlot(state{ID: "foreign", Index: 4}); err == nil {
+		t.Fatal("existing slot was overwritten")
+	}
+}
+
+func TestStateMountRequiresNosuidNoexec(t *testing.T) {
+	for _, flags := range []int64{0, unix.ST_NOSUID, unix.ST_NOEXEC} {
+		if err := validateStateMount(flags); err == nil {
+			t.Fatalf("unsafe mount flags %x accepted", flags)
+		}
+	}
+	if err := validateStateMount(unix.ST_NOSUID | unix.ST_NOEXEC | unix.ST_RDONLY); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProtectedHardlinksPolicy(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "protected_hardlinks")
+	previous := protectedHardlinksPath
+	protectedHardlinksPath = path
+	t.Cleanup(func() { protectedHardlinksPath = previous })
+	for _, value := range []string{"0\n", "2\n", "", "garbage\n"} {
+		if err := os.WriteFile(path, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := requireProtectedHardlinks(); err == nil {
+			t.Fatalf("accepted fs.protected_hardlinks=%q", value)
+		}
+	}
+	if err := os.WriteFile(path, []byte("1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := requireProtectedHardlinks(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHelperRejectsUnsafeStateMount(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("state mount fixtures require root")
+	}
+	for _, tc := range []struct {
+		name  string
+		flags uintptr
+	}{{"suid-exec", 0}, {"nosuid-exec", unix.MS_NOSUID}, {"suid-noexec", unix.MS_NOEXEC}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := helperFixture(t)
+			c := h.config
+			c.StateDir = t.TempDir()
+			if err := os.Chmod(c.StateDir, 0711); err != nil {
+				t.Fatal(err)
+			}
+			mountStateFixture(t, c.StateDir, tc.flags)
+			b, err := json.Marshal(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(jailConfigPath, b, 0644); err != nil {
+				t.Fatal(err)
+			}
+			other, err := openAuthority()
+			if other != nil {
+				other.close()
+			}
+			if err == nil || !strings.Contains(err.Error(), "nosuid,noexec") {
+				t.Fatalf("unsafe state mount accepted or wrong refusal: %v", err)
+			}
+		})
+	}
+}
+
+func TestHelperRejectsDisabledProtectedHardlinks(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("helper authority fixture requires root")
+	}
+	_ = helperFixture(t)
+	path := filepath.Join(t.TempDir(), "protected_hardlinks")
+	if err := os.WriteFile(path, []byte("0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	previous := protectedHardlinksPath
+	protectedHardlinksPath = path
+	t.Cleanup(func() { protectedHardlinksPath = previous })
+	other, err := openAuthority()
+	if other != nil {
+		other.close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "fs.protected_hardlinks must equal 1") {
+		t.Fatalf("disabled hardlink protection accepted or wrong refusal: %v", err)
+	}
+}

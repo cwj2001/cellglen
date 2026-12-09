@@ -1,0 +1,177 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"runtime"
+	"syscall"
+
+	"golang.org/x/sys/unix"
+)
+
+const jailBinary = "/firecracker"
+
+// Sources are detached bind mounts cloned from validated, pinned descriptors in
+// the parent. Inherited ordinary f_path mounts belong to the old namespace and
+// Linux refuses MS_BIND from them after CLONE_NEWNS. open_tree + move_mount
+// preserves descriptor authority without ever re-resolving a node/VMM path.
+type jailSpec struct {
+	ID, RootPath                                            string
+	Root, Out, Disk, Binary, Kernel, Mem, State, NetNS, UID int
+	Devices                                                 [4]int
+}
+
+func fdPath(fd int) string { return fmt.Sprintf("/proc/self/fd/%d", fd) }
+func cloneMount(source *os.File, readOnly bool) (*os.File, error) {
+	fd, err := unix.OpenTree(int(source.Fd()), "", unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC|unix.AT_EMPTY_PATH)
+	if err != nil {
+		return nil, fmt.Errorf("clone pinned mount %s: %w", source.Name(), err)
+	}
+	f := os.NewFile(uintptr(fd), "mount")
+	attr := unix.MountAttr{Propagation: unix.MS_PRIVATE}
+	if readOnly {
+		attr.Attr_set = unix.MOUNT_ATTR_RDONLY | unix.MOUNT_ATTR_NOSUID | unix.MOUNT_ATTR_NODEV
+	}
+	// A detached clone initially inherits shared propagation. Privatize it
+	// before attaching anything, or child mounts could propagate to the host.
+	err = unix.MountSetattr(fd, "", unix.AT_EMPTY_PATH, &attr)
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+func attachMount(source, target int) error {
+	return unix.MoveMount(source, "", target, "", unix.MOVE_MOUNT_F_EMPTY_PATH|unix.MOVE_MOUNT_T_EMPTY_PATH)
+}
+func enterJail(s jailSpec) error {
+	runtime.LockOSThread()
+	if err := unix.Setns(s.NetNS, unix.CLONE_NEWNET); err != nil {
+		return err
+	}
+	if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
+		return err
+	}
+	inherited := os.NewFile(uintptr(s.Root), "inherited-root")
+	root, err := absolute(s.RootPath, unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return err
+	}
+	// Only the configured fresh destination is reopened in this namespace; its
+	// identity must match the root mount pinned by spawn. No source uses a path.
+	before, err := statFile(inherited)
+	if err != nil {
+		root.Close()
+		return err
+	}
+	target, err := statFile(root)
+	if err != nil || before.Dev != target.Dev || before.Ino != target.Ino {
+		root.Close()
+		return errors.New("jail root identity changed")
+	}
+	err = attachMount(s.Root, int(root.Fd()))
+	root.Close()
+	if err != nil {
+		return fmt.Errorf("attach jail root: %w", err)
+	}
+	root, err = absolute(s.RootPath, unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	rootFD := int(root.Fd())
+	for _, d := range []struct {
+		name string
+		mode uint32
+		uid  int
+	}{{"dev", 0755, 0}, {"dev/net", 0755, 0}, {"restore", 0755, 0}, {"run", 0711, s.UID}, {"proc", 0555, 0}} {
+		if err = unix.Mkdirat(rootFD, d.name, d.mode); err != nil {
+			return err
+		}
+		f, e := beneath(root, d.name, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+		if e != nil {
+			return e
+		}
+		if d.uid != 0 {
+			e = f.Chown(d.uid, d.uid)
+		}
+		f.Close()
+		if e != nil {
+			return e
+		}
+	}
+	type entry struct {
+		source int
+		name   string
+		dir    bool
+	}
+	entries := []entry{{s.Devices[0], "dev/kvm", false}, {s.Devices[1], "dev/net/tun", false}, {s.Devices[2], "dev/null", false}, {s.Devices[3], "dev/urandom", false}, {s.Binary, "firecracker", false}, {s.Kernel, "kernel", false}, {s.Disk, "rootfs.ext4", false}, {s.Out, "out", true}}
+	if s.Mem != 0 {
+		entries = append(entries, entry{s.Mem, "restore/snapshot.mem", false}, entry{s.State, "restore/snapshot.state", false})
+	}
+	for _, e := range entries {
+		var target *os.File
+		if e.dir {
+			err = unix.Mkdirat(rootFD, e.name, 0700)
+			if err == nil {
+				target, err = beneath(root, e.name, unix.O_PATH|unix.O_DIRECTORY, 0)
+			}
+		} else {
+			target, err = beneath(root, e.name, unix.O_CREAT|unix.O_EXCL|unix.O_RDONLY, 0600)
+		}
+		if err != nil {
+			return err
+		}
+		err = attachMount(e.source, int(target.Fd()))
+		target.Close()
+		if err != nil {
+			return fmt.Errorf("attach %s: %w", e.name, err)
+		}
+	}
+	proc, err := beneath(root, "proc", unix.O_PATH|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	err = unix.Mount("proc", fdPath(int(proc.Fd())), "proc", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, "")
+	proc.Close()
+	if err != nil {
+		return err
+	}
+	if err = unix.Chdir(fdPath(rootFD)); err != nil {
+		return err
+	}
+	if err = unix.PivotRoot(".", "."); err != nil {
+		return fmt.Errorf("pivot_root: %w", err)
+	}
+	if err = unix.Unmount(".", unix.MNT_DETACH); err != nil {
+		return err
+	}
+	if err = unix.Chdir("/"); err != nil {
+		return err
+	}
+	if err = unix.CloseRange(3, ^uint(0), unix.CLOSE_RANGE_CLOEXEC); err != nil {
+		return err
+	}
+	for _, l := range []struct {
+		r   int
+		cur uint64
+	}{{unix.RLIMIT_NOFILE, 256}, {unix.RLIMIT_CORE, 0}} {
+		if err = unix.Setrlimit(l.r, &unix.Rlimit{Cur: l.cur, Max: l.cur}); err != nil {
+			return err
+		}
+	}
+	if err = syscall.Setgroups([]int{}); err != nil {
+		return err
+	}
+	if err = syscall.Setgid(s.UID); err != nil {
+		return err
+	}
+	if err = syscall.Setuid(s.UID); err != nil {
+		return err
+	}
+	if err = unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+		return err
+	}
+	return syscall.Exec(jailBinary, []string{jailBinary, "--api-sock", "/run/api.sock", "--id", s.ID}, []string{"PATH=/"})
+}

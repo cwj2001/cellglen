@@ -1,0 +1,790 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/imagespec"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
+)
+
+const observationTimeout = 2 * time.Second
+const placementCandidates = 4
+
+// executionRouter has no policy-store dependency. Its immutable owner directory
+// is a locator, never an authorization or lifecycle cache.
+type executionRouter struct {
+	mu                  sync.RWMutex
+	byID                map[string]*executionNode
+	byTag               map[string]*executionNode
+	eligible            []*executionNode
+	next                uint64
+	lease               time.Duration
+	selections          []selectionHint
+	selectionIndex      map[uint64]int
+	nextSelection       uint64
+	placementProfile    string
+	defaultProfile      imagespec.Profile
+	placementDefault    placementView
+	placementRecovery   placementView
+	placementTemplates  map[string]*placementView
+	placementOwners     [nodeagent.PlacementMaxNodes]*executionNode
+	placementOwnerCount int
+	cluster             string
+	closeOnce           sync.Once
+	closeCh             chan struct{}
+	closed              bool
+}
+type nodeRefreshFlight struct {
+	done      chan struct{}
+	admission bool
+	info      nodeagent.NodeInfo
+	recorded  bool
+	err       error
+}
+type executionNode struct {
+	config        core.NodeConfig
+	info          nodeagent.NodeInfo
+	service       nodeagent.Service
+	heartbeat     core.NodeHeartbeat
+	seen          time.Time
+	draining      bool
+	policyVersion uint64
+	maxSnapshots  int
+	// Expected PG custody is authorization, never a substitute for observed Info.
+	policyPoolIdentity       string
+	policyNativeHomeIdentity string
+	slot                     int
+	applyingPolicy           bool
+	policyUnknown            bool
+	// A proven directory/publication conflict requires rejoin, not action replay.
+	policyDirectoryInvalid bool
+	capabilityObserved     bool
+	outstanding            int
+	observationGeneration  uint64
+	refreshFlight          *nodeRefreshFlight
+	placement              placementObservation
+	placementOrdinal       uint8
+}
+
+type nodeObservationState struct {
+	seen               time.Time
+	capabilityObserved bool
+	generation         uint64
+	started            time.Time
+}
+
+func newExecutionRouter(lease time.Duration) *executionRouter {
+	return &executionRouter{
+		byID:    make(map[string]*executionNode),
+		byTag:   make(map[string]*executionNode),
+		lease:   lease,
+		closeCh: make(chan struct{}),
+	}
+}
+func (d *executionRouter) install(n *executionNode) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if old := d.byTag[n.info.RouteTag]; old != nil && old.info.Owner != n.info.Owner {
+		return errors.New("execution route collision")
+	}
+	if old := d.byID[n.config.ID]; old != nil && old.info.Owner != n.info.Owner {
+		return errors.New("execution owner changed; restart with trusted policy")
+	}
+	if d.placementProfile == "capacity-v1" {
+		if old := d.byID[n.config.ID]; old != nil {
+			n.placementOrdinal = old.placementOrdinal
+			if old != n {
+				d.removePlacementIndexes(old)
+			}
+		} else {
+			if d.placementOwnerCount == len(d.placementOwners) {
+				return errors.New("capacity-v1 execution owner directory is full")
+			}
+			n.placementOrdinal = uint8(d.placementOwnerCount)
+			d.placementOwnerCount++
+		}
+		d.placementOwners[n.placementOrdinal] = n
+	}
+	n.slot = -1
+	d.byID[n.config.ID], d.byTag[n.info.RouteTag] = n, n
+	// This envelope changes with policy application; it is not an original wire
+	// reply. Keep versioned placement only in its separately validated authority.
+	n.info.Placement = nil
+	d.updateEligible(n)
+	d.updatePlacementIndexes(n)
+	return nil
+}
+
+// Pure-router adapters have no PG custody scope. Production startup always
+// installs both expected pins; partial or mismatched scope cannot authorize an
+// observation, policy delivery or admission.
+func (n *executionNode) policyCustodyMatches(info *nodeagent.NodeInfo) bool {
+	if n.policyPoolIdentity == "" && n.policyNativeHomeIdentity == "" {
+		return true
+	}
+	return n.policyPoolIdentity != "" && n.policyNativeHomeIdentity != "" &&
+		info.PoolIdentity == n.policyPoolIdentity && info.NativeHomeIdentity == n.policyNativeHomeIdentity
+}
+
+func (n *executionNode) hasAnyTemplate() bool {
+	if n.config.TemplateID != "" {
+		return true
+	}
+	for _, t := range n.info.TemplateCatalog {
+		if t.Ready {
+			return true
+		}
+	}
+	return false
+}
+
+func (n *executionNode) templateFor(templateID string) (nodeagent.TemplateInfo, bool) {
+	if templateID == "" {
+		return nodeagent.TemplateInfo{}, false
+	}
+	if len(n.info.TemplateCatalog) > 0 {
+		for _, t := range n.info.TemplateCatalog {
+			if t.TemplateID == templateID {
+				if !t.Ready {
+					return nodeagent.TemplateInfo{}, false
+				}
+				if len(n.heartbeat.ReadyTemplates) > 0 && !slices.Contains(n.heartbeat.ReadyTemplates, templateID) {
+					return nodeagent.TemplateInfo{}, false
+				}
+				return t, true
+			}
+		}
+		return nodeagent.TemplateInfo{}, false
+	}
+	if n.config.TemplateID != "" && templateID == n.config.TemplateID {
+		if len(n.heartbeat.ReadyTemplates) > 0 && !slices.Contains(n.heartbeat.ReadyTemplates, templateID) {
+			return nodeagent.TemplateInfo{}, false
+		}
+		return nodeagent.TemplateInfo{
+			TemplateID: n.config.TemplateID,
+			Profile:    imagespec.Profile{CPUCount: n.config.CPUCount, MemoryMB: n.config.MemoryMB, DiskSizeMB: n.config.DiskSizeMB},
+			Ready:      true,
+		}, true
+	}
+	return nodeagent.TemplateInfo{}, false
+}
+
+func (n *executionNode) templates() []nodeagent.TemplateInfo {
+	if len(n.info.TemplateCatalog) > 0 {
+		out := make([]nodeagent.TemplateInfo, 0, len(n.info.TemplateCatalog))
+		for _, t := range n.info.TemplateCatalog {
+			if t.Ready && (len(n.heartbeat.ReadyTemplates) == 0 || slices.Contains(n.heartbeat.ReadyTemplates, t.TemplateID)) {
+				out = append(out, t)
+			}
+		}
+		return out
+	}
+	if n.config.TemplateID != "" && (len(n.heartbeat.ReadyTemplates) == 0 || slices.Contains(n.heartbeat.ReadyTemplates, n.config.TemplateID)) {
+		return []nodeagent.TemplateInfo{{
+			TemplateID: n.config.TemplateID,
+			Profile:    imagespec.Profile{CPUCount: n.config.CPUCount, MemoryMB: n.config.MemoryMB, DiskSizeMB: n.config.DiskSizeMB},
+			Ready:      true,
+		}}
+	}
+	return nil
+}
+
+func (n *executionNode) readyTemplateIDs() []string {
+	entries := n.templates()
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		out = append(out, entry.TemplateID)
+	}
+	return out
+}
+
+func (d *executionRouter) templateStatus(templateID string) (known bool, complete bool) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	complete = true
+	for _, n := range d.byID {
+		if !n.capabilityObserved {
+			complete = false
+		}
+		if _, ok := n.templateFor(templateID); ok {
+			known = true
+		}
+	}
+	return known, complete
+}
+
+func (d *executionRouter) nodeTemplate(n *executionNode, templateID string) (nodeagent.TemplateInfo, bool) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if n == nil || d.byID[n.config.ID] != n {
+		return nodeagent.TemplateInfo{}, false
+	}
+	return n.templateFor(templateID)
+}
+
+func (d *executionRouter) nodeDefaultCheckpointTemplate(n *executionNode) (string, imagespec.Profile, bool) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if n == nil || d.byID[n.config.ID] != n {
+		return "", imagespec.Profile{}, false
+	}
+	if n.config.TemplateID != "" && len(n.info.TemplateCatalog) <= 1 {
+		return n.config.TemplateID, imagespec.Profile{CPUCount: n.config.CPUCount, MemoryMB: n.config.MemoryMB, DiskSizeMB: n.config.DiskSizeMB}, true
+	}
+	return "", imagespec.Profile{}, true
+}
+
+func (d *executionRouter) updateEligible(n *executionNode) {
+	// Capacity is an advisory observation, not durable policy. Keep a fresh,
+	// non-cordoned owner selectable after its last advertised slot was full.
+	eligible := !n.draining && !n.policyUnknown && n.policyCustodyMatches(&n.info) && !n.seen.IsZero() && time.Since(n.seen) < d.lease && n.info.PolicyVersion == n.policyVersion && n.hasAnyTemplate()
+	if eligible && n.slot < 0 {
+		n.slot = len(d.eligible)
+		d.eligible = append(d.eligible, n)
+	}
+	if !eligible && n.slot >= 0 {
+		last := len(d.eligible) - 1
+		d.eligible[n.slot] = d.eligible[last]
+		d.eligible[n.slot].slot = n.slot
+		d.eligible = d.eligible[:last]
+		n.slot = -1
+	}
+}
+func (d *executionRouter) candidate(ctx context.Context) (*executionNode, error) {
+	node, _, err := d.selectCandidate(ctx, "", false, nil)
+	return node, err
+}
+
+func (d *executionRouter) candidateFor(ctx context.Context, templateID string) (*executionNode, error) {
+	node, _, err := d.selectCandidate(ctx, templateID, false, nil)
+	return node, err
+}
+
+// automaticCandidate acquires advisory work before the caller allocates identity.
+// Excluded owners have already conclusively refused this ordinary create.
+func (d *executionRouter) automaticCandidate(ctx context.Context, excluded []*executionNode) (*executionNode, func(), error) {
+	return d.selectCandidate(ctx, "", true, excluded)
+}
+
+func (d *executionRouter) automaticCandidateFor(ctx context.Context, templateID string, excluded []*executionNode) (*executionNode, func(), error) {
+	return d.selectCandidate(ctx, templateID, true, excluded)
+}
+
+func (d *executionRouter) selectCandidate(ctx context.Context, templateID string, tracked bool, excluded []*executionNode) (*executionNode, func(), error) {
+	d.mu.Lock()
+	if tracked {
+		d.expireSelections(time.Now())
+	}
+	var negative [placementCandidates]*executionNode
+	count := 0
+	var best *executionNode
+	start := d.next
+	if templateID != "" {
+		// Refresh lease eligibility before scanning so swap-removals cannot
+		// perturb the rotated pass over template-capable owners.
+		for index := len(d.eligible) - 1; index >= 0; index-- {
+			d.updateEligible(d.eligible[index])
+		}
+		matched := 0
+		total := len(d.eligible)
+		for offset := 0; offset < total && matched < placementCandidates; offset++ {
+			n := d.eligible[(start+uint64(offset))%uint64(total)]
+			d.next = start + uint64(offset) + 1
+			if slices.Contains(excluded, n) {
+				continue
+			}
+			if _, ok := n.templateFor(templateID); !ok {
+				continue
+			}
+			matched++
+			if n.heartbeat.Accepting {
+				if !tracked {
+					d.mu.Unlock()
+					return n, nil, nil
+				}
+				if n.outstanding == 0 {
+					complete, err := d.trackSelection(n)
+					d.mu.Unlock()
+					if err != nil {
+						return nil, nil, err
+					}
+					return n, complete, nil
+				}
+				if best == nil || n.outstanding < best.outstanding {
+					best = n
+				}
+				continue
+			}
+			negative[count] = n
+			count++
+		}
+	} else {
+		for attempt := 0; attempt < placementCandidates && len(d.eligible) > 0; attempt++ {
+			n := d.eligible[d.next%uint64(len(d.eligible))]
+			d.next++
+			d.updateEligible(n)
+			if n.slot < 0 || slices.Contains(excluded, n) {
+				continue
+			}
+			if n.heartbeat.Accepting {
+				if !tracked {
+					d.mu.Unlock()
+					return n, nil, nil
+				}
+				if n.outstanding == 0 {
+					complete, err := d.trackSelection(n)
+					d.mu.Unlock()
+					if err != nil {
+						return nil, nil, err
+					}
+					return n, complete, nil
+				}
+				if best == nil || n.outstanding < best.outstanding {
+					best = n
+				}
+				continue
+			}
+			duplicate := false
+			for _, previous := range negative[:count] {
+				duplicate = duplicate || previous == n
+			}
+			if !duplicate {
+				negative[count] = n
+				count++
+			}
+		}
+	}
+	if tracked {
+		d.next = start + 1
+	}
+	if best != nil {
+		complete, err := d.trackSelection(best)
+		d.mu.Unlock()
+		if err != nil {
+			return nil, nil, err
+		}
+		return best, complete, nil
+	}
+	d.mu.Unlock()
+	return d.probeCandidates(ctx, templateID, negative[:count], tracked, excluded)
+}
+
+func (d *executionRouter) probeCandidates(ctx context.Context, templateID string, negative []*executionNode, tracked bool, excluded []*executionNode) (*executionNode, func(), error) {
+	if len(negative) == 0 {
+		return nil, nil, errors.New("no accepting execution node")
+	}
+	// Only a wholly negative bounded sample needs an authority refresh. Probe
+	// concurrently outside the directory lock: one slow owner cannot delay a
+	// healthy answer or unrelated routing, and the whole sample has one budget.
+	probeCtx, cancel := context.WithTimeout(ctx, observationTimeout)
+	defer cancel()
+	type result struct {
+		node *executionNode
+		info nodeagent.NodeInfo
+		err  error
+	}
+	results := make(chan result, len(negative))
+	for _, n := range negative {
+		go func(n *executionNode) {
+			info, recorded, err := d.refreshNode(probeCtx, n, d.cluster, true)
+			if err == nil && !recorded {
+				err = errors.New("node observation does not admit work")
+			}
+			results <- result{node: n, info: info, err: err}
+		}(n)
+	}
+	for range len(negative) {
+		select {
+		case observed := <-results:
+			if observed.err == nil {
+				if !tracked {
+					if templateID != "" {
+						d.mu.RLock()
+						_, has := observed.node.templateFor(templateID)
+						d.mu.RUnlock()
+						if !has {
+							continue
+						}
+					}
+					return observed.node, nil, nil
+				}
+				d.mu.Lock()
+				d.expireSelections(time.Now())
+				// Only compare this bounded sample, including any owner whose
+				// newer observation arrived while its original probe was held.
+				// Selection and hint acquisition share this lock; a fast
+				// response cannot bypass fresh, less-busy accepting work.
+				var best *executionNode
+				for _, n := range negative {
+					d.updateEligible(n)
+					if n.slot < 0 || d.byID[n.config.ID] != n || !n.heartbeat.Accepting || slices.Contains(excluded, n) {
+						continue
+					}
+					if templateID != "" {
+						if _, ok := n.templateFor(templateID); !ok {
+							continue
+						}
+					}
+					if best == nil || n.outstanding < best.outstanding {
+						best = n
+					}
+				}
+				if best == nil {
+					d.mu.Unlock()
+					continue
+				}
+				complete, err := d.trackSelection(best)
+				d.mu.Unlock()
+				if err != nil {
+					return nil, nil, err
+				}
+				return best, complete, nil
+			}
+		case <-probeCtx.Done():
+			return nil, nil, errors.New("no accepting execution node")
+		}
+	}
+	return nil, nil, errors.New("no accepting execution node")
+}
+
+func (d *executionRouter) refreshAdmission(n *executionNode, info nodeagent.NodeInfo) bool {
+	start, ok := d.beginObservation(n)
+	if !ok {
+		return false
+	}
+	return d.refreshAdmissionObserved(n, info, start)
+}
+
+func (d *executionRouter) refreshAdmissionObserved(n *executionNode, info nodeagent.NodeInfo, start nodeObservationState) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if start.generation != n.observationGeneration {
+		return false
+	}
+	d.updateEligible(n)
+	if nodeagent.ValidatePlacementInfo(info) != nil || nodeagent.ValidateTemplateCatalog(info) != nil || n.slot < 0 || d.byID[n.config.ID] != n ||
+		info.Owner != n.info.Owner || info.RouteTag != n.info.RouteTag ||
+		!n.policyCustodyMatches(&info) ||
+		info.PoolIdentity == "" || (n.info.PoolIdentity != "" && info.PoolIdentity != n.info.PoolIdentity) ||
+		info.NativeHomeIdentity == "" || (n.info.NativeHomeIdentity != "" && info.NativeHomeIdentity != n.info.NativeHomeIdentity) ||
+		info.PortMin != n.config.PortMin || info.PortMax != n.config.PortMax ||
+		!slices.Equal(info.HTTPPorts, n.info.HTTPPorts) ||
+		info.PolicyVersion != n.policyVersion || info.MaxInstances != n.config.MaxInstances || info.MaxSnapshots != n.maxSnapshots {
+		n.placement.info = nil
+		d.updatePlacementIndexes(n)
+		return false
+	}
+	if n.config.TemplateID == "" && len(info.TemplateCatalog) == 0 {
+		return false
+	}
+	h := info.Heartbeat
+	if h.ID != n.config.ID || h.Incarnation != n.info.Owner.Incarnation ||
+		h.TemplateID != n.config.TemplateID || h.CPUCount != n.config.CPUCount ||
+		h.MemoryMB != n.config.MemoryMB || h.DiskSizeMB != n.config.DiskSizeMB || h.ActiveInstances < 0 {
+		return false
+	}
+	n.info.PoolIdentity = info.PoolIdentity
+	n.info.NativeHomeIdentity = info.NativeHomeIdentity
+	if info.TemplateCatalog != nil {
+		n.info.TemplateCatalog = slices.Clone(info.TemplateCatalog)
+	}
+	d.acceptPlacement(n, info, start, time.Now())
+	n.info.Diagnostics = info.Diagnostics
+	n.capabilityObserved = true
+	h.ReadyTemplates = slices.Clone(h.ReadyTemplates)
+	n.heartbeat = h
+	n.seen = time.Now()
+	d.updatePlacementIndexes(n)
+	d.updateEligible(n)
+	return n.slot >= 0 && h.Accepting
+}
+
+// recordObservation accepts only the currently installed, fully pinned owner.
+// Its result permits pending policy application, not admission: an old policy
+// response may identify that owner without renewing its admission evidence.
+func (d *executionRouter) recordObservation(n *executionNode, info nodeagent.NodeInfo, cluster string, start nodeObservationState) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if start.generation != n.observationGeneration {
+		return false
+	}
+	if d.byID[n.config.ID] != n || validateNodeInfo(n.config, info, cluster) != nil ||
+		info.Owner != n.info.Owner || info.RouteTag != n.info.RouteTag ||
+		!n.policyCustodyMatches(&info) ||
+		(n.info.PoolIdentity != "" && info.PoolIdentity != n.info.PoolIdentity) ||
+		(n.capabilityObserved && !slices.Equal(info.HTTPPorts, n.info.HTTPPorts)) ||
+		(n.info.NativeHomeIdentity != "" && info.NativeHomeIdentity != n.info.NativeHomeIdentity) {
+		if d.byID[n.config.ID] == n {
+			n.placement.info = nil
+			d.updatePlacementIndexes(n)
+		}
+		return false
+	}
+	// A registered owner unavailable at startup may establish missing pins, but
+	// an observation never replaces an existing owner, pool or native home.
+	n.info.PoolIdentity = info.PoolIdentity
+	n.info.NativeHomeIdentity = info.NativeHomeIdentity
+	if !n.capabilityObserved {
+		n.info.HTTPPorts = append([]int(nil), info.HTTPPorts...)
+	}
+	if info.TemplateCatalog != nil {
+		n.info.TemplateCatalog = slices.Clone(info.TemplateCatalog)
+	}
+	d.acceptPlacement(n, info, start, time.Now())
+	if n.seen == start.seen && n.capabilityObserved == start.capabilityObserved &&
+		info.PolicyVersion == n.info.PolicyVersion && info.PolicyVersion == n.policyVersion &&
+		info.MaxInstances == n.config.MaxInstances && info.MaxSnapshots == n.maxSnapshots {
+		h := info.Heartbeat
+		h.ReadyTemplates = slices.Clone(h.ReadyTemplates)
+		n.heartbeat = h
+		n.seen = time.Now()
+	}
+	// Static capabilities belong to the validated owner, not its applied policy.
+	// An owner unavailable at startup must relearn them before policy convergence.
+	n.info.Diagnostics = info.Diagnostics
+	n.capabilityObserved = true
+	d.updatePlacementIndexes(n)
+	// Info cannot prove the Draining payload or resolve unknown policy. Only
+	// policy application updates applied evidence; delayed Info cannot roll it
+	// back, clear guards, or overwrite observations that
+	// advanced after this request began, even within the same policy revision.
+	d.updateEligible(n)
+	return true
+}
+func (d *executionRouter) resolve(id string) (*executionNode, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if tag, ok := core.ExecutionIDTag(id); ok {
+		if n := d.byTag[tag]; n != nil {
+			return n, nil
+		}
+	}
+	return nil, nodeagent.ErrNotFound
+}
+func (d *executionRouter) nodes() []*executionNode {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	out := make([]*executionNode, 0, len(d.byID))
+	for _, n := range d.byID {
+		out = append(out, n)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].config.ID < out[j].config.ID })
+	return out
+}
+func (d *executionRouter) observe(h core.NodeHeartbeat) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n := d.byID[h.ID]
+	if n == nil || !n.policyCustodyMatches(&n.info) || h.Incarnation != n.info.Owner.Incarnation || h.TemplateID != n.config.TemplateID || h.CPUCount != n.config.CPUCount || h.MemoryMB != n.config.MemoryMB || h.DiskSizeMB != n.config.DiskSizeMB || h.ActiveInstances < 0 {
+		return errors.New("node identity or profile mismatch")
+	}
+	if len(h.ReadyTemplates) > nodeagent.PlacementMaxCatalogEntries {
+		return errors.New("node heartbeat template catalog exceeds bound")
+	}
+	for index, id := range h.ReadyTemplates {
+		if !identifier.MatchString(id) || (index > 0 && h.ReadyTemplates[index-1] >= id) {
+			return errors.New("node heartbeat template catalog invalid")
+		}
+		if len(n.info.TemplateCatalog) > 0 {
+			found := false
+			for _, t := range n.info.TemplateCatalog {
+				if t.TemplateID == id && t.Ready {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return errors.New("node heartbeat advertises unknown template")
+			}
+		} else if n.config.TemplateID == "" || id != n.config.TemplateID {
+			return errors.New("node heartbeat advertises unknown template")
+		}
+	}
+	h.ReadyTemplates = slices.Clone(h.ReadyTemplates)
+	n.heartbeat = h
+	n.seen = time.Now()
+	d.updatePlacementIndexes(n)
+	d.updateEligible(n)
+	return nil
+}
+
+// nodePolicyTarget pins the installed pointer, owner, custody and profile before
+// releasing the directory lock for an RPC. Delayed ACKs cannot authorize a
+// replacement, even if its desired revision happens to be the same.
+type nodePolicyTarget struct {
+	node       *executionNode
+	owner      core.ExecutionOwner
+	pool       string
+	home       string
+	config     core.NodeConfig
+	service    nodeagent.Service
+	policyPool string
+	policyHome string
+	pending    bool // Owns applyingPolicy; another concurrent RPC must not clear it.
+}
+
+func captureNodePolicyTarget(n *executionNode) nodePolicyTarget {
+	return nodePolicyTarget{node: n, owner: n.info.Owner, pool: n.info.PoolIdentity, home: n.info.NativeHomeIdentity, config: n.config, service: n.service, policyPool: n.policyPoolIdentity, policyHome: n.policyNativeHomeIdentity}
+}
+
+// matches requires the caller to hold the directory lock.
+func (target nodePolicyTarget) matches(d *executionRouter) bool {
+	n := target.node
+	return target.matchesOwner(d) && n.info.PoolIdentity == target.pool && n.info.NativeHomeIdentity == target.home &&
+		n.policyPoolIdentity == target.policyPool && n.policyNativeHomeIdentity == target.policyHome
+}
+
+// matchesOwner permits retaining durable desired policy before observed custody
+// is available. It does not authorize a node RPC or an applied projection.
+func (target nodePolicyTarget) matchesOwner(d *executionRouter) bool {
+	n := target.node
+	return n != nil && d.byID[target.config.ID] == n && n.config == target.config && n.info.Owner == target.owner
+}
+func (d *executionRouter) pendingPolicy(id string) (nodePolicyTarget, nodeagent.NodePolicy, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n := d.byID[id]
+	if n == nil || !n.policyCustodyMatches(&n.info) || n.policyUnknown || n.applyingPolicy || n.info.PolicyVersion == n.policyVersion {
+		return nodePolicyTarget{}, nodeagent.NodePolicy{}, false
+	}
+	n.applyingPolicy = true
+	target := captureNodePolicyTarget(n)
+	target.pending = true
+	return target, nodeagent.NodePolicy{Version: n.policyVersion, Draining: n.draining, MaxInstances: n.config.MaxInstances, MaxSnapshots: n.maxSnapshots}, true
+}
+func (d *executionRouter) finishPolicy(target nodePolicyTarget, p nodeagent.NodePolicy, err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n := target.node
+	if target.pending && n != nil {
+		n.applyingPolicy = false
+	}
+	if !target.matches(d) {
+		return
+	}
+	if err != nil || !n.policyCustodyMatches(&n.info) || n.policyUnknown || n.policyVersion != p.Version || n.draining != p.Draining ||
+		n.config.MaxInstances != p.MaxInstances || n.maxSnapshots != p.MaxSnapshots {
+		return
+	}
+	n.info.PolicyVersion = p.Version
+	n.info.MaxInstances, n.info.MaxSnapshots = p.MaxInstances, p.MaxSnapshots
+	// Application never renews seen or invents a fresh capacity observation.
+	d.updatePlacementIndexes(n)
+	d.updateEligible(n)
+}
+func (d *executionRouter) close() {
+	d.closeOnce.Do(func() {
+		d.mu.Lock()
+		d.closed = true
+		ch := d.closeCh
+		d.mu.Unlock()
+		if ch != nil {
+			close(ch)
+		}
+	})
+	for _, n := range d.nodes() {
+		n.service.Close()
+	}
+}
+
+// catalog has a single overall observation deadline and fixed worker count.
+// As before the authority cutover, only fully observed owners contribute to
+// this non-linearizable list. An unknown page never proves an object absent.
+func (d *executionRouter) catalog(ctx context.Context) ([]core.Instance, error) {
+	ctx, cancel := context.WithTimeout(ctx, observationTimeout)
+	defer cancel()
+	nodes := d.nodes()
+	jobs := make(chan *executionNode)
+	type result struct {
+		items []core.Instance
+		err   error
+	}
+	results := make(chan result, len(nodes))
+	var workers sync.WaitGroup
+	count := len(nodes)
+	if count > 8 {
+		count = 8
+	}
+	for range count {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for n := range jobs {
+				var items []core.Instance
+				cursor := ""
+				var err error
+				for {
+					var page nodeagent.InstancePage
+					page, err = n.service.Instances(ctx, nodeagent.CatalogRequest{Cursor: cursor, Limit: 256})
+					if err != nil {
+						break
+					}
+					items = append(items, page.Items...)
+					// Complete describes this observation, not exhaustion while
+					// a continuation cursor is present. Byte-bounded pages may
+					// advertise continuation independently of row count.
+					if page.NextCursor == "" {
+						if !page.Complete {
+							err = errors.New("incomplete node catalog")
+						}
+						break
+					}
+					if page.NextCursor <= cursor {
+						err = errors.New("non-advancing node catalog")
+						break
+					}
+					cursor = page.NextCursor
+					if ctx.Err() != nil {
+						err = ctx.Err()
+						break
+					}
+				}
+				results <- result{items, err}
+			}
+		}()
+	}
+	go func() {
+		defer close(jobs)
+		for _, n := range nodes {
+			select {
+			case jobs <- n:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	go func() { workers.Wait(); close(results) }()
+	var out []core.Instance
+	completed := 0
+collect:
+	for completed < len(nodes) {
+		select {
+		case r, ok := <-results:
+			if !ok {
+				break collect
+			}
+			completed++
+			if r.err == nil {
+				out = append(out, r.items...)
+			}
+		case <-ctx.Done():
+			break collect
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	return out, nil
+}

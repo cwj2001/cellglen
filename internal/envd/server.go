@@ -1,0 +1,722 @@
+// Copyright 2026 CellGlen contributors.
+// SPDX-License-Identifier: Apache-2.0
+
+// Package envd implements CellGlen's native pure-Go guest daemon speaking the
+// open E2B guest wire protocol (REST + ConnectRPC) and CellGlen host contracts.
+package envd
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"path"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	// DefaultVersion satisfies core.ValidEnvdVersion and official E2B 2.55.0
+	// JS/Python SDK semver capability gates (>= 0.5.7).
+	DefaultVersion = "0.10.0+cellglen.native1"
+
+	maxInitBodyBytes     = 2 << 20
+	maxRotationBodyBytes = 4096
+)
+
+// Config configures a native cellglen-envd Server instance.
+type Config struct {
+	Version              string
+	IsNotFC              bool
+	CgroupRoot           string
+	Debug                bool
+	PasswdPath           string
+	GroupPath            string
+	ProcRoot             string
+	DiskPath             string
+	StorageDir           string
+	HostsPath            string
+	BrokerCADir          string
+	SystemCABundlePath   string
+	StorageRunner        func(context.Context, time.Duration) error
+	StorageExpectedOwner func() (uint32, uint32)
+}
+
+// Server serves all guest REST and ConnectRPC endpoints.
+type Server struct {
+	cfg Config
+
+	shutdownCtx    context.Context
+	shutdownCancel context.CancelFunc
+
+	initialized    atomic.Bool
+	storageClaimed atomic.Bool
+	initLock       *ctxLock
+	tokens         tokenStore
+
+	defaultsMu    sync.RWMutex
+	defUser       string
+	defWorkdir    string
+	defEnvs       map[string]string
+	protectedEnvs map[string]string
+	brokerEnvKeys map[string]struct{}
+
+	users    userDB
+	cgroups  *cgroupManager
+	metrics  *metricsCollector
+	procs    *processManager
+	watchers *watcherRegistry
+
+	storageDir           string
+	hostsPath            string
+	brokerCADir          string
+	systemCABundlePath   string
+	storageRunner        func(context.Context, time.Duration) error
+	storageExpectedOwner func() (uint32, uint32)
+
+	reapStop chan struct{}
+	reapOnce sync.Once
+}
+
+// NewServer constructs a configured Server ready to serve requests immediately.
+func NewServer(cfg Config) *Server {
+	if cfg.Version == "" {
+		cfg.Version = DefaultVersion
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+
+	uDB := defaultUserDB()
+	if cfg.PasswdPath != "" {
+		uDB.passwdPath = cfg.PasswdPath
+	}
+	if cfg.GroupPath != "" {
+		uDB.groupPath = cfg.GroupPath
+	}
+
+	mc := newMetricsCollector()
+	if cfg.ProcRoot != "" {
+		mc.procRoot = cfg.ProcRoot
+		mc.prevCPU = readCPUSample(mc.procRoot + "/stat")
+	}
+	if cfg.DiskPath != "" {
+		mc.diskPath = cfg.DiskPath
+	}
+
+	cg := newCgroupManager(cfg.CgroupRoot)
+
+	// Capture inherited guest image environment defaults (excluding per-user
+	// session vars that must follow the selected execution user) and enforce
+	// protected E2B_SANDBOX mode.
+	initialEnvs := make(map[string]string)
+	for _, kv := range os.Environ() {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			continue
+		}
+		switch k {
+		case "HOME", "USER", "LOGNAME", "PWD", "SHLVL", "_":
+			continue
+		}
+		initialEnvs[k] = v
+	}
+	sandboxFlag := "true"
+	if cfg.IsNotFC {
+		sandboxFlag = "false"
+	}
+	protected := map[string]string{"E2B_SANDBOX": sandboxFlag}
+	for k, v := range protected {
+		initialEnvs[k] = v
+	}
+
+	storageDir := defaultStorageDir
+	if cfg.StorageDir != "" {
+		storageDir = cfg.StorageDir
+	}
+	hostsPath := defaultHostsPath
+	if cfg.HostsPath != "" {
+		hostsPath = cfg.HostsPath
+	}
+	brokerCADir := defaultBrokerCADir
+	if cfg.BrokerCADir != "" {
+		brokerCADir = cfg.BrokerCADir
+	}
+	systemCABundlePath := defaultSystemCABundlePath
+	if cfg.SystemCABundlePath != "" {
+		systemCABundlePath = cfg.SystemCABundlePath
+	}
+
+	s := &Server{
+		cfg:                  cfg,
+		shutdownCtx:          ctx,
+		shutdownCancel:       cancel,
+		initLock:             newCtxLock(),
+		defUser:              "user",
+		defWorkdir:           "",
+		defEnvs:              initialEnvs,
+		protectedEnvs:        protected,
+		users:                uDB,
+		cgroups:              cg,
+		metrics:              mc,
+		procs:                newProcessManager(cg),
+		watchers:             newWatcherRegistry(),
+		storageDir:           storageDir,
+		hostsPath:            hostsPath,
+		brokerCADir:          brokerCADir,
+		systemCABundlePath:   systemCABundlePath,
+		storageRunner:        cfg.StorageRunner,
+		storageExpectedOwner: cfg.StorageExpectedOwner,
+		reapStop:             make(chan struct{}),
+	}
+
+	if os.Getpid() == 1 {
+		go s.pid1ReapLoop()
+	}
+	return s
+}
+
+func (s *Server) pid1ReapLoop() {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.reapStop:
+			return
+		case <-ticker.C:
+			s.procs.reapOrphanedZombies()
+		}
+	}
+}
+
+// Close releases background watchers and terminates managed processes cleanly.
+func (s *Server) Close() {
+	s.reapOnce.Do(func() { close(s.reapStop) })
+	s.shutdownCancel()
+	s.watchers.closeAll()
+	s.procs.shutdownAll()
+}
+
+// Handler returns the root http.Handler routing REST and ConnectRPC requests.
+func (s *Server) Handler() http.Handler {
+	return http.HandlerFunc(s.serveHTTP)
+}
+
+func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	p := path.Clean("/" + r.URL.Path)
+
+	if strings.HasPrefix(p, "/process.Process/") {
+		s.handleProcessRPC(w, r, strings.TrimPrefix(p, "/process.Process/"))
+		return
+	}
+	if strings.HasPrefix(p, "/filesystem.Filesystem/") {
+		s.handleFilesystemRPC(w, r, strings.TrimPrefix(p, "/filesystem.Filesystem/"))
+		return
+	}
+
+	switch p {
+	case "/health":
+		if r.Method != http.MethodGet {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handleHealth(w, r)
+	case "/init":
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handleInit(w, r)
+	case "/identity/rotate":
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handleIdentityRotate(w, r)
+	case "/bootstrap/storage-v1":
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handleStorageBootstrap(w, r)
+	case "/broker/ca":
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handleBrokerCA(w, r)
+	case "/freeze":
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handleFreeze(w, r)
+	case "/unfreeze":
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handleUnfreeze(w, r)
+	case "/fsfreeze":
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handleFSFreeze(w, r, true)
+	case "/fsthaw":
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handleFSFreeze(w, r, false)
+	case "/collapse":
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handleCollapse(w, r)
+	case "/envs":
+		if r.Method != http.MethodGet {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handleGetEnvs(w, r)
+	case "/metrics":
+		if r.Method != http.MethodGet {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handleGetMetrics(w, r)
+	case "/files":
+		switch r.Method {
+		case http.MethodGet:
+			s.handleGetFiles(w, r)
+		case http.MethodPost:
+			s.handlePostFiles(w, r)
+		default:
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+	case "/files/compose":
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handlePostFilesCompose(w, r)
+	default:
+		writeJSONError(w, http.StatusNotFound, "not found")
+	}
+}
+
+func (s *Server) defaultUser() string {
+	s.defaultsMu.RLock()
+	defer s.defaultsMu.RUnlock()
+	if s.defUser == "" {
+		return "user"
+	}
+	return s.defUser
+}
+
+func (s *Server) resolveBaseDir(u UserInfo) string {
+	s.defaultsMu.RLock()
+	defUser := s.defUser
+	defWorkdir := s.defWorkdir
+	s.defaultsMu.RUnlock()
+	if defWorkdir != "" && u.Username == defUser {
+		return defWorkdir
+	}
+	return u.HomeDir
+}
+
+func (s *Server) copyDefaultEnvs() map[string]string {
+	s.defaultsMu.RLock()
+	defer s.defaultsMu.RUnlock()
+	out := make(map[string]string, len(s.defEnvs))
+	for k, v := range s.defEnvs {
+		out[k] = v
+	}
+	return out
+}
+
+func (s *Server) resolveRPCUser(r *http.Request) (UserInfo, error) {
+	name := ""
+	if basicUser, _, ok := r.BasicAuth(); ok && basicUser != "" {
+		name = basicUser
+	}
+	if name == "" {
+		name = s.defaultUser()
+	}
+	return s.users.lookupUser(name)
+}
+
+func (s *Server) resolveHTTPUser(r *http.Request, explicit string) (UserInfo, error) {
+	name := explicit
+	if name == "" {
+		name = r.URL.Query().Get("username")
+	}
+	if name == "" {
+		if basicUser, _, ok := r.BasicAuth(); ok && basicUser != "" {
+			name = basicUser
+		}
+	}
+	if name == "" {
+		name = s.defaultUser()
+	}
+	return s.users.lookupUser(name)
+}
+
+// ---- Core REST endpoints ----
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "")
+	w.Header().Set("X-Envd-Version", s.cfg.Version)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type initRequest struct {
+	AccessToken    *string           `json:"accessToken"`
+	DefaultUser    *string           `json:"defaultUser"`
+	DefaultWorkdir *string           `json:"defaultWorkdir"`
+	EnvVars        map[string]string `json:"envVars"`
+	Timestamp      *string           `json:"timestamp"`
+	HyperloopIP    *string           `json:"hyperloopIP"`
+	LifecycleID    *string           `json:"lifecycleID"`
+	CABundle       *string           `json:"caBundle"`
+	BrokerCA       string            `json:"brokerCA,omitempty"`
+	BrokerEnvVars  map[string]string `json:"brokerEnvVars,omitempty"`
+}
+
+func (s *Server) handleInit(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
+	w.Header().Set("Cache-Control", "no-store")
+
+	if err := s.initLock.Acquire(r.Context()); err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	defer s.initLock.Release()
+
+	// POST /init is strictly one-shot once initialized: unauthorized attempts get
+	// 401 so rotated/stale tokens cannot reinstall credentials, and repeat calls
+	// even with the current token get 409 Conflict.
+	if s.initialized.Load() {
+		tok := r.Header.Get(accessTokenHeader)
+		if !s.tokens.IsSet() || !s.tokens.Equals(tok) {
+			writeJSONError(w, http.StatusUnauthorized, "already initialized")
+			return
+		}
+		writeJSONError(w, http.StatusConflict, "already initialized")
+		return
+	}
+
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxInitBodyBytes))
+	defer wipeBytes(body)
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "init request too large")
+		} else {
+			writeJSONError(w, http.StatusBadRequest, "invalid init request")
+		}
+		return
+	}
+
+	var req initRequest
+	if len(bytes.TrimSpace(body)) > 0 {
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "malformed init JSON")
+			return
+		}
+	}
+
+	var brokerCAPEM []byte
+	if req.BrokerCA != "" {
+		var pemErr error
+		brokerCAPEM, pemErr = validateBrokerCAPEM(req.BrokerCA)
+		if pemErr != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid brokerCA certificate PEM")
+			return
+		}
+		if err := validateBrokerEnvVars(req.BrokerEnvVars); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	} else if len(req.BrokerEnvVars) > 0 {
+		writeJSONError(w, http.StatusBadRequest, "brokerEnvVars requires brokerCA")
+		return
+	}
+
+	if req.Timestamp != nil && *req.Timestamp != "" {
+		if ts, err := time.Parse(time.RFC3339Nano, *req.Timestamp); err == nil {
+			tv := unix.NsecToTimeval(ts.UnixNano())
+			_ = unix.Settimeofday(&tv) // Best-effort; non-fatal if EPERM outside guest root.
+		}
+	}
+
+	s.defaultsMu.Lock()
+	if req.DefaultUser != nil && *req.DefaultUser != "" {
+		s.defUser = *req.DefaultUser
+	}
+	if req.DefaultWorkdir != nil && *req.DefaultWorkdir != "" {
+		s.defWorkdir = *req.DefaultWorkdir
+	}
+	for k, v := range req.EnvVars {
+		if _, protected := s.protectedEnvs[k]; protected {
+			continue
+		}
+		s.defEnvs[k] = v
+	}
+	for k, v := range s.protectedEnvs {
+		s.defEnvs[k] = v
+	}
+	s.defaultsMu.Unlock()
+
+	if len(brokerCAPEM) > 0 {
+		if err := s.installBrokerCA(brokerCAPEM, req.BrokerEnvVars); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "failed installing broker CA")
+			return
+		}
+	}
+
+	if req.AccessToken != nil && *req.AccessToken != "" {
+		s.tokens.Set([]byte(*req.AccessToken))
+	}
+
+	s.initialized.Store(true)
+
+	w.Header().Set("X-Envd-Version", s.cfg.Version)
+	w.Header().Set("X-Envd-Process-Env-Mode", "explicit-v1")
+	w.Header().Set("X-Envd-Storage-Bootstrap", "transaction-v1")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleIdentityRotate(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
+	w.Header().Set("Cache-Control", "no-store")
+
+	previous := r.Header.Get(accessTokenHeader)
+	if previous == "" || !s.tokens.IsSet() || !s.tokens.Equals(previous) {
+		writeJSONError(w, http.StatusUnauthorized, "invalid current access token")
+		return
+	}
+	if !s.cfg.IsNotFC {
+		writeJSONError(w, http.StatusConflict, "credential rotation requires non-Firecracker mode")
+		return
+	}
+
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRotationBodyBytes))
+	defer wipeBytes(body)
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "rotation request body too large")
+		} else {
+			writeJSONError(w, http.StatusBadRequest, "invalid rotation request")
+		}
+		return
+	}
+
+	var req struct {
+		AccessToken *string `json:"accessToken"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid replacement access token")
+		return
+	}
+	var trailing any
+	if dec.Decode(&trailing) != io.EOF || req.AccessToken == nil || *req.AccessToken == "" {
+		writeJSONError(w, http.StatusBadRequest, "invalid replacement access token")
+		return
+	}
+	replacement := []byte(*req.AccessToken)
+	defer wipeBytes(replacement)
+
+	if err := s.initLock.Acquire(r.Context()); err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	defer s.initLock.Release()
+
+	if !s.tokens.IsSet() || !s.tokens.Equals(previous) {
+		writeJSONError(w, http.StatusUnauthorized, "invalid current access token")
+		return
+	}
+	if s.tokens.Equals(string(replacement)) {
+		writeJSONError(w, http.StatusBadRequest, "replacement must differ from the current access token")
+		return
+	}
+
+	s.tokens.Set(replacement)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleFreeze(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !s.authorizeHTTP(r, "") {
+		writeJSONError(w, http.StatusUnauthorized, "invalid access token")
+		return
+	}
+	q := r.URL.Query()
+	mode := q.Get("mode")
+	if mode != "" && mode != "legacy" && mode != "hierarchy" {
+		writeJSONError(w, http.StatusBadRequest, "invalid freeze mode")
+		return
+	}
+	maxCgroups := 0
+	if raw := q.Get("maxCgroups"); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid maxCgroups")
+			return
+		}
+		maxCgroups = v
+	}
+	var maxWait time.Duration
+	hasWait := false
+	if raw := q.Get("maxWaitMs"); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid maxWaitMs")
+			return
+		}
+		if v > 0 {
+			maxWait = time.Duration(v) * time.Millisecond
+			hasWait = true
+		}
+	}
+
+	res, err := s.cgroups.Freeze(r.Context(), mode, maxCgroups, maxWait)
+	if err != nil {
+		if errors.Is(err, errFreezeLockHeld) {
+			writeJSONError(w, http.StatusServiceUnavailable, "freeze lock is held by another operation")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "freeze failed")
+		return
+	}
+	if !hasWait {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleUnfreeze(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !s.authorizeHTTP(r, "") {
+		writeJSONError(w, http.StatusUnauthorized, "invalid access token")
+		return
+	}
+	if err := s.cgroups.Unfreeze(r.Context()); err != nil {
+		if errors.Is(err, errFreezeLockHeld) {
+			writeJSONError(w, http.StatusServiceUnavailable, "freeze lock is held by another operation")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "unfreeze failed")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleFSFreeze(w http.ResponseWriter, r *http.Request, freeze bool) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !s.authorizeHTTP(r, "") {
+		writeJSONError(w, http.StatusUnauthorized, "invalid access token")
+		return
+	}
+	if !s.cgroups.mu.TryLock() {
+		writeJSONError(w, http.StatusServiceUnavailable, "freeze lock is held by another operation")
+		return
+	}
+	defer s.cgroups.mu.Unlock()
+
+	const (
+		ioctlFIFREEZE = 0xC0045877
+		ioctlFITHAW   = 0xC0045878
+	)
+	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "cannot open root filesystem")
+		return
+	}
+	defer unix.Close(fd)
+
+	req := uint(ioctlFITHAW)
+	if freeze {
+		req = ioctlFIFREEZE
+	}
+	if err := unix.IoctlSetInt(fd, req, 0); err != nil {
+		// FIFREEZE returns EBUSY when already frozen; FITHAW returns EINVAL when already thawed.
+		if (freeze && errors.Is(err, unix.EBUSY)) || (!freeze && errors.Is(err, unix.EINVAL)) {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "filesystem freeze/thaw ioctl failed")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleCollapse(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !s.authorizeHTTP(r, "") {
+		writeJSONError(w, http.StatusUnauthorized, "invalid access token")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int64{
+		"regions":     0,
+		"chunks":      0,
+		"collapsed":   0,
+		"alreadyHuge": 0,
+		"skipped":     0,
+		"elapsedMs":   0,
+	})
+}
+
+func (s *Server) handleGetEnvs(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !s.authorizeHTTP(r, "") {
+		writeJSONError(w, http.StatusUnauthorized, "invalid access token")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.copyDefaultEnvs())
+}
+
+func (s *Server) handleGetMetrics(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !s.authorizeHTTP(r, "") {
+		writeJSONError(w, http.StatusUnauthorized, "invalid access token")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.metrics.Collect())
+}
+
+// ---- JSON response helpers ----
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(struct {
+		Message string `json:"message"`
+		Code    int    `json:"code"`
+	}{
+		Message: msg,
+		Code:    status,
+	})
+}

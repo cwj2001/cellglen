@@ -1,0 +1,143 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"golang.org/x/sys/unix"
+)
+
+type firstExecutionAPI func(context.Context, string, any) error
+
+func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, mode string, inventory []netip.Addr, api firstExecutionAPI) error {
+	if s.ExecutionStarted {
+		return errors.New("guest execution already started")
+	}
+	if mode != "cold" && mode != "load" || (mode == "load") != (s.SnapshotID != "") {
+		return errors.New("boot mode does not match recorded spawn")
+	}
+	if err := s.SpawnConfiguration.Validate(mode == "load", c.MaxCaptureMiB); err != nil {
+		return err
+	}
+	if err := authorizeSlotBoot(c, s, inventory); err != nil {
+		return err
+	}
+	if mode == "load" {
+		return api(ctx, "/snapshot/load", map[string]any{"snapshot_path": "/restore/snapshot.state", "mem_backend": map[string]any{"backend_path": "/restore/snapshot.mem", "backend_type": "File"}, "enable_diff_snapshots": false, "resume_vm": true, "network_overrides": []any{map[string]any{"iface_id": "eth0", "host_dev_name": "tap0"}}})
+	}
+	configuration := s.SpawnConfiguration
+	for _, request := range []struct {
+		path string
+		body any
+	}{
+		{"/machine-config", map[string]any{"vcpu_count": configuration.VCPUs, "mem_size_mib": configuration.MemoryMiB}},
+		{"/boot-source", map[string]any{"kernel_image_path": firecracker.JailKernel, "boot_args": configuration.BootArgs}},
+		{"/drives/rootfs", map[string]any{"drive_id": "rootfs", "path_on_host": firecracker.JailDisk, "is_root_device": true, "is_read_only": false}},
+		{"/network-interfaces/eth0", map[string]any{"iface_id": "eth0", "host_dev_name": "tap0", "guest_mac": fmt.Sprintf("02:fc:00:00:%02x:%02x", s.Index>>8, s.Index&255)}},
+		{"/actions", map[string]any{"action_type": "InstanceStart"}},
+	} {
+		if err := api(ctx, request.path, request.body); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func boot(s state, mode string) (result error) {
+	if s.ExecutionStarted {
+		return errors.New("guest execution already started")
+	}
+	// Any failure after monitor spawn retains exact custody and kills that monitor;
+	// its API socket is never exposed to the node on a half-completed boot.
+	defer func() {
+		if result != nil {
+			result = errors.Join(result, firecracker.KillIdentity(s.VMM))
+		}
+	}()
+	if alive, err := live(s.VMM); err != nil || !alive {
+		return errors.New("recorded VMM unavailable before first execution")
+	}
+	if err := inspectNetwork(s); err != nil {
+		return err
+	}
+	root, err := beneath(current.vms, s.ID+"/root", unix.O_PATH|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	run, err := beneath(root, "run", unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	defer run.Close()
+	if err := setOwnerMode(run, 0, 0, 0755); err != nil {
+		return err
+	}
+	socket, err := beneath(run, "api.sock", unix.O_PATH, 0)
+	if err != nil {
+		return err
+	}
+	defer socket.Close()
+	status, err := statFile(socket)
+	if err != nil || status.Mode&unix.S_IFMT != unix.S_IFSOCK || status.Uid != 0 || status.Mode&0077 != 0 {
+		return errors.New("preboot API socket is not root-only")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", fmt.Sprintf("/proc/self/fd/%d/api.sock", run.Fd()))
+	}}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	api := func(ctx context.Context, path string, body any) error {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		request, err := http.NewRequestWithContext(ctx, http.MethodPut, "http://firecracker"+path, bytes.NewReader(raw))
+		if err != nil {
+			return err
+		}
+		request.Header.Set("Content-Type", "application/json")
+		response, err := client.Do(request)
+		if err != nil {
+			return errors.New("first-execution API unavailable")
+		}
+		defer response.Body.Close()
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+		if response.StatusCode != 204 {
+			return errors.New("first-execution API refused")
+		}
+		return nil
+	}
+	return currentBootPolicy(func(configuration firecracker.JailConfig) error {
+		inventory, err := hostAddresses()
+		if err != nil {
+			return err
+		}
+		if err := executeFirstGuest(ctx, configuration, s, mode, inventory, api); err != nil {
+			return err
+		}
+		s.ExecutionStarted = true
+		if err := save(s); err != nil {
+			return err
+		}
+		if err := os.Chmod(fmt.Sprintf("/proc/self/fd/%d", socket.Fd()), 0600); err != nil {
+			return err
+		}
+		if err := unix.Fchownat(int(socket.Fd()), "", configuration.NodeUID, current.gid, unix.AT_EMPTY_PATH); err != nil {
+			return err
+		}
+		return nil
+	})
+}

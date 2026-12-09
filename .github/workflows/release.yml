@@ -1,0 +1,129 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version label (defaults to git describe)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-release:
+    name: build-linux-amd64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CGO_ENABLED: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.26.8'
+          cache: true
+      - name: Resolve and validate release version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            version="$REF_NAME"
+          elif [[ -n "$INPUT_VERSION" ]]; then
+            version="$INPUT_VERSION"
+          else
+            version="$(git describe --tags --always)"
+          fi
+          if [[ ! "$version" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,63}$ ]]; then
+            echo "error: invalid release version label: $version" >&2
+            exit 2
+          fi
+          printf 'RELEASE_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
+      - name: Verify Go vet baseline
+        run: go vet ./...
+      - name: Build reproducible Linux/amd64 release archive
+        env:
+          RELEASE_VERSION: ${{ env.RELEASE_VERSION }}
+        run: |
+          set -euo pipefail
+          bash scripts/build-release.sh \
+            --version "$RELEASE_VERSION" \
+            --out-dir "$RUNNER_TEMP/cellglen-release"
+      - name: Verify archive checksums and installer dry-run
+        env:
+          RELEASE_VERSION: ${{ env.RELEASE_VERSION }}
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/cellglen-release/cellglen-${RELEASE_VERSION}-linux-amd64.tar.gz"
+          checksums="$RUNNER_TEMP/cellglen-release/SHA256SUMS"
+          bash -n scripts/build-release.sh scripts/install.sh
+          bash scripts/install.sh \
+            --dry-run \
+            --archive "$archive" \
+            --checksums "$checksums" \
+            --prefix /usr/local
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cellglen-${{ env.RELEASE_VERSION }}-linux-amd64
+          retention-days: 30
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/cellglen-release/cellglen-${{ env.RELEASE_VERSION }}-linux-amd64.tar.gz
+            ${{ runner.temp }}/cellglen-release/SHA256SUMS
+
+  publish-tag-release:
+    name: publish-github-release
+    needs: build-release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    env:
+      CGO_ENABLED: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.26.8'
+          cache: true
+      - name: Build and publish tagged GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG_NAME" =~ ^v[0-9A-Za-z][0-9A-Za-z._+-]{0,62}$ ]]; then
+            echo "error: invalid tag name: $TAG_NAME" >&2
+            exit 2
+          fi
+          out_dir="$RUNNER_TEMP/cellglen-release-publish"
+          bash scripts/build-release.sh \
+            --version "$TAG_NAME" \
+            --out-dir "$out_dir"
+          archive="$out_dir/cellglen-${TAG_NAME}-linux-amd64.tar.gz"
+          checksums="$out_dir/SHA256SUMS"
+          bash scripts/install.sh --dry-run --archive "$archive" --checksums "$checksums"
+          gh release create "$TAG_NAME" \
+            "$archive" \
+            "$checksums" \
+            --title "CellGlen $TAG_NAME" \
+            --generate-notes

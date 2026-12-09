@@ -1,0 +1,116 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+)
+
+// Schema creation is the only schema-wide serialization point. The advisory
+// transaction lock is released before serving; it is never a dispatch or
+// controller-leadership lock. Runtime reservation locking is node-local.
+func migrate(ctx context.Context, db *sql.DB, schema string) error {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return databaseError(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1,0))", "cellglen-schema:"+schema); err != nil {
+		return databaseError(err)
+	}
+	if _, err = tx.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS "`+schema+`"`); err != nil {
+		return databaseError(err)
+	}
+	if _, err = tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_version (singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL, identity_token TEXT NOT NULL)`); err != nil {
+		return databaseError(err)
+	}
+	var version int
+	var identity string
+	err = tx.QueryRowContext(ctx, "SELECT version,identity_token FROM schema_version WHERE singleton=1").Scan(&version, &identity)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return databaseError(err)
+	}
+	if err == nil && ((version < 2 || version > 4) || identity == "") {
+		return errors.New("unsupported or incomplete PostgreSQL store schema version")
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		if _, err = tx.ExecContext(ctx, `CREATE TABLE cluster_nodes (
+ id TEXT PRIMARY KEY,address TEXT NOT NULL,template_id TEXT NOT NULL,max_instances INTEGER NOT NULL CHECK(max_instances>0),
+ port_min INTEGER NOT NULL,port_max INTEGER NOT NULL,cpu INTEGER NOT NULL,memory INTEGER NOT NULL,disk INTEGER NOT NULL,
+ incarnation TEXT NOT NULL DEFAULT '',state TEXT NOT NULL DEFAULT 'joining');
+CREATE TABLE cluster_policy_metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+CREATE TABLE node_policy (
+ node_id TEXT PRIMARY KEY REFERENCES cluster_nodes(id),version BIGINT NOT NULL CHECK(version>0),pool_identity TEXT NOT NULL,
+ native_home_identity TEXT NOT NULL DEFAULT '',max_snapshots INTEGER NOT NULL DEFAULT 0 CHECK(max_snapshots>=0)
+);`); err != nil {
+			return databaseError(err)
+		}
+		token := make([]byte, 32)
+		if _, err = rand.Read(token); err != nil {
+			return errors.New("cannot create PostgreSQL schema identity")
+		}
+		if _, err = tx.ExecContext(ctx, "INSERT INTO schema_version(singleton,version,identity_token) VALUES(1,2,$1)", hex.EncodeToString(token)); err != nil {
+			return databaseError(err)
+		}
+		version = 2
+	}
+	// PG2 -> PG3 is a stopped, coordinated serving-binary upgrade. The version
+	// gate rejects older binaries on restart; it does not fence already running
+	// PG2 writers. The schema identity remains unchanged.
+	if version < 3 {
+		if _, err = tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS node_policy_actions (
+ action_id TEXT NOT NULL,cluster_id TEXT NOT NULL,node_id TEXT NOT NULL,incarnation TEXT NOT NULL,
+ expected_revision BIGINT NOT NULL CHECK(expected_revision>0),
+ request_state TEXT NOT NULL CHECK(request_state IN ('ready','draining')),
+ request_max_instances INTEGER NOT NULL CHECK(request_max_instances>0),
+ request_max_snapshots INTEGER NOT NULL CHECK(request_max_snapshots>0),
+ generation BIGINT NOT NULL CHECK(generation=1),pool_identity TEXT NOT NULL,native_home_identity TEXT NOT NULL,
+ decision TEXT NOT NULL CHECK(decision IN ('committed','refused')),reason TEXT NOT NULL,
+ policy_revision BIGINT NOT NULL,policy_draining BOOLEAN NOT NULL,
+ policy_max_instances INTEGER NOT NULL,policy_max_snapshots INTEGER NOT NULL,
+ applied BOOLEAN NOT NULL DEFAULT false,PRIMARY KEY(cluster_id,action_id),
+ CHECK((decision='committed' AND reason='' AND pool_identity<>'' AND native_home_identity<>'' AND
+        policy_revision>0 AND policy_max_instances=request_max_instances AND
+        policy_max_snapshots=request_max_snapshots AND policy_draining=(request_state='draining')) OR
+       (decision='refused' AND reason IN ('node_not_found','owner_unavailable','owner_conflict','lease_not_fresh',
+        'revision_conflict','limits_conflict','invalid_policy') AND policy_revision=0 AND
+        NOT policy_draining AND policy_max_instances=0 AND policy_max_snapshots=0 AND NOT applied))
+);
+UPDATE schema_version SET version=3 WHERE singleton=1;`); err != nil {
+			return databaseError(err)
+		}
+	}
+	// PG3 -> PG4 also requires every older controller to be stopped. The
+	// restart gate cannot fence an already-running pre-publication writer.
+	// Immutable history is the sole publication revision authority.
+	if version < 4 {
+		if _, err = tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS configuration_publications (
+ revision BIGINT PRIMARY KEY CHECK(revision>0),
+ previous_revision BIGINT NOT NULL CHECK(previous_revision>=0 AND previous_revision=revision-1),
+ id TEXT NOT NULL CHECK(length(id)=64),
+ configuration TEXT NOT NULL,
+ UNIQUE(previous_revision,id)
+);
+UPDATE schema_version SET version=4 WHERE singleton=1;`); err != nil {
+			return databaseError(err)
+		}
+	}
+	for _, query := range []string{
+		"SELECT " + policyNodeColumns + " FROM cluster_nodes LIMIT 0",
+		"SELECT key,value FROM cluster_policy_metadata LIMIT 0",
+		"SELECT node_id,version,pool_identity,native_home_identity,max_snapshots FROM node_policy LIMIT 0",
+		"SELECT " + policyActionColumns + " FROM node_policy_actions a LIMIT 0",
+		"SELECT " + publicationColumns + " FROM configuration_publications LIMIT 0",
+	} {
+		rows, err := tx.QueryContext(ctx, query)
+		if err != nil {
+			return databaseError(err)
+		}
+		if err = rows.Close(); err != nil {
+			return databaseError(err)
+		}
+	}
+	return databaseError(tx.Commit())
+}

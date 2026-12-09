@@ -1,0 +1,9 @@
+flowchart TB
+    accTitle: Create a sandbox, then use its handle
+    accDescr: These are conceptual request stages, not API states. The application creates through the controller with its management key. The node records and provisions the sandbox. When an SDK descriptor is available, the returned handle uses a sandbox token through a data proxy. The same owning node checks the token and effective expiry before commands and files reach the guest. Descriptor refusal after accepted execution is not permission to create a replacement.
+    %% Sources: internal/server/server.go:214-227,274-279,351-388; internal/server/proxy.go:8-15; internal/nodeagent/agent.go:354-388
+    create["Create: apiUrl<br/>Controller + API key"] --> node["Node accepts<br/>and starts guest"]
+    node -->|"ID + token"| handle["SDK handle"]
+    handle -->|"sandboxUrl"| proxy["Data proxy<br/>or gateway"]
+    proxy --> owner["Owning node<br/>token + effective expiry"]
+    owner --> guest["Guest envd"]

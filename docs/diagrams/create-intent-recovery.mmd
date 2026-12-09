@@ -1,0 +1,10 @@
+flowchart TD
+    accTitle: Recover one saved create intent
+    accDescr: Save the full owner, key and spec before POST. With a descriptor, GET observes the same operation. With no reply, identical POST reentry queries that identity first and submits only after confirmed absence. Both paths preserve original owner and lifetime.
+    save["Save full request<br/>Owner, key and spec"] --> post["POST create intent"]
+    post --> reply{"Descriptor saved?"}
+    reply -->|Yes| get["GET saved descriptor<br/>Read only"]
+    reply -->|No reply| reenter["POST identical<br/>saved request"]
+    reenter --> query["Query same operation first<br/>Submit only after absence"]
+    get --> result["Read acceptance and state<br/>Keep original identity"]
+    query --> result

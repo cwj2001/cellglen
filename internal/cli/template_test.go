@@ -1,0 +1,563 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/cwj2001/cellglen/internal/fctemplate"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+)
+
+func setupTemplateStubFixture(t *testing.T, _ string) (dir, recipeDir, unusedStub, helperFile, envdFile string) {
+	t.Helper()
+	dir = t.TempDir()
+	recipeDir = filepath.Join(dir, "recipe")
+	if err := os.Mkdir(recipeDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(recipeDir, "Dockerfile"), []byte("FROM alpine:3.23\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(recipeDir, "init.sh"), []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	helperFile = filepath.Join(dir, "vmm-helper")
+	envdFile = filepath.Join(dir, "envd")
+	if err := os.WriteFile(helperFile, []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(envdFile, []byte("envd-bytes"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	return dir, recipeDir, "", helperFile, envdFile
+}
+
+func writeValidSyntheticTemplate(opts fctemplate.BuildOptions) error {
+	if err := os.MkdirAll(opts.Out, 0755); err != nil {
+		return err
+	}
+	writeArt := func(name string, data []byte) (int64, string, error) {
+		if err := os.WriteFile(filepath.Join(opts.Out, name), data, 0644); err != nil {
+			return 0, "", err
+		}
+		sum := sha256.Sum256(data)
+		return int64(len(data)), hex.EncodeToString(sum[:]), nil
+	}
+	rsz, rsha, err := writeArt("rootfs.ext4", make([]byte, opts.DiskMiB*1024*1024))
+	if err != nil {
+		return err
+	}
+	msz, msha, err := writeArt("snapshot.mem", []byte("snapshot-mem-content"))
+	if err != nil {
+		return err
+	}
+	ssz, ssha, err := writeArt("snapshot.state", []byte("snapshot-state-content"))
+	if err != nil {
+		return err
+	}
+	pin := strings.Repeat("a", 64)
+	manifest := fctemplate.Manifest{
+		Schema:              fctemplate.Schema,
+		VCPUs:               opts.VCPUs,
+		MemMiB:              opts.Memory,
+		DiskSizeMB:          opts.DiskMiB,
+		DrivePath:           firecracker.JailDisk,
+		FirecrackerSHA256:   pin,
+		KernelSHA256:        pin,
+		EnvdSHA256:          pin,
+		RootfsSHA256:        rsha,
+		RootfsBytes:         rsz,
+		SnapshotMemSHA256:   msha,
+		SnapshotMemBytes:    msz,
+		SnapshotStateSHA256: ssha,
+		SnapshotStateBytes:  ssz,
+	}
+	b, err := json.Marshal(manifest)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(opts.Out, "template.json"), b, 0644)
+}
+
+func TestTemplateBuildDryRunAndInProcessExecution(t *testing.T) {
+	var called bool
+	var captured fctemplate.BuildOptions
+	origBuild := templateBuildFunc
+	templateBuildFunc = func(_ context.Context, opts fctemplate.BuildOptions) error {
+		called = true
+		captured = opts
+		return writeValidSyntheticTemplate(opts)
+	}
+	t.Cleanup(func() { templateBuildFunc = origBuild })
+
+	dir, recipeDir, _, helperFile, envdFile := setupTemplateStubFixture(t, "")
+	outDir := filepath.Join(dir, "tpl-python")
+
+	// 1. Dry-run validates and prints plan without invoking in-process builder.
+	var out, diag bytes.Buffer
+	code := Run(context.Background(), []string{
+		"-o", "json", "template", "build",
+		"--id", "python-312",
+		"--image", "python:3.12-alpine",
+		"--out", outDir,
+		"--helper", helperFile,
+		"--envd", envdFile,
+		"--source", recipeDir,
+		"--slot", "7",
+		"--vcpus", "2",
+		"--memory", "512",
+		"--disk-size-mib", "1",
+		"--dry-run",
+	}, bytes.NewReader(nil), &out, &diag)
+	if code != 0 {
+		t.Fatalf("dry-run failed: code=%d out=%s diag=%s", code, out.String(), diag.String())
+	}
+	if called {
+		t.Fatal("dry-run unexpectedly invoked templateBuildFunc")
+	}
+	var env struct {
+		Status string              `json:"status"`
+		Data   templateBuildResult `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &env); err != nil {
+		t.Fatalf("decode dry-run json: %v", err)
+	}
+	if !env.Data.DryRun || env.Data.BaseImage != "python:3.12-alpine" || env.Data.WorkerTemplate.ID != "python-312" {
+		t.Fatalf("unexpected dry-run result: %+v", env.Data)
+	}
+
+	// 2. Real in-process execution verifies template.json + artifact SHA256s + identity.
+	out.Reset()
+	diag.Reset()
+	code = Run(context.Background(), []string{
+		"-o", "json", "template", "build",
+		"--id", "python-312",
+		"--image", "python:3.12-alpine",
+		"--out", outDir,
+		"--helper", helperFile,
+		"--envd", envdFile,
+		"--source", recipeDir,
+		"--slot", "7",
+		"--vcpus", "2",
+		"--memory", "512",
+		"--disk-size-mib", "1",
+	}, bytes.NewReader(nil), &out, &diag)
+	if code != 0 {
+		t.Fatalf("template build failed: code=%d out=%s diag=%s", code, out.String(), diag.String())
+	}
+	var buildEnv struct {
+		Status string              `json:"status"`
+		Data   templateBuildResult `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &buildEnv); err != nil {
+		t.Fatalf("decode build json: %v", err)
+	}
+	if buildEnv.Data.ManifestSchema != fctemplate.Schema || len(buildEnv.Data.ManifestIdentity) != sha256.Size*2 {
+		t.Fatalf("unexpected verified manifest metadata: %+v", buildEnv.Data)
+	}
+	if !called || captured.BaseImage != "python:3.12-alpine" || captured.Slot != 7 || captured.VCPUs != 2 || captured.WithS3FS {
+		t.Fatalf("unexpected in-process build opts: %+v", captured)
+	}
+
+	// 3. Re-running against existing template.json MUST refuse!
+	out.Reset()
+	diag.Reset()
+	code = Run(context.Background(), []string{
+		"-o", "json", "template", "build",
+		"--id", "python-312",
+		"--out", outDir,
+		"--helper", helperFile,
+		"--envd", envdFile,
+		"--source", recipeDir,
+	}, bytes.NewReader(nil), &out, &diag)
+	if code != 2 || !strings.Contains(out.String(), `"template_already_exists"`) {
+		t.Fatalf("existing template overwrite was not refused: code=%d out=%s", code, out.String())
+	}
+}
+
+func TestTemplateBuildRejectsTamperedArtifactsAndBadInputs(t *testing.T) {
+	origBuild := templateBuildFunc
+	t.Cleanup(func() { templateBuildFunc = origBuild })
+
+	// 1. Corrupt/tampered artifact digest is rejected.
+	templateBuildFunc = func(_ context.Context, opts fctemplate.BuildOptions) error {
+		if err := os.MkdirAll(opts.Out, 0755); err != nil {
+			return err
+		}
+		_ = os.WriteFile(filepath.Join(opts.Out, "rootfs.ext4"), make([]byte, 1024*1024), 0644)
+		_ = os.WriteFile(filepath.Join(opts.Out, "snapshot.mem"), []byte("mem"), 0644)
+		_ = os.WriteFile(filepath.Join(opts.Out, "snapshot.state"), []byte("state"), 0644)
+		pin := strings.Repeat("a", 64)
+		manifest := fctemplate.Manifest{
+			Schema:              fctemplate.Schema,
+			VCPUs:               1,
+			MemMiB:              512,
+			DiskSizeMB:          1,
+			DrivePath:           firecracker.JailDisk,
+			FirecrackerSHA256:   pin,
+			KernelSHA256:        pin,
+			EnvdSHA256:          pin,
+			RootfsSHA256:        hex.EncodeToString(make([]byte, 32)),
+			RootfsBytes:         1048576,
+			SnapshotMemSHA256:   pin,
+			SnapshotMemBytes:    3,
+			SnapshotStateSHA256: pin,
+			SnapshotStateBytes:  5,
+		}
+		b, _ := json.Marshal(manifest)
+		return os.WriteFile(filepath.Join(opts.Out, "template.json"), b, 0644)
+	}
+	dir, recipeDir, _, helperFile, envdFile := setupTemplateStubFixture(t, "")
+	var out, diag bytes.Buffer
+	code := Run(context.Background(), []string{
+		"-o", "json", "template", "build",
+		"--id", "corrupt-tpl",
+		"--out", filepath.Join(dir, "tpl-corrupt"),
+		"--helper", helperFile,
+		"--envd", envdFile,
+		"--source", recipeDir,
+		"--disk-size-mib", "1",
+	}, bytes.NewReader(nil), &out, &diag)
+	if code != 1 || !strings.Contains(out.String(), `"invalid_template_artifacts"`) {
+		t.Fatalf("tampered template artifacts were not rejected: code=%d out=%s", code, out.String())
+	}
+
+	// 2. Builder error fails cleanly.
+	templateBuildFunc = func(context.Context, fctemplate.BuildOptions) error {
+		return errors.New("docker build failed")
+	}
+	out.Reset()
+	diag.Reset()
+	code = Run(context.Background(), []string{
+		"-o", "json", "template", "build",
+		"--id", "fail-tpl",
+		"--out", filepath.Join(dir, "tpl-fail"),
+		"--helper", helperFile,
+		"--envd", envdFile,
+		"--source", recipeDir,
+	}, bytes.NewReader(nil), &out, &diag)
+	if code != 1 || !strings.Contains(out.String(), `"template_build_failed"`) {
+		t.Fatalf("failed build did not return template_build_failed: code=%d out=%s", code, out.String())
+	}
+
+	// 3. Argument rejections + unsupported template subcommand stays exit 7.
+	for _, tc := range []struct {
+		args []string
+		want int
+	}{
+		{[]string{"template", "delete"}, 7},
+		{[]string{"template", "list", "--help"}, 0},
+		{[]string{"template", "build", "--help"}, 0},
+		{[]string{"template", "--help"}, 0},
+		{[]string{"template", "build", "--id", "", "--out", "/tmp/x"}, 2},
+		{[]string{"template", "build", "--id", "../bad", "--out", "/tmp/x"}, 2},
+		{[]string{"template", "build", "--id", "ok", "--out", "relative/dir"}, 2},
+		{[]string{"template", "build", "--id", "ok", "--out", "/tmp/x", "--image", "alpine;evil"}, 2},
+		{[]string{"template", "build", "--id", "ok", "--out", "/tmp/x", "--image", "-leading-dash"}, 2},
+		{[]string{"template", "build", "--id", "ok", "--out", "/tmp/x", "--vcpus", "0"}, 2},
+		{[]string{"-o", "raw", "template", "build", "--id", "ok", "--out", "/tmp/x"}, 2},
+	} {
+		out.Reset()
+		diag.Reset()
+		got := Run(context.Background(), tc.args, bytes.NewReader(nil), &out, &diag)
+		if got != tc.want {
+			t.Fatalf("args %v: got exit %d want %d (out=%s diag=%s)", tc.args, got, tc.want, out.String(), diag.String())
+		}
+	}
+}
+
+func TestTemplateBuildAutoDetectsBundledEnvd(t *testing.T) {
+	dir, recipeDir, _, helperFile, _ := setupTemplateStubFixture(t, "")
+	// Layout simulating installed prefix: <prefix>/bin/cellglen and <prefix>/share/cellglen/envd.
+	prefix := filepath.Join(dir, "prefix")
+	fakeExe := filepath.Join(prefix, "bin", "cellglen")
+	bundledEnvd := filepath.Join(prefix, "share", "cellglen", "envd")
+	if err := os.MkdirAll(filepath.Dir(fakeExe), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(bundledEnvd), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bundledEnvd, []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	origExe := templateExecutableFunc
+	templateExecutableFunc = func() (string, error) { return fakeExe, nil }
+	t.Cleanup(func() { templateExecutableFunc = origExe })
+
+	var out, diag bytes.Buffer
+	code := Run(context.Background(), []string{
+		"-o", "json", "template", "build",
+		"--id", "auto-envd",
+		"--out", filepath.Join(dir, "tpl-out"),
+		"--helper", helperFile,
+		"--source", recipeDir,
+		"--dry-run",
+	}, bytes.NewReader(nil), &out, &diag)
+	if code != 0 {
+		t.Fatalf("dry-run with bundled envd failed: code=%d out=%s diag=%s", code, out.String(), diag.String())
+	}
+	var env struct {
+		Data templateBuildResult `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &env); err != nil {
+		t.Fatalf("decode json: %v", err)
+	}
+	if env.Data.EnvdBinary != bundledEnvd {
+		t.Fatalf("expected auto-detected envd %q, got %q", bundledEnvd, env.Data.EnvdBinary)
+	}
+}
+
+func TestTemplateBuildPresetsAndWithS3FS(t *testing.T) {
+	var captured fctemplate.BuildOptions
+	origBuild := templateBuildFunc
+	templateBuildFunc = func(_ context.Context, opts fctemplate.BuildOptions) error {
+		captured = opts
+		return writeValidSyntheticTemplate(opts)
+	}
+	t.Cleanup(func() { templateBuildFunc = origBuild })
+
+	dir, recipeDir, _, helperFile, envdFile := setupTemplateStubFixture(t, "")
+
+	// 1. All three built-in presets derive default --id and base image, with s3fs off by default.
+	for _, tc := range []struct {
+		preset    string
+		wantID    string
+		wantImage string
+	}{
+		{"base", "base", "alpine:3.23"},
+		{"python", "python", "python:3.12-alpine"},
+		{"node", "node", "node:22-alpine"},
+	} {
+		t.Run("preset_"+tc.preset, func(t *testing.T) {
+			var out, diag bytes.Buffer
+			code := Run(context.Background(), []string{
+				"-o", "json", "template", "build",
+				"--preset", tc.preset,
+				"--out", filepath.Join(dir, "dry-"+tc.preset),
+				"--helper", helperFile,
+				"--envd", envdFile,
+				"--source", recipeDir,
+				"--dry-run",
+			}, bytes.NewReader(nil), &out, &diag)
+			if code != 0 {
+				t.Fatalf("preset %s dry-run failed: code=%d out=%s diag=%s", tc.preset, code, out.String(), diag.String())
+			}
+			var env struct {
+				Status string              `json:"status"`
+				Data   templateBuildResult `json:"data"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &env); err != nil {
+				t.Fatalf("decode json: %v", err)
+			}
+			if env.Data.ID != tc.wantID || env.Data.WorkerTemplate.ID != tc.wantID {
+				t.Fatalf("preset %s: got id=%q workerID=%q want %q", tc.preset, env.Data.ID, env.Data.WorkerTemplate.ID, tc.wantID)
+			}
+			if env.Data.Preset != tc.preset || env.Data.BaseImage != tc.wantImage || env.Data.WithS3FS {
+				t.Fatalf("preset %s: unexpected metadata %+v", tc.preset, env.Data)
+			}
+		})
+	}
+
+	// 2. Explicit --id overrides preset default (including explicit --id base on python preset).
+	for _, explicitID := range []string{"custom-py", "base"} {
+		t.Run("explicit_id_"+explicitID, func(t *testing.T) {
+			var out, diag bytes.Buffer
+			code := Run(context.Background(), []string{
+				"-o", "json", "template", "build",
+				"--preset", "python",
+				"--id", explicitID,
+				"--out", filepath.Join(dir, "dry-override-"+explicitID),
+				"--helper", helperFile,
+				"--envd", envdFile,
+				"--source", recipeDir,
+				"--dry-run",
+			}, bytes.NewReader(nil), &out, &diag)
+			if code != 0 {
+				t.Fatalf("explicit --id %s failed: code=%d out=%s diag=%s", explicitID, code, out.String(), diag.String())
+			}
+			var env struct {
+				Data templateBuildResult `json:"data"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &env); err != nil {
+				t.Fatalf("decode json: %v", err)
+			}
+			if env.Data.ID != explicitID || env.Data.WorkerTemplate.ID != explicitID || env.Data.BaseImage != "python:3.12-alpine" {
+				t.Fatalf("explicit --id %s mismatch: %+v", explicitID, env.Data)
+			}
+		})
+	}
+
+	// 3. Table dry-run output renders preset, base image, and s3fs-fuse status cleanly.
+	{
+		var out, diag bytes.Buffer
+		code := Run(context.Background(), []string{
+			"template", "build",
+			"--preset", "node",
+			"--with-s3fs",
+			"--out", filepath.Join(dir, "dry-node-table"),
+			"--helper", helperFile,
+			"--envd", envdFile,
+			"--source", recipeDir,
+			"--dry-run",
+		}, bytes.NewReader(nil), &out, &diag)
+		if code != 0 {
+			t.Fatalf("table dry-run failed: code=%d out=%s diag=%s", code, out.String(), diag.String())
+		}
+		for _, want := range []string{`for "node"`, "preset:            node", "base image:        node:22-alpine", "s3fs-fuse:         true"} {
+			if !strings.Contains(out.String(), want) {
+				t.Fatalf("table output missing %q:\n%s", want, out.String())
+			}
+		}
+	}
+
+	// 4. --with-s3fs forwards WithS3FS=true and BaseImage="node:22-alpine" to in-process fctemplate.Build.
+	{
+		var out, diag bytes.Buffer
+		code := Run(context.Background(), []string{
+			"-o", "json", "template", "build",
+			"--preset", "node",
+			"--with-s3fs",
+			"--out", filepath.Join(dir, "real-node-s3fs"),
+			"--helper", helperFile,
+			"--envd", envdFile,
+			"--source", recipeDir,
+			"--disk-size-mib", "1",
+		}, bytes.NewReader(nil), &out, &diag)
+		if code != 0 {
+			t.Fatalf("real --with-s3fs build failed: code=%d out=%s diag=%s", code, out.String(), diag.String())
+		}
+		var env struct {
+			Data templateBuildResult `json:"data"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &env); err != nil {
+			t.Fatalf("decode json: %v", err)
+		}
+		if !env.Data.WithS3FS || env.Data.Preset != "node" || env.Data.BaseImage != "node:22-alpine" || env.Data.ID != "node" {
+			t.Fatalf("unexpected build result: %+v", env.Data)
+		}
+		if !captured.WithS3FS || captured.BaseImage != "node:22-alpine" {
+			t.Fatalf("in-process builder received unexpected opts: %+v", captured)
+		}
+	}
+
+	// 5. Rejections: --preset + --image conflict, unknown preset, empty explicit --id with preset.
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		wantHint string
+	}{
+		{
+			name:     "preset and image conflict",
+			args:     []string{"template", "build", "--preset", "python", "--image", "alpine:3.23", "--out", "/tmp/x"},
+			wantHint: "--preset and --image",
+		},
+		{
+			name:     "preset and empty image conflict",
+			args:     []string{"template", "build", "--preset", "base", "--image", "", "--out", "/tmp/x"},
+			wantHint: "--preset and --image",
+		},
+		{
+			name:     "unknown preset",
+			args:     []string{"template", "build", "--preset", "ruby", "--out", "/tmp/x"},
+			wantHint: "unknown --preset",
+		},
+		{
+			name:     "empty preset",
+			args:     []string{"template", "build", "--preset", "", "--out", "/tmp/x"},
+			wantHint: "unknown --preset",
+		},
+		{
+			name:     "preset with empty explicit id",
+			args:     []string{"template", "build", "--preset", "python", "--id", "", "--out", "/tmp/x"},
+			wantHint: "--id",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, diag bytes.Buffer
+			code := Run(context.Background(), tc.args, bytes.NewReader(nil), &out, &diag)
+			if code != 2 {
+				t.Fatalf("%s: got exit %d want 2 (out=%s diag=%s)", tc.name, code, out.String(), diag.String())
+			}
+			if !strings.Contains(diag.String(), tc.wantHint) {
+				t.Fatalf("%s: diag %q missing hint %q", tc.name, diag.String(), tc.wantHint)
+			}
+		})
+	}
+
+	// 6. Help outputs document --preset and --with-s3fs and omit removed --fc-template.
+	for _, args := range [][]string{
+		{"template", "--help"},
+		{"template", "build", "--help"},
+		{"template", "--help-advanced"},
+		{"template", "build", "--help-advanced"},
+	} {
+		var out, diag bytes.Buffer
+		if code := Run(context.Background(), args, bytes.NewReader(nil), &out, &diag); code != 0 {
+			t.Fatalf("%v exited %d", args, code)
+		}
+		for _, want := range []string{"--preset", "--with-s3fs"} {
+			if !strings.Contains(out.String(), want) {
+				t.Fatalf("%v output missing %q:\n%s", args, want, out.String())
+			}
+		}
+		if strings.Contains(out.String(), "--fc-template") {
+			t.Fatalf("%v output still references removed --fc-template:\n%s", args, out.String())
+		}
+	}
+
+	// 7. --rootfs forwards prebuilt ext4 file without requiring --source and refuses symlinks/relative paths.
+	{
+		prebuilt := filepath.Join(dir, "prebuilt.ext4")
+		if err := os.WriteFile(prebuilt, []byte("ext4"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var out, diag bytes.Buffer
+		code := Run(context.Background(), []string{
+			"-o", "json", "template", "build",
+			"--preset", "base",
+			"--rootfs", prebuilt,
+			"--out", filepath.Join(dir, "tpl-prebuilt"),
+			"--helper", helperFile,
+			"--envd", envdFile,
+			"--disk-size-mib", "1",
+		}, bytes.NewReader(nil), &out, &diag)
+		if code != 0 || captured.Rootfs != prebuilt {
+			t.Fatalf("--rootfs build failed: code=%d captured=%+v out=%s diag=%s", code, captured, out.String(), diag.String())
+		}
+
+		linkPath := filepath.Join(dir, "link.ext4")
+		if err := os.Symlink(prebuilt, linkPath); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		diag.Reset()
+		if code := Run(context.Background(), []string{
+			"-o", "json", "template", "build",
+			"--preset", "base",
+			"--rootfs", linkPath,
+			"--out", filepath.Join(dir, "tpl-symlink-rootfs"),
+			"--helper", helperFile,
+			"--envd", envdFile,
+		}, bytes.NewReader(nil), &out, &diag); code != 2 || !strings.Contains(out.String(), `"missing_build_prerequisite"`) {
+			t.Fatalf("symlink --rootfs not refused: code=%d out=%s", code, out.String())
+		}
+
+		out.Reset()
+		diag.Reset()
+		if code := Run(context.Background(), []string{
+			"template", "build", "--preset", "base", "--rootfs", "relative.ext4", "--out", "/tmp/x",
+		}, bytes.NewReader(nil), &out, &diag); code != 2 {
+			t.Fatalf("relative --rootfs not refused: code=%d", code)
+		}
+	}
+}

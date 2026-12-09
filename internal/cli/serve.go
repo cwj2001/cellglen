@@ -1,0 +1,222 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/buildinfo"
+	"github.com/cwj2001/cellglen/internal/datagateway"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/server"
+	"github.com/cwj2001/cellglen/internal/worker"
+)
+
+func runServe(ctx context.Context, args []string, out, diag io.Writer) int {
+	if len(args) == 0 || isHelpToken(args[0]) {
+		return writeHelp(out, servePrimaryHelp)
+	}
+	role := args[0]
+	rest := args[1:]
+	if len(rest) == 1 && isHelpToken(rest[0]) {
+		return writeHelp(out, servePrimaryHelp)
+	}
+	logger := slog.New(slog.NewJSONHandler(diag, nil))
+	switch role {
+	case "controller":
+		if err := serveController(ctx, rest, out, logger); err != nil {
+			logger.Error("platform stopped", "error", err)
+			return 1
+		}
+		return 0
+	case "node-agent":
+		if err := serveNodeAgent(ctx, rest, out, logger); err != nil {
+			logger.Error("node agent stopped", "error", err)
+			return 1
+		}
+		return 0
+	case "gateway":
+		if err := serveGateway(ctx, rest, out, logger); err != nil {
+			// Do not expose configuration paths, certificate details or raw errors.
+			logger.Error("data gateway stopped")
+			return 1
+		}
+		return 0
+	default:
+		_ = writeDiagError(diag, "unsupported_command", "unknown serve role (supported: controller, node-agent, gateway)")
+		return 7
+	}
+}
+
+func serveController(ctx context.Context, args []string, out io.Writer, logger *slog.Logger) error {
+	fs := flag.NewFlagSet("serve controller", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	configPath := fs.String("config", "", "private operator configuration JSON")
+	version := fs.Bool("version", false, "print compiled build identity and exit")
+	publish := fs.Bool("publish-config", false, "publish remote cluster configuration and exit without serving")
+	expected := fs.Uint64("expected-revision", 0, "observed configuration revision; required with --publish-config")
+	if err := buildinfo.CheckVersionArgs(fs, args); err != nil {
+		return err
+	}
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *version {
+		return buildinfo.WriteVersion(out, fs, "cellglen")
+	}
+	if fs.NArg() != 0 {
+		return errors.New("unexpected positional arguments")
+	}
+	if *configPath == "" {
+		return errors.New("--config is required")
+	}
+	expectedSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "expected-revision" {
+			expectedSet = true
+		}
+	})
+	if *publish != expectedSet {
+		return errors.New("--publish-config and --expected-revision must be supplied together")
+	}
+	cfg, err := server.Load(*configPath)
+	if err != nil {
+		return err
+	}
+	slog.SetDefault(logger)
+	if *publish {
+		receipt, publishErr := server.PublishConfiguration(ctx, cfg, *expected)
+		// A committed publication remains accepted if later registration fails.
+		if receipt.Revision != 0 {
+			if err := json.NewEncoder(out).Encode(receipt); err != nil {
+				return errors.Join(publishErr, err)
+			}
+		}
+		return publishErr
+	}
+	app, err := server.New(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer app.Close()
+	listener, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return err
+	}
+	tlsConfig, err := app.TLSConfig()
+	if err != nil {
+		listener.Close()
+		return err
+	}
+	httpServer := &http.Server{
+		Handler:           app,
+		TLSConfig:         tlsConfig,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    32 << 10,
+	}
+	done := make(chan error, 1)
+	go func() {
+		if tlsConfig != nil {
+			done <- httpServer.ServeTLS(listener, "", "")
+		} else {
+			done <- httpServer.Serve(listener)
+		}
+	}()
+	logger.Info("platform listening", "address", listener.Addr().String())
+	select {
+	case err := <-done:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+		shutdownCtx, stop := context.WithTimeout(context.Background(), 30*time.Second)
+		defer stop()
+		if err := httpServer.Shutdown(shutdownCtx); err != nil {
+			httpServer.Close()
+			return err
+		}
+		return nil
+	}
+}
+
+func serveNodeAgent(ctx context.Context, args []string, out io.Writer, logger *slog.Logger) error {
+	fs := flag.NewFlagSet("serve node-agent", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	path := fs.String("config", "", "private operator configuration JSON")
+	version := fs.Bool("version", false, "print compiled build identity and exit")
+	if err := buildinfo.CheckVersionArgs(fs, args); err != nil {
+		return err
+	}
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *version {
+		return buildinfo.WriteVersion(out, fs, "cellglen")
+	}
+	if *path == "" || fs.NArg() != 0 {
+		return errors.New("-config is required; positional arguments are not accepted")
+	}
+	slog.SetDefault(logger)
+	return serveNodeAgentConfig(ctx, *path)
+}
+
+func serveNodeAgentConfig(ctx context.Context, path string) error {
+	c, err := nodeagent.Load(path)
+	if err != nil {
+		return err
+	}
+	resources, err := worker.NewNodeResources(c.NodeResources)
+	if err != nil {
+		return fmt.Errorf("cannot initialize node resource authority: %w", err)
+	}
+	defer resources.Close()
+	engine, err := nodeagent.OpenEngine(c, resources)
+	if err != nil {
+		return fmt.Errorf("cannot initialize native execution engine: %w", err)
+	}
+	agent, err := nodeagent.New(c, engine, resources)
+	if err != nil {
+		return err
+	}
+	defer agent.Close()
+	return agent.Run(ctx)
+}
+
+func serveGateway(ctx context.Context, args []string, out io.Writer, logger *slog.Logger) error {
+	fs := flag.NewFlagSet("serve gateway", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	configPath := fs.String("config", "", "private immutable data gateway configuration JSON")
+	version := fs.Bool("version", false, "print compiled build identity and exit")
+	if err := buildinfo.CheckVersionArgs(fs, args); err != nil {
+		return err
+	}
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *version {
+		return buildinfo.WriteVersion(out, fs, "cellglen")
+	}
+	if *configPath == "" || fs.NArg() != 0 {
+		return errors.New("--config is required")
+	}
+	cfg, err := datagateway.Load(*configPath)
+	if err != nil {
+		return err
+	}
+	slog.SetDefault(logger)
+	app, err := datagateway.New(cfg)
+	if err != nil {
+		return err
+	}
+	defer app.Close()
+	return app.Serve(ctx)
+}

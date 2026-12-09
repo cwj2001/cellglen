@@ -1,0 +1,2 @@
+# Official wheel pinned by immutable artifact and SHA256; dependency resolution is separate.
+e2b @ https://files.pythonhosted.org/packages/ae/9d/155fec12ba3332b6a843ec15dacf5d96fcd176a968f144c1c83e30155f39/e2b-2.55.0-py3-none-any.whl#sha256=f993f8c0c55827e3d0865ceb04c01da897594df20e21b474639bc02a9e543537

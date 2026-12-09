@@ -1,0 +1,456 @@
+package nodeagent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/worker"
+)
+
+func TestRoutineInfoReportsCachedGateWithoutWaitingForAgentMutex(t *testing.T) {
+	testServices(t, func(t *testing.T, h *harness, service Service) {
+		baseline, err := service.Info(context.Background())
+		mustOK(t, err)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		type result struct {
+			info NodeInfo
+			err  error
+		}
+		returned := make(chan result, 1)
+		h.agent.mu.Lock()
+		locked := true
+		defer func() {
+			if locked {
+				h.agent.mu.Unlock()
+			}
+		}()
+		go func() {
+			info, err := service.Info(ctx)
+			returned <- result{info, err}
+		}()
+		var got result
+		select {
+		case got = <-returned:
+		case <-time.After(500 * time.Millisecond):
+			h.agent.mu.Unlock()
+			locked = false
+			// Drain the original read after releasing its fixture lock. This
+			// never resubmits a mutation or makes teardown wait on that lock.
+			select {
+			case <-returned:
+			case <-time.After(time.Second):
+			}
+			t.Fatal("routine Info joined the agent mutex queue instead of returning cached evidence")
+		}
+		h.agent.mu.Unlock()
+		locked = false
+		mustOK(t, got.err)
+		if got.info.Owner != baseline.Owner || got.info.PoolIdentity != baseline.PoolIdentity || got.info.NativeHomeIdentity != baseline.NativeHomeIdentity {
+			t.Fatal("contended Info changed owner/custody")
+		}
+		p := got.info.Placement
+		if p == nil || !reflect.DeepEqual(p.CreateGate, baseline.Placement.CreateGate) || p.Capacity == nil || p.Capacity.ReasonCode == "agent_busy" || p.Capacity.ReasonCode == "resource_busy" {
+			t.Fatal("contended Info hid the published create gate or capacity")
+		}
+	})
+}
+
+func TestRoutineInfoRejectsCancelledContext(t *testing.T) {
+	h := protocolHarness(t)
+	t.Run("local", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		info, err := h.agent.Info(ctx)
+		var refusal *Error
+		if !errors.As(err, &refusal) || refusal.Code != "request_cancelled" || !refusal.Cleaned || refusal.Started || refusal.Pending || info.Owner.NodeID != "" {
+			t.Fatalf("cancelled local Info returned success or changed refusal: info=%+v err=%v", info, err)
+		}
+	})
+	t.Run("authenticated", func(t *testing.T) {
+		// Cancel the authenticated server-side context, not the client's
+		// transport: the test must exercise the Info delivery shortcut.
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ctx, cancel := context.WithCancel(r.Context())
+			cancel()
+			h.agent.Handler().ServeHTTP(w, r.WithContext(ctx))
+		}))
+		var err error
+		server.TLS, err = tlsMaterial(h.cfg.TLS, h.cfg.ID)
+		mustOK(t, err)
+		server.StartTLS()
+		t.Cleanup(server.Close)
+		cfg := h.client.cfg
+		cfg.Address = server.URL
+		client, err := NewClient(cfg)
+		mustOK(t, err)
+		t.Cleanup(func() { client.Close() })
+		info, err := client.Info(context.Background())
+		var refusal *Error
+		if !errors.As(err, &refusal) || refusal.Code != "request_cancelled" || !refusal.Cleaned || refusal.Started || refusal.Pending || info.Owner.NodeID != "" {
+			t.Fatalf("cancelled authenticated Info returned success or changed refusal: info=%+v err=%v", info, err)
+		}
+	})
+}
+
+func TestPlacementGateCountsCompletePortSetsAndAppliedPolicy(t *testing.T) {
+	resources, err := worker.NewNodeResources(worker.NodeResourceConfig{StateDir: filepath.Join(t.TempDir(), "resources"), MemoryPoolBytes: 1 << 20})
+	mustOK(t, err)
+	t.Cleanup(func() { resources.Close() })
+	h := newHarnessConfig(t, resources, 40001, 40005)
+	h.cfg.HTTPPorts = []int{8080, 8081}
+	h.start()
+	ctx := context.Background()
+	mustOK(t, h.client.ApplyPolicy(ctx, NodePolicy{Version: 1, MaxInstances: 10, MaxSnapshots: 10}))
+	for _, s := range []Service{h.agent, h.client} {
+		info, err := s.Info(ctx)
+		mustOK(t, err)
+		g := info.Placement.CreateGate
+		if g.State != "open" || g.AvailableSlots == nil || *g.AvailableSlots != 1 || g.PolicyVersion == nil || *g.PolicyVersion != 1 || info.PolicyVersion != 1 {
+			t.Fatalf("incomplete port sets advertised: %+v", g)
+		}
+	}
+	created, err := h.client.Create(ctx, h.request())
+	mustOK(t, err)
+	for _, s := range []Service{h.agent, h.client} {
+		info, err := func() (NodeInfo, error) {
+			h.agent.mu.Lock()
+			defer h.agent.mu.Unlock()
+			return s.Info(ctx)
+		}()
+		mustOK(t, err)
+		if info.Placement.CreateGate.State != "closed" || *info.Placement.CreateGate.AvailableSlots != 0 {
+			t.Fatal("remaining individual ports became a create slot")
+		}
+	}
+	mustOK(t, h.client.Remove(ctx, created.ID))
+	for _, s := range []Service{h.agent, h.client} {
+		info, err := func() (NodeInfo, error) {
+			h.agent.mu.Lock()
+			defer h.agent.mu.Unlock()
+			return s.Info(ctx)
+		}()
+		mustOK(t, err)
+		if info.Placement.CreateGate.State != "open" || *info.Placement.CreateGate.AvailableSlots != 1 {
+			t.Fatal("released admission did not publish its complete port set")
+		}
+	}
+	mustOK(t, h.client.ApplyPolicy(ctx, NodePolicy{Version: 2, Draining: true, MaxInstances: 10, MaxSnapshots: 10}))
+	info, err := h.client.Info(ctx)
+	mustOK(t, err)
+	if info.PolicyVersion != 2 || *info.Placement.CreateGate.PolicyVersion != 2 || info.Placement.CreateGate.State != "closed" || *info.Placement.CreateGate.AvailableSlots != 0 || info.Heartbeat.Accepting {
+		t.Fatal("draining policy was not applied to gate")
+	}
+	h.agent.mu.Lock()
+	cached := h.agent.routineInfo(ctx)
+	h.agent.mu.Unlock()
+	if cached.Info.PolicyVersion != 2 || cached.Info.Placement.CreateGate.State != "closed" || cached.Info.Heartbeat.Accepting {
+		t.Fatal("immutable gate retained an old policy")
+	}
+}
+
+// This is an adversarial wire projection, not a sampled or physical frame.
+func placementNumericFixture(info *NodeInfo) {
+	n := &[11]int64{0, 300, 4000, 3000, 1000, 1 << 30, 1 << 28, 1 << 27, 1 << 29, 1, 0}
+	info.Placement.ResourceEpoch = strings.Repeat("a", 32)
+	info.Placement.ResourceSequence = 1
+	info.Placement.Capacity = &PlacementCapacity{Availability: "available", Values: &PlacementCapacityValues{SampleAgeMillis: &n[0], SourceMaxAgeMillis: &n[1], CapacityCPUMilli: &n[2], AvailableCPUMilli: &n[3], ClaimedCPUMilli: &n[4], StartupCPUMilliPerVCPU: 1000, MemoryPolicy: "guaranteed", MemoryPoolBytes: &n[5], CommittedMemoryBytes: &n[6], PendingMemoryBytes: &n[7], AvailableMemoryBytes: &n[8], ActiveStartupClaims: &n[9], Waiting: &n[10]}}
+	info.Placement.Capacity.Values.StartupMemoryPercent = 100
+	info.Placement.Capacity.Values.StartupOverflowMode = "reject"
+	info.Placement.Capacity.Values.StartupOverflowMaxQueued = new(int)
+}
+
+func placementCorruptingClient(t *testing.T, h *harness, mutate func([]byte) []byte) *Client {
+	t.Helper()
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		recorded := httptest.NewRecorder()
+		h.agent.Handler().ServeHTTP(&managementDeadlineRecorder{ResponseRecorder: recorded, writer: w}, r)
+		if recorded.Code != http.StatusOK {
+			t.Error("real Info producer unavailable")
+			w.WriteHeader(recorded.Code)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(mutate(recorded.Body.Bytes()))
+	}))
+	var err error
+	server.TLS, err = tlsMaterial(h.cfg.TLS, h.cfg.ID)
+	mustOK(t, err)
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	cfg := h.client.cfg
+	cfg.Address = server.URL
+	client, err := NewClient(cfg)
+	mustOK(t, err)
+	t.Cleanup(func() { client.Close() })
+	return client
+}
+
+func TestPlacementMTLSConsumerRejectsMalformedNumericGroups(t *testing.T) {
+	h := protocolHarness(t)
+	for _, test := range []struct {
+		name   string
+		mutate func(*NodeInfo)
+	}{
+		{"version", func(i *NodeInfo) { i.Placement.Version = 2 }},
+		{"missing-capacity", func(i *NodeInfo) { i.Placement.Capacity = nil }},
+		{"missing-gate", func(i *NodeInfo) { i.Placement.CreateGate = nil }},
+		{"missing-storage", func(i *NodeInfo) { i.Placement.Storage = nil }},
+		{"missing-number", func(i *NodeInfo) { i.Placement.Capacity.Values.AvailableCPUMilli = nil }},
+		{"missing-startup-cpu", func(i *NodeInfo) { i.Placement.Capacity.Values.StartupCPUMilliPerVCPU = 0 }},
+		{"negative-startup-cpu", func(i *NodeInfo) { i.Placement.Capacity.Values.StartupCPUMilliPerVCPU = -1 }},
+		{"excessive-startup-cpu", func(i *NodeInfo) { i.Placement.Capacity.Values.StartupCPUMilliPerVCPU = 1001 }},
+		{"missing-startup-memory", func(i *NodeInfo) { i.Placement.Capacity.Values.StartupMemoryPercent = 0 }},
+		{"negative-startup-memory", func(i *NodeInfo) { i.Placement.Capacity.Values.StartupMemoryPercent = -1 }},
+		{"excessive-startup-memory", func(i *NodeInfo) { i.Placement.Capacity.Values.StartupMemoryPercent = 101 }},
+		{"guaranteed-startup-memory", func(i *NodeInfo) { i.Placement.Capacity.Values.StartupMemoryPercent = 10 }},
+		{"negative-number", func(i *NodeInfo) { *i.Placement.Capacity.Values.Waiting = -1 }},
+		{"zero-denominator", func(i *NodeInfo) { *i.Placement.Capacity.Values.CapacityCPUMilli = 0 }},
+		{"expired-age", func(i *NodeInfo) { *i.Placement.Capacity.Values.SampleAgeMillis = 301 }},
+		{"excessive-source-age", func(i *NodeInfo) { *i.Placement.Capacity.Values.SourceMaxAgeMillis = 24*60*60*1000 + 1 }},
+		{"missing-epoch", func(i *NodeInfo) { i.Placement.ResourceEpoch = "" }},
+		{"zero-sequence", func(i *NodeInfo) { i.Placement.ResourceSequence = 0 }},
+		{"unavailable-values", func(i *NodeInfo) { i.Placement.Capacity.Availability = "unavailable" }},
+		{"cpu-budget", func(i *NodeInfo) { *i.Placement.Capacity.Values.AvailableCPUMilli = 3001 }},
+		{"memory-budget", func(i *NodeInfo) { *i.Placement.Capacity.Values.AvailableMemoryBytes = 1 << 30 }},
+		{"pending-budget", func(i *NodeInfo) { *i.Placement.Capacity.Values.PendingMemoryBytes = 1 << 29 }},
+		{"claims", func(i *NodeInfo) { *i.Placement.Capacity.Values.ActiveStartupClaims = 0 }},
+		{"unknown-slots", func(i *NodeInfo) { i.Placement.CreateGate.State = "unknown" }},
+		{"wrong-policy", func(i *NodeInfo) { *i.Placement.CreateGate.PolicyVersion++ }},
+		{"storage-order", func(i *NodeInfo) { i.Placement.Storage.Bindings = []string{"z", "a"} }},
+		{"storage-cap", func(i *NodeInfo) { i.Placement.Storage.Bindings = make([]string, 65) }},
+		{"catalog-capability", func(i *NodeInfo) { i.TemplateCatalog = []TemplateInfo{} }},
+		{"raw-reason", func(i *NodeInfo) {
+			i.Placement.Capacity = &PlacementCapacity{Availability: "unavailable", ReasonCode: "private host details"}
+			i.Placement.ResourceEpoch = ""
+			i.Placement.ResourceSequence = 0
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := placementCorruptingClient(t, h, func(raw []byte) []byte {
+				var out response
+				if err := json.Unmarshal(raw, &out); err != nil {
+					t.Error(err)
+					return raw
+				}
+				placementNumericFixture(out.Info)
+				test.mutate(out.Info)
+				body, err := json.Marshal(out)
+				if err != nil {
+					t.Error(err)
+				}
+				return body
+			})
+			if _, err := client.Info(context.Background()); err == nil {
+				t.Fatal("malformed placement evidence reached the authenticated consumer")
+			}
+		})
+	}
+}
+
+func TestPlacementInfoActualEnvelopeOverflowAndTrailingData(t *testing.T) {
+	h := protocolHarness(t)
+	for _, test := range []struct {
+		name   string
+		limit  int
+		legacy bool
+		extra  string
+		accept bool
+	}{
+		{"v1-exact", PlacementMaxInfoBytes, false, "", true},
+		{"v1-overflow", PlacementMaxInfoBytes + 1, false, "", false},
+		{"legacy-exact", 2 << 20, true, "", true},
+		{"legacy-overflow", (2 << 20) + 1, true, "", false},
+		{"v1-trailing-value", 0, false, "{}", false},
+		{"legacy-trailing-value", 0, true, "{}", false},
+		{"numeric-overflow", 0, false, "numeric-overflow", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := placementCorruptingClient(t, h, func(raw []byte) []byte {
+				if test.legacy {
+					var out response
+					if err := json.Unmarshal(raw, &out); err != nil {
+						t.Error(err)
+					}
+					out.Info.Placement = nil
+					raw, _ = json.Marshal(out)
+				}
+				if test.extra == "numeric-overflow" {
+					var out response
+					if err := json.Unmarshal(raw, &out); err != nil {
+						t.Error(err)
+					}
+					placementNumericFixture(out.Info)
+					raw, _ = json.Marshal(out)
+					return bytes.Replace(raw, []byte(`"waiting":0`), []byte(`"waiting":9223372036854775808`), 1)
+				}
+				if test.limit > len(raw) {
+					return append(raw, bytes.Repeat([]byte(" "), test.limit-len(raw))...)
+				}
+				return append(raw, []byte(test.extra)...)
+			})
+			_, err := client.Info(context.Background())
+			if (err == nil) != test.accept {
+				t.Fatalf("actual wire envelope acceptance=%v want=%v", err == nil, test.accept)
+			}
+		})
+	}
+}
+
+func TestPlacementConsumerKeepsRetainedObligationsAboveNewCapacity(t *testing.T) {
+	h := protocolHarness(t)
+	client := placementCorruptingClient(t, h, func(raw []byte) []byte {
+		var out response
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Error(err)
+			return raw
+		}
+		placementNumericFixture(out.Info)
+		v := out.Info.Placement.Capacity.Values
+		*v.CapacityCPUMilli = 500
+		*v.AvailableCPUMilli = 0
+		*v.MemoryPoolBytes = 1 << 27
+		*v.AvailableMemoryBytes = 0
+		body, err := json.Marshal(out)
+		if err != nil {
+			t.Error(err)
+		}
+		return body
+	})
+	info, err := client.Info(context.Background())
+	mustOK(t, err)
+	v := info.Placement.Capacity.Values
+	if *v.CommittedMemoryBytes <= *v.MemoryPoolBytes || *v.ClaimedCPUMilli <= *v.CapacityCPUMilli || *v.AvailableCPUMilli != 0 || *v.AvailableMemoryBytes != 0 {
+		t.Fatal("retained obligations were dropped or became prospective budget")
+	}
+}
+
+func TestPlacementUnsupportedStaticProfilesRemainExplicitlyLegacy(t *testing.T) {
+	for _, kind := range []string{"ports", "bindings"} {
+		t.Run(kind, func(t *testing.T) {
+			resources, err := worker.NewNodeResources(worker.NodeResourceConfig{StateDir: filepath.Join(t.TempDir(), "resources"), MemoryPoolBytes: 1 << 20})
+			mustOK(t, err)
+			t.Cleanup(func() { resources.Close() })
+			h := newHarnessConfig(t, resources, 42001, 42500)
+			if kind == "ports" {
+				for n := range PlacementMaxHTTPPorts + 1 {
+					h.cfg.HTTPPorts = append(h.cfg.HTTPPorts, 8000+n)
+				}
+			} else {
+				binding := h.cfg.StorageBindings[0]
+				for n := range PlacementMaxStorageBindings {
+					binding.ID = fmt.Sprintf("binding-%02d", n)
+					h.cfg.StorageBindings = append(h.cfg.StorageBindings, binding)
+				}
+			}
+			h.start()
+			for _, s := range []Service{h.agent, h.client} {
+				info, err := s.Info(context.Background())
+				mustOK(t, err)
+				if info.Placement != nil || info.Owner.NodeID != h.cfg.ID || info.PoolIdentity != resources.Identity() {
+					t.Fatal("unsupported static profile fabricated a zero placement group or lost original identity")
+				}
+			}
+		})
+	}
+}
+
+func TestPlacementLocalAdapterRejectsMalformedAndOversizedInfo(t *testing.T) {
+	h := protocolHarness(t)
+	baseline, err := h.agent.Info(context.Background())
+	mustOK(t, err)
+	for _, kind := range []string{"malformed", "oversized"} {
+		t.Run(kind, func(t *testing.T) {
+			methods := serviceMethods{invoke: func(context.Context, command) (response, error) {
+				info := *h.agent.routineInfo(context.Background()).Info
+				if kind == "malformed" {
+					info.Placement.CreateGate = &PlacementCreateGate{State: "open"}
+				} else {
+					info.RouteTag = strings.Repeat("a", PlacementMaxInfoBytes)
+				}
+				return response{Owner: baseline.Owner, Info: &info}, nil
+			}}
+			if _, err := methods.Info(context.Background()); err == nil {
+				t.Fatal("local Info adapter bypassed shared semantic/envelope validation")
+			}
+		})
+	}
+}
+
+func TestPlacementAnswerRejectsOversizedInfoBeforePublishingSuccess(t *testing.T) {
+	h := protocolHarness(t)
+	ctx := context.Background()
+	placement, err := h.agent.Info(ctx)
+	mustOK(t, err)
+	proof, err := ProveQuiescent(ctx, h.agent)
+	mustOK(t, err)
+	if !proof.Quiescent || proof.Placement != nil {
+		t.Fatal("fixture did not obtain the genuine legacy full-inventory proof envelope")
+	}
+	for _, test := range []struct {
+		name     string
+		info     NodeInfo
+		overflow int
+	}{
+		{"placement", placement, 64 << 10},
+		{"legacy-proof", proof, 2 << 20},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			small := httptest.NewRecorder()
+			answer(small, response{Owner: h.agent.owner(1), Info: &test.info})
+			var accepted response
+			if small.Code != http.StatusOK || json.Unmarshal(small.Body.Bytes(), &accepted) != nil || accepted.Info == nil || accepted.Info.Owner != test.info.Owner || accepted.Info.Quiescent != test.info.Quiescent {
+				t.Fatal("valid producer envelope did not reach the JSON consumer")
+			}
+			oversized := test.info
+			oversized.RouteTag = strings.Repeat("a", test.overflow)
+			recorded := httptest.NewRecorder()
+			// Exercise the production encoder itself, not corruption middleware
+			// after a previously successful encoder/HTTP status commitment.
+			answer(recorded, response{Owner: h.agent.owner(1), Info: &oversized})
+			var rejected response
+			decoded := json.Unmarshal(recorded.Body.Bytes(), &rejected)
+			if recorded.Code != http.StatusInternalServerError || decoded == nil && rejected.Info != nil {
+				t.Fatal("oversized producer envelope committed an HTTP/JSON Info success")
+			}
+		})
+	}
+}
+
+func TestHeartbeatActiveInstancesTracksCreateAndRemove(t *testing.T) {
+	h := protocolHarness(t)
+	ctx := context.Background()
+	info, err := h.agent.Info(ctx)
+	mustOK(t, err)
+	if info.Heartbeat.ActiveInstances != 0 {
+		t.Fatalf("expected 0 active instances before create, got %d", info.Heartbeat.ActiveInstances)
+	}
+	inst, err := h.client.Create(ctx, h.request())
+	mustOK(t, err)
+	info, err = h.agent.Info(ctx)
+	mustOK(t, err)
+	if info.Heartbeat.ActiveInstances != 1 {
+		t.Fatalf("routineInfo ActiveInstances=%d after create, want 1", info.Heartbeat.ActiveInstances)
+	}
+	proof, err := ProveQuiescent(ctx, h.agent)
+	mustOK(t, err)
+	if proof.Heartbeat.ActiveInstances != 1 || proof.Quiescent {
+		t.Fatalf("describe(prove=true) ActiveInstances=%d Quiescent=%t, want 1/false", proof.Heartbeat.ActiveInstances, proof.Quiescent)
+	}
+	mustOK(t, h.client.Remove(ctx, inst.ID))
+	info, err = h.agent.Info(ctx)
+	mustOK(t, err)
+	if info.Heartbeat.ActiveInstances != 0 {
+		t.Fatalf("routineInfo ActiveInstances=%d after remove, want 0", info.Heartbeat.ActiveInstances)
+	}
+}

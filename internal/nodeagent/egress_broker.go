@@ -1,0 +1,918 @@
+package nodeagent
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"net"
+	"net/http"
+	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/egress/nflog"
+	"github.com/cwj2001/cellglen/internal/egressaudit"
+	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"github.com/cwj2001/cellglen/internal/worker"
+)
+
+type slotBrokerListener interface {
+	Addr() netip.AddrPort
+	Close() error
+}
+
+type egressBrokerBinding struct {
+	id           string
+	slot         int
+	birth        string
+	bootID       string
+	policyDigest string
+	generation   uint32
+	listener     slotBrokerListener
+}
+
+type sandboxBrokerSession struct {
+	sandboxID     string
+	routes        []string
+	dynamicRoutes []egressbroker.DynamicRoute
+	ca            *egressbroker.EphemeralCA
+	placeholders  map[string]string
+	envVars       map[string]string
+	streamCtx     context.Context
+	streamCancel  context.CancelFunc
+}
+
+func (s *sandboxBrokerSession) close() {
+	s.closeWithCA(true)
+}
+
+func (s *sandboxBrokerSession) closeWithCA(closeCA bool) {
+	if s == nil {
+		return
+	}
+	if s.streamCancel != nil {
+		s.streamCancel()
+		s.streamCancel = nil
+	}
+	if closeCA && s.ca != nil {
+		s.ca.Close()
+		s.ca = nil
+	}
+	egressbroker.ClearDynamicRoutes(s.dynamicRoutes)
+	s.dynamicRoutes = nil
+	clear(s.placeholders)
+	s.placeholders = nil
+	clear(s.envVars)
+	s.envVars = nil
+}
+
+type egressBrokerRuntime struct {
+	mu        sync.Mutex
+	closed    bool
+	broker    *egressbroker.Broker
+	listeners map[string]*egressBrokerBinding
+	sessions  map[string]*sandboxBrokerSession
+	wg        sync.WaitGroup
+	ctx       context.Context
+	cancel    context.CancelFunc
+
+	listen func(slot int, maxInFlight int, tlsCfg *tls.Config, handler http.Handler) (slotBrokerListener, error)
+}
+
+var (
+	defaultEgressBrokerListen   = listenSlotBroker
+	defaultEgressBrokerResolver egressbroker.IPResolver
+)
+
+func listenSlotBroker(slot int, maxInFlight int, tlsCfg *tls.Config, handler http.Handler) (slotBrokerListener, error) {
+	binding, err := firecracker.SlotBrokerBindingFor(slot)
+	if err != nil {
+		return nil, err
+	}
+	return egressbroker.ListenSlot(egressbroker.SlotBrokerListenerConfig{
+		ListenAddr:  binding.ListenAddr,
+		BindDevice:  binding.Device,
+		PinnedPeer:  binding.PeerAddr,
+		TLSConfig:   tlsCfg,
+		Handler:     handler,
+		MaxInFlight: maxInFlight,
+	})
+}
+
+func brokerTopologyProtected(controlPlaneURL string) (hardProtected, topologyProtected []netip.Prefix) {
+	if ifaces, err := net.InterfaceAddrs(); err == nil {
+		for _, a := range ifaces {
+			if p, err := netip.ParsePrefix(a.String()); err == nil {
+				ip := p.Addr().Unmap()
+				if ip.IsValid() && ip.Zone() == "" && !ip.Is4In6() {
+					topologyProtected = append(topologyProtected, netip.PrefixFrom(ip, ip.BitLen()))
+				}
+			}
+		}
+	}
+	if controlPlaneURL != "" {
+		if u, err := endpoint(controlPlaneURL); err == nil {
+			if ip, err := netip.ParseAddr(u.Hostname()); err == nil {
+				ip = ip.Unmap()
+				if ip.IsValid() && ip.Zone() == "" && !ip.Is4In6() {
+					p := netip.PrefixFrom(ip, ip.BitLen())
+					if ip.IsLoopback() {
+						topologyProtected = append(topologyProtected, p)
+					} else {
+						hardProtected = append(hardProtected, p)
+					}
+				}
+			}
+		}
+	}
+	return hardProtected, topologyProtected
+}
+
+func (a *Agent) recordBrokerAuditEvent(ev egressbroker.AuditEvent) {
+	b := a.egressBroker
+	ea := a.egressAudit
+	if ea == nil || ea.store == nil || ev.SandboxID == "" {
+		return
+	}
+	slot := 1
+	birth := "broker"
+	bootID := "broker"
+	policyDigest := strings.Repeat("0", 64)
+	gen := uint32(1)
+	if b != nil {
+		b.mu.Lock()
+		for _, entry := range b.listeners {
+			if entry.id == ev.SandboxID {
+				slot = entry.slot
+				if entry.birth != "" {
+					birth = entry.birth
+				}
+				if entry.bootID != "" {
+					bootID = entry.bootID
+				}
+				if len(entry.policyDigest) == 64 {
+					policyDigest = entry.policyDigest
+				}
+				if entry.generation > 0 && entry.generation <= 65535 {
+					gen = entry.generation
+				}
+				break
+			}
+		}
+		b.mu.Unlock()
+	}
+	ts := ev.Timestamp
+	if ts.IsZero() {
+		ts = a.wallTime().UTC()
+	}
+	dstPort := ev.Port
+	if dstPort == 0 {
+		dstPort = 443
+	}
+	ruleID := ev.RuleID
+	if ruleID == "" {
+		if ev.Route != "" {
+			ruleID = "broker:" + ev.Route
+		} else {
+			ruleID = "broker:denied"
+		}
+	}
+	reason := ev.Reason
+	if reason == "" {
+		if ev.Verdict == "allow" {
+			reason = "allowed"
+		} else {
+			reason = "denied"
+		}
+	}
+	verdict := "deny"
+	if ev.Verdict == "allow" {
+		verdict = "allow"
+	}
+	rec := egressaudit.Record{
+		SandboxID:    ev.SandboxID,
+		Owner:        a.cfg.ID,
+		Slot:         slot,
+		Birth:        birth,
+		BootID:       bootID,
+		PolicyDigest: policyDigest,
+		Generation:   gen,
+		Kind:         "broker_request",
+		Packet: nflog.Packet{
+			Family:        4,
+			Protocol:      "tcp",
+			SourceIP:      netip.MustParseAddr("172.30.0.2"),
+			DestinationIP: netip.MustParseAddr(firecracker.GuestHostAlias),
+			Ports:         &nflog.Ports{Source: 0, Destination: dstPort},
+		},
+		Verdict: verdict,
+		RuleID:  ruleID,
+		Class:   "broker",
+		Broker: &egressaudit.BrokerObservation{
+			Host:   ev.Host,
+			Port:   ev.Port,
+			Method: ev.Method,
+			Status: ev.Status,
+			Reason: reason,
+		},
+		First: ts,
+		Last:  ts,
+		Count: 1,
+		Epoch: ea.store.Epoch(),
+	}
+	if !egressaudit.ValidRecord(rec) {
+		return
+	}
+	putCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	_, _ = ea.store.Put(putCtx, rec)
+}
+
+func (a *Agent) startEgressBroker(parent context.Context) error {
+	ctx, cancel := context.WithCancel(parent)
+	hardProt, topoProt := brokerTopologyProtected(a.cfg.ControlPlaneURL)
+	var cfg egressbroker.Config
+	allowEmpty := true
+	if a.cfg.EgressBroker != nil {
+		cfg = *a.cfg.EgressBroker
+		allowEmpty = false
+	}
+	broker, err := egressbroker.NewBroker(cfg, egressbroker.Options{
+		NodeID:            a.cfg.ID,
+		AuditSink:         a.recordBrokerAuditEvent,
+		HardProtected:     hardProt,
+		TopologyProtected: topoProt,
+		Resolver:          defaultEgressBrokerResolver,
+		Clock:             a.wallTime,
+		AllowEmptyRoutes:  allowEmpty,
+	})
+	if err != nil {
+		cancel()
+		return err
+	}
+	a.egressBroker = &egressBrokerRuntime{
+		broker:    broker,
+		listeners: make(map[string]*egressBrokerBinding),
+		sessions:  make(map[string]*sandboxBrokerSession),
+		ctx:       ctx,
+		cancel:    cancel,
+		listen:    defaultEgressBrokerListen,
+	}
+	return nil
+}
+
+func (a *Agent) stopEgressBroker() {
+	b := a.egressBroker
+	if b == nil {
+		return
+	}
+	b.cancel()
+	b.mu.Lock()
+	b.closed = true
+	active := make([]*egressBrokerBinding, 0, len(b.listeners))
+	for birth, entry := range b.listeners {
+		active = append(active, entry)
+		delete(b.listeners, birth)
+	}
+	sessions := make([]*sandboxBrokerSession, 0, len(b.sessions))
+	for sid, sess := range b.sessions {
+		sessions = append(sessions, sess)
+		delete(b.sessions, sid)
+	}
+	b.mu.Unlock()
+	for _, entry := range active {
+		_ = entry.listener.Close()
+	}
+	b.wg.Wait()
+	for _, sess := range sessions {
+		sess.close()
+	}
+	if b.broker != nil {
+		b.broker.Close()
+	}
+}
+
+func (a *Agent) hasBrokerRoutes(routes []string) bool {
+	if len(routes) == 0 {
+		return true
+	}
+	b := a.egressBroker
+	if b == nil || b.broker == nil || !b.broker.HasAllRoutes(routes) {
+		return false
+	}
+	if _, err := b.broker.PortsForRoutes(routes); err != nil {
+		return false
+	}
+	if _, _, err := b.broker.GenerateSandboxPlaceholders(routes); err != nil {
+		return false
+	}
+	return true
+}
+
+func (a *Agent) brokerRouteNames() []string {
+	b := a.egressBroker
+	if b == nil || b.broker == nil {
+		return nil
+	}
+	return b.broker.RouteNames()
+}
+
+func (a *Agent) brokerSyntheticHosts(routes []string) map[string]netip.Addr {
+	b := a.egressBroker
+	if b == nil || b.broker == nil || len(routes) == 0 {
+		return nil
+	}
+	hosts, err := b.broker.SyntheticHostsForRoutes(routes, netip.MustParseAddr(firecracker.GuestHostAlias))
+	if err != nil {
+		return nil
+	}
+	return hosts
+}
+
+func (a *Agent) brokerSyntheticHostsFor(routes, brokerHosts []string) map[string]netip.Addr {
+	gw := netip.MustParseAddr(firecracker.GuestHostAlias)
+	var out map[string]netip.Addr
+	if len(routes) > 0 {
+		out = a.brokerSyntheticHosts(routes)
+	}
+	if len(brokerHosts) == 0 {
+		return out
+	}
+	if out == nil {
+		out = make(map[string]netip.Addr, len(brokerHosts))
+	}
+	for _, h := range brokerHosts {
+		out[h] = gw
+	}
+	return out
+}
+
+func (a *Agent) ensureSandboxBrokerSession(sandboxID string, routes []string) (*sandboxBrokerSession, error) {
+	return a.ensureSandboxBrokerSessionState(sandboxID, routes, nil, true, false)
+}
+
+func (a *Agent) setSandboxBrokerSession(sandboxID string, routes []string, dynamicRoutes []egressbroker.DynamicRoute) (*sandboxBrokerSession, error) {
+	return a.ensureSandboxBrokerSessionState(sandboxID, routes, dynamicRoutes, false, false)
+}
+
+func (a *Agent) ensureSandboxBrokerSessionState(sandboxID string, routes []string, dynamicRoutes []egressbroker.DynamicRoute, preserveDynamic bool, allowEmptyCA bool) (*sandboxBrokerSession, error) {
+	b := a.egressBroker
+	if b == nil || b.broker == nil {
+		return nil, errors.New("egress broker runtime unavailable")
+	}
+	var validatedDyn []egressbroker.DynamicRoute
+	if !preserveDynamic {
+		var err error
+		validatedDyn, err = egressbroker.ValidateDynamicRoutes(dynamicRoutes)
+		if err != nil {
+			return nil, err
+		}
+		if len(routes) == 0 && len(validatedDyn) == 0 && !allowEmptyCA {
+			a.retireSandboxBrokerSession(sandboxID)
+			return nil, nil
+		}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		egressbroker.ClearDynamicRoutes(validatedDyn)
+		return nil, ErrClosed
+	}
+	if existing, ok := b.sessions[sandboxID]; ok && existing != nil && existing.ca != nil && slices.Equal(existing.routes, routes) {
+		if !preserveDynamic {
+			egressbroker.ClearDynamicRoutes(existing.dynamicRoutes)
+			existing.dynamicRoutes = validatedDyn
+		}
+		return existing, nil
+	}
+	if preserveDynamic && len(routes) == 0 && !allowEmptyCA {
+		return nil, nil
+	}
+	ca, err := egressbroker.GenerateEphemeralCA(sandboxID)
+	if err != nil {
+		egressbroker.ClearDynamicRoutes(validatedDyn)
+		return nil, err
+	}
+	var placeholders, envVars map[string]string
+	if len(routes) > 0 {
+		placeholders, envVars, err = b.broker.GenerateSandboxPlaceholders(routes)
+		if err != nil {
+			ca.Close()
+			egressbroker.ClearDynamicRoutes(validatedDyn)
+			return nil, err
+		}
+	}
+	if prev := b.sessions[sandboxID]; prev != nil {
+		prev.close()
+	}
+	sCtx, sCancel := context.WithCancel(b.ctx)
+	sess := &sandboxBrokerSession{
+		sandboxID:     sandboxID,
+		routes:        slices.Clone(routes),
+		dynamicRoutes: validatedDyn,
+		ca:            ca,
+		placeholders:  placeholders,
+		envVars:       envVars,
+		streamCtx:     sCtx,
+		streamCancel:  sCancel,
+	}
+	b.sessions[sandboxID] = sess
+	return sess, nil
+}
+
+// stageSandboxBrokerSession prepares a replacement broker session without
+// mutating or closing the currently active session, so a failed UpdateNetwork
+// preserves existing static CAs and cg_ph_ placeholders untouched.
+func (a *Agent) stageSandboxBrokerSession(sandboxID string, routes []string, dynamicRoutes []egressbroker.DynamicRoute) (*sandboxBrokerSession, error) {
+	b := a.egressBroker
+	if b == nil || b.broker == nil {
+		return nil, errors.New("egress broker runtime unavailable")
+	}
+	validatedDyn, err := egressbroker.ValidateDynamicRoutes(dynamicRoutes)
+	if err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		egressbroker.ClearDynamicRoutes(validatedDyn)
+		return nil, ErrClosed
+	}
+	sCtx, sCancel := context.WithCancel(b.ctx)
+	if existing := b.sessions[sandboxID]; existing != nil && existing.ca != nil && slices.Equal(existing.routes, routes) {
+		var phCopy, envCopy map[string]string
+		if len(existing.placeholders) > 0 {
+			phCopy = make(map[string]string, len(existing.placeholders))
+			for k, v := range existing.placeholders {
+				phCopy[k] = v
+			}
+		}
+		if len(existing.envVars) > 0 {
+			envCopy = make(map[string]string, len(existing.envVars))
+			for k, v := range existing.envVars {
+				envCopy[k] = v
+			}
+		}
+		return &sandboxBrokerSession{
+			sandboxID:     sandboxID,
+			routes:        slices.Clone(routes),
+			dynamicRoutes: validatedDyn,
+			ca:            existing.ca,
+			placeholders:  phCopy,
+			envVars:       envCopy,
+			streamCtx:     sCtx,
+			streamCancel:  sCancel,
+		}, nil
+	}
+	ca, err := egressbroker.GenerateEphemeralCA(sandboxID)
+	if err != nil {
+		sCancel()
+		egressbroker.ClearDynamicRoutes(validatedDyn)
+		return nil, err
+	}
+	var placeholders, envVars map[string]string
+	if len(routes) > 0 {
+		placeholders, envVars, err = b.broker.GenerateSandboxPlaceholders(routes)
+		if err != nil {
+			sCancel()
+			ca.Close()
+			egressbroker.ClearDynamicRoutes(validatedDyn)
+			return nil, err
+		}
+	}
+	return &sandboxBrokerSession{
+		sandboxID:     sandboxID,
+		routes:        slices.Clone(routes),
+		dynamicRoutes: validatedDyn,
+		ca:            ca,
+		placeholders:  placeholders,
+		envVars:       envVars,
+		streamCtx:     sCtx,
+		streamCancel:  sCancel,
+	}, nil
+}
+
+// commitSandboxBrokerSession installs staged as the active session, cancelling
+// the previous session's streams immediately and closing the old CA only if it
+// was replaced.
+func (a *Agent) commitSandboxBrokerSession(sandboxID string, staged *sandboxBrokerSession) {
+	b := a.egressBroker
+	if b == nil || sandboxID == "" {
+		if staged != nil {
+			staged.close()
+		}
+		return
+	}
+	b.mu.Lock()
+	prev := b.sessions[sandboxID]
+	if staged == nil {
+		delete(b.sessions, sandboxID)
+	} else {
+		b.sessions[sandboxID] = staged
+	}
+	b.mu.Unlock()
+	if prev != nil {
+		closeOldCA := staged == nil || prev.ca != staged.ca
+		prev.closeWithCA(closeOldCA)
+	}
+}
+
+// abortSandboxBrokerSession discards an uncommitted staged session without
+// disturbing the currently active session's CA or placeholders.
+func (a *Agent) abortSandboxBrokerSession(sandboxID string, staged *sandboxBrokerSession) {
+	if staged == nil {
+		return
+	}
+	b := a.egressBroker
+	closeCA := true
+	if b != nil && sandboxID != "" {
+		b.mu.Lock()
+		if cur := b.sessions[sandboxID]; cur != nil && cur.ca == staged.ca {
+			closeCA = false
+		}
+		b.mu.Unlock()
+	}
+	staged.closeWithCA(closeCA)
+}
+
+func (a *Agent) activeDynamicBrokerHosts(sandboxID string) []string {
+	b := a.egressBroker
+	if b == nil || sandboxID == "" {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	sess := b.sessions[sandboxID]
+	if sess == nil || len(sess.dynamicRoutes) == 0 {
+		return nil
+	}
+	return egressbroker.DynamicRouteHosts(sess.dynamicRoutes)
+}
+
+func (a *Agent) sandboxBrokerSessionFor(sandboxID string) (*egressbroker.EphemeralCA, map[string]string, []egressbroker.DynamicRoute) {
+	ca, ph, dyn, _ := a.sandboxBrokerSessionWithCtx(sandboxID)
+	return ca, ph, dyn
+}
+
+func (a *Agent) sandboxBrokerSessionWithCtx(sandboxID string) (*egressbroker.EphemeralCA, map[string]string, []egressbroker.DynamicRoute, context.Context) {
+	b := a.egressBroker
+	if b == nil || sandboxID == "" {
+		return nil, nil, nil, nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	sess := b.sessions[sandboxID]
+	if sess == nil || sess.ca == nil {
+		return nil, nil, nil, nil
+	}
+	var phCopy map[string]string
+	if len(sess.placeholders) > 0 {
+		phCopy = make(map[string]string, len(sess.placeholders))
+		for k, v := range sess.placeholders {
+			phCopy[k] = v
+		}
+	}
+	return sess.ca, phCopy, egressbroker.CloneDynamicRoutes(sess.dynamicRoutes), sess.streamCtx
+}
+
+func (a *Agent) retireSandboxBrokerSession(sandboxID string) {
+	b := a.egressBroker
+	if b == nil || sandboxID == "" {
+		return
+	}
+	b.mu.Lock()
+	sess := b.sessions[sandboxID]
+	delete(b.sessions, sandboxID)
+	b.mu.Unlock()
+	if sess != nil {
+		sess.close()
+	}
+}
+
+// BrokerPortsFor implements worker.BrokerProvider.
+func (a *Agent) BrokerPortsFor(routes []string) ([]uint16, error) {
+	b := a.egressBroker
+	if b == nil || b.broker == nil {
+		if len(routes) == 0 {
+			return nil, nil
+		}
+		return nil, errors.New("egress broker runtime unavailable")
+	}
+	return b.broker.PortsForRoutes(routes)
+}
+
+// BrokerInitFor implements worker.BrokerProvider for fresh sandbox creation.
+func (a *Agent) BrokerInitFor(sandboxID string, routes []string) (worker.BrokerInitData, error) {
+	sess, err := a.ensureSandboxBrokerSessionState(sandboxID, routes, nil, true, false)
+	if err != nil || sess == nil {
+		return worker.BrokerInitData{}, err
+	}
+	var envCopy map[string]string
+	if len(sess.envVars) > 0 {
+		envCopy = make(map[string]string, len(sess.envVars))
+		for k, v := range sess.envVars {
+			envCopy[k] = v
+		}
+	}
+	return worker.BrokerInitData{
+		CAPEM:   sess.ca.CertPEMString(),
+		EnvVars: envCopy,
+	}, nil
+}
+
+// BrokerRestoreFor implements worker.BrokerProvider for restored sandboxes.
+func (a *Agent) BrokerRestoreFor(sandboxID string, routes []string) (worker.BrokerInitData, error) {
+	sess, err := a.ensureSandboxBrokerSessionState(sandboxID, routes, nil, true, true)
+	if err != nil || sess == nil {
+		return worker.BrokerInitData{}, err
+	}
+	var envCopy map[string]string
+	if len(sess.envVars) > 0 {
+		envCopy = make(map[string]string, len(sess.envVars))
+		for k, v := range sess.envVars {
+			envCopy[k] = v
+		}
+	}
+	return worker.BrokerInitData{
+		CAPEM:   sess.ca.CertPEMString(),
+		EnvVars: envCopy,
+	}, nil
+}
+
+// authorizeEgressBroker checks live journal identity, execution generation,
+// applied slot receipt, integrity fence, active non-suspended phase,
+// non-expired lease, captured allowed routes, and in-RAM ephemeral CA. When
+// registerStream is true, it also registers the HTTP request under A1
+// data-stream custody in the same critical section so expiry, deletion,
+// suspension, fencing, or shutdown immediately aborts active broker streams.
+func (a *Agent) authorizeEgressBroker(reqCtx context.Context, slot int, birth string, registerStream bool) (egressbroker.AuthGrant, error) {
+	if slot < 1 || slot > 32767 || birth == "" {
+		return egressbroker.AuthGrant{}, egressbroker.ErrUnauthorized
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return egressbroker.AuthGrant{}, egressbroker.ErrUnauthorized
+	}
+	var raw []byte
+	if a.journal.db.QueryRow("SELECT value FROM authority WHERE key=?", "egressSlot:"+strconv.Itoa(slot)).Scan(&raw) != nil {
+		return egressbroker.AuthGrant{}, egressbroker.ErrUnauthorized
+	}
+	var binding egressSlotBinding
+	if strictPersisted(raw, &binding) != nil || binding.Version != 1 || binding.Receipt.Validate() != nil || binding.Receipt.Birth != birth {
+		return egressbroker.AuthGrant{}, egressbroker.ErrUnauthorized
+	}
+	instance, phase, err := a.journal.instance(binding.SandboxID)
+	if err != nil {
+		return egressbroker.AuthGrant{}, egressbroker.ErrUnauthorized
+	}
+	grant := egressbroker.AuthGrant{
+		SandboxID:    instance.ID,
+		Owner:        instance.Owner,
+		PolicyDigest: instance.Egress.Digest,
+		ExpiresAt:    instance.ExpiresAt,
+	}
+	if instance.Owner != binding.Owner || instance.Owner.Generation == 0 ||
+		instance.Owner != a.owner(instance.Owner.Generation) ||
+		instance.Egress.Digest != binding.Receipt.PolicyDigest ||
+		!instance.Egress.HasBroker() {
+		return grant, egressbroker.ErrUnauthorized
+	}
+	if a.egressIntegrityFencedLocked(instance.ID) {
+		return grant, egressbroker.ErrUnauthorized
+	}
+	if instance.ExpiresAt.IsZero() || a.instanceExpired(instance) {
+		return grant, egressbroker.ErrLeaseExpired
+	}
+	if phase != "ready" || a.active[instance.ID] {
+		return grant, egressbroker.ErrUnauthorized
+	}
+	ca, placeholders, dynamicRoutes, sessStreamCtx := a.sandboxBrokerSessionWithCtx(instance.ID)
+	if ca == nil {
+		return grant, egressbroker.ErrUnauthorized
+	}
+	if registerStream {
+		streamCtx, finish, err := a.registerDataStreamLocked(reqCtx, instance)
+		if err != nil {
+			egressbroker.ClearDynamicRoutes(dynamicRoutes)
+			if errors.Is(err, errDataStreamExpired) {
+				return grant, egressbroker.ErrLeaseExpired
+			}
+			return grant, egressbroker.ErrUnauthorized
+		}
+		if sessStreamCtx != nil {
+			combinedCtx, cancelCombined := context.WithCancel(streamCtx)
+			stopSess := context.AfterFunc(sessStreamCtx, cancelCombined)
+			origFinish := finish
+			finish = func() {
+				stopSess()
+				cancelCombined()
+				if origFinish != nil {
+					origFinish()
+				}
+			}
+			streamCtx = combinedCtx
+		}
+		grant.StreamCtx = streamCtx
+		grant.Finish = finish
+	}
+	grant.AllowedRoutes = slices.Clone(instance.Egress.CredentialRoutes)
+	grant.Placeholders = placeholders
+	grant.DynamicRoutes = dynamicRoutes
+	grant.AllowedDomains = slices.Clone(instance.Egress.Domains)
+	grant.DomainDeny = slices.Clone(instance.Egress.DomainDeny)
+	grant.DeniedPrefixes = slices.Clone(instance.Egress.Request.DenyOut)
+	grant.EffectiveRules = slices.Clone(instance.Egress.Effective)
+	grant.CA = ca
+	return grant, nil
+}
+
+// attachEgressBroker binds one unprivileged per-slot transparent TLS credential
+// broker listener before guest execution for broker-enabled captures. Non-broker
+// captures attach no listener and incur zero extra sockets or goroutines.
+func (a *Agent) attachEgressBroker(ctx context.Context, id string, slot int, receipt firecracker.NetworkReceipt) error {
+	b := a.egressBroker
+	if b == nil {
+		return errors.New("egress broker runtime unavailable")
+	}
+	if slot < 1 || slot > 32767 || receipt.Validate() != nil {
+		return errors.Join(firecracker.ErrNetworkIntegrity, errors.New("invalid egress broker receipt"))
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	closed := a.closed
+	instance, phase, readErr := a.journal.instance(id)
+	fenced := a.egressIntegrityFencedLocked(id)
+	a.mu.Unlock()
+	if closed {
+		return ErrClosed
+	}
+	if readErr != nil || bindingTerminal(phase) || instance.Egress.Digest != receipt.PolicyDigest {
+		return errors.Join(firecracker.ErrNetworkIntegrity, errors.New("egress broker binding mismatch"))
+	}
+	if !instance.Egress.HasBroker() {
+		return nil
+	}
+	if fenced {
+		return errors.Join(firecracker.ErrNetworkIntegrity, errors.New("egress broker integrity fenced"))
+	}
+	if b.broker == nil || (len(instance.Egress.CredentialRoutes) > 0 && !b.broker.HasAllRoutes(instance.Egress.CredentialRoutes)) {
+		return errors.Join(firecracker.ErrNetworkIntegrity, errors.New("egress broker route configuration missing"))
+	}
+
+	// Ensure this sandbox has an in-RAM ephemeral CA and placeholder bindings
+	// ready before the guest executes (preserving any pre-installed dynamic routes).
+	if _, err := a.ensureSandboxBrokerSessionState(id, instance.Egress.CredentialRoutes, nil, true, true); err != nil {
+		return err
+	}
+
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return ErrClosed
+	}
+	if existing, ok := b.listeners[receipt.Birth]; ok && existing.id == id && existing.slot == slot {
+		existing.policyDigest = receipt.PolicyDigest
+		existing.generation = receipt.Generation
+		b.mu.Unlock()
+		return nil
+	}
+	listenFn := b.listen
+	maxInFlight := b.broker.MaxInFlightPerSlot()
+	b.mu.Unlock()
+
+	birth := receipt.Birth
+	tlsCfg := b.broker.TLSConfigForSlot(func(hsCtx context.Context) (egressbroker.AuthGrant, error) {
+		return a.authorizeEgressBroker(hsCtx, slot, birth, false)
+	})
+	handler := b.broker.HandlerForSlot(func(reqCtx context.Context) (egressbroker.AuthGrant, error) {
+		return a.authorizeEgressBroker(reqCtx, slot, birth, true)
+	})
+	ln, err := listenFn(slot, maxInFlight, tlsCfg, handler)
+	if err != nil {
+		return err
+	}
+
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		_ = ln.Close()
+		return ErrClosed
+	}
+	if existing, ok := b.listeners[birth]; ok {
+		b.mu.Unlock()
+		_ = ln.Close()
+		if existing.id == id && existing.slot == slot {
+			return nil
+		}
+		return errors.Join(firecracker.ErrNetworkIntegrity, errors.New("duplicate egress broker birth"))
+	}
+	b.listeners[birth] = &egressBrokerBinding{
+		id:           id,
+		slot:         slot,
+		birth:        birth,
+		bootID:       receipt.BootID,
+		policyDigest: receipt.PolicyDigest,
+		generation:   receipt.Generation,
+		listener:     ln,
+	}
+	b.mu.Unlock()
+	return nil
+}
+
+func (a *Agent) detachEgressBrokerKeepSession(slot int, birth string) {
+	b := a.egressBroker
+	if b == nil || birth == "" {
+		return
+	}
+	b.mu.Lock()
+	entry := b.listeners[birth]
+	if entry != nil && (slot == 0 || entry.slot == slot) {
+		delete(b.listeners, birth)
+	} else {
+		entry = nil
+	}
+	b.mu.Unlock()
+	if entry != nil {
+		_ = entry.listener.Close()
+	}
+}
+
+func (a *Agent) detachEgressBroker(slot int, birth string) {
+	b := a.egressBroker
+	if b == nil || birth == "" {
+		return
+	}
+	b.mu.Lock()
+	entry := b.listeners[birth]
+	var retiredSession *sandboxBrokerSession
+	if entry != nil && (slot == 0 || entry.slot == slot) {
+		delete(b.listeners, birth)
+		stillBound := false
+		for _, other := range b.listeners {
+			if other.id == entry.id {
+				stillBound = true
+				break
+			}
+		}
+		if !stillBound {
+			retiredSession = b.sessions[entry.id]
+			delete(b.sessions, entry.id)
+		}
+	} else {
+		entry = nil
+	}
+	b.mu.Unlock()
+	if entry != nil {
+		_ = entry.listener.Close()
+	}
+	if retiredSession != nil {
+		retiredSession.close()
+	}
+}
+
+// retireEgressBrokerBindingLocked removes any per-slot broker listeners and
+// wipes the in-RAM ephemeral CA session for id while the caller holds a.mu,
+// closing listeners asynchronously on b.wg so Close() never deadlocks against
+// in-flight handlers reading the journal under a.mu.
+func (a *Agent) retireEgressBrokerBindingLocked(id string) {
+	b := a.egressBroker
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return
+	}
+	var removed []*egressBrokerBinding
+	for birth, entry := range b.listeners {
+		if entry.id == id {
+			removed = append(removed, entry)
+			delete(b.listeners, birth)
+		}
+	}
+	retiredSession := b.sessions[id]
+	delete(b.sessions, id)
+	if len(removed) > 0 || retiredSession != nil {
+		b.wg.Add(1)
+	}
+	b.mu.Unlock()
+	if len(removed) > 0 || retiredSession != nil {
+		go func() {
+			defer b.wg.Done()
+			for _, entry := range removed {
+				_ = entry.listener.Close()
+			}
+			if retiredSession != nil {
+				retiredSession.close()
+			}
+		}()
+	}
+}

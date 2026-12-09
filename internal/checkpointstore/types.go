@@ -1,0 +1,206 @@
+// Package checkpointstore publishes private, self-contained native archives.
+// A receipt is public-safe; the archive, fork specification and manifest are not.
+// Only a committed manifest constitutes publication. No native actions occur here.
+package checkpointstore
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"os"
+	"sync"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/minio/minio-go/v7"
+)
+
+// Config is host-only operator configuration, never guest business storage.
+// CredentialsFile is owned single-link 0600 JSON {"accessKey":...,"secretKey":...}.
+// CAFile is a non-writable single-link PEM certificate (0644/0600, caller or root owned).
+// Endpoint must be HTTPS by default (TLS 1.2+); setting AllowInsecureHTTP permits
+// explicit plaintext HTTP endpoints without CAFile while retaining host pinning.
+// Addresses optionally pins numeric destination IPs; TLS still verifies Endpoint's
+// hostname. MaxArchiveBytes is required.
+type Config struct {
+	Endpoint, Bucket, Region, Prefix, CredentialsFile, CAFile string
+	Addresses                                                 []string
+	MaxArchiveBytes                                           int64
+	// PreallocateMaterializedArchive allocates the verified archive length plus
+	// its one-byte overflow check before download, without changing logical size.
+	// Unsupported filesystems fail closed. This covers only the transport file,
+	// not aggregate disk headroom, journal capacity, or native expansion.
+	PreallocateMaterializedArchive bool
+	// AllowInsecureHTTP explicitly opts in to plaintext http:// S3/MinIO endpoints
+	// (default false: HTTPS required). Emits a startup warning and forbids CAFile.
+	AllowInsecureHTTP bool `json:"allowInsecureHttp,omitempty"`
+}
+
+type RuntimeIdentity struct {
+	Architecture   string `json:"architecture"`
+	Format         string `json:"format"`
+	EngineSHA256   string `json:"engineSHA256"`
+	FirmwareSHA256 string `json:"firmwareSHA256"`
+	EnvdSHA256     string `json:"envdSHA256"`
+	CPUCount       int    `json:"cpuCount"`
+	MemoryMB       int    `json:"memoryMB"`
+	DiskSizeMB     int    `json:"diskSizeMB"`
+	RAMBytes       int64  `json:"ramBytes"`
+}
+
+// ForkSpec serializes captured secrets. Origin is audit identity, not execution
+// permission. Version 4 adds immutable egress to the version 3 observation.
+type ForkSpec struct {
+	SourceID         string               `json:"sourceID"`
+	Origin           core.ExecutionOwner  `json:"origin"`
+	AccessToken      string               `json:"accessToken"`
+	StorageBindingID string               `json:"storageBindingID"`
+	StorageMode      string               `json:"storageMode,omitempty"`
+	Endpoint         string               `json:"endpoint"`
+	Bucket           string               `json:"bucket"`
+	TemplateID       string               `json:"templateID"`
+	Metadata         map[string]string    `json:"metadata"`
+	EnvVars          map[string]string    `json:"envVars"`
+	Runtime          RuntimeIdentity      `json:"runtime"`
+	Version          int                  `json:"version,omitempty"`
+	GuestPorts       []int                `json:"guestPorts,omitempty"`
+	EnvdObservation  core.EnvdObservation `json:"envdObservation,omitzero"`
+	Egress           *egress.Captured     `json:"egress,omitempty"`
+}
+
+// The historical shape is frozen: adding fields to ForkSpec cannot authorize
+// those fields in old content-addressed specifications.
+type historicalForkSpec struct {
+	SourceID         string              `json:"sourceID"`
+	Origin           core.ExecutionOwner `json:"origin"`
+	AccessToken      string              `json:"accessToken"`
+	StorageBindingID string              `json:"storageBindingID"`
+	StorageMode      string              `json:"storageMode,omitempty"`
+	Endpoint         string              `json:"endpoint"`
+	Bucket           string              `json:"bucket"`
+	TemplateID       string              `json:"templateID"`
+	Metadata         map[string]string   `json:"metadata"`
+	EnvVars          map[string]string   `json:"envVars"`
+	Runtime          RuntimeIdentity     `json:"runtime"`
+	Version          int                 `json:"version,omitempty"`
+	GuestPorts       []int               `json:"guestPorts,omitempty"`
+}
+
+func (s ForkSpec) MarshalJSON() ([]byte, error) {
+	if s.Version < 4 && s.Egress != nil || s.Version == 4 && (s.Egress == nil || egress.ValidateCaptured(*s.Egress) != nil) {
+		return nil, ErrCorrupt
+	}
+	if s.Version < 3 && !s.EnvdObservation.IsZero() {
+		return nil, ErrCorrupt
+	}
+	type fields ForkSpec
+	return json.Marshal(fields(s))
+}
+
+func (s *ForkSpec) UnmarshalJSON(data []byte) error {
+	// Select the original schema before decoding its fields. Reject duplicate
+	// declarations rather than letting JSON's last-key-wins rule select a codec.
+	d := json.NewDecoder(bytes.NewReader(data))
+	if token, err := d.Token(); err != nil || token != json.Delim('{') {
+		return ErrCorrupt
+	}
+	members := make(map[string]json.RawMessage)
+	for d.More() {
+		token, err := d.Token()
+		key, ok := token.(string)
+		if err != nil || !ok {
+			return ErrCorrupt
+		}
+		if _, duplicate := members[key]; duplicate {
+			return ErrCorrupt
+		}
+		var raw json.RawMessage
+		if d.Decode(&raw) != nil {
+			return ErrCorrupt
+		}
+		members[key] = raw
+	}
+	if token, err := d.Token(); err != nil || token != json.Delim('}') {
+		return ErrCorrupt
+	}
+	version := 0
+	if raw, present := members["version"]; present {
+		if json.Unmarshal(raw, &version) != nil || version != 2 && version != 3 && version != 4 {
+			return ErrCorrupt
+		}
+	}
+	if raw, present := members["egress"]; present {
+		if version != 4 {
+			return ErrCorrupt
+		}
+		if _, err := egress.DecodeCaptured(raw); err != nil {
+			return ErrCorrupt
+		}
+	} else if version == 4 {
+		return ErrCorrupt
+	}
+	var decoded ForkSpec
+	if version < 3 {
+		var old historicalForkSpec
+		if decodeStrict(data, &old) != nil {
+			return ErrCorrupt
+		}
+		decoded = ForkSpec{SourceID: old.SourceID, Origin: old.Origin, AccessToken: old.AccessToken, StorageBindingID: old.StorageBindingID, StorageMode: old.StorageMode, Endpoint: old.Endpoint, Bucket: old.Bucket, TemplateID: old.TemplateID, Metadata: old.Metadata, EnvVars: old.EnvVars, Runtime: old.Runtime, Version: old.Version, GuestPorts: old.GuestPorts}
+	} else {
+		type fields ForkSpec
+		var current fields
+		if decodeStrict(data, &current) != nil {
+			return ErrCorrupt
+		}
+		decoded = ForkSpec(current)
+	}
+	if !validSpec(decoded) {
+		return ErrCorrupt
+	}
+	*s = decoded
+	return nil
+}
+
+type Receipt struct {
+	Version        int    `json:"version"`
+	ID             string `json:"id"`
+	ManifestSHA256 string `json:"manifestSHA256"`
+}
+
+type Descriptor struct {
+	ID string `json:"id"`
+	// TemplateID comes from the verified committed fork, not a caller hint.
+	TemplateID    string          `json:"templateID"`
+	Runtime       RuntimeIdentity `json:"runtime"`
+	GuestPorts    []int           `json:"guestPorts,omitempty"`
+	ArchiveBytes  int64           `json:"archiveBytes"`
+	ArchiveSHA256 string          `json:"archiveSHA256"`
+}
+
+// Bundle retains verified content until Close. Go consumers borrow OpenReader.
+type Bundle struct {
+	archive     *os.File
+	archivePath string
+	Spec        ForkSpec
+	mu          sync.Mutex
+	stage       *os.File
+	parent      *os.File
+	stageName   string
+	closed      bool
+	closeErr    error
+}
+
+type Store struct {
+	client *minio.Client
+	config Config
+}
+
+var (
+	ErrInvalid           = errors.New("invalid checkpoint input")
+	ErrConflict          = errors.New("checkpoint identity conflicts with committed content")
+	ErrNotFound          = errors.New("checkpoint is not published")
+	ErrCorrupt           = errors.New("checkpoint content is invalid")
+	ErrUnavailable       = errors.New("checkpoint store unavailable; publication may be unknown")
+	ErrPrivatePath       = errors.New("checkpoint path is not privately owned")
+	ErrArchiveAllocation = errors.New("checkpoint archive allocation failed")
+)

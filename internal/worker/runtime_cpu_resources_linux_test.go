@@ -1,0 +1,536 @@
+//go:build linux
+
+package worker
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// This fixture exercises production SQLite policy/receipt code, NOT a kernel
+// capability seam. Its root is deliberately closed: it cannot create, recover or
+// launch a successful cgroup, even when the persisted receipt contains test data.
+func runtimeCPUSQLAuthority(t *testing.T, dir string) *NodeResources {
+	t.Helper()
+	if err := privateDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "resources.sqlite")
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	u := url.URL{Scheme: "file", Path: path}
+	db, err := sql.Open("sqlite3", u.String()+"?_journal_mode=WAL&_synchronous=FULL&_foreign_keys=on&_busy_timeout=10000&_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	lock, err := os.OpenFile(filepath.Join(dir, "authority.lock"), os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	n := &NodeResources{
+		cfg: NodeResourceConfig{StateDir: dir, MemoryPolicy: Guaranteed, MemoryPoolBytes: 8 << 30, StartupOverflow: &StartupOverflowConfig{Mode: "queue", MaxQueued: 16, MaxWaitSeconds: 30}, RuntimeCPU: &RuntimeCPUConfig{Root: "/delegated/workloads", QuotaUS: 100000, PeriodUS: 100000, Weight: 100}},
+		db:  db, cadence: time.Hour, starting: make(map[string]*startingRun), claims: make(map[string]*StartupClaim), stop: make(chan struct{}), stopped: make(chan struct{}),
+		runtimeCPU: &runtimeCPUResources{root: &RuntimeCPURoot{}, receipt: RuntimeCPUReceipt{BootID: "12345678-1234-4234-8234-123456789abc", RootPath: "/delegated/workloads", Root: RuntimeCPUDirectoryIdentity{Device: 20, Inode: 30}, ParentLimit: RuntimeCPULimit{QuotaUS: 400000, PeriodUS: 100000}}, runs: make(map[string]*RuntimeCPURun)},
+	}
+	n.lock = lock
+	n.runtimeCPU.authority, err = n.runtimeCPUAuthorityReceipt()
+	if err != nil {
+		lock.Close()
+		db.Close()
+		t.Fatal(err)
+	}
+	n.identity, err = persistentIdentity(db)
+	if err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { n.closeRuntimeCPU(); db.Close(); lock.Close() })
+	return n
+}
+
+func runtimeCPUEnrollSQL(t *testing.T, n *NodeResources) {
+	t.Helper()
+	if err := n.prepareRuntimeCPUPolicy(); err != nil {
+		t.Fatal(err)
+	}
+	var pool int64
+	if err := n.db.QueryRow("SELECT pool FROM policy WHERE id=1").Scan(&pool); err != nil {
+		t.Fatal(err)
+	}
+	if pool == 0 {
+		if err := n.assignRuntimeCPUPool(n.cfg.MemoryPoolBytes); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func runtimeCPUSQLReservation(t *testing.T, n *NodeResources, sid string) {
+	t.Helper()
+	if _, err := n.db.Exec("INSERT INTO resident(sid,bytes,charged,phase,owner) VALUES(?,?,?,'reserved',?)", sid, 1<<30, 1<<30, "/owned/home"); err != nil {
+		t.Fatal(err)
+	}
+	n.committed += 1 << 30
+}
+
+func runtimeCPUSQLIntent(t *testing.T, n *NodeResources, sid string) RuntimeCPUReceipt {
+	t.Helper()
+	operation := "1234567890abcdef1234567890abcdef"
+	r := n.runtimeCPU.receipt
+	r.Spec = RuntimeCPURunSpec{Name: "run-" + operation, PoolID: n.identity, Home: "/owned/home", OperationID: operation, Limit: RuntimeCPULimit{QuotaUS: n.cfg.RuntimeCPU.QuotaUS, PeriodUS: n.cfg.RuntimeCPU.PeriodUS}, Weight: n.cfg.RuntimeCPU.Weight}
+	encoded, err := runtimeCPUEncodeReceipt(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = n.persistRuntimeCPUIntent(sid, r.Spec.Home, operation, encoded); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+type runtimeCPUCountingReader struct {
+	*numericResources
+	samples int
+}
+
+func (r *runtimeCPUCountingReader) sample(now time.Time, runs map[string]*startingRun) resourceFrame {
+	r.samples++
+	return r.numericResources.sample(now, runs)
+}
+
+func TestRuntimeCPUVersionedPolicyDurablyRefusesLegacyReaders(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "node")
+	n := runtimeCPUSQLAuthority(t, dir)
+	runtimeCPUEnrollSQL(t, n)
+	if err := n.checkpointRuntimeCPUPolicy(); err != nil {
+		t.Fatal(err)
+	}
+	// immutable=1 reads the main file without WAL recovery. This must be a real
+	// incompatible policy schema, not a marker only new readers know to inspect.
+	u := url.URL{Scheme: "file", Path: filepath.Join(dir, "resources.sqlite")}
+	old, err := sql.Open("sqlite3", u.String()+"?immutable=1&mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mode string
+	var pool int64
+	if err = old.QueryRow("SELECT mode,pool FROM policy WHERE id=1").Scan(&mode, &pool); err == nil {
+		t.Fatal("legacy main-file reader accepted enabled CPU policy")
+	}
+	old.Close()
+	if err = n.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reader := &runtimeCPUCountingReader{numericResources: numericReader()}
+	if opened, err := openNodeResources(NodeResourceConfig{StateDir: dir, MemoryPoolBytes: 8 << 30}, reader, time.Hour); err == nil {
+		opened.Close()
+		t.Fatal("nil runtimeCPU reopened an enrolled authority")
+	}
+	if reader.samples != 0 {
+		t.Fatalf("legacy refusal occurred after %d sampler effects", reader.samples)
+	}
+}
+
+func TestRuntimeCPUDisabledConstructorPreservesLegacySchemaAndDefaults(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "node")
+	n, err := openNodeResources(NodeResourceConfig{StateDir: dir, MemoryPoolBytes: 8 << 30}, numericReader(), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	var statement, mode string
+	var pool int64
+	if err = n.db.QueryRow("SELECT sql FROM sqlite_master WHERE name='policy'").Scan(&statement); err != nil || !resourceTableMatches(statement, resourcePolicyDefinition) {
+		t.Fatalf("legacy schema changed: %q %v", statement, err)
+	}
+	if err = n.db.QueryRow("SELECT mode,pool FROM policy WHERE id=1").Scan(&mode, &pool); err != nil || mode != string(Guaranteed) || pool != 8<<30 || n.runtimeCPU != nil || n.cfg.RuntimeCPU != nil {
+		t.Fatalf("legacy default changed: mode=%q pool=%d err=%v", mode, pool, err)
+	}
+	encoded, err := json.Marshal(n.cfg)
+	if err != nil || strings.Contains(string(encoded), "runtimeCPU") {
+		t.Fatalf("disabled JSON acquired runtimeCPU fields: %s %v", encoded, err)
+	}
+	var tables int
+	if err = n.db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name='runtime_cpu_run'").Scan(&tables); err != nil || tables != 0 {
+		t.Fatalf("disabled constructor enrolled CPU state: tables=%d err=%v", tables, err)
+	}
+}
+
+func TestRuntimeCPUEnrollmentRequiresActualResidentDrain(t *testing.T) {
+	for _, drained := range []bool{false, true} {
+		t.Run(map[bool]string{false: "resident", true: "drained"}[drained], func(t *testing.T) {
+			n := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "node"))
+			if _, err := n.db.Exec("CREATE TABLE " + resourcePolicyDefinition + "; CREATE TABLE " + resourceResidentDefinition); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := n.db.Exec("INSERT INTO policy(id,mode,pool) VALUES(1,?,?)", string(MeasuredHeadroom), 4<<30); err != nil {
+				t.Fatal(err)
+			}
+			if !drained {
+				runtimeCPUSQLReservation(t, n, "existing")
+			}
+			err := n.prepareRuntimeCPUPolicy()
+			if !drained {
+				if err == nil {
+					t.Fatal("enrolled a nonempty pool")
+				}
+				var mode string
+				if err = n.db.QueryRow("SELECT mode FROM policy WHERE id=1").Scan(&mode); err != nil || mode != string(MeasuredHeadroom) {
+					t.Fatalf("failed enrollment rewrote legacy policy: %q %v", mode, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var mode string
+			var pool int64
+			if err = n.db.QueryRow("SELECT memory_mode,pool FROM policy WHERE id=1").Scan(&mode, &pool); err != nil || mode != string(MeasuredHeadroom) || pool != 4<<30 {
+				t.Fatalf("drained enrollment discarded memory policy: %s %d %v", mode, pool, err)
+			}
+			if err = n.validateRuntimeCPUPolicy(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestRuntimeCPUImmutablePolicyRejectsMismatchWithoutRewriting(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*NodeResources)
+	}{
+		{"quota", func(n *NodeResources) { n.cfg.RuntimeCPU.QuotaUS++ }},
+		{"period", func(n *NodeResources) { n.cfg.RuntimeCPU.PeriodUS++ }},
+		{"weight", func(n *NodeResources) { n.cfg.RuntimeCPU.Weight++ }},
+		{"root-path", func(n *NodeResources) { n.cfg.RuntimeCPU.Root = "/different/workloads" }},
+		{"root-inode", func(n *NodeResources) { n.runtimeCPU.receipt.Root.Inode++ }},
+		{"root-device", func(n *NodeResources) { n.runtimeCPU.receipt.Root.Device++ }},
+		{"boot", func(n *NodeResources) { n.runtimeCPU.receipt.BootID = "87654321-1234-4234-8234-123456789abc" }},
+		{"parent-limit", func(n *NodeResources) { n.runtimeCPU.receipt.ParentLimit.QuotaUS++ }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "node"))
+			runtimeCPUEnrollSQL(t, n)
+			runtimeCPUSQLReservation(t, n, "original")
+			original := runtimeCPUSQLIntent(t, n, "original")
+			before, err := runtimeCPUEncodeReceipt(original)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.change(n)
+			if err = n.prepareRuntimeCPUPolicy(); err == nil {
+				t.Fatal("reinterpreted immutable original CPU policy")
+			}
+			var retained string
+			var charge int64
+			if err = n.db.QueryRow("SELECT c.receipt,r.charged FROM runtime_cpu_run c JOIN resident r ON r.sid=c.sid WHERE c.sid='original'").Scan(&retained, &charge); err != nil || retained != before || charge != 1<<30 {
+				t.Fatalf("mismatch erased original custody: charge=%d err=%v", charge, err)
+			}
+		})
+	}
+}
+
+func TestRuntimeCPUOriginalPendingIntentSurvivesRestartWithoutAdoption(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "node")
+	first := runtimeCPUSQLAuthority(t, dir)
+	runtimeCPUEnrollSQL(t, first)
+	runtimeCPUSQLReservation(t, first, "pending")
+	original := runtimeCPUSQLIntent(t, first, "pending")
+	if err := first.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	n := runtimeCPUSQLAuthority(t, dir)
+	runtimeCPUEnrollSQL(t, n)
+	if err := n.db.QueryRow("SELECT COALESCE(SUM(charged),0) FROM resident").Scan(&n.committed); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.recoverRuntimeCPURuns(); err == nil || n.ledgerErr == nil {
+		t.Fatal("pending original mkdir intent became healthy/recreated")
+	}
+	if len(n.runtimeCPU.runs) != 0 {
+		t.Fatal("pending original intent adopted a child without an original captured receipt")
+	}
+	claim := &StartupClaim{node: n, sid: "pending", memory: 1 << 30}
+	if err := claim.BeginNative(); err == nil {
+		t.Fatal("pending original operation regenerated a fresh operation")
+	}
+	if err := n.ConfirmAbsent("pending", "/owned/home"); err == nil {
+		t.Fatal("native absence alone released unknown original mkdir custody")
+	}
+	record, err := n.readRuntimeCPURun("pending")
+	if err != nil || record.receipt != original || record.state != "intent" || n.committed != 1<<30 {
+		t.Fatalf("restart/failed settlement lost original intent: %+v charge=%d err=%v", record, n.committed, err)
+	}
+	if admission := n.Admission(1, 1); admission.Accepting || admission.Reason != "node resource ledger unavailable" {
+		t.Fatalf("pending original intent did not fence admission: %+v", admission)
+	}
+}
+
+func TestRuntimeCPUFailedOriginalRetirementRetainsFullPromise(t *testing.T) {
+	n := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "node"))
+	runtimeCPUEnrollSQL(t, n)
+	runtimeCPUSQLReservation(t, n, "original")
+	intent := runtimeCPUSQLIntent(t, n, "original")
+	encoded, err := runtimeCPUEncodeReceipt(intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := intent
+	original.Created, original.Configured = true, true
+	original.Child = RuntimeCPUDirectoryIdentity{Device: 20, Inode: 40}
+	if err = n.persistRuntimeCPUReceipt("original", intent.Spec.OperationID, encoded, original, "configured"); err != nil {
+		t.Fatal(err)
+	}
+	// No fake cgroup is created. A closed root cannot authenticate the original
+	// child, so even the caller's independent native absence proof cannot settle.
+	if err = n.ConfirmAbsent("original", "/owned/home"); err == nil {
+		t.Fatal("released promise without original empty group retirement")
+	}
+	record, err := n.readRuntimeCPURun("original")
+	if err != nil || record.receipt != original || record.state != "configured" || n.committed != 1<<30 || n.ledgerErr == nil {
+		t.Fatalf("failed original retirement lost custody: %+v charge=%d err=%v", record, n.committed, err)
+	}
+	var phase string
+	var charge int64
+	if err = n.db.QueryRow("SELECT phase,charged FROM resident WHERE sid='original'").Scan(&phase, &charge); err != nil || phase != "unknown" || charge != 1<<30 {
+		t.Fatalf("failed retirement weakened resident promise: %s %d %v", phase, charge, err)
+	}
+}
+
+func TestRuntimeCPUReceiptWriteFailureCannotReleasePendingIntent(t *testing.T) {
+	n := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "node"))
+	runtimeCPUEnrollSQL(t, n)
+	runtimeCPUSQLReservation(t, n, "pending")
+	intent := runtimeCPUSQLIntent(t, n, "pending")
+	encoded, err := runtimeCPUEncodeReceipt(intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = n.db.Exec("CREATE TRIGGER fail_cpu_receipt BEFORE UPDATE ON runtime_cpu_run BEGIN SELECT RAISE(ABORT,'injected receipt persistence failure'); END"); err != nil {
+		t.Fatal(err)
+	}
+	// Test receipt data is not a constructed/launchable RuntimeCPURun.
+	partial := intent
+	partial.Created = true
+	partial.Child = RuntimeCPUDirectoryIdentity{Device: 20, Inode: 40}
+	if err = n.persistRuntimeCPUReceipt("pending", intent.Spec.OperationID, encoded, partial, "unknown"); err == nil {
+		t.Fatal("receipt trigger failed to reject update")
+	}
+	if err = n.runtimeCPUUnknownLocked("pending", errors.New("original receipt persistence failed")); err == nil {
+		t.Fatal("missing original receipt did not latch custody uncertainty")
+	}
+	if err = n.ConfirmAbsent("pending", "/owned/home"); err == nil {
+		t.Fatal("released unknown partial mkdir after durable receipt failure")
+	}
+	record, err := n.readRuntimeCPURun("pending")
+	if err != nil || record.receipt != intent || record.state != "intent" || n.committed != 1<<30 {
+		t.Fatalf("receipt failure discarded original intent: %+v charge=%d err=%v", record, n.committed, err)
+	}
+}
+
+func TestRuntimeCPUFinishBeforeIntentSettlesOnlyOwnNoEffectReservation(t *testing.T) {
+	n := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "node"))
+	runtimeCPUEnrollSQL(t, n)
+	runtimeCPUSQLReservation(t, n, "reserved")
+	claim := &StartupClaim{node: n, sid: "reserved", cpu: 1000, memory: 1 << 30, newReservation: true}
+	n.claims[claim.sid], n.cpu, n.pending = claim, claim.cpu, claim.memory
+	if err := claim.Finish(false, false); err != nil {
+		t.Fatal(err)
+	}
+	var rows int
+	if err := n.db.QueryRow("SELECT COUNT(*) FROM resident").Scan(&rows); err != nil || rows != 0 || n.committed != 0 || n.cpu != 0 || n.pending != 0 {
+		t.Fatalf("no-effect reservation failed to settle: rows=%d charge=%d err=%v", rows, n.committed, err)
+	}
+}
+
+func TestRuntimeCPUStartRequiresOriginalConfiguredReceiptAndOneAttempt(t *testing.T) {
+	n := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "node"))
+	runtimeCPUEnrollSQL(t, n)
+	runtimeCPUSQLReservation(t, n, "pending")
+	intent := runtimeCPUSQLIntent(t, n, "pending")
+	claim := &StartupClaim{node: n, sid: "pending", nativeIntent: true, runtimeCPUOperation: intent.Spec.OperationID}
+	cmd := exec.Command("/must/not/execute")
+	if err := claim.startNativeCommand(cmd); err == nil || cmd.Process != nil || !claim.startAttempted || n.ledgerErr == nil {
+		t.Fatalf("pending receipt allowed native execution: process=%v attempted=%v err=%v", cmd.Process, claim.startAttempted, err)
+	}
+	if err := claim.startNativeCommand(cmd); err == nil || cmd.Process != nil {
+		t.Fatalf("failed Start admitted a retry: process=%v err=%v", cmd.Process, err)
+	}
+}
+
+func TestRuntimeCPUPlacementRequiresOriginalConfiguredReceiptAndOneAttempt(t *testing.T) {
+	n := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "node"))
+	runtimeCPUEnrollSQL(t, n)
+	runtimeCPUSQLReservation(t, n, "pending")
+	intent := runtimeCPUSQLIntent(t, n, "pending")
+	claim := &StartupClaim{node: n, sid: "pending", nativeIntent: true, runtimeCPUOperation: intent.Spec.OperationID}
+	// A launcher that places the VMM itself must never receive a path for an
+	// unconfigured group, and the failed attempt must not be retryable.
+	if p, err := claim.nativePlacement(); err == nil || p != (RuntimeCPUPlacement{}) || !claim.startAttempted || n.ledgerErr == nil {
+		t.Fatalf("pending receipt yielded a placement: %+v attempted=%v err=%v", p, claim.startAttempted, err)
+	}
+	if p, err := claim.nativePlacement(); err == nil || p != (RuntimeCPUPlacement{}) {
+		t.Fatalf("failed placement admitted a retry: %+v err=%v", p, err)
+	}
+}
+
+func TestRuntimeCPUInterruptedEnrollmentStillBindsImmutablePolicy(t *testing.T) {
+	n := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "node"))
+	if err := n.prepareRuntimeCPUPolicy(); err != nil {
+		t.Fatal(err)
+	}
+	var pool int64
+	if err := n.db.QueryRow("SELECT pool FROM policy WHERE id=1").Scan(&pool); err != nil || pool != 0 {
+		t.Fatalf("initial pool assignment was invented: pool=%d err=%v", pool, err)
+	}
+	n.cfg.RuntimeCPU.Weight++
+	if err := n.prepareRuntimeCPUPolicy(); err == nil {
+		t.Fatal("interrupted enrollment silently rewrote explicit CPU policy")
+	}
+	if err := n.assignRuntimeCPUPool(8 << 30); err == nil {
+		t.Fatal("initial pool assignment reinterpreted immutable CPU policy")
+	}
+}
+
+func TestRuntimeCPUCheckpointFailureRetainsVersionedEnrollment(t *testing.T) {
+	n := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "node"))
+	runtimeCPUEnrollSQL(t, n)
+	u := url.URL{Scheme: "file", Path: filepath.Join(n.cfg.StateDir, "resources.sqlite")}
+	observer, err := sql.Open("sqlite3", u.String()+"?mode=ro&_busy_timeout=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer observer.Close()
+	tx, err := observer.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var version int
+	if err = tx.QueryRow("SELECT version FROM policy WHERE id=1").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = n.db.Exec("PRAGMA busy_timeout=1; INSERT INTO metadata(key,value) VALUES('checkpoint-test','pending')"); err != nil {
+		t.Fatal(err)
+	}
+	if err = n.checkpointRuntimeCPUPolicy(); err == nil {
+		t.Fatal("checkpoint ignored the original reader's retained WAL snapshot")
+	}
+	if err = n.validateRuntimeCPUPolicy(); err != nil {
+		t.Fatalf("checkpoint failure erased enabled enrollment: %v", err)
+	}
+	var mode string
+	if err = n.db.QueryRow("SELECT mode FROM policy WHERE id=1").Scan(&mode); err == nil {
+		t.Fatal("checkpoint failure downgraded the versioned schema")
+	}
+}
+
+func TestRuntimeCPUCopiedDatabaseCannotAdoptOriginalCustody(t *testing.T) {
+	first := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "original"))
+	runtimeCPUEnrollSQL(t, first)
+	runtimeCPUSQLReservation(t, first, "original")
+	original := runtimeCPUSQLIntent(t, first, "original")
+	if err := first.checkpointRuntimeCPUPolicy(); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	bytes, err := os.ReadFile(filepath.Join(first.cfg.StateDir, "resources.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyDir := filepath.Join(t.TempDir(), "copied")
+	if err = privateDir(copyDir); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(copyDir, "resources.sqlite"), bytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	copied := runtimeCPUSQLAuthority(t, copyDir)
+	if copied.identity != first.identity {
+		t.Fatal("fixture did not retain the copied pool UUID")
+	}
+	if err = copied.prepareRuntimeCPUPolicy(); err == nil {
+		t.Fatal("copied database/pool UUID adopted original CPU custody")
+	}
+	record, err := copied.readRuntimeCPURun("original")
+	if err != nil || record.receipt != original {
+		t.Fatalf("refused copied database erased original receipt: %+v %v", record, err)
+	}
+}
+
+func TestRuntimeCPUClosePreservesUnsettledOriginalDatabaseState(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "node")
+	n := runtimeCPUSQLAuthority(t, dir)
+	runtimeCPUEnrollSQL(t, n)
+	runtimeCPUSQLReservation(t, n, "original")
+	original := runtimeCPUSQLIntent(t, n, "original")
+	close(n.stopped) // SQL-only fixture has no sampler goroutine.
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := runtimeCPUSQLAuthority(t, dir)
+	if err := reopened.prepareRuntimeCPUPolicy(); err != nil {
+		t.Fatal(err)
+	}
+	record, err := reopened.readRuntimeCPURun("original")
+	if err != nil || record.receipt != original || record.state != "intent" {
+		t.Fatalf("Close erased original CPU custody: %+v %v", record, err)
+	}
+	var charge int64
+	if err = reopened.db.QueryRow("SELECT charged FROM resident WHERE sid='original'").Scan(&charge); err != nil || charge != 1<<30 {
+		t.Fatalf("Close erased original resident promise: charge=%d err=%v", charge, err)
+	}
+}
+
+func TestRuntimeCPUPreIntentPolicyRefusalCanSettleOwnNoEffectReservation(t *testing.T) {
+	n := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "node"))
+	runtimeCPUEnrollSQL(t, n)
+	runtimeCPUSQLReservation(t, n, "reserved")
+	claim := &StartupClaim{node: n, sid: "reserved", cpu: 1000, memory: 1 << 30, newReservation: true}
+	n.claims[claim.sid], n.cpu, n.pending = claim, claim.cpu, claim.memory
+	n.cfg.RuntimeCPU.Weight++
+	if err := claim.BeginNative(); err == nil || claim.nativeIntent {
+		t.Fatalf("changed policy entered native/group intent: intent=%v err=%v", claim.nativeIntent, err)
+	}
+	if err := claim.Finish(false, false); err != nil {
+		t.Fatal(err)
+	}
+	var rows int
+	if err := n.db.QueryRow("SELECT COUNT(*) FROM resident").Scan(&rows); err != nil || rows != 0 || n.committed != 0 {
+		t.Fatalf("pre-intent refusal leaked own reservation: rows=%d charge=%d err=%v", rows, n.committed, err)
+	}
+	if n.ledgerErr == nil {
+		t.Fatal("settling a no-effect reservation unfenced the changed policy")
+	}
+}
+
+func TestRuntimeCPUOrdinaryFilesystemRefusesBeforeAuthorityEffects(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "must-not-exist")
+	c := NodeResourceConfig{StateDir: state, RuntimeCPU: &RuntimeCPUConfig{Root: t.TempDir(), QuotaUS: 100000, PeriodUS: 100000, Weight: 100}}
+	if n, err := openNodeResources(c, numericReader(), time.Hour); !errors.Is(err, ErrRuntimeCPUUnsupported) {
+		if n != nil {
+			n.Close()
+		}
+		t.Fatalf("ordinary filesystem became kernel containment: %v", err)
+	}
+	if _, err := os.Stat(state); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unsupported root changed authority state: %v", err)
+	}
+}

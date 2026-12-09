@@ -1,0 +1,22 @@
+{
+  "listen": "127.0.0.1:8444",
+  "publicTls": {
+    "certFile": "/srv/cellglen/private/gateway-public.crt",
+    "keyFile": "/srv/cellglen/private/gateway-public.key"
+  },
+  "clusterId": "example-cluster",
+  "gatewayIdentity": "gateway-data",
+  "tls": {
+    "certFile": "/srv/cellglen/private/gateway-data.crt",
+    "keyFile": "/srv/cellglen/private/gateway-data.key",
+    "caFile": "/srv/cellglen/private/node-role-ca.crt"
+  },
+  "nodes": [
+    {
+      "id": "node-example",
+      "incarnation": "replace-with-persisted-incarnation",
+      "identity": "node-example",
+      "url": "https://node.example.test:8443"
+    }
+  ]
+}

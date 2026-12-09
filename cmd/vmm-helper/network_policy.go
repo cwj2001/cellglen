@@ -1,0 +1,771 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/egressdns"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"golang.org/x/sys/unix"
+)
+
+func networkInput() ([]byte, error) {
+	reader := deadlineInput{fds: [1]unix.PollFd{{Fd: int32(os.Stdin.Fd()), Events: unix.POLLIN}}, expires: time.Now().Add(5 * time.Second)}
+	b, err := io.ReadAll(io.LimitReader(&reader, firecracker.NetworkInputLimit+1))
+	if err != nil || len(b) > firecracker.NetworkInputLimit {
+		return nil, errors.New("network input limit or deadline")
+	}
+	return b, nil
+}
+
+type deadlineInput struct {
+	fds     [1]unix.PollFd
+	expires time.Time
+}
+
+func (r *deadlineInput) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for {
+		left := time.Until(r.expires)
+		if left <= 0 {
+			return 0, errors.New("helper input deadline")
+		}
+		n, err := unix.Poll(r.fds[:], int((left+time.Millisecond-1)/time.Millisecond))
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil || n == 0 {
+			return 0, errors.New("helper input unavailable or expired")
+		}
+		if r.fds[0].Revents&(unix.POLLERR|unix.POLLNVAL) != 0 {
+			return 0, errors.New("helper input unavailable")
+		}
+		n, err = unix.Read(int(r.fds[0].Fd), p)
+		if errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN) {
+			continue
+		}
+		if n == 0 && err == nil {
+			return 0, io.EOF
+		}
+		return n, err
+	}
+}
+
+func slotIPv6(c firecracker.JailConfig, index int) (guest, gateway, host, peer netip.Addr) {
+	if c.NetworkIPv6 == nil {
+		return
+	}
+	g := c.NetworkIPv6.GuestPrefix.Addr().As16()
+	g[6] = byte(index >> 8)
+	g[7] = byte(index)
+	g[15] = 1
+	gateway = netip.AddrFrom16(g)
+	g[15] = 2
+	guest = netip.AddrFrom16(g)
+	u := c.NetworkIPv6.UplinkPrefix.Addr().As16()
+	u[14] = byte(index * 2 >> 8)
+	u[15] = byte(index * 2)
+	host = netip.AddrFrom16(u)
+	u[15] |= 1
+	peer = netip.AddrFrom16(u)
+	return
+}
+
+func networkTopology(c firecracker.JailConfig, index int, hostAddresses []netip.Addr) (egress.Topology, error) {
+	if _, err := c.VMMUID(index); err != nil {
+		return egress.Topology{}, err
+	}
+	control, err := c.ControlInventory()
+	if err != nil {
+		return egress.Topology{}, err
+	}
+	host, _, err := addresses(index)
+	if err != nil {
+		return egress.Topology{}, err
+	}
+	t := egress.Topology{Guest4: netip.MustParseAddr("172.30.0.2"), Gateway4: netip.MustParseAddr(guestHostAlias), HostAddresses: slices.Clone(hostAddresses), SlotNetworks: []netip.Prefix{netip.MustParsePrefix("172.30.0.0/30"), netip.MustParsePrefix("10.200.0.0/16")}, Generation: 1, LogGroup: 42, DenyEventsPerSecond: 100}
+	t.ControlAddresses = control
+	t.HostAddresses = append(t.HostAddresses, netip.MustParseAddr(host))
+	settings := c.AuditSettings()
+	t.LogGroup = settings.Group
+	t.DenyEventsPerSecond = settings.DeniedEventsPerSecond
+	if c.NetworkIPv6 != nil {
+		t.Guest6, t.Gateway6, t.UplinkHost6, t.UplinkPeer6 = slotIPv6(c, index)
+		t.HostAddresses = append(t.HostAddresses, t.UplinkHost6)
+		t.SlotNetworks = append(t.SlotNetworks, c.NetworkIPv6.GuestPrefix, c.NetworkIPv6.UplinkPrefix)
+	}
+	return t, nil
+}
+
+func hostAddresses() ([]netip.Addr, error) {
+	interfaces, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, errors.New("host address inventory unavailable")
+	}
+	if len(interfaces) == 0 || len(interfaces) > egress.MaxRules {
+		return nil, errors.New("host address inventory outside bounds")
+	}
+	var out []netip.Addr
+	for _, a := range interfaces {
+		p, err := netip.ParsePrefix(a.String())
+		if err != nil {
+			return nil, errors.New("invalid host address inventory")
+		}
+		out = append(out, p.Addr().Unmap())
+	}
+	return out, nil
+}
+
+func boundCeiling(c firecracker.JailConfig, t egress.Topology) egress.Ceiling {
+	result := c.Egress
+	result.Protected = slices.Clone(result.Protected)
+	// All slots, not only this guest's addresses, are lateral protection. Omit
+	// redundant inventory entries so new private veths do not change ceiling identity.
+	guards := append(egress.ProtectedPrefixes(), result.Protected...)
+	add := func(p netip.Prefix) {
+		for _, q := range guards {
+			if q.Bits() <= p.Bits() && q.Contains(p.Addr()) {
+				return
+			}
+		}
+		result.Protected = append(result.Protected, p)
+		guards = append(guards, p)
+	}
+	for _, p := range t.SlotNetworks {
+		add(p)
+	}
+	for _, a := range append(slices.Clone(t.HostAddresses), t.ControlAddresses...) {
+		add(netip.PrefixFrom(a, a.BitLen()))
+	}
+	add(netip.PrefixFrom(t.Gateway4, 32))
+	if t.Gateway6.IsValid() {
+		add(netip.PrefixFrom(t.Gateway6, 128))
+	}
+	return result
+}
+
+func effectiveBrokerPorts(policy egress.Captured, requested []uint16) ([]uint16, error) {
+	if !policy.HasBroker() {
+		if len(requested) > 0 {
+			return nil, errors.New("credential broker ports require credential routes")
+		}
+		return nil, nil
+	}
+	if len(requested) == 0 {
+		return []uint16{443}, nil
+	}
+	if len(requested) > egress.MaxCredentialBrokerPorts {
+		return nil, errors.New("too many credential broker ports")
+	}
+	ports := slices.Clone(requested)
+	for _, p := range ports {
+		if p == 0 || p == 53 {
+			return nil, errors.New("credential broker port conflicts with slot DNS proxy or invalid port")
+		}
+	}
+	slices.Sort(ports)
+	return slices.Compact(ports), nil
+}
+
+func prepareNetwork(c firecracker.JailConfig, index int, request firecracker.NetworkRequest, inventory []netip.Addr) (firecracker.NetworkPlan, error) {
+	t, err := networkTopology(c, index, inventory)
+	if err != nil {
+		return firecracker.NetworkPlan{}, err
+	}
+	if len(request.Storage) > egress.MaxRules || len(request.Request.Infrastructure) > 0 {
+		return firecracker.NetworkPlan{}, errors.New("invalid storage selection")
+	}
+	r := request.Request
+	var locals []uint16
+	add := func(a netip.Addr, port uint16) {
+		r.Infrastructure = append(r.Infrastructure, egress.Rule{CIDR: netip.PrefixFrom(a, a.BitLen()), Protocol: egress.TCP, Ports: []egress.PortRange{{port, port}}})
+	}
+	for _, endpoint := range request.Storage {
+		if endpoint.Port == 0 {
+			return firecracker.NetworkPlan{}, errors.New("invalid storage port")
+		}
+		if endpoint.Address == "host" {
+			add(t.Gateway4, endpoint.Port)
+			add(netip.MustParseAddr(hostStorageTarget), endpoint.Port)
+			locals = append(locals, endpoint.Port)
+		} else {
+			a, e := netip.ParseAddr(endpoint.Address)
+			if e != nil || a.Zone() != "" {
+				return firecracker.NetworkPlan{}, errors.New("numeric storage pin required")
+			}
+			a = a.Unmap()
+			if a.Is6() && !c.Egress.IPv6.Enabled {
+				return firecracker.NetworkPlan{}, errors.New("IPv6 storage requires routing")
+			}
+			add(a, endpoint.Port)
+		}
+	}
+	policy, err := egress.Resolve(boundCeiling(c, t), r)
+	if err != nil {
+		return firecracker.NetworkPlan{}, err
+	}
+	if (len(policy.Domains) > 0 || policy.HasBroker()) && slices.Contains(locals, 53) {
+		return firecracker.NetworkPlan{}, errors.New("host storage port conflicts with slot DNS proxy")
+	}
+	if _, err = egress.Compile(boundCeiling(c, t), policy, t); err != nil {
+		return firecracker.NetworkPlan{}, err
+	}
+	slices.Sort(locals)
+	locals = slices.Compact(locals)
+	return firecracker.NetworkPlan{Policy: policy, HostStoragePorts: locals}, nil
+}
+
+func authorizeNetworkPlan(ceiling egress.Ceiling, input firecracker.NetworkPlan) error {
+	if err := egress.CheckRestore(ceiling, input.Policy); err != nil {
+		return err
+	}
+	if !input.Restore {
+		current, err := egress.Resolve(ceiling, egress.Request{})
+		if err != nil {
+			return err
+		}
+		if input.Policy.CeilingDigest != current.CeilingDigest {
+			return errors.New("fresh network plan ceiling changed")
+		}
+	}
+	return nil
+}
+
+func compileNetwork(c firecracker.JailConfig, index int, input firecracker.NetworkPlan, inventory []netip.Addr, published []uint16) (egress.RulesetPlan, error) {
+	return compileNetworkForGen(c, index, input, inventory, published, 1)
+}
+
+func compileNetworkForGen(c firecracker.JailConfig, index int, input firecracker.NetworkPlan, inventory []netip.Addr, published []uint16, generation uint32) (egress.RulesetPlan, error) {
+	t, err := networkTopology(c, index, inventory)
+	if err != nil {
+		return egress.RulesetPlan{}, err
+	}
+	ceiling := boundCeiling(c, t)
+	if err := authorizeNetworkPlan(ceiling, input); err != nil {
+		return egress.RulesetPlan{}, err
+	}
+	brokerPorts, err := effectiveBrokerPorts(input.Policy, input.CredentialBrokerPorts)
+	if err != nil {
+		return egress.RulesetPlan{}, err
+	}
+	if (len(input.Policy.Domains) > 0 || input.Policy.HasBroker()) && slices.Contains(input.HostStoragePorts, 53) {
+		return egress.RulesetPlan{}, errors.New("host storage port conflicts with slot DNS proxy")
+	}
+	for _, p := range brokerPorts {
+		if slices.Contains(input.HostStoragePorts, p) {
+			return egress.RulesetPlan{}, errors.New("host storage port conflicts with slot credential broker")
+		}
+	}
+	t.PublishedTCP = published
+	t.CredentialBrokerPorts = brokerPorts
+	t.Generation = generation
+	t.PreservePublished = generation > 1
+	if !input.Policy.IPv6 {
+		t.Guest6, t.Gateway6, t.UplinkHost6, t.UplinkPeer6 = netip.Addr{}, netip.Addr{}, netip.Addr{}, netip.Addr{}
+	}
+	// An alias mapping is authority only when both its original and translated
+	// exact endpoints are already in the accepted infrastructure capture.
+	for _, port := range input.HostStoragePorts {
+		for _, a := range []netip.Addr{t.Gateway4, netip.MustParseAddr(hostStorageTarget)} {
+			if !infrastructureEndpoint(input.Policy, a, port) {
+				return egress.RulesetPlan{}, errors.New("storage translation exceeds captured policy")
+			}
+		}
+	}
+	return egress.Compile(ceiling, input.Policy, t)
+}
+
+func infrastructureEndpoint(c egress.Captured, a netip.Addr, port uint16) bool {
+	for _, r := range c.Infrastructure {
+		if r.CIDR.Addr() == a && r.CIDR.Bits() == a.BitLen() && r.Protocol == egress.TCP {
+			for _, p := range r.Ports {
+				if p[0] <= port && port <= p[1] {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func namespaceIdentity(index int) (uint64, uint64, error) {
+	f, err := absolute("/run/netns/"+namespace(index), unix.O_RDONLY)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer f.Close()
+	st, err := statFile(f)
+	return uint64(st.Dev), st.Ino, err
+}
+
+// canonicalNFT removes only nft's mutable observation fields. Rule/statement
+// order, expressions and all policy-bearing values remain part of identity.
+func canonicalNFT(data []byte) ([]byte, error) {
+	if len(data) > 2<<20 {
+		return nil, errors.New("nft observation exceeds bounds")
+	}
+	var wire struct {
+		NFTables []map[string]json.RawMessage `json:"nftables"`
+	}
+	if json.Unmarshal(data, &wire) != nil || len(wire.NFTables) == 0 {
+		return nil, errors.New("invalid nft observation")
+	}
+	var objects []any
+	var clean func(any)
+	clean = func(v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			for _, key := range []string{"handle", "packets", "bytes", "use", "index"} {
+				delete(x, key)
+			}
+			for _, child := range x {
+				clean(child)
+			}
+		case []any:
+			for _, child := range x {
+				clean(child)
+			}
+		}
+	}
+	for _, object := range wire.NFTables {
+		if len(object) != 1 {
+			return nil, errors.New("invalid nft object")
+		}
+		if _, ok := object["metainfo"]; ok {
+			continue
+		}
+		var decoded any
+		raw, _ := json.Marshal(object)
+		d := json.NewDecoder(strings.NewReader(string(raw)))
+		d.UseNumber()
+		if d.Decode(&decoded) != nil {
+			return nil, errors.New("invalid nft object")
+		}
+		clean(decoded)
+		objects = append(objects, decoded)
+	}
+	if len(objects) == 0 {
+		return nil, errors.New("empty nft projection")
+	}
+	return json.Marshal(objects)
+}
+
+func observeRawNFT(args ...string) ([]byte, error) {
+	cmd := exec.Command("nft", append([]string{"-j", "list"}, args...)...)
+	var out boundedNFTOutput
+	cmd.Stdout = &out
+	cmd.Stderr = io.Discard
+	if cmd.Run() != nil {
+		return nil, errors.New("nft projection inspection unavailable")
+	}
+	return out.data, nil
+}
+
+func observeNFT(args ...string) ([]byte, error) {
+	raw, err := observeRawNFT(args...)
+	if err != nil {
+		return nil, err
+	}
+	return canonicalNFT(raw)
+}
+
+func validateDomainSetObject(
+	setObj map[string]any,
+	spec egress.DomainSetSpec,
+	allowedByAddr map[netip.Addr]domainLeaseBound,
+	readSet egressdns.SetElementReader,
+	clock func() time.Time,
+) error {
+	family, _ := setObj["family"].(string)
+	table, _ := setObj["table"].(string)
+	setType, _ := setObj["type"].(string)
+	wantType := "ipv4_addr"
+	if spec.Family == "ipv6" {
+		wantType = "ipv6_addr"
+	}
+	if family != "inet" || table != egressdns.NFTTableName || setType != wantType {
+		return errors.New("generated domain set metadata mismatch")
+	}
+	flagsRaw, ok := setObj["flags"].([]any)
+	if !ok || len(flagsRaw) != 1 {
+		return errors.New("generated domain set flags mismatch")
+	}
+	if f, ok := flagsRaw[0].(string); !ok || f != "timeout" {
+		return errors.New("generated domain set missing timeout flag")
+	}
+	sizeNum, ok := setObj["size"].(json.Number)
+	if !ok {
+		return errors.New("generated domain set missing size")
+	}
+	sizeVal, err := sizeNum.Int64()
+	if err != nil || sizeVal != int64(spec.MaxSize) {
+		return errors.New("generated domain set size mismatch")
+	}
+
+	// Validate JSON-reported dynamic elements against recorded committed/pending intents.
+	var jsonCount int
+	if rawElem, hasElem := setObj["elem"]; hasElem {
+		elemList, ok := rawElem.([]any)
+		if !ok || uint32(len(elemList)) > spec.MaxSize {
+			return errors.New("invalid or oversized domain set elements")
+		}
+		jsonCount = len(elemList)
+		seenJSON := make(map[netip.Addr]struct{}, len(elemList))
+		for _, item := range elemList {
+			wrapper, ok := item.(map[string]any)
+			if !ok {
+				return errors.New("unexpected domain set element shape")
+			}
+			inner, ok := wrapper["elem"].(map[string]any)
+			if !ok {
+				return errors.New("domain set element missing timeout wrapper")
+			}
+			valStr, ok := inner["val"].(string)
+			if !ok {
+				return errors.New("domain set element missing address")
+			}
+			addr, err := netip.ParseAddr(valStr)
+			if err != nil || addr.Zone() != "" || addr.Is4In6() {
+				return errors.New("invalid domain set element address")
+			}
+			if (spec.Family == "ipv4" && !addr.Is4()) || (spec.Family == "ipv6" && !addr.Is6()) {
+				return errors.New("domain set element family mismatch")
+			}
+			if _, dup := seenJSON[addr]; dup {
+				return errors.New("duplicate domain set element in nft JSON")
+			}
+			seenJSON[addr] = struct{}{}
+			if allowedByAddr == nil || allowedByAddr[addr].ExpiresAt.IsZero() {
+				return errors.New("unrecorded dynamic element in domain set")
+			}
+		}
+	}
+
+	// Because nft JSON rounds live subsecond timeouts/expirations to 0, active
+	// dynamic elements require millisecond-precision netlink verification.
+	if readSet == nil {
+		if jsonCount > 0 {
+			return errors.New("precise netlink reader required for active domain set elements")
+		}
+		return nil
+	}
+	readAt := clock()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	nlElems, err := readSet(ctx, egressdns.NFTTableName, spec.Name, spec.Family)
+	if err != nil {
+		return err
+	}
+	if uint32(len(nlElems)) > spec.MaxSize {
+		return errors.New("kernel domain set exceeds max size")
+	}
+	seenNL := make(map[netip.Addr]struct{}, len(nlElems))
+	for _, obs := range nlElems {
+		if obs.SetName != spec.Name || obs.Family != spec.Family || !obs.Address.IsValid() || obs.Address.Zone() != "" || obs.Address.Is4In6() {
+			return errors.New("invalid kernel domain set element metadata")
+		}
+		if (spec.Family == "ipv4" && !obs.Address.Is4()) || (spec.Family == "ipv6" && !obs.Address.Is6()) {
+			return errors.New("kernel domain set element family mismatch")
+		}
+		if _, dup := seenNL[obs.Address]; dup {
+			return errors.New("duplicate kernel domain set element")
+		}
+		seenNL[obs.Address] = struct{}{}
+		var bound domainLeaseBound
+		if allowedByAddr != nil {
+			bound = allowedByAddr[obs.Address]
+		}
+		if bound.ExpiresAt.IsZero() {
+			return errors.New("unrecorded kernel element in domain set")
+		}
+		if obs.Timeout < time.Millisecond || obs.Timeout > egressdns.MaxAllowedTTL+egressdns.KernelJiffyMargin || obs.Expiration <= 0 {
+			return errors.New("invalid kernel domain element timeout or expiration")
+		}
+		if bound.Timeout > 0 && obs.Timeout > bound.Timeout+egressdns.KernelJiffyMargin {
+			return errors.New("kernel domain element timeout exceeds recorded intent")
+		}
+		if readAt.Add(obs.Expiration).After(bound.ExpiresAt.Add(egressdns.KernelJiffyMargin)) {
+			return errors.New("kernel domain element exceeds recorded intent deadline")
+		}
+	}
+	return nil
+}
+
+// canonicalEgressTableNFT canonicalizes one `nft -j list table inet
+// cellglen_egress` observation. Numeric-only slots use canonicalNFT unchanged.
+// Domain-bearing slots verify every generated timeout set's exact identity and
+// validate every bounded dynamic element and precise native deadline against
+// committed and pending slot intents BEFORE excluding generated sets' "elem"
+// arrays from the static enforcement digest.
+func canonicalEgressTableNFT(data []byte, s state, readSet egressdns.SetElementReader, clock func() time.Time) ([]byte, error) {
+	if s.Policy == nil || len(s.Policy.Domains) == 0 {
+		return canonicalNFT(data)
+	}
+	if len(data) > 2<<20 {
+		return nil, errors.New("nft observation exceeds bounds")
+	}
+	if clock == nil {
+		clock = time.Now
+	}
+	specs, err := egress.ProjectDomainSets(*s.Policy)
+	if err != nil {
+		return nil, err
+	}
+	specByName := make(map[string]egress.DomainSetSpec, len(specs))
+	for _, sp := range specs {
+		specByName[sp.Name] = sp
+	}
+	allowed := s.DomainLeases.allowedBounds()
+
+	var wire struct {
+		NFTables []map[string]json.RawMessage `json:"nftables"`
+	}
+	if json.Unmarshal(data, &wire) != nil || len(wire.NFTables) == 0 {
+		return nil, errors.New("invalid nft observation")
+	}
+
+	var objects []any
+	var clean func(any)
+	clean = func(v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			for _, key := range []string{"handle", "packets", "bytes", "use", "index"} {
+				delete(x, key)
+			}
+			for _, child := range x {
+				clean(child)
+			}
+		case []any:
+			for _, child := range x {
+				clean(child)
+			}
+		}
+	}
+	seenGenerated := make(map[string]struct{}, len(specs))
+
+	for _, object := range wire.NFTables {
+		if len(object) != 1 {
+			return nil, errors.New("invalid nft object")
+		}
+		if _, ok := object["metainfo"]; ok {
+			continue
+		}
+		var decoded map[string]any
+		raw, _ := json.Marshal(object)
+		d := json.NewDecoder(strings.NewReader(string(raw)))
+		d.UseNumber()
+		if d.Decode(&decoded) != nil {
+			return nil, errors.New("invalid nft object")
+		}
+		if setRaw, isSet := decoded["set"]; isSet {
+			setObj, ok := setRaw.(map[string]any)
+			if !ok {
+				return nil, errors.New("invalid nft set object")
+			}
+			name, _ := setObj["name"].(string)
+			if spec, expected := specByName[name]; expected {
+				if _, dup := seenGenerated[name]; dup {
+					return nil, errors.New("duplicate generated domain set")
+				}
+				seenGenerated[name] = struct{}{}
+				var allowedByAddr map[netip.Addr]domainLeaseBound
+				if allowed != nil {
+					allowedByAddr = allowed[name]
+				}
+				if err := validateDomainSetObject(setObj, spec, allowedByAddr, readSet, clock); err != nil {
+					return nil, err
+				}
+				// Strip validated dynamic element values only for expected generated sets.
+				delete(setObj, "elem")
+			} else if egress.ValidDomainSetName(name) {
+				return nil, errors.New("unrecorded generated domain set in egress table")
+			}
+		}
+		clean(decoded)
+		objects = append(objects, decoded)
+	}
+	if len(seenGenerated) != len(specs) {
+		return nil, errors.New("missing expected generated domain set")
+	}
+	if len(objects) == 0 {
+		return nil, errors.New("empty nft projection")
+	}
+	return json.Marshal(objects)
+}
+
+type boundedNFTOutput struct{ data []byte }
+
+func (o *boundedNFTOutput) Write(p []byte) (int, error) {
+	if len(p) > 2<<20-len(o.data) {
+		return 0, errors.New("nft output limit")
+	}
+	o.data = append(o.data, p...)
+	return len(p), nil
+}
+
+func enforcementDigest(s state) (string, error) {
+	h := sha256.New()
+	if err := inNetworkNamespace(namespace(s.Index), func() error {
+		egressRaw, err := observeRawNFT("table", "inet", "cellglen_egress")
+		if err != nil {
+			return err
+		}
+		egressCanon, err := canonicalEgressTableNFT(egressRaw, s, egressdns.ReadSetElementsNetlink, time.Now)
+		if err != nil {
+			return err
+		}
+		h.Write(egressCanon)
+		h.Write([]byte{0})
+		for _, target := range [][]string{{"table", "arp", "cellglen_egress"}, {"table", "inet", "cellglen_vmm"}} {
+			b, err := observeNFT(target...)
+			if err != nil {
+				return err
+			}
+			h.Write(b)
+			h.Write([]byte{0})
+		}
+		return nil
+	}); err != nil {
+		return "", err
+	}
+	for _, name := range []string{fmt.Sprintf("vm_%d", s.Index), fmt.Sprintf("vmnat_%d", s.Index)} {
+		b, err := observeNFT("chain", "inet", "cellglen_vmm", name)
+		if err != nil {
+			return "", err
+		}
+		h.Write(b)
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func recordedNetworkPlan(c firecracker.JailConfig, s state, inventory []netip.Addr) (egress.RulesetPlan, error) {
+	if s.Policy == nil || s.Receipt.Validate() != nil || s.Receipt.PolicyDigest != s.Policy.Digest {
+		return egress.RulesetPlan{}, errors.New("network policy receipt missing or incompatible")
+	}
+	t, err := networkTopology(c, s.Index, inventory)
+	if err != nil {
+		return egress.RulesetPlan{}, err
+	}
+	t.PublishedTCP, t.CredentialBrokerPorts, t.Generation = s.PublishedTCP, slices.Clone(s.CredentialBrokerPorts), s.Receipt.Generation
+	t.PreservePublished = s.Receipt.Generation > 1
+	if !s.Policy.IPv6 {
+		t.Guest6, t.Gateway6, t.UplinkHost6, t.UplinkPeer6 = netip.Addr{}, netip.Addr{}, netip.Addr{}, netip.Addr{}
+	}
+	// The root-owned capture records the accepting CeilingDigest; its complete
+	// digest is bound by the application receipt. A later ceiling is admission
+	// authority only, not permission to reinterpret an installed slot.
+	plan, err := egress.Reconstruct(*s.Policy, t)
+	if err != nil {
+		return egress.RulesetPlan{}, err
+	}
+	if plan.Digest != s.Receipt.PlanDigest {
+		return egress.RulesetPlan{}, errors.New("compiled network receipt mismatch")
+	}
+	return plan, nil
+}
+
+func authorizeSlotBoot(c firecracker.JailConfig, s state, inventory []netip.Addr) error {
+	if s.Policy == nil {
+		return errors.New("network policy receipt missing or incompatible")
+	}
+	topology, err := networkTopology(c, s.Index, inventory)
+	if err != nil {
+		return err
+	}
+	return authorizeNetworkPlan(boundCeiling(c, topology), firecracker.NetworkPlan{Policy: *s.Policy, Restore: s.Restore})
+}
+
+func inspectNetworkBeforeBoot(s state) error {
+	if err := inspectNetwork(s); err != nil {
+		return err
+	}
+	inventory, err := hostAddresses()
+	if err != nil {
+		return err
+	}
+	return authorizeSlotBoot(current.config, s, inventory)
+}
+
+func inspectNetwork(s state) error {
+	if s.Policy == nil || s.Receipt.Validate() != nil || s.Receipt.PolicyDigest != s.Policy.Digest {
+		return errors.New("network policy receipt missing or incompatible")
+	}
+	dev, ino, err := namespaceIdentity(s.Index)
+	if err != nil {
+		return err
+	}
+	if dev != s.Receipt.NamespaceDevice || ino != s.Receipt.NamespaceInode {
+		return errors.New("network namespace identity mismatch")
+	}
+	inventory, err := hostAddresses()
+	if err != nil {
+		return err
+	}
+	if _, err := recordedNetworkPlan(current.config, s, inventory); err != nil {
+		return err
+	}
+	observed, err := enforcementDigest(s)
+	if err != nil {
+		return err
+	}
+	if observed != s.Receipt.EnforcementDigest {
+		return errors.New("installed network policy mismatch")
+	}
+	return nil
+}
+
+func helperFlagAllowed(verb, name string) bool {
+	switch verb {
+	case "net-up":
+		return name == "id" || name == "slot" || name == "host-port"
+	case "net-plan", "net-update", "net-inspect", "net-audit", "audit-counters", "net-dns", "kill", "clean", "net-down", "status":
+		return name == "id" || name == "slot"
+	case "spawn":
+		return name == "id" || name == "slot" || name == "snapshot" || name == "group"
+	case "boot":
+		return name == "id" || name == "slot" || name == "mode"
+	case "adopt":
+		return name == "id" || name == "slot" || name == "snapshot"
+	default:
+		return false
+	}
+}
+
+func hostBootID() (string, error) {
+	data, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return "", errors.New("host boot identity unavailable")
+	}
+	id := strings.TrimSpace(string(data))
+	raw, err := hex.DecodeString(strings.ReplaceAll(id, "-", ""))
+	if err != nil || len(raw) != 16 {
+		return "", errors.New("invalid host boot identity")
+	}
+	return id, nil
+}
+
+func receiptBootMatches(s state, boot string) error {
+	if s.Receipt.Version == 0 {
+		return nil
+	}
+	if s.Receipt.Version != 1 || boot == "" || s.Receipt.BootID != boot {
+		return errors.New("slot network receipt belongs to another boot or format; custody retained")
+	}
+	return nil
+}

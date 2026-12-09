@@ -1,0 +1,279 @@
+package nodeagent
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"github.com/cwj2001/cellglen/internal/worker"
+)
+
+type networkUpdateEngine interface {
+	UpdateNetwork(context.Context, core.Instance, egress.Captured, worker.BrokerInitData) (int, firecracker.NetworkReceipt, error)
+}
+
+func validUpdateNetworkRequest(q UpdateNetworkRequest) bool {
+	if !identifier.MatchString(q.ID) || len(q.OperationID) == 0 || len(q.OperationID) > 200 {
+		return false
+	}
+	for _, c := range q.OperationID {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("_.:-", c)) {
+			return false
+		}
+	}
+	if len(q.Egress.Infrastructure) > 0 || len(q.DynamicCredentials) > egressbroker.MaxDynamicRoutes {
+		return false
+	}
+	return true
+}
+
+// executeUpdateNetwork atomically replaces a running sandbox's egress policy
+// and RAM-only dynamic credential transform routes. DynamicCredentials never
+// enter SQLite intents, operations, bindings, or logs and are wiped from RAM
+// on exit/retirement.
+func (a *Agent) executeUpdateNetwork(ctx context.Context, q command) response {
+	if q.UpdateNetwork == nil {
+		return refused("invalid_request")
+	}
+	rawCreds := q.UpdateNetwork.DynamicCredentials
+	defer egressbroker.ClearDynamicRoutes(rawCreds)
+
+	validatedDyn, err := egressbroker.ValidateDynamicRoutes(rawCreds)
+	if err != nil {
+		return refused("invalid_request")
+	}
+	defer egressbroker.ClearDynamicRoutes(validatedDyn)
+
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return refused("closed")
+	}
+	i, phase, err := a.journal.instance(q.ID)
+	if err != nil {
+		a.mu.Unlock()
+		if errors.Is(err, sql.ErrNoRows) {
+			return refused("not_found")
+		}
+		return pending()
+	}
+	if i.Owner.Generation == 0 || i.Owner != a.owner(i.Owner.Generation) {
+		a.mu.Unlock()
+		return refused("owner_mismatch")
+	}
+	if bindingTerminal(phase) || phase == "removing" || phase == "cancelling" {
+		a.mu.Unlock()
+		return refused("not_found")
+	}
+	if a.instanceExpired(i) {
+		a.mu.Unlock()
+		return refused("expired")
+	}
+	if a.egressIntegrityFencedLocked(i.ID) {
+		a.mu.Unlock()
+		return refused("egress_not_permitted")
+	}
+	if a.active[i.ID] {
+		a.mu.Unlock()
+		return pending()
+	}
+	if phase != "ready" {
+		a.mu.Unlock()
+		return refused("invalid_state")
+	}
+	engine, ok := a.engine.(networkUpdateEngine)
+	if !ok {
+		a.mu.Unlock()
+		return refused("network_update_unsupported")
+	}
+	a.active[i.ID] = true
+	storage := a.storageBindings[i.StorageBindingID]
+	helper := a.cfg.Worker.Helper
+	hadBrokerBefore := i.Egress.HasBroker()
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		delete(a.active, i.ID)
+		a.mu.Unlock()
+	}()
+
+	captured, policyErr := a.resolveEgress(ctx, i.ID, q.UpdateNetwork.Egress, i.StorageMode, storage)
+	if policyErr != nil {
+		return refused("egress_not_permitted")
+	}
+	if len(validatedDyn) > 0 {
+		var hostErr error
+		captured, hostErr = egress.WithBrokerHosts(captured, egressbroker.DynamicRouteHosts(validatedDyn))
+		if hostErr != nil {
+			return refused("egress_not_permitted")
+		}
+		if a.checkEgressRestore(ctx, i.ID, captured, i.StorageMode, storage) != nil {
+			return refused("egress_not_permitted")
+		}
+	}
+	if !a.hasBrokerRoutes(captured.CredentialRoutes) {
+		return refused("egress_not_permitted")
+	}
+
+	// Stage any replacement broker session WITHOUT mutating or closing the
+	// currently active session so failures never destroy live static CAs or
+	// per-sandbox cg_ph_ placeholders.
+	var staged *sandboxBrokerSession
+	var brokerInit worker.BrokerInitData
+	if captured.HasBroker() {
+		var sessErr error
+		staged, sessErr = a.stageSandboxBrokerSession(i.ID, captured.CredentialRoutes, validatedDyn)
+		if sessErr != nil || staged == nil || staged.ca == nil {
+			return refused("egress_not_permitted")
+		}
+		var envCopy map[string]string
+		if len(staged.envVars) > 0 {
+			envCopy = make(map[string]string, len(staged.envVars))
+			for k, v := range staged.envVars {
+				envCopy[k] = v
+			}
+		}
+		brokerInit = worker.BrokerInitData{
+			CAPEM:   staged.ca.CertPEMString(),
+			EnvVars: envCopy,
+		}
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
+	defer cancel()
+
+	slot, receipt, err := engine.UpdateNetwork(runCtx, i, captured, brokerInit)
+	if err != nil {
+		slog.Warn("update_network engine failed", "sandbox_id", i.ID, "error", err)
+		a.abortSandboxBrokerSession(i.ID, staged)
+		if errors.Is(err, firecracker.ErrNetworkIntegrity) {
+			a.mu.Lock()
+			_ = a.fenceEgressIntegrityLocked(i.ID)
+			a.mu.Unlock()
+		}
+		out := response{Code: "execution_failed", Pending: true, NativeStarted: true}
+		var cleanup interface{ CleanupComplete() bool }
+		if errors.As(err, &cleanup) {
+			out.CleanupConfirmed = cleanup.CleanupComplete()
+			out.Pending = !out.CleanupConfirmed
+		}
+		var started interface{ NativeStarted() bool }
+		if errors.As(err, &started) {
+			out.NativeStarted = started.NativeStarted()
+		}
+		return out
+	}
+
+	// Atomically persist updated non-secret captured egress and slot receipt.
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		a.abortSandboxBrokerSession(i.ID, staged)
+		return refused("closed")
+	}
+	i.Egress = captured
+	tx, dbErr := a.journal.db.Begin()
+	if dbErr != nil {
+		a.mu.Unlock()
+		a.abortSandboxBrokerSession(i.ID, staged)
+		return pending()
+	}
+	rawInst, mErr := json.Marshal(instanceWire(i))
+	if mErr != nil {
+		tx.Rollback()
+		a.mu.Unlock()
+		a.abortSandboxBrokerSession(i.ID, staged)
+		return pending()
+	}
+	if _, dbErr = tx.Exec("UPDATE bindings SET payload=? WHERE id=? AND kind='instance'", rawInst, i.ID); dbErr != nil {
+		tx.Rollback()
+		a.mu.Unlock()
+		a.abortSandboxBrokerSession(i.ID, staged)
+		return pending()
+	}
+	if slot >= 1 && slot <= 32767 && receipt.Validate() == nil {
+		encodedBinding, bErr := json.Marshal(egressSlotBinding{
+			Version:   1,
+			SandboxID: i.ID,
+			Owner:     i.Owner,
+			Receipt:   receipt,
+		})
+		if bErr != nil {
+			tx.Rollback()
+			a.mu.Unlock()
+			a.abortSandboxBrokerSession(i.ID, staged)
+			return pending()
+		}
+		if _, dbErr = tx.Exec("INSERT INTO authority(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", "egressSlot:"+strconv.Itoa(slot), encodedBinding); dbErr != nil {
+			tx.Rollback()
+			a.mu.Unlock()
+			a.abortSandboxBrokerSession(i.ID, staged)
+			return pending()
+		}
+	}
+	if tx.Commit() != nil {
+		a.mu.Unlock()
+		a.abortSandboxBrokerSession(i.ID, staged)
+		return pending()
+	}
+	desc := a.descriptorInstance(i)
+	a.mu.Unlock()
+
+	// Commit the staged broker session (cancelling any previous broker streams
+	// immediately) and close+rebind the slot broker listener when broker policy
+	// changed so no revoked keep-alive TLS socket or in-flight stream survives.
+	if captured.HasBroker() {
+		a.commitSandboxBrokerSession(i.ID, staged)
+	} else {
+		a.commitSandboxBrokerSession(i.ID, nil)
+	}
+
+	var listenerErr error
+	var listenerStage string
+	if slot >= 1 && slot <= 32767 && receipt.Validate() == nil {
+		needDNS := len(captured.Domains) > 0 || captured.HasBroker()
+		if needDNS {
+			if lerr := a.attachEgressDNS(runCtx, helper, i.ID, slot, receipt); lerr != nil {
+				listenerErr = lerr
+				listenerStage = "dns"
+			}
+		} else {
+			a.detachEgressDNS(slot, receipt.Birth)
+		}
+		if hadBrokerBefore {
+			a.detachEgressBrokerKeepSession(slot, receipt.Birth)
+		}
+		if captured.HasBroker() {
+			if lerr := a.attachEgressBroker(runCtx, i.ID, slot, receipt); lerr != nil && listenerErr == nil {
+				listenerErr = lerr
+				listenerStage = "broker"
+			}
+		} else {
+			a.detachEgressBroker(slot, receipt.Birth)
+		}
+		if lerr := a.reattachEgressAudit(runCtx, helper, i.ID, slot, receipt); lerr != nil && listenerErr == nil {
+			listenerErr = lerr
+			listenerStage = "audit"
+		}
+	}
+
+	if listenerErr != nil {
+		slog.Warn("update_network listener failed", "sandbox_id", i.ID, "stage", listenerStage, "error", listenerErr)
+		if errors.Is(listenerErr, firecracker.ErrNetworkIntegrity) {
+			a.mu.Lock()
+			_ = a.fenceEgressIntegrityLocked(i.ID)
+			a.mu.Unlock()
+		}
+		return response{Code: "execution_failed", Pending: true, NativeStarted: true}
+	}
+	return response{Owner: i.Owner, Instance: &desc}
+}

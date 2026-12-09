@@ -1,0 +1,844 @@
+package cli
+
+import (
+	"io"
+	"strings"
+)
+
+const help = `Usage: cellglen <command> [flags]
+
+Setup & Cluster:
+  up                Guided single-host bootstrap (artifacts -> init -> host -> doctor -> template -> start)
+  artifacts fetch   Download and verify pinned Firecracker and guest kernel
+  init              Initialize a single-host local CellGlen deployment
+  cluster           Manage multi-machine clusters (init, bundles, join, status, publish, node-remove)
+  host              Provision Linux host privileges and systemd units
+  service           Manage CellGlen systemd services (status, start, stop, restart, logs)
+  serve             Run a foreground CellGlen daemon role (controller, node-agent, gateway)
+  doctor            Verify host, kernel, and deployment readiness
+
+Sandboxes & Templates:
+  template          Build and list Firecracker VM templates
+  sandbox           Create, list, inspect, pause, hibernate, resume, and delete sandboxes
+  exec              Run and manage commands inside a sandbox
+  file              Read, write, list, and manage files inside a sandbox
+  snapshot          Create, inspect, restore, and delete local snapshots
+  checkpoint        Publish, inspect, and restore shared checkpoints
+
+Operations & Diagnostics:
+  node              List nodes, inspect policy, and drain or ready worker nodes
+  secret            Manage write-only encrypted secrets for E2B network.rules
+  egress            Inspect kernel-enforced sandbox egress audit records
+  diagnostics       Inspect node, sandbox, backlog, operation, and metrics diagnostics
+  config            Validate client profiles and deployment configurations
+  version           Print compiled build identity
+
+Global Flags:
+  --config FILE     Client config.json path (env: CELLGLEN_CONFIG)
+  --profile NAME    Named profile from config.json (env: CELLGLEN_PROFILE)
+  -o FORMAT         Output format: table | json | raw | jsonl
+
+Run 'cellglen <command> --help' for command usage, or '--help-advanced' for low-level flags.
+`
+
+const helpAdvanced = `Usage: cellglen [--config FILE] [--profile NAME] [-o table|json|raw|jsonl] COMMAND
+
+Advanced & Protocol Commands (hidden from primary help; fully supported):
+  sandbox create-intent --request-file FILE [--receipt NEW_FILE]
+  sandbox intent-get --request-file FILE | --descriptor DESCRIPTOR
+  operation get --receipt FILE
+  operation recover --receipt FILE
+
+Advanced Flags Available Per Group (run 'cellglen <group> --help-advanced'):
+  init                  --uid-base, --slots, --cgroup-root, --cpu-quota-us, --cpu-period-us,
+                        --cpu-weight, --egress-audit-group, --egress-audit-rate, --vmm-state-dir,
+                        --port-min, --port-max, --node-uid, --control-address, --disk-*
+  cluster               --uid-base, --slots, --cgroup-root, --cpu-quota-us, --egress-audit-group,
+                        --expected-revision, --node-incarnation, --controller-identity, --gateway-identity
+  host                  --sudoers-file, --skip-sudoers
+  node                  --action-id, --incarnation, --expected-revision, --max-instances,
+                        --max-snapshots, --receipt
+  sandbox / snapshot    --request-file, --receipt
+  exec / file           --handle, --receipt
+
+Global flags (--config, --profile, -o) may appear before or after COMMAND (always before '--').
+Default output is 'raw' for 'exec run', 'exec attach', and 'diagnostics metrics' unless -o is set.
+`
+
+const upPrimaryHelp = `Usage: cellglen up [OPTIONS]
+
+Bootstrap a single-host local CellGlen deployment end-to-end in 6 idempotent steps:
+  1. artifacts fetch  (root)   Download and SHA-256 verify Firecracker + guest kernel
+  2. init             (user)   Initialize deployment config, PKI, and default client profile
+  3. host setup       (root)   Configure hardlinks, vmm state dir, cgroups, sudoers, helper policy, systemd
+  4. doctor           (user)   Verify host and deployment readiness
+  5. template build   (user)   Build pristine Firecracker VM template from preset
+  6. service start    (root)   Enable and start cellglen-local.service
+
+Never invokes sudo silently: --dry-run runs unprivileged; live execution requires
+explicit root (sudo cellglen up --user "$USER" ...) and always refuses root as
+the service user.
+
+Options:
+  --dir ABS_DIR          Deployment directory (default: ~<user>/cellglen-local)
+  --user USERNAME        Non-root service user (default: $SUDO_USER or current user)
+  --preset NAME          Template preset: base | python | node (default: base)
+  --listen HOST:PORT     HTTPS listen address (default: 127.0.0.1:8443)
+  --enable-disk-quota    Enable physical disk byte & inode quota
+  --with-s3fs            Include s3fs-fuse in the built guest template (default: off)
+  --dry-run              Print the ordered 6-step plan without modifying host state
+
+Examples:
+  cellglen up --dry-run
+  sudo cellglen up --user "$USER" --preset python
+  sudo cellglen up --user "$USER" --dir /srv/cellglen --preset node --with-s3fs
+`
+
+const servePrimaryHelp = `Usage: cellglen serve ROLE -config FILE [OPTIONS]
+
+Run a foreground CellGlen daemon role (used by systemd units and direct foreground
+supervision). Handles SIGINT and SIGTERM cleanly.
+
+Roles:
+  serve controller -config FILE [--version] [--publish-config --expected-revision N]
+  serve node-agent -config FILE [--version]
+  serve gateway    -config FILE [--version]
+
+Examples:
+  cellglen serve controller -config /srv/cellglen/config/sandboxd.json
+  cellglen serve node-agent -config /srv/cellglen-node/config/node-agent.json
+  cellglen serve gateway    -config /srv/cellglen-gateway/config/data-gateway.json
+  cellglen serve controller --version
+`
+
+const initPrimaryHelp = `Usage: cellglen init [OPTIONS]
+
+Initialize a private single-host local CellGlen deployment (no PostgreSQL or
+MinIO required). Refuses to overwrite any non-empty target directory.
+
+Options:
+  --dir ABS_PATH            Target deployment directory (default: ~/cellglen-local)
+  --listen HOST:PORT        HTTPS listen address (default: 127.0.0.1:8443)
+  --cluster-id ID           Cluster identifier (default: local)
+  --template-id ID          Default template ID (default: base)
+  --vcpus N                 Default template vCPUs (default: 1)
+  --memory-mb N             Default template memory MiB (default: 512)
+  --disk-mb N               Default template disk MiB (default: 1024)
+  --max-instances N         Max concurrent sandboxes (default: 8)
+  --memory-pool-mb N        Guaranteed RAM pool MiB (default: 4096)
+  --enable-disk-quota       Enable physical disk byte & inode quota
+  --tls-host HOST           Extra TLS SAN DNS name or IP (repeatable)
+  --set-default-profile     Write/update ~/.config/cellglen/config.json as default profile
+
+Examples:
+  cellglen init --dir /srv/cellglen --set-default-profile
+  cellglen init --dir /srv/cellglen --vcpus 2 --memory-mb 1024 --enable-disk-quota
+
+Run 'cellglen init --help-advanced' for low-level UID, cgroup, port, disk, and audit flags.
+`
+
+const clusterPrimaryHelp = `Usage: cellglen cluster SUBCOMMAND [OPTIONS]
+
+Bootstrap, inspect, publish, and manage multi-machine CellGlen clusters
+(Controller + N node-agent hosts + optional data-gateway). CA private keys
+stay strictly on the controller host and never enter node or gateway bundles.
+
+Subcommands:
+  cluster init               Initialize a controller directory, CAs, and client profile
+  cluster controller-bundle  Sign a replica controller bundle for multi-controller HA
+  cluster node-bundle        Sign a worker node bundle and register it in controller.json
+  cluster gateway-bundle     Sign a standalone data-gateway bundle (auto-fills incarnations from PG)
+  cluster join               Verify and extract a controller, node, or gateway bundle on a target host
+  cluster status             Inspect published PG revision, cluster nodes, and config drift
+  cluster publish            Publish controller.json topology to PostgreSQL
+  cluster node-remove        Safely remove a worker node from controller.json (and publish)
+
+Examples:
+  cellglen cluster init --dir /srv/cellglen-controller --advertise 10.0.0.10:8443 --postgres-dsn-file /srv/secrets/pg.dsn --set-default-profile
+  cellglen cluster status --dir /srv/cellglen-controller
+  cellglen cluster publish --dir /srv/cellglen-controller --dry-run
+
+Run 'cellglen cluster <subcommand> --help' for options, or '--help-advanced' for low-level flags.
+`
+
+const clusterInitPrimaryHelp = `Usage: cellglen cluster init [OPTIONS]
+
+Initialize a multi-machine CellGlen Controller directory with Public CA,
+Internal Cluster Role CA, controller mTLS identity, client profile,
+controller.json, and a hardened cellglen-controller.service unit.
+
+Options:
+  --dir ABS_DIR                 Target controller directory (required; must be empty/new)
+  --advertise HOST:PORT         Controller HTTPS host:port reachable by nodes (required)
+  --postgres-dsn-file ABS_FILE  Private 0600 file containing PostgreSQL URI (required)
+  --postgres-schema NAME        Optional PostgreSQL schema name (default: cellglen)
+  --pg-tls-policy POLICY        External PostgreSQL TLS policy: strict | verify-ca | insecure (default: strict)
+  --cluster-id ID               Cluster identifier (default: cellglen)
+  --listen HOST:PORT            HTTPS listen address (default: 0.0.0.0:<advertise-port>)
+  --tls-host HOST               Extra TLS SAN DNS name or IP (repeatable)
+  --template-id ID              Default template ID (default: base)
+  --vcpus N                     Default template vCPUs (default: 1)
+  --memory-mb N                 Default template memory MiB (default: 512)
+  --disk-mb N                   Default template disk MiB (default: 1024)
+  --set-default-profile         Write/update ~/.config/cellglen/config.json as default profile
+  --dry-run                     Validate inputs and print planned files without writing
+
+Examples:
+  cellglen cluster init --dir /srv/cellglen-controller --advertise 10.0.0.10:8443 --postgres-dsn-file /srv/secrets/pg.dsn --set-default-profile
+  cellglen cluster init --dir /srv/cellglen-controller --advertise ctrl.example.internal:8443 --postgres-dsn-file /srv/secrets/pg.dsn --dry-run
+
+Run 'cellglen cluster init --help-advanced' for UID, identity, cert lifetime, and systemd flags.
+`
+
+const clusterNodeBundlePrimaryHelp = `Usage: cellglen cluster node-bundle [OPTIONS]
+
+Sign a worker node mTLS certificate from the controller's Cluster Role CA,
+register the node in <cluster-dir>/config/controller.json, and pack a private
+0600 .tar.gz bundle for 'cellglen cluster join'.
+
+Options:
+  --cluster-dir ABS_DIR     Controller directory from 'cluster init' (required)
+  --node-id ID              Canonical worker node slug (required)
+  --advertise HOST:PORT     Worker node HTTPS host:port reachable by controller (required)
+  --out ABS_TAR_GZ          Output private 0600 .tar.gz bundle path (required)
+  --listen HOST:PORT        Node agent listen address (default: 0.0.0.0:<advertise-port>)
+  --node-dir ABS_DIR        Target deployment directory on worker (default: /srv/cellglen-node)
+  --node-uid N              Non-root UID running node-agent (default: 1000)
+  --max-instances N         Max concurrent sandboxes on this node (default: 16)
+  --memory-pool-mb N        Guaranteed RAM pool MiB (default: 4096)
+  --enable-disk-quota       Enable physical disk byte & inode quota
+  --tls-host HOST           Extra TLS SAN DNS name or IP (repeatable)
+
+Examples:
+  cellglen cluster node-bundle --cluster-dir /srv/cellglen-controller --node-id worker-1 --advertise 10.0.0.11:9443 --out /tmp/worker-1.tar.gz
+  cellglen cluster node-bundle --cluster-dir /srv/cellglen-controller --node-id worker-2 --advertise 10.0.0.12:9443 --enable-disk-quota --out /tmp/worker-2.tar.gz
+
+Run 'cellglen cluster node-bundle --help-advanced' for UID, slot, cgroup, port, disk, and audit flags.
+`
+
+const clusterControllerBundlePrimaryHelp = `Usage: cellglen cluster controller-bundle [OPTIONS]
+
+Sign a fresh per-replica Controller mTLS certificate using the primary
+Controller's Cluster Role CA (never copying CA private keys) and pack a private
+0600 .tar.gz bundle ready for 'cellglen cluster join' on a replica host.
+
+Options:
+  --cluster-dir ABS_DIR         Controller directory from 'cluster init' (required)
+  --advertise HOST:PORT         Replica controller HTTPS host:port (required)
+  --out ABS_TAR_GZ              Output private 0600 .tar.gz bundle path (required)
+  --listen HOST:PORT            Replica listen address (default: 0.0.0.0:<advertise-port>)
+  --controller-dir ABS_DIR      Target directory on replica host (default: /srv/cellglen-controller)
+  --postgres-dsn-file ABS_FILE  Override PostgreSQL DSN file path on replica host
+  --tls-host HOST               Extra TLS SAN DNS name or IP, e.g. LB VIP/FQDN (repeatable)
+
+Examples:
+  cellglen cluster controller-bundle --cluster-dir /srv/cellglen-controller --advertise 10.0.0.12:8443 --out /tmp/ctrl-2.tar.gz
+  cellglen cluster controller-bundle --cluster-dir /srv/cellglen-controller --advertise 10.0.0.12:8443 --tls-host ctrl.example.internal --postgres-dsn-file /srv/secrets/pg.dsn --out /tmp/ctrl-2.tar.gz
+
+Run 'cellglen cluster controller-bundle --help-advanced' for --controller-uid, --bin-dir, and --cert-days.
+`
+
+const clusterGatewayBundlePrimaryHelp = `Usage: cellglen cluster gateway-bundle [OPTIONS]
+
+Sign a standalone Data Gateway bundle (Public TLS + internal Cluster mTLS)
+without ever copying CA private keys. Automatically queries PostgreSQL for live
+node incarnations when readable locally, falling back to pending-<id> otherwise.
+
+Options:
+  --cluster-dir ABS_DIR     Controller directory from 'cluster init' (required)
+  --advertise HOST:PORT     Gateway public HTTPS host:port (required)
+  --out ABS_TAR_GZ          Output private 0600 .tar.gz bundle path (required)
+  --listen HOST:PORT        Gateway listen address (default: 0.0.0.0:<advertise-port>)
+  --gateway-dir ABS_DIR     Target directory on gateway host (default: /srv/cellglen-gateway)
+  --tls-host HOST           Extra TLS SAN DNS name or IP (repeatable)
+
+Examples:
+  cellglen cluster gateway-bundle --cluster-dir /srv/cellglen-controller --advertise 10.0.0.20:8444 --out /tmp/gateway.tar.gz
+  cellglen cluster gateway-bundle --cluster-dir /srv/cellglen-controller --advertise gw.example.com:8444 --tls-host gw.example.com --out /tmp/gateway.tar.gz
+
+Run 'cellglen cluster gateway-bundle --help-advanced' for --node-incarnation, --gateway-uid, and --cert-days.
+`
+
+const clusterStatusHelp = `Usage: cellglen cluster status --dir ABS_DIR
+
+Inspect the controller's PostgreSQL policy store (read-only) and compare it
+against <dir>/config/controller.json: prints published revision, cluster nodes,
+incarnations, states, policy versions, and any unpublished drift.
+
+Options:
+  --dir ABS_DIR    Controller deployment directory containing config/controller.json (required)
+
+Examples:
+  cellglen cluster status --dir /srv/cellglen-controller
+  cellglen cluster status --dir /srv/cellglen-controller -o json
+`
+
+const clusterPublishHelp = `Usage: cellglen cluster publish --dir ABS_DIR [OPTIONS]
+
+Publish <dir>/config/controller.json to the cluster's PostgreSQL policy store.
+Automatically reads the current published revision unless --expected-revision is set.
+
+Options:
+  --dir ABS_DIR    Controller deployment directory containing config/controller.json (required)
+  --dry-run        Show current PG revision and node diff without mutating PostgreSQL
+
+Examples:
+  cellglen cluster publish --dir /srv/cellglen-controller --dry-run
+  cellglen cluster publish --dir /srv/cellglen-controller
+
+Run 'cellglen cluster publish --help-advanced' for --expected-revision CAS override.
+`
+
+const clusterPublishAdvancedHelp = clusterPublishHelp + `
+Advanced options:
+  --expected-revision N   Explicit CAS expected revision (defaults to current PG revision)
+`
+
+const clusterNodeRemoveHelp = `Usage: cellglen cluster node-remove --cluster-dir ABS_DIR --node-id ID [OPTIONS]
+
+Remove a worker node from <cluster-dir>/config/controller.json (refuses removing
+the last remaining node). With --publish, publishes to PostgreSQL BEFORE updating
+controller.json so active/unquiescent nodes leave local config untouched.
+
+Options:
+  --cluster-dir ABS_DIR   Controller deployment directory (required)
+  --node-id ID            Worker node ID to remove (required)
+  --publish               Publish removal to PostgreSQL before updating controller.json
+  --dry-run               Validate removal and show planned changes without mutating files or PG
+
+Examples:
+  cellglen cluster node-remove --cluster-dir /srv/cellglen-controller --node-id worker-2 --dry-run
+  cellglen cluster node-remove --cluster-dir /srv/cellglen-controller --node-id worker-2 --publish
+
+Run 'cellglen cluster node-remove --help-advanced' for --expected-revision CAS override.
+`
+
+const clusterNodeRemoveAdvancedHelp = clusterNodeRemoveHelp + `
+Advanced options:
+  --expected-revision N   Explicit CAS expected revision (valid only with --publish)
+`
+
+const hostPrimaryHelp = `Usage: cellglen host SUBCOMMAND [OPTIONS]
+
+Provision Linux host privileges, root helper policy, and systemd units for
+local, node-agent, controller, or data-gateway deployment directories.
+
+Subcommands:
+  host setup --dir DEPLOY_DIR [--install-systemd] [--replace] [--dry-run]
+  host policy-apply --file FILE [--initial] [--dry-run]
+
+Options:
+  --dir DEPLOY_DIR    Deployment directory from 'init' or 'cluster join' (required for setup)
+  --install-systemd   Install hardened systemd unit to /etc/systemd/system and reload daemon
+  --replace           Replace an existing differing /etc/cellglen/vmm-helper.json policy
+  --dry-run           Print the ordered provisioning plan without modifying host state
+
+Examples:
+  cellglen host setup --dir /srv/cellglen --install-systemd --dry-run
+  sudo cellglen host setup --dir /srv/cellglen --install-systemd
+
+Run 'cellglen host --help-advanced' for --sudoers-file and --skip-sudoers.
+`
+
+const doctorPrimaryHelp = `Usage: cellglen doctor [OPTIONS]
+
+Run unprivileged read-only host and deployment readiness checks. Automatically
+detects deployment role (local, node-agent, controller, data-gateway) from --dir.
+
+Options:
+  --dir ABS_DIR            Deployment directory to inspect (optional)
+  --firecracker ABS_FILE   Firecracker binary path override
+  --kernel ABS_FILE        Guest vmlinux kernel path override
+  --envd ABS_FILE          Guest envd binary path override
+
+Examples:
+  cellglen doctor
+  cellglen doctor --dir /srv/cellglen
+  cellglen doctor --dir /srv/cellglen-controller -o json
+
+Run 'cellglen doctor --help-advanced' for --helper and --helper-config overrides.
+`
+
+const artifactsPrimaryHelp = `Usage: cellglen artifacts fetch [OPTIONS]
+
+Download and SHA-256 verify the pinned Firecracker binary and FUSE-capable guest
+kernel (vmlinux), installing them atomically. Already-verified files are skipped.
+
+Options:
+  --out ABS_DIR           Target directory for firecracker and vmlinux (default: /opt/cellglen)
+  --artifacts-file FILE   Optional override JSON manifest (defaults to embedded pinned manifest)
+  --dry-run               Print planned downloads and SHA-256 digests without writing
+
+Examples:
+  cellglen artifacts fetch --dry-run
+  sudo cellglen artifacts fetch
+  sudo cellglen artifacts fetch --out /opt/cellglen
+`
+
+const servicePrimaryHelp = `Usage: cellglen service SUBCOMMAND [OPTIONS]
+
+Manage CellGlen systemd services (auto-detects the single installed unit when
+--name is omitted).
+
+Subcommands:
+  service status   [--name UNIT]
+  service start    [--name UNIT] [--enable] [--dry-run]
+  service stop     [--name UNIT] [--dry-run]
+  service restart  [--name UNIT] [--dry-run]
+  service logs     [--name UNIT] [-n LINES] [-f] [--dry-run]
+
+Options:
+  --name UNIT   Target unit: local | controller | node-agent | data-gateway | <unit.service>
+  --enable      Enable unit on boot when starting ('systemctl enable --now')
+  -n LINES      Number of recent log lines (1..10000, default: 100)
+  -f            Follow logs in real time (table output only)
+  --dry-run     Print planned systemctl/journalctl command without executing
+
+Examples:
+  cellglen service status
+  sudo cellglen service start --enable
+  cellglen service logs -n 50 -f
+`
+
+const templatePrimaryHelp = `Usage: cellglen template SUBCOMMAND [OPTIONS]
+
+Build and list Firecracker VM templates.
+
+Subcommands:
+  template list
+  template build --out ABS_DIR [--preset NAME | --image IMAGE] [--id ID] [--with-s3fs] [--vcpus N] [--memory N] [--disk-size-mib N] [--dry-run]
+
+Options (build):
+  --out ABS_DIR        New template output directory (required)
+  --preset NAME        Built-in recipe preset: base (alpine:3.23) | python (python:3.12-alpine) | node (node:22-alpine)
+  --id ID              Logical template identifier (default: preset name, or base)
+  --image IMAGE        Custom base OCI/Docker container image (conflicts with --preset)
+  --with-s3fs          Compile and install s3fs-fuse inside the guest for S3 /dataset bindings (default: off)
+  --vcpus N            Template vCPUs 1..32 (default: 1)
+  --memory N           Template memory MiB 128..1048576 (default: 512)
+  --disk-size-mib N    Raw rootfs size MiB (default: 1024)
+  --dry-run            Validate inputs and print build plan without executing
+
+Examples:
+  cellglen template list
+  cellglen template build --preset base --out /srv/cellglen/templates/base
+  cellglen template build --preset python --out /srv/cellglen/templates/python --vcpus 2 --memory 1024
+  cellglen template build --preset node --out /srv/cellglen/templates/node --with-s3fs
+
+Run 'cellglen template --help-advanced' for --helper, --envd, --source, --slot, --port, and --group.
+`
+
+const sandboxPrimaryHelp = `Usage: cellglen sandbox SUBCOMMAND [OPTIONS]
+
+Create, inspect, and manage sandbox lifecycles. Access handles returned by
+create/connect/resume are cached privately (0600) for 'exec' and 'file'.
+
+Subcommands:
+  sandbox create    [--template ID] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME]
+  sandbox list      [--state STATES] [--filter-template ID] [--limit N] [--order asc|desc] [--next-token TOKEN]
+  sandbox get       ID
+  sandbox connect   ID [--seconds N]
+  sandbox timeout   ID --seconds N
+  sandbox pause     ID
+  sandbox hibernate ID
+  sandbox resume    ID
+  sandbox suspend   ID --level resident|hibernate|remote
+  sandbox delete    ID
+
+Examples:
+  cellglen sandbox create --storage-mode none
+  cellglen sandbox create --storage-mode none --credential openai
+  cellglen sandbox list
+  cellglen sandbox delete sbx_01j...
+
+Run 'cellglen sandbox --help-advanced' for --request-file, --receipt, create-intent, and intent-get.
+`
+
+const sandboxAdvancedHelp = `Usage: cellglen sandbox SUBCOMMAND [OPTIONS]
+
+All sandbox subcommands (including protocol-level create-intent and receipts):
+  sandbox create [--template ID] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME] [--request-file FILE] [--receipt NEW_FILE]
+  sandbox create-intent --request-file FILE [--receipt NEW_FILE]
+  sandbox intent-get --request-file FILE | --descriptor DESCRIPTOR
+  sandbox list [--limit N] [--next-token TOKEN] [--order asc|desc] [--state STATES] [--filter-template ID]
+  sandbox get ID
+  sandbox connect ID [--seconds N] [--receipt NEW_FILE]
+  sandbox timeout ID --seconds N [--receipt NEW_FILE]
+  sandbox pause ID [--receipt NEW_FILE]
+  sandbox hibernate ID [--level hibernate|remote] [--receipt NEW_FILE]
+  sandbox resume ID [--receipt NEW_FILE]
+  sandbox suspend ID --level resident|hibernate|remote [--receipt NEW_FILE]
+  sandbox delete ID [--receipt NEW_FILE]
+`
+
+const execPrimaryHelp = `Usage: cellglen exec SUBCOMMAND [OPTIONS]
+
+Run and interact with processes inside a sandbox. Automatically uses the
+private cached handle from 'sandbox create'/'connect' when --handle is omitted.
+Defaults to raw stdout/stderr output for 'run' and 'attach' unless -o is set.
+
+Subcommands:
+  exec run    SID [--user USER] [--input FILE | --stdin] -- PROGRAM [ARG ...]
+  exec attach SID --pid PID [--user USER]
+  exec stdin  SID --pid PID --input FILE [--user USER]
+  exec kill   SID --pid PID [--user USER]
+
+Examples:
+  cellglen exec run sbx_01j... -- uname -a
+  cellglen exec run sbx_01j... -o jsonl -- /bin/sh -c "echo hello"
+  cellglen exec kill sbx_01j... --pid 123
+
+Run 'cellglen exec --help-advanced' for explicit --handle and --receipt flags.
+`
+
+const execAdvancedHelp = `Usage: cellglen exec SUBCOMMAND [OPTIONS]
+
+Subcommands (with explicit handle and receipt overrides):
+  exec run    SID [--handle FILE] [--user USER] [--input FILE | --stdin] [--receipt NEW_FILE] -- PROGRAM [ARG ...]
+  exec attach SID [--handle FILE] --pid PID [--user USER]
+  exec stdin  SID [--handle FILE] --pid PID --input FILE [--user USER] [--receipt NEW_FILE]
+  exec kill   SID [--handle FILE] --pid PID [--user USER] [--receipt NEW_FILE]
+
+Notes:
+  - When --handle is omitted, resolves $XDG_STATE_HOME/cellglen/handles/<SID>.json (mode 0600).
+  - Global -o defaults to 'raw' for 'exec run' and 'exec attach'; pass -o jsonl for structured events.
+`
+
+const filePrimaryHelp = `Usage: cellglen file SUBCOMMAND [OPTIONS]
+
+Transfer and inspect files inside a sandbox. Automatically uses the private
+cached handle from 'sandbox create'/'connect' when --handle is omitted.
+
+Subcommands:
+  file get    SID REMOTE_PATH --out NEW_FILE [--user USER]
+  file put    SID REMOTE_PATH --input FILE [--user USER]
+  file info   SID REMOTE_PATH [--user USER]
+  file list   SID REMOTE_PATH [--user USER]
+  file mkdir  SID REMOTE_PATH [--user USER]
+  file remove SID REMOTE_PATH [--user USER]
+
+Examples:
+  cellglen file put sbx_01j... /workspace/app.py --input /tmp/app.py
+  cellglen file get sbx_01j... /workspace/out.txt --out /tmp/out.txt
+  cellglen file list sbx_01j... /workspace
+
+Run 'cellglen file --help-advanced' for explicit --handle and --receipt flags.
+`
+
+const fileAdvancedHelp = `Usage: cellglen file SUBCOMMAND [OPTIONS]
+
+Subcommands (with explicit handle and receipt overrides):
+  file get    SID REMOTE_PATH [--handle FILE] --out NEW_FILE [--user USER]
+  file put    SID REMOTE_PATH [--handle FILE] --input FILE [--user USER] [--receipt NEW_FILE]
+  file info   SID REMOTE_PATH [--handle FILE] [--user USER]
+  file list   SID REMOTE_PATH [--handle FILE] [--user USER]
+  file mkdir  SID REMOTE_PATH [--handle FILE] [--user USER] [--receipt NEW_FILE]
+  file remove SID REMOTE_PATH [--handle FILE] [--user USER] [--receipt NEW_FILE]
+`
+
+const snapshotPrimaryHelp = `Usage: cellglen snapshot SUBCOMMAND [OPTIONS]
+
+Capture, inspect, restore, and delete local sandbox snapshots.
+
+Subcommands:
+  snapshot create  SID
+  snapshot get     SNAPSHOT_ID
+  snapshot restore SNAPSHOT_ID [--credential NAME]
+  snapshot delete  SNAPSHOT_ID
+
+Examples:
+  cellglen snapshot create sbx_01j...
+  cellglen snapshot restore snap_01j...
+  cellglen snapshot delete snap_01j...
+
+Run 'cellglen snapshot --help-advanced' for --request-file and --receipt options.
+`
+
+const snapshotAdvancedHelp = `Usage: cellglen snapshot SUBCOMMAND [OPTIONS]
+
+Subcommands (including request file and receipt options):
+  snapshot create  SID [--receipt NEW_FILE]
+  snapshot get     SNAPSHOT_ID
+  snapshot restore SNAPSHOT_ID [--credential NAME] [--request-file FILE] [--receipt NEW_FILE]
+  snapshot delete  SNAPSHOT_ID [--receipt NEW_FILE]
+`
+
+const checkpointPrimaryHelp = `Usage: cellglen checkpoint SUBCOMMAND [OPTIONS]
+
+Publish local snapshots to the shared checkpoint store, inspect published
+checkpoint metadata, and restore sandboxes across worker nodes.
+
+Subcommands:
+  checkpoint publish SNAPSHOT_ID [--operation-id ID]
+  checkpoint get     CHECKPOINT_ID --manifest-sha256 HEX [--node ID]
+  checkpoint restore CHECKPOINT_ID --manifest-sha256 HEX [--template ID] [--node ID] [--timeout N] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME]
+
+Examples:
+  cellglen checkpoint publish snap_01j...
+  cellglen checkpoint get ckpt_01j... --manifest-sha256 <64-hex>
+  cellglen checkpoint restore ckpt_01j... --manifest-sha256 <64-hex> --storage-mode none
+
+Run 'cellglen checkpoint --help-advanced' for --request-file, --operation-id, and --receipt.
+`
+
+const nodePrimaryHelp = `Usage: cellglen node SUBCOMMAND [OPTIONS]
+
+Inspect cluster worker nodes, read desired node policy, and perform audited
+drain/ready maintenance actions using controller-role mTLS credentials.
+
+Subcommands:
+  node list
+  node policy get ID
+  node drain ID [--reason TEXT]
+  node ready ID [--reason TEXT]
+  node action ACTION_ID
+
+Examples:
+  cellglen node list
+  cellglen node drain worker-1 --reason "kernel upgrade"
+  cellglen node ready worker-1 --reason "maintenance complete"
+
+Run 'cellglen node --help-advanced' for --action-id, --incarnation, --expected-revision, --max-instances, --max-snapshots, and --receipt.
+`
+
+const egressPrimaryHelp = `Usage: cellglen egress audit SID [OPTIONS]
+
+Read one bounded page of kernel-enforced egress audit records for a sandbox.
+
+Options:
+  --limit N     Maximum records to return 1..100 (default: 25)
+  --cursor C    Pagination cursor from a previous page
+
+Examples:
+  cellglen egress audit sbx_01j...
+  cellglen egress audit sbx_01j... --limit 50 -o json
+`
+
+const diagnosticsPrimaryHelp = `Usage: cellglen diagnostics SUBCOMMAND [OPTIONS]
+
+Inspect node, sandbox, backlog, operation, and Prometheus metrics diagnostics.
+'diagnostics metrics' defaults to raw Prometheus text format unless -o is set.
+
+Subcommands:
+  diagnostics node       NODE_ID
+  diagnostics sandbox    SID [--limit N] [--cursor C]
+  diagnostics operations --node NODE_ID [--limit N] [--cursor C]
+  diagnostics operation  --node NODE_ID --key KEY
+  diagnostics backlog    --node NODE_ID [--limit N] [--cursor C]
+  diagnostics metrics    --node NODE_ID
+
+Examples:
+  cellglen diagnostics node worker-1
+  cellglen diagnostics sandbox sbx_01j...
+  cellglen diagnostics metrics --node worker-1
+`
+
+const configPrimaryHelp = `Usage: cellglen config check [OPTIONS]
+
+Validate either your active client CLI profile (default) or an offline CellGlen
+deployment configuration set (controller, nodes, gateway).
+
+Options:
+  --local                       Validate a single-host local sandboxd.json deployment
+  --controller FILE             Controller or local sandboxd.json path
+  --node FILE                   Worker node-agent.json path (repeatable)
+  --gateway FILE                Standalone data-gateway.json path
+  --allow-example-placeholders  Permit example placeholder fields during offline checks
+
+Examples:
+  cellglen config check
+  cellglen config check --local --controller /srv/cellglen/config/sandboxd.json
+  cellglen config check --controller /srv/ctrl/config/controller.json --node /srv/node/config/node-agent.json
+`
+
+const operationAdvancedHelp = `Usage: cellglen operation SUBCOMMAND --receipt FILE
+
+Inspect or perform exact protocol recovery on a private operation receipt.
+
+Subcommands:
+  operation get     --receipt FILE   Inspect recorded local observations (never authority)
+  operation recover --receipt FILE   Replay exact idempotent operation identity for supported verbs
+`
+
+func isHelpToken(s string) bool {
+	return s == "--help" || s == "-h" || s == "--help-advanced"
+}
+
+func isAdvancedHelpToken(s string) bool {
+	return s == "--help-advanced"
+}
+
+// resolveGroupHelp returns the help text for a command/subcommand if the args
+// request help (strictly before any '--' terminator).
+func resolveGroupHelp(a []string) (string, bool) {
+	if len(a) == 0 {
+		return "", false
+	}
+	// Find any help flag before "--".
+	helpIdx := -1
+	advanced := false
+	for i, tok := range a {
+		if tok == "--" {
+			break
+		}
+		if isHelpToken(tok) {
+			helpIdx = i
+			advanced = isAdvancedHelpToken(tok)
+			break
+		}
+	}
+	if a[0] == "help" {
+		if len(a) == 1 {
+			return help, true
+		}
+		return helpTextForCommand(a[1:], false), true
+	}
+	if helpIdx < 0 {
+		return "", false
+	}
+	if helpIdx == 0 {
+		if advanced {
+			return helpAdvanced, true
+		}
+		return help, true
+	}
+	return helpTextForCommand(a[:helpIdx], advanced), true
+}
+
+func helpTextForCommand(cmd []string, advanced bool) string {
+	if len(cmd) == 0 {
+		if advanced {
+			return helpAdvanced
+		}
+		return help
+	}
+	group := cmd[0]
+	sub := ""
+	if len(cmd) >= 2 && !strings.HasPrefix(cmd[1], "-") {
+		sub = cmd[1]
+	}
+	switch group {
+	case "up":
+		return upPrimaryHelp
+	case "serve":
+		return servePrimaryHelp
+	case "init":
+		if advanced {
+			return initHelp
+		}
+		return initPrimaryHelp
+	case "cluster":
+		switch sub {
+		case "init":
+			if advanced {
+				return clusterInitHelp
+			}
+			return clusterInitPrimaryHelp
+		case "node-bundle":
+			if advanced {
+				return clusterNodeBundleHelp
+			}
+			return clusterNodeBundlePrimaryHelp
+		case "controller-bundle":
+			if advanced {
+				return clusterControllerBundleHelp
+			}
+			return clusterControllerBundlePrimaryHelp
+		case "gateway-bundle":
+			if advanced {
+				return clusterGatewayBundleHelp
+			}
+			return clusterGatewayBundlePrimaryHelp
+		case "join":
+			return clusterJoinHelp
+		case "status":
+			return clusterStatusHelp
+		case "publish":
+			if advanced {
+				return clusterPublishAdvancedHelp
+			}
+			return clusterPublishHelp
+		case "node-remove":
+			if advanced {
+				return clusterNodeRemoveAdvancedHelp
+			}
+			return clusterNodeRemoveHelp
+		default:
+			if advanced {
+				return clusterHelp
+			}
+			return clusterPrimaryHelp
+		}
+	case "host":
+		if advanced {
+			return hostHelp
+		}
+		return hostPrimaryHelp
+	case "service":
+		return servicePrimaryHelp
+	case "doctor":
+		if advanced {
+			return doctorHelp
+		}
+		return doctorPrimaryHelp
+	case "artifacts":
+		return artifactsPrimaryHelp
+	case "template":
+		if advanced {
+			return templateHelp
+		}
+		return templatePrimaryHelp
+	case "sandbox":
+		if advanced {
+			return sandboxAdvancedHelp
+		}
+		return sandboxPrimaryHelp
+	case "exec":
+		if advanced {
+			return execAdvancedHelp
+		}
+		return execPrimaryHelp
+	case "file":
+		if advanced {
+			return fileAdvancedHelp
+		}
+		return filePrimaryHelp
+	case "snapshot":
+		if advanced {
+			return snapshotAdvancedHelp
+		}
+		return snapshotPrimaryHelp
+	case "checkpoint":
+		if advanced {
+			return checkpointHelp
+		}
+		return checkpointPrimaryHelp
+	case "node":
+		if advanced {
+			return nodeHelp
+		}
+		return nodePrimaryHelp
+	case "secret":
+		return secretPrimaryHelp
+	case "egress":
+		return egressPrimaryHelp
+	case "diagnostics":
+		return diagnosticsPrimaryHelp
+	case "config":
+		return configPrimaryHelp
+	case "operation":
+		return operationAdvancedHelp
+	default:
+		if advanced {
+			return helpAdvanced
+		}
+		return help
+	}
+}
+
+func writeHelp(out io.Writer, text string) int {
+	if _, e := io.WriteString(out, text); e != nil {
+		return 1
+	}
+	return 0
+}

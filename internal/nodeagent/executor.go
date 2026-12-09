@@ -1,0 +1,1220 @@
+package nodeagent
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/worker"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+func (a *Agent) loadAuthority(ctx context.Context) error {
+	a.policy = NodePolicy{MaxInstances: a.cfg.MaxInstances, MaxSnapshots: a.cfg.MaxSnapshots}
+	var b []byte
+	err := a.journal.db.QueryRow("SELECT value FROM authority WHERE key='policy'").Scan(&b)
+	if err == nil {
+		if json.Unmarshal(b, &a.policy) != nil {
+			return errors.New("invalid node policy")
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return errors.New("node policy unavailable")
+	}
+	if err = a.validatePrivateVersionFormats(ctx); err != nil {
+		return err
+	}
+	if err = a.migrateBindings(ctx); err != nil {
+		return err
+	}
+	if err = a.loadAdmission(); err != nil {
+		return err
+	}
+	if err = a.loadEgressCustody(ctx); err != nil {
+		return err
+	}
+	return a.validateStartupOwnership(ctx)
+}
+func (a *Agent) validateStartupOwnership(parent context.Context) error {
+	if err := parent.Err(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(parent, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
+	defer cancel()
+	if err := a.validateCheckpointImportOwnership(ctx); err != nil {
+		return err
+	}
+	if err := a.validateRemoteImportOwnership(ctx); err != nil {
+		return err
+	}
+	if err := a.validateSuspensionBackingOwnership(ctx); err != nil {
+		return err
+	}
+	ids, err := a.engine.RunningIDs(ctx)
+	if err != nil {
+		return errors.New("native startup ownership unavailable")
+	}
+	for id := range ids {
+		_, phase, e := a.journal.instance(id)
+		if e != nil || phase == "removed" || phase == "cancelled" {
+			return errors.New("untracked native execution requires controlled import")
+		}
+	}
+	if proof, ok := a.engine.(interface {
+		SnapshotRefs(context.Context) ([]string, error)
+	}); ok {
+		refs, err := proof.SnapshotRefs(ctx)
+		if err != nil {
+			return errors.New("native snapshot ownership unavailable")
+		}
+		for _, ref := range refs {
+			var count int
+			if (a.journal.db.QueryRow("SELECT COUNT(*) FROM bindings WHERE kind='snapshot' AND phase NOT IN ('removed','cancelled') AND ('platform-'||id||':capture')=?", ref).Scan(&count) != nil || count != 1) && !a.ownsCheckpointNativeRef(ref) && !a.ownsRemoteCheckpointNativeRef(ref) && !a.ownsSuspensionBackingNativeRef(ref) {
+				return errors.New("untracked native artifact requires controlled import")
+			}
+		}
+	}
+	return nil
+}
+func (a *Agent) acceptsID(id string, snapshot bool) bool {
+	tag, ok := core.ExecutionIDTag(id)
+	return ok && tag == a.routeTag && ((id[0] == 'p') == snapshot)
+}
+func (a *Agent) newID(snapshot bool) (string, error) {
+	return core.NewExecutionID(a.routeTag, snapshot)
+}
+func (a *Agent) execute(ctx context.Context, q command) response {
+	defer scrubCommandSecrets(&q)
+	if ctx.Err() != nil {
+		return refused("request_cancelled")
+	}
+	if !validCommand(q) {
+		return refused("invalid_request")
+	}
+	if out, fenced := a.integrityExecutionFence(q); fenced {
+		return out
+	}
+	if q.Operation == "info" {
+		return a.routineInfo(ctx)
+	}
+	if q.Operation == "lifetimeSet" {
+		out := a.executeLifetime(ctx, q)
+		if out.Instance != nil {
+			a.mu.Lock()
+			published := *out.Instance
+			published.EnvdObservation = core.EnvdObservation{}
+			current, phase, err := a.journal.instance(q.ID)
+			historical := out.Instance.core()
+			historical.EnvdObservation = current.EnvdObservation
+			if egress.ValidateCaptured(current.Egress) == nil {
+				historical.Egress = current.Egress
+			}
+			if err == nil && phase == "ready" && sameInstanceIdentity(historical, current) && historical.CreatedAt.Equal(current.CreatedAt) {
+				published.EnvdObservation = a.descriptorInstance(current).EnvdObservation
+			}
+			out.Instance = &published
+			a.mu.Unlock()
+		}
+		return out
+	}
+
+	if q.Operation == "pause" || hibernateSuspensionOperation(q.Operation) || q.Operation == "resume" {
+		return a.suspensionCommand(ctx, q)
+	}
+	if q.Operation == "updateNetwork" {
+		return a.executeUpdateNetwork(ctx, q)
+	}
+	// Extract RAM-only dynamic credentials BEFORE marshaling q into SQLite
+	// intents/operations so secret bytes can never touch worker disk.
+	var createDynamicCreds []egressbroker.DynamicRoute
+	if q.Create != nil && len(q.Create.DynamicCredentials) > 0 {
+		createDynamicCreds = q.Create.DynamicCredentials
+		defer egressbroker.ClearDynamicRoutes(createDynamicCreds)
+		scrubbed := *q.Create
+		scrubbed.DynamicCredentials = nil
+		q.Create = &scrubbed
+	}
+	encodedCommand, err := json.Marshal(q)
+	if err != nil || len(encodedCommand) > 1<<20 {
+		return refused("invalid_request")
+	}
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return refused("closed")
+	}
+	switch q.Operation {
+	case "createResult":
+		out := a.createResultLocked(*q.CreateResult)
+		a.mu.Unlock()
+		return out
+	case "checkpointPublish", "checkpointInfo", "checkpointRestore":
+		a.mu.Unlock()
+		return a.checkpointCommand(ctx, q)
+	case "proof":
+		a.mu.Unlock()
+		return a.describe(ctx, true)
+	case "reconcile":
+		a.mu.Unlock()
+		report, err := a.reconcile(ctx, q.Key)
+		if err != nil {
+			return response{Code: "reconciliation_unavailable", Pending: true, Reconcile: &report}
+		}
+		return response{Reconcile: &report}
+	case "instance", "snapshot", "instances", "snapshots":
+		out := a.readLocked(q)
+		a.mu.Unlock()
+		return out
+	case "policy":
+		out := a.policyLocked(q.Policy)
+		a.mu.Unlock()
+		return out
+	}
+	if len(q.Key) < 1 || len(q.Key) > 256 || strings.ContainsAny(q.Key, "\r\n\x00") {
+		a.mu.Unlock()
+		return refused("invalid_request")
+	}
+	dg := digestPayload(encodedCommand)
+	var oldDigest, oldPhase string
+	var oldResult []byte
+	e := a.journal.db.QueryRow("SELECT digest,phase,result FROM operations WHERE key=?", q.Key).Scan(&oldDigest, &oldPhase, &oldResult)
+	if e == nil {
+		var original []byte
+		if a.journal.db.QueryRow("SELECT payload FROM intents WHERE key=?", q.Key).Scan(&original) == nil {
+			accepted, valid := acceptedCommand(original, oldDigest, q)
+			if !valid {
+				a.mu.Unlock()
+				return refused("operation_conflict")
+			}
+			q, encodedCommand, dg = accepted, original, oldDigest
+		} else if dg != oldDigest {
+			a.mu.Unlock()
+			return refused("operation_conflict")
+		}
+		if oldPhase == "done" {
+			var out response
+			if json.Unmarshal(oldResult, &out) != nil {
+				a.mu.Unlock()
+				return pending()
+			}
+			if out.Instance != nil {
+				d := a.descriptorInstance(out.Instance.core())
+				out.Instance = &d
+			}
+			if out.Code == "" && !out.Pending {
+				if q.Operation == "remove" {
+					a.releaseAdmission(q.ID, "instance")
+
+				}
+				if q.Operation == "removeSnapshot" {
+					a.releaseAdmission(q.ID, "snapshot")
+				}
+			}
+			if out.CleanupConfirmed && q.Create != nil {
+				a.releaseAdmission(q.Create.ID, "instance")
+			}
+			if q.Operation == "capture" && out.Code != "" && out.CleanupConfirmed && !out.NativeStarted && out.Snapshot != nil {
+				a.releaseAdmission(out.Snapshot.ID, "snapshot")
+			}
+			a.mu.Unlock()
+			return out
+		}
+		if q.Operation != "remove" && q.Operation != "removeSnapshot" {
+			var out response
+			if json.Unmarshal(oldResult, &out) != nil {
+				out = pending()
+			}
+			out.Code = "operation_pending"
+			out.Pending = true
+			out.NativeStarted = true
+			a.mu.Unlock()
+			return out
+		}
+	} else if !errors.Is(e, sql.ErrNoRows) {
+		a.mu.Unlock()
+		return pending()
+	}
+	var i core.Instance
+	var s core.Snapshot
+	var source core.Instance
+	var restoreGuests []int
+	var imported *checkpointImport
+	var importedPhase string
+	var phase string
+	var storage core.Storage
+	var validatedDynamicCreds []egressbroker.DynamicRoute
+	defer func() { egressbroker.ClearDynamicRoutes(validatedDynamicCreds) }()
+	related := ""
+	switch q.Operation {
+	case "create", "restore":
+		if q.Create == nil || !a.acceptsID(q.Create.ID, false) || q.Create.TimeoutSeconds < 1 || q.Create.TimeoutSeconds > 86400 || ((q.Operation == "create" || q.Create.TemplateID != "") && !a.templateReady(q.Create.TemplateID)) {
+			a.mu.Unlock()
+			return refused("invalid_request")
+		}
+		req := *q.Create
+		if req.StorageMode != "" && core.ValidateStorageMode(req.StorageMode, req.StorageBindingID) != nil {
+			a.mu.Unlock()
+			return refused("invalid_request")
+		}
+		if q.Operation == "create" {
+			req.EnvVars = a.effectiveEnvironment(req.TemplateID, req.EnvVars)
+		}
+		if a.active[req.ID] {
+			a.mu.Unlock()
+			return pendingCheckpointTarget(a, req.ID)
+		}
+		allowed, targetErr := a.checkpointTargetAllows(q)
+		if targetErr != nil {
+			a.mu.Unlock()
+			return pendingCheckpointTarget(a, req.ID)
+		}
+		if !allowed {
+			a.mu.Unlock()
+			return refused("operation_conflict")
+		}
+		if a.ambiguousAdmissions[req.ID] {
+			out := pending()
+			out.Instance = &instanceDTO{ID: req.ID, Owner: a.owner(1), Ports: a.reservedPorts[req.ID]}
+			a.mu.Unlock()
+			return out
+		}
+		if a.policy.Draining {
+			a.mu.Unlock()
+			return refused("node_draining")
+		}
+		if a.egressAdmissionFence != "" {
+			reason := a.egressAdmissionFence
+			a.mu.Unlock()
+			return refused(reason)
+		}
+		if _, p, err := a.journal.instance(req.ID); err == nil {
+			a.mu.Unlock()
+			if p == "cancelled" || p == "removed" {
+				return refused("instance_cancelled")
+			}
+			return pending()
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			a.mu.Unlock()
+			return pending()
+		}
+		if a.instanceCount >= a.policy.MaxInstances || len(a.freePorts) == 0 {
+			a.mu.Unlock()
+			return refused("node_capacity")
+		}
+		if q.Operation == "restore" {
+			if a.suspensionReferences(q.ID) {
+				a.mu.Unlock()
+				return refused("snapshot_in_use")
+			}
+			var err error
+			s, phase, err = a.journal.snapshot(q.ID)
+			if err != nil || phase != "ready" || s.EngineRef == "" {
+				a.mu.Unlock()
+				return pending()
+			}
+			if s.Owner.NodeID != a.cfg.ID || s.Owner.Incarnation != a.Incarnation() || s.Owner.Generation == 0 {
+				a.mu.Unlock()
+				return refused("snapshot_owner_mismatch")
+			}
+			var raw []byte
+			if a.journal.db.QueryRow("SELECT payload FROM forks WHERE id=?", s.ID).Scan(&raw) != nil {
+				a.mu.Unlock()
+				return pending()
+			}
+			var dto forkDTO
+			if json.Unmarshal(raw, &dto) != nil || !a.validCapturedFork(s, dto) {
+				a.mu.Unlock()
+				return pending()
+			}
+			source = dto.core()
+			restoreGuests = dto.GuestPorts
+			if req.TemplateID != "" && source.TemplateID != req.TemplateID {
+				a.mu.Unlock()
+				return refused("snapshot_binding_mismatch")
+			}
+			req.TemplateID = source.TemplateID
+			if !a.validRestoreSource(s, source) {
+				a.mu.Unlock()
+				return refused("snapshot_binding_mismatch")
+			}
+			if record, importPhase, importErr := a.checkpointImport(s.ID); importErr == nil {
+				if importPhase != "verified" {
+					a.mu.Unlock()
+					return pending()
+				}
+				imported = &record
+			} else if !errors.Is(importErr, sql.ErrNoRows) {
+				a.mu.Unlock()
+				return pending()
+			}
+			if (req.StorageMode != "" && req.StorageMode != source.StorageMode) || (req.StorageBindingID != "" && req.StorageBindingID != source.StorageBindingID) {
+				a.mu.Unlock()
+				return refused("snapshot_binding_mismatch")
+			}
+			req.StorageBindingID = source.StorageBindingID
+			req.StorageMode = source.StorageMode
+			req.EnvVars = source.EnvVars
+			req.Metadata = source.Metadata
+			related = s.ID
+			if a.active[s.ID] {
+				a.mu.Unlock()
+				return pending()
+			}
+		}
+		var ok bool
+		storage, ok = a.selectedStorage(req.StorageMode, req.StorageBindingID)
+		if !ok {
+			a.mu.Unlock()
+			return refused("storage_binding_missing")
+		}
+		count := len(a.cfg.HTTPPorts) + 1
+		if q.Operation == "restore" {
+			count = len(restoreGuests)
+		}
+		var restoreGrantRoutes []string
+		if q.Operation == "restore" {
+			var routeErr error
+			restoreGrantRoutes, routeErr = validateRestoreEgressRequest(req.Egress)
+			if routeErr != nil {
+				a.mu.Unlock()
+				return refused("invalid_request")
+			}
+			if !a.hasBrokerRoutes(restoreGrantRoutes) {
+				a.mu.Unlock()
+				return refused("egress_not_permitted")
+			}
+		}
+		if len(a.freePorts) < count {
+			a.mu.Unlock()
+			return refused("node_capacity")
+		}
+		// Run slow audit-persistence probe and root helper egress planning
+		// outside a.mu so concurrent creates do not serialize behind net-plan.
+		a.mu.Unlock()
+
+		if a.checkEgressAuditPersistence(ctx) != nil {
+			return refused("egress_audit_persistence_unavailable")
+		}
+		captured, policyErr := a.resolveEgress(ctx, req.ID, req.Egress, req.StorageMode, storage)
+		if policyErr != nil {
+			return refused("egress_not_permitted")
+		}
+		ceilingDigest := captured.CeilingDigest
+		if q.Operation == "restore" {
+			// Fork/restore NEVER implicitly inherits parent credential route grants.
+			baseEgress, stripErr := egress.StripCredentialRoutes(source.Egress)
+			if stripErr != nil {
+				return refused("egress_restore_incompatible")
+			}
+			if a.checkEgressRestore(ctx, req.ID, baseEgress, req.StorageMode, storage) != nil {
+				return refused("egress_restore_incompatible")
+			}
+			if len(restoreGrantRoutes) > 0 {
+				var grantErr error
+				captured, grantErr = egress.WithCredentialRoutes(baseEgress, restoreGrantRoutes)
+				if grantErr != nil {
+					return refused("invalid_request")
+				}
+				if a.checkEgressRestore(ctx, req.ID, captured, req.StorageMode, storage) != nil {
+					return refused("egress_not_permitted")
+				}
+			} else {
+				captured = baseEgress
+			}
+		}
+		if len(createDynamicCreds) > 0 {
+			var dynErr error
+			validatedDynamicCreds, dynErr = egressbroker.ValidateDynamicRoutes(createDynamicCreds)
+			if dynErr != nil {
+				return refused("invalid_request")
+			}
+			captured, dynErr = egress.WithBrokerHosts(captured, egressbroker.DynamicRouteHosts(validatedDynamicCreds))
+			if dynErr != nil {
+				return refused("egress_not_permitted")
+			}
+			if a.checkEgressRestore(ctx, req.ID, captured, req.StorageMode, storage) != nil {
+				return refused("egress_not_permitted")
+			}
+		}
+
+		a.mu.Lock()
+		if a.closed {
+			a.mu.Unlock()
+			return refused("closed")
+		}
+		var racedPhase string
+		if raceErr := a.journal.db.QueryRow("SELECT phase FROM operations WHERE key=?", q.Key).Scan(&racedPhase); raceErr == nil {
+			a.mu.Unlock()
+			return a.execute(ctx, q)
+		} else if !errors.Is(raceErr, sql.ErrNoRows) {
+			a.mu.Unlock()
+			return pending()
+		}
+		if a.active[req.ID] {
+			a.mu.Unlock()
+			return pendingCheckpointTarget(a, req.ID)
+		}
+		allowed, targetErr = a.checkpointTargetAllows(q)
+		if targetErr != nil {
+			a.mu.Unlock()
+			return pendingCheckpointTarget(a, req.ID)
+		}
+		if !allowed {
+			a.mu.Unlock()
+			return refused("operation_conflict")
+		}
+		if a.ambiguousAdmissions[req.ID] {
+			out := pending()
+			out.Instance = &instanceDTO{ID: req.ID, Owner: a.owner(1), Ports: a.reservedPorts[req.ID]}
+			a.mu.Unlock()
+			return out
+		}
+		if a.policy.Draining {
+			a.mu.Unlock()
+			return refused("node_draining")
+		}
+		if _, p, err := a.journal.instance(req.ID); err == nil {
+			a.mu.Unlock()
+			if p == "cancelled" || p == "removed" {
+				return refused("instance_cancelled")
+			}
+			return pending()
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			a.mu.Unlock()
+			return pending()
+		}
+		if a.instanceCount >= a.policy.MaxInstances || len(a.freePorts) < count {
+			a.mu.Unlock()
+			return refused("node_capacity")
+		}
+		if q.Operation == "restore" {
+			if a.suspensionReferences(q.ID) {
+				a.mu.Unlock()
+				return refused("snapshot_in_use")
+			}
+			if _, curPhase, err := a.journal.snapshot(q.ID); err != nil || curPhase != "ready" {
+				a.mu.Unlock()
+				return pending()
+			}
+			if a.active[s.ID] {
+				a.mu.Unlock()
+				return pending()
+			}
+		}
+		if !a.hasBrokerRoutes(captured.CredentialRoutes) {
+			a.mu.Unlock()
+			return refused("egress_not_permitted")
+		}
+		if a.acceptEgressCeilingLocked(ceilingDigest) != nil {
+			a.mu.Unlock()
+			return refused("egress_ceiling_unavailable")
+		}
+		if a.egressAdmissionFence != "" {
+			reason := a.egressAdmissionFence
+			a.mu.Unlock()
+			return refused(reason)
+		}
+		ports := make([]core.PortMapping, count)
+		envdIndex := sort.SearchInts(a.cfg.HTTPPorts, core.EnvdPort)
+		for index := range ports {
+			guest := core.EnvdPort
+			if q.Operation == "restore" {
+				guest = restoreGuests[index]
+			} else if index < envdIndex {
+				guest = a.cfg.HTTPPorts[index]
+			} else if index > envdIndex {
+				guest = a.cfg.HTTPPorts[index-1]
+			}
+			ports[index] = core.PortMapping{GuestPort: guest, HostPort: a.freePorts[len(a.freePorts)-1-index]}
+		}
+		tpl, ready := a.templateInfo(req.TemplateID)
+		if !ready || !tpl.Ready {
+			a.mu.Unlock()
+			return refused("template_unavailable")
+		}
+		if q.Operation == "restore" && (source.CPUCount != tpl.Profile.CPUCount || source.MemoryMB != tpl.Profile.MemoryMB || source.DiskSizeMB != tpl.Profile.DiskSizeMB) {
+			a.mu.Unlock()
+			return refused("snapshot_binding_mismatch")
+		}
+		i = core.Instance{ID: req.ID, StorageBindingID: req.StorageBindingID, StorageMode: req.StorageMode, TemplateID: req.TemplateID, Ports: ports, AccessToken: randomID(), CPUCount: tpl.Profile.CPUCount, MemoryMB: tpl.Profile.MemoryMB, DiskSizeMB: tpl.Profile.DiskSizeMB, Metadata: req.Metadata, EnvVars: req.EnvVars, Owner: a.owner(1), State: "starting"}
+		i.CreatedAt = time.Now().UTC()
+		i.Egress = captured
+		i.ExpiresAt = i.CreatedAt.Add(time.Duration(req.TimeoutSeconds) * time.Second)
+	case "capture", "refresh", "remove":
+		var err error
+		i, phase, err = a.journal.instance(q.ID)
+		if errors.Is(err, sql.ErrNoRows) && q.Operation == "remove" && a.acceptsID(q.ID, false) {
+			out := a.cancelNoEffect(q.ID, "instance", q.Key, dg, true)
+			a.mu.Unlock()
+			return out
+		}
+		if err != nil {
+			a.mu.Unlock()
+			if errors.Is(err, sql.ErrNoRows) {
+				return refused("not_found")
+			}
+			return pending()
+		}
+		if i.Owner.NodeID != a.cfg.ID || i.Owner.Incarnation != a.Incarnation() || i.Owner.Generation == 0 {
+			a.mu.Unlock()
+			return refused("owner_mismatch")
+		}
+		if q.Operation == "remove" && (phase == "removed" || phase == "cancelled") {
+			a.releaseAdmission(i.ID, "instance")
+
+			a.mu.Unlock()
+			return response{}
+		}
+		if q.Operation == "remove" && q.expiry && !a.instanceExpired(i) {
+			a.mu.Unlock()
+			return response{}
+		}
+		if q.Operation == "remove" && a.ambiguousAdmissions[i.ID] {
+			out := a.cancelNoEffect(i.ID, "instance", q.Key, dg, false)
+			a.mu.Unlock()
+			return out
+		}
+
+		if a.active[i.ID] {
+			if q.Operation == "remove" && !q.expiry {
+				a.queueCancellation(i.ID, "instance")
+			}
+			a.mu.Unlock()
+			return pending()
+		}
+		if q.Operation != "remove" && (phase != "ready" || a.instanceExpired(i)) {
+			a.mu.Unlock()
+			return pending()
+		}
+		if q.Operation == "refresh" && i.StorageMode == "none" {
+			a.mu.Unlock()
+			return refused("storage_not_applicable")
+		}
+		storage = a.storageBindings[i.StorageBindingID]
+		if q.Operation == "capture" {
+			// A supplied owner-addressed operation ID doubles as the stable artifact ID.
+			id := q.Key
+			id = strings.TrimPrefix(id, "capture:")
+			if !a.acceptsID(id, true) {
+				var err error
+				id, err = core.ExecutionIDForOperation(a.routeTag, true, q.Key)
+				if err != nil {
+					a.mu.Unlock()
+					return refused("invalid_request")
+				}
+			}
+			if a.ambiguousAdmissions[id] {
+				out := pending()
+				out.Snapshot = &snapshotDTO{ID: id, SourceID: i.ID, Owner: a.owner(1)}
+				a.mu.Unlock()
+				return out
+			}
+			if _, p, err := a.journal.snapshot(id); err == nil {
+				a.mu.Unlock()
+				if p == "cancelled" || p == "removed" {
+					return refused("snapshot_cancelled")
+				}
+				return pending()
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				a.mu.Unlock()
+				return pending()
+			}
+			if a.snapshotCount >= a.policy.MaxSnapshots {
+				a.mu.Unlock()
+				return refused("snapshot_capacity")
+			}
+			strippedEgress, stripErr := egress.StripCredentialRoutes(i.Egress)
+			if stripErr != nil {
+				a.mu.Unlock()
+				return refused("egress_not_permitted")
+			}
+			s = core.Snapshot{ID: id, StorageBindingID: i.StorageBindingID, StorageMode: i.StorageMode, SourceID: i.ID, AccessToken: i.AccessToken, Endpoint: storage.Endpoint, Bucket: storage.Bucket, Owner: a.owner(1), State: "starting"}
+			s.Egress = strippedEgress
+			source = i
+			source.Egress = strippedEgress
+			related = s.ID
+		}
+	case "removeSnapshot":
+		if a.suspensionReferences(q.ID) {
+			a.mu.Unlock()
+			return refused("snapshot_in_use")
+		}
+		var err error
+		s, phase, err = a.journal.snapshot(q.ID)
+		if errors.Is(err, sql.ErrNoRows) && a.acceptsID(q.ID, true) {
+			out := a.cancelNoEffect(q.ID, "snapshot", q.Key, dg, true)
+			a.mu.Unlock()
+			return out
+		}
+		if err != nil {
+			a.mu.Unlock()
+			if errors.Is(err, sql.ErrNoRows) {
+				return refused("not_found")
+			}
+			return pending()
+		}
+		if s.Owner.NodeID != a.cfg.ID || s.Owner.Incarnation != a.Incarnation() || s.Owner.Generation == 0 {
+			a.mu.Unlock()
+			return refused("snapshot_owner_mismatch")
+		}
+		if phase == "removed" || phase == "cancelled" {
+			a.releaseAdmission(s.ID, "snapshot")
+			a.mu.Unlock()
+			return response{}
+		}
+		if a.ambiguousAdmissions[s.ID] {
+			out := a.cancelNoEffect(s.ID, "snapshot", q.Key, dg, false)
+			a.mu.Unlock()
+			return out
+		}
+		if a.active[s.ID] || a.restoreRefs[s.ID] > 0 {
+			a.queueCancellation(s.ID, "snapshot")
+			a.mu.Unlock()
+			return pending()
+		}
+		if s.EngineRef == "" {
+			a.mu.Unlock()
+			return pending()
+		}
+		if record, importPhase, importErr := a.checkpointImport(s.ID); importErr == nil {
+			if !a.ownsCheckpointImport(record, s.ID) || (importPhase != "accepted" && importPhase != "effect" && importPhase != "verified" && importPhase != "cancelled") {
+				a.mu.Unlock()
+				return pending()
+			}
+			imported = &record
+			importedPhase = importPhase
+		} else if !errors.Is(importErr, sql.ErrNoRows) {
+			a.mu.Unlock()
+			return pending()
+		}
+		if imported == nil && phase != "ready" && phase != "removing" && phase != "cancelling" {
+			a.mu.Unlock()
+			return pending()
+		}
+	default:
+		a.mu.Unlock()
+		return refused("invalid_operation")
+	}
+	if q.Operation == "create" || q.Operation == "restore" {
+		q.AcceptedEgress = &i.Egress
+		encodedCommand, err = json.Marshal(q)
+		if err != nil || len(encodedCommand) > 1<<20 {
+			a.mu.Unlock()
+			return refused("invalid_request")
+		}
+		dg = digestPayload(encodedCommand)
+	}
+	sid := i.ID
+	if q.Operation == "removeSnapshot" {
+		sid = s.ID
+	}
+	tx, err := a.journal.db.Begin()
+	if err != nil {
+		a.mu.Unlock()
+		return pending()
+	}
+	fail := func() response { tx.Rollback(); a.mu.Unlock(); return pending() }
+	accepted := pending()
+	switch q.Operation {
+	case "create", "restore":
+		if putBinding(tx, i.ID, "instance", instanceWire(i), i.Ports, "starting") != nil {
+			return fail()
+		}
+		d := instanceWire(i)
+		accepted.Instance = &d
+	case "capture":
+		if putBinding(tx, s.ID, "snapshot", snapshotWire(s), nil, "starting") != nil {
+			return fail()
+		}
+		raw, _ := json.Marshal(forkWire(source, source.GuestPorts()))
+		if _, err = tx.Exec("INSERT INTO forks VALUES(?,?)", s.ID, raw); err != nil {
+			return fail()
+		}
+		// Persist the source fence before native freeze. If outcome evidence or
+		// completion commit is lost, data cannot mistake an unproved thaw for ready.
+		_, err = tx.Exec("UPDATE bindings SET phase='capture-unknown' WHERE id=?", i.ID)
+		d := snapshotWire(s)
+		accepted.Snapshot = &d
+	case "refresh":
+		_, err = tx.Exec("UPDATE bindings SET phase='refresh-unknown' WHERE id=?", i.ID)
+	case "remove", "removeSnapshot":
+		_, err = tx.Exec("UPDATE bindings SET phase='removing' WHERE id=?", sid)
+		if err == nil && q.Operation == "removeSnapshot" && imported != nil && importedPhase != "verified" {
+			err = a.fencePendingCheckpointTarget(tx, s.ID)
+		}
+	}
+	if err != nil {
+		return fail()
+	}
+	raw, _ := json.Marshal(accepted)
+	if _, err = tx.Exec("INSERT INTO operations(key,sid,digest,phase,result) VALUES(?,?,?,'pending',?) ON CONFLICT(key) DO NOTHING", q.Key, sid, dg, raw); err != nil {
+		return fail()
+	}
+	if _, err = tx.Exec("INSERT INTO intents VALUES(?,?) ON CONFLICT(key) DO NOTHING", q.Key, encodedCommand); err != nil {
+		return fail()
+	}
+	if q.Operation == "create" || q.Operation == "restore" {
+		a.instanceCount++
+		a.reservedPorts[i.ID] = i.Ports
+		a.freePorts = a.freePorts[:len(a.freePorts)-len(i.Ports)]
+		a.publishPlacementGateLocked()
+	}
+	if q.Operation == "capture" {
+		a.snapshotCount++
+		a.reservedSnapshots[s.ID] = true
+	}
+	if q.Operation == "capture" || q.Operation == "refresh" || q.Operation == "remove" {
+		a.invalidateDataStreamsLocked(i.ID)
+	}
+	commitErr := error(nil)
+	if a.journal.commitAdmission == nil {
+		commitErr = tx.Commit()
+	} else {
+		commitErr = a.journal.commitAdmission(tx)
+	}
+	if commitErr != nil {
+		if q.Operation == "create" || q.Operation == "restore" {
+			a.ambiguousAdmissions[i.ID] = true
+		}
+		if q.Operation == "capture" {
+			a.ambiguousAdmissions[s.ID] = true
+		}
+		a.mu.Unlock()
+		return accepted
+	}
+	a.active[sid] = true
+	if related != "" {
+		if q.Operation == "restore" {
+			a.restoreRefs[related]++
+		} else {
+			a.active[related] = true
+		}
+	}
+	a.mu.Unlock()
+	run, cancel := context.WithTimeout(ctx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
+	defer cancel()
+	out := response{}
+	ref := ""
+	var captureEvidence *worker.CheckpointCapture
+	captureRuntimeRequired := false
+	var lifecycle core.LifecycleResult
+	switch q.Operation {
+	case "create":
+		if len(validatedDynamicCreds) > 0 {
+			if _, sessErr := a.setSandboxBrokerSession(i.ID, i.Egress.CredentialRoutes, validatedDynamicCreds); sessErr != nil {
+				err = sessErr
+				break
+			}
+		}
+		lifecycle, err = a.engine.Provision(run, i, storage)
+	case "restore":
+		if len(validatedDynamicCreds) > 0 {
+			if _, sessErr := a.setSandboxBrokerSession(i.ID, i.Egress.CredentialRoutes, validatedDynamicCreds); sessErr != nil {
+				err = sessErr
+				break
+			}
+		}
+		if imported != nil {
+			if backend, ok := a.engine.(checkpointBackend); ok {
+				lifecycle, err = backend.RestoreCheckpoint(run, i, storage, s, imported.Spec.Runtime)
+			} else {
+				err = errors.New("checkpoint restore unsupported")
+			}
+		} else {
+			lifecycle, err = a.engine.Restore(run, i, storage, s)
+		}
+	case "capture":
+		if backend, ok := a.engine.(interface {
+			CaptureCheckpoint(context.Context, core.Instance, string) (worker.CheckpointCapture, error)
+		}); ok {
+			captureRuntimeRequired = true
+			evidence, captureErr := backend.CaptureCheckpoint(run, i, s.ID)
+			ref, err = evidence.Reference, captureErr
+			if evidence.Runtime.EnvdSHA256 != "" {
+				captureEvidence = &evidence
+			}
+		} else {
+			ref, err = a.engine.Capture(run, i, s.ID)
+		}
+		if ref != "" && ref != "platform-"+s.ID+":capture" {
+			ref = ""
+			err = errors.New("invalid capture reference")
+		}
+	case "refresh":
+		err = a.engine.SyncCredentials(run, i, storage)
+	case "remove":
+		err = a.engine.Remove(run, i)
+		if err == nil {
+			err = a.removeSuspensionArtifacts(run, i.ID)
+		}
+		// The witness is execution evidence for suspension operations on this
+		// instance; only a completed deletion makes it unreachable.
+		if f, ok := a.engine.(suspensionWitnessBackend); ok && err == nil {
+			err = f.ForgetSuspension(run, i)
+		}
+	case "removeSnapshot":
+		if imported != nil {
+			if backend, ok := a.engine.(checkpointBackend); ok {
+				err = a.proveCheckpointImportCleanup(run, backend, *imported, importedPhase)
+				if err == nil {
+					err = backend.RemoveCheckpointGraph(run, s.ID, imported.Graph)
+				}
+			} else {
+				err = errors.New("checkpoint graph cleanup unsupported")
+			}
+		} else {
+			err = a.engine.RemoveSnapshot(run, s)
+		}
+		if err == nil {
+			err = a.resources.ConfirmCacheAbsent("snapshot:"+s.ID, a.entityHome(s.ID))
+		}
+	}
+	if q.Operation == "capture" && err == nil && (ref == "" || (captureRuntimeRequired && captureEvidence == nil)) {
+		err = errors.New("capture completion/runtime evidence unavailable")
+	}
+	if err != nil {
+		out = response{Code: "execution_failed", Pending: true, NativeStarted: true}
+		var cleanup interface{ CleanupComplete() bool }
+		if errors.As(err, &cleanup) {
+			out.CleanupConfirmed = cleanup.CleanupComplete()
+			out.Pending = !out.CleanupConfirmed
+		}
+		var started interface{ NativeStarted() bool }
+		if errors.As(err, &started) {
+			out.NativeStarted = started.NativeStarted()
+		}
+		var startup interface{ StartupStage() string }
+		if errors.As(err, &startup) {
+			out.StartupStage = safeStartupStage(startup.StartupStage())
+		}
+		if errors.Is(err, worker.ErrStorageBusy) {
+			out.Code = "storage_busy"
+			if q.Operation == "refresh" {
+				out.Pending = !onlyStorageBusy(err)
+				out.CleanupConfirmed = false
+			}
+		}
+	}
+	if (q.Operation == "remove" || q.Operation == "removeSnapshot") && err != nil {
+		out.Pending = true
+		out.CleanupConfirmed = false
+	}
+	// Fix canonical completion times before either durability mechanism. A
+	// restart must never use admission time or grant a second TTL.
+	if err == nil && (q.Operation == "create" || q.Operation == "restore") {
+		if core.ValidEnvdVersion(lifecycle.EnvdVersion) {
+			i.EnvdObservation = core.EnvdObservation{Version: lifecycle.EnvdVersion, Origin: core.EnvdObservationOrigin{Owner: i.Owner, SandboxID: i.ID, OperationKey: q.Key}}
+			i.AcceptEnvdObservation(i.EnvdObservation.Origin)
+		}
+		i.CreatedAt = time.Now().UTC()
+		i.ExpiresAt = i.CreatedAt.Add(time.Duration(q.Create.TimeoutSeconds) * time.Second)
+		i.State = "running"
+	}
+	if q.Operation == "capture" && ref == "platform-"+s.ID+":capture" {
+		s.EngineRef, s.CreatedAt, s.State = ref, time.Now().UTC(), "ready"
+	}
+	if q.Operation == "create" || q.Operation == "restore" || q.Operation == "refresh" {
+		d := instanceWire(i)
+		out.Instance = &d
+	}
+	if q.Operation == "capture" {
+		d := snapshotWire(s)
+		out.Snapshot = &d
+	}
+	out.CaptureEvidence = captureEvidence
+	out.CaptureRuntimeRequired = captureRuntimeRequired
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	defer delete(a.active, sid)
+	if related != "" {
+		if q.Operation == "restore" {
+			defer func() {
+				if a.restoreRefs[related] <= 1 {
+					delete(a.restoreRefs, related)
+				} else {
+					a.restoreRefs[related]--
+				}
+			}()
+		} else {
+			defer delete(a.active, related)
+		}
+	}
+	if (q.Operation == "create" || q.Operation == "restore") && out.CleanupConfirmed {
+		a.ambiguousAdmissions[i.ID] = true
+	}
+	if q.Operation == "capture" && ref == "" && err != nil && out.CleanupConfirmed && !out.NativeStarted {
+		a.ambiguousAdmissions[s.ID] = true
+	}
+	var captured *capturedCheckpoint
+	if err == nil || (q.Operation == "capture" && ref != "") {
+		w, witnessErr := a.saveCompletion(q, sid, i, s, out, err == nil)
+		if witnessErr != nil || a.adoptCompletionLifetime(context.Background(), q, w) != nil {
+			return accepted
+		}
+		captured = w.Captured
+	}
+	tx, dbErr := a.journal.db.Begin()
+	if dbErr != nil {
+		return accepted
+	}
+	defer tx.Rollback()
+	var currentPhase string
+	if dbErr = tx.QueryRow("SELECT phase FROM bindings WHERE id=?", sid).Scan(&currentPhase); dbErr != nil {
+		return accepted
+	}
+	cancelled := currentPhase == "cancelling"
+	switch q.Operation {
+	case "create", "restore":
+		if err == nil {
+			phase = "ready"
+			if cancelled {
+				phase = "cancelling"
+				out = pending()
+			}
+			raw, _ := json.Marshal(instanceWire(i))
+			_, dbErr = tx.Exec("UPDATE bindings SET payload=?,phase=? WHERE id=?", raw, phase, i.ID)
+			if dbErr == nil {
+				_, dbErr = tx.Exec("INSERT INTO deadlines VALUES(?,?) ON CONFLICT(id) DO UPDATE SET expires=excluded.expires", i.ID, i.ExpiresAt.UnixNano())
+			}
+			d := instanceWire(i)
+			out.Instance = &d
+		} else if out.CleanupConfirmed {
+			a.retireSandboxBrokerSession(i.ID)
+			dbErr = terminalBinding(tx, i.ID, "removed")
+			if dbErr == nil && q.Operation == "restore" && imported != nil && a.ownsCheckpointImport(*imported, s.ID) &&
+				imported.TargetSID == i.ID && q.Key == "restore:"+imported.RestoreRequest.OperationID {
+				if _, dbErr = tx.Exec("UPDATE bindings SET phase='cancelling' WHERE id=? AND phase NOT IN ('removed','cancelled')", s.ID); dbErr == nil {
+					_, dbErr = tx.Exec("INSERT INTO cancellations VALUES(?,'snapshot') ON CONFLICT(id) DO NOTHING", s.ID)
+				}
+			}
+		}
+	case "capture":
+		if ref == "platform-"+s.ID+":capture" {
+			var artifactPhase string
+			if dbErr = tx.QueryRow("SELECT phase FROM bindings WHERE id=?", s.ID).Scan(&artifactPhase); dbErr != nil {
+				return accepted
+			}
+			phase = "ready"
+			if artifactPhase == "cancelling" {
+				phase = "cancelling"
+				out = pending()
+			}
+			if cancelled {
+				out = pending()
+			}
+			raw, _ := json.Marshal(snapshotWire(s))
+			_, dbErr = tx.Exec("UPDATE bindings SET payload=?,phase=? WHERE id=?", raw, phase, s.ID)
+			if dbErr == nil && captured != nil {
+				dbErr = putCapturedCheckpoint(tx, s.ID, *captured)
+			}
+			d := snapshotWire(s)
+			out.Snapshot = &d
+		} else if err != nil && out.CleanupConfirmed && !out.NativeStarted {
+			dbErr = terminalBinding(tx, s.ID, "removed")
+		}
+		// Capture already attempted thaw. A source thaw error cannot erase a proved
+		// complete artifact, and never authorizes another unverified thaw here.
+		// Pre-freeze refusal (!NativeStarted && CleanupConfirmed) never touched
+		// the running source or native snapshot storage, so the source stays ready.
+		if dbErr == nil {
+			sourcePhase := "ready"
+			if err != nil && (!out.CleanupConfirmed || out.NativeStarted) {
+				sourcePhase = "capture-unknown"
+			}
+			_, dbErr = tx.Exec("UPDATE bindings SET phase=CASE WHEN phase='cancelling' THEN phase ELSE ? END WHERE id=?", sourcePhase, i.ID)
+		}
+	case "refresh":
+		if err == nil || (!out.Pending && errors.Is(err, worker.ErrStorageBusy)) {
+			phase = "ready"
+			if cancelled {
+				phase = "cancelling"
+				out = pending()
+			}
+			_, dbErr = tx.Exec("UPDATE bindings SET phase=? WHERE id=?", phase, i.ID)
+			if err == nil {
+				d := instanceWire(i)
+				out.Instance = &d
+			}
+		}
+	case "remove", "removeSnapshot":
+		if err == nil {
+			dbErr = terminalBinding(tx, sid, "removed")
+			if dbErr == nil {
+				_, dbErr = tx.Exec("DELETE FROM deadlines WHERE id=?", sid)
+			}
+			if dbErr == nil && q.Operation == "removeSnapshot" && imported != nil {
+				_, dbErr = tx.Exec("UPDATE checkpoint_imports SET phase='cancelled' WHERE id=?", s.ID)
+			}
+		}
+	}
+	if dbErr == nil && ((q.Operation == "remove" || q.Operation == "removeSnapshot") && err == nil || (q.Operation == "create" || q.Operation == "restore") && out.CleanupConfirmed) {
+		_, dbErr = tx.Exec("DELETE FROM cancellations WHERE id=?", sid)
+	}
+	if dbErr == nil && q.Operation == "capture" && ref == "" && err != nil && out.CleanupConfirmed && !out.NativeStarted {
+		_, dbErr = tx.Exec("DELETE FROM cancellations WHERE id=?", s.ID)
+	}
+	final := !out.Pending
+	if final && dbErr == nil {
+		raw, _ := json.Marshal(out)
+		_, dbErr = tx.Exec("UPDATE operations SET phase='done',result=? WHERE key=?", raw, q.Key)
+	} else if dbErr == nil {
+		raw, _ := json.Marshal(out)
+		_, dbErr = tx.Exec("UPDATE operations SET result=? WHERE key=?", raw, q.Key)
+	}
+	if dbErr != nil || tx.Commit() != nil {
+		return accepted
+	}
+	if (q.Operation == "create" || q.Operation == "restore") && err != nil && out.CleanupConfirmed {
+		a.releaseAdmission(i.ID, "instance")
+	}
+	if q.Operation == "remove" && err == nil {
+		a.releaseAdmission(i.ID, "instance")
+
+	}
+	if q.Operation == "removeSnapshot" && err == nil {
+		a.releaseAdmission(s.ID, "snapshot")
+	}
+	if q.Operation == "capture" && ref == "" && err != nil && out.CleanupConfirmed && !out.NativeStarted {
+		a.releaseAdmission(s.ID, "snapshot")
+	}
+	if out.Instance != nil {
+		d := a.descriptorInstance(out.Instance.core())
+		out.Instance = &d
+	}
+	return out
+}
+func (a *Agent) cancelNoEffect(id, kind, key, dg string, missing bool) response {
+	tx, err := a.journal.db.Begin()
+	if err != nil {
+		return pending()
+	}
+	defer tx.Rollback()
+	if missing {
+		var value any = instanceWire(core.Instance{ID: id, Owner: a.owner(1)})
+		if kind == "snapshot" {
+			value = snapshotWire(core.Snapshot{ID: id, Owner: a.owner(1)})
+		}
+		if putBinding(tx, id, kind, value, nil, "cancelled") != nil {
+			return pending()
+		}
+	} else {
+		// Positive local no-effect or typed complete-cleanup proof retires
+		// only this binding; never remove a possibly foreign native name.
+		if err = terminalBinding(tx, id, "cancelled"); err != nil {
+			return pending()
+		}
+	}
+	raw, _ := json.Marshal(response{})
+	if _, err = tx.Exec("INSERT INTO operations VALUES(?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET result=excluded.result,phase='done'", key, id, dg, raw, "done"); err != nil {
+		return pending()
+	}
+	if tx.Commit() != nil {
+		return pending()
+	}
+	a.releaseAdmission(id, kind)
+	return response{}
+}
+func (a *Agent) expiry(ctx context.Context) {
+	defer a.wg.Done()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var expiryCursor int64
+	var expiryID, cancelCursor string
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			tasks := make([]command, 0, 64)
+			a.mu.Lock()
+			rows, err := a.journal.db.Query("SELECT id,expires FROM deadlines WHERE expires<=? AND (expires>? OR (expires=? AND id>?)) ORDER BY expires,id LIMIT 32", a.wallTime().UnixNano(), expiryCursor, expiryCursor, expiryID)
+			found := false
+			if err == nil {
+				for rows.Next() {
+					var id string
+					var deadline int64
+					if rows.Scan(&id, &deadline) == nil {
+						tasks = append(tasks, command{Operation: "remove", ID: id, Key: "remove:" + id, expiry: true})
+						expiryCursor = deadline
+						expiryID = id
+						found = true
+					}
+				}
+				rows.Close()
+			}
+			if !found {
+				expiryCursor = 0
+				expiryID = ""
+			}
+			rows, err = a.journal.db.Query("SELECT id,kind FROM cancellations WHERE id>? ORDER BY id LIMIT 32", cancelCursor)
+			found = false
+			if err == nil {
+				for rows.Next() {
+					var id, kind string
+					if rows.Scan(&id, &kind) == nil {
+						op := "remove"
+						if kind == "snapshot" {
+							op = "removeSnapshot"
+						}
+						tasks = append(tasks, command{Operation: op, ID: id, Key: op + ":" + id})
+						cancelCursor = id
+						found = true
+					}
+				}
+				rows.Close()
+			}
+			if !found {
+				cancelCursor = ""
+			}
+
+			a.mu.Unlock()
+			work := make(chan command, len(tasks))
+			for _, q := range tasks {
+				work <- q
+			}
+			close(work)
+			var workers sync.WaitGroup
+			for range min(4, len(tasks)) {
+				workers.Add(1)
+				go func() {
+					defer workers.Done()
+					for q := range work {
+						if ctx.Err() != nil {
+							return
+						}
+						a.execute(ctx, q)
+					}
+				}()
+			}
+			workers.Wait()
+		}
+	}
+}
+
+func (a *Agent) queueCancellation(id, kind string) {
+	tx, err := a.journal.db.Begin()
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec("UPDATE bindings SET phase='cancelling' WHERE id=?", id); err != nil {
+		return
+	}
+	if kind == "snapshot" {
+		if err = a.fencePendingCheckpointTarget(tx, id); err != nil {
+			return
+		}
+	}
+	if _, err = tx.Exec("INSERT INTO cancellations VALUES(?,?) ON CONFLICT(id) DO NOTHING", id, kind); err != nil {
+		return
+	}
+	if kind == "instance" {
+		a.invalidateDataStreamsLocked(id)
+	}
+	tx.Commit()
+}

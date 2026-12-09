@@ -1,0 +1,191 @@
+package nodeagent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/diagnostics"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type Client struct {
+	serviceMethods
+	cfg       ClientConfig
+	base      url.URL
+	http      *http.Client
+	transport *http.Transport
+}
+
+var _ Service = (*Client)(nil)
+var _ Service = (*Agent)(nil)
+var _ SuspensionService = (*Client)(nil)
+var _ SuspensionService = (*Agent)(nil)
+var _ NetworkUpdateService = (*Client)(nil)
+var _ NetworkUpdateService = (*Agent)(nil)
+
+func NewClient(c ClientConfig) (*Client, error) {
+	if !identifier.MatchString(c.NodeID) || c.ClusterID == "" || c.ControllerIdentity == "" || c.ControllerIdentity == c.NodeID || c.Worker.CPUCount < 1 || c.Worker.MemoryMB < 1 || c.Worker.DiskSizeMB < 1 || c.Worker.OperationTimeoutSeconds < 1 {
+		return nil, errors.New("invalid remote execution profile or identity")
+	}
+	if c.Generation == 0 {
+		c.Generation = 1
+	}
+	u, e := endpoint(c.Address)
+	if e != nil {
+		return nil, e
+	}
+	t, e := transport(c.TLS, c.ControllerIdentity, c.NodeID)
+	if e != nil {
+		return nil, e
+	}
+	t.DialContext = guestproxy.StreamDialContext(t.DialContext)
+	client := &Client{cfg: c, base: *u, transport: t, http: &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	tag := core.ExecutionRouteTag(c.NodeID, c.Incarnation, c.ClusterID)
+	client.serviceMethods = serviceMethods{invoke: client.call, validatedInfo: true, generate: func(snapshot bool) (string, error) {
+		if c.Incarnation == "" {
+			return "", &Error{Code: "owner_unpinned", Cleaned: true}
+		}
+		return core.NewExecutionID(tag, snapshot)
+	}}
+	return client, nil
+}
+func (c *Client) Close() error { c.transport.CloseIdleConnections(); return nil }
+func headers(r *http.Request, node, inc, cluster string, generation uint64) {
+	r.Header.Set(HeaderNodeID, node)
+	r.Header.Set(HeaderIncarnation, inc)
+	r.Header.Set(HeaderClusterID, cluster)
+	r.Header.Set(HeaderGeneration, strconv.FormatUint(generation, 10))
+}
+func (c *Client) call(ctx context.Context, q command) (response, error) {
+	uncertain := func(code string) (response, error) {
+		if q.Operation == "diagnostics" || q.Operation == "egressAudit" {
+			return response{}, &Error{Code: code, Cleaned: true}
+		}
+		return pending(), &Error{Code: code, Pending: true, Started: true}
+	}
+	generation := c.cfg.Generation
+	if q.Operation == "info" || q.Operation == "proof" {
+		generation = 0
+	} else if c.cfg.Incarnation == "" {
+		r := refused("owner_unpinned")
+		return r, remoteError(r)
+	}
+	data, e := json.Marshal(q)
+	if e != nil {
+		r := refused("invalid_request")
+		return r, remoteError(r)
+	}
+	defer clear(data)
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(c.cfg.Worker.OperationTimeoutSeconds)*time.Second)
+	defer cancel()
+	u := c.base
+	u.Path = "/v1/commands"
+	r, e := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(data))
+	if e != nil {
+		out := refused("invalid_request")
+		return out, remoteError(out)
+	}
+	headers(r, c.cfg.NodeID, c.cfg.Incarnation, c.cfg.ClusterID, generation)
+	r.Header.Set("Content-Type", "application/json")
+	res, e := c.http.Do(r)
+	if e != nil {
+		return uncertain("transport_uncertain")
+	}
+	defer res.Body.Close()
+	var out response
+	maxBytes := int64(2<<20) + 1
+	if q.Operation == "diagnostics" || q.Operation == "egressAudit" {
+		maxBytes = diagnostics.MaxResponseBytes + 1
+	}
+	body := &io.LimitedReader{R: res.Body, N: maxBytes}
+	d := json.NewDecoder(body)
+	d.DisallowUnknownFields()
+	var extra any
+	if d.Decode(&out) != nil || d.Decode(&extra) != io.EOF {
+		return uncertain("response_uncertain")
+	}
+	if (q.Operation == "diagnostics" || q.Operation == "egressAudit") && maxBytes-body.N > diagnostics.MaxResponseBytes {
+		return uncertain("response_uncertain")
+	}
+	if q.Operation != "diagnostics" && q.Operation != "egressAudit" && maxBytes-body.N > 2<<20 {
+		return uncertain("response_uncertain")
+	}
+	if (q.Operation == "info" || q.Operation == "proof") && out.Info != nil && validateInfoResponse(out, int(maxBytes-body.N)) != nil {
+		return uncertain("response_uncertain")
+	}
+	if out.Owner.NodeID != c.cfg.NodeID || (c.cfg.Incarnation != "" && out.Owner.Incarnation != c.cfg.Incarnation) || out.Owner.Incarnation == "" || out.Owner.Generation != generation {
+		return uncertain("response_fence")
+	}
+	if res.StatusCode != http.StatusOK {
+		return uncertain("response_uncertain")
+	}
+	if (q.Operation == "info" || q.Operation == "proof") && out.Info != nil && (out.Info.Owner.NodeID != c.cfg.NodeID || out.Info.Owner.Incarnation != out.Owner.Incarnation || out.Info.Owner.Generation != 1 || out.Info.RouteTag != core.ExecutionRouteTag(c.cfg.NodeID, out.Owner.Incarnation, c.cfg.ClusterID)) {
+		return uncertain("response_fence")
+	}
+	if q.Operation == "diagnostics" && out.Diagnostic != nil {
+		if q.Diagnostic == nil {
+			return uncertain("response_uncertain")
+		}
+		if out.Diagnostic.Version != diagnostics.Version || out.Diagnostic.Owner != out.Owner {
+			return uncertain("response_fence")
+		}
+	}
+	if q.Operation == "diagnostics" && out.Code != "" {
+		switch out.Code {
+		case "invalid_request", "owner_mismatch", "request_cancelled", "diagnostics_busy", "diagnostics_unavailable", "closed", "not_found":
+		default:
+			return uncertain("response_uncertain")
+		}
+		if out.Diagnostic != nil {
+			return uncertain("response_uncertain")
+		}
+	}
+	err := remoteError(out)
+	if remote, ok := err.(*Error); ok {
+		remote.authenticatedDisposition = true
+	}
+	return out, err
+}
+
+// DataTarget never authorizes from a controller cache. The node gates each
+// forwarded request against its current durable binding and expiry.
+func (c *Client) DataTarget(ctx context.Context, id, token string, guestPort int) (url.URL, http.RoundTripper, error) {
+	if c.cfg.Incarnation == "" || !identifier.MatchString(id) || len(token) < 32 {
+		return url.URL{}, nil, &Error{Code: "access_denied", Cleaned: true}
+	}
+	return dataTarget(c.base, c.transport, c.cfg.NodeID, c.cfg.Incarnation, c.cfg.ClusterID, c.cfg.Generation, id, token, guestPort)
+}
+
+type dataTransport struct {
+	base               url.URL
+	transport          *http.Transport
+	node, inc, cluster string
+	generation         uint64
+	id, token, prefix  string
+	guestPort          int
+}
+
+func (t *dataTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Scheme != t.base.Scheme || r.URL.Host != t.base.Host || !strings.HasPrefix(r.URL.EscapedPath(), t.prefix+"/") {
+		return nil, errors.New("invalid execution relay target")
+	}
+	out := r.Clone(r.Context())
+	out.Header = r.Header.Clone()
+	headers(out, t.node, t.inc, t.cluster, t.generation)
+	out.Header.Set("E2b-Sandbox-Id", t.id)
+	out.Header.Set("E2b-Sandbox-Port", strconv.Itoa(t.guestPort))
+	out.Header.Set("X-Access-Token", t.token)
+	out.Header.Del("X-API-KEY")
+	if _, problem := guestproxy.Inspect(out, strings.TrimPrefix(out.URL.EscapedPath(), t.prefix)); problem != nil {
+		return nil, problem
+	}
+	return t.transport.RoundTrip(out)
+}

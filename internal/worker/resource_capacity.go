@@ -1,0 +1,267 @@
+package worker
+
+import (
+	"context"
+	"database/sql"
+	"math"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/diagnostics"
+)
+
+// prospectiveBudgetLocked returns signed headroom for a new startup. Pending RAM
+// is already committed against the pool, but must also fit observed free memory.
+// A reacquired reservation credits only its existing durable pool charge.
+func (n *NodeResources) prospectiveBudgetLocked(credited int64) (cpuMilli, memoryBytes int64) {
+	return prospectiveBudget(n.frame.freeCPU, n.cpu, n.cfg.MemoryPoolBytes, n.committed, n.frame.memory, n.pending, credited)
+}
+
+func prospectiveBudget(freeCPU, cpu, pool, committed, memory, pending, credited int64) (int64, int64) {
+	return freeCPU - cpu, min(pool-committed+credited, memory-systemReserveBytes-pending)
+}
+
+// capacitySnapshot contains only immutable scalar copies, never sampler maps or
+// claims. The mutex-protected ledger/accounting remains the sole authority.
+// Writers publish coherent mutations before doing further synchronous ledger IO;
+// readers may see the previous mutation, but never wait for admission or SQL.
+type capacitySnapshot struct {
+	at                                     time.Time
+	capacity, freeCPU, memory, memoryTotal int64
+	committed, pending, cpu, claims        int64
+	waiting                                int
+	policy                                 MemoryPolicy
+	pool                                   int64
+	cadence                                time.Duration
+	epoch                                  string
+	frameUnavailable, ledgerUnavailable    bool
+	diskEnabled                            bool
+	diskConfig                             DiskQuotaConfig
+	diskFrame                              diskFrame
+	committedDiskBytes                     int64
+	committedDiskInodes                    int64
+	pendingDiskBytes                       int64
+	pendingDiskInodes                      int64
+	committedCacheBytes                    int64
+	committedCacheInodes                   int64
+	unconsumedDiskBytes                    int64
+	unconsumedDiskInodes                   int64
+}
+
+// publishCapacityLocked is called at accounting/frame/error mutation boundaries
+// under n.mu (or during construction before n escapes). Do not maintain counters
+// here: every value is derived from the admission authority in one cut.
+func (n *NodeResources) publishCapacityLocked() {
+	s := capacitySnapshot{
+		at: n.frame.at, capacity: n.frame.capacity, freeCPU: n.frame.freeCPU,
+		memory: n.frame.memory, memoryTotal: n.frame.memoryTotal,
+		committed: n.committed, pending: n.pending, cpu: n.cpu,
+		claims: int64(len(n.claims)), waiting: len(n.queue),
+		policy: n.cfg.MemoryPolicy, pool: n.cfg.MemoryPoolBytes,
+		cadence: n.cadence, epoch: n.placementEpoch,
+		frameUnavailable:  n.frame.err != nil || n.frame.reason != "",
+		ledgerUnavailable: n.ledgerErr != nil,
+	}
+	if n.cfg.Disk != nil {
+		s.diskEnabled = true
+		s.diskConfig = *n.cfg.Disk
+		s.diskFrame = n.frame.disk
+		s.committedDiskBytes = n.committedDiskBytes
+		s.committedDiskInodes = n.committedDiskInodes
+		s.pendingDiskBytes = n.pendingDiskBytes
+		s.pendingDiskInodes = n.pendingDiskInodes
+		s.committedCacheBytes = n.committedCacheBytes
+		s.committedCacheInodes = n.committedCacheInodes
+		s.unconsumedDiskBytes = n.unconsumedDiskBytes
+		s.unconsumedDiskInodes = n.unconsumedDiskInodes
+	}
+	if previous := n.capacitySnapshot.Load(); previous == nil || *previous != s {
+		next := s
+		n.capacitySnapshot.Store(&next)
+	}
+}
+
+// PlacementCapacityObservation adds source-relative age and per-open ordering to
+// the same cached accounting used by admission diagnostics. Metadata is present
+// only when Capacity is available; it is not an admission grant.
+type PlacementCapacityObservation struct {
+	Capacity            diagnostics.Capacity
+	ResourceEpoch       string
+	ResourceSequence    uint64
+	SampleAgeMillis     int64
+	SourceMaxAgeMillis  int64
+	ActiveStartupClaims int64
+}
+
+// ObservePlacementCapacity never samples or reads SQL. Only a valid metadata
+// read advances the sequence; ordinary diagnostics do not renew its ordering.
+func (n *NodeResources) ObservePlacementCapacity(parent context.Context) PlacementCapacityObservation {
+	s, _ := n.cachedCapacity(parent, true)
+	return s
+}
+
+// ObserveCapacity reads an immutable admission snapshot without locking, sampling,
+// querying the ledger, or changing authority state. TrackedResidents is unknown;
+// DiagnosticSnapshot separately observes that SQL-backed count. Available budgets
+// are nonnegative diagnostic values, not an admission decision or a reservation.
+func (n *NodeResources) ObserveCapacity(parent context.Context) diagnostics.Capacity {
+	s, _ := n.observeCapacity(parent)
+	return s
+}
+
+// observeCapacity also returns the immutable, concurrency-safe diagnostic DB handle.
+func (n *NodeResources) observeCapacity(parent context.Context) (diagnostics.Capacity, *sql.DB) {
+	s, db := n.cachedCapacity(parent, false)
+	return s.Capacity, db
+}
+
+// cachedCapacity owns the single cached-copy, arithmetic and availability path.
+// Placement's extra metadata checks do not change legacy diagnostic results.
+func (n *NodeResources) cachedCapacity(parent context.Context, placement bool) (PlacementCapacityObservation, *sql.DB) {
+	observation := PlacementCapacityObservation{Capacity: diagnostics.Capacity{Availability: "unavailable", ReasonCode: "resource_missing", Unsupported: []string{"disk", "io", "processes", "file_descriptors", "network"}}}
+	s := &observation.Capacity
+	if n == nil {
+		return observation, nil
+	}
+	if parent.Err() != nil {
+		s.ReasonCode = "request_cancelled"
+		return observation, nil
+	}
+	cached := n.capacitySnapshot.Load()
+	if cached == nil {
+		return observation, nil
+	}
+	cpu, memory := prospectiveBudget(cached.freeCPU, cached.cpu, cached.pool, cached.committed, cached.memory, cached.pending, 0)
+	s.MemoryPolicy = string(cached.policy)
+	s.MemoryPoolBytes = cached.pool
+	s.CommittedMemoryBytes = cached.committed
+	s.PendingMemoryBytes = cached.pending
+	s.ClaimedCPUMilli = cached.cpu
+	s.Waiting = cached.waiting
+	s.ObservedAt = cached.at.UTC()
+	s.AvailableMemoryBytes = max(int64(0), memory)
+	s.AvailableCPUMilli = max(int64(0), cpu)
+	s.CapacityCPUMilli = cached.capacity
+	if cached.diskEnabled {
+		cfg := cached.diskConfig
+		availDiskB, availDiskI := prospectiveDiskBudget(&cfg, cached.diskFrame, cached.committedDiskBytes, cached.committedDiskInodes, cached.unconsumedDiskBytes, cached.unconsumedDiskInodes, 0, 0, 0, 0)
+		availCacheB, availCacheI := prospectiveCacheBudget(&cfg, cached.diskFrame, cached.committedCacheBytes, cached.committedCacheInodes, cached.unconsumedDiskBytes, cached.unconsumedDiskInodes)
+		if diskStateReserveLow(&cfg, cached.diskFrame) {
+			availDiskB, availDiskI, availCacheB, availCacheI = 0, 0, 0, 0
+		}
+		s.Unsupported = []string{"io", "processes", "file_descriptors", "network"}
+		s.Disk = &diagnostics.DiskCapacity{
+			PoolBytes:             cfg.PoolBytes,
+			CommittedBytes:        cached.committedDiskBytes,
+			PendingBytes:          cached.pendingDiskBytes,
+			AvailableBytes:        max(int64(0), availDiskB),
+			HeadroomBytes:         cfg.HeadroomBytes,
+			RecoveryReserveBytes:  cfg.RecoveryReserveBytes,
+			InodePool:             cfg.InodePool,
+			CommittedInodes:       cached.committedDiskInodes,
+			PendingInodes:         cached.pendingDiskInodes,
+			AvailableInodes:       max(int64(0), availDiskI),
+			HeadroomInodes:        cfg.HeadroomInodes,
+			RecoveryReserveInodes: cfg.RecoveryReserveInodes,
+			MaxSandboxDiskBytes:   cfg.MaxSandboxDiskBytes,
+			MaxSandboxInodes:      cfg.MaxSandboxInodes,
+			PerSandboxHostInodes:  cfg.PerSandboxHostInodes,
+			CacheBudgetBytes:      cfg.CacheBudgetBytes,
+			CacheCommittedBytes:   cached.committedCacheBytes,
+			CacheAvailableBytes:   max(int64(0), availCacheB),
+			CacheBudgetInodes:     cfg.CacheBudgetInodes,
+			CacheCommittedInodes:  cached.committedCacheInodes,
+			CacheAvailableInodes:  max(int64(0), availCacheI),
+		}
+	}
+	age := time.Since(cached.at)
+	s.Stale = cached.at.IsZero() || age > 3*cached.cadence
+	s.Availability, s.ReasonCode = "available", ""
+	switch {
+	case cached.at.IsZero():
+		s.Availability, s.ReasonCode = "partial", "resource_missing"
+	case cached.frameUnavailable:
+		s.Availability, s.ReasonCode = "partial", "resource_unavailable"
+	case s.Stale:
+		s.Availability, s.ReasonCode = "partial", "resource_stale"
+	case cached.pool > cached.memoryTotal-systemReserveBytes:
+		s.Availability, s.ReasonCode = "partial", "memory_limit_shrank"
+	case cached.diskEnabled && !cached.diskFrame.observed:
+		s.Availability, s.ReasonCode = "partial", "resource_unavailable"
+	case cached.diskEnabled && diskLimitShrank(&cached.diskConfig, cached.diskFrame):
+		s.Availability, s.ReasonCode = "partial", "disk_limit_shrank"
+	}
+	if cached.ledgerUnavailable {
+		s.Availability, s.ReasonCode = "partial", "ledger_unavailable"
+	}
+	select {
+	case <-n.stop:
+		s.Availability, s.ReasonCode = "partial", "resource_closed"
+	default:
+	}
+	if !placement || s.Availability != "available" {
+		return observation, n.db
+	}
+	// Real samplers already validate their frames. These scalar checks also
+	// prevent an invalid clock/denominator or overflowing subtraction from
+	// becoming positive placement evidence, without latching physical errors.
+	claims := cached.claims
+	if cached.epoch == "" ||
+		cached.cadence <= 0 || cached.cadence > time.Duration(math.MaxInt64/3) ||
+		age < 0 || age == time.Duration(math.MaxInt64) ||
+		cached.capacity <= 0 || cached.pool <= 0 ||
+		(cached.policy != Guaranteed && cached.policy != MeasuredHeadroom) ||
+		cached.freeCPU > cached.capacity || cached.cpu < 0 ||
+		cached.freeCPU < math.MinInt64+cached.cpu ||
+		cached.memory < 0 || cached.memory > cached.memoryTotal ||
+		cached.committed < 0 || cached.pending < 0 || cached.pending > cached.committed ||
+		(cached.memory < systemReserveBytes && cached.pending > math.MaxInt64-systemReserveBytes+cached.memory) ||
+		(claims == 0) != (cached.cpu == 0) || claims > cached.cpu {
+		s.Availability, s.ReasonCode = "unavailable", "resource_unavailable"
+		return observation, n.db
+	}
+	if cached.diskEnabled {
+		df := cached.diskFrame
+		cfg := cached.diskConfig
+		if !df.observed || df.totalBytes <= 0 || df.availBytes < 0 || df.availBytes > df.totalBytes ||
+			df.totalInodes <= 0 || df.freeInodes < 0 || df.freeInodes > df.totalInodes ||
+			cfg.PoolBytes <= 0 || cfg.InodePool <= 0 || cfg.CacheBudgetBytes <= 0 || cfg.CacheBudgetInodes <= 0 ||
+			cached.committedDiskBytes < 0 || cached.pendingDiskBytes < 0 || cached.pendingDiskBytes > cached.committedDiskBytes ||
+			cached.committedDiskInodes < 0 || cached.pendingDiskInodes < 0 || cached.pendingDiskInodes > cached.committedDiskInodes ||
+			cached.committedCacheBytes < 0 || cached.committedCacheInodes < 0 ||
+			cached.unconsumedDiskBytes < 0 || cached.unconsumedDiskInodes < 0 {
+			s.Availability, s.ReasonCode = "unavailable", "resource_unavailable"
+			return observation, n.db
+		}
+	}
+	maxAge := 3 * cached.cadence
+	if maxAge > 24*time.Hour {
+		s.Availability, s.ReasonCode = "unavailable", "resource_unavailable"
+		return observation, n.db
+	}
+	// Ordering belongs to observations, not accounting. Saturate rather than
+	// wrap on exhaustion; concurrent readers must never reuse an epoch/sequence.
+	for {
+		sequence := n.placementSequence.Load()
+		if sequence == math.MaxUint64 {
+			s.Availability, s.ReasonCode = "unavailable", "resource_unavailable"
+			return observation, n.db
+		}
+		if n.placementSequence.CompareAndSwap(sequence, sequence+1) {
+			observation.ResourceSequence = sequence + 1
+			break
+		}
+	}
+	observation.ResourceEpoch = cached.epoch
+	observation.SampleAgeMillis = ceilCapacityMillis(age)
+	observation.SourceMaxAgeMillis = ceilCapacityMillis(maxAge)
+	observation.ActiveStartupClaims = claims
+	return observation, n.db
+}
+
+func ceilCapacityMillis(value time.Duration) int64 {
+	millis := int64(value / time.Millisecond)
+	if value%time.Millisecond != 0 {
+		millis++
+	}
+	return millis
+}

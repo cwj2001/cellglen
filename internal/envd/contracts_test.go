@@ -1,0 +1,591 @@
+// Copyright 2026 CellGlen contributors.
+// SPDX-License-Identifier: Apache-2.0
+
+package envd
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+func TestStartDeadlineAndSigtermTrapAndWatchTimeout(t *testing.T) {
+	_, h, curUser := newTestServer(t)
+	root := t.TempDir()
+	initTestServer(t, h, testTokenA, curUser, root, nil)
+	ts := httptest.NewServer(h)
+	t.Cleanup(ts.Close)
+
+	// 1. Start with Connect-Timeout-Ms returns deadline_exceeded AND kills the process.
+	startBody, _ := json.Marshal(map[string]any{
+		"process": map[string]any{
+			"cmd":  "/bin/sh",
+			"args": []string{"-c", "sleep 30"},
+			"cwd":  root,
+		},
+		"stdin": false,
+	})
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/process.Process/Start", bytes.NewReader(connectFrame(startBody)))
+	req.Header.Set("Content-Type", "application/connect+json")
+	req.Header.Set("Connect-Timeout-Ms", "150")
+	req.Header.Set("X-Access-Token", testTokenA)
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, endFrame := readAllConnectJSONFrames(t, resp.Body)
+	_ = resp.Body.Close()
+	if errObj, ok := endFrame["error"].(map[string]any); !ok || errObj["code"] != connectDeadlineExceeded {
+		t.Fatalf("expected deadline_exceeded on Start timeout, got %v", endFrame)
+	}
+	if len(events) == 0 || events[0].Event.Start == nil || events[0].Event.Start.PID == 0 {
+		t.Fatalf("missing StartEvent before timeout: %+v", events)
+	}
+	timedOutPID := events[0].Event.Start.PID
+
+	// Verify the timed-out process is killed and unlisted shortly after.
+	settled := false
+	for i := 0; i < 40; i++ {
+		if err := unix.Kill(int(timedOutPID), 0); err == unix.ESRCH {
+			settled = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !settled {
+		t.Fatalf("timed-out process %d was not killed", timedOutPID)
+	}
+
+	// 2. SIGTERM trapped process exits with chosen code 42 and error string set.
+	tag := "trap-42"
+	trapBody, _ := json.Marshal(map[string]any{
+		"process": map[string]any{
+			"cmd":  "/bin/sh",
+			"args": []string{"-c", `trap 'kill $child 2>/dev/null; exit 42' TERM; sleep 30 & child=$!; printf "ARMED\n"; wait $child`},
+			"cwd":  root,
+		},
+		"tag":   tag,
+		"stdin": false,
+	})
+	reqTrap, _ := http.NewRequest(http.MethodPost, ts.URL+"/process.Process/Start", bytes.NewReader(connectFrame(trapBody)))
+	reqTrap.Header.Set("Content-Type", "application/connect+json")
+	reqTrap.Header.Set("X-Access-Token", testTokenA)
+	respTrap, err := ts.Client().Do(reqTrap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respTrap.Body.Close()
+
+	// Wait for ARMED stdout before sending SIGTERM.
+	for {
+		fl, raw, err := readConnectFrame(respTrap.Body, "")
+		if err != nil || fl&connectFlagEndStream != 0 {
+			t.Fatalf("unexpected early end waiting for ARMED: fl=%d err=%v", fl, err)
+		}
+		var ev parsedStreamEvent
+		if json.Unmarshal(raw, &ev) == nil && ev.Event.Data != nil && strings.Contains(string(ev.Event.Data.Stdout), "ARMED") {
+			break
+		}
+	}
+	sigRec := doReq(t, h, http.MethodPost, "/process.Process/SendSignal", testTokenA, strings.NewReader(`{"process":{"tag":"`+tag+`"},"signal":"SIGNAL_SIGTERM"}`), map[string]string{"Content-Type": "application/json"})
+	if sigRec.Code != http.StatusOK {
+		t.Fatalf("SendSignal SIGTERM status=%d body=%s", sigRec.Code, sigRec.Body.String())
+	}
+	trapEvents, trapEndFrame := readAllConnectJSONFrames(t, respTrap.Body)
+	if trapEndFrame["error"] != nil {
+		t.Fatalf("unexpected trap endFrame error: %v", trapEndFrame)
+	}
+	var got42 bool
+	for _, ev := range trapEvents {
+		if ev.Event.End != nil && ev.Event.End.ExitCode == 42 && ev.Event.End.Exited && ev.Event.End.Error != nil {
+			got42 = true
+		}
+	}
+	if !got42 {
+		t.Fatalf("expected trapped exitCode=42 with exited=true and non-nil error, got %+v", trapEvents)
+	}
+
+	// 3. WatchDir with Connect-Timeout-Ms returns deadline_exceeded AND reclaims inotify FD.
+	baselineFDs := countSelfInotifyFDs(t)
+	watchDir := filepath.Join(root, "watch-timeout")
+	_ = os.MkdirAll(watchDir, 0o755)
+	watchBody, _ := json.Marshal(map[string]any{"path": watchDir})
+	reqW, _ := http.NewRequest(http.MethodPost, ts.URL+"/filesystem.Filesystem/WatchDir", bytes.NewReader(connectFrame(watchBody)))
+	reqW.Header.Set("Content-Type", "application/connect+json")
+	reqW.Header.Set("Connect-Timeout-Ms", "150")
+	reqW.Header.Set("X-Access-Token", testTokenA)
+	respW, err := ts.Client().Do(reqW)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawDeadline bool
+	for {
+		fl, raw, err := readConnectFrame(respW.Body, "")
+		if err != nil {
+			t.Fatalf("WatchDir timeout read error: %v", err)
+		}
+		if fl&connectFlagEndStream != 0 {
+			if strings.Contains(string(raw), `"deadline_exceeded"`) {
+				sawDeadline = true
+			}
+			break
+		}
+	}
+	_ = respW.Body.Close()
+	if !sawDeadline {
+		t.Fatal("WatchDir did not emit deadline_exceeded EndStream frame")
+	}
+	reclaimed := false
+	for i := 0; i < 40; i++ {
+		if countSelfInotifyFDs(t) == baselineFDs {
+			reclaimed = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !reclaimed {
+		t.Fatalf("WatchDir timeout leaked inotify FD: baseline=%d current=%d", baselineFDs, countSelfInotifyFDs(t))
+	}
+}
+
+func TestXattrMetadataPersistenceReplaceAndClear(t *testing.T) {
+	_, h, curUser := newTestServer(t)
+	root := t.TempDir()
+	// Probe whether this filesystem supports user.* xattrs.
+	probe := filepath.Join(root, "xattr-probe")
+	if err := os.WriteFile(probe, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Setxattr(probe, "user.e2b.probe", []byte("1"), 0); err != nil {
+		t.Skipf("filesystem does not support user.* xattrs: %v", err)
+	}
+
+	initTestServer(t, h, testTokenA, curUser, root, nil)
+	target := filepath.Join(root, "meta.txt")
+
+	statMeta := func() map[string]string {
+		t.Helper()
+		r := doReq(t, h, http.MethodPost, "/filesystem.Filesystem/Stat", testTokenA, strings.NewReader(`{"path":"`+target+`"}`), map[string]string{"Content-Type": "application/json"})
+		if r.Code != http.StatusOK {
+			t.Fatalf("Stat status=%d body=%s", r.Code, r.Body.String())
+		}
+		var out struct {
+			Entry EntryInfo `json:"entry"`
+		}
+		if err := json.Unmarshal(r.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.Entry.Metadata
+	}
+
+	// Write with mixed-case keys -> stored lowercase.
+	r1 := doReq(t, h, http.MethodPost, "/files?path="+url.QueryEscape(target), testTokenA, strings.NewReader("first"), map[string]string{
+		"Content-Type":       "application/octet-stream",
+		"X-Metadata-MiXeD":   "one",
+		"X-Metadata-Removed": "old",
+	})
+	if r1.Code != http.StatusOK {
+		t.Fatalf("upload 1 status=%d", r1.Code)
+	}
+	m1 := statMeta()
+	if len(m1) != 2 || m1["mixed"] != "one" || m1["removed"] != "old" {
+		t.Fatalf("unexpected initial metadata: %v", m1)
+	}
+
+	// Replace metadata -> absent keys removed.
+	r2 := doReq(t, h, http.MethodPost, "/files?path="+url.QueryEscape(target), testTokenA, strings.NewReader("second"), map[string]string{
+		"Content-Type":     "application/octet-stream",
+		"X-Metadata-MiXeD": "two",
+		"X-Metadata-Added": "new",
+	})
+	if r2.Code != http.StatusOK {
+		t.Fatalf("upload 2 status=%d", r2.Code)
+	}
+	m2 := statMeta()
+	if len(m2) != 2 || m2["mixed"] != "two" || m2["added"] != "new" {
+		t.Fatalf("unexpected replaced metadata: %v", m2)
+	}
+
+	// Upload with no X-Metadata-* clears all user.e2b.* metadata.
+	r3 := doReq(t, h, http.MethodPost, "/files?path="+url.QueryEscape(target), testTokenA, strings.NewReader("third"), map[string]string{
+		"Content-Type": "application/octet-stream",
+	})
+	if r3.Code != http.StatusOK {
+		t.Fatalf("upload 3 status=%d", r3.Code)
+	}
+	m3 := statMeta()
+	if len(m3) != 0 {
+		t.Fatalf("expected cleared metadata, got %v", m3)
+	}
+}
+
+func TestOwnedProcessGroupCancellationReapsChildWithoutTouchingUnrelated(t *testing.T) {
+	srv, _, curUser := newTestServer(t)
+	u, err := srv.users.lookupUser(curUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unrelated := exec.Command("/bin/sleep", "30")
+	if err := unrelated.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = unrelated.Process.Signal(syscall.SIGKILL)
+		_ = unrelated.Wait()
+	})
+
+	childPIDFile := filepath.Join(t.TempDir(), "child.pid")
+	procCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cwd := "/"
+	stdinOff := false
+	proc, sub, err := srv.procs.startProcess(startProcessOpts{
+		user:          u,
+		defaultDirs:   "/",
+		req:           &StartRequest{Process: &ProcessConfig{Cmd: "/bin/sh", Args: []string{"-c", "sleep 30 & echo $! > " + childPIDFile + "; wait"}, Cwd: &cwd}, Stdin: &stdinOff},
+		procCtx:       procCtx,
+		procCancel:    cancel,
+		ownPgrpCancel: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proc.unsubscribe(sub)
+
+	var childPID int
+	for i := 0; i < 60; i++ {
+		if raw, err := os.ReadFile(childPIDFile); err == nil && len(bytes.TrimSpace(raw)) > 0 {
+			_, _ = bytes.NewReader(raw).Read(nil)
+			s := strings.TrimSpace(string(raw))
+			for _, c := range s {
+				childPID = childPID*10 + int(c-'0')
+			}
+			if childPID > 1 {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if childPID <= 1 {
+		t.Fatal("child process did not write its PID")
+	}
+
+	cancel()
+	<-proc.doneCh
+
+	childDead := false
+	for i := 0; i < 40; i++ {
+		if err := unix.Kill(childPID, 0); err == unix.ESRCH {
+			childDead = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !childDead {
+		_ = unix.Kill(childPID, syscall.SIGKILL)
+		t.Fatalf("owned process group cancellation left child %d alive", childPID)
+	}
+	if err := unix.Kill(unrelated.Process.Pid, 0); err != nil {
+		t.Fatalf("unrelated sibling process was affected: %v", err)
+	}
+}
+
+func TestSignedFileURLsOmittedAndExplicitUsername(t *testing.T) {
+	_, h, curUser := newTestServer(t)
+	root := t.TempDir()
+	initTestServer(t, h, testTokenA, curUser, root, nil)
+
+	sign := func(path, op, user, tok string) string {
+		sum := sha256.Sum256([]byte(path + ":" + op + ":" + user + ":" + tok))
+		return "v1_" + base64.RawStdEncoding.EncodeToString(sum[:])
+	}
+
+	// 1. Default E2B >= 0.4.0 omitted-username upload & download URLs.
+	relPath := "signed-default.txt"
+	absPath := filepath.Join(root, relPath)
+	upDefaultQ := url.Values{
+		"path":      {relPath},
+		"signature": {sign(relPath, "write", "", testTokenA)},
+	}
+	if r := doReq(t, h, http.MethodPost, "/files?"+upDefaultQ.Encode(), "", strings.NewReader("default-signed-body"), map[string]string{
+		"Content-Type": "application/octet-stream",
+	}); r.Code != http.StatusOK {
+		t.Fatalf("omitted-user signed upload failed: status=%d body=%s", r.Code, r.Body.String())
+	}
+	gotDisk, err := os.ReadFile(absPath)
+	if err != nil || string(gotDisk) != "default-signed-body" {
+		t.Fatalf("omitted-user signed upload file mismatch: err=%v data=%q", err, gotDisk)
+	}
+
+	dlDefaultQ := url.Values{
+		"path":      {relPath},
+		"signature": {sign(relPath, "read", "", testTokenA)},
+	}
+	if r := doReq(t, h, http.MethodGet, "/files?"+dlDefaultQ.Encode(), "", nil, nil); r.Code != http.StatusOK || r.Body.String() != "default-signed-body" {
+		t.Fatalf("omitted-user signed download failed: status=%d body=%q", r.Code, r.Body.String())
+	}
+
+	// Adding username to an omitted-user signature must be rejected.
+	tamperedAddUser := url.Values{
+		"path":      {relPath},
+		"username":  {curUser},
+		"signature": {sign(relPath, "read", "", testTokenA)},
+	}
+	if r := doReq(t, h, http.MethodGet, "/files?"+tamperedAddUser.Encode(), "", nil, nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when username added to omitted-user signature, got %d", r.Code)
+	}
+
+	// 2. Explicit-username upload & download URLs.
+	explicitPath := filepath.Join(root, "signed-explicit.txt")
+	upExplicitQ := url.Values{
+		"path":      {explicitPath},
+		"username":  {curUser},
+		"signature": {sign(explicitPath, "write", curUser, testTokenA)},
+	}
+	if r := doReq(t, h, http.MethodPost, "/files?"+upExplicitQ.Encode(), "", strings.NewReader("explicit-signed-body"), map[string]string{
+		"Content-Type": "application/octet-stream",
+	}); r.Code != http.StatusOK {
+		t.Fatalf("explicit-user signed upload failed: status=%d body=%s", r.Code, r.Body.String())
+	}
+
+	dlExplicitQ := url.Values{
+		"path":      {explicitPath},
+		"username":  {curUser},
+		"signature": {sign(explicitPath, "read", curUser, testTokenA)},
+	}
+	if r := doReq(t, h, http.MethodGet, "/files?"+dlExplicitQ.Encode(), "", nil, nil); r.Code != http.StatusOK || r.Body.String() != "explicit-signed-body" {
+		t.Fatalf("explicit-user signed download failed: status=%d body=%q", r.Code, r.Body.String())
+	}
+
+	// Omitting username on an explicit-user signature must be rejected.
+	tamperedStripUser := url.Values{
+		"path":      {explicitPath},
+		"signature": {sign(explicitPath, "read", curUser, testTokenA)},
+	}
+	if r := doReq(t, h, http.MethodGet, "/files?"+tamperedStripUser.Encode(), "", nil, nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when username stripped from explicit-user signature, got %d", r.Code)
+	}
+}
+
+func TestStartProcessCgroupFDFallbackWithStdin(t *testing.T) {
+	// Point CgroupRoot at a regular temp dir (not cgroupfs) so openCgroupFD
+	// returns a real dir FD and Linux clone3(CLONE_INTO_CGROUP) fails,
+	// exercising the fresh-*exec.Cmd fallback and post-start cgroup.procs write.
+	cgRoot := t.TempDir()
+	userCGDir := filepath.Join(cgRoot, "user")
+	if err := os.MkdirAll(userCGDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-create cgroup.procs so openCgroupFD returns a real FD on a non-cgroupfs
+	// directory, forcing Linux clone3(CLONE_INTO_CGROUP) to fail and trigger retry.
+	if err := os.WriteFile(filepath.Join(userCGDir, "cgroup.procs"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, _, curUser := newTestServer(t, func(cfg *Config) {
+		cfg.CgroupRoot = cgRoot
+	})
+	u, err := srv.users.lookupUser(curUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cwd := t.TempDir()
+	stdinOn := true
+	procCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	proc, sub, err := srv.procs.startProcess(startProcessOpts{
+		user:        u,
+		defaultDirs: cwd,
+		req: &StartRequest{
+			Process: &ProcessConfig{
+				Cmd: "/bin/cat",
+				Cwd: &cwd,
+			},
+			Stdin: &stdinOn,
+		},
+		procCtx:    procCtx,
+		procCancel: cancel,
+	})
+	if err != nil {
+		t.Fatalf("startProcess fallback failed: %v", err)
+	}
+	defer proc.unsubscribe(sub)
+
+	if err := proc.writeInput([]byte("cgroup-fallback-ok\n")); err != nil {
+		t.Fatalf("writeInput failed after fallback: %v", err)
+	}
+	if err := proc.closeStdin(); err != nil {
+		t.Fatalf("closeStdin failed after fallback: %v", err)
+	}
+
+	readCtx, readCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer readCancel()
+
+	var out bytes.Buffer
+	var endEv *ProcessEndEvent
+	for {
+		ev, ok, err := sub.Next(readCtx)
+		if err != nil {
+			t.Fatalf("sub.Next error: %v", err)
+		}
+		if !ok {
+			break
+		}
+		if ev.Data != nil {
+			out.Write(ev.Data.Stdout)
+		}
+		if ev.End != nil {
+			endEv = ev.End
+			break
+		}
+	}
+	if endEv == nil || !endEv.Exited || endEv.ExitCode != 0 {
+		t.Fatalf("unexpected fallback EndEvent: %+v", endEv)
+	}
+	if out.String() != "cgroup-fallback-ok\n" {
+		t.Fatalf("unexpected fallback stdout: %q", out.String())
+	}
+
+	procsRaw, err := os.ReadFile(filepath.Join(userCGDir, "cgroup.procs"))
+	if err != nil {
+		t.Fatalf("expected fallback cgroup.procs write: %v", err)
+	}
+	if strings.TrimSpace(string(procsRaw)) != strconv.FormatUint(uint64(proc.pid), 10) {
+		t.Fatalf("cgroup.procs = %q, want %d", string(procsRaw), proc.pid)
+	}
+}
+
+func TestPID1ZombieReaperSynchronizedWithSpawn(t *testing.T) {
+	pm := newProcessManager(nil)
+	fakeProc := t.TempDir()
+
+	// Create two fake PID-1 zombies: 4242 (managed, being spawned) and 4243 (orphaned).
+	for _, pid := range []int{4242, 4243} {
+		dir := filepath.Join(fakeProc, strconv.Itoa(pid))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		stat := strconv.Itoa(pid) + " (fast-child) Z 1 1 1 0 -1 0\n"
+		if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(stat), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Simulate an in-progress startProcess holding spawnMu.RLock() between
+	// cmd.Start() and pm.byPID[pid] = proc.
+	pm.spawnMu.RLock()
+
+	var (
+		mu     sync.Mutex
+		reaped []int
+		done   = make(chan struct{})
+	)
+	go func() {
+		defer close(done)
+		pm.reapOrphanedZombiesIn(fakeProc, func(pid int) {
+			mu.Lock()
+			reaped = append(reaped, pid)
+			mu.Unlock()
+		})
+	}()
+
+	// Reaper must remain blocked while spawnMu.RLock is held.
+	select {
+	case <-done:
+		t.Fatal("reapOrphanedZombiesIn ran while spawnMu.RLock was held")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Register 4242 as managed before releasing spawnMu.
+	pm.mu.Lock()
+	pm.byPID[4242] = &managedProcess{pid: 4242}
+	pm.mu.Unlock()
+	pm.spawnMu.RUnlock()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("reapOrphanedZombiesIn did not finish after spawnMu.RUnlock")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reaped) != 1 || reaped[0] != 4243 {
+		t.Fatalf("expected only untracked orphan 4243 reaped, got %v", reaped)
+	}
+}
+
+func TestRecursiveWatchDirectoryRenameAndRecreate(t *testing.T) {
+	root := t.TempDir()
+	sub1 := filepath.Join(root, "sub1")
+	sub2 := filepath.Join(root, "sub2")
+	if err := os.MkdirAll(sub1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	dw, err := newDirWatcher(root, true, false, false, nil)
+	if err != nil {
+		t.Fatalf("newDirWatcher failed: %v", err)
+	}
+	defer dw.Close()
+
+	// Rename watched sub1 -> sub2 (preserves kernel inotify wd).
+	if err := os.Rename(sub1, sub2); err != nil {
+		t.Fatal(err)
+	}
+
+	waitForEvent := func(wantName string) {
+		t.Helper()
+		deadline := time.After(3 * time.Second)
+		for {
+			select {
+			case ev, ok := <-dw.events:
+				if !ok {
+					t.Fatalf("watcher closed while waiting for %q", wantName)
+				}
+				if ev.Name == wantName {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for watch event %q", wantName)
+			}
+		}
+	}
+
+	waitForEvent("sub2")
+
+	// Recreate sub1 and write files inside both recreated sub1 and renamed sub2.
+	if err := os.MkdirAll(sub1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent("sub1")
+
+	if err := os.WriteFile(filepath.Join(sub1, "recreated.txt"), []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent("sub1/recreated.txt")
+
+	if err := os.WriteFile(filepath.Join(sub2, "moved.txt"), []byte("b"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent("sub2/moved.txt")
+}

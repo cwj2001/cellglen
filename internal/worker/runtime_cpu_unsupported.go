@@ -1,0 +1,44 @@
+//go:build !linux
+
+package worker
+
+import "os/exec"
+
+// RuntimeCPURoot is unavailable outside Linux; it never represents a successful
+// emulated containment domain.
+type RuntimeCPURoot struct{}
+
+// RuntimeCPURun cannot be constructed successfully on this platform.
+type RuntimeCPURun struct{}
+
+func OpenRuntimeCPURoot(string) (*RuntimeCPURoot, error) {
+	return nil, ErrRuntimeCPUUnsupported
+}
+
+func (*RuntimeCPURoot) CreateRun(RuntimeCPURunSpec) (*RuntimeCPURun, error) {
+	return nil, ErrRuntimeCPUUnsupported
+}
+
+func (*RuntimeCPURoot) RecoverRun(RuntimeCPUReceipt) (*RuntimeCPURun, error) {
+	return nil, ErrRuntimeCPUUnsupported
+}
+
+func (*RuntimeCPURoot) Receipt() RuntimeCPUReceipt { return RuntimeCPUReceipt{} }
+
+func (*RuntimeCPURoot) Close() error { return ErrRuntimeCPUUnsupported }
+
+func (*RuntimeCPURun) Receipt() RuntimeCPUReceipt { return RuntimeCPUReceipt{} }
+
+func (*RuntimeCPURun) Start(*exec.Cmd) error { return ErrRuntimeCPUUnsupported }
+
+func (*RuntimeCPURun) Placement() (RuntimeCPUPlacement, error) {
+	return RuntimeCPUPlacement{}, ErrRuntimeCPUUnsupported
+}
+
+func (*RuntimeCPURun) Status() (RuntimeCPUStatus, error) {
+	return RuntimeCPUStatus{}, ErrRuntimeCPUUnsupported
+}
+
+func (*RuntimeCPURun) Retire() error { return ErrRuntimeCPUUnsupported }
+
+func (*RuntimeCPURun) Close() error { return ErrRuntimeCPUUnsupported }

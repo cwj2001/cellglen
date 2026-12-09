@@ -1,0 +1,47 @@
+{
+  "listen": "0.0.0.0:8443",
+  "dataDir": "/srv/cellglen/controller-a/data",
+  "postgresDsnFile": "/srv/cellglen/private/postgres.dsn",
+  "postgresSchema": "cellglen",
+  "templateId": "agent-base",
+  "managementBodyTimeoutSeconds": 0,
+  "defaultTimeoutSeconds": 300,
+  "maxTimeoutSeconds": 300,
+  "maxInstances": 1,
+  "maxSnapshots": 1,
+  "worker": {
+    "firecracker": "/srv/cellglen/bin/firecracker",
+    "kernel": "/srv/cellglen/runtime/vmlinux",
+    "helper": "/srv/cellglen/bin/vmm-helper",
+    "templateDir": "/srv/cellglen/templates/agent-base",
+    "home": "/srv/cellglen/node-a/runtime",
+    "cpuCount": 1,
+    "memoryMB": 512,
+    "diskSizeMB": 1024,
+    "operationTimeoutSeconds": 60
+  },
+  "apiKeySha256": "REPLACE_WITH_SHA256_HEX_OF_EXACT_ISSUED_RAW_KEY_BYTES",
+  "storageBindings": [],
+  "defaultStorageBindingID": "",
+  "clusterId": "example-cluster",
+  "controllerIdentity": "controller-a",
+  "tls": {
+    "certFile": "/srv/cellglen/private/controller-cert.pem",
+    "keyFile": "/srv/cellglen/private/controller-key.pem",
+    "caFile": "/srv/cellglen/private/role-ca.pem"
+  },
+  "nodes": [
+    {
+      "id": "node-a",
+      "address": "https://node-a.example.test:9443",
+      "templateId": "agent-base",
+      "cpuCount": 1,
+      "memoryMB": 512,
+      "diskSizeMB": 1024,
+      "maxInstances": 1,
+      "portMin": 24000,
+      "portMax": 24000
+    }
+  ],
+  "nodeLeaseSeconds": 15
+}

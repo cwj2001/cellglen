@@ -1,0 +1,200 @@
+package firecracker
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"math"
+	"net/netip"
+	"os"
+	"os/user"
+	"path/filepath"
+	"slices"
+	"strconv"
+
+	"github.com/cwj2001/cellglen/internal/egress"
+	"golang.org/x/sys/unix"
+)
+
+// JailConfigPath is the operator-owned VMM identity range. It is the single
+// authority for jailed VMM UIDs: the privileged helper derives each run's UID
+// from it and the node resource ledger accepts exactly that range.
+var JailConfigPath = "/etc/cellglen/vmm-helper.json"
+
+// RestoreInputMode is the mode of snapshot files a jailed VMM restores from.
+// The VMM UID reads them through its read-only bind; host-wide privacy comes
+// from the node's 0700 Home, which no other UID can traverse.
+const RestoreInputMode = 0o644
+
+// JailConfig is operator-owned. UIDs are derived from it, never from argv,
+// because the caller is the unprivileged node agent.
+type JailConfig struct {
+	UIDBase          int                `json:"uidBase"`
+	Slots            int                `json:"slots"`
+	NodeUID          int                `json:"nodeUID"`
+	Home             string             `json:"home"`
+	Firecracker      string             `json:"firecracker"`
+	Kernel           string             `json:"kernel"`
+	CgroupRoot       string             `json:"cgroupRoot"`
+	StateDir         string             `json:"stateDir"`
+	MaxCaptureMiB    int64              `json:"maxCaptureMiB"`
+	ControlAddresses []netip.Addr       `json:"controlAddresses"`
+	Egress           egress.Ceiling     `json:"egress,omitzero"`
+	NetworkIPv6      *RoutedIPv6        `json:"networkIPv6,omitempty"`
+	EgressAudit      *EgressAuditConfig `json:"egressAudit,omitempty"`
+}
+
+func LoadJailConfig(path string) (JailConfig, error) {
+	var c JailConfig
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return c, errors.New("vmm-helper config unavailable: " + path)
+	}
+	defer f.Close()
+	var st unix.Stat_t
+	if unix.Fstat(int(f.Fd()), &st) != nil || st.Uid != 0 || st.Mode&0o022 != 0 || st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return c, errors.New("vmm-helper config must be a root-owned regular file not writable by others")
+	}
+	data, readErr := io.ReadAll(io.LimitReader(f, NetworkInputLimit+1))
+	if readErr != nil {
+		return c, errors.New("vmm-helper config unreadable")
+	}
+	c, err = DecodeJailConfig(data)
+	if err != nil {
+		return c, errors.New("vmm-helper config invalid")
+	}
+	return c, nil
+}
+
+// RoutedIPv6 assigns one /64 guest subnet and one /127 uplink per slot. The
+// operator supplies upstream return routing; no NAT66 or guest RA is invented.
+type RoutedIPv6 struct {
+	GuestPrefix  netip.Prefix `json:"guestPrefix"`
+	UplinkPrefix netip.Prefix `json:"uplinkPrefix"`
+}
+
+type EgressAuditConfig struct {
+	Group                 uint16 `json:"group"`
+	DeniedEventsPerSecond uint32 `json:"deniedEventsPerSecond"`
+}
+
+func (c JailConfig) AuditSettings() EgressAuditConfig {
+	if c.EgressAudit == nil {
+		return EgressAuditConfig{Group: 42, DeniedEventsPerSecond: 100}
+	}
+	return *c.EgressAudit
+}
+
+func DecodeJailConfig(data []byte) (JailConfig, error) {
+	fields, err := objectFields(data, "uidBase", "slots", "nodeUID", "home", "firecracker", "kernel", "cgroupRoot", "stateDir", "maxCaptureMiB", "egress", "networkIPv6", "egressAudit", "controlAddresses")
+	if err != nil {
+		return JailConfig{}, err
+	}
+	var c JailConfig
+	if json.Unmarshal(data, &c) != nil {
+		return JailConfig{}, errors.New("invalid helper configuration")
+	}
+	c.ControlAddresses, err = c.ControlInventory()
+	if err != nil {
+		return JailConfig{}, err
+	}
+	c.Egress = egress.Ceiling{Version: egress.SchemaVersion, Mode: egress.Deny}
+	if raw, ok := fields["egress"]; ok {
+		c.Egress, err = egress.DecodeCeiling(raw)
+		if err != nil {
+			return JailConfig{}, err
+		}
+	}
+	if raw, ok := fields["networkIPv6"]; ok {
+		if _, err = objectFields(raw, "guestPrefix", "uplinkPrefix"); err != nil {
+			return JailConfig{}, err
+		}
+	}
+	if raw, ok := fields["egressAudit"]; ok {
+		if _, err = objectFields(raw, "group", "deniedEventsPerSecond"); err != nil {
+			return JailConfig{}, err
+		}
+		a := c.AuditSettings()
+		if a.Group == 0 || a.DeniedEventsPerSecond == 0 || a.DeniedEventsPerSecond > 10000 {
+			return JailConfig{}, errors.New("invalid NFLOG audit budget")
+		}
+	}
+	if c.Egress.IPv6.Enabled != (c.NetworkIPv6 != nil) {
+		return JailConfig{}, errors.New("IPv6 requires explicit routed prefixes")
+	}
+	if c.NetworkIPv6 != nil {
+		g, u := c.NetworkIPv6.GuestPrefix, c.NetworkIPv6.UplinkPrefix
+		if !g.IsValid() || !u.IsValid() || !g.Addr().Is6() || !u.Addr().Is6() || g.Addr().Is4In6() || u.Addr().Is4In6() || g != g.Masked() || u != u.Masked() || g.Bits() < 16 || g.Bits() > 48 || u.Bits() < 64 || u.Bits() > 112 || g.Overlaps(u) || !g.Addr().IsGlobalUnicast() || !u.Addr().IsGlobalUnicast() {
+			return JailConfig{}, errors.New("invalid routed IPv6 prefixes")
+		}
+	}
+	if !c.validRange() || !c.validPaths() {
+		return JailConfig{}, errors.New("invalid helper authority")
+	}
+	if _, err := c.CaptureLimitBytes(); err != nil {
+		return JailConfig{}, err
+	}
+	return c, nil
+}
+
+// ControlInventory is operator-owned numeric identity for every controller,
+// node-management and data-gateway endpoint. Missing inventory is not an empty
+// protected set; callers must keep admission closed until it is available.
+func (c JailConfig) ControlInventory() ([]netip.Addr, error) {
+	if len(c.ControlAddresses) == 0 || len(c.ControlAddresses) > 64 {
+		return nil, errors.New("complete controlAddresses inventory required (1..64 addresses)")
+	}
+	addresses := slices.Clone(c.ControlAddresses)
+	for i, address := range addresses {
+		if !address.IsValid() || address.Zone() != "" || address.IsUnspecified() || address.IsMulticast() {
+			return nil, errors.New("invalid control endpoint address")
+		}
+		addresses[i] = address.Unmap()
+	}
+	slices.SortFunc(addresses, netip.Addr.Compare)
+	return slices.Compact(addresses), nil
+}
+
+// CaptureLimitBytes is the combined logical-size limit for memory and state.
+func (c JailConfig) CaptureLimitBytes() (int64, error) {
+	if c.MaxCaptureMiB < 1 || c.MaxCaptureMiB > math.MaxInt64/(1<<20) {
+		return 0, errors.New("vmm-helper maxCaptureMiB must be a positive, non-overflowing MiB limit")
+	}
+	return c.MaxCaptureMiB * (1 << 20), nil
+}
+
+func (c JailConfig) validPaths() bool {
+	if c.NodeUID <= 0 || c.Owns(uint32(c.NodeUID)) {
+		return false
+	}
+	for _, p := range []string{c.Home, c.Firecracker, c.Kernel, c.CgroupRoot, c.StateDir} {
+		if !filepath.IsAbs(p) || filepath.Clean(p) != p || p == "/" {
+			return false
+		}
+	}
+	return true
+}
+
+// validRange keeps VMM UIDs clear of system and login accounts and inside the
+// kernel's UID space.
+func (c JailConfig) validRange() bool {
+	return c.UIDBase >= 100000 && c.Slots >= 1 && c.Slots <= 32767 && c.UIDBase <= (1<<31-2)-c.Slots
+}
+
+// vmmUID maps a live network slot to its dedicated VMM identity. A slot has
+// one live VM at a time, so a UID never spans two tenants.
+func (c JailConfig) VMMUID(index int) (int, error) {
+	if index < 1 || index > c.Slots {
+		return 0, errors.New("network slot outside configured VMM UID range")
+	}
+	uid := c.UIDBase + index
+	if _, err := user.LookupId(strconv.Itoa(uid)); err == nil {
+		return 0, errors.New("VMM UID is assigned to an existing account")
+	}
+	return uid, nil
+}
+
+// Owns reports whether uid is a jailed VMM identity in the configured range.
+func (c JailConfig) Owns(uid uint32) bool {
+	return int64(uid) > int64(c.UIDBase) && int64(uid) <= int64(c.UIDBase)+int64(c.Slots)
+}

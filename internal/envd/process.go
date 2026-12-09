@@ -1,0 +1,1262 @@
+// Copyright 2026 CellGlen contributors.
+// SPDX-License-Identifier: Apache-2.0
+
+package envd
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	processKeepAliveInterval = 5 * time.Second
+	maxSubscriberQueueEvents = 4096
+)
+
+type eventSubscriber struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	queue  []ProcessEvent
+	closed bool
+}
+
+func newEventSubscriber() *eventSubscriber {
+	sub := &eventSubscriber{}
+	sub.cond = sync.NewCond(&sub.mu)
+	return sub
+}
+
+func (s *eventSubscriber) Push(ev ProcessEvent) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	// Always retain terminal End events even under extreme backpressure.
+	if len(s.queue) < maxSubscriberQueueEvents || ev.End != nil {
+		s.queue = append(s.queue, ev)
+		s.cond.Signal()
+	}
+	s.mu.Unlock()
+}
+
+func (s *eventSubscriber) Close() {
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		s.cond.Broadcast()
+	}
+	s.mu.Unlock()
+}
+
+func (s *eventSubscriber) Next(ctx context.Context) (ProcessEvent, bool, error) {
+	stopWatch := context.AfterFunc(ctx, func() {
+		s.mu.Lock()
+		s.cond.Broadcast()
+		s.mu.Unlock()
+	})
+	defer stopWatch()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for len(s.queue) == 0 && !s.closed && ctx.Err() == nil {
+		s.cond.Wait()
+	}
+	if len(s.queue) > 0 {
+		ev := s.queue[0]
+		s.queue[0] = ProcessEvent{}
+		s.queue = s.queue[1:]
+		return ev, true, nil
+	}
+	if ctx.Err() != nil {
+		return ProcessEvent{}, false, ctx.Err()
+	}
+	return ProcessEvent{}, false, nil
+}
+
+type managedProcess struct {
+	pid     uint32
+	tag     *string
+	config  *ProcessConfig
+	isPTY   bool
+	cmd     *exec.Cmd
+	stdinMu sync.Mutex
+	stdin   io.WriteCloser
+	ptyFile *os.File
+	cancel  context.CancelFunc
+	ownPgrp bool
+	doneCh  chan struct{}
+
+	subMu       sync.Mutex
+	subscribers map[*eventSubscriber]struct{}
+	finished    bool
+	endEvent    *ProcessEndEvent
+}
+
+func (p *managedProcess) subscribe() (*eventSubscriber, *ProcessEndEvent) {
+	p.subMu.Lock()
+	defer p.subMu.Unlock()
+	if p.finished {
+		return nil, p.endEvent
+	}
+	sub := newEventSubscriber()
+	p.subscribers[sub] = struct{}{}
+	return sub, nil
+}
+
+func (p *managedProcess) unsubscribe(sub *eventSubscriber) {
+	if sub == nil {
+		return
+	}
+	p.subMu.Lock()
+	delete(p.subscribers, sub)
+	p.subMu.Unlock()
+	sub.Close()
+}
+
+func (p *managedProcess) broadcast(ev ProcessEvent) {
+	p.subMu.Lock()
+	if p.finished {
+		p.subMu.Unlock()
+		return
+	}
+	subs := make([]*eventSubscriber, 0, len(p.subscribers))
+	for sub := range p.subscribers {
+		subs = append(subs, sub)
+	}
+	p.subMu.Unlock()
+	for _, sub := range subs {
+		sub.Push(ev)
+	}
+}
+
+func (p *managedProcess) finish(end *ProcessEndEvent) {
+	p.subMu.Lock()
+	if p.finished {
+		p.subMu.Unlock()
+		return
+	}
+	p.finished = true
+	p.endEvent = end
+	subs := make([]*eventSubscriber, 0, len(p.subscribers))
+	for sub := range p.subscribers {
+		subs = append(subs, sub)
+	}
+	p.subscribers = nil
+	p.subMu.Unlock()
+
+	ev := ProcessEvent{End: end}
+	for _, sub := range subs {
+		sub.Push(ev)
+		sub.Close()
+	}
+	close(p.doneCh)
+}
+
+func (p *managedProcess) writeInput(data []byte) error {
+	p.stdinMu.Lock()
+	defer p.stdinMu.Unlock()
+	if p.isPTY {
+		if p.ptyFile == nil {
+			return newConnectError(connectFailedPrecondition, "PTY is closed")
+		}
+		_, err := p.ptyFile.Write(data)
+		if err != nil {
+			return newConnectError(connectFailedPrecondition, "failed to write PTY input")
+		}
+		return nil
+	}
+	if p.stdin == nil {
+		return newConnectError(connectFailedPrecondition, "stdin is disabled or closed")
+	}
+	_, err := p.stdin.Write(data)
+	if err != nil {
+		return newConnectError(connectFailedPrecondition, "failed to write stdin")
+	}
+	return nil
+}
+
+func (p *managedProcess) closeStdin() error {
+	p.stdinMu.Lock()
+	defer p.stdinMu.Unlock()
+	if p.isPTY {
+		return newConnectError(connectFailedPrecondition, "cannot close stdin on PTY process")
+	}
+	if p.stdin == nil {
+		return nil
+	}
+	err := p.stdin.Close()
+	p.stdin = nil
+	if err != nil {
+		return newConnectError(connectInternal, "failed to close stdin")
+	}
+	return nil
+}
+
+func (p *managedProcess) resize(cols, rows uint32) error {
+	p.stdinMu.Lock()
+	defer p.stdinMu.Unlock()
+	if !p.isPTY || p.ptyFile == nil {
+		return newConnectError(connectFailedPrecondition, "process does not have a PTY")
+	}
+	if err := resizePTY(p.ptyFile, cols, rows); err != nil {
+		return newConnectError(connectInternal, "failed to resize PTY")
+	}
+	return nil
+}
+
+func (p *managedProcess) sendSignal(sig syscall.Signal) error {
+	target := int(p.pid)
+	if sig == syscall.SIGKILL && p.ownPgrp {
+		target = -int(p.pid)
+	}
+	if err := unix.Kill(target, sig); err != nil {
+		if target < 0 && !errors.Is(err, unix.ESRCH) {
+			if err2 := unix.Kill(int(p.pid), sig); err2 == nil {
+				return nil
+			} else if errors.Is(err2, unix.ESRCH) {
+				return newConnectError(connectNotFound, "process not found")
+			}
+		}
+		if errors.Is(err, unix.ESRCH) {
+			return newConnectError(connectNotFound, "process not found")
+		}
+		return newConnectError(connectInternal, "failed to signal process")
+	}
+	return nil
+}
+
+type processManager struct {
+	mu      sync.RWMutex
+	spawnMu sync.RWMutex
+	byPID   map[uint32]*managedProcess
+	byTag   map[string]*managedProcess
+	cgroups *cgroupManager
+}
+
+func newProcessManager(cg *cgroupManager) *processManager {
+	return &processManager{
+		byPID:   make(map[uint32]*managedProcess),
+		byTag:   make(map[string]*managedProcess),
+		cgroups: cg,
+	}
+}
+
+func (pm *processManager) lookup(sel *ProcessSelector) (*managedProcess, error) {
+	if sel == nil {
+		return nil, newConnectError(connectInvalidArgument, "missing process selector")
+	}
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	if sel.PID != nil {
+		p, ok := pm.byPID[*sel.PID]
+		if !ok {
+			return nil, newConnectError(connectNotFound, "process not found")
+		}
+		return p, nil
+	}
+	if sel.Tag != nil && *sel.Tag != "" {
+		p, ok := pm.byTag[*sel.Tag]
+		if !ok {
+			return nil, newConnectError(connectNotFound, "process not found")
+		}
+		return p, nil
+	}
+	return nil, newConnectError(connectInvalidArgument, "empty process selector")
+}
+
+func (pm *processManager) list() []*ProcessInfo {
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	out := make([]*ProcessInfo, 0, len(pm.byPID))
+	for _, p := range pm.byPID {
+		out = append(out, &ProcessInfo{
+			Config: p.config,
+			PID:    p.pid,
+			Tag:    p.tag,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].PID < out[j].PID })
+	return out
+}
+
+func (pm *processManager) remove(p *managedProcess) {
+	pm.mu.Lock()
+	if cur, ok := pm.byPID[p.pid]; ok && cur == p {
+		delete(pm.byPID, p.pid)
+	}
+	if p.tag != nil && *p.tag != "" {
+		if cur, ok := pm.byTag[*p.tag]; ok && cur == p {
+			delete(pm.byTag, *p.tag)
+		}
+	}
+	pm.mu.Unlock()
+}
+
+func (pm *processManager) shutdownAll() {
+	pm.mu.RLock()
+	procs := make([]*managedProcess, 0, len(pm.byPID))
+	for _, p := range pm.byPID {
+		procs = append(procs, p)
+	}
+	pm.mu.RUnlock()
+	for _, p := range procs {
+		if p.cancel != nil {
+			p.cancel()
+		}
+		_ = p.sendSignal(syscall.SIGKILL)
+	}
+}
+
+// reapOrphanedZombies reaps untracked orphaned grandchildren when envd runs as PID 1.
+// Acquires spawnMu exclusively so a newly started child cannot be reaped before
+// startProcess inserts its PID into byPID.
+func (pm *processManager) reapOrphanedZombies() {
+	if os.Getpid() != 1 {
+		return
+	}
+	pm.reapOrphanedZombiesIn("/proc", func(pid int) {
+		var ws unix.WaitStatus
+		_, _ = unix.Wait4(pid, &ws, unix.WNOHANG, nil)
+	})
+}
+
+func (pm *processManager) reapOrphanedZombiesIn(procRoot string, reapFn func(int)) {
+	pm.spawnMu.Lock()
+	defer pm.spawnMu.Unlock()
+
+	entries, err := os.ReadDir(procRoot)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		pidNum, ok := parseUint32Strict(e.Name())
+		if !ok || pidNum <= 1 {
+			continue
+		}
+		pm.mu.RLock()
+		_, managed := pm.byPID[pidNum]
+		pm.mu.RUnlock()
+		if managed {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(procRoot, e.Name(), "stat"))
+		if err != nil {
+			continue
+		}
+		s := string(raw)
+		idx := strings.LastIndexByte(s, ')')
+		if idx < 0 || idx+2 >= len(s) {
+			continue
+		}
+		fields := strings.Fields(s[idx+2:])
+		if len(fields) >= 2 && fields[0] == "Z" && fields[1] == "1" {
+			reapFn(int(pidNum))
+		}
+	}
+}
+
+func buildProcessEnv(cfg *ProcessConfig, u UserInfo, defaults map[string]string, isPTY bool) []string {
+	// Non-nil empty slice guarantees os/exec never falls back to envd's environment.
+	if cfg.ClearEnv {
+		env := make([]string, 0, len(cfg.Envs))
+		keys := make([]string, 0, len(cfg.Envs))
+		for k := range cfg.Envs {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			env = append(env, k+"="+cfg.Envs[k])
+		}
+		return env
+	}
+
+	merged := make(map[string]string, len(defaults)+len(cfg.Envs)+5)
+	merged["PATH"] = os.Getenv("PATH")
+	merged["HOME"] = u.HomeDir
+	merged["USER"] = u.Username
+	merged["LOGNAME"] = u.Username
+	if isPTY {
+		merged["TERM"] = "xterm-256color"
+	}
+	for k, v := range defaults {
+		merged[k] = v
+	}
+	for k, v := range cfg.Envs {
+		merged[k] = v
+	}
+	keys := make([]string, 0, len(merged))
+	for k := range merged {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	env := make([]string, 0, len(keys))
+	for _, k := range keys {
+		env = append(env, k+"="+merged[k])
+	}
+	return env
+}
+
+func lookupExecutableInPATH(name string, env []string) string {
+	if strings.ContainsRune(name, '/') {
+		return name
+	}
+	pathVal := ""
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "PATH="); ok {
+			pathVal = v
+		}
+	}
+	for _, dir := range filepath.SplitList(pathVal) {
+		if dir == "" {
+			dir = "."
+		}
+		candidate := filepath.Join(dir, name)
+		info, err := os.Stat(candidate)
+		if err == nil && !info.IsDir() && info.Mode().Perm()&0o111 != 0 {
+			return candidate
+		}
+	}
+	return name
+}
+
+type startProcessOpts struct {
+	user          UserInfo
+	defaultDirs   string
+	defaultEnvs   map[string]string
+	req           *StartRequest
+	procCtx       context.Context
+	procCancel    context.CancelFunc
+	ownPgrpCancel bool
+}
+
+func (pm *processManager) startProcess(opts startProcessOpts) (*managedProcess, *eventSubscriber, error) {
+	req := opts.req
+	if req == nil || req.Process == nil || req.Process.Cmd == "" {
+		if opts.procCancel != nil {
+			opts.procCancel()
+		}
+		return nil, nil, newConnectError(connectInvalidArgument, "missing process command")
+	}
+	cfg := req.Process
+	isPTY := req.PTY != nil
+
+	cwdRaw := ""
+	if cfg.Cwd != nil {
+		cwdRaw = *cfg.Cwd
+	}
+	cwd, err := resolvePath(cwdRaw, opts.defaultDirs, opts.user.HomeDir)
+	if err != nil {
+		if opts.procCancel != nil {
+			opts.procCancel()
+		}
+		return nil, nil, newConnectError(connectInvalidArgument, "invalid cwd")
+	}
+
+	env := buildProcessEnv(cfg, opts.user, opts.defaultEnvs, isPTY)
+	exePath := cfg.Cmd
+	if !cfg.ClearEnv {
+		exePath = lookupExecutableInPATH(cfg.Cmd, env)
+	}
+
+	sysAttr := &syscall.SysProcAttr{}
+	if os.Geteuid() == 0 {
+		sysAttr.Credential = &syscall.Credential{
+			Uid:    opts.user.UID,
+			Gid:    opts.user.GID,
+			Groups: opts.user.Groups,
+		}
+	}
+
+	// Place non-_system processes into the appropriate workload cgroup so
+	// /freeze pauses tenant workloads without affecting _system operations.
+	isSystem := req.Tag != nil && *req.Tag == "_system"
+	cgFD := -1
+	cgDir := ""
+	cgCleanup := func() {}
+	if !isSystem && pm.cgroups != nil {
+		kind := cgroupUser
+		if isPTY {
+			kind = cgroupPTY
+		}
+		cgFD, cgDir, cgCleanup = pm.cgroups.openCgroupFD(kind)
+		if cgFD >= 0 {
+			sysAttr.UseCgroupFD = true
+			sysAttr.CgroupFD = cgFD
+		}
+	}
+	defer cgCleanup()
+
+	var (
+		ptyMaster *os.File
+		ptySlave  *os.File
+		stdinR    *os.File
+		stdinW    *os.File
+		stdoutR   *os.File
+		stdoutW   *os.File
+		stderrR   *os.File
+		stderrW   *os.File
+	)
+
+	cleanupFDs := func() {
+		if ptyMaster != nil {
+			_ = ptyMaster.Close()
+		}
+		if ptySlave != nil {
+			_ = ptySlave.Close()
+		}
+		if stdinR != nil {
+			_ = stdinR.Close()
+		}
+		if stdinW != nil {
+			_ = stdinW.Close()
+		}
+		if stdoutR != nil {
+			_ = stdoutR.Close()
+		}
+		if stdoutW != nil {
+			_ = stdoutW.Close()
+		}
+		if stderrR != nil {
+			_ = stderrR.Close()
+		}
+		if stderrW != nil {
+			_ = stderrW.Close()
+		}
+	}
+
+	if isPTY {
+		var cols, rows uint32
+		if req.PTY.Size != nil {
+			cols = req.PTY.Size.Cols
+			rows = req.PTY.Size.Rows
+		}
+		ptyMaster, ptySlave, err = openPTY(cols, rows, opts.user)
+		if err != nil {
+			if opts.procCancel != nil {
+				opts.procCancel()
+			}
+			return nil, nil, newConnectError(connectInternal, "failed to open PTY")
+		}
+		sysAttr.Setsid = true
+		sysAttr.Setctty = true
+		sysAttr.Ctty = 0
+	} else {
+		sysAttr.Setpgid = true
+		enableStdin := req.Stdin == nil || *req.Stdin
+		if enableStdin {
+			stdinR, stdinW, err = os.Pipe()
+			if err != nil {
+				cleanupFDs()
+				if opts.procCancel != nil {
+					opts.procCancel()
+				}
+				return nil, nil, newConnectError(connectInternal, "failed to create stdin pipe")
+			}
+		}
+		stdoutR, stdoutW, err = os.Pipe()
+		if err != nil {
+			cleanupFDs()
+			if opts.procCancel != nil {
+				opts.procCancel()
+			}
+			return nil, nil, newConnectError(connectInternal, "failed to create stdout pipe")
+		}
+		stderrR, stderrW, err = os.Pipe()
+		if err != nil {
+			cleanupFDs()
+			if opts.procCancel != nil {
+				opts.procCancel()
+			}
+			return nil, nil, newConnectError(connectInternal, "failed to create stderr pipe")
+		}
+	}
+
+	buildCmd := func(useCgroup bool) *exec.Cmd {
+		c := exec.Command(exePath, cfg.Args...)
+		c.Dir = cwd
+		c.Env = env
+		attr := *sysAttr
+		if !useCgroup {
+			attr.UseCgroupFD = false
+			attr.CgroupFD = 0
+		}
+		c.SysProcAttr = &attr
+		if isPTY {
+			c.Stdin = ptySlave
+			c.Stdout = ptySlave
+			c.Stderr = ptySlave
+		} else {
+			if stdinR != nil {
+				c.Stdin = stdinR
+			}
+			c.Stdout = stdoutW
+			c.Stderr = stderrW
+		}
+		return c
+	}
+
+	// Hold spawnMu.RLock across cmd.Start() and pm.byPID registration so the
+	// PID-1 orphan zombie reaper cannot Wait4 a fast-exiting managed child
+	// before it is registered in pm.byPID.
+	pm.spawnMu.RLock()
+	spawnLocked := true
+	unlockSpawn := func() {
+		if spawnLocked {
+			spawnLocked = false
+			pm.spawnMu.RUnlock()
+		}
+	}
+	defer unlockSpawn()
+
+	cmd := buildCmd(sysAttr.UseCgroupFD)
+	if err := cmd.Start(); err != nil {
+		// Retry with a fresh *exec.Cmd without CLONE_INTO_CGROUP if the kernel
+		// rejected UseCgroupFD (Go's exec.Cmd cannot be started twice).
+		if sysAttr.UseCgroupFD {
+			cmd = buildCmd(false)
+			err = cmd.Start()
+			if err == nil && cgDir != "" && cmd.Process != nil {
+				_ = os.WriteFile(filepath.Join(cgDir, "cgroup.procs"), []byte(strconv.Itoa(cmd.Process.Pid)), 0o644)
+			}
+		}
+		if err != nil {
+			unlockSpawn()
+			cleanupFDs()
+			if opts.procCancel != nil {
+				opts.procCancel()
+			}
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, nil, newConnectError(connectNotFound, "executable not found")
+			}
+			return nil, nil, newConnectError(connectInternal, "failed to start process")
+		}
+	}
+
+	if ptySlave != nil {
+		_ = ptySlave.Close()
+		ptySlave = nil
+	}
+	if stdinR != nil {
+		_ = stdinR.Close()
+		stdinR = nil
+	}
+	if stdoutW != nil {
+		_ = stdoutW.Close()
+		stdoutW = nil
+	}
+	if stderrW != nil {
+		_ = stderrW.Close()
+		stderrW = nil
+	}
+
+	pid := uint32(cmd.Process.Pid)
+	var tagCopy *string
+	if req.Tag != nil && *req.Tag != "" {
+		v := *req.Tag
+		tagCopy = &v
+	}
+	cfgCopy := &ProcessConfig{
+		Cmd:      cfg.Cmd,
+		Args:     append([]string(nil), cfg.Args...),
+		Cwd:      &cwd,
+		ClearEnv: cfg.ClearEnv,
+	}
+	if len(cfg.Envs) > 0 {
+		cfgCopy.Envs = make(map[string]string, len(cfg.Envs))
+		for k, v := range cfg.Envs {
+			cfgCopy.Envs[k] = v
+		}
+	}
+
+	initialSub := newEventSubscriber()
+	var stdinCloser io.WriteCloser
+	if stdinW != nil {
+		stdinCloser = stdinW
+	}
+	proc := &managedProcess{
+		pid:         pid,
+		tag:         tagCopy,
+		config:      cfgCopy,
+		isPTY:       isPTY,
+		cmd:         cmd,
+		stdin:       stdinCloser,
+		ptyFile:     ptyMaster,
+		cancel:      opts.procCancel,
+		ownPgrp:     true,
+		doneCh:      make(chan struct{}),
+		subscribers: map[*eventSubscriber]struct{}{initialSub: {}},
+	}
+
+	pm.mu.Lock()
+	pm.byPID[pid] = proc
+	if tagCopy != nil {
+		pm.byTag[*tagCopy] = proc
+	}
+	pm.mu.Unlock()
+	unlockSpawn()
+
+	// Enforce process-level execution deadline or explicit cancellation.
+	var stopCtxCancel func() bool
+	if opts.procCtx != nil {
+		stopCtxCancel = context.AfterFunc(opts.procCtx, func() {
+			if proc.ownPgrp {
+				if err := unix.Kill(-int(pid), syscall.SIGKILL); err != nil && !errors.Is(err, unix.ESRCH) {
+					_ = unix.Kill(int(pid), syscall.SIGKILL)
+				}
+			} else {
+				_ = unix.Kill(int(pid), syscall.SIGKILL)
+			}
+		})
+	}
+
+	var ioWG sync.WaitGroup
+	if isPTY {
+		ioWG.Add(1)
+		go func() {
+			defer ioWG.Done()
+			buf := make([]byte, 32*1024)
+			for {
+				n, rErr := ptyMaster.Read(buf)
+				if n > 0 {
+					chunk := make([]byte, n)
+					copy(chunk, buf[:n])
+					proc.broadcast(ProcessEvent{Data: &ProcessDataEvent{PTY: chunk}})
+				}
+				if rErr != nil {
+					return
+				}
+			}
+		}()
+	} else {
+		ioWG.Add(2)
+		go func() {
+			defer ioWG.Done()
+			defer stdoutR.Close()
+			buf := make([]byte, 32*1024)
+			for {
+				n, rErr := stdoutR.Read(buf)
+				if n > 0 {
+					chunk := make([]byte, n)
+					copy(chunk, buf[:n])
+					proc.broadcast(ProcessEvent{Data: &ProcessDataEvent{Stdout: chunk}})
+				}
+				if rErr != nil {
+					return
+				}
+			}
+		}()
+		go func() {
+			defer ioWG.Done()
+			defer stderrR.Close()
+			buf := make([]byte, 32*1024)
+			for {
+				n, rErr := stderrR.Read(buf)
+				if n > 0 {
+					chunk := make([]byte, n)
+					copy(chunk, buf[:n])
+					proc.broadcast(ProcessEvent{Data: &ProcessDataEvent{Stderr: chunk}})
+				}
+				if rErr != nil {
+					return
+				}
+			}
+		}()
+	}
+
+	go func() {
+		waitErr := cmd.Wait()
+		if stopCtxCancel != nil {
+			stopCtxCancel()
+		}
+		if opts.procCancel != nil {
+			opts.procCancel()
+		}
+
+		// Allow pipe/PTY readers to drain remaining buffered kernel bytes before EndEvent.
+		ioDone := make(chan struct{})
+		go func() {
+			ioWG.Wait()
+			close(ioDone)
+		}()
+		if isPTY {
+			select {
+			case <-ioDone:
+			case <-time.After(150 * time.Millisecond):
+				proc.stdinMu.Lock()
+				if proc.ptyFile != nil {
+					_ = proc.ptyFile.Close()
+					proc.ptyFile = nil
+				}
+				proc.stdinMu.Unlock()
+				<-ioDone
+			}
+		} else {
+			select {
+			case <-ioDone:
+			case <-time.After(500 * time.Millisecond):
+				_ = stdoutR.Close()
+				_ = stderrR.Close()
+				<-ioDone
+			}
+		}
+
+		proc.stdinMu.Lock()
+		if proc.stdin != nil {
+			_ = proc.stdin.Close()
+			proc.stdin = nil
+		}
+		if proc.ptyFile != nil {
+			_ = proc.ptyFile.Close()
+			proc.ptyFile = nil
+		}
+		proc.stdinMu.Unlock()
+
+		end := buildEndEvent(cmd.ProcessState, waitErr)
+		pm.remove(proc)
+		proc.finish(end)
+	}()
+
+	return proc, initialSub, nil
+}
+
+func buildEndEvent(ps *os.ProcessState, waitErr error) *ProcessEndEvent {
+	end := &ProcessEndEvent{}
+	if ps != nil {
+		end.ExitCode = int32(ps.ExitCode())
+		end.Exited = ps.Exited()
+		end.Status = ps.String()
+	}
+	if waitErr != nil {
+		msg := waitErr.Error()
+		end.Error = &msg
+		if ps == nil {
+			end.ExitCode = -1
+			end.Status = msg
+		}
+	} else if end.ExitCode != 0 {
+		msg := fmt.Sprintf("exit status %d", end.ExitCode)
+		end.Error = &msg
+	}
+	return end
+}
+
+// ---- ConnectRPC process.Process HTTP handlers ----
+
+func (s *Server) handleProcessRPC(w http.ResponseWriter, r *http.Request, method string) {
+	if r.Method != http.MethodPost {
+		writeConnectUnaryError(w, newConnectError(connectInvalidArgument, "POST required"))
+		return
+	}
+	if !s.authorizeHTTP(r, "") {
+		writeConnectUnaryError(w, newConnectError(connectUnauthenticated, "invalid access token"))
+		return
+	}
+	u, err := s.resolveRPCUser(r)
+	if err != nil {
+		writeConnectUnaryError(w, newConnectError(connectUnauthenticated, "unknown user"))
+		return
+	}
+
+	switch method {
+	case "List":
+		s.rpcProcessList(w, r)
+	case "Start":
+		s.rpcProcessStart(w, r, u)
+	case "Connect":
+		s.rpcProcessConnect(w, r)
+	case "Update":
+		s.rpcProcessUpdate(w, r)
+	case "SendInput":
+		s.rpcProcessSendInput(w, r)
+	case "StreamInput":
+		s.rpcProcessStreamInput(w, r)
+	case "SendSignal":
+		s.rpcProcessSendSignal(w, r)
+	case "CloseStdin":
+		s.rpcProcessCloseStdin(w, r)
+	default:
+		writeConnectUnaryError(w, newConnectError(connectUnimplemented, "unknown process RPC"))
+	}
+}
+
+func (s *Server) rpcProcessList(w http.ResponseWriter, r *http.Request) {
+	codec, err := parseUnaryCodec(r)
+	if err != nil {
+		writeConnectUnaryError(w, err)
+		return
+	}
+	var req ListRequest
+	if err := readConnectUnaryBody(r, codec, &req); err != nil {
+		writeConnectUnaryError(w, err)
+		return
+	}
+	writeConnectUnaryResponse(w, codec, &ListResponse{Processes: s.procs.list()})
+}
+
+func (s *Server) rpcProcessStart(w http.ResponseWriter, r *http.Request, u UserInfo) {
+	codec, err := parseStreamCodec(r)
+	if err != nil {
+		writeConnectUnaryError(w, err)
+		return
+	}
+	streamTimeout, hasTimeout, err := parseConnectTimeout(r)
+	if err != nil {
+		writeConnectUnaryError(w, err)
+		return
+	}
+	defer r.Body.Close()
+
+	flags, payload, err := readConnectFrame(r.Body, r.Header.Get("Connect-Content-Encoding"))
+	if err != nil || flags&connectFlagEndStream != 0 {
+		sw := newConnectStreamWriter(w, codec)
+		_ = sw.End(newConnectError(connectInvalidArgument, "invalid StartRequest frame"))
+		return
+	}
+	var req StartRequest
+	if err := decodeMessage(codec, payload, &req); err != nil {
+		sw := newConnectStreamWriter(w, codec)
+		_ = sw.End(err)
+		return
+	}
+
+	// Process lifetime is governed by Start's Connect-Timeout-Ms (if set) or server
+	// shutdown, NOT by the caller disconnecting/aborting the HTTP stream.
+	// Give the process killer a small margin past the stream deadline so the
+	// caller consistently observes deadline_exceeded before SIGKILL termination.
+	var procCtx context.Context
+	var procCancel context.CancelFunc
+	if hasTimeout {
+		procCtx, procCancel = context.WithTimeout(s.shutdownCtx, streamTimeout+50*time.Millisecond)
+	} else {
+		procCtx, procCancel = context.WithCancel(s.shutdownCtx)
+	}
+
+	baseDir := s.resolveBaseDir(u)
+	proc, sub, err := s.procs.startProcess(startProcessOpts{
+		user:        u,
+		defaultDirs: baseDir,
+		defaultEnvs: s.copyDefaultEnvs(),
+		req:         &req,
+		procCtx:     procCtx,
+		procCancel:  procCancel,
+	})
+	sw := newConnectStreamWriter(w, codec)
+	if err != nil {
+		_ = sw.End(err)
+		return
+	}
+	defer proc.unsubscribe(sub)
+
+	streamCtx := r.Context()
+	var streamCancel context.CancelFunc
+	if hasTimeout {
+		streamCtx, streamCancel = context.WithTimeout(streamCtx, streamTimeout)
+		defer streamCancel()
+	}
+
+	s.streamProcessEvents(streamCtx, sw, proc.pid, sub, nil)
+}
+
+func (s *Server) rpcProcessConnect(w http.ResponseWriter, r *http.Request) {
+	codec, err := parseStreamCodec(r)
+	if err != nil {
+		writeConnectUnaryError(w, err)
+		return
+	}
+	streamCtx, cancel, err := withConnectTimeout(r.Context(), r)
+	if err != nil {
+		writeConnectUnaryError(w, err)
+		return
+	}
+	defer cancel()
+	defer r.Body.Close()
+
+	flags, payload, err := readConnectFrame(r.Body, r.Header.Get("Connect-Content-Encoding"))
+	if err != nil || flags&connectFlagEndStream != 0 {
+		sw := newConnectStreamWriter(w, codec)
+		_ = sw.End(newConnectError(connectInvalidArgument, "invalid ConnectRequest frame"))
+		return
+	}
+	var req ProcessSelectorRequest
+	if err := decodeMessage(codec, payload, &req); err != nil {
+		sw := newConnectStreamWriter(w, codec)
+		_ = sw.End(err)
+		return
+	}
+	proc, err := s.procs.lookup(req.Process)
+	sw := newConnectStreamWriter(w, codec)
+	if err != nil {
+		_ = sw.End(err)
+		return
+	}
+	sub, alreadyEnded := proc.subscribe()
+	if sub != nil {
+		defer proc.unsubscribe(sub)
+	}
+	s.streamProcessEvents(streamCtx, sw, proc.pid, sub, alreadyEnded)
+}
+
+func (s *Server) streamProcessEvents(ctx context.Context, sw *connectStreamWriter, pid uint32, sub *eventSubscriber, alreadyEnded *ProcessEndEvent) {
+	if err := sw.Send(&ProcessStreamResponse{Event: &ProcessEvent{Start: &ProcessStartEvent{PID: pid}}}); err != nil {
+		return
+	}
+	if alreadyEnded != nil {
+		_ = sw.Send(&ProcessStreamResponse{Event: &ProcessEvent{End: alreadyEnded}})
+		_ = sw.End(nil)
+		return
+	}
+
+	keepAlive := time.NewTicker(processKeepAliveInterval)
+	defer keepAlive.Stop()
+
+	type nextResult struct {
+		ev  ProcessEvent
+		ok  bool
+		err error
+	}
+	evCh := make(chan nextResult, 1)
+	readCtx, cancelRead := context.WithCancel(ctx)
+	defer cancelRead()
+
+	go func() {
+		defer close(evCh)
+		for {
+			ev, ok, err := sub.Next(readCtx)
+			select {
+			case evCh <- nextResult{ev: ev, ok: ok, err: err}:
+			case <-readCtx.Done():
+				return
+			}
+			if !ok || err != nil || ev.End != nil {
+				return
+			}
+		}
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				_ = sw.End(newConnectError(connectDeadlineExceeded, "process stream deadline exceeded"))
+			}
+			return
+		case <-keepAlive.C:
+			if err := sw.Send(&ProcessStreamResponse{Event: &ProcessEvent{KeepAlive: &KeepAliveEvent{}}}); err != nil {
+				return
+			}
+		case res, open := <-evCh:
+			if !open {
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					_ = sw.End(newConnectError(connectDeadlineExceeded, "process stream deadline exceeded"))
+				}
+				return
+			}
+			if res.err != nil {
+				if errors.Is(res.err, context.DeadlineExceeded) {
+					_ = sw.End(newConnectError(connectDeadlineExceeded, "process stream deadline exceeded"))
+				}
+				return
+			}
+			if !res.ok {
+				_ = sw.End(nil)
+				return
+			}
+			ev := res.ev
+			if err := sw.Send(&ProcessStreamResponse{Event: &ev}); err != nil {
+				return
+			}
+			if ev.End != nil {
+				_ = sw.End(nil)
+				return
+			}
+		}
+	}
+}
+
+func (s *Server) rpcProcessUpdate(w http.ResponseWriter, r *http.Request) {
+	codec, err := parseUnaryCodec(r)
+	if err != nil {
+		writeConnectUnaryError(w, err)
+		return
+	}
+	var req UpdateRequest
+	if err := readConnectUnaryBody(r, codec, &req); err != nil {
+		writeConnectUnaryError(w, err)
+		return
+	}
+	proc, err := s.procs.lookup(req.Process)
+	if err != nil {
+		writeConnectUnaryError(w, err)
+		return
+	}
+	if req.PTY != nil && req.PTY.Size != nil {
+		if err := proc.resize(req.PTY.Size.Cols, req.PTY.Size.Rows); err != nil {
+			writeConnectUnaryError(w, err)
+			return
+		}
+	}
+	writeConnectUnaryResponse(w, codec, &EmptyMessage{})
+}
+
+func (s *Server) rpcProcessSendInput(w http.ResponseWriter, r *http.Request) {
+	codec, err := parseUnaryCodec(r)
+	if err != nil {
+		writeConnectUnaryError(w, err)
+		return
+	}
+	var req SendInputRequest
+	if err := readConnectUnaryBody(r, codec, &req); err != nil {
+		writeConnectUnaryError(w, err)
+		return
+	}
+	proc, err := s.procs.lookup(req.Process)
+	if err != nil {
+		writeConnectUnaryError(w, err)
+		return
+	}
+	if req.Input == nil {
+		writeConnectUnaryError(w, newConnectError(connectInvalidArgument, "missing process input"))
+		return
+	}
+	var data []byte
+	if req.Input.PTY != nil {
+		data = req.Input.PTY
+	} else if req.Input.Stdin != nil {
+		data = req.Input.Stdin
+	}
+	if err := proc.writeInput(data); err != nil {
+		writeConnectUnaryError(w, err)
+		return
+	}
+	writeConnectUnaryResponse(w, codec, &EmptyMessage{})
+}
+
+func (s *Server) rpcProcessStreamInput(w http.ResponseWriter, r *http.Request) {
+	codec, err := parseStreamCodec(r)
+	if err != nil {
+		writeConnectUnaryError(w, err)
+		return
+	}
+	defer r.Body.Close()
+
+	compression := r.Header.Get("Connect-Content-Encoding")
+	sw := newConnectStreamWriter(w, codec)
+	var proc *managedProcess
+
+	for {
+		flags, payload, err := readConnectFrame(r.Body, compression)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			_ = sw.End(newConnectError(connectInvalidArgument, "invalid StreamInput frame"))
+			return
+		}
+		if flags&connectFlagEndStream != 0 {
+			break
+		}
+		var req StreamInputRequest
+		if err := decodeMessage(codec, payload, &req); err != nil {
+			_ = sw.End(err)
+			return
+		}
+		if req.Start != nil {
+			p, err := s.procs.lookup(req.Start.Process)
+			if err != nil {
+				_ = sw.End(err)
+				return
+			}
+			proc = p
+		} else if req.Data != nil {
+			if proc == nil {
+				_ = sw.End(newConnectError(connectFailedPrecondition, "StreamInput data before start"))
+				return
+			}
+			if req.Data.Input != nil {
+				var data []byte
+				if req.Data.Input.PTY != nil {
+					data = req.Data.Input.PTY
+				} else if req.Data.Input.Stdin != nil {
+					data = req.Data.Input.Stdin
+				}
+				if err := proc.writeInput(data); err != nil {
+					_ = sw.End(err)
+					return
+				}
+			}
+		}
+	}
+	_ = sw.Send(&EmptyMessage{})
+	_ = sw.End(nil)
+}
+
+func (s *Server) rpcProcessSendSignal(w http.ResponseWriter, r *http.Request) {
+	codec, err := parseUnaryCodec(r)
+	if err != nil {
+		writeConnectUnaryError(w, err)
+		return
+	}
+	var req SendSignalRequest
+	if err := readConnectUnaryBody(r, codec, &req); err != nil {
+		writeConnectUnaryError(w, err)
+		return
+	}
+	var sig syscall.Signal
+	switch req.Signal {
+	case SignalSIGTERM:
+		sig = syscall.SIGTERM
+	case SignalSIGKILL:
+		sig = syscall.SIGKILL
+	default:
+		writeConnectUnaryError(w, newConnectError(connectUnimplemented, "unsupported signal"))
+		return
+	}
+	proc, err := s.procs.lookup(req.Process)
+	if err != nil {
+		writeConnectUnaryError(w, err)
+		return
+	}
+	if err := proc.sendSignal(sig); err != nil {
+		writeConnectUnaryError(w, err)
+		return
+	}
+	writeConnectUnaryResponse(w, codec, &EmptyMessage{})
+}
+
+func (s *Server) rpcProcessCloseStdin(w http.ResponseWriter, r *http.Request) {
+	codec, err := parseUnaryCodec(r)
+	if err != nil {
+		writeConnectUnaryError(w, err)
+		return
+	}
+	var req ProcessSelectorRequest
+	if err := readConnectUnaryBody(r, codec, &req); err != nil {
+		writeConnectUnaryError(w, err)
+		return
+	}
+	proc, err := s.procs.lookup(req.Process)
+	if err != nil {
+		writeConnectUnaryError(w, err)
+		return
+	}
+	if err := proc.closeStdin(); err != nil {
+		writeConnectUnaryError(w, err)
+		return
+	}
+	writeConnectUnaryResponse(w, codec, &EmptyMessage{})
+}

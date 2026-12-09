@@ -1,0 +1,50 @@
+package checkpointstore
+
+import (
+	"net"
+	"net/url"
+	"path/filepath"
+	"strings"
+
+	"github.com/minio/minio-go/v7/pkg/s3utils"
+)
+
+// ValidateConfigFields checks only declared host-store fields; it does not read
+// credentials, system trust, a CA file, or contact the object backend.
+func ValidateConfigFields(config Config) error {
+	_, err := configFieldsEndpoint(config)
+	return err
+}
+
+func configFieldsEndpoint(config Config) (*url.URL, error) {
+	u, valid := endpointURL(config.Endpoint, config.AllowInsecureHTTP)
+	if !valid || s3utils.CheckValidBucketNameStrict(config.Bucket) != nil || config.Region == "" || config.MaxArchiveBytes < 1 || config.MaxArchiveBytes > 5*1024*1024*1024*1024 {
+		return nil, ErrInvalid
+	}
+	if u.Scheme == "http" && config.CAFile != "" {
+		return nil, ErrInvalid
+	}
+	// These are lexical checks only. The opening path still revalidates every
+	// held inode and parent at use time; no configured material is opened here.
+	for index, path := range []string{config.CredentialsFile, config.CAFile} {
+		if index == 1 && path == "" {
+			continue
+		}
+		if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
+			return nil, ErrPrivatePath
+		}
+	}
+	if config.Prefix != "" {
+		for _, part := range strings.Split(config.Prefix, "/") {
+			if !checkpointID.MatchString(part) {
+				return nil, ErrInvalid
+			}
+		}
+	}
+	for _, address := range config.Addresses {
+		if net.ParseIP(address) == nil {
+			return nil, ErrInvalid
+		}
+	}
+	return u, nil
+}

@@ -1,0 +1,10 @@
+CellGlen
+Copyright 2026 CellGlen contributors.
+
+This product includes software developed by CellGlen contributors
+(https://github.com/cwj2001/cellglen) and is licensed under the
+Apache License, Version 2.0. See LICENSE for the full license text.
+
+Third-party Go dependencies and separately obtained runtime components
+(such as Firecracker, Linux guest kernels, and guest packages) retain
+their own copyright, license, and attribution notices.

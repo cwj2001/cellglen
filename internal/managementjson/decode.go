@@ -1,0 +1,71 @@
+// Package managementjson bounds management input before operation acceptance.
+// It deliberately does not impose an execution or response deadline.
+package managementjson
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"time"
+)
+
+type allowanceKey struct{}
+
+// Allowance validates an explicitly selected deployment policy, without defaults.
+func Allowance(seconds int) (time.Duration, error) {
+	if seconds < 1 || uint64(seconds) > uint64((1<<63-1)/time.Second) {
+		return 0, errors.New("managementBodyTimeoutSeconds must be positive and representable as a duration")
+	}
+	return time.Duration(seconds) * time.Second, nil
+}
+
+// WithAllowance installs policy; the clock starts only when Decode reads input.
+func WithAllowance(r *http.Request, allowance time.Duration) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), allowanceKey{}, allowance))
+}
+
+// Decode reads exactly one JSON value and its final HTTP framing. On success the
+// read deadline is cleared before the caller can accept an effect. On failure an
+// HTTP/1 connection is not reusable, and its original deadline stays armed to
+// bound net/http's unread-body finalization. HTTP/2 keeps failures stream-local.
+// Callers retain their established, secret-free pre-acceptance rejection format.
+func Decode(w http.ResponseWriter, r *http.Request, value any, limit int64) (err error) {
+	controller := http.NewResponseController(w)
+	defer func() {
+		if err != nil && r.ProtoMajor == 1 {
+			r.Close = true
+			w.Header().Set("Connection", "close")
+			// Also stop unread-body finalization promptly on syntax/size errors.
+			// Never clear a failed input's deadline and start an unbounded drain.
+			_ = controller.SetReadDeadline(time.Now())
+		}
+	}()
+	allowance, _ := r.Context().Value(allowanceKey{}).(time.Duration)
+	if allowance <= 0 {
+		return errors.New("management input allowance unavailable")
+	}
+	deadline := time.Now().Add(allowance)
+	if err = controller.SetReadDeadline(deadline); err != nil {
+		return errors.New("management input deadline unavailable")
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err = decoder.Decode(value); err != nil {
+		return err
+	}
+	if err = decoder.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("request must contain exactly one JSON value")
+	}
+	// Buffered input can finish decoding after the wall-clock allowance. Never
+	// transfer an already-expired input budget into consequential dispatch.
+	if !time.Now().Before(deadline) {
+		return errors.New("management input allowance exceeded")
+	}
+	if err = controller.SetReadDeadline(time.Time{}); err != nil {
+		return errors.New("management input deadline reset unavailable")
+	}
+	return nil
+}

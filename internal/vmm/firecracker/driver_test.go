@@ -1,0 +1,262 @@
+package firecracker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+func testDriver(t *testing.T) Driver {
+	t.Helper()
+	dir := t.TempDir()
+	for name, script := range map[string]string{
+		"sudo":   "#!/bin/sh\n[ \"$1\" = -n ] || exit 1\nshift\nexec \"$@\"\n",
+		"helper": "#!/bin/sh\ncase $1 in\nstatus) printf '%s' \"$TEST_STATUS\";;\nlist) printf '%s' \"$TEST_LIST\";;\nkill|clean) [ \"$2\" = --id ] && [ \"$3\" = one ] || exit 1;;\n*) exit 1;;\nesac\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	t.Setenv("TEST_STATUS", `{"run":{},"alive":false,"slot":0}`)
+	t.Setenv("TEST_LIST", `[]`)
+	return Driver{Root: t.TempDir(), Helper: filepath.Join(dir, "helper")}
+}
+func TestIdentityAndHelperStatus(t *testing.T) {
+	r, alive, err := ProcessIdentity(os.Getpid())
+	if err != nil || !alive || r.StartTicks == 0 {
+		t.Fatalf("identity: %+v %v %v", r, alive, err)
+	}
+	d := testDriver(t)
+	b, _ := json.Marshal(Status{Run: r, Alive: true, Slot: 3})
+	t.Setenv("TEST_STATUS", string(b))
+	actual, alive, err := d.Alive("one")
+	if err != nil || !alive || actual != r {
+		t.Fatalf("status: %+v %v %v", actual, alive, err)
+	}
+	entries, _ := json.Marshal([]ListEntry{{ID: "one", Slot: 3, Run: r, Alive: true}, {ID: "dead", Slot: 4, Alive: false}})
+	t.Setenv("TEST_LIST", string(entries))
+	ids, err := d.List()
+	if err != nil || len(ids) != 1 || ids[0] != "one" {
+		t.Fatalf("list: %v %v", ids, err)
+	}
+	if err = d.Kill(context.Background(), "one"); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestDriverRejectsUnsafeIDs(t *testing.T) {
+	d := Driver{Root: t.TempDir()}
+	for _, id := range []string{"", "../foreign", "a/b", "a b"} {
+		if _, _, err := d.Alive(id); err == nil {
+			t.Fatalf("accepted %q", id)
+		}
+		if err := d.Kill(context.Background(), id); err == nil {
+			t.Fatalf("kill accepted %q", id)
+		}
+	}
+}
+func TestMissingRunIsNotAlive(t *testing.T) {
+	d := testDriver(t)
+	_, alive, err := d.Alive("missing")
+	if err != nil || alive {
+		t.Fatalf("missing: %v %v", alive, err)
+	}
+	ids, err := d.List()
+	if err != nil || len(ids) != 0 {
+		t.Fatalf("list %v %v", ids, err)
+	}
+}
+func TestDriverSnapshotIdentifiers(t *testing.T) {
+	d := Driver{Root: t.TempDir()}
+	dir := filepath.Join(d.Root, "snapshots", "capture")
+	if id, err := d.snapshotID(Snapshot{Mem: filepath.Join(dir, "snapshot.mem"), State: filepath.Join(dir, "snapshot.state")}); err != nil || id != "capture" {
+		t.Fatalf("snapshot: %q %v", id, err)
+	}
+	for _, s := range []Snapshot{{Mem: "/etc/shadow", State: "/etc/passwd"}, {Mem: filepath.Join(dir, "snapshot.mem"), State: filepath.Join(dir, "other.state")}} {
+		if _, err := d.snapshotID(s); err == nil {
+			t.Fatal("accepted non-identifier snapshot layout")
+		}
+	}
+}
+
+func TestDriverCanonicalTemplateSnapshotIdentifier(t *testing.T) {
+	d := Driver{Root: t.TempDir()}
+	id := "template-" + strings.Repeat("a", 64)
+	dir := filepath.Join(d.Root, "snapshots", id)
+	if got, err := d.snapshotID(Snapshot{Mem: filepath.Join(dir, "snapshot.mem"), State: filepath.Join(dir, "snapshot.state")}); err != nil || got != id {
+		t.Fatalf("full canonical template identity rejected: id=%q err=%v", got, err)
+	}
+	if _, err := d.vm(id); err == nil {
+		t.Fatal("snapshot exception broadened native VM identifiers")
+	}
+	for _, invalid := range []string{
+		strings.Repeat("a", 65), "template-" + strings.Repeat("a", 63),
+		"template-" + strings.Repeat("a", 65), "template-" + strings.Repeat("A", 64),
+		"template-" + strings.Repeat("g", 64), "../" + id, id + "/foreign",
+	} {
+		if _, err := d.snapshotDirID(filepath.Join(d.Root, "snapshots", invalid)); err == nil {
+			t.Fatalf("accepted unsupported snapshot identifier %q", invalid)
+		}
+	}
+}
+func TestKillIdentityRejectsRecycledIdentity(t *testing.T) {
+	r, _, err := ProcessIdentity(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.StartTicks++
+	if err = KillIdentity(r); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A signal delivered to the polling thread makes poll(2) fail with EINTR
+// even with a zero timeout. Liveness must not turn that into an error: the
+// helper treated it as "VMM exited" and failed healthy starts under load.
+func TestIdentityLivenessSurvivesSignalInterruption(t *testing.T) {
+	cmd := exec.Command("sleep", "600")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	tid := unix.Gettid()
+	pid := os.Getpid()
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				// SIGURG is the Go runtime's own preemption signal: handled,
+				// harmless, and enough to interrupt a blocking syscall.
+				_ = unix.Tgkill(pid, tid, unix.SIGURG)
+			}
+		}
+	}()
+	defer func() { close(stop); <-done }()
+	for i, deadline := 0, time.Now().Add(2*time.Second); time.Now().Before(deadline); i++ {
+		if _, alive, err := ProcessIdentity(cmd.Process.Pid); err != nil || !alive {
+			t.Fatalf("live process misreported after %d checks: alive=%v err=%v", i, alive, err)
+		}
+	}
+}
+
+func TestPollGroupExitBoundsSustainedInterruption(t *testing.T) {
+	for _, timeout := range []time.Duration{0, time.Millisecond} {
+		t.Run(timeout.String(), func(t *testing.T) {
+			calls, late := 0, 0
+			exited, err := pollGroupExitWith(-1, timeout, func(_ []unix.PollFd, milliseconds int) (int, error) {
+				calls++
+				if calls > 1001 {
+					return 0, errors.New("poll exceeded interruption bound")
+				}
+				if milliseconds == 0 {
+					late++
+				}
+				if calls == 1 && timeout > 0 {
+					time.Sleep(2 * timeout)
+				}
+				return 0, unix.EINTR
+			})
+			if exited || !errors.Is(err, unix.EINTR) || late > 1001 || calls < 1000 || calls > 1001 {
+				t.Fatalf("sustained interruption: exited=%v err=%v calls=%d zero-timeout=%d", exited, err, calls, late)
+			}
+		})
+	}
+}
+
+func TestPollGroupExitRetriesTransientInterruption(t *testing.T) {
+	calls := 0
+	exited, err := pollGroupExitWith(-1, 0, func(p []unix.PollFd, _ int) (int, error) {
+		calls++
+		if calls < 4 {
+			return 0, unix.EINTR
+		}
+		p[0].Revents = unix.POLLIN
+		return 1, nil
+	})
+	if err != nil || !exited || calls != 4 {
+		t.Fatalf("transient interruption: exited=%v err=%v calls=%d", exited, err, calls)
+	}
+}
+
+// init runs on the initial thread, unlike tests dispatched by testing's runner.
+func init() {
+	if os.Getenv("FC_TEST_EXIT_LEADER") != "1" {
+		return
+	}
+	runtime.LockOSThread()
+	go func() {
+		time.Sleep(30 * time.Second)
+		os.Exit(2)
+	}()
+	unix.RawSyscall(unix.SYS_EXIT, 0, 0, 0)
+	panic("thread exit returned")
+}
+
+func TestIdentityAndKillWithExitedLeader(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd.Env = append(os.Environ(), "FC_TEST_EXIT_LEADER=1")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", cmd.Process.Pid))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Fields(string(stat[strings.LastIndexByte(string(stat), ')')+1:]))[0] == "Z" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("initial thread did not exit")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	r, alive, err := ProcessIdentity(cmd.Process.Pid)
+	if err != nil || !alive {
+		t.Fatalf("live thread group with zombie leader: %+v alive=%v err=%v", r, alive, err)
+	}
+	fd, err := unix.PidfdOpen(r.PID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	if n, err := unix.Poll(poll, 0); err != nil || n != 0 {
+		t.Fatalf("worker exited before kill: n=%d err=%v", n, err)
+	}
+	if err = KillIdentity(r); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = unix.Poll(poll, 0); err != nil || poll[0].Revents&unix.POLLIN == 0 {
+		t.Fatalf("kill returned before whole group exited: events=%x err=%v", poll[0].Revents, err)
+	}
+	if actual, alive, err := ProcessIdentity(r.PID); err != nil || alive || actual != r {
+		t.Fatalf("unreaped exited group: %+v alive=%v err=%v", actual, alive, err)
+	}
+}
+
+func TestResumeRequiresInstalledNetworkReceipt(t *testing.T) {
+	d := testDriver(t)
+	if err := d.Resume(context.Background(), "one"); err == nil || !strings.Contains(err.Error(), "net-inspect") {
+		t.Fatalf("resume skipped enforcement proof: %v", err)
+	}
+}

@@ -1,0 +1,254 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/cwj2001/cellglen/internal/diagnostics"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
+)
+
+const diagnosticTimeout = 5 * time.Second
+const diagnosticConcurrency = 16
+
+func (s *Server) registerDiagnosticRoutes(mux *http.ServeMux) {
+	s.diagnosticSlots = make(chan struct{}, diagnosticConcurrency)
+	mux.HandleFunc("GET /v1/diagnostics/nodes/{nodeID}", s.api(s.diagnosticHandler("summary")))
+	mux.HandleFunc("GET /v1/diagnostics/nodes/{nodeID}/metrics", s.api(s.diagnosticHandler("metrics")))
+	mux.HandleFunc("GET /v1/diagnostics/nodes/{nodeID}/operations", s.api(s.diagnosticHandler("operations")))
+	mux.HandleFunc("GET /v1/diagnostics/nodes/{nodeID}/backlog", s.api(s.diagnosticHandler("backlog")))
+	mux.HandleFunc("GET /v1/diagnostics/nodes/{nodeID}/operation", s.api(s.diagnosticHandler("operation")))
+	mux.HandleFunc("GET /v1/diagnostics/sandboxes/{sandboxID}", s.api(s.diagnosticHandler("sandbox")))
+	mux.HandleFunc("GET /v1/diagnostics/sandboxes/{sandboxID}/egress", s.api(s.egressAuditHandler))
+	mux.HandleFunc("GET /v1/diagnostics/sandboxes/{sandboxID}/egress/metrics", s.api(s.egressAuditHandler))
+}
+
+func diagnosticQuery(r *http.Request, kind string) (diagnostics.Query, error) {
+	invalid := errors.New("invalid diagnostic query")
+	// Metrics is a private presentation choice, never a new node wire query.
+	if kind == "metrics" {
+		kind = "summary"
+	}
+	// Bound encoded input before parsing; escaped values may occupy three bytes
+	// per decoded byte. This is not an offset or an unbounded filter language.
+	if len(r.URL.RawQuery) > 3*(diagnostics.MaxCursorBytes+diagnostics.MaxKeyBytes)+64 {
+		return diagnostics.Query{}, invalid
+	}
+	values, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return diagnostics.Query{}, invalid
+	}
+	query := diagnostics.Query{Kind: kind}
+	for key, entries := range values {
+		if len(entries) != 1 || !utf8.ValidString(entries[0]) {
+			return diagnostics.Query{}, invalid
+		}
+		switch key {
+		case "key":
+			if kind != "operation" || len(entries[0]) > diagnostics.MaxKeyBytes || strings.ContainsAny(entries[0], "\r\n\x00") {
+				return diagnostics.Query{}, invalid
+			}
+			query.Key = entries[0]
+		case "cursor":
+			if (kind != "operations" && kind != "sandbox" && kind != "backlog") || len(entries[0]) > diagnostics.MaxCursorBytes {
+				return diagnostics.Query{}, invalid
+			}
+			query.Cursor = entries[0]
+		case "limit":
+			if kind != "operations" && kind != "sandbox" && kind != "backlog" {
+				return diagnostics.Query{}, invalid
+			}
+			for _, c := range entries[0] {
+				if c < '0' || c > '9' {
+					return diagnostics.Query{}, invalid
+				}
+			}
+			query.Limit, err = strconv.Atoi(entries[0])
+			if err != nil || query.Limit < 1 || query.Limit > diagnostics.MaxLimit {
+				return diagnostics.Query{}, invalid
+			}
+		default:
+			return diagnostics.Query{}, invalid
+		}
+	}
+	if kind == "operation" && query.Key == "" {
+		return diagnostics.Query{}, invalid
+	}
+	if kind == "operations" || kind == "sandbox" || kind == "backlog" {
+		if query.Limit == 0 {
+			query.Limit = diagnostics.DefaultLimit
+		}
+	}
+	return query, nil
+}
+
+func (s *Server) diagnosticHandler(kind string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if kind == "metrics" && (r.ContentLength != 0 || len(r.TransferEncoding) != 0) {
+			// Metrics accepts no request body. On HTTP/1, net/http may drain
+			// the original body during response or request finalization.
+			// Close that body under an immediate read deadline before any
+			// slot/backend work; even a drain error marks the body closed.
+			if r.ProtoMajor == 1 {
+				r.Close = true
+				w.Header().Set("Connection", "close")
+				controller := http.NewResponseController(w)
+				if err := controller.SetReadDeadline(time.Now()); err != nil {
+					// Supported deployments expose native response controls or
+					// an Unwrap chain. Abort before diagnostic work; an opaque
+					// embedding server owns its original-body cleanup.
+					panic(http.ErrAbortHandler)
+				}
+				if r.Body != nil {
+					_ = r.Body.Close()
+				}
+				if err := controller.SetReadDeadline(time.Time{}); err != nil {
+					panic(http.ErrAbortHandler)
+				}
+			} else if r.Body != nil {
+				// HTTP/2 closes the request stream body without HTTP/1's
+				// connection-level unread-body drain.
+				_ = r.Body.Close()
+			}
+			reject(w, 400, "invalid diagnostic query")
+			return
+		}
+		query, err := diagnosticQuery(r, kind)
+		id := r.PathValue("nodeID")
+		if kind == "sandbox" {
+			id = r.PathValue("sandboxID")
+			query.SandboxID = id
+		}
+		if err != nil || !identifier.MatchString(id) {
+			reject(w, 400, "invalid diagnostic query")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), diagnosticTimeout)
+		defer cancel()
+		select {
+		case s.diagnosticSlots <- struct{}{}:
+			defer func() { <-s.diagnosticSlots }()
+		default:
+			reject(w, 503, "diagnostics busy")
+			return
+		}
+		if ctx.Err() != nil {
+			reject(w, 503, "diagnostics unavailable")
+			return
+		}
+		var node *executionNode
+		if kind == "sandbox" {
+			node, err = s.router.resolve(id)
+		} else {
+			s.router.mu.RLock()
+			node = s.router.byID[id]
+			s.router.mu.RUnlock()
+		}
+		if err != nil || node == nil {
+			reject(w, 404, "diagnostic identity not found")
+			return
+		}
+		// Copy only capability and pinned authority under the directory lock.
+		// Lease/admission freshness never selects another execution owner.
+		s.router.mu.RLock()
+		observed, supported, owner, service := node.capabilityObserved, node.info.Diagnostics, node.info.Owner, node.service
+		s.router.mu.RUnlock()
+		if !observed {
+			reject(w, 503, "diagnostics unavailable")
+			return
+		}
+		if !supported {
+			reject(w, 501, "node diagnostics unsupported")
+			return
+		}
+		diagnostic, ok := service.(nodeagent.DiagnosticService)
+		if !ok {
+			reject(w, 501, "node diagnostics unsupported")
+			return
+		}
+		result, err := diagnostic.Diagnostics(ctx, query)
+		if err != nil {
+			diagnosticError(w, err)
+			return
+		}
+		if ctx.Err() != nil || result.Owner != owner || !nodeagent.ValidateDiagnosticResult(query, result) {
+			reject(w, 503, "diagnostics unavailable")
+			return
+		}
+		if kind == "metrics" {
+			text, err := diagnostics.RenderMetrics(result)
+			if err != nil {
+				reject(w, 503, "diagnostics response unavailable")
+				return
+			}
+			// Keep the inherited processing budget on response writes without
+			// changing the server's physical connection transport policy.
+			// Unsupported writers fail before any successful scrape headers.
+			controller := http.NewResponseController(w)
+			deadline, ok := ctx.Deadline()
+			if !ok || ctx.Err() != nil || controller.SetWriteDeadline(deadline) != nil {
+				reject(w, 503, "diagnostics response unavailable")
+				return
+			}
+			if r.ProtoMajor == 1 {
+				defer controller.SetWriteDeadline(time.Time{})
+			}
+			// HTTP/2's deadline belongs to this stream, not the connection.
+			// Leave it active through net/http's handlerDone/END_STREAM
+			// finalization; net/http stops the timer when the stream closes.
+			w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			// A fixed length also avoids a chunked trailer being written by
+			// net/http after the bounded body flush and deadline reset.
+			w.Header().Set("Content-Length", strconv.Itoa(len(text)))
+			w.WriteHeader(http.StatusOK)
+			if _, err := io.WriteString(w, text); err != nil {
+				panic(http.ErrAbortHandler)
+			}
+			// Flush while the deadline is still active: small responses can
+			// otherwise remain in net/http's buffer until after it is reset.
+			// Abort on write failure, rather than letting finishRequest flush
+			// buffered bytes after a failed deadline has been cleared.
+			if err := controller.Flush(); err != nil {
+				panic(http.ErrAbortHandler)
+			}
+			return
+		}
+		writeDiagnosticJSON(w, result)
+	}
+}
+
+func diagnosticError(w http.ResponseWriter, err error) {
+	var execution *nodeagent.Error
+	switch {
+	case errors.Is(err, nodeagent.ErrNotFound):
+		reject(w, 404, "diagnostic identity not found")
+	case errors.Is(err, nodeagent.ErrDenied):
+		reject(w, 401, "diagnostics denied")
+	case errors.As(err, &execution) && execution.Code == "invalid_request":
+		reject(w, 400, "invalid diagnostic query")
+	default:
+		reject(w, 503, "diagnostics unavailable")
+	}
+}
+
+func writeDiagnosticJSON(w http.ResponseWriter, value any) {
+	raw, err := json.Marshal(value)
+	if err != nil || len(raw)+1 > diagnostics.MaxResponseBytes {
+		reject(w, 503, "diagnostics response unavailable")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+	_, _ = io.WriteString(w, "\n")
+}

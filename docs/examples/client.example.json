@@ -1,0 +1,7 @@
+{
+  "apiUrl": "https://management.example.test:8443",
+  "sandboxUrl": "https://data.example.test:8444",
+  "apiKey": "REPLACE_WITH_OPERATOR_ISSUED_RAW_MANAGEMENT_KEY",
+  "templateID": "agent-base",
+  "storageMode": "none"
+}

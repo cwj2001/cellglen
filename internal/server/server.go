@@ -1,0 +1,697 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"github.com/cwj2001/cellglen/internal/managementjson"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/store"
+	"io"
+	"net/http"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+var identifier = regexp.MustCompile(`^(?:[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}|tpl-[0-9a-f]{64})$`)
+var environmentKey = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,127}$`)
+
+// sandboxGateway receives execution authority only. Its handlers cannot call
+// PostgreSQL: administrative cluster policy belongs to the outer Server.
+type sandboxGateway struct {
+	cfg        Config
+	router     *executionRouter
+	bindings   map[string]core.Storage
+	secrets    *secretVault
+	apiKeyHash [32]byte
+}
+type Server struct {
+	*sandboxGateway
+	policy            *clusterPolicy
+	localResources    io.Closer
+	cancel            context.CancelFunc
+	observeDone       chan struct{}
+	policyPublication *store.ConfigurationPublication
+	policyDone        chan struct{}
+	handler           http.Handler
+	closeOnce         sync.Once
+	diagnosticSlots   chan struct{}
+}
+
+func New(ctx context.Context, cfg Config) (*Server, error) {
+	var err error
+	cfg, err = NormalizeConfigFields(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.TLS != nil {
+		if _, err = nodeagent.ClientTLS(*cfg.TLS, cfg.ControllerIdentity); err != nil {
+			return nil, err
+		}
+		if _, err = nodeagent.ServerTLS(*cfg.TLS); err != nil {
+			return nil, err
+		}
+	}
+	s := &Server{sandboxGateway: &sandboxGateway{cfg: cfg, bindings: make(map[string]core.Storage, len(cfg.StorageBindings))}, observeDone: make(chan struct{})}
+	// Field normalization has already validated the complete digest.
+	_, _ = hex.Decode(s.apiKeyHash[:], []byte(cfg.APIKeySHA256))
+	for _, binding := range cfg.StorageBindings {
+		s.bindings[binding.ID] = binding.Storage
+	}
+	s.policy, err = openClusterPolicy(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	s.secrets, err = openSecretVault(ctx, cfg)
+	if err != nil {
+		s.policy.Close()
+		return nil, err
+	}
+	if err = s.configureExecution(ctx); err != nil {
+		s.closeExecution()
+		_ = s.secrets.Close()
+		s.policy.Close()
+		return nil, err
+	}
+	loopCtx, cancel := context.WithCancel(ctx)
+	s.cancel = cancel
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v2/sandboxes", s.api(s.create))
+	mux.HandleFunc("POST /v1/create-intents", s.api(s.postCreateIntent))
+	mux.HandleFunc("GET /v1/create-intents/{descriptor}", s.api(s.getCreateIntent))
+	mux.HandleFunc("POST /v2/sandboxes/{id}/connect", s.api(s.connect))
+	mux.HandleFunc("POST /sandboxes/{id}/timeout", s.api(s.setTimeout))
+	mux.HandleFunc("GET /sandboxes/{id}", s.api(s.info))
+	mux.HandleFunc("GET /sandboxes/{id}/metrics", s.api(s.e2bMetrics))
+	mux.HandleFunc("POST /sandboxes/{id}/pause", s.api(s.e2bPause))
+	mux.HandleFunc("POST /sandboxes/{id}/snapshots", s.api(s.e2bCreateSnapshot))
+	mux.HandleFunc("POST /sandboxes/{id}/fork", s.api(s.e2bFork))
+	mux.HandleFunc("GET /snapshots", s.api(s.e2bListSnapshots))
+	mux.HandleFunc("GET /v2/templates", s.api(s.e2bTemplates))
+	mux.HandleFunc("GET /templates/aliases/{alias}", s.api(s.e2bTemplateAlias))
+	mux.HandleFunc("DELETE /templates/{templateID}", s.api(s.e2bDeleteTemplateOrSnapshot))
+	mux.HandleFunc("PUT /sandboxes/{id}/network", s.api(s.e2bUpdateNetwork))
+	mux.HandleFunc("POST /secrets", s.api(s.e2bCreateSecret))
+	mux.HandleFunc("GET /secrets", s.api(s.e2bListSecrets))
+	mux.HandleFunc("GET /secrets/{secretID}", s.api(s.e2bGetSecret))
+	mux.HandleFunc("POST /secrets/{secretID}", s.api(s.e2bUpdateSecret))
+	mux.HandleFunc("DELETE /secrets/{secretID}", s.api(s.e2bDeleteSecret))
+	mux.HandleFunc("DELETE /sandboxes/{id}", s.api(s.kill))
+	mux.HandleFunc("GET /v2/sandboxes", s.api(s.list))
+	mux.HandleFunc("GET /v1/templates", s.api(s.templates))
+	mux.HandleFunc("POST /v1/sandboxes/{id}/snapshots", s.api(s.capture))
+	mux.HandleFunc("GET /v1/snapshots/{id}", s.api(s.snapshotInfo))
+	mux.HandleFunc("DELETE /v1/snapshots/{id}", s.api(s.deleteSnapshot))
+	mux.HandleFunc("POST /v1/snapshots/{id}/restore", s.api(s.restore))
+	mux.HandleFunc("POST /v1/sandboxes/{id}/suspend", s.api(s.suspend))
+	mux.HandleFunc("POST /v1/sandboxes/{id}/resume", s.api(s.resume))
+	s.registerCheckpointRoutes(mux)
+	s.registerDiagnosticRoutes(mux)
+	mux.HandleFunc("POST /v1/sandboxes/{id}/storage/refresh", s.api(s.refreshStorage))
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	mux.HandleFunc("POST /internal/nodes/heartbeat", s.managementInput(s.heartbeat))
+	mux.HandleFunc("GET /internal/nodes", s.adminNodes)
+	mux.HandleFunc("GET /internal/nodes/{id}/policy", s.adminNodePolicy)
+	mux.HandleFunc("POST /internal/nodes/{id}/drain", s.managementInput(s.adminNodeState))
+	mux.HandleFunc("POST /internal/nodes/{id}/ready", s.managementInput(s.adminNodeState))
+	mux.HandleFunc("GET /internal/node-policy-actions/{actionID}", s.adminNodePolicyAction)
+	// Explicit 501 for known E2B endpoints intentionally deferred past v0.1.0.
+	for _, unimpl := range []string{
+		"/volumes", "/volumes/", "/volumecontent/",
+		"/v3/templates", "/teams", "/teams/",
+		"GET /sandboxes/metrics",
+		"GET /sandboxes/{id}/logs", "GET /v2/sandboxes/{id}/logs",
+	} {
+		mux.HandleFunc(unimpl, s.api(s.notImplemented))
+	}
+	mux.HandleFunc("/", s.unmatched)
+	s.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if guestproxy.HasSelection(r) {
+			s.proxy(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+	go s.observeNodes(loopCtx)
+	s.startPolicyReconciliation(loopCtx)
+	return s, nil
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.handler.ServeHTTP(w, r) }
+func (s *Server) Close() error {
+	var err error
+	s.closeOnce.Do(func() {
+		s.cancel()
+		<-s.observeDone
+		if s.policyDone != nil {
+			<-s.policyDone
+		}
+		s.closeExecution()
+		if s.secrets != nil {
+			_ = s.secrets.Close()
+		}
+		err = s.policy.Close()
+	})
+	return err
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(value)
+}
+func reject(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]any{"code": status, "message": message})
+}
+func decode(w http.ResponseWriter, r *http.Request, value any) error {
+	return managementjson.Decode(w, r, value, 64<<10)
+}
+func emptyBody(w http.ResponseWriter, r *http.Request) error {
+	if r.Body == nil || r.ContentLength == 0 {
+		return nil
+	}
+	return decode(w, r, &struct{}{})
+}
+func (s *sandboxGateway) managementInput(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		allowance, _ := managementjson.Allowance(s.cfg.ManagementBodyTimeoutSeconds)
+		next(w, managementjson.WithAllowance(r, allowance))
+	}
+}
+func (s *sandboxGateway) api(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		values := r.Header.Values("X-API-KEY")
+		if len(values) != 1 || values[0] == "" {
+			reject(w, 401, "invalid API key")
+			return
+		}
+		digest := sha256.Sum256([]byte(values[0]))
+		if subtle.ConstantTimeCompare(digest[:], s.apiKeyHash[:]) != 1 {
+			reject(w, 401, "invalid API key")
+			return
+		}
+		s.managementInput(next)(w, r)
+	}
+}
+func newSecret(prefix string, n int) (string, error) {
+	value := make([]byte, n)
+	if _, err := rand.Read(value); err != nil {
+		return "", err
+	}
+	return prefix + hex.EncodeToString(value), nil
+}
+func mapsValid(values map[string]string, env bool) bool {
+	if len(values) > 64 {
+		return false
+	}
+	for key, value := range values {
+		if key == "" || len(key) > 128 || len(value) > 4096 || strings.ContainsRune(value, 0) || (env && !environmentKey.MatchString(key)) {
+			return false
+		}
+	}
+	return true
+}
+
+type createRequest struct {
+	TemplateID       string            `json:"templateID"`
+	StorageBindingID string            `json:"storageBindingID"`
+	StorageMode      string            `json:"storageMode,omitempty"`
+	VolumeMounts     []volumeMount     `json:"volumeMounts,omitempty"`
+	Metadata         map[string]string `json:"metadata"`
+	EnvVars          map[string]string `json:"envVars"`
+	Timeout          *int              `json:"timeout"`
+	AllowInternet    *bool             `json:"allow_internet_access"`
+	Network          json.RawMessage   `json:"network"`
+	Egress           json.RawMessage   `json:"egress"`
+	egress           egress.Request
+	networkRules     map[string][]e2bNetworkRule
+	IAM              json.RawMessage `json:"iam"`
+	MCP              json.RawMessage `json:"mcp"`
+	AutoPause        *bool           `json:"autoPause"`
+	AutoPauseMemory  json.RawMessage `json:"autoPauseMemory"`
+	AutoResume       json.RawMessage `json:"autoResume"`
+}
+
+func (s *sandboxGateway) timeout(value *int) (int, error) {
+	seconds := s.cfg.DefaultTimeoutSeconds
+	if value != nil {
+		seconds = *value
+	}
+	if seconds < 1 || seconds > s.cfg.MaxTimeoutSeconds {
+		return 0, errors.New("timeout outside configured limits")
+	}
+	return seconds, nil
+}
+func (s *sandboxGateway) requestFor(node *executionNode, seconds int) (nodeagent.CreateRequest, error) {
+	return s.requestForTemplate(node, s.cfg.TemplateID, seconds)
+}
+func (s *sandboxGateway) requestForTemplate(node *executionNode, templateID string, seconds int) (nodeagent.CreateRequest, error) {
+	id, err := core.NewExecutionID(node.info.RouteTag, false)
+	return nodeagent.CreateRequest{ID: id, OperationID: id, TemplateID: templateID, TimeoutSeconds: seconds}, err
+}
+
+// descriptor projects runnable SDK descriptors and non-running lifecycle metadata.
+// Missing runtime metadata must not hide authoritative paused/hibernated state.
+func (s *sandboxGateway) descriptor(instance core.Instance, details bool) (map[string]any, bool) {
+	if details && (instance.State == "paused" || instance.State == "hibernated" || instance.State == "remote-hibernated") {
+		return s.details(instance), true
+	}
+	version, ok := instance.EnvdVersion()
+	if !ok {
+		return nil, false
+	}
+	result := map[string]any{"clientID": s.cfg.ClusterID, "sandboxID": instance.ID, "templateID": instance.TemplateID, "envdVersion": version}
+	result["egress"] = effectiveEgress(instance.Egress)
+	if !details {
+		result["envdAccessToken"] = instance.AccessToken
+		return result, true
+	}
+	result["cpuCount"], result["memoryMB"], result["diskSizeMB"] = instance.CPUCount, instance.MemoryMB, instance.DiskSizeMB
+	result["startedAt"], result["endAt"], result["state"] = instance.CreatedAt, instance.ExpiresAt, instance.State
+	result["metadata"], result["allowInternetAccess"] = instance.Metadata, len(instance.Egress.Effective) != 0 || len(instance.Egress.Domains) != 0
+	result["network"] = e2bNetworkView(instance.Egress)
+	if instance.StorageBindingID != "" {
+		result["volumeMounts"] = []volumeMount{{Name: instance.StorageBindingID, Path: "/dataset"}}
+	} else {
+		result["volumeMounts"] = []volumeMount{}
+	}
+	return result, true
+}
+
+// details projects an accepted suspension outcome even when optional runtime
+// metadata is unavailable. Legacy SDK descriptors still require that metadata.
+func (s *sandboxGateway) details(instance core.Instance) map[string]any {
+	result := map[string]any{"clientID": s.cfg.ClusterID, "sandboxID": instance.ID, "templateID": instance.TemplateID, "cpuCount": instance.CPUCount, "memoryMB": instance.MemoryMB, "diskSizeMB": instance.DiskSizeMB, "startedAt": instance.CreatedAt, "endAt": instance.ExpiresAt, "state": instance.State, "metadata": instance.Metadata, "allowInternetAccess": false}
+	result["egress"] = effectiveEgress(instance.Egress)
+	result["network"] = e2bNetworkView(instance.Egress)
+	result["allowInternetAccess"] = len(instance.Egress.Effective) != 0 || len(instance.Egress.Domains) != 0
+	if instance.StorageBindingID != "" {
+		result["volumeMounts"] = []volumeMount{{Name: instance.StorageBindingID, Path: "/dataset"}}
+	} else {
+		result["volumeMounts"] = []volumeMount{}
+	}
+	if version, ok := instance.EnvdVersion(); ok {
+		result["envdVersion"] = version
+	}
+	return result
+}
+
+func versionUnavailableMessage(instance core.Instance, operationKey string) string {
+	// Quote bounded identifiers before they enter SDK-visible correlation text.
+	quote := func(value string) string {
+		if len(value) > 256 {
+			value = value[:256]
+		}
+		return strconv.QuoteToASCII(value)
+	}
+	message := "runtime_version_unavailable: SDK descriptor unavailable; this does not prove execution failed or never started; sandboxID=" + quote(instance.ID) +
+		" owner.nodeID=" + quote(instance.Owner.NodeID) + " owner.incarnation=" + quote(instance.Owner.Incarnation) + " owner.generation=" + strconv.FormatUint(instance.Owner.Generation, 10)
+	if operationKey != "" {
+		if _, operationID, known := strings.Cut(operationKey, ":"); known {
+			message += " operationID=" + quote(operationID)
+		}
+		message += " operationKey=" + quote(operationKey)
+	}
+	return message
+}
+
+func (s *sandboxGateway) writeDescriptor(w http.ResponseWriter, status int, instance core.Instance, details bool, operationKey string) {
+	result, ok := s.descriptor(instance, details)
+	if !ok {
+		reject(w, http.StatusConflict, versionUnavailableMessage(instance, operationKey))
+		return
+	}
+	writeJSON(w, status, result)
+}
+func (s *sandboxGateway) creationError(w http.ResponseWriter, err error) {
+	s.operationError(w, err, "sandbox initialization failed")
+}
+
+func (s *sandboxGateway) operationError(w http.ResponseWriter, err error, message string) {
+	var policy *guestproxy.Error
+	var execution *nodeagent.Error
+	switch {
+	case errors.As(err, &policy):
+		reject(w, policy.Status, policy.Message)
+	case errors.Is(err, nodeagent.ErrDenied):
+		reject(w, 401, "invalid sandbox credentials")
+	case errors.Is(err, nodeagent.ErrNotFound) || errors.As(err, &execution) && execution.Code == "expired":
+		reject(w, 404, "sandbox not found")
+	case errors.Is(err, nodeagent.ErrConflict):
+		reject(w, 409, "sandbox operation in progress")
+	case errors.As(err, &execution) && execution.Code == "lifetime_unsupported":
+		reject(w, 501, "native lifetime control is not supported")
+	case errors.As(err, &execution) && execution.Code == "storage_busy":
+		reject(w, 409, "storage has open handles; close them before refreshing credentials")
+	case errors.As(err, &execution) && (execution.Code == "egress_not_permitted" || execution.Code == "egress_restore_incompatible") && nodeagent.NotAccepted(err):
+		reject(w, http.StatusBadRequest, execution.Code)
+	case errors.As(err, &execution) && execution.Code == "storage_not_applicable":
+		reject(w, 409, "storage credential refresh is not applicable to storageMode none")
+	case errors.As(err, &execution) && execution.Code == "remote_suspension_unsupported" && execution.AuthenticatedDisposition() && nodeagent.NotAccepted(err):
+		reject(w, http.StatusNotImplemented, "remote suspension is not supported")
+	case nodeagent.NotAccepted(err):
+		reject(w, 503, message)
+	default:
+		// Replayable SDK POSTs can retry 502 too. Lifetime callers must use a
+		// stable operation identity (or disable retries); never report 2xx here.
+		reject(w, 502, message+"; outcome unknown")
+	}
+}
+
+func autoResumeUnsupported(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("false")) {
+		return false
+	}
+	fields, err := createIntentObject(trimmed, "enabled")
+	if err != nil {
+		return true
+	}
+	var enabled bool
+	return !createIntentRequired(fields, "enabled", &enabled) || enabled
+}
+
+func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
+	var request createRequest
+	if err := decode(w, r, &request); err != nil {
+		reject(w, 400, "invalid creation request")
+		return
+	}
+	templateID := request.TemplateID
+	if templateID == "" {
+		if s.cfg.TemplateID == "" {
+			reject(w, 400, "templateID is required when no default template is configured")
+			return
+		}
+		templateID = s.cfg.TemplateID
+	}
+	if !identifier.MatchString(templateID) {
+		reject(w, 404, "template not found")
+		return
+	}
+	if core.IsSnapshotID(templateID) {
+		s.restoreFromE2BCreate(w, r, templateID, request)
+		return
+	}
+	known, complete := s.router.templateStatus(templateID)
+	if !known {
+		if complete {
+			reject(w, 404, "template not found")
+		} else {
+			reject(w, 503, "no accepting execution node")
+		}
+		return
+	}
+	if (request.AutoPause != nil && *request.AutoPause) || len(request.IAM) > 0 || len(request.MCP) > 0 || len(request.AutoPauseMemory) > 0 || autoResumeUnsupported(request.AutoResume) {
+		reject(w, 400, "IAM, MCP and pause/resume overrides are not supported")
+		return
+	}
+	if !mapsValid(request.Metadata, false) || !mapsValid(request.EnvVars, true) {
+		reject(w, 400, "invalid metadata or environment variables")
+		return
+	}
+	seconds, err := s.timeout(request.Timeout)
+	if err != nil {
+		reject(w, 400, err.Error())
+		return
+	}
+	storageMode, bindingID, err := s.resolveStorageSelection(request.StorageMode, request.StorageBindingID, request.VolumeMounts, false)
+	if err != nil {
+		reject(w, 400, err.Error())
+		return
+	}
+	var dynCreds []egressbroker.DynamicRoute
+	if len(request.networkRules) > 0 {
+		dynCreds, err = s.resolveNetworkRules(r.Context(), request.networkRules)
+		if err != nil {
+			reject(w, 400, err.Error())
+			return
+		}
+		defer egressbroker.ClearDynamicRoutes(dynCreds)
+	}
+	var lastErr error
+	var tried [placementCandidates]*executionNode
+	placement := capacityRequest{templateID: templateID, storage: placementStorage{Mode: storageMode, BindingID: bindingID}}
+	for attempt := range placementCandidates {
+		var node *executionNode
+		var complete func()
+		var err error
+		if s.cfg.PlacementProfile == "capacity-v1" {
+			node, complete, err = s.router.capacityCandidate(r.Context(), &placement)
+		} else {
+			node, complete, err = s.router.automaticCandidateFor(r.Context(), templateID, tried[:attempt])
+		}
+		if err != nil {
+			break
+		}
+		tried[attempt] = node
+		command, err := s.requestForTemplate(node, templateID, seconds)
+		if err != nil {
+			complete()
+			reject(w, 503, "sandbox identity unavailable")
+			return
+		}
+		command.StorageBindingID = bindingID
+		command.StorageMode = storageMode
+		command.Metadata, command.EnvVars = request.Metadata, request.EnvVars
+		command.Egress = request.egress
+		if len(dynCreds) > 0 {
+			command.DynamicCredentials = egressbroker.CloneDynamicRoutes(dynCreds)
+		}
+		instance, err := node.service.Create(r.Context(), command)
+		egressbroker.ClearDynamicRoutes(command.DynamicCredentials)
+		command.DynamicCredentials = nil
+		complete()
+		if err == nil {
+			s.writeDescriptor(w, 201, instance, false, "create:"+command.OperationID)
+			return
+		}
+		if !nodeagent.NotAccepted(err) {
+			s.creationError(w, err)
+			return
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		s.creationError(w, lastErr)
+	} else {
+		reject(w, 503, "no accepting execution node")
+	}
+}
+
+func (s *sandboxGateway) selectFreshStorage(mode, bindingID string) (string, string, error) {
+	if mode == "" && bindingID == "" {
+		if s.cfg.DefaultStorageBindingID != "" {
+			bindingID = s.cfg.DefaultStorageBindingID
+		} else if s.cfg.DefaultStorageMode == "none" {
+			mode = "none"
+		} else {
+			return "", "", errors.New("no default storage binding configured; select storageMode none or an explicit binding")
+		}
+	}
+	if err := core.ValidateStorageMode(mode, bindingID); err != nil {
+		return "", "", err
+	}
+	if mode != "none" {
+		if _, ok := s.bindings[bindingID]; !ok {
+			return "", "", errors.New("unknown storage binding")
+		}
+	}
+	return mode, bindingID, nil
+}
+func (s *sandboxGateway) owned(ctx context.Context, id string) (core.Instance, error) {
+	node, err := s.router.resolve(id)
+	if err != nil {
+		return core.Instance{}, err
+	}
+	return node.service.Instance(ctx, id)
+}
+func (s *sandboxGateway) instanceError(w http.ResponseWriter, err error) {
+	s.operationError(w, err, "sandbox operation failed")
+}
+func (s *sandboxGateway) info(w http.ResponseWriter, r *http.Request) {
+	instance, err := s.owned(r.Context(), r.PathValue("id"))
+	if err != nil {
+		s.instanceError(w, err)
+		return
+	}
+	if instance.State != "running" && instance.State != "paused" && instance.State != "hibernated" && instance.State != "remote-hibernated" {
+		s.instanceError(w, nodeagent.ErrConflict)
+		return
+	}
+	s.writeDescriptor(w, 200, instance, true, "")
+}
+func (s *sandboxGateway) kill(w http.ResponseWriter, r *http.Request) {
+	node, err := s.router.resolve(r.PathValue("id"))
+	if err == nil {
+		err = node.service.Remove(r.Context(), r.PathValue("id"))
+	}
+	if err != nil {
+		s.instanceError(w, err)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func (s *sandboxGateway) capture(w http.ResponseWriter, r *http.Request) {
+	if err := emptyBody(w, r); err != nil {
+		reject(w, 400, "snapshot capture takes no options")
+		return
+	}
+	node, err := s.router.resolve(r.PathValue("id"))
+	if err != nil {
+		s.instanceError(w, err)
+		return
+	}
+	operation, err := core.NewExecutionID(node.info.RouteTag, true)
+	if err != nil {
+		reject(w, 503, "snapshot identity unavailable")
+		return
+	}
+	snapshot, err := node.service.Capture(r.Context(), r.PathValue("id"), operation)
+	if err != nil {
+		s.operationError(w, err, "snapshot capture failed")
+		return
+	}
+	writeJSON(w, 201, snapshot)
+}
+
+func (s *sandboxGateway) snapshotInfo(w http.ResponseWriter, r *http.Request) {
+	node, err := s.router.resolve(r.PathValue("id"))
+	var snapshot core.Snapshot
+	if err == nil {
+		snapshot, err = node.service.Snapshot(r.Context(), r.PathValue("id"))
+	}
+	if err != nil {
+		s.instanceError(w, err)
+		return
+	}
+	writeJSON(w, 200, snapshot)
+}
+
+func (s *sandboxGateway) deleteSnapshot(w http.ResponseWriter, r *http.Request) {
+	node, err := s.router.resolve(r.PathValue("id"))
+	if err == nil {
+		err = node.service.RemoveSnapshot(r.Context(), r.PathValue("id"))
+	}
+	if err != nil {
+		s.instanceError(w, err)
+		return
+	}
+	w.WriteHeader(204)
+}
+func (s *sandboxGateway) restore(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Timeout          *int     `json:"timeout"`
+		StorageMode      string   `json:"storageMode,omitempty"`
+		StorageBindingID string   `json:"storageBindingID"`
+		CredentialRoutes []string `json:"credentialRoutes,omitempty"`
+	}
+	if r.ContentLength != 0 {
+		if err := decode(w, r, &request); err != nil {
+			reject(w, 400, "invalid restore request")
+			return
+		}
+	}
+	var restoreRoutes []string
+	if len(request.CredentialRoutes) > 0 {
+		var err error
+		restoreRoutes, err = egress.NormalizeCredentialRoutes(request.CredentialRoutes)
+		if err != nil {
+			reject(w, 400, "invalid restore request")
+			return
+		}
+	}
+	seconds, err := s.timeout(request.Timeout)
+	if err != nil {
+		reject(w, 400, err.Error())
+		return
+	}
+	node, err := s.router.resolve(r.PathValue("id"))
+	if err != nil {
+		s.instanceError(w, err)
+		return
+	}
+	command, err := s.requestFor(node, seconds)
+	if err != nil {
+		reject(w, 503, "sandbox identity unavailable")
+		return
+	}
+	// The node derives the template from the retained fork, not the current
+	// controller default or a source instance that may already be deleted.
+	command.TemplateID = ""
+	command.StorageMode = request.StorageMode
+	command.StorageBindingID = request.StorageBindingID
+	if len(restoreRoutes) > 0 {
+		command.Egress = egress.Request{Native: &egress.Selection{Mode: egress.Deny, CredentialRoutes: restoreRoutes}}
+	}
+	instance, err := node.service.RestoreSandbox(r.Context(), r.PathValue("id"), command)
+	if err != nil {
+		s.creationError(w, err)
+		return
+	}
+	s.writeDescriptor(w, 201, instance, false, "restore:"+command.OperationID)
+}
+func (s *sandboxGateway) refreshStorage(w http.ResponseWriter, r *http.Request) {
+	if err := emptyBody(w, r); err != nil {
+		reject(w, 400, "storage refresh takes no credential or network options")
+		return
+	}
+	node, err := s.router.resolve(r.PathValue("id"))
+	if err != nil {
+		s.instanceError(w, err)
+		return
+	}
+	operation, err := core.NewExecutionID(node.info.RouteTag, false)
+	if err != nil {
+		reject(w, 503, "operation identity unavailable")
+		return
+	}
+	if _, err = node.service.RefreshStorage(r.Context(), r.PathValue("id"), operation); err != nil {
+		s.operationError(w, err, "storage refresh failed")
+		return
+	}
+	w.WriteHeader(204)
+}
+
+// Load reads trusted operator configuration, not request-controlled settings.
+func Load(path string) (Config, error) {
+	var cfg Config
+	file, err := os.Open(path)
+	if err != nil {
+		return cfg, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return cfg, err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > 1<<20 {
+		return cfg, errors.New("configuration must be a private regular file (0600), at most 1 MiB")
+	}
+	decoder := json.NewDecoder(io.LimitReader(file, 1<<20))
+	decoder.DisallowUnknownFields()
+	if err = decoder.Decode(&cfg); err != nil {
+		return cfg, err
+	}
+	if err = decoder.Decode(&struct{}{}); err != io.EOF {
+		return cfg, errors.New("configuration must contain one JSON object")
+	}
+	if _, err = managementjson.Allowance(cfg.ManagementBodyTimeoutSeconds); err != nil {
+		return cfg, err
+	}
+	return cfg, nil
+}

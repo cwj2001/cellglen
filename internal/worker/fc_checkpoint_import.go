@@ -1,0 +1,377 @@
+package worker
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
+	"github.com/cwj2001/cellglen/internal/core"
+)
+
+// FC imports into <Home>/snapshots/<id> through a private staging directory
+// <Home>/snapshots/.import-<id>; rename publishes the graph atomically, so a
+// lost reply leaves either the staging directory (unsettled) or the proven graph.
+func (f *Firecracker) importStaging(id string) string {
+	return filepath.Join(f.Config().Home, "snapshots", ".import-"+id)
+}
+
+func (f *Firecracker) validateImportFence(fence CheckpointImportFence, graph CheckpointGraph) error {
+	expected, err := NewCheckpointImportFence(fence.ArtifactID, f.w.resources.Identity(), f.Config().Home, fence.ArchiveSHA256, graph)
+	if err != nil || fence != expected {
+		return errors.New("checkpoint import fence does not match this worker")
+	}
+	return nil
+}
+
+func (f *Firecracker) ImportCheckpoint(ctx context.Context, file *os.File, snapshotID string, graph CheckpointGraph, fence CheckpointImportFence) error {
+	if !identifier.MatchString(snapshotID) || fence.ArtifactID != snapshotID || len(graph.Members) != 1 {
+		return errors.New("invalid checkpoint import identity")
+	}
+	if err := f.validateImportFence(fence, graph); err != nil {
+		return err
+	}
+	if err := f.ProveCheckpointGraphAbsent(ctx, snapshotID); err != nil {
+		return err
+	}
+	reader, err := checkpointstore.NewArchiveReader(file)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	d, _, _, err := fcReadArchiveDescriptor(ctx, reader)
+	if err != nil {
+		return err
+	}
+	var runtime checkpointstore.RuntimeIdentity
+	if len(f.templates) == 0 || d.TemplateID != "" {
+		runtime, err = f.runtimeIdentityFor(d.TemplateID)
+		if err != nil {
+			return err
+		}
+	} else {
+		runtime, err = f.resolveUntaggedDescriptorRuntime(d, "")
+		if err != nil {
+			return err
+		}
+	}
+	var cacheClaim *DiskCacheClaim
+	if f.w.resources != nil && f.w.resources.DiskQuotaEnabled() {
+		importBytes, sizeErr := fcSnapshotCacheBytes(runtime.DiskSizeMB, runtime.MemoryMB)
+		if sizeErr != nil {
+			return sizeErr
+		}
+		cacheClaim, err = f.w.resources.ReserveCache(ctx, "snapshot:"+snapshotID, DiskCacheSnapshot, f.Config().Home, importBytes, DefaultSnapshotHostInodes)
+		if err != nil {
+			return err
+		}
+	}
+	staging := f.importStaging(snapshotID)
+	if err = os.Mkdir(staging, 0700); err != nil {
+		if cacheClaim != nil {
+			_ = cacheClaim.Release()
+		}
+		return errors.New("checkpoint import staging already exists or unavailable")
+	}
+	_, actual, err := fcReadArchive(ctx, reader, runtime, staging)
+	if err != nil {
+		if cacheClaim != nil {
+			_ = cacheClaim.MarkUnknown("checkpoint-import-staging-retained")
+		}
+		return err // staging retained: settlement must prove it absent
+	}
+	if f.w.resources != nil && f.w.resources.DiskQuotaEnabled() {
+		if _, err = validateFCRootfsWithQuota(staging, runtime.DiskSizeMB, f.w.resources); err != nil {
+			if cacheClaim != nil {
+				_ = cacheClaim.MarkUnknown("checkpoint-import-rootfs-quota-rejected")
+			}
+			return err
+		}
+	}
+	if head, _ := actual.Head(); head.ID != graph.HeadID || head.Digest != graph.Members[0].Digest {
+		if cacheClaim != nil {
+			_ = cacheClaim.MarkUnknown("checkpoint-import-head-mismatch")
+		}
+		return errors.New("imported archive head differs from the reserved graph")
+	}
+	if err = writeSynced(filepath.Join(staging, "complete")); err != nil {
+		if cacheClaim != nil {
+			_ = cacheClaim.MarkUnknown("checkpoint-import-complete-failed")
+		}
+		return err
+	}
+	final := filepath.Join(f.Config().Home, "snapshots", snapshotID)
+	if err = os.Rename(staging, final); err != nil {
+		if cacheClaim != nil {
+			_ = cacheClaim.MarkUnknown("checkpoint-import-rename-failed")
+		}
+		return err
+	}
+	parent, err := os.Open(filepath.Dir(final))
+	if err != nil {
+		if cacheClaim != nil {
+			_ = cacheClaim.MarkUnknown("checkpoint-import-sync-failed")
+		}
+		return err
+	}
+	defer parent.Close()
+	if err = parent.Sync(); err != nil {
+		if cacheClaim != nil {
+			_ = cacheClaim.MarkUnknown("checkpoint-import-sync-failed")
+		}
+		return err
+	}
+	if err = f.ProveCheckpointGraph(ctx, snapshotID, graph); err != nil {
+		if cacheClaim != nil {
+			_ = cacheClaim.MarkUnknown("checkpoint-import-proof-failed")
+		}
+		return err
+	}
+	if cacheClaim != nil {
+		_ = cacheClaim.Commit(fcNonSharedSnapshotBytes(final), 6)
+	}
+	return nil
+}
+
+// ProveCheckpointImportSettled: no import of this artifact is mid-flight.
+func (f *Firecracker) ProveCheckpointImportSettled(ctx context.Context, fence CheckpointImportFence, graph CheckpointGraph) error {
+	if err := f.validateImportFence(fence, graph); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(f.importStaging(fence.ArtifactID)); !os.IsNotExist(err) {
+		return errors.New("checkpoint import staging remains unproven")
+	}
+	return nil
+}
+
+// fcGraphMember returns the single published member, or absent=true.
+func (f *Firecracker) fcGraphMember(ctx context.Context, snapshotID string) (CheckpointCapture, bool, error) {
+	if !identifier.MatchString(snapshotID) {
+		return CheckpointCapture{}, false, errors.New("invalid checkpoint graph identity")
+	}
+	dir := filepath.Join(f.Config().Home, "snapshots", snapshotID)
+	if _, err := os.Lstat(dir); os.IsNotExist(err) {
+		return CheckpointCapture{}, true, nil
+	}
+	d, _, err := readFCDescriptor(dir)
+	if err != nil {
+		return CheckpointCapture{}, false, err
+	}
+	evidence, _, err := f.fcCaptureEvidence(d.SourceID, snapshotID)
+	return evidence, false, err
+}
+
+func (f *Firecracker) ProveCheckpointGraph(ctx context.Context, snapshotID string, graph CheckpointGraph) error {
+	evidence, absent, err := f.fcGraphMember(ctx, snapshotID)
+	if err != nil || absent {
+		return errors.New("checkpoint graph partial or missing")
+	}
+	head, ok := graph.Head()
+	if !ok || len(graph.Members) != 1 || head.Name != "capture" || head.Scope != "full" || head.ID != evidence.NativeID || head.Digest != evidence.NativeDigest {
+		return errors.New("checkpoint graph contains foreign or changed member")
+	}
+	return nil
+}
+func (f *Firecracker) ProveCheckpointGraphSubset(ctx context.Context, snapshotID string, graph CheckpointGraph) error {
+	if _, absent, err := f.fcGraphMember(ctx, snapshotID); err == nil && absent {
+		return nil
+	}
+	return f.ProveCheckpointGraph(ctx, snapshotID, graph)
+}
+func (f *Firecracker) RemoveCheckpointGraph(ctx context.Context, snapshotID string, graph CheckpointGraph) error {
+	if err := f.ProveCheckpointGraphSubset(ctx, snapshotID, graph); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(filepath.Join(f.Config().Home, "snapshots", snapshotID)); err != nil {
+		return err
+	}
+	if err := f.ProveCheckpointGraphAbsent(ctx, snapshotID); err != nil {
+		return err
+	}
+	if f.w.resources != nil {
+		return f.w.resources.ConfirmCacheAbsent("snapshot:"+snapshotID, f.Config().Home)
+	}
+	return nil
+}
+func (f *Firecracker) ProveCheckpointGraphAbsent(ctx context.Context, snapshotID string) error {
+	if err := f.ProveSnapshotAbsent(ctx, snapshotID); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(f.importStaging(snapshotID)); !os.IsNotExist(err) {
+		return errors.New("checkpoint import staging remains present")
+	}
+	return nil
+}
+
+// ProveCheckpointCapture binds a published local capture to its evidence.
+func (f *Firecracker) ProveCheckpointCapture(ctx context.Context, snapshot core.Snapshot, evidence CheckpointCapture) error {
+	if snapshot.EngineRef != evidence.Reference {
+		return errors.New("captured artifact reference changed")
+	}
+	if err := f.ProveSnapshot(ctx, snapshot); err != nil {
+		return err
+	}
+	id, _ := fcSnapshotID(snapshot.EngineRef)
+	actual, _, err := f.fcCaptureEvidenceFor(snapshot.SourceID, "", id, &evidence.Runtime)
+	if err != nil || actual != evidence {
+		return errors.New("captured artifact identity changed")
+	}
+	return nil
+}
+
+// CaptureCheckpoint is a live (non-suspension) capture plus its evidence.
+func (f *Firecracker) CaptureCheckpoint(ctx context.Context, i core.Instance, snapshotID string) (CheckpointCapture, error) {
+	if _, err := f.Capture(ctx, i, snapshotID); err != nil {
+		return CheckpointCapture{}, err
+	}
+	evidence, _, err := f.fcCaptureEvidenceFor(i.ID, i.TemplateID, snapshotID, nil)
+	return evidence, err
+}
+
+// RestoreCheckpoint starts a new sandbox (fork) from an imported capture.
+func (f *Firecracker) RestoreCheckpoint(ctx context.Context, i core.Instance, s core.Storage, snap core.Snapshot, identity checkpointstore.RuntimeIdentity) (core.LifecycleResult, error) {
+	if err := f.TemplateCheckpointCompatible(i.TemplateID, identity); err != nil {
+		return core.LifecycleResult{}, err
+	}
+	return f.Restore(ctx, i, s, snap)
+}
+
+var _ RemoteSuspensionEngine = (*Firecracker)(nil)
+
+func (f *Firecracker) portableSuspension(ctx context.Context, i core.Instance, intent SuspensionIntent) (*suspensionWitness, error) {
+	if err := f.validateSuspension(ctx, i); err != nil {
+		return nil, err
+	}
+	return f.w.readPortableSuspension(i, intent)
+}
+
+// provePortableCustody mirrors the native rule: a paused cycle must be the
+// live paused VMM; a hibernated cycle needs its ended run and absent VM.
+func (f *Firecracker) provePortableCustody(ctx context.Context, i core.Instance, record *suspensionWitness, origin string) error {
+	if origin != "hibernated" {
+		return f.ProveResidentPaused(ctx, i)
+	}
+	if (record.Phase != "capture-intent" && record.Phase != "captured") || !identifier.MatchString(record.SnapshotID) || acceptedRunState(record.Run) != "run-ended" {
+		return errors.New("original portable hibernation custody is not proven")
+	}
+	return f.ProveInstanceAbsent(ctx, i.ID)
+}
+
+func (f *Firecracker) ProvePortableSuspension(ctx context.Context, i core.Instance, intent SuspensionIntent) error {
+	if err := validateSuspensionIntent(intent, "paused", "hibernated"); err != nil {
+		return err
+	}
+	record, err := f.portableSuspension(ctx, i, intent)
+	if err != nil {
+		return err
+	}
+	return f.provePortableCustody(ctx, i, record, intent.Origin)
+}
+
+func (f *Firecracker) ProveSuspendedCheckpoint(ctx context.Context, i core.Instance, snapshot core.Snapshot, intent SuspensionIntent) (CheckpointCapture, error) {
+	var zero CheckpointCapture
+	if err := validateSuspensionIntent(intent, "ready", "paused", "hibernated"); err != nil {
+		return zero, err
+	}
+	record, err := f.portableSuspension(ctx, i, intent)
+	if err != nil {
+		return zero, err
+	}
+	if err = validateSuspendedCheckpointCapture(i, snapshot, record); err != nil {
+		return zero, err
+	}
+	if err = f.provePortableCustody(ctx, i, record, intent.Origin); err != nil {
+		return zero, err
+	}
+	if err = f.ProveSnapshot(ctx, snapshot); err != nil {
+		return zero, err
+	}
+	evidence, _, err := f.fcCaptureEvidenceFor(i.ID, i.TemplateID, snapshot.ID, nil)
+	if err != nil {
+		return zero, err
+	}
+	if evidence.Runtime.EnvdSHA256 != record.FrozenEnvdSHA256 {
+		return zero, errors.New("portable checkpoint frozen envd identity changed")
+	}
+	return evidence, nil
+}
+
+// RestoreSuspendedCheckpoint continues the same SID from an imported capture.
+func (f *Firecracker) RestoreSuspendedCheckpoint(ctx context.Context, i core.Instance, storage core.Storage, snapshot core.Snapshot, identity checkpointstore.RuntimeIdentity, intent SuspensionIntent) error {
+	if err := validateSuspensionIntent(intent, "hibernated"); err != nil {
+		return err
+	}
+	record, err := f.portableSuspension(ctx, i, intent)
+	if err != nil {
+		return err
+	}
+	if identity.EnvdSHA256 != record.FrozenEnvdSHA256 {
+		return errors.New("portable checkpoint frozen envd identity changed")
+	}
+	if err = f.TemplateCheckpointCompatible(i.TemplateID, identity); err != nil {
+		return err
+	}
+	evidence, err := f.ProveSuspendedCheckpoint(ctx, i, snapshot, intent)
+	if err != nil {
+		return err
+	}
+	if evidence.Runtime != identity {
+		return errors.New("portable checkpoint runtime changed")
+	}
+	return f.RestoreSuspended(ctx, i, storage, snapshot, intent)
+}
+
+var _ SuspensionBackingEngine = (*Firecracker)(nil)
+
+// InspectSuspensionBacking reports the exact single Full member of a retained
+// hibernation capture; Firecracker captures have no shared layers.
+func (f *Firecracker) InspectSuspensionBacking(ctx context.Context, i core.Instance, snapshot core.Snapshot) (CheckpointMember, error) {
+	if !validSuspensionBackingSnapshot(snapshot) || snapshot.SourceID != i.ID {
+		return CheckpointMember{}, errors.New("suspension backing identity invalid")
+	}
+	evidence, _, err := f.fcCaptureEvidenceFor(i.ID, i.TemplateID, snapshot.ID, nil)
+	if err != nil {
+		return CheckpointMember{}, err
+	}
+	return CheckpointMember{ID: evidence.NativeID, Digest: evidence.NativeDigest, Name: "capture", Scope: "full"}, nil
+}
+
+// ProveSuspensionBackingSubset: the backing is absent or exactly member.
+// A partial directory is retained custody, never settled absence.
+func (f *Firecracker) ProveSuspensionBackingSubset(ctx context.Context, snapshot core.Snapshot, member CheckpointMember) error {
+	if !validSuspensionBackingSnapshot(snapshot) || !validSuspensionBackingMember(member) {
+		return errors.New("suspension backing original cleanup identity invalid")
+	}
+	evidence, absent, err := f.fcGraphMember(ctx, snapshot.ID)
+	if err == nil && absent {
+		return f.ProveCheckpointGraphAbsent(ctx, snapshot.ID)
+	}
+	if err != nil || evidence.NativeID != member.ID || evidence.NativeDigest != member.Digest {
+		return errors.New("suspension backing differs from the original member")
+	}
+	return nil
+}
+
+// SuspensionBackingEngine proves which exact capture backs a restored run, so
+// the node can keep it until no dependent run can need it.
+type SuspensionBackingEngine interface {
+	InspectSuspensionBacking(context.Context, core.Instance, core.Snapshot) (CheckpointMember, error)
+	ProveSuspensionBackingSubset(context.Context, core.Snapshot, CheckpointMember) error
+}
+
+func validSuspensionBackingMember(member CheckpointMember) bool {
+	id := strings.TrimPrefix(member.ID, "snap_")
+	return member.Name == "capture" && member.Scope == "full" && member.ParentID == "" &&
+		strings.HasPrefix(member.ID, "snap_") && len(id) == 32 && validSHA256(strings.Repeat("0", 32)+id) &&
+		strings.HasPrefix(member.Digest, "sha256:") && validSHA256(strings.TrimPrefix(member.Digest, "sha256:"))
+}
+
+func validSuspensionBackingSnapshot(snapshot core.Snapshot) bool {
+	return identifier.MatchString(snapshot.ID) && identifier.MatchString(snapshot.SourceID) &&
+		snapshot.EngineRef == "platform-"+snapshot.ID+":capture" && len(snapshot.AccessToken) >= 32 &&
+		!strings.ContainsAny(snapshot.AccessToken, "\r\n\x00") &&
+		core.ValidateStorageMode(snapshot.StorageMode, snapshot.StorageBindingID) == nil &&
+		(snapshot.StorageMode != "none" || snapshot.Endpoint == "" && snapshot.Bucket == "")
+}

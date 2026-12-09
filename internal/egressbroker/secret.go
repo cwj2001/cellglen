@@ -1,0 +1,109 @@
+package egressbroker
+
+import (
+	"bytes"
+	"crypto/x509"
+	"errors"
+	"io"
+	"os"
+
+	"golang.org/x/sys/unix"
+)
+
+// Static sentinel errors: NEVER include file paths, OS error text containing
+// paths, or secret bytes.
+var (
+	ErrSecretUnavailable = errors.New("credential_secret_unavailable")
+	ErrSecretPermissions = errors.New("credential_secret_permissions_invalid")
+	ErrSecretInvalid     = errors.New("credential_secret_invalid")
+	ErrCAUnavailable     = errors.New("credential_ca_unavailable")
+	ErrCAInvalid         = errors.New("credential_ca_invalid")
+)
+
+// readSecretFile opens a host-side secret file without following symlinks,
+// verifies regular single-link 0600 ownership by the effective UID, reads up
+// to MaxSecretBytes, trims at most one trailing LF/CRLF, and rejects empty or
+// control-character values (preventing HTTP header injection).
+// Callers MUST clear() the returned byte slice as soon as possible.
+func readSecretFile(path string) ([]byte, error) {
+	if !isCanonicalAbsPath(path) {
+		return nil, ErrSecretInvalid
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, ErrSecretUnavailable
+	}
+	defer f.Close()
+
+	var st unix.Stat_t
+	if unix.Fstat(int(f.Fd()), &st) != nil {
+		return nil, ErrSecretUnavailable
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0o777 != 0o600 || st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 {
+		return nil, ErrSecretPermissions
+	}
+	if st.Size <= 0 || st.Size > MaxSecretBytes {
+		return nil, ErrSecretInvalid
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, MaxSecretBytes+1))
+	if err != nil {
+		clear(raw)
+		return nil, ErrSecretUnavailable
+	}
+	if len(raw) == 0 || len(raw) > MaxSecretBytes {
+		clear(raw)
+		return nil, ErrSecretInvalid
+	}
+	// Strip at most one trailing newline (\r\n or \n) for standard secret files.
+	trimmed := raw
+	if bytes.HasSuffix(trimmed, []byte("\r\n")) {
+		trimmed = trimmed[:len(trimmed)-2]
+	} else if bytes.HasSuffix(trimmed, []byte("\n")) {
+		trimmed = trimmed[:len(trimmed)-1]
+	}
+	if len(trimmed) == 0 {
+		clear(raw)
+		return nil, ErrSecretInvalid
+	}
+	for _, b := range trimmed {
+		if b < 0x20 || b == 0x7f {
+			clear(raw)
+			return nil, ErrSecretInvalid
+		}
+	}
+	out := make([]byte, len(trimmed))
+	copy(out, trimmed)
+	clear(raw)
+	return out, nil
+}
+
+// loadCABundle reads a pinned PEM CA bundle for self-hosted/test HTTPS
+// upstreams without following symlinks and verifying it is not writable by
+// group or other users.
+func loadCABundle(path string) (*x509.CertPool, error) {
+	if !isCanonicalAbsPath(path) {
+		return nil, ErrCAInvalid
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, ErrCAUnavailable
+	}
+	defer f.Close()
+
+	var st unix.Stat_t
+	if unix.Fstat(int(f.Fd()), &st) != nil {
+		return nil, ErrCAUnavailable
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0o022 != 0 || st.Size <= 0 || st.Size > MaxCABundleBytes {
+		return nil, ErrCAInvalid
+	}
+	pemBytes, err := io.ReadAll(io.LimitReader(f, MaxCABundleBytes+1))
+	if err != nil || len(pemBytes) == 0 || len(pemBytes) > MaxCABundleBytes {
+		return nil, ErrCAInvalid
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return nil, ErrCAInvalid
+	}
+	return pool, nil
+}

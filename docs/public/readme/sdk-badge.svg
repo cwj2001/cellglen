@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 176 22" role="img" aria-label="SDKs: E2B JS &amp; Python v2" style="--fg:#fff;--label:#26324b;--value:#3358d9;--border:#8c9bb9">
+<title>SDKs: E2B JS &amp; Python v2</title>
+<defs><clipPath id="badge"><rect width="176" height="22" rx="3"/></clipPath></defs>
+<g clip-path="url(#badge)"><path d="M0 0h46v22H0z" fill="var(--label)"/><path d="M46 0h130v22H46z" fill="var(--value)"/></g>
+<rect x=".5" y=".5" width="175" height="21" rx="2.5" fill="none" stroke="var(--border)" stroke-opacity=".45"/>
+<g fill="var(--fg)" font-family="Segoe UI,Arial,sans-serif" font-size="11" font-weight="600" text-anchor="middle"><text x="23" y="15">SDKs</text><text x="111" y="15">E2B JS &amp; Python v2</text></g>
+</svg>

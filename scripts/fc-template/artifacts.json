@@ -1,0 +1,9 @@
+{
+  "firecrackerVersion": "v1.17.0",
+  "archiveURL": "https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-x86_64.tgz",
+  "archiveSHA256": "06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558",
+  "firecrackerSHA256": "99ad0f5cd0514a88aad0e9ae8cfdb3cc3b4ab9d190e1194602406c786b5de7a5",
+  "kernelURL": "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20261105-6ea6634994fa-0/x86_64/vmlinux-6.18.56",
+  "kernelEmbeddedConfig": "CONFIG_FUSE_FS=y",
+  "kernelSHA256": "af348226aa2a25b846156150d5cdb5dae3bf2a022f1db176e3a2b9a3249817bf"
+}

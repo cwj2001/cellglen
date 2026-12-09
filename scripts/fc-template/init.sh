@@ -1,0 +1,43 @@
+#!/bin/bash
+set -eu
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+# CI kernels with CONFIG_DEVTMPFS_MOUNT already mount /dev before init.
+if ! mountpoint -q /dev; then
+    mount -t devtmpfs devtmpfs /dev
+fi
+mkdir -p /run /tmp /dev/pts /sys/fs/cgroup
+mount -t tmpfs -o mode=755 tmpfs /run
+mount -t tmpfs -o mode=1777 tmpfs /tmp
+# The envd storage transaction requires an empty root-only staging directory.
+mkdir -p /run/platform-storage /dataset
+chown 0:0 /run/platform-storage /dataset
+chmod 700 /run/platform-storage
+chmod 755 /dataset
+mount -t devpts devpts /dev/pts
+mount -t cgroup2 none /sys/fs/cgroup
+ip link set lo up
+ip addr add 172.30.0.2/30 dev eth0
+ip link set eth0 up
+ip route add default via 172.30.0.1
+# A pristine template has no slot-bound IPv6 or public DNS. Fresh provisioning
+# atomically installs the captured resolver set before launching user workloads;
+# deny/no-DNS keeps this fail-fast loopback sink. Restores retain the captured
+# resolver file and rebind only the managed static IPv6 address to their new slot.
+printf 'options timeout:1 attempts:1 ndots:1\nnameserver 127.0.0.1\n' > /etc/resolv.conf
+# Host-local storage is reached via the tap gateway; vmm-helper net-up DNATs
+# only allowed ports onward (guestHostAlias). Kept in sync with core.HostAlias.
+printf '127.0.0.1 localhost\n::1 localhost\n172.30.0.1 host.cellglen.internal\n' > /etc/hosts
+# FUSE support is a template prerequisite, not a best-effort feature.
+grep -qw fuse /proc/filesystems
+# The pristine snapshot captures guest page cache: warm system CA roots and,
+# when s3fs is installed (--with-s3fs), the storage bootstrap toolchain so
+# restored VMs start with them resident.
+cat /etc/ssl/certs/ca-certificates.crt >/dev/null 2>&1 || true
+if [ -x /usr/bin/s3fs ]; then
+    /usr/bin/s3fs --version >/dev/null
+    cat /usr/bin/s3fs /usr/lib/libcurl.so* /usr/lib/libssl.so* /usr/lib/libcrypto.so* /usr/lib/libcares.so* /usr/lib/libfuse*.so* /usr/lib/libxml2.so* >/dev/null 2>&1 || true
+fi
+cat /proc/filesystems > /dev/ttyS0
+exec /usr/local/bin/envd -isnotfc -port 49983 -cgroup-root /sys/fs/cgroup

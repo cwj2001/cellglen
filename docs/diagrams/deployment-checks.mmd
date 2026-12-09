@@ -1,0 +1,10 @@
+flowchart TD
+    accTitle: Startup and admission checks
+    accDescr: Conceptual operator sequence for one controller and one remote execution node. Prepare trusted identities and persistent stores with admission closed, start nodes then the controller then the optional data gateway, and separately verify HTTPS liveness, current owner admission and an owned guest data path before opening admission. Embedded execution omits the separate node process. Startup can recover accepted work and run expiry.
+    prepare["Prepare stores and trust<br/>Admission closed"]
+    nodes["Start node<br/>Omit if embedded"]
+    controller["Start controller"]
+    gateway["Start optional gateway"]
+    checks["Check separately<br/>Liveness · admission · data"]
+    open["Open intended admission"]
+    prepare --> nodes --> controller --> gateway --> checks --> open

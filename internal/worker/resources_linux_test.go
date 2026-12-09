@@ -1,0 +1,265 @@
+package worker
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestCPUHeadroomUsesSeparatePhysicalAndQuotaDomains(t *testing.T) {
+	now := time.Unix(1, 0)
+	for _, tc := range []struct {
+		name               string
+		busy, usage, guest uint64
+		expected           int64
+	}{
+		{"outside-busy-does-not-become-quota-usage", 100, 200000, 0, 6000},
+		{"starting-guest-replaced-by-forecast-not-double-charged", 100, 200000, 20, 8000},
+		{"starting-native-hosttime-remains-background", 30, 300000, 20, 7000},
+		{"physical-affinity-bound-still-applies", 140, 100000, 0, 2000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := &linuxSnapshot{at: now, domains: []cpuDomain{{path: "node", quota: 8000}}, runs: map[string]processCounters{"vm": {start: 1}}}
+			current := &linuxSnapshot{at: now.Add(100 * time.Millisecond), busy: tc.busy, domains: []cpuDomain{{path: "node", quota: 8000, usage: tc.usage}}, runs: map[string]processCounters{"vm": {start: 1, user: tc.guest, guest: tc.guest}}}
+			got := cpuHeadroom(resourceFrame{capacity: 8000}, current, old, 16000)
+			if got.err != nil || got.freeCPU != tc.expected {
+				t.Fatalf("free=%d error=%v, want %d", got.freeCPU, got.err, tc.expected)
+			}
+		})
+	}
+}
+
+func TestInvalidStartingCountersNeverEarnCPUCredits(t *testing.T) {
+	now := time.Unix(1, 0)
+	for _, tc := range []struct {
+		name          string
+		before, after processCounters
+	}{
+		{"pid-reuse", processCounters{start: 1}, processCounters{start: 2, user: 20, guest: 20}},
+		{"guest-exceeds-user-system-delta", processCounters{start: 1, user: 50, guest: 10}, processCounters{start: 1, user: 51, guest: 30}},
+		{"counter-reset", processCounters{start: 1, user: 20, guest: 20}, processCounters{start: 1, user: 10, guest: 10}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := &linuxSnapshot{at: now, domains: []cpuDomain{{path: "node", quota: 4000}}, runs: map[string]processCounters{"vm": tc.before}}
+			current := &linuxSnapshot{at: now.Add(100 * time.Millisecond), busy: 20, domains: []cpuDomain{{path: "node", quota: 4000, usage: 200000}}, runs: map[string]processCounters{"vm": tc.after}}
+			frame := cpuHeadroom(resourceFrame{capacity: 4000}, current, old, 8000)
+			if frame.err != nil || frame.freeCPU != 2000 || frame.reason == "" {
+				t.Fatalf("invalid counter credited CPU or lost reason: %+v", frame)
+			}
+		})
+	}
+	old := &linuxSnapshot{at: now, busy: 100, domains: []cpuDomain{{path: "node", quota: 4000, usage: 100}}}
+	current := &linuxSnapshot{at: now.Add(100 * time.Millisecond), busy: 99, domains: []cpuDomain{{path: "node", quota: 4000, usage: 200}}}
+	if frame := cpuHeadroom(resourceFrame{}, current, old, 8000); frame.err == nil {
+		t.Fatal("host counter reset minted idle")
+	}
+	current.busy = 101
+	current.domains[0].usage = 99
+	if frame := cpuHeadroom(resourceFrame{}, current, old, 8000); frame.err == nil {
+		t.Fatal("cgroup counter reset minted idle")
+	}
+}
+
+func TestNativeRunIdentityRejectsReuseForeignUIDAndExecutable(t *testing.T) {
+	// A real host subprocess and real /proc counters; no guest, Node or CLI operation.
+	command := exec.Command("/bin/sleep", "10")
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { command.Process.Kill(); command.Wait() }()
+	pid := uint32(command.Process.Pid)
+	c, err := readProcessCounters(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := newLinuxResourceReader()
+	if err != nil {
+		t.Skip("local host does not expose supported unified accounting: " + err.Error())
+	}
+	id := RunIdentity{PID: pid, StartTicks: c.start, UID: uint32(os.Getuid())}
+	if _, err := reader.validate(id, "/bin/sleep"); err != nil {
+		t.Fatal(err)
+	}
+	id.StartTicks++
+	if _, err := reader.validate(id, "/bin/sleep"); err == nil {
+		t.Fatal("reused PID/start accepted")
+	}
+	id.StartTicks = c.start
+	id.UID++
+	if _, err := reader.validate(id, "/bin/sleep"); err == nil {
+		t.Fatal("foreign UID accepted")
+	}
+	id.UID = uint32(os.Getuid())
+	if _, err := reader.validate(id, "/bin/true"); err == nil {
+		t.Fatal("foreign executable accepted")
+	}
+	assignedCgroup := reader.cgroup
+	reader.cgroup = t.TempDir()
+	if _, err := reader.validate(id, "/bin/sleep"); err == nil {
+		t.Fatal("unavailable assigned cgroup membership accepted")
+	}
+	reader.cgroup = assignedCgroup
+	if err := command.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	command.Wait()
+	if _, err := reader.validate(id, "/bin/sleep"); err == nil {
+		t.Fatal("exited run accepted")
+	}
+}
+
+func TestPIDCoordinateProofRequiresOneMatchingNStgid(t *testing.T) {
+	for _, tc := range []struct {
+		name, status string
+		want         bool
+	}{
+		{"same-namespace", "Name:\tworker\nNStgid:\t123\nNSpid:\t123\n", true},
+		{"missing", "Name:\tworker\n", false},
+		{"wrong-pid", "NStgid:\t124\n", false},
+		{"nested-equal-numbers", "NStgid:\t123\t123\n", false},
+		{"nested-different-numbers", "NStgid:\t456\t123\n", false},
+		{"empty", "NStgid:\n", false},
+		{"duplicate", "NStgid:\t123\nNStgid:\t123\n", false},
+		{"zero", "NStgid:\t0\n", false},
+		{"signed", "NStgid:\t+123\n", false},
+		{"malformed", "NStgid:\t123x\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := samePIDCoordinates([]byte(tc.status), 123); got != tc.want {
+				t.Fatalf("same PID coordinates=%t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAssignedCgroupThreadMembershipIsExactAndFresh(t *testing.T) {
+	group := t.TempDir()
+	path := filepath.Join(group, "cgroup.threads")
+	for _, tc := range []struct {
+		name, members string
+		want, bad     bool
+	}{
+		{"exact", "12\n123\n456\n", true, false},
+		{"prefix-is-not-leader", "1234\n12345\n", false, false},
+		{"suffix-is-not-leader", "9123\n", false, false},
+		{"duplicate-kernel-members", "0\n123\n123\n", true, false},
+		{"leader-moved", "12\n456\n", false, false},
+		{"empty", "", false, false},
+		{"partial-line", "123", false, true},
+		{"invalid-relevant-line", "123x\n", false, true},
+		{"invalid-trailing-data", "123\ninvalid\n", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(tc.members), 0600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := cgroupHasThread(group, 123)
+			if (err != nil) != tc.bad || got != tc.want {
+				t.Fatalf("member=%t error=%v, want member=%t malformed=%t", got, err, tc.want, tc.bad)
+			}
+		})
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cgroupHasThread(group, 123); err == nil {
+		t.Fatal("missing kernel membership read accepted")
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cgroupHasThread(group, 123); err == nil {
+		t.Fatal("unreadable kernel membership source accepted")
+	}
+}
+
+func TestProcNumericFixtureRejectsInvalidGuestCounters(t *testing.T) {
+	fields := make([]string, 41)
+	for i := range fields {
+		fields[i] = "0"
+	}
+	fields[0] = "S"
+	fields[11] = "30"
+	fields[12] = "10"
+	fields[19] = "123"
+	fields[40] = "20"
+	path := filepath.Join(t.TempDir(), "stat")
+	if err := os.WriteFile(path, []byte("42 (native vm) "+strings.Join(fields, " ")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counters, err := parseProcessCounters(b)
+	if err != nil || counters.start != 123 || counters.user != 30 || counters.system != 10 || counters.guest != 20 {
+		t.Fatalf("numeric proc fixture rejected: %+v %v", counters, err)
+	}
+	for _, guest := range []string{"-1", "41", "18446744073709551616"} {
+		fields[40] = guest
+		if _, err = parseProcessCounters([]byte("42 (native vm) " + strings.Join(fields, " "))); err == nil {
+			t.Fatal("invalid guest CPU counter accepted")
+		}
+	}
+}
+
+func TestParseProcessStartTicksToleratesKVMGuestSkew(t *testing.T) {
+	fields := make([]string, 41)
+	for i := range fields {
+		fields[i] = "0"
+	}
+	fields[0] = "S"
+	fields[11] = "30"
+	fields[12] = "10"
+	fields[19] = "123456"
+	// Linux KVM guest_time can exceed adjusted utime+stime by 1-2 ticks.
+	fields[40] = "41"
+	got, err := parseProcessStartTicks([]byte("42 (firecracker) " + strings.Join(fields, " ")))
+	if err != nil || got != 123456 {
+		t.Fatalf("parseProcessStartTicks rejected valid live KVM stat: got=%d err=%v", got, err)
+	}
+	for _, state := range []string{"Z", "X"} {
+		fields[0] = state
+		if _, err := parseProcessStartTicks([]byte("42 (firecracker) " + strings.Join(fields, " "))); err == nil {
+			t.Fatalf("parseProcessStartTicks accepted exited state %q", state)
+		}
+	}
+	fields[0] = "S"
+	fields[19] = "0"
+	if _, err := parseProcessStartTicks([]byte("42 (firecracker) " + strings.Join(fields, " "))); err == nil {
+		t.Fatal("parseProcessStartTicks accepted zero start ticks")
+	}
+}
+
+func TestMissingCgroupLimitRequiresKernelControllerInheritanceProof(t *testing.T) {
+	parent := t.TempDir()
+	child := filepath.Join(parent, "child")
+	if err := os.Mkdir(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := readCgroupLimit(child, "cpu", "cpu.max"); err == nil {
+		t.Fatal("missing controller accounting silently became unlimited")
+	}
+	control := filepath.Join(parent, "cgroup.subtree_control")
+	if err := os.WriteFile(control, []byte("memory io"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, inherited, err := readCgroupLimit(child, "cpu", "cpu.max"); err != nil || !inherited {
+		t.Fatal("disabled child controller did not inherit ancestor accounting")
+	}
+	if err := os.WriteFile(control, []byte("cpu memory io"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := readCgroupLimit(child, "cpu", "cpu.max"); err == nil {
+		t.Fatal("enabled controller with missing quota silently became unlimited")
+	}
+	if err := os.WriteFile(filepath.Join(child, "cpu.max"), []byte("200000 100000"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if text, inherited, err := readCgroupLimit(child, "cpu", "cpu.max"); err != nil || inherited || text != "200000 100000" {
+		t.Fatal("finite assigned quota was ignored")
+	}
+}

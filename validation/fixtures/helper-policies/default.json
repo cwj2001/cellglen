@@ -1,0 +1,1 @@
+{"uidBase":2000000,"slots":32767,"nodeUID":1004,"home":"/var/lib/node","firecracker":"/opt/cellglen/firecracker","kernel":"/opt/cellglen/kernel","cgroupRoot":"/sys/fs/cgroup/cellglen","stateDir":"/run/cellglen-vmm","maxCaptureMiB":1024,"controlAddresses":["192.0.2.254"]}

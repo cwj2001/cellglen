@@ -1,0 +1,8 @@
+flowchart TD
+    accTitle: Full capture and new-identity restore
+    accDescr: Quiesce an owned sandbox before capture where consistency requires it. Capture retains the complete RAM and private disk graph and thaws the source. Restore locally from the retained graph or publish a committed shared checkpoint for receiver-only restore. Both create a new SID and token. External dataset objects are outside capture and need their own backup.
+    source["Source sandbox"] -->|Capture| full["Full snapshot"]
+    full -->|Local restore| fork["New sandbox<br/>New SID + token"]
+    full -->|Publish| shared["Committed checkpoint"]
+    shared -->|Receiver restore| fork
+    full -. Not captured .-> external["/dataset<br/>Separate backup"]

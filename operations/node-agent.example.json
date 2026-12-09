@@ -1,0 +1,62 @@
+{
+  "id": "node-example",
+  "stateDir": "/srv/cellglen/private/node-journal",
+  "listen": "127.0.0.1:8443",
+  "controlPlaneUrl": "https://controller.example.test:8442",
+  "controllerIdentity": "controller-management",
+  "dataGatewayIdentities": ["gateway-data"],
+  "clusterId": "example-cluster",
+  "templateId": "qualified-template",
+  "tls": {
+    "certFile": "/srv/cellglen/private/node-example.crt",
+    "keyFile": "/srv/cellglen/private/node-example.key",
+    "caFile": "/srv/cellglen/private/node-role-ca.crt"
+  },
+  "worker": {
+    "firecracker": "/srv/cellglen/bin/firecracker",
+    "kernel": "/srv/cellglen/runtime/vmlinux",
+    "helper": "/srv/cellglen/bin/vmm-helper",
+    "templateDir": "/srv/cellglen/templates/qualified-template",
+    "home": "/srv/cellglen/private/runtime",
+    "cpuCount": 1,
+    "memoryMB": 512,
+    "diskSizeMB": 1024,
+    "operationTimeoutSeconds": 60
+  },
+  "nodeResources": {
+    "stateDir": "/srv/cellglen/private/physical-pool",
+    "memoryPolicy": "guaranteed",
+    "memoryPoolBytes": 8589934592
+  },
+  "storageBindings": [
+    {
+      "id": "dataset-readonly",
+      "storage": {
+        "endpoint": "https://data.example.test",
+        "bucket": "example-readonly-data",
+        "region": "us-east-1",
+        "addresses": ["192.0.2.10"],
+        "credentialsFile": "/srv/cellglen/private/dataset-readonly.json",
+        "caFile": "/srv/cellglen/private/data-ca.crt",
+        "readinessSha256": "replace-with-actual-readiness-object-sha256"
+      }
+    }
+  ],
+  "checkpointStore": {
+    "Endpoint": "https://artifacts.example.test",
+    "Bucket": "example-private-artifacts",
+    "Region": "us-east-1",
+    "Prefix": "full-checkpoints",
+    "CredentialsFile": "/srv/cellglen/private/artifact-host-rw.json",
+    "CAFile": "/srv/cellglen/private/artifact-ca.crt",
+    "Addresses": ["192.0.2.11"],
+    "MaxArchiveBytes": 68719476736
+  },
+  "heartbeatIntervalSeconds": 5,
+  "managementBodyTimeoutSeconds": 0,
+  "portMin": 24000,
+  "portMax": 24015,
+  "maxInstances": 16,
+  "maxSnapshots": 16,
+  "maxConcurrentGuestRequests": 64
+}

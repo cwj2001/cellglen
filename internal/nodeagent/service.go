@@ -1,0 +1,146 @@
+package nodeagent
+
+import (
+	"context"
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/diagnostics"
+	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/imagespec"
+	"net/http"
+	"net/url"
+)
+
+type CreateRequest struct {
+	Egress             egress.Request              `json:"egress"`
+	DynamicCredentials []egressbroker.DynamicRoute `json:"dynamicCredentials,omitempty"`
+	ID                 string                      `json:"id,omitempty"`
+	OperationID        string                      `json:"operationId,omitempty"`
+	StorageBindingID   string                      `json:"storageBindingId"`
+	StorageMode        string                      `json:"storageMode,omitempty"`
+	TemplateID         string                      `json:"templateId"`
+	TimeoutSeconds     int                         `json:"timeoutSeconds"`
+	Metadata           map[string]string           `json:"metadata,omitempty"`
+	EnvVars            map[string]string           `json:"envVars,omitempty"`
+}
+
+// UpdateNetworkRequest atomically replaces a running sandbox's egress policy
+// and optional RAM-only dynamic credential transform routes.
+type UpdateNetworkRequest struct {
+	ID                 string                      `json:"id"`
+	OperationID        string                      `json:"operationId"`
+	Egress             egress.Request              `json:"egress"`
+	DynamicCredentials []egressbroker.DynamicRoute `json:"dynamicCredentials,omitempty"`
+}
+
+// TimeoutRequest identifies one journal lease extension. Exact replay returns
+// the original outcome; a changed timeout within that scope conflicts.
+type TimeoutRequest struct {
+	ID             string `json:"id"`
+	OperationID    string `json:"operationId"`
+	TimeoutSeconds int    `json:"timeoutSeconds"`
+	ExtendOnly     bool   `json:"extendOnly,omitempty"`
+}
+
+type CreateResultRequest struct {
+	ID          string         `json:"id"`
+	OperationID string         `json:"operationId"`
+	Expected    *CreateRequest `json:"expected,omitempty"`
+}
+
+// CreateResult reports the node's authenticated current lifecycle observation.
+// Ready is authoritative as of that read; Instance.ExpiresAt is the canonical
+// journal lease deadline.
+type CreateResult struct {
+	Acceptance string
+	State      string
+	Code       string
+	Instance   *core.Instance
+}
+
+type TemplateInfo struct {
+	TemplateID     string            `json:"templateID"`
+	ManifestSHA256 string            `json:"manifestSHA256"`
+	Profile        imagespec.Profile `json:"profile"`
+	Ready          bool              `json:"ready"`
+}
+type NodeInfo struct {
+	Owner                      core.ExecutionOwner `json:"owner"`
+	Heartbeat                  core.NodeHeartbeat  `json:"heartbeat"`
+	RouteTag                   string              `json:"routeTag"`
+	PoolIdentity               string              `json:"poolIdentity"`
+	NativeHomeIdentity         string              `json:"nativeHomeIdentity"`
+	PortMin, PortMax           int
+	HTTPPorts                  []int `json:"httpPorts,omitempty"`
+	MaxInstances, MaxSnapshots int
+	PolicyVersion              uint64
+	Quiescent                  bool
+	Diagnostics                bool           `json:"diagnostics"`
+	TemplateCatalog            []TemplateInfo `json:"templateCatalog"`
+	Placement                  *PlacementInfo `json:"placement,omitempty"`
+	AdmissionReasonCode        string         `json:"admissionReasonCode,omitempty"`
+}
+type CatalogRequest struct {
+	Cursor string
+	Limit  int
+}
+
+// InstancePage reports node-authoritative live instances and running count.
+// The node evaluates canonical journal deadlines before including an instance.
+type InstancePage struct {
+	Items      []core.Instance
+	NextCursor string
+	Running    int
+	Complete   bool
+}
+type SnapshotPage struct {
+	Items      []core.Snapshot
+	NextCursor string
+	Complete   bool
+}
+type NodePolicy struct {
+	Version                    uint64
+	Draining                   bool
+	MaxInstances, MaxSnapshots int
+}
+
+// SuspensionService is an optional explicit lifecycle extension. Operation IDs
+// identify one caller intent, not a permanent sandbox-level desired state.
+type SuspensionService interface {
+	Suspend(context.Context, string, string, string) (core.Instance, error)
+	Resume(context.Context, string, string) (core.Instance, error)
+}
+
+// NetworkUpdateService is an optional runtime egress policy update extension.
+type NetworkUpdateService interface {
+	UpdateNetwork(context.Context, UpdateNetworkRequest) (core.Instance, error)
+}
+
+// DiagnosticService is additive: older execution services may not support reads.
+type DiagnosticService interface {
+	Diagnostics(context.Context, diagnostics.Query) (diagnostics.Node, error)
+}
+
+type Service interface {
+	Info(context.Context) (NodeInfo, error)
+	Reconcile(context.Context, string) (ReconcileReport, error)
+	Create(context.Context, CreateRequest) (core.Instance, error)
+	CreateResult(context.Context, CreateResultRequest) (CreateResult, error)
+	Instance(context.Context, string) (core.Instance, error)
+	Instances(context.Context, CatalogRequest) (InstancePage, error)
+	Capture(context.Context, string, string) (core.Snapshot, error)
+	Snapshot(context.Context, string) (core.Snapshot, error)
+	Snapshots(context.Context, CatalogRequest) (SnapshotPage, error)
+	RestoreSandbox(context.Context, string, CreateRequest) (core.Instance, error)
+	PublishCheckpoint(context.Context, string, string) (checkpointstore.Receipt, error)
+	CheckpointInfo(context.Context, checkpointstore.Receipt) (checkpointstore.Descriptor, error)
+	RestoreCheckpoint(context.Context, checkpointstore.Receipt, CreateRequest) (core.Instance, error)
+	Remove(context.Context, string) error
+	RemoveSnapshot(context.Context, string) error
+	RefreshStorage(context.Context, string, string) (core.Instance, error)
+	SetTimeout(context.Context, TimeoutRequest) (core.Instance, error)
+	ApplyPolicy(context.Context, NodePolicy) error
+	DataTarget(context.Context, string, string, int) (url.URL, http.RoundTripper, error)
+	Close() error
+}

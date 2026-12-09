@@ -1,0 +1,72 @@
+package worker
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+)
+
+type fcDriverAdapter struct{ *firecracker.Driver }
+
+func (d fcDriverAdapter) Restore(ctx context.Context, id string, s fcSnapshot, disk string, n fcNetwork, p RuntimeCPUPlacement) (fcRun, error) {
+	r, e := d.Driver.Restore(ctx, id, firecracker.Snapshot{Mem: s.Mem, State: s.State}, disk, firecracker.Network{Namespace: n.Namespace, TapName: n.TapName, GuestMAC: n.GuestMAC}, firecracker.Placement{Name: p.Name})
+	return fcRun{r.PID, r.StartTicks}, e
+}
+func (d fcDriverAdapter) CreateSnapshot(ctx context.Context, id, dest string) error {
+	return d.Driver.CreateSnapshot(ctx, id, dest)
+}
+func (d fcDriverAdapter) Alive(id string) (fcRun, bool, error) {
+	r, ok, e := d.Driver.Alive(id)
+	return fcRun{r.PID, r.StartTicks}, ok, e
+}
+
+// NewFirecracker opens one or more operator-built pristine templates. The drive
+// path in each snapshot is the constant jail path, so templates are independent
+// of Home.
+func NewFirecracker(c Config, resources *NodeResources) (*Firecracker, error) {
+	if e := validateFCConfig(c); e != nil {
+		return nil, e
+	}
+	if resources == nil {
+		return nil, errors.New("worker requires the shared node resource authority")
+	}
+	jail, e := firecracker.LoadJailConfig(firecracker.JailConfigPath)
+	if e != nil {
+		return nil, e
+	}
+	if jail.Home != c.Home || jail.Firecracker != c.Firecracker || jail.Kernel != c.Kernel || jail.NodeUID != os.Getuid() {
+		return nil, errors.New("worker paths or UID disagree with helper authority")
+	}
+	if resources.cfg.RuntimeCPU != nil && resources.cfg.RuntimeCPU.Root != jail.CgroupRoot {
+		return nil, errors.New("RuntimeCPU root disagrees with helper cgroup authority")
+	}
+	c.Templates = NormalizeTemplates(c.Templates)
+	loaded, e := loadFCTemplatesWithQuota(c, resources)
+	if e != nil {
+		return nil, e
+	}
+	var limits firecracker.RootfsLimits
+	if diskCfg, ok := resources.DiskQuota(); ok {
+		limits = firecracker.RootfsLimits{MaxDiskBytes: diskCfg.MaxSandboxDiskBytes, MaxInodes: diskCfg.MaxSandboxInodes}
+	}
+	w := &Worker{config: c, resources: resources, client: &http.Client{Transport: &http.Transport{Proxy: nil, DisableCompression: true}, Timeout: time.Duration(c.OperationTimeoutSeconds) * time.Second}}
+	f := &Firecracker{w: w, driver: fcDriverAdapter{&firecracker.Driver{Root: c.Home, Helper: c.Helper, DiskLimits: limits}}}
+	if len(c.Templates) == 0 {
+		f.template = loaded[0].cacheDir
+		f.validatedTemplate = loaded[0].manifest
+		f.validatedIdentity = loaded[0].identity
+		w.templateManifest = loaded[0].appManifest
+	} else {
+		f.templates = make(map[string]fcValidatedTemplate, len(loaded))
+		f.templateOrder = make([]string, 0, len(loaded))
+		for _, entry := range loaded {
+			f.templates[entry.id] = entry
+			f.templateOrder = append(f.templateOrder, entry.id)
+		}
+	}
+	return f, nil
+}

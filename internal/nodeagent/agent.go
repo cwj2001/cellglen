@@ -1,0 +1,547 @@
+package nodeagent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"github.com/cwj2001/cellglen/internal/managementjson"
+	"github.com/cwj2001/cellglen/internal/worker"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Agent struct {
+	serviceMethods
+	cfg                          Config
+	engine                       worker.Engine
+	local                        bool
+	resources                    *worker.NodeResources
+	journal                      *journal
+	egressAdmissionFence         string
+	storageBindings              map[string]core.Storage
+	checkpoints                  *checkpointstore.Store
+	mu                           sync.Mutex
+	active                       map[string]bool
+	restoreRefs                  map[string]int
+	dataStreams                  map[string]*dataStreamGroup
+	closed                       bool
+	wg                           sync.WaitGroup
+	server                       *http.Server
+	cancel                       context.CancelFunc
+	closeOnce                    sync.Once
+	closeErr                     error
+	heartbeatTransport           *http.Transport
+	guestTransport               *guestTransport
+	expiryCancel                 context.CancelFunc
+	policy                       NodePolicy
+	lifeCtx                      context.Context
+	wallNow                      func() time.Time
+	nativeHomeIdentity           string
+	routeTag                     string
+	instanceCount, snapshotCount int
+	freePorts                    []int
+	reservedPorts                map[string][]core.PortMapping
+	reservedSnapshots            map[string]bool
+	ambiguousAdmissions          map[string]bool
+	diagnosticCursorKey          string
+	diagnosticSlots              chan struct{}
+	egressAudit                  *egressAuditRuntime
+	egressDNS                    *egressDNSRuntime
+	egressBroker                 *egressBrokerRuntime
+	// Positive verification fingerprints only, bounded by cfg.MaxInstances and
+	// guarded by mu. Every lookup still reads current authority and private bytes.
+	observationProofs map[string][32]byte
+	infoEnvelope      placementEnvelope
+	templates         map[string]TemplateInfo
+	templateList      []TemplateInfo
+	hasCatalog        bool
+	catalogEpoch      string
+}
+
+func New(c Config, e worker.Engine, r *worker.NodeResources) (*Agent, error) {
+	return newAgent(c, e, r, false)
+}
+
+func NewLocal(c Config, e worker.Engine, r *worker.NodeResources) (Service, error) {
+	return newAgent(c, e, r, true)
+}
+
+func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (*Agent, error) {
+	startup := context.Background()
+	if !local || c.ManagementBodyTimeoutSeconds != 0 {
+		if _, err := managementjson.Allowance(c.ManagementBodyTimeoutSeconds); err != nil {
+			return nil, err
+		}
+	}
+	if e == nil || r == nil {
+		return nil, errors.New("agent requires engine and shared physical resource authority")
+	}
+	if r.Identity() == "" {
+		return nil, errors.New("agent requires persistent physical resource identity")
+	}
+	var err error
+	c, err = NormalizeConfigFields(c, local)
+	if err != nil {
+		return nil, err
+	}
+	p := e.Config()
+	if !p.Equal(c.Worker) || p.CPUCount < 1 || p.MemoryMB < 1 || p.DiskSizeMB < 1 || p.OperationTimeoutSeconds < 1 {
+		return nil, errors.New("engine does not match configured node profile")
+	}
+	templates, templateList, hasCatalog, err := buildAgentTemplateCatalog(c, e)
+	if err != nil {
+		return nil, err
+	}
+	var t *http.Transport
+	if !local {
+		t, err = transport(c.TLS, c.ID, c.ControllerIdentity)
+		if err != nil {
+			return nil, err
+		}
+	}
+	bindings := make(map[string]core.Storage, len(c.StorageBindings))
+	for _, binding := range c.StorageBindings {
+		bindings[binding.ID] = binding.Storage
+	}
+	var artifacts *checkpointstore.Store
+	if c.CheckpointStore != nil {
+		artifacts, err = checkpointstore.Open(*c.CheckpointStore)
+		if err != nil {
+			if t != nil {
+				t.CloseIdleConnections()
+			}
+			return nil, errors.New("cannot initialize private checkpoint store")
+		}
+	}
+	j, err := openJournal(c, r.Identity())
+	if err != nil {
+		if t != nil {
+			t.CloseIdleConnections()
+		}
+		return nil, err
+	}
+	a := &Agent{cfg: c, engine: e, resources: r, journal: j, storageBindings: bindings, active: make(map[string]bool), restoreRefs: make(map[string]int), heartbeatTransport: t, guestTransport: newGuestTransport(c.MaxConcurrentGuestRequests), templates: templates, templateList: templateList, hasCatalog: hasCatalog}
+	if hasCatalog {
+		a.catalogEpoch = newPlacementEpoch()
+	}
+	a.guestTransport.DialContext = guestproxy.StreamDialContext(a.guestTransport.DialContext)
+	a.diagnosticCursorKey = randomID()
+	a.diagnosticSlots = make(chan struct{}, 16)
+	a.checkpoints = artifacts
+	a.local = local
+	a.routeTag = core.ExecutionRouteTag(c.ID, j.incarnation, c.ClusterID)
+	a.nativeHomeIdentity, err = homeIdentity(c.Worker.Home)
+	if err != nil {
+		j.close()
+		if t != nil {
+			t.CloseIdleConnections()
+		}
+		return nil, err
+	}
+	if r.DiskQuotaEnabled() {
+		if err = r.VerifyStoragePath(c.Worker.Home); err != nil {
+			j.close()
+			if t != nil {
+				t.CloseIdleConnections()
+			}
+			return nil, err
+		}
+		if c.CheckpointStore != nil {
+			if err = r.VerifyStoragePath(c.StateDir); err != nil {
+				j.close()
+				if t != nil {
+					t.CloseIdleConnections()
+				}
+				return nil, errors.New("nodeagent stateDir must reside on the backing filesystem protected by nodeResources.disk.root when checkpointStore and disk quota are enabled")
+			}
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.expiryCancel = cancel
+	a.lifeCtx = ctx
+	if err = a.startEgressBroker(ctx); err != nil {
+		cancel()
+		j.close()
+		if t != nil {
+			t.CloseIdleConnections()
+		}
+		return nil, err
+	}
+	if err = a.loadAuthority(startup); err != nil {
+		cancel()
+		a.stopEgressBroker()
+		j.close()
+		if t != nil {
+			t.CloseIdleConnections()
+		}
+		return nil, err
+	}
+	if err = a.startEgressAudit(ctx); err != nil {
+		cancel()
+		a.stopEgressBroker()
+		j.close()
+		if t != nil {
+			t.CloseIdleConnections()
+		}
+		return nil, err
+	}
+	if err = a.recoverAuthority(startup); err != nil {
+		cancel()
+		a.stopEgressAudit()
+		j.close()
+		if t != nil {
+			t.CloseIdleConnections()
+		}
+		return nil, err
+	}
+	// Firecracker placement uses the shared node's RuntimeCPU observation.
+	a.cacheInfoEnvelope()
+	a.serviceMethods = serviceMethods{invoke: a.invoke, generate: a.newID, validatedInfo: true}
+	a.wg.Add(1)
+	go a.expiry(ctx)
+	return a, nil
+}
+func (a *Agent) Incarnation() string   { return a.journal.incarnation }
+func (a *Agent) Handler() http.Handler { return http.HandlerFunc(a.serveHTTP) }
+
+func scrubCommandSecrets(q *command) {
+	if q == nil {
+		return
+	}
+	if q.Create != nil && len(q.Create.DynamicCredentials) > 0 {
+		egressbroker.ClearDynamicRoutes(q.Create.DynamicCredentials)
+		q.Create.DynamicCredentials = nil
+	}
+	if q.UpdateNetwork != nil && len(q.UpdateNetwork.DynamicCredentials) > 0 {
+		egressbroker.ClearDynamicRoutes(q.UpdateNetwork.DynamicCredentials)
+		q.UpdateNetwork.DynamicCredentials = nil
+	}
+}
+func one(r *http.Request, key string) string {
+	v := r.Header.Values(key)
+	if len(v) != 1 {
+		return ""
+	}
+	return v[0]
+}
+func (a *Agent) authorized(r *http.Request, data bool) (uint64, bool) {
+	if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.PeerCertificates) == 0 {
+		return 0, false
+	}
+	role := r.TLS.PeerCertificates[0].Subject.CommonName
+	allowed := role != "" && role == a.cfg.ControllerIdentity
+	if data && !allowed {
+		for _, gateway := range a.cfg.DataGatewayIdentities {
+			if role == gateway {
+				allowed = true
+				break
+			}
+		}
+	}
+	if !allowed {
+		return 0, false
+	}
+	inc := one(r, HeaderIncarnation)
+	if one(r, HeaderNodeID) != a.cfg.ID || (inc != "" && inc != a.Incarnation()) || one(r, HeaderClusterID) != a.cfg.ClusterID {
+		return 0, false
+	}
+	s := one(r, HeaderGeneration)
+	g, e := strconv.ParseUint(s, 10, 64)
+	return g, e == nil && strconv.FormatUint(g, 10) == s && (inc != "" || g == 0)
+}
+func (a *Agent) owner(g uint64) core.ExecutionOwner {
+	return core.ExecutionOwner{NodeID: a.cfg.ID, Incarnation: a.Incarnation(), Generation: g}
+}
+func answer(w http.ResponseWriter, r response) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Info != nil {
+		body, err := json.Marshal(r)
+		if err != nil || validateInfoResponse(r, len(body)+1) != nil {
+			http.Error(w, "invalid execution Info response", http.StatusInternalServerError)
+			return
+		}
+		w.Write(append(body, '\n'))
+		return
+	}
+	json.NewEncoder(w).Encode(r)
+}
+func (a *Agent) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	data := strings.HasPrefix(r.URL.EscapedPath(), "/v1/executions/")
+	g, ok := a.authorized(r, data)
+	if !ok {
+		http.Error(w, "execution authorization denied", http.StatusForbidden)
+		return
+	}
+	if data {
+		a.mu.Lock()
+		if a.closed {
+			a.mu.Unlock()
+			http.Error(w, "execution agent unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		a.wg.Add(1)
+		a.mu.Unlock()
+		defer a.wg.Done()
+		a.relay(w, r, g)
+		return
+	}
+	owner := a.owner(g)
+	if r.URL.Path != "/v1/commands" || r.URL.RawPath != "" || r.URL.RawQuery != "" || r.Method != http.MethodPost {
+		http.NotFound(w, r)
+		return
+	}
+	allowance, _ := managementjson.Allowance(a.cfg.ManagementBodyTimeoutSeconds)
+	r = managementjson.WithAllowance(r, allowance)
+	var q command
+	if managementjson.Decode(w, r, &q, 2<<20) != nil {
+		answer(w, response{Owner: owner, Code: "invalid_request", CleanupConfirmed: true})
+		return
+	}
+	defer scrubCommandSecrets(&q)
+	if q.Operation == "info" && validCommand(q) {
+		// Info reads immutable projections only, so Close need not join it.
+		out := a.routineInfo(r.Context())
+		if out.Code == "closed" {
+			http.Error(w, "execution agent unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		out.Owner = owner
+		answer(w, out)
+		return
+	}
+	// Decode before lifetime admission so diagnostic reads can refuse contention
+	// without joining the unbounded mutex queue of native proof/writer commands.
+	// Non-diagnostic commands retain blocking admission; data relay is unchanged.
+	if q.Operation == "diagnostics" || q.Operation == "egressAudit" {
+		if r.Context().Err() != nil {
+			answer(w, response{Owner: owner, Code: "request_cancelled", CleanupConfirmed: true})
+			return
+		}
+		if !a.mu.TryLock() {
+			answer(w, response{Owner: owner, Code: "diagnostics_busy", CleanupConfirmed: true})
+			return
+		}
+	} else {
+		a.mu.Lock()
+	}
+	if a.closed {
+		a.mu.Unlock()
+		http.Error(w, "execution agent unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	a.wg.Add(1)
+	a.mu.Unlock()
+	defer a.wg.Done()
+	out := a.dispatch(r.Context(), q, &owner)
+	out.Owner = owner
+	answer(w, out)
+}
+
+func (a *Agent) dispatch(ctx context.Context, q command, o *core.ExecutionOwner) (out response) {
+	// Both authenticated RPC and the local adapter cross this delivery boundary.
+	// Projection and refusal to disclose observations never rewrite authority.
+	defer func() { out = deliveryResponse(out) }()
+	if q.Operation == "egressAudit" {
+		return a.egressAuditCommand(ctx, q, o)
+	}
+	if q.Operation == "diagnostics" {
+		return a.diagnosticCommand(ctx, q, o)
+	}
+	if o != nil && q.Operation != "info" && q.Operation != "proof" {
+		a.mu.Lock()
+		expected := a.owner(1)
+		switch q.Operation {
+		case "instance", "capture", "refresh", "remove", "lifetimeSet", "updateNetwork", "pause", "hibernate", "remoteHibernate", "resume":
+			if i, _, err := a.journal.instance(q.ID); err == nil {
+				expected = i.Owner
+			}
+		case "snapshot", "restore", "removeSnapshot", "checkpointPublish":
+			if s, _, err := a.journal.snapshot(q.ID); err == nil {
+				expected = s.Owner
+			}
+		}
+		a.mu.Unlock()
+		if *o != expected || o.Generation == 0 {
+			return refused("owner_mismatch")
+		}
+	}
+	run, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(a.lifeCtx, cancel)
+	defer stop()
+	defer cancel()
+	return a.execute(run, q)
+}
+func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
+	if g == 0 {
+		http.Error(w, "execution relay denied", http.StatusForbidden)
+		return
+	}
+	raw := strings.TrimPrefix(r.URL.EscapedPath(), "/v1/executions/")
+	id, suffix, ok := strings.Cut(raw, "/")
+	if !ok || !identifier.MatchString(id) {
+		http.Error(w, "execution relay denied", 403)
+		return
+	}
+	selection, problem := guestproxy.Inspect(r, "/"+suffix)
+	if problem != nil {
+		http.Error(w, problem.Message, problem.Status)
+		return
+	}
+	if selection.ID != id {
+		http.Error(w, "execution relay denied", 403)
+		return
+	}
+	envdHealth := r.Method == http.MethodGet && selection.GuestPort == core.EnvdPort && selection.Path == "/health"
+	i, problem := a.gateFor(id, selection.Token, a.owner(g), envdHealth)
+	if problem != nil {
+		http.Error(w, problem.Message, problem.Status)
+		return
+	}
+	port, ok := i.HostPort(selection.GuestPort)
+	if !ok {
+		http.Error(w, "sandbox port is not exposed", http.StatusForbidden)
+		return
+	}
+	if err := guestproxy.EnableFullDuplex(w, r); err != nil {
+		http.Error(w, "execution relay unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	r, finishStreamIO := guestproxy.BindStreamIO(w, r)
+	defer finishStreamIO()
+	target := &url.URL{Scheme: "http", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}
+	proxy := httputil.ReverseProxy{Rewrite: func(p *httputil.ProxyRequest) {
+		p.SetURL(target)
+		p.Out.URL.Path = selection.Path
+		p.Out.URL.RawPath = selection.RawPath
+		p.Out.URL.RawQuery = p.In.URL.RawQuery
+		p.Out.URL.ForceQuery = p.In.URL.ForceQuery
+		p.Out.Host = target.Host
+		guestproxy.PrepareStreamRequest(p.Out)
+	}, Transport: &localDataTransport{agent: a, id: id, token: selection.Token, guestPort: selection.GuestPort, owner: i.Owner, target: *target}, FlushInterval: -1, ModifyResponse: func(response *http.Response) error {
+		guestproxy.PrepareStreamResponse(r.Context(), w, response)
+		guestproxy.PrepareServiceUnavailableResponse(w, r, response)
+		return nil
+	}, ErrorHandler: func(w http.ResponseWriter, r *http.Request, e error) {
+		if r.Context().Err() != nil {
+			panic(http.ErrAbortHandler)
+		}
+		guestproxy.PrepareStreamResponse(r.Context(), w, nil)
+		http.Error(w, "execution relay unavailable", 502)
+	}}
+	proxy.ServeHTTP(w, r)
+}
+func (a *Agent) heartbeat(ctx context.Context) {
+	info := a.routineInfo(ctx)
+	if info.Info == nil {
+		return
+	}
+	h := info.Info.Heartbeat
+	b, err := json.Marshal(h)
+	if err != nil || len(b) > 64<<10 {
+		return
+	}
+	u, _ := endpoint(a.cfg.ControlPlaneURL)
+	u.Path = "/internal/nodes/heartbeat"
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(b))
+	if err != nil {
+		return
+	}
+	r.Header.Set("Content-Type", "application/json")
+	headers(r, a.cfg.ID, a.Incarnation(), a.cfg.ClusterID, 0)
+	client := http.Client{Transport: a.heartbeatTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	res, err := client.Do(r)
+	if err == nil {
+		io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+		res.Body.Close()
+	}
+}
+func (a *Agent) Run(ctx context.Context) error {
+	if _, err := managementjson.Allowance(a.cfg.ManagementBodyTimeoutSeconds); err != nil {
+		return err
+	}
+	tc, err := tlsMaterial(a.cfg.TLS, a.cfg.ID)
+	if err != nil {
+		return err
+	}
+	a.mu.Lock()
+	if a.closed || a.server != nil {
+		a.mu.Unlock()
+		return ErrClosed
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	a.cancel = cancel
+	a.server = &http.Server{Addr: a.cfg.Listen, Handler: a.Handler(), TLSConfig: tc, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
+	server := a.server
+	a.wg.Add(1)
+	a.mu.Unlock()
+	defer cancel()
+	go func() {
+		defer a.wg.Done()
+		a.heartbeat(ctx)
+		ticker := time.NewTicker(time.Duration(a.cfg.HeartbeatIntervalSeconds) * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				a.heartbeat(ctx)
+			}
+		}
+	}()
+	done := make(chan error, 1)
+	go func() { done <- server.ListenAndServeTLS("", "") }()
+	select {
+	case err = <-done:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return errors.New("node HTTPS listener stopped")
+	case <-ctx.Done():
+		server.Close()
+		<-done
+		return nil
+	}
+}
+func (a *Agent) Close() error {
+	a.closeOnce.Do(func() {
+		a.mu.Lock()
+		a.closed = true
+		a.publishPlacementGateLocked()
+		a.closeDataStreamsLocked()
+		if a.expiryCancel != nil {
+			a.expiryCancel()
+		}
+		if a.cancel != nil {
+			a.cancel()
+		}
+		server := a.server
+		a.mu.Unlock()
+		if server != nil {
+			server.Close()
+		}
+		a.wg.Wait()
+		a.stopEgressAudit()
+		if a.heartbeatTransport != nil {
+			a.heartbeatTransport.CloseIdleConnections()
+		}
+		a.guestTransport.CloseIdleConnections()
+		a.closeErr = a.journal.close()
+	})
+	return a.closeErr
+}

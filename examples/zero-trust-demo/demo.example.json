@@ -1,0 +1,40 @@
+{
+  "apiUrl": "https://127.0.0.1:8443",
+  "sandboxUrl": "https://127.0.0.1:8443",
+  "caFile": "/absolute/path/to/deployment-ca.pem",
+  "apiKey": "your-api-key",
+  "templateID": "base",
+  "storageMode": "none",
+  "timeoutSeconds": 120,
+  "cellglenBin": "/usr/local/bin/cellglen",
+  "cellglenConfig": "/absolute/path/to/private/cellglen-config.json",
+  "domainDemo": {
+    "allowedDomains": [
+      "api.example.com",
+      "rebind.example.com",
+      "short-ttl.example.com"
+    ],
+    "probeAllowedDomain": "api.example.com",
+    "probeAllowedPort": 443,
+    "probeDeniedDomain": "denied.example.net",
+    "rebindDomain": "rebind.example.com",
+    "directDnsBypassIP": "1.1.1.1",
+    "shortTtlDomain": "short-ttl.example.com",
+    "shortTtlIP": "198.18.47.3",
+    "shortTtlPort": 443,
+    "shortTtlWaitSeconds": 3
+  },
+  "diskDemo": {
+    "maxFillMB": 2048,
+    "maxInodesProbe": 70000
+  },
+  "credentialBroker": {
+    "route": "openai",
+    "envVar": "OPENAI_API_KEY",
+    "url": "https://api.openai.com/v1/models",
+    "expectedStatus": 200,
+    "exfilRoute": "github",
+    "exfilUrl": "https://api.github.com/user",
+    "ungrantedHost": "ungranted.example.com"
+  }
+}

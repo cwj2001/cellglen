@@ -1,0 +1,38 @@
+{
+  "id": "node-a",
+  "stateDir": "/srv/cellglen/node-a/journal",
+  "listen": "0.0.0.0:9443",
+  "controlPlaneUrl": "https://management.example.test:8443",
+  "controllerIdentity": "controller-a",
+  "dataGatewayIdentities": ["data-relay-a"],
+  "clusterId": "example-cluster",
+  "templateId": "agent-base",
+  "tls": {
+    "certFile": "/srv/cellglen/private/node-cert.pem",
+    "keyFile": "/srv/cellglen/private/node-key.pem",
+    "caFile": "/srv/cellglen/private/role-ca.pem"
+  },
+  "worker": {
+    "firecracker": "/srv/cellglen/bin/firecracker",
+    "kernel": "/srv/cellglen/runtime/vmlinux",
+    "helper": "/srv/cellglen/bin/vmm-helper",
+    "templateDir": "/srv/cellglen/templates/agent-base",
+    "home": "/srv/cellglen/node-a/runtime",
+    "cpuCount": 1,
+    "memoryMB": 512,
+    "diskSizeMB": 1024,
+    "operationTimeoutSeconds": 60
+  },
+  "nodeResources": {
+    "stateDir": "/srv/cellglen/node-a/resources",
+    "memoryPolicy": "guaranteed",
+    "memoryPoolBytes": 1073741824
+  },
+  "storageBindings": [],
+  "heartbeatIntervalSeconds": 5,
+  "managementBodyTimeoutSeconds": 0,
+  "portMin": 24000,
+  "portMax": 24000,
+  "maxInstances": 1,
+  "maxSnapshots": 1
+}

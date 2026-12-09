@@ -1,0 +1,197 @@
+package nodeagent
+
+import (
+	"context"
+	"errors"
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"net/http"
+	"net/url"
+	"strconv"
+)
+
+func NotAccepted(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && !e.Pending && !e.Started && e.Cleaned
+}
+
+var ErrConflict = errors.New("execution conflict")
+
+func (a *Agent) invoke(ctx context.Context, q command) (response, error) {
+	if q.Operation == "info" && validCommand(q) {
+		// No journal/native access: immutable observation is safe across Close.
+		r := a.routineInfo(ctx)
+		r.Owner = a.owner(1)
+		if err := remoteError(r); err != nil {
+			return r, err
+		}
+		return boundLocalInfo(r)
+	}
+	if q.Operation == "diagnostics" || q.Operation == "egressAudit" {
+		if !a.mu.TryLock() {
+			r := refused("diagnostics_busy")
+			return r, remoteError(r)
+		}
+	} else {
+		a.mu.Lock()
+	}
+	if a.closed {
+		a.mu.Unlock()
+		r := refused("closed")
+		return r, remoteError(r)
+	}
+	a.wg.Add(1)
+	a.mu.Unlock()
+	defer a.wg.Done()
+	r := a.dispatch(ctx, q, nil)
+	if q.Operation != "lifetimeSet" || r.Owner.NodeID == "" {
+		r.Owner = a.owner(1)
+	}
+	return r, remoteError(r)
+}
+func (a *Agent) gate(id, token string, owner core.ExecutionOwner) (core.Instance, *guestproxy.Error) {
+	return a.gateFor(id, token, owner, false)
+}
+
+func (a *Agent) gateFor(id, token string, owner core.ExecutionOwner, envdHealth bool) (core.Instance, *guestproxy.Error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.gateLocked(id, token, owner, envdHealth)
+}
+
+func (a *Agent) gateLocked(id, token string, owner core.ExecutionOwner, envdHealth bool) (core.Instance, *guestproxy.Error) {
+	if a.closed {
+		return core.Instance{}, &guestproxy.Error{Status: 503, Message: "execution node unavailable"}
+	}
+	i, phase, err := a.journal.instance(id)
+	if err != nil || i.Owner.NodeID != owner.NodeID || i.Owner.Incarnation != owner.Incarnation || i.Owner.Generation == 0 || (owner.Generation != 0 && i.Owner.Generation != owner.Generation) || !guestproxy.MatchToken(i.AccessToken, token) {
+		return core.Instance{}, &guestproxy.Error{Status: 401, Message: "invalid sandbox credentials"}
+	}
+	if phase == "removed" || phase == "cancelled" {
+		if envdHealth {
+			return core.Instance{}, &guestproxy.Error{Status: 502, Message: "sandbox was not found"}
+		}
+		return core.Instance{}, &guestproxy.Error{Status: 401, Message: "invalid sandbox credentials"}
+	}
+
+	if !i.ExpiresAt.IsZero() && a.instanceExpired(i) {
+		if envdHealth {
+			return core.Instance{}, &guestproxy.Error{Status: 502, Message: "sandbox was not found"}
+		}
+		return core.Instance{}, &guestproxy.Error{Status: 410, Message: "sandbox expired"}
+	}
+	if phase != "ready" || a.active[id] || i.ExpiresAt.IsZero() || a.egressIntegrityFencedLocked(id) {
+		if envdHealth {
+			return core.Instance{}, &guestproxy.Error{Status: 502, Message: "sandbox was not found"}
+		}
+		return core.Instance{}, &guestproxy.Error{Status: 409, Message: "execution operation pending"}
+	}
+	return i, nil
+}
+func (a *Agent) DataTarget(ctx context.Context, id, token string, guestPort int) (url.URL, http.RoundTripper, error) {
+	i, e := a.gateFor(id, token, a.owner(0), guestPort == core.EnvdPort && guestproxy.IsEnvdHealthProbe(ctx))
+	if e != nil {
+		return url.URL{}, nil, e
+	}
+	port, ok := i.HostPort(guestPort)
+	if !ok {
+		return url.URL{}, nil, &guestproxy.Error{Status: 403, Message: "sandbox port is not exposed"}
+	}
+	u := url.URL{Scheme: "http", Host: "127.0.0.1:" + strconv.Itoa(port)}
+	return u, &localDataTransport{agent: a, id: id, token: token, guestPort: guestPort, owner: i.Owner, target: u}, nil
+}
+
+type localDataTransport struct {
+	agent     *Agent
+	id, token string
+	guestPort int
+	owner     core.ExecutionOwner
+	target    url.URL
+}
+
+func (t *localDataTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Scheme != t.target.Scheme || r.URL.Host != t.target.Host {
+		return nil, errors.New("invalid execution target")
+	}
+	out := r.Clone(r.Context())
+	out.Header.Set("E2b-Sandbox-Id", t.id)
+	out.Header.Set("E2b-Sandbox-Port", strconv.Itoa(t.guestPort))
+	out.Header.Set("X-Access-Token", t.token)
+	selected, e := guestproxy.Inspect(out, out.URL.EscapedPath())
+	if e != nil {
+		return nil, e
+	}
+	envdHealth := r.Method == http.MethodGet && selected.GuestPort == core.EnvdPort && selected.Path == "/health"
+	t.agent.mu.Lock()
+	i, e := t.agent.gateLocked(selected.ID, selected.Token, t.owner, envdHealth)
+	if e != nil {
+		t.agent.mu.Unlock()
+		return nil, e
+	}
+	if i.Owner != t.owner {
+		t.agent.mu.Unlock()
+		return nil, &guestproxy.Error{Status: 401, Message: "invalid sandbox credentials"}
+	}
+	port, ok := i.HostPort(selected.GuestPort)
+	if !ok || selected.ID != t.id || selected.GuestPort != t.guestPort || t.target.Scheme != "http" || t.target.Host != "127.0.0.1:"+strconv.Itoa(port) {
+		t.agent.mu.Unlock()
+		return nil, errors.New("execution target changed")
+	}
+	ctx, finishStream, err := t.agent.registerDataStreamLocked(r.Context(), i)
+	t.agent.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	// Authorization revocation, unlike normal body/caller cleanup, must also
+	// interrupt the original HTTP handler's input/output. AfterFunc runs this
+	// outside Agent.mu; the bound handler joins native-control lifetime.
+	revokeIO := func() {
+		cause := context.Cause(ctx)
+		if errors.Is(cause, errDataStreamExpired) || errors.Is(cause, errDataStreamClock) || errors.Is(cause, errDataStreamRevoked) {
+			guestproxy.RevokeStreamIO(r.Context())
+		}
+	}
+	stopIO := context.AfterFunc(ctx, revokeIO)
+	complete := func() {
+		// Done can close before its AfterFunc starts. If cleanup wins the
+		// callback's stop race, deliver any already-observable revocation
+		// synchronously before releasing registration. If it loses, leave
+		// the callback running: joining it can deadlock reentrant body Close.
+		if stopIO() {
+			revokeIO()
+		}
+		finishStream()
+	}
+	// The original HTTP scope, when present, owns registration through final
+	// output, not merely upstream EOF. Register outside Agent.mu: an already
+	// finished scope may complete synchronously. Without a scope, retain the
+	// existing body/error handoff and explicit-Close duplex lifetime.
+	scopeOwned := guestproxy.AfterStreamIO(r.Context(), complete)
+	handedOff := scopeOwned
+	defer func() {
+		if !handedOff {
+			complete()
+		}
+	}()
+	out = out.WithContext(ctx)
+	out.URL.Path = selected.Path
+	out.URL.RawPath = selected.RawPath
+	out.Host = t.target.Host
+	for _, key := range []string{HeaderNodeID, HeaderIncarnation, HeaderGeneration, HeaderClusterID, "X-API-KEY", "E2b-Sandbox-Id", "E2b-Sandbox-Port", "X-Access-Token"} {
+		out.Header.Del(key)
+	}
+	if selected.GuestPort == core.EnvdPort {
+		out.Header.Set("X-Access-Token", i.AccessToken)
+	}
+	response, err := t.agent.guestTransport.RoundTrip(out)
+	if err != nil {
+		return nil, err
+	}
+	if !scopeOwned {
+		// Preserve duplex writes and keep execution lifetime until explicit
+		// Close after read-half EOF, using the permit's cancellation handoff.
+		response.Body = newForwardingBody(ctx, response.Body, complete)
+		handedOff = true
+	}
+	return response, nil
+}

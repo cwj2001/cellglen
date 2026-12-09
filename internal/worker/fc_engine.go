@@ -1,0 +1,971 @@
+package worker
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"math"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/fctemplate"
+	"github.com/cwj2001/cellglen/internal/imagespec"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+)
+
+type fcSnapshot struct{ Mem, State string }
+type fcNetwork struct {
+	Namespace string                     `json:"namespace"`
+	TapName   string                     `json:"tap"`
+	GuestMAC  string                     `json:"guestMAC"`
+	Index     int                        `json:"index"`
+	Receipt   firecracker.NetworkReceipt `json:"receipt"`
+	Guest     firecracker.GuestNetwork   `json:"guest"`
+}
+type fcRun struct {
+	PID        int
+	StartTicks uint64
+}
+type fcDriver interface {
+	Restore(context.Context, string, fcSnapshot, string, fcNetwork, RuntimeCPUPlacement) (fcRun, error)
+	Pause(context.Context, string) error
+	Resume(context.Context, string) error
+	// CreateSnapshot writes snapshot.mem/snapshot.state into dest (existing, node-owned).
+	CreateSnapshot(ctx context.Context, id, dest string) error
+	State(context.Context, string) (string, error)
+	Kill(context.Context, string) error
+	Alive(string) (fcRun, bool, error)
+	List() ([]string, error)
+}
+
+// Firecracker shares only the envd protocol helpers with the native backend.
+// No operation on this backend invokes the msb executable.
+type Firecracker struct {
+	w                 *Worker
+	driver            fcDriver
+	auditAttach       func(context.Context, string, string, int, firecracker.NetworkReceipt) error
+	auditDetach       func(int, string)
+	broker            BrokerProvider
+	template          string                         // node-materialized pristine snapshot beneath Home (single-template mode)
+	validatedTemplate fctemplate.Manifest            // immutable identity of the validated cache (single-template mode)
+	validatedIdentity string                         // canonical manifest SHA-256 (single-template mode)
+	templates         map[string]fcValidatedTemplate // validated templates keyed by logical ID (multi-template mode)
+	templateOrder     []string                       // sorted logical template IDs (multi-template mode)
+}
+
+var _ Engine = (*Firecracker)(nil)
+var _ TemplateCatalogEngine = (*Firecracker)(nil)
+
+func validateFCConfig(c Config) error {
+	if c.CPUCount < 1 || c.CPUCount > 32 || c.MemoryMB < 128 || c.MemoryMB > 1048576 || c.DiskSizeMB < 1 || int64(c.DiskSizeMB) > math.MaxInt64/fctemplate.MiB || c.OperationTimeoutSeconds < 1 || c.OperationTimeoutSeconds > 3600 {
+		return errors.New("invalid Firecracker resources or timeout")
+	}
+	for _, p := range []string{c.Firecracker, c.Kernel, c.Helper, c.Home} {
+		if !filepath.IsAbs(p) || filepath.Clean(p) != p || p == "/" {
+			return errors.New("Firecracker paths must be canonical absolute paths")
+		}
+	}
+	if len(c.Templates) == 0 {
+		if !filepath.IsAbs(c.TemplateDir) || filepath.Clean(c.TemplateDir) != c.TemplateDir || c.TemplateDir == "/" {
+			return errors.New("Firecracker paths must be canonical absolute paths")
+		}
+		return nil
+	}
+	return ValidateTemplatesFields(c, true)
+}
+
+func (f *Firecracker) Config() Config {
+	c := f.w.config
+	c.Templates = NormalizeTemplates(c.Templates)
+	return c
+}
+
+// TemplateCatalog reports the immutable validated templates held by this
+// Firecracker worker. In single-template legacy mode, ID is empty and the
+// caller binds the single entry to its configured default template ID.
+func (f *Firecracker) TemplateCatalog() []TemplateMetadata {
+	if len(f.templates) > 0 {
+		out := make([]TemplateMetadata, 0, len(f.templateOrder))
+		for _, id := range f.templateOrder {
+			entry := f.templates[id]
+			out = append(out, TemplateMetadata{
+				ID:             entry.id,
+				ManifestSHA256: entry.identity,
+				Profile:        imagespec.Profile{CPUCount: entry.manifest.VCPUs, MemoryMB: entry.manifest.MemMiB, DiskSizeMB: entry.manifest.DiskSizeMB},
+				Launch:         entry.appManifest.Launch,
+				Manifest:       entry.manifest,
+			})
+		}
+		return out
+	}
+	if f.validatedTemplate.Validate() != nil {
+		return nil
+	}
+	id := f.validatedIdentity
+	if id == "" {
+		id, _ = f.validatedTemplate.Identity()
+	}
+	if id == "" {
+		return nil
+	}
+	return []TemplateMetadata{{
+		ManifestSHA256: id,
+		Profile:        imagespec.Profile{CPUCount: f.validatedTemplate.VCPUs, MemoryMB: f.validatedTemplate.MemMiB, DiskSizeMB: f.validatedTemplate.DiskSizeMB},
+		Launch:         f.w.templateManifest.Launch,
+		Manifest:       f.validatedTemplate,
+	}}
+}
+
+func (f *Firecracker) validateInstance(i core.Instance) error {
+	if len(f.templates) == 0 {
+		return f.w.validateInstance(i)
+	}
+	tpl, ok := f.templates[i.TemplateID]
+	if !ok {
+		return errors.New("unknown Firecracker template")
+	}
+	if !identifier.MatchString(i.ID) || core.ValidateStorageMode(i.StorageMode, i.StorageBindingID) != nil || (i.StorageMode != "none" && !identifier.MatchString(i.StorageBindingID)) || core.ValidatePortMappings(i.Ports) != nil || len(i.AccessToken) < 32 || strings.ContainsAny(i.AccessToken, "\r\n\x00") || i.CPUCount != tpl.manifest.VCPUs || i.MemoryMB != tpl.manifest.MemMiB || i.DiskSizeMB != tpl.manifest.DiskSizeMB {
+		return errors.New("instance violates fixed worker contract")
+	}
+	return nil
+}
+
+func (f *Firecracker) validateSuspension(ctx context.Context, i core.Instance) error {
+	if err := f.validateInstance(i); err != nil {
+		return err
+	}
+	if i.CreatedAt.IsZero() || !i.ExpiresAt.After(i.CreatedAt) || !i.ExpiresAt.After(time.Now()) {
+		return errors.New("original instance lease expired or unavailable")
+	}
+	return nil
+}
+
+func (f *Firecracker) appManifestFor(templateID string) (imagespec.Manifest, error) {
+	if len(f.templates) > 0 {
+		tpl, ok := f.templates[templateID]
+		if !ok {
+			return imagespec.Manifest{}, errors.New("unknown Firecracker template")
+		}
+		return tpl.appManifest, nil
+	}
+	return f.w.templateManifest, nil
+}
+
+func (f *Firecracker) ProveApplication(ctx context.Context, i core.Instance) error {
+	manifest, err := f.appManifestFor(i.TemplateID)
+	if err != nil {
+		return err
+	}
+	return f.w.proveApplicationManifest(ctx, i, manifest)
+}
+func fcSnapshotID(ref string) (string, error) {
+	id, ok := strings.CutPrefix(ref, "platform-")
+	if !ok {
+		return "", errors.New("invalid Firecracker snapshot reference")
+	}
+	id, ok = strings.CutSuffix(id, ":capture")
+	if !ok || !identifier.MatchString(id) {
+		return "", errors.New("invalid Firecracker snapshot reference")
+	}
+	return id, nil
+}
+func (f *Firecracker) vmDir(id string) string { return filepath.Join(f.Config().Home, "vms", id) }
+func (f *Firecracker) netPath(id string) string {
+	return filepath.Join(f.Config().Home, "networks", id+".json")
+}
+func (f *Firecracker) helper(ctx context.Context, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "sudo", append([]string{"-n", f.Config().Helper}, args...)...)
+	out := boundedOutput{max: 64 << 10}
+	diagnostic := helperStderr{}
+	cmd.Stdout = &out
+	cmd.Stderr = &diagnostic
+	if cmd.Run() != nil {
+		verb := ""
+		if len(args) > 0 {
+			verb = args[0]
+		}
+		return nil, fmt.Errorf("Firecracker network helper failed (%s): %s", verb, diagnostic.String())
+	}
+	return out.b.Bytes(), nil
+}
+
+func (f *Firecracker) downNetwork(ctx context.Context, id string, slot int) error {
+	// Failed net-up may roll back its root record while the node still owns a
+	// reservation. Observe missing custody rather than asking root to act on an
+	// unknown identifier.
+	b, err := f.helper(ctx, "status", "--id", id, "--slot", strconv.Itoa(slot))
+	if err != nil {
+		return err
+	}
+	var status firecracker.Status
+	if json.Unmarshal(b, &status) != nil || (status.Slot != 0 && status.Slot != slot) {
+		return errors.New("invalid helper slot status")
+	}
+	// Signal planned reader teardown before root kills the NFLOG process.
+	if err == nil && f.auditDetach != nil {
+		data, readErr := os.ReadFile(f.netPath(id))
+		var network fcNetwork
+		if readErr == nil && json.Unmarshal(data, &network) == nil && network.Index == slot && network.Receipt.Birth != "" {
+			f.auditDetach(slot, network.Receipt.Birth)
+		}
+	}
+	if status.Slot != 0 {
+		_, err = f.helper(ctx, "net-down", "--id", id, "--slot", strconv.Itoa(slot))
+	}
+	return err
+}
+func (f *Firecracker) network(ctx context.Context, i core.Instance, s core.Storage, restore bool) (fcNetwork, error) {
+	n, err := f.reserveNetwork(i.ID)
+	if err != nil {
+		return n, err
+	}
+	// The durable reservation, not the lock, owns the index from here on; the
+	// helper runs unlocked so concurrent creates do not serialize on netns setup.
+	var published [][2]uint16
+	for _, p := range i.Ports {
+		if p.HostPort < 1 || p.HostPort > 65535 || p.GuestPort < 1 || p.GuestPort > 65535 {
+			return n, errors.New("invalid network port")
+		}
+		published = append(published, [2]uint16{uint16(p.HostPort), uint16(p.GuestPort)})
+	}
+	var plan firecracker.NetworkPlan
+	if i.StorageMode != "none" {
+		request, err := networkRequest(i.Egress.Request, i.StorageMode, s)
+		if err != nil {
+			return n, err
+		}
+		plan, err = firecracker.PrepareNetwork(ctx, f.Config().Helper, i.ID, n.Index, request)
+		if err != nil {
+			return n, err
+		}
+	}
+	if egress.ValidateCaptured(i.Egress) != nil {
+		return n, errors.New("invalid captured egress")
+	}
+	plan.Policy = i.Egress
+	plan.Restore = restore
+	if i.Egress.HasBroker() {
+		var brokerPorts []uint16
+		if len(i.Egress.CredentialRoutes) > 0 {
+			if f.broker == nil {
+				return n, errors.New("credential broker provider unavailable")
+			}
+			var portErr error
+			brokerPorts, portErr = f.broker.BrokerPortsFor(i.Egress.CredentialRoutes)
+			if portErr != nil {
+				return n, portErr
+			}
+		}
+		if len(i.Egress.BrokerHosts) > 0 && !slices.Contains(brokerPorts, 443) {
+			brokerPorts = append(brokerPorts, 443)
+		}
+		plan.CredentialBrokerPorts = brokerPorts
+	}
+	applied, err := firecracker.ApplyNetwork(ctx, f.Config().Helper, i.ID, n.Index, plan, published)
+	if err != nil {
+		return n, err
+	}
+	n.Namespace, n.TapName, n.GuestMAC, n.Receipt, n.Guest = applied.Namespace, applied.Tap, applied.GuestMAC, applied.Receipt, applied.Guest
+	err = f.writeNetwork(i.ID, n)
+	if err == nil && f.auditAttach != nil {
+		err = f.auditAttach(ctx, f.Config().Helper, i.ID, n.Index, n.Receipt)
+	}
+	return n, err
+}
+
+func networkRequest(policy egress.Request, mode string, s core.Storage) (firecracker.NetworkRequest, error) {
+	request := firecracker.NetworkRequest{Request: policy}
+	request.Request.Infrastructure = nil
+	if mode != "none" {
+		u, err := url.Parse(s.Endpoint)
+		if err != nil {
+			return request, errors.New("invalid storage endpoint")
+		}
+		port := u.Port()
+		if port == "" {
+			port = "443"
+		}
+		value, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || value == 0 {
+			return request, errors.New("invalid storage endpoint port")
+		}
+		for _, address := range s.Addresses {
+			request.Storage = append(request.Storage, firecracker.StorageEndpoint{Address: address, Port: uint16(value)})
+		}
+	}
+	return request, nil
+}
+
+// UpdateNetwork atomically replaces a running Firecracker sandbox's egress
+// ruleset via vmm-helper net-update, refreshes guest /etc/resolv.conf, and
+// synchronizes or purges the guest's ephemeral broker CA.
+func (f *Firecracker) UpdateNetwork(ctx context.Context, i core.Instance, newEgress egress.Captured, brokerInit BrokerInitData) (int, firecracker.NetworkReceipt, error) {
+	if egress.ValidateCaptured(newEgress) != nil {
+		return 0, firecracker.NetworkReceipt{}, errors.New("invalid captured egress")
+	}
+	data, err := os.ReadFile(f.netPath(i.ID))
+	if err != nil {
+		return 0, firecracker.NetworkReceipt{}, errors.New("sandbox network record unavailable")
+	}
+	var n fcNetwork
+	if json.Unmarshal(data, &n) != nil || n.Index < 1 {
+		return 0, firecracker.NetworkReceipt{}, errors.New("invalid sandbox network record")
+	}
+	plan := firecracker.NetworkPlan{Policy: newEgress}
+	if newEgress.HasBroker() {
+		var brokerPorts []uint16
+		if len(newEgress.CredentialRoutes) > 0 {
+			if f.broker == nil {
+				return 0, firecracker.NetworkReceipt{}, errors.New("credential broker provider unavailable")
+			}
+			brokerPorts, err = f.broker.BrokerPortsFor(newEgress.CredentialRoutes)
+			if err != nil {
+				return 0, firecracker.NetworkReceipt{}, err
+			}
+		}
+		if len(newEgress.BrokerHosts) > 0 && !slices.Contains(brokerPorts, 443) {
+			brokerPorts = append(brokerPorts, 443)
+		}
+		plan.CredentialBrokerPorts = brokerPorts
+	}
+	ctx, cancel := f.w.operation(ctx)
+	defer cancel()
+	updated, err := firecracker.UpdateNetwork(ctx, f.Config().Helper, i.ID, n.Index, plan)
+	if err != nil {
+		return 0, firecracker.NetworkReceipt{}, fmt.Errorf("net-update: %w", err)
+	}
+	n.Receipt = updated.Receipt
+	n.Guest = updated.Guest
+	if err := f.writeNetwork(i.ID, n); err != nil {
+		return 0, firecracker.NetworkReceipt{}, fmt.Errorf("write network record: %w", err)
+	}
+	updatedInst := i
+	updatedInst.Egress = newEgress
+	if err := f.bootstrapGuestNetwork(ctx, updatedInst, n, false); err != nil {
+		return n.Index, updated.Receipt, errors.Join(firecracker.ErrNetworkIntegrity, fmt.Errorf("bootstrap guest network: %w", err))
+	}
+	if brokerInit.CAPEM != "" {
+		if err := f.w.syncBrokerCA(ctx, updatedInst, i.AccessToken, brokerInit.CAPEM, brokerInit.EnvVars); err != nil {
+			return n.Index, updated.Receipt, errors.Join(firecracker.ErrNetworkIntegrity, fmt.Errorf("sync broker CA: %w", err))
+		}
+	} else if i.Egress.HasBroker() {
+		if err := f.w.syncBrokerCA(ctx, updatedInst, i.AccessToken, "", nil); err != nil {
+			return n.Index, updated.Receipt, errors.Join(firecracker.ErrNetworkIntegrity, fmt.Errorf("purge broker CA: %w", err))
+		}
+	}
+	return n.Index, updated.Receipt, nil
+}
+
+// PlanEgress resolves through the root helper before accepting a create. Planning
+// has no native effect; slot one supplies the node-wide fenced topology inventory.
+func (f *Firecracker) PlanEgress(ctx context.Context, id string, request egress.Request, mode string, storage core.Storage) (egress.Captured, error) {
+	r, err := networkRequest(request, mode, storage)
+	if err != nil {
+		return egress.Captured{}, err
+	}
+	plan, err := firecracker.PrepareNetwork(ctx, f.Config().Helper, id, 1, r)
+	return plan.Policy, err
+}
+
+func (f *Firecracker) CheckEgressRestore(ctx context.Context, id string, captured egress.Captured, mode string, storage core.Storage) error {
+	current, err := f.PlanEgress(ctx, id, captured.Request, mode, storage)
+	if err != nil {
+		return err
+	}
+	ceilingMode := egress.Allowlist
+	ceilingRules := current.Effective
+	ceilingDomains := current.Domains
+	if egress.HasBroadPublicTCP443(current.Effective) {
+		ceilingMode = egress.Allow
+		ceilingRules = nil
+		ceilingDomains = nil
+	}
+	ceiling := egress.Ceiling{Version: egress.SchemaVersion, Mode: ceilingMode,
+		Rules: ceilingRules, Domains: ceilingDomains,
+		CredentialRoutes: current.CredentialRoutes,
+		ProtectedAllow:   append(slices.Clone(current.ProtectedAllow), current.DomainProtectedAllow...),
+		Infrastructure:   current.Infrastructure, IPv6: egress.IPv6{Enabled: current.IPv6}}
+	for _, rule := range current.DNS {
+		address := rule.CIDR.Addr()
+		if !slices.Contains(ceiling.DNSServers, address) {
+			ceiling.DNSServers = append(ceiling.DNSServers, address)
+		}
+	}
+	return egress.CheckRestore(ceiling, captured)
+}
+
+// SetBrokerProvider attaches the node-agent credential broker provider used to
+// resolve per-sandbox TLS ports, ephemeral CA PEM, and placeholder env vars.
+func (f *Firecracker) SetBrokerProvider(p BrokerProvider) {
+	f.broker = p
+}
+
+func (f *Firecracker) SetEgressAuditObserver(attach func(context.Context, string, string, int, firecracker.NetworkReceipt) error, detach func(int, string)) error {
+	f.auditAttach, f.auditDetach = attach, detach
+	entries, err := os.ReadDir(filepath.Join(f.Config().Home, "networks"))
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		id, ok := strings.CutSuffix(entry.Name(), ".json")
+		if !ok || !identifier.MatchString(id) {
+			continue
+		}
+		data, err := os.ReadFile(f.netPath(id))
+		var network fcNetwork
+		if err != nil || json.Unmarshal(data, &network) != nil {
+			return errors.New("audit network custody unavailable")
+		}
+		if network.Receipt.Birth == "" {
+			continue // A durable reservation has not installed a namespace yet.
+		}
+		if err := attach(context.Background(), f.Config().Helper, id, network.Index, network.Receipt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writeNetwork publishes whole records so reservation scans cannot see a
+// partially written helper receipt.
+func (f *Firecracker) writeNetwork(id string, n fcNetwork) error {
+	b, err := json.Marshal(n)
+	if err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(filepath.Dir(f.netPath(id)), ".network-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, err = file.Write(b)
+	err = errors.Join(err, file.Close())
+	if err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), f.netPath(id))
+}
+
+// reserveNetwork persists one unused index under the node-wide lock. An
+// uncertain helper result after this point still requires net-down cleanup.
+func (f *Firecracker) reserveNetwork(id string) (fcNetwork, error) {
+	var n fcNetwork
+	lock, err := os.OpenFile(filepath.Join(f.Config().Home, "networks.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return n, err
+	}
+	defer lock.Close()
+	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return n, err
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	dir := filepath.Dir(f.netPath(id))
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return n, err
+	}
+	used := map[int]bool{}
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		b, e := os.ReadFile(filepath.Join(dir, e.Name()))
+		if errors.Is(e, os.ErrNotExist) {
+			// Remove deletes a record after net-down without this lock; a
+			// record gone mid-scan has released its index, not corrupted it.
+			continue
+		}
+		if e != nil {
+			return n, e
+		}
+		var existing fcNetwork
+		if json.Unmarshal(b, &existing) != nil {
+			return n, errors.New("invalid network ownership record")
+		}
+		used[existing.Index] = true
+	}
+	for n.Index = 1; n.Index < 32768 && used[n.Index]; n.Index++ {
+	}
+	if n.Index == 32768 {
+		return n, errors.New("Firecracker network indices exhausted")
+	}
+	if _, err = os.Stat(f.netPath(id)); !os.IsNotExist(err) {
+		return n, errors.New("Firecracker network already owned")
+	}
+	return n, f.writeNetwork(id, n)
+}
+func reflink(ctx context.Context, src, dst string) error {
+	if err := exec.CommandContext(ctx, "cp", "--reflink=auto", "--sparse=always", "--", src, dst).Run(); err != nil {
+		return errors.New("Firecracker rootfs reflink failed")
+	}
+	return nil
+}
+func (f *Firecracker) Provision(ctx context.Context, i core.Instance, s core.Storage) (core.LifecycleResult, error) {
+	return f.start(ctx, i, s, nil, nil)
+}
+func (f *Firecracker) Restore(ctx context.Context, i core.Instance, s core.Storage, snap core.Snapshot) (core.LifecycleResult, error) {
+	return f.start(ctx, i, s, &snap, nil)
+}
+
+// cont, when set, restores the same instance from its own hibernation capture:
+// the original token stays, no identity rotation happens, and the witness is
+// advanced to running only after a confirmed workload thaw.
+func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage, snap *core.Snapshot, cont *suspensionWitness) (result core.LifecycleResult, err error) {
+	stage := "validation"
+	owned := false
+	var claim *StartupClaim
+	// One line per startup with cumulative step boundaries: operators locate a
+	// slow or failed step without reading engine internals. Steps refine the
+	// wire stage, whose value set is closed (nodeagent/wire.go).
+	began, step, marks := time.Now(), "validation", make([]string, 0, 14)
+	mark := func(next string) {
+		marks = append(marks, fmt.Sprintf("%s=%d", strings.ReplaceAll(step, " ", "_"), time.Since(began).Milliseconds()))
+		step = next
+		switch next {
+		case "node resources", "native restore", "envd initialization", "storage bootstrap transaction", "envd health", "application startup", "application readiness", "host listener readiness":
+			stage = next
+		}
+	}
+	retain := false
+	defer func() {
+		cleanup := true
+		if claim != nil {
+			err = errors.Join(err, claim.Finish(owned, err == nil || retain))
+		}
+		if err != nil && owned && !retain {
+			c, stop := f.w.operation(context.Background())
+			e := f.Remove(c, i)
+			stop()
+			cleanup = e == nil
+			err = errors.Join(err, e)
+		} else if err != nil && retain {
+			cleanup = false
+		}
+		sid := sha256.Sum256([]byte(i.ID))
+		outcome, failed := "ready", "none"
+		if err != nil {
+			outcome, failed = "failed", strings.ReplaceAll(step, " ", "_")
+		}
+		log.Printf("firecracker_startup sid_sha256=%x restore=%t outcome=%s failed_step=%s cleanup_complete=%t total_ms=%d steps_ms=%s", sid[:8], snap != nil, outcome, failed, cleanup, time.Since(began).Milliseconds(), strings.Join(marks, ","))
+		if err != nil {
+			result = core.LifecycleResult{}
+			err = &StartupError{cause: err, stage: stage, cleanupComplete: cleanup, nativeStarted: owned}
+		}
+	}()
+	if err = f.validateInstance(i); err != nil {
+		return
+	}
+	if err = validateInstanceStorage(i, s); err != nil {
+		return
+	}
+	var source string
+	if snap == nil {
+		if len(f.templates) > 0 {
+			tpl, ok := f.templates[i.TemplateID]
+			if !ok {
+				err = errors.New("unknown Firecracker template")
+				return
+			}
+			source = tpl.cacheDir
+		} else {
+			source = f.Config().TemplateDir
+			if f.template != "" {
+				source = f.template
+			}
+		}
+	} else {
+		var id string
+		id, err = fcSnapshotID(snap.EngineRef)
+		if err != nil {
+			return
+		}
+		egressMatches := snap.Egress.Digest == i.Egress.Digest
+		if cont == nil && !egressMatches {
+			egressMatches = egress.SameBasePolicy(snap.Egress, i.Egress)
+		}
+		if id != snap.ID || len(snap.AccessToken) < 32 || (snap.AccessToken == i.AccessToken) != (cont != nil) || snap.StorageMode != i.StorageMode || snap.StorageBindingID != i.StorageBindingID || snap.Endpoint != s.Endpoint || snap.Bucket != s.Bucket || !egressMatches {
+			err = errors.New("snapshot identity, storage or egress mismatch")
+			return
+		}
+		source = filepath.Join(f.Config().Home, "snapshots", id)
+		if _, err = os.Stat(filepath.Join(source, "complete")); err != nil {
+			return
+		}
+		if d, _, derr := readFCDescriptor(source); derr == nil {
+			if d.TemplateID != "" && d.TemplateID != i.TemplateID {
+				err = errors.New("snapshot template mismatch")
+				return
+			}
+		} else if !errors.Is(derr, os.ErrNotExist) {
+			err = derr
+			return
+		}
+	}
+	var rootfsGeom firecracker.RootfsGeometry
+	if rootfsGeom, err = validateFCRootfsWithQuota(source, i.DiskSizeMB, f.w.resources); err != nil {
+		return
+	}
+	var passwd []byte
+	if i.StorageMode != "none" {
+		passwd, err = readCredentials(s)
+		if err != nil {
+			return
+		}
+	}
+	ctx, cancel := f.w.operation(ctx)
+	defer cancel()
+	mark("node resources")
+	var diskBytes, diskInodes int64
+	if f.w.resources.DiskQuotaEnabled() {
+		diskBytes = SandboxDiskDemand(i.DiskSizeMB)
+		diskInodes = f.w.resources.SandboxHostInodeDemand()
+	}
+	claim, err = f.w.resources.AcquireWithDisk(ctx, i.ID, f.Config().Home, f.w.resources.StartupCPUDemand(i.CPUCount), int64(i.MemoryMB)<<20, diskBytes, diskInodes)
+	if err != nil {
+		return
+	}
+	if rootfsGeom.InodesCount > 0 {
+		if err = claim.SetResidentGuestInodes(int64(rootfsGeom.InodesCount)); err != nil {
+			return
+		}
+	}
+	mark("native restore")
+	var alive bool
+	_, alive, err = f.driver.Alive(i.ID)
+	if err != nil {
+		return
+	}
+	if alive {
+		err = errors.New("Firecracker instance already running")
+		return
+	}
+	if _, e := os.Stat(f.vmDir(i.ID)); !os.IsNotExist(e) {
+		err = errors.New("Firecracker VM directory already exists")
+		return
+	}
+	if _, e := os.Lstat(f.netPath(i.ID)); !os.IsNotExist(e) {
+		err = errors.New("Firecracker network record already exists")
+		return
+	}
+	if err = claim.BeginNative(); err != nil {
+		return
+	}
+	owned = true
+	var n fcNetwork
+	mark("network")
+	n, err = f.network(ctx, i, s, snap != nil)
+	if err != nil {
+		return
+	}
+	if err = os.Mkdir(f.vmDir(i.ID), 0700); err != nil {
+		return
+	}
+	mark("disk")
+	disk := filepath.Join(f.vmDir(i.ID), "rootfs.ext4")
+	if err = reflink(ctx, filepath.Join(source, "rootfs.ext4"), disk); err != nil {
+		return
+	}
+	mark("vmm restore")
+	var run fcRun
+	// The single start attempt: the node authority names the exact original
+	// cgroup child and the helper places the VMM there before it executes.
+	var placement RuntimeCPUPlacement
+	if placement, err = claim.nativePlacement(); err != nil {
+		return
+	}
+	run, err = f.driver.Restore(ctx, i.ID, fcSnapshot{filepath.Join(source, "snapshot.mem"), filepath.Join(source, "snapshot.state")}, disk, n, placement)
+	if err != nil {
+		return
+	}
+	// A successful boot can leave a live guest even when any subsequent
+	// bootstrap acknowledgement is lost. Retain native/resource custody.
+	retain = true
+	uid, e := processUID(run.PID)
+	if e != nil {
+		err = e
+		return
+	}
+	if err = claim.Register(RunIdentity{PID: uint32(run.PID), StartTicks: run.StartTicks, UID: uid}, f.Config().Firecracker); err != nil {
+		return
+	}
+	mark("envd health wait")
+	healthIdentity := i
+	if snap != nil {
+		healthIdentity.AccessToken = snap.AccessToken
+	}
+	if err = f.waitHealth(ctx, healthIdentity); err != nil {
+		return
+	}
+	mark("envd initialization")
+	if snap == nil {
+		var brokerInit BrokerInitData
+		if i.Egress.HasBroker() {
+			if f.broker == nil {
+				err = errors.New("credential broker provider unavailable")
+				return
+			}
+			brokerInit, err = f.broker.BrokerInitFor(i.ID, i.Egress.CredentialRoutes)
+			if err != nil {
+				return
+			}
+		}
+		if err = f.w.initializeFreshWithBroker(ctx, i, brokerInit); err != nil {
+			return
+		}
+	}
+	if err = f.bootstrapGuestNetwork(ctx, healthIdentity, n, snap != nil); err != nil {
+		return
+	}
+	if snap != nil {
+		if i.StorageMode != "none" {
+			err = f.refreshFrozen(ctx, i, s, snap.AccessToken)
+			if err != nil {
+				return
+			}
+		}
+		if cont == nil {
+			if err = f.w.expect(ctx, i, http.MethodPost, "/identity/rotate", snap.AccessToken, map[string]string{"accessToken": i.AccessToken}, 204); err != nil {
+				return
+			}
+			if err = f.w.expect(ctx, i, http.MethodGet, "/files?path=%2Fetc%2Fhostname", snap.AccessToken, nil, 401); err != nil {
+				return
+			}
+			if err = f.w.expect(ctx, i, http.MethodPost, "/identity/rotate", snap.AccessToken, map[string]string{"accessToken": snap.AccessToken}, 401); err != nil {
+				return
+			}
+		} else {
+			if err = f.fcVMState(ctx, i, "Running"); err != nil {
+				return
+			}
+		}
+		// Synchronize or purge the guest's ephemeral broker CA before unfreezing
+		// workload processes so restored sandboxes never inherit stale CA trust.
+		if i.Egress.HasBroker() {
+			if f.broker == nil {
+				err = errors.New("credential broker provider unavailable")
+				return
+			}
+			var brokerRestore BrokerInitData
+			brokerRestore, err = f.broker.BrokerRestoreFor(i.ID, i.Egress.CredentialRoutes)
+			if err != nil {
+				return
+			}
+			if err = f.w.syncBrokerCA(ctx, i, i.AccessToken, brokerRestore.CAPEM, brokerRestore.EnvVars); err != nil {
+				return
+			}
+		} else if cont == nil && (f.broker != nil || snap.Egress.HasBroker()) {
+			if err = f.w.syncBrokerCA(ctx, i, i.AccessToken, "", nil); err != nil {
+				return
+			}
+		}
+		// Every restored guest may resume work even if the thaw ACK is lost.
+		// Beyond dispatch, retain execution and custody for reconciliation or
+		// an explicit delete, including ordinary new-identity Full restores.
+		retain = true
+		if err = f.Unfreeze(ctx, i); err != nil {
+			return
+		}
+		if cont != nil {
+			run, e := f.fcSuspensionRun(i)
+			if e != nil {
+				err = e
+				return
+			}
+			cont.Run, cont.Phase = run, "running"
+			if err = f.w.writeSuspension(i, cont); err != nil {
+				return
+			}
+		}
+	} else if i.StorageMode != "none" {
+		mark("storage bootstrap transaction")
+		if err = f.w.transactionStorage(ctx, i, s, passwd); err != nil {
+			return
+		}
+	}
+	mark("envd health")
+	if i.StorageMode == "none" {
+		err = f.w.expect(ctx, i, http.MethodGet, "/files?path=%2Fetc%2Fhostname", i.AccessToken, nil, 200)
+	} else {
+		err = f.w.readStorageMarker(ctx, i, s, i.AccessToken)
+	}
+	if err != nil {
+		return
+	}
+	var health envdResponse
+	health, err = f.w.expectResponse(ctx, i, http.MethodGet, "/health", i.AccessToken, nil, 204)
+	if err != nil {
+		return
+	}
+	result.EnvdVersion = health.envdVersion
+	if snap == nil {
+		mark("application startup")
+		var manifest imagespec.Manifest
+		if manifest, err = f.appManifestFor(i.TemplateID); err != nil {
+			return
+		}
+		if err = f.w.startApplicationManifest(ctx, i, manifest); err != nil {
+			return
+		}
+	}
+	mark("application readiness")
+	if err = f.ProveApplication(ctx, i); err != nil {
+		return
+	}
+	mark("host listener readiness")
+	err = f.w.provePortListeners(ctx, i)
+	if err == nil {
+		mark("done")
+	}
+	return
+}
+func processUID(pid int) (uint32, error) {
+	b, e := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if e != nil {
+		return 0, e
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(line, "Uid:") {
+			fields := strings.Fields(line)
+			if len(fields) < 2 {
+				break
+			}
+			v, e := strconv.ParseUint(fields[1], 10, 32)
+			return uint32(v), e
+		}
+	}
+	return 0, errors.New("process UID unavailable")
+}
+func (f *Firecracker) waitHealth(ctx context.Context, i core.Instance) error {
+	for {
+		if f.w.expect(ctx, i, http.MethodGet, "/health", i.AccessToken, nil, 204) == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return errors.New("Firecracker envd health deadline expired")
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+func (f *Firecracker) Unfreeze(ctx context.Context, i core.Instance) error {
+	return f.w.Unfreeze(ctx, i)
+}
+func (f *Firecracker) IsRunning(ctx context.Context, i core.Instance) (bool, error) {
+	if !identifier.MatchString(i.ID) {
+		return false, errors.New("invalid instance ID")
+	}
+	_, ok, e := f.driver.Alive(i.ID)
+	return ok, e
+}
+func (f *Firecracker) RunningIDs(ctx context.Context) (map[string]bool, error) {
+	ids, e := f.driver.List()
+	out := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		out[id] = true
+	}
+	return out, e
+}
+func (f *Firecracker) Remove(ctx context.Context, i core.Instance) error {
+	if !identifier.MatchString(i.ID) {
+		return errors.New("invalid instance ID")
+	}
+	b, e := os.ReadFile(f.netPath(i.ID))
+	var n fcNetwork
+	validNetwork := e == nil && json.Unmarshal(b, &n) == nil && n.Index >= 1 && n.Index <= 32767
+	if validNetwork && n.Receipt.Birth != "" && f.auditDetach != nil {
+		// Root kill can terminate the reader before net-down runs.
+		f.auditDetach(n.Index, n.Receipt.Birth)
+	}
+	if err := f.driver.Kill(ctx, i.ID); err != nil {
+		return err
+	}
+	if e == nil {
+		if !validNetwork {
+			return errors.New("invalid network ownership record")
+		}
+		if e = f.downNetwork(ctx, i.ID, n.Index); e != nil {
+			return e
+		}
+		if e = os.Remove(f.netPath(i.ID)); e != nil {
+			return e
+		}
+	} else if !os.IsNotExist(e) {
+		return e
+	}
+	if err := os.RemoveAll(f.vmDir(i.ID)); err != nil {
+		return err
+	}
+	return f.w.resources.ConfirmAbsent(i.ID, f.Config().Home)
+}
+func (f *Firecracker) ProveInstance(ctx context.Context, i core.Instance, s core.Storage) error {
+	if e := f.validateInstance(i); e != nil {
+		return e
+	}
+	if e := validateInstanceStorage(i, s); e != nil {
+		return e
+	}
+	ok, e := f.IsRunning(ctx, i)
+	if e != nil {
+		return e
+	}
+	if !ok {
+		return errors.New("Firecracker instance is absent")
+	}
+	ctx, cancel := f.w.operation(ctx)
+	defer cancel()
+	if e = f.w.expect(ctx, i, http.MethodGet, "/health", i.AccessToken, nil, 204); e != nil {
+		return e
+	}
+	if i.StorageMode != "none" {
+		return f.w.readStorageMarker(ctx, i, s, i.AccessToken)
+	}
+	return f.w.expect(ctx, i, http.MethodGet, "/files?path=%2Fetc%2Fhostname", i.AccessToken, nil, 200)
+}
+
+// boundedOutput caps helper replies; an oversized reply is a protocol error.
+type boundedOutput struct {
+	b   bytes.Buffer
+	max int
+}
+
+func (b *boundedOutput) Write(p []byte) (int, error) {
+	if b.b.Len()+len(p) > b.max {
+		return 0, errors.New("helper output exceeds bound")
+	}
+	return b.b.Write(p)
+}
+
+// helperStderr keeps a printable, single-line excerpt while draining the full
+// stream. Oversized diagnostics must not abort or stall the helper.
+type helperStderr struct {
+	b [200]byte
+	n int
+}
+
+func (s *helperStderr) Write(p []byte) (int, error) {
+	n := min(len(p), len(s.b)-s.n)
+	for j, b := range p[:n] {
+		if b < ' ' || b > '~' {
+			b = ' '
+		}
+		s.b[s.n+j] = b
+	}
+	s.n += n
+	return len(p), nil
+}
+
+func (s *helperStderr) String() string { return strings.TrimSpace(string(s.b[:s.n])) }

@@ -1,0 +1,8 @@
+flowchart TD
+    accTitle: Ordinary creation outcomes
+    accDescr: Conceptual outcomes, not an exhaustive public state enum. A create can return an SDK-ready response, confirmed nonacceptance or an unresolved outcome. Ready here means a usable descriptor; refusing a descriptor after accepted execution is not nonacceptance or permission for another create. Uncertainty requires inspection of the original work. Removal after readiness follows explicit deletion or effective expiry and has independent cleanup.
+    request["Create once"] --> ready["SDK-ready<br/>SID + token"]
+    request --> refused["Confirmed<br/>nonacceptance"]
+    request --> unknown["Unknown outcome"]
+    unknown --> inspect["Inspect original"]
+    ready --> remove["Delete or expiry<br/>Owned cleanup"]

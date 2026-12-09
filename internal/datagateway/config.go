@@ -1,0 +1,92 @@
+package datagateway
+
+import (
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"golang.org/x/sys/unix"
+	"io"
+	"os"
+	"regexp"
+)
+
+// Config is a trusted, immutable owner directory. It contains no management,
+// database, placement, worker, or guest storage configuration.
+type Config struct {
+	Listen          string             `json:"listen"`
+	PublicTLS       PublicTLS          `json:"publicTls"`
+	ClusterID       string             `json:"clusterId"`
+	GatewayIdentity string             `json:"gatewayIdentity"`
+	TLS             nodeagent.TLSFiles `json:"tls"`
+	Nodes           []Node             `json:"nodes"`
+}
+
+type PublicTLS struct {
+	CertFile string `json:"certFile"`
+	KeyFile  string `json:"keyFile"`
+}
+
+// Node pins an operator-provided HTTPS origin and persisted incarnation. Neither
+// is learned from a sandbox ID, controller, database, or a live discovery RPC.
+type Node struct {
+	ID          string `json:"id"`
+	Incarnation string `json:"incarnation"`
+	Identity    string `json:"identity"`
+	URL         string `json:"url"`
+}
+
+var identifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,100}$`)
+
+func privateFile(path string, maxBytes int64) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, errors.New("cannot open gateway private file")
+	}
+	var st unix.Stat_t
+	if unix.Fstat(int(f.Fd()), &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0777 != 0600 || st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 || st.Size > maxBytes {
+		f.Close()
+		return nil, errors.New("gateway private file requires owned regular0600 single-link bounded file")
+	}
+	return f, nil
+}
+
+// Load reads only an owned regular0600 file and rejects unknown fields. Full
+// identity/TLS validation is performed by New before any listener is opened.
+func Load(path string) (Config, error) {
+	var cfg Config
+	f, err := privateFile(path, 2<<20)
+	if err != nil {
+		return cfg, err
+	}
+	defer f.Close()
+	limited := &io.LimitedReader{R: f, N: (2 << 20) + 1}
+	decoder := json.NewDecoder(limited)
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&cfg) != nil || decoder.Decode(new(any)) != io.EOF || limited.N == 0 {
+		return Config{}, errors.New("invalid gateway configuration")
+	}
+	return cfg, nil
+}
+
+func publicTLS(cfg Config) (*tls.Config, error) {
+	key, err := privateFile(cfg.PublicTLS.KeyFile, 2<<20)
+	if err != nil {
+		return nil, err
+	}
+	defer key.Close()
+	// Keep the checked key descriptor through parsing: do not reopen its path.
+	keyPEM, err := io.ReadAll(io.LimitReader(key, (2<<20)+1))
+	if err != nil || len(keyPEM) > 2<<20 {
+		return nil, errors.New("cannot load gateway public TLS key")
+	}
+	certPEM, err := os.ReadFile(cfg.PublicTLS.CertFile)
+	if err != nil {
+		return nil, errors.New("cannot load gateway public TLS certificate")
+	}
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return nil, errors.New("invalid gateway public TLS identity")
+	}
+	return &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, ClientAuth: tls.NoClientCert}, nil
+}

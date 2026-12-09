@@ -1,0 +1,1076 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/cwj2001/cellglen/internal/datagateway"
+	"github.com/cwj2001/cellglen/internal/helperpolicy"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/server"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"github.com/cwj2001/cellglen/internal/worker"
+)
+
+const hostHelp = `Usage: cellglen host SUBCOMMAND
+
+Provision or update Linux host privileges, root helper policy, and systemd
+units for local, node-agent, controller, or data-gateway deployment directories.
+Always supports --dry-run (no root required) to inspect the exact ordered plan.
+
+Subcommands:
+  host setup --dir DEPLOY_DIR [--dry-run] [--install-systemd] [--sudoers-file PATH] [--skip-sudoers] [--replace]
+  host policy-apply --file FILE [--initial] [--dry-run]
+
+Security invariants:
+  - Sudoers drop-in grants NOPASSWD ONLY to the exact vmm-helper path (NEVER cellglen or any other binary)
+    and is validated with visudo -cf BEFORE atomic installation (mode 0440).
+  - /etc/cellglen/vmm-helper.json is validated locally with DecodeJailConfig and published
+    atomically in-process via helperpolicy.Replace under root (UID 0 / EUID 0).
+  - Stateless controller/data-gateway directories skip KVM, cgroup, sudoers, and helper-policy
+    steps and install only their hardened systemd unit when --install-systemd is passed.
+`
+
+type hostSetupOptions struct {
+	dir            string
+	dryRun         bool
+	installSystemd bool
+	sudoersFile    string
+	skipSudoers    bool
+	replace        bool
+}
+
+type hostPolicyApplyOptions struct {
+	file    string
+	initial bool
+	dryRun  bool
+}
+
+type hostStepResult struct {
+	Step    string `json:"step"`
+	Status  string `json:"status"` // "planned", "applied", "skipped", "failed"
+	Detail  string `json:"detail"`
+	Command string `json:"command,omitempty"`
+}
+
+type hostSetupResult struct {
+	Dir    string           `json:"dir"`
+	Role   string           `json:"role,omitempty"`
+	DryRun bool             `json:"dryRun"`
+	Steps  []hostStepResult `json:"steps"`
+}
+
+type hostPolicyApplyResult struct {
+	File    string `json:"file"`
+	Initial bool   `json:"initial"`
+	DryRun  bool   `json:"dryRun"`
+	Action  string `json:"action"` // "planned", "applied"
+	Detail  string `json:"detail,omitempty"`
+}
+
+type hostEnv struct {
+	getuid         func() int
+	geteuid        func() int
+	lstat          func(string) (fileMeta, error)
+	statfsFlags    func(string) (int64, error)
+	readFile       func(string) ([]byte, error)
+	readSafeFile   func(string, int64) ([]byte, error)
+	writeFile      func(string, []byte, os.FileMode) error
+	mkdirAll       func(string, os.FileMode) error
+	chown          func(string, int, int) error
+	chmod          func(string, os.FileMode) error
+	rename         func(string, string) error
+	remove         func(string) error
+	createTemp     func(dir, pattern string) (string, error)
+	runCmd         func(ctx context.Context, name string, args []string, stdin []byte) ([]byte, []byte, error)
+	replacePolicy  func(path string, input io.Reader, initial bool) error
+	lookTool       func(string) (string, error)
+	lookupGID      func(uid int) int
+	jailConfigPath string
+	hardlinksPath  string
+	systemdUnitDst string
+}
+
+func requireAdministratorRoot(uid, euid int) error {
+	if uid != 0 || euid != 0 {
+		return errors.New("real UID and effective UID 0 required")
+	}
+	return nil
+}
+
+func defaultHostEnv() hostEnv {
+	return hostEnv{
+		getuid:       os.Getuid,
+		geteuid:      os.Geteuid,
+		lstat:        osLstatMeta,
+		statfsFlags:  osStatfsFlags,
+		readFile:     os.ReadFile,
+		readSafeFile: osReadSafeConfigFile,
+		writeFile:    os.WriteFile,
+		mkdirAll:     os.MkdirAll,
+		chown:        os.Chown,
+		chmod:        os.Chmod,
+		rename:       os.Rename,
+		remove:       os.Remove,
+		createTemp: func(dir, pattern string) (string, error) {
+			f, err := os.CreateTemp(dir, pattern)
+			if err != nil {
+				return "", err
+			}
+			name := f.Name()
+			if err := f.Close(); err != nil {
+				_ = os.Remove(name)
+				return "", err
+			}
+			return name, nil
+		},
+		runCmd: func(ctx context.Context, name string, args []string, stdin []byte) ([]byte, []byte, error) {
+			cmd := exec.CommandContext(ctx, name, args...)
+			if stdin != nil {
+				cmd.Stdin = bytes.NewReader(stdin)
+			}
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			err := cmd.Run()
+			return stdout.Bytes(), stderr.Bytes(), err
+		},
+		replacePolicy: func(path string, input io.Reader, initial bool) error {
+			if err := requireAdministratorRoot(os.Getuid(), os.Geteuid()); err != nil {
+				return err
+			}
+			return helperpolicy.Replace(path, input, initial)
+		},
+		lookTool: locateSystemTool,
+		lookupGID: func(uid int) int {
+			u, err := user.LookupId(strconv.Itoa(uid))
+			if err == nil {
+				if gid, err := strconv.Atoi(u.Gid); err == nil && gid > 0 {
+					return gid
+				}
+			}
+			return uid
+		},
+		jailConfigPath: firecracker.JailConfigPath,
+		hardlinksPath:  "/proc/sys/fs/protected_hardlinks",
+		systemdUnitDst: "/etc/systemd/system/cellglen-local.service",
+	}
+}
+
+func validSudoersHelperPath(p string) bool {
+	if !isCanonicalAbs(p) {
+		return false
+	}
+	if filepath.Base(p) != "vmm-helper" {
+		return false
+	}
+	if strings.ContainsAny(p, " \t\r\n*?[]:=,!\\#\"';|&<>()$`") {
+		return false
+	}
+	return true
+}
+
+func osReadSafeConfigFile(path string, limit int64) ([]byte, error) {
+	if !isCanonicalAbs(path) {
+		return nil, errInput
+	}
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		st, err := os.Lstat(dir)
+		if err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+			return nil, errInput
+		}
+		if st.Mode().Perm()&0022 != 0 && st.Mode()&os.ModeSticky == 0 {
+			return nil, errInput
+		}
+		if dir == "/" {
+			break
+		}
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, errInput
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0022 != 0 || st.Size() > limit {
+		return nil, errInput
+	}
+	if raw, ok := st.Sys().(*syscall.Stat_t); ok && raw.Nlink != 1 {
+		return nil, errInput
+	}
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || int64(len(b)) > limit {
+		return nil, errInput
+	}
+	return b, nil
+}
+
+func readSafeConfigBytes(path string, env hostEnv, limit int64) ([]byte, error) {
+	if !isCanonicalAbs(path) {
+		return nil, errInput
+	}
+	if env.readSafeFile != nil {
+		return env.readSafeFile(path, limit)
+	}
+	m, err := env.lstat(path)
+	if err != nil || !m.Exists || !m.IsReg || m.IsLink || m.Mode&0022 != 0 || m.Size > limit {
+		return nil, errInput
+	}
+	data, err := env.readFile(path)
+	if err != nil || int64(len(data)) > limit {
+		return nil, errInput
+	}
+	return data, nil
+}
+
+func parseHostSetupArgs(args []string) (hostSetupOptions, helpKind, error) {
+	var o hostSetupOptions
+	if hk := checkSubHelp(args); hk != helpNone {
+		return o, hk, nil
+	}
+	f := flags("host setup")
+	f.StringVar(&o.dir, "dir", "", "")
+	f.BoolVar(&o.dryRun, "dry-run", false, "")
+	f.BoolVar(&o.installSystemd, "install-systemd", false, "")
+	f.StringVar(&o.sudoersFile, "sudoers-file", "/etc/sudoers.d/cellglen", "")
+	f.BoolVar(&o.skipSudoers, "skip-sudoers", false, "")
+	f.BoolVar(&o.replace, "replace", false, "")
+	if err := f.Parse(args); err != nil {
+		return o, helpNone, flagParseHint(err)
+	}
+	if f.NArg() != 0 {
+		return o, helpNone, hintErr("host setup takes no positional arguments")
+	}
+	if !isCanonicalAbs(o.dir) {
+		return o, helpNone, hintErr("--dir must be a canonical absolute path")
+	}
+	if !o.skipSudoers && !isCanonicalAbs(o.sudoersFile) {
+		return o, helpNone, hintErr("--sudoers-file must be a canonical absolute path")
+	}
+	return o, helpNone, nil
+}
+
+func parseHostPolicyApplyArgs(args []string) (hostPolicyApplyOptions, helpKind, error) {
+	var o hostPolicyApplyOptions
+	if hk := checkSubHelp(args); hk != helpNone {
+		return o, hk, nil
+	}
+	f := flags("host policy-apply")
+	f.StringVar(&o.file, "file", "", "")
+	f.BoolVar(&o.initial, "initial", false, "")
+	f.BoolVar(&o.dryRun, "dry-run", false, "")
+	if err := f.Parse(args); err != nil {
+		return o, helpNone, flagParseHint(err)
+	}
+	if f.NArg() != 0 {
+		return o, helpNone, hintErr("host policy-apply takes no positional arguments")
+	}
+	if !isCanonicalAbs(o.file) {
+		return o, helpNone, hintErr("--file must be a canonical absolute path")
+	}
+	return o, helpNone, nil
+}
+
+func runHost(ctx context.Context, args []string, mode string, out, diag io.Writer) int {
+	emitHostHint := func(cmd string, data any, code, hint string, exit int) int {
+		r := envelope{SchemaVersion: 1, Command: cmd, Status: "succeeded", Data: data}
+		if code != "" {
+			r.Status = "failed"
+			r.Error = &safeError{code}
+		}
+		var e error
+		switch mode {
+		case "json":
+			e = json.NewEncoder(out).Encode(r)
+		case "table":
+			if res, ok := data.(hostSetupResult); ok && len(res.Steps) > 0 {
+				e = writeHostSetupTable(out, res)
+				if e == nil && code != "" {
+					e = writeDiagError(diag, code, hint)
+				}
+			} else if res, ok := data.(hostPolicyApplyResult); ok && code == "" {
+				e = writeHostPolicyApplyTable(out, res)
+			} else if code != "" {
+				e = writeDiagError(diag, code, hint)
+			}
+		default:
+			_, _ = fmt.Fprintln(diag, "unsupported_output")
+			return 2
+		}
+		if e != nil {
+			return 1
+		}
+		return exit
+	}
+	emitHost := func(cmd string, data any, code string, exit int) int {
+		return emitHostHint(cmd, data, code, "", exit)
+	}
+	if len(args) == 0 {
+		return writeHelp(out, hostPrimaryHelp)
+	}
+	if hk := checkSubHelp(args); hk != helpNone {
+		if hk == helpAdv {
+			return writeHelp(out, hostHelp)
+		}
+		return writeHelp(out, hostPrimaryHelp)
+	}
+	switch args[0] {
+	case "setup":
+		opts, hk, err := parseHostSetupArgs(args[1:])
+		if hk == helpAdv {
+			return writeHelp(out, hostHelp)
+		}
+		if hk == helpPrimary {
+			return writeHelp(out, hostPrimaryHelp)
+		}
+		if mode != "table" && mode != "json" {
+			return emitHost("host setup", nil, "unsupported_output", 2)
+		}
+		if err != nil {
+			return emitHostHint("host setup", nil, "invalid_arguments", errorHint(err), 2)
+		}
+		res, code, exit := executeHostSetup(ctx, opts, defaultHostEnv())
+		return emitHost("host setup", res, code, exit)
+	case "policy-apply":
+		opts, hk, err := parseHostPolicyApplyArgs(args[1:])
+		if hk == helpAdv {
+			return writeHelp(out, hostHelp)
+		}
+		if hk == helpPrimary {
+			return writeHelp(out, hostPrimaryHelp)
+		}
+		if mode != "table" && mode != "json" {
+			return emitHost("host policy-apply", nil, "unsupported_output", 2)
+		}
+		if err != nil {
+			return emitHostHint("host policy-apply", nil, "invalid_arguments", errorHint(err), 2)
+		}
+		res, code, exit := executeHostPolicyApply(ctx, opts, defaultHostEnv())
+		return emitHostHint("host policy-apply", res, code, res.Detail, exit)
+	default:
+		return emitHost("host", nil, "unsupported_command", 7)
+	}
+}
+
+func writeHostSetupTable(out io.Writer, res hostSetupResult) error {
+	var b strings.Builder
+	if res.DryRun {
+		fmt.Fprintf(&b, "Dry-run host setup plan for %s (no changes applied)\n", res.Dir)
+	} else {
+		fmt.Fprintf(&b, "Host setup for %s\n", res.Dir)
+	}
+	for i, s := range res.Steps {
+		fmt.Fprintf(&b, "  %d. [%-7s] %-20s %s\n", i+1, strings.ToUpper(s.Status), s.Step, s.Detail)
+		if s.Command != "" {
+			fmt.Fprintf(&b, "               cmd: %s\n", s.Command)
+		}
+	}
+	_, err := io.WriteString(out, b.String())
+	return err
+}
+
+func writeHostPolicyApplyTable(out io.Writer, res hostPolicyApplyResult) error {
+	var b strings.Builder
+	flag := ""
+	if res.Initial {
+		flag = " --initial"
+	}
+	if res.DryRun {
+		fmt.Fprintf(&b, "Dry-run policy-apply plan (validated %s):\n", res.File)
+		fmt.Fprintf(&b, "  cellglen host policy-apply --file %s%s\n", res.File, flag)
+	} else {
+		fmt.Fprintf(&b, "Applied %s to %s%s\n", res.File, firecracker.JailConfigPath, flag)
+	}
+	_, err := io.WriteString(out, b.String())
+	return err
+}
+
+func detectDeploymentRole(dir string, lstat func(string) (fileMeta, error)) (string, string, string, string) {
+	candidates := []struct {
+		role     string
+		cfgFile  string
+		unitName string
+	}{
+		{"local", "sandboxd.json", "cellglen-local.service"},
+		{"node-agent", "node-agent.json", "cellglen-node-agent.service"},
+		{"controller", "controller.json", "cellglen-controller.service"},
+		{"data-gateway", "data-gateway.json", "cellglen-data-gateway.service"},
+	}
+	var matched int
+	var role, cfgPath, unitName string
+	for _, c := range candidates {
+		p := filepath.Join(dir, "config", c.cfgFile)
+		if m, err := lstat(p); err == nil && m.Exists && !m.IsDir {
+			matched++
+			role = c.role
+			cfgPath = p
+			unitName = c.unitName
+		}
+	}
+	if matched == 0 {
+		return "", "", "", "invalid_init_config"
+	}
+	if matched > 1 {
+		return "", "", "", "ambiguous_role"
+	}
+	return role, cfgPath, unitName, ""
+}
+
+func computeNodeParentCPUMax(rt *worker.RuntimeCPUConfig, maxInstances, vcpus int) (uint64, uint64) {
+	if rt != nil {
+		period := rt.PeriodUS
+		quota := rt.QuotaUS
+		maxInst := max(1, maxInstances)
+		if quota > math.MaxInt64/uint64(maxInst) {
+			return math.MaxInt64, period
+		}
+		return uint64(maxInst) * quota, period
+	}
+	period := uint64(100000)
+	v := max(1, vcpus)
+	maxInst := max(1, maxInstances)
+	return uint64(maxInst) * uint64(v) * period, period
+}
+
+func resolveHostSystemdDst(env hostEnv, unitName string) string {
+	if env.systemdUnitDst != "" {
+		return filepath.Join(filepath.Dir(env.systemdUnitDst), unitName)
+	}
+	return filepath.Join("/etc/systemd/system", unitName)
+}
+
+func installSystemdUnitStep(ctx context.Context, env hostEnv, unitDst string, unitBytes []byte, res *hostSetupResult) (string, int) {
+	unitDir := filepath.Dir(unitDst)
+	if m, err := env.lstat(unitDir); err == nil && m.Exists && (m.IsLink || !m.IsDir) {
+		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: "unsafe non-directory or symlink at " + unitDir})
+		return "systemd_install_failed", 1
+	}
+	unitMeta, unitStatErr := env.lstat(unitDst)
+	if unitStatErr != nil {
+		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: "lstat failed: " + unitDst})
+		return "systemd_install_failed", 1
+	}
+	if unitMeta.Exists && (unitMeta.IsLink || !unitMeta.IsReg) {
+		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: "unsafe non-regular file or symlink at " + unitDst})
+		return "systemd_install_failed", 1
+	}
+	unitAlreadyOK := false
+	if unitMeta.Exists && unitMeta.UID == 0 && unitMeta.Mode == 0644 {
+		if cur, err := env.readFile(unitDst); err == nil && bytes.Equal(cur, unitBytes) {
+			unitAlreadyOK = true
+		}
+	}
+	if unitAlreadyOK {
+		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "skipped", Detail: unitDst + " already matches candidate unit"})
+		return "", 0
+	}
+	if err := env.mkdirAll(unitDir, 0755); err != nil {
+		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: "mkdir " + unitDir + " failed"})
+		return "systemd_install_failed", 1
+	}
+	tmpUnit, err := env.createTemp(unitDir, ".cellglen-unit-*")
+	if err != nil {
+		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: "create temp unit failed"})
+		return "systemd_install_failed", 1
+	}
+	if err := env.writeFile(tmpUnit, unitBytes, 0644); err != nil {
+		_ = env.remove(tmpUnit)
+		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: "write temp unit failed"})
+		return "systemd_install_failed", 1
+	}
+	if err := env.chown(tmpUnit, 0, 0); err != nil {
+		_ = env.remove(tmpUnit)
+		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: "chown temp unit failed"})
+		return "systemd_install_failed", 1
+	}
+	if err := env.chmod(tmpUnit, 0644); err != nil {
+		_ = env.remove(tmpUnit)
+		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: "chmod temp unit failed"})
+		return "systemd_install_failed", 1
+	}
+	if err := env.rename(tmpUnit, unitDst); err != nil {
+		_ = env.remove(tmpUnit)
+		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: "rename unit failed"})
+		return "systemd_install_failed", 1
+	}
+	systemctlBin, err := env.lookTool("systemctl")
+	if err != nil {
+		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: "systemctl not found"})
+		return "systemd_reload_failed", 1
+	}
+	if _, _, err := env.runCmd(ctx, systemctlBin, []string{"daemon-reload"}, nil); err != nil {
+		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: "systemctl daemon-reload failed"})
+		return "systemd_reload_failed", 1
+	}
+	res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "applied", Detail: unitDst + " installed (0644) and systemd reloaded"})
+	return "", 0
+}
+
+func cgroupAncestors(cgroupRoot string) []string {
+	rel := strings.TrimPrefix(cgroupRoot, "/sys/fs/cgroup/")
+	parts := strings.Split(rel, "/")
+	out := []string{"/sys/fs/cgroup"}
+	cur := "/sys/fs/cgroup"
+	for i := 0; i < len(parts)-1; i++ {
+		cur = filepath.Join(cur, parts[i])
+		out = append(out, cur)
+	}
+	return out
+}
+
+func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (hostSetupResult, string, int) {
+	res := hostSetupResult{Dir: opts.dir, DryRun: opts.dryRun}
+
+	if !opts.dryRun && (env.geteuid() != 0 || env.getuid() != 0) {
+		return res, "root_required", 3
+	}
+
+	role, cfgPath, unitName, roleErr := detectDeploymentRole(opts.dir, env.lstat)
+	if roleErr != "" {
+		return res, roleErr, 2
+	}
+	res.Role = role
+	unitSrc := filepath.Join(opts.dir, "config", unitName)
+	unitDst := resolveHostSystemdDst(env, unitName)
+
+	// Stateless controller and data-gateway hosts need no KVM, vmm-helper, cgroup, or sudoers setup.
+	if role == "controller" || role == "data-gateway" {
+		rawCfg, err := readSafeConfigBytes(cfgPath, env, 2<<20)
+		if err != nil {
+			return res, "invalid_init_config", 2
+		}
+		if role == "controller" {
+			var cfg server.Config
+			dec := json.NewDecoder(bytes.NewReader(rawCfg))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&cfg); err != nil {
+				return res, "invalid_init_config", 2
+			}
+			if _, err := server.NormalizeConfigFields(cfg); err != nil {
+				return res, "invalid_init_config", 2
+			}
+		} else {
+			var cfg datagateway.Config
+			dec := json.NewDecoder(bytes.NewReader(rawCfg))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&cfg); err != nil {
+				return res, "invalid_init_config", 2
+			}
+			if _, err := datagateway.NormalizeConfigFields(cfg); err != nil {
+				return res, "invalid_init_config", 2
+			}
+		}
+		if !opts.installSystemd {
+			res.Steps = append(res.Steps, hostStepResult{
+				Step:   "systemd_unit",
+				Status: "skipped",
+				Detail: fmt.Sprintf("stateless %s host requires no KVM/helper privileges (pass --install-systemd to install %s)", role, unitName),
+			})
+			return res, "", 0
+		}
+		unitBytes, err := readSafeConfigBytes(unitSrc, env, 64<<10)
+		if err != nil {
+			return res, "invalid_systemd_unit", 2
+		}
+		if opts.dryRun {
+			res.Steps = append(res.Steps, hostStepResult{
+				Step:    "systemd_unit",
+				Status:  "planned",
+				Detail:  fmt.Sprintf("install %s -> %s (0644) and reload systemd", unitSrc, unitDst),
+				Command: "install -o root -g root -m 0644 " + unitSrc + " " + unitDst + " && systemctl daemon-reload",
+			})
+			return res, "", 0
+		}
+		if code, exit := installSystemdUnitStep(ctx, env, unitDst, unitBytes, &res); code != "" {
+			return res, code, exit
+		}
+		return res, "", 0
+	}
+
+	// KVM host setup: local sandboxd OR cluster node-agent.
+	helperCfgSrc := filepath.Join(opts.dir, "config", "vmm-helper.json")
+	var helperBinPath string
+	var runtimeCPU *worker.RuntimeCPUConfig
+	var maxInstances, vcpus int
+
+	rawCfg, err := readSafeConfigBytes(cfgPath, env, 2<<20)
+	if err != nil {
+		return res, "invalid_init_config", 2
+	}
+	if role == "local" {
+		var sandboxdCfg server.Config
+		dec := json.NewDecoder(bytes.NewReader(rawCfg))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&sandboxdCfg); err != nil {
+			return res, "invalid_init_config", 2
+		}
+		sandboxdCfg, err = server.NormalizeConfigFields(sandboxdCfg)
+		if err != nil {
+			return res, "invalid_init_config", 2
+		}
+		helperBinPath = sandboxdCfg.Worker.Helper
+		runtimeCPU = sandboxdCfg.NodeResources.RuntimeCPU
+		maxInstances = sandboxdCfg.MaxInstances
+		vcpus = sandboxdCfg.Worker.CPUCount
+	} else {
+		var nodeCfg nodeagent.Config
+		dec := json.NewDecoder(bytes.NewReader(rawCfg))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&nodeCfg); err != nil {
+			return res, "invalid_init_config", 2
+		}
+		nodeCfg, err = nodeagent.NormalizeConfigFields(nodeCfg, false)
+		if err != nil {
+			return res, "invalid_init_config", 2
+		}
+		helperBinPath = nodeCfg.Worker.Helper
+		runtimeCPU = nodeCfg.NodeResources.RuntimeCPU
+		maxInstances = nodeCfg.MaxInstances
+		vcpus = nodeCfg.Worker.CPUCount
+	}
+
+	helperRaw, err := readSafeConfigBytes(helperCfgSrc, env, 512<<10)
+	if err != nil {
+		return res, "invalid_helper_config", 2
+	}
+	jailCfg, err := firecracker.DecodeJailConfig(helperRaw)
+	if err != nil {
+		return res, "invalid_helper_config", 2
+	}
+	if !strings.HasPrefix(jailCfg.CgroupRoot, "/sys/fs/cgroup/") {
+		return res, "invalid_helper_config", 2
+	}
+	if helperBinPath == "" || !validSudoersHelperPath(helperBinPath) {
+		return res, "unsafe_helper_path", 2
+	}
+	if runtimeCPU != nil && runtimeCPU.Root != jailCfg.CgroupRoot {
+		return res, "config_mismatch", 2
+	}
+
+	var unitBytes []byte
+	if opts.installSystemd {
+		unitBytes, err = readSafeConfigBytes(unitSrc, env, 64<<10)
+		if err != nil {
+			return res, "invalid_systemd_unit", 2
+		}
+	}
+
+	parentQuotaUS, periodUS := computeNodeParentCPUMax(runtimeCPU, maxInstances, vcpus)
+	cpuMaxLine := fmt.Sprintf("%d %d", parentQuotaUS, periodUS)
+	backingParent := jailCfg.StateDir + "-private"
+	backingState := filepath.Join(backingParent, "state")
+	sudoersRule := fmt.Sprintf("# Managed by cellglen host setup: NOPASSWD ONLY for vmm-helper (never cellglen)\n#%d ALL=(root) NOPASSWD: %s\n", jailCfg.NodeUID, helperBinPath)
+
+	policyActionDesc := "publish " + env.jailConfigPath + " atomically in-process (drained policy-replace)"
+	policyCmd := "cellglen host policy-apply --file " + helperCfgSrc
+	if !opts.replace {
+		policyActionDesc += " --initial"
+		policyCmd += " --initial"
+	}
+
+	if opts.dryRun {
+		res.Steps = append(res.Steps,
+			hostStepResult{
+				Step:    "protected_hardlinks",
+				Status:  "planned",
+				Detail:  "ensure " + env.hardlinksPath + " == 1",
+				Command: "sysctl -w fs.protected_hardlinks=1",
+			},
+			hostStepResult{
+				Step:    "vmm_state_dir",
+				Status:  "planned",
+				Detail:  fmt.Sprintf("ensure root-owned 0711 nosuid,noexec bind mount at %s (backing %s)", jailCfg.StateDir, backingState),
+				Command: fmt.Sprintf("mount --bind %s %s && mount -o remount,bind,nosuid,noexec %s", backingState, jailCfg.StateDir, jailCfg.StateDir),
+			},
+			hostStepResult{
+				Step:    "cgroup_v2",
+				Status:  "planned",
+				Detail:  fmt.Sprintf("delegate %s to UID %d with +cpu and cpu.max=%s", jailCfg.CgroupRoot, jailCfg.NodeUID, cpuMaxLine),
+				Command: fmt.Sprintf("mkdir -p %s && chown %d:%d %s && enable +cpu && echo %q > %s/cpu.max", jailCfg.CgroupRoot, jailCfg.NodeUID, jailCfg.NodeUID, jailCfg.CgroupRoot, cpuMaxLine, jailCfg.CgroupRoot),
+			},
+		)
+		if opts.skipSudoers {
+			res.Steps = append(res.Steps, hostStepResult{Step: "sudoers", Status: "skipped", Detail: "--skip-sudoers specified"})
+		} else {
+			res.Steps = append(res.Steps, hostStepResult{
+				Step:    "sudoers",
+				Status:  "planned",
+				Detail:  fmt.Sprintf("write mode 0440 %s granting UID %d NOPASSWD ONLY for %s (validated via visudo -cf before rename)", opts.sudoersFile, jailCfg.NodeUID, helperBinPath),
+				Command: "visudo -cf <tmp> && mv <tmp> " + opts.sudoersFile,
+			})
+		}
+		res.Steps = append(res.Steps, hostStepResult{
+			Step:    "helper_policy",
+			Status:  "planned",
+			Detail:  policyActionDesc,
+			Command: policyCmd,
+		})
+		if opts.installSystemd {
+			res.Steps = append(res.Steps, hostStepResult{
+				Step:    "systemd_unit",
+				Status:  "planned",
+				Detail:  fmt.Sprintf("install %s -> %s (0644) and reload systemd", unitSrc, unitDst),
+				Command: "install -o root -g root -m 0644 " + unitSrc + " " + unitDst + " && systemctl daemon-reload",
+			})
+		}
+		return res, "", 0
+	}
+
+	// Step 1: fs.protected_hardlinks=1
+	if raw, err := env.readFile(env.hardlinksPath); err == nil && strings.TrimSpace(string(raw)) == "1" {
+		res.Steps = append(res.Steps, hostStepResult{Step: "protected_hardlinks", Status: "skipped", Detail: "fs.protected_hardlinks already 1"})
+	} else {
+		if err := env.writeFile(env.hardlinksPath, []byte("1\n"), 0644); err != nil {
+			res.Steps = append(res.Steps, hostStepResult{Step: "protected_hardlinks", Status: "failed", Detail: "failed to write " + env.hardlinksPath})
+			return res, "protected_hardlinks_failed", 1
+		}
+		if verify, err := env.readFile(env.hardlinksPath); err != nil || strings.TrimSpace(string(verify)) != "1" {
+			res.Steps = append(res.Steps, hostStepResult{Step: "protected_hardlinks", Status: "failed", Detail: "fs.protected_hardlinks readback != 1"})
+			return res, "protected_hardlinks_failed", 1
+		}
+		res.Steps = append(res.Steps, hostStepResult{Step: "protected_hardlinks", Status: "applied", Detail: "set fs.protected_hardlinks=1"})
+	}
+
+	// Step 2: root-owned 0711 nosuid,noexec bind mount for stateDir
+	stateMeta, stateStatErr := env.lstat(jailCfg.StateDir)
+	if stateStatErr != nil {
+		res.Steps = append(res.Steps, hostStepResult{Step: "vmm_state_dir", Status: "failed", Detail: "lstat failed: " + jailCfg.StateDir})
+		return res, "state_dir_setup_failed", 1
+	}
+	if stateMeta.Exists && (stateMeta.IsLink || !stateMeta.IsDir) {
+		res.Steps = append(res.Steps, hostStepResult{Step: "vmm_state_dir", Status: "failed", Detail: "unsafe non-directory or symlink at " + jailCfg.StateDir})
+		return res, "state_dir_setup_failed", 1
+	}
+	alreadyMounted := false
+	if stateMeta.Exists {
+		if flags, err := env.statfsFlags(jailCfg.StateDir); err == nil && flags&(unix.ST_NOSUID|unix.ST_NOEXEC) == (unix.ST_NOSUID|unix.ST_NOEXEC) {
+			alreadyMounted = true
+		}
+	}
+	if alreadyMounted {
+		if stateMeta.UID == 0 && stateMeta.Mode&0066 == 0 {
+			res.Steps = append(res.Steps, hostStepResult{Step: "vmm_state_dir", Status: "skipped", Detail: jailCfg.StateDir + " already mounted with nosuid,noexec"})
+		} else {
+			if err := env.chown(jailCfg.StateDir, 0, 0); err != nil {
+				res.Steps = append(res.Steps, hostStepResult{Step: "vmm_state_dir", Status: "failed", Detail: "chown failed: " + jailCfg.StateDir})
+				return res, "state_dir_setup_failed", 1
+			}
+			if err := env.chmod(jailCfg.StateDir, 0711); err != nil {
+				res.Steps = append(res.Steps, hostStepResult{Step: "vmm_state_dir", Status: "failed", Detail: "chmod failed: " + jailCfg.StateDir})
+				return res, "state_dir_setup_failed", 1
+			}
+			res.Steps = append(res.Steps, hostStepResult{Step: "vmm_state_dir", Status: "applied", Detail: jailCfg.StateDir + " fixed ownership/mode (0711) on existing nosuid,noexec mount"})
+		}
+	} else {
+		for _, d := range []struct {
+			path string
+			mode os.FileMode
+		}{
+			{backingParent, 0700},
+			{backingState, 0711},
+			{jailCfg.StateDir, 0711},
+		} {
+			if m, err := env.lstat(d.path); err == nil && m.Exists && (m.IsLink || !m.IsDir) {
+				res.Steps = append(res.Steps, hostStepResult{Step: "vmm_state_dir", Status: "failed", Detail: "unsafe non-directory or symlink at " + d.path})
+				return res, "state_dir_setup_failed", 1
+			}
+			if err := env.mkdirAll(d.path, d.mode); err != nil {
+				res.Steps = append(res.Steps, hostStepResult{Step: "vmm_state_dir", Status: "failed", Detail: "mkdir failed: " + d.path})
+				return res, "state_dir_setup_failed", 1
+			}
+			if err := env.chown(d.path, 0, 0); err != nil {
+				res.Steps = append(res.Steps, hostStepResult{Step: "vmm_state_dir", Status: "failed", Detail: "chown failed: " + d.path})
+				return res, "state_dir_setup_failed", 1
+			}
+			if err := env.chmod(d.path, d.mode); err != nil {
+				res.Steps = append(res.Steps, hostStepResult{Step: "vmm_state_dir", Status: "failed", Detail: "chmod failed: " + d.path})
+				return res, "state_dir_setup_failed", 1
+			}
+		}
+		mountBin, err := env.lookTool("mount")
+		if err != nil {
+			res.Steps = append(res.Steps, hostStepResult{Step: "vmm_state_dir", Status: "failed", Detail: "mount binary not found"})
+			return res, "state_dir_setup_failed", 1
+		}
+		if _, _, err := env.runCmd(ctx, mountBin, []string{"--bind", backingState, jailCfg.StateDir}, nil); err != nil {
+			res.Steps = append(res.Steps, hostStepResult{Step: "vmm_state_dir", Status: "failed", Detail: "mount --bind failed"})
+			return res, "state_dir_setup_failed", 1
+		}
+		if _, _, err := env.runCmd(ctx, mountBin, []string{"-o", "remount,bind,nosuid,noexec", jailCfg.StateDir}, nil); err != nil {
+			res.Steps = append(res.Steps, hostStepResult{Step: "vmm_state_dir", Status: "failed", Detail: "remount nosuid,noexec failed"})
+			return res, "state_dir_setup_failed", 1
+		}
+		if flags, err := env.statfsFlags(jailCfg.StateDir); err != nil || flags&(unix.ST_NOSUID|unix.ST_NOEXEC) != (unix.ST_NOSUID|unix.ST_NOEXEC) {
+			res.Steps = append(res.Steps, hostStepResult{Step: "vmm_state_dir", Status: "failed", Detail: jailCfg.StateDir + " mount flags verification failed"})
+			return res, "state_dir_setup_failed", 1
+		}
+		res.Steps = append(res.Steps, hostStepResult{Step: "vmm_state_dir", Status: "applied", Detail: jailCfg.StateDir + " mounted nosuid,noexec"})
+	}
+
+	// Step 3: Delegated cgroup v2 subtree (+cpu in ancestors & subtree, finite cpu.max)
+	nodeGID := env.lookupGID(jailCfg.NodeUID)
+	cgroupChanged := false
+	for _, anc := range cgroupAncestors(jailCfg.CgroupRoot) {
+		if m, err := env.lstat(anc); err == nil && m.Exists && (m.IsLink || !m.IsDir) {
+			res.Steps = append(res.Steps, hostStepResult{Step: "cgroup_v2", Status: "failed", Detail: "unsafe cgroup ancestor: " + anc})
+			return res, "cgroup_setup_failed", 1
+		}
+		if m, err := env.lstat(anc); err != nil || !m.Exists {
+			if err := env.mkdirAll(anc, 0755); err != nil {
+				res.Steps = append(res.Steps, hostStepResult{Step: "cgroup_v2", Status: "failed", Detail: "mkdir ancestor failed: " + anc})
+				return res, "cgroup_setup_failed", 1
+			}
+			cgroupChanged = true
+		}
+		ctrlPath := filepath.Join(anc, "cgroup.subtree_control")
+		cur, _ := env.readFile(ctrlPath)
+		if !slices.Contains(strings.Fields(string(cur)), "cpu") {
+			if err := env.writeFile(ctrlPath, []byte("+cpu\n"), 0644); err != nil {
+				res.Steps = append(res.Steps, hostStepResult{Step: "cgroup_v2", Status: "failed", Detail: "failed enabling +cpu in " + ctrlPath})
+				return res, "cgroup_setup_failed", 1
+			}
+			cgroupChanged = true
+		}
+	}
+	cgMeta, _ := env.lstat(jailCfg.CgroupRoot)
+	if cgMeta.Exists && (cgMeta.IsLink || !cgMeta.IsDir) {
+		res.Steps = append(res.Steps, hostStepResult{Step: "cgroup_v2", Status: "failed", Detail: "unsafe non-directory or symlink at " + jailCfg.CgroupRoot})
+		return res, "cgroup_setup_failed", 1
+	}
+	if !cgMeta.Exists {
+		if err := env.mkdirAll(jailCfg.CgroupRoot, 0755); err != nil {
+			res.Steps = append(res.Steps, hostStepResult{Step: "cgroup_v2", Status: "failed", Detail: "mkdir failed: " + jailCfg.CgroupRoot})
+			return res, "cgroup_setup_failed", 1
+		}
+		cgroupChanged = true
+	}
+	if !cgMeta.Exists || cgMeta.UID != uint32(jailCfg.NodeUID) {
+		if err := env.chown(jailCfg.CgroupRoot, jailCfg.NodeUID, nodeGID); err != nil {
+			res.Steps = append(res.Steps, hostStepResult{Step: "cgroup_v2", Status: "failed", Detail: "chown failed: " + jailCfg.CgroupRoot})
+			return res, "cgroup_setup_failed", 1
+		}
+		cgroupChanged = true
+	}
+	subCtrlPath := filepath.Join(jailCfg.CgroupRoot, "cgroup.subtree_control")
+	if cur, _ := env.readFile(subCtrlPath); !slices.Contains(strings.Fields(string(cur)), "cpu") {
+		if err := env.writeFile(subCtrlPath, []byte("+cpu\n"), 0644); err != nil {
+			res.Steps = append(res.Steps, hostStepResult{Step: "cgroup_v2", Status: "failed", Detail: "failed enabling +cpu in " + subCtrlPath})
+			return res, "cgroup_setup_failed", 1
+		}
+		cgroupChanged = true
+	}
+	cpuMaxPath := filepath.Join(jailCfg.CgroupRoot, "cpu.max")
+	if cur, _ := env.readFile(cpuMaxPath); strings.TrimSpace(string(cur)) != cpuMaxLine {
+		if err := env.writeFile(cpuMaxPath, []byte(cpuMaxLine+"\n"), 0644); err != nil {
+			res.Steps = append(res.Steps, hostStepResult{Step: "cgroup_v2", Status: "failed", Detail: "failed writing " + cpuMaxPath})
+			return res, "cgroup_setup_failed", 1
+		}
+		cgroupChanged = true
+	}
+	cgStatus := "applied"
+	if !cgroupChanged {
+		cgStatus = "skipped"
+	}
+	res.Steps = append(res.Steps, hostStepResult{Step: "cgroup_v2", Status: cgStatus, Detail: fmt.Sprintf("%s delegated to %d:%d (+cpu, cpu.max=%s)", jailCfg.CgroupRoot, jailCfg.NodeUID, nodeGID, cpuMaxLine)})
+
+	// Step 4: Sudoers drop-in (0440, visudo -cf validated BEFORE atomic rename)
+	if opts.skipSudoers {
+		res.Steps = append(res.Steps, hostStepResult{Step: "sudoers", Status: "skipped", Detail: "--skip-sudoers specified"})
+	} else {
+		sudoersDir := filepath.Dir(opts.sudoersFile)
+		if m, err := env.lstat(sudoersDir); err == nil && m.Exists && (m.IsLink || !m.IsDir) {
+			res.Steps = append(res.Steps, hostStepResult{Step: "sudoers", Status: "failed", Detail: "unsafe non-directory or symlink at " + sudoersDir})
+			return res, "sudoers_write_failed", 1
+		}
+		existingMeta, _ := env.lstat(opts.sudoersFile)
+		if existingMeta.Exists && (existingMeta.IsLink || !existingMeta.IsReg) {
+			res.Steps = append(res.Steps, hostStepResult{Step: "sudoers", Status: "failed", Detail: "unsafe non-regular file or symlink at " + opts.sudoersFile})
+			return res, "sudoers_write_failed", 1
+		}
+		existingOK := false
+		if existingMeta.Exists && existingMeta.IsReg && !existingMeta.IsLink && existingMeta.UID == 0 && existingMeta.Mode == 0440 {
+			if cur, err := env.readFile(opts.sudoersFile); err == nil && string(cur) == sudoersRule {
+				existingOK = true
+			}
+		}
+		if existingOK {
+			res.Steps = append(res.Steps, hostStepResult{Step: "sudoers", Status: "skipped", Detail: opts.sudoersFile + " already matches exact vmm-helper rule"})
+		} else {
+			visudoBin, err := env.lookTool("visudo")
+			if err != nil {
+				res.Steps = append(res.Steps, hostStepResult{Step: "sudoers", Status: "failed", Detail: "visudo not found"})
+				return res, "sudoers_validation_failed", 1
+			}
+			if err := env.mkdirAll(sudoersDir, 0750); err != nil {
+				res.Steps = append(res.Steps, hostStepResult{Step: "sudoers", Status: "failed", Detail: "mkdir sudoers dir failed"})
+				return res, "sudoers_write_failed", 1
+			}
+			tmpPath, err := env.createTemp(sudoersDir, ".cellglen-sudoers-*")
+			if err != nil {
+				res.Steps = append(res.Steps, hostStepResult{Step: "sudoers", Status: "failed", Detail: "create temp sudoers failed"})
+				return res, "sudoers_write_failed", 1
+			}
+			if err := env.writeFile(tmpPath, []byte(sudoersRule), 0440); err != nil {
+				_ = env.remove(tmpPath)
+				res.Steps = append(res.Steps, hostStepResult{Step: "sudoers", Status: "failed", Detail: "write temp sudoers failed"})
+				return res, "sudoers_write_failed", 1
+			}
+			if err := env.chown(tmpPath, 0, 0); err != nil {
+				_ = env.remove(tmpPath)
+				res.Steps = append(res.Steps, hostStepResult{Step: "sudoers", Status: "failed", Detail: "chown temp sudoers failed"})
+				return res, "sudoers_write_failed", 1
+			}
+			if err := env.chmod(tmpPath, 0440); err != nil {
+				_ = env.remove(tmpPath)
+				res.Steps = append(res.Steps, hostStepResult{Step: "sudoers", Status: "failed", Detail: "chmod temp sudoers failed"})
+				return res, "sudoers_write_failed", 1
+			}
+			if _, _, err := env.runCmd(ctx, visudoBin, []string{"-cf", tmpPath}, nil); err != nil {
+				_ = env.remove(tmpPath)
+				res.Steps = append(res.Steps, hostStepResult{Step: "sudoers", Status: "failed", Detail: "visudo -cf rejected candidate rule; target untouched"})
+				return res, "sudoers_validation_failed", 1
+			}
+			if err := env.rename(tmpPath, opts.sudoersFile); err != nil {
+				_ = env.remove(tmpPath)
+				res.Steps = append(res.Steps, hostStepResult{Step: "sudoers", Status: "failed", Detail: "atomic rename sudoers failed"})
+				return res, "sudoers_write_failed", 1
+			}
+			res.Steps = append(res.Steps, hostStepResult{Step: "sudoers", Status: "applied", Detail: fmt.Sprintf("%s installed (0440, visudo OK, vmm-helper only)", opts.sudoersFile)})
+		}
+	}
+
+	// Step 5: Publish /etc/cellglen/vmm-helper.json atomically in-process via helperpolicy.Replace
+	policyDir := filepath.Dir(env.jailConfigPath)
+	if m, err := env.lstat(policyDir); err != nil {
+		res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: "lstat failed: " + policyDir})
+		return res, "helper_policy_failed", 1
+	} else if m.Exists && (m.IsLink || !m.IsDir) {
+		res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: "unsafe non-directory or symlink at " + policyDir})
+		return res, "helper_policy_failed", 1
+	}
+	if err := env.mkdirAll(policyDir, 0755); err != nil {
+		res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: "mkdir " + policyDir + " failed"})
+		return res, "helper_policy_failed", 1
+	}
+	if m, err := env.lstat(policyDir); err != nil || !m.Exists || m.IsLink || !m.IsDir {
+		res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: "unsafe non-directory or symlink at " + policyDir})
+		return res, "helper_policy_failed", 1
+	}
+	if err := env.chown(policyDir, 0, 0); err != nil {
+		res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: "chown " + policyDir + " failed"})
+		return res, "helper_policy_failed", 1
+	}
+	if err := env.chmod(policyDir, 0755); err != nil {
+		res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: "chmod " + policyDir + " failed"})
+		return res, "helper_policy_failed", 1
+	}
+
+	policyMeta, policyStatErr := env.lstat(env.jailConfigPath)
+	if policyStatErr != nil {
+		res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: "lstat failed: " + env.jailConfigPath})
+		return res, "helper_policy_failed", 1
+	}
+	if policyMeta.Exists && (policyMeta.IsLink || !policyMeta.IsReg) {
+		res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: "unsafe non-regular file or symlink at " + env.jailConfigPath})
+		return res, "helper_policy_failed", 1
+	}
+
+	policySkipped := false
+	if policyMeta.Exists {
+		existingPolicy, readErr := env.readFile(env.jailConfigPath)
+		if readErr != nil {
+			res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: "failed reading existing " + env.jailConfigPath})
+			return res, "helper_policy_failed", 1
+		}
+		if policyMeta.UID == 0 && policyMeta.Mode&0022 == 0 && bytes.Equal(existingPolicy, helperRaw) {
+			res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "skipped", Detail: env.jailConfigPath + " already matches candidate"})
+			policySkipped = true
+		} else if !opts.replace {
+			res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: env.jailConfigPath + " already exists with different content (re-run with --replace while drained)"})
+			return res, "helper_policy_exists_differs", 2
+		}
+	}
+	if !policySkipped {
+		if err := requireAdministratorRoot(env.getuid(), env.geteuid()); err != nil {
+			res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: err.Error()})
+			return res, "root_required", 3
+		}
+		initial := !policyMeta.Exists
+		if err := env.replacePolicy(env.jailConfigPath, bytes.NewReader(helperRaw), initial); err != nil {
+			res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: "helper policy replacement failed: " + err.Error()})
+			return res, "helper_policy_failed", 1
+		}
+		res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "applied", Detail: env.jailConfigPath + " published atomically"})
+	}
+
+	// Step 6: Optional systemd unit installation (idempotent)
+	if opts.installSystemd {
+		if code, exit := installSystemdUnitStep(ctx, env, unitDst, unitBytes, &res); code != "" {
+			return res, code, exit
+		}
+	}
+
+	return res, "", 0
+}
+
+func executeHostPolicyApply(_ context.Context, opts hostPolicyApplyOptions, env hostEnv) (hostPolicyApplyResult, string, int) {
+	res := hostPolicyApplyResult{
+		File:    opts.file,
+		Initial: opts.initial,
+		DryRun:  opts.dryRun,
+	}
+	data, err := readSafeConfigBytes(opts.file, env, 512<<10)
+	if err != nil {
+		return res, "invalid_helper_config", 2
+	}
+	if _, err := firecracker.DecodeJailConfig(data); err != nil {
+		return res, "invalid_helper_config", 2
+	}
+	if opts.dryRun {
+		res.Action = "planned"
+		return res, "", 0
+	}
+	if err := requireAdministratorRoot(env.getuid(), env.geteuid()); err != nil {
+		return res, "root_required", 3
+	}
+	policyDir := filepath.Dir(env.jailConfigPath)
+	if m, err := env.lstat(policyDir); err != nil || (m.Exists && (m.IsLink || !m.IsDir)) {
+		return res, "helper_policy_failed", 1
+	}
+	if err := env.mkdirAll(policyDir, 0755); err != nil {
+		return res, "helper_policy_failed", 1
+	}
+	if m, err := env.lstat(policyDir); err != nil || !m.Exists || m.IsLink || !m.IsDir {
+		return res, "helper_policy_failed", 1
+	}
+	if err := env.chown(policyDir, 0, 0); err != nil {
+		return res, "helper_policy_failed", 1
+	}
+	if err := env.chmod(policyDir, 0755); err != nil {
+		return res, "helper_policy_failed", 1
+	}
+	if err := env.replacePolicy(env.jailConfigPath, bytes.NewReader(data), opts.initial); err != nil {
+		res.Detail = err.Error()
+		return res, "helper_policy_failed", 1
+	}
+	res.Action = "applied"
+	return res, "", 0
+}
+
+// Keep syscall referenced on Linux builds even if osLstatMeta is shared from doctor.go.
+var _ = syscall.O_RDONLY

@@ -1,0 +1,11 @@
+{
+  "name": "cellglen-sdk-acceptance",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": "22.23.3" },
+  "scripts": {
+    "acceptance": "node acceptance.mjs"
+  },
+  "dependencies": { "e2b": "2.55.0" }
+}

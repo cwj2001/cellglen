@@ -1,0 +1,58 @@
+add table inet cellglen_egress
+flush table inet cellglen_egress
+table inet cellglen_egress {
+ counter denied_packets {}
+ counter audit_suppressed {}
+ counter allowed_flows {}
+ chain denied_log {
+  limit rate 100/second burst 100 packets log prefix "cg1:7:0" group 42 snaplen 128 queue-threshold 1 return
+  counter name audit_suppressed
+ }
+ chain denied {
+  counter name denied_packets jump denied_log
+  drop
+ }
+ chain guest {
+  ct state { invalid, untracked } jump denied
+  meta nfproto ipv4 ip saddr != 172.30.0.2 jump denied
+  meta nfproto ipv6 jump denied
+  meta nfproto ipv4 ip hdrlength != 5 jump denied
+  exthdr rt exists jump denied
+  meta l4proto != { tcp, udp } jump denied
+  th sport 0 jump denied
+  th dport 0 jump denied
+  ct direction reply ct mark 0x0007ffff accept
+  ct direction original ct mark & 0xffff0000 == 0x00070000 ct mark & 0x0000ffff != 0xffff accept
+  jump denied
+ }
+ chain prerouting {
+  type filter hook prerouting priority -150; policy accept;
+  ct status expected jump denied
+  iifname "tap0" jump guest
+ }
+ chain input {
+  type filter hook input priority 0; policy drop;
+  iifname "tap0" ct direction original ct mark & 0xffff0000 == 0x00070000 ct mark & 0x0000ffff != 0xffff accept
+  iifname "tap0" jump denied
+  iifname "lo" accept
+ }
+ chain forward {
+  type filter hook forward priority 0; policy drop;
+  ct state { invalid, untracked } drop
+  iifname "tap0" oifname "uplink" ct direction original ct mark & 0xffff0000 == 0x00070000 ct mark & 0x0000ffff != 0xffff accept
+  iifname "tap0" oifname "uplink" ct direction reply ct mark 0x0007ffff ct state established accept
+  iifname "uplink" oifname "tap0" ct direction reply ct mark & 0xffff0000 == 0x00070000 ct state established accept
+  iifname "uplink" oifname "tap0" ct mark & 0xffff0000 == 0x00070000 ct state related ip protocol icmp icmp type { destination-unreachable, time-exceeded, parameter-problem } accept
+  iifname "uplink" oifname "tap0" ct direction original ct mark 0x0007ffff ct state established accept
+  iifname "tap0" jump denied
+ }
+}
+add table arp cellglen_egress
+flush table arp cellglen_egress
+table arp cellglen_egress {
+ chain input {
+  type filter hook input priority 0; policy drop;
+  iifname != "tap0" accept
+  arp operation { request, reply } arp saddr ip 172.30.0.2 arp daddr ip 172.30.0.1 accept
+ }
+}

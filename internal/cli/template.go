@@ -1,0 +1,426 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"github.com/cwj2001/cellglen/internal/fctemplate"
+	"github.com/cwj2001/cellglen/internal/worker"
+)
+
+const templateHelp = `Usage: cellglen template SUBCOMMAND
+
+Manage and inspect Firecracker templates.
+
+Subcommands:
+  template list
+  template build --out ABS_DIR [OPTIONS]
+
+Build options:
+  --id ID                Logical template identifier (default: preset name, or base)
+  --out ABS_DIR          New template output directory; must not already contain template.json (required)
+  --preset NAME          Built-in recipe preset: base (alpine:3.23) | python (python:3.12-alpine) | node (node:22-alpine)
+  --image IMAGE          Optional base Docker/OCI container image (passed as BASE_IMAGE build-arg; conflicts with --preset)
+  --with-s3fs            Compile and install s3fs-fuse inside the guest for S3 /dataset bindings (default: off)
+  --helper ABS_FILE      Path to root-owned vmm-helper (default: /usr/local/bin/vmm-helper)
+  --envd ABS_FILE        Path to native guest envd binary (auto-detected from bundled share/cellglen/envd or /opt/cellglen/envd if omitted)
+  --source ABS_DIR       Guest recipe directory containing Dockerfile and init.sh (auto-detected if omitted)
+  --rootfs ABS_FILE      Optional prebuilt ext4 rootfs image (skips container/mkfs build; captures VM snapshot only)
+  --slot N               Unused temporary helper network slot 1..32767 (default: 1)
+  --port N               Temporary localhost envd port 1024..65535 (default: 49990)
+  --vcpus N              Template vCPUs 1..32 (default: 1)
+  --memory N             Template memory MiB 128..1048576 (default: 512)
+  --disk-size-mib N      Raw rootfs device size MiB (default: 1024)
+  --group PATH           Optional leaf cgroup beneath helper cgroupRoot
+  --dry-run              Validate inputs, resolve recipe/envd, and print plan without executing
+`
+
+type templatePreset struct {
+	defaultID string
+	baseImage string
+}
+
+var templatePresets = map[string]templatePreset{
+	"base":   {defaultID: "base", baseImage: "alpine:3.23"},
+	"python": {defaultID: "python", baseImage: "python:3.12-alpine"},
+	"node":   {defaultID: "node", baseImage: "node:22-alpine"},
+}
+
+var templateIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
+
+type templateBuildOptions struct {
+	id          string
+	out         string
+	preset      string
+	image       string
+	withS3FS    bool
+	helper      string
+	envd        string
+	source      string
+	rootfs      string
+	slot        int
+	port        int
+	vcpus       int
+	memory      int
+	diskSizeMiB int
+	group       string
+	dryRun      bool
+}
+
+type templateBuildResult struct {
+	ID               string                `json:"id"`
+	Dir              string                `json:"dir"`
+	Preset           string                `json:"preset,omitempty"`
+	BaseImage        string                `json:"baseImage,omitempty"`
+	WithS3FS         bool                  `json:"withS3FS"`
+	DryRun           bool                  `json:"dryRun"`
+	SourceDir        string                `json:"sourceDir"`
+	EnvdBinary       string                `json:"envdBinary,omitempty"`
+	ManifestSchema   string                `json:"manifestSchema,omitempty"`
+	ManifestIdentity string                `json:"manifestIdentity,omitempty"`
+	WorkerTemplate   worker.TemplateConfig `json:"workerTemplate"`
+}
+
+func validTemplateID(id string) bool {
+	return templateIDPattern.MatchString(id)
+}
+
+func parseTemplateBuildArgs(args []string) (templateBuildOptions, helpKind, error) {
+	var o templateBuildOptions
+	if hk := checkSubHelp(args); hk != helpNone {
+		return o, hk, nil
+	}
+	f := flags("template build")
+	f.StringVar(&o.id, "id", "", "")
+	f.StringVar(&o.out, "out", "", "")
+	f.StringVar(&o.preset, "preset", "", "")
+	f.StringVar(&o.image, "image", "", "")
+	f.BoolVar(&o.withS3FS, "with-s3fs", false, "")
+	f.StringVar(&o.helper, "helper", "/usr/local/bin/vmm-helper", "")
+	f.StringVar(&o.envd, "envd", "", "")
+	f.StringVar(&o.source, "source", "", "")
+	f.StringVar(&o.rootfs, "rootfs", "", "")
+	f.IntVar(&o.slot, "slot", 1, "")
+	f.IntVar(&o.port, "port", 49990, "")
+	f.IntVar(&o.vcpus, "vcpus", 1, "")
+	f.IntVar(&o.memory, "memory", 512, "")
+	f.IntVar(&o.diskSizeMiB, "disk-size-mib", 1024, "")
+	f.StringVar(&o.group, "group", "", "")
+	f.BoolVar(&o.dryRun, "dry-run", false, "")
+
+	if err := f.Parse(args); err != nil {
+		return o, helpNone, flagParseHint(err)
+	}
+	if f.NArg() != 0 {
+		return o, helpNone, hintErr("unexpected positional argument")
+	}
+	var idSet, presetSet, imageSet bool
+	f.Visit(func(fl *flag.Flag) {
+		switch fl.Name {
+		case "id":
+			idSet = true
+		case "preset":
+			presetSet = true
+		case "image":
+			imageSet = true
+		}
+	})
+	if presetSet && imageSet {
+		return o, helpNone, hintErr("--preset and --image cannot be used together")
+	}
+	if presetSet {
+		p, ok := templatePresets[o.preset]
+		if !ok {
+			return o, helpNone, hintErr("unknown --preset (supported: base, python, node)")
+		}
+		o.image = p.baseImage
+		if !idSet {
+			o.id = p.defaultID
+		}
+	} else if !idSet {
+		o.id = "base"
+	}
+	if !validTemplateID(o.id) {
+		return o, helpNone, hintErr("--id must be a valid template identifier")
+	}
+	if !isCanonicalAbs(o.out) {
+		return o, helpNone, hintErr("--out must be an absolute canonical path")
+	}
+	if !fctemplate.ValidBaseImageRef(o.image) {
+		return o, helpNone, hintErr("invalid --image container reference")
+	}
+	if !isCanonicalAbs(o.helper) {
+		return o, helpNone, hintErr("--helper must be an absolute canonical path")
+	}
+	if o.envd != "" && !isCanonicalAbs(o.envd) {
+		return o, helpNone, errInput
+	}
+	if o.source != "" && !isCanonicalAbs(o.source) {
+		return o, helpNone, errInput
+	}
+	if o.rootfs != "" && !isCanonicalAbs(o.rootfs) {
+		return o, helpNone, hintErr("--rootfs must be an absolute canonical path")
+	}
+	if o.slot < 1 || o.slot > 32767 || o.port < 1024 || o.port > 65535 {
+		return o, helpNone, errInput
+	}
+	if o.vcpus < 1 || o.vcpus > 32 || o.memory < 128 || o.memory > 1048576 || o.diskSizeMiB < 1 || o.diskSizeMiB > 1048576 {
+		return o, helpNone, errInput
+	}
+	if strings.ContainsAny(o.group, "\x00\r\n") {
+		return o, helpNone, errInput
+	}
+	return o, helpNone, nil
+}
+
+func runTemplateBuild(ctx context.Context, args []string, mode string, out, diag io.Writer) int {
+	opts, hk, err := parseTemplateBuildArgs(args)
+	if hk == helpAdv {
+		return writeHelp(out, templateHelp)
+	}
+	if hk == helpPrimary {
+		return writeHelp(out, templatePrimaryHelp)
+	}
+	emitTemplate := func(data any, code, hint string, exit int) int {
+		r := envelope{SchemaVersion: 1, Command: "template build", Status: "succeeded", Data: data}
+		if code != "" {
+			r.Status = "failed"
+			r.Error = &safeError{code}
+		}
+		var e error
+		switch mode {
+		case "json":
+			e = json.NewEncoder(out).Encode(r)
+		case "table":
+			if code != "" {
+				e = writeDiagError(diag, code, hint)
+			} else if res, ok := data.(templateBuildResult); ok {
+				e = writeTemplateBuildTable(out, res)
+			}
+		default:
+			_, _ = fmt.Fprintln(diag, "unsupported_output")
+			return 2
+		}
+		if e != nil {
+			return 1
+		}
+		return exit
+	}
+	if mode != "table" && mode != "json" {
+		return emitTemplate(nil, "unsupported_output", "", 2)
+	}
+	if err != nil {
+		return emitTemplate(nil, "invalid_arguments", errorHint(err), 2)
+	}
+	res, code, exit := executeTemplateBuild(ctx, opts, mode, diag)
+	if code != "" {
+		return emitTemplate(nil, code, "", exit)
+	}
+	return emitTemplate(res, "", "", 0)
+}
+
+func writeTemplateBuildTable(out io.Writer, res templateBuildResult) error {
+	var b strings.Builder
+	if res.DryRun {
+		fmt.Fprintf(&b, "Dry-run template build plan for %q\n", res.ID)
+	} else {
+		fmt.Fprintf(&b, "Built and verified template %q in %s\n", res.ID, res.Dir)
+		fmt.Fprintf(&b, "  manifest schema:   %s\n", res.ManifestSchema)
+		fmt.Fprintf(&b, "  manifest identity: %s\n", res.ManifestIdentity)
+	}
+	fmt.Fprintf(&b, "  recipe source:     %s\n", res.SourceDir)
+	if res.EnvdBinary != "" {
+		fmt.Fprintf(&b, "  guest envd:        %s\n", res.EnvdBinary)
+	}
+	if res.Preset != "" {
+		fmt.Fprintf(&b, "  preset:            %s\n", res.Preset)
+	}
+	if res.BaseImage != "" {
+		fmt.Fprintf(&b, "  base image:        %s\n", res.BaseImage)
+	}
+	fmt.Fprintf(&b, "  s3fs-fuse:         %v\n", res.WithS3FS)
+	snippet, _ := json.MarshalIndent(res.WorkerTemplate, "  ", "  ")
+	fmt.Fprintf(&b, "\nAdd to worker.templates in sandboxd.json:\n  %s\n", string(snippet))
+	_, err := io.WriteString(out, b.String())
+	return err
+}
+
+func isRegularExecutable(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0
+}
+
+func hasRecipeFiles(dir string) bool {
+	for _, name := range []string{"Dockerfile", "init.sh"} {
+		info, err := os.Stat(filepath.Join(dir, name))
+		if err != nil || !info.Mode().IsRegular() {
+			return false
+		}
+	}
+	return true
+}
+
+func locateTemplateSource(explicit string) (string, error) {
+	return locateTemplateSourceForExe(explicit, "")
+}
+
+func locateTemplateSourceForExe(explicit, exe string) (string, error) {
+	if explicit != "" {
+		if !hasRecipeFiles(explicit) {
+			return "", errors.New("template recipe directory missing Dockerfile or init.sh")
+		}
+		return explicit, nil
+	}
+	var candidates []string
+	if exe == "" {
+		exe, _ = templateExecutableFunc()
+	}
+	if exe != "" {
+		candidates = append(candidates, filepath.Clean(filepath.Join(filepath.Dir(exe), "..", "share", "cellglen", "fc-template")))
+	}
+	candidates = append(candidates, "/usr/local/share/cellglen/fc-template")
+	if cwd, err := os.Getwd(); err == nil {
+		candidates = append(candidates, filepath.Join(cwd, "scripts", "fc-template"))
+	}
+	for _, c := range candidates {
+		clean := filepath.Clean(c)
+		if isCanonicalAbs(clean) && hasRecipeFiles(clean) {
+			return clean, nil
+		}
+	}
+	return "", errors.New("template recipe directory not found")
+}
+
+// templateExecutableFunc is overridden only in unit tests for bundled envd auto-detection.
+var templateExecutableFunc = os.Executable
+
+// templateBuildFunc is overridden only in unit tests to exercise in-process builds without Docker/KVM.
+var templateBuildFunc = fctemplate.Build
+
+func locateEnvd(explicit string) (string, error) {
+	return locateEnvdForExe(explicit, "")
+}
+
+func locateEnvdForExe(explicit, exe string) (string, error) {
+	if explicit != "" {
+		return explicit, nil
+	}
+	if exe == "" {
+		exe, _ = templateExecutableFunc()
+	}
+	for _, c := range envdSearchCandidates(exe) {
+		clean := filepath.Clean(c)
+		if isCanonicalAbs(clean) && isRegularExecutable(clean) {
+			return clean, nil
+		}
+	}
+	return "", errors.New("native envd binary not found (pass --envd or install release bundle)")
+}
+
+func executeTemplateBuild(ctx context.Context, opts templateBuildOptions, mode string, diag io.Writer) (templateBuildResult, string, int) {
+	var res templateBuildResult
+	if _, err := os.Lstat(filepath.Join(opts.out, "template.json")); err == nil {
+		return res, "template_already_exists", 2
+	}
+	var sourceDir string
+	if opts.rootfs == "" {
+		var err error
+		sourceDir, err = locateTemplateSource(opts.source)
+		if err != nil {
+			return res, "template_source_not_found", 2
+		}
+	}
+	envdPath, err := locateEnvd(opts.envd)
+	if err != nil {
+		return res, "envd_not_found", 2
+	}
+	buildOpts := fctemplate.BuildOptions{
+		Out:       opts.out,
+		Helper:    opts.helper,
+		Envd:      envdPath,
+		Source:    sourceDir,
+		Rootfs:    opts.rootfs,
+		BaseImage: opts.image,
+		WithS3FS:  opts.withS3FS,
+		Slot:      opts.slot,
+		Port:      opts.port,
+		Memory:    opts.memory,
+		VCPUs:     opts.vcpus,
+		DiskMiB:   opts.diskSizeMiB,
+		Group:     opts.group,
+	}
+	if err := fctemplate.ValidateBuildOptions(buildOpts); err != nil {
+		return res, "invalid_arguments", 2
+	}
+	workerEntry := worker.TemplateConfig{
+		ID:         opts.id,
+		Dir:        opts.out,
+		CPUCount:   opts.vcpus,
+		MemoryMB:   opts.memory,
+		DiskSizeMB: opts.diskSizeMiB,
+	}
+	res = templateBuildResult{
+		ID:             opts.id,
+		Dir:            opts.out,
+		Preset:         opts.preset,
+		BaseImage:      opts.image,
+		WithS3FS:       opts.withS3FS,
+		DryRun:         opts.dryRun,
+		SourceDir:      sourceDir,
+		EnvdBinary:     envdPath,
+		WorkerTemplate: workerEntry,
+	}
+	if opts.dryRun {
+		return res, "", 0
+	}
+
+	for _, reqPath := range []string{opts.helper, envdPath} {
+		info, statErr := os.Stat(reqPath)
+		if statErr != nil || !info.Mode().IsRegular() {
+			return templateBuildResult{}, "missing_build_prerequisite", 2
+		}
+	}
+	if opts.rootfs != "" {
+		info, statErr := os.Lstat(opts.rootfs)
+		if statErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return templateBuildResult{}, "missing_build_prerequisite", 2
+		}
+	}
+
+	if mode == "table" {
+		buildOpts.Stdout = diag
+		buildOpts.Stderr = diag
+	} else {
+		buildOpts.Stdout = io.Discard
+		buildOpts.Stderr = io.Discard
+	}
+	if err := templateBuildFunc(ctx, buildOpts); err != nil {
+		return templateBuildResult{}, "template_build_failed", 1
+	}
+
+	manifest, err := fctemplate.Read(opts.out)
+	if err != nil {
+		return templateBuildResult{}, "invalid_template_manifest", 1
+	}
+	if manifest.VCPUs != opts.vcpus || manifest.MemMiB != opts.memory || manifest.DiskSizeMB != opts.diskSizeMiB {
+		return templateBuildResult{}, "template_geometry_mismatch", 1
+	}
+	if err := manifest.ValidateArtifacts(opts.out); err != nil {
+		return templateBuildResult{}, "invalid_template_artifacts", 1
+	}
+	identity, err := manifest.Identity()
+	if err != nil {
+		return templateBuildResult{}, "invalid_template_manifest", 1
+	}
+	res.ManifestSchema = manifest.Schema
+	res.ManifestIdentity = identity
+	return res, "", 0
+}

@@ -1,0 +1,43 @@
+package server
+
+import (
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/worker"
+)
+
+// Config describes one controller and its operator-configured execution nodes.
+// An empty Nodes list selects the local engine; endpoints remain operator-owned.
+type Config struct {
+	Listen                       string                    `json:"listen"`
+	DataDir                      string                    `json:"dataDir"`
+	PostgresDSNFile              string                    `json:"postgresDsnFile,omitempty"`
+	PostgresSchema               string                    `json:"postgresSchema,omitempty"`
+	PostgresTLSPolicy            string                    `json:"postgresTlsPolicy,omitempty"`
+	TemplateID                   string                    `json:"templateId"`
+	ManagementBodyTimeoutSeconds int                       `json:"managementBodyTimeoutSeconds"`
+	DefaultTimeoutSeconds        int                       `json:"defaultTimeoutSeconds"`
+	MaxTimeoutSeconds            int                       `json:"maxTimeoutSeconds"`
+	MaxInstances                 int                       `json:"maxInstances"`
+	MaxSnapshots                 int                       `json:"maxSnapshots"`
+	MaxConcurrentGuestRequests   int                       `json:"maxConcurrentGuestRequests,omitempty"`
+	PortMin                      int                       `json:"portMin"`
+	PortMax                      int                       `json:"portMax"`
+	HTTPPorts                    []int                     `json:"httpPorts,omitempty"`
+	Worker                       worker.Config             `json:"worker"`
+	NodeResources                worker.NodeResourceConfig `json:"nodeResources"`
+	APIKeySHA256                 string                    `json:"apiKeySha256"`
+	StorageBindings              []core.StorageBinding     `json:"storageBindings"`
+	CheckpointStore              *checkpointstore.Config   `json:"checkpointStore,omitempty"`
+	EgressBroker                 *egressbroker.Config      `json:"egressBroker,omitempty"`
+	DefaultStorageBindingID      string                    `json:"defaultStorageBindingID"`
+	DefaultStorageMode           string                    `json:"defaultStorageMode,omitempty"`
+	ClusterID                    string                    `json:"clusterId,omitempty"`
+	ControllerIdentity           string                    `json:"controllerIdentity,omitempty"`
+	TLS                          *nodeagent.TLSFiles       `json:"tls,omitempty"`
+	Nodes                        []core.NodeConfig         `json:"nodes,omitempty"`
+	NodeLeaseSeconds             int                       `json:"nodeLeaseSeconds,omitempty"`
+	PlacementProfile             string                    `json:"placementProfile,omitempty"`
+}

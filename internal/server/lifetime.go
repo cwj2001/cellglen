@@ -1,0 +1,201 @@
+package server
+
+import (
+	"net/http"
+	"regexp"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
+)
+
+const lifetimeOperationHeader = "X-CellGlen-Operation-ID"
+const lifetimeOutcomeHeader = "X-CellGlen-Lifetime-Outcome"
+
+// Match the node's logical operation identity vocabulary, not execution IDs:
+// callers may use UUIDs or their own stable identities within this SID's scope.
+var lifetimeOperationIdentity = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,200}$`)
+var suspensionOperationIdentity = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+
+func suspensionOperation(w http.ResponseWriter, r *http.Request, node *executionNode) (string, bool) {
+	values := r.Header.Values(lifetimeOperationHeader)
+	var operation string
+	if len(values) != 0 {
+		if len(values) != 1 || !suspensionOperationIdentity.MatchString(values[0]) {
+			reject(w, 400, "invalid suspension operation identity")
+			return "", false
+		}
+		operation = values[0]
+	} else {
+		var err error
+		operation, err = core.NewExecutionID(node.info.RouteTag, false)
+		if err != nil {
+			reject(w, 503, "operation identity unavailable")
+			return "", false
+		}
+	}
+	w.Header().Set(lifetimeOperationHeader, operation)
+	return operation, true
+}
+
+func lifetimeOperation(w http.ResponseWriter, r *http.Request, node *executionNode) (string, bool) {
+	values := r.Header.Values(lifetimeOperationHeader)
+	var operation string
+	if len(values) != 0 {
+		if len(values) != 1 || !lifetimeOperationIdentity.MatchString(values[0]) {
+			reject(w, 400, "invalid lifetime operation identity")
+			return "", false
+		}
+		operation = values[0]
+	} else {
+		var err error
+		operation, err = core.NewExecutionID(node.info.RouteTag, false)
+		if err != nil {
+			reject(w, 503, "operation identity unavailable")
+			return "", false
+		}
+	}
+	w.Header().Set(lifetimeOperationHeader, operation)
+	return operation, true
+}
+
+func (s *sandboxGateway) setTimeout(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Timeout *int `json:"timeout"`
+	}
+	if err := decode(w, r, &request); err != nil || request.Timeout == nil {
+		reject(w, 400, "timeout must be an integer number of seconds")
+		return
+	}
+	if _, err := s.timeout(request.Timeout); err != nil {
+		reject(w, 400, err.Error())
+		return
+	}
+	// Resolve the owner locator without reading current expiry. The node must
+	// authenticate an original operation replay before checking today's lease.
+	node, err := s.router.resolve(r.PathValue("id"))
+	if err != nil {
+		s.instanceError(w, err)
+		return
+	}
+	operation, ok := lifetimeOperation(w, r, node)
+	if !ok {
+		return
+	}
+	_, err = node.service.SetTimeout(r.Context(), nodeagent.TimeoutRequest{ID: r.PathValue("id"), OperationID: operation, TimeoutSeconds: *request.Timeout})
+	if err != nil {
+		s.operationError(w, err, "lifetime update failed")
+		return
+	}
+	w.Header().Set(lifetimeOutcomeHeader, "succeeded")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *sandboxGateway) connect(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Timeout *int  `json:"timeout"`
+		Memory  *bool `json:"memory"`
+	}
+	if r.ContentLength != 0 {
+		if err := decode(w, r, &request); err != nil {
+			reject(w, 400, "invalid connect request")
+			return
+		}
+	}
+	if request.Memory != nil && !*request.Memory {
+		reject(w, 400, "filesystem-only resume connect option is not supported")
+		return
+	}
+	id := r.PathValue("id")
+	if request.Timeout != nil {
+		if _, err := s.timeout(request.Timeout); err != nil {
+			reject(w, 400, err.Error())
+			return
+		}
+	}
+	node, err := s.router.resolve(id)
+	if err != nil {
+		s.instanceError(w, err)
+		return
+	}
+	// Check current state first so suspended sandboxes auto-resume per E2B v2.55.0
+	// (returning 201 Created), while running sandboxes retain the exact 200 OK path.
+	if request.Timeout == nil {
+		instance, err := node.service.Instance(r.Context(), id)
+		if err != nil {
+			s.instanceError(w, err)
+			return
+		}
+		if instance.State == "paused" || instance.State == "hibernated" || instance.State == "remote-hibernated" {
+			s.autoResumeConnect(w, r, node, id, nil)
+			return
+		}
+		if instance.State != "running" {
+			s.instanceError(w, nodeagent.ErrConflict)
+			return
+		}
+		s.writeDescriptor(w, http.StatusOK, instance, false, "")
+		return
+	}
+	// When timeout is provided, check whether the sandbox is currently suspended.
+	if current, err := node.service.Instance(r.Context(), id); err == nil && (current.State == "paused" || current.State == "hibernated" || current.State == "remote-hibernated") {
+		s.autoResumeConnect(w, r, node, id, request.Timeout)
+		return
+	}
+	operation, ok := lifetimeOperation(w, r, node)
+	if !ok {
+		return
+	}
+	_, err = node.service.SetTimeout(r.Context(), nodeagent.TimeoutRequest{ID: id, OperationID: operation, TimeoutSeconds: *request.Timeout, ExtendOnly: true})
+	if err != nil {
+		s.operationError(w, err, "lifetime update failed")
+		return
+	}
+	// The original lifetime operation succeeded, even if it is a replay whose
+	// lease has since expired or current readiness/custody cannot provide a
+	// connection. Never undo or resubmit the update because this read fails.
+	w.Header().Set(lifetimeOutcomeHeader, "succeeded")
+	instance, err := node.service.Instance(r.Context(), id)
+	if err != nil {
+		s.operationError(w, err, "lifetime update succeeded; current connection unavailable")
+		return
+	}
+	if instance.State != "running" {
+		s.instanceError(w, nodeagent.ErrConflict)
+		return
+	}
+	s.writeDescriptor(w, http.StatusOK, instance, false, "lifetimeSet:"+operation)
+}
+
+func (s *sandboxGateway) autoResumeConnect(w http.ResponseWriter, r *http.Request, node *executionNode, id string, timeout *int) {
+	service, ok := node.service.(nodeagent.SuspensionService)
+	if !ok {
+		s.instanceError(w, nodeagent.ErrConflict)
+		return
+	}
+	operation, ok := suspensionOperation(w, r, node)
+	if !ok {
+		return
+	}
+	resumed, err := service.Resume(r.Context(), id, operation)
+	if err != nil {
+		s.instanceError(w, err)
+		return
+	}
+	if !completedSuspension(resumed, id, "running", node.info.Owner) {
+		s.operationError(w, &nodeagent.Error{Code: "unknown"}, "sandbox resume failed")
+		return
+	}
+	if timeout != nil {
+		tOp := operation + ":t"
+		if _, tErr := node.service.SetTimeout(r.Context(), nodeagent.TimeoutRequest{ID: id, OperationID: tOp, TimeoutSeconds: *timeout, ExtendOnly: true}); tErr != nil {
+			s.operationError(w, tErr, "lifetime update failed after resume")
+			return
+		}
+		w.Header().Set(lifetimeOutcomeHeader, "succeeded")
+		if refreshed, rErr := node.service.Instance(r.Context(), id); rErr == nil && refreshed.State == "running" {
+			resumed = refreshed
+		}
+	}
+	s.writeDescriptor(w, http.StatusCreated, resumed, false, "resume:"+operation)
+}

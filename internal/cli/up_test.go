@@ -1,0 +1,430 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+type fakeUpState struct {
+	metas         map[string]fileMeta
+	userCalls     []string
+	rootCalls     []string
+	ensuredDir    []string
+	rootfsCleaned bool
+	artSkip       bool
+	hostSkip      bool
+	doctorFail    bool
+	ensureDirErr  error
+}
+
+func newFakeUpEnv(uid int, sudoUser string) (upEnv, *fakeUpState) {
+	return newFakeUpEnvWithExe(uid, sudoUser, "/usr/local/bin/cellglen")
+}
+
+func newFakeUpEnvWithExe(uid int, sudoUser, exePath string) (upEnv, *fakeUpState) {
+	st := &fakeUpState{metas: map[string]fileMeta{}}
+	users := map[string]upServiceUser{
+		"alice": {Username: "alice", UID: 1001, GID: 1001, Groups: []uint32{1001, 108}, HomeDir: "/home/alice"},
+		"root":  {Username: "root", UID: 0, GID: 0, HomeDir: "/root"},
+	}
+	env := upEnv{
+		getuid:  func() int { return uid },
+		geteuid: func() int { return uid },
+		getenv: func(k string) string {
+			if k == "SUDO_USER" {
+				return sudoUser
+			}
+			return ""
+		},
+		lookupUser: func(name string) (upServiceUser, error) {
+			if u, ok := users[name]; ok {
+				return u, nil
+			}
+			return upServiceUser{}, errors.New("unknown user")
+		},
+		currentUser: func() (upServiceUser, error) {
+			if uid == 0 {
+				return users["root"], nil
+			}
+			return users["alice"], nil
+		},
+		selfExe: func() (string, error) { return exePath, nil },
+		lstat: func(p string) (fileMeta, error) {
+			if m, ok := st.metas[p]; ok {
+				return m, nil
+			}
+			return fileMeta{}, nil
+		},
+		ensureDirForUser: func(dir string, uid, gid int) error {
+			st.ensuredDir = append(st.ensuredDir, dir)
+			return st.ensureDirErr
+		},
+		fetchArtifacts: func(_ context.Context, outDir string) (bool, string, error) {
+			st.rootCalls = append(st.rootCalls, "artifacts:"+outDir)
+			if st.artSkip {
+				return true, "already verified", nil
+			}
+			return false, "downloaded", nil
+		},
+		setupHost: func(_ context.Context, dir string) (bool, string, error) {
+			st.rootCalls = append(st.rootCalls, "host:"+dir)
+			if st.hostSkip {
+				return true, "already provisioned", nil
+			}
+			return false, "provisioned", nil
+		},
+		buildRootfs: func(_ context.Context, exe, deployDir string, preset templatePreset, withS3FS bool, target upServiceUser, _, _ io.Writer) (string, func(), error) {
+			tag := "rootfs:" + preset.baseImage + ":" + target.Username
+			if withS3FS {
+				tag += ":s3fs"
+			}
+			st.rootCalls = append(st.rootCalls, tag)
+			disk := filepath.Join(deployDir, "templates", ".stage", "rootfs.ext4")
+			return disk, func() { st.rootfsCleaned = true }, nil
+		},
+		startService: func(_ context.Context) (string, error) {
+			st.rootCalls = append(st.rootCalls, "service:start")
+			return "started", nil
+		},
+		runAsUser: func(_ context.Context, u upServiceUser, exe string, args []string, _, _ io.Writer) error {
+			st.userCalls = append(st.userCalls, u.Username+"@"+exe+":"+strings.Join(args, " "))
+			if len(args) > 0 && args[0] == "doctor" && st.doctorFail {
+				return errors.New("doctor failed")
+			}
+			return nil
+		},
+	}
+	return env, st
+}
+
+func TestUpDryRunUnprivilegedAndJSON(t *testing.T) {
+	// 1. Unprivileged --dry-run resolves current user and emits full 6-step plan in JSON.
+	env, st := newFakeUpEnv(1001, "")
+	var out, diag bytes.Buffer
+	code := runUpWithEnv(context.Background(), []string{
+		"--preset", "python",
+		"--with-s3fs",
+		"--enable-disk-quota",
+		"--dry-run",
+	}, "json", &out, &diag, env)
+	if code != 0 {
+		t.Fatalf("dry-run json failed: code=%d out=%s diag=%s", code, out.String(), diag.String())
+	}
+	if len(st.rootCalls) != 0 || len(st.userCalls) != 0 {
+		t.Fatalf("dry-run executed live calls: root=%v user=%v", st.rootCalls, st.userCalls)
+	}
+	var resp struct {
+		Status  string   `json:"status"`
+		Command string   `json:"command"`
+		Data    upResult `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+		t.Fatalf("decode dry-run json: %v", err)
+	}
+	if resp.Status != "succeeded" || resp.Command != "up" || !resp.Data.DryRun {
+		t.Fatalf("unexpected envelope: %+v", resp)
+	}
+	if resp.Data.ServiceUser != "alice" || resp.Data.ServiceUID != 1001 || resp.Data.Dir != "/home/alice/cellglen-local" {
+		t.Fatalf("unexpected user/dir resolution: %+v", resp.Data)
+	}
+	if resp.Data.Preset != "python" || resp.Data.TemplateID != "python" || !resp.Data.WithS3FS || !resp.Data.EnableDiskQuota {
+		t.Fatalf("unexpected preset/flags: %+v", resp.Data)
+	}
+	wantSteps := []string{"artifacts_fetch", "init", "host_setup", "doctor", "template_build", "service_start"}
+	var gotSteps []string
+	for _, s := range resp.Data.Steps {
+		gotSteps = append(gotSteps, s.Step)
+		if s.Status != "planned" {
+			t.Fatalf("dry-run step %s had status %q want planned", s.Step, s.Status)
+		}
+		if strings.Contains(s.Command, "sudo") {
+			t.Fatalf("step %s must never invoke sudo: %q", s.Step, s.Command)
+		}
+	}
+	if !slices.Equal(gotSteps, wantSteps) {
+		t.Fatalf("step order mismatch: got %v want %v", gotSteps, wantSteps)
+	}
+	if !strings.Contains(resp.Data.Steps[4].Command, "--preset python") || !strings.Contains(resp.Data.Steps[4].Command, "--with-s3fs") {
+		t.Fatalf("template_build command missing --preset/--with-s3fs: %q", resp.Data.Steps[4].Command)
+	}
+
+	// 2. Table dry-run renders cleanly.
+	out.Reset()
+	diag.Reset()
+	code = runUpWithEnv(context.Background(), []string{"--preset", "node", "--dry-run"}, "table", &out, &diag, env)
+	if code != 0 {
+		t.Fatalf("dry-run table failed: code=%d out=%s diag=%s", code, out.String(), diag.String())
+	}
+	for _, want := range []string{"Dry-run single-host bootstrap plan", "alice", "artifacts_fetch", "template_build", "--preset node"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("table dry-run missing %q:\n%s", want, out.String())
+		}
+	}
+}
+
+func TestUpCustomInstallPrefixPropagation(t *testing.T) {
+	customExe := "/opt/cellglen/bin/cellglen"
+	// 1. Dry-run under custom prefix reflects --bin-dir and --helper in init and template commands.
+	dryEnv, _ := newFakeUpEnvWithExe(1001, "", customExe)
+	var out, diag bytes.Buffer
+	if code := runUpWithEnv(context.Background(), []string{"--preset", "python", "--dry-run"}, "json", &out, &diag, dryEnv); code != 0 {
+		t.Fatalf("custom-prefix dry-run failed: code=%d out=%s diag=%s", code, out.String(), diag.String())
+	}
+	var resp struct {
+		Data upResult `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(resp.Data.Steps[1].Command, "--bin-dir /opt/cellglen/bin --helper /opt/cellglen/bin/vmm-helper") {
+		t.Fatalf("init plan missing custom prefix flags: %q", resp.Data.Steps[1].Command)
+	}
+	if !strings.Contains(resp.Data.Steps[4].Command, "--helper /opt/cellglen/bin/vmm-helper") {
+		t.Fatalf("template plan missing custom --helper: %q", resp.Data.Steps[4].Command)
+	}
+
+	// 2. Non-root refusal under custom prefix prints exact custom binary path in sudo hint.
+	out.Reset()
+	diag.Reset()
+	if code := runUpWithEnv(context.Background(), []string{"--preset", "python"}, "table", &out, &diag, dryEnv); code != 2 {
+		t.Fatalf("non-root custom prefix got exit %d want 2", code)
+	}
+	if !strings.Contains(diag.String(), "sudo /opt/cellglen/bin/cellglen up --user alice --preset python") {
+		t.Fatalf("custom prefix sudo hint wrong: %q", diag.String())
+	}
+
+	// 3. Live execution under custom prefix forwards --bin-dir and --helper to dropped-user init & template build.
+	liveEnv, st := newFakeUpEnvWithExe(0, "alice", customExe)
+	out.Reset()
+	diag.Reset()
+	if code := runUpWithEnv(context.Background(), []string{"--dir", "/srv/cellglen", "--preset", "python"}, "json", &out, &diag, liveEnv); code != 0 {
+		t.Fatalf("custom-prefix live up failed: code=%d out=%s diag=%s", code, out.String(), diag.String())
+	}
+	if !strings.Contains(st.userCalls[0], "alice@/opt/cellglen/bin/cellglen:init ") || !strings.Contains(st.userCalls[0], "--bin-dir /opt/cellglen/bin --helper /opt/cellglen/bin/vmm-helper") {
+		t.Fatalf("live init missing custom prefix flags: %q", st.userCalls[0])
+	}
+	if !strings.Contains(st.userCalls[2], "--helper /opt/cellglen/bin/vmm-helper") || !strings.Contains(st.userCalls[2], "--rootfs /srv/cellglen/templates/.stage/rootfs.ext4") {
+		t.Fatalf("live template capture missing custom --helper or --rootfs: %q", st.userCalls[2])
+	}
+}
+
+func TestUpNonRootAndRootServiceUserRefusals(t *testing.T) {
+	// 1. Live execution as non-root exits 2 with actionable sudo hint (NEVER invokes sudo itself).
+	nonRootEnv, st := newFakeUpEnv(1001, "")
+	var out, diag bytes.Buffer
+	code := runUpWithEnv(context.Background(), []string{"--preset", "python", "--dir", "/srv/cellglen"}, "table", &out, &diag, nonRootEnv)
+	if code != 2 {
+		t.Fatalf("non-root live up got exit %d want 2 (out=%s diag=%s)", code, out.String(), diag.String())
+	}
+	if !strings.Contains(diag.String(), "sudo cellglen up --user alice --dir /srv/cellglen --preset python") {
+		t.Fatalf("non-root refusal missing actionable sudo hint: %q", diag.String())
+	}
+	if len(st.rootCalls) != 0 || len(st.userCalls) != 0 {
+		t.Fatalf("non-root refusal unexpectedly ran commands: root=%v user=%v", st.rootCalls, st.userCalls)
+	}
+
+	// 2. Running as root WITHOUT --user or SUDO_USER hard-refuses root as service user (both dry-run and live!).
+	for _, dry := range []bool{false, true} {
+		rootNoSudo, _ := newFakeUpEnv(0, "")
+		args := []string{}
+		if dry {
+			args = append(args, "--dry-run")
+		}
+		out.Reset()
+		diag.Reset()
+		code = runUpWithEnv(context.Background(), args, "json", &out, &diag, rootNoSudo)
+		if code != 2 || !strings.Contains(out.String(), `"root_service_user_forbidden"`) {
+			t.Fatalf("root service user (dry=%v) was not refused: code=%d out=%s", dry, code, out.String())
+		}
+	}
+
+	// 3. Explicit --user root is hard-refused even with SUDO_USER=alice.
+	rootExplicit, _ := newFakeUpEnv(0, "alice")
+	out.Reset()
+	diag.Reset()
+	code = runUpWithEnv(context.Background(), []string{"--user", "root", "--dry-run"}, "json", &out, &diag, rootExplicit)
+	if code != 2 || !strings.Contains(out.String(), `"root_service_user_forbidden"`) {
+		t.Fatalf("--user root was not refused: code=%d out=%s", code, out.String())
+	}
+
+	// 4. Unknown --preset and relative --dir are rejected with exit 2.
+	for _, args := range [][]string{
+		{"--preset", "ruby", "--dry-run"},
+		{"--dir", "relative/path", "--dry-run"},
+		{"--listen", "not-a-host-port", "--dry-run"},
+		{"extra-positional", "--dry-run"},
+	} {
+		out.Reset()
+		diag.Reset()
+		if code := runUpWithEnv(context.Background(), args, "table", &out, &diag, nonRootEnv); code != 2 {
+			t.Fatalf("args %v got exit %d want 2", args, code)
+		}
+	}
+}
+
+func TestUpLiveExecutionPrivilegeDropAndIdempotency(t *testing.T) {
+	// 1. Fresh live execution as root with SUDO_USER=alice builds rootfs as root, drops to alice for init/doctor/snapshot capture, and keeps root for artifacts/host/service.
+	env, st := newFakeUpEnv(0, "alice")
+	var out, diag bytes.Buffer
+	code := runUpWithEnv(context.Background(), []string{
+		"--dir", "/srv/cellglen",
+		"--preset", "python",
+		"--with-s3fs",
+	}, "json", &out, &diag, env)
+	if code != 0 {
+		t.Fatalf("live up failed: code=%d out=%s diag=%s", code, out.String(), diag.String())
+	}
+	wantRoot := []string{"artifacts:/opt/cellglen", "host:/srv/cellglen", "rootfs:python:3.12-alpine:alice:s3fs", "service:start"}
+	if !slices.Equal(st.rootCalls, wantRoot) {
+		t.Fatalf("root calls mismatch: got %v want %v", st.rootCalls, wantRoot)
+	}
+	if !st.rootfsCleaned {
+		t.Fatal("root staging handoff dir was not cleaned up")
+	}
+	if !slices.Equal(st.ensuredDir, []string{"/srv/cellglen"}) {
+		t.Fatalf("expected ensureDirForUser for /srv/cellglen, got %v", st.ensuredDir)
+	}
+	if len(st.userCalls) != 3 {
+		t.Fatalf("expected 3 dropped-user calls (init, doctor, template capture), got %v", st.userCalls)
+	}
+	if !strings.Contains(st.userCalls[0], "alice@/usr/local/bin/cellglen:init --dir /srv/cellglen") || !strings.Contains(st.userCalls[0], "--template-id python") {
+		t.Fatalf("unexpected init call: %q", st.userCalls[0])
+	}
+	if !strings.Contains(st.userCalls[1], "alice@/usr/local/bin/cellglen:doctor --dir /srv/cellglen") {
+		t.Fatalf("unexpected doctor call: %q", st.userCalls[1])
+	}
+	if !strings.Contains(st.userCalls[2], "alice@/usr/local/bin/cellglen:template build --preset python --out /srv/cellglen/templates/python --with-s3fs --rootfs /srv/cellglen/templates/.stage/rootfs.ext4") {
+		t.Fatalf("unexpected template capture call: %q", st.userCalls[2])
+	}
+
+	// 2. Idempotent re-run validates deployDir first, then skips artifacts, init, host, AND both rootfs build + snapshot capture!
+	st.rootCalls = nil
+	st.userCalls = nil
+	st.ensuredDir = nil
+	st.rootfsCleaned = false
+	st.artSkip = true
+	st.hostSkip = true
+	st.metas[filepath.Join("/srv/cellglen", "config", "sandboxd.json")] = fileMeta{Exists: true, IsReg: true, Mode: 0600, UID: 1001}
+	st.metas[filepath.Join("/srv/cellglen", "templates", "python", "template.json")] = fileMeta{Exists: true, IsReg: true, Mode: 0644, UID: 1001}
+	out.Reset()
+	diag.Reset()
+	code = runUpWithEnv(context.Background(), []string{
+		"--dir", "/srv/cellglen",
+		"--preset", "python",
+	}, "json", &out, &diag, env)
+	if code != 0 {
+		t.Fatalf("idempotent up re-run failed: code=%d out=%s diag=%s", code, out.String(), diag.String())
+	}
+	var resp struct {
+		Data upResult `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+		t.Fatalf("decode idempotent json: %v", err)
+	}
+	wantStatuses := map[string]string{
+		"artifacts_fetch": "skipped",
+		"init":            "skipped",
+		"host_setup":      "skipped",
+		"doctor":          "applied",
+		"template_build":  "skipped",
+		"service_start":   "applied",
+	}
+	for _, step := range resp.Data.Steps {
+		if step.Status != wantStatuses[step.Step] {
+			t.Fatalf("step %s: got status %q want %q", step.Step, step.Status, wantStatuses[step.Step])
+		}
+	}
+	if !slices.Equal(st.ensuredDir, []string{"/srv/cellglen"}) {
+		t.Fatalf("idempotent re-run must still validate deployDir before skipping init, got ensuredDir=%v", st.ensuredDir)
+	}
+	if len(st.userCalls) != 1 || !strings.Contains(st.userCalls[0], ":doctor ") {
+		t.Fatalf("idempotent re-run should run only doctor as user, got %v", st.userCalls)
+	}
+	if slices.Contains(st.rootCalls, "rootfs:python:3.12-alpine:alice") {
+		t.Fatalf("idempotent re-run should skip rootfs build when template.json exists, got %v", st.rootCalls)
+	}
+
+	// 3. Unsafe existing deployDir fails BEFORE skipping init even when sandboxd.json exists.
+	st.ensureDirErr = errors.New("existing deployment directory must not be group/world writable")
+	out.Reset()
+	diag.Reset()
+	if code := runUpWithEnv(context.Background(), []string{"--dir", "/srv/cellglen"}, "json", &out, &diag, env); code != 1 || !strings.Contains(out.String(), `"init_dir_failed"`) {
+		t.Fatalf("unsafe existing deployDir not rejected: code=%d out=%s", code, out.String())
+	}
+
+	// 4. Help works through top-level Run().
+	out.Reset()
+	diag.Reset()
+	if code := Run(context.Background(), []string{"up", "--help"}, bytes.NewReader(nil), &out, &diag); code != 0 {
+		t.Fatalf("up --help failed: code=%d", code)
+	}
+	for _, want := range []string{"Usage: cellglen up", "Examples:", "--preset", "--with-s3fs", "--dry-run"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("up --help missing %q:\n%s", want, out.String())
+		}
+	}
+}
+
+func TestEnsureDeployDirForUserSecurity(t *testing.T) {
+	uid := os.Getuid()
+	gid := os.Getgid()
+	if uid == 0 || gid == 0 {
+		t.Skip("non-root filesystem ownership test")
+	}
+	parent := t.TempDir()
+	if err := os.Chmod(parent, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Valid existing 0700 dir owned by uid passes.
+	okDir := filepath.Join(parent, "ok")
+	if err := os.Mkdir(okDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureDeployDirForUser(okDir, uid, gid); err != nil {
+		t.Fatalf("valid existing dir rejected: %v", err)
+	}
+
+	// 2. Symlink target is refused.
+	symDir := filepath.Join(parent, "sym")
+	if err := os.Symlink(okDir, symDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureDeployDirForUser(symDir, uid, gid); err == nil {
+		t.Fatal("symlink deploy dir was accepted")
+	}
+
+	// 3. Regular file target is refused.
+	regFile := filepath.Join(parent, "reg")
+	if err := os.WriteFile(regFile, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureDeployDirForUser(regFile, uid, gid); err == nil {
+		t.Fatal("regular file deploy dir was accepted")
+	}
+
+	// 4. Wrong owner UID is refused.
+	if err := ensureDeployDirForUser(okDir, uid+1, gid); err == nil {
+		t.Fatal("wrong-owner existing dir was accepted")
+	}
+
+	// 5. Group-writable existing dir is refused.
+	gwDir := filepath.Join(parent, "gw")
+	if err := os.Mkdir(gwDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(gwDir, 0770); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureDeployDirForUser(gwDir, uid, gid); err == nil {
+		t.Fatal("group-writable existing dir was accepted")
+	}
+}

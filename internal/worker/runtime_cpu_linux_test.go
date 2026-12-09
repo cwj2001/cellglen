@@ -1,0 +1,482 @@
+//go:build linux
+
+package worker
+
+import (
+	"errors"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"syscall"
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
+
+// These are module tests using ordinary temporary files, NOT physical cgroup,
+// clone3, scheduler fairness, entitlement or shared-capacity qualification.
+func runtimeCPUTestSpec() RuntimeCPURunSpec {
+	return RuntimeCPURunSpec{Name: "pool-original-create-1", PoolID: "pool-original", Home: "/owned/native-home", OperationID: "accepted-create-1", Limit: RuntimeCPULimit{QuotaUS: 50000, PeriodUS: 100000}, Weight: 100}
+}
+
+func runtimeCPUTestWrite(t *testing.T, dir, name, value string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(value), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runtimeCPUTestRoot(t *testing.T) (*os.File, string, RuntimeCPUDirectoryIdentity) {
+	t.Helper()
+	path := t.TempDir()
+	root, err := runtimeCPUOpenDirectory(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { root.Close() })
+	id, err := runtimeCPUIdentity(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return root, path, id
+}
+
+// Construct only the internal observation/custody state. The public constructor
+// rejects this filesystem, and this helper does not establish CPU capability.
+func runtimeCPUTestObservation(t *testing.T) (*RuntimeCPURun, string, string) {
+	t.Helper()
+	root, path, id := runtimeCPUTestRoot(t)
+	spec := runtimeCPUTestSpec()
+	childPath := filepath.Join(path, spec.Name)
+	if err := os.Mkdir(childPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	child, err := runtimeCPUOpenDirectory(childPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childID, err := runtimeCPUIdentity(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtimeCPUTestWrite(t, path, "cpu.max", "200000 100000\n")
+	for name, value := range map[string]string{
+		"cpu.max": "50000 100000\n", "cpu.weight": "100\n", "cgroup.type": "domain\n",
+		"cpu.stat":      "usage_usec 901\nuser_usec 700\nsystem_usec 201\nnr_periods 42\nnr_throttled 3\nthrottled_usec 71\n",
+		"cgroup.events": "populated 0\nfrozen 0\n", "cgroup.procs": "",
+	} {
+		runtimeCPUTestWrite(t, childPath, name, value)
+	}
+	run := &RuntimeCPURun{root: root, child: child, receipt: RuntimeCPUReceipt{RootPath: path, Root: id, Child: childID, Spec: spec, ParentLimit: RuntimeCPULimit{QuotaUS: 200000, PeriodUS: 100000}, Created: true, Configured: true}}
+	t.Cleanup(func() { run.Close() })
+	return run, path, childPath
+}
+
+func TestRuntimeCPUModuleRejectsNonCgroupRoot(t *testing.T) {
+	root, err := OpenRuntimeCPURoot(t.TempDir())
+	if root != nil || !errors.Is(err, ErrRuntimeCPUUnsupported) {
+		t.Fatalf("ordinary directory advertised containment: root=%v err=%v", root, err)
+	}
+}
+
+func TestRuntimeCPUModuleFiniteQuotaAndWeightParsing(t *testing.T) {
+	for _, value := range []string{"max 100000", "0 100000", "999 100000", "1000 999", "1000 1000001", "9223372036854775808 100000", "18446744073709551616 100000", "+1000 100000", "-1000 100000", "1e6 100000", "1000 100000 extra", ""} {
+		if _, err := runtimeCPUParseLimit(value); err == nil {
+			t.Errorf("accepted invalid/unlimited quota %q", value)
+		}
+	}
+	got, err := runtimeCPUParseLimit("200000 100000\n")
+	if err != nil || got != (RuntimeCPULimit{QuotaUS: 200000, PeriodUS: 100000}) {
+		t.Fatalf("finite multicore quota lost: %+v %v", got, err)
+	}
+	for _, value := range []string{"0", "10001", "-1", "+1", "1 2", "18446744073709551616"} {
+		if _, err := runtimeCPUParseWeight(value); err == nil {
+			t.Errorf("accepted invalid weight %q", value)
+		}
+	}
+	if n, err := runtimeCPUParseWeight("10000\n"); err != nil || n != 10000 {
+		t.Fatalf("valid upper weight rejected: %d %v", n, err)
+	}
+}
+
+func TestRuntimeCPUModuleSpecBoundsAndOperationIdentity(t *testing.T) {
+	parent := RuntimeCPULimit{QuotaUS: 200000, PeriodUS: 100000}
+	spec := runtimeCPUTestSpec()
+	if err := runtimeCPUValidateSpec(spec, parent); err != nil {
+		t.Fatal(err)
+	}
+	for _, mutate := range []func(*RuntimeCPURunSpec){
+		func(s *RuntimeCPURunSpec) { s.Name = "../other" },
+		func(s *RuntimeCPURunSpec) { s.Name = "existing/child" },
+		func(s *RuntimeCPURunSpec) { s.Name = "." },
+		func(s *RuntimeCPURunSpec) { s.Name = strings.Repeat("x", 129) },
+		func(s *RuntimeCPURunSpec) { s.PoolID = "" },
+		func(s *RuntimeCPURunSpec) { s.OperationID = " " },
+		func(s *RuntimeCPURunSpec) { s.Home = "/owned/../foreign" },
+		func(s *RuntimeCPURunSpec) { s.Home = "relative" },
+		func(s *RuntimeCPURunSpec) { s.Weight = 0 },
+		func(s *RuntimeCPURunSpec) { s.Weight = 10001 },
+		func(s *RuntimeCPURunSpec) { s.Limit.QuotaUS = 200001 },
+		func(s *RuntimeCPURunSpec) { s.Limit.PeriodUS = 1000; s.Limit.QuotaUS = 2001 },
+	} {
+		changed := spec
+		mutate(&changed)
+		if err := runtimeCPUValidateSpec(changed, parent); err == nil {
+			t.Errorf("accepted unsafe spec: %+v", changed)
+		}
+	}
+	// Products exceed uint64: comparison must not wrap or round to float.
+	spec.Limit = RuntimeCPULimit{QuotaUS: math.MaxInt64, PeriodUS: 1000000}
+	parent = RuntimeCPULimit{QuotaUS: math.MaxInt64 - 1, PeriodUS: 1000000}
+	if err := runtimeCPUValidateSpec(spec, parent); err == nil {
+		t.Fatal("overflow admitted quota above parent")
+	}
+	spec.Limit.QuotaUS = math.MaxInt64 - 2
+	if err := runtimeCPUValidateSpec(spec, parent); err != nil {
+		t.Fatalf("overflow rejected lower quota: %v", err)
+	}
+}
+
+func TestRuntimeCPUModuleSecureDirectoryWalk(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	if err := os.Mkdir(real, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(real, "child"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{link, filepath.Join(link, "child"), real + "/../real", real + "/", "relative"} {
+		file, err := runtimeCPUOpenDirectory(path)
+		if file != nil {
+			file.Close()
+		}
+		if err == nil {
+			t.Errorf("opened unsafe path %q", path)
+		}
+	}
+}
+
+func TestRuntimeCPUModuleExclusiveCreationAndErrorCustody(t *testing.T) {
+	root, path, id := runtimeCPUTestRoot(t)
+	spec := runtimeCPUTestSpec()
+	limit := RuntimeCPULimit{QuotaUS: 200000, PeriodUS: 100000}
+	// Ordinary files do not auto-materialize cgroup.type, so configuration must
+	// fail AFTER mkdir. Production code must still hand back original custody.
+	run, err := runtimeCPUCreate(root, path, id, limit, spec)
+	if err == nil || run == nil {
+		t.Fatalf("created-directory failure lost custody: run=%v err=%v", run, err)
+	}
+	defer run.Close()
+	receipt := run.Receipt()
+	if !receipt.Created || receipt.Configured || receipt.Child.Inode == 0 || receipt.Root != id || receipt.Spec != spec || run.child == nil || run.root == nil {
+		t.Fatalf("partial creation receipt/FDs lost: %+v", receipt)
+	}
+	if err := run.verify(); err != nil {
+		t.Fatalf("error custody is not the original created directory: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(path, spec.Name)); err != nil {
+		t.Fatalf("error silently removed original child: %v", err)
+	}
+	if other, err := runtimeCPUCreate(root, path, id, limit, spec); err == nil || other != nil {
+		t.Fatalf("existing child was adopted: run=%v err=%v", other, err)
+	}
+	if err := run.Start(exec.Command("/must-not-execute")); err == nil {
+		t.Fatal("partial configuration became launchable")
+	}
+	if err := run.Retire(); err == nil {
+		t.Fatal("missing emptiness evidence allowed retirement")
+	}
+	if !run.draining || run.Receipt().Retired {
+		t.Fatal("failed retirement did not retain fenced custody")
+	}
+}
+
+func TestRuntimeCPUModuleRejectsExistingSymlinkChild(t *testing.T) {
+	root, path, id := runtimeCPUTestRoot(t)
+	spec := runtimeCPUTestSpec()
+	foreign := t.TempDir()
+	runtimeCPUTestWrite(t, foreign, "sentinel", "original")
+	if err := os.Symlink(foreign, filepath.Join(path, spec.Name)); err != nil {
+		t.Fatal(err)
+	}
+	if run, err := runtimeCPUCreate(root, path, id, RuntimeCPULimit{QuotaUS: 200000, PeriodUS: 100000}, spec); err == nil || run != nil {
+		t.Fatalf("foreign symlink child adopted: %v %v", run, err)
+	}
+	value, err := os.ReadFile(filepath.Join(foreign, "sentinel"))
+	if err != nil || string(value) != "original" {
+		t.Fatal("foreign child changed")
+	}
+}
+
+func TestRuntimeCPUModuleRawStatusAndMissingEvidence(t *testing.T) {
+	run, _, child := runtimeCPUTestObservation(t)
+	status, err := run.Status()
+	if err != nil || status.Limit != run.Receipt().Spec.Limit || status.Weight != 100 || status.UsageUS != 901 || status.UserUS != 700 || status.SystemUS != 201 || status.Periods != 42 || status.Throttled != 3 || status.ThrottledUS != 71 || status.Populated || status.Frozen || status.ProcessCount != 0 {
+		t.Fatalf("raw observation changed: %+v %v", status, err)
+	}
+	for _, bad := range []string{"usage_usec 0\n", "usage_usec 1\nusage_usec 2\n", "usage_usec 18446744073709551616\n", "usage_usec +1\n"} {
+		runtimeCPUTestWrite(t, child, "cpu.stat", bad)
+		if status, err := run.Status(); err == nil || status != (RuntimeCPUStatus{}) {
+			t.Fatalf("malformed/missing counters became healthy evidence: %+v %v", status, err)
+		}
+	}
+}
+
+func TestRuntimeCPUModuleReadbackMismatchAndParentDrift(t *testing.T) {
+	for _, test := range []struct {
+		name, value string
+		parent      bool
+	}{
+		{name: "cpu.max", value: "60000 100000\n"},
+		{name: "cpu.weight", value: "101\n"},
+		{name: "cpu.max", value: "max 100000\n", parent: true},
+		{name: "cpu.max", value: "100000 100000\n", parent: true},
+	} {
+		t.Run(test.name+test.value, func(t *testing.T) {
+			run, root, child := runtimeCPUTestObservation(t)
+			path := child
+			if test.parent {
+				path = root
+			}
+			runtimeCPUTestWrite(t, path, test.name, test.value)
+			if _, err := run.Status(); err == nil {
+				t.Fatal("configuration drift accepted")
+			}
+			cmd := exec.Command("/must-not-execute")
+			if err := run.Start(cmd); err == nil || cmd.Process != nil {
+				t.Fatal("configuration drift reached execution")
+			}
+		})
+	}
+}
+
+func TestRuntimeCPUModuleChildIdentityDriftRetainsOriginalFD(t *testing.T) {
+	run, root, child := runtimeCPUTestObservation(t)
+	original := run.Receipt().Child
+	moved := filepath.Join(root, "original-moved")
+	if err := os.Rename(child, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run.Status(); err == nil {
+		t.Fatal("replacement child accepted as original")
+	}
+	if err := run.Retire(); err == nil {
+		t.Fatal("retirement removed replacement child")
+	}
+	retained, err := runtimeCPUIdentity(run.child)
+	if err != nil || retained != original || run.Receipt().Retired {
+		t.Fatalf("original retained FD lost: %+v %v", retained, err)
+	}
+	if _, err := os.Stat(child); err != nil {
+		t.Fatal("replacement removed")
+	}
+	if _, err := os.Stat(moved); err != nil {
+		t.Fatal("original moved directory removed")
+	}
+}
+
+func TestRuntimeCPUModuleRootIdentityDrift(t *testing.T) {
+	parent := t.TempDir()
+	rootPath := filepath.Join(parent, "delegated")
+	if err := os.Mkdir(rootPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := runtimeCPUOpenDirectory(rootPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	id, err := runtimeCPUIdentity(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(rootPath, rootPath+"-moved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(rootPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtimeCPUVerifyRoot(root, rootPath, id); err == nil {
+		t.Fatal("new root pathname adopted over original descriptor")
+	}
+}
+
+func TestRuntimeCPUModuleRetirementRequiresBothEmptySignals(t *testing.T) {
+	for _, test := range []struct{ procs, events string }{
+		{procs: "123\n", events: "populated 0\nfrozen 0\n"},
+		{procs: "", events: "populated 1\nfrozen 0\n"},
+		{procs: "", events: "frozen 0\n"},
+		{procs: "", events: "populated 0\npopulated 1\n"},
+		{procs: "0\n", events: "populated 0\n"},
+		{procs: "+123\n", events: "populated 0\n"},
+	} {
+		run, _, child := runtimeCPUTestObservation(t)
+		runtimeCPUTestWrite(t, child, "cgroup.procs", test.procs)
+		runtimeCPUTestWrite(t, child, "cgroup.events", test.events)
+		if err := run.Retire(); err == nil || run.Receipt().Retired || !run.draining {
+			t.Fatalf("unsafe retirement: procs=%q events=%q err=%v", test.procs, test.events, err)
+		}
+	}
+	// A regular filesystem still has control files: rmdir must fail without
+	// recursive deletion even when both observations say empty.
+	run, _, child := runtimeCPUTestObservation(t)
+	if err := run.Retire(); err == nil || run.Receipt().Retired {
+		t.Fatal("ordinary files were recursively removed")
+	}
+	if _, err := os.Stat(filepath.Join(child, "cpu.stat")); err != nil {
+		t.Fatal("retirement deleted control files")
+	}
+}
+
+func TestRuntimeCPUModulePartialOriginalFDRecovery(t *testing.T) {
+	run, _, child := runtimeCPUTestObservation(t)
+	run.receipt.Configured = false
+	if err := run.child.Close(); err != nil {
+		t.Fatal(err)
+	}
+	run.child = nil
+	// Retire recovers the captured original FD, then safely fails regular-file
+	// rmdir. This is not adoption from an externally supplied receipt.
+	if err := run.Retire(); err == nil || run.child == nil {
+		t.Fatalf("original partial custody not recovered: %v", err)
+	}
+	if err := run.child.Close(); err != nil {
+		t.Fatal(err)
+	}
+	run.child = nil
+	if err := os.Rename(child, child+"-moved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := run.Retire(); err == nil || run.child != nil {
+		t.Fatal("partial recovery adopted replacement identity")
+	}
+	run.receipt.Child = RuntimeCPUDirectoryIdentity{}
+	if err := run.Retire(); err == nil {
+		t.Fatal("uncaptured original identity allowed recovery")
+	}
+}
+
+func TestRuntimeCPUModuleBoundedReadsAndControlSymlinks(t *testing.T) {
+	if _, err := runtimeCPUReadBounded(strings.NewReader(strings.Repeat("x", runtimeCPUReadLimit+1)), runtimeCPUReadLimit); err == nil {
+		t.Fatal("unbounded observation accepted")
+	}
+	root, path, _ := runtimeCPUTestRoot(t)
+	foreign := filepath.Join(t.TempDir(), "control")
+	if err := os.WriteFile(foreign, []byte("untouched"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(foreign, filepath.Join(path, "cpu.max")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtimeCPUReadAt(root, "cpu.max"); err == nil {
+		t.Fatal("read followed foreign control symlink")
+	}
+	if err := runtimeCPUWriteAt(root, "cpu.max", "1000 100000"); err == nil {
+		t.Fatal("write followed foreign control symlink")
+	}
+	if value, err := os.ReadFile(foreign); err != nil || string(value) != "untouched" {
+		t.Fatal("foreign control changed")
+	}
+	if err := unix.Mkfifo(filepath.Join(path, "fifo"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtimeCPUReadAt(root, "fifo"); err == nil {
+		t.Fatal("nonregular control accepted")
+	}
+}
+
+func TestRuntimeCPUModuleAttachmentPreservesUnrelatedLaunchFields(t *testing.T) {
+	original := &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL, Setpgid: true, Pgid: 42, Credential: &syscall.Credential{Uid: 123, Gid: 456}, Cloneflags: unix.CLONE_NEWNS}
+	before := *original
+	attr, err := runtimeCPUCommandAttr(original, 1234)
+	if err != nil || !attr.UseCgroupFD || attr.CgroupFD != 1234 || !reflect.DeepEqual(*original, before) {
+		t.Fatalf("attachment mutated original or omitted FD: %+v %v", attr, err)
+	}
+	attr.UseCgroupFD, attr.CgroupFD = false, 0
+	if !reflect.DeepEqual(attr, before) {
+		t.Fatal("unrelated SysProcAttr lost")
+	}
+	conflict := &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: 8}
+	if _, err := runtimeCPUCommandAttr(conflict, 1234); err == nil || conflict.CgroupFD != 8 {
+		t.Fatal("pre-existing placement was overridden")
+	}
+	if _, err := runtimeCPUCommandAttr(nil, -1); err == nil {
+		t.Fatal("invalid FD accepted")
+	}
+}
+
+func TestRuntimeCPUModuleConfigureExactReadbackAndEffectErrorCustody(t *testing.T) {
+	run, _, child := runtimeCPUTestObservation(t)
+	run.receipt.Configured = false
+	if err := run.configure(); err != nil || !run.Receipt().Configured {
+		t.Fatalf("exact ordinary-file module readback failed: %v", err)
+	}
+	// Regular-file writes intentionally do not truncate, just like production
+	// writes to kernfs controls. A longer existing value leaves trailing bytes,
+	// producing a genuine readback mismatch AFTER both writes took effect.
+	runtimeCPUTestWrite(t, child, "cpu.weight", "99999\n")
+	if err := run.configure(); err == nil {
+		t.Fatal("post-write readback mismatch was ignored")
+	}
+	receipt := run.Receipt()
+	if !receipt.Created || receipt.Configured || receipt.Retired || run.root == nil || run.child == nil {
+		t.Fatalf("post-effect failure discarded original custody: %+v", receipt)
+	}
+	value, err := runtimeCPUReadAt(run.child, "cpu.weight")
+	if err != nil || value != "10099\n" {
+		t.Fatalf("expected actual partial-effect readback, got %q %v", value, err)
+	}
+	if err := run.verify(); err != nil {
+		t.Fatalf("post-effect error changed original identity: %v", err)
+	}
+	cmd := exec.Command("/must-not-execute")
+	if err := run.Start(cmd); err == nil || cmd.Process != nil {
+		t.Fatal("post-effect failure reached execution")
+	}
+}
+
+func TestRuntimeCPUModuleRunRetainsIndependentRootDescriptor(t *testing.T) {
+	root, path, id := runtimeCPUTestRoot(t)
+	run, err := runtimeCPUCreate(root, path, id, RuntimeCPULimit{QuotaUS: 200000, PeriodUS: 100000}, runtimeCPUTestSpec())
+	if err == nil || run == nil {
+		t.Fatalf("ordinary-filesystem partial create unexpectedly succeeded: %v", err)
+	}
+	defer run.Close()
+	if err := root.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := run.verify(); err != nil {
+		t.Fatalf("closing root authority invalidated child custody: %v", err)
+	}
+}
+
+func TestRuntimeCPUModuleStatusRejectsUnknownEventsAndProcesses(t *testing.T) {
+	for _, test := range []struct{ name, value string }{
+		{name: "cgroup.events", value: "populated 0\n"},
+		{name: "cgroup.events", value: "populated 2\nfrozen 0\n"},
+		{name: "cgroup.events", value: "populated 0\nfrozen 2\n"},
+		{name: "cgroup.events", value: "populated 0\nfrozen +0\n"},
+		{name: "cgroup.procs", value: "2147483648\n"},
+		{name: "cgroup.procs", value: "pid\n"},
+	} {
+		run, _, child := runtimeCPUTestObservation(t)
+		runtimeCPUTestWrite(t, child, test.name, test.value)
+		if status, err := run.Status(); err == nil || status != (RuntimeCPUStatus{}) {
+			t.Fatalf("invalid raw evidence yielded success: %s=%q status=%+v err=%v", test.name, test.value, status, err)
+		}
+	}
+}
