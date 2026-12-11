@@ -559,8 +559,19 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 		outcome, failed := "ready", "none"
 		if err != nil {
 			outcome, failed = "failed", strings.ReplaceAll(step, " ", "_")
+			cause := strings.Map(func(r rune) rune {
+				if r < 0x20 || r == 0x7f {
+					return ' '
+				}
+				return r
+			}, strings.TrimSpace(err.Error()))
+			if len(cause) > 256 {
+				cause = cause[:256]
+			}
+			log.Printf("firecracker_startup sid_sha256=%x restore=%t outcome=%s failed_step=%s cleanup_complete=%t total_ms=%d steps_ms=%s error=%q", sid[:8], snap != nil, outcome, failed, cleanup, time.Since(began).Milliseconds(), strings.Join(marks, ","), cause)
+		} else {
+			log.Printf("firecracker_startup sid_sha256=%x restore=%t outcome=%s failed_step=%s cleanup_complete=%t total_ms=%d steps_ms=%s", sid[:8], snap != nil, outcome, failed, cleanup, time.Since(began).Milliseconds(), strings.Join(marks, ","))
 		}
-		log.Printf("firecracker_startup sid_sha256=%x restore=%t outcome=%s failed_step=%s cleanup_complete=%t total_ms=%d steps_ms=%s", sid[:8], snap != nil, outcome, failed, cleanup, time.Since(began).Milliseconds(), strings.Join(marks, ","))
 		if err != nil {
 			result = core.LifecycleResult{}
 			err = &StartupError{cause: err, stage: stage, cleanupComplete: cleanup, nativeStarted: owned}

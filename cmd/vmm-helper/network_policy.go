@@ -140,8 +140,70 @@ type hostInterfaceAddr struct {
 	addr      netip.Addr
 }
 
+// netlinkDump performs one RTNETLINK dump using a 64 KiB receive buffer (vs
+// syscall.NetlinkRIB's 4 KiB page buffer) to minimize recvfrom syscalls and
+// kernel dump duration on high-density hosts with hundreds of cgv interfaces.
+func netlinkDump(proto, family uint16) ([]byte, error) {
+	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_ROUTE)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(fd)
+	if err := unix.Bind(fd, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
+		return nil, err
+	}
+	lsa, err := unix.Getsockname(fd)
+	if err != nil {
+		return nil, err
+	}
+	lsanl, ok := lsa.(*unix.SockaddrNetlink)
+	if !ok {
+		return nil, syscall.EINVAL
+	}
+	const seq = 1
+	var req [syscall.NLMSG_HDRLEN + syscall.SizeofRtGenmsg]byte
+	hdr := (*syscall.NlMsghdr)(unsafe.Pointer(&req[0]))
+	hdr.Len = uint32(len(req))
+	hdr.Type = proto
+	hdr.Flags = syscall.NLM_F_DUMP | syscall.NLM_F_REQUEST
+	hdr.Seq = seq
+	gen := (*syscall.RtGenmsg)(unsafe.Pointer(&req[syscall.NLMSG_HDRLEN]))
+	gen.Family = uint8(family)
+	if err := unix.Sendto(fd, req[:], 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 64<<10)
+	var tab []byte
+	for {
+		n, _, err := unix.Recvfrom(fd, buf, 0)
+		if err != nil {
+			return nil, err
+		}
+		if n < syscall.NLMSG_HDRLEN {
+			return nil, syscall.EINVAL
+		}
+		chunk := buf[:n]
+		tab = append(tab, chunk...)
+		msgs, err := syscall.ParseNetlinkMessage(chunk)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range msgs {
+			if m.Header.Seq != seq || m.Header.Pid != lsanl.Pid {
+				return nil, syscall.EINVAL
+			}
+			if m.Header.Type == syscall.NLMSG_DONE {
+				return tab, nil
+			}
+			if m.Header.Type == syscall.NLMSG_ERROR {
+				return nil, syscall.EINVAL
+			}
+		}
+	}
+}
+
 func dumpHostInterfaceAddrsOnce(allowUnknownIface bool) ([]hostInterfaceAddr, bool, error) {
-	linkTab, err := syscall.NetlinkRIB(syscall.RTM_GETLINK, syscall.AF_UNSPEC)
+	linkTab, err := netlinkDump(syscall.RTM_GETLINK, syscall.AF_UNSPEC)
 	if err != nil {
 		retry := errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.EAGAIN)
 		return nil, retry, errors.New("host interface inventory unavailable")
@@ -174,7 +236,7 @@ func dumpHostInterfaceAddrsOnce(allowUnknownIface bool) ([]hostInterfaceAddr, bo
 		}
 	}
 
-	addrTab, err := syscall.NetlinkRIB(syscall.RTM_GETADDR, syscall.AF_UNSPEC)
+	addrTab, err := netlinkDump(syscall.RTM_GETADDR, syscall.AF_UNSPEC)
 	if err != nil {
 		retry := errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.EAGAIN)
 		return nil, retry, errors.New("host address inventory unavailable")
@@ -239,19 +301,27 @@ func dumpHostInterfaceAddrsOnce(allowUnknownIface bool) ([]hostInterfaceAddr, bo
 
 // listHostInterfaceAddrs reads every host IPv4/IPv6 address with its owning
 // interface name in O(N) using one RTM_GETLINK dump and one RTM_GETADDR dump
-// instead of calling net.Interface.Addrs() per interface (which triggers N
-// full-table RTM_GETADDR kernel dumps and scales quadratically with slot count).
+// coordinated under host-if.lock (LOCK_SH) against sibling slot veth add/del.
 func listHostInterfaceAddrs() ([]hostInterfaceAddr, error) {
-	const maxAttempts = 5
+	const maxAttempts = 10
 	for attempt := range maxAttempts {
-		entries, retry, err := dumpHostInterfaceAddrsOnce(attempt == maxAttempts-1)
+		var entries []hostInterfaceAddr
+		var retry bool
+		var err error
+		lockErr := withHostIFLock(unix.LOCK_SH, func() error {
+			entries, retry, err = dumpHostInterfaceAddrsOnce(attempt == maxAttempts-1)
+			return nil
+		})
+		if lockErr != nil {
+			return nil, lockErr
+		}
 		if err == nil {
 			return entries, nil
 		}
 		if !retry || attempt == maxAttempts-1 {
 			return nil, err
 		}
-		time.Sleep(time.Duration(5<<attempt) * time.Millisecond)
+		time.Sleep(time.Duration(min(50, 5*(attempt+1))) * time.Millisecond)
 	}
 	return nil, errors.New("host address inventory unavailable")
 }

@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -26,13 +25,49 @@ func invokeNetwork(ctx context.Context, helper, id string, slot int, verb string
 	argv := append([]string{"-n", helper, verb, "--id", id, "--slot", strconv.Itoa(slot)}, args...)
 	cmd := exec.CommandContext(ctx, "sudo", argv...)
 	cmd.Stdin = bytes.NewReader(data)
-	cmd.Stderr = io.Discard
+	stderr := &boundedDiagnostic{limit: 256}
+	cmd.Stderr = stderr
 	output := networkOutput{}
 	cmd.Stdout = &output
 	if cmd.Run() != nil {
+		if msg := stderr.summary(); msg != "" {
+			return nil, errors.New("network helper unavailable or refused " + verb + ": " + msg)
+		}
 		return nil, errors.New("network helper unavailable or refused " + verb)
 	}
 	return output.data, nil
+}
+
+type boundedDiagnostic struct {
+	buf   []byte
+	limit int
+}
+
+func (b *boundedDiagnostic) Write(p []byte) (int, error) {
+	if rem := b.limit - len(b.buf); rem > 0 {
+		if len(p) <= rem {
+			b.buf = append(b.buf, p...)
+		} else {
+			b.buf = append(b.buf, p[:rem]...)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *boundedDiagnostic) summary() string {
+	s := strings.TrimSpace(string(b.buf))
+	if s == "" {
+		return ""
+	}
+	if line, _, ok := strings.Cut(s, "\n"); ok {
+		s = strings.TrimSpace(line)
+	}
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
 }
 
 type networkOutput struct{ data []byte }

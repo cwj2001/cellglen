@@ -71,8 +71,26 @@ func nft(script string) error {
 // Always acquired inside slotLock(n) (or without holding other locks) and never
 // acquires another lock.
 func withHostNFTLock(how int, fn func() error) error {
-	if current.slots != nil {
+	if current != nil && current.slots != nil {
 		lock, err := beneath(current.slots, "host-nft.lock", unix.O_CREAT|unix.O_RDWR, 0600)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		if err = unix.Flock(int(lock.Fd()), how); err != nil {
+			return err
+		}
+	}
+	return fn()
+}
+
+// withHostIFLock coordinates host-namespace interface/address netlink dumps
+// (LOCK_SH) against host-side slot veth add/del mutations (LOCK_EX) so
+// concurrent net-up/net-down waves do not trigger kernel NLM_F_DUMP_INTR
+// interrupts in hostAddresses(). Strict leaf lock: never acquires another lock.
+func withHostIFLock(how int, fn func() error) error {
+	if current != nil && current.slots != nil {
+		lock, err := beneath(current.slots, "host-if.lock", unix.O_CREAT|unix.O_RDWR, 0600)
 		if err != nil {
 			return err
 		}
@@ -213,7 +231,11 @@ func down(id string, n int) error {
 	}
 	if err = removeNetworkArtifact(func() (bool, error) {
 		return interfaceExists(veth(n))
-	}, func() error { return run("ip", "link", "del", veth(n)) }); err != nil {
+	}, func() error {
+		return withHostIFLock(unix.LOCK_EX, func() error {
+			return run("ip", "link", "del", veth(n))
+		})
+	}); err != nil {
 		return err
 	}
 	// destroy (nft >= 1.0.8) removes the element/chains and accepts absence,
@@ -322,8 +344,11 @@ func up(id string, n int, ports []string, input firecracker.NetworkPlan) (err er
 		}
 	}()
 	ns := namespace(n)
-	// Namespace creation and host-side links share one ip process.
-	if err = ipBatch(fmt.Sprintf("netns add %s\nlink add %s type veth peer name uplink netns %s\naddr add %s/31 dev %s\nlink set %s up\n", ns, veth(n), ns, host, veth(n), veth(n))); err != nil {
+	// Namespace creation and host-side links share one ip process; serialize
+	// host-side veth mutations with LOCK_EX against concurrent hostAddresses() dumps.
+	if err = withHostIFLock(unix.LOCK_EX, func() error {
+		return ipBatch(fmt.Sprintf("netns add %s\nlink add %s type veth peer name uplink netns %s\naddr add %s/31 dev %s\nlink set %s up\n", ns, veth(n), ns, host, veth(n), veth(n)))
+	}); err != nil {
 		return err
 	}
 	s.Receipt.NamespaceDevice, s.Receipt.NamespaceInode, err = namespaceIdentity(n)
@@ -336,7 +361,9 @@ func up(id string, n int, ports []string, input firecracker.NetworkPlan) (err er
 	if input.Policy.IPv6 {
 		_, _, host6, peer6 := slotIPv6(current.config, n)
 		guest6, _, _, _ := slotIPv6(current.config, n)
-		if err = ipBatch(fmt.Sprintf("-6 addr add %s/127 dev %s\n-6 route add %s via %s dev %s\n", host6, veth(n), netip.PrefixFrom(guest6, 64).Masked(), peer6, veth(n))); err != nil {
+		if err = withHostIFLock(unix.LOCK_EX, func() error {
+			return ipBatch(fmt.Sprintf("-6 addr add %s/127 dev %s\n-6 route add %s via %s dev %s\n", host6, veth(n), netip.PrefixFrom(guest6, 64).Masked(), peer6, veth(n)))
+		}); err != nil {
 			return err
 		}
 	}
