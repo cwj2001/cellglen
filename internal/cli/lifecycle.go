@@ -109,14 +109,14 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 	group, verb := a[0], a[1]
 	r.command = group + " " + verb
 	switch r.command {
-	case "sandbox create", "sandbox create-intent", "sandbox intent-get", "sandbox get", "sandbox list", "sandbox connect", "sandbox timeout", "sandbox delete", "sandbox suspend", "sandbox pause", "sandbox hibernate", "sandbox resume", "snapshot create", "snapshot get", "snapshot restore", "snapshot delete", "checkpoint publish", "checkpoint get", "checkpoint restore", "operation get", "operation recover":
+	case "sandbox create", "sandbox create-intent", "sandbox intent-get", "sandbox get", "sandbox list", "sandbox connect", "sandbox timeout", "sandbox delete", "sandbox suspend", "sandbox pause", "sandbox hibernate", "sandbox resume", "snapshot list", "snapshot create", "snapshot get", "snapshot restore", "snapshot delete", "checkpoint publish", "checkpoint get", "checkpoint restore", "operation get", "operation recover":
 	default:
 		return r, errUnsupported
 	}
 	r.method = "GET"
 	rest := a[2:]
 	id := ""
-	if (group == "sandbox" && verb != "create" && verb != "create-intent" && verb != "intent-get" && verb != "list") || group == "snapshot" || group == "checkpoint" {
+	if (group == "sandbox" && verb != "create" && verb != "create-intent" && verb != "intent-get" && verb != "list") || (group == "snapshot" && verb != "list") || group == "checkpoint" {
 		if len(rest) == 0 || !identifier(rest[0]) {
 			return r, hintErr("missing or invalid identifier for " + r.command)
 		}
@@ -137,6 +137,7 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 	order := f.String("order", "", "")
 	state := f.String("state", "", "")
 	filterTemplate := f.String("filter-template", "", "")
+	sandboxFilter := f.String("sandbox", "", "")
 	descriptor := f.String("descriptor", "", "")
 	manifestSHA256 := f.String("manifest-sha256", "", "")
 	node := f.String("node", "", "")
@@ -317,6 +318,25 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 			q.Set("limit", strconv.Itoa(*limit))
 		}
 		r.path = "/v2/sandboxes"
+		if len(q) > 0 {
+			r.path += "?" + q.Encode()
+		}
+	case "snapshot list":
+		allow("sandbox", "limit", "next-token")
+		if *limit < 0 || *limit > 1000 || len(*next) > 4096 || (*sandboxFilter != "" && !identifier(*sandboxFilter)) {
+			return r, errInput
+		}
+		q := url.Values{}
+		if *sandboxFilter != "" {
+			q.Set("sandboxID", *sandboxFilter)
+		}
+		if *next != "" {
+			q.Set("nextToken", *next)
+		}
+		if *limit > 0 {
+			q.Set("limit", strconv.Itoa(*limit))
+		}
+		r.path = "/snapshots"
 		if len(q) > 0 {
 			r.path += "?" + q.Encode()
 		}
@@ -968,6 +988,9 @@ func runLifecycle(ctx context.Context, a []string, p profile, diag io.Writer) (e
 	}
 	if r.command == "sandbox list" {
 		result.Data = map[string]any{"items": result.Data, "nextToken": resp.Header.Get("X-Next-Token"), "totalRunning": resp.Header.Get("X-Total-Running")}
+	}
+	if r.command == "snapshot list" {
+		result.Data = map[string]any{"items": result.Data, "nextToken": resp.Header.Get("X-Next-Token")}
 	}
 	if receipt != nil && record(receipt, result) != nil {
 		result.Error = &safeError{"local_evidence_failed"}

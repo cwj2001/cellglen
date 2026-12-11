@@ -3,12 +3,15 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 
@@ -385,6 +388,93 @@ func TestClusterNodeRemoveSafetyAndPublishOrdering(t *testing.T) {
 	}
 }
 
+func TestClusterForceOfflineEvictionCLI(t *testing.T) {
+	ctrlDir, _ := setupClusterOpsFixture(t, "w1", "w2", "w3")
+	cfgPath := filepath.Join(ctrlDir, "config", "controller.json")
+	beforeBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readPG := func(_ context.Context, _ server.Config) (clusterPGSnapshot, error) {
+		return clusterPGSnapshot{Revision: 3}, nil
+	}
+
+	// 1. --force-offline requires --publish.
+	var out, diag bytes.Buffer
+	exit := runCluster(context.Background(), []string{"node-remove", "--cluster-dir", ctrlDir, "--node-id", "w3", "--force-offline"}, "table", &out, &diag)
+	if exit != 2 || !strings.Contains(diag.String(), "--force-offline requires --publish") {
+		t.Fatalf("expected exit 2 requiring --publish, got exit=%d out=%s diag=%s", exit, out.String(), diag.String())
+	}
+
+	// 2. ErrForceOfflineNotDraining leaves controller.json untouched with drain hint.
+	out.Reset()
+	diag.Reset()
+	exit = runClusterWithEnv(context.Background(), []string{"node-remove", "--cluster-dir", ctrlDir, "--node-id", "w3", "--publish", "--force-offline"}, "table", &out, &diag, clusterOpsEnv{
+		readPGStatus: readPG,
+		publishConfigWithOptions: func(_ context.Context, _ server.Config, _ uint64, opts server.PublishOptions) (store.ConfigurationPublication, error) {
+			if strings.Join(opts.ForceOfflineNodes, ",") != "w3" {
+				t.Fatalf("unexpected forceOfflineNodes: %v", opts.ForceOfflineNodes)
+			}
+			return store.ConfigurationPublication{}, server.ErrForceOfflineNotDraining
+		},
+	})
+	if exit != 5 || !strings.Contains(diag.String(), "node_not_draining") || !strings.Contains(diag.String(), "cellglen node drain w3") {
+		t.Fatalf("expected node_not_draining exit 5, got exit=%d diag=%q", exit, diag.String())
+	}
+	if cur, _ := os.ReadFile(cfgPath); !bytes.Equal(beforeBytes, cur) {
+		t.Fatal("controller.json modified on ErrForceOfflineNotDraining")
+	}
+
+	// 3. ErrForceOfflineNodeReachable leaves controller.json untouched.
+	out.Reset()
+	diag.Reset()
+	exit = runClusterWithEnv(context.Background(), []string{"node-remove", "--cluster-dir", ctrlDir, "--node-id", "w3", "--publish", "--force-offline"}, "table", &out, &diag, clusterOpsEnv{
+		readPGStatus: readPG,
+		publishConfigWithOptions: func(_ context.Context, _ server.Config, _ uint64, _ server.PublishOptions) (store.ConfigurationPublication, error) {
+			return store.ConfigurationPublication{}, server.ErrForceOfflineNodeReachable
+		},
+	})
+	if exit != 5 || !strings.Contains(diag.String(), "node_reachable_not_quiescent") {
+		t.Fatalf("expected node_reachable_not_quiescent exit 5, got exit=%d diag=%q", exit, diag.String())
+	}
+	if cur, _ := os.ReadFile(cfgPath); !bytes.Equal(beforeBytes, cur) {
+		t.Fatal("controller.json modified on ErrForceOfflineNodeReachable")
+	}
+
+	// 4. --publish --force-offline success forwards ForceOfflineNodes and writes controller.json.
+	var gotForce []string
+	out.Reset()
+	diag.Reset()
+	exit = runClusterWithEnv(context.Background(), []string{"node-remove", "--cluster-dir", ctrlDir, "--node-id", "w3", "--publish", "--force-offline"}, "table", &out, &diag, clusterOpsEnv{
+		readPGStatus: readPG,
+		publishConfigWithOptions: func(_ context.Context, _ server.Config, exp uint64, opts server.PublishOptions) (store.ConfigurationPublication, error) {
+			if exp != 3 {
+				t.Fatalf("expected rev 3, got %d", exp)
+			}
+			gotForce = opts.ForceOfflineNodes
+			return store.ConfigurationPublication{ID: "pub-4", Revision: 4}, nil
+		},
+	})
+	if exit != 0 || strings.Join(gotForce, ",") != "w3" || !strings.Contains(out.String(), "force-offline") {
+		t.Fatalf("node-remove --publish --force-offline failed: exit=%d gotForce=%v out=%s diag=%s", exit, gotForce, out.String(), diag.String())
+	}
+
+	// 5. cluster publish --force-offline-node forwards node IDs cleanly.
+	gotForce = nil
+	out.Reset()
+	diag.Reset()
+	exit = runClusterWithEnv(context.Background(), []string{"publish", "--dir", ctrlDir, "--force-offline-node", "w3"}, "json", &out, &diag, clusterOpsEnv{
+		readPGStatus: readPG,
+		publishConfigWithOptions: func(_ context.Context, _ server.Config, _ uint64, opts server.PublishOptions) (store.ConfigurationPublication, error) {
+			gotForce = opts.ForceOfflineNodes
+			return store.ConfigurationPublication{ID: "pub-5", Revision: 5}, nil
+		},
+	})
+	if exit != 0 || strings.Join(gotForce, ",") != "w3" {
+		t.Fatalf("cluster publish --force-offline-node failed: exit=%d gotForce=%v out=%s diag=%s", exit, gotForce, out.String(), diag.String())
+	}
+}
+
 func TestClusterGatewayBundleAutoIncarnation(t *testing.T) {
 	ctrlDir, _ := setupClusterOpsFixture(t, "w1", "w2")
 	root := filepath.Dir(ctrlDir)
@@ -582,5 +672,347 @@ func TestClusterInitAndDoctorPostgresTLSPolicy(t *testing.T) {
 	}
 	if !foundWarn {
 		t.Fatalf("expected postgres_tls_policy warn check, got %+v", insDoc.Checks)
+	}
+}
+
+func TestClusterJoinUpdatePreservesRuntimeStateAndRejectsMismatch(t *testing.T) {
+	ctrlDir, _ := setupClusterOpsFixture(t, "w1", "w2")
+	root := filepath.Dir(ctrlDir)
+	w1Bundle1 := filepath.Join(root, "w1-v1.tar.gz")
+	w1Bundle2 := filepath.Join(root, "w1-v2.tar.gz")
+	w2Bundle := filepath.Join(root, "w2.tar.gz")
+
+	var out, diag bytes.Buffer
+	if exit := runCluster(context.Background(), []string{
+		"node-bundle", "--cluster-dir", ctrlDir, "--node-id", "w1", "--advertise", "10.0.0.11:9443", "--max-instances", "16", "--out", w1Bundle1,
+	}, "json", &out, &diag); exit != 0 {
+		t.Fatalf("node-bundle w1 v1 failed: exit=%d out=%s diag=%s", exit, out.String(), diag.String())
+	}
+	out.Reset()
+	diag.Reset()
+	if exit := runCluster(context.Background(), []string{
+		"node-bundle", "--cluster-dir", ctrlDir, "--node-id", "w2", "--advertise", "10.0.0.12:9443", "--out", w2Bundle,
+	}, "json", &out, &diag); exit != 0 {
+		t.Fatalf("node-bundle w2 failed: exit=%d out=%s diag=%s", exit, out.String(), diag.String())
+	}
+
+	nodeDir := filepath.Join(root, "joined-w1")
+	// 1. --update on uninitialized directory fails cleanly.
+	out.Reset()
+	diag.Reset()
+	if exit := runCluster(context.Background(), []string{
+		"join", "--bundle", w1Bundle1, "--dir", nodeDir, "--update",
+	}, "json", &out, &diag); exit != 2 || !strings.Contains(out.String(), `"update_target_uninitialized"`) {
+		t.Fatalf("expected update_target_uninitialized exit 2, got exit=%d out=%s", exit, out.String())
+	}
+
+	// 2. Initial join succeeds.
+	out.Reset()
+	diag.Reset()
+	if exit := runCluster(context.Background(), []string{
+		"join", "--bundle", w1Bundle1, "--dir", nodeDir,
+	}, "json", &out, &diag); exit != 0 {
+		t.Fatalf("initial join failed: exit=%d out=%s diag=%s", exit, out.String(), diag.String())
+	}
+
+	// Drop sentinel runtime data inside state/ and templates/ that MUST survive --update.
+	sentinelState := filepath.Join(nodeDir, "state", "agent.sqlite.sentinel")
+	sentinelTpl := filepath.Join(nodeDir, "templates", "base.sentinel")
+	if err := os.WriteFile(sentinelState, []byte("keep-state"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sentinelTpl, []byte("keep-tpl"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	oldCert, err := os.ReadFile(filepath.Join(nodeDir, "tls", "node.crt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Re-sign w1 bundle with fresh cert + updated max-instances=32.
+	out.Reset()
+	diag.Reset()
+	if exit := runCluster(context.Background(), []string{
+		"node-bundle", "--cluster-dir", ctrlDir, "--node-id", "w1", "--advertise", "10.0.0.11:9443", "--max-instances", "32", "--out", w1Bundle2,
+	}, "json", &out, &diag); exit != 0 {
+		t.Fatalf("node-bundle w1 v2 failed: exit=%d out=%s diag=%s", exit, out.String(), diag.String())
+	}
+
+	// 4. Plain join without --update still rejects non-empty dir.
+	out.Reset()
+	diag.Reset()
+	if exit := runCluster(context.Background(), []string{
+		"join", "--bundle", w1Bundle2, "--dir", nodeDir,
+	}, "json", &out, &diag); exit != 2 || !strings.Contains(out.String(), `"target_dir_not_empty"`) {
+		t.Fatalf("expected target_dir_not_empty without --update, got exit=%d out=%s", exit, out.String())
+	}
+
+	// 5. --update with mismatched node bundle (w2 into w1 dir) MUST fail with bundle_identity_mismatch.
+	out.Reset()
+	diag.Reset()
+	if exit := runCluster(context.Background(), []string{
+		"join", "--bundle", w2Bundle, "--dir", nodeDir, "--update",
+	}, "json", &out, &diag); exit != 2 || !strings.Contains(out.String(), `"bundle_identity_mismatch"`) {
+		t.Fatalf("expected bundle_identity_mismatch, got exit=%d out=%s", exit, out.String())
+	}
+
+	// 6. --update --dry-run succeeds without modifying cert.
+	out.Reset()
+	diag.Reset()
+	if exit := runCluster(context.Background(), []string{
+		"join", "--bundle", w1Bundle2, "--dir", nodeDir, "--update", "--dry-run",
+	}, "table", &out, &diag); exit != 0 || !strings.Contains(out.String(), "Dry-run cluster join --update") {
+		t.Fatalf("join --update --dry-run failed: exit=%d out=%s diag=%s", exit, out.String(), diag.String())
+	}
+	if curCert, _ := os.ReadFile(filepath.Join(nodeDir, "tls", "node.crt")); !bytes.Equal(oldCert, curCert) {
+		t.Fatal("dry-run modified node.crt")
+	}
+
+	// 7. Live --update refreshes config + cert and preserves state/ and templates/.
+	out.Reset()
+	diag.Reset()
+	if exit := runCluster(context.Background(), []string{
+		"join", "--bundle", w1Bundle2, "--dir", nodeDir, "--update",
+	}, "table", &out, &diag); exit != 0 || !strings.Contains(out.String(), "runtime state preserved") {
+		t.Fatalf("join --update failed: exit=%d out=%s diag=%s", exit, out.String(), diag.String())
+	}
+	newCert, err := os.ReadFile(filepath.Join(nodeDir, "tls", "node.crt"))
+	if err != nil || bytes.Equal(oldCert, newCert) {
+		t.Fatalf("expected refreshed node.crt after --update: err=%v same=%v", err, bytes.Equal(oldCert, newCert))
+	}
+	cfgBytes, err := os.ReadFile(filepath.Join(nodeDir, "config", "node-agent.json"))
+	if err != nil || !strings.Contains(string(cfgBytes), `"maxInstances": 32`) {
+		t.Fatalf("expected updated maxInstances=32 in node-agent.json: err=%v", err)
+	}
+	if got, err := os.ReadFile(sentinelState); err != nil || string(got) != "keep-state" {
+		t.Fatalf("state sentinel lost during --update: err=%v got=%q", err, string(got))
+	}
+	if got, err := os.ReadFile(sentinelTpl); err != nil || string(got) != "keep-tpl" {
+		t.Fatalf("template sentinel lost during --update: err=%v got=%q", err, string(got))
+	}
+}
+
+func TestDoctorCertExpiryChecks(t *testing.T) {
+	// 1. Short-lived cert (10 days) triggers doctor warn with renewal guidance.
+	root := t.TempDir()
+	pgDir := filepath.Join(root, "pg")
+	if err := os.MkdirAll(pgDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	pgDSN := filepath.Join(pgDir, "pg.dsn")
+	if err := os.WriteFile(pgDSN, []byte("postgres://cellglen:pw@127.0.0.1:5432/cellglen?sslmode=disable\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctrlDir := filepath.Join(root, "ctrl-short")
+	var out, diag bytes.Buffer
+	if exit := runCluster(context.Background(), []string{
+		"init", "--dir", ctrlDir, "--advertise", "10.0.0.10:8443", "--postgres-dsn-file", pgDSN, "--cert-days", "10",
+	}, "json", &out, &diag); exit != 0 {
+		t.Fatalf("cluster init --cert-days 10 failed: exit=%d out=%s diag=%s", exit, out.String(), diag.String())
+	}
+	doc := executeDoctor(doctorOptions{dir: ctrlDir}, defaultDoctorEnv())
+	foundWarn := false
+	for _, c := range doc.Checks {
+		if c.Name == "tls_material" && c.Status == "warn" && strings.Contains(c.Detail, "expires in") && strings.Contains(c.Fix, "join --update") {
+			foundWarn = true
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected tls_material warn for 10-day cert, got checks=%+v", doc.Checks)
+	}
+
+	// 2. Direct expiry check: valid now, warn within 30d, fail past NotAfter.
+	certPath := filepath.Join(ctrlDir, "tls", "controller.crt")
+	caPath := filepath.Join(ctrlDir, "tls", "cluster-ca.crt")
+	env := defaultDoctorEnv()
+	st, detail := checkDoctorCertExpiry([]string{certPath, caPath}, env, time.Now())
+	if st != "warn" || !strings.Contains(detail, "expires in") {
+		t.Fatalf("expected warn for 10d cert: st=%s detail=%q", st, detail)
+	}
+	st, detail = checkDoctorCertExpiry([]string{certPath, caPath}, env, time.Now().Add(15*24*time.Hour))
+	if st != "fail" || !strings.Contains(detail, "expired at") {
+		t.Fatalf("expected fail past expiry: st=%s detail=%q", st, detail)
+	}
+	st, detail = checkDoctorCertExpiry([]string{certPath, caPath}, env, time.Now().Add(-30*24*time.Hour))
+	if st != "fail" || !strings.Contains(detail, "not valid until") {
+		t.Fatalf("expected fail before NotBefore: st=%s detail=%q", st, detail)
+	}
+}
+
+func TestDoctorIPForwardAndPortRangeOverlap(t *testing.T) {
+	fakeEnv := func(ipFwd, portRange string) doctorEnv {
+		return doctorEnv{
+			readFile: func(p string) ([]byte, error) {
+				switch p {
+				case "/proc/sys/net/ipv4/ip_forward":
+					return []byte(ipFwd), nil
+				case "/proc/sys/net/ipv4/ip_local_port_range":
+					return []byte(portRange), nil
+				default:
+					return nil, os.ErrNotExist
+				}
+			},
+		}
+	}
+
+	if c := checkDoctorIPForward(fakeEnv("1\n", "")); c.Status != "pass" {
+		t.Fatalf("expected ip_forward=1 pass, got %+v", c)
+	}
+	if c := checkDoctorIPForward(fakeEnv("0\n", "")); c.Status != "warn" || !strings.Contains(c.Fix, "ip_forward=1") {
+		t.Fatalf("expected ip_forward=0 warn, got %+v", c)
+	}
+	if c := checkDoctorPortRange(6000, 6999, fakeEnv("", "10000\t65000\n")); c.Status != "pass" {
+		t.Fatalf("expected disjoint 6000..6999 pass, got %+v", c)
+	}
+	if c := checkDoctorPortRange(40000, 40199, fakeEnv("", "32768\t60999\n")); c.Status != "warn" || !strings.Contains(c.Detail, "overlaps") {
+		t.Fatalf("expected overlapping 40000..40199 warn, got %+v", c)
+	}
+	if c := checkDoctorPortRange(24000, 24199, fakeEnv("", "10000\t65000\n")); c.Status != "warn" || !strings.Contains(c.Detail, "overlaps") {
+		t.Fatalf("expected overlapping 24000..24199 warn, got %+v", c)
+	}
+}
+
+func TestClusterCALifetimeRenewCertsRotateAPIKeyAndSystemdLimits(t *testing.T) {
+	root := t.TempDir()
+	pgDir := filepath.Join(root, "pg")
+	if err := os.MkdirAll(pgDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	pgDSN := filepath.Join(pgDir, "pg.dsn")
+	if err := os.WriteFile(pgDSN, []byte("postgres://cellglen:pw@127.0.0.1:5432/cellglen?sslmode=disable\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctrlDir := filepath.Join(root, "ctrl")
+	var out, diag bytes.Buffer
+	if exit := runCluster(context.Background(), []string{
+		"init", "--dir", ctrlDir, "--advertise", "10.0.0.10:8443", "--tls-host", "ctrl.internal", "--postgres-dsn-file", pgDSN, "--cert-days", "10",
+	}, "json", &out, &diag); exit != 0 {
+		t.Fatalf("cluster init failed: exit=%d out=%s diag=%s", exit, out.String(), diag.String())
+	}
+
+	// 1. Systemd unit has LimitNOFILE=1048576 and TasksMax=infinity.
+	unitRaw, err := os.ReadFile(filepath.Join(ctrlDir, "config", "cellglen-controller.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(unitRaw), "LimitNOFILE=1048576\n") || !strings.Contains(string(unitRaw), "TasksMax=infinity\n") {
+		t.Fatalf("controller systemd unit missing LimitNOFILE/TasksMax:\n%s", string(unitRaw))
+	}
+
+	// 2. CA lives >= 10 years while leaf lives 10 days.
+	caCert, err := readSingleLeafCert(filepath.Join(ctrlDir, "tls", "cluster-ca.crt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafBefore, err := readSingleLeafCert(filepath.Join(ctrlDir, "tls", "controller.crt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Until(caCert.NotAfter) < 3600*24*time.Hour {
+		t.Fatalf("expected >=10-year CA, got NotAfter=%s", caCert.NotAfter)
+	}
+	if time.Until(leafBefore.NotAfter) > 12*24*time.Hour {
+		t.Fatalf("expected 10-day leaf, got NotAfter=%s", leafBefore.NotAfter)
+	}
+
+	// 3. renew-certs renews leaf + operator cert for 365 days, preserves SANs, and turns doctor green!
+	out.Reset()
+	diag.Reset()
+	if exit := runCluster(context.Background(), []string{
+		"renew-certs", "--dir", ctrlDir, "--cert-days", "365",
+	}, "table", &out, &diag); exit != 0 || !strings.Contains(out.String(), "ctrl.internal") {
+		t.Fatalf("renew-certs failed: exit=%d out=%s diag=%s", exit, out.String(), diag.String())
+	}
+	leafAfter, err := readSingleLeafCert(filepath.Join(ctrlDir, "tls", "controller.crt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Until(leafAfter.NotAfter) < 360*24*time.Hour {
+		t.Fatalf("renewed leaf did not extend to ~365d: %s", leafAfter.NotAfter)
+	}
+	doc := executeDoctor(doctorOptions{dir: ctrlDir}, defaultDoctorEnv())
+	for _, c := range doc.Checks {
+		if c.Name == "tls_material" && c.Status != "pass" {
+			t.Fatalf("expected tls_material pass after renew-certs, got %+v", c)
+		}
+	}
+
+	// 4. rotate-api-key dry-run does not mutate, then live rotate shifts apiKeySha256 -> previousApiKeySha256.
+	cfgPath := filepath.Join(ctrlDir, "config", "controller.json")
+	origCfg, err := server.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	diag.Reset()
+	if exit := runCluster(context.Background(), []string{"rotate-api-key", "--dir", ctrlDir, "--dry-run"}, "table", &out, &diag); exit != 0 {
+		t.Fatalf("rotate-api-key dry-run failed: exit=%d out=%s diag=%s", exit, out.String(), diag.String())
+	}
+	if afterDry, _ := server.Load(cfgPath); afterDry.APIKeySHA256 != origCfg.APIKeySHA256 || afterDry.PreviousAPIKeySHA256 != "" {
+		t.Fatal("rotate-api-key --dry-run modified controller.json")
+	}
+
+	out.Reset()
+	diag.Reset()
+	if exit := runCluster(context.Background(), []string{"rotate-api-key", "--dir", ctrlDir}, "table", &out, &diag); exit != 0 {
+		t.Fatalf("rotate-api-key failed: exit=%d out=%s diag=%s", exit, out.String(), diag.String())
+	}
+	rotCfg, err := server.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rotCfg.PreviousAPIKeySHA256 != origCfg.APIKeySHA256 || rotCfg.APIKeySHA256 == origCfg.APIKeySHA256 {
+		t.Fatalf("unexpected rotated hashes: orig=%s new=%s prev=%s", origCfg.APIKeySHA256, rotCfg.APIKeySHA256, rotCfg.PreviousAPIKeySHA256)
+	}
+	rawKeyBytes, err := os.ReadFile(filepath.Join(ctrlDir, "client", "api-key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawKey := strings.TrimSpace(string(rawKeyBytes))
+	sum := sha256.Sum256([]byte(rawKey))
+	if hex.EncodeToString(sum[:]) != rotCfg.APIKeySHA256 {
+		t.Fatal("client/api-key does not match rotated apiKeySha256")
+	}
+	// Raw key MUST NEVER be echoed to stdout/stderr.
+	if strings.Contains(out.String(), rawKey) || strings.Contains(diag.String(), rawKey) {
+		t.Fatal("rotate-api-key printed raw API key to stdout/stderr")
+	}
+
+	// 5. Replica controller-bundle inherits BOTH apiKeySha256 and previousApiKeySha256, and replica rejects renew-certs!
+	repBundle := filepath.Join(root, "replica.tar.gz")
+	out.Reset()
+	diag.Reset()
+	if exit := runCluster(context.Background(), []string{
+		"controller-bundle", "--cluster-dir", ctrlDir, "--advertise", "10.0.0.12:8443", "--out", repBundle,
+	}, "json", &out, &diag); exit != 0 {
+		t.Fatalf("controller-bundle failed: exit=%d out=%s diag=%s", exit, out.String(), diag.String())
+	}
+	repDir := filepath.Join(root, "replica")
+	out.Reset()
+	diag.Reset()
+	if exit := runCluster(context.Background(), []string{
+		"join", "--bundle", repBundle, "--dir", repDir,
+	}, "json", &out, &diag); exit != 0 {
+		t.Fatalf("replica join failed: exit=%d out=%s diag=%s", exit, out.String(), diag.String())
+	}
+	repCfg, err := server.Load(filepath.Join(repDir, "config", "controller.json"))
+	if err != nil || repCfg.APIKeySHA256 != rotCfg.APIKeySHA256 || repCfg.PreviousAPIKeySHA256 != origCfg.APIKeySHA256 {
+		t.Fatalf("replica did not inherit dual API key hashes: err=%v rep=%+v", err, repCfg)
+	}
+	out.Reset()
+	diag.Reset()
+	if exit := runCluster(context.Background(), []string{"renew-certs", "--dir", repDir}, "json", &out, &diag); exit != 2 || !strings.Contains(out.String(), `"ca_private_key_not_present"`) {
+		t.Fatalf("expected ca_private_key_not_present on replica dir, got exit=%d out=%s", exit, out.String())
+	}
+
+	// 6. --revoke-previous clears previousApiKeySha256 cleanly.
+	out.Reset()
+	diag.Reset()
+	if exit := runCluster(context.Background(), []string{"rotate-api-key", "--dir", ctrlDir, "--revoke-previous"}, "table", &out, &diag); exit != 0 {
+		t.Fatalf("rotate-api-key --revoke-previous failed: exit=%d out=%s diag=%s", exit, out.String(), diag.String())
+	}
+	finalCfg, err := server.Load(cfgPath)
+	if err != nil || finalCfg.PreviousAPIKeySHA256 != "" || finalCfg.APIKeySHA256 != rotCfg.APIKeySHA256 {
+		t.Fatalf("revoke-previous failed: err=%v cfg=%+v", err, finalCfg)
 	}
 }

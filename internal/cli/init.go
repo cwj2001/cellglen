@@ -56,8 +56,8 @@ Options:
   --max-instances N             Max concurrent sandboxes (default: 8)
   --max-snapshots N             Max local snapshots (default: 32)
   --memory-pool-mb N            Guaranteed RAM pool MiB (default: 4096)
-  --port-min N                  Start of local forwarding port range (default: 40000)
-  --port-max N                  End of local forwarding port range (default: 40199)
+  --port-min N                  Start of local forwarding port range (default: 6000)
+  --port-max N                  End of local forwarding port range (default: 6999)
   --bin-dir ABS_PATH            Directory containing cellglen/vmm-helper (default: /usr/local/bin)
   --firecracker ABS_PATH        Pinned Firecracker binary path (default: /opt/cellglen/firecracker)
   --kernel ABS_PATH             Pinned FUSE-capable guest kernel path (default: /opt/cellglen/vmlinux)
@@ -208,8 +208,8 @@ func parseInitArgs(args []string) (initOptions, helpKind, error) {
 	maxInstances := f.Int("max-instances", 8, "")
 	maxSnapshots := f.Int("max-snapshots", 32, "")
 	memoryPoolMB := f.Int("memory-pool-mb", 4096, "")
-	portMin := f.Int("port-min", 40000, "")
-	portMax := f.Int("port-max", 40199, "")
+	portMin := f.Int("port-min", 6000, "")
+	portMax := f.Int("port-max", 6999, "")
 	binDir := f.String("bin-dir", "/usr/local/bin", "")
 	fcPath := f.String("firecracker", "/opt/cellglen/firecracker", "")
 	kernelPath := f.String("kernel", "/opt/cellglen/vmlinux", "")
@@ -1033,6 +1033,7 @@ func generateLocalPKI(opts initOptions) (localPKI, error) {
 	now := time.Now().UTC()
 	notBefore := now.Add(-5 * time.Minute)
 	notAfter := now.Add(time.Duration(opts.certDays) * 24 * time.Hour)
+	caNotAfter := now.Add(time.Duration(max(3650, opts.certDays)) * 24 * time.Hour)
 
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -1050,7 +1051,7 @@ func generateLocalPKI(opts initOptions) (localPKI, error) {
 		SerialNumber:          caSerial,
 		Subject:               pkix.Name{CommonName: "cellglen-" + opts.clusterID + "-local-ca", Organization: []string{"CellGlen Local"}},
 		NotBefore:             notBefore,
-		NotAfter:              notAfter,
+		NotAfter:              caNotAfter,
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 		BasicConstraintsValid: true,
 		IsCA:                  true,
@@ -1178,6 +1179,8 @@ func renderLocalSystemdUnit(opts initOptions, sandboxdPath string) []byte {
 		"User=" + strconv.Itoa(opts.nodeUID) + "\n" +
 		"UMask=0077\n" +
 		"LimitCORE=0\n" +
+		"LimitNOFILE=1048576\n" +
+		"TasksMax=infinity\n" +
 		"NoNewPrivileges=no\n" +
 		"CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SYS_RESOURCE CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_KILL CAP_AUDIT_WRITE\n" +
 		"AmbientCapabilities=\n" +

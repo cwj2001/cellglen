@@ -322,6 +322,43 @@ func (s *Server) adminNodes(w http.ResponseWriter, r *http.Request) {
 	s.router.mu.RUnlock()
 	writeJSON(w, 200, nodes)
 }
+func (s *Server) adminNodeSandboxes(w http.ResponseWriter, r *http.Request) {
+	if !verifiedRole(r, s.cfg.ControllerIdentity) {
+		reject(w, 403, "controller certificate required")
+		return
+	}
+	id := r.PathValue("id")
+	instances, err := s.router.nodeCatalog(r.Context(), id)
+	if errors.Is(err, nodeagent.ErrNotFound) {
+		reject(w, 404, "node not found")
+		return
+	}
+	if err != nil {
+		reject(w, 503, "node sandboxes unavailable")
+		return
+	}
+	items := make([]map[string]any, 0, len(instances))
+	for _, inst := range instances {
+		if inst.State != "running" && inst.State != "paused" && inst.State != "hibernated" && inst.State != "remote-hibernated" {
+			continue
+		}
+		row := map[string]any{
+			"sandboxID":  inst.ID,
+			"templateID": inst.TemplateID,
+			"state":      inst.State,
+			"startedAt":  inst.CreatedAt.UTC().Format(time.RFC3339Nano),
+			"endAt":      inst.ExpiresAt.UTC().Format(time.RFC3339Nano),
+			"cpuCount":   inst.CPUCount,
+			"memoryMB":   inst.MemoryMB,
+			"diskSizeMB": inst.DiskSizeMB,
+		}
+		if len(inst.Metadata) > 0 {
+			row["metadata"] = inst.Metadata
+		}
+		items = append(items, row)
+	}
+	writeJSON(w, 200, map[string]any{"nodeId": id, "items": items})
+}
 func (s *Server) adminNodePolicy(w http.ResponseWriter, r *http.Request) {
 	if !verifiedRole(r, s.cfg.ControllerIdentity) {
 		reject(w, 403, "controller certificate required")

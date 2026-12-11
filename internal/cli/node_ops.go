@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/cwj2001/cellglen/internal/store"
@@ -26,8 +27,9 @@ maintenance actions using controller-role mTLS credentials.
 
 Subcommands:
   node list
+  node sandboxes ID
   node policy get ID
-  node drain ID [--reason TEXT] [--action-id ID] [--incarnation STR --expected-revision N --max-instances N --max-snapshots N] [--receipt NEW_FILE]
+  node drain ID [--reason TEXT] [--wait] [--wait-timeout DURATION] [--action-id ID] [--incarnation STR --expected-revision N --max-instances N --max-snapshots N] [--receipt NEW_FILE]
   node ready ID [--reason TEXT] [--action-id ID] [--incarnation STR --expected-revision N --max-instances N --max-snapshots N] [--receipt NEW_FILE]
   node action ACTION_ID
 
@@ -51,6 +53,8 @@ Subcommands:
   checkpoint restore CHECKPOINT_ID [--manifest-sha256 HEX] [--template ID] [--node ID] [--timeout N] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME] [--operation-id ID] [--request-file FILE] [--receipt NEW_FILE]
 `
 
+var drainWaitPollInterval = time.Second
+
 type nodeStateOptions struct {
 	command          string
 	nodeID           string
@@ -64,6 +68,8 @@ type nodeStateOptions struct {
 	explicitCAS      bool
 	reason           string
 	receipt          string
+	wait             bool
+	waitTimeout      time.Duration
 }
 
 type nodePolicySnapshot struct {
@@ -115,6 +121,8 @@ func parseNodeStateArgs(verb string, args []string) (nodeStateOptions, helpKind,
 	maxSnapshots := f.Int("max-snapshots", 0, "")
 	reason := f.String("reason", "", "")
 	receipt := f.String("receipt", "", "")
+	wait := f.Bool("wait", false, "")
+	waitTimeout := f.Duration("wait-timeout", 5*time.Minute, "")
 
 	if err := f.Parse(args[1:]); err != nil {
 		return o, helpNone, flagParseHint(err)
@@ -124,6 +132,16 @@ func parseNodeStateArgs(verb string, args []string) (nodeStateOptions, helpKind,
 	}
 	supplied := map[string]bool{}
 	f.Visit(func(v *flag.Flag) { supplied[v.Name] = true })
+
+	if (supplied["wait"] || supplied["wait-timeout"]) && verb != "drain" {
+		return o, helpNone, hintErr("--wait and --wait-timeout are only supported for 'node drain'")
+	}
+	if supplied["wait-timeout"] && !*wait {
+		return o, helpNone, hintErr("--wait-timeout requires --wait")
+	}
+	if *wait && (*waitTimeout < 50*time.Millisecond || *waitTimeout > 24*time.Hour) {
+		return o, helpNone, hintErr("--wait-timeout must be between 50ms and 24h")
+	}
 
 	if supplied["action-id"] && !store.ValidNodePolicyActionID(*actionID) {
 		return o, helpNone, hintErr("invalid --action-id value")
@@ -157,6 +175,8 @@ func parseNodeStateArgs(verb string, args []string) (nodeStateOptions, helpKind,
 	o.actionID = *actionID
 	o.reason = *reason
 	o.receipt = *receipt
+	o.wait = *wait
+	o.waitTimeout = *waitTimeout
 	return o, helpNone, nil
 }
 
@@ -366,5 +386,89 @@ func runNodeStateAction(ctx context.Context, opts nodeStateOptions, p profile, d
 		result.Error = &safeError{"local_evidence_failed"}
 		return result, "", 1
 	}
+	if opts.wait {
+		return waitNodeDrained(ctx, client, p.ManagementOrigin, opts, result, outData)
+	}
 	return result, "", 0
+}
+
+type nodeWaitView struct {
+	ID              string `json:"id"`
+	LeaseFresh      bool   `json:"leaseFresh"`
+	ActiveInstances int    `json:"activeInstances"`
+}
+
+func waitNodeDrained(ctx context.Context, client *http.Client, origin string, opts nodeStateOptions, result envelope, outData map[string]any) (envelope, string, int) {
+	deadline := time.Now().Add(opts.waitTimeout)
+	nodesURL := strings.TrimRight(origin, "/") + "/internal/nodes"
+	lastActive := -1
+	for {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, nodesURL, nil)
+		if err != nil {
+			result.Status = "failed"
+			result.Error = &safeError{"invalid_request"}
+			return result, "", 2
+		}
+		resp, err := client.Do(req)
+		if err == nil {
+			b, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+			resp.Body.Close()
+			if readErr == nil && resp.StatusCode == http.StatusOK && len(b) <= maxResponse {
+				var nodes []nodeWaitView
+				if json.Unmarshal(b, &nodes) == nil {
+					for _, n := range nodes {
+						if n.ID != opts.nodeID {
+							continue
+						}
+						lastActive = n.ActiveInstances
+						outData["activeInstances"] = n.ActiveInstances
+						outData["leaseFresh"] = n.LeaseFresh
+						if !n.LeaseFresh {
+							outData["drained"] = false
+							result.Status = "failed"
+							result.Error = &safeError{"node_offline_while_draining"}
+							return result, fmt.Sprintf("node %s is offline (lease expired); if permanently down, evict with 'cellglen cluster node-remove --cluster-dir <dir> --node-id %s --publish --force-offline'", opts.nodeID, opts.nodeID), 8
+						}
+						if n.ActiveInstances == 0 {
+							outData["drained"] = true
+							result.Data = outData
+							return result, "", 0
+						}
+						break
+					}
+				}
+			}
+		}
+		if ctx.Err() != nil {
+			outData["drained"] = false
+			result.Status = "failed"
+			result.Error = &safeError{"interrupted"}
+			return result, "", 130
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			outData["drained"] = false
+			result.Status = "failed"
+			result.Error = &safeError{"drain_wait_timeout"}
+			hint := fmt.Sprintf("node %s is draining but did not reach 0 active sandboxes within %s; inspect with 'cellglen node sandboxes %s'", opts.nodeID, opts.waitTimeout, opts.nodeID)
+			if lastActive >= 0 {
+				hint = fmt.Sprintf("node %s is draining with %d active sandboxes remaining after %s; inspect with 'cellglen node sandboxes %s'", opts.nodeID, lastActive, opts.waitTimeout, opts.nodeID)
+			}
+			return result, hint, 8
+		}
+		sleep := drainWaitPollInterval
+		if remaining < sleep {
+			sleep = remaining
+		}
+		timer := time.NewTimer(sleep)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			outData["drained"] = false
+			result.Status = "failed"
+			result.Error = &safeError{"interrupted"}
+			return result, "", 130
+		case <-timer.C:
+		}
+	}
 }

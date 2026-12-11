@@ -365,6 +365,10 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 		command = "node list"
 		path = "/internal/nodes"
 		role = true
+	case len(a) == 3 && a[0] == "node" && a[1] == "sandboxes" && identifier(a[2]):
+		command = "node sandboxes"
+		path = "/internal/nodes/" + url.PathEscape(a[2]) + "/sandboxes"
+		role = true
 	case len(a) == 4 && a[0] == "node" && a[1] == "policy" && a[2] == "get" && identifier(a[3]):
 		command = "node policy get"
 		path = "/internal/nodes/" + url.PathEscape(a[3]) + "/policy"

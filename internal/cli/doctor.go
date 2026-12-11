@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -491,6 +493,82 @@ func checkDoctorForwardPolicy(env doctorEnv) doctorCheck {
 	}
 }
 
+func checkDoctorIPForward(env doctorEnv) doctorCheck {
+	raw, err := env.readFile("/proc/sys/net/ipv4/ip_forward")
+	if err != nil {
+		return doctorCheck{
+			Name:     "host_ip_forward",
+			Status:   "warn",
+			Required: false,
+			Detail:   "unable to read /proc/sys/net/ipv4/ip_forward",
+			Fix:      "Verify net.ipv4.ip_forward = 1 (sudo sysctl -w net.ipv4.ip_forward=1)",
+		}
+	}
+	val := strings.TrimSpace(string(raw))
+	if val != "1" {
+		return doctorCheck{
+			Name:     "host_ip_forward",
+			Status:   "warn",
+			Required: false,
+			Detail:   fmt.Sprintf("net.ipv4.ip_forward=%s — guest outbound routing requires IPv4 forwarding", val),
+			Fix:      "sudo sysctl -w net.ipv4.ip_forward=1",
+		}
+	}
+	return doctorCheck{
+		Name:     "host_ip_forward",
+		Status:   "pass",
+		Required: false,
+		Detail:   "net.ipv4.ip_forward = 1",
+	}
+}
+
+func checkDoctorPortRange(portMin, portMax int, env doctorEnv) doctorCheck {
+	raw, err := env.readFile("/proc/sys/net/ipv4/ip_local_port_range")
+	if err != nil {
+		return doctorCheck{
+			Name:     "port_range_overlap",
+			Status:   "warn",
+			Required: false,
+			Detail:   "unable to read /proc/sys/net/ipv4/ip_local_port_range",
+			Fix:      fmt.Sprintf("Verify forwarding port range %d..%d does not overlap net.ipv4.ip_local_port_range", portMin, portMax),
+		}
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) != 2 {
+		return doctorCheck{
+			Name:     "port_range_overlap",
+			Status:   "warn",
+			Required: false,
+			Detail:   fmt.Sprintf("unexpected ip_local_port_range value %q", strings.TrimSpace(string(raw))),
+		}
+	}
+	low, err1 := strconv.Atoi(fields[0])
+	high, err2 := strconv.Atoi(fields[1])
+	if err1 != nil || err2 != nil || low <= 0 || high < low {
+		return doctorCheck{
+			Name:     "port_range_overlap",
+			Status:   "warn",
+			Required: false,
+			Detail:   fmt.Sprintf("unparseable ip_local_port_range value %q", strings.TrimSpace(string(raw))),
+		}
+	}
+	if portMin <= high && portMax >= low {
+		return doctorCheck{
+			Name:     "port_range_overlap",
+			Status:   "warn",
+			Required: false,
+			Detail:   fmt.Sprintf("forwarding port range %d..%d overlaps host ephemeral ports %d..%d (may cause EADDRINUSE under load)", portMin, portMax, low, high),
+			Fix:      fmt.Sprintf("Configure portMin/portMax outside %d..%d (e.g. 6000..6999) or adjust net.ipv4.ip_local_port_range", low, high),
+		}
+	}
+	return doctorCheck{
+		Name:     "port_range_overlap",
+		Status:   "pass",
+		Required: false,
+		Detail:   fmt.Sprintf("forwarding port range %d..%d is disjoint from host ephemeral ports %d..%d", portMin, portMax, low, high),
+	}
+}
+
 func checkDoctorRoleBinary(name, binName, defaultPath string, env doctorEnv) doctorCheck {
 	binPath := defaultPath
 	m, err := env.lstat(binPath)
@@ -524,6 +602,59 @@ func checkDoctorRoleBinary(name, binName, defaultPath string, env doctorEnv) doc
 		Required: true,
 		Detail:   binPath + " available",
 	}
+}
+
+const doctorCertWarnWindow = 30 * 24 * time.Hour
+
+func checkDoctorCertExpiry(paths []string, env doctorEnv, now time.Time) (status, detail string) {
+	var earliest time.Time
+	var warnDetail string
+	for _, p := range paths {
+		raw, err := env.readFile(p)
+		if err != nil {
+			return "fail", p + " unreadable"
+		}
+		found := false
+		rest := raw
+		for {
+			var block *pem.Block
+			block, rest = pem.Decode(rest)
+			if block == nil {
+				break
+			}
+			if block.Type != "CERTIFICATE" {
+				continue
+			}
+			cert, err := x509.ParseCertificate(block.Bytes)
+			if err != nil {
+				return "fail", filepath.Base(p) + " contains invalid X.509 certificate"
+			}
+			found = true
+			if now.After(cert.NotAfter) {
+				return "fail", fmt.Sprintf("%s expired at %s", filepath.Base(p), cert.NotAfter.UTC().Format(time.RFC3339))
+			}
+			if now.Before(cert.NotBefore) {
+				return "fail", fmt.Sprintf("%s is not valid until %s", filepath.Base(p), cert.NotBefore.UTC().Format(time.RFC3339))
+			}
+			if earliest.IsZero() || cert.NotAfter.Before(earliest) {
+				earliest = cert.NotAfter
+			}
+			if rem := cert.NotAfter.Sub(now); rem < doctorCertWarnWindow {
+				days := int(rem / (24 * time.Hour))
+				msg := fmt.Sprintf("%s expires in %d day(s) (%s)", filepath.Base(p), days, cert.NotAfter.UTC().Format("2006-01-02"))
+				if warnDetail == "" {
+					warnDetail = msg
+				}
+			}
+		}
+		if !found {
+			return "fail", filepath.Base(p) + " contains no X.509 certificate"
+		}
+	}
+	if warnDetail != "" {
+		return "warn", warnDetail
+	}
+	return "pass", fmt.Sprintf("valid until %s", earliest.UTC().Format("2006-01-02"))
 }
 
 func checkDoctorTLSFiles(name string, files nodeagent.TLSFiles, expectedCN string, env doctorEnv) doctorCheck {
@@ -560,11 +691,31 @@ func checkDoctorTLSFiles(name string, files nodeagent.TLSFiles, expectedCN strin
 			}
 		}
 	}
-	return doctorCheck{
-		Name:     name,
-		Status:   "pass",
-		Required: true,
-		Detail:   "TLS cert, 0600 key, and CA valid",
+	status, detail := checkDoctorCertExpiry([]string{files.CertFile, files.CAFile}, env, time.Now())
+	switch status {
+	case "fail":
+		return doctorCheck{
+			Name:     name,
+			Status:   "fail",
+			Required: true,
+			Detail:   "TLS certificate invalid/expired: " + detail,
+			Fix:      "Renew via 'cellglen cluster renew-certs --dir <dir>' (primary/local) or 'cellglen cluster *-bundle' + 'cluster join --update' (workers/replicas/gateways)",
+		}
+	case "warn":
+		return doctorCheck{
+			Name:     name,
+			Status:   "warn",
+			Required: false,
+			Detail:   "TLS certificate expiring soon: " + detail,
+			Fix:      "Renew via 'cellglen cluster renew-certs --dir <dir>' (primary/local) or 'cellglen cluster *-bundle' + 'cluster join --update' (workers/replicas/gateways)",
+		}
+	default:
+		return doctorCheck{
+			Name:     name,
+			Status:   "pass",
+			Required: true,
+			Detail:   "TLS cert, 0600 key, and CA valid (" + detail + ")",
+		}
 	}
 }
 
@@ -723,7 +874,7 @@ func executeGatewayDoctor(dir, cfgPath, unitName string, env doctorEnv) doctorRe
 
 	// Verify both internal mTLS and public TLS material.
 	tlsChk := checkDoctorTLSFiles("tls_material", cfg.TLS, cfg.GatewayIdentity, env)
-	if tlsChk.Status == "pass" {
+	if tlsChk.Status != "fail" {
 		for _, p := range []string{cfg.PublicTLS.CertFile, cfg.PublicTLS.KeyFile} {
 			m, err := env.lstat(p)
 			if err != nil || !m.Exists || !m.IsReg || m.IsLink {
@@ -731,11 +882,15 @@ func executeGatewayDoctor(dir, cfgPath, unitName string, env doctorEnv) doctorRe
 				break
 			}
 		}
-		if tlsChk.Status == "pass" {
+		if tlsChk.Status != "fail" {
 			if km, _ := env.lstat(cfg.PublicTLS.KeyFile); km.Mode&0077 != 0 {
 				tlsChk = doctorCheck{Name: "tls_material", Status: "fail", Required: true, Detail: fmt.Sprintf("%s must be mode 0600 (got %04o)", cfg.PublicTLS.KeyFile, km.Mode), Fix: "chmod 0600 " + cfg.PublicTLS.KeyFile}
 			} else if _, err := tls.LoadX509KeyPair(cfg.PublicTLS.CertFile, cfg.PublicTLS.KeyFile); err != nil {
 				tlsChk = doctorCheck{Name: "tls_material", Status: "fail", Required: true, Detail: "gateway publicTls cert/key pair invalid", Fix: "Regenerate gateway bundle"}
+			} else if pubSt, pubDetail := checkDoctorCertExpiry([]string{cfg.PublicTLS.CertFile}, env, time.Now()); pubSt == "fail" {
+				tlsChk = doctorCheck{Name: "tls_material", Status: "fail", Required: true, Detail: "gateway publicTls expired/invalid: " + pubDetail, Fix: "Renew via 'cellglen cluster gateway-bundle' and apply with 'cellglen cluster join --update'"}
+			} else if pubSt == "warn" && tlsChk.Status == "pass" {
+				tlsChk = doctorCheck{Name: "tls_material", Status: "warn", Required: false, Detail: "gateway publicTls expiring soon: " + pubDetail, Fix: "Renew via 'cellglen cluster gateway-bundle' and apply with 'cellglen cluster join --update'"}
 			}
 		}
 	}
@@ -1092,8 +1247,9 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 	// 11. Native envd binary
 	add(checkDoctorEnvd(opts.envd, env))
 
-	// 12. Host FORWARD policy warning (Issue #158: Docker sets FORWARD DROP)
+	// 12. Host FORWARD policy warning (Issue #158: Docker sets FORWARD DROP) and IPv4 forwarding check
 	add(checkDoctorForwardPolicy(env))
+	add(checkDoctorIPForward(env))
 
 	// 13. Optional --dir offline deployment / role config check
 	if opts.dir != "" {
@@ -1119,6 +1275,10 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 						detail += " (node=" + initNode.ID + ", template=" + initNode.TemplateID + ")"
 					}
 					add(doctorCheck{Name: "deployment_config", Status: "pass", Required: true, Detail: detail})
+					add(checkDoctorTLSFiles("tls_material", cfg.TLS, cfg.ID, env))
+					if cfg.PortMin > 0 && cfg.PortMax >= cfg.PortMin {
+						add(checkDoctorPortRange(cfg.PortMin, cfg.PortMax, env))
+					}
 					if cfg.EgressBroker != nil {
 						add(checkDoctorEgressBroker(*cfg.EgressBroker, expectedNodeUID, hasJail, jailCredentialRoutes, helperCfgPath, env))
 					}
@@ -1133,6 +1293,9 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 					detail += " (template=" + initSandboxd.TemplateID + ")"
 				}
 				add(doctorCheck{Name: "deployment_config", Status: "pass", Required: true, Detail: detail})
+				if hasInitSandboxd && initSandboxd.PortMin > 0 && initSandboxd.PortMax >= initSandboxd.PortMin {
+					add(checkDoctorPortRange(initSandboxd.PortMin, initSandboxd.PortMax, env))
+				}
 				if hasInitSandboxd && initSandboxd.EgressBroker != nil {
 					add(checkDoctorEgressBroker(*initSandboxd.EgressBroker, expectedNodeUID, hasJail, jailCredentialRoutes, helperCfgPath, env))
 				}

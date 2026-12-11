@@ -15,11 +15,14 @@ import (
 // NodeProof is a fresh, authenticated node authority observation. Quiescent
 // means native resources and artifacts were positively checked, not an empty
 // metadata table. Only the controller's configured Service supplies this proof.
+// ForceOffline is an explicit administrative eviction override valid ONLY when
+// removing a registered node that is already in draining state in PostgreSQL.
 type NodeProof struct {
 	Owner              core.ExecutionOwner
 	PoolIdentity       string
 	NativeHomeIdentity string
 	Quiescent          bool
+	ForceOffline       bool
 	Heartbeat          core.NodeHeartbeat
 }
 
@@ -161,7 +164,11 @@ func (s *Store) configureNodesTx(ctx context.Context, tx *sql.Tx, configs []core
 			if err = tx.QueryRowContext(ctx, "SELECT pool_identity,native_home_identity FROM node_policy WHERE node_id=$1", n.ID).Scan(&pool, &home); err != nil {
 				return databaseError(err)
 			}
-			if !ok || !p.Quiescent || p.Owner.NodeID != n.ID || p.Owner.Incarnation != n.Incarnation || p.Owner.Generation != 1 || pool == "" || p.PoolIdentity != pool || home == "" || p.NativeHomeIdentity != home {
+			if !exists && ok && p.ForceOffline {
+				if n.State != core.NodeDraining || p.Owner.NodeID != n.ID || p.Owner.Incarnation != n.Incarnation || p.Owner.Generation != 1 || pool == "" || home == "" {
+					return ErrOwnerMismatch
+				}
+			} else if !ok || !p.Quiescent || p.Owner.NodeID != n.ID || p.Owner.Incarnation != n.Incarnation || p.Owner.Generation != 1 || pool == "" || p.PoolIdentity != pool || home == "" || p.NativeHomeIdentity != home {
 				return ErrOwnerMismatch
 			}
 		}

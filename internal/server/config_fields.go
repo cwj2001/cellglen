@@ -149,6 +149,14 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	if _, err := hex.Decode(digest[:], []byte(cfg.APIKeySHA256)); err != nil {
 		return cfg, errors.New("management service API key must be a SHA256 hex digest")
 	}
+	if cfg.PreviousAPIKeySHA256 != "" {
+		if len(cfg.PreviousAPIKeySHA256) != hex.EncodedLen(len(digest)) {
+			return cfg, errors.New("previous management service API key must be a SHA256 hex digest")
+		}
+		if _, err := hex.Decode(digest[:], []byte(cfg.PreviousAPIKeySHA256)); err != nil {
+			return cfg, errors.New("previous management service API key must be a SHA256 hex digest")
+		}
+	}
 	bindings := make(map[string]bool, len(cfg.StorageBindings))
 	for _, binding := range cfg.StorageBindings {
 		if !identifier.MatchString(binding.ID) {

@@ -152,6 +152,8 @@ Subcommands:
   cluster status             Inspect published PG revision, cluster nodes, and config drift
   cluster publish            Publish controller.json topology to PostgreSQL
   cluster node-remove        Safely remove a worker node from controller.json (and publish)
+  cluster renew-certs        Renew primary controller or local leaf TLS certs from existing CA
+  cluster rotate-api-key     Zero-downtime API key rotation (previousApiKeySha256 + revoke)
 
 Examples:
   cellglen cluster init --dir /srv/cellglen-controller --advertise 10.0.0.10:8443 --postgres-dsn-file /srv/secrets/pg.dsn --set-default-profile
@@ -279,12 +281,14 @@ Publish <dir>/config/controller.json to the cluster's PostgreSQL policy store.
 Automatically reads the current published revision unless --expected-revision is set.
 
 Options:
-  --dir ABS_DIR    Controller deployment directory containing config/controller.json (required)
-  --dry-run        Show current PG revision and node diff without mutating PostgreSQL
+  --dir ABS_DIR               Controller deployment directory containing config/controller.json (required)
+  --force-offline-node ID     Allow removing an unreachable drained node without live quiescence proof (repeatable)
+  --dry-run                   Show current PG revision and node diff without mutating PostgreSQL
 
 Examples:
   cellglen cluster publish --dir /srv/cellglen-controller --dry-run
   cellglen cluster publish --dir /srv/cellglen-controller
+  cellglen cluster publish --dir /srv/cellglen-controller --force-offline-node worker-2
 
 Run 'cellglen cluster publish --help-advanced' for --expected-revision CAS override.
 `
@@ -304,11 +308,13 @@ Options:
   --cluster-dir ABS_DIR   Controller deployment directory (required)
   --node-id ID            Worker node ID to remove (required)
   --publish               Publish removal to PostgreSQL before updating controller.json
+  --force-offline         Allow evicting a permanently unreachable node that is already drained (requires --publish)
   --dry-run               Validate removal and show planned changes without mutating files or PG
 
 Examples:
   cellglen cluster node-remove --cluster-dir /srv/cellglen-controller --node-id worker-2 --dry-run
   cellglen cluster node-remove --cluster-dir /srv/cellglen-controller --node-id worker-2 --publish
+  cellglen cluster node-remove --cluster-dir /srv/cellglen-controller --node-id worker-2 --publish --force-offline
 
 Run 'cellglen cluster node-remove --help-advanced' for --expected-revision CAS override.
 `
@@ -316,6 +322,48 @@ Run 'cellglen cluster node-remove --help-advanced' for --expected-revision CAS o
 const clusterNodeRemoveAdvancedHelp = clusterNodeRemoveHelp + `
 Advanced options:
   --expected-revision N   Explicit CAS expected revision (valid only with --publish)
+`
+
+const clusterRenewCertsHelp = `Usage: cellglen cluster renew-certs --dir ABS_DIR [OPTIONS]
+
+Renew leaf TLS certificates (controller.crt + client/operator.crt on a primary
+controller host, or server.crt + client/operator.crt on a local host) using the
+existing local CA private key while preserving exact CN and SAN entries.
+
+For replica controllers, worker nodes, or data-gateways (which hold no CA private
+key), regenerate their bundle on the primary controller and apply with:
+  cellglen cluster join --bundle <bundle.tar.gz> --dir <dir> --update
+
+Options:
+  --dir ABS_DIR      Primary controller or local deployment directory (required)
+  --cert-days N      New leaf certificate validity in days 1..3650 (default: 365)
+  --dry-run          Inspect existing SANs and CA validity without writing files
+
+Examples:
+  cellglen cluster renew-certs --dir /srv/cellglen-controller --dry-run
+  cellglen cluster renew-certs --dir /srv/cellglen-controller
+  cellglen cluster renew-certs --dir ~/cellglen-local --cert-days 365
+`
+
+const clusterRotateAPIKeyHelp = `Usage: cellglen cluster rotate-api-key --dir ABS_DIR [OPTIONS]
+
+Perform zero-downtime management API key rotation on a controller (controller.json)
+or local deployment (sandboxd.json):
+  1. Default mode generates a fresh API key, shifts the current apiKeySha256 into
+     previousApiKeySha256 so existing clients keep working during rollout, and
+     writes the new raw key atomically to <dir>/client/api-key (mode 0600).
+  2. Once clients have migrated, re-run with --revoke-previous to remove
+     previousApiKeySha256 and invalidate the old key.
+
+Options:
+  --dir ABS_DIR       Primary controller or local deployment directory (required)
+  --revoke-previous   Remove previousApiKeySha256 after client migration completes
+  --dry-run           Validate config and print planned rotation without writing
+
+Examples:
+  cellglen cluster rotate-api-key --dir /srv/cellglen-controller --dry-run
+  cellglen cluster rotate-api-key --dir /srv/cellglen-controller
+  cellglen cluster rotate-api-key --dir /srv/cellglen-controller --revoke-previous
 `
 
 const hostPrimaryHelp = `Usage: cellglen host SUBCOMMAND [OPTIONS]
@@ -541,12 +589,14 @@ const snapshotPrimaryHelp = `Usage: cellglen snapshot SUBCOMMAND [OPTIONS]
 Capture, inspect, restore, and delete local sandbox snapshots.
 
 Subcommands:
+  snapshot list    [--sandbox ID] [--limit N] [--next-token TOKEN]
   snapshot create  SID
   snapshot get     SNAPSHOT_ID
   snapshot restore SNAPSHOT_ID [--credential NAME]
   snapshot delete  SNAPSHOT_ID
 
 Examples:
+  cellglen snapshot list
   cellglen snapshot create sbx_01j...
   cellglen snapshot restore snap_01j...
   cellglen snapshot delete snap_01j...
@@ -557,6 +607,7 @@ Run 'cellglen snapshot --help-advanced' for --request-file and --receipt options
 const snapshotAdvancedHelp = `Usage: cellglen snapshot SUBCOMMAND [OPTIONS]
 
 Subcommands (including request file and receipt options):
+  snapshot list    [--sandbox ID] [--limit N] [--next-token TOKEN]
   snapshot create  SID [--receipt NEW_FILE]
   snapshot get     SNAPSHOT_ID
   snapshot restore SNAPSHOT_ID [--credential NAME] [--request-file FILE] [--receipt NEW_FILE]
@@ -588,14 +639,17 @@ drain/ready maintenance actions using controller-role mTLS credentials.
 
 Subcommands:
   node list
+  node sandboxes ID
   node policy get ID
-  node drain ID [--reason TEXT]
+  node drain ID [--reason TEXT] [--wait] [--wait-timeout DURATION]
   node ready ID [--reason TEXT]
   node action ACTION_ID
 
 Examples:
   cellglen node list
+  cellglen node sandboxes worker-1
   cellglen node drain worker-1 --reason "kernel upgrade"
+  cellglen node drain worker-1 --wait --wait-timeout 5m
   cellglen node ready worker-1 --reason "maintenance complete"
 
 Run 'cellglen node --help-advanced' for --action-id, --incarnation, --expected-revision, --max-instances, --max-snapshots, and --receipt.
@@ -763,6 +817,10 @@ func helpTextForCommand(cmd []string, advanced bool) string {
 				return clusterNodeRemoveAdvancedHelp
 			}
 			return clusterNodeRemoveHelp
+		case "renew-certs":
+			return clusterRenewCertsHelp
+		case "rotate-api-key":
+			return clusterRotateAPIKeyHelp
 		default:
 			if advanced {
 				return clusterHelp

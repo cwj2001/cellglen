@@ -243,6 +243,56 @@ func TestConfigurationPublicationPreservesCustodyDrainAndActionHistory(t *testin
 	}
 }
 
+func TestPublishConfigurationForceOfflineGuard(t *testing.T) {
+	s, _, n, request := policyActionFixture(t)
+	ctx := context.Background()
+	cfg := publicationConfig(n, nodeConfig("b", 4))
+	cfg.ClusterID = request.ClusterID
+	if _, err := s.PublishConfiguration(ctx, 0, cfg); err != nil {
+		t.Fatal(err)
+	}
+	forceProof := NodeProof{
+		Owner:        core.ExecutionOwner{NodeID: n.ID, Incarnation: request.Incarnation, Generation: 1},
+		ForceOffline: true,
+	}
+	remove := cfg
+	remove.Nodes = []core.NodeConfig{nodeConfig("b", 4)}
+
+	// 1. ForceOffline on a non-draining node MUST be rejected.
+	if _, err := s.PublishConfiguration(ctx, 1, remove, forceProof); !errors.Is(err, ErrOwnerMismatch) {
+		t.Fatalf("force-offline accepted on ready node: %v", err)
+	}
+
+	// 2. Drain the node in PG.
+	if action, err := s.DecideNodePolicyAction(ctx, request, ""); err != nil || action.Decision != "committed" {
+		t.Fatalf("drain action: %+v, %v", action, err)
+	}
+
+	// 3. ForceOffline MUST still be rejected for geometry changes (node kept in cluster).
+	changed := n
+	changed.Address = "https://127.0.0.1:9999"
+	geom := cfg
+	geom.Nodes = []core.NodeConfig{changed, nodeConfig("b", 4)}
+	if _, err := s.PublishConfiguration(ctx, 1, geom, forceProof); !errors.Is(err, ErrOwnerMismatch) {
+		t.Fatalf("force-offline accepted for geometry change: %v", err)
+	}
+
+	// 4. ForceOffline with wrong incarnation MUST be rejected.
+	wrongInc := forceProof
+	wrongInc.Owner.Incarnation = "foreign-incarnation"
+	if _, err := s.PublishConfiguration(ctx, 1, remove, wrongInc); !errors.Is(err, ErrOwnerMismatch) {
+		t.Fatalf("force-offline accepted with wrong incarnation: %v", err)
+	}
+
+	// 5. ForceOffline on a drained removed node with matching incarnation succeeds.
+	if _, err := s.PublishConfiguration(ctx, 1, remove, forceProof); err != nil {
+		t.Fatalf("force-offline removal of drained node failed: %v", err)
+	}
+	if _, err := s.Node(ctx, n.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("force-evicted node still present: %v", err)
+	}
+}
+
 func TestJoinConfigurationReadOnlyAfterRuntimePolicyChanges(t *testing.T) {
 	s, _, n, request := policyActionFixture(t)
 	ctx := context.Background()

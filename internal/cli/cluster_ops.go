@@ -2,13 +2,19 @@ package cli
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -19,6 +25,7 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/server"
 	"github.com/cwj2001/cellglen/internal/store"
 )
@@ -75,14 +82,26 @@ type clusterPGDSNError struct {
 func (e *clusterPGDSNError) Error() string { return e.msg }
 
 type clusterOpsEnv struct {
-	readPGStatus  func(ctx context.Context, cfg server.Config) (clusterPGSnapshot, error)
-	publishConfig func(ctx context.Context, cfg server.Config, expectedRevision uint64) (store.ConfigurationPublication, error)
+	readPGStatus             func(ctx context.Context, cfg server.Config) (clusterPGSnapshot, error)
+	publishConfig            func(ctx context.Context, cfg server.Config, expectedRevision uint64) (store.ConfigurationPublication, error)
+	publishConfigWithOptions func(ctx context.Context, cfg server.Config, expectedRevision uint64, opts server.PublishOptions) (store.ConfigurationPublication, error)
+}
+
+func (e clusterOpsEnv) publish(ctx context.Context, cfg server.Config, expectedRevision uint64, opts server.PublishOptions) (store.ConfigurationPublication, error) {
+	if e.publishConfigWithOptions != nil {
+		return e.publishConfigWithOptions(ctx, cfg, expectedRevision, opts)
+	}
+	if len(opts.ForceOfflineNodes) == 0 && e.publishConfig != nil {
+		return e.publishConfig(ctx, cfg, expectedRevision)
+	}
+	return server.PublishConfigurationWithOptions(ctx, cfg, expectedRevision, opts)
 }
 
 func defaultClusterOpsEnv() clusterOpsEnv {
 	return clusterOpsEnv{
-		readPGStatus:  readClusterPGStatus,
-		publishConfig: server.PublishConfiguration,
+		readPGStatus:             readClusterPGStatus,
+		publishConfig:            server.PublishConfiguration,
+		publishConfigWithOptions: server.PublishConfigurationWithOptions,
 	}
 }
 
@@ -261,14 +280,34 @@ func classifyPublishError(err error, dir, removedNodeID string) (string, string,
 			fmt.Sprintf("published configuration revision conflicts with expected revision; inspect with 'cellglen cluster status --dir %s' and retry", dir),
 			5
 	}
+	if errors.Is(err, server.ErrForceOfflineNotDraining) {
+		if removedNodeID != "" {
+			return "node_not_draining",
+				fmt.Sprintf("node %s must be drained first ('cellglen node drain %s') before --force-offline removal (controller.json left untouched)", removedNodeID, removedNodeID),
+				5
+		}
+		return "node_not_draining",
+			"offline node must be drained first ('cellglen node drain <id>') before --force-offline-node removal",
+			5
+	}
+	if errors.Is(err, server.ErrForceOfflineNodeReachable) {
+		if removedNodeID != "" {
+			return "node_reachable_not_quiescent",
+				fmt.Sprintf("node %s is still reachable with active sandboxes (controller.json left untouched); drain it and wait for sandboxes to stop instead of using --force-offline", removedNodeID),
+				5
+		}
+		return "node_reachable_not_quiescent",
+			"target node is still reachable with active sandboxes; drain it and wait for sandboxes to stop instead of using --force-offline-node",
+			5
+	}
 	if isQuiescenceError(err) {
 		if removedNodeID != "" {
 			return "node_not_quiescent",
-				fmt.Sprintf("node %s still has active sandboxes or could not be proven quiescent (controller.json left untouched); drain it with 'cellglen node drain %s' and wait for active sandboxes to finish before retrying", removedNodeID, removedNodeID),
+				fmt.Sprintf("node %s still has active sandboxes or could not be proven quiescent (controller.json left untouched); drain it with 'cellglen node drain %s' and wait for active sandboxes to finish, or pass --force-offline if the drained node is permanently unreachable", removedNodeID, removedNodeID),
 				5
 		}
 		return "node_not_quiescent",
-			"a node still has active sandboxes or failed quiescence proof; drain it with 'cellglen node drain <id>' and wait for active sandboxes to finish before retrying",
+			"a node still has active sandboxes or failed quiescence proof; drain it with 'cellglen node drain <id>' and wait for active sandboxes to finish, or pass --force-offline-node <id> if the drained node is permanently unreachable",
 			5
 	}
 	var pgErr *pgconn.PgError
@@ -484,6 +523,7 @@ type clusterPublishOptions struct {
 	expectedRevision    uint64
 	expectedRevisionSet bool
 	dryRun              bool
+	forceOfflineNodes   []string
 }
 
 type clusterPublishResult struct {
@@ -498,6 +538,7 @@ type clusterPublishResult struct {
 	AddedNodes        []string `json:"addedNodes,omitempty"`
 	RemovedNodes      []string `json:"removedNodes,omitempty"`
 	UpdatedNodes      []string `json:"updatedNodes,omitempty"`
+	ForceOfflineNodes []string `json:"forceOfflineNodes,omitempty"`
 	NextSteps         []string `json:"nextSteps,omitempty"`
 }
 
@@ -510,6 +551,19 @@ func parseClusterPublishArgs(args []string) (clusterPublishOptions, helpKind, er
 	f.StringVar(&o.dir, "dir", "", "")
 	f.Uint64Var(&o.expectedRevision, "expected-revision", 0, "")
 	f.BoolVar(&o.dryRun, "dry-run", false, "")
+	var forceOfflineRaw []string
+	f.Func("force-offline-node", "", func(v string) error {
+		for _, part := range strings.Split(v, ",") {
+			part = strings.TrimSpace(part)
+			if !clusterSlug(part) {
+				return fmt.Errorf("--force-offline-node must be a valid node identifier (got %q)", part)
+			}
+			if !slices.Contains(forceOfflineRaw, part) {
+				forceOfflineRaw = append(forceOfflineRaw, part)
+			}
+		}
+		return nil
+	})
 	if err := f.Parse(args); err != nil {
 		return o, helpNone, flagParseHint(err)
 	}
@@ -524,6 +578,8 @@ func parseClusterPublishArgs(args []string) (clusterPublishOptions, helpKind, er
 	if !isCanonicalAbs(o.dir) {
 		return o, helpNone, hintErr("--dir must be an absolute canonical path to the controller directory")
 	}
+	slices.Sort(forceOfflineRaw)
+	o.forceOfflineNodes = forceOfflineRaw
 	return o, helpNone, nil
 }
 
@@ -580,21 +636,22 @@ func executeClusterPublish(ctx context.Context, opts clusterPublishOptions, env 
 
 	target, added, removed, updated := diffClusterNodes(pg.Nodes, cfg.Nodes)
 	res = clusterPublishResult{
-		Dir:              opts.dir,
-		ClusterID:        cfg.ClusterID,
-		DryRun:           opts.dryRun,
-		CurrentRevision:  pg.Revision,
-		ExpectedRevision: expectedRev,
-		TargetNodes:      target,
-		AddedNodes:       added,
-		RemovedNodes:     removed,
-		UpdatedNodes:     updated,
+		Dir:               opts.dir,
+		ClusterID:         cfg.ClusterID,
+		DryRun:            opts.dryRun,
+		CurrentRevision:   pg.Revision,
+		ExpectedRevision:  expectedRev,
+		TargetNodes:       target,
+		AddedNodes:        added,
+		RemovedNodes:      removed,
+		UpdatedNodes:      updated,
+		ForceOfflineNodes: opts.forceOfflineNodes,
 	}
 	if opts.dryRun {
 		return res, "", "", 0
 	}
 
-	receipt, pubErr := env.publishConfig(ctx, cfg, expectedRev)
+	receipt, pubErr := env.publish(ctx, cfg, expectedRev, server.PublishOptions{ForceOfflineNodes: opts.forceOfflineNodes})
 	if receipt.Revision != 0 {
 		res.PublishedRevision = receipt.Revision
 		res.PublicationID = receipt.ID
@@ -642,6 +699,9 @@ func writeClusterPublishTable(out io.Writer, res clusterPublishResult) error {
 	if len(res.UpdatedNodes) > 0 {
 		fmt.Fprintf(&b, "  ~ updated:            %s\n", strings.Join(res.UpdatedNodes, ", "))
 	}
+	if len(res.ForceOfflineNodes) > 0 {
+		fmt.Fprintf(&b, "  ! force-offline:      %s\n", strings.Join(res.ForceOfflineNodes, ", "))
+	}
 	if len(res.AddedNodes) == 0 && len(res.RemovedNodes) == 0 && len(res.UpdatedNodes) == 0 {
 		fmt.Fprintln(&b, "  diff:                 no node topology changes")
 	}
@@ -661,6 +721,7 @@ type clusterNodeRemoveOptions struct {
 	clusterDir          string
 	nodeID              string
 	publish             bool
+	forceOffline        bool
 	expectedRevision    uint64
 	expectedRevisionSet bool
 	dryRun              bool
@@ -674,6 +735,7 @@ type clusterNodeRemoveResult struct {
 	RemainingNodes    []string `json:"remainingNodes"`
 	DryRun            bool     `json:"dryRun"`
 	Publish           bool     `json:"publish"`
+	ForceOffline      bool     `json:"forceOffline,omitempty"`
 	Published         bool     `json:"published"`
 	CurrentRevision   uint64   `json:"currentRevision,omitempty"`
 	ExpectedRevision  uint64   `json:"expectedRevision,omitempty"`
@@ -691,6 +753,7 @@ func parseClusterNodeRemoveArgs(args []string) (clusterNodeRemoveOptions, helpKi
 	f.StringVar(&o.clusterDir, "cluster-dir", "", "")
 	f.StringVar(&o.nodeID, "node-id", "", "")
 	f.BoolVar(&o.publish, "publish", false, "")
+	f.BoolVar(&o.forceOffline, "force-offline", false, "")
 	f.Uint64Var(&o.expectedRevision, "expected-revision", 0, "")
 	f.BoolVar(&o.dryRun, "dry-run", false, "")
 	if err := f.Parse(args); err != nil {
@@ -712,6 +775,9 @@ func parseClusterNodeRemoveArgs(args []string) (clusterNodeRemoveOptions, helpKi
 	}
 	if o.expectedRevisionSet && !o.publish {
 		return o, helpNone, hintErr("--expected-revision requires --publish")
+	}
+	if o.forceOffline && !o.publish {
+		return o, helpNone, hintErr("--force-offline requires --publish")
 	}
 	return o, helpNone, nil
 }
@@ -771,6 +837,7 @@ func executeClusterNodeRemove(ctx context.Context, opts clusterNodeRemoveOptions
 		RemainingNodes:   remainingIDs,
 		DryRun:           opts.dryRun,
 		Publish:          opts.publish,
+		ForceOffline:     opts.forceOffline,
 	}
 
 	var expectedRev uint64
@@ -795,7 +862,11 @@ func executeClusterNodeRemove(ctx context.Context, opts clusterNodeRemoveOptions
 
 	// Publish BEFORE overwriting controller.json so quiescence/CAS failures leave local config untouched.
 	if opts.publish {
-		receipt, pubErr := env.publishConfig(ctx, updatedCfg, expectedRev)
+		var pubOpts server.PublishOptions
+		if opts.forceOffline {
+			pubOpts.ForceOfflineNodes = []string{opts.nodeID}
+		}
+		receipt, pubErr := env.publish(ctx, updatedCfg, expectedRev, pubOpts)
 		if receipt.Revision != 0 {
 			res.PublishedRevision = receipt.Revision
 			res.PublicationID = receipt.ID
@@ -826,10 +897,14 @@ func executeClusterNodeRemove(ctx context.Context, opts clusterNodeRemoveOptions
 	if !opts.publish {
 		nextSteps = append(nextSteps, fmt.Sprintf("Publish updated cluster configuration: cellglen cluster publish --dir %s", opts.clusterDir))
 	}
+	stopNodeHint := fmt.Sprintf("Stop node-agent on removed host %s: sudo cellglen service stop --name node-agent", opts.nodeID)
+	if opts.forceOffline {
+		stopNodeHint = fmt.Sprintf("If evicted host %s ever returns online, stop and wipe its node-agent state before re-joining it", opts.nodeID)
+	}
 	nextSteps = append(nextSteps,
 		"Restart controller to load the updated node roster: sudo cellglen service restart --name controller",
-		fmt.Sprintf("Stop node-agent on removed host %s: sudo cellglen service stop --name node-agent", opts.nodeID),
-		fmt.Sprintf("If using a standalone data-gateway, regenerate and re-join its bundle: cellglen cluster gateway-bundle --cluster-dir %s --advertise <GW_HOST:PORT> --out /tmp/gateway.tar.gz", opts.clusterDir),
+		stopNodeHint,
+		fmt.Sprintf("If using a standalone data-gateway, regenerate and apply in-place with 'cluster join --update': cellglen cluster gateway-bundle --cluster-dir %s --advertise <GW_HOST:PORT> --out /tmp/gateway.tar.gz", opts.clusterDir),
 	)
 	res.NextSteps = nextSteps
 	return res, "", "", 0
@@ -846,13 +921,430 @@ func writeClusterNodeRemoveTable(out io.Writer, res clusterNodeRemoveResult) err
 	fmt.Fprintf(&b, "  remaining nodes (%d):  %s\n", len(res.RemainingNodes), strings.Join(res.RemainingNodes, ", "))
 	if res.Publish {
 		if res.DryRun {
-			fmt.Fprintf(&b, "  publish to PG:        planned (expected revision %d)\n", res.ExpectedRevision)
+			if res.ForceOffline {
+				fmt.Fprintf(&b, "  publish to PG:        planned (expected revision %d, force-offline)\n", res.ExpectedRevision)
+			} else {
+				fmt.Fprintf(&b, "  publish to PG:        planned (expected revision %d)\n", res.ExpectedRevision)
+			}
 		} else if res.Published {
+			if res.ForceOffline {
+				fmt.Fprintf(&b, "  eviction mode:        force-offline (unreachable drained node)\n")
+			}
 			fmt.Fprintf(&b, "  published revision:   %d\n", res.PublishedRevision)
 			if res.PublicationID != "" {
 				fmt.Fprintf(&b, "  publication ID:       %s\n", res.PublicationID)
 			}
 		}
+	}
+	if len(res.NextSteps) > 0 {
+		fmt.Fprintln(&b, "\nNext steps:")
+		for i, step := range res.NextSteps {
+			fmt.Fprintf(&b, "  %d. %s\n", i+1, step)
+		}
+	}
+	_, err := io.WriteString(out, b.String())
+	return err
+}
+
+// --- cluster renew-certs ---
+
+type clusterRenewCertsOptions struct {
+	dir      string
+	certDays int
+	dryRun   bool
+}
+
+type clusterRenewCertsResult struct {
+	Dir           string   `json:"dir"`
+	Mode          string   `json:"mode"` // "controller" or "local"
+	DryRun        bool     `json:"dryRun"`
+	CertDays      int      `json:"certDays"`
+	NotAfter      string   `json:"notAfter"`
+	CANotAfter    string   `json:"caNotAfter"`
+	RenewedFiles  []string `json:"renewedFiles"`
+	PreservedSANs []string `json:"preservedSans,omitempty"`
+	NextSteps     []string `json:"nextSteps,omitempty"`
+}
+
+func parseClusterRenewCertsArgs(args []string) (clusterRenewCertsOptions, helpKind, error) {
+	var o clusterRenewCertsOptions
+	if h := checkSubHelp(args); h != helpNone {
+		return o, h, nil
+	}
+	f := flags("cluster renew-certs")
+	f.StringVar(&o.dir, "dir", "", "")
+	f.IntVar(&o.certDays, "cert-days", 365, "")
+	f.BoolVar(&o.dryRun, "dry-run", false, "")
+	if err := f.Parse(args); err != nil {
+		return o, helpNone, flagParseHint(err)
+	}
+	if f.NArg() != 0 {
+		return o, helpNone, hintErr("unexpected positional argument")
+	}
+	if !isCanonicalAbs(o.dir) {
+		return o, helpNone, hintErr("--dir must be an absolute canonical path to the controller or local directory")
+	}
+	if o.certDays < 1 || o.certDays > 3650 {
+		return o, helpNone, hintErr("--cert-days must be 1..3650")
+	}
+	return o, helpNone, nil
+}
+
+func readSingleLeafCert(path string) (*x509.Certificate, error) {
+	raw, err := trustRead(path)
+	if err != nil {
+		return nil, err
+	}
+	block, _ := pem.Decode(raw)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil, errors.New("invalid leaf certificate PEM")
+	}
+	return x509.ParseCertificate(block.Bytes)
+}
+
+func executeClusterRenewCerts(opts clusterRenewCertsOptions) (clusterRenewCertsResult, string, string, int) {
+	var res clusterRenewCertsResult
+	ctrlCfgPath := filepath.Join(opts.dir, "config", "controller.json")
+	localCfgPath := filepath.Join(opts.dir, "config", "sandboxd.json")
+
+	mode := ""
+	var cfgPath, caCertPath, caKeyPath, leafCertPath, leafKeyPath, serviceName, certOrg, opOrg string
+	if _, err := os.Lstat(ctrlCfgPath); err == nil {
+		mode = "controller"
+		cfgPath = ctrlCfgPath
+		caCertPath = filepath.Join(opts.dir, "tls", "cluster-ca.crt")
+		caKeyPath = filepath.Join(opts.dir, "tls", "cluster-ca.key")
+		leafCertPath = filepath.Join(opts.dir, "tls", "controller.crt")
+		leafKeyPath = filepath.Join(opts.dir, "tls", "controller.key")
+		serviceName = "controller"
+		certOrg = "CellGlen Cluster"
+		opOrg = "CellGlen Operator"
+	} else if _, err := os.Lstat(localCfgPath); err == nil {
+		mode = "local"
+		cfgPath = localCfgPath
+		caCertPath = filepath.Join(opts.dir, "tls", "ca.crt")
+		caKeyPath = filepath.Join(opts.dir, "tls", "ca.key")
+		leafCertPath = filepath.Join(opts.dir, "tls", "server.crt")
+		leafKeyPath = filepath.Join(opts.dir, "tls", "server.key")
+		serviceName = "local"
+		certOrg = "CellGlen Local"
+		opOrg = "CellGlen Local Operator"
+	} else {
+		return res, "invalid_deployment_dir", fmt.Sprintf("no controller.json or sandboxd.json found under %s/config", opts.dir), 2
+	}
+
+	if _, err := server.Load(cfgPath); err != nil {
+		return res, "invalid_deployment_dir", fmt.Sprintf("unable to load %s", cfgPath), 2
+	}
+	caCert, caKey, _, err := loadCA(caCertPath, caKeyPath)
+	if err != nil {
+		return res, "ca_private_key_not_present", "CA private key not present in this directory; for replica controllers, worker nodes, or gateways, regenerate a bundle on the primary controller and apply with 'cellglen cluster join --update'", 2
+	}
+	now := time.Now().UTC()
+	if !now.Before(caCert.NotAfter) {
+		return res, "ca_expired", fmt.Sprintf("CA certificate %s expired at %s; new leaf certificates cannot extend past an expired CA", caCertPath, caCert.NotAfter.UTC().Format(time.RFC3339)), 5
+	}
+	oldLeaf, err := readSingleLeafCert(leafCertPath)
+	if err != nil {
+		return res, "invalid_leaf_cert", fmt.Sprintf("unable to parse existing leaf certificate %s", leafCertPath), 2
+	}
+
+	var sans []string
+	for _, d := range oldLeaf.DNSNames {
+		sans = append(sans, d)
+	}
+	for _, ip := range oldLeaf.IPAddresses {
+		sans = append(sans, ip.String())
+	}
+	slices.Sort(sans)
+
+	opCertPath := filepath.Join(opts.dir, "client", "operator.crt")
+	opKeyPath := filepath.Join(opts.dir, "client", "operator.key")
+	renewOp := false
+	opCN := oldLeaf.Subject.CommonName
+	if oldOp, err := readSingleLeafCert(opCertPath); err == nil {
+		renewOp = true
+		if oldOp.Subject.CommonName != "" {
+			opCN = oldOp.Subject.CommonName
+		}
+	}
+
+	renewedFiles := []string{leafCertPath, leafKeyPath}
+	if renewOp {
+		renewedFiles = append(renewedFiles, opCertPath, opKeyPath)
+	}
+	effectiveDays := opts.certDays
+	newNotAfter := now.Add(time.Duration(effectiveDays) * 24 * time.Hour)
+	res = clusterRenewCertsResult{
+		Dir:           opts.dir,
+		Mode:          mode,
+		DryRun:        opts.dryRun,
+		CertDays:      effectiveDays,
+		NotAfter:      newNotAfter.Format(time.RFC3339),
+		CANotAfter:    caCert.NotAfter.UTC().Format(time.RFC3339),
+		RenewedFiles:  renewedFiles,
+		PreservedSANs: sans,
+		NextSteps: []string{
+			fmt.Sprintf("Verify refreshed certificates: cellglen doctor --dir %s", opts.dir),
+			fmt.Sprintf("Restart service to load renewed certificates: sudo cellglen service restart --name %s", serviceName),
+		},
+	}
+	if opts.dryRun {
+		return res, "", "", 0
+	}
+
+	leafCertPEM, leafKeyPEM, err := issueCert(
+		caCert, caKey,
+		oldLeaf.Subject.CommonName, certOrg,
+		[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		oldLeaf.DNSNames, oldLeaf.IPAddresses, effectiveDays,
+	)
+	if err != nil {
+		return res, "tls_generation_failed", "failed to issue renewed server leaf certificate", 1
+	}
+	var opCertPEM, opKeyPEM []byte
+	if renewOp {
+		opCertPEM, opKeyPEM, err = issueCert(
+			caCert, caKey,
+			opCN, opOrg,
+			[]x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+			nil, nil, effectiveDays,
+		)
+		if err != nil {
+			return res, "tls_generation_failed", "failed to issue renewed operator client certificate", 1
+		}
+	}
+
+	if err := writeAtomicFile(leafCertPath, leafCertPEM, 0644); err != nil {
+		return res, "write_failed", "failed writing " + leafCertPath, 1
+	}
+	if err := writeAtomicFile(leafKeyPath, leafKeyPEM, 0600); err != nil {
+		return res, "write_failed", "failed writing " + leafKeyPath, 1
+	}
+	if renewOp {
+		if err := writeAtomicFile(opCertPath, opCertPEM, 0600); err != nil {
+			return res, "write_failed", "failed writing " + opCertPath, 1
+		}
+		if err := writeAtomicFile(opKeyPath, opKeyPEM, 0600); err != nil {
+			return res, "write_failed", "failed writing " + opKeyPath, 1
+		}
+	}
+
+	files := nodeagent.TLSFiles{CertFile: leafCertPath, KeyFile: leafKeyPath, CAFile: caCertPath}
+	if _, err := nodeagent.ServerTLS(files); err != nil {
+		return res, "self_check_failed", "renewed server TLS validation failed", 1
+	}
+	if _, err := nodeagent.ClientTLS(files, oldLeaf.Subject.CommonName); err != nil {
+		return res, "self_check_failed", "renewed client TLS validation failed", 1
+	}
+	return res, "", "", 0
+}
+
+func writeClusterRenewCertsTable(out io.Writer, res clusterRenewCertsResult) error {
+	var b strings.Builder
+	if res.DryRun {
+		fmt.Fprintf(&b, "Dry-run certificate renewal plan (%s) in %s — no files modified\n", res.Mode, res.Dir)
+	} else {
+		fmt.Fprintf(&b, "Renewed leaf TLS certificates (%s) in %s\n", res.Mode, res.Dir)
+	}
+	fmt.Fprintf(&b, "  new leaf expiry:  %s (%d days)\n", res.NotAfter, res.CertDays)
+	fmt.Fprintf(&b, "  CA expiry:        %s\n", res.CANotAfter)
+	if len(res.PreservedSANs) > 0 {
+		fmt.Fprintf(&b, "  preserved SANs:   %s\n", strings.Join(res.PreservedSANs, ", "))
+	}
+	fmt.Fprintf(&b, "  files (%d):        %s\n", len(res.RenewedFiles), strings.Join(res.RenewedFiles, ", "))
+	if len(res.NextSteps) > 0 {
+		fmt.Fprintln(&b, "\nNext steps:")
+		for i, step := range res.NextSteps {
+			fmt.Fprintf(&b, "  %d. %s\n", i+1, step)
+		}
+	}
+	_, err := io.WriteString(out, b.String())
+	return err
+}
+
+// --- cluster rotate-api-key ---
+
+type clusterRotateAPIKeyOptions struct {
+	dir            string
+	revokePrevious bool
+	dryRun         bool
+}
+
+type clusterRotateAPIKeyResult struct {
+	Dir                  string   `json:"dir"`
+	Mode                 string   `json:"mode"` // "controller" or "local"
+	ConfigFile           string   `json:"configFile"`
+	APIKeyFile           string   `json:"apiKeyFile,omitempty"`
+	APIKeySHA256         string   `json:"apiKeySha256"`
+	PreviousAPIKeySHA256 string   `json:"previousApiKeySha256,omitempty"`
+	RevokePrevious       bool     `json:"revokePrevious,omitempty"`
+	PreviousRevoked      bool     `json:"previousRevoked,omitempty"`
+	DryRun               bool     `json:"dryRun"`
+	NextSteps            []string `json:"nextSteps,omitempty"`
+}
+
+func parseClusterRotateAPIKeyArgs(args []string) (clusterRotateAPIKeyOptions, helpKind, error) {
+	var o clusterRotateAPIKeyOptions
+	if h := checkSubHelp(args); h != helpNone {
+		return o, h, nil
+	}
+	f := flags("cluster rotate-api-key")
+	f.StringVar(&o.dir, "dir", "", "")
+	f.BoolVar(&o.revokePrevious, "revoke-previous", false, "")
+	f.BoolVar(&o.dryRun, "dry-run", false, "")
+	if err := f.Parse(args); err != nil {
+		return o, helpNone, flagParseHint(err)
+	}
+	if f.NArg() != 0 {
+		return o, helpNone, hintErr("unexpected positional argument")
+	}
+	if !isCanonicalAbs(o.dir) {
+		return o, helpNone, hintErr("--dir must be an absolute canonical path to the controller or local directory")
+	}
+	return o, helpNone, nil
+}
+
+func executeClusterRotateAPIKey(opts clusterRotateAPIKeyOptions) (clusterRotateAPIKeyResult, string, string, int) {
+	var res clusterRotateAPIKeyResult
+	ctrlCfgPath := filepath.Join(opts.dir, "config", "controller.json")
+	localCfgPath := filepath.Join(opts.dir, "config", "sandboxd.json")
+	mode := ""
+	cfgPath := ""
+	serviceName := ""
+	if _, err := os.Lstat(ctrlCfgPath); err == nil {
+		mode, cfgPath, serviceName = "controller", ctrlCfgPath, "controller"
+	} else if _, err := os.Lstat(localCfgPath); err == nil {
+		mode, cfgPath, serviceName = "local", localCfgPath, "local"
+	} else {
+		return res, "invalid_deployment_dir", fmt.Sprintf("no controller.json or sandboxd.json found under %s/config", opts.dir), 2
+	}
+
+	cfg, err := server.Load(cfgPath)
+	if err != nil {
+		return res, "invalid_deployment_dir", fmt.Sprintf("unable to load %s", cfgPath), 2
+	}
+
+	if opts.revokePrevious {
+		hadPrev := cfg.PreviousAPIKeySHA256 != ""
+		updated := cfg
+		updated.PreviousAPIKeySHA256 = ""
+		if _, err := server.NormalizeConfigFields(updated); err != nil {
+			return res, "self_check_failed", "updated config failed validation", 1
+		}
+		var nextSteps []string
+		if hadPrev {
+			if mode == "controller" {
+				nextSteps = append(nextSteps, fmt.Sprintf("If running replica controllers, refresh them with 'cellglen cluster controller-bundle' + 'cluster join --update'"))
+			}
+			nextSteps = append(nextSteps, fmt.Sprintf("Restart %s to drop the old API key: sudo cellglen service restart --name %s", serviceName, serviceName))
+		}
+		res = clusterRotateAPIKeyResult{
+			Dir:             opts.dir,
+			Mode:            mode,
+			ConfigFile:      cfgPath,
+			APIKeySHA256:    updated.APIKeySHA256,
+			RevokePrevious:  true,
+			PreviousRevoked: hadPrev,
+			DryRun:          opts.dryRun,
+			NextSteps:       nextSteps,
+		}
+		if opts.dryRun || !hadPrev {
+			return res, "", "", 0
+		}
+		raw, err := json.MarshalIndent(updated, "", "  ")
+		if err != nil {
+			return res, "encode_failed", "failed to encode config", 1
+		}
+		if err := writeAtomicFile(cfgPath, append(raw, '\n'), 0600); err != nil {
+			return res, "write_failed", "failed writing " + cfgPath, 1
+		}
+		if _, err := server.Load(cfgPath); err != nil {
+			return res, "self_check_failed", "reloading updated config failed", 1
+		}
+		return res, "", "", 0
+	}
+
+	rawSecret := make([]byte, 32)
+	if _, err := rand.Read(rawSecret); err != nil {
+		return res, "secret_generation_failed", "failed to generate random API key", 1
+	}
+	newKey := "cg_" + hex.EncodeToString(rawSecret)
+	sum := sha256.Sum256([]byte(newKey))
+	newHash := hex.EncodeToString(sum[:])
+
+	updated := cfg
+	updated.PreviousAPIKeySHA256 = cfg.APIKeySHA256
+	updated.APIKeySHA256 = newHash
+	if _, err := server.NormalizeConfigFields(updated); err != nil {
+		return res, "self_check_failed", "updated config failed validation", 1
+	}
+
+	apiKeyFile := filepath.Join(opts.dir, "client", "api-key")
+	var nextSteps []string
+	if mode == "controller" {
+		nextSteps = append(nextSteps, "If running replica controllers, regenerate bundles with 'cellglen cluster controller-bundle' and apply with 'cellglen cluster join --update'")
+	}
+	nextSteps = append(nextSteps,
+		fmt.Sprintf("Restart %s (both old and new keys are now accepted): sudo cellglen service restart --name %s", serviceName, serviceName),
+		fmt.Sprintf("Update clients to use the new key stored privately in %s (mode 0600)", apiKeyFile),
+		fmt.Sprintf("After all clients migrate, revoke the old key: cellglen cluster rotate-api-key --dir %s --revoke-previous", opts.dir),
+	)
+	res = clusterRotateAPIKeyResult{
+		Dir:                  opts.dir,
+		Mode:                 mode,
+		ConfigFile:           cfgPath,
+		APIKeyFile:           apiKeyFile,
+		APIKeySHA256:         newHash,
+		PreviousAPIKeySHA256: updated.PreviousAPIKeySHA256,
+		DryRun:               opts.dryRun,
+		NextSteps:            nextSteps,
+	}
+	if opts.dryRun {
+		return res, "", "", 0
+	}
+
+	raw, err := json.MarshalIndent(updated, "", "  ")
+	if err != nil {
+		return res, "encode_failed", "failed to encode config", 1
+	}
+	if err := os.MkdirAll(filepath.Dir(apiKeyFile), 0700); err != nil {
+		return res, "write_failed", "failed creating client directory", 1
+	}
+	if err := writeAtomicFile(apiKeyFile, []byte(newKey+"\n"), 0600); err != nil {
+		return res, "write_failed", "failed writing " + apiKeyFile, 1
+	}
+	if err := writeAtomicFile(cfgPath, append(raw, '\n'), 0600); err != nil {
+		return res, "write_failed", "failed writing " + cfgPath, 1
+	}
+	if _, err := server.Load(cfgPath); err != nil {
+		return res, "self_check_failed", "reloading updated config failed", 1
+	}
+	return res, "", "", 0
+}
+
+func writeClusterRotateAPIKeyTable(out io.Writer, res clusterRotateAPIKeyResult) error {
+	var b strings.Builder
+	if res.RevokePrevious {
+		if res.DryRun {
+			fmt.Fprintf(&b, "Dry-run API key revocation (%s) in %s — no files modified\n", res.Mode, res.Dir)
+		} else if res.PreviousRevoked {
+			fmt.Fprintf(&b, "Revoked previousApiKeySha256 (%s) in %s\n", res.Mode, res.Dir)
+		} else {
+			fmt.Fprintf(&b, "No previousApiKeySha256 present (%s) in %s — nothing to revoke\n", res.Mode, res.Dir)
+		}
+	} else {
+		if res.DryRun {
+			fmt.Fprintf(&b, "Dry-run API key rotation (%s) in %s — no files modified\n", res.Mode, res.Dir)
+		} else {
+			fmt.Fprintf(&b, "Rotated management API key (%s) in %s\n", res.Mode, res.Dir)
+		}
+		fmt.Fprintf(&b, "  API key file:         %s (mode 0600; not printed)\n", res.APIKeyFile)
+	}
+	fmt.Fprintf(&b, "  config file:          %s\n", res.ConfigFile)
+	fmt.Fprintf(&b, "  active key SHA-256:   %s\n", res.APIKeySHA256)
+	if res.PreviousAPIKeySHA256 != "" {
+		fmt.Fprintf(&b, "  previous key SHA-256: %s (retained for zero-downtime migration)\n", res.PreviousAPIKeySHA256)
 	}
 	if len(res.NextSteps) > 0 {
 		fmt.Fprintln(&b, "\nNext steps:")

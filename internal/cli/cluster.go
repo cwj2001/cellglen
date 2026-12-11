@@ -59,10 +59,12 @@ Subcommands:
   cluster controller-bundle  --cluster-dir ABS_DIR --advertise HOST:PORT --out ABS_TAR_GZ [OPTIONS]
   cluster node-bundle        --cluster-dir ABS_DIR --node-id ID --advertise HOST:PORT --out ABS_TAR_GZ [OPTIONS]
   cluster gateway-bundle     --cluster-dir ABS_DIR --advertise HOST:PORT --out ABS_TAR_GZ [OPTIONS]
-  cluster join               --bundle FILE --dir ABS_DIR [--dry-run]
+  cluster join               --bundle FILE --dir ABS_DIR [--update] [--dry-run]
   cluster status             --dir ABS_DIR
-  cluster publish            --dir ABS_DIR [--expected-revision N] [--dry-run]
-  cluster node-remove        --cluster-dir ABS_DIR --node-id ID [--publish] [--expected-revision N] [--dry-run]
+  cluster publish            --dir ABS_DIR [--force-offline-node ID] [--expected-revision N] [--dry-run]
+  cluster node-remove        --cluster-dir ABS_DIR --node-id ID [--publish] [--force-offline] [--expected-revision N] [--dry-run]
+  cluster renew-certs        --dir ABS_DIR [--cert-days N] [--dry-run]
+  cluster rotate-api-key     --dir ABS_DIR [--revoke-previous] [--dry-run]
 
 Run 'cellglen cluster <subcommand> --help' for detailed options.
 `
@@ -131,8 +133,8 @@ Options:
   --disk-cache-gb N             R1 host cache budget GiB (default: 8)
   --disk-inode-pool N           R1 disk inode pool (default: 200000)
   --disk-max-sandbox-inodes N   R1 per-sandbox guest inode ceiling (default: 65536)
-  --port-min N                  Start of forwarding port range (default: 24000)
-  --port-max N                  End of forwarding port range (default: 24199)
+  --port-min N                  Start of forwarding port range (default: 6000)
+  --port-max N                  End of forwarding port range (default: 6999)
   --max-instances N             Max concurrent sandboxes on this node (default: 16)
   --max-snapshots N             Max local snapshots on this node (default: 32)
   --egress-audit-group N        N1 NFLOG audit group 1..65535 (default: 42)
@@ -194,7 +196,9 @@ keys before touching the target directory. Rewrites internal paths cleanly if
 
 Options:
   --bundle FILE    Path to the .tar.gz bundle file (required)
-  --dir ABS_DIR    Target deployment directory (required; must be empty/new)
+  --dir ABS_DIR    Target deployment directory (required; must be empty/new unless --update)
+  --update         In-place refresh of config/*, tls/*, and bundle-manifest.json in an existing
+                   matching deployment directory (preserves state/, home/, templates/, data/)
   --dry-run        Validate bundle and target directory without extracting files
 `
 
@@ -394,6 +398,7 @@ type clusterGatewayBundleResult struct {
 type clusterJoinOptions struct {
 	bundle string
 	dir    string
+	update bool
 	dryRun bool
 }
 
@@ -406,6 +411,7 @@ type clusterJoinResult struct {
 	Dir                 string   `json:"dir"`
 	DefaultDir          string   `json:"defaultDir"`
 	PathsRewritten      bool     `json:"pathsRewritten"`
+	Update              bool     `json:"update,omitempty"`
 	DryRun              bool     `json:"dryRun"`
 	ConfigFile          string   `json:"configFile"`
 	SystemdUnit         string   `json:"systemdUnit"`
@@ -555,6 +561,76 @@ func checkTargetDirDryRun(dir string) error {
 		return nil
 	}
 	return err
+}
+
+func verifyExistingJoinDir(dir string, incoming bundleManifest, fileNames []string) (string, int) {
+	parent := filepath.Dir(dir)
+	for cur := parent; ; cur = filepath.Dir(cur) {
+		st, err := os.Lstat(cur)
+		if err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+			return "untrusted_target_parent", 2
+		}
+		s, ok := st.Sys().(*syscall.Stat_t)
+		if !ok || (s.Uid != 0 && s.Uid != uint32(os.Geteuid())) || (st.Mode().Perm()&0022 != 0 && st.Mode()&os.ModeSticky == 0) {
+			return "untrusted_target_parent", 2
+		}
+		if cur == "/" {
+			break
+		}
+	}
+	st, err := os.Lstat(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "update_target_uninitialized", 2
+		}
+		return "join_dir_failed", 1
+	}
+	if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+		return "untrusted_target_parent", 2
+	}
+	if s, ok := st.Sys().(*syscall.Stat_t); !ok || s.Uid != uint32(os.Geteuid()) || st.Mode().Perm()&0022 != 0 {
+		return "untrusted_target_parent", 2
+	}
+	manifestPath := filepath.Join(dir, "bundle-manifest.json")
+	mst, err := os.Lstat(manifestPath)
+	if err != nil || !mst.Mode().IsRegular() || mst.Mode()&os.ModeSymlink != 0 {
+		return "update_target_uninitialized", 2
+	}
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return "update_target_uninitialized", 2
+	}
+	var existing bundleManifest
+	if err := strictJSON(raw, &existing); err != nil || existing.SchemaVersion != 1 {
+		return "update_target_uninitialized", 2
+	}
+	if existing.Role != incoming.Role || existing.ClusterID != incoming.ClusterID ||
+		(incoming.Role == "node-agent" && existing.NodeID != incoming.NodeID) ||
+		(incoming.Role == "controller" && existing.ControllerIdentity != incoming.ControllerIdentity) ||
+		(incoming.Role == "data-gateway" && existing.GatewayIdentity != incoming.GatewayIdentity) {
+		return "bundle_identity_mismatch", 2
+	}
+	for _, sub := range []string{"config", "tls"} {
+		subPath := filepath.Join(dir, sub)
+		if sst, err := os.Lstat(subPath); err == nil {
+			if !sst.IsDir() || sst.Mode()&os.ModeSymlink != 0 {
+				return "untrusted_target_parent", 2
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "join_dir_failed", 1
+		}
+	}
+	for _, name := range fileNames {
+		dest := filepath.Join(dir, filepath.FromSlash(name))
+		if dst, err := os.Lstat(dest); err == nil {
+			if !dst.Mode().IsRegular() || dst.Mode()&os.ModeSymlink != 0 {
+				return "untrusted_target_parent", 2
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "join_dir_failed", 1
+		}
+	}
+	return "", 0
 }
 
 func generateCA(cn, org string, days int) (*x509.Certificate, *ecdsa.PrivateKey, []byte, []byte, error) {
@@ -767,6 +843,8 @@ func renderRoleSystemdUnit(role, description, binPath, configPath string, uid, s
 		"User=" + strconv.Itoa(uid) + "\n" +
 		"UMask=0077\n" +
 		"LimitCORE=0\n" +
+		"LimitNOFILE=1048576\n" +
+		"TasksMax=infinity\n" +
 		privPolicy +
 		"ExecStart=" + execLine + "\n" +
 		"Restart=on-failure\n" +
@@ -977,11 +1055,13 @@ func executeClusterInit(opts clusterInitOptions) (clusterInitResult, string, str
 	}
 
 	// Generate separate Public CA (for gateway public TLS) and Cluster Role CA (internal mTLS).
-	_, _, pubCACertPEM, pubCAKeyPEM, err := generateCA("cellglen-"+opts.clusterID+"-public-ca", "CellGlen Public CA", opts.certDays)
+	// CAs live 10 years (min 3650d) so 1-year leaf certs can be renewed cleanly without replacing trust roots.
+	caDays := max(3650, opts.certDays)
+	_, _, pubCACertPEM, pubCAKeyPEM, err := generateCA("cellglen-"+opts.clusterID+"-public-ca", "CellGlen Public CA", caDays)
 	if err != nil {
 		return res, "tls_generation_failed", "", 1
 	}
-	clusterCACert, clusterCAKey, clusterCACertPEM, clusterCAKeyPEM, err := generateCA("cellglen-"+opts.clusterID+"-cluster-ca", "CellGlen Cluster CA", opts.certDays)
+	clusterCACert, clusterCAKey, clusterCACertPEM, clusterCAKeyPEM, err := generateCA("cellglen-"+opts.clusterID+"-cluster-ca", "CellGlen Cluster CA", caDays)
 	if err != nil {
 		return res, "tls_generation_failed", "", 1
 	}
@@ -1062,8 +1142,8 @@ func executeClusterInit(opts clusterInitOptions) (clusterInitResult, string, str
 		MaxTimeoutSeconds:            3600,
 		MaxInstances:                 16,
 		MaxSnapshots:                 32,
-		PortMin:                      24000,
-		PortMax:                      24199,
+		PortMin:                      6000,
+		PortMax:                      6999,
 		Worker: worker.Config{
 			CPUCount:                opts.vcpus,
 			MemoryMB:                opts.memoryMB,
@@ -1232,8 +1312,8 @@ func parseClusterNodeBundleArgs(args []string) (clusterNodeBundleOptions, helpKi
 	f.IntVar(&o.diskCacheGB, "disk-cache-gb", 8, "")
 	f.Int64Var(&o.diskInodePool, "disk-inode-pool", 200000, "")
 	f.Int64Var(&o.diskMaxInodes, "disk-max-sandbox-inodes", 65536, "")
-	f.IntVar(&o.portMin, "port-min", 24000, "")
-	f.IntVar(&o.portMax, "port-max", 24199, "")
+	f.IntVar(&o.portMin, "port-min", 6000, "")
+	f.IntVar(&o.portMax, "port-max", 6999, "")
 	f.IntVar(&o.maxInstances, "max-instances", 16, "")
 	f.IntVar(&o.maxSnapshots, "max-snapshots", 32, "")
 	f.IntVar(&o.egressAuditGroup, "egress-audit-group", 42, "")
@@ -2362,6 +2442,7 @@ func parseClusterJoinArgs(args []string) (clusterJoinOptions, helpKind, error) {
 	f := flags("cluster join")
 	f.StringVar(&o.bundle, "bundle", "", "")
 	f.StringVar(&o.dir, "dir", "", "")
+	f.BoolVar(&o.update, "update", false, "")
 	f.BoolVar(&o.dryRun, "dry-run", false, "")
 	if err := f.Parse(args); err != nil {
 		return o, helpNone, flagParseHint(err)
@@ -2962,6 +3043,27 @@ func executeClusterJoin(opts clusterJoinOptions) (clusterJoinResult, string, int
 		}
 	}
 
+	if opts.update {
+		switch manifest.Role {
+		case "node-agent":
+			nextSteps = []string{
+				fmt.Sprintf("If vmm-helper policy or systemd unit changed, apply in place: sudo cellglen host setup --dir %s --install-systemd --replace", opts.dir),
+				fmt.Sprintf("Run read-only readiness check: cellglen doctor --dir %s", opts.dir),
+				"Restart worker node-agent to load refreshed config/TLS: sudo cellglen service restart --name node-agent",
+			}
+		case "controller":
+			nextSteps = []string{
+				fmt.Sprintf("Run read-only readiness check: cellglen doctor --dir %s", opts.dir),
+				"Restart replica controller to load refreshed config/TLS: sudo cellglen service restart --name controller",
+			}
+		default:
+			nextSteps = []string{
+				fmt.Sprintf("Run read-only readiness check: cellglen doctor --dir %s", opts.dir),
+				"Restart data-gateway to load refreshed config/TLS: sudo cellglen service restart --name data-gateway",
+			}
+		}
+	}
+
 	res = clusterJoinResult{
 		Role:                manifest.Role,
 		ClusterID:           manifest.ClusterID,
@@ -2971,6 +3073,7 @@ func executeClusterJoin(opts clusterJoinOptions) (clusterJoinResult, string, int
 		Dir:                 opts.dir,
 		DefaultDir:          manifest.DefaultDir,
 		PathsRewritten:      rewritten,
+		Update:              opts.update,
 		DryRun:              opts.dryRun,
 		ConfigFile:          cfgFile,
 		SystemdUnit:         unitFile,
@@ -2979,8 +3082,42 @@ func executeClusterJoin(opts clusterJoinOptions) (clusterJoinResult, string, int
 		NextSteps:           nextSteps,
 	}
 
-	if opts.dryRun {
-		if err := checkTargetDirDryRun(opts.dir); err != nil {
+	if opts.update {
+		if code, exit := verifyExistingJoinDir(opts.dir, manifest, fileNames); code != "" {
+			return res, code, exit
+		}
+		if opts.dryRun {
+			return res, "", 0
+		}
+		for _, sub := range []string{"config", "tls"} {
+			subPath := filepath.Join(opts.dir, sub)
+			if _, err := os.Lstat(subPath); errors.Is(err, os.ErrNotExist) {
+				if err := createExactDir(subPath, 0700); err != nil {
+					return res, "join_dir_failed", 1
+				}
+			}
+		}
+		for _, name := range fileNames {
+			dest := filepath.Join(opts.dir, filepath.FromSlash(name))
+			if err := writeAtomicFile(dest, files[name], modes[name]); err != nil {
+				return res, "write_failed", 1
+			}
+		}
+	} else {
+		if opts.dryRun {
+			if err := checkTargetDirDryRun(opts.dir); err != nil {
+				if errors.Is(err, errTargetNotEmpty) {
+					return res, "target_dir_not_empty", 2
+				}
+				if errors.Is(err, errUnsafeParent) {
+					return res, "untrusted_target_parent", 2
+				}
+				return res, "join_dir_failed", 1
+			}
+			return res, "", 0
+		}
+
+		if err := prepareEmptyTargetDir(opts.dir); err != nil {
 			if errors.Is(err, errTargetNotEmpty) {
 				return res, "target_dir_not_empty", 2
 			}
@@ -2989,62 +3126,51 @@ func executeClusterJoin(opts clusterJoinOptions) (clusterJoinResult, string, int
 			}
 			return res, "join_dir_failed", 1
 		}
-		return res, "", 0
-	}
 
-	if err := prepareEmptyTargetDir(opts.dir); err != nil {
-		if errors.Is(err, errTargetNotEmpty) {
-			return res, "target_dir_not_empty", 2
-		}
-		if errors.Is(err, errUnsafeParent) {
-			return res, "untrusted_target_parent", 2
-		}
-		return res, "join_dir_failed", 1
-	}
-
-	subdirs := []struct {
-		rel  string
-		mode os.FileMode
-	}{
-		{"config", 0700},
-		{"tls", 0700},
-	}
-	if manifest.Role == "controller" {
-		subdirs = append(subdirs, struct {
+		subdirs := []struct {
 			rel  string
 			mode os.FileMode
-		}{"data", 0700})
-	}
-	if manifest.Role == "node-agent" {
-		subdirs = append(subdirs,
-			struct {
-				rel  string
-				mode os.FileMode
-			}{"state", 0700},
-			struct {
-				rel  string
-				mode os.FileMode
-			}{"resources", 0700},
-			struct {
-				rel  string
-				mode os.FileMode
-			}{"home", 0700},
-			struct {
-				rel  string
-				mode os.FileMode
-			}{"templates", 0755},
-		)
-	}
-	for _, d := range subdirs {
-		if err := createExactDir(filepath.Join(opts.dir, d.rel), d.mode); err != nil {
-			return res, "join_dir_failed", 1
+		}{
+			{"config", 0700},
+			{"tls", 0700},
 		}
-	}
+		if manifest.Role == "controller" {
+			subdirs = append(subdirs, struct {
+				rel  string
+				mode os.FileMode
+			}{"data", 0700})
+		}
+		if manifest.Role == "node-agent" {
+			subdirs = append(subdirs,
+				struct {
+					rel  string
+					mode os.FileMode
+				}{"state", 0700},
+				struct {
+					rel  string
+					mode os.FileMode
+				}{"resources", 0700},
+				struct {
+					rel  string
+					mode os.FileMode
+				}{"home", 0700},
+				struct {
+					rel  string
+					mode os.FileMode
+				}{"templates", 0755},
+			)
+		}
+		for _, d := range subdirs {
+			if err := createExactDir(filepath.Join(opts.dir, d.rel), d.mode); err != nil {
+				return res, "join_dir_failed", 1
+			}
+		}
 
-	for _, name := range fileNames {
-		dest := filepath.Join(opts.dir, filepath.FromSlash(name))
-		if err := writeNewFile(dest, files[name], modes[name]); err != nil {
-			return res, "write_failed", 1
+		for _, name := range fileNames {
+			dest := filepath.Join(opts.dir, filepath.FromSlash(name))
+			if err := writeNewFile(dest, files[name], modes[name]); err != nil {
+				return res, "write_failed", 1
+			}
 		}
 	}
 
@@ -3139,6 +3265,10 @@ func runClusterWithEnv(ctx context.Context, args []string, mode string, out, dia
 					e = writeClusterPublishTable(out, v)
 				case clusterNodeRemoveResult:
 					e = writeClusterNodeRemoveTable(out, v)
+				case clusterRenewCertsResult:
+					e = writeClusterRenewCertsTable(out, v)
+				case clusterRotateAPIKeyResult:
+					e = writeClusterRotateAPIKeyTable(out, v)
 				}
 			}
 		default:
@@ -3322,6 +3452,40 @@ func runClusterWithEnv(ctx context.Context, args []string, mode string, out, dia
 		}
 		return emit("cluster node-remove", res, "", "", 0)
 
+	case "renew-certs":
+		opts, hk, err := parseClusterRenewCertsArgs(args[1:])
+		if hk != helpNone {
+			return writeHelp(out, clusterRenewCertsHelp)
+		}
+		if mode != "table" && mode != "json" {
+			return emit("cluster renew-certs", nil, "unsupported_output", "", 2)
+		}
+		if err != nil {
+			return emit("cluster renew-certs", nil, "invalid_arguments", errorHint(err), 2)
+		}
+		res, code, hint, exit := executeClusterRenewCerts(opts)
+		if code != "" {
+			return emit("cluster renew-certs", nil, code, hint, exit)
+		}
+		return emit("cluster renew-certs", res, "", "", 0)
+
+	case "rotate-api-key":
+		opts, hk, err := parseClusterRotateAPIKeyArgs(args[1:])
+		if hk != helpNone {
+			return writeHelp(out, clusterRotateAPIKeyHelp)
+		}
+		if mode != "table" && mode != "json" {
+			return emit("cluster rotate-api-key", nil, "unsupported_output", "", 2)
+		}
+		if err != nil {
+			return emit("cluster rotate-api-key", nil, "invalid_arguments", errorHint(err), 2)
+		}
+		res, code, hint, exit := executeClusterRotateAPIKey(opts)
+		if code != "" {
+			return emit("cluster rotate-api-key", nil, code, hint, exit)
+		}
+		return emit("cluster rotate-api-key", res, "", "", 0)
+
 	default:
 		return emit("cluster", nil, "unsupported_command", "", 7)
 	}
@@ -3413,7 +3577,13 @@ func writeClusterGatewayBundleTable(out io.Writer, res clusterGatewayBundleResul
 func writeClusterJoinTable(out io.Writer, res clusterJoinResult) error {
 	var b strings.Builder
 	if res.DryRun {
-		fmt.Fprintf(&b, "Dry-run cluster join plan (%s) -> %s (no files extracted)\n", res.Role, res.Dir)
+		if res.Update {
+			fmt.Fprintf(&b, "Dry-run cluster join --update plan (%s) -> %s (no files modified)\n", res.Role, res.Dir)
+		} else {
+			fmt.Fprintf(&b, "Dry-run cluster join plan (%s) -> %s (no files extracted)\n", res.Role, res.Dir)
+		}
+	} else if res.Update {
+		fmt.Fprintf(&b, "Updated CellGlen cluster %s %s config/TLS in %s (runtime state preserved)\n", res.ClusterID, res.Role, res.Dir)
 	} else {
 		fmt.Fprintf(&b, "Joined CellGlen cluster %s as %s in %s\n", res.ClusterID, res.Role, res.Dir)
 	}

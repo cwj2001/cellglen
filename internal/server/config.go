@@ -29,6 +29,7 @@ type Config struct {
 	Worker                       worker.Config             `json:"worker"`
 	NodeResources                worker.NodeResourceConfig `json:"nodeResources"`
 	APIKeySHA256                 string                    `json:"apiKeySha256"`
+	PreviousAPIKeySHA256         string                    `json:"previousApiKeySha256,omitempty"`
 	StorageBindings              []core.StorageBinding     `json:"storageBindings"`
 	CheckpointStore              *checkpointstore.Config   `json:"checkpointStore,omitempty"`
 	EgressBroker                 *egressbroker.Config      `json:"egressBroker,omitempty"`

@@ -14,6 +14,7 @@ import (
 )
 
 const observationTimeout = 2 * time.Second
+const offlineCatalogProbeTimeout = 200 * time.Millisecond
 const placementCandidates = 4
 
 // executionRouter has no policy-store dependency. Its immutable owner directory
@@ -699,18 +700,35 @@ func (d *executionRouter) close() {
 // catalog has a single overall observation deadline and fixed worker count.
 // As before the authority cutover, only fully observed owners contribute to
 // this non-linearizable list. An unknown page never proves an object absent.
+// Owners whose lease has expired receive a shorter probe budget so a dead or
+// hung node still listed in controller.json cannot stall every list call for
+// the full observation timeout.
 func (d *executionRouter) catalog(ctx context.Context) ([]core.Instance, error) {
 	ctx, cancel := context.WithTimeout(ctx, observationTimeout)
 	defer cancel()
-	nodes := d.nodes()
-	jobs := make(chan *executionNode)
+	type catalogTarget struct {
+		node       *executionNode
+		leaseFresh bool
+	}
+	now := time.Now()
+	d.mu.RLock()
+	targets := make([]catalogTarget, 0, len(d.byID))
+	for _, n := range d.byID {
+		targets = append(targets, catalogTarget{
+			node:       n,
+			leaseFresh: !n.seen.IsZero() && now.Sub(n.seen) < d.lease,
+		})
+	}
+	d.mu.RUnlock()
+	sort.Slice(targets, func(i, j int) bool { return targets[i].node.config.ID < targets[j].node.config.ID })
+	jobs := make(chan catalogTarget)
 	type result struct {
 		items []core.Instance
 		err   error
 	}
-	results := make(chan result, len(nodes))
+	results := make(chan result, len(targets))
 	var workers sync.WaitGroup
-	count := len(nodes)
+	count := len(targets)
 	if count > 8 {
 		count = 8
 	}
@@ -718,13 +736,19 @@ func (d *executionRouter) catalog(ctx context.Context) ([]core.Instance, error) 
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			for n := range jobs {
+			for target := range jobs {
+				n := target.node
+				nodeCtx := ctx
+				var nodeCancel context.CancelFunc
+				if !target.leaseFresh {
+					nodeCtx, nodeCancel = context.WithTimeout(ctx, offlineCatalogProbeTimeout)
+				}
 				var items []core.Instance
 				cursor := ""
 				var err error
 				for {
 					var page nodeagent.InstancePage
-					page, err = n.service.Instances(ctx, nodeagent.CatalogRequest{Cursor: cursor, Limit: 256})
+					page, err = n.service.Instances(nodeCtx, nodeagent.CatalogRequest{Cursor: cursor, Limit: 256})
 					if err != nil {
 						break
 					}
@@ -743,10 +767,13 @@ func (d *executionRouter) catalog(ctx context.Context) ([]core.Instance, error) 
 						break
 					}
 					cursor = page.NextCursor
-					if ctx.Err() != nil {
-						err = ctx.Err()
+					if nodeCtx.Err() != nil {
+						err = nodeCtx.Err()
 						break
 					}
+				}
+				if nodeCancel != nil {
+					nodeCancel()
 				}
 				results <- result{items, err}
 			}
@@ -754,9 +781,9 @@ func (d *executionRouter) catalog(ctx context.Context) ([]core.Instance, error) 
 	}
 	go func() {
 		defer close(jobs)
-		for _, n := range nodes {
+		for _, target := range targets {
 			select {
-			case jobs <- n:
+			case jobs <- target:
 			case <-ctx.Done():
 				return
 			}
@@ -766,7 +793,7 @@ func (d *executionRouter) catalog(ctx context.Context) ([]core.Instance, error) 
 	var out []core.Instance
 	completed := 0
 collect:
-	for completed < len(nodes) {
+	for completed < len(targets) {
 		select {
 		case r, ok := <-results:
 			if !ok {
@@ -787,4 +814,82 @@ collect:
 		return out[i].CreatedAt.After(out[j].CreatedAt)
 	})
 	return out, nil
+}
+
+// nodeCatalog fetches the bounded instance list from a single configured node.
+// Used by controller-role internal maintenance tooling (e.g. inspecting which
+// sandboxes are still blocking a node drain) without touching other nodes.
+func (d *executionRouter) nodeCatalog(ctx context.Context, id string) ([]core.Instance, error) {
+	d.mu.RLock()
+	n := d.byID[id]
+	d.mu.RUnlock()
+	if n == nil {
+		return nil, nodeagent.ErrNotFound
+	}
+	ctx, cancel := context.WithTimeout(ctx, observationTimeout)
+	defer cancel()
+	var items []core.Instance
+	cursor := ""
+	for {
+		page, err := n.service.Instances(ctx, nodeagent.CatalogRequest{Cursor: cursor, Limit: 256})
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, page.Items...)
+		if page.NextCursor == "" {
+			if !page.Complete {
+				return nil, errors.New("incomplete node catalog")
+			}
+			break
+		}
+		if page.NextCursor <= cursor {
+			return nil, errors.New("non-advancing node catalog")
+		}
+		cursor = page.NextCursor
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].CreatedAt.Equal(items[j].CreatedAt) {
+			return items[i].ID < items[j].ID
+		}
+		return items[i].CreatedAt.After(items[j].CreatedAt)
+	})
+	return items, nil
+}
+
+type readinessStatus struct {
+	Ready         bool   `json:"ready"`
+	Reason        string `json:"reason,omitempty"`
+	TotalNodes    int    `json:"totalNodes"`
+	EligibleNodes int    `json:"eligibleNodes"`
+}
+
+// readiness inspects in-memory execution router state without touching PG or
+// remote node RPCs so load-balancer readiness probes stay fast and non-blocking.
+func (d *executionRouter) readiness() readinessStatus {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	now := time.Now()
+	total := len(d.byID)
+	eligible := 0
+	superseded := total > 0
+	for _, n := range d.byID {
+		if !n.policyDirectoryInvalid {
+			superseded = false
+		}
+		if !n.draining && !n.policyUnknown && !n.policyDirectoryInvalid &&
+			n.policyCustodyMatches(&n.info) && !n.seen.IsZero() && now.Sub(n.seen) < d.lease &&
+			n.info.PolicyVersion == n.policyVersion && n.hasAnyTemplate() {
+			eligible++
+		}
+	}
+	if superseded {
+		return readinessStatus{Ready: false, Reason: "configuration_superseded", TotalNodes: total, EligibleNodes: 0}
+	}
+	if eligible == 0 {
+		return readinessStatus{Ready: false, Reason: "no_eligible_nodes", TotalNodes: total, EligibleNodes: 0}
+	}
+	return readinessStatus{Ready: true, TotalNodes: total, EligibleNodes: eligible}
 }

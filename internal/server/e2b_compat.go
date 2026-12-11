@@ -371,7 +371,14 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 	egressbroker.ClearDynamicRoutes(command.DynamicCredentials)
 	command.DynamicCredentials = nil
 	if err != nil {
+		if needsOrphanReclaim(r.Context(), err) {
+			s.reclaimOrphanedExecution(node, command.ID)
+		}
 		s.creationError(w, err)
+		return
+	}
+	if r.Context().Err() != nil {
+		s.reclaimOrphanedExecution(node, command.ID)
 		return
 	}
 	s.writeDescriptor(w, http.StatusCreated, instance, false, "restore:"+command.OperationID)
@@ -415,21 +422,34 @@ func (s *sandboxGateway) e2bFork(w http.ResponseWriter, r *http.Request) {
 	}
 	snap, err := node.service.Capture(r.Context(), id, snapOp)
 	if err != nil {
+		if needsOrphanReclaim(r.Context(), err) {
+			s.reclaimOrphanedSnapshot(node, snapOp)
+		}
 		s.operationError(w, err, "sandbox fork capture failed")
 		return
 	}
 	defer func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = node.service.RemoveSnapshot(cleanupCtx, snap.ID)
+		s.reclaimOrphanedSnapshot(node, snap.ID)
 	}()
+	if r.Context().Err() != nil {
+		return
+	}
 
+	const maxForkConcurrency = 2
 	results := make([]map[string]any, count)
+	sem := make(chan struct{}, min(count, maxForkConcurrency))
 	var wg sync.WaitGroup
 	for idx := range count {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-r.Context().Done():
+				results[idx] = map[string]any{"error": map[string]any{"code": 503, "message": "sandbox fork cancelled"}}
+				return
+			}
 			cmd, idErr := s.requestFor(node, seconds)
 			if idErr != nil {
 				results[idx] = map[string]any{"error": map[string]any{"code": 503, "message": "sandbox identity unavailable"}}
@@ -438,12 +458,21 @@ func (s *sandboxGateway) e2bFork(w http.ResponseWriter, r *http.Request) {
 			cmd.TemplateID = ""
 			inst, rErr := node.service.RestoreSandbox(r.Context(), snap.ID, cmd)
 			if rErr != nil {
+				if needsOrphanReclaim(r.Context(), rErr) {
+					s.reclaimOrphanedExecution(node, cmd.ID)
+				}
 				status, msg := classifyForkError(rErr)
 				results[idx] = map[string]any{"error": map[string]any{"code": status, "message": msg}}
 				return
 			}
+			if r.Context().Err() != nil {
+				s.reclaimOrphanedExecution(node, cmd.ID)
+				results[idx] = map[string]any{"error": map[string]any{"code": 503, "message": "sandbox fork cancelled"}}
+				return
+			}
 			desc, ok := s.descriptor(inst, false)
 			if !ok {
+				s.reclaimOrphanedExecution(node, cmd.ID)
 				results[idx] = map[string]any{"error": map[string]any{"code": 502, "message": "sandbox runtime metadata unavailable"}}
 				return
 			}

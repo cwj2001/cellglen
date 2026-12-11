@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -537,4 +539,150 @@ func TestExpiredManagementLookupDoesNotWaitForPhysicalRemoval(t *testing.T) {
 	if _, stillLive := engine.live[id]; !stillLive {
 		t.Fatal("expiry classification depended on completed physical cleanup")
 	}
+}
+
+type hungCatalogService struct {
+	nodeagent.Service
+}
+
+func (h hungCatalogService) Instances(ctx context.Context, _ nodeagent.CatalogRequest) (nodeagent.InstancePage, error) {
+	<-ctx.Done()
+	return nodeagent.InstancePage{}, ctx.Err()
+}
+
+func TestCatalogBoundsOfflineLeaseExpiredNodeLatency(t *testing.T) {
+	f := newControllerHTTPFixtureWithCapacity(t, nil, 2, 2)
+	// Expire node-b's lease and replace its service with a hung implementation
+	// BEFORE creating a sandbox so creation lands on healthy node-a.
+	f.app.router.mu.Lock()
+	nodeB := f.app.router.byID["node-b"]
+	nodeB.seen = time.Now().Add(-2 * f.app.router.lease)
+	nodeB.service = hungCatalogService{Service: nodeB.service}
+	f.app.router.updateEligible(nodeB)
+	f.app.router.mu.Unlock()
+
+	created := f.create(http.StatusCreated)
+	id := created["sandboxID"].(string)
+
+	started := time.Now()
+	items, err := f.app.router.catalog(context.Background())
+	elapsed := time.Since(started)
+	if err != nil {
+		t.Fatalf("catalog returned error: %v", err)
+	}
+	if len(items) != 1 || items[0].ID != id {
+		t.Fatalf("expected healthy node-a sandbox %s, got %+v", id, items)
+	}
+	if elapsed >= time.Second {
+		t.Fatalf("lease-expired hung node stalled catalog for %s (want <%s)", elapsed, time.Second)
+	}
+}
+
+func TestReadyzReflectsRouterEligibilityAndSupersession(t *testing.T) {
+	f := newControllerHTTPFixtureWithCapacity(t, nil, 1, 2)
+	checkReady := func(wantCode int, wantReady bool, wantReason string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+		f.app.ServeHTTP(rec, req)
+		if rec.Code != wantCode {
+			t.Fatalf("GET /readyz status=%d want=%d body=%s", rec.Code, wantCode, rec.Body.String())
+		}
+		var body readinessStatus
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode /readyz: %v", err)
+		}
+		if body.Ready != wantReady || body.Reason != wantReason {
+			t.Fatalf("/readyz=%+v want ready=%t reason=%q", body, wantReady, wantReason)
+		}
+	}
+
+	// 1. Healthy eligible node -> 200 ready.
+	checkReady(http.StatusOK, true, "")
+
+	// 2. Lease expired -> 503 no_eligible_nodes (while /healthz still returns 204).
+	f.app.router.mu.Lock()
+	nodeA := f.app.router.byID["node-a"]
+	nodeA.seen = time.Now().Add(-2 * f.app.router.lease)
+	f.app.router.updateEligible(nodeA)
+	f.app.router.mu.Unlock()
+	checkReady(http.StatusServiceUnavailable, false, "no_eligible_nodes")
+
+	hz := httptest.NewRecorder()
+	f.app.ServeHTTP(hz, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if hz.Code != http.StatusNoContent {
+		t.Fatalf("/healthz=%d want 204", hz.Code)
+	}
+
+	// 3. Publication superseded -> 503 configuration_superseded.
+	f.app.router.mu.Lock()
+	f.app.router.blockPolicyNode(nodeA)
+	f.app.router.mu.Unlock()
+	checkReady(http.StatusServiceUnavailable, false, "configuration_superseded")
+}
+
+func TestPreviousAPIKeyAllowsZeroDowntimeRotation(t *testing.T) {
+	prevKey := "cg_previous_rotation_key_123456"
+	prevSum := sha256.Sum256([]byte(prevKey))
+	prevHex := hex.EncodeToString(prevSum[:])
+
+	f := newControllerHTTPFixtureConfigured(t, nil, 1, 2, func(cfg *Config) {
+		cfg.PreviousAPIKeySHA256 = prevHex
+	})
+
+	for _, tc := range []struct {
+		name string
+		key  string
+		want int
+	}{
+		{"primary", f.key, http.StatusOK},
+		{"previous", prevKey, http.StatusOK},
+		{"wrong", "cg_wrong_key", http.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/v2/sandboxes", nil)
+			req.Header.Set("X-API-KEY", tc.key)
+			f.app.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("key=%s status=%d want=%d body=%s", tc.name, rec.Code, tc.want, rec.Body.String())
+			}
+		})
+	}
+
+	badCfg := f.app.cfg
+	badCfg.PreviousAPIKeySHA256 = "not-a-valid-sha256"
+	if _, err := NormalizeConfigFields(badCfg); err == nil {
+		t.Fatal("expected NormalizeConfigFields to reject malformed previousApiKeySha256")
+	}
+}
+
+func TestAdminNodeSandboxesReturnsSingleNodeItems(t *testing.T) {
+	f := newControllerHTTPFixtureWithCapacity(t, nil, 2, 2)
+	c1 := f.create(http.StatusCreated)
+	c2 := f.create(http.StatusCreated)
+	id1 := c1["sandboxID"].(string)
+	id2 := c2["sandboxID"].(string)
+
+	gotA := f.request(f.admin, http.MethodGet, "/internal/nodes/node-a/sandboxes", "", nil, http.StatusOK)
+	gotB := f.request(f.admin, http.MethodGet, "/internal/nodes/node-b/sandboxes", "", nil, http.StatusOK)
+	if gotA["nodeId"] != "node-a" || gotB["nodeId"] != "node-b" {
+		t.Fatalf("unexpected nodeId: a=%v b=%v", gotA["nodeId"], gotB["nodeId"])
+	}
+	itemsA := gotA["items"].([]any)
+	itemsB := gotB["items"].([]any)
+	if len(itemsA) != 1 || len(itemsB) != 1 {
+		t.Fatalf("expected 1 sandbox per node, got a=%d b=%d", len(itemsA), len(itemsB))
+	}
+	seen := map[string]bool{
+		itemsA[0].(map[string]any)["sandboxID"].(string): true,
+		itemsB[0].(map[string]any)["sandboxID"].(string): true,
+	}
+	if !seen[id1] || !seen[id2] {
+		t.Fatalf("node sandboxes missing created IDs: seen=%v want %s,%s", seen, id1, id2)
+	}
+
+	// Unknown node -> 404; non-controller cert -> 403.
+	f.request(f.admin, http.MethodGet, "/internal/nodes/missing-node/sandboxes", "", nil, http.StatusNotFound)
+	f.request(f.nodeClients[0], http.MethodGet, "/internal/nodes/node-a/sandboxes", "", nil, http.StatusForbidden)
 }

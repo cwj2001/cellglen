@@ -61,8 +61,10 @@ func renderEnvelopeHint(out, diag io.Writer, mode string, r envelope, hint strin
 // Returns (true, err) if handled; (false, nil) to fall back to generic output.
 func renderTableData(out io.Writer, command string, data any) (bool, error) {
 	switch command {
-	case "sandbox list":
+	case "sandbox list", "node sandboxes":
 		return renderSandboxListTable(out, data)
+	case "snapshot list":
+		return renderSnapshotListTable(out, data)
 	case "sandbox get":
 		return renderSandboxGetTable(out, data)
 	case "template list":
@@ -151,6 +153,46 @@ func renderSandboxListTable(out io.Writer, data any) (bool, error) {
 		started := orDash(mapStr(row, "startedAt"))
 		end := orDash(mapStr(row, "endAt"))
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", id, tpl, state, started, end)
+	}
+	_ = tw.Flush()
+	if next := mapStr(m, "nextToken"); next != "" {
+		fmt.Fprintf(&b, "\nNext token: %s\n", next)
+	}
+	_, err := io.WriteString(out, b.String())
+	return true, err
+}
+
+func renderSnapshotListTable(out io.Writer, data any) (bool, error) {
+	m, ok := data.(map[string]any)
+	if !ok {
+		return false, nil
+	}
+	items, ok := m["items"].([]any)
+	if !ok {
+		return false, nil
+	}
+	var b strings.Builder
+	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "SNAPSHOT_ID\tNAMES")
+	for _, raw := range items {
+		row, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		id := orDash(mapStr(row, "snapshotID"))
+		names := "-"
+		if rawNames, ok := row["names"].([]any); ok && len(rawNames) > 0 {
+			parts := make([]string, 0, len(rawNames))
+			for _, n := range rawNames {
+				if s, ok := n.(string); ok && s != "" {
+					parts = append(parts, s)
+				}
+			}
+			if len(parts) > 0 {
+				names = strings.Join(parts, ",")
+			}
+		}
+		fmt.Fprintf(tw, "%s\t%s\n", id, names)
 	}
 	_ = tw.Flush()
 	if next := mapStr(m, "nextToken"); next != "" {
@@ -274,7 +316,7 @@ func renderNodeListTable(out io.Writer, data any) (bool, error) {
 	})
 	var b strings.Builder
 	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tADDRESS\tSTATE\tINSTANCES\tINCARNATION")
+	fmt.Fprintln(tw, "ID\tADDRESS\tSTATE\tHEALTH\tINSTANCES\tTEMPLATES\tINCARNATION")
 	for _, row := range rows {
 		id := orDash(mapStr(row, "id"))
 		addr := mapStr(row, "address")
@@ -282,6 +324,16 @@ func renderNodeListTable(out io.Writer, data any) (bool, error) {
 			addr = "local"
 		}
 		state := orDash(mapStr(row, "state"))
+		health := "-"
+		if leaseFresh, ok := row["leaseFresh"].(bool); ok {
+			if !leaseFresh {
+				health = "offline"
+			} else if accepting, hasAcc := row["accepting"].(bool); hasAcc && !accepting && state != "draining" {
+				health = "full"
+			} else {
+				health = "online"
+			}
+		}
 		active, hasActive := mapInt(row, "activeInstances")
 		maxInst, hasMax := mapInt(row, "maxInstances")
 		instances := "-"
@@ -291,8 +343,22 @@ func renderNodeListTable(out io.Writer, data any) (bool, error) {
 		case hasMax:
 			instances = fmt.Sprintf("0/%d", maxInst)
 		}
+		templates := "-"
+		if rawTpls, ok := row["readyTemplates"].([]any); ok && len(rawTpls) > 0 {
+			names := make([]string, 0, len(rawTpls))
+			for _, t := range rawTpls {
+				if s, ok := t.(string); ok && s != "" {
+					names = append(names, s)
+				}
+			}
+			if len(names) > 0 {
+				templates = strings.Join(names, ",")
+			}
+		} else if tpl := mapStr(row, "templateId"); tpl != "" {
+			templates = tpl
+		}
 		inc := orDash(mapStr(row, "incarnation"))
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", id, addr, state, instances, inc)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", id, addr, state, health, instances, templates, inc)
 	}
 	_ = tw.Flush()
 	_, err := io.WriteString(out, b.String())

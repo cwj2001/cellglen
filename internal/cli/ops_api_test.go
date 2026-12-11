@@ -11,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http"
@@ -307,6 +308,130 @@ func TestNodeDrainReadyAndActionAPIs(t *testing.T) {
 	exit, _, _ = h.runJSON("node", "action", "../bad")
 	if exit != 2 {
 		t.Fatalf("node action invalid id exit=%d want 2", exit)
+	}
+}
+
+func TestNodeListHealthAndDrainWait(t *testing.T) {
+	// 1. Verify renderNodeListTable surfaces online/offline/full health and readyTemplates.
+	var tbl bytes.Buffer
+	ok, err := renderTableData(&tbl, "node list", []any{
+		map[string]any{"id": "w1", "address": "https://10.0.0.1:9443", "state": "ready", "leaseFresh": true, "accepting": true, "activeInstances": float64(3), "maxInstances": float64(16), "readyTemplates": []any{"base", "python"}, "incarnation": "inc-1"},
+		map[string]any{"id": "w2", "address": "https://10.0.0.2:9443", "state": "ready", "leaseFresh": false, "accepting": true, "activeInstances": float64(5), "maxInstances": float64(16), "templateId": "base", "incarnation": "inc-2"},
+		map[string]any{"id": "w3", "address": "https://10.0.0.3:9443", "state": "ready", "leaseFresh": true, "accepting": false, "activeInstances": float64(16), "maxInstances": float64(16), "readyTemplates": []any{"base"}, "incarnation": "inc-3"},
+	})
+	if err != nil || !ok {
+		t.Fatalf("renderNodeListTable failed: ok=%v err=%v", ok, err)
+	}
+	got := tbl.String()
+	for _, want := range []string{"HEALTH", "TEMPLATES", "online", "offline", "full", "base,python"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("node list table missing %q:\n%s", want, got)
+		}
+	}
+
+	// 2. Verify node drain --wait polls until activeInstances == 0, fails fast on offline node, and honors timeout.
+	oldPoll := drainWaitPollInterval
+	drainWaitPollInterval = 10 * time.Millisecond
+	t.Cleanup(func() { drainWaitPollInterval = oldPoll })
+
+	var mu sync.Mutex
+	polls := 0
+	offline := false
+	stuckActive := false
+	h := newOpsHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/internal/nodes/node-1/policy":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"node-1","incarnation":"inc-42","revision":7,"state":"ready","maxInstances":8,"maxSnapshots":32}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/internal/nodes/node-1/drain":
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/internal/nodes":
+			polls++
+			active := 2
+			if !stuckActive && polls >= 3 {
+				active = 0
+			}
+			leaseFresh := !offline
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `[{"id":"node-1","state":"draining","leaseFresh":%t,"activeInstances":%d}]`, leaseFresh, active)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	// 2a. Succeeds once activeInstances drains to 0.
+	exit, env, _ := h.runJSON("node", "drain", "node-1", "--wait", "--wait-timeout", "2s")
+	if exit != 0 || env["status"] != "succeeded" {
+		t.Fatalf("node drain --wait failed: exit=%d env=%v", exit, env)
+	}
+	data := env["data"].(map[string]any)
+	if data["drained"] != true || data["activeInstances"] != float64(0) {
+		t.Fatalf("unexpected drain --wait data: %v", data)
+	}
+
+	// 2b. Offline node fails fast with node_offline_while_draining (does not wait full timeout).
+	mu.Lock()
+	offline = true
+	polls = 0
+	mu.Unlock()
+	exit, env, _ = h.runJSON("node", "drain", "node-1", "--wait", "--wait-timeout", "5s")
+	if exit != 8 || env["error"].(map[string]any)["code"] != "node_offline_while_draining" {
+		t.Fatalf("expected node_offline_while_draining exit 8, got exit=%d env=%v", exit, env)
+	}
+
+	// 2c. Stuck active instances hit drain_wait_timeout.
+	mu.Lock()
+	offline = false
+	stuckActive = true
+	polls = 0
+	mu.Unlock()
+	exit, env, _ = h.runJSON("node", "drain", "node-1", "--wait", "--wait-timeout", "80ms")
+	if exit != 8 || env["error"].(map[string]any)["code"] != "drain_wait_timeout" {
+		t.Fatalf("expected drain_wait_timeout exit 8, got exit=%d env=%v", exit, env)
+	}
+
+	// 2d. --wait rejected on node ready.
+	exit, _, _ = h.runJSON("node", "ready", "node-1", "--wait")
+	if exit != 2 {
+		t.Fatalf("expected exit 2 for --wait on node ready, got %d", exit)
+	}
+}
+
+func TestNodeSandboxesAndSnapshotListCLI(t *testing.T) {
+	var seenSnapQuery string
+	h := newOpsHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/internal/nodes/node-1/sandboxes":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"nodeId":"node-1","items":[{"sandboxID":"sbx_node1_a","templateID":"base","state":"running","startedAt":"2026-12-10T00:00:00Z","endAt":"2026-12-10T01:00:00Z"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/snapshots":
+			seenSnapQuery = r.URL.RawQuery
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Next-Token", "tok-next")
+			_, _ = w.Write([]byte(`[{"snapshotID":"snap_abc","names":["snap_abc"]}]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	// 1. cellglen node sandboxes node-1 (table output renders sandbox table).
+	var out, diag bytes.Buffer
+	exit := Run(context.Background(), []string{"--config", h.config, "node", "sandboxes", "node-1"}, bytes.NewReader(nil), &out, &diag)
+	if exit != 0 || !strings.Contains(out.String(), "sbx_node1_a") || !strings.Contains(out.String(), "ID") {
+		t.Fatalf("node sandboxes failed: exit=%d out=%s diag=%s", exit, out.String(), diag.String())
+	}
+
+	// 2. cellglen snapshot list --sandbox sbx_1 --limit 10 (table + nextToken).
+	out.Reset()
+	diag.Reset()
+	exit = Run(context.Background(), []string{"--config", h.config, "snapshot", "list", "--sandbox", "sbx_1", "--limit", "10"}, bytes.NewReader(nil), &out, &diag)
+	if exit != 0 || !strings.Contains(out.String(), "SNAPSHOT_ID") || !strings.Contains(out.String(), "snap_abc") || !strings.Contains(out.String(), "Next token: tok-next") {
+		t.Fatalf("snapshot list failed: exit=%d out=%s diag=%s", exit, out.String(), diag.String())
+	}
+	if !strings.Contains(seenSnapQuery, "sandboxID=sbx_1") || !strings.Contains(seenSnapQuery, "limit=10") {
+		t.Fatalf("unexpected snapshot list query: %q", seenSnapQuery)
 	}
 }
 

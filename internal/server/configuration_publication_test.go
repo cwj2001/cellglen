@@ -236,3 +236,76 @@ func TestPublicationHistoricalRetryDoesNotContactOwnersOrRestoreOldPolicy(t *tes
 		t.Fatalf("historical retry restored stale policy: view=%+v err=%v", view, err)
 	}
 }
+
+func TestForceOfflineNodeEvictionRequiresDrainingAndUnreachable(t *testing.T) {
+	var nodeBOffline atomic.Bool
+	f := newControllerHTTPFixtureWithCapacity(t, func(index int, next http.Handler) http.Handler {
+		if index != 1 {
+			return next
+		}
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if nodeBOffline.Load() {
+				http.Error(w, "node offline", http.StatusServiceUnavailable)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}, 2, 2)
+	ctx := context.Background()
+
+	// Create 2 sandboxes so both node-a and node-b have active work.
+	_ = f.create(http.StatusCreated)
+	_ = f.create(http.StatusCreated)
+
+	removedCfg := privatePublicationConfig(t, f.app.cfg)
+	removedCfg.Nodes = []core.NodeConfig{removedCfg.Nodes[0]}
+
+	// 1. While node-b is reachable with active sandboxes, --force-offline MUST refuse.
+	if _, err := PublishConfigurationWithOptions(ctx, removedCfg, 1, PublishOptions{ForceOfflineNodes: []string{"node-b"}}); !errors.Is(err, ErrForceOfflineNodeReachable) {
+		t.Fatalf("expected ErrForceOfflineNodeReachable for live busy node, got %v", err)
+	}
+
+	// 2. Make node-b unreachable.
+	nodeBOffline.Store(true)
+
+	// 2a. Without --force-offline, removal fails waiting for ownership proof.
+	if _, err := PublishConfiguration(ctx, removedCfg, 1); err == nil || !strings.Contains(err.Error(), "ownership proof unavailable") {
+		t.Fatalf("expected ownership proof unavailable without force-offline, got %v", err)
+	}
+
+	// 2b. With --force-offline BEFORE draining, removal fails with ErrForceOfflineNotDraining.
+	if _, err := PublishConfigurationWithOptions(ctx, removedCfg, 1, PublishOptions{ForceOfflineNodes: []string{"node-b"}}); !errors.Is(err, ErrForceOfflineNotDraining) {
+		t.Fatalf("expected ErrForceOfflineNotDraining before drain, got %v", err)
+	}
+
+	// 3. Drain node-b via controller admin API while node-b is ALREADY offline.
+	policyView, err := f.app.policy.db.ReadNodePolicy(ctx, "node-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	drainBody := identifiedNodePolicyBody(t, "drain-offline-b", desiredPolicy{
+		ID:           policyView.NodeID,
+		Incarnation:  policyView.Incarnation,
+		Revision:     int64(policyView.Policy.Version),
+		MaxInstances: policyView.Policy.MaxInstances,
+		MaxSnapshots: policyView.Policy.MaxSnapshots,
+	})
+	f.request(f.admin, http.MethodPost, "/internal/nodes/node-b/drain", drainBody, nil, http.StatusNoContent)
+
+	// 4. Now --force-offline succeeds and removes node-b from PG.
+	receipt, err := PublishConfigurationWithOptions(ctx, removedCfg, 1, PublishOptions{ForceOfflineNodes: []string{"node-b"}})
+	if err != nil || receipt.Revision != 2 {
+		t.Fatalf("force-offline eviction of drained dead node failed: receipt=%+v err=%v", receipt, err)
+	}
+	policy, err := openClusterPolicy(ctx, removedCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer policy.Close()
+	if _, err := policy.db.Node(ctx, "node-b"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("evicted node-b still in PG: %v", err)
+	}
+	if _, err := policy.db.Node(ctx, "node-a"); err != nil {
+		t.Fatalf("healthy node-a missing after node-b eviction: %v", err)
+	}
+}

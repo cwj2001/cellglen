@@ -536,3 +536,133 @@ func TestE2BCompatCoreRoutes(t *testing.T) {
 		t.Fatalf("kill = %d, want 204", resp.StatusCode)
 	}
 }
+
+type orphanReclaimMock struct {
+	nodeagent.Service
+	mu         sync.Mutex
+	createErr  error
+	onCreate   func()
+	createdIDs []string
+	removedIDs []string
+}
+
+func (m *orphanReclaimMock) Create(ctx context.Context, q nodeagent.CreateRequest) (core.Instance, error) {
+	m.mu.Lock()
+	m.createdIDs = append(m.createdIDs, q.ID)
+	err := m.createErr
+	cb := m.onCreate
+	m.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+	if err != nil {
+		return core.Instance{}, err
+	}
+	inst := core.Instance{ID: q.ID, TemplateID: q.TemplateID, State: "running", AccessToken: strings.Repeat("t", 32)}
+	return inst, nil
+}
+
+func (m *orphanReclaimMock) Remove(_ context.Context, id string) error {
+	m.mu.Lock()
+	m.removedIDs = append(m.removedIDs, id)
+	m.mu.Unlock()
+	return nil
+}
+
+func TestAnonymousCreateFailureAndAbortReclaimsOrphan(t *testing.T) {
+	tests := []struct {
+		name        string
+		err         error
+		cancelMid   bool
+		wantReclaim bool
+		wantStatus  int
+	}{
+		{
+			name:        "post-boot-uncleaned-failure-reclaims",
+			err:         &nodeagent.Error{Code: "execution_failed", Pending: true, Started: true, Cleaned: false},
+			wantReclaim: true,
+			wantStatus:  http.StatusBadGateway,
+		},
+		{
+			name:        "pre-admission-refusal-does-not-reclaim",
+			err:         &nodeagent.Error{Code: "node_capacity", Cleaned: true},
+			wantReclaim: false,
+			wantStatus:  http.StatusServiceUnavailable,
+		},
+		{
+			name:        "post-boot-already-cleaned-does-not-reclaim",
+			err:         &nodeagent.Error{Code: "execution_failed", Started: true, Cleaned: true},
+			wantReclaim: false,
+			wantStatus:  http.StatusBadGateway,
+		},
+		{
+			name:        "client-abort-after-create-success-reclaims",
+			err:         nil,
+			cancelMid:   true,
+			wantReclaim: true,
+			wantStatus:  http.StatusOK,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			router := newExecutionRouter(time.Minute)
+			node := checkpointHTTPNode("node-a", &checkpointHTTPAuthority{})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			mock := &orphanReclaimMock{createErr: tc.err}
+			if tc.cancelMid {
+				mock.onCreate = cancel
+			}
+			node.service = mock
+			if err := router.install(node); err != nil {
+				t.Fatal(err)
+			}
+			gw := &sandboxGateway{
+				router: router,
+				cfg:    Config{ManagementBodyTimeoutSeconds: 2, TemplateID: "template", DefaultTimeoutSeconds: 30, MaxTimeoutSeconds: 60},
+			}
+			srv := httptest.NewServer(gw.managementInput(gw.create))
+			defer srv.Close()
+			if tc.cancelMid {
+				// Use a handler wrapper so cancel happens on the server's request context.
+				srv.Close()
+				srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					rctx, rcancel := context.WithCancel(r.Context())
+					mock.mu.Lock()
+					mock.onCreate = rcancel
+					mock.mu.Unlock()
+					gw.managementInput(gw.create)(w, r.WithContext(rctx))
+				}))
+				defer srv.Close()
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/v2/sandboxes", strings.NewReader(`{"templateID":"template","storageMode":"none"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if !tc.cancelMid && resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status=%d want=%d body=%s", resp.StatusCode, tc.wantStatus, body)
+			}
+			mock.mu.Lock()
+			created := append([]string(nil), mock.createdIDs...)
+			removed := append([]string(nil), mock.removedIDs...)
+			mock.mu.Unlock()
+			if len(created) != 1 {
+				t.Fatalf("expected 1 create call, got %d", len(created))
+			}
+			if tc.wantReclaim {
+				if len(removed) != 1 || removed[0] != created[0] {
+					t.Fatalf("expected orphan %q to be reclaimed, removed=%v", created[0], removed)
+				}
+			} else if len(removed) != 0 {
+				t.Fatalf("unexpected reclaim for %s: removed=%v", tc.name, removed)
+			}
+		})
+	}
+}

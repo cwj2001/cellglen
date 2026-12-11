@@ -273,6 +273,8 @@ func healthyDoctorEnv(t *testing.T, initDir string) (doctorEnv, map[string]fileM
 	}
 	files := map[string][]byte{
 		"/proc/sys/fs/protected_hardlinks":                        []byte("1\n"),
+		"/proc/sys/net/ipv4/ip_forward":                           []byte("1\n"),
+		"/proc/sys/net/ipv4/ip_local_port_range":                  []byte("32768\t60999\n"),
 		"/etc/cellglen/vmm-helper.json":                           helperCfgBytes,
 		filepath.Join(initDir, "config", "vmm-helper.json"):       helperCfgBytes,
 		filepath.Join(initDir, "config", "sandboxd.json"):         sandboxdBytes,
@@ -330,11 +332,11 @@ func TestDoctorHealthyAndFailingStates(t *testing.T) {
 		t.Fatalf("init failed: %s %s", out.String(), diag.String())
 	}
 
-	// 1. All checks pass (with --dir: 13 checks including host_forward_policy; without --dir: 12 checks, probing jc.Home for reflink).
+	// 1. All checks pass (with --dir: 15 checks including host_forward_policy, host_ip_forward, port_range_overlap; without --dir: 13 checks).
 	env, _, _, _ := healthyDoctorEnv(t, initDir)
 	res := executeDoctor(doctorOptions{dir: initDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, env)
-	if !res.OK || res.Failed != 0 || res.Warned != 0 || res.Passed != 13 {
-		t.Fatalf("expected all 13 checks passing, got %+v", res)
+	if !res.OK || res.Failed != 0 || res.Warned != 0 || res.Passed != 15 {
+		t.Fatalf("expected all 15 checks passing, got %+v", res)
 	}
 	var probedNoDir string
 	envNoDir, _, _, _ := healthyDoctorEnv(t, initDir)
@@ -343,15 +345,15 @@ func TestDoctorHealthyAndFailingStates(t *testing.T) {
 		return nil
 	}
 	resNoDir := executeDoctor(doctorOptions{helperConfig: "/etc/cellglen/vmm-helper.json"}, envNoDir)
-	if !resNoDir.OK || resNoDir.Failed != 0 || resNoDir.Warned != 0 || resNoDir.Passed != 12 {
-		t.Fatalf("expected all 12 no-dir checks passing, got %+v", resNoDir)
+	if !resNoDir.OK || resNoDir.Failed != 0 || resNoDir.Warned != 0 || resNoDir.Passed != 13 {
+		t.Fatalf("expected all 13 no-dir checks passing, got %+v", resNoDir)
 	}
 	wantHome := filepath.Join(initDir, "home")
 	if probedNoDir != wantHome {
 		t.Fatalf("doctor without --dir probed %q for reflink, want jc.Home %q", probedNoDir, wantHome)
 	}
 	var tbl bytes.Buffer
-	if err := writeDoctorTable(&tbl, res); err != nil || !strings.Contains(tbl.String(), "13 passed, 0 warnings, 0 failed") {
+	if err := writeDoctorTable(&tbl, res); err != nil || !strings.Contains(tbl.String(), "15 passed, 0 warnings, 0 failed") {
 		t.Fatalf("unexpected doctor table: %v\n%s", err, tbl.String())
 	}
 
@@ -1155,11 +1157,24 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 	nodeFiles[filepath.Join(nodeDir, "config", "vmm-helper.json")] = nodeHelperBytes
 	nodeFiles["/etc/cellglen/vmm-helper.json"] = nodeHelperBytes
 	nodeMetas[filepath.Join(nodeDir, "config", "node-agent.json")] = fileMeta{Exists: true, IsReg: true, Mode: 0600}
+	for _, tf := range []struct {
+		rel  string
+		mode os.FileMode
+	}{
+		{"tls/node.crt", 0644},
+		{"tls/node.key", 0600},
+		{"tls/cluster-ca.crt", 0644},
+	} {
+		p := filepath.Join(nodeDir, filepath.FromSlash(tf.rel))
+		raw, _ := os.ReadFile(p)
+		nodeFiles[p] = raw
+		nodeMetas[p] = fileMeta{Exists: true, IsReg: true, Mode: tf.mode}
+	}
 	cg := nodeMetas["/sys/fs/cgroup/cellglen-workload"]
 	cg.UID = 1000
 	nodeMetas["/sys/fs/cgroup/cellglen-workload"] = cg
 	nodeDoc := executeDoctor(doctorOptions{dir: nodeDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, nodeDocEnv)
-	if !nodeDoc.OK || nodeDoc.Role != "node-agent" || nodeDoc.Failed != 0 || nodeDoc.Passed != 13 {
+	if !nodeDoc.OK || nodeDoc.Role != "node-agent" || nodeDoc.Failed != 0 || nodeDoc.Passed != 16 {
 		t.Fatalf("node-agent doctor failed: %+v", nodeDoc)
 	}
 }
@@ -1228,8 +1243,8 @@ func TestDoctorEgressBrokerSecretFilePermissionsCheck(t *testing.T) {
 	metas[secretPath] = fileMeta{Exists: true, IsReg: true, Mode: 0600, UID: uint32(os.Geteuid())}
 	metas[caPath] = fileMeta{Exists: true, IsReg: true, Mode: 0644, UID: 0}
 	res := executeDoctor(doctorOptions{dir: initDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, env)
-	if !res.OK || res.Failed != 0 || res.Passed != 14 {
-		t.Fatalf("expected healthy doctor with egress_broker to pass 14 checks, got %+v", res)
+	if !res.OK || res.Failed != 0 || res.Passed != 16 {
+		t.Fatalf("expected healthy doctor with egress_broker to pass 16 checks, got %+v", res)
 	}
 	foundPass := false
 	for _, c := range res.Checks {

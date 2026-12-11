@@ -163,6 +163,8 @@ func (s selectionRejectedCreate) Create(context.Context, nodeagent.CreateRequest
 	return core.Instance{}, s.err
 }
 
+func (s selectionRejectedCreate) Remove(context.Context, string) error { return nil }
+
 func TestSelectionIdentityAndOrdinaryFailureRetireWork(t *testing.T) {
 	for _, test := range []struct {
 		name     string

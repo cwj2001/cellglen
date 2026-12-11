@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 var identifier = regexp.MustCompile(`^(?:[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}|tpl-[0-9a-f]{64})$`)
@@ -31,11 +32,13 @@ var environmentKey = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,127}$`)
 // sandboxGateway receives execution authority only. Its handlers cannot call
 // PostgreSQL: administrative cluster policy belongs to the outer Server.
 type sandboxGateway struct {
-	cfg        Config
-	router     *executionRouter
-	bindings   map[string]core.Storage
-	secrets    *secretVault
-	apiKeyHash [32]byte
+	cfg            Config
+	router         *executionRouter
+	bindings       map[string]core.Storage
+	secrets        *secretVault
+	apiKeyHash     [32]byte
+	prevAPIKeyHash [32]byte
+	hasPrevAPIKey  bool
 }
 type Server struct {
 	*sandboxGateway
@@ -67,6 +70,10 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	s := &Server{sandboxGateway: &sandboxGateway{cfg: cfg, bindings: make(map[string]core.Storage, len(cfg.StorageBindings))}, observeDone: make(chan struct{})}
 	// Field normalization has already validated the complete digest.
 	_, _ = hex.Decode(s.apiKeyHash[:], []byte(cfg.APIKeySHA256))
+	if cfg.PreviousAPIKeySHA256 != "" {
+		_, _ = hex.Decode(s.prevAPIKeyHash[:], []byte(cfg.PreviousAPIKeySHA256))
+		s.hasPrevAPIKey = true
+	}
 	for _, binding := range cfg.StorageBindings {
 		s.bindings[binding.ID] = binding.Storage
 	}
@@ -121,8 +128,10 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	s.registerDiagnosticRoutes(mux)
 	mux.HandleFunc("POST /v1/sandboxes/{id}/storage/refresh", s.api(s.refreshStorage))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	mux.HandleFunc("GET /readyz", s.readyz)
 	mux.HandleFunc("POST /internal/nodes/heartbeat", s.managementInput(s.heartbeat))
 	mux.HandleFunc("GET /internal/nodes", s.adminNodes)
+	mux.HandleFunc("GET /internal/nodes/{id}/sandboxes", s.adminNodeSandboxes)
 	mux.HandleFunc("GET /internal/nodes/{id}/policy", s.adminNodePolicy)
 	mux.HandleFunc("POST /internal/nodes/{id}/drain", s.managementInput(s.adminNodeState))
 	mux.HandleFunc("POST /internal/nodes/{id}/ready", s.managementInput(s.adminNodeState))
@@ -191,6 +200,15 @@ func (s *sandboxGateway) managementInput(next http.HandlerFunc) http.HandlerFunc
 		next(w, managementjson.WithAllowance(r, allowance))
 	}
 }
+func (s *Server) readyz(w http.ResponseWriter, _ *http.Request) {
+	status := s.router.readiness()
+	code := http.StatusOK
+	if !status.Ready {
+		code = http.StatusServiceUnavailable
+	}
+	writeJSON(w, code, status)
+}
+
 func (s *sandboxGateway) api(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		values := r.Header.Values("X-API-KEY")
@@ -199,7 +217,11 @@ func (s *sandboxGateway) api(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		digest := sha256.Sum256([]byte(values[0]))
-		if subtle.ConstantTimeCompare(digest[:], s.apiKeyHash[:]) != 1 {
+		ok := subtle.ConstantTimeCompare(digest[:], s.apiKeyHash[:]) == 1
+		if !ok && s.hasPrevAPIKey {
+			ok = subtle.ConstantTimeCompare(digest[:], s.prevAPIKeyHash[:]) == 1
+		}
+		if !ok {
 			reject(w, 401, "invalid API key")
 			return
 		}
@@ -476,10 +498,17 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		command.DynamicCredentials = nil
 		complete()
 		if err == nil {
+			if r.Context().Err() != nil {
+				s.reclaimOrphanedExecution(node, command.ID)
+				return
+			}
 			s.writeDescriptor(w, 201, instance, false, "create:"+command.OperationID)
 			return
 		}
 		if !nodeagent.NotAccepted(err) {
+			if needsOrphanReclaim(r.Context(), err) {
+				s.reclaimOrphanedExecution(node, command.ID)
+			}
 			s.creationError(w, err)
 			return
 		}
@@ -640,10 +669,59 @@ func (s *sandboxGateway) restore(w http.ResponseWriter, r *http.Request) {
 	}
 	instance, err := node.service.RestoreSandbox(r.Context(), r.PathValue("id"), command)
 	if err != nil {
+		if needsOrphanReclaim(r.Context(), err) {
+			s.reclaimOrphanedExecution(node, command.ID)
+		}
 		s.creationError(w, err)
 		return
 	}
+	if r.Context().Err() != nil {
+		s.reclaimOrphanedExecution(node, command.ID)
+		return
+	}
 	s.writeDescriptor(w, 201, instance, false, "restore:"+command.OperationID)
+}
+
+func needsOrphanReclaim(reqCtx context.Context, err error) bool {
+	if err == nil || nodeagent.NotAccepted(err) {
+		return false
+	}
+	var execution *nodeagent.Error
+	if errors.As(err, &execution) {
+		if execution.Cleaned && !execution.Pending {
+			return false
+		}
+		// Node explicitly reported startup failure (not a lost reply to a live VM).
+		if execution.Code == "execution_failed" {
+			return true
+		}
+	}
+	// Only reclaim an uncertain/transport-errored anonymous create when the
+	// caller itself cancelled or disconnected; a lost node reply while the
+	// caller is still active retains the original handle for inspection.
+	return reqCtx.Err() != nil
+}
+
+// reclaimOrphanedExecution cleans up an anonymous-ID sandbox whose caller will
+// never receive its ID (post-admission startup failure or client disconnect).
+// Explicit-ID durable APIs (/v1/create-intents, /v1/checkpoints/.../restore)
+// return the ID to callers and manage custody separately.
+func (s *sandboxGateway) reclaimOrphanedExecution(node *executionNode, id string) {
+	if node == nil || node.service == nil || id == "" {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	_ = node.service.Remove(cleanupCtx, id)
+}
+
+func (s *sandboxGateway) reclaimOrphanedSnapshot(node *executionNode, id string) {
+	if node == nil || node.service == nil || id == "" {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	_ = node.service.RemoveSnapshot(cleanupCtx, id)
 }
 func (s *sandboxGateway) refreshStorage(w http.ResponseWriter, r *http.Request) {
 	if err := emptyBody(w, r); err != nil {

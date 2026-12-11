@@ -48,7 +48,7 @@ func expectedSuccess(r lifecycleRequest, status int, data any) bool {
 	if expected == 204 {
 		return data == nil
 	}
-	if command == "sandbox list" {
+	if command == "sandbox list" || command == "snapshot list" {
 		_, ok := data.([]any)
 		return ok
 	}

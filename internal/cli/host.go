@@ -674,7 +674,7 @@ func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (
 	cpuMaxLine := fmt.Sprintf("%d %d", parentQuotaUS, periodUS)
 	backingParent := jailCfg.StateDir + "-private"
 	backingState := filepath.Join(backingParent, "state")
-	sudoersRule := fmt.Sprintf("# Managed by cellglen host setup: NOPASSWD ONLY for vmm-helper (never cellglen)\n#%d ALL=(root) NOPASSWD: %s\n", jailCfg.NodeUID, helperBinPath)
+	sudoersRule := fmt.Sprintf("# Managed by cellglen host setup: NOPASSWD ONLY for vmm-helper (never cellglen)\nDefaults:#%d !syslog, !pam_session\n#%d ALL=(root) NOPASSWD: %s\n", jailCfg.NodeUID, jailCfg.NodeUID, helperBinPath)
 
 	policyActionDesc := "publish " + env.jailConfigPath + " atomically in-process (drained policy-replace)"
 	policyCmd := "cellglen host policy-apply --file " + helperCfgSrc

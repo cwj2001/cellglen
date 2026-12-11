@@ -141,10 +141,31 @@ func publicationInfo(ctx context.Context, cfg Config, node core.NodeConfig, inca
 	return observe(info.Owner.Incarnation)
 }
 
+// ErrForceOfflineNotDraining is returned when --force-offline removal is requested
+// for an unreachable node that has not first been drained in PostgreSQL.
+var ErrForceOfflineNotDraining = errors.New("force-offline removal requires node to be drained first")
+
+// ErrForceOfflineNodeReachable is returned when --force-offline removal is requested
+// for a node that is still reachable and reports active sandboxes.
+var ErrForceOfflineNodeReachable = errors.New("force-offline node is still reachable with active sandboxes")
+
+// PublishOptions configures administrative overrides for explicit configuration publication.
+type PublishOptions struct {
+	// ForceOfflineNodes names nodes being removed that may bypass live quiescence
+	// proof only when unreachable and already in draining state in PostgreSQL.
+	ForceOfflineNodes []string
+}
+
 // PublishConfiguration performs explicit stopped-coordinated maintenance. It
 // opens only the policy store and authenticated node clients, never a controller
 // runtime. A nonzero receipt remains authoritative even if registration fails.
 func PublishConfiguration(ctx context.Context, cfg Config, expectedRevision uint64) (store.ConfigurationPublication, error) {
+	return PublishConfigurationWithOptions(ctx, cfg, expectedRevision, PublishOptions{})
+}
+
+// PublishConfigurationWithOptions publishes cluster configuration with optional
+// explicit administrative overrides such as --force-offline eviction of dead drained nodes.
+func PublishConfigurationWithOptions(ctx context.Context, cfg Config, expectedRevision uint64, opts PublishOptions) (store.ConfigurationPublication, error) {
 	var receipt store.ConfigurationPublication
 	var err error
 	cfg, err = NormalizeConfigFields(cfg)
@@ -198,6 +219,18 @@ func PublishConfiguration(ctx context.Context, cfg Config, expectedRevision uint
 	for _, n := range cfg.Nodes {
 		wanted[n.ID] = n
 	}
+	forceOffline := make(map[string]struct{}, len(opts.ForceOfflineNodes))
+	if !recovery {
+		for _, id := range opts.ForceOfflineNodes {
+			if id == "" {
+				continue
+			}
+			if _, stillWanted := wanted[id]; stillWanted {
+				return receipt, fmt.Errorf("force-offline node %s is still present in target configuration", id)
+			}
+			forceOffline[id] = struct{}{}
+		}
+	}
 	var proofs []store.NodeProof
 	if !recovery {
 		for _, old := range previous {
@@ -208,6 +241,7 @@ func PublishConfiguration(ctx context.Context, cfg Config, expectedRevision uint
 			if old.Address == "" {
 				return receipt, errors.New("local node profile change requires stopped migration")
 			}
+			_, allowForceOffline := forceOffline[old.ID]
 			client, e := remoteOwnerClient(cfg, old.NodeConfig, core.ExecutionOwner{NodeID: old.ID, Incarnation: old.Incarnation, Generation: 1})
 			if e != nil {
 				return receipt, e
@@ -217,10 +251,23 @@ func PublishConfiguration(ctx context.Context, cfg Config, expectedRevision uint
 			cancel()
 			client.Close()
 			if e != nil {
+				if !exists && allowForceOffline {
+					if old.State != core.NodeDraining {
+						return receipt, fmt.Errorf("%w: node %s is in state %q", ErrForceOfflineNotDraining, old.ID, old.State)
+					}
+					proofs = append(proofs, store.NodeProof{
+						Owner:        core.ExecutionOwner{NodeID: old.ID, Incarnation: old.Incarnation, Generation: 1},
+						ForceOffline: true,
+					})
+					continue
+				}
 				return receipt, errors.New("old node ownership proof unavailable")
 			}
 			if e = validateNodeInfo(old.NodeConfig, info, cfg.ClusterID); e != nil {
 				return receipt, e
+			}
+			if !exists && allowForceOffline && !info.Quiescent {
+				return receipt, fmt.Errorf("%w: node %s still has active sandboxes", ErrForceOfflineNodeReachable, old.ID)
 			}
 			proofs = append(proofs, configurationNodeProof(info))
 		}
