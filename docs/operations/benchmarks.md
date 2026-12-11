@@ -1,8 +1,8 @@
 # Benchmarks, capacity sizing, and measured bottlenecks
 
-This page records verified **CellGlen v0.1.0** single-node performance, density, extreme-concurrency, and long-running soak benchmarks measured on a real Linux KVM host. Every table below contains only validated runs with full zero-leak teardown verification — no synthetic projections or invalid trial runs are included.
+This page records verified **CellGlen v0.1.0** single-node performance, density, extreme-concurrency, and long-running soak benchmarks measured on a real Linux KVM host, together with every optimization already landed in v0.1.0 and a complete code- and kernel-level bottleneck catalog for v0.2.
 
-Use these baselines both for v0.1.0 capacity planning and as an apples-to-apples reference for future v0.2 optimizations.
+Every table below contains only validated runs with full zero-leak teardown verification — no synthetic projections or invalid trial runs are included.
 
 ## Test environment
 
@@ -19,14 +19,15 @@ Use these baselines both for v0.1.0 capacity planning and as an apples-to-apples
 
 ## 1. Maximum stable single-node density (step-climb benchmark)
 
-Two workload profiles were climbed on commit `9721fcc4` (and `578ea17f` for the active working-set profile) until hitting either the configured `1,000`-VM target or the `measured-headroom` 4 GiB safety floor.
+Two workload profiles were climbed until hitting either the configured `1,000`-VM target or the `measured-headroom` 4 GiB safety floor.
 
 ### Profile A: Idle / light-agent microVMs (`0 → 1,000` live microVMs)
 
 - **Peak sustained density**: **`1,000 / 1,000` live Firecracker microVMs** on one 16c / 31.8 GiB (`Swap = 0`) node (`RAM used = 26.4 GiB`, `4.7 GiB` free, `dmesg_err = 0`).
-- **Total 0 → 1,000 ramp time**: **`369.1s` (6m 09s)** in 16-way concurrent waves (`999 / 1,000` first-try creates; the single `502` at `600 → 700` was traced to the synchronous `egress-audit.sqlite` write probe documented in [Bottleneck #3](#_3-synchronous-audit-persistence-probe-on-every-startup)).
+- **Baseline 0 → 1,000 ramp (`9721fcc4`)**: **`369.1s` (6m 09s)** in 16-way concurrent waves (`999 / 1,000` first-try creates; the single `502` at `600 → 700` was caused by the `100 ms` `egress-audit.sqlite` persistence probe).
+- **Post-surgical re-verification (`ca26a8e9`: `KillSlot` + `reserveNetwork` cache + `1s` / `_busy_timeout=1000` audit probe)**: **`1,000 / 1,000` server-side creates with `0` failures and `0` controller warnings** (eliminating the `egress_audit_unavailable` `502`), `180 / 180` 3-minute hold probes PASS (`P95 = 261–342 ms`), full zero-leak teardown (`fc = 0, netns = 0, cgv = 0, vmnat = 0, ctrl_fds = 23`). Drain wall time remained `~335–341s`, which led directly to kernel CPU profiling and pinpointing the Linux `netns` / `/run/netns` mount-table bottleneck in [Section 6](#_6-pinpointed-bottleneck-map-v0-2-optimization-roadmap).
 - **3-minute steady hold at 1,000 live microVMs**: 6/6 rounds × 30-way random `exec` probes = **`180 / 180` PASS** (`P95 = 257–349 ms`, `fc = 1,000`, `dmesg = 0`).
-- **Full teardown & zero-leak audit**: `deleted = 1,000` in `335.1s` → `fc = 0`, `vmm-helper = 0`, `netns = 0`, `cgv = 0`, `cg_children = 0`, `vmnat_elems = 0`, `nft_chains = 1`, `controller_fds = 23`, `RAM used = 3.5 GiB` (`avail = 28.3 GiB`).
+- **Full teardown & zero-leak audit**: `deleted = 1,000` in `335.1s` (`9721fcc4`) / `341.4s` (re-verification) → `fc = 0`, `vmm-helper = 0`, `netns = 0`, `cgv = 0`, `cg_children = 0`, `vmnat_elems = 0`, `nft_chains = 1`, `controller_fds = 23`, `RAM used = 3.5 GiB` (`avail = 28.3 GiB`).
 
 | Live VMs | +100 step time | Throughput | Create P95 | `Sandbox.list` | 50-way `exec` (P50 / P95) | Host RAM used / avail | `firecracker` PSS (avg) | `vmm-helper` PSS (`proxy` + `audit`) | `dmesg` |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -115,7 +116,7 @@ Each tier starts from a clean `0`-VM node and fires `C` simultaneous `POST /v2/s
 | **`files.write` + `files.read`** (64 KiB) | `200` | **`200 / 200`** | `0.73s` | **`274.0 rt/s`** | `582 / 694 / 708 ms` | Prior run: `298.5 rt/s` |
 | **TLS Credential Broker HTTPS** | `32` | `32 / 32` | `0.89s` | `36.0 ops/s` | `824 / 888 / 891 ms` | Wildcard `*.mock.test` dynamic header injection |
 | **TLS Credential Broker HTTPS** | `64` | **`64 / 64`** | `0.94s` | **`68.1 ops/s`** | `485 / 925 / 934 ms` | Wildcard `*.mock.test` dynamic header injection |
-| **TLS Credential Broker HTTPS** | `128` | `64 / 128` | `0.43s` | `148.8 ops/s` | `361 / 421 / 424 ms` | Excess 64 cleanly rejected (`503`) by default `maxConcurrentGuestRequests = 64` (see [Bottleneck #5](#_5-default-maxconcurrentguestrequests-64-on-high-density-nodes)) |
+| **TLS Credential Broker HTTPS** | `128` | `64 / 128` | `0.43s` | `148.8 ops/s` | `361 / 421 / 424 ms` | Excess 64 cleanly rejected (`503`) by default `maxConcurrentGuestRequests = 64` (see [Guardrail #8](#_8-default-maxconcurrentguestrequests-64-on-high-density-nodes)) |
 
 ---
 
@@ -126,7 +127,6 @@ Each tier starts from a clean `0`-VM node and fires `C` simultaneous `POST /v2/s
 - **Duration**: `24h 01m` (`86,460s`), `2,841` telemetry samples.
 - **Volume**: **`461,892` sandbox creates** (`base` 297,245 + `python` 164,647; avg `5.34 /s`), **`313,975` execs**, **`634,711` file ops**, **`627,891` dynamic credential broker reqs** (`605,136` wildcard subdomains), **`34,925` live `updateNetwork`**, **`66,935` pauses**, **`44,866` snapshots**, **`19,477` forks**, **`55,253` mid-create aborts**, **`169,377` negative fuzz requests**, **`166,173` app-port proxy reqs**.
 - **Invariants**: **`http500Count = 0`**, **`dmesg_err = 0`**, Controller RSS completely flat (`113–119 MiB`, peak `123.5 MiB`), `egress-audit.sqlite` strictly bounded at `40.0 MiB` ring cap.
-- **Bugs uncovered & fixed in v0.1.0**: H12 `SIGKILL` abandoned `starting` instance/snapshot bindings & witness-file prefix GC (`b43806aa`).
 
 ### B. 2-hour 400-VM extreme overcommit + chaos soak (`86675348`, `25 GiB / 31.8 GiB` real RAM)
 
@@ -137,25 +137,77 @@ Each tier starts from a clean `0`-VM node and fires `C` simultaneous `POST /v2/s
   - **H2 (T=60m `SIGTERM` under 295 live VMs)**: clean recovery in `132s` (`295 → 290` live VMs re-adopted, `/readyz` ready, `0` HTTP 500).
   - **H3 (T=90m `SIGKILL` under 293 live VMs)**: clean recovery in `123.5s` (`293 → 290` live VMs re-adopted) + **10/10 abandoned `starting` bindings (9 instances + 1 snapshot) automatically reaped**.
 - **Stage 3 quiescent zero-leak audit**: `fc = 0`, `vmm-helper = 0`, `netns = 0`, `cgv = 0`, `cg_dirs = 0`, `vmnat_elems = 0`, `home/vms = 0`, `controller_fds = 23`, `RSS = 71 MiB`, `RAM = 3.4 GiB`.
-- **Bugs uncovered & fixed in v0.1.0**: Linux global ARP `gc_thresh3` (`df861296`), `update_network` broker close+rebind `EADDRINUSE` & `ip_local_port_range` collision (`578ea17f`), and `hostAddresses()` `O(N²)` netlink dump (`bfa5bd17`, `9721fcc4`).
 
 ---
 
-## 5. Measured bottlenecks & optimization roadmap (v0.2 targets)
+## 5. Optimizations completed & verified in v0.1.0
 
-Every bottleneck below was directly observed and quantified during the benchmarks above.
+Every bug and bottleneck below was discovered during real-host stress testing, fixed, verified with `-race` tests, and confirmed on `kvm-test-node`:
 
-### 1. Short-lived `sudo vmm-helper` spawns & CLI invocations (primary throughput & high-density latency bottleneck)
-- **Evidence**: Startup step breakdown from `controller.log` on `9721fcc4`:
-  - `0..100 VMs` (`total = 1,334 ms`): `network = 510 ms`, `vmm_restore = 266 ms`, `disk = 4.4 ms`, `envd = 501 ms`.
-  - `400..500 VMs` (`total = 2,897 ms`): `network = 970 ms`, `vmm_restore = 845 ms`, `disk = 6.6 ms`, `envd = 472 ms`.
-  - `900..1,000 VMs` (`total = 9,348 ms`): `network = 3,908 ms`, `vmm_restore = 3,349 ms`, `disk = 9.2 ms`, `envd = 402 ms`.
-- **Root cause**: Each sandbox lifecycle invokes `sudo vmm-helper` 5–6 times (`net-plan`, `net-up`, `net-audit`, `spawn`, `boot`, `net-down`) plus `ip` / `nft` subprocesses, consuming ~1.5 host core-seconds per create (capping 16 vCPU throughput at `~10.5 VMs/s`) and serializing host veth/nft mutations under `host-if.lock` / `host-nft.lock` (making 1,000-VM drain take `335s`).
-- **Control-plane observation**: `cellglen serve` itself uses only `~0.20 vCPU` and `~121 MiB` RSS under full load. Therefore single-node throughput scales nearly linearly when adding data nodes (`N × ~10 VMs/s`).
-- **v0.2 target**: Replace short-lived `sudo vmm-helper` invocations with a long-lived privileged helper daemon over Unix domain sockets + direct Go netlink/nftables syscalls. Expected impact: `25–40+ VMs/s` on 16 vCPU and sub-second create/drain at 1,000 VMs.
+| Fix / Optimization | Commit | Root cause eliminated | Verified impact |
+| :--- | :---: | :--- | :--- |
+| **Shared host NAT `vmnat_ifaces` set** | `v0.1.0` base | Per-VM host `nft` masquerade chains caused linear host-table growth (`160 → 200` VMs) | Constant `nft_chains = 1` from `1` to `1,000` live VMs |
+| **`SIGKILL` abandoned `starting` binding reaper** | `b43806aa` | Hard node crash mid-create left orphaned `starting` rows and witness files | `10 / 10` abandoned bindings auto-reaped in H3 `SIGKILL` drill |
+| **Host ARP `gc_thresh3` preflight check** | `df861296` | Default Linux `gc_thresh3 = 1024` overflowed global ARP cache around ~340 VMs | Surfaced automatically by `cellglen doctor` (`arp_neighbor_table`); unblocked `1,000` VMs |
+| **In-place broker listener epoch drop & ephemeral port guard** | `578ea17f` | Close+rebind during `updateNetwork` hit transient `EADDRINUSE` via `fork..execve` `O_CLOEXEC` window + `ip_local_port_range` colliding with `15353`/`18080` | `192 / 192` 64-way `updateNetwork` PASS with `0` warnings; `cellglen doctor` checks `port_range_overlap` |
+| **Single `64 KiB` netlink dump + `host-if.lock` + 15s audit attach deadline** | `bfa5bd17`, `9721fcc4` | `hostAddresses()` called `iface.Addrs()` per interface (`O(N²)` `RTM_GETADDR` dumps) and hit kernel `NLM_F_DUMP_INTR` under concurrent veth mutations | **`2.5×–6.7×` speedup**, `0` `NLM_F_DUMP_INTR`, lifted tested idle cap from `588` → **`1,000` VMs** |
+| **Exact `--slot` passthrough on `Kill`/`KillSlot`, `reserveNetwork` slot cache, `1s` audit persistence probe & `_busy_timeout=1000`** | `ca26a8e9` | `Driver.Kill` omitted `--slot` on `status`/`kill`/`clean` (3× `O(N)` `slots/*.json` scans); `reserveNetwork` re-read all `networks/*.json` under `networks.lock`; `checkEgressAuditPersistence` (`100 ms`) & `_busy_timeout=100` tripped under 650+ concurrent audit streams | **`1,000 / 1,000` server-side creates with `0` `egress_audit_unavailable` `502`s** and `0` warnings; zero userspace `O(N)` scans in `Remove` and `reserveNetwork` |
 
-### 2. Per-sandbox resident `vmm-helper` processes (primary high-density RAM overhead)
-- **Evidence**: Exact `/proc/*/smaps_rollup` PSS at **1,000 live idle microVMs**:
+---
+
+## 6. Pinpointed bottleneck map & v0.2 optimization roadmap
+
+Every remaining superlinear latency curve, throughput ceiling, and RAM overhead in v0.1.0 has been traced to exact code paths and Linux kernel CPU profiles.
+
+### Startup latency breakdown by density (`controller.log`, 16-way concurrent waves)
+
+| Live VM range | Total create | `node_resources` | `native_restore` | `network` | `disk` (reflink) | `vmm_restore` | `envd` (boot+init+health) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`0..100`** | `1,334–1,350 ms` | `1.5–1.7 ms` | `46.7–50.7 ms` | `510–524 ms` | `4.4–4.8 ms` | `266–271 ms` | `497–501 ms` |
+| **`400..500`** | `2,897–3,059 ms` | `315–363 ms` | `235–236 ms` | `963–970 ms` | `6.5–6.6 ms` | `845–903 ms` | `472–637 ms` |
+| **`900..1,000`** | `9,348–9,665 ms` | `429–658 ms` | `993–1,019 ms` | `3,846–3,908 ms` | `9.1–9.2 ms` | `3,349–3,810 ms` | `402–578 ms` |
+
+**Key takeaway**: **`disk` (`< 10 ms`) and Firecracker Guest + `envd` (`~400–580 ms`) are completely `O(1)` up to 1,000 VMs.** Every multi-second regression lives in the host-side privileged helper, Linux namespace/mount teardown, and node-agent catalog layers below.
+
+---
+
+### P0 — Primary throughput, high-density latency, drain & RAM bottlenecks
+
+#### 1. Short-lived `sudo vmm-helper` / `ip` / `nft` spawns + 3× redundant `enforcementDigest()`
+- **Affected stages**: Create throughput ceiling (`~10.5 VMs/s` on 16 vCPU), `network` (`510 ms → 3,908 ms`), `vmm_restore` (`266 ms → 3,810 ms`), `Drain` (`5× sudo vmm-helper` per delete).
+- **Exact code paths**:
+  - Single create invokes `sudo vmm-helper` 5–6 times (`net-plan`, `status`, `net-up`, `net-audit`, `spawn`, `boot`) plus internal `ip -batch` and `nft` subprocesses.
+  - Across `net-up` (`cmd/vmm-helper/main.go:433`), `spawn` (`cmd/vmm-helper/lifecycle.go:151` → `inspectNetworkBeforeBoot`), and `boot` (`cmd/vmm-helper/first_execution.go:70,124` → `inspectNetwork` + `hostAddresses`), a single sandbox runs **3 full `enforcementDigest()` passes (~15 `nft` subprocesses + 3 rounds of `host-nft.lock` contention) and 5–6 host-wide `hostAddresses()` netlink dumps** within a few hundred milliseconds.
+  - Note: `cellglen serve` control plane uses only `~0.20 vCPU` and `~121 MiB` PSS at full load, so adding data nodes scales cluster create throughput nearly linearly (`N × ~10 VMs/s`).
+- **v0.2 target**: Replace short-lived `sudo vmm-helper` / `ip` / `nft` subprocesses with a long-lived privileged helper daemon over Unix domain sockets using direct Go netlink/nftables syscalls, and verify enforcement once per atomic slot transition. Target: `25–40+ VMs/s` on 16 vCPU and sub-second create at 1,000 VMs.
+
+#### 2. Linux `/run/netns` shared mount table, `CLONE_NEWNS`, single-threaded `cleanup_net`, and unmanaged `cgv*` veths
+- **Affected stages**: **1,000-VM `Drain` (`335–341s`; `0.70 VMs/s` at 950 VMs accelerating to `> 10 VMs/s` below 230 VMs, `load1 = 50.8`)**, `vmm_restore` (`CLONE_NEWNS` mount-table copy), and high-density `network`.
+- **Empirical kernel CPU proof (`ps -eo cputime,comm` on `kvm-test-node`)**:
+  - `systemd` (PID 1): **`1h 32m 27s`** cumulative CPU
+  - `kworker/u64:1-netns`: **`1h 28m 40s`** (single-threaded kernel netns cleanup workqueue)
+  - `NetworkManager`: **`1h 28m 05s`** + `systemd-udevd`: **`37m 55s`**
+  - `rcu_exp_gp_kthr`: **`10m 48s`** (RCU expedited grace periods on netns/veth teardown)
+- **Root cause**:
+  1. `ip netns add` bind-mounts `/run/netns/cgvm-<n>` inside `/run/netns` (`shared:11` on Rocky Linux 9). Every mount/umount wakes `systemd` PID 1 to re-read and re-parse the entire `N`-entry `/proc/self/mountinfo` (`O(N²)` across 1,000 creates or deletes).
+  2. `vmm-helper jail` (`cmd/vmm-helper/jail.go:53,147`) runs `CLONE_NEWNS` + `MS_REC|MS_PRIVATE` + `pivot_root` + `umount2(".", MNT_DETACH)`, copying, privatizing, and detaching all `N` `/run/netns/cgvm-*` mounts under the kernel's global `namespace_sem` on every single VM spawn.
+  3. `ip netns del` (`cmd/vmm-helper/main.go:229`) serializes in Linux's single-threaded `cleanup_net` workqueue (`net_mutex` + `rtnl_lock` + RCU grace periods).
+  4. Without an explicit NetworkManager unmanaged rule, `NetworkManager` and `systemd-udevd` inspect every transient `cgv*` veth add/delete event.
+- **v0.2 target**:
+  - Hold live network namespaces by pinned file descriptor inside the resident helper daemon (or mount inside a private unshared directory invisible to `systemd` and jail `CLONE_NEWNS`), eliminating `O(N)` mount-table propagation completely.
+  - Ship NetworkManager unmanaged (`interface-name:cgv*`) and udev ignore drop-ins in `cellglen host setup`.
+  - Batch or pace concurrent teardown waves to avoid thundering-herd `rtnl_lock` / `cleanup_net` contention.
+
+#### 3. Root helper `O(N)` `slots/*.json` scans in `withID(slot=0)` and `reserveSlot(ids.lock)`
+- **Affected stages**: `native_restore` (`46.7 ms → 1,019 ms` at 900..1,000 VMs) and `network` (`reserveSlot` under node-wide lock).
+- **Exact code paths**:
+  - `internal/worker/fc_engine.go:659` (`f.driver.Alive(i.ID)`) invokes `sudo vmm-helper status --id <id>` with `slot = 0`. In `cmd/vmm-helper/authority.go:354-404`, `withID(..., slot=0)` opens, stats, and JSON-decodes **every `slots/*.json` file**; because a brand-new sandbox ID does not exist yet, every create hits the 100% worst-case full scan.
+  - `cmd/vmm-helper/authority.go:270-309` (`reserveSlot`) holds the node-wide exclusive `ids.lock` and scans + JSON-decodes **all `N` `slots/*.json` files** on every `net-up` to enforce global ID uniqueness (`O(N²)` under concurrent creates).
+- **v0.2 target**: Maintain a root-owned `O(1)` by-ID index (`slots/by-id/<id>` atomic link/file or in-memory index inside the resident helper daemon) so both `Alive` and `reserveSlot` run in constant `O(1)` time without weakening root custody invariants.
+
+#### 4. Per-sandbox resident `vmm-helper` processes (`7.12 MiB / VM` RAM overhead)
+- **Affected stage**: Single-node memory density (`31.8 GiB` host).
+- **Exact `/proc/*/smaps_rollup` PSS at 1,000 live idle microVMs**:
   - `1,000 × firecracker`: **`11,226 MiB` (`11.23 MiB / VM`)**
   - `1,000 × vmm-helper proxy`: **`1,860 MiB` (`1.86 MiB / VM`)**
   - `1,000 × vmm-helper net-audit`: **`5,262 MiB` (`5.26 MiB / VM`)**
@@ -163,25 +215,47 @@ Every bottleneck below was directly observed and quantified during the benchmark
 - **Root cause**: Every live sandbox runs 2 dedicated Go helper binaries (`proxy` + `net-audit`), consuming **`7.12 MiB / VM` (`6.96 GiB` at 1,000 VMs — ~39% of total workload RAM)** and `2,000` extra OS processes.
 - **v0.2 target**: Multiplex per-slot TCP proxying and NFLOG audit reading inside one shared resident helper daemon. Expected impact: reclaim `~6.5–7 GiB` at 1,000 VMs, raising 32 GiB single-node idle capacity to `~1,400–1,600` VMs.
 
-### 3. Synchronous audit persistence probe on every startup
-- **Evidence**: The lone `1 / 1,000` creation `502` during the 0 → 1,000 climb (`live = 600..700`) logged: `failed_step=network total_ms=5993 error="egress audit persistence unavailable: context deadline exceeded"`.
-- **Code path**: `internal/nodeagent/egress_audit.go` (`checkEgressAuditPersistence`) runs a synchronous 5-second SQLite write probe into `egress-audit.sqlite` on every startup while concurrent audit streams and 30-second counter pollers contend for the same SQLite writer lock.
-- **v0.2 target**: Coalesce / cache recent healthy persistence probes (e.g., 1s window) or decouple audit writes onto a dedicated batched writer goroutine.
+---
 
-### 4. Serial audit stream re-attachment on full-node restart
+### P1 — Control-plane query, persistence contention & restart recovery bottlenecks
+
+#### 5. `GET /v2/sandboxes` (`Sandbox.list`: `39 ms → 2,771 ms` at 1,000 VMs)
+- **Affected stage**: Fleet listing latency and node-agent lock contention at high VM counts.
+- **Exact code paths**:
+  - `internal/server/list.go:105` → `internal/server/execution.go:754`: fetches every page (`limit=256`) across all nodes regardless of the caller's `limit` filter.
+  - `internal/nodeagent/executor.go:169-172` holds the node-wide mutex **`a.mu.Lock()`** across the entire `readLocked` page scan in `internal/nodeagent/catalog.go:158-235`.
+  - For every running sandbox in the page, `catalog.go:227` calls `applicableObservationFromBindingAt()` (`internal/nodeagent/envd_observation.go:43-84`), which **before** checking the in-memory `observationProofs` memo executes: (1) a 3-table SQLite join (`operations JOIN intents` + `EXISTS(authority)`), (2) a disk read of `outcomes/<sha256>.json` (`internal/nodeagent/completion_witness.go:138-155`), and (3) a full-payload SHA-256 hash. At 1,000 VMs, a single `Sandbox.list` performs **1,000 SQL queries + 1,000 disk file reads + 1,000 SHA-256 computations** while holding `a.mu`!
+- **v0.2 target**: Memoize verified observation proofs by immutable binding generation/version (avoiding per-list SQL + `outcomes/*.json` re-reads), move catalog reads off `a.mu` onto a read-only SQLite snapshot connection, and push pagination/filters down to node agents.
+
+#### 6. Synchronous `egress-audit.sqlite` write probe on every startup (mitigated in v0.1.0; deeper optimization for v0.2)
+- **Evidence**: On `9721fcc4`, `checkEgressAuditPersistence` (`100 ms` context timeout + `_busy_timeout=100` in `_journal_mode=DELETE`) triggered a lone `1 / 1,000` `502` (`egress_audit_unavailable`) at `600 → 700` live VMs when 16 concurrent creates and 650+ live audit streams contended on `egressaudit.Store.mu`. Raising both to `1s` / `_busy_timeout=1000` eliminated all failures in the 1,000-VM re-verification (`0 / 1,000`).
+- **Exact code paths**: `internal/nodeagent/egress_audit.go:174-187`, `internal/nodeagent/executor.go:400`, `internal/egressaudit/store.go:142`, `internal/egressaudit/health.go:29-75` (executes `DELETE` eviction + `16 KiB` `persistence_probe` insert/delete + `fsync` under `s.mu` twice per create).
+- **v0.2 target**: Coalesce healthy persistence probes over a bounded window (e.g., `1s`) and decouple audit record writes onto a dedicated batched writer goroutine.
+
+#### 7. Serial audit stream re-attachment on full-node restart (`123–132s` at ~295 VMs)
 - **Evidence**: Restarting a node holding ~295 live microVMs took `132s` (`SIGTERM`) and `123.5s` (`SIGKILL`).
-- **Root cause**: Startup recovery re-attaches per-slot `vmm-helper net-audit` readers serially across all live slots (and previously triggered `O(N²)` `hostAddresses()` dumps per slot; already substantially improved by `9721fcc4`, though still serial).
-- **v0.2 target**: Bounded parallel re-attachment during recovery (and instant single-process multiplexing with the resident helper daemon), targeting `< 15s` recovery at 300+ live VMs.
+- **Exact code path**: `SetEgressAuditObserver` (`internal/worker/fc_engine.go:417-441`) serially loops over `networks/*.json` and spawns `sudo vmm-helper net-audit` one slot at a time.
+- **v0.2 target**: Bounded parallel re-attachment during startup recovery (and instant single-process multiplexing with the resident helper daemon), targeting `< 15s` recovery at 300+ live VMs.
 
-### 5. Default `maxConcurrentGuestRequests = 64` on high-density nodes
+---
+
+### P2 — Intentional guardrails & high-density host OS tuning
+
+#### 8. Default `maxConcurrentGuestRequests = 64` on high-density nodes
 - **Evidence**: In Bench 2, `commands.run` reached `400 / 400 (519–540 ops/s)` for fast commands, while `128` simultaneous slower TLS broker `curl` calls hit `64 / 128` (`503` backpressure on the excess 64).
-- **Code path**: `internal/nodeagent/forwarding_budget.go` (`defaultMaxConcurrentGuestRequests = 64`).
-- **Guidance**: Operators running `200+` sandboxes per node with heavy concurrent guest streaming or broker traffic should explicitly raise `maxConcurrentGuestRequests` (e.g., `256`–`512`) in `sandboxd.json` / `node-agent.json`.
+- **Exact code path**: `internal/nodeagent/forwarding_budget.go:14` (`defaultMaxConcurrentGuestRequests = 64`).
+- **Guidance**: Intentional per-node anti-DoS guardrail. Operators running `200+` sandboxes per node with heavy concurrent guest streaming or broker traffic should explicitly raise `maxConcurrentGuestRequests` (e.g., `256`–`512`) in `sandboxd.json` / `node-agent.json`.
 
-### 6. Host Linux kernel defaults for high density
-- **`net.ipv4.neigh.default.gc_thresh3`** (default `1024`): Linux's IPv4 ARP table is shared globally across all network namespaces; each microVM consumes ~3 entries (host veth, netns veth, tap0), overflowing around ~340 VMs. Checked automatically by `cellglen doctor` (`arp_neighbor_table`).
+#### 9. Host Linux kernel & daemon tuning for high density (`300–1,000` VMs)
+- **`net.ipv4.neigh.default.gc_thresh3`** (default `1024`): Linux's IPv4 ARP table is shared globally across all network namespaces; each microVM consumes ~3 entries (host veth, netns veth, tap0), overflowing around ~340 VMs. Raise to `2048 / 4096 / 8192`. Checked automatically by `cellglen doctor` (`arp_neighbor_table`).
 - **`net.ipv4.ip_local_port_range`** (often `10000..65000` on cloud distros): overlaps fixed per-slot DNS (`15353`) and credential broker (`18080`) ports. Mitigated in code (`578ea17f`) and checked automatically by `cellglen doctor` (`port_range_overlap`); reserving `net.ipv4.ip_local_reserved_ports=15353,18080` is still recommended.
 - **`fs.inotify.max_user_instances`** (default `128`): raise to `>= 1024` on high-density hosts.
+- **NetworkManager unmanaged rule** (recommended on RHEL/Rocky/Fedora/Ubuntu hosts running NetworkManager): add `/etc/NetworkManager/conf.d/99-cellglen-unmanaged.conf` with:
+  ```ini
+  [keyfile]
+  unmanaged-devices=interface-name:cgv*
+  ```
+  to stop NetworkManager and `systemd-udevd` from probing every transient sandbox veth interface.
 
-### 7. Multi-node horizontal scaling (next validation milestone)
+#### 10. Multi-node horizontal scaling (next validation milestone)
 - Because single-node create throughput (`~10.5 VMs/s`) is 100% bounded by local data-node KVM/helper execution while the controller consumes `< 0.25 vCPU`, adding data nodes is expected to scale cluster throughput linearly (`N × ~10 VMs/s`). Multi-node PostgreSQL 16 + dual-controller HA + standalone `data-gateway` scaling and burst-scheduling balance will be recorded here once the second KVM test host is benchmarked.
