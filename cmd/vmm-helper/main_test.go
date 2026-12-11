@@ -3,13 +3,16 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"runtime"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
 )
 
@@ -285,5 +288,49 @@ func TestHostNATSetObservationIsolatedPerSlot(t *testing.T) {
 	}
 	if _, err := observeHostNATElement("cgv1"); err == nil {
 		t.Fatal("cgv1 still present after down")
+	}
+}
+
+type fakeLocalPortConn struct {
+	net.Conn
+	port   int
+	closed bool
+}
+
+func (f *fakeLocalPortConn) LocalAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(10, 200, 0, 2), Port: f.port}
+}
+
+func (f *fakeLocalPortConn) Close() error {
+	f.closed = true
+	return nil
+}
+
+func TestDialProxyPeerAvoidsReservedSlotListenerPorts(t *testing.T) {
+	ports := []int{int(firecracker.DomainDNSListenerPort), int(firecracker.CredentialBrokerPort), 42123}
+	var created []*fakeLocalPortConn
+	idx := 0
+	conn, err := dialProxyPeerWith(func(_, _ string, _ time.Duration) (net.Conn, error) {
+		// Every previously rejected socket must still be open while retrying so the
+		// kernel cannot hand back the exact same local port on the retry.
+		for i, prev := range created {
+			if prev.closed {
+				t.Fatalf("rejected conn %d closed before retry completed", i)
+			}
+		}
+		c := &fakeLocalPortConn{port: ports[idx]}
+		idx++
+		created = append(created, c)
+		return c, nil
+	}, "10.200.0.3", "49983")
+	if err != nil {
+		t.Fatalf("dialProxyPeerWith failed: %v", err)
+	}
+	got, ok := conn.(*fakeLocalPortConn)
+	if !ok || got.port != 42123 {
+		t.Fatalf("expected clean port 42123, got %+v", conn)
+	}
+	if !created[0].closed || !created[1].closed || created[2].closed {
+		t.Fatalf("expected colliding sockets closed and clean socket open: %+v", created)
 	}
 }

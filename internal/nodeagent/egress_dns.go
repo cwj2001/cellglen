@@ -551,8 +551,20 @@ func (a *Agent) attachEgressDNS(ctx context.Context, helper, id string, slot int
 		d.mu.Unlock()
 		return nil
 	}
+	var stale []*egressDNSBinding
+	for otherBirth, other := range d.listeners {
+		if other.slot == slot && otherBirth != receipt.Birth {
+			stale = append(stale, other)
+			delete(d.listeners, otherBirth)
+			d.purgeCacheBirthLocked(otherBirth)
+		}
+	}
 	listenFn := d.listen
 	d.mu.Unlock()
+
+	for _, prev := range stale {
+		_ = prev.listener.Close()
+	}
 
 	birth := receipt.Birth
 	ln, err := listenFn(slot, func(qctx context.Context, wire []byte, tcp bool) ([]byte, error) {

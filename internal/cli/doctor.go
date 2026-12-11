@@ -522,6 +522,36 @@ func checkDoctorIPForward(env doctorEnv) doctorCheck {
 	}
 }
 
+func parseReservedPortSet(raw string) func(int) bool {
+	type portSpan struct{ lo, hi int }
+	var spans []portSpan
+	for part := range strings.SplitSeq(strings.TrimSpace(raw), ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if a, b, ok := strings.Cut(part, "-"); ok {
+			lo, err1 := strconv.Atoi(strings.TrimSpace(a))
+			hi, err2 := strconv.Atoi(strings.TrimSpace(b))
+			if err1 == nil && err2 == nil && lo > 0 && hi >= lo {
+				spans = append(spans, portSpan{lo: lo, hi: hi})
+			}
+			continue
+		}
+		if p, err := strconv.Atoi(part); err == nil && p > 0 {
+			spans = append(spans, portSpan{lo: p, hi: p})
+		}
+	}
+	return func(port int) bool {
+		for _, s := range spans {
+			if port >= s.lo && port <= s.hi {
+				return true
+			}
+		}
+		return false
+	}
+}
+
 func checkDoctorPortRange(portMin, portMax int, env doctorEnv) doctorCheck {
 	raw, err := env.readFile("/proc/sys/net/ipv4/ip_local_port_range")
 	if err != nil {
@@ -561,11 +591,35 @@ func checkDoctorPortRange(portMin, portMax int, env doctorEnv) doctorCheck {
 			Fix:      fmt.Sprintf("Configure portMin/portMax outside %d..%d (e.g. 6000..6999) or adjust net.ipv4.ip_local_port_range", low, high),
 		}
 	}
+	var reservedRaw string
+	if b, rerr := env.readFile("/proc/sys/net/ipv4/ip_local_reserved_ports"); rerr == nil {
+		reservedRaw = strings.TrimSpace(string(b))
+	}
+	isReserved := parseReservedPortSet(reservedRaw)
+	var unreserved []string
+	for _, slotPort := range []int{int(firecracker.DomainDNSListenerPort), int(firecracker.CredentialBrokerPort)} {
+		if slotPort >= low && slotPort <= high && !isReserved(slotPort) {
+			unreserved = append(unreserved, strconv.Itoa(slotPort))
+		}
+	}
+	if len(unreserved) > 0 {
+		suggested := strings.Join(unreserved, ",")
+		if reservedRaw != "" {
+			suggested = reservedRaw + "," + suggested
+		}
+		return doctorCheck{
+			Name:     "port_range_overlap",
+			Status:   "warn",
+			Required: false,
+			Detail:   fmt.Sprintf("host ephemeral ports %d..%d include unreserved slot DNS/broker listener ports (%s); outbound host sockets on slot veths may transiently collide", low, high, strings.Join(unreserved, ", ")),
+			Fix:      "sudo sysctl -w net.ipv4.ip_local_reserved_ports=" + suggested,
+		}
+	}
 	return doctorCheck{
 		Name:     "port_range_overlap",
 		Status:   "pass",
 		Required: false,
-		Detail:   fmt.Sprintf("forwarding port range %d..%d is disjoint from host ephemeral ports %d..%d", portMin, portMax, low, high),
+		Detail:   fmt.Sprintf("forwarding port range %d..%d and slot DNS/broker ports are clear of host ephemeral ports %d..%d", portMin, portMax, low, high),
 	}
 }
 

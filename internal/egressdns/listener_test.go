@@ -373,3 +373,31 @@ func TestSlotListenerBindDeviceOnLoopbackAndValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestSlotListenerRetriesTransientEADDRINUSE(t *testing.T) {
+	blocker, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("blocker listen: %v", err)
+	}
+	addr := blocker.Addr().(*net.TCPAddr).AddrPort()
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		_ = blocker.Close()
+	}()
+
+	ln, err := ListenSlot(SlotListenerConfig{
+		ListenAddr: addr,
+		PinnedPeer: netip.MustParseAddr("127.0.0.1"),
+		Handler: func(ctx context.Context, wire []byte, tcp bool) ([]byte, error) {
+			reply, _ := BuildErrorReplyFromWire(wire, tcp, dnsmessage.RCodeSuccess)
+			return reply, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("ListenSlot did not recover from transient EADDRINUSE: %v", err)
+	}
+	defer ln.Close()
+	if ln.TCPAddr() != addr || ln.UDPAddr() != addr {
+		t.Fatalf("expected bound addr %s, got tcp=%s udp=%s", addr, ln.TCPAddr(), ln.UDPAddr())
+	}
+}

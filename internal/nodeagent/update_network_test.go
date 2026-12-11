@@ -208,7 +208,19 @@ func TestDynamicCredentialsAndRuntimeUpdateNetwork(t *testing.T) {
 	}
 
 	// 2. Runtime UpdateNetwork replaces policy + rotates dynamic secret seamlessly (reusing CA),
+	//    keeps the broker listener bound in-place (zero close+rebind EADDRINUSE window),
 	//    AND preserves valid EnvdObservation on Instance() and Instances() (no 409 regression!).
+	h.agent.egressBroker.mu.Lock()
+	brokerBeforeUpdate := h.agent.egressBroker.listeners[birth1]
+	var brokerAddrBefore netip.AddrPort
+	if brokerBeforeUpdate != nil {
+		brokerAddrBefore = brokerBeforeUpdate.listener.Addr()
+	}
+	h.agent.egressBroker.mu.Unlock()
+	if brokerBeforeUpdate == nil || !brokerAddrBefore.IsValid() {
+		t.Fatal("expected active broker listener before UpdateNetwork")
+	}
+
 	updated, err := h.client.UpdateNetwork(ctx, UpdateNetworkRequest{
 		ID:          inst.ID,
 		OperationID: "upd-1",
@@ -221,6 +233,17 @@ func TestDynamicCredentialsAndRuntimeUpdateNetwork(t *testing.T) {
 		},
 	})
 	mustOK(t, err)
+	h.agent.egressBroker.mu.Lock()
+	brokerAfterUpdate := h.agent.egressBroker.listeners[birth1]
+	h.agent.egressBroker.mu.Unlock()
+	if brokerAfterUpdate != brokerBeforeUpdate || brokerAfterUpdate.listener.Addr() != brokerAddrBefore {
+		t.Fatalf("expected UpdateNetwork broker->broker to keep listener bound in-place (no close+rebind): before=%p(%s) after=%p",
+			brokerBeforeUpdate, brokerAddrBefore, brokerAfterUpdate)
+	}
+	if brokerAfterUpdate.policyDigest != updated.Egress.Digest || brokerAfterUpdate.generation != 2 {
+		t.Fatalf("expected in-place broker binding metadata updated, got digest=%s gen=%d",
+			brokerAfterUpdate.policyDigest, brokerAfterUpdate.generation)
+	}
 	if len(updated.Egress.BrokerHosts) != 1 || updated.Egress.BrokerHosts[0] != "api.stripe.com" {
 		t.Fatalf("expected updated BrokerHosts=[api.stripe.com], got %+v", updated.Egress.BrokerHosts)
 	}
@@ -348,6 +371,33 @@ func TestDynamicCredentialsAndRuntimeUpdateNetwork(t *testing.T) {
 	var execErr *Error
 	if !errors.As(err, &execErr) || execErr.Code != "invalid_state" {
 		t.Fatalf("expected invalid_state on paused sandbox, got %v", err)
+	}
+
+	// 8. Re-attaching a new birth onto the same slot synchronously closes stale
+	//    prior DNS/broker listeners on that slot so rapid slot reuse cannot collide.
+	h.agent.egressBroker.mu.Lock()
+	staleBroker := h.agent.egressBroker.listeners[birth1]
+	h.agent.egressBroker.mu.Unlock()
+	h.agent.egressDNS.mu.Lock()
+	staleDNS := h.agent.egressDNS.listeners[birth1]
+	h.agent.egressDNS.mu.Unlock()
+	if staleBroker == nil || staleDNS == nil {
+		t.Fatalf("expected active broker and DNS listeners before stale-slot replacement: broker=%v dns=%v", staleBroker != nil, staleDNS != nil)
+	}
+	nextReceipt := domainTestReceipt("birth-slot-reused", reEnabled.Egress.Digest)
+	mustOK(t, h.agent.attachEgressDNS(ctx, "/usr/bin/true", inst.ID, slot1, nextReceipt))
+	mustOK(t, h.agent.attachEgressBroker(ctx, inst.ID, slot1, nextReceipt))
+	h.agent.egressDNS.mu.Lock()
+	_, oldDNSStillPresent := h.agent.egressDNS.listeners[birth1]
+	_, newDNSPresent := h.agent.egressDNS.listeners[nextReceipt.Birth]
+	h.agent.egressDNS.mu.Unlock()
+	h.agent.egressBroker.mu.Lock()
+	_, oldBrokerStillPresent := h.agent.egressBroker.listeners[birth1]
+	_, newBrokerPresent := h.agent.egressBroker.listeners[nextReceipt.Birth]
+	h.agent.egressBroker.mu.Unlock()
+	if oldDNSStillPresent || !newDNSPresent || oldBrokerStillPresent || !newBrokerPresent {
+		t.Fatalf("expected stale same-slot listeners evicted on reuse: oldDNS=%v newDNS=%v oldBroker=%v newBroker=%v",
+			oldDNSStillPresent, newDNSPresent, oldBrokerStillPresent, newBrokerPresent)
 	}
 }
 

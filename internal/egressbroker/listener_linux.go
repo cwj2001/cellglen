@@ -60,9 +60,11 @@ type SlotBrokerListener struct {
 	closeOnce sync.Once
 	closeErr  error
 
-	connMu sync.Mutex
-	closed bool
-	conns  map[net.Conn]struct{}
+	connMu      sync.Mutex
+	closed      bool
+	epochCtx    context.Context
+	epochCancel context.CancelFunc
+	conns       map[net.Conn]struct{}
 }
 
 func validateBindDevice(dev string) error {
@@ -145,7 +147,7 @@ func ListenSlot(cfg SlotBrokerListenerConfig) (*SlotBrokerListener, error) {
 		}
 	}
 
-	ln, err := lc.Listen(context.Background(), "tcp4", cfg.ListenAddr.String())
+	ln, err := listenTCPWithTransientRetry(&lc, cfg.ListenAddr)
 	if err != nil {
 		return nil, fmt.Errorf("listen slot credential broker: %w", err)
 	}
@@ -162,15 +164,18 @@ func ListenSlot(cfg SlotBrokerListenerConfig) (*SlotBrokerListener, error) {
 
 	maxConns := max(maxInFlight*4, 64)
 	ctx, cancel := context.WithCancel(context.Background())
+	epochCtx, epochCancel := context.WithCancel(ctx)
 	l := &SlotBrokerListener{
-		tcpLn:      tcpLn,
-		addr:       tcpLocal.AddrPort(),
-		pinnedPeer: cfg.PinnedPeer,
-		sem:        make(chan struct{}, maxInFlight),
-		connSem:    make(chan struct{}, maxConns),
-		ctx:        ctx,
-		cancel:     cancel,
-		conns:      make(map[net.Conn]struct{}),
+		tcpLn:       tcpLn,
+		addr:        tcpLocal.AddrPort(),
+		pinnedPeer:  cfg.PinnedPeer,
+		sem:         make(chan struct{}, maxInFlight),
+		connSem:     make(chan struct{}, maxConns),
+		ctx:         ctx,
+		cancel:      cancel,
+		epochCtx:    epochCtx,
+		epochCancel: epochCancel,
+		conns:       make(map[net.Conn]struct{}),
 	}
 
 	boundedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -206,6 +211,12 @@ func ListenSlot(cfg SlotBrokerListenerConfig) (*SlotBrokerListener, error) {
 		IdleTimeout:       idleTimeout,
 		MaxHeaderBytes:    64 << 10,
 		BaseContext:       func(net.Listener) context.Context { return l.ctx },
+		ConnContext: func(_ context.Context, _ net.Conn) context.Context {
+			l.connMu.Lock()
+			cctx := l.epochCtx
+			l.connMu.Unlock()
+			return cctx
+		},
 		ErrorLog:          log.New(io.Discard, "", 0),
 		// Serve strict HTTP/1.1 over TLS so each request maps cleanly to its
 		// verified SNI and avoids HTTP/2 connection multiplexing edge cases.
@@ -234,6 +245,35 @@ func ListenSlot(cfg SlotBrokerListenerConfig) (*SlotBrokerListener, error) {
 // Addr returns the bound IPv4 TCP listener address.
 func (l *SlotBrokerListener) Addr() netip.AddrPort { return l.addr }
 
+// DropConnections forcibly closes all currently tracked client TLS/TCP
+// connections and cancels their connection contexts without closing or
+// unbinding the listening socket. Used during live network policy updates so
+// revoked keep-alive sockets cannot survive while avoiding a close+rebind
+// EADDRINUSE race when sibling goroutines fork subprocesses concurrently.
+func (l *SlotBrokerListener) DropConnections() {
+	l.connMu.Lock()
+	if l.closed {
+		l.connMu.Unlock()
+		return
+	}
+	oldCancel := l.epochCancel
+	l.epochCtx, l.epochCancel = context.WithCancel(l.ctx)
+	active := make([]net.Conn, 0, len(l.conns))
+	for c := range l.conns {
+		active = append(active, c)
+	}
+	l.connMu.Unlock()
+
+	// Close client sockets BEFORE cancelling epoch contexts so handlers waking
+	// on ctx.Done() can never flush a response onto a revoked TLS connection.
+	for _, c := range active {
+		_ = c.Close()
+	}
+	if oldCancel != nil {
+		oldCancel()
+	}
+}
+
 // Close stops accepting new connections, cancels in-flight request contexts,
 // forcibly closes all tracked TLS/TCP connections, and waits for server exit.
 func (l *SlotBrokerListener) Close() error {
@@ -241,11 +281,15 @@ func (l *SlotBrokerListener) Close() error {
 		l.cancel()
 		l.connMu.Lock()
 		l.closed = true
+		oldEpochCancel := l.epochCancel
 		active := make([]net.Conn, 0, len(l.conns))
 		for c := range l.conns {
 			active = append(active, c)
 		}
 		l.connMu.Unlock()
+		if oldEpochCancel != nil {
+			oldEpochCancel()
+		}
 
 		errSrv := l.server.Close()
 		for _, c := range active {
@@ -256,6 +300,25 @@ func (l *SlotBrokerListener) Close() error {
 		l.closeErr = errSrv
 	})
 	return l.closeErr
+}
+
+// listenTCPWithTransientRetry binds addr and briefly retries transient
+// EADDRINUSE errors on fixed ports (e.g. when a concurrently forked child
+// process has not yet reached execve() to close an inherited O_CLOEXEC fd, or
+// an async slot retirement goroutine is finishing Close()).
+func listenTCPWithTransientRetry(lc *net.ListenConfig, addr netip.AddrPort) (net.Listener, error) {
+	if addr.Port() == 0 {
+		return lc.Listen(context.Background(), "tcp4", addr.String())
+	}
+	var ln net.Listener
+	var err error
+	for attempt := 0; ; attempt++ {
+		ln, err = lc.Listen(context.Background(), "tcp4", addr.String())
+		if err == nil || !errors.Is(err, syscall.EADDRINUSE) || attempt >= 5 {
+			return ln, err
+		}
+		time.Sleep(time.Duration(5<<attempt) * time.Millisecond)
+	}
 }
 
 func (l *SlotBrokerListener) trackConn(c net.Conn) bool {

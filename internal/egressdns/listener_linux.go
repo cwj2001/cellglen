@@ -174,7 +174,7 @@ func ListenSlot(cfg SlotListenerConfig) (*SlotListener, error) {
 		}
 	}
 
-	pc, err := lc.ListenPacket(context.Background(), "udp4", cfg.ListenAddr.String())
+	pc, err := listenPacketWithTransientRetry(&lc, cfg.ListenAddr)
 	if err != nil {
 		return nil, fmt.Errorf("listen slot UDP DNS: %w", err)
 	}
@@ -184,7 +184,7 @@ func ListenSlot(cfg SlotListenerConfig) (*SlotListener, error) {
 		return nil, errors.New("unexpected packet listener type")
 	}
 
-	ln, err := lc.Listen(context.Background(), "tcp4", cfg.ListenAddr.String())
+	ln, err := listenTCPWithTransientRetry(&lc, cfg.ListenAddr)
 	if err != nil {
 		udpConn.Close()
 		return nil, fmt.Errorf("listen slot TCP DNS: %w", err)
@@ -232,6 +232,36 @@ func ListenSlot(cfg SlotListenerConfig) (*SlotListener, error) {
 
 // UDPAddr returns the bound IPv4 UDP listener endpoint.
 func (l *SlotListener) UDPAddr() netip.AddrPort { return l.udpAddr }
+
+func listenPacketWithTransientRetry(lc *net.ListenConfig, addr netip.AddrPort) (net.PacketConn, error) {
+	if addr.Port() == 0 {
+		return lc.ListenPacket(context.Background(), "udp4", addr.String())
+	}
+	var pc net.PacketConn
+	var err error
+	for attempt := 0; ; attempt++ {
+		pc, err = lc.ListenPacket(context.Background(), "udp4", addr.String())
+		if err == nil || !errors.Is(err, syscall.EADDRINUSE) || attempt >= 5 {
+			return pc, err
+		}
+		time.Sleep(time.Duration(5<<attempt) * time.Millisecond)
+	}
+}
+
+func listenTCPWithTransientRetry(lc *net.ListenConfig, addr netip.AddrPort) (net.Listener, error) {
+	if addr.Port() == 0 {
+		return lc.Listen(context.Background(), "tcp4", addr.String())
+	}
+	var ln net.Listener
+	var err error
+	for attempt := 0; ; attempt++ {
+		ln, err = lc.Listen(context.Background(), "tcp4", addr.String())
+		if err == nil || !errors.Is(err, syscall.EADDRINUSE) || attempt >= 5 {
+			return ln, err
+		}
+		time.Sleep(time.Duration(5<<attempt) * time.Millisecond)
+	}
+}
 
 // TCPAddr returns the bound IPv4 TCP listener endpoint.
 func (l *SlotListener) TCPAddr() netip.AddrPort { return l.tcpAddr }

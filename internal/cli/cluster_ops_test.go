@@ -873,7 +873,7 @@ func TestDoctorCertExpiryChecks(t *testing.T) {
 }
 
 func TestDoctorIPForwardAndPortRangeOverlap(t *testing.T) {
-	fakeEnv := func(ipFwd, portRange string) doctorEnv {
+	fakeEnv := func(ipFwd, portRange, reserved string) doctorEnv {
 		return doctorEnv{
 			readFile: func(p string) ([]byte, error) {
 				switch p {
@@ -881,6 +881,11 @@ func TestDoctorIPForwardAndPortRangeOverlap(t *testing.T) {
 					return []byte(ipFwd), nil
 				case "/proc/sys/net/ipv4/ip_local_port_range":
 					return []byte(portRange), nil
+				case "/proc/sys/net/ipv4/ip_local_reserved_ports":
+					if reserved == "" {
+						return nil, os.ErrNotExist
+					}
+					return []byte(reserved), nil
 				default:
 					return nil, os.ErrNotExist
 				}
@@ -888,19 +893,31 @@ func TestDoctorIPForwardAndPortRangeOverlap(t *testing.T) {
 		}
 	}
 
-	if c := checkDoctorIPForward(fakeEnv("1\n", "")); c.Status != "pass" {
+	if c := checkDoctorIPForward(fakeEnv("1\n", "", "")); c.Status != "pass" {
 		t.Fatalf("expected ip_forward=1 pass, got %+v", c)
 	}
-	if c := checkDoctorIPForward(fakeEnv("0\n", "")); c.Status != "warn" || !strings.Contains(c.Fix, "ip_forward=1") {
+	if c := checkDoctorIPForward(fakeEnv("0\n", "", "")); c.Status != "warn" || !strings.Contains(c.Fix, "ip_forward=1") {
 		t.Fatalf("expected ip_forward=0 warn, got %+v", c)
 	}
-	if c := checkDoctorPortRange(6000, 6999, fakeEnv("", "10000\t65000\n")); c.Status != "pass" {
-		t.Fatalf("expected disjoint 6000..6999 pass, got %+v", c)
+	if c := checkDoctorPortRange(6000, 6999, fakeEnv("", "32768\t60999\n", "")); c.Status != "pass" {
+		t.Fatalf("expected disjoint 6000..6999 against 32768..60999 pass, got %+v", c)
 	}
-	if c := checkDoctorPortRange(40000, 40199, fakeEnv("", "32768\t60999\n")); c.Status != "warn" || !strings.Contains(c.Detail, "overlaps") {
+	if c := checkDoctorPortRange(6000, 6999, fakeEnv("", "10000\t65000\n", "")); c.Status != "warn" || !strings.Contains(c.Fix, "ip_local_reserved_ports=15353,18080") {
+		t.Fatalf("expected unreserved slot ports warn on 10000..65000, got %+v", c)
+	}
+	if c := checkDoctorPortRange(6000, 6999, fakeEnv("", "10000\t65000\n", "12000\n")); c.Status != "warn" || !strings.Contains(c.Fix, "ip_local_reserved_ports=12000,15353,18080") {
+		t.Fatalf("expected warn preserving existing reserved ports, got %+v", c)
+	}
+	if c := checkDoctorPortRange(6000, 6999, fakeEnv("", "10000\t65000\n", "15353,18080\n")); c.Status != "pass" {
+		t.Fatalf("expected pass when 15353,18080 reserved, got %+v", c)
+	}
+	if c := checkDoctorPortRange(6000, 6999, fakeEnv("", "10000\t65000\n", "15000-19000\n")); c.Status != "pass" {
+		t.Fatalf("expected pass when 15000-19000 range reserved, got %+v", c)
+	}
+	if c := checkDoctorPortRange(40000, 40199, fakeEnv("", "32768\t60999\n", "")); c.Status != "warn" || !strings.Contains(c.Detail, "overlaps") {
 		t.Fatalf("expected overlapping 40000..40199 warn, got %+v", c)
 	}
-	if c := checkDoctorPortRange(24000, 24199, fakeEnv("", "10000\t65000\n")); c.Status != "warn" || !strings.Contains(c.Detail, "overlaps") {
+	if c := checkDoctorPortRange(24000, 24199, fakeEnv("", "10000\t65000\n", "")); c.Status != "warn" || !strings.Contains(c.Detail, "overlaps") {
 		t.Fatalf("expected overlapping 24000..24199 warn, got %+v", c)
 	}
 

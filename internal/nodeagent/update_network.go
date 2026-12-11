@@ -229,8 +229,10 @@ func (a *Agent) executeUpdateNetwork(ctx context.Context, q command) response {
 	a.mu.Unlock()
 
 	// Commit the staged broker session (cancelling any previous broker streams
-	// immediately) and close+rebind the slot broker listener when broker policy
-	// changed so no revoked keep-alive TLS socket or in-flight stream survives.
+	// immediately). When the sandbox stays broker-enabled, forcibly drop all
+	// active/idle TLS connections in-place instead of closing and rebinding the
+	// listening socket so no revoked keep-alive socket survives and concurrent
+	// subprocess forks cannot trigger a transient bind EADDRINUSE.
 	if captured.HasBroker() {
 		a.commitSandboxBrokerSession(i.ID, staged)
 	} else {
@@ -249,10 +251,10 @@ func (a *Agent) executeUpdateNetwork(ctx context.Context, q command) response {
 		} else {
 			a.detachEgressDNS(slot, receipt.Birth)
 		}
-		if hadBrokerBefore {
-			a.detachEgressBrokerKeepSession(slot, receipt.Birth)
-		}
 		if captured.HasBroker() {
+			if hadBrokerBefore {
+				a.dropEgressBrokerConnections(slot, receipt)
+			}
 			if lerr := a.attachEgressBroker(runCtx, i.ID, slot, receipt); lerr != nil && listenerErr == nil {
 				listenerErr = lerr
 				listenerStage = "broker"

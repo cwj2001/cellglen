@@ -563,6 +563,45 @@ type proxySpec struct {
 	UID, GID int
 }
 
+func isReservedSlotListenerPort(port int) bool {
+	return port == int(firecracker.DomainDNSListenerPort) || port == int(firecracker.CredentialBrokerPort)
+}
+
+// dialProxyPeer dials a slot peer TCP endpoint while avoiding ephemeral source
+// ports that collide with the slot's fixed host DNS/broker listener ports when
+// net.ipv4.ip_local_port_range overlaps 15353 or 18080.
+func dialProxyPeer(peer, port string) (net.Conn, error) {
+	return dialProxyPeerWith(net.DialTimeout, peer, port)
+}
+
+func dialProxyPeerWith(dial func(network, address string, timeout time.Duration) (net.Conn, error), peer, port string) (net.Conn, error) {
+	addr := net.JoinHostPort(peer, port)
+	var rejected []net.Conn
+	defer func() {
+		for _, c := range rejected {
+			if tc, ok := c.(*net.TCPConn); ok {
+				// Send immediate RST so the colliding local port does not linger in TIME_WAIT.
+				_ = tc.SetLinger(0)
+			}
+			_ = c.Close()
+		}
+	}()
+	for range 4 {
+		c, err := dial("tcp", addr, 5*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		la, ok := c.LocalAddr().(*net.TCPAddr)
+		if !ok || !isReservedSlotListenerPort(la.Port) {
+			return c, nil
+		}
+		// Keep colliding sockets open until retry completes so the kernel cannot
+		// hand back the same local port on the next attempt.
+		rejected = append(rejected, c)
+	}
+	return nil, errors.New("unable to allocate non-colliding local proxy port")
+}
+
 func proxy(peer string, ports []string) error {
 	for i, p := range ports {
 		f := os.NewFile(uintptr(4+i), "listener")
@@ -579,7 +618,7 @@ func proxy(peer string, ports []string) error {
 				}
 				go func() {
 					defer a.Close()
-					b, e := net.DialTimeout("tcp", net.JoinHostPort(peer, p), 5*time.Second)
+					b, e := dialProxyPeer(peer, p)
 					if e != nil {
 						return
 					}

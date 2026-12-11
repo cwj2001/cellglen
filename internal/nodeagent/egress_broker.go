@@ -22,6 +22,7 @@ import (
 
 type slotBrokerListener interface {
 	Addr() netip.AddrPort
+	DropConnections()
 	Close() error
 }
 
@@ -783,9 +784,20 @@ func (a *Agent) attachEgressBroker(ctx context.Context, id string, slot int, rec
 		b.mu.Unlock()
 		return nil
 	}
+	var stale []*egressBrokerBinding
+	for otherBirth, other := range b.listeners {
+		if other.slot == slot && otherBirth != receipt.Birth {
+			stale = append(stale, other)
+			delete(b.listeners, otherBirth)
+		}
+	}
 	listenFn := b.listen
 	maxInFlight := b.broker.MaxInFlightPerSlot()
 	b.mu.Unlock()
+
+	for _, prev := range stale {
+		_ = prev.listener.Close()
+	}
 
 	birth := receipt.Birth
 	tlsCfg := b.broker.TLSConfigForSlot(func(hsCtx context.Context) (egressbroker.AuthGrant, error) {
@@ -826,22 +838,23 @@ func (a *Agent) attachEgressBroker(ctx context.Context, id string, slot int, rec
 	return nil
 }
 
-func (a *Agent) detachEgressBrokerKeepSession(slot int, birth string) {
+func (a *Agent) dropEgressBrokerConnections(slot int, receipt firecracker.NetworkReceipt) bool {
 	b := a.egressBroker
-	if b == nil || birth == "" {
-		return
+	if b == nil || receipt.Birth == "" {
+		return false
 	}
 	b.mu.Lock()
-	entry := b.listeners[birth]
+	entry := b.listeners[receipt.Birth]
 	if entry != nil && (slot == 0 || entry.slot == slot) {
-		delete(b.listeners, birth)
-	} else {
-		entry = nil
+		entry.policyDigest = receipt.PolicyDigest
+		entry.generation = receipt.Generation
+		ln := entry.listener
+		b.mu.Unlock()
+		ln.DropConnections()
+		return true
 	}
 	b.mu.Unlock()
-	if entry != nil {
-		_ = entry.listener.Close()
-	}
+	return false
 }
 
 func (a *Agent) detachEgressBroker(slot int, birth string) {
