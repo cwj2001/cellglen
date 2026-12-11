@@ -26,6 +26,7 @@ var baseAgentSchema = map[string]string{
 }
 
 const diagnosticOperationsIndex = "operations_sandbox_key ON operations(sid,key)"
+const catalogBindingsIndex = "catalog_bindings_kind_phase_id ON bindings(kind,phase,id)"
 
 const diagnosticUnsettledOperations = "phase!='done'"
 const diagnosticUnsettledBindings = "phase NOT IN ('ready','removed','cancelled')"
@@ -38,6 +39,7 @@ const diagnosticUnsettledBindingsIndex = "diagnostic_unsettled_bindings ON bindi
 // these optional indexes even though user_version and authority tables are unchanged.
 var agentReadIndexes = map[string]string{
 	"operations_sandbox_key":              "CREATE INDEX " + diagnosticOperationsIndex,
+	"catalog_bindings_kind_phase_id":      "CREATE INDEX " + catalogBindingsIndex,
 	"diagnostic_unsettled_operations":     "CREATE INDEX " + diagnosticUnsettledOperationsIndex,
 	"diagnostic_unsettled_bindings":       "CREATE INDEX " + diagnosticUnsettledBindingsIndex,
 	"create_result_intent_create_subject": "CREATE INDEX " + createResultIntentCreateSubjectIndex,

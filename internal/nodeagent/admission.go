@@ -73,7 +73,7 @@ func (a *Agent) loadAdmission() error {
 		}
 	}
 	a.freePorts = make([]int, 0, a.cfg.PortMax-a.cfg.PortMin+1)
-	for port := a.cfg.PortMax; port >= a.cfg.PortMin; port-- {
+	for port := a.cfg.PortMin; port <= a.cfg.PortMax; port++ {
 		if !used[port] {
 			a.freePorts = append(a.freePorts, port)
 		}

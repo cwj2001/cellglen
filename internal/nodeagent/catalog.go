@@ -107,13 +107,14 @@ func (a *Agent) readLocked(q command) response {
 			return pending()
 		}
 
-		if !i.ExpiresAt.IsZero() && a.instanceExpired(i) {
+		now := a.wallTime()
+		if !i.ExpiresAt.IsZero() && a.instanceExpiredAt(i, now) {
 			return refused("expired")
 		}
 		if !stableSuspensionPhase(p) || a.egressIntegrityFencedLocked(i.ID) {
 			i.State = "unknown"
 			out := pending()
-			d := a.descriptorInstance(i)
+			d := a.descriptorInstanceAt(i, now)
 			out.Instance = &d
 			return out
 		}
@@ -124,7 +125,7 @@ func (a *Agent) readLocked(q command) response {
 		if p == "ready" {
 			i.State = "running"
 		}
-		d := a.descriptorInstance(i)
+		d := a.descriptorInstanceAt(i, now)
 		return response{Instance: &d}
 	case "snapshot":
 		s, p, e := a.journal.snapshot(q.ID)
@@ -152,13 +153,14 @@ func (a *Agent) readLocked(q command) response {
 	if q.Operation == "snapshots" {
 		kind = "snapshot"
 	}
+	now := a.wallTime()
 	out := response{Complete: true}
 	if kind == "instance" {
-		if a.journal.db.QueryRow("SELECT COUNT(*) FROM bindings b JOIN deadlines d ON b.id=d.id WHERE b.kind='instance' AND b.phase='ready' AND d.expires>?", a.wallTime().UnixNano()).Scan(&out.Running) != nil {
+		if a.journal.db.QueryRow("SELECT COUNT(*) FROM bindings b JOIN deadlines d ON b.id=d.id WHERE b.kind='instance' AND b.phase='ready' AND d.expires>?", now.UnixNano()).Scan(&out.Running) != nil {
 			return pending()
 		}
 	}
-	rows, e := a.journal.db.Query("SELECT id,payload,phase FROM bindings WHERE kind=? AND id>? AND phase!='runtime-backing' AND (phase IN ('ready','paused','hibernated','remote-hibernated') OR (kind='snapshot' AND phase NOT IN ('removed','cancelled') AND (EXISTS(SELECT 1 FROM checkpoint_imports WHERE checkpoint_imports.id=bindings.id) OR EXISTS(SELECT 1 FROM authority WHERE key GLOB 'suspension:*' AND json_extract(CAST(value AS TEXT),'$.snapshotID')=bindings.id)))) AND (kind='snapshot' OR id IN (SELECT id FROM deadlines WHERE expires>?) OR EXISTS(SELECT 1 FROM operations o WHERE o.sid=bindings.id AND o.key GLOB 'lifetimeSet:*')) ORDER BY id LIMIT ?", kind, req.Cursor, a.wallTime().UnixNano(), req.Limit+1)
+	rows, e := a.journal.db.Query("SELECT id,payload,phase FROM bindings WHERE kind=? AND id>? AND phase!='runtime-backing' AND (phase IN ('ready','paused','hibernated','remote-hibernated') OR (kind='snapshot' AND phase NOT IN ('removed','cancelled') AND (EXISTS(SELECT 1 FROM checkpoint_imports WHERE checkpoint_imports.id=bindings.id) OR EXISTS(SELECT 1 FROM authority WHERE key GLOB 'suspension:*' AND json_extract(CAST(value AS TEXT),'$.snapshotID')=bindings.id)))) AND (kind='snapshot' OR id IN (SELECT id FROM deadlines WHERE expires>?) OR EXISTS(SELECT 1 FROM operations o WHERE o.sid=bindings.id AND o.key GLOB 'lifetimeSet:*')) ORDER BY id LIMIT ?", kind, req.Cursor, now.UnixNano(), req.Limit+1)
 	if e != nil {
 		return pending()
 	}
@@ -189,7 +191,7 @@ func (a *Agent) readLocked(q command) response {
 			if json.Unmarshal(raw, &dto) != nil {
 				return pending()
 			}
-			if a.instanceExpired(dto.core()) {
+			if a.instanceExpiredAt(dto.core(), now) {
 				continue
 			}
 			out.Instances = append(out.Instances, dto)
@@ -222,7 +224,7 @@ func (a *Agent) readLocked(q command) response {
 			dto.State = phase
 		}
 		dto = instanceWire(dto.core())
-		if !dto.EnvdObservation.IsZero() && !a.applicableObservationFromBinding(dto, current, instanceBindings[n], phase) {
+		if !dto.EnvdObservation.IsZero() && !a.applicableObservationFromBindingAt(dto, current, instanceBindings[n], phase, now) {
 			dto.EnvdObservation = core.EnvdObservation{}
 		}
 		dto.EnvVars = nil

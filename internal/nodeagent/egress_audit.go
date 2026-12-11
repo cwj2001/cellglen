@@ -126,7 +126,7 @@ func (a *Agent) startEgressAudit(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	a.egressAudit = &egressAuditRuntime{store: s, streams: make(map[string]*egressAuditStream), attaching: make(map[string]*egressAuditAttach), degraded: make(map[string]egressAuditProblem), integrity: make(map[string]bool), ctx: ctx, counterSlots: make(chan struct{}, 4)}
+	a.egressAudit = &egressAuditRuntime{store: s, streams: make(map[string]*egressAuditStream), attaching: make(map[string]*egressAuditAttach), degraded: make(map[string]egressAuditProblem), integrity: make(map[string]bool), ctx: ctx, counterSlots: make(chan struct{}, 8)}
 	a.egressDNS = newEgressDNSRuntime(ctx)
 	if err := a.loadEgressIntegrityFences(); err != nil {
 		a.stopEgressDNS()
@@ -440,7 +440,7 @@ func (a *Agent) egressAuditCommand(ctx context.Context, q command, owner *core.E
 
 func (a *Agent) pollEgressCounters(ctx context.Context, helper, id string, slot int, receipt firecracker.NetworkReceipt) {
 	r := a.egressAudit
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	var tracker nflog.CounterTracker
 	for {

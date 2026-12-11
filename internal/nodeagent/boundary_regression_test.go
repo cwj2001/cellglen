@@ -123,10 +123,25 @@ func TestAmbiguousAdmissionCommitDoesNotBlockOtherSubjects(t *testing.T) {
 			t.Fatal("ambiguous subject released its port")
 		}
 		mustOK(t, s.Remove(context.Background(), first.ID))
+		h.agent.mu.Lock()
+		stillReserved := len(h.agent.reservedPorts[first.ID])
+		freeSet := make(map[int]bool, len(h.agent.freePorts))
+		for _, p := range h.agent.freePorts {
+			freeSet[p] = true
+		}
+		h.agent.mu.Unlock()
+		if stillReserved != 0 {
+			t.Fatal("positive no-effect cancellation retained reserved port")
+		}
+		for _, m := range held.Ports {
+			if !freeSet[m.HostPort] {
+				t.Fatal("positive no-effect cancellation did not return port to free pool")
+			}
+		}
 		third, e := s.Create(context.Background(), h.request())
 		mustOK(t, e)
-		if !sameTestPorts(third, held) {
-			t.Fatal("positive no-effect cancellation retained reserved port")
+		if sameTestPorts(third, second) {
+			t.Fatal("subsequent create collided with live instance ports")
 		}
 	})
 }

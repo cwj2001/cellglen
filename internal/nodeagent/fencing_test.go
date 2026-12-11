@@ -120,12 +120,24 @@ func TestStartupDispositionPreservesPortResponsibility(t *testing.T) {
 				mustOK(t, e)
 				h.agent.mu.Lock()
 				failed, _, err := h.agent.journal.instance(q.ID)
+				reserved := len(h.agent.reservedPorts[q.ID])
+				freeSet := make(map[int]bool, len(h.agent.freePorts))
+				for _, p := range h.agent.freePorts {
+					freeSet[p] = true
+				}
 				h.agent.mu.Unlock()
 				mustOK(t, err)
-				if clean && !sameTestPorts(replacement, failed) {
-					t.Fatal("proved clean startup retained port")
+				if clean {
+					if reserved != 0 {
+						t.Fatal("proved clean startup retained port")
+					}
+					for _, m := range failed.Ports {
+						if !freeSet[m.HostPort] && !sameTestPorts(replacement, failed) {
+							t.Fatal("proved clean startup did not return port to free pool")
+						}
+					}
 				}
-				if !clean && sameTestPorts(replacement, failed) {
+				if !clean && (reserved == 0 || sameTestPorts(replacement, failed)) {
 					t.Fatal("unknown startup released port")
 				}
 			})

@@ -572,6 +572,222 @@ func TestEgressDNSNodeRestartReattachesAndIntegrityFailureFencesBinding(t *testi
 	mustOK(t, reopened.Remove(ctx, inst.ID))
 }
 
+func TestEgressDNSCacheRespectsLeaseExpiryAndDetach(t *testing.T) {
+	var calls atomic.Int32
+	now := time.Now().UTC()
+	var clockMu sync.Mutex
+
+	installLoopbackDNSHooks(t, func(_ context.Context, _ string, _ string, _ int, req firecracker.DomainDNSRequest) (firecracker.DomainDNSResponse, error) {
+		calls.Add(1)
+		clockMu.Lock()
+		leaseExp := now.Add(10 * time.Second)
+		clockMu.Unlock()
+		return firecracker.DomainDNSResponse{
+			Version:        1,
+			Reply:          makeDNSAReplyBytes(req.Query, [4]byte{198, 51, 100, 30}),
+			RCode:          0,
+			LeaseExpiresAt: leaseExp,
+		}, nil
+	})
+
+	h := recoveryHarness(t)
+	ctx := context.Background()
+	model := &suspensionStateEngine{
+		stateEngine: h.engine,
+		paused:      make(map[string]bool),
+		freeze:      make(map[string]string),
+		pauseACK:    make(map[string]bool),
+		completed:   make(map[string]worker.SuspensionIntent),
+	}
+	model.mu.Lock()
+	model.version = "0.11.0"
+	model.mu.Unlock()
+
+	engine := &domainLifecycleEngine{
+		suspensionStateEngine: model,
+		ceiling:               domainTestCeiling(),
+		helper:                filepath.Join(t.TempDir(), "unused-helper"),
+		slots:                 make(map[string]int),
+		births:                make(map[string]string),
+	}
+
+	h.agent.wallNow = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	h.agent.mu.Lock()
+	h.agent.engine = engine
+	h.agent.egressDNS.listen = loopbackDNSListen
+	h.agent.egressDNS.query = defaultEgressDNSQuery
+	mustOK(t, h.agent.loadEgressCustody(ctx))
+	h.agent.mu.Unlock()
+
+	mustOK(t, engine.SetEgressAuditObserver(func(c context.Context, helper, id string, slot int, receipt firecracker.NetworkReceipt) error {
+		if err := h.agent.BindEgressReceipt(id, slot, receipt); err != nil {
+			return err
+		}
+		return h.agent.attachEgressDNS(c, helper, id, slot, receipt)
+	}, h.agent.DetachEgressAudit))
+
+	req := h.request()
+	yes := true
+	req.Egress.Internet = &yes
+	inst, err := h.client.Create(ctx, req)
+	mustOK(t, err)
+
+	engine.mu.Lock()
+	birth := engine.births[inst.ID]
+	engine.mu.Unlock()
+	h.agent.egressDNS.mu.Lock()
+	binding := h.agent.egressDNS.listeners[birth]
+	h.agent.egressDNS.mu.Unlock()
+	if binding == nil {
+		t.Fatal("missing DNS listener")
+	}
+
+	// First query populates cache; next 5 queries hit cache with patched IDs (still 1 helper call).
+	for i := uint16(0); i < 6; i++ {
+		txID := uint16(0x3000) + i
+		hdr := sendLoopbackUDP(t, binding.listener.UDPAddr(), makeDNSQueryBytes(t, txID, "api.example.com"))
+		if hdr.ID != txID || hdr.RCode != dnsmessage.RCodeSuccess {
+			t.Fatalf("query %d failed: %+v", i, hdr)
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected 1 helper call with cache, got %d", got)
+	}
+
+	// Advance past half the 10s lease (5s): cache expires before kernel lease, forcing refresh.
+	clockMu.Lock()
+	now = now.Add(6 * time.Second)
+	clockMu.Unlock()
+	hdr := sendLoopbackUDP(t, binding.listener.UDPAddr(), makeDNSQueryBytes(t, 0x3010, "api.example.com"))
+	if hdr.ID != 0x3010 || hdr.RCode != dnsmessage.RCodeSuccess {
+		t.Fatalf("refresh query failed: %+v", hdr)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("expected 2nd helper call after half-lease expiry, got %d", got)
+	}
+
+	// Removing sandbox clears cache entries for its birth.
+	mustOK(t, h.client.Remove(ctx, inst.ID))
+	h.agent.egressDNS.mu.Lock()
+	remaining := len(h.agent.egressDNS.cache)
+	h.agent.egressDNS.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected 0 cached DNS entries after remove, got %d", remaining)
+	}
+}
+
+func TestEgressDNSShortCircuitsIPv4AAAAAndCoalescesConcurrentQueries(t *testing.T) {
+	var calls atomic.Int32
+	gate := make(chan struct{})
+	started := make(chan struct{}, 1)
+
+	installLoopbackDNSHooks(t, func(_ context.Context, _ string, _ string, _ int, req firecracker.DomainDNSRequest) (firecracker.DomainDNSResponse, error) {
+		calls.Add(1)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-gate
+		return firecracker.DomainDNSResponse{
+			Version:        1,
+			Reply:          makeDNSAReplyBytes(req.Query, [4]byte{198, 51, 100, 40}),
+			RCode:          0,
+			LeaseExpiresAt: time.Now().UTC().Add(10 * time.Second),
+		}, nil
+	})
+
+	h := recoveryHarness(t)
+	ctx := context.Background()
+	model := &suspensionStateEngine{
+		stateEngine: h.engine,
+		paused:      make(map[string]bool),
+		freeze:      make(map[string]string),
+		pauseACK:    make(map[string]bool),
+		completed:   make(map[string]worker.SuspensionIntent),
+	}
+	model.mu.Lock()
+	model.version = "0.11.0"
+	model.mu.Unlock()
+
+	engine := &domainLifecycleEngine{
+		suspensionStateEngine: model,
+		ceiling:               domainTestCeiling(),
+		helper:                filepath.Join(t.TempDir(), "unused-helper"),
+		slots:                 make(map[string]int),
+		births:                make(map[string]string),
+	}
+	h.agent.mu.Lock()
+	h.agent.engine = engine
+	h.agent.egressDNS.listen = loopbackDNSListen
+	h.agent.egressDNS.query = defaultEgressDNSQuery
+	mustOK(t, h.agent.loadEgressCustody(ctx))
+	h.agent.mu.Unlock()
+
+	mustOK(t, engine.SetEgressAuditObserver(func(c context.Context, helper, id string, slot int, receipt firecracker.NetworkReceipt) error {
+		if err := h.agent.BindEgressReceipt(id, slot, receipt); err != nil {
+			return err
+		}
+		return h.agent.attachEgressDNS(c, helper, id, slot, receipt)
+	}, h.agent.DetachEgressAudit))
+
+	req := h.request()
+	yes := true
+	req.Egress.Internet = &yes
+	inst, err := h.client.Create(ctx, req)
+	mustOK(t, err)
+	defer h.client.Remove(ctx, inst.ID)
+
+	engine.mu.Lock()
+	birth := engine.births[inst.ID]
+	engine.mu.Unlock()
+	h.agent.egressDNS.mu.Lock()
+	binding := h.agent.egressDNS.listeners[birth]
+	h.agent.egressDNS.mu.Unlock()
+
+	// 1. AAAA query on IPv4-only sandbox must return empty NOERROR locally with 0 helper calls.
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x4001, RecursionDesired: true})
+	_ = b.StartQuestions()
+	_ = b.Question(dnsmessage.Question{Name: dnsmessage.MustNewName("api.example.com."), Type: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET})
+	aaaaWire, err := b.Finish()
+	mustOK(t, err)
+	if hdr := sendLoopbackUDP(t, binding.listener.UDPAddr(), aaaaWire); hdr.ID != 0x4001 || hdr.RCode != dnsmessage.RCodeSuccess {
+		t.Fatalf("IPv4 AAAA short-circuit failed: %+v", hdr)
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("IPv4 AAAA query invoked helper %d times, want 0", got)
+	}
+
+	// 2. 6 concurrent cold A queries for the same domain coalesce into a single helper call.
+	var wg sync.WaitGroup
+	errs := make(chan error, 6)
+	for i := uint16(0); i < 6; i++ {
+		wg.Add(1)
+		go func(idx uint16) {
+			defer wg.Done()
+			txID := uint16(0x4100) + idx
+			hdr := sendLoopbackUDP(t, binding.listener.UDPAddr(), makeDNSQueryBytes(t, txID, "api.example.com"))
+			if hdr.ID != txID || hdr.RCode != dnsmessage.RCodeSuccess {
+				errs <- errors.New("coalesced query returned wrong header")
+			}
+		}(i)
+	}
+	<-started
+	time.Sleep(40 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatal(e)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected 6 concurrent cold queries to coalesce into 1 helper call, got %d", got)
+	}
+}
+
 func TestEgressDNSAllowsSuspensionPendingRunningStageAndRefusesPauseIntent(t *testing.T) {
 	installLoopbackDNSHooks(t, func(_ context.Context, _ string, _ string, _ int, req firecracker.DomainDNSRequest) (firecracker.DomainDNSResponse, error) {
 		return firecracker.DomainDNSResponse{

@@ -36,7 +36,10 @@ func validLifetimeResponse(q TimeoutRequest, r response) bool {
 	return r.Code == "" && !r.Pending && i != nil && i.ID == q.ID && i.Owner == r.Owner && i.Owner.Generation != 0 && identifier.MatchString(i.Owner.NodeID) && identifier.MatchString(i.Owner.Incarnation) && identifier.MatchString(i.TemplateID) && !i.CreatedAt.IsZero() && !i.ExpiresAt.IsZero() && len(i.AccessToken) >= 32 && i.CPUCount > 0 && i.MemoryMB > 0 && i.DiskSizeMB > 0 && core.ValidatePortMappings(i.Ports) == nil && (i.StorageMode == "" || core.ValidateStorageMode(i.StorageMode, i.StorageBindingID) == nil)
 }
 
-func (a *Agent) instanceExpired(i core.Instance) bool { return !a.wallTime().Before(i.ExpiresAt) }
+func (a *Agent) instanceExpired(i core.Instance) bool { return a.instanceExpiredAt(i, a.wallTime()) }
+func (a *Agent) instanceExpiredAt(i core.Instance, now time.Time) bool {
+	return !now.Before(i.ExpiresAt)
+}
 func (a *Agent) wallTime() time.Time {
 	if a.wallNow != nil {
 		return a.wallNow()

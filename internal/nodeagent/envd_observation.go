@@ -12,11 +12,16 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 )
 
 // applicableObservation authenticates the accepted command and completion.
 // A transfer retains its audit observation but cannot advertise it as current.
 func (a *Agent) applicableObservation(i instanceDTO) bool {
+	return a.applicableObservationAt(i, a.wallTime())
+}
+
+func (a *Agent) applicableObservationAt(i instanceDTO, now time.Time) bool {
 	var binding []byte
 	var phase string
 	var current instanceDTO
@@ -24,7 +29,7 @@ func (a *Agent) applicableObservation(i instanceDTO) bool {
 		json.Unmarshal(binding, &current) != nil {
 		return false
 	}
-	return a.applicableObservationFromBinding(i, current, binding, phase)
+	return a.applicableObservationFromBindingAt(i, current, binding, phase, now)
 }
 
 // The caller holds a.mu and supplies the current binding read under that same
@@ -32,8 +37,12 @@ func (a *Agent) applicableObservation(i instanceDTO) bool {
 // and full metadata decode; the unprojected binding and its original bytes must
 // come from that same record and still match DONE.
 func (a *Agent) applicableObservationFromBinding(i, current instanceDTO, binding []byte, bindingPhase string) bool {
+	return a.applicableObservationFromBindingAt(i, current, binding, bindingPhase, a.wallTime())
+}
+
+func (a *Agent) applicableObservationFromBindingAt(i, current instanceDTO, binding []byte, bindingPhase string, now time.Time) bool {
 	if bindingPhase != "ready" || current.CreatedAt.IsZero() || current.ExpiresAt.IsZero() ||
-		a.instanceExpired(current.core()) {
+		a.instanceExpiredAt(current.core(), now) {
 		return false
 	}
 	o := i.EnvdObservation
@@ -52,7 +61,7 @@ func (a *Agent) applicableObservationFromBinding(i, current instanceDTO, binding
 		if json.Unmarshal(original, &q) != nil || digest(q) != recordedDigest || q.Key != o.Origin.OperationKey || q.Operation != "resume" {
 			return false
 		}
-		return a.applicableResumeObservation(i, current, binding, q, recordedDigest, result)
+		return a.applicableResumeObservationAt(i, current, binding, q, recordedDigest, result, now)
 	}
 	// Once suspension has established another execution cycle, an original
 	// create/restore DONE cannot make its older process sample current again.
@@ -111,9 +120,9 @@ func (a *Agent) applicableObservationFromBinding(i, current instanceDTO, binding
 
 // Resume metadata uses the existing current-cycle stage witness and DONE. It
 // deliberately does not enter the create/restore proof memo or call the runtime.
-func (a *Agent) applicableResumeObservation(i, current instanceDTO, binding []byte, q command, recordedDigest string, result []byte) bool {
+func (a *Agent) applicableResumeObservationAt(i, current instanceDTO, binding []byte, q command, recordedDigest string, result []byte, now time.Time) bool {
 	if q.ID != i.ID || !validCommand(q) || i.Owner.Generation == 0 || i.Owner != a.owner(i.Owner.Generation) ||
-		a.instanceExpired(current.core()) || core.ValidatePortMappings(current.Ports) != nil {
+		a.instanceExpiredAt(current.core(), now) || core.ValidatePortMappings(current.Ports) != nil {
 		return false
 	}
 	currentJSON, err := json.Marshal(current)
@@ -259,8 +268,12 @@ func (a *Agent) sameObservationLifetimeBinding(current, canonical core.Instance)
 }
 
 func (a *Agent) descriptorInstance(i core.Instance) instanceDTO {
+	return a.descriptorInstanceAt(i, a.wallTime())
+}
+
+func (a *Agent) descriptorInstanceAt(i core.Instance, now time.Time) instanceDTO {
 	d := instanceWire(i)
-	if !d.EnvdObservation.IsZero() && !a.applicableObservation(d) {
+	if !d.EnvdObservation.IsZero() && !a.applicableObservationAt(d, now) {
 		d.EnvdObservation = core.EnvdObservation{}
 	}
 	return d

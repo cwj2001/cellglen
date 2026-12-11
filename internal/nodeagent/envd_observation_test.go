@@ -353,3 +353,50 @@ func TestEnvdObservationRecoveryMetadataRefusalKeepsReadyLifetime(t *testing.T) 
 	}
 	mustOK(t, h.client.Remove(context.Background(), q.ID))
 }
+
+func TestCatalogAndInstanceUseConsistentExpiryClockSnapshot(t *testing.T) {
+	testServices(t, func(t *testing.T, h *harness, service Service) {
+		h.engine.version = "0.10.0-observed"
+		q := h.request()
+		q.TimeoutSeconds = 30
+		created, err := service.Create(context.Background(), q)
+		mustOK(t, err)
+		requireEnvdVersion(t, created, "0.10.0-observed")
+
+		// A clock that crosses ExpiresAt between consecutive wallTime() reads
+		// must never produce a torn running descriptor with an empty envdVersion.
+		var calls int
+		h.agent.mu.Lock()
+		h.agent.wallNow = func() time.Time {
+			calls++
+			if calls == 1 {
+				return created.ExpiresAt.Add(-time.Millisecond)
+			}
+			return created.ExpiresAt.Add(time.Millisecond)
+		}
+		h.agent.mu.Unlock()
+		defer func() {
+			h.agent.mu.Lock()
+			h.agent.wallNow = nil
+			h.agent.mu.Unlock()
+		}()
+
+		calls = 0
+		page, err := service.Instances(context.Background(), CatalogRequest{})
+		mustOK(t, err)
+		if len(page.Items) != 1 {
+			t.Fatalf("expected 1 catalog item from pre-expiry snapshot, got %d", len(page.Items))
+		}
+		requireEnvdVersion(t, page.Items[0], "0.10.0-observed")
+
+		calls = 0
+		got, err := service.Instance(context.Background(), q.ID)
+		mustOK(t, err)
+		requireEnvdVersion(t, got, "0.10.0-observed")
+
+		h.agent.mu.Lock()
+		h.agent.wallNow = nil
+		h.agent.mu.Unlock()
+		mustOK(t, service.Remove(context.Background(), q.ID))
+	})
+}

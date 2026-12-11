@@ -68,6 +68,11 @@ type Agent struct {
 	templateList      []TemplateInfo
 	hasCatalog        bool
 	catalogEpoch      string
+	terminalSeen           map[string]time.Time
+	terminalRetention      time.Duration
+	startingAbandonedSeen  map[string]time.Time
+	abandonedStartingGrace time.Duration
+	lastPruneAt            time.Time
 }
 
 func New(c Config, e worker.Engine, r *worker.NodeResources) (*Agent, error) {

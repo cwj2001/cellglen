@@ -530,7 +530,7 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			} else if index > envdIndex {
 				guest = a.cfg.HTTPPorts[index-1]
 			}
-			ports[index] = core.PortMapping{GuestPort: guest, HostPort: a.freePorts[len(a.freePorts)-1-index]}
+			ports[index] = core.PortMapping{GuestPort: guest, HostPort: a.freePorts[index]}
 		}
 		tpl, ready := a.templateInfo(req.TemplateID)
 		if !ready || !tpl.Ready {
@@ -677,10 +677,6 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			a.mu.Unlock()
 			return pending()
 		}
-		if s.EngineRef == "" {
-			a.mu.Unlock()
-			return pending()
-		}
 		if record, importPhase, importErr := a.checkpointImport(s.ID); importErr == nil {
 			if !a.ownsCheckpointImport(record, s.ID) || (importPhase != "accepted" && importPhase != "effect" && importPhase != "verified" && importPhase != "cancelled") {
 				a.mu.Unlock()
@@ -692,9 +688,23 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			a.mu.Unlock()
 			return pending()
 		}
-		if imported == nil && phase != "ready" && phase != "removing" && phase != "cancelling" {
-			a.mu.Unlock()
-			return pending()
+		if imported != nil {
+			if s.EngineRef == "" {
+				a.mu.Unlock()
+				return pending()
+			}
+		} else {
+			if phase != "ready" && phase != "removing" && phase != "cancelling" && phase != "starting" {
+				a.mu.Unlock()
+				return pending()
+			}
+			if s.EngineRef == "" {
+				if phase != "starting" && phase != "removing" && phase != "cancelling" {
+					a.mu.Unlock()
+					return pending()
+				}
+				s.EngineRef = "platform-" + s.ID + ":capture"
+			}
 		}
 	default:
 		a.mu.Unlock()
@@ -761,7 +771,8 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 	if q.Operation == "create" || q.Operation == "restore" {
 		a.instanceCount++
 		a.reservedPorts[i.ID] = i.Ports
-		a.freePorts = a.freePorts[:len(a.freePorts)-len(i.Ports)]
+		n := copy(a.freePorts, a.freePorts[len(i.Ports):])
+		a.freePorts = a.freePorts[:n]
 		a.publishPlacementGateLocked()
 	}
 	if q.Operation == "capture" {
@@ -928,6 +939,29 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 	}
 	out.CaptureEvidence = captureEvidence
 	out.CaptureRuntimeRequired = captureRuntimeRequired
+	var (
+		needWitness = err == nil || (q.Operation == "capture" && ref != "")
+		w           completionWitness
+		witnessErr  error
+		captured    *capturedCheckpoint
+	)
+	if needWitness {
+		var preparedCapture *capturedCheckpoint
+		if q.Operation == "capture" && out.CaptureEvidence != nil {
+			a.mu.Lock()
+			record, captureErr := a.captureRecord(s, out.CaptureEvidence)
+			a.mu.Unlock()
+			if captureErr != nil {
+				witnessErr = captureErr
+			} else {
+				preparedCapture = &record
+			}
+		}
+		if witnessErr == nil {
+			w, witnessErr = a.saveCompletionWithCaptured(q, sid, i, s, out, err == nil, preparedCapture)
+			captured = w.Captured
+		}
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	defer delete(a.active, sid)
@@ -950,13 +984,10 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 	if q.Operation == "capture" && ref == "" && err != nil && out.CleanupConfirmed && !out.NativeStarted {
 		a.ambiguousAdmissions[s.ID] = true
 	}
-	var captured *capturedCheckpoint
-	if err == nil || (q.Operation == "capture" && ref != "") {
-		w, witnessErr := a.saveCompletion(q, sid, i, s, out, err == nil)
+	if needWitness {
 		if witnessErr != nil || a.adoptCompletionLifetime(context.Background(), q, w) != nil {
 			return accepted
 		}
-		captured = w.Captured
 	}
 	tx, dbErr := a.journal.db.Begin()
 	if dbErr != nil {
@@ -1192,6 +1223,7 @@ func (a *Agent) expiry(ctx context.Context) {
 				}()
 			}
 			workers.Wait()
+			a.maybePruneTerminalEntities(ctx)
 		}
 	}
 }

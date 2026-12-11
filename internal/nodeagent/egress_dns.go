@@ -44,10 +44,38 @@ type egressDNSAuth struct {
 	directDNS        []netip.AddrPort
 }
 
+type egressDNSCacheKey struct {
+	birth        string
+	policyDigest string
+	generation   uint32
+	qname        string
+	qtype        dnsmessage.Type
+	tcp          bool
+}
+
+type egressDNSCacheEntry struct {
+	reply     []byte
+	expiresAt time.Time
+}
+
+const (
+	egressDNSCacheMaxEntries = 512
+	egressDNSCacheMaxTTL     = 15 * time.Second
+	egressDNSCacheMinLease   = 2 * time.Second
+)
+
+type egressDNSInflight struct {
+	done chan struct{}
+	resp firecracker.DomainDNSResponse
+	err  error
+}
+
 type egressDNSRuntime struct {
 	mu        sync.Mutex
 	closed    bool
 	listeners map[string]*egressDNSBinding
+	cache     map[egressDNSCacheKey]egressDNSCacheEntry
+	inflight  map[egressDNSCacheKey]*egressDNSInflight
 	wg        sync.WaitGroup
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -80,10 +108,86 @@ func newEgressDNSRuntime(parent context.Context) *egressDNSRuntime {
 	ctx, cancel := context.WithCancel(parent)
 	return &egressDNSRuntime{
 		listeners: make(map[string]*egressDNSBinding),
+		cache:     make(map[egressDNSCacheKey]egressDNSCacheEntry),
+		inflight:  make(map[egressDNSCacheKey]*egressDNSInflight),
 		ctx:       ctx,
 		cancel:    cancel,
 		listen:    defaultEgressDNSListen,
 		query:     defaultEgressDNSQuery,
+	}
+}
+
+func (d *egressDNSRuntime) cacheLookup(key egressDNSCacheKey, now time.Time) ([]byte, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.cache == nil {
+		return nil, false
+	}
+	entry, ok := d.cache[key]
+	if !ok {
+		return nil, false
+	}
+	if !now.Before(entry.expiresAt) {
+		delete(d.cache, key)
+		return nil, false
+	}
+	return slices.Clone(entry.reply), true
+}
+
+func (d *egressDNSRuntime) cacheStore(key egressDNSCacheKey, reply []byte, leaseExpiresAt, cutoff, now time.Time) {
+	remaining := leaseExpiresAt.Sub(now)
+	if remaining < egressDNSCacheMinLease || len(reply) < 12 {
+		return
+	}
+	ttl := min(remaining/2, egressDNSCacheMaxTTL)
+	exp := now.Add(ttl)
+	if exp.After(cutoff) {
+		exp = cutoff
+	}
+	if !exp.After(now) {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return
+	}
+	if d.cache == nil {
+		d.cache = make(map[egressDNSCacheKey]egressDNSCacheEntry)
+	}
+	if len(d.cache) >= egressDNSCacheMaxEntries {
+		for k, v := range d.cache {
+			if !now.Before(v.expiresAt) {
+				delete(d.cache, k)
+			}
+		}
+		if len(d.cache) >= egressDNSCacheMaxEntries {
+			var oldestKey egressDNSCacheKey
+			var oldestExp time.Time
+			first := true
+			for k, v := range d.cache {
+				if first || v.expiresAt.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = v.expiresAt
+					first = false
+				}
+			}
+			if !first {
+				delete(d.cache, oldestKey)
+			}
+		}
+	}
+	d.cache[key] = egressDNSCacheEntry{
+		reply:     slices.Clone(reply),
+		expiresAt: exp,
+	}
+}
+
+func (d *egressDNSRuntime) purgeCacheBirthLocked(birth string) {
+	for k := range d.cache {
+		if k.birth == birth {
+			delete(d.cache, k)
+		}
 	}
 }
 
@@ -100,6 +204,7 @@ func (a *Agent) stopEgressDNS() {
 		active = append(active, entry)
 		delete(d.listeners, birth)
 	}
+	clear(d.cache)
 	d.mu.Unlock()
 	for _, entry := range active {
 		_ = entry.listener.Close()
@@ -189,7 +294,7 @@ func (a *Agent) handleEgressDNSQuery(qctx context.Context, slot int, birth, help
 		return reply, nil
 	}
 	activeDynHosts := a.activeDynamicBrokerHosts(auth.id)
-	if len(auth.credentialRoutes) > 0 || len(activeDynHosts) > 0 {
+	if len(auth.credentialRoutes) > 0 || len(activeDynHosts) > 0 || len(auth.brokerHosts) > 0 {
 		// Enforce DomainDeny precedence BEFORE synthetic wildcard matching so a
 		// denied subdomain under a wildcard network.rule never resolves to the broker.
 		if len(auth.domainDeny) > 0 {
@@ -198,10 +303,26 @@ func (a *Agent) handleEgressDNSQuery(qctx context.Context, slot int, birth, help
 				return reply, nil
 			}
 		}
-		synthetic := a.brokerSyntheticHostsFor(auth.credentialRoutes, activeDynHosts)
-		res, matched, _ := egressdns.ResolveSyntheticQuery(wire, tcp, synthetic, egressdns.DefaultSyntheticTTL, !auth.hasDomains && len(auth.directDNS) == 0)
-		if matched {
-			return res.Reply, nil
+		if len(auth.credentialRoutes) > 0 || len(activeDynHosts) > 0 {
+			synthetic := a.brokerSyntheticHostsFor(auth.credentialRoutes, activeDynHosts)
+			res, matched, _ := egressdns.ResolveSyntheticQuery(wire, tcp, synthetic, egressdns.DefaultSyntheticTTL, !auth.hasDomains && len(auth.directDNS) == 0)
+			if matched {
+				return res.Reply, nil
+			}
+		}
+		// Fail closed for persisted BrokerHosts whose RAM-only dynamic secret
+		// session is absent (for example after hibernate resume or daemon
+		// restart before updateNetwork re-provisions secrets): never fall
+		// through to unbrokered direct upstream DNS.
+		if len(auth.brokerHosts) > 0 {
+			if q, parseErr := egressdns.ParseQuery(wire, tcp); parseErr == nil {
+				for _, pat := range auth.brokerHosts {
+					if egress.DomainMatches(q.CanonicalName, pat) {
+						reply, _ := egressdns.BuildEmptyReply(q, dnsmessage.RCodeRefused, false)
+						return reply, nil
+					}
+				}
+			}
 		}
 	}
 	if !auth.hasDomains {
@@ -258,6 +379,60 @@ func (a *Agent) handleEgressDNSQuery(qctx context.Context, slot int, birth, help
 		reply, _ := egressdns.BuildErrorReplyFromWire(wire, tcp, dnsmessage.RCodeRefused)
 		return reply, nil
 	}
+	parsedQ, parsedErr := egressdns.ParseQuery(wire, tcp)
+	if parsedErr == nil && parsedQ.Type == dnsmessage.TypeAAAA && !auth.ipv6 {
+		reply, _ := egressdns.BuildEmptyReply(parsedQ, dnsmessage.RCodeSuccess, false)
+		return reply, nil
+	}
+	var (
+		cacheKey egressDNSCacheKey
+		leader   *egressDNSInflight
+		follower *egressDNSInflight
+	)
+	if parsedErr == nil {
+		cacheKey = egressDNSCacheKey{
+			birth:        auth.receipt.Birth,
+			policyDigest: auth.receipt.PolicyDigest,
+			generation:   auth.receipt.Generation,
+			qname:        parsedQ.CanonicalName,
+			qtype:        parsedQ.Type,
+			tcp:          tcp,
+		}
+		if cached, hit := d.cacheLookup(cacheKey, a.wallTime()); hit && len(cached) >= 12 {
+			binary.BigEndian.PutUint16(cached[:2], parsedQ.ID)
+			return cached, nil
+		}
+		// Coalesce concurrent cold queries for the exact same (birth, policy,
+		// generation, qname, qtype, tcp) tuple so bursts do not stampede slotLock.
+		d.mu.Lock()
+		if d.inflight == nil {
+			d.inflight = make(map[egressDNSCacheKey]*egressDNSInflight)
+		}
+		if existing, ok := d.inflight[cacheKey]; ok {
+			follower = existing
+		} else {
+			leader = &egressDNSInflight{done: make(chan struct{})}
+			d.inflight[cacheKey] = leader
+		}
+		d.mu.Unlock()
+	}
+	if follower != nil {
+		select {
+		case <-follower.done:
+			if follower.err == nil && len(follower.resp.Reply) >= 12 {
+				out := slices.Clone(follower.resp.Reply)
+				binary.BigEndian.PutUint16(out[:2], parsedQ.ID)
+				return out, nil
+			}
+			if callCtx.Err() != nil {
+				return nil, callCtx.Err()
+			}
+			reply, _ := egressdns.BuildErrorReplyFromWire(wire, tcp, dnsmessage.RCodeServerFailure)
+			return reply, nil
+		case <-callCtx.Done():
+			return nil, callCtx.Err()
+		}
+	}
 	req := firecracker.DomainDNSRequest{
 		Version:         1,
 		Receipt:         auth.receipt,
@@ -266,6 +441,14 @@ func (a *Agent) handleEgressDNSQuery(qctx context.Context, slot int, birth, help
 		TCP:             tcp,
 	}
 	resp, err := d.query(callCtx, helper, auth.id, slot, req)
+	if leader != nil {
+		leader.resp = resp
+		leader.err = err
+		d.mu.Lock()
+		delete(d.inflight, cacheKey)
+		d.mu.Unlock()
+		close(leader.done)
+	}
 	if err != nil {
 		if errors.Is(err, firecracker.ErrNetworkIntegrity) {
 			a.mu.Lock()
@@ -277,6 +460,9 @@ func (a *Agent) handleEgressDNSQuery(qctx context.Context, slot int, birth, help
 		}
 		reply, _ := egressdns.BuildErrorReplyFromWire(wire, tcp, dnsmessage.RCodeServerFailure)
 		return reply, nil
+	}
+	if parsedErr == nil && resp.RCode == 0 && !resp.LeaseExpiresAt.IsZero() && len(resp.Reply) >= 12 {
+		d.cacheStore(cacheKey, resp.Reply, resp.LeaseExpiresAt, auth.expiresAt, a.wallTime())
 	}
 	return resp.Reply, nil
 }
@@ -367,6 +553,7 @@ func (a *Agent) detachEgressDNS(slot int, birth string) {
 	entry := d.listeners[birth]
 	if entry != nil && (slot == 0 || entry.slot == slot) {
 		delete(d.listeners, birth)
+		d.purgeCacheBirthLocked(birth)
 	} else {
 		entry = nil
 	}
@@ -394,6 +581,7 @@ func (a *Agent) retireEgressDNSBindingLocked(id string) {
 		if entry.id == id {
 			removed = append(removed, entry)
 			delete(d.listeners, birth)
+			d.purgeCacheBirthLocked(birth)
 		}
 	}
 	if len(removed) > 0 {

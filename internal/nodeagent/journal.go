@@ -142,7 +142,7 @@ func openJournal(c Config, pool string) (*journal, error) {
 	}
 	// Validate full owner and declaration custody before adding read indexes.
 	// Optional read indexes do not change journal execution authority.
-	for _, index := range []string{diagnosticOperationsIndex, diagnosticUnsettledOperationsIndex, diagnosticUnsettledBindingsIndex, createResultIntentCreateSubjectIndex, createResultIntentIDSubjectIndex, createResultInvalidIntentIndex} {
+	for _, index := range []string{diagnosticOperationsIndex, catalogBindingsIndex, diagnosticUnsettledOperationsIndex, diagnosticUnsettledBindingsIndex, createResultIntentCreateSubjectIndex, createResultIntentIDSubjectIndex, createResultInvalidIntentIndex} {
 		if _, e = db.Exec("CREATE INDEX IF NOT EXISTS " + index); e != nil {
 			return abort()
 		}

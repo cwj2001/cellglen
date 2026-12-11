@@ -86,7 +86,22 @@ func writePrivateAtomic(dir, name string, data []byte) error {
 }
 
 func (a *Agent) saveCompletion(q command, entity string, i core.Instance, s core.Snapshot, out response, sourceHealthy bool) (completionWitness, error) {
-	w := completionWitness{Version: 1, Key: q.Key, CommandSHA256: digest(q), Entity: entity, Operation: q.Operation, Owner: a.owner(1), PoolUUID: a.resources.Identity(), NativeHome: a.entityHomeIdentity(entity), Result: out, SourceHealthy: sourceHealthy}
+	var captured *capturedCheckpoint
+	if q.Operation == "capture" && out.CaptureEvidence != nil {
+		record, captureErr := a.captureRecord(s, out.CaptureEvidence)
+		if captureErr != nil {
+			return completionWitness{}, captureErr
+		}
+		captured = &record
+	}
+	return a.saveCompletionWithCaptured(q, entity, i, s, out, sourceHealthy, captured)
+}
+
+// saveCompletionWithCaptured writes the immutable completion witness to disk
+// without touching SQLite or Agent mutex state, so callers can perform disk
+// fsyncs outside a.mu.
+func (a *Agent) saveCompletionWithCaptured(q command, entity string, i core.Instance, s core.Snapshot, out response, sourceHealthy bool, captured *capturedCheckpoint) (completionWitness, error) {
+	w := completionWitness{Version: 1, Key: q.Key, CommandSHA256: digest(q), Entity: entity, Operation: q.Operation, Owner: a.owner(1), PoolUUID: a.resources.Identity(), NativeHome: a.entityHomeIdentity(entity), Result: out, SourceHealthy: sourceHealthy, Captured: captured}
 	if i.ID == entity {
 		w.Owner = i.Owner
 	} else if s.ID == entity {
@@ -98,13 +113,6 @@ func (a *Agent) saveCompletion(q command, entity string, i core.Instance, s core
 	}
 	if out.Snapshot != nil {
 		w.ReadyAt = s.CreatedAt
-	}
-	if q.Operation == "capture" && out.CaptureEvidence != nil {
-		record, captureErr := a.captureRecord(s, out.CaptureEvidence)
-		if captureErr != nil {
-			return w, captureErr
-		}
-		w.Captured = &record
 	}
 	payload, err := json.Marshal(w)
 	if err != nil || len(payload) > 2<<20 {
