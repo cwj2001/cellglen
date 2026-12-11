@@ -123,7 +123,7 @@ func NewBroker(cfg Config, opts Options) (*Broker, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !opts.SkipFileCheck && len(norm.Routes) > 0 {
+	if !opts.SkipFileCheck && (len(norm.Routes) > 0 || norm.DynamicCAFile != "") {
 		if err := ValidateConfigFiles(norm); err != nil {
 			return nil, err
 		}
@@ -218,13 +218,20 @@ func NewBroker(cfg Config, opts Options) (*Broker, error) {
 		routesByHost[orig.host] = append(routesByHost[orig.host], cr)
 		routeList = append(routeList, r.Name)
 	}
+	var dynamicRootCAs *x509.CertPool
+	if norm.DynamicCAFile != "" {
+		dynamicRootCAs, err = loadCABundleWithSystem(norm.DynamicCAFile)
+		if err != nil {
+			return nil, err
+		}
+	}
 	dynamicTransport := &http.Transport{
 		Proxy: nil, // Never read HTTP_PROXY/HTTPS_PROXY environment variables.
 		DialContext: newDynamicDialer(
 			hardDeny,
 			extraProtected,
-			false,
-			nil,
+			len(norm.DynamicAllowedPrivateCIDRs) > 0,
+			norm.DynamicAllowedPrivateCIDRs,
 			opts.Resolver,
 			dialTimeout,
 		),
@@ -238,6 +245,7 @@ func NewBroker(cfg Config, opts Options) (*Broker, error) {
 		TLSClientConfig: &tls.Config{
 			MinVersion:         tls.VersionTLS12,
 			InsecureSkipVerify: false,
+			RootCAs:            dynamicRootCAs,
 		},
 	}
 	dynamicClient := &http.Client{

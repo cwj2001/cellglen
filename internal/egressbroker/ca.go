@@ -21,6 +21,7 @@ const (
 	ephemeralCAValidity    = 48 * time.Hour
 	ephemeralCAClockSkew   = 5 * time.Minute
 	maxEphemeralCASandboxL = 128
+	defaultMaxLeafCerts    = 128
 )
 
 var (
@@ -39,6 +40,7 @@ type EphemeralCA struct {
 	certPEM   []byte
 	key       *ecdsa.PrivateKey
 	leaves    map[string]*tls.Certificate
+	leafOrder []string
 	maxLeaves int
 	closed    bool
 }
@@ -121,7 +123,7 @@ func GenerateEphemeralCA(sandboxID string) (*EphemeralCA, error) {
 		certPEM:   pemBytes,
 		key:       key,
 		leaves:    make(map[string]*tls.Certificate),
-		maxLeaves: egress.MaxCredentialRoutes,
+		maxLeaves: defaultMaxLeafCerts,
 	}, nil
 }
 
@@ -190,8 +192,13 @@ func (c *EphemeralCA) MintLeafCert(host string) (*tls.Certificate, error) {
 	if cached, ok := c.leaves[canonical]; ok {
 		return cached, nil
 	}
-	if len(c.leaves) >= c.maxLeaves {
-		return nil, errors.New("ephemeral CA leaf certificate cache limit reached")
+	if c.maxLeaves <= 0 {
+		c.maxLeaves = defaultMaxLeafCerts
+	}
+	for len(c.leaves) >= c.maxLeaves && len(c.leafOrder) > 0 {
+		evict := c.leafOrder[0]
+		c.leafOrder = c.leafOrder[1:]
+		delete(c.leaves, evict)
 	}
 
 	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -234,6 +241,7 @@ func (c *EphemeralCA) MintLeafCert(host string) (*tls.Certificate, error) {
 		Leaf:        parsedLeaf,
 	}
 	c.leaves[canonical] = cert
+	c.leafOrder = append(c.leafOrder, canonical)
 	return cert, nil
 }
 
@@ -261,6 +269,7 @@ func (c *EphemeralCA) Close() {
 		delete(c.leaves, host)
 	}
 	c.leaves = nil
+	c.leafOrder = nil
 	clear(c.certPEM)
 	c.certPEM = nil
 	c.cert = nil

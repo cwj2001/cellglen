@@ -65,6 +65,31 @@ func nft(script string) error {
 	return nil
 }
 
+// withHostNFTLock coordinates host-namespace cellglen_vmm table reads (LOCK_SH)
+// and mutations (LOCK_EX) so concurrent net-up/net-down/net-update helpers do
+// not hit nf_tables netlink generation mismatch / NLM_F_DUMP_INTR errors.
+// Always acquired inside slotLock(n) (or without holding other locks) and never
+// acquires another lock.
+func withHostNFTLock(how int, fn func() error) error {
+	if current.slots != nil {
+		lock, err := beneath(current.slots, "host-nft.lock", unix.O_CREAT|unix.O_RDWR, 0600)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		if err = unix.Flock(int(lock.Fd()), how); err != nil {
+			return err
+		}
+	}
+	return fn()
+}
+
+func hostNFT(script string) error {
+	return withHostNFTLock(unix.LOCK_EX, func() error {
+		return nft(script)
+	})
+}
+
 // inNetworkNamespace runs setup on one pinned thread. Exec inherits that
 // thread's namespace; the rest of the helper (including proxy listeners) stays
 // in the host namespace. A failed restore leaves the goroutine locked so Go
@@ -191,9 +216,9 @@ func down(id string, n int) error {
 	}, func() error { return run("ip", "link", "del", veth(n)) }); err != nil {
 		return err
 	}
-	// destroy (nft >= 1.0.8) removes the chain with its rules and accepts
-	// absence, so retried teardown needs no existence probe.
-	if err = nft(fmt.Sprintf("add table inet cellglen_vmm\ndestroy chain inet cellglen_vmm vm_%d\ndestroy chain inet cellglen_vmm vmnat_%d\n", n, n)); err != nil {
+	// destroy (nft >= 1.0.8) removes the element/chains and accepts absence,
+	// so retried teardown needs no existence probe.
+	if err = hostNFT(hostDownNFTScript(n, veth(n))); err != nil {
 		return err
 	}
 	return unix.Unlinkat(int(current.slots.Fd()), stateName(n), 0)
@@ -362,18 +387,16 @@ func up(id string, n int, ports []string, input firecracker.NetworkPlan) (err er
 	}); err != nil {
 		return err
 	}
-	// "add table" succeeds when the table exists, so concurrent indices need no lock.
-	script = fmt.Sprintf("add table inet cellglen_vmm\nadd chain inet cellglen_vmm vm_%d { type nat hook prerouting priority -101; policy accept; }\n", n)
-	for _, p := range locals {
-		script += fmt.Sprintf("add rule inet cellglen_vmm vm_%d iifname \"%s\" ip daddr %s tcp dport %d dnat ip to %s:%d\n", n, veth(n), host, p, hostStorageTarget, p)
-	}
+	// Serialize host-namespace table commits across concurrent slots.
+	// Masquerade uses a single shared O(1) ifname set + postrouting chain so
+	// host hook count stays constant at high sandbox density, and vm_<n>
+	// prerouting chains are created only when host-local storage ports exist.
 	if len(locals) > 0 {
 		if err = os.WriteFile("/proc/sys/net/ipv4/conf/"+veth(n)+"/route_localnet", []byte("1\n"), 0); err != nil {
 			return err
 		}
 	}
-	script += fmt.Sprintf("add chain inet cellglen_vmm vmnat_%d { type nat hook postrouting priority srcnat; policy accept; }\nadd rule inet cellglen_vmm vmnat_%d meta nfproto ipv4 iifname \"%s\" masquerade\n", n, n, veth(n))
-	if err = nft(script); err != nil {
+	if err = hostNFT(hostUpNFTScript(n, veth(n), host, locals)); err != nil {
 		return err
 	}
 	s.Receipt.NamespaceDevice, s.Receipt.NamespaceInode, err = namespaceIdentity(n)

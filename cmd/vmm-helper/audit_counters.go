@@ -40,29 +40,16 @@ func readAuditCounters(id string, slot int, receipt firecracker.NetworkReceipt) 
 			return errors.New("audit counter boot mismatch")
 		}
 		return inNetworkNamespace(namespace(slot), func() error {
-			var combined struct {
-				NFTables []map[string]json.RawMessage `json:"nftables"`
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			cmd := exec.CommandContext(ctx, "nft", "-j", "list", "counters", "table", "inet", "cellglen_egress")
+			var out auditCounterOutput
+			cmd.Stdout, cmd.Stderr = &out, io.Discard
+			err := cmd.Run()
+			cancel()
+			if err != nil {
+				return errors.New("audit counters unavailable")
 			}
-			for _, name := range []string{"denied_packets", "audit_suppressed"} {
-				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-				cmd := exec.CommandContext(ctx, "nft", "-j", "list", "counter", "inet", "cellglen_egress", name)
-				var out auditCounterOutput
-				cmd.Stdout, cmd.Stderr = &out, io.Discard
-				err := cmd.Run()
-				cancel()
-				if err != nil {
-					return errors.New("audit counters unavailable")
-				}
-				var part struct {
-					NFTables []map[string]json.RawMessage `json:"nftables"`
-				}
-				if json.Unmarshal(out.data, &part) != nil || len(part.NFTables) > 4 {
-					return errors.New("invalid counter projection")
-				}
-				combined.NFTables = append(combined.NFTables, part.NFTables...)
-			}
-			data, _ := json.Marshal(combined)
-			denied, suppressed, err := nflog.ParseCounters(data)
+			denied, suppressed, err := nflog.ParseCounters(out.data)
 			if err != nil {
 				return err
 			}

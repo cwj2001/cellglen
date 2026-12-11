@@ -48,11 +48,13 @@ const (
 // Route definitions and secret paths remain strictly host-side configuration and
 // are never serialized into public API responses, journals, or snapshot specs.
 type Config struct {
-	Routes                 []CredentialRouteConfig `json:"routes,omitempty"`
-	MaxInFlightPerSlot     int                     `json:"maxInFlightPerSlot,omitempty"`
-	MaxRequestBodyBytes    int64                   `json:"maxRequestBodyBytes,omitempty"`
-	UpstreamTimeoutSeconds int                     `json:"upstreamTimeoutSeconds,omitempty"`
-	ProtectedPrefixes      []netip.Prefix          `json:"protectedPrefixes,omitempty"`
+	Routes                     []CredentialRouteConfig `json:"routes,omitempty"`
+	MaxInFlightPerSlot         int                     `json:"maxInFlightPerSlot,omitempty"`
+	MaxRequestBodyBytes        int64                   `json:"maxRequestBodyBytes,omitempty"`
+	UpstreamTimeoutSeconds     int                     `json:"upstreamTimeoutSeconds,omitempty"`
+	ProtectedPrefixes          []netip.Prefix          `json:"protectedPrefixes,omitempty"`
+	DynamicCAFile              string                  `json:"dynamicCAFile,omitempty"`
+	DynamicAllowedPrivateCIDRs []netip.Prefix          `json:"dynamicAllowedPrivateCIDRs,omitempty"`
 }
 
 // CredentialRouteConfig declares one named transparent HTTPS upstream
@@ -321,7 +323,8 @@ func NormalizeConfig(cfg Config) (Config, error) {
 }
 
 func normalizeConfig(cfg Config, allowEmptyRoutes bool) (Config, error) {
-	if !allowEmptyRoutes && len(cfg.Routes) == 0 {
+	hasDynamicOpts := cfg.DynamicCAFile != "" || len(cfg.DynamicAllowedPrivateCIDRs) > 0
+	if !allowEmptyRoutes && !hasDynamicOpts && len(cfg.Routes) == 0 {
 		return Config{}, errors.New("egressBroker requires at least one credential route")
 	}
 	if len(cfg.Routes) > egress.MaxCredentialRoutes {
@@ -350,6 +353,21 @@ func normalizeConfig(cfg Config, allowEmptyRoutes bool) (Config, error) {
 		return Config{}, fmt.Errorf("protectedPrefixes: %w", err)
 	}
 	cfg.ProtectedPrefixes = prot
+	if cfg.DynamicCAFile != "" && !isCanonicalAbsPath(cfg.DynamicCAFile) {
+		return Config{}, errors.New("dynamicCAFile must be a canonical absolute host path")
+	}
+	if len(cfg.DynamicAllowedPrivateCIDRs) > 0 {
+		dynPriv, err := normalizePrefixes(cfg.DynamicAllowedPrivateCIDRs, MaxAllowedPrivateCIDRs, false)
+		if err != nil {
+			return Config{}, fmt.Errorf("dynamicAllowedPrivateCIDRs: %w", err)
+		}
+		for _, p := range dynPriv {
+			if overlapsNeverAllow(p) {
+				return Config{}, errors.New("dynamicAllowedPrivateCIDRs cannot overlap metadata, slot, or invalid ranges")
+			}
+		}
+		cfg.DynamicAllowedPrivateCIDRs = dynPriv
+	}
 
 	seenNames := make(map[string]struct{}, len(cfg.Routes))
 	seenOrigin := make(map[hostPortKey]struct{}, len(cfg.Routes))
@@ -445,6 +463,11 @@ func ValidateConfigFiles(cfg Config) error {
 	norm, err := NormalizeConfig(cfg)
 	if err != nil {
 		return err
+	}
+	if norm.DynamicCAFile != "" {
+		if _, err := loadCABundle(norm.DynamicCAFile); err != nil {
+			return err
+		}
 	}
 	for _, r := range norm.Routes {
 		secret, err := readSecretFile(r.SecretFile)

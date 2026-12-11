@@ -125,8 +125,15 @@ func TestEphemeralCACloseWipesKeyAndEnforcesCacheBound(t *testing.T) {
 			t.Fatalf("mint %d failed: %v", i, err)
 		}
 	}
-	if _, err := ca.MintLeafCert("svc4.example.com"); err == nil {
-		t.Fatal("expected leaf cache bound error")
+	// Minting past maxLeaves evicts the oldest entry while keeping cache size bounded.
+	if _, err := ca.MintLeafCert("svc3.example.com"); err != nil {
+		t.Fatalf("expected bounded eviction on 4th mint, got error: %v", err)
+	}
+	if got := len(ca.leaves); got != 3 {
+		t.Fatalf("expected leaf cache bound 3 after eviction, got %d", got)
+	}
+	if _, stillPresent := ca.leaves["svc0.example.com"]; stillPresent {
+		t.Fatal("expected oldest leaf svc0.example.com to be evicted")
 	}
 
 	keyRef := ca.key

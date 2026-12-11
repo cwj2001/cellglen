@@ -52,6 +52,11 @@ func (s *Store) checkPersistenceLocked(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
+	capEvicted, err := s.evictForCapacityLocked(ctx, tx)
+	if err != nil {
+		return err
+	}
+	evicted += capEvicted
 	if _, err = tx.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS persistence_probe(id INTEGER PRIMARY KEY CHECK(id=1),body BLOB NOT NULL)"); err != nil {
 		return err
 	}

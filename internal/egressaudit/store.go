@@ -22,7 +22,14 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 )
 
-const MaxRecords = 100000
+const (
+	MaxRecords         = 100000
+	maxPageCount       = 12288 // 48 MiB with 4 KiB pages
+	maxRetainedPages   = 10240 // 40 MiB soft ring-buffer budget; leaves 8 MiB headroom below maxPageCount
+	minFreePagesForCap = 32    // 128 KiB free-page headroom when file is already at maxPageCount
+	capacityEvictBatch = 256
+	capacityEvictLoops = 4
+)
 
 var ErrInvalidCursor = errors.New("invalid audit cursor")
 
@@ -104,6 +111,8 @@ type Store struct {
 	key               [32]byte
 	epoch             string
 	persistenceFailed bool
+	softPageLimit     int
+	hardPageLimit     int
 }
 
 func Open(dir string) (*Store, error) {
@@ -135,7 +144,7 @@ func Open(dir string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db}
+	s := &Store{db: db, softPageLimit: maxRetainedPages, hardPageLimit: maxPageCount}
 	if _, err = rand.Read(s.key[:]); err != nil {
 		db.Close()
 		return nil, err
@@ -247,6 +256,7 @@ func (s *Store) Put(ctx context.Context, r Record) (id int64, err error) {
 	}
 	defer tx.Rollback()
 	id = 0
+	var capEvicted int64
 	if r.ID != 0 {
 		res, e := tx.ExecContext(ctx, "UPDATE records SET last=?,body=? WHERE id=?", r.Last.UnixNano(), b, r.ID)
 		if e != nil {
@@ -261,6 +271,10 @@ func (s *Store) Put(ctx context.Context, r Record) (id int64, err error) {
 		}
 	}
 	if id == 0 {
+		capEvicted, err = s.evictForCapacityLocked(ctx, tx)
+		if err != nil {
+			return 0, err
+		}
 		res, e := tx.ExecContext(ctx, "INSERT INTO records(sandbox,last,body) VALUES(?,?,?)", r.SandboxID, r.Last.UnixNano(), b)
 		if e != nil {
 			return 0, e
@@ -278,8 +292,9 @@ func (s *Store) Put(ctx context.Context, r Record) (id int64, err error) {
 	if err != nil {
 		return 0, err
 	}
+	evicted := capEvicted + n
 	c := s.Snapshot()
-	c.Evicted += uint64(n)
+	c.Evicted += uint64(evicted)
 	b, _ = json.Marshal(c)
 	if _, err = tx.ExecContext(ctx, "INSERT INTO metadata VALUES(1,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body", b); err != nil {
 		return 0, err
@@ -288,9 +303,51 @@ func (s *Store) Put(ctx context.Context, r Record) (id int64, err error) {
 		return 0, err
 	}
 	s.counterMu.Lock()
-	s.counters.Evicted += uint64(n)
+	s.counters.Evicted += uint64(evicted)
 	s.counterMu.Unlock()
 	return id, nil
+}
+
+// evictForCapacityLocked keeps normal audit retention bounded inside the soft
+// page budget (below maxPageCount) by evicting oldest records in bounded
+// batches. External capacity failures below softPageLimit (e.g., disk full)
+// still fail closed via SQLite capacity checks.
+func (s *Store) evictForCapacityLocked(ctx context.Context, tx *sql.Tx) (int64, error) {
+	soft := s.softPageLimit
+	hard := s.hardPageLimit
+	if soft <= 0 {
+		soft = maxRetainedPages
+	}
+	if hard <= 0 {
+		hard = maxPageCount
+	}
+	var total int64
+	for range capacityEvictLoops {
+		var pageCount, freelistCount int
+		if err := tx.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pageCount); err != nil {
+			return total, err
+		}
+		if err := tx.QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&freelistCount); err != nil {
+			return total, err
+		}
+		usedPages := pageCount - freelistCount
+		if usedPages < soft && (pageCount < hard || freelistCount >= minFreePagesForCap) {
+			return total, nil
+		}
+		res, err := tx.ExecContext(ctx, "DELETE FROM records WHERE id IN (SELECT id FROM records ORDER BY id LIMIT ?)", capacityEvictBatch)
+		if err != nil {
+			return total, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return total, err
+		}
+		total += n
+		if n == 0 {
+			return total, nil
+		}
+	}
+	return total, nil
 }
 func (s *Store) cursor(sandbox string, id int64) string {
 	body := fmt.Sprintf("%s\x00%d", sandbox, id)

@@ -2,12 +2,14 @@ package egressaudit
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
 )
 
-// Maintain bounds expiry work even while there are no new observations.
+// Maintain bounds expiry and page-budget ring eviction even while there are no
+// new observations.
 func (s *Store) Maintain(ctx context.Context) (err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -19,7 +21,12 @@ func (s *Store) Maintain(ctx context.Context) (err error) {
 			s.persistenceUnavailable()
 		}
 	}()
-	res, err := s.db.ExecContext(ctx, "DELETE FROM records WHERE id IN (SELECT id FROM records WHERE last<? ORDER BY last,id LIMIT 256)", time.Now().Add(-Retention).UnixNano())
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, "DELETE FROM records WHERE id IN (SELECT id FROM records WHERE last<? ORDER BY last,id LIMIT 256)", time.Now().Add(-Retention).UnixNano())
 	if err != nil {
 		return err
 	}
@@ -27,10 +34,27 @@ func (s *Store) Maintain(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
+	capEvicted, err := s.evictForCapacityLocked(ctx, tx)
+	if err != nil {
+		return err
+	}
+	evicted := n + capEvicted
+	c := s.Snapshot()
+	c.Evicted += uint64(evicted)
+	b, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "INSERT INTO metadata VALUES(1,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body", b); err != nil {
+		return err
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
 	s.counterMu.Lock()
-	s.counters.Evicted += uint64(n)
+	s.counters.Evicted += uint64(evicted)
 	s.counterMu.Unlock()
-	return s.checkpoint()
+	return nil
 }
 
 // RenderMetrics has a fixed vocabulary and never emits sandbox/destination labels.

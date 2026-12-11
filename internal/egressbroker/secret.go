@@ -80,7 +80,7 @@ func readSecretFile(path string) ([]byte, error) {
 // loadCABundle reads a pinned PEM CA bundle for self-hosted/test HTTPS
 // upstreams without following symlinks and verifying it is not writable by
 // group or other users.
-func loadCABundle(path string) (*x509.CertPool, error) {
+func readCABundlePEM(path string) ([]byte, error) {
 	if !isCanonicalAbsPath(path) {
 		return nil, ErrCAInvalid
 	}
@@ -101,7 +101,30 @@ func loadCABundle(path string) (*x509.CertPool, error) {
 	if err != nil || len(pemBytes) == 0 || len(pemBytes) > MaxCABundleBytes {
 		return nil, ErrCAInvalid
 	}
+	return pemBytes, nil
+}
+
+func loadCABundle(path string) (*x509.CertPool, error) {
+	pemBytes, err := readCABundlePEM(path)
+	if err != nil {
+		return nil, err
+	}
 	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return nil, ErrCAInvalid
+	}
+	return pool, nil
+}
+
+func loadCABundleWithSystem(path string) (*x509.CertPool, error) {
+	pemBytes, err := readCABundlePEM(path)
+	if err != nil {
+		return nil, err
+	}
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
 	if !pool.AppendCertsFromPEM(pemBytes) {
 		return nil, ErrCAInvalid
 	}

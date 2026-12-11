@@ -150,9 +150,10 @@ func DecodeDomainDNSRequest(data []byte) (DomainDNSRequest, error) {
 
 // DomainDNSResponse is the strict helper-to-node wire reply for `net-dns`.
 type DomainDNSResponse struct {
-	Version int    `json:"version"`
-	Reply   []byte `json:"reply,omitempty"`
-	RCode   uint16 `json:"rcode"`
+	Version        int       `json:"version"`
+	Reply          []byte    `json:"reply,omitempty"`
+	RCode          uint16    `json:"rcode"`
+	LeaseExpiresAt time.Time `json:"leaseExpiresAt,omitempty"`
 }
 
 // Validate checks strict structural bounds on DomainDNSResponse.
@@ -171,7 +172,7 @@ func (r DomainDNSResponse) Validate() error {
 
 // DecodeDomainDNSResponse strictly decodes and validates a `net-dns` reply.
 func DecodeDomainDNSResponse(data []byte) (DomainDNSResponse, error) {
-	fields, err := objectFields(data, "version", "reply", "rcode")
+	fields, err := objectFields(data, "version", "reply", "rcode", "leaseExpiresAt")
 	if err != nil {
 		return DomainDNSResponse{}, err
 	}

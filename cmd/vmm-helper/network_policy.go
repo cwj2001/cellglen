@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -112,21 +113,61 @@ func networkTopology(c firecracker.JailConfig, index int, hostAddresses []netip.
 	return t, nil
 }
 
+func isSlotVethName(name string) bool {
+	if !strings.HasPrefix(name, "cgv") || len(name) <= 3 {
+		return false
+	}
+	for i := 3; i < len(name); i++ {
+		if name[i] < '0' || name[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func addrContainedIn(addr netip.Addr, prefixes []netip.Prefix) bool {
+	for _, p := range prefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
 func hostAddresses() ([]netip.Addr, error) {
-	interfaces, err := net.InterfaceAddrs()
+	ifaces, err := net.Interfaces()
 	if err != nil {
 		return nil, errors.New("host address inventory unavailable")
 	}
-	if len(interfaces) == 0 || len(interfaces) > egress.MaxRules {
-		return nil, errors.New("host address inventory outside bounds")
+	protected := egress.ProtectedPrefixes()
+	if current.config.NetworkIPv6 != nil {
+		protected = append(protected, current.config.NetworkIPv6.GuestPrefix, current.config.NetworkIPv6.UplinkPrefix)
 	}
 	var out []netip.Addr
-	for _, a := range interfaces {
-		p, err := netip.ParsePrefix(a.String())
+	for _, iface := range ifaces {
+		addrs, err := iface.Addrs()
 		if err != nil {
-			return nil, errors.New("invalid host address inventory")
+			return nil, errors.New("host address inventory unavailable")
 		}
-		out = append(out, p.Addr().Unmap())
+		slotVeth := isSlotVethName(iface.Name)
+		for _, a := range addrs {
+			p, err := netip.ParsePrefix(a.String())
+			if err != nil {
+				return nil, errors.New("invalid host address inventory")
+			}
+			addr := p.Addr().Unmap()
+			// Slot veths (cgv<n>) carry only already-protected slot/link-local
+			// addresses (covered by SlotNetworks + ProtectedPrefixes). Omitting
+			// those keeps host inventory bounded at high sandbox density while
+			// still protecting any unexpected non-protected address.
+			if slotVeth && addrContainedIn(addr, protected) {
+				continue
+			}
+			out = append(out, addr)
+		}
+	}
+	if len(out) == 0 || len(out) > egress.MaxRules {
+		return nil, errors.New("host address inventory outside bounds")
 	}
 	return out, nil
 }
@@ -618,6 +659,53 @@ func (o *boundedNFTOutput) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+const (
+	hostNATChainName = "vmnat_slots"
+	hostNATSetName   = "vmnat_ifaces"
+)
+
+func hostUpNFTScript(n int, iface, host string, locals []uint16) string {
+	var b strings.Builder
+	b.WriteString("add table inet cellglen_vmm\n")
+	if len(locals) > 0 {
+		fmt.Fprintf(&b, "add chain inet cellglen_vmm vm_%d { type nat hook prerouting priority -101; policy accept; }\n", n)
+		fmt.Fprintf(&b, "flush chain inet cellglen_vmm vm_%d\n", n)
+		for _, p := range locals {
+			fmt.Fprintf(&b, "add rule inet cellglen_vmm vm_%d iifname %q ip daddr %s tcp dport %d dnat ip to %s:%d\n", n, iface, host, p, hostStorageTarget, p)
+		}
+	} else {
+		fmt.Fprintf(&b, "destroy chain inet cellglen_vmm vm_%d\n", n)
+	}
+	fmt.Fprintf(&b, "add set inet cellglen_vmm %s { type ifname; }\n", hostNATSetName)
+	fmt.Fprintf(&b, "add chain inet cellglen_vmm %s { type nat hook postrouting priority srcnat; policy accept; }\n", hostNATChainName)
+	fmt.Fprintf(&b, "flush chain inet cellglen_vmm %s\n", hostNATChainName)
+	fmt.Fprintf(&b, "add rule inet cellglen_vmm %s meta nfproto ipv4 iifname @%s masquerade\n", hostNATChainName, hostNATSetName)
+	fmt.Fprintf(&b, "add element inet cellglen_vmm %s { %q }\n", hostNATSetName, iface)
+	return b.String()
+}
+
+func hostDownNFTScript(n int, iface string) string {
+	return fmt.Sprintf(
+		"add table inet cellglen_vmm\nadd set inet cellglen_vmm %s { type ifname; }\ndestroy element inet cellglen_vmm %s { %q }\ndestroy chain inet cellglen_vmm vm_%d\ndestroy chain inet cellglen_vmm vmnat_%d\n",
+		hostNATSetName, hostNATSetName, iface, n, n,
+	)
+}
+
+func observeHostNATElement(iface string) ([]byte, error) {
+	cmd := exec.Command("nft", "get", "element", "inet", "cellglen_vmm", hostNATSetName, fmt.Sprintf("{ %q }", iface))
+	var out boundedNFTOutput
+	cmd.Stdout = &out
+	cmd.Stderr = io.Discard
+	if cmd.Run() != nil {
+		return nil, errors.New("host NAT set element inspection unavailable")
+	}
+	trimmed := bytes.TrimSpace(out.data)
+	if len(trimmed) == 0 || !bytes.Contains(trimmed, []byte(fmt.Sprintf("%q", iface))) {
+		return nil, errors.New("host NAT set element missing")
+	}
+	return trimmed, nil
+}
+
 func enforcementDigest(s state) (string, error) {
 	h := sha256.New()
 	if err := inNetworkNamespace(namespace(s.Index), func() error {
@@ -643,13 +731,30 @@ func enforcementDigest(s state) (string, error) {
 	}); err != nil {
 		return "", err
 	}
-	for _, name := range []string{fmt.Sprintf("vm_%d", s.Index), fmt.Sprintf("vmnat_%d", s.Index)} {
-		b, err := observeNFT("chain", "inet", "cellglen_vmm", name)
+	if err := withHostNFTLock(unix.LOCK_SH, func() error {
+		if len(s.HostStoragePorts) > 0 {
+			b, err := observeNFT("chain", "inet", "cellglen_vmm", fmt.Sprintf("vm_%d", s.Index))
+			if err != nil {
+				return err
+			}
+			h.Write(b)
+			h.Write([]byte{0})
+		}
+		b, err := observeNFT("chain", "inet", "cellglen_vmm", hostNATChainName)
 		if err != nil {
-			return "", err
+			return err
 		}
 		h.Write(b)
 		h.Write([]byte{0})
+		elem, err := observeHostNATElement(veth(s.Index))
+		if err != nil {
+			return err
+		}
+		h.Write(elem)
+		h.Write([]byte{0})
+		return nil
+	}); err != nil {
+		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }

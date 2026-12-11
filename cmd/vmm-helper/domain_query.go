@@ -170,6 +170,7 @@ func runDomainDNSQuery(
 	// re-acquire slotLock and re-verify the EXACT same live VMM, receipt,
 	// policy digest, native enforcement integrity, and execution cutoff.
 	var fatalErr error
+	var confirmedLease time.Time
 	installer := egressdns.LeaseInstallerFunc(func(ic context.Context, ireq egressdns.InstallRequest) (egressdns.InstallReceipt, error) {
 		unlock2, err := deps.lockSlot(slot)
 		if err != nil {
@@ -228,6 +229,7 @@ func runDomainDNSQuery(
 		if nsErr != nil {
 			return egressdns.InstallReceipt{}, nsErr
 		}
+		confirmedLease = receipt.ConfirmedExpiresAt
 		return receipt, nil
 	})
 
@@ -254,6 +256,9 @@ func runDomainDNSQuery(
 			Version: 1,
 			Reply:   res.Reply,
 			RCode:   uint16(res.RCode),
+		}
+		if res.RCode == 0 && !confirmedLease.IsZero() {
+			resp.LeaseExpiresAt = confirmedLease.UTC()
 		}
 		if err := resp.Validate(); err != nil {
 			return firecracker.DomainDNSResponse{}, err

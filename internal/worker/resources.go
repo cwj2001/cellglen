@@ -139,7 +139,8 @@ type NodeResources struct {
 	committedCacheInodes    int64
 	unconsumedDiskBytes     int64
 	unconsumedDiskInodes    int64
-	ledgerErr               error // sampled and latched; admission never queries diagnostics
+	ledgerErr               error // latched on write/recovery failures; admission never queries diagnostics
+	observeLedgerErr        error // transient read-only probe error; self-heals on next healthy observe() tick
 	stop                    chan struct{}
 	stopped                 chan struct{}
 	closeOnce               sync.Once
@@ -466,17 +467,19 @@ func (n *NodeResources) observe() {
 		case <-timer.C:
 			n.mu.Lock()
 			n.frame = n.reader.sample(time.Now(), n.starting)
-			n.publishCapacityLocked()
 			var pool, charge int64
+			var probeErr error
 			if err := n.db.QueryRow("SELECT pool,COALESCE((SELECT charged FROM resident LIMIT 1),0) FROM policy WHERE id=1").Scan(&pool, &charge); err != nil {
-				n.ledgerErr = err
+				probeErr = err
 			}
-			if n.cfg.Disk != nil {
+			if probeErr == nil && n.cfg.Disk != nil {
 				var diskPool int64
 				if err := n.db.QueryRow("SELECT pool_bytes FROM disk_policy WHERE id=1").Scan(&diskPool); err != nil {
-					n.ledgerErr = err
+					probeErr = err
 				}
 			}
+			n.observeLedgerErr = probeErr
+			n.publishCapacityLocked()
 			n.drainLocked()
 			n.mu.Unlock()
 		}
@@ -1088,7 +1091,7 @@ func (n *NodeResources) admissionWithDiskLocked(cpuMilli, memoryBytes, credited,
 		return a
 	}
 	switch {
-	case n.ledgerErr != nil:
+	case n.ledgerErr != nil || n.observeLedgerErr != nil:
 		a.Reason = "node resource ledger unavailable"
 	case cpuMilli < 0 || memoryBytes <= 0 || diskBytes < 0 || diskInodes < 0:
 		a.Reason = "invalid node resource demand"
@@ -1185,8 +1188,10 @@ func (n *NodeResources) Status() NodeResourceStatus {
 	}
 	if err := n.db.QueryRow("SELECT COUNT(*) FROM resident").Scan(&s.TrackedResidents); err != nil {
 		s.Reason = "node resource ledger unavailable"
-		n.ledgerErr = err
+		n.observeLedgerErr = err
 		n.publishCapacityLocked()
+	} else if n.ledgerErr != nil || n.observeLedgerErr != nil {
+		s.Reason = "node resource ledger unavailable"
 	}
 	rows, err := n.db.Query("SELECT sid,reason FROM resident WHERE reason!=''")
 	if err != nil {

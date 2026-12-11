@@ -59,7 +59,7 @@ func (n *NodeResources) publishCapacityLocked() {
 		policy: n.cfg.MemoryPolicy, pool: n.cfg.MemoryPoolBytes,
 		cadence: n.cadence, epoch: n.placementEpoch,
 		frameUnavailable:  n.frame.err != nil || n.frame.reason != "",
-		ledgerUnavailable: n.ledgerErr != nil,
+		ledgerUnavailable: n.ledgerErr != nil || n.observeLedgerErr != nil,
 	}
 	if n.cfg.Disk != nil {
 		s.diskEnabled = true
