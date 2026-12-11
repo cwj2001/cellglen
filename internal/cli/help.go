@@ -490,8 +490,9 @@ Subcommands:
   sandbox pause     ID
   sandbox hibernate ID
   sandbox resume    ID
-  sandbox suspend   ID --level resident|hibernate|remote
-  sandbox delete    ID
+  sandbox suspend     ID --level resident|hibernate|remote
+  sandbox network set ID [--allow-internet] [--allow-out DEST]... [--deny-out CIDR]... [--rule HOST:HEADER=VALUE]... [--clear]
+  sandbox delete      ID
 
 Examples:
   cellglen sandbox create --storage-mode none
@@ -516,6 +517,7 @@ All sandbox subcommands (including protocol-level create-intent and receipts):
   sandbox hibernate ID [--level hibernate|remote] [--receipt NEW_FILE]
   sandbox resume ID [--receipt NEW_FILE]
   sandbox suspend ID --level resident|hibernate|remote [--receipt NEW_FILE]
+  sandbox network set ID [--allow-internet] [--allow-out DEST]... [--deny-out CIDR]... [--rule HOST:HEADER=VALUE]... [--clear]
   sandbox delete ID [--receipt NEW_FILE]
 `
 

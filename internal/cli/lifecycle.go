@@ -118,7 +118,7 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 	id := ""
 	if (group == "sandbox" && verb != "create" && verb != "create-intent" && verb != "intent-get" && verb != "list") || (group == "snapshot" && verb != "list") || group == "checkpoint" {
 		if len(rest) == 0 || !identifier(rest[0]) {
-			return r, hintErr("missing or invalid identifier for " + r.command)
+			return r, hintErr("usage: cellglen " + r.command + " ID [OPTIONS]")
 		}
 		id = rest[0]
 		r.sandboxID = id
@@ -307,7 +307,7 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 		allow("limit", "next-token", "order", "state", "filter-template")
 		q := url.Values{}
 		if *limit < 0 || *limit > 1000 || len(*next) > 4096 || (*order != "" && *order != "asc" && *order != "desc") {
-			return r, errInput
+			return r, hintErr("--limit must be 1..1000, --order asc|desc, and --next-token at most 4096 bytes")
 		}
 		for k, v := range map[string]string{"nextToken": *next, "order": *order, "state": *state, "template": *filterTemplate} {
 			if v != "" {
@@ -324,7 +324,7 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 	case "snapshot list":
 		allow("sandbox", "limit", "next-token")
 		if *limit < 0 || *limit > 1000 || len(*next) > 4096 || (*sandboxFilter != "" && !identifier(*sandboxFilter)) {
-			return r, errInput
+			return r, hintErr("--limit must be 1..1000, --sandbox must be a valid sandbox ID, and --next-token at most 4096 bytes")
 		}
 		q := url.Values{}
 		if *sandboxFilter != "" {
@@ -342,8 +342,11 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 		}
 	case "sandbox connect", "sandbox timeout":
 		allow("seconds")
-		if *seconds < 0 || *seconds > 86400 || (verb == "timeout" && *seconds == 0) {
-			return r, errInput
+		if verb == "timeout" && (*seconds < 1 || *seconds > 86400) {
+			return r, hintErr("--seconds is required and must be 1..86400")
+		}
+		if *seconds < 0 || *seconds > 86400 {
+			return r, hintErr("--seconds must be 0..86400")
 		}
 		r.method = "POST"
 		r.path = "/v2/sandboxes/" + id + "/connect"
@@ -360,10 +363,10 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 	case "sandbox suspend", "sandbox pause", "sandbox hibernate", "sandbox resume":
 		allow("level")
 		if verb == "hibernate" && *level == "resident" {
-			return r, errInput
+			return r, hintErr("sandbox hibernate requires --level hibernate or remote")
 		}
 		if verb == "resume" && supplied["level"] {
-			return r, errInput
+			return r, hintErr("--level is not supported by sandbox resume")
 		}
 		r.method = "POST"
 		r.effect = true
@@ -371,14 +374,14 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 		r.operationID = "generate"
 		if verb == "resume" {
 			if *level != "" {
-				return r, errInput
+				return r, hintErr("--level is not supported by sandbox resume")
 			}
 			r.path = "/v1/sandboxes/" + id + "/resume"
 			r.descriptor = true
 		} else {
 			if verb == "pause" {
 				if *level != "" {
-					return r, errInput
+					return r, hintErr("--level is not supported by sandbox pause")
 				}
 				*level = "resident"
 			}
@@ -386,7 +389,7 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 				*level = "hibernate"
 			}
 			if *level != "resident" && *level != "hibernate" && *level != "remote" {
-				return r, errInput
+				return r, hintErr("--level must be resident, hibernate, or remote")
 			}
 			body = map[string]string{"level": *level}
 		}
@@ -626,7 +629,7 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 		return r, errInput
 	}
 	if supplied["receipt"] && !r.effect && r.recover == nil {
-		return r, errInput
+		return r, hintErr("--receipt is only supported by mutating commands and operation get/recover")
 	}
 	for n := range supplied {
 		if !allowed[n] {

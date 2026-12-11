@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"text/tabwriter"
 )
 
 const maxCLISecretBytes = 16 << 10
@@ -134,7 +135,7 @@ func doManagementJSON(ctx context.Context, p profile, method, path string, body 
 	return decoded, resp.Header, status, "", "", 0
 }
 
-func runSecret(ctx context.Context, a []string, input io.Reader, p profile, mode string, out, diag io.Writer) int {
+func runSecret(ctx context.Context, a []string, input io.Reader, getProfile func() (profile, error), mode string, out, diag io.Writer) int {
 	emit := func(cmd string, data any, status int, code, hint string, exit int) int {
 		r := envelope{SchemaVersion: 1, Command: cmd, Status: "succeeded", HTTPStatus: status, Data: data}
 		if code != "" {
@@ -162,8 +163,11 @@ func runSecret(ctx context.Context, a []string, input io.Reader, p profile, mode
 		valueStdin := fs.Bool("value-stdin", false, "")
 		var metas stringListFlag
 		fs.Var(&metas, "metadata", "")
-		if err := fs.Parse(a[2:]); err != nil || fs.NArg() != 0 {
+		if err := fs.Parse(a[2:]); err != nil {
 			return emit(cmd, nil, 0, "invalid_arguments", errorHint(flagParseHint(err)), 2)
+		}
+		if fs.NArg() != 0 {
+			return emit(cmd, nil, 0, "invalid_arguments", "unexpected positional argument; usage: cellglen secret create NAME (--value-file FILE | --value-stdin)", 2)
 		}
 		val, err := readSecretInput(*valueFile, *valueStdin, input)
 		if err != nil {
@@ -173,6 +177,10 @@ func runSecret(ctx context.Context, a []string, input io.Reader, p profile, mode
 		metaMap, err := parseKVList(metas)
 		if err != nil {
 			return emit(cmd, nil, 0, "invalid_arguments", errorHint(err), 2)
+		}
+		p, e := getProfile()
+		if e != nil {
+			return emit(cmd, nil, 0, "invalid_profile", errorHint(e), 2)
 		}
 		payload := map[string]any{"name": name, "value": string(val)}
 		if len(metaMap) > 0 {
@@ -193,8 +201,11 @@ func runSecret(ctx context.Context, a []string, input io.Reader, p profile, mode
 		valueStdin := fs.Bool("value-stdin", false, "")
 		var metas stringListFlag
 		fs.Var(&metas, "metadata", "")
-		if err := fs.Parse(a[2:]); err != nil || fs.NArg() != 0 {
+		if err := fs.Parse(a[2:]); err != nil {
 			return emit(cmd, nil, 0, "invalid_arguments", errorHint(flagParseHint(err)), 2)
+		}
+		if fs.NArg() != 0 {
+			return emit(cmd, nil, 0, "invalid_arguments", "unexpected positional argument; usage: cellglen secret update ID_OR_NAME (--value-file FILE | --value-stdin)", 2)
 		}
 		val, err := readSecretInput(*valueFile, *valueStdin, input)
 		if err != nil {
@@ -204,6 +215,10 @@ func runSecret(ctx context.Context, a []string, input io.Reader, p profile, mode
 		metaMap, err := parseKVList(metas)
 		if err != nil {
 			return emit(cmd, nil, 0, "invalid_arguments", errorHint(err), 2)
+		}
+		p, e := getProfile()
+		if e != nil {
+			return emit(cmd, nil, 0, "invalid_profile", errorHint(e), 2)
 		}
 		payload := map[string]any{"value": string(val)}
 		if len(metaMap) > 0 {
@@ -218,8 +233,15 @@ func runSecret(ctx context.Context, a []string, input io.Reader, p profile, mode
 		fs := flags(cmd)
 		limit := fs.Int("limit", 100, "")
 		nextToken := fs.String("next-token", "", "")
-		if err := fs.Parse(a[1:]); err != nil || fs.NArg() != 0 || *limit < 1 || *limit > 1000 {
-			return emit(cmd, nil, 0, "invalid_arguments", "usage: cellglen secret list [--limit N] [--next-token TOKEN]", 2)
+		if err := fs.Parse(a[1:]); err != nil {
+			return emit(cmd, nil, 0, "invalid_arguments", errorHint(flagParseHint(err)), 2)
+		}
+		if fs.NArg() != 0 || *limit < 1 || *limit > 1000 {
+			return emit(cmd, nil, 0, "invalid_arguments", "usage: cellglen secret list [--limit 1..1000] [--next-token TOKEN]", 2)
+		}
+		p, e := getProfile()
+		if e != nil {
+			return emit(cmd, nil, 0, "invalid_profile", errorHint(e), 2)
 		}
 		q := url.Values{}
 		q.Set("limit", strconv.Itoa(*limit))
@@ -229,15 +251,24 @@ func runSecret(ctx context.Context, a []string, input io.Reader, p profile, mode
 		data, hdrs, status, code, hint, exit := doManagementJSON(ctx, p, http.MethodGet, "/secrets?"+q.Encode(), nil)
 		if code == "" && mode == "table" {
 			if rows, ok := data.([]any); ok {
-				_, _ = fmt.Fprintln(out, "SECRET_ID\tNAME\tVERSION\tUPDATED_AT")
+				var b strings.Builder
+				tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
+				fmt.Fprintln(tw, "SECRET_ID\tNAME\tVERSION\tUPDATED_AT")
 				for _, item := range rows {
 					if m, ok := item.(map[string]any); ok {
-						_, _ = fmt.Fprintf(out, "%v\t%v\t%v\t%v\n", m["secretID"], m["name"], m["currentVersion"], m["updatedAt"])
+						fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n",
+							orDash(mapStr(m, "secretID")),
+							orDash(mapStr(m, "name")),
+							orDash(mapStr(m, "currentVersion")),
+							orDash(mapStr(m, "updatedAt")),
+						)
 					}
 				}
+				_ = tw.Flush()
 				if tok := hdrs.Get("X-Next-Token"); tok != "" {
-					_, _ = fmt.Fprintf(diag, "next-token: %s\n", tok)
+					fmt.Fprintf(&b, "\nNext token: %s\n", tok)
 				}
+				_, _ = io.WriteString(out, b.String())
 				return 0
 			}
 		}
@@ -247,12 +278,20 @@ func runSecret(ctx context.Context, a []string, input io.Reader, p profile, mode
 		if len(a) != 2 || strings.HasPrefix(a[1], "-") {
 			return emit(cmd, nil, 0, "invalid_arguments", "usage: cellglen secret get ID_OR_NAME", 2)
 		}
+		p, e := getProfile()
+		if e != nil {
+			return emit(cmd, nil, 0, "invalid_profile", errorHint(e), 2)
+		}
 		data, _, status, code, hint, exit := doManagementJSON(ctx, p, http.MethodGet, "/secrets/"+url.PathEscape(a[1]), nil)
 		return emit(cmd, data, status, code, hint, exit)
 
 	case "delete":
 		if len(a) != 2 || strings.HasPrefix(a[1], "-") {
 			return emit(cmd, nil, 0, "invalid_arguments", "usage: cellglen secret delete ID_OR_NAME", 2)
+		}
+		p, e := getProfile()
+		if e != nil {
+			return emit(cmd, nil, 0, "invalid_profile", errorHint(e), 2)
 		}
 		data, _, status, code, hint, exit := doManagementJSON(ctx, p, http.MethodDelete, "/secrets/"+url.PathEscape(a[1]), nil)
 		return emit(cmd, data, status, code, hint, exit)
@@ -262,7 +301,7 @@ func runSecret(ctx context.Context, a []string, input io.Reader, p profile, mode
 	}
 }
 
-func runSandboxNetwork(ctx context.Context, a []string, p profile, mode string, out, diag io.Writer) int {
+func runSandboxNetwork(ctx context.Context, a []string, getProfile func() (profile, error), mode string, out, diag io.Writer) int {
 	cmd := "sandbox network set"
 	emit := func(data any, status int, code, hint string, exit int) int {
 		r := envelope{SchemaVersion: 1, Command: cmd, Status: "succeeded", HTTPStatus: status, Data: data}
@@ -286,8 +325,11 @@ func runSandboxNetwork(ctx context.Context, a []string, p profile, mode string, 
 	fs.Var(&allowOut, "allow-out", "")
 	fs.Var(&denyOut, "deny-out", "")
 	fs.Var(&rules, "rule", "")
-	if err := fs.Parse(a[2:]); err != nil || fs.NArg() != 0 {
+	if err := fs.Parse(a[2:]); err != nil {
 		return emit(nil, 0, "invalid_arguments", errorHint(flagParseHint(err)), 2)
+	}
+	if fs.NArg() != 0 {
+		return emit(nil, 0, "invalid_arguments", "unexpected positional argument; usage: cellglen sandbox network set SID [--allow-internet] [--allow-out DEST]... [--deny-out CIDR]... [--rule HOST:HEADER=VALUE]... [--clear]", 2)
 	}
 	payload := map[string]any{}
 	if !*clearNet {
@@ -319,6 +361,10 @@ func runSandboxNetwork(ctx context.Context, a []string, p profile, mode string, 
 			}
 			payload["rules"] = ruleMap
 		}
+	}
+	p, e := getProfile()
+	if e != nil {
+		return emit(nil, 0, "invalid_profile", errorHint(e), 2)
 	}
 	body, _ := json.Marshal(payload)
 	defer clear(body)

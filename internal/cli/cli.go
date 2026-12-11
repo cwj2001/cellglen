@@ -148,7 +148,7 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 	if len(args) == 0 {
 		return writeHelp(out, help)
 	}
-	if len(args) == 1 && args[0] == "version" {
+	if len(args) == 1 && (args[0] == "version" || args[0] == "--version" || args[0] == "-v") {
 		info, _ := debug.ReadBuildInfo()
 		if json.NewEncoder(out).Encode(buildinfo.From(info, "cellglen")) != nil {
 			return 1
@@ -215,6 +215,16 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 	if text, ok := resolveGroupHelp(a); ok {
 		return writeHelp(out, text)
 	}
+	if a[0] == "version" {
+		if len(a) != 1 {
+			return emitHint(nil, 0, "invalid_arguments", "usage: cellglen version", 2)
+		}
+		info, _ := debug.ReadBuildInfo()
+		if json.NewEncoder(out).Encode(buildinfo.From(info, "cellglen")) != nil {
+			return 1
+		}
+		return 0
+	}
 	if !gf.modeExplicit && defaultRawCommand(a) {
 		mode = "raw"
 	}
@@ -269,18 +279,10 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 		return emit(nil, 0, "unsupported_output", 2)
 	}
 	if a[0] == "secret" {
-		p, e := loadProfile(gf.config, gf.profile)
-		if e != nil {
-			return emitHint(nil, 0, "invalid_profile", errorHint(e), 2)
-		}
-		return runSecret(ctx, a[1:], input, p, mode, out, diag)
+		return runSecret(ctx, a[1:], input, func() (profile, error) { return loadProfile(gf.config, gf.profile) }, mode, out, diag)
 	}
 	if len(a) >= 2 && a[0] == "sandbox" && a[1] == "network" {
-		p, e := loadProfile(gf.config, gf.profile)
-		if e != nil {
-			return emitHint(nil, 0, "invalid_profile", errorHint(e), 2)
-		}
-		return runSandboxNetwork(ctx, a[2:], p, mode, out, diag)
+		return runSandboxNetwork(ctx, a[2:], func() (profile, error) { return loadProfile(gf.config, gf.profile) }, mode, out, diag)
 	}
 	if a[0] == "sandbox" || a[0] == "snapshot" || a[0] == "checkpoint" || a[0] == "operation" {
 		if mode != "table" && mode != "json" {
@@ -332,8 +334,11 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 		if err := c.Parse(a[2:]); err != nil {
 			return emitHint(nil, 0, "invalid_arguments", errorHint(flagParseHint(err)), 2)
 		}
-		if c.NArg() != 0 || mode == "raw" {
-			return emit(nil, 0, "invalid_arguments", 2)
+		if c.NArg() != 0 {
+			return emitHint(nil, 0, "invalid_arguments", "config check takes no positional arguments", 2)
+		}
+		if mode == "raw" {
+			return emitHint(nil, 0, "unsupported_output", "config check supports -o table or -o json", 2)
 		}
 		if *controller != "" || *gateway != "" || len(nodes) > 0 || *local || *example {
 			r := deploymentcheck.Check(deploymentcheck.Options{Controller: *controller, Nodes: nodes, Gateway: *gateway, Local: *local, AllowExamplePlaceholders: *example})
@@ -361,16 +366,25 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 		if err != nil {
 			return emitHint(nil, 0, "invalid_arguments", errorHint(err), 2)
 		}
-	case len(a) == 2 && a[0] == "node" && a[1] == "list":
+	case len(a) >= 2 && a[0] == "node" && a[1] == "list":
 		command = "node list"
+		if len(a) != 2 {
+			return emitHint(nil, 0, "invalid_arguments", "usage: cellglen node list", 2)
+		}
 		path = "/internal/nodes"
 		role = true
-	case len(a) == 3 && a[0] == "node" && a[1] == "sandboxes" && identifier(a[2]):
+	case len(a) >= 2 && a[0] == "node" && a[1] == "sandboxes":
 		command = "node sandboxes"
+		if len(a) != 3 || !identifier(a[2]) {
+			return emitHint(nil, 0, "invalid_arguments", "usage: cellglen node sandboxes NODE_ID", 2)
+		}
 		path = "/internal/nodes/" + url.PathEscape(a[2]) + "/sandboxes"
 		role = true
-	case len(a) == 4 && a[0] == "node" && a[1] == "policy" && a[2] == "get" && identifier(a[3]):
+	case len(a) >= 2 && a[0] == "node" && a[1] == "policy":
 		command = "node policy get"
+		if len(a) != 4 || a[2] != "get" || !identifier(a[3]) {
+			return emitHint(nil, 0, "invalid_arguments", "usage: cellglen node policy get NODE_ID", 2)
+		}
 		path = "/internal/nodes/" + url.PathEscape(a[3]) + "/policy"
 		role = true
 	case len(a) >= 2 && a[0] == "node" && a[1] == "action":
@@ -392,7 +406,11 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 		id := ""
 		if kind == "node" || kind == "sandbox" {
 			if len(rest) == 0 || !identifier(rest[0]) {
-				return emitHint(nil, 0, "invalid_arguments", "missing or invalid identifier", 2)
+				usage := "usage: cellglen diagnostics node NODE_ID"
+				if kind == "sandbox" {
+					usage = "usage: cellglen diagnostics sandbox SID [--limit N] [--cursor C]"
+				}
+				return emitHint(nil, 0, "invalid_arguments", usage, 2)
 			}
 			id = rest[0]
 			rest = rest[1:]
@@ -401,13 +419,13 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 			return emitHint(nil, 0, "invalid_arguments", errorHint(flagParseHint(err)), 2)
 		}
 		if c.NArg() != 0 {
-			return emit(nil, 0, "invalid_arguments", 2)
+			return emitHint(nil, 0, "invalid_arguments", "unexpected positional argument for "+command, 2)
 		}
 		q := url.Values{}
 		switch kind {
 		case "node", "sandbox":
 			if *node != "" || *key != "" {
-				return emit(nil, 0, "invalid_arguments", 2)
+				return emitHint(nil, 0, "invalid_arguments", "--node and --key are not supported by "+command, 2)
 			}
 			plural := "nodes"
 			if kind == "sandbox" {
@@ -423,8 +441,11 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 			return emit(nil, 0, "unsupported_command", 7)
 		}
 		paged := kind == "operations" || kind == "backlog" || kind == "sandbox"
-		if *limit < 0 || *limit > diagnostics.MaxLimit || len(*cursor) > diagnostics.MaxCursorBytes || (!paged && (*limit != 0 || *cursor != "")) {
-			return emit(nil, 0, "invalid_arguments", 2)
+		if !paged && (*limit != 0 || *cursor != "") {
+			return emitHint(nil, 0, "invalid_arguments", "--limit and --cursor are not supported by "+command, 2)
+		}
+		if *limit < 0 || *limit > diagnostics.MaxLimit || len(*cursor) > diagnostics.MaxCursorBytes {
+			return emitHint(nil, 0, "invalid_arguments", fmt.Sprintf("--limit must be 1..%d and --cursor at most %d bytes", diagnostics.MaxLimit, diagnostics.MaxCursorBytes), 2)
 		}
 		if *limit != 0 {
 			q.Set("limit", fmt.Sprint(*limit))
@@ -438,7 +459,7 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 			}
 			q.Set("key", *key)
 		} else if *key != "" {
-			return emit(nil, 0, "invalid_arguments", 2)
+			return emitHint(nil, 0, "invalid_arguments", "--key is only supported by diagnostics operation", 2)
 		}
 		if len(q) > 0 {
 			path += "?" + q.Encode()
@@ -448,7 +469,10 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 		return emit(nil, 0, "unsupported_command", 7)
 	}
 	if raw != (mode == "raw") {
-		return emit(nil, 0, "unsupported_output", 2)
+		if raw {
+			return emitHint(nil, 0, "unsupported_output", command+" only supports -o raw Prometheus output", 2)
+		}
+		return emitHint(nil, 0, "unsupported_output", "-o raw is only supported by exec run/attach and diagnostics metrics", 2)
 	}
 	p, e := loadProfile(gf.config, gf.profile)
 	if e != nil {
