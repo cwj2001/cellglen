@@ -903,6 +903,27 @@ func TestDoctorIPForwardAndPortRangeOverlap(t *testing.T) {
 	if c := checkDoctorPortRange(24000, 24199, fakeEnv("", "10000\t65000\n")); c.Status != "warn" || !strings.Contains(c.Detail, "overlaps") {
 		t.Fatalf("expected overlapping 24000..24199 warn, got %+v", c)
 	}
+
+	// Neighbor table gc_thresh3 check: 1024 passes for 200 VMs, warns for 400 VMs with sysctl fix, 8192 passes for 400 VMs.
+	neighEnv := func(v string) doctorEnv {
+		return doctorEnv{
+			readFile: func(p string) ([]byte, error) {
+				if p == "/proc/sys/net/ipv4/neigh/default/gc_thresh3" {
+					return []byte(v), nil
+				}
+				return nil, os.ErrNotExist
+			},
+		}
+	}
+	if c := checkDoctorNeighborTable(200, neighEnv("1024\n")); c.Status != "pass" {
+		t.Fatalf("expected gc_thresh3=1024 pass for 200 VMs, got %+v", c)
+	}
+	if c := checkDoctorNeighborTable(400, neighEnv("1024\n")); c.Status != "warn" || !strings.Contains(c.Fix, "gc_thresh3=") {
+		t.Fatalf("expected gc_thresh3=1024 warn for 400 VMs, got %+v", c)
+	}
+	if c := checkDoctorNeighborTable(400, neighEnv("8192\n")); c.Status != "pass" {
+		t.Fatalf("expected gc_thresh3=8192 pass for 400 VMs, got %+v", c)
+	}
 }
 
 func TestClusterCALifetimeRenewCertsRotateAPIKeyAndSystemdLimits(t *testing.T) {

@@ -569,6 +569,50 @@ func checkDoctorPortRange(portMin, portMax int, env doctorEnv) doctorCheck {
 	}
 }
 
+func checkDoctorNeighborTable(maxInstances int, env doctorEnv) doctorCheck {
+	const sysctlPath = "/proc/sys/net/ipv4/neigh/default/gc_thresh3"
+	raw, err := env.readFile(sysctlPath)
+	if err != nil {
+		return doctorCheck{
+			Name:     "arp_neighbor_table",
+			Status:   "warn",
+			Required: false,
+			Detail:   "unable to read " + sysctlPath,
+			Fix:      "Ensure net.ipv4.neigh.default.gc_thresh3 exceeds 3x maxInstances + 128 on high-density nodes",
+		}
+	}
+	thresh3, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || thresh3 <= 0 {
+		return doctorCheck{
+			Name:     "arp_neighbor_table",
+			Status:   "warn",
+			Required: false,
+			Detail:   fmt.Sprintf("unparseable gc_thresh3 value %q", strings.TrimSpace(string(raw))),
+		}
+	}
+	// Each microVM uses ~3 entries in Linux's global IPv4 ARP table (host veth,
+	// netns veth, and guest tap); default gc_thresh3=1024 overflows around ~340 VMs.
+	needed := maxInstances*3 + 128
+	if thresh3 < needed {
+		t1 := max(1024, needed/2)
+		t2 := max(2048, needed)
+		t3 := max(4096, needed*2)
+		return doctorCheck{
+			Name:     "arp_neighbor_table",
+			Status:   "warn",
+			Required: false,
+			Detail:   fmt.Sprintf("net.ipv4.neigh.default.gc_thresh3=%d may overflow at maxInstances=%d (~%d global ARP entries across host+netns+tap)", thresh3, maxInstances, maxInstances*3),
+			Fix:      fmt.Sprintf("sudo sysctl -w net.ipv4.neigh.default.gc_thresh1=%d net.ipv4.neigh.default.gc_thresh2=%d net.ipv4.neigh.default.gc_thresh3=%d", t1, t2, t3),
+		}
+	}
+	return doctorCheck{
+		Name:     "arp_neighbor_table",
+		Status:   "pass",
+		Required: false,
+		Detail:   fmt.Sprintf("net.ipv4.neigh.default.gc_thresh3=%d (sufficient for maxInstances=%d)", thresh3, maxInstances),
+	}
+}
+
 func checkDoctorRoleBinary(name, binName, defaultPath string, env doctorEnv) doctorCheck {
 	binPath := defaultPath
 	m, err := env.lstat(binPath)
@@ -1279,6 +1323,9 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 					if cfg.PortMin > 0 && cfg.PortMax >= cfg.PortMin {
 						add(checkDoctorPortRange(cfg.PortMin, cfg.PortMax, env))
 					}
+					if cfg.MaxInstances > 0 {
+						add(checkDoctorNeighborTable(cfg.MaxInstances, env))
+					}
 					if cfg.EgressBroker != nil {
 						add(checkDoctorEgressBroker(*cfg.EgressBroker, expectedNodeUID, hasJail, jailCredentialRoutes, helperCfgPath, env))
 					}
@@ -1295,6 +1342,9 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 				add(doctorCheck{Name: "deployment_config", Status: "pass", Required: true, Detail: detail})
 				if hasInitSandboxd && initSandboxd.PortMin > 0 && initSandboxd.PortMax >= initSandboxd.PortMin {
 					add(checkDoctorPortRange(initSandboxd.PortMin, initSandboxd.PortMax, env))
+				}
+				if hasInitSandboxd && initSandboxd.MaxInstances > 0 {
+					add(checkDoctorNeighborTable(initSandboxd.MaxInstances, env))
 				}
 				if hasInitSandboxd && initSandboxd.EgressBroker != nil {
 					add(checkDoctorEgressBroker(*initSandboxd.EgressBroker, expectedNodeUID, hasJail, jailCredentialRoutes, helperCfgPath, env))
