@@ -185,6 +185,26 @@ func validSudoersHelperPath(p string) bool {
 	return true
 }
 
+func verifyTrustedRootHelperBinary(p string, env hostEnv) error {
+	if !validSudoersHelperPath(p) {
+		return errors.New("invalid vmm-helper path")
+	}
+	for dir := filepath.Dir(p); ; dir = filepath.Dir(dir) {
+		m, err := env.lstat(dir)
+		if err != nil || !m.Exists || !m.IsDir || m.IsLink || m.UID != 0 || m.Mode&0022 != 0 {
+			return fmt.Errorf("untrusted vmm-helper parent directory %s (must be root-owned non-writable directory)", dir)
+		}
+		if dir == "/" {
+			break
+		}
+	}
+	m, err := env.lstat(p)
+	if err != nil || !m.Exists || !m.IsReg || m.IsLink || m.UID != 0 || m.Mode&0022 != 0 || m.Mode&0111 == 0 {
+		return fmt.Errorf("untrusted vmm-helper binary %s (must exist as root-owned executable file without group/world write)", p)
+	}
+	return nil
+}
+
 func osReadSafeConfigFile(path string, limit int64) ([]byte, error) {
 	if !isCanonicalAbs(path) {
 		return nil, errInput
@@ -892,6 +912,10 @@ func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (
 	if opts.skipSudoers {
 		res.Steps = append(res.Steps, hostStepResult{Step: "sudoers", Status: "skipped", Detail: "--skip-sudoers specified"})
 	} else {
+		if err := verifyTrustedRootHelperBinary(helperBinPath, env); err != nil {
+			res.Steps = append(res.Steps, hostStepResult{Step: "sudoers", Status: "failed", Detail: err.Error()})
+			return res, "unsafe_helper_binary", 2
+		}
 		sudoersDir := filepath.Dir(opts.sudoersFile)
 		if m, err := env.lstat(sudoersDir); err == nil && m.Exists && (m.IsLink || !m.IsDir) {
 			res.Steps = append(res.Steps, hostStepResult{Step: "sudoers", Status: "failed", Detail: "unsafe non-directory or symlink at " + sudoersDir})

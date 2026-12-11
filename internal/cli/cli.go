@@ -10,7 +10,7 @@ import (
 	"net/url"
 	"runtime/debug"
 	"strings"
-	"unicode"
+	"unicode/utf8"
 
 	"github.com/cwj2001/cellglen/internal/buildinfo"
 	"github.com/cwj2001/cellglen/internal/deploymentcheck"
@@ -95,8 +95,14 @@ func extractGlobalFlags(args []string) (globalFlags, []string, error) {
 			}
 			switch name {
 			case "config":
+				if strings.TrimSpace(val) == "" {
+					return gf, nil, hintErr("--config must not be empty")
+				}
 				gf.config = val
 			case "profile":
+				if strings.TrimSpace(val) == "" {
+					return gf, nil, hintErr("--profile must not be empty")
+				}
 				gf.profile = val
 			case "o":
 				gf.mode = val
@@ -421,10 +427,12 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 		if c.NArg() != 0 {
 			return emitHint(nil, 0, "invalid_arguments", "unexpected positional argument for "+command, 2)
 		}
+		supplied := map[string]bool{}
+		c.Visit(func(v *flag.Flag) { supplied[v.Name] = true })
 		q := url.Values{}
 		switch kind {
 		case "node", "sandbox":
-			if *node != "" || *key != "" {
+			if supplied["node"] || supplied["key"] {
 				return emitHint(nil, 0, "invalid_arguments", "--node and --key are not supported by "+command, 2)
 			}
 			plural := "nodes"
@@ -441,24 +449,24 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 			return emit(nil, 0, "unsupported_command", 7)
 		}
 		paged := kind == "operations" || kind == "backlog" || kind == "sandbox"
-		if !paged && (*limit != 0 || *cursor != "") {
+		if !paged && (supplied["limit"] || supplied["cursor"]) {
 			return emitHint(nil, 0, "invalid_arguments", "--limit and --cursor are not supported by "+command, 2)
 		}
-		if *limit < 0 || *limit > diagnostics.MaxLimit || len(*cursor) > diagnostics.MaxCursorBytes {
+		if (supplied["limit"] && (*limit < 1 || *limit > diagnostics.MaxLimit)) || len(*cursor) > diagnostics.MaxCursorBytes {
 			return emitHint(nil, 0, "invalid_arguments", fmt.Sprintf("--limit must be 1..%d and --cursor at most %d bytes", diagnostics.MaxLimit, diagnostics.MaxCursorBytes), 2)
 		}
-		if *limit != 0 {
+		if supplied["limit"] {
 			q.Set("limit", fmt.Sprint(*limit))
 		}
 		if *cursor != "" {
 			q.Set("cursor", *cursor)
 		}
 		if kind == "operation" {
-			if len(*key) == 0 || len(*key) > 256 || strings.IndexFunc(*key, func(r rune) bool { return r == 0 || r == '\r' || r == '\n' || r == unicode.ReplacementChar }) >= 0 {
+			if len(*key) == 0 || len(*key) > 256 || !utf8.ValidString(*key) || strings.ContainsAny(*key, "\x00\r\n") {
 				return emitHint(nil, 0, "invalid_arguments", "--key is required", 2)
 			}
 			q.Set("key", *key)
-		} else if *key != "" {
+		} else if supplied["key"] {
 			return emitHint(nil, 0, "invalid_arguments", "--key is only supported by diagnostics operation", 2)
 		}
 		if len(q) > 0 {

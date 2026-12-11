@@ -32,18 +32,27 @@ func runServe(ctx context.Context, args []string, out, diag io.Writer) int {
 	switch role {
 	case "controller":
 		if err := serveController(ctx, rest, out, logger); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return writeHelp(out, servePrimaryHelp)
+			}
 			logger.Error("platform stopped", "error", err)
 			return 1
 		}
 		return 0
 	case "node-agent":
 		if err := serveNodeAgent(ctx, rest, out, logger); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return writeHelp(out, servePrimaryHelp)
+			}
 			logger.Error("node agent stopped", "error", err)
 			return 1
 		}
 		return 0
 	case "gateway":
 		if err := serveGateway(ctx, rest, out, logger); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return writeHelp(out, servePrimaryHelp)
+			}
 			// Do not expose configuration paths, certificate details or raw errors.
 			logger.Error("data gateway stopped")
 			return 1

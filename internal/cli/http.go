@@ -57,7 +57,11 @@ func newClient(p profile, authority string) (*http.Client, string, error) {
 		return nil, "", errInput
 	}
 	t := &http.Transport{Proxy: nil, TLSClientConfig: tc, DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext, TLSHandshakeTimeout: 5 * time.Second, ResponseHeaderTimeout: time.Duration(p.Timeout) * time.Second, MaxResponseHeaderBytes: 64 << 10, DisableKeepAlives: true}
-	return &http.Client{Transport: t, Timeout: time.Duration(p.Timeout) * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, key, nil
+	clientTimeout := time.Duration(p.Timeout) * time.Second
+	if authority == "data" {
+		clientTimeout = 0
+	}
+	return &http.Client{Transport: t, Timeout: clientTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, key, nil
 }
 func closeClient(c *http.Client) { c.CloseIdleConnections() }
 func decodeResponse(b []byte) (any, error) {

@@ -790,6 +790,39 @@ func TestClusterJoinUpdatePreservesRuntimeStateAndRejectsMismatch(t *testing.T) 
 	if got, err := os.ReadFile(sentinelTpl); err != nil || string(got) != "keep-tpl" {
 		t.Fatalf("template sentinel lost during --update: err=%v got=%q", err, string(got))
 	}
+
+	// 8. World-readable bundle (0644) is refused with unsafe_bundle_permissions.
+	badPermBundle := filepath.Join(root, "w1-world.tar.gz")
+	if rawB, err := os.ReadFile(w1Bundle2); err != nil {
+		t.Fatal(err)
+	} else if err := os.WriteFile(badPermBundle, rawB, 0644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(badPermBundle, 0644)
+	out.Reset()
+	diag.Reset()
+	if exit := runCluster(context.Background(), []string{
+		"join", "--bundle", badPermBundle, "--dir", nodeDir, "--update",
+	}, "json", &out, &diag); exit != 2 || !strings.Contains(out.String(), `"unsafe_bundle_permissions"`) {
+		t.Fatalf("expected unsafe_bundle_permissions for 0644 bundle, got exit=%d out=%s", exit, out.String())
+	}
+
+	// 9. --update changing immutable port range is refused with bundle_custody_mismatch!
+	w1BadPorts := filepath.Join(root, "w1-bad-ports.tar.gz")
+	out.Reset()
+	diag.Reset()
+	if exit := runCluster(context.Background(), []string{
+		"node-bundle", "--cluster-dir", ctrlDir, "--node-id", "w1", "--advertise", "10.0.0.11:9443", "--port-min", "25000", "--port-max", "25199", "--out", w1BadPorts,
+	}, "json", &out, &diag); exit != 0 {
+		t.Fatalf("node-bundle bad ports failed: exit=%d out=%s", exit, out.String())
+	}
+	out.Reset()
+	diag.Reset()
+	if exit := runCluster(context.Background(), []string{
+		"join", "--bundle", w1BadPorts, "--dir", nodeDir, "--update",
+	}, "json", &out, &diag); exit != 2 || !strings.Contains(out.String(), `"bundle_custody_mismatch"`) {
+		t.Fatalf("expected bundle_custody_mismatch when port range changes, got exit=%d out=%s", exit, out.String())
+	}
 }
 
 func TestDoctorCertExpiryChecks(t *testing.T) {
@@ -1015,4 +1048,29 @@ func TestClusterCALifetimeRenewCertsRotateAPIKeyAndSystemdLimits(t *testing.T) {
 	if err != nil || finalCfg.PreviousAPIKeySHA256 != "" || finalCfg.APIKeySHA256 != rotCfg.APIKeySHA256 {
 		t.Fatalf("revoke-previous failed: err=%v cfg=%+v", err, finalCfg)
 	}
+
+	// 7. renew-certs refuses --cert-days exceeding CA lifetime AND refuses corrupt operator.crt!
+	out.Reset()
+	diag.Reset()
+	if exit := runCluster(context.Background(), []string{
+		"renew-certs", "--dir", ctrlDir, "--cert-days", "3650",
+	}, "json", &out, &diag); exit != 2 || !strings.Contains(out.String(), `"cert_days_exceeds_ca_lifetime"`) {
+		t.Fatalf("expected cert_days_exceeds_ca_lifetime for 3650d past CA expiry, got exit=%d out=%s", exit, out.String())
+	}
+	opCertPath := filepath.Join(ctrlDir, "client", "operator.crt")
+	origOpCert, err := os.ReadFile(opCertPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(opCertPath, []byte("not-a-cert"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	diag.Reset()
+	if exit := runCluster(context.Background(), []string{
+		"renew-certs", "--dir", ctrlDir, "--cert-days", "30",
+	}, "json", &out, &diag); exit != 2 || !strings.Contains(out.String(), `"invalid_operator_cert"`) {
+		t.Fatalf("expected invalid_operator_cert on corrupt operator.crt, got exit=%d out=%s", exit, out.String())
+	}
+	_ = os.WriteFile(opCertPath, origOpCert, 0600)
 }

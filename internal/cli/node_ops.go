@@ -387,24 +387,29 @@ func runNodeStateAction(ctx context.Context, opts nodeStateOptions, p profile, d
 		return result, "", 1
 	}
 	if opts.wait {
-		return waitNodeDrained(ctx, client, p.ManagementOrigin, opts, result, outData)
+		return waitNodeDrained(ctx, client, p.ManagementOrigin, opts, incarnation, result, outData)
 	}
 	return result, "", 0
 }
 
 type nodeWaitView struct {
-	ID              string `json:"id"`
-	LeaseFresh      bool   `json:"leaseFresh"`
-	ActiveInstances int    `json:"activeInstances"`
+	ID              string    `json:"id"`
+	State           string    `json:"state"`
+	Incarnation     string    `json:"incarnation"`
+	LeaseFresh      *bool     `json:"leaseFresh"`
+	LeaseUntil      time.Time `json:"leaseUntil"`
+	ActiveInstances int       `json:"activeInstances"`
 }
 
-func waitNodeDrained(ctx context.Context, client *http.Client, origin string, opts nodeStateOptions, result envelope, outData map[string]any) (envelope, string, int) {
+func waitNodeDrained(ctx context.Context, client *http.Client, origin string, opts nodeStateOptions, incarnation string, result envelope, outData map[string]any) (envelope, string, int) {
 	deadline := time.Now().Add(opts.waitTimeout)
 	nodesURL := strings.TrimRight(origin, "/") + "/internal/nodes"
 	lastActive := -1
 	for {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, nodesURL, nil)
+		pollCtx, pollCancel := context.WithDeadline(ctx, deadline)
+		req, err := http.NewRequestWithContext(pollCtx, http.MethodGet, nodesURL, nil)
 		if err != nil {
+			pollCancel()
 			result.Status = "failed"
 			result.Error = &safeError{"invalid_request"}
 			return result, "", 2
@@ -413,31 +418,69 @@ func waitNodeDrained(ctx context.Context, client *http.Client, origin string, op
 		if err == nil {
 			b, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 			resp.Body.Close()
+			pollCancel()
+			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+				outData["drained"] = false
+				result.Status = "failed"
+				result.HTTPStatus = resp.StatusCode
+				result.Error = &safeError{"authorization_denied"}
+				return result, "", 3
+			}
 			if readErr == nil && resp.StatusCode == http.StatusOK && len(b) <= maxResponse {
 				var nodes []nodeWaitView
 				if json.Unmarshal(b, &nodes) == nil {
+					found := false
 					for _, n := range nodes {
 						if n.ID != opts.nodeID {
 							continue
 						}
+						found = true
 						lastActive = n.ActiveInstances
+						fresh := !n.LeaseUntil.IsZero() && time.Now().Before(n.LeaseUntil)
+						if n.LeaseFresh != nil {
+							fresh = *n.LeaseFresh
+						}
 						outData["activeInstances"] = n.ActiveInstances
-						outData["leaseFresh"] = n.LeaseFresh
-						if !n.LeaseFresh {
+						outData["leaseFresh"] = fresh
+						if n.State != "" {
+							outData["state"] = n.State
+						}
+						if n.Incarnation != "" && incarnation != "" && n.Incarnation != incarnation {
+							outData["drained"] = false
+							outData["observedIncarnation"] = n.Incarnation
+							result.Status = "failed"
+							result.Error = &safeError{"drain_superseded"}
+							return result, fmt.Sprintf("node %s incarnation changed (%s -> %s) while waiting for drain", opts.nodeID, incarnation, n.Incarnation), 5
+						}
+						if n.State != "" && n.State != "draining" {
+							outData["drained"] = false
+							result.Status = "failed"
+							result.Error = &safeError{"drain_superseded"}
+							return result, fmt.Sprintf("node %s is no longer draining (current state: %s)", opts.nodeID, n.State), 5
+						}
+						if !fresh {
 							outData["drained"] = false
 							result.Status = "failed"
 							result.Error = &safeError{"node_offline_while_draining"}
 							return result, fmt.Sprintf("node %s is offline (lease expired); if permanently down, evict with 'cellglen cluster node-remove --cluster-dir <dir> --node-id %s --publish --force-offline'", opts.nodeID, opts.nodeID), 8
 						}
-						if n.ActiveInstances == 0 {
+						if n.State == "draining" && n.ActiveInstances == 0 {
 							outData["drained"] = true
 							result.Data = outData
 							return result, "", 0
 						}
 						break
 					}
+					if !found {
+						outData["drained"] = false
+						result.Status = "failed"
+						result.Error = &safeError{"node_not_found_while_draining"}
+						return result, fmt.Sprintf("node %s is no longer registered in /internal/nodes", opts.nodeID), 4
+					}
 				}
 			}
+		} else {
+			pollCancel()
 		}
 		if ctx.Err() != nil {
 			outData["drained"] = false

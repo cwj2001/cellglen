@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -72,6 +75,9 @@ func TestCLIInvalidArgumentsReturnActionableHintsBeforeProfileLoad(t *testing.T)
 		{"sandbox-network-missing-set", []string{"sandbox", "network"}, 2, "usage: cellglen sandbox network set SID"},
 		{"sandbox-network-extra-pos", []string{"sandbox", "network", "set", "sbx-1", "extra"}, 2, "unexpected positional argument"},
 		{"sandbox-network-bad-rule", []string{"sandbox", "network", "set", "sbx-1", "--rule", "broken"}, 2, "--rule must use HOST:HEADER=VALUE"},
+		{"sandbox-network-clear-conflict", []string{"sandbox", "network", "set", "sbx-1", "--clear", "--allow-internet"}, 2, "--clear cannot be combined"},
+		{"diag-node-zero-limit", []string{"diagnostics", "node", "local", "--limit", "0"}, 2, "--limit and --cursor are not supported"},
+		{"diag-sandbox-zero-limit", []string{"diagnostics", "sandbox", "sbx-1", "--limit", "0"}, 2, "--limit must be 1.."},
 
 		// Lifecycle commands return actionable hints instead of bare invalid_arguments_or_receipt
 		{"sandbox-get-missing-id", []string{"sandbox", "get"}, 2, "usage: cellglen sandbox get ID"},
@@ -133,5 +139,138 @@ func TestCLIHelpListsSandboxNetworkAndAllGroupsRenderHelp(t *testing.T) {
 		if g == "sandbox" && !strings.Contains(out.String(), "sandbox network set") {
 			t.Fatalf("sandbox --help must document 'sandbox network set': %q", out.String())
 		}
+	}
+
+	// serve subcommand --help after flags must print help and exit 0 (not exit 1).
+	for _, args := range [][]string{
+		{"serve", "controller", "--help"},
+		{"serve", "controller", "--config", "/tmp/c.json", "--help"},
+		{"serve", "node-agent", "--help"},
+		{"serve", "gateway", "--help"},
+	} {
+		var out, diag bytes.Buffer
+		if code := Run(context.Background(), args, strings.NewReader(""), &out, &diag); code != 0 || !strings.Contains(out.String(), "Usage:") {
+			t.Fatalf("%v exited %d (out=%q diag=%q)", args, code, out.String(), diag.String())
+		}
+	}
+
+	// Empty --config= or --profile= must fail with exit 2.
+	for _, args := range [][]string{
+		{"--config=", "sandbox", "list"},
+		{"--profile=", "sandbox", "list"},
+	} {
+		var out, diag bytes.Buffer
+		if code := Run(context.Background(), args, strings.NewReader(""), &out, &diag); code != 2 {
+			t.Fatalf("%v exited %d, want 2 (diag=%q)", args, code, diag.String())
+		}
+	}
+}
+
+func TestCLIBatch2HardeningRegressions(t *testing.T) {
+	// 1. sandbox connect returning HTTP 201 (wake from pause/hibernate) succeeds,
+	//    writes handle with real token, and redacts token in receipt!
+	var connectSecret = "tok-super-secret-wake-201"
+	h := newOpsHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/sandboxes/sbx-wake/connect":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sandboxID":       "sbx-wake",
+				"templateID":      "base",
+				"state":           "running",
+				"envdAccessToken": connectSecret,
+				"envdVersion":     "0.10.0+cellglen.native1",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/files":
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPost && r.URL.Path == "/process.Process/Start":
+			w.Header().Set("Content-Type", "application/connect+json")
+			w.WriteHeader(http.StatusOK)
+			trailer := []byte(`{"error":{"code":"not_found","message":"missing cmd"}}`)
+			frame := connectFrame(trailer)
+			frame[0] = 2
+			_, _ = w.Write(frame)
+		case r.Method == http.MethodGet && r.URL.Path == "/secrets":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Next-Token", "tok-page-2")
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"secretID": "sec-1", "name": "openai", "currentVersion": 1}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	privDir := filepath.Join(t.TempDir(), "priv")
+	if err := os.Mkdir(privDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	receiptPath := filepath.Join(privDir, "connect.jsonl")
+	exit, env, diag := h.runJSON("sandbox", "connect", "sbx-wake", "--receipt", receiptPath)
+	if exit != 0 || env["status"] != "succeeded" || env["httpStatus"] != float64(201) {
+		t.Fatalf("sandbox connect 201 failed: exit=%d env=%v diag=%s", exit, env, diag)
+	}
+	receiptBytes, err := os.ReadFile(receiptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(receiptBytes), connectSecret) {
+		t.Fatalf("sandbox connect receipt leaked raw envdAccessToken: %s", string(receiptBytes))
+	}
+	handlePath, _ := env["handle"].(string)
+	if handlePath == "" {
+		t.Fatalf("sandbox connect did not persist handle: %v", env)
+	}
+	handleBytes, err := os.ReadFile(handlePath)
+	if err != nil || !strings.Contains(string(handleBytes), connectSecret) {
+		t.Fatalf("handle file missing real token: err=%v", err)
+	}
+
+	// 2. Data client has Timeout == 0 (for long streaming exec) while keeping ResponseHeaderTimeout > 0.
+	p, err := loadProfile(h.config, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataClient, _, err := newClient(p, "data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeClient(dataClient)
+	if dataClient.Timeout != 0 {
+		t.Fatalf("data client Timeout = %v, want 0 for streaming exec", dataClient.Timeout)
+	}
+	if tr, ok := dataClient.Transport.(*http.Transport); !ok || tr.ResponseHeaderTimeout <= 0 {
+		t.Fatalf("data client missing ResponseHeaderTimeout: %+v", dataClient.Transport)
+	}
+
+	// 3. file get on 404 MUST NOT create a 0-byte file at --out!
+	outFile := filepath.Join(privDir, "missing.txt")
+	exit, _, _ = h.runJSON("file", "get", "sbx-wake", "/no/such/file", "--handle", handlePath, "--out", outFile)
+	if exit != 4 {
+		t.Fatalf("file get 404 exit=%d want 4", exit)
+	}
+	if _, statErr := os.Lstat(outFile); !os.IsNotExist(statErr) {
+		t.Fatalf("file get 404 left output file behind: err=%v", statErr)
+	}
+
+	// 4. exec run returning pre-start Connect trailer error not_found exits 4 (definite), not 6 (unknown)!
+	var execOut, execDiag bytes.Buffer
+	execExit := Run(context.Background(), []string{"--config", h.config, "-o", "raw", "exec", "run", "sbx-wake", "--handle", handlePath, "--", "/no-such-bin"}, strings.NewReader(""), &execOut, &execDiag)
+	if execExit != 4 {
+		t.Fatalf("pre-start Connect trailer not_found exited %d, want 4 (diag=%q)", execExit, execDiag.String())
+	}
+
+	// 5. secret list -o json includes nextToken, and secret create rejects NUL / invalid UTF-8!
+	exit, env, _ = h.runJSON("secret", "list")
+	if exit != 0 {
+		t.Fatalf("secret list -o json failed: exit=%d env=%v", exit, env)
+	}
+	secData, _ := env["data"].(map[string]any)
+	if secData["nextToken"] != "tok-page-2" {
+		t.Fatalf("secret list -o json missing nextToken: %v", secData)
+	}
+	var badSecOut, badSecDiag bytes.Buffer
+	badSecCode := Run(context.Background(), []string{"--config", h.config, "secret", "create", "bin", "--value-stdin"}, bytes.NewReader([]byte("abc\x00def")), &badSecOut, &badSecDiag)
+	if badSecCode != 2 || !strings.Contains(badSecDiag.String(), "UTF-8") {
+		t.Fatalf("NUL secret value not rejected: exit=%d diag=%q", badSecCode, badSecDiag.String())
 	}
 }

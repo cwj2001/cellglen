@@ -338,6 +338,9 @@ func TestNodeListHealthAndDrainWait(t *testing.T) {
 	polls := 0
 	offline := false
 	stuckActive := false
+	stateOverride := "draining"
+	incOverride := "inc-42"
+	hideNode := false
 	h := newOpsHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -349,13 +352,17 @@ func TestNodeListHealthAndDrainWait(t *testing.T) {
 			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodGet && r.URL.Path == "/internal/nodes":
 			polls++
+			w.Header().Set("Content-Type", "application/json")
+			if hideNode {
+				_, _ = w.Write([]byte(`[]`))
+				return
+			}
 			active := 2
 			if !stuckActive && polls >= 3 {
 				active = 0
 			}
 			leaseFresh := !offline
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = fmt.Fprintf(w, `[{"id":"node-1","state":"draining","leaseFresh":%t,"activeInstances":%d}]`, leaseFresh, active)
+			_, _ = fmt.Fprintf(w, `[{"id":"node-1","state":%q,"incarnation":%q,"leaseFresh":%t,"activeInstances":%d}]`, stateOverride, incOverride, leaseFresh, active)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -390,6 +397,38 @@ func TestNodeListHealthAndDrainWait(t *testing.T) {
 	exit, env, _ = h.runJSON("node", "drain", "node-1", "--wait", "--wait-timeout", "80ms")
 	if exit != 8 || env["error"].(map[string]any)["code"] != "drain_wait_timeout" {
 		t.Fatalf("expected drain_wait_timeout exit 8, got exit=%d env=%v", exit, env)
+	}
+
+	// 2c2. Node returned to ready while waiting fails fast with drain_superseded (exit 5).
+	mu.Lock()
+	stuckActive = false
+	stateOverride = "ready"
+	polls = 3
+	mu.Unlock()
+	exit, env, _ = h.runJSON("node", "drain", "node-1", "--wait", "--wait-timeout", "2s")
+	if exit != 5 || env["error"].(map[string]any)["code"] != "drain_superseded" {
+		t.Fatalf("expected drain_superseded exit 5 when state flips to ready, got exit=%d env=%v", exit, env)
+	}
+
+	// 2c3. Node incarnation changed while waiting fails fast with drain_superseded (exit 5).
+	mu.Lock()
+	stateOverride = "draining"
+	incOverride = "inc-99"
+	polls = 3
+	mu.Unlock()
+	exit, env, _ = h.runJSON("node", "drain", "node-1", "--wait", "--wait-timeout", "2s")
+	if exit != 5 || env["error"].(map[string]any)["code"] != "drain_superseded" {
+		t.Fatalf("expected drain_superseded exit 5 when incarnation changes, got exit=%d env=%v", exit, env)
+	}
+
+	// 2c4. Node disappearing from /internal/nodes fails fast with node_not_found_while_draining (exit 4).
+	mu.Lock()
+	incOverride = "inc-42"
+	hideNode = true
+	mu.Unlock()
+	exit, env, _ = h.runJSON("node", "drain", "node-1", "--wait", "--wait-timeout", "2s")
+	if exit != 4 || env["error"].(map[string]any)["code"] != "node_not_found_while_draining" {
+		t.Fatalf("expected node_not_found_while_draining exit 4, got exit=%d env=%v", exit, env)
 	}
 
 	// 2d. --wait rejected on node ready.

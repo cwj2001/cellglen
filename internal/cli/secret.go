@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"text/tabwriter"
+	"unicode/utf8"
 )
 
 const maxCLISecretBytes = 16 << 10
@@ -21,16 +22,16 @@ Manage write-only encrypted secrets for E2B network.rules header injection.
 Secret values are accepted via --value-file (0600) or --value-stdin and are never returned by the API.
 
 Subcommands:
-  create NAME         Create a new secret (requires --value-file or --value-stdin)
-  list                List secret metadata (ID, name, version, updatedAt)
+  create NAME         Create a new secret (--value-file FILE | --value-stdin) [--metadata K=V]...
+  list                List secret metadata [--limit 1..1000] [--next-token TOKEN]
   get ID_OR_NAME      Inspect one secret's metadata
-  update ID_OR_NAME   Rotate a secret's value to a new version
+  update ID_OR_NAME   Rotate a secret's value (--value-file FILE | --value-stdin) [--metadata K=V]...
   delete ID_OR_NAME   Permanently destroy a secret
 
 Examples:
-  printf '%s' "$OPENAI_API_KEY" | cellglen secret create openai --value-stdin
+  printf '%s' "$OPENAI_API_KEY" | cellglen secret create openai --value-stdin --metadata env=prod
   cellglen secret create github --value-file ~/.secrets/github.key
-  cellglen secret list
+  cellglen secret list --limit 50
   cellglen secret update openai --value-stdin < ~/.secrets/openai-v2.key
   cellglen secret delete openai
 `
@@ -69,6 +70,10 @@ func readSecretInput(valueFile string, valueStdin bool, input io.Reader) ([]byte
 	if len(trimmed) == 0 {
 		clear(raw)
 		return nil, hintErr("secret value must not be empty")
+	}
+	if !utf8.Valid(trimmed) || bytes.IndexByte(trimmed, 0) >= 0 {
+		clear(raw)
+		return nil, hintErr("secret value must be valid UTF-8 without NUL bytes")
 	}
 	out := make([]byte, len(trimmed))
 	copy(out, trimmed)
@@ -268,9 +273,14 @@ func runSecret(ctx context.Context, a []string, input io.Reader, getProfile func
 				if tok := hdrs.Get("X-Next-Token"); tok != "" {
 					fmt.Fprintf(&b, "\nNext token: %s\n", tok)
 				}
-				_, _ = io.WriteString(out, b.String())
+				if _, err := io.WriteString(out, b.String()); err != nil {
+					return 1
+				}
 				return 0
 			}
+		}
+		if code == "" {
+			data = map[string]any{"items": data, "nextToken": hdrs.Get("X-Next-Token")}
 		}
 		return emit(cmd, data, status, code, hint, exit)
 
@@ -330,6 +340,9 @@ func runSandboxNetwork(ctx context.Context, a []string, getProfile func() (profi
 	}
 	if fs.NArg() != 0 {
 		return emit(nil, 0, "invalid_arguments", "unexpected positional argument; usage: cellglen sandbox network set SID [--allow-internet] [--allow-out DEST]... [--deny-out CIDR]... [--rule HOST:HEADER=VALUE]... [--clear]", 2)
+	}
+	if *clearNet && (*allowInternet || len(allowOut) > 0 || len(denyOut) > 0 || len(rules) > 0) {
+		return emit(nil, 0, "invalid_arguments", "--clear cannot be combined with --allow-internet, --allow-out, --deny-out, or --rule", 2)
 	}
 	payload := map[string]any{}
 	if !*clearNet {

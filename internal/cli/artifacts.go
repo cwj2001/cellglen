@@ -249,24 +249,29 @@ func writeArtifactsFetchTable(out io.Writer, res artifactsFetchResult) error {
 }
 
 func fileSHA256(path string) (string, int64, bool, error) {
+	sum, n, _, ok, err := fileSHA256AndPerm(path)
+	return sum, n, ok, err
+}
+
+func fileSHA256AndPerm(path string) (string, int64, os.FileMode, bool, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if errors.Is(err, os.ErrNotExist) {
-		return "", 0, false, nil
+		return "", 0, 0, false, nil
 	}
 	if err != nil {
-		return "", 0, true, err
+		return "", 0, 0, true, err
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() {
-		return "", 0, true, errors.New("target is not a regular file")
+		return "", 0, 0, true, errors.New("target is not a regular file")
 	}
 	h := sha256.New()
 	n, err := io.Copy(h, f)
 	if err != nil {
-		return "", 0, true, err
+		return "", 0, 0, true, err
 	}
-	return hex.EncodeToString(h.Sum(nil)), n, true, nil
+	return hex.EncodeToString(h.Sum(nil)), n, st.Mode().Perm(), true, nil
 }
 
 func downloadToTempWithSHA(ctx context.Context, client *http.Client, rawURL, dir, pattern string, limit int64) (tmpPath, digest string, size int64, err error) {
@@ -286,12 +291,12 @@ func downloadToTempWithSHA(ctx context.Context, client *http.Client, rawURL, dir
 	if err != nil {
 		return "", "", 0, err
 	}
-	tmpPath = f.Name()
+	localPath := f.Name()
 	cleanup := true
 	defer func() {
 		if cleanup {
 			_ = f.Close()
-			_ = os.Remove(tmpPath)
+			_ = os.Remove(localPath)
 		}
 	}()
 	h := sha256.New()
@@ -309,7 +314,7 @@ func downloadToTempWithSHA(ctx context.Context, client *http.Client, rawURL, dir
 		return "", "", 0, err
 	}
 	cleanup = false
-	return tmpPath, hex.EncodeToString(h.Sum(nil)), n, nil
+	return localPath, hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
 func isFirecrackerTarEntry(name, version string) bool {
@@ -404,16 +409,16 @@ func executeArtifactsFetch(ctx context.Context, opts artifactsFetchOptions, clie
 	fcTarget := filepath.Join(opts.out, "firecracker")
 	kernelTarget := filepath.Join(opts.out, "vmlinux")
 
-	fcSHA, fcSize, fcExists, fcErr := fileSHA256(fcTarget)
+	fcSHA, fcSize, fcPerm, fcExists, fcErr := fileSHA256AndPerm(fcTarget)
 	if fcErr != nil {
 		return res, "unsafe_target_path", 2
 	}
-	kernelSHA, kernelSize, kernelExists, kernelErr := fileSHA256(kernelTarget)
+	kernelSHA, kernelSize, _, kernelExists, kernelErr := fileSHA256AndPerm(kernelTarget)
 	if kernelErr != nil {
 		return res, "unsafe_target_path", 2
 	}
 
-	fcReady := fcExists && fcSHA == manifest.FirecrackerSHA256
+	fcReady := fcExists && fcSHA == manifest.FirecrackerSHA256 && fcPerm&0111 != 0
 	kernelReady := kernelExists && kernelSHA == manifest.KernelSHA256
 
 	res = artifactsFetchResult{

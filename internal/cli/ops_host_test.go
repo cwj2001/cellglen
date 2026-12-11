@@ -207,6 +207,29 @@ func TestArtifactsFetchHappyPathIdempotentSkipAndMismatch(t *testing.T) {
 		}
 	}
 
+	// 3b. Non-executable firecracker (0644) matching SHA-256 is NOT skipped; re-installed as 0755!
+	if err := os.Chmod(filepath.Join(outDir, "firecracker"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	diag.Reset()
+	code = Run(context.Background(), []string{"-o", "json", "artifacts", "fetch", "--out", outDir, "--artifacts-file", manifestPath}, bytes.NewReader(nil), &out, &diag)
+	if code != 0 || hits.Load() != 3 {
+		t.Fatalf("non-exec firecracker should trigger reinstall: code=%d hits=%d out=%s", code, hits.Load(), out.String())
+	}
+	if st, err := os.Lstat(filepath.Join(outDir, "firecracker")); err != nil || st.Mode().Perm() != 0755 {
+		t.Fatalf("reinstalled firecracker not 0755: st=%v err=%v", st, err)
+	}
+
+	// 3c. downloadToTempWithSHA exceeding size limit removes its temp file (no named-return defer leak)!
+	tmpDir := t.TempDir()
+	if _, _, _, err := downloadToTempWithSHA(context.Background(), srv.Client(), srv.URL+"/vmlinux", tmpDir, ".tmp-*", 4); err == nil {
+		t.Fatal("expected size-limit error from downloadToTempWithSHA")
+	}
+	if leftovers, _ := os.ReadDir(tmpDir); len(leftovers) != 0 {
+		t.Fatalf("downloadToTempWithSHA leaked temp files on error: %v", leftovers)
+	}
+
 	// 4. SHA-256 mismatch refuses cleanly and leaves existing target bytes completely untouched!
 	for _, tc := range []struct {
 		name     string
@@ -545,6 +568,10 @@ func newFakeHostEnv(t *testing.T, initDir string, uid int) (hostEnv, *fakeHostFS
 		fs.metas[full] = fileMeta{Exists: true, IsReg: true, Mode: 0600, UID: uint32(os.Geteuid()), Size: int64(len(b))}
 	}
 	fs.files["/proc/sys/fs/protected_hardlinks"] = []byte("0\n")
+	for _, dir := range []string{"/", "/usr", "/usr/local", "/usr/local/bin"} {
+		fs.metas[dir] = fileMeta{Exists: true, IsDir: true, Mode: 0755, UID: 0}
+	}
+	fs.metas["/usr/local/bin/vmm-helper"] = fileMeta{Exists: true, IsReg: true, Mode: 0755, UID: 0}
 
 	env := hostEnv{
 		getuid:  func() int { return uid },
@@ -817,6 +844,37 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 	symFS.metas["/var/lib/cellglen-vmm"] = fileMeta{Exists: true, IsLink: true, Mode: 0777}
 	if _, gotCode, gotExit := executeHostSetup(context.Background(), hostSetupOptions{dir: initDir, sudoersFile: "/etc/sudoers.d/cellglen"}, symEnv); gotExit != 1 || gotCode != "state_dir_setup_failed" {
 		t.Fatalf("symlinked stateDir was not refused: exit=%d code=%s", gotExit, gotCode)
+	}
+
+	// 4h. Non-root-owned or group-writable vmm-helper binary is hard-refused before writing sudoers!
+	for _, tc := range []struct {
+		name  string
+		breakFn func(*fakeHostFS)
+	}{
+		{"non-root-helper", func(f *fakeHostFS) {
+			m := f.metas["/usr/local/bin/vmm-helper"]
+			m.UID = 1000
+			f.metas["/usr/local/bin/vmm-helper"] = m
+		}},
+		{"group-writable-helper", func(f *fakeHostFS) {
+			m := f.metas["/usr/local/bin/vmm-helper"]
+			m.Mode = 0775
+			f.metas["/usr/local/bin/vmm-helper"] = m
+		}},
+		{"world-writable-parent", func(f *fakeHostFS) {
+			m := f.metas["/usr/local/bin"]
+			m.Mode = 0777
+			f.metas["/usr/local/bin"] = m
+		}},
+	} {
+		badBinEnv, badBinFS := newFakeHostEnv(t, initDir, 0)
+		tc.breakFn(badBinFS)
+		if _, gotCode, gotExit := executeHostSetup(context.Background(), hostSetupOptions{dir: initDir, sudoersFile: "/etc/sudoers.d/cellglen"}, badBinEnv); gotExit != 2 || gotCode != "unsafe_helper_binary" {
+			t.Fatalf("%s: expected unsafe_helper_binary exit 2, got exit=%d code=%s", tc.name, gotExit, gotCode)
+		}
+		if _, written := badBinFS.files["/etc/sudoers.d/cellglen"]; written {
+			t.Fatalf("%s: sudoers file was written despite untrusted helper binary", tc.name)
+		}
 	}
 
 	// 5. visudo -cf rejection deletes temp file and NEVER writes target sudoers!

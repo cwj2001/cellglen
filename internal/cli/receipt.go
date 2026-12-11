@@ -68,25 +68,34 @@ func statePath(kind, name string) (string, error) {
 	}
 	return filepath.Join(dir, name), nil
 }
-func newPrivate(path string) (*os.File, error) {
+func validatePrivateNewPath(path string) error {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
-		return nil, errInput
+		return errInput
 	}
 	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
 		st, e := os.Lstat(dir)
 		if e != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
-			return nil, errInput
+			return errInput
 		}
 		s, ok := st.Sys().(*syscall.Stat_t)
 		if !ok || (s.Uid != 0 && s.Uid != uint32(os.Geteuid())) || (st.Mode().Perm()&0022 != 0 && st.Mode()&os.ModeSticky == 0) {
-			return nil, errInput
+			return errInput
 		}
 		if dir == filepath.Dir(path) && (s.Uid != uint32(os.Geteuid()) || st.Mode().Perm() != 0700) {
-			return nil, errInput
+			return errInput
 		}
 		if dir == "/" {
 			break
 		}
+	}
+	if _, e := os.Lstat(path); !os.IsNotExist(e) {
+		return errInput
+	}
+	return nil
+}
+func newPrivate(path string) (*os.File, error) {
+	if e := validatePrivateNewPath(path); e != nil {
+		return nil, e
 	}
 	fd, e := syscall.Open(path, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW, 0600)
 	if e != nil {

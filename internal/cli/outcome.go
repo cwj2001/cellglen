@@ -9,6 +9,11 @@ func expectedSuccess(r lifecycleRequest, status int, data any) bool {
 	}
 	expected := 200
 	switch command {
+	case "sandbox connect":
+		if status != 200 && status != 201 {
+			return false
+		}
+		expected = status
 	case "sandbox create", "snapshot create", "snapshot restore":
 		expected = 201
 	case "sandbox timeout", "sandbox delete", "snapshot delete":

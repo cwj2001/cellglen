@@ -1036,7 +1036,7 @@ func executeClusterRenewCerts(opts clusterRenewCertsOptions) (clusterRenewCertsR
 	if _, err := server.Load(cfgPath); err != nil {
 		return res, "invalid_deployment_dir", fmt.Sprintf("unable to load %s", cfgPath), 2
 	}
-	caCert, caKey, _, err := loadCA(caCertPath, caKeyPath)
+	caCert, caKey, caCertPEM, err := loadCA(caCertPath, caKeyPath)
 	if err != nil {
 		return res, "ca_private_key_not_present", "CA private key not present in this directory; for replica controllers, worker nodes, or gateways, regenerate a bundle on the primary controller and apply with 'cellglen cluster join --update'", 2
 	}
@@ -1062,11 +1062,17 @@ func executeClusterRenewCerts(opts clusterRenewCertsOptions) (clusterRenewCertsR
 	opKeyPath := filepath.Join(opts.dir, "client", "operator.key")
 	renewOp := false
 	opCN := oldLeaf.Subject.CommonName
-	if oldOp, err := readSingleLeafCert(opCertPath); err == nil {
+	if _, statErr := os.Lstat(opCertPath); statErr == nil {
+		oldOp, err := readSingleLeafCert(opCertPath)
+		if err != nil {
+			return res, "invalid_operator_cert", fmt.Sprintf("unable to parse existing operator certificate %s", opCertPath), 2
+		}
 		renewOp = true
 		if oldOp.Subject.CommonName != "" {
 			opCN = oldOp.Subject.CommonName
 		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return res, "invalid_operator_cert", fmt.Sprintf("unable to stat operator certificate %s", opCertPath), 2
 	}
 
 	renewedFiles := []string{leafCertPath, leafKeyPath}
@@ -1075,6 +1081,10 @@ func executeClusterRenewCerts(opts clusterRenewCertsOptions) (clusterRenewCertsR
 	}
 	effectiveDays := opts.certDays
 	newNotAfter := now.Add(time.Duration(effectiveDays) * 24 * time.Hour)
+	if newNotAfter.After(caCert.NotAfter) {
+		remDays := int(caCert.NotAfter.Sub(now) / (24 * time.Hour))
+		return res, "cert_days_exceeds_ca_lifetime", fmt.Sprintf("--cert-days %d would exceed CA expiry %s (remaining CA lifetime: %d day(s))", effectiveDays, caCert.NotAfter.UTC().Format(time.RFC3339), max(0, remDays)), 2
+	}
 	res = clusterRenewCertsResult{
 		Dir:           opts.dir,
 		Mode:          mode,
@@ -1102,6 +1112,12 @@ func executeClusterRenewCerts(opts clusterRenewCertsOptions) (clusterRenewCertsR
 	if err != nil {
 		return res, "tls_generation_failed", "failed to issue renewed server leaf certificate", 1
 	}
+	if err := verifyLeafCertAgainstCA(leafCertPEM, leafKeyPEM, caCertPEM, oldLeaf.Subject.CommonName, x509.ExtKeyUsageServerAuth); err != nil {
+		return res, "tls_generation_failed", "renewed server leaf failed CA chain verification", 1
+	}
+	if err := verifyLeafCertAgainstCA(leafCertPEM, leafKeyPEM, caCertPEM, oldLeaf.Subject.CommonName, x509.ExtKeyUsageClientAuth); err != nil {
+		return res, "tls_generation_failed", "renewed client leaf failed CA chain verification", 1
+	}
 	var opCertPEM, opKeyPEM []byte
 	if renewOp {
 		opCertPEM, opKeyPEM, err = issueCert(
@@ -1113,29 +1129,82 @@ func executeClusterRenewCerts(opts clusterRenewCertsOptions) (clusterRenewCertsR
 		if err != nil {
 			return res, "tls_generation_failed", "failed to issue renewed operator client certificate", 1
 		}
+		if err := verifyLeafCertAgainstCA(opCertPEM, opKeyPEM, caCertPEM, opCN, x509.ExtKeyUsageClientAuth); err != nil {
+			return res, "tls_generation_failed", "renewed operator certificate failed CA chain verification", 1
+		}
 	}
 
-	if err := writeAtomicFile(leafCertPath, leafCertPEM, 0644); err != nil {
-		return res, "write_failed", "failed writing " + leafCertPath, 1
+	type fileBackup struct {
+		path string
+		mode os.FileMode
+		data []byte
+		had  bool
 	}
-	if err := writeAtomicFile(leafKeyPath, leafKeyPEM, 0600); err != nil {
-		return res, "write_failed", "failed writing " + leafKeyPath, 1
+	targets := []struct {
+		path string
+		mode os.FileMode
+		data []byte
+	}{
+		{leafCertPath, 0644, leafCertPEM},
+		{leafKeyPath, 0600, leafKeyPEM},
 	}
 	if renewOp {
-		if err := writeAtomicFile(opCertPath, opCertPEM, 0600); err != nil {
-			return res, "write_failed", "failed writing " + opCertPath, 1
+		targets = append(targets,
+			struct {
+				path string
+				mode os.FileMode
+				data []byte
+			}{opCertPath, 0600, opCertPEM},
+			struct {
+				path string
+				mode os.FileMode
+				data []byte
+			}{opKeyPath, 0600, opKeyPEM},
+		)
+	}
+	backups := make([]fileBackup, 0, len(targets))
+	for _, t := range targets {
+		b, readErr := os.ReadFile(t.path)
+		if readErr == nil {
+			backups = append(backups, fileBackup{path: t.path, mode: t.mode, data: b, had: true})
+		} else if errors.Is(readErr, os.ErrNotExist) {
+			backups = append(backups, fileBackup{path: t.path, mode: t.mode, had: false})
+		} else {
+			return res, "read_failed", "failed reading existing " + t.path, 1
 		}
-		if err := writeAtomicFile(opKeyPath, opKeyPEM, 0600); err != nil {
-			return res, "write_failed", "failed writing " + opKeyPath, 1
+	}
+	rollback := func() {
+		for _, bk := range backups {
+			if bk.had {
+				_ = writeAtomicFile(bk.path, bk.data, bk.mode)
+			} else {
+				_ = os.Remove(bk.path)
+			}
+		}
+	}
+
+	for _, t := range targets {
+		if err := writeAtomicFile(t.path, t.data, t.mode); err != nil {
+			rollback()
+			return res, "write_failed", "failed writing " + t.path, 1
 		}
 	}
 
 	files := nodeagent.TLSFiles{CertFile: leafCertPath, KeyFile: leafKeyPath, CAFile: caCertPath}
 	if _, err := nodeagent.ServerTLS(files); err != nil {
+		rollback()
 		return res, "self_check_failed", "renewed server TLS validation failed", 1
 	}
 	if _, err := nodeagent.ClientTLS(files, oldLeaf.Subject.CommonName); err != nil {
+		rollback()
 		return res, "self_check_failed", "renewed client TLS validation failed", 1
+	}
+	if renewOp {
+		opFiles := nodeagent.TLSFiles{CertFile: opCertPath, KeyFile: opKeyPath, CAFile: caCertPath}
+		if _, err := nodeagent.ClientTLS(opFiles, opCN); err != nil {
+			rollback()
+			return res, "self_check_failed", "renewed operator TLS validation failed", 1
+		}
 	}
 	return res, "", "", 0
 }
@@ -1266,6 +1335,7 @@ func executeClusterRotateAPIKey(opts clusterRotateAPIKeyOptions) (clusterRotateA
 	}
 
 	rawSecret := make([]byte, 32)
+	defer clear(rawSecret)
 	if _, err := rand.Read(rawSecret); err != nil {
 		return res, "secret_generation_failed", "failed to generate random API key", 1
 	}
@@ -1304,6 +1374,10 @@ func executeClusterRotateAPIKey(opts clusterRotateAPIKeyOptions) (clusterRotateA
 		return res, "", "", 0
 	}
 
+	oldCfgBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return res, "read_failed", "failed reading existing " + cfgPath, 1
+	}
 	raw, err := json.MarshalIndent(updated, "", "  ")
 	if err != nil {
 		return res, "encode_failed", "failed to encode config", 1
@@ -1311,14 +1385,16 @@ func executeClusterRotateAPIKey(opts clusterRotateAPIKeyOptions) (clusterRotateA
 	if err := os.MkdirAll(filepath.Dir(apiKeyFile), 0700); err != nil {
 		return res, "write_failed", "failed creating client directory", 1
 	}
-	if err := writeAtomicFile(apiKeyFile, []byte(newKey+"\n"), 0600); err != nil {
-		return res, "write_failed", "failed writing " + apiKeyFile, 1
-	}
 	if err := writeAtomicFile(cfgPath, append(raw, '\n'), 0600); err != nil {
 		return res, "write_failed", "failed writing " + cfgPath, 1
 	}
 	if _, err := server.Load(cfgPath); err != nil {
+		_ = writeAtomicFile(cfgPath, oldCfgBytes, 0600)
 		return res, "self_check_failed", "reloading updated config failed", 1
+	}
+	if err := writeAtomicFile(apiKeyFile, []byte(newKey+"\n"), 0600); err != nil {
+		_ = writeAtomicFile(cfgPath, oldCfgBytes, 0600)
+		return res, "write_failed", "failed writing " + apiKeyFile, 1
 	}
 	return res, "", "", 0
 }

@@ -351,9 +351,9 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 		r.method = "POST"
 		r.path = "/v2/sandboxes/" + id + "/connect"
 		r.descriptor = true
+		r.effect = true
 		body = map[string]int{}
 		if *seconds > 0 {
-			r.effect = true
 			body = map[string]int{"timeout": *seconds}
 		}
 		if verb == "timeout" {
@@ -853,12 +853,13 @@ func runLifecycle(ctx context.Context, a []string, p profile, diag io.Writer) (e
 		env, exit := failed(r.command, "invalid_response", 8)
 		return env, "", exit
 	}
+	redacted := redact(data)
 	if receipt != nil {
-		if e = record(receipt, map[string]any{"state": "observed", "httpStatus": resp.StatusCode, "result": data}); e != nil {
+		if e = record(receipt, map[string]any{"state": "observed", "httpStatus": resp.StatusCode, "result": redacted}); e != nil {
 			result.Error = &safeError{"local_evidence_failed"}
 		}
 	}
-	result.Data = redact(data)
+	result.Data = redacted
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 && !expectedSuccess(r, resp.StatusCode, data) {
 		if r.effect {
 			return unknown("invalid_protocol_response")

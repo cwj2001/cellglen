@@ -563,7 +563,7 @@ func checkTargetDirDryRun(dir string) error {
 	return err
 }
 
-func verifyExistingJoinDir(dir string, incoming bundleManifest, fileNames []string) (string, int) {
+func verifyExistingJoinDir(dir string, incoming bundleManifest, incomingNodeCfg *nodeagent.Config, fileNames []string) (string, int) {
 	parent := filepath.Dir(dir)
 	for cur := parent; ; cur = filepath.Dir(cur) {
 		st, err := os.Lstat(cur)
@@ -609,6 +609,19 @@ func verifyExistingJoinDir(dir string, incoming bundleManifest, fileNames []stri
 		(incoming.Role == "controller" && existing.ControllerIdentity != incoming.ControllerIdentity) ||
 		(incoming.Role == "data-gateway" && existing.GatewayIdentity != incoming.GatewayIdentity) {
 		return "bundle_identity_mismatch", 2
+	}
+	if incoming.Role == "node-agent" && incomingNodeCfg != nil {
+		existingNodeCfgPath := filepath.Join(dir, "config", "node-agent.json")
+		if existingNodeCfg, err := nodeagent.Load(existingNodeCfgPath); err == nil {
+			if existingNodeCfg.ID != incomingNodeCfg.ID ||
+				existingNodeCfg.ClusterID != incomingNodeCfg.ClusterID ||
+				existingNodeCfg.StateDir != incomingNodeCfg.StateDir ||
+				existingNodeCfg.Worker.Home != incomingNodeCfg.Worker.Home ||
+				existingNodeCfg.PortMin != incomingNodeCfg.PortMin ||
+				existingNodeCfg.PortMax != incomingNodeCfg.PortMax {
+				return "bundle_custody_mismatch", 2
+			}
+		}
 	}
 	for _, sub := range []string{"config", "tls"} {
 		subPath := filepath.Join(dir, sub)
@@ -2526,6 +2539,12 @@ func readAndValidateBundle(bundlePath string) (bundleManifest, map[string][]byte
 	if err != nil || !st.Mode().IsRegular() || st.Size() <= 0 || st.Size() > maxBundleUncompressedBytes {
 		return manifest, nil, nil, "invalid_bundle", 2
 	}
+	if st.Mode().Perm()&0077 != 0 {
+		return manifest, nil, nil, "unsafe_bundle_permissions", 2
+	}
+	if raw, ok := st.Sys().(*syscall.Stat_t); ok && raw.Nlink != 1 {
+		return manifest, nil, nil, "unsafe_bundle_permissions", 2
+	}
 
 	gz, err := gzip.NewReader(io.LimitReader(f, maxBundleUncompressedBytes))
 	if err != nil {
@@ -3082,8 +3101,13 @@ func executeClusterJoin(opts clusterJoinOptions) (clusterJoinResult, string, int
 		NextSteps:           nextSteps,
 	}
 
+	var updateRollback func()
 	if opts.update {
-		if code, exit := verifyExistingJoinDir(opts.dir, manifest, fileNames); code != "" {
+		var incomingNodePtr *nodeagent.Config
+		if manifest.Role == "node-agent" {
+			incomingNodePtr = &nodeCfg
+		}
+		if code, exit := verifyExistingJoinDir(opts.dir, manifest, incomingNodePtr, fileNames); code != "" {
 			return res, code, exit
 		}
 		if opts.dryRun {
@@ -3097,9 +3121,36 @@ func executeClusterJoin(opts clusterJoinOptions) (clusterJoinResult, string, int
 				}
 			}
 		}
+		type joinBackup struct {
+			dest string
+			mode os.FileMode
+			data []byte
+			had  bool
+		}
+		backups := make([]joinBackup, 0, len(fileNames))
+		for _, name := range fileNames {
+			dest := filepath.Join(opts.dir, filepath.FromSlash(name))
+			if prev, err := os.ReadFile(dest); err == nil {
+				backups = append(backups, joinBackup{dest: dest, mode: modes[name], data: prev, had: true})
+			} else if errors.Is(err, os.ErrNotExist) {
+				backups = append(backups, joinBackup{dest: dest, mode: modes[name], had: false})
+			} else {
+				return res, "read_failed", 1
+			}
+		}
+		updateRollback = func() {
+			for _, bk := range backups {
+				if bk.had {
+					_ = writeAtomicFile(bk.dest, bk.data, bk.mode)
+				} else {
+					_ = os.Remove(bk.dest)
+				}
+			}
+		}
 		for _, name := range fileNames {
 			dest := filepath.Join(opts.dir, filepath.FromSlash(name))
 			if err := writeAtomicFile(dest, files[name], modes[name]); err != nil {
+				updateRollback()
 				return res, "write_failed", 1
 			}
 		}
@@ -3175,54 +3226,60 @@ func executeClusterJoin(opts clusterJoinOptions) (clusterJoinResult, string, int
 	}
 
 	// Post-extraction self-verification using the real daemon loaders and TLS constructors.
+	failSelfCheck := func() (clusterJoinResult, string, int) {
+		if updateRollback != nil {
+			updateRollback()
+		}
+		return res, "self_check_failed", 1
+	}
 	switch manifest.Role {
 	case "node-agent":
 		loaded, err := nodeagent.Load(cfgFile)
 		if err != nil {
-			return res, "self_check_failed", 1
+			return failSelfCheck()
 		}
 		if _, err := nodeagent.NormalizeConfigFields(loaded, false); err != nil {
-			return res, "self_check_failed", 1
+			return failSelfCheck()
 		}
 		if _, err := nodeagent.ServerTLS(loaded.TLS); err != nil {
-			return res, "self_check_failed", 1
+			return failSelfCheck()
 		}
 		if _, err := nodeagent.ClientTLS(loaded.TLS, loaded.ID); err != nil {
-			return res, "self_check_failed", 1
+			return failSelfCheck()
 		}
 		rawHelper, err := os.ReadFile(filepath.Join(opts.dir, "config", "vmm-helper.json"))
 		if err != nil {
-			return res, "self_check_failed", 1
+			return failSelfCheck()
 		}
 		if _, err := firecracker.DecodeJailConfig(rawHelper); err != nil {
-			return res, "self_check_failed", 1
+			return failSelfCheck()
 		}
 	case "data-gateway":
 		loaded, err := datagateway.Load(cfgFile)
 		if err != nil {
-			return res, "self_check_failed", 1
+			return failSelfCheck()
 		}
 		gw, err := datagateway.New(loaded)
 		if err != nil {
-			return res, "self_check_failed", 1
+			return failSelfCheck()
 		}
 		_ = gw.Close()
 	case "controller":
 		loaded, err := server.Load(cfgFile)
 		if err != nil {
-			return res, "self_check_failed", 1
+			return failSelfCheck()
 		}
 		if _, err := server.NormalizeConfigFields(loaded); err != nil {
-			return res, "self_check_failed", 1
+			return failSelfCheck()
 		}
 		if loaded.TLS == nil {
-			return res, "self_check_failed", 1
+			return failSelfCheck()
 		}
 		if _, err := nodeagent.ServerTLS(*loaded.TLS); err != nil {
-			return res, "self_check_failed", 1
+			return failSelfCheck()
 		}
 		if _, err := nodeagent.ClientTLS(*loaded.TLS, loaded.ControllerIdentity); err != nil {
-			return res, "self_check_failed", 1
+			return failSelfCheck()
 		}
 	}
 

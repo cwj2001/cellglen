@@ -244,6 +244,9 @@ func runData(ctx context.Context, a []string, p profile, mode string, out, diag 
 	}
 	finishHint := func(r envelope, hint string, exit int) int {
 		if mode == "raw" {
+			if hint != "" && r.Data == nil {
+				r.Data = map[string]any{"hint": hint}
+			}
 			return renderEnvelope(diag, diag, "json", r, exit)
 		}
 		return renderEnvelopeHint(out, diag, mode, r, hint, exit)
@@ -336,15 +339,11 @@ func runData(ctx context.Context, a []string, p profile, mode string, out, diag 
 		}
 		return finish(result, 0)
 	}
-	var output *os.File
 	if d.command == "file get" {
-		output, e = newPrivate(d.out)
-		if e != nil {
+		if e = validatePrivateNewPath(d.out); e != nil {
 			r, exit := failed(d.command, "invalid_or_existing_output", 2)
 			return finish(r, exit)
 		}
-		result.Data = map[string]any{"partialOutput": d.out}
-		defer output.Close()
 	}
 	resp, e := dataRequest(ctx, client, p, h, d)
 	if e != nil {
@@ -375,7 +374,13 @@ func runData(ctx context.Context, a []string, p profile, mode string, out, diag 
 		}
 		return processStream(ctx, client, p, h, d, resp.Body, receipt, result, mode, out, diag)
 	}
-	if output != nil {
+	if d.command == "file get" {
+		output, e := newPrivate(d.out)
+		if e != nil {
+			r, exit := failed(d.command, "invalid_or_existing_output", 2)
+			return finish(r, exit)
+		}
+		defer output.Close()
 		sum := sha256.New()
 		n, e := io.Copy(io.MultiWriter(output, sum), io.LimitReader(resp.Body, 64<<20+1))
 		if e != nil || n > 64<<20 {
@@ -385,7 +390,9 @@ func runData(ctx context.Context, a []string, p profile, mode string, out, diag 
 			return finish(result, 8)
 		}
 		if output.Sync() != nil {
+			result.Status = "failed"
 			result.Error = &safeError{"local_output_failed"}
+			result.Data = map[string]any{"partialOutput": d.out}
 			return finish(result, 1)
 		}
 		result.Data = map[string]any{"output": d.out, "bytes": n, "sha256": hex.EncodeToString(sum.Sum(nil))}
@@ -567,6 +574,22 @@ func processStream(ctx context.Context, c *http.Client, p profile, h handle, d d
 		}
 		return exit
 	}
+	finishDefinite := func(code string, exit int) int {
+		result.Status = "failed"
+		result.Error = &safeError{code}
+		result.Data = map[string]any{"sandboxID": d.sid, "pid": d.pid}
+		if receipt != nil && record(receipt, result) != nil {
+			result.Error = &safeError{"local_evidence_failed"}
+			exit = 1
+		}
+		if mode == "raw" {
+			return renderEnvelope(diag, diag, "json", result, exit)
+		}
+		if e := json.NewEncoder(out).Encode(map[string]any{"type": "final", "result": result}); e != nil {
+			return 1
+		}
+		return exit
+	}
 	for {
 		var header [5]byte
 		if _, e := io.ReadFull(body, header[:]); e != nil {
@@ -582,9 +605,24 @@ func processStream(ctx context.Context, c *http.Client, p profile, h handle, d d
 		}
 		if header[0] == 2 {
 			var trailer struct {
-				Error any `json:"error"`
+				Error *struct {
+					Code string `json:"code"`
+				} `json:"error"`
 			}
-			if json.Unmarshal(b, &trailer) != nil || trailer.Error != nil {
+			if json.Unmarshal(b, &trailer) != nil {
+				return finish("process_stream_error", 6)
+			}
+			if trailer.Error != nil {
+				if !started && d.pid == 0 {
+					switch trailer.Error.Code {
+					case "not_found":
+						return finishDefinite("process_not_found", 4)
+					case "invalid_argument", "failed_precondition":
+						return finishDefinite("process_refused", 5)
+					case "permission_denied", "unauthenticated":
+						return finishDefinite("authorization_denied", 3)
+					}
+				}
 				return finish("process_stream_error", 6)
 			}
 			if inputDone != nil {
