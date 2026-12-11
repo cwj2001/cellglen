@@ -18,7 +18,10 @@ func egressAuditPath(args []string) (string, error) {
 	if err := f.Parse(args[1:]); err != nil {
 		return "", flagParseHint(err)
 	}
-	if f.NArg() != 0 || *limit < 1 || *limit > 100 || len(*cursor) > 2048 {
+	if f.NArg() != 0 {
+		return "", hintErr("usage: cellglen egress audit SID [--limit N] [--cursor C]")
+	}
+	if *limit < 1 || *limit > 100 || len(*cursor) > 2048 {
 		return "", hintErr("--limit must be 1..100 and --cursor at most 2048 bytes")
 	}
 	q := url.Values{"limit": {strconv.Itoa(*limit)}}

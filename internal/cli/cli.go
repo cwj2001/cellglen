@@ -54,7 +54,7 @@ func flags(name string) *flag.FlagSet {
 	return f
 }
 func identifier(s string) bool {
-	if len(s) == 0 || len(s) > 128 {
+	if len(s) == 0 || len(s) > 128 || s[0] == '-' {
 		return false
 	}
 	for _, r := range s {
