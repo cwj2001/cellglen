@@ -437,3 +437,61 @@ func TestReserveNetworkDuringAtomicRewrite(t *testing.T) {
 		}
 	}
 }
+
+type fcSlotTrackingDriver struct {
+	fcAbsentDriver
+	killSlotCalls int
+	lastSlot      int
+}
+
+func (d *fcSlotTrackingDriver) KillSlot(_ context.Context, _ string, slot int) error {
+	d.killSlotCalls++
+	d.lastSlot = slot
+	return nil
+}
+
+func TestReserveNetworkCachesAndReleasesSlotsAndRemovePassesSlot(t *testing.T) {
+	home := t.TempDir()
+	netDir := filepath.Join(home, "networks")
+	if err := os.MkdirAll(netDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(netDir, "preexisting.json"), []byte(`{"index":1}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	nRes := openNumeric(t, filepath.Join(t.TempDir(), "resources"), Guaranteed, 8<<30, numericReader())
+	driver := &fcSlotTrackingDriver{}
+	// Fake helper returns absent slot custody so downNetwork succeeds cleanly.
+	binDir := t.TempDir()
+	for name, script := range map[string]string{
+		"sudo":   "#!/bin/sh\n[ \"$1\" = -n ] || exit 1\nshift\nexec \"$@\"\n",
+		"helper": "#!/bin/sh\nprintf '{\"run\":{},\"alive\":false,\"slot\":0}'\n",
+	} {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	f := &Firecracker{driver: driver, w: &Worker{resources: nRes, config: Config{Home: home, Helper: filepath.Join(binDir, "helper")}}}
+
+	n2, err := f.reserveNetwork("sb-two")
+	if err != nil || n2.Index != 2 {
+		t.Fatalf("reserve sb-two: %+v %v", n2, err)
+	}
+	n3, err := f.reserveNetwork("sb-three")
+	if err != nil || n3.Index != 3 {
+		t.Fatalf("reserve sb-three: %+v %v", n3, err)
+	}
+	// Remove sb-two: must call KillSlot with slot 2 and release slot 2 in cache.
+	if err := f.Remove(context.Background(), core.Instance{ID: "sb-two"}); err != nil {
+		t.Fatal(err)
+	}
+	if driver.killSlotCalls != 1 || driver.lastSlot != 2 || driver.kills != 0 {
+		t.Fatalf("Remove did not route through KillSlot(slot=2): slotCalls=%d lastSlot=%d fallbackKills=%d", driver.killSlotCalls, driver.lastSlot, driver.kills)
+	}
+	// Next reservation must immediately reuse released slot 2 without rescanning.
+	nReuse, err := f.reserveNetwork("sb-reuse")
+	if err != nil || nReuse.Index != 2 {
+		t.Fatalf("reserve after release: %+v %v (want index 2)", nReuse, err)
+	}
+}

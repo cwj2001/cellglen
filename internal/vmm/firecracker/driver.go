@@ -324,35 +324,57 @@ func ProcessIdentity(pid int) (RunIdentity, bool, error) {
 	return identity, !exited, err
 }
 func (d *Driver) status(ctx context.Context, id string) (Status, error) {
+	return d.statusSlot(ctx, id, 0)
+}
+func (d *Driver) statusSlot(ctx context.Context, id string, slot int) (Status, error) {
 	var s Status
 	if _, err := d.vm(id); err != nil {
 		return s, err
 	}
-	out, err := d.helper(ctx, "status", "--id", id)
+	args := []string{"status", "--id", id}
+	if slot > 0 {
+		args = append(args, "--slot", strconv.Itoa(slot))
+	}
+	out, err := d.helper(ctx, args...)
 	if err != nil {
 		return s, err
 	}
-	err = json.Unmarshal(out, &s)
-	return s, err
+	if err = json.Unmarshal(out, &s); err != nil {
+		return s, err
+	}
+	if slot > 0 && s.Slot != 0 && s.Slot != slot {
+		return s, errors.New("invalid helper slot status")
+	}
+	return s, nil
 }
 func (d *Driver) Alive(id string) (RunIdentity, bool, error) {
 	s, err := d.status(context.Background(), id)
 	return s.Run, s.Alive, err
 }
 func (d *Driver) Kill(ctx context.Context, id string) error {
+	return d.killWithSlot(ctx, id, 0)
+}
+func (d *Driver) KillSlot(ctx context.Context, id string, slot int) error {
+	if slot < 1 || slot > 32767 {
+		return d.killWithSlot(ctx, id, 0)
+	}
+	return d.killWithSlot(ctx, id, slot)
+}
+func (d *Driver) killWithSlot(ctx context.Context, id string, slot int) error {
 	v, err := d.vm(id)
 	if err != nil {
 		return err
 	}
-	s, err := d.status(ctx, id)
+	s, err := d.statusSlot(ctx, id, slot)
 	if err != nil {
 		return err
 	}
 	if s.Slot != 0 {
-		if _, err = d.helper(ctx, "kill", "--id", id); err != nil {
+		slotArg := strconv.Itoa(s.Slot)
+		if _, err = d.helper(ctx, "kill", "--id", id, "--slot", slotArg); err != nil {
 			return err
 		}
-		if _, err = d.helper(ctx, "clean", "--id", id); err != nil {
+		if _, err = d.helper(ctx, "clean", "--id", id, "--slot", slotArg); err != nil {
 			return err
 		}
 	}

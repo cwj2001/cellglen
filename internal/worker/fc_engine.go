@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -52,6 +53,10 @@ type fcDriver interface {
 	List() ([]string, error)
 }
 
+type fcSlotKiller interface {
+	KillSlot(context.Context, string, int) error
+}
+
 // Firecracker shares only the envd protocol helpers with the native backend.
 // No operation on this backend invokes the msb executable.
 type Firecracker struct {
@@ -65,6 +70,12 @@ type Firecracker struct {
 	validatedIdentity string                         // canonical manifest SHA-256 (single-template mode)
 	templates         map[string]fcValidatedTemplate // validated templates keyed by logical ID (multi-template mode)
 	templateOrder     []string                       // sorted logical template IDs (multi-template mode)
+
+	netMu     sync.Mutex
+	netLoaded bool
+	netDir    string
+	netUsed   map[int]string
+	netByID   map[string]int
 }
 
 var _ Engine = (*Firecracker)(nil)
@@ -460,6 +471,58 @@ func (f *Firecracker) writeNetwork(id string, n fcNetwork) error {
 	return os.Rename(file.Name(), f.netPath(id))
 }
 
+func (f *Firecracker) scanNetworksLocked(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	used := make(map[int]string, len(entries))
+	byID := make(map[string]int, len(entries))
+	for _, e := range entries {
+		id, ok := strings.CutSuffix(e.Name(), ".json")
+		if !ok {
+			continue
+		}
+		b, readErr := os.ReadFile(filepath.Join(dir, e.Name()))
+		if errors.Is(readErr, os.ErrNotExist) {
+			// Remove deletes a record after net-down without this lock; a
+			// record gone mid-scan has released its index, not corrupted it.
+			continue
+		}
+		if readErr != nil {
+			return readErr
+		}
+		var existing fcNetwork
+		if json.Unmarshal(b, &existing) != nil {
+			return errors.New("invalid network ownership record")
+		}
+		used[existing.Index] = id
+		byID[id] = existing.Index
+	}
+	f.netUsed = used
+	f.netByID = byID
+	f.netDir = dir
+	f.netLoaded = true
+	return nil
+}
+
+func (f *Firecracker) releaseNetworkIndex(id string, index int) {
+	f.netMu.Lock()
+	defer f.netMu.Unlock()
+	if !f.netLoaded {
+		return
+	}
+	if index >= 1 && f.netUsed[index] == id {
+		delete(f.netUsed, index)
+	}
+	if cur, ok := f.netByID[id]; ok && (index == 0 || cur == index) {
+		delete(f.netByID, id)
+		if f.netUsed[cur] == id {
+			delete(f.netUsed, cur)
+		}
+	}
+}
+
 // reserveNetwork persists one unused index under the node-wide lock. An
 // uncertain helper result after this point still requires net-down cleanup.
 func (f *Firecracker) reserveNetwork(id string) (fcNetwork, error) {
@@ -474,31 +537,28 @@ func (f *Firecracker) reserveNetwork(id string) (fcNetwork, error) {
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
 	dir := filepath.Dir(f.netPath(id))
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return n, err
+	f.netMu.Lock()
+	defer f.netMu.Unlock()
+	if !f.netLoaded || f.netDir != dir {
+		if err = f.scanNetworksLocked(dir); err != nil {
+			return n, err
+		}
 	}
-	used := map[int]bool{}
-	for _, e := range entries {
-		if !strings.HasSuffix(e.Name(), ".json") {
-			continue
+	findFree := func() int {
+		for idx := 1; idx < 32768; idx++ {
+			if _, taken := f.netUsed[idx]; !taken {
+				return idx
+			}
 		}
-		b, e := os.ReadFile(filepath.Join(dir, e.Name()))
-		if errors.Is(e, os.ErrNotExist) {
-			// Remove deletes a record after net-down without this lock; a
-			// record gone mid-scan has released its index, not corrupted it.
-			continue
-		}
-		if e != nil {
-			return n, e
-		}
-		var existing fcNetwork
-		if json.Unmarshal(b, &existing) != nil {
-			return n, errors.New("invalid network ownership record")
-		}
-		used[existing.Index] = true
+		return 32768
 	}
-	for n.Index = 1; n.Index < 32768 && used[n.Index]; n.Index++ {
+	n.Index = findFree()
+	if n.Index == 32768 {
+		// Reconcile against disk once in case records were deleted outside Remove.
+		if err = f.scanNetworksLocked(dir); err != nil {
+			return n, err
+		}
+		n.Index = findFree()
 	}
 	if n.Index == 32768 {
 		return n, errors.New("Firecracker network indices exhausted")
@@ -506,7 +566,12 @@ func (f *Firecracker) reserveNetwork(id string) (fcNetwork, error) {
 	if _, err = os.Stat(f.netPath(id)); !os.IsNotExist(err) {
 		return n, errors.New("Firecracker network already owned")
 	}
-	return n, f.writeNetwork(id, n)
+	if err = f.writeNetwork(id, n); err != nil {
+		return n, err
+	}
+	f.netUsed[n.Index] = id
+	f.netByID[id] = n.Index
+	return n, nil
 }
 func reflink(ctx context.Context, src, dst string) error {
 	if err := exec.CommandContext(ctx, "cp", "--reflink=auto", "--sparse=always", "--", src, dst).Run(); err != nil {
@@ -901,8 +966,18 @@ func (f *Firecracker) Remove(ctx context.Context, i core.Instance) error {
 		// Root kill can terminate the reader before net-down runs.
 		f.auditDetach(n.Index, n.Receipt.Birth)
 	}
-	if err := f.driver.Kill(ctx, i.ID); err != nil {
-		return err
+	var killErr error
+	if validNetwork {
+		if sk, ok := f.driver.(fcSlotKiller); ok {
+			killErr = sk.KillSlot(ctx, i.ID, n.Index)
+		} else {
+			killErr = f.driver.Kill(ctx, i.ID)
+		}
+	} else {
+		killErr = f.driver.Kill(ctx, i.ID)
+	}
+	if killErr != nil {
+		return killErr
 	}
 	if e == nil {
 		if !validNetwork {
@@ -914,6 +989,7 @@ func (f *Firecracker) Remove(ctx context.Context, i core.Instance) error {
 		if e = os.Remove(f.netPath(i.ID)); e != nil {
 			return e
 		}
+		f.releaseNetworkIndex(i.ID, n.Index)
 	} else if !os.IsNotExist(e) {
 		return e
 	}

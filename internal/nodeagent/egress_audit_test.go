@@ -93,3 +93,31 @@ func TestAuditDiagnosticsRetainPersistenceFailureAcrossRecovery(t *testing.T) {
 		}
 	}
 }
+
+func TestEgressAuditPersistenceProbeToleratesBriefWriteContention(t *testing.T) {
+	if egressAuditPersistenceProbeTimeout < time.Second {
+		t.Fatalf("probe timeout %v too short under high-concurrency SQLite WAL contention", egressAuditPersistenceProbeTimeout)
+	}
+	h := recoveryHarness(t)
+	ctx := context.Background()
+	// Hold a brief SQLite IMMEDIATE transaction (>100ms old timeout, <1s new timeout)
+	// to prove concurrent audit writes do not falsely trip egress_audit_unavailable.
+	contender, err := sql.Open("sqlite3", filepath.Join(h.cfg.StateDir, "egress-audit.sqlite")+"?_busy_timeout=5000")
+	mustOK(t, err)
+	defer contender.Close()
+	tx, err := contender.Begin()
+	mustOK(t, err)
+	_, err = tx.Exec("UPDATE metadata SET body=body WHERE id=-1")
+	mustOK(t, err)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		time.Sleep(200 * time.Millisecond)
+		_ = tx.Rollback()
+	}()
+	err = h.agent.checkEgressAuditPersistence(ctx)
+	<-done
+	if err != nil {
+		t.Fatalf("persistence probe failed under 200ms write contention: %v", err)
+	}
+}

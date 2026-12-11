@@ -139,7 +139,7 @@ func Open(dir string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite3", path+"?_busy_timeout=100&_journal_mode=DELETE&_synchronous=NORMAL")
+	db, err := sql.Open("sqlite3", path+"?_busy_timeout=1000&_journal_mode=DELETE&_synchronous=NORMAL")
 	if err != nil {
 		return nil, err
 	}
@@ -169,7 +169,7 @@ func Open(dir string) (*Store, error) {
 		return nil, err
 	}
 	s.Loss("restart", 0, time.Now().UTC())
-	probe, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	probe, cancel := context.WithTimeout(context.Background(), time.Second)
 	_ = s.CheckPersistence(probe)
 	cancel()
 	return s, nil

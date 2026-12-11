@@ -171,11 +171,18 @@ func (a *Agent) startEgressAudit(ctx context.Context) error {
 	return nil
 }
 
+// egressAuditPersistenceProbeTimeout bounds the SQLite persistence health
+// probe during sandbox creation. 100ms proved too tight under 600+ active audit
+// streams contending on the single SQLite writer mutex; 1s (aligned with
+// egressaudit's _busy_timeout=1000) tolerates brief write contention while
+// still failing fast on wedged storage.
+const egressAuditPersistenceProbeTimeout = time.Second
+
 func (a *Agent) checkEgressAuditPersistence(ctx context.Context) error {
 	if a.egressAudit == nil {
 		return egressaudit.ErrPersistenceUnavailable
 	}
-	probe, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	probe, cancel := context.WithTimeout(ctx, egressAuditPersistenceProbeTimeout)
 	defer cancel()
 	return a.egressAudit.store.CheckPersistence(probe)
 }

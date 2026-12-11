@@ -23,6 +23,9 @@ func (d fcDriverAdapter) Alive(id string) (fcRun, bool, error) {
 	r, ok, e := d.Driver.Alive(id)
 	return fcRun{r.PID, r.StartTicks}, ok, e
 }
+func (d fcDriverAdapter) KillSlot(ctx context.Context, id string, slot int) error {
+	return d.Driver.KillSlot(ctx, id, slot)
+}
 
 // NewFirecracker opens one or more operator-built pristine templates. The drive
 // path in each snapshot is the constant jail path, so templates are independent

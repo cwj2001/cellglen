@@ -260,3 +260,77 @@ func TestResumeRequiresInstalledNetworkReceipt(t *testing.T) {
 		t.Fatalf("resume skipped enforcement proof: %v", err)
 	}
 }
+
+func TestKillAndKillSlotPassExactSlotToHelper(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "helper.log")
+	for name, script := range map[string]string{
+		"sudo": "#!/bin/sh\n[ \"$1\" = -n ] || exit 1\nshift\nexec \"$@\"\n",
+		"helper": fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+case $1 in
+status) printf '%%s' "$TEST_STATUS";;
+kill|clean) exit 0;;
+*) exit 1;;
+esac
+`, logPath),
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	d := Driver{Root: t.TempDir(), Helper: filepath.Join(dir, "helper")}
+
+	// Kill(id) must pass --slot discovered from status to both kill and clean.
+	t.Setenv("TEST_STATUS", `{"run":{"pid":10,"startTicks":20},"alive":true,"slot":7}`)
+	if err := d.Kill(context.Background(), "one"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantKill := "status --id one\nkill --id one --slot 7\nclean --id one --slot 7\n"
+	if string(got) != wantKill {
+		t.Fatalf("Kill helper args:\ngot:\n%s\nwant:\n%s", got, wantKill)
+	}
+
+	// KillSlot(id, slot) must pass --slot to status, kill, and clean (zero O(N) scans).
+	if err := os.WriteFile(logPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.KillSlot(context.Background(), "one", 7); err != nil {
+		t.Fatal(err)
+	}
+	got, err = os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantKillSlot := "status --id one --slot 7\nkill --id one --slot 7\nclean --id one --slot 7\n"
+	if string(got) != wantKillSlot {
+		t.Fatalf("KillSlot helper args:\ngot:\n%s\nwant:\n%s", got, wantKillSlot)
+	}
+
+	// KillSlot must fail closed if status reports a conflicting slot.
+	t.Setenv("TEST_STATUS", `{"run":{},"alive":false,"slot":9}`)
+	if err := d.KillSlot(context.Background(), "one", 7); err == nil || !strings.Contains(err.Error(), "invalid helper slot status") {
+		t.Fatalf("KillSlot accepted conflicting slot: %v", err)
+	}
+
+	// KillSlot must skip kill/clean cleanly when the slot has no root custody.
+	if err := os.WriteFile(logPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TEST_STATUS", `{"run":{},"alive":false,"slot":0}`)
+	if err := d.KillSlot(context.Background(), "one", 7); err != nil {
+		t.Fatal(err)
+	}
+	got, err = os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "status --id one --slot 7\n" {
+		t.Fatalf("KillSlot invoked kill/clean on absent slot:\n%s", got)
+	}
+}
