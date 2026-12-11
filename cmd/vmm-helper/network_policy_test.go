@@ -3,8 +3,9 @@ package main
 import (
 	"encoding/binary"
 	"encoding/json"
-	"golang.org/x/sys/unix"
+	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"os"
 	"slices"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"golang.org/x/sys/unix"
 )
 
 func networkConfig() firecracker.JailConfig {
@@ -429,5 +431,70 @@ func TestExistingSlotInspectionKeepsAcceptedCeilingWhileFreshPlansUseCurrentCeil
 		if _, err := recordedNetworkPlan(target, bad, inventory); err == nil {
 			t.Fatal("changed existing-slot receipt or accepted ceiling identity was trusted")
 		}
+	}
+}
+
+func TestHostAddressesMatchesNetInterfacesExactParity(t *testing.T) {
+	got, err := hostAddresses()
+	if err != nil {
+		t.Fatalf("hostAddresses failed: %v", err)
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatalf("net.Interfaces failed: %v", err)
+	}
+	protected := egress.ProtectedPrefixes()
+	var want []netip.Addr
+	for _, iface := range ifaces {
+		addrs, err := iface.Addrs()
+		if err != nil {
+			t.Fatalf("iface.Addrs(%s) failed: %v", iface.Name, err)
+		}
+		slotVeth := isSlotVethName(iface.Name)
+		for _, a := range addrs {
+			p, err := netip.ParsePrefix(a.String())
+			if err != nil {
+				t.Fatalf("ParsePrefix(%q): %v", a.String(), err)
+			}
+			addr := p.Addr().Unmap()
+			if slotVeth && addrContainedIn(addr, protected) {
+				continue
+			}
+			want = append(want, addr)
+		}
+	}
+	slices.SortFunc(got, func(a, b netip.Addr) int { return a.Compare(b) })
+	slices.SortFunc(want, func(a, b netip.Addr) int { return a.Compare(b) })
+	if !slices.Equal(got, want) {
+		t.Fatalf("O(N) hostAddresses mismatch with net.Interfaces:\n got: %v\nwant: %v", got, want)
+	}
+}
+
+func TestFilterHostAddressesOmitsProtectedSlotVethsAndKeepsPublic(t *testing.T) {
+	protected := egress.ProtectedPrefixes()
+	entries := []hostInterfaceAddr{
+		{ifaceName: "lo", addr: netip.MustParseAddr("127.0.0.1")},
+		{ifaceName: "eth0", addr: netip.MustParseAddr("10.178.128.14")},
+		{ifaceName: "cgv99", addr: netip.MustParseAddr("203.0.113.99")}, // unexpected non-protected on slot veth -> MUST retain!
+	}
+	// Simulate 1,000 active slot veths carrying protected 10.200.x.y + link-local IPv6.
+	for slot := 1; slot <= 1000; slot++ {
+		n := slot * 2
+		entries = append(entries,
+			hostInterfaceAddr{ifaceName: fmt.Sprintf("cgv%d", slot), addr: netip.AddrFrom4([4]byte{10, 200, byte(n / 256), byte(n % 256)})},
+			hostInterfaceAddr{ifaceName: fmt.Sprintf("cgv%d", slot), addr: netip.MustParseAddr("fe80::1")},
+		)
+	}
+	got, err := filterHostAddresses(entries, protected)
+	if err != nil {
+		t.Fatalf("filterHostAddresses failed: %v", err)
+	}
+	want := []netip.Addr{
+		netip.MustParseAddr("127.0.0.1"),
+		netip.MustParseAddr("10.178.128.14"),
+		netip.MustParseAddr("203.0.113.99"),
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("unexpected filtered host addresses:\n got: %v\nwant: %v", got, want)
 	}
 }

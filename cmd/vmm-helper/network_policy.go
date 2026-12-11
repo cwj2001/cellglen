@@ -9,13 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/netip"
 	"os"
 	"os/exec"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egressdns"
@@ -134,42 +135,159 @@ func addrContainedIn(addr netip.Addr, prefixes []netip.Prefix) bool {
 	return false
 }
 
-func hostAddresses() ([]netip.Addr, error) {
-	ifaces, err := net.Interfaces()
+type hostInterfaceAddr struct {
+	ifaceName string
+	addr      netip.Addr
+}
+
+func dumpHostInterfaceAddrsOnce(allowUnknownIface bool) ([]hostInterfaceAddr, bool, error) {
+	linkTab, err := syscall.NetlinkRIB(syscall.RTM_GETLINK, syscall.AF_UNSPEC)
 	if err != nil {
-		return nil, errors.New("host address inventory unavailable")
+		retry := errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.EAGAIN)
+		return nil, retry, errors.New("host interface inventory unavailable")
 	}
-	protected := egress.ProtectedPrefixes()
-	if current.config.NetworkIPv6 != nil {
-		protected = append(protected, current.config.NetworkIPv6.GuestPrefix, current.config.NetworkIPv6.UplinkPrefix)
+	linkMsgs, err := syscall.ParseNetlinkMessage(linkTab)
+	if err != nil {
+		return nil, false, errors.New("host interface inventory unavailable")
 	}
-	var out []netip.Addr
-	for _, iface := range ifaces {
-		addrs, err := iface.Addrs()
+	ifNames := make(map[int]string, len(linkMsgs))
+	for _, m := range linkMsgs {
+		if m.Header.Flags&unix.NLM_F_DUMP_INTR != 0 {
+			return nil, true, errors.New("host interface dump interrupted")
+		}
+		if m.Header.Type == syscall.NLMSG_DONE {
+			break
+		}
+		if m.Header.Type != syscall.RTM_NEWLINK || len(m.Data) < syscall.SizeofIfInfomsg {
+			continue
+		}
+		ifim := (*syscall.IfInfomsg)(unsafe.Pointer(&m.Data[0]))
+		attrs, err := syscall.ParseNetlinkRouteAttr(&m)
 		if err != nil {
-			return nil, errors.New("host address inventory unavailable")
+			return nil, false, errors.New("host interface inventory unavailable")
 		}
-		slotVeth := isSlotVethName(iface.Name)
-		for _, a := range addrs {
-			p, err := netip.ParsePrefix(a.String())
-			if err != nil {
-				return nil, errors.New("invalid host address inventory")
+		for _, a := range attrs {
+			if a.Attr.Type == syscall.IFLA_IFNAME {
+				ifNames[int(ifim.Index)] = string(bytes.TrimRight(a.Value, "\x00"))
+				break
 			}
-			addr := p.Addr().Unmap()
-			// Slot veths (cgv<n>) carry only already-protected slot/link-local
-			// addresses (covered by SlotNetworks + ProtectedPrefixes). Omitting
-			// those keeps host inventory bounded at high sandbox density while
-			// still protecting any unexpected non-protected address.
-			if slotVeth && addrContainedIn(addr, protected) {
-				continue
-			}
-			out = append(out, addr)
 		}
+	}
+
+	addrTab, err := syscall.NetlinkRIB(syscall.RTM_GETADDR, syscall.AF_UNSPEC)
+	if err != nil {
+		retry := errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.EAGAIN)
+		return nil, retry, errors.New("host address inventory unavailable")
+	}
+	addrMsgs, err := syscall.ParseNetlinkMessage(addrTab)
+	if err != nil {
+		return nil, false, errors.New("host address inventory unavailable")
+	}
+	entries := make([]hostInterfaceAddr, 0, len(addrMsgs))
+	for _, m := range addrMsgs {
+		if m.Header.Flags&unix.NLM_F_DUMP_INTR != 0 {
+			return nil, true, errors.New("host address dump interrupted")
+		}
+		if m.Header.Type == syscall.NLMSG_DONE {
+			break
+		}
+		if m.Header.Type != syscall.RTM_NEWADDR || len(m.Data) < syscall.SizeofIfAddrmsg {
+			continue
+		}
+		ifam := (*syscall.IfAddrmsg)(unsafe.Pointer(&m.Data[0]))
+		if ifam.Family != syscall.AF_INET && ifam.Family != syscall.AF_INET6 {
+			continue
+		}
+		attrs, err := syscall.ParseNetlinkRouteAttr(&m)
+		if err != nil {
+			return nil, false, errors.New("host address inventory unavailable")
+		}
+		var dst, local []byte
+		for _, a := range attrs {
+			switch a.Attr.Type {
+			case syscall.IFA_LOCAL:
+				local = a.Value
+			case syscall.IFA_ADDRESS:
+				dst = a.Value
+			}
+		}
+		raw := local
+		if len(raw) == 0 {
+			raw = dst
+		}
+		var addr netip.Addr
+		switch ifam.Family {
+		case syscall.AF_INET:
+			if len(raw) != 4 {
+				return nil, false, errors.New("invalid host address inventory")
+			}
+			addr = netip.AddrFrom4([4]byte(raw))
+		case syscall.AF_INET6:
+			if len(raw) != 16 {
+				return nil, false, errors.New("invalid host address inventory")
+			}
+			addr = netip.AddrFrom16([16]byte(raw)).Unmap()
+		}
+		name, ok := ifNames[int(ifam.Index)]
+		if !ok && !allowUnknownIface {
+			return nil, true, errors.New("host interface table changed during dump")
+		}
+		entries = append(entries, hostInterfaceAddr{ifaceName: name, addr: addr})
+	}
+	return entries, false, nil
+}
+
+// listHostInterfaceAddrs reads every host IPv4/IPv6 address with its owning
+// interface name in O(N) using one RTM_GETLINK dump and one RTM_GETADDR dump
+// instead of calling net.Interface.Addrs() per interface (which triggers N
+// full-table RTM_GETADDR kernel dumps and scales quadratically with slot count).
+func listHostInterfaceAddrs() ([]hostInterfaceAddr, error) {
+	const maxAttempts = 5
+	for attempt := range maxAttempts {
+		entries, retry, err := dumpHostInterfaceAddrsOnce(attempt == maxAttempts-1)
+		if err == nil {
+			return entries, nil
+		}
+		if !retry || attempt == maxAttempts-1 {
+			return nil, err
+		}
+		time.Sleep(time.Duration(5<<attempt) * time.Millisecond)
+	}
+	return nil, errors.New("host address inventory unavailable")
+}
+
+func filterHostAddresses(entries []hostInterfaceAddr, protected []netip.Prefix) ([]netip.Addr, error) {
+	out := make([]netip.Addr, 0, min(len(entries), egress.MaxRules))
+	for _, entry := range entries {
+		addr := entry.addr.Unmap()
+		if !addr.IsValid() {
+			return nil, errors.New("invalid host address inventory")
+		}
+		// Slot veths (cgv<n>) carry only already-protected slot/link-local
+		// addresses (covered by SlotNetworks + ProtectedPrefixes). Omitting
+		// those keeps host inventory bounded at high sandbox density while
+		// still protecting any unexpected non-protected address.
+		if isSlotVethName(entry.ifaceName) && addrContainedIn(addr, protected) {
+			continue
+		}
+		out = append(out, addr)
 	}
 	if len(out) == 0 || len(out) > egress.MaxRules {
 		return nil, errors.New("host address inventory outside bounds")
 	}
 	return out, nil
+}
+
+func hostAddresses() ([]netip.Addr, error) {
+	entries, err := listHostInterfaceAddrs()
+	if err != nil {
+		return nil, err
+	}
+	protected := egress.ProtectedPrefixes()
+	if current != nil && current.config.NetworkIPv6 != nil {
+		protected = append(protected, current.config.NetworkIPv6.GuestPrefix, current.config.NetworkIPv6.UplinkPrefix)
+	}
+	return filterHostAddresses(entries, protected)
 }
 
 func boundCeiling(c firecracker.JailConfig, t egress.Topology) egress.Ceiling {

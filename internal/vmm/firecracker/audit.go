@@ -152,7 +152,7 @@ func OpenAudit(ctx context.Context, helper, id string, slot int, receipt Network
 	}
 	ready := make(chan observation, 1)
 	go func() { message, err := stream.Next(); ready <- observation{message, err} }()
-	timer := time.NewTimer(5 * time.Second)
+	timer := time.NewTimer(15 * time.Second)
 	defer timer.Stop()
 	var first AuditMessage
 	select {
