@@ -235,11 +235,14 @@ func NewBroker(cfg Config, opts Options) (*Broker, error) {
 			opts.Resolver,
 			dialTimeout,
 		),
-		ForceAttemptHTTP2:     true,
+		// Disable connection reuse (both HTTP/1.1 keep-alive and HTTP/2 pooling)
+		// on the shared dynamic transport so per-sandbox denyOut checks in
+		// newDynamicDialer are enforced on every upstream request without
+		// cross-sandbox connection pooling bypasses.
+		DisableKeepAlives:     true,
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
 		DisableCompression:    true,
-		MaxIdleConns:          64,
-		MaxIdleConnsPerHost:   16,
-		IdleConnTimeout:       30 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: respHeaderTimeout,
 		TLSClientConfig: &tls.Config{

@@ -597,12 +597,28 @@ func TestReadyzReflectsRouterEligibilityAndSupersession(t *testing.T) {
 		}
 	}
 
-	// 1. Healthy eligible node -> 200 ready.
+	// 1. Healthy eligible node -> 200 ready & admitting.
 	checkReady(http.StatusOK, true, "")
+
+	// 1b. Draining the last node keeps controller 200 ready (so existing
+	// sandboxes stay reachable) while reporting admitting=false.
+	f.app.router.mu.Lock()
+	nodeA := f.app.router.byID["node-a"]
+	nodeA.draining = true
+	f.app.router.updateEligible(nodeA)
+	f.app.router.mu.Unlock()
+	{
+		rec := httptest.NewRecorder()
+		f.app.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		var body readinessStatus
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &body) != nil || !body.Ready || body.Admitting {
+			t.Fatalf("draining /readyz status=%d body=%+v want 200 ready=true admitting=false", rec.Code, body)
+		}
+	}
 
 	// 2. Lease expired -> 503 no_eligible_nodes (while /healthz still returns 204).
 	f.app.router.mu.Lock()
-	nodeA := f.app.router.byID["node-a"]
+	nodeA.draining = false
 	nodeA.seen = time.Now().Add(-2 * f.app.router.lease)
 	f.app.router.updateEligible(nodeA)
 	f.app.router.mu.Unlock()
@@ -685,4 +701,45 @@ func TestAdminNodeSandboxesReturnsSingleNodeItems(t *testing.T) {
 	// Unknown node -> 404; non-controller cert -> 403.
 	f.request(f.admin, http.MethodGet, "/internal/nodes/missing-node/sandboxes", "", nil, http.StatusNotFound)
 	f.request(f.nodeClients[0], http.MethodGet, "/internal/nodes/node-a/sandboxes", "", nil, http.StatusForbidden)
+}
+
+func TestAdminNodesJSONExposesLeaseFresh(t *testing.T) {
+	f := newControllerHTTPFixtureWithCapacity(t, nil, 1, 1)
+	fetchRaw := func() []map[string]any {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, f.server.URL+"/internal/nodes", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := f.admin.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /internal/nodes status=%d", resp.StatusCode)
+		}
+		var rows []map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&rows); err != nil {
+			t.Fatal(err)
+		}
+		return rows
+	}
+
+	// Expire node-b lease while keeping node-a fresh.
+	f.app.router.mu.Lock()
+	f.app.router.byID["node-a"].seen = time.Now()
+	f.app.router.byID["node-b"].seen = time.Now().Add(-2 * f.app.router.lease)
+	f.app.router.mu.Unlock()
+
+	byID := map[string]map[string]any{}
+	for _, r := range fetchRaw() {
+		byID[r["id"].(string)] = r
+	}
+	if freshA, ok := byID["node-a"]["leaseFresh"].(bool); !ok || !freshA {
+		t.Fatalf("expected node-a leaseFresh=true in JSON, got %v", byID["node-a"]["leaseFresh"])
+	}
+	if freshB, ok := byID["node-b"]["leaseFresh"].(bool); !ok || freshB {
+		t.Fatalf("expected node-b leaseFresh=false in JSON, got %v", byID["node-b"]["leaseFresh"])
+	}
 }

@@ -70,8 +70,10 @@ type Agent struct {
 	catalogEpoch      string
 	terminalSeen           map[string]time.Time
 	terminalRetention      time.Duration
+	terminalCursor         string
 	startingAbandonedSeen  map[string]time.Time
 	abandonedStartingGrace time.Duration
+	startingCursor         string
 	lastPruneAt            time.Time
 }
 

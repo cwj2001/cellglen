@@ -307,7 +307,7 @@ func (s *Server) nodeView(n *executionNode) core.Node {
 	if n.draining {
 		state = core.NodeDraining
 	}
-	return core.Node{NodeConfig: n.config, Incarnation: n.info.Owner.Incarnation, State: state, LastHeartbeat: n.seen, LeaseUntil: n.seen.Add(s.router.lease), LeaseFresh: time.Since(n.seen) < s.router.lease, Accepting: n.heartbeat.Accepting, CPUCapacityMilli: n.heartbeat.CPUCapacityMilli, MemoryPoolBytes: n.heartbeat.MemoryPoolBytes, ActiveInstances: n.heartbeat.ActiveInstances, ReadyTemplates: n.readyTemplateIDs()}
+	return core.Node{NodeConfig: n.config, Incarnation: n.info.Owner.Incarnation, State: state, LastHeartbeat: n.seen, LeaseUntil: n.seen.Add(s.router.lease), LeaseFresh: !n.seen.IsZero() && time.Since(n.seen) < s.router.lease, Accepting: n.heartbeat.Accepting, CPUCapacityMilli: n.heartbeat.CPUCapacityMilli, MemoryPoolBytes: n.heartbeat.MemoryPoolBytes, ActiveInstances: n.heartbeat.ActiveInstances, ReadyTemplates: n.readyTemplateIDs()}
 }
 func (s *Server) adminNodes(w http.ResponseWriter, r *http.Request) {
 	if !verifiedRole(r, s.cfg.ControllerIdentity) {

@@ -513,3 +513,89 @@ func TestReapAbandonedStartingInstanceReleasesPortsAndRespectsWitness(t *testing
 		t.Fatalf("unexpected live state: abandonedLive=%v witnessedLive=%v", abandonedLive, witnessedLive)
 	}
 }
+
+func TestGCProtectsNativeCompleteSnapshotAndSourceWithStartingCapture(t *testing.T) {
+	r, err := worker.NewNodeResources(worker.NodeResourceConfig{
+		StateDir:        filepath.Join(t.TempDir(), "resources"),
+		MemoryPoolBytes: 1 << 20,
+	})
+	mustOK(t, err)
+	t.Cleanup(func() { r.Close() })
+
+	h := newHarness(t, r)
+	now := time.Now().UTC()
+	h.agent.mu.Lock()
+	h.agent.wallNow = func() time.Time { return now }
+	h.agent.abandonedStartingGrace = time.Minute
+	h.agent.terminalRetention = time.Minute
+	h.agent.mu.Unlock()
+
+	ctx := context.Background()
+	srcInst, err := h.client.Create(ctx, h.request())
+	mustOK(t, err)
+
+	// Inject a starting snapshot with NO witness file yet, but WITH a completed
+	// native snapshot ref ("platform-<id>:capture") simulating crash-before-witness.
+	snapID, err := h.agent.newID(true)
+	mustOK(t, err)
+	s := core.Snapshot{
+		ID:               snapID,
+		StorageBindingID: srcInst.StorageBindingID,
+		StorageMode:      srcInst.StorageMode,
+		SourceID:         srcInst.ID,
+		AccessToken:      srcInst.AccessToken,
+		Owner:            h.agent.owner(1),
+		State:            "starting",
+		Egress:           srcInst.Egress,
+	}
+	opKey := "capture:crash-before-witness"
+	h.agent.mu.Lock()
+	tx, err := h.agent.journal.db.Begin()
+	mustOK(t, err)
+	mustOK(t, putBinding(tx, s.ID, "snapshot", snapshotWire(s), nil, "starting"))
+	acc := pending()
+	d := snapshotWire(s)
+	acc.Snapshot = &d
+	accRaw, _ := json.Marshal(acc)
+	_, err = tx.Exec("INSERT INTO operations(key,sid,digest,phase,result) VALUES(?,?,?,'pending',?)",
+		opKey, srcInst.ID, digestPayload([]byte(opKey)), accRaw)
+	mustOK(t, err)
+	mustOK(t, tx.Commit())
+	h.agent.snapshotCount++
+	h.agent.reservedSnapshots[s.ID] = true
+	h.agent.mu.Unlock()
+
+	h.engine.mu.Lock()
+	h.engine.artifacts["platform-"+s.ID+":capture"] = srcInst
+	h.engine.mu.Unlock()
+
+	// Remove source instance while the starting snapshot still references it.
+	mustOK(t, h.client.Remove(ctx, srcInst.ID))
+
+	// First scan records timestamps; advance past both grace & retention windows.
+	h.agent.reapAbandonedStarting(ctx)
+	h.agent.pruneTerminalEntities()
+	h.agent.mu.Lock()
+	now = now.Add(3 * time.Minute)
+	h.agent.mu.Unlock()
+
+	// 1. Native-complete starting snapshot must NOT be reaped!
+	if reaped := h.agent.reapAbandonedStarting(ctx); reaped != 0 {
+		t.Fatalf("native-complete starting snapshot was reaped (%d)", reaped)
+	}
+	_, snapPhase, err := h.agent.journal.snapshot(s.ID)
+	mustOK(t, err)
+	if snapPhase != "starting" {
+		t.Fatalf("native-complete snapshot phase=%q want starting", snapPhase)
+	}
+
+	// 2. Removed source instance must NOT be pruned while starting capture still references it!
+	if pruned := h.agent.pruneTerminalEntities(); pruned != 0 {
+		t.Fatalf("source instance with active starting capture was pruned (%d)", pruned)
+	}
+	var opCount int
+	mustOK(t, h.agent.journal.db.QueryRow("SELECT COUNT(*) FROM operations WHERE key=?", opKey).Scan(&opCount))
+	if opCount != 1 {
+		t.Fatalf("capture operation row was deleted while snapshot still starting: count=%d", opCount)
+	}
+}

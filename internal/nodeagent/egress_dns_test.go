@@ -871,3 +871,48 @@ func TestEgressDNSAllowsSuspensionPendingRunningStageAndRefusesPauseIntent(t *te
 
 	h.agent.DetachEgressAudit(1, receipt.Birth)
 }
+
+func TestEgressDNSCacheClampsTTLAndPreserves0x20Case(t *testing.T) {
+	// 1. Verify clampDNSReplyTTL caps RR TTL to remaining firewall lease seconds.
+	qWire := makeDNSQueryBytes(t, 0x1234, "Api.Example.Com")
+	replyWire := makeDNSAReplyBytes(qWire, [4]byte{198, 51, 100, 42}) // original TTL = 30s
+	now := time.Now()
+	clamped := clampDNSReplyTTL(replyWire, 0x5678, now.Add(5*time.Second), now)
+
+	var msg dnsmessage.Message
+	if err := msg.Unpack(clamped); err != nil {
+		t.Fatalf("failed to unpack clamped DNS reply: %v", err)
+	}
+	if msg.Header.ID != 0x5678 {
+		t.Fatalf("clamped DNS ID = 0x%x, want 0x5678", msg.Header.ID)
+	}
+	if len(msg.Answers) != 1 || msg.Answers[0].Header.TTL > 5 || msg.Answers[0].Header.TTL < 1 {
+		t.Fatalf("expected answer TTL clamped to 1..5s, got %+v", msg.Answers)
+	}
+
+	// 2. Verify cacheLookup separates 0x20 casing and RecursionDesired bit!
+	rt := newEgressDNSRuntime(context.Background())
+	kUpper := egressDNSCacheKey{
+		birth:        "b1",
+		policyDigest: "d1",
+		generation:   1,
+		qname:        "Api.Example.Com.",
+		qtype:        dnsmessage.TypeA,
+		rd:           true,
+	}
+	kLower := kUpper
+	kLower.qname = "api.example.com."
+	kNoRD := kUpper
+	kNoRD.rd = false
+
+	rt.cacheStore(kUpper, replyWire, now.Add(20*time.Second), now.Add(60*time.Second), now)
+	if _, _, hit := rt.cacheLookup(kUpper, now.Add(time.Second)); !hit {
+		t.Fatal("expected exact 0x20 + RD cache hit")
+	}
+	if _, _, hit := rt.cacheLookup(kLower, now.Add(time.Second)); hit {
+		t.Fatal("0x20 casing mismatch must not hit cache")
+	}
+	if _, _, hit := rt.cacheLookup(kNoRD, now.Add(time.Second)); hit {
+		t.Fatal("RD bit mismatch must not hit cache")
+	}
+}

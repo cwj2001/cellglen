@@ -422,7 +422,10 @@ func (s *sandboxGateway) e2bFork(w http.ResponseWriter, r *http.Request) {
 	}
 	snap, err := node.service.Capture(r.Context(), id, snapOp)
 	if err != nil {
-		if needsOrphanReclaim(r.Context(), err) {
+		// snapOp is an internal temporary snapshot never disclosed to the
+		// caller; reclaim it on any non-NotAccepted failure (including lost
+		// completion replies) so failed forks cannot leak snapshot slots.
+		if !nodeagent.NotAccepted(err) {
 			s.reclaimOrphanedSnapshot(node, snapOp)
 		}
 		s.operationError(w, err, "sandbox fork capture failed")
@@ -437,6 +440,10 @@ func (s *sandboxGateway) e2bFork(w http.ResponseWriter, r *http.Request) {
 
 	const maxForkConcurrency = 2
 	results := make([]map[string]any, count)
+	var (
+		createdMu  sync.Mutex
+		createdIDs []string
+	)
 	sem := make(chan struct{}, min(count, maxForkConcurrency))
 	var wg sync.WaitGroup
 	for idx := range count {
@@ -476,10 +483,19 @@ func (s *sandboxGateway) e2bFork(w http.ResponseWriter, r *http.Request) {
 				results[idx] = map[string]any{"error": map[string]any{"code": 502, "message": "sandbox runtime metadata unavailable"}}
 				return
 			}
+			createdMu.Lock()
+			createdIDs = append(createdIDs, inst.ID)
+			createdMu.Unlock()
 			results[idx] = map[string]any{"sandbox": desc}
 		}(idx)
 	}
 	wg.Wait()
+	if r.Context().Err() != nil {
+		for _, childID := range createdIDs {
+			s.reclaimOrphanedExecution(node, childID)
+		}
+		return
+	}
 	writeJSON(w, http.StatusCreated, results)
 }
 

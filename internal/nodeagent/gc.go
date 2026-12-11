@@ -87,9 +87,10 @@ func (a *Agent) reapAbandonedStarting(ctx context.Context) int {
 		a.startingAbandonedSeen = make(map[string]time.Time)
 	}
 
+	cursor := a.startingCursor
 	rows, err := a.journal.db.Query(
-		"SELECT id,kind,payload FROM bindings WHERE kind IN ('instance','snapshot') AND phase='starting' LIMIT ?",
-		abandonedStartingScanLimit,
+		"SELECT id,kind,payload FROM bindings WHERE kind IN ('instance','snapshot') AND phase='starting' AND id>? ORDER BY id LIMIT ?",
+		cursor, abandonedStartingScanLimit,
 	)
 	if err != nil {
 		a.mu.Unlock()
@@ -107,11 +108,16 @@ func (a *Agent) reapAbandonedStarting(ctx context.Context) int {
 	rows.Close()
 
 	if len(scanned) < abandonedStartingScanLimit {
-		for id := range a.startingAbandonedSeen {
-			if !present[id] {
-				delete(a.startingAbandonedSeen, id)
+		a.startingCursor = ""
+		if cursor == "" {
+			for id := range a.startingAbandonedSeen {
+				if !present[id] {
+					delete(a.startingAbandonedSeen, id)
+				}
 			}
 		}
+	} else {
+		a.startingCursor = scanned[len(scanned)-1].id
 	}
 
 	var eligible []startingCandidate
@@ -134,10 +140,45 @@ func (a *Agent) reapAbandonedStarting(ctx context.Context) int {
 	}
 	a.mu.Unlock()
 
+	// Before auto-removing any starting snapshot, verify via native engine
+	// inspection that it has not already published a complete native artifact
+	// (e.g. crash in the microsecond gap between native completion and witness write).
+	var completedNativeRefs map[string]bool
+	needSnapRefCheck := false
+	for _, c := range eligible {
+		if c.kind == "snapshot" {
+			needSnapRefCheck = true
+			break
+		}
+	}
+	if needSnapRefCheck {
+		if lister, ok := a.engine.(interface {
+			SnapshotRefs(context.Context) ([]string, error)
+		}); ok {
+			refs, refErr := lister.SnapshotRefs(ctx)
+			if refErr != nil {
+				// Fail closed on snapshot auto-reap if native state is unprovable.
+				completedNativeRefs = nil
+			} else {
+				completedNativeRefs = make(map[string]bool, len(refs))
+				for _, ref := range refs {
+					completedNativeRefs[ref] = true
+				}
+			}
+		} else {
+			completedNativeRefs = map[string]bool{}
+		}
+	}
+
 	reaped := 0
 	for _, c := range eligible {
 		if ctx.Err() != nil {
 			break
+		}
+		if c.kind == "snapshot" {
+			if completedNativeRefs == nil || completedNativeRefs["platform-"+c.id+":capture"] {
+				continue
+			}
 		}
 		op := "remove"
 		if c.kind == "snapshot" {
@@ -268,9 +309,10 @@ func (a *Agent) pruneTerminalEntities() int {
 		a.terminalSeen = make(map[string]time.Time)
 	}
 
+	cursor := a.terminalCursor
 	rows, err := a.journal.db.Query(
-		"SELECT id,kind FROM bindings WHERE kind IN ('instance','snapshot') AND phase IN ('removed','cancelled') LIMIT ?",
-		terminalPruneScanLimit,
+		"SELECT id,kind FROM bindings WHERE kind IN ('instance','snapshot') AND phase IN ('removed','cancelled') AND id>? ORDER BY id LIMIT ?",
+		cursor, terminalPruneScanLimit,
 	)
 	if err != nil {
 		a.mu.Unlock()
@@ -287,13 +329,18 @@ func (a *Agent) pruneTerminalEntities() int {
 	}
 	rows.Close()
 
-	// Drop stale tracking entries if the table shrank below scan limit.
+	// Rotate cursor so protected rows can never starve later candidates.
 	if len(scanned) < terminalPruneScanLimit {
-		for id := range a.terminalSeen {
-			if !present[id] {
-				delete(a.terminalSeen, id)
+		a.terminalCursor = ""
+		if cursor == "" {
+			for id := range a.terminalSeen {
+				if !present[id] {
+					delete(a.terminalSeen, id)
+				}
 			}
 		}
+	} else {
+		a.terminalCursor = scanned[len(scanned)-1].id
 	}
 
 	var eligible []terminalCandidate
@@ -413,15 +460,22 @@ func (a *Agent) pruneOneTerminalTx(tx *sql.Tx, c terminalCandidate) ([]string, b
 		}
 	} else if c.kind == "instance" {
 		var suspBlocked bool
-		err = tx.QueryRow(`SELECT EXISTS(
-			SELECT 1 FROM authority a
-			WHERE a.key=? AND (
-				COALESCE(json_array_length(json_extract(CAST(a.value AS TEXT),'$.backings')), 0) > 0 OR
-				EXISTS(SELECT 1 FROM bindings b
-					WHERE b.id=json_extract(CAST(a.value AS TEXT),'$.snapshotID')
-					AND b.phase NOT IN ('removed','cancelled'))
+		err = tx.QueryRow(`SELECT (
+			EXISTS(
+				SELECT 1 FROM authority a
+				WHERE a.key=? AND (
+					COALESCE(json_array_length(json_extract(CAST(a.value AS TEXT),'$.backings')), 0) > 0 OR
+					EXISTS(SELECT 1 FROM bindings b
+						WHERE b.id=json_extract(CAST(a.value AS TEXT),'$.snapshotID')
+						AND b.phase NOT IN ('removed','cancelled'))
+				)
+			) OR
+			EXISTS(
+				SELECT 1 FROM operations o
+				JOIN bindings b ON b.id = json_extract(CAST(o.result AS TEXT),'$.snapshot.id')
+				WHERE o.sid=? AND o.key GLOB 'capture:*' AND b.kind='snapshot' AND b.phase NOT IN ('removed','cancelled')
 			)
-		)`, "suspension:"+c.id).Scan(&suspBlocked)
+		)`, "suspension:"+c.id, c.id).Scan(&suspBlocked)
 		if err != nil || suspBlocked {
 			return nil, false, err
 		}

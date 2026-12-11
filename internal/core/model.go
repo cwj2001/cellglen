@@ -149,9 +149,8 @@ type Node struct {
 	State         string    `json:"state"`
 	LastHeartbeat time.Time `json:"lastHeartbeat"`
 	LeaseUntil    time.Time `json:"leaseUntil"`
-	// LeaseFresh is evaluated by PostgreSQL when reading the catalog, never
-	// against a controller's wall clock, and is not a public node field.
-	LeaseFresh       bool     `json:"-"`
+	// LeaseFresh reflects controller-evaluated heartbeat lease freshness.
+	LeaseFresh       bool     `json:"leaseFresh"`
 	Accepting        bool     `json:"accepting"`
 	CPUCapacityMilli int64    `json:"cpuCapacityMilli"`
 	MemoryPoolBytes  uint64   `json:"memoryPoolBytes"`

@@ -738,17 +738,23 @@ func (d *executionRouter) catalog(ctx context.Context) ([]core.Instance, error) 
 			defer workers.Done()
 			for target := range jobs {
 				n := target.node
-				nodeCtx := ctx
-				var nodeCancel context.CancelFunc
-				if !target.leaseFresh {
-					nodeCtx, nodeCancel = context.WithTimeout(ctx, offlineCatalogProbeTimeout)
-				}
 				var items []core.Instance
 				cursor := ""
 				var err error
 				for {
+					reqCtx := ctx
+					var pageCancel context.CancelFunc
+					if !target.leaseFresh && cursor == "" {
+						// Bound only the initial liveness probe on lease-expired
+						// nodes so dead nodes fail fast in 200ms while reachable
+						// nodes with multiple pages still get the full budget.
+						reqCtx, pageCancel = context.WithTimeout(ctx, offlineCatalogProbeTimeout)
+					}
 					var page nodeagent.InstancePage
-					page, err = n.service.Instances(nodeCtx, nodeagent.CatalogRequest{Cursor: cursor, Limit: 256})
+					page, err = n.service.Instances(reqCtx, nodeagent.CatalogRequest{Cursor: cursor, Limit: 256})
+					if pageCancel != nil {
+						pageCancel()
+					}
 					if err != nil {
 						break
 					}
@@ -767,13 +773,10 @@ func (d *executionRouter) catalog(ctx context.Context) ([]core.Instance, error) 
 						break
 					}
 					cursor = page.NextCursor
-					if nodeCtx.Err() != nil {
-						err = nodeCtx.Err()
+					if ctx.Err() != nil {
+						err = ctx.Err()
 						break
 					}
-				}
-				if nodeCancel != nil {
-					nodeCancel()
 				}
 				results <- result{items, err}
 			}
@@ -861,6 +864,7 @@ func (d *executionRouter) nodeCatalog(ctx context.Context, id string) ([]core.In
 
 type readinessStatus struct {
 	Ready         bool   `json:"ready"`
+	Admitting     bool   `json:"admitting"`
 	Reason        string `json:"reason,omitempty"`
 	TotalNodes    int    `json:"totalNodes"`
 	EligibleNodes int    `json:"eligibleNodes"`
@@ -868,28 +872,34 @@ type readinessStatus struct {
 
 // readiness inspects in-memory execution router state without touching PG or
 // remote node RPCs so load-balancer readiness probes stay fast and non-blocking.
+// Draining all nodes sets admitting=false while keeping ready=true so shared
+// load balancers do not cut off existing sandbox traffic during a drain.
 func (d *executionRouter) readiness() readinessStatus {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	now := time.Now()
 	total := len(d.byID)
+	fresh := 0
 	eligible := 0
 	superseded := total > 0
 	for _, n := range d.byID {
 		if !n.policyDirectoryInvalid {
 			superseded = false
 		}
-		if !n.draining && !n.policyUnknown && !n.policyDirectoryInvalid &&
-			n.policyCustodyMatches(&n.info) && !n.seen.IsZero() && now.Sub(n.seen) < d.lease &&
-			n.info.PolicyVersion == n.policyVersion && n.hasAnyTemplate() {
-			eligible++
+		if !n.policyDirectoryInvalid && !n.seen.IsZero() && now.Sub(n.seen) < d.lease {
+			fresh++
+			if !n.draining && !n.policyUnknown &&
+				n.policyCustodyMatches(&n.info) &&
+				n.info.PolicyVersion == n.policyVersion && n.hasAnyTemplate() {
+				eligible++
+			}
 		}
 	}
 	if superseded {
-		return readinessStatus{Ready: false, Reason: "configuration_superseded", TotalNodes: total, EligibleNodes: 0}
+		return readinessStatus{Ready: false, Admitting: false, Reason: "configuration_superseded", TotalNodes: total, EligibleNodes: 0}
 	}
-	if eligible == 0 {
-		return readinessStatus{Ready: false, Reason: "no_eligible_nodes", TotalNodes: total, EligibleNodes: 0}
+	if fresh == 0 {
+		return readinessStatus{Ready: false, Admitting: false, Reason: "no_eligible_nodes", TotalNodes: total, EligibleNodes: 0}
 	}
-	return readinessStatus{Ready: true, TotalNodes: total, EligibleNodes: eligible}
+	return readinessStatus{Ready: true, Admitting: eligible > 0, TotalNodes: total, EligibleNodes: eligible}
 }

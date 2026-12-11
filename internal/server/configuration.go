@@ -252,6 +252,12 @@ func PublishConfigurationWithOptions(ctx context.Context, cfg Config, expectedRe
 			client.Close()
 			if e != nil {
 				if !exists && allowForceOffline {
+					// If the node actually replied with an authenticated
+					// nodeagent error over mTLS, it is reachable, not offline.
+					var nodeErr *nodeagent.Error
+					if errors.As(e, &nodeErr) {
+						return receipt, fmt.Errorf("%w: node %s responded with %s", ErrForceOfflineNodeReachable, old.ID, nodeErr.Code)
+					}
 					if old.State != core.NodeDraining {
 						return receipt, fmt.Errorf("%w: node %s is in state %q", ErrForceOfflineNotDraining, old.ID, old.State)
 					}

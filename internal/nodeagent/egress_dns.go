@@ -50,6 +50,7 @@ type egressDNSCacheKey struct {
 	generation   uint32
 	qname        string
 	qtype        dnsmessage.Type
+	rd           bool
 	tcp          bool
 }
 
@@ -117,21 +118,64 @@ func newEgressDNSRuntime(parent context.Context) *egressDNSRuntime {
 	}
 }
 
-func (d *egressDNSRuntime) cacheLookup(key egressDNSCacheKey, now time.Time) ([]byte, bool) {
+func (d *egressDNSRuntime) cacheLookup(key egressDNSCacheKey, now time.Time) ([]byte, time.Time, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.cache == nil {
-		return nil, false
+		return nil, time.Time{}, false
 	}
 	entry, ok := d.cache[key]
 	if !ok {
-		return nil, false
+		return nil, time.Time{}, false
 	}
 	if !now.Before(entry.expiresAt) {
 		delete(d.cache, key)
-		return nil, false
+		return nil, time.Time{}, false
 	}
-	return slices.Clone(entry.reply), true
+	return slices.Clone(entry.reply), entry.expiresAt, true
+}
+
+func clampDNSReplyTTL(wire []byte, id uint16, expiresAt, now time.Time) []byte {
+	out := slices.Clone(wire)
+	if len(out) < 12 {
+		return out
+	}
+	binary.BigEndian.PutUint16(out[:2], id)
+	if expiresAt.IsZero() {
+		return out
+	}
+	remSec := int64(expiresAt.Sub(now) / time.Second)
+	if remSec < 1 {
+		remSec = 1
+	}
+	maxTTL := uint32(min(remSec, int64(egressDNSCacheMaxTTL/time.Second)))
+	var msg dnsmessage.Message
+	if err := msg.Unpack(out); err != nil {
+		return out
+	}
+	msg.Header.ID = id
+	changed := false
+	clamp := func(rrs []dnsmessage.Resource) {
+		for idx := range rrs {
+			if rrs[idx].Header.Type == dnsmessage.TypeOPT {
+				continue
+			}
+			if rrs[idx].Header.TTL > maxTTL {
+				rrs[idx].Header.TTL = maxTTL
+				changed = true
+			}
+		}
+	}
+	clamp(msg.Answers)
+	clamp(msg.Authorities)
+	clamp(msg.Additionals)
+	if !changed {
+		return out
+	}
+	if packed, err := msg.Pack(); err == nil {
+		return packed
+	}
+	return out
 }
 
 func (d *egressDNSRuntime) cacheStore(key egressDNSCacheKey, reply []byte, leaseExpiresAt, cutoff, now time.Time) {
@@ -394,13 +438,14 @@ func (a *Agent) handleEgressDNSQuery(qctx context.Context, slot int, birth, help
 			birth:        auth.receipt.Birth,
 			policyDigest: auth.receipt.PolicyDigest,
 			generation:   auth.receipt.Generation,
-			qname:        parsedQ.CanonicalName,
+			qname:        parsedQ.RawName.String(),
 			qtype:        parsedQ.Type,
+			rd:           parsedQ.RecursionDesired,
 			tcp:          tcp,
 		}
-		if cached, hit := d.cacheLookup(cacheKey, a.wallTime()); hit && len(cached) >= 12 {
-			binary.BigEndian.PutUint16(cached[:2], parsedQ.ID)
-			return cached, nil
+		now := a.wallTime()
+		if cached, expAt, hit := d.cacheLookup(cacheKey, now); hit && len(cached) >= 12 {
+			return clampDNSReplyTTL(cached, parsedQ.ID, expAt, now), nil
 		}
 		// Coalesce concurrent cold queries for the exact same (birth, policy,
 		// generation, qname, qtype, tcp) tuple so bursts do not stampede slotLock.
@@ -420,9 +465,7 @@ func (a *Agent) handleEgressDNSQuery(qctx context.Context, slot int, birth, help
 		select {
 		case <-follower.done:
 			if follower.err == nil && len(follower.resp.Reply) >= 12 {
-				out := slices.Clone(follower.resp.Reply)
-				binary.BigEndian.PutUint16(out[:2], parsedQ.ID)
-				return out, nil
+				return clampDNSReplyTTL(follower.resp.Reply, parsedQ.ID, follower.resp.LeaseExpiresAt, a.wallTime()), nil
 			}
 			if callCtx.Err() != nil {
 				return nil, callCtx.Err()

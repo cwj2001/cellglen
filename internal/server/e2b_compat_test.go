@@ -31,6 +31,7 @@ type e2bCompatMockService struct {
 	snapshots map[string]core.Snapshot
 	metricsTS int64
 	envdSrv   *httptest.Server
+	onRestore func(ctx context.Context) error
 }
 
 func newE2BCompatMockService(t *testing.T, nodeID, clusterID string) *e2bCompatMockService {
@@ -230,7 +231,15 @@ func (m *e2bCompatMockService) RemoveSnapshot(_ context.Context, id string) erro
 	return nil
 }
 
-func (m *e2bCompatMockService) RestoreSandbox(_ context.Context, snapshotID string, req nodeagent.CreateRequest) (core.Instance, error) {
+func (m *e2bCompatMockService) RestoreSandbox(ctx context.Context, snapshotID string, req nodeagent.CreateRequest) (core.Instance, error) {
+	m.mu.Lock()
+	hook := m.onRestore
+	m.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx); err != nil {
+			return core.Instance{}, err
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	snap, ok := m.snapshots[snapshotID]
@@ -665,4 +674,61 @@ func TestAnonymousCreateFailureAndAbortReclaimsOrphan(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestE2BForkReclaimsFastChildrenWhenRequestCanceled(t *testing.T) {
+	srv, svc, apiKey := newE2BCompatServer(t)
+
+	// Create source sandbox.
+	resp, raw := doE2BReq(t, srv, apiKey, http.MethodPost, "/v2/sandboxes", `{"templateID":"base"}`)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create source failed: %d %s", resp.StatusCode, raw)
+	}
+	var src map[string]any
+	_ = json.Unmarshal(raw, &src)
+	srcID := src["sandboxID"].(string)
+
+	// Hook RestoreSandbox so child #1 succeeds immediately while child #2 cancels the request!
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+	var callMu sync.Mutex
+	calls := 0
+	svc.mu.Lock()
+	svc.onRestore = func(ctx context.Context) error {
+		callMu.Lock()
+		calls++
+		n := calls
+		callMu.Unlock()
+		if n == 1 {
+			return nil
+		}
+		cancelReq()
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	svc.mu.Unlock()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, srv.URL+"/sandboxes/"+srcID+"/fork", strings.NewReader(`{"count":2}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-API-KEY", apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	_, _ = http.DefaultClient.Do(req)
+
+	// Wait briefly for server handler goroutine cleanup to complete.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		svc.mu.Lock()
+		instCount := len(svc.instances)
+		snapCount := len(svc.snapshots)
+		svc.mu.Unlock()
+		if instCount == 1 && snapCount == 0 {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	svc.mu.Lock()
+	defer svc.mu.Unlock()
+	t.Fatalf("expected only source instance (1) and 0 temp snapshots after canceled fork, got instances=%d snapshots=%d", len(svc.instances), len(svc.snapshots))
 }
