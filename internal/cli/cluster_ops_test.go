@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,11 +19,222 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/datagateway"
 	"github.com/cwj2001/cellglen/internal/deploymentcheck"
+	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/server"
 	"github.com/cwj2001/cellglen/internal/store"
+	"github.com/cwj2001/cellglen/internal/testpg"
 )
+
+func TestClusterPostgresHAParticipatingControllersShareVaultKey(t *testing.T) {
+	pg := testpg.New(t)
+	t.Setenv("CELLGLEN_SECRETS_KEY_FILE", "")
+	ctx := context.Background()
+	primaryDir := filepath.Join(pg.DataDir, "primary")
+	nodeDir := filepath.Join(pg.DataDir, "node")
+	nodeBundle := filepath.Join(pg.DataDir, "node.tar.gz")
+	bundle := filepath.Join(pg.DataDir, "controller.tar.gz")
+	run := func(args ...string) {
+		t.Helper()
+		var out, diag bytes.Buffer
+		if exit := runCluster(ctx, args, "table", &out, &diag); exit != 0 {
+			t.Fatalf("cluster %s failed: exit=%d %s", args[0], exit, &diag)
+		}
+	}
+	load := func(dir string) server.Config {
+		t.Helper()
+		cfg, err := server.Load(filepath.Join(dir, "config", "controller.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	run("init", "--dir", primaryDir, "--advertise", "127.0.0.1:8443", "--postgres-dsn-file", pg.DSNFile, "--postgres-schema", pg.Schema)
+
+	// The worker is a minimal mTLS protocol peer; both controllers and the policy
+	// and encrypted vault tables are real. No native guest is needed to observe
+	// the decrypted credential crossing the node command boundary.
+	peer := httptest.NewUnstartedServer(nil)
+	t.Cleanup(peer.Close)
+	const nodeID = "ha-worker"
+	run("node-bundle", "--cluster-dir", primaryDir, "--node-id", nodeID, "--advertise", peer.Listener.Addr().String(), "--out", nodeBundle)
+	run("join", "--bundle", nodeBundle, "--dir", nodeDir)
+	nodeCfg, err := nodeagent.Load(filepath.Join(nodeDir, "config", "node-agent.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if peer.TLS, err = nodeagent.ServerTLS(nodeCfg.TLS); err != nil {
+		t.Fatal(err)
+	}
+	peer.TLS.ClientAuth = tls.RequireAndVerifyClientCert
+	owner := core.ExecutionOwner{NodeID: nodeID, Incarnation: "ha-worker-incarnation", Generation: 1}
+	info := nodeagent.NodeInfo{
+		Owner: owner, RouteTag: core.ExecutionRouteTag(nodeID, owner.Incarnation, nodeCfg.ClusterID),
+		PoolIdentity: "ha-physical-pool", NativeHomeIdentity: "ha-native-home",
+		PortMin: nodeCfg.PortMin, PortMax: nodeCfg.PortMax, MaxInstances: nodeCfg.MaxInstances, MaxSnapshots: nodeCfg.MaxSnapshots,
+		Heartbeat: core.NodeHeartbeat{
+			ID: nodeID, Incarnation: owner.Incarnation, TemplateID: nodeCfg.TemplateID, Accepting: true,
+			CPUCount: nodeCfg.Worker.CPUCount, MemoryMB: nodeCfg.Worker.MemoryMB, DiskSizeMB: nodeCfg.Worker.DiskSizeMB,
+		},
+	}
+	observed := make(chan string, 4)
+	peer.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			Operation string
+			Create    *nodeagent.CreateRequest
+		}
+		if r.URL.Path != "/v1/commands" || json.NewDecoder(r.Body).Decode(&q) != nil {
+			http.Error(w, "invalid command", http.StatusBadRequest)
+			return
+		}
+		reply := struct {
+			Format  int                 `json:"format"`
+			Owner   core.ExecutionOwner `json:"owner"`
+			Info    *nodeagent.NodeInfo `json:"info,omitempty"`
+			Code    string              `json:"code,omitempty"`
+			Cleaned bool                `json:"cleanupComplete,omitempty"`
+		}{Format: 3, Owner: owner}
+		switch q.Operation {
+		case "info":
+			reply.Owner.Generation = 0
+			reply.Info = &info
+		case "policy":
+		case "create":
+			reply.Code, reply.Cleaned = "node_capacity", true
+			if q.Create != nil {
+				defer egressbroker.ClearDynamicRoutes(q.Create.DynamicCredentials)
+				for _, route := range q.Create.DynamicCredentials {
+					if route.Host == "provider.example.test" {
+						select {
+						case observed <- string(route.Headers["Authorization"]):
+						default:
+							t.Error("unexpected extra credential deliveries")
+						}
+					}
+				}
+			}
+		default:
+			reply.Code, reply.Cleaned = "not_found", true
+		}
+		_ = json.NewEncoder(w).Encode(reply)
+	})
+	peer.StartTLS()
+
+	primaryCfg := load(primaryDir)
+	if receipt, err := server.PublishConfiguration(ctx, primaryCfg, 0); err != nil || receipt.Revision != 1 {
+		t.Fatalf("initial PostgreSQL publication revision=%d: %v", receipt.Revision, err)
+	}
+	open := func(cfg server.Config) (*httptest.Server, func()) {
+		t.Helper()
+		app, err := server.New(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		endpoint := httptest.NewServer(app)
+		closeController := func() {
+			endpoint.Close()
+			if err := app.Close(); err != nil {
+				t.Errorf("closing controller: %v", err)
+			}
+		}
+		t.Cleanup(closeController)
+		return endpoint, closeController
+	}
+	primary, _ := open(primaryCfg)
+	apiKey, err := os.ReadFile(filepath.Join(primaryDir, "client", "api-key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(apiKey)
+	request := func(app *httptest.Server, path, body string) (int, []byte) {
+		t.Helper()
+		r, err := http.NewRequestWithContext(ctx, http.MethodPost, app.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-API-KEY", string(bytes.TrimSpace(apiKey)))
+		resp, err := app.Client().Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, raw
+	}
+	const initial, rotated = "fixture-initial", "fixture-rotated"
+	status, raw := request(primary, "/secrets", `{"name":"provider","value":"`+initial+`"}`)
+	var secret server.SecretInfo
+	if err := json.Unmarshal(raw, &secret); status != http.StatusCreated || err != nil || secret.SecretID == "" {
+		t.Fatalf("primary secret create failed: HTTP %d, decode error=%v", status, err)
+	}
+
+	run("controller-bundle", "--cluster-dir", primaryDir, "--advertise", "127.0.0.2:8443", "--out", bundle)
+	join := func(name string) server.Config {
+		dir := filepath.Join(pg.DataDir, name)
+		run("join", "--bundle", bundle, "--dir", dir)
+		return load(dir)
+	}
+	replicaCfg := join("replica")
+	replica, closeReplica := open(replicaCfg)
+	const create = `{"templateID":"base","network":{"allowOut":["provider.example.test"],"rules":{"provider.example.test":[{"transform":{"headers":{"Authorization":"Bearer ${e2b.secrets.provider}"}}}]}}}`
+	assertResolved := func(want string) {
+		t.Helper()
+		status, _ := request(replica, "/v2/sandboxes", create)
+		select {
+		case got := <-observed:
+			if got != "Bearer "+want {
+				t.Fatal("execution peer received the wrong vault value")
+			}
+		default:
+			t.Fatalf("replica did not send the resolved credential to its node: HTTP %d", status)
+		}
+	}
+	assertResolved(initial)
+	if status, _ := request(primary, "/secrets/"+secret.SecretID, `{"value":"`+rotated+`"}`); status != http.StatusOK {
+		t.Fatalf("primary secret rotation failed: HTTP %d", status)
+	}
+	assertResolved(rotated)
+
+	replicaDir := filepath.Dir(replicaCfg.DataDir)
+	bindingPath := filepath.Join(replicaCfg.DataDir, "postgres-state.json")
+	binding, err := os.ReadFile(bindingPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeReplica()
+	replica, closeReplica = open(load(replicaDir))
+	assertResolved(rotated)
+
+	closeReplica()
+	run("join", "--bundle", bundle, "--dir", replicaDir, "--update")
+	if after, err := os.ReadFile(bindingPath); err != nil || !bytes.Equal(after, binding) {
+		t.Fatalf("controller update did not preserve PostgreSQL binding: %v", err)
+	}
+	replica, _ = open(load(replicaDir))
+	assertResolved(rotated)
+
+	unsharedCfg := join("unshared")
+	if err := os.Remove(filepath.Join(unsharedCfg.DataDir, "secrets.key")); err != nil {
+		t.Fatal(err)
+	}
+	key, err := server.EnsureSecretsKeyInDir(unsharedCfg.DataDir)
+	clear(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unshared, _ := open(unsharedCfg)
+	status, raw = request(unshared, "/v2/sandboxes", create)
+	if status != http.StatusBadRequest || !bytes.Contains(raw, []byte("secret resolution failed")) || len(observed) != 0 {
+		t.Fatalf("controller with an independent key did not fail closed: HTTP %d", status)
+	}
+}
 
 func setupClusterOpsFixture(t *testing.T, nodeIDs ...string) (string, string) {
 	t.Helper()

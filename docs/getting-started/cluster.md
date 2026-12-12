@@ -31,7 +31,7 @@ cellglen cluster init \
   --set-default-profile
 ```
 
-`cluster init` creates the Public CA (`tls/public-ca.{crt,key}`), Cluster Role CA (`tls/cluster-ca.{crt,key}`), controller leaf certificate (`tls/controller.{crt,key}`), `config/controller.json` (with `"defaultStorageMode": "none"`), `config/cellglen-controller.service`, and `client/{config.json,api-key,ca.crt,operator.crt,operator.key}`.
+`cluster init` creates the Public CA (`tls/public-ca.{crt,key}`), Cluster Role CA (`tls/cluster-ca.{crt,key}`), controller leaf certificate (`tls/controller.{crt,key}`), `config/controller.json` (with `"defaultStorageMode": "none"`), `config/cellglen-controller.service`, the private vault key (`data/secrets.key`, mode `0600`), and `client/{config.json,api-key,ca.crt,operator.crt,operator.key}`.
 
 ## 2. Generate worker bundles (`cluster node-bundle`)
 
@@ -125,7 +125,9 @@ cellglen cluster controller-bundle \
   --out /tmp/controller-replica.tar.gz
 ```
 
-Transfer to the replica controller host (with its own `0600` PostgreSQL DSN file in place) and join:
+The bundle contains the primary's private `data/secrets.key` so all controllers can decrypt the same vault. Transfer it securely, then remove the temporary copy after joining. Regenerate older controller bundles that lack this file. If an initialized primary is missing its key, restore the original from backup before bundling. If you set `CELLGLEN_SECRETS_KEY_FILE` on the primary, configure the same key in every controller's systemd environment; this override takes precedence over the bundled key.
+
+On the replica controller host, put its `0600` PostgreSQL DSN file in place and join:
 
 ```sh
 cellglen cluster join --bundle /tmp/controller-replica.tar.gz --dir /srv/cellglen-controller

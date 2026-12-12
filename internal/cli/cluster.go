@@ -59,7 +59,7 @@ Subcommands:
   cluster controller-bundle  --cluster-dir ABS_DIR --advertise HOST:PORT --out ABS_TAR_GZ [OPTIONS]
   cluster node-bundle        --cluster-dir ABS_DIR --node-id ID --advertise HOST:PORT --out ABS_TAR_GZ [OPTIONS]
   cluster gateway-bundle     --cluster-dir ABS_DIR --advertise HOST:PORT --out ABS_TAR_GZ [OPTIONS]
-  cluster join               --bundle FILE --dir ABS_DIR [--update] [--dry-run]
+  cluster join               --bundle FILE --dir ABS_DIR [--update [--replace-secrets-key]] [--dry-run]
   cluster status             --dir ABS_DIR
   cluster publish            --dir ABS_DIR [--force-offline-node ID] [--expected-revision N] [--dry-run]
   cluster node-remove        --cluster-dir ABS_DIR --node-id ID [--publish] [--force-offline] [--expected-revision N] [--dry-run]
@@ -149,9 +149,10 @@ const clusterControllerBundleHelp = `Usage: cellglen cluster controller-bundle [
 
 Sign a fresh per-replica Controller mTLS certificate using the primary
 Controller's Cluster Role CA (never copying any CA private key into the
-bundle), copy the public CA certificates, replica controller.json, and a
-hardened cellglen-controller.service unit into a private 0600 .tar.gz bundle
-ready for 'cellglen cluster join' on a replica controller host.
+bundle), and pack the public CA certificates, replica config and systemd unit,
+and the primary's data/secrets.key into a private 0600 .tar.gz bundle.
+Restore the original vault key before bundling an initialized primary whose
+key is missing. Transfer the bundle privately and remove temporary copies.
 
 Options:
   --cluster-dir ABS_DIR         Controller cluster directory from 'cluster init' (required)
@@ -192,14 +193,18 @@ Verify and extract a controller, node-agent, or data-gateway bundle produced by
 'cellglen cluster controller-bundle', 'node-bundle', or 'gateway-bundle'.
 Rejects symlinks, hardlinks, path traversal, unexpected entries, or CA private
 keys before touching the target directory. Rewrites internal paths cleanly if
---dir differs from the bundle's defaultDir.
+--dir differs from the bundle's defaultDir. Regenerate controller bundles
+that predate data/secrets.key with the current 'cluster controller-bundle'.
+Updates require existing Cluster Role CA trust and cannot add new roots.
 
 Options:
-  --bundle FILE    Path to the .tar.gz bundle file (required)
-  --dir ABS_DIR    Target deployment directory (required; must be empty/new unless --update)
-  --update         In-place refresh of config/*, tls/*, and bundle-manifest.json in an existing
-                   matching deployment directory (preserves state/, home/, templates/, data/)
-  --dry-run        Validate bundle and target directory without extracting files
+  --bundle FILE          Path to the .tar.gz bundle file (required)
+  --dir ABS_DIR          Target deployment directory (required; must be empty/new unless --update)
+  --update               In-place refresh of config, TLS, and bundle manifest; preserves runtime data
+                         except for explicitly replaced data/secrets.key on controller replicas
+  --replace-secrets-key  Allow replacing a different or invalid replica vault key (requires --update)
+                         Existing vault records are not re-encrypted
+  --dry-run              Validate and show the planned key action without extracting files
 `
 
 var clusterSlugRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
@@ -396,10 +401,11 @@ type clusterGatewayBundleResult struct {
 }
 
 type clusterJoinOptions struct {
-	bundle string
-	dir    string
-	update bool
-	dryRun bool
+	bundle            string
+	dir               string
+	update            bool
+	dryRun            bool
+	replaceSecretsKey bool
 }
 
 type clusterJoinResult struct {
@@ -417,6 +423,7 @@ type clusterJoinResult struct {
 	SystemdUnit         string   `json:"systemdUnit"`
 	Files               []string `json:"files"`
 	PendingIncarnations []string `json:"pendingIncarnations,omitempty"`
+	SecretsKeyAction    string   `json:"secretsKeyAction,omitempty"`
 	NextSteps           []string `json:"nextSteps"`
 }
 
@@ -563,7 +570,14 @@ func checkTargetDirDryRun(dir string) error {
 	return err
 }
 
-func verifyExistingJoinDir(dir string, incoming bundleManifest, incomingNodeCfg *nodeagent.Config, fileNames []string) (string, int) {
+func privateJoinSubdirs(role string) []string {
+	if role == "controller" {
+		return []string{"config", "tls", "data"}
+	}
+	return []string{"config", "tls"}
+}
+
+func verifyExistingJoinDir(dir string, incoming bundleManifest, incomingNodeCfg *nodeagent.Config, incomingCtrlCfg *server.Config, fileNames []string, files map[string][]byte) (string, int) {
 	parent := filepath.Dir(dir)
 	for cur := parent; ; cur = filepath.Dir(cur) {
 		st, err := os.Lstat(cur)
@@ -592,11 +606,7 @@ func verifyExistingJoinDir(dir string, incoming bundleManifest, incomingNodeCfg 
 		return "untrusted_target_parent", 2
 	}
 	manifestPath := filepath.Join(dir, "bundle-manifest.json")
-	mst, err := os.Lstat(manifestPath)
-	if err != nil || !mst.Mode().IsRegular() || mst.Mode()&os.ModeSymlink != 0 {
-		return "update_target_uninitialized", 2
-	}
-	raw, err := os.ReadFile(manifestPath)
+	raw, _, err := readJoinBackup(manifestPath, maxBundleEntryBytes)
 	if err != nil {
 		return "update_target_uninitialized", 2
 	}
@@ -609,6 +619,34 @@ func verifyExistingJoinDir(dir string, incoming bundleManifest, incomingNodeCfg 
 		(incoming.Role == "controller" && existing.ControllerIdentity != incoming.ControllerIdentity) ||
 		(incoming.Role == "data-gateway" && existing.GatewayIdentity != incoming.GatewayIdentity) {
 		return "bundle_identity_mismatch", 2
+	}
+	for _, sub := range privateJoinSubdirs(incoming.Role) {
+		subPath := filepath.Join(dir, sub)
+		if sst, err := os.Lstat(subPath); err == nil {
+			s, ok := sst.Sys().(*syscall.Stat_t)
+			mode := sst.Mode().Perm()
+			if !sst.IsDir() || !ok || s.Uid != uint32(os.Geteuid()) || mode&0022 != 0 || (sub == "data" && mode != 0700) {
+				return "untrusted_target_parent", 2
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "join_dir_failed", 1
+		}
+	}
+	for _, name := range fileNames {
+		dest := filepath.Join(dir, filepath.FromSlash(name))
+		if dst, err := os.Lstat(dest); err == nil {
+			if !trustedJoinFile(dst) {
+				return "untrusted_target_parent", 2
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "join_dir_failed", 1
+		}
+	}
+	// Incoming leaves were already validated against the bundle CA set.
+	// A subset of the installed roots therefore cannot authorize a new CA.
+	oldCA, caMode, err := readJoinBackup(filepath.Join(dir, "tls", "cluster-ca.crt"), maxBundleEntryBytes)
+	if err != nil || caMode&0022 != 0 || !joinCASubset(oldCA, files["tls/cluster-ca.crt"]) {
+		return "bundle_ca_mismatch", 2
 	}
 	if incoming.Role == "node-agent" && incomingNodeCfg != nil {
 		existingNodeCfgPath := filepath.Join(dir, "config", "node-agent.json")
@@ -623,24 +661,16 @@ func verifyExistingJoinDir(dir string, incoming bundleManifest, incomingNodeCfg 
 			}
 		}
 	}
-	for _, sub := range []string{"config", "tls"} {
-		subPath := filepath.Join(dir, sub)
-		if sst, err := os.Lstat(subPath); err == nil {
-			if !sst.IsDir() || sst.Mode()&os.ModeSymlink != 0 {
-				return "untrusted_target_parent", 2
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return "join_dir_failed", 1
+	if incoming.Role == "controller" && incomingCtrlCfg != nil {
+		existingCfg, err := server.Load(filepath.Join(dir, "config", "controller.json"))
+		if err != nil {
+			return "update_target_uninitialized", 2
 		}
-	}
-	for _, name := range fileNames {
-		dest := filepath.Join(dir, filepath.FromSlash(name))
-		if dst, err := os.Lstat(dest); err == nil {
-			if !dst.Mode().IsRegular() || dst.Mode()&os.ModeSymlink != 0 {
-				return "untrusted_target_parent", 2
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return "join_dir_failed", 1
+		if existingCfg.ClusterID != incomingCtrlCfg.ClusterID ||
+			existingCfg.ControllerIdentity != incomingCtrlCfg.ControllerIdentity ||
+			existingCfg.DataDir != incomingCtrlCfg.DataDir ||
+			existingCfg.PostgresSchema != incomingCtrlCfg.PostgresSchema {
+			return "bundle_custody_mismatch", 2
 		}
 	}
 	return "", 0
@@ -1066,6 +1096,11 @@ func executeClusterInit(opts clusterInitOptions) (clusterInitResult, string, str
 			return res, "init_dir_failed", "", 1
 		}
 	}
+	rawSecretsKey, err := server.EnsureSecretsKeyInDir(dataDir)
+	clear(rawSecretsKey)
+	if err != nil {
+		return res, "write_failed", "", 1
+	}
 
 	// Generate separate Public CA (for gateway public TLS) and Cluster Role CA (internal mTLS).
 	// CAs live 10 years (min 3650d) so 1-year leaf certs can be renewed cleanly without replacing trust roots.
@@ -1196,6 +1231,11 @@ func executeClusterInit(opts clusterInitOptions) (clusterInitResult, string, str
 		return res, "self_check_failed", "", 1
 	}
 	if _, err := nodeagent.ServerTLS(*loadedCfg.TLS); err != nil {
+		return res, "self_check_failed", "", 1
+	}
+	k, err := server.ReadPrivateSecretsKey(filepath.Join(dataDir, "secrets.key"))
+	clear(k)
+	if err != nil {
 		return res, "self_check_failed", "", 1
 	}
 
@@ -2020,6 +2060,9 @@ func executeClusterControllerBundle(opts clusterControllerBundleOptions) (cluste
 	if controllerCfg.ClusterID != state.ClusterID || controllerCfg.ControllerIdentity != state.ControllerIdentity {
 		return res, "invalid_cluster_dir", "", 2
 	}
+	if !isCanonicalAbs(controllerCfg.DataDir) {
+		return res, "invalid_secrets_key", "controller dataDir must be a canonical absolute path", 2
+	}
 
 	clusterCACert, clusterCAKey, clusterCACertPEM, err := loadCA(
 		filepath.Join(opts.clusterDir, "tls", "cluster-ca.crt"),
@@ -2122,6 +2165,26 @@ func executeClusterControllerBundle(opts clusterControllerBundleOptions) (cluste
 	}
 	manifestBytes = append(manifestBytes, '\n')
 
+	rawSecretsKey, err := server.ReadPrivateSecretsKeyInDir(controllerCfg.DataDir)
+	if errors.Is(err, os.ErrNotExist) {
+		for _, name := range []string{"postgres-state.json", "secrets.sqlite", "policy.sqlite"} {
+			if _, statErr := os.Lstat(filepath.Join(controllerCfg.DataDir, name)); statErr == nil {
+				return res, "missing_secrets_key", "data/secrets.key is missing on an initialized controller; restore the original 0600 key from backup or securely install a 0600 copy of the original key managed by CELLGLEN_SECRETS_KEY_FILE before generating replica bundles", 2
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				return res, "invalid_secrets_key", "cannot determine whether the controller dataDir is initialized", 2
+			}
+		}
+		rawSecretsKey, err = server.EnsureSecretsKeyInDir(controllerCfg.DataDir)
+	}
+	defer clear(rawSecretsKey)
+	if err != nil {
+		return res, "invalid_secrets_key", err.Error(), 2
+	}
+	secretsKeyBytes := make([]byte, hex.EncodedLen(len(rawSecretsKey))+1)
+	defer clear(secretsKeyBytes)
+	n := hex.Encode(secretsKeyBytes, rawSecretsKey)
+	secretsKeyBytes[n] = '\n'
+
 	bundleTarGz, err := buildDeterministicTarGz([]tarEntry{
 		{name: "bundle-manifest.json", data: manifestBytes, mode: 0600},
 		{name: "tls/cluster-ca.crt", data: clusterCACertPEM, mode: 0644},
@@ -2130,7 +2193,9 @@ func executeClusterControllerBundle(opts clusterControllerBundleOptions) (cluste
 		{name: "tls/controller.key", data: ctrlKeyPEM, mode: 0600},
 		{name: "config/controller.json", data: replicaBytes, mode: 0600},
 		{name: "config/cellglen-controller.service", data: unitBytes, mode: 0600},
+		{name: "data/secrets.key", data: secretsKeyBytes, mode: 0600},
 	})
+	defer clear(bundleTarGz)
 	if err != nil {
 		return res, "bundle_pack_failed", "", 1
 	}
@@ -2456,12 +2521,16 @@ func parseClusterJoinArgs(args []string) (clusterJoinOptions, helpKind, error) {
 	f.StringVar(&o.bundle, "bundle", "", "")
 	f.StringVar(&o.dir, "dir", "", "")
 	f.BoolVar(&o.update, "update", false, "")
+	f.BoolVar(&o.replaceSecretsKey, "replace-secrets-key", false, "")
 	f.BoolVar(&o.dryRun, "dry-run", false, "")
 	if err := f.Parse(args); err != nil {
 		return o, helpNone, flagParseHint(err)
 	}
 	if f.NArg() != 0 {
 		return o, helpNone, hintErr("unexpected positional argument")
+	}
+	if o.replaceSecretsKey && !o.update {
+		return o, helpNone, hintErr("--replace-secrets-key requires --update")
 	}
 	if o.bundle == "" || strings.ContainsAny(o.bundle, "\x00\r\n") || !isCanonicalAbs(o.dir) {
 		return o, helpNone, hintErr("--bundle and absolute --dir are required")
@@ -2526,6 +2595,15 @@ var controllerBundleAllowedFiles = map[string]os.FileMode{
 	"tls/controller.key":                 0600,
 	"config/controller.json":             0600,
 	"config/cellglen-controller.service": 0600,
+	"data/secrets.key":                   0600,
+}
+
+func clearBundleKeys(files map[string][]byte) {
+	for name, data := range files {
+		if name == "data/secrets.key" || (strings.HasPrefix(name, "tls/") && strings.HasSuffix(name, ".key")) {
+			clear(data)
+		}
+	}
 }
 
 func readAndValidateBundle(bundlePath string) (bundleManifest, map[string][]byte, map[string]os.FileMode, string, int) {
@@ -2554,6 +2632,12 @@ func readAndValidateBundle(bundlePath string) (bundleManifest, map[string][]byte
 
 	tr := tar.NewReader(gz)
 	files := make(map[string][]byte, 10)
+	valid := false
+	defer func() {
+		if !valid {
+			clearBundleKeys(files)
+		}
+	}()
 	var totalBytes int64
 	entryCount := 0
 
@@ -2585,15 +2669,15 @@ func readAndValidateBundle(bundlePath string) (bundleManifest, map[string][]byte
 		if hdr.Size < 0 || hdr.Size > maxBundleEntryBytes {
 			return manifest, nil, nil, "invalid_bundle", 2
 		}
-		data, err := io.ReadAll(io.LimitReader(tr, maxBundleEntryBytes+1))
-		if err != nil || int64(len(data)) > maxBundleEntryBytes || int64(len(data)) != hdr.Size {
-			return manifest, nil, nil, "invalid_bundle", 2
-		}
-		totalBytes += int64(len(data))
+		totalBytes += hdr.Size
 		if totalBytes > maxBundleUncompressedBytes {
 			return manifest, nil, nil, "invalid_bundle", 2
 		}
+		data := make([]byte, hdr.Size)
 		files[hdr.Name] = data
+		if _, err := io.ReadFull(tr, data); err != nil {
+			return manifest, nil, nil, "invalid_bundle", 2
+		}
 	}
 
 	rawManifest, ok := files["bundle-manifest.json"]
@@ -2625,6 +2709,20 @@ func readAndValidateBundle(bundlePath string) (bundleManifest, map[string][]byte
 		return manifest, nil, nil, "invalid_bundle_manifest", 2
 	}
 
+	if manifest.Role == "controller" && len(files) == len(allow)-1 {
+		if _, hasKey := files[bundledSecretsKey]; !hasKey {
+			legacy := true
+			for name := range allow {
+				if _, ok := files[name]; name != bundledSecretsKey && !ok {
+					legacy = false
+					break
+				}
+			}
+			if legacy {
+				return manifest, nil, nil, "legacy_controller_bundle", 2
+			}
+		}
+	}
 	if len(files) != len(allow) {
 		return manifest, nil, nil, "unexpected_bundle_contents", 2
 	}
@@ -2633,6 +2731,7 @@ func readAndValidateBundle(bundlePath string) (bundleManifest, map[string][]byte
 			return manifest, nil, nil, "unexpected_bundle_contents", 2
 		}
 	}
+	valid = true
 	return manifest, files, allow, "", 0
 }
 
@@ -2820,8 +2919,11 @@ func executeClusterJoin(opts clusterJoinOptions) (clusterJoinResult, string, int
 	if code != "" {
 		return res, code, exit
 	}
+	defer clearBundleKeys(files)
 
-	// Verify non-CA leaf certs & keypairs against their respective CAs BEFORE writing anything to disk.
+	// Verify TLS material and the controller vault key before writing anything to disk.
+	var incomingKey []byte
+	defer func() { clear(incomingKey) }()
 	switch manifest.Role {
 	case "node-agent":
 		if err := verifyLeafCertAgainstCA(files["tls/node.crt"], files["tls/node.key"], files["tls/cluster-ca.crt"], manifest.NodeID, x509.ExtKeyUsageServerAuth); err != nil {
@@ -2838,6 +2940,11 @@ func executeClusterJoin(opts clusterJoinOptions) (clusterJoinResult, string, int
 			return res, "invalid_bundle_tls", 2
 		}
 	case "controller":
+		var err error
+		incomingKey, err = server.ParseSecretsKeyBytes(files[bundledSecretsKey])
+		if err != nil {
+			return res, "invalid_bundle_secrets_key", 2
+		}
 		if err := verifyLeafCertAgainstCA(files["tls/controller.crt"], files["tls/controller.key"], files["tls/cluster-ca.crt"], manifest.ControllerIdentity, x509.ExtKeyUsageServerAuth); err != nil {
 			return res, "invalid_bundle_tls", 2
 		}
@@ -3073,7 +3180,7 @@ func executeClusterJoin(opts clusterJoinOptions) (clusterJoinResult, string, int
 		case "controller":
 			nextSteps = []string{
 				fmt.Sprintf("Run read-only readiness check: cellglen doctor --dir %s", opts.dir),
-				"Restart replica controller to load refreshed config/TLS: sudo cellglen service restart --name controller",
+				"Restart replica controller to load refreshed config, TLS, and vault key: sudo cellglen service restart --name controller",
 			}
 		default:
 			nextSteps = []string{
@@ -3101,189 +3208,137 @@ func executeClusterJoin(opts clusterJoinOptions) (clusterJoinResult, string, int
 		NextSteps:           nextSteps,
 	}
 
-	var updateRollback func()
+	if manifest.Role == "controller" {
+		res.SecretsKeyAction = "installed"
+	}
+	selfCheck := func() error { return verifyJoinedDeployment(manifest.Role, opts.dir, cfgFile) }
 	if opts.update {
-		var incomingNodePtr *nodeagent.Config
-		if manifest.Role == "node-agent" {
-			incomingNodePtr = &nodeCfg
-		}
-		if code, exit := verifyExistingJoinDir(opts.dir, manifest, incomingNodePtr, fileNames); code != "" {
+		if code, exit := verifyExistingJoinDir(opts.dir, manifest, &nodeCfg, &ctrlCfg, fileNames, files); code != "" {
 			return res, code, exit
 		}
+		if manifest.Role == "controller" {
+			action, code := planJoinSecretsKey(opts, incomingKey)
+			res.SecretsKeyAction = action
+			if code != "" {
+				return res, code, 2
+			}
+		}
 		if opts.dryRun {
 			return res, "", 0
 		}
-		for _, sub := range []string{"config", "tls"} {
-			subPath := filepath.Join(opts.dir, sub)
-			if _, err := os.Lstat(subPath); errors.Is(err, os.ErrNotExist) {
-				if err := createExactDir(subPath, 0700); err != nil {
-					return res, "join_dir_failed", 1
-				}
-			}
+		code, exit := applyJoinUpdate(opts.dir, manifest.Role, res.SecretsKeyAction, fileNames, files, modes, selfCheck)
+		return res, code, exit
+	}
+	prepare := prepareEmptyTargetDir
+	if opts.dryRun {
+		prepare = checkTargetDirDryRun
+	}
+	if err := prepare(opts.dir); err != nil {
+		if errors.Is(err, errTargetNotEmpty) {
+			return res, "target_dir_not_empty", 2
 		}
-		type joinBackup struct {
-			dest string
-			mode os.FileMode
-			data []byte
-			had  bool
+		if errors.Is(err, errUnsafeParent) {
+			return res, "untrusted_target_parent", 2
 		}
-		backups := make([]joinBackup, 0, len(fileNames))
-		for _, name := range fileNames {
-			dest := filepath.Join(opts.dir, filepath.FromSlash(name))
-			if prev, err := os.ReadFile(dest); err == nil {
-				backups = append(backups, joinBackup{dest: dest, mode: modes[name], data: prev, had: true})
-			} else if errors.Is(err, os.ErrNotExist) {
-				backups = append(backups, joinBackup{dest: dest, mode: modes[name], had: false})
-			} else {
-				return res, "read_failed", 1
-			}
-		}
-		updateRollback = func() {
-			for _, bk := range backups {
-				if bk.had {
-					_ = writeAtomicFile(bk.dest, bk.data, bk.mode)
-				} else {
-					_ = os.Remove(bk.dest)
-				}
-			}
-		}
-		for _, name := range fileNames {
-			dest := filepath.Join(opts.dir, filepath.FromSlash(name))
-			if err := writeAtomicFile(dest, files[name], modes[name]); err != nil {
-				updateRollback()
-				return res, "write_failed", 1
-			}
-		}
-	} else {
-		if opts.dryRun {
-			if err := checkTargetDirDryRun(opts.dir); err != nil {
-				if errors.Is(err, errTargetNotEmpty) {
-					return res, "target_dir_not_empty", 2
-				}
-				if errors.Is(err, errUnsafeParent) {
-					return res, "untrusted_target_parent", 2
-				}
-				return res, "join_dir_failed", 1
-			}
-			return res, "", 0
-		}
+		return res, "join_dir_failed", 1
+	}
+	if opts.dryRun {
+		return res, "", 0
+	}
 
-		if err := prepareEmptyTargetDir(opts.dir); err != nil {
-			if errors.Is(err, errTargetNotEmpty) {
-				return res, "target_dir_not_empty", 2
-			}
-			if errors.Is(err, errUnsafeParent) {
-				return res, "untrusted_target_parent", 2
-			}
+	subdirs := privateJoinSubdirs(manifest.Role)
+	if manifest.Role == "node-agent" {
+		subdirs = append(subdirs, "state", "resources", "home")
+	}
+	for _, sub := range subdirs {
+		if err := createExactDir(filepath.Join(opts.dir, sub), 0700); err != nil {
 			return res, "join_dir_failed", 1
 		}
-
-		subdirs := []struct {
-			rel  string
-			mode os.FileMode
-		}{
-			{"config", 0700},
-			{"tls", 0700},
-		}
-		if manifest.Role == "controller" {
-			subdirs = append(subdirs, struct {
-				rel  string
-				mode os.FileMode
-			}{"data", 0700})
-		}
-		if manifest.Role == "node-agent" {
-			subdirs = append(subdirs,
-				struct {
-					rel  string
-					mode os.FileMode
-				}{"state", 0700},
-				struct {
-					rel  string
-					mode os.FileMode
-				}{"resources", 0700},
-				struct {
-					rel  string
-					mode os.FileMode
-				}{"home", 0700},
-				struct {
-					rel  string
-					mode os.FileMode
-				}{"templates", 0755},
-			)
-		}
-		for _, d := range subdirs {
-			if err := createExactDir(filepath.Join(opts.dir, d.rel), d.mode); err != nil {
-				return res, "join_dir_failed", 1
-			}
-		}
-
-		for _, name := range fileNames {
-			dest := filepath.Join(opts.dir, filepath.FromSlash(name))
-			if err := writeNewFile(dest, files[name], modes[name]); err != nil {
-				return res, "write_failed", 1
-			}
+	}
+	if manifest.Role == "node-agent" {
+		if err := createExactDir(filepath.Join(opts.dir, "templates"), 0755); err != nil {
+			return res, "join_dir_failed", 1
 		}
 	}
 
-	// Post-extraction self-verification using the real daemon loaders and TLS constructors.
-	failSelfCheck := func() (clusterJoinResult, string, int) {
-		if updateRollback != nil {
-			updateRollback()
+	for _, name := range fileNames {
+		dest := filepath.Join(opts.dir, filepath.FromSlash(name))
+		var err error
+		if name == bundledSecretsKey {
+			_, err = store.PublishSecretsKeyFile(filepath.Dir(dest), files[name])
+		} else {
+			err = writeNewFile(dest, files[name], modes[name])
 		}
+		if err != nil {
+			return res, "write_failed", 1
+		}
+	}
+
+	if err := selfCheck(); err != nil {
 		return res, "self_check_failed", 1
 	}
-	switch manifest.Role {
+	return res, "", 0
+}
+
+// verifyJoinedDeployment uses the real daemon loaders and TLS constructors.
+func verifyJoinedDeployment(role, dir, cfgFile string) error {
+	switch role {
 	case "node-agent":
 		loaded, err := nodeagent.Load(cfgFile)
 		if err != nil {
-			return failSelfCheck()
+			return err
 		}
 		if _, err := nodeagent.NormalizeConfigFields(loaded, false); err != nil {
-			return failSelfCheck()
+			return err
 		}
 		if _, err := nodeagent.ServerTLS(loaded.TLS); err != nil {
-			return failSelfCheck()
+			return err
 		}
 		if _, err := nodeagent.ClientTLS(loaded.TLS, loaded.ID); err != nil {
-			return failSelfCheck()
+			return err
 		}
-		rawHelper, err := os.ReadFile(filepath.Join(opts.dir, "config", "vmm-helper.json"))
+		rawHelper, err := os.ReadFile(filepath.Join(dir, "config", "vmm-helper.json"))
 		if err != nil {
-			return failSelfCheck()
+			return err
 		}
 		if _, err := firecracker.DecodeJailConfig(rawHelper); err != nil {
-			return failSelfCheck()
+			return err
 		}
 	case "data-gateway":
 		loaded, err := datagateway.Load(cfgFile)
 		if err != nil {
-			return failSelfCheck()
+			return err
 		}
 		gw, err := datagateway.New(loaded)
 		if err != nil {
-			return failSelfCheck()
+			return err
 		}
 		_ = gw.Close()
 	case "controller":
+		k, err := server.ReadPrivateSecretsKey(filepath.Join(dir, bundledSecretsKey))
+		clear(k)
+		if err != nil {
+			return err
+		}
 		loaded, err := server.Load(cfgFile)
 		if err != nil {
-			return failSelfCheck()
+			return err
 		}
 		if _, err := server.NormalizeConfigFields(loaded); err != nil {
-			return failSelfCheck()
+			return err
 		}
 		if loaded.TLS == nil {
-			return failSelfCheck()
+			return errors.New("missing controller TLS")
 		}
 		if _, err := nodeagent.ServerTLS(*loaded.TLS); err != nil {
-			return failSelfCheck()
+			return err
 		}
 		if _, err := nodeagent.ClientTLS(*loaded.TLS, loaded.ControllerIdentity); err != nil {
-			return failSelfCheck()
+			return err
 		}
 	}
 
-	return res, "", 0
+	return nil
 }
 
 func runCluster(ctx context.Context, args []string, mode string, out, diag io.Writer) int {
@@ -3442,7 +3497,7 @@ func runClusterWithEnv(ctx context.Context, args []string, mode string, out, dia
 		}
 		res, code, exit := executeClusterJoin(opts)
 		if code != "" {
-			return emit("cluster join", nil, code, "", exit)
+			return emit("cluster join", nil, code, clusterJoinErrorHint(code), exit)
 		}
 		return emit("cluster join", res, "", "", 0)
 
@@ -3655,6 +3710,15 @@ func writeClusterJoinTable(out io.Writer, res clusterJoinResult) error {
 	}
 	fmt.Fprintf(&b, "  config file:     %s\n", res.ConfigFile)
 	fmt.Fprintf(&b, "  systemd unit:    %s\n", res.SystemdUnit)
+	if res.SecretsKeyAction != "" {
+		fmt.Fprintf(&b, "  data/secrets.key: %s\n", res.SecretsKeyAction)
+		if res.SecretsKeyAction == "replaced" {
+			fmt.Fprintln(&b, "  Warning: existing vault records are not re-encrypted.")
+			if res.DryRun {
+				fmt.Fprintln(&b, "  Applying this replacement requires --replace-secrets-key.")
+			}
+		}
+	}
 	if res.PathsRewritten {
 		fmt.Fprintf(&b, "  paths rewritten: %s -> %s\n", res.DefaultDir, res.Dir)
 	}

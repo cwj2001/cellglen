@@ -7,7 +7,10 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -21,6 +24,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/deploymentcheck"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/server"
+	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
@@ -166,6 +170,25 @@ func TestClusterEndToEndLifecycleDeploymentCheckAndLiveTLS(t *testing.T) {
 	}
 	clusterCAKeyBytes, _ := os.ReadFile(filepath.Join(ctrlDir, "tls", "cluster-ca.key"))
 	publicCAKeyBytes, _ := os.ReadFile(filepath.Join(ctrlDir, "tls", "public-ca.key"))
+	vaultKey, err := server.ReadPrivateSecretsKey(filepath.Join(ctrlDir, "data", "secrets.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(vaultKey)
+	vaultHex := make([]byte, hex.EncodedLen(len(vaultKey)))
+	hex.Encode(vaultHex, vaultKey)
+	defer clear(vaultHex)
+	if bytes.Contains(out.Bytes(), vaultHex) || bytes.Contains(diag.Bytes(), vaultHex) {
+		t.Fatal("cluster init exposed the vault key")
+	}
+	checkNoVaultKey := func(entries map[string][]byte) {
+		t.Helper()
+		for name, data := range entries {
+			if name == "data/secrets.key" || bytes.Contains(data, vaultHex) || bytes.Contains(data, vaultKey) {
+				t.Fatalf("vault key leaked into bundle entry %q", name)
+			}
+		}
+	}
 
 	// 3. gateway-bundle before any nodes must fail cleanly.
 	gwBundle0 := filepath.Join(root, "gw-early.tar.gz")
@@ -235,6 +258,8 @@ func TestClusterEndToEndLifecycleDeploymentCheckAndLiveTLS(t *testing.T) {
 
 	// Verify node bundle tar contains ZERO CA private keys and ZERO CA key bytes.
 	w1Entries := inspectTarEntries(t, w1Bundle)
+	checkNoVaultKey(w1Entries)
+	checkNoVaultKey(inspectTarEntries(t, w2Bundle))
 	for name, data := range w1Entries {
 		if isCAKeyPath(name) || bytes.Contains(data, clusterCAKeyBytes) || bytes.Contains(data, publicCAKeyBytes) {
 			t.Fatalf("CA private key leaked into node bundle entry %q", name)
@@ -285,6 +310,8 @@ func TestClusterEndToEndLifecycleDeploymentCheckAndLiveTLS(t *testing.T) {
 
 	// Verify gateway bundle tar contains ZERO CA private keys and ZERO CA key bytes.
 	gwEntries := inspectTarEntries(t, gwBundle)
+	checkNoVaultKey(gwEntries)
+	checkNoVaultKey(inspectTarEntries(t, gwPendingBundle))
 	for name, data := range gwEntries {
 		if isCAKeyPath(name) || bytes.Contains(data, clusterCAKeyBytes) || bytes.Contains(data, publicCAKeyBytes) {
 			t.Fatalf("CA private key leaked into gateway bundle entry %q", name)
@@ -901,6 +928,570 @@ func TestClusterJoinRejectsMaliciousAndMalformedBundles(t *testing.T) {
 	}
 }
 
+func TestClusterControllerVaultKeyProvisioning(t *testing.T) {
+	const entry = "data/secrets.key"
+	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	primary := filepath.Join(root, "primary")
+	replica := filepath.Join(root, "replica")
+	dsn := filepath.Join(root, "pg.dsn")
+	write := func(t *testing.T, path string, data []byte, mode os.FileMode) {
+		t.Helper()
+		if err := os.WriteFile(path, data, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(t *testing.T, path string) []byte {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	remove := func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write(t, dsn, []byte("postgres://cellglen@127.0.0.1:5432/cellglen?sslmode=disable\n"), 0600)
+	t.Setenv("CELLGLEN_SECRETS_KEY_FILE", filepath.Join(root, "unavailable-override"))
+	ctx := context.Background()
+	cluster := func(t *testing.T, wantExit int, wantCode string, args ...string) json.RawMessage {
+		t.Helper()
+		var out, diag bytes.Buffer
+		exit := runCluster(ctx, args, "json", &out, &diag)
+		if exit != wantExit || (wantCode != "" && !strings.Contains(out.String(), `"`+wantCode+`"`)) {
+			t.Fatalf("cluster %s: exit=%d output=%s, want exit=%d code=%s", args[0], exit, &out, wantExit, wantCode)
+		}
+		var r struct{ Data json.RawMessage }
+		if err := json.Unmarshal(out.Bytes(), &r); err != nil {
+			t.Fatal(err)
+		}
+		return r.Data
+	}
+	doctor := func(t *testing.T, dir, checkName string, wantExit int, wantStatus string, forbidden []byte) doctorCheck {
+		t.Helper()
+		var out, diag bytes.Buffer
+		exit := runDoctor(ctx, []string{"--dir", dir}, "json", &out, &diag)
+		if len(forbidden) > 0 && (bytes.Contains(out.Bytes(), forbidden) || bytes.Contains(diag.Bytes(), forbidden)) {
+			t.Fatal("doctor exposed the vault key file contents")
+		}
+		var response struct{ Data doctorResult }
+		if err := json.Unmarshal(out.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+		if exit != wantExit || response.Data.Role != "controller" {
+			t.Fatalf("doctor exit=%d, want %d; result=%+v", exit, wantExit, response.Data)
+		}
+		for _, c := range response.Data.Checks {
+			if c.Name != checkName {
+				continue
+			}
+			if c.Status != wantStatus || c.Required != (wantStatus != "warn") {
+				t.Fatalf("vault key check = %+v, want %s", c, wantStatus)
+			}
+			if c.Status == "warn" && (!strings.Contains(c.Detail, "CELLGLEN_SECRETS_KEY_FILE") || !strings.Contains(c.Fix, "controller-bundle")) {
+				t.Fatal("missing-key warning did not describe how HA replicas can share a vault key")
+			}
+			return c
+		}
+		t.Fatalf("doctor did not report %s", checkName)
+		return doctorCheck{}
+	}
+	readKeyFile := func(t *testing.T, dir string) []byte {
+		t.Helper()
+		path := filepath.Join(dir, entry)
+		k, err := server.ReadPrivateSecretsKey(path)
+		defer clear(k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data := read(t, path)
+		if len(data) != 65 || data[64] != '\n' || string(data[:64]) != hex.EncodeToString(k) {
+			t.Fatal("expected canonical hexadecimal vault key on disk")
+		}
+		return data
+	}
+
+	cluster(t, 0, "", "init", "--dir", primary, "--advertise", "127.0.0.1:8443", "--postgres-dsn-file", dsn)
+	bundle := filepath.Join(root, "replica.tar.gz")
+	makeBundle := func(t *testing.T, wantExit int, code, dest string) {
+		t.Helper()
+		cluster(t, wantExit, code, "controller-bundle", "--cluster-dir", primary, "--advertise", "127.0.0.2:8443", "--out", dest)
+	}
+	makeBundle(t, 0, "", bundle)
+	primaryKey := readKeyFile(t, primary)
+	defer clear(primaryKey)
+	entries := inspectTarEntries(t, bundle)
+	defer clearBundleKeys(entries)
+	if !bytes.Equal(entries[entry], primaryKey) {
+		t.Fatal("controller bundle does not contain the primary vault key")
+	}
+
+	assertAction := func(t *testing.T, data json.RawMessage, want string) {
+		t.Helper()
+		var r clusterJoinResult
+		if err := json.Unmarshal(data, &r); err != nil || r.SecretsKeyAction != want {
+			t.Fatalf("join action=%q, want %q (err=%v)", r.SecretsKeyAction, want, err)
+		}
+	}
+	cluster(t, 2, "invalid_arguments", "join", "--bundle", bundle, "--dir", replica, "--replace-secrets-key")
+	assertAction(t, cluster(t, 0, "", "join", "--bundle", bundle, "--dir", replica), "installed")
+	checkReplicaKey := func(t *testing.T) {
+		t.Helper()
+		got := readKeyFile(t, replica)
+		defer clear(got)
+		if !bytes.Equal(got, primaryKey) {
+			t.Fatal("replica vault key does not match the primary")
+		}
+	}
+	checkReplicaKey(t)
+	t.Setenv("CELLGLEN_SECRETS_KEY_FILE", "")
+	doctor(t, replica, "secrets_vault_key", 0, "pass", bytes.TrimSpace(primaryKey))
+	assertAction(t, cluster(t, 0, "", "join", "--bundle", bundle, "--dir", replica, "--update"), "unchanged")
+
+	t.Run("update migrates legacy replica", func(t *testing.T) {
+		keyPath := filepath.Join(replica, entry)
+		dataDir := filepath.Dir(keyPath)
+		runtimePath := filepath.Join(dataDir, "runtime")
+		runtime := []byte("runtime data is not managed by bundles")
+		write(t, runtimePath, runtime, 0600)
+		defer remove(t, runtimePath)
+		write(t, keyPath, bytes.Repeat([]byte{'R'}, 32), 0600)
+
+		tampered := make([]tarEntry, 0, len(entries))
+		for name, data := range entries {
+			if name == entry {
+				data = []byte("invalid key data")
+			}
+			tampered = append(tampered, tarEntry{name: name, data: data, mode: int64(controllerBundleAllowedFiles[name])})
+		}
+		corrupt, err := buildDeterministicTarGz(tampered)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clear(corrupt)
+		corruptBundle := filepath.Join(root, "corrupt.tar.gz")
+		write(t, corruptBundle, corrupt, 0600)
+
+		type snapshot struct {
+			info os.FileInfo
+			data []byte
+		}
+		before := make(map[string]snapshot, len(entries))
+		for name := range entries {
+			path := filepath.Join(replica, name)
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := read(t, path)
+			defer clear(data)
+			before[path] = snapshot{info, data}
+		}
+		cluster(t, 2, "invalid_bundle_secrets_key", "join", "--bundle", corruptBundle, "--dir", replica, "--update")
+		cluster(t, 2, "secrets_key_mismatch", "join", "--bundle", bundle, "--dir", replica, "--update")
+		assertAction(t, cluster(t, 0, "", "join", "--bundle", bundle, "--dir", replica, "--update", "--dry-run"), "replaced")
+		var plan, diag bytes.Buffer
+		exit := runCluster(ctx, []string{"join", "--bundle", bundle, "--dir", replica, "--update", "--dry-run"}, "table", &plan, &diag)
+		if exit != 0 || !strings.Contains(plan.String(), "--replace-secrets-key") || !strings.Contains(plan.String(), "not re-encrypted") {
+			t.Fatalf("dry-run did not explain key replacement: %s %s", &plan, &diag)
+		}
+		for path, previous := range before {
+			info, err := os.Stat(path)
+			data := read(t, path)
+			same := bytes.Equal(data, previous.data)
+			clear(data)
+			if err != nil || !same || !os.SameFile(info, previous.info) || info.Mode() != previous.info.Mode() {
+				t.Fatalf("rejected bundle touched %s (err=%v)", path, err)
+			}
+		}
+
+		if err := os.Chmod(dataDir, 0750); err != nil {
+			t.Fatal(err)
+		}
+		cluster(t, 2, "untrusted_target_parent", "join", "--bundle", bundle, "--dir", replica, "--update")
+		if err := os.Chmod(dataDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		assertAction(t, cluster(t, 0, "", "join", "--bundle", bundle, "--dir", replica, "--update", "--replace-secrets-key"), "replaced")
+		checkReplicaKey(t)
+		if !bytes.Equal(read(t, runtimePath), runtime) {
+			t.Fatal("controller update modified unrelated runtime data")
+		}
+	})
+
+	t.Run("update creates missing data directory", func(t *testing.T) {
+		remove(t, filepath.Join(replica, entry))
+		remove(t, filepath.Join(replica, "data"))
+		assertAction(t, cluster(t, 0, "", "join", "--bundle", bundle, "--dir", replica, "--update"), "installed")
+		checkReplicaKey(t)
+		info, err := os.Stat(filepath.Join(replica, "data"))
+		if err != nil || info.Mode().Perm() != 0700 {
+			t.Fatalf("update did not recreate a private data dir: info=%v err=%v", info, err)
+		}
+	})
+
+	t.Run("invalid and linked keys", func(t *testing.T) {
+		path := filepath.Join(replica, entry)
+		if err := os.Chmod(path, 0644); err != nil {
+			t.Fatal(err)
+		}
+		doctor(t, replica, "secrets_vault_key", 1, "fail", bytes.TrimSpace(primaryKey))
+		if err := os.Chmod(path, 0600); err != nil {
+			t.Fatal(err)
+		}
+		hardlink := filepath.Join(root, "hardlinked-key")
+		if err := os.Link(path, hardlink); err != nil {
+			t.Fatal(err)
+		}
+		doctor(t, replica, "secrets_vault_key", 1, "fail", bytes.TrimSpace(primaryKey))
+		cluster(t, 2, "untrusted_target_parent", "join", "--bundle", bundle, "--dir", replica, "--update", "--replace-secrets-key")
+		remove(t, hardlink)
+		dataDir := filepath.Dir(path)
+		if err := os.Chmod(dataDir, 0500); err != nil {
+			t.Fatal(err)
+		}
+		doctor(t, replica, "controller_data_dir", 1, "fail", bytes.TrimSpace(primaryKey))
+		if err := os.Chmod(dataDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+
+		malformed := []byte("invalid private vault key")
+		write(t, path, malformed, 0600)
+		doctor(t, replica, "secrets_vault_key", 1, "fail", malformed)
+		cluster(t, 2, "invalid_existing_secrets_key", "join", "--bundle", bundle, "--dir", replica, "--update")
+		assertAction(t, cluster(t, 0, "", "join", "--bundle", bundle, "--dir", replica, "--update", "--replace-secrets-key"), "replaced")
+
+		remove(t, path)
+		doctor(t, replica, "secrets_vault_key", 1, "fail", nil)
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("doctor provisioned a missing key: %v", err)
+		}
+		if err := os.Symlink(filepath.Join(primary, entry), path); err != nil {
+			t.Fatal(err)
+		}
+		cluster(t, 2, "untrusted_target_parent", "join", "--bundle", bundle, "--dir", replica, "--update", "--replace-secrets-key")
+		remove(t, path)
+	})
+
+	t.Run("doctor validates the effective override", func(t *testing.T) {
+		path := filepath.Join(replica, entry)
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		t.Setenv("CELLGLEN_SECRETS_KEY_FILE", " "+filepath.Join(primary, entry)+" ")
+		c := doctor(t, replica, "secrets_vault_key", 0, "pass", bytes.TrimSpace(primaryKey))
+		if !strings.Contains(c.Detail, "CELLGLEN_SECRETS_KEY_FILE") || !strings.Contains(c.Detail, "systemd") {
+			t.Fatalf("doctor did not identify the effective override: %+v", c)
+		}
+		write(t, path, []byte("bad fallback"), 0600)
+		doctor(t, replica, "secrets_vault_key", 0, "pass", bytes.TrimSpace(primaryKey))
+		write(t, path, primaryKey, 0600)
+		t.Setenv("CELLGLEN_SECRETS_KEY_FILE", filepath.Join(root, "missing-override"))
+		doctor(t, replica, "secrets_vault_key", 1, "fail", bytes.TrimSpace(primaryKey))
+	})
+
+	t.Run("doctor never prints a key mistaken for a path", func(t *testing.T) {
+		for _, tc := range []struct{ key, detail string }{
+			{strings.Repeat("ad", 32), "must use a canonical absolute path"},
+			{"/" + strings.Repeat("ad", 15) + "a", "missing"},
+		} {
+			t.Setenv("CELLGLEN_SECRETS_KEY_FILE", tc.key)
+			for _, mode := range []string{"json", "table"} {
+				var out, diag bytes.Buffer
+				exit := runDoctor(ctx, []string{"--dir", replica}, mode, &out, &diag)
+				if strings.Contains(out.String(), tc.key) || strings.Contains(diag.String(), tc.key) {
+					t.Fatalf("doctor %s output disclosed the override value", mode)
+				}
+				if exit != 1 || !strings.Contains(out.String(), "CELLGLEN_SECRETS_KEY_FILE") || !strings.Contains(out.String(), tc.detail) {
+					t.Fatalf("doctor %s did not diagnose the invalid override safely (exit=%d)", mode, exit)
+				}
+			}
+		}
+	})
+
+	t.Run("update preserves controller custody", func(t *testing.T) {
+		path := filepath.Join(replica, "config", "controller.json")
+		original := read(t, path)
+		defer write(t, path, original, 0600)
+		for _, change := range []func(*server.Config){
+			func(c *server.Config) { c.ClusterID = "different-cluster" },
+			func(c *server.Config) { c.ControllerIdentity = "different-controller" },
+			func(c *server.Config) { c.DataDir = filepath.Join(root, "different-data") },
+			func(c *server.Config) { c.PostgresSchema = "different_schema" },
+		} {
+			var cfg server.Config
+			if err := json.Unmarshal(original, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			change(&cfg)
+			changed, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(t, path, changed, 0600)
+			cluster(t, 2, "bundle_custody_mismatch", "join", "--bundle", bundle, "--dir", replica, "--update")
+			if !bytes.Equal(changed, read(t, path)) {
+				t.Fatal("refused update rewrote the controller configuration")
+			}
+		}
+	})
+
+	t.Run("update refuses malformed controller configuration", func(t *testing.T) {
+		path := filepath.Join(replica, "config", "controller.json")
+		defer write(t, path, read(t, path), 0600)
+		malformed := []byte(`{"dataDir":`)
+		write(t, path, malformed, 0600)
+		cluster(t, 2, "update_target_uninitialized", "join", "--bundle", bundle, "--dir", replica, "--update")
+		if !bytes.Equal(read(t, path), malformed) {
+			t.Fatal("refused update rewrote the malformed controller configuration")
+		}
+	})
+
+	t.Run("update rejects read-only data and oversized key", func(t *testing.T) {
+		keyPath := filepath.Join(replica, entry)
+		dir := filepath.Dir(keyPath)
+		if err := os.Chmod(dir, 0500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
+		cluster(t, 2, "untrusted_target_parent", "join", "--bundle", bundle, "--dir", replica, "--update")
+		if err := os.Chmod(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+
+		oversized := bytes.Repeat([]byte{'a'}, store.SecretsKeyFileLimit+1)
+		defer clear(oversized)
+		write(t, keyPath, oversized, 0600)
+		defer write(t, keyPath, primaryKey, 0600)
+		args := []string{"join", "--bundle", bundle, "--dir", replica, "--update", "--replace-secrets-key"}
+		cluster(t, 2, "oversized_existing_secrets_key", args...)
+		var out, diag bytes.Buffer
+		exit := runCluster(ctx, args, "table", &out, &diag)
+		if exit != 2 || !strings.Contains(diag.String(), "move it to a secure location manually") || strings.Contains(diag.String(), "--replace-secrets-key") {
+			t.Fatal("oversized key diagnostic did not explain manual recovery")
+		}
+		got := read(t, keyPath)
+		defer clear(got)
+		if !bytes.Equal(got, oversized) {
+			t.Fatal("refused update changed the oversized key")
+		}
+	})
+
+	t.Run("update requires shared CA trust", func(t *testing.T) {
+		foreign := filepath.Join(root, "foreign-same-name")
+		foreignBundle := filepath.Join(root, "foreign.tar.gz")
+		// The cluster and role names match, but this primary has a distinct CA.
+		cluster(t, 0, "", "init", "--dir", foreign, "--advertise", "127.0.0.1:8443", "--postgres-dsn-file", dsn)
+		foreignCA := read(t, filepath.Join(foreign, "tls", "cluster-ca.crt"))
+		cluster(t, 0, "", "controller-bundle", "--cluster-dir", foreign, "--advertise", "127.0.0.2:8443", "--out", foreignBundle)
+		cluster(t, 2, "bundle_ca_mismatch", "join", "--bundle", foreignBundle, "--dir", replica, "--update", "--replace-secrets-key")
+
+		// Check the trust guard independently of the incoming leaf or archive.
+		const caEntry = "tls/cluster-ca.crt"
+		trust := append(bytes.Clone(entries[caEntry]), foreignCA...)
+		var manifest bundleManifest
+		if err := json.Unmarshal(entries["bundle-manifest.json"], &manifest); err != nil {
+			t.Fatal(err)
+		}
+		plain := entries[caEntry]
+		block, _ := pem.Decode(plain)
+		if block == nil {
+			t.Fatal("missing fixture Cluster Role CA")
+		}
+		block.Headers = map[string]string{"Comment": "not a plain certificate block"}
+		withHeaders := pem.EncodeToMemory(block)
+		if joinCASubset(withHeaders, plain) || joinCASubset(plain, withHeaders) {
+			t.Fatal("trust guard counted a PEM block with headers as a CA")
+		}
+		cfg, err := server.Load(filepath.Join(replica, "config", "controller.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		incoming := map[string][]byte{caEntry: trust}
+		if code, exit := verifyExistingJoinDir(replica, manifest, nil, &cfg, []string{caEntry}, incoming); code != "bundle_ca_mismatch" || exit != 2 {
+			t.Fatalf("trust guard accepted an additional CA: code=%s exit=%d", code, exit)
+		}
+
+		caPath := filepath.Join(replica, "tls", "cluster-ca.crt")
+		remove(t, caPath)
+		defer write(t, caPath, entries["tls/cluster-ca.crt"], 0644)
+		cluster(t, 2, "bundle_ca_mismatch", "join", "--bundle", bundle, "--dir", replica, "--update")
+		if _, err := os.Lstat(caPath); !os.IsNotExist(err) {
+			t.Fatalf("refused update installed a previously missing trust root: %v", err)
+		}
+		write(t, caPath, trust, 0644)
+		if err := os.Chmod(caPath, 0666); err != nil {
+			t.Fatal(err)
+		}
+		cluster(t, 2, "bundle_ca_mismatch", "join", "--bundle", bundle, "--dir", replica, "--update")
+		if err := os.Chmod(caPath, 0644); err != nil {
+			t.Fatal(err)
+		}
+		assertAction(t, cluster(t, 0, "", "join", "--bundle", bundle, "--dir", replica, "--update"), "unchanged")
+	})
+
+	t.Run("bundle provisions a missing primary key", func(t *testing.T) {
+		remove(t, filepath.Join(primary, entry))
+		doctor(t, primary, "secrets_vault_key", 0, "warn", nil)
+		legacyBundle := filepath.Join(root, "legacy.tar.gz")
+		makeBundle(t, 0, "", legacyBundle)
+		k := readKeyFile(t, primary)
+		defer clear(k)
+		legacyEntries := inspectTarEntries(t, legacyBundle)
+		defer clearBundleKeys(legacyEntries)
+		if !bytes.Equal(legacyEntries[entry], k) {
+			t.Fatal("legacy primary's newly generated key does not match the bundle")
+		}
+	})
+
+	t.Run("missing initialized primary key is not replaced", func(t *testing.T) {
+		remove(t, filepath.Join(primary, entry))
+		marker := filepath.Join(primary, "data", "postgres-state.json")
+		write(t, marker, []byte(`{}`), 0600)
+		defer remove(t, marker)
+		doctor(t, primary, "secrets_vault_key", 1, "fail", nil)
+		dest := filepath.Join(root, "blocked.tar.gz")
+		makeBundle(t, 2, "missing_secrets_key", dest)
+		for _, path := range []string{dest, filepath.Join(primary, entry)} {
+			if _, err := os.Lstat(path); !os.IsNotExist(err) {
+				t.Fatalf("refused bundle unexpectedly wrote %s (err=%v)", path, err)
+			}
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		data []byte
+		mode os.FileMode
+	}{
+		{"malformed", []byte("invalid key data"), 0600},
+		{"public mode", primaryKey, 0644},
+	} {
+		t.Run("bundle rejects "+tc.name, func(t *testing.T) {
+			path := filepath.Join(primary, entry)
+			write(t, path, tc.data, 0600)
+			if err := os.Chmod(path, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dest := filepath.Join(t.TempDir(), "rejected.tar.gz")
+			makeBundle(t, 2, "invalid_secrets_key", dest)
+			after, err := os.Stat(path)
+			got := read(t, path)
+			defer clear(got)
+			if err != nil || !os.SameFile(before, after) || after.Mode().Perm() != tc.mode || !bytes.Equal(got, tc.data) {
+				t.Fatalf("failed bundle changed the primary's invalid key: %v", err)
+			}
+			if _, err := os.Lstat(dest); !os.IsNotExist(err) {
+				t.Fatalf("failed bundle left a bundle file: %v", err)
+			}
+		})
+	}
+}
+
+func TestClusterJoinUpdatePreservesKeyPublishedAfterPlanning(t *testing.T) {
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	if err := os.Mkdir(dataDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	incoming := bytes.Repeat([]byte{'i'}, 32)
+	if action, code := planJoinSecretsKey(clusterJoinOptions{dir: dir, update: true}, incoming); action != "installed" || code != "" {
+		t.Fatalf("missing key plan = %s, %s", action, code)
+	}
+	// Simulate a separate initializer publishing between planning and the write.
+	winner, err := server.EnsureSecretsKeyInDir(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(winner)
+	const other = "config/controller.json"
+	files := map[string][]byte{other: []byte("{}"), bundledSecretsKey: incoming}
+	modes := map[string]os.FileMode{other: 0600, bundledSecretsKey: 0600}
+	code, exit := applyJoinUpdate(dir, "controller", "installed", []string{other, bundledSecretsKey}, files, modes, func() error {
+		t.Fatal("unexpected self-check after a concurrent key publish")
+		return nil
+	})
+	got, err := server.ReadPrivateSecretsKeyInDir(dataDir)
+	defer clear(got)
+	if code != "secrets_key_mismatch" || exit != 2 || err != nil || !bytes.Equal(got, winner) {
+		t.Fatalf("update failed to preserve the concurrent key: code=%s exit=%d read err=%v", code, exit, err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, other)); !os.IsNotExist(err) {
+		t.Fatalf("refused update did not roll back its config write: %v", err)
+	}
+}
+
+func TestClusterJoinUpdateRollsBackWrittenVaultKey(t *testing.T) {
+	for _, failRestore := range []bool{false, true} {
+		name := "restore original key and mode"
+		if failRestore {
+			name = "report incomplete rollback"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dir, "data"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			old := []byte("invalid legacy bytes that the operator approved replacing")
+			path := filepath.Join(dir, bundledSecretsKey)
+			if err := os.WriteFile(path, old, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, 0640); err != nil {
+				t.Fatal(err)
+			}
+			files := map[string][]byte{bundledSecretsKey: bytes.Repeat([]byte{'k'}, 32), "tls/controller.crt": []byte("new certificate")}
+			modes := map[string]os.FileMode{bundledSecretsKey: 0600, "tls/controller.crt": 0644}
+			code, exit := applyJoinUpdate(dir, "controller", "replaced", []string{bundledSecretsKey, "tls/controller.crt"}, files, modes, func() error {
+				if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, files[bundledSecretsKey]) {
+					t.Fatal("expected the replacement key to be on disk before rollback")
+				}
+				if failRestore {
+					if err := os.Remove(path); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Mkdir(path, 0700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return errors.New("fixture rejected post-write self-check")
+			})
+			want := "self_check_failed"
+			if failRestore {
+				want = "update_rollback_failed"
+			}
+			if exit != 1 || code != want {
+				t.Fatalf("update exit=%d code=%s, want exit=1 code=%s", exit, code, want)
+			}
+			for _, sub := range []string{"config", "tls"} {
+				if _, err := os.Lstat(filepath.Join(dir, sub)); !os.IsNotExist(err) {
+					t.Fatalf("rollback left newly created directory %s (err=%v)", sub, err)
+				}
+			}
+			if !failRestore {
+				info, err := os.Stat(path)
+				if err != nil || info.Mode().Perm() != 0640 {
+					t.Fatalf("rollback did not restore original mode (err=%v)", err)
+				}
+				if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, old) {
+					t.Fatal("rollback did not restore original key bytes")
+				}
+			}
+		})
+	}
+}
+
 func TestClusterControllerBundleRoundTripLiveMTLSAndTamperRejection(t *testing.T) {
 	root := t.TempDir()
 	if err := os.Chmod(root, 0700); err != nil {
@@ -1233,6 +1824,20 @@ func TestClusterControllerBundleRoundTripLiveMTLSAndTamperRejection(t *testing.T
 			wantCode: "invalid_bundle_tls",
 			makeFile: mutateCtrlEntries(func(m map[string][]byte) {
 				m["tls/public-ca.crt"] = ctrl2Entries["tls/controller.crt"]
+			}),
+		},
+		{
+			name:     "legacy-controller-bundle",
+			wantCode: "legacy_controller_bundle",
+			makeFile: mutateCtrlEntries(func(m map[string][]byte) {
+				delete(m, bundledSecretsKey)
+			}),
+		},
+		{
+			name:     "ctrl-bundle-invalid-vault-key",
+			wantCode: "invalid_bundle_secrets_key",
+			makeFile: mutateCtrlEntries(func(m map[string][]byte) {
+				m["data/secrets.key"] = []byte("invalid vault key")
 			}),
 		},
 	} {

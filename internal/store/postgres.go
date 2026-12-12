@@ -252,9 +252,8 @@ type postgresDirectory struct {
 	Identity string `json:"identity"`
 }
 
-// An unbound directory must be fresh (empty apart from the startup lock). A
-// persisted binding prevents accidental replacement with an empty
-// database/schema on subsequent startups.
+// An unbound directory may contain only the startup lock and a provisioned
+// vault key. A persisted binding prevents switching to an unrelated database.
 func bindPostgresDirectory(ctx context.Context, db *sql.DB, dir, schema string) error {
 	if err := recoverMarkerTemps(dir); err != nil {
 		return err
@@ -281,12 +280,12 @@ func bindPostgresDirectory(ctx context.Context, db *sql.DB, dir, schema string) 
 	if !errors.Is(err, os.ErrNotExist) {
 		return errors.New("cannot read PostgreSQL dataDir binding")
 	}
-	entries, err := os.ReadDir(dir)
+	entries, err := readVaultDataEntries(dir)
 	if err != nil {
 		return errors.New("cannot inspect PostgreSQL dataDir")
 	}
 	for _, entry := range entries {
-		if entry.Name() == "platform.lock" {
+		if isAllowedUnboundDataEntry(dir, entry) {
 			continue
 		}
 		return errors.New("unbound dataDir is not new; a new empty dataDir is required")

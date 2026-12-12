@@ -23,6 +23,137 @@ func localTestDir(t *testing.T) string {
 	return dir
 }
 
+func testUnboundVaultKeyEntries(t *testing.T, open func(*testing.T, string) (*Store, error)) {
+	t.Helper()
+	for _, tc := range []struct {
+		name string
+		ok   bool
+	}{
+		{"private key", true},
+		{"public key file", false},
+		{"symlink", false},
+		{"hardlink", false},
+		{"oversized", false},
+		{"empty", false},
+		{"malformed", false},
+		{"interrupted key write", true},
+		{"interrupted key link", true},
+		{"untrusted temporary", false},
+		{"operator backup", false},
+		{"override key", false},
+		{"bound directory", true},
+		{"directory", false},
+		{"secrets.sqlite", false},
+		{"stray", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := localTestDir(t)
+			path := filepath.Join(dir, "secrets.key")
+			write := func(path, data string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			key := strings.Repeat("a0", 32) + "\n"
+			temp := filepath.Join(dir, ".cellglen-secrets-key-tmp-12345")
+			var retained string
+			switch tc.name {
+			case "private key":
+				write(path, key)
+			case "public key file":
+				write(path, key)
+				if err := os.Chmod(path, 0644); err != nil {
+					t.Fatal(err)
+				}
+			case "symlink", "hardlink":
+				other := filepath.Join(filepath.Dir(dir), "original")
+				write(other, key)
+				link := os.Link
+				if tc.name == "symlink" {
+					link = os.Symlink
+				}
+				if err := link(other, path); err != nil {
+					t.Fatal(err)
+				}
+			case "oversized":
+				write(path, key+strings.Repeat(" ", 256))
+			case "empty":
+				write(path, "")
+			case "malformed":
+				write(path, strings.Repeat("z", 64)+"\n")
+			case "interrupted key write":
+				write(temp, "partial")
+			case "interrupted key link":
+				write(temp, key)
+				if err := os.Link(temp, path); err != nil {
+					t.Fatal(err)
+				}
+			case "untrusted temporary":
+				write(temp, "partial")
+				if err := os.Chmod(temp, 0644); err != nil {
+					t.Fatal(err)
+				}
+			case "operator backup":
+				retained = filepath.Join(dir, ".secrets.key-20261212")
+				write(retained, key)
+			case "override key":
+				retained = temp
+				write(retained, key)
+				t.Setenv("CELLGLEN_SECRETS_KEY_FILE", " "+retained+" \n")
+			case "bound directory":
+				s, err := open(t, dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+				retained = temp
+				write(retained, key)
+			case "directory":
+				if err := os.Mkdir(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				write(filepath.Join(dir, tc.name), "not new")
+			}
+			s, err := open(t, dir)
+			if s != nil {
+				defer s.Close()
+			}
+			if (err == nil) != tc.ok {
+				t.Fatalf("binding error=%v, want success=%t", err, tc.ok)
+			}
+			if strings.HasPrefix(tc.name, "interrupted") {
+				if _, err := os.Lstat(temp); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("interrupted key left its temporary file: %v", err)
+				}
+			}
+			if retained != "" {
+				got, err := os.ReadFile(retained)
+				defer clear(got)
+				if err != nil || string(got) != key {
+					t.Fatalf("key recovery did not preserve the existing file: %v", err)
+				}
+			}
+			if !tc.ok {
+				for _, marker := range []string{"postgres-state.json", "policy.sqlite"} {
+					if _, err := os.Lstat(filepath.Join(dir, marker)); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("refused binding wrote %s: %v", marker, err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestOpenLocalFirstBindingWithVaultKey(t *testing.T) {
+	testUnboundVaultKeyEntries(t, func(_ *testing.T, dir string) (*Store, error) {
+		return OpenLocal(context.Background(), dir)
+	})
+}
+
 func TestOpenLocalLifecyclePolicyAndRestart(t *testing.T) {
 	ctx := context.Background()
 	dir := localTestDir(t)

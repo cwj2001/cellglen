@@ -221,8 +221,8 @@ Run 'cellglen cluster node-bundle --help-advanced' for UID, slot, cgroup, port, 
 const clusterControllerBundlePrimaryHelp = `Usage: cellglen cluster controller-bundle [OPTIONS]
 
 Sign a fresh per-replica Controller mTLS certificate using the primary
-Controller's Cluster Role CA (never copying CA private keys) and pack a private
-0600 .tar.gz bundle ready for 'cellglen cluster join' on a replica host.
+Controller's Cluster Role CA (never copying CA private keys) and pack it with
+the primary's data/secrets.key in a private 0600 bundle for the replica host.
 
 Options:
   --cluster-dir ABS_DIR         Controller directory from 'cluster init' (required)
@@ -333,6 +333,9 @@ existing local CA private key while preserving exact CN and SAN entries.
 For replica controllers, worker nodes, or data-gateways (which hold no CA private
 key), regenerate their bundle on the primary controller and apply with:
   cellglen cluster join --bundle <bundle.tar.gz> --dir <dir> --update
+
+A different controller vault key is not installed without --replace-secrets-key.
+Review 'cluster join --update --dry-run' before applying a key replacement.
 
 Options:
   --dir ABS_DIR      Primary controller or local deployment directory (required)

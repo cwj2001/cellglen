@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -77,99 +76,128 @@ type secretVault struct {
 }
 
 func openSecretVault(ctx context.Context, cfg Config) (*secretVault, error) {
-	if cfg.PostgresDSNFile != "" && strings.TrimSpace(os.Getenv(secretsKeyEnvVar)) == "" && cfg.DataDir == "" {
+	v := &secretVault{}
+	keep := false
+	defer func() {
+		if !keep {
+			_ = v.Close()
+		}
+	}()
+
+	var err error
+	var missingKey bool
+	override := strings.TrimSpace(os.Getenv(secretsKeyEnvVar))
+	switch {
+	case override != "":
+		v.key, err = ReadPrivateSecretsKey(override)
+	case cfg.DataDir != "":
+		v.key, err = ReadPrivateSecretsKey(filepath.Join(cfg.DataDir, "secrets.key"))
+		if errors.Is(err, os.ErrNotExist) {
+			missingKey, err = true, nil
+		}
+	case cfg.PostgresDSNFile != "":
 		return nil, errors.New("PostgreSQL secret vault requires CELLGLEN_SECRETS_KEY_FILE or dataDir")
+	default:
+		v.key = make([]byte, 32)
+		if _, err := rand.Read(v.key); err != nil {
+			return nil, errors.New("cannot generate ephemeral secret vault key")
+		}
 	}
-	key, err := loadOrCreateSecretsKey(cfg.DataDir)
 	if err != nil {
 		return nil, err
 	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		clear(key)
-		return nil, errors.New("cannot initialize secret cipher")
-	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		clear(key)
-		return nil, errors.New("cannot initialize secret AEAD")
-	}
 
-	v := &secretVault{
-		aead: aead,
-		key:  key,
-	}
-
-	if cfg.PostgresDSNFile != "" {
+	switch {
+	case cfg.PostgresDSNFile != "":
 		pgCfg, err := store.ReadPostgresConfigWithPolicy(cfg.PostgresDSNFile, cfg.PostgresTLSPolicy)
 		if err != nil {
-			v.Close()
 			return nil, err
 		}
-		schema, err := store.NormalizeSchemaName(cfg.PostgresSchema)
+		v.schema, err = store.NormalizeSchemaName(cfg.PostgresSchema)
 		if err != nil {
-			v.Close()
 			return nil, err
 		}
 		if pgCfg.RuntimeParams == nil {
 			pgCfg.RuntimeParams = make(map[string]string)
 		}
-		pgCfg.RuntimeParams["search_path"] = `"` + schema + `"`
-		db := stdlib.OpenDB(*pgCfg)
-		db.SetMaxOpenConns(8)
-		db.SetMaxIdleConns(2)
-		if err := initPostgresSecretsTable(ctx, db, schema); err != nil {
-			_ = db.Close()
-			v.Close()
+		pgCfg.RuntimeParams["search_path"] = `"` + v.schema + `"`
+		v.db = stdlib.OpenDB(*pgCfg)
+		v.db.SetMaxOpenConns(8)
+		v.db.SetMaxIdleConns(2)
+		v.postgres = true
+		if err := initPostgresSecretsTable(ctx, v.db, v.schema); err != nil {
 			return nil, err
 		}
-		v.db = db
-		v.postgres = true
-		v.schema = schema
-		return v, nil
+	case cfg.DataDir != "":
+		v.db, err = openLocalSecretDB(ctx, cfg.DataDir)
+		if err != nil {
+			return nil, err
+		}
+	default:
+		v.mem = make(map[string]*secretRecord)
+		v.memName = make(map[string]string)
 	}
 
-	if cfg.DataDir != "" {
-		if err := os.MkdirAll(cfg.DataDir, 0700); err != nil {
-			v.Close()
-			return nil, errors.New("cannot create dataDir for secret vault")
+	if missingKey {
+		var populated bool
+		if err := v.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM cluster_secrets)").Scan(&populated); err != nil {
+			return nil, errors.New("cannot determine whether the secret vault is populated")
 		}
-		dbPath := filepath.Join(cfg.DataDir, "secrets.sqlite")
-		f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0600)
+		if populated {
+			return nil, errors.New("secret vault key missing for populated vault; restore original data/secrets.key or set CELLGLEN_SECRETS_KEY_FILE")
+		}
+		if cfg.PostgresDSNFile != "" {
+			if err := os.MkdirAll(cfg.DataDir, 0700); err != nil {
+				return nil, errors.New("cannot prepare dataDir for secret vault key")
+			}
+		}
+		v.key, err = loadOrCreateSecretsKeyFile(cfg.DataDir)
 		if err != nil {
-			v.Close()
-			return nil, errors.New("cannot open local secret vault file")
+			return nil, err
 		}
-		_ = f.Chmod(0600)
-		_ = f.Close()
-
-		db, err := sql.Open("sqlite3", dbPath+"?_busy_timeout=5000&_journal_mode=WAL&_synchronous=FULL")
-		if err != nil {
-			v.Close()
-			return nil, errors.New("cannot open local secret vault")
-		}
-		db.SetMaxOpenConns(1)
-		if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS cluster_secrets (
-			secret_id TEXT PRIMARY KEY,
-			name TEXT UNIQUE NOT NULL,
-			current_version INTEGER NOT NULL,
-			ciphertext BLOB NOT NULL,
-			metadata TEXT NOT NULL,
-			created_at TEXT NOT NULL,
-			updated_at TEXT NOT NULL
-		)`); err != nil {
-			_ = db.Close()
-			v.Close()
-			return nil, errors.New("cannot initialize local secret vault schema")
-		}
-		v.db = db
-		return v, nil
 	}
-
-	// Pure in-memory encrypted vault (used in unit tests without DataDir).
-	v.mem = make(map[string]*secretRecord)
-	v.memName = make(map[string]string)
+	block, err := aes.NewCipher(v.key)
+	if err != nil {
+		return nil, errors.New("cannot initialize secret cipher")
+	}
+	v.aead, err = cipher.NewGCM(block)
+	if err != nil {
+		return nil, errors.New("cannot initialize secret AEAD")
+	}
+	keep = true
 	return v, nil
+}
+
+func openLocalSecretDB(ctx context.Context, dataDir string) (*sql.DB, error) {
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
+		return nil, errors.New("cannot create dataDir for secret vault")
+	}
+	dbPath := filepath.Join(dataDir, "secrets.sqlite")
+	f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, errors.New("cannot open local secret vault file")
+	}
+	_ = f.Chmod(0600)
+	_ = f.Close()
+
+	db, err := sql.Open("sqlite3", dbPath+"?_busy_timeout=5000&_journal_mode=WAL&_synchronous=FULL")
+	if err != nil {
+		return nil, errors.New("cannot open local secret vault")
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS cluster_secrets (
+		secret_id TEXT PRIMARY KEY,
+		name TEXT UNIQUE NOT NULL,
+		current_version INTEGER NOT NULL,
+		ciphertext BLOB NOT NULL,
+		metadata TEXT NOT NULL,
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL
+	)`); err != nil {
+		_ = db.Close()
+		return nil, errors.New("cannot initialize local secret vault schema")
+	}
+	return db, nil
 }
 
 func initPostgresSecretsTable(ctx context.Context, db *sql.DB, schema string) error {
@@ -198,93 +226,116 @@ func initPostgresSecretsTable(ctx context.Context, db *sql.DB, schema string) er
 	return tx.Commit()
 }
 
-func loadOrCreateSecretsKey(dataDir string) ([]byte, error) {
-	if envPath := strings.TrimSpace(os.Getenv(secretsKeyEnvVar)); envPath != "" {
-		return readPrivateSecretsKey(envPath)
-	}
-	if dataDir == "" {
-		key := make([]byte, 32)
-		if _, err := rand.Read(key); err != nil {
-			return nil, errors.New("cannot generate ephemeral secret vault key")
-		}
-		return key, nil
-	}
-	if err := os.MkdirAll(dataDir, 0700); err != nil {
-		return nil, errors.New("cannot prepare dataDir for secret vault key")
-	}
-	keyPath := filepath.Join(dataDir, "secrets.key")
-	key, err := readPrivateSecretsKey(keyPath)
-	if err == nil {
-		return key, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
+// ReadPrivateSecretsKeyInDir reads the default key only after validating the
+// data directory and every ancestor. The caller must clear the returned key.
+func ReadPrivateSecretsKeyInDir(dataDir string) ([]byte, error) {
+	if err := checkSecretsKeyDir(dataDir, false); err != nil {
 		return nil, err
 	}
+	return ReadPrivateSecretsKey(filepath.Join(dataDir, "secrets.key"))
+}
+
+// EnsureSecretsKeyInDir provisions the on-disk vault key in a private data directory.
+// It ignores CELLGLEN_SECRETS_KEY_FILE. The caller must clear the returned key.
+func EnsureSecretsKeyInDir(dataDir string) ([]byte, error) {
+	if err := checkSecretsKeyDir(dataDir, true); err != nil {
+		return nil, err
+	}
+	return loadOrCreateSecretsKeyFile(dataDir)
+}
+
+func checkSecretsKeyDir(dataDir string, create bool) error {
+	if !filepath.IsAbs(dataDir) || filepath.Clean(dataDir) != dataDir {
+		return errors.New("secret vault data directory must be a canonical absolute path")
+	}
+	return prepareSecretsKeyDir(dataDir, true, create)
+}
+
+// Check parents before descending so creation cannot traverse an existing symlink.
+func prepareSecretsKeyDir(dir string, leaf, create bool) error {
+	if parent := filepath.Dir(dir); parent != dir {
+		if err := prepareSecretsKeyDir(parent, false, create); err != nil {
+			return err
+		}
+	}
+	info, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		if !create {
+			return os.ErrNotExist
+		}
+		if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return errors.New("cannot create secret vault directory")
+		}
+		info, err = os.Lstat(dir)
+	}
+	if err != nil {
+		return errors.New("cannot stat secret vault directory")
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	euid := uint32(os.Geteuid())
+	if !info.IsDir() || !ok || (st.Uid != 0 && st.Uid != euid) ||
+		(info.Mode().Perm()&0022 != 0 && info.Mode()&os.ModeSticky == 0) {
+		return errors.New("untrusted secret vault directory or ancestor")
+	}
+	if leaf && (st.Uid != euid || info.Mode().Perm() != 0700) {
+		return errors.New("secret vault data directory must be a 0700 directory owned by the current user")
+	}
+	return nil
+}
+
+func loadOrCreateSecretsKeyFile(dataDir string) ([]byte, error) {
+	keyPath := filepath.Join(dataDir, "secrets.key")
+	key, err := ReadPrivateSecretsKey(keyPath)
+	if !errors.Is(err, os.ErrNotExist) {
+		return key, err
+	}
+
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
+		clear(raw)
 		return nil, errors.New("cannot generate secret vault key")
 	}
-	encoded := []byte(hex.EncodeToString(raw) + "\n")
-	f, err := os.OpenFile(keyPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY|unix.O_NOFOLLOW, 0600)
-	if err != nil {
+	var encoded [65]byte
+	hex.Encode(encoded[:64], raw)
+	encoded[64] = '\n'
+	defer clear(encoded[:])
+
+	if _, err := store.PublishSecretsKeyFile(dataDir, encoded[:]); err != nil {
 		clear(raw)
-		clear(encoded)
 		if errors.Is(err, os.ErrExist) {
-			return readPrivateSecretsKey(keyPath)
+			return ReadPrivateSecretsKey(keyPath)
 		}
-		return nil, errors.New("cannot create secret vault key file")
-	}
-	_, wErr := f.Write(encoded)
-	sErr := f.Sync()
-	cErr := f.Close()
-	clear(encoded)
-	if wErr != nil || sErr != nil || cErr != nil {
-		clear(raw)
-		_ = os.Remove(keyPath)
-		return nil, errors.New("cannot write secret vault key file")
+		return nil, err
 	}
 	return raw, nil
 }
 
-func readPrivateSecretsKey(path string) ([]byte, error) {
-	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
-		return nil, errors.New("secret vault key path must be canonical absolute path")
-	}
-	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+// ReadPrivateSecretsKey loads a vault key from an absolute, private 0600 file.
+// The caller must clear the returned key.
+func ReadPrivateSecretsKey(path string) ([]byte, error) {
+	data, err := store.ReadPrivateSecretsKeyBytes(path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, os.ErrNotExist
-		}
-		return nil, errors.New("cannot open secret vault key file")
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, errors.New("cannot stat secret vault key file")
-	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || !ok || st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 {
-		return nil, errors.New("secret vault key file must be a regular single-link 0600 file owned by the current user")
-	}
-	data, err := io.ReadAll(io.LimitReader(f, 256))
-	if err != nil {
-		clear(data)
-		return nil, errors.New("cannot read secret vault key file")
+		return nil, err
 	}
 	defer clear(data)
-	trimmed := strings.TrimSpace(string(data))
-	if len(trimmed) == 64 {
-		decoded, err := hex.DecodeString(trimmed)
-		if err == nil && len(decoded) == 32 {
-			return decoded, nil
-		}
+	return ParseSecretsKeyBytes(data)
+}
+
+// ValidateSecretsKeyBytes checks the vault key file format without retaining the decoded key.
+func ValidateSecretsKeyBytes(data []byte) error {
+	if !store.ValidSecretsKeyBytes(data) {
+		return errors.New("secret vault key file must contain 32 raw bytes or 64 hex characters within 256 bytes")
 	}
-	if len(data) == 32 {
-		out := make([]byte, 32)
-		copy(out, data)
-		return out, nil
+	return nil
+}
+
+// ParseSecretsKeyBytes decodes the key file format. The caller must clear the result.
+func ParseSecretsKeyBytes(data []byte) ([]byte, error) {
+	var key [32]byte
+	if !store.DecodeSecretsKeyBytes(data, &key) {
+		return nil, errors.New("secret vault key file must contain 32 raw bytes or 64 hex characters within 256 bytes")
 	}
-	return nil, errors.New("secret vault key file must contain 32 raw bytes or 64 hex characters")
+	return key[:], nil
 }
 
 func (v *secretVault) Close() error {

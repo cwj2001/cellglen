@@ -1,10 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -19,7 +21,366 @@ import (
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/testpg"
 )
+
+func TestValidateSecretsKeyBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		data []byte
+		ok   bool
+	}{
+		{"raw, including whitespace", bytes.Repeat([]byte{' '}, 32), true},
+		{"trimmed hexadecimal", []byte(" \t" + strings.Repeat("aB", 32) + "\r\n"), true},
+		{"maximum size", []byte(strings.Repeat(" ", 192) + strings.Repeat("ab", 32)), true},
+		{"too short", bytes.Repeat([]byte{'a'}, 31), false},
+		{"raw with extra byte", bytes.Repeat([]byte{'a'}, 33), false},
+		{"malformed hexadecimal", []byte(strings.Repeat("ab", 31) + "ag"), false},
+		{"oversized", []byte(strings.Repeat(" ", 193) + strings.Repeat("ab", 32)), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := bytes.Clone(tc.data)
+			if err := ValidateSecretsKeyBytes(tc.data); (err == nil) != tc.ok {
+				t.Fatalf("ValidateSecretsKeyBytes error = %v, want valid=%t", err, tc.ok)
+			}
+			if !bytes.Equal(tc.data, original) {
+				t.Fatal("validation modified the caller's key buffer")
+			}
+		})
+	}
+}
+
+func TestReadPrivateSecretsKey(t *testing.T) {
+	dir := t.TempDir()
+	want := bytes.Repeat([]byte{0xab}, 32)
+	write := func(name string, data []byte, mode os.FileMode) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, data, mode); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	valid := write("valid", want, 0600)
+	for _, path := range []string{
+		valid,
+		write("hex", []byte(" \t"+strings.Repeat("aB", 32)+"\n"), 0600),
+	} {
+		k, err := ReadPrivateSecretsKey(path)
+		if !bytes.Equal(k, want) || err != nil {
+			t.Fatalf("failed to load valid key %s: %v", filepath.Base(path), err)
+		}
+		clear(k)
+	}
+
+	symlink := filepath.Join(dir, "symlink")
+	if err := os.Symlink(valid, symlink); err != nil {
+		t.Fatal(err)
+	}
+	hardlink := filepath.Join(dir, "hardlink")
+	if err := os.Link(valid, hardlink); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, path string }{
+		{"mode", write("wrong-mode", want, 0600)},
+		{"symlink", symlink},
+		{"hardlink", hardlink},
+		{"directory", dir},
+		{"relative path", "secrets.key"},
+		{"non-canonical path", dir + "/./hex"},
+		{"malformed", write("malformed", []byte("not a key"), 0600)},
+		{"oversized", write("oversized", []byte(strings.Repeat("ab", 32)+strings.Repeat(" ", 193)), 0600)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "mode" {
+				if err := os.Chmod(tc.path, 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			k, err := ReadPrivateSecretsKey(tc.path)
+			defer clear(k)
+			if err == nil || k != nil {
+				t.Fatalf("expected key to be rejected, got err=%v", err)
+			}
+		})
+	}
+}
+
+func TestEnsureSecretsKeyInDir(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv(secretsKeyEnvVar, filepath.Join(root, "unavailable-override"))
+	dir := filepath.Join(root, "new", "data")
+	path := filepath.Join(dir, "secrets.key")
+	first, err := EnsureSecretsKeyInDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(first)
+	if len(first) != 32 {
+		t.Fatal("expected a 256-bit vault key")
+	}
+	for path, mode := range map[string]os.FileMode{dir: 0700, path: 0600} {
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != mode {
+			t.Fatalf("%s: want mode %04o, got %v (err=%v)", path, mode, info, err)
+		}
+	}
+	onDisk, err := os.ReadFile(path)
+	defer clear(onDisk)
+	if err != nil || string(onDisk) != hex.EncodeToString(first)+"\n" {
+		t.Fatalf("generated file does not contain the canonical key: %v", err)
+	}
+	originalInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := EnsureSecretsKeyInDir(dir)
+	defer clear(second)
+	info, statErr := os.Stat(path)
+	if err != nil || !bytes.Equal(first, second) || statErr != nil || !os.SameFile(originalInfo, info) {
+		t.Fatalf("existing key not preserved: ensure=%v stat=%v", err, statErr)
+	}
+
+	corrupt := []byte("corrupt existing key")
+	if err := os.WriteFile(path, corrupt, 0600); err != nil {
+		t.Fatal(err)
+	}
+	k, err := EnsureSecretsKeyInDir(dir)
+	clear(k)
+	if err == nil {
+		t.Fatal("provisioning accepted a corrupted existing key")
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, corrupt) {
+		t.Fatalf("provisioning changed the corrupted existing key: %v", err)
+	}
+
+	for _, mode := range []os.FileMode{0500, 0750, 0707} {
+		untrusted := filepath.Join(t.TempDir(), "data")
+		if err := os.Mkdir(untrusted, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(untrusted, mode); err != nil {
+			t.Fatal(err)
+		}
+		k, err := EnsureSecretsKeyInDir(untrusted)
+		clear(k)
+		if err == nil {
+			t.Fatalf("provisioning accepted a directory with mode %04o", mode)
+		}
+		if _, err := os.Stat(filepath.Join(untrusted, "secrets.key")); !os.IsNotExist(err) {
+			t.Fatalf("key path unexpectedly present in mode %04o directory: %v", mode, err)
+		}
+	}
+
+	link := filepath.Join(root, "data-link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	brokenParent := filepath.Join(root, "broken-parent")
+	if err := os.Symlink(filepath.Join(root, "missing"), brokenParent); err != nil {
+		t.Fatal(err)
+	}
+	for _, untrusted := range []string{link, filepath.Join(link, "new-data"), filepath.Join(brokenParent, "data"), root + "/./noncanonical", "relative"} {
+		k, err := EnsureSecretsKeyInDir(untrusted)
+		clear(k)
+		if err == nil {
+			t.Fatalf("provisioning accepted unsafe directory %s", untrusted)
+		}
+	}
+}
+
+func TestReadPrivateSecretsKeyInDirChecksCustody(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "real", "data")
+	key, err := EnsureSecretsKeyInDir(dir)
+	clear(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(root, "alias")
+	if err := os.Symlink(filepath.Dir(dir), alias); err != nil {
+		t.Fatal(err)
+	}
+	key, err = ReadPrivateSecretsKeyInDir(filepath.Join(alias, "data"))
+	clear(key)
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatal("existing key was accepted or treated as missing through a symlink ancestor")
+	}
+	if err := os.Chmod(dir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
+	key, err = ReadPrivateSecretsKeyInDir(dir)
+	clear(key)
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatal("existing key was accepted or treated as missing in a 0500 data directory")
+	}
+}
+
+func TestEnsureSecretsKeyInDirConcurrentFirstPublish(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	const writers = 16
+	type result struct {
+		key []byte
+		err error
+	}
+	start := make(chan struct{})
+	results := make(chan result, writers)
+	for range writers {
+		go func() {
+			<-start
+			k, err := EnsureSecretsKeyInDir(dir)
+			results <- result{k, err}
+		}()
+	}
+	close(start)
+	var first []byte
+	defer func() { clear(first) }()
+	for range writers {
+		r := <-results
+		if r.err != nil {
+			t.Error(r.err)
+			continue
+		}
+		if first == nil {
+			first = r.key
+		} else {
+			if !bytes.Equal(first, r.key) {
+				t.Error("concurrent provisioning returned different key material")
+			}
+			clear(r.key)
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "secrets.key" {
+		t.Fatalf("expected only the published vault key, got %v (err=%v)", entries, err)
+	}
+}
+
+func TestSecretVaultMissingKeyOnlyBootstrapsEmptyVault(t *testing.T) {
+	for _, backend := range []string{"sqlite", "postgres"} {
+		t.Run(backend, func(t *testing.T) {
+			ctx := context.Background()
+			t.Setenv(secretsKeyEnvVar, "")
+			var cfg Config
+			if backend == "postgres" {
+				pg := testpg.New(t)
+				cfg = Config{DataDir: pg.DataDir, PostgresDSNFile: pg.DSNFile, PostgresSchema: pg.Schema}
+			} else {
+				cfg = Config{DataDir: t.TempDir()}
+			}
+			keyPath := filepath.Join(cfg.DataDir, "secrets.key")
+			open := func() *secretVault {
+				t.Helper()
+				v, err := openSecretVault(ctx, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = v.Close() })
+				return v
+			}
+			closeAndRemove := func(v *secretVault) {
+				t.Helper()
+				if err := v.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(keyPath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			closeAndRemove(open())
+			v := open() // An existing but empty database may provision a new key.
+			const name, value = "vault-recovery-test", "fixture value"
+			if _, err := v.Create(ctx, name, []byte(value), nil); err != nil {
+				t.Fatal(err)
+			}
+			backup, err := os.ReadFile(keyPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer clear(backup)
+			closeAndRemove(v)
+			if v, err := openSecretVault(ctx, cfg); v != nil || err == nil || !strings.Contains(err.Error(), "secret vault key missing for populated vault") {
+				if v != nil {
+					_ = v.Close()
+				}
+				t.Fatalf("populated vault did not refuse a missing key: %v", err)
+			}
+			if _, err := os.Lstat(keyPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("startup generated a replacement vault key: %v", err)
+			}
+			if err := os.WriteFile(keyPath, backup, 0600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := open().Resolve(ctx, name)
+			defer clear(got)
+			if err != nil || string(got) != value {
+				t.Fatalf("restored key could not decrypt the vault: %v", err)
+			}
+		})
+	}
+}
+
+func TestSecretVaultSharedKeyAcrossControllers(t *testing.T) {
+	ctx := context.Background()
+	cfg := Config{DataDir: t.TempDir()}
+	t.Setenv(secretsKeyEnvVar, "")
+	open := func() *secretVault {
+		t.Helper()
+		v, err := openSecretVault(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = v.Close() })
+		return v
+	}
+	primary := open()
+	replicaKeyPath := filepath.Join(t.TempDir(), "secrets.key")
+	keyFile, err := os.ReadFile(filepath.Join(cfg.DataDir, "secrets.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(keyFile)
+	if err := os.WriteFile(replicaKeyPath, keyFile, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// All vaults use the same SQLite backing file, but load their own key files.
+	t.Setenv(secretsKeyEnvVar, replicaKeyPath)
+	replica := open()
+	otherDir := filepath.Join(t.TempDir(), "data")
+	key, err := EnsureSecretsKeyInDir(otherDir)
+	clear(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(secretsKeyEnvVar, filepath.Join(otherDir, "secrets.key"))
+	unshared := open()
+
+	const name = "shared-token"
+	created, err := primary.Create(ctx, name, []byte("initial value"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertReplicaResolution := func(want string) {
+		t.Helper()
+		got, err := replica.Resolve(ctx, name)
+		defer clear(got)
+		if err != nil || string(got) != want {
+			t.Fatalf("replica could not resolve the primary's secret: %v", err)
+		}
+		wrong, err := unshared.Resolve(ctx, name)
+		defer clear(wrong)
+		if err == nil || wrong != nil {
+			t.Fatal("controller with an independent key resolved a secret")
+		}
+	}
+	assertReplicaResolution("initial value")
+	if _, err := primary.Update(ctx, created.SecretID, []byte("rotated value"), nil); err != nil {
+		t.Fatal(err)
+	}
+	assertReplicaResolution("rotated value")
+}
 
 type secretsNetworkMockService struct {
 	*e2bCompatMockService

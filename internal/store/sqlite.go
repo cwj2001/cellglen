@@ -88,9 +88,12 @@ func ensureLocalPolicyDirectory(dataDir string) error {
 	if !errors.Is(err, os.ErrNotExist) {
 		return errors.New("cannot inspect local policy store")
 	}
-	// An uninitialized local policy directory must contain only the controller lock.
+	entries, err = readVaultDataEntries(dataDir)
+	if err != nil {
+		return errors.New("cannot inspect local policy directory")
+	}
 	for _, entry := range entries {
-		if entry.Name() != "platform.lock" {
+		if !isAllowedUnboundDataEntry(dataDir, entry) {
 			return errors.New("fresh local policy dataDir must be empty")
 		}
 	}

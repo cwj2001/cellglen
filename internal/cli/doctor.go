@@ -87,6 +87,7 @@ type fileMeta struct {
 	IsLink bool
 	Mode   os.FileMode
 	UID    uint32
+	Nlink  uint64
 	Size   int64
 }
 
@@ -94,6 +95,8 @@ type doctorEnv struct {
 	lstat                func(string) (fileMeta, error)
 	statfsFlags          func(string) (int64, error)
 	readFile             func(string) ([]byte, error)
+	readVaultKey         func(string) ([]byte, error)
+	getenv               func(string) string
 	accessRW             func(string) error
 	lookTool             func(string) (string, error)
 	probeReflink         func(string) error
@@ -110,6 +113,8 @@ func defaultDoctorEnv() doctorEnv {
 		lstat:        osLstatMeta,
 		statfsFlags:  osStatfsFlags,
 		readFile:     os.ReadFile,
+		readVaultKey: server.ReadPrivateSecretsKey,
+		getenv:       os.Getenv,
 		accessRW:     func(p string) error { return unix.Access(p, unix.R_OK|unix.W_OK) },
 		lookTool:     locateSystemTool,
 		probeReflink: osProbeReflink,
@@ -191,8 +196,10 @@ func osLstatMeta(path string) (fileMeta, error) {
 		return fileMeta{}, err
 	}
 	var uid uint32
+	var nlink uint64
 	if raw, ok := st.Sys().(*syscall.Stat_t); ok {
 		uid = raw.Uid
+		nlink = uint64(raw.Nlink)
 	}
 	mode := st.Mode()
 	return fileMeta{
@@ -203,6 +210,7 @@ func osLstatMeta(path string) (fileMeta, error) {
 		IsLink: mode&os.ModeSymlink != 0,
 		Mode:   mode.Perm(),
 		UID:    uid,
+		Nlink:  nlink,
 		Size:   st.Size(),
 	}, nil
 }
@@ -817,6 +825,98 @@ func checkDoctorTLSFiles(name string, files nodeagent.TLSFiles, expectedCN strin
 	}
 }
 
+func checkDoctorControllerDataDir(path string, env doctorEnv) doctorCheck {
+	check := doctorCheck{Name: "controller_data_dir", Status: "fail", Required: true}
+	check.Fix = "Set dataDir to a canonical absolute path for a caller-owned 0700 directory"
+	if !isCanonicalAbs(path) {
+		check.Detail = "controller dataDir must be a canonical absolute path"
+		return check
+	}
+	m, err := env.lstat(path)
+	if err != nil || (m.Exists && (!m.IsDir || m.IsLink || m.Mode != 0700 || m.UID != uint32(env.geteuid()))) {
+		check.Detail = path + " must be a real 0700 directory owned by the current user"
+		return check
+	}
+	check.Status, check.Fix = "pass", ""
+	if m.Exists {
+		check.Detail = path + " valid (private 0700)"
+	} else {
+		check.Detail = path + " not yet created"
+	}
+	return check
+}
+
+func checkDoctorSecretsVaultKey(dir, dataDir string, env doctorEnv) doctorCheck {
+	const keyEnv = "CELLGLEN_SECRETS_KEY_FILE"
+	getenv := env.getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	override := strings.TrimSpace(getenv(keyEnv))
+	path := override
+	if path == "" {
+		path = filepath.Join(dataDir, "secrets.key")
+	}
+	check := doctorCheck{
+		Name: "secrets_vault_key", Status: "fail", Required: true,
+		Fix: "Restore the original vault key as an owned 0600 file. HA controllers must share one key.",
+	}
+	label := path
+	if override != "" {
+		label = keyEnv
+		check.Fix = "Set " + keyEnv + " to the original private key and configure the same variable in the controller's systemd service"
+	}
+	if !isCanonicalAbs(path) || (override == "" && !isCanonicalAbs(dataDir)) {
+		check.Detail = label + " must use a canonical absolute path"
+		return check
+	}
+	m, err := env.lstat(path)
+	switch {
+	case err != nil:
+		check.Detail = label + " cannot be inspected"
+	case !m.Exists:
+		check.Detail = label + " missing"
+		if override != "" {
+			break
+		}
+		for _, marker := range []string{filepath.Join(dir, "bundle-manifest.json"), filepath.Join(dataDir, "postgres-state.json")} {
+			m, err := env.lstat(marker)
+			if err != nil || m.Exists {
+				check.Detail += "; refusing to recommend startup with a new key on a joined or initialized controller"
+				return check
+			}
+		}
+		check.Status, check.Required = "warn", false
+		check.Detail += "; startup can auto-generate it only for an empty vault when " + keyEnv + " is unset"
+		check.Fix = "HA replicas must share one vault key via cluster controller-bundle or " + keyEnv
+	case !m.IsReg || m.IsLink || m.Nlink > 1 || m.Mode != 0600 || m.UID != uint32(env.geteuid()):
+		check.Detail = label + " must be a single-link regular 0600 file owned by the current user"
+	case m.Size > store.SecretsKeyFileLimit:
+		check.Detail = label + " exceeds the vault key file size limit"
+	default:
+		readKey := env.readVaultKey
+		// The default environment uses the runtime's bounded, no-follow reader.
+		var decoded bool
+		if readKey == nil {
+			readKey = env.readFile
+		} else {
+			decoded = true
+		}
+		raw, err := readKey(path)
+		defer clear(raw)
+		if err != nil || (!decoded && server.ValidateSecretsKeyBytes(raw) != nil) {
+			check.Detail = label + " unreadable or not a valid 256-bit AES key"
+			break
+		}
+		check.Status, check.Fix = "pass", ""
+		check.Detail = label + " valid (private 0600, 256-bit AES key)"
+		if override != "" {
+			check.Detail += "; ensure the controller's systemd service has the same " + keyEnv
+		}
+	}
+	return check
+}
+
 func executeControllerDoctor(dir, cfgPath, unitName string, env doctorEnv) doctorResult {
 	var checks []doctorCheck
 	add := func(c doctorCheck) { checks = append(checks, c) }
@@ -862,6 +962,9 @@ func executeControllerDoctor(dir, cfgPath, unitName string, env doctorEnv) docto
 		Required: true,
 		Detail:   fmt.Sprintf("%s valid (cluster=%s, listen=%s)", cfgPath, cfg.ClusterID, cfg.Listen),
 	})
+
+	add(checkDoctorControllerDataDir(cfg.DataDir, env))
+	add(checkDoctorSecretsVaultKey(dir, cfg.DataDir, env))
 
 	if cfg.TLS == nil {
 		add(doctorCheck{Name: "tls_material", Status: "fail", Required: true, Detail: "controller.json missing tls section", Fix: "Configure TLS in controller.json"})

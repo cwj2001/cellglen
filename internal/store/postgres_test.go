@@ -211,6 +211,14 @@ func TestPostgresDirectoryBindingRejectsEmptyReplacement(t *testing.T) {
 	}
 }
 
+func TestPostgresFirstBindingWithVaultKey(t *testing.T) {
+	cfg := importConfig(t) // Real PostgreSQL, with a test-owned schema from testpg.New.
+	testUnboundVaultKeyEntries(t, func(_ *testing.T, dir string) (*Store, error) {
+		cfg.DataDir = dir
+		return Open(context.Background(), cfg)
+	})
+}
+
 func TestPostgresNewClusterRequiresFreshDirectory(t *testing.T) {
 	cfg := importConfig(t)
 	if err := os.WriteFile(filepath.Join(cfg.DataDir, "old-controller-state"), []byte("retained"), 0600); err != nil {

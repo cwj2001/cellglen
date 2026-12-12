@@ -3,16 +3,19 @@ package nodeagent
 import (
 	"context"
 	"errors"
-	"github.com/cwj2001/cellglen/internal/core"
+	"net/http"
 	"testing"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
 )
 
 func TestPolicyShrinkDrainAndExpiryRemainNodeOwned(t *testing.T) {
 	testServices(t, func(t *testing.T, h *harness, s Service) {
 		ctx := context.Background()
 		q := h.request()
-		q.TimeoutSeconds = 1
+		q.TimeoutSeconds = 2
 		i, e := s.Create(ctx, q)
 		mustOK(t, e)
 		mustOK(t, s.ApplyPolicy(ctx, NodePolicy{Version: 1, Draining: true, MaxInstances: 1, MaxSnapshots: 1}))
@@ -26,27 +29,43 @@ func TestPolicyShrinkDrainAndExpiryRemainNodeOwned(t *testing.T) {
 			t.Fatal("same policy version rewrote durable limits")
 		}
 		time.Sleep(time.Until(i.ExpiresAt) + 10*time.Millisecond)
-		if _, _, e = s.DataTarget(ctx, i.ID, i.AccessToken, core.EnvdPort); e == nil {
-			if s == h.agent {
-				t.Fatal("local expiry gate ignored node deadline")
+		isExpired := func(err error) bool {
+			var refusal *Error
+			return errors.As(err, &refusal) && refusal.Code == "expired"
+		}
+		if s == h.agent {
+			_, _, err := s.DataTarget(ctx, i.ID, i.AccessToken, core.EnvdPort)
+			var gateErr *guestproxy.Error
+			// The data gate uses HTTP dispositions, unlike Instance's command
+			// errors. It conceals removed sandboxes as invalid credentials.
+			if !errors.As(err, &gateErr) || (gateErr.Status != http.StatusGone && gateErr.Status != http.StatusUnauthorized) {
+				t.Fatalf("local expiry gate returned %v, want expired or removed", err)
+			}
+			if gateErr.Status == http.StatusUnauthorized {
+				if _, err := s.Instance(ctx, i.ID); !errors.Is(err, ErrNotFound) {
+					t.Fatalf("local expiry gate denied credentials before catalog removal: %v", err)
+				}
 			}
 		}
-		deadline := time.Now().Add(3 * time.Second)
+		// The reaper removes the native guest before it commits catalog removal.
+		deadline := time.Now().Add(5 * time.Second)
 		for {
 			h.engine.mu.Lock()
 			_, exists := h.engine.live[i.ID]
 			h.engine.mu.Unlock()
-			if !exists {
+
+			_, e = s.Instance(ctx, i.ID)
+			notFound := errors.Is(e, ErrNotFound)
+			if !exists && notFound {
 				break
 			}
+			if !notFound && !isExpired(e) {
+				t.Fatalf("unexpected Instance error while waiting for node expiry: %v", e)
+			}
 			if time.Now().After(deadline) {
-				t.Fatal("node expiry did not remove native guest")
+				t.Fatalf("node expiry did not finish: native guest present=%t, last Instance error=%v", exists, e)
 			}
 			time.Sleep(10 * time.Millisecond)
-		}
-		_, e = s.Instance(ctx, i.ID)
-		if !errors.Is(e, ErrNotFound) {
-			t.Fatal("expired removed instance remains catalogued")
 		}
 		mustOK(t, s.ApplyPolicy(ctx, NodePolicy{Version: 2, MaxInstances: 1, MaxSnapshots: 1}))
 		_, e = s.Create(ctx, h.request())
