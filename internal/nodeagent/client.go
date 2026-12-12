@@ -3,12 +3,15 @@ package nodeagent
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/diagnostics"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -97,9 +100,27 @@ func (c *Client) call(ctx context.Context, q command) (response, error) {
 	r.Header.Set("Content-Type", "application/json")
 	res, e := c.http.Do(r)
 	if e != nil {
+		var certVerify *tls.CertificateVerificationError
+		var unknownAuthority x509.UnknownAuthorityError
+		var invalidCert x509.CertificateInvalidError
+		var wrongHost x509.HostnameError
+		var criticalExtension x509.UnhandledCriticalExtension
+		var alert tls.AlertError
+		// Over TCP, crypto/tls wraps its unexported alert in this net.OpError.
+		var remote *net.OpError
+		if errors.Is(e, errTLSPeerRoleMismatch) || errors.As(e, &certVerify) ||
+			errors.As(e, &unknownAuthority) || errors.As(e, &invalidCert) ||
+			errors.As(e, &wrongHost) || errors.As(e, &criticalExtension) ||
+			errors.As(e, &alert) || (errors.As(e, &remote) && remote.Op == "remote error") {
+			return uncertain("response_fence")
+		}
 		return uncertain("transport_uncertain")
 	}
 	defer res.Body.Close()
+	// The agent rejects an invalid execution owner before writing a JSON reply.
+	if res.StatusCode == http.StatusForbidden {
+		return uncertain("response_fence")
+	}
 	var out response
 	maxBytes := int64(2<<20) + 1
 	if q.Operation == "diagnostics" || q.Operation == "egressAudit" {

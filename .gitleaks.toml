@@ -58,3 +58,11 @@ regexes = [
   '''^bd36dfc0b3ad3a8f2e08f7562918ad19b70201bd513d16583283c1568205bfc9$''',
   '''^0f94b9b2f71991df121d1a3e8ee31f8f77b25271d46c65795202e752fa574f0e$''',
 ]
+
+[[allowlists]]
+description = "Historical synthetic API key rotation fixture, not authentication material"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "secret"
+paths = ['''^internal[\\/]server[\\/]routing_hardening_test\.go$''']
+regexes = ['''^cg_previous_rotation_key_123456$''']

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/testpg"
 	"github.com/jackc/pgx/v5"
@@ -238,74 +240,157 @@ func TestPublicationHistoricalRetryDoesNotContactOwnersOrRestoreOldPolicy(t *tes
 }
 
 func TestForceOfflineNodeEvictionRequiresDrainingAndUnreachable(t *testing.T) {
-	var nodeBOffline atomic.Bool
-	f := newControllerHTTPFixtureWithCapacity(t, func(index int, next http.Handler) http.Handler {
-		if index != 1 {
-			return next
-		}
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if nodeBOffline.Load() {
-				http.Error(w, "node offline", http.StatusServiceUnavailable)
-				return
+	for _, test := range []struct{ name, disposition string }{
+		{"busy", ""},
+		{"authenticated-error", "operation_pending"},
+		{"json-fence", "response_fence"},
+		{"stale-incarnation", "response_fence"},
+		{"tls-peer-role", "response_fence"},
+		{"http-503", "response_uncertain"},
+		{"closed-listener", "transport_uncertain"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var disruptNodeB atomic.Bool
+			var nodeBIncarnation string
+			f := newControllerHTTPFixtureWithCapacity(t, func(index int, next http.Handler) http.Handler {
+				if index != 1 {
+					return next
+				}
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if !disruptNodeB.Load() {
+						next.ServeHTTP(w, r)
+						return
+					}
+					switch test.name {
+					case "authenticated-error":
+						_, _ = fmt.Fprintf(w, `{"format":3,"owner":{"nodeId":"node-b","incarnation":%q,"generation":0},"code":"operation_pending","pending":true,"nativeStarted":true}`, nodeBIncarnation)
+					case "json-fence":
+						_, _ = w.Write([]byte(`{"format":3,"owner":{"nodeId":"node-b","incarnation":"wrong-incarnation","generation":0}}`))
+					case "http-503":
+						http.Error(w, "node offline", http.StatusServiceUnavailable)
+					}
+				})
+			}, 2, 2)
+			nodeBIncarnation = f.heartbeats[1].Incarnation
+			ctx := context.Background()
+
+			// Both nodes have active work before any failure is introduced.
+			f.create(http.StatusCreated)
+			f.create(http.StatusCreated)
+			removedCfg := privatePublicationConfig(t, f.app.cfg)
+			removedCfg.Nodes = removedCfg.Nodes[:1]
+			opts := PublishOptions{ForceOfflineNodes: []string{"node-b"}}
+
+			if test.name == "busy" {
+				sandboxes := f.request(f.admin, http.MethodGet, "/internal/nodes/node-b/sandboxes", "", nil, http.StatusOK)
+				if items, ok := sandboxes["items"].([]any); !ok || len(items) == 0 {
+					t.Fatal("node-b must have an active sandbox to test busy removal")
+				}
+				if _, err := PublishConfigurationWithOptions(ctx, removedCfg, 1, opts); !errors.Is(err, ErrForceOfflineNodeReachable) {
+					t.Fatalf("expected reachable refusal before drain, got %v", err)
+				}
 			}
-			next.ServeHTTP(w, r)
+
+			offline := test.name == "http-503" || test.name == "closed-listener"
+			if offline {
+				if test.name == "closed-listener" {
+					f.nodes[1].Close()
+				} else {
+					disruptNodeB.Store(true)
+				}
+				node := f.app.cfg.Nodes[1]
+				client, err := remoteOwnerClient(removedCfg, node, core.ExecutionOwner{NodeID: node.ID, Incarnation: nodeBIncarnation, Generation: 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = nodeagent.ProveQuiescent(ctx, client)
+				client.Close()
+				var disposition *nodeagent.Error
+				if !errors.As(err, &disposition) || disposition.Code != test.disposition || disposition.AuthenticatedDisposition() {
+					t.Fatalf("expected an uncertain offline probe (%s), got %v", test.disposition, err)
+				}
+				if _, err := PublishConfiguration(ctx, removedCfg, 1); err == nil || !strings.Contains(err.Error(), "ownership proof unavailable") {
+					t.Fatalf("expected ownership proof unavailable without force-offline, got %v", err)
+				}
+				if _, err := PublishConfigurationWithOptions(ctx, removedCfg, 1, opts); !errors.Is(err, ErrForceOfflineNotDraining) {
+					t.Fatalf("expected ErrForceOfflineNotDraining before drain, got %v", err)
+				}
+			}
+
+			policyView, err := f.app.policy.db.ReadNodePolicy(ctx, "node-b")
+			if err != nil {
+				t.Fatal(err)
+			}
+			drainBody := identifiedNodePolicyBody(t, "drain-offline-b", desiredPolicy{
+				ID:           policyView.NodeID,
+				Incarnation:  policyView.Incarnation,
+				Revision:     int64(policyView.Policy.Version),
+				MaxInstances: policyView.Policy.MaxInstances,
+				MaxSnapshots: policyView.Policy.MaxSnapshots,
+			})
+			f.request(f.admin, http.MethodPost, "/internal/nodes/node-b/drain", drainBody, nil, http.StatusNoContent)
+			drained, err := f.app.policy.db.Node(ctx, "node-b")
+			if err != nil || drained.State != core.NodeDraining {
+				t.Fatalf("expected durable drain before testing removal, got state=%q err=%v", drained.State, err)
+			}
+
+			switch test.name {
+			case "authenticated-error", "json-fence":
+				disruptNodeB.Store(true)
+			case "stale-incarnation", "tls-peer-role":
+				// Change only the isolated fixture's registered route. The proof
+				// uses the real worker's authorization and TLS handshake.
+				address, incarnation := drained.Address, drained.Incarnation
+				if test.name == "stale-incarnation" {
+					incarnation = "stale-incarnation"
+				} else {
+					address = f.nodes[0].URL
+				}
+				conn, err := store.ReadPostgresConfig(removedCfg.PostgresDSNFile)
+				if err != nil {
+					t.Fatal("cannot read fixture PostgreSQL config")
+				}
+				conn.RuntimeParams["search_path"] = removedCfg.PostgresSchema
+				db, err := pgx.ConnectConfig(ctx, conn)
+				if err != nil {
+					t.Fatal("cannot connect to fixture PostgreSQL")
+				}
+				defer db.Close(ctx)
+				tag, err := db.Exec(ctx, `UPDATE cluster_nodes SET address=$1, incarnation=$2 WHERE id=$3`, address, incarnation, drained.ID)
+				if err != nil || tag.RowsAffected() != 1 {
+					t.Fatalf("could not change fixture owner route: %v", err)
+				}
+			}
+
+			receipt, err := PublishConfigurationWithOptions(ctx, removedCfg, 1, opts)
+			if offline {
+				if err != nil || receipt.Revision != 2 {
+					t.Fatalf("force-offline eviction of drained offline node failed: receipt=%+v err=%v", receipt, err)
+				}
+			} else {
+				reachable := test.name == "busy" || test.name == "authenticated-error"
+				if err == nil || receipt.Revision != 0 || errors.Is(err, ErrForceOfflineNodeReachable) != reachable {
+					t.Fatalf("expected eviction refusal (reachable error=%t): receipt=%+v err=%v", reachable, receipt, err)
+				}
+				if test.disposition != "" {
+					var disposition *nodeagent.Error
+					if !errors.As(err, &disposition) || disposition.Code != test.disposition || disposition.AuthenticatedDisposition() != reachable {
+						t.Fatalf("expected disposition %s (authenticated=%t), got %v", test.disposition, reachable, err)
+					}
+				}
+			}
+
+			node, err := f.app.policy.db.Node(ctx, "node-b")
+			if offline {
+				if !errors.Is(err, store.ErrNotFound) {
+					t.Fatalf("evicted node-b still in PG: %v", err)
+				}
+			} else if err != nil || node.State != core.NodeDraining {
+				t.Fatalf("refused eviction changed node-b: state=%q err=%v", node.State, err)
+			}
+			if _, err := f.app.policy.db.Node(ctx, "node-a"); err != nil {
+				t.Fatalf("healthy node-a missing after attempted node-b eviction: %v", err)
+			}
 		})
-	}, 2, 2)
-	ctx := context.Background()
-
-	// Create 2 sandboxes so both node-a and node-b have active work.
-	_ = f.create(http.StatusCreated)
-	_ = f.create(http.StatusCreated)
-
-	removedCfg := privatePublicationConfig(t, f.app.cfg)
-	removedCfg.Nodes = []core.NodeConfig{removedCfg.Nodes[0]}
-
-	// 1. While node-b is reachable with active sandboxes, --force-offline MUST refuse.
-	if _, err := PublishConfigurationWithOptions(ctx, removedCfg, 1, PublishOptions{ForceOfflineNodes: []string{"node-b"}}); !errors.Is(err, ErrForceOfflineNodeReachable) {
-		t.Fatalf("expected ErrForceOfflineNodeReachable for live busy node, got %v", err)
-	}
-
-	// 2. Make node-b unreachable.
-	nodeBOffline.Store(true)
-
-	// 2a. Without --force-offline, removal fails waiting for ownership proof.
-	if _, err := PublishConfiguration(ctx, removedCfg, 1); err == nil || !strings.Contains(err.Error(), "ownership proof unavailable") {
-		t.Fatalf("expected ownership proof unavailable without force-offline, got %v", err)
-	}
-
-	// 2b. With --force-offline BEFORE draining, removal fails with ErrForceOfflineNotDraining.
-	if _, err := PublishConfigurationWithOptions(ctx, removedCfg, 1, PublishOptions{ForceOfflineNodes: []string{"node-b"}}); !errors.Is(err, ErrForceOfflineNotDraining) {
-		t.Fatalf("expected ErrForceOfflineNotDraining before drain, got %v", err)
-	}
-
-	// 3. Drain node-b via controller admin API while node-b is ALREADY offline.
-	policyView, err := f.app.policy.db.ReadNodePolicy(ctx, "node-b")
-	if err != nil {
-		t.Fatal(err)
-	}
-	drainBody := identifiedNodePolicyBody(t, "drain-offline-b", desiredPolicy{
-		ID:           policyView.NodeID,
-		Incarnation:  policyView.Incarnation,
-		Revision:     int64(policyView.Policy.Version),
-		MaxInstances: policyView.Policy.MaxInstances,
-		MaxSnapshots: policyView.Policy.MaxSnapshots,
-	})
-	f.request(f.admin, http.MethodPost, "/internal/nodes/node-b/drain", drainBody, nil, http.StatusNoContent)
-
-	// 4. Now --force-offline succeeds and removes node-b from PG.
-	receipt, err := PublishConfigurationWithOptions(ctx, removedCfg, 1, PublishOptions{ForceOfflineNodes: []string{"node-b"}})
-	if err != nil || receipt.Revision != 2 {
-		t.Fatalf("force-offline eviction of drained dead node failed: receipt=%+v err=%v", receipt, err)
-	}
-	policy, err := openClusterPolicy(ctx, removedCfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer policy.Close()
-	if _, err := policy.db.Node(ctx, "node-b"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("evicted node-b still in PG: %v", err)
-	}
-	if _, err := policy.db.Node(ctx, "node-a"); err != nil {
-		t.Fatalf("healthy node-a missing after node-b eviction: %v", err)
 	}
 }

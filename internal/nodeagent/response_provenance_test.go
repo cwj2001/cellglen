@@ -2,11 +2,16 @@ package nodeagent
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 // The dynamic assertion keeps this regression compiling before the read-only
@@ -27,11 +32,52 @@ func requireAuthenticatedDisposition(t *testing.T, err error, want bool) {
 }
 
 func TestClientAuthenticatedDispositionRequiresCompleteReplyChecks(t *testing.T) {
-	for _, failure := range []string{"none", "status", "node", "incarnation", "generation", "unknown-field", "trailing-body", "wire-marker", "peer-cn"} {
+	for _, test := range []struct{ failure, code string }{
+		{"none", "operation_pending"},
+		{"status", "response_uncertain"},
+		{"node", "response_fence"},
+		{"incarnation", "response_fence"},
+		{"generation", "response_fence"},
+		{"unknown-field", "response_uncertain"},
+		{"trailing-body", "response_uncertain"},
+		{"wire-marker", "response_uncertain"},
+		{"peer-cn", "response_fence"},
+		{"peer-ca", "response_fence"},
+		{"peer-expired", "response_fence"},
+		{"peer-hostname", "response_fence"},
+		{"peer-critical-extension", "response_fence"},
+		{"client-expired", "response_fence"},
+	} {
+		failure := test.failure
 		t.Run(failure, func(t *testing.T) {
 			h := protocolHarness(t)
-			serverTLS, err := ServerTLS(h.cfg.TLS)
+			files := h.cfg.TLS
+			switch failure {
+			case "peer-ca":
+				files = newCA(t).identity(t, h.cfg.ID)
+			case "peer-hostname":
+				files = h.ca.identity(t, h.cfg.ID, "wrong-host.example")
+			}
+			serverTLS, err := ServerTLS(files)
 			mustOK(t, err)
+			switch failure {
+			case "client-expired":
+				// Only the worker sees an expired certificate. The controller
+				// trusts the server and receives its rejection on the wire.
+				serverTLS.Time = func() time.Time { return time.Now().Add(2 * time.Hour) }
+			case "peer-critical-extension":
+				cert := &serverTLS.Certificates[0]
+				leaf, err := x509.ParseCertificate(cert.Certificate[0])
+				mustOK(t, err)
+				leaf.ExtraExtensions = []pkix.Extension{{
+					Id:       asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 32473, 1},
+					Critical: true,
+					Value:    []byte{5, 0}, // DER NULL
+				}}
+				der, err := x509.CreateCertificate(rand.Reader, leaf, h.ca.cert, leaf.PublicKey, h.ca.key)
+				mustOK(t, err)
+				cert.Certificate[0], cert.Leaf = der, nil
+			}
 			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				// Exercise real request authorization and ownership before injecting
 				// an adversarial response at the actual wire boundary. This fixture
@@ -82,9 +128,16 @@ func TestClientAuthenticatedDispositionRequiresCompleteReplyChecks(t *testing.T)
 			client, err := NewClient(config)
 			mustOK(t, err)
 			defer client.Close()
+			if failure == "peer-expired" {
+				client.transport.TLSClientConfig.Time = func() time.Time { return time.Now().Add(2 * time.Hour) }
+			}
 			id, err := h.agent.newID(false)
 			mustOK(t, err)
 			_, err = client.Instance(context.Background(), id)
+			var disposition *Error
+			if !errors.As(err, &disposition) || disposition.Code != test.code {
+				t.Fatalf("expected node disposition %s, got %v", test.code, err)
+			}
 			requireAuthenticatedDisposition(t, err, failure == "none")
 			if failure == "none" {
 				requirePending(t, err)

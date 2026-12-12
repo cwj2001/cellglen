@@ -112,6 +112,16 @@ func TestControllerRoutingNeverScansOrFallsBackForUnknownIDs(t *testing.T) {
 	}
 }
 
+// Both loops can observe nodes. Join them before changing fixture router state;
+// Close can still wait on the closed channels and release the live services.
+func stopRoutingObservers(f *controllerHTTPFixture) {
+	f.app.cancel()
+	<-f.app.observeDone
+	if f.app.policyDone != nil {
+		<-f.app.policyDone
+	}
+}
+
 func TestControllerHeartbeatCannotUndoDrainAndExpiredObservationOnlyStopsAdmission(t *testing.T) {
 	f := newControllerHTTPFixture(t)
 	created := f.create(201)
@@ -125,11 +135,17 @@ func TestControllerHeartbeatCannotUndoDrainAndExpiredObservationOnlyStopsAdmissi
 	f.state(other, "drain")
 	f.heartbeat(owner)
 	f.create(503)
-	f.app.router.mu.Lock()
-	n := f.app.router.byID[i.Owner.NodeID]
-	n.seen = time.Now().Add(-time.Hour)
-	f.app.router.updateEligible(n)
-	f.app.router.mu.Unlock()
+	stopRoutingObservers(f)
+	func() {
+		f.app.router.mu.Lock()
+		defer f.app.router.mu.Unlock()
+		n := f.app.router.byID[i.Owner.NodeID]
+		if n == nil {
+			t.Fatalf("missing fixture node %s", i.Owner.NodeID)
+		}
+		n.seen = time.Now().Add(-time.Hour)
+		f.app.router.updateEligible(n)
+	}()
 	// Observation freshness is not an ownership/authentication source. An exact
 	// pinned, still-reachable node remains responsible for its existing guest.
 	f.request(f.public, "GET", "/sandboxes/"+id, "", nil, 200)
@@ -466,15 +482,21 @@ func TestControllerCatalogDeadlineExcludesIncompleteOwnerPages(t *testing.T) {
 				created := f.create(http.StatusCreated)
 				versions[created["sandboxID"].(string)] = created["envdVersion"].(string)
 			}
-			f.app.router.mu.Lock()
-			node := f.app.router.byID[f.heartbeats[0].ID]
+			stopRoutingObservers(f)
 			probe := &catalogContinuationDeadlineProbe{
-				Service:   node.service,
 				firstPage: make(chan nodeagent.InstancePage, 1),
 				cancelled: make(chan error, 1),
 			}
-			node.service = probe
-			f.app.router.mu.Unlock()
+			func() {
+				f.app.router.mu.Lock()
+				defer f.app.router.mu.Unlock()
+				node := f.app.router.byID[f.heartbeats[0].ID]
+				if node == nil {
+					t.Fatalf("missing fixture node %s", f.heartbeats[0].ID)
+				}
+				probe.Service = node.service
+				node.service = probe
+			}()
 			ctx := context.Background()
 			if test.callerTimeout != 0 {
 				var cancel context.CancelFunc
@@ -552,14 +574,20 @@ func (h hungCatalogService) Instances(ctx context.Context, _ nodeagent.CatalogRe
 
 func TestCatalogBoundsOfflineLeaseExpiredNodeLatency(t *testing.T) {
 	f := newControllerHTTPFixtureWithCapacity(t, nil, 2, 2)
+	stopRoutingObservers(f)
 	// Expire node-b's lease and replace its service with a hung implementation
 	// BEFORE creating a sandbox so creation lands on healthy node-a.
-	f.app.router.mu.Lock()
-	nodeB := f.app.router.byID["node-b"]
-	nodeB.seen = time.Now().Add(-2 * f.app.router.lease)
-	nodeB.service = hungCatalogService{Service: nodeB.service}
-	f.app.router.updateEligible(nodeB)
-	f.app.router.mu.Unlock()
+	func() {
+		f.app.router.mu.Lock()
+		defer f.app.router.mu.Unlock()
+		nodeB := f.app.router.byID["node-b"]
+		if nodeB == nil {
+			t.Fatal("missing fixture node-b")
+		}
+		nodeB.seen = time.Now().Add(-2 * f.app.router.lease)
+		nodeB.service = hungCatalogService{Service: nodeB.service}
+		f.app.router.updateEligible(nodeB)
+	}()
 
 	created := f.create(http.StatusCreated)
 	id := created["sandboxID"].(string)
@@ -580,7 +608,8 @@ func TestCatalogBoundsOfflineLeaseExpiredNodeLatency(t *testing.T) {
 
 func TestReadyzReflectsRouterEligibilityAndSupersession(t *testing.T) {
 	f := newControllerHTTPFixtureWithCapacity(t, nil, 1, 2)
-	checkReady := func(wantCode int, wantReady bool, wantReason string) {
+	stopRoutingObservers(f)
+	checkReady := func(wantCode int, wantReady, wantAdmitting bool, wantReason string) {
 		t.Helper()
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
@@ -592,37 +621,38 @@ func TestReadyzReflectsRouterEligibilityAndSupersession(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 			t.Fatalf("decode /readyz: %v", err)
 		}
-		if body.Ready != wantReady || body.Reason != wantReason {
-			t.Fatalf("/readyz=%+v want ready=%t reason=%q", body, wantReady, wantReason)
+		if body.Ready != wantReady || body.Admitting != wantAdmitting || body.Reason != wantReason {
+			t.Fatalf("/readyz=%+v want ready=%t admitting=%t reason=%q", body, wantReady, wantAdmitting, wantReason)
 		}
 	}
 
 	// 1. Healthy eligible node -> 200 ready & admitting.
-	checkReady(http.StatusOK, true, "")
+	checkReady(http.StatusOK, true, true, "")
 
 	// 1b. Draining the last node keeps controller 200 ready (so existing
 	// sandboxes stay reachable) while reporting admitting=false.
-	f.app.router.mu.Lock()
-	nodeA := f.app.router.byID["node-a"]
-	nodeA.draining = true
-	f.app.router.updateEligible(nodeA)
-	f.app.router.mu.Unlock()
-	{
-		rec := httptest.NewRecorder()
-		f.app.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
-		var body readinessStatus
-		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &body) != nil || !body.Ready || body.Admitting {
-			t.Fatalf("draining /readyz status=%d body=%+v want 200 ready=true admitting=false", rec.Code, body)
+	nodeA := func() *executionNode {
+		f.app.router.mu.Lock()
+		defer f.app.router.mu.Unlock()
+		n := f.app.router.byID["node-a"]
+		if n == nil {
+			t.Fatal("missing fixture node-a")
 		}
-	}
+		n.draining = true
+		f.app.router.updateEligible(n)
+		return n
+	}()
+	checkReady(http.StatusOK, true, false, "")
 
 	// 2. Lease expired -> 503 no_eligible_nodes (while /healthz still returns 204).
-	f.app.router.mu.Lock()
-	nodeA.draining = false
-	nodeA.seen = time.Now().Add(-2 * f.app.router.lease)
-	f.app.router.updateEligible(nodeA)
-	f.app.router.mu.Unlock()
-	checkReady(http.StatusServiceUnavailable, false, "no_eligible_nodes")
+	func() {
+		f.app.router.mu.Lock()
+		defer f.app.router.mu.Unlock()
+		nodeA.draining = false
+		nodeA.seen = time.Now().Add(-2 * f.app.router.lease)
+		f.app.router.updateEligible(nodeA)
+	}()
+	checkReady(http.StatusServiceUnavailable, false, false, "no_eligible_nodes")
 
 	hz := httptest.NewRecorder()
 	f.app.ServeHTTP(hz, httptest.NewRequest(http.MethodGet, "/healthz", nil))
@@ -631,14 +661,16 @@ func TestReadyzReflectsRouterEligibilityAndSupersession(t *testing.T) {
 	}
 
 	// 3. Publication superseded -> 503 configuration_superseded.
-	f.app.router.mu.Lock()
-	f.app.router.blockPolicyNode(nodeA)
-	f.app.router.mu.Unlock()
-	checkReady(http.StatusServiceUnavailable, false, "configuration_superseded")
+	func() {
+		f.app.router.mu.Lock()
+		defer f.app.router.mu.Unlock()
+		f.app.router.blockPolicyNode(nodeA)
+	}()
+	checkReady(http.StatusServiceUnavailable, false, false, "configuration_superseded")
 }
 
 func TestPreviousAPIKeyAllowsZeroDowntimeRotation(t *testing.T) {
-	prevKey := "cg_previous_rotation_key_123456"
+	prevKey := strings.Repeat("p", 32)
 	prevSum := sha256.Sum256([]byte(prevKey))
 	prevHex := hex.EncodeToString(prevSum[:])
 
@@ -704,7 +736,7 @@ func TestAdminNodeSandboxesReturnsSingleNodeItems(t *testing.T) {
 }
 
 func TestAdminNodesJSONExposesLeaseFresh(t *testing.T) {
-	f := newControllerHTTPFixtureWithCapacity(t, nil, 1, 1)
+	f := newControllerHTTPFixtureWithCapacity(t, nil, 2, 1)
 	fetchRaw := func() []map[string]any {
 		t.Helper()
 		req, err := http.NewRequest(http.MethodGet, f.server.URL+"/internal/nodes", nil)
@@ -727,10 +759,18 @@ func TestAdminNodesJSONExposesLeaseFresh(t *testing.T) {
 	}
 
 	// Expire node-b lease while keeping node-a fresh.
-	f.app.router.mu.Lock()
-	f.app.router.byID["node-a"].seen = time.Now()
-	f.app.router.byID["node-b"].seen = time.Now().Add(-2 * f.app.router.lease)
-	f.app.router.mu.Unlock()
+	stopRoutingObservers(f)
+	func() {
+		f.app.router.mu.Lock()
+		defer f.app.router.mu.Unlock()
+		nodeA, nodeB := f.app.router.byID["node-a"], f.app.router.byID["node-b"]
+		if nodeA == nil || nodeB == nil {
+			t.Fatalf("missing fixture nodes: node-a=%t node-b=%t", nodeA != nil, nodeB != nil)
+		}
+		now := time.Now()
+		nodeA.seen = now
+		nodeB.seen = now.Add(-2 * f.app.router.lease)
+	}()
 
 	byID := map[string]map[string]any{}
 	for _, r := range fetchRaw() {

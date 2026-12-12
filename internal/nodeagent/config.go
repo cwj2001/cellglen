@@ -158,6 +158,9 @@ func ClientTLS(c TLSFiles, ownIdentity string) (*tls.Config, error) {
 	}
 	return tlsMaterial(c, ownIdentity)
 }
+
+var errTLSPeerRoleMismatch = errors.New("TLS peer role mismatch")
+
 func transport(c TLSFiles, own, peer string) (*http.Transport, error) {
 	tc, e := tlsMaterial(c, own)
 	if e != nil {
@@ -165,7 +168,7 @@ func transport(c TLSFiles, own, peer string) (*http.Transport, error) {
 	}
 	tc.VerifyConnection = func(s tls.ConnectionState) error {
 		if len(s.VerifiedChains) == 0 || len(s.PeerCertificates) == 0 || s.PeerCertificates[0].Subject.CommonName != peer {
-			return errors.New("TLS peer role mismatch")
+			return errTLSPeerRoleMismatch
 		}
 		return nil
 	}

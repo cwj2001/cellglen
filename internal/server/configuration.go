@@ -145,9 +145,9 @@ func publicationInfo(ctx context.Context, cfg Config, node core.NodeConfig, inca
 // for an unreachable node that has not first been drained in PostgreSQL.
 var ErrForceOfflineNotDraining = errors.New("force-offline removal requires node to be drained first")
 
-// ErrForceOfflineNodeReachable is returned when --force-offline removal is requested
-// for a node that is still reachable and reports active sandboxes.
-var ErrForceOfflineNodeReachable = errors.New("force-offline node is still reachable with active sandboxes")
+// ErrForceOfflineNodeReachable is returned when a reachable node reports it is
+// not quiescent or returns an authenticated error instead of a proof.
+var ErrForceOfflineNodeReachable = errors.New("force-offline node is reachable but not proven quiescent")
 
 // PublishOptions configures administrative overrides for explicit configuration publication.
 type PublishOptions struct {
@@ -255,8 +255,12 @@ func PublishConfigurationWithOptions(ctx context.Context, cfg Config, expectedRe
 					// If the node actually replied with an authenticated
 					// nodeagent error over mTLS, it is reachable, not offline.
 					var nodeErr *nodeagent.Error
-					if errors.As(e, &nodeErr) {
-						return receipt, fmt.Errorf("%w: node %s responded with %s", ErrForceOfflineNodeReachable, old.ID, nodeErr.Code)
+					if errors.As(e, &nodeErr) && nodeErr.AuthenticatedDisposition() {
+						return receipt, fmt.Errorf("%w: node %s returned %w", ErrForceOfflineNodeReachable, old.ID, nodeErr)
+					}
+					// A fence mismatch or missing proof payload is not an offline observation.
+					if nodeErr == nil || (nodeErr.Code != "transport_uncertain" && nodeErr.Code != "response_uncertain") {
+						return receipt, fmt.Errorf("old node ownership proof unavailable: %w", e)
 					}
 					if old.State != core.NodeDraining {
 						return receipt, fmt.Errorf("%w: node %s is in state %q", ErrForceOfflineNotDraining, old.ID, old.State)

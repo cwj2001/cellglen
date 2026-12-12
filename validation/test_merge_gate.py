@@ -84,6 +84,7 @@ class GoEvidence(unittest.TestCase):
             ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestAdoptRejectsOversizeCapturePair"),
             ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestCaptureHugeSparseFileRemainsSparse"),
             ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestCaptureCopyBoundsMutationAndOwnership"),
+            ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestHostNATSetObservationIsolatedPerSlot"),
         ]
         for package, test in cases:
             with self.subTest(package=package, test=test):

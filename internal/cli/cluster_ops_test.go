@@ -434,8 +434,9 @@ func TestClusterForceOfflineEvictionCLI(t *testing.T) {
 			return store.ConfigurationPublication{}, server.ErrForceOfflineNodeReachable
 		},
 	})
-	if exit != 5 || !strings.Contains(diag.String(), "node_reachable_not_quiescent") {
-		t.Fatalf("expected node_reachable_not_quiescent exit 5, got exit=%d diag=%q", exit, diag.String())
+	if exit != 5 || !strings.Contains(diag.String(), "node_reachable_not_quiescent") ||
+		!strings.Contains(diag.String(), "reachable but did not prove quiescence") {
+		t.Fatalf("expected node_reachable_not_quiescent exit 5 with a quiescence hint, got exit=%d diag=%q", exit, diag.String())
 	}
 	if cur, _ := os.ReadFile(cfgPath); !bytes.Equal(beforeBytes, cur) {
 		t.Fatal("controller.json modified on ErrForceOfflineNodeReachable")

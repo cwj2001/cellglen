@@ -293,11 +293,11 @@ func classifyPublishError(err error, dir, removedNodeID string) (string, string,
 	if errors.Is(err, server.ErrForceOfflineNodeReachable) {
 		if removedNodeID != "" {
 			return "node_reachable_not_quiescent",
-				fmt.Sprintf("node %s is still reachable with active sandboxes (controller.json left untouched); drain it and wait for sandboxes to stop instead of using --force-offline", removedNodeID),
+				fmt.Sprintf("node %s is reachable but did not prove quiescence (controller.json left untouched); inspect the node and finish draining any active sandboxes before retrying without --force-offline", removedNodeID),
 				5
 		}
 		return "node_reachable_not_quiescent",
-			"target node is still reachable with active sandboxes; drain it and wait for sandboxes to stop instead of using --force-offline-node",
+			"target node is reachable but did not prove quiescence; inspect the node and finish draining any active sandboxes before retrying without --force-offline-node",
 			5
 	}
 	if isQuiescenceError(err) {
