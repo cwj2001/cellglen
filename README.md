@@ -20,6 +20,7 @@
   <a href="docs/getting-started/cluster.md">Multi-Node Cluster</a> ·
   <a href="examples/zero-trust-demo/README.md">7-Stage Security Demo</a> ·
   <a href="docs/reference/cli.md">CLI Reference</a> ·
+  <a href="docs/operations/benchmarks.md">Benchmarks</a> ·
   <a href="docs/index.md">Docs</a> ·
   <a href="ROADMAP.md">Roadmap</a>
 </p>
@@ -146,6 +147,6 @@ See the runnable clients ([Python sync](docs/examples/first-sandbox.py), [Python
 ## 7-Stage Security Demo, Documentation & License
 
 - **2-Minute Zero-Trust & Secretless Demo** — run the 7-stage live attack-defense gauntlet (metadata/rebind block, DNS bypass block, disk/inode `ENOSPC`, millisecond stream cutoff, pause/resume, NFLOG audit, and secretless credential brokering + anti-exfiltration) in [`examples/zero-trust-demo/`](examples/zero-trust-demo/README.md).
-- **Documentation** — browse the [full documentation](docs/index.md), [Secretless Credentials](docs/guides/credentials.md), [Architecture](docs/concepts/architecture.md), [CLI Reference](docs/reference/cli.md), [HTTP API](docs/reference/api.md), [Egress Policy](docs/guides/egress.md), [Contributing](CONTRIBUTING.md), and [Security Policy](SECURITY.md).
+- **Documentation** — browse the [full documentation](docs/index.md), [Secretless Credentials](docs/guides/credentials.md), [Architecture](docs/concepts/architecture.md), [CLI Reference](docs/reference/cli.md), [HTTP API](docs/reference/api.md), [Egress Policy](docs/guides/egress.md), [Contributing](CONTRIBUTING.md), and [Security Policy](SECURITY.md). See the [verified v0.1.0 benchmarks](docs/operations/benchmarks.md) for single-node density, concurrency, and soak results.
 
 CellGlen is licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for copyright and attribution details.
