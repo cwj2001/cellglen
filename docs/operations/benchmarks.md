@@ -152,6 +152,25 @@ Every bug and bottleneck below was discovered during real-host stress testing, f
 | **In-place broker listener epoch drop & ephemeral port guard** | `578ea17f` | Close+rebind during `updateNetwork` hit transient `EADDRINUSE` via `fork..execve` `O_CLOEXEC` window + `ip_local_port_range` colliding with `15353`/`18080` | `192 / 192` 64-way `updateNetwork` PASS with `0` warnings; `cellglen doctor` checks `port_range_overlap` |
 | **Single `64 KiB` netlink dump + `host-if.lock` + 15s audit attach deadline** | `bfa5bd17`, `9721fcc4` | `hostAddresses()` called `iface.Addrs()` per interface (`O(N²)` `RTM_GETADDR` dumps) and hit kernel `NLM_F_DUMP_INTR` under concurrent veth mutations | **`2.5×–6.7×` speedup**, `0` `NLM_F_DUMP_INTR`, lifted tested idle cap from `588` → **`1,000` VMs** |
 | **Exact `--slot` passthrough on `Kill`/`KillSlot`, `reserveNetwork` slot cache, `1s` audit persistence probe & `_busy_timeout=1000`** | `ca26a8e9` | `Driver.Kill` omitted `--slot` on `status`/`kill`/`clean` (3× `O(N)` `slots/*.json` scans); `reserveNetwork` re-read all `networks/*.json` under `networks.lock`; `checkEgressAuditPersistence` (`100 ms`) & `_busy_timeout=100` tripped under 650+ concurrent audit streams | **`1,000 / 1,000` server-side creates with `0` `egress_audit_unavailable` `502`s** and `0` warnings; zero userspace `O(N)` scans in `Remove` and `reserveNetwork` |
+| **Multi-controller HA `data/secrets.key` provisioning & distribution** | `3420cf6d` | Active-active PG16 HA controllers generated independent random `data/secrets.key` files, causing cross-controller secret decryption (`400: secret resolution failed`) on `updateNetwork` / `create` | `cluster init` + `controller-bundle` + `join` (`--update` / `--replace-secrets-key`) + `doctor` distribute and guard one shared `0600` key (zero leakage into node/gateway bundles); verified end-to-end in live PG16 dual-controller HA drill |
+
+---
+
+## 5a. PostgreSQL 16 + Active-Active Dual-Controller HA + Standalone `data-gateway` + Day-2 Drill (`3420cf6d`)
+
+Provisioned strictly via the real `cellglen cluster` CLI (`cluster init`, `controller-bundle`, `node-bundle`, `gateway-bundle`, `cluster join`, `cluster publish`) across two hosts:
+- **Control + Data-Gateway host**: PostgreSQL 16.16 + two active-active controllers (`ctrl-1`, `ctrl-2`) + standalone `gw-1` (`cellglen serve gateway`).
+- **Remote KVM worker host (`kvm-test-node`)**: `node-1` (`cellglen serve node-agent`, `base` + `python` templates, Firecracker KVM).
+
+| Drill stage | What was tested live | Verified result |
+| :--- | :--- | :--- |
+| **Stage 1: Shared PG16 vault, standalone gateway & cross-controller ops** | `Secret.create` on `ctrl-1` → `Secret.list` & live `updateNetwork` decryption on `ctrl-2`; `gw-1` exec, 64 KiB file roundtrip, `python3`, multi-node controller-IP SSRF hard-deny (`403 ssrf_blocked`); cross-controller `pause` → auto-resume `connect`, `snapshot`, `fork`, `metrics`; Day-2 `node sandboxes`, `snapshot list`, `egress audit` | **PASS** (100% cross-controller parity, 0 secret leakage) |
+| **Stage 2: Active-active failover (`SIGKILL ctrl-1`)** | `10` live sandboxes running → `SIGKILL ctrl-1` → `ctrl-2` creates `8` new sandboxes while `ctrl-1` is dead → `18 / 18` commands execute via standalone `gw-1` → `ctrl-1` restarts, returns `/readyz = 200`, observes all `18` sandboxes, drains `18 / 18` | **PASS** (zero-downtime failover & clean recovery) |
+| **Stage 3: Dual-controller burst + gateway throughput** | `64`-way concurrent create split across `ctrl-1` + `ctrl-2` (`base` + `python`) + `120` remote execs through standalone `gw-1` (32-way worker pool inside default `maxConcurrentGuestRequests = 64`) | **`64 / 64` created in `5.82s` (`11.00 VMs/s`, `0` 503s, `0` errors)**; **`120 / 120` `gw-1` execs at `155.8 ops/s`** |
+| **Stage 4a: `node drain --wait` & `node ready`** | `2` active sandboxes → `node drain --wait` → both controllers report `/readyz` `ready=true, admitting=false` → new creates return `503` while existing workloads run via `gw-1` → deleting active sandboxes unblocks `drain --wait` (exit `0`) → `node ready` restores `admitting=true` | **PASS** |
+| **Stage 4b: Zero-downtime API key rotation** | `cluster rotate-api-key` → `controller-bundle` + `cluster join --update` on `ctrl-2` → verify BOTH old & new keys return `200` on `ctrl-1` & `ctrl-2` → `--revoke-previous` + refresh → old key `401`, new key `200` on both | **PASS** |
+| **Stage 4c: Full 4-daemon leaf cert renewal** | `cluster renew-certs --cert-days 180` on `ctrl-1` + regenerated `controller-bundle`, `gateway-bundle`, `node-bundle` applied via `cluster join --update` across all 4 daemons → new cert serials verified on all 4 → canary `create(ctrl-2) → exec(gw-1) → kill(ctrl-1)` | **PASS** |
+| **Stage 4d: Last-node guard & zero-leak audit** | `cluster node-remove --publish --dry-run` on sole worker refuses with `cannot_remove_last_node` (exit `2`); post-drill host audit on `kvm-test-node` | **PASS** (`fc=0 netns=0 cgv=0 vmnat=0`) |
 
 ---
 
@@ -232,10 +251,12 @@ Every remaining superlinear latency curve, throughput ceiling, and RAM overhead 
 - **Exact code paths**: `internal/nodeagent/egress_audit.go:174-187`, `internal/nodeagent/executor.go:400`, `internal/egressaudit/store.go:142`, `internal/egressaudit/health.go:29-75` (executes `DELETE` eviction + `16 KiB` `persistence_probe` insert/delete + `fsync` under `s.mu` twice per create).
 - **v0.2 target**: Coalesce healthy persistence probes over a bounded window (e.g., `1s`) and decouple audit record writes onto a dedicated batched writer goroutine.
 
-#### 7. Serial audit stream re-attachment on full-node restart (`123–132s` at ~295 VMs)
-- **Evidence**: Restarting a node holding ~295 live microVMs took `132s` (`SIGTERM`) and `123.5s` (`SIGKILL`).
-- **Exact code path**: `SetEgressAuditObserver` (`internal/worker/fc_engine.go:417-441`) serially loops over `networks/*.json` and spawns `sudo vmm-helper net-audit` one slot at a time.
-- **v0.2 target**: Bounded parallel re-attachment during startup recovery (and instant single-process multiplexing with the resident helper daemon), targeting `< 15s` recovery at 300+ live VMs.
+#### 7. Serial audit stream re-attachment & sequential template SHA-256 verification on full-node restart
+- **Evidence**:
+  - Restarting a node holding ~295 live microVMs took `132s` (`SIGTERM`) and `123.5s` (`SIGKILL`) re-attaching NFLOG audit streams serially.
+  - Cold-restarting `node-agent` with 2 templates (`base` + `python`: `3.0 GiB` logical / `1.15 GiB` sparse `rootfs.ext4` + `snapshot.mem`) spent `~22s` sequentially SHA-256 verifying template files before opening its listener.
+- **Exact code path**: `SetEgressAuditObserver` (`internal/worker/fc_engine.go:417-441`) serially loops over `networks/*.json` and spawns `sudo vmm-helper net-audit` one slot at a time; template verification hashes template artifacts sequentially at startup.
+- **v0.2 target**: Bounded parallel audit re-attachment (or instant multiplexing inside the resident helper daemon) and parallel multi-core template SHA-256 verification, targeting `< 15s` recovery at 300+ live VMs and `< 4s` cold template startup.
 
 ---
 
@@ -258,4 +279,4 @@ Every remaining superlinear latency curve, throughput ceiling, and RAM overhead 
   to stop NetworkManager and `systemd-udevd` from probing every transient sandbox veth interface.
 
 #### 10. Multi-node horizontal scaling (next validation milestone)
-- Because single-node create throughput (`~10.5 VMs/s`) is 100% bounded by local data-node KVM/helper execution while the controller consumes `< 0.25 vCPU`, adding data nodes is expected to scale cluster throughput linearly (`N × ~10 VMs/s`). Multi-node PostgreSQL 16 + dual-controller HA + standalone `data-gateway` scaling and burst-scheduling balance will be recorded here once the second KVM test host is benchmarked.
+- PostgreSQL 16 + active-active dual-controller HA + standalone `data-gateway` + single remote KVM worker (`node-1`) is now verified end-to-end above (`11.00 VMs/s` 64-way burst, `155.8 ops/s` gateway exec, zero-downtime `SIGKILL` failover). Because create throughput is 100% bounded by per-node KVM/helper execution while controllers consume `< 0.25 vCPU`, adding a second KVM worker node (`node-2`) is expected to scale cluster throughput linearly (`~20 VMs/s`). Two-worker scaling and live cross-node `--force-offline` eviction will be recorded here once the second KVM host is provisioned.

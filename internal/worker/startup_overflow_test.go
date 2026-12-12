@@ -11,15 +11,16 @@ import (
 func TestStartupOverflowQueueBoundsAndAdmission(t *testing.T) {
 	for _, timeout := range []bool{false, true} {
 		t.Run(map[bool]string{false: "claim-release", true: "wait-expiry"}[timeout], func(t *testing.T) {
-			n, err := openNodeResources(NodeResourceConfig{StateDir: filepath.Join(t.TempDir(), "node"), MemoryPoolBytes: 8 << 30, StartupOverflow: &StartupOverflowConfig{Mode: "queue", MaxQueued: 1, MaxWaitSeconds: 1}}, numericReader(), 5*time.Millisecond)
+			n, err := openNodeResources(NodeResourceConfig{StateDir: filepath.Join(t.TempDir(), "node"), MemoryPoolBytes: 8 << 30, StartupOverflow: &StartupOverflowConfig{Mode: "queue", MaxQueued: 1, MaxWaitSeconds: 1}}, numericReader(), 100*time.Millisecond)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer n.Close()
 			waitResource(t, n, func(s NodeResourceStatus) bool { return s.Reason == "" })
 			first := acquireResource(t, n, "first", 4000, 1<<30)
-			if !n.Admission(1000, 1<<30).Accepting {
-				t.Fatal("CPU exhaustion closed queue admission")
+			a := n.Admission(1000, 1<<30)
+			if !a.Accepting {
+				t.Fatalf("CPU exhaustion closed queue admission: %+v", a)
 			}
 			type result struct {
 				claim *StartupClaim
