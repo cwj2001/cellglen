@@ -1,41 +1,38 @@
 # PTY and local file watch
 
-Use a **PTY** when an agent or user needs an interactive shell session, and **file watch** when you need notifications for local changes inside a guest directory. Neither is an output-history replay service; both run over the sandbox's existing `envd` data plane (`X-Access-Token`) within the sandbox's effective lifetime (`endAt`).
-
-Check [compatibility](../reference/compatibility.md) for current JS and Python verification status (directory watch and PTY sessions are live-verified on Firecracker KVM across JS and Python sync/async SDKs with native `cellglen-envd`).
+Use a PTY for an interactive guest shell and a directory watch for local file-change notifications. Both use the sandbox's access token and stop working when its lease expires. Neither replays events missed while disconnected. The examples use E2B JavaScript `2.55.0` with Node.js 22+; see [compatibility](../reference/compatibility.md) for the Python SDK.
 
 <p class="docs-diagram" tabindex="0">
-  <img src="../diagrams/timeout-scopes-light.svg#gh-light-mode-only" alt="Stopping an application's wait or stream does not terminate its original guest process or delete its sandbox. Process termination is separate from sandbox removal at explicit deletion or effective expiry." />
-  <img src="../diagrams/timeout-scopes-dark.svg#gh-dark-mode-only" alt="Stopping an application's wait or stream does not terminate its original guest process or delete its sandbox. Process termination is separate from sandbox removal at explicit deletion or effective expiry." />
+  <img src="../diagrams/timeout-scopes-light.svg#gh-light-mode-only" alt="Disconnecting a stream does not itself kill the guest process. Process termination and sandbox deletion or expiry are separate." />
+  <img src="../diagrams/timeout-scopes-dark.svg#gh-dark-mode-only" alt="Disconnecting a stream does not itself kill the guest process. Process termination and sandbox deletion or expiry are separate." />
 </p>
 
 ## PTY: interactive guest shell
 
-Supported PTY operations (`sandbox.pty.*` in the official JS & Python E2B SDKs v2):
-- Launch a shell with `user` (`user`/UID `1000`), `cwd`, `envs`, and initial `cols`/`rows`.
-- Resize a live terminal (`pty.resize(pid, { cols, rows })`).
-- Send bytes (`pty.sendInput(pid, bytes)` in JS / `pty.send_stdin(pid, bytes)` in Python) — enable raw mode before sending binary/control bytes if you do not want line-discipline echo or translation.
-- Disconnect and reconnect to the same running shell (`pty.connect(pid, ...)`): delivers fresh output only, never historical gap replay.
-- Terminate explicitly with `pty.kill(pid)`.
+- Use `sandbox.pty.create()` to start a shell. In JavaScript, set `user`, `cwd`, `envs`, `cols`, and `rows` as needed. The stock templates use `user` (UID `1000`) by default.
+- Send bytes with `pty.sendInput(pid, bytes)` in JavaScript or `pty.send_stdin(pid, bytes)` in Python. Terminal settings can echo or translate input.
+- Resize a live terminal with `pty.resize(pid, { cols, rows })` in JavaScript. Use `pty.kill(pid)` to terminate it explicitly.
+- `onData` receives byte chunks, not lines. Treat terminal escape sequences as untrusted guest output.
 
-> [!NOTE]
-> `onData` receives raw byte chunks, not whole lines. Matching upstream E2B, `pty.create()` defaults to a 60 s process timeout (`timeoutMs: 60_000` / `timeout=60`); pass `timeoutMs: 0` (JS) or `timeout=0` (Python) for long-lived sessions. Disconnecting a PTY stream leaves the guest shell running—call `pty.kill(pid)` when finished and treat terminal escape sequences as untrusted guest output.
+The JavaScript examples use the connected `sandbox` from [Commands and files](commands-and-files.md#connect-to-an-existing-sandbox).
+
+`pty.create()` sets a deadline for the guest shell and its initial stream (60 seconds by default). Use `timeoutMs: 0` in JavaScript or `timeout=0` in Python to omit the Start deadline. Disconnecting or aborting a stream does not kill the shell. A `pty.connect()` timeout only ends that attachment; the original Start deadline and sandbox lease still apply.
 
 <details>
-<summary>Complete finite PTY client (E2B JavaScript SDK v2)</summary>
+<summary>Finite PTY example</summary>
 
 ```js
 const controller = new AbortController();
 const chunks = [];
 let bytes = 0;
-let resolveMarker, rejectMarker, resolveExit, markerFailure;
+let resolveMarker, rejectMarker, resolvePtyExit, markerFailure;
 const marker = new Promise((res, rej) => { resolveMarker = res; rejectMarker = rej; });
 const observedMarker = marker.catch(err => { markerFailure = err; });
-const exited = new Promise(res => { resolveExit = res; });
+const ptyExited = new Promise(res => { resolvePtyExit = res; });
 const deadline = setTimeout(() => rejectMarker(new Error('PTY marker deadline')), 10_000);
-let handle;
+let ptyHandle;
 try {
-  handle = await sandbox.pty.create({
+  ptyHandle = await sandbox.pty.create({
     cols: 91,
     rows: 27,
     cwd: '/tmp',
@@ -55,25 +52,25 @@ try {
       if (Buffer.concat(chunks).includes(Buffer.from('CELLGLEN_PTY_READY'))) resolveMarker();
     },
   });
-  handle.wait().then(resolveExit, resolveExit);
+  ptyHandle.wait().then(resolvePtyExit, resolvePtyExit);
   if (markerFailure) throw markerFailure;
   // Split the marker so echoed input is not mistaken for command output
   await sandbox.pty.sendInput(
-    handle.pid,
+    ptyHandle.pid,
     new TextEncoder().encode("printf 'CELLGLEN_%s\\n' PTY_READY\n"),
     { requestTimeoutMs: 15_000 },
   );
   await observedMarker;
   if (markerFailure) throw markerFailure;
-  await sandbox.pty.resize(handle.pid, { cols: 113, rows: 39 }, { requestTimeoutMs: 15_000 });
+  await sandbox.pty.resize(ptyHandle.pid, { cols: 113, rows: 39 }, { requestTimeoutMs: 15_000 });
 } finally {
   clearTimeout(deadline);
-  if (handle) {
+  if (ptyHandle) {
     try {
-      await sandbox.pty.kill(handle.pid, { requestTimeoutMs: 15_000 });
-      await exited;
+      await sandbox.pty.kill(ptyHandle.pid, { requestTimeoutMs: 15_000 });
+      await ptyExited;
     } finally {
-      await handle.disconnect();
+      await ptyHandle.disconnect();
       controller.abort();
     }
   } else {
@@ -84,66 +81,73 @@ try {
 
 </details>
 
-To reconnect while the shell is alive:
+Start a **new** shell for this reconnect example. The previous example terminates its shell before returning.
 
 ```js
-const pid = handle.pid;
-await handle.disconnect();
-const attached = await sandbox.pty.connect(pid, {
-  onData(data) { /* consume fresh bytes */ },
-  timeoutMs: 30_000,
+const shell = await sandbox.pty.create({
+  cols: 80, rows: 24, cwd: '/tmp', user: 'user', timeoutMs: 30_000,
   requestTimeoutMs: 15_000,
 });
-await sandbox.pty.sendInput(pid, new TextEncoder().encode('pwd\n'), { requestTimeoutMs: 15_000 });
+let attachedPty;
+try {
+  await shell.disconnect();
+  attachedPty = await sandbox.pty.connect(shell.pid, {
+    onData(data) { /* consume newly delivered bytes */ },
+    timeoutMs: 15_000,
+    requestTimeoutMs: 15_000,
+  });
+  await sandbox.pty.sendInput(
+    shell.pid, new TextEncoder().encode('pwd; exit\n'), { requestTimeoutMs: 15_000 },
+  );
+  await attachedPty.wait();
+} finally {
+  await attachedPty?.disconnect();
+}
 ```
+
+Attach before the shell exits if you need its output. Already subscribed streams can receive queued bytes and the exit event. A fresh attachment may catch the last bytes still being read from the PTY, or receive only the exit event if the shell finished between lookup and subscription. After `envd` removes the PID, attach returns `not_found`; there is no output replay.
 
 ## Watch: local directories
 
 Watch a local guest directory (for example under `/tmp`) for `create`, `write`, `chmod`, `rename`, and `remove` notifications:
 
-- **Live-verified across SDKs**: JS `files.watchDir()` (streaming), Python sync `files.watch_dir()` (polling), and Python async `files.watch_dir()` (streaming) are all verified on live Firecracker KVM (including kernel `inotify` cleanup verification on stop, `recursive`, and `includeEntry` on local paths).
-- **Local ext4 paths only**: do not rely on watch for `/dataset` S3 mounts.
-- **Advisory notifications**: watch is not a lossless, globally ordered filesystem journal—verify authoritative file contents with `files.read()`.
+- JavaScript `files.watchDir()` and async Python `files.watch_dir()` stream events. Sync Python `files.watch_dir()` polls.
+- Use local guest paths, including `/tmp`, which is tmpfs on the stock templates. Do not rely on watch for `/dataset` S3 mounts.
+- Watch notifications can be dropped and are not a filesystem history. Read the file with `files.read()` to confirm its current contents.
 
 <details>
-<summary>Complete local watch client (E2B JavaScript SDK v2)</summary>
+<summary>Local watch example</summary>
 
 ```js
-import { randomUUID } from 'node:crypto';
-
-const root = `/tmp/cellglen-watch-${randomUUID()}`;
+const root = `/tmp/cellglen-watch-${crypto.randomUUID()}`;
 await sandbox.commands.run(`mkdir -m 700 '${root}'`, { timeoutMs: 10_000 });
-const controller = new AbortController();
-let resolveExit;
-const exited = new Promise(res => { resolveExit = res; });
-const events = [];
+let resolveChange, resolveExit;
+const changed = new Promise(resolve => { resolveChange = resolve; });
+const exited = new Promise(resolve => { resolveExit = resolve; });
 let watcher;
 try {
-  watcher = await sandbox.files.watchDir(root, async event => {
-    events.push({ name: event.name, type: event.type });
-    if (events.length > 256) events.shift();
+  watcher = await sandbox.files.watchDir(root, event => {
+    if (event.name === 'example.txt' && event.type === 'create') resolveChange(true);
   }, {
     timeoutMs: 10_000,
-    requestTimeoutMs: 15_000,
-    signal: controller.signal,
-    onExit(error) {
-      resolveExit(error === undefined ? 'clean' :
-        error?.name === 'TimeoutError' ? 'timeout' : 'other');
-    },
+    requestTimeoutMs: 5_000,
+    onExit: resolveExit,
   });
-  await sandbox.commands.run("printf 'first\\n' > example.txt; chmod 600 example.txt", {
+  await sandbox.commands.run("printf 'first\\n' > example.txt", {
     cwd: root,
-    timeoutMs: 10_000,
+    timeoutMs: 5_000,
   });
+  const sawCreate = await Promise.race([changed, exited.then(() => false)]);
+  const contents = await sandbox.files.read(`${root}/example.txt`, { requestTimeoutMs: 5_000 });
+  console.log({ sawCreate, contents });
 } finally {
   try {
     if (watcher) {
-      await watcher.stop(); // Does not await onExit; wait separately
+      await watcher.stop();
       await exited;
     }
   } finally {
-    controller.abort();
-    await sandbox.commands.run(`rm -f '${root}/example.txt'; rmdir '${root}'`, { timeoutMs: 10_000 });
+    await sandbox.commands.run(`rm -f '${root}/example.txt'; rmdir '${root}'`, { timeoutMs: 5_000 });
   }
 }
 ```
@@ -154,9 +158,11 @@ try {
 
 | Event | Effect | Scope |
 | --- | --- | --- |
-| `watcher.stop()` + `onExit` | Clean subscription exit | Stops callbacks for this watch only |
-| `AbortSignal` / `timeoutMs` | Ends this watch stream | Does not stop other commands or delete the sandbox |
-| Sandbox `endAt` expiry | Rejects further operations and revokes active streams in milliseconds | Entire sandbox; connect cannot revive it |
+| `watcher.stop()` | Stops this watch; `onExit` runs separately | Other commands and watches are unaffected |
+| `AbortSignal` / watch `timeoutMs` | Ends this watch stream | Does not kill guest processes or delete the sandbox |
+| Sandbox `endAt` expiry | Revokes open data streams and prevents further data access | The whole sandbox; management connect cannot revive an expired sandbox |
+
+Data requests also do not wake a suspended sandbox. See [sandbox lifecycle](../concepts/lifecycle.md#explicit-same-node-suspension) for management resume.
 
 ## Related references
 

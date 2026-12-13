@@ -131,6 +131,41 @@ class PythonDocsExamplesTests(unittest.TestCase):
                 self.assertEqual(code, 2)
                 self.assertIn('CELLGLEN_API_URL', err.getvalue())
 
+            with self.subTest(example=name, case='blank-env-rejected'):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    code = mod.main(
+                        env={'CELLGLEN_API_URL': '   ', 'CELLGLEN_API_KEY': '   '},
+                        sdk_module=_FakeBackend().make_sdk_module(asynchronous=asynchronous),
+                    )
+                self.assertEqual(code, 2)
+
+            with self.subTest(example=name, case='invalid-origin-rejected'):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    code = mod.main(
+                        env={
+                            'CELLGLEN_API_URL': 'http://127.0.0.1:8443',
+                            'CELLGLEN_API_KEY': 'test-key',
+                        },
+                        sdk_module=_FakeBackend().make_sdk_module(asynchronous=asynchronous),
+                    )
+                self.assertEqual(code, 2)
+
+            with self.subTest(example=name, case='empty-sandbox-url-falls-back-to-api-url'):
+                backend = _FakeBackend()
+                env = {
+                    'CELLGLEN_API_URL': 'https://127.0.0.1:8443/',
+                    'CELLGLEN_SANDBOX_URL': '   ',
+                    'CELLGLEN_API_KEY': 'test-key',
+                }
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = mod.main(env=env, sdk_module=backend.make_sdk_module(asynchronous=asynchronous))
+                self.assertEqual(code, 0)
+                self.assertEqual(backend.init_kwargs['api_url'], 'https://127.0.0.1:8443')
+                self.assertEqual(backend.init_kwargs['sandbox_url'], 'https://127.0.0.1:8443')
+
             with self.subTest(example=name, case='happy-path'):
                 backend = _FakeBackend()
                 env = {

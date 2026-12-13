@@ -1,8 +1,8 @@
 flowchart TB
     accTitle: Client input and operator configuration are separate
-    accDescr: The tutorial client.json supplies the application's SDK origins, key and template ID. apiUrl reaches cellglen serve controller, configured by controller.json and its listen field. sandboxUrl can use that same listener or an optional cellglen serve gateway listener configured by gateway.json. The controller's nodes address and the gateway's nodes URL reach the private cellglen serve node-agent listener configured by node.json.
+    accDescr: The tutorial client.json supplies the application's SDK origins, key and template ID. The standard cluster filenames are shown. apiUrl reaches cellglen serve controller, configured by controller.json and its listen field. sandboxUrl can use that same listener or an optional cellglen serve gateway listener configured by data-gateway.json. The controller's nodes address and the gateway's nodes URL reach the private cellglen serve node-agent listener configured by node-agent.json.
     %% Sources: docs/getting-started/quickstart.md client input; internal/cli/serve.go; internal/nodeagent/config.go; internal/datagateway/config.go
     client["client.json<br/>Application + SDK"] -->|"apiUrl<br/>sandboxUrl option 1"| controller["controller.json<br/>cellglen serve controller: listen"]
-    client -->|"sandboxUrl<br/>option 2"| gateway["gateway.json<br/>cellglen serve gateway<br/>listen (optional)"]
-    controller -->|"nodes[].address"| node["node.json<br/>cellglen serve node-agent: listen"]
+    client -->|"sandboxUrl<br/>option 2"| gateway["data-gateway.json<br/>cellglen serve gateway<br/>listen (optional)"]
+    controller -->|"nodes[].address"| node["node-agent.json<br/>cellglen serve node-agent: listen"]
     gateway -->|"nodes[].url"| node

@@ -1,7 +1,7 @@
 ---
 layout: home
-title: Self-hosted E2B-compatible Firecracker sandboxes on Linux
-description: Self-hosted E2B-compatible Firecracker sandboxes on Linux — no Kubernetes, no Nomad, no Terraform.
+title: CellGlen documentation
+description: Deploy, operate, and integrate self-hosted Firecracker sandboxes on Linux.
 ---
 
 <CellGlenHome />
@@ -10,13 +10,15 @@ description: Self-hosted E2B-compatible Firecracker sandboxes on Linux — no Ku
 
 ## Documentation directory
 
-| Start with a goal | Read |
+| Task | Guides |
 | --- | --- |
-| Evaluate and bootstrap | [Choose your path](getting-started/overview.md), [single-host install](getting-started/installation.md), [multi-node cluster](getting-started/cluster.md), [your first sandbox](getting-started/quickstart.md) |
-| Understand architecture and config | [Architecture](concepts/architecture.md), [lifecycle and outcomes](concepts/lifecycle.md), [configuration walkthrough](getting-started/configuration.md) |
-| Build an integration | [Commands and files](guides/commands-and-files.md), [secretless credential brokering](guides/credentials.md), [egress policy and DNS proxy](guides/egress.md), [templates](guides/templates.md), [storage bindings](guides/storage.md), [checkpoints](guides/checkpoints.md), [create intents](guides/create-intents.md), [declared application HTTP](guides/application-http.md), [PTY and watch](guides/pty-and-watch.md) |
+| Choose a deployment | [Deployment options](getting-started/overview.md), [architecture](concepts/architecture.md), [configuration walkthrough](getting-started/configuration.md) |
+| Run sandbox workloads | [Commands and files](guides/commands-and-files.md), [PTY and file watch](guides/pty-and-watch.md), [application HTTP](guides/application-http.md), [lifecycle and outcomes](concepts/lifecycle.md), [create intents](guides/create-intents.md) |
+| Configure network access | [Egress policy and DNS proxy](guides/egress.md), [credential brokering](guides/credentials.md) |
+| Configure templates and storage | [Templates](guides/templates.md), [storage bindings](guides/storage.md), [checkpoints](guides/checkpoints.md) |
 | Operate a deployment | [Deployment](operations/deployment.md), [day-two operations](operations/day-two.md), [troubleshooting](operations/troubleshooting.md), [backup and recovery](operations/backup-and-recovery.md), [upgrades](operations/upgrades.md), [security](operations/security.md) |
-| Look up exact contracts | [CLI](reference/cli.md), [HTTP API](reference/api.md), [configuration](reference/configuration.md), [compatibility](reference/compatibility.md), [project status](reference/limits.md) |
+| Look up a contract | [CLI](reference/cli.md), [HTTP API](reference/api.md), [configuration](reference/configuration.md), [SDK compatibility](reference/compatibility.md), [project status and limits](reference/limits.md) |
 | Contribute | [Development and verification](development/contributing.md), [documentation workflow](development/documentation.md) |
+| Size a deployment | [Benchmarks and sizing](operations/benchmarks.md) |
 
 </div>

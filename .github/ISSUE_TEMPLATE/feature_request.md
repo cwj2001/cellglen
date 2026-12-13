@@ -1,18 +1,18 @@
 ---
 name: Feature request
-about: Propose a capability, E2B API enhancement, or operational improvement
+about: Suggest an improvement to CellGlen
 title: "[feat]: "
 labels: ["enhancement"]
 ---
 
-## Problem statement
+## What are you trying to do?
 
-What workflow or requirement is currently blocked or awkward?
+Describe the workflow and where CellGlen falls short.
 
-## Proposed design
+## What would help?
 
-Describe the desired CLI, HTTP API, E2B SDK, or operational behavior (including security/isolation boundaries if relevant).
+Describe the behavior you would like. Examples of how you would use it are welcome.
 
 ## Alternatives considered
 
-Any workarounds or alternative approaches you evaluated.
+If you have a workaround, tell us what it does and where it falls short.

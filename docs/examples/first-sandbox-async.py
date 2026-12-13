@@ -12,10 +12,12 @@ and SSL_CERT_DIR="" before running Python.
 """
 import asyncio
 import os
+import re
 import sys
+from urllib.parse import urlsplit
 
 # Disable pre-write connection retries before importing e2b so create is never replayed.
-os.environ.setdefault('E2B_CONNECTION_RETRIES', '0')
+os.environ['E2B_CONNECTION_RETRIES'] = '0'
 
 PAYLOAD = b'Hello from CellGlen\n'
 GUEST_PATH = '/tmp/cellglen-hello.txt'
@@ -26,14 +28,29 @@ def _load_e2b():
     return e2b
 
 
+def _https_origin(value):
+    if not re.fullmatch(r'https://[^\s/?#@\\]+/?', value):
+        raise ValueError('Use a trusted CellGlen HTTPS origin')
+    parsed = urlsplit(value)
+    if not parsed.hostname or parsed.port == 0:
+        raise ValueError('Use a trusted CellGlen HTTPS origin')
+    return f'https://{parsed.netloc}'
+
+
 async def run_async(*, env=None, sdk_module=None):
     environ = os.environ if env is None else env
-    api_url = environ.get('CELLGLEN_API_URL', '').rstrip('/')
-    sandbox_url = environ.get('CELLGLEN_SANDBOX_URL', api_url).rstrip('/')
-    api_key = environ.get('CELLGLEN_API_KEY', '')
-    template_id = environ.get('CELLGLEN_TEMPLATE_ID', 'base')
-    if not api_url or not api_key:
+    raw_api_url = environ.get('CELLGLEN_API_URL', '').strip()
+    api_key = environ.get('CELLGLEN_API_KEY', '').strip()
+    template_id = environ.get('CELLGLEN_TEMPLATE_ID', '').strip() or 'base'
+    if not raw_api_url or not api_key:
         print('Set CELLGLEN_API_URL and CELLGLEN_API_KEY before running.', file=sys.stderr)
+        return 2
+    try:
+        api_url = _https_origin(raw_api_url)
+        raw_sandbox_url = environ.get('CELLGLEN_SANDBOX_URL', '').strip() or api_url
+        sandbox_url = _https_origin(raw_sandbox_url)
+    except ValueError as exc:
+        print(f'Invalid CellGlen origin: {exc}', file=sys.stderr)
         return 2
 
     e2b = _load_e2b() if sdk_module is None else sdk_module

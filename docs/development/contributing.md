@@ -1,6 +1,6 @@
 # Development and verification
 
-Start with the component that owns the behavior you want to change, and test the result through the interface a caller uses. CellGlen's Go module path is `github.com/cwj2001/cellglen`.
+CellGlen's Go module path is `github.com/cwj2001/cellglen`. Use the component map to find the relevant code and the checklist to pick tests for your change.
 
 See [CONTRIBUTING.md](https://github.com/cwj2001/cellglen/blob/main/CONTRIBUTING.md) for contribution standards, secret scanning, and PR conventions. For writing and previewing docs, use the [documentation workflow](documentation.md).
 
@@ -16,65 +16,59 @@ See [CONTRIBUTING.md](https://github.com/cwj2001/cellglen/blob/main/CONTRIBUTING
 | `internal/worker` | Firecracker execution, physical CPU/RAM/disk/inode quotas, storage bindings, and checkpoints. |
 | `internal/envd` | Native pure-Go guest daemon implementation (process, PTY, filesystem, watch, metrics, auth, broker CA). |
 | `internal/egress`, `internal/egressdns`, `internal/egressbroker` | Default-deny per-slot `nftables` compiler, protection table, per-slot node DNS proxy, and transparent selective-SNI credential broker. |
-| `internal/fctemplate`, `internal/helperpolicy` | In-process offline Firecracker template preset builder and atomic root helper policy updater. |
+| `internal/fctemplate`, `internal/helperpolicy` | In-process Firecracker template preset builder and atomic root helper policy updater. |
 | `internal/checkpointstore` | Sparse zstd checkpoint S3 artifact storage, publication, and transport. |
 | `internal/deploymentcheck` | Offline configuration schema and cross-role consistency validator (exposed via `cellglen config check`). |
-| `internal/cli` | Implementation of `cellglen` subcommands, `up` bootstrap, `serve` roles, private profiles, and operation receipts. |
-| `operations/` | Systemd unit renderer (`operations/systemd/`) and example node/gateway configs. |
-| `validation/` | JS & Python E2B SDK consumer suites, storage-mode checks, qualification suites, and merge-gate runner. |
-
-Keep execution outcomes tied to their owning node. If a controller view cannot be updated after a successful operation, preserve that success rather than replaying the operation. User management, billing, and workflow orchestration belong in the application layer above CellGlen.
+| `internal/cli` | Implementation of `cellglen` subcommands, including host setup, cluster setup, and server startup. |
+| `operations/` | Optional systemd unit renderer and deployment configuration examples. |
+| `validation/` | JavaScript and Python E2B SDK integration tests, storage checks, and Go/PostgreSQL test tooling. |
 
 ## Build the Go binaries
 
-Use Go 1.26+ (`go.mod`) with `CGO_ENABLED=1` and a C compiler for SQLite. From the repository root:
+Build on Linux with Go 1.26.0 or newer (`go.mod`), CGO enabled, and a C compiler for SQLite. The regression and release workflows use Go 1.26.8. From the repository root:
 
 ```sh
-go build ./cmd/cellglen ./cmd/cellglen-envd ./cmd/vmm-helper
+mkdir -p build/bin && CGO_ENABLED=1 go build -o build/bin/ \
+  ./cmd/cellglen ./cmd/cellglen-envd ./cmd/vmm-helper
 ```
 
-To build a complete reproducible 3-binary Linux `amd64` release archive (including statically linked `cellglen-envd`, `LICENSE`, `NOTICE`, and `SHA256SUMS`), run `bash scripts/build-release.sh`. Never start `cellglen serve controller` or `cellglen serve node-agent` against live state just to test config syntax — use `cellglen config check` offline instead.
+The executables are in `build/bin/`. For a Linux `amd64` release archive, use `bash scripts/build-release.sh`, which builds the guest daemon with CGO disabled and includes the installer and checksums.
+
+Plain `cellglen config check` validates only the selected client profile. To validate deployment configuration without starting services, use `cellglen config check --local --controller FILE` for single-host mode. For a cluster, use `cellglen config check --controller FILE` with one `--node FILE` for **every** configured execution node, and add `--gateway FILE` if checking a gateway.
 
 ## Choose the right checks
 
 | Change | Checks to run |
 | --- | --- |
 | Prose | Verify instructions against the implementation, validate links (`node docs/scripts/check-links.mjs`), and inspect the built site. |
-| Documentation site or build tooling | Run `npm --prefix docs run check`, `build`, `check:built`, and preview tests for both `/` and `DOCS_BASE=/cellglen/`. |
-| API, CLI, SDK, processes, files, or ports | Run unit/race tests and the affected live E2B SDK consumer suites (`validation/sdk/`, `validation/sdk-python/`). |
-| Journal, metadata, or recovery | Test the actual storage engine, reopen/restart behavior, partial or corrupt input, and preservation of accepted identities. |
-| Authentication, isolation, resources, or concurrency | Test negative boundaries, races (`-race`), cancellation, lost replies, and independent resource cleanup. |
-| Performance or capacity | Compare fixed versions, environments, and workloads, including failures and resource cost. |
+| Documentation site or build tooling | Use Node.js 22 or newer. Follow the [documentation workflow](documentation.md) for source checks and builds at both `/` and `/cellglen/`. |
+| API, CLI, SDK, processes, files, or ports | Run focused Go or SDK tests, then the applicable live Firecracker suite below. |
+| Persistence or recovery | Test reopening the relevant SQLite or PostgreSQL store and check the behavior after a restart. |
+| Authentication, isolation, or concurrency | Include rejection and cleanup checks. For Go concurrency changes, run the affected tests with `-race`. |
+| Performance or capacity | Compare the same workload and environment before and after the change. |
 
 ## Run the repository baseline
 
-Prepare a disposable PostgreSQL database and a private `0600` DSN file in `CELLGLEN_TEST_POSTGRES_DSN_FILE` (test credentials only), then run:
+The regression workflow uses Python 3.12 and Node.js 22.23.3. Install the locked JavaScript test dependencies, set `CELLGLEN_TEST_POSTGRES_DSN_FILE` to the absolute path of a private `0600` file containing the DSN for a disposable PostgreSQL database, and choose a new directory for results:
 
 ```sh
-bash scripts/merge-gate.sh /absolute/path/to/new-private-evidence-dir
+npm --prefix validation/sdk ci --ignore-scripts
+bash scripts/merge-gate.sh /absolute/path/to/new-private-results
 ```
 
-The baseline runs `go vet`, uncached race-enabled Go suites, disposable PostgreSQL tests, and offline Python suites. Environment-dependent exclusions are reported separately; run affected excluded paths in their proper environment.
+The baseline runs `go vet`, uncached race-enabled Go tests (including PostgreSQL tests), and offline Python tests. It reports tests skipped for missing prerequisites separately.
 
-For real Firecracker KVM end-to-end verification, use the retained SDK and security suites:
+For live tests, use a Firecracker deployment on a Linux `x86_64` host with `/dev/kvm`. Pick a suite that exercises the behavior you changed:
 
-- JavaScript core & checkpoint suites: [`validation/sdk/acceptance.mjs`](https://github.com/cwj2001/cellglen/blob/main/validation/sdk/acceptance.mjs) and [`validation/sdk/shared-checkpoint.mjs`](https://github.com/cwj2001/cellglen/blob/main/validation/sdk/shared-checkpoint.mjs)
-- Python sync/async & egress selector suites: [`validation/sdk-python/`](https://github.com/cwj2001/cellglen/blob/main/validation/sdk-python/README.md)
-- Live 7-stage security gauntlet: [`examples/zero-trust-demo/`](https://github.com/cwj2001/cellglen/blob/main/examples/zero-trust-demo/README.md)
+- JavaScript lifecycle and checkpoints: [`acceptance.mjs`](https://github.com/cwj2001/cellglen/blob/main/validation/sdk/acceptance.mjs) and [`shared-checkpoint.mjs`](https://github.com/cwj2001/cellglen/blob/main/validation/sdk/shared-checkpoint.mjs).
+- JavaScript SDK compatibility, including pause/resume, snapshots, vault CRUD, and running network-policy replacement: [`e2b-compat.mjs`](https://github.com/cwj2001/cellglen/blob/main/validation/sdk/e2b-compat.mjs). It defaults to the `base` template; set `CELLGLEN_TEMPLATE` to select another installed template. The node ceiling must permit the test destination (`203.0.113.10/32` for the update-only case). To verify live header injection, set both `CELLGLEN_TEST_HTTPS_HOST` and `CELLGLEN_TEST_HTTPS_ECHO_URL` to a trusted HTTPS test fixture that echoes the synthetic `X-CellGlen-Injected` header. For this case allow the fixture hostname on HTTPS in the ceiling and configure a resolver.
+- Python sync/async interoperability and egress selectors: [Python SDK validation](https://github.com/cwj2001/cellglen/blob/main/validation/sdk-python/README.md).
+- Sandbox isolation and credential brokering: [Security demo](https://github.com/cwj2001/cellglen/blob/main/examples/zero-trust-demo/README.md).
 
 ## Isolate test runs
 
-Run functional end-to-end tests with dedicated ports, processes, temporary directories, and test credentials so concurrent runs never interfere with one another. Performance, capacity, and soak runs should use dedicated test nodes.
-
-If a reply is lost during a test run, retain original IDs, credentials, deadlines, and operation records — inspect the unknown accepted operation rather than replaying under a new identity, and verify owned cleanup independently.
+Use a disposable deployment for live tests so changes to test sandboxes, storage, or network policy cannot affect other users. Follow the selected suite's setup and cleanup instructions. Run performance and capacity tests on dedicated nodes.
 
 ## Prepare a pull request
 
-1. Describe the caller-visible change and identify the owning component.
-2. Branch from refreshed `origin/main` and keep changes focused on one logical topic.
-3. Add or update behavioral regression tests covering real contracts rather than internal wiring.
-4. Run all applicable checks and secret scanning (`scripts/scan-secrets.py` with standalone Gitleaks `8.30.1`).
-5. Update the owning guide or reference page when behavior changes.
-6. Fill out [`.github/pull_request_template.md`](https://github.com/cwj2001/cellglen/blob/main/.github/pull_request_template.md) with commands, results, and any environment exclusions.
-
-Review the [security guide](../operations/security.md) before sharing any diagnostics or evidence.
+See the [contribution guide](https://github.com/cwj2001/cellglen/blob/main/CONTRIBUTING.md) for branch naming, the PR template, and secret scanning. Include your test commands and results and note any relevant checks you could not run. Review the [security guide](../operations/security.md) before sharing diagnostics.

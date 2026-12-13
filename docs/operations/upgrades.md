@@ -1,71 +1,70 @@
 # Upgrades
 
-Upgrades in v0.1.0 use a **planned stopped maintenance window** (rolling mixed-version upgrades are planned for v1.0). Record your current and candidate binary digests, Firecracker/kernel/`envd` pins, template geometry, and four-domain backups before changing any host.
+Use a stopped maintenance window for v0.1.0 upgrades. Mixed-version rolling upgrades are not supported. Record the current and candidate binary digests, Firecracker, kernel and `envd` versions, and template geometry before changing any host.
 
 ## Compatibility and rollback rules
 
-- **Four-domain backups first**: before upgrading, back up policy (`policy.sqlite` or PostgreSQL + `dataDir`), stopped node execution metadata (`stateDir` + `nodeResources.stateDir`), committed checkpoint receipts, and external `/dataset` versions per [Backup and recovery](backup-and-recovery.md).
-- **Code rollback is not state rollback**: reverting binaries does not undo persisted writes or guarantee that an older binary can read a newer schema. Keep cold backups and the exact runtime set needed for any retained checkpoints.
-- **Node journal compatibility**: CellGlen v0.1.0 uses a versioned SQLite execution journal (including durable integrity fences). Incompatible journal versions are refused with files left untouched—there is no in-place migrator from pre-v0.1.0 formats. Moving from an older journal format requires a drained node, settled custody, a cold backup, and a fresh `stateDir`.
-- **Startup WAL/header safety**: under the node authority flock, startup inspects a temporary private copy (bounded to 1 GiB, requiring 64 KiB free headroom in `TMPDIR`) before opening the writable journal, refusing incompatible versions without touching original files.
+- Follow [Backup and recovery](backup-and-recovery.md) before installing. Include the local `secrets.sqlite` or PostgreSQL vault, `data/secrets.key` and any `CELLGLEN_SECRETS_KEY_FILE` override, operator-managed broker `secretFile` files, stopped node metadata, committed checkpoint receipts and objects, and external dataset versions.
+- Reverting binaries does not undo persisted writes or guarantee that the older binaries can read the new state. Retain the runtime versions needed by your checkpoints. With `runtimeCPU`, an ordinary file copy is not a restorable replacement for the original resource ledger.
+- Startup checks the journal version on a private copy before opening the original journal for writes. If it refuses an incompatible journal, preserve it. There is no in-place migration from older journal formats; finish or recover workloads before provisioning a new node.
 
 ## Decide the direction before maintenance
 
 | Change | Compatibility rule | Required action |
 | --- | --- | --- |
-| **Same-version restart** | Preserves journal, incarnation, and physical resource ledger | Restart cleanly with `sudo cellglen service restart`; keep all three node paths unchanged. |
-| **Platform binary update** | Newer nodes may advertise fields older controllers reject | Upgrade the 3-binary release (`cellglen`, `vmm-helper`, bundled `cellglen-envd`) on controller hosts first, then worker node hosts, then optional gateway hosts. |
-| **Firecracker, kernel, `cellglen-envd`, or template geometry change** | Existing shared checkpoint archives require identical runtime digests and geometry | Keep the matching old runtime set available while checkpoints depend on it; rebuild new templates into fresh directories with `cellglen template build`. |
-| **Root egress ceiling or `/etc/cellglen/vmm-helper.json` change** | No live ceiling mutation; changed ceiling fences new admission (`egress_ceiling_changed_requires_drain`) until drained | Drain and settle all active sandboxes/snapshots, then apply atomically with `sudo cellglen host policy-apply --file <FILE>`. |
-| **Host replacement or `httpPorts` change** | `httpPorts` and node incarnation are immutable journal custody | Provision a new drained authority and update gateway pins via a fresh `cellglen cluster gateway-bundle` rather than editing journals. |
+| Same-boot daemon restart | Reuses the original journal, node incarnation, and resource ledger only when their identities still match | Keep `stateDir`, `nodeResources.stateDir`, `worker.home`, and the delegated cgroups in place. Restart with `sudo cellglen service restart`. |
+| Platform binary update | Mixed-version operation is not supported | Update `cellglen`, `vmm-helper`, and bundled `cellglen-envd` together before restarting the deployment. |
+| Firecracker, kernel, `cellglen-envd`, or template catalog change | Checkpoints require matching runtime digests and geometry. The execution journal requires the same normalized worker configuration, including the template catalog. | Keep a compatible runtime set while checkpoints depend on it. For template additions or changes, build and configure the catalog before first start on a fresh node. Drain the old node and preserve its state; do not edit its catalog and restart. |
+| Root egress ceiling or `/etc/cellglen/vmm-helper.json` change | A changed ceiling can block new admission with `egress_ceiling_changed_requires_drain` while old bindings remain | Drain the node and finish sandbox and snapshot cleanup before applying the new policy. |
+| Host reboot, host replacement, or `httpPorts` change | Standard `runtimeCPU` recovery cannot cross a boot. A changed node identity or port configuration cannot reopen the original journal. | Publish needed checkpoints and arrange compatible replacement capacity before maintenance. Follow the [replacement and cluster startup sequence](backup-and-recovery.md#bring-a-multi-node-cluster-back-in-order) for fresh remote workers. |
+
+Resolved dynamic broker credentials live only in execution-node memory. If a restart loses the session, matching broker destinations fail closed. Reapply the complete intended network policy, including dynamic rules, to affected running sandboxes and verify authenticated upstream traffic before reopening. See [Brokered API credentials](security.md#brokered-api-credentials).
 
 ### Updating `/etc/cellglen/vmm-helper.json` safely
 
-Never edit `/etc/cellglen/vmm-helper.json` by hand or grant `cellglen` in node sudoers (`sudoers` must permit ONLY `vmm-helper`). After draining the node and confirming zero live/unsettled slots:
+Do not edit `/etc/cellglen/vmm-helper.json` directly or grant the node user sudo access to `cellglen`. After draining and confirming that slots are clear, stage the candidate as a `0600` file in a private directory readable by the administrator running the preview:
 
 ```sh
-# Validate candidate policy offline (unprivileged)
-cellglen host policy-apply --file /root/new-vmm-helper.json --dry-run
-
-# Publish atomically in-process as root (checks old & new stateDirs are drained, retains .previous)
-sudo cellglen host policy-apply --file /root/new-vmm-helper.json
+CANDIDATE_POLICY="$HOME/cellglen-maintenance/new-vmm-helper.json"
+cellglen host policy-apply --file "$CANDIDATE_POLICY" --dry-run &&
+  sudo cellglen host policy-apply --file "$CANDIDATE_POLICY"
 ```
 
-If a node reopens with a different ceiling while bindings or snapshots remain, existing sandboxes stay intact and removable while new admission closes cleanly (`egress_ceiling_changed_requires_drain`) until drained.
+The preview validates the candidate file. Applying it as root also checks that the affected state directories are drained.
+
+If a node reopens with a different ceiling while bindings or snapshots remain, existing sandboxes stay intact and removable, but admission is blocked by `egress_ceiling_changed_requires_drain`. Keep it drained, retire retained snapshots, and settle unfinished operations before restarting. Follow the [egress admission checks](troubleshooting.md#admission-leases-and-node-policy) if the restriction persists. During host verification, check both `host_ip_forward` and `host_forward_policy`.
 
 ## Inspect candidate binaries offline
 
-Verify new release archives (`sha256sum -c SHA256SUMS`, extract, and run `bash cellglen-<ver>-linux-amd64/scripts/install.sh --dry-run --prefix /usr/local`) and inspect binary build identities before touching live services:
+Create a fresh, administrator-owned `0700` staging directory, for example with `STAGING_DIR=$(mktemp -d "$HOME/cellglen-upgrade.XXXXXXXX")` under `umask 077`. Download only the selected archive and its published `SHA256SUMS` there from the official release. Change into `"$STAGING_DIR"` before running the checks below. Both filenames come from one release identifier; the checksum line must match the exact archive name and digest.
 
 ```sh
-cellglen version
-cellglen serve controller --version
+RELEASE_DIR=cellglen-v0.1.0-linux-amd64
+ARCHIVE="$RELEASE_DIR.tar.gz"
+
+ACTUAL=$(sha256sum -- "$ARCHIVE") &&
+  grep -Fxq -- "$ACTUAL" SHA256SUMS &&
+  tar -xzf "$ARCHIVE" &&
+  bash "$RELEASE_DIR/scripts/install.sh" --dry-run --prefix /usr/local &&
+  "./$RELEASE_DIR/bin/cellglen" version &&
+  "./$RELEASE_DIR/bin/cellglen" serve controller --version
 ```
 
-Verify release archive SHA-256 digests against `SHA256SUMS` and inspect `--version` output offline. Never start `cellglen serve controller` or `cellglen serve node-agent` just to test a config file—always run `cellglen config check` and `cellglen doctor --dir <dir>` first.
+Require the entire chain to succeed before installing. Keep the verified archive and extracted directory together in the private staging directory, unchanged until installation. If any check fails, stop and start over in a fresh directory. Use the [offline deployment config check](deployment.md#pre-flight-validation-offline) and `cellglen doctor --dir "$DEPLOYMENT_DIR"` instead of starting a foreground service to test a config.
 
 ## Ordered upgrade procedure
 
-### 1. Freeze admission and drain
+### 1. Close external traffic
 
-```sh
-cellglen node drain node-a --reason "upgrade-v0.1.x"
-cellglen diagnostics backlog --node node-a
-```
+Close external traffic at the load balancer. Keep administrative access for draining nodes, publishing checkpoints, and inspecting unresolved work. Do not retry an uncertain mutation under a new identity.
 
-Wait for accepted sandboxes to finish (or publish checkpoints for workloads you must preserve). Keep any UNKNOWN operations under their original identities.
+### 2. Publish checkpoints and take a stopped backup
 
-### 2. Stop services and take a consistent backup
-
-```sh
-sudo cellglen service stop
-```
-
-Complete [consistent backup preparation](backup-and-recovery.md#prepare-a-consistent-backup) while services are stopped and zero owned `firecracker` processes are running.
+Follow [consistent backup preparation](backup-and-recovery.md#prepare-a-consistent-backup). Publish needed checkpoints before stopping services. If the upgrade requires a reboot, prepare a compatible replacement before rebooting; copied metadata does not let the original `runtimeCPU` ledger reopen across boots. The node unit's `KillMode=process` does not stop running Firecracker VMs; verify separately that they have exited before copying shared execution state.
 
 ### 3. Install verified binaries and validate offline
 
-Verify and extract the release archive (`sha256sum -c SHA256SUMS && tar -xzf cellglen-<ver>-linux-amd64.tar.gz`), install with `sudo bash cellglen-<ver>-linux-amd64/scripts/install.sh --prefix /usr/local` (or `sudo bash scripts/install.sh --archive ... --checksums SHA256SUMS --prefix /usr/local` from a source checkout), update any changed `/etc/cellglen/vmm-helper.json` via `sudo cellglen host policy-apply`, and run read-only verification:
+Only after all candidate checks pass, install from the same private staging directory with `sudo bash "$STAGING_DIR/$RELEASE_DIR/scripts/install.sh" --prefix /usr/local`. Apply any changed helper policy as described above. Set `DEPLOYMENT_DIR` to the actual deployment directory on each host and validate the installed files:
 
 ```sh
 cellglen doctor --dir "$DEPLOYMENT_DIR"
@@ -73,25 +72,18 @@ cellglen doctor --dir "$DEPLOYMENT_DIR"
 
 ### 4. Start in order and verify
 
-1. Start controller and worker hosts with `sudo cellglen service start` (for single-host local mode, start `cellglen-local.service`).
-2. Start optional `data-gateway` hosts (after refreshing their node directory if any node incarnation changed).
-3. Verify each layer independently:
-   - Service status: `cellglen service status` and `cellglen service logs -n 50`
-   - Node admission & lease freshness (multi-node): `cellglen node list`
-   - Templates & owned canary: `cellglen template list` + bounded sandbox create/exec/delete
-   - Checkpoint restore (if your upgrade touches runtime/checkpoint paths): test restore of a real checkpoint before retiring old runtimes.
-4. Return drained nodes to service:
-   ```sh
-   cellglen node ready node-a --reason "upgrade-verified"
-   ```
+1. Start execution nodes, then controllers, then optional data gateways with `sudo cellglen service start`. If using fresh remote worker state, onboard the replacement, publish its roster entry and verify PostgreSQL registration before starting controllers, then apply refreshed replica and gateway bundles. Follow [cluster recovery order](backup-and-recovery.md#bring-a-multi-node-cluster-back-in-order). For local mode, start `cellglen-local.service` only.
+2. Check `cellglen service status`, `cellglen service logs -n 50`, controller `GET /readyz`, and fresh leases in `cellglen node list -o json`.
+3. Keep external traffic closed. Run `cellglen node ready node-a --reason upgrade-check` for each drained node and verify that it accepts new work.
+4. Check `cellglen template list` and run the [deployment canary](deployment.md#verify-before-opening-admission). Before deleting the canary, check its placement with `cellglen node sandboxes node-a`; a canary on another node does not verify the upgraded node. If runtime or checkpoint compatibility changed, test a checkpoint restore on a compatible receiver before retiring the old runtime. Reopen external traffic only after the checks pass.
 
 ## Failure and rollback decisions
 
 | Failure | Safe response |
 | --- | --- |
-| Checksum, config, or `cellglen doctor` failure before start | Keep old binaries; fix the input without bypassing digests or TLS. |
+| Checksum, config, or `cellglen doctor` failure before start | Do not start the candidate. If it is not installed, keep the old binaries; otherwise follow the rollback compatibility rules above. Fix the input without bypassing digests or TLS. |
 | Startup rejects journal version, pool identity, or template manifest | Keep admission closed and preserve state + exact error; never edit SQLite schemas or ledger rows. |
-| Health passes (`204`), but canary or `/dataset` check fails | Leave node drained and investigate via `cellglen diagnostics` and `cellglen service logs`. |
+| Health passes (`204`), but canary or `/dataset` check fails | Keep external traffic closed, drain the affected node again, and investigate with `cellglen diagnostics` and `cellglen service logs`. |
 | Operation outcome is `UNKNOWN` | Retain original operation/SID/resources—reverting binaries never undoes external effects. |
 
 ## Related manuals

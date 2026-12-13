@@ -1,55 +1,61 @@
-# Publish a declared HTTP application
+<a id="publish-a-declared-http-application"></a>
 
-Reach an HTTP service running inside a sandbox through CellGlen's authenticated HTTPS data origin (`sandboxUrl`) by selecting an **operator-declared guest port**.
+# Access an HTTP application in a sandbox
 
-The default data plane exposes **only `envd` on guest port `49983`**. Declared application HTTP is an explicit node-level allowlist alongside `envd`—not a general TCP proxy, CONNECT tunnel, WebSocket upgrade proxy, or public browser `getHost` URL.
+Use the deployment's authenticated HTTPS data origin (`sandboxUrl`) to reach an HTTP service on an operator-declared guest port. By default, only the guest agent (`envd`, port `49983`) is accessible. Declared application ports do not provide public `getHost()` URLs, general TCP forwarding, HTTP CONNECT, or WebSocket upgrades.
 
 ## Prerequisites
 
-- An execution node configured with `httpPorts` including your target guest port (for example `8080`).
-- An owned, running sandbox (`sandboxID` + current `envdAccessToken`) with your application listening on that guest port.
-- The deployment's trusted public HTTPS data origin (`sandboxUrl`, either the controller data proxy or standalone `data-gateway`) and CA trust.
+- The sandbox's execution node allows the guest application port, for example `8080`.
+- The sandbox is running, your application is listening on that port, and you have its `sandboxID` and current `envdAccessToken`.
+- Your client trusts the CA for the data origin, whether you use the controller's data proxy or a standalone data gateway.
 
 ## Operator declaration (`httpPorts`)
 
-Declare guest ports in **`node-agent.json`** (remote mode) or top-level **`sandboxd.json`** (single-host local mode only; nonempty top-level `httpPorts` is rejected when `nodes[]` is nonempty):
+In a single-host deployment, add `httpPorts` at the top level of `sandboxd.json`. With separate execution nodes, add it to each applicable `node-agent.json`; the controller rejects a nonempty top-level `httpPorts` list when `nodes` is nonempty.
 
 ```json
 { "httpPorts": [8080] }
 ```
 
-Key rules:
-- Ports must be unique integers in `1..65535` excluding `49983` (`envd` is always included automatically).
-- Each sandbox reserves a **complete host loopback mapping set** (`envd` + every declared port). When `maxInstances` is `0`, automatic port capacity is `floor((portMax - portMin + 1) / (1 + len(httpPorts)))`.
-- `httpPorts` is immutable node-journal policy—changing it requires a drained replacement/maintenance window rather than editing a live journal.
+- Guest ports must be unique integers in `1..65535`. Do not list `49983`; the node adds it automatically. The Firecracker networking helper accepts up to 256 mappings per sandbox, including `envd`. The `capacity-v1` placement profile supports at most 16 declared application ports per eligible node.
+- An ordinary sandbox reserves one host loopback port for each guest port, including `envd`. `portMin` and `portMax` define an inclusive host range within `1024..65535`. The port-based ceiling for ordinary sandboxes is `floor((portMax - portMin + 1) / (1 + len(httpPorts)))`. Resources or a lower `maxInstances` can reduce capacity further.
+- In single-host mode, configure a positive `maxInstances` no greater than that ceiling. A separate node agent uses the formula when `maxInstances` is `0`; an explicit positive limit does not override the need for enough free ports. Adding a port to an envd-only configuration with just one host port requires widening the range even to run one sandbox.
+- The node records the port configuration in its execution journal and refuses to reopen the journal with a different declaration. Plan a drained node replacement to change it; do not edit the journal.
 
 ## Request routing and header isolation
 
 <p class="docs-diagram" tabindex="0">
-  <img src="../diagrams/application-http-path-light.svg#gh-light-mode-only" alt="A client sends sandbox selectors and token over public HTTPS. Selector-bearing requests enter data routing before management routes. A pinned role-authenticated node hop verifies the current owner, token, effective expiry and mapping, then strips platform headers before forwarding to the declared guest application; application Authorization remains application-owned." />
-  <img src="../diagrams/application-http-path-dark.svg#gh-dark-mode-only" alt="A client sends sandbox selectors and token over public HTTPS. Selector-bearing requests enter data routing before management routes. A pinned role-authenticated node hop verifies the current owner, token, effective expiry and mapping, then strips platform headers before forwarding to the declared guest application; application Authorization remains application-owned." />
+  <img src="../diagrams/application-http-path-light.svg#gh-light-mode-only" alt="A client selects a sandbox and guest port over HTTPS. The execution node checks the token, sandbox state, lease, and port before forwarding the request without CellGlen credential and routing headers." />
+  <img src="../diagrams/application-http-path-dark.svg#gh-dark-mode-only" alt="A client selects a sandbox and guest port over HTTPS. The execution node checks the token, sandbox state, lease, and port before forwarding the request without CellGlen credential and routing headers." />
 </p>
 
-Send **exactly one** of each header:
+Send one value for each header:
 
 | Header | Value |
 | --- | --- |
-| `E2b-Sandbox-Id` | Exact owned `sandboxID` |
-| `E2b-Sandbox-Port` | Declared guest port in canonical decimal (e.g. `8080`, never a host port) |
+| `E2b-Sandbox-Id` | Exact `sandboxID` |
+| `E2b-Sandbox-Port` | Declared guest port as decimal digits without leading zeros, for example `8080` |
 | `X-Access-Token` | Current `envdAccessToken` for that sandbox |
 
-Routing and security behavior:
-- Any of these three headers routes to the data plane **before** management or `/healthz` routes (no management fallback, even if invalid).
-- The owning node re-verifies owner, token, ready state, effective journal expiry (`endAt`), and declared port mapping on every request.
-- Before forwarding to the guest application, the relay **strips** `E2b-Sandbox-Id`, `E2b-Sandbox-Port`, `X-Access-Token`, `X-API-KEY`, and internal node authority headers, and rewrites `Host` to the private target.
-- Your application's method, path, query, and `Authorization` header pass through unchanged. `envd` (`49983`) keeps its separate restricted route allowlist and Basic-user header contract. See [declared application HTTP security](../operations/security.md#declared-application-http-authority).
+Any one of these headers sends the request to sandbox data routing before management or health routes, even if the header is empty or invalid. On remote deployments, the controller or gateway connects to the owning node over mutually authenticated TLS. The execution node checks ownership, token, running state, `endAt`, and the sandbox's port mapping on each request. Data requests never resume a suspended sandbox.
+
+The relay forwards the HTTP method, app path, and query, and rewrites `Host` to the private loopback target. It removes the three routing/token headers, `X-API-KEY`, and internal node identity headers before the request reaches your app. An end-to-end `Authorization` header is forwarded to the app, which is responsible for interpreting it. Port `49983` instead uses the [restricted `envd` routes and optional Basic username selection](../reference/api.md#envd-target-port-49983).
 
 ## Example bounded request
 
-Store headers in a private `0600` curl config file (keep `X-Access-Token` out of shell history and logs):
+Create a private directory and an empty `0600` curl configuration file. Continue only if these commands succeed:
+
+```sh
+umask 077
+APP_HTTP_DIR=$(mktemp -d) &&
+touch "$APP_HTTP_DIR/application-http.curl"
+```
+
+Save the following in `"$APP_HTTP_DIR/application-http.curl"`. Replace the origin, CA path, and header values with those for your deployment. `/health` is a path supplied by the guest application, not a CellGlen health probe. Keep the token out of the command line, shell history, and logs.
 
 ```text
-url = "https://127.0.0.1:8443/health"
+url = "https://sandbox.example.test:8443/health"
 request = "GET"
 proto = "=https"
 cacert = "/path/to/ca.crt"
@@ -58,44 +64,44 @@ header = "E2b-Sandbox-Port: 8080"
 header = "X-Access-Token: <envdAccessToken>"
 ```
 
-Send once without retries or redirects:
+Send one request with a three-second connection limit and a ten-second total time limit. `--disable` prevents loading the default curl configuration before the private file; this example does not follow redirects or retry.
 
 ```sh
-umask 077
-curl --disable --config /private/application-http.curl \
+: "${APP_HTTP_DIR:?Set up the private request directory first}"
+curl --disable --config "$APP_HTTP_DIR/application-http.curl" \
   --silent --show-error --connect-timeout 3 --max-time 10 \
-  --output /private/response.body \
-  --dump-header /private/response.headers \
+  --output "$APP_HTTP_DIR/response.body" \
+  --dump-header "$APP_HTTP_DIR/response.headers" \
   --write-out '%{http_code}\n'
 ```
 
 ## Error codes, forwarding budget, and stream revocation
 
-Guest application status codes pass through unchanged, so distinguish platform refusals from application responses:
+Guest application status codes pass through, so the status alone does not identify the source of a response.
 
-| Status | Platform meaning (when rejected by CellGlen) |
+| Status | Possible CellGlen refusal on the application route |
 | --- | --- |
-| `400` | Invalid path escaping (or invalid Basic user on the `envd` path) |
-| `401` | Missing/duplicate/invalid SID or token, wrong owner, or deleted sandbox |
-| `403` | Invalid/undeclared port, CONNECT/Upgrade attempt, or remote gateway role/pin refusal |
-| `409` | Sandbox suspended, not ready, or lifecycle operation in progress |
-| `410` | Effective sandbox grant expired |
-| `502` | Transport or node unavailable (request may already have reached the application) |
-| `503` | Node shared `maxConcurrentGuestRequests` allowance exhausted (pre-guest) **or** application-generated `503` |
+| `400` | Invalid application path |
+| `401` | Missing, duplicate, or invalid sandbox ID or token; unknown, removed, or mismatched sandbox |
+| `403` | Missing, invalid, or undeclared port; HTTP CONNECT or Upgrade; node rejects relay authorization |
+| `409` | Sandbox suspended or otherwise not ready, including while a lifecycle operation is in progress |
+| `410` | The sandbox lease has expired and its record is still available |
+| `502` | Forwarding failed, for example because the node or guest listener is unreachable; the application may already have received the request |
+| `503` | Node unavailable or forwarding capacity exhausted |
 
-- **Forwarding budget**: the node enforces a shared `maxConcurrentGuestRequests` cap (default `64`) held until upstream response body closure, returning `503` without queueing.
-- **Millisecond stream revocation**: active HTTP streams are bound to the sandbox's committed journal lease (`endAt`). Expiry, deletion, capture, suspension, storage refresh, ambiguous lease commit, or integrity fence terminate active streams within milliseconds (**3–15 ms** observed); confirmed extend-only lease extensions re-arm active stream timers. After response headers, termination appears as EOF/reset rather than a new status code.
+`maxConcurrentGuestRequests` is a per-node limit shared across sandboxes; the default is `64`. A request over the limit gets `503` with the plain-text message `sandbox guest request capacity exhausted` before guest contact, without queueing. A forwarding slot stays occupied until the upstream response body closes. A `503` from the guest itself can follow application effects.
+
+Active streams follow the sandbox's committed `endAt`. A confirmed lease extension updates active stream deadlines. Expiry, deletion, snapshot capture, suspension, storage refresh, an uncertain lease extension, or a network integrity failure can close active streams. There is no millisecond timing guarantee. Once response headers have been sent, a closed stream ends or resets rather than returning a replacement HTTP status.
 
 ## Capture and restore of declared ports
 
-Full snapshots and shared checkpoints capture the sandbox's **declared guest port set**, not source host port numbers:
+Full snapshots and shared checkpoints record the guest port set, not the source host port numbers. Restore allocates a new set of private loopback mappings.
 
-- Restore allocates a fresh complete set of private loopback host mappings for the new `sandboxID` and rotated token.
-- The receiver's `httpPorts` must permit **every** captured guest port (a broader receiver policy never adds extra ports to the restored guest; envd-only captures restore as envd-only).
-- Probe the restored application using the **new `sandboxID` and new token**; the old source token returns `401`. See [checkpoints](checkpoints.md#captured-http-declarations-and-receiver-policy).
+The receiving node must allow every captured application port. Extra ports on the receiver are not added to the restored sandbox; an envd-only snapshot still exposes only envd after restore. Probe the restored application with the new `sandboxID` and `envdAccessToken`. Using the source token with the new ID returns `401`.
 
 ## Related references
 
-- [Fixed sandbox data plane](../reference/api.md#fixed-sandbox-data-plane)
-- [Declared application HTTP security](../operations/security.md#declared-application-http-authority)
+- [Sandbox data routes](../reference/api.md#fixed-sandbox-data-plane)
+- [Execution-node configuration](../reference/configuration.md)
+- [Application HTTP security](../operations/security.md#declared-application-http-authority)
 - [Checkpoints and captured HTTP declarations](checkpoints.md#captured-http-declarations-and-receiver-policy)

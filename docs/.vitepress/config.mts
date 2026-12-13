@@ -2,7 +2,7 @@ import { defineConfig } from 'vitepress'
 
 export default defineConfig({
   title: 'CellGlen',
-  description: 'Self-hosted E2B-compatible Firecracker sandboxes on Linux — no Kubernetes, no Nomad, no Terraform.',
+  description: 'Self-hosted, E2B-compatible Firecracker microVM sandboxes on Linux.',
   lang: 'en-US',
   base: process.env.DOCS_BASE || '/',
   cleanUrls: true,
@@ -42,7 +42,7 @@ export default defineConfig({
         { text: 'Storage bindings', link: '/guides/storage' },
         { text: 'Checkpoints and restore', link: '/guides/checkpoints' },
         { text: 'Egress policy and DNS proxy', link: '/guides/egress' },
-        { text: 'Secretless credential brokering', link: '/guides/credentials' },
+        { text: 'Credential brokering', link: '/guides/credentials' },
         { text: 'PTY and file watch', link: '/guides/pty-and-watch' }
       ] },
       { text: 'Operate a deployment', items: [

@@ -1,68 +1,60 @@
-# 2-Minute Zero-Trust & Secretless Attack-Defense Demo
+# Sandbox isolation and credential-brokering demo
 
-Run a live, self-contained 7-stage security gauntlet against any CellGlen Firecracker deployment using only **Python 3.11+** (zero third-party packages required) and an optional `cellglen` CLI binary.
+Run these checks only on a CellGlen deployment and test fixtures you administer or have permission to test. The demo creates and deletes disposable sandboxes and runs a disk and inode exhaustion workload inside one of them.
 
-## What the gauntlet verifies
+## What the demo checks
 
-| Stage | Attack / Workload | CellGlen Defense Mechanism |
-| --- | --- | --- |
-| **1. Metadata & DNS-rebind block** | Guest connects to `169.254.169.254:80` and queries a DNS-rebind hostname resolving to loopback/metadata | Per-slot kernel `nftables` protected-prefix table + node DNS proxy answer validation |
-| **2. Domain allowlist & DNS bypass** | Guest inspects `/etc/resolv.conf`, attempts direct TCP/53 bypass to `1.1.1.1`, resolves allowed vs denied domains, and re-tests after short TTL expiry | Per-slot node DNS proxy (`172.30.0.1:53`) + netlink millisecond `nftables` timeout sets |
-| **3. Disk & inode `ENOSPC` isolation** | Sandbox A fills its ext4 rootfs (`/home/user`) bytes and inodes while sibling Sandbox B writes and reads on the same node | Per-sandbox ext4 private disk & inode limits; sibling workload continues unaffected |
-| **4. Millisecond HTTP stream cutoff** | Opens an active `/process.Process/Start` Connect stream, then deletes the sandbox via `DELETE /sandboxes/{id}` | Active HTTP stream revocation (verified in **3–15 ms**) |
-| **5. Fast resident pause/resume** | Suspends (`level: "resident"`) and resumes a sandbox running a live PID/counter loop | Same-SID Firecracker resident pause/resume preserving exact guest PID, `/proc/<pid>/stat` start ticks, and memory counter |
-| **6. Forensic egress audit trail** | Queries the sandbox's connection log via `cellglen -o json egress audit <sid>` (or management diagnostics API fallback) | Privilege-dropped NFLOG reader emitting `verdict`, `protocol`, destination IP:port, `ruleID`, and `observedCount` |
-| **7. Secretless credential brokering** | Creates a default-deny sandbox with `egress.credentialRoutes`, runs unmodified `curl -fsS -H "Authorization: Bearer $<envVar>" <url>`, checks `$<envVar>` starts with `cg_ph_` (zero real secret bytes), attempts cross-route exfiltration (`403`), SNI/Host mismatch (`403`), and ungranted SNI TLS handshake, then inspects `broker:<route>` audit records | Host-side zero-sidecar selective-SNI TLS credential broker + in-RAM ephemeral per-sandbox CA auto-wired by `cellglen-envd`; real secrets never enter guest RAM, disk, or snapshots |
+| Stage | Coverage |
+| --- | --- |
+| 1. Metadata isolation | Checks that guest access to cloud metadata is denied. With a `domainDemo.rebindDomain` fixture, it checks DNS response refusal; otherwise the second probe checks HTTPS metadata access instead. |
+| 2. DNS policy | Checks that the guest uses the node resolver and cannot bypass it using direct DNS over TCP. Configured fixtures add allowed-domain, denied-domain, and short-TTL expiry checks. |
+| 3. Disk and inode isolation | Checks that one sandbox reaches `ENOSPC` for both data and inodes, then checks that a second sandbox can run a command and write and read a file. The sandboxes are created independently; the script does not check whether they are on the same node. |
+| 4. Stream revocation | Checks that an active command stream ends when the sandbox is deleted. The script measures from just before the delete request and requires the observed cutoff to be at most 2,000 ms. This is a test criterion, not a latency guarantee. |
+| 5. Resident pause and resume | Checks that the same guest process is still running with the same PID and start ticks and that its counter advances after resume. Reports observed pause and resume times. |
+| 6. Egress audit | Requires at least one audit record and reports allow and deny counts and the gap flag. Uses a sandbox from stage 1 or 2 if available; otherwise it creates its own. |
+| 7. Credential brokering | Checks a guest credential placeholder, an approved HTTPS call with the expected status, refusal of a TLS server-name/HTTP host mismatch, and broker allow and deny audit records without the guest placeholder. Optional fixtures add checks for cross-route credential rejection and ungranted TLS destinations. |
+
+## Prerequisites
+
+- Use Python 3.11+ on the client; no third-party Python packages are required. The client needs the trusted management and sandbox data origins, the deployment CA (if private), and an issued management API key.
+- Use a prepared CellGlen template with `cellglen-envd`, Bash and BusyBox, plus `nslookup` for DNS fixtures and `curl` for stage 7. The `python` preset from the [single-host installation](../../docs/getting-started/installation.md) is the first-run template; use the ID actually registered on your deployment. For stage 3, the guest needs an ext4 private root disk, and the workload bounds must be large enough to exhaust its free bytes and inodes. `diskDemo.maxFillMB` and `diskDemo.maxInodesProbe` default to 2,048 MiB and 70,000 attempted file creations.
+- Stages 6 and 7 need egress audit records. The optional CLI mode requires both `cellglenBin` and `cellglenConfig` to point to a working CLI executable and a profile for the same deployment; set `cellglenProfile` if needed. Omit both paths to use the management diagnostics API directly. A configured CLI failure does not fall back to the API.
+- For stage 2, configure `domainDemo` only with test DNS fixtures and a matching node egress policy. The allowed, denied and short-TTL checks run only when their fixture fields are present. The short-TTL check requires both `shortTtlDomain` and `shortTtlIP`; use a distinct fixture address and a wait longer than the recorded DNS TTL. For stage 1's DNS check, provide a controlled `rebindDomain` fixture covered by the test DNS policy. See [egress policy](../../docs/guides/egress.md).
+- For stage 7, configure `credentialBroker` with an operator-configured test route (`route`), its guest environment variable (`envVar`), and an approved test HTTPS `url`. Match the route's header settings (the defaults are `Authorization` and `Bearer `) and expected status (default `200`). If using the sample's optional second route or ungranted-host fixture, replace them with authorized test values; otherwise remove `exfilRoute`, `exfilUrl` and `ungrantedHost`. The second route and its URL must be configured together. See [credential brokering](../../docs/guides/credentials.md).
 
 ## Quick start
 
-1. Copy the example config and fill in your deployment details (`apiUrl`, `caFile`, `apiKey`, `templateID`, and optional `domainDemo` / `credentialBroker` / `cellglenBin` / `cellglenConfig`):
+From the checkout root, create a new private directory **outside the checkout** and copy the example as a `0600` file. The directory must have mode `0700`; choose a different location if the example path is inside your checkout.
 
 ```sh
-cp examples/zero-trust-demo/demo.example.json demo.json
+DEMO_DIR="$HOME/cellglen-demo-private"
+mkdir -m 700 "$DEMO_DIR" &&
+  install -m 600 examples/zero-trust-demo/demo.example.json "$DEMO_DIR/demo.json"
 ```
 
-Omit `domainDemo` on a default-deny node without domain allowlists (Stage 2 reports `SKIP` cleanly), and omit `credentialBroker` on nodes without `egressBroker` configured (Stage 7 reports `SKIP` cleanly so existing 6-stage `demo.json` configs remain 100% compatible). When configuring `domainDemo`, note CellGlen's E2B selector precedence `(Internet baseline - denyOut) union allowOut`:
-- In `allowedDomains` (`allowOut`) mode, include `rebindDomain` and `shortTtlDomain` in `allowedDomains` (so the node DNS proxy performs real rebind/protected-IP refusal and initial TTL resolution) and point `probeDeniedDomain` at a non-allowlisted domain (e.g., `denied.example.net`).
-- To instead test `deniedDomains` (`denyOut`) carving a subdomain out of a wildcard node ceiling, set `"allowInternetAccess": true` and `"deniedDomains": ["blocked.cdn.example.com"]` without placing `*.cdn.example.com` in `allowedDomains`.
-- Use a distinct `shortTtlIP` (different from `probeAllowedDomain`'s IP) so longer-TTL allow entries do not mask short-TTL expiry.
+Edit `"$DEMO_DIR/demo.json"` only after the copy succeeds. Set `apiUrl`, `sandboxUrl` if the data origin differs (otherwise remove it or set it to the same origin), `caFile` for a private CA, `apiKey` and `templateID`. Change the sample `base` to `python` after `up --preset python`. Keep `storageMode: "none"` to test with a private disk and no dataset. The config contains your management key; do not commit or share it.
 
-When configuring `credentialBroker` for Stage 7:
-- Set `route`, `envVar`, `url`, and `expectedStatus` (default `200`) to match an `egressBroker` route configured on your node and listed in `/etc/cellglen/vmm-helper.json` `egress.credentialRoutes`.
-- Optionally set `exfilRoute` + `exfilUrl` (a second configured credential route) to verify cross-route placeholder exfiltration returns HTTP `403`, and `ungrantedHost` to verify ungranted SNI TLS handshakes are aborted before completion.
-- In local private test configs only, you may optionally set `forbiddenSecretNeedle` (never commit it) to verify zero bytes of the host secret appear inside the guest environment, command output, or egress audit records; `demo.py` redacts it from all output.
+The sample includes enabled `domainDemo` and `credentialBroker` sections and sample `cellglenBin` and `cellglenConfig` paths. Replace them as described above or remove them. In a default-deny test with no DNS fixtures or credential routes, remove both optional sections. Stages 2 and 7 will report `SKIP`, and stage 1 will use its metadata-only checks.
 
-Every sandbox created by the demo is deleted by exact owned ID in a `finally` block.
-
-2. Run the gauntlet:
+Still at the checkout root, run:
 
 ```sh
-python3 examples/zero-trust-demo/demo.py --config demo.json
+python3 examples/zero-trust-demo/demo.py --config "$DEMO_DIR/demo.json"
 ```
 
-Pass `--json` for machine-readable output or `--stages 1,3,4,5,6,7` to run a subset.
+Pass `--stages 1,3,4,5,6` to select a subset, or `--json` for structured output.
 
-## Example terminal output
+<a id="example-terminal-output"></a>
 
-```text
-CellGlen Zero-Trust Attack-Defense Gauntlet
-+-------+----------------------------------+--------+------------------------------------------------------------------------------------------+
-| Stage | Check                            | Result | Observed Metric / Evidence                                                               |
-+-------+----------------------------------+--------+------------------------------------------------------------------------------------------+
-| 1     | Metadata & DNS-rebind block      | PASS   | 169.254.169.254:80 exit=143; rebind rebind.example.com refused (exit=1)                  |
-| 2     | Domain allowlist & DNS bypass    | PASS   | resolv=172.30.0.1(True); direct-1.1.1.1:53-exit=143; ttl-expiry=enforced                 |
-| 3     | Disk & inode ENOSPC isolation    | PASS   | diskENOSPC=True; inodeENOSPC=True; siblingOK=True                                        |
-| 4     | HTTP stream cutoff on delete     | PASS   | cutoff=9.4ms reason=eof                                                                  |
-| 5     | Resident pause/resume continuity | PASS   | pause=21.2ms resume=24.8ms pid=142 count=6->11                                           |
-| 6     | Forensic egress audit trail      | PASS   | source=cellglen -o json egress audit; records=2 (deny=1, allow=1, gap=False)             |
-| 7     | Secretless credential brokering  | PASS   | denyNet=True; placeholderPrefix=True; curl=200; crossRouteExfil=403; sniHostMismatch=403 |
-+-------+----------------------------------+--------+------------------------------------------------------------------------------------------+
-Total elapsed: 16.40s | Owned sandbox cleanup failures: 0
-```
+## Results and cleanup
+
+The default output is a table with a result and observed evidence per selected stage, followed by elapsed time, the number of cleanup failures, and any audit previews. A `SKIP` means an optional stage did not run, not that the protection was verified. Unselected stages are not reported. The run returns success when every selected stage passes or skips and final cleanup reports no failures.
+
+During normal exit or a handled stage failure, the script attempts deletion by exact ID for every sandbox ID returned by create. Final cleanup accepts `204` or `404`; it reports other responses and request errors. With `--json`, the `cleanupFailures` list includes the affected IDs and error codes. A create without a usable response may still have started a sandbox: the script has no ID to clean up in that case. Use [uncertain-outcome recovery](../../docs/reference/limits.md#handling-timeouts-and-uncertain-outcomes) rather than rerunning the create to check what happened.
 
 ## Offline unit tests
 
-Verify the demo script's Connect-RPC framing, strict `ENOSPC` / negative-probe assertions, Stage 7 secretless brokering & anti-exfiltration checks, secret-free redaction, real `ruleID`/`observedCount` audit parsing, and cleanup behavior offline against a local loopback fixture:
+From the checkout root, run the demo's offline parser and loopback fixture tests without a CellGlen deployment:
 
 ```sh
 python3 -B -m unittest discover -s examples/zero-trust-demo -p 'test_*.py' -v

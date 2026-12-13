@@ -7,21 +7,21 @@ labels: ["bug"]
 
 ## Summary
 
-A concise description of what failed and what you expected instead.
+Describe what happened and what you expected instead. Report security vulnerabilities privately using [the security policy](https://github.com/cwj2001/cellglen/blob/main/SECURITY.md).
 
 ## Environment
 
 - **CellGlen version** (`cellglen version`):
-- **OS & Kernel** (`uname -a`, `/etc/os-release`):
-- **Host virtualization** (bare metal / cloud nested KVM):
-- **Deployment mode** (single-host `cellglen up` / multi-node cluster):
-- **SDK (if applicable)** (`e2b` JS or Python version / `cellglen` CLI):
+- **OS and kernel** (distribution and version from `/etc/os-release`; `uname -srmo` on Linux):
+- **Deployment mode** (single host or multi-node cluster):
+- **Host virtualization, if relevant** (bare metal or nested KVM):
+- **SDK language and package version, if relevant**:
 
 ## Steps to reproduce
 
 1. ...
 2. ...
 
-## Observed output / diagnostics
+## Relevant output
 
-Paste redacted output from `cellglen doctor`, `cellglen service logs`, or the failing HTTP status / CLI JSON envelope. **Never include API keys, private TLS keys, or secret values.**
+Include the failing HTTP status, CLI error, or a short excerpt from `cellglen doctor` or `cellglen service logs`. Remove credentials, internal hostnames and addresses, and sandbox or operation IDs. Do not attach raw logs or diagnostics.

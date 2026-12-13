@@ -3,150 +3,141 @@
   <a href="#gh-dark-mode-only"><img src="docs/public/readme/hero-dark.svg#gh-dark-mode-only" width="100%" alt="CellGlen: Self-hosted E2B-compatible Firecracker sandboxes on Linux"></a>
 </p>
 
-<p align="center">
-  <a href="docs/reference/limits.md"><img src="docs/public/readme/stage.svg" width="118" height="22" alt="Release: v0.1.0"></a>
-  <a href="docs/concepts/architecture.md"><img src="docs/public/readme/isolation-badge.svg" width="137" height="22" alt="Isolation: MicroVM"></a>
-  <a href="docs/reference/compatibility.md"><img src="docs/public/readme/sdk-badge.svg" width="176" height="22" alt="SDKs: E2B JS &amp; Python v2"></a>
-  <a href="docs/guides/checkpoints.md"><img src="docs/public/readme/recovery-badge.svg" width="161" height="22" alt="Recovery: Checkpoint"></a>
-</p>
+CellGlen runs Firecracker microVM sandboxes on Linux hosts with `/dev/kvm`. Use the `cellglen` CLI, the HTTP API, or the official E2B JavaScript and Python SDKs at version `2.55.0` to create sandboxes, run commands, and exchange files.
 
-<p align="center">
-  <strong>Self-hosted, E2B-compatible Firecracker sandboxes on plain Linux — no Kubernetes, no Nomad, no Terraform. Run AI agents with zero-sidecar secretless API access where real API keys never enter the VM.</strong>
-</p>
-
-<p align="center">
-  <a href="docs/getting-started/installation.md"><strong>Quickstart</strong></a> ·
-  <a href="docs/guides/credentials.md"><strong>Secretless Credentials</strong></a> ·
-  <a href="docs/getting-started/cluster.md">Multi-Node Cluster</a> ·
-  <a href="examples/zero-trust-demo/README.md">7-Stage Security Demo</a> ·
-  <a href="docs/reference/cli.md">CLI Reference</a> ·
-  <a href="docs/operations/benchmarks.md">Benchmarks</a> ·
-  <a href="docs/index.md">Docs</a> ·
-  <a href="ROADMAP.md">Roadmap</a>
-</p>
+[Install](docs/getting-started/installation.md) · [Cluster setup](docs/getting-started/cluster.md) · [Documentation](docs/index.md) · [Roadmap](ROADMAP.md)
 
 ## Why CellGlen
 
-- **3 clean binaries (~14 MB release archive)** — `cellglen` (CLI + `serve controller|node-agent|gateway` + `up` + `template build` + `host`), root-owned `vmm-helper`, and bundled pure-Go guest `cellglen-envd`. Deploy on 1–N Linux `x86_64` `/dev/kvm` servers with zero Kubernetes, Nomad, or Terraform.
-- **60-second single-host bootstrap** — `sudo cellglen up --user "$USER" --preset python` fetches verified Firecracker + guest kernel, generates TLS PKI and local SQLite config (zero PostgreSQL, zero MinIO), provisions the host jail, builds a fast `--preset base|python|node` template in ~20 seconds (opt-in `--with-s3fs`), and starts `systemd`.
-- **Zero-sidecar secretless credential brokering** — selective-SNI TLS brokering built into each slot's network boundary supports both E2B's online write-only `/secrets` vault (`Secret.create` / `Secret.fill` + `network.rules`) and operator `0600` `secretFile` routes (`--credential`). Real API keys stay encrypted at rest or in `0600` host files, live in host RAM only while a sandbox runs, and never enter guest RAM, disks, or snapshots.
-- **Hardware microVMs + blast-radius guardrails** — jailed Firecracker KVM microVMs, per-slot default-deny `nftables` + node DNS proxy (cloud-metadata and DNS-rebind protection), atomic runtime egress updates (`PUT /sandboxes/{id}/network`), hard ext4 disk/inode quotas, millisecond HTTP stream cutoff on delete/expiry, millisecond resident pause/resume, snapshots/fork, S3 checkpoints, and forensic audit logs.
-- **Drop-in E2B SDKs + `kubectl`-style CLI** — connect unmodified official **E2B JavaScript and Python SDKs (v2.55+, sync & async)** — including `isRunning()`, `pause()`/`connect()` auto-resume, `createSnapshot()`/`fork()`, `getMetrics()`, `Template.exists()`, `updateNetwork()`, and `Secret.*` — alongside `cellglen`.
+- **Deployment:** Run the controller and execution node on one host with SQLite, or use PostgreSQL with separate execution nodes and an optional data gateway.
+- **Network policy:** Workload egress is denied by default. Operators set a node ceiling; applications can request a narrower policy and use host-side credential brokering for approved HTTPS destinations.
+- **Lifecycle and recovery:** Pause or hibernate a sandbox and resume it on its owning node. Restore a full snapshot or an S3 checkpoint into a new sandbox.
 
-## Quickstart (60-Second Single-Host)
+## Single-host quickstart
 
-Requires a Linux `x86_64` `/dev/kvm` host with `nftables` (works out of the box on standard `ext4`; XFS `reflink=1` or `btrfs` is recommended for instant CoW clones). Prebuilt binaries target **Ubuntu 24.04+ (glibc 2.39+)**; on older distros, see [Build from source](docs/getting-started/installation.md#build-from-source).
+Use an `x86_64` Linux host with `/dev/kvm`, `systemd`, the `ip` utility (`iproute2` on Ubuntu, `iproute` on RHEL-family hosts), and `nftables` with `destroy` support. Building a preset requires Docker or Podman and access to the base image and package repositories. Use ext4 or XFS for disk quotas; btrfs supports reflinks but not quota enrollment. For older distributions, see [Build from source](docs/getting-started/installation.md#build-from-source); the same host tools are required.
 
-```sh
-# 1. Download, verify, and install the 3-binary release archive (~14 MB)
-curl -fsSLO https://github.com/cwj2001/cellglen/releases/download/v0.1.0/cellglen-v0.1.0-linux-amd64.tar.gz
-curl -fsSLO https://github.com/cwj2001/cellglen/releases/download/v0.1.0/SHA256SUMS
-sha256sum -c SHA256SUMS && tar -xzf cellglen-v0.1.0-linux-amd64.tar.gz
-sudo bash cellglen-v0.1.0-linux-amd64/scripts/install.sh --prefix /usr/local
-
-# 2. Preview, then run the 6-step idempotent single-host bootstrap (base | python | node)
-cellglen up --dry-run
-sudo cellglen up --user "$USER" --preset python
-cellglen service status && cellglen template list
-```
-
-Need extra templates later? Build fast ~20-second presets anytime with `cellglen template build --preset node --out "$HOME/cellglen-local/templates/node"` (add `--with-s3fs` only when mounting read-only S3 `/dataset` bindings). Scaling across servers? Follow the [Multi-Machine Cluster Guide](docs/getting-started/cluster.md).
-
-## Secretless API Access (Real Keys Never Enter the VM)
-
-Use **E2B's online write-only `/secrets` vault + `network.rules`** (encrypted with AES-256-GCM at rest, injected into host RAM only, rotatable mid-flight via `updateNetwork`) **or** operator-pinned `0600` `secretFile` routes (`--credential`). In both modes, `cellglen-envd` automatically wires an in-RAM ephemeral CA and selective-SNI brokering runs directly on the slot boundary—no sidecar containers, no eBPF, no code changes:
+Run this block as an administrator. Set `SERVICE_USER` to the dedicated non-root account with `/dev/kvm` access. Bootstrap builds the guest root filesystem as root and runs template capture as the service user. At runtime, that account needs only the exact-path `vmm-helper` sudo rule. See [project status and limits](docs/reference/limits.md) for the v0.1.0 release scope.
 
 ```sh
-# Option 1: Online write-only secret vault + runtime network rules (E2B v2.55+ compatible)
-printf '%s' "$OPENAI_KEY" | cellglen secret create openai --value-stdin
-SID=$(cellglen -o json sandbox create --storage-mode none | jq -r '.data.sandboxID')
-cellglen sandbox network set "$SID" \
-  --allow-out api.openai.com \
-  --rule 'api.openai.com:Authorization=Bearer ${e2b.secrets.openai}'
-cellglen exec run "$SID" -- curl -fsS https://api.openai.com/v1/models   # real key injected on host
-
-# Option 2: Operator-pinned 0600 secretFile route with per-sandbox cg_ph_... placeholder
-SID=$(cellglen -o json sandbox create --storage-mode none --credential openai | jq -r '.data.sandboxID')
-cellglen exec run "$SID" -- sh -c 'echo "$OPENAI_API_KEY"'               # prints cg_ph_... (zero real secret bytes)
-cellglen egress audit "$SID"                                             # structured broker allow/deny trail
+(
+  : "${SERVICE_USER:?Set the dedicated CellGlen service account}"
+  curl -fsSLO https://github.com/cwj2001/cellglen/releases/download/v0.1.0/cellglen-v0.1.0-linux-amd64.tar.gz &&
+  curl -fsSLO https://github.com/cwj2001/cellglen/releases/download/v0.1.0/SHA256SUMS &&
+  sha256sum -c SHA256SUMS &&
+  tar -xzf cellglen-v0.1.0-linux-amd64.tar.gz &&
+  sudo bash cellglen-v0.1.0-linux-amd64/scripts/install.sh --prefix /usr/local &&
+  cellglen up --user "$SERVICE_USER" --dry-run --preset python &&
+  sudo cellglen up --user "$SERVICE_USER" --preset python &&
+  cellglen service status --name local
+)
 ```
 
-Cross-route placeholder exfiltration (`403`), SNI/Host mismatches (`403`), ungranted SNIs (TLS abort), and 3xx credential redirects are blocked at the host boundary. Snapshots capture zero secrets, and restore rotates or purges ephemeral CAs. See the [Secretless Credential Brokering Guide](docs/guides/credentials.md).
+As the service user, run `cellglen template list` to confirm that `python` is available. To serve multiple templates, use the [manual setup](docs/getting-started/installation.md#guided-bootstrap) and configure the [catalog](docs/guides/templates.md#multiple-templates-on-one-node) before the first start. Changing the catalog of an initialized node requires a drained replacement or fresh provisioning; restarting with an edited catalog will not work.
 
-## Where to Run `/dev/kvm` in 2 Minutes
+## Where to run CellGlen
 
-| Environment | Instance / Setup | Notes |
-| --- | --- | --- |
-| **Hetzner Cloud / Bare Metal** | CX / CPX / AX / EX dedicated or KVM cloud | Dedicated bare-metal or KVM servers with `/dev/kvm` out of the box |
-| **AWS EC2** | `c7i.metal-*`, `m7i.metal-*`, `i4i.metal` | Any `.metal` instance exposes bare-metal `/dev/kvm` |
-| **Google Cloud (GCP)** | Compute Engine with `--enable-nested-virtualization` | Intel Haswell+ / AMD Milan+ custom image with nested KVM license |
-| **Microsoft Azure** | `Dv5` / `Ev5` / `Fsv2` series | Nested virtualization enabled on Linux VMs |
-| **Local Linux** | Bare-metal workstation or homelab server | Check `ls -l /dev/kvm`; add service user to the `kvm` group |
+| Environment | What to check |
+| --- | --- |
+| Hetzner Dedicated Bare Metal | `AX` and `EX` dedicated servers can run Linux KVM. Hetzner Cloud `CX` and `CPX` VMs do not support nested virtualization; see the [Cloud FAQ](https://docs.hetzner.com/cloud/servers/faq/). |
+| Google Compute Engine | Enable nested virtualization on a supported Intel machine series. Check the [Compute Engine restrictions](https://docs.cloud.google.com/compute/docs/instances/nested-virtualization/overview#restrictions) for supported series and exceptions. |
+| Other providers or local Linux | Use an `x86_64` bare-metal host or a VM with provider-supported nested KVM. Verify the service user can access `/dev/kvm`. |
 
-## Use with Official E2B SDKs
+## Use with official E2B SDKs
 
-### Python (`pip install e2b`, Python 3.11+)
+Set `CELLGLEN_API_URL` to your deployment's trusted HTTPS management origin and `CELLGLEN_API_KEY` to its issued key. Set `CELLGLEN_SANDBOX_URL` if the data gateway has a separate trusted origin. Trust the deployment CA on the client: for a private CA set `NODE_EXTRA_CA_CERTS` before starting Node.js, or `SSL_CERT_FILE` and `SSL_CERT_DIR=""` for the Python example. Both snippets use the `python` template from the bootstrap and need no outbound guest access.
+
+### Python (`pip install e2b==2.55.0`, Python 3.11+)
 
 ```python
 import os
-os.environ.setdefault("E2B_CONNECTION_RETRIES", "0")
+import re
+from urllib.parse import urlsplit
+
+os.environ["E2B_CONNECTION_RETRIES"] = "0"
 
 from e2b import E2B
 
+def https_origin(value):
+    if not re.fullmatch(r"https://[^\s/?#@\\]+/?", value):
+        raise ValueError("Use a trusted CellGlen HTTPS origin")
+    url = urlsplit(value)
+    if not url.hostname or url.port == 0:
+        raise ValueError("Use a trusted CellGlen HTTPS origin")
+    return f"https://{url.netloc}"
+
+api_url = os.environ.get("CELLGLEN_API_URL", "")
+api_key = os.environ.get("CELLGLEN_API_KEY", "")
+if not api_url.strip() or not api_key.strip():
+    raise ValueError("Set CELLGLEN_API_URL and CELLGLEN_API_KEY")
+api_url = https_origin(api_url)
+sandbox_url = https_origin(os.environ.get("CELLGLEN_SANDBOX_URL", "").strip() or api_url)
+
 client = E2B(
-    api_url=os.environ["CELLGLEN_API_URL"],
-    sandbox_url=os.environ.get("CELLGLEN_SANDBOX_URL", os.environ["CELLGLEN_API_URL"]),
-    api_key=os.environ["CELLGLEN_API_KEY"],
+    api_url=api_url,
+    sandbox_url=sandbox_url,
+    api_key=api_key,
+    debug=False,
     retries=0,
 )
-sandbox = client.Sandbox.create(
-    template="python", timeout=300,
-    network={"allow_public_traffic": False, "allow_out": ["api.example.com"]},
-    retries=0,
-)
+sandbox = client.Sandbox.create(template="python", timeout=300, retries=0)
 try:
-    print(sandbox.commands.run("python3 -c 'print(\"Hello from CellGlen\")'").stdout)
+    print(sandbox.commands.run("printf 'Hello from CellGlen\\n'").stdout, end="")
 finally:
     client.Sandbox.kill(sandbox.sandbox_id)
 ```
 
-### JavaScript / TypeScript (`npm install e2b`, Node.js 20+)
+### JavaScript and TypeScript (`npm install e2b@2.55.0`, Node.js 22+)
 
 ```js
-import { E2B } from "e2b"
+import { E2B } from 'e2b'
 
-const client = new E2B({
-  apiUrl: process.env.CELLGLEN_API_URL,
-  sandboxUrl: process.env.CELLGLEN_SANDBOX_URL || process.env.CELLGLEN_API_URL,
-  apiKey: process.env.CELLGLEN_API_KEY,
-  retries: 0,
-})
-const sandbox = await client.Sandbox.create("python", { timeoutMs: 300_000, retries: 0 })
+function httpsOrigin(value) {
+  if (!/^https:\/\/[^\s/?#@\\]+\/?$/.test(value)) {
+    throw new Error('Use a trusted CellGlen HTTPS origin')
+  }
+  return new URL(value).origin
+}
+
+const { CELLGLEN_API_URL, CELLGLEN_API_KEY: apiKey } = process.env
+if (!CELLGLEN_API_URL?.trim() || !apiKey?.trim()) {
+  throw new Error('Set CELLGLEN_API_URL and CELLGLEN_API_KEY')
+}
+const apiUrl = httpsOrigin(CELLGLEN_API_URL)
+const sandboxUrl = httpsOrigin(process.env.CELLGLEN_SANDBOX_URL?.trim() || apiUrl)
+
+const client = new E2B({ apiUrl, sandboxUrl, apiKey, debug: false, retries: 0 })
+const sandbox = await client.Sandbox.create('python', { timeoutMs: 300_000, retries: 0 })
 try {
-  console.log((await sandbox.commands.run("printf 'Hello from CellGlen\\n'; id -u")).stdout)
+  console.log((await sandbox.commands.run("printf 'Hello from CellGlen\\n'")).stdout.trimEnd())
 } finally {
   await client.Sandbox.kill(sandbox.sandboxId)
 }
 ```
 
-See the runnable clients ([Python sync](docs/examples/first-sandbox.py), [Python async](docs/examples/first-sandbox-async.py), [JavaScript](docs/examples/first-sandbox.mjs)) and the [E2B SDK Compatibility Matrix](docs/reference/compatibility.md).
+See the runnable clients ([Python sync](docs/examples/first-sandbox.py), [Python async](docs/examples/first-sandbox-async.py), [JavaScript](docs/examples/first-sandbox.mjs)) and [SDK compatibility](docs/reference/compatibility.md). Do not replay a create request after a lost reply; follow [uncertain-outcome recovery](docs/reference/limits.md#handling-timeouts-and-uncertain-outcomes).
 
-## How It Works
+## Brokered API credentials
+
+Applications can store values in the write-only `/secrets` vault and reference them from `network.rules`. Operators can also configure named routes backed by private host `secretFile` files. Neither mode grants unrestricted guest egress: configure the execution node's ceiling before running network examples, and configure the named route before using `--credential`. See [credential brokering](docs/guides/credentials.md) and [egress policy](docs/guides/egress.md).
+
+The broker injects upstream credentials on the execution host and does not insert vault values into guest configuration or snapshot metadata. An upstream response can still return an injected value to the guest, where it may be captured in RAM, files, or snapshots. Protect all captures as sensitive material. The broker returns upstream redirects to the guest rather than following them with credentials.
+
+## How it works
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/readme-architecture-dark.svg">
-    <img src="docs/diagrams/readme-architecture-light.svg" width="480" alt="Management requests go from the application through cellglen serve controller to the execution node; sandbox data uses the controller proxy or optional gateway to reach that same node. Nodes own Firecracker MicroVM execution, journals, credential brokering, and physical resource ledgers.">
+    <img src="docs/diagrams/readme-architecture-light.svg" width="480" alt="The controller uses SQLite or PostgreSQL for policy and routes management requests to the execution node. Sandbox I/O reaches that node through the controller proxy or an optional data gateway. Execution nodes run Firecracker microVMs and own guest execution and recovery state.">
   </picture>
 </p>
 
-- **Execution belongs to the node** — each execution node owns its jailed Firecracker microVMs (`vmm-helper`), local SQLite execution journal, physical CPU/RAM/disk/inode ledger, per-slot DNS proxy, selective-SNI credential broker, and egress audit collector.
-- **3 binaries, single host to cluster** — run `cellglen serve controller` solo with an embedded SQLite policy store on one host, then grow to PostgreSQL, role-mTLS `cellglen serve node-agent` workers, standalone `cellglen serve gateway` relays, and S3 checkpoints using the same 3 binaries and SDKs.
-- **Focused infrastructure boundary** — CellGlen owns microVMs, processes, files, declared HTTP ports, egress/credential policy, and checkpoints; user accounts, billing, tenant IAM, and agent orchestration belong in your application layer.
+The controller handles management requests and routes them to an embedded or remote execution node. Commands and files reach the owning node through the controller or a separate data gateway. The node runs Firecracker through `vmm-helper` and tracks sandbox lifetimes and resource usage. Inside each guest, `cellglen-envd` serves commands and files. CellGlen does not manage application accounts, billing, tenant IAM, or agent orchestration.
 
-## 7-Stage Security Demo, Documentation & License
+## Further reading
 
-- **2-Minute Zero-Trust & Secretless Demo** — run the 7-stage live attack-defense gauntlet (metadata/rebind block, DNS bypass block, disk/inode `ENOSPC`, millisecond stream cutoff, pause/resume, NFLOG audit, and secretless credential brokering + anti-exfiltration) in [`examples/zero-trust-demo/`](examples/zero-trust-demo/README.md).
-- **Documentation** — browse the [full documentation](docs/index.md), [Secretless Credentials](docs/guides/credentials.md), [Architecture](docs/concepts/architecture.md), [CLI Reference](docs/reference/cli.md), [HTTP API](docs/reference/api.md), [Egress Policy](docs/guides/egress.md), [Contributing](CONTRIBUTING.md), and [Security Policy](SECURITY.md). See the [verified v0.1.0 benchmarks](docs/operations/benchmarks.md) for single-node density, concurrency, and soak results.
+- [Architecture](docs/concepts/architecture.md), [CLI reference](docs/reference/cli.md), and [HTTP API](docs/reference/api.md)
+- [Isolation and credential-brokering demo](examples/zero-trust-demo/README.md) and [benchmarks and sizing](docs/operations/benchmarks.md)
+- [Contributing](CONTRIBUTING.md) and [security policy](SECURITY.md)
 
-CellGlen is licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for copyright and attribution details.
+Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.

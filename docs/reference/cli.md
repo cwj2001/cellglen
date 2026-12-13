@@ -1,179 +1,169 @@
 # CellGlen CLI
 
-`cellglen` is one of CellGlen's **3 clean binaries** (`cellglen`, `vmm-helper`, `cellglen-envd`), covering guided 60-second single-host bootstrap (`up`), foreground daemon roles (`serve controller|node-agent|gateway`), multi-machine cluster mTLS bundling and day-2 topology changes, host provisioning, systemd service management, diagnostics, fast preset template builds, node maintenance, checkpoints, egress & broker audit, and sandbox lifecycle/data operations.
+`cellglen` provisions hosts, runs controller, execution-node, and gateway services, and manages sandboxes. Build the CLI, guest service, and privileged helper into a directory:
 
-Build with `go build ./cmd/cellglen ./cmd/cellglen-envd ./cmd/vmm-helper` or install from a verified release archive via `scripts/install.sh`. Ordinary API, read, and diagnostics commands run **unprivileged** and never invoke `sudo`, start daemons, or touch host networking. Explicit host-mutating commands (`up`, `host setup`, `host policy-apply`, `service start|stop|restart`) support `--dry-run` unprivileged and require root (`sudo cellglen ...`) when applying changes.
+```sh
+go build -o ./bin/ ./cmd/cellglen ./cmd/cellglen-envd ./cmd/vmm-helper
+```
+
+Or install from a verified v0.1.0 release archive. Use `--help` on the deployed binary to inspect exact options.
 
 ## Command grammar, help, and ergonomics
 
-Global flags (`--config FILE`, `--profile NAME`, `-o table|json|raw|jsonl`) may appear **before or after** the subcommand—parsing stops strictly at `--` so guest command flags (for example `cellglen exec run "$SID" -- sh -c 'echo -o'`) are never intercepted:
+Global flags `--config FILE`, `--profile NAME`, and `-o table|json|raw|jsonl` can appear before or after an ordinary subcommand. Put guest arguments after `--`. Foreground `serve` roles have their own `-config` flag.
 
 ```sh
 cellglen sandbox list -o json
 cellglen --config /private/config.json template list
-cellglen exec run "$SID" -- uname -a
 ```
 
-- **Categorized help**: `cellglen --help` shows the primary `kubectl`-style overview (`Setup & Cluster`, `Sandboxes & Templates`, `Operations & Diagnostics`, `Global Flags`). Run `cellglen <group> --help` for concise per-group usage and examples across all command groups, or `--help-advanced` / `<group> --help-advanced` for low-level tuning and protocol flags (all advanced flags remain 100% invocation-compatible).
-- **Aligned human tables & smart output defaults**: `-o table` renders aligned columns (`text/tabwriter`) for `sandbox list`, `sandbox get`, `template list`, `node list`, `egress audit`, `cluster status`, `doctor`, and `service status`. When `-o` is omitted, `exec run`, `exec attach`, and `diagnostics metrics` default cleanly to `raw` (explicit `-o jsonl` / `-o table` / `-o json` retain their exact contracts).
-- **Automatic private `0600` handle cache**: `sandbox create`, `sandbox connect`, `sandbox resume`, `snapshot restore`, and `checkpoint restore` automatically cache the sandbox handle in `$XDG_STATE_HOME/cellglen/handles/<sid>.json` (fallback `~/.local/state/cellglen/handles/<sid>.json`, mode `0600` inside a `0700` directory). `exec` and `file` subcommands auto-resolve this cached handle when `--handle` is omitted (explicit `--handle FILE` overrides), and `sandbox delete <sid>` removes the cached handle cleanly.
-- **Actionable secret-free hints**: invalid flags and private-file permission errors print concise recovery hints (`chmod 0700` / `chmod 0600`) to stderr while keeping JSON `error.code` values and exit codes stable and never echoing secrets.
+Use `cellglen <group> --help` for common commands and `--help-advanced` for provisioning and protocol options. Output defaults to `table`, except `exec run`, `exec attach`, and `diagnostics metrics`, which default to `raw`. Supported formats vary by command.
+
+Create, connect, resume, snapshot restore, and checkpoint restore save sandbox handles in `$XDG_STATE_HOME/cellglen/handles/` (fallback `~/.local/state/cellglen/handles/`). Each handle file uses mode `0600` in a private directory. `exec` and `file` use the cached handle unless `--handle FILE` is given. Successful `sandbox delete` clears the cached handle.
 
 ## Bootstrap, cluster, host, and service commands
 
-These commands operate locally on host files, bundles, PostgreSQL cluster policy, or systemd (no remote server profile required):
+These commands use local files and, where applicable, PostgreSQL or systemd. They do not require a remote client profile. Applying host and service changes requires root; preview supported changes with `--dry-run`.
 
-### Version, guided bootstrap (`up`), daemon roles (`serve`), artifacts, and init
+<a id="version-guided-bootstrap-up-daemon-roles-serve-artifacts-and-init"></a>
 
-- `version`, `--help`, `--help-advanced`, `<group> --help`, `<group> --help-advanced`: offline; reads no profile or credentials.
-- `up [--dir ABS_DIR] [--user USERNAME] [--preset base|python|node] [--listen HOST:PORT] [--enable-disk-quota] [--with-s3fs] [--dry-run]`: guided 60-second single-host bootstrap executing six idempotent steps (`artifacts fetch` → `init` → `host setup` → `doctor` → `template build` → `service start --enable`). `--dry-run` runs unprivileged; live execution requires `sudo cellglen up --user "$USER" ...` and always refuses `root` as the service user.
-- `serve controller|node-agent|gateway -config FILE [--version] [--publish-config --expected-revision N]`: runs a foreground CellGlen daemon role (used by `systemd` units and direct foreground supervision; handles `SIGINT`/`SIGTERM` cleanly). `--publish-config` and `--expected-revision` apply to `serve controller` only.
-- `artifacts fetch [--out ABS_DIR] [--artifacts-file FILE] [--dry-run]`: downloads (honoring `HTTPS_PROXY`/`HTTP_PROXY`) and SHA-256 verifies pinned Firecracker `v1.17.0` (`0755`) and FUSE-capable `vmlinux` (`0644`) into `ABS_DIR` (default `/opt/cellglen`), skipping already-verified files. `--dry-run` prints planned URLs, target paths, and digests without network calls or writes.
-- `init --dir ABS_PATH [--listen HOST:PORT --template-id ID --enable-disk-quota --set-default-profile ...]`: generates a complete, private, zero-PostgreSQL, zero-MinIO single-host local deployment (`config/sandboxd.json` with `"defaultStorageMode": "none"`, `config/vmm-helper.json`, `config/cellglen-local.service`, local TLS PKI, and `client/{config.json,api-key}`). Refuses non-empty targets. Pass `--set-default-profile` to safely write/update `~/.config/cellglen/config.json` (`0600` inside `0700`, refusing symlinks) with this profile active so subsequent `cellglen` commands need no `--config` flag.
+### Bootstrap and foreground services
 
-### Multi-machine cluster provisioning & day-2 lifecycle (`cellglen cluster`)
+- `version`: prints the compiled build identity without loading a profile.
+- `up [--dir ABS_DIR] [--user USER] [--preset base|python|node] [--listen HOST:PORT] [--enable-disk-quota] [--with-s3fs] [--dry-run]`: fetches artifacts, initializes a local deployment, sets up the host, runs `doctor`, builds a preset, and enables the service. Live use requires root and a non-root service user. The default listener is `127.0.0.1:8443` and the default preset is `base`.
+- `serve controller|node-agent|gateway -config FILE`: runs the selected role in the foreground. Run `serve ROLE --version` for offline build information. `serve controller -config FILE --publish-config --expected-revision N` publishes cluster configuration without serving.
+- `artifacts fetch [--out ABS_DIR] [--artifacts-file FILE] [--dry-run]`: downloads and SHA-256 verifies the pinned Firecracker binary and guest kernel (default output `/opt/cellglen`). Honors proxy environment variables. A dry run does not download or write.
+- `init --dir ABS_DIR [OPTIONS]`: initializes a private single-host deployment with TLS, SQLite policy storage, `defaultStorageMode: "none"`, and a client profile. It refuses a nonempty target. `--set-default-profile` updates the default client configuration.
 
-CA private keys stay strictly `0600` in `<cluster-dir>/tls/` on the controller host and **never** enter node, gateway, or controller-replica bundles:
+`init` options:
 
-- `cluster init --dir ABS_DIR --advertise HOST:PORT --postgres-dsn-file ABS_FILE [OPTIONS]`: initializes a multi-node controller directory (`config/controller.json` with `"defaultStorageMode": "none"`, `config/cellglen-controller.service`, Public CA `tls/public-ca.{crt,key}` for `data-gateway`, Cluster Role CA `tls/cluster-ca.{crt,key}`, Controller TLS cert/key `tls/controller.{crt,key}` signed by the Cluster Role CA, the private `0600` vault key `data/secrets.key`, and `client/{config.json,api-key,ca.crt,operator.crt,operator.key}` with the combined CA bundle and operator mTLS identity).
-  - Primary options: `--cluster-id cellglen`, `--listen 0.0.0.0:8443`, `--postgres-schema NAME`, `--pg-tls-policy strict|verify-ca|insecure` (default `strict`; sets optional `postgresTlsPolicy` in `controller.json` when non-default), `--template-id base`, `--vcpus 1`, `--memory-mb 512`, `--disk-mb 1024`, `--set-default-profile`, `--tls-host HOST` (repeatable), `--dry-run`.
-  - Advanced options (`cluster --help-advanced`): `--bin-dir /usr/local/bin`, `--controller-uid N`, `--controller-identity controller-management`, `--gateway-identity gateway-data`, `--cert-days 365`, `--systemd-stop-timeout 31`.
-- `cluster controller-bundle --cluster-dir ABS_DIR --advertise HOST:PORT --out ABS_TAR_GZ [OPTIONS]`: signs a fresh per-replica Controller mTLS cert (`tls/controller.{crt,key}`, CN=`controllerIdentity`, `ServerAuth`+`ClientAuth` EKU, SANs from `--advertise`/`--listen`/`--tls-host`) using the Cluster Role CA, copies `tls/cluster-ca.crt` + `tls/public-ca.crt` + replica `config/controller.json` (preserving cluster identity, `apiKeySha256`, `postgresSchema`, `postgresTlsPolicy`, `defaultStorageMode`, `nodes`, and `maxSnapshots`) + hardened `config/cellglen-controller.service`, and packs a deterministic `0600` `.tar.gz` bundle with **zero CA private keys**. Includes the primary's `data/secrets.key`. If the primary is uninitialized and the key is missing, it provisions one; on an initialized primary, restore the original key from backup. Worker and gateway bundles never include the vault key.
-  - Options: `--listen 0.0.0.0:<adv-port>`, `--controller-dir /srv/cellglen-controller`, `--controller-uid N`, `--bin-dir /usr/local/bin`, `--postgres-dsn-file ABS_FILE`, `--tls-host HOST` (repeatable), `--cert-days N`.
-- `cluster node-bundle --cluster-dir ABS_DIR --node-id ID --advertise HOST:PORT --out ABS_TAR_GZ [OPTIONS]`: signs the worker node's Cluster CA leaf certificate, atomically upserts the node into `<cluster-dir>/config/controller.json`, and packs a `0600` `.tar.gz` bundle containing `bundle-manifest.json`, `tls/{cluster-ca.crt,node.crt,node.key}`, and `config/{node-agent.json,vmm-helper.json,cellglen-node-agent.service}` (zero CA private keys).
-  - Primary options: `--listen 0.0.0.0:9443`, `--node-dir /srv/cellglen-node`, `--node-uid 1000`, `--template-id ID`, `--memory-pool-mb 4096`, `--enable-disk-quota`, `--max-instances 16`, `--max-snapshots 32`, `--control-address IP` (repeatable), `--tls-host HOST` (repeatable).
-  - Advanced options (`cluster --help-advanced`): `--bin-dir /usr/local/bin`, `--firecracker /opt/cellglen/firecracker`, `--kernel /opt/cellglen/vmlinux`, `--helper <bin-dir>/vmm-helper`, `--uid-base 2000000`, `--slots 64`, `--vmm-state-dir /var/lib/cellglen-vmm`, `--cgroup-root /sys/fs/cgroup/cellglen-workload`, `--cpu-quota-us N`, `--cpu-period-us 100000`, `--cpu-weight 100`, `--disk-pool-gb 20`, `--disk-headroom-gb 4`, `--disk-recovery-gb 2`, `--disk-cache-gb 8`, `--disk-inode-pool 200000`, `--disk-max-sandbox-inodes 65536`, `--port-min 24000`, `--port-max 24199`, `--egress-audit-group 42`, `--egress-audit-rate 100`, `--cert-days N`.
-- `cluster gateway-bundle --cluster-dir ABS_DIR --advertise HOST:PORT --out ABS_TAR_GZ [OPTIONS]`: requires at least one registered node; signs the gateway's public cert (Public CA) and data-role mTLS client cert (Cluster CA), generates `config/data-gateway.json` and `config/cellglen-data-gateway.service`, and packs a `0600` `.tar.gz` bundle.
-  - Options: `--listen 0.0.0.0:8444`, `--gateway-dir /srv/cellglen-gateway`, `--gateway-uid N`, `--bin-dir /usr/local/bin`, `--tls-host HOST` (repeatable), `--node-incarnation NODE_ID=INC` (repeatable), `--cert-days N`.
-  - **Auto-incarnation**: when `--node-incarnation` is omitted for a node, `gateway-bundle` opportunistically reads registered live incarnations from PostgreSQL (if `postgresDsnFile` is readable locally), falling back to fail-closed `pending-<id>` with a warning only for unregistered nodes.
-- `cluster join --bundle FILE --dir ABS_DIR [--dry-run] [--update [--replace-secrets-key]]`: validates and extracts worker, gateway, or controller replica bundles, rewrites internal paths and systemd `ExecStart=` for a different `--dir`, and self-checks the installed files. Updates require an existing Cluster Role CA file and may include only CA certificates already trusted by that target. Fresh controller joins install `data/secrets.key`. Updates report `secretsKeyAction` as `installed`, `unchanged`, or `replaced`; applying a replacement requires `--replace-secrets-key` and does not re-encrypt existing records. Both primary and replica hosts must run a CLI that supports `data/secrets.key` in controller bundles. Regenerate older bundles that omit the key with the current `cluster controller-bundle`.
-- `cluster status --dir ABS_DIR`: loads `<dir>/config/controller.json`, opens PostgreSQL policy storage read-only, and displays the published configuration revision, registered `cluster_nodes` (ID, address, state, incarnation, max instances), `node_policy` versions, and any drift between `controller.json` and PostgreSQL (`-o table|json`).
-- `cluster publish --dir ABS_DIR [--expected-revision N] [--dry-run]`: publishes `<dir>/config/controller.json` to PostgreSQL via `server.PublishConfiguration`—eliminating manual `serve controller --publish-config` flags. When `--expected-revision` is omitted, automatically reads the current published revision from PostgreSQL. `--dry-run` prints the current revision and node add/remove diff without mutating PostgreSQL.
-- `cluster node-remove --cluster-dir ABS_DIR --node-id ID [--publish] [--expected-revision N] [--dry-run]`: removes a worker node cleanly from `<cluster-dir>/config/controller.json` (refuses removing the last remaining node with `cannot_remove_last_node`). When `--publish` is set, publishes the candidate removal to PostgreSQL **before** rewriting `controller.json`—if the node still owns running sandboxes, `controller.json` stays untouched and `cellglen` prints an actionable hint to run `cellglen node drain <id>` and wait for active sandboxes to finish before retrying.
+| Area | Options |
+| --- | --- |
+| Listener and identity | `--listen` (default `127.0.0.1:8443`), `--cluster-id`, `--controller-identity`, `--profile-name`, `--tls-host` (repeatable), `--cert-days`, `--set-default-profile` |
+| Template and capacity | `--template-id`, `--template-dir`, `--vcpus`, `--memory-mb`, `--disk-mb`, `--max-instances`, `--max-snapshots`, `--memory-pool-mb` |
+| Host | `--bin-dir`, `--firecracker`, `--kernel`, `--helper`, `--node-uid`, `--uid-base`, `--slots`, `--vmm-state-dir`, `--cgroup-root`, `--cpu-quota-us`, `--cpu-period-us`, `--cpu-weight`, `--systemd-stop-timeout` |
+| Network and audit | `--port-min` (default `6000`), `--port-max` (default `6999`), `--control-address` (repeatable), `--egress-audit-group`, `--egress-audit-rate` |
+| Disk quotas | `--enable-disk-quota`, `--disk-pool-gb`, `--disk-headroom-gb`, `--disk-recovery-gb`, `--disk-cache-gb`, `--disk-inode-pool`, `--disk-max-sandbox-inodes` |
 
-### Multi-role host setup, diagnostics, and systemd services
+<a id="multi-machine-cluster-provisioning--day-2-lifecycle-cellglen-cluster"></a>
 
-- `host setup --dir DEPLOY_DIR [--dry-run] [--install-systemd] [--sudoers-file PATH] [--skip-sudoers] [--replace]`: auto-detects the deployment role from `DEPLOY_DIR/config/`:
-  - **`local` (`sandboxd.json`) or `node-agent` (`node-agent.json`)**: idempotently sets `fs.protected_hardlinks=1`, provisions the root-owned `0711` `nosuid,noexec` bind mount for `stateDir`, delegates `cgroupRoot` (`+cpu` and finite `cpu.max`), writes `/etc/sudoers.d/cellglen` (`0440`, validated with `visudo -cf`, granting `NOPASSWD` **only** to `vmm-helper` — never `cellglen`), publishes `/etc/cellglen/vmm-helper.json` atomically in-process as root, and (with `--install-systemd`) installs the role's systemd unit and runs `systemctl daemon-reload`.
-  - **`controller` (`controller.json`) or `data-gateway` (`data-gateway.json`)**: skips KVM/cgroup/sudoers/helper-policy steps and installs the hardened systemd unit cleanly when `--install-systemd` is passed.
-  - Always preview with `--dry-run` first; without `--dry-run`, refuses non-root execution (exit `3`).
-- `host policy-apply --file FILE [--initial] [--dry-run]`: validates `FILE` locally with `firecracker.DecodeJailConfig`, then applies it atomically in-process as root (`UID 0 / EUID 0`, requires drained slots).
-- `doctor [--dir DEPLOY_DIR] [--helper FILE] [--helper-config FILE] [--firecracker FILE] [--kernel FILE] [--envd FILE]`: unprivileged read-only readiness check, auto-detecting `local`, `node-agent`, `controller`, or `data-gateway` from `--dir` (refusing ambiguous multi-role directories explicitly):
-  - On KVM hosts (`local`, `node-agent`, or no `--dir`): checks `/dev/kvm`, `nft`, `fs.protected_hardlinks`, `reflink` support (emits non-fatal `warn` on non-CoW filesystems such as Ubuntu `ext4` where sparse copy fallback succeeds, recommending XFS `reflink=1` or btrfs for instant clones), `vmm-helper` + `/etc/cellglen/vmm-helper.json`, `nosuid,noexec` `stateDir`, delegated cgroup v2 (`+cpu`, finite `cpu.max`, node UID ownership), pinned Firecracker/`vmlinux`/`cellglen-envd`, configured `egressBroker` secret/CA file permissions, offline `deploymentcheck`, and a non-fatal **`host_forward_policy`** warning check detecting host `FORWARD DROP` / Docker `docker0` interference.
-  - On `controller` dirs: skips KVM/reflink/vmm checks and validates `controller.json`, TLS files, the private `0700` `dataDir`, and `postgresDsnFile`. It warns when `postgresTlsPolicy` is `insecure`. **`secrets_vault_key`** validates the effective key: `CELLGLEN_SECRETS_KEY_FILE` when set, otherwise `dataDir/secrets.key`. Set the same override in the systemd service if you use one. A missing override or a missing key on a joined or PostgreSQL-bound controller fails; an unbound primary without an override only warns.
-  - On `data-gateway` dirs: skips KVM/reflink/vmm checks and validates `data-gateway.json` + TLS files.
-  - Exits `0` when all required checks pass (warnings do not fail exit code) and `1` with actionable fix steps otherwise.
-- `service status|start|stop|restart|logs`: thin wrapper over standard Linux `systemctl` and `journalctl`. Auto-detects a single installed unit in `/etc/systemd/system/` among `cellglen-{local,controller,node-agent,data-gateway}.service` and refuses ambiguity if more than one is installed (pass `--name local|controller|node-agent|data-gateway|<unit>.service`):
-  - `service status [--name UNIT]` (unprivileged; `-o table|json`; reports `ActiveState`, `SubState`, `MainPID`, `ActiveEnterTimestamp`, `UnitFileState`, `LoadState`).
-  - `service start [--name UNIT] [--enable] [--dry-run]` (`--enable` runs `systemctl enable --now`; root required unless `--dry-run`; verifies `ActiveState=active`).
-  - `service stop [--name UNIT] [--dry-run]` (root required unless `--dry-run`).
-  - `service restart [--name UNIT] [--dry-run]` (root required unless `--dry-run`; verifies `ActiveState=active`).
-  - `service logs [--name UNIT] [-n LINES] [-f] [--dry-run]` (`-n` default `100`, range `1..10000`; `-f` follows logs in `table` mode).
-- `template build --out ABS_DIR [--preset base|python|node | --image IMAGE] [--id ID] [--with-s3fs] [--rootfs FILE] [--helper FILE --envd FILE --source DIR --vcpus N --memory N --disk-size-mib N --slot N --dry-run]`: builds and SHA-256 verifies a pristine Firecracker template in-process (`--preset` selects fast ~20-second `alpine:3.23`, `python:3.12-alpine`, or `node:22-alpine` recipes; `--with-s3fs` opts into compiling `s3fs-fuse` for S3 `/dataset` bindings; `--id` defaults to preset name or `base`). Auto-detects bundled native pure-Go `cellglen-envd` from `<exe-dir>/../share/cellglen/envd`, `/usr/local/share/cellglen/envd`, or `/opt/cellglen/envd`.
+### Cluster provisioning and maintenance
+
+`cluster` bundles contain CA-signed leaf certificates and private deployment material. The archive itself is not signed and does not contain the CA private keys. Transfer it privately. The cluster commands that take `--advertise HOST:PORT` default to `0.0.0.0` on the advertised port when `--listen` is omitted; an explicit listen port must match the advertised port.
+
+- `cluster init --dir ABS_DIR --advertise HOST:PORT --postgres-dsn-file ABS_FILE [OPTIONS]`: initializes a controller, role and public CAs, and a client profile. Options: `--cluster-id`, `--listen`, `--postgres-schema`, `--pg-tls-policy strict|verify-ca|insecure` (default `strict`), `--bin-dir`, `--controller-uid`, `--controller-identity`, `--gateway-identity`, `--template-id`, `--vcpus`, `--memory-mb`, `--disk-mb`, `--tls-host` (repeatable), `--cert-days`, `--systemd-stop-timeout`, `--set-default-profile`, `--dry-run`.
+- `cluster controller-bundle --cluster-dir ABS_DIR --advertise HOST:PORT --out ABS_TAR_GZ [OPTIONS]`: prepares a replica with its own controller leaf certificate and the primary's private `data/secrets.key`. Options: `--listen`, `--controller-dir`, `--controller-uid`, `--bin-dir`, `--postgres-dsn-file`, `--tls-host` (repeatable), `--cert-days`.
+- `cluster node-bundle --cluster-dir ABS_DIR --node-id ID --advertise HOST:PORT --out ABS_TAR_GZ [OPTIONS]`: prepares an execution node and adds it to the local controller configuration. This does not itself publish the directory to PostgreSQL. Use `--node-uid` for the service user on the target (default `1000`), and include the [complete control-address inventory](configuration.md#firecracker-vmm-jail-etccellglenvmm-helperjson).
+- `cluster gateway-bundle --cluster-dir ABS_DIR --advertise HOST:PORT --out ABS_TAR_GZ [OPTIONS]`: prepares a gateway with separate public and data-role TLS certificates. Options: `--listen`, `--gateway-dir`, `--gateway-uid`, `--bin-dir`, `--tls-host` (repeatable), `--cert-days`, `--node-incarnation ID=INC` (repeatable). Omit an incarnation to let the CLI look it up in PostgreSQL where available; a `pending-<id>` entry is not usable for real traffic.
+- `cluster join --bundle FILE --dir ABS_DIR [--dry-run] [--update [--replace-secrets-key]]`: installs the bundle for a replica, execution node, or gateway; rewrites deployment paths for the target directory. On update, incoming `tls/cluster-ca.crt` must contain only Cluster Role CAs already trusted by the target. This subset check does not pin the gateway public CA: the gateway public leaf is verified against `tls/public-ca.crt` from the incoming archive. Verify that CA separately and confirm client trust before exposing the gateway. Preview with `--update --dry-run` and compare incoming configuration to the deployed files; an update replaces bundle-managed configuration. Preserve intentional host-specific settings before restarting. For controller updates, the preview reports `secretsKeyAction` (`installed`, `unchanged`, or `replaced`). `--replace-secrets-key` permits replacing a different key; it does not re-encrypt existing vault records.
+- `cluster status --dir ABS_DIR`: reads the published PostgreSQL revision, node and policy state, and differences from the local configuration.
+- `cluster publish --dir ABS_DIR [--expected-revision N] [--force-offline-node ID]... [--dry-run]`: publishes local `controller.json` to PostgreSQL. Without `--expected-revision`, it reads the current revision first. `--force-offline-node` also takes comma-separated IDs. Use it only to remove a permanently offline node after its lease has expired; it does not reclaim resources on that host.
+- `cluster node-remove --cluster-dir ABS_DIR --node-id ID [--publish [--expected-revision N] [--force-offline]] [--dry-run]`: refuses removal of the last node (`cannot_remove_last_node`). With `--publish`, it publishes to PostgreSQL before writing `controller.json`; the two writes are not atomic together. Drain and verify the node first. `--force-offline` requires `--publish` and is for permanently offline nodes with expired leases.
+- `cluster renew-certs --dir ABS_DIR [--cert-days N] [--dry-run]`: renews the local or primary controller leaf certificates using the existing CA private key. `--cert-days` defaults to `365`, range `1..3650`; renewed certificates cannot outlive the CA. Restart the relevant service to load them.
+- `cluster rotate-api-key --dir ABS_DIR [--revoke-previous] [--dry-run]`: creates a new key in `client/api-key` and moves the old digest to `previousApiKeySha256`. Deploy and reload the configuration across controllers before migrating clients. Then use `--revoke-previous` and reload again to stop accepting the old key.
+
+`cluster node-bundle` options:
+
+| Area | Options |
+| --- | --- |
+| Target | `--listen`, `--node-dir`, `--node-uid`, `--bin-dir`, `--tls-host` (repeatable), `--cert-days` |
+| Template and capacity | `--template-id`, `--memory-pool-mb`, `--max-instances`, `--max-snapshots` |
+| Host | `--firecracker`, `--kernel`, `--helper`, `--uid-base`, `--slots`, `--vmm-state-dir`, `--cgroup-root`, `--cpu-quota-us`, `--cpu-period-us`, `--cpu-weight` |
+| Network and audit | `--port-min` (default `6000`), `--port-max` (default `6999`), `--control-address` (repeatable), `--egress-audit-group`, `--egress-audit-rate` |
+| Disk quotas | `--enable-disk-quota`, `--disk-pool-gb`, `--disk-headroom-gb`, `--disk-recovery-gb`, `--disk-cache-gb`, `--disk-inode-pool`, `--disk-max-sandbox-inodes` |
+
+<a id="multi-role-host-setup-diagnostics-and-systemd-services"></a>
+
+### Host setup, diagnostics, and systemd
+
+- `host setup --dir DEPLOY_DIR [--install-systemd] [--sudoers-file PATH] [--skip-sudoers] [--replace] [--dry-run]`: detects the deployment role. For local and execution-node deployments, provisions the VMM state mount, cgroups, and scoped `vmm-helper` sudo rule, and installs helper policy. For remote controllers and gateways, it skips KVM setup. `--install-systemd` installs the bundled unit.
+- `host policy-apply --file FILE [--initial] [--dry-run]`: validates and publishes root helper policy. Applying it requires root and drained slots. For an unprivileged preview, place the candidate in a private path readable by your user.
+- `doctor [--dir DEPLOY_DIR] [--helper FILE] [--helper-config FILE] [--firecracker FILE] [--kernel FILE] [--envd FILE]`: role-specific host checks that do not change deployment state. It creates and removes temporary files for filesystem probes. For controllers, the vault key check uses `CELLGLEN_SECRETS_KEY_FILE` when set, otherwise `dataDir/secrets.key`. See [vault key configuration](configuration.md#secret-vault-key).
+- `service status [--name UNIT]`; `service start [--name UNIT] [--enable] [--dry-run]`; `service stop|restart [--name UNIT] [--dry-run]`; `service logs [--name UNIT] [-n LINES] [-f] [--dry-run]`. The default log count is `100`; `-f` follows in table mode. `--enable` starts the service and enables it on boot.
+
+With no `--name`, the service wrapper looks for a single installed `cellglen-local.service`, `cellglen-controller.service`, `cellglen-node-agent.service`, or `cellglen-data-gateway.service`. Pass the role or an explicit unit name to resolve ambiguity. If using the standalone renderer rather than cluster bundles, pass its actual unit name; its naming and config layout differ.
+
+- `template build --out ABS_DIR [--preset base|python|node | --image IMAGE] [--id ID] [--with-s3fs] [--rootfs FILE] [--helper FILE] [--envd FILE] [--source DIR] [--slot N] [--port N] [--vcpus N] [--memory N] [--disk-size-mib N] [--group NAME] [--dry-run]`: builds a pristine Firecracker template. Reserve a free slot for the build. Preset container builds may fetch images and packages. Add the result to the node catalog before applications use it.
 
 ## Configuration checks, templates, node admin, and diagnostics
 
-- `config check`: validates the selected client connection profile offline.
-- `config check --local --controller FILE` or `config check --controller FILE --node FILE [--node FILE ...] [--gateway FILE] [--allow-example-placeholders]`: runs the offline deployment checker directly on supplied JSON files.
-- `template list`: management-authenticated `GET /v1/templates` returning `defaultTemplateID`, `complete`, and `templates`.
-- `node list`: controller-role mTLS `GET /internal/nodes`.
-- `node policy get ID`: controller-role mTLS `GET /internal/nodes/{id}/policy`.
-- `node drain ID [--reason TEXT] [--action-id ID] [--incarnation STR --expected-revision N --max-instances N --max-snapshots N] [--receipt NEW_FILE]`: controller-role mTLS `POST /internal/nodes/{id}/drain`. Automatically fetches current CAS policy tuple when omitted, writes a private receipt before dispatch, and returns exit `6` UNKNOWN on lost reply or `5xx` (inspectable via `node action`).
-- `node ready ID [--reason TEXT] [--action-id ID] [--incarnation STR --expected-revision N --max-instances N --max-snapshots N] [--receipt NEW_FILE]`: controller-role mTLS `POST /internal/nodes/{id}/ready` with identical CAS and receipt invariants.
-- `node action ACTION_ID`: controller-role mTLS `GET /internal/node-policy-actions/{actionID}` returning durable `decision`, `application`, and `relevance`.
-- `diagnostics node ID`, `diagnostics sandbox ID [--limit N --cursor C]`.
-- `diagnostics operations --node ID [--limit N --cursor C]`, `diagnostics backlog --node ID [--limit N --cursor C]`.
-- `diagnostics operation --node ID --key KEY`: exact node-scoped operation lookup.
-- `diagnostics metrics --node ID`: bounded Prometheus text gauges (`<=64 KiB`; defaults to `-o raw` when `-o` is omitted).
-- `egress audit SID [--limit N --cursor C]`: one bounded page of NFLOG and credential-broker egress audit records (`1..100`, default `25`). Displays aligned columns in `-o table`, or pass `-o json` for the full record schema (`verdict`, `protocol`, destination, `ruleID` including `broker:<route>`, `broker` metadata, `observedCount`, drop/gap counters).
-
-Pages are never followed automatically. Read-only diagnostics never reconcile, retry, or release resources.
+- `config check`: validate the selected client profile offline.
+- `config check --local --controller FILE`, or `config check --controller FILE --node FILE [--node FILE ...] [--gateway FILE] [--allow-example-placeholders]`: validate deployment JSON with the offline checker. See [configuration](configuration.md#offline-json-and-consistency-checks).
+- `template list`: read the observed catalog through `GET /v1/templates`.
+- `node list`, `node sandboxes ID`, `node policy get ID`, `node action ACTION_ID`: inspect nodes, the sandbox inventory on a specific node, its desired policy, or a recorded policy action. These use the controller-role mTLS profile.
+- `node drain ID [--wait [--wait-timeout DURATION]] [--reason TEXT] [--action-id ID] [--incarnation STR --expected-revision N --max-instances N --max-snapshots N] [--receipt NEW_FILE]`: set the node to draining. Omit all four revision-check flags to read the current values before dispatch. `--wait` polls until a fresh observation of the same draining node reports zero active instances. `--wait-timeout` requires `--wait`, defaults to `5m`, and accepts `50ms` to `24h`. A wait failure does not undo the drain.
+- `node ready ID [--reason TEXT] [--action-id ID] [--incarnation STR --expected-revision N --max-instances N --max-snapshots N] [--receipt NEW_FILE]`: re-enable admission with the same revision-check and receipt rules. `--reason` is recorded locally, not sent to the controller. Inspect an uncertain policy action with `node action`.
+- `diagnostics node ID`; `diagnostics sandbox ID [--limit N --cursor C]`; `diagnostics operations|backlog --node ID [--limit N --cursor C]`; `diagnostics operation --node ID --key KEY`; `diagnostics metrics --node ID`. See the [HTTP diagnostics reference](api.md#diagnostics) for the observation limits.
+- `egress audit SID [--limit N --cursor C]`: inspect one page of NFLOG and broker events. Pass `-o json` for record fields and observation counters. An unavailable or incomplete audit store is not evidence that no traffic occurred.
 
 ## Sandbox, snapshot, and checkpoint commands
 
-- `sandbox create [--template ID] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME] [--request-file FILE] [--receipt NEW_FILE]`: sends **exactly one** `POST /v2/sandboxes` (never retried). When `--template` and `--request-file` are omitted, inherits `profile.defaults.templateID`. Repeatable `--credential NAME` attaches operator-configured [secretless credential routes](../guides/credentials.md) (compiling to `egress: {"mode": "deny", "credentialRoutes": [...]}` when `--request-file` has no `egress` object). Accepts all [ordinary create fields](./api.md#create-request), validates egress selector syntax locally (exit `2` before HTTP dispatch on invalid input), and caches the returned handle privately for `exec`/`file`.
-- `sandbox create-intent --request-file FILE [--receipt NEW_FILE]` (advanced): submits one owner-scoped `POST /v1/create-intents` (cluster must match profile).
-- `sandbox intent-get --request-file ORIGINAL_FILE` or `--descriptor DESCRIPTOR` (advanced): read-only `GET` of the original intent outcome without resubmitting work.
-- `sandbox get ID`, `sandbox list [--limit N --next-token TOKEN --order asc|desc --state STATES --filter-template ID]`.
-- `sandbox connect ID [--seconds N]`: connects to the same running SID (omitted `--seconds` is read-only; explicit `--seconds` extends the lease) and updates the cached handle.
-- `sandbox timeout ID --seconds N`: extend-only lease update (`1..86400`, bounded by controller `maxTimeoutSeconds`).
-- `sandbox delete ID`: exact-ID removal (`DELETE /sandboxes/{id}`) and cleans up the cached handle file.
-- `sandbox suspend ID --level resident|hibernate|remote`, `sandbox pause ID`, `sandbox hibernate ID [--level hibernate|remote]`, `sandbox resume ID`: explicit same-SID suspension and resume retaining original ID, token, and lease.
-- `snapshot create SID`, `snapshot get ID`, `snapshot restore ID [--credential NAME] [--request-file FILE]`, `snapshot delete ID`: node-local Full snapshot lifecycle (`snapshot restore` inherits zero credential routes unless `--credential` is supplied explicitly).
-- `checkpoint publish SNAPSHOT_ID [--operation-id ID] [--request-file FILE] [--receipt NEW_FILE]`: publishes to S3 `checkpointStore` (`201` committed receipt, `202` pending/unknown descriptor, or exit `7` if typed `501` unconfigured).
-- `checkpoint get CHECKPOINT_ID --manifest-sha256 HEX [--node ID]`: verifies and reads a published checkpoint descriptor.
-- `checkpoint restore CHECKPOINT_ID [--manifest-sha256 HEX] [--template ID] [--node ID] [--timeout N] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME] [--operation-id ID] [--request-file FILE] [--receipt NEW_FILE]`: restores a new sandbox identity from a published checkpoint (`201` saves & caches private `0600` handle and redacts token; `202` returns pending descriptor).
+- `sandbox create [--template ID] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME] [--request-file FILE] [--receipt NEW_FILE]`: sends one non-idempotent `POST /v2/sandboxes`. Supply a template via flag, request file, or, when neither is present, `profile.defaults.templateID`. The private request file accepts `templateID`, `storageMode`, `storageBindingID`, `timeout`, `metadata`, `envVars`, `allow_internet_access`, `network`, and `egress`. Unlike raw HTTP, the CLI does not accept `volumeMounts`, lifecycle overrides, or `network.rules` in a create file. Use `sandbox network set` for dynamic rules. Repeatable `--credential NAME` selects static routes and cannot be combined with E2B selectors.
+- `sandbox create-intent --request-file FILE [--receipt NEW_FILE]`; `sandbox intent-get --request-file ORIGINAL_FILE` or `sandbox intent-get --descriptor DESCRIPTOR`: submit a scoped intent or read its outcome. Reading does not resubmit it.
+- `sandbox get ID`; `sandbox list [--limit N --next-token TOKEN --order asc|desc --state STATES --filter-template ID]`; `sandbox delete ID [--receipt NEW_FILE]`.
+- `sandbox connect ID [--seconds N] [--receipt NEW_FILE]`: returns a handle for the running sandbox; resumes paused, hibernated, or remote-hibernated sandboxes. Omitting `--seconds` preserves the lease; a positive value can only extend it.
+- `sandbox timeout ID --seconds N [--receipt NEW_FILE]`: extend-only lease update, `1..86400` and bounded by the controller's `maxTimeoutSeconds`.
+- `sandbox suspend ID --level resident|hibernate|remote`, `sandbox pause ID`, `sandbox hibernate ID [--level hibernate|remote]`, `sandbox resume ID`: same-ID suspension and resume; all accept `--receipt NEW_FILE`.
+- `snapshot list [--sandbox SID] [--limit N] [--next-token TOKEN]`; `snapshot get ID`; `snapshot create SID`; `snapshot restore ID [--credential NAME] [--request-file FILE]`; `snapshot delete ID`. Snapshot mutations accept `--receipt NEW_FILE`. Restore creates a new sandbox and requires a fresh grant to use named credential routes.
+- `checkpoint publish SNAPSHOT_ID [--operation-id ID] [--request-file FILE] [--receipt NEW_FILE]`; `checkpoint get CHECKPOINT_ID --manifest-sha256 HEX [--node ID]`; `checkpoint restore CHECKPOINT_ID [--manifest-sha256 HEX] [--template ID] [--node ID] [--timeout N] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME] [--operation-id ID] [--request-file FILE] [--receipt NEW_FILE]`. An initial restore with `--operation-id` requires `--node`. For publish and restore, distinguish `201` completion from a `202` continuation descriptor before using the result. See [checkpoint API](api.md#shared-full-checkpoints).
+
+### Secrets and runtime network policy
+
+- `secret create NAME (--value-file FILE | --value-stdin) [--metadata KEY=VALUE]...`
+- `secret update ID_OR_NAME (--value-file FILE | --value-stdin) [--metadata KEY=VALUE]...`
+- `secret list [--limit N] [--next-token TOKEN]`
+- `secret get ID_OR_NAME`
+- `secret delete ID_OR_NAME`
+- `sandbox network set SID [--allow-internet] [--allow-out DEST]... [--deny-out DEST]... [--rule HOST:HEADER=VALUE]... [--clear]`
+
+Secret commands return metadata, not values. Use a private `--value-file` or standard input; both strip one trailing LF or CRLF. Do not pass secret values as arguments. Network set replaces the workload egress policy and dynamic header rules. Use `--clear` by itself to reset them. Reference vault values as `${e2b.secrets.<name>}` in a single-quoted `--rule` argument so the shell does not expand it. Each destination must satisfy the node ceiling. Reapply the intended rules after a vault update to activate a new value in a running sandbox.
 
 ### Operation receipts and recovery (advanced)
 
-Every mutating command accepts `--receipt NEW_FILE` (default `$XDG_STATE_HOME/cellglen/operations/`, fallback `~/.local/state/cellglen/operations/`). Before dispatch, `cellglen` syncs an exclusive `0600` receipt and prints its correlation ID and path to stderr. Credentials returned by create/connect/restore/resume are saved only to private `0600` handle files—never printed to stdout.
+`--receipt NEW_FILE` applies to mutating sandbox lifecycle, snapshot, checkpoint, exec, and file commands, and to node drain and ready. It does **not** apply to any `secret` command, `sandbox network set`, or local cluster and host commands. Supported mutations write a private receipt before dispatch, defaulting to `$XDG_STATE_HOME/cellglen/operations/` or `~/.local/state/cellglen/operations/`. Sandbox access tokens go in private handles, not standard output.
 
-- `operation get --receipt FILE`: displays safe saved identities and observations without credentials or raw request content.
-- `operation recover --receipt FILE`: deliberately replays **only** saved lease-extension (`timeout`/`connect` with `--seconds`) and same-SID `suspend`/`resume` operations using the exact unchanged protocol ID, body, and origin. Ordinary create, capture/restore, exec start, and file upload are refused by recovery—there is no global retry flag.
+- `operation get --receipt FILE`: inspect saved identities and observations.
+- `operation recover --receipt FILE`: resend the saved request for `sandbox timeout`, `connect`, `suspend`, `pause`, `hibernate`, or `resume`, using the saved origin and protocol identity. This is not a general retry command: it refuses ordinary create, capture/restore, exec start, and file upload. A replayed connect reports the current state; do not assume the original resume and lease extension are a single operation.
 
 ## Exec and files
 
-Data commands automatically look up the cached `0600` sandbox handle for `SID` (or accept an explicit `--handle FILE` override). Handles are bound to cluster, origins, and exact SID and never load the management key or role cert. Pass `--user USER` to select a guest user (default `user`).
+Use the cached handle or pass `--handle FILE`. The default guest user is `user`; override it with `--user USER`.
 
 ```sh
-cellglen sandbox create --template base --storage-mode none -o json
-# Subsequent exec and file commands auto-resolve the cached handle for $SID (and exec defaults to -o raw):
-cellglen exec run "$SID" -- /bin/echo hello
-cellglen file put "$SID" /tmp/in --input /private/in
-cellglen file get "$SID" /tmp/in --out /private/out
+# Uses the python preset from the single-host quickstart and requires jq.
+if SID=$(cellglen sandbox create --template python --storage-mode none -o json | jq -er '.data.sandboxID'); then
+  cellglen exec run "$SID" -- /bin/echo hello
+  cellglen sandbox delete "$SID"
+fi
 ```
 
-- `exec run SID [--handle FILE] [--input FILE | --stdin] -- PROGRAM [ARG ...]`: literal argv execution (no implicit shell). Defaults to `-o raw` when `-o` is omitted; `-o jsonl` is also supported (buffered `-o json` is refused before start).
-- `exec attach SID [--handle FILE] --pid PID`: attaches to a running guest PID (defaults to `-o raw`; `-o jsonl` supported).
-- `exec stdin SID [--handle FILE] --pid PID --input FILE` and `exec kill SID [--handle FILE] --pid PID`.
-- `file get SID REMOTE [--handle FILE] --out NEW_FILE` (`<=64 MiB`, exclusive new `0600` file; never overwrites).
-- `file put SID REMOTE [--handle FILE] --input FILE` (`<=1 MiB`, in-place guest upload).
-- `file info|list|mkdir|remove SID REMOTE [--handle FILE]`.
+- `exec run SID [--input FILE | --stdin] -- PROGRAM [ARG ...]`: literal argv, no implicit shell. Use `-o raw` or `-o jsonl`; buffered `-o json` is not accepted.
+- `exec attach SID --pid PID`; `exec stdin SID --pid PID --input FILE`; `exec kill SID --pid PID`.
+- `file get SID REMOTE --out NEW_FILE`: a new `0600` output file; does not overwrite an existing file. `file put SID REMOTE --input FILE`: upload in place.
+- `file info|list|mkdir|remove SID REMOTE`.
 
-For `exec`, a nonzero or signal-terminated guest process returns CLI exit **`10`** with exact `remoteExitCode` (so guest exit `6` is never confused with infrastructure exit `6` UNKNOWN).
+For `exec`, an observed nonzero or signal-terminated guest exit returns CLI exit `10`; the guest exit is reported separately as `remoteExitCode`.
 
 ## Private connection profile
 
-Config file resolution order: `--config FILE` > `CELLGLEN_CONFIG` environment variable > `$XDG_CONFIG_HOME/cellglen/config.json` (fallback `~/.config/cellglen/config.json`). Profile selection order: `--profile`, `CELLGLEN_PROFILE`, `currentProfile`. Passing `--set-default-profile` to `cellglen init` or `cellglen cluster init` configures `~/.config/cellglen/config.json` automatically.
+The CLI resolves the config in this order: `--config FILE`, `CELLGLEN_CONFIG`, then `$XDG_CONFIG_HOME/cellglen/config.json` (fallback `~/.config/cellglen/config.json`). Profile selection uses `--profile`, `CELLGLEN_PROFILE`, then `currentProfile`. `init --set-default-profile` and `cluster init --set-default-profile` set a default profile.
 
-```json
-{
-  "version": 1,
-  "currentProfile": "prod",
-  "profiles": {
-    "prod": {
-      "clusterId": "cellglen",
-      "managementOrigin": "https://10.0.1.10:8443",
-      "dataOrigin": "https://10.0.1.10:8443",
-      "caFile": "/srv/cellglen-controller/client/ca.crt",
-      "managementKeyFile": "/srv/cellglen-controller/client/api-key",
-      "operatorTLS": {
-        "certFile": "/srv/cellglen-controller/client/operator.crt",
-        "keyFile": "/srv/cellglen-controller/client/operator.key"
-      },
-      "requestTimeoutSeconds": 30
-    }
-  }
-}
-```
-
-- All paths must be absolute and lexically clean; symlinks, hardlinks, foreign ownership, and group/world-writable paths are refused. Secret-free `config.json` accepts `0755` directories and `0644` regular files owned by caller or root (`init` / `cluster init --set-default-profile` still writes `0700`/`0600`), while all secret files (`api-key`, `operator.key`, `pg.dsn`, handles, receipts, and request inputs) strictly require owned `0400`/`0600` regular files inside `0700` parent directories.
-- Only required credentials are loaded per command. Cluster API/data requests never follow redirects or proxy environment variables (`artifacts fetch` honors standard `HTTPS_PROXY`/`HTTP_PROXY`).
+Profiles name `clusterId`, `managementOrigin`, `dataOrigin`, `caFile`, and `managementKeyFile`; controller-role commands use `operatorTLS.certFile` and `operatorTLS.keyFile`. Only required credentials are loaded for each command. Keep private input files, receipts, handles, and keys in private directories. API/data clients do not follow redirects or use proxy environment variables; `artifacts fetch` is separate.
 
 ## Output modes and exit codes
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | Successful read, completed mutation, or explicitly accepted `202` submission |
-| `1` | Internal, local persistence, or output error (any already-known server outcome is preserved) |
-| `2` | Usage, invalid argument, invalid profile, or private-input permission failure (pre-dispatch) |
-| `3` | Authentication, role-mTLS denial, or non-root refusal on privileged `host`/`service` apply |
-| `4` | Resource not found (`404`) |
-| `5` | Definite refusal or conflict (`409`, redirect refusal) |
-| `6` | `UNKNOWN` / unresolved completion (lost reply, timeout, or unqualified effect `5xx`) |
-| `7` | Unsupported command or typed `501` capability refusal |
-| `8` | Read observation unavailable (`5xx` on read) or post-exit stream presentation error |
-| `10` | Observed nonzero or signal-terminated guest process (`remoteExitCode` reported separately) |
-| `130` | Interrupted before effect dispatch |
+| `0` | Successful read or mutation, or a recognized continuation response. Inspect the result before treating a continuation as complete. |
+| `1` | Local or internal error, including a persistence or output error. The server can already have acted. |
+| `2` | Usage, argument, profile, or input-file error; also returned by live `up` when not run as root. |
+| `3` | Authorization failure or root required for a privileged host or service command. |
+| `4` | Resource not found. |
+| `5` | Definite refusal or conflict. |
+| `6` | Operation outcome unresolved. Inspect the original identity and any saved receipt. |
+| `7` | Unsupported command or recognized unsupported capability. |
+| `8` | Observation unavailable or post-exit stream presentation error. |
+| `10` | Observed nonzero or signal-terminated guest process. |
+| `130` | Interrupted before effect dispatch. |
 
-`-o json` emits a single envelope `{schemaVersion, command, cliOperationId, status, httpStatus?, receipt?, handle?, data?, error?}`. Diagnostics and hints print to stderr separately from JSON stdout.
+For API commands, `-o json` emits an envelope with `schemaVersion`, `command`, and `status`, and, where applicable, `cliOperationId`, `httpStatus`, `receipt`, `handle`, `data`, and `error`. Diagnostics print separately to stderr.

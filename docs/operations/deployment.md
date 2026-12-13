@@ -1,6 +1,6 @@
 # Deployment
 
-Bring up a CellGlen deployment—either a single-host appliance or a multi-machine production cluster—and verify **liveness**, **admission**, and **data-path execution** independently before opening traffic. Complete [Single-host install](../getting-started/installation.md) or [Multi-machine cluster](../getting-started/cluster.md) first.
+After [single-host installation](../getting-started/installation.md) or [cluster setup](../getting-started/cluster.md), verify service liveness, admission, and sandbox data access before opening external traffic.
 
 ## Topology choices
 
@@ -11,117 +11,146 @@ Bring up a CellGlen deployment—either a single-host appliance or a multi-machi
 
 *Startup is a sequence of independent checks, not a single `/healthz` ping. Keep external traffic closed until all three checks pass.*
 
-| Topology | Bootstrap CLI | Services & Stores |
+| Topology | Bootstrap CLI | Services and stores |
 | --- | --- | --- |
-| **Single-host local mode** | `sudo cellglen up --user "$USER" --preset python` (or `cellglen init`) | One `cellglen serve controller` process embedding the execution node and `dataDir/policy.sqlite` (zero PostgreSQL, zero MinIO). |
-| **Multi-node cluster** | `cellglen cluster init` + `node-bundle` / `controller-bundle` + `join` + `publish` | Controller (`cellglen serve controller`, plus optional standby controller replicas with per-host certs) + PostgreSQL policy store + N `cellglen serve node-agent` KVM hosts communicating over TLS 1.3 role mTLS. |
-| **Optional `data-gateway`** | `cellglen cluster gateway-bundle` + `join` | Stateless data relay (`cellglen serve gateway`) with separate public TLS and data-only mTLS role (auto-pins live node incarnations from PostgreSQL). |
+| Single-host local mode | `sudo cellglen up --user "$SERVICE_USER" --preset python` (or `cellglen init`) | One `cellglen serve controller` process embeds the execution node and uses SQLite. |
+| Multi-node cluster | `cellglen cluster init`, `node-bundle`, `join`, and `publish` | Controller, PostgreSQL, and separate `cellglen serve node-agent` KVM hosts. Optional active-active controller replicas use per-host certificates and the shared PostgreSQL store and vault key. CellGlen does not automate controller failover. |
+| Optional data gateway | `cellglen cluster gateway-bundle` and `join` | `cellglen serve gateway` relays sandbox traffic using a separate public TLS endpoint and data-only mTLS to pinned execution nodes. |
 
 ## Network ports and firewall rules
 
-| Path | Direction & Purpose |
+These ports match the cluster setup examples; use your configured listeners.
+
+| Path | Purpose |
 | --- | --- |
-| Clients → Controller (`:8443`) | Public HTTPS (`X-API-KEY` for management; controller-role mTLS for `/internal/*`). |
-| Controller ↔ Nodes (`:9443`) | Private TLS 1.3 role mTLS (controller RPCs/`Info` sweeps and node heartbeats). Never expose `:9443` publicly. |
-| Clients → Gateway (`:8444`, optional) | Public HTTPS (`publicTls`) for sandbox data plane (`X-Access-Token`). |
-| Gateway → Nodes (`:9443`, optional) | Private TLS 1.3 data-only mTLS (`dataGatewayIdentities`). |
-| Controller → PostgreSQL | Private DB endpoint (`sslmode=verify-full` for remote PostgreSQL; not required in single-host mode). |
-| Worker host ports (`portMin..portMax`) | Private loopback mappings reserved on each KVM node (`envd` + declared `httpPorts`). Keep outside `net.ipv4.ip_local_port_range` (or reserve via `ip_local_reserved_ports`). |
+| Clients → controller (`:8443`) | HTTPS with `X-API-KEY` for management. Keep `/internal/*` private; those routes use role mTLS. |
+| Controller → execution nodes (`:9443`); nodes → controller (`:8443`) | Private TLS 1.3 connections for controller RPCs and node heartbeats, respectively. Do not expose the node listener publicly. |
+| Clients → gateway (`:8444`, optional) | HTTPS for sandbox data traffic (`publicTls`, `X-Access-Token`). |
+| Gateway → execution nodes (`:9443`, optional) | Private TLS 1.3 with a data-only role listed in `dataGatewayIdentities`. |
+| Controller → PostgreSQL | Private database endpoint. The default TLS policy requires `sslmode=verify-full` for remote PostgreSQL. |
+| Execution-node host ports (`portMin` to `portMax`) | Loopback mappings for `envd` and declared `httpPorts`. Keep the range outside `net.ipv4.ip_local_port_range`. |
 
 ## Pre-flight validation (offline)
 
-Before starting any service, validate host prerequisites, permissions, and configuration offline using `cellglen doctor` and `cellglen config check`:
+Before starting any service, validate host prerequisites, permissions, and configuration offline. Without deployment flags, `cellglen config check` checks only the CLI profile. For a local deployment, pass `--local --controller "$DEPLOY_DIR/config/sandboxd.json"`. For a cluster, make every configured worker's JSON available where you run the check and pass one `--node` per worker. Also pass `--gateway` with the gateway JSON if deployed:
 
 ```sh
 # Validate the deployment directory on each host (auto-detects local / controller / node-agent / data-gateway)
 cellglen doctor --dir "$DEPLOY_DIR"
 
-# Cross-check multi-node cluster consistency offline (on controller or workstation)
+# Cross-check a one-worker cluster; repeat --node for every additional worker
 cellglen config check \
   --controller /srv/cellglen-controller/config/controller.json \
   --node /srv/cellglen-node/config/node-agent.json
 ```
 
-Pay attention to any `host_forward_policy` warning from `cellglen doctor` on KVM hosts running Docker—see [host forwarding prerequisite](../guides/egress.md#host-forwarding-prerequisite).
+Check `host_ip_forward` and `host_forward_policy` on KVM hosts, especially where Docker manages the forwarding chains. See [host forwarding prerequisite](../guides/egress.md#host-forwarding-prerequisite).
 
 ## Start the services
 
-Keep external admission closed during startup.
+Keep external traffic closed during startup. These commands use the units generated by `cellglen`. For manually rendered units, see the [systemd profile](https://github.com/cwj2001/cellglen/blob/main/operations/systemd/README.md) for different config paths and explicit unit names.
 
 ### Single-host local mode
 
-If you ran `sudo cellglen up`, `host setup`, `doctor`, template build, and `service start --enable` are already complete. When bootstrapping step-by-step:
+If you ran `sudo cellglen up --user "$SERVICE_USER" --preset python`, `host setup`, `doctor`, template build, and `service start --enable` are already complete. For a manual bootstrap, set `DEPLOY_DIR` to the dedicated service account's deployment directory (for example `/home/$SERVICE_USER/cellglen-local`). Have an administrator provision the host and install the unit, then run `doctor` as `$SERVICE_USER`:
 
 ```sh
-sudo cellglen host setup --dir "$HOME/cellglen-local" --install-systemd
-cellglen doctor --dir "$HOME/cellglen-local"
-sudo cellglen service start --enable
-cellglen service status
+# As administrator:
+sudo cellglen host setup --dir "$DEPLOY_DIR" --install-systemd
+
+# As the dedicated service user:
+sudo -u "$SERVICE_USER" cellglen doctor --dir "$DEPLOY_DIR"
 ```
+
+Before starting the service, prepare every configured template with the matching VM geometry, following the [manual installation steps](../getting-started/installation.md#guided-bootstrap). Then have an administrator start `cellglen-local.service` with `sudo cellglen service start --name local --enable` and check `cellglen service status --name local`.
 
 ### Multi-node cluster (staged order)
 
-1. **Start each worker `node-agent` host** (creates/opens its execution journal and persists its `incarnation`):
+Set `NODE_USER`, `CONTROLLER_USER`, and `GATEWAY_USER` to the dedicated non-root service accounts on each respective host.
+
+1. **Prepare and start each worker**. Have an administrator provision the host and install the unit, then run `doctor` as `$NODE_USER` and [prepare the configured templates](../getting-started/cluster.md#join-and-start-workers) before the first service start. Starting `node-agent` creates or opens the journal and persists its `incarnation`.
    ```sh
+   # As administrator:
    sudo cellglen host setup --dir /srv/cellglen-node --install-systemd
-   cellglen doctor --dir /srv/cellglen-node
-   sudo cellglen service start --enable
-   cellglen service status
+   # As the worker service user:
+   sudo -u "$NODE_USER" cellglen doctor --dir /srv/cellglen-node
    ```
-2. **Publish cluster config and start the controller** (`cellglen cluster publish` auto-reads the current PostgreSQL revision; `cellglen serve controller` joins the published config on all subsequent restarts):
+   Once all templates in the worker's catalog are present, have an administrator start the service:
    ```sh
+   sudo cellglen service start --name node-agent --enable
+   cellglen service status --name node-agent
+   ```
+2. **Publish cluster config and start the controller** (`cellglen cluster publish` auto-reads the current PostgreSQL revision and requires the controller service account to read its `0600` DSN file; `cellglen serve controller` joins the published config on all subsequent restarts):
+   ```sh
+   # As administrator:
    sudo cellglen host setup --dir /srv/cellglen-controller --install-systemd
-   cellglen doctor --dir /srv/cellglen-controller
 
-   cellglen cluster publish --dir /srv/cellglen-controller --dry-run
-   cellglen cluster publish --dir /srv/cellglen-controller
+   # As the controller service user:
+   sudo -u "$CONTROLLER_USER" cellglen doctor --dir /srv/cellglen-controller &&
+     sudo -u "$CONTROLLER_USER" cellglen cluster publish --dir /srv/cellglen-controller --dry-run &&
+     sudo -u "$CONTROLLER_USER" cellglen cluster publish --dir /srv/cellglen-controller
 
-   sudo cellglen service start --enable
-   cellglen service status
+   # Only after publish succeeds, as administrator:
+   sudo cellglen service start --name controller --enable
+   cellglen service status --name controller
    ```
 3. **Inspect cluster status and registered nodes**:
    ```sh
-   cellglen cluster status --dir /srv/cellglen-controller
-   cellglen node list
+   sudo -u "$CONTROLLER_USER" cellglen cluster status --dir /srv/cellglen-controller
+   cellglen node list -o json
    ```
    Verify each node's `id`, `incarnation`, `state`, `leaseUntil`, and `accepting: true`.
 4. **Optional: bundle and start `data-gateway`**:
-   Run `cellglen cluster gateway-bundle` on the controller (auto-fills live incarnations from PostgreSQL when readable locally), join on the gateway host, install the unit, validate, and start:
+   Run `cellglen cluster gateway-bundle` on the controller as `$CONTROLLER_USER` (auto-fills live incarnations from PostgreSQL when readable locally). Verify there are no pending pins. Transfer the `0600` bundle over an authenticated, encrypted channel into a `$GATEWAY_USER`-owned `0700` bundle directory on the gateway host (for example `~gateway/cellglen-bundles`). Join as `$GATEWAY_USER`, then have an administrator install the unit, run `doctor` as `$GATEWAY_USER`, and start the service. Remove the temporary bundle after joining:
    ```sh
-   cellglen cluster join --bundle /tmp/gateway-bundle.tar.gz --dir /srv/cellglen-gateway
+   # As the gateway service user:
+   cellglen cluster join --bundle "$HOME/cellglen-bundles/gateway-bundle.tar.gz" --dir /srv/cellglen-gateway
+   # As administrator:
    sudo cellglen host setup --dir /srv/cellglen-gateway --install-systemd
+   # As the gateway service user:
    cellglen doctor --dir /srv/cellglen-gateway
-   sudo cellglen service start --enable
-   cellglen service status
+   # As administrator:
+   sudo cellglen service start --name data-gateway --enable
+   cellglen service status --name data-gateway
    ```
 
 > [!IMPORTANT]
-> **Preserve persistent authorities**: never delete a node's journal (`stateDir`) or physical resource ledger (`nodeResources.stateDir`) to force startup. A same-authority restart preserves the node's `incarnation` automatically.
+> Keep the execution journal (`stateDir`) and resource ledger (`nodeResources.stateDir`) in place. Do not delete them to force startup. See [restart and restore limits](backup-and-recovery.md#restore-node-metadata).
 
 ## Verify before opening admission
 
-Confirm all three layers independently before routing user traffic:
+Confirm all three layers independently before routing user traffic. Set `CA_CERT` to the deployment CA file and `API_URL` to the controller's HTTPS origin, using a hostname or IP in its certificate.
 
 1. **Process & service liveness**:
    ```sh
    cellglen service status
-   curl --fail --cacert "$CA_CERT" -o /dev/null -w '%{http_code}\n' https://127.0.0.1:8443/healthz
+   curl --fail --cacert "$CA_CERT" -o /dev/null -w '%{http_code}\n' "$API_URL/healthz"
    # Expect: 204
    ```
-2. **Node admission & template catalog**:
+2. **Controller readiness, node admission, and templates**:
    ```sh
-   cellglen node list          # multi-node: fresh lease, accepting: true
+   curl --fail --cacert "$CA_CERT" "$API_URL/readyz"
+   ```
+   Expect HTTP `200` with `ready: true`; verify `admitting: true` before creating new sandboxes.
+   ```sh
+   cellglen node list -o json  # multi-node: fresh lease, accepting: true
    cellglen template list      # all expected templates present
    ```
-3. **Owned end-to-end data-path canary**:
-   Create one finite sandbox, run a command (auto-resolving the cached handle), verify egress audit, and delete the exact ID (see [Your first sandbox](../getting-started/quickstart.md) or run the [7-stage security demo](https://github.com/cwj2001/cellglen/blob/main/examples/zero-trust-demo/README.md)):
+3. **Sandbox canary**:
+   This example requires `jq` and uses the `python` template from the bootstrap. For a different install, select the template ID from `cellglen template list`. `exec` uses the saved handle.
    ```sh
-   cellglen sandbox create --template base --storage-mode none -o json
-   cellglen exec run "$SID" -- id -u
-   cellglen egress audit "$SID"
-   cellglen sandbox delete "$SID"
+   unset SID
+   if CREATE_RESULT=$(cellglen sandbox create --template python --storage-mode none -o json) &&
+      SID=$(printf '%s\n' "$CREATE_RESULT" | jq -er '.data.sandboxID | strings | select(length > 0)'); then
+     cellglen exec run "$SID" -- id -u
+     cellglen egress audit "$SID"
+   fi
    ```
-   For read-only S3 dataset deployments, also confirm `/dataset/.cellglen-readiness` succeeds on a binding-backed sandbox.
+   After maintenance on a particular node, run `cellglen node sandboxes NODE_ID` and check that it lists `SID`; a canary on a different node does not count. For a read-only S3 deployment, also verify `/dataset/.cellglen-readiness` in a binding-backed sandbox. Delete the canary by its exact ID even if a check fails:
+   ```sh
+   cellglen sandbox delete "${SID:?No canary sandbox ID}"
+   ```
+   Verify create, exec, audit, and delete before opening external traffic. If create did not return an ID and its outcome is uncertain, do not replay it.
 
 ## Safe refusal and rollback boundaries
 

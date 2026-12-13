@@ -1,4 +1,4 @@
-// Node.js 20+ and the official E2B JavaScript SDK (v2). Run from your client project, not from a guest.
+// Node.js 22+ and the official E2B JavaScript SDK (v2). Run from your client project, not from a guest.
 import { E2B, SandboxNotFoundError } from 'e2b'
 import { randomUUID } from 'node:crypto'
 import { mkdir, lstat, open, readFile, rename } from 'node:fs/promises'

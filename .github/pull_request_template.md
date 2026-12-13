@@ -1,45 +1,18 @@
-<!-- PR Title: <type>(<scope>): <concise imperative summary> (e.g., feat(nodeagent): ..., fix(egress): ..., docs: ...) -->
-
 ## Summary
 
-<!-- 2-4 concise sentences: what changed, why it is needed, and linked issue(s) (Closes #<id> / Refs #<id>). -->
+<!-- What changed, and why? Link the related issue if there is one. -->
 
-## Changes
+## Testing
 
-<!-- Concise bullet list grouped by subsystem/component (e.g., internal/server, internal/nodeagent, docs). -->
+<!-- List the commands you ran and their results. Note relevant checks you could not run and why. For docs, use Node.js 22 or newer; see the development guide below for other checks. -->
 
-- **Component:** <!-- concise summary of change -->
+## Compatibility and rollout
 
-## Verification
-
-**Classification:** <!-- Feature | Bug fix | Documentation | Tooling/CI (see CONTRIBUTING.md) -->
-
-| Check | Environment | Result |
-| --- | --- | --- |
-| <!-- e.g., `go test -race ./...` / `scripts/merge-gate.sh` --> | <!-- e.g., Linux, Go 1.26, disposable PG --> | <!-- PASS / N/A (rationale) --> |
-| <!-- e.g., Real Firecracker + SDK E2E cohort --> | <!-- e.g., KVM host / Exempt (pure docs) --> | <!-- PASS / Exempt --> |
-| <!-- e.g., `node docs/scripts/check-links.mjs` --> | <!-- e.g., Node.js 20+ --> | <!-- PASS --> |
-
-<details>
-<summary>Detailed evidence (SHAs, commands, raw receipts, exclusions, cleanup)</summary>
-
-- **Base / Head / Tested merge tree:** `<base-sha>` / `<head-sha>` / `<tested-sha>`
-- **Runtime / SDK / artifact pins:** <!-- Go/Node/Firecracker/kernel/envd/SDK versions where applicable -->
-- **Commands and raw results:**
-  - `<command>` -> `<counts / exit status / artifact receipt>`
-- **Failing-before / passing-after & exclusions:** <!-- Note original bug proof, documented exclusions, or unexecuted paths -->
-- **Owned cleanup:** <!-- Independent resource-zero verification where applicable, or N/A -->
-
-</details>
-
-## Operational & Rollback Notes
-
-<!-- Config, schema, migration, or upgrade impact (or "None"), plus practical revert notes. Remember reverting source does not undo persisted state. -->
+<!-- If applicable, describe changes to configuration, APIs, or stored data, plus any upgrade or rollback steps. -->
 
 ## Checklist
 
-- [ ] PR title and description follow [CONTRIBUTING.md](https://github.com/cwj2001/cellglen/blob/main/CONTRIBUTING.md)
-- [ ] All applicable verification checks in [CONTRIBUTING.md](https://github.com/cwj2001/cellglen/blob/main/CONTRIBUTING.md) are satisfied
-- [ ] Relevant guides, references, and prerequisites are updated (or not applicable)
-- [ ] Diff and PR body contain no secrets, private paths, credentials, or sensitive diagnostics per [SECURITY.md](https://github.com/cwj2001/cellglen/blob/main/SECURITY.md)
-- [ ] Owned test/runtime resources are independently cleaned up (or not applicable)
+- [ ] I ran the relevant checks from the [development guide](https://github.com/cwj2001/cellglen/blob/main/docs/development/contributing.md).
+- [ ] I updated tests and documentation where behavior changed.
+- [ ] I removed any test resources I created, or noted what remains.
+- [ ] I removed credentials, private host details, and sensitive diagnostics from the diff and this description.

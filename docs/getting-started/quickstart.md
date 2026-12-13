@@ -1,32 +1,29 @@
 # Your first sandbox
 
-Create a Firecracker sandbox, execute a command, call secretless APIs, exchange verified files, inspect egress audit logs, and delete the sandbox cleanly—using **`cellglen` CLI**, the official **E2B JavaScript SDK (v2)**, or the official **E2B Python SDK (v2)** (sync and async).
+Create a Firecracker sandbox, run a command, and delete it with the `cellglen` CLI. The JavaScript and Python examples also verify a guest file round trip. Choose any of the three workflows.
 
-If you have not installed CellGlen yet, complete the [60-second single-host install](installation.md) (`sudo cellglen up`) first (zero PostgreSQL and zero MinIO required).
+These examples use the `python` template from the [single-host installation](installation.md) (`sudo cellglen up --user "$SERVICE_USER" --preset python`). For other deployments, including the [cluster example](cluster.md) that uses `base`, substitute a template ID from `cellglen template list`.
 
 ## 1. Quick test with `cellglen` CLI
 
-If you bootstrapped with `sudo cellglen up` or passed `--set-default-profile` during `cellglen init` / `cellglen cluster init`, `cellglen` uses `~/.config/cellglen/config.json` automatically; otherwise set `export CELLGLEN_CONFIG="$HOME/cellglen-local/client/config.json"`:
+You can run the CLI from any directory. Install `jq` to extract the sandbox ID. Single-host bootstrap installs a default client profile in the service account's `~/.config/cellglen/config.json`. If running from a different account or profile, set `CELLGLEN_CONFIG` to your private copy of `"$DEPLOY_DIR/client/config.json"`.
 
 ```sh
-# Verify profile permissions, list templates, and create a sandbox (inherits default template & defaultStorageMode: "none")
-cellglen config check
-cellglen template list
-cellglen sandbox create -o json
-# Or attach an operator-configured secretless credential route (real API keys never enter the VM):
-# cellglen sandbox create --storage-mode none --credential openai -o json
+cellglen config check &&
+  cellglen template list &&
+  CREATE_JSON=$(cellglen sandbox create --template python --storage-mode none -o json) &&
+  SID=$(printf '%s\n' "$CREATE_JSON" | jq -er '.data.sandboxID | strings | select(length > 0)')
 ```
 
-`cellglen` automatically caches the returned sandbox handle privately (`0600`), so `exec` and `file` commands work directly with just the returned `sandboxID` (and `exec run` defaults to raw streaming output):
+Continue only if this succeeds. The CLI caches the returned handle in a private `0600` file, so `exec` and `file` commands need only the sandbox ID. `exec run` streams raw output by default.
 
 ```sh
-# Run a command inside the guest microVM
 cellglen exec run "$SID" -- sh -c 'printf "CellGlen command OK\n"; id -u'
+```
 
-# Inspect kernel-enforced NFLOG egress audit records
-cellglen egress audit "$SID"
+The `python` preset prints `CellGlen command OK` and `1000`. Optionally inspect [egress audit records](../guides/egress.md) with `cellglen egress audit "$SID"`. Delete the sandbox even if the command or audit check failed; a successful delete also removes the cached handle.
 
-# Delete the owned sandbox (also removes the cached handle)
+```sh
 cellglen sandbox delete "$SID"
 ```
 
@@ -37,133 +34,101 @@ cellglen sandbox delete "$SID"
   <img src="../diagrams/sandbox-request-path-dark.svg#gh-dark-mode-only" alt="Your application creates a sandbox through the controller. Command and file requests then go through the data proxy to the node running that sandbox, which checks its access token and expiry." />
 </p>
 
-| Input | Meaning | Single-host `cellglen init` value |
+| Input | Meaning | Default single-host setup |
 | --- | --- | --- |
 | `apiUrl` | Trusted HTTPS management origin (`X-API-KEY`) | `https://127.0.0.1:8443` |
 | `sandboxUrl` | Trusted HTTPS data-proxy or gateway origin (`X-Access-Token`) | `https://127.0.0.1:8443` |
-| `apiKey` | Raw issued management key (never `apiKeySha256`) | Contents of `$HOME/cellglen-local/client/api-key` |
-| `templateID` | Prepared logical template ID | `base` (or your `--id` from `cellglen template build`) |
-| CA trust | Local or operator CA bundle (never disable TLS verification) | `$HOME/cellglen-local/tls/ca.crt` |
+| `apiKey` | Issued management key, not `apiKeySha256` | Contents of `$HOME/cellglen-local/client/api-key` |
+| `templateID` | Prepared template ID | `python` after `up --preset python` |
+| CA trust | Deployment CA bundle | `$HOME/cellglen-local/tls/ca.crt` |
 
-Application machines never need Firecracker, node mTLS keys, PostgreSQL credentials, or dataset keys.
+For another deployment, use its origins, key, template ID, and CA. Keep TLS verification enabled.
 
-## 3. Run with official E2B JavaScript SDK (v2)
+<a id="3-run-with-official-e2b-javascript-sdk-v2"></a>
 
-Use the guarded runnable client [`docs/examples/first-sandbox.mjs`](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox.mjs) (**Node.js 20+**). It records local run intent before create, disables retries (`retries: 0`), verifies ownership, byte-compares the exported host result (`private/result.txt`), and deletes the exact owned ID.
+## 3. Run with the E2B JavaScript SDK
 
-From a separate client directory outside the CellGlen repo:
+Use **Node.js 22+** and **E2B 2.55.0**. Start at the CellGlen checkout root and create a new client directory outside the checkout. The [runnable client](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox.mjs) reads its config and writes its run record and result relative to that directory.
 
 ```sh
-mkdir cellglen-client && cd cellglen-client
-npm init -y
-npm install e2b
-umask 077 && mkdir private
+CELLGLEN_CHECKOUT="$PWD"
+mkdir -m 700 "$HOME/cellglen-client" &&
+  cd "$HOME/cellglen-client" &&
+  npm init -y &&
+  npm install --save-exact e2b@2.55.0 &&
+  mkdir -m 700 private &&
+  cp "$CELLGLEN_CHECKOUT/docs/examples/first-sandbox.mjs" . &&
+  install -m 600 "$CELLGLEN_CHECKOUT/docs/examples/client.example.json" private/client.json
 ```
 
-Copy [`docs/examples/first-sandbox.mjs`](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox.mjs) as `first-sandbox.mjs` and [`docs/examples/client.example.json`](https://github.com/cwj2001/cellglen/blob/main/docs/examples/client.example.json) as `private/client.json` (`chmod 600`), then set your deployment values:
+Edit [the copied configuration](https://github.com/cwj2001/cellglen/blob/main/docs/examples/client.example.json) at `private/client.json`. Use the values from the table above, including `"templateID": "python"`, and keep `"storageMode": "none"` for a private disk without a dataset. With `none`, the client makes one explicit CellGlen create request and attaches the official SDK to the returned ID. The alternative `"storageMode": "default"` uses SDK create and leaves the deployment storage defaults in effect.
 
-```json
-{
-  "apiUrl": "https://127.0.0.1:8443",
-  "sandboxUrl": "https://127.0.0.1:8443",
-  "apiKey": "REPLACE_WITH_OPERATOR_ISSUED_RAW_MANAGEMENT_KEY",
-  "templateID": "base",
-  "storageMode": "none"
-}
-```
-
-> [!NOTE]
-> `"storageMode": "none"` tells `first-sandbox.mjs` to use CellGlen's explicit private-disk-only create extension before attaching the official SDK (so zero S3/MinIO is required). Use `"storageMode": "default"` only when your operator has configured `defaultStorageBindingID`.
-
-Trust your local CA and run once:
+From the client directory, trust the local CA and run the example:
 
 ```sh
 export NODE_EXTRA_CA_CERTS="$HOME/cellglen-local/tls/ca.crt"
 node first-sandbox.mjs
 ```
 
-Expected output (your sandbox ID will differ):
+On a successful run with deletion acknowledged (`<id>` is the returned sandbox ID):
 
 ```text
-Sandbox created: <actual ID>
+Sandbox created: <id>
 CellGlen command OK
 1000
 Result saved: private/result.txt
-Deletion acknowledged: <actual ID>
+Deletion acknowledged: <id>
 ```
 
-The core SDK calls inside the client's ownership/recovery guards are standard `e2b`:
+The client disables SDK retries, saves a run marker before create, and checks the returned sandbox against it. It writes bytes with `sandbox.files.write(guestPath, payload, { requestTimeoutMs: 30_000 })` and reads them with `sandbox.files.read(guestPath, { format: 'bytes', requestTimeoutMs: 30_000 })`. It checks both the guest readback and the host export against the original bytes.
 
-```js
-const command = await sandbox.commands.run('printf "CellGlen command OK\\n"; id -u');
-const expected = Buffer.from('Hello from CellGlen\n', 'utf8');
-await sandbox.files.write(guestPath, expected);
-const returned = Buffer.from(await sandbox.files.read(guestPath), 'utf8');
-```
+<a id="4-run-with-official-e2b-python-sdk-v2-sync--async"></a>
 
-## 4. Run with official E2B Python SDK (v2, sync & async)
+## 4. Run with the E2B Python SDK
 
-Runnable examples live in [`docs/examples/first-sandbox.py`](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox.py) (sync `Sandbox`) and [`docs/examples/first-sandbox-async.py`](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox-async.py) (async `AsyncSandbox`) for **Python 3.11+**.
+Use **Python 3.11+** and **E2B 2.55.0**. Start at the CellGlen checkout root, not the JavaScript client directory (`cd "$CELLGLEN_CHECKOUT"` if you set it above). Choose the [sync client](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox.py) or [async client](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox-async.py). Both use SDK create and inherit the deployment's storage policy (`none` for the single-host bootstrap).
 
 ```sh
-python3 -m venv .venv && . .venv/bin/activate
-pip install e2b
+python3 -m venv .venv && . .venv/bin/activate && python -m pip install e2b==2.55.0
+```
 
+```sh
 export CELLGLEN_API_URL="https://127.0.0.1:8443"
 export CELLGLEN_SANDBOX_URL="https://127.0.0.1:8443"
 export CELLGLEN_API_KEY="$(tr -d '\n' < "$HOME/cellglen-local/client/api-key")"
-export CELLGLEN_TEMPLATE_ID="base"
+export CELLGLEN_TEMPLATE_ID="python"
 export SSL_CERT_FILE="$HOME/cellglen-local/tls/ca.crt"
 export SSL_CERT_DIR=""
+export E2B_CONNECTION_RETRIES=0
 
-# Sync (works out of the box on cellglen init / cluster init deployments with defaultStorageMode: "none")
-python3 docs/examples/first-sandbox.py
-
-# Async
-python3 docs/examples/first-sandbox-async.py
+# Run one of these:
+python docs/examples/first-sandbox.py
+# python docs/examples/first-sandbox-async.py
 ```
 
-> [!IMPORTANT]
-> Two Python E2B SDK (v2) details to always keep in mind:
-> 1. Set `os.environ.setdefault('E2B_CONNECTION_RETRIES', '0')` **before importing `e2b`** and pass `retries=0` so non-idempotent create calls are never silently replayed.
-> 2. When passing `network={...}` egress allowlists in the Python E2B SDK, always include `'allow_public_traffic': False` (the Python SDK otherwise sends unsupported `allowPublicTraffic: true`, which CellGlen rejects with `400`).
+Each prints the created ID, the command output (`CellGlen command OK` followed by `1000` with the preset), `File round-trip OK (20 bytes)`, and `Sandbox deleted: <id>` when the deletion call returns without raising. Neither saves a host copy or a run record.
 
-## 5. Run the 7-Stage Zero-Trust & Secretless Security Demo
+Set `E2B_CONNECTION_RETRIES=0` before importing `e2b`: export it as above or assign `os.environ['E2B_CONNECTION_RETRIES'] = '0'` directly in your own client. Both runnable clients also pass `retries=0` to the SDK client and create call. If you add an egress allowlist via the Python create `network` object, include `allow_public_traffic: False`; the SDK otherwise defaults to `true`, which CellGlen rejects.
 
-Want to see all seven CellGlen blast-radius guardrails live on your deployment (metadata/DNS-rebind block, domain allowlist & direct-DNS bypass block, ext4 disk/inode `ENOSPC` containment, millisecond HTTP stream cutoff, millisecond resident pause/resume, NFLOG audit, and secretless transparent credential brokering with anti-exfiltration)?
+## 5. Run the isolation and credential-brokering demo
 
-Run [`examples/zero-trust-demo/`](https://github.com/cwj2001/cellglen/blob/main/examples/zero-trust-demo/README.md) (Python 3.11+ standard library only, zero external packages):
-
-```sh
-cp examples/zero-trust-demo/demo.example.json demo.json
-# Fill apiUrl, caFile, apiKey, templateID in demo.json
-python3 examples/zero-trust-demo/demo.py --config demo.json
-```
+See the [demo README](https://github.com/cwj2001/cellglen/blob/main/examples/zero-trust-demo/README.md) for prerequisites, private configuration outside the checkout, and how to run it from the checkout root. The copied config has the optional `domainDemo` and `credentialBroker` sections enabled and contains sample CLI paths. Adapt them for your authorized test deployment or remove them as described in the demo README.
 
 ## If a run stops or times out
 
-Keep `private/run.json`—never delete it or replay create after a lost reply.
-
-| Observation | Safe next action |
+| Workflow | Recovery |
 | --- | --- |
-| TLS, CA, or `401` key failure | Fix CA trust (`NODE_EXTRA_CA_CERTS` / `SSL_CERT_FILE`) or raw API key; never disable TLS verification |
-| `409 runtime_version_unavailable` | Execution may already exist without a readable `envd` version descriptor; retain `private/run.json` and inspect via `cellglen diagnostics` |
-| Create reply lost (no ID saved) | Retain correlation metadata and inspect via `cellglen diagnostics`; do not replay ordinary create |
-| Command or export failed after ID saved | Recover any needed guest files within the sandbox's original lifetime, then run `node first-sandbox.mjs --cleanup` |
-| Delete reply lost or `502`/`503` | Retain the exact ID and verify via `node first-sandbox.mjs --cleanup` or `cellglen diagnostics` |
+| CLI | Keep the create output (`CREATE_JSON`) and any returned ID. For a known sandbox, inspect it with `cellglen diagnostics sandbox "$SID"` before retrying exact-ID cleanup if the delete reply was lost. |
+| JavaScript | Keep `private/run.json` and any `private/result.txt`. If the ID was saved, run `node first-sandbox.mjs --cleanup` from the same client directory with the same config and CA. It checks the saved ID, template, and run marker before deletion, never creates, and reports API absence if the ID is already gone. Without a saved ID, retain the run marker and use diagnostics instead. |
+| Python | The clients attempt deletion in `finally` once create has returned a sandbox. They have no `--cleanup` mode. Keep any printed ID; if cleanup did not complete, inspect that ID before retrying deletion. |
 
-```sh
-# Cleanup-only mode for first-sandbox.mjs (verifies saved run marker; never creates)
-node first-sandbox.mjs --cleanup
-```
-
-For durable create recovery after lost replies, see [create intents](../guides/create-intents.md).
+A lost create reply or `409 runtime_version_unavailable` does not prove that nothing ran. Keep any correlation information and use [diagnostics and uncertain-outcome recovery](../reference/limits.md#handling-timeouts-and-uncertain-outcomes) instead of replaying ordinary create. For recoverable creates, use [create intents](../guides/create-intents.md). If the client reports TLS or authentication errors, verify the endpoint, CA and issued key; do not disable TLS verification.
 
 ## Continue
 
 - [Commands and files](../guides/commands-and-files.md): streaming output, background processes, `getInfo`, and host export.
-- [Secretless credential brokering](../guides/credentials.md): transparent selective-SNI API access where real keys never enter the VM.
-- [Egress policy and DNS proxy](../guides/egress.md): domain/CIDR allowlists and `cellglen egress audit`.
-- [Storage bindings](../guides/storage.md): explicit `none` vs. strict-TLS read-only S3 `/dataset`.
-- [Checkpoints and restore](../guides/checkpoints.md): Full RAM + private-disk capture and restore.
-- [Compatibility](../reference/compatibility.md): complete live-verified JS & Python SDK support matrix.
+- [Credential brokering](../guides/credentials.md): host-side credential injection for approved HTTPS destinations.
+- [Egress policy and DNS proxy](../guides/egress.md): domain and CIDR allowlists and `cellglen egress audit`.
+- [Storage bindings](../guides/storage.md): private disks and optional read-only S3 datasets at `/dataset`.
+- [Checkpoints and restore](../guides/checkpoints.md): capture and restore guest RAM and private disk.
+- [Compatibility](../reference/compatibility.md): supported JavaScript and Python SDK methods.

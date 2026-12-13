@@ -1,98 +1,110 @@
-# Single-host install (60 seconds)
+# Single-host install
 
-Go from a clean Linux `x86_64` `/dev/kvm` server to running Firecracker microVM sandboxes in 60 seconds with **3 binaries (~14 MB release archive)** — **zero PostgreSQL, zero MinIO, and zero Kubernetes required**.
-
-- Scaling across multiple hosts? Follow the [Multi-machine cluster guide](cluster.md).
-- Already have a running deployment and API key? Jump straight to [Your first sandbox](quickstart.md).
+Install CellGlen on one Linux host to run Firecracker sandboxes with a local SQLite policy store. For separate controllers and execution nodes, use the [Multi-machine cluster guide](cluster.md). If CellGlen is already running, start with [Your first sandbox](quickstart.md).
 
 ## Host prerequisites
 
-- **Linux `x86_64` with `/dev/kvm`** accessible to your non-root service account.
-- **`nftables`** (`nft`) for kernel-enforced default-deny egress and audit logs.
-- **Filesystem**: standard Linux `ext4` works out of the box via sparse copy fallback (`cellglen doctor` reports a non-fatal warning); **XFS (`reflink=1`)** or **`btrfs`** is recommended for instant copy-on-write sandbox clones.
-- **Docker or Podman** (auto-detected offline only on hosts where you build templates; neither is ever a runtime dependency).
+- **Host:** Use `x86_64` Linux with `systemd`, cgroup v2, the `ip` utility (`iproute2` on Ubuntu, `iproute` on RHEL-family hosts), and `nftables` (`nft`) with support for `destroy` operations. The dedicated non-root service user must have read and write access to `/dev/kvm`. An administrator installs the binaries, provisions the host, prepares template root filesystems, and controls systemd. Do not grant those privileges to the runtime account.
+- **Template build:** Install Docker or Podman and `mkfs.ext4`. The container runtime must work as root and be able to access the base image and package repositories. The `python` preset uses `python:3.12-alpine`. Allow host access to download the pinned Firecracker and guest kernel artifacts. Docker and Podman are not sandbox runtime dependencies.
+- **Memory:** Before bootstrap, check that the effective memory limit (host RAM, capped by any applicable cgroup limit) is at least **8 GiB**: a **4 GiB** sandbox memory pool plus a **4 GiB** system reserve. This is a limit check, not a guarantee of free memory for sandbox starts.
+- **Disk:** The quota-enabled examples below use the filesystem backing `~/cellglen-local/home`. Before bootstrap, check that it has at least **34 GiB total capacity**: a **20 GiB** sandbox pool, **8 GiB** for cache, **4 GiB** of headroom, and a **2 GiB** recovery reserve. Also leave sufficient free space and inodes for templates and workloads. Quota enrollment supports only XFS, ext4, and tmpfs with finite byte and inode counts; use XFS or ext4 for persistent state.
+- **Copy-on-write:** XFS with `reflink=1` and btrfs support fast reflink copies. If reflinks are unavailable, CellGlen can fall back to sparse copies. To use btrfs for worker storage, omit `--enable-disk-quota`; it is not a supported quota backing filesystem.
+
+For example, install the template-build tools with Podman:
 
 ```sh
 # Ubuntu 24.04
-sudo apt-get update && sudo apt-get install -y nftables xfsprogs e2fsprogs ca-certificates
+sudo apt-get update && sudo apt-get install -y ca-certificates curl e2fsprogs iproute2 nftables podman
 
 # Rocky Linux 9 / RHEL 9
-sudo dnf install -y nftables xfsprogs e2fsprogs ca-certificates
+sudo dnf install -y ca-certificates curl e2fsprogs iproute nftables podman
 ```
 
 > [!NOTE]
-> Prebuilt Linux `amd64` release binaries are compiled on **Ubuntu 24.04 (glibc 2.39)** and target **Ubuntu 24.04+**. On older distributions (such as Rocky Linux 9, Ubuntu 22.04, or Debian 12), build the release archive locally per [Build from source](#build-from-source) below.
+> The prebuilt Linux `amd64` archive is built on Ubuntu 24.04. On older distributions such as Rocky Linux 9, Ubuntu 22.04, or Debian 12, use [Build from source](#build-from-source) to build against the host's libc. Check that the installed `nftables` and kernel support the helper's `destroy` operations; upgrade the host tooling or distribution if they do not.
 
 ## 1. Install the release archive
 
-Download `cellglen-v0.1.0-linux-amd64.tar.gz` and `SHA256SUMS` from GitHub Releases (or build them locally), verify the checksum, preview with `--dry-run`, and install to `/usr/local`:
+From a new directory, download the archive and its checksum file. The command chain extracts the archive only after verification succeeds and runs the root installer only after the preview succeeds.
 
 ```sh
-curl -fsSLO https://github.com/cwj2001/cellglen/releases/download/v0.1.0/cellglen-v0.1.0-linux-amd64.tar.gz
-curl -fsSLO https://github.com/cwj2001/cellglen/releases/download/v0.1.0/SHA256SUMS
-sha256sum -c SHA256SUMS
-tar -xzf cellglen-v0.1.0-linux-amd64.tar.gz
-bash cellglen-v0.1.0-linux-amd64/scripts/install.sh --dry-run --prefix /usr/local
+curl -fsSLO https://github.com/cwj2001/cellglen/releases/download/v0.1.0/cellglen-v0.1.0-linux-amd64.tar.gz &&
+curl -fsSLO https://github.com/cwj2001/cellglen/releases/download/v0.1.0/SHA256SUMS &&
+sha256sum -c SHA256SUMS &&
+tar -xzf cellglen-v0.1.0-linux-amd64.tar.gz &&
+bash cellglen-v0.1.0-linux-amd64/scripts/install.sh --dry-run --prefix /usr/local &&
 sudo bash cellglen-v0.1.0-linux-amd64/scripts/install.sh --prefix /usr/local
 ```
 
-`install.sh` verifies internal binary SHA-256 digests, installs the unified `cellglen` binary and root-owned `vmm-helper` into `/usr/local/bin`, and installs the bundled native pure-Go guest daemon (`cellglen-envd`) into `/usr/local/share/cellglen/envd` (auto-detected by `cellglen up` and `cellglen template build`).
+The installer also checks the bundled file digests. It installs `cellglen` and `vmm-helper` under `/usr/local/bin`, and the guest daemon (`cellglen-envd`) and build assets under `/usr/local/share/cellglen`. The template builder finds the installed guest daemon at `/usr/local/share/cellglen/envd`. The installer's single-host prerequisite warnings are advisory.
 
-## 2. Guided 60-second bootstrap (`cellglen up`)
+<a id="guided-bootstrap"></a>
 
-Preview the 6 idempotent steps unprivileged, then run `sudo cellglen up` as your non-root service user (`--preset` accepts `base`, `python`, or `node`, building in ~20 seconds; add `--with-s3fs` only if you plan to mount read-only S3 `/dataset` bindings):
+## 2. Guided bootstrap (`cellglen up`)
+
+As the administrator, set `SERVICE_USER` to the dedicated non-root runtime account. The default deployment directory is `cellglen-local` under **that account's** home, not the administrator's. Omit `--enable-disk-quota` from both commands if not enrolling quotas. Add `--with-s3fs` if you need read-only S3 `/dataset` bindings.
 
 ```sh
-cellglen up --dry-run
-sudo cellglen up --user "$USER" --preset python --enable-disk-quota
-cellglen service status
-cellglen template list
+: "${SERVICE_USER:?Set the dedicated CellGlen service account}"
+cellglen up --user "$SERVICE_USER" --dry-run --preset python --enable-disk-quota &&
+sudo cellglen up --user "$SERVICE_USER" --preset python --enable-disk-quota &&
+cellglen service status --name local
 ```
 
-`cellglen up` executes six idempotent steps in order (never invoking `sudo` silently and always refusing `root` as the service user):
-1. `artifacts fetch` (root) — downloads and SHA-256 verifies pinned Firecracker and FUSE-capable guest kernel into `/opt/cellglen`.
-2. `init` (user) — generates `config/sandboxd.json` (embedded SQLite `data/policy.sqlite`, `"defaultStorageMode": "none"`), `config/vmm-helper.json`, local TLS PKI, and `~/.config/cellglen/config.json`.
-3. `host setup` (root) — configures `fs.protected_hardlinks=1`, `nosuid,noexec` `/var/lib/cellglen-vmm`, delegated cgroup v2, exact-path sudoers for `vmm-helper` only, `/etc/cellglen/vmm-helper.json`, and `cellglen-local.service`.
-4. `doctor` (user) — verifies host and deployment readiness.
-5. `template build` (root + user) — builds the ext4 rootfs directly as root (no `NOPASSWD` sudo required for `docker`/`podman`/`tar`/`mkfs.ext4`), hands off the `0600` image to the service user, and drops to the service user for Firecracker snapshot capture (using only `sudo -n vmm-helper`); skips `s3fs-fuse` unless `--with-s3fs` is passed.
-6. `service start` (root) — enables and starts `cellglen-local.service`.
+As the service user, run `cellglen template list` to confirm that `python` is available.
 
-Continue to [Your first sandbox](quickstart.md) to run commands, call secretless APIs, exchange files, inspect egress audit logs, and connect official JavaScript or Python E2B SDKs.
+`cellglen up` performs these steps:
+
+1. `artifacts fetch` downloads and verifies the pinned Firecracker and FUSE-capable guest kernel into `/opt/cellglen` as root.
+2. `init` writes the local controller configuration in `config/sandboxd.json`, the helper policy candidate, TLS files, and a default CLI profile as the service user.
+3. `host setup` configures the [host jail requirements](#host-jail-invariants) and installs `cellglen-local.service` as root.
+4. `doctor` checks the host and deployment from the service account.
+5. `template build` builds the `python` root filesystem as root and captures the template as the service user. It does not require passwordless sudo for the container runtime or filesystem tools.
+6. `service start` enables and starts `cellglen-local.service` as root.
+
+Continue to [Your first sandbox](quickstart.md) with the `python` template.
 
 <details>
 <summary>Manual step-by-step single-host bootstrap (alternative to cellglen up)</summary>
 
-Run each step individually when customizing flags (`--vcpus`, `--memory-mb`, `--max-instances`, `--memory-pool-mb`, or custom `--image`):
+Run each step under the indicated account and stop if it fails. For capacity and geometry options, see [`init`](../reference/cli.md#bootstrap-and-foreground-services). Match your templates to the configured geometry.
+
+As the **administrator**, fetch and verify Firecracker and the guest kernel:
 
 ```sh
-# 1. Fetch and SHA-256 verify Firecracker + FUSE guest kernel into /opt/cellglen
-cellglen artifacts fetch --dry-run
+cellglen artifacts fetch --dry-run &&
 sudo cellglen artifacts fetch
+```
 
-# 2. Initialize private zero-PostgreSQL, zero-MinIO config, TLS PKI, and default CLI profile
+As the **service user**, create a private deployment and set the default CLI profile:
+
+```sh
 cellglen init \
   --dir "$HOME/cellglen-local" \
   --listen 127.0.0.1:8443 \
-  --template-id base \
+  --template-id python \
   --enable-disk-quota \
   --set-default-profile
-
-# 3. Provision host jail, cgroup v2, sudoers, helper policy, and systemd unit, then verify
-cellglen host setup --dir "$HOME/cellglen-local" --install-systemd --dry-run
-sudo cellglen host setup --dir "$HOME/cellglen-local" --install-systemd
-cellglen doctor --dir "$HOME/cellglen-local"
-
-# 4. Build a fast preset template (~20s; pass --with-s3fs for S3 /dataset bindings) and start
-sudo -v
-cellglen template build \
-  --preset base \
-  --out "$HOME/cellglen-local/templates/base" \
-  --vcpus 1 --memory 512 --disk-size-mib 1024
-
-sudo cellglen service start --enable
-cellglen service status
-cellglen template list
 ```
+
+If using multiple templates, set the [complete catalog](../guides/templates.md#multiple-templates-on-one-node) before the first service start. As the **administrator**, set `DEPLOY_DIR` to the absolute deployment path under the service user's home and install the policy and unit:
+
+```sh
+sudo cellglen host setup --dir "$DEPLOY_DIR" --install-systemd --dry-run &&
+sudo cellglen host setup --dir "$DEPLOY_DIR" --install-systemd
+```
+
+Have an administrator prepare the template on a trusted build host. Install the compatible `python` template in the path configured by `init` (`$HOME/cellglen-local/templates/python` by default, with `$HOME` belonging to the service user). Alternatively, have the administrator provide a private, service-user-readable ext4 image with the matching guest init and `cellglen-envd` already installed. As the **service user**, check the deployment and, if using that image instead of a prebuilt template, capture it with `--rootfs`:
+
+```sh
+cellglen doctor --dir "$HOME/cellglen-local"
+# Only for an administrator-prepared root filesystem:
+cellglen template build --preset python --rootfs "${ROOTFS:?Set the absolute path to the prepared image}" \
+  --out "$HOME/cellglen-local/templates/python" \
+  --vcpus 1 --memory 512 --disk-size-mib 1024
+```
+
+Once the checks pass and the templates are available, the **administrator** runs `sudo cellglen service start --name local --enable`. As the **service user**, run `cellglen service status --name local` and `cellglen template list`. Do not grant the runtime account sudo for the build tools or systemd.
 
 </details>
 
@@ -100,26 +112,24 @@ cellglen template list
 
 ## Build from source
 
-Requirements: Linux, **Go 1.26+** with `CGO_ENABLED=1` and a C compiler for SQLite.
-
-Install the `cellglen` CLI directly with Go:
+On `x86_64` Linux, use Go 1.26 or later and a C compiler for the CGO-enabled SQLite build. The release script builds the host binaries and guest daemon and packages them with the template assets and `SHA256SUMS`.
 
 ```sh
-go install github.com/cwj2001/cellglen/cmd/cellglen@v0.1.0
-```
-
-Or clone the repository and build a complete reproducible Linux `amd64` release archive (automatically compiling native `cellglen-envd`, bundling `LICENSE` and `NOTICE`, and writing `SHA256SUMS`):
-
-```sh
-git clone https://github.com/cwj2001/cellglen.git
-cd cellglen
-OUT_DIR="$(mktemp -d)"
-bash scripts/build-release.sh --out-dir "$OUT_DIR/release"
+git clone https://github.com/cwj2001/cellglen.git &&
+cd cellglen &&
+OUT_DIR="$(mktemp -d)" &&
+bash scripts/build-release.sh --version local --out-dir "$OUT_DIR/release" &&
+bash scripts/install.sh --dry-run \
+  --archive "$OUT_DIR/release/cellglen-local-linux-amd64.tar.gz" \
+  --checksums "$OUT_DIR/release/SHA256SUMS" \
+  --prefix /usr/local &&
 sudo bash scripts/install.sh \
-  --archive "$OUT_DIR/release"/cellglen-*-linux-amd64.tar.gz \
+  --archive "$OUT_DIR/release/cellglen-local-linux-amd64.tar.gz" \
   --checksums "$OUT_DIR/release/SHA256SUMS" \
   --prefix /usr/local
 ```
+
+The installer verifies the archive against the supplied checksum file before extracting it. Building from source does not replace the host prerequisites: Firecracker execution still needs `ip` and `nftables` with `destroy` support. After installing, follow the same bootstrap steps as for the prebuilt archive.
 
 Inspect installed binary build metadata offline without starting daemons:
 
@@ -130,13 +140,14 @@ cellglen serve controller --version
 
 ### Host jail invariants
 
-`cellglen up` and `cellglen host setup` configure all six root host invariants automatically. If you automate host provisioning externally, preserve these requirements:
+`cellglen up` and `cellglen host setup` configure the host jail. If you provision the host separately, preserve these requirements:
 
-- **Jail config**: `/etc/cellglen/vmm-helper.json` (root-owned `0644`, published atomically in-process via `sudo cellglen host policy-apply --file <FILE> [--initial]`, never edited in place).
-- **Protected state mount**: root-owned `0711` `/var/lib/cellglen-vmm` on a **`nosuid,noexec`** bind mount backed under a root-only `0700` parent, plus `fs.protected_hardlinks=1`.
-- **Delegated cgroup v2**: `cgroupRoot` delegated to the service UID with `+cpu` and finite `cpu.max`.
-- **Exact-path sudoers**: `/etc/sudoers.d/cellglen` (`0440`) grants `NOPASSWD` **only** to `vmm-helper` — never `cellglen` or any other binary.
-- **Docker hosts**: if Docker runs on the same KVM host, check `cellglen doctor` for `host_forward_policy` and see [host forwarding prerequisite](../guides/egress.md#host-forwarding-prerequisite).
+- **Helper policy:** `/etc/cellglen/vmm-helper.json` is root-owned with mode `0644`. Publish it with `sudo cellglen host policy-apply --file FILE` (`--initial` for initial setup), not by editing the installed file in place.
+- **Protected state mount:** `/var/lib/cellglen-vmm` is root-owned with mode `0711`, on a `nosuid,noexec` bind mount backed under a root-only `0700` parent. The host must have `fs.protected_hardlinks=1`.
+- **Delegated cgroup v2:** Delegate `cgroupRoot` to the service UID with the CPU controller enabled and a finite `cpu.max`.
+- **Scoped sudo:** `/etc/sudoers.d/cellglen` (`0440`) grants the service user passwordless sudo only for the exact `vmm-helper` path, not `cellglen` or the build tools.
+
+Check `cellglen doctor` for `host_ip_forward` and, especially on hosts running Docker, `host_forward_policy`. See the [host forwarding prerequisite](../guides/egress.md#host-forwarding-prerequisite).
 
 ## Next steps
 

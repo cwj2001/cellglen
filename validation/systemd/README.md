@@ -1,111 +1,73 @@
-# Systemd verification and qualification
+# Systemd validation
 
-Use the [operator guide](../../operations/systemd/README.md) for deployment and
-maintenance. This page is for qualification owners; commands run from the
-repository root and confer no host, runtime or release authority by themselves.
-
-| Evidence level | Establishes | Does not establish |
-| --- | --- | --- |
-| Offline renderer/parser regressions | Unit rendering, refusal/publication boundaries and available syntax checks | Manager behavior or product readiness |
-| Real system-manager process acceptance | Selected signal, child-survival, escalation and start-budget observations using synthetic Python processes | Node/native/guest continuity, physical release or core-chain acceptance |
+Use the [operator guide](../../operations/systemd/README.md) for deployment.
+These checks test the reference renderer and systemd's handling of synthetic
+processes. They do not start CellGlen services or Firecracker guests.
 
 ## Offline checks
+
+From the repository root:
 
 ```sh
 python3 -B -m unittest discover -s validation -p 'test_systemd_profile.py' -v
 ```
 
-These tests execute no service and contact no manager. They use owned inert
-executables for `systemd-analyze --generators=no --man=no verify` when available;
-missing parser/strace support is a skip, not qualification. See the operator
-[rendering policy](../../operations/systemd/README.md#why-the-stoprestart-policy-is-explicit)
-for the shared production constraints rather than changing them for a test.
+The tests check rendered unit contents, input rejection, and output permissions
+without contacting the system manager. They use `systemd-analyze` to check unit
+syntax and `strace` to check for unwanted accesses when the tools are available.
+See [why the stop/restart policy is explicit](../../operations/systemd/README.md#why-the-stoprestart-policy-is-explicit)
+for the behavior the units are intended to preserve.
 
-## Separately approved manager command
+## Test the system manager
 
-Obtain explicit approval for the exact experiment and selection; the collector
-remains the existing **nonroot owner**. Supply an existing owned0700 absolute run
-directory without symlink components, short enough for its private Unix socket.
-Prerequisites are cgroup v2, Python pidfds, trusted root-owned manager/socket/runtime
-directories, fixed systemctl/busctl and noninteractive sudo for exact-owned controls.
-The test provisions nothing and changes no foreign unit, account or host policy.
+[`acceptance.py`](acceptance.py) is an optional test for a dedicated, trusted
+Linux test environment running the **systemd 252 system manager** with cgroup
+v2. Run as a nonroot user with Python pidfd support and an existing
+caller-owned, absolute mode `0700` run directory. The path must have no symlink
+components and be short enough for a Unix socket. The host needs the system
+manager socket and runtime directories, `/usr/bin/systemctl`, `/usr/bin/busctl`,
+and noninteractive sudo for the test unit controls.
 
-The process collector admits the **systemd 252 transaction model**, not every
-version covered by the operator profile. After opt-in, one fixed prerequisite
-probe uses `sudo -n /usr/bin/systemctl --system --no-pager show --property=Version`.
-It establishes current request availability, not permanent sudo authorization.
-Other unit/dependency/device metadata observations are unprivileged. Stable
-manager/configuration throughout admission and execution is an explicit premise.
+`crash_budget` and `startup_refusal` also use `sudo` to run the test's Python
+helper as root. It submits an extra start request for the test unit and
+observes whether systemd enforces the exhausted start limit. Run these cases
+only with trusted test code in the dedicated environment; do not grant general
+passwordless Python execution on a shared or production host.
 
-This example explicitly selects **all six** cases and needs approval for all six;
-replace the run path with the existing approved private directory:
+The test creates temporary runtime unit links, reloads the manager, and starts
+and stops the test units. It does not enable or permanently install services.
+Without `--execute-system-manager`, the script exits before contacting the
+manager. The following command runs all six cases:
 
 ```sh
-python3 validation/systemd/acceptance.py \
-  --run-dir /var/tmp/cellglen-process-acceptance \
+python3 -B validation/systemd/acceptance.py \
+  --run-dir /var/tmp/cellglen-process-checks \
   --stop-timeout-seconds 31 --restart-delay-seconds 1 --start-limit 3 \
-  --cases normal_stop,same_unit_restart,crash_budget,hung_main,gateway_escalation,startup_refusal \
   --execute-system-manager
 ```
 
-Without `--execute-system-manager`, refusal precedes manager/sudo contact and run
-directory access. The flag requests effects; it is not human approval. `--cases`
-accepts unique known IDs in canonical order; omission selects all six. A subset
-is a new independently approved selection, **not continuation of an old campaign**.
-The collector never resumes old units or combines receipts into a full-matrix pass.
-Process-test bounds are stop31..60 seconds, delay1..5 seconds, start budget2..5;
-these do not narrow the renderer's domain or supply production defaults.
+To run a subset, pass `--cases` with comma-separated, unique IDs from the
+table; the script runs them in the order below. The test accepts a stop timeout
+of 31–60 seconds, a restart delay of 1–5 seconds, and a start limit of 2–5.
+These bounds apply to the test, not to the renderer's operator settings.
 
-## Six serialized cases
-
-| Case ID | Required synthetic observation |
+| Case | What it checks |
 | --- | --- |
-| `normal_stop` | Clean node-policy main exit; its original child survives with the same birth and cgroup. |
-| `same_unit_restart` | A second main in the same named unit reuses that exact child, without replacement; then stops normally. |
-| `crash_budget` | Original mains receive pidfd SIGUSR1; B failing handshakes/exits and B−1 delayed restarts preserve one child. A correlated manager failed excess-start job creates no extra main. |
-| `hung_main` | SIGTERM-ignoring node-policy main reaches timeout/SIGKILL; its exact child survives. |
-| `gateway_escalation` | Mixed-policy timeout/SIGKILL ends both original gateway main and child. |
-| `startup_refusal` | B handshakes/exits24, no child, delayed restarts and correlated failed excess-start job. Public Result can remain exit-code, not start-limit-hit. |
+| `normal_stop` | The main process exits cleanly and its original child survives. |
+| `same_unit_restart` | A restart in the same unit reuses the surviving child. |
+| `crash_budget` | Failed mains restart after a delay and retain the same child. The start limit prevents an extra main. |
+| `hung_main` | A main that ignores `SIGTERM` is killed after the stop timeout; its child survives. |
+| `gateway_escalation` | The gateway unit kills both its hung main and child after the timeout. |
+| `startup_refusal` | Mains fail before creating a child and stop restarting when the start limit is reached. |
 
-At most six fresh runtime names use `cellglen-accept-RUNTOKEN-ORIGINAL_INDEX.service`.
-Production `User=`/policy bytes remain unchanged; inputs are this run's fixtures.
-Nothing is enabled/persistently installed. Link/unlink/reload effects are disclosed
-even if effective-state admission then refuses. Before each start, the fixed-v252
-guard rejects foreign jobs, overrides/hooks, unsupported relationships, unsafe
-STOP propagation and ambiguous device following sets, without repairing prerequisites.
-See [acceptance.py](acceptance.py), [start_challenge.py](start_challenge.py) and the
-[v252 transaction model](https://github.com/systemd/systemd/blob/v252/src/core/transaction.c)
-for bounded repeated observations and the correlated excess-start receipt protocol.
+## Read the results and check cleanup
 
-The healthy path has at most two live fixtures. Conditional birth bounds trust the
-admitted manager/kernel/budget, not a pre-exec fence; unexpected hello is held before
-ACK/fork and aborts. Missing custody is UNKNOWN. The **300-second deadline** includes
-cleanup (reserving stop_timeout+30s); unsettled effects stay UNKNOWN at that bound.
+Exit `0` and `ok: true` require the selected cases and cleanup to succeed.
+`full_matrix: true` means all six passed in that run. Exit `1` means a case
+or cleanup failed; exit `2` reports a prerequisite or setup error. The
+300-second run deadline includes time reserved for cleanup.
 
-## Original identity, cleanup, and UNKNOWN
-
-Private handshakes retain original peer UID, pidfd/PID/start/cgroup and fork
-custody. Unit source bytes/inode and the exact root runtime link are pinned
-before controls; matching bytes at a replacement path do not establish ownership.
-Uncertain start/link/stop replies are observed at the original unit, never replayed
-or renamed. Cleanup needs explicit no-job/no-main, settled process/fork custody,
-empty cgroup and the original link before conditional failed-state reset/unlink.
-Manager cache absence is not link release; saved PIDs are not signal authority.
-
-Preserve the entire private run and remaining original links on UNKNOWN. Do not
-rerun to clean up or reset a limiter. Independently re-establish original unit,
-fragment and birth/cgroup custody before approving exact-target recovery. Raw
-streams stay private; stdout is bounded sanitized JSON. `ok:true` requires selected
-cases **and cleanup**; `full_matrix:true` requires all six in this same run.
-
-## Recorded local verification scope
-
-Retained Rocky systemd252-67 cohorts used a nonroot collector, exact-unit controls
-and stop31/delay1/budget3 (observed inputs, not defaults/SLA). They established
-normal child survival, same-name child reuse, three crash exits/two restarts with
-one child, hung-main escalation with child survival and mixed gateway termination.
-Startup refusal observed three exits24/no child; a separate original-unit receipt
-check correlated a failed START without new execution. Failed cohorts remain failed.
-**No single full-six `full_matrix:true` pass is claimed** across these partial
-cohorts/observations. Original links/main/job/cgroup responsibilities were checked
-closed; private raw records stay outside the checkout. This is process evidence only.
+If cleanup is incomplete, keep the private run files and inspect the original
+test unit, pending jobs, cgroup, and runtime link before removing anything.
+Do not run another test to clear the old one, reset the manager's start limits
+globally, or signal a process based on a saved PID alone. Keep raw logs private.

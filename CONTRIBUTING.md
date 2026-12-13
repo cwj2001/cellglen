@@ -1,63 +1,45 @@
 # Contributing to CellGlen
 
-Thank you for contributing to CellGlen. This guide covers our project scope, local development workflow, pull-request conventions, and secret-scanning hygiene.
+Thank you for contributing to CellGlen. This guide explains what belongs in the project and how to prepare a pull request.
 
 - **Architecture and component map:** [Development and verification](docs/development/contributing.md)
 - **Documentation authoring and preview:** [Write and preview documentation](docs/development/documentation.md)
 - **Vulnerability reporting:** [SECURITY.md](SECURITY.md)
 
-## Scope and Principles
+## Scope and principles
 
-- **Stay in the infrastructure layer.** CellGlen owns sandbox, process, file, port, and checkpoint lifecycles, execution ownership, physical resource protection, storage bindings, and deployment auth/recovery. Business user accounts, billing, tenant IAM, and agent workflow orchestration belong above this layer.
-- **Keep one authority per fact.** Update the owning module or documentation page rather than duplicating contracts in multiple places.
-- **Prefer clean cutover before 1.0.** Update callers, configuration, tests, and docs together instead of carrying dead compatibility shims.
-- **Write in English.** Use English for code, comments, documentation, commit messages, and pull requests.
-- **Respect shared environments.** Use isolated ports, credentials, and temporary directories; leave unrelated work and unresolved operations untouched.
+CellGlen provides infrastructure for running isolated sandboxes: it manages sandbox, process, file, port, and checkpoint lifecycles, enforces host resource limits, and connects sandboxes to operator-configured storage. Application accounts, billing, and workflow orchestration belong in the application that uses CellGlen.
 
-## Local Development Quickstart
+## Local development quickstart
 
-### Prerequisites
-
-- **Linux** (`x86_64` with `/dev/kvm` for real Firecracker VM execution; standard `ext4` works via sparse copy, and XFS with `reflink=1` or `btrfs` is recommended for instant CoW clones).
-- **Go 1.26+** (`github.com/cwj2001/cellglen`, `CGO_ENABLED=1` and a C compiler for SQLite).
-- **Python 3.11+** for offline verification suites and helper scripts.
-- **Node.js 22+** for documentation builds, link checks, and JS SDK protocol regressions.
-
-> [!NOTE]
-> Firecracker template and checkpoint disk copies automatically fall back to sparse copy on standard Linux `ext4` when reflinks are unavailable (`cp --reflink=auto --sparse=always`). For instant zero-copy clones in local tests and deployments, point `TMPDIR` or `worker.home` at XFS (`reflink=1`) or `btrfs`.
-
-### Build and Fast Local Checks
+See [Development and verification](docs/development/contributing.md#build-the-go-binaries) for toolchain requirements and the release build. For a local build from the repository root:
 
 ```sh
-# Build all 3 CellGlen binaries
-go build ./cmd/cellglen ./cmd/cellglen-envd ./cmd/vmm-helper
-
-# Static analysis and race-enabled Go tests
-go vet ./...
-go test -race -count=1 ./internal/... ./cmd/...
-
-# Documentation link checks (no npm install required)
-node docs/scripts/check-links.mjs
-node --test docs/scripts/check-links.test.mjs
+mkdir -p build/bin && CGO_ENABLED=1 go build -o build/bin/ \
+  ./cmd/cellglen ./cmd/cellglen-envd ./cmd/vmm-helper
 ```
 
-For full VitePress builds and local preview, see [Write and preview documentation](docs/development/documentation.md).
+This writes the three executables to `build/bin/`.
 
-### Full Local Verification
+### Build and fast local checks
 
-Before opening a merge-ready pull request:
+Run the tests for the packages you changed. For documentation, check source links with Node.js 22 or newer:
 
-- **Full Go & PostgreSQL baseline**: configure a disposable PostgreSQL database and a private `0600` DSN file in `CELLGLEN_TEST_POSTGRES_DSN_FILE`, then run `bash scripts/merge-gate.sh /absolute/path/to/new-evidence-dir`.
-- **Runtime, SDK, egress, or storage changes**: run the affected live Firecracker suites under `validation/sdk/`, `validation/sdk-python/`, and `examples/zero-trust-demo/` and verify zero leftover VM/host resources.
-- **Documentation-only changes**: run `npm --prefix docs run check` and verify VitePress builds for both `/` and `DOCS_BASE=/cellglen/`.
+```sh
+node docs/scripts/check-links.mjs
+```
 
-## Branch and Pull Request Conventions
+### Full local verification
+
+Use the [developer checklist](docs/development/contributing.md#choose-the-right-checks) to pick checks for your change. It covers the Go and PostgreSQL baseline, the live Firecracker suites, and the documentation builds.
+
+## Branch and pull request conventions
 
 - Branch from refreshed `origin/main` using a descriptive topic name (`feat/<topic>`, `fix/<topic>`, `docs/<topic>`, `refactor/<topic>`, `test/<topic>`, `ci/<topic>`, or `chore/<topic>`).
 - Keep PRs focused on one logical change with clean, atomic commits.
 - Never commit secrets, private keys, DSNs, host-specific paths, runtime journals, or build output.
 
-### PR Title Format
+### PR title format
 
 Use Conventional Commits in lowercase imperative mood (under ~72 characters, no trailing period):
 
@@ -76,9 +58,9 @@ Use Conventional Commits in lowercase imperative mood (under ~72 characters, no 
 | `ci` | CI workflows or developer tooling | `ci(regression): provision reflink TMPDIR` |
 | `chore` | Maintenance or dependency updates | `chore(deps): update locked VitePress dependencies` |
 
-Fill out [`.github/pull_request_template.md`](.github/pull_request_template.md) with a concise summary, grouped changes, verification table, and operational/rollback notes.
+Use the [pull request template](.github/pull_request_template.md) to explain why the change is needed, list the checks you ran, and flag any changes that affect upgrades or rollback.
 
-## Security and Secret Scanning
+## Security and secret scanning
 
 Never post credentials, access tokens, private configs, DSNs, guest memory/disks, or unredacted diagnostics in issues or pull requests. See the [security guide](docs/operations/security.md) and report vulnerabilities privately per [SECURITY.md](SECURITY.md).
 

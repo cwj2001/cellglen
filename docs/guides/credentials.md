@@ -1,109 +1,124 @@
-# Secretless credential brokering
+# Brokered API credentials
 
-CellGlen's **Transparent Selective-SNI Egress Credential Broker** lets AI agents and unmodified tools (`curl`, Python `requests`/`openai`, Node.js `fetch`, `git`) call authenticated HTTPS APIs without real API keys ever entering guest RAM, ext4 disks, environment variables, or VM snapshots.
+CellGlen can add authentication headers to approved outbound HTTPS requests on the execution host. Choose how to supply the credential:
 
-There are **no sidecar containers, no eBPF programs, and no guest proxy environment variables**. Brokering runs directly on each slot's existing host-side network boundary inside the execution node.
-
-## Two ways to register credentials (same zero-sidecar broker)
-
-| Mode | Best for | Storage & lifecycle |
+| Mode | Where the value lives | How the sandbox uses it |
 | --- | --- | --- |
-| **1. E2B Online Write-Only Secret Vault + `network.rules`** (`/secrets`, `Secret.*`, `cellglen secret`) | Online dynamic credential registration, secret rotation, wildcard domains (`*.example.com`), and live mid-run updates via `PUT /sandboxes/{id}/network`. | AES-256-GCM encrypted at rest in SQLite (`dataDir/secrets.sqlite`) or PostgreSQL (`cluster_secrets`). Single-host startup auto-generates `dataDir/secrets.key` only for an empty vault when no key or override is configured. If a populated vault loses its key, restore the original or point `CELLGLEN_SECRETS_KEY_FILE` to it before restarting. `cluster init` creates the private `0600` `data/secrets.key`, and `cluster controller-bundle` shares it with HA replicas. If using `CELLGLEN_SECRETS_KEY_FILE`, configure the same key in every controller's service environment. Secrets are sent over mTLS to **RAM-only** per-sandbox broker sessions—never written to worker disk, journals, snapshots, or audit logs, and zeroed in memory on delete/expiry/clear. |
-| **2. Operator Static `egressBroker` `secretFile` Routes** (`--credential`) | Strict operator-pinned origins with custom ports, private CA bundles, method/path allowlists, and `cg_ph_...` guest placeholder verification. | `0600` files owned by the execution node service user, gated by `/etc/cellglen/vmm-helper.json` `egress.credentialRoutes`. |
+| Dynamic vault rules | The controller's encrypted, write-only `/secrets` vault | `network.rules` on ordinary create, or `rules` in a running sandbox's network update |
+| Static routes | An operator-managed `secretFile` on the execution node | A named `egress.credentialRoutes` grant (`--credential` in the CLI) |
 
-### Quickstart: E2B Write-Only Secret Vault + Dynamic `network.rules`
+These modes use the same broker but do not share a credential store. Creating a vault secret does not configure a static route.
 
-No static `egressBroker` config is required—only a node egress ceiling permitting the target destination domain (or `mode: "allow"`):
+## Use dynamic vault rules
+
+Before running this example, ask your operator to allow `api.openai.com` on TCP port `443` in the node's [egress ceiling](egress.md) and configure DNS resolvers there. Your sandbox must also request the domain; a header rule alone does not grant egress. Public HTTPS upstreams with system trust do not require an `egressBroker` object or static route. For other deployments, see [`dynamicCAFile` and `dynamicAllowedPrivateCIDRs`](../reference/configuration.md#egress-credential-broker).
+
+Use Node.js 22+ and `npm install e2b@2.55.0`. Set `CELLGLEN_API_URL` to your trusted CellGlen management HTTPS origin, `CELLGLEN_API_KEY` to its issued management key, and `CELLGLEN_SANDBOX_URL` if the data origin differs. For a private deployment CA, set `NODE_EXTRA_CA_CERTS` to its PEM file **before starting Node.js** (for example, `export NODE_EXTRA_CA_CERTS="$HOME/cellglen-local/tls/ca.crt"`). Do not disable TLS verification. Set `OPENAI_API_KEY` and `OPENAI_API_KEY_V2` privately for this example, and choose a vault name not already in use.
+
+Use the bound `client.Secret` methods so values go to your deployment, not the SDK's default service. The example uses the `python` template from the [single-host install](../getting-started/installation.md) and assumes the controller's default storage selection is configured.
 
 ```js
-import { Sandbox, Secret } from 'e2b'
+import { E2B } from 'e2b'
 
-// 1. Register a write-only secret (never returned by GET /secrets)
-await Secret.create('openai', process.env.OPENAI_API_KEY)
+function httpsOrigin(value) {
+  if (!/^https:\/\/[^\s/?#@\\]+\/?$/.test(value)) {
+    throw new Error('Use trusted CellGlen HTTPS origins')
+  }
+  return new URL(value).origin
+}
 
-// 2. Inject Authorization on the host boundary at create time (rules never grant network access alone)
-const sandbox = await Sandbox.create('base', {
-  network: {
-    allowPublicTraffic: false,
-    allowOut: ['api.openai.com'],
-    rules: {
-      'api.openai.com': [
-        { transform: { headers: { Authorization: `Bearer ${Secret.fill('openai')}` } } },
-      ],
-    },
-  },
-})
+const apiKey = process.env.CELLGLEN_API_KEY
+const initialKey = process.env.OPENAI_API_KEY
+const rotatedKey = process.env.OPENAI_API_KEY_V2
+if (!process.env.CELLGLEN_API_URL?.trim() || !apiKey?.trim() || !initialKey?.trim() || !rotatedKey?.trim()) {
+  throw new Error('Set the CellGlen connection and both upstream key variables')
+}
+const apiUrl = httpsOrigin(process.env.CELLGLEN_API_URL)
+const sandboxUrl = httpsOrigin(process.env.CELLGLEN_SANDBOX_URL?.trim() || apiUrl)
 
-// 3. Or rotate / add / revoke credentials live while the sandbox is running
-await Secret.update('openai', process.env.OPENAI_API_KEY_V2)
-await sandbox.updateNetwork({
+const client = new E2B({ apiUrl, sandboxUrl, apiKey, debug: false, retries: 0 })
+await client.Secret.create('openai', initialKey)
+
+const policy = {
   allowOut: ['api.openai.com'],
   rules: {
     'api.openai.com': [
-      { transform: { headers: { Authorization: `Bearer ${Secret.fill('openai')}` } } },
+      { transform: { headers: { Authorization: `Bearer ${client.Secret.fill('openai')}` } } },
     ],
   },
+}
+
+const sandbox = await client.Sandbox.create('python', {
+  timeoutMs: 300_000,
+  network: { ...policy, allowPublicTraffic: false },
+  retries: 0,
 })
+try {
+  // The guest does not supply an Authorization header.
+  await sandbox.commands.run('curl -fsS --max-time 10 https://api.openai.com/v1/models >/dev/null')
+
+  await client.Secret.update('openai', rotatedKey)
+  await sandbox.updateNetwork(policy) // Resolve the new value for this running sandbox.
+  await sandbox.updateNetwork({}) // Remove the rules and reset workload egress to deny.
+} finally {
+  await client.Sandbox.kill(sandbox.sandboxId)
+}
 ```
 
-Equivalent `cellglen` CLI commands (reading secret values strictly from `--value-stdin` or a `0600` `--value-file`, never command-line arguments):
+If a create reply is lost, [inspect the original request](../reference/limits.md#handling-timeouts-and-uncertain-outcomes) rather than replaying it.
+
+The controller resolves vault references when it installs a policy. Updating or deleting a vault entry does not alter values already resolved for running sandboxes. After rotation, replace the **complete** intended policy for each affected sandbox. To revoke a rule, apply a policy without it (or clear all workload egress); revoke the underlying key with its provider if it should no longer work anywhere. Delete the vault entry separately only when no future rules should reference it.
+
+Resolved dynamic credentials live only in execution-node memory. After a node restart or hibernation recovery that loses the in-memory broker session, matching broker destinations remain denied. Reapply the complete intended network policy, including dynamic rules, to each affected running sandbox, then verify authenticated traffic.
+
+### Rotate or clear a rule with the CLI
+
+Export `CELLGLEN_CONFIG` and `CELLGLEN_PROFILE` explicitly. Check that the profile's management origin matches the SDK's `CELLGLEN_API_URL`; the CLI does not select a profile from the SDK environment variables. Set `SID` to the exact ID of an owned running sandbox. Use `--value-stdin` or a private `--value-file`, never put the key in an argument. This example assumes the `openai` vault entry already exists; use `secret create` instead of `secret update` for first registration.
 
 ```sh
-printf '%s' "$OPENAI_API_KEY" | cellglen secret create openai --value-stdin
-cellglen secret list
+: "${CELLGLEN_CONFIG:?Select the intended private CLI configuration}"
+: "${CELLGLEN_PROFILE:?Select the intended deployment profile}"
+: "${SID:?Set SID to your running sandbox ID}"
+cellglen config check &&
+cellglen sandbox get "$SID" &&
+printf '%s' "${OPENAI_API_KEY_V2:?Set the replacement key}" |
+  cellglen secret update openai --value-stdin &&
 cellglen sandbox network set "$SID" \
   --allow-out api.openai.com \
   --rule 'api.openai.com:Authorization=Bearer ${e2b.secrets.openai}'
-cellglen secret delete openai
 ```
 
----
+Keep the same configuration and profile selected for clearing rules, sandbox cleanup, and any later vault deletion. Run `cellglen sandbox network set "$SID" --clear` to remove the running rule and workload egress. Use `cellglen sandbox delete "$SID"` when the sandbox is no longer needed. Neither command deletes the vault entry.
 
-## How selective-SNI brokering works
-
-1. **Per-slot synthetic DNS & firewall**: for every credential route granted to a sandbox, CellGlen's per-slot node DNS proxy (`172.30.0.1:53`) resolves that route's exact origin hostname to the slot gateway (`172.30.0.1`), and the slot's `nftables` ruleset permits guest TCP strictly to `172.30.0.1` on the granted origin port(s) (typically `443`).
-2. **In-RAM ephemeral CA auto-wired by `cellglen-envd`**: before the guest executes, the node generates a fresh per-sandbox ephemeral CA in host RAM (its private key never touches disk or the guest) and passes only the public CA PEM and per-sandbox `cg_ph_<24-hex>` placeholder values to `cellglen-envd`.
-3. **Selective-SNI TLS termination**: the node binds an unprivileged per-slot TLS listener pinned to that slot's host interface and guest IP. During each TLS `ClientHello`, the broker verifies live sandbox authorization, lease deadline, and integrity status, checks that the requested SNI matches a route granted to this sandbox, and mints a leaf certificate on the fly from that sandbox's ephemeral CA. Ungranted or missing SNIs abort the TLS handshake immediately before completion.
-4. **Host-side secret injection**: after validating every anti-exfiltration invariant below, the broker strips the guest's placeholder header, reads the real secret from its private `0600` host `secretFile`, injects it strictly on the outbound TLS 1.2+ host-to-upstream request, wipes the secret bytes in memory, and streams the upstream response (including LLM Server-Sent Events) back to the guest.
-
-Non-credentialed domains allowed via normal [egress policy](egress.md) rules bypass the broker entirely and flow directly through the slot's kernel `nftables` ruleset.
+The controller stores values encrypted with AES-256-GCM in SQLite (`dataDir/secrets.sqlite`) or PostgreSQL (`cluster_secrets`). The API returns metadata, not values. Back up the vault and its original key (`dataDir/secrets.key`, or the file configured by `CELLGLEN_SECRETS_KEY_FILE`), and protect both separately from ordinary client data. Controllers sharing a vault need the same key. See [vault key configuration](../reference/configuration.md#secret-vault-key).
 
 ## Operator configuration
 
-Credential brokering requires two host-side declarations: the root egress ceiling in `/etc/cellglen/vmm-helper.json` and the host secret routes in `egressBroker` (inside single-host `sandboxd.json`, or inside each worker's `node-agent.json` — remote controllers reject top-level `egressBroker`).
+These steps apply to **static routes only**. This example uses the same name, `openai`, in the helper policy, execution-node configuration, and sandbox grant.
 
 ### 1. Permit route names in `/etc/cellglen/vmm-helper.json`
 
-Add the allowed canonical route slugs to `egress.credentialRoutes` and apply atomically while drained using `sudo cellglen host policy-apply`:
+Add the name to `egress.credentialRoutes` in a complete candidate helper configuration. Use the [drained policy update procedure](egress.md#configure-the-node-ceiling); do not overwrite unrelated settings with this excerpt:
 
 ```json
 {
   "egress": {
     "version": 1,
     "mode": "deny",
-    "credentialRoutes": ["openai", "github"]
+    "credentialRoutes": ["openai"]
   }
 }
 ```
 
 ### 2. Define `egressBroker` routes on the execution node
 
-Store each upstream API key in a dedicated regular, single-link, mode `0600` file owned by the service user (at most `16 KiB`, trailing newline trimmed automatically):
+Have the operator provision a private directory such as `/srv/cellglen-secrets` owned by the service user (`0700`). As that user, store the key in `openai.secret`, a nonsymlink, single-link regular `0600` file. The broker reads at most 16 KiB per file and strips one trailing LF or CRLF. Back up this file and any upstream CA bundle separately from the JSON configuration.
 
-```sh
-install -d -m 0700 /srv/cellglen-secrets
-printf '%s\n' "$OPENAI_KEY" > /srv/cellglen-secrets/openai.secret
-chmod 0600 /srv/cellglen-secrets/openai.secret
-```
-
-Then configure `egressBroker` in `sandboxd.json` (single-host local mode) or `node-agent.json` (multi-node worker):
+Merge this object into `config/sandboxd.json` in single-host mode or `config/node-agent.json` on an execution node in a cluster. A remote controller does not accept top-level `egressBroker`.
 
 ```json
 {
   "egressBroker": {
-    "maxInFlightPerSlot": 16,
-    "maxRequestBodyBytes": 10485760,
-    "upstreamTimeoutSeconds": 30,
     "routes": [
       {
         "name": "openai",
@@ -114,82 +129,51 @@ Then configure `egressBroker` in `sandboxd.json` (single-host local mode) or `no
         "envVar": "OPENAI_API_KEY",
         "allowedMethods": ["GET", "POST"],
         "allowedPathPrefixes": ["/v1/"]
-      },
-      {
-        "name": "internal-llm",
-        "origin": "https://llm.internal.example:8443",
-        "headerName": "X-Api-Key",
-        "secretFile": "/srv/cellglen-secrets/internal-llm.secret",
-        "envVar": "INTERNAL_LLM_KEY",
-        "caFile": "/srv/cellglen-secrets/internal-ca.pem",
-        "allowPrivateUpstream": true,
-        "allowedPrivateCIDRs": ["10.42.7.8/32"]
       }
     ]
   }
 }
 ```
 
-Validate offline with `cellglen config check` and `cellglen doctor --dir <deploy-dir>` before starting or restarting the service.
+Validate the deployment JSON and run `doctor` on the execution host before starting or restarting the service. In single-host mode:
+
+```sh
+cellglen config check --local --controller "$HOME/cellglen-local/config/sandboxd.json"
+cellglen doctor --dir "$HOME/cellglen-local"
+```
+
+In a cluster, run the offline checker where both configurations are available, adding `--node` for each configured node. On the execution host, run `cellglen doctor --dir /srv/cellglen-node` as the service user.
+
+```sh
+cellglen config check \
+  --controller /srv/cellglen-controller/config/controller.json \
+  --node /srv/cellglen-node/config/node-agent.json
+```
 
 ### Route and broker fields
 
-| Field | Requirement / default | Purpose |
-| --- | --- | --- |
-| `routes` | Required (`1..64`) | Unique canonical route names (`[a-z0-9][a-z0-9_-]{0,63}`) and unique `(host, port)` origins. |
-| `routes[].origin` | Required | Exact `https://host[:port]` origin with a canonical DNS hostname (no raw IP literals, path, query, fragment, userinfo, or port `53`). |
-| `routes[].headerName` | Required | HTTP header injected on outbound requests (forbids hop-by-hop headers, `Host`, and `Content-Length`). |
-| `routes[].headerPrefix` | Optional (`""`) | Literal prefix prepended before the placeholder/secret (for example `"Bearer "`). |
-| `routes[].secretFile` | Required | Canonical absolute path to an owned single-link regular `0600` host file (`<=16 KiB`). |
-| `routes[].envVar` | Optional | Guest environment variable injected with a fresh per-sandbox `cg_ph_<24-hex>` placeholder (forbids reserved vars such as `PATH`, `HOME`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`). |
-| `routes[].requirePlaceholder` | Optional | Static placeholder override (unique across routes) instead of auto-generated `cg_ph_...`. |
-| `routes[].allowedMethods` | Optional (all supported) | Uppercase allowlist from `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS` (`CONNECT`/`TRACE` always refused). |
-| `routes[].allowedPathPrefixes` | Optional (any path) | Canonical segment-boundary prefixes starting with `/` (e.g. `"/v1/"` matches `"/v1/models"` but not `"/v1"` or `"/v10/..."`). |
-| `routes[].caFile` | Optional | Canonical absolute path to a PEM CA bundle (`<=1 MiB`) for verifying private upstream TLS servers. |
-| `routes[].allowPrivateUpstream` & `allowedPrivateCIDRs` | Paired opt-in (default `false`) | Explicitly permit dialing private/loopback upstream CIDRs (up to 16 prefixes). Catch-all `/0`, cloud metadata (`169.254.169.254`, `fd00:ec2::254`), slot subnets, and non-unicast ranges are always refused. |
-| `maxInFlightPerSlot` | Default `16` (`1..64`) | Concurrent brokered requests per sandbox slot. |
-| `maxRequestBodyBytes` | Default `10 MiB` (`1 B..64 MiB`) | Maximum guest request body buffered/forwarded to upstream. |
-| `upstreamTimeoutSeconds` | Default `30` (`1..300`) | Upstream response-header timeout (streaming body reads continue until complete or revoked). |
-| `protectedPrefixes` | Optional (max `256`) | Extra host/deployment CIDRs denied to broker upstreams. |
-
-## Ephemeral CA auto-wiring inside `cellglen-envd`
-
-When a sandbox has one or more granted credential routes, `cellglen-envd` automatically configures guest trust and placeholders before any user command runs:
-
-- Writes the sandbox's public ephemeral CA PEM to `/run/cellglen-broker/ca.pem` (`0444`) and a combined system + ephemeral bundle to `/run/cellglen-broker/ca-bundle.pem` (`0444`), preserving the pristine original system bundle in `/run/cellglen-broker/system-ca.pem`.
-- Atomically updates `/etc/ssl/certs/ca-certificates.crt` when writable so Go, Rust, and other binaries that ignore CA environment variables also trust the ephemeral CA.
-- Populates default guest process environment variables automatically:
-  - `SSL_CERT_FILE=/run/cellglen-broker/ca-bundle.pem`
-  - `REQUESTS_CA_BUNDLE=/run/cellglen-broker/ca-bundle.pem`
-  - `CURL_CA_BUNDLE=/run/cellglen-broker/ca-bundle.pem`
-  - `NODE_EXTRA_CA_CERTS=/run/cellglen-broker/ca.pem`
-  - `GIT_SSL_CAINFO=/run/cellglen-broker/ca-bundle.pem`
-  - Every granted route's configured `envVar` set to its per-sandbox `cg_ph_<24-hex>` placeholder.
+The [`egressBroker` reference](../reference/configuration.md#egress-credential-broker) lists fields and defaults, including private upstream TLS and explicit private CIDR allowances. Routes use exact HTTPS origins; `caFile` configures the broker's upstream trust for a static route, not guest or management trust. If you configure an `egressBroker` object without static routes, supply a dynamic setting; otherwise omit the object.
 
 ## Create sandboxes with credential routes
 
 ### CLI (`cellglen sandbox create --credential`)
 
-Pass repeatable `--credential <name>` flags. By default this creates a deny-all workload sandbox whose **only** outbound capability is the requested credential route(s):
+Pass repeatable `--credential NAME` options. With no other workload egress, only the granted routes are available. The example requires `jq` and a node configured as above.
 
 ```sh
-SID=$(cellglen -o json sandbox create --storage-mode none --credential openai | jq -r '.data.sandboxID')
-
-# Inside the VM, only a synthetic placeholder exists — zero real secret bytes
-cellglen exec run "$SID" -- printenv OPENAI_API_KEY
-# cg_ph_9f4b2c...
-
-# Unmodified curl and SDKs call the real API transparently over HTTPS
-cellglen exec run "$SID" -- sh -c \
-  'curl -fsS -H "Authorization: Bearer $OPENAI_API_KEY" https://api.openai.com/v1/models | head -c 200'
-
-# Delete cleanly when finished
-cellglen sandbox delete "$SID"
+if SID=$(cellglen sandbox create --template python --storage-mode none --credential openai -o json |
+  jq -er '.data.sandboxID'); then
+  cellglen exec run "$SID" -- sh -c \
+    'curl -fsS --max-time 10 -H "Authorization: Bearer $OPENAI_API_KEY" https://api.openai.com/v1/models >/dev/null'
+  cellglen sandbox delete "$SID"
+fi
 ```
+
+Here the guest's `OPENAI_API_KEY` contains a broker placeholder, not the contents of `openai.secret`.
 
 ### HTTP API (`POST /v2/sandboxes`)
 
-Use the native `egress` object (`credentialRoutes` cannot be mixed with E2B `allow_internet_access` or `network`; omitting `egress.mode` defaults to `"deny"` when `credentialRoutes` is set):
+Use the native `egress` object. Do not combine it with E2B `allow_internet_access` or `network` selectors. To combine static routes with ordinary destinations, use `"mode": "allowlist"` plus `domains` or `rules` permitted by the node.
 
 ```json
 {
@@ -202,51 +186,36 @@ Use the native `egress` object (`credentialRoutes` cannot be mixed with E2B `all
 }
 ```
 
-To combine credential brokering with regular domain/CIDR egress in the same sandbox, use `"mode": "allowlist"` alongside `domains` or `rules`:
+## How selective-SNI brokering works
 
-```json
-{
-  "templateID": "python",
-  "storageMode": "none",
-  "egress": {
-    "mode": "allowlist",
-    "domains": [{"domain": "pypi.org", "protocol": "tcp", "ports": [[443, 443]]}],
-    "credentialRoutes": ["openai"]
-  }
-}
-```
+The node DNS proxy directs granted hostnames to the broker. The broker checks the sandbox grant and requires the request host and port to match the TLS server name and route. Static routes can restrict methods and path prefixes and require the configured placeholder. The broker injects headers in its separate, verified TLS connection to the upstream. Ordinary destinations that are allowed but not brokered use the node's firewall rules directly.
 
-Public API responses (`POST /v2/sandboxes`, `GET /sandboxes/{id}`) expose **only** canonical route names under `egress.credentialRoutes`—never secrets, `secretFile` paths, origins, headers, or placeholders.
+For brokered requests, `cellglen-envd` installs the sandbox-specific public CA and sets trust variables for new guest processes (including `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, and `NODE_EXTRA_CA_CERTS`). The CA's private key stays on the execution host. For static routes with `envVar`, the guest gets a placeholder such as a `cg_ph_` token; dynamic rules do not require a guest placeholder.
 
-## Anti-exfiltration and lifecycle invariants
+The broker does not follow upstream 3xx redirects automatically (responses are returned to the guest without forwarding credentials). The upstream can still echo an injected value in a response body or header. Only grant destinations you trust with the credential.
 
-| Threat / Boundary | CellGlen Enforcement |
-| --- | --- |
-| **Domain fronting / SNI-Host confusion** | Every request must match `parseRequestHostPort(Host) == (TLS SNI, route port)`; mismatches return HTTP `403` (`host_sni_mismatch`). |
-| **Ungranted SNI probing** | `GetConfigForClient` aborts the TLS handshake immediately (`sni_not_granted`) without minting a leaf certificate. |
-| **Cross-route placeholder exfiltration** | Sending route A's `cg_ph_...` placeholder to route B in any header name/value, decoded path, or raw/decoded query returns HTTP `403` (`cross_route_placeholder_exfiltration`) before upstream contact. |
-| **Missing or forged target placeholder** | Constant-time comparison against expected `headerPrefix + placeholder`; mismatch returns HTTP `403` (`placeholder_mismatch`). |
-| **Path traversal & smuggling** | Rejects proxy-form URLs, `..`/`.` segments, `//`, backslashes, and percent-encoded delimiters (`%2e`, `%2f`, `%5c`, `%00`) with HTTP `400`. |
-| **3xx credential redirect leakage** | The outbound HTTP client never follows redirects (`301`/`302`/`307`/`308` are returned verbatim to the guest). |
-| **SSRF / metadata / host bypass** | Upstream dialer ignores `HTTP_PROXY`/`HTTPS_PROXY`, enforces TLS 1.2+, and blocks metadata, host/control topology, and private ranges unless explicitly paired `allowPrivateUpstream` + `allowedPrivateCIDRs`. |
-| **Active stream cutoff (expiry / delete / suspend)** | Active broker requests and SSE streams bind to the owning node's live lease timer and stream registry, aborting in milliseconds upon expiry (`410`), deletion, suspension, capture, or integrity fence. |
-| **Snapshots & checkpoints** | Real secrets never enter guest RAM or disk. Captures strip `credentialRoutes` so default restore inherits **zero** credential routes and purges the old ephemeral CA and placeholder env vars (restoring pristine `/etc/ssl/certs/ca-certificates.crt`). Passing explicit `--credential <name>` (or `{"credentialRoutes": [...]}`) on `snapshot restore` or `checkpoint restore` mints a fresh ephemeral CA and fresh placeholders for the restored sandbox. |
+## Snapshots and restore
 
-## Forensic audit (`cellglen egress audit`)
+The broker injects upstream credentials on the execution host and does not insert vault values into guest configuration or snapshot metadata. An upstream response can still return an injected value to the guest, where it may be captured in RAM, files, or snapshots. Protect all captures as sensitive material.
 
-Every broker allow and deny decision is persisted into the node's bounded egress audit store alongside kernel NFLOG records and can be inspected via CLI or REST:
+New sandboxes restored from full snapshots or shared checkpoints do not inherit broker grants. Pass `--credential NAME` to `cellglen snapshot restore` or `cellglen checkpoint restore` (or the API's `credentialRoutes`) to grant a static route to the new sandbox. Reapply dynamic rules to the new sandbox if needed. See [checkpoints and restore](checkpoints.md).
+
+## Audit limitations
+
+Set `SID` to the exact sandbox ID:
 
 ```sh
+: "${SID:?Set SID to your sandbox ID}"
 cellglen -o json egress audit "$SID" --limit 50
 ```
 
-Broker records carry `kind: "broker_request"`, `class: "broker"`, `ruleID: "broker:<route>"` (or `"broker:denied"`), `verdict: "allow" | "deny"`, and a strictly non-secret `broker` object (`host`, `port`, `method`, `status`, `reason`)—never secret values, `secretFile` paths, `cg_ph_...` placeholders, headers, query parameters, or payloads.
+Broker events have `kind: "broker_request"`, `verdict`, `ruleID` (such as `broker:openai` or `broker:dynamic`), and a `broker` object with non-secret request metadata. They do not include secret values, headers, query parameters, or bodies.
 
-To verify credential brokering, anti-exfiltration, and clean audit records end-to-end against your deployment, run Stage 7 of the [7-stage zero-trust & secretless security demo](https://github.com/cwj2001/cellglen/blob/main/examples/zero-trust-demo/README.md).
+Audit records have bounded retention and may be dropped if collection or persistence fails. Missing records do not prove no traffic occurred, and an `allow` record does not prove upstream delivery. See [egress audit storage](egress.md#audit-storage-retention-and-degradation) and the [credential-brokering demo](https://github.com/cwj2001/cellglen/blob/main/examples/zero-trust-demo/README.md).
 
-## Source contract
+## Source references
 
-- Transparent selective-SNI broker, config, CA, and SSRF dialer: [`internal/egressbroker`](https://github.com/cwj2001/cellglen/tree/main/internal/egressbroker)
-- Node per-slot broker attachment, session rotation, and audit bridge: [`internal/nodeagent/egress_broker.go`](https://github.com/cwj2001/cellglen/blob/main/internal/nodeagent/egress_broker.go)
-- Guest ephemeral CA & placeholder wiring: [`internal/envd/broker_ca.go`](https://github.com/cwj2001/cellglen/blob/main/internal/envd/broker_ca.go)
-- Route-name policy & capture stripping: [`internal/egress/credential.go`](https://github.com/cwj2001/cellglen/blob/main/internal/egress/credential.go)
+- Broker configuration and upstream TLS: [`internal/egressbroker`](https://github.com/cwj2001/cellglen/tree/main/internal/egressbroker)
+- Node broker sessions and audit: [`internal/nodeagent/egress_broker.go`](https://github.com/cwj2001/cellglen/blob/main/internal/nodeagent/egress_broker.go)
+- Guest trust configuration: [`internal/envd/broker_ca.go`](https://github.com/cwj2001/cellglen/blob/main/internal/envd/broker_ca.go)
+- Route grants and capture policy: [`internal/egress/credential.go`](https://github.com/cwj2001/cellglen/blob/main/internal/egress/credential.go)

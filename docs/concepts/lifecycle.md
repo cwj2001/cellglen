@@ -1,129 +1,139 @@
-# Sandbox lifecycle and authority
+<a id="sandbox-lifecycle-and-authority"></a>
 
-Every sandbox is a finite-lived Firecracker microVM with its own ID, access token, private ext4 disk, and owning execution node. This page covers creation, credentials, timeouts, explicit same-node suspension, stream revocation, and how to handle lost replies safely.
+# Sandbox lifecycle
+
+A sandbox is a Firecracker microVM with its own ID, access token, private ext4 disk, and execution node. Its lease ends at `endAt` unless you extend it or delete the sandbox sooner.
 
 For exact per-method JS and Python E2B SDK coverage, see [compatibility](../reference/compatibility.md).
 
 ## Create once, then use the returned identity
 
-Your application submits a `templateID`, lifetime, storage selection, and optional egress policy. The controller routes creation to an eligible execution node, which journals custody and returns `sandboxID` and a secret `envdAccessToken`.
+Your application submits a template ID and can specify a lifetime, storage selection, and egress policy. The controller selects an eligible execution node. On success, the response includes the `sandboxID` and its secret `envdAccessToken`.
 
 <p class="docs-diagram" tabindex="0">
-  <img src="../diagrams/lifecycle-outcomes-light.svg#gh-light-mode-only" alt="An ordinary create request can return an SDK-ready response with a usable descriptor, a confirmed refusal, or an unresolved outcome. Descriptor refusal after acceptance does not undo execution acceptance. Unresolved work requires original-identity inspection; a ready sandbox is removed explicitly or at effective expiry." />
-  <img src="../diagrams/lifecycle-outcomes-dark.svg#gh-dark-mode-only" alt="An ordinary create request can return an SDK-ready response with a usable descriptor, a confirmed refusal, or an unresolved outcome. Descriptor refusal after acceptance does not undo execution acceptance. Unresolved work requires original-identity inspection; a ready sandbox is removed explicitly or at effective expiry." />
+  <img src="../diagrams/lifecycle-outcomes-light.svg#gh-light-mode-only" alt="Creation can succeed, be refused, or leave the result uncertain. An unusable response does not prove the sandbox was never started. Inspect the original request instead of creating a replacement." />
+  <img src="../diagrams/lifecycle-outcomes-dark.svg#gh-dark-mode-only" alt="Creation can succeed, be refused, or leave the result uncertain. An unusable response does not prove the sandbox was never started. Inspect the original request instead of creating a replacement." />
 </p>
 
-*Conceptual outcomes, not a public state enum.* Details and list endpoints return currently completed `running`, `paused`, `hibernated`, and `remote-hibernated` sandboxes; they omit pending, unknown, and terminal work. The owning node journal retains those records for diagnostics.
+Sandbox details and lists expose `running`, `paused`, `hibernated`, and `remote-hibernated` states, not outstanding or removed sandboxes. Use diagnostics for uncertain operations.
 
 For ordinary SDK creation:
 
-1. Select an operator-configured template and storage mode.
+1. Select an operator-configured template. Use the [HTTP API](../reference/api.md#create-request) or CLI if you need to choose a CellGlen storage mode.
 2. Disable automatic create retries: pass `retries: 0` (and in Python, set `E2B_CONNECTION_RETRIES=0` before importing `e2b`).
 3. Submit `Sandbox.create(...)` once and save the returned `sandboxId` alongside your application correlation metadata.
 4. Use that handle for commands and files; call `Sandbox.connect` only when a fresh handle is needed.
 5. Delete the exact owned sandbox when finished—do not rely on client process exit.
 
-Ordinary `POST /v2/sandboxes` is **not idempotent**: repeating it starts a second sandbox even with identical metadata. If you need durable lost-reply recovery before submission, use [create intents](../guides/create-intents.md).
+Repeating ordinary `POST /v2/sandboxes` can create another sandbox, even with identical metadata. If you need to recover a lost reply, set up a [create intent](../guides/create-intents.md) before submission.
 
-## The three authorities
+<a id="the-three-authorities"></a>
 
-| Authority | What it permits | What it does not permit |
-| --- | --- | --- |
-| Management API key (`X-API-KEY`) | Create, inspect/list, connect, extend lease, suspend/resume, snapshots/checkpoints, egress audit, diagnostics, delete | Bypassing node ownership, storage policy, or sandbox expiry; internal node policy admin |
-| Sandbox ID + access token (`X-Access-Token`) | Allowlisted `envd` commands/files/PTY/watch and declared guest HTTP ports while unexpired | Creating, discovering, extending, restoring, or deleting sandboxes; accessing other sandboxes |
-| Role-mTLS certificate | Internal controller, node, or data-gateway role RPCs and node drain/ready policy | Replacing a management API key or sandbox token |
+## Credentials and access
 
-Treat create, connect, restore, and resume responses as secrets—they carry `envdAccessToken`. Keep tokens out of logs, URLs, and bug reports (`cellglen` CLI redacts tokens and writes them only to private `0600` handle files). Details and list responses omit tokens.
+| Credential | Scope |
+| --- | --- |
+| Management API key (`X-API-KEY`) | Deployment-wide management API access: create, inspect, connect, extend, suspend, resume, capture, restore, and delete |
+| Sandbox ID and access token (`X-Access-Token`) | Commands, files, PTY, watch, and declared application HTTP for that running sandbox until its lease expires; no management access |
+| Role-specific mTLS certificate | Internal requests between controllers, execution nodes, and data gateways, including node drain and ready operations with the controller role |
 
-The execution owner is `(nodeId, incarnation, generation)`. A route tag embedded in a sandbox ID locates that owner but is never a credential.
+Create, connect, restore, and resume responses include `envdAccessToken`. Keep tokens out of logs, URLs, and bug reports. The CLI redacts them from output and saves them in private `0600` handle files. Details and list responses do not contain tokens. A sandbox ID helps route calls to the owning node; it is not a credential.
 
-## Four different clocks
+<a id="four-different-clocks"></a>
 
-A client request timeout or command stream timeout bounds **caller waiting**, never guest execution or sandbox lifetime:
+## Timeouts and deadlines
+
+A transport timeout is not a cancellation guarantee. The same SDK option name, `timeoutMs` (`timeout` in Python), means different things on sandbox, process start, and process attach calls.
 
 <p class="docs-diagram" tabindex="0">
-  <img src="../diagrams/timeout-scopes-light.svg#gh-light-mode-only" alt="A caller wait can end while its original guest process continues inside the sandbox. Process termination is a separate request; sandbox removal follows explicit deletion or effective expiry and has its own cleanup." />
-  <img src="../diagrams/timeout-scopes-dark.svg#gh-dark-mode-only" alt="A caller wait can end while its original guest process continues inside the sandbox. Process termination is a separate request; sandbox removal follows explicit deletion or effective expiry and has its own cleanup." />
+  <img src="../diagrams/timeout-scopes-light.svg#gh-light-mode-only" alt="Ending a client wait, terminating a guest process, and removing a sandbox are separate actions." />
+  <img src="../diagrams/timeout-scopes-dark.svg#gh-dark-mode-only" alt="Ending a client wait, terminating a guest process, and removing a sandbox are separate actions." />
 </p>
 
-| Clock | Input | Meaning |
+| Deadline | Where it is set | Effect |
 | --- | --- | --- |
-| **Sandbox lifetime** | SDK `timeoutMs` / `timeout`; REST `timeout` (seconds) | Committed node-journal `endAt`; `setTimeout` and explicit-timeout `connect` are extend-only |
-| **HTTP request timeout** | SDK `requestTimeoutMs` / `request_timeout` or `AbortSignal` | Bounds client transport wait; not proof of server-side nonexecution or cancellation |
-| **Command stream timeout** | Command `timeoutMs` / `timeout` | Bounds waiting on the stream; the guest process may keep running |
-| **Worker operation timeout** | Operator `operationTimeoutSeconds` | Bounds one VMM management operation; timeout can leave a durable UNKNOWN outcome |
+| Sandbox lease | Management SDK `timeoutMs` / `timeout` or REST `timeout` in seconds | Sets or extends `endAt`; expiry prevents data access and starts sandbox removal |
+| HTTP request | SDK `requestTimeoutMs` / `request_timeout` or client abort | Bounds client waiting, such as the initial stream handshake in JavaScript; does not prove the server stopped or never started work |
+| Process start | `commands.run()` or `pty.create()` | Sets a deadline for the initial stream and the guest process. The SDK default is 60 seconds; `0` omits that deadline, not the sandbox lease |
+| Process attach | `commands.connect()` or `pty.connect()` | Bounds the attachment only. It does not change the original process deadline or kill the process |
+| Execution-node operation | Operator `operationTimeoutSeconds` | Bounds a VM operation; the result can remain uncertain after timeout |
+
+In Python 2.55.0, `timeout` bounds command and PTY streams. Synchronous `run`, `create`, and `connect` also use `timeout` for opening the stream and do not apply `request_timeout` to these calls. The async equivalents use `request_timeout` only while waiting for the first event; it does not bound the running stream.
 
 ### Lease extension rules
 
-- `GET /sandboxes/{id}` returns canonical `startedAt` and effective `endAt`.
-- `connect` with **no timeout** is read-only and preserves `endAt`.
-- `POST /sandboxes/{id}/timeout` (`setTimeout`) and `connect` with an explicit timeout are both **extend-only**: `endAt = max(endAt, now + timeout)`. A shorter value leaves `endAt` unchanged. Neither revives an expired sandbox nor wakes a suspended sandbox.
-- Confirmed lease extensions re-arm active HTTP/Connect streams to the new `endAt`. At effective expiry—or on accepted delete, capture, suspension, storage refresh, or integrity fence—the owning node revokes active HTTP/Connect streams within milliseconds (**3–15 ms** observed) and schedules normal VM cleanup. See [lease extension and operation identity](../reference/api.md#lease-extension-and-operation-identity).
+- `GET /sandboxes/{id}` reports `startedAt` and `endAt` without waking the sandbox. A management connect without a timeout preserves `endAt` but can resume the sandbox.
+- `POST /sandboxes/{id}/timeout` (`setTimeout`) and management connect with a timeout never shorten the lease: `endAt = max(endAt, now + timeout)`. Neither revives an expired sandbox. `setTimeout` does not resume it; management connect resumes first if needed, then applies a requested extension.
+- Confirmed extensions update the deadlines of open data streams. Expiry, deletion, capture, suspension, storage refresh, an uncertain lease extension, or a network integrity failure can revoke those streams. Losing a stream does not prove that the guest process or VM has stopped. See [lease extension and operation identity](../reference/api.md#lease-extension-and-operation-identity).
 
-## Explicit same-node suspension
+<a id="explicit-same-node-suspension"></a>
 
-To pause and resume the **same sandbox identity, token, guest PIDs, memory, and effective lease** on its owning node, use CellGlen's explicit management suspension API or `cellglen sandbox suspend` / `pause` / `hibernate` / `resume`:
+## Pause, hibernate, and resume
+
+Suspension keeps the sandbox on its owning node. Choose a level based on where to retain the VM state:
 
 | Level | Completed state | Retained state |
 | --- | --- | --- |
-| `resident` | `paused` | Live paused Firecracker VM in host RAM (~19–24 ms pause/resume observed) |
-| `hibernate` | `hibernated` | Verified node-local snapshot (`snapshot.mem` + private disk) |
-| `remote` | `remote-hibernated` | Committed immutable sparse zstd checkpoint archive in S3 `checkpointStore` |
+| `resident` | `paused` | Paused VM in host memory |
+| `hibernate` | `hibernated` | Snapshot of guest memory and private disk on the node |
+| `remote` | `remote-hibernated` | Checkpoint archive in the configured S3 `checkpointStore` |
+
+Choose one suspension command for a running sandbox:
 
 ```sh
-# CLI (automatically generates & records a private operation receipt)
-cellglen sandbox pause "$SID"
-cellglen sandbox hibernate "$SID" --level remote
-cellglen sandbox resume "$SID"
+cellglen sandbox pause "$SID"                         # Resident
+cellglen sandbox hibernate "$SID"                    # Node-local
+cellglen sandbox hibernate "$SID" --level remote      # Requires checkpointStore
 ```
 
-Via REST (`X-API-KEY`), send `POST /v1/sandboxes/{id}/suspend` with `{"level":"resident|hibernate|remote","operationID":"<unique-id>"}` and `POST /v1/sandboxes/{id}/resume` with `{"operationID":"<unique-id>"}`. Persist each `operationID` before dispatch and use a fresh ID for each cycle.
+Then run `cellglen sandbox resume "$SID"` to resume without extending the lease. The CLI saves a private operation receipt before dispatch. For the native API use `POST /v1/sandboxes/{id}/suspend` with `level` and `operationID`, and `POST /v1/sandboxes/{id}/resume` with `operationID`. Both require `X-API-KEY` and return `200` on success. Save the operation ID before sending, use a fresh one for each new operation, and reuse it with the exact same request when recovering a lost reply.
 
-Key invariants:
-- **Same identity & lease**: resume restores the exact SID, `envdAccessToken`, guest PIDs/RAM/disk, and original `endAt`. It never creates a replacement sandbox or extends the lease; a sandbox whose lease expires while suspended is cleaned up normally.
-- **Explicit resume only**: `connect` returns `409` while suspended; data traffic never wakes a suspended sandbox, and there is no cross-node same-SID takeover.
-- **Sensitive RAM & retention**: local captures (`worker.home/snapshots/<id>/snapshot.mem`) and S3 remote-hibernate archives contain guest memory and can hold tokens or secrets. S3 archives remain after resume, deletion, or expiry (no shared GC in v0.1.0); file removal is not secure erasure.
-- **Journal compatibility**: node execution journals are versioned with no automatic migration from older pre-v0.1.0 formats; see [upgrades](../operations/upgrades.md).
+Resume preserves the sandbox ID, token, guest PIDs, memory, disk, and `endAt`. An expired suspended sandbox cannot be resumed, and no other node can take over the same ID.
+
+Management connect also resumes any of the three suspended states. The only registered connect route is `POST /v2/sandboxes/{id}/connect`; there is no unversioned or `/v1` alias. It returns `200` when already running and `201` after resume, with a handle for the same sandbox. With no timeout the lease is unchanged; a supplied timeout can extend it after resume. `memory: false` returns `400`; omit `memory` or send `true`. Data requests never wake a suspended sandbox.
+
+Local hibernation snapshots and remote-hibernation archives can contain guest secrets. Remote archives are not automatically removed on resume, deletion, or expiry. See [checkpoint retention](../guides/checkpoints.md#retention-and-cleanup).
 
 ## Disconnect, abort, kill, and delete are different
 
 | Action | Effect | Remaining responsibility |
 | --- | --- | --- |
-| Stream `disconnect()` / `AbortSignal` | Ends client stream subscription | Guest process may still be running; retain PID and SID |
-| `commands.kill(pid)` / `pty.kill(pid)` | Signals the tracked guest process | Check exit/PID + start ticks when settlement matters; does not guarantee cleanup of escaped descendants |
-| `sandbox.kill()` / `DELETE /sandboxes/{id}` | Revokes active streams and removes the sandbox via its owning node | API `204` is normal client completion; physical host zero is a separate node/operator check |
-| `cellglen node drain` | Stops new placement on the node | Existing sandboxes and accepted/UNKNOWN custody stay owned on that node |
-
-Firecracker termination monitors the full original thread group via `pidfd`—slot and jail custody are not released until whole-group exit is observed.
+| Stream `disconnect()` / `AbortSignal` | Ends the client subscription | The process can keep running until it exits, is killed, or reaches its Start deadline |
+| `commands.kill(pid)` / `pty.kill(pid)` | Signals the tracked guest process | Check its exit if you need confirmation that it has stopped |
+| `sandbox.kill()` / `DELETE /sandboxes/{id}` | Revokes active streams and removes the sandbox through its execution node | `204` confirms completion |
+| `cellglen node drain ID` | Stops new placement on the node | Does not migrate or delete existing sandboxes |
 
 ## Lost replies and outcome uncertainty
 
-Standard management errors return `{"code": <http-status>, "message": "..."}`. Create intents and `202` checkpoint descriptors use their own outcome envelopes.
+Standard management errors return a numeric `code` and a `message`. Create intents and `202` checkpoint responses have separate result formats.
 
 | HTTP status | Meaning | Safe action |
 | --- | --- | --- |
-| `400` / `401` / `403` | Invalid request or credentials | Fix input or authority before retrying |
-| `409` | Operation in flight, suspended state, or identity/policy conflict | Inspect the existing identity; do not create a substitute |
-| `502` ("outcome unknown") | Request may have reached execution | Retain original SID/operation ID; never replay ordinary create |
-| `503` | Service/capacity/evidence unavailable | Check diagnostics/admission; avoid blind create loops |
-| `202` | Accepted or unknown continuation descriptor (not `ready`) | Persist the full returned descriptor before polling/continuing |
+| `400` / `401` / `403` | Invalid input, authentication failure, or refused access | Correct the request before trying again |
+| `409` | Operation or state conflict, or required runtime metadata unavailable | Inspect the original sandbox; do not create a replacement |
+| `502` with `outcome unknown` | The operation may have reached the execution node | Keep the original sandbox and operation IDs if known; do not repeat ordinary create |
+| `503` | Service or capacity unavailable | Check the service and node admission before trying again |
+| `202` | Work is accepted or unresolved; this is not a ready sandbox | Save the returned descriptor and follow that operation's recovery instructions |
 
-If an ordinary create reply is lost without a returned SID, retain your correlation metadata and inspect via `cellglen diagnostics`—an absent row in `sandbox list` does not rule out pending or uncertain acceptance.
+If an ordinary create reply is lost without a returned ID, keep the metadata you sent and use [node diagnostics](../reference/api.md#diagnostics) to investigate. A missing list entry does not show that creation failed.
 
-## Management outage vs. data continuity
+<a id="management-outage-vs-data-continuity"></a>
 
-An existing SDK handle already knows its `sandboxID`, `envdAccessToken`, and `sandboxUrl`. Through a standalone `data-gateway`, that handle keeps working during a controller or PostgreSQL outage until the node-journal `endAt` expires. New creates, `Sandbox.connect`, listing, and deletion still require the controller.
+## Data access during a management outage
+
+An existing handle contains the sandbox ID, access token, and data origin. A standalone data gateway can still forward requests if the controller or PostgreSQL is down, as long as the gateway and owning node are reachable and the sandbox remains running and unexpired. Management calls such as create, connect, list, and delete still require the controller.
 
 ## What capture and restore preserve
 
-Explicit snapshot capture (`cellglen snapshot create` / `POST /v1/sandboxes/{id}/snapshots`) freezes the VM, captures RAM + private disk, and thaws the source. Restoring that snapshot—locally or via a published shared checkpoint—creates a **new `sandboxID`**, rotates `envdAccessToken`, applies a new requested lifetime, and resumes captured guest processes. (By contrast, [explicit suspension](#explicit-same-node-suspension) keeps the same SID, token, and lease.)
+Snapshot capture (`cellglen snapshot create SID` or `POST /v1/sandboxes/{id}/snapshots`) freezes the guest, captures memory and private disk, and resumes the source before reporting success. Restoring a snapshot or published checkpoint resumes captured guest processes under a **new sandbox ID**, with a new access token and its own lease. This is different from [resuming a suspended sandbox](#explicit-same-node-suspension).
 
-For Firecracker restores, automatic rollback ends immediately before `/unfreeze`. A lost thaw reply or post-thaw failure retains the guest, binding, and admission as UNKNOWN (`cleanupComplete=false`) until explicitly deleted by exact SID—reconciliation never replays restore or invents a new lifetime.
+A failed or lost restore reply does not prove that the restored workload never ran. If the outcome is uncertain, retain the returned identity or correlation details for inspection; do not create a replacement to test the result. See [checkpoint recovery](../guides/checkpoints.md).
 
-External `/dataset` objects, policy databases, and node metadata are outside VM captures; back them up separately per [backup and recovery](../operations/backup-and-recovery.md).
+External `/dataset` objects, controller databases, and node metadata are not part of VM snapshots. See [backup and recovery](../operations/backup-and-recovery.md).
 
 ## Related references
 
 - [HTTP API reference](../reference/api.md)
 - [E2B SDK compatibility](../reference/compatibility.md)
 - [Troubleshooting and recovery](../operations/troubleshooting.md)
+- [Upgrades](../operations/upgrades.md)

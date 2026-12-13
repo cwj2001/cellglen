@@ -7,14 +7,14 @@ config:
 ---
 flowchart TD
     accTitle: Choose observation or recovery without replay
-    accDescr: Conceptual operator decisions, not API states. A known failure permits correcting its established cause. An unknown original outcome requires observing the same owner and original identity while preserving resources, never replaying it. A separately established recovery need selects stopped paired metadata transfer or committed Full restore with a new sandbox identity and separately recovered external data. Established results still require independent guest, policy and resource checks.
+    accDescr: Correct the known cause of a confirmed failure. If the outcome is unknown, observe the same ID and preserve the original state rather than replaying the request. For node metadata recovery, restart within the same boot with the original state intact, or replace the node. For guest state recovery, restore a published checkpoint on a compatible node. The restored sandbox has a new ID and token; recover external datasets separately.
     outcome("Outcome<br/>known?")
-    unknown["Observe<br/>same ID<br/>Keep custody<br/>No replay"]
+    unknown["Observe<br/>same ID<br/>Preserve state<br/>No replay"]
     recovery("Recovery<br/>needed?")
     known["Fix proven<br/>cause"]
     domain("Which<br/>state?")
-    metadata["Metadata<br/>Stop pool<br/>Paired restore"]
-    full["Guest state<br/>Committed Full<br/>New SID<br/>New token"]
+    metadata["Metadata<br/>Same-boot restart<br/>or replace node"]
+    full["Guest state<br/>Published checkpoint<br/>New SID<br/>New token"]
     outcome -->|No| unknown
     outcome -->|Yes| recovery
     recovery -->|No| known

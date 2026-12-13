@@ -1,10 +1,10 @@
 flowchart TD
     accTitle: Private disk and read-only dataset boundaries
-    accDescr: A request selects a configured binding or explicit none. A binding uses operator-owned TLS, destination and credential configuration to mount external S3 read-only at dataset. Both choices have private working disk. None supplies no business S3 mount or credentials; private writes do not update S3.
+    accDescr: A request selects a configured binding or explicit none. A binding uses operator-owned TLS, destination and credential configuration to mount external S3 read-only at /dataset. Both choices have private working disk at /home/user. None supplies no business S3 mount or credentials; private writes do not update S3.
     select{"Create storage selection"} --> none["none<br/>No business S3 credentials"]
     select --> binding["Configured binding ID"]
     binding --> trusted["Trusted node configuration<br/>TLS, destination, credentials"]
     trusted --> mount["Guest /dataset<br/>Read-only mount"]
     mount -->|Read only| s3["External S3 objects"]
-    none --> disk["Private guest disk<br/>Working files in /tmp"]
+    none --> disk["Private guest disk<br/>Working files in /home/user"]
     binding --> disk

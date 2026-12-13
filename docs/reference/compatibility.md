@@ -1,106 +1,81 @@
 # Compatibility
 
-CellGlen runs **Firecracker + jailed `vmm-helper` + native pure-Go `cellglen-envd`** on Linux `x86_64` `/dev/kvm`. Match platform binaries, Firecracker, guest kernel, `cellglen-envd`, offline-built templates, geometry, and storage configuration as one coherent deployment set.
+CellGlen runs Firecracker microVMs on Linux `x86_64` hosts with `/dev/kvm`. Deploy matching versions of `cellglen`, `vmm-helper`, and `cellglen-envd`, and use the Firecracker binary and guest kernel pinned by the template.
 
 ## Supported official E2B SDKs and runnable examples
 
-CellGlen supports unmodified official **E2B JavaScript and Python SDKs (v2)** alongside the `cellglen` CLI and HTTP API:
+The repository pins **E2B JavaScript and Python `2.55.0`**. Use Node.js **22+** for JavaScript or TypeScript (`npm install e2b@2.55.0`), or Python 3.11+ for the sync and async examples (`pip install e2b==2.55.0`). Point the SDK's management and data origins at your own deployment and trust its CA.
 
-- **JavaScript / TypeScript (`npm install e2b`, Node.js 20+)** — [`docs/examples/first-sandbox.mjs`](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox.mjs)
-- **Python (`pip install e2b`, Python 3.11+, sync & async)** — [`docs/examples/first-sandbox.py`](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox.py) and [`docs/examples/first-sandbox-async.py`](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox-async.py)
-- **Live 7-stage security demo** — [`examples/zero-trust-demo/`](https://github.com/cwj2001/cellglen/blob/main/examples/zero-trust-demo/README.md) (Python 3.11+ standard library only)
-
-*Verified in CI and on real Firecracker KVM against the official E2B SDK v2.x series.*
+- [First sandbox quickstart](../getting-started/quickstart.md) and [command examples](../guides/commands-and-files.md).
+- [JavaScript compatibility runner](https://github.com/cwj2001/cellglen/blob/main/validation/sdk/e2b-compat.mjs) and [Python validation suite](https://github.com/cwj2001/cellglen/blob/main/validation/sdk-python/README.md) for runnable coverage. The matrix describes implemented behavior, not a claim that every method is tested in CI or across other SDK versions.
 
 ## JS and Python E2B SDK per-method support matrix
 
-| Status | Meaning |
-| --- | --- |
-| **Real-VM Verified** | Exercised on live Firecracker KVM with jailed `vmm-helper` and native `cellglen-envd` with independent zero-residue cleanup. |
-| **Partial / Semantic Diff** | Implemented and live-verified with an explicit, documented behavioral difference relative to E2B Cloud. |
-| **Planned (v0.2+)** | Not implemented in v0.1.0; tracked on [`ROADMAP.md`](https://github.com/cwj2001/cellglen/blob/main/ROADMAP.md). |
-| **Out of Scope** | Cloud/business-layer surface (teams, billing, IAM, webhooks) owned above CellGlen's infrastructure layer. |
-
 ### Sandbox lifecycle and management
 
-| Capability | JavaScript (`e2b` v2) | Python (`e2b` v2, sync & async) | Notes and verified boundaries |
+| Capability | JavaScript | Python | CellGlen behavior |
 | --- | --- | --- | --- |
-| Create sandbox | `Sandbox.create()` — **Real-VM Verified** | `Sandbox.create()` / `AsyncSandbox.create()` — **Real-VM Verified** | Non-idempotent; set `retries: 0` (and `E2B_CONNECTION_RETRIES=0` in Python before import). Supports multi-template `templateID`, `timeout`, `metadata`, `envVars`, and no-op `lifecycle: { onTimeout: "kill", autoResume: false }`. Omitting `template` sends `templateID: "base"`—pass `template="python"` when bootstrapped with `--preset python`. `storageMode: "none"` is a CellGlen REST extension (and default via `defaultStorageMode: "none"`). |
-| Connect to running or paused sandbox | `Sandbox.connect()` — **Real-VM Verified** | `Sandbox.connect()` / `AsyncSandbox.connect()` — **Real-VM Verified** | Connects to running sandboxes (`200`) and automatically resumes `paused` / `hibernated` / `remote-hibernated` sandboxes (`201`) preserving exact SID, token, and guest memory. Omitted timeout is read-only; explicit timeout is extend-only; filesystem-only `memory: false` override rejected (`400`). |
-| Check running status | `sandbox.isRunning()` — **Real-VM Verified** | `sandbox.is_running()` / `AsyncSandbox.is_running()` — **Real-VM Verified** | Calls data-plane `GET /health` on port `49983`; returns `true` (`204`) while running and `false` (`502` after token verification) when stopped, expired, or paused, while keeping `401` for invalid tokens. |
-| Inspect sandbox | `Sandbox.getInfo()` — **Real-VM Verified** | `Sandbox.get_info()` / `AsyncSandbox.get_info()` — **Real-VM Verified** | Returns `sandboxID`, `templateID`, `envdVersion`, `state`, `startedAt`, `endAt`, `metadata`, `allowInternetAccess`, `network` (including sanitized `rules` hosts), `volumeMounts`, and public `egress`. |
-| List sandboxes | `Sandbox.list()` — **Real-VM Verified** | `Sandbox.list()` / `AsyncSandbox.list()` — **Real-VM Verified (Partial / Semantic Diff)** | Supports `limit`, `order`, `state`, `metadata`, `startedAfter`, `template`, `nextToken`; returns `X-Next-Token` and `X-Total-Running`. Official Python's `SandboxState` enum only accepts `running` and `paused`, so pass `SandboxQuery(state=[SandboxState.RUNNING])` (or `[RUNNING, PAUSED]`) whenever `hibernated` / `remote-hibernated` sandboxes exist. |
-| Extend lease timeout | `Sandbox.setTimeout()` — **Real-VM Verified (Partial / Semantic Diff)** | `Sandbox.set_timeout()` / `AsyncSandbox.set_timeout()` — **Real-VM Verified (Partial / Semantic Diff)** | Extend-only journal commit (`endAt = max(endAt, now + timeout)`), never shortens or revives expired sandboxes; confirmed extension re-arms active HTTP streams. |
-| Delete sandbox | `Sandbox.kill()` — **Real-VM Verified** | `Sandbox.kill()` / `AsyncSandbox.kill()` — **Real-VM Verified** | Exact-ID deletion (`DELETE /sandboxes/{id}`); terminates active HTTP/Connect streams in **3–15 ms**. API absence and host physical reclamation remain separate observations. |
-| Pause, snapshots & fork | `Sandbox.pause()`, `createSnapshot()`, `listSnapshots()`, `Sandbox.create(snapshotId)`, `deleteSnapshot()`, `fork()` — **Real-VM Verified** | `Sandbox.pause()` / `beta_pause()`, `create_snapshot()`, `list_snapshots()`, `delete_snapshot()`, `fork()` — **Real-VM Verified** | Full E2B v2.55+ pause (`POST /sandboxes/{id}/pause` -> `204`/`409`), snapshot CRUD (`POST /sandboxes/{id}/snapshots`, `GET /snapshots`, `DELETE /templates/{id}`), snapshot boot (`POST /v2/sandboxes` with snapshot ID), and parallel `POST /sandboxes/{id}/fork` (`1..20` clones). Explicit `hibernate` / `remote` tiers and S3 checkpoints remain available via CellGlen REST (`/v1/sandboxes/{id}/suspend`, `/v1/checkpoints`) and `cellglen` CLI. Auto-pause on timeout (`onTimeout: "pause"`) remains rejected (`400`). |
-| Guest port URL (`getHost`) / WebSocket / TCP | `sandbox.getHost()` — **Planned (v0.2+)** | `sandbox.get_host()` — **Planned (v0.2+)** | Default data plane is `envd` port `49983`. Operator-declared guest HTTP ports are supported via authenticated data headers ([application HTTP](../guides/application-http.md)), not raw TCP/WebSocket or `getHost`. |
-| Guest metrics | `sandbox.getMetrics()` — **Real-VM Verified** | `sandbox.get_metrics()` — **Real-VM Verified** | `GET /sandboxes/{sandboxID}/metrics` proxies guest `cellglen-envd /metrics` into E2B `SandboxMetric[]` (`cpuCount`, `cpuUsedPct`, `memTotal`, `memUsed`, `memCache`, `diskTotal`, `diskUsed`). Fleet-wide `GET /sandboxes/metrics` returns `501`. |
-| Templates discovery | `Template.exists()`, `GET /v2/templates` — **Real-VM Verified** | `Template.exists()`, `GET /v2/templates` — **Real-VM Verified** | Lists configured node templates and checks template/snapshot existence via `GET /templates/aliases/{alias}`. Remote Dockerfile builds (`POST /v3/templates`) return `501` (use `cellglen template build`). |
-| Create intents & S3 checkpoints | CellGlen REST / `cellglen` CLI — **Real-VM Verified** | CellGlen REST / `cellglen` CLI — **Real-VM Verified** | CellGlen extensions (`/v1/create-intents`, `/v1/snapshots`, `/v1/checkpoints`); not upstream E2B SDK methods. |
+| Create | `Sandbox.create()` | `Sandbox.create()` / `AsyncSandbox.create()` | Non-idempotent. Disable retries and do not replay after a lost reply. Pass the configured template explicitly, for example `python` after `up --preset python`. Native `egress` and `storageMode` are raw HTTP options. |
+| Connect | `Sandbox.connect()` | `Sandbox.connect()` / `AsyncSandbox.connect()` | Management connect returns `200` when already running or `201` after resuming a paused, hibernated, or remote-hibernated sandbox. It preserves the sandbox ID and access token. Omitting the timeout preserves the lease, not the suspended state. A supplied timeout is extend-only. `memory: false` (JS `onResume: 'reboot'`) is rejected with `400`. Data traffic never wakes a sandbox. |
+| Check running status | `isRunning()` | `is_running()` | Uses authenticated `GET /health` on guest port `49983`. SDKs treat `502` from this health check as not running; invalid credentials are not a running-state result. |
+| Inspect | `getInfo()` | `get_info()` | Raw HTTP returns `sandboxID`, `templateID`, `network`, `volumeMounts`, and native `egress`. JavaScript projects `sandboxId` and `templateId`, includes `network` and `volumeMounts`, and does not expose custom `egress`. The HTTP `network.rules` view contains host patterns but no header values. Python has the same state and `envdVersion` parsing limits as listing. |
+| List | `Sandbox.list()` | `Sandbox.list()` / `AsyncSandbox.list()` | Raw list supports filters including template and state, and pagination. Python only parses `running` and `paused` and requires `envdVersion`. Use raw HTTP for hibernated states (`hibernated`, `remote-hibernated`) or suspended records without `envdVersion`. A `running` filter avoids both cases. |
+| Extend timeout | `setTimeout()` | `set_timeout()` | Extend-only: `endAt = max(endAt, now + timeout)`. It cannot shorten the lease or revive an expired sandbox. |
+| Delete | `kill()` | `kill()` | Removes that sandbox ID and revokes its active data streams. |
+| Pause | `pause()` (`betaPause()` alias) | `pause()` (`beta_pause()` alias) | `POST /sandboxes/{id}/pause` returns `204` after pausing or `409` if already suspended. Explicit pause is separate from automatic pause on timeout, which is not supported. |
+| Snapshot and fork | `createSnapshot()`, `listSnapshots()`, `Sandbox.create(snapshotId)`, `deleteSnapshot()`, `fork()` | `create_snapshot()`, `list_snapshots()`, `Sandbox.create(snapshot_id)`, `delete_snapshot()`, `fork()` | Full snapshots only. Snapshot creation is `POST /sandboxes/{id}/snapshots`, listing is `GET /snapshots`, and removal is `DELETE /templates/{templateID}`. `POST /sandboxes/{id}/fork` returns per-fork results; some forks can fail. Restores and forks use new sandbox identities. |
+| Guest metrics | `getMetrics()` | `get_metrics()` | `GET /sandboxes/{id}/metrics` returns one current guest sample or an empty array while suspended. `GET /sandboxes/metrics` is not implemented (`501`). |
+| Template discovery | `Template.exists()` | `Template.exists()` | `GET /v2/templates` lists observed templates; alias lookup checks an observed template ID or ready snapshot ID. Build templates ahead of use with `cellglen template build`; `POST /v3/templates` returns `501`. |
 
 ### Commands, processes, and PTY
 
-| Capability | JavaScript (`e2b` v2) | Python (`e2b` v2, sync & async) | Notes and verified boundaries |
+| Capability | JavaScript | Python | CellGlen behavior |
 | --- | --- | --- | --- |
-| Run foreground & background commands | `commands.run()` — **Real-VM Verified** | `commands.run()` — **Real-VM Verified** | Separate stdout/stderr/exit code, `stdin: false`, and nonzero `CommandExitError`/`CommandExitException`. Matching upstream E2B, `Start` enforces `Connect-Timeout-Ms` (default 60 s); pass `timeoutMs: 0` (JS) / `timeout=0` (Python) for long-lived background commands. Active streams terminate in **3–15 ms** on expiry or delete. |
-| Process attach, list & kill | `commands.connect()`, `sendStdin()`, `list()`, `kill()` — **Real-VM Verified** | `commands.connect()`, `send_stdin()`, `list()`, `kill()` — **Real-VM Verified** | Process attach delivers fresh output only (no history replay) and does not guarantee escaped-descendant containment. |
-| Close stdin EOF | `commands.closeStdin()` / `handle.closeStdin()` — **Real-VM Verified** | `commands.close_stdin()` / `handle.close_stdin()` — **Real-VM Verified** | Supported by native `cellglen-envd` (`process.Process/CloseStdin`) and live-verified across JS, Python sync/async, and `cellglen exec run --input`. |
-| PTY sessions | `pty.create()`, `sendInput()`, `resize()`, `connect()`, `kill()` — **Real-VM Verified** | `pty.create()`, `send_stdin()`, `resize()`, `connect()`, `kill()` — **Real-VM Verified** | Create, I/O (including UTF-8), live `resize` (`stty size`), reconnect, and termination are live-verified on Firecracker KVM for JS and Python (sync & async). Matching upstream E2B, pass `timeoutMs: 0` / `timeout=0` for PTY sessions exceeding the 60 s default timeout. |
-| Git helper | `sandbox.git.*` — **Real-VM Verified** | `sandbox.git.*` — **Real-VM Verified** | Client-side wrapper over `commands.run`; works out of the box with all `--preset` templates (`git` preinstalled). |
+| Run commands | `commands.run()` | `commands.run()` | Supports foreground and background execution. The SDK's default Start timeout is 60 seconds and sets a guest process deadline. Use `timeoutMs: 0` (JS) or `timeout=0` (Python) to omit that deadline for long-lived processes. The sandbox lease still applies. |
+| Attach, list, send input, close stdin, or kill | `commands.connect()`, `list()`, `sendStdin()`, `closeStdin()`, `kill()` | `commands.connect()`, `list()`, `send_stdin()`, `close_stdin()`, `kill()` | Attach receives new output only. Disconnecting a stream is not the same as killing the process; a Start deadline can still terminate it. |
+| PTY | `pty.create()`, `sendInput()`, `resize()`, `connect()`, `kill()` | `pty.create()`, `send_stdin()`, `resize()`, `connect()`, `kill()` | Supports interactive input, resize, and reattachment. A Start timeout also applies to PTY processes. |
 
 ### Filesystem and directory watch
 
-| Capability | JavaScript (`e2b` v2) | Python (`e2b` v2, sync & async) | Notes and verified boundaries |
+| Capability | JavaScript | Python | CellGlen behavior |
 | --- | --- | --- | --- |
-| Read & write files | `files.read()`, `files.write()`, `writeFiles()` — **Real-VM Verified** | `files.read()`, `files.write()`, `write_files()` — **Real-VM Verified** | Token-authenticated `envd` HTTP `/files`, including `application/octet-stream` streaming uploads, `gzip` transfers, and `X-Metadata-*` attributes. In-place writes can expose partial bytes if interrupted; no atomic replace, fsync, or append contract. |
-| Metadata & existence | `files.getInfo()`, `files.exists()` — **Real-VM Verified** | `files.get_info()`, `files.exists()` — **Real-VM Verified** | Verified via `filesystem.Filesystem/Stat` across regular files, mode-0 empty files, directories, and missing paths. |
-| Directory lifecycle | `files.makeDir()`, `list()`, `rename()`, `remove()` — **Real-VM Verified** | `files.make_dir()`, `list()`, `rename()`, `remove()` — **Real-VM Verified** | Verified live across JS and Python sync/async. |
-| Directory watch | `files.watchDir()` (streaming) — **Real-VM Verified** | Sync `files.watch_dir()` (polling) & async `files.watch_dir()` (streaming) — **Real-VM Verified** | Verified live with kernel `inotify` start/stop proof, including `recursive` and `includeEntry` on local paths. Do not rely on watch for `/dataset` S3 mounts; advisory (not lossless/globally ordered). |
-| Signed file URLs (no token header) | `downloadUrl()`, `uploadUrl()` — **Planned (v0.2+)** | `download_url()`, `upload_url()` — **Planned (v0.2+)** | Data plane requires `X-Access-Token`; signature-only URL access is not shipped in v0.1.0. |
+| File I/O | `files.read()`, `files.write()`, `files.writeFiles()` | `files.read()`, `files.write()`, `files.write_files()` | Uses authenticated `envd` file endpoints. In-place writes may leave partial contents if interrupted; do not assume an atomic replacement. |
+| Metadata and directories | `getInfo()`, `exists()`, `makeDir()`, `list()`, `rename()`, `remove()` | `get_info()`, `exists()`, `make_dir()`, `list()`, `rename()`, `remove()` | Operations run in the guest filesystem. |
+| Directory watch | `files.watchDir()` | `files.watch_dir()` | Use for advisory notifications on local guest paths. Do not rely on it for lossless delivery or for watching the S3 dataset mount. |
 
 ### Egress policy and network selectors
 
-| Capability | JavaScript (`e2b` v2) | Python (`e2b` v2, sync & async) | Notes and verified boundaries |
+| Capability | JavaScript | Python | CellGlen behavior |
 | --- | --- | --- | --- |
-| Default-deny & Internet baseline | `allowInternetAccess: false\|true` — **Real-VM Verified** | `allow_internet_access=False\|True` — **Real-VM Verified** | Default is deny. Host, RFC1918/loopback, and metadata (`169.254.169.254`, `fd00:ec2::254`) remain blocked unless explicitly permitted by operator `protectedAllow`. |
-| IP/CIDR allowlist & denylist | `network: { allowOut, denyOut }` — **Real-VM Verified** | `network={'allow_public_traffic': False, 'allow_out': [...], 'deny_out': [...]}` — **Real-VM Verified** | The official Python E2B SDK defaults `allowPublicTraffic` to `true` when omitted, which CellGlen rejects (`400`); always pass `allow_public_traffic=False`. |
-| Canonical domain & wildcard allowlist | `network: { allowOut: ['api.example.com', '*.cdn.example.com'] }` — **Real-VM Verified** | `network={'allow_public_traffic': False, 'allow_out': ['api.example.com', '*.cdn.example.com']}` — **Real-VM Verified** | Enforced via per-slot node DNS proxy + netlink millisecond `nftables` timeout sets. |
-| Runtime network mutation (`updateNetwork`) | `sandbox.updateNetwork()` (`PUT /sandboxes/{id}/network`) — **Real-VM Verified** | `sandbox.update_network()` (`PUT /sandboxes/{id}/network`) — **Real-VM Verified** | Atomically reloads slot `nftables` (`Generation++`, preserving active `envd` streams), updates guest `/etc/resolv.conf`, and synchronizes or purges the ephemeral broker CA, strictly bounded by the root `/etc/cellglen/vmm-helper.json` ceiling. |
-| Online Secret Vault & `network.rules` header injection | `Secret.create/update/getInfo/list/destroy/fill` + `network.rules` — **Real-VM Verified** | `Secret.*` + `network.rules` — **Real-VM Verified** | Write-only AES-256-GCM encrypted `/secrets` store (SQLite single-host, PostgreSQL multi-node). `${e2b.secrets.<name>}` resolves on the controller and travels over mTLS to host-RAM-only per-sandbox broker sessions (never persisted to worker disk, journals, snapshots, or logs; zeroed on retirement). Unsupported cloud proxy fields (`egressProxy`, `httpsPorts`, `maskRequestHost`) return `400`. |
-| Operator static credential brokering | `egress.credentialRoutes` / `cellglen sandbox create --credential` — **Real-VM Verified** | `egress.credentialRoutes` / `cellglen sandbox create --credential` — **Real-VM Verified** | Zero-sidecar selective-SNI TLS brokering with `0600` `secretFile` routes, `cg_ph_...` placeholders, `SNI==Host` + cross-route `403` + no-redirect invariants, and snapshot zero-secret CA rotation/purge ([guide](../guides/credentials.md)). |
-| Forensic egress audit | `cellglen -o json egress audit` / REST — **Real-VM Verified** | `cellglen -o json egress audit` / REST — **Real-VM Verified** | Privilege-dropped NFLOG + `broker:<route>` audit (`allow`/`deny`, protocol, destination, policy digest, `ruleID`, `observedCount`, drop/gap counters). |
+| Create-time egress | `allowInternetAccess`, `network.allowOut`, `network.denyOut`, `network.rules` | `allow_internet_access`, `network` with `allow_out`, `deny_out`, `rules` | Default deny; IP/CIDR, exact domains, and subdomain wildcards are bounded by the node's policy. When passing a Python create network object, set `allow_public_traffic=False`; the generated SDK model defaults to `true`, which the API rejects. |
+| Replace running policy | `updateNetwork()` | `update_network()` | `PUT /sandboxes/{id}/network` returns `204` and replaces selectors and dynamic rules. Omitted fields are cleared. The node ceiling still applies. |
+| Vault values | `Secret` | `Secret` / `AsyncSecret` | `/secrets` accepts values but only returns metadata. Use a deployment-bound SDK client or explicit CellGlen connection options. A rule resolved for a running sandbox uses the value from when the rule was applied. Reapply the complete policy to activate a rotated value. |
+| Static credential routes | Raw HTTP or CLI | Raw HTTP or CLI | Use native `egress.credentialRoutes` or `cellglen sandbox create --credential`. These are operator-defined routes backed by private host files, separate from the encrypted vault. |
+
+The broker injects upstream credentials on the execution host and does not insert vault values into guest configuration or snapshot metadata. An upstream response can still return an injected value to the guest, where it may be captured in RAM, files, or snapshots. Protect all captures as sensitive material. The broker returns upstream redirects to the guest rather than following them with credentials.
 
 ### Separate extensions and out-of-scope cloud surfaces
 
-| Surface | Status | Boundary |
-| --- | --- | --- |
-| Code Interpreter (`@e2b/code-interpreter` / `e2b-code-interpreter`) | **Planned (v0.2+)** | Separate extension package; shell commands do not qualify kernel contexts or MIME outputs. |
-| Remote workspace volumes (ST1: S3 RW, JuiceFS, POSIX/NFS) | **Planned (v0.2.0)** | v0.1.0 supports operator-configured strict-TLS read-only S3 bindings or `storageMode: "none"`. |
-| Desktop / Browser SDKs, teams, billing, cloud IAM, webhooks | **Out of Scope** | Belong in the application/product layer above CellGlen. |
+| Surface | Boundary |
+| --- | --- |
+| Guest port URLs, WebSocket, TCP | SDK `getHost()` / `get_host()` URLs are not supported. Operator-declared guest HTTP ports are available through [authenticated data-plane forwarding](../guides/application-http.md), not general WebSocket or TCP forwarding. |
+| Signed file URLs | `downloadUrl()` / `uploadUrl()` (Python `download_url()` / `upload_url()`) are not supported as token-free access. Sandbox data requests require the access token header. |
+| Create intents and S3 checkpoints | CellGlen extensions documented in the [HTTP API](api.md); not methods of the upstream SDKs. |
+| Code Interpreter and writable remote volumes | Planned. Shell commands are not a Code Interpreter API. Current storage supports private disks and optional read-only S3 dataset bindings. |
+| Teams, billing, cloud IAM, webhooks, desktop and browser SDKs | Outside the supported surface. |
 
-## Observed single-host KVM receipts
+<a id="observed-single-host-kvm-receipts"></a>
 
-Observed on a **single Linux `x86_64` `/dev/kvm` development host** running Firecracker with jailed `vmm-helper` and native `cellglen-envd`:
+## Single-host measurements
 
-- Template-restore sandbox create (cold, no warm pool): **~600–690 ms P50**
-- Resident pause / resume: **~19–24 ms P50** (exact guest PID and memory preserved)
-- Local hibernate / resume: **~1.27 s hibernate / ~0.8 s resume**
-- Remote S3 hibernate / resume: **~4.7–5.3 s hibernate / ~2.35–2.44 s resume**
-- Active HTTP/Connect stream cutoff on delete/expiry: **3–15 ms**
-- Ext4 disk & inode `ENOSPC` containment + `503` overcommit refusal, per-slot DNS proxy + subsecond netlink TTL expiry + transparent selective-SNI credential brokering + NFLOG/broker audit, multi-template catalogs, JS & Python (sync & async) PTY, and 7-stage security demo: **all live-verified**.
-
-These are observed single-host engineering measurements — **not** multi-node fleet capacity, bare-metal throughput, or SLA commitments.
+See [benchmarks and sizing](../operations/benchmarks.md) for measured workloads and host details. Measurements are not latency or fleet-capacity guarantees.
 
 ## Deployment and storage choices
 
-| Area | v0.1.0 behavior |
+| Area | Behavior |
 | --- | --- |
-| **Controller & policy store** | Single-host local mode uses embedded SQLite (`dataDir/policy.sqlite`, zero PostgreSQL); multi-node mode uses PostgreSQL and supports active-active controller replicas via `cellglen cluster controller-bundle`. Automated controller failover and readiness probes are planned for v0.2.0. |
-| **Data gateways** | Optional standalone `data-gateway` with pinned node incarnations and data-only mTLS role. Active handles survive controller outages until `endAt`; no automatic owner relocation. |
-| **Sandbox lifetime** | `endAt = max(endAt, now + timeout)` via node-journal commit; exact operation replay and conflict handling per [lease API](api.md#lease-extension-and-operation-identity). |
-| **Explicit suspension** | `resident`, `hibernate`, and `remote` complete as `paused`, `hibernated`, and `remote-hibernated`. Resume preserves exact SID/token/owner/ports and original `endAt` on the same node. |
-| **Full recovery** | Receipt-bound sparse zstd checkpoint archives restore to compatible receivers with identical Firecracker/kernel/`cellglen-envd`/geometry and allowed ports/egress ceiling. No incremental transport or shared GC in v0.1.0. |
-| **Physical limits** | CPU/RAM admission, optional delegated cgroup v2 `runtimeCPU`, and optional hard ext4 private disk bytes, guest/host inodes, and host cache quotas (`nodeResources.disk`). Controller-host capacity protection and disk I/O bandwidth caps remain outside v0.1.0. |
-| **Journal & upgrades** | Node execution journals are versioned with no automatic migration from pre-v0.1.0 formats. Upgrade controller, nodes, and helper together during a drained maintenance window; see [upgrades](../operations/upgrades.md). |
-
-For current release scope and v0.2+ plans, see [Project status](limits.md) and [`ROADMAP.md`](https://github.com/cwj2001/cellglen/blob/main/ROADMAP.md).
+| Placement and readiness | Remote placement filters for template availability and fresh node observations. Controller `GET /readyz` distinguishes readiness from admission during a drain. It does not provide automated failover. |
+| Policy store | Single-host local mode can use SQLite. Multi-node mode uses PostgreSQL. Replica bundles include the shared vault key so controllers can decrypt `/secrets` entries consistently. |
+| Data gateway | The optional gateway uses data-role mTLS and pinned node identities. Existing handles can still reach their node without the controller, subject to the lease. There is no automatic relocation. |
+| Checkpoint restore | A compatible receiver needs matching Firecracker, kernel, `envd`, and VM geometry, plus the required ports and egress policy. There is no incremental transport or shared garbage collection. |
+| Upgrades | Use matching component versions and a drained maintenance window. See [upgrades](../operations/upgrades.md) and [project status](limits.md). |
