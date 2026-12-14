@@ -447,35 +447,55 @@ func (a *Agent) egressAuditCommand(ctx context.Context, q command, owner *core.E
 
 func (a *Agent) pollEgressCounters(ctx context.Context, helper, id string, slot int, receipt firecracker.NetworkReceipt) {
 	r := a.egressAudit
-	ticker := time.NewTicker(30 * time.Second)
+	// Spread the first poll across the first 30s period (1s..30s) so parallel
+	// startup reattachments do not herd on counterSlots without delaying any
+	// slot's baseline past the original 30s interval.
+	const period = 30 * time.Second
+	offset := slot % 30
+	if offset < 0 {
+		offset += 30
+	}
+	firstDelay := time.Duration(offset+1) * time.Second
+	timer := time.NewTimer(firstDelay)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return
+	case <-timer.C:
+	}
+	ticker := time.NewTicker(period)
 	defer ticker.Stop()
 	var tracker nflog.CounterTracker
 	for {
+		a.pollEgressCounterOnce(ctx, r, &tracker, helper, id, slot, receipt)
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
-		select {
-		case r.counterSlots <- struct{}{}:
-		default:
-			r.store.Loss("counter_busy", 0, time.Now())
-			continue
-		}
-		read, cancel := context.WithTimeout(ctx, 3*time.Second)
-		snapshot, err := firecracker.ReadAuditCounters(read, helper, id, slot, receipt)
-		cancel()
-		<-r.counterSlots
-		if err != nil {
-			r.store.Loss("counter_unavailable", 0, time.Now())
-			continue
-		}
-		denied, suppressed, unknown := tracker.Delta(snapshot)
-		if unknown {
-			r.store.Loss("counter_discontinuity", 0, snapshot.ObservedAt)
-			continue
-		}
-		r.store.Loss("denied_packets", denied, snapshot.ObservedAt)
-		r.store.Loss("suppressed", suppressed, snapshot.ObservedAt)
 	}
+}
+
+func (a *Agent) pollEgressCounterOnce(ctx context.Context, r *egressAuditRuntime, tracker *nflog.CounterTracker, helper, id string, slot int, receipt firecracker.NetworkReceipt) {
+	select {
+	case r.counterSlots <- struct{}{}:
+	default:
+		r.store.Loss("counter_busy", 0, time.Now())
+		return
+	}
+	read, cancel := context.WithTimeout(ctx, 3*time.Second)
+	snapshot, err := firecracker.ReadAuditCounters(read, helper, id, slot, receipt)
+	cancel()
+	<-r.counterSlots
+	if err != nil {
+		r.store.Loss("counter_unavailable", 0, time.Now())
+		return
+	}
+	denied, suppressed, unknown := tracker.Delta(snapshot)
+	if unknown {
+		r.store.Loss("counter_discontinuity", 0, snapshot.ObservedAt)
+		return
+	}
+	r.store.Loss("denied_packets", denied, snapshot.ObservedAt)
+	r.store.Loss("suppressed", suppressed, snapshot.ObservedAt)
 }

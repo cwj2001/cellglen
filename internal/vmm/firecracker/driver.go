@@ -348,7 +348,15 @@ func (d *Driver) statusSlot(ctx context.Context, id string, slot int) (Status, e
 	return s, nil
 }
 func (d *Driver) Alive(id string) (RunIdentity, bool, error) {
-	s, err := d.status(context.Background(), id)
+	return d.AliveContext(context.Background(), id)
+}
+
+// AliveContext bounds the helper status lookup by the caller's proof lifetime.
+func (d *Driver) AliveContext(ctx context.Context, id string) (RunIdentity, bool, error) {
+	s, err := d.status(ctx, id)
+	if err != nil && ctx.Err() != nil {
+		return RunIdentity{}, false, ctx.Err()
+	}
 	return s.Run, s.Alive, err
 }
 func (d *Driver) Kill(ctx context.Context, id string) error {
@@ -404,6 +412,11 @@ func (d *Driver) helper(ctx context.Context, args ...string) ([]byte, error) {
 
 func (d *Driver) helperInput(ctx context.Context, input []byte, args ...string) ([]byte, error) {
 	command := exec.CommandContext(ctx, "sudo", append([]string{"-n", d.Helper}, args...)...)
+	if len(args) > 0 && args[0] == "status" && ctx.Done() != nil {
+		// A cancelled sudo process may leave a descendant holding the output
+		// pipes. Bound the wait for those pipes as well as the process itself.
+		command.WaitDelay = time.Second
+	}
 	if input != nil {
 		command.Stdin = bytes.NewReader(input)
 	}

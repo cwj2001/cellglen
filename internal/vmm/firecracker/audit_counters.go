@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/egress/nflog"
 )
@@ -32,6 +33,7 @@ func ReadAuditCounters(ctx context.Context, helper, id string, slot int, receipt
 		return result, err
 	}
 	cmd := exec.CommandContext(ctx, "sudo", "-n", helper, "audit-counters", "--id", id, "--slot", strconv.Itoa(slot))
+	cmd.WaitDelay = time.Second
 	cmd.Stdin = bytes.NewReader(data)
 	cmd.Stderr = io.Discard
 	var out counterOutput

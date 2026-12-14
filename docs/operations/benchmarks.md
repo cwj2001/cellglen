@@ -108,6 +108,15 @@ The two-hour mixed-workload run first reached 400 live VMs in 149.2 seconds with
 | Forced node restart after 90 min | With 293 live VMs before `SIGKILL`, 290 were present after recovery in 123.5 s. The node cleaned up all 10 abandoned starting records (nine instances and one snapshot). |
 | Teardown | No remaining VMs, per-sandbox helpers, network namespaces, slot interfaces, workload cgroups, VM NAT set entries, or VM directories. Controller: 23 file descriptors and 71 MiB RSS. |
 
+A follow-up restart test on the same host after parallelizing template artifact hashing, per-VM audit-stream reattachment, and readiness proofs started 300 live VMs (150 `base` and 150 `python`, each with 44 MiB of dirty RAM, in 82.5 seconds; 30/30 exec probes passed at P95 77 ms) and measured stop-to-ready restart times without background churn:
+
+| Check | Observed result |
+| --- | --- |
+| Empty-node start (two templates) | 14.0 s on a cold page cache and 11.2 s on a warm page cache (down from about 22 s). |
+| Graceful node restart (`SIGTERM`, 300 live VMs) | Stop 0.32 s, boot to `/readyz` 24.1 s, total 24.5 s. All 300 VMs stayed running; 300/300 listed and 30/30 exec probes passed (P95 200 ms). |
+| Forced node restart (`SIGKILL`, 300 live VMs + 8 in-flight creates) | Kill 0.11 s, boot to `/readyz` 21.0 s, total 21.2 s. All 300 ready VMs listed and passed 30/30 exec probes (P95 170 ms); all 8 abandoned `starting` records were automatically reaped after lease expiry. |
+| Teardown | Deleting all 300 sandboxes took 13.4 s. No remaining VMs, per-sandbox helpers, network namespaces, slot interfaces, workload cgroups, VM NAT set entries, or VM directories; controller had 24 file descriptors and 61.3 MiB RSS. |
+
 ## Dual-controller failover and standalone gateway
 
 The two-host setup used PostgreSQL 16.16, two active controllers, and a standalone data gateway on one host, with one remote Firecracker KVM execution node running the `base` and `python` templates. It did not measure scaling across multiple execution nodes.
@@ -126,7 +135,7 @@ The two-host setup used PostgreSQL 16.16, two active controllers, and a standalo
 
 - **Startup and teardown:** In the 16-way idle ramp, sampled network setup rose from 510–524 ms at 0–100 VMs to 3,846–3,908 ms at 900–1,000 VMs. VMM restore rose from 266–271 ms to 3,349–3,810 ms. Reflink disk copies were under 10 ms in those samples. Host profiling during teardown showed time in namespace cleanup, systemd, NetworkManager, and udev. Allow for longer deletion windows when testing high density.
 - **Memory:** Size for resident application working sets, not idle VMs or the configured RAM alone. Include the node and per-sandbox helper processes. The 32 MiB working-set test reached the headroom threshold well before the idle ramp's target.
-- **Listing and restart:** Measure fleet listing under load rather than extrapolating the low-density timings. A cold node-agent start spent about 22 seconds verifying files for two templates. Include template checks and reattaching VM audit streams when sizing maintenance windows.
+- **Listing and restart:** Measure fleet listing under load rather than extrapolating the low-density timings. With parallel startup checks, an empty node-agent start spent 14.0 s cold (11.2 s warm) verifying files for two templates, and restarting with 300 live VMs returned `/readyz` in 21.2–24.5 s (down from 123.5–132 s before parallelization). Include template checks and reattaching VM audit streams when sizing maintenance windows.
 
 ### Guest forwarding limit
 

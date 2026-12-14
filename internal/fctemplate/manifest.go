@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/cwj2001/cellglen/internal/startup"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
 )
@@ -129,7 +130,13 @@ func (m Manifest) ValidateArtifacts(dir string) error {
 	if !info.IsDir() {
 		return errors.New("Firecracker template is not a directory")
 	}
-	for _, a := range m.artifacts() {
+	return m.validateArtifacts(dir, measure)
+}
+
+func (m *Manifest) validateArtifacts(dir string, measure func(string) (int64, string, error)) error {
+	artifacts := m.artifacts()
+	return startup.Check(len(artifacts), len(artifacts), func(i int) error {
+		a := artifacts[i]
 		size, digest, err := measure(filepath.Join(dir, a.name))
 		if err != nil {
 			return err
@@ -137,8 +144,8 @@ func (m Manifest) ValidateArtifacts(dir string) error {
 		if size != *a.size || digest != *a.digest {
 			return fmt.Errorf("Firecracker template %s size or SHA256 mismatch", a.name)
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func measure(path string) (int64, string, error) {

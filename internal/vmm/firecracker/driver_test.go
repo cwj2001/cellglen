@@ -54,6 +54,28 @@ func TestIdentityAndHelperStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+func TestAliveContextInterruptsBlockedStatus(t *testing.T) {
+	d := testDriver(t)
+	if err := os.WriteFile(d.Helper, []byte("#!/bin/sh\nexec sleep 5\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := d.AliveContext(ctx, "one")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("blocked status returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("status helper outlived the proof deadline")
+	}
+}
+
 func TestDriverRejectsUnsafeIDs(t *testing.T) {
 	d := Driver{Root: t.TempDir()}
 	for _, id := range []string{"", "../foreign", "a/b", "a b"} {

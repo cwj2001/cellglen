@@ -6,9 +6,58 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
+
+func TestValidateArtifactsParallelAndOrdered(t *testing.T) {
+	dir := t.TempDir()
+	pin := strings.Repeat("a", 64)
+	m := Manifest{Schema: Schema, VCPUs: 1, MemMiB: 128, DiskSizeMB: 1, DrivePath: firecracker.JailDisk, FirecrackerSHA256: pin, KernelSHA256: pin, EnvdSHA256: pin}
+	for name, data := range map[string][]byte{"rootfs.ext4": make([]byte, MiB), "snapshot.mem": {1}, "snapshot.state": {2}} {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m, err := m.Measure(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ValidateArtifacts(dir); err != nil {
+		t.Fatal(err)
+	}
+	m.RootfsSHA256, m.SnapshotMemSHA256, m.SnapshotStateSHA256 = pin, pin, pin
+	synctest.Test(t, func(t *testing.T) {
+		// Hold all three reads, then let the last two mismatches finish first.
+		started := make(chan string, 3)
+		release, root := make(chan struct{}), make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			done <- m.validateArtifacts(dir, func(path string) (int64, string, error) {
+				started <- filepath.Base(path)
+				<-release
+				if filepath.Base(path) == "rootfs.ext4" {
+					<-root
+				}
+				return measure(path)
+			})
+		}()
+		synctest.Wait()
+		if len(started) != 3 {
+			t.Errorf("only %d artifact reads in flight", len(started))
+		}
+		close(release)
+		synctest.Wait()
+		close(root)
+		if err := <-done; err == nil || !strings.Contains(err.Error(), "rootfs.ext4") {
+			t.Fatalf("first mismatch = %v, want rootfs.ext4", err)
+		}
+	})
+	if err := m.ValidateArtifacts(dir); err == nil || !strings.Contains(err.Error(), "rootfs.ext4") {
+		t.Fatalf("first mismatch = %v, want rootfs.ext4", err)
+	}
+}
 
 func TestManifestCanonicalIdentityAndStrictGeometry(t *testing.T) {
 	pin := strings.Repeat("a", 64)

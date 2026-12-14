@@ -25,6 +25,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/imagespec"
+	"github.com/cwj2001/cellglen/internal/startup"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
@@ -427,28 +428,46 @@ func (f *Firecracker) SetBrokerProvider(p BrokerProvider) {
 
 func (f *Firecracker) SetEgressAuditObserver(attach func(context.Context, string, string, int, firecracker.NetworkReceipt) error, detach func(int, string)) error {
 	f.auditAttach, f.auditDetach = attach, detach
-	entries, err := os.ReadDir(filepath.Join(f.Config().Home, "networks"))
+	dir := filepath.Join(f.w.config.Home, "networks")
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
+	// Finish the sorted custody scan before starting any helper. Receipt
+	// integrity checks stay in attach so failures still fence the binding.
+	type liveSlot struct {
+		id      string
+		slot    int
+		receipt firecracker.NetworkReceipt
+	}
+	live := make([]liveSlot, 0, len(entries))
+	var custodyErr error
 	for _, entry := range entries {
 		id, ok := strings.CutSuffix(entry.Name(), ".json")
 		if !ok || !identifier.MatchString(id) {
 			continue
 		}
-		data, err := os.ReadFile(f.netPath(id))
+		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
 		var network fcNetwork
 		if err != nil || json.Unmarshal(data, &network) != nil {
-			return errors.New("audit network custody unavailable")
+			if custodyErr == nil {
+				custodyErr = errors.New("audit network custody unavailable")
+			}
+			continue
 		}
 		if network.Receipt.Birth == "" {
 			continue // A durable reservation has not installed a namespace yet.
 		}
-		if err := attach(context.Background(), f.Config().Helper, id, network.Index, network.Receipt); err != nil {
-			return err
-		}
+		live = append(live, liveSlot{id, network.Index, network.Receipt})
 	}
-	return nil
+	attachErr := startup.Check(len(live), 16, func(i int) error {
+		s := &live[i]
+		return attach(context.Background(), f.w.config.Helper, s.id, s.slot, s.receipt)
+	})
+	if custodyErr != nil {
+		return custodyErr
+	}
+	return attachErr
 }
 
 // writeNetwork publishes whole records so reservation scans cannot see a
@@ -944,8 +963,14 @@ func (f *Firecracker) IsRunning(ctx context.Context, i core.Instance) (bool, err
 	if !identifier.MatchString(i.ID) {
 		return false, errors.New("invalid instance ID")
 	}
-	_, ok, e := f.driver.Alive(i.ID)
-	return ok, e
+	if driver, ok := f.driver.(interface {
+		AliveContext(context.Context, string) (fcRun, bool, error)
+	}); ok {
+		_, alive, err := driver.AliveContext(ctx, i.ID)
+		return alive, err
+	}
+	_, alive, err := f.driver.Alive(i.ID)
+	return alive, err
 }
 func (f *Firecracker) RunningIDs(ctx context.Context) (map[string]bool, error) {
 	ids, e := f.driver.List()
@@ -1005,6 +1030,8 @@ func (f *Firecracker) ProveInstance(ctx context.Context, i core.Instance, s core
 	if e := validateInstanceStorage(i, s); e != nil {
 		return e
 	}
+	ctx, cancel := f.w.operation(ctx)
+	defer cancel()
 	ok, e := f.IsRunning(ctx, i)
 	if e != nil {
 		return e
@@ -1012,8 +1039,6 @@ func (f *Firecracker) ProveInstance(ctx context.Context, i core.Instance, s core
 	if !ok {
 		return errors.New("Firecracker instance is absent")
 	}
-	ctx, cancel := f.w.operation(ctx)
-	defer cancel()
 	if e = f.w.expect(ctx, i, http.MethodGet, "/health", i.AccessToken, nil, 204); e != nil {
 		return e
 	}

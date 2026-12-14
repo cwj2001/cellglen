@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
@@ -36,6 +37,24 @@ func (d *fcAbsentDriver) State(context.Context, string) (string, error) {
 func (d *fcAbsentDriver) Kill(context.Context, string) error { d.kills++; return nil }
 func (d *fcAbsentDriver) Alive(string) (fcRun, bool, error)  { return fcRun{}, false, nil }
 func (d *fcAbsentDriver) List() ([]string, error)            { return nil, nil }
+
+func TestFirecrackerIsRunningForwardsCancellation(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "sudo"), []byte("#!/bin/sh\necho '{\"alive\":true}'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	f := &Firecracker{driver: fcDriverAdapter{&firecracker.Driver{Root: dir, Helper: "/helper"}}}
+	i := core.Instance{ID: "running"}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if alive, err := f.IsRunning(ctx, i); alive || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled status: alive=%t err=%v", alive, err)
+	}
+	if alive, err := f.IsRunning(t.Context(), i); !alive || err != nil {
+		t.Fatalf("live status: alive=%t err=%v", alive, err)
+	}
+}
 
 func TestFirecrackerStartupPreservesExistingArtifacts(t *testing.T) {
 	for _, network := range []bool{false, true} {
@@ -98,6 +117,88 @@ func TestFirecrackerResourceRefusalIsCleanBeforeNativeCreation(t *testing.T) {
 	var rows int
 	if err := n.db.QueryRow("SELECT COUNT(*) FROM resident WHERE sid=?", i.ID).Scan(&rows); err != nil || rows != 0 {
 		t.Fatalf("refusal left a ledger row: rows=%d err=%v", rows, err)
+	}
+}
+
+func TestSetEgressAuditObserverParallelAndOrdered(t *testing.T) {
+	home := t.TempDir()
+	if err := os.Mkdir(filepath.Join(home, "networks"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f := &Firecracker{w: &Worker{config: Config{Home: home, Helper: "/helper"}}}
+	const count = 20
+	for i := range count {
+		id := fmt.Sprintf("vm-%02d", i)
+		n := fcNetwork{Index: count - i, Receipt: firecracker.NetworkReceipt{Birth: id}}
+		if err := f.writeNetwork(id, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.writeNetwork("reserved", fcNetwork{Index: count + 1}); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"healthy", "malformed", "unreadable"} {
+		t.Run(mode, func(t *testing.T) {
+			// This name sorts between live records, not at the end of the scan.
+			bad := f.netPath("vm-08-bad")
+			switch mode {
+			case "malformed":
+				if err := os.WriteFile(bad, []byte("{"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				defer os.Remove(bad)
+			case "unreadable":
+				if err := os.Mkdir(bad, 0700); err != nil {
+					t.Fatal(err)
+				}
+				defer os.Remove(bad)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				first := errors.New("first file, last to finish")
+				started := make(chan string, count+1)
+				release, releaseFirst := make(chan struct{}), make(chan struct{})
+				done := make(chan error, 1)
+				attach := func(_ context.Context, helper, id string, slot int, receipt firecracker.NetworkReceipt) error {
+					if helper != "/helper" || id != receipt.Birth || id != fmt.Sprintf("vm-%02d", count-slot) {
+						t.Errorf("wrong attachment for %q slot %d", id, slot)
+					}
+					started <- id
+					if id == "vm-00" {
+						<-releaseFirst
+						return first
+					}
+					<-release
+					if id == "vm-01" {
+						return errors.New("later file")
+					}
+					return nil
+				}
+				go func() { done <- f.SetEgressAuditObserver(attach, nil) }()
+				synctest.Wait()
+				if n := len(started); n < 2 || n > 16 {
+					t.Errorf("got %d concurrent attachments, want 2..16", n)
+				}
+				close(release)
+				synctest.Wait()
+				close(releaseFirst)
+				err := <-done
+				if mode == "healthy" {
+					if err != first {
+						t.Fatalf("wrong first attachment error: %v", err)
+					}
+				} else if err == nil || err.Error() != "audit network custody unavailable" {
+					t.Fatalf("expected custody error before attachment errors, got %v", err)
+				}
+				close(started)
+				seen := make(map[string]bool)
+				for id := range started {
+					seen[id] = true
+				}
+				if len(seen) != count {
+					t.Fatalf("attached %d distinct live slots, want %d", len(seen), count)
+				}
+			})
+		})
 	}
 }
 

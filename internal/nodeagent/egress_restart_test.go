@@ -14,6 +14,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/diagnostics"
 	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/startup"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
@@ -60,6 +61,56 @@ func auditRestartFixture(t *testing.T, helperError string) (*harness, *restartAu
 	h.stop()
 	engine.ceiling = egress.Ceiling{Version: 1, Mode: egress.Deny}
 	return h, engine, original, request
+}
+
+type concurrentAuditEngine struct {
+	*stateEngine
+	instances []core.Instance
+}
+
+func (e *concurrentAuditEngine) SetEgressAuditObserver(attach func(context.Context, string, string, int, firecracker.NetworkReceipt) error, _ func(int, string)) error {
+	return startup.Check(len(e.instances), 16, func(i int) error {
+		instance := &e.instances[i]
+		receipt := domainTestReceipt(instance.ID, instance.Egress.Digest)
+		if i%2 == 0 {
+			receipt.Generation = 0 // integrity failure, not just an unavailable reader
+		}
+		return attach(context.Background(), "/helper", instance.ID, i+1, receipt)
+	})
+}
+
+func TestConcurrentStartupAuditFailuresKeepPerSlotFences(t *testing.T) {
+	h := recoveryHarness(t)
+	engine := &concurrentAuditEngine{stateEngine: h.engine}
+	for range 6 {
+		instance, err := h.client.Create(t.Context(), h.request())
+		mustOK(t, err)
+		engine.instances = append(engine.instances, instance)
+	}
+	before := h.agent.egressAudit.store.Snapshot().Unknown
+	h.stop()
+	t.Setenv("PATH", t.TempDir()) // make the audit helper unavailable
+	a, err := New(h.cfg, engine, h.resources)
+	mustOK(t, err)
+	defer a.Close()
+	// Opening the store contributes one restart loss independently of attach.
+	want := before + 1 + uint64(len(engine.instances))
+	if got := a.egressAudit.store.Snapshot().Unknown; got != want {
+		t.Fatalf("unknown losses: before=%d after=%d, want one restart and %d failed attachments", before, got, len(engine.instances))
+	}
+	for i, instance := range engine.instances {
+		page, err := a.EgressAudit(t.Context(), EgressAuditQuery{SandboxID: instance.ID, Limit: 1})
+		mustOK(t, err)
+		if !page.Page.AttachmentUnavailable || page.Page.Counters.Unknown != want {
+			t.Fatalf("missing attachment loss for slot %d", i+1)
+		}
+		a.mu.Lock()
+		fenced := a.egressIntegrityFencedLocked(instance.ID)
+		a.mu.Unlock()
+		if fenced != (i%2 == 0) {
+			t.Fatalf("slot %d: integrity fence = %t", i+1, fenced)
+		}
+	}
 }
 
 func TestChangedCeilingAndSlotAuditFailureDoNotAbortExistingAuthority(t *testing.T) {

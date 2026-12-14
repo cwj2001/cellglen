@@ -20,7 +20,10 @@ func (d fcDriverAdapter) CreateSnapshot(ctx context.Context, id, dest string) er
 	return d.Driver.CreateSnapshot(ctx, id, dest)
 }
 func (d fcDriverAdapter) Alive(id string) (fcRun, bool, error) {
-	r, ok, e := d.Driver.Alive(id)
+	return d.AliveContext(context.Background(), id)
+}
+func (d fcDriverAdapter) AliveContext(ctx context.Context, id string) (fcRun, bool, error) {
+	r, ok, e := d.Driver.AliveContext(ctx, id)
 	return fcRun{r.PID, r.StartTicks}, ok, e
 }
 func (d fcDriverAdapter) KillSlot(ctx context.Context, id string, slot int) error {

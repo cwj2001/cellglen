@@ -62,27 +62,46 @@ func (a *Agent) validateCheckpointImportOwnership(ctx context.Context) error {
 	return nil
 }
 func (a *Agent) proveCheckpointArtifact(ctx context.Context, snapshot core.Snapshot) bool {
+	prove := a.prepareCheckpointProof(snapshot)
+	return prove != nil && prove(ctx)
+}
+
+// Resolve journal custody on the caller. Only the returned native proof may
+// run on a recovery worker; nil means the artifact cannot be proven.
+func (a *Agent) prepareCheckpointProof(snapshot core.Snapshot) func(context.Context) bool {
 	record, phase, err := a.checkpointImport(snapshot.ID)
 	if err == nil {
 		backend, ok := a.engine.(checkpointBackend)
-		return ok && phase == "verified" && checkpointSpecMatchesSnapshot(record.Spec, snapshot) && backend.ProveCheckpointGraph(ctx, snapshot.ID, record.Graph) == nil
+		if !ok || phase != "verified" || !checkpointSpecMatchesSnapshot(record.Spec, snapshot) {
+			return nil
+		}
+		id, graph := snapshot.ID, record.Graph
+		return func(ctx context.Context) bool { return backend.ProveCheckpointGraph(ctx, id, graph) == nil }
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return false
+		return nil
 	}
 	captured, captureErr := a.capturedCheckpoint(snapshot.ID)
 	if captureErr == nil {
 		backend, ok := a.engine.(checkpointBackend)
-		return ok && checkpointSpecMatchesSnapshot(captured.Spec, snapshot) && backend.ProveCheckpointCapture(ctx, snapshot, captured.Evidence) == nil
+		if !ok || !checkpointSpecMatchesSnapshot(captured.Spec, snapshot) {
+			return nil
+		}
+		evidence := captured.Evidence
+		return func(ctx context.Context) bool { return backend.ProveCheckpointCapture(ctx, snapshot, evidence) == nil }
 	}
 	if !errors.Is(captureErr, sql.ErrNoRows) {
-		return false
+		return nil
 	}
 	proof, ok := a.engine.(interface {
 		ProveSnapshot(context.Context, core.Snapshot) error
 	})
-	return ok && proof.ProveSnapshot(ctx, snapshot) == nil
+	if !ok {
+		return nil
+	}
+	return func(ctx context.Context) bool { return proof.ProveSnapshot(ctx, snapshot) == nil }
 }
+
 func (a *Agent) reconcileCheckpointImports(ctx context.Context, key string, report *ReconcileReport) error {
 	a.mu.Lock()
 	records, phases, err := a.checkpointImports()

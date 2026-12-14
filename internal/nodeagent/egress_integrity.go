@@ -27,6 +27,12 @@ func (a *Agent) loadEgressIntegrityFences() error {
 	return rows.Err()
 }
 
+func (a *Agent) egressIntegrityFenced(id string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.egressIntegrityFencedLocked(id)
+}
+
 // a.mu is held by callers. Audit runtime state remains bounded by live bindings.
 func (a *Agent) egressIntegrityFencedLocked(id string) bool {
 	if a.egressAudit == nil {

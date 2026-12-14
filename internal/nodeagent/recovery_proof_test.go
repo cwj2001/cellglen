@@ -8,10 +8,13 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
 type privateReadinessFailure struct {
@@ -61,6 +64,187 @@ func (e *recoveryProofEngine) Restore(ctx context.Context, i core.Instance, stor
 func (e *recoveryProofEngine) Remove(ctx context.Context, i core.Instance) error {
 	e.mutations++
 	return e.stateEngine.Remove(ctx, i)
+}
+
+type gatedRecoveryEngine struct {
+	*stateEngine
+	gate         func(context.Context, string) error
+	applications chan string
+}
+
+func (e *gatedRecoveryEngine) ProveApplication(ctx context.Context, i core.Instance) error {
+	if e.applications != nil {
+		e.applications <- i.ID
+	}
+	return ctx.Err()
+}
+
+func (e *gatedRecoveryEngine) ProveInstance(ctx context.Context, i core.Instance, storage core.Storage) error {
+	if err := e.stateEngine.ProveInstance(ctx, i, storage); err != nil {
+		return err
+	}
+	return e.gate(ctx, i.ID)
+}
+
+func (e *gatedRecoveryEngine) ProveSnapshot(ctx context.Context, s core.Snapshot) error {
+	if err := e.stateEngine.ProveSnapshot(ctx, s); err != nil {
+		return err
+	}
+	return e.gate(ctx, s.ID)
+}
+
+func TestRecoverReadyParallelProofs(t *testing.T) {
+	for _, mode := range []string{"reverse-completion", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			h := recoveryHarness(t)
+			var ids []string
+			for range 3 {
+				i, err := h.client.Create(t.Context(), h.request())
+				mustOK(t, err)
+				ids = append(ids, i.ID)
+			}
+			slices.Sort(ids)
+			snapshot, err := h.client.Capture(t.Context(), ids[2], "parallel-proof")
+			mustOK(t, err)
+			ids = append(ids, snapshot.ID)
+			db := h.agent.journal.db
+			_, err = db.Exec(`CREATE TABLE demotions(id TEXT);
+				CREATE TRIGGER record_demotion AFTER UPDATE OF phase ON bindings
+				WHEN NEW.phase='unknown' BEGIN INSERT INTO demotions VALUES(NEW.id); END`)
+			mustOK(t, err)
+
+			type call struct {
+				id      string
+				ctx     context.Context
+				release chan struct{}
+			}
+			started := make(chan call, len(ids))
+			h.agent.engine = &gatedRecoveryEngine{stateEngine: h.engine, gate: func(ctx context.Context, id string) error {
+				c := call{id, ctx, make(chan struct{})}
+				started <- c
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-c.release:
+					if id == ids[0] || id == ids[1] {
+						return errors.New("readiness unavailable")
+					}
+					return nil
+				}
+			}}
+			parent, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- h.agent.recoverReady(parent) }()
+			// No proof can complete until every instance and snapshot is in flight.
+			calls := make(map[string]call)
+			deadline := time.After(2 * time.Second)
+			for len(calls) < len(ids) {
+				select {
+				case c := <-started:
+					if _, ok := c.ctx.Deadline(); !ok {
+						t.Errorf("missing proof deadline for %s", c.id)
+					}
+					calls[c.id] = c
+				case err := <-done:
+					t.Fatalf("recovery returned with only %d proofs started: %v", len(calls), err)
+				case <-deadline:
+					cancel()
+					t.Fatalf("only %d proofs in flight: %v", len(calls), <-done)
+				}
+			}
+			want := ""
+			if mode == "cancel" {
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Fatalf("cancelled recovery returned %v", err)
+				}
+			} else {
+				for _, id := range slices.Backward(ids) {
+					c := calls[id]
+					close(c.release)
+					<-c.ctx.Done()
+					if c.ctx.Err() != context.Canceled {
+						t.Errorf("proof for %s did not cancel on completion: %v", id, c.ctx.Err())
+					}
+				}
+				mustOK(t, <-done)
+				want = strings.Join(ids[:2], ",")
+			}
+			var got string
+			mustOK(t, db.QueryRow(`SELECT coalesce(group_concat(id, ','), '') FROM (SELECT id FROM demotions ORDER BY rowid)`).Scan(&got))
+			if got != want {
+				t.Fatalf("demotions = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestRecoverReadySkipsLateIntegrityFences(t *testing.T) {
+	h := recoveryHarness(t)
+	const workers = 16
+	ids := make([]string, workers+1)
+	for i := range ids {
+		instance, err := h.client.Create(t.Context(), h.request())
+		mustOK(t, err)
+		ids[i] = instance.ID
+	}
+	slices.Sort(ids)
+	// Leave the binding ready on disk. A failed durable fence must still
+	// prevent a proof result from taking precedence over the memory fence.
+	_, err := h.agent.journal.db.Exec(`CREATE TRIGGER fail_fence BEFORE INSERT ON integrity_fences
+		BEGIN SELECT RAISE(FAIL,'fence persistence unavailable'); END`)
+	mustOK(t, err)
+	started := make(chan string, len(ids))
+	applications := make(chan string, len(ids))
+	release := make(chan struct{})
+	h.agent.engine = &gatedRecoveryEngine{stateEngine: h.engine, applications: applications, gate: func(ctx context.Context, id string) error {
+		started <- id
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-release:
+			if id == ids[0] {
+				return errors.New("late proof failure")
+			}
+			return nil
+		}
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- h.agent.recoverReady(ctx) }()
+	for range workers {
+		select {
+		case <-started:
+		case err := <-done:
+			t.Fatalf("recovery ended before the queue filled: %v", err)
+		}
+	}
+	// Fence a failing proof, a successful native proof awaiting application
+	// verification, and the final instance still queued behind the workers.
+	fenced := []string{ids[0], ids[1], ids[workers]}
+	for i, id := range fenced {
+		h.agent.recordAuditAttachmentFailure(id, i+1, id, firecracker.ErrNetworkIntegrity)
+	}
+	close(release)
+	mustOK(t, <-done)
+	if len(started) != 0 {
+		t.Fatalf("proved a queued fenced instance: %s", <-started)
+	}
+	close(applications)
+	for id := range applications {
+		if slices.Contains(fenced, id) {
+			t.Errorf("ran application proof after fence for %s", id)
+		}
+	}
+	for _, id := range fenced {
+		_, phase, err := h.agent.journal.instance(id)
+		mustOK(t, err)
+		if !h.agent.egressIntegrityFenced(id) || phase != "ready" {
+			t.Fatalf("lost memory fence or demoted %s: phase=%s", id, phase)
+		}
+	}
 }
 
 func TestColdReadinessWarningIsBoundedAndPreservesRestoredOutcome(t *testing.T) {

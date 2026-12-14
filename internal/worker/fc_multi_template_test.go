@@ -231,6 +231,45 @@ func TestFirecrackerLoadMultipleTemplatesAndPreEffectRefusal(t *testing.T) {
 	}
 }
 
+func TestFirecrackerMultiTemplateValidationOrder(t *testing.T) {
+	c, small, _ := multiTemplateConfigFixture(t)
+	loaded, err := loadFCTemplates(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A shared path with a different expected digest is a separate pin.
+	small.KernelSHA256 = digestBytes([]byte("other kernel"))
+	writeFCTemplateManifest(t, c.Templates[1].Dir, small)
+	if _, err := loadFCTemplates(c); err == nil || !strings.Contains(err.Error(), "pinned asset checksum mismatch") {
+		t.Fatalf("incorrect kernel pin accepted: %v", err)
+	}
+	// The slower first spec must win over the later pin failure.
+	if err := os.Remove(filepath.Join(c.Templates[0].Dir, "snapshot.state")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadFCTemplates(c); err == nil || !strings.Contains(err.Error(), "snapshot.state") {
+		t.Fatalf("wrong first spec error: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(c.Templates[0].Dir, "snapshot.state"), []byte("state-large"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeFCTemplateManifest(t, c.Templates[1].Dir, loaded[1].manifest)
+	// Overwrite a warm artifact in place without changing the directory entry.
+	mem := filepath.Join(loaded[0].cacheDir, "snapshot.mem")
+	if err := os.Chmod(mem, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mem, []byte("mem-wrong"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(loaded[1].cacheDir, "template.json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadFCTemplates(c); err == nil || !strings.Contains(err.Error(), "snapshot.mem") {
+		t.Fatalf("wrong first cache error: %v", err)
+	}
+}
+
 func TestFirecrackerMultiTemplateArtifactBindingAndCheckpoints(t *testing.T) {
 	c, _, _ := multiTemplateConfigFixture(t)
 	loaded, err := loadFCTemplates(c)

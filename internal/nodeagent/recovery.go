@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/cwj2001/cellglen/internal/core"
 	"log/slog"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/startup"
 )
 
 type bindingRecord struct {
@@ -115,96 +117,146 @@ func readinessProofDiagnostic(err error) (string, int) {
 	}
 }
 
+type readyProof struct {
+	id         string
+	instance   *core.Instance
+	checkpoint func(context.Context) bool
+
+	ready             bool
+	instanceErr       error
+	applicationFailed bool
+}
+
+// Prepare in journal order, including all fork and checkpoint custody reads.
+// An unprovable record is demoted; a fenced instance is left entirely alone.
+func (a *Agent) prepareReadyProofs(ctx context.Context, records []bindingRecord) ([]readyProof, error) {
+	proofs := make([]readyProof, 0, len(records))
+	for _, r := range records {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		p := readyProof{id: r.id}
+		switch r.kind {
+		case "instance":
+			if a.egressIntegrityFenced(r.id) {
+				continue
+			}
+			var dto instanceDTO
+			if json.Unmarshal(r.raw, &dto) != nil {
+				return nil, errors.New("invalid journal instance")
+			}
+			i := dto.core()
+			if !a.validInstance(i) {
+				return nil, errors.New("journal instance owner or profile changed")
+			}
+			p.instance = &i
+		case "snapshot":
+			var dto snapshotDTO
+			if json.Unmarshal(r.raw, &dto) != nil {
+				return nil, errors.New("invalid journal snapshot")
+			}
+			s := dto.core()
+			if s.Owner.NodeID != a.cfg.ID || s.Owner.Incarnation != a.Incarnation() || s.Owner.Generation == 0 {
+				return nil, errors.New("journal snapshot owner changed")
+			}
+			var raw []byte
+			var source forkDTO
+			if a.journal.db.QueryRow("SELECT payload FROM forks WHERE id=?", s.ID).Scan(&raw) == nil && json.Unmarshal(raw, &source) == nil && a.validCapturedFork(s, source) && a.validRestoreSource(s, source.core()) {
+				p.checkpoint = a.prepareCheckpointProof(s)
+			}
+		}
+		proofs = append(proofs, p)
+	}
+	return proofs, nil
+}
+
 func (a *Agent) recoverReady(parent context.Context) error {
+	proof, _ := a.engine.(interface {
+		ProveInstance(context.Context, core.Instance, core.Storage) error
+	})
+	timeout := time.Duration(a.cfg.Worker.OperationTimeoutSeconds) * time.Second
 	cursor := ""
 	for {
+		if err := parent.Err(); err != nil {
+			return err
+		}
 		records, err := a.bindingPage(cursor, true)
+		if err != nil || len(records) == 0 {
+			return err
+		}
+		cursor = records[len(records)-1].id
+		proofs, err := a.prepareReadyProofs(parent, records)
 		if err != nil {
 			return err
 		}
-		if len(records) == 0 {
-			return nil
-		}
-		for _, r := range records {
+		startup.For(len(proofs), 16, func(idx int) {
+			if parent.Err() != nil {
+				return
+			}
+			p := &proofs[idx]
+			ctx, cancel := context.WithTimeout(parent, timeout)
+			defer cancel()
+			if i := p.instance; i != nil && proof != nil {
+				// An audit reader can fence a queued or in-flight instance.
+				// Check before each call without holding a.mu across native I/O.
+				if a.egressIntegrityFenced(i.ID) || ctx.Err() != nil {
+					return
+				}
+				p.instanceErr = proof.ProveInstance(ctx, *i, a.storageBindings[i.StorageBindingID])
+				if p.instanceErr == nil && !a.egressIntegrityFenced(i.ID) && ctx.Err() == nil {
+					p.applicationFailed = a.proveApplication(ctx, *i) != nil
+					p.ready = !p.applicationFailed && ctx.Err() == nil
+				}
+			} else if p.checkpoint != nil {
+				p.ready = p.checkpoint(ctx) && ctx.Err() == nil
+			}
+		})
+
+		for idx := range proofs {
 			if err := parent.Err(); err != nil {
 				return err
 			}
-			cursor = r.id
-			if r.kind == "instance" {
-				a.mu.Lock()
-				fenced := a.egressIntegrityFencedLocked(r.id)
-				a.mu.Unlock()
-				if fenced {
-					continue
-				}
-			}
-			ready := false
-			proofStage, proofStatus := "unavailable", 0
-			ctx, cancel := context.WithTimeout(parent, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
-			if r.kind == "instance" {
-				var dto instanceDTO
-				if json.Unmarshal(r.raw, &dto) != nil {
-					cancel()
-					return errors.New("invalid journal instance")
-				}
-				i := dto.core()
-				if !a.validInstance(i) {
-					cancel()
-					return errors.New("journal instance owner or profile changed")
-				}
-				if proof, ok := a.engine.(interface {
-					ProveInstance(context.Context, core.Instance, core.Storage) error
-				}); ok {
-					if proofErr := proof.ProveInstance(ctx, i, a.storageBindings[i.StorageBindingID]); proofErr != nil {
-						proofStage, proofStatus = readinessProofDiagnostic(proofErr)
-					} else if a.proveApplication(ctx, i) != nil {
-						proofStage = "application"
-					} else {
-						ready = true
-						if !i.EnvdObservation.IsZero() {
-							// Warm only derived verification after the existing
-							// readiness proof. Optional metadata refusal must not
-							// change backend readiness or execution custody.
-							a.mu.Lock()
-							a.applicableObservation(instanceWire(i))
-							a.mu.Unlock()
-						}
-					}
-				}
-			} else if r.kind == "snapshot" {
-				var dto snapshotDTO
-				if json.Unmarshal(r.raw, &dto) != nil {
-					cancel()
-					return errors.New("invalid journal snapshot")
-				}
-				s := dto.core()
-				if s.Owner.NodeID != a.cfg.ID || s.Owner.Incarnation != a.Incarnation() || s.Owner.Generation == 0 {
-					cancel()
-					return errors.New("journal snapshot owner changed")
-				}
-				var raw []byte
-				var source forkDTO
-				if a.journal.db.QueryRow("SELECT payload FROM forks WHERE id=?", s.ID).Scan(&raw) == nil && json.Unmarshal(raw, &source) == nil && a.validCapturedFork(s, source) && a.validRestoreSource(s, source.core()) {
-					ready = a.proveCheckpointArtifact(ctx, s)
-				}
-			}
-			cancel()
-			if err := parent.Err(); err != nil {
+			p := &proofs[idx]
+			demoted, err := a.commitReadyProof(parent, p)
+			if err != nil {
 				return err
 			}
-			if !ready {
-				result, updateErr := a.journal.db.ExecContext(parent, "UPDATE bindings SET phase='unknown' WHERE id=? AND phase='ready'", r.id)
-				if updateErr != nil {
-					return updateErr
+			if demoted && p.instance != nil {
+				sandboxID := p.id
+				if !identifier.MatchString(sandboxID) {
+					sandboxID = "unavailable"
 				}
-				if updated, _ := result.RowsAffected(); updated > 0 && r.kind == "instance" {
-					sandboxID := r.id
-					if !identifier.MatchString(sandboxID) {
-						sandboxID = "unavailable"
-					}
-					slog.WarnContext(parent, "execution readiness proof unavailable", "sandboxID", sandboxID, "stage", proofStage, "httpStatus", proofStatus)
+				stage, status := readinessProofDiagnostic(p.instanceErr)
+				if p.applicationFailed {
+					stage = "application"
 				}
+				slog.WarnContext(parent, "execution readiness proof unavailable", "sandboxID", sandboxID, "stage", stage, "httpStatus", status)
 			}
 		}
 	}
+}
+
+// Keep the final fence check and its journal effect atomic with respect to
+// audit failures, even when a fence could only be recorded in memory.
+func (a *Agent) commitReadyProof(ctx context.Context, p *readyProof) (demoted bool, err error) {
+	if i := p.instance; i != nil {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.egressIntegrityFencedLocked(p.id) {
+			return false, nil
+		}
+		if p.ready && !i.EnvdObservation.IsZero() {
+			// Optional metadata verification never determines readiness.
+			a.applicableObservation(instanceWire(*i))
+		}
+	}
+	if p.ready {
+		return false, nil
+	}
+	result, err := a.journal.db.ExecContext(ctx, "UPDATE bindings SET phase='unknown' WHERE id=? AND phase='ready'", p.id)
+	if err != nil {
+		return false, err
+	}
+	updated, err := result.RowsAffected()
+	return updated > 0, err
 }

@@ -8,16 +8,17 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/imagespec"
+	"github.com/cwj2001/cellglen/internal/startup"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
 )
 
 type fcValidatedTemplate struct {
 	id          string
-	sourceDir   string
 	cacheDir    string
 	identity    string
 	manifest    fctemplate.Manifest
@@ -51,43 +52,65 @@ func loadFCTemplatesWithQuota(c Config, resources *NodeResources) ([]fcValidated
 	if len(specs) == 0 {
 		specs = []TemplateConfig{{Dir: c.TemplateDir, CPUCount: c.CPUCount, MemoryMB: c.MemoryMB, DiskSizeMB: c.DiskSizeMB}}
 	}
-	validated := make([]fcValidatedTemplate, 0, len(specs))
-	for _, spec := range specs {
+	// Share a pin only within this load and only for the exact path and digest.
+	var pinsMu sync.Mutex
+	pins := make(map[[2]string]func() error)
+	verify := func(path, digest string) error {
+		key := [2]string{path, digest}
+		pinsMu.Lock()
+		check := pins[key]
+		if check == nil {
+			check = sync.OnceValue(func() error { return pinnedFile(path, digest) })
+			pins[key] = check
+		}
+		pinsMu.Unlock()
+		return check()
+	}
+
+	const parallelTemplates = 4 // each template hashes three large artifacts
+	validated := make([]fcValidatedTemplate, len(specs))
+	err := startup.Check(len(specs), parallelTemplates, func(idx int) error {
+		spec := specs[idx]
 		m, err := fctemplate.Read(spec.Dir)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if m.VCPUs != spec.CPUCount || m.MemMiB != spec.MemoryMB || m.DiskSizeMB != spec.DiskSizeMB {
-			return nil, errors.New("Firecracker template CPU, memory or raw disk geometry does not match worker")
+			return errors.New("Firecracker template CPU, memory or raw disk geometry does not match worker")
 		}
-		for _, a := range [][2]string{{c.Firecracker, m.FirecrackerSHA256}, {c.Kernel, m.KernelSHA256}} {
-			if err = pinnedFile(a[0], a[1]); err != nil {
-				return nil, err
-			}
+		if err := verify(c.Firecracker, m.FirecrackerSHA256); err != nil {
+			return err
+		}
+		if err := verify(c.Kernel, m.KernelSHA256); err != nil {
+			return err
 		}
 		if err = m.ValidateArtifacts(spec.Dir); err != nil {
-			return nil, err
+			return err
 		}
-		if resources != nil && resources.DiskQuotaEnabled() {
+		if resources.DiskQuotaEnabled() {
 			if _, err = validateFCRootfsWithQuota(spec.Dir, spec.DiskSizeMB, resources); err != nil {
-				return nil, err
+				return err
 			}
 		}
 		identity, err := m.Identity()
 		if err != nil {
-			return nil, err
+			return err
 		}
 		appManifest, err := loadFCAppManifest(spec.Dir)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		validated = append(validated, fcValidatedTemplate{
+		validated[idx] = fcValidatedTemplate{
 			id:          spec.ID,
-			sourceDir:   spec.Dir,
+			cacheDir:    filepath.Join(c.Home, "snapshots", "template-"+identity),
 			identity:    identity,
 			manifest:    m,
 			appManifest: appManifest,
-		})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	// worker-private holds suspension witnesses (Worker.suspensionPath).
 	for _, dir := range []string{c.Home, filepath.Join(c.Home, "vms"), filepath.Join(c.Home, "networks"), filepath.Join(c.Home, "snapshots"), filepath.Join(c.Home, "worker-private")} {
@@ -100,13 +123,11 @@ func loadFCTemplatesWithQuota(c Config, resources *NodeResources) ([]fcValidated
 			return nil, err
 		}
 	}
+	// Keep cache validation inside each ordered reserve/publish/commit sequence.
 	for idx := range validated {
-		dest, err := publishFCTemplateDirWithQuota(c.Home, validated[idx].sourceDir, validated[idx].manifest, resources)
-		if err != nil {
+		if err := publishFCTemplateDirWithQuota(c.Home, specs[idx].Dir, &validated[idx], resources); err != nil {
 			return nil, err
 		}
-		validated[idx].cacheDir = dest
-		validated[idx].sourceDir = "" // never re-read mutable operator directory later
 	}
 	return validated, nil
 }
@@ -163,22 +184,18 @@ func fcTemplateCacheBytes(m fctemplate.Manifest) (int64, error) {
 	return total, nil
 }
 
-func publishFCTemplateDirWithQuota(home, sourceDir string, m fctemplate.Manifest, resources *NodeResources) (string, error) {
-	identity, err := m.Identity()
-	if err != nil {
-		return "", err
-	}
-	parent := filepath.Join(home, "snapshots")
-	dest := filepath.Join(parent, "template-"+identity)
+func publishFCTemplateDirWithQuota(home, sourceDir string, t *fcValidatedTemplate, resources *NodeResources) error {
+	m, dest := t.manifest, t.cacheDir
+	parent := filepath.Dir(dest)
 	var cacheClaim *DiskCacheClaim
 	if resources != nil && resources.DiskQuotaEnabled() {
 		cacheBytes, err := fcTemplateCacheBytes(m)
 		if err != nil {
-			return "", err
+			return err
 		}
-		cacheClaim, err = resources.ReserveCache(context.Background(), "template:"+identity, DiskCacheTemplate, home, cacheBytes, DefaultTemplateCacheHostInodes)
+		cacheClaim, err = resources.ReserveCache(context.Background(), "template:"+t.identity, DiskCacheTemplate, home, cacheBytes, DefaultTemplateCacheHostInodes)
 		if err != nil {
-			return "", err
+			return err
 		}
 	}
 	published := false
@@ -202,77 +219,78 @@ func publishFCTemplateDirWithQuota(home, sourceDir string, m fctemplate.Manifest
 			}
 		}
 	}()
-	if _, err = os.Lstat(dest); err == nil {
+	_, err := os.Lstat(dest)
+	if err == nil {
 		if err = validateFCCache(dest, m); err != nil {
-			return "", fmt.Errorf("refusing invalid Firecracker template cache: %w", err)
+			return fmt.Errorf("refusing invalid Firecracker template cache: %w", err)
 		}
 		if err = syncFCPath(parent); err != nil {
-			return "", err
+			return err
 		}
 		if cacheClaim != nil {
 			if err = cacheClaim.Commit(0, 5); err != nil {
-				return "", err
+				return err
 			}
 		}
 		published = true
-		return dest, nil
+		return nil
 	} else if !os.IsNotExist(err) {
-		return "", err
+		return err
 	}
 	staging, err = os.MkdirTemp(parent, ".template-")
 	if err != nil {
-		return "", err
+		return err
 	}
 	for _, name := range []string{"rootfs.ext4", "snapshot.mem", "snapshot.state"} {
 		path := filepath.Join(staging, name)
 		if err = reflink(context.Background(), filepath.Join(sourceDir, name), path); err != nil {
-			return "", err
+			return err
 		}
 		if err = os.Chmod(path, firecracker.RestoreInputMode); err != nil {
-			return "", err
+			return err
 		}
 		if err = syncFCPath(path); err != nil {
-			return "", err
+			return err
 		}
 	}
 	encoded, err := json.Marshal(m)
 	if err != nil {
-		return "", err
+		return err
 	}
 	if err = os.WriteFile(filepath.Join(staging, "template.json"), append(encoded, '\n'), 0400); err != nil {
-		return "", err
+		return err
 	}
 	if err = syncFCPath(filepath.Join(staging, "template.json")); err != nil {
-		return "", err
+		return err
 	}
 	// Validate the actual copies too: source files may have changed since their
 	// first validation, and no incomplete copy may become a published entry.
 	if err = validateFCCache(staging, m); err != nil {
-		return "", err
+		return err
 	}
 	if err = syncFCPath(staging); err != nil {
-		return "", err
+		return err
 	}
 	// NOREPLACE also refuses an empty/incomplete destination. Concurrent producers
 	// may use the winner only after checking its entire artifact set themselves.
 	err = unix.Renameat2(unix.AT_FDCWD, staging, unix.AT_FDCWD, dest, unix.RENAME_NOREPLACE)
 	if errors.Is(err, unix.EEXIST) {
 		if err = validateFCCache(dest, m); err != nil {
-			return "", fmt.Errorf("refusing invalid concurrent Firecracker template cache: %w", err)
+			return fmt.Errorf("refusing invalid concurrent Firecracker template cache: %w", err)
 		}
 	} else if err != nil {
-		return "", err
+		return err
 	}
 	if err = syncFCPath(parent); err != nil {
-		return "", err
+		return err
 	}
 	if cacheClaim != nil {
 		if err = cacheClaim.Commit(0, 5); err != nil {
-			return "", err
+			return err
 		}
 	}
 	published = true
-	return dest, nil
+	return nil
 }
 
 func syncFCPath(path string) error {
