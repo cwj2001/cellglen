@@ -1,0 +1,76 @@
+# CellGlen Release Benchmark & Chaos Suite
+
+Repeatable benchmark, endurance soak, restart-recovery, and multi-controller HA chaos harnesses used to qualify CellGlen releases (`v0.1.0+`). Every script runs against a real Firecracker KVM execution host via the official E2B JavaScript SDK installed in `../sdk`.
+
+## Prerequisites
+
+1. **SDK dependencies** (installed once):
+   ```sh
+   cd validation/sdk && npm ci
+   ```
+2. **Built helpers** (optional, needed for offline egress/broker testing or multi-controller L4 load balancing):
+   ```sh
+   go build -o /tmp/cellglen-l4lb ./validation/benchmarks/cmd/l4lb
+   go build -o /tmp/cellglen-mock-infra ./validation/benchmarks/cmd/mock-infra
+   ```
+3. **Target host**: Linux `x86_64` KVM host with passwordless SSH (`BENCH_SSH_TARGET` / `HA_SSH_TARGET`), XFS `reflink=1`, `base` and `python` Firecracker templates, and high-density host tuning documented in [`docs/operations/benchmarks.md`](../../docs/operations/benchmarks.md).
+
+## Suites
+
+| Script | Workload | Key Measurements |
+| --- | --- | --- |
+| `density-and-burst.mjs` | Single-host idle ramp (up to 1,000 VMs), active 32 MiB working-set ramp (until 4 GiB reserve `503`), `16..1,000` cold-start burst backpressure, 64-way fork/pause/resume/policy updates, and 100-VM data-plane throughput | Max idle & active VMs, P50/P95/P99 latency, creates/s, Firecracker & helper PSS, `503` backpressure with 0 `500`s, zero-residue teardown |
+| `restart-recovery.mjs` | Ramp active dirty-RAM VMs (default 300 × 44 MiB), inject `SIGTERM` and `SIGKILL` (with 8 concurrent in-flight creates), verify surviving execs and abandoned `starting` record reaping | Stop/boot/total recovery ms, VM survival count, abandoned record auto-reap, zero host residue |
+| `soak-24h.mjs` | Long-running continuous mixed workload (creates, execs, file I/O, wildcard brokered HTTPS, live policy updates, pauses, snapshots, forks, mid-create aborts, negative probes) | 24h stability, 0 HTTP `500`, flat RSS/FD trend, bounded audit SQLite growth |
+| `overcommit-soak.mjs` | High-density 400-VM overcommit soak holding 320 dirty-RAM guests with scheduled memory-pressure spike, `SIGTERM`, and `SIGKILL` fault injection | Memory-pressure `503` without OOM, recovery under churn, zero residue |
+| `ha-chaos.mjs` | 4 active-active controllers + 2 standalone `data-gateway`s + PostgreSQL 16 + L4 TLS-passthrough LB + ~400 live VMs across 12 escalating chaos rounds (single/double/triple controller `SIGKILL`s for 30–65 s, rolling 100% replacement, `gw-1` kill, 45 s total 4-controller blackout, 35 s PG16 `-m immediate` hard crash + zero-restart controller self-healing, compound 2-controller + remote `node-agent` `SIGKILL`) | Continuous gateway data-plane continuity (`exec` + 64 KiB file integrity), control-plane failover with 0 HTTP `500`, PG16 zero live sandbox rows, zero-residue teardown |
+| `telemetry.sh` | Periodic host & daemon sampler (`RSS`, `PSS`, open FDs, Firecracker/helper counts, netns/veth/cgroup counts, SQLite sizes, dmesg OOM check) | JSONL time series for soak trend analysis |
+
+## Example Commands
+
+### 1. Single-host density, burst, and throughput
+```sh
+export NODE_EXTRA_CA_CERTS=/path/to/ca.crt
+export CELLGLEN_API_URL=https://<kvm-host>:18443
+export CELLGLEN_API_KEY=<api-key>
+export BENCH_SSH_TARGET=dev@<kvm-host>
+export BENCH_DEPLOY_DIR=/var/lib/cellglen
+node validation/benchmarks/density-and-burst.mjs
+```
+Use `--only=burst`, `--only=idle`, `--only=active`, `--only=ops`, or `--only=dataplane` to run a single stage.
+
+### 2. 300-VM parallel restart recovery (`SIGTERM` + `SIGKILL`)
+```sh
+export NODE_EXTRA_CA_CERTS=/path/to/ca.crt
+export CELLGLEN_API_URL=https://<kvm-host>:18443
+export CELLGLEN_API_KEY=<api-key>
+export BENCH_SSH_TARGET=dev@<kvm-host>
+export BENCH_DEPLOY_DIR=/var/lib/cellglen
+export BENCH_CELLGLEN_BIN=/usr/local/bin/cellglen
+export TARGET_VMS=300
+export DIRTY_MB=44
+node validation/benchmarks/restart-recovery.mjs
+```
+
+### 3. 20-minute 4-controller + 2-gateway + PG16 + 400-VM HA chaos soak
+Bootstrap a 4-controller + 2-gateway cluster with `cellglen cluster init`, `node-bundle`, `controller-bundle`, `gateway-bundle`, and `join`, start `l4lb` in front of the controllers (`:19440`) and gateways (`:19441`), then run:
+```sh
+export NODE_EXTRA_CA_CERTS=/tmp/cellglen-ha-chaos/combined-ca.crt
+export HA_BASE_DIR=/tmp/cellglen-ha-chaos
+export HA_PGDATA=/tmp/cellglen-ha-chaos/pgdata
+export HA_CTRL_HOST=<controller-host-ip>
+export HA_SSH_TARGET=dev@<kvm-worker-host>
+export HA_NODE_DIR=/tmp/cellglen-ha-chaos/node-1
+export HA_NODE_BIN=/usr/local/bin/cellglen
+export HA_CGROUP_ROOT=/sys/fs/cgroup/cellglen-workload
+export RESIDENT_TARGET=360
+export CHURN_TARGET=40
+export DIRTY_MB=24
+export DURATION_SEC=1200
+node validation/benchmarks/ha-chaos.mjs
+```
+
+### 4. Host telemetry sampler (run on the execution host)
+```sh
+./validation/benchmarks/telemetry.sh /var/lib/cellglen /tmp/telemetry.jsonl 30 /sys/fs/cgroup/cellglen-workload
+```

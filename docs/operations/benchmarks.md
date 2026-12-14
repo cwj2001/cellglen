@@ -1,6 +1,6 @@
 # Benchmarks and capacity sizing
 
-These measurements cover workloads run during CellGlen v0.1.0 development. Results come from separate runs, not one run of the packaged release. Use them to plan tests on your own hosts, not as capacity or latency guarantees.
+These measurements cover workloads run during CellGlen v0.1.0 development. Results come from separate runs, not one run of the packaged release. Repeatable harnesses for these suites live in [`validation/benchmarks/`](../../validation/benchmarks/README.md). Use them to plan tests on your own hosts, not as capacity or latency guarantees.
 
 ## Test environment
 
@@ -130,6 +130,31 @@ The two-host setup used PostgreSQL 16.16, two active controllers, and a standalo
 | API key rotation | After replica refresh and restart, both controllers accepted both keys. After revocation and another refresh and restart, both refused the old key (`401`) and accepted the new one (`200`). |
 | Leaf certificate renewal | New serial numbers were checked on all four daemons after renewal and bundle refresh (`--cert-days 180`). A canary was created through one controller, checked through the gateway, and deleted through the other controller. |
 | Last-node guard and cleanup | `cluster node-remove --publish --dry-run` refused to remove the sole worker (`cannot_remove_last_node`, exit `2`). No Firecracker processes, sandbox network namespaces, slot interfaces, or VM NAT set entries remained after the run. |
+
+### 20-minute 4-controller, 2-gateway, and 400-VM chaos soak
+
+A higher-pressure two-host chaos test (`validation/benchmarks/ha-chaos.mjs`) ran PostgreSQL 16.16, four active-active controllers, two active-active standalone data gateways, and an L4 TLS-passthrough load balancer (`validation/benchmarks/cmd/l4lb`) on Host A (32 vCPU / 64 GiB) against the same 16-vCPU, 31.1 GiB nested KVM execution host running one remote `node-agent` (`maxInstances: 450`, `measured-headroom`, `base` and `python` templates). It first ramped **400 live microVMs** (360 resident guests each writing 24 MiB of dirty RAM plus a 40-VM lifecycle churn pool) across all four controllers in `93.3 s` with zero errors (`9,929 MiB` host RAM available; all four controllers agreed on `400` VMs).
+
+Before fault injection, a gateway concurrency sweep across the 360 resident VMs through both standalone gateways recorded:
+
+| Gateway workload (two gateways behind L4 LB) | Concurrency | Completed | Wall time | Completed/s | P50 / P95 / P99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `commands.run` (`echo ok`) | 32 | 32/32 | 0.217 s | 147.5 | 167.6 / 210.6 / 214.7 ms |
+| `commands.run` (`echo ok`) | 64 | 64/64 | 0.253 s | 253.0 | 143.9 / 242.0 / 248.9 ms |
+| `commands.run` (`echo ok`) | 128 | 128/128 | 0.521 s | 245.7 | 297.3 / 500.2 / 507.8 ms |
+| 64 KiB file write and readback | 32 | 32/32 | 0.212 s | 150.9 | 195.5 / 204.1 / 204.1 ms |
+| 64 KiB file write and readback | 64 | 64/64 | 0.334 s | 191.6 | 262.7 / 319.0 / 324.3 ms |
+
+Over the subsequent **20-minute (`1,220.3 s`) continuous soak** holding ~400 live VMs under 40 nonstop gateway workers (28 exec + 12 64 KiB file round-trip) and 13 concurrent control-plane workers, the cluster completed **564,432** gateway execs (`564,416` succeeded; P50 `54.0 ms`, P95 `101.1 ms`, P99 `189.0 ms`, `0` HTTP `500`/`503`), **75,557** 64 KiB file round-trips (`75,552` succeeded; `0` byte mismatches; P50 `166.3 ms`, P95 `303.3 ms`), **2,118** creates, **2,132** deletes, **558** pauses, **556** cross-controller resumes, **382** shared PG16 secrets, **367** cross-controller live `updateNetwork` updates, **31** snapshots, **28** forks, and **1,064** mid-create aborts with **zero HTTP `500`s and zero unexpected errors** (paginated ~400-VM `Sandbox.list` P50 `1,572 ms`, P95 `1,874 ms`). Twelve prolonged fault rounds were injected without pausing traffic:
+
+| Fault injection (20-minute chaos soak, ~400 live VMs) | Observed result |
+| --- | --- |
+| Nine partial controller `SIGKILL` rounds (1, 2, or 3 of 4 controllers down 30–65 s, including a 65 s 1→2→3 cascade, a 60 s 3-of-4 outage leaving 1 surviving controller, and rolling 100% replacement) | **202,799** execs + **27,227** 64 KiB file round-trips inside outage windows with **0 gateway errors** and **0 HTTP `500`s** on surviving controllers. Restarted controllers returned `/readyz` in `248–376 ms` and resumed admission in `24–68 ms`. |
+| Standalone gateway `SIGKILL` (`gw-1` down 45 s) | All `16` exec and `5` file transport errors of the entire 20-minute run occurred in the 12 ms kill instant on `gw-1`'s in-flight TCP sockets; failover onto `gw-2` then sustained **20,895** execs + **2,961** 64 KiB file round-trips over 43 s with **0 errors** (`gw-1` revived in `222 ms`). |
+| Total control-plane blackout (all 4 controllers `SIGKILL`ed for 45 s, 3× `nodeLeaseSeconds`) | **31,116** execs + **1,937** 64 KiB file round-trips strictly inside the 45 s blackout with **0 gateway errors**. All four controllers returned `/readyz` in `322–368 ms` and re-admitted in `46–49 ms` upon restart. |
+| PostgreSQL 16 hard crash (`pg_ctl stop -m immediate` for 35 s) | **17,772** execs + **2,502** 64 KiB file round-trips strictly inside the 35 s crash with **0 gateway errors**. All four controllers stayed alive (`0` crashes) and self-healed to admitting in **`82–86 ms`** after PG16 WAL recovery (`335 ms`) without restarting any controller; post-crash secret create/delete passed. |
+| Compound crash (`SIGKILL` 2 controllers for 45 s + `SIGKILL` remote `node-1` under 406 live VMs) | All `406` Firecracker processes stayed running; `node-1` recovered in **`30.1 s`** (`29.8 s` boot to listen), surviving controllers re-admitted `node-1` cleanly, `7,278` execs + `935` file round-trips completed with `0` errors, and `12` abandoned `starting` records auto-reaped after lease expiry. |
+| Live PG16 audit and zero-residue teardown | All four controllers agreed on `406` live VMs and `50/50` post-chaos gateway probes passed (P50 `47.5 ms`, P95 `87.1 ms`). Live PG16 inspection at `406` VMs confirmed 7 cold tables in schema `cellglen` (9 total rows, **0 live sandbox rows**). Deleting all `406` listed VMs took `29.7 s`; one sandbox interrupted mid-`resume` during the total blackout remained tracked in `suspension-pending` (`diagnostics backlog`) and was automatically reaped on lease expiry (`expiresAt`), leaving 0 Firecracker processes, 0 helpers, 0 namespaces, 0 `cgv*` interfaces, 0 VM NAT set entries, 0 workload cgroups, 0 VM dirs, and 0 suspension witnesses (`node-1`: 21 FDs / `67.0 MiB` RSS; controllers: 11–12 FDs / `30.3–31.9 MiB` RSS; gateways: 8–10 FDs / `25.9–33.4 MiB` RSS). |
 
 ## Observed bottlenecks and sizing
 
