@@ -67,6 +67,7 @@ type executionNode struct {
 	policyDirectoryInvalid bool
 	capabilityObserved     bool
 	outstanding            int
+	outstandingDemand      selectionDemandTotals
 	observationGeneration  uint64
 	refreshFlight          *nodeRefreshFlight
 	placement              placementObservation

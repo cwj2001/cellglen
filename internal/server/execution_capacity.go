@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"math"
 	"math/bits"
 	"slices"
 	"time"
@@ -217,12 +218,41 @@ func pressureBasisPoints(used, total int64) uint64 {
 	return q
 }
 
+func saturatingMulInt64(a, b int64) int64 {
+	if a <= 0 || b <= 0 {
+		return 0
+	}
+	if a > math.MaxInt64/b {
+		return math.MaxInt64
+	}
+	return a * b
+}
+
+func saturatingAddInt64(a, b int64) int64 {
+	// Preserve negative observed usage so pressureBasisPoints rejects it.
+	if a < 0 || b <= 0 {
+		return a
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
 type capacityRank struct {
-	node         *executionNode
-	pressure     uint64
-	startupSlots uint64
-	preferred    bool
-	immediateCPU bool
+	node                  *executionNode
+	demand                selectionDemand
+	pressure              uint64
+	effectivePressure     uint64
+	startupSlots          uint64
+	preferred             bool
+	immediateCPU          bool
+	projectedCapacityFit  bool
+	projectedImmediateCPU bool
+}
+
+func (r capacityRank) rankPressure() uint64 {
+	return max(r.pressure, r.effectivePressure)
 }
 
 func (d *executionRouter) rankCapacity(n *executionNode, r *capacityRequest, now time.Time) (capacityRank, bool) {
@@ -259,9 +289,11 @@ func (d *executionRouter) rankCapacity(n *executionNode, r *capacityRequest, now
 	if !cpuAccepting || ram > *v.AvailableMemoryBytes {
 		return capacityRank{}, false
 	}
-	if d := v.Disk; d != nil {
-		diskBytes := worker.SandboxDiskDemand(profile.DiskSizeMB)
-		if diskBytes <= 0 || diskBytes > *d.MaxSandboxDiskBytes || diskBytes > *d.AvailableBytes || *d.PerSandboxHostInodes > *d.AvailableInodes {
+	var diskBytes, inodes int64
+	if dk := v.Disk; dk != nil {
+		diskBytes = worker.SandboxDiskDemand(profile.DiskSizeMB)
+		inodes = *dk.PerSandboxHostInodes
+		if diskBytes <= 0 || diskBytes > *dk.MaxSandboxDiskBytes || diskBytes > *dk.AvailableBytes || inodes > *dk.AvailableInodes {
 			return capacityRank{}, false
 		}
 	}
@@ -275,12 +307,48 @@ func (d *executionRouter) rankCapacity(n *executionNode, r *capacityRequest, now
 			pressureBasisPoints(*dk.InodePool-*dk.AvailableInodes, *dk.InodePool),
 		)
 	}
+	// Project local starts for ranking only: the observation may already
+	// include their claims, so never debit them from admission budgets.
+	effectivePressure := pressure
+	var inFlight selectionDemand
+	if n.outstanding > 0 {
+		inFlight = n.outstandingDemand.saturated()
+		if inFlight == (selectionDemand{}) {
+			// Count-only selections have no recorded template geometry.
+			count := int64(n.outstanding)
+			inFlight = selectionDemand{
+				cpuMilli:    saturatingMulInt64(count, cpu),
+				memoryBytes: saturatingMulInt64(count, ram),
+				diskBytes:   saturatingMulInt64(count, diskBytes),
+				inodes:      saturatingMulInt64(count, inodes),
+			}
+		}
+		cpuUsed := saturatingAddInt64(*v.CapacityCPUMilli-*v.AvailableCPUMilli, inFlight.cpuMilli)
+		ramUsed := saturatingAddInt64(*v.MemoryPoolBytes-*v.AvailableMemoryBytes, inFlight.memoryBytes)
+		effectivePressure = max(pressure, pressureBasisPoints(cpuUsed, *v.CapacityCPUMilli), pressureBasisPoints(ramUsed, *v.MemoryPoolBytes))
+		if dk := v.Disk; dk != nil {
+			diskUsed := saturatingAddInt64(*dk.PoolBytes-*dk.AvailableBytes, inFlight.diskBytes)
+			inodesUsed := saturatingAddInt64(*dk.InodePool-*dk.AvailableInodes, inFlight.inodes)
+			effectivePressure = max(effectivePressure, pressureBasisPoints(diskUsed, *dk.PoolBytes), pressureBasisPoints(inodesUsed, *dk.InodePool))
+		}
+	}
+	immediateCPU := cpu <= *v.AvailableCPUMilli
+	projectedCapacityFit := inFlight.memoryBytes <= *v.AvailableMemoryBytes-ram
+	if dk := v.Disk; dk != nil {
+		projectedCapacityFit = projectedCapacityFit &&
+			inFlight.diskBytes <= *dk.AvailableBytes-diskBytes &&
+			inFlight.inodes <= *dk.AvailableInodes-inodes
+	}
 	return capacityRank{
-		node:         n,
-		pressure:     pressure,
-		startupSlots: uint64(max(1, *v.CapacityCPUMilli/max(1, cpu))),
-		preferred:    pressure <= 8000 && *v.Waiting == 0 && n.outstanding < preferredLocalOutstanding,
-		immediateCPU: cpu <= *v.AvailableCPUMilli,
+		node:                  n,
+		demand:                selectionDemand{cpuMilli: cpu, memoryBytes: ram, diskBytes: diskBytes, inodes: inodes},
+		pressure:              pressure,
+		effectivePressure:     effectivePressure,
+		startupSlots:          uint64(max(1, *v.CapacityCPUMilli/max(1, cpu))),
+		preferred:             pressure <= 8000 && *v.Waiting == 0 && n.outstanding < preferredLocalOutstanding,
+		immediateCPU:          immediateCPU,
+		projectedCapacityFit:  projectedCapacityFit,
+		projectedImmediateCPU: immediateCPU && inFlight.cpuMilli <= *v.AvailableCPUMilli-cpu,
 	}, true
 }
 func betterCapacity(a, b capacityRank) bool {
@@ -292,8 +360,17 @@ func betterCapacity(a, b capacityRank) bool {
 	if a.preferred != b.preferred {
 		return a.preferred
 	}
-	if a.pressure != b.pressure {
-		return a.pressure < b.pressure
+	// Prefer nodes with projected room for non-queueable RAM/disk/inodes before
+	// comparing projected CPU slots.
+	if a.projectedCapacityFit != b.projectedCapacityFit {
+		return a.projectedCapacityFit
+	}
+	// Prefer a whole remaining startup slot over lower fractional pressure.
+	if a.projectedImmediateCPU != b.projectedImmediateCPU {
+		return a.projectedImmediateCPU
+	}
+	if ap, bp := a.rankPressure(), b.rankPressure(); ap != bp {
+		return ap < bp
 	}
 	// Compare outstanding starts per slot without rounding or overflowing.
 	if a.startupSlots != b.startupSlots {
@@ -324,7 +401,7 @@ func (d *executionRouter) chooseCapacity(r *capacityRequest) (*executionNode, fu
 	if best.node == nil {
 		return nil, nil, errors.New("no fresh compatible capacity-v1 execution node")
 	}
-	complete, err := d.trackSelection(best.node)
+	complete, err := d.trackSelectionDemand(best.node, best.demand)
 	if err != nil {
 		return nil, nil, err
 	}

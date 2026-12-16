@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/bits"
 	"net/http"
 	"net/http/httptest"
@@ -92,6 +93,22 @@ func capacityObserve(t *testing.T, d *executionRouter, n *executionNode, change 
 	}
 }
 
+func checkCapacityBurst(t *testing.T, d *executionRouter, nodes []*executionNode, want [2]int) {
+	t.Helper()
+	// Keep every selection outstanding against the same cached observations.
+	for range want[0] + want[1] {
+		r := capacityRequest{profile: d.defaultProfile, storage: placementStorage{Mode: "none"}}
+		_, complete, err := d.capacityCandidate(t.Context(), &r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer complete()
+	}
+	if got := [2]int{nodes[0].outstanding, nodes[1].outstanding}; got != want {
+		t.Fatalf("burst distribution = %v, want %v", got, want)
+	}
+}
+
 func TestCapacityBurstSharesStartupSlots(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -107,21 +124,212 @@ func TestCapacityBurstSharesStartupSlots(t *testing.T) {
 				capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) {
 					v := info.Placement.Capacity.Values
 					*v.CapacityCPUMilli, *v.AvailableCPUMilli = tc.capacity[i], tc.capacity[i]
+					// Keep CPU slots, not the fixture's small RAM pool, limiting.
+					*v.MemoryPoolBytes, *v.AvailableMemoryBytes = 8<<30, 8<<30
 				})
 			}
-			// Keep all selections outstanding against the same idle observation.
-			for range 12 {
-				r := capacityRequest{profile: d.defaultProfile, storage: placementStorage{Mode: "none"}}
-				_, complete, err := d.capacityCandidate(t.Context(), &r)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer complete()
-			}
-			if got := [2]int{nodes[0].outstanding, nodes[1].outstanding}; got != tc.want {
-				t.Fatalf("burst distribution = %v, want %v", got, tc.want)
-			}
+			checkCapacityBurst(t, d, nodes, tc.want)
 		})
+	}
+}
+
+func TestCapacityBurstPreservesWholeStartupSlots(t *testing.T) {
+	d, nodes := capacityTestRouter(t, 2)
+	d.defaultProfile.CPUCount = 2
+	for i, n := range nodes {
+		capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) {
+			v := info.Placement.Capacity.Values
+			cpu := [2]int64{8000, 3000}[i]
+			*v.CapacityCPUMilli, *v.AvailableCPUMilli = cpu, cpu
+			*v.MemoryPoolBytes, *v.AvailableMemoryBytes = 8<<30, 8<<30
+		})
+	}
+	checkCapacityBurst(t, d, nodes, [2]int{3, 1})
+	// The 3000m node has lower pressure, but only 1000m left for a 2000m start.
+	checkCapacityBurst(t, d, nodes, [2]int{4, 1})
+}
+
+func TestCapacityBurstTracksMixedTemplateDemand(t *testing.T) {
+	d, nodes := capacityTestRouter(t, 2)
+	a, b := nodes[0], nodes[1]
+	for i, n := range nodes {
+		n.config.TemplateID = "small"
+		capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) {
+			info.Heartbeat.TemplateID = "small"
+			info.Heartbeat.ReadyTemplates = []string{"large", "small"}
+			info.TemplateCatalog = []nodeagent.TemplateInfo{
+				{TemplateID: "large", ManifestSHA256: multiTemplateDigest("large"), Profile: imagespec.Profile{CPUCount: 4, MemoryMB: 1024, DiskSizeMB: 2048}, Ready: true},
+				{TemplateID: "small", ManifestSHA256: multiTemplateDigest("small"), Profile: d.defaultProfile, Ready: true},
+			}
+			info.Placement.Catalog = &nodeagent.PlacementCatalog{Availability: "available", Epoch: strings.Repeat("b", 32), Revision: 1, Complete: true}
+			v := info.Placement.Capacity.Values
+			*v.AvailableCPUMilli = int64(8000 - 2000*i)
+			*v.MemoryPoolBytes, *v.AvailableMemoryBytes = 8<<30, 8<<30
+			v.Disk = testPlacementDisk(32<<30, 32<<30, 4096, 4096, 4<<30)
+		})
+	}
+	start := func(template string, want *executionNode) func() {
+		t.Helper()
+		r := capacityRequest{templateID: template, storage: placementStorage{Mode: "none"}}
+		got, complete, err := d.capacityCandidate(t.Context(), &r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Fatalf("%s start picked %s, want %s", template, got.config.ID, want.config.ID)
+		}
+		return complete
+	}
+	firstSmall := start("small", a)
+	largeB := start("large", b)
+	secondSmall := start("small", a)
+	// Both fit the observation. A has 6000m projected free; B has only 2000m.
+	r := capacityRequest{templateID: "large", storage: placementStorage{Mode: "none"}}
+	now := time.Now()
+	rankA, fitA := d.rankCapacity(a, &r, now)
+	rankB, fitB := d.rankCapacity(b, &r, now)
+	if !fitA || !fitB || !rankA.immediateCPU || !rankB.immediateCPU ||
+		!rankA.projectedImmediateCPU || rankB.projectedImmediateCPU ||
+		rankA.rankPressure() != 2500 || rankB.rankPressure() != 7500 {
+		t.Fatalf("unexpected mixed-template ranks: A=%+v B=%+v", rankA, rankB)
+	}
+	largeA := start("large", a)
+	largeA()
+	want := selectionDemand{cpuMilli: 2000, memoryBytes: 256 << 20, diskBytes: 512 << 20, inodes: 128}
+	if got := a.outstandingDemand.saturated(); got != want {
+		t.Fatalf("remaining small starts: got %+v, want %+v", got, want)
+	}
+	firstSmall()
+	secondSmall()
+	if a.outstanding != 0 || a.outstandingDemand != (selectionDemandTotals{}) {
+		t.Fatalf("completion left %d starts and %+v on A", a.outstanding, a.outstandingDemand)
+	}
+	d.mu.Lock()
+	d.expireSelections(time.Now().Add(selectionHintLifetime))
+	d.mu.Unlock()
+	if b.outstanding != 0 || b.outstandingDemand != (selectionDemandTotals{}) {
+		t.Fatalf("expiry left %d starts and %+v on B", b.outstanding, b.outstandingDemand)
+	}
+	largeB()
+	if b.outstandingDemand != (selectionDemandTotals{}) {
+		t.Fatal("late completion subtracted expired demand twice")
+	}
+}
+
+func TestCapacityDemandTotalsRecoverAfterSaturation(t *testing.T) {
+	var totals selectionDemandTotals
+	demand := selectionDemand{cpuMilli: math.MaxInt64, memoryBytes: math.MaxInt64, diskBytes: math.MaxInt64, inodes: math.MaxInt64}
+	for range maxSelectionHints {
+		totals.add(demand)
+	}
+	for remaining := maxSelectionHints; remaining > 0; remaining-- {
+		if got := totals.saturated(); got != demand {
+			t.Fatalf("%d maximum demands remaining: got %+v, want %+v", remaining, got, demand)
+		}
+		totals.sub(demand)
+	}
+	if totals != (selectionDemandTotals{}) {
+		t.Fatalf("removing all demands left %+v", totals)
+	}
+}
+
+func TestCapacityBurstPrefersNonQueueableFitOverCPUSlots(t *testing.T) {
+	d, nodes := capacityTestRouter(t, 2)
+	d.defaultProfile.MemoryMB = 1024
+	capacityObserve(t, d, nodes[0], func(info *nodeagent.NodeInfo) {
+		v := info.Placement.Capacity.Values
+		*v.CapacityCPUMilli, *v.AvailableCPUMilli = 16000, 16000
+		*v.MemoryPoolBytes, *v.AvailableMemoryBytes = 2<<30, 1<<30
+	})
+	capacityObserve(t, d, nodes[1], func(info *nodeagent.NodeInfo) {
+		v := info.Placement.Capacity.Values
+		*v.CapacityCPUMilli, *v.AvailableCPUMilli = 2000, 2000
+		*v.MemoryPoolBytes, *v.AvailableMemoryBytes = 32<<30, 32<<30
+		v.StartupOverflowMode = "queue"
+		*v.StartupOverflowMaxQueued = 16
+	})
+	checkCapacityBurst(t, d, nodes, [2]int{1, 17})
+}
+
+func TestCapacityBurstBalancesMeasuredHeadroom(t *testing.T) {
+	for _, tc := range []struct {
+		gapBP int64
+		want  [2]int
+	}{
+		{14, [2]int{12, 24}},
+		{1, [2]int{43, 85}},
+	} {
+		t.Run(fmt.Sprintf("gap-%dbp", tc.gapBP), func(t *testing.T) {
+			d, nodes := capacityTestRouter(t, 2)
+			for i, n := range nodes {
+				capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) {
+					v := info.Placement.Capacity.Values
+					v.MemoryPolicy, v.StartupMemoryPercent = "measured-headroom", 10
+					cpu := [2]int64{16000, 32000}[i]
+					pool := ([2]int64{276, 573}[i] << 30) / 10
+					used := pool * (621 + int64(i)*tc.gapBP) / 10000
+					*v.CapacityCPUMilli, *v.AvailableCPUMilli = cpu, cpu
+					*v.MemoryPoolBytes, *v.AvailableMemoryBytes = pool, pool-used
+				})
+			}
+			checkCapacityBurst(t, d, nodes, tc.want)
+		})
+	}
+}
+
+func TestCapacityBurstProjectsBottleneckDemand(t *testing.T) {
+	for _, resource := range []string{"ram", "disk", "inodes"} {
+		t.Run(resource, func(t *testing.T) {
+			d, nodes := capacityTestRouter(t, 2)
+			for i, n := range nodes {
+				capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) {
+					v := info.Placement.Capacity.Values
+					v.MemoryPolicy = "measured-headroom"
+					*v.CapacityCPUMilli, *v.AvailableCPUMilli = 32000, 32000
+					*v.MemoryPoolBytes, *v.AvailableMemoryBytes = 10000<<20, 10000<<20
+					// Keep just one resource near 70% so CPU cannot balance the burst.
+					switch resource {
+					case "ram":
+						*v.AvailableMemoryBytes = int64(3000-10*i) << 20
+					case "disk":
+						v.Disk = testPlacementDisk(10000<<20, int64(3000-20*i)<<20, 10000, 10000, 1<<30)
+					case "inodes":
+						v.Disk = testPlacementDisk(10000<<20, 10000<<20, 10000, int64(3000-20*i), 1<<30)
+					}
+				})
+			}
+			checkCapacityBurst(t, d, nodes, [2]int{6, 6})
+		})
+	}
+}
+
+func TestCapacityBurstPressureSaturates(t *testing.T) {
+	d, nodes := capacityTestRouter(t, 1)
+	n := nodes[0]
+	capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) {
+		v := info.Placement.Capacity.Values
+		*v.CapacityCPUMilli, *v.AvailableCPUMilli = math.MaxInt64, math.MaxInt64/2
+		*v.MemoryPoolBytes, *v.AvailableMemoryBytes = math.MaxInt64, math.MaxInt64/2
+		v.Disk = testPlacementDisk(math.MaxInt64, math.MaxInt64/2, math.MaxInt64, math.MaxInt64/2, 1<<30)
+	})
+	d.defaultProfile.MemoryMB = 8192 // Overflow the projection even on 32-bit hosts.
+	n.outstanding = math.MaxInt
+	r := capacityRequest{profile: d.defaultProfile, storage: placementStorage{Mode: "none"}}
+	rank, ok := d.rankCapacity(n, &r, time.Now())
+	if !ok || !rank.immediateCPU || rank.projectedImmediateCPU || rank.pressure != 5001 || rank.rankPressure() != 10000 {
+		t.Fatalf("extreme outstanding demand: rank=%+v fit=%t, want observed 5001 bp and projected 10000 bp", rank, ok)
+	}
+}
+
+func TestCapacityProjectionPreservesInvalidUsage(t *testing.T) {
+	used := saturatingAddInt64(-1, math.MaxInt64)
+	if pressureBasisPoints(used, 8000) != math.MaxUint64 {
+		t.Fatalf("projection masked negative observed usage: %d", used)
+	}
+	for _, demand := range []int64{-1, 0} {
+		if got := saturatingAddInt64(1000, saturatingMulInt64(2, demand)); got != 1000 {
+			t.Fatalf("non-positive demand %d changed observed usage to %d", demand, got)
+		}
 	}
 }
 

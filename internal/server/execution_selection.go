@@ -2,6 +2,8 @@ package server
 
 import (
 	"errors"
+	"math"
+	"math/bits"
 	"time"
 )
 
@@ -12,6 +14,60 @@ const (
 	selectionExpiryBatch      = 32
 )
 
+type selectionDemand struct {
+	cpuMilli, memoryBytes, diskBytes, inodes int64
+}
+
+// At most maxSelectionHints nonnegative int64 demands can be live. Keep the
+// full sum until ranking so removing a hint always undoes its exact demand.
+type u128 struct{ hi, lo uint64 }
+
+func (u *u128) add(v int64) {
+	var carry uint64
+	u.lo, carry = bits.Add64(u.lo, uint64(v), 0)
+	u.hi += carry
+}
+
+func (u *u128) sub(v int64) {
+	var borrow uint64
+	u.lo, borrow = bits.Sub64(u.lo, uint64(v), 0)
+	u.hi -= borrow
+}
+
+func (u u128) saturateInt64() int64 {
+	if u.hi != 0 || u.lo > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(u.lo)
+}
+
+type selectionDemandTotals struct {
+	cpuMilli, memoryBytes, diskBytes, inodes u128
+}
+
+func (s *selectionDemandTotals) add(d selectionDemand) {
+	s.cpuMilli.add(d.cpuMilli)
+	s.memoryBytes.add(d.memoryBytes)
+	s.diskBytes.add(d.diskBytes)
+	s.inodes.add(d.inodes)
+}
+
+func (s *selectionDemandTotals) sub(d selectionDemand) {
+	s.cpuMilli.sub(d.cpuMilli)
+	s.memoryBytes.sub(d.memoryBytes)
+	s.diskBytes.sub(d.diskBytes)
+	s.inodes.sub(d.inodes)
+}
+
+func (s *selectionDemandTotals) saturated() selectionDemand {
+	return selectionDemand{
+		cpuMilli:    s.cpuMilli.saturateInt64(),
+		memoryBytes: s.memoryBytes.saturateInt64(),
+		diskBytes:   s.diskBytes.saturateInt64(),
+		inodes:      s.inodes.saturateInt64(),
+	}
+}
+
 // Hints describe controller-local work, never execution custody. The heap and
 // exact token index share router.mu with selection and per-owner counts. Values
 // live in the bounded heap; only the returned completion closure allocates per
@@ -20,11 +76,16 @@ type selectionHint struct {
 	token   uint64
 	node    *executionNode
 	expires time.Time
+	demand  selectionDemand
 }
 
-// trackSelection requires router.mu, including across the owner choice. Token
-// exhaustion refuses rather than ever reusing the identity of a late callback.
 func (d *executionRouter) trackSelection(node *executionNode) (func(), error) {
+	return d.trackSelectionDemand(node, selectionDemand{})
+}
+
+// Both tracking paths require router.mu, including across the owner choice.
+// Token exhaustion refuses rather than reusing the identity of a late callback.
+func (d *executionRouter) trackSelectionDemand(node *executionNode, demand selectionDemand) (func(), error) {
 	if len(d.selections) >= maxSelectionHints || d.nextSelection == ^uint64(0) {
 		return nil, errors.New("automatic selection work limit reached")
 	}
@@ -34,8 +95,9 @@ func (d *executionRouter) trackSelection(node *executionNode) (func(), error) {
 	d.nextSelection++
 	token := d.nextSelection
 	d.selectionIndex[token] = len(d.selections)
-	d.selections = append(d.selections, selectionHint{token: token, node: node, expires: time.Now().Add(selectionHintLifetime)})
+	d.selections = append(d.selections, selectionHint{token: token, node: node, expires: time.Now().Add(selectionHintLifetime), demand: demand})
 	node.outstanding++
+	node.outstandingDemand.add(demand)
 	d.selectionUp(len(d.selections) - 1)
 	return func() {
 		d.mu.Lock()
@@ -101,6 +163,7 @@ func (d *executionRouter) removeSelection(index int) {
 	d.selections = d.selections[:last]
 	delete(d.selectionIndex, hint.token)
 	hint.node.outstanding--
+	hint.node.outstandingDemand.sub(hint.demand)
 	if index < last {
 		if index > 0 && d.selections[index].expires.Before(d.selections[(index-1)/2].expires) {
 			d.selectionUp(index)
