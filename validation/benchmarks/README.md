@@ -24,6 +24,9 @@ Repeatable benchmark, endurance soak, restart-recovery, and multi-controller HA 
 | `soak-24h.mjs` | Long-running continuous mixed workload (creates, execs, file I/O, wildcard brokered HTTPS, live policy updates, pauses, snapshots, forks, mid-create aborts, negative probes) | 24h stability, 0 HTTP `500`, flat RSS/FD trend, bounded audit SQLite growth |
 | `overcommit-soak.mjs` | High-density 400-VM overcommit soak holding 320 dirty-RAM guests with scheduled memory-pressure spike, `SIGTERM`, and `SIGKILL` fault injection | Memory-pressure `503` without OOM, recovery under churn, zero residue |
 | `ha-chaos.mjs` | 4 active-active controllers + 2 standalone `data-gateway`s + PostgreSQL 16 + L4 TLS-passthrough LB + ~400 live VMs across 12 escalating chaos rounds (single/double/triple controller `SIGKILL`s for 30–65 s, rolling 100% replacement, `gw-1` kill, 45 s total 4-controller blackout, 35 s PG16 `-m immediate` hard crash + zero-restart controller self-healing, compound 2-controller + remote `node-agent` `SIGKILL`) | Continuous gateway data-plane continuity (`exec` + 64 KiB file integrity), control-plane failover with 0 HTTP `500`, PG16 zero live sandbox rows, zero-residue teardown |
+| `cluster-2node-functional.mjs` | 3-host, 2-KVM-worker functional, E2B SDK v2.55.0, and zero-trust security regression across both execution workers | Cross-node balanced placement, dual-worker E2B SDK matrix (exec, files, PTY, inotify `watchDir`, same-ID pause/resume, snapshot+fork), cross-controller PG16 `/secrets` vault, dynamic & static brokered HTTPS, unconditional `403` control-plane SSRF hard block, audit secret-free check, PG16 zero live sandbox rows |
+| `cluster-2node-scale.mjs` | 3-host, 2-KVM-worker horizontal scaling & density suite (`--only=burst\|dataplane\|ops\|active\|idle`) | `16..1,500` cold-start burst scaling across 2 workers, 200-VM dual-gateway `exec` / 64 KiB file / 128-way brokered HTTPS, 64-way `pause`/`resume`/`updateNetwork`, active `32 MiB`/VM headroom spillover ceiling, high-density idle ceiling, PSS breakdown, zero-residue teardown |
+| `cluster-2node-chaos-and-eviction.mjs` | 3-host, 2-KVM-worker 500-VM HA chaos (`--only=chaos`) + live `--force-offline` eviction drill (`--only=eviction`) | 2/4, 3/4, 4/4 controller blackouts, 35 s PG16 hard crash, `gw-1` kill, rolling `node-1` & `node-2` `SIGKILL` (peer zero-error continuity + parallel recovery), plus negative guards (`node_not_draining`, `node_reachable_not_quiescent`, `cannot_remove_last_node`), stale-controller `503 configuration_superseded` drift protection, and zero-error rolling config sync |
 | `telemetry.sh` | Periodic host & daemon sampler (`RSS`, `PSS`, open FDs, Firecracker/helper counts, netns/veth/cgroup counts, SQLite sizes, dmesg OOM check) | JSONL time series for soak trend analysis |
 
 ## Example Commands
@@ -70,7 +73,23 @@ export DURATION_SEC=1200
 node validation/benchmarks/ha-chaos.mjs
 ```
 
-### 4. Host telemetry sampler (run on the execution host)
+### 4. Multi-worker (2 KVM hosts) functional, scaling, chaos, and live `--force-offline` eviction
+```sh
+export NODE_EXTRA_CA_CERTS=/tmp/cellglen-2node/combined-ca.crt
+export CLUSTER_CTRL_IP=<control-host-ip>
+export CTRL_HOST=<control-host-ip>
+export NODE1_SSH=dev@<kvm-worker-1>
+export NODE2_SSH=dev@<kvm-worker-2>
+export NODE2_ROOT_SSH=root@<kvm-worker-2>
+
+node validation/benchmarks/cluster-2node-functional.mjs
+node validation/benchmarks/cluster-2node-scale.mjs --only=burst,dataplane,ops
+node validation/benchmarks/cluster-2node-scale.mjs --only=active
+node validation/benchmarks/cluster-2node-scale.mjs --only=idle
+node validation/benchmarks/cluster-2node-chaos-and-eviction.mjs
+```
+
+### 5. Host telemetry sampler (run on the execution host)
 ```sh
 ./validation/benchmarks/telemetry.sh /var/lib/cellglen /tmp/telemetry.jsonl 30 /sys/fs/cgroup/cellglen-workload
 ```
