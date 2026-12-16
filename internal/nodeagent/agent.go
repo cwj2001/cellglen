@@ -477,11 +477,20 @@ func (a *Agent) heartbeat(ctx context.Context) {
 		res.Body.Close()
 	}
 }
+
+func (a *Agent) newHTTPServer() (*http.Server, error) {
+	tc, err := tlsMaterial(a.cfg.TLS, a.cfg.ID)
+	if err != nil {
+		return nil, err
+	}
+	return &http.Server{Addr: a.cfg.Listen, Handler: a.Handler(), TLSConfig: tc, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 32 << 10}, nil
+}
+
 func (a *Agent) Run(ctx context.Context) error {
 	if _, err := managementjson.Allowance(a.cfg.ManagementBodyTimeoutSeconds); err != nil {
 		return err
 	}
-	tc, err := tlsMaterial(a.cfg.TLS, a.cfg.ID)
+	server, err := a.newHTTPServer()
 	if err != nil {
 		return err
 	}
@@ -492,8 +501,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	a.cancel = cancel
-	a.server = &http.Server{Addr: a.cfg.Listen, Handler: a.Handler(), TLSConfig: tc, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
-	server := a.server
+	a.server = server
 	a.wg.Add(1)
 	a.mu.Unlock()
 	defer cancel()

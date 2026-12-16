@@ -76,6 +76,37 @@ func (ca *testCA) identity(t *testing.T, cn string, hosts ...string) TLSFiles {
 	return files
 }
 
+func TestInternalHTTPIdlePools(t *testing.T) {
+	identity := newCA(t).identity(t, "node-a")
+	a := &Agent{cfg: Config{ID: "node-a", TLS: identity}}
+	server, err := a.newHTTPServer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if server.IdleTimeout != 90*time.Second {
+		t.Fatalf("server idle timeout = %v, want 90s", server.IdleTimeout)
+	}
+	client, err := transport(identity, "node-a", "controller")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		tr      *http.Transport
+		perHost int
+	}{
+		{"mTLS", client, 64},
+		{"forwarding", newGuestTransport(0).Transport, 32},
+	} {
+		if idle := tc.tr.IdleConnTimeout; idle != 30*time.Second || idle >= server.IdleTimeout {
+			t.Errorf("%s idle timeout = %v, want 30s below server timeout %v", tc.name, idle, server.IdleTimeout)
+		}
+		if tc.tr.MaxIdleConns != 128 || tc.tr.MaxIdleConnsPerHost != tc.perHost {
+			t.Errorf("%s idle pool = %d total, %d per host; want 128 and %d", tc.name, tc.tr.MaxIdleConns, tc.tr.MaxIdleConnsPerHost, tc.perHost)
+		}
+	}
+}
+
 type disposition struct{}
 
 func (disposition) Error() string         { return "private native details must never cross transport" }

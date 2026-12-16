@@ -49,6 +49,8 @@ Use `GET /readyz`, not `/healthz`, for controller load-balancer readiness. It us
 
 Run `cellglen doctor --dir "$DEPLOY_DIR"` with the role's deployment directory. It does not change cluster or sandbox state. On local and worker hosts, it creates and removes brief temporary probe files to verify filesystem permissions and reflink support. Check `arp_neighbor_table` (the IPv4 neighbor table needs at least `3 × maxInstances + 128` entries) and `port_range_overlap` (forwarded ports and unreserved slot DNS/broker ports must not collide with the host's ephemeral range). TLS material checks on controllers, workers, and gateways flag invalid or expired certificates and warn when checked certificates expire within 30 days.
 
+- `nested_kvm_density`: Keep `maxInstances <= 900` per host on nested KVM. Some cloud hypervisors can experience shadow-EPT/VMCS thrashing near 1,000 nested microVMs. Use bare-metal KVM for higher density.
+
 On hosts running NetworkManager, exclude CellGlen's host-side sandbox veths from NetworkManager with this rule in `/etc/NetworkManager/conf.d/99-cellglen-unmanaged.conf`. It does not disable udev processing:
 
 ```ini

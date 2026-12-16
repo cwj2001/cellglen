@@ -26,7 +26,7 @@ func newGuestTransport(limit int) *guestTransport {
 		limit = defaultMaxConcurrentGuestRequests
 	}
 	return &guestTransport{
-		Transport: &http.Transport{Proxy: nil, MaxIdleConns: 64, MaxIdleConnsPerHost: 8, IdleConnTimeout: 60 * time.Second},
+		Transport: &http.Transport{Proxy: nil, MaxIdleConns: 128, MaxIdleConnsPerHost: 32, IdleConnTimeout: 30 * time.Second},
 		limit:     int64(limit),
 	}
 }

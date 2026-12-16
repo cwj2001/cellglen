@@ -356,11 +356,11 @@ func TestDoctorHealthyAndFailingStates(t *testing.T) {
 		t.Fatalf("init failed: %s %s", out.String(), diag.String())
 	}
 
-	// 1. All checks pass (with --dir: 16 checks including host_forward_policy, host_ip_forward, port_range_overlap, arp_neighbor_table; without --dir: 13 checks).
+	// 1. All checks pass; the density advisory requires a configured execution role.
 	env, _, _, _ := healthyDoctorEnv(t, initDir)
 	res := executeDoctor(doctorOptions{dir: initDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, env)
-	if !res.OK || res.Failed != 0 || res.Warned != 0 || res.Passed != 16 {
-		t.Fatalf("expected all 16 checks passing, got %+v", res)
+	if !res.OK || res.Failed != 0 || res.Warned != 0 || !hasPassingDensityCheck(res) {
+		t.Fatalf("expected all local checks passing, got %+v", res)
 	}
 	var probedNoDir string
 	envNoDir, _, _, _ := healthyDoctorEnv(t, initDir)
@@ -377,7 +377,7 @@ func TestDoctorHealthyAndFailingStates(t *testing.T) {
 		t.Fatalf("doctor without --dir probed %q for reflink, want jc.Home %q", probedNoDir, wantHome)
 	}
 	var tbl bytes.Buffer
-	if err := writeDoctorTable(&tbl, res); err != nil || !strings.Contains(tbl.String(), "16 passed, 0 warnings, 0 failed") {
+	if err := writeDoctorTable(&tbl, res); err != nil || !strings.Contains(tbl.String(), fmt.Sprintf("%d passed, 0 warnings, 0 failed", len(res.Checks))) {
 		t.Fatalf("unexpected doctor table: %v\n%s", err, tbl.String())
 	}
 
@@ -1137,7 +1137,7 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 		t.Fatalf("controller doctor failed: %+v", ctrlDoc)
 	}
 	for _, c := range ctrlDoc.Checks {
-		if c.Name == "kvm" || c.Name == "reflink" || c.Name == "vmm_helper_config" {
+		if c.Name == "kvm" || c.Name == "nested_kvm_density" || c.Name == "reflink" || c.Name == "vmm_helper_config" {
 			t.Fatalf("controller doctor unexpectedly ran KVM check %q", c.Name)
 		}
 	}
@@ -1197,7 +1197,7 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 	}
 	sawPendingWarn := false
 	for _, c := range gwDoc.Checks {
-		if c.Name == "kvm" || c.Name == "reflink" {
+		if c.Name == "kvm" || c.Name == "nested_kvm_density" || c.Name == "reflink" {
 			t.Fatalf("gateway doctor unexpectedly ran KVM check %q", c.Name)
 		}
 		if c.Name == "gateway_nodes" && c.Status == "warn" {
@@ -1233,7 +1233,7 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 	cg.UID = 1000
 	nodeMetas["/sys/fs/cgroup/cellglen-workload"] = cg
 	nodeDoc := executeDoctor(doctorOptions{dir: nodeDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, nodeDocEnv)
-	if !nodeDoc.OK || nodeDoc.Role != "node-agent" || nodeDoc.Failed != 0 || nodeDoc.Passed != 17 {
+	if !nodeDoc.OK || nodeDoc.Role != "node-agent" || nodeDoc.Passed != len(nodeDoc.Checks) || !hasPassingDensityCheck(nodeDoc) {
 		t.Fatalf("node-agent doctor failed: %+v", nodeDoc)
 	}
 }
@@ -1296,14 +1296,14 @@ func TestDoctorEgressBrokerSecretFilePermissionsCheck(t *testing.T) {
 		files["/etc/cellglen/vmm-helper.json"] = b
 	}
 
-	// 1. Healthy 0600 secretFile owned by node UID + 0644 caFile + matching jail ceiling passes with 14 checks.
+	// 1. Healthy 0600 secretFile owned by node UID + 0644 caFile + matching jail ceiling passes.
 	env, metas, files, _ := healthyDoctorEnv(t, initDir)
 	setHelperRoutes(files, []string{"openai"})
 	metas[secretPath] = fileMeta{Exists: true, IsReg: true, Mode: 0600, UID: uint32(os.Geteuid())}
 	metas[caPath] = fileMeta{Exists: true, IsReg: true, Mode: 0644, UID: 0}
 	res := executeDoctor(doctorOptions{dir: initDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, env)
-	if !res.OK || res.Failed != 0 || res.Passed != 17 {
-		t.Fatalf("expected healthy doctor with egress_broker to pass 17 checks, got %+v", res)
+	if !res.OK || res.Passed != len(res.Checks) {
+		t.Fatalf("expected all checks including egress_broker to pass, got %+v", res)
 	}
 	foundPass := false
 	for _, c := range res.Checks {

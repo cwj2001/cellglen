@@ -631,6 +631,43 @@ func checkDoctorPortRange(portMin, portMax int, env doctorEnv) doctorCheck {
 	}
 }
 
+func hasHypervisorFlag(cpuinfo []byte) bool {
+	for line := range bytes.Lines(cpuinfo) {
+		key, flags, ok := bytes.Cut(line, []byte(":"))
+		if !ok || string(bytes.TrimSpace(key)) != "flags" {
+			continue
+		}
+		for flag := range bytes.FieldsSeq(flags) {
+			if string(flag) == "hypervisor" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func checkDoctorNestedKVMDensity(maxInstances int, env doctorEnv) doctorCheck {
+	const limit = 900
+	check := doctorCheck{Name: "nested_kvm_density", Status: "pass", Required: false}
+	if maxInstances <= limit {
+		check.Detail = fmt.Sprintf("maxInstances=%d is within the nested KVM recommendation", maxInstances)
+		return check
+	}
+	cpuinfo, err := env.readFile("/proc/cpuinfo")
+	switch {
+	case err != nil:
+		check.Status = "warn"
+		check.Detail = "unable to read /proc/cpuinfo to assess nested KVM density"
+	case hasHypervisorFlag(cpuinfo):
+		check.Status = "warn"
+		check.Detail = fmt.Sprintf("maxInstances=%d on nested KVM: cloud L0 hypervisors can experience shadow-EPT/VMCS thrashing around 1,000 L2 microVMs per host", maxInstances)
+		check.Fix = fmt.Sprintf("Set maxInstances <= %d on nested KVM or use bare-metal KVM for higher per-host density", limit)
+	default:
+		check.Detail = "no hypervisor CPU flag detected"
+	}
+	return check
+}
+
 func checkDoctorNeighborTable(maxInstances int, env doctorEnv) doctorCheck {
 	const sysctlPath = "/proc/sys/net/ipv4/neigh/default/gc_thresh3"
 	raw, err := env.readFile(sysctlPath)
@@ -1464,7 +1501,7 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 				dec.DisallowUnknownFields()
 				if err := dec.Decode(&cfg); err != nil {
 					add(doctorCheck{Name: "deployment_config", Status: "fail", Required: true, Detail: roleCfgPath + " failed strict JSON decode", Fix: "Inspect node-agent.json"})
-				} else if _, err := nodeagent.NormalizeConfigFields(cfg, false); err != nil {
+				} else if normalized, err := nodeagent.NormalizeConfigFields(cfg, false); err != nil {
 					add(doctorCheck{Name: "deployment_config", Status: "fail", Required: true, Detail: roleCfgPath + " invalid fields: " + err.Error(), Fix: "Inspect node-agent.json"})
 				} else if err := worker.ValidateConfigFields(cfg.Worker); err != nil {
 					add(doctorCheck{Name: "deployment_config", Status: "fail", Required: true, Detail: roleCfgPath + " invalid worker config: " + err.Error(), Fix: "Inspect node-agent.json"})
@@ -1483,6 +1520,7 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 					if cfg.MaxInstances > 0 {
 						add(checkDoctorNeighborTable(cfg.MaxInstances, env))
 					}
+					add(checkDoctorNestedKVMDensity(normalized.MaxInstances, env))
 					if cfg.EgressBroker != nil {
 						add(checkDoctorEgressBroker(*cfg.EgressBroker, expectedNodeUID, hasJail, jailCredentialRoutes, helperCfgPath, env))
 					}
@@ -1502,6 +1540,7 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 				}
 				if hasInitSandboxd && initSandboxd.MaxInstances > 0 {
 					add(checkDoctorNeighborTable(initSandboxd.MaxInstances, env))
+					add(checkDoctorNestedKVMDensity(initSandboxd.MaxInstances, env))
 				}
 				if hasInitSandboxd && initSandboxd.EgressBroker != nil {
 					add(checkDoctorEgressBroker(*initSandboxd.EgressBroker, expectedNodeUID, hasJail, jailCredentialRoutes, helperCfgPath, env))

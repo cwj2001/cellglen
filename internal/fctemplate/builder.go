@@ -316,7 +316,7 @@ func Build(ctx context.Context, o BuildOptions) (err error) {
 			}
 		}
 		err = errors.Join(err, d.Kill(context.Background(), id))
-		err = errors.Join(err, runCommand(context.Background(), stdout, stderr, "sudo", "-n", o.Helper, "net-down", "--id", id, "--slot", fmt.Sprint(o.Slot)))
+		err = errors.Join(err, firecracker.RunNetworkHelper(context.Background(), o.Helper, "net-down", nil, stdout, stderr, "--id", id, "--slot", fmt.Sprint(o.Slot)))
 	}()
 	n := struct{ Namespace, Tap, MAC string }{applied.Namespace, applied.Tap, applied.GuestMAC}
 	if _, e = d.Boot(ctx, id, firecracker.Machine{VCPUs: o.VCPUs, MemoryMiB: o.Memory}, disk, firecracker.Network{Namespace: n.Namespace, TapName: n.Tap, GuestMAC: n.MAC}, firecracker.Placement{Name: o.Group}, "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/init.sh quiet"); e != nil {

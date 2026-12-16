@@ -128,7 +128,7 @@ func serveController(ctx context.Context, args []string, out io.Writer, logger *
 		Handler:           app,
 		TLSConfig:         tlsConfig,
 		ReadHeaderTimeout: 5 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		IdleTimeout:       90 * time.Second,
 		MaxHeaderBytes:    32 << 10,
 	}
 	done := make(chan error, 1)

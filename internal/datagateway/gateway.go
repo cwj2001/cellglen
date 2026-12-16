@@ -106,7 +106,7 @@ func (g *Gateway) Serve(ctx context.Context) error {
 func (g *Gateway) ServeListener(ctx context.Context, listener net.Listener) error {
 	defer g.Close()
 	defer listener.Close()
-	server := &http.Server{Handler: g, TLSConfig: g.tls.Clone(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
+	server := &http.Server{Handler: g, TLSConfig: g.tls.Clone(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 32 << 10}
 	defer server.Close()
 	done := make(chan error, 1)
 	go func() { done <- server.ServeTLS(listener, "", "") }()

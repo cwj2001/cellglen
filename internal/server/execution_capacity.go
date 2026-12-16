@@ -220,6 +220,7 @@ func pressureBasisPoints(used, total int64) uint64 {
 type capacityRank struct {
 	node         *executionNode
 	pressure     uint64
+	startupSlots uint64
 	preferred    bool
 	immediateCPU bool
 }
@@ -274,7 +275,13 @@ func (d *executionRouter) rankCapacity(n *executionNode, r *capacityRequest, now
 			pressureBasisPoints(*dk.InodePool-*dk.AvailableInodes, *dk.InodePool),
 		)
 	}
-	return capacityRank{node: n, pressure: pressure, preferred: pressure <= 8000 && *v.Waiting == 0 && n.outstanding < preferredLocalOutstanding, immediateCPU: cpu <= *v.AvailableCPUMilli}, true
+	return capacityRank{
+		node:         n,
+		pressure:     pressure,
+		startupSlots: uint64(max(1, *v.CapacityCPUMilli/max(1, cpu))),
+		preferred:    pressure <= 8000 && *v.Waiting == 0 && n.outstanding < preferredLocalOutstanding,
+		immediateCPU: cpu <= *v.AvailableCPUMilli,
+	}, true
 }
 func betterCapacity(a, b capacityRank) bool {
 	// Avoid queue latency first: a node that can start now beats any node that
@@ -287,6 +294,17 @@ func betterCapacity(a, b capacityRank) bool {
 	}
 	if a.pressure != b.pressure {
 		return a.pressure < b.pressure
+	}
+	// Compare outstanding starts per slot without rounding or overflowing.
+	if a.startupSlots != b.startupSlots {
+		aHi, aLo := bits.Mul64(uint64(a.node.outstanding), b.startupSlots)
+		bHi, bLo := bits.Mul64(uint64(b.node.outstanding), a.startupSlots)
+		if aHi != bHi {
+			return aHi < bHi
+		}
+		if aLo != bLo {
+			return aLo < bLo
+		}
 	}
 	if a.node.outstanding != b.node.outstanding {
 		return a.node.outstanding < b.node.outstanding

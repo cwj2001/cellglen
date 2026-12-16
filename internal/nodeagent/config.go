@@ -172,7 +172,8 @@ func transport(c TLSFiles, own, peer string) (*http.Transport, error) {
 		}
 		return nil
 	}
-	return &http.Transport{TLSClientConfig: tc, Proxy: nil, ForceAttemptHTTP2: true, MaxIdleConns: 64, MaxIdleConnsPerHost: 16, IdleConnTimeout: 60 * time.Second, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 0}, nil
+	// Retire idle connections well before peers close them, especially for non-retryable creates.
+	return &http.Transport{TLSClientConfig: tc, Proxy: nil, ForceAttemptHTTP2: true, MaxIdleConns: 128, MaxIdleConnsPerHost: 64, IdleConnTimeout: 30 * time.Second, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 0}, nil
 }
 func protectedDir(dir string) error {
 	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {

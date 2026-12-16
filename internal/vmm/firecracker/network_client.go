@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -22,14 +21,13 @@ func invokeNetwork(ctx context.Context, helper, id string, slot int, verb string
 	if err != nil || len(data) > NetworkInputLimit {
 		return nil, errors.New("invalid network helper input")
 	}
-	argv := append([]string{"-n", helper, verb, "--id", id, "--slot", strconv.Itoa(slot)}, args...)
-	cmd := exec.CommandContext(ctx, "sudo", argv...)
-	cmd.Stdin = bytes.NewReader(data)
+	argv := append([]string{"--id", id, "--slot", strconv.Itoa(slot)}, args...)
 	stderr := &boundedDiagnostic{limit: 256}
-	cmd.Stderr = stderr
 	output := networkOutput{}
-	cmd.Stdout = &output
-	if cmd.Run() != nil {
+	if err := RunNetworkHelper(ctx, helper, verb, bytes.NewReader(data), &output, stderr, argv...); err != nil {
+		if errors.Is(err, ErrNetworkHelperNotDispatched) {
+			return nil, err
+		}
 		if msg := stderr.summary(); msg != "" {
 			return nil, errors.New("network helper unavailable or refused " + verb + ": " + msg)
 		}

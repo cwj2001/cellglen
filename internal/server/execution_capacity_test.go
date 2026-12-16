@@ -92,6 +92,48 @@ func capacityObserve(t *testing.T, d *executionRouter, n *executionNode, change 
 	}
 }
 
+func TestCapacityBurstSharesStartupSlots(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		capacity [2]int64
+		want     [2]int
+	}{
+		{"homogeneous", [2]int64{16000, 16000}, [2]int{6, 6}},
+		{"heterogeneous", [2]int64{16000, 32000}, [2]int{4, 8}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, nodes := capacityTestRouter(t, 2)
+			for i, n := range nodes {
+				capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) {
+					v := info.Placement.Capacity.Values
+					*v.CapacityCPUMilli, *v.AvailableCPUMilli = tc.capacity[i], tc.capacity[i]
+				})
+			}
+			// Keep all selections outstanding against the same idle observation.
+			for range 12 {
+				r := capacityRequest{profile: d.defaultProfile, storage: placementStorage{Mode: "none"}}
+				_, complete, err := d.capacityCandidate(t.Context(), &r)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer complete()
+			}
+			if got := [2]int{nodes[0].outstanding, nodes[1].outstanding}; got != tc.want {
+				t.Fatalf("burst distribution = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCapacityStartupRatioDoesNotOverflow(t *testing.T) {
+	// The smaller node's cross product is 2^64, which would wrap to zero.
+	small := capacityRank{node: &executionNode{outstanding: 2048}, startupSlots: 1 << 50}
+	large := capacityRank{node: &executionNode{outstanding: 2048}, startupSlots: 1 << 53}
+	if !betterCapacity(large, small) || betterCapacity(small, large) {
+		t.Fatal("equal outstanding work should favor the larger node")
+	}
+}
+
 func TestCapacityRankingUsesAdvertisedStartupCPUReservation(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

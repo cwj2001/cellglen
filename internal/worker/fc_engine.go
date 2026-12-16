@@ -199,16 +199,12 @@ func (f *Firecracker) vmDir(id string) string { return filepath.Join(f.Config().
 func (f *Firecracker) netPath(id string) string {
 	return filepath.Join(f.Config().Home, "networks", id+".json")
 }
-func (f *Firecracker) helper(ctx context.Context, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "sudo", append([]string{"-n", f.Config().Helper}, args...)...)
+func (f *Firecracker) helper(ctx context.Context, verb string, args ...string) ([]byte, error) {
 	out := boundedOutput{max: 64 << 10}
 	diagnostic := helperStderr{}
-	cmd.Stdout = &out
-	cmd.Stderr = &diagnostic
-	if cmd.Run() != nil {
-		verb := ""
-		if len(args) > 0 {
-			verb = args[0]
+	if err := firecracker.RunNetworkHelper(ctx, f.Config().Helper, verb, nil, &out, &diagnostic, args...); err != nil {
+		if errors.Is(err, firecracker.ErrNetworkHelperNotDispatched) {
+			return nil, err
 		}
 		return nil, fmt.Errorf("Firecracker network helper failed (%s): %s", verb, diagnostic.String())
 	}
@@ -358,7 +354,11 @@ func (f *Firecracker) UpdateNetwork(ctx context.Context, i core.Instance, newEgr
 	defer cancel()
 	updated, err := firecracker.UpdateNetwork(ctx, f.Config().Helper, i.ID, n.Index, plan)
 	if err != nil {
-		return 0, firecracker.NetworkReceipt{}, fmt.Errorf("net-update: %w", err)
+		cause := fmt.Errorf("net-update: %w", err)
+		if errors.Is(err, firecracker.ErrNetworkHelperNotDispatched) {
+			return 0, firecracker.NetworkReceipt{}, &StartupError{cause: cause, stage: "network", cleanupComplete: true, nativeStarted: false}
+		}
+		return 0, firecracker.NetworkReceipt{}, cause
 	}
 	n.Receipt = updated.Receipt
 	n.Guest = updated.Guest

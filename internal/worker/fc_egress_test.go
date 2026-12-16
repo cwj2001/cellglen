@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +17,60 @@ import (
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
+
+func TestFirecrackerUpdateNetworkDispatchDisposition(t *testing.T) {
+	home := t.TempDir()
+	if err := os.Mkdir(filepath.Join(home, "networks"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, script := range map[string]string{
+		"sudo":   "#!/bin/sh\nshift\nexec \"$@\"\n",
+		"helper": "#!/bin/sh\n[ \"$1\" = net-update ] || exit 2\ncat >/dev/null\necho 'update failed after dispatch' >&2\nexit 1\n",
+	} {
+		if err := os.WriteFile(filepath.Join(home, name), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", home+":"+os.Getenv("PATH"))
+	f := &Firecracker{w: &Worker{config: Config{Home: home, Helper: filepath.Join(home, "helper"), OperationTimeoutSeconds: 5}}}
+	i := core.Instance{ID: "vm"}
+	if err := f.writeNetwork(i.ID, fcNetwork{Index: 1}); err != nil {
+		t.Fatal(err)
+	}
+	policy, err := egress.Resolve(egress.Ceiling{Version: egress.SchemaVersion, Mode: egress.Deny}, egress.Request{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _, err = f.UpdateNetwork(ctx, i, policy, BrokerInitData{})
+	var started interface{ NativeStarted() bool }
+	var cleanup interface{ CleanupComplete() bool }
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, firecracker.ErrNetworkHelperNotDispatched) ||
+		!errors.As(err, &started) || started.NativeStarted() || !errors.As(err, &cleanup) || !cleanup.CleanupComplete() {
+		t.Fatalf("undispatched update did not report a clean refusal: %v", err)
+	}
+
+	_, _, err = f.UpdateNetwork(t.Context(), i, policy, BrokerInitData{})
+	if err == nil || !strings.Contains(err.Error(), "update failed after dispatch") || errors.Is(err, firecracker.ErrNetworkHelperNotDispatched) {
+		t.Fatalf("expected a dispatched helper failure, got %v", err)
+	}
+	if (errors.As(err, &started) && !started.NativeStarted()) || (errors.As(err, &cleanup) && cleanup.CleanupComplete()) {
+		t.Fatalf("dispatched update incorrectly reported a clean refusal: %v", err)
+	}
+}
+
+func TestFirecrackerUndispatchedTeardownDoesNotConfirmCleanup(t *testing.T) {
+	f := &Firecracker{w: &Worker{config: Config{Helper: "/helper"}}}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := f.helper(ctx, "net-down", "--id", "vm", "--slot", "1")
+	var cleanup interface{ CleanupComplete() bool }
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, firecracker.ErrNetworkHelperNotDispatched) || errors.As(err, &cleanup) {
+		t.Fatalf("expected undispatched teardown without a cleanup disposition, got %v", err)
+	}
+}
 
 func TestCheckEgressRestoreSupportsSixteenResolvers(t *testing.T) {
 	for _, count := range []int{9, 16} {
