@@ -1,6 +1,6 @@
 # Benchmarks and capacity sizing
 
-These measurements cover workloads run during CellGlen v0.1.0 development. Results come from separate runs, not one run of the packaged release. Repeatable harnesses for these suites live in [`validation/benchmarks/`](../../validation/benchmarks/README.md). Use them to plan tests on your own hosts, not as capacity or latency guarantees.
+These measurements cover workloads run during CellGlen v0.1.0 development. Results come from separate runs, not one run of the packaged release. Repeatable harnesses for these suites live in [`validation/benchmarks/`](https://github.com/cwj2001/cellglen/blob/main/validation/benchmarks/README.md). Use them to plan tests on your own hosts, not as capacity or latency guarantees.
 
 ## Test environment
 
