@@ -27,6 +27,7 @@ Repeatable benchmark, endurance soak, restart-recovery, and multi-controller HA 
 | `cluster-2node-functional.mjs` | 3-host, 2-KVM-worker functional, E2B SDK v2.55.0, and zero-trust security regression across both execution workers | Cross-node balanced placement, dual-worker E2B SDK matrix (exec, files, PTY, inotify `watchDir`, same-ID pause/resume, snapshot+fork), cross-controller PG16 `/secrets` vault, dynamic & static brokered HTTPS, unconditional `403` control-plane SSRF hard block, audit secret-free check, PG16 zero live sandbox rows |
 | `cluster-2node-scale.mjs` | 3-host, 2-KVM-worker horizontal scaling & density suite (`--only=burst\|dataplane\|ops\|active\|idle`) | `16..1,500` cold-start burst scaling across 2 workers, 200-VM dual-gateway `exec` / 64 KiB file / 128-way brokered HTTPS, 64-way `pause`/`resume`/`updateNetwork`, active `32 MiB`/VM headroom spillover ceiling, high-density idle ceiling, PSS breakdown, zero-residue teardown |
 | `cluster-2node-chaos-and-eviction.mjs` | 3-host, 2-KVM-worker 500-VM HA chaos (`--only=chaos`) + live `--force-offline` eviction drill (`--only=eviction`) | 2/4, 3/4, 4/4 controller blackouts, 35 s PG16 hard crash, `gw-1` kill, rolling `node-1` & `node-2` `SIGKILL` (peer zero-error continuity + parallel recovery), plus negative guards (`node_not_draining`, `node_reachable_not_quiescent`, `cannot_remove_last_node`), stale-controller `503 configuration_superseded` drift protection, and zero-error rolling config sync |
+| `baremetal-extreme.mjs` | Uncapped single-host bare-metal extreme suite (`--only=single,burst,dataplane,active_suspend,idle`) | `N=1×30` sequential restore latency + `steps_ms`, `16..5,000` cold-start burst + simultaneous `DELETE`, `64..8,192` data-plane concurrency ladder (`exec` + `64 KiB` files), uncapped `32 MiB`/VM active dirty-RAM ceiling + in-place ~90%-density multi-tier `pause`/`resume` & `hibernate`/overcommit/`connect`, and uncapped idle density ramp |
 | `telemetry.sh` | Periodic host & daemon sampler (`RSS`, `PSS`, open FDs, Firecracker/helper counts, netns/veth/cgroup counts, SQLite sizes, dmesg OOM check) | JSONL time series for soak trend analysis |
 
 ## Example Commands
@@ -89,7 +90,18 @@ node validation/benchmarks/cluster-2node-scale.mjs --only=idle
 node validation/benchmarks/cluster-2node-chaos-and-eviction.mjs
 ```
 
-### 5. Host telemetry sampler (run on the execution host)
+### 5. Uncapped single-host bare-metal extreme benchmark (run on the bare-metal execution host)
+```sh
+export CELLGLEN_ORIGIN=https://127.0.0.1:19443
+export CELLGLEN_CA_FILE=/srv/cellglen-bm/deploy/tls/ca.crt
+export CELLGLEN_API_KEY_FILE=/srv/cellglen-bm/deploy/client/api-key
+node validation/benchmarks/baremetal-extreme.mjs --only=single,burst
+node validation/benchmarks/baremetal-extreme.mjs --only=dataplane
+node validation/benchmarks/baremetal-extreme.mjs --only=active_suspend --create-conc=20 --delete-conc=20
+node validation/benchmarks/baremetal-extreme.mjs --only=idle --create-conc=24 --delete-conc=24
+```
+
+### 6. Host telemetry sampler (run on the execution host)
 ```sh
 ./validation/benchmarks/telemetry.sh /var/lib/cellglen /tmp/telemetry.jsonl 30 /sys/fs/cgroup/cellglen-workload
 ```

@@ -103,6 +103,7 @@ type hostEnv struct {
 	lookupGID      func(uid int) int
 	jailConfigPath string
 	hardlinksPath  string
+	sudoConfPath   string
 	systemdUnitDst string
 }
 
@@ -168,8 +169,162 @@ func defaultHostEnv() hostEnv {
 		},
 		jailConfigPath: firecracker.JailConfigPath,
 		hardlinksPath:  "/proc/sys/fs/protected_hardlinks",
+		sudoConfPath:   "/etc/sudo.conf",
 		systemdUnitDst: "/etc/systemd/system/cellglen-local.service",
 	}
+}
+
+type sudoConfLogicalLine struct {
+	text      string
+	startLine int
+	endLine   int
+}
+
+func stripSudoConfComment(line string) string {
+	if idx := strings.IndexByte(line, '#'); idx >= 0 {
+		return line[:idx]
+	}
+	return line
+}
+
+func hasSudoContinuationBackslash(s string) bool {
+	return len(s) >= 1 && s[len(s)-1] == '\\' && (len(s) < 2 || s[len(s)-2] != '\\')
+}
+
+// sudoConfLogicalLines mirrors sudo's parseln() behavior: strips '#' comments
+// (comments do not continue across lines) and joins logical lines ending in an
+// unescaped trailing backslash.
+func sudoConfLogicalLines(raw []byte) []sudoConfLogicalLine {
+	phys := strings.Split(string(raw), "\n")
+	if len(phys) > 0 && phys[len(phys)-1] == "" {
+		phys = phys[:len(phys)-1]
+	}
+	var out []sudoConfLogicalLine
+	var cur strings.Builder
+	start := -1
+	for i, line := range phys {
+		clean := strings.TrimSuffix(line, "\r")
+		if start < 0 {
+			if idx := strings.IndexByte(clean, '#'); idx >= 0 {
+				before := clean[:idx]
+				if strings.TrimSpace(before) == "" {
+					continue
+				}
+				out = append(out, sudoConfLogicalLine{text: before, startLine: i, endLine: i})
+				continue
+			}
+			if hasSudoContinuationBackslash(clean) {
+				start = i
+				cur.WriteString(clean[:len(clean)-1])
+				continue
+			}
+			if strings.TrimSpace(clean) != "" {
+				out = append(out, sudoConfLogicalLine{text: clean, startLine: i, endLine: i})
+			}
+			continue
+		}
+		// Inside a backslash continuation: sudo strips leading whitespace per parseln().
+		cont := strings.TrimLeft(clean, " \t")
+		if idx := strings.IndexByte(cont, '#'); idx >= 0 {
+			cur.WriteString(cont[:idx])
+			out = append(out, sudoConfLogicalLine{text: cur.String(), startLine: start, endLine: i})
+			cur.Reset()
+			start = -1
+			continue
+		}
+		if hasSudoContinuationBackslash(cont) {
+			cur.WriteString(cont[:len(cont)-1])
+			continue
+		}
+		cur.WriteString(cont)
+		out = append(out, sudoConfLogicalLine{text: cur.String(), startLine: start, endLine: i})
+		cur.Reset()
+		start = -1
+	}
+	if start >= 0 {
+		out = append(out, sudoConfLogicalLine{text: cur.String(), startLine: start, endLine: len(phys) - 1})
+	}
+	return out
+}
+
+func parseSudoConfProbeInterfacesDirective(text string) (isDirective bool, disabled bool, valid bool) {
+	fields := strings.Fields(stripSudoConfComment(text))
+	if len(fields) < 2 || !strings.EqualFold(fields[0], "Set") || fields[1] != "probe_interfaces" {
+		return false, false, false
+	}
+	if len(fields) != 3 {
+		return true, false, false
+	}
+	switch strings.ToLower(fields[2]) {
+	case "false", "no", "off", "0":
+		return true, true, true
+	case "true", "yes", "on", "1":
+		return true, false, true
+	default:
+		return true, false, false
+	}
+}
+
+func sudoConfDisablesProbeInterfaces(raw []byte) bool {
+	disabled := false
+	for _, ll := range sudoConfLogicalLines(raw) {
+		if isDir, isFalse, valid := parseSudoConfProbeInterfacesDirective(ll.text); isDir && valid {
+			disabled = isFalse
+		}
+	}
+	return disabled
+}
+
+func rewriteSudoConfDisableProbeInterfaces(raw []byte) []byte {
+	if sudoConfDisablesProbeInterfaces(raw) {
+		return raw
+	}
+	eol := "\n"
+	cr := ""
+	if bytes.Contains(raw, []byte("\r\n")) {
+		eol = "\r\n"
+		cr = "\r"
+	}
+	if len(raw) == 0 {
+		return []byte("# Managed by cellglen host setup: avoid O(N) getifaddrs() netlink scan per vmm-helper call" + eol + "Set probe_interfaces false" + eol)
+	}
+	phys := strings.Split(string(raw), "\n")
+	if len(phys) > 0 && phys[len(phys)-1] == "" {
+		phys = phys[:len(phys)-1]
+	}
+	// Normalize final line CR when preserving CRLF on a file lacking a trailing newline.
+	if cr != "" && len(phys) > 0 && !strings.HasSuffix(phys[len(phys)-1], "\r") {
+		phys[len(phys)-1] += "\r"
+	}
+	replacedSingleLine := false
+	hasMultilineDirective := false
+	for _, ll := range sudoConfLogicalLines(raw) {
+		if isDir, isFalse, valid := parseSudoConfProbeInterfacesDirective(ll.text); isDir && valid && !isFalse {
+			if ll.startLine == ll.endLine {
+				orig := strings.TrimSuffix(phys[ll.startLine], "\r")
+				lineCR := ""
+				if strings.HasSuffix(phys[ll.startLine], "\r") {
+					lineCR = "\r"
+				}
+				indent := orig[:len(orig)-len(strings.TrimLeft(orig, " \t"))]
+				comment := ""
+				if idx := strings.IndexByte(orig, '#'); idx >= 0 {
+					comment = " " + strings.TrimSpace(orig[idx:])
+				}
+				phys[ll.startLine] = indent + "Set probe_interfaces false" + comment + lineCR
+				replacedSingleLine = true
+			} else {
+				hasMultilineDirective = true
+			}
+		}
+	}
+	if !replacedSingleLine || hasMultilineDirective {
+		phys = append(phys,
+			"# Managed by cellglen host setup: avoid O(N) getifaddrs() netlink scan per vmm-helper call"+cr,
+			"Set probe_interfaces false"+cr,
+		)
+	}
+	return []byte(strings.Join(phys, "\n") + "\n")
 }
 
 func validSudoersHelperPath(p string) bool {
@@ -694,7 +849,11 @@ func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (
 	cpuMaxLine := fmt.Sprintf("%d %d", parentQuotaUS, periodUS)
 	backingParent := jailCfg.StateDir + "-private"
 	backingState := filepath.Join(backingParent, "state")
-	sudoersRule := fmt.Sprintf("# Managed by cellglen host setup: NOPASSWD ONLY for vmm-helper (never cellglen)\nDefaults:#%d !syslog, !pam_session\n#%d ALL=(root) NOPASSWD: %s\n", jailCfg.NodeUID, jailCfg.NodeUID, helperBinPath)
+	sudoersRule := fmt.Sprintf("# Managed by cellglen host setup: NOPASSWD ONLY for vmm-helper (never cellglen)\nDefaults:#%d !fqdn, !syslog, !pam_session, !use_pty\n#%d ALL=(root) NOPASSWD: %s\n", jailCfg.NodeUID, jailCfg.NodeUID, helperBinPath)
+	sudoConfPath := env.sudoConfPath
+	if sudoConfPath == "" {
+		sudoConfPath = "/etc/sudo.conf"
+	}
 
 	policyActionDesc := "publish " + env.jailConfigPath + " atomically in-process (drained policy-replace)"
 	policyCmd := "cellglen host policy-apply --file " + helperCfgSrc
@@ -725,14 +884,25 @@ func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (
 			},
 		)
 		if opts.skipSudoers {
-			res.Steps = append(res.Steps, hostStepResult{Step: "sudoers", Status: "skipped", Detail: "--skip-sudoers specified"})
+			res.Steps = append(res.Steps,
+				hostStepResult{Step: "sudoers", Status: "skipped", Detail: "--skip-sudoers specified"},
+				hostStepResult{Step: "sudo_conf", Status: "skipped", Detail: "--skip-sudoers specified"},
+			)
 		} else {
-			res.Steps = append(res.Steps, hostStepResult{
-				Step:    "sudoers",
-				Status:  "planned",
-				Detail:  fmt.Sprintf("write mode 0440 %s granting UID %d NOPASSWD ONLY for %s (validated via visudo -cf before rename)", opts.sudoersFile, jailCfg.NodeUID, helperBinPath),
-				Command: "visudo -cf <tmp> && mv <tmp> " + opts.sudoersFile,
-			})
+			res.Steps = append(res.Steps,
+				hostStepResult{
+					Step:    "sudoers",
+					Status:  "planned",
+					Detail:  fmt.Sprintf("write mode 0440 %s granting UID %d NOPASSWD ONLY for %s (validated via visudo -cf before rename)", opts.sudoersFile, jailCfg.NodeUID, helperBinPath),
+					Command: "visudo -cf <tmp> && mv <tmp> " + opts.sudoersFile,
+				},
+				hostStepResult{
+					Step:    "sudo_conf",
+					Status:  "planned",
+					Detail:  fmt.Sprintf("ensure %s sets host-wide 'Set probe_interfaces false' (requires sudo >= 1.8.10; avoids O(N) getifaddrs() netlink scans; pass --skip-sudoers if host uses IP-based sudoers rules)", sudoConfPath),
+					Command: fmt.Sprintf("printf '\\nSet probe_interfaces false\\n' >> %s", sudoConfPath),
+				},
+			)
 		}
 		res.Steps = append(res.Steps, hostStepResult{
 			Step:    "helper_policy",
@@ -975,6 +1145,75 @@ func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (
 				return res, "sudoers_write_failed", 1
 			}
 			res.Steps = append(res.Steps, hostStepResult{Step: "sudoers", Status: "applied", Detail: fmt.Sprintf("%s installed (0440, visudo OK, vmm-helper only)", opts.sudoersFile)})
+		}
+	}
+
+	// Step 4b: Disable sudo probe_interfaces in /etc/sudo.conf to avoid O(N) getifaddrs() rtnl_lock storms.
+	if opts.skipSudoers {
+		res.Steps = append(res.Steps, hostStepResult{Step: "sudo_conf", Status: "skipped", Detail: "--skip-sudoers specified"})
+	} else {
+		sudoConfDir := filepath.Dir(sudoConfPath)
+		dirMeta, dirErr := env.lstat(sudoConfDir)
+		if dirErr != nil {
+			res.Steps = append(res.Steps, hostStepResult{Step: "sudo_conf", Status: "failed", Detail: "lstat failed: " + sudoConfDir})
+			return res, "sudo_conf_write_failed", 1
+		}
+		if dirMeta.Exists && (dirMeta.IsLink || !dirMeta.IsDir) {
+			res.Steps = append(res.Steps, hostStepResult{Step: "sudo_conf", Status: "failed", Detail: "unsafe non-directory or symlink at " + sudoConfDir})
+			return res, "sudo_conf_write_failed", 1
+		}
+		confMeta, confErr := env.lstat(sudoConfPath)
+		if confErr != nil {
+			res.Steps = append(res.Steps, hostStepResult{Step: "sudo_conf", Status: "failed", Detail: "lstat failed: " + sudoConfPath})
+			return res, "sudo_conf_write_failed", 1
+		}
+		if confMeta.Exists && (confMeta.IsLink || !confMeta.IsReg) {
+			res.Steps = append(res.Steps, hostStepResult{Step: "sudo_conf", Status: "failed", Detail: "unsafe non-regular file or symlink at " + sudoConfPath})
+			return res, "sudo_conf_write_failed", 1
+		}
+		var existingConf []byte
+		if confMeta.Exists {
+			var err error
+			existingConf, err = env.readFile(sudoConfPath)
+			if err != nil {
+				res.Steps = append(res.Steps, hostStepResult{Step: "sudo_conf", Status: "failed", Detail: "failed reading " + sudoConfPath})
+				return res, "sudo_conf_write_failed", 1
+			}
+		}
+		if confMeta.Exists && confMeta.UID == 0 && confMeta.Mode&0o022 == 0 && sudoConfDisablesProbeInterfaces(existingConf) {
+			res.Steps = append(res.Steps, hostStepResult{Step: "sudo_conf", Status: "skipped", Detail: sudoConfPath + " already disables probe_interfaces"})
+		} else {
+			updated := rewriteSudoConfDisableProbeInterfaces(existingConf)
+			if err := env.mkdirAll(sudoConfDir, 0755); err != nil {
+				res.Steps = append(res.Steps, hostStepResult{Step: "sudo_conf", Status: "failed", Detail: "mkdir sudo.conf dir failed"})
+				return res, "sudo_conf_write_failed", 1
+			}
+			tmpPath, err := env.createTemp(sudoConfDir, ".cellglen-sudo-conf-*")
+			if err != nil {
+				res.Steps = append(res.Steps, hostStepResult{Step: "sudo_conf", Status: "failed", Detail: "create temp sudo.conf failed"})
+				return res, "sudo_conf_write_failed", 1
+			}
+			if err := env.writeFile(tmpPath, updated, 0644); err != nil {
+				_ = env.remove(tmpPath)
+				res.Steps = append(res.Steps, hostStepResult{Step: "sudo_conf", Status: "failed", Detail: "write temp sudo.conf failed"})
+				return res, "sudo_conf_write_failed", 1
+			}
+			if err := env.chown(tmpPath, 0, 0); err != nil {
+				_ = env.remove(tmpPath)
+				res.Steps = append(res.Steps, hostStepResult{Step: "sudo_conf", Status: "failed", Detail: "chown temp sudo.conf failed"})
+				return res, "sudo_conf_write_failed", 1
+			}
+			if err := env.chmod(tmpPath, 0644); err != nil {
+				_ = env.remove(tmpPath)
+				res.Steps = append(res.Steps, hostStepResult{Step: "sudo_conf", Status: "failed", Detail: "chmod temp sudo.conf failed"})
+				return res, "sudo_conf_write_failed", 1
+			}
+			if err := env.rename(tmpPath, sudoConfPath); err != nil {
+				_ = env.remove(tmpPath)
+				res.Steps = append(res.Steps, hostStepResult{Step: "sudo_conf", Status: "failed", Detail: "atomic rename sudo.conf failed"})
+				return res, "sudo_conf_write_failed", 1
+			}
+			res.Steps = append(res.Steps, hostStepResult{Step: "sudo_conf", Status: "applied", Detail: sudoConfPath + " configured with Set probe_interfaces false"})
 		}
 	}
 

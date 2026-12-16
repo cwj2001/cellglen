@@ -285,7 +285,7 @@ func healthyDoctorEnv(t *testing.T, initDir string) (doctorEnv, map[string]fileM
 
 	uid := uint32(os.Geteuid())
 	metas := map[string]fileMeta{
-		"/dev/kvm":                         {Exists: true, IsChar: true, Mode: 0660},
+		"/dev/kvm":                         {Exists: true, IsChar: true, Mode: 0666},
 		"/usr/local/bin/vmm-helper":        {Exists: true, IsReg: true, Mode: 0755, UID: 0},
 		"/etc/cellglen/vmm-helper.json":    {Exists: true, IsReg: true, Mode: 0644, UID: 0},
 		"/var/lib/cellglen-vmm":            {Exists: true, IsDir: true, Mode: 0711, UID: 0},
@@ -299,6 +299,7 @@ func healthyDoctorEnv(t *testing.T, initDir string) (doctorEnv, map[string]fileM
 		"/proc/sys/net/ipv4/ip_forward":                           []byte("1\n"),
 		"/proc/sys/net/ipv4/ip_local_port_range":                  []byte("32768\t60999\n"),
 		"/proc/sys/net/ipv4/neigh/default/gc_thresh3":             []byte("1024\n"),
+		"/etc/sudo.conf":                                          []byte("Set probe_interfaces false\n"),
 		"/etc/cellglen/vmm-helper.json":                           helperCfgBytes,
 		filepath.Join(initDir, "config", "vmm-helper.json"):       helperCfgBytes,
 		filepath.Join(initDir, "config", "sandboxd.json"):         sandboxdBytes,
@@ -369,8 +370,8 @@ func TestDoctorHealthyAndFailingStates(t *testing.T) {
 		return nil
 	}
 	resNoDir := executeDoctor(doctorOptions{helperConfig: "/etc/cellglen/vmm-helper.json"}, envNoDir)
-	if !resNoDir.OK || resNoDir.Failed != 0 || resNoDir.Warned != 0 || resNoDir.Passed != 13 {
-		t.Fatalf("expected all 13 no-dir checks passing, got %+v", resNoDir)
+	if !resNoDir.OK || resNoDir.Failed != 0 || resNoDir.Warned != 0 || resNoDir.Passed != 15 {
+		t.Fatalf("expected all 15 no-dir checks passing, got %+v", resNoDir)
 	}
 	wantHome := filepath.Join(initDir, "home")
 	if probedNoDir != wantHome {
@@ -687,7 +688,7 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 		t.Fatalf("init failed: %s %s", out.String(), diag.String())
 	}
 
-	// 1. --dry-run works as non-root and produces complete 6-step plan without mutating anything.
+	// 1. --dry-run works as non-root and produces complete 7-step plan without mutating anything.
 	nonRootEnv, nonRootFS := newFakeHostEnv(t, initDir, 1000)
 	dryRes, code, exit := executeHostSetup(context.Background(), hostSetupOptions{
 		dir:            initDir,
@@ -695,7 +696,7 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 		installSystemd: true,
 		sudoersFile:    "/etc/sudoers.d/cellglen",
 	}, nonRootEnv)
-	if exit != 0 || code != "" || len(dryRes.Steps) != 6 || len(nonRootFS.cmds) != 0 {
+	if exit != 0 || code != "" || len(dryRes.Steps) != 7 || len(nonRootFS.cmds) != 0 {
 		t.Fatalf("dry-run unexpected: exit=%d code=%s steps=%d cmds=%v", exit, code, len(dryRes.Steps), nonRootFS.cmds)
 	}
 
@@ -708,19 +709,28 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 		t.Fatalf("non-root host setup not refused: exit=%d code=%s", exit, code)
 	}
 
-	// 3. Full root execution runs all 6 steps cleanly and validates sudoers NEVER includes cellglen or vmm-helper-admin!
+	// 3. Full root execution runs all 7 steps cleanly and validates sudoers NEVER includes cellglen or vmm-helper-admin!
 	rootEnv, rootFS := newFakeHostEnv(t, initDir, 0)
+	rootFS.files["/etc/sudo.conf"] = []byte("# default ubuntu sudo.conf\n#Set probe_interfaces false\nPath askpass /usr/bin/ssh-askpass\n")
+	rootFS.metas["/etc/sudo.conf"] = fileMeta{Exists: true, IsReg: true, Mode: 0644, UID: 0}
 	res, code, exit := executeHostSetup(context.Background(), hostSetupOptions{
 		dir:            initDir,
 		installSystemd: true,
 		sudoersFile:    "/etc/sudoers.d/cellglen",
 	}, rootEnv)
-	if exit != 0 || code != "" || len(res.Steps) != 6 {
+	if exit != 0 || code != "" || len(res.Steps) != 7 {
 		t.Fatalf("root host setup failed: exit=%d code=%s res=%+v", exit, code, res)
 	}
 	sudoersContent := string(rootFS.files["/etc/sudoers.d/cellglen"])
-	if !strings.Contains(sudoersContent, "NOPASSWD: /usr/local/bin/vmm-helper\n") {
-		t.Fatalf("sudoers missing exact vmm-helper rule: %q", sudoersContent)
+	if !strings.Contains(sudoersContent, "NOPASSWD: /usr/local/bin/vmm-helper\n") || !strings.Contains(sudoersContent, "!fqdn, !syslog, !pam_session, !use_pty") {
+		t.Fatalf("sudoers missing exact vmm-helper or !fqdn/!use_pty rule: %q", sudoersContent)
+	}
+	sudoConfContent := string(rootFS.files["/etc/sudo.conf"])
+	if !sudoConfDisablesProbeInterfaces([]byte(sudoConfContent)) || !strings.Contains(sudoConfContent, "Path askpass /usr/bin/ssh-askpass") {
+		t.Fatalf("sudo.conf missing probe_interfaces=false or dropped existing lines: %q", sudoConfContent)
+	}
+	if rootFS.metas["/etc/sudo.conf"].Mode != 0644 {
+		t.Fatalf("sudo.conf mode wrong: %04o", rootFS.metas["/etc/sudo.conf"].Mode)
 	}
 	for _, line := range strings.Split(sudoersContent, "\n") {
 		if strings.HasPrefix(strings.TrimSpace(line), "#") && strings.Contains(line, "NOPASSWD:") && !strings.HasPrefix(strings.TrimSpace(line), "# Managed") {
@@ -742,14 +752,14 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 		t.Fatalf("systemd unit mode wrong: %04o", rootFS.metas["/etc/systemd/system/cellglen-local.service"].Mode)
 	}
 
-	// 4. Re-running host setup (including --install-systemd) is idempotent: all 6 steps skipped, zero commands executed.
+	// 4. Re-running host setup (including --install-systemd) is idempotent: all 7 steps skipped, zero commands executed.
 	rootFS.cmds = nil
 	res2, code, exit := executeHostSetup(context.Background(), hostSetupOptions{
 		dir:            initDir,
 		installSystemd: true,
 		sudoersFile:    "/etc/sudoers.d/cellglen",
 	}, rootEnv)
-	if exit != 0 || code != "" || len(res2.Steps) != 6 {
+	if exit != 0 || code != "" || len(res2.Steps) != 7 {
 		t.Fatalf("idempotent re-run failed: exit=%d code=%s res=%+v", exit, code, res2)
 	}
 	if len(rootFS.cmds) != 0 {
@@ -757,8 +767,79 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 	}
 	for _, s := range res2.Steps {
 		if s.Status != "skipped" {
-			t.Fatalf("idempotent re-run expected all 6 steps skipped, got %+v", s)
+			t.Fatalf("idempotent re-run expected all 7 steps skipped, got %+v", s)
 		}
+	}
+
+	// 4a. Symlinked /etc/sudo.conf is refused cleanly and explicit 'Set probe_interfaces true' is rewritten to false.
+	symConfEnv, symConfFS := newFakeHostEnv(t, initDir, 0)
+	symConfFS.metas["/etc/sudo.conf"] = fileMeta{Exists: true, IsLink: true, Mode: 0777}
+	if _, gotCode, gotExit := executeHostSetup(context.Background(), hostSetupOptions{
+		dir:         initDir,
+		sudoersFile: "/etc/sudoers.d/cellglen",
+	}, symConfEnv); gotExit != 1 || gotCode != "sudo_conf_write_failed" {
+		t.Fatalf("symlink /etc/sudo.conf was not refused: exit=%d code=%s", gotExit, gotCode)
+	}
+	rewriteConfEnv, rewriteConfFS := newFakeHostEnv(t, initDir, 0)
+	rewriteConfFS.files["/etc/sudo.conf"] = []byte("  Set probe_interfaces true # keep-comment\r\nPath askpass /bin/true")
+	rewriteConfFS.metas["/etc/sudo.conf"] = fileMeta{Exists: true, IsReg: true, Mode: 0644, UID: 0}
+	if _, gotCode, gotExit := executeHostSetup(context.Background(), hostSetupOptions{
+		dir:         initDir,
+		sudoersFile: "/etc/sudoers.d/cellglen",
+	}, rewriteConfEnv); gotExit != 0 || gotCode != "" {
+		t.Fatalf("rewrite /etc/sudo.conf failed: exit=%d code=%s", gotExit, gotCode)
+	}
+	if got := string(rewriteConfFS.files["/etc/sudo.conf"]); !sudoConfDisablesProbeInterfaces([]byte(got)) || strings.Contains(got, "probe_interfaces true") || !strings.Contains(got, "  Set probe_interfaces false # keep-comment\r\n") || !strings.HasSuffix(got, "Path askpass /bin/true\r\n") {
+		t.Fatalf("unexpected rewritten /etc/sudo.conf: %q", got)
+	}
+	// Missing /etc/sudo.conf is created cleanly when sudoers is enabled.
+	createConfEnv, createConfFS := newFakeHostEnv(t, initDir, 0)
+	if _, gotCode, gotExit := executeHostSetup(context.Background(), hostSetupOptions{
+		dir:         initDir,
+		sudoersFile: "/etc/sudoers.d/cellglen",
+	}, createConfEnv); gotExit != 0 || gotCode != "" {
+		t.Fatalf("missing /etc/sudo.conf creation failed: exit=%d code=%s", gotExit, gotCode)
+	}
+	if got := string(createConfFS.files["/etc/sudo.conf"]); !sudoConfDisablesProbeInterfaces([]byte(got)) || createConfFS.metas["/etc/sudo.conf"].Mode != 0644 {
+		t.Fatalf("missing /etc/sudo.conf not created properly: mode=%04o content=%q", createConfFS.metas["/etc/sudo.conf"].Mode, got)
+	}
+	// Non-ENOENT lstat error on /etc/sudo.conf or its parent directory must fail rather than overwrite existing configuration!
+	for _, errPath := range []string{"/etc/sudo.conf", "/etc"} {
+		errConfEnv, _ := newFakeHostEnv(t, initDir, 0)
+		origLstat := errConfEnv.lstat
+		errConfEnv.lstat = func(p string) (fileMeta, error) {
+			if p == errPath {
+				return fileMeta{}, os.ErrPermission
+			}
+			return origLstat(p)
+		}
+		if _, gotCode, gotExit := executeHostSetup(context.Background(), hostSetupOptions{
+			dir:         initDir,
+			sudoersFile: "/etc/sudoers.d/cellglen",
+		}, errConfEnv); gotExit != 1 || gotCode != "sudo_conf_write_failed" {
+			t.Fatalf("lstat error on %s was not propagated: exit=%d code=%s", errPath, gotExit, gotCode)
+		}
+	}
+	// --skip-sudoers skips both sudoers and sudo_conf without creating /etc/sudo.conf.
+	skipEnv, skipFS := newFakeHostEnv(t, initDir, 0)
+	skipRes, gotCode, gotExit := executeHostSetup(context.Background(), hostSetupOptions{
+		dir:         initDir,
+		skipSudoers: true,
+	}, skipEnv)
+	if gotExit != 0 || gotCode != "" {
+		t.Fatalf("--skip-sudoers failed: exit=%d code=%s", gotExit, gotCode)
+	}
+	if _, exists := skipFS.files["/etc/sudo.conf"]; exists {
+		t.Fatalf("--skip-sudoers unexpectedly wrote /etc/sudo.conf")
+	}
+	foundSkippedSudoConf := false
+	for _, s := range skipRes.Steps {
+		if s.Step == "sudo_conf" && s.Status == "skipped" {
+			foundSkippedSudoConf = true
+		}
+	}
+	if !foundSkippedSudoConf {
+		t.Fatalf("--skip-sudoers missing skipped sudo_conf step: %+v", skipRes.Steps)
 	}
 
 	// 4b. Already-mounted nosuid,noexec stateDir with mode 0755 fixes mode in place WITHOUT running mount!
@@ -1081,14 +1162,14 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 		return env, fs
 	}
 
-	// 1. host setup on node-agent dir runs all 6 KVM steps and installs cellglen-node-agent.service!
+	// 1. host setup on node-agent dir runs all 7 KVM steps and installs cellglen-node-agent.service!
 	nodeHostEnv, nodeFS := loadRoleFakeHost(nodeDir, []string{"config/node-agent.json", "config/vmm-helper.json", "config/cellglen-node-agent.service"}, 0)
 	nodeRes, code, exit := executeHostSetup(context.Background(), hostSetupOptions{
 		dir:            nodeDir,
 		installSystemd: true,
 		sudoersFile:    "/etc/sudoers.d/cellglen",
 	}, nodeHostEnv)
-	if exit != 0 || code != "" || nodeRes.Role != "node-agent" || len(nodeRes.Steps) != 6 {
+	if exit != 0 || code != "" || nodeRes.Role != "node-agent" || len(nodeRes.Steps) != 7 {
 		t.Fatalf("node-agent host setup failed: exit=%d code=%s res=%+v", exit, code, nodeRes)
 	}
 	if !nodeFS.metas["/etc/systemd/system/cellglen-node-agent.service"].Exists {

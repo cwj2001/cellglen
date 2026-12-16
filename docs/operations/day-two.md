@@ -50,12 +50,24 @@ Use `GET /readyz`, not `/healthz`, for controller load-balancer readiness. It us
 Run `cellglen doctor --dir "$DEPLOY_DIR"` with the role's deployment directory. It does not change cluster or sandbox state. On local and worker hosts, it creates and removes brief temporary probe files to verify filesystem permissions and reflink support. Check `arp_neighbor_table` (the IPv4 neighbor table needs at least `3 × maxInstances + 128` entries) and `port_range_overlap` (forwarded ports and unreserved slot DNS/broker ports must not collide with the host's ephemeral range). TLS material checks on controllers, workers, and gateways flag invalid or expired certificates and warn when checked certificates expire within 30 days.
 
 - `nested_kvm_density`: Keep `maxInstances <= 900` per host on nested KVM. Some cloud hypervisors can experience shadow-EPT/VMCS thrashing near 1,000 nested microVMs. Use bare-metal KVM for higher density.
+- `sudo_probe_interfaces`: Ensure `/etc/sudo.conf` sets `Set probe_interfaces false` (configured automatically by `cellglen host setup`) so `sudo` does not scan every `cgv*` host veth via `getifaddrs()` under `rtnl_lock` on each `vmm-helper` call.
+- `kvm_jail_access`: Jailed Firecracker VMM UIDs (`uidBase + slot`) open the bind-mounted `/dev/kvm` without supplementary groups. On distributions such as Ubuntu 24.04 where `udev` defaults `/dev/kvm` to `0660 root:kvm`, grant `0666` persistently with `/etc/udev/rules.d/99-kvm-cellglen.rules` (`KERNEL=="kvm", MODE="0666"`).
 
 On hosts running NetworkManager, exclude CellGlen's host-side sandbox veths from NetworkManager with this rule in `/etc/NetworkManager/conf.d/99-cellglen-unmanaged.conf`. It does not disable udev processing:
 
 ```ini
 [keyfile]
 unmanaged-devices=interface-name:cgv*
+```
+
+On Ubuntu hosts running `systemd-networkd`, also mark `cgv*` unmanaged in `/etc/systemd/network/10-cellglen-unmanaged.network` (and disable `networkd-dispatcher` if unused) so host network daemons do not spawn per-interface hooks at high sandbox density:
+
+```ini
+[Match]
+Name=cgv*
+
+[Link]
+Unmanaged=yes
 ```
 
 See [benchmarks and host tuning](benchmarks.md) before sizing a high-density deployment.

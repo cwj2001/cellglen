@@ -1340,6 +1340,7 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 		})
 	} else {
 		add(doctorCheck{Name: "kvm", Status: "pass", Required: true, Detail: "/dev/kvm present and R/W accessible"})
+		add(checkDoctorKVMJailAccess(m))
 	}
 
 	// 2. nft binary
@@ -1485,9 +1486,10 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 	// 11. Native envd binary
 	add(checkDoctorEnvd(opts.envd, env))
 
-	// 12. Host FORWARD policy warning (Issue #158: Docker sets FORWARD DROP) and IPv4 forwarding check
+	// 12. Host FORWARD policy warning (Issue #158: Docker sets FORWARD DROP), IPv4 forwarding, and sudo probe_interfaces check
 	add(checkDoctorForwardPolicy(env))
 	add(checkDoctorIPForward(env))
+	add(checkDoctorSudoProbeInterfaces(hostSetupFix, env))
 
 	// 13. Optional --dir offline deployment / role config check
 	if opts.dir != "" {
@@ -1817,5 +1819,61 @@ func checkDoctorEnvd(explicit string, env doctorEnv) doctorCheck {
 		Required: true,
 		Detail:   "native envd binary not found in standard paths",
 		Fix:      fix,
+	}
+}
+
+func checkDoctorKVMJailAccess(m fileMeta) doctorCheck {
+	mode := m.Mode & 0o777
+	if mode&0o006 == 0o006 {
+		return doctorCheck{
+			Name:     "kvm_jail_access",
+			Status:   "pass",
+			Required: false,
+			Detail:   fmt.Sprintf("/dev/kvm mode %04o sets world R/W bits (mode heuristic; verify no restrictive ACLs block jailed VMM UIDs)", mode),
+		}
+	}
+	return doctorCheck{
+		Name:     "kvm_jail_access",
+		Status:   "warn",
+		Required: false,
+		Detail:   fmt.Sprintf("/dev/kvm mode %04o lacks world R/W bits (mode heuristic); jailed Firecracker UIDs (uidBase+slot) may fail with EACCES unless granted 0666 or an equivalent ACL", mode),
+		Fix:      `sudo chmod 0666 /dev/kvm && echo 'KERNEL=="kvm", MODE="0666"' | sudo tee /etc/udev/rules.d/99-kvm-cellglen.rules`,
+	}
+}
+
+func checkDoctorSudoProbeInterfaces(hostSetupFix string, env doctorEnv) doctorCheck {
+	raw, err := env.readFile("/etc/sudo.conf")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return doctorCheck{
+				Name:     "sudo_probe_interfaces",
+				Status:   "warn",
+				Required: false,
+				Detail:   "/etc/sudo.conf missing; sudo defaults to probe_interfaces=true, causing O(N) getifaddrs() netlink scans across all cgv* veths on every vmm-helper call (host-wide setting; skip if host relies on IP-based sudoers rules)",
+				Fix:      "printf '\\nSet probe_interfaces false\\n' | sudo tee -a /etc/sudo.conf  # or: " + hostSetupFix,
+			}
+		}
+		return doctorCheck{
+			Name:     "sudo_probe_interfaces",
+			Status:   "warn",
+			Required: false,
+			Detail:   "/etc/sudo.conf unreadable; cannot verify Set probe_interfaces false",
+			Fix:      "Verify 'Set probe_interfaces false' is set in /etc/sudo.conf (or: " + hostSetupFix + ")",
+		}
+	}
+	if sudoConfDisablesProbeInterfaces(raw) {
+		return doctorCheck{
+			Name:     "sudo_probe_interfaces",
+			Status:   "pass",
+			Required: false,
+			Detail:   "/etc/sudo.conf disables probe_interfaces (Set probe_interfaces false)",
+		}
+	}
+	return doctorCheck{
+		Name:     "sudo_probe_interfaces",
+		Status:   "warn",
+		Required: false,
+		Detail:   "/etc/sudo.conf does not set 'Set probe_interfaces false'; sudo probes all cgv* interfaces via getifaddrs() on every vmm-helper call (O(N^2) slowdown above ~300 sandboxes; host-wide setting)",
+		Fix:      "printf '\\nSet probe_interfaces false\\n' | sudo tee -a /etc/sudo.conf  # or: " + hostSetupFix,
 	}
 }
