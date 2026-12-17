@@ -1,0 +1,16 @@
+docs/getting-started/cluster.md
+  h_ccf8ab871ccace 15
+docs/getting-started/installation.md
+  h_ccf8ab871ccace 27-29,56
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a81f51551c97072ab9f91dc129da3eae34248197",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
