@@ -1,0 +1,33 @@
+docs/public/diagrams/deployment-checks-dark.svg
+  s_a89da1666f69a0::t_1696b672edc26f 69
+docs/public/diagrams/deployment-checks-light.svg
+  s_a89da1666f69a0::t_81af029fc8f027 69
+docs/public/diagrams/lifecycle-outcomes-dark.svg
+  s_a89da1666f69a0::t_0dac66f0f4725e 3,9,39,64
+docs/public/diagrams/lifecycle-outcomes-light.svg
+  s_a89da1666f69a0::t_79cf7a600a8ea0 3,9,39,64
+docs/public/diagrams/recovery-path-dark.svg
+  s_a89da1666f69a0::t_926d84dbeb7974 3,45
+docs/public/diagrams/recovery-path-light.svg
+  s_a89da1666f69a0::t_5b14a1b95e766a 3,45
+docs/public/diagrams/timeout-scopes-dark.svg
+  s_a89da1666f69a0::t_c8944a7cfde403 9,80
+docs/public/diagrams/timeout-scopes-light.svg
+  s_a89da1666f69a0::t_dce817e5f6f792 9,80
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a64003ddae0899ef56fdf7b014f40ea6fc697d78",
+  "prompts": {},
+  "sessions": {
+    "s_a89da1666f69a0": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7566dab8-899d-418d-acc2-15249d3817a7",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
