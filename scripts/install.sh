@@ -219,26 +219,27 @@ print_next_steps() {
   echo "       SERVICE_USER=cellglen"
   echo "       sudo \"${root_cellglen}\" up --user \"\$SERVICE_USER\" --preset python"
   echo ""
-  echo "  Or run each step explicitly (run init/doctor/template build as the dedicated non-root service user):"
-  echo "  ${step}. Fetch and SHA-256 verify pinned Firecracker and FUSE guest kernel:"
+  echo "  Or run each step explicitly with an explicit deployment directory (e.g. DEPLOY_DIR=/home/cellglen/cellglen-local):"
+  echo "  ${step}. [Administrator] Fetch and SHA-256 verify pinned Firecracker and FUSE guest kernel:"
   echo "       sudo \"${root_cellglen}\" artifacts fetch --out /opt/cellglen"
   step=$((step + 1))
-  echo "  ${step}. Generate a zero-PostgreSQL, zero-MinIO single-host local deployment directory:"
-  echo "       \"${bin_dir}/cellglen\" init --dir \"\$HOME/cellglen-local\" --bin-dir \"${bin_dir}\"${init_extra}"
+  echo "  ${step}. [Service user (\$SERVICE_USER)] Generate a single-host local deployment directory:"
+  echo "       \"${bin_dir}/cellglen\" init --dir \"\$DEPLOY_DIR\" --template-id python --set-default-profile --bin-dir \"${bin_dir}\"${init_extra}"
   step=$((step + 1))
-  echo "  ${step}. Provision host privileges, delegated cgroup v2, sudoers (vmm-helper ONLY), and /etc/cellglen/vmm-helper.json:"
-  echo "       sudo \"${root_cellglen}\" host setup --dir \"\$HOME/cellglen-local\" --install-systemd"
+  echo "  ${step}. [Administrator] Provision host privileges, delegated cgroup v2, sudoers (vmm-helper ONLY), and /etc/cellglen/vmm-helper.json:"
+  echo "       sudo \"${root_cellglen}\" host setup --dir \"\$DEPLOY_DIR\" --install-systemd"
   step=$((step + 1))
-  echo "  ${step}. Verify host readiness and capture your first Firecracker template using an administrator-prepared --rootfs ext4 image:"
-  echo "       \"${bin_dir}/cellglen\" doctor --dir \"\$HOME/cellglen-local\""
+  echo "  ${step}. [Service user (\$SERVICE_USER)] Verify host readiness and capture your first Firecracker template using an administrator-prepared --rootfs ext4 image:"
+  echo "       \"${bin_dir}/cellglen\" doctor --dir \"\$DEPLOY_DIR\""
   if [[ "$has_envd" == "1" ]]; then
-    echo "       \"${bin_dir}/cellglen\" template build --preset python --rootfs /path/to/rootfs.ext4 --out \"\$HOME/cellglen-local/templates/python\" --helper \"${helper_path}\""
+    echo "       \"${bin_dir}/cellglen\" template build --preset python --rootfs /path/to/rootfs.ext4 --out \"\$DEPLOY_DIR/templates/python\" --helper \"${helper_path}\""
   else
-    echo "       \"${bin_dir}/cellglen\" template build --preset python --rootfs /path/to/rootfs.ext4 --out \"\$HOME/cellglen-local/templates/python\" --helper \"${helper_path}\" --envd /opt/cellglen/envd"
+    echo "       \"${bin_dir}/cellglen\" template build --preset python --rootfs /path/to/rootfs.ext4 --out \"\$DEPLOY_DIR/templates/python\" --helper \"${helper_path}\" --envd /opt/cellglen/envd"
   fi
   step=$((step + 1))
-  echo "  ${step}. Start single-host controller:"
-  echo "       sudo systemctl enable --now cellglen-local.service  # or: \"${bin_dir}/cellglen\" serve controller -config \"\$HOME/cellglen-local/config/sandboxd.json\""
+  echo "  ${step}. [Administrator] Start single-host controller via systemd (or run foreground as \$SERVICE_USER):"
+  echo "       sudo systemctl enable --now cellglen-local.service"
+  echo "       # Foreground as \$SERVICE_USER: \"${bin_dir}/cellglen\" serve controller -config \"\$DEPLOY_DIR/config/sandboxd.json\""
 }
 
 if [[ "$check_only" == "1" ]]; then

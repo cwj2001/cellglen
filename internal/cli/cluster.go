@@ -1865,9 +1865,11 @@ func executeClusterNodeBundle(opts clusterNodeBundleOptions) (clusterNodeBundleR
 		RegisteredNodes:  len(updatedNodes),
 		NextSteps: []string{
 			fmt.Sprintf("Copy %s privately (e.g. scp) to worker host %s and remove the temporary copy after join", opts.outPath, opts.nodeID),
-			fmt.Sprintf("On worker host %s: %s cluster join --bundle <bundle.tar.gz> --dir %s", opts.nodeID, cellglenBin, opts.nodeDir),
-			fmt.Sprintf("On worker host %s: sudo %s host setup --dir %s --install-systemd && %s doctor --dir %s", opts.nodeID, cellglenBin, opts.nodeDir, cellglenBin, opts.nodeDir),
-			fmt.Sprintf("On worker host %s (using an administrator-prepared --rootfs ext4 image): %s template build --id %s --rootfs /path/to/rootfs.ext4 --out %s --helper %s && sudo %s service start --name node-agent --enable", opts.nodeID, cellglenBin, opts.templateID, templateDir, opts.helperPath, cellglenBin),
+			fmt.Sprintf("On worker host %s (as the dedicated CellGlen service user): %s cluster join --bundle <bundle.tar.gz> --dir %s", opts.nodeID, cellglenBin, opts.nodeDir),
+			fmt.Sprintf("On worker host %s (as administrator): sudo %s host setup --dir %s --install-systemd", opts.nodeID, cellglenBin, opts.nodeDir),
+			fmt.Sprintf("On worker host %s (as the dedicated CellGlen service user): %s doctor --dir %s", opts.nodeID, cellglenBin, opts.nodeDir),
+			fmt.Sprintf("On worker host %s (as the dedicated CellGlen service user, using an administrator-prepared --rootfs ext4 image): %s template build --id %s --rootfs /path/to/rootfs.ext4 --out %s --helper %s", opts.nodeID, cellglenBin, opts.templateID, templateDir, opts.helperPath),
+			fmt.Sprintf("On worker host %s (as administrator): sudo %s service start --name node-agent --enable", opts.nodeID, cellglenBin),
 		},
 	}
 	return res, "", 0
