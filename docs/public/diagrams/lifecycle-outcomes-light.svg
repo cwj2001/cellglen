@@ -1,12 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 308" role="img" aria-labelledby="title description">
   <title id="title">Ordinary creation outcomes</title>
-  <desc id="description">A create request yields an SDK-ready descriptor, confirmed nonacceptance, or an unknown outcome. Unknown outcomes require inspecting the original request without blind replay; ready sandboxes enter owned cleanup on explicit delete or effective expiry.</desc>
+  <desc id="description">A create request yields an SDK-ready descriptor, a pre-start rejection, or an unknown outcome. Unknown outcomes require inspecting the original request instead of replaying; ready sandboxes clean up on delete or expiry.</desc>
 
   <rect x="0.5" y="0.5" width="999" height="307" rx="14" fill="#FFFFFF" stroke="#C9D8ED"/>
 
   <g font-family="Segoe UI,-apple-system,Helvetica Neue,Arial,sans-serif">
     <text x="28" y="34" font-size="13" font-weight="700" letter-spacing="0.6" fill="#235CD7">LIFECYCLE OUTCOMES</text>
-    <text x="972" y="34" font-size="12" text-anchor="end" fill="#586C86">Conceptual creation outcomes — uncertain replies require inspection, not replay</text>
+    <text x="972" y="34" font-size="12" text-anchor="end" fill="#586C86">Creation outcomes — inspect uncertain replies rather than replaying</text>
     <line x1="28" y1="48" x2="972" y2="48" stroke="#C9D8ED" stroke-width="1"/>
     <g transform="translate(28, 124)">
       <rect width="182" height="92" rx="10" fill="#F5F8FF" stroke="#C9D8ED"/>
@@ -36,7 +36,7 @@
       <rect width="420" height="62" rx="10" fill="#F3F6FA" stroke="#C6D3E3"/>
       <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#536B8C"/>
       <g transform="translate(12, 12)" fill="none" stroke="#536B8C" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="14" height="5" rx="1.5" fill="#EDF3FF"/><rect x="2" y="10.5" width="14" height="5" rx="1.5" fill="#EDF3FF"/><circle cx="5" cy="5" r="0.7" fill="#536B8C"/><circle cx="5" cy="13" r="0.7" fill="#536B8C"/></g>
-      <text x="36" y="25.5" font-size="12.8" font-weight="700" fill="#142746">Confirmed Nonacceptance</text>
+      <text x="36" y="25.5" font-size="12.8" font-weight="700" fill="#142746">Rejected Before Start</text>
       <text x="14" y="44.0" font-size="10.7" fill="#586C86">Explicit refusal before execution — no sandbox started</text>
     </g>
     <g transform="translate(272, 214)">
@@ -61,6 +61,6 @@
     <polygon points="263,166.8 272,171 263,175.2" fill="#536B8C"/>
     <path d="M 210 170 H 236 Q 242 170 242 176 V 239 Q 242 245 248 245 H 264" fill="none" stroke="#B45309" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
     <polygon points="263,240.8 272,245 263,249.2" fill="#B45309"/>
-    <text x="28" y="293" font-size="11.5" fill="#586C86">Refusing a descriptor after accepted execution is not nonacceptance and never grants permission to create a replacement.</text>
+    <text x="28" y="293" font-size="11.5" fill="#586C86">A 409 descriptor refusal after acceptance means the sandbox may already be running — inspect before retrying.</text>
   </g>
 </svg>

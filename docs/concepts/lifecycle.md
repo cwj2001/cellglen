@@ -11,8 +11,8 @@ For exact per-method JS and Python E2B SDK coverage, see [compatibility](../refe
 Your application submits a template ID and can specify a lifetime, storage selection, and egress policy. The controller selects an eligible execution node. On success, the response includes the `sandboxID` and its secret `envdAccessToken`.
 
 <p class="docs-diagram docs-diagram-svg" tabindex="0">
-  <img src="../public/diagrams/lifecycle-outcomes-light.svg#gh-light-mode-only" alt="Creation can succeed, be refused, or leave the result uncertain. An unusable response does not prove the sandbox was never started. Inspect the original request instead of creating a replacement." />
-  <img src="../public/diagrams/lifecycle-outcomes-dark.svg#gh-dark-mode-only" alt="Creation can succeed, be refused, or leave the result uncertain. An unusable response does not prove the sandbox was never started. Inspect the original request instead of creating a replacement." />
+  <img src="../public/diagrams/lifecycle-outcomes-light.svg#gh-light-mode-only" alt="Creation can succeed, be refused, or leave the result uncertain. An error or timeout may occur after the sandbox has already started. Inspect the original request instead of creating a replacement." />
+  <img src="../public/diagrams/lifecycle-outcomes-dark.svg#gh-dark-mode-only" alt="Creation can succeed, be refused, or leave the result uncertain. An error or timeout may occur after the sandbox has already started. Inspect the original request instead of creating a replacement." />
 </p>
 
 Sandbox details and lists expose `running`, `paused`, `hibernated`, and `remote-hibernated` states, not outstanding or removed sandboxes. Use diagnostics for uncertain operations.
@@ -43,7 +43,7 @@ Treat `envdAccessToken` (returned on create, connect, restore, and resume) as a 
 
 ## Timeouts and deadlines
 
-A transport timeout is not a cancellation guarantee. The same SDK option name, `timeoutMs` (`timeout` in Python), means different things on sandbox, process start, and process attach calls.
+A client timeout stops waiting; it does not cancel work on the server. The same SDK option name, `timeoutMs` (`timeout` in Python), means different things on sandbox, process start, and process attach calls.
 
 <p class="docs-diagram docs-diagram-svg" tabindex="0">
   <img src="../public/diagrams/timeout-scopes-light.svg#gh-light-mode-only" alt="Ending a client wait, terminating a guest process, and removing a sandbox are separate actions." />
@@ -53,7 +53,7 @@ A transport timeout is not a cancellation guarantee. The same SDK option name, `
 | Deadline | Where it is set | Effect |
 | --- | --- | --- |
 | Sandbox lease | Management SDK `timeoutMs` / `timeout` or REST `timeout` in seconds | Sets or extends `endAt`; expiry prevents data access and starts sandbox removal |
-| HTTP request | SDK `requestTimeoutMs` / `request_timeout` or client abort | Bounds client waiting, such as the initial stream handshake in JavaScript; does not prove the server stopped or never started work |
+| HTTP request | SDK `requestTimeoutMs` / `request_timeout` or client abort | Bounds client waiting, such as the initial stream handshake in JavaScript; stops waiting without cancelling server work |
 | Process start | `commands.run()` or `pty.create()` | Sets a deadline for the initial stream and the guest process. The SDK default is 60 seconds; `0` omits that deadline, not the sandbox lease |
 | Process attach | `commands.connect()` or `pty.connect()` | Bounds the attachment only. It does not change the original process deadline or kill the process |
 | Execution-node operation | Operator `operationTimeoutSeconds` | Bounds a VM operation; the result can remain uncertain after timeout |
@@ -111,7 +111,7 @@ Standard management errors return a numeric `code` and a `message`. Create inten
 | `503` | Service or capacity unavailable | Check the service and node admission before trying again |
 | `202` | Work is accepted or unresolved; this is not a ready sandbox | Save the returned descriptor and follow that operation's recovery instructions |
 
-If an ordinary create reply is lost without a returned ID, keep the metadata you sent and use [node diagnostics](../reference/api.md#diagnostics) to investigate. A missing list entry does not show that creation failed.
+If an ordinary create reply is lost without a returned ID, keep the metadata you sent and use [node diagnostics](../reference/api.md#diagnostics) to investigate. A missing list entry may simply mean the sandbox is still pending or unresolved.
 
 <a id="management-outage-vs-data-continuity"></a>
 

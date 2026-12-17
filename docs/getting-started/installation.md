@@ -9,7 +9,7 @@ Install CellGlen on one Linux host with a local SQLite policy store. For separat
 | **OS & kernel** | `x86_64` Linux, `systemd`, cgroup v2 | Requires `ip` (`iproute2`/`iproute`) and `nftables` supporting `destroy`. |
 | **KVM access** | `/dev/kvm` R/W | Needed by both the service user and jailed Firecracker UIDs (`uidBase + slot`, no supplementary groups) — see [Host jail invariants](#host-jail-invariants). |
 | **Template build** | Docker or Podman + `mkfs.ext4` | Root-capable container runtime for building (`python:3.12-alpine`) and internet access to fetch pinned Firecracker/kernel artifacts. Not needed at sandbox runtime. |
-| **Memory** | **8 GiB** effective limit | 4 GiB sandbox pool + 4 GiB system reserve (limit check, not guaranteed free RAM). |
+| **Memory** | **8 GiB** effective limit | 4 GiB sandbox pool + 4 GiB system reserve (cgroup/host memory limit, not reserved free RAM). |
 | **Disk** | **34 GiB** (when using quotas) | 20 GiB pool + 8 GiB cache + 4 GiB headroom + 2 GiB reserve on XFS/ext4 (`~/cellglen-local/home`). XFS `reflink=1` enables fast clones; for btrfs, omit `--enable-disk-quota`. |
 
 Install host tools (example using Podman):

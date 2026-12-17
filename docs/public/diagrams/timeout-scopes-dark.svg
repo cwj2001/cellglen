@@ -6,7 +6,7 @@
 
   <g font-family="Segoe UI,-apple-system,Helvetica Neue,Arial,sans-serif">
     <text x="28" y="34" font-size="13" font-weight="700" letter-spacing="0.6" fill="#94BAFF">TIMEOUT &amp; LIFETIME SCOPES</text>
-    <text x="972" y="34" font-size="12" text-anchor="end" fill="#ACBDD6">Ending a client wait or stream disconnect never proves process exit or sandbox cleanup</text>
+    <text x="972" y="34" font-size="12" text-anchor="end" fill="#ACBDD6">Ending a client wait or stream disconnect does not stop the guest process or sandbox</text>
     <line x1="28" y1="48" x2="972" y2="48" stroke="#3B5272" stroke-width="1"/>
     <g transform="translate(28, 66)">
       <rect width="290" height="70" rx="10" fill="#162235" stroke="#3B5272"/>
@@ -77,6 +77,6 @@
     </g>
     <line x1="726" y1="242" x2="750" y2="242" stroke="#5EEAD4" stroke-width="1.75" stroke-linecap="round"/>
     <polygon points="749,237.8 758,242 749,246.2" fill="#5EEAD4"/>
-    <text x="28" y="307" font-size="11.5" fill="#ACBDD6">A disconnected stream is never proof of cleanup; manage guest process settlement and sandbox removal independently.</text>
+    <text x="28" y="307" font-size="11.5" fill="#ACBDD6">Manage client timeouts, guest processes, and sandbox lifetimes independently.</text>
   </g>
 </svg>

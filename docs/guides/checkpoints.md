@@ -79,7 +79,7 @@ Same-node restore alongside a live source requires capacity and host ports for *
 ## Compatibility, ports, and egress rules
 
 - **Sensitive data**: Captures contain guest RAM and disk (potentially echoed secrets — treat as secrets; receipts contain no guest credentials).
-- **Compatible runtime & CPU**: Receiver needs the same template, arch, Firecracker, kernel, `envd`, CPU/RAM/disk geometry, and compatible host CPU generation (not proven by manifest checks alone). With disk quotas, size `--disk-cache-gb` (default `8` GiB) for template caches, snapshots, and transfer staging.
+- **Compatible runtime & CPU**: Receiver needs the same template, arch, Firecracker, kernel, `envd`, CPU/RAM/disk geometry, and compatible host CPU generation (manifest checks do not verify host CPU feature parity). With disk quotas, size `--disk-cache-gb` (default `8` GiB) for template caches, snapshots, and transfer staging.
 - **Process continuity & storage**: Both source and fork can continue captured processes — coordinate external writes in your app and reconnect streams on the fork. Restore inherits captured `storageMode`/`storageBindingID` (rejecting conflicts) and verifies S3 dataset readiness before unfreezing.
 
 <a id="captured-http-declarations-and-receiver-policy"></a>
@@ -164,7 +164,7 @@ See automated harnesses [`validation/sdk/acceptance.mjs`](https://github.com/cwj
 
 | HTTP status | Meaning |
 | --- | --- |
-| `200` (`GET` inspect) | Checks receipt digest, manifest, metadata, and archive length (does not download archive or prove compatibility). |
+| `200` (`GET` inspect) | Checks receipt digest, manifest, metadata, and archive length (metadata only; does not download the archive or test restore compatibility). |
 | `201` / `202` (`POST`) | `201` = committed/ready; `202` = pending or outcome **unknown** (save the raw HTTP JSON body — or CLI `.data` — verbatim and continue on the same path/receiver). |
 | `400` / `401` / `404` | Invalid input or incompatible egress / invalid key / snapshot, receiver, or checkpoint not found. |
 | `409` | Target conflict, incompatible runtime/storage/ports, missing metadata, or corrupt artifact. |

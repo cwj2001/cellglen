@@ -1,6 +1,6 @@
 # HTTP API reference
 
-Use this reference to look up registered CellGlen HTTP routes, request schemas, headers, and response semantics. All paths are relative to the controller's HTTPS management origin (`apiUrl`) unless marked as data-plane (`sandboxUrl`) or internal role-mTLS routes. Use HTTPS for all remote access; plaintext HTTP is restricted to loopback testing.
+HTTP routes, request schemas, headers, and response semantics for CellGlen. All paths are relative to the controller's HTTPS management origin (`apiUrl`) unless marked as data-plane (`sandboxUrl`) or internal role-mTLS routes. Use HTTPS for all remote access; plaintext HTTP is restricted to loopback testing.
 
 For SDK method parity, see [compatibility](compatibility.md); for CLI equivalents, see [CLI reference](cli.md).
 
@@ -48,7 +48,7 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 | `400` | Invalid JSON, unsupported option/egress selector, or missing required digest |
 | `401` | Invalid or missing management key or sandbox access token |
 | `403` | Internal mTLS role denied or data-plane port/path policy denied |
-| `404` | Resource, template, or diagnostic identity not found (not proof of nonexecution) |
+| `404` | Resource, template, or diagnostic identity not found (does not rule out earlier execution) |
 | `409` | Operation in progress, suspended state, owner/binding/egress/port conflict, or `runtime_version_unavailable` |
 | `410` | Expired/gone create intent or expired sandbox data grant |
 | `429` | Typed create-intent capacity refusal |
@@ -59,8 +59,8 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 ## Sandbox management routes
 
 <p class="docs-diagram docs-diagram-svg" tabindex="0">
-  <img src="../public/diagrams/lifecycle-outcomes-light.svg#gh-light-mode-only" alt="An ordinary create request can yield an SDK-ready response, confirmed nonacceptance, or an unresolved outcome. Descriptor refusal after accepted execution is not nonacceptance. Inspect original work after uncertainty; explicitly delete an owned ready sandbox when finished or let its effective expiry enter removal." />
-  <img src="../public/diagrams/lifecycle-outcomes-dark.svg#gh-dark-mode-only" alt="An ordinary create request can yield an SDK-ready response, confirmed nonacceptance, or an unresolved outcome. Descriptor refusal after accepted execution is not nonacceptance. Inspect original work after uncertainty; explicitly delete an owned ready sandbox when finished or let its effective expiry enter removal." />
+  <img src="../public/diagrams/lifecycle-outcomes-light.svg#gh-light-mode-only" alt="An ordinary create request can yield an SDK-ready response, confirmed refusal, or an unresolved outcome. A 409 descriptor refusal after acceptance means the sandbox may still be running. Inspect original work after uncertainty; delete an owned sandbox when finished or let its lease expire." />
+  <img src="../public/diagrams/lifecycle-outcomes-dark.svg#gh-dark-mode-only" alt="An ordinary create request can yield an SDK-ready response, confirmed refusal, or an unresolved outcome. A 409 descriptor refusal after acceptance means the sandbox may still be running. Inspect original work after uncertainty; delete an owned sandbox when finished or let its lease expire." />
 </p>
 
 | Method & Path | Request | Success |
@@ -149,7 +149,7 @@ egress: object             effective policy and digest
 `POST /sandboxes/{id}/timeout` and `POST /v2/sandboxes/{id}/connect` (with `timeout`) are **extend-only** journal commits: `endAt = max(endAt, now + timeout)`. A shorter deadline succeeds without changing `endAt`. `maxTimeoutSeconds` caps each requested timeout, not total elapsed time since creation. A fresh request for an expired or removed sandbox returns `404`.
 
 - **Running `/timeout` or running `connect`**: persist one `X-CellGlen-Operation-ID` (`1..200` chars from `[A-Za-z0-9_.:-]`) with the sandbox ID and timeout before sending. Replays reuse the recorded result; changing `timeout` under the same ID returns `409`.
-- **Historical replay caveat**: a recorded `/timeout` can replay `204` after expiry/removal without reviving the sandbox or proving it still exists; `connect` always rechecks current descriptor availability.
+- **Historical replay**: replaying a recorded `/timeout` after expiry returns the original `204` without reviving the sandbox; `connect` always rechecks current availability.
 - **Resume / pause format**: `connect` resuming a suspended sandbox (and optional `/pause` header) uses the narrower pattern `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$` — use this format whenever the sandbox may be suspended.
 - **Server echo & stream re-arming**: omitted IDs are server-generated and echoed in `X-CellGlen-Operation-ID` (no-timeout running `connect` records no op). Explicit-timeout `connect` sets `X-CellGlen-Lifetime-Outcome: succeeded` separately from descriptor readiness. Confirmed extensions re-arm active streams; ambiguous commits revoke them.
 
@@ -193,13 +193,13 @@ List query parameters (`GET /v2/sandboxes`):
 | Method and path | Response |
 | --- | --- |
 | `GET /v1/templates` | `200` object: optional `defaultTemplateID`, `complete`, and `templates`. Entries contain `templateID`, `cpuCount`, `memoryMB`, `diskSizeMB`, `readyNodes`, and optional `default` and `manifestSHA256`. |
-| `GET /v2/templates` | `200` array of observed node templates; no query filtering or pagination. Rows contain `templateID`, `buildID`, `aliases`, `names`, `public`, `cpuCount`, `memoryMB`, `diskSizeMB`, `createdAt`, `updatedAt`, `createdBy`, `lastSpawnedAt`, `spawnCount`, `buildCount`, `buildStatus`, and `envdVersion`. Catalog compatibility fields are not build or usage history. |
+| `GET /v2/templates` | `200` array of observed node templates; no query filtering or pagination. Rows contain `templateID`, `buildID`, `aliases`, `names`, `public`, `cpuCount`, `memoryMB`, `diskSizeMB`, `createdAt`, `updatedAt`, `createdBy`, `lastSpawnedAt`, `spawnCount`, `buildCount`, `buildStatus`, and `envdVersion`. Compatibility fields (`buildID`, `spawnCount`, etc.) are static placeholders, not build history. |
 | `GET /templates/aliases/{alias}` | `200` `{templateID, public}` for an observed template ID (`public: true`) or a ready snapshot ID (`public: false`); otherwise `404`. This route still requires the management key. |
 | `DELETE /templates/{templateID}` | `204` after snapshot removal; `501` for an observed static node template; `404` for an unknown ID. |
 
 ## Secrets
 
-The vault is write-only with respect to values. Each metadata record contains `secretID`, `name`, `currentVersion`, `metadata`, `createdAt`, and `updatedAt`; it never returns `value`. The `{secretID}` parameter accepts the generated ID or the secret name.
+The vault never returns secret values after write. Each metadata record contains `secretID`, `name`, `currentVersion`, `metadata`, `createdAt`, and `updatedAt`. The `{secretID}` parameter accepts the generated ID or the secret name.
 
 | Method and path | Input | Response |
 | --- | --- | --- |
@@ -324,7 +324,7 @@ Node sandbox items include `sandboxID`, `templateID`, `state`, `startedAt`, `end
 
 ## Health and readiness
 
-Neither probe requires a management key or request parameters:
+Both probes are unauthenticated and take no parameters:
 
 | Route | Response |
 | --- | --- |

@@ -126,7 +126,7 @@ Follow the [zero-trust demo README](https://github.com/cwj2001/cellglen/blob/mai
 | **JavaScript** | Keep `private/run.json` and `private/result.txt`. If an ID was saved, run `node first-sandbox.mjs --cleanup` (verifies ID, template, and run marker; never creates). Without a saved ID, inspect via diagnostics. |
 | **Python** | Deletes in `finally` when create returned an ID (no `--cleanup` mode). Keep any printed ID and inspect before retrying delete. |
 
-A lost create reply or `409 runtime_version_unavailable` does not prove nothing ran — use [uncertain-outcome recovery](../reference/limits.md#handling-timeouts-and-uncertain-outcomes) instead of replaying ordinary create, or use [create intents](../guides/create-intents.md). Never disable TLS verification to work around endpoint or CA mismatches.
+After a lost create reply or `409 runtime_version_unavailable`, the sandbox may already be running — follow [uncertain-outcome recovery](../reference/limits.md#handling-timeouts-and-uncertain-outcomes) rather than replaying create, or use [create intents](../guides/create-intents.md).
 
 ## Continue
 

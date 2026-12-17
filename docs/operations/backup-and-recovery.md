@@ -31,7 +31,7 @@ Also retain in your private inventory:
    ```sh
    cellglen -o json checkpoint publish "${SNAP_ID:?Set SNAP_ID from snapshot create output}"
    ```
-   Save `CHECKPOINT_ID` (`.data.id`) and `MANIFEST_SHA256` (`.data.manifestSHA256`) once `.httpStatus` returns `201`. (A local snapshot or `202` unresolved publication is not a shared backup — see continuation steps below.)
+   Save `CHECKPOINT_ID` (`.data.id`) and `MANIFEST_SHA256` (`.data.manifestSHA256`) once `.httpStatus` returns `201`. (Wait for HTTP `201` before treating the checkpoint as published — see continuation steps below for `202`.)
 3. **Clear remaining sandboxes** through the API and verify `cellglen node sandboxes node-a` and `cellglen diagnostics backlog --node node-a` are empty (leave state untouched if cleanup is uncertain).
 4. **Stop writing services & confirm VMM exit**: run `sudo cellglen service stop` and verify `cellglen service status`. Because local/node units use `KillMode=process`, separately verify Firecracker VMMs have exited before copying state ([host checks](troubleshooting.md#owned-resource-release-after-an-uncertain-operation)).
 5. **Copy stopped state**: copy entire `stateDir` (local: `dataDir/execution`) and `nodeResources.stateDir` directories together (including SQLite WAL/SHM sidecars; preserve ownership/permissions), back up PostgreSQL, deployment metadata, operator profile, and S3 datasets, then verify completeness across all four domains.
@@ -50,7 +50,7 @@ When `checkpoint publish` or `checkpoint restore` returns `.httpStatus == 202`:
 Keep `stateDir`, `nodeResources.stateDir`, and `worker.home` in place with matching config for a same-boot daemon restart. Never start the original node and a restored copy in parallel.
 
 - **Same-boot `runtimeCPU` limit**: both `cellglen init` and `cluster node-bundle` enable `runtimeCPU` by default. Automatic ledger reopening works **only within the same Linux boot** and requires unchanged device/inode identities for `resources.sqlite` and `authority.lock`, original delegated cgroups, and unchanged CPU policy/parent limit (disk quotas independently check backing mount identities).
-- **Host reboots & replacements**: ordinary file copies cannot reopen a `runtimeCPU` ledger across a reboot and never restore running VMs. Publish checkpoints before planned reboots; if original state cannot reopen, preserve it for inspection and [restore checkpoints](#recover-a-committed-full-checkpoint) onto a compatible node with fresh state.
+- **Host reboots & replacements**: a `runtimeCPU` ledger cannot reopen after a reboot, and metadata backups do not restore running VMs. Publish checkpoints before planned reboots; if original state cannot reopen, preserve it for inspection and [restore checkpoints](#recover-a-committed-full-checkpoint) onto a compatible node with fresh state.
 
 ## Recover a committed full checkpoint
 

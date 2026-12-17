@@ -795,7 +795,7 @@ def d_deployment_checks(t: Dict[str, str]) -> str:
         "Prepare trusted identities and persistent stores with admission closed, start execution nodes then the controller then optional data gateways, and separately verify HTTPS liveness, admission readiness, and an owned guest data path before opening admission.",
         "DEPLOYMENT STARTUP",
         "Ordered boot sequence with independent liveness, admission, and data verification",
-        "Liveness (/healthz) never proves placement readiness (/readyz) or an owned guest data path; verify all three independently.",
+        "Liveness (/healthz) checks only the process; verify readiness (/readyz) and a live canary independently.",
         "\n".join(parts),
         308,
         t,
@@ -871,7 +871,7 @@ def d_recovery_path(t: Dict[str, str]) -> str:
             ("Preserve original state", "muted"),
             ("Never blindly replay", "accent"),
         ], t, "amber", fill=t["amber_bg"], border=t["amber_border"], icon="alert", heading_size=13),
-        card(282, 174, 212, 108, "Fix Proven Cause", [
+        card(282, 174, 212, 108, "Fix Known Cause", [
             ("Correct confirmed failure", "primary"),
             ("Check config or limits", "muted"),
             ("No state recovery needed", "muted"),
@@ -896,7 +896,7 @@ def d_recovery_path(t: Dict[str, str]) -> str:
     ]
     return wrap_svg(
         "Choose observation or recovery without replay",
-        "If an outcome is unknown, observe the same ID and preserve original state rather than replaying. Fix proven causes when no recovery is needed; otherwise separate node metadata recovery (same-boot restart or node replacement) from guest state recovery (published checkpoint with a new SID and token).",
+        "If an outcome is unknown, observe the same ID and preserve original state rather than replaying. Fix known causes when no recovery is needed; otherwise separate node metadata recovery (same-boot restart or node replacement) from guest state recovery (published checkpoint with a new SID and token).",
         "OBSERVATION & RECOVERY",
         "Observe uncertain work first; separate node metadata from guest state recovery",
         "External S3 datasets are outside node and checkpoint recovery and must be backed up and coordinated separately.",
@@ -921,7 +921,7 @@ def d_lifecycle_outcomes(t: Dict[str, str]) -> str:
         ], t, "teal", icon="shield", heading_size=12.8),
         arrow_h(562, 612, 97, t["teal"]),
 
-        card(272, 140, 420, 62, "Confirmed Nonacceptance", [
+        card(272, 140, 420, 62, "Rejected Before Start", [
             ("Explicit refusal before execution — no sandbox started", "muted"),
         ], t, "slate", fill=t["slate_bg"], border=t["slate_border"], icon="server", heading_size=12.8),
 
@@ -940,10 +940,10 @@ def d_lifecycle_outcomes(t: Dict[str, str]) -> str:
     ]
     return wrap_svg(
         "Ordinary creation outcomes",
-        "A create request yields an SDK-ready descriptor, confirmed nonacceptance, or an unknown outcome. Unknown outcomes require inspecting the original request without blind replay; ready sandboxes enter owned cleanup on explicit delete or effective expiry.",
+        "A create request yields an SDK-ready descriptor, a pre-start rejection, or an unknown outcome. Unknown outcomes require inspecting the original request instead of replaying; ready sandboxes clean up on delete or expiry.",
         "LIFECYCLE OUTCOMES",
-        "Conceptual creation outcomes — uncertain replies require inspection, not replay",
-        "Refusing a descriptor after accepted execution is not nonacceptance and never grants permission to create a replacement.",
+        "Creation outcomes — inspect uncertain replies rather than replaying",
+        "A 409 descriptor refusal after acceptance means the sandbox may already be running — inspect before retrying.",
         "\n".join(parts),
         308,
         t,
@@ -994,8 +994,8 @@ def d_timeout_scopes(t: Dict[str, str]) -> str:
         "Caller waiting is not process or sandbox lifetime",
         "A client wait timeout, abort, or stream disconnect detaches the caller while the guest process may keep running. Process termination and sandbox deletion or expiry are independent scopes.",
         "TIMEOUT & LIFETIME SCOPES",
-        "Ending a client wait or stream disconnect never proves process exit or sandbox cleanup",
-        "A disconnected stream is never proof of cleanup; manage guest process settlement and sandbox removal independently.",
+        "Ending a client wait or stream disconnect does not stop the guest process or sandbox",
+        "Manage client timeouts, guest processes, and sandbox lifetimes independently.",
         "\n".join(parts),
         322,
         t,

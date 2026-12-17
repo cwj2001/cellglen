@@ -1,13 +1,13 @@
 # Configuration reference
 
-Use this reference to look up exact server fields after deciding which component you are configuring. Configuration is **trusted operator input**: it defines endpoints, native paths, credentials and capacity. Applications select logical template and storage IDs instead of supplying those details.
+Field-by-field schema for controller, node-agent, gateway, and helper configuration files. Configuration is **trusted operator input**: it defines endpoints, native paths, credentials, and capacity; applications select only logical template and storage IDs.
 
 The [configuration walkthrough](../getting-started/configuration.md) maps the SDK's `apiUrl` and `sandboxUrl` to service listeners and shows how to assemble a deployment.
 
 Prepare deployment inputs in [installation](../getting-started/installation.md), then start services per [deployment](../operations/deployment.md).
 
 - **Coordinated examples**: [controller](https://github.com/cwj2001/cellglen/blob/main/docs/examples/controller.example.json), [node](https://github.com/cwj2001/cellglen/blob/main/docs/examples/node.example.json), and optional [gateway](https://github.com/cwj2001/cellglen/blob/main/docs/examples/gateway.example.json) form one remote static-template, explicit-no-binding profile ([walkthrough checklist](../getting-started/configuration.md#assemble-the-coordinated-first-run-profile)). Keep their addresses separate from the standalone [node-agent](https://github.com/cwj2001/cellglen/blob/main/operations/node-agent.example.json) and [data-gateway](https://github.com/cwj2001/cellglen/blob/main/operations/data-gateway.example.json) examples.
-- **Defaults & ceilings**: field names match Go structs (including capitalized keys in `checkpointStore`). Omitted numeric fields default to zero and fail validation unless a default is noted; validation ceilings are not host sizing recommendations.
+- **Defaults & ceilings**: field names match Go structs (including capitalized keys in `checkpointStore`). Omitted numeric fields default to zero and fail validation unless a default is noted; validation ceilings are hard parser caps, not host sizing recommendations.
 - **Helper policy (`egress`)**: configured only in root-owned `/etc/cellglen/vmm-helper.json`, never in service JSON ([Egress policy](../guides/egress.md)).
 - **Required `managementBodyTimeoutSeconds`**: public examples set `0` intentionally — replace it with a positive whole-second value on both controller and HTTP-serving nodes.
 
@@ -46,7 +46,7 @@ Omit `--gateway` when using the controller data proxy directly.
 - **Strict parsing**: Uses real `server.Config`, `nodeagent.Config`, and `datagateway.Config` validators. Rejects duplicate/unknown keys, wrong types, trailing content, invalid UTF-8, symlinks, JSON nesting > 64, controller > 1 MiB, or node/gateway > 2 MiB (does not replace service loader ownership/permission checks).
 - **Cross-file consistency**: Compares cluster/role IDs, gateway allowlists, canonical fixed HTTPS origins, template catalogs & geometry (rejecting template dirs aliasing state/runtime dirs; at least one node must declare the controller's default `templateId`), node ports/limits, and dataset bindings (by ID, endpoint, bucket, region, pinned IPs, and readiness digest).
 - **Remote controller rules**: Local-only top-level `portMin`, `portMax`, `nodeResources`, `httpPorts`, and `maxConcurrentGuestRequests` must be omitted in remote mode (nonempty `httpPorts` or nonzero `maxConcurrentGuestRequests` is rejected).
-- **Not checked offline**: Never opens referenced cert/key/credential/template files or journals, never contacts endpoints, and does not prove capacity or registration ([starting services](../operations/deployment.md#start-the-services)). With `-o json`, emits the [CLI envelope](cli.md#output-modes-and-exit-codes) with `data.{ok,mode,checked,notChecked,problems}`.
+- **Not checked offline**: Never opens referenced cert/key/credential/template files or journals, never contacts endpoints, and does not verify live capacity or registration ([starting services](../operations/deployment.md#start-the-services)). With `-o json`, emits the [CLI envelope](cli.md#output-modes-and-exit-codes) with `data.{ok,mode,checked,notChecked,problems}`.
 
 </details>
 
@@ -113,7 +113,7 @@ cellglen config check \
 | `controllerIdentity` | Required with TLS / remote nodes | Controller identity matching its certificate common name, distinct from node identities. |
 | `tls` | Required for remote mode and HTTPS serving | `certFile`, `keyFile`, `caFile`; see the shared role TLS rules below. |
 | `nodes` | Empty selects local mode | Configured remote nodes. Each node owns its validated template catalog (`worker.templateDir` or `worker.templates[]`) and advertises ready templates in authenticated node `Info` and heartbeats. Placement selects only eligible nodes holding the requested template (returning `404` when all nodes have been observed and none holds it, or `503` when availability is unobserved or no matching node can accept work). `GET /v1/templates` reports the aggregated observed catalog. Changing an existing owner or profile requires proof from the old owner, not just a JSON edit. |
-| `nodeLeaseSeconds` | `15` when zero | `3..300`. Sets the freshness window for placement observations; it neither sets sandbox expiry nor transfers execution ownership on failure. |
+| `nodeLeaseSeconds` | `15` when zero | `3..300`. Freshness window for placement observations (separate from sandbox expiry and execution ownership). |
 | `placementProfile` | Omitted or empty | Preserves the existing selected-work policy by default. Only nonempty value: `capacity-v1`, opt-in CPU/RAM-aware automatic default/template placement for at most `64` execution nodes (local counts as one). Unsupported, unknown or expired placement evidence fails closed; no fallback to coarse `Accepting`. Upgrade controllers before enabling `capacity-v1` across nodes. |
 
 ### Secret vault key
@@ -159,19 +159,19 @@ The controller learns and pins the incarnation of an initialized node; you do no
 | `worker` | Required | Engine configuration and profile, exactly matching the configuration of the engine being opened. |
 | `nodeResources` | Required | Persistent resource pool shared by every template on this node. |
 | `storageBindings` | May be empty | Catalog of unique trusted bindings. Every entry is validated, even if the first request selects no binding. |
-| `httpPorts` | Empty: envd only | Operator-declared guest application HTTP ports in `1..65535`, excluding `49983` and duplicates. The node records the port set for each sandbox. Do not edit the journal to change it. |
+| `httpPorts` | Empty: envd only | Operator-declared guest application HTTP ports in `1..65535`, excluding `49983` and duplicates. Recorded per sandbox at creation (immutable afterward). |
 | `checkpointStore` | Omitted | Optional private host-side artifact backend. |
 | `egressBroker` | Omitted | Optional [broker configuration](#egress-credential-broker). |
 | `heartbeatIntervalSeconds` | `5` when zero | `1..300`. Choose an interval that fits the controller's freshness window and actual service conditions. |
-| `managementBodyTimeoutSeconds` | Required for HTTP serving, no default | Same finite pre-dispatch input contract as the controller; independently selected node policy, not a native operation timeout or durable execution identity. |
+| `managementBodyTimeoutSeconds` | Required for HTTP serving, no default | Pre-dispatch management JSON body read timeout (independent of operation timeouts and sandbox lifetime). |
 | `portMin`, `portMax` | Required | Ordered inclusive range within `1024..65535`. Coordinate it with port ownership and the controller's node directory. |
 | `maxInstances` | `floor((portMax-portMin+1)/(1+len(httpPorts)))` when zero | An explicit positive node-agent ceiling is retained, not clamped to this automatic formula. Ordinary create needs the complete current set; restore reserves its captured set, which can be smaller. A ceiling does not reserve ports or physical capacity. |
 | `maxSnapshots` | Effective `maxInstances` when zero | Positive snapshot count limit; budget disk space separately. |
 | `maxConcurrentGuestRequests` | `64` when omitted or zero | One live Agent's shared authenticated node-to-guest HTTP request allowance across all sandboxes, local/remote forwarding, gateways and HTTP/2 requests. Negative values are invalid; any positive integer is accepted. Choose for actual node capacity, not business quotas. |
 
 - **Port reservations**: every ordinary sandbox reserves **one host mapping for `envd` plus every declared application port** (allocated/released as a set; pending/`UNKNOWN` work holds the reservation). Captures save the declared guest port set and allocate fresh mappings on restore (legacy captures remain `envd`-only; see [application HTTP](../guides/application-http.md) and [checkpoints](../guides/checkpoints.md)).
-- **Forwarding cap**: excess calls receive `503` before guest contact (no queueing or implicit replay); a guest-generated `503` can follow application effects, so status alone is not non-execution proof. Slots stay held until the upstream response body closes (including duplex streams); restarting the node resets the transient count without altering VM lifetimes ([forwarding budget](../guides/application-http.md#error-codes-forwarding-budget-and-stream-revocation)).
-- **Stream lifetime**: established streams follow committed `endAt` (`CLOCK_REALTIME` `timerfd`) and close on expiry, delete, capture, refresh, suspend, ambiguous lease commits, or shutdown. Confirmed extensions re-arm active stream timers; revoked streams never revive, and stream/slot closure neither releases sandbox resources nor proves guest-process termination ([lease extension rules](../concepts/lifecycle.md#lease-extension-rules)).
+- **Forwarding cap**: excess calls receive `503` before guest contact (no queueing or implicit replay); note that the guest application itself can return `503` after handling a request. Slots stay held until the upstream response body closes (including duplex streams); restarting the node resets the transient count without altering VM lifetimes ([forwarding budget](../guides/application-http.md#error-codes-forwarding-budget-and-stream-revocation)).
+- **Stream lifetime**: established streams follow committed `endAt` (`CLOCK_REALTIME` `timerfd`) and close on expiry, delete, capture, refresh, suspend, ambiguous lease commits, or shutdown. Confirmed extensions re-arm active stream timers; revoked streams stay closed, and closing a stream does not release sandbox resources or terminate the guest process ([lease extension rules](../concepts/lifecycle.md#lease-extension-rules)).
 
 ### Shared role TLS object
 
@@ -218,7 +218,7 @@ Firecracker is the only engine. Every path is a canonical absolute path.
 | `cpuCount` | Required | `1..32`. In single-template mode, equals the template's `vcpus`; in multi-template mode, baseline profile matching the default `templateId` entry when set. |
 | `memoryMB` | Required | `128..1048576`. In single-template mode, equals the template's `memMiB`; in multi-template mode, baseline profile matching the default `templateId` entry when set. Size for real host capacity, not this validation ceiling. |
 | `diskSizeMB` | Required | Positive raw root-device capacity in MiB, equal to `diskSizeMB` and `rootfsBytes / 1048576` of the single template (or default template entry when set). Filesystem usable/free space is lower; without `nodeResources.disk` this is not a host disk quota or reservation. When `nodeResources.disk` is enrolled, every template's `rootfs.ext4` raw bytes and ext4 superblock inode count are validated against `maxSandboxDiskBytes` and `maxSandboxInodes`, and worst-case CoW private disk bytes are reserved atomically in `NodeResources`. |
-| `operationTimeoutSeconds` | Required | `1..3600`. Bounds one engine operation, not sandbox lifetime. A timeout does not prove an uncertain change was rolled back. |
+| `operationTimeoutSeconds` | Required | `1..3600`. Bounds one engine operation, not sandbox lifetime. A timeout leaves the operation outcome uncertain rather than rolling it back. |
 
 Keep runtime paths in operator configuration, not create requests. Configure the complete `worker.templates` catalog before the node's first start. The execution journal refuses to reopen with a changed catalog; see [how to provision a replacement](../guides/templates.md#multiple-templates-on-one-node).
 
@@ -267,9 +267,9 @@ Enforces per-sandbox running CPU limits inside an operator-delegated cgroup-v2 w
 | `root` | Canonical absolute delegated workload subtree (must match `vmm-helper.json` `cgroupRoot`); CPU controller enabled for children, finite parent `cpu.max`, no management processes. |
 | `quotaUS` | Per-run CPU ceiling in microseconds (`>= 1000`, `<= int64 max`); `quotaUS / periodUS` cannot exceed parent ratio. |
 | `periodUS` | Period in microseconds (`1000..1000000`, no default). |
-| `weight` | Relative CPU share (`1..10000`); neither weight nor quota establishes an absolute floor. |
+| `weight` | Relative CPU share (`1..10000`); sets share only, not an absolute floor. |
 
-- **Immutable enrollment & same-boot recovery**: enroll only on a fresh or drained pool; policy and root identity are immutable once written. Automatic reopening works **only** across same-boot daemon restarts while the delegated root persists — host reboots or root recreation refuse startup (recover workloads on a fresh node from committed checkpoints; never delete/rename state dirs to bypass refusal).
+- **Immutable enrollment & same-boot recovery**: enroll only on a fresh or drained pool; policy and root identity are immutable once written. Automatic reopening works **only** across same-boot daemon restarts while the delegated root persists — host reboots or root recreation refuse startup (restore workloads on a fresh node from committed checkpoints instead of wiping state dirs).
 - **Release & helper delegation**: uncertain launches hold resources until the VMM exits and its cgroup is removed. `vmm-helper` places Firecracker VMMs into per-sandbox workload cgroups while keeping network helpers in the management cgroup.
 
 ### Optional `nodeResources.disk`
@@ -368,7 +368,7 @@ Each entry has the form `{ "id": "logical-resource-id", "storage": { ... } }`. T
 | `caFile` | Optional absolute path to trusted CA PEM for guest storage access. If set, it must be a regular file that other users cannot write. |
 | `readinessSha256` | Required 64-hex SHA-256 digest of operator-installed `/dataset/.cellglen-readiness`. The object must fit the 4096-byte readiness bound. |
 
-The guest dataset mount is read-only and uses restrictive mount flags. Private-disk file I/O does not test S3 readiness or establish remote durability or POSIX database semantics. API `storageMode: "none"` selects no dataset binding or dataset credential; ordinary SDK create uses the controller's default binding. See [storage selection](../guides/storage.md).
+The guest dataset mount is read-only with restrictive mount flags. Private-disk file I/O is local to the sandbox and independent of S3 dataset readiness. API `storageMode: "none"` selects no dataset binding or dataset credential; ordinary SDK create uses the controller's default binding. See [storage selection](../guides/storage.md).
 
 ## Host artifacts: `checkpointStore`
 
@@ -413,4 +413,4 @@ The gateway configuration has no management API key, PostgreSQL, worker or datas
 
 - **`client.json` vs. server schemas**: tutorial `client.json` holds the raw `apiKey` (not `apiKeySha256`) and request `templateID` (not operator `templateId`; see [selection mapping](../getting-started/configuration.md#map-the-template-and-storage-selections)).
 - **Create payload**: accepts `templateID`, `storageBindingID`/`storageMode`, `metadata`/`envVars` (up to `64` entries each, keys `<= 128` B, values `<= 4096` B without NUL), integer `timeout`, and either E2B egress selectors (`allow_internet_access`, `network`) or native `egress` (bounded by root ceiling; create intents reject dynamic `network.rules` — see [egress semantics](api.md#node-bounded-egress)).
-- **Connect & resume**: management connect resumes paused/hibernated sandboxes (omitting `timeout` keeps the lease; explicit `timeout` extends it; `memory: false` is rejected). Neither connect nor `setTimeout` revives expired sandboxes, and data-plane traffic never wakes suspended ones ([lease operation identity](api.md#lease-extension-and-operation-identity)).
+- **Connect & resume**: management connect resumes paused/hibernated sandboxes (omitting `timeout` keeps the lease; explicit `timeout` extends it; `memory: false` is rejected). Expired sandboxes cannot be revived, and data-plane traffic does not wake suspended sandboxes ([lease operation identity](api.md#lease-extension-and-operation-identity)).

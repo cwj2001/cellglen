@@ -66,6 +66,6 @@
     <polygon points="345,227.8 354,232 345,236.2" fill="#0E7C66"/>
     <line x1="646" y1="232" x2="672" y2="232" stroke="#0E7C66" stroke-width="1.75" stroke-linecap="round"/>
     <polygon points="671,227.8 680,232 671,236.2" fill="#0E7C66"/>
-    <text x="28" y="293" font-size="11.5" fill="#586C86">Liveness (/healthz) never proves placement readiness (/readyz) or an owned guest data path; verify all three independently.</text>
+    <text x="28" y="293" font-size="11.5" fill="#586C86">Liveness (/healthz) checks only the process; verify readiness (/readyz) and a live canary independently.</text>
   </g>
 </svg>

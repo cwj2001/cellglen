@@ -97,7 +97,7 @@ Keep these execution-node directories separate:
 | `nodeResources.stateDir` | Resource ledger (`resources.sqlite`) | Tracks CPU, memory, disk, inode, and cache reservations across templates on the host. |
 | `worker.home` | Firecracker runtime directory | Holds template caches, private guest disks, local snapshots, and network records. Reflinks can speed up disk copies; sparse copies are the fallback. btrfs supports reflinks but not CellGlen disk quota enrollment. Keep the path short for Unix sockets. |
 
-In addition, root-owned `/etc/cellglen/vmm-helper.json` pins `stateDir` (e.g. `/var/lib/cellglen-vmm`, a `0711` **`nosuid,noexec`** bind mount) separately from `worker.home`. Never wipe a non-empty journal or resource ledger to force startup; see [Backup and recovery](../operations/backup-and-recovery.md).
+In addition, root-owned `/etc/cellglen/vmm-helper.json` pins `stateDir` (e.g. `/var/lib/cellglen-vmm`, a `0711` **`nosuid,noexec`** bind mount) separately from `worker.home`. Keep journals and resource ledgers intact across restarts; see [Backup and recovery](../operations/backup-and-recovery.md).
 
 ## Assemble the coordinated first-run profile
 

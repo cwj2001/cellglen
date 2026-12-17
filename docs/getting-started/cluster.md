@@ -283,7 +283,7 @@ sudo cellglen service start --name controller --enable
 cellglen service status --name controller
 ```
 
-- **Load-balancer probe**: Probe `GET /readyz` (`200` when ready, including `admitting: false` during drain so existing sandboxes stay manageable; `503` otherwise). `GET /healthz` is liveness only; readiness does not automate PG or worker failover.
+- **Load-balancer probe**: Probe `GET /readyz` (`200` when ready, including `admitting: false` during drain so existing sandboxes stay manageable; `503` otherwise). `GET /healthz` is liveness only, and controllers do not automate PostgreSQL or worker failover.
 
 ## Next steps
 

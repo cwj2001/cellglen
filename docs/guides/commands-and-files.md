@@ -108,7 +108,7 @@ The local record uses `null` for an omitted timeout; do not send it to the SDK. 
 
 ### Extend a running sandbox's lifetime
 
-`setTimeout` and management connect with a timeout can only extend the lease: `endAt = max(endAt, now + timeout)`. Neither revives an expired sandbox. `setTimeout` changes the lease without resuming the VM; connect can resume the VM and then extend its lease in a separate step.
+`setTimeout` and management connect with a timeout can only extend the lease (`endAt = max(endAt, now + timeout)`); expired sandboxes cannot be revived. `setTimeout` changes the lease without resuming the VM; connect can resume the VM and then extend its lease in a separate step.
 
 ```js
 const lease = await saveRequest('setTimeout', sandbox.sandboxId, 120_000);

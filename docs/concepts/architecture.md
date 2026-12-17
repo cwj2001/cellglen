@@ -39,7 +39,7 @@ Clients use two HTTPS origins with separate credentials (sharing one URL in sing
 
 ## Execution belongs to the node
 
-- **Pinned ownership**: each node's local SQLite journal owns its accepted operations, tokens, and `endAt`. Controllers never migrate accepted sandboxes and only try another node on create after confirmed nonacceptance.
+- **Pinned ownership**: each node's local SQLite journal owns its accepted operations, tokens, and `endAt`. Controllers never migrate accepted sandboxes and only try another node on create if the first node rejects it before starting.
 - **Non-idempotent creates**: ordinary `POST /v2/sandboxes` is not idempotent — pass `retries: 0` and never replay a lost create reply. Use [create intents](../guides/create-intents.md) for recoverable create identity ([lifecycle and outcomes](lifecycle.md)).
 
 ## Local mode vs. multi-node cluster mode

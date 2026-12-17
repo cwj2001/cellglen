@@ -13,7 +13,7 @@ Operators can also configure a read-only S3 dataset at `/dataset`. Applications 
   <img src="../public/diagrams/storage-boundaries-dark.svg#gh-dark-mode-only" alt="The application selects a configured binding or explicit none. A binding supplies trusted TLS and credentials to a read-only guest dataset mount backed by external S3. Private guest disk remains a separate working area; none provides no business S3 mount or credentials." />
 </p>
 
-- **Private guest files:** Export results to your application host before deleting the sandbox. A [full snapshot](checkpoints.md) can retain the VM's private disk and RAM, but neither the private disk nor `/tmp` is a durable workspace on its own.
+- **Private guest files:** Export results to your application host before deleting the sandbox. A [full snapshot](checkpoints.md) captures private disk and RAM; without one, both the private disk and `/tmp` are ephemeral.
 - **Read-only `/dataset`:** The worker mounts S3 over HTTPS using `fuse.s3fs` with `ro,nosuid,nodev,noexec,default_permissions`. VM snapshots do not back up the external objects.
 - **Dataset credentials:** The worker supplies the configured credentials to the guest mount. A sandbox token permits root-capable `envd` access, so use a read-only S3 principal and treat binding-backed sandboxes and snapshots as sensitive.
 

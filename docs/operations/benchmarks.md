@@ -1,6 +1,6 @@
 # Benchmarks and capacity sizing
 
-All measurements below come from separate CellGlen v0.1.0 development runs (not one run of the packaged release). Displayed MiB totals and per-VM means are independently rounded; percentiles are shown as recorded. Use these baselines to plan tests on your own hardware, not as capacity or latency guarantees.
+These measurements come from v0.1.0 development runs on bare-metal and nested-KVM hosts. MiB totals and per-VM means are independently rounded, and percentiles are shown as recorded; benchmark on your own hardware to size production workloads.
 
 Benchmark harnesses live in [`validation/benchmarks/`](https://github.com/cwj2001/cellglen/blob/main/validation/benchmarks/README.md) — **destructive tests intended only for dedicated, disposable test deployments.**
 

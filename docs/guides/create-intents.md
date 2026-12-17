@@ -154,7 +154,7 @@ Check **both** the HTTP status and the envelope's `acceptance` + `state` fieldsâ
 | `accepted / ready` (`runtime_version_unavailable`, no `sandbox`) | `409` | `409` | Execution is ready, but guest `envd` version metadata is unavailable; inspect the original SID/owner, never recreate |
 | `accepted / pending` | `202` | `200` | Durably accepted; poll `GET /v1/create-intents/{descriptor}` |
 | `accepted / unknown` or `unknown / unknown` | `202` or `503` | `200` or `503` | Unresolved; preserve original scope and inspect via diagnostics |
-| `unaccepted / not_accepted` | `404` or a pre-acceptance refusal (`400`, `409`, `429`) | `404` | Absent at observation time or refused before acceptance. Absence alone does not settle an in-flight request. |
+| `unaccepted / not_accepted` | `404` or a pre-acceptance refusal (`400`, `409`, `429`) | `404` | Absent at observation time or refused before acceptance (an in-flight request may still complete). |
 | `accepted / failed` | `200` | `200` | Startup failed and cleanup was confirmed. No usable sandbox. |
 | `accepted / gone` | `410` | `410` | Expired, cancelled, or deleted. No replacement token or lease. |
 

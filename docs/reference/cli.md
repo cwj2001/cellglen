@@ -98,7 +98,7 @@ Role bundles are unsigned `0600` archives containing CA-signed leaf certs/keys (
 | `node drain ID [--wait [--wait-timeout DURATION]] [--reason TEXT] [--action-id ID] [--incarnation STR --expected-revision N --max-instances N --max-snapshots N] [--receipt NEW_FILE]` | CAS drain (omit all 4 CAS flags to auto-read current revision; `--wait-timeout` requires `--wait`, default `5m`, `50ms`–`24h`; wait failure never undoes drain). |
 | `node ready ID [--reason TEXT] [--action-id ID] [--incarnation STR --expected-revision N --max-instances N --max-snapshots N] [--receipt NEW_FILE]` | CAS re-enable (`--reason` recorded locally; inspect uncertain exit `6` via `node action`). |
 | `diagnostics node ID` · `diagnostics sandbox ID [--limit N --cursor C]` · `diagnostics operations\|backlog --node ID [--limit N --cursor C]` · `diagnostics operation --node ID --key KEY` · `diagnostics metrics --node ID` | Read-only diagnostics (`X-API-KEY`; see [HTTP diagnostics limits](api.md#diagnostics)). |
-| `egress audit SID [--limit N --cursor C]` | Inspect one page of NFLOG + broker audit events (`-o json` for counters; missing records never prove absence of traffic). |
+| `egress audit SID [--limit N --cursor C]` | Inspect one page of NFLOG + broker audit events (`-o json` for counters; bounded 24 h / 48 MiB retention). |
 
 ## Sandbox, snapshot, checkpoint, and secret commands
 

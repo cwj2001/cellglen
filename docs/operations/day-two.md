@@ -1,6 +1,6 @@
 # Day-two operations
 
-Use this guide to observe a running v0.1.0 deployment, drain or remove execution nodes, and rotate credentials.
+Observe a running v0.1.0 deployment, drain or remove execution nodes, and rotate credentials.
 
 Every operational check separates **three independent signals**:
 - **Liveness**: service running (`cellglen service status`) and `GET /healthz` (`204`) on controllers/gateways.
@@ -21,7 +21,7 @@ cellglen template list
 
 | Question | Command / endpoint | What to verify |
 | --- | --- | --- |
-| Service running? | `cellglen service status`, `GET /healthz` (`204`) | `ActiveState=active`, `SubState=running` (liveness does not prove admission). |
+| Service running? | `cellglen service status`, `GET /healthz` (`204`) | `ActiveState=active`, `SubState=running` (liveness only; check `/readyz` for admission). |
 | Config synced with PG? | `cellglen cluster status --dir <ctrl-dir>` | Published PG revision, registered nodes, policy versions, zero config drift. |
 | Controller ready? | `GET /readyz` | `200` (`ready: true`); check `admitting` separately for new placements. |
 | Node accepting work? | `cellglen node list -o json` | Expected `incarnation`, `leaseFresh: true`, `state: "ready"`, `accepting: true` (`HEALTH` in table). |
@@ -41,7 +41,7 @@ Run `cellglen doctor --dir "$DEPLOY_DIR"` (read-only on cluster state; briefly c
 | `port_range_overlap` | Forwarded ports and unreserved slot DNS/broker ports do not overlap host ephemeral ports. |
 | `nested_kvm_density` | Advises `maxInstances <= 900` per host on nested KVM (use bare-metal KVM for higher density). |
 | `sudo_probe_interfaces` | Checks `/etc/sudo.conf` for `Set probe_interfaces false` (host-wide; review if using IP-based sudoers — [Host jail invariants](../getting-started/installation.md#host-jail-invariants)). |
-| `kvm_jail_access` | Checks `/dev/kvm` permissions against a world-R/W mode heuristic (`0666` / ACL warning) so jailed Firecracker UIDs (`uidBase + slot`, no supplementary groups) can open `/dev/kvm` — not a live UID probe. |
+| `kvm_jail_access` | Checks `/dev/kvm` permissions (`0666` / ACL warning) so jailed Firecracker UIDs (`uidBase + slot`, no supplementary groups) can open `/dev/kvm` (file-mode check only). |
 | TLS certificates | Flags invalid/expired certs and warns within 30 days of expiry on controllers, workers, and gateways. |
 
 <details>
@@ -83,7 +83,7 @@ cellglen diagnostics metrics --node node-a                          # raw Promet
 ```
 
 - **Pagination**: pass returned `nextCursor` back via `--cursor` (restarting the worker invalidates cursors).
-- **Interpretation**: multiple backlog rows can reference one sandbox; missing optional metrics mean **unknown** (never zero); `404` does not prove host resources are absent.
+- **Interpretation**: multiple backlog rows can reference one sandbox; missing optional metrics mean **unknown** (never zero); `404` means no live record was found, not that host cleanup finished.
 - **Prometheus**: scrape `GET /v1/diagnostics/nodes/{nodeID}/metrics` over private authenticated HTTPS (`X-API-KEY`) only.
 
 ## Drain and ready a node
@@ -152,7 +152,7 @@ sudo cellglen service stop --name controller &&
 <details>
 <summary>Snapshot ownership verification, bulk offline publish, and uncertain-removal recovery</summary>
 
-- **Verify local snapshot ownership before clean removal**: zero active sandboxes does not prove quiescence, and `snapshot list`/`get` omit owning node (imported checkpoints can retain another node's `sourceId`).
+- **Verify local snapshot ownership before clean removal**: zero active sandboxes is not enough — local snapshots also block removal, and `snapshot list`/`get` omit owning node (imported checkpoints can retain another node's `sourceId`).
 - **Drain local snapshots**: inspect `worker.home/snapshots/` on `node-b` with operator receipts, publish needed checkpoints, delete only verified `node-b` IDs via `cellglen snapshot delete`, and settle unfinished publications/imports.
 - **When local `controller.json` already omits offline nodes**: with the local controller stopped, run `cellglen cluster publish --dir /srv/cellglen-controller --force-offline-node node-b` (repeatable; record and verify `draining` for each first).
 - **If removal or publication fails or is uncertain**: keep the primary stopped and compare PostgreSQL vs. local `controller.json` via `cellglen cluster status --dir /srv/cellglen-controller`. If PostgreSQL already committed the intended roster, repair local `controller.json` using `cluster node-remove` **without** `--publish`; reconcile any other drift before restarting and never republish from a stale roster.
@@ -224,7 +224,7 @@ Use overlapping rotation only for planned changes (for an exposed key, follow [c
 
 ## Scoped cleanup after an uncertain result
 
-Normal completion ends with `cellglen sandbox delete "$SID"` (or SDK `sandbox.kill()`). If a delete reply is lost or capacity stays charged, follow [owned-resource release](troubleshooting.md#owned-resource-release-after-an-uncertain-operation) — preserve `SID`, receipts, journal (`stateDir`), and ledger (`nodeResources.stateDir`); never manually delete namespaces, cgroups, or SQLite rows.
+Normal completion ends with `cellglen sandbox delete "$SID"` (or SDK `sandbox.kill()`). If a delete reply is lost or capacity stays charged, follow [owned-resource release](troubleshooting.md#owned-resource-release-after-an-uncertain-operation) — keep `SID`, receipts, and node state intact rather than manually deleting namespaces, cgroups, or SQLite rows.
 
 ## Related manuals
 

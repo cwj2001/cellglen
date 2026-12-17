@@ -26,7 +26,7 @@ These ports match the cluster setup examples; use your configured listeners.
 
 ## Pre-flight validation (offline)
 
-Before starting any service, validate host prerequisites, permissions, and configuration offline. Without deployment flags, `cellglen config check` checks only the CLI profile. For a local deployment, pass `--local --controller "$DEPLOY_DIR/config/sandboxd.json"`. For a cluster, make every configured worker's JSON available where you run the check and pass one `--node` per worker. Also pass `--gateway` with the gateway JSON if deployed:
+Before starting any service, validate host prerequisites, permissions, and configuration offline (`cellglen config check` without flags validates only the CLI profile; pass `--local --controller` on a single host, or `--controller` plus one `--node` per worker and optional `--gateway` for a cluster):
 
 ```sh
 # Validate the deployment directory on each host (auto-detects local / controller / node-agent / data-gateway)
@@ -51,7 +51,7 @@ Keep external traffic closed during startup. These steps assume the units genera
   3. **Optional replicas and `data-gateway`**: generate bundles after workers have live incarnations (verify no `pending-` pins), join, run `host setup` and `doctor`, and start each service.
 
 > [!IMPORTANT]
-> Keep the execution journal (`stateDir`) and resource ledger (`nodeResources.stateDir`) in place. Do not delete them to force startup. See [restart and restore limits](backup-and-recovery.md#restore-node-metadata).
+> Keep `stateDir` and `nodeResources.stateDir` intact across restarts; see [restart and restore limits](backup-and-recovery.md#restore-node-metadata).
 
 ## Verify before opening admission
 
@@ -88,8 +88,8 @@ Confirm all three layers independently before routing user traffic. Set `CA_CERT
    ```
    Verify create, exec, audit, and delete before opening external traffic. If create did not return an ID and its outcome is uncertain, do not replay it.
 
-## Safe refusal and rollback boundaries
+## If pre-flight checks fail
 
-If `cellglen doctor`, `node list`, or your canary reports a trust, ownership, storage, or capacity error, **leave external admission closed** and investigate with `cellglen service logs` and `cellglen diagnostics`. Never disable TLS verification, edit SQLite rows, or delete state directories to bypass an error.
+If `cellglen doctor`, `node list`, or your canary reports a trust, ownership, storage, or capacity error, **keep external admission closed** and investigate with `cellglen service logs` and [Troubleshooting](troubleshooting.md).
 
 Continue with [Day-two operations](day-two.md) and [Troubleshooting](troubleshooting.md).

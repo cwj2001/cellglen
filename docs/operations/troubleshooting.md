@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Determine what actually happened to an operation and choose a safe next action—never delete state files, rewrite SQLite rows, or blindly replay an uncertain mutation to make an error disappear.
+Inspect what happened to an operation before acting. Keep state directories and SQLite journals intact, and do not replay uncertain mutations under a new identity.
 
 Start with `cellglen doctor`, `cellglen service status` / `logs`, `cellglen node list`, and `cellglen diagnostics`. These commands do not change deployment or sandbox state; `doctor` can create and remove brief temporary filesystem probe files.
 
@@ -41,11 +41,11 @@ cellglen --config "$CLIENT_CFG" -o json egress audit "$SID"
 
 | Symptom | Check | Safe fix |
 | --- | --- | --- |
-| Config rejected before start | [Run the offline deployment check](deployment.md#pre-flight-validation-offline) with the role configuration files, including every configured worker for a cluster. | Fix unknown fields, file mode (`0600`), symlinks, or missing positive `managementBodyTimeoutSeconds`. Never delete a journal to work around an error. |
+| Config rejected before start | [Run the offline deployment check](deployment.md#pre-flight-validation-offline) with the role configuration files, including every configured worker for a cluster. | Fix unknown fields, file mode (`0600`), symlinks, or missing positive `managementBodyTimeoutSeconds`. |
 | `stateDir must be on a nosuid,noexec mount` or `fs.protected_hardlinks must equal 1` | `cellglen doctor --dir "$DEPLOY_DIR"` (`findmnt -T /var/lib/cellglen-vmm`, `sysctl fs.protected_hardlinks`) | Run `sudo cellglen host setup --dir "$DEPLOY_DIR"` to provision the root-owned `0711` `nosuid,noexec` bind mount and sysctl. Never remove `nosuid,noexec`. |
 | **Egress audit says `allow`, but guest DNS/TCP times out** | Run `cellglen doctor --dir "$DEPLOY_DIR"` and check `host_ip_forward` and `host_forward_policy` (`iptables -S FORWARD`, `iptables -S DOCKER-USER`, `ip route get <dest>` on Docker hosts). | Verify `net.ipv4.ip_forward=1`. If Docker's `FORWARD` policy drops slot traffic, have the administrator add scoped `DOCKER-USER` accept rules for the slot interface pair per the [host forwarding prerequisite](../guides/egress.md#host-forwarding-prerequisite). Never flush host firewalls or set global `FORWARD ACCEPT`. |
 | Controller fails to start on PostgreSQL | Check `cellglen doctor --dir /srv/cellglen-controller` and `cellglen cluster status --dir /srv/cellglen-controller` (private `0700` dir, `0600` DSN file, and `postgresTlsPolicy`: `strict` requires `sslmode=verify-full` remotely; `verify-ca` allows `verify-ca`; `insecure` is opt-in for LAN tests with explicit warning) | Restore DB connectivity, fix permissions/DSN, or select the appropriate `--pg-tls-policy` / `postgresTlsPolicy`. (Single-host local mode needs no PostgreSQL when `nodes` and `postgresDsnFile` are empty.) |
-| TLS handshake, SAN, or role failure | Check CA chain, origin SANs, cert expiry, role CN (`controllerIdentity`, node `id`, `gatewayIdentity`), and node `dataGatewayIdentities` | Renew or re-bundle (`cellglen cluster node-bundle` / `gateway-bundle`) and restart per [certificate renewal](day-two.md#restart-certificate-renewal-and-directory-refresh). Never disable TLS verification. |
+| TLS handshake, SAN, or role failure | Check CA chain, origin SANs, cert expiry, role CN (`controllerIdentity`, node `id`, `gatewayIdentity`), and node `dataGatewayIdentities` | Renew or re-bundle (`cellglen cluster node-bundle` / `gateway-bundle`) and restart per [certificate renewal](day-two.md#restart-certificate-renewal-and-directory-refresh). |
 | `node-agent` startup fails | Check `cellglen service logs -n 100` for config, template, or resource-ledger errors | Fix the reported cause and rerun `cellglen doctor`. See [restart and restore limits](backup-and-recovery.md#restore-node-metadata) if the ledger no longer matches the host. |
 | Gateway `/healthz` is `204`, but sandbox data fails | Check gateway `nodes[].incarnation` against `cellglen node list -o json`, `dataGatewayIdentities`, and sandbox token/expiry. | If the pins are stale, regenerate the gateway bundle and transfer it privately. Regeneration alone does not update the deployed gateway. Back up and compare config, run `cluster join --update --dry-run`, apply with `cluster join --update`, and restart `data-gateway` per the [bundle refresh procedure](day-two.md#restart-certificate-renewal-and-directory-refresh). |
 | `capture exceeds configured maxCaptureMiB` | Compare VM `memoryMB` + snapshot state overhead against `maxCaptureMiB` in `/etc/cellglen/vmm-helper.json` | Drain node and update `maxCaptureMiB` via `sudo cellglen host policy-apply --file <FILE>`. |
@@ -132,8 +132,8 @@ Key paths on the owning node:
 
 | Resource | What to check | What to do |
 | --- | --- | --- |
-| VMM process | `vmm-helper status --id` and the recorded PID and start time | Compare with host process state to distinguish the recorded process from a reused PID. Do not treat an inactive service or a missing PID alone as proof that all VMM threads and resources are gone. |
-| Journal and resource ledger | `stateDir/agent.sqlite` and `nodeResources.stateDir/resources.sqlite` | Do not edit rows or delete state to clear a charge. |
-| Network namespace and cgroup | `cgvm-<slot>` and the workload cgroup under `cgroupRoot` | Use `cellglen sandbox delete "$SID"` for cleanup. An API result does not substitute for checking remaining host resources after an uncertain operation. |
+| VMM process | `vmm-helper status --id` and the recorded PID and start time | Compare with host process state to distinguish the recorded process from a reused PID. An inactive service or missing PID alone does not guarantee all VMM threads and resources have exited. |
+| Journal and resource ledger | `stateDir/agent.sqlite` and `nodeResources.stateDir/resources.sqlite` | Leave SQLite state intact; release charges through the lifecycle API. |
+| Network namespace and cgroup | `cgvm-<slot>` and the workload cgroup under `cgroupRoot` | Use `cellglen sandbox delete "$SID"` for cleanup, then verify that host namespaces and cgroups are cleared after an uncertain operation. |
 
 If evidence remains inconsistent after exact-ID deletion, drain the node, stop `node-agent` (`sudo cellglen service stop`), preserve `stateDir`, `nodeResources.stateDir`, and `worker.home` intact, and escalate with sanitized `cellglen diagnostics` output (never sharing keys, tokens, DSNs, or raw guest data).

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 316" role="img" aria-labelledby="title description">
   <title id="title">Choose observation or recovery without replay</title>
-  <desc id="description">If an outcome is unknown, observe the same ID and preserve original state rather than replaying. Fix proven causes when no recovery is needed; otherwise separate node metadata recovery (same-boot restart or node replacement) from guest state recovery (published checkpoint with a new SID and token).</desc>
+  <desc id="description">If an outcome is unknown, observe the same ID and preserve original state rather than replaying. Fix known causes when no recovery is needed; otherwise separate node metadata recovery (same-boot restart or node replacement) from guest state recovery (published checkpoint with a new SID and token).</desc>
 
   <rect x="0.5" y="0.5" width="999" height="315" rx="14" fill="#0F1724" stroke="#3B5272"/>
 
@@ -42,7 +42,7 @@
       <rect width="212" height="108" rx="10" fill="#1A2638" stroke="#425672"/>
       <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#8DA6C7"/>
       <g transform="translate(12, 12)" fill="none" stroke="#8DA6C7" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="7" fill="#1D2F4A"/><path d="m6 9.2 2.1 2.1 4-4.2"/></g>
-      <text x="36" y="25.5" font-size="13" font-weight="700" fill="#E8F0FF">Fix Proven Cause</text>
+      <text x="36" y="25.5" font-size="13" font-weight="700" fill="#E8F0FF">Fix Known Cause</text>
       <text x="14" y="43.0" font-size="11.2" fill="#E8F0FF">Correct confirmed failure</text>
       <text x="14" y="59.5" font-size="10.7" fill="#ACBDD6">Check config or limits</text>
       <text x="14" y="76.0" font-size="10.7" fill="#ACBDD6">No state recovery needed</text>

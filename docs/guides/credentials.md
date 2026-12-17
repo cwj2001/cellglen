@@ -18,7 +18,7 @@ The two modes share the host broker engine but have separate stores — creating
 
 **Prerequisites**:
 - Operator allows `api.openai.com` on TCP `443` with DNS resolvers in the node's [egress ceiling](egress.md) (no `egressBroker` config is needed for standard public HTTPS upstreams; see [`dynamicCAFile` / `dynamicAllowedPrivateCIDRs`](../reference/configuration.md#egress-credential-broker) for private upstreams).
-- Node.js 22+ and `e2b@2.55.0`. Export `CELLGLEN_API_URL`, `CELLGLEN_API_KEY` (and `CELLGLEN_SANDBOX_URL` if separate), `OPENAI_API_KEY`, `OPENAI_API_KEY_V2`, and `NODE_EXTRA_CA_CERTS` (for a private CA, **before** starting Node.js; never disable TLS verification).
+- Node.js 22+ and `e2b@2.55.0`. Export `CELLGLEN_API_URL`, `CELLGLEN_API_KEY` (and `CELLGLEN_SANDBOX_URL` if separate), `OPENAI_API_KEY`, `OPENAI_API_KEY_V2`, and `NODE_EXTRA_CA_CERTS` (for a private CA, **before** starting Node.js).
 
 Use bound `client.Secret` methods (`python` template, default storage configured):
 
@@ -131,7 +131,7 @@ Static routes use matching names (e.g., `openai`) across the helper policy, work
    cellglen config check --controller /srv/cellglen-controller/config/controller.json \
      --node /srv/cellglen-node/config/node-agent.json
    ```
-   See the [`egressBroker` reference](../reference/configuration.md#egress-credential-broker) for `caFile` (upstream TLS trust only) and private CIDR options. Omit `egressBroker` if configuring neither static routes nor dynamic settings.
+   See the [`egressBroker` reference](../reference/configuration.md#egress-credential-broker) for `caFile` (upstream TLS trust only) and private CIDR options. Omit `egressBroker` if you do not configure static routes or dynamic settings.
 
 4. **Create sandboxes with static grants**:
    ```sh
@@ -151,4 +151,4 @@ Static routes use matching names (e.g., `openai`) across the helper policy, work
 
 - **Selective-SNI termination**: Node DNS steers brokered hostnames to the host broker; ordinary allowed HTTPS bypasses it directly. `cellglen-envd` installs a per-sandbox public CA (`SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`; CA private key never leaves host RAM). The broker enforces `SNI == Host` + granted port, method/path/placeholder checks on static routes, and **never follows `3xx` redirects** automatically.
 - **Upstream echoes & snapshots**: Host injection keeps raw keys out of guest config and snapshot metadata, but an upstream API can still echo them in HTTP responses (captured in RAM/files/snapshots). Treat all captures as sensitive material. Restored sandboxes never inherit prior grants — pass `--credential NAME` / `credentialRoutes` or reapply dynamic rules ([checkpoints](checkpoints.md)).
-- **Audit**: Query `cellglen -o json egress audit "$SID" --limit 50` for `kind: "broker_request"` metadata (`broker:<name>` / `broker:dynamic`; no secret values, headers, queries, or bodies). Retention is bounded — missing records never prove absence of traffic ([audit storage](egress.md#audit-storage-retention-and-degradation), [zero-trust demo](https://github.com/cwj2001/cellglen/blob/main/examples/zero-trust-demo/README.md)).
+- **Audit**: Query `cellglen -o json egress audit "$SID" --limit 50` for `kind: "broker_request"` metadata (`broker:<name>` / `broker:dynamic`; no secret values, headers, queries, or bodies). Retention is bounded to 24 h / 48 MiB, so older records may be evicted ([audit storage](egress.md#audit-storage-retention-and-degradation), [zero-trust demo](https://github.com/cwj2001/cellglen/blob/main/examples/zero-trust-demo/README.md)).

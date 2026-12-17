@@ -51,7 +51,7 @@ CellGlen isolates workloads in Firecracker microVMs, enforces a node-level egres
 
 - **Ceiling & DNS proxy**: root-owned `/etc/cellglen/vmm-helper.json` sets the node ceiling (`deny`/`allow`/`allowlist`; `controlAddresses` always blocked). Domain allowlists force guest DNS through `172.30.0.1:53`, rejecting protected IPs (anti-DNS-rebinding) and installing netlink-verified timed nftables sets.
 - **Audit & updates**: `vmm-helper net-audit` drops to node UID/GID with zero capabilities and logs headers only (no payloads/secrets). Update `/etc/cellglen/vmm-helper.json` **only while drained** via `sudo cellglen host policy-apply --file <FILE>` (never edit in place).
-- **Integrity & IPv6**: unverified egress enforcement records a persistent restriction blocking data access — delete the sandbox via the API rather than editing SQLite. IPv4 enforcement/brokering/audit are KVM-verified; routed IPv6 is opt-in and requires separate operator verification.
+- **Integrity & IPv6**: unverified egress enforcement records a persistent restriction blocking data access — delete the sandbox via the API to clear the restriction. IPv4 enforcement/brokering/audit are KVM-verified; routed IPv6 is opt-in and requires separate operator verification.
 
 ### Brokered API credentials
 
@@ -64,7 +64,7 @@ CellGlen isolates workloads in Firecracker microVMs, enforces a node-level egres
 ### Declared application HTTP & private-file hygiene
 
 - **Declared HTTP**: only `envd` (`49983`) is exposed by default. For declared `httpPorts`, the node checks token/lease and strips `E2b-Sandbox-Id`, `E2b-Sandbox-Port`, `X-Access-Token`, `X-API-KEY`, and internal headers; application `Authorization` passes through, while `CONNECT` and `Upgrade` (WebSocket) return `403` ([Declared application HTTP](../guides/application-http.md)).
-- **Sensitive captures & permissions**: local captures (`worker.home/snapshots/<id>/snapshot.mem`) and S3 checkpoints contain guest RAM and private disk (file deletion is not cryptographic erasure). Keep private dirs `0700`, secret files `0600` (no symlinks/hardlinks), and sanitize diagnostics/receipts before sharing.
+- **Sensitive captures & permissions**: local captures (`worker.home/snapshots/<id>/snapshot.mem`) and S3 checkpoints contain guest RAM and private disk (standard file deletion does not wipe underlying disk blocks). Keep private dirs `0700`, secret files `0600` (no symlinks/hardlinks), and sanitize diagnostics/receipts before sharing.
 
 ## Credential renewal and compromise response
 

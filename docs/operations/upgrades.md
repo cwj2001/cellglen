@@ -5,7 +5,7 @@ Run v0.1.0 upgrades inside a stopped maintenance window — mixed-version rollin
 ## Compatibility and rollback rules
 
 - **Back up first**: follow [Backup and recovery](backup-and-recovery.md) (vault DB, `data/secrets.key` / `CELLGLEN_SECRETS_KEY_FILE`, broker `secretFile` files, stopped node metadata, committed checkpoint receipts/objects, and S3 datasets).
-- **No automatic state downgrade**: reverting binaries does not undo persisted writes or guarantee older binaries can read newer state. Startup checks journal compatibility on a private copy first — if rejected, preserve it (no in-place migration from older journal formats; finish/recover workloads onto a fresh node).
+- **No automatic state downgrade**: reverting binaries does not roll back persisted state or schema changes. Startup checks journal compatibility on a private copy first — if rejected, preserve it (no in-place migration from older journal formats; finish or recover workloads onto a fresh node).
 - **Dynamic broker sessions**: resolved dynamic credentials live in worker memory only and fail closed after restarts; reapply complete network policies to affected running sandboxes before reopening ([Brokered API credentials](security.md#brokered-api-credentials)).
 
 | Change | Compatibility rule | Required action |
@@ -68,10 +68,10 @@ Require the entire chain to succeed before installing (if anything fails, discar
 
 | Failure | Safe response |
 | --- | --- |
-| Checksum, config, or `doctor` fails before start | Do not start candidate; keep old binaries or fix inputs without bypassing digests/TLS. |
-| Startup rejects journal, pool identity, or manifest | Keep admission closed and preserve state + exact error; never edit SQLite schemas/rows. |
+| Checksum, config, or `doctor` fails before start | Do not start candidate; keep old binaries or fix inputs before retrying. |
+| Startup rejects journal, pool identity, or manifest | Keep admission closed, preserve state and the exact error, and follow [Troubleshooting](troubleshooting.md). |
 | Health passes (`204`), but canary or `/dataset` fails | Keep traffic closed, re-drain the node, and inspect `cellglen diagnostics` + `service logs`. |
-| Operation outcome is `UNKNOWN` | Retain original operation/SID/resources — reverting binaries never undoes external effects. |
+| Operation outcome is `UNKNOWN` | Retain original operation/SID/resources — reverting binaries will not undo completed operations. |
 
 ## Related manuals
 
