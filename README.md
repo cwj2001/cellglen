@@ -5,17 +5,30 @@
 
 CellGlen runs Firecracker microVM sandboxes on Linux hosts with `/dev/kvm`. Use the `cellglen` CLI, the HTTP API, or the official E2B JavaScript and Python SDKs at version `2.55.0` to create sandboxes, run commands, and exchange files.
 
-[Install](docs/getting-started/installation.md) · [Cluster setup](docs/getting-started/cluster.md) · [Documentation](docs/index.md) · [Roadmap](ROADMAP.md)
+[Install](docs/getting-started/installation.md) · [Cluster setup](docs/getting-started/cluster.md) · [Benchmarks](docs/operations/benchmarks.md) · [Documentation](docs/index.md) · [Roadmap](ROADMAP.md)
 
 ## Why CellGlen
 
-- **Deployment:** Run the controller and execution node on one host with SQLite, or use PostgreSQL with separate execution nodes and an optional data gateway.
-- **Network policy:** Workload egress is denied by default. Operators set a node ceiling; applications can request a narrower policy and use host-side credential brokering for approved HTTPS destinations.
-- **Lifecycle and recovery:** Pause or hibernate a sandbox and resume it on its owning node. Restore a full snapshot or an S3 checkpoint into a new sandbox.
+- **Zero Kubernetes, zero hot sandbox table:** Run the controller and execution node on one host with SQLite, or scale out with PostgreSQL (cold rosters, policy, and encrypted secrets only—zero live sandbox rows) and an optional route-tagged `data-gateway`.
+- **Zero per-sandbox sidecars:** Workload egress is denied by default in kernel `nftables`. Operators set a node ceiling; applications request narrower policies and host-side TLS credential brokering (real API keys never enter guest env vars or startup config).
+- **Lifecycle and recovery:** Pause or hibernate a sandbox and resume it on its owning node with the same ID. Restore a full local snapshot or S3 checkpoint into a new sandbox identity.
+
+## Measured limits (v0.1.0)
+
+| Metric | Measured result | Environment |
+| --- | --- | --- |
+| **Active density (`32 MiB` dirty RAM/VM)** | **`4,989` live VMs** (`94.7%` RAM, `0` OOM); `429` VMs single-node / `1,251` on 2 workers | 104c / 376.3 GiB bare metal; 16c / 31.1 GiB & 48c / 93.1 GiB nested KVM |
+| **Snapshot restore & cold-start burst** | **`P50 206.2 ms`** (`min 196.1 ms`; retest `210.9 ms`), **`28.07 creates/s`** peak (`128/128` zero `503`s) | 104c bare metal (loopback, `probe_interfaces=false`) |
+| **Data-plane concurrency (500 live VMs)** | **`2,592.4 ops/s`** `exec`, **`1,163.6 rt/s` (`145.5 MiB/s`)** `64 KiB` file RT (`0.0%` err at `2,048` conc.) | 104c bare metal (`maxConcurrentGuestRequests=4096`) |
+| **Multi-tier suspend at 90% ceiling (`4,490` active VMs)** | Resident `pause`/`resume` `100%` pass (`1 → 256` waves + `3×64` cycles); `hibernate` reclaimed `4.29 GiB` & burst `63/63` VMs; `4,490/4,490` teardown in **`131.98 s`** (`0` residue) | 104c / 376.3 GiB bare metal |
+| **24h endurance & crash recovery** | **`461,892` creates**, `627,891` brokered HTTPS requests (`0` HTTP `500`s, flat `113–119 MiB` RSS); `300`-VM `SIGKILL` recovery in **`21.2 s`** (`0` residue) | 16c / 31.1 GiB no-swap nested KVM |
+| **Zero-K8s HA chaos (4 ctrl + 2 gw + PG16 + ~400 VMs)** | **`564,416` gateway execs** (`0` HTTP `500`s); **`0` gateway errors** across `45 s` all-controller blackout & `35 s` PG16 crash (`82–86 ms` self-heal), **`0` live sandbox rows in PostgreSQL** | 2-host nested KVM (plus 3-host `740.7 ops/s` scaling & live `--force-offline`) |
+
+Full tables, hardware details, and observed bottlenecks (synchronous `rtnl_lock` cold-start networking and `7–11 MiB/VM` helper overhead targeted for `v0.2`) live in [benchmarks and sizing](docs/operations/benchmarks.md); repeatable harnesses live in [`validation/benchmarks/`](validation/benchmarks/README.md). Measurements are not fleet capacity or latency guarantees.
 
 ## Single-host quickstart
 
-Use an `x86_64` Linux host with `/dev/kvm`, `systemd`, the `ip` utility (`iproute2` on Ubuntu, `iproute` on RHEL-family hosts), and `nftables` with `destroy` support. Building a preset requires Docker or Podman and access to the base image and package repositories. Use ext4 or XFS for disk quotas; btrfs supports reflinks but not quota enrollment. For older distributions, see [Build from source](docs/getting-started/installation.md#build-from-source); the same host tools are required.
+Use an `x86_64` Linux host with `/dev/kvm`, `systemd`, the `ip` utility (`iproute2` on Ubuntu, `iproute` on RHEL-family hosts), and `nftables` with `destroy` support. Building a preset requires Docker or Podman and access to the base image and package repositories. Use ext4 or XFS for disk quotas; btrfs supports reflinks but not quota enrollment. The prebuilt `v0.1.0` archive targets `glibc 2.34+` (Rocky Linux 9 / RHEL 9, Ubuntu 22.04/24.04, Debian 12); for older `glibc`, see [Build from source](docs/getting-started/installation.md#build-from-source) (the same host tools are required).
 
 Run this block as an administrator. Set `SERVICE_USER` to the dedicated non-root account with `/dev/kvm` access. Bootstrap builds the guest root filesystem as root and runs template capture as the service user. At runtime, that account needs only the exact-path `vmm-helper` sudo rule. See [project status and limits](docs/reference/limits.md) for the v0.1.0 release scope.
 

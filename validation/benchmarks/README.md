@@ -37,7 +37,7 @@ Repeatable benchmark, endurance soak, restart-recovery, and multi-controller HA 
 export NODE_EXTRA_CA_CERTS=/path/to/ca.crt
 export CELLGLEN_API_URL=https://<kvm-host>:18443
 export CELLGLEN_API_KEY=<api-key>
-export BENCH_SSH_TARGET=dev@<kvm-host>
+export BENCH_SSH_TARGET=<service-user>@<kvm-host>
 export BENCH_DEPLOY_DIR=/var/lib/cellglen
 node validation/benchmarks/density-and-burst.mjs
 ```
@@ -48,7 +48,7 @@ Use `--only=burst`, `--only=idle`, `--only=active`, `--only=ops`, or `--only=dat
 export NODE_EXTRA_CA_CERTS=/path/to/ca.crt
 export CELLGLEN_API_URL=https://<kvm-host>:18443
 export CELLGLEN_API_KEY=<api-key>
-export BENCH_SSH_TARGET=dev@<kvm-host>
+export BENCH_SSH_TARGET=<service-user>@<kvm-host>
 export BENCH_DEPLOY_DIR=/var/lib/cellglen
 export BENCH_CELLGLEN_BIN=/usr/local/bin/cellglen
 export TARGET_VMS=300
@@ -63,7 +63,7 @@ export NODE_EXTRA_CA_CERTS=/tmp/cellglen-ha-chaos/combined-ca.crt
 export HA_BASE_DIR=/tmp/cellglen-ha-chaos
 export HA_PGDATA=/tmp/cellglen-ha-chaos/pgdata
 export HA_CTRL_HOST=<controller-host-ip>
-export HA_SSH_TARGET=dev@<kvm-worker-host>
+export HA_SSH_TARGET=<service-user>@<kvm-worker-host>
 export HA_NODE_DIR=/tmp/cellglen-ha-chaos/node-1
 export HA_NODE_BIN=/usr/local/bin/cellglen
 export HA_CGROUP_ROOT=/sys/fs/cgroup/cellglen-workload
@@ -79,8 +79,8 @@ node validation/benchmarks/ha-chaos.mjs
 export NODE_EXTRA_CA_CERTS=/tmp/cellglen-2node/combined-ca.crt
 export CLUSTER_CTRL_IP=<control-host-ip>
 export CTRL_HOST=<control-host-ip>
-export NODE1_SSH=dev@<kvm-worker-1>
-export NODE2_SSH=dev@<kvm-worker-2>
+export NODE1_SSH=<service-user>@<kvm-worker-1>
+export NODE2_SSH=<service-user>@<kvm-worker-2>
 export NODE2_ROOT_SSH=root@<kvm-worker-2>
 
 node validation/benchmarks/cluster-2node-functional.mjs

@@ -45,7 +45,7 @@ const path = (value) => withBase(value)
       <ul>
         <li><a :href="path('/guides/credentials')">Broker upstream HTTPS credentials on the host via the vault or static routes</a></li>
         <li><a :href="path('/guides/egress')">Configure default-deny egress, domain allowlists, and egress audit</a></li>
-        <li><a :href="path('/operations/benchmarks')">Review single-host density, burst, soak, and failover benchmarks</a></li>
+        <li><a :href="path('/operations/benchmarks')">Review bare-metal (4,989 active VMs), nested-KVM soak, and multi-node HA chaos benchmarks</a></li>
         <li><a :href="path('/reference/cli')">Look up cellglen CLI commands and options</a></li>
         <li><a :href="path('/reference/compatibility')">Check JS and Python E2B SDK compatibility</a></li>
         <li><a :href="path('/operations/troubleshooting')">Troubleshoot timeouts, host forwarding, and uncertain cleanup</a></li>

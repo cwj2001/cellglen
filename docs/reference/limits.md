@@ -31,7 +31,7 @@ The broker injects upstream credentials on the execution host and does not inser
 
 ## Performance expectations
 
-See [benchmarks and sizing](../operations/benchmarks.md) for measured workloads and host sizing details. Single-host measurements are not fleet capacity or latency guarantees; size the deployment with your own workload.
+See [benchmarks and sizing](../operations/benchmarks.md) for measured bare-metal, nested-KVM, and multi-node workloads plus host sizing details. Measured baselines are not fleet capacity or latency guarantees; size the deployment with your own workload.
 
 ## Handling timeouts and uncertain outcomes
 

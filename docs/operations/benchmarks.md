@@ -208,7 +208,7 @@ All three hosts returned to **0 Firecracker processes, 0 `vmm-helper` processes,
 
 ## Single-host bare-metal extreme limits (104 vCPU / 376 GiB)
 
-To measure physical hardware ceilings without nested-KVM shadow-EPT interference, a standalone bare-metal run (`ef269d5a`, single-host loopback HTTPS/1.1 client on `127.0.0.1:19443`) was executed on an Alibaba Cloud `ecs.ebmg6.26xlarge` bare-metal server:
+To measure physical hardware ceilings without nested-KVM shadow-EPT interference, a standalone bare-metal run (pre-freeze commit `ef269d5a`, single-host loopback HTTPS/1.1 client on `127.0.0.1:19443`) was executed on an Alibaba Cloud `ecs.ebmg6.26xlarge` bare-metal server:
 
 | Parameter | Bare-metal single-host setup |
 | --- | --- |

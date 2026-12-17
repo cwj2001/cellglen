@@ -21,7 +21,7 @@ sudo dnf install -y ca-certificates curl e2fsprogs iproute nftables podman
 ```
 
 > [!NOTE]
-> The prebuilt Linux `amd64` archive is built on Ubuntu 24.04. On older distributions such as Rocky Linux 9, Ubuntu 22.04, or Debian 12, use [Build from source](#build-from-source) to build against the host's libc. Check that the installed `nftables` and kernel support the helper's `destroy` operations; upgrade the host tooling or distribution if they do not.
+> The prebuilt `v0.1.0` Linux `amd64` archive targets `glibc 2.34+` and runs directly on Rocky Linux 9 / RHEL 9, Ubuntu 22.04/24.04, and Debian 12. On distributions with an older `glibc`, use [Build from source](#build-from-source) to compile against the host's libc. Check that the installed `nftables` and kernel support the helper's `destroy` operations; upgrade the host tooling or distribution if they do not.
 
 ## 1. Install the release archive
 
@@ -145,7 +145,8 @@ cellglen serve controller --version
 - **Helper policy:** `/etc/cellglen/vmm-helper.json` is root-owned with mode `0644`. Publish it with `sudo cellglen host policy-apply --file FILE` (`--initial` for initial setup), not by editing the installed file in place.
 - **Protected state mount:** `/var/lib/cellglen-vmm` is root-owned with mode `0711`, on a `nosuid,noexec` bind mount backed under a root-only `0700` parent. The host must have `fs.protected_hardlinks=1`.
 - **Delegated cgroup v2:** Delegate `cgroupRoot` to the service UID with the CPU controller enabled and a finite `cpu.max`.
-- **Scoped sudo:** `/etc/sudoers.d/cellglen` (`0440`) grants the service user passwordless sudo only for the exact `vmm-helper` path, not `cellglen` or the build tools.
+- **Scoped sudo and `sudo.conf`:** `/etc/sudoers.d/cellglen` (`0440`) grants the service user passwordless sudo only for the exact `vmm-helper` path (with `Defaults:#<uid> !fqdn, !syslog, !pam_session, !use_pty`), not `cellglen` or the build tools, and `/etc/sudo.conf` sets `Set probe_interfaces false` so `sudo` does not enumerate every `cgv*` host veth under `rtnl_lock` at high density.
+- **`/dev/kvm` jail access:** Jailed Firecracker UIDs (`uidBase + slot`) open the bind-mounted `/dev/kvm` without supplementary groups. On distributions such as Ubuntu 24.04 where `udev` defaults `/dev/kvm` to `0660 root:kvm`, install `/etc/udev/rules.d/99-kvm-cellglen.rules` containing `KERNEL=="kvm", MODE="0666"` (checked by `cellglen doctor` via `kvm_jail_access`).
 
 Check `cellglen doctor` for `host_ip_forward` and, especially on hosts running Docker, `host_forward_policy`. See the [host forwarding prerequisite](../guides/egress.md#host-forwarding-prerequisite).
 
