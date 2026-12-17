@@ -2,6 +2,10 @@
 
 CellGlen denies workload egress by default. The node's root-owned helper policy sets the maximum ceiling; each sandbox requests a subset at create time or updates it live. The worker enforces the intersection via per-sandbox `nftables`, a per-slot DNS proxy, and optional [credential brokering](credentials.md).
 
+<p class="docs-diagram docs-diagram-figure" tabindex="0">
+  <img src="../public/diagrams/egress-dns-enforcement.webp" width="1400" height="933" alt="Egress policy intersection between Sandbox Policy and Root Ceiling into default-drop Slot nftables, followed by Host DNS Proxy at 172.30.0.1:53 returning REFUSED on disallowed IPs or installing a timed nftables grant with a clamped DNS reply" loading="lazy" />
+</p>
+
 ## Quick start: allow a domain
 
 <a id="1-set-the-nodes-root-egress-ceiling-etccellglenvmm-helperjson"></a>

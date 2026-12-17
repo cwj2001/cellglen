@@ -6,6 +6,11 @@ Benchmark harnesses live in [`validation/benchmarks/`](https://github.com/cwj200
 
 ## Summary of observed development results
 
+<p class="docs-diagram docs-diagram-compact" tabindex="0">
+  <img src="../public/readme/benchmarks-light.svg#gh-light-mode-only" alt="CellGlen v0.1.0 measured development baselines across bare-metal active density, data-plane throughput, dual-worker scaling, 24-hour soak, and 20-minute HA chaos" />
+  <img src="../public/readme/benchmarks-dark.svg#gh-dark-mode-only" alt="CellGlen v0.1.0 measured development baselines across bare-metal active density, data-plane throughput, dual-worker scaling, 24-hour soak, and 20-minute HA chaos" />
+</p>
+
 | Workload | Observed result | Environment |
 | --- | --- | --- |
 | Single-host active density (`32 MiB` dirty RAM/VM) | `4,989` live VMs (`94.7%` RAM, `0` OOM; final 11/500 creates returned `502`) | 104 vCPU / 376.3 GiB bare metal (Ubuntu 24.04) |
