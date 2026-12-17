@@ -12,7 +12,7 @@ Deploy a PostgreSQL-backed controller and one or more KVM workers, with optional
 | **Replica controller (optional)** | `10.0.1.12:8443` | Same PostgreSQL DB + original vault key; private `0600` DSN file. |
 
 Before starting, keep three operational rules straight:
-- **Account separation**: Create a dedicated non-root service account per role and empty `/srv/...` dirs owned by that account (non-symlink parents). Administrators run `sudo` steps (`install -d`, `artifacts fetch`, `host setup`, `service start`); service accounts run `cluster` commands, `doctor`, and template capture from prepared images. Workers receive only exact-path `vmm-helper` sudo.
+- **Two accounts per host**: Use your normal **admin account (with `sudo`)** for one-time host steps (`install -d`, `artifacts fetch`, `host setup`, `service start`). Create a **dedicated non-root service account** per role (do **not** add it to `sudo`, `wheel`, or `docker`) with an empty `/srv/...` dir owned by it (non-symlink parents) to run `cluster` commands, `doctor`, template capture, and the daemon itself (`host setup` grants workers exact-path `vmm-helper` sudo only).
 - **Target numeric UIDs**: Generated systemd units use numeric `User=`. Pass the target host's `id -u` (`--node-uid`, `--gateway-uid`, `--controller-uid`), **not** the primary's UID.
 - **Complete `controlAddresses` inventory**: List every numeric IPv4/IPv6 address of all controllers, worker management endpoints, gateways, and load balancers *before* generating worker bundles ([helper policy](../reference/configuration.md#firecracker-vmm-jail-etccellglenvmm-helperjson)). Use a private network for node management.
 

@@ -24,7 +24,9 @@ sudo dnf install -y ca-certificates curl e2fsprogs iproute nftables podman
 ```
 
 > [!NOTE]
-> An administrator installs binaries, provisions the host, builds root filesystems, and controls systemd. Keep the runtime service account unprivileged.
+> **Two Linux accounts are used in this guide:**
+> - **Your admin account (with `sudo`)** runs one-time setup tasks: installing binaries, provisioning the host, building template root filesystems, and starting/stopping `systemd`.
+> - **A dedicated non-root service account (e.g., `cellglen`)** runs the CellGlen daemon day to day. Do **not** add it to `sudo`, `wheel`, or `docker`; `host setup` grants it exact-path `sudo` for `vmm-helper` only.
 
 ## 1. Install the release archive
 
@@ -51,7 +53,7 @@ sudo bash cellglen-v0.1.0-linux-amd64/scripts/install.sh --prefix /usr/local
 > - **Host-wide `/etc/sudo.conf` & `/dev/kvm`**: `cellglen up` writes `Set probe_interfaces false` in `/etc/sudo.conf`. If your host relies on IP-based sudoers rules, use the manual setup below with `host setup --skip-sudoers` instead. Ensure jailed Firecracker UIDs can open `/dev/kvm` ([Host jail invariants](#host-jail-invariants)) before running `up`.
 > - **Same-boot recovery**: Both guided and manual setups enable `runtimeCPU` by default; automatic ledger reopening works for same-boot daemon restarts, not host reboots. Publish checkpoints before planned reboots ([restart and restore limits](../operations/backup-and-recovery.md#restore-node-metadata)).
 
-Set `SERVICE_USER` to a dedicated non-root runtime account (state defaults to `cellglen-local` under **that account's** home). Add `--enable-disk-quota` for XFS/ext4 disk quotas (34 GiB), or `--with-s3fs` for read-only S3 `/dataset` bindings.
+Set `SERVICE_USER` to that dedicated non-root service account (for example, `cellglen`; state defaults to `cellglen-local` under **that account's** home directory). Add `--enable-disk-quota` for XFS/ext4 disk quotas (34 GiB), or `--with-s3fs` for read-only S3 `/dataset` bindings.
 
 ```sh
 # As administrator:
