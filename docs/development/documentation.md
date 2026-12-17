@@ -63,8 +63,7 @@ Published documentation pages display static images only — the site never load
 
 Choose the asset format based on the figure:
 
-- **Architecture, workflow, and benchmark diagrams (light & dark SVG pairs)**: store clean vector SVG pairs matching the `README` design system (`1000 px` viewBox, `1 px` borders, accent bars, crisp linear icons, native light and dark palettes) under `docs/public/diagrams/<name>-{light,dark}.svg` (or `docs/public/readme/` for root README hero/architecture/benchmarks visuals). Wrap article pairs in `<p class="docs-diagram docs-diagram-svg" tabindex="0">` with `#gh-light-mode-only` / `#gh-dark-mode-only` fragments and meaningful `alt` text (root `README.md` uses `<picture>` with a light fallback).
-- **Text-free concept illustrations**: store small 3D/isometric concept cards as WebP under `docs/public/concepts/`.
+- **Architecture, workflow, concept, and benchmark diagrams (light & dark SVG pairs)**: store clean vector SVG pairs matching the `README` design system (`1 px` borders, accent bars, crisp linear icons, native light and dark palettes) under `docs/public/diagrams/<name>-{light,dark}.svg`, `docs/public/concepts/<name>-{light,dark}.svg`, or `docs/public/readme/` (for root README hero/architecture/benchmarks visuals). Wrap article pairs in `<p class="docs-diagram docs-diagram-svg" tabindex="0">` with `#gh-light-mode-only` / `#gh-dark-mode-only` fragments and meaningful `alt` text (root `README.md` uses `<picture>` with a light fallback).
 
 After adding or updating any diagram, run the normal documentation checks (`check` and dual-base `check:built`) and visually inspect both light and dark themes to verify spacing, contrast, and text alignment. Keep essential safety instructions outside collapsed sections; long complete clients and advanced reference details may use `<details>`.
 

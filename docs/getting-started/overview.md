@@ -17,22 +17,26 @@ CellGlen runs Firecracker microVM sandboxes on Linux hosts with `/dev/kvm`. Crea
 
 <div class="cg-concepts">
   <section class="cg-concept">
-    <img src="../public/concepts/image.webp" width="163" height="160" alt="A sealed package representing a preparation input" loading="lazy" />
+    <img src="../public/concepts/image-light.svg#gh-light-mode-only" alt="Layered container image and presets representing a build-time template input" />
+    <img src="../public/concepts/image-dark.svg#gh-dark-mode-only" alt="Layered container image and presets representing a build-time template input" />
     <h3>Base image (optional input)</h3>
     <p>Choose a built-in preset (<code>base</code>, <code>python</code>, or <code>node</code>) or supply a container image to <code>cellglen template build</code>. Building requires Docker or Podman; running a prepared template does not.</p>
   </section>
   <section class="cg-concept">
-    <img src="../public/concepts/template.webp" width="158" height="160" alt="A pristine guest-state container with RAM and private disk" loading="lazy" />
+    <img src="../public/concepts/template-light.svg#gh-light-mode-only" alt="A prepared template combining a reflink-clonable ext4 rootfs and pre-booted Firecracker VM snapshot with no secrets" />
+    <img src="../public/concepts/template-dark.svg#gh-dark-mode-only" alt="A prepared template combining a reflink-clonable ext4 rootfs and pre-booted Firecracker VM snapshot with no secrets" />
     <h3>Prepared template</h3>
     <p>An ext4 root filesystem and Firecracker snapshot prepared before sandbox creation. Keep secrets out of templates.</p>
   </section>
   <section class="cg-concept">
-    <img src="../public/concepts/sandbox.webp" width="145" height="160" alt="A guest-state container with a terminal and private file" loading="lazy" />
+    <img src="../public/concepts/sandbox-light.svg#gh-light-mode-only" alt="A running Firecracker microVM with cellglen-envd, private disk, token authentication, and default-deny egress" />
+    <img src="../public/concepts/sandbox-dark.svg#gh-dark-mode-only" alt="A running Firecracker microVM with cellglen-envd, private disk, token authentication, and default-deny egress" />
     <h3>Running sandbox</h3>
     <p>One Linux microVM with its own ID, access token, private ext4 disk, default-deny egress, and finite lifetime. <code>cellglen-envd</code> serves commands and files inside the guest.</p>
   </section>
   <section class="cg-concept">
-    <img src="../public/concepts/checkpoint.webp" width="228" height="160" alt="A running source beside a separate captured RAM and disk copy" loading="lazy" />
+    <img src="../public/concepts/checkpoint-light.svg#gh-light-mode-only" alt="A running source VM beside a separate captured RAM and private disk copy that restores to a new SID while keeping external S3 datasets separate" />
+    <img src="../public/concepts/checkpoint-dark.svg#gh-dark-mode-only" alt="A running source VM beside a separate captured RAM and private disk copy that restores to a new SID while keeping external S3 datasets separate" />
     <h3>Checkpoint</h3>
     <p>Captured live RAM and private disk, potentially containing secrets. Restoring a checkpoint creates a new sandbox identity; it does not rewind external S3 datasets.</p>
   </section>

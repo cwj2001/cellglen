@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 160" role="img" aria-labelledby="title description">
+  <title id="title">Prepared template concept</title>
+  <desc id="description">An immutable ext4 root filesystem and Firecracker snapshot with no embedded secrets.</desc>
+  <defs>
+    <pattern id="cg-dots" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="8" cy="8" r="0.9" fill="#E4ECF7"/>
+    </pattern>
+  </defs>
+  <rect x="0.5" y="0.5" width="359" height="159" rx="10" fill="#F5F8FF" stroke="#C9D8ED"/>
+  <rect x="1" y="1" width="358" height="158" rx="9.5" fill="url(#cg-dots)"/>
+  <g font-family="Segoe UI,-apple-system,Helvetica Neue,Arial,sans-serif">
+    <!-- Outer immutable template package -->
+    <g transform="translate(26, 22)">
+      <rect width="308" height="116" rx="10" fill="#FFFFFF" stroke="#235CD7" stroke-width="1.25"/>
+      <rect x="16" y="0" width="54" height="3.5" rx="1.75" fill="#235CD7"/>
+      <text x="16" y="25" font-size="11.5" font-weight="700" fill="#142746">Prepared Template</text>
+      <rect x="214" y="12" width="78" height="18" rx="9" fill="#EDF3FF" stroke="#B9CEF2"/>
+      <text x="253" y="24.5" font-size="9" font-weight="700" text-anchor="middle" fill="#235CD7">NO SECRETS</text>
+
+      <!-- Left artifact: ext4 rootfs -->
+      <g transform="translate(16, 42)">
+        <rect width="132" height="58" rx="8" fill="#F5F8FF" stroke="#C9D8ED"/>
+        <g transform="translate(11, 11)" fill="none" stroke="#235CD7" stroke-width="1.4" stroke-linecap="round">
+          <ellipse cx="7" cy="3.5" rx="5.5" ry="2" fill="#FFFFFF"/>
+          <path d="M1.5 3.5v8c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2v-8"/>
+          <path d="M1.5 7.5c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2"/>
+        </g>
+        <text x="31" y="23" font-size="11" font-weight="700" fill="#142746">ext4 rootfs</text>
+        <text x="12" y="44" font-size="9.8" fill="#586C86">Reflink-clonable</text>
+      </g>
+
+      <!-- Right artifact: Firecracker snapshot -->
+      <g transform="translate(160, 42)">
+        <rect width="132" height="58" rx="8" fill="#F5F8FF" stroke="#C9D8ED"/>
+        <g transform="translate(11, 12)" fill="none" stroke="#0E7C66" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="1" y="2" width="14" height="10" rx="1.8" fill="#FFFFFF"/>
+          <path d="M4.5 5.5v3M8 5.5v3M11.5 5.5v3"/>
+        </g>
+        <text x="32" y="23" font-size="11" font-weight="700" fill="#142746">VM snapshot</text>
+        <text x="12" y="44" font-size="9.8" fill="#586C86">Pre-booted RAM</text>
+      </g>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 160" role="img" aria-labelledby="title description">
+  <title id="title">Running sandbox concept</title>
+  <desc id="description">An isolated Firecracker microVM running cellglen-envd with private disk, token authentication, and default-deny egress.</desc>
+  <defs>
+    <pattern id="cg-dots" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="8" cy="8" r="0.9" fill="#1E2D45"/>
+    </pattern>
+  </defs>
+  <rect x="0.5" y="0.5" width="359" height="159" rx="10" fill="#162235" stroke="#3B5272"/>
+  <rect x="1" y="1" width="358" height="158" rx="9.5" fill="url(#cg-dots)"/>
+  <g font-family="Segoe UI,-apple-system,Helvetica Neue,Arial,sans-serif">
+    <!-- Isolated Firecracker microVM box -->
+    <g transform="translate(22, 20)">
+      <rect width="234" height="120" rx="10" fill="#0F1724" stroke="#5EEAD4" stroke-width="1.35"/>
+      <rect x="14" y="0" width="50" height="3.5" rx="1.75" fill="#5EEAD4"/>
+      <circle cx="19" cy="21" r="3.5" fill="#5EEAD4"/>
+      <text x="29" y="25" font-size="11.2" font-weight="700" fill="#E8F0FF">Firecracker VM</text>
+      <rect x="144" y="12" width="78" height="18" rx="9" fill="#122B2D" stroke="#2A6660"/>
+      <text x="183" y="24.2" font-size="8.8" font-weight="700" text-anchor="middle" fill="#5EEAD4">SID + TOKEN</text>
+
+      <!-- Terminal envd box -->
+      <g transform="translate(14, 40)">
+        <rect width="100" height="66" rx="7" fill="#1D2F4A" stroke="#486898"/>
+        <text x="10" y="21" font-size="10.8" font-weight="700" fill="#94BAFF">&gt;_ envd</text>
+        <text x="10" y="38" font-size="9.8" fill="#E8F0FF">Commands</text>
+        <text x="10" y="53" font-size="9.8" fill="#ACBDD6">Files &amp; PTY</text>
+      </g>
+
+      <!-- Private ext4 disk box -->
+      <g transform="translate(122, 40)">
+        <rect width="98" height="66" rx="7" fill="#162235" stroke="#3B5272"/>
+        <text x="10" y="21" font-size="10.5" font-weight="700" fill="#E8F0FF">Private disk</text>
+        <text x="10" y="38" font-size="9.8" fill="#ACBDD6">/home/user</text>
+        <text x="10" y="53" font-size="9.8" fill="#ACBDD6">Finite TTL</text>
+      </g>
+    </g>
+
+    <!-- Egress shield wall on right -->
+    <line x1="256" y1="80" x2="274" y2="80" stroke="#5EEAD4" stroke-width="1.5" stroke-dasharray="3 2"/>
+    <g transform="translate(276, 32)">
+      <rect width="62" height="96" rx="8" fill="#122B2D" stroke="#2A6660"/>
+      <g transform="translate(22, 15)" fill="none" stroke="#5EEAD4" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M9 1 16 3.8v4.8c0 4-2.8 6.4-7 7.6-4.2-1.2-7-3.6-7-7.6V3.8Z" fill="#0F1724"/>
+        <path d="m6.2 8.6 1.8 1.8 3.6-3.6"/>
+      </g>
+      <text x="31" y="52" font-size="9.2" font-weight="700" text-anchor="middle" fill="#5EEAD4">EGRESS</text>
+      <text x="31" y="67" font-size="9.5" text-anchor="middle" fill="#E8F0FF">Default</text>
+      <text x="31" y="80" font-size="9.5" text-anchor="middle" fill="#E8F0FF">deny</text>
+    </g>
+  </g>
+</svg>
