@@ -21,8 +21,8 @@
 
 ## Why CellGlen
 
-- **Self-hosted without Kubernetes:** Start on one Linux host with SQLite, or scale across KVM execution nodes with PostgreSQL (zero live sandbox rows in PostgreSQL) and an optional standalone data gateway.
-- **Default-deny egress & host-side secrets:** Outbound traffic is blocked by default in kernel `nftables`. Allow specific destinations and inject approved HTTPS credentials on the host via [egress policy](docs/guides/egress.md) and [credential brokering](docs/guides/credentials.md) (`/secrets` vault or operator routes)—no per-sandbox sidecars and no raw API keys in guest config.
+- **Self-hosted without Kubernetes:** Start on one Linux host with SQLite, or scale across KVM nodes with PostgreSQL (zero live sandbox rows) and an optional standalone data gateway.
+- **Default-deny egress & host-side secrets:** Outbound traffic is blocked in kernel `nftables` by default. Allow destinations and inject HTTPS credentials on the host via [egress policy](docs/guides/egress.md) and [credential brokering](docs/guides/credentials.md)—no sidecars or raw guest API keys.
 - **Pause, hibernate, and restore:** Pause or hibernate sandboxes and resume them with the same ID on their owning node, or restore local snapshots and S3 checkpoints into new sandboxes.
 
 ## Benchmark highlights
@@ -36,32 +36,26 @@
   </a>
 </p>
 
-Full hardware profiles, concurrency tables, and caveats live in [benchmarks and sizing](docs/operations/benchmarks.md) (destructive harnesses: [`validation/benchmarks/`](validation/benchmarks/README.md)).
+Full setups, concurrency tables, and caveats: [benchmarks and sizing](docs/operations/benchmarks.md) · [`validation/benchmarks/`](validation/benchmarks/README.md).
 
 ## Quick start
 
-> [!NOTE]
-> Requires `x86_64` Linux with `/dev/kvm`, 8 GiB+ RAM, `systemd`, cgroup v2, `nftables` (`destroy`), and Docker/Podman. `cellglen up` writes `/etc/sudo.conf` (use manual `host setup --skip-sudoers` on IP-based sudoers hosts) and needs `/dev/kvm` read/write for jailed Firecracker UIDs — see [Single-host install](docs/getting-started/installation.md) and [Host jail invariants](docs/getting-started/installation.md#host-jail-invariants).
-
-**1. Install and bootstrap a single host** (as an administrator, with `SERVICE_USER` set to a dedicated non-root account):
+Install on x86_64 Linux with `/dev/kvm` and a non-root `SERVICE_USER` ([prerequisites & jail invariants](docs/getting-started/installation.md#host-jail-invariants)):
 
 ```sh
-(
-  : "${SERVICE_USER:?Set the dedicated CellGlen service account}"
-  curl -fsSLO https://github.com/cwj2001/cellglen/releases/download/v0.1.0/cellglen-v0.1.0-linux-amd64.tar.gz &&
-  curl -fsSLO https://github.com/cwj2001/cellglen/releases/download/v0.1.0/SHA256SUMS &&
-  sha256sum -c SHA256SUMS &&
-  tar -xzf cellglen-v0.1.0-linux-amd64.tar.gz &&
-  sudo bash cellglen-v0.1.0-linux-amd64/scripts/install.sh --prefix /usr/local &&
-  cellglen up --user "$SERVICE_USER" --dry-run --preset python &&
-  sudo cellglen up --user "$SERVICE_USER" --preset python &&
-  cellglen service status --name local
-)
+RELEASE=https://github.com/cwj2001/cellglen/releases/download/v0.1.0
+curl -fsSLO "$RELEASE/cellglen-v0.1.0-linux-amd64.tar.gz"
+curl -fsSLO "$RELEASE/SHA256SUMS" && sha256sum -c SHA256SUMS
+tar -xzf cellglen-v0.1.0-linux-amd64.tar.gz
+sudo bash cellglen-v0.1.0-linux-amd64/scripts/install.sh --prefix /usr/local
+# Writes /etc/sudo.conf & needs /dev/kvm r/w for jailed UIDs (use --skip-sudoers manual setup if needed)
+sudo cellglen up --user "$SERVICE_USER" --preset python
 ```
 
-**2. Run a sandbox with the official E2B SDK** (`pip install e2b==2.55.0`, `E2B_CONNECTION_RETRIES=0`, explicit CellGlen `client` with deployment CA from [Your first sandbox](docs/getting-started/quickstart.md)):
+Run a sandbox with the official E2B SDK (`2.55.0`) and your deployment's configured `client`:
 
 ```python
+# pip install e2b==2.55.0 · set E2B_CONNECTION_RETRIES=0 before importing e2b
 sandbox = client.Sandbox.create(template="python", timeout=300, retries=0)
 try:
     print(sandbox.commands.run("printf 'Hello from CellGlen\\n'").stdout, end="")
@@ -69,21 +63,7 @@ finally:
     client.Sandbox.kill(sandbox.sandbox_id)
 ```
 
-<details>
-<summary>JavaScript / TypeScript example (<code>npm install e2b@2.55.0</code>, Node.js 22+)</summary>
-
-```js
-const sandbox = await client.Sandbox.create('python', { timeoutMs: 300_000, retries: 0 })
-try {
-  console.log((await sandbox.commands.run("printf 'Hello from CellGlen\\n'")).stdout.trimEnd())
-} finally {
-  await client.Sandbox.kill(sandbox.sandboxId)
-}
-```
-
-</details>
-
-Runnable clients: [Python sync](docs/examples/first-sandbox.py) · [Python async](docs/examples/first-sandbox-async.py) · [JavaScript](docs/examples/first-sandbox.mjs). Do not replay ordinary creates after a lost reply ([uncertain-outcome recovery](docs/reference/limits.md#handling-timeouts-and-uncertain-outcomes) · [SDK compatibility](docs/reference/compatibility.md)).
+Runnable clients & CA setup: [Quickstart](docs/getting-started/quickstart.md) ([Python](docs/examples/first-sandbox.py) · [Async](docs/examples/first-sandbox-async.py) · [JS](docs/examples/first-sandbox.mjs)) · [Cluster](docs/getting-started/cluster.md) · [SDK compatibility](docs/reference/compatibility.md) · [Timeouts](docs/reference/limits.md#handling-timeouts-and-uncertain-outcomes) (never replay creates after a lost reply).
 
 ## How it works
 
