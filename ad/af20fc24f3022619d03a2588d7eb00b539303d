@@ -1,0 +1,33 @@
+docs/public/concepts/checkpoint-dark.svg
+  s_a89da1666f69a0::t_4cd9de7c174e2a 1-39
+docs/public/concepts/checkpoint-light.svg
+  s_a89da1666f69a0::t_ef151bbf1daf46 1-39
+docs/public/concepts/image-dark.svg
+  s_a89da1666f69a0::t_014263a0dbfbbd 1-40
+docs/public/concepts/image-light.svg
+  s_a89da1666f69a0::t_827af46a3a6f56 1-40
+docs/public/concepts/sandbox-dark.svg
+  s_a89da1666f69a0::t_96e80ffad2dfaf 1-51
+docs/public/concepts/sandbox-light.svg
+  s_a89da1666f69a0::t_9d0c2b37de4861 1-51
+docs/public/concepts/template-dark.svg
+  s_a89da1666f69a0::t_3a1f304578236c 1-44
+docs/public/concepts/template-light.svg
+  s_a89da1666f69a0::t_3c942c19f73f4a 1-44
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "adaf20fc24f3022619d03a2588d7eb00b539303d",
+  "prompts": {},
+  "sessions": {
+    "s_a89da1666f69a0": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7566dab8-899d-418d-acc2-15249d3817a7",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
