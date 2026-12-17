@@ -24,14 +24,17 @@ test('source links resolve from README and nested guides; fenced example links a
   assert.deepEqual(checkSourceLinks(f.root), { files: 4, checked: 4, errors: [] })
 })
 
-test('source checks reject a renamed guide and a missing README image', (t) => {
+test('source checks reject a renamed guide, missing README image, missing srcset asset, and broken CHANGELOG link', (t) => {
   const f = fixture(t)
-  f.put('README.md', '[Start](docs/old-name.md)\n<img src="docs/public/missing.svg">')
+  f.put('README.md', '[Start](docs/old-name.md)\n<picture><source srcset="docs/public/missing-dark.svg 1x"><img src="docs/public/missing.svg"></picture>')
   f.put('CONTRIBUTING.md', '# Contribute')
+  f.put('CHANGELOG.md', '[Missing](docs/nope.md)')
   f.put('docs/renamed.md', '# Renamed')
   assert.deepEqual(checkSourceLinks(f.root).errors, [
     'README.md: missing source target docs/public/missing.svg',
-    'README.md: missing source target docs/old-name.md'
+    'README.md: missing source target docs/public/missing-dark.svg',
+    'README.md: missing source target docs/old-name.md',
+    'CHANGELOG.md: missing source target docs/nope.md'
   ])
 })
 

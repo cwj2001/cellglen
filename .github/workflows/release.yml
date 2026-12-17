@@ -19,6 +19,41 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  secret-scan:
+    name: secret-scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install reviewed standalone Gitleaks
+        shell: bash
+        run: |
+          set -euo pipefail
+          destination="$RUNNER_TEMP/cellglen-gitleaks"
+          mkdir -m 700 "$destination"
+          curl --fail --silent --show-error --location \
+            --output "$destination/release.tar.gz" \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          printf '%s  %s\n' \
+            551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb \
+            "$destination/release.tar.gz" | sha256sum --check --status
+          tar -xzf "$destination/release.tar.gz" -C "$destination" gitleaks
+          chmod 700 "$destination/gitleaks"
+      - name: Scan release commit ancestry and working tree
+        shell: bash
+        env:
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/scan-secrets.py \
+            --gitleaks "$RUNNER_TEMP/cellglen-gitleaks/gitleaks" \
+            --source "$GITHUB_WORKSPACE" \
+            --config "$GITHUB_WORKSPACE/.gitleaks.toml" \
+            --ref "$HEAD_SHA"
+
   build-release:
     name: build-linux-amd64
     runs-on: ubuntu-24.04
@@ -55,21 +90,60 @@ jobs:
           printf 'RELEASE_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
       - name: Verify Go vet baseline
         run: go vet ./...
-      - name: Build reproducible Linux/amd64 release archive
+      - name: Build reproducible GLIBC 2.34 Linux/amd64 release archive
         env:
           RELEASE_VERSION: ${{ env.RELEASE_VERSION }}
         run: |
           set -euo pipefail
-          bash scripts/build-release.sh \
-            --version "$RELEASE_VERSION" \
-            --out-dir "$RUNNER_TEMP/cellglen-release"
-      - name: Verify archive checksums and installer dry-run
+          out_dir="$RUNNER_TEMP/cellglen-release"
+          mkdir -p "$out_dir"
+          goroot="$(go env GOROOT)"
+          gomodcache="$(go env GOMODCACHE)"
+          mkdir -p "$gomodcache"
+          source_epoch="$(git log -1 --format=%ct HEAD)"
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/src:ro" \
+            -v "$out_dir:/out" \
+            -v "$goroot:/usr/local/go:ro" \
+            -v "$gomodcache:/gomodcache" \
+            -e RELEASE_VERSION="$RELEASE_VERSION" \
+            -e SOURCE_DATE_EPOCH="$source_epoch" \
+            -e GOMODCACHE=/gomodcache \
+            -e OUT_UID="$(id -u)" \
+            -e OUT_GID="$(id -g)" \
+            quay.io/rockylinux/rockylinux:9@sha256:bb5755f96bec05ff26165e779ec843d7167544be9e50770508f307019a6d05c4 \
+            bash -euo pipefail -c '
+              dnf -y -q install gcc git tar gzip >/dev/null
+              git config --global --add safe.directory /src
+              cd /src
+              bash scripts/build-release.sh \
+                --version "$RELEASE_VERSION" \
+                --out-dir /out \
+                --go-bin /usr/local/go/bin/go
+              chown -R "$OUT_UID:$OUT_GID" /out
+            '
+      - name: Verify archive checksums, GLIBC 2.34 ceiling, and installer dry-run
         env:
           RELEASE_VERSION: ${{ env.RELEASE_VERSION }}
         run: |
           set -euo pipefail
           archive="$RUNNER_TEMP/cellglen-release/cellglen-${RELEASE_VERSION}-linux-amd64.tar.gz"
           checksums="$RUNNER_TEMP/cellglen-release/SHA256SUMS"
+          verify_dir="$(mktemp -d "$RUNNER_TEMP/cellglen-glibc-check.XXXXXXXX")"
+          tar -xzf "$archive" -C "$verify_dir" "cellglen-${RELEASE_VERSION}-linux-amd64/bin/cellglen"
+          python3 - "$verify_dir/cellglen-${RELEASE_VERSION}-linux-amd64/bin/cellglen" <<'PY'
+          import re, subprocess, sys
+          out = subprocess.check_output(["readelf", "--version-info", sys.argv[1]], text=True)
+          versions = [
+              (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+              for m in re.finditer(r"GLIBC_(\d+)\.(\d+)(?:\.(\d+))?", out)
+          ]
+          assert versions, "expected GLIBC symbol versions on CGO cellglen binary"
+          max_ver = max(versions)
+          print(f"Verified max GLIBC version: {max_ver[0]}.{max_ver[1]}.{max_ver[2]}")
+          assert max_ver <= (2, 34, 0), f"GLIBC version {max_ver} exceeds 2.34 ceiling"
+          PY
+          rm -rf "$verify_dir"
           bash -n scripts/build-release.sh scripts/install.sh
           bash scripts/install.sh \
             --dry-run \
@@ -88,26 +162,24 @@ jobs:
 
   publish-tag-release:
     name: publish-github-release
-    needs: build-release
+    needs: [build-release, secret-scan]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 15
     permissions:
       contents: write
-    env:
-      CGO_ENABLED: '1'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - name: Download verified release archive artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          go-version: '1.26.8'
-          cache: true
-      - name: Build and publish tagged GitHub release
+          name: cellglen-${{ github.ref_name }}-linux-amd64
+          path: ${{ runner.temp }}/cellglen-release-publish
+      - name: Re-verify downloaded archive before publishing
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
@@ -116,14 +188,21 @@ jobs:
             exit 2
           fi
           out_dir="$RUNNER_TEMP/cellglen-release-publish"
-          bash scripts/build-release.sh \
-            --version "$TAG_NAME" \
-            --out-dir "$out_dir"
           archive="$out_dir/cellglen-${TAG_NAME}-linux-amd64.tar.gz"
           checksums="$out_dir/SHA256SUMS"
           bash scripts/install.sh --dry-run --archive "$archive" --checksums "$checksums"
+      - name: Publish tagged GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          out_dir="$RUNNER_TEMP/cellglen-release-publish"
+          archive="$out_dir/cellglen-${TAG_NAME}-linux-amd64.tar.gz"
+          checksums="$out_dir/SHA256SUMS"
           gh release create "$TAG_NAME" \
             "$archive" \
             "$checksums" \
+            THIRD_PARTY_NOTICES.txt \
             --title "CellGlen $TAG_NAME" \
             --generate-notes

@@ -22,7 +22,7 @@ sudo dnf install -y ca-certificates curl e2fsprogs iproute nftables podman
 ```
 
 > [!NOTE]
-> The published `v0.1.0` Linux `amd64` release archive links at most against `GLIBC_2.34` (`vmm-helper` and `cellglen-envd` are statically linked). Note that `.github/workflows/release.yml` currently compiles tag builds on `ubuntu-24.04` (`glibc 2.39`). If a prebuilt archive targets a newer `glibc` than your host, use [Build from source](#build-from-source) to compile against your system libc. Check that the installed `nftables` and kernel support the helper's `destroy` operations; upgrade host tooling or the distribution if they do not.
+> The published `v0.1.0` Linux `amd64` release archive links at most against `GLIBC_2.34` (`vmm-helper` and `cellglen-envd` are statically linked), and `.github/workflows/release.yml` builds tag releases inside a pinned Rocky Linux 9 (`GLIBC_2.34`) container with an automated `GLIBC_2.34` ceiling check. If you run on a host with an older `glibc`, use [Build from source](#build-from-source) to compile against your system libc. Check that the installed `nftables` and kernel support the helper's `destroy` operations; upgrade host tooling or the distribution if they do not.
 
 ## 1. Install the release archive
 
@@ -38,7 +38,7 @@ bash cellglen-v0.1.0-linux-amd64/scripts/install.sh --dry-run --prefix /usr/loca
 sudo bash cellglen-v0.1.0-linux-amd64/scripts/install.sh --prefix /usr/local
 ```
 
-The installer also checks the bundled file digests. It installs `cellglen` and `vmm-helper` under `/usr/local/bin`, and the guest daemon (`cellglen-envd`) and build assets under `/usr/local/share/cellglen`. The template builder finds the installed guest daemon at `/usr/local/share/cellglen/envd`. The installer's single-host prerequisite warnings are advisory.
+The installer also checks the bundled file digests. It installs `cellglen` and `vmm-helper` under `/usr/local/bin`, and the guest daemon (`cellglen-envd`), license/notice attributions (`LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.txt`), and build assets under `/usr/local/share/cellglen`. The template builder finds the installed guest daemon at `/usr/local/share/cellglen/envd`. The installer's single-host prerequisite warnings are advisory.
 
 <a id="guided-bootstrap"></a>
 

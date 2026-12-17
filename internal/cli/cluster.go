@@ -1867,7 +1867,7 @@ func executeClusterNodeBundle(opts clusterNodeBundleOptions) (clusterNodeBundleR
 			fmt.Sprintf("Copy %s privately (e.g. scp) to worker host %s and remove the temporary copy after join", opts.outPath, opts.nodeID),
 			fmt.Sprintf("On worker host %s: %s cluster join --bundle <bundle.tar.gz> --dir %s", opts.nodeID, cellglenBin, opts.nodeDir),
 			fmt.Sprintf("On worker host %s: sudo %s host setup --dir %s --install-systemd && %s doctor --dir %s", opts.nodeID, cellglenBin, opts.nodeDir, cellglenBin, opts.nodeDir),
-			fmt.Sprintf("On worker host %s: %s template build --id %s --out %s --helper %s && sudo %s service start --name node-agent --enable", opts.nodeID, cellglenBin, opts.templateID, templateDir, opts.helperPath, cellglenBin),
+			fmt.Sprintf("On worker host %s (using an administrator-prepared --rootfs ext4 image): %s template build --id %s --rootfs /path/to/rootfs.ext4 --out %s --helper %s && sudo %s service start --name node-agent --enable", opts.nodeID, cellglenBin, opts.templateID, templateDir, opts.helperPath, cellglenBin),
 		},
 	}
 	return res, "", 0
@@ -3147,7 +3147,7 @@ func executeClusterJoin(opts clusterJoinOptions) (clusterJoinResult, string, int
 			fmt.Sprintf("Fetch and verify pinned Firecracker and kernel (skips if already present): sudo cellglen artifacts fetch --out %s", artifactsDir),
 			fmt.Sprintf("Provision worker host privileges and systemd unit: sudo cellglen host setup --dir %s --install-systemd", opts.dir),
 			fmt.Sprintf("Run read-only readiness check: cellglen doctor --dir %s", opts.dir),
-			fmt.Sprintf("Build default template: cellglen template build --id %s --out %s --helper %s --vcpus %d --memory %d --disk-size-mib %d", tplID, tplDir, nodeCfg.Worker.Helper, nodeCfg.Worker.CPUCount, nodeCfg.Worker.MemoryMB, nodeCfg.Worker.DiskSizeMB),
+			fmt.Sprintf("Capture default template using an administrator-prepared --rootfs ext4 image: cellglen template build --id %s --rootfs /path/to/rootfs.ext4 --out %s --helper %s --vcpus %d --memory %d --disk-size-mib %d", tplID, tplDir, nodeCfg.Worker.Helper, nodeCfg.Worker.CPUCount, nodeCfg.Worker.MemoryMB, nodeCfg.Worker.DiskSizeMB),
 			"Start worker node-agent: sudo cellglen service start --name node-agent --enable",
 		}
 	case "controller":

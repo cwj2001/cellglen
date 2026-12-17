@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 316" role="img" aria-labelledby="title description">
   <title id="title">How CellGlen works</title>
-  <desc id="description">CellGlen separates management traffic and live sandbox I/O. Applications using the official E2B SDKs, cellglen CLI, or HTTP API send management requests to apiUrl on the controller (backed by SQLite or PostgreSQL for policy only, with zero live sandbox rows) and sandbox I/O to sandboxUrl through the controller proxy or an optional standalone data gateway. Both paths reach the owning Linux KVM execution node, which runs jailed Firecracker microVMs through vmm-helper, owns local leases and snapshots, and enforces default-deny nftables egress plus host-side HTTPS credential brokering.</desc>
+  <desc id="description">CellGlen separates management traffic and live sandbox I/O. Applications using the official E2B SDKs, cellglen CLI, or HTTP API send management requests to apiUrl on the controller (backed by SQLite or PostgreSQL for policy and encrypted secrets vault only, with zero live sandbox rows) and sandbox I/O to sandboxUrl through the controller proxy or an optional standalone data gateway. Both paths reach the owning Linux KVM execution node, which runs jailed Firecracker microVMs through vmm-helper, owns local leases and snapshots, and enforces default-deny nftables egress plus host-side HTTPS credential brokering.</desc>
 
   <rect x="0.5" y="0.5" width="999" height="315" rx="14" fill="#FFFFFF" stroke="#C9D8ED"/>
 
@@ -60,7 +60,7 @@
         <path d="M1.5 3.5v10.5c0 1.4 2.9 2.5 6.5 2.5s6.5-1.1 6.5-2.5V3.5"/>
         <path d="M1.5 8.8c0 1.4 2.9 2.5 6.5 2.5s6.5-1.1 6.5-2.5"/>
       </g>
-      <text x="35" y="22" font-size="11" font-weight="600" fill="#142746">SQLite / PostgreSQL<tspan dx="5" font-weight="400" fill="#586C86">· policy only</tspan></text>
+      <text x="35" y="22" font-size="11" font-weight="600" fill="#142746">SQLite / PostgreSQL<tspan dx="5" font-weight="400" fill="#586C86">· policy &amp; vault</tspan></text>
     </g>
 
     <!-- Column 2C: Data Relay -->
@@ -110,11 +110,11 @@
         <rect width="272" height="63" rx="8" fill="#EDF3FF" stroke="#C9D8ED"/>
         <text x="12" y="21" font-size="12.5" font-weight="700" fill="#142746">Host Egress &amp; Credential Broker</text>
         <text x="12" y="39" font-size="11" fill="#142746">Default-deny nftables egress ceiling</text>
-        <text x="12" y="54" font-size="10.5" fill="#586C86">Host-side HTTPS auth · no raw guest keys</text>
+        <text x="12" y="54" font-size="10.5" fill="#586C86">Host-side HTTPS auth · no raw brokered keys</text>
       </g>
     </g>
 
     <!-- Footer -->
-    <text x="28" y="301" font-size="11.5" fill="#586C86">Execution nodes own guest lifetimes and recovery state; PostgreSQL holds policy only (0 live sandbox rows).</text>
+    <text x="28" y="301" font-size="11.5" fill="#586C86">Execution nodes own guest lifetimes and recovery state; PostgreSQL holds policy &amp; encrypted vault only (0 live sandbox rows).</text>
   </g>
 </svg>

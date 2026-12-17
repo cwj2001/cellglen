@@ -22,6 +22,12 @@ function withoutFences(text) {
 
 function references(text, markdown) {
   const result = [...text.matchAll(/\b(?:href|src)=["']([^"']+)["']/g)].map((match) => match[1])
+  for (const match of text.matchAll(/\bsrcset=["']([^"']+)["']/g)) {
+    for (const candidate of match[1].split(',')) {
+      const target = candidate.trim().split(/\s+/)[0]
+      if (target) result.push(target)
+    }
+  }
   if (markdown) {
     for (const match of text.matchAll(/\]\(\s*(?:<([^>]+)>|([^\s)]+))/g)) result.push(match[1] || match[2])
   }
@@ -34,7 +40,14 @@ function isExternal(href) {
 
 export function checkSourceLinks(repoRoot) {
   const docsRoot = path.join(repoRoot, 'docs')
-  const files = [path.join(repoRoot, 'README.md'), path.join(repoRoot, 'CONTRIBUTING.md'), ...filesUnder(docsRoot, '.md')]
+  const optionalRootDocs = [
+    'CHANGELOG.md',
+    'ROADMAP.md',
+    'SECURITY.md',
+    'CODE_OF_CONDUCT.md',
+    'examples/zero-trust-demo/README.md',
+  ].map((rel) => path.join(repoRoot, rel)).filter((file) => existsSync(file))
+  const files = [path.join(repoRoot, 'README.md'), path.join(repoRoot, 'CONTRIBUTING.md'), ...optionalRootDocs, ...filesUnder(docsRoot, '.md')]
   const errors = []
   let checked = 0
   for (const file of files) {

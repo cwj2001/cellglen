@@ -22,7 +22,7 @@
 ## Why CellGlen
 
 - **Self-hosted without Kubernetes:** Start on one Linux host with SQLite, or scale across KVM nodes with PostgreSQL (zero live sandbox rows) and an optional standalone data gateway.
-- **Default-deny egress & host-side secrets:** Outbound traffic is blocked in kernel `nftables` by default. Allow destinations and inject HTTPS credentials on the host via [egress policy](docs/guides/egress.md) and [credential brokering](docs/guides/credentials.md)—no sidecars or raw guest API keys.
+- **Default-deny egress & host-side secrets:** Outbound traffic is blocked in kernel `nftables` by default. Allow destinations and inject HTTPS credentials on the host via [egress policy](docs/guides/egress.md) and [credential brokering](docs/guides/credentials.md)—no sidecars, and no raw brokered API keys in guest configuration.
 - **Pause, hibernate, and restore:** Pause or hibernate sandboxes and resume them with the same ID on their owning node, or restore local snapshots and S3 checkpoints into new sandboxes.
 
 ## Benchmark highlights
@@ -31,7 +31,7 @@
   <a href="docs/operations/benchmarks.md">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/public/readme/benchmarks-dark.svg">
-      <img src="docs/public/readme/benchmarks-light.svg" width="100%" alt="CellGlen v0.1.0 development benchmarks: 4,989 active microVMs with 32 MiB dirty RAM each on 104 vCPU 376 GiB bare metal, 206 ms sequential median template create with 28.1 creates/s at 64 concurrency, 2,592 ops/s direct exec peak across 500 VMs with zero errors up to 2,048 concurrency when maxConcurrentGuestRequests is 4096, and 461,892 creates over 24 hours with zero HTTP 500s plus 30.1 s 406-VM node HA recovery">
+      <img src="docs/public/readme/benchmarks-light.svg" width="100%" alt="CellGlen v0.1.0 development benchmarks: 4,989 active microVMs with 32 MiB dirty RAM each on 104 vCPU 376 GiB bare metal, 206 ms sequential median template create with 28.1 creates/s at 64 concurrency, 2,592 ops/s direct exec peak across 500 VMs with zero errors up to 2,048 concurrency when maxConcurrentGuestRequests is 4096, and 461,892 creates over 24 hours with zero HTTP 500s plus 30.1 s 406-VM node-agent restart recovery">
     </picture>
   </a>
 </p>
@@ -53,7 +53,7 @@ Full setups, concurrency tables, and caveats: [benchmarks and sizing](docs/opera
   <a href="docs/concepts/architecture.md">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/public/readme/architecture-dark.svg">
-      <img src="docs/public/readme/architecture-light.svg" width="100%" alt="CellGlen architecture: applications send management requests to apiUrl on the controller (backed by SQLite or PostgreSQL for policy only) and sandbox I/O to sandboxUrl via the controller proxy or standalone data-gateway. Both paths reach the owning Linux KVM execution node, which runs jailed Firecracker microVMs through vmm-helper and enforces default-deny nftables egress and host-side HTTPS credential brokering.">
+      <img src="docs/public/readme/architecture-light.svg" width="100%" alt="CellGlen architecture: applications send management requests to apiUrl on the controller (backed by SQLite or PostgreSQL for policy and encrypted secrets vault only, with zero live sandbox rows) and sandbox I/O to sandboxUrl via the controller proxy or standalone data-gateway. Both paths reach the owning Linux KVM execution node, which runs jailed Firecracker microVMs through vmm-helper and enforces default-deny nftables egress and host-side HTTPS credential brokering.">
     </picture>
   </a>
 </p>
@@ -66,4 +66,4 @@ See [Architecture](docs/concepts/architecture.md) for single-host vs. cluster to
 - **Operations:** [Security boundaries](docs/operations/security.md) · [Day-two operations](docs/operations/day-two.md) · [Backup & recovery](docs/operations/backup-and-recovery.md)
 - **Project:** [Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
 
-Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
+Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for attribution.

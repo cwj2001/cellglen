@@ -865,7 +865,7 @@ func executeInit(opts initOptions) (initResult, string, string, int) {
 		fmt.Sprintf("Fetch and SHA-256 verify pinned Firecracker and FUSE guest kernel (skips files already verified): sudo %s artifacts fetch --out %s", rootCellglenBin, artifactsDir),
 		fmt.Sprintf("Provision host privileges (fs.protected_hardlinks=1, nosuid,noexec %s, delegated %s with cgroup.subtree_control +cpu and cpu.max=%d %d, visudo-validated sudoers for ONLY %s never cellglen, /etc/cellglen/vmm-helper.json, and systemd unit): sudo %s host setup --dir %s --install-systemd", opts.vmmStateDir, opts.cgroupRoot, parentQuotaUS, opts.cpuPeriodUS, opts.helperPath, rootCellglenBin, opts.dir),
 		fmt.Sprintf("Run read-only host and config readiness checks: %s doctor --dir %s", cellglenBin, opts.dir),
-		fmt.Sprintf("Build your first pristine template (auto-detects bundled envd): %s template build --id %s --out %s --helper %s --vcpus %d --memory %d --disk-size-mib %d", cellglenBin, opts.templateID, opts.templateDir, opts.helperPath, opts.vcpus, opts.memoryMB, opts.diskMB),
+		fmt.Sprintf("Capture your first pristine template using an administrator-prepared --rootfs ext4 image (auto-detects bundled envd): %s template build --id %s --rootfs /path/to/rootfs.ext4 --out %s --helper %s --vcpus %d --memory %d --disk-size-mib %d", cellglenBin, opts.templateID, opts.templateDir, opts.helperPath, opts.vcpus, opts.memoryMB, opts.diskMB),
 		fmt.Sprintf("Start local controller (sudo %s service start --enable, or foreground: %s serve controller -config %s) and create your first sandbox: %s", rootCellglenBin, cellglenBin, sandboxdPath, createCmd),
 	}
 

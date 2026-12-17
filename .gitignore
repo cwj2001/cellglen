@@ -8,3 +8,7 @@ __pycache__/
 *.sqlite-shm
 *.key
 /.fcwork/
+client/api-key
+*.dsn
+*-bundle.tar.gz
+*-bundle.tar.gz.sha256

@@ -3,17 +3,17 @@ name: Documentation
 on:
   pull_request:
     branches: [main]
-    paths:
-      - 'docs/**'
-      - 'README.md'
-      - 'CONTRIBUTING.md'
-      - '.github/workflows/docs.yml'
   push:
     branches: [main]
     paths:
       - 'docs/**'
       - 'README.md'
       - 'CONTRIBUTING.md'
+      - 'CHANGELOG.md'
+      - 'ROADMAP.md'
+      - 'SECURITY.md'
+      - 'CODE_OF_CONDUCT.md'
+      - 'examples/zero-trust-demo/README.md'
       - '.github/workflows/docs.yml'
   workflow_dispatch:
 

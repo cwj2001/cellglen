@@ -36,6 +36,7 @@ def make_synthetic_release(root: Path, version: str = "v0.1.0-test", include_env
         envd.chmod(0o755)
     (stage / "LICENSE").write_text("Apache-2.0\n", encoding="utf-8")
     (stage / "NOTICE").write_text("CellGlen\n", encoding="utf-8")
+    (stage / "THIRD_PARTY_NOTICES.txt").write_text("Third-party notices\n", encoding="utf-8")
     (stage / "operations" / "systemd" / "README.md").write_text("# systemd\n", encoding="utf-8")
     (stage / "operations" / "systemd" / "render.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
     (stage / "operations" / "systemd" / "render.py").chmod(0o755)
@@ -131,6 +132,7 @@ class PackagingAndInstallerTest(unittest.TestCase):
             self.assertEqual(envd_target.stat().st_mode & 0o777, 0o755)
             self.assertTrue((prefix / "share" / "cellglen" / "LICENSE").is_file())
             self.assertTrue((prefix / "share" / "cellglen" / "NOTICE").is_file())
+            self.assertTrue((prefix / "share" / "cellglen" / "THIRD_PARTY_NOTICES.txt").is_file())
             self.assertTrue((prefix / "share" / "cellglen" / "fc-template" / "Dockerfile").is_file())
             self.assertTrue((prefix / "share" / "cellglen" / "systemd" / "render.py").is_file())
 
@@ -326,6 +328,7 @@ class PackagingAndInstallerTest(unittest.TestCase):
         self.assertIn("./cmd/cellglen-envd", build_text)
         self.assertIn("$repo_root/LICENSE", build_text)
         self.assertIn("$repo_root/NOTICE", build_text)
+        self.assertIn("$repo_root/THIRD_PARTY_NOTICES.txt", build_text)
 
 
 if __name__ == "__main__":

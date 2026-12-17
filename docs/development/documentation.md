@@ -29,7 +29,7 @@ npm --prefix docs run check:built
 npm --prefix docs run preview
 ```
 
-The build writes the site to `docs/.vitepress/dist/`. Serve that directory with your chosen static web server or hosting service; deployment is configured separately.
+The build writes the site to `docs/.vitepress/dist/`. GitHub Pages deployment is configured in `.github/workflows/pages.yml` (serving under `/cellglen/` once GitHub Pages with source `GitHub Actions` is enabled on a public repository); you can also serve `docs/.vitepress/dist/` with any static web server.
 
 ## Hosting under a path prefix
 

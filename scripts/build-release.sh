@@ -141,9 +141,10 @@ static_binaries=(
   done
 )
 
-# Bundle Apache-2.0 license, notices, operational systemd renderer, and offline fc-template assets.
+# Bundle Apache-2.0 license, notices, third-party attributions, operational systemd renderer, and offline fc-template assets.
 install -m 0644 "$repo_root/LICENSE" "$stage_dir/LICENSE"
 install -m 0644 "$repo_root/NOTICE" "$stage_dir/NOTICE"
+install -m 0644 "$repo_root/THIRD_PARTY_NOTICES.txt" "$stage_dir/THIRD_PARTY_NOTICES.txt"
 install -m 0644 "$repo_root/operations/systemd/README.md" "$stage_dir/operations/systemd/README.md"
 install -m 0755 "$repo_root/operations/systemd/render.py" "$stage_dir/operations/systemd/render.py"
 install -m 0644 "$repo_root/scripts/fc-template/Dockerfile" "$stage_dir/scripts/fc-template/Dockerfile"

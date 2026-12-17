@@ -116,7 +116,7 @@ check_host_prereqs() {
     if [[ -r /dev/kvm && -w /dev/kvm ]]; then
       echo "  [OK]   /dev/kvm: present and accessible to current user"
     else
-      echo "  [WARN] /dev/kvm: present, but current user lacks rw access (add service user to kvm group)"
+      echo "  [WARN] /dev/kvm: present, but current user lacks rw access (add service user to kvm group and ensure jailed Firecracker UIDs can open /dev/kvm; verify with 'cellglen doctor' kvm_jail_access)"
       warnings=$((warnings + 1))
     fi
   else
@@ -215,10 +215,11 @@ print_next_steps() {
     echo "       sudo install -o root -g root -m 0755 \"${bin_dir}/cellglen\" \"${root_cellglen}\""
     step=$((step + 1))
   fi
-  echo "  Quick guided bootstrap (runs all steps below idempotently):"
-  echo "       sudo \"${root_cellglen}\" up --user \"\$USER\" --preset base"
+  echo "  Quick guided bootstrap (use a dedicated non-root service account, e.g. SERVICE_USER=cellglen):"
+  echo "       SERVICE_USER=cellglen"
+  echo "       sudo \"${root_cellglen}\" up --user \"\$SERVICE_USER\" --preset python"
   echo ""
-  echo "  Or run each step explicitly:"
+  echo "  Or run each step explicitly (run init/doctor/template build as the dedicated non-root service user):"
   echo "  ${step}. Fetch and SHA-256 verify pinned Firecracker and FUSE guest kernel:"
   echo "       sudo \"${root_cellglen}\" artifacts fetch --out /opt/cellglen"
   step=$((step + 1))
@@ -228,12 +229,12 @@ print_next_steps() {
   echo "  ${step}. Provision host privileges, delegated cgroup v2, sudoers (vmm-helper ONLY), and /etc/cellglen/vmm-helper.json:"
   echo "       sudo \"${root_cellglen}\" host setup --dir \"\$HOME/cellglen-local\" --install-systemd"
   step=$((step + 1))
-  echo "  ${step}. Verify host readiness and build your first pristine Firecracker template:"
+  echo "  ${step}. Verify host readiness and capture your first Firecracker template using an administrator-prepared --rootfs ext4 image:"
   echo "       \"${bin_dir}/cellglen\" doctor --dir \"\$HOME/cellglen-local\""
   if [[ "$has_envd" == "1" ]]; then
-    echo "       \"${bin_dir}/cellglen\" template build --preset base --out \"\$HOME/cellglen-local/templates/base\" --source \"${share_dir}/fc-template\" --helper \"${helper_path}\""
+    echo "       \"${bin_dir}/cellglen\" template build --preset python --rootfs /path/to/rootfs.ext4 --out \"\$HOME/cellglen-local/templates/python\" --helper \"${helper_path}\""
   else
-    echo "       \"${bin_dir}/cellglen\" template build --preset base --out \"\$HOME/cellglen-local/templates/base\" --source \"${share_dir}/fc-template\" --helper \"${helper_path}\" --envd /opt/cellglen/envd"
+    echo "       \"${bin_dir}/cellglen\" template build --preset python --rootfs /path/to/rootfs.ext4 --out \"\$HOME/cellglen-local/templates/python\" --helper \"${helper_path}\" --envd /opt/cellglen/envd"
   fi
   step=$((step + 1))
   echo "  ${step}. Start single-host controller:"
@@ -421,7 +422,7 @@ if [[ "$dry_run" == "1" ]]; then
   if [[ "$has_envd" == "1" ]]; then
     echo "  install -m 0755 $source_dir/share/cellglen/envd -> $share_dir/envd"
   fi
-  for doc in LICENSE NOTICE; do
+  for doc in LICENSE NOTICE THIRD_PARTY_NOTICES.txt; do
     if [[ -f "$source_dir/$doc" && ! -L "$source_dir/$doc" ]]; then
       echo "  install -m 0644 $source_dir/$doc -> $share_dir/$doc"
     fi
@@ -441,7 +442,7 @@ done
 if [[ "$has_envd" == "1" ]]; then
   install -m 0755 "$source_dir/share/cellglen/envd" "$share_dir/envd"
 fi
-for doc in LICENSE NOTICE; do
+for doc in LICENSE NOTICE THIRD_PARTY_NOTICES.txt; do
   if [[ -f "$source_dir/$doc" && ! -L "$source_dir/$doc" ]]; then
     install -m 0644 "$source_dir/$doc" "$share_dir/$doc"
   fi
