@@ -63,19 +63,7 @@ Diagram sources and their generated light/dark SVGs live together in `docs/diagr
 
 Regeneration is optional. Install the tools into a temporary directory and use your installed Chromium with its sandbox enabled.
 
-For the README architecture diagram, use `docs/scripts/render-readme-architecture.mjs`. It combines the Mermaid source with the local icon definitions in `docs/diagrams/readme-architecture-icons.mjs`. The README displays the generated SVGs using a `<picture>` element with a light fallback. From the repository root:
-
-```sh
-(
-  set -eu
-  tools=$(mktemp -d)
-  trap 'rm -rf -- "$tools"' EXIT
-  npm install --prefix "$tools" --ignore-scripts --no-audit --no-fund --no-package-lock \
-    mermaid@11.12.0 puppeteer-core@23.11.1
-  node docs/scripts/render-readme-architecture.mjs \
-    --tools-dir "$tools/node_modules" --browser /usr/bin/chromium-browser
-)
-```
+The root `README.md` uses standalone light/dark SVGs under `docs/public/readme/` (`hero`, `benchmarks`, and `architecture`), displayed with `<picture>` and a light fallback. The legacy Mermaid renderer in `docs/scripts/render-readme-architecture.mjs` remains available if regenerating `docs/diagrams/readme-architecture-*.svg`.
 
 For ordinary article flow diagrams, install Mermaid CLI into an isolated temporary directory:
 

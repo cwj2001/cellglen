@@ -21,9 +21,9 @@
 
 ## Why CellGlen
 
-- **Self-hosted without Kubernetes:** Start on one Linux host with SQLite, or scale across execution nodes with PostgreSQL (no live sandbox table in PostgreSQL) and an optional standalone data gateway.
-- **Default-deny networking & host-side secrets:** Outbound traffic is denied by default in kernel `nftables`. Grant selected destinations and inject approved HTTPS credentials on the host—no per-sandbox sidecar containers and no raw API keys in guest configuration.
-- **Pause, snapshot, and restore:** Pause or hibernate sandboxes and resume them on their owning node with the same ID, or restore full local snapshots and S3 checkpoints into new sandboxes.
+- **Self-hosted without Kubernetes:** Start on one Linux host with SQLite, or scale across KVM execution nodes with PostgreSQL (zero live sandbox rows in PostgreSQL) and an optional standalone data gateway.
+- **Default-deny egress & host-side secrets:** Outbound traffic is blocked by default in kernel `nftables`. Allow specific destinations and inject approved HTTPS credentials on the host via [egress policy](docs/guides/egress.md) and [credential brokering](docs/guides/credentials.md) (`/secrets` vault or operator routes)—no per-sandbox sidecars and no raw API keys in guest config.
+- **Pause, hibernate, and restore:** Pause or hibernate sandboxes and resume them with the same ID on their owning node, or restore local snapshots and S3 checkpoints into new sandboxes.
 
 ## Benchmark highlights
 
@@ -36,15 +36,14 @@
   </a>
 </p>
 
-See [benchmarks and sizing](docs/operations/benchmarks.md) for full hardware setups, concurrency tables, failure rates, and caveats, or [`validation/benchmarks/`](validation/benchmarks/README.md) for destructive benchmark harnesses intended for disposable test deployments.
+Full hardware profiles, concurrency tables, and caveats live in [benchmarks and sizing](docs/operations/benchmarks.md) (destructive harnesses: [`validation/benchmarks/`](validation/benchmarks/README.md)).
 
-## Single-host quickstart
+## Quick start
 
-Requires an `x86_64` Linux bare-metal host (recommended for high density) or a VM with nested KVM enabled, plus `systemd`, cgroup v2, `ip`, `nftables` with `destroy` support, Docker or Podman for template builds, and at least 8 GiB effective memory. See [Single-host install](docs/getting-started/installation.md) for full prerequisites, [Host jail invariants](docs/getting-started/installation.md#host-jail-invariants), and [Build from source](docs/getting-started/installation.md#build-from-source).
+> [!NOTE]
+> Requires `x86_64` Linux with `/dev/kvm`, 8 GiB+ RAM, `systemd`, cgroup v2, `nftables` (`destroy`), and Docker/Podman. `cellglen up` writes `/etc/sudo.conf` (use manual `host setup --skip-sudoers` on IP-based sudoers hosts) and needs `/dev/kvm` read/write for jailed Firecracker UIDs — see [Single-host install](docs/getting-started/installation.md) and [Host jail invariants](docs/getting-started/installation.md#host-jail-invariants).
 
-Before running `cellglen up`, note that it writes host-wide `/etc/sudo.conf` (`Set probe_interfaces false`, not skipped by `up`—hosts with IP-based sudoers rules should use the manual setup with `host setup --skip-sudoers`), and jailed Firecracker UIDs need `/dev/kvm` read/write access in addition to `$SERVICE_USER`.
-
-Run as an administrator with `SERVICE_USER` set to a dedicated non-root account:
+**1. Install and bootstrap a single host** (as an administrator, with `SERVICE_USER` set to a dedicated non-root account):
 
 ```sh
 (
@@ -60,13 +59,7 @@ Run as an administrator with `SERVICE_USER` set to a dedicated non-root account:
 )
 ```
 
-As `$SERVICE_USER`, run `cellglen template list` to verify `python` is ready. For multi-template catalogs, see [Templates](docs/guides/templates.md#multiple-templates-on-one-node).
-
-## Use with official E2B SDKs
-
-Both snippets assume an explicit `client` bound to your CellGlen `apiUrl`, `sandboxUrl`, `apiKey`, and deployment CA (with retries disabled). See [Your first sandbox](docs/getting-started/quickstart.md) and the complete runnable clients ([Python sync](docs/examples/first-sandbox.py), [Python async](docs/examples/first-sandbox-async.py), [JavaScript](docs/examples/first-sandbox.mjs)) for connection setup and CA trust.
-
-**Python** (`pip install e2b==2.55.0`, set `E2B_CONNECTION_RETRIES=0` before importing `e2b`):
+**2. Run a sandbox with the official E2B SDK** (`pip install e2b==2.55.0`, `E2B_CONNECTION_RETRIES=0`, explicit CellGlen `client` with deployment CA from [Your first sandbox](docs/getting-started/quickstart.md)):
 
 ```python
 sandbox = client.Sandbox.create(template="python", timeout=300, retries=0)
@@ -76,7 +69,8 @@ finally:
     client.Sandbox.kill(sandbox.sandbox_id)
 ```
 
-**JavaScript / TypeScript** (`npm install e2b@2.55.0`, Node.js 22+):
+<details>
+<summary>JavaScript / TypeScript example (<code>npm install e2b@2.55.0</code>, Node.js 22+)</summary>
 
 ```js
 const sandbox = await client.Sandbox.create('python', { timeoutMs: 300_000, retries: 0 })
@@ -87,26 +81,26 @@ try {
 }
 ```
 
-Do not replay ordinary creates after a lost reply; see [uncertain-outcome recovery](docs/reference/limits.md#handling-timeouts-and-uncertain-outcomes) and [SDK compatibility](docs/reference/compatibility.md).
+</details>
 
-## Brokered API credentials
-
-Store secrets in the write-only `/secrets` vault for `network.rules`, or configure named operator routes backed by private host files. Both require an explicit node egress ceiling; see [credential brokering](docs/guides/credentials.md), [egress policy](docs/guides/egress.md), and [security boundaries](docs/operations/security.md#brokered-api-credentials).
+Runnable clients: [Python sync](docs/examples/first-sandbox.py) · [Python async](docs/examples/first-sandbox-async.py) · [JavaScript](docs/examples/first-sandbox.mjs). Do not replay ordinary creates after a lost reply ([uncertain-outcome recovery](docs/reference/limits.md#handling-timeouts-and-uncertain-outcomes) · [SDK compatibility](docs/reference/compatibility.md)).
 
 ## How it works
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/readme-architecture-dark.svg">
-    <img src="docs/diagrams/readme-architecture-light.svg" width="380" alt="The controller uses SQLite or PostgreSQL for policy and routes management requests to the execution node. Sandbox I/O reaches that node through the controller proxy or an optional data gateway. Execution nodes run Firecracker microVMs and own guest execution and recovery state.">
-  </picture>
+  <a href="docs/concepts/architecture.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/public/readme/architecture-dark.svg">
+      <img src="docs/public/readme/architecture-light.svg" width="100%" alt="CellGlen architecture: applications send management requests to apiUrl on the controller (backed by SQLite or PostgreSQL for policy only) and sandbox I/O to sandboxUrl via the controller proxy or standalone data-gateway. Both paths reach the owning Linux KVM execution node, which runs jailed Firecracker microVMs through vmm-helper and enforces default-deny nftables egress and host-side HTTPS credential brokering.">
+    </picture>
+  </a>
 </p>
 
-The controller handles management requests and placement; execution nodes run jailed Firecracker microVMs through `vmm-helper` and own guest lifetimes, resources, and `cellglen-envd` traffic (directly via the controller proxy or an optional standalone `data-gateway`). See [Architecture](docs/concepts/architecture.md) and [Project status and limits](docs/reference/limits.md).
+See [Architecture](docs/concepts/architecture.md) for single-host vs. cluster topologies, state ownership, and [project status and limits](docs/reference/limits.md).
 
 ## Further reading
 
-- [Architecture](docs/concepts/architecture.md), [CLI reference](docs/reference/cli.md), and [HTTP API](docs/reference/api.md)
+- [CLI reference](docs/reference/cli.md), [HTTP API](docs/reference/api.md), and [Security boundaries](docs/operations/security.md)
 - [Isolation and credential-brokering demo](examples/zero-trust-demo/README.md)
 - [Contributing](CONTRIBUTING.md) and [Security policy](SECURITY.md)
 
