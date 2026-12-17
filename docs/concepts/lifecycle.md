@@ -10,9 +10,8 @@ For exact per-method JS and Python E2B SDK coverage, see [compatibility](../refe
 
 Your application submits a template ID and can specify a lifetime, storage selection, and egress policy. The controller selects an eligible execution node. On success, the response includes the `sandboxID` and its secret `envdAccessToken`.
 
-<p class="docs-diagram" tabindex="0">
-  <img src="../diagrams/lifecycle-outcomes-light.svg#gh-light-mode-only" alt="Creation can succeed, be refused, or leave the result uncertain. An unusable response does not prove the sandbox was never started. Inspect the original request instead of creating a replacement." />
-  <img src="../diagrams/lifecycle-outcomes-dark.svg#gh-dark-mode-only" alt="Creation can succeed, be refused, or leave the result uncertain. An unusable response does not prove the sandbox was never started. Inspect the original request instead of creating a replacement." />
+<p class="docs-diagram docs-diagram-figure" tabindex="0">
+  <img src="../public/diagrams/lifecycle-outcomes.webp" width="1400" height="788" alt="Creation can succeed, be refused, or leave the result uncertain. An unusable response does not prove the sandbox was never started. Inspect the original request instead of creating a replacement." loading="lazy" />
 </p>
 
 Sandbox details and lists expose `running`, `paused`, `hibernated`, and `remote-hibernated` states, not outstanding or removed sandboxes. Use diagnostics for uncertain operations.
@@ -45,9 +44,8 @@ Create, connect, restore, and resume responses include `envdAccessToken`. Keep t
 
 A transport timeout is not a cancellation guarantee. The same SDK option name, `timeoutMs` (`timeout` in Python), means different things on sandbox, process start, and process attach calls.
 
-<p class="docs-diagram" tabindex="0">
-  <img src="../diagrams/timeout-scopes-light.svg#gh-light-mode-only" alt="Ending a client wait, terminating a guest process, and removing a sandbox are separate actions." />
-  <img src="../diagrams/timeout-scopes-dark.svg#gh-dark-mode-only" alt="Ending a client wait, terminating a guest process, and removing a sandbox are separate actions." />
+<p class="docs-diagram docs-diagram-figure" tabindex="0">
+  <img src="../public/diagrams/timeout-scopes.webp" width="1400" height="933" alt="Ending a client wait, terminating a guest process, and removing a sandbox are separate actions." loading="lazy" />
 </p>
 
 | Deadline | Where it is set | Effect |

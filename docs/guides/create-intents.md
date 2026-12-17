@@ -4,9 +4,8 @@ A lost response to `POST /v2/sandboxes` (also used by SDK `Sandbox.create()`) do
 
 ## How recovery works
 
-<p class="docs-diagram" tabindex="0">
-  <img src="../diagrams/create-intent-recovery-light.svg#gh-light-mode-only" alt="A saved full intent is submitted once. A received descriptor is queried with GET; a completely lost reply is recovered with the identical saved POST. Both routes observe the same owner and operation before returning an outcome, without inventing a new key or sandbox." />
-  <img src="../diagrams/create-intent-recovery-dark.svg#gh-dark-mode-only" alt="A saved full intent is submitted once. A received descriptor is queried with GET; a completely lost reply is recovered with the identical saved POST. Both routes observe the same owner and operation before returning an outcome, without inventing a new key or sandbox." />
+<p class="docs-diagram docs-diagram-figure" tabindex="0">
+  <img src="../public/diagrams/create-intent-recovery.webp" width="1400" height="933" alt="A saved full intent is submitted once. A received descriptor is queried with GET; a completely lost reply is recovered with the identical saved POST. Both routes observe the same owner and operation before returning an outcome, without inventing a new key or sandbox." loading="lazy" />
 </p>
 
 1. **Save the request:** Keep the full intent JSON (`version`, `clusterId`, `owner`, `key`, `spec`) in a private regular file with mode `0600`.

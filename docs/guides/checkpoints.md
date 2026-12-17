@@ -56,14 +56,12 @@ The CLI saves private receipts before mutations and writes access tokens to `060
 
 ## How capture and restore work
 
-<p class="docs-diagram" tabindex="0">
-  <img src="../diagrams/full-checkpoint-restore-light.svg#gh-light-mode-only" alt="CellGlen saves a full snapshot and then continues the source sandbox. Restoring locally or from the shared store creates a new sandbox ID and token. External datasets require separate backups." />
-  <img src="../diagrams/full-checkpoint-restore-dark.svg#gh-dark-mode-only" alt="CellGlen saves a full snapshot and then continues the source sandbox. Restoring locally or from the shared store creates a new sandbox ID and token. External datasets require separate backups." />
+<p class="docs-diagram docs-diagram-figure" tabindex="0">
+  <img src="../public/diagrams/full-checkpoint-restore.webp" width="1400" height="788" alt="CellGlen saves a full snapshot and then continues the source sandbox. Restoring locally or from the shared store creates a new sandbox ID and token. External datasets require separate backups." loading="lazy" />
 </p>
 
-<p class="docs-diagram docs-diagram-compact" tabindex="0">
-  <img src="../diagrams/capture-restore-timeline-light.svg#gh-light-mode-only" alt="The source changes after capture. A restore starts from the captured state in a new sandbox, while external data remains separate." />
-  <img src="../diagrams/capture-restore-timeline-dark.svg#gh-dark-mode-only" alt="The source changes after capture. A restore starts from the captured state in a new sandbox, while external data remains separate." />
+<p class="docs-diagram docs-diagram-figure" tabindex="0">
+  <img src="../public/diagrams/capture-restore-timeline.webp" width="1400" height="933" alt="The source changes after capture. A restore starts from the captured state in a new sandbox, while external data remains separate." loading="lazy" />
 </p>
 
 Capture freezes the guest, copies the private disk and saves RAM/VM state, then resumes the source. External `/dataset` objects are **not** included ([backup and recovery](../operations/backup-and-recovery.md)).

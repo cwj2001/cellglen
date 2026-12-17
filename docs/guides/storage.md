@@ -8,9 +8,8 @@ Operators can also configure a read-only S3 dataset at `/dataset`. Applications 
 
 ## Data boundaries
 
-<p class="docs-diagram" tabindex="0">
-  <img src="../diagrams/storage-boundaries-light.svg#gh-light-mode-only" alt="The application selects a configured binding or explicit none. A binding supplies trusted TLS and credentials to a read-only guest dataset mount backed by external S3. Private guest disk remains a separate working area; none provides no business S3 mount or credentials." />
-  <img src="../diagrams/storage-boundaries-dark.svg#gh-dark-mode-only" alt="The application selects a configured binding or explicit none. A binding supplies trusted TLS and credentials to a read-only guest dataset mount backed by external S3. Private guest disk remains a separate working area; none provides no business S3 mount or credentials." />
+<p class="docs-diagram docs-diagram-figure" tabindex="0">
+  <img src="../public/diagrams/storage-boundaries.webp" width="1400" height="788" alt="The application selects a configured binding or explicit none. A binding supplies trusted TLS and credentials to a read-only guest dataset mount backed by external S3. Private guest disk remains a separate working area; none provides no business S3 mount or credentials." loading="lazy" />
 </p>
 
 - **Private guest files:** Export results to your application host before deleting the sandbox. A [full snapshot](checkpoints.md) can retain the VM's private disk and RAM, but neither the private disk nor `/tmp` is a durable workspace on its own.

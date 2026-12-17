@@ -1,9 +1,0 @@
-flowchart TD
-    accTitle: Caller waiting is not process or sandbox lifetime
-    accDescr: Conceptual scopes, not API states. A caller timeout, abort or stream disconnect can end waiting while the original guest process continues. Terminating that process is separate from sandbox removal. Explicit sandbox deletion or effective expiry enters owned removal and cleanup; a stream ending is not cleanup proof.
-    wait["Caller waits on<br/>original process"] --> ended["Wait timeout, abort<br/>or disconnect"]
-    ended --> alive["Caller stopped waiting<br/>Process may continue"]
-    alive --> kill["If needed, terminate<br/>original process"]
-    kill --> check["Check process settlement<br/>Sandbox may still exist"]
-    alive --> lifetime["Sandbox: explicit delete<br/>or effective expiry"]
-    lifetime --> cleanup["Owned sandbox removal<br/>Inspect uncertain cleanup"]

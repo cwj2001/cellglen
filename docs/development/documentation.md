@@ -63,45 +63,8 @@ Published documentation pages display static images only — the site never load
 
 Choose the asset format based on the figure:
 
-- **Article architecture & workflow illustrations (preferred for new figures)**: store optimized Retina WebP files (`<= 1400 px` wide, clean off-white canvas, concise high-contrast labels, visually verified for spelling) in `docs/public/diagrams/<name>.webp` (or `docs/public/concepts/` for concept cards) and wrap them in `<p class="docs-diagram docs-diagram-figure" tabindex="0">` with explicit `width`, `height`, `loading="lazy"`, and descriptive `alt` text.
+- **Architecture & workflow diagrams**: store optimized Retina WebP files (`<= 1400 px` wide, clean off-white canvas, concise high-contrast labels, visually verified for spelling and arrow routing) in `docs/public/diagrams/<name>.webp` (or `docs/public/concepts/` for concept cards). Wrap article diagrams in `<p class="docs-diagram docs-diagram-figure" tabindex="0">` with explicit `width`, `height`, `loading="lazy"`, and descriptive `alt` text.
 - **Data-dense cards & README hero visuals**: store bespoke light/dark SVGs in `docs/public/readme/` (`hero`, `benchmarks`, `architecture`) so numeric baselines stay exact and crisp in both themes. Display pairs in docs with `#gh-light-mode-only` / `#gh-dark-mode-only` inside `p.docs-diagram.docs-diagram-compact` (and `<picture>` with a light fallback in the root `README.md`).
-- **Existing Mermaid flowcharts (legacy maintenance)**: the 14 existing `.mmd` sources and their generated `-light.svg` / `-dark.svg` pairs remain in `docs/diagrams/`. Prefer WebP illustrations or bespoke SVGs for new diagrams; keep the `.mmd` workflow below only when updating those existing files.
-
-<details>
-<summary>Regenerating legacy Mermaid diagrams in docs/diagrams/</summary>
-
-Install the pinned Mermaid CLI into a temporary directory and point `puppeteer.json` at your installed Chromium with its sandbox enabled:
-
-```sh
-DIAGRAM_TOOLS="$(mktemp -d)"
-PUPPETEER_SKIP_DOWNLOAD=true npm install --prefix "$DIAGRAM_TOOLS" \
-  --ignore-scripts --no-audit --no-fund --save-exact \
-  @mermaid-js/mermaid-cli@11.12.0 mermaid@11.12.0 puppeteer@23.11.1
-MMDC="$DIAGRAM_TOOLS/node_modules/.bin/mmdc"
-cat > "$DIAGRAM_TOOLS/puppeteer.json" <<'EOF'
-{
-  "executablePath": "/usr/bin/chromium-browser",
-  "headless": true
-}
-EOF
-```
-
-From the repository root, regenerate the changed source in both themes:
-
-```sh
-"$MMDC" -i docs/diagrams/configuration-map.mmd \
-  -o docs/diagrams/configuration-map-light.svg \
-  -c docs/diagrams/light.json -p "$DIAGRAM_TOOLS/puppeteer.json" \
-  -b transparent -I cellglen-guide-light
-"$MMDC" -i docs/diagrams/configuration-map.mmd \
-  -o docs/diagrams/configuration-map-dark.svg \
-  -c docs/diagrams/dark.json -p "$DIAGRAM_TOOLS/puppeteer.json" \
-  -b transparent -I cellglen-guide-dark
-```
-
-Keep each `.mmd` source authoritative (`accTitle`, `accDescr`, short labels, `<br/>` line breaks only; no links or arbitrary HTML) and wrap pairs in `p.docs-diagram` (or `p.docs-diagram docs-diagram-compact` for narrow diagrams) using `#gh-light-mode-only` and `#gh-dark-mode-only`. The legacy `docs/scripts/render-readme-architecture.mjs` script remains available if regenerating `docs/diagrams/readme-architecture-*.svg`.
-
-</details>
 
 After adding or updating any diagram, run the normal documentation checks (`check` and dual-base `check:built`) and visually inspect the rendered image in both light and dark themes and at narrow widths. Keep essential safety instructions outside collapsed sections; long complete clients and advanced reference details may use `<details>`.
 

@@ -60,9 +60,8 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 
 ## Sandbox management routes
 
-<p class="docs-diagram" tabindex="0">
-  <img src="../diagrams/lifecycle-outcomes-light.svg#gh-light-mode-only" alt="An ordinary create request can yield an SDK-ready response, confirmed nonacceptance, or an unresolved outcome. Descriptor refusal after accepted execution is not nonacceptance. Inspect original work after uncertainty; explicitly delete an owned ready sandbox when finished or let its effective expiry enter removal." />
-  <img src="../diagrams/lifecycle-outcomes-dark.svg#gh-dark-mode-only" alt="An ordinary create request can yield an SDK-ready response, confirmed nonacceptance, or an unresolved outcome. Descriptor refusal after accepted execution is not nonacceptance. Inspect original work after uncertainty; explicitly delete an owned ready sandbox when finished or let its effective expiry enter removal." />
+<p class="docs-diagram docs-diagram-figure" tabindex="0">
+  <img src="../public/diagrams/lifecycle-outcomes.webp" width="1400" height="788" alt="An ordinary create request can yield an SDK-ready response, confirmed nonacceptance, or an unresolved outcome. Descriptor refusal after accepted execution is not nonacceptance. Inspect original work after uncertainty; explicitly delete an owned ready sandbox when finished or let its effective expiry enter removal." loading="lazy" />
 </p>
 
 | Method & Path | Request | Success |
