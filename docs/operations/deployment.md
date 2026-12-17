@@ -4,8 +4,9 @@ After [single-host installation](../getting-started/installation.md) or [cluster
 
 ## Startup flow
 
-<p class="docs-diagram docs-diagram-figure" tabindex="0">
-  <img src="../public/diagrams/deployment-checks.webp" width="1400" height="933" alt="Prepare identities and persistent stores, start nodes then controller then optional gateway, and check HTTPS liveness, current node admission, and the owned guest data path before opening admission." loading="lazy" />
+<p class="docs-diagram docs-diagram-svg" tabindex="0">
+  <img src="../public/diagrams/deployment-checks-light.svg#gh-light-mode-only" alt="Prepare identities and persistent stores, start nodes then controller then optional gateway, and check HTTPS liveness, current node admission, and the owned guest data path before opening admission." />
+  <img src="../public/diagrams/deployment-checks-dark.svg#gh-dark-mode-only" alt="Prepare identities and persistent stores, start nodes then controller then optional gateway, and check HTTPS liveness, current node admission, and the owned guest data path before opening admission." />
 </p>
 
 *Startup is a sequence of independent checks, not a single `/healthz` ping. Keep external traffic closed until all three checks pass.*

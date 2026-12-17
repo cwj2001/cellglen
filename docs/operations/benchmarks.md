@@ -6,7 +6,7 @@ Benchmark harnesses live in [`validation/benchmarks/`](https://github.com/cwj200
 
 ## Summary of observed development results
 
-<p class="docs-diagram docs-diagram-compact" tabindex="0">
+<p class="docs-diagram docs-diagram-svg" tabindex="0">
   <img src="../public/readme/benchmarks-light.svg#gh-light-mode-only" alt="CellGlen v0.1.0 measured development baselines across bare-metal active density, data-plane throughput, dual-worker scaling, 24-hour soak, and 20-minute HA chaos" />
   <img src="../public/readme/benchmarks-dark.svg#gh-dark-mode-only" alt="CellGlen v0.1.0 measured development baselines across bare-metal active density, data-plane throughput, dual-worker scaling, 24-hour soak, and 20-minute HA chaos" />
 </p>

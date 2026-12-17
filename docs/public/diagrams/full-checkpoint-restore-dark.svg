@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 310" role="img" aria-labelledby="title description">
+  <title id="title">Full capture and new-identity restore</title>
+  <desc id="description">Capture saves live RAM and private disk and thaws the source sandbox. Restore locally or from a published shared checkpoint to create a new sandbox ID and token; external S3 datasets are outside capture and need separate backups.</desc>
+
+  <rect x="0.5" y="0.5" width="999" height="309" rx="14" fill="#0F1724" stroke="#3B5272"/>
+
+  <g font-family="Segoe UI,-apple-system,Helvetica Neue,Arial,sans-serif">
+    <text x="28" y="34" font-size="13" font-weight="700" letter-spacing="0.6" fill="#94BAFF">CHECKPOINT &amp; RESTORE</text>
+    <text x="972" y="34" font-size="12" text-anchor="end" fill="#ACBDD6">Full RAM and private disk capture; every restore creates a new SID and token</text>
+    <line x1="28" y1="48" x2="972" y2="48" stroke="#3B5272" stroke-width="1"/>
+    <g transform="translate(28, 122)">
+      <rect width="166" height="94" rx="10" fill="#162235" stroke="#3B5272"/>
+      <rect x="14" y="0" width="46" height="3.5" rx="1.75" fill="#94BAFF"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#94BAFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1" y="2" width="16" height="13" rx="2" fill="#1D2F4A"/><path d="M5 7l3 2.5L5 12M10 12h3.5" stroke="#E8F0FF" stroke-width="1.35"/></g>
+      <text x="36" y="25.5" font-size="12.8" font-weight="700" fill="#E8F0FF">Source Sandbox</text>
+      <text x="14" y="44.0" font-size="11.2" fill="#E8F0FF">Quiesce guest if</text>
+      <text x="14" y="61.5" font-size="10.7" fill="#ACBDD6">consistency needed</text>
+    </g>
+    <g transform="translate(250, 114)">
+      <rect width="184" height="110" rx="10" fill="#162235" stroke="#486898" stroke-width="1.25"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#94BAFF"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#94BAFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="14" height="11" rx="2" fill="#1D2F4A"/><circle cx="9" cy="9.5" r="2.8"/><path d="M6.5 4 7.5 2.2h3L11.5 4"/></g>
+      <text x="36" y="25.5" font-size="12.8" font-weight="700" fill="#E8F0FF">Full Snapshot</text>
+      <text x="14" y="43.0" font-size="11.2" fill="#E8F0FF">Live RAM + private disk</text>
+      <text x="14" y="59.5" font-size="10.7" fill="#ACBDD6">Complete graph retained</text>
+      <text x="14" y="76.0" font-size="10.7" font-weight="600" fill="#94BAFF">Source sandbox thaws</text>
+    </g>
+    <g transform="translate(494, 126)">
+      <rect width="214" height="86" rx="10" fill="#162235" stroke="#3B5272"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#94BAFF"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#94BAFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 14h8a3.2 3.2 0 0 0 .5-6.35A4.6 4.6 0 0 0 5.2 6.8 3.3 3.3 0 0 0 5.5 14Z" fill="#1D2F4A"/></g>
+      <text x="36" y="25.5" font-size="12.2" font-weight="700" fill="#E8F0FF">Committed Checkpoint</text>
+      <text x="14" y="44.0" font-size="11.2" fill="#E8F0FF">Shared object store</text>
+      <text x="14" y="61.5" font-size="10.7" fill="#ACBDD6">Complete graph + receipt</text>
+    </g>
+    <g transform="translate(774, 66)">
+      <rect width="198" height="96" rx="10" fill="#122B2D" stroke="#5EEAD4" stroke-width="1.25"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#5EEAD4"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#5EEAD4" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 1.5 16.5 5.5v7L9 16.5 1.5 12.5v-7Z" fill="#1D2F4A"/><path d="m1.5 5.5 7.5 4 7.5-4M9 9.5v7"/></g>
+      <text x="36" y="25.5" font-size="12.8" font-weight="700" fill="#E8F0FF">New Sandbox</text>
+      <text x="14" y="43.0" font-size="10.7" font-weight="600" fill="#5EEAD4">New SID + new token</text>
+      <text x="14" y="59.5" font-size="11.2" fill="#E8F0FF">Restored RAM &amp; disk</text>
+      <text x="14" y="76.0" font-size="10.7" fill="#ACBDD6">Reapply egress/grants</text>
+    </g>
+    <g transform="translate(774, 196)">
+      <rect width="198" height="78" rx="10" fill="#2B2018" stroke="#7A4D2A" stroke-dasharray="4 3"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#FDBA74"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#FDBA74" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 2 16.5 15H1.5Z" fill="#1D2F4A"/><path d="M9 7v3.6M9 13v.3"/></g>
+      <text x="36" y="25.5" font-size="12.5" font-weight="700" fill="#E8F0FF">External /dataset</text>
+      <text x="14" y="44.0" font-size="11.2" fill="#E8F0FF">Excluded from capture</text>
+      <text x="14" y="61.5" font-size="10.7" fill="#ACBDD6">Needs separate S3 backup</text>
+    </g>
+    <line x1="194" y1="169" x2="242" y2="169" stroke="#94BAFF" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="241,164.8 250,169 241,173.2" fill="#94BAFF"/>
+    <text x="222.0" y="161.0" font-size="10.5" font-weight="600" text-anchor="middle" fill="#94BAFF">Capture</text>
+    <line x1="434" y1="169" x2="486" y2="169" stroke="#94BAFF" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="485,164.8 494,169 485,173.2" fill="#94BAFF"/>
+    <text x="464.0" y="161.0" font-size="10.5" font-weight="600" text-anchor="middle" fill="#94BAFF">Publish</text>
+    <path d="M 342 114 V 96 Q 342 90 348 90 H 766" fill="none" stroke="#5EEAD4" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="765,85.8 774,90 765,94.2" fill="#5EEAD4"/>
+    <text x="560" y="82" font-size="10.5" font-weight="600" text-anchor="middle" fill="#5EEAD4">Local restore</text>
+    <path d="M 708 169 H 736 Q 742 169 742 163 V 136 Q 742 130 748 130 H 766" fill="none" stroke="#94BAFF" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="765,125.8 774,130 765,134.2" fill="#94BAFF"/>
+    <text x="742" y="118" font-size="10.5" font-weight="600" text-anchor="middle" fill="#94BAFF">Receiver</text>
+    <path d="M 342 224 V 230 Q 342 236 348 236 H 766" fill="none" stroke="#FDBA74" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4 3"/>
+    <polygon points="765,231.8 774,236 765,240.2" fill="#FDBA74"/>
+    <text x="560" y="252" font-size="10.5" font-weight="600" text-anchor="middle" fill="#FDBA74">Not captured</text>
+    <text x="28" y="295" font-size="11.5" fill="#ACBDD6">Captures may hold sensitive guest memory or files; restored sandboxes never inherit prior egress or credential grants.</text>
+  </g>
+</svg>

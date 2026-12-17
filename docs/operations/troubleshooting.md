@@ -6,8 +6,9 @@ Start with `cellglen doctor`, `cellglen service status` / `logs`, `cellglen node
 
 ## Choose the recovery route
 
-<p class="docs-diagram docs-diagram-figure" tabindex="0">
-  <img src="../public/diagrams/recovery-path.webp" width="1400" height="933" alt="Observe an unknown outcome using the same ID and preserve the original state. For metadata recovery, restart within the same boot or replace the node. To recover guest state, restore a published checkpoint to a new sandbox ID and token." loading="lazy" />
+<p class="docs-diagram docs-diagram-svg" tabindex="0">
+  <img src="../public/diagrams/recovery-path-light.svg#gh-light-mode-only" alt="Observe an unknown outcome using the same ID and preserve the original state. For metadata recovery, restart within the same boot or replace the node. To recover guest state, restore a published checkpoint to a new sandbox ID and token." />
+  <img src="../public/diagrams/recovery-path-dark.svg#gh-dark-mode-only" alt="Observe an unknown outcome using the same ID and preserve the original state. For metadata recovery, restart within the same boot or replace the node. To recover guest state, restore a published checkpoint to a new sandbox ID and token." />
 </p>
 
 1. **Known failure before acceptance** (for example `400`, `401`, `403`, or typed `501` unconfigured store): fix the input, credentials, or prerequisite before submitting a new authorized request.

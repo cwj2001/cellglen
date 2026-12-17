@@ -63,10 +63,10 @@ Published documentation pages display static images only — the site never load
 
 Choose the asset format based on the figure:
 
-- **Architecture & workflow diagrams**: store optimized Retina WebP files (`<= 1400 px` wide, clean off-white canvas, concise high-contrast labels, visually verified for spelling and arrow routing) in `docs/public/diagrams/<name>.webp` (or `docs/public/concepts/` for concept cards). Wrap article diagrams in `<p class="docs-diagram docs-diagram-figure" tabindex="0">` with explicit `width`, `height`, `loading="lazy"`, and descriptive `alt` text.
-- **Data-dense cards & README hero visuals**: store bespoke light/dark SVGs in `docs/public/readme/` (`hero`, `benchmarks`, `architecture`) so numeric baselines stay exact and crisp in both themes. Display pairs in docs with `#gh-light-mode-only` / `#gh-dark-mode-only` inside `p.docs-diagram.docs-diagram-compact` (and `<picture>` with a light fallback in the root `README.md`).
+- **Architecture, workflow, and benchmark diagrams (light & dark SVG pairs)**: store clean vector SVG pairs matching the `README` design system (`1000 px` viewBox, `1 px` borders, accent bars, crisp linear icons, native light and dark palettes) under `docs/public/diagrams/<name>-{light,dark}.svg` (or `docs/public/readme/` for root README hero/architecture/benchmarks visuals). Wrap article pairs in `<p class="docs-diagram docs-diagram-svg" tabindex="0">` with `#gh-light-mode-only` / `#gh-dark-mode-only` fragments and meaningful `alt` text (root `README.md` uses `<picture>` with a light fallback).
+- **Text-free concept illustrations**: store small 3D/isometric concept cards as WebP under `docs/public/concepts/`.
 
-After adding or updating any diagram, run the normal documentation checks (`check` and dual-base `check:built`) and visually inspect the rendered image in both light and dark themes and at narrow widths. Keep essential safety instructions outside collapsed sections; long complete clients and advanced reference details may use `<details>`.
+After adding or updating any diagram, run the normal documentation checks (`check` and dual-base `check:built`) and visually inspect both light and dark themes to verify spacing, contrast, and text alignment. Keep essential safety instructions outside collapsed sections; long complete clients and advanced reference details may use `<details>`.
 
 ## Where content belongs
 

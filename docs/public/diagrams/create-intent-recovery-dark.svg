@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 310" role="img" aria-labelledby="title description">
+  <title id="title">Recover one saved create intent</title>
+  <desc id="description">Save the full owner, key, and spec before POST. With a saved descriptor, GET observes the operation read-only; with no reply, reentering the identical POST queries that identity first and submits only after confirmed absence.</desc>
+
+  <rect x="0.5" y="0.5" width="999" height="309" rx="14" fill="#0F1724" stroke="#3B5272"/>
+
+  <g font-family="Segoe UI,-apple-system,Helvetica Neue,Arial,sans-serif">
+    <text x="28" y="34" font-size="13" font-weight="700" letter-spacing="0.6" fill="#94BAFF">CREATE INTENT RECOVERY</text>
+    <text x="972" y="34" font-size="12" text-anchor="end" fill="#ACBDD6">Persist owner, key, and spec before POST; never invent a new key after a lost reply</text>
+    <line x1="28" y1="48" x2="972" y2="48" stroke="#3B5272" stroke-width="1"/>
+    <g transform="translate(28, 122)">
+      <rect width="156" height="96" rx="10" fill="#162235" stroke="#3B5272"/>
+      <rect x="14" y="0" width="43" height="3.5" rx="1.75" fill="#94BAFF"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#94BAFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2h6.5L14.5 6v10H4Z" fill="#1D2F4A"/><path d="M10.5 2v4h4M6.5 10h5M6.5 13h3.5"/></g>
+      <text x="36" y="25.5" font-size="12" font-weight="700" fill="#E8F0FF">01 · Save Intent</text>
+      <text x="14" y="43.0" font-size="11.2" fill="#E8F0FF">Persist owner,</text>
+      <text x="14" y="59.5" font-size="10.7" font-weight="600" fill="#94BAFF">key &amp; full spec</text>
+      <text x="14" y="76.0" font-size="10.7" fill="#ACBDD6">before POST</text>
+    </g>
+    <g transform="translate(206, 122)">
+      <rect width="152" height="96" rx="10" fill="#162235" stroke="#3B5272"/>
+      <rect x="14" y="0" width="42" height="3.5" rx="1.75" fill="#94BAFF"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#94BAFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1" y="2" width="16" height="13" rx="2" fill="#1D2F4A"/><path d="M5 7l3 2.5L5 12M10 12h3.5" stroke="#E8F0FF" stroke-width="1.35"/></g>
+      <text x="36" y="25.5" font-size="12" font-weight="700" fill="#E8F0FF">02 · POST Once</text>
+      <text x="14" y="43.0" font-size="11.2" fill="#E8F0FF">Submit saved</text>
+      <text x="14" y="59.5" font-size="10.7" fill="#ACBDD6">create intent</text>
+      <text x="14" y="76.0" font-size="10.7" fill="#ACBDD6">Single attempt</text>
+    </g>
+    <g transform="translate(380, 130)">
+      <rect width="108" height="80" rx="10" fill="#1D2F4A" stroke="#486898" stroke-width="1.25"/>
+      <text x="54.0" y="36.0" font-size="12" font-weight="700" text-anchor="middle" fill="#E8F0FF">Descriptor</text>
+      <text x="54.0" y="52.0" font-size="10.8" font-weight="600" text-anchor="middle" fill="#94BAFF">saved?</text>
+    </g>
+    <line x1="184" y1="170" x2="198" y2="170" stroke="#94BAFF" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="197,165.8 206,170 197,174.2" fill="#94BAFF"/>
+    <line x1="358" y1="170" x2="372" y2="170" stroke="#94BAFF" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="371,165.8 380,170 371,174.2" fill="#94BAFF"/>
+    <g transform="translate(544, 68)">
+      <rect width="226" height="78" rx="10" fill="#122B2D" stroke="#2A6660"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#5EEAD4"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#5EEAD4" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="7" fill="#1D2F4A"/><path d="m6 9.2 2.1 2.1 4-4.2"/></g>
+      <text x="36" y="25.5" font-size="12.5" font-weight="700" fill="#E8F0FF">GET Saved Descriptor</text>
+      <text x="14" y="44.0" font-size="11.2" fill="#E8F0FF">Read-only status check</text>
+      <text x="14" y="61.5" font-size="10.7" fill="#ACBDD6">Observes same operation</text>
+    </g>
+    <g transform="translate(544, 182)">
+      <rect width="106" height="92" rx="10" fill="#2B2018" stroke="#7A4D2A"/>
+      <rect x="14" y="0" width="29" height="3.5" rx="1.75" fill="#FDBA74"/>
+      <text x="14" y="25" font-size="12.2" font-weight="700" fill="#E8F0FF">POST Same</text>
+      <text x="14" y="43.0" font-size="11.2" fill="#E8F0FF">Identical</text>
+      <text x="14" y="59.5" font-size="10.7" font-weight="600" fill="#FDBA74">owner, key</text>
+      <text x="14" y="76.0" font-size="10.7" fill="#ACBDD6">&amp; spec</text>
+    </g>
+    <g transform="translate(664, 182)">
+      <rect width="114" height="92" rx="10" fill="#162235" stroke="#3B5272"/>
+      <rect x="14" y="0" width="31" height="3.5" rx="1.75" fill="#FDBA74"/>
+      <text x="14" y="25" font-size="12.2" font-weight="700" fill="#E8F0FF">Query First</text>
+      <text x="14" y="43.0" font-size="11.2" fill="#E8F0FF">Check same</text>
+      <text x="14" y="59.5" font-size="10.7" fill="#ACBDD6">operation ID;</text>
+      <text x="14" y="76.0" font-size="10.7" font-weight="600" fill="#FDBA74">only if absent</text>
+    </g>
+    <line x1="650" y1="228" x2="656" y2="228" stroke="#FDBA74" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="655,223.8 664,228 655,232.2" fill="#FDBA74"/>
+    <g transform="translate(824, 116)">
+      <rect width="148" height="108" rx="10" fill="#162235" stroke="#5EEAD4" stroke-width="1.25"/>
+      <rect x="14" y="0" width="41" height="3.5" rx="1.75" fill="#5EEAD4"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#5EEAD4" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 1.5 15.5 4v5c0 4-2.8 6.4-6.5 7.5C5.3 15.4 2.5 13 2.5 9V4Z" fill="#1D2F4A"/><path d="m6.5 9 1.8 1.8 3.4-3.6" stroke="#E8F0FF" stroke-width="1.4"/></g>
+      <text x="36" y="25.5" font-size="12.2" font-weight="700" fill="#E8F0FF">Read Outcome</text>
+      <text x="14" y="43.0" font-size="11.2" fill="#E8F0FF">Acceptance &amp;</text>
+      <text x="14" y="59.5" font-size="10.7" fill="#ACBDD6">current state</text>
+      <text x="14" y="76.0" font-size="10.7" font-weight="600" fill="#5EEAD4">Keep original ID</text>
+      <text x="14" y="92.5" font-size="10.7" fill="#ACBDD6">&amp; lifetime</text>
+    </g>
+    <path d="M 488 154 H 506 Q 512 154 512 148 V 113 Q 512 107 518 107 H 536" fill="none" stroke="#5EEAD4" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="535,102.8 544,107 535,111.2" fill="#5EEAD4"/>
+    <text x="516" y="98" font-size="10.5" font-weight="600" text-anchor="middle" fill="#5EEAD4">Yes</text>
+    <path d="M 488 186 H 506 Q 512 186 512 192 V 222 Q 512 228 518 228 H 536" fill="none" stroke="#FDBA74" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="535,223.8 544,228 535,232.2" fill="#FDBA74"/>
+    <text x="514" y="245" font-size="10.5" font-weight="600" text-anchor="middle" fill="#FDBA74">No reply</text>
+    <path d="M 770 107 H 794 Q 800 107 800 113 V 148 Q 800 154 806 154 H 816" fill="none" stroke="#5EEAD4" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="815,149.8 824,154 815,158.2" fill="#5EEAD4"/>
+    <path d="M 778 228 H 794 Q 800 228 800 222 V 192 Q 800 186 806 186 H 816" fill="none" stroke="#FDBA74" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="815,181.8 824,186 815,190.2" fill="#FDBA74"/>
+    <text x="28" y="295" font-size="11.5" fill="#ACBDD6">Both recovery paths observe the same owner and operation without creating a duplicate sandbox or replacing the original key.</text>
+  </g>
+</svg>

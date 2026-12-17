@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 308" role="img" aria-labelledby="title description">
+  <title id="title">Ordinary creation outcomes</title>
+  <desc id="description">A create request yields an SDK-ready descriptor, confirmed nonacceptance, or an unknown outcome. Unknown outcomes require inspecting the original request without blind replay; ready sandboxes enter owned cleanup on explicit delete or effective expiry.</desc>
+
+  <rect x="0.5" y="0.5" width="999" height="307" rx="14" fill="#0F1724" stroke="#3B5272"/>
+
+  <g font-family="Segoe UI,-apple-system,Helvetica Neue,Arial,sans-serif">
+    <text x="28" y="34" font-size="13" font-weight="700" letter-spacing="0.6" fill="#94BAFF">LIFECYCLE OUTCOMES</text>
+    <text x="972" y="34" font-size="12" text-anchor="end" fill="#ACBDD6">Conceptual creation outcomes — uncertain replies require inspection, not replay</text>
+    <line x1="28" y1="48" x2="972" y2="48" stroke="#3B5272" stroke-width="1"/>
+    <g transform="translate(28, 124)">
+      <rect width="182" height="92" rx="10" fill="#162235" stroke="#3B5272"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#94BAFF"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#94BAFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1" y="2" width="16" height="13" rx="2" fill="#1D2F4A"/><path d="M5 7l3 2.5L5 12M10 12h3.5" stroke="#E8F0FF" stroke-width="1.35"/></g>
+      <text x="36" y="25.5" font-size="13" font-weight="700" fill="#E8F0FF">Create Once</text>
+      <text x="14" y="44.0" font-size="10.7" font-weight="600" fill="#94BAFF">POST /v2/sandboxes</text>
+      <text x="14" y="61.5" font-size="10.7" fill="#ACBDD6">Single request attempt</text>
+    </g>
+    <g transform="translate(272, 66)">
+      <rect width="290" height="62" rx="10" fill="#122B2D" stroke="#2A6660"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#5EEAD4"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#5EEAD4" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="7" fill="#1D2F4A"/><path d="m6 9.2 2.1 2.1 4-4.2"/></g>
+      <text x="36" y="25.5" font-size="12.8" font-weight="700" fill="#E8F0FF">SDK-Ready</text>
+      <text x="14" y="44.0" font-size="11.2" fill="#E8F0FF">Usable descriptor: SID + access token</text>
+    </g>
+    <g transform="translate(612, 66)">
+      <rect width="360" height="62" rx="10" fill="#162235" stroke="#3B5272"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#5EEAD4"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#5EEAD4" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 1.5 15.5 4v5c0 4-2.8 6.4-6.5 7.5C5.3 15.4 2.5 13 2.5 9V4Z" fill="#1D2F4A"/><path d="m6.5 9 1.8 1.8 3.4-3.6" stroke="#E8F0FF" stroke-width="1.4"/></g>
+      <text x="36" y="25.5" font-size="12.8" font-weight="700" fill="#E8F0FF">Delete or Effective Expiry</text>
+      <text x="14" y="44.0" font-size="10.7" fill="#ACBDD6">Explicit delete or TTL enters owned cleanup</text>
+    </g>
+    <line x1="562" y1="97" x2="604" y2="97" stroke="#5EEAD4" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="603,92.8 612,97 603,101.2" fill="#5EEAD4"/>
+    <g transform="translate(272, 140)">
+      <rect width="420" height="62" rx="10" fill="#1A2638" stroke="#425672"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#8DA6C7"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#8DA6C7" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="14" height="5" rx="1.5" fill="#1D2F4A"/><rect x="2" y="10.5" width="14" height="5" rx="1.5" fill="#1D2F4A"/><circle cx="5" cy="5" r="0.7" fill="#8DA6C7"/><circle cx="5" cy="13" r="0.7" fill="#8DA6C7"/></g>
+      <text x="36" y="25.5" font-size="12.8" font-weight="700" fill="#E8F0FF">Confirmed Nonacceptance</text>
+      <text x="14" y="44.0" font-size="10.7" fill="#ACBDD6">Explicit refusal before execution — no sandbox started</text>
+    </g>
+    <g transform="translate(272, 214)">
+      <rect width="290" height="62" rx="10" fill="#2B2018" stroke="#7A4D2A"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#FDBA74"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#FDBA74" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 2 16.5 15H1.5Z" fill="#1D2F4A"/><path d="M9 7v3.6M9 13v.3"/></g>
+      <text x="36" y="25.5" font-size="12.8" font-weight="700" fill="#E8F0FF">Unknown Outcome</text>
+      <text x="14" y="44.0" font-size="11.2" fill="#E8F0FF">Timeout, lost reply, or late refusal</text>
+    </g>
+    <g transform="translate(612, 214)">
+      <rect width="360" height="62" rx="10" fill="#162235" stroke="#3B5272"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#FDBA74"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#FDBA74" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="8" width="12" height="8" rx="2" fill="#1D2F4A"/><path d="M6 8V5.5a3 3 0 0 1 6 0V8"/></g>
+      <text x="36" y="25.5" font-size="12.8" font-weight="700" fill="#E8F0FF">Inspect Original Work</text>
+      <text x="14" y="44.0" font-size="10.7" font-weight="600" fill="#FDBA74">Observe same ID · preserve state · never blindly replay</text>
+    </g>
+    <line x1="562" y1="245" x2="604" y2="245" stroke="#FDBA74" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="603,240.8 612,245 603,249.2" fill="#FDBA74"/>
+    <path d="M 210 170 H 236 Q 242 170 242 164 V 103 Q 242 97 248 97 H 264" fill="none" stroke="#5EEAD4" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="263,92.8 272,97 263,101.2" fill="#5EEAD4"/>
+    <line x1="210" y1="171" x2="264" y2="171" stroke="#8DA6C7" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="263,166.8 272,171 263,175.2" fill="#8DA6C7"/>
+    <path d="M 210 170 H 236 Q 242 170 242 176 V 239 Q 242 245 248 245 H 264" fill="none" stroke="#FDBA74" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="263,240.8 272,245 263,249.2" fill="#FDBA74"/>
+    <text x="28" y="293" font-size="11.5" fill="#ACBDD6">Refusing a descriptor after accepted execution is not nonacceptance and never grants permission to create a replacement.</text>
+  </g>
+</svg>

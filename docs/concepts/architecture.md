@@ -13,8 +13,9 @@ For a runnable walkthrough, see [Your first sandbox](../getting-started/quicksta
 
 ## Component map
 
-<p class="docs-diagram docs-diagram-figure" tabindex="0">
-  <img src="../public/diagrams/deployment-topology.webp" width="1400" height="788" alt="An application sends management requests to the controller. The controller selects an execution node, which starts a guest from a template. The guest can read a separately configured dataset." loading="lazy" />
+<p class="docs-diagram docs-diagram-svg" tabindex="0">
+  <img src="../public/diagrams/deployment-topology-light.svg#gh-light-mode-only" alt="An application sends management requests to the controller. The controller selects an execution node, which starts a guest from a template. The guest can read a separately configured dataset." />
+  <img src="../public/diagrams/deployment-topology-dark.svg#gh-dark-mode-only" alt="An application sends management requests to the controller. The controller selects an execution node, which starts a guest from a template. The guest can read a separately configured dataset." />
 </p>
 
 <a id="management-and-data-origins-are-different-contracts"></a>

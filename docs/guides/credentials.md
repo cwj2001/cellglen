@@ -9,8 +9,9 @@ CellGlen injects authentication headers into approved outbound HTTPS requests on
 
 The two modes share the host broker engine but have separate stores — creating a vault secret does not define a static route.
 
-<p class="docs-diagram docs-diagram-figure" tabindex="0">
-  <img src="../public/diagrams/credential-broker-flow.webp" width="1400" height="933" alt="Selective-SNI credential brokering across Untrusted Guest microVM, Execution Host node-agent, and External HTTPS: ordinary allowed domains pass directly via timed nftables grants with zero TLS inspection while brokered domains route to the Host TLS Broker, which reads credentials from the Host Secret Store and injects headers over an independent SSRF-safe upstream TLS connection" loading="lazy" />
+<p class="docs-diagram docs-diagram-svg" tabindex="0">
+  <img src="../public/diagrams/credential-broker-flow-light.svg#gh-light-mode-only" alt="Selective-SNI credential brokering across Untrusted Guest microVM, Execution Host node-agent, and External HTTPS: ordinary allowed domains pass directly via timed nftables grants with zero TLS inspection while brokered domains route to the Host TLS Broker, which reads credentials from the Host Secret Store and injects headers over an independent SSRF-safe upstream TLS connection" />
+  <img src="../public/diagrams/credential-broker-flow-dark.svg#gh-dark-mode-only" alt="Selective-SNI credential brokering across Untrusted Guest microVM, Execution Host node-agent, and External HTTPS: ordinary allowed domains pass directly via timed nftables grants with zero TLS inspection while brokered domains route to the Host TLS Broker, which reads credentials from the Host Secret Store and injects headers over an independent SSRF-safe upstream TLS connection" />
 </p>
 
 ## 1. Use dynamic vault rules

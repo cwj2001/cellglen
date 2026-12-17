@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 322" role="img" aria-labelledby="title description">
+  <title id="title">Caller waiting is not process or sandbox lifetime</title>
+  <desc id="description">A client wait timeout, abort, or stream disconnect detaches the caller while the guest process may keep running. Process termination and sandbox deletion or expiry are independent scopes.</desc>
+
+  <rect x="0.5" y="0.5" width="999" height="321" rx="14" fill="#FFFFFF" stroke="#C9D8ED"/>
+
+  <g font-family="Segoe UI,-apple-system,Helvetica Neue,Arial,sans-serif">
+    <text x="28" y="34" font-size="13" font-weight="700" letter-spacing="0.6" fill="#235CD7">TIMEOUT &amp; LIFETIME SCOPES</text>
+    <text x="972" y="34" font-size="12" text-anchor="end" fill="#586C86">Ending a client wait or stream disconnect never proves process exit or sandbox cleanup</text>
+    <line x1="28" y1="48" x2="972" y2="48" stroke="#C9D8ED" stroke-width="1"/>
+    <g transform="translate(28, 66)">
+      <rect width="290" height="70" rx="10" fill="#F5F8FF" stroke="#C9D8ED"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#235CD7"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#235CD7" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="7" fill="#EDF3FF"/><path d="M9 5v4l2.8 1.8"/></g>
+      <text x="36" y="25.5" font-size="13" font-weight="700" fill="#142746">01 · Caller Waits</text>
+      <text x="14" y="44.0" font-size="10.7" fill="#586C86">Exec, PTY, or file watch stream</text>
+    </g>
+    <g transform="translate(354, 66)">
+      <rect width="290" height="70" rx="10" fill="#FFF7ED" stroke="#F2C69C"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#B45309"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#B45309" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 2 16.5 15H1.5Z" fill="#EDF3FF"/><path d="M9 7v3.6M9 13v.3"/></g>
+      <text x="36" y="25.5" font-size="13" font-weight="700" fill="#142746">02 · Wait Interrupted</text>
+      <text x="14" y="44.0" font-size="11.2" fill="#142746">Client timeout, abort, or disconnect</text>
+    </g>
+    <g transform="translate(680, 66)">
+      <rect width="292" height="70" rx="10" fill="#F5F8FF" stroke="#F2C69C" stroke-width="1.25"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#B45309"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#B45309" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1" y="2" width="16" height="13" rx="2" fill="#EDF3FF"/><path d="M5 7l3 2.5L5 12M10 12h3.5" stroke="#142746" stroke-width="1.35"/></g>
+      <text x="36" y="25.5" font-size="13" font-weight="700" fill="#142746">03 · Caller Detached</text>
+      <text x="14" y="44.0" font-size="10.7" font-weight="600" fill="#B45309">Guest process may still be running</text>
+    </g>
+    <line x1="318" y1="101" x2="346" y2="101" stroke="#B45309" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="345,96.8 354,101 345,105.2" fill="#B45309"/>
+    <line x1="644" y1="101" x2="672" y2="101" stroke="#B45309" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="671,96.8 680,101 671,105.2" fill="#B45309"/>
+    <path d="M 826 136 V 152 Q 826 158 820 158 H 264 Q 258 158 258 164 V 168" fill="none" stroke="#235CD7" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="253.8,167 262.2,167 258,176" fill="#235CD7"/>
+    <path d="M 826 136 V 152 Q 826 158 820 158 H 750 Q 744 158 744 164 V 168" fill="none" stroke="#0E7C66" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="739.8,167 748.2,167 744,176" fill="#0E7C66"/>
+    <g transform="translate(28, 176)">
+      <rect width="460" height="114" rx="11" fill="#EDF3FF" stroke="#B9CEF2"/>
+      <text x="14" y="21" font-size="10.5" font-weight="700" letter-spacing="0.6" fill="#235CD7">PROCESS SCOPE (INDEPENDENT)</text>
+    </g>
+    <g transform="translate(42, 206)">
+      <rect width="200" height="72" rx="10" fill="#FFFFFF" stroke="#C9D8ED"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#235CD7"/>
+      <text x="14" y="25" font-size="12.5" font-weight="700" fill="#142746">Terminate Process</text>
+      <text x="14" y="44.0" font-size="11.2" fill="#142746">Send explicit signal</text>
+      <text x="14" y="61.5" font-size="10.7" fill="#586C86">only if needed</text>
+    </g>
+    <g transform="translate(274, 206)">
+      <rect width="200" height="72" rx="10" fill="#FFFFFF" stroke="#C9D8ED"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#235CD7"/>
+      <text x="14" y="25" font-size="12.5" font-weight="700" fill="#142746">Check Settlement</text>
+      <text x="14" y="44.0" font-size="11.2" fill="#142746">Verify process exit</text>
+      <text x="14" y="61.5" font-size="10.7" fill="#586C86">Sandbox may still exist</text>
+    </g>
+    <line x1="242" y1="242" x2="266" y2="242" stroke="#235CD7" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="265,237.8 274,242 265,246.2" fill="#235CD7"/>
+    <g transform="translate(512, 176)">
+      <rect width="460" height="114" rx="11" fill="#ECF9F5" stroke="#A4DDD0"/>
+      <text x="14" y="21" font-size="10.5" font-weight="700" letter-spacing="0.6" fill="#0E7C66">SANDBOX SCOPE (INDEPENDENT)</text>
+    </g>
+    <g transform="translate(526, 206)">
+      <rect width="200" height="72" rx="10" fill="#FFFFFF" stroke="#C9D8ED"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#0E7C66"/>
+      <text x="14" y="25" font-size="12.5" font-weight="700" fill="#142746">Delete or Expiry</text>
+      <text x="14" y="44.0" font-size="11.2" fill="#142746">Explicit sandbox delete</text>
+      <text x="14" y="61.5" font-size="10.7" fill="#586C86">or effective TTL expiry</text>
+    </g>
+    <g transform="translate(758, 206)">
+      <rect width="200" height="72" rx="10" fill="#FFFFFF" stroke="#C9D8ED"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#0E7C66"/>
+      <text x="14" y="25" font-size="12.5" font-weight="700" fill="#142746">Owned Removal</text>
+      <text x="14" y="44.0" font-size="11.2" fill="#142746">Enters cleanup path</text>
+      <text x="14" y="61.5" font-size="10.7" fill="#586C86">Inspect if uncertain</text>
+    </g>
+    <line x1="726" y1="242" x2="750" y2="242" stroke="#0E7C66" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="749,237.8 758,242 749,246.2" fill="#0E7C66"/>
+    <text x="28" y="307" font-size="11.5" fill="#586C86">A disconnected stream is never proof of cleanup; manage guest process settlement and sandbox removal independently.</text>
+  </g>
+</svg>

@@ -24,8 +24,9 @@ In a single-host deployment, add `httpPorts` at the top level of `sandboxd.json`
 
 ## Request routing and header isolation
 
-<p class="docs-diagram docs-diagram-figure" tabindex="0">
-  <img src="../public/diagrams/application-http-path.webp" width="1400" height="467" alt="A client selects a sandbox and guest port over HTTPS. The execution node checks the token, sandbox state, lease, and port before forwarding the request without CellGlen credential and routing headers." loading="lazy" />
+<p class="docs-diagram docs-diagram-svg" tabindex="0">
+  <img src="../public/diagrams/application-http-path-light.svg#gh-light-mode-only" alt="A client selects a sandbox and guest port over HTTPS. The execution node checks the token, sandbox state, lease, and port before forwarding the request without CellGlen credential and routing headers." />
+  <img src="../public/diagrams/application-http-path-dark.svg#gh-dark-mode-only" alt="A client selects a sandbox and guest port over HTTPS. The execution node checks the token, sandbox state, lease, and port before forwarding the request without CellGlen credential and routing headers." />
 </p>
 
 Send one value for each header:

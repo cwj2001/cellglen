@@ -2,8 +2,9 @@
 
 Use a PTY for an interactive guest shell and a directory watch for local file-change notifications. Both use the sandbox's access token and stop working when its lease expires. Neither replays events missed while disconnected. The examples use E2B JavaScript `2.55.0` with Node.js 22+; see [compatibility](../reference/compatibility.md) for the Python SDK.
 
-<p class="docs-diagram docs-diagram-figure" tabindex="0">
-  <img src="../public/diagrams/timeout-scopes.webp" width="1400" height="933" alt="Disconnecting a stream does not itself kill the guest process. Process termination and sandbox deletion or expiry are separate." loading="lazy" />
+<p class="docs-diagram docs-diagram-svg" tabindex="0">
+  <img src="../public/diagrams/timeout-scopes-light.svg#gh-light-mode-only" alt="Disconnecting a stream does not itself kill the guest process. Process termination and sandbox deletion or expiry are separate." />
+  <img src="../public/diagrams/timeout-scopes-dark.svg#gh-dark-mode-only" alt="Disconnecting a stream does not itself kill the guest process. Process termination and sandbox deletion or expiry are separate." />
 </p>
 
 ## PTY: interactive guest shell

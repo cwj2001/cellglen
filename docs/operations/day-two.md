@@ -107,8 +107,9 @@ cellglen node ready node-a --reason "maintenance-complete"
 
 ### Add or remove execution nodes
 
-<p class="docs-diagram docs-diagram-figure" tabindex="0">
-  <img src="../public/diagrams/node-drain-eviction.webp" width="1400" height="933" alt="Worker drain and safe node eviction flow: CAS drain with /readyz 200 and admitting false, then either clean online removal via live mTLS quiescence proof or fenced offline override after out-of-band power-off and expired lease, followed by publishing the updated PostgreSQL roster" loading="lazy" />
+<p class="docs-diagram docs-diagram-svg" tabindex="0">
+  <img src="../public/diagrams/node-drain-eviction-light.svg#gh-light-mode-only" alt="Worker drain and safe node eviction flow: CAS drain with /readyz 200 and admitting false, then either clean online removal via live mTLS quiescence proof or fenced offline override after out-of-band power-off and expired lease, followed by publishing the updated PostgreSQL roster" />
+  <img src="../public/diagrams/node-drain-eviction-dark.svg#gh-dark-mode-only" alt="Worker drain and safe node eviction flow: CAS drain with /readyz 200 and admitting false, then either clean online removal via live mTLS quiescence proof or fenced offline override after out-of-band power-off and expired lease, followed by publishing the updated PostgreSQL roster" />
 </p>
 
 - **Add a worker**: follow the [cluster onboarding sequence](../getting-started/cluster.md#generate-worker-bundles). If the new worker adds an unplanned control address, update existing workers' `controlAddresses` first (drain, retire local snapshots after publishing checkpoints, `host policy-apply`, restart/verify per [Configure the node ceiling](../guides/egress.md#configure-the-node-ceiling)). Then join/start the new worker, stop the primary, publish, restart, and refresh replicas/gateways.

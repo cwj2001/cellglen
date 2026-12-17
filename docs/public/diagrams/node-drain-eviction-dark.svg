@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 312" role="img" aria-labelledby="title description">
+  <title id="title">Worker draining, clean online removal, and fenced offline eviction</title>
+  <desc id="description">Start with CAS draining so /readyz stays 200 with admitting false. Reachable cleared workers are removed cleanly via live mTLS ProveQuiescent; permanently lost hosts require out-of-band fencing and --force-offline before publishing the updated PostgreSQL roster.</desc>
+
+  <rect x="0.5" y="0.5" width="999" height="311" rx="14" fill="#0F1724" stroke="#3B5272"/>
+
+  <g font-family="Segoe UI,-apple-system,Helvetica Neue,Arial,sans-serif">
+    <text x="28" y="34" font-size="13" font-weight="700" letter-spacing="0.6" fill="#94BAFF">DAY-TWO NODE EVICTION</text>
+    <text x="972" y="34" font-size="12" text-anchor="end" fill="#ACBDD6">CAS draining, live mTLS quiescence proof, and fenced offline override</text>
+    <line x1="28" y1="48" x2="972" y2="48" stroke="#3B5272" stroke-width="1"/>
+    <g transform="translate(28, 110)">
+      <rect width="196" height="114" rx="10" fill="#162235" stroke="#3B5272"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#94BAFF"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#94BAFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 1.5 15.5 4v5c0 4-2.8 6.4-6.5 7.5C5.3 15.4 2.5 13 2.5 9V4Z" fill="#1D2F4A"/><path d="m6.5 9 1.8 1.8 3.4-3.6" stroke="#E8F0FF" stroke-width="1.4"/></g>
+      <text x="36" y="25.5" font-size="13" font-weight="700" fill="#E8F0FF">01 · CAS Drain</text>
+      <text x="14" y="43.0" font-size="10.7" font-weight="600" fill="#94BAFF">cellglen node drain --wait</text>
+      <text x="14" y="59.5" font-size="11.2" fill="#E8F0FF">/readyz stays 200</text>
+      <text x="14" y="76.0" font-size="10.7" fill="#ACBDD6">(admitting: false)</text>
+      <text x="14" y="92.5" font-size="10.7" fill="#ACBDD6">Stops new placements</text>
+    </g>
+    <g transform="translate(256, 126)">
+      <rect width="146" height="82" rx="10" fill="#1D2F4A" stroke="#486898" stroke-width="1.25"/>
+      <text x="73.0" y="29.0" font-size="12" font-weight="700" text-anchor="middle" fill="#E8F0FF">Reachable &amp;</text>
+      <text x="73.0" y="45.0" font-size="10.8" font-weight="600" text-anchor="middle" fill="#94BAFF">cleared?</text>
+      <text x="73.0" y="61.0" font-size="10.8" font-weight="600" text-anchor="middle" fill="#94BAFF">0 VMs · 0 snaps</text>
+    </g>
+    <line x1="224" y1="167" x2="248" y2="167" stroke="#94BAFF" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="247,162.8 256,167 247,171.2" fill="#94BAFF"/>
+    <g transform="translate(472, 68)">
+      <rect width="272" height="84" rx="10" fill="#122B2D" stroke="#2A6660"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#5EEAD4"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#5EEAD4" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="7" fill="#1D2F4A"/><path d="m6 9.2 2.1 2.1 4-4.2"/></g>
+      <text x="36" y="25.5" font-size="13" font-weight="700" fill="#E8F0FF">Clean Online Removal</text>
+      <text x="14" y="44.0" font-size="11.2" fill="#E8F0FF">Live mTLS ProveQuiescent check</text>
+      <text x="14" y="61.5" font-size="10.7" font-weight="600" fill="#5EEAD4">cluster node-remove --publish</text>
+    </g>
+    <g transform="translate(472, 180)">
+      <rect width="120" height="94" rx="10" fill="#2B2018" stroke="#7A4D2A"/>
+      <rect x="14" y="0" width="33" height="3.5" rx="1.75" fill="#FDBA74"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#FDBA74" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 2 16.5 15H1.5Z" fill="#1D2F4A"/><path d="M9 7v3.6M9 13v.3"/></g>
+      <text x="36" y="25.5" font-size="12" font-weight="700" fill="#E8F0FF">Fence Host</text>
+      <text x="14" y="43.0" font-size="11.2" fill="#E8F0FF">Power off OOB</text>
+      <text x="14" y="59.5" font-size="10.7" fill="#ACBDD6">Draining +</text>
+      <text x="14" y="76.0" font-size="10.7" fill="#ACBDD6">expired lease</text>
+    </g>
+    <g transform="translate(604, 180)">
+      <rect width="140" height="94" rx="10" fill="#2D191E" stroke="#7A3640"/>
+      <rect x="14" y="0" width="39" height="3.5" rx="1.75" fill="#FCA5A5"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#FCA5A5" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="8" width="12" height="8" rx="2" fill="#1D2F4A"/><path d="M6 8V5.5a3 3 0 0 1 6 0V8"/></g>
+      <text x="36" y="25.5" font-size="12" font-weight="700" fill="#E8F0FF">Force Offline</text>
+      <text x="14" y="43.0" font-size="10.7" font-weight="600" fill="#FCA5A5">--force-offline</text>
+      <text x="14" y="59.5" font-size="11.2" fill="#E8F0FF">3 safety guards</text>
+      <text x="14" y="76.0" font-size="10.7" fill="#ACBDD6">CLI + server</text>
+    </g>
+    <line x1="592" y1="227" x2="596" y2="227" stroke="#FCA5A5" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="595,222.8 604,227 595,231.2" fill="#FCA5A5"/>
+    <g transform="translate(794, 110)">
+      <rect width="178" height="114" rx="10" fill="#162235" stroke="#486898" stroke-width="1.25"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#94BAFF"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#94BAFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="9" cy="4" rx="6" ry="2.2" fill="#1D2F4A"/><path d="M3 4v9.5c0 1.2 2.7 2.2 6 2.2s6-1 6-2.2V4"/><path d="M3 8.8c0 1.2 2.7 2.2 6 2.2s6-1 6-2.2"/></g>
+      <text x="36" y="25.5" font-size="13" font-weight="700" fill="#E8F0FF">Publish Roster</text>
+      <text x="14" y="43.0" font-size="10.7" font-weight="600" fill="#94BAFF">New PG revision</text>
+      <text x="14" y="59.5" font-size="11.2" fill="#E8F0FF">Roll controller &amp;</text>
+      <text x="14" y="76.0" font-size="10.7" fill="#ACBDD6">gateway configs</text>
+      <text x="14" y="92.5" font-size="10.7" fill="#ACBDD6">Stale configs fence</text>
+    </g>
+    <path d="M 402 150 H 422 Q 428 150 428 144 V 116 Q 428 110 434 110 H 464" fill="none" stroke="#5EEAD4" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="463,105.8 472,110 463,114.2" fill="#5EEAD4"/>
+    <text x="432" y="102" font-size="10.5" font-weight="600" text-anchor="middle" fill="#5EEAD4">Online</text>
+    <path d="M 402 184 H 422 Q 428 184 428 190 V 221 Q 428 227 434 227 H 464" fill="none" stroke="#FDBA74" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="463,222.8 472,227 463,231.2" fill="#FDBA74"/>
+    <text x="434" y="245" font-size="10.5" font-weight="600" text-anchor="middle" fill="#FDBA74">No · Lost</text>
+    <path d="M 744 110 H 762 Q 768 110 768 116 V 146 Q 768 152 774 152 H 786" fill="none" stroke="#5EEAD4" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="785,147.8 794,152 785,156.2" fill="#5EEAD4"/>
+    <path d="M 744 227 H 762 Q 768 227 768 221 V 190 Q 768 184 774 184 H 786" fill="none" stroke="#FCA5A5" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="785,179.8 794,184 785,188.2" fill="#FCA5A5"/>
+    <text x="28" y="297" font-size="11.5" fill="#ACBDD6">--force-offline blocks reachable nodes, undrained nodes, and deleting the last configured execution worker.</text>
+  </g>
+</svg>

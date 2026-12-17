@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 308" role="img" aria-labelledby="title description">
+  <title id="title">Startup and admission checks</title>
+  <desc id="description">Prepare trusted identities and persistent stores with admission closed, start execution nodes then the controller then optional data gateways, and separately verify HTTPS liveness, admission readiness, and an owned guest data path before opening admission.</desc>
+
+  <rect x="0.5" y="0.5" width="999" height="307" rx="14" fill="#0F1724" stroke="#3B5272"/>
+
+  <g font-family="Segoe UI,-apple-system,Helvetica Neue,Arial,sans-serif">
+    <text x="28" y="34" font-size="13" font-weight="700" letter-spacing="0.6" fill="#94BAFF">DEPLOYMENT STARTUP</text>
+    <text x="972" y="34" font-size="12" text-anchor="end" fill="#ACBDD6">Ordered boot sequence with independent liveness, admission, and data verification</text>
+    <line x1="28" y1="48" x2="972" y2="48" stroke="#3B5272" stroke-width="1"/>
+    <g transform="translate(28, 66)">
+      <rect width="292" height="84" rx="10" fill="#162235" stroke="#3B5272"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#94BAFF"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#94BAFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="8" width="12" height="8" rx="2" fill="#1D2F4A"/><path d="M6 8V5.5a3 3 0 0 1 6 0V8"/></g>
+      <text x="36" y="25.5" font-size="13" font-weight="700" fill="#E8F0FF">01 · Prepare Stores &amp; Trust</text>
+      <text x="14" y="44.0" font-size="11.2" fill="#E8F0FF">Keys, CAs, DB &amp; policies ready</text>
+      <text x="14" y="61.5" font-size="10.7" fill="#ACBDD6">Keep external admission closed</text>
+    </g>
+    <g transform="translate(354, 66)">
+      <rect width="292" height="84" rx="10" fill="#162235" stroke="#3B5272"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#94BAFF"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#94BAFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 1.5 16.5 5.5v7L9 16.5 1.5 12.5v-7Z" fill="#1D2F4A"/><path d="m1.5 5.5 7.5 4 7.5-4M9 9.5v7"/></g>
+      <text x="36" y="25.5" font-size="13" font-weight="700" fill="#E8F0FF">02 · Start Execution Nodes</text>
+      <text x="14" y="44.0" font-size="11.2" fill="#E8F0FF">Start node-agent workers first</text>
+      <text x="14" y="61.5" font-size="10.7" fill="#ACBDD6">Omit if running embedded single-host</text>
+    </g>
+    <g transform="translate(680, 66)">
+      <rect width="292" height="84" rx="10" fill="#162235" stroke="#3B5272"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#94BAFF"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#94BAFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="14" height="5" rx="1.5" fill="#1D2F4A"/><rect x="2" y="10.5" width="14" height="5" rx="1.5" fill="#1D2F4A"/><circle cx="5" cy="5" r="0.7" fill="#94BAFF"/><circle cx="5" cy="13" r="0.7" fill="#94BAFF"/></g>
+      <text x="36" y="25.5" font-size="13" font-weight="700" fill="#E8F0FF">03 · Start Controller</text>
+      <text x="14" y="44.0" font-size="11.2" fill="#E8F0FF">Loads policy &amp; checks node leases</text>
+      <text x="14" y="61.5" font-size="10.7" fill="#ACBDD6">Recovers accepted work &amp; runs expiry</text>
+    </g>
+    <line x1="320" y1="108" x2="346" y2="108" stroke="#94BAFF" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="345,103.8 354,108 345,112.2" fill="#94BAFF"/>
+    <line x1="646" y1="108" x2="672" y2="108" stroke="#94BAFF" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="671,103.8 680,108 671,112.2" fill="#94BAFF"/>
+    <path d="M 826 150 V 164 Q 826 170 820 170 H 180 Q 174 170 174 176 V 182" fill="none" stroke="#94BAFF" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="169.8,181 178.2,181 174,190" fill="#94BAFF"/>
+    <g transform="translate(28, 190)">
+      <rect width="292" height="84" rx="10" fill="#1D2F4A" stroke="#3B5272" stroke-dasharray="4 3"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#94BAFF"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#94BAFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="7" fill="#1D2F4A"/><ellipse cx="9" cy="9" rx="3.2" ry="7"/><path d="M2.2 9h13.6"/></g>
+      <text x="36" y="25.5" font-size="13" font-weight="700" fill="#E8F0FF">04 · Start Optional Gateway</text>
+      <text x="14" y="44.0" font-size="11.2" fill="#E8F0FF">Start standalone data-gateway</text>
+      <text x="14" y="61.5" font-size="10.7" fill="#ACBDD6">Stateless sandbox I/O · no policy DB</text>
+    </g>
+    <g transform="translate(354, 190)">
+      <rect width="292" height="84" rx="10" fill="#122B2D" stroke="#2A6660"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#5EEAD4"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#5EEAD4" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="7" fill="#1D2F4A"/><path d="m6 9.2 2.1 2.1 4-4.2"/></g>
+      <text x="36" y="25.5" font-size="13" font-weight="700" fill="#E8F0FF">05 · Verify Three Signals</text>
+      <text x="14" y="44.0" font-size="11.2" fill="#E8F0FF">Liveness (/healthz) · Admission (/readyz)</text>
+      <text x="14" y="61.5" font-size="10.7" fill="#ACBDD6">Owned guest data path on sandboxUrl</text>
+    </g>
+    <g transform="translate(680, 190)">
+      <rect width="292" height="84" rx="10" fill="#122B2D" stroke="#5EEAD4" stroke-width="1.4"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#5EEAD4"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#5EEAD4" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 1.5 15.5 4v5c0 4-2.8 6.4-6.5 7.5C5.3 15.4 2.5 13 2.5 9V4Z" fill="#1D2F4A"/><path d="m6.5 9 1.8 1.8 3.4-3.6" stroke="#E8F0FF" stroke-width="1.4"/></g>
+      <text x="36" y="25.5" font-size="13" font-weight="700" fill="#E8F0FF">06 · Open Admission</text>
+      <text x="14" y="44.0" font-size="11.2" font-weight="600" fill="#E8F0FF">Enable external load balancer</text>
+      <text x="14" y="61.5" font-size="10.7" font-weight="600" fill="#5EEAD4">Route live client traffic</text>
+    </g>
+    <line x1="320" y1="232" x2="346" y2="232" stroke="#5EEAD4" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="345,227.8 354,232 345,236.2" fill="#5EEAD4"/>
+    <line x1="646" y1="232" x2="672" y2="232" stroke="#5EEAD4" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="671,227.8 680,232 671,236.2" fill="#5EEAD4"/>
+    <text x="28" y="293" font-size="11.5" fill="#ACBDD6">Liveness (/healthz) never proves placement readiness (/readyz) or an owned guest data path; verify all three independently.</text>
+  </g>
+</svg>

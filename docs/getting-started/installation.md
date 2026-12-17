@@ -71,8 +71,9 @@ cellglen template list
 
 `cellglen up` runs six steps in order: `artifacts fetch` (pinned Firecracker + FUSE kernel into `/opt/cellglen`) → `init` (`config/sandboxd.json`, TLS, default CLI profile) → `host setup` (jail + `cellglen-local.service`) → `doctor` → `template build` (`python` preset, no passwordless sudo for container/fs tools) → `service start`.
 
-<p class="docs-diagram docs-diagram-figure" tabindex="0">
-  <img src="../public/diagrams/single-host-bootstrap.webp" width="1400" height="933" alt="Single-host bootstrap with cellglen up showing six ordered steps across Root and Service User lanes: Fetch, Init, Host Setup, Doctor, Template, and Start" loading="lazy" />
+<p class="docs-diagram docs-diagram-svg" tabindex="0">
+  <img src="../public/diagrams/single-host-bootstrap-light.svg#gh-light-mode-only" alt="Single-host bootstrap with cellglen up showing six ordered steps across Root and Service User lanes: Fetch, Init, Host Setup, Doctor, Template, and Start" />
+  <img src="../public/diagrams/single-host-bootstrap-dark.svg#gh-dark-mode-only" alt="Single-host bootstrap with cellglen up showing six ordered steps across Root and Service User lanes: Fetch, Init, Host Setup, Doctor, Template, and Start" />
 </p>
 
 Continue to [Your first sandbox](quickstart.md) with the `python` template.

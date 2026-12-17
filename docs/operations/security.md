@@ -7,8 +7,9 @@ CellGlen isolates workloads in Firecracker microVMs, enforces a node-level egres
 
 ## Hop-by-hop credential verification
 
-<p class="docs-diagram docs-diagram-figure" tabindex="0">
-  <img src="../public/diagrams/credential-map.webp" width="1400" height="933" alt="The application's raw management key is checked against the controller's stored hash, while a sandbox token authorizes its owning node. Separate host-only controller or gateway role certificates authorize node transport, not the sandbox grant itself." loading="lazy" />
+<p class="docs-diagram docs-diagram-svg" tabindex="0">
+  <img src="../public/diagrams/credential-map-light.svg#gh-light-mode-only" alt="The application's raw management key is checked against the controller's stored hash, while a sandbox token authorizes its owning node. Separate host-only controller or gateway role certificates authorize node transport, not the sandbox grant itself." />
+  <img src="../public/diagrams/credential-map-dark.svg#gh-dark-mode-only" alt="The application's raw management key is checked against the controller's stored hash, while a sandbox token authorizes its owning node. Separate host-only controller or gateway role certificates authorize node transport, not the sandbox grant itself." />
 </p>
 
 *Each hop verifies its own credential independently — credentials are never interchangeable.*

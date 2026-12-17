@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 328" role="img" aria-labelledby="title description">
+  <title id="title">Single-host bootstrap with cellglen up</title>
+  <desc id="description">cellglen up runs six ordered steps across root host provisioning and the unprivileged runtime service user: artifacts fetch, init, host setup, doctor, template build, and service start.</desc>
+
+  <rect x="0.5" y="0.5" width="999" height="327" rx="14" fill="#FFFFFF" stroke="#C9D8ED"/>
+
+  <g font-family="Segoe UI,-apple-system,Helvetica Neue,Arial,sans-serif">
+    <text x="28" y="34" font-size="13" font-weight="700" letter-spacing="0.6" fill="#235CD7">SINGLE-HOST BOOTSTRAP</text>
+    <text x="972" y="34" font-size="12" text-anchor="end" fill="#586C86">cellglen up · six ordered steps separating admin setup from the runtime account</text>
+    <line x1="28" y1="48" x2="972" y2="48" stroke="#C9D8ED" stroke-width="1"/>
+    <g transform="translate(28, 64)">
+      <rect width="944" height="110" rx="11" fill="#EDF3FF" stroke="#B9CEF2"/>
+      <text x="14" y="21" font-size="10.5" font-weight="700" letter-spacing="0.6" fill="#235CD7">ROOT PROVISIONING</text>
+      <text x="930" y="21" font-size="10.5" font-weight="600" text-anchor="end" fill="#586C86">Admin setup</text>
+    </g>
+    <g transform="translate(28, 186)">
+      <rect width="944" height="110" rx="11" fill="#ECF9F5" stroke="#A4DDD0"/>
+      <text x="14" y="21" font-size="10.5" font-weight="700" letter-spacing="0.6" fill="#0E7C66">SERVICE USER</text>
+      <text x="930" y="21" font-size="10.5" font-weight="600" text-anchor="end" fill="#586C86">Runtime account</text>
+    </g>
+    <g transform="translate(44, 92)">
+      <rect width="138" height="72" rx="10" fill="#FFFFFF" stroke="#C9D8ED"/>
+      <rect x="14" y="0" width="38" height="3.5" rx="1.75" fill="#235CD7"/>
+      <text x="14" y="25" font-size="12.5" font-weight="700" fill="#142746">01 · Fetch</text>
+      <text x="14" y="44.0" font-size="10.7" font-weight="600" fill="#235CD7">artifacts fetch</text>
+      <text x="14" y="61.5" font-size="10.7" fill="#586C86">Firecracker + kernel</text>
+    </g>
+    <g transform="translate(198, 214)">
+      <rect width="138" height="72" rx="10" fill="#FFFFFF" stroke="#C9D8ED"/>
+      <rect x="14" y="0" width="38" height="3.5" rx="1.75" fill="#0E7C66"/>
+      <text x="14" y="25" font-size="12.5" font-weight="700" fill="#142746">02 · Init</text>
+      <text x="14" y="44.0" font-size="10.7" font-weight="600" fill="#0E7C66">cellglen init</text>
+      <text x="14" y="61.5" font-size="10.7" fill="#586C86">Config, TLS &amp; CLI</text>
+    </g>
+    <g transform="translate(352, 92)">
+      <rect width="138" height="72" rx="10" fill="#FFFFFF" stroke="#C9D8ED"/>
+      <rect x="14" y="0" width="38" height="3.5" rx="1.75" fill="#235CD7"/>
+      <text x="14" y="25" font-size="12.5" font-weight="700" fill="#142746">03 · Host Setup</text>
+      <text x="14" y="44.0" font-size="10.7" font-weight="600" fill="#235CD7">host setup</text>
+      <text x="14" y="61.5" font-size="10.7" fill="#586C86">Jail, netns, systemd</text>
+    </g>
+    <g transform="translate(506, 214)">
+      <rect width="138" height="72" rx="10" fill="#FFFFFF" stroke="#C9D8ED"/>
+      <rect x="14" y="0" width="38" height="3.5" rx="1.75" fill="#0E7C66"/>
+      <text x="14" y="25" font-size="12.5" font-weight="700" fill="#142746">04 · Doctor</text>
+      <text x="14" y="44.0" font-size="10.7" font-weight="600" fill="#0E7C66">cellglen doctor</text>
+      <text x="14" y="61.5" font-size="10.7" fill="#586C86">KVM &amp; host checks</text>
+    </g>
+    <g transform="translate(660, 92)">
+      <rect width="138" height="194" rx="10" fill="#FFFFFF" stroke="#B9CEF2" stroke-width="1.25"/>
+      <rect x="14" y="0" width="38" height="3.5" rx="1.75" fill="#235CD7"/>
+      <text x="14" y="25" font-size="12.5" font-weight="700" fill="#142746">05 · Template</text>
+      <text x="14" y="43.0" font-size="10.7" font-weight="600" fill="#235CD7">template build</text>
+      <text x="14" y="59.5" font-size="11.2" fill="#142746">Root: builds ext4</text>
+      <text x="14" y="76.0" font-size="10.7" fill="#586C86">from container image</text>
+      <text x="14" y="92.5" font-size="11.2" fill="#142746">User: captures</text>
+      <text x="14" y="109.0" font-size="10.7" fill="#586C86">snapshot &amp; metadata</text>
+    </g>
+    <g transform="translate(814, 92)">
+      <rect width="138" height="72" rx="10" fill="#FFFFFF" stroke="#C9D8ED"/>
+      <rect x="14" y="0" width="38" height="3.5" rx="1.75" fill="#235CD7"/>
+      <text x="14" y="25" font-size="12.5" font-weight="700" fill="#142746">06 · Start</text>
+      <text x="14" y="44.0" font-size="10.7" font-weight="600" fill="#235CD7">service start</text>
+      <text x="14" y="61.5" font-size="10.7" fill="#586C86">cellglen-local unit</text>
+    </g>
+    <path d="M 182 128 H 188 Q 190 128 190 132 V 246 Q 190 250 193 250 H 197" fill="none" stroke="#235CD7" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="189,245.8 198,250 189,254.2" fill="#235CD7"/>
+    <path d="M 336 250 H 342 Q 344 250 344 246 V 132 Q 344 128 347 128 H 351" fill="none" stroke="#0E7C66" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="343,123.8 352,128 343,132.2" fill="#0E7C66"/>
+    <path d="M 490 128 H 496 Q 498 128 498 132 V 246 Q 498 250 501 250 H 505" fill="none" stroke="#235CD7" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="497,245.8 506,250 497,254.2" fill="#235CD7"/>
+    <line x1="644" y1="250" x2="652" y2="250" stroke="#0E7C66" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="651,245.8 660,250 651,254.2" fill="#0E7C66"/>
+    <line x1="798" y1="128" x2="806" y2="128" stroke="#235CD7" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="805,123.8 814,128 805,132.2" fill="#235CD7"/>
+    <text x="28" y="313" font-size="11.5" fill="#586C86">Keep the service user out of sudo, wheel, and docker; host setup grants exact-path sudo for vmm-helper only.</text>
+  </g>
+</svg>

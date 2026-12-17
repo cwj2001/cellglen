@@ -16,8 +16,9 @@ Before starting, keep three operational rules straight:
 - **Target numeric UIDs**: Generated systemd units use numeric `User=`. Pass the target host's `id -u` (`--node-uid`, `--gateway-uid`, `--controller-uid`), **not** the primary's UID.
 - **Complete `controlAddresses` inventory**: List every numeric IPv4/IPv6 address of all controllers, worker management endpoints, gateways, and load balancers *before* generating worker bundles ([helper policy](../reference/configuration.md#firecracker-vmm-jail-etccellglenvmm-helperjson)). Use a private network for node management.
 
-<p class="docs-diagram docs-diagram-figure" tabindex="0">
-  <img src="../public/diagrams/cluster-bootstrap-flow.webp" width="1400" height="788" alt="Multi-node cluster provisioning flow: 1. Primary Init with PostgreSQL, 2. Worker Bundles with controlAddresses, 3. KVM Workers join/setup/templates/start, 4. Publish and Start controller, plus optional Data Gateway and Controller Replicas" loading="lazy" />
+<p class="docs-diagram docs-diagram-svg" tabindex="0">
+  <img src="../public/diagrams/cluster-bootstrap-flow-light.svg#gh-light-mode-only" alt="Multi-node cluster provisioning flow: 1. Primary Init with PostgreSQL, 2. Worker Bundles with controlAddresses, 3. KVM Workers join/setup/templates/start, 4. Publish and Start controller, plus optional Data Gateway and Controller Replicas" />
+  <img src="../public/diagrams/cluster-bootstrap-flow-dark.svg#gh-dark-mode-only" alt="Multi-node cluster provisioning flow: 1. Primary Init with PostgreSQL, 2. Worker Bundles with controlAddresses, 3. KVM Workers join/setup/templates/start, 4. Publish and Start controller, plus optional Data Gateway and Controller Replicas" />
 </p>
 
 ## 1. Initialize the primary controller (`cluster init`)

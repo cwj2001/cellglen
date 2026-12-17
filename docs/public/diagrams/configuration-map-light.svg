@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 304" role="img" aria-labelledby="title description">
+  <title id="title">Client input and operator configuration are separate</title>
+  <desc id="description">client.json configures SDK origins and credentials separately from operator daemon configs: controller.json, optional data-gateway.json, and private node-agent.json.</desc>
+
+  <rect x="0.5" y="0.5" width="999" height="303" rx="14" fill="#FFFFFF" stroke="#C9D8ED"/>
+
+  <g font-family="Segoe UI,-apple-system,Helvetica Neue,Arial,sans-serif">
+    <text x="28" y="34" font-size="13" font-weight="700" letter-spacing="0.6" fill="#235CD7">CONFIGURATION MAP</text>
+    <text x="972" y="34" font-size="12" text-anchor="end" fill="#586C86">Client SDK inputs stay separate from host daemon configuration files</text>
+    <line x1="28" y1="48" x2="972" y2="48" stroke="#C9D8ED" stroke-width="1"/>
+    <g transform="translate(28, 114)">
+      <rect width="208" height="112" rx="10" fill="#FFF7ED" stroke="#F2C69C"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#B45309"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#B45309" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1" y="2" width="16" height="13" rx="2" fill="#EDF3FF"/><path d="M5 7l3 2.5L5 12M10 12h3.5" stroke="#142746" stroke-width="1.35"/></g>
+      <text x="36" y="25.5" font-size="13.5" font-weight="700" fill="#142746">client.json</text>
+      <text x="14" y="43.0" font-size="11.2" fill="#142746">Application + SDK input</text>
+      <text x="14" y="59.5" font-size="10.7" font-weight="600" fill="#B45309">apiUrl &amp; sandboxUrl</text>
+      <text x="14" y="76.0" font-size="10.7" fill="#586C86">API key · templateID</text>
+    </g>
+    <g transform="translate(372, 66)">
+      <rect width="244" height="92" rx="10" fill="#F5F8FF" stroke="#C9D8ED"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#235CD7"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#235CD7" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="14" height="5" rx="1.5" fill="#EDF3FF"/><rect x="2" y="10.5" width="14" height="5" rx="1.5" fill="#EDF3FF"/><circle cx="5" cy="5" r="0.7" fill="#235CD7"/><circle cx="5" cy="13" r="0.7" fill="#235CD7"/></g>
+      <text x="36" y="25.5" font-size="13.5" font-weight="700" fill="#142746">controller.json</text>
+      <text x="14" y="43.0" font-size="10.7" font-weight="600" fill="#235CD7">cellglen serve controller</text>
+      <text x="14" y="59.5" font-size="11.2" fill="#142746">Public HTTPS listen endpoint</text>
+      <text x="14" y="76.0" font-size="10.7" fill="#586C86">Policy store + node inventory</text>
+    </g>
+    <g transform="translate(372, 178)">
+      <rect width="244" height="92" rx="10" fill="#ECF9F5" stroke="#A4DDD0" stroke-dasharray="4 3"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#0E7C66"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#0E7C66" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="7" fill="#EDF3FF"/><ellipse cx="9" cy="9" rx="3.2" ry="7"/><path d="M2.2 9h13.6"/></g>
+      <text x="36" y="25.5" font-size="13.5" font-weight="700" fill="#142746">data-gateway.json</text>
+      <text x="14" y="43.0" font-size="10.7" font-weight="600" fill="#0E7C66">cellglen serve gateway</text>
+      <text x="14" y="59.5" font-size="11.2" fill="#142746">Optional sandboxUrl listener</text>
+      <text x="14" y="76.0" font-size="10.7" fill="#586C86">Stateless · no policy DB</text>
+    </g>
+    <g transform="translate(750, 108)">
+      <rect width="222" height="124" rx="10" fill="#F5F8FF" stroke="#B9CEF2" stroke-width="1.25"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#235CD7"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#235CD7" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 1.5 16.5 5.5v7L9 16.5 1.5 12.5v-7Z" fill="#EDF3FF"/><path d="m1.5 5.5 7.5 4 7.5-4M9 9.5v7"/></g>
+      <text x="36" y="25.5" font-size="13.5" font-weight="700" fill="#142746">node-agent.json</text>
+      <text x="14" y="43.0" font-size="10.7" font-weight="600" fill="#235CD7">cellglen serve node-agent</text>
+      <text x="14" y="59.5" font-size="11.2" fill="#142746">Private mTLS listen endpoint</text>
+      <text x="14" y="76.0" font-size="10.7" fill="#586C86">Capacity, jail &amp; snapshot paths</text>
+      <text x="14" y="92.5" font-size="10.7" fill="#586C86">Root ceiling: vmm-helper.json</text>
+    </g>
+    <path d="M 236 152 H 262 Q 268 152 268 146 V 118 Q 268 112 274 112 H 364" fill="none" stroke="#235CD7" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="363,107.8 372,112 363,116.2" fill="#235CD7"/>
+    <text x="318" y="104" font-size="10.5" font-weight="600" text-anchor="middle" fill="#235CD7">apiUrl</text>
+    <text x="318" y="126" font-size="10" font-weight="400" text-anchor="middle" fill="#586C86">sandboxUrl opt. 1</text>
+    <path d="M 236 188 H 262 Q 268 188 268 194 V 218 Q 268 224 274 224 H 364" fill="none" stroke="#0E7C66" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="363,219.8 372,224 363,228.2" fill="#0E7C66"/>
+    <text x="318" y="216" font-size="10.5" font-weight="600" text-anchor="middle" fill="#0E7C66">sandboxUrl</text>
+    <text x="318" y="238" font-size="10" font-weight="400" text-anchor="middle" fill="#586C86">option 2</text>
+    <path d="M 616 112 H 712 Q 718 112 718 118 V 146 Q 718 152 724 152 H 742" fill="none" stroke="#235CD7" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="741,147.8 750,152 741,156.2" fill="#235CD7"/>
+    <text x="672" y="103" font-size="10.5" font-weight="600" text-anchor="middle" fill="#235CD7">nodes[].address</text>
+    <path d="M 616 224 H 712 Q 718 224 718 218 V 192 Q 718 186 724 186 H 742" fill="none" stroke="#0E7C66" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="741,181.8 750,186 741,190.2" fill="#0E7C66"/>
+    <text x="672" y="238" font-size="10.5" font-weight="600" text-anchor="middle" fill="#0E7C66">nodes[].url</text>
+    <text x="28" y="289" font-size="11.5" fill="#586C86">Standard cluster filenames shown; single-host mode collapses controller and execution-node settings into config/sandboxd.json.</text>
+  </g>
+</svg>

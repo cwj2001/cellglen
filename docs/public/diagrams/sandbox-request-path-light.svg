@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 308" role="img" aria-labelledby="title description">
+  <title id="title">Create a sandbox, then use its handle</title>
+  <desc id="description">The application creates a sandbox via apiUrl on the controller with its API key. The node provisions the guest and returns a sandbox handle, which sends commands and files through sandboxUrl to the owning node for token and expiry checks.</desc>
+
+  <rect x="0.5" y="0.5" width="999" height="307" rx="14" fill="#FFFFFF" stroke="#C9D8ED"/>
+
+  <g font-family="Segoe UI,-apple-system,Helvetica Neue,Arial,sans-serif">
+    <text x="28" y="34" font-size="13" font-weight="700" letter-spacing="0.6" fill="#235CD7">SANDBOX REQUEST PATH</text>
+    <text x="972" y="34" font-size="12" text-anchor="end" fill="#586C86">Management create on apiUrl, then direct token-checked I/O on sandboxUrl</text>
+    <line x1="28" y1="48" x2="972" y2="48" stroke="#C9D8ED" stroke-width="1"/>
+    <g transform="translate(28, 64)">
+      <rect width="944" height="100" rx="11" fill="#EDF3FF" stroke="#B9CEF2"/>
+      <text x="14" y="21" font-size="10.5" font-weight="700" letter-spacing="0.6" fill="#235CD7">PHASE 1 · CREATE SANDBOX (apiUrl)</text>
+      <text x="930" y="21" font-size="10.5" font-weight="600" text-anchor="end" fill="#586C86">Management plane</text>
+    </g>
+    <g transform="translate(28, 176)">
+      <rect width="944" height="100" rx="11" fill="#ECF9F5" stroke="#A4DDD0"/>
+      <text x="14" y="21" font-size="10.5" font-weight="700" letter-spacing="0.6" fill="#0E7C66">PHASE 2 · COMMANDS &amp; FILES (sandboxUrl)</text>
+      <text x="930" y="21" font-size="10.5" font-weight="600" text-anchor="end" fill="#586C86">Data plane</text>
+    </g>
+    <g transform="translate(44, 92)">
+      <rect width="206" height="60" rx="10" fill="#FFFFFF" stroke="#C9D8ED"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#235CD7"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#235CD7" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1" y="2" width="16" height="13" rx="2" fill="#EDF3FF"/><path d="M5 7l3 2.5L5 12M10 12h3.5" stroke="#142746" stroke-width="1.35"/></g>
+      <text x="36" y="25.5" font-size="12.5" font-weight="700" fill="#142746">Application / SDK</text>
+      <text x="14" y="44.0" font-size="10.7" fill="#586C86">POST /v2/sandboxes · X-API-KEY</text>
+    </g>
+    <g transform="translate(278, 92)">
+      <rect width="206" height="60" rx="10" fill="#FFFFFF" stroke="#C9D8ED"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#235CD7"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#235CD7" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="14" height="5" rx="1.5" fill="#EDF3FF"/><rect x="2" y="10.5" width="14" height="5" rx="1.5" fill="#EDF3FF"/><circle cx="5" cy="5" r="0.7" fill="#235CD7"/><circle cx="5" cy="13" r="0.7" fill="#235CD7"/></g>
+      <text x="36" y="25.5" font-size="12.5" font-weight="700" fill="#142746">Controller</text>
+      <text x="14" y="44.0" font-size="10.7" fill="#586C86">Validates key &amp; picks node</text>
+    </g>
+    <g transform="translate(512, 92)">
+      <rect width="206" height="60" rx="10" fill="#FFFFFF" stroke="#C9D8ED"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#235CD7"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#235CD7" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 1.5 16.5 5.5v7L9 16.5 1.5 12.5v-7Z" fill="#EDF3FF"/><path d="m1.5 5.5 7.5 4 7.5-4M9 9.5v7"/></g>
+      <text x="36" y="25.5" font-size="12.5" font-weight="700" fill="#142746">Execution Node</text>
+      <text x="14" y="44.0" font-size="10.7" fill="#586C86">Starts Firecracker &amp; lease</text>
+    </g>
+    <g transform="translate(746, 92)">
+      <rect width="206" height="60" rx="10" fill="#FFFFFF" stroke="#C9D8ED"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#235CD7"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#235CD7" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="6.2" cy="9" r="3.4" fill="#EDF3FF"/><path d="M9.6 9H16.5M13.5 9v2.6M16 9v2"/></g>
+      <text x="36" y="25.5" font-size="12.5" font-weight="700" fill="#142746">SDK Handle</text>
+      <text x="14" y="44.0" font-size="10.7" font-weight="600" fill="#235CD7">Returns SID + access token</text>
+    </g>
+    <line x1="250" y1="122" x2="270" y2="122" stroke="#235CD7" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="269,117.8 278,122 269,126.2" fill="#235CD7"/>
+    <line x1="484" y1="122" x2="504" y2="122" stroke="#235CD7" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="503,117.8 512,122 503,126.2" fill="#235CD7"/>
+    <line x1="718" y1="122" x2="738" y2="122" stroke="#235CD7" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="737,117.8 746,122 737,126.2" fill="#235CD7"/>
+    <g transform="translate(44, 204)">
+      <rect width="206" height="60" rx="10" fill="#FFFFFF" stroke="#C9D8ED"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#0E7C66"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#0E7C66" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="6.2" cy="9" r="3.4" fill="#EDF3FF"/><path d="M9.6 9H16.5M13.5 9v2.6M16 9v2"/></g>
+      <text x="36" y="25.5" font-size="12.5" font-weight="700" fill="#142746">SDK Handle</text>
+      <text x="14" y="44.0" font-size="10.7" fill="#586C86">Sends sandboxUrl + token</text>
+    </g>
+    <g transform="translate(278, 204)">
+      <rect width="206" height="60" rx="10" fill="#FFFFFF" stroke="#C9D8ED"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#0E7C66"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#0E7C66" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="7" fill="#EDF3FF"/><ellipse cx="9" cy="9" rx="3.2" ry="7"/><path d="M2.2 9h13.6"/></g>
+      <text x="36" y="25.5" font-size="12.5" font-weight="700" fill="#142746">Data Proxy / Gateway</text>
+      <text x="14" y="44.0" font-size="10.7" fill="#586C86">Routes by SID · no policy DB</text>
+    </g>
+    <g transform="translate(512, 204)">
+      <rect width="206" height="60" rx="10" fill="#FFFFFF" stroke="#C9D8ED"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#0E7C66"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#0E7C66" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 1.5 15.5 4v5c0 4-2.8 6.4-6.5 7.5C5.3 15.4 2.5 13 2.5 9V4Z" fill="#EDF3FF"/><path d="m6.5 9 1.8 1.8 3.4-3.6" stroke="#142746" stroke-width="1.4"/></g>
+      <text x="36" y="25.5" font-size="12.5" font-weight="700" fill="#142746">Owning Node</text>
+      <text x="14" y="44.0" font-size="10.7" fill="#586C86">Checks token + effective expiry</text>
+    </g>
+    <g transform="translate(746, 204)">
+      <rect width="206" height="60" rx="10" fill="#FFFFFF" stroke="#C9D8ED"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#0E7C66"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#0E7C66" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1" y="2" width="16" height="13" rx="2" fill="#EDF3FF"/><path d="M5 7l3 2.5L5 12M10 12h3.5" stroke="#142746" stroke-width="1.35"/></g>
+      <text x="36" y="25.5" font-size="12.5" font-weight="700" fill="#142746">Guest envd</text>
+      <text x="14" y="44.0" font-size="10.7" font-weight="600" fill="#0E7C66">Runs commands &amp; file I/O</text>
+    </g>
+    <line x1="250" y1="234" x2="270" y2="234" stroke="#0E7C66" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="269,229.8 278,234 269,238.2" fill="#0E7C66"/>
+    <line x1="484" y1="234" x2="504" y2="234" stroke="#0E7C66" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="503,229.8 512,234 503,238.2" fill="#0E7C66"/>
+    <line x1="718" y1="234" x2="738" y2="234" stroke="#0E7C66" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="737,229.8 746,234 737,238.2" fill="#0E7C66"/>
+    <text x="28" y="293" font-size="11.5" fill="#586C86">Descriptor refusal after accepted execution is not permission to create a replacement; inspect the original request first.</text>
+  </g>
+</svg>

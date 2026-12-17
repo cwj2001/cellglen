@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 320" role="img" aria-labelledby="title description">
+  <title id="title">Declared application HTTP routing and authorization</title>
+  <desc id="description">Requests carrying any sandbox selector or token enter data routing before management and health routes. Remote traffic takes a pinned role-mTLS hop to the owning node, which checks owner, token, expiry, and declared port, then strips platform headers while keeping app Authorization.</desc>
+
+  <rect x="0.5" y="0.5" width="999" height="319" rx="14" fill="#FFFFFF" stroke="#C9D8ED"/>
+
+  <g font-family="Segoe UI,-apple-system,Helvetica Neue,Arial,sans-serif">
+    <text x="28" y="34" font-size="13" font-weight="700" letter-spacing="0.6" fill="#235CD7">DECLARED APPLICATION HTTP</text>
+    <text x="972" y="34" font-size="12" text-anchor="end" fill="#586C86">Sandbox headers route before management; platform credentials are stripped before the guest</text>
+    <line x1="28" y1="48" x2="972" y2="48" stroke="#C9D8ED" stroke-width="1"/>
+    <g transform="translate(28, 122)">
+      <rect width="152" height="96" rx="10" fill="#F5F8FF" stroke="#C9D8ED"/>
+      <rect x="14" y="0" width="42" height="3.5" rx="1.75" fill="#235CD7"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#235CD7" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="7" fill="#EDF3FF"/><ellipse cx="9" cy="9" rx="3.2" ry="7"/><path d="M2.2 9h13.6"/></g>
+      <text x="36" y="25.5" font-size="12.2" font-weight="700" fill="#142746">Client Request</text>
+      <text x="14" y="43.0" font-size="11.2" fill="#142746">SID + guest port</text>
+      <text x="14" y="59.5" font-size="10.7" fill="#586C86">+ sandbox token</text>
+      <text x="14" y="76.0" font-size="10.7" font-weight="600" fill="#235CD7">Public HTTPS</text>
+    </g>
+    <g transform="translate(210, 128)">
+      <rect width="138" height="84" rx="10" fill="#EDF3FF" stroke="#B9CEF2" stroke-width="1.25"/>
+      <text x="69.0" y="30.0" font-size="12" font-weight="700" text-anchor="middle" fill="#142746">Any selector</text>
+      <text x="69.0" y="46.0" font-size="10.8" font-weight="600" text-anchor="middle" fill="#235CD7">or token</text>
+      <text x="69.0" y="62.0" font-size="10.8" font-weight="600" text-anchor="middle" fill="#235CD7">header?</text>
+    </g>
+    <line x1="180" y1="170" x2="202" y2="170" stroke="#235CD7" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="201,165.8 210,170 201,174.2" fill="#235CD7"/>
+    <g transform="translate(442, 64)">
+      <rect width="246" height="62" rx="10" fill="#F3F6FA" stroke="#C6D3E3"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#536B8C"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#536B8C" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="14" height="5" rx="1.5" fill="#EDF3FF"/><rect x="2" y="10.5" width="14" height="5" rx="1.5" fill="#EDF3FF"/><circle cx="5" cy="5" r="0.7" fill="#536B8C"/><circle cx="5" cy="13" r="0.7" fill="#536B8C"/></g>
+      <text x="36" y="25.5" font-size="12.5" font-weight="700" fill="#142746">Management / Health</text>
+      <text x="14" y="44.0" font-size="10.7" fill="#586C86">Normal controller routes (no guest hop)</text>
+    </g>
+    <g transform="translate(442, 140)">
+      <rect width="194" height="54" rx="10" fill="#F5F8FF" stroke="#C9D8ED"/>
+      <g transform="translate(12, 9)" fill="none" stroke="#235CD7" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="8" width="12" height="8" rx="2" fill="#EDF3FF"/><path d="M6 8V5.5a3 3 0 0 1 6 0V8"/></g>
+      <text x="36" y="22.5" font-size="12.5" font-weight="700" fill="#142746">Pinned Node Hop</text>
+      <text x="14" y="39.0" font-size="10.7" font-weight="600" fill="#235CD7">Private role mTLS</text>
+    </g>
+    <g transform="translate(442, 214)">
+      <rect width="194" height="74" rx="10" fill="#ECF9F5" stroke="#A4DDD0"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#0E7C66"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#0E7C66" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 1.5 15.5 4v5c0 4-2.8 6.4-6.5 7.5C5.3 15.4 2.5 13 2.5 9V4Z" fill="#EDF3FF"/><path d="m6.5 9 1.8 1.8 3.4-3.6" stroke="#142746" stroke-width="1.4"/></g>
+      <text x="36" y="25.5" font-size="12.5" font-weight="700" fill="#142746">Owning Node Check</text>
+      <text x="14" y="44.0" font-size="11.2" fill="#142746">Owner, token, expiry</text>
+      <text x="14" y="61.5" font-size="10.7" fill="#586C86">&amp; ready port mapping</text>
+    </g>
+    <g transform="translate(662, 214)">
+      <rect width="142" height="74" rx="10" fill="#F5F8FF" stroke="#C9D8ED"/>
+      <rect x="14" y="0" width="39" height="3.5" rx="1.75" fill="#0E7C66"/>
+      <text x="14" y="25" font-size="12.5" font-weight="700" fill="#142746">Strip Headers</text>
+      <text x="14" y="44.0" font-size="11.2" fill="#142746">Drop platform creds</text>
+      <text x="14" y="61.5" font-size="10.7" font-weight="600" fill="#0E7C66">Keep app Auth</text>
+    </g>
+    <g transform="translate(830, 214)">
+      <rect width="142" height="74" rx="10" fill="#ECF9F5" stroke="#0E7C66" stroke-width="1.25"/>
+      <rect x="14" y="0" width="39" height="3.5" rx="1.75" fill="#0E7C66"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#0E7C66" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1" y="2" width="16" height="13" rx="2" fill="#EDF3FF"/><path d="M5 7l3 2.5L5 12M10 12h3.5" stroke="#142746" stroke-width="1.35"/></g>
+      <text x="36" y="25.5" font-size="12.5" font-weight="700" fill="#142746">Guest App</text>
+      <text x="14" y="44.0" font-size="11.2" fill="#142746">Private loopback</text>
+      <text x="14" y="61.5" font-size="10.7" font-weight="600" fill="#0E7C66">Declared port</text>
+    </g>
+    <path d="M 279 128 V 101 Q 279 95 285 95 H 434" fill="none" stroke="#536B8C" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="433,90.8 442,95 433,99.2" fill="#536B8C"/>
+    <text x="360" y="88" font-size="10.5" font-weight="600" text-anchor="middle" fill="#536B8C">No · Normal</text>
+    <line x1="348" y1="167" x2="434" y2="167" stroke="#235CD7" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="433,162.8 442,167 433,171.2" fill="#235CD7"/>
+    <text x="395.0" y="159.0" font-size="10.5" font-weight="600" text-anchor="middle" fill="#235CD7">Yes · Remote</text>
+    <path d="M 279 212 V 245 Q 279 251 285 251 H 434" fill="none" stroke="#0E7C66" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="433,246.8 442,251 433,255.2" fill="#0E7C66"/>
+    <text x="360" y="267" font-size="10.5" font-weight="600" text-anchor="middle" fill="#0E7C66">Yes · Embedded</text>
+    <line x1="539" y1="194" x2="539" y2="206" stroke="#235CD7" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="534.8,205 543.2,205 539,214" fill="#235CD7"/>
+    <line x1="636" y1="251" x2="654" y2="251" stroke="#0E7C66" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="653,246.8 662,251 653,255.2" fill="#0E7C66"/>
+    <line x1="804" y1="251" x2="822" y2="251" stroke="#0E7C66" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="821,246.8 830,251 821,255.2" fill="#0E7C66"/>
+    <text x="28" y="305" font-size="11.5" fill="#586C86">Public requests carrying any sandbox selector or token enter data routing even when invalid; app Authorization is preserved.</text>
+  </g>
+</svg>

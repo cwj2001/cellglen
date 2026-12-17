@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 316" role="img" aria-labelledby="title description">
+  <title id="title">Choose observation or recovery without replay</title>
+  <desc id="description">If an outcome is unknown, observe the same ID and preserve original state rather than replaying. Fix proven causes when no recovery is needed; otherwise separate node metadata recovery (same-boot restart or node replacement) from guest state recovery (published checkpoint with a new SID and token).</desc>
+
+  <rect x="0.5" y="0.5" width="999" height="315" rx="14" fill="#FFFFFF" stroke="#C9D8ED"/>
+
+  <g font-family="Segoe UI,-apple-system,Helvetica Neue,Arial,sans-serif">
+    <text x="28" y="34" font-size="13" font-weight="700" letter-spacing="0.6" fill="#235CD7">OBSERVATION &amp; RECOVERY</text>
+    <text x="972" y="34" font-size="12" text-anchor="end" fill="#586C86">Observe uncertain work first; separate node metadata from guest state recovery</text>
+    <line x1="28" y1="48" x2="972" y2="48" stroke="#C9D8ED" stroke-width="1"/>
+    <g transform="translate(28, 68)">
+      <rect width="212" height="62" rx="10" fill="#EDF3FF" stroke="#B9CEF2" stroke-width="1.25"/>
+      <text x="106.0" y="27.0" font-size="12" font-weight="700" text-anchor="middle" fill="#142746">1 · Outcome known?</text>
+      <text x="106.0" y="43.0" font-size="10.8" font-weight="600" text-anchor="middle" fill="#235CD7">Confirmed reply received?</text>
+    </g>
+    <g transform="translate(282, 68)">
+      <rect width="212" height="62" rx="10" fill="#EDF3FF" stroke="#B9CEF2" stroke-width="1.25"/>
+      <text x="106.0" y="27.0" font-size="12" font-weight="700" text-anchor="middle" fill="#142746">2 · Recovery needed?</text>
+      <text x="106.0" y="43.0" font-size="10.8" font-weight="600" text-anchor="middle" fill="#235CD7">Lost state or crash?</text>
+    </g>
+    <g transform="translate(634, 68)">
+      <rect width="232" height="62" rx="10" fill="#EDF3FF" stroke="#B9CEF2" stroke-width="1.25"/>
+      <text x="116.0" y="27.0" font-size="12" font-weight="700" text-anchor="middle" fill="#142746">3 · Which state?</text>
+      <text x="116.0" y="43.0" font-size="10.8" font-weight="600" text-anchor="middle" fill="#235CD7">Node metadata vs. guest</text>
+    </g>
+    <line x1="240" y1="99" x2="274" y2="99" stroke="#235CD7" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="273,94.8 282,99 273,103.2" fill="#235CD7"/>
+    <text x="261.0" y="91.0" font-size="10.5" font-weight="600" text-anchor="middle" fill="#235CD7">Yes</text>
+    <line x1="494" y1="99" x2="626" y2="99" stroke="#235CD7" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="625,94.8 634,99 625,103.2" fill="#235CD7"/>
+    <text x="564.0" y="91.0" font-size="10.5" font-weight="600" text-anchor="middle" fill="#235CD7">Yes</text>
+    <g transform="translate(28, 174)">
+      <rect width="212" height="108" rx="10" fill="#FFF7ED" stroke="#F2C69C"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#B45309"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#B45309" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 2 16.5 15H1.5Z" fill="#EDF3FF"/><path d="M9 7v3.6M9 13v.3"/></g>
+      <text x="36" y="25.5" font-size="13" font-weight="700" fill="#142746">Observe Same ID</text>
+      <text x="14" y="43.0" font-size="11.2" fill="#142746">Query original intent</text>
+      <text x="14" y="59.5" font-size="10.7" fill="#586C86">Preserve original state</text>
+      <text x="14" y="76.0" font-size="10.7" font-weight="600" fill="#B45309">Never blindly replay</text>
+    </g>
+    <g transform="translate(282, 174)">
+      <rect width="212" height="108" rx="10" fill="#F3F6FA" stroke="#C6D3E3"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#536B8C"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#536B8C" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="7" fill="#EDF3FF"/><path d="m6 9.2 2.1 2.1 4-4.2"/></g>
+      <text x="36" y="25.5" font-size="13" font-weight="700" fill="#142746">Fix Proven Cause</text>
+      <text x="14" y="43.0" font-size="11.2" fill="#142746">Correct confirmed failure</text>
+      <text x="14" y="59.5" font-size="10.7" fill="#586C86">Check config or limits</text>
+      <text x="14" y="76.0" font-size="10.7" fill="#586C86">No state recovery needed</text>
+    </g>
+    <g transform="translate(536, 174)">
+      <rect width="208" height="108" rx="10" fill="#F5F8FF" stroke="#B9CEF2"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#235CD7"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#235CD7" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="14" height="5" rx="1.5" fill="#EDF3FF"/><rect x="2" y="10.5" width="14" height="5" rx="1.5" fill="#EDF3FF"/><circle cx="5" cy="5" r="0.7" fill="#235CD7"/><circle cx="5" cy="13" r="0.7" fill="#235CD7"/></g>
+      <text x="36" y="25.5" font-size="13" font-weight="700" fill="#142746">Node Metadata</text>
+      <text x="14" y="43.0" font-size="11.2" fill="#142746">Same-boot daemon restart</text>
+      <text x="14" y="59.5" font-size="10.7" fill="#586C86">with intact state dir, or</text>
+      <text x="14" y="76.0" font-size="10.7" font-weight="600" fill="#235CD7">replace the failed node</text>
+    </g>
+    <g transform="translate(764, 174)">
+      <rect width="208" height="108" rx="10" fill="#ECF9F5" stroke="#A4DDD0"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#0E7C66"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#0E7C66" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="14" height="11" rx="2" fill="#EDF3FF"/><circle cx="9" cy="9.5" r="2.8"/><path d="M6.5 4 7.5 2.2h3L11.5 4"/></g>
+      <text x="36" y="25.5" font-size="13" font-weight="700" fill="#142746">Guest State</text>
+      <text x="14" y="43.0" font-size="11.2" fill="#142746">Restore published shared</text>
+      <text x="14" y="59.5" font-size="10.7" fill="#586C86">checkpoint on receiver</text>
+      <text x="14" y="76.0" font-size="10.7" font-weight="600" fill="#0E7C66">New SID + new token</text>
+    </g>
+    <line x1="134" y1="130" x2="134" y2="166" stroke="#B45309" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="129.8,165 138.2,165 134,174" fill="#B45309"/>
+    <text x="142" y="155.5" font-size="10.5" font-weight="600" text-anchor="start" fill="#B45309">No</text>
+    <line x1="388" y1="130" x2="388" y2="166" stroke="#536B8C" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="383.8,165 392.2,165 388,174" fill="#536B8C"/>
+    <text x="396" y="155.5" font-size="10.5" font-weight="600" text-anchor="start" fill="#536B8C">No</text>
+    <path d="M 750 130 V 146 Q 750 152 744 152 H 646 Q 640 152 640 158 V 166" fill="none" stroke="#235CD7" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="635.8,165 644.2,165 640,174" fill="#235CD7"/>
+    <text x="694" y="146" font-size="10.5" font-weight="600" text-anchor="middle" fill="#235CD7">Metadata</text>
+    <path d="M 750 130 V 146 Q 750 152 756 152 H 862 Q 868 152 868 158 V 166" fill="none" stroke="#0E7C66" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="863.8,165 872.2,165 868,174" fill="#0E7C66"/>
+    <text x="812" y="146" font-size="10.5" font-weight="600" text-anchor="middle" fill="#0E7C66">Guest</text>
+    <text x="28" y="301" font-size="11.5" fill="#586C86">External S3 datasets are outside node and checkpoint recovery and must be backed up and coordinated separately.</text>
+  </g>
+</svg>

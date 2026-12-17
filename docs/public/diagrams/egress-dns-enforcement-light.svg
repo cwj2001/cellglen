@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 312" role="img" aria-labelledby="title description">
+  <title id="title">Egress policy intersection and anti-rebinding DNS proxy</title>
+  <desc id="description">Sandbox allowOut and denyOut requests are intersected with the root-owned helper ceiling in /etc/cellglen/vmm-helper.json to build a default-drop nftables table. Guest DNS routes through 172.30.0.1:53, refusing disallowed IPs or installing timed kernel grants with clamped TTLs.</desc>
+
+  <rect x="0.5" y="0.5" width="999" height="311" rx="14" fill="#FFFFFF" stroke="#C9D8ED"/>
+
+  <g font-family="Segoe UI,-apple-system,Helvetica Neue,Arial,sans-serif">
+    <text x="28" y="34" font-size="13" font-weight="700" letter-spacing="0.6" fill="#235CD7">EGRESS &amp; ANTI-REBINDING DNS</text>
+    <text x="972" y="34" font-size="12" text-anchor="end" fill="#586C86">Root ceiling intersection and kernel-enforced timed IP grants</text>
+    <line x1="28" y1="48" x2="972" y2="48" stroke="#C9D8ED" stroke-width="1"/>
+    <g transform="translate(28, 66)">
+      <rect width="214" height="92" rx="10" fill="#F5F8FF" stroke="#C9D8ED"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#235CD7"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#235CD7" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2h6.5L14.5 6v10H4Z" fill="#EDF3FF"/><path d="M10.5 2v4h4M6.5 10h5M6.5 13h3.5"/></g>
+      <text x="36" y="25.5" font-size="13" font-weight="700" fill="#142746">Sandbox Request</text>
+      <text x="14" y="43.0" font-size="11.2" fill="#142746">(baseline - denyOut)</text>
+      <text x="14" y="59.5" font-size="10.7" font-weight="600" fill="#235CD7">union allowOut</text>
+      <text x="14" y="76.0" font-size="10.7" fill="#586C86">Create or updateNetwork</text>
+    </g>
+    <g transform="translate(28, 174)">
+      <rect width="214" height="102" rx="10" fill="#FEF2F2" stroke="#F1B5B5"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#B91C1C"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#B91C1C" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 1.5 15.5 4v5c0 4-2.8 6.4-6.5 7.5C5.3 15.4 2.5 13 2.5 9V4Z" fill="#EDF3FF"/><path d="m6.5 9 1.8 1.8 3.4-3.6" stroke="#142746" stroke-width="1.4"/></g>
+      <text x="36" y="25.5" font-size="13" font-weight="700" fill="#142746">Root Policy Ceiling</text>
+      <text x="14" y="43.0" font-size="10.7" font-weight="600" fill="#B91C1C">/etc/cellglen/vmm-helper.json</text>
+      <text x="14" y="59.5" font-size="11.2" fill="#142746">Blocks private, metadata,</text>
+      <text x="14" y="76.0" font-size="10.7" fill="#586C86">&amp; controlAddresses IPs</text>
+    </g>
+    <g transform="translate(280, 114)">
+      <rect width="198" height="112" rx="10" fill="#F5F8FF" stroke="#B9CEF2" stroke-width="1.25"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#235CD7"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#235CD7" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="8" width="12" height="8" rx="2" fill="#EDF3FF"/><path d="M6 8V5.5a3 3 0 0 1 6 0V8"/></g>
+      <text x="36" y="25.5" font-size="13" font-weight="700" fill="#142746">Slot nftables</text>
+      <text x="14" y="43.0" font-size="10.7" font-weight="600" fill="#235CD7">inet cellglen_egress</text>
+      <text x="14" y="59.5" font-size="11.2" fill="#142746">Default-drop firewall</text>
+      <text x="14" y="76.0" font-size="10.7" fill="#586C86">Generation-tagged ct mark</text>
+      <text x="14" y="92.5" font-size="10.7" fill="#586C86">Enforced per sandbox slot</text>
+    </g>
+    <path d="M 242 112 H 256 Q 261 112 261 118 V 146 Q 261 152 266 152 H 272" fill="none" stroke="#235CD7" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="271,147.8 280,152 271,156.2" fill="#235CD7"/>
+    <path d="M 242 224 H 256 Q 261 224 261 218 V 192 Q 261 186 266 186 H 272" fill="none" stroke="#B91C1C" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="271,181.8 280,186 271,190.2" fill="#B91C1C"/>
+    <g transform="translate(510, 66)">
+      <rect width="204" height="210" rx="11" fill="#EDF3FF" stroke="#B9CEF2"/>
+      <text x="14" y="21" font-size="10.5" font-weight="700" letter-spacing="0.6" fill="#235CD7">PER-SLOT DNS PROXY</text>
+    </g>
+    <g transform="translate(524, 96)">
+      <rect width="176" height="68" rx="10" fill="#FFFFFF" stroke="#C9D8ED"/>
+      <g transform="translate(12, 9)" fill="none" stroke="#235CD7" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="7" fill="#EDF3FF"/><ellipse cx="9" cy="9" rx="3.2" ry="7"/><path d="M2.2 9h13.6"/></g>
+      <text x="36" y="22.5" font-size="12.5" font-weight="700" fill="#142746">172.30.0.1:53</text>
+      <text x="14" y="39.0" font-size="11.2" fill="#142746">Direct port 53 blocked</text>
+      <text x="14" y="56.5" font-size="10.7" fill="#586C86">Validates resolved IPs</text>
+    </g>
+    <g transform="translate(524, 196)">
+      <rect width="176" height="64" rx="10" fill="#FFFFFF" stroke="#B9CEF2" stroke-width="1.25"/>
+      <text x="88.0" y="28.0" font-size="12" font-weight="700" text-anchor="middle" fill="#142746">All IPs permitted?</text>
+      <text x="88.0" y="44.0" font-size="10.8" font-weight="600" text-anchor="middle" fill="#235CD7">Check ceiling &amp; prefixes</text>
+    </g>
+    <line x1="478" y1="130" x2="516" y2="130" stroke="#235CD7" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="515,125.8 524,130 515,134.2" fill="#235CD7"/>
+    <line x1="612" y1="164" x2="612" y2="188" stroke="#235CD7" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="607.8,187 616.2,187 612,196" fill="#235CD7"/>
+    <g transform="translate(766, 72)">
+      <rect width="206" height="86" rx="10" fill="#FEF2F2" stroke="#F1B5B5"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#B91C1C"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#B91C1C" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 2 16.5 15H1.5Z" fill="#EDF3FF"/><path d="M9 7v3.6M9 13v.3"/></g>
+      <text x="36" y="25.5" font-size="13" font-weight="700" fill="#142746">Return REFUSED</text>
+      <text x="14" y="44.0" font-size="11.2" fill="#142746">Zero firewall grants</text>
+      <text x="14" y="61.5" font-size="10.7" fill="#586C86">Blocked event audited</text>
+    </g>
+    <g transform="translate(766, 180)">
+      <rect width="206" height="96" rx="10" fill="#ECF9F5" stroke="#A4DDD0"/>
+      <rect x="14" y="0" width="48" height="3.5" rx="1.75" fill="#0E7C66"/>
+      <g transform="translate(12, 12)" fill="none" stroke="#0E7C66" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="7" fill="#EDF3FF"/><path d="m6 9.2 2.1 2.1 4-4.2"/></g>
+      <text x="36" y="25.5" font-size="13" font-weight="700" fill="#142746">Timed nftables Grant</text>
+      <text x="14" y="43.0" font-size="11.2" fill="#142746">Millisecond-timed IP set</text>
+      <text x="14" y="59.5" font-size="10.7" fill="#586C86">Netlink TTL readback</text>
+      <text x="14" y="76.0" font-size="10.7" font-weight="600" fill="#0E7C66">Clamped DNS reply</text>
+    </g>
+    <path d="M 700 214 H 728 Q 734 214 734 208 V 121 Q 734 115 740 115 H 758" fill="none" stroke="#B91C1C" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="757,110.8 766,115 757,119.2" fill="#B91C1C"/>
+    <text x="748" y="106" font-size="10.5" font-weight="600" text-anchor="middle" fill="#B91C1C">No</text>
+    <line x1="700" y1="236" x2="758" y2="236" stroke="#0E7C66" stroke-width="1.75" stroke-linecap="round"/>
+    <polygon points="757,231.8 766,236 757,240.2" fill="#0E7C66"/>
+    <text x="733" y="252" font-size="10.5" font-weight="600" text-anchor="middle" fill="#0E7C66">Yes</text>
+    <text x="28" y="297" font-size="11.5" fill="#586C86">Updating a live policy bumps the generation ct mark so previously established connections to revoked targets stop immediately.</text>
+  </g>
+</svg>

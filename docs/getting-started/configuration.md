@@ -20,8 +20,9 @@ For exact field definitions and validation rules, see the [configuration referen
 
 ## Separate client input from service configuration
 
-<p class="docs-diagram docs-diagram-figure" tabindex="0">
-  <img src="../public/diagrams/configuration-map.webp" width="1400" height="788" alt="The client input configures apiUrl and sandboxUrl. apiUrl reaches cellglen serve controller (controller.json), and sandboxUrl reaches either the controller or an optional data gateway (data-gateway.json). Both reach the private node-agent listener (node-agent.json)." loading="lazy" />
+<p class="docs-diagram docs-diagram-svg" tabindex="0">
+  <img src="../public/diagrams/configuration-map-light.svg#gh-light-mode-only" alt="The client input configures apiUrl and sandboxUrl. apiUrl reaches cellglen serve controller (controller.json), and sandboxUrl reaches either the controller or an optional data gateway (data-gateway.json). Both reach the private node-agent listener (node-agent.json)." />
+  <img src="../public/diagrams/configuration-map-dark.svg#gh-dark-mode-only" alt="The client input configures apiUrl and sandboxUrl. apiUrl reaches cellglen serve controller (controller.json), and sandboxUrl reaches either the controller or an optional data gateway (data-gateway.json). Both reach the private node-agent listener (node-agent.json)." />
 </p>
 
 The application sends management requests to the controller at `apiUrl`. Its `sandboxUrl` points to that same listener or to a separate data gateway. In a cluster, the controller and gateway know the private execution-node addresses; the application does not need them.
@@ -71,8 +72,9 @@ After create, an SDK handle sends commands, files, PTY, watch, and declared appl
 
 ## Keep credentials separate
 
-<p class="docs-diagram docs-diagram-figure" tabindex="0">
-  <img src="../public/diagrams/credential-map.webp" width="1400" height="933" alt="The application's raw management key is checked by the controller against apiKeySha256. The sandbox handle's access token is checked by the owning node against the effective expiry. Controller and optional gateway role certificates authenticate private node hops; none of these is a dataset credential." loading="lazy" />
+<p class="docs-diagram docs-diagram-svg" tabindex="0">
+  <img src="../public/diagrams/credential-map-light.svg#gh-light-mode-only" alt="The application's raw management key is checked by the controller against apiKeySha256. The sandbox handle's access token is checked by the owning node against the effective expiry. Controller and optional gateway role certificates authenticate private node hops; none of these is a dataset credential." />
+  <img src="../public/diagrams/credential-map-dark.svg#gh-dark-mode-only" alt="The application's raw management key is checked by the controller against apiKeySha256. The sandbox handle's access token is checked by the owning node against the effective expiry. Controller and optional gateway role certificates authenticate private node hops; none of these is a dataset credential." />
 </p>
 
 | Credential | Who holds it | Verified by |
