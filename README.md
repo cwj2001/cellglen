@@ -18,6 +18,7 @@ CellGlen runs Firecracker microVM sandboxes on Linux hosts with `/dev/kvm`. Use 
 | Metric | Measured result | Environment |
 | --- | --- | --- |
 | **Active density (`32 MiB` dirty RAM/VM)** | **`4,989` live VMs** (`94.7%` RAM, `0` OOM); `429` VMs single-node / `1,251` on 2 workers | 104c / 376.3 GiB bare metal; 16c / 31.1 GiB & 48c / 93.1 GiB nested KVM |
+| **Idle / light density** | **`1,000` live VMs** (`4,838 MiB` free, `0` OOM); `1,981` on 2 workers; **`1,500` recorded (`1,908` live)** past nested cliff | 16c / 31.1 GiB & 48c / 93.1 GiB nested KVM; 104c / 376.3 GiB bare metal |
 | **Snapshot restore & cold-start burst** | **`P50 206.2 ms`** (`min 196.1 ms`; retest `210.9 ms`), **`28.07 creates/s`** peak (`128/128` zero `503`s) | 104c bare metal (loopback, `probe_interfaces=false`) |
 | **Data-plane concurrency (500 live VMs)** | **`2,592.4 ops/s`** `exec`, **`1,163.6 rt/s` (`145.5 MiB/s`)** `64 KiB` file RT (`0.0%` err at `2,048` conc.) | 104c bare metal (`maxConcurrentGuestRequests=4096`) |
 | **Multi-tier suspend at 90% ceiling (`4,490` active VMs)** | Resident `pause`/`resume` `100%` pass (`1 → 256` waves + `3×64` cycles); `hibernate` reclaimed `4.29 GiB` & burst `63/63` VMs; `4,490/4,490` teardown in **`131.98 s`** (`0` residue) | 104c / 376.3 GiB bare metal |
