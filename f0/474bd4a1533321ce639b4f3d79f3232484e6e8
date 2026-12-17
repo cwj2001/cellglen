@@ -1,0 +1,139 @@
+docs/.vitepress/theme/style.css
+  s_42cbc1d7a19531::t_d8c8547ee5061f 37-38
+docs/concepts/architecture.md
+  s_a89da1666f69a0::t_21ccff8ce173ac 16-18
+docs/concepts/lifecycle.md
+  s_a89da1666f69a0::t_c3d1a18495ee85 13-15,48-50
+docs/development/documentation.md
+  s_42cbc1d7a19531::t_ae7e7b00458105 66-67,69
+docs/getting-started/cluster.md
+  s_a89da1666f69a0::t_1ee0475002e11a 19-21
+docs/getting-started/configuration.md
+  s_a89da1666f69a0::t_3ae78ddd1596a8 23-25,75-77
+docs/getting-started/installation.md
+  s_a89da1666f69a0::t_c42d252a6b532d 74-76
+docs/getting-started/quickstart.md
+  s_a89da1666f69a0::t_d6e3789d3f4261 41-43
+docs/guides/application-http.md
+  s_a89da1666f69a0::t_8783a18e399c79 27-29
+docs/guides/checkpoints.md
+  s_a89da1666f69a0::t_918f42a08e3d9c 59-61,64-66
+docs/guides/create-intents.md
+  s_a89da1666f69a0::t_db40b0143a1809 7-9
+docs/guides/credentials.md
+  s_a89da1666f69a0::t_0117b10fc20df3 12-14
+docs/guides/egress.md
+  s_a89da1666f69a0::t_78e485d9c27a97 5-7
+docs/guides/pty-and-watch.md
+  s_a89da1666f69a0::t_c7f115d2440164 5-7
+docs/guides/storage.md
+  s_a89da1666f69a0::t_efb2243f64f8eb 11-13
+docs/operations/benchmarks.md
+  s_42cbc1d7a19531::t_63cb39f62993c0 9
+docs/operations/day-two.md
+  s_a89da1666f69a0::t_072c39e29308b5 110-112
+docs/operations/deployment.md
+  s_a89da1666f69a0::t_b934f6b0ef79ca 7-9
+docs/operations/security.md
+  s_a89da1666f69a0::t_c7315c480178c4 10-12
+docs/operations/troubleshooting.md
+  s_a89da1666f69a0::t_d873eb08db26c0 9-11
+docs/public/diagrams/application-http-path-dark.svg
+  s_a89da1666f69a0::t_39049a836b8cd6 1-81
+docs/public/diagrams/application-http-path-light.svg
+  s_a89da1666f69a0::t_deed97bf4b7505 1-81
+docs/public/diagrams/capture-restore-timeline-dark.svg
+  s_a89da1666f69a0::t_7c98c0e8a15449 1-85
+docs/public/diagrams/capture-restore-timeline-light.svg
+  s_a89da1666f69a0::t_8aedc15c637348 1-85
+docs/public/diagrams/cluster-bootstrap-flow-dark.svg
+  s_a89da1666f69a0::t_1eaa433a7dd78f 1-87
+docs/public/diagrams/cluster-bootstrap-flow-light.svg
+  s_a89da1666f69a0::t_713cf9c54854e5 1-87
+docs/public/diagrams/configuration-map-dark.svg
+  s_a89da1666f69a0::t_95fb19c9613c72 1-64
+docs/public/diagrams/configuration-map-light.svg
+  s_a89da1666f69a0::t_616dca301bc713 1-64
+docs/public/diagrams/create-intent-recovery-dark.svg
+  s_a89da1666f69a0::t_9c1f6fb67a80a4 1-86
+docs/public/diagrams/create-intent-recovery-light.svg
+  s_a89da1666f69a0::t_6febc0aae1cf20 1-86
+docs/public/diagrams/credential-broker-flow-dark.svg
+  s_a89da1666f69a0::t_2e0950ccad6167 1-98
+docs/public/diagrams/credential-broker-flow-light.svg
+  s_a89da1666f69a0::t_31091380dd8c33 1-98
+docs/public/diagrams/credential-map-dark.svg
+  s_a89da1666f69a0::t_029164c1b04f78 1-73
+docs/public/diagrams/credential-map-light.svg
+  s_a89da1666f69a0::t_7f59b200d52637 1-73
+docs/public/diagrams/deployment-checks-dark.svg
+  s_a89da1666f69a0::t_e992fe16665fc9 1-71
+docs/public/diagrams/deployment-checks-light.svg
+  s_a89da1666f69a0::t_1304bb92921e5f 1-71
+docs/public/diagrams/deployment-topology-dark.svg
+  s_a89da1666f69a0::t_e17030128dfcad 1-89
+docs/public/diagrams/deployment-topology-light.svg
+  s_a89da1666f69a0::t_a852687c77cc31 1-89
+docs/public/diagrams/egress-dns-enforcement-dark.svg
+  s_a89da1666f69a0::t_28efc2c97d88dc 1-88
+docs/public/diagrams/egress-dns-enforcement-light.svg
+  s_a89da1666f69a0::t_4597225dbbeca9 1-88
+docs/public/diagrams/full-checkpoint-restore-dark.svg
+  s_a89da1666f69a0::t_e82b49efac6677 1-70
+docs/public/diagrams/full-checkpoint-restore-light.svg
+  s_a89da1666f69a0::t_ba35ba7b34280e 1-70
+docs/public/diagrams/lifecycle-outcomes-dark.svg
+  s_a89da1666f69a0::t_4a4561a82d47aa 1-66
+docs/public/diagrams/lifecycle-outcomes-light.svg
+  s_a89da1666f69a0::t_357f65ec618fb0 1-66
+docs/public/diagrams/node-drain-eviction-dark.svg
+  s_a89da1666f69a0::t_90b5e45f2f4c0f 1-79
+docs/public/diagrams/node-drain-eviction-light.svg
+  s_a89da1666f69a0::t_50858592eeb9d8 1-79
+docs/public/diagrams/recovery-path-dark.svg
+  s_a89da1666f69a0::t_3c16cc13cb93f3 1-82
+docs/public/diagrams/recovery-path-light.svg
+  s_a89da1666f69a0::t_6e5a313debd797 1-82
+docs/public/diagrams/sandbox-request-path-dark.svg
+  s_a89da1666f69a0::t_dda8dc8cadd13c 1-91
+docs/public/diagrams/sandbox-request-path-light.svg
+  s_a89da1666f69a0::t_56c63892be9cf5 1-91
+docs/public/diagrams/single-host-bootstrap-dark.svg
+  s_a89da1666f69a0::t_32383e2cc61234 1-78
+docs/public/diagrams/single-host-bootstrap-light.svg
+  s_a89da1666f69a0::t_b89f41bfad109d 1-78
+docs/public/diagrams/storage-boundaries-dark.svg
+  s_a89da1666f69a0::t_b0b5cdc1b2ef24 1-76
+docs/public/diagrams/storage-boundaries-light.svg
+  s_a89da1666f69a0::t_95a758bde87cb9 1-76
+docs/public/diagrams/timeout-scopes-dark.svg
+  s_a89da1666f69a0::t_ed1aa7ce803820 1-82
+docs/public/diagrams/timeout-scopes-light.svg
+  s_a89da1666f69a0::t_1c5f5693c2db60 1-82
+docs/reference/api.md
+  s_a89da1666f69a0::t_d7e32627428bbf 63-65
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f0474bd4a1533321ce639b4f3d79f3232484e6e8",
+  "prompts": {},
+  "sessions": {
+    "s_42cbc1d7a19531": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "868ae7e6-aa05-480e-a92e-bd41359a4aa9",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_a89da1666f69a0": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7566dab8-899d-418d-acc2-15249d3817a7",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
