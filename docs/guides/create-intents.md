@@ -11,14 +11,14 @@ A lost response to `POST /v2/sandboxes` (also used by SDK `Sandbox.create()`) do
 
 1. **Save the request:** Keep the full intent JSON (`version`, `clusterId`, `owner`, `key`, `spec`) in a private regular file with mode `0600`.
 2. **Submit it:** Send `POST /v1/create-intents`. Save the HTTP status and complete response privately. A protocol response includes `descriptor`, `acceptance`, and `state`; a request error may contain no descriptor.
-3. **Resolve pending or unknown outcomes:** If you received a descriptor, check it with read-only `GET /v1/create-intents/{descriptor}`. If you lost the reply, the CLI can derive a descriptor for a read-only lookup from the saved request. To resubmit after a lost reply, send only the **unchanged saved POST**. The server checks for the original operation before submitting work.
+3. **Resolve pending or unknown outcomes:** Poll any received descriptor with read-only `GET /v1/create-intents/{descriptor}` (or let the CLI derive one from the saved file). After a lost reply, resubmit only the **unchanged saved POST** — the server checks for the original operation first.
 4. **Use a ready sandbox:** Proceed only on `accepted / ready` with a `sandbox` object in a successful response. `Sandbox.connect(sandboxID)` uses the management API; direct data requests use the returned `envdAccessToken`. Delete that exact owned ID when finished.
 
 An already-uncertain ordinary `POST /v2/sandboxes` cannot be converted retroactively into a create intent—opt in before submitting.
 
 ## Prerequisites and exact request shape
 
-Get the cluster ID from your operator and the target node ID and current incarnation from `cellglen node list` using an operator mTLS profile. Use `generation: 1`, a template available on that node, and a configured [read-only dataset binding](storage.md). Replace the example values below with those from your deployment. This example uses the `base` template from the cluster guide; use the actual template ID for your node. There is no automatic failover to a different node.
+Obtain `clusterId` from your operator and target `nodeId` + `incarnation` from `cellglen node list` (operator mTLS profile). Use `generation: 1`, a template on that node (`base` below), and a configured [read-only dataset binding](storage.md) — create intents do not fail over to another node automatically:
 
 ```json
 {

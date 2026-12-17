@@ -45,7 +45,7 @@ if SID=$(cellglen -o json sandbox create --template python --storage-mode none |
 fi
 ```
 
-For the guarded [JavaScript quickstart client](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox.mjs), follow [Your first sandbox](../getting-started/quickstart.md) and set `"storageMode": "none"` alongside the other fields in your private `private/client.json` (mode `0600`). Run `node first-sandbox.mjs`. The client saves `private/run.json` before sending `POST /v2/sandboxes`, attaches the SDK to the returned sandbox ID, checks commands and files, exports `private/result.txt`, and deletes the sandbox. After an interruption, keep `private/run.json`. If it contains the sandbox ID, use `node first-sandbox.mjs --cleanup` to check ownership and delete that ID. If the create reply was lost before the ID was saved, follow the quickstart's recovery instructions instead of submitting another create.
+For the guarded [JavaScript quickstart client](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox.mjs), follow [Your first sandbox](../getting-started/quickstart.md) with `"storageMode": "none"` in `private/client.json` (`0600`) and run `node first-sandbox.mjs`. On interruption, keep `private/run.json`: if it saved a sandbox ID, clean up with `node first-sandbox.mjs --cleanup`; otherwise inspect via diagnostics rather than replaying create.
 
 ### Default and named bindings
 

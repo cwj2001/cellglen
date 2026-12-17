@@ -86,13 +86,10 @@ cellglen sandbox hibernate "$SID"                    # Node-local
 cellglen sandbox hibernate "$SID" --level remote      # Requires checkpointStore
 ```
 
-Then run `cellglen sandbox resume "$SID"` to resume without extending the lease. The CLI saves a private operation receipt before dispatch. For the native API use `POST /v1/sandboxes/{id}/suspend` with `level` and `operationID`, and `POST /v1/sandboxes/{id}/resume` with `operationID`. Both require `X-API-KEY` and return `200` on success. Save the operation ID before sending, use a fresh one for each new operation, and reuse it with the exact same request when recovering a lost reply.
-
-Resume preserves the sandbox ID, token, guest PIDs, memory, disk, and `endAt`. An expired suspended sandbox cannot be resumed, and no other node can take over the same ID.
-
-Management connect also resumes any of the three suspended states. The only registered connect route is `POST /v2/sandboxes/{id}/connect`; there is no unversioned or `/v1` alias. It returns `200` when already running and `201` after resume, with a handle for the same sandbox. With no timeout the lease is unchanged; a supplied timeout can extend it after resume. `memory: false` returns `400`; omit `memory` or send `true`. Data requests never wake a suspended sandbox.
-
-Local hibernation snapshots and remote-hibernation archives can contain guest secrets. Remote archives are not automatically removed on resume, deletion, or expiry. See [checkpoint retention](../guides/checkpoints.md#retention-and-cleanup).
+- **CLI & native HTTP**: `cellglen sandbox resume "$SID"` resumes without extending `endAt` (saving a private receipt first). Native HTTP uses `POST /v1/sandboxes/{id}/suspend` (`level` + `operationID`) and `POST /v1/sandboxes/{id}/resume` (`operationID`), both with `X-API-KEY` (`200` on success; persist a fresh `operationID` before dispatch and reuse only with the exact same request on lost replies).
+- **Identity & limits**: resume preserves the sandbox ID, token, guest PIDs, RAM, disk, and `endAt`. Expired suspended sandboxes cannot resume, and no other node can take over the same ID.
+- **Management `connect`**: `POST /v2/sandboxes/{id}/connect` (no `/v1` or unversioned alias) also resumes any suspended state (`200` if already running, `201` after resume; omitting timeout preserves `endAt`, supplying timeout can extend it after resume while shorter deadlines leave `endAt` unchanged; `memory: false` returns `400`). Data requests never wake suspended sandboxes.
+- **Retention**: local and remote hibernation captures can contain guest secrets; remote S3 archives are not auto-deleted on resume, delete, or expiry ([checkpoint retention](../guides/checkpoints.md#retention-and-cleanup)).
 
 ## Disconnect, abort, kill, and delete are different
 

@@ -124,13 +124,13 @@ Workload egress defaults to **deny**. Choose **either** the E2B selector fields 
   ```
   Modes: `deny`, `allow`, `allowlist` (omitting `mode` defaults to `deny` when `credentialRoutes` is set without `rules`/`domains`). Cannot be combined with `allow_internet_access` or `network` (even `{}`).
 
-The owning node intersects the requested workload destinations with its root ceiling (`/etc/cellglen/vmm-helper.json`) and enforces protected-destination rules. Out-of-ceiling destinations are dropped from ordinary workload selectors; a nonempty request with no permitted intersection returns `400` (`egress_not_permitted`). Each named credential route must be in the ceiling. Responses expose `egress: {version, digest, effective, dns, ipv6}` and, when present, `domains`, `domainDeny`, `credentialRoutes`, and `brokerHosts`. These are policy metadata, not credential values. Updating a running sandbox does not modify the policy stored in an existing snapshot.
+- **Ceiling intersection**: the owning node intersects workload destinations with `/etc/cellglen/vmm-helper.json` (out-of-ceiling entries are dropped; a nonempty request with an empty intersection returns `400 egress_not_permitted`; named credential routes must appear in the ceiling).
+- **Response metadata**: exposes `egress: {version, digest, effective, dns, ipv6}` plus `domains`, `domainDeny`, `credentialRoutes`, and `brokerHosts` when present (policy metadata only, never secrets). Live updates never modify existing snapshots.
 
 ### Update a running sandbox
 
-`PUT /sandboxes/{id}/network` replaces the policy rather than merging it. The HTTP body takes `allow_internet_access`, `allowOut`, `denyOut`, and `rules` at the top level, not inside `network`. Alternatively, use the native `egress` selector in place of the E2B allow/deny selectors. `rules` uses the same shape as `network.rules` on ordinary create. Omitted fields are cleared; `{}` resets workload egress to deny and removes broker grants. Configured storage access is handled separately.
-
-Success returns `204`. As on create, workload selectors are intersected with the node ceiling. Invalid selectors, a nonempty request with no permitted intersection, or a disallowed credential route return `400`. A missing or expired sandbox returns `404`; a suspended sandbox returns `409`; an execution backend without runtime update support returns `501`. Updating a secret does not change its value in an active rule: reapply the complete intended network policy to each affected running sandbox.
+- **Replace semantics**: `PUT /sandboxes/{id}/network` **replaces** the policy (`allow_internet_access`, `allowOut`, `denyOut`, and `rules` at top level, or native `egress`); omitted fields are cleared, and `{}` resets egress to deny and removes broker grants (storage access is separate).
+- **Status & vault updates**: returns `204` on success, `400` on invalid/empty intersection or disallowed route, `404` if missing/expired, `409` if suspended, and `501` if unsupported. Reapply the complete network policy after updating `/secrets`.
 
 ### Creation and connect response
 

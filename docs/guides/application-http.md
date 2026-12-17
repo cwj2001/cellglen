@@ -18,10 +18,9 @@ In a single-host deployment, add `httpPorts` at the top level of `sandboxd.json`
 { "httpPorts": [8080] }
 ```
 
-- Guest ports must be unique integers in `1..65535`. Do not list `49983`; the node adds it automatically. The Firecracker networking helper accepts up to 256 mappings per sandbox, including `envd`. The `capacity-v1` placement profile supports at most 16 declared application ports per eligible node.
-- An ordinary sandbox reserves one host loopback port for each guest port, including `envd`. `portMin` and `portMax` define an inclusive host range within `1024..65535`. The port-based ceiling for ordinary sandboxes is `floor((portMax - portMin + 1) / (1 + len(httpPorts)))`. Resources or a lower `maxInstances` can reduce capacity further.
-- In single-host mode, configure a positive `maxInstances` no greater than that ceiling. A separate node agent uses the formula when `maxInstances` is `0`; an explicit positive limit does not override the need for enough free ports. Adding a port to an envd-only configuration with just one host port requires widening the range even to run one sandbox.
-- The node records the port configuration in its execution journal and refuses to reopen the journal with a different declaration. Plan a drained node replacement to change it; do not edit the journal.
+- **Allowed ports**: unique integers `1..65535` (omit `49983`, added automatically). Firecracker helper supports up to 256 mappings/sandbox; `capacity-v1` placement supports at most 16 declared application ports per node.
+- **Host-port ceiling**: each sandbox reserves `1 + len(httpPorts)` host loopback ports from `portMin..portMax` (`1024..65535`), giving ceiling `floor((portMax - portMin + 1) / (1 + len(httpPorts)))`. Single-host mode requires a positive `maxInstances` within that ceiling; remote `node-agent` derives it when `maxInstances` is `0`.
+- **Journal immutability**: `httpPorts` is recorded in the node journal; changing it requires a drained replacement node (never edit the journal).
 
 ## Request routing and header isolation
 
@@ -38,9 +37,8 @@ Send one value for each header:
 | `E2b-Sandbox-Port` | Declared guest port as decimal digits without leading zeros, for example `8080` |
 | `X-Access-Token` | Current `envdAccessToken` for that sandbox |
 
-Any one of these headers sends the request to sandbox data routing before management or health routes, even if the header is empty or invalid. On remote deployments, the controller or gateway connects to the owning node over mutually authenticated TLS. The execution node checks ownership, token, running state, `endAt`, and the sandbox's port mapping on each request. Data requests never resume a suspended sandbox.
-
-The relay forwards the HTTP method, app path, and query, and rewrites `Host` to the private loopback target. It removes the three routing/token headers, `X-API-KEY`, and internal node identity headers before the request reaches your app. An end-to-end `Authorization` header is forwarded to the app, which is responsible for interpreting it. Port `49983` instead uses the [restricted `envd` routes and optional Basic username selection](../reference/api.md#envd-target-port-49983).
+- Any of these three headers routes the request to the sandbox data path before management/health routes (even if empty/invalid). The owning node validates ownership, token, running state, `endAt`, and port mapping on every call (never wakes a suspended sandbox).
+- The relay forwards method, path, and query, rewrites `Host` to loopback, strips the 3 routing/token headers + `X-API-KEY` + internal node headers, and passes end-to-end `Authorization` through to your app. Port `49983` instead uses [restricted `envd` routes](../reference/api.md#envd-target-port-49983).
 
 ## Example bounded request
 
@@ -89,9 +87,8 @@ Guest application status codes pass through, so the status alone does not identi
 | `502` | Forwarding failed, for example because the node or guest listener is unreachable; the application may already have received the request |
 | `503` | Node unavailable or forwarding capacity exhausted |
 
-`maxConcurrentGuestRequests` is a per-node limit shared across sandboxes; the default is `64`. A request over the limit gets `503` with the plain-text message `sandbox guest request capacity exhausted` before guest contact, without queueing. A forwarding slot stays occupied until the upstream response body closes. A `503` from the guest itself can follow application effects.
-
-Active streams follow the sandbox's committed `endAt`. A confirmed lease extension updates active stream deadlines. Expiry, deletion, snapshot capture, suspension, storage refresh, an uncertain lease extension, or a network integrity failure can close active streams. There is no millisecond timing guarantee. Once response headers have been sent, a closed stream ends or resets rather than returning a replacement HTTP status.
+- **Forwarding cap**: `maxConcurrentGuestRequests` (default `64`/node, shared across sandboxes) rejects excess calls immediately with `503` (`sandbox guest request capacity exhausted`, no queueing). Slots remain held until the upstream response body closes. A `503` generated by the guest itself can follow application effects, so HTTP status alone does not prove non-execution.
+- **Stream revocation**: active streams follow committed `endAt` (updated by confirmed lease extensions) and close on expiry, delete, snapshot, suspend, storage refresh, uncertain lease update, or network integrity failure. Once headers are sent, revocation resets the stream rather than sending a replacement status; stream closure never proves guest-process termination.
 
 ## Capture and restore of declared ports
 

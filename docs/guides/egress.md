@@ -1,14 +1,14 @@
 # Egress policy and DNS proxy
 
-CellGlen denies workload egress by default. The node's root-owned helper policy sets the maximum permissions. A sandbox can request a subset at creation or replace its request while running. The execution node enforces the resulting policy with per-sandbox `nftables` rules, a DNS proxy for domain grants, and optional [credential brokering](credentials.md).
+CellGlen denies workload egress by default. The node's root-owned helper policy sets the maximum ceiling; each sandbox requests a subset at create time or updates it live. The worker enforces the intersection via per-sandbox `nftables`, a per-slot DNS proxy, and optional [credential brokering](credentials.md).
 
-## Quick start: configure a node ceiling and allow a domain
+## Quick start: allow a domain
 
 <a id="1-set-the-nodes-root-egress-ceiling-etccellglenvmm-helperjson"></a>
 
 ### Configure the node ceiling
 
-`cellglen init` and `cellglen cluster node-bundle` generate a deny ceiling. To enable selected destinations, prepare a **complete** candidate helper configuration. Keep the file in a private location that the caller can read during `--dry-run`:
+`cellglen init` and `cluster node-bundle` default to a deny ceiling. Copy the installed `/etc/cellglen/vmm-helper.json` to a private file (`0700` dir, `0600` file), edit its `egress` block (preserving `controlAddresses` and storage grants; replace the example resolver IP and domains), then apply while drained:
 
 ```sh
 umask 077
@@ -16,8 +16,6 @@ POLICY_DIR=$(mktemp -d /tmp/cellglen-policy.XXXXXXXX)
 POLICY_FILE="$POLICY_DIR/vmm-helper.json"
 cp /etc/cellglen/vmm-helper.json "$POLICY_FILE"
 ```
-
-Edit the `egress` object in that copy. The example below permits TCP port `443` at the domains used in the next step. Replace the example resolver IP with a resolver reachable from the execution node. Replace documentation-only domain names with your real destinations when testing traffic. Preserve the deployment's other settings, including its complete `controlAddresses` inventory and any storage grants.
 
 ```json
 {
@@ -34,20 +32,21 @@ Edit the `egress` object in that copy. The example below permits TCP port `443` 
 }
 ```
 
-Preview the candidate as its owner. A dry run validates the file, not whether the node is clear for replacement. Before applying it, drain the worker with `cellglen node drain ID --wait` in a cluster; on a single host, block new admission at your application's entry point. Retire running and suspended sandboxes and local snapshots, publishing and verifying any checkpoints you need to keep first. Check `cellglen diagnostics backlog --node ID` and your saved operation and checkpoint receipts for unfinished work. Settle outstanding operations before applying the policy as root; the helper must have no remaining slot records.
+Drain the node (`cellglen node drain ID --wait`, or block admission on a single host), retire running/suspended sandboxes and local snapshots (publishing any needed checkpoints first), and confirm `cellglen diagnostics backlog --node ID` is empty before applying as root:
 
 ```sh
 cellglen host policy-apply --file "$POLICY_FILE" --dry-run &&
 sudo cellglen host policy-apply --file "$POLICY_FILE"
 ```
 
-Verify the new policy and check `cellglen diagnostics node ID` for admission restrictions. If `egress_ceiling_changed_requires_drain` persists after cleanup is complete, have the administrator restart the execution service (`node-agent` in a cluster, `local` for `cellglen up`) within the same host boot, then recheck. Once the new ceiling is active and the node is healthy, run `cellglen node ready ID` for a drained cluster worker before creating a test sandbox. On a single host, verify with a test sandbox before reopening external admission.
+- `--dry-run` validates the candidate file (schema and policy rules), not whether the node has zero active slots; applying as root checks that slots are empty.
+- Verify the new policy and check `cellglen diagnostics node ID` for admission restrictions (if `egress_ceiling_changed_requires_drain` persists after cleanup is complete, restart `node-agent` or `local` within the same boot and recheck). Once the node is healthy, run `cellglen node ready ID` for any drained cluster worker before creating a test sandbox (on a single host, test before reopening external admission).
 
 <a id="2-request-or-dynamically-update-egress-policy"></a>
 
 ### Request or update egress policy
 
-Use the `python` template from the [single-host install](../getting-started/installation.md), or substitute a template configured on the deployment. For the SDK snippets, configure your bound CellGlen `client` as shown in [Your first sandbox](../getting-started/quickstart.md); use E2B `2.55.0`. The examples assume the controller has a default storage selection.
+Examples assume the `python` template from [Single-host install](../getting-started/installation.md), E2B `2.55.0` bound `client` ([quickstart](../getting-started/quickstart.md)), and a default storage selection:
 
 **JavaScript:**
 
@@ -64,7 +63,7 @@ try {
 }
 ```
 
-**Python** (include `allow_public_traffic: False` when providing create-time `network`):
+**Python** (always pass `allow_public_traffic: False` with create-time `network`):
 
 ```python
 sandbox = client.Sandbox.create(
@@ -91,57 +90,47 @@ if SID=$(cellglen sandbox create --template python --storage-mode none -o json |
 fi
 ```
 
-`PUT /sandboxes/{id}/network` replaces the running sandbox's policy rather than merging it. Omitted fields are cleared. Success returns `204`; the node ceiling still applies. This does not change policies in already-recorded snapshots. See the [HTTP update contract](../reference/api.md#update-a-running-sandbox) and the [credential rules example](credentials.md).
+`PUT /sandboxes/{id}/network` **replaces** the running policy (omitted fields are cleared; returns `204`; does not alter existing snapshots — see [HTTP update contract](../reference/api.md#update-a-running-sandbox) and [credential rules](credentials.md)).
 
 <a id="3-inspect-the-forensic-egress--broker-audit-trail"></a>
 
 ### Inspect egress audit
-
-Set `SID` to the exact ID of your sandbox before querying:
 
 ```sh
 : "${SID:?Set SID to your sandbox ID}"
 cellglen -o json egress audit "$SID" --limit 25
 ```
 
-The response includes `verdict`, `ruleID`, `observedCount`, and, for broker events, non-secret `broker` metadata. Check `persistenceAvailable` and the reported drop, gap, and suppression counters when interpreting the result.
+Check `verdict`, `ruleID`, `observedCount`, non-secret `broker` metadata, `persistenceAvailable`, and drop/gap/suppression counters.
 
-## Selector precedence and validation rules
+## Selector precedence and validation
 
-Choose **either** the E2B selectors (`allow_internet_access` and `network` on create) **or** native `egress`. Native rules allow transport and port selection. Combining both selector types is rejected with `400`.
-
-For E2B selectors, the requested permissions are `(baseline - denyOut) union allowOut`:
+Choose **either** E2B selectors (`allow_internet_access` / `network`) **or** native `egress` (which supports protocol/port selection); combining both returns `400`. E2B selectors evaluate `(baseline - denyOut) ∪ allowOut` intersected with the node ceiling:
 
 | Selection | Requested workload permissions |
 | --- | --- |
-| `allow_internet_access` omitted or `false`, no `allowOut` | None |
-| `allow_internet_access: true`, no `allowOut` or `denyOut` | All TCP and UDP permitted by the node ceiling |
-| Nonempty `allowOut`, no internet baseline | Only the listed destinations |
+| `allow_internet_access` omitted/`false`, no `allowOut` | None |
+| `allow_internet_access: true`, no `allowOut`/`denyOut` | All TCP and UDP allowed by the node ceiling |
+| Nonempty `allowOut`, no internet baseline | Listed destinations only |
 | Overlapping `allowOut` and `denyOut` | `allowOut` wins within the request, never over the node ceiling |
 
-Selectors accept numeric IP/CIDR entries, exact domain names, and subdomain wildcards such as `*.cdn.example.com` (subdomains only, not `cdn.example.com`). E2B selectors do not accept URLs, explicit ports, or zone IDs. A nonempty request with no permitted intersection is rejected. See [node-bounded egress](../reference/api.md#node-bounded-egress) for request fields, limits, and effective policy metadata.
+- Accepts numeric IP/CIDR, exact domains, and subdomain wildcards (`*.cdn.example.com` matches subdomains only, not `cdn.example.com`). E2B selectors reject URLs, explicit ports, and zone IDs; a nonempty request with an empty intersection is rejected ([node-bounded egress](../reference/api.md#node-bounded-egress)).
+- Read-only S3 `/dataset` endpoints are configured separately under `egress.infrastructure` ([storage bindings](storage.md)).
 
-Read-only S3 dataset access is separate from workload egress. The operator must permit the endpoint in the helper's `egress.infrastructure` policy; see [storage bindings](storage.md) for setup.
+## DNS proxy & anti-rebinding
 
-## How the DNS proxy enforces domain grants
-
-With domain grants, the sandbox uses the node DNS proxy at `172.30.0.1`; direct guest access to external resolvers is blocked. For allowed domains, the node checks answers from its configured resolvers before installing time-limited firewall entries. The proxy refuses answers that would bypass the sandbox policy or reach blocked addresses. When those entries expire, the answer does not grant new connections.
-
-The helper protects cloud metadata, private and other special-use networks, and host and control-plane addresses independently of the workload selectors. Operators must list all controller, node-management, and data-gateway addresses, including public ones, in `controlAddresses` on each execution node. See the [helper configuration reference](../reference/configuration.md#firecracker-vmm-jail-etccellglenvmm-helperjson) for exceptions and IPv6 (disabled by default).
+- Domain grants block direct external port `53` and force guest DNS through the worker's per-slot proxy at `172.30.0.1:53`.
+- Before replying to an allowed direct domain, the worker checks upstream answers against protected prefixes (cloud metadata, private/special-use networks, host and `controlAddresses` — list all controller/worker/gateway IPs) and installs millisecond-timed kernel nftables grants. Expired grants stop admitting new connections ([helper config reference](../reference/configuration.md#firecracker-vmm-jail-etccellglenvmm-helperjson) for exceptions and opt-in IPv6).
 
 ## Host forwarding prerequisite
 
-A sandbox's own firewall `allow` does not guarantee delivery through the host firewall. On hosts where Docker or another firewall manager sets the host's `FORWARD` policy to `DROP`, traffic permitted inside the sandbox namespace may still be blocked.
-
-Set `DEPLOY_DIR` to the execution host's deployment directory and run `cellglen doctor --dir "$DEPLOY_DIR"`. Before testing egress, review `host_ip_forward` (IPv4 forwarding) as well as `host_forward_policy` (host firewall forwarding). If the host also requires a forwarding rule, have the administrator limit it to the sandbox interface, verified destinations and uplink, and established reply traffic. Do not flush the host firewall or enable blanket forwarding.
+Even when a sandbox firewall allows a packet, hosts running Docker or another firewall manager with `FORWARD` set to `DROP` can drop it. Run `cellglen doctor --dir "$DEPLOY_DIR"` and check `host_ip_forward` and `host_forward_policy`; if adding a host rule, scope it to sandbox interfaces, verified destinations/uplink, and established replies (never flush the firewall or enable blanket forwarding).
 
 ## Audit storage, retention, and degradation
 
-The node's audit reader drops privileges after attaching to NFLOG and forwards sanitized packet metadata, not payloads. Broker records contain request metadata, not headers, query parameters, or credentials. The node's SQLite audit store (`egress-audit.sqlite`) has limits of 24 hours, 100,000 rows, and 48 MiB of database pages. It can evict records sooner to stay within these limits.
-
-If audit persistence is unavailable, the node refuses new sandbox creation or restore that requires it; existing firewall rules remain in place. If the node cannot verify a sandbox's network policy, it can block access to that sandbox until deletion by exact ID completes. See [owned-resource release](../operations/troubleshooting.md#owned-resource-release-after-an-uncertain-operation).
-
-**Audit limitations:** Audit records have bounded retention and may be dropped if collection or persistence fails. Missing records do not prove no traffic occurred, and an `allow` record does not prove upstream delivery.
+- **Sanitized & bounded**: `net-audit` drops privileges after binding NFLOG and stores metadata only (no payloads, headers, query strings, or secrets) in `egress-audit.sqlite`, bounded to **24 h, 100,000 rows, and 48 MiB** of SQLite pages (evicting older entries earlier as needed).
+- **Failure modes**: if audit persistence is unavailable, new creates/restores requiring it are refused while existing firewalls remain active. Unverified sandbox policy enforcement blocks sandbox access until deleted by exact ID ([owned-resource release](../operations/troubleshooting.md#owned-resource-release-after-an-uncertain-operation)).
+- **Limitations**: missing audit records never prove traffic did not occur, and an `allow` record does not prove upstream delivery.
 
 ## Related
 

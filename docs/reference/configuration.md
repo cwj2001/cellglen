@@ -4,16 +4,12 @@ Use this reference to look up exact server fields after deciding which component
 
 The [configuration walkthrough](../getting-started/configuration.md) maps the SDK's `apiUrl` and `sandboxUrl` to service listeners and shows how to assemble a deployment.
 
-Prepare the deployment inputs in [installation](../getting-started/installation.md), then follow [deployment](../operations/deployment.md) to start the services. The coordinated [controller](https://github.com/cwj2001/cellglen/blob/main/docs/examples/controller.example.json), [node](https://github.com/cwj2001/cellglen/blob/main/docs/examples/node.example.json) and optional [gateway](https://github.com/cwj2001/cellglen/blob/main/docs/examples/gateway.example.json) examples have the complete required shape for one remote static-template, explicit-no-binding profile. Replace their operator inputs using the [substitution inventory](../getting-started/configuration.md#assemble-the-coordinated-first-run-profile). They are not an installer or universally qualified host configuration. The broader canonical [node](https://github.com/cwj2001/cellglen/blob/main/operations/node-agent.example.json) and [gateway](https://github.com/cwj2001/cellglen/blob/main/operations/data-gateway.example.json) examples use a different illustrative allocation; do not mix their addresses or profiles into this set.
+Prepare deployment inputs in [installation](../getting-started/installation.md), then start services per [deployment](../operations/deployment.md).
 
-**Reading the tables:** field names match the current Go configuration types, including the exported names in `checkpointStore`. “Required” means you must supply a valid value for the selected mode. Most omitted numeric fields become zero and fail validation unless a default is listed. Validation ceilings are not host capacity recommendations. Omitted optional subsystems stay inactive unless they are needed to handle work already recorded in persistent state.
-
-`egress` is accepted only inside the root-owned helper configuration below (`/etc/cellglen/vmm-helper.json`), not as a service configuration field. See [Egress policy and DNS proxy](../guides/egress.md) for create-time numeric/domain selectors, the per-slot DNS proxy, and `cellglen egress audit`.
-
-**Required operator choice:** the controller and network-node examples deliberately
-set `managementBodyTimeoutSeconds` to **`0`, an invalid placeholder**. Replace it
-with an explicitly selected positive whole-second allowance before loading or
-starting either service. Zero does not disable the deadline and is not a default.
+- **Coordinated examples**: [controller](https://github.com/cwj2001/cellglen/blob/main/docs/examples/controller.example.json), [node](https://github.com/cwj2001/cellglen/blob/main/docs/examples/node.example.json), and optional [gateway](https://github.com/cwj2001/cellglen/blob/main/docs/examples/gateway.example.json) form one remote static-template, explicit-no-binding profile — substitute inputs per the [walkthrough checklist](../getting-started/configuration.md#assemble-the-coordinated-first-run-profile). Do not mix addresses with the separate canonical [node-agent](https://github.com/cwj2001/cellglen/blob/main/operations/node-agent.example.json) and [data-gateway](https://github.com/cwj2001/cellglen/blob/main/operations/data-gateway.example.json) examples.
+- **Reading the tables**: field names match the Go config structs (including exported names in `checkpointStore`). Omitted numeric fields default to zero and fail validation unless a default is documented; validation ceilings are not host sizing recommendations. Omitted optional subsystems stay inactive unless required by existing persisted state.
+- **Helper policy (`egress`)**: accepted only in root-owned `/etc/cellglen/vmm-helper.json`, never in service JSON ([Egress policy](../guides/egress.md)).
+- **Required `managementBodyTimeoutSeconds`**: example files intentionally set `0` (an invalid placeholder) — replace it with a positive whole-second allowance on both controller and HTTP-serving nodes before loading.
 
 ## Files, loading and startup
 
@@ -43,9 +39,17 @@ cellglen config check \
   --gateway /private/config/gateway.json
 ```
 
-Omit `--gateway` when using the controller data proxy directly. The checker uses the real `server.Config`, `nodeagent.Config` and `datagateway.Config` types and field-only validators. It rejects duplicate keys (including escaped duplicates), incorrect field spelling, unknown fields, non-object/null input, null nonnullable fields, wrong types, trailing content and invalid UTF-8. Input files must be regular nonsymlink files; controller input is bounded to 1 MiB, node/gateway input to 2 MiB each, and JSON nesting to 64. This does not replace the service loaders' ownership, link-count and permission requirements.
+Omit `--gateway` when using the controller data proxy directly.
 
-Static consistency checks compare cluster/role IDs and gateway allowlists, canonical fixed HTTPS origins, default/catalog template declarations and CPU/RAM/disk/operation-timeout metadata, node-directory ports/limits and configured dataset bindings. Bind-host names need not equal public DNS names. Execution-host paths are checked on each supplied node (including rejecting template directories that alias journal, resource or runtime-home directories), not treated as cross-host identity; the remote controller's execution-only worker fields are not runtime evidence. When the controller sets a default `templateId`, at least one configured node must declare it. Dataset identity compares binding IDs, endpoint, bucket, region, address pins and readiness digest independently of catalog order. Credential/CA locations may differ by host; matching paths would not prove matching credentials or trust. Native bytes, template contents and credential files are never opened. Explicit node ceilings retain their documented meaning; static checks do not turn port arithmetic or declared memory into admission.
+<details>
+<summary>What offline config check validates (and what it does not)</summary>
+
+- **Strict parsing**: Uses real `server.Config`, `nodeagent.Config`, and `datagateway.Config` validators. Rejects duplicate/unknown keys, wrong types, trailing content, invalid UTF-8, symlinks, JSON nesting > 64, controller > 1 MiB, or node/gateway > 2 MiB (does not replace service loader ownership/permission checks).
+- **Cross-file consistency**: Compares cluster/role IDs, gateway allowlists, canonical fixed HTTPS origins, template catalogs & geometry (rejecting template dirs aliasing state/runtime dirs; at least one node must declare the controller's default `templateId`), node ports/limits, and dataset bindings (by ID, endpoint, bucket, region, pinned IPs, and readiness digest).
+- **Remote controller rules**: Local-only top-level `portMin`, `portMax`, `nodeResources`, `httpPorts`, and `maxConcurrentGuestRequests` must be omitted in remote mode (nonempty `httpPorts` or nonzero `maxConcurrentGuestRequests` is rejected).
+- **Not checked offline**: Never opens referenced cert/key/credential/template files or journals, never contacts endpoints, and does not prove capacity or registration ([starting services](../operations/deployment.md#start-the-services)). With `-o json`, emits the [CLI envelope](cli.md#output-modes-and-exit-codes) with `data.{ok,mode,checked,notChecked,problems}`.
+
+</details>
 
 Public examples require `--allow-example-placeholders`:
 
@@ -57,15 +61,8 @@ cellglen config check \
   --allow-example-placeholders
 ```
 
-This reports `mode: "example"`, not a deployable configuration. Only the exact `REPLACE_WITH_SHA256_HEX_OF_EXACT_ISSUED_RAW_KEY_BYTES` digest, `REPLACE_WITH_REGISTERED_NODE_INCARNATION` incarnation and explicitly present controller/node `managementBodyTimeoutSeconds: 0` instructional value receive example-only substitutions. The management zero is transiently replaced with the explicit test allowance **`2` seconds**, only with `--allow-example-placeholders`; supplied configuration files are never rewritten. An omitted allowance, a negative value or duration overflow is still invalid in example mode. A positive operator value is retained unchanged. This is not a network/deployment numeric default: operators must independently select a positive controller and HTTP-serving-node policy before loading or starting either service.
-
-Replace example paths, template selections, readiness digests and gateway incarnation with actual deployment inputs. Arbitrary substrings such as `replace-` inside a real path are not placeholders. The gateway incarnation can be compared with trusted saved node evidence only after initialization/registration; this command never discovers, invents or verifies it.
-
-With `-o json`, the CLI wraps the checker result in its [output envelope](cli.md#output-modes-and-exit-codes). Read `data.ok`, `data.mode`, `data.checked`, `data.notChecked`, and `data.problems`; the result also has its own `schemaVersion`. Each problem identifies a `role`, zero-based input `index`, and `code`. A rejected configuration or invalid command exits nonzero. An exit of zero establishes only the reported static checks.
-
-The checker reads only the supplied JSON files. It does not open referenced files or journals, contact endpoints, or create directories. It cannot establish that certificates, credentials, registration, storage, capacity, or runtime artifacts are usable. See [starting the services](../operations/deployment.md#start-the-services) for deployment checks.
-
-For the coordinated **remote** controller, local-only top-level `portMin`, `portMax`, `nodeResources`, `httpPorts` and `maxConcurrentGuestRequests` are omitted: `nodes[]` carries remote inventory while each node owns its resource ledger, application declarations and forwarding allowance. Nonempty controller `httpPorts` or nonzero `maxConcurrentGuestRequests` is rejected in remote mode. Matching `worker` metadata describes the node runtime; the controller does not open those paths remotely. Optional `checkpointStore` is separately configured. Example geometry, pool, limits and ports are operator inputs, not admission evidence.
+> [!NOTE]
+> `--allow-example-placeholders` reports `mode: "example"` (never deployable) and transiently substitutes only the exact `REPLACE_WITH_SHA256_HEX_OF_EXACT_ISSUED_RAW_KEY_BYTES` digest, `REPLACE_WITH_REGISTERED_NODE_INCARNATION`, and explicit `managementBodyTimeoutSeconds: 0` (tested as `2` s; files are never rewritten; omitted/negative values still fail). Replace all example values before deployment.
 
 ## Management JSON input allowance
 
@@ -149,7 +146,8 @@ The controller uses an AES-256-GCM key for values written to [`/secrets`](api.md
 | `CELLGLEN_SECRETS_KEY_FILE` | Optional controller environment variable with a canonical absolute path to an existing private key file. Set it in the controller service environment. There is no `secretsKeyFile` JSON field. |
 | `dataDir/secrets.key` | Default key file when the environment override is unset. A controller can initialize the key for an empty vault; it refuses to start with a populated vault and a missing key. |
 
-The file must be a regular, single-link `0600` file owned by the service user, not a symlink. Its contents are 32 raw bytes or 64 hex digits with optional surrounding whitespace; the file limit is 256 bytes. All controller replicas sharing one database need the same key. Back up the original key privately, including any external file selected by the environment override. Replacing a file does not re-encrypt existing records. Current `cluster controller-bundle` reads the primary's `dataDir/secrets.key`, not the environment override, and includes the key in the private replica archive.
+- **Key file rules**: must be a nonsymlink, single-link regular `0600` file owned by the service user (32 raw bytes or 64 hex digits, max 256 bytes).
+- **Replicas & backups**: every controller sharing one database must use the same original key (replacing a file never re-encrypts existing records). `cluster controller-bundle` packages `dataDir/secrets.key`, not `CELLGLEN_SECRETS_KEY_FILE`. Back up privately.
 
 ### Remote `nodes[]`
 
@@ -192,22 +190,15 @@ The controller learns and pins the incarnation of an initialized node; you do no
 | `maxSnapshots` | Effective `maxInstances` when zero | Positive snapshot count limit; budget disk space separately. |
 | `maxConcurrentGuestRequests` | `64` when omitted or zero | One live Agent's shared authenticated node-to-guest HTTP request allowance across all sandboxes, local/remote forwarding, gateways and HTTP/2 requests. Negative values are invalid; any positive integer is accepted. Choose for actual node capacity, not business quotas. |
 
-Every ordinary sandbox reserves **one host mapping for envd plus every declared application port**. Allocation, listener readiness and release apply to the complete set; pending/UNKNOWN work retains that whole reservation. Listener readiness alone does not prove the guest application is serving. Capture stores the guest declaration set, and restore allocates a fresh complete host set on a compatible receiver. A legacy capture is envd-only, not permission to add current defaults. Follow [application HTTP](../guides/application-http.md) and [checkpoint recovery](../guides/checkpoints.md); the basic first-run examples deliberately keep `httpPorts` empty.
-
-At the configured limit, excess requests receive `503` before guest contact,
-without queueing or implicit replay; a guest-generated `503` can follow effects,
-so status alone is not non-execution proof. Allowances remain held through
-upstream body termination/actual close, including cancellation and upgraded
-duplex streams (read-half EOF alone does not release them). This transient count
-does not alter journal identity, sandbox expiry or guest-process ownership.
-Restarting the Agent resets the allowance, not the VM lifetime. It is not a
-TCP/FD/heap/PID/bandwidth/VM-memory bound. See [declared application HTTP](../guides/application-http.md#error-codes-forwarding-budget-and-stream-revocation) for refusal-body and forwarding-budget behavior.
-
-There is no separate global stream-duration setting. Established HTTP streams follow the node's committed journal lease (`endAt`, enforced via Linux `CLOCK_REALTIME` `timerfd`) and end at expiry, deletion, capture, refresh, suspension, ambiguous lease-commit outcomes or shutdown. Confirmed extend-only lease extensions re-arm active stream timers without automatic application replay; revoked streams never revive. Stream/slot settlement does not release sandbox resources or establish guest-process termination. See [lease extension rules](../concepts/lifecycle.md#lease-extension-rules).
+- **Port reservations**: every ordinary sandbox reserves **one host mapping for `envd` plus every declared application port** (allocated/released as a set; pending/`UNKNOWN` work holds the reservation). Captures save the declared guest port set and allocate fresh mappings on restore (legacy captures remain `envd`-only; see [application HTTP](../guides/application-http.md) and [checkpoints](../guides/checkpoints.md)).
+- **Forwarding cap**: excess calls receive `503` before guest contact (no queueing or implicit replay); a guest-generated `503` can follow application effects, so status alone is not non-execution proof. Slots stay held until the upstream response body closes (including duplex streams); restarting the node resets the transient count without altering VM lifetimes ([forwarding budget](../guides/application-http.md#error-codes-forwarding-budget-and-stream-revocation)).
+- **Stream lifetime**: established streams follow committed `endAt` (`CLOCK_REALTIME` `timerfd`) and close on expiry, delete, capture, refresh, suspend, ambiguous lease commits, or shutdown. Confirmed extensions re-arm active stream timers; revoked streams never revive, and stream/slot closure neither releases sandbox resources nor proves guest-process termination ([lease extension rules](../concepts/lifecycle.md#lease-extension-rules)).
 
 ### Shared role TLS object
 
-The `tls` object contains `certFile`, `keyFile` and `caFile`. The private key must be a nonsymlink regular `0600` file owned by the effective UID, with a single link. Each leaf certificate's common name must match its configured role identity, and peers verify that they are talking to the expected role. Role connections use TLS 1.3, trusted chains and normal hostname verification: server SANs must cover the actual origin hostname/IP, independently of the role CN. Controller and node identities need appropriate server and client usages; the gateway's upstream role needs client usage, and its separate public certificate needs server usage. The controller's public listener can accept clients without certificates; its internal handlers still require the appropriate verified role. Sharing a CA does not make controller, node and data-only gateway roles interchangeable. Public SDK clients must trust the controller's serving chain as well as any gateway public chain. Keep private role certificates away from SDK users.
+- **Files & key hygiene**: `tls` sets `certFile`, `keyFile` (nonsymlink, single-link `0600` regular file owned by the effective UID), and `caFile`.
+- **TLS 1.3 role verification**: leaf CN must match the configured role identity, and server SANs must cover the dialed hostname/IP independently of the role CN. Controllers/nodes need server + client usages; gateways use client usage upstream and a separate `publicTls` server cert for clients.
+- **Role isolation**: sharing a CA never makes controller, node, and data-gateway roles interchangeable; keep role certificates away from SDK clients (which need only the public CA chain).
 
 ## Egress credential broker
 

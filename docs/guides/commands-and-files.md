@@ -267,15 +267,15 @@ try {
 }
 ```
 
-A new attachment has its own output queue; it does not replay bytes already delivered to the original stream or read by `envd` between attachments. An existing subscriber can still receive queued output and the final exit event after the guest process exits. A new attachment that finds the process while its pipes are still draining can receive data emitted after subscribing. If lookup just precedes removal and the process finishes before subscription, the attachment receives the final exit event without past output. Once the PID is removed from the process table, attach returns `not_found`.
-
-For `commands.run()` (foreground or background), `timeoutMs` sets a guest process deadline as well as a limit on the initial stream. The SDK defaults to 60 seconds; use `timeoutMs: 0` (Python `timeout=0`) to omit that process deadline. For `commands.connect()`, `timeoutMs` limits only that attachment's wait. `disconnect()` and client-side abort stop receiving events; they do not reset the Start deadline or kill the guest process. To signal a tracked process explicitly, use `await sandbox.commands.kill(pid)`. The [sandbox lease](../concepts/lifecycle.md#four-different-clocks) still applies.
+- **Attachment queues**: a new attachment starts with its own output queue (no replay of prior output). Existing subscribers still receive queued output + final exit after process exit; new attachments receive post-subscribe output (or just the exit event if lookup raced removal), and return `not_found` once the PID is gone.
+- **Timeout boundaries**: `timeoutMs` on `commands.run()` sets both the guest process deadline and initial stream limit (SDK default 60 s; pass `0` to omit). `timeoutMs` on `commands.connect()` limits only that attachment's wait. `disconnect()` / client aborts never kill the guest process — call `sandbox.commands.kill(pid)` explicitly ([sandbox lease clocks](../concepts/lifecycle.md#four-different-clocks)).
 
 ## Streaming file writes and partial visibility
 
 With the current guest agent, `sandbox.files.write(path, readableStream, { useOctetStream: true })` streams bytes into the guest path in place. The SDK uses the reported `envdVersion` to determine whether octet-stream uploads are available.
 
-Readers can see an empty or partially written file while an upload is in progress. An interrupted upload does not restore the previous contents; inspect the path before retrying. If management create or connect returns `409` with a message beginning `runtime_version_unavailable`, the sandbox operation may already have taken effect. Keep the original ID for inspection rather than creating a replacement.
+- Readers can observe an empty or partial file while an upload is in progress; an interrupted upload does not roll back previous contents (inspect before retrying).
+- If create or connect returns `409 runtime_version_unavailable`, the sandbox may already exist — inspect the original ID rather than creating another.
 
 ## Cleanup
 
