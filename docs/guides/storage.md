@@ -45,18 +45,17 @@ if SID=$(cellglen -o json sandbox create --template python --storage-mode none |
 fi
 ```
 
-For the guarded [JavaScript quickstart client](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox.mjs), follow [Your first sandbox](../getting-started/quickstart.md) with `"storageMode": "none"` in `private/client.json` (`0600`) and run `node first-sandbox.mjs`. On interruption, keep `private/run.json`: if it saved a sandbox ID, clean up with `node first-sandbox.mjs --cleanup`; otherwise inspect via diagnostics rather than replaying create.
+For SDK examples, omit storage fields on `Sandbox.create()` to use the deployment's default storage mode ([Your first sandbox](../getting-started/quickstart.md)).
 
 ### Default and named bindings
 
-- Setting the quickstart client's `storageMode: "default"` uses `Sandbox.create()` without a storage selector and follows the controller default in the table above. `default` is a tutorial setting, not an API `storageMode` value.
-- To select a named binding, add `storageMode: "binding"` and `storageBindingID` to `POST /v2/sandboxes`, then attach with `Sandbox.connect(sandboxID)`. With the CLI, use `cellglen sandbox create --template python --storage-mode binding --storage-binding <id>` with your configured template and binding IDs.
-- Raw HTTP also accepts `volumeMounts: [{"name": "<binding ID>", "path": "/dataset"}]` instead of `storageMode` and `storageBindingID`.
+- To select a named binding over HTTP, add `storageMode: "binding"` and `storageBindingID` to `POST /v2/sandboxes` (or `volumeMounts: [{"name": "<binding ID>", "path": "/dataset"}]`), then attach with `Sandbox.connect(sandboxID)`.
+- With the CLI, run `cellglen sandbox create --template python --storage-mode binding --storage-binding <id>`.
 - [Create intents](create-intents.md) require an explicit `spec.storageBindingID`; they do not accept `storageMode: "none"`.
 
 ## Operator setup for read-only S3 bindings
 
-Configure matching [storage bindings](../reference/configuration.md#guest-dataset-bindings-storagebindings) on the controller and the execution nodes that will use them. A binding is an `id` and a `storage` object. Build and register the target [template](templates.md#build-a-template) with `--with-s3fs`, and allow the configured S3 destination IPs and TCP port in `egress.infrastructure` in `/etc/cellglen/vmm-helper.json` on those hosts.
+Configure matching [storage bindings](../reference/configuration.md#guest-dataset-bindings-storagebindings) on the controller and every execution node. Coordinated `cellglen config check` requires every worker's full binding catalog (including `addresses` ordering) to match the controller, while host-local `credentialsFile` and `caFile` paths may vary per host. Build and register the target [template](templates.md#build-a-template) with `--with-s3fs`, and allow the configured S3 destination IPs and TCP port in `egress.infrastructure` in `/etc/cellglen/vmm-helper.json` on those hosts.
 
 | Field in `storage` | Requirement |
 | --- | --- |

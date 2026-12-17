@@ -40,19 +40,12 @@ Send one value for each header:
 - Any of these three headers routes the request to the sandbox data path before management/health routes (even if empty/invalid). The owning node validates ownership, token, running state, `endAt`, and port mapping on every call (never wakes a suspended sandbox).
 - The relay forwards method, path, and query, rewrites `Host` to loopback, strips the 3 routing/token headers + `X-API-KEY` + internal node headers, and passes end-to-end `Authorization` through to your app. Port `49983` instead uses [restricted `envd` routes](../reference/api.md#envd-target-port-49983).
 
-## Example bounded request
+## Example request
 
-Create a private directory and an empty `0600` curl configuration file. Continue only if these commands succeed:
-
-```sh
-umask 077
-APP_HTTP_DIR=$(mktemp -d) &&
-touch "$APP_HTTP_DIR/application-http.curl"
-```
-
-Save the following in `"$APP_HTTP_DIR/application-http.curl"`. Replace the origin, CA path, and header values with those for your deployment. `/health` is a path supplied by the guest application, not a CellGlen health probe. Keep the token out of the command line, shell history, and logs.
+Keep `X-Access-Token` out of shell arguments and logs by placing headers in a private `0600` curl config file (replace the origin, CA path, and sandbox values; `/health` is the guest app's own route):
 
 ```text
+# app-http.curl (chmod 600)
 url = "https://sandbox.example.test:8443/health"
 request = "GET"
 proto = "=https"
@@ -62,15 +55,8 @@ header = "E2b-Sandbox-Port: 8080"
 header = "X-Access-Token: <envdAccessToken>"
 ```
 
-Send one request with a three-second connection limit and a ten-second total time limit. `--disable` prevents loading the default curl configuration before the private file; this example does not follow redirects or retry.
-
 ```sh
-: "${APP_HTTP_DIR:?Set up the private request directory first}"
-curl --disable --config "$APP_HTTP_DIR/application-http.curl" \
-  --silent --show-error --connect-timeout 3 --max-time 10 \
-  --output "$APP_HTTP_DIR/response.body" \
-  --dump-header "$APP_HTTP_DIR/response.headers" \
-  --write-out '%{http_code}\n'
+curl --disable --config app-http.curl --connect-timeout 3 --max-time 10 -i
 ```
 
 ## Error codes, forwarding budget, and stream revocation

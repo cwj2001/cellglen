@@ -23,7 +23,11 @@ Requires an `x86_64` Linux host with `/dev/kvm`, root-installed `vmm-helper`, an
 | `python` | `python:3.12-alpine` | Python workloads (single-host `up --preset python`) |
 | `node` | `node:22-alpine` | JavaScript runtimes and tooling |
 
-Run capture as `nodeUID` into fresh output directories (pass `--with-s3fs` only when needed for read-only S3 `/dataset` bindings; use `--dry-run` to preview, `--envd` for a custom guest daemon, `--slot`/`--port` if defaults are busy). Keep all secrets out of templates:
+Keep all secrets out of templates. Pass `--with-s3fs` only when needed for read-only S3 `/dataset` bindings, `--dry-run` to preview, and `--slot`/`--port` if defaults are busy. Choose the workflow matching your host:
+
+### Option A — Build on an administrator build host
+
+Assembling a rootfs invokes Docker/Podman, `tar`, and `mkfs.ext4` via `sudo -n`. Run preset or custom OCI builds on an administrator-controlled build host (or during guided `sudo cellglen up`), then copy the output directory to compatible runtime workers:
 
 ```sh
 cellglen template build --preset base --out "$HOME/templates/base" --vcpus 1 --memory 512 --disk-size-mib 1024
@@ -35,9 +39,17 @@ cellglen template build --id ubuntu-dev --image ubuntu:24.04 --out "$HOME/templa
   --vcpus 1 --memory 512 --disk-size-mib 1024
 ```
 
+### Option B — Capture a prepared rootfs on a runtime worker
+
+Hardened runtime workers only allow `sudo` for `vmm-helper` (not Docker/Podman/`mkfs.ext4`). Either install a prebuilt template from Option A, or capture an administrator-prepared ext4 image (containing guest init and matching `/usr/local/share/cellglen/envd`) as the worker service account (`nodeUID`):
+
+```sh
+cellglen template build --preset base --rootfs /path/to/prepared-rootfs.ext4 \
+  --out /srv/cellglen-node/templates/base --vcpus 1 --memory 512 --disk-size-mib 1024
+```
+
 > [!IMPORTANT]
-> - **Build host vs. runtime node**: Assembling a rootfs invokes Docker/Podman, `tar`, and `mkfs.ext4` via `sudo -n` — run that on an administrator-controlled build host. On runtime nodes (whose account has exact-path `vmm-helper` sudo only), install a prebuilt template or capture an admin-prepared ext4 image with `--rootfs`. Guided `sudo cellglen up` builds as root and captures as the service user.
-> - **Larger RAM/disk templates**: Default 512 MiB bootstrap sets `maxCaptureMiB: 1024`, which cannot hold a `1024 MiB` guest + VM state. Provision larger `maxCaptureMiB`, `maxSandboxDiskBytes`, and `maxSandboxInodes` *before* installing helper policy and starting a node.
+> **Larger RAM/disk templates**: Default 512 MiB bootstrap sets `maxCaptureMiB: 1024`, which cannot hold a `1024 MiB` guest + VM state. Provision larger `maxCaptureMiB`, `maxSandboxDiskBytes`, and `maxSandboxInodes` *before* installing helper policy and starting a node.
 
 <details>
 <summary>Complete cellglen template build flags</summary>
@@ -61,12 +73,12 @@ cellglen template build --id ubuntu-dev --image ubuntu:24.04 --out "$HOME/templa
 Building a template does not register it. Configure the complete `worker.templates[]` catalog **before the execution node's first start** (the execution journal pins the normalized catalog — changing it later requires provisioning a fresh node, publishing checkpoints, and retiring the old node cleanly):
 
 1. Capture each template (`cellglen -o json template build` prints `data.workerTemplate`).
-2. Add all entries (up to 32) to `worker.templates[]` in `node-agent.json` (or `sandboxd.json` locally) and match baseline worker geometry to `templateId` if set.
+2. Add all entries (up to 32) to `worker.templates[]` in `node-agent.json` (or `sandboxd.json` locally). Keep `templateId` aligned with the controller's default and node-directory entry (for example `base` on a cluster bootstrapped with `--template-id base`) — changing only the worker's `templateId` causes `worker_profile_mismatch`.
 3. Start the service and verify via `cellglen template list`.
 
 ```json
 {
-  "templateId": "python",
+  "templateId": "base",
   "worker": {
     "firecracker": "/opt/cellglen/firecracker",
     "kernel": "/opt/cellglen/vmlinux",

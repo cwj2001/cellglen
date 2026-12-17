@@ -19,7 +19,7 @@ Initial open-source release of CellGlen: self-hosted, E2B-compatible Firecracker
   - Static root-owned `vmm-helper` for Firecracker VM jail isolation, cgroup v2 placement, and per-slot `nftables` enforcement (sole `NOPASSWD` sudo target), paired with host-side authenticated HTTP forwarding to declared guest `httpPorts`.
   - Static pure-Go `cellglen-envd` guest daemon for commands, files, PTY, and directory watch (`inotify`).
 - **Single-host bootstrap & multi-node HA clusters**:
-  - Guided single-host provisioning (`cellglen up --preset python`) with embedded SQLite, host hardening (`/etc/sudo.conf` `Set probe_interfaces false`, sudoers defaults, `cellglen doctor` preflight checks), offline template builds (`base`, `python`, `node`), and systemd integration.
+  - Guided single-host provisioning (`sudo cellglen up --user "$SERVICE_USER" --preset python`) with embedded SQLite, host hardening (`/etc/sudo.conf` `Set probe_interfaces false`, sudoers defaults, `cellglen doctor` preflight checks), offline template builds (`base`, `python`, `node`), and systemd integration.
   - Leaderless active-active multi-controller clusters backed by PostgreSQL (7 cold metadata/vault tables; zero live sandbox rows), optional route-tagged standalone `data-gateway`, TLS 1.3 role-based mTLS, `node drain` / `node ready`, fenced `--force-offline` eviction, API key rotation, and leaf certificate renewal.
   - Parallelized `node-agent` startup recovery and automatic reaping of abandoned `starting` and expired `suspension-pending` records.
 - **Zero-trust networking & host-side credential brokering**:

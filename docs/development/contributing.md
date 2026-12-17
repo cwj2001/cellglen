@@ -34,8 +34,6 @@ mkdir -p build/bin && CGO_ENABLED=1 go build -o build/bin/ \
 
 The executables are in `build/bin/`. For a Linux `amd64` release archive, use `bash scripts/build-release.sh`, which builds the guest daemon with CGO disabled and includes the installer and checksums.
 
-Plain `cellglen config check` validates only the selected client profile. To validate deployment configuration without starting services, use `cellglen config check --local --controller FILE` for single-host mode. For a cluster, use `cellglen config check --controller FILE` with one `--node FILE` for **every** configured execution node, and add `--gateway FILE` if checking a gateway.
-
 ## Choose the right checks
 
 | Change | Checks to run |
@@ -49,7 +47,7 @@ Plain `cellglen config check` validates only the selected client profile. To val
 
 ## Run the repository baseline
 
-The regression workflow uses Python 3.12 and Node.js 22.23.3. Install the locked JavaScript test dependencies, set `CELLGLEN_TEST_POSTGRES_DSN_FILE` to the absolute path of a private `0600` file containing the DSN for a disposable PostgreSQL database, and choose a new directory for results:
+The regression workflow uses Python 3.12 and Node.js 22.23.3. Install the locked JavaScript test dependencies, set `CELLGLEN_TEST_POSTGRES_DSN_FILE` to the canonical absolute path of a private `0600` DSN file inside a caller-owned `0700` directory for a disposable PostgreSQL database, and choose a new directory for results:
 
 ```sh
 npm --prefix validation/sdk ci --ignore-scripts

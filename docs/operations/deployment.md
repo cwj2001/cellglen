@@ -32,10 +32,11 @@ Before starting any service, validate host prerequisites, permissions, and confi
 # Validate the deployment directory on each host (auto-detects local / controller / node-agent / data-gateway)
 cellglen doctor --dir "$DEPLOY_DIR"
 
-# Cross-check a one-worker cluster; repeat --node for every additional worker
+# Cross-check a multi-node cluster from private staged copies on one host
 cellglen config check \
-  --controller /srv/cellglen-controller/config/controller.json \
-  --node /srv/cellglen-node/config/node-agent.json
+  --controller "$CHECK_DIR/controller.json" \
+  --node "$CHECK_DIR/node-a.json" \
+  --node "$CHECK_DIR/node-b.json"
 ```
 
 Check `host_ip_forward` and `host_forward_policy` on KVM hosts, especially where Docker manages the forwarding chains. See [host forwarding prerequisite](../guides/egress.md#host-forwarding-prerequisite).
@@ -47,7 +48,7 @@ Keep external traffic closed during startup. These steps assume the units genera
 - **Single-host local mode:** `cellglen up` already runs `host setup`, `doctor`, template build, and `service start --enable`. For a manual bootstrap, complete the [manual installation steps](../getting-started/installation.md#guided-bootstrap), run `cellglen doctor --dir "$DEPLOY_DIR"`, and start `cellglen-local.service`.
 - **Multi-node cluster (start in order):**
   1. **Execution nodes (`node-agent`)**: finish [worker join, host setup, doctor, and template build](../getting-started/cluster.md#join-and-start-workers), then start `cellglen-node-agent.service` so each worker persists its `incarnation`.
-  2. **Primary controller**: run `cellglen doctor`, preview and run `cellglen cluster publish --dir /srv/cellglen-controller`, start `cellglen-controller.service`, and verify `cellglen cluster status` and `cellglen node list -o json`.
+  2. **Primary controller**: run `cellglen doctor --dir /srv/cellglen-controller`, preview and run `cellglen cluster publish --dir /srv/cellglen-controller`, start `cellglen-controller.service`, and verify `cellglen cluster status --dir /srv/cellglen-controller` and `cellglen node list -o json`.
   3. **Optional replicas and `data-gateway`**: generate bundles after workers have live incarnations (verify no `pending-` pins), join, run `host setup` and `doctor`, and start each service.
 
 > [!IMPORTANT]

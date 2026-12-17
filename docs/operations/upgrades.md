@@ -11,7 +11,7 @@ Run v0.1.0 upgrades inside a stopped maintenance window — mixed-version rollin
 | Change | Compatibility rule | Required action |
 | --- | --- | --- |
 | **Same-boot daemon restart** | Reuses journal, incarnation, and ledger only when identities still match | Keep `stateDir`, `nodeResources.stateDir`, `worker.home`, and cgroups in place; `sudo cellglen service restart`. |
-| **Platform binary update** | Mixed versions unsupported | Update `cellglen`, `vmm-helper`, and `cellglen-envd` together before restart. |
+| **Platform binary update** | Mixed versions unsupported | Update `cellglen`, `vmm-helper`, and `/usr/local/share/cellglen/envd` together before restart. Note: installing a new `envd` binary does **not** update existing prepared templates — rebuild and qualify templates to upgrade guest `envd`, while retaining matching artifacts for existing checkpoints. |
 | **Runtime or template catalog change** | Checkpoints need matching runtime digests; journal needs matching normalized catalog | Keep compatible runtime set for checkpoints; build/configure new catalogs on a fresh node rather than editing an existing node's catalog. |
 | **Helper policy (`/etc/cellglen/vmm-helper.json`)** | Changed ceiling blocks admission (`egress_ceiling_changed_requires_drain`) while bindings/snapshots remain | Drain, finish sandbox & snapshot cleanup, then apply with `host policy-apply`. |
 | **Host reboot, replacement, or `httpPorts` change** | `runtimeCPU` cannot cross boots; changed identity/ports cannot reopen old journal | Publish checkpoints first and onboard replacement capacity ([cluster recovery order](backup-and-recovery.md#bring-a-multi-node-cluster-back-in-order)). |
@@ -62,7 +62,7 @@ Require the entire chain to succeed before installing (if anything fails, discar
 4. **Start in order & verify**:
    - Start execution nodes → controllers → optional data gateways (`sudo cellglen service start`; local mode: `cellglen-local.service`). For fresh remote workers, follow [cluster recovery order](backup-and-recovery.md#bring-a-multi-node-cluster-back-in-order).
    - Verify `service status`, `service logs -n 50`, controller `GET /readyz`, and fresh leases (`node list -o json`).
-   - Keep external traffic closed: run `cellglen node ready node-a --reason upgrade-check`, check `template list`, run a [canary](deployment.md#verify-before-opening-admission), confirm placement in `cellglen node sandboxes node-a`, test checkpoint restore if runtime compatibility changed, then reopen external traffic.
+   - Keep external traffic closed: on clusters run `cellglen node ready "$NODE_ID" --reason upgrade-check`, check `template list`, run a [canary](deployment.md#verify-before-opening-admission) (confirming placement in `cellglen node sandboxes "$NODE_ID"` on clusters; single-host uses embedded node `local`), test checkpoint restore if runtime compatibility changed, then reopen external traffic.
 
 ## Failure and rollback decisions
 

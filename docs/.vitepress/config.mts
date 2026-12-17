@@ -26,9 +26,9 @@ export default defineConfig({
       { text: 'Get started', items: [
         { text: 'Choose your path', link: '/getting-started/overview' },
         { text: 'Single-host install', link: '/getting-started/installation' },
+        { text: 'Your first sandbox', link: '/getting-started/quickstart' },
         { text: 'Multi-node cluster', link: '/getting-started/cluster' },
-        { text: 'Configuration walkthrough', link: '/getting-started/configuration' },
-        { text: 'Your first sandbox', link: '/getting-started/quickstart' }
+        { text: 'Configuration walkthrough', link: '/getting-started/configuration' }
       ] },
       { text: 'Understand CellGlen', items: [
         { text: 'Architecture', link: '/concepts/architecture' },

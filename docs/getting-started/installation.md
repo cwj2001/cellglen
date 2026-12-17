@@ -17,10 +17,10 @@ Install host tools (example using Podman):
 ```sh
 # Ubuntu 24.04
 sudo apt-get update &&
-sudo apt-get install -y ca-certificates curl e2fsprogs iproute2 nftables podman
+sudo apt-get install -y ca-certificates curl e2fsprogs iproute2 jq nftables podman
 
 # Rocky Linux 9 / RHEL 9
-sudo dnf install -y ca-certificates curl e2fsprogs iproute nftables podman
+sudo dnf install -y ca-certificates curl e2fsprogs iproute jq nftables podman
 ```
 
 > [!NOTE]
@@ -42,7 +42,7 @@ bash cellglen-v0.1.0-linux-amd64/scripts/install.sh --dry-run --prefix /usr/loca
 sudo bash cellglen-v0.1.0-linux-amd64/scripts/install.sh --prefix /usr/local
 ```
 
-- Installs `cellglen` and `vmm-helper` to `/usr/local/bin`, and `cellglen-envd`, licenses (`LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.txt`), and build assets to `/usr/local/share/cellglen`.
+- Installs `cellglen` and `vmm-helper` to `/usr/local/bin`, and the guest daemon (`envd`), licenses (`LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.txt`), and build assets to `/usr/local/share/cellglen`.
 - Release binaries link at most against `GLIBC_2.34` (`vmm-helper` and `cellglen-envd` are static; verified in CI on Rocky Linux 9). On older `glibc`, use [Build from source](#build-from-source). Single-host prerequisite warnings from `install.sh` are advisory.
 
 <a id="guided-bootstrap"></a>
@@ -50,23 +50,30 @@ sudo bash cellglen-v0.1.0-linux-amd64/scripts/install.sh --prefix /usr/local
 ## 2. Guided bootstrap (`cellglen up`)
 
 > [!IMPORTANT]
-> - **Host-wide `/etc/sudo.conf` & `/dev/kvm`**: `cellglen up` writes `Set probe_interfaces false` in `/etc/sudo.conf`. If your host relies on IP-based sudoers rules, use the manual setup below with `host setup --skip-sudoers` instead. Ensure jailed Firecracker UIDs can open `/dev/kvm` ([Host jail invariants](#host-jail-invariants)) before running `up`.
-> - **Same-boot recovery**: Both guided and manual setups enable `runtimeCPU` by default; automatic ledger reopening works for same-boot daemon restarts, not host reboots. Publish checkpoints before planned reboots ([restart and restore limits](../operations/backup-and-recovery.md#restore-node-metadata)).
+> - **`/etc/sudo.conf`**: `cellglen up` sets `Set probe_interfaces false` in `/etc/sudo.conf`. If your host relies on IP-based sudoers rules, use the manual setup below with `host setup --skip-sudoers`.
+> - **Same-boot recovery**: Default setup enables `runtimeCPU` (automatic ledger reopening works across same-boot restarts, not host reboots — see [restore limits](../operations/backup-and-recovery.md#restore-node-metadata)).
 
-Set `SERVICE_USER` to that dedicated non-root service account (for example, `cellglen`; state defaults to `cellglen-local` under **that account's** home directory). Add `--enable-disk-quota` for XFS/ext4 disk quotas (34 GiB), or `--with-s3fs` for read-only S3 `/dataset` bindings.
+Create the dedicated service account and allow jailed Firecracker UIDs to open `/dev/kvm` (required on default `0660 root:kvm` hosts):
 
 ```sh
-# As administrator:
-: "${SERVICE_USER:?Set the dedicated CellGlen service account}"
+SERVICE_USER=cellglen
+sudo useradd --create-home --shell /bin/bash "$SERVICE_USER"
+echo 'KERNEL=="kvm", MODE="0666"' | sudo tee /etc/udev/rules.d/99-kvm-cellglen.rules >/dev/null
+sudo udevadm control --reload-rules && sudo udevadm trigger /dev/kvm
+```
+
+Bootstrap CellGlen (state defaults to `cellglen-local` under `$SERVICE_USER`'s home directory; add `--enable-disk-quota` for XFS/ext4 disk quotas or `--with-s3fs` for read-only S3 `/dataset` bindings):
+
+```sh
 cellglen up --user "$SERVICE_USER" --dry-run --preset python &&
 sudo cellglen up --user "$SERVICE_USER" --preset python &&
 cellglen service status --name local
 ```
 
-Verify the template as `$SERVICE_USER`:
+Verify the template under the service account:
 
 ```sh
-cellglen template list
+sudo -iu "$SERVICE_USER" cellglen template list
 ```
 
 `cellglen up` runs six steps in order: `artifacts fetch` (pinned Firecracker + FUSE kernel into `/opt/cellglen`) → `init` (`config/sandboxd.json`, TLS, default CLI profile) → `host setup` (jail + `cellglen-local.service`) → `doctor` → `template build` (`python` preset, no passwordless sudo for container/fs tools) → `service start`.
@@ -102,7 +109,7 @@ Run each step under the indicated account and stop on failure. See [`init`](../r
    sudo cellglen host setup --dir "$DEPLOY_DIR" --install-systemd --dry-run &&
    sudo cellglen host setup --dir "$DEPLOY_DIR" --install-systemd
    ```
-4. **Administrator / Service user** — install a compatible prebuilt `python` template at `$HOME/cellglen-local/templates/python`, or capture an administrator-prepared ext4 image (with guest init and matching `cellglen-envd`) as the service user:
+4. **Administrator / Service user** — install a prebuilt `python` template at `$HOME/cellglen-local/templates/python` ([Build a template](../guides/templates.md#build-a-template)), or capture an administrator-prepared ext4 image as the service user:
    ```sh
    cellglen doctor --dir "$HOME/cellglen-local"
    # Only when capturing an administrator-prepared root filesystem:

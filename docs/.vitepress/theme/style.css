@@ -34,7 +34,7 @@
 .vp-doc p.docs-diagram:focus-visible { outline: 2px solid var(--vp-c-brand-1); outline-offset: 3px; }
 .vp-doc p.docs-diagram img { display: block; max-width: none; width: auto; height: auto; margin: 0 auto; }
 .vp-doc p.docs-diagram.docs-diagram-compact img { max-width: 100%; }
-.vp-doc p.docs-diagram.docs-diagram-svg { padding: 0; border: 0; overflow: visible; }
+.vp-doc p.docs-diagram.docs-diagram-svg { padding: 0; border: 0; overflow-x: auto; -webkit-overflow-scrolling: touch; }
 .vp-doc p.docs-diagram.docs-diagram-svg img { width: 100%; max-width: 100%; height: auto; }
 :root:not(.dark) .vp-doc img[src*="#gh-dark-mode-only"],
 .dark .vp-doc img[src*="#gh-light-mode-only"] { display: none !important; }
@@ -46,6 +46,7 @@
 .vp-doc .cg-concept p { margin: 0; font-size: 15px; line-height: 1.7; }
 @media (max-width: 640px) {
   .vp-doc .cg-concepts { grid-template-columns: minmax(0, 1fr); }
+  .vp-doc p.docs-diagram.docs-diagram-svg img { min-width: 680px; width: 680px; max-width: none; }
 }
 .cg-home { max-width: 1160px; margin: 0 auto; padding: 26px 32px 76px; }
 .cg-status { display: flex; align-items: center; gap: 10px; padding: 11px 0; border-bottom: 1px solid var(--vp-c-divider); color: var(--vp-c-text-2); font-size: 13px; }

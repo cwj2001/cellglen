@@ -25,24 +25,11 @@ Use bound `client.Secret` methods (`python` template, default storage configured
 ```js
 import { E2B } from 'e2b'
 
-function httpsOrigin(value) {
-  if (!/^https:\/\/[^\s/?#@\\]+\/?$/.test(value)) {
-    throw new Error('Use trusted CellGlen HTTPS origins')
-  }
-  return new URL(value).origin
-}
+const apiUrl = process.env.CELLGLEN_API_URL
+const sandboxUrl = process.env.CELLGLEN_SANDBOX_URL || apiUrl
+const client = new E2B({ apiUrl, sandboxUrl, apiKey: process.env.CELLGLEN_API_KEY, retries: 0 })
 
-const apiKey = process.env.CELLGLEN_API_KEY
-const initialKey = process.env.OPENAI_API_KEY
-const rotatedKey = process.env.OPENAI_API_KEY_V2
-if (!process.env.CELLGLEN_API_URL?.trim() || !apiKey?.trim() || !initialKey?.trim() || !rotatedKey?.trim()) {
-  throw new Error('Set the CellGlen connection and both upstream key variables')
-}
-const apiUrl = httpsOrigin(process.env.CELLGLEN_API_URL)
-const sandboxUrl = httpsOrigin(process.env.CELLGLEN_SANDBOX_URL?.trim() || apiUrl)
-
-const client = new E2B({ apiUrl, sandboxUrl, apiKey, debug: false, retries: 0 })
-await client.Secret.create('openai', initialKey)
+await client.Secret.create('openai', process.env.OPENAI_API_KEY)
 
 const policy = {
   allowOut: ['api.openai.com'],
@@ -62,7 +49,7 @@ try {
   // The guest sends no Authorization header.
   await sandbox.commands.run('curl -fsS --max-time 10 https://api.openai.com/v1/models >/dev/null')
 
-  await client.Secret.update('openai', rotatedKey)
+  await client.Secret.update('openai', process.env.OPENAI_API_KEY_V2)
   await sandbox.updateNetwork(policy) // Resolve the new value for this running sandbox.
   await sandbox.updateNetwork({})     // Remove rules and reset egress to deny.
 } finally {
@@ -76,16 +63,10 @@ try {
 
 ### Rotate or clear a rule with the CLI
 
-Export `CELLGLEN_CONFIG` and `CELLGLEN_PROFILE` explicitly so the CLI uses the profile matching your SDK `CELLGLEN_API_URL`, and pass secrets via `--value-stdin` or `--value-file` (never as CLI arguments; use `secret create` for initial registration):
+Pass secrets via `--value-stdin` or `--value-file` (never as CLI arguments; use `secret create` for initial registration; set `CELLGLEN_CONFIG` / `CELLGLEN_PROFILE` if targeting a non-default profile):
 
 ```sh
-export CELLGLEN_CONFIG="${CELLGLEN_CONFIG:?Select the intended private CLI configuration}"
-export CELLGLEN_PROFILE="${CELLGLEN_PROFILE:?Select the intended deployment profile}"
-: "${SID:?Set SID to your running sandbox ID}"
-cellglen config check &&
-cellglen sandbox get "$SID" &&
-printf '%s' "${OPENAI_API_KEY_V2:?Set the replacement key}" |
-  cellglen secret update openai --value-stdin &&
+printf '%s' "$OPENAI_API_KEY_V2" | cellglen secret update openai --value-stdin &&
 cellglen sandbox network set "$SID" \
   --allow-out api.openai.com \
   --rule 'api.openai.com:Authorization=Bearer ${e2b.secrets.openai}'
@@ -127,9 +108,9 @@ Static routes use matching names (e.g., `openai`) across the helper policy, work
    cellglen config check --local --controller "$HOME/cellglen-local/config/sandboxd.json"
    cellglen doctor --dir "$HOME/cellglen-local"
 
-   # Cluster (pass --node for each worker; run doctor on each worker):
-   cellglen config check --controller /srv/cellglen-controller/config/controller.json \
-     --node /srv/cellglen-node/config/node-agent.json
+   # Cluster (stage private copies of controller + all workers on one host; run doctor on each worker):
+   cellglen config check --controller "$CHECK_DIR/controller.json" \
+     --node "$CHECK_DIR/node-a.json" --node "$CHECK_DIR/node-b.json"
    ```
    See the [`egressBroker` reference](../reference/configuration.md#egress-credential-broker) for `caFile` (upstream TLS trust only) and private CIDR options. Omit `egressBroker` if you do not configure static routes or dynamic settings.
 

@@ -17,11 +17,38 @@ Benchmark harnesses live in [`validation/benchmarks/`](https://github.com/cwj200
 | Single-host density (nested KVM) | `1,000` idle (`4,838 MiB` free) / `429` active `32 MiB` (`3,991 MiB` free, `0` OOM) | 16 vCPU / 31.1 GiB no-swap nested KVM (Rocky 9.8) |
 | Template-based sandbox creation (`N=1 × 30`, `base`) | `206.2 ms` median (`min 196.1 ms`; post-teardown `210.9 ms`) | 104 vCPU bare metal (loopback) |
 | Cold-start burst (`probe_interfaces=false`) | `28.07/s` at `N=64` (`64/64`); `128/128` at `25.25/s`; `476` at `N=5,000` | 104 vCPU bare metal (loopback) |
-| Data plane (500 live `base` VMs) | `2,592.4 ops/s` exec (`c=128`), `1,163.6 rt/s` 64 KiB file (`c=1,024`); `0.0%` err through `c=2,048` (`1,120.7` / `691.9`) | 104 vCPU bare metal (`maxConcurrentGuestRequests: 4096`) |
-| 24-hour mixed soak | `461,892` creates, `627,891` brokered, `0` HTTP `500`s (`113–119 MiB` RSS, `123.5 MiB` peak) | 16 vCPU / 31.1 GiB nested KVM |
-| 300-VM active controller restart (`44 MiB`/VM) | `24.5 s` (`SIGTERM`), `21.2 s` (`SIGKILL` + 8 in-flight creates); `0` residue | 16 vCPU / 31.1 GiB nested KVM |
-| 20-min 4-ctrl + 2-gw + PG16 + ~400-VM chaos | `564,416` execs, `0` `500`s; `0` gw errors during `45 s` blackout & `35 s` PG16 crash (`82–86 ms` self-heal); `0` live sandbox rows in PG16 | 2-host nested KVM (16 exec / 5 file resets at `gw-1` kill instant) |
+| Data plane — direct `exec` (500 live VMs) | `2,592.4 ops/s` (`c=128`); `0.0%` err through `c=2,048` (`1,120.7 ops/s`) | 104 vCPU bare metal (`maxConcurrentGuestRequests: 4096`) |
+| Data plane — `64 KiB` file RT (500 live VMs) | `1,163.6 rt/s` (`c=1,024`); `0.0%` err through `c=2,048` (`691.9 rt/s`) | 104 vCPU bare metal (`maxConcurrentGuestRequests: 4096`) |
+| 24-hour mixed soak | `461,892` creates, `627,891` brokered, `0` HTTP `500`s (`113–119 MiB` RSS) | 16 vCPU / 31.1 GiB nested KVM |
+| 300-VM active restart (`44 MiB`/VM) | `24.5 s` (`SIGTERM`), `21.2 s` (`SIGKILL` + 8 in-flight creates); `0` residue | 16 vCPU / 31.1 GiB nested KVM |
+| 20-min HA chaos (4 ctrls, 2 gws, PG16, ~400 VMs) | `564,416` execs, `0` `500`s; `0` gw err in `45 s` ctrl blackout & `35 s` PG crash (`0` live PG rows) | 2-host nested KVM (16 exec / 5 file resets at `gw-1` kill) |
 | Two-worker scaling (48 vCPU / 93.1 GiB workers) | `22.22/s` (`N=32`), `512/512` zero `503`s, `740.7 ops/s` exec, `1,251` active, `1,981` idle | 3-host nested KVM (2 workers) |
+
+## Capacity sizing and host tuning
+
+- **Memory & helper budget**: Size RAM for active guest working sets plus **`7.1–13.7 MiB/VM`** of per-sandbox host helpers (`7.12 MiB` on Rocky 9.8, `10.43–13.69 MiB` on Ubuntu 24.04), leaving at least the default `4 GiB` system reserve.
+- **Synchronous network setup (`rtnl_lock` / `nf_tables`)**: Reflink clones stay `1–10 ms`, while synchronous `netns`/`veth`/`nft` setup caps single-host create bursts at `28.1/s` on 104 vCPUs (`0.46–1.6/s` at `2,000–4,989` VMs). Teardown scales independently (`4,490` VMs deleted in `131.98 s`).
+- **Hibernate disk bandwidth**: Full-RAM hibernation writes `~511 MiB` per 512 MiB VM; align concurrency with block throughput and set any custom `worker.operationTimeoutSeconds` before initializing a node (immutable afterward).
+- **Listing & restart sizing**: Parallel startup checks brought empty-node verification to `11.2–14.0 s` and 300-VM restarts to `21.2–24.5 s` (including template verification and audit reattachment).
+- **Nested-KVM ~1,000-VM/host cliff**: Cap nested KVM at `maxInstances <= 900` per worker and use bare-metal KVM for higher density (details below).
+
+<details>
+<summary>Nested-KVM controlled +1 stepping diagnostics (suspected L0 shadow-EPT contention)</summary>
+
+On cloud nested-KVM `node-2` (32 vCPU / 62 GiB), controlled `+1` stepping remained calm through `1,000` VMs (`r=14`, `68%` idle, `38.6 GiB` free), nudged at `1,001` (`r=45`), and triggered a sudden `VMRESUME` slowdown at `1,002` (`r=653`, `us=76%`, `id=1%`, L1 `kvm/exits` flat at `58k–62k/s`). Deleting 10 VMs (`1,009 → 999`) restored `r=8, id=69%`. Adding 50 cgroups (`nr_descendants=1,042`) at `992` VMs and setting `halt_poll_ns=0` had no effect; bare-metal KVM (`hypervisor_flags=0`) scaled linearly to `4,989` active VMs.
+
+</details>
+
+### Guest forwarding limit
+
+Default `maxConcurrentGuestRequests` is `64` per node. On high-core bare-metal hosts serving hundreds of concurrent commands or transfers, raise it in `node-agent.json` or `sandboxd.json` (e.g., `1024–4096`; the 104-vCPU run used `4096` and hit `2,592.4 ops/s` with `0.0%` errors through `c=2,048`) after measuring latency and refusal rates under your own workload.
+
+### Network and host settings for dense hosts
+
+- **`/etc/sudo.conf` & `/dev/kvm`**: Configure `Set probe_interfaces false` and `/dev/kvm` jail access — see [Host jail invariants](../getting-started/installation.md#host-jail-invariants).
+- **IPv4 neighbor table**: Start with `net.ipv4.neigh.default.gc_thresh1=2048`, `gc_thresh2=4096`, `gc_thresh3=8192` (`16384 / 32768 / 65536` for 4,000–16,000 bare-metal slots). `cellglen doctor` checks `gc_thresh3 >= 3 × maxInstances + 128`.
+- **Port reservation**: Keep forwarded ports outside `net.ipv4.ip_local_port_range` and add `15353` / `18080` to `net.ipv4.ip_local_reserved_ports` if they overlap (`port_range_overlap` in `doctor`).
+- **Unmanaged `cgv*` veths**: Apply the [NetworkManager / `systemd-networkd` exclusion](day-two.md#high-density-host-and-certificate-checks) so host network daemons ignore sandbox veth churn.
 
 ## Test environment (nested KVM baseline)
 
@@ -180,7 +207,7 @@ Control host (PG 16.16, 4 controllers, 2 gateways, L4 LB) + **`node-1`** (`16 vC
 | Parameter | Bare-metal setup (pre-release commit `ef269d5a`) |
 | --- | --- |
 | Host & OS | Alibaba Cloud `ecs.ebmg6.26xlarge`: dual Xeon 8269CY (**104 vCPU**, `hypervisor_flags=0`), **376.3 GiB RAM** (no swap), Ubuntu 24.04 / Linux `6.8.0-151`, 150 GiB XFS (`reflink=1`), `ulimit -n 1048576` |
-| Profile & client | Loopback `127.0.0.1:19443`, `memoryPolicy: "measured-headroom"`, `memoryPoolBytes: 338.7 GiB`, `maxInstances: 16000`, `slots: 16000`, `maxSnapshots: 2000`, `startupCPUMilliPerVCPU: 500`, `maxConcurrentGuestRequests: 4096`, `Set probe_interfaces false` |
+| Profile & client | Custom pre-start JSON profile (exceeding `init`/`cluster` CLI provisioning caps of `1,024` instances/snapshots and default `3,600 s` lease max): loopback `127.0.0.1:19443`, `memoryPolicy: "measured-headroom"`, `memoryPoolBytes: 338.7 GiB`, `maxInstances: 16000`, `slots: 16000`, `maxSnapshots: 2000`, expanded `portMin..portMax` covering `>= maxInstances * (1 + len(httpPorts))` ports, `maxTimeoutSeconds >= 14400`, `startupCPUMilliPerVCPU: 500`, `maxConcurrentGuestRequests: 4096`, `Set probe_interfaces false` |
 
 - **Sequential `base` create (`N=1 × 30`)**: `min 196.1 ms`, **`P50 206.2 ms`**, `P95 214.2 ms`, `P99 215.7 ms` (`vmm_restore 60 ms`, `network 95 ms`, `disk 1 ms`, `envd_init 12 ms`, `delete 93.5 ms`; post-teardown retest `P50 210.9 ms`, one `1,085.2 ms` outlier).
 - **`sudo probe_interfaces` 509× fix**: Setting `Set probe_interfaces false` in `/etc/sudo.conf` dropped single `sudo` calls at 1,300 VMs from `4,585 ms` (`99.8%` in netlink `getifaddrs()`) to **`9 ms`**, cutting `N=2,000` burst wall time `3.1×` (`55.04 s → 17.74 s`) and bulk deletes `5×–9.7×`.
@@ -227,29 +254,3 @@ Control host (PG 16.16, 4 controllers, 2 gateways, L4 LB) + **`node-1`** (`16 vC
 | **Hibernate at `4,490` VMs (`ESSD PL1 ~200–250 MiB/s`)** | `W=1` `4.82 s` dump (`511 MiB`) / `3.43 s` restore; burst **`63/63`** into reclaimed RAM | 16-way parallel dumps hit `34/64` (`2.32 GiB`) and `63/128` (`4.29 GiB`) before `operationTimeoutSeconds=60s` (`502` on timed-out waves); `10/10` probes passed |
 | **Full teardown (`4,490` VMs)** | **`4,490/4,490` in `131.98 s`** (`34.02/s`), **0 host residue** | P50 `563.6 ms`, P99 `926.6 ms` |
 | **Idle `base` check** | **`1,500` recorded** (`1,908` live pre-release, `50/50` probes, `0` OOM) | FC PSS `10.97 MiB/VM`, helpers `13.69 MiB/VM` (`3.30` proxy + `10.39` audit), `~32.3 MiB/VM` host RAM delta, `97%` CPU idle |
-
-## Observed bottlenecks and sizing
-
-- **Synchronous `netns`/`veth`/`nft` setup (`rtnl_lock` & `nf_tables commit_mutex`)**: Reflink clones stayed `1–10 ms`, while synchronous network setup rose from `510–524 ms` (`0–100` VMs) to `3,846–3,908 ms` (`900–1,000` VMs) and capped 104-vCPU create throughput at `28.1/s` (`0.46–1.6/s` at `2,000–4,989` VMs). The adaptive network limiter decoupled teardown concurrency (`222/222` deletes in `4.63 s`, `4,490/4,490` in `131.98 s`).
-- **Memory & helper budget**: Size for active working sets plus **`7.1–13.7 MiB/VM`** of per-sandbox helpers (`7.12 MiB` on Rocky 9.8, `10.43–13.69 MiB` on Ubuntu 24.04).
-- **Hibernate disk bandwidth**: Full-RAM hibernation writes `~511 MiB` per 512 MiB VM; align concurrency with block write throughput and set any custom `worker.operationTimeoutSeconds` before initializing a node (changing it later alters journal identity).
-- **Listing & restart sizing**: Measure fleet listing under load. With parallel startup checks, empty-node verification took `11.2–14.0 s`, and restarting with 300 live VMs returned `/readyz` in `21.2–24.5 s` total (which already includes template verification and audit-stream reattachment).
-- **Nested-KVM ~1,000-VM/host cliff**: Cap nested KVM at `maxInstances <= 900` and use bare-metal KVM for higher density (expand controlled stepping diagnostics below).
-
-<details>
-<summary>Nested-KVM controlled +1 stepping diagnostics (suspected L0 shadow-EPT contention)</summary>
-
-On cloud nested-KVM `node-2` (32 vCPU / 62 GiB), controlled `+1` stepping remained calm through `1,000` VMs (`r=14`, `68%` idle, `38.6 GiB` free), nudged at `1,001` (`r=45`), and triggered a sudden `VMRESUME` slowdown at `1,002` (`r=653`, `us=76%`, `id=1%`, L1 `kvm/exits` flat at `58k–62k/s`). Deleting 10 VMs (`1,009 → 999`) restored `r=8, id=69%`. Adding 50 cgroups (`nr_descendants=1,042`) at `992` VMs and setting `halt_poll_ns=0` had no effect; bare-metal KVM (`hypervisor_flags=0`) scaled linearly to `4,989` active VMs.
-
-</details>
-
-### Guest forwarding limit
-
-Default `maxConcurrentGuestRequests` is `64` per node. On high-core bare-metal hosts serving hundreds of concurrent commands or transfers, raise it in `node-agent.json` or `sandboxd.json` (e.g., `1024–4096`; the 104-vCPU run used `4096` and hit `2,592.4 ops/s` with `0.0%` errors through `c=2,048`) after measuring latency and refusal rates under your own workload.
-
-### Network and host settings for dense hosts
-
-- **`/etc/sudo.conf` & `/dev/kvm`**: Configure `Set probe_interfaces false` (host-wide; review for IP-based sudoers or pass `--skip-sudoers`) and `/dev/kvm` jail access — see [Host jail invariants](../getting-started/installation.md#host-jail-invariants).
-- **IPv4 neighbor table**: Start with `net.ipv4.neigh.default.gc_thresh1=2048`, `gc_thresh2=4096`, `gc_thresh3=8192` (`16384 / 32768 / 65536` for 4,000–16,000 bare-metal slots). `cellglen doctor` checks `gc_thresh3 >= 3 × maxInstances + 128`.
-- **Port reservation**: Keep forwarded ports outside `net.ipv4.ip_local_port_range` and add `15353` / `18080` to `net.ipv4.ip_local_reserved_ports` if they overlap (`port_range_overlap` in `doctor`).
-- **Unmanaged `cgv*` veths**: Apply the [NetworkManager / `systemd-networkd` exclusion](day-two.md#high-density-host-and-certificate-checks) so host network daemons ignore sandbox veth churn.

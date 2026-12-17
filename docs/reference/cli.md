@@ -82,11 +82,11 @@ Role bundles are unsigned `0600` archives containing CA-signed leaf certs/keys (
 
 | Command | Behavior |
 | --- | --- |
-| `host setup --dir DEPLOY_DIR [--install-systemd] [--sudoers-file PATH] [--skip-sudoers] [--replace] [--dry-run]` | Provision VMM state mount, cgroups, scoped `vmm-helper` sudo rule (`!fqdn, !syslog, !pam_session, !use_pty`), host-wide `/etc/sudo.conf` (`Set probe_interfaces false`, skipped with `--skip-sudoers`), helper policy, and systemd unit (skips KVM on controllers/gateways). |
+| `host setup --dir DEPLOY_DIR [OPTIONS]` | Provision VMM state mount, cgroups, scoped `vmm-helper` sudo rule (`!fqdn, !syslog, !pam_session, !use_pty`), host-wide `/etc/sudo.conf` (`Set probe_interfaces false`, skipped with `--skip-sudoers`), helper policy, and systemd unit (`--install-systemd`, `--sudoers-file`, `--replace`, `--dry-run`; skips KVM on controllers/gateways). |
 | `host policy-apply --file FILE [--initial] [--dry-run]` | Validate and atomically install `/etc/cellglen/vmm-helper.json` (root + drained slots required). |
-| `doctor [--dir DEPLOY_DIR] [--helper FILE] [--helper-config FILE] [--firecracker FILE] [--kernel FILE] [--envd FILE]` | Role-specific host checks without changing deployment state (brief temp FS probe files; checks `CELLGLEN_SECRETS_KEY_FILE` or `dataDir/secrets.key` — [vault key](configuration.md#secret-vault-key)). |
-| `service status [--name UNIT]` · `service start [--name UNIT] [--enable] [--dry-run]` · `service stop\|restart [--name UNIT] [--dry-run]` · `service logs [--name UNIT] [-n LINES] [-f] [--dry-run]` | Manage installed `cellglen-{local,controller,node-agent,data-gateway}.service` (`logs` defaults `-n 100`, `-f` follows in table mode; pass `--name` if multiple units or custom renderer units exist). |
-| `template build --out ABS_DIR [--preset base\|python\|node \| --image IMAGE] [--id ID] [--with-s3fs] [--rootfs FILE] [--helper FILE] [--envd FILE] [--source DIR] [--slot N] [--port N] [--vcpus N] [--memory N] [--disk-size-mib N] [--group NAME] [--dry-run]` | Build a pristine Firecracker template using a free slot (preset builds fetch images/packages; register in node catalog before use). |
+| `doctor [--dir DEPLOY_DIR] [OPTIONS]` | Role-specific host and offline config checks without changing deployment state (`--helper`, `--helper-config`, `--firecracker`, `--kernel`, `--envd`). Separate controller/cluster dirs also check cert expiry and vault keys ([vault key](configuration.md#secret-vault-key)); single-host `sandboxd.json` runs offline config + host checks only. |
+| `service status\|start\|stop\|restart\|logs [--name UNIT]` | Manage installed `cellglen-{local,controller,node-agent,data-gateway}.service` (`start --enable`; `logs [-n 100] [-f]`; pass `--name` when multiple units exist). |
+| `template build --out ABS_DIR (--preset NAME \| --image IMAGE) [OPTIONS]` | Build a pristine Firecracker template (`base\|python\|node` or custom OCI image; see complete flags in [Templates](../guides/templates.md#build-a-template)). |
 
 ## Configuration checks, node admin, and diagnostics
 
@@ -104,20 +104,31 @@ Role bundles are unsigned `0600` archives containing CA-signed leaf certs/keys (
 
 | Command | Behavior |
 | --- | --- |
-| `sandbox create [--template ID] [--storage-mode none\|binding] [--storage-binding ID] [--credential NAME] [--request-file FILE] [--receipt NEW_FILE]` | Non-idempotent `POST /v2/sandboxes` (template from `--template`, request file, or `profile.defaults.templateID`; repeatable `--credential` cannot mix with E2B selectors). Request file accepts `templateID`, `storageMode`, `storageBindingID`, `timeout`, `metadata`, `envVars`, `allow_internet_access`, `network`, `egress` — **not** `volumeMounts`, lifecycle overrides, or `network.rules` (use `sandbox network set`). |
-| `sandbox create-intent --request-file FILE [--receipt NEW_FILE]` · `sandbox intent-get (--request-file FILE \| --descriptor DESCRIPTOR)` | Submit a scoped create intent or inspect its outcome read-only without resubmitting. |
-| `sandbox get ID` · `sandbox list [--limit N --next-token TOKEN --order asc\|desc --state STATES --filter-template ID]` · `sandbox delete ID [--receipt NEW_FILE]` | Inspect, list, or delete sandboxes. |
-| `sandbox connect ID [--seconds N] [--receipt NEW_FILE]` · `sandbox timeout ID --seconds N [--receipt NEW_FILE]` | Get handle (resumes suspended sandboxes; omitted `--seconds` preserves lease) or extend-only lease update (`1..86400`, capped by `maxTimeoutSeconds`). |
-| `sandbox suspend ID --level resident\|hibernate\|remote [--receipt NEW_FILE]` · `sandbox pause ID [--receipt NEW_FILE]` · `sandbox hibernate ID [--level hibernate\|remote] [--receipt NEW_FILE]` · `sandbox resume ID [--receipt NEW_FILE]` | Same-ID suspension and resume (`suspend` requires `--level`). |
-| `snapshot list [--sandbox SID] [--limit N] [--next-token TOKEN]` · `snapshot get ID` · `snapshot create SID [--receipt NEW_FILE]` · `snapshot restore ID [--credential NAME] [--request-file FILE] [--receipt NEW_FILE]` · `snapshot delete ID [--receipt NEW_FILE]` | Local full snapshots (`restore` creates a new sandbox and requires a fresh `--credential` grant for static routes). |
-| `checkpoint publish SNAPSHOT_ID [--operation-id ID] [--request-file FILE] [--receipt NEW_FILE]` · `checkpoint get CHECKPOINT_ID --manifest-sha256 HEX [--node ID]` · `checkpoint restore CHECKPOINT_ID [--manifest-sha256 HEX] [--template ID] [--node ID] [--timeout N] [--storage-mode none\|binding] [--storage-binding ID] [--credential NAME] [--operation-id ID] [--request-file FILE] [--receipt NEW_FILE]` | Shared S3 checkpoints (initial restore with `--operation-id` requires `--node`; distinguish `201` vs. `202` continuation — [checkpoint API](api.md#shared-full-checkpoints)). |
-| `secret create NAME (--value-file FILE \| --value-stdin) [--metadata K=V]...` · `secret update ID_OR_NAME (--value-file FILE \| --value-stdin) [--metadata K=V]...` · `secret list [--limit N --next-token TOKEN]` · `secret get\|delete ID_OR_NAME` | Vault CRUD (returns metadata only; strips one trailing LF/CRLF; never pass secrets as CLI arguments). |
-| `sandbox network set SID [--allow-internet] [--allow-out DEST]... [--deny-out DEST]... [--rule HOST:HEADER=VALUE]... [--clear]` | Replaces workload egress + dynamic rules (`--clear` must be used by itself; single-quote `${e2b.secrets.<name>}`; reapply after vault update). |
-| `operation get --receipt FILE` · `operation recover --receipt FILE` | Inspect saved receipt (`$XDG_STATE_HOME/cellglen/operations/`) or replay saved `sandbox timeout`, `connect`, `suspend`, `pause`, `hibernate`, `resume` only (refuses create/capture/exec/upload). Receipts apply to mutating sandbox, snapshot, checkpoint, exec, file, and node drain/ready commands — not `secret`, `sandbox network set`, or local cluster/host commands. |
+| `sandbox create [OPTIONS]` | Non-idempotent `POST /v2/sandboxes` (`--template`, `--storage-mode none\|binding`, `--storage-binding`, repeatable `--credential`, `--request-file`, `--receipt`). Without `--request-file`, falls back to `profile.defaults.templateID`; **with `--request-file`, the profile default is skipped** so the file or `--template` must supply a template ID. Request files omit `volumeMounts` and dynamic `network.rules` (use `sandbox network set`). |
+| `sandbox create-intent --request-file FILE` · `sandbox intent-get` | Submit a scoped create intent or inspect read-only via `--request-file FILE` or `--descriptor DESCRIPTOR` ([create intents](../guides/create-intents.md)). |
+| `sandbox get\|list\|delete` | Inspect (`get ID`), filter/paginate (`list --limit --next-token --order --state --filter-template`), or remove (`delete ID`). |
+| `sandbox connect\|timeout` | Get/resume handle (`connect ID [--seconds N]`; omitted `--seconds` preserves lease) or extend-only lease update (`timeout ID --seconds N`, `1..86400`). |
+| `sandbox suspend\|pause\|hibernate\|resume` | Same-ID suspension and resume (`suspend ID --level resident\|hibernate\|remote`; `hibernate ID [--level hibernate\|remote]`). |
+| `snapshot list\|get\|create\|restore\|delete` | Local full snapshots (`list [--sandbox SID]`, `create SID`, `restore ID [--credential NAME] [--request-file FILE]`, `delete ID`). Restores create a new sandbox and require a fresh `--credential` grant for static routes. |
+| `checkpoint publish\|get\|restore` | Shared S3 checkpoints (`publish SNAPSHOT_ID`, `get ID --manifest-sha256 HEX [--node ID]`, `restore ID` — see full flags below and [checkpoint API](api.md#shared-full-checkpoints)). |
+| `secret create\|update\|list\|get\|delete` | Vault CRUD using `--value-file FILE` or `--value-stdin` (strips one trailing LF/CRLF; returns metadata only; never pass secrets as CLI arguments). |
+| `sandbox network set SID [OPTIONS]` | Replaces workload egress and dynamic rules (`--allow-internet`, `--allow-out`, `--deny-out`, `--rule HOST:HEADER=VALUE`, or `--clear` alone; single-quote `${e2b.secrets.<name>}`). |
+| `operation get\|recover --receipt FILE` | Inspect saved receipt (`$XDG_STATE_HOME/cellglen/operations/`) or replay saved `sandbox timeout`, `connect`, `suspend`, `pause`, `hibernate`, `resume` only (refuses create/capture/exec/upload). |
+
+<details>
+<summary>Checkpoint restore options and receipt coverage</summary>
+
+- **`checkpoint publish`**: `[--operation-id ID] [--request-file FILE] [--receipt NEW_FILE]`
+- **`checkpoint restore`**: `[--manifest-sha256 HEX] [--template ID] [--node ID] [--timeout N] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME] [--operation-id ID] [--request-file FILE] [--receipt NEW_FILE]` (initial restore with `--operation-id` requires `--node`).
+- **Receipts (`--receipt NEW_FILE`)**: supported on mutating `sandbox`, `snapshot`, `checkpoint`, `exec`, `file`, and `node drain`/`ready` commands — not `secret`, `sandbox network set`, or local cluster/host commands.
+
+</details>
 
 ## Exec and files
 
 Uses the cached handle (or `--handle FILE`); default guest user is `user` (`--user USER` to override). Nonzero/signaled guest exit returns CLI exit `10` (guest code in `remoteExitCode`). Mutating `exec` and `file` commands accept `[--receipt NEW_FILE]`.
+
+- **Local file rules & limits**: pass canonical absolute paths inside caller-owned `0700` directories (`0600` or `0400` input files). `file put` and file-backed `exec` input are capped at **1 MiB**; `file get` is capped at **64 MiB**, writes a new `0600` file (never overwrites), and can leave partial output if interrupted.
 
 ```sh
 if SID=$(cellglen sandbox create --template python --storage-mode none -o json | jq -er '.data.sandboxID'); then
@@ -139,7 +150,7 @@ Config resolution: `--config FILE` → `CELLGLEN_CONFIG` → `$XDG_CONFIG_HOME/c
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | Success (or recognized `202` continuation — inspect before treating as complete). |
+| `0` | Success — also returned for `202` continuations and `intent-get` HTTP `200` responses in `pending`, `failed`, or `unknown` state (always inspect `acceptance`/`state` or `.httpStatus`). |
 | `1` | Local/internal error (server may already have acted). |
 | `2` | Usage, argument, profile, or input-file error (also non-root live `up`). |
 | `3` | Authorization failure or root required. |
@@ -149,6 +160,6 @@ Config resolution: `--config FILE` → `CELLGLEN_CONFIG` → `$XDG_CONFIG_HOME/c
 | `7` | Unsupported command or capability. |
 | `8` | Observation unavailable or post-exit stream presentation error. |
 | `10` | Observed nonzero or signal-terminated guest process. |
-| `130` | Interrupted before effect dispatch. |
+| `130` | Interrupted execution (note: interrupting `node drain --wait` after commit does **not** undo the drain — inspect the saved `actionId` via `node action`). |
 
 API commands with `-o json` emit `schemaVersion`, `command`, `status`, plus `cliOperationId`, `httpStatus`, `receipt`, `handle`, `data`, and `error` when applicable (diagnostics write to stderr).

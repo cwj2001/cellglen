@@ -15,11 +15,11 @@ Prepare deployment inputs in [installation](../getting-started/installation.md),
 
 | Component | Command | Configuration file requirements |
 | --- | --- | --- |
-| Controller | `cellglen serve controller -config /absolute/private/controller.json` | One JSON object with no unknown fields; regular file, exactly `0600`, at most 1 MiB |
-| Remote node | `cellglen serve node-agent -config /absolute/private/node.json` | One JSON object with no unknown fields; nonsymlink regular `0600` file owned by the effective UID, with a single link; reader limited to 2 MiB |
-| Optional data gateway | `cellglen serve gateway -config /absolute/private/gateway.json` | One JSON object with no unknown fields; nonsymlink regular `0600` file owned by the effective UID, with a single link; at most 2 MiB |
+| Controller | `cellglen serve controller -config /absolute/private/controller.json` | Single JSON object, no unknown fields, private file (<= 1 MiB) |
+| Remote node | `cellglen serve node-agent -config /absolute/private/node.json` | Single JSON object, no unknown fields, private file (<= 2 MiB) |
+| Optional data gateway | `cellglen serve gateway -config /absolute/private/gateway.json` | Single JSON object, no unknown fields, private file (<= 2 MiB) |
 
-- **Permissions**: keep config files, parent dirs, and startup logs private (`0700` state dirs, nonsymlink single-link `0600` key/credential files).
+- **Private file rule** (applies to every config, key, DSN, and secret file on this page): nonsymlink, single-link regular `0600` file owned by the service UID inside a private `0700` directory. Keep startup logs private.
 - **Startup mutates state**: starting a service can claim persistent ownership, recover accepted work, and run expiry. Use `cellglen config check` (never startup) to validate JSON; service binaries support `--version`/`-version` offline.
 
 ### Offline JSON and consistency checks
@@ -44,8 +44,8 @@ Omit `--gateway` when using the controller data proxy directly.
 <summary>What offline config check validates (and what it does not)</summary>
 
 - **Strict parsing**: Uses real `server.Config`, `nodeagent.Config`, and `datagateway.Config` validators. Rejects duplicate/unknown keys, wrong types, trailing content, invalid UTF-8, symlinks, JSON nesting > 64, controller > 1 MiB, or node/gateway > 2 MiB (does not replace service loader ownership/permission checks).
-- **Cross-file consistency**: Compares cluster/role IDs, gateway allowlists, canonical fixed HTTPS origins, template catalogs & geometry (rejecting template dirs aliasing state/runtime dirs; at least one node must declare the controller's default `templateId`), node ports/limits, and dataset bindings (by ID, endpoint, bucket, region, pinned IPs, and readiness digest).
-- **Remote controller rules**: Local-only top-level `portMin`, `portMax`, `nodeResources`, `httpPorts`, and `maxConcurrentGuestRequests` must be omitted in remote mode (nonempty `httpPorts` or nonzero `maxConcurrentGuestRequests` is rejected).
+- **Cross-file consistency**: Compares cluster/role IDs, gateway allowlists, canonical fixed HTTPS origins, template catalogs & geometry (rejecting template dirs aliasing state/runtime dirs; at least one node must declare the controller's default `templateId`), matching `operationTimeoutSeconds`, node ports/limits, and full `storageBindings` catalog parity across every worker (by ID, endpoint, bucket, region, `addresses` order, and readiness digest; host-local credential/CA paths may vary).
+- **Remote controller rules**: Top-level `portMin`, `portMax`, and `nodeResources` are unused in remote mode (`cluster init` still emits defaults), while nonempty `httpPorts`, nonzero `maxConcurrentGuestRequests`, and `egressBroker` are rejected — configure those on each worker.
 - **Not checked offline**: Never opens referenced cert/key/credential/template files or journals, never contacts endpoints, and does not verify live capacity or registration ([starting services](../operations/deployment.md#start-the-services)). With `-o json`, emits the [CLI envelope](cli.md#output-modes-and-exit-codes) with `data.{ok,mode,checked,notChecked,problems}`.
 
 </details>
@@ -68,16 +68,7 @@ cellglen config check \
 `managementBodyTimeoutSeconds` is required independently on the controller and every HTTP-serving node (`1..9223372036` whole seconds; no default or fallback). `cellglen init` and `cellglen cluster` populate a valid positive value automatically.
 
 - **Scope**: bounds pre-dispatch reading of management JSON bodies (`64 KiB` max at controller, `2 MiB` at private node commands). It is **not** a command-execution or response deadline and does not apply to guest data forwarding.
-- **Offline/in-process exception**: an in-process `NewLocal` adapter or offline node config without `listen` may omit it, but HTTP startup always requires a positive value.
-
-<details>
-<summary>HTTP framing, deadline reset, and middleware rules</summary>
-
-- **Pre-dispatch enforcement**: the timer covers decoding the first JSON value, the single-value check, and final HTTP EOF. Incomplete/slow inputs fail before dispatch (`400` on public routes; `invalid_request` on private commands with no native start) without returning or logging raw decoder errors or bodies.
-- **Deadline reset**: successful ingestion clears the HTTP read deadline before operation acceptance so keep-alive requests never inherit stale deadlines. Failed HTTP/1 reads close that connection; HTTP/2 deadlines scope only to the input stream.
-- **Middleware & uncertainty**: wrapping middleware must expose native response controls (directly or via `Unwrap`); failed deadline controls never fall through to dispatch. Post-acceptance cancellation, lost replies, and `UNKNOWN` semantics remain unchanged.
-
-</details>
+- **Deadline reset**: pre-dispatch read failures return `400` (`invalid_request` on private commands) before operation acceptance; successful JSON ingestion clears the read deadline so keep-alive connections never inherit stale deadlines.
 
 
 <a id="controller-server-config"></a>
@@ -89,7 +80,7 @@ cellglen config check \
 | `listen` | Required | Listener in `host:port` form. Without `tls`, only an explicit loopback IP is allowed. Use HTTPS for normal deployments and SDK clients. |
 | `dataDir` | Required | Absolute private `0700` directory owned by the caller. Preserve its ownership and migration state. Local mode stores the execution journal under `dataDir/execution`. |
 | `postgresDsnFile` | Optional in local mode (`nodes` empty); required in remote mode | Absolute path to a private `0600` DSN file inside an owned `0700` directory. When omitted in single-host local mode (`nodes` empty), `cellglen serve controller` automatically opens an embedded private SQLite policy store at `dataDir/policy.sqlite` (`postgresSchema` must be empty when `postgresDsnFile` is omitted). Multi-node clusters require PostgreSQL. |
-| `postgresTlsPolicy` | `strict` when omitted | Optional tiered TLS verification policy for external PostgreSQL DSNs: `strict` (default — remote DBs require `sslmode=verify-full`; `sslmode=disable` allowed only on loopback/private Unix socket), `verify-ca` (remote DBs accept `sslmode=verify-ca` or `verify-full` — ideal for private LAN IPs with an internal CA), or `insecure` (explicit opt-in for temporary LAN tests/benchmarks accepting `disable`/`require`/`verify-ca`/`verify-full`, emitting a startup warning and a non-fatal `cellglen doctor` warning). All `0700`/`0600`/symlink/`hostaddr`/secret-redaction guards always remain enforced. |
+| `postgresTlsPolicy` | `strict` when omitted | External PostgreSQL TLS policy: `strict` (default — remote DBs require `sslmode=verify-full`; `disable` allowed only on loopback or private Unix socket), `verify-ca` (accepts `verify-ca`/`verify-full` for private LAN CAs), or `insecure` (temporary LAN tests only, logs a warning). Private file and secret-redaction guards always stay active. |
 | `postgresSchema` | `cellglen` (when `postgresDsnFile` is set) | PostgreSQL schema matching `[a-z_][a-z0-9_]{0,62}`. Must be omitted when using local SQLite policy mode. |
 | `templateId` | Required for local single-template mode; optional default in remote or multi-template mode | Logical default template ID in the controller's bounded identifier form. Requests to `POST /v2/sandboxes` that omit `templateID` use this default when configured, and are refused with `400` when omitted and no default is set. In local multi-template mode, a nonempty `templateId` must appear in `worker.templates` with matching baseline `worker` geometry. |
 | `managementBodyTimeoutSeconds` | Required, no default | Positive representable whole-second management JSON input allowance; zero/missing/negative is invalid. See [input allowance](#management-json-input-allowance). |
@@ -98,7 +89,7 @@ cellglen config check \
 | `maxInstances` | Required, positive | Instance ceiling. Local mode needs one complete envd/application port set per instance; RAM and disk remain separate admission limits. |
 | `maxSnapshots` | `32` when zero | Positive snapshot limit used by the local execution authority and administrative snapshot policy. |
 | `maxConcurrentGuestRequests` | Local mode: `64` when omitted or zero | Shared live node-to-guest HTTP request limit passed to the embedded Agent. Negative values are invalid; any positive integer is accepted. Remote mode rejects any nonzero value: configure the actual node instead. |
-| `portMin`, `portMax` | Required in local mode | Inclusive native host-port range: `1024 <= portMin <= portMax <= 65535`, with at least `maxInstances * (1 + len(httpPorts))` slots. Remote nodes own their ranges and declarations. Keep the range out of the kernel's ephemeral range (`net.ipv4.ip_local_port_range`) or list it in `net.ipv4.ip_local_reserved_ports`; otherwise an outbound connection can occupy an assigned port and that sandbox's create fails at the network step with `address already in use`. |
+| `portMin`, `portMax` | Required in local mode | Inclusive host-port range (`1024..65535`) with at least `maxInstances * (1 + len(httpPorts))` slots; keep outside `net.ipv4.ip_local_port_range` (or reserve via `ip_local_reserved_ports`). Unused in remote mode. |
 | `httpPorts` | Empty: envd-only | Embedded execution only: operator-declared guest HTTP ports, excluding envd `49983`, duplicates and values outside `1..65535`. Remote mode rejects a nonempty top-level list; configure the actual node. See [application HTTP](../guides/application-http.md). |
 | `worker` | Required | Worker profile described below. CPU/RAM/disk and operation-timeout metadata are checked in both modes; local mode also opens the native files and runtime home. |
 | `nodeResources` | Required for local execution | Local resource pool. Remote execution nodes manage their own pools. |
@@ -112,9 +103,9 @@ cellglen config check \
 | `clusterId` | Required for remote mode | Stable cluster identity. Local mode reuses the stored ID or creates and persists one when omitted. Do not change it to bypass ownership checks. |
 | `controllerIdentity` | Required with TLS / remote nodes | Controller identity matching its certificate common name, distinct from node identities. |
 | `tls` | Required for remote mode and HTTPS serving | `certFile`, `keyFile`, `caFile`; see the shared role TLS rules below. |
-| `nodes` | Empty selects local mode | Configured remote nodes. Each node owns its validated template catalog (`worker.templateDir` or `worker.templates[]`) and advertises ready templates in authenticated node `Info` and heartbeats. Placement selects only eligible nodes holding the requested template (returning `404` when all nodes have been observed and none holds it, or `503` when availability is unobserved or no matching node can accept work). `GET /v1/templates` reports the aggregated observed catalog. Changing an existing owner or profile requires proof from the old owner, not just a JSON edit. |
+| `nodes` | Empty selects local mode | Configured remote workers. Each worker owns its template catalog and advertises ready templates in heartbeats; placement selects eligible workers holding the requested template (`404` if none holds it, `503` if unobserved or full). Replacing an existing node requires proof from the old owner. |
 | `nodeLeaseSeconds` | `15` when zero | `3..300`. Freshness window for placement observations (separate from sandbox expiry and execution ownership). |
-| `placementProfile` | Omitted or empty | Preserves the existing selected-work policy by default. Only nonempty value: `capacity-v1`, opt-in CPU/RAM-aware automatic default/template placement for at most `64` execution nodes (local counts as one). Unsupported, unknown or expired placement evidence fails closed; no fallback to coarse `Accepting`. Upgrade controllers before enabling `capacity-v1` across nodes. |
+| `placementProfile` | Omitted or empty | Optional `capacity-v1` enables CPU/RAM-aware placement for up to `64` execution nodes, `64` storage bindings, and `16` declared `httpPorts` per node (fails closed on stale/unsupported evidence; upgrade controllers before enabling across nodes). |
 
 ### Secret vault key
 
@@ -125,7 +116,7 @@ The controller uses an AES-256-GCM key for values written to [`/secrets`](api.md
 | `CELLGLEN_SECRETS_KEY_FILE` | Optional controller environment variable with a canonical absolute path to an existing private key file. Set it in the controller service environment. There is no `secretsKeyFile` JSON field. |
 | `dataDir/secrets.key` | Default key file when the environment override is unset. A controller can initialize the key for an empty vault; it refuses to start with a populated vault and a missing key. |
 
-- **Key file rules**: must be a nonsymlink, single-link regular `0600` file owned by the service user (32 raw bytes or 64 hex digits, max 256 bytes).
+- **Key file rules**: private file (`0600`, 32 raw bytes or 64 hex digits, max 256 bytes).
 - **Replicas & backups**: every controller sharing one database must use the same original key (replacing a file never re-encrypts existing records). `cluster controller-bundle` packages `dataDir/secrets.key`, not `CELLGLEN_SECRETS_KEY_FILE`. Back up privately.
 
 ### Remote `nodes[]`
@@ -147,7 +138,7 @@ The controller learns and pins the incarnation of an initialized node; you do no
 
 | JSON field | Required / default | Purpose and constraints |
 | --- | --- | --- |
-| `id` | Required | Node identifier matching `[A-Za-z0-9][A-Za-z0-9_-]{0,100}`. Must agree with the controller's node entry and the role certificate. |
+| `id` | Required | Node identifier matching `[A-Za-z0-9][A-Za-z0-9_-]{0,100}` (up to `64` chars when provisioned via `cellglen cluster`). Must match controller `nodes[].id` and role cert CN. |
 | `stateDir` | Required | Canonical absolute `0700` journal directory owned by the effective UID. Preserve its incarnation, profile and accepted-operation records across restarts. |
 | `listen` | Required in remote mode | Private node-agent listener. Do not expose it as the SDK `sandboxUrl`. |
 | `controlPlaneUrl` | Required in remote mode | Fixed HTTPS controller origin without userinfo, query, fragment or a non-root path. |
@@ -175,7 +166,7 @@ The controller learns and pins the incarnation of an initialized node; you do no
 
 ### Shared role TLS object
 
-- **Files & key hygiene**: `tls` sets `certFile`, `keyFile` (nonsymlink, single-link `0600` regular file owned by the effective UID), and `caFile`.
+- **Files & key hygiene**: `tls` sets `certFile`, `keyFile` (private `0600` file), and `caFile`.
 - **TLS 1.3 role verification**: leaf CN must match the configured role identity, and server SANs must cover the dialed hostname/IP independently of the role CN. Controllers/nodes need server + client usages; gateways use client usage upstream and a separate `publicTls` server cert for clients.
 - **Role isolation**: sharing a CA never makes controller, node, and data-gateway roles interchangeable; keep role certificates away from SDK clients (which need only the public CA chain).
 
@@ -203,9 +194,7 @@ If `egressBroker` is configured explicitly, supply static routes or at least one
 
 ## Worker profile: `worker.Config`
 
-Schema: [`internal/worker/config.go`](https://github.com/cwj2001/cellglen/blob/main/internal/worker/config.go). Validation: [`fc_engine.go` `validateFCConfig`](https://github.com/cwj2001/cellglen/blob/main/internal/worker/fc_engine.go) and template checks in [`fc_driver.go` `NewFirecracker`](https://github.com/cwj2001/cellglen/blob/main/internal/worker/fc_driver.go).
-
-Firecracker is the only engine. Every path is a canonical absolute path.
+Schema: [`internal/worker/config.go`](https://github.com/cwj2001/cellglen/blob/main/internal/worker/config.go). Firecracker is the only engine; every path must be canonical and absolute.
 
 | JSON field | Required / default | Purpose and constraints |
 | --- | --- | --- |
@@ -213,12 +202,12 @@ Firecracker is the only engine. Every path is a canonical absolute path.
 | `kernel` | Required | Guest kernel image. Its SHA-256 must equal the template's `kernelSHA256`. |
 | `helper` | Required | Root-owned `vmm-helper`, run by the node through `sudo -n`. It owns network namespaces, TAPs, nft rules and the VMM jail. |
 | `templateDir` | Required when `templates` is omitted; must be empty when `templates` is set | Single-template mode: operator-built pristine template directory from `cellglen template build` (`template.json`, `rootfs.ext4`, `snapshot.mem`, `snapshot.state`, and optional `manifest.json`). Mutually exclusive with `templates`. |
-| `templates` | Optional (`1..32` entries); mutually exclusive with `templateDir` | Multi-template catalog mode (local mode or each remote node; rejected on remote controllers): list of `{ "id", "dir", "cpuCount", "memoryMB", "diskSizeMB" }` entries. IDs and canonical absolute non-`/` directories must be unique. Every entry is validated against `template.json`, restore artifact digests/sizes, pinned Firecracker/kernel binaries, optional `manifest.json`, and (when `nodeResources.disk` is enrolled) ext4 rootfs byte/inode ceilings before runtime directories or caches are created, then materialized into content-addressed `home/snapshots/template-<canonical-identity>` within `cacheBudgetBytes`/`cacheBudgetInodes`. Online template installation is not available yet. |
+| `templates` | Optional (`1..32` entries); mutually exclusive with `templateDir` | Multi-template catalog (`{id, dir, cpuCount, memoryMB, diskSizeMB}`; local mode or each worker, rejected on remote controllers). Validates every template's hashes, geometry, and disk/inode ceilings at startup before materializing into `home/snapshots/template-<identity>`. |
 | `home` | Required | Private runtime home (`0700`) for VM directories, captures, network records, and suspension records. Must not be `/` or alias any template directory. |
 | `cpuCount` | Required | `1..32`. In single-template mode, equals the template's `vcpus`; in multi-template mode, baseline profile matching the default `templateId` entry when set. |
 | `memoryMB` | Required | `128..1048576`. In single-template mode, equals the template's `memMiB`; in multi-template mode, baseline profile matching the default `templateId` entry when set. Size for real host capacity, not this validation ceiling. |
-| `diskSizeMB` | Required | Positive raw root-device capacity in MiB, equal to `diskSizeMB` and `rootfsBytes / 1048576` of the single template (or default template entry when set). Filesystem usable/free space is lower; without `nodeResources.disk` this is not a host disk quota or reservation. When `nodeResources.disk` is enrolled, every template's `rootfs.ext4` raw bytes and ext4 superblock inode count are validated against `maxSandboxDiskBytes` and `maxSandboxInodes`, and worst-case CoW private disk bytes are reserved atomically in `NodeResources`. |
-| `operationTimeoutSeconds` | Required | `1..3600`. Bounds one engine operation, not sandbox lifetime. A timeout leaves the operation outcome uncertain rather than rolling it back. |
+| `diskSizeMB` | Required | Positive raw root-device capacity in MiB matching `rootfsBytes / 1048576` of the template (or default entry). Usable filesystem space is lower; requires `nodeResources.disk` to enforce physical host disk and ext4 inode quotas. |
+| `operationTimeoutSeconds` | Required | `1..3600`. Bounds one engine operation (not sandbox lifetime); must match between controller and worker in coordinated `config check`. A timeout leaves the operation outcome uncertain rather than rolling it back. |
 
 Keep runtime paths in operator configuration, not create requests. Configure the complete `worker.templates` catalog before the node's first start. The execution journal refuses to reopen with a changed catalog; see [how to provision a replacement](../guides/templates.md#multiple-templates-on-one-node).
 
@@ -232,7 +221,7 @@ See the source for [pool rules](https://github.com/cwj2001/cellglen/blob/main/in
 | `memoryPolicy` | `guaranteed` | Either `guaranteed` or `measured-headroom`. Drain tracked residents before changing policy; creating a new ledger does not release existing commitments. |
 | `memoryPoolBytes` | `0`: initialize from observed headroom minus 4 GiB, or retain the recorded pool | Must be nonnegative. A new or expanded pool must fit the observed memory limit minus the reserve; it cannot shrink below the recorded pool. An unresolved operation can keep memory reserved above the pool. You can reopen the pool for cleanup, but new admissions remain blocked until those reservations are released. |
 | `startupCPUMilliPerVCPU` | `0` means `1000`; explicit range `1`–`1000` | MilliCPU reserved per declared vCPU during startup, shared by execution admission and placement. A lower value admits more concurrent starts, relying on observed CPU headroom and running cgroup ceilings; starts may slow each other down under contention. Does not change RAM accounting, runtime CPU policy or running `cpu.max` ceilings. |
-| `startupMemoryPercent` | `0` means `100`; explicit range `1`–`100` | Startup RAM estimate: declared bytes multiplied by this percentage, rounded up to 1 MiB. Values below `100` require `memoryPolicy: "measured-headroom"` and allow oversubscription. If guests use more RAM than the host can supply, the kernel may kill VMMs. Free memory minus the 4 GiB reserve still limits new starts. An unresolved runtime CPU launch retains its full declared RAM charge. |
+| `startupMemoryPercent` | `0` means `100`; explicit range `1`–`100` | Startup RAM reservation percentage (rounded up to 1 MiB). Values below `100` require `memoryPolicy: "measured-headroom"` and enable oversubscription (free RAM minus the 4 GiB reserve still gates starts; overcommitted guests risk host OOM kills). |
 | `runtimeCPU` | Omitted / `null` | Explicit opt-in running-CPU ceiling and relative weight. Does not enable RAM reclaim, automatic suspension or oversubscription ratios. |
 | `disk` | Omitted / `null` | Explicit opt-in hard per-sandbox and node-wide physical disk byte, host/guest inode, and bounded host cache protection. When omitted, diagnostics report `disk` in `capacity.unsupported`. |
 | `startupOverflow` | Omitted: queue policy below | Node-owned startup CPU overflow policy; no controller-side configuration. |
@@ -332,7 +321,7 @@ Every Firecracker VMM runs jailed by `vmm-helper` (there is no unjailed mode). T
 | `stateDir` | Canonical absolute root-owned `0711` dir on a `nosuid,noexec` mount, distinct from `home` and other state dirs, with no unprotected host alias. |
 | `maxCaptureMiB` | Required positive MiB cap for `snapshot.mem + snapshot.state` logical size (no default; size above guest RAM + state overhead). |
 | `controlAddresses` | Required `1..64` numeric IPs covering every controller, worker management, and data-gateway endpoint (no DNS fallback). |
-| `egress` | Omitted = version-1 deny-all. Explicit: `version: 1`, `mode` (`deny\|allow\|allowlist`), optional `rules`, `domains` (requires `dnsServers`), `credentialRoutes`, `protectedAllow`, `protected`, and `infrastructure` storage ceiling ([egress](../guides/egress.md), [credentials](../guides/credentials.md)). |
+| `egress` | Omitted = version-1 deny-all. Explicit: `version: 1`, `mode` (`deny\|allow\|allowlist`), optional `rules`, `domains` (requires `dnsServers`; private-network resolvers also require explicit `protectedAllow` for both TCP and UDP port `53`), `credentialRoutes`, `protectedAllow`, `protected`, and `infrastructure` storage ceiling ([egress](../guides/egress.md), [credentials](../guides/credentials.md)). |
 | `networkIPv6` | Disabled unless `egress.ipv6.enabled: true`. Requires separate masked `guestPrefix` (`/16–/48`) and `uplinkPrefix` (`/64–/112`); assigns `/64` guest + `/127` uplink per slot (no NAT66). |
 | `egressAudit` | Optional NFLOG settings (`group` `1..65535`, default `42`; `deniedEventsPerSecond` `1..10000`, default `100`). Explicit object must provide both. |
 
@@ -343,12 +332,13 @@ Every Firecracker VMM runs jailed by `vmm-helper` (there is no unjailed mode). T
 
 - **Pinning & namespaces**: `vmm-helper` opens all inputs beneath pinned FDs with `openat2` (no symlinks/magic links, single-link regular files). Each VMM runs as PID 1 in isolated PID/mount/network namespaces with no supplementary groups, `no_new_privs`, `RLIMIT_NOFILE=256`, core dumps disabled, and only `root/run/api.sock` reachable by the node.
 - **Slot locks & quota-safe capture adoption**: root-only `stateDir/slots/<slot>.json` + `flock` bind IDs to VMM/proxy identities (`kill` uses `pidfd` + start ticks; `clean`/`net-down` refuse live VMMs). Capture `adopt` seals outputs in root staging, checks `maxCaptureMiB`, and copies bounded reflink or `SEEK_DATA`/`SEEK_HOLE` extents via an unprivileged `nodeUID` helper child before `RENAME_NOREPLACE` publication (preventing root quota bypass and preserving idempotent redelivery).
-- **Internal helper CLI** (`<id>` / `<snapshot>` match `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`; `jail`, `proxy`, `capture-copy` are internal authenticated root-peer children; use the API/CLI rather than calling `vmm-helper` directly):
+- **Internal helper CLI** (`<id>` matches `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`; `<snapshot>` uses the same grammar or canonical `template-<64 hex>`; `jail`, `proxy`, `capture-copy` are internal authenticated root-peer children; use the API/CLI rather than calling `vmm-helper` directly):
   ```text
   net-plan|net-up|net-update|net-dns|net-inspect|net-audit|audit-counters --id <id> --slot <N>
   spawn --id <id> --slot <N> [--snapshot <snapshot>] [--group <relative-cgroup-name>]
   boot --id <id> --slot <N> --mode cold|load
-  status|kill|clean|net-down|adopt --id <id> [--slot <N>] [--snapshot <snapshot>]
+  status|kill|clean|net-down --id <id> [--slot <N>]
+  adopt --id <id> --slot <N> --snapshot <snapshot>
   list
   ```
 
@@ -356,7 +346,7 @@ Every Firecracker VMM runs jailed by `vmm-helper` (there is no unjailed mode). T
 
 ## Guest dataset bindings: `storageBindings[]`
 
-Each entry has the form `{ "id": "logical-resource-id", "storage": { ... } }`. The ID selects a resource, not an authorization scope or quota domain. For remote execution, controller and node catalogs must agree on the bindings in use.
+Each entry has the form `{ "id": "logical-resource-id", "storage": { ... } }` (`capacity-v1` supports up to `64` bindings). Coordinated `config check` requires every worker's full binding catalog (including `addresses` ordering) to match the controller, while host-local `credentialsFile` and `caFile` paths may vary per host.
 
 | `storage` field | Requirement |
 | --- | --- |
@@ -379,7 +369,7 @@ Use the exact capitalized field names below for `checkpointStore`; they follow t
 | `Endpoint` | Required origin without userinfo, query, fragment, opaque URL, or non-root path. Strictly requires `https://` (TLS 1.2+, negotiating TLS 1.3 when supported) by default; `http://` is permitted only with explicit `allowInsecureHttp: true`. |
 | `Bucket`, `Region` | Required private artifact bucket and explicit region. Provision the bucket and ACLs separately; `Open` does not create or change them. |
 | `Prefix` | Optional. Each slash-separated component must be a nonempty checkpoint ID matching `[A-Za-z0-9][A-Za-z0-9_-]{0,127}`. No leading, trailing or doubled slash. |
-| `CredentialsFile` | Required private JSON `{ "accessKey": "...", "secretKey": "..." }`, at most 16 KiB, in an owned single-link regular `0600` file inside a `0700` directory. Use a host-side artifact principal, never the guest dataset principal. |
+| `CredentialsFile` | Required private `0600` JSON `{ "accessKey": "...", "secretKey": "..." }` (<= 16 KiB). Use a host-side artifact principal, never the guest dataset principal. |
 | `CAFile` | Optional CA PEM file, at most 1 MiB, added to system roots. Accepts `0644` regular single-link files owned by caller or root (including `/etc/ssl/certs/`) while rejecting symlinks, hardlinks, and group/world-writable paths. Forbidden when `Endpoint` uses `http://`. |
 | `allowInsecureHttp` | Optional boolean (`false` by default). Note lower-camel JSON key. When explicitly `true`, allows `http://` endpoints (forbidding `CAFile`, retaining strict scheme+host pinning and anti-redirect protection, and logging a startup `slog.Warn`). |
 | `Addresses` | Optional numeric IP pins; an empty set uses DNS. TLS still verifies the `Endpoint` hostname, and redirects cannot send credentials to another host. |
@@ -397,7 +387,7 @@ Firecracker checkpoints are self-contained sparse zstd archives of the private d
 | JSON field | Requirement |
 | --- | --- |
 | `listen` | Required public HTTPS listener in `host:port` form. |
-| `publicTls.certFile`, `publicTls.keyFile` | Public server certificate and key. The key must pass owned regular `0600`, single-link and bounded-size checks. Uses TLS 1.3 without requiring public client certificates. |
+| `publicTls.certFile`, `publicTls.keyFile` | Public server certificate and private `0600` key. Uses TLS 1.3 without requiring public client certificates. |
 | `clusterId` | Required bounded cluster identifier matching the nodes and controller. |
 | `gatewayIdentity` | Required distinct bounded data-role identity. Must match the private client certificate and appear in node `dataGatewayIdentities`. |
 | `tls.certFile`, `tls.keyFile`, `tls.caFile` | Private upstream role mTLS, configured separately from `publicTls`. A public listener certificate does not grant a control role. |
@@ -409,8 +399,6 @@ Firecracker checkpoints are self-contained sparse zstd archives of the private d
 
 The gateway configuration has no management API key, PostgreSQL, worker or dataset fields. Startup validates local inputs, TLS and directory consistency without probing upstream nodes. Public `GET /healthz` returns `204` when the listener answers; it does not check guest access, authorization or capacity.
 
-## Request options are not operator configuration
+## Request options vs. server configuration
 
-- **`client.json` vs. server schemas**: tutorial `client.json` holds the raw `apiKey` (not `apiKeySha256`) and request `templateID` (not operator `templateId`; see [selection mapping](../getting-started/configuration.md#map-the-template-and-storage-selections)).
-- **Create payload**: accepts `templateID`, `storageBindingID`/`storageMode`, `metadata`/`envVars` (up to `64` entries each, keys `<= 128` B, values `<= 4096` B without NUL), integer `timeout`, and either E2B egress selectors (`allow_internet_access`, `network`) or native `egress` (bounded by root ceiling; create intents reject dynamic `network.rules` — see [egress semantics](api.md#node-bounded-egress)).
-- **Connect & resume**: management connect resumes paused/hibernated sandboxes (omitting `timeout` keeps the lease; explicit `timeout` extends it; `memory: false` is rejected). Expired sandboxes cannot be revived, and data-plane traffic does not wake suspended sandboxes ([lease operation identity](api.md#lease-extension-and-operation-identity)).
+Runtime request options (`templateID`, storage selectors, `metadata`, `envVars`, `timeout`, egress selectors, and connect/resume flags) are documented in the [HTTP API reference](api.md#create-request) and [lease extension rules](api.md#lease-extension-and-operation-identity).

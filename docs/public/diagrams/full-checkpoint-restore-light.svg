@@ -40,7 +40,7 @@
       <text x="36" y="25.5" font-size="12.8" font-weight="700" fill="#142746">New Sandbox</text>
       <text x="14" y="43.0" font-size="10.7" font-weight="600" fill="#0E7C66">New SID + new token</text>
       <text x="14" y="59.5" font-size="11.2" fill="#142746">Restored RAM &amp; disk</text>
-      <text x="14" y="76.0" font-size="10.7" fill="#586C86">Reapply egress/grants</text>
+      <text x="14" y="76.0" font-size="10.7" fill="#586C86">Reauthorize broker grants</text>
     </g>
     <g transform="translate(774, 196)">
       <rect width="198" height="78" rx="10" fill="#FFF7ED" stroke="#F2C69C" stroke-dasharray="4 3"/>
@@ -65,6 +65,6 @@
     <path d="M 342 224 V 230 Q 342 236 348 236 H 766" fill="none" stroke="#B45309" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4 3"/>
     <polygon points="765,231.8 774,236 765,240.2" fill="#B45309"/>
     <text x="560" y="252" font-size="10.5" font-weight="600" text-anchor="middle" fill="#B45309">Not captured</text>
-    <text x="28" y="295" font-size="11.5" fill="#586C86">Captures may hold sensitive guest memory or files; restored sandboxes never inherit prior egress or credential grants.</text>
+    <text x="28" y="295" font-size="11.5" fill="#586C86">Captures may hold sensitive guest RAM/files; restore keeps captured egress (within ceiling) but strips broker credential grants.</text>
   </g>
 </svg>

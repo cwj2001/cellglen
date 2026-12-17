@@ -34,7 +34,7 @@ const path = (value) => withBase(value)
     <section class="cg-paths" aria-labelledby="cg-paths-title">
       <div class="cg-section-title"><h2 id="cg-paths-title">Set up and run CellGlen</h2></div>
       <div class="cg-path-grid">
-        <a class="cg-path" :href="path('/getting-started/installation')"><span class="cg-step">1</span><h3>Install on a single host</h3><p>Install CellGlen and bootstrap the controller, execution node, and Python template with <code>cellglen up --preset python</code>.</p><span class="cg-path-link">Single-host install</span></a>
+        <a class="cg-path" :href="path('/getting-started/installation')"><span class="cg-step">1</span><h3>Install on a single host</h3><p>Install CellGlen and bootstrap the controller, execution node, and Python template with <code>sudo cellglen up --user "$SERVICE_USER" --preset python</code>.</p><span class="cg-path-link">Single-host install</span></a>
         <a class="cg-path" :href="path('/getting-started/quickstart')"><span class="cg-step">2</span><h3>Run your first sandbox</h3><p>Create a sandbox, run commands, exchange files, and inspect egress audit logs using <code>cellglen</code> or the pinned JS and Python E2B SDKs.</p><span class="cg-path-link">Your first sandbox</span></a>
         <a class="cg-path" :href="path('/operations/day-two')"><span class="cg-step">3</span><h3>Operate a deployment</h3><p>Check service health and readiness, drain and ready nodes, rotate credentials, publish checkpoints, and recover from uncertain requests.</p><span class="cg-path-link">Day-two operations</span></a>
       </div>

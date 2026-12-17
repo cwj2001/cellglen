@@ -38,5 +38,5 @@ See [benchmarks and sizing](../operations/benchmarks.md) for measured bare-metal
 If a request times out or drops its connection, the server may already have started or committed the work:
 
 - **Create intents:** Poll the saved descriptor with `cellglen sandbox intent-get --descriptor ...`.
-- **Ordinary create:** Inspect the original operation with `cellglen diagnostics` before retrying; `POST /v2/sandboxes` is not idempotent.
+- **Ordinary create:** Inspect the owning node with `cellglen diagnostics operations --node <id>` or `cellglen diagnostics backlog --node <id>` (`local` on single-host) before retrying; `POST /v2/sandboxes` is not idempotent. (Metadata filtering belongs to `GET /v2/sandboxes`, not diagnostics.)
 - **Interrupted cleanup:** Keep the node journal (`stateDir`) and resource ledger (`nodeResources.stateDir`) intact and follow [owned-resource release](../operations/troubleshooting.md#owned-resource-release-after-an-uncertain-operation).

@@ -1,10 +1,10 @@
 # Commands and files
 
-Run commands and exchange files with an existing sandbox using `cellglen` or the official E2B JavaScript and Python SDKs at version `2.55.0`. For a new sandbox, start with the [quickstart](../getting-started/quickstart.md) or the runnable [JavaScript](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox.mjs), [Python](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox.py), and [async Python](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox-async.py) clients.
+Run commands and exchange files with an existing sandbox using `cellglen` or the official E2B JavaScript and Python SDKs (`2.55.0`). For creating a first sandbox from scratch, start with [Your first sandbox](../getting-started/quickstart.md).
 
 ## Quick CLI commands
 
-Set `SID` to the sandbox ID returned by `cellglen sandbox create`. The CLI uses the cached private `0600` handle unless you supply `--handle FILE`. `exec run` streams raw output by default. Use a new local path for `file get --out`; it does not overwrite a file.
+Set `SID` to the sandbox ID returned by `cellglen sandbox create`. The CLI reads your cached `0600` handle unless `--handle FILE` is passed, and `exec run` streams raw output by default:
 
 ```sh
 cellglen exec run "$SID" -- /bin/sh -c 'printf "ok\n"; id -u'
@@ -13,126 +13,55 @@ cellglen file get "$SID" /tmp/input.bin --out /private/output.bin
 cellglen file info "$SID" /tmp/input.bin -o json
 ```
 
-See [CLI reference](../reference/cli.md#exec-and-files) for `exec attach`, `exec stdin`, `exec kill`, and `file list`/`mkdir`/`remove`.
+- **Local file rules & limits**: pass canonical absolute paths inside caller-owned `0700` directories (`0600` or `0400` input files). `file put` and file-backed `exec` input are capped at **1 MiB**; `file get` is capped at **64 MiB**, writes a new `0600` file (never overwrites), and can leave partial output if interrupted.
+- See [CLI reference](../reference/cli.md#exec-and-files) for `exec attach`, `exec stdin`, `exec kill`, and `file list`/`mkdir`/`remove`.
 
 ## Initialize a reusable client
 
-Use Node.js 22+ with `npm install e2b@2.55.0`. For the Python examples use Python 3.11+ with `pip install e2b==2.55.0`.
-
-Set `CELLGLEN_CONNECTION_FILE` to a private `0600` JSON file containing your deployment's trusted HTTPS `apiUrl` and issued `apiKey`. Include `sandboxUrl` only if the data gateway has a separate trusted HTTPS origin. If the deployment uses a private CA, set `NODE_EXTRA_CA_CERTS` before starting Node.js. For Python, set `SSL_CERT_FILE` and `SSL_CERT_DIR=""`. Keep TLS verification enabled.
-
-<details>
-<summary>Private connection file validation and reusable E2B client</summary>
+Requires **Node.js 22+** (`npm install e2b@2.55.0`) or **Python 3.11+** (`pip install e2b==2.55.0`). Trust your deployment CA via `NODE_EXTRA_CA_CERTS` (Node.js) or `SSL_CERT_FILE` + `SSL_CERT_DIR=""` (Python), and disable automatic create retries (`retries: 0`; in Python also set `E2B_CONNECTION_RETRIES=0` before importing `e2b`):
 
 ```js
-import { randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
-import { open } from 'node:fs/promises';
-import { E2B, CommandExitError } from 'e2b';
+import { randomUUID } from 'node:crypto'
+import { E2B, CommandExitError } from 'e2b'
 
-const file = await open(
-  process.env.CELLGLEN_CONNECTION_FILE,
-  constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-);
-let connection;
-try {
-  const st = await file.stat();
-  if (!st.isFile() || st.uid !== process.geteuid() ||
-      (st.mode & 0o777) !== 0o600 || st.nlink !== 1 || st.size > 1 << 20) {
-    throw new Error('A private owned 0600 connection file is required');
-  }
-  connection = JSON.parse(await file.readFile('utf8'));
-} finally {
-  await file.close();
-}
-function httpsOrigin(value) {
-  if (typeof value !== 'string' || !/^https:\/\/[^\s/?#@\\]+\/?$/.test(value)) {
-    throw new Error('A trusted CellGlen HTTPS origin is required');
-  }
-  return new URL(value).origin;
-}
+const apiUrl = process.env.CELLGLEN_API_URL
+const sandboxUrl = process.env.CELLGLEN_SANDBOX_URL || apiUrl
+const apiKey = process.env.CELLGLEN_API_KEY
 
-const { apiKey } = connection;
-if (typeof apiKey !== 'string' || !apiKey.trim()) {
-  throw new Error('Set apiKey in the connection file');
-}
-const apiUrl = httpsOrigin(connection.apiUrl);
-const dataOrigin = connection.sandboxUrl ?? '';
-const sandboxUrl = typeof dataOrigin === 'string' && !dataOrigin.trim()
-  ? apiUrl : httpsOrigin(dataOrigin);
 const sdk = new E2B({
   apiUrl,
   sandboxUrl,
   apiKey,
-  debug: false,
   retries: 0,
   requestTimeoutMs: 30_000,
-});
+})
+```
+
+<details>
+<summary>Loading connection settings from a private 0600 JSON file</summary>
+
+```js
+import { constants } from 'node:fs'
+import { open } from 'node:fs/promises'
+
+const file = await open(
+  process.env.CELLGLEN_CONNECTION_FILE,
+  constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+)
+let connection
+try {
+  const st = await file.stat()
+  if (!st.isFile() || st.uid !== process.geteuid() ||
+      (st.mode & 0o777) !== 0o600 || st.nlink !== 1 || st.size > 1 << 20) {
+    throw new Error('A private owned 0600 connection file is required')
+  }
+  connection = JSON.parse(await file.readFile('utf8'))
+} finally {
+  await file.close()
+}
 ```
 
 </details>
-
-Disable SDK retries with `retries: 0`. In Python also set `E2B_CONNECTION_RETRIES=0` before importing `e2b`. Do not repeat a create request after a lost reply.
-
-## Connect to an existing sandbox
-
-Use management connect to obtain a handle for a sandbox you own. If you only want to inspect its state without waking it, use `GET /sandboxes/{id}` or `cellglen sandbox get ID` instead.
-
-`POST /v2/sandboxes/{id}/connect` returns `200` for an already-running sandbox or `201` after resuming a paused, hibernated, or remote-hibernated sandbox. Omitting `timeoutMs` preserves the existing `endAt` in both cases. A request with `memory: false` (JavaScript `onResume: 'reboot'`) returns `400`; `memory: true` or omission is accepted. Ordinary commands, files, and application HTTP never wake a sandbox.
-
-Since connect can resume a sandbox, save the operation UUID, exact sandbox ID, and requested timeout (or its omission) before dispatch. Use an application-owned private directory for `private/`. Keep the connection settings, sandbox handles, and unredacted SDK errors out of logs.
-
-```js
-async function saveRequest(method, sandboxId, timeoutMs) {
-  const operationID = randomUUID();
-  const record = await open(`private/${operationID}.json`, 'wx', 0o600);
-  try {
-    await record.writeFile(JSON.stringify({
-      apiUrl, operationID, method, sandboxId, timeoutMs,
-    }));
-  } finally {
-    await record.close();
-  }
-  return { operationID, sandboxId, timeoutMs };
-}
-
-const saved = await saveRequest('connect', process.env.CELLGLEN_SANDBOX_ID, null);
-const sandbox = await sdk.Sandbox.connect(saved.sandboxId, {
-  retries: 0,
-  requestTimeoutMs: 15_000,
-  apiHeaders: { 'X-CellGlen-Operation-ID': saved.operationID },
-});
-```
-
-The local record uses `null` for an omitted timeout; do not send it to the SDK. An already-running connect without a timeout does not record a server-side operation.
-
-### Extend a running sandbox's lifetime
-
-`setTimeout` and management connect with a timeout can only extend the lease (`endAt = max(endAt, now + timeout)`); expired sandboxes cannot be revived. `setTimeout` changes the lease without resuming the VM; connect can resume the VM and then extend its lease in a separate step.
-
-```js
-const lease = await saveRequest('setTimeout', sandbox.sandboxId, 120_000);
-await sdk.Sandbox.setTimeout(lease.sandboxId, lease.timeoutMs, {
-  retries: 0,
-  requestTimeoutMs: 15_000,
-  apiHeaders: { 'X-CellGlen-Operation-ID': lease.operationID },
-});
-```
-
-If you need a new handle and an extension, save a separate operation before calling:
-
-```js
-const connect = await saveRequest('connect', sandbox.sandboxId, 180_000);
-const same = await sdk.Sandbox.connect(connect.sandboxId, {
-  timeoutMs: connect.timeoutMs,
-  retries: 0,
-  requestTimeoutMs: 15_000,
-  apiHeaders: { 'X-CellGlen-Operation-ID': connect.operationID },
-});
-```
-
-- After a `502` or lost reply to `setTimeout` or a lease-only connect, retry using the saved origin, method, `sandboxId`, `X-CellGlen-Operation-ID`, and timeout. A different timeout under the same lease operation ID returns `409`. Connect can fail to return a handle even if the lease update succeeded.
-- If connect may have resumed the sandbox, inspect the original ID and `endAt` before sending another request. The resume and its optional lease extension are separate; a new connect against a now-running sandbox takes the running path, not a replay of the original resume. A UUID fits both operation-ID formats. See [lease extension and operation identity](../reference/api.md#lease-extension-and-operation-identity).
 
 ## Foreground commands and exit codes
 
@@ -142,26 +71,26 @@ In the stock templates, commands run as `user` (UID `1000`) by default. The resu
 const result = await sandbox.commands.run(
   "printf 'stdout-only\\n'; printf 'stderr-only\\n' >&2",
   { cwd: '/tmp', timeoutMs: 10_000, requestTimeoutMs: 15_000 },
-);
+)
 // result.exitCode === 0, result.stdout === 'stdout-only\n', result.stderr === 'stderr-only\n'
 ```
 
-Nonzero exits throw JavaScript `CommandExitError` with `exitCode` or Python `CommandExitException` with `exit_code`. Both carry `stdout` and `stderr`, including final bytes without a trailing newline:
+Nonzero exits throw JavaScript `CommandExitError` (`exitCode`) or Python `CommandExitException` (`exit_code`), both carrying `stdout` and `stderr`:
 
 ```js
 try {
   await sandbox.commands.run("printf 'tail-λ'; printf 'error-π' >&2; exit 37", {
     timeoutMs: 10_000,
     requestTimeoutMs: 15_000,
-  });
+  })
 } catch (error) {
-  if (!(error instanceof CommandExitError)) throw error;
+  if (!(error instanceof CommandExitError)) throw error
   // error.exitCode === 37, error.stdout === 'tail-λ', error.stderr === 'error-π'
 }
 ```
 
 > [!NOTE]
-> A sandbox token also authorizes `user: 'root'` and root-capable Files API calls—do not share a single sandbox token across mutually untrusted tenants.
+> A sandbox token also authorizes `user: 'root'` and root-capable Files API calls—do not share one sandbox token across mutually untrusted tenants.
 
 ## Binary files, metadata, and host export
 
@@ -170,19 +99,19 @@ try {
 Use `format: 'bytes'` for arbitrary binary payloads rather than UTF-8 decoding:
 
 ```js
-const path = '/tmp/cellglen-example.bin';
-const supplied = Uint8Array.from([0, 1, 10, 127, 128, 255]);
-await sandbox.files.write(path, supplied, { requestTimeoutMs: 15_000 });
+const path = '/tmp/cellglen-example.bin'
+const supplied = Uint8Array.from([0, 1, 10, 127, 128, 255])
+await sandbox.files.write(path, supplied, { requestTimeoutMs: 15_000 })
 const received = await sandbox.files.read(path, {
   format: 'bytes',
   requestTimeoutMs: 15_000,
-});
+})
 ```
 
 ### Inspect file metadata (`getInfo` / `get_info`)
 
 ```js
-const info = await sandbox.files.getInfo(path, { user: 'user', requestTimeoutMs: 15_000 });
+const info = await sandbox.files.getInfo(path, { user: 'user', requestTimeoutMs: 15_000 })
 // Includes name, path, type, size, mode, permissions, owner, group, and modifiedTime.
 ```
 
@@ -195,34 +124,27 @@ assert info.type.value == "file" and info.size == 6
 info = await async_sandbox.files.get_info("/tmp/cellglen-example.bin", user="user", request_timeout=15)
 ```
 
-Call `getInfo()` or `get_info()` again after writing or changing a file to read its current metadata. See [compatibility](../reference/compatibility.md) for directory operations.
+See [compatibility](../reference/compatibility.md) for directory operations (`makeDir`, `list`, `rename`, `remove`).
 
 ### Save the guest readback on the application host
 
-Export results you need to keep before deleting the sandbox or letting its lease expire. The `/tmp` used here is memory-backed on the stock templates. The example below saves the small binary result in a private local directory and compares it to the original input.
+Export outputs you need to keep before deleting the sandbox or letting its lease expire (`/tmp` is memory-backed tmpfs on stock templates; `/home/user` lives on the ephemeral private ext4 disk):
 
 ```js
-import { readFile } from 'node:fs/promises';
+import { writeFile } from 'node:fs/promises'
 
-const output = 'private/result.bin';
-const hostResult = await open(output, 'wx', 0o600);
-try {
-  await hostResult.writeFile(received);
-} finally {
-  await hostResult.close();
-}
-if (!(await readFile(output)).equals(supplied)) {
-  throw new Error('Exported bytes differ from the input');
-}
+await writeFile('private/result.bin', received, { mode: 0o600, flag: 'wx' })
 ```
 
-If export fails, inspect or recover the output while the original sandbox is still available.
+### Streaming file writes and partial visibility
+
+`sandbox.files.write(path, readableStream, { useOctetStream: true })` streams bytes in place using the guest `envd` endpoint. Readers can observe an empty or partial file during upload, and an interrupted upload does not roll back previous contents.
 
 ## Streaming output, background processes, and stdin/EOF
 
 ### Incremental callbacks
 
-Use `onStdout` and `onStderr` to process chunks as they arrive. The SDK awaits the callbacks and still accumulates stdout and stderr for the result, so callbacks do not put a memory bound on command output.
+`onStdout` and `onStderr` stream chunks as they arrive (note the SDK still buffers full stdout/stderr on the final result object):
 
 ```js
 await sandbox.commands.run("printf 'finite output\\n'", {
@@ -230,7 +152,7 @@ await sandbox.commands.run("printf 'finite output\\n'", {
   requestTimeoutMs: 15_000,
   async onStdout(chunk) { /* write to bounded sink */ },
   onStderr(chunk) { /* handle stderr */ },
-});
+})
 ```
 
 ### Background processes, stdin, and process attach
@@ -241,49 +163,69 @@ const handle = await sandbox.commands.run('cat', {
   stdin: true,
   timeoutMs: 30_000,
   requestTimeoutMs: 15_000,
-});
-await handle.sendStdin('finite stdin\n', { requestTimeoutMs: 15_000 });
-await handle.closeStdin({ requestTimeoutMs: 15_000 });
-const backgroundResult = await handle.wait();
+})
+await handle.sendStdin('finite stdin\n', { requestTimeoutMs: 15_000 })
+await handle.closeStdin({ requestTimeoutMs: 15_000 })
+const backgroundResult = await handle.wait()
 ```
 
-For reattachment, start a **new** process and leave its stdin open while switching streams. The `cat` above has already exited.
+Reattach to a live process by PID (start a new background process before disconnecting):
 
 ```js
 const running = await sandbox.commands.run('cat', {
   background: true, stdin: true, timeoutMs: 30_000, requestTimeoutMs: 15_000,
-});
-let attached;
+})
+let attached
 try {
-  await running.disconnect();
+  await running.disconnect()
   attached = await sandbox.commands.connect(running.pid, {
     timeoutMs: 15_000, requestTimeoutMs: 15_000,
-  });
-  await attached.sendStdin('sent after reattachment\n', { requestTimeoutMs: 15_000 });
-  await attached.closeStdin({ requestTimeoutMs: 15_000 });
-  const final = await attached.wait();
+  })
+  await attached.sendStdin('sent after reattachment\n', { requestTimeoutMs: 15_000 })
+  await attached.closeStdin({ requestTimeoutMs: 15_000 })
+  const final = await attached.wait()
 } finally {
-  await attached?.disconnect();
+  await attached?.disconnect()
 }
 ```
 
-- **Attachment queues**: a new attachment starts with its own output queue (no replay of prior output). Existing subscribers still receive queued output + final exit after process exit; new attachments receive post-subscribe output (or just the exit event if lookup raced removal), and return `not_found` once the PID is gone.
-- **Timeout boundaries**: `timeoutMs` on `commands.run()` sets both the guest process deadline and initial stream limit (SDK default 60 s; pass `0` to omit). `timeoutMs` on `commands.connect()` limits only that attachment's wait. `disconnect()` / client aborts never kill the guest process — call `sandbox.commands.kill(pid)` explicitly ([sandbox lease clocks](../concepts/lifecycle.md#four-different-clocks)).
+- **Attachment queues**: a new attachment starts with its own output queue (no replay of prior output) and returns `not_found` once `envd` removes the exited PID.
+- **Timeout boundaries**: `timeoutMs` on `commands.run()` sets both the guest process deadline and initial stream limit (SDK default 60 s; pass `0` to omit). `timeoutMs` on `commands.connect()` limits only that attachment's wait. `disconnect()` / client aborts do not kill the guest process — call `sandbox.commands.kill(pid)` explicitly ([timeout scopes](../concepts/lifecycle.md#four-different-clocks)).
 
-## Streaming file writes and partial visibility
+## Connect to an existing sandbox
 
-With the current guest agent, `sandbox.files.write(path, readableStream, { useOctetStream: true })` streams bytes into the guest path in place. The SDK uses the reported `envdVersion` to determine whether octet-stream uploads are available.
+Use management `connect()` to get a handle for an existing sandbox (`200` if already running, `201` after resuming a paused or hibernated sandbox; omitting `timeoutMs` keeps the existing lease; use `GET /sandboxes/{id}` to inspect without waking):
 
-- Readers can observe an empty or partial file while an upload is in progress; an interrupted upload does not roll back previous contents (inspect before retrying).
-- If create or connect returns `409 runtime_version_unavailable`, the sandbox may already exist — inspect the original ID rather than creating another.
+```js
+const opId = randomUUID()
+const sandbox = await sdk.Sandbox.connect(process.env.CELLGLEN_SANDBOX_ID, {
+  retries: 0,
+  requestTimeoutMs: 15_000,
+  apiHeaders: { 'X-CellGlen-Operation-ID': opId },
+})
+```
+
+### Extend a running sandbox's lifetime
+
+`setTimeout` and explicit-timeout `connect` are extend-only (`endAt = max(endAt, now + timeout)`) and cannot revive expired sandboxes. Pass a persisted `X-CellGlen-Operation-ID` UUID so you can safely replay the exact same request after a `502` or lost reply ([lease operation identity](../reference/api.md#lease-extension-and-operation-identity)):
+
+```js
+const extendOp = randomUUID() // persist { sandboxId, timeoutMs, extendOp } before sending
+await sdk.Sandbox.setTimeout(sandbox.sandboxId, 120_000, {
+  retries: 0,
+  requestTimeoutMs: 15_000,
+  apiHeaders: { 'X-CellGlen-Operation-ID': extendOp },
+})
+```
+
+If create or connect returns `409 runtime_version_unavailable`, the sandbox may already be running — inspect the original ID rather than creating a replacement.
 
 ## Cleanup
 
-Remove synthetic guest files or delete the sandbox only once your application owns the full lifecycle and has exported its outputs:
+Delete the sandbox once you have exported its outputs:
 
 ```js
-await sandbox.commands.run('rm -f /tmp/cellglen-example.bin', { timeoutMs: 10_000 });
-await sandbox.kill(); // Deletes this sandbox and revokes its data streams.
+await sandbox.kill() // Deletes this sandbox and revokes its active data streams.
 ```
 
 Continue with [PTY and local file watch](pty-and-watch.md), [Egress policy and DNS proxy](egress.md), [Storage bindings](storage.md), or [Checkpoints and restore](checkpoints.md).

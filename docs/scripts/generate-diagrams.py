@@ -576,7 +576,7 @@ def d_credential_map(t: Dict[str, str]) -> str:
         "The raw management API key is hashed by the controller against apiKeySha256. Host-only controller or gateway role certificates authenticate private node mTLS hops, while the owning node independently checks the sandbox token, current owner, and effective expiry.",
         "CREDENTIAL BOUNDARIES",
         "Three separate credentials — host role mTLS never replaces sandbox token checks",
-        "None of these credentials authorizes S3 dataset access; external storage credentials stay isolated in node bindings.",
+        "None of these credentials authorizes S3 storage: dataset RO keys are mounted into the guest; broker & checkpoint keys stay host-only.",
         "\n".join(parts),
         332,
         t,
@@ -722,8 +722,8 @@ def d_storage_boundaries(t: Dict[str, str]) -> str:
         # Bottom path: Binding -> /dataset -> S3
         card(256, 178, 224, 96, "Trusted Node Config", [
             ("Operator-owned TLS", "primary"),
-            ("Endpoint & S3 credentials", "muted"),
-            ("Never exposed as raw creds", "muted"),
+            ("Endpoint & RO S3 key", "muted"),
+            ("Supplied to guest mount", "muted"),
         ], t, "blue", icon="lock", heading_size=13),
         card(520, 178, 200, 96, "Guest /dataset", [
             ("Read-only FUSE mount", "primary"),
@@ -805,12 +805,12 @@ def d_deployment_checks(t: Dict[str, str]) -> str:
 def d_node_drain_eviction(t: Dict[str, str]) -> str:
     parts = [
         card(28, 110, 196, 114, "01 · CAS Drain", [
-            ("cellglen node drain --wait", "accent"),
-            ("/readyz stays 200", "primary"),
-            ("(admitting: false)", "muted"),
-            ("Stops new placements", "muted"),
+            ("node drain ID --wait", "accent"),
+            ("Stops placement on node", "primary"),
+            ("/readyz admitting: false", "muted"),
+            ("when all workers drain", "muted"),
         ], t, "blue", icon="shield", heading_size=13),
-        pill(256, 126, 146, 82, ["Reachable &", "cleared?", "0 VMs · 0 snaps"], t, "blue"),
+        pill(256, 126, 146, 82, ["Worker status", "after drain?", "0 VMs · 0 snaps"], t, "blue"),
         arrow_h(224, 256, 167, t["blue"]),
         # Top path: Online clean removal
         card(472, 68, 272, 84, "Clean Online Removal", [
@@ -838,19 +838,19 @@ def d_node_drain_eviction(t: Dict[str, str]) -> str:
         ], t, "blue", border=t["blue_border"], border_width=1.25, icon="db", heading_size=13),
         # Branch arrows
         arrow_path("M 402 150 H 422 Q 428 150 428 144 V 116 Q 428 110 434 110 H 464", 472, 110, "right", t["teal"]),
-        lbl(432, 102, "Online", t["teal"]),
+        lbl(436, 102, "Cleared", t["teal"]),
         arrow_path("M 402 184 H 422 Q 428 184 428 190 V 221 Q 428 227 434 227 H 464", 472, 227, "right", t["amber"]),
-        lbl(434, 245, "No · Lost", t["amber"]),
+        lbl(436, 245, "Fenced", t["amber"]),
         # Merge arrows to Publish Roster
         arrow_path("M 744 110 H 762 Q 768 110 768 116 V 146 Q 768 152 774 152 H 786", 794, 152, "right", t["teal"]),
         arrow_path("M 744 227 H 762 Q 768 227 768 221 V 190 Q 768 184 774 184 H 786", 794, 184, "right", t["red"]),
     ]
     return wrap_svg(
         "Worker draining, clean online removal, and fenced offline eviction",
-        "Start with CAS draining so /readyz stays 200 with admitting false. Reachable cleared workers are removed cleanly via live mTLS ProveQuiescent; permanently lost hosts require out-of-band fencing and --force-offline before publishing the updated PostgreSQL roster.",
+        "Start with CAS draining to stop new placement on the worker (/readyz reports admitting: false once all eligible workers are draining). Reachable cleared workers are removed cleanly via live mTLS ProveQuiescent; permanently lost hosts require out-of-band fencing and --force-offline before publishing the updated PostgreSQL roster.",
         "DAY-TWO NODE EVICTION",
         "CAS draining, live mTLS quiescence proof, and fenced offline override",
-        "--force-offline blocks reachable nodes, undrained nodes, and deleting the last configured execution worker.",
+        "Busy reachable workers must clear work first; --force-offline blocks reachable busy nodes, undrained nodes, and deleting the last worker.",
         "\n".join(parts),
         312,
         t,
@@ -1022,14 +1022,14 @@ def d_application_http_path(t: Dict[str, str]) -> str:
         # Bottom sequential chain: Owning Node Check -> Strip Headers -> Guest App
         card(442, 214, 194, 74, "Owning Node Check", [
             ("Owner, token, expiry", "primary"),
-            ("& ready port mapping", "muted"),
+            ("Host loopback mapping", "muted"),
         ], t, "teal", fill=t["teal_bg"], border=t["teal_border"], icon="shield", heading_size=12.5),
         card(662, 214, 142, 74, "Strip Headers", [
             ("Drop platform creds", "primary"),
             ("Keep app Auth", "accent"),
         ], t, "teal", heading_size=12.5),
         card(830, 214, 142, 74, "Guest App", [
-            ("Private loopback", "primary"),
+            ("Guest net interface", "primary"),
             ("Declared port", "accent"),
         ], t, "teal", fill=t["teal_bg"], border=t["teal"], border_width=1.25, icon="terminal", heading_size=12.5),
         # Connectors
@@ -1134,7 +1134,7 @@ def d_full_checkpoint_restore(t: Dict[str, str]) -> str:
         card(774, 66, 198, 96, "New Sandbox", [
             ("New SID + new token", "accent"),
             ("Restored RAM & disk", "primary"),
-            ("Reapply egress/grants", "muted"),
+            ("Reauthorize broker grants", "muted"),
         ], t, "teal", fill=t["teal_bg"], border=t["teal"], border_width=1.25, icon="cube", heading_size=12.8),
         # Right-bottom: External /dataset
         card(774, 196, 198, 78, "External /dataset", [
@@ -1156,7 +1156,7 @@ def d_full_checkpoint_restore(t: Dict[str, str]) -> str:
         "Capture saves live RAM and private disk and thaws the source sandbox. Restore locally or from a published shared checkpoint to create a new sandbox ID and token; external S3 datasets are outside capture and need separate backups.",
         "CHECKPOINT & RESTORE",
         "Full RAM and private disk capture; every restore creates a new SID and token",
-        "Captures may hold sensitive guest memory or files; restored sandboxes never inherit prior egress or credential grants.",
+        "Captures may hold sensitive guest RAM/files; restore keeps captured egress (within ceiling) but strips broker credential grants.",
         "\n".join(parts),
         310,
         t,

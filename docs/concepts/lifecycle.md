@@ -111,7 +111,7 @@ Standard management errors return a numeric `code` and a `message`. Create inten
 | `503` | Service or capacity unavailable | Check the service and node admission before trying again |
 | `202` | Work is accepted or unresolved; this is not a ready sandbox | Save the returned descriptor and follow that operation's recovery instructions |
 
-If an ordinary create reply is lost without a returned ID, keep the metadata you sent and use [node diagnostics](../reference/api.md#diagnostics) to investigate. A missing list entry may simply mean the sandbox is still pending or unresolved.
+If an ordinary create reply is lost without a returned ID, inspect the node with `cellglen diagnostics operations --node <id>` and `cellglen diagnostics backlog --node <id>` (`local` on single-host; [node diagnostics](../reference/api.md#diagnostics)). You can also filter live sandboxes by your correlation metadata via `GET /v2/sandboxes`, though a missing list entry may simply mean the sandbox is still pending, unresolved, or on an unreachable worker.
 
 <a id="management-outage-vs-data-continuity"></a>
 

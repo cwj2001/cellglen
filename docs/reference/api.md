@@ -95,7 +95,7 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 }
 ```
 
-- **`templateID`**: ID of a prebuilt template (`404` if all nodes are observed and none holds it; `503` if availability is unknown or no matching node can accept work). Omission uses controller `templateId`, or returns `400` if there is no default. A snapshot ID restores on its owning node into a new identity, using its captured workload policy rather than new allow/deny selectors.
+- **`templateID`**: ID of a prebuilt template (`404` if all nodes are observed and none holds it; `503` if availability is unknown or no matching node can accept work). Omission uses controller `templateId`, or returns `400` if there is no default. A snapshot ID restores on its owning node into a new identity, inheriting the captured workload policy, `metadata`, and `envVars` (newly supplied `metadata` and `envVars` are validated but ignored on snapshot restore).
 - **`storageMode` / `storageBindingID`**: `"none"` (no binding ID), `"binding"` + `storageBindingID`, or omit both to select `defaultStorageBindingID` if configured, else `"none"` if `defaultStorageMode: "none"` (emitted by `cellglen init` and `cellglen cluster init`), else `400`.
 - **`volumeMounts`**: alternative to `storageMode` and `storageBindingID`. A nonempty array must contain one `{"name":"<binding ID>","path":"/dataset"}` entry selecting a configured read-only dataset binding.
 - **`timeout`**: integer seconds (`1..maxTimeoutSeconds`, hard ceiling `86400`); omission uses `defaultTimeoutSeconds`.
@@ -157,7 +157,7 @@ egress: object             effective policy and digest
 
 Both routes require `X-API-KEY` and a caller-persisted `operationID` matching `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`. Choose a fresh ID for each distinct operation:
 
-- `POST /v1/sandboxes/{id}/suspend`: `{"level": "resident" | "hibernate" | "remote", "operationID": "..."}` transitions to `paused`, `hibernated`, or `remote-hibernated` (unsupported remote returns `501` on confirmed nonacceptance).
+- `POST /v1/sandboxes/{id}/suspend`: `{"level": "resident" | "hibernate" | "remote", "operationID": "..."}` transitions to `paused`, `hibernated`, or `remote-hibernated` (without `checkpointStore`, remote cluster workers return authenticated `501`, while an embedded single-host node returns `503`).
 - `POST /v1/sandboxes/{id}/resume`: `{"operationID": "..."}` resumes the **same** SID, token, owner, port set, and original `endAt` (never extends the lease).
 - **Management `connect` resume**: resumes suspended states (`201`), preserving `endAt` unless an explicit `timeout` extends it. Expired sandboxes cannot be revived, and data-plane traffic never wakes suspended sandboxes.
 
@@ -186,7 +186,7 @@ List query parameters (`GET /v2/sandboxes`):
 | `template` | Exact template ID |
 | `nextToken` | Opaque `X-Next-Token` from the previous page (keep same filters/order) |
 
-`X-Next-Token` is present when another page exists. `X-Total-Running` is returned only when the state selection includes `running` (including the default selection); it counts matching running sandboxes before pagination. Pending, unknown, and terminal records are omitted.
+`X-Next-Token` is present when another page exists. `X-Total-Running` is returned only when the state selection includes `running` (including the default selection) and counts observed matching running sandboxes before pagination. In multi-node clusters, `GET /v2/sandboxes` omits workers whose catalogs are unreachable (so absence from a list is not confirmation of deletion), while a matching running sandbox missing `envdVersion` rejects the entire list with `409`. Pending, unknown, and terminal records are omitted.
 
 ## Template discovery
 

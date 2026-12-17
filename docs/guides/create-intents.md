@@ -74,7 +74,7 @@ Set `CELLGLEN_INTENT_FILE` to your saved private request path. The CLI writes an
 cellglen -o json sandbox create-intent --request-file "$CELLGLEN_INTENT_FILE"
 ```
 
-For a read-only lookup, give the CLI either the original file or `--descriptor` with the actual nonempty descriptor from `.data.descriptor` in the reply. The request-file form also works when you did not receive a descriptor:
+For a read-only lookup, give the CLI either the original file or `--descriptor` with the returned descriptor (found under `.data.descriptor` on normal replies, or `.data.observation.descriptor` when submission returned HTTP `503`). The request-file form also works when no reply was received:
 
 ```sh
 cellglen -o json sandbox intent-get --request-file "$CELLGLEN_INTENT_FILE"
@@ -146,7 +146,7 @@ The example makes at most one lookup. To check an unresolved result again, use t
 
 ## Reading `acceptance` and `state` together
 
-Check **both** the HTTP status and the envelope's `acceptance` + `state` fields—`200` can mean `failed` or `unknown`:
+Check **both** the HTTP status and the envelope's `acceptance` + `state` fields—HTTP `200` (and CLI exit `0` on `intent-get`) can represent `pending`, `failed`, or `unknown`, not only `ready`:
 
 | `acceptance / state` | POST status | GET status | Meaning and next action |
 | --- | --- | --- | --- |

@@ -6,7 +6,7 @@ These examples use the `python` template from [Single-host install](installation
 
 ## 1. Quick test with `cellglen` CLI
 
-Run from any directory as `$SERVICE_USER` (requires `jq` to parse the sandbox ID). Single-host bootstrap installs the default client profile at `~/.config/cellglen/config.json`.
+Switch to `$SERVICE_USER` (`sudo -iu "$SERVICE_USER"`). Single-host bootstrap installs the default client profile at `~/.config/cellglen/config.json` (requires `jq` to parse the sandbox ID):
 
 ```sh
 cellglen config check &&
@@ -57,48 +57,94 @@ Keep TLS verification enabled for all deployments.
 
 ## 3. Run with the E2B JavaScript SDK
 
-Requires **Node.js 22+** and **E2B `2.55.0`**. From the CellGlen checkout root, prepare a private client directory outside the checkout:
+Requires **Node.js 22+** and **E2B `2.55.0`**. From any private working directory (`sudo -iu "$SERVICE_USER"`):
 
 ```sh
-CELLGLEN_CHECKOUT="$PWD"
-mkdir -m 700 "$HOME/cellglen-client" &&
-  cd "$HOME/cellglen-client" &&
-  npm init -y &&
-  npm install --save-exact e2b@2.55.0 &&
-  mkdir -m 700 private &&
-  cp "$CELLGLEN_CHECKOUT/docs/examples/first-sandbox.mjs" . &&
-  install -m 600 "$CELLGLEN_CHECKOUT/docs/examples/client.example.json" private/client.json
+mkdir -m 700 "$HOME/cellglen-js" && cd "$HOME/cellglen-js"
+npm init -y && npm pkg set type=module && npm install --save-exact e2b@2.55.0
 ```
 
-Fill in `private/client.json` using the table above (`"templateID": "python"`, `"storageMode": "none"`), then run:
+Save `first-sandbox.mjs`:
+
+```js
+import { E2B } from 'e2b'
+
+const client = new E2B({
+  apiUrl: process.env.CELLGLEN_API_URL,
+  sandboxUrl: process.env.CELLGLEN_SANDBOX_URL || process.env.CELLGLEN_API_URL,
+  apiKey: process.env.CELLGLEN_API_KEY,
+  retries: 0,
+})
+
+const sandbox = await client.Sandbox.create(process.env.CELLGLEN_TEMPLATE_ID || 'python', {
+  timeoutMs: 300_000,
+  retries: 0,
+})
+try {
+  console.log('Sandbox created:', sandbox.sandboxId)
+  const out = await sandbox.commands.run('printf "CellGlen command OK\\n"; id -u')
+  process.stdout.write(out.stdout)
+  await sandbox.files.write('/tmp/hello.txt', 'Hello from CellGlen\n')
+  console.log('File readback:', (await sandbox.files.read('/tmp/hello.txt')).trim())
+} finally {
+  await client.Sandbox.kill(sandbox.sandboxId)
+  console.log('Sandbox deleted:', sandbox.sandboxId)
+}
+```
+
+Export your deployment variables and run:
 
 ```sh
+export CELLGLEN_API_URL="https://127.0.0.1:8443"
+export CELLGLEN_SANDBOX_URL="https://127.0.0.1:8443"
+export CELLGLEN_API_KEY="$(tr -d '\n' < "$HOME/cellglen-local/client/api-key")"
+export CELLGLEN_TEMPLATE_ID="python"
 export NODE_EXTRA_CA_CERTS="$HOME/cellglen-local/tls/ca.crt"
+
 node first-sandbox.mjs
 ```
 
-Expected output:
-
-```text
-Sandbox created: <id>
-CellGlen command OK
-1000
-Result saved: private/result.txt
-Deletion acknowledged: <id>
-```
-
-- **Storage mode**: `"storageMode": "none"` sends an explicit CellGlen create for a private disk without a dataset and attaches the SDK to the returned ID; `"storageMode": "default"` uses SDK create with deployment defaults.
-- **Safety & verification**: [first-sandbox.mjs](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox.mjs) disables SDK retries, writes a run marker before create, verifies the guest file round trip (`sandbox.files.write` / `read` with `30_000 ms` timeouts), and compares both guest readback and `private/result.txt` against the original bytes (see [client.example.json](https://github.com/cwj2001/cellglen/blob/main/docs/examples/client.example.json)).
+For a production-guarded example with local run markers, explicit `storageMode: "none"`, byte-level readback checks, and `--cleanup` recovery, see [`docs/examples/first-sandbox.mjs`](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox.mjs) and [`client.example.json`](https://github.com/cwj2001/cellglen/blob/main/docs/examples/client.example.json).
 
 <a id="4-run-with-official-e2b-python-sdk-v2-sync--async"></a>
 
 ## 4. Run with the E2B Python SDK
 
-Requires **Python 3.11+** and **E2B `2.55.0`**. From the CellGlen checkout root (`cd "$CELLGLEN_CHECKOUT"`), run the [sync client](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox.py) or [async client](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox-async.py):
+Requires **Python 3.11+** and **E2B `2.55.0`**:
 
 ```sh
+mkdir -m 700 "$HOME/cellglen-py" && cd "$HOME/cellglen-py"
 python3 -m venv .venv && . .venv/bin/activate && python -m pip install e2b==2.55.0
+```
 
+Save `first_sandbox.py`:
+
+```python
+import os
+from e2b import Sandbox
+
+sandbox = Sandbox.create(
+    template=os.environ.get("CELLGLEN_TEMPLATE_ID", "python"),
+    api_url=os.environ["CELLGLEN_API_URL"],
+    sandbox_url=os.environ.get("CELLGLEN_SANDBOX_URL") or os.environ["CELLGLEN_API_URL"],
+    api_key=os.environ["CELLGLEN_API_KEY"],
+    timeout=300,
+    retries=0,
+)
+try:
+    print("Sandbox created:", sandbox.sandbox_id)
+    out = sandbox.commands.run('printf "CellGlen command OK\\n"; id -u')
+    print(out.stdout, end="")
+    sandbox.files.write("/tmp/hello.txt", "Hello from CellGlen\n")
+    print("File readback:", sandbox.files.read("/tmp/hello.txt").strip())
+finally:
+    sandbox.kill()
+    print("Sandbox deleted:", sandbox.sandbox_id)
+```
+
+Export the variables (always set `E2B_CONNECTION_RETRIES=0` **before** importing `e2b`) and run:
+
+```sh
 export CELLGLEN_API_URL="https://127.0.0.1:8443"
 export CELLGLEN_SANDBOX_URL="https://127.0.0.1:8443"
 export CELLGLEN_API_KEY="$(tr -d '\n' < "$HOME/cellglen-local/client/api-key")"
@@ -107,12 +153,11 @@ export SSL_CERT_FILE="$HOME/cellglen-local/tls/ca.crt"
 export SSL_CERT_DIR=""
 export E2B_CONNECTION_RETRIES=0
 
-python docs/examples/first-sandbox.py
-# Or async: python docs/examples/first-sandbox-async.py
+python first_sandbox.py
 ```
 
-- Prints the created ID, `CellGlen command OK` / `1000`, `File round-trip OK (20 bytes)`, and `Sandbox deleted: <id>` (inherits deployment storage defaults; writes no local files).
-- **Important SDK flags**: Set `E2B_CONNECTION_RETRIES=0` *before* importing `e2b` (both examples also pass `retries=0`). If passing an egress `network` allowlist in Python, include `allow_public_traffic: False` (otherwise the SDK defaults to `true`, which CellGlen rejects).
+- See the repository's full [sync](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox.py) and [async](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox-async.py) clients.
+- If passing an egress `network` allowlist in Python, include `allow_public_traffic: False` (otherwise the SDK defaults to `true`, which CellGlen rejects).
 
 ## 5. Zero-trust egress & credential-brokering demo
 
@@ -122,9 +167,8 @@ Follow the [zero-trust demo README](https://github.com/cwj2001/cellglen/blob/mai
 
 | Workflow | Recovery |
 | --- | --- |
-| **CLI** | Keep `CREATE_JSON` and `$SID`; inspect with `cellglen diagnostics sandbox "$SID"` before retrying exact-ID delete. |
-| **JavaScript** | Keep `private/run.json` and `private/result.txt`. If an ID was saved, run `node first-sandbox.mjs --cleanup` (verifies ID, template, and run marker; never creates). Without a saved ID, inspect via diagnostics. |
-| **Python** | Deletes in `finally` when create returned an ID (no `--cleanup` mode). Keep any printed ID and inspect before retrying delete. |
+| **CLI** | Keep `CREATE_JSON` and `$SID`; inspect with `cellglen diagnostics sandbox "$SID"` or `cellglen diagnostics backlog --node local` (or your worker ID) before retrying exact-ID delete. |
+| **JavaScript / Python** | Keep any printed sandbox ID and inspect with `cellglen diagnostics operations --node local` before retrying delete. (With the guarded repo client, run `node first-sandbox.mjs --cleanup` when `private/run.json` saved an ID.) |
 
 After a lost create reply or `409 runtime_version_unavailable`, the sandbox may already be running — follow [uncertain-outcome recovery](../reference/limits.md#handling-timeouts-and-uncertain-outcomes) rather than replaying create, or use [create intents](../guides/create-intents.md).
 

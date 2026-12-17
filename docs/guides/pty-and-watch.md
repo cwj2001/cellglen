@@ -18,8 +18,26 @@ The JavaScript examples use the connected `sandbox` from [Commands and files](co
 
 `pty.create()` sets a deadline for the guest shell and its initial stream (60 seconds by default). Use `timeoutMs: 0` in JavaScript or `timeout=0` in Python to omit the Start deadline. Disconnecting or aborting a stream does not kill the shell. A `pty.connect()` timeout only ends that attachment; the original Start deadline and sandbox lease still apply.
 
+```js
+const pty = await sandbox.pty.create({
+  cols: 80,
+  rows: 24,
+  cwd: '/tmp',
+  user: 'user',
+  timeoutMs: 30_000,
+  onData(data) { process.stdout.write(data) },
+})
+try {
+  await sandbox.pty.sendInput(pty.pid, new TextEncoder().encode("printf 'ready\\n'\n"))
+  await sandbox.pty.resize(pty.pid, { cols: 113, rows: 39 })
+} finally {
+  await sandbox.pty.kill(pty.pid)
+  await pty.disconnect()
+}
+```
+
 <details>
-<summary>Finite PTY example</summary>
+<summary>Bounded output-cap and marker-synchronization PTY example</summary>
 
 ```js
 const controller = new AbortController();
@@ -81,7 +99,7 @@ try {
 
 </details>
 
-Start a **new** shell for this reconnect example. The previous example terminates its shell before returning.
+To disconnect and reattach to a live shell by PID:
 
 ```js
 const shell = await sandbox.pty.create({

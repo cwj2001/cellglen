@@ -21,29 +21,17 @@ Also retain in your private inventory:
 
 ## Prepare a consistent backup
 
-1. **Close external traffic** at the load balancer and drain affected cluster workers (`cellglen node drain node-a --reason scheduled-backup`).
-2. **Publish shared checkpoints** for any sandboxes you need to recover:
-   Capture a local snapshot first (set `SID` to the existing sandbox ID):
+1. **Close external traffic** at the load balancer and drain affected cluster workers (`cellglen node drain "$NODE_ID" --reason scheduled-backup`; single-host mode uses `NODE_ID=local` and has no drain step).
+2. **Publish shared checkpoints** for any sandboxes you need to recover. Snapshots require a **running, unexpired** source — resume suspended sandboxes and verify readiness before capture (or rely on an already-committed checkpoint):
    ```sh
-   cellglen -o json snapshot create "$SID"
+   SNAP_ID=$(cellglen -o json snapshot create "$SID" |
+     jq -er 'select(.httpStatus == 201 and .data.state == "ready") | .data.id')
+   cellglen -o json checkpoint publish "$SNAP_ID"
    ```
-   Set `SNAP_ID` from `.data.id` only after snapshot creation succeeds (`201`, `state: "ready"`), then publish:
-   ```sh
-   cellglen -o json checkpoint publish "${SNAP_ID:?Set SNAP_ID from snapshot create output}"
-   ```
-   Save `CHECKPOINT_ID` (`.data.id`) and `MANIFEST_SHA256` (`.data.manifestSHA256`) once `.httpStatus` returns `201`. (Wait for HTTP `201` before treating the checkpoint as published — see continuation steps below for `202`.)
-3. **Clear remaining sandboxes** through the API and verify `cellglen node sandboxes node-a` and `cellglen diagnostics backlog --node node-a` are empty (leave state untouched if cleanup is uncertain).
+   Save `CHECKPOINT_ID` (`.data.id`) and `MANIFEST_SHA256` (`.data.manifestSHA256`) once `.httpStatus` returns `201` (if `202`, follow [continuing a 202 checkpoint response](../guides/checkpoints.md#quick-cli-workflow)).
+3. **Clear remaining sandboxes** through the API and verify `cellglen diagnostics backlog --node "$NODE_ID"` is empty (on clusters, also check `cellglen node sandboxes "$NODE_ID"`). Leave state untouched if cleanup is uncertain.
 4. **Stop writing services & confirm VMM exit**: run `sudo cellglen service stop` and verify `cellglen service status`. Because local/node units use `KillMode=process`, separately verify Firecracker VMMs have exited before copying state ([host checks](troubleshooting.md#owned-resource-release-after-an-uncertain-operation)).
 5. **Copy stopped state**: copy entire `stateDir` (local: `dataDir/execution`) and `nodeResources.stateDir` directories together (including SQLite WAL/SHM sidecars; preserve ownership/permissions), back up PostgreSQL, deployment metadata, operator profile, and S3 datasets, then verify completeness across all four domains.
-
-<details>
-<summary>Continuing an HTTP 202 checkpoint publish or restore</summary>
-
-When `checkpoint publish` or `checkpoint restore` returns `.httpStatus == 202`:
-1. Set `umask 077` and save the complete `.data` descriptor unchanged to a caller-owned `0600` file inside a caller-owned `0700` directory (e.g., `mktemp -d`).
-2. Pass its canonical absolute path as `CONTINUATION_FILE` to `--request-file "$CONTINUATION_FILE"` (same receiver node for restore) and repeat with each latest descriptor until `.httpStatus` returns `201`.
-
-</details>
 
 ## Restore node metadata
 
@@ -57,23 +45,24 @@ Keep `stateDir`, `nodeResources.stateDir`, and `worker.home` in place with match
 Always use `cellglen checkpoint` (or the [checkpoint API](../guides/checkpoints.md)) — never copy archive objects into `worker.home` manually:
 
 1. Verify or restore the matching `/dataset` S3 version and confirm a ready, compatible receiver node (matching Firecracker, kernel, `envd`, VM geometry, egress ceiling, and `httpPorts`).
-2. Inspect metadata on a compatible receiver first:
+2. Inspect metadata on a compatible receiver first (set `RECEIVER_NODE=local` on single-host deployments, or a cluster worker ID such as `node-b`):
    ```sh
+   RECEIVER_NODE=local   # or e.g. node-b on a multi-node cluster
    cellglen -o json checkpoint get "${CHECKPOINT_ID:?Set CHECKPOINT_ID}" \
-     --manifest-sha256 "${MANIFEST_SHA256:?Set MANIFEST_SHA256}" --node node-b
+     --manifest-sha256 "${MANIFEST_SHA256:?Set MANIFEST_SHA256}" --node "$RECEIVER_NODE"
    ```
 3. Only after the metadata check succeeds (`200`), restore on the **same** receiver with a unique `--operation-id` (`--timeout 300` sets the sandbox lease):
    ```sh
    cellglen -o json checkpoint restore "$CHECKPOINT_ID" \
-     --manifest-sha256 "$MANIFEST_SHA256" --node node-b \
+     --manifest-sha256 "$MANIFEST_SHA256" --node "$RECEIVER_NODE" \
      --timeout 300 --operation-id restore-dr-001
    ```
 4. Handle the response:
    - **`201`**: use the new `.data.sandboxID` and saved CLI handle; prevent duplicate writes if the original sandbox is still running.
-   - **`202`**: continue on the same receiver using `--request-file "$CONTINUATION_FILE"` (see `202` continuation block above).
-   - **`400` / `409`**: fix receiver compatibility, storage selection, or ceiling (never edit expected digests).
+   - **`202`**: continue on the same receiver using `--request-file "$CONTINUATION_FILE"` ([continuation steps](../guides/checkpoints.md#quick-cli-workflow)).
+   - **`400` / `409`**: fix receiver compatibility, storage selection, or ceiling (never edit expected digests). If `409` reports `runtime_version_unavailable`, the restored sandbox may already exist — preserve the response body and inspect the returned SID before retrying.
    - **`501` (exit `7`)**: `checkpointStore` is not configured on that node.
-   - **Exit `6` (`UNKNOWN`)**: retain the receipt (`cellglen operation get --receipt ...`) and inspect via `cellglen diagnostics`.
+   - **Exit `6` (`UNKNOWN`)**: retain the receipt (`cellglen operation get --receipt ...`) and inspect via `cellglen diagnostics operations --node "$RECEIVER_NODE"`.
 
 ## Bring a multi-node cluster back in order
 

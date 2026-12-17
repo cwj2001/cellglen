@@ -7,44 +7,42 @@ A full snapshot saves a running sandbox's RAM, VM state, and private ext4 disk. 
 
 ## Quick CLI workflow
 
-Requires a running sandbox, `cellglen`, and `jq`. Set `umask 077` so output and continuation files stay `0600` in a caller-owned `0700` dir (keep `RUN_DIR` if any outcome is uncertain):
+Requires a **running, unexpired** sandbox, `cellglen`, and `jq`. The CLI automatically saves private operation receipts and writes access tokens to `0600` handle files rather than stdout.
+
+1. **Capture a local full snapshot** (returns `201` with `state: "ready"`):
 
 ```sh
-printf 'Source sandbox ID: ' && read -r SID
+SNAP_ID=$(cellglen -o json snapshot create "$SID" |
+  jq -er 'select(.httpStatus == 201 and .data.state == "ready") | .data.id')
+```
+
+2. **Restore locally** on the owning node (creates a new sandbox ID):
+
+```sh
+cellglen -o json snapshot restore "$SNAP_ID"
+```
+
+3. **Or publish and restore via shared S3 `checkpointStore`** (unconfigured nodes return `501` / CLI exit `7`). Set `RECEIVER_NODE` to `local` on a single-host deployment or a compatible cluster worker ID such as `node-b`:
+
+```sh
 umask 077 && RUN_DIR=$(mktemp -d)
-
-cellglen -o json snapshot create "$SID" > "$RUN_DIR/snapshot.json" &&
-SNAP_ID=$(jq -er 'select(.httpStatus == 201 and .data.state == "ready") |
-  .data.id | select(type == "string" and length > 0)' "$RUN_DIR/snapshot.json") &&
-cellglen -o json snapshot get "$SNAP_ID"
-```
-
-Continue only when `state == "ready"`, then choose **one** path:
-
-- **Local restore**: `cellglen -o json snapshot restore "$SNAP_ID"` returns the new `.data.sandboxID` on `201`.
-- **Shared S3 checkpoint** (requires [`checkpointStore`](../reference/configuration.md#host-artifacts-checkpointstore) on source and receiver; unconfigured nodes exit `7` / HTTP `501`). Publish first and check `.httpStatus`:
-
-```sh
 cellglen -o json checkpoint publish "$SNAP_ID" > "$RUN_DIR/publish.json"
-jq -er '.httpStatus' "$RUN_DIR/publish.json"
 ```
 
-  Only once you have a response file containing HTTP **`201`** (either `$RUN_DIR/publish.json` directly or the final file from a `202` continuation below), set `PUBLISH_RESULT` to that file, inspect metadata, and restore on the same receiver:
+Wait for HTTP **`201`** (if `.httpStatus == 202`, follow the continuation steps below before continuing), then inspect metadata and restore on the same receiver:
 
 ```sh
-: "${PUBLISH_RESULT:?Set to the response file containing HTTP 201}"
-RECEIVER_NODE=node-b
+RECEIVER_NODE=local   # or e.g. node-b on a multi-node cluster
 RESTORE_OP=$(cat /proc/sys/kernel/random/uuid)
+CKPT_ID=$(jq -er 'select(.httpStatus == 201) | .data.id' "$RUN_DIR/publish.json")
+MANIFEST_SHA256=$(jq -er 'select(.httpStatus == 201) | .data.manifestSHA256' "$RUN_DIR/publish.json")
 
-CKPT_ID=$(jq -er 'select(.httpStatus == 201) | .data.id | select(type == "string" and length > 0)' "$PUBLISH_RESULT") &&
-MANIFEST_SHA256=$(jq -er 'select(.httpStatus == 201) | .data.manifestSHA256 | select(type == "string" and test("^[a-f0-9]{64}$"))' "$PUBLISH_RESULT") &&
-cellglen -o json checkpoint get "$CKPT_ID" --manifest-sha256 "$MANIFEST_SHA256" --node "$RECEIVER_NODE" > "$RUN_DIR/metadata.json" &&
-jq -e --arg id "$CKPT_ID" 'select(.httpStatus == 200 and .data.id == $id)' "$RUN_DIR/metadata.json" &&
-cellglen -o json checkpoint restore "$CKPT_ID" --manifest-sha256 "$MANIFEST_SHA256" \
-  --node "$RECEIVER_NODE" --operation-id "$RESTORE_OP" --timeout 300 > "$RUN_DIR/restore.json"
+cellglen -o json checkpoint get "$CKPT_ID" \
+  --manifest-sha256 "$MANIFEST_SHA256" --node "$RECEIVER_NODE" &&
+cellglen -o json checkpoint restore "$CKPT_ID" \
+  --manifest-sha256 "$MANIFEST_SHA256" --node "$RECEIVER_NODE" \
+  --operation-id "$RESTORE_OP" --timeout 300 > "$RUN_DIR/restore.json"
 ```
-
-The CLI saves private receipts before mutations and writes access tokens to `0600` handle files rather than stdout.
 
 <details>
 <summary>Continuing an HTTP 202 publish or restore response</summary>
@@ -80,7 +78,7 @@ Same-node restore alongside a live source requires capacity and host ports for *
 
 - **Sensitive data**: Captures contain guest RAM and disk (potentially echoed secrets — treat as secrets; receipts contain no guest credentials).
 - **Compatible runtime & CPU**: Receiver needs the same template, arch, Firecracker, kernel, `envd`, CPU/RAM/disk geometry, and compatible host CPU generation (manifest checks do not verify host CPU feature parity). With disk quotas, size `--disk-cache-gb` (default `8` GiB) for template caches, snapshots, and transfer staging.
-- **Process continuity & storage**: Both source and fork can continue captured processes — coordinate external writes in your app and reconnect streams on the fork. Restore inherits captured `storageMode`/`storageBindingID` (rejecting conflicts) and verifies S3 dataset readiness before unfreezing.
+- **Process continuity, metadata & storage**: Both source and fork can continue captured processes — coordinate external writes in your app and reconnect streams on the fork. Snapshot-based `POST /v2/sandboxes` restores inherit the source's captured `metadata` and `envVars` (newly supplied values are validated but ignored). Restore inherits captured `storageMode`/`storageBindingID` (rejecting conflicts) and verifies S3 dataset readiness before unfreezing.
 
 <a id="captured-http-declarations-and-receiver-policy"></a>
 
@@ -127,8 +125,8 @@ if (snapshotInfo.status !== 200 || JSON.parse(snapshotInfo.body).state !== 'read
 //    set CELLGLEN_RECEIVER_NODE for shared S3 publish + restore, or leave it unset for local restore.
 async function restoreLocally(snapshotPath) {
   const res = await management('POST', `${snapshotPath}/restore`, JSON.stringify({ timeout: 300 }));
-  if (res.status !== 201) throw new Error(`Restore status ${res.status}`);
   await save('local-restore.json', res.body);
+  if (res.status !== 201) throw new Error(`Restore status ${res.status}; inspect local-restore.json before retrying`);
   return sdk.Sandbox.connect(JSON.parse(res.body).sandboxID);
 }
 
@@ -148,8 +146,8 @@ async function publishAndRestore(snapshotID, receiverNodeID) {
   await save('restore-request.json', request);
   const restored = await management('POST', `${ckptPath}/restore`, request);
   if (restored.status === 202) { await save('restore-continuation.json', restored.body); return; }
-  if (restored.status !== 201) throw new Error(`Restore status ${restored.status}`);
   await save('restored-sandbox.json', restored.body);
+  if (restored.status !== 201) throw new Error(`Restore status ${restored.status}; inspect restored-sandbox.json before retrying`);
   return sdk.Sandbox.connect(JSON.parse(restored.body).sandboxID);
 }
 
@@ -167,7 +165,7 @@ See automated harnesses [`validation/sdk/acceptance.mjs`](https://github.com/cwj
 | `200` (`GET` inspect) | Checks receipt digest, manifest, metadata, and archive length (metadata only; does not download the archive or test restore compatibility). |
 | `201` / `202` (`POST`) | `201` = committed/ready; `202` = pending or outcome **unknown** (save the raw HTTP JSON body — or CLI `.data` — verbatim and continue on the same path/receiver). |
 | `400` / `401` / `404` | Invalid input or incompatible egress / invalid key / snapshot, receiver, or checkpoint not found. |
-| `409` | Target conflict, incompatible runtime/storage/ports, missing metadata, or corrupt artifact. |
+| `409` | Target conflict, incompatible runtime/storage/ports, corrupt artifact — **or** post-acceptance `runtime_version_unavailable` (the restored sandbox may already exist; preserve the response body and inspect the returned SID before retrying). |
 | `501` / `502` / `503` | `checkpointStore` unconfigured / outcome unknown (inspect, do not repeat) / operation unavailable. |
 
 ## Retention and cleanup

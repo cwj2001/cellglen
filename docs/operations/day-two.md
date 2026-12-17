@@ -42,7 +42,7 @@ Run `cellglen doctor --dir "$DEPLOY_DIR"` (read-only on cluster state; briefly c
 | `nested_kvm_density` | Advises `maxInstances <= 900` per host on nested KVM (use bare-metal KVM for higher density). |
 | `sudo_probe_interfaces` | Checks `/etc/sudo.conf` for `Set probe_interfaces false` (host-wide; review if using IP-based sudoers — [Host jail invariants](../getting-started/installation.md#host-jail-invariants)). |
 | `kvm_jail_access` | Checks `/dev/kvm` permissions (`0666` / ACL warning) so jailed Firecracker UIDs (`uidBase + slot`, no supplementary groups) can open `/dev/kvm` (file-mode check only). |
-| TLS certificates | Flags invalid/expired certs and warns within 30 days of expiry on controllers, workers, and gateways. |
+| TLS certificates & vault key | On separate cluster roles (controllers, workers, gateways), flags invalid/expired certs (warning within 30 days) and checks the controller vault key. On single-host local mode (`sandboxd.json`), verify local cert expiry and `data/secrets.key` separately. |
 
 <details>
 <summary>Exclude cgv* sandbox veths from NetworkManager and systemd-networkd</summary>
@@ -188,13 +188,15 @@ See [internal operator routes](../reference/api.md#internal-operator-and-transpo
 Schedule a brief maintenance window — running daemons do not hot-reload certificates and active streams disconnect on restart:
 
 1. **Drain & isolate**: drain affected nodes ([verify zero active/unresolved work](#drain-and-ready-a-node)) and remove affected endpoints from external load balancers.
-2. **Renew certificates**:
+2. **Renew leaf certificates**:
    - **Primary controller or single-host**: preview with `cellglen cluster renew-certs --dir "$DEPLOY_DIR" --dry-run`, then run without `--dry-run` (renews deployment leaf + existing operator cert while preserving identity/SANs; pass `--cert-days` if 365 days would outlast the CA; does not rotate the CA).
-   - **Replica controllers, workers, and gateways**: back up role config, TLS files, `bundle-manifest.json`, and helper policy/unit privately, regenerate the role bundle on the primary (same flags + current `controlAddresses`; regenerate gateway bundles when node incarnations change), transfer privately (`0600` in `0700` dir), then verify **before applying**:
-     - Run `cellglen cluster join --bundle "$BUNDLE" --dir "${DEPLOY_DIR:?Set DEPLOY_DIR}" --update --dry-run` (reports filenames/actions, not diffs) and compare the incoming bundle JSON against your backup to preserve custom templates, CPU/disk policies, storage bindings, broker routes, and `httpPorts`.
-     - **Verify CA trusts separately**: incoming `tls/cluster-ca.crt` must be a subset of the installed cluster CA; for gateways, verify the public leaf and SAN against the client-trusted CA.
-     - **Replica vault key**: inspect `secretsKeyAction` (`--update` installs missing `data/secrets.key` and keeps matching keys; use `--replace-secrets-key` only after verifying key parity — never re-encrypts records; `CELLGLEN_SECRETS_KEY_FILE` still wins).
-     - Apply with `cellglen cluster join --bundle "$BUNDLE" --dir "$DEPLOY_DIR" --update` (does not install `/etc/cellglen/vmm-helper.json` or systemd units — apply helper policy updates separately while drained via `cellglen host policy-apply`). For CA rotation, distribute combined old + new trust out of band, restart all peers before switching leaves, then remove old trust after verifying every peer.
+   - **Bundled replicas, workers, and gateways**:
+     1. Back up role config, TLS files, `bundle-manifest.json`, and helper policy/unit privately.
+     2. Regenerate the role bundle on the primary (same flags + current `controlAddresses`; regenerate gateway bundles when node incarnations change) and transfer privately (`0600` in a `0700` dir).
+     3. Preview with `cellglen cluster join --bundle "$BUNDLE" --dir "$DEPLOY_DIR" --update --dry-run` (reports filenames/actions, not diffs) and compare incoming bundle JSON against your backup so custom templates, quotas, bindings, broker routes, and `httpPorts` are preserved.
+     4. Verify CA trusts (`tls/cluster-ca.crt` must be a subset of the installed cluster CA; for gateways, check the public leaf and SAN against the client-trusted CA). On replicas, check `secretsKeyAction` (`--replace-secrets-key` never re-encrypts vault records; `CELLGLEN_SECRETS_KEY_FILE` still wins).
+     5. Apply with `cellglen cluster join --bundle "$BUNDLE" --dir "$DEPLOY_DIR" --update` (does not install `/etc/cellglen/vmm-helper.json` or systemd units — apply helper policy separately while drained via `cellglen host policy-apply`).
+   - **CA rotation**: distribute a combined old + new CA trust bundle out of band, restart all peers before switching leaf certificates, then remove the old CA trust after every peer verifies cleanly.
 3. **Validate & restart**:
    As the **service user**, run `doctor`:
    ```sh

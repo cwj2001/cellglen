@@ -27,7 +27,7 @@ For exact field definitions and validation rules, see the [configuration referen
 
 - **Public origin** (e.g. `https://management.example.test:8443`): HTTPS URL your SDK or CLI calls.
 - **Listener** (`listen`, e.g. `0.0.0.0:8443`): local interface/port a daemon binds.
-- **Separation**: applications only need `apiUrl`, `sandboxUrl`, CA trust, raw API key, and template ID — never node addresses, cluster role certs, or PostgreSQL DSNs (`client.json` is tutorial input, not a server config or CLI profile).
+- **Separation**: applications only need `apiUrl`, `sandboxUrl`, CA trust, raw API key, and template ID — never node addresses, cluster role certs, or PostgreSQL DSNs.
 
 ## Trace `apiUrl` to the controller
 
@@ -36,16 +36,17 @@ Management calls (`POST /v2/sandboxes`, `GET /v2/sandboxes`, `connect`, `suspend
 - **Single-host (`cellglen init`)**: writes `config/sandboxd.json` (no `nodes` or `postgresDsnFile`), local TLS certs, and `apiKeySha256` matching `client/api-key`.
 - **Multi-node (`cellglen cluster init`)**: writes `config/controller.json` (`postgresDsnFile`, `clusterId`, `controllerIdentity`, `nodes[]`), Cluster Role & Public CAs, and `client/` operator profile files.
 
-Validate deployment JSON offline without starting daemons (repeat `--node` for every configured worker; add `--gateway` if used):
+Validate deployment JSON offline without starting daemons. For a multi-node cluster, stage private `0600` copies of the controller JSON and **every** worker's JSON (plus optional gateway JSON) under distinct filenames on one validation host:
 
 ```sh
 # Single-host local mode
 cellglen config check --local --controller "$HOME/cellglen-local/config/sandboxd.json"
 
-# Multi-node cluster mode
+# Multi-node cluster mode (staged private copies on one validation host)
 cellglen config check \
-  --controller /srv/cellglen-controller/config/controller.json \
-  --node /srv/cellglen-node/config/node-agent.json
+  --controller "$CHECK_DIR/controller.json" \
+  --node "$CHECK_DIR/node-a.json" \
+  --node "$CHECK_DIR/node-b.json"
 ```
 
 > [!WARNING]
@@ -64,7 +65,7 @@ In multi-node clusters, each `node-agent` binds a private HTTPS listener (for ex
 After create, an SDK handle sends commands, files, PTY, watch, and declared application HTTP to `sandboxUrl` with `E2b-Sandbox-Id`, `E2b-Sandbox-Port`, and `X-Access-Token`:
 
 - **Controller data proxy (default)**: `sandboxUrl` equals `apiUrl`; `cellglen serve controller` relays guest I/O to the owning node.
-- **Standalone `data-gateway` (optional)**: set `sandboxUrl` to the gateway origin (e.g. `https://data.example.test:8444`). It uses `publicTls` facing clients, a separate data-only mTLS cert (`gatewayIdentity`) facing nodes, and a fixed `nodes[]` directory pinned to each node's `incarnation` — with no PG or management key, so existing handles survive controller outages.
+- **Standalone `data-gateway` (optional)**: set `sandboxUrl` (and CLI profile `dataOrigin`) to the gateway origin (e.g. `https://data.example.test:8444`). It uses `publicTls` facing clients, a separate data-only mTLS cert (`gatewayIdentity`) facing nodes, and a fixed `nodes[]` directory pinned to each node's `incarnation` — with no PG or management key, so existing handles survive controller outages. When switching an existing CLI profile to a gateway, reacquire cached handles (`sandbox connect` or `sandbox create`) while a controller is online, because cached handles enforce an exact `dataOrigin` match.
 
 ## Keep credentials separate
 

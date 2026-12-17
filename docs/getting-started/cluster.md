@@ -47,6 +47,7 @@ cellglen cluster init \
 ```
 
 - **PG TLS policy**: `strict` (default) requires `sslmode=verify-full` remotely (`sslmode=disable` allowed only for numeric loopback or a service-account-owned Unix socket). `verify-ca` also accepts `sslmode=verify-ca`; `insecure` is temporary-test only.
+- **Load-balancer SANs**: If placing controllers behind an L4 TLS-passthrough load balancer, pass repeatable `--tls-host <lb-host-or-ip>` here **and** on every `controller-bundle` call so both primary and replica certificates cover the LB hostname.
 - **State & template**: Generates CAs, controller cert, `config/controller.json`, `data/secrets.key`, operator profile under `client/`, and `cluster-state.json` (keep private; bundles omit CA private keys; joined nodes also track `bundle-manifest.json`). This example registers template `base` (unlike single-host `python`).
 
 <a id="generate-worker-bundles"></a>
@@ -78,8 +79,8 @@ Repeat for `node-b` with its UID, `--advertise`, and output path. Bundles are `0
 Adding a new public control address changes each worker's egress ceiling digest (retained local snapshots can trigger `egress_ceiling_changed_requires_drain`):
 
 1. Drain affected workers and confirm all sandboxes, retained local snapshots (after publishing needed checkpoints), and in-flight work are cleared.
-2. Update `controlAddresses` in the worker's deployment copy of `config/vmm-helper.json` (never edit `/etc/cellglen/vmm-helper.json` in place).
-3. Apply while slots are empty with `sudo cellglen host policy-apply --file /srv/cellglen-node/config/vmm-helper.json`, restart `node-agent` if the restriction persists, verify, and run `node ready` ([Configure the node ceiling](../guides/egress.md#configure-the-node-ceiling)).
+2. Copy the currently **installed** `/etc/cellglen/vmm-helper.json` to a private `0600` file (not the initial deployment copy, which may predate egress/storage edits), merge the updated `controlAddresses`, and review the full policy.
+3. Apply while slots are empty with `sudo cellglen host policy-apply --file "$POLICY_FILE"`, restart `node-agent` if the restriction persists, verify, and run `node ready` ([Configure the node ceiling](../guides/egress.md#configure-the-node-ceiling)).
 
 </details>
 
@@ -111,7 +112,7 @@ sudo cellglen host setup --dir /srv/cellglen-node --install-systemd --dry-run &&
 sudo cellglen host setup --dir /srv/cellglen-node --install-systemd
 ```
 
-Install a prebuilt `base` template at `/srv/cellglen-node/templates/base` (build with `s3fs-fuse` only for S3 `/dataset` bindings), or capture an administrator-prepared ext4 image as the **worker service user**, and verify with `doctor` before starting:
+Install a prebuilt `base` template at `/srv/cellglen-node/templates/base` (see [Build a template](../guides/templates.md#build-a-template); add `--with-s3fs` only for S3 `/dataset` bindings), or capture an administrator-prepared ext4 image as the **worker service user**, and verify with `doctor` before starting:
 
 ```sh
 cellglen doctor --dir /srv/cellglen-node
@@ -136,7 +137,7 @@ sudo cellglen service start --name node-agent --enable
 cellglen service status --name node-agent
 ```
 
-Repeat on each worker. Set any [extra catalog entries](../guides/templates.md#multiple-templates-on-one-node) before first start and match custom geometry to the controller. `node-bundle` enables `runtimeCPU` by default (same-boot daemon recovery only — see [restart and restore limits](../operations/backup-and-recovery.md#restore-node-metadata)).
+Repeat on each worker. Set any [extra catalog entries](../guides/templates.md#multiple-templates-on-one-node) before first start, keeping `templateId` (`base`) and geometry aligned with the controller. `node-bundle` enables `runtimeCPU` by default ([restore limits](../operations/backup-and-recovery.md#restore-node-metadata)).
 
 ## 4. Publish config and start the primary controller
 
@@ -182,7 +183,7 @@ cellglen template list
 
 ## 5. Optional: standalone `data-gateway`
 
-Routes commands and files directly at a separate `sandboxUrl` so existing handles survive controller outages while their lease stays valid. Confirm the gateway address is in every worker's `controlAddresses`, then bundle on the primary (after Step 4 publish) and join on the gateway host:
+Routes commands and files directly at a separate `sandboxUrl` so existing handles survive controller outages while their lease stays valid. Confirm the gateway address is in every worker's `controlAddresses`, then bundle on the primary (after Step 4 publish):
 
 ```sh
 # Primary (controller service user)
@@ -193,51 +194,28 @@ cellglen cluster gateway-bundle \
   --out "$HOME/cellglen-bundles/gateway-bundle.tar.gz"
 ```
 
-On the gateway host, create `/srv/cellglen-gateway` as the **administrator**:
+On the gateway host, follow Step 3's host-join pattern (`install -d -m 0700` for `/srv/cellglen-gateway` as administrator → transfer bundle & `cluster join` as gateway service user → `sudo host setup --install-systemd` → `doctor` → `sudo service start --name data-gateway --enable` → `service status`):
 
 ```sh
-: "${SERVICE_USER:?Set the gateway service account}"
-sudo install -d -m 0700 -o "$SERVICE_USER" -g "$(id -gn "$SERVICE_USER")" /srv/cellglen-gateway
-```
-
-As the **gateway service user**, transfer `gateway-bundle.tar.gz` into `$HOME/cellglen-bundles/` and join:
-
-```sh
-install -d -m 0700 "$HOME/cellglen-bundles"
+# Gateway service user (after admin creates /srv/cellglen-gateway and transfers the bundle)
 cellglen cluster join --bundle "$HOME/cellglen-bundles/gateway-bundle.tar.gz" --dir /srv/cellglen-gateway
-```
-
-As the **administrator**, install the systemd unit, then run `doctor` as the **gateway service user** before starting:
-
-```sh
-sudo cellglen host setup --dir /srv/cellglen-gateway --install-systemd
-```
-
-```sh
+# Administrator: sudo cellglen host setup --dir /srv/cellglen-gateway --install-systemd
 cellglen doctor --dir /srv/cellglen-gateway
-```
-
-Only after `doctor` passes, start the service as the **administrator** and verify as the **gateway service user**:
-
-```sh
-sudo cellglen service start --name data-gateway --enable
-```
-
-```sh
+# Administrator: sudo cellglen service start --name data-gateway --enable
 cellglen service status --name data-gateway
 ```
 
 - `gateway-bundle` reads registered node incarnations from PostgreSQL; if any node is still pending, regenerate after registration or pass `--node-incarnation ID=INC` (from `cellglen node list`).
-- Point clients' `apiUrl` to the controller, `sandboxUrl` to the gateway, and trust the gateway's public CA ([configuration walkthrough](configuration.md)).
+- Point SDK clients' `apiUrl` to the controller, `sandboxUrl` to the gateway, and trust the gateway's public CA ([configuration walkthrough](configuration.md)). For the CLI, update the profile's `dataOrigin` to the gateway origin and reacquire handles (`sandbox create` or `sandbox connect`) while a controller is reachable — handles cached under the old controller origin will not route through the gateway.
 
 ## 6. Optional: controller replicas (`controller-bundle`)
 
 <a id="6-optional-active-active-ha-controller-replica-controller-bundle"></a>
 
 > [!IMPORTANT]
-> **Shared vault key**: Every controller sharing a vault needs the **same original encryption key**. `controller-bundle` packages the primary's `data/secrets.key` and does **not** read `CELLGLEN_SECRETS_KEY_FILE`. If using the env override, distribute the same original key privately (`0600`, service-account-owned) and set `CELLGLEN_SECRETS_KEY_FILE` on each unit. Never generate a replacement key for an existing vault ([Secret vault key](../reference/configuration.md#secret-vault-key)).
+> **Shared vault key**: Every controller sharing a vault needs the **same original encryption key**. `controller-bundle` packages the primary's `data/secrets.key` and does **not** read `CELLGLEN_SECRETS_KEY_FILE`. If using the env override, distribute the same original key privately (`0600`, service-account-owned) and set `CELLGLEN_SECRETS_KEY_FILE` on each unit ([Secret vault key](../reference/configuration.md#secret-vault-key)).
 
-Replicas share the same PostgreSQL database and vault key with their own leaf certificate. Confirm the replica address is in every worker's `controlAddresses`, add repeatable `--tls-host` flags for any L4 load balancer hostname, and bundle on the primary as the **controller service user**:
+Replicas share the same PostgreSQL database and vault key with their own leaf certificate. Confirm the replica address is in every worker's `controlAddresses`, include any L4 load-balancer `--tls-host` SANs matching Step 1, and bundle on the primary as the **controller service user**:
 
 ```sh
 cellglen cluster controller-bundle \
@@ -248,45 +226,22 @@ cellglen cluster controller-bundle \
   --out "$HOME/cellglen-bundles/controller-replica.tar.gz"
 ```
 
-On the replica host, create directories as the **administrator** (then provision private `/srv/cellglen-secrets/pg.dsn` as the controller service user — bundles carry the path only):
+On the replica host, create `/srv/cellglen-controller` and `/srv/cellglen-secrets` (`0700`, owned by the controller service account), write the `0600` PostgreSQL DSN to `/srv/cellglen-secrets/pg.dsn` (bundles carry the path only), then join, run `host setup`, check `doctor`, and start `controller`:
 
 ```sh
-: "${SERVICE_USER:?Set the controller service account}"
-sudo install -d -m 0700 -o "$SERVICE_USER" -g "$(id -gn "$SERVICE_USER")" \
-  /srv/cellglen-controller /srv/cellglen-secrets
-```
-
-As the **replica controller service user**, transfer `controller-replica.tar.gz` into `$HOME/cellglen-bundles/` and join:
-
-```sh
-install -d -m 0700 "$HOME/cellglen-bundles"
+# Replica service user (after admin creates dirs and bundle + pg.dsn are in place)
 cellglen cluster join --bundle "$HOME/cellglen-bundles/controller-replica.tar.gz" --dir /srv/cellglen-controller
-```
-
-As the **administrator**, install the systemd unit, then run `doctor` as the **replica controller service user** before starting:
-
-```sh
-sudo cellglen host setup --dir /srv/cellglen-controller --install-systemd
-```
-
-```sh
+# Administrator: sudo cellglen host setup --dir /srv/cellglen-controller --install-systemd
 cellglen doctor --dir /srv/cellglen-controller
-```
-
-Only after `doctor` passes, start the service as the **administrator** and verify as the **replica controller service user**:
-
-```sh
-sudo cellglen service start --name controller --enable
-```
-
-```sh
+# Administrator: sudo cellglen service start --name controller --enable
 cellglen service status --name controller
 ```
 
-- **Load-balancer probe**: Probe `GET /readyz` (`200` when ready, including `admitting: false` during drain so existing sandboxes stay manageable; `503` otherwise). `GET /healthz` is liveness only, and controllers do not automate PostgreSQL or worker failover.
+- **Load-balancer probe**: Probe `GET /readyz` (`200` when ready, including `admitting: false` when all workers are draining so existing sandboxes stay manageable; `503` otherwise). `GET /healthz` is liveness only, and controllers do not automate PostgreSQL or worker failover.
 
 ## Next steps
 
+- [Your first sandbox](quickstart.md) — create and test a sandbox (use `--template base` for this walkthrough).
 - [Deployment](../operations/deployment.md) — pre-flight verification before opening external admission.
 - [Configuration walkthrough](configuration.md) — trace public origins, mTLS roles, and persistent directories.
 - [Day-two operations](../operations/day-two.md#add-or-remove-execution-nodes) — draining, adding/removing workers, and key/certificate rotation.
