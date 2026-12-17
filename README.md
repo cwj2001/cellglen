@@ -64,6 +64,6 @@ See [Architecture](docs/concepts/architecture.md) for single-host vs. cluster to
 
 - **Reference:** [CLI reference](docs/reference/cli.md) · [HTTP API](docs/reference/api.md) · [SDK compatibility](docs/reference/compatibility.md) · [Project status & limits](docs/reference/limits.md)
 - **Operations:** [Security boundaries](docs/operations/security.md) · [Day-two operations](docs/operations/day-two.md) · [Backup & recovery](docs/operations/backup-and-recovery.md)
-- **Project:** [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
+- **Project:** [Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
 
 Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
