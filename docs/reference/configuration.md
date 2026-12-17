@@ -216,9 +216,7 @@ The broker injects upstream HTTPS headers on the execution host. Static and dyna
 - **Static routes:** An operator configures `routes` entries and permits their names in the root helper's `egress.credentialRoutes` ceiling. Applications select a route with native `egress.credentialRoutes` or CLI `--credential`. A route's `secretFile` stays on the execution host.
 - **Dynamic rules:** Applications use ordinary create `network.rules` or runtime update `rules` to reference values in the controller's encrypted vault. The controller resolves references and supplies the values to the execution host for the broker session. Dynamic rules do not require a static catalog or an `egressBroker` object to use public upstreams with system trust. The node ceiling still applies. Changing a stored value does not update running sessions: replace their network policies to use the new value.
 
-Resolved dynamic credentials live only in execution-node memory. After a node restart or hibernation recovery that loses the in-memory broker session, matching broker destinations remain denied until the complete intended policy is reapplied to each affected running sandbox. Verify authenticated traffic after reapplying it.
-
-The broker injects upstream credentials on the execution host and does not insert vault values into guest configuration or snapshot metadata. An upstream response can still return an injected value to the guest, where it may be captured in RAM, files, or snapshots. Protect all captures as sensitive material.
+Resolved dynamic credentials live only in execution-node memory. After a node restart or hibernation recovery that loses the in-memory broker session, matching broker destinations remain denied until the complete intended policy is reapplied to each affected running sandbox. See [brokered credential boundaries](../operations/security.md#brokered-api-credentials) for upstream echo and capture handling.
 
 | `egressBroker` field | Requirement or default |
 | --- | --- |

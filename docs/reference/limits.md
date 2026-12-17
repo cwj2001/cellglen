@@ -16,8 +16,6 @@ CellGlen targets Linux `x86_64` execution nodes with `/dev/kvm`. Use this page t
 | Guest data | E2B SDK commands, files, PTY, and directory watch; authenticated HTTP forwarding to operator-declared guest ports. Active data streams are tied to the sandbox lease and revoked on expiry or lifecycle changes such as deletion. |
 | Operations | Per-sandbox `GET /sandboxes/{id}/metrics`, bounded diagnostic metrics, recoverable create intents, and revision-checked node drain and ready actions. |
 
-The broker injects upstream credentials on the execution host and does not insert vault values into guest configuration or snapshot metadata. An upstream response can still return an injected value to the guest, where it may be captured in RAM, files, or snapshots. Protect all captures as sensitive material.
-
 <a id="current-scope-limits--planned-work"></a>
 
 ## Current limits and planned work

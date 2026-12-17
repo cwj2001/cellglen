@@ -3,14 +3,9 @@
 Use this guide to inspect a running v0.1.0 deployment, take execution nodes out of service, and rotate credentials.
 
 **Three independent checks** govern every operational decision:
-- **Liveness**: is the daemon running and answering `/healthz` (`204`)?
+- **Liveness**: is the service running (`cellglen service status`), and for controllers and gateways, answering `GET /healthz` (`204`)?
 - **Readiness and admission**: does the controller's `/readyz` return `200`, and does its JSON report `admitting: true`? Check node leases, policy, and capacity before attributing a create failure to the controller.
 - **Data path**: can an authorized sandbox handle run commands and read files through `sandboxUrl`?
-
-<p class="docs-diagram" tabindex="0">
-  <img src="../diagrams/deployment-checks-light.svg#gh-light-mode-only" alt="Prepare identities and persistent stores, start nodes, controller and optional gateway in order, then verify liveness, admission and an owned data path before opening admission." />
-  <img src="../diagrams/deployment-checks-dark.svg#gh-dark-mode-only" alt="Prepare identities and persistent stores, start nodes, controller and optional gateway in order, then verify liveness, admission and an owned data path before opening admission." />
-</p>
 
 ## The routine observation sequence
 
@@ -34,14 +29,14 @@ cellglen template list
 
 | Question | CLI command | What to look for |
 | --- | --- | --- |
-| Is the service running? | `cellglen service status` / `GET /healthz` (`204`) | `ActiveState=active`, `SubState=running`; process liveness does not prove admission. |
+| Is the service running? | `cellglen service status` (plus `GET /healthz` `204` on controllers and gateways) | `ActiveState=active`, `SubState=running`; process liveness does not prove admission. |
 | Is cluster config in sync with PG? | `cellglen cluster status --dir <ctrl-dir>` | Published PG revision, registered nodes, policy versions, zero config drift. |
 | Is the controller ready to serve traffic? | `GET /readyz` | `200` with `ready: true`; check `admitting` separately for new placement. |
 | Can the node accept new work? | `cellglen node list -o json` | Expected `incarnation`, `leaseFresh: true`, `state: "ready"`, `accepting: true`. The default table summarizes lease and admission in `HEALTH`. |
 | What is unsettled on a node? | `cellglen diagnostics node <id>` & `diagnostics backlog --node <id>` | `available`, `admissionReasonCode`, capacity gauges, unsettled ops (missing field = unknown, not zero). |
 | What did egress & broker allow/deny? | `cellglen egress audit <sid>` (add `-o json` for full schema) | `verdict`, destination, `ruleID` (NFLOG + `broker:<route>`), `observedCount`, `persistenceAvailable`, drop/gap counts. |
 
-In multi-node clusters, node freshness is maintained by both node heartbeats and the controller's background authenticated `Info` observer (up to 8 workers, 2 s per read, sweeping every `nodeLeaseSeconds / 3`). Public diagnostic reads are strictly read-only and never trigger reconciliation or policy application.
+In multi-node clusters, node freshness is maintained by node heartbeats and the controller's background authenticated `Info` sweeps. Public diagnostic reads are strictly read-only and never trigger reconciliation or policy application.
 
 Use `GET /readyz`, not `/healthz`, for controller load-balancer readiness. It uses the controller's cached node observations. If all fresh nodes are draining, it can return `200` with `admitting: false` so existing traffic can continue. A `503` reports `configuration_superseded` or `no_eligible_nodes` (no usable fresh observation). Readiness does not establish available capacity for a particular template or that a sandbox's data path works.
 
@@ -49,9 +44,9 @@ Use `GET /readyz`, not `/healthz`, for controller load-balancer readiness. It us
 
 Run `cellglen doctor --dir "$DEPLOY_DIR"` with the role's deployment directory. It does not change cluster or sandbox state. On local and worker hosts, it creates and removes brief temporary probe files to verify filesystem permissions and reflink support. Check `arp_neighbor_table` (the IPv4 neighbor table needs at least `3 × maxInstances + 128` entries) and `port_range_overlap` (forwarded ports and unreserved slot DNS/broker ports must not collide with the host's ephemeral range). TLS material checks on controllers, workers, and gateways flag invalid or expired certificates and warn when checked certificates expire within 30 days.
 
-- `nested_kvm_density`: Keep `maxInstances <= 900` per host on nested KVM. Some cloud hypervisors can experience shadow-EPT/VMCS thrashing near 1,000 nested microVMs. Use bare-metal KVM for higher density.
-- `sudo_probe_interfaces`: Ensure `/etc/sudo.conf` sets `Set probe_interfaces false` (configured automatically by `cellglen host setup`) so `sudo` does not scan every `cgv*` host veth via `getifaddrs()` under `rtnl_lock` on each `vmm-helper` call.
-- `kvm_jail_access`: Jailed Firecracker VMM UIDs (`uidBase + slot`) open the bind-mounted `/dev/kvm` without supplementary groups. On distributions such as Ubuntu 24.04 where `udev` defaults `/dev/kvm` to `0660 root:kvm`, grant `0666` persistently with `/etc/udev/rules.d/99-kvm-cellglen.rules` (`KERNEL=="kvm", MODE="0666"`).
+- `nested_kvm_density`: Keep `maxInstances <= 900` per host on nested KVM. Some cloud hypervisors can experience severe slowdowns near 1,000 nested microVMs. Use bare-metal KVM for higher density.
+- `sudo_probe_interfaces`: Checks whether `/etc/sudo.conf` sets `Set probe_interfaces false` so `sudo` does not enumerate every `cgv*` host veth on each `vmm-helper` call. Because `/etc/sudo.conf` is host-wide, review before applying on hosts with IP-based sudoers rules; see [Host jail invariants](../getting-started/installation.md#host-jail-invariants).
+- `kvm_jail_access`: Jailed Firecracker VMM UIDs (`uidBase + slot`) open `/dev/kvm` without supplementary groups. Ensure your host permission policy (udev mode or equivalent ACLs) allows those UIDs read/write access; see [Host jail invariants](../getting-started/installation.md#host-jail-invariants).
 
 On hosts running NetworkManager, exclude CellGlen's host-side sandbox veths from NetworkManager with this rule in `/etc/NetworkManager/conf.d/99-cellglen-unmanaged.conf`. It does not disable udev processing:
 

@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 284" role="img" aria-labelledby="title description">
+  <title id="title">CellGlen v0.1.0 benchmark highlights</title>
+  <desc id="description">Selected v0.1.0 development benchmark highlights across a 104-vCPU 376 GiB bare-metal server and a 16-vCPU 31.1 GiB nested KVM host: 4,989 active microVMs with 32 MiB dirty RAM each and zero OOM kills, 206 ms median template-based sandbox creation with 28.1 creates per second at 64 concurrency, 2,592 ops per second direct exec peak across 500 VMs with zero errors up to 2,048 concurrency, and 461,892 creates over 24 hours with zero HTTP 500 responses.</desc>
+  <rect x="0.5" y="0.5" width="999" height="283" rx="14" fill="#FFFFFF" stroke="#C9D8ED"/>
+
+  <g font-family="Segoe UI,-apple-system,Helvetica Neue,Arial,sans-serif">
+    <text x="28" y="34" font-size="13" font-weight="700" letter-spacing="0.6" fill="#235CD7">BENCHMARK HIGHLIGHTS · v0.1.0 DEVELOPMENT RUNS</text>
+    <text x="972" y="34" font-size="12" text-anchor="end" fill="#586C86">104c / 376 GiB bare metal · 16c / 31.1 GiB nested KVM</text>
+    <line x1="28" y1="48" x2="972" y2="48" stroke="#C9D8ED" stroke-width="1"/>
+
+    <!-- Card 1: Active Density -->
+    <g transform="translate(28, 64)">
+      <rect width="224" height="174" rx="10" fill="#F5F8FF" stroke="#C9D8ED"/>
+      <rect x="16" y="0" width="56" height="3.5" rx="1.75" fill="#235CD7"/>
+      <text x="16" y="28" font-size="11" font-weight="700" letter-spacing="0.6" fill="#586C86">ACTIVE DENSITY</text>
+      <text x="16" y="70" font-size="32" font-weight="700" letter-spacing="-0.6" fill="#142746">4,989<tspan dx="6" font-size="12.5" font-weight="600" letter-spacing="0" fill="#235CD7">microVMs</tspan></text>
+      <rect x="16" y="86" width="192" height="6" rx="3" fill="#DCE8FF"/>
+      <rect x="16" y="86" width="182" height="6" rx="3" fill="#235CD7"/>
+      <text x="16" y="112" font-size="11.5" font-weight="600" fill="#142746">32 MiB dirty RAM/VM · 0 OOM</text>
+      <text x="16" y="132" font-size="11" fill="#586C86">94.7% of 376 GiB bare metal</text>
+      <text x="16" y="152" font-size="11" fill="#586C86">429 active · 1,000 idle (31G KVM)</text>
+    </g>
+
+    <!-- Card 2: Template Create -->
+    <g transform="translate(268, 64)">
+      <rect width="224" height="174" rx="10" fill="#F5F8FF" stroke="#C9D8ED"/>
+      <rect x="16" y="0" width="56" height="3.5" rx="1.75" fill="#235CD7"/>
+      <text x="16" y="28" font-size="11" font-weight="700" letter-spacing="0.6" fill="#586C86">TEMPLATE CREATE</text>
+      <text x="16" y="70" font-size="32" font-weight="700" letter-spacing="-0.6" fill="#142746">206<tspan dx="6" font-size="12.5" font-weight="600" letter-spacing="0" fill="#235CD7">ms median</tspan></text>
+      <rect x="16" y="86" width="192" height="6" rx="3" fill="#DCE8FF"/>
+      <rect x="16" y="86" width="90" height="6" rx="3" fill="#235CD7"/>
+      <text x="16" y="112" font-size="11.5" font-weight="600" fill="#142746">28.1 creates/s at 64 conc.</text>
+      <text x="16" y="132" font-size="11" fill="#586C86">128/128 zero 503s (25.3/s)</text>
+      <text x="16" y="152" font-size="11" fill="#586C86">Bare metal · prepared template</text>
+    </g>
+
+    <!-- Card 3: Data Plane -->
+    <g transform="translate(508, 64)">
+      <rect width="224" height="174" rx="10" fill="#F5F8FF" stroke="#C9D8ED"/>
+      <rect x="16" y="0" width="56" height="3.5" rx="1.75" fill="#235CD7"/>
+      <text x="16" y="28" font-size="11" font-weight="700" letter-spacing="0.6" fill="#586C86">DATA PLANE (500 VMs)</text>
+      <text x="16" y="70" font-size="32" font-weight="700" letter-spacing="-0.6" fill="#142746">2,592<tspan dx="6" font-size="12.5" font-weight="600" letter-spacing="0" fill="#235CD7">ops/s</tspan></text>
+      <rect x="16" y="86" width="192" height="6" rx="3" fill="#DCE8FF"/>
+      <rect x="16" y="86" width="154" height="6" rx="3" fill="#235CD7"/>
+      <text x="16" y="112" font-size="11.5" font-weight="600" fill="#142746">Direct exec peak (128 conc.)</text>
+      <text x="16" y="132" font-size="11" fill="#586C86">1,164 rt/s 64 KiB file (1,024 conc.)</text>
+      <text x="16" y="152" font-size="11" fill="#586C86">0.0% errors up to 2,048 conc.</text>
+    </g>
+
+    <!-- Card 4: Endurance & HA -->
+    <g transform="translate(748, 64)">
+      <rect width="224" height="174" rx="10" fill="#F5F8FF" stroke="#C9D8ED"/>
+      <rect x="16" y="0" width="56" height="3.5" rx="1.75" fill="#235CD7"/>
+      <text x="16" y="28" font-size="11" font-weight="700" letter-spacing="0.6" fill="#586C86">24h SOAK &amp; HA CHAOS</text>
+      <text x="16" y="70" font-size="27" font-weight="700" letter-spacing="-0.5" fill="#142746">461,892<tspan dx="6" font-size="12" font-weight="600" letter-spacing="0" fill="#235CD7">creates</tspan></text>
+      <rect x="16" y="86" width="192" height="6" rx="3" fill="#235CD7"/>
+      <text x="16" y="112" font-size="11.5" font-weight="600" fill="#142746">0 HTTP 500s · 21.2s recovery</text>
+      <text x="16" y="132" font-size="11" fill="#586C86">0 gw errs in 45s ctrl / 35s PG</text>
+      <text x="16" y="152" font-size="11" fill="#586C86">0 live sandbox rows in Postgres</text>
+    </g>
+
+    <text x="28" y="264" font-size="11.5" fill="#586C86">Separate development runs; not capacity or latency guarantees. Full tables, failure rates, and caveats in docs/operations/benchmarks.md.</text>
+  </g>
+</svg>

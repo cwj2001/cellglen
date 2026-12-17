@@ -30,7 +30,6 @@ As the controller service user, run `install -d -m 0700 "$HOME/cellglen-bundles"
 Provision the PostgreSQL URI in `/srv/cellglen-secrets/pg.dsn` as a regular `0600` file owned by the controller service user. Then initialize:
 
 ```sh
-
 cellglen cluster init \
   --dir /srv/cellglen-controller \
   --advertise 10.0.1.10:8443 \
@@ -196,37 +195,8 @@ After join succeeds, the administrator runs `sudo cellglen host setup --dir /srv
 
 Use `GET /readyz` for controller load-balancer readiness. It returns `200` when ready and `503` otherwise. A controller can return `200` with `admitting: false` during a drain so existing sandboxes can still be served. `GET /healthz` is only a process liveness check. Readiness does not configure failover for PostgreSQL or workers.
 
-## 7. Decommission a worker node (`cluster node-remove`)
-
-This example removes `node-b` and leaves `node-a` in service. The command refuses to remove the last worker. Keep `node-b` running and reachable until removal is published. Drain it, then verify there are no live sandboxes or unsettled operations and that PostgreSQL shows the node as draining:
-
-```sh
-cellglen node drain node-b --reason "decommission" --wait &&
-cellglen node sandboxes node-b &&
-cellglen diagnostics backlog --node node-b &&
-cellglen cluster status --dir /srv/cellglen-controller
-```
-
-A successful drain wait and empty sandbox and backlog listings do not prove the node is empty. `cellglen snapshot list` returns only IDs and names, and `cellglen snapshot get` does not expose the owning node; an imported checkpoint can also retain a `sourceId` from another node. On `node-b`, inspect the worker's local snapshot inventory (for example under its configured `worker.home/snapshots/` directory) alongside your operator receipts to verify the exact snapshot IDs owned by `node-b`, and stop if ownership is uncertain. Publish any needed elsewhere and confirm the committed checkpoint receipts before deleting only the verified `node-b` snapshot IDs with `cellglen snapshot delete`. Use saved checkpoint requests and continuation receipts to resolve unfinished imports and publications on `node-b`; the backlog does not list every independent publication. Do not retire the node while any outcome is unresolved.
-
-Once the checks pass, preview the removal as the controller service user:
-
-```sh
-cellglen cluster node-remove --cluster-dir /srv/cellglen-controller --node-id node-b --publish --dry-run
-```
-
-If the preview succeeds, the administrator runs `sudo cellglen service stop --name controller` to release the data-directory lock. Only after it stops, apply the removal as the controller service user:
-
-```sh
-cellglen cluster node-remove --cluster-dir /srv/cellglen-controller --node-id node-b --publish
-```
-
-The live command verifies quiescence with the registered worker before publishing the removal to PostgreSQL. Only after publication does it update local `controller.json`. The two writes are not atomic together. If the result is uncertain or the local write fails, leave the primary stopped and use `cellglen cluster status --dir /srv/cellglen-controller` to check the published revision and roster against the intended change. If PostgreSQL already has the intended roster and only the local file still lists `node-b`, repair the local file with the same `cluster node-remove` command **without** `--publish`. Do not publish from a stale configuration. If other changes were published, reconcile those before restarting.
-
-Once the local and published rosters match, start the primary with `sudo cellglen service start --name controller` and stop `node-agent` on the removed host. Regenerate `controller-bundle` for every replica and `gateway-bundle` for every standalone gateway from the updated primary. On each target, review and apply the replacement using `cluster join --update` (preview with `--update --dry-run`), preserve any host-specific settings, and restart the service before returning it to traffic. See [Day-two operations](../operations/day-two.md#restart-certificate-renewal-and-directory-refresh).
-
 ## Next steps
 
-- [Configuration walkthrough](configuration.md) — trace public origins, mTLS roles, and persistent directories.
 - [Deployment](../operations/deployment.md) — staged verification checks before opening external admission.
-- [Day-two operations](../operations/day-two.md) — diagnostics, node drain/ready, certificate renewal, and recovery.
+- [Configuration walkthrough](configuration.md) — trace public origins, mTLS roles, and persistent directories.
+- [Day-two operations](../operations/day-two.md#add-or-remove-execution-nodes) — diagnostics, node drain/ready, adding or decommissioning workers, and certificate renewal.

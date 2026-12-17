@@ -27,7 +27,7 @@ Edit the `egress` object in that copy. The example below permits TCP port `443` 
     "domains": [
       {"domain": "api.example.com", "protocol": "tcp", "ports": [[443, 443]]},
       {"domain": "*.cdn.example.com", "protocol": "tcp", "ports": [[443, 443]]},
-      {"domain": "api.openai.com", "protocol": "tcp", "ports": [[443, 443]]}
+      {"domain": "reports.example.com", "protocol": "tcp", "ports": [[443, 443]]}
     ],
     "dnsServers": ["192.0.2.53"]
   }
@@ -47,7 +47,7 @@ Verify the new policy and check `cellglen diagnostics node ID` for admission res
 
 ### Request or update egress policy
 
-Use the `python` template from the [single-host install](../getting-started/installation.md), or substitute a template configured on the deployment. For the SDK snippets, configure your bound CellGlen `client` as in the [E2B SDK examples](https://github.com/cwj2001/cellglen#use-with-official-e2b-sdks); use E2B `2.55.0`. The examples assume the controller has a default storage selection.
+Use the `python` template from the [single-host install](../getting-started/installation.md), or substitute a template configured on the deployment. For the SDK snippets, configure your bound CellGlen `client` as shown in [Your first sandbox](../getting-started/quickstart.md); use E2B `2.55.0`. The examples assume the controller has a default storage selection.
 
 **JavaScript:**
 
@@ -57,7 +57,7 @@ const sandbox = await client.Sandbox.create('python', {
   retries: 0,
 })
 try {
-  await sandbox.updateNetwork({ allowOut: ['api.openai.com'] })
+  await sandbox.updateNetwork({ allowOut: ['reports.example.com'] })
   await sandbox.updateNetwork({}) // Reset workload egress to deny.
 } finally {
   await client.Sandbox.kill(sandbox.sandboxId)
@@ -84,7 +84,7 @@ finally:
 if SID=$(cellglen sandbox create --template python --storage-mode none -o json |
   jq -er '.data.sandboxID'); then
   cellglen sandbox network set "$SID" --allow-out api.example.com
-  cellglen sandbox network set "$SID" --allow-out api.openai.com
+  cellglen sandbox network set "$SID" --allow-out reports.example.com
   cellglen sandbox network set "$SID" --clear
   cellglen -o json egress audit "$SID" --limit 25
   cellglen sandbox delete "$SID"
@@ -143,8 +143,6 @@ If audit persistence is unavailable, the node refuses new sandbox creation or re
 
 **Audit limitations:** Audit records have bounded retention and may be dropped if collection or persistence fails. Missing records do not prove no traffic occurred, and an `allow` record does not prove upstream delivery.
 
-## Source references
+## Related
 
-- Egress compiler, DNS proxy, and credential broker: [`internal/egress`](https://github.com/cwj2001/cellglen/tree/main/internal/egress), [`internal/egressdns`](https://github.com/cwj2001/cellglen/tree/main/internal/egressdns), and [`internal/egressbroker`](https://github.com/cwj2001/cellglen/tree/main/internal/egressbroker)
-- Helper enforcement and NFLOG reader: [`cmd/vmm-helper`](https://github.com/cwj2001/cellglen/tree/main/cmd/vmm-helper)
 - [Sandbox isolation and credential-brokering demo](https://github.com/cwj2001/cellglen/blob/main/examples/zero-trust-demo/README.md)

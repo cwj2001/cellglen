@@ -212,10 +212,3 @@ cellglen -o json egress audit "$SID" --limit 50
 Broker events have `kind: "broker_request"`, `verdict`, `ruleID` (such as `broker:openai` or `broker:dynamic`), and a `broker` object with non-secret request metadata. They do not include secret values, headers, query parameters, or bodies.
 
 Audit records have bounded retention and may be dropped if collection or persistence fails. Missing records do not prove no traffic occurred, and an `allow` record does not prove upstream delivery. See [egress audit storage](egress.md#audit-storage-retention-and-degradation) and the [credential-brokering demo](https://github.com/cwj2001/cellglen/blob/main/examples/zero-trust-demo/README.md).
-
-## Source references
-
-- Broker configuration and upstream TLS: [`internal/egressbroker`](https://github.com/cwj2001/cellglen/tree/main/internal/egressbroker)
-- Node broker sessions and audit: [`internal/nodeagent/egress_broker.go`](https://github.com/cwj2001/cellglen/blob/main/internal/nodeagent/egress_broker.go)
-- Guest trust configuration: [`internal/envd/broker_ca.go`](https://github.com/cwj2001/cellglen/blob/main/internal/envd/broker_ca.go)
-- Route grants and capture policy: [`internal/egress/credential.go`](https://github.com/cwj2001/cellglen/blob/main/internal/egress/credential.go)

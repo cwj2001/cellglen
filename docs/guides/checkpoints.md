@@ -80,7 +80,7 @@ On the same node, leaving the source running during restore requires capacity fo
 
 ## Security, consistency, and compatibility rules
 
-- **Sensitive data:** The broker injects upstream credentials on the execution host and does not insert vault values into guest configuration or snapshot metadata. An upstream response can still return an injected value to the guest, where it may be captured in RAM, files, or snapshots. Protect all captures as sensitive material. The committed receipt (`version`, `id`, `manifestSHA256`) contains no guest credentials.
+- **Sensitive data:** Captures contain guest RAM and private disk and may include secrets echoed by upstream services; protect all captures as sensitive material (see [brokered credential boundaries](../operations/security.md#brokered-api-credentials)). The committed receipt (`version`, `id`, `manifestSHA256`) contains no guest credentials.
 - **Compatible runtime:** Use a receiver with the captured template, matching architecture, Firecracker, guest kernel, `cellglen-envd`, and CPU, memory, and disk geometry. Use compatible host CPUs: the archive metadata checks do not prove CPU compatibility, and restore can fail on a different CPU generation.
 - **Cache space:** When disk quotas are enabled, budget for template caches, retained snapshots, and concurrent checkpoint export and download staging. `cellglen init --disk-cache-gb` sets the cache budget when disk quotas are enrolled (default `8` GiB).
 - **Process continuity:** The source and fork can both continue captured processes. Coordinate writes and other external effects in the application. Open SDK command and PTY streams do not carry over; reconnect to the relevant guest process on the restored sandbox.
@@ -231,9 +231,3 @@ cellglen snapshot delete "${SNAP_ID:?Set the ID from the successful capture}"
 - Deleting a local snapshot does not delete a published shared checkpoint.
 - v0.1.0 has no public API to delete shared checkpoints or collect unused artifacts. Operators manage S3 retention and must preserve objects needed by active or unresolved operations.
 - A delete acknowledgement is not a separate check that all host resources were released. If release is uncertain, follow [owned-resource release](../operations/troubleshooting.md#owned-resource-release-after-an-uncertain-operation).
-
-## Source contract
-
-- [Local snapshot handlers](https://github.com/cwj2001/cellglen/blob/main/internal/server/server.go) and [shared checkpoint routes](https://github.com/cwj2001/cellglen/blob/main/internal/server/checkpoints.go)
-- [Archive format & receipt schema](https://github.com/cwj2001/cellglen/blob/main/internal/checkpointstore/types.go) and [Firecracker sparse zstd export/import](https://github.com/cwj2001/cellglen/blob/main/internal/worker/fc_checkpoint.go)
-- [ForkSpec port/egress compatibility](https://github.com/cwj2001/cellglen/blob/main/internal/nodeagent/checkpoint_import.go) and [credential refresh & token rotation](https://github.com/cwj2001/cellglen/blob/main/internal/worker/lifecycle.go)

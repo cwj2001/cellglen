@@ -190,9 +190,3 @@ Save this as `$HOME/templates/example-http/manifest.json` before registering the
 | `readiness` | Required in application mode. Use `kind: "http"` with `port` (`1..65535`) and a `path` beginning with `/`, or `kind: "command"` with a `command` argv that exits `0` when ready. Do not combine the two forms. Set `timeoutSeconds` to `1..120`. |
 
 Create reports success only after the application process and its probe pass the readiness checks. A snapshot restore resumes the captured application instead of launching it again. The example binds only to guest loopback. To forward an application over CellGlen's authenticated data plane, have the service listen on the guest network interface, declare its guest port in `httpPorts`, and follow [Declared application HTTP](application-http.md).
-
-## Source contract
-
-- Template validation: [`internal/worker/fc_template.go`](https://github.com/cwj2001/cellglen/blob/main/internal/worker/fc_template.go) and [`internal/fctemplate/manifest.go`](https://github.com/cwj2001/cellglen/blob/main/internal/fctemplate/manifest.go)
-- Launch contract: [`internal/imagespec`](https://github.com/cwj2001/cellglen/tree/main/internal/imagespec) and [`internal/worker/application.go`](https://github.com/cwj2001/cellglen/blob/main/internal/worker/application.go)
-- Builder & CLI: [`internal/fctemplate`](https://github.com/cwj2001/cellglen/tree/main/internal/fctemplate), [`scripts/fc-template`](https://github.com/cwj2001/cellglen/tree/main/scripts/fc-template), [`internal/cli/template.go`](https://github.com/cwj2001/cellglen/blob/main/internal/cli/template.go)

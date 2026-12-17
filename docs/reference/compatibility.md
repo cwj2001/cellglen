@@ -52,8 +52,6 @@ The repository pins **E2B JavaScript and Python `2.55.0`**. Use Node.js **22+** 
 | Vault values | `Secret` | `Secret` / `AsyncSecret` | `/secrets` accepts values but only returns metadata. Use a deployment-bound SDK client or explicit CellGlen connection options. A rule resolved for a running sandbox uses the value from when the rule was applied. Reapply the complete policy to activate a rotated value. |
 | Static credential routes | Raw HTTP or CLI | Raw HTTP or CLI | Use native `egress.credentialRoutes` or `cellglen sandbox create --credential`. These are operator-defined routes backed by private host files, separate from the encrypted vault. |
 
-The broker injects upstream credentials on the execution host and does not insert vault values into guest configuration or snapshot metadata. An upstream response can still return an injected value to the guest, where it may be captured in RAM, files, or snapshots. Protect all captures as sensitive material. The broker returns upstream redirects to the guest rather than following them with credentials.
-
 ### Separate extensions and out-of-scope cloud surfaces
 
 | Surface | Boundary |
@@ -66,16 +64,4 @@ The broker injects upstream credentials on the execution host and does not inser
 
 <a id="observed-single-host-kvm-receipts"></a>
 
-## Single-host measurements
-
-See [benchmarks and sizing](../operations/benchmarks.md) for measured workloads and host details. Measurements are not latency or fleet-capacity guarantees.
-
-## Deployment and storage choices
-
-| Area | Behavior |
-| --- | --- |
-| Placement and readiness | Remote placement filters for template availability and fresh node observations. Controller `GET /readyz` distinguishes readiness from admission during a drain. It does not provide automated failover. |
-| Policy store | Single-host local mode can use SQLite. Multi-node mode uses PostgreSQL. Replica bundles include the shared vault key so controllers can decrypt `/secrets` entries consistently. |
-| Data gateway | The optional gateway uses data-role mTLS and pinned node identities. Existing handles can still reach their node without the controller, subject to the lease. There is no automatic relocation. |
-| Checkpoint restore | A compatible receiver needs matching Firecracker, kernel, `envd`, and VM geometry, plus the required ports and egress policy. There is no incremental transport or shared garbage collection. |
-| Upgrades | Use matching component versions and a drained maintenance window. See [upgrades](../operations/upgrades.md) and [project status](limits.md). |
+See [benchmarks and sizing](../operations/benchmarks.md) for measured workloads and [project status and limits](limits.md) for deployment constraints.

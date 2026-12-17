@@ -159,9 +159,3 @@ Check **both** the HTTP status and the envelope's `acceptance` + `state` fieldsâ
 | `accepted / gone` | `410` | `410` | Expired, cancelled, or deleted. No replacement token or lease. |
 
 The envelope may add a string `code` such as `node_capacity`, `storage_binding_missing`, `owner_unavailable`, or `journal_unavailable`. Errors that occur outside the intent protocol use the [standard error body](../reference/api.md#standard-errors-vs-protocol-envelopes) instead, with no `descriptor`, `acceptance`, or `state`. Examples include `400` for malformed input, `401` for an invalid API key, and `409` for a mismatched owner or conflicting operation.
-
-## Source contract
-
-- [Strict decoding, identity derivation, and outcome mapping](https://github.com/cwj2001/cellglen/blob/main/internal/server/create_intent.go)
-- [Read-only node acceptance/result projection](https://github.com/cwj2001/cellglen/blob/main/internal/nodeagent/create_result.go)
-- [Deterministic execution IDs](https://github.com/cwj2001/cellglen/blob/main/internal/core/execution.go)

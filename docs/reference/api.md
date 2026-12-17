@@ -27,7 +27,7 @@ X-API-KEY: <raw management API key>
 
 The key must match `apiKeySha256` or the optional `previousApiKeySha256` during rotation. The previous key remains valid until its digest is removed and every controller reloads its configuration. Missing, duplicate, or invalid keys return `401` with `{"code":401,"message":"invalid API key"}`. Cookie and Bearer-token authentication are not used for management routes.
 
-- Send `Content-Type: application/json`. Management request bodies are capped at **64 KiB**, must contain one JSON object with no unknown fields, and are bounded by the operator's `managementBodyTimeoutSeconds`.
+- Where a JSON body is supplied, send `Content-Type: application/json` and one JSON object with no unknown fields (routes such as pause and connect also accept an empty body). Management request bodies are capped at **64 KiB** and bounded by the operator's `managementBodyTimeoutSeconds`.
 - JSON responses return `Content-Type: application/json` and `Cache-Control: no-store`. `204` responses have no body.
 - Treat create, connect, restore, and resume responses as secrets—they include `envdAccessToken`.
 
@@ -119,7 +119,7 @@ Workload egress defaults to **deny**. Choose **either** the E2B selector fields 
     "mode": "allowlist",
     "rules": [{"cidr": "203.0.113.0/24", "protocol": "tcp", "ports": [[443, 443]]}],
     "domains": [{"domain": "api.example.com", "protocol": "tcp", "ports": [[443, 443]]}],
-    "credentialRoutes": ["openai"]
+    "credentialRoutes": ["upstream-api"]
   }
   ```
   Modes: `deny`, `allow`, `allowlist` (omitting `mode` defaults to `deny` when `credentialRoutes` is set without `rules`/`domains`). Cannot be combined with `allow_internet_access` or `network` (even `{}`).
@@ -283,11 +283,11 @@ Send **exactly one** of each header to `sandboxUrl` (controller proxy or standal
 
 ```http
 E2b-Sandbox-Id: <sandboxID>
-E2b-Sandbox-Port: 49983        # or an operator-declared guest httpPort
+E2b-Sandbox-Port: 49983
 X-Access-Token: <envdAccessToken>
 ```
 
-Any of these headers dispatches directly to data routing before management or health probes.
+Set `E2b-Sandbox-Port` to `49983` for `envd` or to an operator-declared guest `httpPort` (canonical decimal integer only). Any of these headers dispatches directly to data routing before management or health probes.
 
 ### `envd` target (port `49983`)
 
@@ -334,8 +334,3 @@ Neither probe requires a management key or request parameters:
 | `GET /readyz` | Controller: `200` when ready, `503` otherwise. JSON: `{ready, admitting, totalNodes, eligibleNodes, reason?}`. |
 
 Readiness uses current node observations without synchronous database or node requests. A ready controller can return `admitting: false` when all nodes are draining. When not ready, `reason` is `configuration_superseded` or `no_eligible_nodes`.
-
-## Source anchors
-
-- [Public routes and handlers](https://github.com/cwj2001/cellglen/blob/main/internal/server/server.go), [list pagination](https://github.com/cwj2001/cellglen/blob/main/internal/server/list.go), [create intents](https://github.com/cwj2001/cellglen/blob/main/internal/server/create_intent.go), [checkpoints](https://github.com/cwj2001/cellglen/blob/main/internal/server/checkpoints.go), [diagnostics](https://github.com/cwj2001/cellglen/blob/main/internal/server/diagnostics.go)
-- [Data-plane policy](https://github.com/cwj2001/cellglen/blob/main/internal/guestproxy/policy.go) and [gateway handler](https://github.com/cwj2001/cellglen/blob/main/internal/datagateway/handler.go)

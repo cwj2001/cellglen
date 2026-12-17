@@ -21,7 +21,7 @@ sudo dnf install -y ca-certificates curl e2fsprogs iproute nftables podman
 ```
 
 > [!NOTE]
-> The prebuilt `v0.1.0` Linux `amd64` archive targets `glibc 2.34+` and runs directly on Rocky Linux 9 / RHEL 9, Ubuntu 22.04/24.04, and Debian 12. On distributions with an older `glibc`, use [Build from source](#build-from-source) to compile against the host's libc. Check that the installed `nftables` and kernel support the helper's `destroy` operations; upgrade the host tooling or distribution if they do not.
+> The published `v0.1.0` Linux `amd64` release archive was compiled against `glibc 2.34`. On hosts with an older `glibc`—or if a release artifact targets a newer `glibc` than your host—use [Build from source](#build-from-source) to compile against your system libc. Check that the installed `nftables` and kernel support the helper's `destroy` operations; upgrade host tooling or the distribution if they do not.
 
 ## 1. Install the release archive
 
@@ -42,12 +42,12 @@ The installer also checks the bundled file digests. It installs `cellglen` and `
 
 ## 2. Guided bootstrap (`cellglen up`)
 
-As the administrator, set `SERVICE_USER` to the dedicated non-root runtime account. The default deployment directory is `cellglen-local` under **that account's** home, not the administrator's. Omit `--enable-disk-quota` from both commands if not enrolling quotas. Add `--with-s3fs` if you need read-only S3 `/dataset` bindings.
+As the administrator, set `SERVICE_USER` to the dedicated non-root runtime account. The default deployment directory is `cellglen-local` under **that account's** home, not the administrator's. Add `--enable-disk-quota` to both `up` commands if enrolling disk quotas (requires 34 GiB capacity on XFS or ext4), or `--with-s3fs` if you need read-only S3 `/dataset` bindings.
 
 ```sh
 : "${SERVICE_USER:?Set the dedicated CellGlen service account}"
-cellglen up --user "$SERVICE_USER" --dry-run --preset python --enable-disk-quota &&
-sudo cellglen up --user "$SERVICE_USER" --preset python --enable-disk-quota &&
+cellglen up --user "$SERVICE_USER" --dry-run --preset python &&
+sudo cellglen up --user "$SERVICE_USER" --preset python &&
 cellglen service status --name local
 ```
 
@@ -115,7 +115,7 @@ Once the checks pass and the templates are available, the **administrator** runs
 On `x86_64` Linux, use Go 1.26 or later and a C compiler for the CGO-enabled SQLite build. The release script builds the host binaries and guest daemon and packages them with the template assets and `SHA256SUMS`.
 
 ```sh
-git clone https://github.com/cwj2001/cellglen.git &&
+git clone --branch v0.1.0 --depth 1 https://github.com/cwj2001/cellglen.git &&
 cd cellglen &&
 OUT_DIR="$(mktemp -d)" &&
 bash scripts/build-release.sh --version local --out-dir "$OUT_DIR/release" &&
@@ -145,8 +145,8 @@ cellglen serve controller --version
 - **Helper policy:** `/etc/cellglen/vmm-helper.json` is root-owned with mode `0644`. Publish it with `sudo cellglen host policy-apply --file FILE` (`--initial` for initial setup), not by editing the installed file in place.
 - **Protected state mount:** `/var/lib/cellglen-vmm` is root-owned with mode `0711`, on a `nosuid,noexec` bind mount backed under a root-only `0700` parent. The host must have `fs.protected_hardlinks=1`.
 - **Delegated cgroup v2:** Delegate `cgroupRoot` to the service UID with the CPU controller enabled and a finite `cpu.max`.
-- **Scoped sudo and `sudo.conf`:** `/etc/sudoers.d/cellglen` (`0440`) grants the service user passwordless sudo only for the exact `vmm-helper` path (with `Defaults:#<uid> !fqdn, !syslog, !pam_session, !use_pty`), not `cellglen` or the build tools, and `/etc/sudo.conf` sets `Set probe_interfaces false` so `sudo` does not enumerate every `cgv*` host veth under `rtnl_lock` at high density.
-- **`/dev/kvm` jail access:** Jailed Firecracker UIDs (`uidBase + slot`) open the bind-mounted `/dev/kvm` without supplementary groups. On distributions such as Ubuntu 24.04 where `udev` defaults `/dev/kvm` to `0660 root:kvm`, install `/etc/udev/rules.d/99-kvm-cellglen.rules` containing `KERNEL=="kvm", MODE="0666"` (checked by `cellglen doctor` via `kvm_jail_access`).
+- **Scoped sudo and `sudo.conf`:** `/etc/sudoers.d/cellglen` (`0440`) grants the service user passwordless sudo only for the exact `vmm-helper` path (with `Defaults:#<uid> !fqdn, !syslog, !pam_session, !use_pty`), not `cellglen` or the build tools. By default, `host setup` also sets `Set probe_interfaces false` in `/etc/sudo.conf` so `sudo` does not probe every host interface at high sandbox density. Because `/etc/sudo.conf` is host-wide and may conflict with IP-based sudoers rules, review it first (or pass `--skip-sudoers` and manage sudoers/`sudo.conf` manually).
+- **`/dev/kvm` jail access:** Jailed Firecracker UIDs (`uidBase + slot`) open the bind-mounted `/dev/kvm` without supplementary groups. Configure an appropriate host permission policy or equivalent ACLs for those UIDs—for example, on hosts where `udev` defaults `/dev/kvm` to `0660 root:kvm`, a persistent udev rule (`/etc/udev/rules.d/99-kvm-cellglen.rules` with `KERNEL=="kvm", MODE="0666"`) or equivalent ACLs (advised by `cellglen doctor` via `kvm_jail_access`).
 
 Check `cellglen doctor` for `host_ip_forward` and, especially on hosts running Docker, `host_forward_policy`. See the [host forwarding prerequisite](../guides/egress.md#host-forwarding-prerequisite).
 
