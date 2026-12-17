@@ -1,0 +1,53 @@
+docs/concepts/architecture.md
+  s_a89da1666f69a0::t_03361836c33f49 16-17
+docs/concepts/lifecycle.md
+  s_a89da1666f69a0::t_7c9fa565e7d4c7 13-14,47-48
+docs/development/documentation.md
+  s_b46e68f9c35b43::t_d9e16d1b7935ed 66
+docs/getting-started/configuration.md
+  s_a89da1666f69a0::t_1a60799905c9f1 23-24,74-75
+docs/getting-started/quickstart.md
+  s_a89da1666f69a0::t_be83fa04b5f4ba 41-42
+docs/guides/application-http.md
+  s_a89da1666f69a0::t_92b871c63eb415 27-28
+docs/guides/checkpoints.md
+  s_a89da1666f69a0::t_bd98386d55a7ce 59-60,63-64
+docs/guides/create-intents.md
+  s_a89da1666f69a0::t_84135768eac017 7-8
+docs/guides/pty-and-watch.md
+  s_a89da1666f69a0::t_553b64a5b7327f 5-6
+docs/guides/storage.md
+  s_a89da1666f69a0::t_879e854bc19519 11-12
+docs/operations/deployment.md
+  s_a89da1666f69a0::t_25b9ca52db6931 7-8
+docs/operations/security.md
+  s_a89da1666f69a0::t_14025f5200c34c 10-11
+docs/operations/troubleshooting.md
+  s_a89da1666f69a0::t_7a7f7b9ef5af60 9-10
+docs/reference/api.md
+  s_a89da1666f69a0::t_5b4d3168b39062 63-64
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9b479167dc3dfb05d683f780ce0371f96dc3a413",
+  "prompts": {},
+  "sessions": {
+    "s_a89da1666f69a0": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7566dab8-899d-418d-acc2-15249d3817a7",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_b46e68f9c35b43": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "cdc45a48-1d4d-46f1-aa8e-45c59b4d4f4b",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
