@@ -25,11 +25,9 @@ Public management routes require **exactly one** nonempty header:
 X-API-KEY: <raw management API key>
 ```
 
-The key must match `apiKeySha256` or the optional `previousApiKeySha256` during rotation. The previous key remains valid until its digest is removed and every controller reloads its configuration. Missing, duplicate, or invalid keys return `401` with `{"code":401,"message":"invalid API key"}`. Cookie and Bearer-token authentication are not used for management routes.
-
-- Where a JSON body is supplied, send `Content-Type: application/json` and one JSON object with no unknown fields (routes such as pause and connect also accept an empty body). Management request bodies are capped at **64 KiB** and bounded by the operator's `managementBodyTimeoutSeconds`.
-- JSON responses return `Content-Type: application/json` and `Cache-Control: no-store`. `204` responses have no body.
-- Treat create, connect, restore, and resume responses as secrets—they include `envdAccessToken`.
+- **Key verification**: matches `apiKeySha256` or optional `previousApiKeySha256` during rotation (previous key stays valid until removed and every controller reloads). Missing, duplicate, or invalid keys return `401` (`{"code":401,"message":"invalid API key"}`); cookies and Bearer tokens are not used.
+- **Bodies & responses**: send `Content-Type: application/json` with a single strict JSON object (`<= 64 KiB`, bounded by `managementBodyTimeoutSeconds`; empty body allowed on routes like pause/connect). JSON replies include `Cache-Control: no-store`; `204` has no body.
+- **Handle tokens as secrets**: create, connect, restore, and resume replies include `envdAccessToken`.
 
 ### Standard errors vs. protocol envelopes
 
@@ -81,7 +79,8 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 | `POST /v1/sandboxes/{id}/storage/refresh` | Empty or `{}` | `204` (`409` if mount busy or `storageMode: "none"`) |
 | `PUT /sandboxes/{id}/network` | [Replacement network policy](#update-a-running-sandbox) | `204` for a running sandbox |
 
-Details, timeout, and delete use unversioned `/sandboxes/{id}` paths. Forks use a temporary full snapshot and create new sandbox IDs on the source node. The metrics sample contains `timestamp` (RFC3339), `timestampUnix` (seconds), `cpuCount`, `cpuUsedPct`, `memTotal`, `memUsed`, `memCache`, `diskTotal`, and `diskUsed`. Fleet-wide `GET /sandboxes/metrics` returns `501`.
+- Details, timeout, and delete use unversioned `/sandboxes/{id}` paths; forks capture a temporary full snapshot and create new IDs on the source node.
+- Metrics samples return `timestamp` (RFC3339), `timestampUnix`, `cpuCount`, `cpuUsedPct`, `memTotal`, `memUsed`, `memCache`, `diskTotal`, and `diskUsed`. Fleet-wide `GET /sandboxes/metrics` returns `501`.
 
 ### Create request
 
@@ -149,19 +148,18 @@ egress: object             effective policy and digest
 
 `POST /sandboxes/{id}/timeout` and `POST /v2/sandboxes/{id}/connect` (with `timeout`) are **extend-only** journal commits: `endAt = max(endAt, now + timeout)`. A shorter deadline succeeds without changing `endAt`. `maxTimeoutSeconds` caps each requested timeout, not total elapsed time since creation. A fresh request for an expired or removed sandbox returns `404`.
 
-- For `/timeout` or an explicit-timeout connect to an already-running sandbox, save a single `X-CellGlen-Operation-ID` (`1..200` characters from `[A-Za-z0-9_.:-]`) with the sandbox ID and timeout before sending. Replaying with the same inputs reuses the recorded lease result; changing the timeout under the same ID returns `409`. A historical `/timeout` success can replay as `204` after expiry or removal; it neither revives the sandbox nor proves it still exists. Connect still checks current descriptor availability.
-- Connect that resumes a sandbox uses the suspension format instead: `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`. Use this narrower format if the sandbox might be suspended. The same format applies to the optional header on `/pause`.
-- On these operation paths the server generates an ID when omitted and echoes the chosen ID in `X-CellGlen-Operation-ID`. A no-timeout connect to an already-running sandbox does not record an operation.
-- On explicit-timeout `connect`, `X-CellGlen-Lifetime-Outcome: succeeded` records authoritative lease extension separately from descriptor availability.
-- Confirmed extensions re-arm active HTTP/Connect streams to the new `endAt`; ambiguous commits revoke active streams rather than extending them.
+- **Running `/timeout` or running `connect`**: persist one `X-CellGlen-Operation-ID` (`1..200` chars from `[A-Za-z0-9_.:-]`) with the sandbox ID and timeout before sending. Replays reuse the recorded result; changing `timeout` under the same ID returns `409`.
+- **Historical replay caveat**: a recorded `/timeout` can replay `204` after expiry/removal without reviving the sandbox or proving it still exists; `connect` always rechecks current descriptor availability.
+- **Resume / pause format**: `connect` resuming a suspended sandbox (and optional `/pause` header) uses the narrower pattern `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$` — use this format whenever the sandbox may be suspended.
+- **Server echo & stream re-arming**: omitted IDs are server-generated and echoed in `X-CellGlen-Operation-ID` (no-timeout running `connect` records no op). Explicit-timeout `connect` sets `X-CellGlen-Lifetime-Outcome: succeeded` separately from descriptor readiness. Confirmed extensions re-arm active streams; ambiguous commits revoke them.
 
 ### Explicit suspension and same-identity resume
 
 Both routes require `X-API-KEY` and a caller-persisted `operationID` matching `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`. Choose a fresh ID for each distinct operation:
 
-- `POST /v1/sandboxes/{id}/suspend` with `{"level": "resident" | "hibernate" | "remote", "operationID": "..."}` transitions to `paused`, `hibernated`, or `remote-hibernated`.
-- `POST /v1/sandboxes/{id}/resume` with `{"operationID": "..."}` resumes the **same** SID, `envdAccessToken`, owner, port set, and original `endAt` (never extends the lease).
-- Management `connect` also resumes these states and returns `201`. Without a timeout it preserves the lease; an explicit timeout can extend it after resume. Expired sandboxes cannot be revived. Ordinary data-plane requests never wake a suspended sandbox. Unsupported remote suspension returns `501` when the execution node confirms it did not accept the operation.
+- `POST /v1/sandboxes/{id}/suspend`: `{"level": "resident" | "hibernate" | "remote", "operationID": "..."}` transitions to `paused`, `hibernated`, or `remote-hibernated` (unsupported remote returns `501` on confirmed nonacceptance).
+- `POST /v1/sandboxes/{id}/resume`: `{"operationID": "..."}` resumes the **same** SID, token, owner, port set, and original `endAt` (never extends the lease).
+- **Management `connect` resume**: resumes suspended states (`201`), preserving `endAt` unless an explicit `timeout` extends it. Expired sandboxes cannot be revived, and data-plane traffic never wakes suspended sandboxes.
 
 ### Details and list
 
@@ -211,7 +209,8 @@ The vault is write-only with respect to values. Each metadata record contains `s
 | `POST /secrets/{secretID}` | `{value, metadata?}`; omitting `metadata` preserves it, `metadata: {}` clears it | `200` metadata with a new `currentVersion` |
 | `DELETE /secrets/{secretID}` | No body | `204` |
 
-Names are normalized to lowercase. Values must be nonempty UTF-8, at most 16 KiB, without NUL. Invalid input returns `400`, missing secrets return `404`, and duplicate names return `409`. The cap is 1,000 live secrets; exceeding it returns `409` with `error_code: "secret_limit_reached"` alongside `code` and `message`. Store failures can return `500`, or `503` if the vault is unavailable.
+- **Validation & limits**: names normalize to lowercase; values must be nonempty UTF-8 (`<= 16 KiB`, no NUL). Limit is `1,000` live secrets (excess returns `409` with `error_code: "secret_limit_reached"`).
+- **Errors**: `400` invalid input, `404` missing, `409` duplicate name, `500`/`503` store error or unavailable vault.
 
 ## Create-intent protocol
 
@@ -223,8 +222,8 @@ Names are normalized to lowercase. Values must be nonempty UTF-8, at most 16 KiB
 Constraints:
 - `owner`: `{nodeId, incarnation, generation: 1}`. Scope is `(version, clusterId, nodeId, incarnation, generation, key)`.
 - `key`: `1..128` chars from `[A-Za-z0-9._~-]`; `clusterId`: `1..256` bytes.
-- `spec`: requires explicit `templateID`, `storageBindingID`, and `timeout` (`1..maxTimeoutSeconds`). Optional: `metadata`, `envVars`, `allow_internet_access`, and `network` with `allowOut`, `denyOut`, or `allowPublicTraffic: false`; alternatively use native `egress`. Create intents do not extract dynamic `network.rules`; those rules are rejected. `storageMode`, `volumeMounts`, and pause overrides are not accepted.
-- Field names are case-sensitive; duplicate/unknown fields and null `owner`/`spec` are refused.
+- `spec` requires explicit `templateID`, `storageBindingID`, and `timeout` (`1..maxTimeoutSeconds`), plus optional `metadata`, `envVars`, and E2B (`allow_internet_access`, `network` without `rules`) or native `egress`.
+- Dynamic `network.rules`, `storageMode`, `volumeMounts`, and pause overrides are rejected; keys are case-sensitive with no duplicate/unknown fields or null `owner`/`spec`.
 
 Envelope: `{version, descriptor, operationId, sandboxID, acceptance, state, code?, expiresAt?, sandbox?}`. See [create intents](../guides/create-intents.md#reading-acceptance-and-state-together) for the complete status table.
 
@@ -302,9 +301,8 @@ Optional Basic `Authorization` selects the guest username (empty password, `<=12
 
 ### Declared application HTTP (`httpPorts`)
 
-When a node's immutable `httpPorts` includes a guest port (e.g., `8080`), set `E2b-Sandbox-Port: 8080`. The relay strips platform headers (`E2b-Sandbox-Id`, `E2b-Sandbox-Port`, `X-Access-Token`, `X-API-KEY`, node authority headers), rewrites `Host`, and forwards application method, path, query, and `Authorization` to the guest. `CONNECT` and HTTP `Upgrade` (WebSocket) are refused (`403`).
-
-Active HTTP/Connect streams on both targets follow the committed lease (`endAt`) and are revoked on expiry, deletion, capture, suspension, storage refresh, an ambiguous lease extension, or a network integrity failure. Data-plane requests never auto-resume a sandbox.
+- When a node's immutable `httpPorts` includes a guest port (e.g. `8080`), set `E2b-Sandbox-Port: 8080`. The relay strips platform headers (`E2b-Sandbox-Id`, `E2b-Sandbox-Port`, `X-Access-Token`, `X-API-KEY`, node authority headers), rewrites `Host`, and preserves application `Authorization`. `CONNECT` and HTTP `Upgrade` (WebSocket) return `403`.
+- Active HTTP/Connect streams on both `envd` and app targets follow committed `endAt` and close on expiry, delete, capture, suspension, storage refresh, ambiguous lease commits, or network integrity failures. Data requests never wake suspended sandboxes.
 
 ## Internal operator and transport routes
 

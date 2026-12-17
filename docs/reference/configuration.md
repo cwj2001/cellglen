@@ -6,10 +6,10 @@ The [configuration walkthrough](../getting-started/configuration.md) maps the SD
 
 Prepare deployment inputs in [installation](../getting-started/installation.md), then start services per [deployment](../operations/deployment.md).
 
-- **Coordinated examples**: [controller](https://github.com/cwj2001/cellglen/blob/main/docs/examples/controller.example.json), [node](https://github.com/cwj2001/cellglen/blob/main/docs/examples/node.example.json), and optional [gateway](https://github.com/cwj2001/cellglen/blob/main/docs/examples/gateway.example.json) form one remote static-template, explicit-no-binding profile — substitute inputs per the [walkthrough checklist](../getting-started/configuration.md#assemble-the-coordinated-first-run-profile). Do not mix addresses with the separate canonical [node-agent](https://github.com/cwj2001/cellglen/blob/main/operations/node-agent.example.json) and [data-gateway](https://github.com/cwj2001/cellglen/blob/main/operations/data-gateway.example.json) examples.
-- **Reading the tables**: field names match the Go config structs (including exported names in `checkpointStore`). Omitted numeric fields default to zero and fail validation unless a default is documented; validation ceilings are not host sizing recommendations. Omitted optional subsystems stay inactive unless required by existing persisted state.
-- **Helper policy (`egress`)**: accepted only in root-owned `/etc/cellglen/vmm-helper.json`, never in service JSON ([Egress policy](../guides/egress.md)).
-- **Required `managementBodyTimeoutSeconds`**: example files intentionally set `0` (an invalid placeholder) — replace it with a positive whole-second allowance on both controller and HTTP-serving nodes before loading.
+- **Coordinated examples**: [controller](https://github.com/cwj2001/cellglen/blob/main/docs/examples/controller.example.json), [node](https://github.com/cwj2001/cellglen/blob/main/docs/examples/node.example.json), and optional [gateway](https://github.com/cwj2001/cellglen/blob/main/docs/examples/gateway.example.json) form one remote static-template, explicit-no-binding profile ([walkthrough checklist](../getting-started/configuration.md#assemble-the-coordinated-first-run-profile)). Keep their addresses separate from the standalone [node-agent](https://github.com/cwj2001/cellglen/blob/main/operations/node-agent.example.json) and [data-gateway](https://github.com/cwj2001/cellglen/blob/main/operations/data-gateway.example.json) examples.
+- **Defaults & ceilings**: field names match Go structs (including capitalized keys in `checkpointStore`). Omitted numeric fields default to zero and fail validation unless a default is noted; validation ceilings are not host sizing recommendations.
+- **Helper policy (`egress`)**: configured only in root-owned `/etc/cellglen/vmm-helper.json`, never in service JSON ([Egress policy](../guides/egress.md)).
+- **Required `managementBodyTimeoutSeconds`**: public examples set `0` intentionally — replace it with a positive whole-second value on both controller and HTTP-serving nodes.
 
 ## Files, loading and startup
 
@@ -19,9 +19,8 @@ Prepare deployment inputs in [installation](../getting-started/installation.md),
 | Remote node | `cellglen serve node-agent -config /absolute/private/node.json` | One JSON object with no unknown fields; nonsymlink regular `0600` file owned by the effective UID, with a single link; reader limited to 2 MiB |
 | Optional data gateway | `cellglen serve gateway -config /absolute/private/gateway.json` | One JSON object with no unknown fields; nonsymlink regular `0600` file owned by the effective UID, with a single link; at most 2 MiB |
 
-Keep configuration files and their parent directories private, even where a loader performs fewer ownership checks. Use owned `0700` state directories and regular `0600` key and credential files, without symlinks or hardlinks. Keep controller startup errors private too: entry points do not all sanitize configuration and native errors in the same way.
-
-**Starting a service changes state.** Construction can claim persistent ownership, recover accepted work and start expiry. Service entrypoints provide exclusive offline `--version`/`-version`; unknown VCS facts remain unknown. There is no `--check-config` or `--ready` mode. Use [upgrade checks](../operations/upgrades.md) and [troubleshooting](../operations/troubleshooting.md), not startup as a parser probe.
+- **Permissions**: keep config files, parent dirs, and startup logs private (`0700` state dirs, nonsymlink single-link `0600` key/credential files).
+- **Startup mutates state**: starting a service can claim persistent ownership, recover accepted work, and run expiry. Use `cellglen config check` (never startup) to validate JSON; service binaries support `--version`/`-version` offline.
 
 ### Offline JSON and consistency checks
 
@@ -66,39 +65,19 @@ cellglen config check \
 
 ## Management JSON input allowance
 
-`managementBodyTimeoutSeconds` is required independently on the controller and
-each HTTP-serving node. Valid values are whole seconds in `1..9223372036` (the
-representable Go duration range); this ceiling is not an operational
-recommendation. There is no numeric default and no fallback to header, idle,
-sandbox-lifetime, diagnostic or native-operation timeouts. Select the allowance
-for the deployment's management request size and network conditions.
+`managementBodyTimeoutSeconds` is required independently on the controller and every HTTP-serving node (`1..9223372036` whole seconds; no default or fallback). `cellglen init` and `cellglen cluster` populate a valid positive value automatically.
 
-The clock starts when the management decoder begins reading, and includes the
-first JSON value, the single-value check and final HTTP framing/EOF. Existing
-unknown-field and byte checks remain: 64 KiB at the controller, 2 MiB for private
-node commands. Incomplete input, slow fragments and withheld EOF are refused
-before dispatch. Existing authentication ordering is unchanged. Public routes
-retain their endpoint-specific `400` rejection; private commands retain
-`invalid_request` with cleanup confirmed and no native start/pending claim.
-Raw decoder errors and request contents are not returned or logged.
+- **Scope**: bounds pre-dispatch reading of management JSON bodies (`64 KiB` max at controller, `2 MiB` at private node commands). It is **not** a command-execution or response deadline and does not apply to guest data forwarding.
+- **Offline/in-process exception**: an in-process `NewLocal` adapter or offline node config without `listen` may omit it, but HTTP startup always requires a positive value.
 
-Successful ingestion clears the actual HTTP read deadline **before** operation
-acceptance. Failure cannot fall through to dispatch, including unsupported or
-failed deadline arm/reset controls. Failed HTTP/1 input closes that connection and
-keeps unread-body finalization bounded; successful keepalive requests do not
-inherit a stale deadline. HTTP/2 deadlines affect the input stream, not sibling
-requests. Middleware embedding these handlers must expose native response
-controls, directly or through `Unwrap`.
+<details>
+<summary>HTTP framing, deadline reset, and middleware rules</summary>
 
-This policy is not a command-execution or response deadline and adds no shared
-server write timeout. Guest command, file and application data forwarding is
-excluded. An accepted operation's cancellation, lost reply and UNKNOWN
-responsibility remain unchanged; a missing reply is not evidence of nonexecution.
+- **Pre-dispatch enforcement**: the timer covers decoding the first JSON value, the single-value check, and final HTTP EOF. Incomplete/slow inputs fail before dispatch (`400` on public routes; `invalid_request` on private commands with no native start) without returning or logging raw decoder errors or bodies.
+- **Deadline reset**: successful ingestion clears the HTTP read deadline before operation acceptance so keep-alive requests never inherit stale deadlines. Failed HTTP/1 reads close that connection; HTTP/2 deadlines scope only to the input stream.
+- **Middleware & uncertainty**: wrapping middleware must expose native response controls (directly or via `Unwrap`); failed deadline controls never fall through to dispatch. Post-acceptance cancellation, lost replies, and `UNKNOWN` semantics remain unchanged.
 
-An in-process non-HTTP `NewLocal` node adapter needs no allowance. A node config
-with no `listen` may omit it for offline observation; that exception cannot start
-an HTTP server. Network construction/startup requires a valid positive setting
-(`cellglen init` and `cellglen cluster` populate a valid positive value automatically).
+</details>
 
 
 <a id="controller-server-config"></a>
@@ -202,12 +181,11 @@ The controller learns and pins the incarnation of an initialized node; you do no
 
 ## Egress credential broker
 
-The broker injects upstream HTTPS headers on the execution host. Static and dynamic rules can coexist, but use different sources and grants:
+The host broker injects approved upstream HTTPS headers on the execution node ([request flow](../guides/credentials.md), [network updates](api.md#update-a-running-sandbox)):
 
-- **Static routes:** An operator configures `routes` entries and permits their names in the root helper's `egress.credentialRoutes` ceiling. Applications select a route with native `egress.credentialRoutes` or CLI `--credential`. A route's `secretFile` stays on the execution host.
-- **Dynamic rules:** Applications use ordinary create `network.rules` or runtime update `rules` to reference values in the controller's encrypted vault. The controller resolves references and supplies the values to the execution host for the broker session. Dynamic rules do not require a static catalog or an `egressBroker` object to use public upstreams with system trust. The node ceiling still applies. Changing a stored value does not update running sessions: replace their network policies to use the new value.
-
-Resolved dynamic credentials live only in execution-node memory. After a node restart or hibernation recovery that loses the in-memory broker session, matching broker destinations remain denied until the complete intended policy is reapplied to each affected running sandbox. See [brokered credential boundaries](../operations/security.md#brokered-api-credentials) for upstream echo and capture handling.
+- **Static routes**: operator defines `routes[]` here and allows route names in `/etc/cellglen/vmm-helper.json` (`egress.credentialRoutes`); apps grant them via native `egress.credentialRoutes` or `--credential`.
+- **Dynamic vault rules**: apps reference `/secrets` entries via `network.rules` or live `PUT /sandboxes/{id}/network` (no `egressBroker` object required for standard public HTTPS upstreams; node ceiling still applies).
+- **RAM-only dynamic sessions**: updating `/secrets` does not alter running sandboxes — reapply the full network policy. After a restart or hibernation loss that clears worker RAM, brokered destinations fail closed until reapplied ([security boundaries](../operations/security.md#brokered-api-credentials)).
 
 | `egressBroker` field | Requirement or default |
 | --- | --- |
@@ -265,108 +243,65 @@ See the source for [pool rules](https://github.com/cwj2001/cellglen/blob/main/in
 { "mode": "queue", "maxQueued": 128, "maxWaitSeconds": 30 }
 ```
 
-`mode` is `queue` (default) or `reject`. Omitting the entire object selects
-`maxQueued = max(1, min(10000, 8 * (capacityCPUMilli / startupCPUMilliPerVCPU)))`,
-with integer division, computed and fixed when the process opens the pool. This is eight
-waves of the node's one-vCPU startup demand. The pool is shared by templates
-with different vCPU counts; admission uses
-each start's declared vCPU demand. Capacity changes after opening do not resize
-this bound. An explicit object requires `maxQueued` in `0..10000`; queue mode
-requires a positive value. `maxWaitSeconds` defaults to `30` and must be `1..300`.
+| Field | Default / range | Behavior |
+| --- | --- | --- |
+| `mode` | `queue` (default) or `reject` | `queue` holds bounded FIFO starts when startup CPU headroom is temporarily full; `reject` closes advertised admission immediately with fast `503`. |
+| `maxQueued` | Auto `max(1, min(10000, 8 * floor(capacityCPUMilli / startupCPUMilliPerVCPU)))` when object omitted; explicit `0..10000` (`> 0` for `queue`) | Computed once when the pool opens; excess requests return clean pre-native `503` (`NotAccepted`) so controllers can try another node. |
+| `maxWaitSeconds` | `30` (`1..300`) | Maximum queue wait before clean `503` refusal (caller/operation deadlines may end earlier). |
 
-Queue mode keeps the node accepting while CPU headroom is temporarily exhausted,
-provided fewer than `maxQueued` startup requests are waiting and the memory,
-slot, freshness and other admission gates allow it. The FIFO queue is bounded;
-an already-full queue or a wait longer than `maxWaitSeconds` is a clean pre-native
-refusal (HTTP **503**, NotAccepted), with no resource claim or native creation.
-The controller can try another node. Queued work starts when resources permit.
-This reduces transient 503s at the cost of additional queue latency up to
-`maxWaitSeconds` (in addition to startup itself); caller/operation deadlines may
-end a request earlier.
+<details>
+<summary>Queue admission, reject mode, and capacity-v1 placement ranking</summary>
 
-Reject mode closes advertised admission when CPU headroom is below one start's
-demand, giving fast HTTP **503** when no accepting node exists; clients retry.
-Acquire retains FIFO waiting for admission races in this mode, subject to the
-existing operation deadline rather than the queue-mode bounds.
+- **Queue safety**: queueing never bypasses memory, slot, freshness, or other safety gates, and never admits a demand above total node CPU capacity.
+- **Reject mode**: closes advertised admission when CPU headroom is below one start's demand; acquire still uses FIFO waiting for concurrent admission races bounded by the operation deadline.
+- **`capacity-v1` ranking**: nodes advertise `startupOverflowMode`, `startupOverflowMaxQueued`, and `waiting`. Controllers rank immediate CPU fit ahead of queue-only fit before considering tier, pressure, or outstanding work.
 
-Capacity-v1 advertises required `startupOverflowMode`,
-`startupOverflowMaxQueued` and `waiting` values. The controller prefers immediate
-headroom but can select a queue-accepting node without CPU headroom. An
-immediate CPU fit ranks ahead of any queue-only fit, before the
-preferred/nonpreferred tier, aggregate CPU/RAM pressure and outstanding work. Queueing
-never bypasses memory, slot or other safety gates, nor admits a CPU demand above
-the node's total capacity.
+</details>
 
 ### Optional `nodeResources.runtimeCPU`
 
-This policy requires a preexisting, exclusively operator-delegated cgroup-v2
-workload domain. The application does not enable controllers, move management
-processes, change ancestor limits or provision host services. Management must
-remain outside the workload domain. The supported layout uses the canonical
-`/sys/fs/cgroup` mount with physical mount root `/`; nested mounts on either
-accounting chain and hidden/ambiguous hierarchies are refused.
+Enforces per-sandbox running CPU limits inside an operator-delegated cgroup-v2 workload subtree (management processes must stay outside this subtree; canonical `/sys/fs/cgroup` root `/` only).
 
 | Field | Requirement |
 | --- | --- |
-| `root` | Canonical absolute workload-domain path; CPU controller enabled for children, no resident management processes, finite parent `cpu.max`. |
-| `quotaUS` | Explicit per-run CPU-time ceiling in microseconds, at least `1000` and at most signed 64-bit maximum. Its quota/period ratio cannot exceed the parent ratio. |
-| `periodUS` | Explicit period in microseconds, `1000..1000000`. No default. |
-| `weight` | Explicit relative CPU share, `1..10000`. Neither weight nor quota establishes an absolute baseline entitlement. |
+| `root` | Canonical absolute delegated workload subtree (must match `vmm-helper.json` `cgroupRoot`); CPU controller enabled for children, finite parent `cpu.max`, no management processes. |
+| `quotaUS` | Per-run CPU ceiling in microseconds (`>= 1000`, `<= int64 max`); `quotaUS / periodUS` cannot exceed parent ratio. |
+| `periodUS` | Period in microseconds (`1000..1000000`, no default). |
+| `weight` | Relative CPU share (`1..10000`); neither weight nor quota establishes an absolute floor. |
 
-Enrollment requires a fresh or drained pool and writes a CPU-aware version-2
-policy into the **existing** resource database. Its schema is checkpointed before
-group creation; legacy readers and reopening without `runtimeCPU` refuse that
-state. Root boot/device/inode, original database/lock identities and CPU policy
-are immutable. Do not clear configuration, copy receipts, delete ledger rows or
-rename state directories to bypass a refusal. A new pool does not release
-previously reserved resources.
-
-Automatic reopening is limited to a process restart within the same boot while
-the original delegated root still exists. Host reboot, root recreation or changed
-policy refuses startup; those cases are not automatically re-enrolled or settled.
-Preserve the original journal, resource ledger and runtime directory. If the
-original state cannot reopen, recover workloads on a separately provisioned
-compatible node from committed checkpoints. Do not create a new pool over
-outstanding reservations.
-
-An uncertain launch does not release resources. Release requires the original VMM to exit and its CPU group to be empty and removed.
-
-The helper's `cgroupRoot` must match `nodeResources.runtimeCPU.root`, and that dedicated workload subtree must be delegated to the service UID with the CPU controller enabled and a finite `cpu.max`. The privileged `vmm-helper` handles placing Firecracker processes into per-sandbox workload cgroups; network helper commands remain in the management cgroup.
+- **Immutable enrollment & same-boot recovery**: enroll only on a fresh or drained pool; policy and root identity are immutable once written. Automatic reopening works **only** across same-boot daemon restarts while the delegated root persists — host reboots or root recreation refuse startup (recover workloads on a fresh node from committed checkpoints; never delete/rename state dirs to bypass refusal).
+- **Release & helper delegation**: uncertain launches hold resources until the VMM exits and its cgroup is removed. `vmm-helper` places Firecracker VMMs into per-sandbox workload cgroups while keeping network helpers in the management cgroup.
 
 ### Optional `nodeResources.disk`
 
-Enrolls hard per-sandbox private disk byte and guest ext4 inode ceilings alongside atomic node-wide physical disk byte, host inode and host cache-budget admission in `NodeResources`. There are no inferred defaults or RAM-derived disk percentages: every field below must be explicitly configured when `disk` is present.
+Enrolls hard per-sandbox private disk byte and guest ext4 inode ceilings alongside atomic node-wide physical disk, host inode, and cache-budget admission. Every field below is required when `disk` is present (no RAM-derived defaults; when omitted, `diagnostics` lists `"disk"` under `capacity.unsupported`):
 
 | Field | Requirement |
 | --- | --- |
-| `root` | Canonical absolute backing storage directory (not `/`) on a supported local Linux filesystem with finite `statfs` blocks and inodes (`xfs`, `ext4`, or `tmpfs`). Unsupported/network/FUSE/stacked/dynamic-inode filesystems are refused. Worker `home` (and `nodeagent.stateDir` when `checkpointStore` is configured) must reside on the same backing filesystem as `root`. |
-| `poolBytes` | Positive aggregate private CoW disk byte ceiling for admitted sandboxes. |
-| `headroomBytes` | Positive physical free-space headroom `H` held outside ordinary admission. |
-| `recoveryReserveBytes` | Separate positive physical recovery reserve `E` for journals, settlement and cleanup; ordinary work cannot borrow it. |
-| `inodePool` | Positive aggregate host inode ceiling for admitted sandboxes. |
-| `headroomInodes` | Positive host free-inode headroom `H` held outside ordinary admission. |
-| `recoveryReserveInodes` | Separate positive host recovery inode reserve `E`. |
-| `maxSandboxDiskBytes` | Positive MiB-aligned per-sandbox raw `rootfs.ext4` byte ceiling, at most `poolBytes`. |
-| `maxSandboxInodes` | Positive per-sandbox guest ext4 inode ceiling (`1..4294967295`), verified directly against `rootfs.ext4`'s ext4 superblock `s_inodes_count`. |
-| `perSandboxHostInodes` | Explicit worst-case host inode envelope reserved per sandbox, at least `16` and at most `inodePool`. |
-| `cacheBudgetBytes` | Positive aggregate byte ceiling for host-side template caches, local snapshots/captures/imports, and checkpoint staging copies. |
-| `cacheBudgetInodes` | Positive aggregate host inode ceiling for host-side caches, snapshots and staging copies. |
+| `root` | Canonical absolute backing directory (not `/`) on local `xfs`, `ext4`, or `tmpfs` (network/FUSE/dynamic-inode FS refused). Worker `home` (and `nodeagent.stateDir` with `checkpointStore`) must share this filesystem. |
+| `poolBytes`, `headroomBytes`, `recoveryReserveBytes` | Positive CoW sandbox byte ceiling, free-space headroom `H`, and separate recovery reserve `E` (ordinary admission cannot borrow `E`). |
+| `inodePool`, `headroomInodes`, `recoveryReserveInodes` | Positive host inode pool, free-inode headroom `H`, and separate recovery reserve `E`. |
+| `maxSandboxDiskBytes`, `maxSandboxInodes` | Positive MiB-aligned raw `rootfs.ext4` byte cap (`<= poolBytes`) and ext4 superblock `s_inodes_count` cap (`1..4294967295`). |
+| `perSandboxHostInodes` | Explicit worst-case host inodes reserved per sandbox (`16..inodePool`). |
+| `cacheBudgetBytes`, `cacheBudgetInodes` | Positive aggregate byte and host-inode caps for template caches, local snapshots, and checkpoint staging (no auto-eviction). |
 
-**Admission and recovery:**
+- **Immutable enrollment**: enroll on a fresh/drained pool; reopening without `disk`, shrinking recorded pools/caches, or swapping the backing mount is refused. Backing FS shrinkage reports `disk_limit_shrank` and fences admission.
+- **Atomic & worst-case accounting**: every template load/start/restore verifies raw `rootfs.ext4` size and ext4 superblock inodes before admission, commits CPU/RAM/disk/inodes in one SQLite transaction, and retains worst-case commitments across `resident`/`unknown`/`deleting` phases until `ConfirmAbsent`.
 
-- Enrollment requires a fresh or drained resource pool. Reopening it without `disk`, shrinking recorded pools or cache budgets, or replacing the backing directory or mount is refused. Existing reservations remain in place.
-- `NodeResources` pins `O_NOFOLLOW` directory descriptors for both `disk.root` and `stateDir` and verifies `(dev, ino, fsid, fs_type)` on every sample. Paths sharing a backing filesystem share one physical budget (`poolBytes + cacheBudgetBytes <= totalBytes - headroomBytes - recoveryReserveBytes`); when `stateDir` is on a separate filesystem, its free bytes and inodes must remain at or above `recoveryReserveBytes` and `recoveryReserveInodes`.
-- Every Firecracker template load, fresh start, restore and checkpoint import inspects the actual regular `rootfs.ext4` image (`O_NOFOLLOW`) to verify raw length (`diskSizeMB * 1 MiB <= maxSandboxDiskBytes`), valid ext4 superblock geometry fitting the raw device, and `s_inodes_count <= maxSandboxInodes` before acquiring resources or starting a VMM.
-- Sandbox admission atomically checks CPU, RAM, disk bytes (`available - H - E - sum(U) >= demand` and `poolBytes - committed >= demand`) and host inodes in one SQLite transaction, refusing immediately before overcommit. CoW sandbox commitments retain full worst-case private bytes and host inodes through `resident`, `unknown` and `deleting` phases (including across restarts and under `measured-headroom` RAM) until `ConfirmAbsent` proves VM and disk-directory absence.
-- Host-side template caches, local captures/imports and checkpoint export/download staging are bounded by `cacheBudgetBytes` and `cacheBudgetInodes` with no automatic eviction; unsettled/UNKNOWN cache operations retain full worst-case promises across restarts until proven absent.
-- When `nodeResources.disk` is enrolled, `diagnostics.Capacity` removes `"disk"` from `unsupported`, populates `capacity.disk`, emits `sandbox_node_bound_supported{bound="disk"} 1` and `sandbox_node_disk_*` gauges (omitted when partial/stale), and projects `placement.capacity.values.disk` for `capacity-v1` placement filtering and pressure ranking. Backing filesystem shrinkage below persisted pools reports `disk_limit_shrank` and fences new admission.
+<details>
+<summary>Descriptor pinning, shared-filesystem budget, and diagnostics metrics</summary>
+
+- `NodeResources` pins `O_NOFOLLOW` directory descriptors for `disk.root` and `stateDir`, checking `(dev, ino, fsid, fs_type)` on every sample.
+- Shared backing filesystems enforce `poolBytes + cacheBudgetBytes <= totalBytes - headroomBytes - recoveryReserveBytes`; a separate `stateDir` filesystem must stay at or above `recoveryReserveBytes` and `recoveryReserveInodes`.
+- When enrolled, `diagnostics.Capacity` populates `capacity.disk`, emits `sandbox_node_bound_supported{bound="disk"} 1` and `sandbox_node_disk_*` gauges, and publishes `placement.capacity.values.disk` for `capacity-v1`. Unsettled cache operations retain worst-case reservations across restarts until proven absent.
+
+</details>
 
 <a id="firecracker-vmm-jail-etccellglenvmm-helperjson"></a>
 
 ### Firecracker VMM jail: `/etc/cellglen/vmm-helper.json`
 
-Every Firecracker VMM runs jailed by `vmm-helper`; there is no unjailed mode.
-This root-owned configuration is the only privilege authority:
+Every Firecracker VMM runs jailed by `vmm-helper` (there is no unjailed mode). This root-owned `0644`/`0600` (not group/other-writable) file is the sole privilege authority:
 
 ```json
 {
@@ -381,125 +316,43 @@ This root-owned configuration is the only privilege authority:
 }
 ```
 
-Never grant the node sudo access to `cellglen`: its exact-path sudoers rule
-covers **only** `vmm-helper`, which refuses administrative verbs.
-An authorized root administrator publishes or updates policy using
-`sudo cellglen host setup` (initial bootstrap) or `sudo cellglen host policy-apply --file <FILE>`
-(which validates with `firecracker.DecodeJailConfig` and publishes atomically
-in-process as root). Replacement checks that both old and proposed
-slot inventories are empty and publishes atomically under the fixed policy lock,
-preserving `.previous`. `--initial` is required for an absent or legacy policy;
-a retained slot record refuses bootstrap even when its PID is zero. See
-[host jail invariants](../getting-started/installation.md#host-jail-invariants).
+- **Exact-path sudo & atomic updates**: never grant the service user sudo to `cellglen` (sudoers permits **only** `vmm-helper`). Administrators bootstrap with `sudo cellglen host setup` and update drained nodes with `sudo cellglen host policy-apply --file <FILE>` (verifies empty slots, saves `.previous`; `--initial` required for absent/legacy policy).
+- **Mandatory host-alias mount**: `stateDir` must be root-owned `0711` (behind a root-owned `0700` backing parent) on a `nosuid,noexec` bind mount with `fs.protected_hardlinks=1` ([host jail invariants](../getting-started/installation.md#host-jail-invariants)):
+  ```fstab
+  /var/lib/cellglen-vmm-private/state /var/lib/cellglen-vmm none bind,nosuid,noexec 0 0
+  ```
+- **Limits & live updates**: helper JSON is capped at `512 KiB` (`egress` at `256 KiB`) with strict key validation. Ceiling edits never affect running sandboxes — use [the network API](api.md#update-a-running-sandbox) within the configured ceiling.
 
 | Field | Requirement |
 | --- | --- |
-| `uidBase` | At least 100000; `uidBase+1` … `uidBase+slots` must belong to no account. |
-| `slots` | 1–32767; slot `N` runs as UID `uidBase+N`, one live VMM per slot. |
+| `uidBase`, `slots` | `uidBase >= 100000`; `slots` `1..32767`. Slot `N` runs as unallocated UID `uidBase + N` (one live VMM per slot). |
 | `nodeUID` | Non-root invoking `SUDO_UID`; never a slot UID. Other callers are refused. |
-| `home` | Canonical absolute node-owned home, matching `worker.home`. Disk inputs are `vms/<id>/rootfs.ext4`; restores are `snapshots/<snapshot>/snapshot.{mem,state}`. |
-| `firecracker`, `kernel` | Canonical absolute root-owned regular files, not writable by group/other. Worker copies of these paths are used for template SHA checks and must agree. |
-| `cgroupRoot` | Canonical absolute delegated cgroup-v2 subtree; must equal `nodeResources.runtimeCPU.root` when enrolled. Without RuntimeCPU, launches still clone into this subtree's root. |
-| `stateDir` | Canonical absolute root-owned directory, mode 0711 or stricter, on a `nosuid,noexec` mount; distinct from node home and other state authorities. Its backing storage must not have an unprotected alias accessible to node/slot UIDs. |
-| `maxCaptureMiB` | Required positive integer MiB ceiling for `snapshot.mem` plus `snapshot.state` combined, counting logical size including holes. Must fit signed 64-bit bytes; no default. Set it above configured RAM plus snapshot-state overhead, according to the node's capture policy. |
-| `controlAddresses` | Required complete inventory of 1–64 numeric addresses covering every controller, node-management and data-gateway endpoint, including globally routed addresses. Replace the example addresses with actual pins; no DNS lookup or empty-inventory fallback is performed. Missing inventory refuses network admission. |
-| `egress` | Omitted means version-1 deny-workload with no infrastructure grants. Explicit declarations require `version: 1`, `mode: deny\|allow\|allowlist`, optional numeric typed `rules`, optional canonical `domains` (`allowlist` mode only; requires `dnsServers`), optional `credentialRoutes` (canonical broker route slugs), `protectedAllow`, optional fixed `dnsServers`, `protected` deployment prefixes and `infrastructure` storage ceiling. Public create selectors can only narrow this ceiling; see [egress](../guides/egress.md) and [credential brokering](../guides/credentials.md). |
-| `networkIPv6` | Omitted/disabled unless `egress.ipv6.enabled` is true. When enabled, required `guestPrefix` is a masked IPv6 prefix of length 16–48 and `uplinkPrefix` a separate masked prefix of length 64–112. One `/64` guest network and `/127` uplink are assigned per slot. Operator return routing and compatible guest bootstrap are required; no NAT66. |
-| `egressAudit` | Optional helper NFLOG settings: `group` defaults to 42; explicit value is `1..65535`. `deniedEventsPerSecond` defaults to 100; explicit value is `1..10000`, with an equal packet burst. An explicit object must provide both. This bounds denied packet observation, not traffic permission or bandwidth. |
+| `home`, `firecracker`, `kernel` | Canonical absolute paths matching `worker` (`home` node-owned; `firecracker` and `kernel` root-owned regular files, not group/other-writable). |
+| `cgroupRoot` | Canonical absolute delegated cgroup-v2 subtree matching `nodeResources.runtimeCPU.root` when enrolled. |
+| `stateDir` | Canonical absolute root-owned `0711` dir on a `nosuid,noexec` mount, distinct from `home` and other state dirs, with no unprotected host alias. |
+| `maxCaptureMiB` | Required positive MiB cap for `snapshot.mem + snapshot.state` logical size (no default; size above guest RAM + state overhead). |
+| `controlAddresses` | Required `1..64` numeric IPs covering every controller, worker management, and data-gateway endpoint (no DNS fallback). |
+| `egress` | Omitted = version-1 deny-all. Explicit: `version: 1`, `mode` (`deny\|allow\|allowlist`), optional `rules`, `domains` (requires `dnsServers`), `credentialRoutes`, `protectedAllow`, `protected`, and `infrastructure` storage ceiling ([egress](../guides/egress.md), [credentials](../guides/credentials.md)). |
+| `networkIPv6` | Disabled unless `egress.ipv6.enabled: true`. Requires separate masked `guestPrefix` (`/16–/48`) and `uplinkPrefix` (`/64–/112`); assigns `/64` guest + `/127` uplink per slot (no NAT66). |
+| `egressAudit` | Optional NFLOG settings (`group` `1..65535`, default `42`; `deniedEventsPerSecond` `1..10000`, default `100`). Explicit object must provide both. |
 
-Helper JSON is bounded to 512 KiB and rejects unknown/incorrectly cased fields,
-duplicate keys, null declarations and trailing values. The nested egress
-declaration has its own 256 KiB and expansion limits. Change ceilings/topology
-only during stopped/drained maintenance with matched binaries; config-file edits
-do not update running sandboxes. Use the [network API](api.md#update-a-running-sandbox) to replace a running sandbox's policy within the configured ceiling.
+- **Storage infrastructure grants**: numeric external S3 pins require explicit `infrastructure` grants for their address/transport/port; special `host` storage requires both `172.30.0.1/32` and `127.0.0.1/32` on the target TCP port. Use an unused slot for `cellglen template build`.
 
-Selected storage requires explicit root-owned `infrastructure` grants. For a
-numeric external storage pin, grant only its address/transport/port. The special
-`host` storage selection requires both original `172.30.0.1/32` and final host
-loopback `127.0.0.1/32` at the selected TCP port. Intermediate slot-uplink addresses
-are topology, not captured portable grants. An omitted storage selection grants
-nothing.
+<details>
+<summary>Internal jail isolation, capture adoption, and vmm-helper CLI</summary>
 
-The config itself must be a root-owned regular file not writable by group/other.
-The node resource ledger reads the same file to recognize slot UIDs.
-The helper requires the pinned stateDir fd's `fstatfs` flags to include both
-`ST_NOSUID` and `ST_NOEXEC`, and requires `/proc/sys/fs/protected_hardlinks` to
-equal `1`. These are mandatory host-alias protections: slot-owned `run/` and
-`out/` remain writable by the VMM, but their host aliases cannot execute or
-grant setuid/setgid privilege to the node. For example, a persistent bind mount
-can be declared in `/etc/fstab` as:
+- **Pinning & namespaces**: `vmm-helper` opens all inputs beneath pinned FDs with `openat2` (no symlinks/magic links, single-link regular files). Each VMM runs as PID 1 in isolated PID/mount/network namespaces with no supplementary groups, `no_new_privs`, `RLIMIT_NOFILE=256`, core dumps disabled, and only `root/run/api.sock` reachable by the node.
+- **Slot locks & quota-safe capture adoption**: root-only `stateDir/slots/<slot>.json` + `flock` bind IDs to VMM/proxy identities (`kill` uses `pidfd` + start ticks; `clean`/`net-down` refuse live VMMs). Capture `adopt` seals outputs in root staging, checks `maxCaptureMiB`, and copies bounded reflink or `SEEK_DATA`/`SEEK_HOLE` extents via an unprivileged `nodeUID` helper child before `RENAME_NOREPLACE` publication (preventing root quota bypass and preserving idempotent redelivery).
+- **Internal helper CLI** (`<id>` / `<snapshot>` match `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`; `jail`, `proxy`, `capture-copy` are internal authenticated root-peer children; use the API/CLI rather than calling `vmm-helper` directly):
+  ```text
+  net-plan|net-up|net-update|net-dns|net-inspect|net-audit|audit-counters --id <id> --slot <N>
+  spawn --id <id> --slot <N> [--snapshot <snapshot>] [--group <relative-cgroup-name>]
+  boot --id <id> --slot <N> --mode cold|load
+  status|kill|clean|net-down|adopt --id <id> [--slot <N>] [--snapshot <snapshot>]
+  list
+  ```
 
-```fstab
-/var/lib/cellglen-vmm-private/state /var/lib/cellglen-vmm none bind,nosuid,noexec 0 0
-```
-
-The backing parent `/var/lib/cellglen-vmm-private` must be root-owned 0700;
-the state directory/mountpoint are root-owned 0711. See the complete
-[host jail invariants](../getting-started/installation.md#host-jail-invariants).
-Never add `exec` or `suid` to fix a jail launch: its approved binary and kernel
-come from separately pinned mounts, while the jail root keeps the state mount's
-restrictions.
-
-The helper pins all trusted directories and executable/kernel descriptors.
-Inputs are opened beneath the pinned home with `openat2` and no symlinks/magic
-links, then checked for node ownership, regular type and a single link. Restore
-inputs must not be group/other-writable. All changes and binds use pinned FDs.
-Pristine template inputs are materialized by the node beneath home before use.
-
-The helper creates `stateDir/vms/<id>` fresh; an existing entry is refused.
-Root-owned traverse-only parents contain the jail `root/`, VMM-owned `out/`
-(0700), and node-owned `serial.log` (0600). The node reaches `root/run/api.sock`
-but cannot modify jail parents. Each VMM is PID 1 of a new PID namespace, with
-its own mount/network namespace, no supplementary groups and no new privileges.
-The jail exposes only fixed devices, pinned read-only binary/kernel/restore
-inputs, its own disk/output and control socket. No host descriptors survive exec.
-`RLIMIT_NOFILE` is 256 and core dumps are disabled.
-
-Root-only atomic `stateDir/slots/<slot>.json` records bind unique ids to VMM and proxy
-identities. Every slot operation holds its flock. Kill uses only the recorded
-PID/start ticks through a pidfd; clean/net-down refuse a live VMM. Capture adopt
-first seals both output files into root-only staging and fstats the pair before
-allocating any destination data. Their checked sizes together must fit
-`maxCaptureMiB`. Original sources remain slot-owned until unlink; root never
-transfers arbitrary VMM preallocation into the node's quota by chowning a source.
-Delivery always creates a fresh node-owned temporary file beneath Home and
-copies only the checked size: a fixed-length reflink range when supported,
-otherwise only `SEEK_DATA`/`SEEK_HOLE` extents with bounded reads, followed by
-ftruncate to the checked length. Unsupported extent discovery fails closed,
-without densifying holes. Size or mtime changes before/after the copy are refused.
-Data allocation runs in an authenticated internal helper child that drops to
-nodeUID with no capabilities before copying. Both inode ownership and copying
-credentials are therefore subject to the node's quota, not root's quota override.
-Root records the completed inode/size before `RENAME_NOREPLACE` publication;
-lost-reply redelivery proves that same bounded output, not a replacement.
-
-Helper CLI (`<id>` and `<snapshot>` match `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`):
-
-```text
-net-plan --id <id> --slot <N>                 # typed NetworkRequest JSON on stdin
-net-up --id <id> --slot <N> [--host-port H:G] # exact NetworkPlan JSON on stdin
-net-update --id <id> --slot <N>               # replacement NetworkPlan JSON on stdin
-net-dns --id <id> --slot <N>                  # authenticated domain DNS lease installation
-net-inspect --id <id> [--slot <N>]
-net-audit --id <id> --slot <N>                # bounded sanitized JSONL observations
-audit-counters --id <id> --slot <N>           # exact NetworkReceipt JSON on stdin; bounded named counters
-spawn --id <id> --slot <N> [--snapshot <snapshot>] [--group <relative-cgroup-name>]
-boot --id <id> --slot <N> --mode cold|load    # helper-first start/load under policy lock
-status|kill|clean|net-down --id <id> [--slot <N>]
-adopt --id <id> --snapshot <snapshot> [--slot <N>]
-list
-```
-
-`list` returns slot records with id, namespace, run identity and liveness;
-`status` returns `{run, alive, slot}`. No PID, executable, kernel, directory,
-absolute cgroup, or arbitrary VMM argument flags exist. `jail`, `proxy` and
-`capture-copy` are internal authenticated root-peer children, not caller-controlled
-entry points. The audit reader drops privileges before streaming. `net-update`
-is called by the execution node to apply a replacement plan to the named
-sandbox's existing slot; it does not change the root ceiling. Use the API or CLI
-to update a running sandbox rather than invoking the helper directly.
-
-Use a slot unused by live VMs for `cellglen template build`.
+</details>
 
 ## Guest dataset bindings: `storageBindings[]`
 
@@ -558,10 +411,6 @@ The gateway configuration has no management API key, PostgreSQL, worker or datas
 
 ## Request options are not operator configuration
 
-The quickstart's `client.json` is tutorial input, not one of these server schemas. Its `apiKey` is the raw client credential, not `apiKeySha256`; its `templateID` corresponds to a request, not the operator field `templateId`. See the [worked selection example](../getting-started/configuration.md#map-the-template-and-storage-selections) before translating between files.
-
-Keep deployment fields out of SDK options and create JSON. Create accepts `templateID`, `storageBindingID`, optional `storageMode`, `metadata`, `envVars` and optional integer `timeout` in seconds. Select a binding or no-mount mode explicitly, or configure a default for requests that omit both selectors. Metadata and environment maps allow at most 64 entries, with keys up to 128 bytes and values up to 4096 bytes. Environment keys must match the server's identifier pattern, and values cannot contain NUL.
-
-Ordinary create accepts `allow_internet_access`, `network.allowOut`, `network.denyOut`, and dynamic `network.rules`, or the separate native `egress` selector. `PUT /sandboxes/{id}/network` replaces the running sandbox's policy, including dynamic rules. Both are bounded by the root node ceiling. Create intents do not accept dynamic rules. See [egress request semantics](api.md#node-bounded-egress).
-
-Management connect resumes paused, hibernated, or remote-hibernated sandboxes, even without a timeout. Omitting `timeout` preserves the lease; an explicit timeout can extend it. Neither connect nor `setTimeout` revives an expired sandbox, and `memory: false` is not supported on connect. Data-plane traffic does not wake suspended sandboxes. See [lease operation identity](api.md#lease-extension-and-operation-identity).
+- **`client.json` vs. server schemas**: tutorial `client.json` holds the raw `apiKey` (not `apiKeySha256`) and request `templateID` (not operator `templateId`; see [selection mapping](../getting-started/configuration.md#map-the-template-and-storage-selections)).
+- **Create payload**: accepts `templateID`, `storageBindingID`/`storageMode`, `metadata`/`envVars` (up to `64` entries each, keys `<= 128` B, values `<= 4096` B without NUL), integer `timeout`, and either E2B egress selectors (`allow_internet_access`, `network`) or native `egress` (bounded by root ceiling; create intents reject dynamic `network.rules` — see [egress semantics](api.md#node-bounded-egress)).
+- **Connect & resume**: management connect resumes paused/hibernated sandboxes (omitting `timeout` keeps the lease; explicit `timeout` extends it; `memory: false` is rejected). Neither connect nor `setTimeout` revives expired sandboxes, and data-plane traffic never wakes suspended ones ([lease operation identity](api.md#lease-extension-and-operation-identity)).

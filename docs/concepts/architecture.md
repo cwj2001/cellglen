@@ -22,12 +22,11 @@ For a runnable walkthrough, see [Your first sandbox](../getting-started/quicksta
 
 ## Management and data requests
 
-Clients use two HTTPS origins with separate credentials. They can share the same URL, as they do in the default single-host setup.
+Clients use two HTTPS origins with separate credentials (sharing one URL in single-host mode):
 
-- **`apiUrl`:** Lifecycle operations, inspection, snapshots and checkpoints, and diagnostics use `X-API-KEY`. The controller checks the key against its configured hash.
-- **`sandboxUrl`:** Guest commands, file operations, PTY, directory watch, and [declared application HTTP](../guides/application-http.md) use the sandbox ID, guest port, and token in `E2b-Sandbox-Id`, `E2b-Sandbox-Port`, and `X-Access-Token`. The owning node checks the sandbox identity, token, state, lease, and exposed port. Active streams are revoked on expiry or state changes such as deletion, capture, or suspension.
-
-A standalone gateway routes to configured node HTTPS origins and pinned node identities. During a controller outage, an existing SDK handle can still use the gateway if its node is available and its lease is valid. Create, `Sandbox.connect`, list, and delete still require the controller.
+- **`apiUrl` (`X-API-KEY`)**: lifecycle, inspection, snapshots/checkpoints, and diagnostics. Controller verifies the raw key against `apiKeySha256`.
+- **`sandboxUrl` (`E2b-Sandbox-Id`, `E2b-Sandbox-Port`, `X-Access-Token`)**: commands, files, PTY, watch, and [declared application HTTP](../guides/application-http.md). The owning node checks token, state, lease, and port; active streams close on expiry, delete, capture, or suspension.
+- **Controller outage continuity**: a standalone `data-gateway` keeps serving existing handles while its node and lease remain valid. Management operations (create, `connect`, list, delete) still require a controller.
 
 <a id="one-command-two-paths"></a>
 
@@ -40,9 +39,8 @@ A standalone gateway routes to configured node HTTPS origins and pinned node ide
 
 ## Execution belongs to the node
 
-The node's execution journal records accepted operations and sandbox state, including the token and lease expiry (`endAt`). The controller does not move an accepted sandbox to another node. For ordinary create, it considers another node only if the original node confirms it did not accept the request.
-
-Ordinary `POST /v2/sandboxes` is not idempotent, even when metadata is identical. Set SDK `retries: 0` and do not replay a lost create reply. Choose [create intents](../guides/create-intents.md) before submission if you need to recover an outcome by request identity. A management request timeout does not prove that the operation stopped; a guest command Start timeout and a sandbox lease have separate effects. See [lifecycle and outcomes](lifecycle.md).
+- **Pinned ownership**: each node's local SQLite journal owns its accepted operations, tokens, and `endAt`. Controllers never migrate accepted sandboxes and only try another node on create after confirmed nonacceptance.
+- **Non-idempotent creates**: ordinary `POST /v2/sandboxes` is not idempotent — pass `retries: 0` and never replay a lost create reply. Use [create intents](../guides/create-intents.md) for recoverable create identity ([lifecycle and outcomes](lifecycle.md)).
 
 ## Local mode vs. multi-node cluster mode
 
@@ -55,9 +53,8 @@ Ordinary `POST /v2/sandboxes` is not idempotent, even when metadata is identical
 | Data origin | Controller proxy | Controller proxy or standalone data gateway |
 | Shared checkpoint store | Optional | Optional, for shared restore and remote hibernation |
 
-For new placement, the controller filters for the requested template and eligible nodes with observations within `nodeLeaseSeconds`. Heartbeats and authenticated node `Info` requests refresh these observations. The node makes the final admission decision; a fresh observation is not a capacity guarantee. An unavailable node is not replaced as owner of its existing sandboxes.
-
-Use controller `GET /readyz` for load-balancer readiness, not `GET /healthz`, which reports process liveness. `/readyz` returns `200` when ready or `503` when not ready. With fresh nodes still observed during a full drain, it can return `200` with `admitting: false` so the load balancer can continue routing requests for running sandboxes.
+- **Placement**: controllers filter for the requested template and nodes observed within `nodeLeaseSeconds`; the node makes the final admission decision, and an unavailable node retains ownership of existing sandboxes.
+- **Load-balancer probes**: point LBs at controller `GET /readyz` (not `/healthz` liveness). During a full drain with fresh nodes, `/readyz` stays `200` with `admitting: false` so traffic for running sandboxes continues.
 
 ## Persistent state and its owner
 
@@ -70,7 +67,7 @@ Use controller `GET /readyz` for load-balancer readiness, not `GET /healthz`, wh
 | `worker.home` | Execution node | Private runtime directory with template caches, per-VM ext4 disks, local snapshots, and network records. |
 | `/etc/cellglen/vmm-helper.json` | Host administrator | Root-owned jail, cgroup, and network policy, including the node's egress ceiling. |
 
-Run the daemons as the unprivileged service user. Keep service state and sensitive configuration private. The node calls the root-owned `vmm-helper` via exact-path `NOPASSWD` sudo; administrator policy changes such as `sudo cellglen host policy-apply` are separate from the node's runtime permissions.
+Run daemons as the dedicated non-root service user (`vmm-helper` runs via exact-path `NOPASSWD` sudo only; admin changes like `sudo cellglen host policy-apply` stay separate).
 
 ## Storage bindings and templates
 
@@ -82,9 +79,8 @@ Run the daemons as the unprivileged service user. Keep service state and sensiti
 
 ## Feature boundaries
 
-Workload egress defaults to deny. Operators set a node ceiling and can enable [credential brokering](../guides/credentials.md) for approved HTTPS destinations. The broker injects keys on the host; captures can still contain other secrets or data returned by the upstream.
-
-Data requests do not wake a suspended sandbox. Writable remote volumes, general WebSocket or TCP forwarding, SDK `getHost` URLs, signed file URLs, and Code Interpreter are not supported in v0.1.0. Accounts, billing, tenant IAM, and workflow orchestration belong to the application. See [project status and limits](../reference/limits.md).
+- **Default-deny egress & host broker**: operators set a node ceiling and optional [credential brokering](../guides/credentials.md) (host-side key injection; captures can still hold secrets echoed by upstreams).
+- **Explicit non-goals in v0.1.0**: data requests never wake suspended sandboxes; writable remote volumes, general WebSocket/TCP forwarding, SDK `getHost`, signed file URLs, Code Interpreter, and tenant billing/IAM are out of scope ([limits](../reference/limits.md)).
 
 ## SDK language support
 

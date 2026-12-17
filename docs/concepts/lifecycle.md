@@ -37,7 +37,7 @@ Repeating ordinary `POST /v2/sandboxes` can create another sandbox, even with id
 | Sandbox ID and access token (`X-Access-Token`) | Commands, files, PTY, watch, and declared application HTTP for that running sandbox until its lease expires; no management access |
 | Role-specific mTLS certificate | Internal requests between controllers, execution nodes, and data gateways, including node drain and ready operations with the controller role |
 
-Create, connect, restore, and resume responses include `envdAccessToken`. Keep tokens out of logs, URLs, and bug reports. The CLI redacts them from output and saves them in private `0600` handle files. Details and list responses do not contain tokens. A sandbox ID helps route calls to the owning node; it is not a credential.
+Treat `envdAccessToken` (returned on create, connect, restore, and resume) as a secret — keep it out of logs and URLs (the CLI redacts output and stores tokens in `0600` handle files; details/list omit tokens). A sandbox ID routes requests; it is not a credential.
 
 <a id="four-different-clocks"></a>
 
@@ -58,13 +58,12 @@ A transport timeout is not a cancellation guarantee. The same SDK option name, `
 | Process attach | `commands.connect()` or `pty.connect()` | Bounds the attachment only. It does not change the original process deadline or kill the process |
 | Execution-node operation | Operator `operationTimeoutSeconds` | Bounds a VM operation; the result can remain uncertain after timeout |
 
-In Python 2.55.0, `timeout` bounds command and PTY streams. Synchronous `run`, `create`, and `connect` also use `timeout` for opening the stream and do not apply `request_timeout` to these calls. The async equivalents use `request_timeout` only while waiting for the first event; it does not bound the running stream.
+- **Python 2.55.0 note**: `timeout` bounds command/PTY streams (and opening streams in sync calls, where `request_timeout` is ignored); async calls use `request_timeout` only while waiting for the first event.
 
 ### Lease extension rules
 
-- `GET /sandboxes/{id}` reports `startedAt` and `endAt` without waking the sandbox. A management connect without a timeout preserves `endAt` but can resume the sandbox.
-- `POST /sandboxes/{id}/timeout` (`setTimeout`) and management connect with a timeout never shorten the lease: `endAt = max(endAt, now + timeout)`. Neither revives an expired sandbox. `setTimeout` does not resume it; management connect resumes first if needed, then applies a requested extension.
-- Confirmed extensions update the deadlines of open data streams. Expiry, deletion, capture, suspension, storage refresh, an uncertain lease extension, or a network integrity failure can revoke those streams. Losing a stream does not prove that the guest process or VM has stopped. See [lease extension and operation identity](../reference/api.md#lease-extension-and-operation-identity).
+- **Inspect vs. extend**: `GET /sandboxes/{id}` reads `endAt` without waking the sandbox. `setTimeout` (`POST /sandboxes/{id}/timeout`) and explicit-timeout `connect` are extend-only (`endAt = max(endAt, now + timeout)`) and never revive expired sandboxes.
+- **Stream updates**: confirmed extensions re-arm active streams; expiry, delete, capture, suspension, storage refresh, ambiguous lease commits, or network integrity failures revoke them ([lease extension & operation ID](../reference/api.md#lease-extension-and-operation-identity)).
 
 <a id="explicit-same-node-suspension"></a>
 
@@ -86,10 +85,10 @@ cellglen sandbox hibernate "$SID"                    # Node-local
 cellglen sandbox hibernate "$SID" --level remote      # Requires checkpointStore
 ```
 
-- **CLI & native HTTP**: `cellglen sandbox resume "$SID"` resumes without extending `endAt` (saving a private receipt first). Native HTTP uses `POST /v1/sandboxes/{id}/suspend` (`level` + `operationID`) and `POST /v1/sandboxes/{id}/resume` (`operationID`), both with `X-API-KEY` (`200` on success; persist a fresh `operationID` before dispatch and reuse only with the exact same request on lost replies).
-- **Identity & limits**: resume preserves the sandbox ID, token, guest PIDs, RAM, disk, and `endAt`. Expired suspended sandboxes cannot resume, and no other node can take over the same ID.
-- **Management `connect`**: `POST /v2/sandboxes/{id}/connect` (no `/v1` or unversioned alias) also resumes any suspended state (`200` if already running, `201` after resume; omitting timeout preserves `endAt`, supplying timeout can extend it after resume while shorter deadlines leave `endAt` unchanged; `memory: false` returns `400`). Data requests never wake suspended sandboxes.
-- **Retention**: local and remote hibernation captures can contain guest secrets; remote S3 archives are not auto-deleted on resume, delete, or expiry ([checkpoint retention](../guides/checkpoints.md#retention-and-cleanup)).
+- **CLI & native HTTP**: `cellglen sandbox resume "$SID"` resumes without extending `endAt`. Native HTTP uses `POST /v1/sandboxes/{id}/suspend` (`level` + `operationID`) and `/resume` (`operationID`) with `X-API-KEY` (persist a fresh `operationID` before dispatch; reuse only with identical input on lost replies).
+- **Identity & limits**: resume preserves SID, token, guest PIDs, RAM, disk, and `endAt` on the same node; expired sandboxes cannot resume.
+- **Management `connect`**: `POST /v2/sandboxes/{id}/connect` also resumes suspended states (`200` already running, `201` resumed; optional `timeout` extends `endAt` after resume; `memory: false` returns `400`). Data requests never wake suspended sandboxes.
+- **Retention**: captures can hold guest secrets; remote S3 archives are not auto-deleted on resume, delete, or expiry ([checkpoint retention](../guides/checkpoints.md#retention-and-cleanup)).
 
 ## Disconnect, abort, kill, and delete are different
 
@@ -122,11 +121,8 @@ An existing handle contains the sandbox ID, access token, and data origin. A sta
 
 ## What capture and restore preserve
 
-Snapshot capture (`cellglen snapshot create SID` or `POST /v1/sandboxes/{id}/snapshots`) freezes the guest, captures memory and private disk, and resumes the source before reporting success. Restoring a snapshot or published checkpoint resumes captured guest processes under a **new sandbox ID**, with a new access token and its own lease. This is different from [resuming a suspended sandbox](#explicit-same-node-suspension).
-
-A failed or lost restore reply does not prove that the restored workload never ran. If the outcome is uncertain, retain the returned identity or correlation details for inspection; do not create a replacement to test the result. See [checkpoint recovery](../guides/checkpoints.md).
-
-External `/dataset` objects, controller databases, and node metadata are not part of VM snapshots. See [backup and recovery](../operations/backup-and-recovery.md).
+- **New identity on restore**: snapshot capture (`cellglen snapshot create SID` or `POST /v1/sandboxes/{id}/snapshots`) freezes the guest, saves live RAM + private disk, and thaws the source. Restoring starts captured processes under a **new SID, token, and lease** (unlike [same-node suspension](#explicit-same-node-suspension)).
+- **Uncertainty & exclusions**: never test an uncertain restore by creating a replacement ([checkpoints](../guides/checkpoints.md)). External `/dataset` objects, controller databases, and node metadata are excluded from VM snapshots ([backup and recovery](../operations/backup-and-recovery.md)).
 
 ## Related references
 

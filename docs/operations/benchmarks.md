@@ -136,7 +136,8 @@ Data-plane sweep against 100 microVMs (controller RSS `104–126 MiB`; at 128-wa
 
 - **Setup**: Host A (`32 vCPU / 64 GiB`: PG 16.16, 4 controllers, 2 gateways, L4 TLS-passthrough LB) + remote `node-1` (`16 vCPU / 31.1 GiB`, `maxInstances: 450`, `memoryPolicy: "measured-headroom"`). Ramped **400 VMs** (360 × `24 MiB` dirty RAM + 40 churn) in `93.3 s` (`9,929 MiB` RAM free).
 - **Pre-chaos dual-gateway sweep**: `commands.run` reached **`253.0 ops/s`** (`c=64`, P95 `242.0 ms`) and `245.7 ops/s` (`c=128`); 64 KiB file reached **`191.6 ops/s`** (`c=64`, P95 `319.0 ms`).
-- **20-minute (`1,220.3 s`) totals** (40 gateway + 13 control workers; 12 prolonged `30–65 s` fault rounds — control-plane churn pauses during total blackout and remote node restart, and Round 10 waits synchronously on SSH for `node-1` recovery): **`564,432` execs** (`564,416` ok, P50 `54.0 ms` / P95 `101.1 ms`), **`75,557` 64 KiB file round trips** (`75,552` ok, 0 mismatches, P95 `303.3 ms`), plus `2,118` creates, `2,132` deletes, `558` pauses, `556` resumes, `382` PG secrets, `367` live policy updates, `31` snapshots, `28` forks, and `1,064` aborts — **0 HTTP `500`s** (~400-VM `list` P50 `1,572 ms` / P95 `1,874 ms`).
+- **20-minute (`1,220.3 s`) data plane** (40 gateway + 13 control workers across 12 prolonged `30–65 s` fault rounds): **`564,432` execs** (`564,416` ok, P50 `54.0 ms` / P95 `101.1 ms`) and **`75,557` 64 KiB file round trips** (`75,552` ok, `0` mismatches, P95 `303.3 ms`) — **0 HTTP `500`s**.
+- **Concurrent control churn**: `2,118` creates, `2,132` deletes, `558` pauses, `556` resumes, `382` PG secrets, `367` live policy updates, `31` snapshots, `28` forks, and `1,064` aborts (~400-VM `list` P50 `1,572 ms` / P95 `1,874 ms`; control churn pauses during full blackout and remote node restart, and Round 10 waits synchronously on SSH for `node-1`).
 
 | Fault round (20-min soak, ~400 VMs) | Observed result |
 | --- | --- |
@@ -151,7 +152,8 @@ Data-plane sweep against 100 microVMs (controller RSS `104–126 MiB`; at 128-wa
 
 Control host (PG 16.16, 4 controllers, 2 gateways, L4 LB) + **`node-1`** (`16 vCPU / 31.1 GiB` Xeon 5218, `slots: 2048`, `maxInstances: 1500`) + **`node-2`** (`32 vCPU / 62.0 GiB` Xeon 5120, `slots: 4096`, `maxInstances: 3000`) — both nested KVM with `memoryPolicy: "measured-headroom"`.
 
-- **Functional parity (`11/11` in `30 s`)**: `8/8` balanced creates, E2B `v2.55.0` workflows (`exec`, files, PTY, `watchDir`, pause/resume, snapshot+fork), cross-controller PG `/secrets` metadata lookup (`16 ms`) and dynamic broker injection on both workers, cloud-metadata and raw control-plane IP egress blocks, invalid static placeholder and non-loopback control-plane broker SSRF `403` rejections, `302` non-follow, live policy scrubbing, and **0 live sandbox rows in PG16**.
+- **Functional parity (`11/11` in `30 s`)**: `8/8` balanced creates, full E2B `v2.55.0` workflows (`exec`, files, PTY, `watchDir`, pause/resume, snapshot+fork), and cross-controller PG `/secrets` lookup (`16 ms`) + dynamic broker injection on both workers.
+- **Security & zero-churn checks**: verified cloud-metadata and control-plane IP blocks, invalid static placeholder and broker SSRF `403` rejections, `302` non-follow, live policy scrubbing, and **0 live sandbox rows in PG16**.
 
 | Scaling workload | 1 worker (16C / 31.1G) | 2 workers (48C / 93.1G) | Scaling / notes |
 | --- | ---: | ---: | --- |
@@ -168,11 +170,17 @@ Control host (PG 16.16, 4 controllers, 2 gateways, L4 LB) + **`node-1`** (`16 vC
   - Partial/total controller kills: `37,016` + `3,936` (2–3 down) and **`26,193/26,193`** (`0` err, 45 s 4-of-4 blackout; recovered in `0.37 s`).
   - PG16 `-m immediate` (35 s): `18,169` execs (1 transient error) + `1,979/1,979` file; **`0.39 s`** zero-restart self-heal. `gw-1` kill (45 s): `2` resets; revived in `0.27 s`.
   - **Rolling worker `SIGKILL`s (25 s each)**: killing `node-1` kept `node-2` at **`9,236/9,236` exec (`0` err), `765/765` file, `138` creates** (`node-1` recovered in **`24.17 s`**); killing `node-2` kept `node-1` at **`9,401/9,401` exec (`0` err), `799/799` file, `138` creates** (`node-2` recovered in **`21.02 s`**).
-- **Live `--force-offline` eviction drill (16 VMs, 8/8 split)**: Guard 1 rejected stopped non-draining `node-2` (`node_not_draining`, exit `5`); `node drain node-2` routed `6/6` new creates to `node-1`; Guard 2 rejected reachable draining `node-2` (`node_reachable_not_quiescent`, exit `5`); after out-of-band fencing, `--force-offline` succeeded (exit `0`, PG rev `2 → 3`), stale `ctrl-2..4` reported `503 configuration_superseded` until rolling-synced while `node-1` probes ran `29/29` (`0` err); Guard 3 rejected removing sole `node-1` (`cannot_remove_last_node`, exit `2`). Zero host residue across all three hosts.
+- **Live `--force-offline` eviction drill (`16` VMs, `8/8` split, `0` residue across all 3 hosts)**:
+  - **Guard 1 (`node_not_draining`, exit `5`)**: rejected stopped non-draining `node-2`; draining `node-2` then routed `6/6` new creates to `node-1`.
+  - **Guard 2 (`node_reachable_not_quiescent`, exit `5`)**: rejected reachable draining `node-2`.
+  - **Fenced eviction & Guard 3**: after out-of-band fencing, `--force-offline` committed PG rev `2 → 3` (exit `0`), stale `ctrl-2..4` returned `503 configuration_superseded` until synced while `node-1` stayed `29/29` (`0` err), and Guard 3 rejected removing sole `node-1` (`cannot_remove_last_node`, exit `2`).
 
 ## Bare-metal measurements (104 vCPU / 376 GiB)
 
-Standalone pre-release run (commit `ef269d5a`, loopback `127.0.0.1:19443`) on Alibaba Cloud `ecs.ebmg6.26xlarge`: dual Xeon 8269CY (**104 vCPU**, `hypervisor_flags=0`), **376.3 GiB RAM** (no swap), Ubuntu 24.04 / Linux `6.8.0-151`, `ulimit -n 1048576`, 150 GiB XFS (`reflink=1`), `memoryPolicy: "measured-headroom"`, `memoryPoolBytes: 338.7 GiB`, `maxInstances: 16000`, `slots: 16000`, `maxSnapshots: 2000`, `startupCPUMilliPerVCPU: 500`, `maxConcurrentGuestRequests: 4096`, `Set probe_interfaces false`.
+| Parameter | Bare-metal setup (pre-release commit `ef269d5a`) |
+| --- | --- |
+| Host & OS | Alibaba Cloud `ecs.ebmg6.26xlarge`: dual Xeon 8269CY (**104 vCPU**, `hypervisor_flags=0`), **376.3 GiB RAM** (no swap), Ubuntu 24.04 / Linux `6.8.0-151`, 150 GiB XFS (`reflink=1`), `ulimit -n 1048576` |
+| Profile & client | Loopback `127.0.0.1:19443`, `memoryPolicy: "measured-headroom"`, `memoryPoolBytes: 338.7 GiB`, `maxInstances: 16000`, `slots: 16000`, `maxSnapshots: 2000`, `startupCPUMilliPerVCPU: 500`, `maxConcurrentGuestRequests: 4096`, `Set probe_interfaces false` |
 
 - **Sequential `base` create (`N=1 × 30`)**: `min 196.1 ms`, **`P50 206.2 ms`**, `P95 214.2 ms`, `P99 215.7 ms` (`vmm_restore 60 ms`, `network 95 ms`, `disk 1 ms`, `envd_init 12 ms`, `delete 93.5 ms`; post-teardown retest `P50 210.9 ms`, one `1,085.2 ms` outlier).
 - **`sudo probe_interfaces` 509× fix**: Setting `Set probe_interfaces false` in `/etc/sudo.conf` dropped single `sudo` calls at 1,300 VMs from `4,585 ms` (`99.8%` in netlink `getifaddrs()`) to **`9 ms`**, cutting `N=2,000` burst wall time `3.1×` (`55.04 s → 17.74 s`) and bulk deletes `5×–9.7×`.
@@ -212,11 +220,13 @@ Standalone pre-release run (commit `ef269d5a`, loopback `127.0.0.1:19443`) on Al
 
 ### Active density (`4,989` VMs), 90% multi-tier suspension, and idle check
 
-- **Active dirty-RAM ceiling (`32 MiB`/VM, `python`)**: Ramped in 500-VM waves to **`4,989` live VMs** (`356.3 GiB` / `94.7%` RAM used, `20.0 GiB` avail, **`0` OOM**, `32/32` probes, `89%` CPU idle; final `11/500` creates returned `502`). Linear Firecracker PSS **`54.54 MiB/VM`** (`265.7 GiB`); helpers `10.43 MiB/VM` (`3.30` proxy + `7.13` audit = `50.8 GiB` / `52,022 MiB`); controller `909.6 MiB` RSS / `30,075` FDs (`GET /v2/sandboxes?limit=100` `1,463.7 ms`).
-- **Resident `pause → connect` at `4,490` VMs (90% ceiling)**: Tested widths `W = 1, 16, 64, 128, 256` + `3×64` cycles passed **100%** (`W=1`: pause `27.7 ms`, resume `396.2 ms`; `W=16`: `180 ms` [`84.2/s`] / `3.70 s`; `W=64`: `864.5 ms` / `14.99 s`; `W=256`: `3.46 s` [`70.0/s`] / `59.85 s` [`4.26/s`]; `16/16` dirty-RAM holders alive).
-- **Hibernate (`X-CellGlen-Suspend-Level: hibernate`) at `4,490` VMs**: `W=1` dumped `511 MiB` in `4.82 s` and restored in `3.43 s`. On 200 GiB ESSD PL1 (`~200–250 MiB/s` write), 16-way parallel dumps finished `34/64` (`2.32 GiB`) and `63/128` (`4.29 GiB`) before `operationTimeoutSeconds=60s` (`502` on timed-out waves); bursting **`63/63` new VMs** into reclaimed RAM passed `10/10` probes.
-- **Full teardown (`4,490` VMs)**: **`4,490/4,490` in `131.98 s` (`34.02/s`, P50 `563.6 ms`, P99 `926.6 ms`)** with **0 host residue**.
-- **Idle `base` check**: Ramped past `500`, `1,000`, and **`1,500` recorded VMs** (`1,908` live before instance release, `50/50` probes, `97%` CPU idle, `0` OOM); Firecracker PSS `10.97 MiB/VM`, helpers `13.69 MiB/VM` (`3.30` proxy + `10.39` audit; `~32.3 MiB/VM` host RAM delta).
+| Scenario | Result | Memory / latency breakdown |
+| --- | --- | --- |
+| **Active ceiling (`32 MiB`/VM, `python`)** | **`4,989` live VMs** (`94.7%` / `356.3 GiB` used, **`0` OOM**, `32/32` probes) | Final `11/500` creates returned `502`; FC PSS `54.54 MiB/VM` (`265.7 GiB`), helpers `10.43 MiB/VM` (`3.30` proxy + `7.13` audit = `50.8 GiB` / `52,022 MiB`), controller `909.6 MiB` RSS / `30,075` FDs, `list` `1,463.7 ms`, `89%` CPU idle |
+| **Resident `pause → connect` at `4,490` VMs (90%)** | **100% pass** across `W = 1, 16, 64, 128, 256` + `3×64` cycles | `W=1`: `27.7 ms` / `396.2 ms`; `W=16`: `180 ms` (`84.2/s`) / `3.70 s`; `W=64`: `864.5 ms` / `14.99 s`; `W=256`: `3.46 s` (`70.0/s`) / `59.85 s` (`4.26/s`); `16/16` dirty-RAM holders alive |
+| **Hibernate at `4,490` VMs (`ESSD PL1 ~200–250 MiB/s`)** | `W=1` `4.82 s` dump (`511 MiB`) / `3.43 s` restore; burst **`63/63`** into reclaimed RAM | 16-way parallel dumps hit `34/64` (`2.32 GiB`) and `63/128` (`4.29 GiB`) before `operationTimeoutSeconds=60s` (`502` on timed-out waves); `10/10` probes passed |
+| **Full teardown (`4,490` VMs)** | **`4,490/4,490` in `131.98 s`** (`34.02/s`), **0 host residue** | P50 `563.6 ms`, P99 `926.6 ms` |
+| **Idle `base` check** | **`1,500` recorded** (`1,908` live pre-release, `50/50` probes, `0` OOM) | FC PSS `10.97 MiB/VM`, helpers `13.69 MiB/VM` (`3.30` proxy + `10.39` audit), `~32.3 MiB/VM` host RAM delta, `97%` CPU idle |
 
 ## Observed bottlenecks and sizing
 

@@ -61,7 +61,9 @@ The baseline runs `go vet`, uncached race-enabled Go tests (including PostgreSQL
 For live tests, use a Firecracker deployment on a Linux `x86_64` host with `/dev/kvm`. Pick a suite that exercises the behavior you changed:
 
 - JavaScript lifecycle and checkpoints: [`acceptance.mjs`](https://github.com/cwj2001/cellglen/blob/main/validation/sdk/acceptance.mjs) and [`shared-checkpoint.mjs`](https://github.com/cwj2001/cellglen/blob/main/validation/sdk/shared-checkpoint.mjs).
-- JavaScript SDK compatibility, including pause/resume, snapshots, vault CRUD, and running network-policy replacement: [`e2b-compat.mjs`](https://github.com/cwj2001/cellglen/blob/main/validation/sdk/e2b-compat.mjs). It defaults to the `base` template; set `CELLGLEN_TEMPLATE` to select another installed template. The node ceiling must permit the test destination (`203.0.113.10/32` for the update-only case). To verify live header injection, set both `CELLGLEN_TEST_HTTPS_HOST` and `CELLGLEN_TEST_HTTPS_ECHO_URL` to a trusted HTTPS test fixture that echoes the synthetic `X-CellGlen-Injected` header. For this case allow the fixture hostname on HTTPS in the ceiling and configure a resolver.
+- **JavaScript SDK compatibility** (pause/resume, snapshots, vault CRUD, live network replacement): [`e2b-compat.mjs`](https://github.com/cwj2001/cellglen/blob/main/validation/sdk/e2b-compat.mjs).
+  - Defaults to `base` (override via `CELLGLEN_TEMPLATE`); node ceiling must allow `203.0.113.10/32` for the update-only case.
+  - For live header injection, allow your test fixture hostname on HTTPS with a resolver and set `CELLGLEN_TEST_HTTPS_HOST` and `CELLGLEN_TEST_HTTPS_ECHO_URL` to a trusted fixture echoing `X-CellGlen-Injected`.
 - Python sync/async interoperability and egress selectors: [Python SDK validation](https://github.com/cwj2001/cellglen/blob/main/validation/sdk-python/README.md).
 - Sandbox isolation and credential brokering: [Security demo](https://github.com/cwj2001/cellglen/blob/main/examples/zero-trust-demo/README.md).
 

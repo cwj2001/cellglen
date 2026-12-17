@@ -59,13 +59,12 @@ The tests cover lost create and delete replies, refusal to rerun or act on a san
 
 ## Add or update a diagram
 
-Published documentation pages display static images only — the site never loads Mermaid or Chromium at runtime. Keep image references in `<img>` (or `<picture>`) tags using relative paths so the same Markdown renders on both GitHub and VitePress (`DOCS_BASE=/` and `DOCS_BASE=/cellglen/`).
+Published pages display static, native light/dark vector SVGs only — never runtime Mermaid or raster AI bitmaps for box-and-arrow diagrams. Keep relative paths inside `<img>` or `<picture>` tags so the same Markdown renders on GitHub and VitePress (`DOCS_BASE=/` and `DOCS_BASE=/cellglen/`).
 
-Choose the asset format based on the figure:
+- **Standard & tokens**: Follow the [Diagram visual style guide](diagram-style.md) for the shared `README` light/dark color palette, `1000 px` compact canvas (`360 × 160` for concept cards), typography, wrapper markup (`p.docs-diagram.docs-diagram-svg`), and visual QC checklist.
+- **Generators**: Regenerate guide diagrams or concept cards with `python3 docs/scripts/generate-diagrams.py` and `python3 docs/scripts/generate-concepts.py` (Python 3 stdlib only), inspect both light and dark renders, then run `npm --prefix docs run check` and dual-base `check:built`.
 
-- **Architecture, workflow, concept, and benchmark diagrams (light & dark SVG pairs)**: store clean vector SVG pairs matching the `README` design system (`1 px` borders, accent bars, crisp linear icons, native light and dark palettes) under `docs/public/diagrams/<name>-{light,dark}.svg`, `docs/public/concepts/<name>-{light,dark}.svg`, or `docs/public/readme/` (for root README hero/architecture/benchmarks visuals). Wrap article pairs in `<p class="docs-diagram docs-diagram-svg" tabindex="0">` with `#gh-light-mode-only` / `#gh-dark-mode-only` fragments and meaningful `alt` text (root `README.md` uses `<picture>` with a light fallback).
-
-After adding or updating any diagram, run the normal documentation checks (`check` and dual-base `check:built`) and visually inspect both light and dark themes to verify spacing, contrast, and text alignment. Keep essential safety instructions outside collapsed sections; long complete clients and advanced reference details may use `<details>`.
+Keep essential safety instructions outside collapsed sections; long complete clients and deep internal invariants may use `<details>`.
 
 ## Where content belongs
 

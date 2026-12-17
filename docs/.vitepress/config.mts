@@ -63,7 +63,8 @@ export default defineConfig({
       ] },
       { text: 'Contribute', items: [
         { text: 'Development and verification', link: '/development/contributing' },
-        { text: 'Write and preview documentation', link: '/development/documentation' }
+        { text: 'Write and preview documentation', link: '/development/documentation' },
+        { text: 'Diagram visual style guide', link: '/development/diagram-style' }
       ] }
     ],
     search: { provider: 'local' },
