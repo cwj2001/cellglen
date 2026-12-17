@@ -40,30 +40,12 @@ Full setups, concurrency tables, and caveats: [benchmarks and sizing](docs/opera
 
 ## Quick start
 
-Install on x86_64 Linux with `/dev/kvm` and a non-root `SERVICE_USER` ([prerequisites & jail invariants](docs/getting-started/installation.md#host-jail-invariants)):
-
-```sh
-RELEASE=https://github.com/cwj2001/cellglen/releases/download/v0.1.0
-curl -fsSLO "$RELEASE/cellglen-v0.1.0-linux-amd64.tar.gz"
-curl -fsSLO "$RELEASE/SHA256SUMS" && sha256sum -c SHA256SUMS
-tar -xzf cellglen-v0.1.0-linux-amd64.tar.gz
-sudo bash cellglen-v0.1.0-linux-amd64/scripts/install.sh --prefix /usr/local
-# Writes /etc/sudo.conf & needs /dev/kvm r/w for jailed UIDs (use --skip-sudoers manual setup if needed)
-sudo cellglen up --user "$SERVICE_USER" --preset python
-```
-
-Run a sandbox with the official E2B SDK (`2.55.0`) and your deployment's configured `client`:
-
-```python
-# pip install e2b==2.55.0 · set E2B_CONNECTION_RETRIES=0 before importing e2b
-sandbox = client.Sandbox.create(template="python", timeout=300, retries=0)
-try:
-    print(sandbox.commands.run("printf 'Hello from CellGlen\\n'").stdout, end="")
-finally:
-    client.Sandbox.kill(sandbox.sandbox_id)
-```
-
-Runnable clients & CA setup: [Quickstart](docs/getting-started/quickstart.md) ([Python](docs/examples/first-sandbox.py) · [Async](docs/examples/first-sandbox-async.py) · [JS](docs/examples/first-sandbox.mjs)) · [Cluster](docs/getting-started/cluster.md) · [SDK compatibility](docs/reference/compatibility.md) · [Timeouts](docs/reference/limits.md#handling-timeouts-and-uncertain-outcomes) (never replay creates after a lost reply).
+| Step | Guide |
+| --- | --- |
+| **1. Single-host install** | [Install v0.1.0 & bootstrap with `cellglen up`](docs/getting-started/installation.md) (Linux `/dev/kvm`) |
+| **2. First sandbox** | [Run your first sandbox](docs/getting-started/quickstart.md) — CLI · [Python](docs/examples/first-sandbox.py) · [Async](docs/examples/first-sandbox-async.py) · [JavaScript](docs/examples/first-sandbox.mjs) |
+| **3. Multi-node HA cluster** | [Deploy controllers, PostgreSQL, KVM nodes & data gateway](docs/getting-started/cluster.md) |
+| **4. Zero-trust egress** | [Run the isolation & credential-brokering demo](examples/zero-trust-demo/README.md) |
 
 ## How it works
 
@@ -78,10 +60,10 @@ Runnable clients & CA setup: [Quickstart](docs/getting-started/quickstart.md) ([
 
 See [Architecture](docs/concepts/architecture.md) for single-host vs. cluster topologies, state ownership, and [project status and limits](docs/reference/limits.md).
 
-## Further reading
+## Documentation
 
-- [CLI reference](docs/reference/cli.md), [HTTP API](docs/reference/api.md), and [Security boundaries](docs/operations/security.md)
-- [Isolation and credential-brokering demo](examples/zero-trust-demo/README.md)
-- [Contributing](CONTRIBUTING.md) and [Security policy](SECURITY.md)
+- **Reference:** [CLI reference](docs/reference/cli.md) · [HTTP API](docs/reference/api.md) · [SDK compatibility](docs/reference/compatibility.md) · [Project status & limits](docs/reference/limits.md)
+- **Operations:** [Security boundaries](docs/operations/security.md) · [Day-two operations](docs/operations/day-two.md) · [Backup & recovery](docs/operations/backup-and-recovery.md)
+- **Project:** [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
 
 Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
