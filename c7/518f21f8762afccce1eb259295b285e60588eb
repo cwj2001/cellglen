@@ -1,0 +1,59 @@
+docs/concepts/lifecycle.md
+  s_b46e68f9c35b43::t_bd6b981d217f50 114
+docs/development/contributing.md
+  s_b46e68f9c35b43::t_83cd6b882b222a 50
+docs/development/documentation.md
+  s_b46e68f9c35b43::t_249917663dd712 32,46,48-49,53,90
+docs/public/diagrams/application-http-path-dark.svg
+  s_a89da1666f69a0::t_90c8e79e314dc6 47,61
+docs/public/diagrams/application-http-path-light.svg
+  s_a89da1666f69a0::t_a885a2c9f485a5 47,61
+docs/public/diagrams/credential-map-dark.svg
+  s_a89da1666f69a0::t_303f62811645fc 71
+docs/public/diagrams/credential-map-light.svg
+  s_a89da1666f69a0::t_47fb5b85800a39 71
+docs/public/diagrams/full-checkpoint-restore-dark.svg
+  s_a89da1666f69a0::t_4af238d71e6a93 43,68
+docs/public/diagrams/full-checkpoint-restore-light.svg
+  s_a89da1666f69a0::t_b66918262b5821 43,68
+docs/public/diagrams/node-drain-eviction-dark.svg
+  s_a89da1666f69a0::t_1c5c54901f3bb9 3,16-19,23-24,69,72,77
+docs/public/diagrams/node-drain-eviction-light.svg
+  s_a89da1666f69a0::t_1d878232fbddf7 3,16-19,23-24,69,72,77
+docs/public/diagrams/storage-boundaries-dark.svg
+  s_a89da1666f69a0::t_e639700ce6c58e 39-40
+docs/public/diagrams/storage-boundaries-light.svg
+  s_a89da1666f69a0::t_dc387bd1c9169c 39-40
+docs/reference/api.md
+  s_b46e68f9c35b43::t_eb3d0c73e8694e 98,160,189
+docs/reference/compatibility.md
+  s_b46e68f9c35b43::t_0cae5c01e0ba9f 22
+docs/reference/configuration.md
+  s_b46e68f9c35b43::t_ccf1bce0e04849 18-20,22,47-48,71,83,92,106,108,119,141,169,197,205,209-210,224,324,335,340-341,349,372,390,402,404
+docs/reference/limits.md
+  s_b46e68f9c35b43::t_980b1f6460637b 41
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c7518f21f8762afccce1eb259295b285e60588eb",
+  "prompts": {},
+  "sessions": {
+    "s_a89da1666f69a0": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7566dab8-899d-418d-acc2-15249d3817a7",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_b46e68f9c35b43": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "cdc45a48-1d4d-46f1-aa8e-45c59b4d4f4b",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
