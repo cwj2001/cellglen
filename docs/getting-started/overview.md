@@ -17,22 +17,22 @@ CellGlen runs Firecracker microVM sandboxes on Linux hosts with `/dev/kvm`. Crea
 
 <div class="cg-concepts">
   <section class="cg-concept">
-    <img src="../public/concepts/image.webp" width="470" height="460" alt="A sealed package representing a preparation input" loading="lazy" />
+    <img src="../public/concepts/image.webp" width="163" height="160" alt="A sealed package representing a preparation input" loading="lazy" />
     <h3>Base image (optional input)</h3>
     <p>Choose a built-in preset (<code>base</code>, <code>python</code>, or <code>node</code>) or supply a container image to <code>cellglen template build</code>. Building requires Docker or Podman; running a prepared template does not.</p>
   </section>
   <section class="cg-concept">
-    <img src="../public/concepts/template.webp" width="460" height="465" alt="A pristine guest-state container with RAM and private disk" loading="lazy" />
+    <img src="../public/concepts/template.webp" width="158" height="160" alt="A pristine guest-state container with RAM and private disk" loading="lazy" />
     <h3>Prepared template</h3>
     <p>An ext4 root filesystem and Firecracker snapshot prepared before sandbox creation. Keep secrets out of templates.</p>
   </section>
   <section class="cg-concept">
-    <img src="../public/concepts/sandbox.webp" width="420" height="465" alt="A guest-state container with a terminal and private file" loading="lazy" />
+    <img src="../public/concepts/sandbox.webp" width="145" height="160" alt="A guest-state container with a terminal and private file" loading="lazy" />
     <h3>Running sandbox</h3>
     <p>One Linux microVM with its own ID, access token, private ext4 disk, default-deny egress, and finite lifetime. <code>cellglen-envd</code> serves commands and files inside the guest.</p>
   </section>
   <section class="cg-concept">
-    <img src="../public/concepts/checkpoint.webp" width="555" height="390" alt="A running source beside a separate captured RAM and disk copy" loading="lazy" />
+    <img src="../public/concepts/checkpoint.webp" width="228" height="160" alt="A running source beside a separate captured RAM and disk copy" loading="lazy" />
     <h3>Checkpoint</h3>
     <p>Captured live RAM and private disk, potentially containing secrets. Restoring a checkpoint creates a new sandbox identity; it does not rewind external S3 datasets.</p>
   </section>

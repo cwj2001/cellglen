@@ -14,7 +14,8 @@ For example, install the template-build tools with Podman:
 
 ```sh
 # Ubuntu 24.04
-sudo apt-get update && sudo apt-get install -y ca-certificates curl e2fsprogs iproute2 nftables podman
+sudo apt-get update &&
+sudo apt-get install -y ca-certificates curl e2fsprogs iproute2 nftables podman
 
 # Rocky Linux 9 / RHEL 9
 sudo dnf install -y ca-certificates curl e2fsprogs iproute nftables podman
@@ -28,8 +29,9 @@ sudo dnf install -y ca-certificates curl e2fsprogs iproute nftables podman
 From a new directory, download the archive and its checksum file. The command chain extracts the archive only after verification succeeds and runs the root installer only after the preview succeeds.
 
 ```sh
-curl -fsSLO https://github.com/cwj2001/cellglen/releases/download/v0.1.0/cellglen-v0.1.0-linux-amd64.tar.gz &&
-curl -fsSLO https://github.com/cwj2001/cellglen/releases/download/v0.1.0/SHA256SUMS &&
+RELEASE=https://github.com/cwj2001/cellglen/releases/download/v0.1.0
+curl -fsSLO "$RELEASE/cellglen-v0.1.0-linux-amd64.tar.gz" &&
+curl -fsSLO "$RELEASE/SHA256SUMS" &&
 sha256sum -c SHA256SUMS &&
 tar -xzf cellglen-v0.1.0-linux-amd64.tar.gz &&
 bash cellglen-v0.1.0-linux-amd64/scripts/install.sh --dry-run --prefix /usr/local &&
@@ -105,7 +107,8 @@ Have an administrator prepare the template on a trusted build host. Install the 
 ```sh
 cellglen doctor --dir "$HOME/cellglen-local"
 # Only for an administrator-prepared root filesystem:
-cellglen template build --preset python --rootfs "${ROOTFS:?Set the absolute path to the prepared image}" \
+cellglen template build --preset python \
+  --rootfs "${ROOTFS:?Set the absolute path to the prepared image}" \
   --out "$HOME/cellglen-local/templates/python" \
   --vcpus 1 --memory 512 --disk-size-mib 1024
 ```

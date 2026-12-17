@@ -66,7 +66,13 @@ cellglen cluster node-bundle \
   --out "$HOME/cellglen-bundles/node-a-bundle.tar.gz"
 ```
 
-If deploying `node-b` too, repeat the command with `node-b`, its UID, its advertised endpoint, and a different output filename. Use the same complete `controlAddresses` list for both workers. Before adding a controller, worker, gateway, or load balancer whose addresses were not in the plan, drain affected workers and confirm that their sandboxes, retained local snapshots (after publishing any needed checkpoints), and unfinished work are gone. Adding a previously unprotected public control address changes the node's effective egress ceiling digest; retained snapshots can trigger `egress_ceiling_changed_requires_drain`. Update `controlAddresses` in the worker's deployment copy of `config/vmm-helper.json`, preserving the other settings. Apply it on each worker with `sudo cellglen host policy-apply --file /srv/cellglen-node/config/vmm-helper.json` while its VMM slots are empty. Restart `node-agent` if the restriction persists, verify the policy, and run `node ready` before reopening the workers or putting the new endpoints into service (see [Configure the node ceiling](../guides/egress.md#configure-the-node-ceiling)). Do not edit the installed `/etc/cellglen/vmm-helper.json` in place.
+If deploying `node-b` too, repeat the command with `node-b`, its UID, its advertised endpoint, and a different output filename, using the same complete `controlAddresses` list on both workers.
+
+Adding an unplanned public control address later changes each worker's effective egress ceiling digest (retained local snapshots can trigger `egress_ceiling_changed_requires_drain`). Before bringing new unplanned endpoints into service:
+
+1. Drain affected workers and confirm all sandboxes, retained local snapshots (after publishing any needed checkpoints), and unfinished work are gone.
+2. Update `controlAddresses` in the worker's deployment copy of `config/vmm-helper.json` (preserving all other settings; do not edit `/etc/cellglen/vmm-helper.json` in place).
+3. Apply while VMM slots are empty via `sudo cellglen host policy-apply --file /srv/cellglen-node/config/vmm-helper.json`, restart `node-agent` if the restriction persists, verify the policy, and run `node ready` (see [Configure the node ceiling](../guides/egress.md#configure-the-node-ceiling)).
 
 The worker bundle is a `0600` archive containing a CA-signed worker leaf certificate, its private key, the public cluster CA certificate, configuration files, and a systemd unit. The archive itself is **not signed**. `node-bundle` updates the primary's local `config/controller.json`; `cluster publish` is a separate step. Transfer each bundle over an authenticated, encrypted channel such as `scp`, keep it private, and remove temporary copies after joining. The same transfer precautions apply to gateway and replica bundles.
 
