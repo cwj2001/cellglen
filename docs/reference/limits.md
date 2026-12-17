@@ -20,7 +20,7 @@ CellGlen targets Linux `x86_64` execution nodes with `/dev/kvm`. Use this page t
 
 ## Current limits and planned work
 
-- **Hosts:** macOS, Windows, and ARM64 are not execution targets for this release. Reflink support can reduce template copy costs; it is separate from disk quota support.
+- **Hosts and reboots:** macOS, Windows, and ARM64 are not execution targets for this release. Reflink support can reduce template copy costs; it is separate from disk quota support. Default provisioning (`cellglen init` and `cellglen cluster node-bundle`) enables `runtimeCPU`, whose persisted boot identity limits automatic state reopening to same-boot daemon restarts rather than host reboots (publish checkpoints before planned reboots; see [restart and restore limits](../operations/backup-and-recovery.md#restore-node-metadata)).
 - **Storage:** Writable remote workspace volumes are planned. There is no incremental checkpoint transport or shared checkpoint garbage collection.
 - **Failover and fleet operations:** Controller replicas do not provide automated failover orchestration or automatic relocation of sandboxes when an execution node fails. Mixed-version rolling upgrades and Kubernetes packaging are not supported here.
 - **E2B extensions:** Automatic pause at timeout (`autoPause`) and traffic-triggered wake-up are not implemented. `getHost` URLs, raw TCP/WebSocket forwarding, signed file URLs, and Code Interpreter are not supported.

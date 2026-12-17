@@ -340,7 +340,7 @@ outstanding reservations.
 
 An uncertain launch does not release resources. Release requires the original VMM to exit and its CPU group to be empty and removed.
 
-The helper's `cgroupRoot` must match `nodeResources.runtimeCPU.root`. The node user needs write access to `cgroup.procs` at the common ancestor of the management and workload cgroups; otherwise the kernel can refuse the VMM launch with `EACCES`. Network helper commands remain in the management cgroup.
+The helper's `cgroupRoot` must match `nodeResources.runtimeCPU.root`, and that dedicated workload subtree must be delegated to the service UID with the CPU controller enabled and a finite `cpu.max`. The privileged `vmm-helper` handles placing Firecracker processes into per-sandbox workload cgroups; network helper commands remain in the management cgroup.
 
 ### Optional `nodeResources.disk`
 

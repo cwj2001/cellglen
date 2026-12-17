@@ -88,7 +88,7 @@ cellglen cluster join \
   --dir /srv/cellglen-node
 ```
 
-As the administrator, install the host policy and unit:
+As the administrator, review [Host jail invariants](installation.md#host-jail-invariants) (including host-wide `/etc/sudo.conf`—pass `--skip-sudoers` if the host uses IP-based sudoers rules—and `/dev/kvm` access for jailed Firecracker UIDs), then install the host policy and unit:
 
 ```sh
 sudo cellglen host setup --dir /srv/cellglen-node --install-systemd --dry-run &&
@@ -104,7 +104,7 @@ cellglen template build \
   --vcpus 1 --memory 512 --disk-size-mib 1024
 ```
 
-Set any [additional catalog entries](../guides/templates.md#multiple-templates-on-one-node) before the first start. Once the checks pass and the templates are present, the administrator runs `sudo cellglen service start --name node-agent --enable`. Check with `cellglen service status --name node-agent`. Repeat on each worker with its own bundle. Match the default template geometry to the controller configuration if you customize it.
+Set any [additional catalog entries](../guides/templates.md#multiple-templates-on-one-node) before the first start. Once the checks pass and the templates are present, the administrator runs `sudo cellglen service start --name node-agent --enable`. Check with `cellglen service status --name node-agent`. Repeat on each worker with its own bundle. Match the default template geometry to the controller configuration if you customize it. Note that `cluster node-bundle` enables `runtimeCPU` by default, so automatic ledger reopening applies to same-boot daemon restarts rather than host reboots; see [restart and restore limits](../operations/backup-and-recovery.md#restore-node-metadata).
 
 ## 4. Publish cluster config and start the controller
 

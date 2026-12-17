@@ -1,11 +1,23 @@
 <p align="center">
-  <a href="#gh-light-mode-only"><img src="docs/public/readme/hero-light.svg#gh-light-mode-only" width="100%" alt="CellGlen: Self-hosted E2B-compatible Firecracker sandboxes on Linux"></a>
-  <a href="#gh-dark-mode-only"><img src="docs/public/readme/hero-dark.svg#gh-dark-mode-only" width="100%" alt="CellGlen: Self-hosted E2B-compatible Firecracker sandboxes on Linux"></a>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/public/readme/hero-dark.svg">
+    <img src="docs/public/readme/hero-light.svg" width="100%" alt="CellGlen: Self-hosted E2B-compatible Firecracker sandboxes on Linux">
+  </picture>
 </p>
 
-CellGlen runs Firecracker microVM sandboxes on Linux hosts with `/dev/kvm`. Use the `cellglen` CLI, the HTTP API, or the official E2B JavaScript and Python SDKs (`2.55.0`) to create sandboxes, run commands, and exchange files.
+<p align="center">
+  Firecracker microVM sandboxes on Linux hosts with <code>/dev/kvm</code>.<br>
+  Use the <code>cellglen</code> CLI, HTTP API, or official E2B JavaScript and Python SDKs (<code>2.55.0</code>).
+</p>
 
-[Install](docs/getting-started/installation.md) · [Quickstart](docs/getting-started/quickstart.md) · [Cluster setup](docs/getting-started/cluster.md) · [Benchmarks](docs/operations/benchmarks.md) · [Documentation](docs/index.md) · [Roadmap](ROADMAP.md)
+<p align="center">
+  <a href="docs/getting-started/installation.md"><strong>Install</strong></a> &nbsp;·&nbsp;
+  <a href="docs/getting-started/quickstart.md"><strong>Quickstart</strong></a> &nbsp;·&nbsp;
+  <a href="docs/getting-started/cluster.md"><strong>Cluster setup</strong></a> &nbsp;·&nbsp;
+  <a href="docs/operations/benchmarks.md"><strong>Benchmarks</strong></a> &nbsp;·&nbsp;
+  <a href="docs/index.md"><strong>Documentation</strong></a> &nbsp;·&nbsp;
+  <a href="ROADMAP.md"><strong>Roadmap</strong></a>
+</p>
 
 ## Why CellGlen
 
@@ -16,17 +28,23 @@ CellGlen runs Firecracker microVM sandboxes on Linux hosts with `/dev/kvm`. Use 
 ## Benchmark highlights
 
 <p align="center">
-  <a href="docs/operations/benchmarks.md#gh-light-mode-only"><img src="docs/public/readme/benchmarks-light.svg#gh-light-mode-only" width="100%" alt="CellGlen v0.1.0 benchmark highlights: 4,989 active microVMs with 32 MiB dirty RAM each on 104c 376 GiB bare metal, 206 ms median template create, 2,592 ops/s direct exec peak across 500 VMs, and 461,892 creates over 24 hours with zero HTTP 500s"></a>
-  <a href="docs/operations/benchmarks.md#gh-dark-mode-only"><img src="docs/public/readme/benchmarks-dark.svg#gh-dark-mode-only" width="100%" alt="CellGlen v0.1.0 benchmark highlights: 4,989 active microVMs with 32 MiB dirty RAM each on 104c 376 GiB bare metal, 206 ms median template create, 2,592 ops/s direct exec peak across 500 VMs, and 461,892 creates over 24 hours with zero HTTP 500s"></a>
+  <a href="docs/operations/benchmarks.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/public/readme/benchmarks-dark.svg">
+      <img src="docs/public/readme/benchmarks-light.svg" width="100%" alt="CellGlen v0.1.0 development benchmarks: 4,989 active microVMs with 32 MiB dirty RAM each on 104 vCPU 376 GiB bare metal, 206 ms sequential median template create with 28.1 creates/s at 64 concurrency, 2,592 ops/s direct exec peak across 500 VMs with zero errors up to 2,048 concurrency when maxConcurrentGuestRequests is 4096, and 461,892 creates over 24 hours with zero HTTP 500s plus 30.1 s 406-VM node HA recovery">
+    </picture>
+  </a>
 </p>
 
 See [benchmarks and sizing](docs/operations/benchmarks.md) for full hardware setups, concurrency tables, failure rates, and caveats, or [`validation/benchmarks/`](validation/benchmarks/README.md) for destructive benchmark harnesses intended for disposable test deployments.
 
 ## Single-host quickstart
 
-Requires an `x86_64` Linux bare-metal host (recommended for high density) or a VM with nested KVM enabled, plus `systemd`, cgroup v2, `ip`, `nftables` with `destroy` support, Docker or Podman for template builds, and at least 8 GiB effective memory. See [Single-host install](docs/getting-started/installation.md) for host prerequisites, optional disk quotas, and [Build from source](docs/getting-started/installation.md#build-from-source).
+Requires an `x86_64` Linux bare-metal host (recommended for high density) or a VM with nested KVM enabled, plus `systemd`, cgroup v2, `ip`, `nftables` with `destroy` support, Docker or Podman for template builds, and at least 8 GiB effective memory. See [Single-host install](docs/getting-started/installation.md) for full prerequisites, [Host jail invariants](docs/getting-started/installation.md#host-jail-invariants), and [Build from source](docs/getting-started/installation.md#build-from-source).
 
-Run as an administrator with `SERVICE_USER` set to a dedicated non-root account that can access `/dev/kvm`:
+Before running `cellglen up`, note that it writes host-wide `/etc/sudo.conf` (`Set probe_interfaces false`, not skipped by `up`—hosts with IP-based sudoers rules should use the manual setup with `host setup --skip-sudoers`), and jailed Firecracker UIDs need `/dev/kvm` read/write access in addition to `$SERVICE_USER`.
+
+Run as an administrator with `SERVICE_USER` set to a dedicated non-root account:
 
 ```sh
 (
@@ -80,7 +98,7 @@ Store secrets in the write-only `/secrets` vault for `network.rules`, or configu
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/readme-architecture-dark.svg">
-    <img src="docs/diagrams/readme-architecture-light.svg" width="440" alt="The controller uses SQLite or PostgreSQL for policy and routes management requests to the execution node. Sandbox I/O reaches that node through the controller proxy or an optional data gateway. Execution nodes run Firecracker microVMs and own guest execution and recovery state.">
+    <img src="docs/diagrams/readme-architecture-light.svg" width="380" alt="The controller uses SQLite or PostgreSQL for policy and routes management requests to the execution node. Sandbox I/O reaches that node through the controller proxy or an optional data gateway. Execution nodes run Firecracker microVMs and own guest execution and recovery state.">
   </picture>
 </p>
 

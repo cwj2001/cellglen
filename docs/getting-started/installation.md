@@ -4,7 +4,7 @@ Install CellGlen on one Linux host to run Firecracker sandboxes with a local SQL
 
 ## Host prerequisites
 
-- **Host:** Use `x86_64` Linux with `systemd`, cgroup v2, the `ip` utility (`iproute2` on Ubuntu, `iproute` on RHEL-family hosts), and `nftables` (`nft`) with support for `destroy` operations. The dedicated non-root service user must have read and write access to `/dev/kvm`. An administrator installs the binaries, provisions the host, prepares template root filesystems, and controls systemd. Do not grant those privileges to the runtime account.
+- **Host:** Use `x86_64` Linux with `systemd`, cgroup v2, the `ip` utility (`iproute2` on Ubuntu, `iproute` on RHEL-family hosts), and `nftables` (`nft`) with support for `destroy` operations. Both the dedicated non-root service user and the jailed Firecracker UIDs (`uidBase + slot`, opened without supplementary groups) need read and write access to `/dev/kvm` before template capture—see [Host jail invariants](#host-jail-invariants). An administrator installs the binaries, provisions the host, prepares template root filesystems, and controls systemd. Do not grant those privileges to the runtime account.
 - **Template build:** Install Docker or Podman and `mkfs.ext4`. The container runtime must work as root and be able to access the base image and package repositories. The `python` preset uses `python:3.12-alpine`. Allow host access to download the pinned Firecracker and guest kernel artifacts. Docker and Podman are not sandbox runtime dependencies.
 - **Memory:** Before bootstrap, check that the effective memory limit (host RAM, capped by any applicable cgroup limit) is at least **8 GiB**: a **4 GiB** sandbox memory pool plus a **4 GiB** system reserve. This is a limit check, not a guarantee of free memory for sandbox starts.
 - **Disk:** The quota-enabled examples below use the filesystem backing `~/cellglen-local/home`. Before bootstrap, check that it has at least **34 GiB total capacity**: a **20 GiB** sandbox pool, **8 GiB** for cache, **4 GiB** of headroom, and a **2 GiB** recovery reserve. Also leave sufficient free space and inodes for templates and workloads. Quota enrollment supports only XFS, ext4, and tmpfs with finite byte and inode counts; use XFS or ext4 for persistent state.
@@ -21,7 +21,7 @@ sudo dnf install -y ca-certificates curl e2fsprogs iproute nftables podman
 ```
 
 > [!NOTE]
-> The published `v0.1.0` Linux `amd64` release archive was compiled against `glibc 2.34`. On hosts with an older `glibc`—or if a release artifact targets a newer `glibc` than your host—use [Build from source](#build-from-source) to compile against your system libc. Check that the installed `nftables` and kernel support the helper's `destroy` operations; upgrade host tooling or the distribution if they do not.
+> The published `v0.1.0` Linux `amd64` release archive links at most against `GLIBC_2.34` (`vmm-helper` and `cellglen-envd` are statically linked). Note that `.github/workflows/release.yml` currently compiles tag builds on `ubuntu-24.04` (`glibc 2.39`). If a prebuilt archive targets a newer `glibc` than your host, use [Build from source](#build-from-source) to compile against your system libc. Check that the installed `nftables` and kernel support the helper's `destroy` operations; upgrade host tooling or the distribution if they do not.
 
 ## 1. Install the release archive
 
@@ -42,6 +42,9 @@ The installer also checks the bundled file digests. It installs `cellglen` and `
 
 ## 2. Guided bootstrap (`cellglen up`)
 
+> [!NOTE]
+> `cellglen up` runs `host setup` without `--skip-sudoers`, which sets `Set probe_interfaces false` in host-wide `/etc/sudo.conf`. If your host uses IP-based sudoers rules, use the manual setup below with `host setup --skip-sudoers` instead. Also ensure jailed Firecracker UIDs can open `/dev/kvm` ([Host jail invariants](#host-jail-invariants)) before running `up`.
+
 As the administrator, set `SERVICE_USER` to the dedicated non-root runtime account. The default deployment directory is `cellglen-local` under **that account's** home, not the administrator's. Add `--enable-disk-quota` to both `up` commands if enrolling disk quotas (requires 34 GiB capacity on XFS or ext4), or `--with-s3fs` if you need read-only S3 `/dataset` bindings.
 
 ```sh
@@ -61,6 +64,9 @@ As the service user, run `cellglen template list` to confirm that `python` is av
 4. `doctor` checks the host and deployment from the service account.
 5. `template build` builds the `python` root filesystem as root and captures the template as the service user. It does not require passwordless sudo for the container runtime or filesystem tools.
 6. `service start` enables and starts `cellglen-local.service` as root.
+
+> [!IMPORTANT]
+> Both guided and manual single-host setups enable `runtimeCPU` by default. Automatic state reopening works for daemon restarts within the **same Linux boot**; after a host reboot, the persisted boot identity refuses reopening—publish checkpoints before planned reboots and see [restart and restore limits](../operations/backup-and-recovery.md#restore-node-metadata).
 
 Continue to [Your first sandbox](quickstart.md) with the `python` template.
 
@@ -138,7 +144,7 @@ cellglen version
 cellglen serve controller --version
 ```
 
-### Host jail invariants
+## Host jail invariants
 
 `cellglen up` and `cellglen host setup` configure the host jail. If you provision the host separately, preserve these requirements:
 

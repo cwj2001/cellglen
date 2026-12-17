@@ -6,7 +6,7 @@ These examples use the `python` template from the [single-host installation](ins
 
 ## 1. Quick test with `cellglen` CLI
 
-You can run the CLI from any directory. Install `jq` to extract the sandbox ID. Single-host bootstrap installs a default client profile in the service account's `~/.config/cellglen/config.json`. If running from a different account or profile, set `CELLGLEN_CONFIG` to your private copy of `"$DEPLOY_DIR/client/config.json"`.
+You can run the CLI from any directory as `$SERVICE_USER`. Install `jq` to extract the sandbox ID. Single-host bootstrap installs a default client profile in the service account's `~/.config/cellglen/config.json`. To run from a different OS account, provision a separate caller-owned `0600` CLI config pointing to a readable CA bundle (`caFile`) and a caller-owned `0600` copy of the management API key (`managementKeyFile`) in a `0700` directory, then set `CELLGLEN_CONFIG` to that config file (copying `client/config.json` unchanged retains paths inside `$SERVICE_USER`'s private directories and fails CLI ownership checks).
 
 ```sh
 cellglen config check &&
