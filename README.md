@@ -29,7 +29,7 @@ Full tables, hardware details, and observed bottlenecks (synchronous `rtnl_lock`
 
 ## Single-host quickstart
 
-Use an `x86_64` Linux host with `/dev/kvm`, `systemd`, the `ip` utility (`iproute2` on Ubuntu, `iproute` on RHEL-family hosts), and `nftables` with `destroy` support. Building a preset requires Docker or Podman and access to the base image and package repositories. Use ext4 or XFS for disk quotas; btrfs supports reflinks but not quota enrollment. The prebuilt `v0.1.0` archive targets `glibc 2.34+` (Rocky Linux 9 / RHEL 9, Ubuntu 22.04/24.04, Debian 12); for older `glibc`, see [Build from source](docs/getting-started/installation.md#build-from-source) (the same host tools are required).
+Use an `x86_64` Linux bare-metal host (recommended for high density) or a VM with nested KVM enabled—standard cloud VMs without `/dev/kvm` cannot run Firecracker. The host also needs `systemd`, the `ip` utility (`iproute2` on Ubuntu, `iproute` on RHEL-family hosts), and `nftables` with `destroy` support. Building a preset requires Docker or Podman and access to the base image and package repositories. Use ext4 or XFS for disk quotas; btrfs supports reflinks but not quota enrollment. The prebuilt `v0.1.0` archive targets `glibc 2.34+` (Rocky Linux 9 / RHEL 9, Ubuntu 22.04/24.04, Debian 12); for older `glibc`, see [Build from source](docs/getting-started/installation.md#build-from-source) (the same host tools are required).
 
 Run this block as an administrator. Set `SERVICE_USER` to the dedicated non-root account with `/dev/kvm` access. Bootstrap builds the guest root filesystem as root and runs template capture as the service user. At runtime, that account needs only the exact-path `vmm-helper` sudo rule. See [project status and limits](docs/reference/limits.md) for the v0.1.0 release scope.
 
@@ -48,14 +48,6 @@ Run this block as an administrator. Set `SERVICE_USER` to the dedicated non-root
 ```
 
 As the service user, run `cellglen template list` to confirm that `python` is available. To serve multiple templates, use the [manual setup](docs/getting-started/installation.md#guided-bootstrap) and configure the [catalog](docs/guides/templates.md#multiple-templates-on-one-node) before the first start. Changing the catalog of an initialized node requires a drained replacement or fresh provisioning; restarting with an edited catalog will not work.
-
-## Where to run CellGlen
-
-| Environment | What to check |
-| --- | --- |
-| Hetzner Dedicated Bare Metal | `AX` and `EX` dedicated servers can run Linux KVM. Hetzner Cloud `CX` and `CPX` VMs do not support nested virtualization; see the [Cloud FAQ](https://docs.hetzner.com/cloud/servers/faq/). |
-| Google Compute Engine | Enable nested virtualization on a supported Intel machine series. Check the [Compute Engine restrictions](https://docs.cloud.google.com/compute/docs/instances/nested-virtualization/overview#restrictions) for supported series and exceptions. |
-| Other providers or local Linux | Use an `x86_64` bare-metal host or a VM with provider-supported nested KVM. Verify the service user can access `/dev/kvm`. |
 
 ## Use with official E2B SDKs
 
