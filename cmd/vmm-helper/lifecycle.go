@@ -274,10 +274,10 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 		}
 	}
 	if mem != nil {
-		if err = mem.Chmod(firecracker.RestoreInputMode); err != nil {
+		if err = ensureFileMode(mem, firecracker.RestoreInputMode); err != nil {
 			return err
 		}
-		if err = snapState.Chmod(firecracker.RestoreInputMode); err != nil {
+		if err = ensureFileMode(snapState, firecracker.RestoreInputMode); err != nil {
 			return err
 		}
 		if spec.Mem, err = addMount(mem, true); err != nil {
@@ -354,6 +354,19 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 		}
 	}
 	return errors.New("VMM control socket timeout")
+}
+
+// ensureFileMode skips Chmod when the file already has mode so concurrent
+// restores sharing an immutable template snapshot never bump its ctime.
+func ensureFileMode(f *os.File, mode os.FileMode) error {
+	var st unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
+		return err
+	}
+	if os.FileMode(st.Mode)&07777 == mode {
+		return nil
+	}
+	return f.Chmod(mode)
 }
 
 func spawn(s spawnSpec) error {

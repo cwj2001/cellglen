@@ -56,9 +56,6 @@ func (a *Agent) retainRestoredAncestry(ctx context.Context, i core.Instance, r s
 		return true
 	}
 	if indep, ok := backend.(worker.IndependentSuspensionBackingEngine); ok {
-		if a.checkpoints == nil {
-			return false
-		}
 		a.mu.Lock()
 		protected := a.hasInFlightCheckpointExportLocked(r.SnapshotID) || a.hasOtherSandboxSuspensionReferenceLocked(i.ID, r.SnapshotID)
 		a.mu.Unlock()
@@ -306,6 +303,36 @@ func (a *Agent) releaseExportBacking(ctx context.Context, id, snapshotID string)
 	_ = a.retireBackingEntry(ctx, i, &r, idx, true)
 }
 
+func (a *Agent) releaseUnreferencedBackingsForInstance(ctx context.Context, id string) {
+	a.mu.Lock()
+	if a.closed || a.active[id] {
+		a.mu.Unlock()
+		return
+	}
+	r, err := a.suspension(id)
+	if err != nil || len(r.Backings) == 0 {
+		a.mu.Unlock()
+		return
+	}
+	candidates := make([]string, 0, len(r.Backings))
+	for _, b := range r.Backings {
+		if b.Kind == "captured" {
+			candidates = append(candidates, b.SnapshotID)
+		}
+	}
+	a.mu.Unlock()
+	for _, snapshotID := range candidates {
+		a.releaseExportBacking(ctx, id, snapshotID)
+	}
+}
+
+func (a *Agent) confirmSnapshotCacheAbsent(ctx context.Context, snapshotID string) error {
+	if confirmer, ok := a.engine.(worker.SnapshotCacheAbsenceConfirmer); ok {
+		return confirmer.ConfirmSnapshotCacheAbsent(ctx, snapshotID)
+	}
+	return nil
+}
+
 // Terminal disposal and committed remote successors retire children first.
 func (a *Agent) retireSuspensionBackings(ctx context.Context, id string, mutate bool) error {
 	for {
@@ -372,7 +399,7 @@ func (a *Agent) removeBackingArtifact(ctx context.Context, i core.Instance, snap
 				return errors.New("native ancestry graph remains retained")
 			}
 		}
-		return nil
+		return a.confirmSnapshotCacheAbsent(ctx, snapshot.ID)
 	}
 
 	var absent func(context.Context, string) error
@@ -386,7 +413,7 @@ func (a *Agent) removeBackingArtifact(ctx context.Context, i core.Instance, snap
 		return errors.New("native backing physical absence proof unavailable")
 	}
 	if absent(ctx, snapshot.ID) == nil {
-		return nil
+		return a.confirmSnapshotCacheAbsent(ctx, snapshot.ID)
 	}
 	selected, ok := a.suspensionBackend(i)
 	ownership, owned := selected.(worker.SuspensionBackingEngine)
@@ -396,7 +423,7 @@ func (a *Agent) removeBackingArtifact(ctx context.Context, i core.Instance, snap
 	if a.engine.RemoveSnapshot(ctx, snapshot) != nil || absent(ctx, snapshot.ID) != nil {
 		return errors.New("native captured ancestry remains retained")
 	}
-	return nil
+	return a.confirmSnapshotCacheAbsent(ctx, snapshot.ID)
 }
 
 // Caller holds a.mu. The import proof already owns the authority lock; share

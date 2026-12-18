@@ -302,6 +302,9 @@ func (a *Agent) retireRemoteLocalSource(ctx context.Context, i core.Instance, r 
 			return errors.New("local Full source remains retained")
 		}
 	}
+	if err := a.confirmSnapshotCacheAbsent(ctx, snapshot.ID); err != nil {
+		return err
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	current, err := a.suspension(i.ID)

@@ -45,6 +45,7 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 			if record.Receipt.Version != 1 || record.Receipt.ID != record.ID || !validCheckpointDigest(record.Receipt.ManifestSHA256) {
 				return pending()
 			}
+			a.releaseUnreferencedBackingsAfterExport(ctx, record.SnapshotID)
 			return response{Checkpoint: &record.Receipt}
 		}
 	}

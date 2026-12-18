@@ -143,6 +143,11 @@ func runCaptureCopy(s captureCopySpec) error {
 }
 
 func copyCaptureExtents(source, target *os.File, size int64) error {
+	// Pre-size target before writing sparse runs so filesystems like XFS do not
+	// trigger speculative EOF preallocation into unwritten neighbor holes.
+	if err := target.Truncate(size); err != nil {
+		return err
+	}
 	for offset := int64(0); offset < size; {
 		data, err := unix.Seek(int(source.Fd()), offset, unix.SEEK_DATA)
 		if errors.Is(err, unix.ENXIO) {

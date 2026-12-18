@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/klauspost/compress/zstd"
@@ -152,7 +153,26 @@ func fcFileHasSize(path string, size int64) bool {
 	return err == nil && s.Mode().IsRegular() && s.Size() == size
 }
 
-func (m *fcHibernationMetadata) provePayloads(dir string) error {
+func fcVerifyFileSHA256(ctx context.Context, path string, expectedSize int64, expectedSHA256 string) error {
+	in, err := openFCImage(path, os.O_RDONLY, expectedSize)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	if in.before.Size != expectedSize {
+		return errors.New("Firecracker image size mismatch")
+	}
+	h := sha256.New()
+	if _, err = io.CopyN(h, archiveContextReader{ctx, in}, expectedSize); err != nil {
+		return err
+	}
+	if hex.EncodeToString(h.Sum(nil)) != expectedSHA256 {
+		return errors.New("Firecracker image digest mismatch")
+	}
+	return in.unchanged()
+}
+
+func (m *fcHibernationMetadata) provePayloads(ctx context.Context, dir string) error {
 	marker, err := openFCImage(filepath.Join(dir, "complete"), os.O_RDONLY, 2)
 	if err != nil {
 		return err
@@ -163,25 +183,92 @@ func (m *fcHibernationMetadata) provePayloads(dir string) error {
 	if err != nil || string(contents[:]) != "1\n" {
 		return errors.New("Firecracker hibernation publication incomplete")
 	}
+	d, _, err := readFCDescriptor(dir)
+	if err != nil || !m.matches(d) {
+		return errors.New("Firecracker hibernation descriptor mismatch")
+	}
 	for _, p := range [...]fcHibernationPayload{m.MemPayload, m.RootfsPayload, m.StatePayload} {
-		if !fcFileHasSize(filepath.Join(dir, p.File), p.CompressedBytes) {
+		if err := fcVerifyFileSHA256(ctx, filepath.Join(dir, p.File), p.CompressedBytes, p.CompressedSHA256); err != nil {
 			return errors.New("Firecracker hibernation payload unavailable or changed")
 		}
 	}
 	return nil
 }
 
-func (m *fcHibernationMetadata) prove(dir string) error {
-	if err := m.provePayloads(dir); err != nil {
+func (m *fcHibernationMetadata) prove(ctx context.Context, dir string) error {
+	if err := m.provePayloads(ctx, dir); err != nil {
 		return err
 	}
 	if m.Mode == fcHibernationModeDiff {
-		base := filepath.Join(filepath.Dir(dir), m.BaseSnapshotID)
-		if s, err := os.Lstat(base); err != nil || !s.IsDir() || !fcFileHasSize(filepath.Join(base, "snapshot.mem"), m.BaseMemBytes) || !fcFileHasSize(filepath.Join(base, "rootfs.ext4"), m.BaseRootfsBytes) {
+		base, err := m.fcSnapshotBase.open(ctx, filepath.Join(filepath.Dir(dir), m.BaseSnapshotID))
+		if err != nil {
 			return errors.New("Firecracker hibernation base unavailable or changed")
 		}
+		base.close()
 	}
 	return nil
+}
+
+var fcSparse4KCache sync.Map // uint64(Stat_t.Dev) -> bool
+
+// fcSupportsExact4KSparse reports whether dir's filesystem preserves exact
+// 4 KiB SEEK_DATA/SEEK_HOLE boundaries without coarse folio/cluster padding.
+func fcSupportsExact4KSparse(dir string) bool {
+	if os.Getpagesize() != fcSparsePageSize {
+		return false
+	}
+	var st unix.Stat_t
+	if err := unix.Stat(dir, &st); err != nil {
+		return false
+	}
+	if cached, ok := fcSparse4KCache.Load(st.Dev); ok {
+		return cached.(bool)
+	}
+	ok := fcProbeExact4KSparse(dir)
+	fcSparse4KCache.Store(st.Dev, ok)
+	return ok
+}
+
+func fcProbeExact4KSparse(dir string) bool {
+	f, err := os.CreateTemp(dir, ".fc-sparse-probe-*")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	defer os.Remove(name)
+	defer f.Close()
+	if err := f.Truncate(4 << 20); err != nil {
+		return false
+	}
+	page := bytes.Repeat([]byte{0x5a}, fcSparsePageSize)
+	if _, err := f.WriteAt(page, fcSparsePageSize); err != nil {
+		return false
+	}
+	if _, err := f.WriteAt(page, 3*fcSparsePageSize); err != nil {
+		return false
+	}
+	if err := f.Sync(); err != nil {
+		return false
+	}
+	fd := int(f.Fd())
+	d1, err := unix.Seek(fd, 0, unix.SEEK_DATA)
+	if err != nil || d1 != fcSparsePageSize {
+		return false
+	}
+	h1, err := unix.Seek(fd, d1, unix.SEEK_HOLE)
+	if err != nil || h1 != 2*fcSparsePageSize {
+		return false
+	}
+	d2, err := unix.Seek(fd, h1, unix.SEEK_DATA)
+	if err != nil || d2 != 3*fcSparsePageSize {
+		return false
+	}
+	h2, err := unix.Seek(fd, d2, unix.SEEK_HOLE)
+	if err != nil || h2 != 4*fcSparsePageSize {
+		return false
+	}
+	_, err = unix.Seek(fd, h2, unix.SEEK_DATA)
+	return errors.Is(err, unix.ENXIO)
 }
 
 // Pin verified inodes across admission and clone. In particular, never reopen a

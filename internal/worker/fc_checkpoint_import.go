@@ -2,7 +2,10 @@ package worker
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -365,6 +368,80 @@ func (f *Firecracker) BackingStillReferenced(ctx context.Context, instanceID, ac
 		o.ParentFullMemPath == filepath.Join(snapshots, backingSnapshotID, "snapshot.mem"), nil
 }
 
+// SnapshotCacheAbsenceConfirmer reconciles a snapshot's disk-cache reservation
+// after the underlying directory is already proven absent on disk.
+type SnapshotCacheAbsenceConfirmer interface {
+	ConfirmSnapshotCacheAbsent(ctx context.Context, snapshotID string) error
+}
+
+var _ SnapshotCacheAbsenceConfirmer = (*Firecracker)(nil)
+
+func (f *Firecracker) ConfirmSnapshotCacheAbsent(ctx context.Context, snapshotID string) error {
+	if err := f.ProveCheckpointGraphAbsent(ctx, snapshotID); err != nil {
+		return err
+	}
+	if f.w.resources != nil {
+		return f.w.resources.ConfirmCacheAbsent("snapshot:"+snapshotID, f.Config().Home)
+	}
+	return nil
+}
+
+// fcBackingMember derives the immutable CheckpointMember identity for a local
+// snapshot directory without requiring validatedTemplate (supporting local-only
+// Firecracker nodes where checkpoints are disabled).
+func (f *Firecracker) fcBackingMember(ctx context.Context, sourceID, snapshotID string) (CheckpointMember, bool, error) {
+	if !identifier.MatchString(snapshotID) {
+		return CheckpointMember{}, false, errors.New("invalid Firecracker backing identity")
+	}
+	dir := filepath.Join(f.Config().Home, "snapshots", snapshotID)
+	if _, err := os.Lstat(dir); os.IsNotExist(err) {
+		return CheckpointMember{}, true, nil
+	} else if err != nil {
+		return CheckpointMember{}, false, err
+	}
+	if info, err := os.Lstat(filepath.Join(dir, "complete")); err != nil || !info.Mode().IsRegular() {
+		return CheckpointMember{}, false, errors.New("Firecracker backing is not published")
+	}
+	d, encoded, derr := readFCDescriptor(dir)
+	if derr == nil {
+		if sourceID != "" && d.SourceID != sourceID {
+			return CheckpointMember{}, false, errors.New("Firecracker backing source mismatch")
+		}
+		compact, err := readFCHibernation(dir)
+		if err != nil {
+			return CheckpointMember{}, false, err
+		}
+		if compact != nil {
+			if err = compact.provePayloads(ctx, dir); err != nil {
+				return CheckpointMember{}, false, err
+			}
+		} else {
+			for _, name := range fcCheckpointFiles {
+				if !fcFileHasSize(filepath.Join(dir, name), d.Sizes[name]) {
+					return CheckpointMember{}, false, errors.New("Firecracker backing member changed")
+				}
+			}
+		}
+		digest := digestBytes(encoded)
+		return CheckpointMember{ID: "snap_" + digest[:32], Digest: "sha256:" + digest, Name: "capture", Scope: "full"}, false, nil
+	}
+	if !errors.Is(derr, os.ErrNotExist) {
+		return CheckpointMember{}, false, derr
+	}
+	// Legacy v0.1 raw snapshots without descriptor.json still bind to their sizes.
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "legacy:%s:%s", sourceID, snapshotID)
+	for _, name := range fcCheckpointFiles {
+		info, err := os.Lstat(filepath.Join(dir, name))
+		if err != nil || !info.Mode().IsRegular() || info.Size() < 1 {
+			return CheckpointMember{}, false, errors.New("Firecracker legacy backing member unavailable")
+		}
+		_, _ = fmt.Fprintf(h, ":%s=%d", name, info.Size())
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+	return CheckpointMember{ID: "snap_" + sum[:32], Digest: "sha256:" + sum, Name: "capture", Scope: "full"}, false, nil
+}
+
 var _ SuspensionBackingEngine = (*Firecracker)(nil)
 
 // InspectSuspensionBacking reports the single logical Full checkpoint member.
@@ -373,11 +450,11 @@ func (f *Firecracker) InspectSuspensionBacking(ctx context.Context, i core.Insta
 	if !validSuspensionBackingSnapshot(snapshot) || snapshot.SourceID != i.ID {
 		return CheckpointMember{}, errors.New("suspension backing identity invalid")
 	}
-	evidence, _, err := f.fcCaptureEvidenceFor(i.ID, i.TemplateID, snapshot.ID, nil)
-	if err != nil {
-		return CheckpointMember{}, err
+	member, absent, err := f.fcBackingMember(ctx, i.ID, snapshot.ID)
+	if err != nil || absent {
+		return CheckpointMember{}, errors.New("suspension backing identity unavailable")
 	}
-	return CheckpointMember{ID: evidence.NativeID, Digest: evidence.NativeDigest, Name: "capture", Scope: "full"}, nil
+	return member, nil
 }
 
 // ProveSuspensionBackingSubset: the backing is absent or exactly member.
@@ -386,11 +463,11 @@ func (f *Firecracker) ProveSuspensionBackingSubset(ctx context.Context, snapshot
 	if !validSuspensionBackingSnapshot(snapshot) || !validSuspensionBackingMember(member) {
 		return errors.New("suspension backing original cleanup identity invalid")
 	}
-	evidence, absent, err := f.fcGraphMember(ctx, snapshot.ID)
+	actual, absent, err := f.fcBackingMember(ctx, snapshot.SourceID, snapshot.ID)
 	if err == nil && absent {
 		return f.ProveCheckpointGraphAbsent(ctx, snapshot.ID)
 	}
-	if err != nil || evidence.NativeID != member.ID || evidence.NativeDigest != member.Digest {
+	if err != nil || actual != member {
 		return errors.New("suspension backing differs from the original member")
 	}
 	return nil

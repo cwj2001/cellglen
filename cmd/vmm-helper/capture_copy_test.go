@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
 )
 
@@ -170,6 +171,74 @@ func TestCopyCaptureExtentsPreservesSparseSnapshotMemory(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCopyCaptureExtentsAvoidsPreallocOnLargeSparseRun(t *testing.T) {
+	const size, pageSize = 16 << 20, 4 << 10
+	dir := t.TempDir()
+	source, err := os.Create(filepath.Join(dir, "snapshot.mem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	target, err := os.Create(filepath.Join(dir, "copy.mem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	if err := source.Truncate(size); err != nil {
+		t.Fatal(err)
+	}
+	run := bytes.Repeat([]byte{0x4f}, 2<<20+pageSize)
+	if _, err := source.WriteAt(run, 0); err != nil {
+		t.Fatal(err)
+	}
+	tail := bytes.Repeat([]byte{0x9c}, pageSize)
+	if _, err := source.WriteAt(tail, size-pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyCaptureExtents(source, target, size); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := statFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Size != size || st.Blocks*512 >= 3<<20 {
+		t.Fatalf("copyCaptureExtents densified holes: size=%d allocated=%d", st.Size, st.Blocks*512)
+	}
+}
+
+func TestEnsureFileModePreservesCtimeWhenUnchanged(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "snapshot.mem")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := ensureFileMode(f, firecracker.RestoreInputMode); err != nil {
+		t.Fatal(err)
+	}
+	before, err := statFile(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.FileMode(before.Mode)&07777 != firecracker.RestoreInputMode {
+		t.Fatalf("mode=%#o, want %#o", before.Mode&07777, firecracker.RestoreInputMode)
+	}
+	if err := ensureFileMode(f, firecracker.RestoreInputMode); err != nil {
+		t.Fatal(err)
+	}
+	after, err := statFile(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Ctim != before.Ctim {
+		t.Fatalf("ensureFileMode bumped ctime on already-%#o file: %+v -> %+v", firecracker.RestoreInputMode, before.Ctim, after.Ctim)
 	}
 }
 

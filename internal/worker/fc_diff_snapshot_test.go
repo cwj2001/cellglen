@@ -19,6 +19,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sys/unix"
@@ -852,4 +853,99 @@ func TestFCLegacyHibernationRestoreAndBacking(t *testing.T) {
 		t.Fatal("legacy fork no longer uses raw capture inputs")
 	}
 	fcAssertBacking(t, f, fork, "", s.ID, true)
+}
+
+func TestFCHibernationCoarseSparseFallbackPreservesRAM(t *testing.T) {
+	f, d, i := fcCycleFixture(t)
+	f.sparse4KProbe = func(string) bool { return false }
+	// Cycle 1: dirty a page and clear a non-zero base page.
+	d.setPage(0, 0x00)
+	d.setPage(2, 0x7a)
+	want1 := bytes.Clone(d.ram)
+	s1, resume1 := fcHibernate(t, f, i, "coarse1")
+	m1, err := readFCHibernation(filepath.Join(f.Config().Home, "snapshots", s1.ID))
+	fcMust(t, err)
+	if d.lastType != "Full" || m1.Mode != fcHibernationModeDiff {
+		t.Fatalf("coarse sparse FS should capture Full and encode diff against base: api=%s mode=%s", d.lastType, m1.Mode)
+	}
+	fcMust(t, f.RestoreSuspended(t.Context(), i, core.Storage{}, s1, resume1))
+	fcAssertImage(t, d.input.Mem, want1, 0644)
+
+	// Cycle 2: mutate another page and verify untouched base pages survive intact.
+	d.setPage(4, 0x9b)
+	want2 := bytes.Clone(d.ram)
+	s2, resume2 := fcHibernate(t, f, i, "coarse2")
+	m2, err := readFCHibernation(filepath.Join(f.Config().Home, "snapshots", s2.ID))
+	fcMust(t, err)
+	if d.lastType != "Full" || m2.Mode != fcHibernationModeDiff {
+		t.Fatalf("cycle 2 coarse sparse FS should capture Full and encode diff: api=%s mode=%s", d.lastType, m2.Mode)
+	}
+	fcMust(t, f.RestoreSuspended(t.Context(), i, core.Storage{}, s2, resume2))
+	fcAssertImage(t, d.input.Mem, want2, 0644)
+}
+
+func TestFCProveSnapshotRejectsSameLengthCorruption(t *testing.T) {
+	f, d, i := fcCycleFixture(t)
+	d.setPage(2, 0x42)
+	s, _ := fcHibernate(t, f, i, "corrupt")
+	ctx := t.Context()
+	fcMust(t, f.ProveSnapshot(ctx, s))
+	snapDir := filepath.Join(f.Config().Home, "snapshots", s.ID)
+	flipByte := func(t *testing.T, path string) func() {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		fcMust(t, err)
+		orig := bytes.Clone(raw)
+		raw[len(raw)/2] ^= 0xff
+		fcMust(t, os.WriteFile(path, raw, 0644))
+		return func() { fcMust(t, os.WriteFile(path, orig, 0644)) }
+	}
+	for name, path := range map[string]string{
+		"mem-payload":    filepath.Join(snapDir, "mem.diff.zst"),
+		"rootfs-payload": filepath.Join(snapDir, "rootfs.diff.zst"),
+		"state-payload":  filepath.Join(snapDir, "snapshot.state.zst"),
+		"base-mem":       filepath.Join(f.template, "snapshot.mem"),
+		"base-rootfs":    filepath.Join(f.template, "rootfs.ext4"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			restore := flipByte(t, path)
+			defer restore()
+			if err := f.ProveSnapshot(ctx, s); err == nil {
+				t.Fatalf("ProveSnapshot accepted same-length corruption in %s", name)
+			}
+		})
+	}
+	fcMust(t, f.ProveSnapshot(ctx, s))
+}
+
+func TestFCLocalOnlyBackingAndCacheAbsenceConfirm(t *testing.T) {
+	f, d, i := fcCycleFixture(t)
+	d.setPage(1, 0x66)
+	ctx := t.Context()
+	s := fcCycleSnapshot(i, "localonly")
+	_, err := f.Capture(ctx, i, s.ID)
+	fcMust(t, err)
+	// Simulate local-only Firecracker node with no validatedTemplate configured.
+	f.validatedTemplate = fctemplate.Manifest{}
+	member, err := f.InspectSuspensionBacking(ctx, i, s)
+	fcMust(t, err)
+	fcMust(t, f.ProveSuspensionBackingSubset(ctx, s, member))
+
+	// Legacy v0.1 raw directory without descriptor.json also works locally.
+	snapDir := filepath.Join(f.Config().Home, "snapshots", s.ID)
+	fcMust(t, os.Remove(filepath.Join(snapDir, fcDescriptorName)))
+	legacyMember, err := f.InspectSuspensionBacking(ctx, i, s)
+	fcMust(t, err)
+	fcMust(t, f.ProveSuspensionBackingSubset(ctx, s, legacyMember))
+
+	// Simulate crash between RemoveAll and ConfirmCacheAbsent: dir is gone,
+	// disk_cache reservation remains until ConfirmSnapshotCacheAbsent runs.
+	fcMust(t, os.RemoveAll(snapDir))
+	if f.w.resources.Status().CommittedCacheBytes == 0 {
+		t.Fatal("expected disk_cache reservation to remain before ConfirmSnapshotCacheAbsent")
+	}
+	fcMust(t, f.ConfirmSnapshotCacheAbsent(ctx, s.ID))
+	if st := f.w.resources.Status(); st.CommittedCacheBytes != 0 {
+		t.Fatalf("ConfirmSnapshotCacheAbsent did not clear reservation: %+v", st)
+	}
 }

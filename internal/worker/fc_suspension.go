@@ -316,7 +316,8 @@ func (f *Firecracker) captureHibernation(ctx context.Context, i core.Instance, d
 	if o, e := f.readVMOrigin(i.ID); e == nil && o.BaseSnapshotID != "" && fcFileHasSize(source.rootfs, o.BaseRootfsBytes) {
 		source.base, _ = o.fcSnapshotBase.open(ctx, filepath.Join(f.Config().Home, "snapshots", o.BaseSnapshotID))
 		defer source.base.close()
-		source.dirtyRAM = source.base != nil && !o.DirtyBitmapReset && o.ParentFullMemPath == ""
+		source.dirtyRAM = source.base != nil && !o.DirtyBitmapReset && o.ParentFullMemPath == "" &&
+			f.supportsExact4KSparse(vm) && f.supportsExact4KSparse(filepath.Dir(dir))
 		if source.dirtyRAM && o.ParentMemDiffFile != "" {
 			source.parentMemDiffPath = filepath.Join(vm, o.ParentMemDiffFile)
 			source.parent = o.ParentMemPayload
@@ -497,7 +498,7 @@ func (f *Firecracker) ProveSnapshot(ctx context.Context, s core.Snapshot) error 
 		return err
 	}
 	if compact != nil {
-		return compact.prove(dir)
+		return compact.prove(ctx, dir)
 	}
 	for _, name := range []string{"complete", "rootfs.ext4", "snapshot.mem", "snapshot.state"} {
 		info, err := os.Lstat(filepath.Join(dir, name))
@@ -521,6 +522,13 @@ func fcSuspensionLog(i core.Instance, op string, err error) {
 	}
 	sid := sha256.Sum256([]byte(i.ID))
 	log.Printf("firecracker_suspension sid_sha256=%x op=%s outcome=failed error=%q", sid[:8], op, err.Error())
+}
+
+func (f *Firecracker) supportsExact4KSparse(dir string) bool {
+	if f.sparse4KProbe != nil {
+		return f.sparse4KProbe(dir)
+	}
+	return fcSupportsExact4KSparse(dir)
 }
 
 // ProveSnapshotAbsent proves no published or partial capture remains.
