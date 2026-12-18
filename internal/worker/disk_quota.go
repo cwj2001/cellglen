@@ -107,6 +107,8 @@ type DiskCacheClaim struct {
 	committed bool
 }
 
+var errDiskCacheClaimSettled = errors.New("disk cache claim already settled")
+
 func cloneDiskQuotaConfig(c *DiskQuotaConfig) *DiskQuotaConfig {
 	if c == nil {
 		return nil
@@ -616,6 +618,67 @@ func (n *NodeResources) ReserveCache(ctx context.Context, key string, kind DiskC
 	return &DiskCacheClaim{node: n, key: key, kind: kind, owner: owner, bytes: bytes, inodes: inodes}, nil
 }
 
+// Shrink lowers the cache byte reservation to the actual footprint (at least one
+// byte), without changing the inode reservation.
+func (c *DiskCacheClaim) Shrink(actualBytes int64) error {
+	if actualBytes < 0 {
+		return errors.New("disk cache footprint must not be negative")
+	}
+	if c == nil || c.node == nil || c.node.cfg.Disk == nil || c.reused {
+		return nil
+	}
+	n := c.node
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	defer n.publishCapacityLocked()
+	select {
+	case <-n.stop:
+		return errors.New("node resource authority closed")
+	default:
+	}
+	if n.ledgerErr != nil {
+		return errors.New("node resource ledger unavailable")
+	}
+	if c.settled {
+		return errDiskCacheClaimSettled
+	}
+	if actualBytes > c.bytes {
+		return fmt.Errorf("disk cache claim cannot grow from %d to %d bytes", c.bytes, actualBytes)
+	}
+	var oldBytes, oldAllocBytes int64
+	var phase string
+	err := n.db.QueryRow("SELECT bytes, allocated_bytes, phase FROM disk_cache WHERE key=?", c.key).Scan(&oldBytes, &oldAllocBytes, &phase)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			n.ledgerErr = err
+		}
+		return err
+	}
+	if phase != "reserving" && phase != "committed" {
+		return fmt.Errorf("cannot shrink disk cache reservation in %q phase", phase)
+	}
+	if actualBytes > oldBytes {
+		return fmt.Errorf("disk cache reservation cannot grow from %d to %d bytes", oldBytes, actualBytes)
+	}
+	newBytes := max(actualBytes, int64(1))
+	if newBytes == oldBytes {
+		c.bytes = newBytes
+		return nil
+	}
+	newAllocBytes := min(oldAllocBytes, newBytes)
+	bytesDelta := oldBytes - newBytes
+	unconsumedDelta := (oldBytes - oldAllocBytes) - (newBytes - newAllocBytes)
+	if _, err = n.db.Exec("UPDATE disk_cache SET bytes=?, allocated_bytes=? WHERE key=?", newBytes, newAllocBytes, c.key); err != nil {
+		n.ledgerErr = err
+		return err
+	}
+	n.committedCacheBytes = saturatingSub(n.committedCacheBytes, bytesDelta)
+	n.unconsumedDiskBytes = saturatingSub(n.unconsumedDiskBytes, unconsumedDelta)
+	c.bytes = newBytes
+	n.drainLocked()
+	return nil
+}
+
 // Commit marks the cache artifact published with verified non-shared allocated
 // bytes and inodes (0 <= allocated <= reserved). Already-allocated non-shared
 // blocks reduce only the unconsumed physical promise U = B - C so statfs free
@@ -629,7 +692,7 @@ func (c *DiskCacheClaim) Commit(allocatedBytes, allocatedInodes int64) error {
 	defer n.mu.Unlock()
 	defer n.publishCapacityLocked()
 	if c.settled {
-		return errors.New("disk cache claim already settled")
+		return errDiskCacheClaimSettled
 	}
 	if allocatedBytes < 0 {
 		allocatedBytes = 0
@@ -706,11 +769,18 @@ func (c *DiskCacheClaim) MarkUnknown(reason string) error {
 // Release frees an uncommitted or proven-absent cache reservation. Callers must
 // only call Release after proving no partial files or active readers remain.
 func (c *DiskCacheClaim) Release() error {
-	if c == nil || c.node == nil || c.node.cfg.Disk == nil || c.reused || c.settled {
+	if c == nil || c.node == nil || c.node.cfg.Disk == nil || c.reused {
 		return nil
 	}
+	n := c.node
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if c.settled {
+		return nil
+	}
+	defer n.publishCapacityLocked()
 	c.settled = true
-	return c.node.ConfirmCacheAbsent(c.key, c.owner)
+	return n.confirmCacheAbsentLocked(c.key, c.owner)
 }
 
 // MarkCacheUnknown marks an existing cache reservation unknown by (key, owner)
@@ -794,6 +864,10 @@ func (n *NodeResources) ConfirmCacheAbsent(key, owner string) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	defer n.publishCapacityLocked()
+	return n.confirmCacheAbsentLocked(key, owner)
+}
+
+func (n *NodeResources) confirmCacheAbsentLocked(key, owner string) error {
 	select {
 	case <-n.stop:
 		return errors.New("node resource authority closed")

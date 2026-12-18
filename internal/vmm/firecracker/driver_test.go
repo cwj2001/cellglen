@@ -5,9 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -98,6 +102,129 @@ func TestMissingRunIsNotAlive(t *testing.T) {
 		t.Fatalf("list %v %v", ids, err)
 	}
 }
+func TestDriverCreateSnapshot(t *testing.T) {
+	d := testDriver(t)
+	t.Setenv(HelperDaemonSocketEnv, "off")
+	if err := os.WriteFile(d.Helper, []byte(`#!/bin/sh
+[ -f "$TEST_SNAPSHOT_CREATED" ] || { echo 'snapshot API not completed' >&2; exit 1; }
+printf '%s\n' "$@" >> "$TEST_ADOPT_LOG"
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	const id, snapshot = "vm-one", "capture"
+	dest := filepath.Join(d.Root, "snapshots", snapshot)
+	if err := os.MkdirAll(dest, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Force the on-disk socket path past sun_path even with a short TMPDIR.
+	stateDir := filepath.Join(t.TempDir(), strings.Repeat("s", 108))
+	runDir := filepath.Join(stateDir, "vms", id, "root", "run")
+	if err := os.MkdirAll(runDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	run, err := os.Open(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = run.Close() })
+	socket := fmt.Sprintf("/proc/self/fd/%d/api.sock", run.Fd())
+
+	config, err := json.Marshal(JailConfig{
+		UIDBase:          100000,
+		Slots:            1,
+		NodeUID:          1,
+		Home:             d.Root,
+		Firecracker:      filepath.Join(d.Root, "firecracker"),
+		Kernel:           filepath.Join(d.Root, "kernel"),
+		CgroupRoot:       filepath.Join(d.Root, "cgroup"),
+		StateDir:         stateDir,
+		MaxCaptureMiB:    1,
+		ControlAddresses: []netip.Addr{netip.MustParseAddr("192.0.2.1")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(d.Root, "jail.json")
+	if err := os.WriteFile(configPath, config, 0600); err != nil {
+		t.Fatal(err)
+	}
+	originalConfigPath := JailConfigPath
+	JailConfigPath = configPath
+	t.Cleanup(func() { JailConfigPath = originalConfigPath })
+	d.loadAPIJailConfig = func(path string) (JailConfig, error) {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return JailConfig{}, err
+		}
+		return DecodeJailConfig(data)
+	}
+
+	for _, tc := range []struct {
+		snapshotType string
+		create       func(*Driver, context.Context, string, string) error
+	}{
+		{"Full", (*Driver).CreateSnapshot},
+		{"Diff", (*Driver).CreateDiffSnapshot},
+	} {
+		t.Run(tc.snapshotType, func(t *testing.T) {
+			dir := t.TempDir()
+			created := filepath.Join(dir, "snapshot-created")
+			adoptLog := filepath.Join(dir, "adopt.log")
+			t.Setenv("TEST_SNAPSHOT_CREATED", created)
+			t.Setenv("TEST_ADOPT_LOG", adoptLog)
+			listener, err := net.Listen("unix", socket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPut || r.RequestURI != "/snapshot/create" {
+					http.Error(w, fmt.Sprintf("unexpected request %s %s", r.Method, r.RequestURI), http.StatusBadRequest)
+					return
+				}
+				want := map[string]any{
+					"snapshot_type":       tc.snapshotType,
+					"snapshot_path":       "/out/snapshot.state",
+					"mem_file_path":       "/out/snapshot.mem",
+					"sync_snapshot_files": true,
+				}
+				var got map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&got); err != nil || !reflect.DeepEqual(got, want) {
+					http.Error(w, fmt.Sprintf("request body = %v (%v), want %v", got, err, want), http.StatusBadRequest)
+					return
+				}
+				if err := os.WriteFile(created, nil, 0600); err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			})}
+			served := make(chan error, 1)
+			go func() { served <- server.Serve(listener) }()
+			t.Cleanup(func() {
+				_ = server.Close()
+				if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+					t.Errorf("serve snapshot API: %v", err)
+				}
+			})
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if err := tc.create(&d, ctx, id, dest); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(adoptLog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "adopt\n--id\n" + id + "\n--snapshot\n" + snapshot + "\n"
+			if string(got) != want {
+				t.Fatalf("helper args = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestDriverSnapshotIdentifiers(t *testing.T) {
 	d := Driver{Root: t.TempDir()}
 	dir := filepath.Join(d.Root, "snapshots", "capture")

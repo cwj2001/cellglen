@@ -1,0 +1,789 @@
+package worker
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"github.com/klauspost/compress/zstd"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	fcHibernationMetaName = "hibernation.json"
+	fcHibernationSchema   = "firecracker.hibernation/1"
+	fcHibernationModeDiff = "diff"
+	fcHibernationModeFull = "full"
+	fcDiffStreamMagic     = "FCSDF1\n\x00"
+	fcDiffStreamEnd       = uint64(0x31444e4546444346)
+	fcDiffMaxStateBytes   = 64 << 20
+	fcDiffMaxLogicalBytes = 1 << 40
+	fcDiffMaxMetaBytes    = 64 << 10
+	fcParentMemName       = "parent-mem.diff.zst"
+)
+
+type fcSnapshotBase struct {
+	BaseSnapshotID   string `json:"baseSnapshotID,omitempty"`
+	BaseMemSHA256    string `json:"baseMemSHA256,omitempty"`
+	BaseMemBytes     int64  `json:"baseMemBytes,omitempty"`
+	BaseRootfsSHA256 string `json:"baseRootfsSHA256,omitempty"`
+	BaseRootfsBytes  int64  `json:"baseRootfsBytes,omitempty"`
+}
+
+type fcHibernationMetadata struct {
+	Schema     string `json:"schema"`
+	Mode       string `json:"mode"`
+	TemplateID string `json:"templateID,omitempty"`
+	fcSnapshotBase
+	MemLogicalBytes    int64                `json:"memLogicalBytes"`
+	RootfsLogicalBytes int64                `json:"rootfsLogicalBytes"`
+	StateLogicalBytes  int64                `json:"stateLogicalBytes"`
+	RootfsInodes       uint32               `json:"rootfsInodes,omitempty"`
+	MemPayload         fcHibernationPayload `json:"memPayload"`
+	RootfsPayload      fcHibernationPayload `json:"rootfsPayload"`
+	StatePayload       fcHibernationPayload `json:"statePayload"`
+}
+
+type fcHibernationPayload struct {
+	File             string `json:"file"`
+	CompressedBytes  int64  `json:"compressedBytes"`
+	CompressedSHA256 string `json:"compressedSHA256"`
+	DataBytes        int64  `json:"dataBytes"`
+	ExtentCount      int64  `json:"extentCount"`
+	PayloadSHA256    string `json:"payloadSHA256"` // entire uncompressed stream, including framing
+}
+
+func fcLogicalSize(size int64) bool { return size > 0 && size <= fcDiffMaxLogicalBytes }
+
+func (b fcSnapshotBase) valid() bool {
+	return firecracker.ValidSnapshotID(b.BaseSnapshotID) && fcLogicalSize(b.BaseMemBytes) && fcLogicalSize(b.BaseRootfsBytes) &&
+		validSHA256(b.BaseMemSHA256) && validSHA256(b.BaseRootfsSHA256)
+}
+
+func fcMaxExtents(size int64) int64 { return (size + fcSparsePageSize - 1) / fcSparsePageSize }
+
+// Include the sparse header, every record header, and the terminal pair.
+func fcStreamSize(data, count int64) int64 { return 16 + count*16 + data + 16 }
+
+// Bound even streams of empty zstd blocks. The encoder emits 128 KiB blocks;
+// allow more than its worst-case framing overhead on incompressible input.
+func fcCompressedLimit(raw int64) int64 { return raw + raw/128 + 64<<10 }
+
+func (p fcHibernationPayload) valid(name string, size int64) bool {
+	if p.File != name || p.CompressedBytes <= 0 || !validSHA256(p.CompressedSHA256) || !validSHA256(p.PayloadSHA256) {
+		return false
+	}
+	if name == "snapshot.state.zst" {
+		return size > 0 && size <= fcDiffMaxStateBytes && p.DataBytes == size && p.ExtentCount == 0 && p.CompressedBytes <= fcCompressedLimit(size)
+	}
+	return fcLogicalSize(size) && p.DataBytes >= 0 && p.DataBytes <= size && p.ExtentCount >= 0 && p.ExtentCount <= fcMaxExtents(size) &&
+		(p.ExtentCount == 0) == (p.DataBytes == 0) && p.ExtentCount <= fcMaxExtents(p.DataBytes) &&
+		p.CompressedBytes <= fcCompressedLimit(fcStreamSize(p.DataBytes, p.ExtentCount))
+}
+
+func (m *fcHibernationMetadata) validate() error {
+	if m.Schema != fcHibernationSchema || m.TemplateID != "" && !identifier.MatchString(m.TemplateID) {
+		return errors.New("invalid Firecracker hibernation identity")
+	}
+	switch m.Mode {
+	case fcHibernationModeDiff:
+		if !m.fcSnapshotBase.valid() || m.BaseMemBytes != m.MemLogicalBytes || m.BaseRootfsBytes != m.RootfsLogicalBytes {
+			return errors.New("invalid Firecracker hibernation base")
+		}
+	case fcHibernationModeFull:
+		if m.fcSnapshotBase != (fcSnapshotBase{}) {
+			return errors.New("standalone hibernation cannot name a base")
+		}
+	default:
+		return errors.New("invalid Firecracker hibernation mode")
+	}
+	if !m.MemPayload.valid("mem."+m.Mode+".zst", m.MemLogicalBytes) || !m.RootfsPayload.valid("rootfs."+m.Mode+".zst", m.RootfsLogicalBytes) ||
+		!m.StatePayload.valid("snapshot.state.zst", m.StateLogicalBytes) {
+		return errors.New("invalid Firecracker hibernation payload metadata")
+	}
+	return nil
+}
+
+func readFCJSON(path string, dst any) error {
+	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() < 1 || info.Size() > fcDiffMaxMetaBytes {
+		return errors.New("invalid Firecracker metadata file")
+	}
+	r := &io.LimitedReader{R: file, N: fcDiffMaxMetaBytes + 1}
+	d := json.NewDecoder(r)
+	d.DisallowUnknownFields()
+	if d.Decode(dst) != nil || d.Decode(new(any)) != io.EOF || r.N == 0 {
+		return errors.New("invalid Firecracker metadata JSON")
+	}
+	return nil
+}
+
+// Only absence, never a malformed or inaccessible manifest, selects v0.1.
+func readFCHibernation(dir string) (*fcHibernationMetadata, error) {
+	var m fcHibernationMetadata
+	if err := readFCJSON(filepath.Join(dir, fcHibernationMetaName), &m); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &m, m.validate()
+}
+
+func (m *fcHibernationMetadata) sizes() map[string]int64 {
+	return map[string]int64{"snapshot.mem": m.MemLogicalBytes, "rootfs.ext4": m.RootfsLogicalBytes, "snapshot.state": m.StateLogicalBytes}
+}
+
+func fcFileHasSize(path string, size int64) bool {
+	s, err := os.Lstat(path)
+	return err == nil && s.Mode().IsRegular() && s.Size() == size
+}
+
+func (m *fcHibernationMetadata) provePayloads(dir string) error {
+	marker, err := openFCImage(filepath.Join(dir, "complete"), os.O_RDONLY, 2)
+	if err != nil {
+		return err
+	}
+	var contents [2]byte
+	_, err = io.ReadFull(marker, contents[:])
+	marker.Close()
+	if err != nil || string(contents[:]) != "1\n" {
+		return errors.New("Firecracker hibernation publication incomplete")
+	}
+	for _, p := range [...]fcHibernationPayload{m.MemPayload, m.RootfsPayload, m.StatePayload} {
+		if !fcFileHasSize(filepath.Join(dir, p.File), p.CompressedBytes) {
+			return errors.New("Firecracker hibernation payload unavailable or changed")
+		}
+	}
+	return nil
+}
+
+func (m *fcHibernationMetadata) prove(dir string) error {
+	if err := m.provePayloads(dir); err != nil {
+		return err
+	}
+	if m.Mode == fcHibernationModeDiff {
+		base := filepath.Join(filepath.Dir(dir), m.BaseSnapshotID)
+		if s, err := os.Lstat(base); err != nil || !s.IsDir() || !fcFileHasSize(filepath.Join(base, "snapshot.mem"), m.BaseMemBytes) || !fcFileHasSize(filepath.Join(base, "rootfs.ext4"), m.BaseRootfsBytes) {
+			return errors.New("Firecracker hibernation base unavailable or changed")
+		}
+	}
+	return nil
+}
+
+// Pin verified inodes across admission and clone. In particular, never reopen a
+// pathname to copy a different image than the one whose digest we checked.
+type fcImage struct {
+	*os.File
+	before unix.Stat_t
+}
+
+func openFCImage(path string, access int, limit int64) (*fcImage, error) {
+	file, err := os.OpenFile(path, access|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	image := &fcImage{File: file}
+	s := &image.before
+	if err := unix.Fstat(int(file.Fd()), s); err != nil || s.Mode&unix.S_IFMT != unix.S_IFREG || s.Size < 1 || s.Size > limit {
+		file.Close()
+		return nil, errors.New("invalid Firecracker image type or length")
+	}
+	return image, nil
+}
+
+func (f *fcImage) unchanged() error {
+	var s unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &s); err != nil {
+		return err
+	}
+	if s.Size != f.before.Size || s.Mtim != f.before.Mtim || s.Ctim != f.before.Ctim {
+		return errors.New("Firecracker image changed while in use")
+	}
+	return nil
+}
+
+type fcVerifiedBase struct {
+	fcSnapshotBase
+	mem, rootfs *fcImage
+}
+
+func (b *fcVerifiedBase) close() {
+	if b != nil {
+		b.mem.Close()
+		b.rootfs.Close()
+	}
+}
+
+func (b *fcVerifiedBase) unchanged() error {
+	if b == nil {
+		return nil
+	}
+	return errors.Join(b.mem.unchanged(), b.rootfs.unchanged())
+}
+
+func (b fcSnapshotBase) open(ctx context.Context, dir string) (*fcVerifiedBase, error) {
+	if b == (fcSnapshotBase{}) {
+		return nil, nil
+	}
+	if s, err := os.Lstat(dir); err != nil || !s.IsDir() || !b.valid() {
+		return nil, errors.New("invalid Firecracker base directory or identity")
+	}
+	verify := func(name string, size int64, digest string) (*fcImage, error) {
+		in, err := openFCImage(filepath.Join(dir, name), os.O_RDONLY, size)
+		if err != nil {
+			return nil, err
+		}
+		h := sha256.New()
+		if in.before.Size != size {
+			err = errors.New("Firecracker base size mismatch")
+		} else if _, err = io.CopyN(h, archiveContextReader{ctx, in}, size); err == nil && hex.EncodeToString(h.Sum(nil)) != digest {
+			err = errors.New("Firecracker base digest mismatch")
+		}
+		if err != nil {
+			in.Close()
+			return nil, err
+		}
+		return in, nil
+	}
+	mem, err := verify("snapshot.mem", b.BaseMemBytes, b.BaseMemSHA256)
+	if err != nil {
+		return nil, err
+	}
+	rootfs, err := verify("rootfs.ext4", b.BaseRootfsBytes, b.BaseRootfsSHA256)
+	if err != nil {
+		mem.Close()
+		return nil, err
+	}
+	verified := &fcVerifiedBase{b, mem, rootfs}
+	if err = verified.unchanged(); err != nil {
+		verified.close()
+		return nil, err
+	}
+	return verified, nil
+}
+
+// fcNextData returns a page-aligned interval containing the next data extent.
+// EOF (including a file consisting entirely of holes) is represented by [size,size).
+func fcNextData(file *os.File, pos, size int64) (int64, int64, error) {
+	data, err := unix.Seek(int(file.Fd()), pos, unix.SEEK_DATA)
+	if errors.Is(err, unix.ENXIO) {
+		return size, size, nil
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	hole, err := unix.Seek(int(file.Fd()), data, unix.SEEK_HOLE)
+	if err != nil || data < pos || data >= size || hole <= data || hole > size {
+		return 0, 0, errors.New("invalid Firecracker sparse image layout")
+	}
+	return data - data%fcSparsePageSize, min(size, fcMaxExtents(hole)*fcSparsePageSize), nil
+}
+
+func copySparseExtents(ctx context.Context, src, dst *os.File, size int64) error {
+	// Pre-size dst before writing sparse runs so filesystems like XFS do not
+	// trigger speculative EOF preallocation and turn trailing holes into blocks.
+	if err := dst.Truncate(size); err != nil {
+		return err
+	}
+	for pos := int64(0); pos < size; {
+		start, end, err := fcNextData(src, pos, size)
+		if err != nil {
+			return err
+		}
+		if start == size {
+			break
+		}
+		r := archiveContextReader{ctx, io.NewSectionReader(src, start, end-start)}
+		if _, err = io.CopyN(io.NewOffsetWriter(dst, start), r, end-start); err != nil {
+			return err
+		}
+		pos = end
+	}
+	return dst.Truncate(size)
+}
+
+func cloneFileCoW(ctx context.Context, src, dst *os.File, size int64) error {
+	return cloneFileCoWWith(ctx, src, dst, size, unix.IoctlFileCloneRange)
+}
+
+func cloneFileCoWWith(ctx context.Context, src, dst *os.File, size int64, clone func(int, *unix.FileCloneRange) error) error {
+	if !fcLogicalSize(size) {
+		return errors.New("invalid Firecracker clone size")
+	}
+	err := clone(int(dst.Fd()), &unix.FileCloneRange{Src_fd: int64(src.Fd()), Src_length: uint64(size)})
+	switch err {
+	case unix.EXDEV, unix.EOPNOTSUPP, unix.ENOTTY, unix.EINVAL:
+		return copySparseExtents(ctx, src, dst, size)
+	default:
+		return err
+	}
+}
+
+func encodeFCPayload(dir, name string, encode func(io.Writer, *fcHibernationPayload) error) (fcHibernationPayload, error) {
+	p := fcHibernationPayload{File: name}
+	out, err := os.OpenFile(filepath.Join(dir, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0600)
+	if err != nil {
+		return p, err
+	}
+	defer out.Close()
+	compressed, plain := sha256.New(), sha256.New()
+	enc, err := zstd.NewWriter(io.MultiWriter(out, compressed), zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		return p, err
+	}
+	err = encode(io.MultiWriter(enc, plain), &p)
+	if err = errors.Join(err, enc.Close()); err != nil {
+		return p, err
+	}
+	if err = out.Sync(); err != nil {
+		return p, err
+	}
+	stat, err := out.Stat()
+	if err != nil {
+		return p, err
+	}
+	p.CompressedBytes = stat.Size()
+	p.CompressedSHA256 = hex.EncodeToString(compressed.Sum(nil))
+	p.PayloadSHA256 = hex.EncodeToString(plain.Sum(nil))
+	return p, nil
+}
+
+// Dirty RAM holes mean unchanged (not zero). For complete images, on the
+// other hand, a hole over data in the base is a change to zero. Visit the
+// union of the two sparse layouts in that case, never the shared holes.
+func encodeDiffFile(ctx context.Context, w io.Writer, p *fcHibernationPayload, current, base *fcImage, dirtyRAM bool) error {
+	size := current.before.Size
+	if base != nil && base.before.Size != size {
+		return errors.New("Firecracker image and base differ in size")
+	}
+	if _, err := io.WriteString(w, fcDiffStreamMagic); err != nil {
+		return err
+	}
+	if err := fcWriteUint64(w, uint64(size)); err != nil {
+		return err
+	}
+	buf := make([]byte, min(size, fcArchiveBufferSize))
+	ref := make([]byte, len(buf))
+	// Keep just the offsets of a contiguous run. Most runs fit in the
+	// current buffer; only reread the prefix of a run spanning chunks.
+	var start, end, chunk int64
+	flush := func() error {
+		if start == end {
+			return nil
+		}
+		if err := fcWriteUint64(w, uint64(start)); err != nil {
+			return err
+		}
+		if err := fcWriteUint64(w, uint64(end-start)); err != nil {
+			return err
+		}
+		p.DataBytes += end - start
+		p.ExtentCount++
+		if start < chunk {
+			n := min(chunk, end) - start
+			if _, err := io.CopyN(w, archiveContextReader{ctx, io.NewSectionReader(current, start, n)}, n); err != nil {
+				return err
+			}
+			start += n
+		}
+		if start < end {
+			if _, err := w.Write(buf[start-chunk : end-chunk]); err != nil {
+				return err
+			}
+		}
+		start = end
+		return nil
+	}
+	for pos := int64(0); pos < size; {
+		data, hole, err := fcNextData(current.File, pos, size)
+		if err != nil {
+			return err
+		}
+		if base != nil && !dirtyRAM {
+			other, stop, err := fcNextData(base.File, pos, size)
+			if err != nil {
+				return err
+			}
+			if other < data {
+				data, hole = other, stop
+			}
+		}
+		if data != end {
+			if err = flush(); err != nil {
+				return err
+			}
+		}
+		for pos = data; pos < hole; {
+			if err = ctx.Err(); err != nil {
+				return err
+			}
+			chunk = pos
+			n := min(int64(len(buf)), hole-pos)
+			if _, err = current.ReadAt(buf[:n], pos); err != nil {
+				return err
+			}
+			if base != nil {
+				if _, err = base.ReadAt(ref[:n], pos); err != nil {
+					return err
+				}
+			}
+			for j := int64(0); j < n; j += fcSparsePageSize {
+				next := min(j+fcSparsePageSize, n)
+				if bytes.Equal(buf[j:next], ref[j:next]) {
+					if err = flush(); err != nil {
+						return err
+					}
+					continue
+				}
+				if start == end {
+					start = pos + j
+				}
+				end = pos + next
+			}
+			pos += n
+		}
+	}
+	if err := flush(); err != nil {
+		return err
+	}
+	return errors.Join(fcWriteUint64(w, fcDiffStreamEnd), fcWriteUint64(w, 0), current.unchanged())
+}
+
+// A parent is a validated, independent copy of the previous memory stream.
+// Fold it into the disposable, node-owned staging inode, *only* where KVM
+// reported holes. Written zeroes in either generation must remain data.
+func mergeFCParent(ctx context.Context, path string, p fcHibernationPayload, mem *fcImage) error {
+	size := mem.before.Size
+	if !p.valid("mem.diff.zst", size) {
+		return errors.New("invalid Firecracker parent memory metadata")
+	}
+	err := decodeFCPayload(ctx, path, p, size, nil, func(pos int64, data []byte) error {
+		end := pos + int64(len(data))
+		for off := pos; off < end; {
+			start, hole, err := fcNextData(mem.File, off, size)
+			if err != nil {
+				return err
+			}
+			if off < start {
+				if _, err = mem.WriteAt(data[off-pos:min(end, start)-pos], off); err != nil {
+					return err
+				}
+			}
+			off = hole
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return unix.Fstat(int(mem.Fd()), &mem.before)
+}
+
+type fcHibernationSource struct {
+	rootfs, templateID string
+	inodes             uint32
+	base               *fcVerifiedBase
+	dirtyRAM           bool
+	parentMemDiffPath  string
+	parent             *fcHibernationPayload
+}
+
+// encode consumes the helper's raw memory and state staging files. The paused
+// VM's disk is read directly; no raw rootfs copy is needed in the bundle.
+func (s fcHibernationSource) encode(ctx context.Context, dir string) (*fcHibernationMetadata, error) {
+	access := os.O_RDONLY
+	if s.parentMemDiffPath != "" {
+		access = os.O_RDWR
+	}
+	mem, err := openFCImage(filepath.Join(dir, "snapshot.mem"), access, fcDiffMaxLogicalBytes)
+	if err != nil {
+		return nil, err
+	}
+	defer mem.Close()
+	root, err := openFCImage(s.rootfs, os.O_RDONLY, fcDiffMaxLogicalBytes)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	state, err := openFCImage(filepath.Join(dir, "snapshot.state"), os.O_RDONLY, fcDiffMaxStateBytes)
+	if err != nil {
+		return nil, err
+	}
+	defer state.Close()
+	m := &fcHibernationMetadata{Schema: fcHibernationSchema, Mode: fcHibernationModeFull, TemplateID: s.templateID,
+		MemLogicalBytes: mem.before.Size, RootfsLogicalBytes: root.before.Size, StateLogicalBytes: state.before.Size, RootfsInodes: s.inodes}
+	var baseMem, baseRoot *fcImage
+	if s.base != nil {
+		m.Mode, m.fcSnapshotBase = fcHibernationModeDiff, s.base.fcSnapshotBase
+		baseMem, baseRoot = s.base.mem, s.base.rootfs
+	} else if s.dirtyRAM {
+		return nil, errors.New("Firecracker dirty memory requires a base")
+	}
+	if s.parentMemDiffPath != "" {
+		if !s.dirtyRAM || s.parent == nil || m.MemLogicalBytes != m.BaseMemBytes {
+			return nil, errors.New("invalid Firecracker parent memory source")
+		}
+		if err = mergeFCParent(ctx, s.parentMemDiffPath, *s.parent, mem); err != nil {
+			return nil, err
+		}
+	}
+	m.MemPayload, err = encodeFCPayload(dir, "mem."+m.Mode+".zst", func(w io.Writer, p *fcHibernationPayload) error {
+		return encodeDiffFile(ctx, w, p, mem, baseMem, s.dirtyRAM)
+	})
+	if err != nil {
+		return nil, err
+	}
+	m.RootfsPayload, err = encodeFCPayload(dir, "rootfs."+m.Mode+".zst", func(w io.Writer, p *fcHibernationPayload) error {
+		return encodeDiffFile(ctx, w, p, root, baseRoot, false)
+	})
+	if err != nil {
+		return nil, err
+	}
+	m.StatePayload, err = encodeFCPayload(dir, "snapshot.state.zst", func(w io.Writer, p *fcHibernationPayload) error {
+		p.DataBytes = m.StateLogicalBytes
+		_, err := io.CopyN(w, archiveContextReader{ctx, state}, p.DataBytes)
+		return errors.Join(err, state.unchanged())
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err = errors.Join(m.validate(), s.base.unchanged()); err != nil {
+		return nil, err
+	}
+	if err = writeFCJSON(filepath.Join(dir, fcHibernationMetaName), m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func writeFCJSON(path string, value any) error {
+	body, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|unix.O_NOFOLLOW, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(body)
+	return errors.Join(err, file.Sync(), file.Close())
+}
+
+func readFCExtentStream(r io.Reader, p fcHibernationPayload, size int64, apply func(int64, []byte) error) error {
+	var magic [8]byte
+	if _, err := io.ReadFull(r, magic[:]); err != nil || string(magic[:]) != fcDiffStreamMagic {
+		return errors.New("invalid Firecracker sparse stream magic")
+	}
+	logical, err := fcReadUint64(r)
+	if err != nil || logical != uint64(size) {
+		return errors.New("invalid Firecracker sparse stream size")
+	}
+	buf := make([]byte, min(p.DataBytes, fcArchiveBufferSize))
+	var end uint64
+	var count, data int64
+	for {
+		off, err := fcReadUint64(r)
+		if err != nil {
+			return err
+		}
+		n, err := fcReadUint64(r)
+		if err != nil {
+			return err
+		}
+		if off == fcDiffStreamEnd && n == 0 {
+			if count != p.ExtentCount || data != p.DataBytes {
+				return errors.New("Firecracker sparse stream totals mismatch")
+			}
+			return nil
+		}
+		// Reject every invalid header before reading or writing its data.
+		if count >= p.ExtentCount || off < end || off >= logical || off%fcSparsePageSize != 0 || n == 0 || n > logical-off ||
+			n%fcSparsePageSize != 0 && off+n != logical || n > uint64(p.DataBytes-data) {
+			return errors.New("invalid Firecracker sparse extent")
+		}
+		count++
+		data += int64(n)
+		end = off + n
+		for off < end {
+			chunk := buf[:min(uint64(len(buf)), end-off)]
+			if _, err = io.ReadFull(r, chunk); err != nil {
+				return err
+			}
+			if err = apply(int64(off), chunk); err != nil {
+				return err
+			}
+			off += uint64(len(chunk))
+		}
+	}
+}
+
+// All callers use validated metadata. When retaining a parent, tee the exact
+// verified compressed bytes into VM custody rather than reopening the path.
+func decodeFCPayload(ctx context.Context, path string, p fcHibernationPayload, size int64, retain *os.File, apply func(int64, []byte) error) error {
+	in, err := openFCImage(path, os.O_RDONLY, p.CompressedBytes)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	if in.before.Size != p.CompressedBytes {
+		return errors.New("Firecracker compressed payload size changed")
+	}
+	compressed, plain := sha256.New(), sha256.New()
+	limited := &io.LimitedReader{R: archiveContextReader{ctx, in}, N: p.CompressedBytes + 1}
+	source := io.TeeReader(limited, compressed)
+	if retain != nil {
+		source = io.TeeReader(source, retain)
+	}
+	frame := &fcZstdFrameReader{source: source}
+	dec, err := zstd.NewReader(frame, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20), zstd.WithDecoderMaxWindow(64<<20))
+	if err != nil {
+		return err
+	}
+	defer dec.Close()
+	bound := fcStreamSize(p.DataBytes, p.ExtentCount)
+	state := p.File == "snapshot.state.zst"
+	if state {
+		bound = size
+	}
+	r := io.TeeReader(io.LimitReader(dec, bound+1), plain)
+	if state {
+		buf := make([]byte, min(size, fcArchiveBufferSize))
+		for pos := int64(0); pos < size; {
+			chunk := buf[:min(int64(len(buf)), size-pos)]
+			if _, err = io.ReadFull(r, chunk); err != nil {
+				return err
+			}
+			if err = apply(pos, chunk); err != nil {
+				return err
+			}
+			pos += int64(len(chunk))
+		}
+	} else if err = readFCExtentStream(r, p, size, apply); err != nil {
+		return err
+	}
+	var extra [1]byte
+	if _, err = io.ReadFull(r, extra[:]); err != io.EOF || !frame.done || limited.N != 1 {
+		return errors.New("invalid Firecracker payload termination")
+	}
+	if hex.EncodeToString(compressed.Sum(nil)) != p.CompressedSHA256 || hex.EncodeToString(plain.Sum(nil)) != p.PayloadSHA256 {
+		return errors.New("Firecracker hibernation checksum mismatch")
+	}
+	return in.unchanged()
+}
+
+type fcMaterialization struct {
+	memDir, rootfsDir string
+	keepParent        bool
+}
+
+func finishFCOutput(out *os.File, mode os.FileMode, size int64) error {
+	if err := out.Chmod(mode); err != nil {
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		return err
+	}
+	var s unix.Stat_t
+	if err := unix.Fstat(int(out.Fd()), &s); err != nil || s.Size != size || s.Mode&0777 != uint32(mode) {
+		return errors.New("Firecracker restore file size or permissions changed")
+	}
+	return nil
+}
+
+func (m *fcHibernationMetadata) materialize(ctx context.Context, dir string, base *fcVerifiedBase, dest fcMaterialization) (err error) {
+	if err = m.validate(); err != nil {
+		return err
+	}
+	if (base != nil) != (m.Mode == fcHibernationModeDiff) || base != nil && base.fcSnapshotBase != m.fcSnapshotBase {
+		return errors.New("Firecracker restore base mismatch")
+	}
+	if err = base.unchanged(); err != nil {
+		return err
+	}
+	var created []string
+	defer func() {
+		if err != nil {
+			for _, path := range created {
+				err = errors.Join(err, os.Remove(path))
+			}
+		}
+	}()
+	create := func(path string) (*os.File, error) {
+		out, e := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|unix.O_NOFOLLOW, 0600)
+		if e == nil {
+			created = append(created, path)
+		}
+		return out, e
+	}
+	var mem, root *fcImage
+	if base != nil {
+		mem, root = base.mem, base.rootfs
+	}
+	for _, item := range []struct {
+		dir, name string
+		mode      os.FileMode
+		size      int64
+		p         fcHibernationPayload
+		src       *fcImage
+	}{
+		{dest.memDir, "snapshot.mem", firecracker.RestoreInputMode, m.MemLogicalBytes, m.MemPayload, mem},
+		{dest.rootfsDir, "rootfs.ext4", 0600, m.RootfsLogicalBytes, m.RootfsPayload, root},
+		{dest.memDir, "snapshot.state", firecracker.RestoreInputMode, m.StateLogicalBytes, m.StatePayload, nil},
+	} {
+		out, e := create(filepath.Join(item.dir, item.name))
+		if e != nil {
+			return e
+		}
+		defer out.Close()
+		if item.src != nil {
+			if err = cloneFileCoW(ctx, item.src.File, out, item.size); err != nil {
+				return err
+			}
+		} else if err = out.Truncate(item.size); err != nil {
+			// Pre-size before streaming sparse extents so filesystems like XFS
+			// do not speculatively preallocate blocks into subsequent holes.
+			return err
+		}
+		var parent *os.File
+		if dest.keepParent && base != nil && item.name == "snapshot.mem" {
+			parent, e = create(filepath.Join(dest.rootfsDir, fcParentMemName))
+			if e != nil {
+				return e
+			}
+			defer parent.Close()
+		}
+		err = decodeFCPayload(ctx, filepath.Join(dir, item.p.File), item.p, item.size, parent, func(off int64, data []byte) error {
+			_, err := out.WriteAt(data, off)
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("decode %s: %w", item.name, err)
+		}
+		if parent != nil {
+			if err = finishFCOutput(parent, 0600, item.p.CompressedBytes); err != nil {
+				return err
+			}
+		}
+		if err = out.Truncate(item.size); err != nil {
+			return err
+		}
+		if err = finishFCOutput(out, item.mode, item.size); err != nil {
+			return err
+		}
+	}
+	return base.unchanged()
+}

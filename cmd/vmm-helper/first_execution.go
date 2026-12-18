@@ -33,14 +33,14 @@ func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, m
 		return err
 	}
 	if mode == "load" {
-		return api(ctx, "/snapshot/load", map[string]any{"snapshot_path": "/restore/snapshot.state", "mem_backend": map[string]any{"backend_path": "/restore/snapshot.mem", "backend_type": "File"}, "enable_diff_snapshots": false, "resume_vm": true, "network_overrides": []any{map[string]any{"iface_id": "eth0", "host_dev_name": "tap0"}}})
+		return api(ctx, "/snapshot/load", map[string]any{"snapshot_path": "/restore/snapshot.state", "mem_backend": map[string]any{"backend_path": "/restore/snapshot.mem", "backend_type": "File"}, "enable_diff_snapshots": true, "resume_vm": true, "network_overrides": []any{map[string]any{"iface_id": "eth0", "host_dev_name": "tap0"}}})
 	}
 	configuration := s.SpawnConfiguration
 	for _, request := range []struct {
 		path string
 		body any
 	}{
-		{"/machine-config", map[string]any{"vcpu_count": configuration.VCPUs, "mem_size_mib": configuration.MemoryMiB}},
+		{"/machine-config", map[string]any{"vcpu_count": configuration.VCPUs, "mem_size_mib": configuration.MemoryMiB, "track_dirty_pages": true}},
 		{"/boot-source", map[string]any{"kernel_image_path": firecracker.JailKernel, "boot_args": configuration.BootArgs}},
 		{"/drives/rootfs", map[string]any{"drive_id": "rootfs", "path_on_host": firecracker.JailDisk, "is_root_device": true, "is_read_only": false}},
 		{"/network-interfaces/eth0", map[string]any{"iface_id": "eth0", "host_dev_name": "tap0", "guest_mac": fmt.Sprintf("02:fc:00:00:%02x:%02x", s.Index>>8, s.Index&255)}},

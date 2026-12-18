@@ -49,6 +49,7 @@ type fcDriver interface {
 	Resume(context.Context, string) error
 	// CreateSnapshot writes snapshot.mem/snapshot.state into dest (existing, node-owned).
 	CreateSnapshot(ctx context.Context, id, dest string) error
+	CreateDiffSnapshot(ctx context.Context, id, dest string) error
 	State(context.Context, string) (string, error)
 	Kill(context.Context, string) error
 	Alive(string) (fcRun, bool, error)
@@ -198,6 +199,9 @@ func fcSnapshotID(ref string) (string, error) {
 	return id, nil
 }
 func (f *Firecracker) vmDir(id string) string { return filepath.Join(f.Config().Home, "vms", id) }
+func (f *Firecracker) materializedSnapshotDir(id string) string {
+	return filepath.Join(f.Config().Home, "snapshots", "mat-"+digestBytes([]byte(id))[:32])
+}
 func (f *Firecracker) netPath(id string) string {
 	return filepath.Join(f.Config().Home, "networks", id+".json")
 }
@@ -712,7 +716,16 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	if err = validateInstanceStorage(i, s); err != nil {
 		return
 	}
+	ctx, cancel := f.w.operation(ctx)
+	defer cancel()
+	matDir := f.materializedSnapshotDir(i.ID)
+	if _, e := os.Lstat(matDir); !os.IsNotExist(e) {
+		err = errors.New("Firecracker materialized snapshot directory already exists")
+		return
+	}
 	var source string
+	var compact *fcHibernationMetadata
+	var base *fcVerifiedBase
 	if snap == nil {
 		if len(f.templates) > 0 {
 			tpl, ok := f.templates[i.TemplateID]
@@ -745,19 +758,42 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 		if _, err = os.Stat(filepath.Join(source, "complete")); err != nil {
 			return
 		}
-		if d, _, derr := readFCDescriptor(source); derr == nil {
-			if d.TemplateID != "" && d.TemplateID != i.TemplateID {
-				err = errors.New("snapshot template mismatch")
-				return
-			}
-		} else if !errors.Is(derr, os.ErrNotExist) {
+		if compact, err = readFCHibernation(source); err != nil {
+			return
+		}
+		d, _, derr := readFCDescriptor(source)
+		if derr != nil && (compact != nil || !errors.Is(derr, os.ErrNotExist)) {
 			err = derr
 			return
 		}
+		if d.TemplateID != "" && d.TemplateID != i.TemplateID {
+			err = errors.New("snapshot template mismatch")
+			return
+		}
+		if compact != nil {
+			if !compact.matches(d) || !d.matchesDisk(i.DiskSizeMB) {
+				err = errors.New("hibernation descriptor or disk size mismatch")
+				return
+			}
+			if cfg, ok := f.w.resources.DiskQuota(); ok && int64(compact.RootfsInodes) > cfg.MaxSandboxInodes {
+				err = errors.New("hibernated rootfs exceeds guest inode limit")
+				return
+			}
+			if err = compact.prove(source); err != nil {
+				return
+			}
+			base, err = compact.fcSnapshotBase.open(ctx, filepath.Join(filepath.Dir(source), compact.BaseSnapshotID))
+			if err != nil {
+				return
+			}
+			defer base.close()
+		}
 	}
 	var rootfsGeom firecracker.RootfsGeometry
-	if rootfsGeom, err = validateFCRootfsWithQuota(source, i.DiskSizeMB, f.w.resources); err != nil {
-		return
+	if compact == nil {
+		if rootfsGeom, err = validateFCRootfsWithQuota(source, i.DiskSizeMB, f.w.resources); err != nil {
+			return
+		}
 	}
 	var passwd []byte
 	if i.StorageMode != "none" {
@@ -766,8 +802,6 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 			return
 		}
 	}
-	ctx, cancel := f.w.operation(ctx)
-	defer cancel()
 	mark("node resources")
 	var diskBytes, diskInodes int64
 	if f.w.resources.DiskQuotaEnabled() {
@@ -816,7 +850,35 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	}
 	mark("disk")
 	disk := filepath.Join(f.vmDir(i.ID), "rootfs.ext4")
-	if err = reflink(ctx, filepath.Join(source, "rootfs.ext4"), disk); err != nil {
+	memDir := source
+	if compact == nil {
+		if err = reflink(ctx, filepath.Join(source, "rootfs.ext4"), disk); err != nil {
+			return
+		}
+	} else {
+		memDir = matDir
+		if err = os.Mkdir(matDir, 0700); err != nil {
+			return
+		}
+		dest := fcMaterialization{memDir: matDir, rootfsDir: f.vmDir(i.ID), keepParent: true}
+		if err = compact.materialize(ctx, source, base, dest); err != nil {
+			return
+		}
+		if f.w.resources.DiskQuotaEnabled() {
+			if rootfsGeom, err = validateFCRootfsWithQuota(dest.rootfsDir, i.DiskSizeMB, f.w.resources); err != nil {
+				return
+			}
+			if compact.RootfsInodes != 0 && uint64(compact.RootfsInodes) != rootfsGeom.InodesCount {
+				err = errors.New("hibernated rootfs inode count changed")
+				return
+			}
+			if err = claim.SetResidentGuestInodes(int64(rootfsGeom.InodesCount)); err != nil {
+				return
+			}
+		}
+	}
+	input := fcSnapshot{Mem: filepath.Join(memDir, "snapshot.mem"), State: filepath.Join(memDir, "snapshot.state")}
+	if err = f.recordVMOrigin(i, snap, input.Mem, compact); err != nil {
 		return
 	}
 	mark("vmm restore")
@@ -827,7 +889,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	if placement, err = claim.nativePlacement(); err != nil {
 		return
 	}
-	run, err = f.driver.Restore(ctx, i.ID, fcSnapshot{filepath.Join(source, "snapshot.mem"), filepath.Join(source, "snapshot.state")}, disk, n, placement)
+	run, err = f.driver.Restore(ctx, i.ID, input, disk, n, placement)
 	if err != nil {
 		return
 	}
@@ -1048,6 +1110,9 @@ func (f *Firecracker) Remove(ctx context.Context, i core.Instance) error {
 	}
 	if killErr != nil {
 		return killErr
+	}
+	if err := os.RemoveAll(f.materializedSnapshotDir(i.ID)); err != nil {
+		return err
 	}
 	if e == nil {
 		if !validNetwork {

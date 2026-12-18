@@ -323,10 +323,52 @@ func (f *Firecracker) RestoreSuspendedCheckpoint(ctx context.Context, i core.Ins
 	return f.RestoreSuspended(ctx, i, storage, snapshot, intent)
 }
 
+// IndependentSuspensionBackingEngine is implemented by engines whose
+// captures can be independently retired once no live VM or active local
+// diff chain still references a prior backing snapshot.
+type IndependentSuspensionBackingEngine interface {
+	BackingStillReferenced(ctx context.Context, instanceID, activeSnapshotID, backingSnapshotID string) (bool, error)
+}
+
+var _ IndependentSuspensionBackingEngine = (*Firecracker)(nil)
+
+func (f *Firecracker) BackingStillReferenced(ctx context.Context, instanceID, activeSnapshotID, backingSnapshotID string) (bool, error) {
+	if activeSnapshotID != "" && activeSnapshotID == backingSnapshotID {
+		return true, nil
+	}
+	if !identifier.MatchString(backingSnapshotID) || activeSnapshotID != "" && !identifier.MatchString(activeSnapshotID) {
+		return true, errors.New("invalid Firecracker backing identity")
+	}
+	snapshots := filepath.Join(f.Config().Home, "snapshots")
+	if activeSnapshotID != "" {
+		m, err := readFCHibernation(filepath.Join(snapshots, activeSnapshotID))
+		if err != nil {
+			return true, err
+		}
+		if m != nil && m.Mode == fcHibernationModeDiff && m.BaseSnapshotID == backingSnapshotID {
+			return true, nil
+		}
+	}
+	alive, err := f.IsRunning(ctx, core.Instance{ID: instanceID})
+	if err != nil {
+		return true, err
+	}
+	if !alive {
+		return false, nil
+	}
+	o, err := f.readVMOrigin(instanceID)
+	if err != nil {
+		// Untracked live v0.1 runs may still bind the original snapshot.
+		return true, nil
+	}
+	return o.SourceSnapshotID == backingSnapshotID && !o.DetachedBacking ||
+		o.ParentFullMemPath == filepath.Join(snapshots, backingSnapshotID, "snapshot.mem"), nil
+}
+
 var _ SuspensionBackingEngine = (*Firecracker)(nil)
 
-// InspectSuspensionBacking reports the exact single Full member of a retained
-// hibernation capture; Firecracker captures have no shared layers.
+// InspectSuspensionBacking reports the single logical Full checkpoint member.
+// Local template dependencies are tracked separately by BackingStillReferenced.
 func (f *Firecracker) InspectSuspensionBacking(ctx context.Context, i core.Instance, snapshot core.Snapshot) (CheckpointMember, error) {
 	if !validSuspensionBackingSnapshot(snapshot) || snapshot.SourceID != i.ID {
 		return CheckpointMember{}, errors.New("suspension backing identity invalid")

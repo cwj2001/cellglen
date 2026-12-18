@@ -162,7 +162,7 @@ func (a *Agent) applicableResumeObservationAt(i, current instanceDTO, binding []
 			return false
 		}
 		witness, err := a.readSuspensionStage(q.Key, "running")
-		if err != nil || !reflect.DeepEqual(witness, r) {
+		if err != nil || !matchesRunningObservationWitness(witness, r) {
 			return false
 		}
 	}
@@ -204,6 +204,26 @@ func (a *Agent) applicableResumeObservationAt(i, current instanceDTO, binding []
 		return false
 	}
 	return true
+}
+
+// A completed export may have retired captured entries since the immutable
+// running witness. Imported graphs and every surviving entry must still match
+// in order; no other authority field may change.
+func matchesRunningObservationWitness(witness, r suspensionRecord) bool {
+	remaining := r.Backings
+	for _, b := range witness.Backings {
+		if len(remaining) > 0 && reflect.DeepEqual(b, remaining[0]) {
+			remaining = remaining[1:]
+		} else if b.Kind != "captured" {
+			return false
+		}
+	}
+	if len(remaining) != 0 {
+		return false
+	}
+	witness.Backings = r.Backings
+	setSuspensionAuthorityFormat(&witness)
+	return reflect.DeepEqual(witness, r)
 }
 
 // Length-delimit all freshly read proof facts and current identity context.

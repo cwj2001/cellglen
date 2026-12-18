@@ -32,7 +32,7 @@ func (a *Agent) ownsSuspensionBackingNativeRef(ref string) bool {
 		return false
 	}
 	var raw []byte
-	if a.journal.db.QueryRow("SELECT a.value FROM authority a WHERE a.key GLOB 'suspension:*' AND EXISTS(SELECT 1 FROM json_each(json_extract(CAST(a.value AS TEXT),'$.backings')) b WHERE json_extract(b.value,'$.snapshotID')=?)", id).Scan(&raw) != nil {
+	if a.journal.db.QueryRow("SELECT a.value FROM authority a WHERE a.key GLOB 'suspension:*' AND "+suspensionBackingMatch, id).Scan(&raw) != nil {
 		return false
 	}
 	r, err := decodeSuspensionAuthority(raw)
@@ -80,7 +80,7 @@ func (a *Agent) proveSuspensionBackingLocked(ctx context.Context, i core.Instanc
 	cleanup := false
 	if backing.Retiring {
 		authority, readErr := a.suspension(i.ID)
-		if readErr != nil || !a.backingRetirementEligibleLocked(ctx, i.ID, authority) {
+		if readErr != nil || !a.backingEntryRetirementEligibleLocked(ctx, i.ID, authority, backing) {
 			return errors.New("native backing retirement lacks its original disposal fence")
 		}
 		cleanup = true

@@ -100,6 +100,79 @@ func captureIOFixture(t *testing.T) (writer, reader, dest *os.File) {
 	t.Cleanup(func() { dest.Close() })
 	return
 }
+
+func TestCopyCaptureExtentsPreservesSparseSnapshotMemory(t *testing.T) {
+	const size, pageSize = 64 << 20, 4 << 10
+	for _, tc := range []struct {
+		name         string
+		dirtyPages   map[int64][]byte
+		maxAllocated int64
+	}{
+		{
+			name: "dirty-pages",
+			dirtyPages: map[int64][]byte{
+				0:                 bytes.Repeat([]byte{0x37}, pageSize),
+				size / 2:          bytes.Repeat([]byte{0x6c}, pageSize),
+				size - 2*pageSize: bytes.Repeat([]byte{0xa5}, pageSize),
+			},
+			maxAllocated: 64 << 10,
+		},
+		{name: "all-holes", maxAllocated: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			source, err := os.Create(filepath.Join(dir, "snapshot.mem"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer source.Close()
+			target, err := os.Create(filepath.Join(dir, "copy.mem"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer target.Close()
+
+			if err := source.Truncate(size); err != nil {
+				t.Fatal(err)
+			}
+			for offset, page := range tc.dirtyPages {
+				if _, err := source.WriteAt(page, offset); err != nil {
+					t.Fatalf("write dirty page at %d: %v", offset, err)
+				}
+			}
+
+			if err := copyCaptureExtents(source, target, size); err != nil {
+				t.Fatal(err)
+			}
+			// The caller sets the logical length after copying the data extents.
+			if err := target.Truncate(size); err != nil {
+				t.Fatal(err)
+			}
+			st, err := statFile(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Size != size || st.Blocks*512 > tc.maxAllocated {
+				t.Fatalf("copied memory size=%d allocated=%d; want size=%d and at most %d bytes allocated", st.Size, st.Blocks*512, size, tc.maxAllocated)
+			}
+
+			var got, zero [pageSize]byte
+			for offset := int64(0); offset < size; offset += pageSize {
+				if _, err := target.ReadAt(got[:], offset); err != nil {
+					t.Fatalf("read copied page at %d: %v", offset, err)
+				}
+				want, dirty := tc.dirtyPages[offset]
+				if !dirty {
+					want = zero[:]
+				}
+				if !bytes.Equal(got[:], want) {
+					t.Fatalf("copied page at %d differs from source (dirty=%t)", offset, dirty)
+				}
+			}
+		})
+	}
+}
+
 func TestCaptureHugeSparseFileRemainsSparse(t *testing.T) {
 	if os.Getuid() != 0 {
 		t.Skip("sparse capture fixture requires root")

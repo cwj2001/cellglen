@@ -70,28 +70,32 @@ func writeFCDescriptor(dir, sourceID string) error {
 }
 
 func writeFCTemplateDescriptor(dir, sourceID, templateID string) error {
-	if templateID != "" && !identifier.MatchString(templateID) {
-		return errors.New("invalid Firecracker capture template identifier")
-	}
-	nonce := make([]byte, 16)
-	if _, err := rand.Read(nonce); err != nil {
-		return err
-	}
-	d := fcCheckpointDescriptor{Schema: fcCheckpointFormat, SourceID: sourceID, CaptureID: hex.EncodeToString(nonce), TemplateID: templateID, Sizes: map[string]int64{}}
+	sizes := make(map[string]int64, len(fcCheckpointFiles))
 	for _, name := range fcCheckpointFiles {
 		info, err := os.Lstat(filepath.Join(dir, name))
 		if err != nil || !info.Mode().IsRegular() || info.Size() < 1 {
 			return errors.New("Firecracker capture member unavailable")
 		}
-		d.Sizes[name] = info.Size()
+		sizes[name] = info.Size()
 	}
-	encoded, _ := json.Marshal(d)
-	file, err := os.OpenFile(filepath.Join(dir, fcDescriptorName), os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0600)
-	if err != nil {
+	return writeFCSizedDescriptor(dir, sourceID, templateID, sizes)
+}
+
+func writeFCSizedDescriptor(dir, sourceID, templateID string, sizes map[string]int64) error {
+	if templateID != "" && !identifier.MatchString(templateID) {
+		return errors.New("invalid Firecracker capture template identifier")
+	}
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
 		return err
 	}
-	_, err = file.Write(encoded)
-	return errors.Join(err, file.Sync(), file.Close())
+	d := fcCheckpointDescriptor{Schema: fcCheckpointFormat, SourceID: sourceID, CaptureID: hex.EncodeToString(nonce[:]), TemplateID: templateID, Sizes: sizes}
+	return writeFCJSON(filepath.Join(dir, fcDescriptorName), d)
+}
+
+func (m *fcHibernationMetadata) matches(d fcCheckpointDescriptor) bool {
+	return (m.TemplateID == "" || m.TemplateID == d.TemplateID) && m.MemLogicalBytes == d.Sizes["snapshot.mem"] &&
+		m.RootfsLogicalBytes == d.Sizes["rootfs.ext4"] && m.StateLogicalBytes == d.Sizes["snapshot.state"]
 }
 
 func (f *Firecracker) templateIdentity() (fctemplate.Manifest, error) {
@@ -214,10 +218,24 @@ func (f *Firecracker) fcCaptureEvidenceFor(sourceID, templateID, snapshotID stri
 	if templateID != "" && d.TemplateID != "" && d.TemplateID != templateID {
 		return zero, nil, errors.New("Firecracker capture template mismatch")
 	}
-	for _, name := range fcCheckpointFiles {
-		info, err := os.Lstat(filepath.Join(dir, name))
-		if err != nil || !info.Mode().IsRegular() || info.Size() != d.Sizes[name] {
-			return zero, nil, errors.New("Firecracker capture member changed")
+	compact, err := readFCHibernation(dir)
+	if err != nil {
+		return zero, nil, err
+	}
+	rawDir := dir
+	if compact != nil {
+		if !compact.matches(d) {
+			return zero, nil, errors.New("Firecracker hibernation descriptor mismatch")
+		}
+		if err = compact.provePayloads(dir); err != nil {
+			return zero, nil, err
+		}
+		rawDir = "" // the descriptor, not a raw file, carries disk geometry
+	} else {
+		for _, name := range fcCheckpointFiles {
+			if !fcFileHasSize(filepath.Join(dir, name), d.Sizes[name]) {
+				return zero, nil, errors.New("Firecracker capture member changed")
+			}
 		}
 	}
 	effectiveTemplate := templateID
@@ -231,9 +249,6 @@ func (f *Firecracker) fcCaptureEvidenceFor(sourceID, templateID, snapshotID stri
 		if terr != nil {
 			return zero, nil, terr
 		}
-		if err = validateFCRootfs(dir, t.DiskSizeMB); err != nil {
-			return zero, nil, err
-		}
 		runtime = runtimeIdentityForManifest(t)
 		if expectedRuntime != nil && runtime != *expectedRuntime {
 			return zero, nil, errors.New("Firecracker capture runtime mismatch")
@@ -242,16 +257,21 @@ func (f *Firecracker) fcCaptureEvidenceFor(sourceID, templateID, snapshotID stri
 		if err = f.CheckpointCompatible(*expectedRuntime); err != nil {
 			return zero, nil, err
 		}
-		if err = validateFCRootfs(dir, expectedRuntime.DiskSizeMB); err != nil {
-			return zero, nil, err
-		}
 		runtime = *expectedRuntime
 	default:
-		resolved, rerr := f.resolveUntaggedDescriptorRuntime(d, dir)
+		resolved, rerr := f.resolveUntaggedDescriptorRuntime(d, rawDir)
 		if rerr != nil {
 			return zero, nil, rerr
 		}
 		runtime = resolved
+	}
+	if !d.matchesDisk(runtime.DiskSizeMB) {
+		return zero, nil, errors.New("Firecracker capture disk size mismatch")
+	}
+	if rawDir != "" {
+		if err = validateFCRootfs(rawDir, runtime.DiskSizeMB); err != nil {
+			return zero, nil, err
+		}
 	}
 	return fcEvidence(encoded, "platform-"+snapshotID+":capture", runtime), encoded, nil
 }
@@ -286,7 +306,7 @@ func (f *Firecracker) resolveUntaggedDescriptorRuntime(d fcCheckpointDescriptor,
 
 func readFCDescriptor(dir string) (fcCheckpointDescriptor, []byte, error) {
 	var d fcCheckpointDescriptor
-	file, err := os.OpenFile(filepath.Join(dir, fcDescriptorName), os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	file, err := os.OpenFile(filepath.Join(dir, fcDescriptorName), os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return d, nil, err
 	}
@@ -324,6 +344,27 @@ func (f *Firecracker) ExportCheckpoint(ctx context.Context, snapshot core.Snapsh
 	if _, err = os.Lstat(destination); !os.IsNotExist(err) {
 		return errors.New("checkpoint export destination already exists or unavailable")
 	}
+	dir := filepath.Join(f.Config().Home, "snapshots", id)
+	compact, err := readFCHibernation(dir)
+	if err != nil {
+		return err
+	}
+	if compact != nil {
+		base, err := compact.fcSnapshotBase.open(ctx, filepath.Join(filepath.Dir(dir), compact.BaseSnapshotID))
+		if err != nil {
+			return err
+		}
+		defer base.close()
+		tmp, err := os.MkdirTemp(filepath.Dir(destination), ".fc-export-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(tmp)
+		if err = compact.materialize(ctx, dir, base, fcMaterialization{memDir: tmp, rootfsDir: tmp}); err != nil {
+			return err
+		}
+		dir = tmp
+	}
 	partial := destination + ".partial"
 	if err = os.Remove(partial); err != nil && !os.IsNotExist(err) {
 		return err
@@ -348,7 +389,6 @@ func (f *Firecracker) ExportCheckpoint(ctx context.Context, snapshot core.Snapsh
 		return err
 	}
 	buffer := make([]byte, fcArchiveBufferSize)
-	dir := filepath.Join(f.Config().Home, "snapshots", id)
 	for _, name := range fcCheckpointFiles {
 		file, err := os.OpenFile(filepath.Join(dir, name), os.O_RDONLY|unix.O_NOFOLLOW, 0)
 		if err != nil {

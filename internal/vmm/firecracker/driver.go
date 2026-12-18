@@ -72,6 +72,9 @@ const (
 type Driver struct {
 	Root, Helper string
 	DiskLimits   RootfsLimits
+
+	// Defaults to LoadJailConfig; tests can supply a non-root fixture.
+	loadAPIJailConfig func(string) (JailConfig, error)
 }
 
 var validID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
@@ -199,7 +202,17 @@ func (d *Driver) Resume(ctx context.Context, id string) error {
 // CreateSnapshot has the jailed VMM write a Full snapshot into its private
 // output directory, then the helper adopts the files into dest (node-owned,
 // existing). The VMM never gets write access outside its jail.
-func (d *Driver) CreateSnapshot(ctx context.Context, id string, dest string) error {
+func (d *Driver) CreateSnapshot(ctx context.Context, id, dest string) error {
+	return d.createSnapshot(ctx, id, dest, "Full")
+}
+
+// CreateDiffSnapshot creates a Diff snapshot and adopts it into dest under
+// the same jail and destination rules as CreateSnapshot.
+func (d *Driver) CreateDiffSnapshot(ctx context.Context, id, dest string) error {
+	return d.createSnapshot(ctx, id, dest, "Diff")
+}
+
+func (d *Driver) createSnapshot(ctx context.Context, id, dest, snapshotType string) error {
 	if _, err := d.vm(id); err != nil {
 		return err
 	}
@@ -207,7 +220,12 @@ func (d *Driver) CreateSnapshot(ctx context.Context, id string, dest string) err
 	if err != nil {
 		return err
 	}
-	if err = d.api(ctx, id, "PUT", "/snapshot/create", map[string]any{"snapshot_type": "Full", "snapshot_path": jailOut + "/snapshot.state", "mem_file_path": jailOut + "/snapshot.mem", "sync_snapshot_files": true}); err != nil {
+	if err = d.api(ctx, id, "PUT", "/snapshot/create", map[string]any{
+		"snapshot_type":       snapshotType,
+		"snapshot_path":       jailOut + "/snapshot.state",
+		"mem_file_path":       jailOut + "/snapshot.mem",
+		"sync_snapshot_files": true,
+	}); err != nil {
 		return err
 	}
 	_, err = d.helper(ctx, "adopt", "--id", id, "--snapshot", snapshot)
@@ -241,7 +259,11 @@ func (d *Driver) call(ctx context.Context, id, method, path string, body any, wa
 	if _, err := d.vm(id); err != nil {
 		return nil, err
 	}
-	config, err := LoadJailConfig(JailConfigPath)
+	load := d.loadAPIJailConfig
+	if load == nil {
+		load = LoadJailConfig
+	}
+	config, err := load(JailConfigPath)
 	if err != nil {
 		return nil, err
 	}

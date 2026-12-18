@@ -22,7 +22,7 @@ type checkpointPublication struct {
 	Receipt     checkpointstore.Receipt `json:"receipt"`
 }
 
-func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkpointBackend) response {
+func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkpointBackend) (out response) {
 	key := q.Key
 	operationDigest := digest(q)
 	a.mu.Lock()
@@ -107,7 +107,14 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 	a.mu.Unlock()
 	// The accepted publication owns its delivery archive independently of the
 	// local snapshot. Later local deletion never revokes an unknown S3 commit.
-	defer func() { a.mu.Lock(); delete(a.active, q.ID); a.mu.Unlock() }()
+	defer func() {
+		a.mu.Lock()
+		delete(a.active, q.ID)
+		a.mu.Unlock()
+		if out.Checkpoint != nil {
+			a.releaseUnreferencedBackingsAfterExport(ctx, record.SnapshotID)
+		}
+	}()
 	if receipt, known := a.knownCheckpointReceipt(q, record); known {
 		record.Receipt = receipt
 		return a.projectCheckpointReceipt(context.Background(), q, record)
@@ -133,7 +140,10 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 				}
 				var bindingPhase string
 				snapshot, bindingPhase, err = a.journal.snapshot(record.SnapshotID)
-				if err != nil || bindingPhase != "ready" {
+				// An already accepted export can outlive the source's transfer
+				// to a private backing. Fresh publications still require ready.
+				if err != nil || bindingPhase != "ready" && bindingPhase != suspensionBackingPhase ||
+					snapshot.Owner != record.Owner || snapshot.EngineRef != record.Captured.Evidence.Reference || !checkpointSpecMatchesSnapshot(record.Captured.Spec, snapshot) {
 					a.cleanupExportStaging(record)
 					return pending()
 				}
