@@ -3,6 +3,7 @@ package firecracker
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -215,32 +216,52 @@ func TestInProcessAuditUpdateReceipt(t *testing.T) {
 	if s.UpdateReceipt(next, rules) == nil || (*AuditStream)(nil).UpdateReceipt(next, auditTestRules()) == nil {
 		t.Fatal("accepted invalid rules or nil stream")
 	}
+	// Equal generation is allowed only for an identical idempotent snapshot.
+	sameRules := auditTestRules()
+	sameRules[1].ID = strings.Repeat("f", 64)
+	if err := s.UpdateReceipt(next, sameRules); err != nil {
+		t.Fatalf("rejected identical equal-generation receipt: %v", err)
+	}
+	conflictDigest := next
+	conflictDigest.PolicyDigest = strings.Repeat("b", 64)
+	if err := s.UpdateReceipt(conflictDigest, sameRules); !errors.Is(err, ErrNetworkIntegrity) {
+		t.Fatalf("accepted conflicting digest at equal generation: %v", err)
+	}
+	conflictRules := auditTestRules()
+	conflictRules[1].ID = strings.Repeat("b", 64)
+	if err := s.UpdateReceipt(next, conflictRules); !errors.Is(err, ErrNetworkIntegrity) {
+		t.Fatalf("accepted conflicting rules at equal generation: %v", err)
+	}
 	if m := decode(auditPacketFrame(1, 1, 3)); m.Kind != "loss" || m.Reason != "decode" || m.Generation != 2 {
 		t.Fatalf("old generation attributed to new policy: %+v", m)
 	}
 
-	// Two valid same-generation snapshots differ in both their rule and their
-	// receipt. A datagram must never combine pieces of the two snapshots.
-	a, b := next, next
-	b.PolicyDigest = strings.Repeat("b", 64)
-	ra, rb := auditTestRules(), auditTestRules()
-	ra[1].ID, rb[1].ID = a.PolicyDigest, b.PolicyDigest
-	if err := s.UpdateReceipt(a, ra); err != nil {
+	// Advancing generations concurrently must never expose a torn (receipt, rules) pair.
+	setGen := func(gen uint32) error {
+		r := next
+		r.Generation = gen
+		r.PolicyDigest = fmt.Sprintf("%064x", gen)
+		rs := auditTestRules()
+		rs[1].ID = r.PolicyDigest
+		return s.UpdateReceipt(r, rs)
+	}
+	if err := setGen(3); err != nil {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		for range 250 {
-			if s.UpdateReceipt(b, rb) != nil || s.UpdateReceipt(a, ra) != nil {
-				t.Error("valid concurrent update rejected")
+		for gen := uint32(4); gen <= 253; gen++ {
+			if err := setGen(gen); err != nil {
+				t.Errorf("valid monotonic update gen=%d rejected: %v", gen, err)
 				return
 			}
 		}
 	})
 	defer wg.Wait()
 	for seq := uint32(4); seq < 504; seq++ {
-		m := decode(auditPacketFrame(2, 1, seq))
-		if m.Kind != "packet" || m.RuleID != m.PolicyDigest {
+		snap, _ := s.auditSnapshot()
+		m := decode(auditPacketFrame(snap.Generation, 1, seq))
+		if m.Kind == "packet" && m.RuleID != m.PolicyDigest {
 			t.Fatalf("torn snapshot: %+v", m)
 		}
 	}
@@ -283,23 +304,36 @@ func TestInProcessAuditTerminalErrors(t *testing.T) {
 			t.Fatal(err)
 		}
 		_ = w.Close()
-		s := decoderStream(t)
-		s.done = make(chan struct{})
-		s.wakeFD, err = unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
-		if err != nil {
+		rawFD := int(r.Fd())
+		if err := unix.SetNonblock(rawFD, true); err != nil {
 			_ = r.Close()
 			t.Fatal(err)
 		}
-		s.stopCancel = context.AfterFunc(t.Context(), s.triggerStop)
-		fd, want := int(r.Fd()), "NFLOG receive unavailable"
-		if invalid {
-			fd, want = 1<<30, "NFLOG poll unavailable"
+		dupFD, err := unix.FcntlInt(uintptr(rawFD), unix.F_DUPFD_CLOEXEC, 0)
+		_ = r.Close()
+		if err != nil {
+			t.Fatal(err)
 		}
-		go s.readAudit(r, fd)
+		polled := os.NewFile(uintptr(dupFD), "test-pipe")
+		rawConn, err := polled.SyscallConn()
+		if err != nil {
+			_ = polled.Close()
+			t.Fatal(err)
+		}
+		want := "NFLOG receive unavailable"
+		if invalid {
+			_ = polled.Close()
+			want = "NFLOG poll unavailable"
+		}
+		s := decoderStream(t)
+		s.done = make(chan struct{})
+		s.polledFile = polled
+		s.stopCancel = context.AfterFunc(t.Context(), s.triggerStop)
+		go s.readAudit(polled, rawConn)
 		if _, err := s.Next(); err == nil || err.Error() != want {
 			t.Fatalf("terminal error = %v, want %q", err, want)
 		}
-		if err := s.Close(); err != nil || r.Fd() != ^uintptr(0) {
+		if err := s.Close(); err != nil {
 			t.Fatalf("terminal cleanup: %v", err)
 		}
 	}

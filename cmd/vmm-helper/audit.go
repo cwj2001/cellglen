@@ -52,7 +52,7 @@ func nflogConfigPacket(sequence uint32, group uint16, family uint8, attributes .
 	return message
 }
 
-func nflogConfig(fd int, buffer []byte, sequence uint32, group uint16, family uint8, attributes ...[]byte) error {
+func nflogConfig(fd int, buffer []byte, sequence uint32, group uint16, family uint8, bindGroup bool, attributes ...[]byte) error {
 	message := nflogConfigPacket(sequence, group, family, attributes...)
 	if unix.Sendto(fd, message, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}) != nil {
 		return errors.New("NFLOG configuration unavailable")
@@ -72,7 +72,7 @@ func nflogConfig(fd int, buffer []byte, sequence uint32, group uint16, family ui
 				return errors.New("invalid NFLOG acknowledgement")
 			}
 			if binary.NativeEndian.Uint16(buffer[offset+4:]) == unix.NLMSG_ERROR && binary.NativeEndian.Uint32(buffer[offset+8:]) == sequence {
-				return nflogConfigResult(buffer[offset+16 : offset+size])
+				return nflogConfigResult(buffer[offset+16:offset+size], bindGroup)
 			}
 			offset += (size + 3) &^ 3
 		}
@@ -80,13 +80,17 @@ func nflogConfig(fd int, buffer []byte, sequence uint32, group uint16, family ui
 	return errors.New("NFLOG acknowledgement budget exhausted")
 }
 
-func nflogConfigResult(payload []byte) error {
+func nflogConfigResult(payload []byte, bindGroup bool) error {
 	if len(payload) >= 4 {
 		switch int32(binary.NativeEndian.Uint32(payload)) {
 		case 0:
 			return nil
 		case -int32(unix.EBUSY):
 			return errors.New("audit reader already attached")
+		case -int32(unix.EPERM):
+			if bindGroup {
+				return errors.New("audit reader already attached")
+			}
 		}
 	}
 	return errors.New("NFLOG configuration refused")
@@ -116,14 +120,16 @@ func openNFLOG(group uint16) (_ *os.File, err error) {
 	// PF and group binding affect only this proved owned network namespace.
 	for i, family := range []uint8{unix.AF_INET, unix.AF_INET6} {
 		sequence := uint32(i*2 + 1)
-		if err = nflogConfig(fd, buffer, sequence, 0, family, netlinkAttribute(1, []byte{4})); err != nil {
+		if err = nflogConfig(fd, buffer, sequence, 0, family, false, netlinkAttribute(1, []byte{4})); err != nil {
 			return nil, err
 		}
-		if err = nflogConfig(fd, buffer, sequence+1, 0, family, netlinkAttribute(1, []byte{3})); err != nil {
+		if err = nflogConfig(fd, buffer, sequence+1, 0, family, false, netlinkAttribute(1, []byte{3})); err != nil {
 			return nil, err
 		}
 	}
-	if err = nflogConfig(fd, buffer, 5, group, unix.AF_UNSPEC, netlinkAttribute(1, []byte{1})); err != nil {
+	// PF_UNBIND/PF_BIND above already proved CAP_NET_ADMIN; Linux nfnetlink_log
+	// returns -EPERM when a different netlink socket already owns the group.
+	if err = nflogConfig(fd, buffer, 5, group, unix.AF_UNSPEC, true, netlinkAttribute(1, []byte{1})); err != nil {
 		return nil, err
 	}
 	mode := make([]byte, 6)
@@ -135,7 +141,7 @@ func openNFLOG(group uint16) (_ *os.File, err error) {
 	binary.BigEndian.PutUint32(threshold, 1)
 	flags := make([]byte, 2)
 	binary.BigEndian.PutUint16(flags, 1) // per-group sequence metadata
-	if err = nflogConfig(fd, buffer, 6, group, unix.AF_UNSPEC, netlinkAttribute(2, mode), netlinkAttribute(4, timeout), netlinkAttribute(5, threshold), netlinkAttribute(6, flags)); err != nil {
+	if err = nflogConfig(fd, buffer, 6, group, unix.AF_UNSPEC, false, netlinkAttribute(2, mode), netlinkAttribute(4, timeout), netlinkAttribute(5, threshold), netlinkAttribute(6, flags)); err != nil {
 		return nil, err
 	}
 	if err = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Sec: 1}); err != nil {

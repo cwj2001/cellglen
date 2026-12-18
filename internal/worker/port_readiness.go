@@ -11,8 +11,11 @@ import (
 )
 
 // provePortListeners checks TCP publication separately from the managed guest
-// application's readiness probe. All listeners must accept in one complete pass
-// within the caller's existing operation deadline; no new readiness budget is added.
+// application's readiness probe. For direct peers only envd is probed because
+// agent-mode sandboxes may start declared application servers after creation
+// (managed application mode probes separately via ProveApplication, and DNAT
+// rules for all declared ports are installed by ApplyNetwork). Legacy engines
+// probe every host loopback listener within the caller's operation deadline.
 func (w *Worker) provePortListeners(ctx context.Context, i core.Instance) error {
 	if err := core.ValidateGuestPortMappings(i.Ports); err != nil {
 		return err
@@ -21,6 +24,7 @@ func (w *Worker) provePortListeners(ctx context.Context, i core.Instance) error 
 	if !finite || time.Until(deadline) <= 0 {
 		return errors.New("host listener readiness requires a live finite deadline")
 	}
+	directPeer := w != nil && w.guestAddr != nil
 	var dialer net.Dialer
 	for {
 		if err := ctx.Err(); err != nil {
@@ -28,6 +32,9 @@ func (w *Worker) provePortListeners(ctx context.Context, i core.Instance) error 
 		}
 		ready := true
 		for _, mapping := range i.Ports {
+			if directPeer && mapping.GuestPort != core.EnvdPort {
+				continue
+			}
 			endpoint, direct, err := w.guestDialTarget(i, mapping.GuestPort)
 			if err != nil {
 				return err

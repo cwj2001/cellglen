@@ -116,6 +116,7 @@ type nodeAuditDaemon struct {
 	id       string
 	receipt  atomic.Pointer[firecracker.NetworkReceipt]
 	opens    atomic.Int32
+	failOpen atomic.Bool
 	refresh  func() string
 	counters chan firecracker.NetworkReceipt
 }
@@ -137,6 +138,10 @@ func (d *nodeAuditDaemon) serveAuditRPC(t *testing.T, conn *net.UnixConn) {
 	receipt := *d.receipt.Load()
 	switch req.Verb {
 	case "net-audit-open":
+		if d.failOpen.Load() {
+			_ = firecracker.WriteHelperRPCResponse(conn, firecracker.HelperRPCResponse{Error: "audit helper unavailable"}, nil, nil)
+			return
+		}
 		d.opens.Add(1)
 		raw, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_NETFILTER)
 		if err != nil {
@@ -286,6 +291,16 @@ func TestReattachEgressAuditInPlaceAndFence(t *testing.T) {
 		t.Fatal("counter poller did not survive refresh")
 	}
 
+	// Conflicting policy digest at equal generation must fail closed with
+	// ErrNetworkIntegrity instead of falling through to destructive reopen.
+	conflicting := next
+	conflicting.PolicyDigest = strings.Repeat("d", 64)
+	d.receipt.Store(&conflicting)
+	if err := a.reattachEgressAudit(t.Context(), "/helper", entry.id, entry.slot, conflicting); !errors.Is(err, firecracker.ErrNetworkIntegrity) || d.opens.Load() != 1 {
+		t.Fatalf("equal-gen conflicting receipt not rejected in-place: err=%v opens=%d", err, d.opens.Load())
+	}
+	d.receipt.Store(&next)
+
 	tampered.Store(true)
 	if err := a.reattachEgressAudit(t.Context(), "/helper", entry.id, entry.slot, next); !errors.Is(err, firecracker.ErrNetworkIntegrity) {
 		t.Fatalf("integrity failure downgraded: %v", err)
@@ -316,6 +331,39 @@ func TestReattachEgressAuditReopensOnTransientFailure(t *testing.T) {
 	r.mu.Unlock()
 	if current == nil || current == old || *current.receipt.Load() != next || old.life.Err() == nil || d.opens.Load() != 2 {
 		t.Fatal("transient refresh failure did not replace the reader exactly once")
+	}
+}
+
+func TestReattachEgressAuditMarksDegradedWhenReplacementFails(t *testing.T) {
+	a, old, d := attachNodeAudit(t, func() string { return "audit helper unavailable" })
+	next := *old.receipt.Load()
+	next.Generation++
+	d.receipt.Store(&next)
+	d.failOpen.Store(true)
+	if err := a.reattachEgressAudit(t.Context(), "/helper", old.id, old.slot, next); err == nil {
+		t.Fatal("expected replacement open failure")
+	}
+	r := a.egressAudit
+	r.mu.Lock()
+	stream := r.streams[old.birth]
+	problem, degraded := r.degraded[old.id]
+	r.mu.Unlock()
+	if stream != nil || !degraded || problem.slot != old.slot || problem.birth != old.birth {
+		t.Fatalf("failed replacement did not mark degraded: stream=%v degraded=%t problem=%+v", stream, degraded, problem)
+	}
+	diag := a.egressAuditCommand(t.Context(), command{Operation: "egressAudit", Audit: &EgressAuditQuery{SandboxID: old.id, Limit: 25}}, nil)
+	if diag.Audit == nil || !diag.Audit.Page.AttachmentUnavailable || diag.Audit.Page.LostCountKnown {
+		t.Fatalf("diagnostics did not report degraded attachment: %+v", diag)
+	}
+	// Once helper recovers, a subsequent reattach must see degraded==true and reattach.
+	d.failOpen.Store(false)
+	mustOK(t, a.reattachEgressAudit(t.Context(), "/helper", old.id, old.slot, next))
+	r.mu.Lock()
+	recovered := r.streams[old.birth]
+	_, stillDegraded := r.degraded[old.id]
+	r.mu.Unlock()
+	if recovered == nil || stillDegraded || d.opens.Load() != 2 {
+		t.Fatalf("subsequent reattach did not recover degraded stream: recovered=%v degraded=%t opens=%d", recovered, stillDegraded, d.opens.Load())
 	}
 }
 
