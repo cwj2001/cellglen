@@ -174,27 +174,46 @@ func newStage(parentPath string) (*Bundle, error) {
 		bundle.Close()
 		return nil, ErrPrivatePath
 	}
-	fd, err = syscall.Openat(int(bundle.stage.Fd()), "archive.bin", syscall.O_RDWR|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	bundle.archivePath = filepath.Join(parentPath, name, "archive.bin")
+	bundle.archive, err = bundle.createFile("archive.bin")
 	if err != nil {
 		bundle.Close()
-		return nil, ErrPrivatePath
-	}
-	bundle.archive = os.NewFile(uintptr(fd), "checkpoint-archive")
-	bundle.archivePath = filepath.Join(parentPath, name, "archive.bin")
-	if !privateFile(bundle.archive, false) {
-		bundle.Close()
-		return nil, ErrPrivatePath
+		return nil, err
 	}
 	return bundle, nil
+}
+
+func (b *Bundle) createBaseArchive() error {
+	b.baseArchivePath = filepath.Join(filepath.Dir(b.archivePath), "base.bin")
+	var err error
+	b.baseArchive, err = b.createFile("base.bin")
+	return err
+}
+
+func (b *Bundle) createFile(name string) (*os.File, error) {
+	fd, err := syscall.Openat(int(b.stage.Fd()), name, syscall.O_RDWR|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	if err != nil {
+		return nil, ErrPrivatePath
+	}
+	file := os.NewFile(uintptr(fd), name)
+	if !privateFile(file, false) {
+		// Keep custody for Close, even if the mode changed under us.
+		return file, ErrPrivatePath
+	}
+	return file, nil
 }
 
 // Allocate only on the already-held writable staging inode. KEEP_SIZE leaves
 // logical EOF untouched; filesystems may round the allocation to whole blocks.
 func (b *Bundle) allocateArchive(ctx context.Context, length int64) error {
+	return allocateFile(ctx, b.archive, length)
+}
+
+func allocateFile(ctx context.Context, file *os.File, length int64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	err := unix.Fallocate(int(b.archive.Fd()), unix.FALLOC_FL_KEEP_SIZE, 0, length)
+	err := unix.Fallocate(int(file.Fd()), unix.FALLOC_FL_KEEP_SIZE, 0, length)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
@@ -204,25 +223,58 @@ func (b *Bundle) allocateArchive(ctx context.Context, length int64) error {
 	return nil
 }
 
-// Replace the writable staging handle with a read-only handle to the same
-// verified inode, keeping the original FD held throughout the comparison.
-func (b *Bundle) sealArchive() error {
-	fd, err := syscall.Openat(int(b.stage.Fd()), "archive.bin", syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if err != nil {
+// Replace each writable handle with a read-only handle to the same verified
+// inode, keeping the original FD held throughout the comparison.
+func (b *Bundle) sealArchives() error {
+	if !privateFile(b.stage, true) {
 		return ErrPrivatePath
 	}
-	reader := os.NewFile(uintptr(fd), "checkpoint-archive")
-	before, beforeErr := b.archive.Stat()
-	after, afterErr := reader.Stat()
-	if beforeErr != nil || afterErr != nil || !os.SameFile(before, after) || !privateFile(reader, false) {
-		reader.Close()
+	for _, entry := range []struct {
+		name   string
+		handle **os.File
+	}{{"archive.bin", &b.archive}, {"base.bin", &b.baseArchive}} {
+		file := *entry.handle
+		if file == nil {
+			continue
+		}
+		if !privateFile(file, false) || file.Sync() != nil {
+			return ErrPrivatePath
+		}
+		fd, err := syscall.Openat(int(b.stage.Fd()), entry.name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return ErrPrivatePath
+		}
+		reader := os.NewFile(uintptr(fd), entry.name)
+		before, beforeErr := file.Stat()
+		after, afterErr := reader.Stat()
+		if beforeErr != nil || afterErr != nil || !os.SameFile(before, after) || !privateFile(reader, false) {
+			reader.Close()
+			return ErrPrivatePath
+		}
+		*entry.handle = reader
+		if file.Close() != nil {
+			return ErrPrivatePath
+		}
+	}
+	if b.stage.Sync() != nil || b.parent.Sync() != nil {
 		return ErrPrivatePath
 	}
-	if err := b.archive.Close(); err != nil {
-		reader.Close()
+	return nil
+}
+
+// A stage name may have been moved or replaced since creation. Never follow
+// a symlink or unlink an entry that no longer names our held inode.
+func unlinkHeld(directory *os.File, name string, file *os.File, flags int) error {
+	var current, held unix.Stat_t
+	fd := int(directory.Fd())
+	err := unix.Fstatat(fd, name, &current, unix.AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if err != nil || unix.Fstat(int(file.Fd()), &held) != nil ||
+		held.Dev != current.Dev || held.Ino != current.Ino || unix.Unlinkat(fd, name, flags) != nil {
 		return ErrPrivatePath
 	}
-	b.archive = reader
 	return nil
 }
 
@@ -238,48 +290,21 @@ func (b *Bundle) Close() error {
 	var errs []error
 	if b.stage != nil {
 		if b.archive != nil {
-			fd, err := syscall.Openat(int(b.stage.Fd()), "archive.bin", syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
-			if err == nil {
-				current := os.NewFile(uintptr(fd), "checkpoint-archive-check")
-				a, ea := current.Stat()
-				z, ez := b.archive.Stat()
-				if ea == nil && ez == nil && os.SameFile(a, z) {
-					if err := syscall.Unlinkat(int(b.stage.Fd()), "archive.bin"); err != nil {
-						errs = append(errs, ErrPrivatePath)
-					}
-				} else {
-					errs = append(errs, ErrPrivatePath)
-				}
-				current.Close()
-			} else if !errors.Is(err, syscall.ENOENT) {
-				errs = append(errs, ErrPrivatePath)
-			}
+			errs = append(errs, unlinkHeld(b.stage, "archive.bin", b.archive, 0))
+		}
+		if b.baseArchive != nil {
+			errs = append(errs, unlinkHeld(b.stage, "base.bin", b.baseArchive, 0))
 		}
 		if b.parent != nil {
-			// Rmdir is FD-relative, with an inode comparison first. It never
-			// recursively deletes entries introduced by another owner.
-			fd, err := syscall.Openat(int(b.parent.Fd()), b.stageName, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-			if err == nil {
-				current := os.NewFile(uintptr(fd), "checkpoint-stage-check")
-				a, ea := current.Stat()
-				z, ez := b.stage.Stat()
-				if ea == nil && ez == nil && os.SameFile(a, z) {
-					if err := unix.Unlinkat(int(b.parent.Fd()), b.stageName, unix.AT_REMOVEDIR); err != nil {
-						errs = append(errs, ErrPrivatePath)
-					}
-				} else {
-					errs = append(errs, ErrPrivatePath)
-				}
-				current.Close()
-			} else if !errors.Is(err, syscall.ENOENT) {
-				errs = append(errs, ErrPrivatePath)
-			}
-			errs = append(errs, b.parent.Sync())
+			errs = append(errs, unlinkHeld(b.parent, b.stageName, b.stage, unix.AT_REMOVEDIR), b.parent.Sync())
 		}
 		errs = append(errs, b.stage.Close())
 	}
 	if b.archive != nil {
 		errs = append(errs, b.archive.Close())
+	}
+	if b.baseArchive != nil {
+		errs = append(errs, b.baseArchive.Close())
 	}
 	if b.parent != nil {
 		errs = append(errs, b.parent.Close())

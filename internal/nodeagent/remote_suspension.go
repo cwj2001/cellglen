@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
@@ -145,7 +146,12 @@ func (a *Agent) resolveRemotePublication(ctx context.Context, i core.Instance, r
 	if err != nil || a.checkpoints == nil {
 		return checkpointstore.Receipt{}, errors.Join(err, errors.New("remote publication lookup unavailable"))
 	}
-	expected, err := a.checkpoints.ExpectedReceipt(record.ID, record.Archive.SHA256, record.Archive.Bytes, record.Captured.Spec)
+	var expected checkpointstore.Receipt
+	if record.Parent != nil {
+		expected, err = a.checkpoints.ExpectedIncrementalReceipt(record.ID, record.Archive.SHA256, record.Archive.Bytes, record.Captured.Spec, *record.Parent)
+	} else {
+		expected, err = a.checkpoints.ExpectedReceipt(record.ID, record.Archive.SHA256, record.Archive.Bytes, record.Captured.Spec)
+	}
 	if err != nil {
 		return checkpointstore.Receipt{}, err
 	}
@@ -218,7 +224,7 @@ func (a *Agent) advanceRemoteHibernate(ctx context.Context, q command, i core.In
 				receipt, err = a.resolveRemotePublication(ctx, i, r, false)
 			}
 		}
-		if err != nil || receipt.Version != 1 {
+		if err != nil || !checkpointstore.ValidReceiptVersion(receipt.Version) {
 			return unknown()
 		}
 		r.Remote.Receipt = receipt
@@ -227,6 +233,17 @@ func (a *Agent) advanceRemoteHibernate(ctx context.Context, q command, i core.In
 		}
 	}
 	if !a.proveRemoteSuspension(ctx, i, r, backend) {
+		return unknown()
+	}
+	receipt := r.Remote.Receipt
+	if mutate {
+		if err := a.checkpoints.PutPin(ctx, checkpointstore.Pin{
+			Version: 1, CheckpointID: receipt.ID, ManifestSHA256: receipt.ManifestSHA256,
+			SandboxID: i.ID, NodeID: a.cfg.ID, PinnedAt: time.Now().UTC(),
+		}); err != nil {
+			return unknown()
+		}
+	} else if pinned, err := a.checkpoints.HasPin(ctx, receipt.ID, i.ID); err != nil || !pinned {
 		return unknown()
 	}
 	if !r.Remote.LocalRetired {
@@ -259,7 +276,7 @@ func (a *Agent) remoteCaptureRecorded(i core.Instance, r suspensionRecord) bool 
 // Retire only the local source. The committed remote archive is immutable and
 // intentionally survives instance resume/deletion; it is never garbage-collected here.
 func (a *Agent) retireRemoteLocalSource(ctx context.Context, i core.Instance, r *suspensionRecord, mutate bool) error {
-	if r.Remote == nil || r.Remote.Receipt.Version != 1 {
+	if r.Remote == nil || !checkpointstore.ValidReceiptVersion(r.Remote.Receipt.Version) {
 		return errors.New("cannot retire the only confirmed recovery source")
 	}
 	snapshot, valid := a.suspensionSnapshot(*r, i)
@@ -384,7 +401,7 @@ func (a *Agent) reserveRemoteImport(ctx context.Context, q command, i core.Insta
 }
 
 func (a *Agent) materializeRemoteSuspension(ctx context.Context, q command, i core.Instance, r *suspensionRecord, backend checkpointBackend, mutate bool) error {
-	if r.Remote == nil || r.Remote.Receipt.Version != 1 {
+	if r.Remote == nil || !checkpointstore.ValidReceiptVersion(r.Remote.Receipt.Version) {
 		return errors.New("remote native materialization capability unavailable")
 	}
 	if imported := r.Remote.Import; imported != nil {
@@ -425,11 +442,11 @@ func (a *Agent) materializeRemoteSuspension(ctx context.Context, q command, i co
 		return errors.New("remote materialization directory unavailable")
 	}
 	var downloadClaim *worker.DiskCacheClaim
+	reserveBytes, downloadInodes := checkpointDownloadSize(descriptor)
+	if reserveBytes < 1 {
+		reserveBytes = a.cfg.CheckpointStore.MaxArchiveBytes
+	}
 	if a.resources.DiskQuotaEnabled() {
-		reserveBytes := descriptor.ArchiveBytes
-		if reserveBytes < 1 {
-			reserveBytes = a.cfg.CheckpointStore.MaxArchiveBytes
-		}
 		var reserveErr error
 		downloadClaim, reserveErr = a.resources.ReserveCache(ctx, "staging-remote-download:"+r.SnapshotID, worker.DiskCacheStaging, a.cfg.Worker.Home, reserveBytes, worker.DefaultStagingHostInodes)
 		if reserveErr != nil {
@@ -450,7 +467,7 @@ func (a *Agent) materializeRemoteSuspension(ctx context.Context, q command, i co
 		return err
 	}
 	if downloadClaim != nil {
-		_ = downloadClaim.Commit(descriptor.ArchiveBytes, 2)
+		_ = downloadClaim.Commit(reserveBytes, downloadInodes)
 	}
 	defer func() {
 		closeErr := bundle.Close()
@@ -479,19 +496,19 @@ func (a *Agent) materializeRemoteSuspension(ctx context.Context, q command, i co
 	if inspectErr != nil || closeErr != nil {
 		return errors.Join(inspectErr, closeErr)
 	}
-	archive, err := bundle.NativeArchive()
-	if err != nil {
-		return err
-	}
 	fence, err := worker.NewCheckpointImportFence(r.SnapshotID, a.resources.Identity(), a.templateHome(i.TemplateID), descriptor.ArchiveSHA256, graph)
 	if err != nil || backend.ProveCheckpointGraphAbsent(ctx, r.SnapshotID) != nil {
 		return errors.New("remote native graph scope is not absent")
+	}
+	importArchive, err := prepareNativeImport(ctx, backend, bundle, r.SnapshotID, graph, fence)
+	if err != nil {
+		return err
 	}
 	r.Remote.Import = &remoteSuspensionImport{OperationKey: q.Key, Phase: "effect", Graph: graph, Fence: fence}
 	if a.suspensionStage(ctx, q, i, r, "remote-import-effect") != nil {
 		return errors.New("remote import effect intent was not acknowledged")
 	}
-	if err = backend.ImportCheckpoint(ctx, archive, r.SnapshotID, graph, fence); err != nil {
+	if err = importArchive(); err != nil {
 		return err
 	}
 	if backend.ProveCheckpointImportSettled(ctx, fence, graph) != nil || backend.ProveCheckpointGraph(ctx, r.SnapshotID, graph) != nil {
@@ -507,7 +524,7 @@ func (a *Agent) advanceRemoteResume(ctx context.Context, q command, i core.Insta
 	portable, capable := backend.(worker.RemoteSuspensionEngine)
 	checkpoint, compatible := backend.(checkpointBackend)
 	storage, selected := a.selectedStorage(i.StorageMode, i.StorageBindingID)
-	if !capable || !compatible || !selected || r.Remote == nil || r.Remote.Receipt.Version != 1 {
+	if !capable || !compatible || !selected || r.Remote == nil || !checkpointstore.ValidReceiptVersion(r.Remote.Receipt.Version) {
 		return unknown()
 	}
 	bounded, cancel := a.suspensionBoundedContext(ctx, i)
@@ -568,7 +585,14 @@ func (a *Agent) advanceRemoteResume(ctx context.Context, q command, i core.Insta
 		}
 	}
 	if r.Stage == "restored" {
-		if !proveRunning() || a.pinSuspensionBacking(ctx, q, i, &r) != nil {
+		if !proveRunning() {
+			return unknown()
+		}
+		// The backing transfer clears Remote, so retain it for a failed unpin.
+		if a.checkpoints != nil && a.checkpoints.DeletePin(ctx, r.Remote.Receipt.ID, i.ID) != nil {
+			return unknown()
+		}
+		if a.pinSuspensionBacking(ctx, q, i, &r) != nil {
 			return unknown()
 		}
 		r.EnvdObservation = core.EnvdObservation{}
@@ -610,9 +634,18 @@ func (a *Agent) retireRemoteSuspensionArtifact(ctx context.Context, i core.Insta
 			}
 		}
 	}
-	if r.Remote.Receipt.Version == 1 {
+	if checkpointstore.ValidReceiptVersion(r.Remote.Receipt.Version) {
 		if err := a.retireRemoteLocalSource(ctx, i, &r, mutate); err != nil {
 			return err
+		}
+		if a.checkpoints != nil {
+			if mutate {
+				if err := a.checkpoints.DeletePin(ctx, r.Remote.Receipt.ID, i.ID); err != nil {
+					return err
+				}
+			} else if pinned, err := a.checkpoints.HasPin(ctx, r.Remote.Receipt.ID, i.ID); err != nil || pinned {
+				return errors.New("remote checkpoint pin remains retained")
+			}
 		}
 	} else {
 		// No committed source is invented. Either publication was never

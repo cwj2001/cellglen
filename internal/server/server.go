@@ -9,13 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"github.com/cwj2001/cellglen/internal/core"
-	"github.com/cwj2001/cellglen/internal/egress"
-	"github.com/cwj2001/cellglen/internal/egressbroker"
-	"github.com/cwj2001/cellglen/internal/guestproxy"
-	"github.com/cwj2001/cellglen/internal/managementjson"
-	"github.com/cwj2001/cellglen/internal/nodeagent"
-	"github.com/cwj2001/cellglen/internal/store"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -24,6 +18,15 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"github.com/cwj2001/cellglen/internal/managementjson"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/store"
 )
 
 var identifier = regexp.MustCompile(`^(?:[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}|tpl-[0-9a-f]{64})$`)
@@ -34,6 +37,7 @@ var environmentKey = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,127}$`)
 type sandboxGateway struct {
 	cfg            Config
 	router         *executionRouter
+	checkpoints    *checkpointstore.Store
 	bindings       map[string]core.Storage
 	secrets        *secretVault
 	apiKeyHash     [32]byte
@@ -68,6 +72,12 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		}
 	}
 	s := &Server{sandboxGateway: &sandboxGateway{cfg: cfg, bindings: make(map[string]core.Storage, len(cfg.StorageBindings))}, observeDone: make(chan struct{})}
+	if cfg.CheckpointStore != nil {
+		s.checkpoints, err = checkpointstore.Open(*cfg.CheckpointStore)
+		if err != nil {
+			return nil, fmt.Errorf("checkpoint store configuration: %w", err)
+		}
+	}
 	// Field normalization has already validated the complete digest.
 	_, _ = hex.Decode(s.apiKeyHash[:], []byte(cfg.APIKeySHA256))
 	if cfg.PreviousAPIKeySHA256 != "" {

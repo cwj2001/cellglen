@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"encoding/pem"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -15,11 +16,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 )
@@ -31,12 +34,20 @@ type s3Fixture struct {
 	mu                    sync.Mutex
 	objects               map[string][]byte
 	puts                  map[string]int
+	lastMod               map[string]time.Time
+	etag                  map[string]string
+	nextETag              int
+	deletes               []string
+	ifMatches             map[string]int
+	listPageSize          int
+	beforePut             func(context.Context, string)
 	failKind              string
 	corruptUploadKind     string
 	truncateArchiveStream bool
 	failResolveAfterACK   bool
 	manifestReadsToFail   int
 	archiveGets           int
+	specGets              int
 	onArchiveGet          func()
 	dropManifestACK       bool
 	omitConditional       bool
@@ -47,7 +58,8 @@ type s3Fixture struct {
 
 func newS3Fixture(t *testing.T) *s3Fixture {
 	t.Helper()
-	f := &s3Fixture{objects: map[string][]byte{}, puts: map[string]int{}}
+	f := &s3Fixture{}
+	f.initObjects()
 	f.server = httptest.NewUnstartedServer(http.HandlerFunc(f.serve))
 	f.server.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
 	f.server.StartTLS()
@@ -70,31 +82,67 @@ func (f *s3Fixture) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.mu.Lock()
-	multipart := f.multipart
+	multipart, beforePut := f.multipart, f.beforePut
 	f.mu.Unlock()
-	if multipart != nil && multipart.serve(w, r) {
+	query := r.URL.Query()
+	if multipart != nil && multipart.serve(w, r, query) {
 		return
+	}
+	key := strings.TrimPrefix(r.URL.Path, "/private-checkpoints/")
+	if r.Method == http.MethodPut && beforePut != nil {
+		beforePut(r.Context(), key)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	key := strings.TrimPrefix(r.URL.Path, "/private-checkpoints/")
+	f.initObjects()
+	if r.Method == http.MethodGet {
+		switch {
+		case query.Get("list-type") == "2":
+			f.listObjects(w, query)
+			return
+		case query.Has("uploads"):
+			var uploads map[string]*multipartSession
+			if multipart != nil {
+				uploads = multipart.uploads
+			}
+			listMultipartUploads(w, query, uploads, f.listLimit(query, "max-uploads"))
+			return
+		}
+	}
+	if r.Method == http.MethodGet && strings.Contains(key, "/specs/") {
+		f.specGets++
+	}
 	if r.Method == http.MethodGet && strings.Contains(key, "/archives/") {
 		f.archiveGets++
 		if f.onArchiveGet != nil {
 			f.onArchiveGet()
 		}
 	}
-	w.Header().Set("ETag", `"not-a-sha256"`)
-	w.Header().Set("Last-Modified", "Mon, 02 Jan 2006 15:04:05 GMT")
+	data, exists := f.objects[key]
+	match := r.Header.Get("If-Match")
+	if exists {
+		f.ensureObjectMetadata(key)
+	}
+	if match != "" {
+		f.ifMatches[key]++
+		if !exists || (match != "*" && match != f.quotedETag(key)) {
+			s3Error(w, 412, "PreconditionFailed")
+			return
+		}
+	}
 	switch r.Method {
 	case http.MethodPut:
 		if strings.Contains(key, "/"+f.failKind+"/") && f.failKind != "" {
 			s3Error(w, 503, "ServiceUnavailable")
 			return
 		}
-		if r.Header.Get("If-None-Match") != "*" {
+		if match == "" && r.Header.Get("If-None-Match") != "*" {
 			f.omitConditional = true
 			s3Error(w, 400, "InvalidRequest")
+			return
+		}
+		if exists && r.Header.Get("If-None-Match") == "*" {
+			s3Error(w, 412, "PreconditionFailed")
 			return
 		}
 		data, err := io.ReadAll(io.LimitReader(r.Body, 2*1024*1024))
@@ -109,15 +157,10 @@ func (f *s3Fixture) serve(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if _, exists := f.objects[key]; exists {
-			s3Error(w, 412, "PreconditionFailed")
-			return
-		}
 		if f.corruptUploadKind != "" && strings.Contains(key, "/"+f.corruptUploadKind+"/") && len(data) > 0 {
 			data[0] ^= 1
 		}
-		f.objects[key] = data
-		f.puts[key]++
+		f.putObject(key, data)
 		if f.dropManifestACK && strings.Contains(key, "/manifests/") {
 			f.dropManifestACK = false
 			if f.failResolveAfterACK {
@@ -129,6 +172,7 @@ func (f *s3Fixture) serve(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
+		w.Header().Set("ETag", f.quotedETag(key))
 		w.WriteHeader(http.StatusOK)
 	case http.MethodGet, http.MethodHead:
 		if f.manifestReadsToFail > 0 && strings.Contains(key, "/manifests/") {
@@ -136,12 +180,13 @@ func (f *s3Fixture) serve(w http.ResponseWriter, r *http.Request) {
 			s3Error(w, 503, "ServiceUnavailable")
 			return
 		}
-		data, exists := f.objects[key]
 		if !exists {
 			s3Error(w, 404, "NoSuchKey")
 			return
 		}
-		w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+		w.Header().Set("ETag", f.quotedETag(key))
+		w.Header().Set("Last-Modified", f.lastMod[key].UTC().Format(http.TimeFormat))
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		w.WriteHeader(200)
 		if f.truncateArchiveStream && strings.Contains(key, "/archives/") && r.Method == http.MethodGet {
 			w.Write(data[:len(data)/2])
@@ -150,10 +195,124 @@ func (f *s3Fixture) serve(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			w.Write(data)
 		}
+	case http.MethodDelete:
+		f.deletes = append(f.deletes, key)
+		delete(f.objects, key)
+		delete(f.etag, key)
+		delete(f.lastMod, key)
+		w.WriteHeader(http.StatusNoContent)
 	default:
 		s3Error(w, 405, "MethodNotAllowed")
 	}
 }
+
+// Call these with mu held once the server is running.
+func (f *s3Fixture) initObjects() {
+	if f.objects == nil {
+		f.objects = make(map[string][]byte)
+	}
+	if f.puts == nil {
+		f.puts = make(map[string]int)
+	}
+	if f.lastMod == nil {
+		f.lastMod = make(map[string]time.Time)
+	}
+	if f.etag == nil {
+		f.etag = make(map[string]string)
+	}
+	if f.ifMatches == nil {
+		f.ifMatches = make(map[string]int)
+	}
+}
+
+func (f *s3Fixture) ensureObjectMetadata(key string) {
+	if f.etag[key] == "" {
+		f.nextETag++
+		f.etag[key] = "opaque-" + strconv.Itoa(f.nextETag)
+	}
+	if f.lastMod[key].IsZero() {
+		f.lastMod[key] = time.Now().UTC().Truncate(time.Second)
+	}
+}
+
+func (f *s3Fixture) putObject(key string, data []byte) {
+	f.initObjects()
+	f.objects[key] = data
+	f.puts[key]++
+	delete(f.etag, key)
+	delete(f.lastMod, key)
+	f.ensureObjectMetadata(key)
+}
+
+func (f *s3Fixture) quotedETag(key string) string {
+	return `"` + strings.Trim(f.etag[key], `"`) + `"`
+}
+
+func (f *s3Fixture) listObjects(w http.ResponseWriter, query url.Values) {
+	type object struct {
+		Key          string
+		ETag         string
+		LastModified time.Time
+		Size         int
+	}
+	prefix := query.Get("prefix")
+	after := query.Get("continuation-token")
+	if after == "" {
+		after = query.Get("start-after")
+	}
+	limit := f.listLimit(query, "max-keys")
+	keys := make([]string, 0, len(f.objects))
+	for key := range f.objects {
+		if key > after && strings.HasPrefix(key, prefix) {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	result := struct {
+		XMLName               xml.Name `xml:"ListBucketResult"`
+		Name                  string
+		EncodingType          string `xml:",omitempty"`
+		IsTruncated           bool
+		NextContinuationToken string   `xml:",omitempty"`
+		Contents              []object `xml:"Contents"`
+	}{Name: "private-checkpoints"}
+	if limit > 0 && len(keys) > limit {
+		result.IsTruncated = true
+		result.NextContinuationToken = keys[limit-1]
+	}
+	if len(keys) > limit {
+		keys = keys[:limit]
+	}
+	if query.Get("encoding-type") == "url" {
+		result.EncodingType = "url"
+	}
+	for _, key := range keys {
+		f.ensureObjectMetadata(key)
+		item := object{key, f.quotedETag(key), f.lastMod[key].UTC(), len(f.objects[key])}
+		if result.EncodingType == "url" {
+			item.Key = strings.ReplaceAll(url.QueryEscape(key), "+", "%20")
+		}
+		result.Contents = append(result.Contents, item)
+	}
+	writeS3XML(w, result)
+}
+
+func (f *s3Fixture) listLimit(query url.Values, name string) int {
+	limit := 1000
+	if requested, err := strconv.Atoi(query.Get(name)); err == nil && requested >= 0 && requested < limit {
+		limit = requested
+	}
+	if f.listPageSize > 0 && f.listPageSize < limit {
+		limit = f.listPageSize
+	}
+	return limit
+}
+
+func writeS3XML(w http.ResponseWriter, result any) {
+	w.Header().Set("Content-Type", "application/xml")
+	_ = xml.NewEncoder(w).Encode(result)
+}
+
 func s3Error(w http.ResponseWriter, status int, code string) {
 	w.Header().Set("Content-Type", "application/xml")
 	w.WriteHeader(status)
@@ -318,6 +477,32 @@ func TestPortableStorageModeRejectsConflictWithoutPublication(t *testing.T) {
 		t.Fatal("rejected storage selection wrote immutable checkpoint content")
 	}
 }
+func TestPublishVerifiesArchiveOnce(t *testing.T) {
+	f := newS3Fixture(t)
+	store := f.open(t)
+	ctx := context.Background()
+	receipt, err := store.Publish(ctx, "one-verification", privateArchive(t, []byte("checkpoint archive")), forkSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	gets, specGets := f.archiveGets, f.specGets
+	f.mu.Unlock()
+	if gets != 1 || specGets != 1 {
+		t.Fatalf("Publish made %d archive and %d spec GETs, want 1 of each", gets, specGets)
+	}
+
+	if _, err := store.Resolve(ctx, receipt.ID, receipt.ManifestSHA256); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	gets, specGets = f.archiveGets, f.specGets
+	f.mu.Unlock()
+	if gets != 2 || specGets != 2 {
+		t.Fatalf("Resolve made %d archive and %d spec GETs, want 1 of each", gets-1, specGets-1)
+	}
+}
+
 func TestPublishConcurrentReplayAndConflict(t *testing.T) {
 	f := newS3Fixture(t)
 	store := f.open(t)

@@ -13,20 +13,31 @@ import (
 	"github.com/minio/minio-go/v7"
 )
 
-const manifestVersion = 1
-const maxManifestBytes int64 = 32 * 1024
-const maxSpecBytes int64 = 1024 * 1024
+const (
+	manifestVersionV1       = 1
+	manifestVersionV2       = 2
+	manifestVersion         = manifestVersionV1
+	maxManifestBytes  int64 = 32 * 1024
+	maxSpecBytes      int64 = 1024 * 1024
+)
 
 type objectRef struct {
 	SHA256 string `json:"sha256"`
 	Bytes  int64  `json:"bytes"`
 }
+
+func (ref objectRef) valid(limit int64) bool {
+	return ref.Bytes >= 1 && ref.Bytes <= limit && sha256Hex.MatchString(ref.SHA256)
+}
+
 type manifest struct {
-	Version int             `json:"version"`
-	ID      string          `json:"id"`
-	Archive objectRef       `json:"archive"`
-	Spec    objectRef       `json:"spec"`
-	Runtime RuntimeIdentity `json:"runtime"`
+	Version            int             `json:"version"`
+	ID                 string          `json:"id"`
+	ParentCheckpointID string          `json:"parentCheckpointID,omitempty"`
+	BaseArchive        *objectRef      `json:"baseArchive,omitempty"`
+	Archive            objectRef       `json:"archive"`
+	Spec               objectRef       `json:"spec"`
+	Runtime            RuntimeIdentity `json:"runtime"`
 }
 
 func digest(data []byte) string { h := sha256.Sum256(data); return hex.EncodeToString(h[:]) }
@@ -65,8 +76,13 @@ func validSpec(spec ForkSpec) bool {
 	}
 	return checkpointID.MatchString(spec.SourceID) && spec.Origin.NodeID != "" && spec.Origin.Incarnation != "" && spec.Origin.Generation > 0 && spec.AccessToken != "" && spec.TemplateID != "" && validRuntime(spec.Runtime)
 }
+
+func ValidReceiptVersion(v int) bool {
+	return v == manifestVersionV1 || v == manifestVersionV2
+}
+
 func validReceipt(r Receipt) bool {
-	return r.Version == manifestVersion && checkpointID.MatchString(r.ID) && sha256Hex.MatchString(r.ManifestSHA256)
+	return ValidReceiptVersion(r.Version) && checkpointID.MatchString(r.ID) && sha256Hex.MatchString(r.ManifestSHA256)
 }
 
 // Bound caller-supplied strings/maps before JSON's allocation. Six bytes per
@@ -104,12 +120,19 @@ func boundedSpec(spec ForkSpec) bool {
 // this module never invokes VMM tooling or infers completeness from local capture.
 // A failed/unknown commit is resolved using the SAME ID and expected digest.
 func (s *Store) Publish(ctx context.Context, id, archivePath string, spec ForkSpec) (Receipt, error) {
-	if !checkpointID.MatchString(id) || !boundedSpec(spec) || !validSpec(spec) {
-		return Receipt{}, ErrInvalid
-	}
-	specData, err := json.Marshal(spec)
-	if err != nil || int64(len(specData)) > maxSpecBytes {
-		return Receipt{}, ErrInvalid
+	return s.publish(ctx, id, archivePath, spec, nil)
+}
+
+// PublishIncremental commits a diff against a published, single-hop full base.
+// The base remains content-addressed even if its own manifest is later retired.
+func (s *Store) PublishIncremental(ctx context.Context, id, diffArchivePath string, spec ForkSpec, parent ParentRef) (Receipt, error) {
+	return s.publish(ctx, id, diffArchivePath, spec, &parent)
+}
+
+func (s *Store) publish(ctx context.Context, id, archivePath string, spec ForkSpec, parent *ParentRef) (Receipt, error) {
+	m, specData, err := s.prepareManifest(id, spec, parent)
+	if err != nil {
+		return Receipt{}, err
 	}
 	archive, err := openPath(archivePath, false)
 	if err != nil {
@@ -120,6 +143,14 @@ func (s *Store) Publish(ctx context.Context, id, archivePath string, spec ForkSp
 	if err != nil || info.Size() < 1 || info.Size() > s.config.MaxArchiveBytes {
 		return Receipt{}, ErrInvalid
 	}
+	if parent != nil {
+		if err := checkEnvelope(ctx, archive, info.Size(), ArchiveMagicDiff); err != nil {
+			if err == ErrCorrupt {
+				return Receipt{}, ErrInvalid
+			}
+			return Receipt{}, err
+		}
+	}
 	hash := sha256.New()
 	n, err := io.Copy(hash, io.LimitReader(contextReader{ctx, archive}, s.config.MaxArchiveBytes+1))
 	if err != nil {
@@ -128,17 +159,24 @@ func (s *Store) Publish(ctx context.Context, id, archivePath string, spec ForkSp
 	if n != info.Size() || !privateFile(archive, false) {
 		return Receipt{}, ErrPrivatePath
 	}
-	m := manifest{Version: manifestVersion, ID: id, Archive: objectRef{hex.EncodeToString(hash.Sum(nil)), n}, Spec: objectRef{digest(specData), int64(len(specData))}, Runtime: spec.Runtime}
-	data, err := json.Marshal(m)
+	m.Archive = objectRef{hex.EncodeToString(hash.Sum(nil)), n}
+	data, receipt, err := m.encode()
 	if err != nil {
-		return Receipt{}, ErrInvalid
+		return Receipt{}, err
 	}
-	receipt := Receipt{Version: manifestVersion, ID: id, ManifestSHA256: digest(data)}
+	if deleted, err := s.isTombstoned(ctx, id); err != nil {
+		return Receipt{}, err
+	} else if deleted {
+		return Receipt{}, ErrConflict
+	}
 	// Existing IDs are inspected, not overwritten. This is only a replay
 	// optimization: the final conditional PUT is the sole commit decision.
 	if existing, err := s.Resolve(ctx, id, receipt.ManifestSHA256); err == nil {
 		return existing, nil
 	} else if err != ErrNotFound {
+		return Receipt{}, err
+	}
+	if err := s.checkParent(ctx, m, true); err != nil {
 		return Receipt{}, err
 	}
 	if _, err := archive.Seek(0, io.SeekStart); err != nil {
@@ -159,9 +197,9 @@ func (s *Store) Publish(ctx context.Context, id, archivePath string, spec ForkSp
 	opts := minio.PutObjectOptions{ContentType: "application/json", DisableMultipart: true}
 	opts.SetMatchETagExcept("*")
 	_, putErr := s.client.PutObject(ctx, s.config.Bucket, s.key("manifests", id), bytes.NewReader(data), int64(len(data)), opts)
-	// Even an error may mean committed/lost ACK. Resolve verifies the same
-	// ID+digest and all referenced content. Never delete or invent a new ID.
-	resolved, resolveErr := s.Resolve(ctx, id, receipt.ManifestSHA256)
+	// Even an error may mean committed/lost ACK. Both immutable PUTs already
+	// verified their blobs; only the exact manifest commitment remains to prove.
+	resolved, resolveErr := s.resolve(ctx, id, receipt.ManifestSHA256, false)
 	if resolveErr == nil {
 		return resolved, nil
 	}
@@ -201,65 +239,128 @@ func (s *Store) putImmutable(ctx context.Context, key string, reader io.Reader, 
 // digest. Empty expectedManifestSHA256 permits operator discovery, but still
 // validates every referenced object before returning a receipt.
 func (s *Store) Resolve(ctx context.Context, id, expectedManifestSHA256 string) (Receipt, error) {
+	return s.resolve(ctx, id, expectedManifestSHA256, true)
+}
+
+func (s *Store) resolve(ctx context.Context, id, expectedManifestSHA256 string, verifyBlobs bool) (Receipt, error) {
 	if !checkpointID.MatchString(id) || (expectedManifestSHA256 != "" && !sha256Hex.MatchString(expectedManifestSHA256)) {
 		return Receipt{}, ErrInvalid
 	}
-	data, err := s.readObject(ctx, s.key("manifests", id), maxManifestBytes)
+	r := Receipt{Version: manifestVersion, ID: id, ManifestSHA256: expectedManifestSHA256}
+	m, actual, err := s.loadManifest(ctx, r, true)
 	if err != nil {
 		return Receipt{}, err
 	}
-	actual := digest(data)
-	if expectedManifestSHA256 != "" && actual != expectedManifestSHA256 {
-		return Receipt{}, ErrConflict
+	r.Version, r.ManifestSHA256 = m.Version, actual
+	if !verifyBlobs {
+		return r, nil
 	}
-	r := Receipt{Version: manifestVersion, ID: id, ManifestSHA256: actual}
-	m, err := s.parseManifest(data, r)
-	if err != nil {
+	if _, err := s.loadFork(ctx, m); err != nil {
 		return Receipt{}, err
 	}
-	if _, err := s.loadSpec(ctx, m); err != nil {
-		return Receipt{}, err
-	}
-	if err := s.verifyObject(ctx, s.key("archives", m.Archive.SHA256), m.Archive, io.Discard); err != nil {
-		return Receipt{}, referencedError(err)
+	for _, ref := range []*objectRef{&m.Archive, m.BaseArchive} {
+		if ref == nil {
+			continue
+		}
+		if err := s.verifyObject(ctx, s.key("archives", ref.SHA256), *ref, io.Discard); err != nil {
+			return Receipt{}, referencedError(err)
+		}
 	}
 	return r, nil
+}
+
+func (s *Store) statArchive(ctx context.Context, ref objectRef) error {
+	info, err := s.client.StatObject(ctx, s.config.Bucket, s.key("archives", ref.SHA256), minio.StatObjectOptions{})
+	if err != nil {
+		return referencedError(safeError(ctx, err))
+	}
+	if info.Size != ref.Bytes {
+		return ErrCorrupt
+	}
+	return nil
+}
+
+// Publication needs a live full parent. Once committed, a child owns its base
+// reference independently, but a still-present parent must agree with it.
+func (s *Store) checkParent(ctx context.Context, m manifest, publishing bool) error {
+	if m.BaseArchive == nil {
+		return nil
+	}
+	if publishing {
+		if deleted, err := s.isTombstoned(ctx, m.ParentCheckpointID); err != nil {
+			return err
+		} else if deleted {
+			return ErrConflict
+		}
+	}
+	parent, _, err := s.readManifest(ctx, m.ParentCheckpointID)
+	if err == ErrNotFound && !publishing {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if parent.Version != manifestVersionV1 || parent.Archive != *m.BaseArchive || parent.Runtime != m.Runtime {
+		if publishing {
+			return ErrConflict
+		}
+		return ErrCorrupt
+	}
+	if publishing {
+		return s.statArchive(ctx, *m.BaseArchive)
+	}
+	return nil
 }
 
 // Inspect verifies committed metadata, private spec and archive presence/length,
 // without downloading the large archive. It is not a runtime compatibility grant
 // or a substitute for Materialize's full stream hash verification.
 func (s *Store) Inspect(ctx context.Context, receipt Receipt) (Descriptor, error) {
-	m, err := s.loadManifest(ctx, receipt)
+	if !validReceipt(receipt) {
+		return Descriptor{}, ErrInvalid
+	}
+	m, _, err := s.loadManifest(ctx, receipt, true)
 	if err != nil {
 		return Descriptor{}, err
 	}
-	spec, err := s.loadSpec(ctx, m)
+	spec, err := s.loadFork(ctx, m)
 	if err != nil {
 		return Descriptor{}, err
 	}
-	info, err := s.client.StatObject(ctx, s.config.Bucket, s.key("archives", m.Archive.SHA256), minio.StatObjectOptions{})
-	if err != nil {
-		return Descriptor{}, referencedError(safeError(ctx, err))
+	if err := s.statArchive(ctx, m.Archive); err != nil {
+		return Descriptor{}, err
 	}
-	if info.Size != m.Archive.Bytes {
-		return Descriptor{}, ErrCorrupt
-	}
-	guests := append([]int(nil), spec.GuestPorts...)
+	guests := spec.GuestPorts
 	if spec.Version == 0 {
 		guests = []int{core.EnvdPort}
 	}
-	return Descriptor{ID: m.ID, TemplateID: spec.TemplateID, Runtime: m.Runtime, ArchiveBytes: m.Archive.Bytes, ArchiveSHA256: m.Archive.SHA256, GuestPorts: guests}, nil
+	d := Descriptor{
+		Version: m.Version, ID: m.ID, TemplateID: spec.TemplateID, Runtime: m.Runtime,
+		ArchiveBytes: m.Archive.Bytes, ArchiveSHA256: m.Archive.SHA256, GuestPorts: guests,
+	}
+	if m.BaseArchive != nil {
+		if err := s.statArchive(ctx, *m.BaseArchive); err != nil {
+			return Descriptor{}, err
+		}
+		d.ParentCheckpointID = m.ParentCheckpointID
+		d.BaseArchiveBytes = m.BaseArchive.Bytes
+		d.BaseArchiveSHA256 = m.BaseArchive.SHA256
+	}
+	return d, nil
 }
 
 // Materialize never interprets a portable endpoint as a download URL. All keys
 // derive only from trusted config, a validated receipt, and validated digests.
 func (s *Store) Materialize(ctx context.Context, receipt Receipt, destinationParent string) (*Bundle, error) {
-	m, err := s.loadManifest(ctx, receipt)
+	if !validReceipt(receipt) {
+		return nil, ErrInvalid
+	}
+	// An admitted restore may finish during the deletion grace period.
+	m, _, err := s.loadManifest(ctx, receipt, false)
 	if err != nil {
 		return nil, err
 	}
-	spec, err := s.loadSpec(ctx, m)
+	spec, err := s.loadFork(ctx, m)
 	if err != nil {
 		return nil, err
 	}
@@ -273,21 +374,37 @@ func (s *Store) Materialize(ctx context.Context, receipt Receipt, destinationPar
 			bundle.Close()
 		}
 	}()
+	if m.BaseArchive != nil {
+		if err := bundle.createBaseArchive(); err != nil {
+			return nil, err
+		}
+	}
 	if s.config.PreallocateMaterializedArchive {
 		if err := bundle.allocateArchive(ctx, m.Archive.Bytes+1); err != nil {
 			return nil, err
+		}
+		if m.BaseArchive != nil {
+			if err := allocateFile(ctx, bundle.baseArchive, m.BaseArchive.Bytes+1); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if err := s.verifyObject(ctx, s.key("archives", m.Archive.SHA256), m.Archive, bundle.archive); err != nil {
 		return nil, referencedError(err)
 	}
-	if !privateFile(bundle.archive, false) || !privateFile(bundle.stage, true) {
-		return nil, ErrPrivatePath
+	if m.BaseArchive != nil {
+		if err := checkEnvelope(ctx, bundle.archive, m.Archive.Bytes, ArchiveMagicDiff); err != nil {
+			return nil, err
+		}
+		base := *m.BaseArchive
+		if err := s.verifyObject(ctx, s.key("archives", base.SHA256), base, bundle.baseArchive); err != nil {
+			return nil, referencedError(err)
+		}
+		if err := checkEnvelope(ctx, bundle.baseArchive, base.Bytes, ArchiveMagicFull); err != nil {
+			return nil, err
+		}
 	}
-	if bundle.archive.Sync() != nil || bundle.stage.Sync() != nil || bundle.parent.Sync() != nil {
-		return nil, ErrPrivatePath
-	}
-	if err = bundle.sealArchive(); err != nil {
+	if err := bundle.sealArchives(); err != nil {
 		return nil, err
 	}
 	bundle.Spec = spec
@@ -295,31 +412,57 @@ func (s *Store) Materialize(ctx context.Context, receipt Receipt, destinationPar
 	return bundle, nil
 }
 
-func (s *Store) loadManifest(ctx context.Context, r Receipt) (manifest, error) {
-	if !validReceipt(r) {
-		return manifest{}, ErrInvalid
-	}
+// readManifest reads a committed manifest even if tombstoned. Parent lookups
+// and GC deliberately do not recurse into dependencies or fetch any blobs.
+func (s *Store) readManifest(ctx context.Context, id string) (manifest, string, error) {
+	return s.loadManifest(ctx, Receipt{Version: manifestVersion, ID: id}, false)
+}
+
+func (s *Store) loadManifest(ctx context.Context, r Receipt, active bool) (manifest, string, error) {
 	data, err := s.readObject(ctx, s.key("manifests", r.ID), maxManifestBytes)
 	if err != nil {
-		return manifest{}, err
+		return manifest{}, "", err
 	}
-	if digest(data) != r.ManifestSHA256 {
-		return manifest{}, ErrConflict
+	if active {
+		if deleted, err := s.isTombstoned(ctx, r.ID); err != nil {
+			return manifest{}, "", err
+		} else if deleted {
+			return manifest{}, "", ErrNotFound
+		}
 	}
-	return s.parseManifest(data, r)
+	actual := digest(data)
+	if r.ManifestSHA256 != "" && actual != r.ManifestSHA256 {
+		return manifest{}, "", ErrConflict
+	}
+	m, err := s.parseManifest(data, r)
+	return m, actual, err
 }
+
 func (s *Store) parseManifest(data []byte, r Receipt) (manifest, error) {
 	var m manifest
 	if decodeStrict(data, &m) != nil {
 		return m, ErrCorrupt
 	}
 	canonical, err := json.Marshal(m)
-	if err != nil || !bytes.Equal(canonical, data) || m.Version != manifestVersion || m.ID != r.ID || !validRuntime(m.Runtime) || !sha256Hex.MatchString(m.Archive.SHA256) || m.Archive.Bytes < 1 || m.Archive.Bytes > s.config.MaxArchiveBytes || !sha256Hex.MatchString(m.Spec.SHA256) || m.Spec.Bytes < 1 || m.Spec.Bytes > maxSpecBytes {
+	if err != nil || !bytes.Equal(canonical, data) || !ValidReceiptVersion(m.Version) ||
+		r.Version == manifestVersionV2 && m.Version != manifestVersionV2 || m.ID != r.ID ||
+		!validRuntime(m.Runtime) || !m.Archive.valid(s.config.MaxArchiveBytes) || !m.Spec.valid(maxSpecBytes) {
+		return m, ErrCorrupt
+	}
+	if m.Version == manifestVersionV1 {
+		if m.ParentCheckpointID != "" || m.BaseArchive != nil {
+			return m, ErrCorrupt
+		}
+	} else if !m.validParent(s.config.MaxArchiveBytes) {
 		return m, ErrCorrupt
 	}
 	return m, nil
 }
-func (s *Store) loadSpec(ctx context.Context, m manifest) (ForkSpec, error) {
+
+func (s *Store) loadFork(ctx context.Context, m manifest) (ForkSpec, error) {
+	if err := s.checkParent(ctx, m, false); err != nil {
+		return ForkSpec{}, err
+	}
 	var buf bytes.Buffer
 	if err := s.verifyObject(ctx, s.key("specs", m.Spec.SHA256), m.Spec, &buf); err != nil {
 		return ForkSpec{}, referencedError(err)
@@ -334,24 +477,31 @@ func (s *Store) loadSpec(ctx context.Context, m manifest) (ForkSpec, error) {
 	}
 	return spec, nil
 }
+
 func (s *Store) readObject(ctx context.Context, key string, max int64) ([]byte, error) {
+	data, _, err := s.readObjectWithETag(ctx, key, max)
+	return data, err
+}
+
+func (s *Store) readObjectWithETag(ctx context.Context, key string, max int64) ([]byte, string, error) {
 	reader, info, _, err := (minio.Core{Client: s.client}).GetObject(ctx, s.config.Bucket, key, minio.GetObjectOptions{})
 	if err != nil {
-		return nil, safeError(ctx, err)
+		return nil, "", safeError(ctx, err)
 	}
 	defer reader.Close()
 	if info.Size < 1 || info.Size > max {
-		return nil, ErrCorrupt
+		return nil, "", ErrCorrupt
 	}
 	data, err := io.ReadAll(io.LimitReader(contextReader{ctx, reader}, max+1))
 	if err != nil {
-		return nil, safeError(ctx, err)
+		return nil, "", safeError(ctx, err)
 	}
 	if int64(len(data)) != info.Size || int64(len(data)) > max {
-		return nil, ErrCorrupt
+		return nil, "", ErrCorrupt
 	}
-	return data, nil
+	return data, info.ETag, nil
 }
+
 func (s *Store) verifyObject(ctx context.Context, key string, ref objectRef, writer io.Writer) error {
 	reader, info, _, err := (minio.Core{Client: s.client}).GetObject(ctx, s.config.Bucket, key, minio.GetObjectOptions{})
 	if err != nil {

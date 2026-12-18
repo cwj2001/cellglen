@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
@@ -92,7 +93,7 @@ func (a *Agent) pinSuspensionBacking(ctx context.Context, q command, i core.Inst
 	}
 	backing := suspensionBacking{Version: 1, SnapshotID: r.SnapshotID, Kind: "captured", OperationKey: q.Key, FreezeKey: r.FreezeKey}
 	if r.Remote != nil {
-		if r.Remote.Import == nil || r.Remote.Import.Phase != "verified" || r.Remote.Receipt.Version != 1 {
+		if r.Remote.Import == nil || r.Remote.Import.Phase != "verified" || !checkpointstore.ValidReceiptVersion(r.Remote.Receipt.Version) {
 			return errors.New("restored remote graph responsibility is unconfirmed")
 		}
 		backend, ok := a.remoteCheckpointBackend(i)
@@ -437,7 +438,7 @@ func (a *Agent) backingRetirementEligibleLocked(ctx context.Context, id string, 
 		childRetired = snapshotErr == nil && (snapshotPhase == "removed" || snapshotPhase == "cancelled")
 	}
 	terminal := phase == "removing" || phase == "cancelling" || phase == "removed" || phase == "cancelled" || a.instanceExpired(i)
-	successor := phase == "suspension-pending" && current.Remote != nil && current.Remote.Receipt.Version == 1 && current.Remote.LocalRetired && (current.Stage == "remote-published" || current.Stage == "remote-hibernated")
+	successor := phase == "suspension-pending" && current.Remote != nil && checkpointstore.ValidReceiptVersion(current.Remote.Receipt.Version) && current.Remote.LocalRetired && (current.Stage == "remote-published" || current.Stage == "remote-hibernated")
 	valid := err == nil && readErr == nil && current.Key == expected.Key && current.Digest == expected.Digest && i.Owner.Generation != 0 && i.Owner == a.owner(i.Owner.Generation) && childRetired && (terminal || successor)
 	return valid && a.proveSuspensionAbsent(ctx, i)
 }

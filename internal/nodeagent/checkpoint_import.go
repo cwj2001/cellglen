@@ -26,6 +26,35 @@ type checkpointImport struct {
 	Fence          worker.CheckpointImportFence `json:"fence"`
 }
 
+func checkpointDownloadSize(d checkpointstore.Descriptor) (bytes, inodes int64) {
+	inodes = 2 // stage directory and archive
+	if d.BaseArchiveBytes != 0 {
+		inodes++
+	}
+	return d.ArchiveBytes + d.BaseArchiveBytes, inodes
+}
+
+// Borrow both files and resolve backend capability before recording an effect.
+// Only the returned action may cross the native import fence.
+func prepareNativeImport(ctx context.Context, backend checkpointBackend, bundle *checkpointstore.Bundle, id string, graph worker.CheckpointGraph, fence worker.CheckpointImportFence) (func() error, error) {
+	archive, err := bundle.NativeArchive()
+	if err != nil {
+		return nil, err
+	}
+	if !bundle.IsIncremental() {
+		return func() error { return backend.ImportCheckpoint(ctx, archive, id, graph, fence) }, nil
+	}
+	inc, ok := backend.(incrementalImportBackend)
+	if !ok {
+		return nil, errors.ErrUnsupported
+	}
+	base, err := bundle.BaseArchive()
+	if err != nil {
+		return nil, err
+	}
+	return func() error { return inc.ImportIncrementalCheckpoint(ctx, base, archive, id, graph, fence) }, nil
+}
+
 func (a *Agent) checkpointImport(id string) (checkpointImport, string, error) {
 	var record checkpointImport
 	var phase string
@@ -193,11 +222,11 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		return pendingCheckpointTarget(a, request.ID)
 	}
 	var downloadClaim *worker.DiskCacheClaim
+	reserveBytes, downloadInodes := checkpointDownloadSize(descriptor)
+	if reserveBytes < 1 {
+		reserveBytes = a.cfg.CheckpointStore.MaxArchiveBytes
+	}
 	if a.resources.DiskQuotaEnabled() {
-		reserveBytes := descriptor.ArchiveBytes
-		if reserveBytes < 1 {
-			reserveBytes = a.cfg.CheckpointStore.MaxArchiveBytes
-		}
 		var reserveErr error
 		downloadClaim, reserveErr = a.resources.ReserveCache(ctx, "staging-download:"+artifactID, worker.DiskCacheStaging, a.cfg.Worker.Home, reserveBytes, worker.DefaultStagingHostInodes)
 		if reserveErr != nil {
@@ -221,7 +250,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		return checkpointFailure(err)
 	}
 	if downloadClaim != nil {
-		_ = downloadClaim.Commit(descriptor.ArchiveBytes, 2)
+		_ = downloadClaim.Commit(reserveBytes, downloadInodes)
 	}
 	downloadReleased := false
 	releaseDownload := func() {
@@ -311,13 +340,16 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 	if inspectErr != nil {
 		return refused("checkpoint_incompatible")
 	}
-	nativeArchive, err := bundle.NativeArchive()
-	if err != nil {
-		return checkpointFailure(err)
-	}
 	fence, fenceErr := worker.NewCheckpointImportFence(artifactID, a.resources.Identity(), a.templateHome(selectedTemplate), descriptor.ArchiveSHA256, graph)
 	if fenceErr != nil {
 		return refused("checkpoint_incompatible")
+	}
+	importArchive, err := prepareNativeImport(ctx, backend, bundle, artifactID, graph, fence)
+	if errors.Is(err, errors.ErrUnsupported) {
+		return refused("checkpoint_incompatible")
+	}
+	if err != nil {
+		return checkpointFailure(err)
 	}
 	if lookupErr == nil && record.Fence.Version != 0 && record.Fence != fence {
 		return refused("checkpoint_conflict")
@@ -396,7 +428,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		return pendingCheckpointTarget(a, request.ID)
 	}
 	// This durable effect fence is BEFORE the first native artifact mutation.
-	if backend.ImportCheckpoint(ctx, nativeArchive, artifactID, record.Graph, record.Fence) != nil {
+	if importArchive() != nil {
 		return pendingCheckpointTarget(a, request.ID)
 	}
 	if a.finishCheckpointImport(ctx, record) != nil {

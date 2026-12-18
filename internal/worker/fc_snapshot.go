@@ -100,7 +100,7 @@ func (f *Firecracker) markDirtyBitmapReset(id string) error {
 	return f.writeVMOrigin(id, o)
 }
 
-func fcSnapshotCacheBytes(diskMB, memMB int) (int64, error) {
+func fcSnapshotCacheBytes(diskMB, memMB int, stateBytes int64) (int64, error) {
 	diskB := SandboxDiskDemand(diskMB)
 	if diskB <= 0 {
 		return 0, errors.New("invalid snapshot disk geometry")
@@ -113,8 +113,13 @@ func fcSnapshotCacheBytes(diskMB, memMB int) (int64, error) {
 	if !ok {
 		return 0, errors.New("snapshot cache size overflows int64")
 	}
-	// Bounded envelope for snapshot.state, descriptor.json, complete and dir metadata.
-	total, ok = addInt64Checked(total, 16<<20)
+	// Live captures use the standard state envelope. Imports can know a
+	// larger state size up front, including the base of an incremental pair.
+	overhead, ok := addInt64Checked(stateBytes, 4*fcDiffMaxMetaBytes)
+	if !ok {
+		return 0, errors.New("snapshot state size overflows int64")
+	}
+	total, ok = addInt64Checked(total, max(16<<20, overhead))
 	if !ok {
 		return 0, errors.New("snapshot cache size overflows int64")
 	}
@@ -178,7 +183,7 @@ func (f *Firecracker) Capture(ctx context.Context, i core.Instance, id string) (
 	defer cancel()
 	var cacheClaim *DiskCacheClaim
 	if f.w.resources != nil && f.w.resources.DiskQuotaEnabled() {
-		snapBytes, sizeErr := fcSnapshotCacheBytes(i.DiskSizeMB, i.MemoryMB)
+		snapBytes, sizeErr := fcSnapshotCacheBytes(i.DiskSizeMB, i.MemoryMB, 0)
 		if sizeErr != nil {
 			return "", &StartupError{cause: sizeErr, stage: "node resources", cleanupComplete: true}
 		}

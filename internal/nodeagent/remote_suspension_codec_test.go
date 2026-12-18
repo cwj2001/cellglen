@@ -106,16 +106,19 @@ func TestRemoteSuspensionAuthorityReceiptBoundaries(t *testing.T) {
 				t.Fatal("committed source accepted without a receipt")
 			}
 			r.Remote.Receipt = remoteAuthorityReceipt()
-			got, err := decodeSuspensionAuthority(fixtureJSON(t, r))
-			mustOK(t, err)
-			if got.Remote.LocalRetired {
-				t.Fatal("committed receipt invented completed local cleanup")
+			for _, version := range []int{1, 2} {
+				r.Remote.Receipt.Version = version
+				got, err := decodeSuspensionAuthority(fixtureJSON(t, r))
+				mustOK(t, err)
+				if got.Remote.Receipt != r.Remote.Receipt || got.Remote.LocalRetired {
+					t.Fatal("committed receipt changed or invented completed local cleanup")
+				}
 			}
 		})
 	}
 	for _, receipt := range []checkpointstore.Receipt{
 		{Version: 1}, {ID: "partial"}, {ManifestSHA256: strings.Repeat("a", 64)},
-		{Version: 2, ID: "archive", ManifestSHA256: strings.Repeat("a", 64)},
+		{Version: 3, ID: "archive", ManifestSHA256: strings.Repeat("a", 64)},
 		{Version: 1, ID: "../foreign", ManifestSHA256: strings.Repeat("a", 64)},
 		{Version: 1, ID: "archive", ManifestSHA256: strings.Repeat("A", 64)},
 	} {

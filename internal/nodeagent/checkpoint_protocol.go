@@ -25,6 +25,15 @@ type checkpointBackend interface {
 	RestoreCheckpoint(context.Context, core.Instance, core.Storage, core.Snapshot, checkpointstore.RuntimeIdentity) (core.LifecycleResult, error)
 }
 
+type incrementalExportBackend interface {
+	DiffBaseSnapshotID(context.Context, core.Snapshot, worker.CheckpointCapture) (string, bool, error)
+	ExportDiffCheckpoint(context.Context, core.Snapshot, worker.CheckpointCapture, string) error
+}
+
+type incrementalImportBackend interface {
+	ImportIncrementalCheckpoint(context.Context, *os.File, *os.File, string, worker.CheckpointGraph, worker.CheckpointImportFence) error
+}
+
 func (s *serviceMethods) PublishCheckpoint(ctx context.Context, snapshotID, operationID string) (checkpointstore.Receipt, error) {
 	if operationID == "" {
 		operationID = snapshotID

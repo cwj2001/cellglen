@@ -15,7 +15,7 @@ func (a *Agent) knownCheckpointReceipt(q command, record checkpointPublication) 
 		return checkpointstore.Receipt{}, false
 	}
 	receipt := *witness.Result.Checkpoint
-	return receipt, receipt.Version == 1 && receipt.ID == record.ID && validCheckpointDigest(receipt.ManifestSHA256)
+	return receipt, checkpointstore.ValidReceiptVersion(receipt.Version) && receipt.ID == record.ID && validCheckpointDigest(receipt.ManifestSHA256)
 }
 func (a *Agent) cleanupExportStaging(record checkpointPublication) {
 	dir := filepath.Dir(record.ArchivePath)
@@ -92,7 +92,7 @@ func (a *Agent) reconcileCheckpointPublications(ctx context.Context, key string,
 			report.Unknown = append(report.Unknown, ReconcileUnknown{item.record.SnapshotID, "publication_owner_conflict"})
 			continue
 		}
-		if item.phase == "done" && item.record.Receipt.Version == 1 && item.record.Receipt.ID == item.record.ID && validCheckpointDigest(item.record.Receipt.ManifestSHA256) {
+		if item.phase == "done" && checkpointstore.ValidReceiptVersion(item.record.Receipt.Version) && item.record.Receipt.ID == item.record.ID && validCheckpointDigest(item.record.Receipt.ManifestSHA256) {
 			report.Completed++
 			continue
 		}

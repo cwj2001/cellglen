@@ -6,17 +6,59 @@ import "encoding/json"
 // and private specification. It performs no I/O and cannot publish a checkpoint.
 // This permits original-operation recovery even after local delivery bytes end.
 func (s *Store) ExpectedReceipt(id, archiveSHA256 string, archiveBytes int64, spec ForkSpec) (Receipt, error) {
-	if s == nil || !checkpointID.MatchString(id) || !sha256Hex.MatchString(archiveSHA256) || archiveBytes < 1 || archiveBytes > s.config.MaxArchiveBytes || !boundedSpec(spec) || !validSpec(spec) {
+	return s.expectedReceipt(id, objectRef{archiveSHA256, archiveBytes}, spec, nil)
+}
+
+// ExpectedIncrementalReceipt binds the diff and its full base without I/O.
+func (s *Store) ExpectedIncrementalReceipt(id, diffArchiveSHA256 string, diffArchiveBytes int64, spec ForkSpec, parent ParentRef) (Receipt, error) {
+	return s.expectedReceipt(id, objectRef{diffArchiveSHA256, diffArchiveBytes}, spec, &parent)
+}
+
+func (s *Store) expectedReceipt(id string, archive objectRef, spec ForkSpec, parent *ParentRef) (Receipt, error) {
+	if s == nil || !archive.valid(s.config.MaxArchiveBytes) {
 		return Receipt{}, ErrInvalid
 	}
-	specData, err := json.Marshal(spec)
-	if err != nil || int64(len(specData)) > maxSpecBytes {
-		return Receipt{}, ErrInvalid
+	m, _, err := s.prepareManifest(id, spec, parent)
+	if err != nil {
+		return Receipt{}, err
 	}
-	m := manifest{Version: manifestVersion, ID: id, Archive: objectRef{SHA256: archiveSHA256, Bytes: archiveBytes}, Spec: objectRef{SHA256: digest(specData), Bytes: int64(len(specData))}, Runtime: spec.Runtime}
+	m.Archive = archive
+	_, receipt, err := m.encode()
+	return receipt, err
+}
+
+func (m manifest) validParent(limit int64) bool {
+	return checkpointID.MatchString(m.ParentCheckpointID) && m.ParentCheckpointID != m.ID &&
+		m.BaseArchive != nil && m.BaseArchive.valid(limit)
+}
+
+// Use the exact same canonical bytes for prediction and publication. Only the
+// archive identity (held inode vs accepted summary) differs between the two.
+func (s *Store) prepareManifest(id string, spec ForkSpec, parent *ParentRef) (manifest, []byte, error) {
+	if !checkpointID.MatchString(id) || !boundedSpec(spec) || !validSpec(spec) {
+		return manifest{}, nil, ErrInvalid
+	}
+	m := manifest{Version: manifestVersion, ID: id, Runtime: spec.Runtime}
+	if parent != nil {
+		m.Version = manifestVersionV2
+		m.ParentCheckpointID = parent.CheckpointID
+		m.BaseArchive = &objectRef{parent.BaseArchiveSHA256, parent.BaseArchiveBytes}
+		if !m.validParent(s.config.MaxArchiveBytes) {
+			return manifest{}, nil, ErrInvalid
+		}
+	}
+	data, err := json.Marshal(spec)
+	if err != nil || int64(len(data)) > maxSpecBytes {
+		return manifest{}, nil, ErrInvalid
+	}
+	m.Spec = objectRef{digest(data), int64(len(data))}
+	return m, data, nil
+}
+
+func (m manifest) encode() ([]byte, Receipt, error) {
 	data, err := json.Marshal(m)
 	if err != nil {
-		return Receipt{}, ErrInvalid
+		return nil, Receipt{}, ErrInvalid
 	}
-	return Receipt{Version: manifestVersion, ID: id, ManifestSHA256: digest(data)}, nil
+	return data, Receipt{Version: m.Version, ID: m.ID, ManifestSHA256: digest(data)}, nil
 }

@@ -2,13 +2,11 @@ package nodeagent
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
-	"fmt"
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/nodeagent/checkpointtest"
 	"github.com/cwj2001/cellglen/internal/worker"
 	"io"
 	"net/http"
@@ -38,72 +36,26 @@ type nodeCheckpointS3 struct {
 func checkpointS3(t *testing.T) *nodeCheckpointS3 {
 	t.Helper()
 	fixture := &nodeCheckpointS3{objects: make(map[string][]byte)}
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 ") {
-			w.WriteHeader(403)
-			return
-		}
+	fixture.config = checkpointtest.Start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fixture.mu.Lock()
 		defer fixture.mu.Unlock()
 		key := strings.TrimPrefix(r.URL.Path, "/private-checkpoints/")
-		fail := func(status int, code string) {
+		manifest := r.Method == http.MethodPut && strings.Contains(key, "/manifests/")
+		if manifest && fixture.failManifest {
 			w.Header().Set("Content-Type", "application/xml")
-			w.WriteHeader(status)
-			fmt.Fprintf(w, "<Error><Code>%s</Code><Message>fixture fault</Message></Error>", code)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			io.WriteString(w, "<Error><Code>ServiceUnavailable</Code></Error>")
+			return
 		}
-		w.Header().Set("ETag", `"not-sha256"`)
-		w.Header().Set("Last-Modified", "Mon, 02 Jan 2006 15:04:05 GMT")
-		switch r.Method {
-		case http.MethodPut:
-			if fixture.failManifest && strings.Contains(key, "/manifests/") {
-				fail(503, "ServiceUnavailable")
-				return
-			}
-			if r.Header.Get("If-None-Match") != "*" {
-				fail(400, "InvalidRequest")
-				return
-			}
-			if _, exists := fixture.objects[key]; exists {
-				fail(412, "PreconditionFailed")
-				return
-			}
-			body, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
-			if err != nil {
-				fail(400, "IncompleteBody")
-				return
-			}
-			fixture.objects[key] = body
-			if strings.Contains(key, "/manifests/") {
-				fixture.manifestPuts++
-			}
-			w.WriteHeader(200)
-		case http.MethodGet, http.MethodHead:
-			body, exists := fixture.objects[key]
-			if !exists {
-				fail(404, "NoSuchKey")
-				return
-			}
-			w.Header().Set("Content-Length", fmt.Sprint(len(body)))
-			w.WriteHeader(200)
-			if r.Method == http.MethodGet {
-				if strings.Contains(key, "/archives/") {
-					fixture.archiveGets++
-				}
-				w.Write(body)
-			}
-		default:
-			fail(405, "MethodNotAllowed")
+		_, existed := fixture.objects[key]
+		checkpointtest.ServeObjects(w, r, fixture.objects)
+		if manifest && !existed && fixture.objects[key] != nil {
+			fixture.manifestPuts++
+		}
+		if r.Method == http.MethodGet && existed && strings.Contains(key, "/archives/") {
+			fixture.archiveGets++
 		}
 	}))
-	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
-	server.StartTLS()
-	t.Cleanup(server.Close)
-	root := t.TempDir()
-	credentials := filepath.Join(root, "operator.json")
-	mustOK(t, os.WriteFile(credentials, []byte(`{"accessKey":"operator-test","secretKey":"operator-test-secret"}`), 0600))
-	ca := filepath.Join(root, "ca.pem")
-	mustOK(t, os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600))
-	fixture.config = checkpointstore.Config{Endpoint: server.URL, Bucket: "private-checkpoints", Region: "us-east-1", Prefix: "node-tests", CredentialsFile: credentials, CAFile: ca, MaxArchiveBytes: 1 << 20}
 	return fixture
 }
 

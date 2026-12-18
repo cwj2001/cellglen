@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,8 +19,9 @@ import (
 )
 
 type multipartSession struct {
-	key   string
-	parts map[int][]byte
+	key       string
+	parts     map[int][]byte
+	initiated time.Time
 }
 
 // This extends the existing signed TLS S3 wire fixture with atomic multipart
@@ -52,10 +55,9 @@ func newMultipartFixture(t *testing.T, blockFirst bool) *multipartFixture {
 }
 func (m *multipartFixture) release() { m.releaseOnce.Do(func() { close(m.releaseFirst) }) }
 
-func (m *multipartFixture) serve(w http.ResponseWriter, r *http.Request) bool {
-	query := r.URL.Query()
+func (m *multipartFixture) serve(w http.ResponseWriter, r *http.Request, query url.Values) bool {
 	id := query.Get("uploadId")
-	if id == "" && !query.Has("uploads") {
+	if id == "" && !(r.Method == http.MethodPost && query.Has("uploads")) {
 		return false
 	}
 	key := strings.TrimPrefix(r.URL.Path, "/private-checkpoints/")
@@ -63,7 +65,7 @@ func (m *multipartFixture) serve(w http.ResponseWriter, r *http.Request) bool {
 		m.base.mu.Lock()
 		m.next++
 		id = fmt.Sprintf("upload-%d", m.next)
-		m.uploads[id] = &multipartSession{key: key, parts: map[int][]byte{}}
+		m.uploads[id] = &multipartSession{key: key, parts: map[int][]byte{}, initiated: time.Now().UTC()}
 		block := m.blockFirst && m.next == 1
 		m.base.mu.Unlock()
 		if block {
@@ -148,8 +150,7 @@ func (m *multipartFixture) serve(w http.ResponseWriter, r *http.Request) bool {
 			}
 			data.Write(payload)
 		}
-		m.base.objects[key] = data.Bytes()
-		m.base.puts[key]++
+		m.base.putObject(key, data.Bytes())
 		delete(m.uploads, id)
 		if m.dropCompleteACK {
 			m.dropCompleteACK = false
@@ -160,11 +161,49 @@ func (m *multipartFixture) serve(w http.ResponseWriter, r *http.Request) bool {
 			return true
 		}
 		w.Header().Set("Content-Type", "application/xml")
-		fmt.Fprintf(w, `<CompleteMultipartUploadResult><Location>private</Location><Bucket>private-checkpoints</Bucket><Key>%s</Key><ETag>"opaque-multipart"</ETag></CompleteMultipartUploadResult>`, key)
+		fmt.Fprintf(w, `<CompleteMultipartUploadResult><Location>private</Location><Bucket>private-checkpoints</Bucket><Key>%s</Key><ETag>%s</ETag></CompleteMultipartUploadResult>`, key, m.base.quotedETag(key))
 	default:
 		s3Error(w, 405, "MethodNotAllowed")
 	}
 	return true
+}
+
+func listMultipartUploads(w http.ResponseWriter, query url.Values, sessions map[string]*multipartSession, limit int) {
+	type upload struct {
+		Key       string
+		UploadID  string `xml:"UploadId"`
+		Initiated time.Time
+	}
+	prefix, keyMarker, idMarker := query.Get("prefix"), query.Get("key-marker"), query.Get("upload-id-marker")
+	result := struct {
+		XMLName            xml.Name `xml:"ListMultipartUploadsResult"`
+		Bucket             string
+		IsTruncated        bool
+		NextKeyMarker      string   `xml:",omitempty"`
+		NextUploadIDMarker string   `xml:"NextUploadIdMarker,omitempty"`
+		Uploads            []upload `xml:"Upload"`
+	}{Bucket: "private-checkpoints"}
+	for id, session := range sessions {
+		if strings.HasPrefix(session.key, prefix) && (session.key > keyMarker || (session.key == keyMarker && idMarker != "" && id > idMarker)) {
+			result.Uploads = append(result.Uploads, upload{session.key, id, session.initiated.UTC()})
+		}
+	}
+	sort.Slice(result.Uploads, func(i, j int) bool {
+		a, b := result.Uploads[i], result.Uploads[j]
+		if a.Key != b.Key {
+			return a.Key < b.Key
+		}
+		return a.UploadID < b.UploadID
+	})
+	if len(result.Uploads) > limit {
+		if limit > 0 {
+			last := result.Uploads[limit-1]
+			result.IsTruncated = true
+			result.NextKeyMarker, result.NextUploadIDMarker = last.Key, last.UploadID
+		}
+		result.Uploads = result.Uploads[:limit]
+	}
+	writeS3XML(w, result)
 }
 
 func largeArchiveData() []byte { return bytes.Repeat([]byte("L"), int(archivePartBytes)+4096) }

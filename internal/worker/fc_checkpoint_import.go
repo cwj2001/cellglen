@@ -9,9 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
 // FC imports into <Home>/snapshots/<id> through a private staging directory
@@ -30,6 +32,15 @@ func (f *Firecracker) validateImportFence(fence CheckpointImportFence, graph Che
 }
 
 func (f *Firecracker) ImportCheckpoint(ctx context.Context, file *os.File, snapshotID string, graph CheckpointGraph, fence CheckpointImportFence) error {
+	return f.importCheckpoint(ctx, nil, file, snapshotID, graph, fence, checkpointstore.ArchiveMagicFull)
+}
+
+// ImportIncrementalCheckpoint publishes the coalesced Full graph of the diff.
+func (f *Firecracker) ImportIncrementalCheckpoint(ctx context.Context, baseFile, diffFile *os.File, snapshotID string, graph CheckpointGraph, fence CheckpointImportFence) error {
+	return f.importCheckpoint(ctx, baseFile, diffFile, snapshotID, graph, fence, checkpointstore.ArchiveMagicDiff)
+}
+
+func (f *Firecracker) importCheckpoint(ctx context.Context, baseFile, file *os.File, snapshotID string, graph CheckpointGraph, fence CheckpointImportFence, expectedMagic string) error {
 	if !identifier.MatchString(snapshotID) || fence.ArtifactID != snapshotID || len(graph.Members) != 1 {
 		return errors.New("invalid checkpoint import identity")
 	}
@@ -44,25 +55,58 @@ func (f *Firecracker) ImportCheckpoint(ctx context.Context, file *os.File, snaps
 		return err
 	}
 	defer reader.Close()
-	d, _, _, err := fcReadArchiveDescriptor(ctx, reader)
+	magic, d, _, _, err := fcReadArchiveEnvelope(ctx, reader)
 	if err != nil {
 		return err
+	}
+	if magic != expectedMagic {
+		return errors.New("checkpoint archive format does not match import")
 	}
 	var runtime checkpointstore.RuntimeIdentity
 	if len(f.templates) == 0 || d.TemplateID != "" {
 		runtime, err = f.runtimeIdentityFor(d.TemplateID)
+	} else {
+		runtime, err = f.resolveUntaggedDescriptorRuntime(d, "")
+	}
+	if err != nil {
+		return err
+	}
+	var base checkpointstore.ArchiveReader
+	var opts checkpointstore.CoalesceOptions
+	stateBytes := d.Sizes["snapshot.state"]
+	if magic == checkpointstore.ArchiveMagicDiff {
+		base, err = checkpointstore.NewArchiveReader(baseFile)
 		if err != nil {
 			return err
 		}
-	} else {
-		runtime, err = f.resolveUntaggedDescriptorRuntime(d, "")
+		defer base.Close()
+		baseMagic, parent, _, _, err := fcReadArchiveEnvelope(ctx, base)
 		if err != nil {
 			return err
+		}
+		// Both states occupy the same staging inode, one after the other.
+		stateBytes = max(stateBytes, parent.Sizes["snapshot.state"])
+		if baseMagic != checkpointstore.ArchiveMagicFull || !parent.matchesDisk(runtime.DiskSizeMB) ||
+			!d.matchesDisk(runtime.DiskSizeMB) || parent.Sizes["snapshot.mem"] != d.Sizes["snapshot.mem"] ||
+			d.Sizes["snapshot.mem"] > runtime.RAMBytes || stateBytes > fcDiffMaxStateBytes {
+			return errors.New("incremental checkpoint does not match Firecracker base or runtime geometry")
+		}
+		opts = checkpointstore.CoalesceOptions{
+			MaxMemberBytes:  max(d.Sizes["rootfs.ext4"], runtime.RAMBytes, stateBytes),
+			ExpectedMembers: fcCheckpointFiles,
+			MemberLimits: map[string]int64{
+				"rootfs.ext4":    d.Sizes["rootfs.ext4"],
+				"snapshot.mem":   d.Sizes["snapshot.mem"],
+				"snapshot.state": stateBytes,
+			},
+			ExpectedSizes:   d.Sizes,
+			FileMode:        firecracker.RestoreInputMode,
+			WriteDescriptor: true,
 		}
 	}
 	var cacheClaim *DiskCacheClaim
 	if f.w.resources != nil && f.w.resources.DiskQuotaEnabled() {
-		importBytes, sizeErr := fcSnapshotCacheBytes(runtime.DiskSizeMB, runtime.MemoryMB)
+		importBytes, sizeErr := fcSnapshotCacheBytes(runtime.DiskSizeMB, runtime.MemoryMB, stateBytes)
 		if sizeErr != nil {
 			return sizeErr
 		}
@@ -78,7 +122,16 @@ func (f *Firecracker) ImportCheckpoint(ctx context.Context, file *os.File, snaps
 		}
 		return errors.New("checkpoint import staging already exists or unavailable")
 	}
-	_, actual, err := fcReadArchive(ctx, reader, runtime, staging)
+	var actual CheckpointGraph
+	if base == nil {
+		_, actual, err = fcReadArchive(ctx, reader, runtime, staging)
+	} else {
+		var encoded []byte
+		encoded, err = checkpointstore.CoalesceArchivesToDir(ctx, base, reader, staging, opts)
+		if err == nil {
+			actual = fcCheckpointGraph(fcEvidence(encoded, "", runtime), time.Unix(0, 0))
+		}
+	}
 	if err != nil {
 		if cacheClaim != nil {
 			_ = cacheClaim.MarkUnknown("checkpoint-import-staging-retained")

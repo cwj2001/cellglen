@@ -109,14 +109,14 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 	group, verb := a[0], a[1]
 	r.command = group + " " + verb
 	switch r.command {
-	case "sandbox create", "sandbox create-intent", "sandbox intent-get", "sandbox get", "sandbox list", "sandbox connect", "sandbox timeout", "sandbox delete", "sandbox suspend", "sandbox pause", "sandbox hibernate", "sandbox resume", "snapshot list", "snapshot create", "snapshot get", "snapshot restore", "snapshot delete", "checkpoint publish", "checkpoint get", "checkpoint restore", "operation get", "operation recover":
+	case "sandbox create", "sandbox create-intent", "sandbox intent-get", "sandbox get", "sandbox list", "sandbox connect", "sandbox timeout", "sandbox delete", "sandbox suspend", "sandbox pause", "sandbox hibernate", "sandbox resume", "snapshot list", "snapshot create", "snapshot get", "snapshot restore", "snapshot delete", "checkpoint publish", "checkpoint get", "checkpoint restore", "checkpoint list", "checkpoint delete", "operation get", "operation recover":
 	default:
 		return r, errUnsupported
 	}
 	r.method = "GET"
 	rest := a[2:]
 	id := ""
-	if (group == "sandbox" && verb != "create" && verb != "create-intent" && verb != "intent-get" && verb != "list") || (group == "snapshot" && verb != "list") || group == "checkpoint" {
+	if (group == "sandbox" && verb != "create" && verb != "create-intent" && verb != "intent-get" && verb != "list") || ((group == "snapshot" || group == "checkpoint") && verb != "list") {
 		if len(rest) == 0 || !identifier(rest[0]) {
 			return r, hintErr("usage: cellglen " + r.command + " ID [OPTIONS]")
 		}
@@ -134,6 +134,7 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 	level := f.String("level", "", "")
 	limit := f.Int("limit", 0, "")
 	next := f.String("next-token", "", "")
+	cursor := f.String("cursor", "", "")
 	order := f.String("order", "", "")
 	state := f.String("state", "", "")
 	filterTemplate := f.String("filter-template", "", "")
@@ -440,6 +441,41 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 			c.CredentialRoutes = credRoutes
 		}
 		body = c
+	case "checkpoint list":
+		allow("limit", "cursor", "next-token")
+		q := url.Values{}
+		if supplied["limit"] {
+			if *limit < 1 || *limit > 200 {
+				return r, hintErr("--limit must be between 1 and 200")
+			}
+			q.Set("limit", strconv.Itoa(*limit))
+		}
+		if supplied["cursor"] {
+			if !checkpointCLIIdentifier(*cursor) {
+				return r, hintErr("--cursor must be a checkpoint ID")
+			}
+			q.Set("cursor", *cursor)
+		}
+		if supplied["next-token"] {
+			if !checkpointCLIIdentifier(*next) {
+				return r, hintErr("--next-token must be a checkpoint ID")
+			}
+			if supplied["cursor"] && *cursor != *next {
+				return r, hintErr("--next-token conflicts with --cursor")
+			}
+			q.Set("cursor", *next)
+		}
+		r.path = "/v1/checkpoints"
+		if len(q) > 0 {
+			r.path += "?" + q.Encode()
+		}
+	case "checkpoint delete":
+		if !checkpointCLIIdentifier(id) {
+			return r, hintErr("CHECKPOINT_ID must start with a letter or digit and contain only letters, digits, underscores, or hyphens")
+		}
+		r.path = "/v1/checkpoints/" + id
+		r.method = http.MethodDelete
+		r.effect = true
 	case "checkpoint publish":
 		allow("operation-id", "request-file")
 		if supplied["operation-id"] && *operationIDFlag == "" {
@@ -510,6 +546,7 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 			MemoryMB         int      `json:"memoryMB,omitempty"`
 			DiskSizeMB       int      `json:"diskSizeMB,omitempty"`
 			ManifestSHA256   string   `json:"manifestSHA256"`
+			ManifestVersion  int      `json:"manifestVersion,omitempty"`
 			Timeout          *int     `json:"timeout,omitempty"`
 			NodeID           string   `json:"nodeID,omitempty"`
 			OperationID      string   `json:"operationID,omitempty"`
@@ -583,6 +620,7 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 		}
 		if !validSHA256Hex(c.ManifestSHA256) ||
 			(c.Version != 0 && c.Version != 1) ||
+			(c.ManifestVersion < 0 || c.ManifestVersion > 2) ||
 			(c.CheckpointID != "" && c.CheckpointID != id) ||
 			(c.TemplateID != "" && !identifier(c.TemplateID)) ||
 			(c.NodeID != "" && !identifier(c.NodeID)) ||
@@ -893,8 +931,12 @@ func runLifecycle(ctx context.Context, a []string, p profile, diag io.Writer) (e
 				}
 				return result, "", 7
 			}
-		case "checkpoint publish", "checkpoint get", "checkpoint restore":
-			if m, ok := data.(map[string]any); ok && m["code"] == json.Number("501") && m["message"] == "shared checkpoints are not configured on this node" {
+		case "checkpoint publish", "checkpoint get", "checkpoint restore", "checkpoint list", "checkpoint delete":
+			message := "shared checkpoints are not configured on this node"
+			if command == "checkpoint list" || command == "checkpoint delete" {
+				message = "shared checkpoints are not configured"
+			}
+			if m, ok := data.(map[string]any); ok && m["code"] == json.Number("501") && m["message"] == message {
 				result.Status = "failed"
 				result.Error = &safeError{"checkpoint_unsupported"}
 				if receipt != nil && record(receipt, result) != nil {
@@ -908,7 +950,7 @@ func runLifecycle(ctx context.Context, a []string, p profile, diag io.Writer) (e
 	if resp.StatusCode >= 500 && r.effect {
 		return unknown("outcome_unknown")
 	}
-	exit := 0
+	exit, hint := 0, ""
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		result.Status = "failed"
 		result.Error = &safeError{"remote_refusal"}
@@ -923,6 +965,9 @@ func runLifecycle(ctx context.Context, a []string, p profile, diag io.Writer) (e
 						result.Data = correlation
 					}
 					return unknown("descriptor_unavailable")
+				}
+				if r.command == "checkpoint delete" && m["message"] == "checkpoint is pinned by active remote-hibernated sandbox" {
+					hint = "checkpoint is pinned by an active remote-hibernated sandbox; resume or remove the sandbox before deleting the checkpoint"
 				}
 			}
 		}
@@ -1003,5 +1048,5 @@ func runLifecycle(ctx context.Context, a []string, p profile, diag io.Writer) (e
 	if result.Error != nil && result.Error.Code == "local_evidence_failed" {
 		return result, "", 1
 	}
-	return result, "", exit
+	return result, hint, exit
 }

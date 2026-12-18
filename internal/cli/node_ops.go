@@ -42,17 +42,6 @@ Notes:
   - On UNKNOWN (exit 6), inspect the exact action ID with: cellglen node action ACTION_ID
 `
 
-const checkpointHelp = `Usage: cellglen checkpoint SUBCOMMAND
-
-Publish local snapshots to the configured shared checkpoint backend, inspect
-published checkpoint descriptors, and restore sandboxes from shared checkpoints.
-
-Subcommands:
-  checkpoint publish SNAPSHOT_ID [--operation-id ID] [--request-file FILE] [--receipt NEW_FILE]
-  checkpoint get CHECKPOINT_ID --manifest-sha256 HEX [--node ID]
-  checkpoint restore CHECKPOINT_ID [--manifest-sha256 HEX] [--template ID] [--node ID] [--timeout N] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME] [--operation-id ID] [--request-file FILE] [--receipt NEW_FILE]
-`
-
 var drainWaitPollInterval = time.Second
 
 type nodeStateOptions struct {

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sys/unix"
@@ -380,44 +381,8 @@ func fcNextData(file *os.File, pos, size int64) (int64, int64, error) {
 	return data - data%fcSparsePageSize, min(size, fcMaxExtents(hole)*fcSparsePageSize), nil
 }
 
-func copySparseExtents(ctx context.Context, src, dst *os.File, size int64) error {
-	// Pre-size dst before writing sparse runs so filesystems like XFS do not
-	// trigger speculative EOF preallocation and turn trailing holes into blocks.
-	if err := dst.Truncate(size); err != nil {
-		return err
-	}
-	for pos := int64(0); pos < size; {
-		start, end, err := fcNextData(src, pos, size)
-		if err != nil {
-			return err
-		}
-		if start == size {
-			break
-		}
-		r := archiveContextReader{ctx, io.NewSectionReader(src, start, end-start)}
-		if _, err = io.CopyN(io.NewOffsetWriter(dst, start), r, end-start); err != nil {
-			return err
-		}
-		pos = end
-	}
-	return dst.Truncate(size)
-}
-
-func cloneFileCoW(ctx context.Context, src, dst *os.File, size int64) error {
-	return cloneFileCoWWith(ctx, src, dst, size, unix.IoctlFileCloneRange)
-}
-
 func cloneFileCoWWith(ctx context.Context, src, dst *os.File, size int64, clone func(int, *unix.FileCloneRange) error) error {
-	if !fcLogicalSize(size) {
-		return errors.New("invalid Firecracker clone size")
-	}
-	err := clone(int(dst.Fd()), &unix.FileCloneRange{Src_fd: int64(src.Fd()), Src_length: uint64(size)})
-	switch err {
-	case unix.EXDEV, unix.EOPNOTSUPP, unix.ENOTTY, unix.EINVAL:
-		return copySparseExtents(ctx, src, dst, size)
-	default:
-		return err
-	}
+	return checkpointstore.CloneFileCoWWith(ctx, src, dst, size, clone)
 }
 
 func encodeFCPayload(dir, name string, encode func(io.Writer, *fcHibernationPayload) error) (fcHibernationPayload, error) {
@@ -735,7 +700,7 @@ func decodeFCPayload(ctx context.Context, path string, p fcHibernationPayload, s
 	if retain != nil {
 		source = io.TeeReader(source, retain)
 	}
-	frame := &fcZstdFrameReader{source: source}
+	frame := &checkpointstore.SingleZstdFrameReader{Source: source}
 	dec, err := zstd.NewReader(frame, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20), zstd.WithDecoderMaxWindow(64<<20))
 	if err != nil {
 		return err
@@ -763,7 +728,7 @@ func decodeFCPayload(ctx context.Context, path string, p fcHibernationPayload, s
 		return err
 	}
 	var extra [1]byte
-	if _, err = io.ReadFull(r, extra[:]); err != io.EOF || !frame.done || limited.N != 1 {
+	if _, err = io.ReadFull(r, extra[:]); err != io.EOF || !frame.Done() || limited.N != 1 {
 		return errors.New("invalid Firecracker payload termination")
 	}
 	if hex.EncodeToString(compressed.Sum(nil)) != p.CompressedSHA256 || hex.EncodeToString(plain.Sum(nil)) != p.PayloadSHA256 {
@@ -837,7 +802,7 @@ func (m *fcHibernationMetadata) materialize(ctx context.Context, dir string, bas
 		}
 		defer out.Close()
 		if item.src != nil {
-			if err = cloneFileCoW(ctx, item.src.File, out, item.size); err != nil {
+			if err = checkpointstore.CloneFileCoW(ctx, item.src.File, out, item.size); err != nil {
 				return err
 			}
 		} else if err = out.Truncate(item.size); err != nil {
