@@ -1,0 +1,19 @@
+internal/nodeagent/egress_audit.go
+  s_a9ff8c69b537e6::t_d700eb221b51bf 327,329,331-334,386,390-393,396-399
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "58f8a3297658e21ed77332d1c9aa6e30045d93ed",
+  "prompts": {},
+  "sessions": {
+    "s_a9ff8c69b537e6": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "5544f3a9-8941-4778-a109-b657a6cc367d",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
