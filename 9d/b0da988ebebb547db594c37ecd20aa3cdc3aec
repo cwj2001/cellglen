@@ -1,0 +1,69 @@
+cmd/vmm-helper/capture_copy_test.go
+  s_a9ff8c69b537e6::t_ac1f84ad07b594 103-175
+cmd/vmm-helper/first_execution.go
+  s_a9ff8c69b537e6::t_6332947ab4100a 36,43
+cmd/vmm-helper/first_execution_test.go
+  s_a9ff8c69b537e6::t_f8393e44b1b3f8 24-25,29,38-39,42-51,53-54,59-61
+internal/nodeagent/checkpoint_publish.go
+  s_a9ff8c69b537e6::t_8ba38cfb3c3e25 25,110-117,143-146
+internal/nodeagent/envd_observation.go
+  s_a9ff8c69b537e6::t_a86e78f51c7a07 165,209-228
+internal/nodeagent/suspension.go
+  s_a9ff8c69b537e6::t_74524eccd3ba64 62,649-655,679-685,742-753,755,946-956,958-960,983-986,995
+internal/nodeagent/suspension_backing.go
+  s_a9ff8c69b537e6::t_f2ff78e15e7089 4,10-11,19-46,54-71,79-80,191-209,211-213,215,217-222,224,228-229,231-232,234-235,237-259,261-311,313-314,316,318-320,322-326,328-329,331-344,346-350,354,356-358,361-399,418-445,447-448,450-453,460-472,479-481
+internal/nodeagent/suspension_backing_ownership.go
+  s_a9ff8c69b537e6::t_435ae2aee8375e 35,83
+internal/nodeagent/suspension_backing_test.go
+  s_a9ff8c69b537e6::t_9732cdcdd53fc3 1-467
+internal/vmm/firecracker/driver.go
+  s_a9ff8c69b537e6::t_0bf7e892689aa2 75-77,205-215,223-228,262-266
+internal/vmm/firecracker/driver_test.go
+  s_a9ff8c69b537e6::t_881abf4c082439 8-10,14,105-227
+internal/worker/disk_quota.go
+  s_a9ff8c69b537e6::t_a4165a1339116c 110-111,621-681,695,772-778,781,783,867-870
+internal/worker/disk_quota_test.go
+  s_a9ff8c69b537e6::t_6125d3eb95753b 599-880
+internal/worker/fc_checkpoint.go
+  s_a9ff8c69b537e6::t_e5f4461bc3a345 73,79,81-89,92-98,221-238,262,268-275,309,347-367
+internal/worker/fc_checkpoint_import.go
+  s_a9ff8c69b537e6::t_7359f6eccfeac4 326-367,370-371
+internal/worker/fc_diff_snapshot.go
+  s_4ecff53c26ef75::t_1976e3ace9016b 1-789
+internal/worker/fc_diff_snapshot_test.go
+  s_a9ff8c69b537e6::t_6c748c66f48547 1-855
+internal/worker/fc_driver.go
+  s_a9ff8c69b537e6::t_22a8614db0ee5c 22-24
+internal/worker/fc_engine.go
+  s_a9ff8c69b537e6::t_313d35d4004487 52,202-204,719-725,727-728,761-765,769-790,793-796,853-881,892,1114-1116
+internal/worker/fc_snapshot.go
+  s_a9ff8c69b537e6::t_c7fbadc9dfa877 5,10-12,15-102,124-155,160-162,243-245
+internal/worker/fc_startup_test.go
+  s_a9ff8c69b537e6::t_be67bb44f6f800 34-36,299-322
+internal/worker/fc_suspension.go
+  s_a9ff8c69b537e6::t_13cba8ab375965 276,293-294,296-297,300-301,304-311,313-322,325-326,328-329,331-333,335-363,480,495-501
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9db0da988ebebb547db594c37ecd20aa3cdc3aec",
+  "prompts": {},
+  "sessions": {
+    "s_4ecff53c26ef75": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "e7cc2b34-e6d0-499b-92db-23501c404f49",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_a9ff8c69b537e6": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "5544f3a9-8941-4778-a109-b657a6cc367d",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
