@@ -1,0 +1,189 @@
+cmd/vmm-helper/audit.go
+  s_4ecff53c26ef75::t_e2446f0023ce27 7-8,75,83-94,147-153,155-161,163-237,239-242,255-260,270-271,273,277,279-295,298,391-392
+cmd/vmm-helper/audit_open_test.go
+  s_4ecff53c26ef75::t_808eeabee2bb1f 1-274
+cmd/vmm-helper/authority.go
+  s_4ecff53c26ef75::t_ab3a5e49e60630 10,48-51,878-881
+cmd/vmm-helper/broker_policy_test.go
+  s_4ecff53c26ef75::t_4bef3705308302 53,86
+cmd/vmm-helper/daemon.go
+  s_4ecff53c26ef75::t_aa1a8c215d3b08 37,365-370,388-391,406
+cmd/vmm-helper/daemon_test.go
+  s_4ecff53c26ef75::t_da48895486702d 1106
+cmd/vmm-helper/domain_query_test.go
+  s_4ecff53c26ef75::t_b18fe0039a859b 450
+cmd/vmm-helper/lifecycle.go
+  s_4ecff53c26ef75::t_143cf9743be69b 633-634,637,661-663,683-693,756-759,773
+cmd/vmm-helper/main.go
+  s_4ecff53c26ef75::t_e85ea40332c1bd 7,74-76,213-241,243,245-246,274,352,473,517-520,522-525,532,540,560
+cmd/vmm-helper/main_test.go
+  s_4ecff53c26ef75::t_fbb6b35ad55fb4 9,14,299-325,327-336,338-342,344-354,356-359,361-362
+cmd/vmm-helper/network_policy.go
+  s_4ecff53c26ef75::t_5f63546ece1ef6 1139-1140
+cmd/vmm-helper/network_policy_test.go
+  s_4ecff53c26ef75::t_8dab62b2743fe4 182-183
+docs/getting-started/configuration.md
+  s_4ecff53c26ef75::t_4d66cdf57714c8 120
+docs/guides/application-http.md
+  s_4ecff53c26ef75::t_01c3dc40cda321 22,41,81
+docs/guides/checkpoints.md
+  s_4ecff53c26ef75::t_fe89d0dfc6e089 87
+docs/guides/templates.md
+  s_4ecff53c26ef75::t_e79777be6af675 65
+docs/operations/deployment.md
+  s_4ecff53c26ef75::t_b68590abec4e95 25
+docs/public/diagrams/application-http-path-dark.svg
+  s_4ecff53c26ef75::t_b723e79376ed8a 47
+docs/public/diagrams/application-http-path-light.svg
+  s_4ecff53c26ef75::t_8d0de521933f24 47
+docs/reference/configuration.md
+  s_4ecff53c26ef75::t_ad998478dc8773 92,130,159,163
+docs/scripts/generate-diagrams.py
+  s_4ecff53c26ef75::t_bcb1cb6dfcf53e 1025
+internal/cli/cluster.go
+  s_4ecff53c26ef75::t_fa18a25db8a62b 136-137,1433
+internal/cli/cluster_test.go
+  s_4ecff53c26ef75::t_5c4d4442b8251d 222,357-359
+internal/cli/init.go
+  s_4ecff53c26ef75::t_2543fff9056eab 59-60,309
+internal/cli/init_test.go
+  s_4ecff53c26ef75::t_f9077bc385e191 45-46,387-389
+internal/cli/template.go
+  s_4ecff53c26ef75::t_6dd2b89b247e6f 38,112,172
+internal/cli/template_test.go
+  s_4ecff53c26ef75::t_51e2b6ea0617aa 118,267
+internal/core/model.go
+  s_4ecff53c26ef75::t_bac91326a00d6a 6,92-99
+internal/core/ports.go
+  s_4ecff53c26ef75::t_419b30baebe4b9 12-13,75-108,111-120
+internal/core/ports_test.go
+  s_4ecff53c26ef75::t_8f1cfe45c8dc41 4,40-84
+internal/fctemplate/builder.go
+  s_4ecff53c26ef75::t_5eb9db4c164da8 12,20,36,58,310,323-326,331-334,337
+internal/fctemplate/builder_test.go
+  s_4ecff53c26ef75::t_2e4336b0b0cf4a 43-47,120-122
+internal/nodeagent/admission.go
+  s_4ecff53c26ef75::t_822d5e2aa0e71f 34-40,91-94,102-104
+internal/nodeagent/agent.go
+  s_4ecff53c26ef75::t_d3e3dcb3a020c7 27,142,415,427,434
+internal/nodeagent/catalog.go
+  s_4ecff53c26ef75::t_d63f92cd8845f5 42,48
+internal/nodeagent/checkpoint_import.go
+  s_4ecff53c26ef75::t_7a483b6513cef7 152
+internal/nodeagent/config_fields.go
+  s_4ecff53c26ef75::t_6f87a980f76ea2 75-78
+internal/nodeagent/create_result.go
+  s_4ecff53c26ef75::t_4222d6a4b8fa53 150,233-237,291
+internal/nodeagent/data.go
+  s_4ecff53c26ef75::t_fcb020e9e9b60d 8,10,83-113,115,119,153-162
+internal/nodeagent/direct_peer_admission_test.go
+  s_4ecff53c26ef75::t_6e9533c3d9d23c 1-194
+internal/nodeagent/direct_peer_forward_test.go
+  s_4ecff53c26ef75::t_c5540b89bb1d7f 1-202
+internal/nodeagent/egress_audit.go
+  s_4ecff53c26ef75::t_eed8af7eeda8bc 79-80,240,273,275-286,290-295,298-299,313-336,341,349-350,356-358,361-362,364-380,399,466-469,491
+internal/nodeagent/egress_audit_test.go
+  s_a9ff8c69b537e6::t_a2190594096f3b 7-9,11,13-14,18,20-21,24,109-351
+internal/nodeagent/envd_observation.go
+  s_4ecff53c26ef75::t_c5000df141d5ae 49-53,128
+internal/nodeagent/executor.go
+  s_4ecff53c26ef75::t_93296b6bebd33e 305,392,491,533-536,777-780
+internal/nodeagent/fork_codec.go
+  s_4ecff53c26ef75::t_874d78d1872d60 66-70,74
+internal/nodeagent/forwarding_budget.go
+  s_4ecff53c26ef75::t_86001152f9a93f 5,29
+internal/nodeagent/lifetime.go
+  s_4ecff53c26ef75::t_f0703dfd8d1f7c 36,101-104
+internal/nodeagent/placement.go
+  s_4ecff53c26ef75::t_3ecfe9b0c89dd1 259,317-321
+internal/nodeagent/port_journal.go
+  s_4ecff53c26ef75::t_a536a4ded5fd53 7,11,14-16,24-53
+internal/nodeagent/remote_suspension.go
+  s_4ecff53c26ef75::t_79520c62d43d9c 738-740
+internal/nodeagent/update_network.go
+  s_4ecff53c26ef75::t_1b849f3d101e9e 265-266
+internal/server/config_fields.go
+  s_4ecff53c26ef75::t_a7865901b70f5d 7-8,109,142
+internal/server/execution_capacity_test.go
+  s_4ecff53c26ef75::t_95fe127c2c272f 823-864
+internal/vmm/firecracker/audit.go
+  s_4ecff53c26ef75::t_2e4f9fa554ce6a 12,15,18,53-99,123-125,130-165,211-250,253-254,256-276,333-341,384-393,411
+internal/vmm/firecracker/audit_daemon_test.go
+  s_4ecff53c26ef75::t_47c6856de1a489 1-354
+internal/vmm/firecracker/audit_nflog.go
+  s_4ecff53c26ef75::t_0baea1a9976a76 1-241
+internal/vmm/firecracker/audit_nflog_test.go
+  s_4ecff53c26ef75::t_86141b95902001 1-306
+internal/vmm/firecracker/doc.go
+  s_4ecff53c26ef75::t_ce552788329ccc 15,22-25
+internal/vmm/firecracker/live_test.go
+  s_4ecff53c26ef75::t_a10efab164b8cd 239,286,336,339,341-348,351
+internal/vmm/firecracker/network_client.go
+  s_4ecff53c26ef75::t_b6a463d6e48c05 91,93-94,97-99,102
+internal/vmm/firecracker/network_policy_test.go
+  s_4ecff53c26ef75::t_d399284461dd2c 215-225
+internal/vmm/firecracker/peer_dial.go
+  s_4ecff53c26ef75::t_753ec890a84a39 1-72
+internal/vmm/firecracker/peer_dial_test.go
+  s_4ecff53c26ef75::t_920a5615206f2d 1-132
+internal/worker/application.go
+  s_4ecff53c26ef75::t_6f17ea9c886fb2 71-72,82,204-205,208
+internal/worker/bootstrap.go
+  s_4ecff53c26ef75::t_7120393efd160b 45-46,66,97-98,114,259-260,298
+internal/worker/engine.go
+  s_4ecff53c26ef75::t_dc2ba83345b6d2 5,25-29
+internal/worker/fc_driver.go
+  s_4ecff53c26ef75::t_de9f479779b6c5 62-64,66
+internal/worker/fc_egress_test.go
+  s_4ecff53c26ef75::t_7107da86faf371 222,226,228,383,387,389
+internal/worker/fc_engine.go
+  s_4ecff53c26ef75::t_d1eadbdb4ea434 13,84,155,204-249,294-296,299,334,582,1065
+internal/worker/fc_envd.go
+  s_4ecff53c26ef75::t_002775724414b8 28-29,38
+internal/worker/fc_envd_test.go
+  s_4ecff53c26ef75::t_8be99a58c18c0d 16,60-67,69-71
+internal/worker/fc_multi_template_test.go
+  s_4ecff53c26ef75::t_c4411a07aa4316 447,467,474-477
+internal/worker/fc_peer_test.go
+  s_4ecff53c26ef75::t_2bd3a8ef561e49 1-173
+internal/worker/fc_startup_test.go
+  s_4ecff53c26ef75::t_e7d4aed89dcd4e 326-343,356,371-373,423
+internal/worker/fc_suspension_test.go
+  s_4ecff53c26ef75::t_cd7d4ef7e47042 46,64-65,71-73,152-163
+internal/worker/guest_network_test.go
+  s_4ecff53c26ef75::t_bdbc4a217c95ee 81-88,147,189-190,242,244,271,273,331,344,362,364,395,399,401
+internal/worker/lifecycle.go
+  s_4ecff53c26ef75::t_684052578e79fa 24-25,38,102
+internal/worker/native.go
+  s_4ecff53c26ef75::t_4a8749168e2581 11,29,38-60,120
+internal/worker/port_readiness.go
+  s_4ecff53c26ef75::t_9823121aa737dd 10,13,17,24,31-42
+internal/worker/storage.go
+  s_4ecff53c26ef75::t_b5ab9c101f3479 139-140,150,188-189,194
+internal/worker/suspension.go
+  s_4ecff53c26ef75::t_63f8fac2e9b2d4 89,146,176
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4e926eaf9dad230810c3e65e91ec03fe33555db7",
+  "prompts": {},
+  "sessions": {
+    "s_4ecff53c26ef75": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "e7cc2b34-e6d0-499b-92db-23501c404f49",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_a9ff8c69b537e6": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "5544f3a9-8941-4778-a109-b657a6cc367d",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
