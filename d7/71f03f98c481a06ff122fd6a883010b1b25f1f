@@ -1,0 +1,35 @@
+cmd/vmm-helper/capture_copy_test.go
+  s_4ecff53c26ef75::t_eba855caad065c 14,177-244
+cmd/vmm-helper/lifecycle.go
+  s_4ecff53c26ef75::t_fabd951963cd29 277,280,359-371
+internal/nodeagent/checkpoint_publish.go
+  s_4ecff53c26ef75::t_5b0ddbf5c487e0 48
+internal/nodeagent/remote_suspension.go
+  s_4ecff53c26ef75::t_b7d6334043acdd 305-307
+internal/nodeagent/suspension.go
+  s_4ecff53c26ef75::t_086c9384773697 86,297-304,988-990
+internal/nodeagent/suspension_backing.go
+  s_4ecff53c26ef75::t_fe45220a755e25 306-335,402,416,426
+internal/nodeagent/suspension_backing_test.go
+  s_4ecff53c26ef75::t_df621afe272eaa 19-27,31-70,79-80,242-246,254-256,519-649
+internal/worker/fc_checkpoint_import.go
+  s_4ecff53c26ef75::t_c68d42bb1bf6cc 5-6,8,371-444,453-455,457,466,470
+internal/worker/fc_diff_snapshot_test.go
+  s_4ecff53c26ef75::t_20448c917db053 22,857-951
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d771f03f98c481a06ff122fd6a883010b1b25f1f",
+  "prompts": {},
+  "sessions": {
+    "s_4ecff53c26ef75": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "e7cc2b34-e6d0-499b-92db-23501c404f49",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
