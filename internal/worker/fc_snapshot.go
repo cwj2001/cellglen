@@ -2,12 +2,103 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"github.com/cwj2001/cellglen/internal/core"
 	"os"
 	"path/filepath"
 	"sort"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"golang.org/x/sys/unix"
 )
+
+// A VM always rebases on an immutable template, never a chain of captures.
+// Keep the parent stream's integrity evidence even after retiring its bundle.
+type fcVMOrigin struct {
+	fcSnapshotBase
+	SourceSnapshotID  string                `json:"sourceSnapshotID,omitempty"`
+	DetachedBacking   bool                  `json:"detachedBacking"`
+	ParentFullMemPath string                `json:"parentFullMemPath,omitempty"`
+	ParentMemDiffFile string                `json:"parentMemDiffFile,omitempty"`
+	ParentMemPayload  *fcHibernationPayload `json:"parentMemPayload,omitempty"`
+	DirtyBitmapReset  bool                  `json:"dirtyBitmapReset,omitempty"`
+}
+
+func (f *Firecracker) readVMOrigin(id string) (fcVMOrigin, error) {
+	var o fcVMOrigin
+	if err := readFCJSON(filepath.Join(f.vmDir(id), "origin.json"), &o); err != nil {
+		return o, err
+	}
+	if o.SourceSnapshotID == "" && !o.fcSnapshotBase.valid() || o.SourceSnapshotID != "" && !identifier.MatchString(o.SourceSnapshotID) ||
+		o.fcSnapshotBase != (fcSnapshotBase{}) && !o.fcSnapshotBase.valid() ||
+		(o.ParentMemDiffFile != "") != (o.ParentMemPayload != nil) ||
+		o.ParentMemPayload != nil && (o.ParentMemDiffFile != fcParentMemName || !o.ParentMemPayload.valid("mem.diff.zst", o.BaseMemBytes)) {
+		return o, errors.New("invalid Firecracker VM origin")
+	}
+	return o, nil
+}
+
+func (f *Firecracker) writeVMOrigin(id string, o fcVMOrigin) error {
+	dir := f.vmDir(id)
+	file, err := os.CreateTemp(dir, ".origin-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	err = json.NewEncoder(file).Encode(o)
+	if err = errors.Join(err, file.Chmod(0600), file.Sync(), file.Close()); err != nil {
+		return err
+	}
+	if err = os.Rename(file.Name(), filepath.Join(dir, "origin.json")); err != nil {
+		return err
+	}
+	return syncFCPath(dir)
+}
+
+func (f *Firecracker) recordVMOrigin(i core.Instance, snap *core.Snapshot, mem string, compact *fcHibernationMetadata) error {
+	o := fcVMOrigin{DetachedBacking: snap == nil || compact != nil}
+	if snap != nil {
+		o.SourceSnapshotID = snap.ID
+		if compact == nil {
+			o.ParentFullMemPath = mem // v0.1: still bound inside the jail
+		} else if compact.Mode == fcHibernationModeDiff {
+			o.fcSnapshotBase = compact.fcSnapshotBase
+			o.ParentMemDiffFile, o.ParentMemPayload = fcParentMemName, &compact.MemPayload
+			return f.writeVMOrigin(i.ID, o)
+		}
+	}
+	dir := f.template
+	if len(f.templates) != 0 {
+		dir = f.templates[i.TemplateID].cacheDir
+	}
+	if snap == nil {
+		dir = filepath.Dir(mem)
+	}
+	t, err := f.templateIdentityFor(i.TemplateID)
+	if err == nil && dir != "" && (snap == nil || fcFileHasSize(mem, t.SnapshotMemBytes) && fcFileHasSize(filepath.Join(f.vmDir(i.ID), "rootfs.ext4"), t.RootfsBytes)) {
+		o.fcSnapshotBase = fcSnapshotBase{BaseSnapshotID: filepath.Base(dir), BaseMemBytes: t.SnapshotMemBytes, BaseMemSHA256: t.SnapshotMemSHA256, BaseRootfsBytes: t.RootfsBytes, BaseRootfsSHA256: t.RootfsSHA256}
+		if snap != nil {
+			o.ParentFullMemPath = mem
+		}
+	} else if snap == nil {
+		return nil
+	}
+	return f.writeVMOrigin(i.ID, o)
+}
+
+// The Full API resets KVM's dirty log even when the reply is lost. Persist
+// the conservative choice before dispatch, not after a successful capture.
+func (f *Firecracker) markDirtyBitmapReset(id string) error {
+	o, err := f.readVMOrigin(id)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || o.DirtyBitmapReset {
+		return err
+	}
+	o.DirtyBitmapReset = true
+	return f.writeVMOrigin(id, o)
+}
 
 func fcSnapshotCacheBytes(diskMB, memMB int) (int64, error) {
 	diskB := SandboxDiskDemand(diskMB)
@@ -30,10 +121,45 @@ func fcSnapshotCacheBytes(diskMB, memMB int) (int64, error) {
 	return total, nil
 }
 
+// Reserve the peak while raw staging and the compact bundle coexist. Unlike
+// a live capture, a hibernation also writes a private compressed disk stream.
+func fcHibernationCacheBytes(diskMB, memMB int) (int64, error) {
+	disk, mem := SandboxDiskDemand(diskMB), SandboxDiskDemand(memMB)
+	if !fcLogicalSize(disk) || !fcLogicalSize(mem) {
+		return 0, errors.New("invalid Firecracker hibernation geometry")
+	}
+	bound := func(n int64) int64 { return fcCompressedLimit(fcStreamSize(n, fcMaxExtents(n))) }
+	return mem + fcDiffMaxStateBytes + bound(mem) + bound(disk) + fcCompressedLimit(fcDiffMaxStateBytes) + 4*fcDiffMaxMetaBytes, nil
+}
+
+// No published compact member is a reflink. Include block rounding and the
+// directory itself; a failed measurement must never release the reservation.
+func fcSnapshotActualBytes(dir string) int64 {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return -1
+	}
+	var st unix.Stat_t
+	if unix.Lstat(dir, &st) != nil {
+		return -1
+	}
+	total := st.Blocks * 512
+	for _, entry := range entries {
+		if unix.Lstat(filepath.Join(dir, entry.Name()), &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
+			return -1
+		}
+		total = saturatingAdd(total, st.Blocks*512)
+	}
+	return total
+}
+
 // fcNonSharedSnapshotBytes sums actually allocated physical blocks (st_blocks *
 // 512, capped to logical st_size) of non-reflinked snapshot members. Sparse
 // holes do not consume statfs.Bavail and must never be credited as consumed.
 func fcNonSharedSnapshotBytes(dir string) int64 {
+	if _, err := os.Lstat(filepath.Join(dir, fcHibernationMetaName)); err == nil {
+		return max(0, fcSnapshotActualBytes(dir))
+	}
 	var total int64
 	for _, name := range []string{"snapshot.mem", "snapshot.state", "descriptor.json", "complete"} {
 		total = saturatingAdd(total, AllocatedFileBytes(filepath.Join(dir, name)))
@@ -112,6 +238,9 @@ func (f *Firecracker) Capture(ctx context.Context, i core.Instance, id string) (
 		return
 	}
 	if err = reflink(ctx, filepath.Join(f.vmDir(i.ID), "rootfs.ext4"), filepath.Join(dir, "rootfs.ext4")); err != nil {
+		return
+	}
+	if err = f.markDirtyBitmapReset(i.ID); err != nil {
 		return
 	}
 	if err = f.driver.CreateSnapshot(ctx, i.ID, dir); err != nil {

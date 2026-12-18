@@ -273,7 +273,7 @@ func (f *Firecracker) CaptureSuspended(ctx context.Context, i core.Instance, sna
 	}
 	var cacheClaim *DiskCacheClaim
 	if f.w.resources != nil && f.w.resources.DiskQuotaEnabled() {
-		snapBytes, sizeErr := fcSnapshotCacheBytes(i.DiskSizeMB, i.MemoryMB)
+		snapBytes, sizeErr := fcHibernationCacheBytes(i.DiskSizeMB, i.MemoryMB)
 		if sizeErr != nil {
 			return "", &StartupError{cause: sizeErr, stage: "node resources", cleanupComplete: true, nativeStarted: false}
 		}
@@ -290,38 +290,8 @@ func (f *Firecracker) CaptureSuspended(ctx context.Context, i core.Instance, sna
 		return "", &StartupError{cause: err, stage: "node resources", cleanupComplete: true, nativeStarted: false}
 	}
 	dir := filepath.Join(f.Config().Home, "snapshots", snapshotID)
-	if err = os.Mkdir(dir, 0700); err != nil {
-		if cacheClaim != nil {
-			_ = cacheClaim.MarkUnknown("suspended-capture-mkdir-failed")
-		}
-		return "", err
-	}
-	if err = reflink(ctx, filepath.Join(f.vmDir(i.ID), "rootfs.ext4"), filepath.Join(dir, "rootfs.ext4")); err != nil {
-		if cacheClaim != nil {
-			_ = cacheClaim.MarkUnknown("suspended-capture-reflink-failed")
-		}
-		return "", err
-	}
-	if err = f.driver.CreateSnapshot(ctx, i.ID, dir); err != nil {
-		if cacheClaim != nil {
-			_ = cacheClaim.MarkUnknown("suspended-capture-snapshot-failed")
-		}
-		return "", err
-	}
-	if err = writeFCTemplateDescriptor(dir, i.ID, i.TemplateID); err != nil {
-		if cacheClaim != nil {
-			_ = cacheClaim.MarkUnknown("suspended-capture-descriptor-failed")
-		}
-		return "", err
-	}
-	if err = writeSynced(filepath.Join(dir, "complete")); err != nil {
-		if cacheClaim != nil {
-			_ = cacheClaim.MarkUnknown("suspended-capture-complete-failed")
-		}
-		return "", err
-	}
-	if cacheClaim != nil {
-		_ = cacheClaim.Commit(fcNonSharedSnapshotBytes(dir), 6)
+	if err = f.captureHibernation(ctx, i, dir, cacheClaim); err != nil {
+		return "", errors.Join(err, cacheClaim.MarkUnknown("suspended-capture-incomplete"))
 	}
 	ref = "platform-" + snapshotID + ":capture"
 	if err = f.ProveResidentPaused(ctx, i); err != nil {
@@ -332,6 +302,65 @@ func (f *Firecracker) CaptureSuspended(ctx context.Context, i core.Instance, sna
 		return "", err
 	}
 	return ref, nil
+}
+
+func (f *Firecracker) captureHibernation(ctx context.Context, i core.Instance, dir string, claim *DiskCacheClaim) error {
+	vm := f.vmDir(i.ID)
+	geom, err := validateFCRootfsWithQuota(vm, i.DiskSizeMB, f.w.resources)
+	if err != nil {
+		return err
+	}
+	source := fcHibernationSource{rootfs: filepath.Join(vm, "rootfs.ext4"), templateID: i.TemplateID, inodes: uint32(geom.InodesCount)}
+	// Missing origins (old workers), evicted templates and mismatches require
+	// a self-contained Full. Never interpret a dirty-memory hole as zero.
+	if o, e := f.readVMOrigin(i.ID); e == nil && o.BaseSnapshotID != "" && fcFileHasSize(source.rootfs, o.BaseRootfsBytes) {
+		source.base, _ = o.fcSnapshotBase.open(ctx, filepath.Join(f.Config().Home, "snapshots", o.BaseSnapshotID))
+		defer source.base.close()
+		source.dirtyRAM = source.base != nil && !o.DirtyBitmapReset && o.ParentFullMemPath == ""
+		if source.dirtyRAM && o.ParentMemDiffFile != "" {
+			source.parentMemDiffPath = filepath.Join(vm, o.ParentMemDiffFile)
+			source.parent = o.ParentMemPayload
+		}
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if err = os.Mkdir(dir, 0700); err != nil {
+		return err
+	}
+	capture := f.driver.CreateSnapshot
+	if source.dirtyRAM {
+		capture = f.driver.CreateDiffSnapshot
+	}
+	if err = capture(ctx, i.ID, dir); err != nil {
+		return err
+	}
+	m, err := source.encode(ctx, dir)
+	if err != nil {
+		return err
+	}
+	if err = writeFCSizedDescriptor(dir, i.ID, i.TemplateID, m.sizes()); err != nil {
+		return err
+	}
+	for _, name := range fcCheckpointFiles {
+		if err = os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	if err = writeSynced(filepath.Join(dir, "complete")); err != nil {
+		return err
+	}
+	if claim != nil {
+		actual := fcSnapshotActualBytes(dir)
+		if actual < 0 {
+			return errors.New("cannot measure Firecracker hibernation")
+		}
+		if err = claim.Commit(actual, 7); err != nil {
+			return err
+		}
+		return claim.Shrink(actual)
+	}
+	return nil
 }
 
 // writeSynced publishes a completion marker durably: file and directory fsync.
@@ -448,7 +477,7 @@ func (f *Firecracker) ProveInstanceAbsent(ctx context.Context, id string) error 
 	if _, alive, err := f.driver.Alive(id); err != nil || alive {
 		return errors.New("Firecracker VM absence unproven")
 	}
-	for _, p := range []string{f.vmDir(id), f.netPath(id)} {
+	for _, p := range []string{f.vmDir(id), f.netPath(id), f.materializedSnapshotDir(id)} {
 		if _, err := os.Lstat(p); !os.IsNotExist(err) {
 			return errors.New("Firecracker VM residue remains")
 		}
@@ -463,6 +492,13 @@ func (f *Firecracker) ProveSnapshot(ctx context.Context, s core.Snapshot) error 
 		return errors.New("invalid snapshot identity")
 	}
 	dir := filepath.Join(f.Config().Home, "snapshots", id)
+	compact, err := readFCHibernation(dir)
+	if err != nil {
+		return err
+	}
+	if compact != nil {
+		return compact.prove(dir)
+	}
 	for _, name := range []string{"complete", "rootfs.ext4", "snapshot.mem", "snapshot.state"} {
 		info, err := os.Lstat(filepath.Join(dir, name))
 		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {

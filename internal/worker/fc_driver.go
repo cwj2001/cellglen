@@ -19,6 +19,9 @@ func (d fcDriverAdapter) Restore(ctx context.Context, id string, s fcSnapshot, d
 func (d fcDriverAdapter) CreateSnapshot(ctx context.Context, id, dest string) error {
 	return d.Driver.CreateSnapshot(ctx, id, dest)
 }
+func (d fcDriverAdapter) CreateDiffSnapshot(ctx context.Context, id, dest string) error {
+	return d.Driver.CreateDiffSnapshot(ctx, id, dest)
+}
 func (d fcDriverAdapter) Alive(id string) (fcRun, bool, error) {
 	return d.AliveContext(context.Background(), id)
 }

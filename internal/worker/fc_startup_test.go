@@ -31,6 +31,9 @@ func (d *fcAbsentDriver) Resume(context.Context, string) error {
 func (d *fcAbsentDriver) CreateSnapshot(context.Context, string, string) error {
 	return errors.New("unexpected CreateSnapshot")
 }
+func (d *fcAbsentDriver) CreateDiffSnapshot(context.Context, string, string) error {
+	return errors.New("unexpected CreateDiffSnapshot")
+}
 func (d *fcAbsentDriver) State(context.Context, string) (string, error) {
 	return "", errors.New("unexpected State")
 }
@@ -291,6 +294,30 @@ type fcRestoreStartupDriver struct {
 
 func (d *fcRestoreStartupDriver) Restore(context.Context, string, fcSnapshot, string, fcNetwork, RuntimeCPUPlacement) (fcRun, error) {
 	return d.run, nil
+}
+
+func fcStartupNetwork(t *testing.T, bin string, policy egress.Captured) {
+	t.Helper()
+	planJSON, err := json.Marshal(firecracker.NetworkPlan{Policy: policy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resultJSON, err := json.Marshal(firecracker.NetworkResult{Namespace: "cgvm-1", Tap: "tap0", GuestMAC: "06:00:ac:1e:00:02", Guest: firecracker.GuestNetwork{Slot: 1, PolicyDigest: policy.Digest}, Receipt: firecracker.NetworkReceipt{Version: 1, Birth: "fixture-birth", BootID: "00000000-0000-0000-0000-000000000001", NamespaceInode: 1, PolicyDigest: policy.Digest, CompilerVersion: 1, PlanDigest: strings.Repeat("0", 64), EnforcementDigest: strings.Repeat("1", 64), Generation: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("N1_PLAN", string(planJSON))
+	t.Setenv("N1_NETWORK", string(resultJSON))
+	for name, script := range map[string]string{
+		"sudo":   "#!/bin/sh\n[ \"$1\" = -n ] || exit 1\nshift\nexec \"$@\"\n",
+		"cp":     "#!/bin/sh\nshift\nexec /bin/cp \"$@\"\n",
+		"helper": "#!/bin/sh\ncase $1 in\nnet-plan) cat >/dev/null; printf '%s' \"$N1_PLAN\";;\nnet-up) cat >/dev/null; printf '%s' \"$N1_NETWORK\";;\nstatus) printf '%s' '{\"slot\":1}';;\nnet-down) exit 0;;\n*) exit 1;;\nesac\n",
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 }
 
 func TestFirecrackerRestoreThawFailureRetainsExecution(t *testing.T) {

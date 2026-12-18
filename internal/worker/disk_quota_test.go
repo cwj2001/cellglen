@@ -596,6 +596,288 @@ func TestCacheUnconsumedPromiseDoesNotDoubleSubtractCommittedNonSharedBytes(t *t
 	}
 }
 
+func TestDiskCacheClaimShrinkReclaimsByteBudget(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	stateDir := filepath.Join(t.TempDir(), "state")
+	cfg := testDiskConfig(root)
+	df := testDiskFrame()
+	df.availBytes = 4 << 30 // 2 GiB of headroom above the reserves, matching the cache budget.
+	n, _ := openDiskNumeric(t, stateDir, cfg, df, Guaranteed)
+
+	const key = "snapshot:shrink"
+	cc, err := n.ReserveCache(ctx, key, DiskCacheSnapshot, root, 1536<<20, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkBudget := func(committed, available int64) {
+		t.Helper()
+		obs := n.ObserveCapacity(ctx)
+		if d := obs.Disk; obs.Availability != "available" || d == nil || d.CacheCommittedBytes != committed ||
+			d.CacheCommittedInodes != 4 || d.CacheAvailableBytes != available || d.AvailableBytes != available {
+			t.Fatalf("expected %d committed and %d available cache/physical bytes with 4 committed inodes: %+v", committed, available, obs)
+		}
+	}
+	checkBudget(1536<<20, 512<<20)
+	const nextKey = "snapshot:fits-after-shrink"
+	if _, err = n.ReserveCache(ctx, nextKey, DiskCacheSnapshot, root, 1<<30, 4); !errors.Is(err, ErrResourceUnavailable) {
+		t.Fatalf("reservation should exceed both remaining budgets before shrink: %v", err)
+	}
+	if err = cc.Shrink(768 << 20); err != nil {
+		t.Fatal(err)
+	}
+	checkBudget(768<<20, 1280<<20)
+	next, err := n.ReserveCache(ctx, nextKey, DiskCacheSnapshot, root, 1<<30, 4)
+	if err != nil {
+		t.Fatalf("shrink did not free both budgets: %v", err)
+	}
+	if err = next.Release(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err = cc.Commit(512<<20, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err = cc.Shrink(640 << 20); err != nil {
+		t.Fatal(err)
+	}
+	checkBudget(640<<20, 1408<<20)
+	if err = cc.Shrink(256 << 20); err != nil {
+		t.Fatalf("shrink below committed allocated bytes failed: %v", err)
+	}
+	// Shrinking below allocated bytes frees only the remaining 128 MiB
+	// unconsumed promise; it must not credit free space statfs hasn't seen.
+	checkBudget(256<<20, 1536<<20)
+	for range 2 {
+		if err = cc.Shrink(0); err != nil {
+			t.Fatal(err)
+		}
+		checkBudget(1, 1536<<20)
+	}
+
+	if err = n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = cc.Shrink(0); err == nil {
+		t.Fatal("shrink succeeded on a closed authority")
+	}
+	// Model the same physical footprint on the first statfs observation after
+	// reopen as was conservatively deducted from the previous cached frame.
+	df.availBytes -= 512 << 20
+	df.freeInodes -= 2
+	n, _ = openDiskNumeric(t, stateDir, cfg, df, Guaranteed)
+	checkBudget(1, 1536<<20)
+	if err = n.ConfirmCacheAbsent(key, root); err != nil {
+		t.Fatal(err)
+	}
+	if s := n.Status(); s.CommittedCacheBytes != 0 || s.CommittedCacheInodes != 0 {
+		t.Fatalf("removing the reopened claim leaked quota: %+v", s)
+	}
+}
+
+func TestDiskCacheClaimShrinkRejectsInvalidChanges(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	n, _ := openDiskNumeric(t, filepath.Join(t.TempDir(), "state"), testDiskConfig(root), testDiskFrame(), Guaranteed)
+
+	const key = "staging:shrink-guard"
+	cc, err := n.ReserveCache(ctx, key, DiskCacheStaging, root, 64, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bytes := range []int64{-1, 65} {
+		if err = cc.Shrink(bytes); err == nil {
+			t.Fatalf("shrink accepted invalid byte count %d", bytes)
+		}
+	}
+	if s := n.Status(); s.CommittedCacheBytes != 64 {
+		t.Fatalf("rejected shrink changed the reservation: %+v", s)
+	}
+
+	stale, err := n.EnsureStagingCache(ctx, key, root, 64, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = cc.Shrink(32); err != nil {
+		t.Fatal(err)
+	}
+	for _, claim := range []*DiskCacheClaim{cc, stale} {
+		if err = claim.Shrink(33); err == nil {
+			t.Fatalf("shrink regrew the reservation using claim %p", claim)
+		}
+	}
+	if err = cc.Commit(64, 1); err != nil {
+		t.Fatalf("commit did not honor the shrunken claim limit: %v", err)
+	}
+	if err = cc.MarkUnknown("possible partial artifact"); err != nil {
+		t.Fatal(err)
+	}
+	for _, claim := range []*DiskCacheClaim{cc, stale} {
+		if err = claim.Shrink(16); err == nil {
+			t.Fatalf("shrink reduced unknown custody using claim %p", claim)
+		}
+	}
+	if s := n.Status(); s.CommittedCacheBytes != 32 {
+		t.Fatalf("rejected shrink changed unknown custody: %+v", s)
+	}
+	if err = n.ConfirmCacheAbsent(key, root); err != nil {
+		t.Fatal(err)
+	}
+	if err = stale.Shrink(16); err == nil {
+		t.Fatal("shrink succeeded without a ledger row")
+	}
+
+	cc, err = n.ReserveCache(ctx, key, DiskCacheStaging, root, 64, 1)
+	if err != nil {
+		t.Fatalf("shrink of missing custody obstructed cache admission: %v", err)
+	}
+	if err = cc.Release(); err != nil {
+		t.Fatal(err)
+	}
+	if err = cc.Shrink(16); err == nil {
+		t.Fatal("shrink succeeded after release")
+	}
+}
+
+func TestDiskCacheClaimShrinkNoopClaimsStillRejectNegativeBytes(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	n, _ := openDiskNumeric(t, filepath.Join(t.TempDir(), "state"), testDiskConfig(root), testDiskFrame(), Guaranteed)
+
+	const key = "template:shrink-reused"
+	original, err := n.ReserveCache(ctx, key, DiskCacheTemplate, root, 64, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = original.Commit(32, 1); err != nil {
+		t.Fatal(err)
+	}
+	reused, err := n.ReserveCache(ctx, key, DiskCacheTemplate, root, 64, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabled, err := new(NodeResources).ReserveCache(ctx, key, DiskCacheTemplate, root, 64, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		claim *DiskCacheClaim
+	}{
+		{"nil claim", nil},
+		{"nil node", &DiskCacheClaim{}},
+		{"disabled quota", disabled},
+		{"reused", reused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.claim.Shrink(-1); err == nil {
+				t.Fatal("negative shrink accepted")
+			}
+			if err := tc.claim.Shrink(0); err != nil {
+				t.Fatalf("shrink of a no-op claim failed: %v", err)
+			}
+		})
+	}
+	if s := n.Status(); s.CommittedCacheBytes != 64 || s.CommittedCacheInodes != 1 {
+		t.Fatalf("shrinking a reused template claim changed original custody: %+v", s)
+	}
+}
+
+func TestConcurrentDiskCacheClaimShrinkAndSettlement(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	cfg := testDiskConfig(root)
+	cfg.CacheBudgetBytes = 1 << 30
+	df := testDiskFrame()
+	df.availBytes = 4 << 30
+	n, _ := openDiskNumeric(t, filepath.Join(t.TempDir(), "state"), cfg, df, Guaranteed)
+
+	const allocatedBytes = 1 << 20
+	key := func(i int) string { return fmt.Sprintf("snapshot:shrink-concurrent-%02d", i) }
+	var claims [32]*DiskCacheClaim
+	for i := range claims {
+		cc, err := n.ReserveCache(ctx, key(i), DiskCacheSnapshot, root, 8<<20, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		claims[i] = cc
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	run := func(op func(int)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for i := range claims {
+				op(i)
+			}
+		}()
+	}
+	run(func(i int) {
+		if err := claims[i].Shrink(4 << 20); err != nil && !errors.Is(err, errDiskCacheClaimSettled) {
+			t.Errorf("concurrent shrink: %v", err)
+		}
+	})
+	var commits int64
+	run(func(i int) {
+		if err := claims[i].Commit(allocatedBytes, 1); err == nil {
+			commits++
+		} else if !errors.Is(err, errDiskCacheClaimSettled) {
+			t.Errorf("concurrent commit: %v", err)
+		}
+	})
+	run(func(i int) {
+		if err := claims[i].MarkUnknown("concurrent cleanup"); err != nil {
+			t.Errorf("concurrent mark unknown: %v", err)
+		}
+	})
+	release := func(i int) {
+		if err := claims[i].Release(); err != nil {
+			t.Errorf("concurrent release: %v", err)
+		}
+	}
+	run(release)
+	run(func(i int) { release(len(claims) - 1 - i) })
+	run(func(_ int) {
+		cc, err := n.ReserveCache(ctx, "staging:shrink-concurrent", DiskCacheStaging, root, 8<<20, 1)
+		if err != nil {
+			t.Errorf("concurrent reserve: %v", err)
+			return
+		}
+		if err = cc.Release(); err != nil {
+			t.Errorf("release of concurrent reservation: %v", err)
+		}
+	})
+	run(func(_ int) {
+		s := n.Status()
+		if s.Reason != "" || s.CommittedCacheBytes < 0 || s.AvailableCacheBytes < 0 ||
+			s.AvailableCacheBytes+s.CommittedCacheBytes != cfg.CacheBudgetBytes {
+			t.Errorf("inconsistent status under cache contention: %+v", s)
+		}
+	})
+	run(func(_ int) {
+		obs := n.ObserveCapacity(ctx)
+		if d := obs.Disk; obs.Availability != "available" || d == nil || d.CacheCommittedBytes < 0 ||
+			d.CacheAvailableBytes+d.CacheCommittedBytes != cfg.CacheBudgetBytes {
+			t.Errorf("inconsistent capacity under cache contention: %+v", obs)
+		}
+	})
+	close(start)
+	wg.Wait()
+
+	for i := range claims {
+		if err := n.ConfirmCacheAbsent(key(i), root); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s := n.Status(); s.Reason != "" || s.CommittedCacheBytes != 0 || s.CommittedCacheInodes != 0 ||
+		s.AvailableDiskBytes != (2<<30)-commits*allocatedBytes {
+		t.Fatalf("concurrent cache claims leaked quota or unconsumed promises: %+v", s)
+	}
+}
+
 func TestDiskCapacityObservationAndShrinkAndOverflowProjection(t *testing.T) {
 	root := t.TempDir()
 	diskCfg := testDiskConfig(root)

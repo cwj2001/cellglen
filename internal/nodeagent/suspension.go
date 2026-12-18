@@ -59,9 +59,7 @@ func putSuspension(tx *sql.Tx, id string, r suspensionRecord) error {
 
 // Caller holds a.mu. Failure to read custody refuses destructive removal.
 func (a *Agent) suspensionReferences(id string) bool {
-	var retained bool
-	err := a.journal.db.QueryRow("SELECT EXISTS(SELECT 1 FROM authority a WHERE a.key GLOB 'suspension:*' AND (json_extract(CAST(a.value AS TEXT),'$.snapshotID')=? OR EXISTS(SELECT 1 FROM json_each(json_extract(CAST(a.value AS TEXT),'$.backings')) b WHERE json_extract(b.value,'$.snapshotID')=?)))", id, id).Scan(&retained)
-	return err != nil || retained
+	return a.hasOtherSandboxSuspensionReferenceLocked("", id)
 }
 
 func suspensionResponse(i core.Instance, phase string) response {
@@ -648,8 +646,13 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 			if !ok || (!captureProven && backend.ProveResidentPaused(ctx, i) != nil) || !a.proveCheckpointArtifact(ctx, s) {
 				return unknown()
 			}
-			if q.Operation == "remoteHibernate" {
-				if a.retainSuspendedCapture(ctx, q, i, r, backend) != nil {
+			// Explicit publication of a local independent capture needs the
+			// original frozen runtime evidence, not a later running sample.
+			_, independent := backend.(worker.IndependentSuspensionBackingEngine)
+			_, portable := backend.(worker.RemoteSuspensionEngine)
+			_, exportable := backend.(checkpointBackend)
+			if q.Operation == "remoteHibernate" || independent && portable && exportable && a.checkpoints != nil {
+				if err := a.retainSuspendedCapture(ctx, q, i, r, backend); err != nil && (q.Operation == "remoteHibernate" || !errors.Is(err, worker.ErrSuspensionPortableUnavailable)) {
 					return unknown()
 				}
 			}
@@ -672,6 +675,13 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 			}
 			if q.Operation == "remoteHibernate" {
 				return a.advanceRemoteHibernate(ctx, q, i, r, backend, mutate)
+			}
+			if len(r.Backings) > 0 {
+				if indep, ok := backend.(worker.IndependentSuspensionBackingEngine); ok {
+					if err := a.retireSupersededSuspensionBackings(ctx, i, &r, indep, mutate); err != nil {
+						return unknown()
+					}
+				}
 			}
 			return a.finishSuspension(ctx, q, i, r, "hibernated", false)
 		}
@@ -729,18 +739,20 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 				return unknown()
 			}
 			if r.SnapshotID != "" {
-				if a.retainRestoredAncestry(i, r, backend) {
-					if err := a.pinSuspensionBacking(ctx, q, i, &r); err != nil {
-						logSuspensionFailure(ctx, i, q.Key, r.Stage, "artifact-retirement", err)
-						return unknown()
-					}
-				} else {
-					if err := a.retireSuspensionArtifact(ctx, i.ID, mutate); err != nil {
-						logSuspensionFailure(ctx, i, q.Key, r.Stage, "artifact-retirement", err)
-						return unknown()
-					}
-					r.SnapshotID = ""
+				var err error
+				switch {
+				case a.retainRestoredAncestry(ctx, i, r, backend):
+					err = a.pinSuspensionBacking(ctx, q, i, &r)
+				case len(r.Backings) == 0:
+					err = a.retireSuspensionArtifact(ctx, i.ID, mutate)
+				default:
+					err = a.retireCurrentDetachedSource(ctx, i.ID, mutate)
 				}
+				if err != nil {
+					logSuspensionFailure(ctx, i, q.Key, r.Stage, "artifact-retirement", err)
+					return unknown()
+				}
+				r.SnapshotID = ""
 			}
 			r.EnvdObservation = core.EnvdObservation{}
 			if core.ValidEnvdVersion(runningResult.EnvdVersion) {
@@ -930,11 +942,22 @@ func (a *Agent) retireCurrentSuspensionArtifact(ctx context.Context, id string, 
 		}
 		return a.retireRemoteSuspensionArtifact(ctx, i, r, mutate)
 	}
-	s, _, err := a.journal.snapshot(r.SnapshotID)
 	a.mu.Unlock()
-	if err != nil {
-		return err
+	return a.retireLocalSuspensionSource(ctx, id, r, mutate, len(r.Backings) == 0)
+}
+
+func (a *Agent) retireLocalSuspensionSource(ctx context.Context, id string, r suspensionRecord, mutate, clearSource bool) error {
+	// An export may have been accepted during the native dependency probe.
+	// Claim the snapshot as well as the instance until absence is committed.
+	a.mu.Lock()
+	s, _, err := a.journal.snapshot(r.SnapshotID)
+	if err != nil || a.hasInFlightCheckpointExportLocked(r.SnapshotID) || a.hasOtherSandboxSuspensionReferenceLocked(id, r.SnapshotID) {
+		a.mu.Unlock()
+		return errors.New("suspension source custody is no longer exclusive")
 	}
+	a.active[s.ID] = true
+	a.mu.Unlock()
+	defer func() { a.mu.Lock(); delete(a.active, s.ID); a.mu.Unlock() }()
 	if s.EngineRef == "" {
 		s.EngineRef = "platform-" + s.ID + ":capture"
 	}
@@ -957,6 +980,10 @@ func (a *Agent) retireCurrentSuspensionArtifact(ctx context.Context, id string, 
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	current, err := a.suspension(id)
+	if err != nil || !sameRecoveredSuspensionAuthority(current, r, r.Stage) {
+		return errors.New("suspension source changed during retirement")
+	}
 	tx, err := a.journal.db.Begin()
 	if err != nil {
 		return err
@@ -965,7 +992,7 @@ func (a *Agent) retireCurrentSuspensionArtifact(ctx context.Context, id string, 
 	if _, err = tx.Exec("UPDATE bindings SET phase='removed' WHERE id=? AND kind='snapshot'", s.ID); err != nil {
 		return err
 	}
-	if len(r.Backings) == 0 {
+	if clearSource {
 		r.SnapshotID = ""
 	}
 	setSuspensionAuthorityFormat(&r)

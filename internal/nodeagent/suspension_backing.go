@@ -1,17 +1,48 @@
 package nodeagent
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
+	"strings"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 const suspensionBackingPhase = "runtime-backing"
+
+const suspensionBackingMatch = `EXISTS (
+	SELECT 1 FROM json_each(json_extract(CAST(a.value AS TEXT),'$.backings')) b
+	WHERE json_extract(b.value,'$.snapshotID')=?)`
+
+// Caller holds a.mu. An interrupted export still needs its native source until
+// the archive is durable. An unreadable journal never authorizes disposal.
+func (a *Agent) hasInFlightCheckpointExportLocked(snapshotID string) bool {
+	if a.active[snapshotID] {
+		return true
+	}
+	var exporting bool
+	err := a.journal.db.QueryRow(`SELECT EXISTS (
+		SELECT 1 FROM checkpoint_publications WHERE phase='export'
+		AND json_extract(CAST(payload AS TEXT),'$.snapshotID')=?)`, snapshotID).Scan(&exporting)
+	return err != nil || exporting
+}
+
+// Caller holds a.mu. An empty instanceID excludes no authority.
+func (a *Agent) hasOtherSandboxSuspensionReferenceLocked(instanceID, snapshotID string) bool {
+	var retained bool
+	err := a.journal.db.QueryRow(`SELECT EXISTS (
+		SELECT 1 FROM authority a WHERE a.key GLOB 'suspension:*'
+		AND (?='' OR a.key != 'suspension:' || ?)
+		AND (json_extract(CAST(a.value AS TEXT),'$.snapshotID')=? OR `+suspensionBackingMatch+`))`,
+		instanceID, instanceID, snapshotID, snapshotID).Scan(&retained)
+	return err != nil || retained
+}
 
 func setSuspensionAuthorityFormat(r *suspensionRecord) {
 	r.Format = 0
@@ -20,18 +51,33 @@ func setSuspensionAuthorityFormat(r *suspensionRecord) {
 	}
 }
 
-func (a *Agent) retainRestoredAncestry(i core.Instance, r suspensionRecord, backend worker.SuspensionEngine) bool {
-	if len(r.Backings) != 0 || r.Remote != nil {
+func (a *Agent) retainRestoredAncestry(ctx context.Context, i core.Instance, r suspensionRecord, backend worker.SuspensionEngine) bool {
+	if r.Remote != nil {
+		return true
+	}
+	if indep, ok := backend.(worker.IndependentSuspensionBackingEngine); ok {
+		if a.checkpoints == nil {
+			return false
+		}
+		a.mu.Lock()
+		protected := a.hasInFlightCheckpointExportLocked(r.SnapshotID) || a.hasOtherSandboxSuspensionReferenceLocked(i.ID, r.SnapshotID)
+		a.mu.Unlock()
+		if protected {
+			return true
+		}
+		referenced, err := indep.BackingStillReferenced(ctx, i.ID, "", r.SnapshotID)
+		return err != nil || referenced
+	}
+	if len(r.Backings) != 0 {
 		return true
 	}
 	_, portable := backend.(worker.RemoteSuspensionEngine)
 	return portable && a.checkpoints != nil
 }
 
-// A restored run's immutable capture origin is not detached by CoW execution.
 // Transfer the real local graph into the same instance authority before clearing
-// the completed restore source. It remains charged until no dependent run or
-// retained capture can need it for a parent-complete export.
+// the completed restore source. Parent-chain engines need this ancestry even
+// when the restored execution uses a private CoW fork.
 func (a *Agent) pinSuspensionBacking(ctx context.Context, q command, i core.Instance, r *suspensionRecord) error {
 	if r.Stage != "restored" {
 		return errors.New("restored backing requires completed Running proofs")
@@ -142,15 +188,130 @@ func (a *Agent) pinSuspensionBacking(ctx context.Context, q command, i core.Inst
 	return nil
 }
 
-// Current captured children must be retired before their older backing graphs.
-// This method never publishes, restores or detaches native lineage.
+// A restored child can be detached even when older backings still belong to
+// the live execution. Never enter the terminal ancestry cleanup path here.
+func (a *Agent) retireCurrentDetachedSource(ctx context.Context, id string, mutate bool) error {
+	a.mu.Lock()
+	r, err := a.suspension(id)
+	if err == nil && r.Stage == "restore-intent" {
+		r = a.recoverSuspensionStage(command{Operation: "resume", ID: id, Key: r.Key}, r)
+	}
+	a.mu.Unlock()
+	if err != nil || r.Stage != "restored" || r.Remote != nil || r.SnapshotID == "" {
+		return errors.New("detached restore source is unconfirmed")
+	}
+	return a.retireLocalSuspensionSource(ctx, id, r, mutate, true)
+}
+
+// The instance claim serializes this cycle. Deleting or skipping an entry
+// never changes the indices of the older entries still to be checked.
+func (a *Agent) retireSupersededSuspensionBackings(ctx context.Context, i core.Instance, r *suspensionRecord, indep worker.IndependentSuspensionBackingEngine, mutate bool) error {
+	for idx := len(r.Backings) - 1; idx >= 0; idx-- {
+		a.mu.Lock()
+		current, err := a.suspension(i.ID)
+		if err != nil || current.Key != r.Key || current.Digest != r.Digest || current.SnapshotID != r.SnapshotID ||
+			idx >= len(current.Backings) || current.Backings[idx].SnapshotID != r.Backings[idx].SnapshotID {
+			a.mu.Unlock()
+			return errors.New("successor suspension authority changed")
+		}
+		*r = current
+		id := current.Backings[idx].SnapshotID
+		protected := a.hasInFlightCheckpointExportLocked(id) || a.hasOtherSandboxSuspensionReferenceLocked(i.ID, id)
+		a.mu.Unlock()
+		if protected {
+			continue
+		}
+		referenced, err := indep.BackingStillReferenced(ctx, i.ID, current.SnapshotID, id)
+		if err != nil {
+			return err
+		}
+		if referenced {
+			continue
+		}
+		if !a.proveSuspensionAbsent(ctx, i) {
+			return errors.New("superseded backing still has an unconfirmed execution")
+		}
+		if err := a.retireBackingEntry(ctx, i, r, idx, mutate); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// A publication can finish after its original snapshot was transferred to a
+// running sandbox. Collect IDs before doing any more work on the journal.
+func (a *Agent) releaseUnreferencedBackingsAfterExport(ctx context.Context, snapshotID string) {
+	a.mu.Lock()
+	if a.closed || a.hasInFlightCheckpointExportLocked(snapshotID) {
+		a.mu.Unlock()
+		return
+	}
+	rows, err := a.journal.db.QueryContext(ctx, `SELECT a.key FROM authority a
+		WHERE a.key GLOB 'suspension:*' AND `+suspensionBackingMatch, snapshotID)
+	if err != nil {
+		a.mu.Unlock()
+		return
+	}
+	var ids []string
+	for rows.Next() {
+		var key string
+		if err = rows.Scan(&key); err != nil {
+			break
+		}
+		ids = append(ids, strings.TrimPrefix(key, "suspension:"))
+	}
+	err = errors.Join(err, rows.Err(), rows.Close())
+	a.mu.Unlock()
+	if err != nil {
+		return
+	}
+	for _, id := range ids {
+		a.releaseExportBacking(ctx, id, snapshotID)
+	}
+}
+
+func (a *Agent) releaseExportBacking(ctx context.Context, id, snapshotID string) {
+	a.mu.Lock()
+	if a.closed || a.active[id] || a.hasInFlightCheckpointExportLocked(snapshotID) || a.hasOtherSandboxSuspensionReferenceLocked(id, snapshotID) {
+		a.mu.Unlock()
+		return
+	}
+	i, phase, err := a.journal.instance(id)
+	if err != nil || phase == "suspension-pending" || phase == "removing" || phase == "cancelling" || bindingTerminal(phase) || a.instanceExpired(i) {
+		a.mu.Unlock()
+		return
+	}
+	selected, ok := a.suspensionBackend(i)
+	indep, independent := selected.(worker.IndependentSuspensionBackingEngine)
+	if !ok || !independent {
+		a.mu.Unlock()
+		return
+	}
+	r, err := a.suspension(id)
+	idx := slices.IndexFunc(r.Backings, func(b suspensionBacking) bool { return b.SnapshotID == snapshotID })
+	if err != nil || idx < 0 || r.Stage == "running" && r.Backings[idx].Kind != "captured" {
+		a.mu.Unlock()
+		return
+	}
+	a.active[id] = true
+	a.mu.Unlock()
+	defer func() { a.mu.Lock(); delete(a.active, id); a.mu.Unlock() }()
+
+	referenced, err := indep.BackingStillReferenced(ctx, i.ID, r.SnapshotID, snapshotID)
+	if err != nil || referenced || r.Backings[idx].Kind == "imported" && !a.proveSuspensionAbsent(ctx, i) {
+		return
+	}
+	// Publication is already committed. Failed cleanup stays journaled for
+	// the next lifecycle operation; it cannot invalidate the receipt.
+	_ = a.retireBackingEntry(ctx, i, &r, idx, true)
+}
+
+// Terminal disposal and committed remote successors retire children first.
 func (a *Agent) retireSuspensionBackings(ctx context.Context, id string, mutate bool) error {
 	for {
 		a.mu.Lock()
 		r, err := a.suspension(id)
 		if errors.Is(err, sql.ErrNoRows) {
-			// An instance that never accepted suspension has no backing
-			// authority. This is not a missing database or a failed read.
 			a.mu.Unlock()
 			return nil
 		}
@@ -159,96 +320,83 @@ func (a *Agent) retireSuspensionBackings(ctx context.Context, id string, mutate 
 			return err
 		}
 		i, _, err := a.journal.instance(id)
-		if err != nil {
-			a.mu.Unlock()
-			return err
-		}
-		if r.SnapshotID != "" {
-			_, phase, readErr := a.journal.snapshot(r.SnapshotID)
-			if readErr != nil || phase != "removed" && phase != "cancelled" {
-				a.mu.Unlock()
-				return errors.New("a retained child still needs its native ancestry")
-			}
-		}
-		backing := r.Backings[len(r.Backings)-1]
-		snapshot, valid := a.suspensionSnapshotLocked(suspensionRecord{SnapshotID: backing.SnapshotID}, i)
+		eligible := err == nil && a.backingRetirementEligibleLocked(ctx, id, r)
 		a.mu.Unlock()
-		if !valid || !a.backingRetirementEligible(ctx, id, r) {
+		if !eligible {
 			return errors.New("native backing remains assigned to a live or unknown execution")
 		}
-		if !backing.Retiring {
-			if err := a.markSuspensionBackingRetiring(id, &r, &backing); err != nil {
-				return err
-			}
-		}
-		if backing.Kind == "imported" {
-			backend, ok := a.remoteCheckpointBackend(i)
-			if !ok || backing.Graph == nil || backing.Fence == nil || backend.ProveCheckpointImportSettled(ctx, *backing.Fence, *backing.Graph) != nil {
-				return errors.New("native backing publisher responsibility is unsettled")
-			}
-			if backend.ProveCheckpointGraphAbsent(ctx, snapshot.ID) != nil {
-				if !mutate || backend.RemoveCheckpointGraph(ctx, snapshot.ID, *backing.Graph) != nil || backend.ProveCheckpointGraphAbsent(ctx, snapshot.ID) != nil {
-					return errors.New("native ancestry graph remains retained")
-				}
-			}
-		} else {
-			proof, ok := a.remoteCheckpointBackend(i)
-			if !ok {
-				return errors.New("native backing physical absence proof unavailable")
-			}
-			if proof.ProveCheckpointGraphAbsent(ctx, snapshot.ID) != nil {
-				selected, selectedOK := a.suspensionBackend(i)
-				ownership, owned := selected.(worker.SuspensionBackingEngine)
-				if !mutate || !selectedOK || !owned || backing.Captured == nil || ownership.ProveSuspensionBackingSubset(ctx, snapshot, *backing.Captured) != nil {
-					return errors.New("native captured ancestry ownership is unconfirmed")
-				}
-				if a.engine.RemoveSnapshot(ctx, snapshot) != nil || proof.ProveCheckpointGraphAbsent(ctx, snapshot.ID) != nil {
-					return errors.New("native captured ancestry remains retained")
-				}
-			}
-		}
-		a.mu.Lock()
-		current, readErr := a.suspension(id)
-		expected, _ := json.Marshal(backing)
-		var actual []byte
-		if readErr == nil && len(current.Backings) != 0 {
-			actual, _ = json.Marshal(current.Backings[len(current.Backings)-1])
-		}
-		if readErr != nil || current.Key != r.Key || current.Digest != r.Digest || string(actual) != string(expected) {
-			a.mu.Unlock()
-			return errors.New("native backing authority changed during retirement")
-		}
-		tx, err := a.journal.db.Begin()
-		if err == nil {
-			_, err = tx.Exec("UPDATE bindings SET phase='removed' WHERE id=? AND kind='snapshot'", snapshot.ID)
-		}
-		if err == nil {
-			current.Backings = current.Backings[:len(current.Backings)-1]
-			setSuspensionAuthorityFormat(&current)
-			err = putSuspension(tx, id, current)
-		}
-		if err == nil {
-			err = tx.Commit()
-		}
-		if tx != nil {
-			_ = tx.Rollback()
-		}
-		if err == nil {
-			a.releaseAdmission(snapshot.ID, "snapshot")
-		}
-		a.mu.Unlock()
-		if err != nil {
+		if err := a.retireBackingEntry(ctx, i, &r, len(r.Backings)-1, mutate); err != nil {
 			return err
 		}
 	}
 }
 
-// Retirement intent is not an execution grant. Revalidate both the durable
-// terminal/successor fence and native absence before permitting cleanup proof.
-func (a *Agent) backingRetirementEligible(ctx context.Context, id string, expected suspensionRecord) bool {
+// The caller has proved the disposal fence for this entry. Record intent
+// before touching the native artifact, then commit absence and release its
+// admission together. Read-only recovery can finish an existing intent only.
+func (a *Agent) retireBackingEntry(ctx context.Context, i core.Instance, r *suspensionRecord, idx int, mutate bool) error {
+	b := r.Backings[idx]
+	if !b.Retiring && !mutate {
+		return errors.New("native backing retirement requires explicit delivery")
+	}
+	a.mu.Lock()
+	snapshot, valid := a.suspensionSnapshotLocked(suspensionRecord{SnapshotID: b.SnapshotID}, i)
+	if !valid || a.hasInFlightCheckpointExportLocked(b.SnapshotID) || a.hasOtherSandboxSuspensionReferenceLocked(i.ID, b.SnapshotID) {
+		a.mu.Unlock()
+		return errors.New("native backing custody is no longer exclusive")
+	}
+	if !b.Retiring {
+		if err := a.updateBackingRetirementLocked(i.ID, r, idx, false); err != nil {
+			a.mu.Unlock()
+			return err
+		}
+	}
+	a.mu.Unlock()
+
+	if err := a.removeBackingArtifact(ctx, i, snapshot, b, mutate); err != nil {
+		return err
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.backingRetirementEligibleLocked(ctx, id, expected)
+	return a.updateBackingRetirementLocked(i.ID, r, idx, true)
+}
+
+func (a *Agent) removeBackingArtifact(ctx context.Context, i core.Instance, snapshot core.Snapshot, b suspensionBacking, mutate bool) error {
+	backend, remote := a.remoteCheckpointBackend(i)
+	if b.Kind == "imported" {
+		if !remote || b.Graph == nil || b.Fence == nil || backend.ProveCheckpointImportSettled(ctx, *b.Fence, *b.Graph) != nil {
+			return errors.New("native backing publisher responsibility is unsettled")
+		}
+		if backend.ProveCheckpointGraphAbsent(ctx, snapshot.ID) != nil {
+			if !mutate || backend.RemoveCheckpointGraph(ctx, snapshot.ID, *b.Graph) != nil || backend.ProveCheckpointGraphAbsent(ctx, snapshot.ID) != nil {
+				return errors.New("native ancestry graph remains retained")
+			}
+		}
+		return nil
+	}
+
+	var absent func(context.Context, string) error
+	if remote {
+		absent = backend.ProveCheckpointGraphAbsent
+	} else if proof, ok := a.engine.(interface {
+		ProveSnapshotAbsent(context.Context, string) error
+	}); ok {
+		absent = proof.ProveSnapshotAbsent
+	} else {
+		return errors.New("native backing physical absence proof unavailable")
+	}
+	if absent(ctx, snapshot.ID) == nil {
+		return nil
+	}
+	selected, ok := a.suspensionBackend(i)
+	ownership, owned := selected.(worker.SuspensionBackingEngine)
+	if !mutate || !ok || !owned || b.Captured == nil || ownership.ProveSuspensionBackingSubset(ctx, snapshot, *b.Captured) != nil {
+		return errors.New("native captured ancestry ownership is unconfirmed")
+	}
+	if a.engine.RemoveSnapshot(ctx, snapshot) != nil || absent(ctx, snapshot.ID) != nil {
+		return errors.New("native captured ancestry remains retained")
+	}
+	return nil
 }
 
 // Caller holds a.mu. The import proof already owns the authority lock; share
@@ -267,32 +415,71 @@ func (a *Agent) backingRetirementEligibleLocked(ctx context.Context, id string, 
 	return valid && a.proveSuspensionAbsent(ctx, i)
 }
 
-func (a *Agent) markSuspensionBackingRetiring(id string, r *suspensionRecord, backing *suspensionBacking) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+// A retirement interrupted outside terminal cleanup requires fresh proof
+// that neither a live VM nor the accepted local successor needs this entry.
+// Caller holds a.mu, including during startup ownership validation.
+func (a *Agent) backingEntryRetirementEligibleLocked(ctx context.Context, id string, expected suspensionRecord, backing suspensionBacking) bool {
+	if a.backingRetirementEligibleLocked(ctx, id, expected) {
+		return true
+	}
+	i, _, err := a.journal.instance(id)
+	current, readErr := a.suspension(id)
+	if err != nil || readErr != nil || current.Key != expected.Key || current.Digest != expected.Digest ||
+		i.Owner.Generation == 0 || i.Owner != a.owner(i.Owner.Generation) {
+		return false
+	}
+	selected, ok := a.suspensionBackend(i)
+	indep, independent := selected.(worker.IndependentSuspensionBackingEngine)
+	if !ok || !independent || a.hasInFlightCheckpointExportLocked(backing.SnapshotID) || a.hasOtherSandboxSuspensionReferenceLocked(id, backing.SnapshotID) {
+		return false
+	}
+	referenced, refErr := indep.BackingStillReferenced(ctx, i.ID, current.SnapshotID, backing.SnapshotID)
+	if refErr != nil || referenced {
+		return false
+	}
+	return backing.Kind != "imported" || (current.Stage == "remove-intent" || current.Stage == "hibernated") && a.proveSuspensionAbsent(ctx, i)
+}
+
+// Both transitions compare the exact serialized entry, not just its ID. Never
+// overwrite a different graph or another cycle with an earlier projection.
+func (a *Agent) updateBackingRetirementLocked(id string, r *suspensionRecord, idx int, removed bool) error {
 	current, err := a.suspension(id)
-	expected, _ := json.Marshal(*backing)
-	var actual []byte
-	if err == nil && len(current.Backings) != 0 {
-		actual, _ = json.Marshal(current.Backings[len(current.Backings)-1])
+	if err != nil || current.Key != r.Key || current.Digest != r.Digest || current.SnapshotID != r.SnapshotID || idx >= len(current.Backings) {
+		return errors.New("native backing authority changed during retirement")
 	}
-	if err != nil || current.Key != r.Key || current.Digest != r.Digest || string(actual) != string(expected) {
-		return errors.New("backing changed before retirement intent")
+	expected, expectedErr := json.Marshal(r.Backings[idx])
+	actual, actualErr := json.Marshal(current.Backings[idx])
+	if expectedErr != nil || actualErr != nil || !bytes.Equal(actual, expected) {
+		return errors.New("native backing changed during retirement")
 	}
-	current.Backings[len(current.Backings)-1].Retiring = true
 	tx, err := a.journal.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	snapshotID := current.Backings[idx].SnapshotID
+	if removed {
+		if _, err = tx.Exec("UPDATE bindings SET phase='removed' WHERE id=? AND kind='snapshot'", snapshotID); err != nil {
+			return err
+		}
+		current.Backings = slices.Delete(current.Backings, idx, idx+1)
+		if len(current.Backings) == 0 {
+			current.Backings = nil
+		}
+		setSuspensionAuthorityFormat(&current)
+	} else {
+		current.Backings[idx].Retiring = true
+	}
 	if err = putSuspension(tx, id, current); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {
 		return err
 	}
+	if removed {
+		a.releaseAdmission(snapshotID, "snapshot")
+	}
 	*r = current
-	*backing = current.Backings[len(current.Backings)-1]
 	return nil
 }
 
