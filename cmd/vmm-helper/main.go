@@ -64,10 +64,45 @@ func nft(script string) error {
 	return nil
 }
 
+// netOps replaces privileged network operations in unprivileged tests. The
+// surrounding locking, custody checks and policy compilation are unchanged.
+type netOps struct {
+	netnsExists         func(int) (bool, error)
+	vethExists          func(int) (bool, error)
+	netnsIdentity       func(int) (uint64, uint64, error)
+	deleteNetns         func(int) error
+	deleteVeth          func(int) error
+	createHostVeth      func(n int, host string) error
+	configureHostIPv6   func(int) error
+	setupBlankNS        func(n int, host, peer string, vmUID int) error
+	configureSlotNS     func(n int, warm bool, host, peer string, vmUID int, ipv6 bool, script string) error
+	enableRouteLocalnet func(int) error
+	runHostNFT          func(string) error
+	computeDigest       func(state) (string, error)
+	hostAddresses       func() ([]netip.Addr, error)
+}
+
 func (h *authority) hostNFT(script string) error {
 	return h.withHostNFTLock(unix.LOCK_EX, func() error {
+		if h.netOps != nil && h.netOps.runHostNFT != nil {
+			return h.netOps.runHostNFT(script)
+		}
 		return nft(script)
 	})
+}
+
+func (h *authority) computeEnforcementDigest(s state) (string, error) {
+	if h.netOps != nil && h.netOps.computeDigest != nil {
+		return h.netOps.computeDigest(s)
+	}
+	return h.enforcementDigest(s)
+}
+
+func (h *authority) listHostAddresses() ([]netip.Addr, error) {
+	if h.netOps != nil && h.netOps.hostAddresses != nil {
+		return h.netOps.hostAddresses()
+	}
+	return h.hostAddresses()
 }
 
 // inNetworkNamespace runs setup on one pinned thread. Exec inherits that
@@ -153,6 +188,152 @@ func interfaceProbeResult(err error) (bool, error) {
 	return err == nil, err
 }
 
+func (h *authority) netnsExists(n int) (bool, error) {
+	if h.netOps != nil && h.netOps.netnsExists != nil {
+		return h.netOps.netnsExists(n)
+	}
+	_, err := os.Stat("/var/run/netns/" + namespace(n))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (h *authority) vethExists(n int) (bool, error) {
+	if h.netOps != nil && h.netOps.vethExists != nil {
+		return h.netOps.vethExists(n)
+	}
+	return interfaceExists(veth(n))
+}
+
+func (h *authority) netnsIdentity(n int) (uint64, uint64, error) {
+	if h.netOps != nil && h.netOps.netnsIdentity != nil {
+		return h.netOps.netnsIdentity(n)
+	}
+	return namespaceIdentity(n)
+}
+
+func (h *authority) destroySlotNet(n int) error {
+	// Namespace deletion may also asynchronously destroy the veth peer.
+	nsErr := removeNetworkArtifact(func() (bool, error) { return h.netnsExists(n) }, func() error {
+		if h.netOps != nil && h.netOps.deleteNetns != nil {
+			return h.netOps.deleteNetns(n)
+		}
+		return run("ip", "netns", "del", namespace(n))
+	})
+	linkErr := removeNetworkArtifact(func() (bool, error) { return h.vethExists(n) }, func() error {
+		return h.withHostIFLock(unix.LOCK_EX, func() error {
+			if h.netOps != nil && h.netOps.deleteVeth != nil {
+				return h.netOps.deleteVeth(n)
+			}
+			return run("ip", "link", "del", veth(n))
+		})
+	})
+	return errors.Join(nsErr, linkErr)
+}
+
+func (h *authority) createHostVeth(n int, host string) error {
+	return h.withHostIFLock(unix.LOCK_EX, func() error {
+		if h.netOps != nil && h.netOps.createHostVeth != nil {
+			return h.netOps.createHostVeth(n, host)
+		}
+		ns, link := namespace(n), veth(n)
+		return ipBatch(fmt.Sprintf("netns add %s\nlink add %s type veth peer name uplink netns %s\naddr add %s/31 dev %s\nlink set %s up\n", ns, link, ns, host, link, link))
+	})
+}
+
+func (h *authority) configureHostIPv6(n int) error {
+	return h.withHostIFLock(unix.LOCK_EX, func() error {
+		if h.netOps != nil && h.netOps.configureHostIPv6 != nil {
+			return h.netOps.configureHostIPv6(n)
+		}
+		guest6, _, host6, peer6 := slotIPv6(h.config, n)
+		return ipBatch(fmt.Sprintf("-6 addr add %s/127 dev %s\n-6 route add %s via %s dev %s\n", host6, veth(n), netip.PrefixFrom(guest6, 64).Masked(), peer6, veth(n)))
+	})
+}
+
+func writeBlankNetnsBaseline(host, peer string, vmUID int) error {
+	// Keep IPv6 decoding for the mandatory inet deny/log stage, but don't
+	// accept router advertisements, redirects or forward IPv6 by default.
+	for _, scope := range []string{"all", "default"} {
+		for _, key := range []string{"disable_ipv6", "accept_ra", "accept_redirects"} {
+			if err := os.WriteFile("/proc/sys/net/ipv6/conf/"+scope+"/"+key, []byte("0\n"), 0); err != nil {
+				return err
+			}
+		}
+	}
+	if err := ipBatch(fmt.Sprintf("link set lo up\naddr add %s/31 dev uplink\nlink set uplink up\nroute add default via %s\ntuntap add dev tap0 mode tap user %d\naddr add 172.30.0.1/30 dev tap0\nlink set tap0 up\n", peer, host, vmUID)); err != nil {
+		return err
+	}
+	if err := os.WriteFile("/proc/sys/net/ipv6/conf/all/forwarding", []byte("0\n"), 0); err != nil {
+		return err
+	}
+	return os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1\n"), 0)
+}
+
+func (h *authority) setupBlankNS(n int, host, peer string, vmUID int) error {
+	if h.netOps != nil && h.netOps.setupBlankNS != nil {
+		return h.netOps.setupBlankNS(n, host, peer, vmUID)
+	}
+	return inNetworkNamespace(namespace(n), func() error {
+		return writeBlankNetnsBaseline(host, peer, vmUID)
+	})
+}
+
+func (h *authority) createBlankSlotNet(n int) (dev, ino uint64, err error) {
+	host, peer, err := addresses(n)
+	if err != nil {
+		return 0, 0, err
+	}
+	vmUID, err := h.config.VMMUID(n)
+	if err != nil {
+		return 0, 0, err
+	}
+	// Even the first ip batch can fail partway through creating the pair.
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, h.destroySlotNet(n))
+		}
+	}()
+	if err = h.createHostVeth(n, host); err != nil {
+		return 0, 0, err
+	}
+	if err = h.setupBlankNS(n, host, peer, vmUID); err != nil {
+		return 0, 0, err
+	}
+	return h.netnsIdentity(n)
+}
+
+func (h *authority) configureSlotNS(n int, warm bool, host, peer string, vmUID int, ipv6 bool, script string) error {
+	if h.netOps != nil && h.netOps.configureSlotNS != nil {
+		return h.netOps.configureSlotNS(n, warm, host, peer, vmUID, ipv6, script)
+	}
+	return inNetworkNamespace(namespace(n), func() error {
+		if !warm {
+			if err := writeBlankNetnsBaseline(host, peer, vmUID); err != nil {
+				return err
+			}
+		}
+		if ipv6 {
+			_, gateway6, host6, peer6 := slotIPv6(h.config, n)
+			if err := ipBatch(fmt.Sprintf("-6 addr add %s/127 dev uplink\n-6 route add default via %s dev uplink\n-6 addr add %s/64 dev tap0\n", peer6, host6, gateway6)); err != nil {
+				return err
+			}
+			if err := os.WriteFile("/proc/sys/net/ipv6/conf/all/forwarding", []byte("1\n"), 0); err != nil {
+				return err
+			}
+		}
+		return nft(script)
+	})
+}
+
+func (h *authority) enableRouteLocalnet(n int) error {
+	if h.netOps != nil && h.netOps.enableRouteLocalnet != nil {
+		return h.netOps.enableRouteLocalnet(n)
+	}
+	return os.WriteFile("/proc/sys/net/ipv4/conf/"+veth(n)+"/route_localnet", []byte("1\n"), 0)
+}
+
 func (h *authority) down(id string, n int) error {
 	s, err := h.recordFor(id, n)
 	if err != nil {
@@ -162,7 +343,7 @@ func (h *authority) down(id string, n int) error {
 		return err
 	}
 	if s.Receipt.Version == 1 {
-		dev, ino, observeErr := namespaceIdentity(n)
+		dev, ino, observeErr := h.netnsIdentity(n)
 		if observeErr == nil && (s.Receipt.NamespaceInode == 0 || dev != s.Receipt.NamespaceDevice || ino != s.Receipt.NamespaceInode) {
 			return errors.New("namespace identity unavailable or changed; custody retained")
 		}
@@ -180,32 +361,24 @@ func (h *authority) down(id string, n int) error {
 			return err
 		}
 	}
-	// Deleting the namespace also destroys its veth peer asynchronously. Either
-	// artifact may disappear between the existence probe and its delete command.
-	if err = removeNetworkArtifact(func() (bool, error) {
-		_, err := os.Stat("/var/run/netns/" + namespace(n))
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
+	// The CLI tears down synchronously. The daemon strips host NAT and
+	// releases custody first, then registers deletion before unlocking n.
+	if h.teardown == nil {
+		if err = h.destroySlotNet(n); err != nil {
+			return err
 		}
-		return err == nil, err
-	}, func() error { return run("ip", "netns", "del", namespace(n)) }); err != nil {
-		return err
 	}
-	if err = removeNetworkArtifact(func() (bool, error) {
-		return interfaceExists(veth(n))
-	}, func() error {
-		return h.withHostIFLock(unix.LOCK_EX, func() error {
-			return run("ip", "link", "del", veth(n))
-		})
-	}); err != nil {
-		return err
-	}
-	// destroy (nft >= 1.0.8) removes the element/chains and accepts absence,
-	// so retried teardown needs no existence probe.
 	if err = h.hostNFT(hostDownNFTScript(n, veth(n))); err != nil {
 		return err
 	}
-	return h.unlinkSlotState(n)
+	if err = h.unlinkSlotState(n); err != nil || h.teardown == nil {
+		return err
+	}
+	h.teardownWG.Add(1)
+	return h.teardown.Enqueue(n, func() error {
+		defer h.teardownWG.Done()
+		return h.destroySlotNet(n)
+	}, h.netnsPool.Notify)
 }
 
 func down(id string, n int) error { return current.down(id, n) }
@@ -271,6 +444,27 @@ func namespaceNATScript(plan egress.RulesetPlan, host, peer string, published, l
 	return script, nil
 }
 
+// A stale entry is not custody. Only remove a broken pair if we can still
+// identify our own namespace; otherwise the cold path must prove absence.
+func (h *authority) claimWarmSlot(n int) (warmEntry, bool, error) {
+	warm, ok := h.netnsPool.Claim(n)
+	if !ok {
+		return warm, false, nil
+	}
+	dev, ino, err := h.netnsIdentity(n)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return warm, false, err
+	}
+	if err != nil || dev != warm.nsDev || ino != warm.nsIno {
+		return warm, false, nil
+	}
+	present, err := h.vethExists(n)
+	if err != nil || present {
+		return warm, present, err
+	}
+	return warm, false, h.destroySlotNet(n)
+}
+
 func (h *authority) up(id string, n int, published []uint16, input firecracker.NetworkPlan, out io.Writer) (err error) {
 	host, peer, err := addresses(n)
 	if err != nil {
@@ -284,22 +478,13 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return e
 	}
-	if _, e := os.Stat("/var/run/netns/" + namespace(n)); e == nil {
-		return errors.New("namespace already exists outside helper custody")
-	} else if !errors.Is(e, os.ErrNotExist) {
-		return e
-	}
-	if present, e := interfaceExists(veth(n)); e != nil {
-		return e
-	} else if present {
-		return errors.New("veth already exists outside helper custody")
-	}
 	locals := input.HostStoragePorts
 	brokerPorts, err := effectiveBrokerPorts(input.Policy, input.CredentialBrokerPorts)
 	if err != nil {
 		return err
 	}
-	inventory, err := h.hostAddresses()
+	h.teardown.WaitSlot(n)
+	inventory, err := h.listHostAddresses()
 	if err != nil {
 		return err
 	}
@@ -307,10 +492,38 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 	if err != nil {
 		return err
 	}
-	bootID := h.bootID
+	vmUID, err := h.config.VMMUID(n)
+	if err != nil {
+		return err
+	}
+	script, err := namespaceNATScript(plan, host, peer, published, locals, brokerPorts, input.Policy)
+	if err != nil {
+		return err
+	}
+	warm, useWarm, err := h.claimWarmSlot(n)
+	if err != nil {
+		return err
+	}
 	s := state{ID: id, Index: n, Policy: &input.Policy, Restore: input.Restore, HostStoragePorts: locals, CredentialBrokerPorts: brokerPorts, PublishedTCP: published,
-		Receipt: firecracker.NetworkReceipt{Version: 1, Birth: rand.Text(), BootID: bootID, PolicyDigest: input.Policy.Digest, CompilerVersion: plan.CompilerVersion, PlanDigest: plan.Digest, Generation: 1}}
+		Receipt: firecracker.NetworkReceipt{Version: 1, Birth: rand.Text(), BootID: h.bootID, PolicyDigest: input.Policy.Digest, CompilerVersion: plan.CompilerVersion, PlanDigest: plan.Digest, Generation: 1}}
+	if useWarm {
+		s.Receipt.NamespaceDevice, s.Receipt.NamespaceInode = warm.nsDev, warm.nsIno
+	} else {
+		if present, e := h.netnsExists(n); e != nil {
+			return e
+		} else if present {
+			return errors.New("namespace already exists outside helper custody")
+		}
+		if present, e := h.vethExists(n); e != nil {
+			return e
+		} else if present {
+			return errors.New("veth already exists outside helper custody")
+		}
+	}
 	if err = h.reserveSlot(s); err != nil {
+		if useWarm {
+			return errors.Join(err, h.destroySlotNet(n))
+		}
 		return err
 	}
 	defer func() {
@@ -320,75 +533,24 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 			}
 		}
 	}()
-	ns := namespace(n)
-	// Namespace creation and host-side links share one ip process; serialize
-	// host-side veth mutations with LOCK_EX against concurrent hostAddresses() dumps.
-	if err = h.withHostIFLock(unix.LOCK_EX, func() error {
-		return ipBatch(fmt.Sprintf("netns add %s\nlink add %s type veth peer name uplink netns %s\naddr add %s/31 dev %s\nlink set %s up\n", ns, veth(n), ns, host, veth(n), veth(n)))
-	}); err != nil {
-		return err
-	}
-	s.Receipt.NamespaceDevice, s.Receipt.NamespaceInode, err = namespaceIdentity(n)
-	if err != nil {
-		return err
-	}
-	if err = h.save(s); err != nil {
-		return err
+	if !useWarm {
+		if err = h.createHostVeth(n, host); err != nil {
+			return err
+		}
+		s.Receipt.NamespaceDevice, s.Receipt.NamespaceInode, err = h.netnsIdentity(n)
+		if err != nil {
+			return err
+		}
+		if err = h.save(s); err != nil {
+			return err
+		}
 	}
 	if input.Policy.IPv6 {
-		_, _, host6, peer6 := slotIPv6(h.config, n)
-		guest6, _, _, _ := slotIPv6(h.config, n)
-		if err = h.withHostIFLock(unix.LOCK_EX, func() error {
-			return ipBatch(fmt.Sprintf("-6 addr add %s/127 dev %s\n-6 route add %s via %s dev %s\n", host6, veth(n), netip.PrefixFrom(guest6, 64).Masked(), peer6, veth(n)))
-		}); err != nil {
+		if err = h.configureHostIPv6(n); err != nil {
 			return err
 		}
 	}
-	config := h.config
-	vmUID, err := config.VMMUID(n)
-	if err != nil {
-		return err
-	}
-	script, err := namespaceNATScript(plan, host, peer, published, locals, brokerPorts, input.Policy)
-	if err != nil {
-		return err
-	}
-	if err = inNetworkNamespace(ns, func() error {
-		// Keep IPv6 packet decoding available to the mandatory inet deny/log
-		// stage even when this capture has no routed IPv6. No RA/default route
-		// or forwarding permission is inferred from kernel stack availability.
-		for _, scope := range []string{"all", "default"} {
-			if err := os.WriteFile("/proc/sys/net/ipv6/conf/"+scope+"/disable_ipv6", []byte("0\n"), 0); err != nil {
-				return err
-			}
-			if err := os.WriteFile("/proc/sys/net/ipv6/conf/"+scope+"/accept_ra", []byte("0\n"), 0); err != nil {
-				return err
-			}
-			if err := os.WriteFile("/proc/sys/net/ipv6/conf/"+scope+"/accept_redirects", []byte("0\n"), 0); err != nil {
-				return err
-			}
-		}
-		if err := ipBatch(fmt.Sprintf("link set lo up\naddr add %s/31 dev uplink\nlink set uplink up\nroute add default via %s\ntuntap add dev tap0 mode tap user %d\naddr add 172.30.0.1/30 dev tap0\nlink set tap0 up\n", peer, host, vmUID)); err != nil {
-			return err
-		}
-		if input.Policy.IPv6 {
-			_, gateway6, host6, peer6 := slotIPv6(h.config, n)
-			if err := ipBatch(fmt.Sprintf("-6 addr add %s/127 dev uplink\n-6 route add default via %s dev uplink\n-6 addr add %s/64 dev tap0\n", peer6, host6, gateway6)); err != nil {
-				return err
-			}
-		}
-		forwarding6 := "0\n"
-		if input.Policy.IPv6 {
-			forwarding6 = "1\n"
-		}
-		if err := os.WriteFile("/proc/sys/net/ipv6/conf/all/forwarding", []byte(forwarding6), 0); err != nil {
-			return err
-		}
-		if err := os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1\n"), 0); err != nil {
-			return err
-		}
-		return nft(script)
-	}); err != nil {
+	if err = h.configureSlotNS(n, useWarm, host, peer, vmUID, input.Policy.IPv6, script); err != nil {
 		return err
 	}
 	// Serialize host-namespace table commits across concurrent slots.
@@ -396,18 +558,22 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 	// host hook count stays constant at high sandbox density, and vm_<n>
 	// prerouting chains are created only when host-local storage ports exist.
 	if len(locals) > 0 {
-		if err = os.WriteFile("/proc/sys/net/ipv4/conf/"+veth(n)+"/route_localnet", []byte("1\n"), 0); err != nil {
+		if err = h.enableRouteLocalnet(n); err != nil {
 			return err
 		}
 	}
 	if err = h.hostNFT(hostUpNFTScript(n, veth(n), host, locals)); err != nil {
 		return err
 	}
-	s.Receipt.NamespaceDevice, s.Receipt.NamespaceInode, err = namespaceIdentity(n)
+	dev, ino, err := h.netnsIdentity(n)
 	if err != nil {
 		return err
 	}
-	s.Receipt.EnforcementDigest, err = h.enforcementDigest(s)
+	if useWarm && (dev != warm.nsDev || ino != warm.nsIno) {
+		return errors.New("network namespace identity mismatch")
+	}
+	s.Receipt.NamespaceDevice, s.Receipt.NamespaceInode = dev, ino
+	s.Receipt.EnforcementDigest, err = h.computeEnforcementDigest(s)
 	if err != nil {
 		return err
 	}
@@ -419,7 +585,7 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 		address, gateway, _, _ := slotIPv6(h.config, n)
 		guest.IPv6 = &firecracker.GuestIPv6{Address: netip.PrefixFrom(address, 64), Gateway: gateway}
 	}
-	return json.NewEncoder(out).Encode(firecracker.NetworkResult{Namespace: ns, Tap: "tap0", GuestMAC: "06:00:ac:1e:00:02", Guest: guest, Receipt: s.Receipt})
+	return json.NewEncoder(out).Encode(firecracker.NetworkResult{Namespace: namespace(n), Tap: "tap0", GuestMAC: "06:00:ac:1e:00:02", Guest: guest, Receipt: s.Receipt})
 }
 
 // updateNet atomically replaces an existing live slot's egress ruleset and NAT

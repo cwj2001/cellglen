@@ -1,0 +1,404 @@
+package main
+
+import (
+	"io"
+	"maps"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	defaultTeardownWorkers    = 4
+	defaultTeardownQueue      = 256
+	defaultWarmRefillInterval = time.Second
+	warmPoolEnvVar            = "CELLGLEN_VMM_HELPER_WARM_POOL"
+)
+
+type teardownJob struct {
+	slot   int
+	fn     func() error
+	onDone func()
+	done   chan struct{}
+}
+
+// One queue spans all daemon authorities. Workers never take a slot lock:
+// the next owner may already hold it while waiting for deletion to finish.
+type asyncTeardown struct {
+	mu       sync.Mutex
+	inFlight map[int]chan struct{}
+	queue    chan teardownJob
+	closed   bool
+
+	wg        sync.WaitGroup
+	closeOnce sync.Once
+	closeDone chan struct{}
+}
+
+func newAsyncTeardown(workers, queueSize int) *asyncTeardown {
+	t := &asyncTeardown{
+		inFlight:  make(map[int]chan struct{}),
+		queue:     make(chan teardownJob, queueSize),
+		closeDone: make(chan struct{}),
+	}
+	for range workers {
+		t.wg.Go(func() {
+			for job := range t.queue {
+				_ = t.run(job)
+			}
+		})
+	}
+	return t
+}
+
+func (t *asyncTeardown) Enqueue(slot int, fn func() error, onDone func()) error {
+	job := teardownJob{slot: slot, fn: fn, onDone: onDone}
+	if t == nil {
+		return t.run(job)
+	}
+	t.mu.Lock()
+	for prev := t.inFlight[slot]; prev != nil; prev = t.inFlight[slot] {
+		t.mu.Unlock()
+		<-prev
+		t.mu.Lock()
+	}
+	if t.closed {
+		t.mu.Unlock()
+		return t.run(job)
+	}
+	job.done = make(chan struct{})
+	t.inFlight[slot] = job.done
+	select {
+	case t.queue <- job:
+		t.mu.Unlock()
+		return nil
+	default:
+		// Backpressure: do the work here, still tracked by WaitSlot and Close.
+		t.wg.Add(1)
+		t.mu.Unlock()
+		defer t.wg.Done()
+		return t.run(job)
+	}
+}
+
+func (t *asyncTeardown) run(job teardownJob) error {
+	err := job.fn()
+	if job.done != nil {
+		t.finishSlot(job.slot, job.done)
+	}
+	if job.onDone != nil {
+		job.onDone()
+	}
+	return err
+}
+
+func (t *asyncTeardown) finishSlot(slot int, done chan struct{}) {
+	t.mu.Lock()
+	delete(t.inFlight, slot)
+	close(done)
+	t.mu.Unlock()
+}
+
+func (t *asyncTeardown) WaitSlot(slot int) {
+	if t == nil {
+		return
+	}
+	for {
+		t.mu.Lock()
+		done := t.inFlight[slot]
+		t.mu.Unlock()
+		if done == nil {
+			return
+		}
+		<-done
+	}
+}
+
+func (t *asyncTeardown) IsInFlight(slot int) bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.inFlight[slot] != nil
+}
+
+func (t *asyncTeardown) Close(timeout time.Duration) {
+	if t == nil {
+		return
+	}
+	t.closeOnce.Do(func() {
+		t.mu.Lock()
+		t.closed = true
+		close(t.queue)
+		t.mu.Unlock()
+		go func() {
+			t.wg.Wait()
+			close(t.closeDone)
+		}()
+	})
+	if timeout <= 0 {
+		<-t.closeDone
+		return
+	}
+	select {
+	case <-t.closeDone:
+	case <-time.After(timeout):
+	}
+}
+
+func warmPoolWatermark(cfg firecracker.JailConfig) int {
+	if cfg.Slots <= 0 {
+		return 0
+	}
+	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv(warmPoolEnvVar))); err == nil && v >= 0 {
+		return min(v, cfg.Slots)
+	}
+	return min(32, cfg.Slots/4)
+}
+
+type warmEntry struct {
+	slot  int
+	nsDev uint64
+	nsIno uint64
+}
+
+// Only fresh, never-claimed namespaces belong here. Claim permanently
+// transfers ownership to up; down always destroys the network.
+type netnsPool struct {
+	h          *authority
+	lockPolicy func() (io.Closer, error)
+	watermark  int
+	interval   time.Duration
+	wake       chan struct{}
+	stop       chan struct{}
+	refillDone chan struct{}
+
+	mu        sync.Mutex
+	warm      map[int]warmEntry
+	started   bool
+	closed    bool
+	closeOnce sync.Once
+	drained   atomic.Bool
+}
+
+func newNetnsPool(h *authority, lockPolicy func() (io.Closer, error), watermark int, interval time.Duration) *netnsPool {
+	if interval <= 0 {
+		interval = defaultWarmRefillInterval
+	}
+	return &netnsPool{
+		h: h, lockPolicy: lockPolicy, watermark: watermark, interval: interval,
+		wake: make(chan struct{}, 1), stop: make(chan struct{}), refillDone: make(chan struct{}),
+		warm: make(map[int]warmEntry),
+	}
+}
+
+func (p *netnsPool) Start() {
+	if p == nil || p.watermark <= 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.started {
+		return
+	}
+	p.started = true
+	go p.refillLoop()
+}
+
+func (p *netnsPool) Notify() {
+	if p == nil {
+		return
+	}
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (p *netnsPool) Claim(slot int) (warmEntry, bool) {
+	if p == nil {
+		return warmEntry{}, false
+	}
+	p.mu.Lock()
+	entry, ok := p.warm[slot]
+	if ok {
+		delete(p.warm, slot)
+	}
+	wake := ok && !p.closed
+	p.mu.Unlock()
+	if wake {
+		p.Notify()
+	}
+	return entry, ok
+}
+
+func (p *netnsPool) IsDrained() bool { return p == nil || p.drained.Load() }
+
+func (p *netnsPool) Len() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.warm)
+}
+
+func (p *netnsPool) hasWarm(n int) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, ok := p.warm[n]
+	return ok
+}
+
+func (p *netnsPool) isStopped() bool {
+	select {
+	case <-p.stop:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *netnsPool) refillLoop() {
+	defer close(p.refillDone)
+	p.refillOnce()
+	ticker := time.NewTicker(p.interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-p.stop:
+			return
+		case <-p.wake:
+		case <-ticker.C:
+		}
+		p.refillOnce()
+	}
+}
+
+func (h *authority) occupiedSlots() (map[int]bool, error) {
+	entries, err := h.slotEntries()
+	if err != nil {
+		return nil, err
+	}
+	occupied := make(map[int]bool)
+	for _, entry := range entries {
+		if name, ok := strings.CutSuffix(entry.Name(), ".json"); ok {
+			n, err := strconv.Atoi(name)
+			if err != nil {
+				return nil, err
+			}
+			occupied[n] = true
+		}
+	}
+	return occupied, nil
+}
+
+func (h *authority) slotStateAbsent(n int) bool {
+	var st unix.Stat_t
+	return unix.Fstatat(int(h.slots.Fd()), stateName(n), &st, unix.AT_SYMLINK_NOFOLLOW) == unix.ENOENT
+}
+
+func (p *netnsPool) refillOnce() {
+	p.mu.Lock()
+	idle := p.closed || len(p.warm) >= p.watermark
+	p.mu.Unlock()
+	if idle {
+		return
+	}
+	occupied, err := p.h.occupiedSlots()
+	if err != nil {
+		return
+	}
+	for n := 1; n <= p.h.config.Slots; n++ {
+		if p.isStopped() || p.Len() >= p.watermark {
+			return
+		}
+		if occupied[n] || p.hasWarm(n) || p.h.teardown.IsInFlight(n) {
+			continue
+		}
+		if _, stopPass := p.warmOne(n); stopPass {
+			return
+		}
+	}
+}
+
+func (p *netnsPool) warmOne(n int) (warmed, stopPass bool) {
+	policyLock, err := p.lockPolicy()
+	if err != nil {
+		return false, true
+	}
+	defer policyLock.Close()
+	unlock, ok, err := p.h.tryLockSlot(n)
+	if err != nil || !ok {
+		return false, false
+	}
+	defer unlock()
+	if p.isStopped() {
+		return false, true
+	}
+	// The directory scan was only a hint. Check custody under the slot lock.
+	if p.h.teardown.IsInFlight(n) || !p.h.slotStateAbsent(n) || p.hasWarm(n) {
+		return false, false
+	}
+	if present, err := p.h.netnsExists(n); err != nil || present {
+		return false, err != nil
+	}
+	if present, err := p.h.vethExists(n); err != nil || present {
+		return false, err != nil
+	}
+	dev, ino, err := p.h.createBlankSlotNet(n)
+	if err != nil {
+		return false, true
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		_ = p.h.destroySlotNet(n)
+		return false, true
+	}
+	p.warm[n] = warmEntry{slot: n, nsDev: dev, nsIno: ino}
+	p.mu.Unlock()
+	return true, false
+}
+
+func (p *netnsPool) Close() {
+	if p == nil {
+		return
+	}
+	p.closeOnce.Do(func() {
+		defer p.drained.Store(true)
+		p.mu.Lock()
+		p.closed = true
+		started := p.started
+		close(p.stop)
+		p.mu.Unlock()
+		if started {
+			<-p.refillDone
+		}
+
+		// Snapshot keys only: an up already holding a slot lock must still
+		// be able to claim its entry before we acquire that same lock.
+		p.mu.Lock()
+		slots := slices.Sorted(maps.Keys(p.warm))
+		p.mu.Unlock()
+		for _, n := range slots {
+			unlock, err := p.h.lockSlot(n)
+			entry, ok := p.Claim(n)
+			if err != nil {
+				continue
+			}
+			if ok && p.h.slotStateAbsent(n) {
+				dev, ino, err := p.h.netnsIdentity(n)
+				if err == nil && dev == entry.nsDev && ino == entry.nsIno {
+					_ = p.h.destroySlotNet(n)
+				}
+			}
+			unlock()
+		}
+	})
+}

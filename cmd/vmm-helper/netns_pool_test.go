@@ -1,0 +1,774 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+)
+
+// Only the kernel-facing operations are fake. Slot files, flocks, policy
+// compilation, receipts and the daemon socket use the production paths.
+type fakeSlotNetwork struct {
+	mu     sync.Mutex
+	next   uint64
+	ns     map[int]uint64
+	links  map[int]bool
+	events []string
+}
+
+func newFakeSlotNetwork() *fakeSlotNetwork {
+	return &fakeSlotNetwork{ns: make(map[int]uint64), links: make(map[int]bool)}
+}
+
+func (f *fakeSlotNetwork) event(name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, name)
+	return nil
+}
+
+func (f *fakeSlotNetwork) checkEvents(t *testing.T, want ...string) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !slices.Equal(f.events, want) {
+		t.Fatalf("network events = %q, want %q", f.events, want)
+	}
+	f.events = nil
+}
+
+func (f *fakeSlotNetwork) ops() *netOps {
+	return &netOps{
+		netnsExists: func(n int) (bool, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return f.ns[n] != 0, nil
+		},
+		vethExists: func(n int) (bool, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return f.links[n], nil
+		},
+		netnsIdentity: func(n int) (uint64, uint64, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.ns[n] == 0 {
+				return 0, 0, os.ErrNotExist
+			}
+			return 7, f.ns[n], nil
+		},
+		createHostVeth: func(n int, host string) error {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.ns[n] != 0 || f.links[n] {
+				return os.ErrExist
+			}
+			f.next++
+			f.ns[n], f.links[n] = f.next, true
+			f.events = append(f.events, fmt.Sprintf("create:%d", n))
+			return nil
+		},
+		deleteNetns: func(n int) error {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			delete(f.ns, n)
+			f.events = append(f.events, fmt.Sprintf("delns:%d", n))
+			return nil
+		},
+		deleteVeth: func(n int) error {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			delete(f.links, n)
+			f.events = append(f.events, fmt.Sprintf("dellink:%d", n))
+			return nil
+		},
+		setupBlankNS:      func(n int, host, peer string, uid int) error { return f.event("baseline") },
+		configureHostIPv6: func(n int) error { return f.event("host6") },
+		configureSlotNS: func(n int, warm bool, host, peer string, uid int, ipv6 bool, script string) error {
+			if !strings.Contains(script, "cellglen_egress") || !strings.Contains(script, "cellglen_vmm") {
+				return errors.New("missing namespace policy or NAT")
+			}
+			return f.event(fmt.Sprintf("configure:warm=%t,ipv6=%t", warm, ipv6))
+		},
+		enableRouteLocalnet: func(n int) error { return f.event("localnet") },
+		runHostNFT:          func(script string) error { return f.event(script) },
+		computeDigest:       func(s state) (string, error) { return strings.Repeat("d", 64), nil },
+		hostAddresses: func() ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("192.0.2.10")}, nil
+		},
+	}
+}
+
+func (f *fakeSlotNetwork) open(dir string) (*authority, error) {
+	slots, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	cfg := testDaemonConfig(os.Geteuid())
+	cfg.Slots = 8
+	return &authority{config: cfg, slots: slots, gid: os.Getegid(), bootID: "00112233-4455-6677-8899-aabbccddeeff",
+		slotFileCheck: allowSlotFile, netOps: f.ops()}, nil
+}
+
+func slotNetworkFixture(t *testing.T) (*authority, *fakeSlotNetwork) {
+	t.Helper()
+	f := newFakeSlotNetwork()
+	h, err := f.open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.close)
+	return h, f
+}
+
+func testWarmPool(h *authority, watermark int) *netnsPool {
+	h.netnsPool = newNetnsPool(h, func() (io.Closer, error) {
+		return unprivLockPolicy(filepath.Join(h.slots.Name(), "policy"), false)
+	}, watermark, time.Hour)
+	return h.netnsPool
+}
+
+func TestWarmPoolWatermark(t *testing.T) {
+	for _, tc := range []struct {
+		slots int
+		env   string
+		want  int
+	}{{3, "", 0}, {15, "", 3}, {512, "", 32}, {8, "-1", 2}, {8, "invalid", 2}, {8, "5", 5}, {8, "99", 8}, {8, "0", 0}} {
+		t.Setenv(warmPoolEnvVar, tc.env)
+		if got := warmPoolWatermark(firecracker.JailConfig{Slots: tc.slots}); got != tc.want {
+			t.Errorf("slots=%d env=%q: got %d, want %d", tc.slots, tc.env, got, tc.want)
+		}
+	}
+	t.Setenv(warmPoolEnvVar, "0")
+	h, f := slotNetworkFixture(t)
+	p := testWarmPool(h, warmPoolWatermark(h.config))
+	p.Start()
+	p.Notify()
+	p.Close()
+	f.checkEvents(t)
+}
+
+func TestWarmPoolRefillAndDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, f := slotNetworkFixture(t)
+		if err := h.save(state{ID: "occupied", Index: 1}); err != nil {
+			t.Fatal(err)
+		}
+		h.teardown = newAsyncTeardown(1, 1)
+		defer h.teardown.Close(0)
+		block := make(chan struct{})
+		defer close(block)
+		if err := h.teardown.Enqueue(2, func() error { <-block; return nil }, nil); err != nil {
+			t.Fatal(err)
+		}
+		f.ns[3], f.links[4] = 99, true
+		p := testWarmPool(h, 2)
+		p.Start()
+		p.Start()
+		synctest.Wait()
+		f.checkEvents(t, "create:5", "baseline", "create:6", "baseline")
+		if e, ok := p.Claim(5); !ok || e.slot != 5 || e.nsDev != 7 || e.nsIno != 1 {
+			t.Fatalf("claim = %+v, %t", e, ok)
+		}
+		synctest.Wait()
+		f.checkEvents(t, "create:7", "baseline")
+		if p.Len() != 2 || !p.hasWarm(6) || !p.hasWarm(7) {
+			t.Fatal("did not replenish the next free slot")
+		}
+		p.Close()
+		p.Close()
+		f.checkEvents(t, "delns:6", "dellink:6", "delns:7", "dellink:7")
+		if !p.IsDrained() || p.Len() != 0 || f.ns[3] != 99 || !f.links[4] || f.ns[5] != 1 {
+			t.Fatal("drain crossed custody or left warm entries")
+		}
+	})
+}
+
+func TestWarmPoolBackoffAndIdle(t *testing.T) {
+	h, f := slotNetworkFixture(t)
+	p := testWarmPool(h, 1)
+	attempts := 0
+	lock := p.lockPolicy
+	p.lockPolicy = func() (io.Closer, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, errors.New("policy busy")
+		}
+		return lock()
+	}
+	p.refillOnce()
+	if attempts != 1 || p.Len() != 0 {
+		t.Fatal("policy contention did not stop refill")
+	}
+	setup := h.netOps.setupBlankNS
+	h.netOps.setupBlankNS = func(int, string, string, int) error { return io.ErrUnexpectedEOF }
+	p.refillOnce()
+	f.checkEvents(t, "create:1", "delns:1", "dellink:1")
+	h.netOps.setupBlankNS = setup
+	p.refillOnce()
+	p.refillOnce()
+	if attempts != 3 || !p.hasWarm(1) {
+		t.Fatalf("idle pool acquired policy lock or refill failed: %d attempts", attempts)
+	}
+}
+
+func TestWarmPoolCloseDuringCreation(t *testing.T) {
+	h, f := slotNetworkFixture(t)
+	p := testWarmPool(h, 2)
+	started, resume := make(chan struct{}), make(chan struct{})
+	h.netOps.setupBlankNS = func(int, string, string, int) error {
+		close(started)
+		<-resume
+		return nil
+	}
+	p.Start()
+	<-started
+	go p.Close()
+	<-p.stop
+	close(resume)
+	p.Close()
+	if !p.IsDrained() || p.Len() != 0 || len(f.ns)+len(f.links) != 0 {
+		t.Fatal("refill published or leaked a namespace after close")
+	}
+}
+
+func TestWarmPoolCloseRespectsClaimsAndCustody(t *testing.T) {
+	h, f := slotNetworkFixture(t)
+	p := testWarmPool(h, 3)
+	p.refillOnce()
+	unlock, err := h.lockSlot(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	f.ns[2] = 99
+	if err := h.save(state{ID: "external", Index: 3}); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { p.Close(); close(done) }()
+	<-p.stop
+	_, claimed := p.Claim(1)
+	unlock()
+	<-done
+	if !claimed || p.Len() != 0 || f.ns[1] != 1 || f.ns[2] != 99 || f.ns[3] != 3 {
+		t.Fatalf("drain lost a claim or destroyed an unowned namespace: %v", f.ns)
+	}
+}
+
+func TestTryLockSlotSkipsBothKindsOfContention(t *testing.T) {
+	h, f := slotNetworkFixture(t)
+	other, err := f.open(h.slots.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.close()
+	unlock, err := h.lockSlot(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	for _, contender := range []*authority{h, other} {
+		if release, ok, err := contender.tryLockSlot(1); release != nil || ok || err != nil {
+			t.Fatalf("busy slot: acquired=%t err=%v", ok, err)
+		}
+	}
+	unlock()
+	release, ok, err := other.tryLockSlot(1)
+	if err != nil || !ok {
+		t.Fatalf("free slot: acquired=%t err=%v", ok, err)
+	}
+	release()
+	release()
+	if _, ok, err := h.tryLockSlot(0); ok || err == nil {
+		t.Fatal("accepted invalid slot")
+	}
+}
+
+func TestTeardownBackpressureAndClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := newAsyncTeardown(1, 1)
+		defer q.Close(0)
+		block := make(chan struct{})
+		release := sync.OnceFunc(func() { close(block) })
+		defer release()
+		var finished []int
+		for _, n := range []int{1, 2} {
+			err := q.Enqueue(n, func() error { <-block; return nil }, func() {
+				if q.IsInFlight(n) {
+					t.Errorf("slot %d still in flight at completion", n)
+				}
+				finished = append(finished, n)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait() // One blocked worker and then one queued job.
+		}
+		inline := errors.New("inline failure")
+		if err := q.Enqueue(3, func() error {
+			if !q.IsInFlight(3) {
+				t.Error("inline teardown not registered")
+			}
+			return inline
+		}, func() { finished = append(finished, 3) }); err != inline || q.IsInFlight(3) || !slices.Equal(finished, []int{3}) {
+			t.Fatalf("backpressure: err=%v, finished=%v", err, finished)
+		}
+		next := make(chan error, 1)
+		go func() { next <- q.Enqueue(1, func() error { return inline }, nil) }()
+		synctest.Wait()
+		if len(next) != 0 {
+			t.Fatal("second teardown bypassed a pending teardown for the same slot")
+		}
+		q.Close(time.Second) // Bounded even while the worker is blocked.
+		release()
+		q.Close(0)
+		if err := <-next; err != inline || !slices.Equal(finished, []int{3, 1, 2}) {
+			t.Fatalf("drain: err=%v, finished=%v", err, finished)
+		}
+		for _, closed := range []*asyncTeardown{q, nil} {
+			called := false
+			err := closed.Enqueue(1, func() error { return inline }, func() { called = true })
+			if err != inline || !called || closed.IsInFlight(1) {
+				t.Fatalf("synchronous teardown: err=%v, onDone=%t", err, called)
+			}
+		}
+	})
+}
+
+func slotPlan(t *testing.T, h *authority, storage ...firecracker.StorageEndpoint) firecracker.NetworkPlan {
+	t.Helper()
+	inventory, err := h.listHostAddresses()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := prepareNetwork(h.config, 1, firecracker.NetworkRequest{Storage: storage}, inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return plan
+}
+
+func upSlot(h *authority, id string, plan firecracker.NetworkPlan, out io.Writer) error {
+	unlock, err := h.lockSlot(1)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return h.up(id, 1, nil, plan, out)
+}
+
+func downSlot(h *authority, id string) error {
+	return h.withID(id, 1, func(s state) error { return h.down(s.ID, s.Index) })
+}
+
+func TestWarmUpAndFreshRefill(t *testing.T) {
+	for _, ipv6 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ipv6=%t", ipv6), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h, f := slotNetworkFixture(t)
+				h.config.Slots = 1
+				h.config.Egress.Infrastructure = []egress.Rule{endpointRule("172.30.0.1", 8443), endpointRule("127.0.0.1", 8443)}
+				if ipv6 {
+					h.config.Egress.IPv6.Enabled = true
+					h.config.NetworkIPv6 = &firecracker.RoutedIPv6{GuestPrefix: netip.MustParsePrefix("2001:db8:100::/48"), UplinkPrefix: netip.MustParsePrefix("2001:db8:200::/112")}
+				}
+				h.teardown = newAsyncTeardown(1, 1)
+				defer h.teardown.Close(0)
+				p := testWarmPool(h, 1)
+				p.Start()
+				defer p.Close()
+				synctest.Wait()
+				f.checkEvents(t, "create:1", "baseline")
+				plan := slotPlan(t, h, firecracker.StorageEndpoint{Address: "host", Port: 8443})
+				var out bytes.Buffer
+				if err := upSlot(h, "tenant", plan, &out); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				var result firecracker.NetworkResult
+				if err := json.Unmarshal(out.Bytes(), &result); err != nil || result.Receipt.Validate() != nil || result.Guest.Validate(1, plan.Policy) != nil || result.Namespace != "cgvm-1" || result.Tap != "tap0" || result.GuestMAC != "06:00:ac:1e:00:02" {
+					t.Fatalf("invalid network result: %s (%v)", out.Bytes(), err)
+				}
+				s, err := h.recordFor("tenant", 1)
+				if err != nil || s.Receipt != result.Receipt || s.Receipt.NamespaceDevice != 7 || s.Receipt.NamespaceInode != 1 || p.Len() != 0 {
+					t.Fatalf("bad claim or receipt: %+v, %v", s.Receipt, err)
+				}
+				want := []string{fmt.Sprintf("configure:warm=true,ipv6=%t", ipv6), "localnet", hostUpNFTScript(1, "cgv1", "10.200.0.2", []uint16{8443})}
+				if ipv6 {
+					want = append([]string{"host6"}, want...)
+				}
+				f.checkEvents(t, want...)
+				// Finish deletion after down releases the slot so the wakeup
+				// can refill immediately, without waiting for a ticker pass.
+				block := make(chan struct{})
+				remove := h.netOps.deleteNetns
+				h.netOps.deleteNetns = func(n int) error { <-block; return remove(n) }
+				err = downSlot(h, "tenant")
+				close(block)
+				if err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				f.checkEvents(t, hostDownNFTScript(1, "cgv1"), "delns:1", "dellink:1", "create:1", "baseline")
+				if !p.hasWarm(1) || f.ns[1] == 0 || f.ns[1] == s.Receipt.NamespaceInode {
+					t.Fatal("claimed network was reused or not replenished")
+				}
+			})
+		})
+	}
+}
+
+func TestWarmUpFallbackAndCustody(t *testing.T) {
+	for _, tc := range []string{"vanished", "lost link", "foreign namespace", "foreign link", "duplicate id", "bad plan", "configure failed", "changed during up"} {
+		t.Run(tc, func(t *testing.T) {
+			h, f := slotNetworkFixture(t)
+			p := testWarmPool(h, 1)
+			p.refillOnce()
+			f.checkEvents(t, "create:1", "baseline")
+			plan := slotPlan(t, h)
+			var wantErr string
+			switch tc {
+			case "vanished":
+				delete(f.ns, 1)
+				delete(f.links, 1)
+			case "lost link":
+				delete(f.links, 1)
+			case "foreign namespace":
+				f.ns[1] = 99
+				wantErr = "namespace already exists outside helper custody"
+			case "foreign link":
+				delete(f.ns, 1)
+				wantErr = "veth already exists outside helper custody"
+			case "duplicate id":
+				if err := h.save(state{ID: "tenant", Index: 2}); err != nil {
+					t.Fatal(err)
+				}
+				wantErr = "id already owns a slot"
+			case "bad plan":
+				plan.HostStoragePorts = []uint16{1234}
+				wantErr = "storage translation exceeds captured policy"
+			case "configure failed", "changed during up":
+				wantErr = "network namespace identity mismatch"
+				if tc == "configure failed" {
+					wantErr = "configure failed"
+				}
+				h.netOps.configureSlotNS = func(int, bool, string, string, int, bool, string) error {
+					if tc == "configure failed" {
+						return errors.New("configure failed")
+					}
+					f.ns[1] = 99
+					return nil
+				}
+			}
+			err := upSlot(h, "tenant", plan, io.Discard)
+			if (err == nil) != (wantErr == "") || err != nil && !strings.Contains(err.Error(), wantErr) {
+				t.Fatalf("up: %v, want %q", err, wantErr)
+			}
+			switch tc {
+			case "vanished", "lost link":
+				want := []string{"create:1", "configure:warm=false,ipv6=false", hostUpNFTScript(1, "cgv1", "10.200.0.2", nil)}
+				if tc == "lost link" {
+					want = append([]string{"delns:1"}, want...)
+				}
+				f.checkEvents(t, want...)
+				s, err := h.recordFor("tenant", 1)
+				if err != nil || s.Receipt.NamespaceInode != 2 {
+					t.Fatalf("cold fallback: %+v, %v", s.Receipt, err)
+				}
+			case "bad plan":
+				if !p.hasWarm(1) {
+					t.Fatal("invalid input consumed a blank namespace")
+				}
+			case "duplicate id", "configure failed":
+				if p.Len() != 0 || f.ns[1] != 0 || f.links[1] || !h.slotStateAbsent(1) {
+					t.Fatal("failed up leaked a claimed network")
+				}
+			case "foreign link":
+				f.checkEvents(t)
+			default:
+				if f.ns[1] != 99 || !f.links[1] {
+					t.Fatal("touched a foreign network")
+				}
+			}
+		})
+	}
+}
+
+func TestWarmClaimProbeErrors(t *testing.T) {
+	for _, step := range []string{"identity", "link", "cleanup"} {
+		t.Run(step, func(t *testing.T) {
+			h, f := slotNetworkFixture(t)
+			p := testWarmPool(h, 1)
+			p.refillOnce()
+			failed := errors.New(step)
+			switch step {
+			case "identity":
+				h.netOps.netnsIdentity = func(int) (uint64, uint64, error) { return 0, 0, failed }
+			case "link":
+				h.netOps.vethExists = func(int) (bool, error) { return false, failed }
+			case "cleanup":
+				delete(f.links, 1)
+				h.netOps.deleteNetns = func(int) error { return failed }
+			}
+			if err := upSlot(h, "tenant", slotPlan(t, h), io.Discard); !errors.Is(err, failed) || !h.slotStateAbsent(1) || f.ns[1] != 1 {
+				t.Fatalf("failed probe or cleanup allowed a cold create: %v", err)
+			}
+		})
+	}
+}
+
+func TestCLIDownIsSynchronous(t *testing.T) {
+	h, f := slotNetworkFixture(t)
+	if err := upSlot(h, "cli", slotPlan(t, h), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if err := downSlot(h, "cli"); err != nil {
+		t.Fatal(err)
+	}
+	f.checkEvents(t, "create:1", "configure:warm=false,ipv6=false", hostUpNFTScript(1, "cgv1", "10.200.0.2", nil),
+		"delns:1", "dellink:1", hostDownNFTScript(1, "cgv1"))
+	if !h.slotStateAbsent(1) {
+		t.Fatal("CLI left slot state behind")
+	}
+}
+
+func TestAsyncDownAndImmediateUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, f := slotNetworkFixture(t)
+		h.teardown = newAsyncTeardown(1, 1)
+		defer h.teardown.Close(0)
+		plan := slotPlan(t, h)
+		if err := upSlot(h, "first", plan, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		f.checkEvents(t, "create:1", "configure:warm=false,ipv6=false", hostUpNFTScript(1, "cgv1", "10.200.0.2", nil))
+		hostNFT := h.netOps.runHostNFT
+		h.netOps.runHostNFT = func(string) error { return io.ErrUnexpectedEOF }
+		if err := downSlot(h, "first"); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("NAT failure: %v", err)
+		}
+		if _, err := h.load(1); err != nil || h.teardown.IsInFlight(1) {
+			t.Fatalf("lost custody on failed NAT removal: %v", err)
+		}
+		h.netOps.runHostNFT = hostNFT
+		block := make(chan struct{})
+		release := sync.OnceFunc(func() { close(block) })
+		defer release()
+		remove := h.netOps.deleteNetns
+		h.netOps.deleteNetns = func(n int) error { <-block; return remove(n) }
+		if err := downSlot(h, "first"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.load(1); !errors.Is(err, os.ErrNotExist) || !h.teardown.IsInFlight(1) {
+			t.Fatalf("slot not freed while deletion pending: %v", err)
+		}
+		f.checkEvents(t, hostDownNFTScript(1, "cgv1"))
+		up := make(chan error, 1)
+		go func() { up <- upSlot(h, "second", plan, io.Discard) }()
+		synctest.Wait()
+		if len(up) != 0 {
+			t.Fatal("up returned before previous network was destroyed")
+		}
+		release()
+		if err := <-up; err != nil {
+			t.Fatal(err)
+		}
+		f.checkEvents(t, "delns:1", "dellink:1", "create:1", "configure:warm=false,ipv6=false", hostUpNFTScript(1, "cgv1", "10.200.0.2", nil))
+	})
+}
+
+type trackedPolicyLock struct {
+	io.Closer
+	active *atomic.Int32
+}
+
+func (l trackedPolicyLock) Close() error {
+	err := l.Closer.Close()
+	l.active.Add(-1)
+	return err
+}
+
+func waitForNetwork(t *testing.T, ready func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !ready() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for network lifecycle transition")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestDaemonWarmPoolReloadAndShutdown(t *testing.T) {
+	t.Setenv(warmPoolEnvVar, "2")
+	policyPath := filepath.Join(t.TempDir(), "policy.json")
+	atomicWriteFile(t, policyPath, []byte(`{"gen":1}`))
+	slots := t.TempDir()
+	f := newFakeSlotNetwork()
+	d := newDaemonServer(filepath.Join(shortSocketDir(t), "d.sock"), policyPath, nil)
+	d.warmPoolEnabled, d.warmPoolInterval = true, time.Hour
+	d.chownSocket = nil
+	var active atomic.Int32
+	d.lockPolicy = func(path string) (io.Closer, error) {
+		lock, err := unprivLockPolicy(path, false)
+		if err != nil {
+			return nil, err
+		}
+		active.Add(1)
+		return trackedPolicyLock{lock, &active}, nil
+	}
+	allowDelete := make(chan struct{}, 2)
+	d.openAuth = func(*pidfdReaper) (*authority, error) {
+		h, err := f.open(slots)
+		if err != nil {
+			return nil, err
+		}
+		remove := h.netOps.deleteNetns
+		h.netOps.deleteNetns = func(n int) error {
+			if n == 3 {
+				<-allowDelete
+			}
+			return remove(n)
+		}
+		return h, nil
+	}
+	ln, dev, ino, err := bindDaemonSocket(d.socketPath, os.Getegid(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlinkOwnedSocket(d.socketPath, dev, ino)
+	d.teardown = newAsyncTeardown(1, 2)
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		if err := d.serve(ctx, ln); err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	}()
+	defer func() { cancel(); close(allowDelete); <-stopped }()
+	rpc := func(verb string, args []string, input []byte) {
+		t.Helper()
+		resp, out, err := rawDaemonRPC(d.socketPath, verb, args, input)
+		if err != nil || !resp.OK || verb == "list" && strings.TrimSpace(string(out)) != "[]" {
+			t.Fatalf("%s: %+v %q, %v", verb, resp, out, err)
+		}
+	}
+	populated := func() *authority {
+		t.Helper()
+		d.mu.Lock()
+		h := d.cached.auth
+		d.mu.Unlock()
+		p := h.netnsPool
+		waitForNetwork(t, func() bool { return p.Len() == 2 && active.Load() == 0 })
+		if !p.hasWarm(1) || !p.hasWarm(2) {
+			t.Fatal("pool did not warm lowest slots")
+		}
+		entries, err := os.ReadDir(slots)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".lock") {
+				t.Fatalf("warm slot left a custody record: %s", e.Name())
+			}
+		}
+		return h
+	}
+	rpc("list", nil, nil)
+	h := populated()
+	f.checkEvents(t, "create:1", "baseline", "create:2", "baseline")
+	lock, err := unprivLockPolicy(policyPath, true)
+	if err != nil {
+		t.Fatalf("idle pool blocked policy-apply: %v", err)
+	}
+	atomicWriteFile(t, policyPath, []byte(`{"gen":2}`))
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rpc("list", nil, nil)
+	if !h.netnsPool.IsDrained() {
+		t.Fatal("new policy published before old pool drained")
+	}
+	h = populated()
+	f.checkEvents(t, "delns:1", "dellink:1", "delns:2", "dellink:2", "create:1", "baseline", "create:2", "baseline")
+
+	// Keep slot 3's async deletion pending through both types of eviction.
+	args := []string{"--id", "tenant", "--slot", "3"}
+	input, err := json.Marshal(slotPlan(t, h))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, shutdown := range []bool{false, true} {
+		rpc("net-up", args, input)
+		rpc("net-down", args, nil)
+		rpc("list", nil, nil)
+		done := stopped
+		if shutdown {
+			cancel()
+		} else {
+			done = make(chan struct{})
+			go func() { d.reloadOnSIGHUP(); close(done) }()
+		}
+		waitForNetwork(t, h.netnsPool.IsDrained)
+		if _, err := h.slots.Stat(); err != nil || !d.teardown.IsInFlight(3) {
+			t.Fatalf("authority closed before teardown finished: %v", err)
+		}
+		allowDelete <- struct{}{}
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("eviction did not complete")
+		}
+		if _, err := h.slots.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("retired authority left slots open: %v", err)
+		}
+		if !shutdown {
+			h = populated()
+		}
+	}
+	if len(f.ns)+len(f.links) != 0 || d.teardown.IsInFlight(3) {
+		t.Fatalf("shutdown left namespaces=%v links=%v", f.ns, f.links)
+	}
+	if err := d.teardown.Enqueue(3, func() error { return io.ErrClosedPipe }, nil); err != io.ErrClosedPipe {
+		t.Fatal("shutdown left the teardown queue open")
+	}
+}
+
+func TestBlankSlotFailureRemovesPartialNetwork(t *testing.T) {
+	for _, step := range []string{"batch", "baseline", "identity"} {
+		t.Run(step, func(t *testing.T) {
+			h, f := slotNetworkFixture(t)
+			failed := errors.New(step)
+			switch step {
+			case "batch":
+				create := h.netOps.createHostVeth
+				h.netOps.createHostVeth = func(n int, host string) error { return errors.Join(create(n, host), failed) }
+			case "baseline":
+				h.netOps.setupBlankNS = func(int, string, string, int) error { return failed }
+			case "identity":
+				h.netOps.netnsIdentity = func(int) (uint64, uint64, error) { return 0, 0, failed }
+			}
+			if _, _, err := h.createBlankSlotNet(1); !errors.Is(err, failed) || len(f.ns)+len(f.links) != 0 {
+				t.Fatalf("creation error=%v, leftover namespaces=%v links=%v", err, f.ns, f.links)
+			}
+		})
+	}
+}

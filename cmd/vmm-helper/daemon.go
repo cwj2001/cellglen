@@ -96,6 +96,10 @@ type daemonServer struct {
 	policyPath string
 	reaper     *pidfdReaper
 
+	teardown         *asyncTeardown
+	warmPoolEnabled  bool
+	warmPoolInterval time.Duration
+
 	// Overridable only in unit tests; production always uses strict root defaults.
 	lockPolicy  func(path string) (io.Closer, error)
 	openAuth    func(reaper *pidfdReaper) (*authority, error)
@@ -183,6 +187,9 @@ func (d *daemonServer) acquireAuthority() (*cachedAuthority, error) {
 	if err != nil {
 		return nil, err
 	}
+	if d.teardown != nil && fresh.teardown == nil {
+		fresh.teardown = d.teardown
+	}
 	// Pin exact opened artifact file stamps via fstat so atomic replacements
 	// (e.g., `cellglen artifacts fetch`) trigger live reload on the next RPC.
 	entry := &cachedAuthority{
@@ -212,16 +219,35 @@ func (d *daemonServer) acquireAuthority() (*cachedAuthority, error) {
 	var toClose *authority
 	var updateSocketGID int
 
-	d.mu.Lock()
-	if d.cached != nil && d.cached.stamp == entry.stamp &&
-		d.cached.hasBinaryStamp == entry.hasBinaryStamp && d.cached.binaryStamp == entry.binaryStamp &&
-		d.cached.hasKernelStamp == entry.hasKernelStamp && d.cached.kernelStamp == entry.kernelStamp {
-		// Another goroutine raced and loaded the exact same policy + artifact generation first.
-		existing := d.cached
-		existing.refs++
+	// Never publish a replacement while the previous generation still owns
+	// blank namespaces. Draining can wait on slot locks, so recheck the cache
+	// after dropping d.mu: a competing loader may have won the swap.
+	for {
+		d.mu.Lock()
+		old := d.cached
+		if old != nil && old.stamp == entry.stamp &&
+			old.hasBinaryStamp == entry.hasBinaryStamp && old.binaryStamp == entry.binaryStamp &&
+			old.hasKernelStamp == entry.hasKernelStamp && old.kernelStamp == entry.kernelStamp {
+			old.refs++
+			d.mu.Unlock()
+			fresh.close()
+			return old, nil
+		}
+		if old == nil || old.auth == nil || old.auth.netnsPool.IsDrained() {
+			break
+		}
+		pool := old.auth.netnsPool
 		d.mu.Unlock()
-		fresh.close()
-		return existing, nil
+		pool.Close()
+	}
+	var newPool *netnsPool
+	if d.warmPoolEnabled && fresh.netnsPool == nil {
+		if watermark := warmPoolWatermark(fresh.config); watermark > 0 {
+			newPool = newNetnsPool(fresh, func() (io.Closer, error) {
+				return d.lockPolicy(d.policyPath)
+			}, watermark, d.warmPoolInterval)
+			fresh.netnsPool = newPool
+		}
 	}
 	old := d.cached
 	d.cached = entry
@@ -240,6 +266,7 @@ func (d *daemonServer) acquireAuthority() (*cachedAuthority, error) {
 	if toClose != nil {
 		toClose.close()
 	}
+	newPool.Start()
 	if updateSocketGID > 0 && d.chownSocket != nil && d.socketPath != "" {
 		if d.chownSocket(d.socketPath, 0, updateSocketGID) == nil {
 			d.mu.Lock()
@@ -274,6 +301,12 @@ func (d *daemonServer) releaseAuthority(entry *cachedAuthority) {
 func (d *daemonServer) evictIdleAuthority() {
 	var toClose *authority
 	d.mu.Lock()
+	for d.cached != nil && d.cached.auth != nil && !d.cached.auth.netnsPool.IsDrained() {
+		pool := d.cached.auth.netnsPool
+		d.mu.Unlock()
+		pool.Close()
+		d.mu.Lock()
+	}
 	if d.cached != nil {
 		old := d.cached
 		d.cached = nil
@@ -453,6 +486,7 @@ func (d *daemonServer) serve(ctx context.Context, ln *net.UnixListener) error {
 	case <-time.After(daemonShutdownTimeout):
 	}
 	d.evictIdleAuthority()
+	d.teardown.Close(daemonShutdownTimeout)
 	return nil
 }
 
@@ -568,6 +602,9 @@ func runDaemon(args []string) error {
 	defer reaper.Close()
 
 	srv := newDaemonServer(*socketPath, jailConfigPath, reaper)
+	srv.teardown = newAsyncTeardown(defaultTeardownWorkers, defaultTeardownQueue)
+	defer srv.teardown.Close(daemonShutdownTimeout)
+	srv.warmPoolEnabled = true
 
 	// Validate initial policy and learn nodeGID under a brief LOCK_SH (released
 	// before entering the accept loop so policy-apply works when idle).
@@ -598,7 +635,9 @@ func runDaemon(args []string) error {
 	hupCh := make(chan os.Signal, 1)
 	signal.Notify(hupCh, syscall.SIGHUP)
 	defer signal.Stop(hupCh)
-	go func() {
+	// Include a concurrent reload in the shutdown drain so it cannot start
+	// a new pool after the final eviction.
+	srv.wg.Go(func() {
 		for {
 			select {
 			case <-ctx.Done():
@@ -607,7 +646,7 @@ func runDaemon(args []string) error {
 				srv.reloadOnSIGHUP()
 			}
 		}
-	}()
+	})
 
 	return srv.serve(ctx, ln)
 }
