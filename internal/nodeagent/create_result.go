@@ -10,7 +10,6 @@ import (
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"io"
 	"reflect"
-	"slices"
 	"time"
 )
 
@@ -148,19 +147,8 @@ func (a *Agent) createResultLocked(q CreateResultRequest) response {
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return unavailable()
 	}
-	rows, err := a.journal.db.Query("SELECT guest_port,host_port FROM binding_ports WHERE id=? ORDER BY guest_port", q.ID)
+	bindingPorts, err := readBindingPorts(a.journal.db, q.ID)
 	if err != nil {
-		return unavailable()
-	}
-	var bindingPorts []core.PortMapping
-	for rows.Next() {
-		var mapping core.PortMapping
-		if err = rows.Scan(&mapping.GuestPort, &mapping.HostPort); err != nil {
-			break
-		}
-		bindingPorts = append(bindingPorts, mapping)
-	}
-	if err = errors.Join(err, rows.Err(), rows.Close()); err != nil {
 		return unavailable()
 	}
 	var cancelled, associatedOperation, pendingMutation, associatedIntent, unsettledIntent, checkpointTarget bool
@@ -242,13 +230,12 @@ func (a *Agent) createResultLocked(q CreateResultRequest) response {
 	if !historical.Instance.ExpiresAt.Equal(originalExpiry) {
 		return unknown()
 	}
-	if !hasDeadline || deadline <= 0 || current.CreatedAt.IsZero() || current.ExpiresAt.IsZero() || current.ExpiresAt.UnixNano() != deadline || !validExpiry || originalRequest.TimeoutSeconds < 1 || originalRequest.TimeoutSeconds > 86400 || a.instanceExpired(current.core()) || core.ValidatePortMappings(current.Ports) != nil || !slices.Equal(bindingPorts, current.Ports) || !slices.Equal(bindingPorts, a.reservedPorts[q.ID]) || len(current.AccessToken) < 32 || !guestproxy.MatchToken(current.AccessToken, historical.Instance.AccessToken) || current.State != "running" || current.TemplateID != originalRequest.TemplateID || current.StorageBindingID != originalRequest.StorageBindingID || current.StorageMode != originalRequest.StorageMode {
+	if !hasDeadline || deadline <= 0 || current.CreatedAt.IsZero() || current.ExpiresAt.IsZero() || current.ExpiresAt.UnixNano() != deadline || !validExpiry ||
+		originalRequest.TimeoutSeconds < 1 || originalRequest.TimeoutSeconds > 86400 || a.instanceExpired(current.core()) ||
+		!a.matchesPortReservationLocked(q.ID, current.Ports, bindingPorts) ||
+		len(current.AccessToken) < 32 || !guestproxy.MatchToken(current.AccessToken, historical.Instance.AccessToken) || current.State != "running" ||
+		current.TemplateID != originalRequest.TemplateID || current.StorageBindingID != originalRequest.StorageBindingID || current.StorageMode != originalRequest.StorageMode {
 		return unknown()
-	}
-	for _, mapping := range current.Ports {
-		if mapping.HostPort < a.cfg.PortMin || mapping.HostPort > a.cfg.PortMax {
-			return unknown()
-		}
 	}
 	if !sameCreateMap(current.Metadata, originalRequest.Metadata) {
 		return unknown()
@@ -301,7 +288,7 @@ func validCreateResult(d createResultDTO, q CreateResultRequest) bool {
 			return d.Instance == nil
 		case "ready":
 			i := d.Instance
-			return d.Code == "" && i != nil && i.ID == q.ID && i.Owner.NodeID != "" && i.Owner.Incarnation != "" && i.Owner.Generation == 1 && len(i.AccessToken) >= 32 && core.ValidatePortMappings(i.Ports) == nil && !i.CreatedAt.IsZero() && !i.ExpiresAt.IsZero() && i.ExpiresAt.After(i.CreatedAt) && i.State == "running"
+			return d.Code == "" && i != nil && i.ID == q.ID && i.Owner.NodeID != "" && i.Owner.Incarnation != "" && i.Owner.Generation == 1 && len(i.AccessToken) >= 32 && core.ValidateGuestPortMappings(i.Ports) == nil && !i.CreatedAt.IsZero() && !i.ExpiresAt.IsZero() && i.ExpiresAt.After(i.CreatedAt) && i.State == "running"
 		}
 	}
 	return false

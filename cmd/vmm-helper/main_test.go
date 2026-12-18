@@ -3,16 +3,15 @@ package main
 import (
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 
-	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"github.com/cwj2001/cellglen/internal/egress"
 	"golang.org/x/sys/unix"
 )
 
@@ -297,46 +296,69 @@ func TestHostNATSetObservationIsolatedPerSlot(t *testing.T) {
 	}
 }
 
-type fakeLocalPortConn struct {
-	net.Conn
-	port   int
-	closed bool
-}
-
-func (f *fakeLocalPortConn) LocalAddr() net.Addr {
-	return &net.TCPAddr{IP: net.IPv4(10, 200, 0, 2), Port: f.port}
-}
-
-func (f *fakeLocalPortConn) Close() error {
-	f.closed = true
-	return nil
-}
-
-func TestDialProxyPeerAvoidsReservedSlotListenerPorts(t *testing.T) {
-	ports := []int{int(firecracker.DomainDNSListenerPort), int(firecracker.CredentialBrokerPort), 42123}
-	var created []*fakeLocalPortConn
-	idx := 0
-	conn, err := dialProxyPeerWith(func(_, _ string, _ time.Duration) (net.Conn, error) {
-		// Every previously rejected socket must still be open while retrying so the
-		// kernel cannot hand back the exact same local port on the retry.
-		for i, prev := range created {
-			if prev.closed {
-				t.Fatalf("rejected conn %d closed before retry completed", i)
+func TestParsePublishedGuestPorts(t *testing.T) {
+	atLimit := make([]string, egress.MaxRules)
+	for i := range atLimit {
+		atLimit[i] = "8080"
+	}
+	for _, tt := range []struct {
+		name   string
+		guest  []string
+		legacy []string
+		want   []uint16
+		err    string
+	}{
+		{name: "none"},
+		{name: "guest", guest: []string{"65535", "1", "49983"}, want: []uint16{1, 49983, 65535}},
+		{name: "legacy", legacy: []string{"1:65535", "65535:1"}, want: []uint16{1, 65535}},
+		{name: "combined duplicates", guest: []string{"49983", "8080", "49983"}, legacy: []string{"25000:8080", "25001:8443", "25002:8443"}, want: []uint16{8080, 8443, 49983}},
+		{name: "at limit", guest: atLimit, want: []uint16{8080}},
+		{name: "over combined limit", guest: atLimit, legacy: []string{"25000:8080"}, err: "too many published ports"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parsePublishedGuestPorts(tt.guest, tt.legacy)
+			if tt.err != "" {
+				if err == nil || err.Error() != tt.err {
+					t.Fatalf("error = %v, want %q", err, tt.err)
+				}
+			} else if err != nil || !slices.Equal(got, tt.want) {
+				t.Fatalf("ports = %v, error = %v; want %v", got, err, tt.want)
 			}
+		})
+	}
+	for _, p := range []string{"", "-1", "0", "65536", "abc", "8080:80"} {
+		if _, err := parsePublishedGuestPorts([]string{p}, nil); err == nil {
+			t.Errorf("accepted invalid --guest-port %q", p)
 		}
-		c := &fakeLocalPortConn{port: ports[idx]}
-		idx++
-		created = append(created, c)
-		return c, nil
-	}, "10.200.0.3", "49983")
+	}
+	for _, p := range []string{"49983", ":49983", "20000:", "-1:49983", "0:49983", "65536:49983", "host:49983", "20000:-1", "20000:0", "20000:65536", "20000:guest", "20000:49983:80"} {
+		if _, err := parsePublishedGuestPorts(nil, []string{p}); err == nil {
+			t.Errorf("accepted invalid --host-port %q", p)
+		}
+	}
+}
+
+func TestNamespaceNATScriptPublishesOnlyGuestTCPPorts(t *testing.T) {
+	published, err := parsePublishedGuestPorts([]string{"49983", "8080"}, []string{"25000:8080", "25001:443"})
 	if err != nil {
-		t.Fatalf("dialProxyPeerWith failed: %v", err)
+		t.Fatal(err)
 	}
-	got, ok := conn.(*fakeLocalPortConn)
-	if !ok || got.port != 42123 {
-		t.Fatalf("expected clean port 42123, got %+v", conn)
+	script, err := namespaceNATScript(egress.RulesetPlan{}, "10.200.0.2", "10.200.0.3", published, nil, nil, egress.Captured{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !created[0].closed || !created[1].closed || created[2].closed {
-		t.Fatalf("expected colliding sockets closed and clean socket open: %+v", created)
+	var got []string
+	for line := range strings.SplitSeq(script, "\n") {
+		if strings.Contains(line, "dnat") {
+			got = append(got, line)
+		}
+	}
+	want := []string{
+		`iifname "uplink" ip daddr 10.200.0.3 tcp dport 443 dnat ip to 172.30.0.2:443;`,
+		`iifname "uplink" ip daddr 10.200.0.3 tcp dport 8080 dnat ip to 172.30.0.2:8080;`,
+		`iifname "uplink" ip daddr 10.200.0.3 tcp dport 49983 dnat ip to 172.30.0.2:49983;`,
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("published DNAT rules = %q, want %q", got, want)
 	}
 }

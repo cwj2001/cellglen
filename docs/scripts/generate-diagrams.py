@@ -1022,7 +1022,7 @@ def d_application_http_path(t: Dict[str, str]) -> str:
         # Bottom sequential chain: Owning Node Check -> Strip Headers -> Guest App
         card(442, 214, 194, 74, "Owning Node Check", [
             ("Owner, token, expiry", "primary"),
-            ("Host loopback mapping", "muted"),
+            ("Peer and guest port", "muted"),
         ], t, "teal", fill=t["teal_bg"], border=t["teal_border"], icon="shield", heading_size=12.5),
         card(662, 214, 142, 74, "Strip Headers", [
             ("Drop platform creds", "primary"),

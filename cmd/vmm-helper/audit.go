@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"flag"
+	"io"
 	"os"
 	"syscall"
 	"time"
@@ -70,15 +72,24 @@ func nflogConfig(fd int, buffer []byte, sequence uint32, group uint16, family ui
 				return errors.New("invalid NFLOG acknowledgement")
 			}
 			if binary.NativeEndian.Uint16(buffer[offset+4:]) == unix.NLMSG_ERROR && binary.NativeEndian.Uint32(buffer[offset+8:]) == sequence {
-				if size < 20 || int32(binary.NativeEndian.Uint32(buffer[offset+16:])) != 0 {
-					return errors.New("NFLOG configuration refused")
-				}
-				return nil
+				return nflogConfigResult(buffer[offset+16 : offset+size])
 			}
 			offset += (size + 3) &^ 3
 		}
 	}
 	return errors.New("NFLOG acknowledgement budget exhausted")
+}
+
+func nflogConfigResult(payload []byte) error {
+	if len(payload) >= 4 {
+		switch int32(binary.NativeEndian.Uint32(payload)) {
+		case 0:
+			return nil
+		case -int32(unix.EBUSY):
+			return errors.New("audit reader already attached")
+		}
+	}
+	return errors.New("NFLOG configuration refused")
 }
 
 func openNFLOG(group uint16) (_ *os.File, err error) {
@@ -133,20 +144,102 @@ func openNFLOG(group uint16) (_ *os.File, err error) {
 	return file, nil
 }
 
-func (h *authority) prepareAudit(peerGID int, id string, index int) (auditSpec, *os.File, error) {
-	var spec auditSpec
-	var socket *os.File
-	group, err := unix.Getpgid(0)
-	if err != nil {
-		return spec, nil, err
+func parseAuditArgs(verb string, args []string) (string, int, error) {
+	f := flag.NewFlagSet(verb, flag.ContinueOnError)
+	f.SetOutput(io.Discard)
+	id := f.String("id", "", "")
+	slot := f.Int("slot", 0, "")
+	if err := f.Parse(args); err != nil {
+		return "", 0, err
 	}
-	if group != os.Getpid() {
-		if _, err = unix.Setsid(); err != nil {
-			return spec, nil, err
+	if f.NArg() != 0 {
+		return "", 0, errors.New("unexpected arguments")
+	}
+	invalidFlag := false
+	f.Visit(func(value *flag.Flag) {
+		if !helperFlagAllowed(verb, value.Name) {
+			invalidFlag = true
 		}
+	})
+	if invalidFlag {
+		return "", 0, errors.New("flag not supported by helper verb")
 	}
-	err = h.withID(id, index, func(s state) error {
-		_, plan, err := h.inspectNetworkWithInventory(s)
+	if !identifier.MatchString(*id) {
+		return "", 0, errors.New("invalid id")
+	}
+	if *slot < 1 || *slot > 32767 {
+		return "", 0, errors.New("exact audit slot required")
+	}
+	return *id, *slot, nil
+}
+
+func (h *authority) dispatchAuditOpen(args []string, out io.Writer) (*os.File, error) {
+	id, slot, err := parseAuditArgs("net-audit-open", args)
+	if err != nil {
+		return nil, err
+	}
+	resp, fd, err := h.handleAuditOpen(id, slot)
+	if err != nil {
+		return nil, err
+	}
+	if err := json.NewEncoder(out).Encode(resp); err != nil {
+		_ = fd.Close()
+		return nil, err
+	}
+	return fd, nil
+}
+
+// inspectAudit runs under the slot lock for both attachment and refresh.
+func (h *authority) inspectAudit(s state) (firecracker.AuditOpenResponse, error) {
+	inspect := h.inspectNet
+	if inspect == nil {
+		inspect = h.inspectNetworkWithInventory
+	}
+	_, plan, err := inspect(s)
+	if err != nil {
+		return firecracker.AuditOpenResponse{}, err
+	}
+	return firecracker.AuditOpenResponse{Version: 1, Receipt: s.Receipt, Rules: plan.Rules}, nil
+}
+
+func (h *authority) handleAuditRules(id string, index int) (firecracker.AuditOpenResponse, error) {
+	var resp firecracker.AuditOpenResponse
+	if !identifier.MatchString(id) || index < 1 || index > 32767 {
+		return resp, errors.New("exact audit slot required")
+	}
+	err := h.withID(id, index, func(s state) error {
+		var err error
+		resp, err = h.inspectAudit(s)
+		return err
+	})
+	return resp, err
+}
+
+func openSlotNFLOG(index int, group uint16) (*os.File, error) {
+	var socket *os.File
+	err := inNetworkNamespace(namespace(index), func() error {
+		var err error
+		socket, err = openNFLOG(group)
+		return err
+	})
+	return socket, err
+}
+
+func (h *authority) handleAuditOpen(id string, index int) (firecracker.AuditOpenResponse, *os.File, error) {
+	return h.openAudit(id, index, false)
+}
+
+// Only the legacy CLI becomes a reader process. For SCM_RIGHTS the kernel's
+// exclusive group bind is the ownership record, lasting until the last close.
+func (h *authority) openAudit(id string, index int, recordPID bool) (firecracker.AuditOpenResponse, *os.File, error) {
+	var resp firecracker.AuditOpenResponse
+	if !identifier.MatchString(id) || index < 1 || index > 32767 {
+		return resp, nil, errors.New("exact audit slot required")
+	}
+	var socket *os.File
+	err := h.withID(id, index, func(s state) error {
+		var err error
+		resp, err = h.inspectAudit(s)
 		if err != nil {
 			return err
 		}
@@ -159,11 +252,12 @@ func (h *authority) prepareAudit(peerGID int, id string, index int) (auditSpec, 
 				return errors.New("audit reader already attached")
 			}
 		}
-		if err = inNetworkNamespace(namespace(index), func() error {
-			var err error
-			socket, err = openNFLOG(h.config.AuditSettings().Group)
-			return err
-		}); err != nil {
+		open := h.openAuditFD
+		if open == nil {
+			open = openSlotNFLOG
+		}
+		socket, err = open(index, h.config.AuditSettings().Group)
+		if err != nil || !recordPID {
 			return err
 		}
 		identity, alive, err := firecracker.ProcessIdentity(os.Getpid())
@@ -173,21 +267,35 @@ func (h *authority) prepareAudit(peerGID int, id string, index int) (auditSpec, 
 		if !alive {
 			return errors.New("audit process identity unavailable")
 		}
+		// The unprivileged CLI reader cannot rewrite root custody on exit.
+		// Its stale process identity is proved dead before reattachment.
 		s.Audit = identity
-		if err = h.save(s); err != nil {
-			return err
-		}
-		spec = auditSpec{UID: h.config.NodeUID, GID: peerGID, ID: id, Receipt: s.Receipt, Rules: plan.Rules}
-		return nil
+		return h.save(s)
 	})
 	if err != nil {
 		if socket != nil {
-			socket.Close()
+			_ = socket.Close()
 		}
+		return firecracker.AuditOpenResponse{}, nil, err
+	}
+	return resp, socket, nil
+}
+
+func (h *authority) prepareAudit(peerGID int, id string, index int) (auditSpec, *os.File, error) {
+	group, err := unix.Getpgid(0)
+	if err != nil {
 		return auditSpec{}, nil, err
 	}
-	// The unprivileged reader cannot rewrite root custody on exit. Its exact
-	// stale process identity is retained and proved dead before reattachment.
+	if group != os.Getpid() {
+		if _, err = unix.Setsid(); err != nil {
+			return auditSpec{}, nil, err
+		}
+	}
+	resp, socket, err := h.openAudit(id, index, true)
+	if err != nil {
+		return auditSpec{}, nil, err
+	}
+	spec := auditSpec{UID: h.config.NodeUID, GID: peerGID, ID: id, Receipt: resp.Receipt, Rules: resp.Rules}
 	return spec, socket, nil
 }
 
@@ -280,61 +388,8 @@ func runAuditReader(spec auditSpec, fd int) error {
 			}
 			continue
 		}
-		for offset := 0; offset < n; {
-			if n-offset < 16 {
-				if err = loss("framing", 0, false); err != nil {
-					return err
-				}
-				break
-			}
-			length := int(binary.NativeEndian.Uint32(buffer[offset:]))
-			typ := binary.NativeEndian.Uint16(buffer[offset+4:])
-			if length < 16 || length > n-offset {
-				if err = loss("framing", 0, false); err != nil {
-					return err
-				}
-				break
-			}
-			switch typ {
-			case 4 << 8:
-				packet, decodeErr := nflog.Decode(buffer[offset+16 : offset+length])
-				gap, unknown := sequence.Observe(packet.Sequence, packet.HasSequence)
-				if gap > 0 {
-					if err = loss("kernel_sequence", gap, true); err != nil {
-						return err
-					}
-				}
-				if unknown {
-					if err = loss("sequence_unavailable", 0, false); err != nil {
-						return err
-					}
-				}
-				if decodeErr != nil || packet.Generation != spec.Receipt.Generation || int(packet.Rule) >= len(spec.Rules) || spec.Rules[packet.Rule].Number != int(packet.Rule) {
-					if err = loss("decode", 1, true); err != nil {
-						return err
-					}
-					break
-				}
-				rule := spec.Rules[packet.Rule]
-				verdict := "allow"
-				if packet.Rule == 0 {
-					verdict = "deny"
-				}
-				if err = emit(firecracker.AuditMessage{Kind: "packet", Packet: &packet, RuleID: rule.ID, Class: rule.Class, Verdict: verdict}); err != nil {
-					return err
-				}
-			case unix.NLMSG_OVERRUN:
-				if err = loss("netlink_overrun", 0, false); err != nil {
-					return err
-				}
-			case unix.NLMSG_ERROR:
-				if length < 20 || int32(binary.NativeEndian.Uint32(buffer[offset+16:])) != 0 {
-					if err = loss("counter_discontinuity", 0, false); err != nil {
-						return err
-					}
-				}
-			}
-			offset += (length + 3) &^ 3
+		if err := firecracker.DecodeAuditDatagram(buffer[:n], &sequence, spec.Receipt.Generation, spec.Rules, emit); err != nil {
+			return err
 		}
 	}
 }

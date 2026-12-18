@@ -9,7 +9,8 @@ import (
 const EnvdPort = 49983
 
 // PortMapping is one member of an execution's immutable, whole-set allocation.
-// Guest ports are ordered; host ports are private node-owned reservations.
+// Guest ports are ordered. Direct peers use zero host ports; legacy engines
+// reserve a distinct private node port for each guest port.
 type PortMapping struct {
 	GuestPort int `json:"guestPort"`
 	HostPort  int `json:"hostPort"`
@@ -71,11 +72,52 @@ func ValidatePortMappings(ports []PortMapping) error {
 	return nil
 }
 
-func (s Instance) HostPort(guestPort int) (int, bool) {
-	n, ok := slices.BinarySearchFunc(s.Ports, guestPort, func(mapping PortMapping, guest int) int {
+func IsDirectPortMappings(ports []PortMapping) bool {
+	for _, p := range ports {
+		if p.HostPort != 0 {
+			return false
+		}
+	}
+	return len(ports) > 0
+}
+
+// ValidateGuestPortMappings accepts canonical direct or legacy sets, never a
+// mixture. ValidatePortMappings remains the strict host reservation check.
+func ValidateGuestPortMappings(ports []PortMapping) error {
+	if len(ports) == 0 {
+		return errPortMapping
+	}
+	if ports[0].HostPort != 0 {
+		return ValidatePortMappings(ports)
+	}
+	previous, envd := 0, false
+	for _, p := range ports {
+		if p.HostPort != 0 || p.GuestPort <= previous || p.GuestPort > 65535 {
+			return errPortMapping
+		}
+		envd = envd || p.GuestPort == EnvdPort
+		previous = p.GuestPort
+	}
+	if !envd {
+		return errPortMapping
+	}
+	return nil
+}
+
+func (s Instance) guestPortIndex(guestPort int) (int, bool) {
+	return slices.BinarySearchFunc(s.Ports, guestPort, func(mapping PortMapping, guest int) int {
 		return cmp.Compare(mapping.GuestPort, guest)
 	})
-	if !ok {
+}
+
+func (s Instance) HasGuestPort(guestPort int) bool {
+	_, ok := s.guestPortIndex(guestPort)
+	return ok
+}
+
+func (s Instance) HostPort(guestPort int) (int, bool) {
+	n, ok := s.guestPortIndex(guestPort)
+	if !ok || s.Ports[n].HostPort <= 0 {
 		return 0, false
 	}
 	return s.Ports[n].HostPort, true

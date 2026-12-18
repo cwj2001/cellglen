@@ -4,14 +4,24 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"net"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+	_ "unsafe" // go:linkname for the firecracker test-only peer UID override
 
+	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/egress/nflog"
 	"github.com/cwj2001/cellglen/internal/egressaudit"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"golang.org/x/sys/unix"
 )
 
 func TestEgressAuditCommandUnion(t *testing.T) {
@@ -93,6 +103,249 @@ func TestAuditDiagnosticsRetainPersistenceFailureAcrossRecovery(t *testing.T) {
 		if !strings.Contains(egressaudit.RenderMetrics(result.Page.Counters), metric) {
 			t.Fatal("diagnostic metrics unavailable after persistence failure/recovery")
 		}
+	}
+}
+
+// Use the same unprivileged peer fixture as firecracker's daemon tests without
+// exposing a production API to change the trusted UID.
+//
+//go:linkname auditTestServerUID github.com/cwj2001/cellglen/internal/vmm/firecracker.daemonExpectedServerUID
+var auditTestServerUID uint32
+
+type nodeAuditDaemon struct {
+	id       string
+	receipt  atomic.Pointer[firecracker.NetworkReceipt]
+	opens    atomic.Int32
+	refresh  func() string
+	counters chan firecracker.NetworkReceipt
+}
+
+func (d *nodeAuditDaemon) serveAuditRPC(t *testing.T, conn *net.UnixConn) {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	req, input, err := firecracker.ReadHelperRPCRequest(conn)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	if !slices.Equal(req.Args, []string{"--id", d.id, "--slot", "30"}) {
+		t.Errorf("wrong audit slot: %+v", req)
+		return
+	}
+	var fd *os.File
+	var result any
+	receipt := *d.receipt.Load()
+	switch req.Verb {
+	case "net-audit-open":
+		d.opens.Add(1)
+		raw, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_NETFILTER)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		fd = os.NewFile(uintptr(raw), "node-audit")
+		defer fd.Close()
+	case "net-audit-rules":
+		if reason := d.refresh(); reason != "" {
+			_ = firecracker.WriteHelperRPCResponse(conn, firecracker.HelperRPCResponse{Error: reason}, nil, nil)
+			return
+		}
+	case "audit-counters":
+		var asked firecracker.NetworkReceipt
+		if err := json.Unmarshal(input, &asked); err != nil {
+			t.Error(err)
+			return
+		}
+		select {
+		case d.counters <- asked:
+		default:
+		}
+		result = nflog.CounterSnapshot{Birth: asked.Birth, Generation: asked.Generation, ObservedAt: time.Now().UTC()}
+	default:
+		t.Errorf("unexpected audit verb %q", req.Verb)
+		return
+	}
+	if result == nil {
+		result = firecracker.AuditOpenResponse{Version: 1, Receipt: receipt, Rules: []egress.RuleIdentity{
+			{Number: 0, Class: "deny", ID: "terminal-deny"},
+			{Number: 1, Class: "workload", ID: receipt.PolicyDigest},
+		}}
+	}
+	raw, err := json.Marshal(result)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	if err := firecracker.WriteHelperRPCResponse(conn, firecracker.HelperRPCResponse{OK: true}, raw, fd); err != nil {
+		t.Error(err)
+	}
+}
+
+func attachNodeAudit(t *testing.T, refresh func() string) (*Agent, *egressAuditStream, *nodeAuditDaemon) {
+	t.Helper()
+	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_NETFILTER)
+	if err == unix.EPERM || err == unix.EAFNOSUPPORT {
+		t.Skipf("netlink unavailable: %v", err)
+	}
+	mustOK(t, err)
+	_ = unix.Close(fd)
+	dir, err := os.MkdirTemp("/tmp", "cg-sock-*")
+	mustOK(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	path := filepath.Join(dir, "audit.sock")
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	mustOK(t, err)
+	prev := auditTestServerUID
+	auditTestServerUID = uint32(os.Geteuid())
+	t.Cleanup(func() { auditTestServerUID = prev })
+	t.Setenv(firecracker.HelperDaemonSocketEnv, path)
+
+	h := recoveryHarness(t)
+	instance, err := h.client.Create(t.Context(), h.request())
+	mustOK(t, err)
+	receipt := domainTestReceipt("audit-birth", instance.Egress.Digest)
+	d := &nodeAuditDaemon{id: instance.ID, refresh: refresh, counters: make(chan firecracker.NetworkReceipt, 1)}
+	d.receipt.Store(&receipt)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := ln.AcceptUnix()
+			if err != nil {
+				return
+			}
+			d.serveAuditRPC(t, conn)
+		}
+	}()
+	t.Cleanup(func() {
+		h.stop()
+		_ = ln.Close()
+		<-done
+	})
+	a := h.agent
+	a.mu.Lock()
+	a.cfg.Worker.Helper = "/helper"
+	a.engine = &updateNetworkTestEngine{
+		domainLifecycleEngine: &domainLifecycleEngine{
+			suspensionStateEngine: &suspensionStateEngine{stateEngine: h.engine},
+			ceiling:               egress.Ceiling{Version: egress.SchemaVersion, Mode: egress.Deny},
+			slots:                 map[string]int{instance.ID: 30},
+			births:                map[string]string{instance.ID: receipt.Birth},
+		},
+		genByID: map[string]uint32{instance.ID: 2},
+	}
+	a.mu.Unlock()
+	mustOK(t, a.AttachEgressAudit(t.Context(), "/helper", instance.ID, 30, receipt))
+	r := a.egressAudit
+	r.mu.Lock()
+	entry := r.streams[receipt.Birth]
+	r.mu.Unlock()
+	if entry == nil || !entry.stream.IsInProcess() {
+		t.Fatal("missing in-process stream")
+	}
+	return a, entry, d
+}
+
+func TestReattachEgressAuditInPlaceAndFence(t *testing.T) {
+	var tampered atomic.Bool
+	a, entry, d := attachNodeAudit(t, func() string {
+		if tampered.Load() {
+			return "installed network policy mismatch"
+		}
+		return ""
+	})
+	initial := *entry.receipt.Load()
+	next := initial
+	next.Generation++
+	next.PolicyDigest = strings.Repeat("c", 64)
+	d.receipt.Store(&next)
+	r := a.egressAudit
+	r.mu.Lock()
+	r.degraded[entry.id] = egressAuditProblem{slot: entry.slot, birth: entry.birth}
+	r.mu.Unlock()
+	start := time.Now()
+	err := a.reattachEgressAudit(t.Context(), "/helper", entry.id, entry.slot, next)
+	elapsed := time.Since(start)
+	mustOK(t, err)
+	r.mu.Lock()
+	current := r.streams[entry.birth]
+	_, degraded := r.degraded[entry.id]
+	r.mu.Unlock()
+	if elapsed >= 500*time.Millisecond || current != entry || degraded || d.opens.Load() != 1 || entry.life.Err() != nil || *entry.receipt.Load() != next {
+		t.Fatalf("refresh replaced or stalled reader: %s, opens=%d, degraded=%t", elapsed, d.opens.Load(), degraded)
+	}
+	if err := entry.stream.UpdateReceipt(initial, []egress.RuleIdentity{{Number: 0, Class: "deny", ID: "terminal-deny"}}); err == nil {
+		t.Fatal("stream did not advance generation")
+	}
+	select {
+	case asked := <-d.counters:
+		if asked != next {
+			t.Fatalf("counter poll still uses %+v, want %+v", asked, next)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("counter poller did not survive refresh")
+	}
+
+	tampered.Store(true)
+	if err := a.reattachEgressAudit(t.Context(), "/helper", entry.id, entry.slot, next); !errors.Is(err, firecracker.ErrNetworkIntegrity) {
+		t.Fatalf("integrity failure downgraded: %v", err)
+	}
+	// Exercise the real caller: an inspection failure must be durable and
+	// cannot be retried as an availability failure by opening another reader.
+	q := UpdateNetworkRequest{ID: entry.id, OperationID: "tampered-audit"}
+	out := a.executeUpdateNetwork(t.Context(), command{Operation: "updateNetwork", ID: entry.id, UpdateNetwork: &q})
+	if !out.Pending || out.Code != "execution_failed" || !a.egressIntegrityFenced(entry.id) || d.opens.Load() != 1 || *entry.receipt.Load() != next {
+		t.Fatalf("missing integrity fence or reopened after mismatch: %+v", out)
+	}
+	var phase string
+	mustOK(t, a.journal.db.QueryRow("SELECT phase FROM bindings WHERE id=?", entry.id).Scan(&phase))
+	if phase != egressIntegrityUnknownPhase {
+		t.Fatalf("integrity fence not persisted: %q", phase)
+	}
+}
+
+func TestReattachEgressAuditReopensOnTransientFailure(t *testing.T) {
+	a, old, d := attachNodeAudit(t, func() string { return "audit helper unavailable" })
+	next := *old.receipt.Load()
+	next.Generation++
+	d.receipt.Store(&next)
+	mustOK(t, a.reattachEgressAudit(t.Context(), "/helper", old.id, old.slot, next))
+	r := a.egressAudit
+	r.mu.Lock()
+	current := r.streams[old.birth]
+	r.mu.Unlock()
+	if current == nil || current == old || *current.receipt.Load() != next || old.life.Err() == nil || d.opens.Load() != 2 {
+		t.Fatal("transient refresh failure did not replace the reader exactly once")
+	}
+}
+
+func TestReattachEgressAuditDetachDuringRefresh(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	a, old, d := attachNodeAudit(t, func() string {
+		close(entered)
+		<-release
+		return ""
+	})
+	defer unblock()
+	next := *old.receipt.Load()
+	next.Generation++
+	d.receipt.Store(&next)
+	result := make(chan error, 1)
+	go func() { result <- a.reattachEgressAudit(t.Context(), "/helper", old.id, old.slot, next) }()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("refresh did not start")
+	}
+	a.DetachEgressAudit(old.slot, old.birth)
+	unblock()
+	mustOK(t, <-result)
+	r := a.egressAudit
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.streams[old.birth] != nil || r.attaching[old.birth] != nil || d.opens.Load() != 1 || old.life.Err() == nil {
+		t.Fatal("refresh resurrected a detached reader")
 	}
 }
 

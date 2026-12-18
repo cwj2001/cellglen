@@ -9,10 +9,13 @@ import (
 	"io"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egress/nflog"
 )
 
@@ -47,6 +50,53 @@ func auditReasonFailure(reason string) error {
 	return &auditAttachmentError{reason: reason, integrity: integrity}
 }
 
+// AuditOpenResponse is the strict daemon reply payload for net-audit-open
+// (paired with an SCM_RIGHTS NFLOG netlink socket FD) and net-audit-rules.
+type AuditOpenResponse struct {
+	Version int                   `json:"version"`
+	Receipt NetworkReceipt        `json:"receipt"`
+	Rules   []egress.RuleIdentity `json:"rules"`
+}
+
+func DecodeAuditOpenResponse(data []byte) (AuditOpenResponse, error) {
+	fields, err := objectFields(data, "version", "receipt", "rules")
+	if err != nil || len(fields) != 3 {
+		return AuditOpenResponse{}, errors.New("invalid audit response")
+	}
+	receipt, err := objectFields(fields["receipt"], "version", "birth", "bootID", "namespaceDevice", "namespaceInode", "policyDigest", "compilerVersion", "planDigest", "enforcementDigest", "generation")
+	if err != nil || len(receipt) != 10 {
+		return AuditOpenResponse{}, errors.New("invalid audit receipt")
+	}
+	var resp AuditOpenResponse
+	if json.Unmarshal(data, &resp) != nil || resp.Version != 1 || resp.Receipt.Validate() != nil || validateAuditRules(resp.Rules) != nil {
+		return AuditOpenResponse{}, errors.New("invalid audit response")
+	}
+	return resp, nil
+}
+
+func validateAuditRules(rules []egress.RuleIdentity) error {
+	if len(rules) == 0 || len(rules) > egress.MaxExpansion {
+		return errors.New("invalid audit rule count")
+	}
+	for idx, rule := range rules {
+		if rule.Number != idx {
+			return errors.New("invalid audit rule number")
+		}
+		if idx == 0 {
+			if rule.ID != "terminal-deny" || rule.Class != "deny" {
+				return errors.New("invalid denial identity")
+			}
+		} else if !auditAllowClass(rule.Class) || !validSHA256Hex(rule.ID) {
+			return errors.New("invalid allowed rule identity")
+		}
+	}
+	return nil
+}
+
+func auditAllowClass(class string) bool {
+	return class == "workload" || class == "dns" || class == "infrastructure" || class == "broker"
+}
+
 // AuditMessage contains sanitized observations only. Loss count units are
 // explicit: decode is received records, kernel_sequence is sequence positions,
 // and unknown intervals never claim an exact number of lost connections.
@@ -70,13 +120,49 @@ type AuditMessage struct {
 }
 
 type AuditStream struct {
+	id      string
+	pending *AuditMessage
+
 	cmd     *exec.Cmd
 	output  io.ReadCloser
 	scanner *bufio.Scanner
-	id      string
-	receipt NetworkReceipt
-	pending *AuditMessage
 	cancel  context.CancelFunc
+
+	// Published rule slices are immutable. Never hold stateMu while sending
+	// events: a slow consumer must not block a policy refresh.
+	stateMu sync.RWMutex
+	receipt NetworkReceipt
+	rules   []egress.RuleIdentity
+
+	inProcess  bool
+	events     chan AuditMessage
+	streamErr  error // published by closing events
+	done       chan struct{}
+	stopCh     chan struct{}
+	stopCancel func() bool
+	closeOnce  sync.Once
+	wakeMu     sync.Mutex
+	wakeFD     int
+	wakeClosed bool
+}
+
+func (s *AuditStream) IsInProcess() bool { return s != nil && s.inProcess }
+
+// UpdateReceipt switches generations without detaching the namespace's reader.
+func (s *AuditStream) UpdateReceipt(receipt NetworkReceipt, rules []egress.RuleIdentity) error {
+	if !s.IsInProcess() {
+		return errors.New("in-process audit stream required")
+	}
+	if receipt.Validate() != nil || validateAuditRules(rules) != nil {
+		return auditReasonFailure("network_policy_receipt_invalid")
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if receipt.Birth != s.receipt.Birth || receipt.BootID != s.receipt.BootID || receipt.Generation < s.receipt.Generation {
+		return auditReasonFailure("network_policy_receipt_invalid")
+	}
+	s.receipt, s.rules = receipt, slices.Clone(rules)
+	return nil
 }
 
 type auditHelperErrors struct {
@@ -122,13 +208,72 @@ func (e *auditHelperErrors) code() string {
 	}
 }
 
-// OpenAudit attaches once to one known owned namespace through the existing
-// helper subprocess seam. It never retries or gives the node net-admin rights.
+func validateAuditAttachment(helper, id string, slot int, receipt NetworkReceipt) error {
+	if !filepath.IsAbs(helper) || filepath.Clean(helper) != helper || !validID.MatchString(id) || slot < 1 || slot > 32767 || receipt.Validate() != nil {
+		return auditReasonFailure("network_policy_receipt_invalid")
+	}
+	return nil
+}
+
+func auditDaemonFailure(message string) error {
+	var diagnostic auditHelperErrors
+	_, _ = diagnostic.Write([]byte(message))
+	if code := diagnostic.code(); code != "" {
+		return auditReasonFailure(code)
+	}
+	return errors.New("audit attachment receipt mismatch or unavailable")
+}
+
+// RefreshAuditRules re-verifies installed policy without binding another reader.
+func RefreshAuditRules(ctx context.Context, helper, id string, slot int, receipt NetworkReceipt) ([]egress.RuleIdentity, error) {
+	if err := validateAuditAttachment(helper, id, slot, receipt); err != nil {
+		return nil, err
+	}
+	res, used, daemonErr := CallHelperDaemon(ctx, helper, "net-audit-rules", []string{"--id", id, "--slot", strconv.Itoa(slot)}, nil)
+	if !used {
+		return nil, errors.New("audit helper daemon unavailable")
+	}
+	if res.FD != nil {
+		_ = res.FD.Close()
+	}
+	if daemonErr != nil {
+		return nil, auditDaemonFailure(res.ErrMsg)
+	}
+	resp, err := DecodeAuditOpenResponse(res.Output)
+	if err != nil || resp.Receipt != receipt {
+		return nil, auditReasonFailure("network_policy_receipt_invalid")
+	}
+	return resp.Rules, nil
+}
+
+// OpenAudit attaches once to one known owned namespace. Only an absent or
+// disabled daemon permits falling back to the streaming sudo helper.
 // The caller supplies a lifetime context, not a create-operation context.
 func OpenAudit(ctx context.Context, helper, id string, slot int, receipt NetworkReceipt) (*AuditStream, error) {
-	if !filepath.IsAbs(helper) || filepath.Clean(helper) != helper || !validID.MatchString(id) || slot < 1 || slot > 32767 || receipt.Validate() != nil {
-		return nil, &auditAttachmentError{reason: "network_policy_receipt_invalid", integrity: true}
+	if err := validateAuditAttachment(helper, id, slot, receipt); err != nil {
+		return nil, err
 	}
+	attachCtx, attachCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer attachCancel()
+	res, used, daemonErr := CallHelperDaemon(attachCtx, helper, "net-audit-open", []string{"--id", id, "--slot", strconv.Itoa(slot)}, nil)
+	if used {
+		if daemonErr != nil {
+			if res.FD != nil {
+				_ = res.FD.Close()
+			}
+			return nil, auditDaemonFailure(res.ErrMsg)
+		}
+		if res.FD == nil {
+			return nil, errors.New("audit attachment receipt mismatch or unavailable")
+		}
+		resp, err := DecodeAuditOpenResponse(res.Output)
+		if err != nil || resp.Receipt != receipt {
+			_ = res.FD.Close()
+			return nil, auditReasonFailure("network_policy_receipt_invalid")
+		}
+		return openInProcessAuditStream(ctx, id, resp.Receipt, resp.Rules, res.FD)
+	}
+
 	lifetime, cancel := context.WithCancel(ctx)
 	cmd := exec.CommandContext(lifetime, "sudo", "-n", helper, "net-audit", "--id", id, "--slot", strconv.Itoa(slot))
 	cmd.WaitDelay = time.Second
@@ -185,6 +330,15 @@ func (s *AuditStream) Next() (AuditMessage, error) {
 		s.pending = nil
 		return message, nil
 	}
+	if s.inProcess {
+		if message, ok := <-s.events; ok {
+			return message, nil
+		}
+		if s.streamErr != nil {
+			return AuditMessage{}, s.streamErr
+		}
+		return AuditMessage{}, io.EOF
+	}
 	if !s.scanner.Scan() {
 		if s.scanner.Err() != nil {
 			return AuditMessage{}, errors.New("audit stream unavailable")
@@ -227,6 +381,16 @@ func (s *AuditStream) Next() (AuditMessage, error) {
 }
 
 func (s *AuditStream) Close() error {
+	if s.inProcess {
+		s.closeOnce.Do(func() {
+			if s.stopCancel != nil {
+				s.stopCancel()
+			}
+			s.triggerStop()
+			<-s.done
+		})
+		return nil
+	}
 	_ = s.output.Close()
 	s.cancel()
 	// The reader checks this pipe on its finite heartbeat timeout; closing a
@@ -244,7 +408,7 @@ func validateAuditPacket(m AuditMessage) error {
 			return errors.New("invalid denial identity")
 		}
 	} else {
-		if m.Verdict != "allow" || (m.Class != "workload" && m.Class != "dns" && m.Class != "infrastructure" && m.Class != "broker") {
+		if m.Verdict != "allow" || !auditAllowClass(m.Class) {
 			return errors.New("invalid allowed rule class")
 		}
 		if !validSHA256Hex(m.RuleID) {

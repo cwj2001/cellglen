@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"github.com/cwj2001/cellglen/internal/egress"
+	"net/netip"
 	"strconv"
 	"time"
 )
@@ -86,6 +87,14 @@ func (s Instance) RawURL() string {
 		return ""
 	}
 	return "http://127.0.0.1:" + strconv.Itoa(port)
+}
+
+func (s Instance) PeerURL(peer netip.Addr, guestPort int) (string, bool) {
+	if !peer.IsValid() || !peer.Is4() || peer.Is4In6() || peer.Zone() != "" ||
+		guestPort < 1 || guestPort > 65535 || !s.HasGuestPort(guestPort) {
+		return "", false
+	}
+	return "http://" + netip.AddrPortFrom(peer, uint16(guestPort)).String(), true
 }
 
 type Snapshot struct {

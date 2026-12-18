@@ -12,16 +12,17 @@ It opens node disks and snapshots beneath a pinned home using openat2 with no
 symlinks, checks single-link regular files and ownership, and binds pinned FDs.
 Jails are created fresh under stateDir/vms/<id>, with traverse-only root-owned
 parents. The node reads serial.log and dials root/run/api.sock there. Slot
-records under stateDir/slots bind ids to VMM/proxy pid/start identities. All
+records under stateDir/slots bind ids to VMM pid/start identities. All
 slot verbs take the slot flock; kill uses the recorded identity through pidfds,
 and clean/net-down refuse live VMMs. Status/list replace node-writable PID files.
 
 A slot in 1..32767 names a private network namespace and /31 veth pair.
 net-plan resolves bounded typed JSON using the root egress ceiling and current
 host/slot topology; net-up accepts that exact captured NetworkPlan on stdin plus
-repeatable --host-port H:G. No raw --egress endpoint grant path remains. Trusted
-storage must fit explicit root infrastructure grants. TCP listeners bind only
-loopback; an unprivileged proxy reaches the guest through namespace DNAT.
+repeatable --guest-port G. Legacy --host-port H:G publishes only G. The node
+dials the slot peer directly; namespace DNAT forwards each published TCP port
+to the same guest port. Trusted storage must fit explicit root infrastructure
+grants. No raw --egress endpoint grant path remains.
 Workload egress defaults to deny. Scoped nft receipts prove namespace birth and
 policy/native identity before spawn or resident resume. net-audit attaches one
 bounded NFLOG reader to that exact namespace, then the reader drops to node UID

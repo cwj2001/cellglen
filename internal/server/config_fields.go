@@ -4,13 +4,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
+
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/worker"
-	"net"
 )
 
 // NormalizeConfigFields applies controller defaults and validates configuration
@@ -105,7 +106,7 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	if cfg.PlacementProfile == "capacity-v1" && (len(cfg.HTTPPorts) > nodeagent.PlacementMaxHTTPPorts || len(cfg.StorageBindings) > nodeagent.PlacementMaxStorageBindings) {
 		return cfg, errors.New("capacity-v1 exceeds supported HTTP declaration or storage binding bounds")
 	}
-	if cfg.MaxInstances < 1 || (len(cfg.Nodes) == 0 && (cfg.PortMin < 1024 || cfg.PortMax > 65535 || cfg.PortMax < cfg.PortMin || cfg.MaxInstances > (cfg.PortMax-cfg.PortMin+1)/(len(cfg.HTTPPorts)+1))) {
+	if cfg.MaxInstances < 1 || (len(cfg.Nodes) == 0 && (cfg.PortMin < 1024 || cfg.PortMax > 65535 || cfg.PortMax < cfg.PortMin)) {
 		return cfg, errors.New("invalid instance or port limits")
 	}
 	if cfg.Worker.CPUCount < 1 || cfg.Worker.CPUCount > 255 || cfg.Worker.MemoryMB < 128 || cfg.Worker.MemoryMB >= 1<<43 || cfg.Worker.DiskSizeMB < 1 || cfg.Worker.OperationTimeoutSeconds < 1 || cfg.Worker.OperationTimeoutSeconds > 3600 {
@@ -138,7 +139,7 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 			(cfg.TemplateID != "" && node.TemplateID != "" && node.TemplateID != cfg.TemplateID) ||
 			node.CPUCount < 1 || node.CPUCount > 255 || node.MemoryMB < 128 || node.MemoryMB >= 1<<43 || node.DiskSizeMB < 1 ||
 			(cfg.TemplateID != "" && node.TemplateID == cfg.TemplateID && (node.CPUCount != cfg.Worker.CPUCount || node.MemoryMB != cfg.Worker.MemoryMB || node.DiskSizeMB != cfg.Worker.DiskSizeMB)) ||
-			node.MaxInstances < 1 || node.PortMin < 1024 || node.PortMax > 65535 || node.PortMax < node.PortMin || node.MaxInstances > node.PortMax-node.PortMin+1 {
+			node.MaxInstances < 1 || node.PortMin < 1024 || node.PortMax > 65535 || node.PortMax < node.PortMin {
 			return cfg, errors.New("configured nodes must have distinct identities, HTTPS endpoints and the configured template geometry")
 		}
 	}

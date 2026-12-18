@@ -5,7 +5,9 @@ import (
 	"errors"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 )
@@ -49,16 +51,6 @@ func (a *Agent) invoke(ctx context.Context, q command) (response, error) {
 	}
 	return r, remoteError(r)
 }
-func (a *Agent) gate(id, token string, owner core.ExecutionOwner) (core.Instance, *guestproxy.Error) {
-	return a.gateFor(id, token, owner, false)
-}
-
-func (a *Agent) gateFor(id, token string, owner core.ExecutionOwner, envdHealth bool) (core.Instance, *guestproxy.Error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.gateLocked(id, token, owner, envdHealth)
-}
-
 func (a *Agent) gateLocked(id, token string, owner core.ExecutionOwner, envdHealth bool) (core.Instance, *guestproxy.Error) {
 	if a.closed {
 		return core.Instance{}, &guestproxy.Error{Status: 503, Message: "execution node unavailable"}
@@ -88,17 +80,43 @@ func (a *Agent) gateLocked(id, token string, owner core.ExecutionOwner, envdHeal
 	}
 	return i, nil
 }
+
+func (a *Agent) guestTargetHostLocked(i core.Instance, guestPort int) (string, *guestproxy.Error) {
+	if i.HasGuestPort(guestPort) {
+		if a.directPeer != nil {
+			peer, err := a.directPeer.DirectPeerAddr(i.ID)
+			if err != nil || !peer.IsValid() || !peer.Is4() {
+				return "", &guestproxy.Error{Status: http.StatusBadGateway, Message: "sandbox endpoint unavailable"}
+			}
+			return netip.AddrPortFrom(peer, uint16(guestPort)).String(), nil
+		}
+		if port, ok := i.HostPort(guestPort); ok {
+			return net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), nil
+		}
+	}
+	return "", &guestproxy.Error{Status: http.StatusForbidden, Message: "sandbox port is not exposed"}
+}
+
+func (a *Agent) guestTarget(id, token string, guestPort int, owner core.ExecutionOwner, envdHealth bool) (url.URL, core.ExecutionOwner, *guestproxy.Error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	i, e := a.gateLocked(id, token, owner, envdHealth)
+	if e != nil {
+		return url.URL{}, core.ExecutionOwner{}, e
+	}
+	host, e := a.guestTargetHostLocked(i, guestPort)
+	if e != nil {
+		return url.URL{}, core.ExecutionOwner{}, e
+	}
+	return url.URL{Scheme: "http", Host: host}, i.Owner, nil
+}
+
 func (a *Agent) DataTarget(ctx context.Context, id, token string, guestPort int) (url.URL, http.RoundTripper, error) {
-	i, e := a.gateFor(id, token, a.owner(0), guestPort == core.EnvdPort && guestproxy.IsEnvdHealthProbe(ctx))
+	target, owner, e := a.guestTarget(id, token, guestPort, a.owner(0), guestPort == core.EnvdPort && guestproxy.IsEnvdHealthProbe(ctx))
 	if e != nil {
 		return url.URL{}, nil, e
 	}
-	port, ok := i.HostPort(guestPort)
-	if !ok {
-		return url.URL{}, nil, &guestproxy.Error{Status: 403, Message: "sandbox port is not exposed"}
-	}
-	u := url.URL{Scheme: "http", Host: "127.0.0.1:" + strconv.Itoa(port)}
-	return u, &localDataTransport{agent: a, id: id, token: token, guestPort: guestPort, owner: i.Owner, target: u}, nil
+	return target, &localDataTransport{agent: a, id: id, token: token, guestPort: guestPort, owner: owner, target: target}, nil
 }
 
 type localDataTransport struct {
@@ -132,8 +150,16 @@ func (t *localDataTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 		t.agent.mu.Unlock()
 		return nil, &guestproxy.Error{Status: 401, Message: "invalid sandbox credentials"}
 	}
-	port, ok := i.HostPort(selected.GuestPort)
-	if !ok || selected.ID != t.id || selected.GuestPort != t.guestPort || t.target.Scheme != "http" || t.target.Host != "127.0.0.1:"+strconv.Itoa(port) {
+	if selected.ID != t.id || selected.GuestPort != t.guestPort || t.target.Scheme != "http" {
+		t.agent.mu.Unlock()
+		return nil, errors.New("execution target changed")
+	}
+	host, e := t.agent.guestTargetHostLocked(i, selected.GuestPort)
+	if e != nil {
+		t.agent.mu.Unlock()
+		return nil, e
+	}
+	if t.target.Host != host {
 		t.agent.mu.Unlock()
 		return nil, errors.New("execution target changed")
 	}

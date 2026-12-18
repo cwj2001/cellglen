@@ -444,7 +444,7 @@ func TestFirecrackerProveSuspensionRunningNonBaselineTemplate(t *testing.T) {
 		CPUCount:    2,
 		MemoryMB:    1024,
 		DiskSizeMB:  2,
-		Ports:       []core.PortMapping{{GuestPort: core.EnvdPort, HostPort: 24984}},
+		Ports:       []core.PortMapping{{GuestPort: core.EnvdPort}},
 		CreatedAt:   time.Now().Add(-time.Minute),
 		ExpiresAt:   time.Now().Add(time.Hour),
 		Owner:       core.ExecutionOwner{NodeID: "node-one", Incarnation: "incarnation-one", Generation: 1},
@@ -464,19 +464,17 @@ func TestFirecrackerProveSuspensionRunningNonBaselineTemplate(t *testing.T) {
 	driver := &fcSuspensionDriver{run: fcRun{PID: os.Getpid(), StartTicks: counter.start}, state: "Running"}
 	w := &Worker{resources: n, config: c}
 	w.client = &http.Client{Transport: suspensionTransport(func(r *http.Request) (*http.Response, error) {
-		if r.Method != http.MethodGet || r.URL.Path != "/health" {
+		if r.Method != http.MethodGet || r.URL.Path != "/health" || r.URL.Host != testSlotOneEnvd {
 			return nil, errors.New("unexpected guest request")
 		}
 		h := make(http.Header)
 		h.Set("X-Envd-Version", "0.11.7-multi")
 		return &http.Response{StatusCode: http.StatusNoContent, Header: h, Body: io.NopCloser(strings.NewReader(""))}, nil
 	})}
-	f := &Firecracker{
-		w:             w,
-		driver:        driver,
-		templates:     map[string]fcValidatedTemplate{},
-		templateOrder: make([]string, 0, len(loaded)),
-	}
+	f := newTestPeerEngine(w, largeInst.ID)
+	f.driver = driver
+	f.templates = make(map[string]fcValidatedTemplate, len(loaded))
+	f.templateOrder = make([]string, 0, len(loaded))
 	for _, entry := range loaded {
 		f.templates[entry.id] = entry
 		f.templateOrder = append(f.templateOrder, entry.id)

@@ -262,7 +262,8 @@ func (a *Agent) executeUpdateNetwork(ctx context.Context, q command) response {
 		} else {
 			a.detachEgressBroker(slot, receipt.Birth)
 		}
-		if lerr := a.reattachEgressAudit(runCtx, helper, i.ID, slot, receipt); lerr != nil && listenerErr == nil {
+		// A prior listener availability failure must not mask an integrity fence.
+		if lerr := a.reattachEgressAudit(runCtx, helper, i.ID, slot, receipt); lerr != nil && (listenerErr == nil || errors.Is(lerr, firecracker.ErrNetworkIntegrity)) {
 			listenerErr = lerr
 			listenerStage = "audit"
 		}

@@ -133,8 +133,8 @@ Options:
   --disk-cache-gb N             R1 host cache budget GiB (default: 8)
   --disk-inode-pool N           R1 disk inode pool (default: 200000)
   --disk-max-sandbox-inodes N   R1 per-sandbox guest inode ceiling (default: 65536)
-  --port-min N                  Start of forwarding port range (default: 6000)
-  --port-max N                  End of forwarding port range (default: 6999)
+  --port-min N                  Start of legacy host port range (default: 6000)
+  --port-max N                  End of legacy host port range (default: 6999)
   --max-instances N             Max concurrent sandboxes on this node (default: 16)
   --max-snapshots N             Max local snapshots on this node (default: 32)
   --egress-audit-group N        N1 NFLOG audit group 1..65535 (default: 42)
@@ -1430,7 +1430,7 @@ func parseClusterNodeBundleArgs(args []string) (clusterNodeBundleOptions, helpKi
 	if o.maxInstances < 1 || o.maxInstances > 1024 || o.maxSnapshots < 1 || o.maxSnapshots > 1024 {
 		return o, helpNone, errInput
 	}
-	if o.portMin < 1024 || o.portMax > 65535 || o.portMax < o.portMin || o.maxInstances > (o.portMax-o.portMin+1) {
+	if o.portMin < 1024 || o.portMax > 65535 || o.portMax < o.portMin {
 		return o, helpNone, errInput
 	}
 	if o.uidBase < 100000 || o.slots < 1 || o.slots > 32767 || o.slots < o.maxInstances || o.uidBase > (1<<31-2)-o.slots {

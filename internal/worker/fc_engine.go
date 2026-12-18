@@ -10,6 +10,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -80,6 +81,7 @@ type Firecracker struct {
 }
 
 var _ Engine = (*Firecracker)(nil)
+var _ DirectPeerEngine = (*Firecracker)(nil)
 var _ TemplateCatalogEngine = (*Firecracker)(nil)
 
 func validateFCConfig(c Config) error {
@@ -150,7 +152,7 @@ func (f *Firecracker) validateInstance(i core.Instance) error {
 	if !ok {
 		return errors.New("unknown Firecracker template")
 	}
-	if !identifier.MatchString(i.ID) || core.ValidateStorageMode(i.StorageMode, i.StorageBindingID) != nil || (i.StorageMode != "none" && !identifier.MatchString(i.StorageBindingID)) || core.ValidatePortMappings(i.Ports) != nil || len(i.AccessToken) < 32 || strings.ContainsAny(i.AccessToken, "\r\n\x00") || i.CPUCount != tpl.manifest.VCPUs || i.MemoryMB != tpl.manifest.MemMiB || i.DiskSizeMB != tpl.manifest.DiskSizeMB {
+	if !identifier.MatchString(i.ID) || core.ValidateStorageMode(i.StorageMode, i.StorageBindingID) != nil || (i.StorageMode != "none" && !identifier.MatchString(i.StorageBindingID)) || core.ValidateGuestPortMappings(i.Ports) != nil || len(i.AccessToken) < 32 || strings.ContainsAny(i.AccessToken, "\r\n\x00") || i.CPUCount != tpl.manifest.VCPUs || i.MemoryMB != tpl.manifest.MemMiB || i.DiskSizeMB != tpl.manifest.DiskSizeMB {
 		return errors.New("instance violates fixed worker contract")
 	}
 	return nil
@@ -199,6 +201,52 @@ func (f *Firecracker) vmDir(id string) string { return filepath.Join(f.Config().
 func (f *Firecracker) netPath(id string) string {
 	return filepath.Join(f.Config().Home, "networks", id+".json")
 }
+
+func (f *Firecracker) DirectPeerAddr(id string) (netip.Addr, error) {
+	if !identifier.MatchString(id) {
+		return netip.Addr{}, errors.New("invalid instance ID")
+	}
+	slot, err := f.slotForInstance(id)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	return firecracker.SlotPeerAddr(slot)
+}
+
+func (f *Firecracker) slotForInstance(id string) (int, error) {
+	// Keep the read and cache fill under the same lock as release so that a
+	// lookup racing with removal cannot republish a released index.
+	f.netMu.Lock()
+	defer f.netMu.Unlock()
+	if slot, ok := f.netByID[id]; ok && slot >= 1 && slot <= 32767 {
+		return slot, nil
+	}
+	data, err := os.ReadFile(f.netPath(id))
+	if err != nil {
+		return 0, errors.New("sandbox network record unavailable")
+	}
+	var n fcNetwork
+	if json.Unmarshal(data, &n) != nil || n.Index < 1 || n.Index > 32767 {
+		return 0, errors.New("invalid sandbox network record")
+	}
+	if f.netByID == nil {
+		f.netByID = make(map[string]int)
+	}
+	f.netByID[id] = n.Index
+	return n.Index, nil
+}
+
+func (f *Firecracker) directPeerEndpoint(i core.Instance, guestPort int) (netip.AddrPort, error) {
+	if guestPort < 1 || guestPort > 65535 || !i.HasGuestPort(guestPort) {
+		return netip.AddrPort{}, errors.New("guest port is not published")
+	}
+	peer, err := f.DirectPeerAddr(i.ID)
+	if err != nil {
+		return netip.AddrPort{}, err
+	}
+	return netip.AddrPortFrom(peer, uint16(guestPort)), nil
+}
+
 func (f *Firecracker) helper(ctx context.Context, verb string, args ...string) ([]byte, error) {
 	out := boundedOutput{max: 64 << 10}
 	diagnostic := helperStderr{}
@@ -243,12 +291,12 @@ func (f *Firecracker) network(ctx context.Context, i core.Instance, s core.Stora
 	}
 	// The durable reservation, not the lock, owns the index from here on; the
 	// helper runs unlocked so concurrent creates do not serialize on netns setup.
-	var published [][2]uint16
-	for _, p := range i.Ports {
-		if p.HostPort < 1 || p.HostPort > 65535 || p.GuestPort < 1 || p.GuestPort > 65535 {
+	guestPorts := make([]uint16, len(i.Ports))
+	for idx, p := range i.Ports {
+		if p.GuestPort < 1 || p.GuestPort > 65535 {
 			return n, errors.New("invalid network port")
 		}
-		published = append(published, [2]uint16{uint16(p.HostPort), uint16(p.GuestPort)})
+		guestPorts[idx] = uint16(p.GuestPort)
 	}
 	var plan firecracker.NetworkPlan
 	if i.StorageMode != "none" {
@@ -283,7 +331,7 @@ func (f *Firecracker) network(ctx context.Context, i core.Instance, s core.Stora
 		}
 		plan.CredentialBrokerPorts = brokerPorts
 	}
-	applied, err := firecracker.ApplyNetwork(ctx, f.Config().Helper, i.ID, n.Index, plan, published)
+	applied, err := firecracker.ApplyNetwork(ctx, f.Config().Helper, i.ID, n.Index, plan, guestPorts)
 	if err != nil {
 		return n, err
 	}
@@ -528,13 +576,10 @@ func (f *Firecracker) scanNetworksLocked(dir string) error {
 func (f *Firecracker) releaseNetworkIndex(id string, index int) {
 	f.netMu.Lock()
 	defer f.netMu.Unlock()
-	if !f.netLoaded {
-		return
-	}
 	if index >= 1 && f.netUsed[index] == id {
 		delete(f.netUsed, index)
 	}
-	if cur, ok := f.netByID[id]; ok && (index == 0 || cur == index) {
+	if cur, ok := f.netByID[id]; ok {
 		delete(f.netByID, id)
 		if f.netUsed[cur] == id {
 			delete(f.netUsed, cur)
@@ -1014,10 +1059,10 @@ func (f *Firecracker) Remove(ctx context.Context, i core.Instance) error {
 		if e = os.Remove(f.netPath(i.ID)); e != nil {
 			return e
 		}
-		f.releaseNetworkIndex(i.ID, n.Index)
 	} else if !os.IsNotExist(e) {
 		return e
 	}
+	f.releaseNetworkIndex(i.ID, n.Index)
 	if err := os.RemoveAll(f.vmDir(i.ID)); err != nil {
 		return err
 	}

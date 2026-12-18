@@ -820,6 +820,48 @@ func TestCapacityProfileActivationAndFiniteConfiguration(t *testing.T) {
 	}
 }
 
+func TestNormalizeConfigFieldsInstanceCapacityAndLegacyPortRange(t *testing.T) {
+	base := Config{
+		Listen: "127.0.0.1:0", ManagementBodyTimeoutSeconds: 2, TemplateID: "test",
+		DefaultTimeoutSeconds: 30, MaxTimeoutSeconds: 60, MaxInstances: 4,
+		Worker:       worker.Config{CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256, OperationTimeoutSeconds: 2},
+		APIKeySHA256: strings.Repeat("a", 64),
+	}
+	for _, tc := range []struct {
+		name     string
+		min, max int
+		wantErr  bool
+	}{
+		{name: "single port", min: 40000, max: 40000},
+		{name: "privileged", min: 80, max: 1024, wantErr: true},
+		{name: "above range", min: 65535, max: 65536, wantErr: true},
+		{name: "inverted", min: 40001, max: 40000, wantErr: true},
+	} {
+		t.Run(tc.name+"/local", func(t *testing.T) {
+			cfg := base
+			cfg.PortMin, cfg.PortMax = tc.min, tc.max
+			cfg.HTTPPorts = []int{8080, 8443}
+			_, err := NormalizeConfigFields(cfg)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("NormalizeConfigFields: %v, want error: %t", err, tc.wantErr)
+			}
+		})
+		t.Run(tc.name+"/remote", func(t *testing.T) {
+			cfg := base
+			cfg.TLS, cfg.ControllerIdentity, cfg.ClusterID = &nodeagent.TLSFiles{}, "controller", "cluster"
+			cfg.Nodes = []core.NodeConfig{{
+				ID: "node-a", Address: "https://127.0.0.1:9443", TemplateID: "test",
+				MaxInstances: 4, PortMin: tc.min, PortMax: tc.max,
+				CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256,
+			}}
+			_, err := NormalizeConfigFields(cfg)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("NormalizeConfigFields: %v, want error: %t", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestCapacityRankingLifetimeIsIndependentOfProducerSourceValidity(t *testing.T) {
 	for _, scenario := range []struct {
 		name       string

@@ -219,7 +219,7 @@ func TestClusterEndToEndLifecycleDeploymentCheckAndLiveTLS(t *testing.T) {
 		"--enable-disk-quota",
 		"--disk-pool-gb", "20",
 		"--port-min", "24000",
-		"--port-max", "24199",
+		"--port-max", "24000",
 		"--max-instances", "16",
 		"--out", w1Bundle,
 	}, "json", &out, &diag)
@@ -353,6 +353,9 @@ func TestClusterEndToEndLifecycleDeploymentCheckAndLiveTLS(t *testing.T) {
 	w1Cfg, err := nodeagent.Load(filepath.Join(w1Dir, "config", "node-agent.json"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if w1Cfg.PortMin != 24000 || w1Cfg.PortMax != 24000 || w1Cfg.MaxInstances != 16 {
+		t.Fatalf("worker-1 lost its configured port range or capacity: %d..%d, %d instances", w1Cfg.PortMin, w1Cfg.PortMax, w1Cfg.MaxInstances)
 	}
 	if w1Cfg.StateDir != filepath.Join(w1Dir, "state") ||
 		w1Cfg.Worker.Home != filepath.Join(w1Dir, "home") ||

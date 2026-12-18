@@ -12,10 +12,8 @@ import (
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/worker"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httputil"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +24,7 @@ type Agent struct {
 	serviceMethods
 	cfg                          Config
 	engine                       worker.Engine
+	directPeer                   worker.DirectPeerEngine
 	local                        bool
 	resources                    *worker.NodeResources
 	journal                      *journal
@@ -140,6 +139,7 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (*
 		return nil, err
 	}
 	a := &Agent{cfg: c, engine: e, resources: r, journal: j, storageBindings: bindings, active: make(map[string]bool), restoreRefs: make(map[string]int), heartbeatTransport: t, guestTransport: newGuestTransport(c.MaxConcurrentGuestRequests), templates: templates, templateList: templateList, hasCatalog: hasCatalog}
+	a.directPeer, _ = e.(worker.DirectPeerEngine)
 	if hasCatalog {
 		a.catalogEpoch = newPlacementEpoch()
 	}
@@ -412,14 +412,9 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 		return
 	}
 	envdHealth := r.Method == http.MethodGet && selection.GuestPort == core.EnvdPort && selection.Path == "/health"
-	i, problem := a.gateFor(id, selection.Token, a.owner(g), envdHealth)
+	target, owner, problem := a.guestTarget(id, selection.Token, selection.GuestPort, a.owner(g), envdHealth)
 	if problem != nil {
 		http.Error(w, problem.Message, problem.Status)
-		return
-	}
-	port, ok := i.HostPort(selection.GuestPort)
-	if !ok {
-		http.Error(w, "sandbox port is not exposed", http.StatusForbidden)
 		return
 	}
 	if err := guestproxy.EnableFullDuplex(w, r); err != nil {
@@ -428,16 +423,15 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 	}
 	r, finishStreamIO := guestproxy.BindStreamIO(w, r)
 	defer finishStreamIO()
-	target := &url.URL{Scheme: "http", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}
 	proxy := httputil.ReverseProxy{Rewrite: func(p *httputil.ProxyRequest) {
-		p.SetURL(target)
+		p.SetURL(&target)
 		p.Out.URL.Path = selection.Path
 		p.Out.URL.RawPath = selection.RawPath
 		p.Out.URL.RawQuery = p.In.URL.RawQuery
 		p.Out.URL.ForceQuery = p.In.URL.ForceQuery
 		p.Out.Host = target.Host
 		guestproxy.PrepareStreamRequest(p.Out)
-	}, Transport: &localDataTransport{agent: a, id: id, token: selection.Token, guestPort: selection.GuestPort, owner: i.Owner, target: *target}, FlushInterval: -1, ModifyResponse: func(response *http.Response) error {
+	}, Transport: &localDataTransport{agent: a, id: id, token: selection.Token, guestPort: selection.GuestPort, owner: owner, target: target}, FlushInterval: -1, ModifyResponse: func(response *http.Response) error {
 		guestproxy.PrepareStreamResponse(r.Context(), w, response)
 		guestproxy.PrepareServiceUnavailableResponse(w, r, response)
 		return nil

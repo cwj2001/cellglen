@@ -34,7 +34,7 @@ const (
 func daemonVerbAllowed(verb string) bool {
 	switch verb {
 	case "net-plan", "net-up", "net-update", "net-inspect", "net-down",
-		"net-dns", "audit-counters",
+		"net-dns", "net-audit-open", "net-audit-rules", "audit-counters",
 		"spawn", "boot", "kill", "clean", "adopt",
 		"status", "list":
 		return true
@@ -362,6 +362,12 @@ func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn) {
 	// BEFORE writing the response so callers can immediately acquire
 	// LOCK_EX|LOCK_NB once their RPC completes.
 	var outBuf bytes.Buffer
+	var replyFD *os.File
+	defer func() {
+		if replyFD != nil {
+			_ = replyFD.Close()
+		}
+	}()
 	err = func() error {
 		policyLock, err := d.lockPolicy(d.policyPath)
 		if err != nil {
@@ -379,6 +385,10 @@ func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn) {
 			return err
 		}
 
+		if req.Verb == "net-audit-open" {
+			replyFD, err = entry.auth.dispatchAuditOpen(req.Args, &outBuf)
+			return err
+		}
 		return entry.auth.dispatchVerb(ctx, int(cred.Gid), req.Verb, req.Args, func() ([]byte, error) {
 			return input, nil
 		}, &outBuf)
@@ -393,9 +403,7 @@ func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn) {
 	}
 
 	_ = conn.SetWriteDeadline(time.Now().Add(daemonWriteTimeout))
-	_ = firecracker.WriteHelperRPCResponse(conn, firecracker.HelperRPCResponse{
-		OK: true,
-	}, outBuf.Bytes(), nil)
+	_ = firecracker.WriteHelperRPCResponse(conn, firecracker.HelperRPCResponse{OK: true}, outBuf.Bytes(), replyFD)
 }
 
 func (d *daemonServer) serve(ctx context.Context, ln *net.UnixListener) error {

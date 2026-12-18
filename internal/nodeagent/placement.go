@@ -256,7 +256,7 @@ func ValidatePlacementInfo(info NodeInfo) error {
 			return invalid
 		}
 	case "open", "closed":
-		if g.AvailableSlots == nil || g.PolicyVersion == nil || *g.PolicyVersion != info.PolicyVersion || *g.AvailableSlots < 0 || *g.AvailableSlots > info.MaxInstances || info.PortMin < 1 || info.PortMax > 65535 || info.PortMax < info.PortMin || *g.AvailableSlots > (info.PortMax-info.PortMin+1)/(len(info.HTTPPorts)+1) {
+		if g.AvailableSlots == nil || g.PolicyVersion == nil || *g.PolicyVersion != info.PolicyVersion || *g.AvailableSlots < 0 || *g.AvailableSlots > info.MaxInstances || info.PortMin < 1 || info.PortMax > 65535 || info.PortMax < info.PortMin {
 			return invalid
 		}
 		if (g.State == "open") != (*g.AvailableSlots > 0) {
@@ -314,7 +314,11 @@ func (a *Agent) placementSlotsLocked() int {
 	if a.policy.Draining || a.egressAdmissionFence != "" {
 		return 0
 	}
-	return max(0, min(a.policy.MaxInstances-a.instanceCount, len(a.freePorts)/(len(a.cfg.HTTPPorts)+1)))
+	slots := a.policy.MaxInstances - a.instanceCount
+	if a.directPeer == nil {
+		slots = min(slots, len(a.freePorts)/(len(a.cfg.HTTPPorts)+1))
+	}
+	return max(0, slots)
 }
 
 // publishPlacementGateLocked derives the observation from existing admission

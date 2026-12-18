@@ -179,7 +179,8 @@ func TestHelperFlagsCannotBecomeAlternateGrantPaths(t *testing.T) {
 		verb, name string
 		allowed    bool
 	}{
-		{"net-up", "host-port", true}, {"net-up", "egress", false}, {"net-up", "snapshot", false},
+		{"net-up", "guest-port", true}, {"net-up", "host-port", true}, {"net-up", "egress", false}, {"net-up", "snapshot", false},
+		{"net-update", "guest-port", false},
 		{"net-plan", "id", true}, {"net-plan", "slot", true}, {"net-audit", "group", false},
 		{"spawn", "group", true}, {"adopt", "snapshot", true}, {"list", "id", false},
 		{"unknown", "id", false},

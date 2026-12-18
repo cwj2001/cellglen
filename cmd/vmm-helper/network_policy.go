@@ -1136,8 +1136,8 @@ func inspectNetwork(s state) error           { return current.inspectNetwork(s) 
 func helperFlagAllowed(verb, name string) bool {
 	switch verb {
 	case "net-up":
-		return name == "id" || name == "slot" || name == "host-port"
-	case "net-plan", "net-update", "net-inspect", "net-audit", "audit-counters", "net-dns", "kill", "clean", "net-down", "status":
+		return name == "id" || name == "slot" || name == "guest-port" || name == "host-port"
+	case "net-plan", "net-update", "net-inspect", "net-audit", "net-audit-open", "net-audit-rules", "audit-counters", "net-dns", "kill", "clean", "net-down", "status":
 		return name == "id" || name == "slot"
 	case "spawn":
 		return name == "id" || name == "slot" || name == "snapshot" || name == "group"

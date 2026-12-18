@@ -39,13 +39,13 @@ func (a *Agent) describe(ctx context.Context, prove bool) response {
 	policy := a.policy
 	admissionReason := a.egressAdmissionFence
 	activeInstances := a.instanceCount
-	accepting := a.egressAdmissionFence == "" && activeInstances < policy.MaxInstances && len(a.freePorts) >= len(a.cfg.HTTPPorts)+1
+	accepting := a.placementSlotsLocked() > 0
 	a.mu.Unlock()
 	pool := ad.MemoryPoolBytes
 	if pool < 0 {
 		pool = 0
 	}
-	h := core.NodeHeartbeat{ID: a.cfg.ID, Incarnation: a.Incarnation(), TemplateID: a.cfg.TemplateID, CPUCount: p.CPUCount, MemoryMB: p.MemoryMB, DiskSizeMB: p.DiskSizeMB, Accepting: profileAccepting && !policy.Draining && accepting, CPUCapacityMilli: ad.CapacityCPU, MemoryPoolBytes: uint64(pool), ActiveInstances: activeInstances}
+	h := core.NodeHeartbeat{ID: a.cfg.ID, Incarnation: a.Incarnation(), TemplateID: a.cfg.TemplateID, CPUCount: p.CPUCount, MemoryMB: p.MemoryMB, DiskSizeMB: p.DiskSizeMB, Accepting: profileAccepting && accepting, CPUCapacityMilli: ad.CapacityCPU, MemoryPoolBytes: uint64(pool), ActiveInstances: activeInstances}
 	info := NodeInfo{Owner: a.owner(1), Heartbeat: h, RouteTag: a.routeTag, PoolIdentity: a.resources.Identity(), NativeHomeIdentity: a.nativeHomeIdentity, PortMin: a.cfg.PortMin, PortMax: a.cfg.PortMax, MaxInstances: policy.MaxInstances, MaxSnapshots: policy.MaxSnapshots, PolicyVersion: policy.Version, Diagnostics: true}
 	info.AdmissionReasonCode = admissionReason
 	catalog := a.templateCatalog()

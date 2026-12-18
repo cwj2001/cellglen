@@ -35,7 +35,7 @@ Build options:
   --source ABS_DIR       Guest recipe directory containing Dockerfile and init.sh (auto-detected if omitted)
   --rootfs ABS_FILE      Optional prebuilt ext4 rootfs image (skips container/mkfs build; captures VM snapshot only)
   --slot N               Unused temporary helper network slot 1..32767 (default: 1)
-  --port N               Temporary localhost envd port 1024..65535 (default: 49990)
+  --port N               Legacy option (0 or 1024..65535); no host port is used
   --vcpus N              Template vCPUs 1..32 (default: 1)
   --memory N             Template memory MiB 128..1048576 (default: 512)
   --disk-size-mib N      Raw rootfs device size MiB (default: 1024)
@@ -109,7 +109,7 @@ func parseTemplateBuildArgs(args []string) (templateBuildOptions, helpKind, erro
 	f.StringVar(&o.source, "source", "", "")
 	f.StringVar(&o.rootfs, "rootfs", "", "")
 	f.IntVar(&o.slot, "slot", 1, "")
-	f.IntVar(&o.port, "port", 49990, "")
+	f.IntVar(&o.port, "port", 0, "")
 	f.IntVar(&o.vcpus, "vcpus", 1, "")
 	f.IntVar(&o.memory, "memory", 512, "")
 	f.IntVar(&o.diskSizeMiB, "disk-size-mib", 1024, "")
@@ -169,7 +169,7 @@ func parseTemplateBuildArgs(args []string) (templateBuildOptions, helpKind, erro
 	if o.rootfs != "" && !isCanonicalAbs(o.rootfs) {
 		return o, helpNone, hintErr("--rootfs must be an absolute canonical path")
 	}
-	if o.slot < 1 || o.slot > 32767 || o.port < 1024 || o.port > 65535 {
+	if o.slot < 1 || o.slot > 32767 || o.port != 0 && (o.port < 1024 || o.port > 65535) {
 		return o, helpNone, errInput
 	}
 	if o.vcpus < 1 || o.vcpus > 32 || o.memory < 128 || o.memory > 1048576 || o.diskSizeMiB < 1 || o.diskSizeMiB > 1048576 {

@@ -19,7 +19,7 @@ In a single-host deployment, add `httpPorts` at the top level of `sandboxd.json`
 ```
 
 - **Allowed ports**: unique integers `1..65535` (omit `49983`, added automatically). Firecracker helper supports up to 256 mappings/sandbox; `capacity-v1` placement supports at most 16 declared application ports per node.
-- **Host-port ceiling**: each sandbox reserves `1 + len(httpPorts)` host loopback ports from `portMin..portMax` (`1024..65535`), giving ceiling `floor((portMax - portMin + 1) / (1 + len(httpPorts)))`. Single-host mode requires a positive `maxInstances` within that ceiling; remote `node-agent` derives it when `maxInstances` is `0`.
+- **Capacity**: Firecracker nodes connect to each sandbox's private network peer on the declared guest port. No host port is reserved. Keep `portMin..portMax` configured for compatibility; specify `maxInstances` explicitly to avoid the legacy range-based default on `node-agent`.
 - **Immutable per node**: `httpPorts` is pinned in the node journal; changing it requires a fresh replacement node.
 
 ## Request routing and header isolation
@@ -38,7 +38,7 @@ Send one value for each header:
 | `X-Access-Token` | Current `envdAccessToken` for that sandbox |
 
 - Any of these three headers routes the request to the sandbox data path before management/health routes (even if empty/invalid). The owning node validates ownership, token, running state, `endAt`, and port mapping on every call (never wakes a suspended sandbox).
-- The relay forwards method, path, and query, rewrites `Host` to loopback, strips the 3 routing/token headers + `X-API-KEY` + internal node headers, and passes end-to-end `Authorization` through to your app. Port `49983` instead uses [restricted `envd` routes](../reference/api.md#envd-target-port-49983).
+- The relay forwards method, path, and query, rewrites `Host` to the private peer address and guest port, strips the 3 routing/token headers + `X-API-KEY` + internal node headers, and passes end-to-end `Authorization` through to your app. Port `49983` instead uses [restricted `envd` routes](../reference/api.md#envd-target-port-49983).
 
 ## Example request
 
@@ -78,7 +78,7 @@ Guest application status codes pass through, so the status alone does not identi
 
 ## Capture and restore of declared ports
 
-Full snapshots and shared checkpoints record the guest port set, not the source host port numbers. Restore allocates a new set of private loopback mappings.
+Full snapshots and shared checkpoints record the guest port set, not the source host port numbers. Restore exposes those ports on the restored sandbox's private peer.
 
 The receiving node must allow every captured application port. Extra ports on the receiver are not added to the restored sandbox; an envd-only snapshot still exposes only envd after restore. Probe the restored application with the new `sandboxID` and `envdAccessToken`. Using the source token with the new ID returns `401`.
 

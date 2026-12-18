@@ -84,7 +84,7 @@ Same-node restore alongside a live source requires capacity and host ports for *
 
 ### Captured HTTP declarations and receiver ceilings
 
-- **HTTP ports**: Captures record declared guest `httpPorts` (never host port numbers) and allocate fresh receiver loopback mappings. Receiver `httpPorts` must cover every captured port (broader policy does not add ports); probe with the **new** ID/token (`401` for source token — [Declared application HTTP](application-http.md)).
+- **HTTP ports**: Captures record declared guest `httpPorts` (never host port numbers). The receiving node exposes those ports on the restored sandbox's private peer. Receiver `httpPorts` must cover every captured port (broader policy does not add ports); probe with the **new** ID/token (`401` for source token — [Declared application HTTP](application-http.md)).
 - **Egress & broker grants**: Receiver `/etc/cellglen/vmm-helper.json` must permit captured workload/DNS/storage grants or restore refuses before VM boot (`egress_restore_incompatible`; broader ceiling does not widen grants; older captures without egress permit storage only). Restored sandboxes do **not** inherit broker routes — pass `--credential <name>` / `credentialRoutes` or reapply dynamic rules ([credential brokering](credentials.md)).
 
 ## HTTP / SDK walkthrough

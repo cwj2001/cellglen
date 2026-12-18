@@ -115,6 +115,7 @@ func TestTemplateBuildDryRunAndInProcessExecution(t *testing.T) {
 		"--vcpus", "2",
 		"--memory", "512",
 		"--disk-size-mib", "1",
+		"--port", "0",
 		"--dry-run",
 	}, bytes.NewReader(nil), &out, &diag)
 	if code != 0 {
@@ -263,6 +264,7 @@ func TestTemplateBuildRejectsTamperedArtifactsAndBadInputs(t *testing.T) {
 		{[]string{"template", "build", "--id", "ok", "--out", "/tmp/x", "--image", "alpine;evil"}, 2},
 		{[]string{"template", "build", "--id", "ok", "--out", "/tmp/x", "--image", "-leading-dash"}, 2},
 		{[]string{"template", "build", "--id", "ok", "--out", "/tmp/x", "--vcpus", "0"}, 2},
+		{[]string{"template", "build", "--id", "ok", "--out", "/tmp/x", "--port", "80"}, 2},
 		{[]string{"-o", "raw", "template", "build", "--id", "ok", "--out", "/tmp/x"}, 2},
 	} {
 		out.Reset()

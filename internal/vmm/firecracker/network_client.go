@@ -88,18 +88,18 @@ func PrepareNetwork(ctx context.Context, helper, id string, slot int, request Ne
 	return DecodeNetworkPlan(data)
 }
 
-// ApplyNetwork installs the exact captured declaration and scoped NAT/listeners.
+// ApplyNetwork installs the exact captured declaration and guest-port DNAT.
 // Failure or response loss is not evidence that no namespace was created.
-func ApplyNetwork(ctx context.Context, helper, id string, slot int, plan NetworkPlan, published [][2]uint16) (NetworkResult, error) {
-	if len(published) > egress.MaxRules {
+func ApplyNetwork(ctx context.Context, helper, id string, slot int, plan NetworkPlan, guestPorts []uint16) (NetworkResult, error) {
+	if len(guestPorts) > egress.MaxRules {
 		return NetworkResult{}, errors.New("too many published ports")
 	}
-	var args []string
-	for _, p := range published {
-		if p[0] == 0 || p[1] == 0 {
+	args := make([]string, 0, 2*len(guestPorts))
+	for _, gp := range guestPorts {
+		if gp == 0 {
 			return NetworkResult{}, errors.New("invalid published port")
 		}
-		args = append(args, "--host-port", strconv.Itoa(int(p[0]))+":"+strconv.Itoa(int(p[1])))
+		args = append(args, "--guest-port", strconv.Itoa(int(gp)))
 	}
 	data, err := invokeNetwork(ctx, helper, id, slot, "net-up", plan, args...)
 	if err != nil {

@@ -21,11 +21,11 @@ type envdResponse struct {
 }
 
 func (w *Worker) response(ctx context.Context, i core.Instance, method, path, token string, body any) (envdResponse, error) {
-	if err := core.ValidatePortMappings(i.Ports); err != nil {
+	baseURL, err := w.envdURL(i)
+	if err != nil {
 		return envdResponse{}, err
 	}
 	var data []byte
-	var err error
 	if body != nil {
 		data, err = json.Marshal(body)
 		if err != nil {
@@ -35,7 +35,7 @@ func (w *Worker) response(ctx context.Context, i core.Instance, method, path, to
 			return envdResponse{}, errors.New("cannot encode internal envd request")
 		}
 	}
-	r, err := http.NewRequestWithContext(ctx, method, i.RawURL()+path, bytes.NewReader(data))
+	r, err := http.NewRequestWithContext(ctx, method, baseURL+path, bytes.NewReader(data))
 	if err != nil {
 		if path == "/health" {
 			logSuspensionFailure(ctx, i, "", "health", "request-construct", err, 0)
@@ -99,7 +99,7 @@ func (w *Worker) expect(ctx context.Context, i core.Instance, method, path, toke
 	return err
 }
 func (w *Worker) Unfreeze(ctx context.Context, i core.Instance) error {
-	if !identifier.MatchString(i.ID) || core.ValidatePortMappings(i.Ports) != nil || len(i.AccessToken) < 32 {
+	if !identifier.MatchString(i.ID) || core.ValidateGuestPortMappings(i.Ports) != nil || len(i.AccessToken) < 32 {
 		return errors.New("invalid thaw instance")
 	}
 	return w.expect(ctx, i, http.MethodPost, "/unfreeze", i.AccessToken, nil, http.StatusNoContent)
