@@ -1,0 +1,43 @@
+internal/checkpointstore/reader.go
+  s_fba9a525017f75::t_13e4be2ef1703c 68
+internal/checkpointstore/types.go
+  s_fba9a525017f75::t_3798eeff18df7d 196
+internal/checkpointstore/v2_test.go
+  s_fba9a525017f75::t_ebd7a986fe91d7 12,16-17,20-27,59-71,73,80,94,102,110,154,158,161,177,189,235-344
+internal/nodeagent/checkpoint_incremental_test.go
+  s_fba9a525017f75::t_3810d7ccbafef8 7,9,11-12,100-103,114-120,276-438
+internal/nodeagent/checkpoint_protocol.go
+  s_fba9a525017f75::t_23d771ed6e188b 6-7,34-37,42-46
+internal/nodeagent/checkpoint_publish.go
+  s_fba9a525017f75::t_36b21ac13a4a13 8-12,44-48,60-179
+internal/worker/fc_checkpoint.go
+  s_fba9a525017f75::t_266541058e0a45 12,18,135-175,416-419,421-461,471-494,498,506,512,517-518,544-547,552
+internal/worker/fc_checkpoint_import.go
+  s_fba9a525017f75::t_9415a07a180236 35,40,43-64,96,100-129,131,167,171-178
+internal/worker/fc_diff_checkpoint_test.go
+  s_fba9a525017f75::t_763c9043179122 4,10,116-227
+internal/worker/fc_diff_snapshot_test.go
+  s_fba9a525017f75::t_7c563942656bd2 16,21,102-258
+internal/worker/fc_fiemap_linux.go
+  s_fba9a525017f75::t_03e9596e79bedd 1-152
+internal/worker/fc_snapshot.go
+  s_fba9a525017f75::t_867cd62dc6a873 49,52,76
+internal/worker/fc_template.go
+  s_fba9a525017f75::t_72c652eb427fa7 12,168-195
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "689b16405ce226426c4f32a0e544eb178cbd3dce",
+  "prompts": {},
+  "sessions": {
+    "s_fba9a525017f75": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "3c3d1caa-c24a-4d65-8e64-c9caf1e82b89",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
