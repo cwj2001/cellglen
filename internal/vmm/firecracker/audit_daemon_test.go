@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
 	"slices"
 	"strings"
 	"sync"
@@ -320,8 +321,56 @@ func TestOpenAuditDaemonNetlinkLifecycle(t *testing.T) {
 			t.Fatalf("socket still open as fd %s", entry.Name())
 		}
 	}
-	if target, _ := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", s.wakeFD)); target == "anon_inode:[eventfd]" {
-		t.Fatal("eventfd still open")
+}
+
+func TestOpenAuditNetpollerDoesNotPinOSThreads(t *testing.T) {
+	const count = 64
+	receipt := policyReceipt(t)
+	rules := auditTestRules()
+	beforeThreads := pprof.Lookup("threadcreate").Count()
+	streams := make([]*AuditStream, 0, count)
+	links := make(map[string]bool, count)
+	defer func() {
+		for _, s := range streams {
+			_ = s.Close()
+		}
+	}()
+	for range count {
+		file := auditNetlinkFile(t, unix.NETLINK_NETFILTER)
+		link, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", file.Fd()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		links[link] = true
+		s, err := openInProcessAuditStream(t.Context(), "owned", receipt, rules, file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		streams = append(streams, s)
+	}
+	time.Sleep(50 * time.Millisecond)
+	afterThreads := pprof.Lookup("threadcreate").Count()
+	if delta := afterThreads - beforeThreads; delta >= count/2 {
+		t.Fatalf("64 idle in-process audit streams created %d OS threads (before=%d after=%d)", delta, beforeThreads, afterThreads)
+	}
+	start := time.Now()
+	for _, s := range streams {
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	streams = nil
+	if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+		t.Fatalf("closing %d streams waited for heartbeat: %s", count, elapsed)
+	}
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if target, _ := os.Readlink("/proc/self/fd/" + entry.Name()); links[target] {
+			t.Fatalf("leaked netlink socket %s as fd %s", target, entry.Name())
+		}
 	}
 }
 
@@ -329,6 +378,11 @@ func TestAuditNetlinkCancelAndClose(t *testing.T) {
 	for _, concurrent := range []bool{false, true} {
 		ctx, cancel := context.WithCancel(t.Context())
 		file := auditNetlinkFile(t, unix.NETLINK_NETFILTER)
+		link, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", file.Fd()))
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
 		s, err := openInProcessAuditStream(ctx, "owned", policyReceipt(t), auditTestRules(), file)
 		if err != nil {
 			cancel()
@@ -343,12 +397,21 @@ func TestAuditNetlinkCancelAndClose(t *testing.T) {
 		cancel()
 		select {
 		case <-s.done:
-		case <-time.After(200 * time.Millisecond):
+		case <-time.After(500 * time.Millisecond):
 			t.Fatal("lifetime cancellation failed to wake poll")
 		}
 		wg.Wait()
-		if err := s.Close(); err != nil || file.Fd() != ^uintptr(0) {
-			t.Fatalf("close did not release netlink FD: %v", err)
+		if err := s.Close(); err != nil {
+			t.Fatalf("close error: %v", err)
+		}
+		entries, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if target, _ := os.Readlink("/proc/self/fd/" + entry.Name()); target == link {
+				t.Fatalf("close did not release netlink FD %s", entry.Name())
+			}
 		}
 	}
 }

@@ -324,12 +324,14 @@ func (a *Agent) reattachEgressAudit(ctx context.Context, helper, id string, slot
 			return ErrClosed
 		}
 		if err == nil && r.streams[key] == old && !old.stopping {
-			if err := old.stream.UpdateReceipt(receipt, rules); err == nil {
-				old.receipt.Store(&receipt)
-				delete(r.degraded, id)
+			if uerr := old.stream.UpdateReceipt(receipt, rules); uerr != nil {
 				r.mu.Unlock()
-				return nil
+				return uerr
 			}
+			old.receipt.Store(&receipt)
+			delete(r.degraded, id)
+			r.mu.Unlock()
+			return nil
 		}
 		old = r.streams[key]
 		_, degraded = r.degraded[id]
@@ -381,12 +383,20 @@ func (a *Agent) reattachEgressAudit(ctx context.Context, helper, id string, slot
 		}
 	}
 	if err != nil {
-		cancel()
+		var markDegraded bool
 		r.mu.Lock()
 		if r.attaching[key] == token {
 			delete(r.attaching, key)
+			if !r.closed && life.Err() == nil && r.streams[key] == nil {
+				r.degraded[id] = egressAuditProblem{slot: slot, birth: key}
+				markDegraded = true
+			}
 		}
 		r.mu.Unlock()
+		cancel()
+		if markDegraded {
+			r.store.Loss("attach", 0, time.Now().UTC())
+		}
 		return err
 	}
 	r.mu.Lock()

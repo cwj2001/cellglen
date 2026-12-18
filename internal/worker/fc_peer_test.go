@@ -114,10 +114,17 @@ func TestProvePortListenersDirectAndLegacy(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			i := core.Instance{ID: "ready", Ports: []core.PortMapping{{GuestPort: 8080}, {GuestPort: core.EnvdPort}}}
 			listeners := make(map[int]*net.TCPListener, len(i.Ports))
+			var unlisteningApp netip.AddrPort
 			for n, port := range i.Ports {
 				l, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 				if err != nil {
 					t.Fatal(err)
+				}
+				if name == "direct" && port.GuestPort != core.EnvdPort {
+					// Agent-mode sandboxes may start declared HTTP servers after create.
+					unlisteningApp = l.Addr().(*net.TCPAddr).AddrPort()
+					_ = l.Close()
+					continue
 				}
 				defer l.Close()
 				listeners[port.GuestPort] = l
@@ -130,6 +137,9 @@ func TestProvePortListenersDirectAndLegacy(t *testing.T) {
 				w.guestAddr = func(_ core.Instance, port int) (netip.AddrPort, error) {
 					if l, ok := listeners[port]; ok {
 						return l.Addr().(*net.TCPAddr).AddrPort(), nil
+					}
+					if port == 8080 && unlisteningApp.IsValid() {
+						return unlisteningApp, nil
 					}
 					return netip.AddrPort{}, errors.New("unpublished port")
 				}

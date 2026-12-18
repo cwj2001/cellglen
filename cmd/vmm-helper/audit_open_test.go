@@ -258,17 +258,26 @@ func TestAuditDaemonOversizedReplyClosesFD(t *testing.T) {
 
 func TestNFLOGConfigResultDistinguishesBusyGroup(t *testing.T) {
 	for _, tc := range []struct {
-		code int32
-		want string
-	}{{0, ""}, {-int32(unix.EBUSY), "audit reader already attached"}, {-int32(unix.EPERM), "NFLOG configuration refused"}} {
+		code      int32
+		bindGroup bool
+		want      string
+	}{
+		{0, false, ""},
+		{0, true, ""},
+		{-int32(unix.EBUSY), false, "audit reader already attached"},
+		{-int32(unix.EBUSY), true, "audit reader already attached"},
+		{-int32(unix.EPERM), true, "audit reader already attached"},
+		{-int32(unix.EPERM), false, "NFLOG configuration refused"},
+		{-int32(unix.EINVAL), true, "NFLOG configuration refused"},
+	} {
 		var payload [4]byte
 		binary.NativeEndian.PutUint32(payload[:], uint32(tc.code))
-		err := nflogConfigResult(payload[:])
+		err := nflogConfigResult(payload[:], tc.bindGroup)
 		if (err == nil) != (tc.want == "") || err != nil && err.Error() != tc.want {
-			t.Fatalf("ack code %d: got %v, want %q", tc.code, err, tc.want)
+			t.Fatalf("ack code %d (bindGroup=%t): got %v, want %q", tc.code, tc.bindGroup, err, tc.want)
 		}
 	}
-	if err := nflogConfigResult([]byte{0, 0, 0}); err == nil {
+	if err := nflogConfigResult([]byte{0, 0, 0}, true); err == nil {
 		t.Fatal("short acknowledgement accepted")
 	}
 }

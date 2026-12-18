@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"os"
+	"syscall"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/egress"
@@ -33,21 +34,35 @@ func openInProcessAuditStream(ctx context.Context, id string, receipt NetworkRec
 	if _, _, _, _, err = unix.Recvmsg(fd, probe[:], nil, unix.MSG_PEEK|unix.MSG_DONTWAIT); err != nil && !retryAuditRead(err) {
 		return nil, errors.New("unprivileged NFLOG receive unavailable")
 	}
+	// Mark the open file description non-blocking BEFORE dup + os.NewFile so Go
+	// registers the netlink FD in its shared runtime epoll netpoller instead of
+	// pinning one OS thread per idle sandbox.
 	if err = unix.SetNonblock(fd, true); err != nil {
 		return nil, errors.New("nonblocking NFLOG receive unavailable")
 	}
-	wakeFD, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
+	dupFD, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
-		return nil, errors.New("NFLOG wakeup unavailable")
+		return nil, errors.New("nonblocking NFLOG receive unavailable")
+	}
+	polledFile := os.NewFile(uintptr(dupFD), "nflog")
+	_ = sockFile.Close()
+	sockFile = polledFile
+	rawConn, err := polledFile.SyscallConn()
+	if err != nil {
+		return nil, errors.New("nonblocking NFLOG receive unavailable")
+	}
+	if err = polledFile.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		return nil, errors.New("nonblocking NFLOG receive unavailable")
 	}
 	s := &AuditStream{
 		id: id, receipt: receipt, rules: rules, inProcess: true,
-		events: make(chan AuditMessage), done: make(chan struct{}), stopCh: make(chan struct{}), wakeFD: wakeFD,
+		events: make(chan AuditMessage), done: make(chan struct{}), stopCh: make(chan struct{}),
+		polledFile: polledFile,
 	}
 	attached := s.stampAudit(receipt, AuditMessage{Kind: "attached", Receipt: &receipt, Reason: "attach"})
 	s.pending = &attached
 	s.stopCancel = context.AfterFunc(ctx, s.triggerStop)
-	go s.readAudit(sockFile, fd)
+	go s.readAudit(polledFile, rawConn)
 	return s, nil
 }
 
@@ -56,7 +71,7 @@ func retryAuditRead(err error) bool {
 }
 
 // Close and lifetime cancellation can race with each other and with an
-// independent receive failure. Never write to an already recycled eventfd.
+// independent receive failure. Synchronize deadline wakeups against Close.
 func (s *AuditStream) triggerStop() {
 	s.wakeMu.Lock()
 	defer s.wakeMu.Unlock()
@@ -66,66 +81,90 @@ func (s *AuditStream) triggerStop() {
 	default:
 		close(s.stopCh)
 	}
-	if !s.wakeClosed {
-		var value [8]byte
-		binary.NativeEndian.PutUint64(value[:], 1)
-		for {
-			if _, err := unix.Write(s.wakeFD, value[:]); err != unix.EINTR {
-				break
-			}
-		}
+	if !s.wakeClosed && s.polledFile != nil {
+		_ = s.polledFile.SetReadDeadline(time.Unix(1, 0))
 	}
 }
 
-func (s *AuditStream) readAudit(sockFile *os.File, fd int) {
+func (s *AuditStream) readAudit(polledFile *os.File, rawConn syscall.RawConn) {
 	defer func() {
 		s.stopCancel()
-		_ = sockFile.Close()
 		s.wakeMu.Lock()
 		s.wakeClosed = true
-		_ = unix.Close(s.wakeFD)
+		_ = polledFile.Close()
 		s.wakeMu.Unlock()
 		close(s.events)
 		close(s.done)
 	}()
-	if err := s.pollAudit(fd); err != context.Canceled {
+	if err := s.pollAudit(polledFile, rawConn); err != context.Canceled {
 		s.streamErr = err
 	}
 }
 
-func (s *AuditStream) pollAudit(fd int) error {
-	pollFds := [...]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}, {Fd: int32(s.wakeFD), Events: unix.POLLIN}}
+func (s *AuditStream) pollAudit(polledFile *os.File, rawConn syscall.RawConn) error {
 	var sequence nflog.SequenceTracker
 	var buffer []byte
 	for {
-		nReady, err := unix.Poll(pollFds[:], 1000)
+		s.wakeMu.Lock()
+		select {
+		case <-s.stopCh:
+			s.wakeMu.Unlock()
+			return nil
+		default:
+		}
+		if err := polledFile.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			s.wakeMu.Unlock()
+			return errors.New("NFLOG poll unavailable")
+		}
+		s.wakeMu.Unlock()
+
+		var (
+			n, flags int
+			from     unix.Sockaddr
+			recvErr  error
+			gotEvent bool
+		)
+		pollErr := rawConn.Read(func(fd uintptr) bool {
+			if buffer == nil {
+				// Avoid allocating 64 KiB for idle sandboxes before traffic arrives.
+				var peek [1]byte
+				if _, _, _, _, pe := unix.Recvmsg(int(fd), peek[:], nil, unix.MSG_PEEK|unix.MSG_DONTWAIT); pe != nil {
+					if pe == unix.EAGAIN || pe == unix.EWOULDBLOCK {
+						return false
+					}
+					recvErr = pe
+					gotEvent = true
+					return true
+				}
+				buffer = make([]byte, 65536)
+			}
+			// EPOLLERR on ENOBUFS wakes Read; recvmsg retrieves and clears it.
+			n, _, flags, from, recvErr = unix.Recvmsg(int(fd), buffer, nil, 0)
+			if recvErr == unix.EAGAIN || recvErr == unix.EWOULDBLOCK {
+				return false
+			}
+			gotEvent = true
+			return true
+		})
 		select {
 		case <-s.stopCh:
 			return nil
 		default:
 		}
-		if err == unix.EINTR {
-			continue
-		}
-		if err != nil || pollFds[0].Revents&unix.POLLNVAL != 0 {
-			return errors.New("NFLOG poll unavailable")
-		}
-		if pollFds[1].Revents != 0 {
-			return nil
-		}
-		if nReady == 0 {
+		if errors.Is(pollErr, os.ErrDeadlineExceeded) {
 			receipt, _ := s.auditSnapshot()
 			if err := s.sendAudit(receipt, AuditMessage{Kind: "heartbeat"}); err != nil {
 				return err
 			}
 			continue
 		}
-		// POLLERR can indicate ENOBUFS: recvmsg retrieves and clears it.
-		if buffer == nil {
-			buffer = make([]byte, 65536)
+		if pollErr != nil {
+			return errors.New("NFLOG poll unavailable")
 		}
-		n, _, flags, from, err := unix.Recvmsg(fd, buffer, nil, 0)
-		if err := s.processAuditRead(&sequence, buffer, n, flags, from, err); err != nil {
+		if !gotEvent {
+			continue
+		}
+		if err := s.processAuditRead(&sequence, buffer, n, flags, from, recvErr); err != nil {
 			return err
 		}
 	}

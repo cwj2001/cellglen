@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -142,7 +143,7 @@ type AuditStream struct {
 	stopCancel func() bool
 	closeOnce  sync.Once
 	wakeMu     sync.Mutex
-	wakeFD     int
+	polledFile *os.File
 	wakeClosed bool
 }
 
@@ -160,6 +161,12 @@ func (s *AuditStream) UpdateReceipt(receipt NetworkReceipt, rules []egress.RuleI
 	defer s.stateMu.Unlock()
 	if receipt.Birth != s.receipt.Birth || receipt.BootID != s.receipt.BootID || receipt.Generation < s.receipt.Generation {
 		return auditReasonFailure("network_policy_receipt_invalid")
+	}
+	if receipt.Generation == s.receipt.Generation {
+		if receipt != s.receipt || !slices.Equal(rules, s.rules) {
+			return auditReasonFailure("network_policy_receipt_invalid")
+		}
+		return nil
 	}
 	s.receipt, s.rules = receipt, slices.Clone(rules)
 	return nil
