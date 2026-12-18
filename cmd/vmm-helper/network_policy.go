@@ -302,13 +302,13 @@ func dumpHostInterfaceAddrsOnce(allowUnknownIface bool) ([]hostInterfaceAddr, bo
 // listHostInterfaceAddrs reads every host IPv4/IPv6 address with its owning
 // interface name in O(N) using one RTM_GETLINK dump and one RTM_GETADDR dump
 // coordinated under host-if.lock (LOCK_SH) against sibling slot veth add/del.
-func listHostInterfaceAddrs() ([]hostInterfaceAddr, error) {
+func (h *authority) listHostInterfaceAddrs() ([]hostInterfaceAddr, error) {
 	const maxAttempts = 10
 	for attempt := range maxAttempts {
 		var entries []hostInterfaceAddr
 		var retry bool
 		var err error
-		lockErr := withHostIFLock(unix.LOCK_SH, func() error {
+		lockErr := h.withHostIFLock(unix.LOCK_SH, func() error {
 			entries, retry, err = dumpHostInterfaceAddrsOnce(attempt == maxAttempts-1)
 			return nil
 		})
@@ -348,16 +348,20 @@ func filterHostAddresses(entries []hostInterfaceAddr, protected []netip.Prefix) 
 	return out, nil
 }
 
-func hostAddresses() ([]netip.Addr, error) {
-	entries, err := listHostInterfaceAddrs()
+func (h *authority) hostAddresses() ([]netip.Addr, error) {
+	entries, err := h.listHostInterfaceAddrs()
 	if err != nil {
 		return nil, err
 	}
 	protected := egress.ProtectedPrefixes()
-	if current != nil && current.config.NetworkIPv6 != nil {
-		protected = append(protected, current.config.NetworkIPv6.GuestPrefix, current.config.NetworkIPv6.UplinkPrefix)
+	if h != nil && h.config.NetworkIPv6 != nil {
+		protected = append(protected, h.config.NetworkIPv6.GuestPrefix, h.config.NetworkIPv6.UplinkPrefix)
 	}
 	return filterHostAddresses(entries, protected)
+}
+
+func hostAddresses() ([]netip.Addr, error) {
+	return current.hostAddresses()
 }
 
 func boundCeiling(c firecracker.JailConfig, t egress.Topology) egress.Ceiling {
@@ -594,15 +598,28 @@ func canonicalNFT(data []byte) ([]byte, error) {
 	return json.Marshal(objects)
 }
 
-func observeRawNFT(args ...string) ([]byte, error) {
+const (
+	maxNFTTableBytes   = 2 << 20
+	maxNFTRulesetBytes = 6 << 20
+)
+
+func observeRawNFTWithLimit(limit int, args ...string) ([]byte, error) {
 	cmd := exec.Command("nft", append([]string{"-j", "list"}, args...)...)
-	var out boundedNFTOutput
+	out := boundedNFTOutput{limit: limit}
 	cmd.Stdout = &out
 	cmd.Stderr = io.Discard
 	if cmd.Run() != nil {
 		return nil, errors.New("nft projection inspection unavailable")
 	}
 	return out.data, nil
+}
+
+func observeRawNFT(args ...string) ([]byte, error) {
+	return observeRawNFTWithLimit(maxNFTTableBytes, args...)
+}
+
+func observeRawRuleset() ([]byte, error) {
+	return observeRawNFTWithLimit(maxNFTRulesetBytes, "ruleset")
 }
 
 func observeNFT(args ...string) ([]byte, error) {
@@ -837,10 +854,17 @@ func canonicalEgressTableNFT(data []byte, s state, readSet egressdns.SetElementR
 	return json.Marshal(objects)
 }
 
-type boundedNFTOutput struct{ data []byte }
+type boundedNFTOutput struct {
+	data  []byte
+	limit int
+}
 
 func (o *boundedNFTOutput) Write(p []byte) (int, error) {
-	if len(p) > 2<<20-len(o.data) {
+	limit := o.limit
+	if limit <= 0 {
+		limit = maxNFTTableBytes
+	}
+	if len(p) > limit-len(o.data) {
 		return 0, errors.New("nft output limit")
 	}
 	o.data = append(o.data, p...)
@@ -894,10 +918,86 @@ func observeHostNATElement(iface string) ([]byte, error) {
 	return trimmed, nil
 }
 
-func enforcementDigest(s state) (string, error) {
-	h := sha256.New()
+// partitionNamespaceRuleset splits a single `nft -j list ruleset` dump from a
+// slot namespace into the three expected managed table payloads while rejecting
+// any unexpected extra table or object inside the slot namespace.
+func partitionNamespaceRuleset(data []byte) (egressInet, egressARP, vmmInet []byte, err error) {
+	if len(data) > maxNFTRulesetBytes {
+		return nil, nil, nil, errors.New("nft observation exceeds bounds")
+	}
+	var wire struct {
+		NFTables []map[string]json.RawMessage `json:"nftables"`
+	}
+	if json.Unmarshal(data, &wire) != nil || len(wire.NFTables) == 0 {
+		return nil, nil, nil, errors.New("invalid nft observation")
+	}
+	var inetEgress, arpEgress, inetVMM []map[string]json.RawMessage
+	for _, obj := range wire.NFTables {
+		if len(obj) != 1 {
+			return nil, nil, nil, errors.New("invalid nft object")
+		}
+		if _, ok := obj["metainfo"]; ok {
+			continue
+		}
+		var kind string
+		var body json.RawMessage
+		for k, v := range obj {
+			kind, body = k, v
+		}
+		var meta struct {
+			Family string `json:"family"`
+			Table  string `json:"table"`
+			Name   string `json:"name"`
+		}
+		if json.Unmarshal(body, &meta) != nil {
+			return nil, nil, nil, errors.New("invalid nft object")
+		}
+		tbl := meta.Table
+		if kind == "table" {
+			tbl = meta.Name
+		}
+		if meta.Family == "" || tbl == "" {
+			return nil, nil, nil, errors.New("invalid nft object")
+		}
+		switch [2]string{meta.Family, tbl} {
+		case [2]string{"inet", "cellglen_egress"}:
+			inetEgress = append(inetEgress, obj)
+		case [2]string{"arp", "cellglen_egress"}:
+			arpEgress = append(arpEgress, obj)
+		case [2]string{"inet", "cellglen_vmm"}:
+			inetVMM = append(inetVMM, obj)
+		default:
+			return nil, nil, nil, errors.New("installed network policy mismatch")
+		}
+	}
+	if len(inetEgress) == 0 || len(arpEgress) == 0 || len(inetVMM) == 0 {
+		return nil, nil, nil, errors.New("nft projection inspection unavailable")
+	}
+	wrap := func(objs []map[string]json.RawMessage) ([]byte, error) {
+		return json.Marshal(struct {
+			NFTables []map[string]json.RawMessage `json:"nftables"`
+		}{NFTables: objs})
+	}
+	if egressInet, err = wrap(inetEgress); err != nil {
+		return nil, nil, nil, err
+	}
+	if egressARP, err = wrap(arpEgress); err != nil {
+		return nil, nil, nil, err
+	}
+	if vmmInet, err = wrap(inetVMM); err != nil {
+		return nil, nil, nil, err
+	}
+	return egressInet, egressARP, vmmInet, nil
+}
+
+func (h *authority) enforcementDigest(s state) (string, error) {
+	sum := sha256.New()
 	if err := inNetworkNamespace(namespace(s.Index), func() error {
-		egressRaw, err := observeRawNFT("table", "inet", "cellglen_egress")
+		rulesetRaw, err := observeRawRuleset()
+		if err != nil {
+			return err
+		}
+		egressRaw, arpRaw, vmmRaw, err := partitionNamespaceRuleset(rulesetRaw)
 		if err != nil {
 			return err
 		}
@@ -905,46 +1005,50 @@ func enforcementDigest(s state) (string, error) {
 		if err != nil {
 			return err
 		}
-		h.Write(egressCanon)
-		h.Write([]byte{0})
-		for _, target := range [][]string{{"table", "arp", "cellglen_egress"}, {"table", "inet", "cellglen_vmm"}} {
-			b, err := observeNFT(target...)
+		sum.Write(egressCanon)
+		sum.Write([]byte{0})
+		for _, tableRaw := range [][]byte{arpRaw, vmmRaw} {
+			b, err := canonicalNFT(tableRaw)
 			if err != nil {
 				return err
 			}
-			h.Write(b)
-			h.Write([]byte{0})
+			sum.Write(b)
+			sum.Write([]byte{0})
 		}
 		return nil
 	}); err != nil {
 		return "", err
 	}
-	if err := withHostNFTLock(unix.LOCK_SH, func() error {
+	if err := h.withHostNFTLock(unix.LOCK_SH, func() error {
 		if len(s.HostStoragePorts) > 0 {
 			b, err := observeNFT("chain", "inet", "cellglen_vmm", fmt.Sprintf("vm_%d", s.Index))
 			if err != nil {
 				return err
 			}
-			h.Write(b)
-			h.Write([]byte{0})
+			sum.Write(b)
+			sum.Write([]byte{0})
 		}
 		b, err := observeNFT("chain", "inet", "cellglen_vmm", hostNATChainName)
 		if err != nil {
 			return err
 		}
-		h.Write(b)
-		h.Write([]byte{0})
+		sum.Write(b)
+		sum.Write([]byte{0})
 		elem, err := observeHostNATElement(veth(s.Index))
 		if err != nil {
 			return err
 		}
-		h.Write(elem)
-		h.Write([]byte{0})
+		sum.Write(elem)
+		sum.Write([]byte{0})
 		return nil
 	}); err != nil {
 		return "", err
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return hex.EncodeToString(sum.Sum(nil)), nil
+}
+
+func enforcementDigest(s state) (string, error) {
+	return current.enforcementDigest(s)
 }
 
 func recordedNetworkPlan(c firecracker.JailConfig, s state, inventory []netip.Addr) (egress.RulesetPlan, error) {
@@ -984,44 +1088,50 @@ func authorizeSlotBoot(c firecracker.JailConfig, s state, inventory []netip.Addr
 	return authorizeNetworkPlan(boundCeiling(c, topology), firecracker.NetworkPlan{Policy: *s.Policy, Restore: s.Restore})
 }
 
-func inspectNetworkBeforeBoot(s state) error {
-	if err := inspectNetwork(s); err != nil {
-		return err
-	}
-	inventory, err := hostAddresses()
+func (h *authority) inspectNetworkBeforeBoot(s state) error {
+	inventory, _, err := h.inspectNetworkWithInventory(s)
 	if err != nil {
 		return err
 	}
-	return authorizeSlotBoot(current.config, s, inventory)
+	return authorizeSlotBoot(h.config, s, inventory)
 }
 
-func inspectNetwork(s state) error {
+func (h *authority) inspectNetwork(s state) error {
+	_, _, err := h.inspectNetworkWithInventory(s)
+	return err
+}
+
+func (h *authority) inspectNetworkWithInventory(s state) ([]netip.Addr, egress.RulesetPlan, error) {
 	if s.Policy == nil || s.Receipt.Validate() != nil || s.Receipt.PolicyDigest != s.Policy.Digest {
-		return errors.New("network policy receipt missing or incompatible")
+		return nil, egress.RulesetPlan{}, errors.New("network policy receipt missing or incompatible")
 	}
 	dev, ino, err := namespaceIdentity(s.Index)
 	if err != nil {
-		return err
+		return nil, egress.RulesetPlan{}, err
 	}
 	if dev != s.Receipt.NamespaceDevice || ino != s.Receipt.NamespaceInode {
-		return errors.New("network namespace identity mismatch")
+		return nil, egress.RulesetPlan{}, errors.New("network namespace identity mismatch")
 	}
-	inventory, err := hostAddresses()
+	inventory, err := h.hostAddresses()
 	if err != nil {
-		return err
+		return nil, egress.RulesetPlan{}, err
 	}
-	if _, err := recordedNetworkPlan(current.config, s, inventory); err != nil {
-		return err
-	}
-	observed, err := enforcementDigest(s)
+	plan, err := recordedNetworkPlan(h.config, s, inventory)
 	if err != nil {
-		return err
+		return nil, egress.RulesetPlan{}, err
+	}
+	observed, err := h.enforcementDigest(s)
+	if err != nil {
+		return nil, egress.RulesetPlan{}, err
 	}
 	if observed != s.Receipt.EnforcementDigest {
-		return errors.New("installed network policy mismatch")
+		return nil, egress.RulesetPlan{}, errors.New("installed network policy mismatch")
 	}
-	return nil
+	return inventory, plan, nil
 }
+
+func inspectNetworkBeforeBoot(s state) error { return current.inspectNetworkBeforeBoot(s) }
+func inspectNetwork(s state) error           { return current.inspectNetwork(s) }
 
 func helperFlagAllowed(verb, name string) bool {
 	switch verb {

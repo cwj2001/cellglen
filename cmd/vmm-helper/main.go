@@ -65,45 +65,8 @@ func nft(script string) error {
 	return nil
 }
 
-// withHostNFTLock coordinates host-namespace cellglen_vmm table reads (LOCK_SH)
-// and mutations (LOCK_EX) so concurrent net-up/net-down/net-update helpers do
-// not hit nf_tables netlink generation mismatch / NLM_F_DUMP_INTR errors.
-// Always acquired inside slotLock(n) (or without holding other locks) and never
-// acquires another lock.
-func withHostNFTLock(how int, fn func() error) error {
-	if current != nil && current.slots != nil {
-		lock, err := beneath(current.slots, "host-nft.lock", unix.O_CREAT|unix.O_RDWR, 0600)
-		if err != nil {
-			return err
-		}
-		defer lock.Close()
-		if err = unix.Flock(int(lock.Fd()), how); err != nil {
-			return err
-		}
-	}
-	return fn()
-}
-
-// withHostIFLock coordinates host-namespace interface/address netlink dumps
-// (LOCK_SH) against host-side slot veth add/del mutations (LOCK_EX) so
-// concurrent net-up/net-down waves do not trigger kernel NLM_F_DUMP_INTR
-// interrupts in hostAddresses(). Strict leaf lock: never acquires another lock.
-func withHostIFLock(how int, fn func() error) error {
-	if current != nil && current.slots != nil {
-		lock, err := beneath(current.slots, "host-if.lock", unix.O_CREAT|unix.O_RDWR, 0600)
-		if err != nil {
-			return err
-		}
-		defer lock.Close()
-		if err = unix.Flock(int(lock.Fd()), how); err != nil {
-			return err
-		}
-	}
-	return fn()
-}
-
-func hostNFT(script string) error {
-	return withHostNFTLock(unix.LOCK_EX, func() error {
+func (h *authority) hostNFT(script string) error {
+	return h.withHostNFTLock(unix.LOCK_EX, func() error {
 		return nft(script)
 	})
 }
@@ -191,8 +154,8 @@ func interfaceProbeResult(err error) (bool, error) {
 	return err == nil, err
 }
 
-func down(id string, n int) error {
-	s, err := recordFor(id, n)
+func (h *authority) down(id string, n int) error {
+	s, err := h.recordFor(id, n)
 	if err != nil {
 		return err
 	}
@@ -232,7 +195,7 @@ func down(id string, n int) error {
 	if err = removeNetworkArtifact(func() (bool, error) {
 		return interfaceExists(veth(n))
 	}, func() error {
-		return withHostIFLock(unix.LOCK_EX, func() error {
+		return h.withHostIFLock(unix.LOCK_EX, func() error {
 			return run("ip", "link", "del", veth(n))
 		})
 	}); err != nil {
@@ -240,11 +203,13 @@ func down(id string, n int) error {
 	}
 	// destroy (nft >= 1.0.8) removes the element/chains and accepts absence,
 	// so retried teardown needs no existence probe.
-	if err = hostNFT(hostDownNFTScript(n, veth(n))); err != nil {
+	if err = h.hostNFT(hostDownNFTScript(n, veth(n))); err != nil {
 		return err
 	}
-	return unix.Unlinkat(int(current.slots.Fd()), stateName(n), 0)
+	return h.unlinkSlotState(n)
 }
+
+func down(id string, n int) error { return current.down(id, n) }
 
 type portMapping struct{ host, guest int }
 
@@ -279,7 +244,7 @@ func namespaceNATScript(plan egress.RulesetPlan, host, peer string, maps []portM
 	return script, nil
 }
 
-func up(id string, n int, ports []string, input firecracker.NetworkPlan) (err error) {
+func (h *authority) up(peerGID int, id string, n int, ports []string, input firecracker.NetworkPlan, out io.Writer) (err error) {
 	host, peer, err := addresses(n)
 	if err != nil {
 		return err
@@ -287,7 +252,7 @@ func up(id string, n int, ports []string, input firecracker.NetworkPlan) (err er
 	if !identifier.MatchString(id) {
 		return errors.New("invalid id")
 	}
-	if s, e := load(n); e == nil {
+	if s, e := h.load(n); e == nil {
 		return fmt.Errorf("index already owned by %s", s.ID)
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return e
@@ -322,23 +287,23 @@ func up(id string, n int, ports []string, input firecracker.NetworkPlan) (err er
 		maps = append(maps, portMapping{hp, gp})
 		published = append(published, uint16(gp))
 	}
-	inventory, err := hostAddresses()
+	inventory, err := h.hostAddresses()
 	if err != nil {
 		return err
 	}
-	plan, err := compileNetwork(current.config, n, input, inventory, published)
+	plan, err := compileNetwork(h.config, n, input, inventory, published)
 	if err != nil {
 		return err
 	}
-	bootID := current.bootID
+	bootID := h.bootID
 	s := state{ID: id, Index: n, Policy: &input.Policy, Restore: input.Restore, HostStoragePorts: locals, CredentialBrokerPorts: brokerPorts, PublishedTCP: published,
 		Receipt: firecracker.NetworkReceipt{Version: 1, Birth: rand.Text(), BootID: bootID, PolicyDigest: input.Policy.Digest, CompilerVersion: plan.CompilerVersion, PlanDigest: plan.Digest, Generation: 1}}
-	if err = reserveSlot(s); err != nil {
+	if err = h.reserveSlot(s); err != nil {
 		return err
 	}
 	defer func() {
 		if err != nil {
-			if e := down(id, n); e != nil {
+			if e := h.down(id, n); e != nil {
 				err = errors.Join(err, e)
 			}
 		}
@@ -346,7 +311,7 @@ func up(id string, n int, ports []string, input firecracker.NetworkPlan) (err er
 	ns := namespace(n)
 	// Namespace creation and host-side links share one ip process; serialize
 	// host-side veth mutations with LOCK_EX against concurrent hostAddresses() dumps.
-	if err = withHostIFLock(unix.LOCK_EX, func() error {
+	if err = h.withHostIFLock(unix.LOCK_EX, func() error {
 		return ipBatch(fmt.Sprintf("netns add %s\nlink add %s type veth peer name uplink netns %s\naddr add %s/31 dev %s\nlink set %s up\n", ns, veth(n), ns, host, veth(n), veth(n)))
 	}); err != nil {
 		return err
@@ -355,19 +320,19 @@ func up(id string, n int, ports []string, input firecracker.NetworkPlan) (err er
 	if err != nil {
 		return err
 	}
-	if err = save(s); err != nil {
+	if err = h.save(s); err != nil {
 		return err
 	}
 	if input.Policy.IPv6 {
-		_, _, host6, peer6 := slotIPv6(current.config, n)
-		guest6, _, _, _ := slotIPv6(current.config, n)
-		if err = withHostIFLock(unix.LOCK_EX, func() error {
+		_, _, host6, peer6 := slotIPv6(h.config, n)
+		guest6, _, _, _ := slotIPv6(h.config, n)
+		if err = h.withHostIFLock(unix.LOCK_EX, func() error {
 			return ipBatch(fmt.Sprintf("-6 addr add %s/127 dev %s\n-6 route add %s via %s dev %s\n", host6, veth(n), netip.PrefixFrom(guest6, 64).Masked(), peer6, veth(n)))
 		}); err != nil {
 			return err
 		}
 	}
-	config := current.config
+	config := h.config
 	vmUID, err := config.VMMUID(n)
 	if err != nil {
 		return err
@@ -395,7 +360,7 @@ func up(id string, n int, ports []string, input firecracker.NetworkPlan) (err er
 			return err
 		}
 		if input.Policy.IPv6 {
-			_, gateway6, host6, peer6 := slotIPv6(current.config, n)
+			_, gateway6, host6, peer6 := slotIPv6(h.config, n)
 			if err := ipBatch(fmt.Sprintf("-6 addr add %s/127 dev uplink\n-6 route add default via %s dev uplink\n-6 addr add %s/64 dev tap0\n", peer6, host6, gateway6)); err != nil {
 				return err
 			}
@@ -423,18 +388,18 @@ func up(id string, n int, ports []string, input firecracker.NetworkPlan) (err er
 			return err
 		}
 	}
-	if err = hostNFT(hostUpNFTScript(n, veth(n), host, locals)); err != nil {
+	if err = h.hostNFT(hostUpNFTScript(n, veth(n), host, locals)); err != nil {
 		return err
 	}
 	s.Receipt.NamespaceDevice, s.Receipt.NamespaceInode, err = namespaceIdentity(n)
 	if err != nil {
 		return err
 	}
-	s.Receipt.EnforcementDigest, err = enforcementDigest(s)
+	s.Receipt.EnforcementDigest, err = h.enforcementDigest(s)
 	if err != nil {
 		return err
 	}
-	if err = save(s); err != nil {
+	if err = h.save(s); err != nil {
 		return err
 	}
 	if len(maps) > 0 {
@@ -459,7 +424,7 @@ func up(id string, n int, ports []string, input firecracker.NetworkPlan) (err er
 		}
 		exe, _ := os.Executable()
 		c := exec.Command(exe, proxyArgs...)
-		request := proxySpec{Peer: peer, UID: current.config.NodeUID, GID: current.gid, Ports: make([]string, len(maps))}
+		request := proxySpec{Peer: peer, UID: h.config.NodeUID, GID: peerGID, Ports: make([]string, len(maps))}
 		for i, m := range maps {
 			request.Ports[i] = strconv.Itoa(m.guest)
 		}
@@ -474,36 +439,45 @@ func up(id string, n int, ports []string, input firecracker.NetworkPlan) (err er
 		if err = c.Start(); err != nil {
 			return err
 		}
-		s.Proxy, _, err = firecracker.ProcessIdentity(c.Process.Pid)
+		proxyPID := c.Process.Pid
+		s.Proxy, _, err = firecracker.ProcessIdentity(proxyPID)
 		if err != nil {
 			_ = c.Process.Kill()
 			_ = c.Wait()
 			return err
 		}
-		if err = save(s); err != nil {
+		if err = h.save(s); err != nil {
 			_ = c.Process.Kill()
 			_ = c.Wait()
 			return err
 		}
 		if err = json.NewEncoder(parent).Encode(request); err != nil {
 			_ = firecracker.KillIdentity(s.Proxy)
+			_ = c.Wait()
 			return err
+		}
+		if h.reaper != nil {
+			h.reaper.Watch(proxyPID)
 		}
 		_ = c.Process.Release()
 	}
 	guest := firecracker.GuestNetwork{Slot: n, PolicyDigest: input.Policy.Digest}
 	if input.Policy.IPv6 {
-		address, gateway, _, _ := slotIPv6(current.config, n)
+		address, gateway, _, _ := slotIPv6(h.config, n)
 		guest.IPv6 = &firecracker.GuestIPv6{Address: netip.PrefixFrom(address, 64), Gateway: gateway}
 	}
-	return json.NewEncoder(os.Stdout).Encode(firecracker.NetworkResult{Namespace: ns, Tap: "tap0", GuestMAC: "06:00:ac:1e:00:02", Guest: guest, Receipt: s.Receipt})
+	return json.NewEncoder(out).Encode(firecracker.NetworkResult{Namespace: ns, Tap: "tap0", GuestMAC: "06:00:ac:1e:00:02", Guest: guest, Receipt: s.Receipt})
+}
+
+func up(id string, n int, ports []string, input firecracker.NetworkPlan) error {
+	return current.up(current.gid, id, n, ports, input, os.Stdout)
 }
 
 // updateNet atomically replaces an existing live slot's egress ruleset and NAT
 // inside its network namespace, incrementing Receipt.Generation so revoked
 // outbound connections are severed immediately while preserving published ports
 // and storage aliases under the root ceiling.
-func updateNet(id string, n int, input firecracker.NetworkPlan) error {
+func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, out io.Writer) error {
 	host, peer, err := addresses(n)
 	if err != nil {
 		return err
@@ -511,14 +485,14 @@ func updateNet(id string, n int, input firecracker.NetworkPlan) error {
 	if !identifier.MatchString(id) {
 		return errors.New("invalid id")
 	}
-	s, err := load(n)
+	s, err := h.load(n)
 	if err != nil {
 		return err
 	}
 	if s.ID != id || s.Policy == nil {
 		return errors.New("slot ownership mismatch")
 	}
-	if err := receiptBootMatches(s, current.bootID); err != nil {
+	if err := receiptBootMatches(s, h.bootID); err != nil {
 		return err
 	}
 	if s.Receipt.Generation == 0 || s.Receipt.Generation >= 65535 {
@@ -538,12 +512,12 @@ func updateNet(id string, n int, input firecracker.NetworkPlan) error {
 	if err != nil {
 		return err
 	}
-	inventory, err := hostAddresses()
+	inventory, err := h.hostAddresses()
 	if err != nil {
 		return err
 	}
 	nextGen := s.Receipt.Generation + 1
-	plan, err := compileNetworkForGen(current.config, n, input, inventory, s.PublishedTCP, nextGen)
+	plan, err := compileNetworkForGen(h.config, n, input, inventory, s.PublishedTCP, nextGen)
 	if err != nil {
 		return err
 	}
@@ -569,19 +543,23 @@ func updateNet(id string, n int, input firecracker.NetworkPlan) error {
 	s.Receipt.Generation = nextGen
 	s.Receipt.PolicyDigest = input.Policy.Digest
 	s.Receipt.PlanDigest = plan.Digest
-	s.Receipt.EnforcementDigest, err = enforcementDigest(s)
+	s.Receipt.EnforcementDigest, err = h.enforcementDigest(s)
 	if err != nil {
 		return err
 	}
-	if err := save(s); err != nil {
+	if err := h.save(s); err != nil {
 		return err
 	}
 	guest := firecracker.GuestNetwork{Slot: n, PolicyDigest: input.Policy.Digest}
 	if input.Policy.IPv6 {
-		address, gateway, _, _ := slotIPv6(current.config, n)
+		address, gateway, _, _ := slotIPv6(h.config, n)
 		guest.IPv6 = &firecracker.GuestIPv6{Address: netip.PrefixFrom(address, 64), Gateway: gateway}
 	}
-	return json.NewEncoder(os.Stdout).Encode(firecracker.NetworkResult{Namespace: ns, Tap: "tap0", GuestMAC: "06:00:ac:1e:00:02", Guest: guest, Receipt: s.Receipt})
+	return json.NewEncoder(out).Encode(firecracker.NetworkResult{Namespace: ns, Tap: "tap0", GuestMAC: "06:00:ac:1e:00:02", Guest: guest, Receipt: s.Receipt})
+}
+
+func updateNet(id string, n int, input firecracker.NetworkPlan) error {
+	return current.updateNet(id, n, input, os.Stdout)
 }
 
 type proxySpec struct {

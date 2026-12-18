@@ -34,6 +34,7 @@ EXCLUDED = {
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestRootOnlyAPISocketBecomesNodeAccessibleOnlyAtHandoff"),
     # Ubuntu 24.04 GitHub Actions AppArmor can deny the uid_map write for unshare -Urn.
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestHostNATSetObservationIsolatedPerSlot"),
+    ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestPartitionNamespaceRulesetKernelParity"),
     ("github.com/cwj2001/cellglen/internal/helperpolicy", "TestRootPolicyReplacementAndInitialBootstrap"),
     ("github.com/cwj2001/cellglen/internal/helperpolicy", "TestMissingCurrentPolicyRetainsPredecessorCustody"),
 }

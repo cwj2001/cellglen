@@ -28,6 +28,7 @@ var serviceShortAliases = map[string]string{
 	"controller":   "cellglen-controller.service",
 	"node-agent":   "cellglen-node-agent.service",
 	"data-gateway": "cellglen-data-gateway.service",
+	"vmm-helper":   "cellglen-vmm-helper.service",
 }
 
 var validSystemdUnitRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}\.service$`)

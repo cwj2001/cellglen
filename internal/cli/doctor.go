@@ -84,6 +84,7 @@ type fileMeta struct {
 	IsDir  bool
 	IsReg  bool
 	IsChar bool
+	IsSock bool
 	IsLink bool
 	Mode   os.FileMode
 	UID    uint32
@@ -207,6 +208,7 @@ func osLstatMeta(path string) (fileMeta, error) {
 		IsDir:  mode.IsDir(),
 		IsReg:  mode.IsRegular(),
 		IsChar: mode&os.ModeCharDevice != 0,
+		IsSock: mode&os.ModeSocket != 0,
 		IsLink: mode&os.ModeSymlink != 0,
 		Mode:   mode.Perm(),
 		UID:    uid,
@@ -1486,10 +1488,11 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 	// 11. Native envd binary
 	add(checkDoctorEnvd(opts.envd, env))
 
-	// 12. Host FORWARD policy warning (Issue #158: Docker sets FORWARD DROP), IPv4 forwarding, and sudo probe_interfaces check
+	// 12. Host FORWARD policy warning (Issue #158: Docker sets FORWARD DROP), IPv4 forwarding, sudo probe_interfaces, and resident vmm-helper daemon check
 	add(checkDoctorForwardPolicy(env))
 	add(checkDoctorIPForward(env))
 	add(checkDoctorSudoProbeInterfaces(hostSetupFix, env))
+	add(checkDoctorVMMHelperDaemon(env))
 
 	// 13. Optional --dir offline deployment / role config check
 	if opts.dir != "" {
@@ -1875,5 +1878,52 @@ func checkDoctorSudoProbeInterfaces(hostSetupFix string, env doctorEnv) doctorCh
 		Required: false,
 		Detail:   "/etc/sudo.conf does not set 'Set probe_interfaces false'; sudo probes all cgv* interfaces via getifaddrs() on every vmm-helper call (O(N^2) slowdown above ~300 sandboxes; host-wide setting)",
 		Fix:      "printf '\\nSet probe_interfaces false\\n' | sudo tee -a /etc/sudo.conf  # or: " + hostSetupFix,
+	}
+}
+
+func checkDoctorVMMHelperDaemon(env doctorEnv) doctorCheck {
+	sockPath := firecracker.DefaultHelperDaemonSocket
+	m, err := env.lstat(sockPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return doctorCheck{
+			Name:     "vmm_helper_daemon",
+			Status:   "warn",
+			Required: false,
+			Detail:   fmt.Sprintf("unable to inspect %s (%v)", sockPath, err),
+			Fix:      "sudo systemctl enable --now cellglen-vmm-helper.service",
+		}
+	}
+	if err != nil || !m.Exists {
+		return doctorCheck{
+			Name:     "vmm_helper_daemon",
+			Status:   "warn",
+			Required: false,
+			Detail:   "resident vmm-helper daemon socket absent; falling back to sudo per call",
+			Fix:      "sudo systemctl enable --now cellglen-vmm-helper.service",
+		}
+	}
+	if m.IsLink || !m.IsSock {
+		return doctorCheck{
+			Name:     "vmm_helper_daemon",
+			Status:   "warn",
+			Required: false,
+			Detail:   fmt.Sprintf("%s is not a Unix domain socket (symlink or unexpected file type)", sockPath),
+			Fix:      "sudo rm -f " + sockPath + " && sudo systemctl restart cellglen-vmm-helper.service",
+		}
+	}
+	if m.UID != 0 || m.Mode&0o007 != 0 || m.Mode&0o060 != 0o060 {
+		return doctorCheck{
+			Name:     "vmm_helper_daemon",
+			Status:   "warn",
+			Required: false,
+			Detail:   fmt.Sprintf("%s must be root-owned with group rw and no world access (uid=%d mode=%04o)", sockPath, m.UID, m.Mode&0o777),
+			Fix:      "sudo systemctl restart cellglen-vmm-helper.service",
+		}
+	}
+	return doctorCheck{
+		Name:     "vmm_helper_daemon",
+		Status:   "pass",
+		Required: false,
+		Detail:   fmt.Sprintf("%s present (root-owned socket, mode %04o)", sockPath, m.Mode&0o777),
 	}
 }

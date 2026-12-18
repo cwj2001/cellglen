@@ -1168,8 +1168,8 @@ func renderLocalSystemdUnit(opts initOptions, sandboxdPath string) []byte {
 	execLine := ":" + quoteSystemdArg(execPath) + " " + quoteSystemdArg("serve") + " " + quoteSystemdArg("controller") + " " + quoteSystemdArg("-config") + " " + quoteSystemdArg(sandboxdPath)
 	unit := "[Unit]\n" +
 		"Description=CellGlen single-host sandbox platform (local mode)\n" +
-		"Wants=network-online.target\n" +
-		"After=network-online.target\n" +
+		"Wants=network-online.target cellglen-vmm-helper.service\n" +
+		"After=network-online.target cellglen-vmm-helper.service\n" +
 		"StartLimitIntervalSec=infinity\n" +
 		"StartLimitBurst=3\n" +
 		"CollectMode=inactive\n" +

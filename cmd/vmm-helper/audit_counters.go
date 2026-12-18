@@ -22,12 +22,12 @@ func (o *auditCounterOutput) Write(p []byte) (int, error) {
 	o.data = append(o.data, p...)
 	return len(p), nil
 }
-func readAuditCounters(id string, slot int, receipt firecracker.NetworkReceipt) (nflog.CounterSnapshot, error) {
+func (h *authority) readAuditCounters(id string, slot int, receipt firecracker.NetworkReceipt) (nflog.CounterSnapshot, error) {
 	var result nflog.CounterSnapshot
 	if !identifier.MatchString(id) || slot < 1 || slot > 32767 || receipt.Validate() != nil {
 		return result, errors.New("invalid audit counter identity")
 	}
-	err := withID(id, slot, func(s state) error {
+	err := h.withID(id, slot, func(s state) error {
 		if err := auditCounterReceiptMatches(s.Receipt, receipt); err != nil {
 			return err
 		}
@@ -58,6 +58,10 @@ func readAuditCounters(id string, slot int, receipt firecracker.NetworkReceipt) 
 		})
 	})
 	return result, err
+}
+
+func readAuditCounters(id string, slot int, receipt firecracker.NetworkReceipt) (nflog.CounterSnapshot, error) {
+	return current.readAuditCounters(id, slot, receipt)
 }
 func auditCounterReceiptMatches(actual, expected firecracker.NetworkReceipt) error {
 	if expected.Validate() != nil || actual != expected {
