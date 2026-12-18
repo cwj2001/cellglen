@@ -1,0 +1,21 @@
+internal/cli/doctor.go
+  s_f880dd970fb47d::t_533e393d446f53 87,211,1491,1495,1883-1929
+internal/cli/ops_host_test.go
+  s_f880dd970fb47d::t_6dc5d24bb81d73 15,29,296-298,376-377,694,702,705-707,718,727,760-815,817,824,832,836-854,1041-1057,1263,1270,1273-1275,1279-1287,1299-1303,1316-1320,1337,1397,1572-1732
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "be3b38fa70c50d7ac392ea660def2b85cbe18f47",
+  "prompts": {},
+  "sessions": {
+    "s_f880dd970fb47d": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a262fb-687b-74ed-b595-e45812e98572",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
