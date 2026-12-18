@@ -1,11 +1,13 @@
 package worker
 
 import (
+	"bytes"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
@@ -110,4 +112,116 @@ func TestFirecrackerDiffCheckpointRoundTrip(t *testing.T) {
 	fcAssertImage(t, filepath.Join(imported, "snapshot.mem"), wantMem, firecracker.RestoreInputMode)
 	fcAssertImage(t, filepath.Join(imported, "snapshot.state"), state, firecracker.RestoreInputMode)
 	fcAssertImage(t, filepath.Join(imported, fcDescriptorName), fcBytes(t, filepath.Join(dir, fcDescriptorName)), 0600)
+}
+
+func TestFirecrackerTemplateBaseExportAndLocalBaseImport(t *testing.T) {
+	ctx := t.Context()
+	const (
+		page       = fcSparsePageSize
+		templateID = "qualified"
+		importID   = "p-local-base-import"
+	)
+	f, _, instance, _ := fcSuspensionFixture(t)
+	c, manifest := fcTemplateFixture(t, 1)
+	source := c.TemplateDir
+	c.Home, c.TemplateDir = f.Config().Home, ""
+	fcMust(t, os.Chmod(c.Home, 0700))
+	c.Templates = []TemplateConfig{{ID: templateID, Dir: source, CPUCount: c.CPUCount, MemoryMB: c.MemoryMB, DiskSizeMB: c.DiskSizeMB}}
+	fcPut(t, filepath.Join(source, "rootfs.ext4"), 0, []byte("removed disk bytes"))
+	fcPut(t, filepath.Join(source, "rootfs.ext4"), page, []byte("retained disk bytes"))
+	mem := bytes.Repeat([]byte("m"), 2*page)
+	fcMust(t, os.WriteFile(filepath.Join(source, "snapshot.mem"), mem, 0600))
+	manifest, err := manifest.Measure(source)
+	fcMust(t, err)
+	writeFCTemplateManifest(t, source, manifest)
+	loaded, err := loadFCTemplates(c)
+	fcMust(t, err)
+	f.w.config = c
+	f.templates = map[string]fcValidatedTemplate{templateID: loaded[0]}
+	f.templateOrder = []string{templateID}
+	baseDir := loaded[0].cacheDir
+	baseID := filepath.Base(baseDir)
+	runtime := runtimeIdentityForManifest(manifest)
+	for _, selected := range []string{templateID, ""} {
+		if got, ok := f.LocalIncrementalBaseDir(ctx, baseID, selected, runtime); !ok || got != baseDir {
+			t.Fatalf("local template base for %q = %q, %v; want %q", selected, got, ok, baseDir)
+		}
+	}
+	if got, ok := f.LocalIncrementalBaseDir(ctx, baseID, "other-template", runtime); ok || got != "" {
+		t.Fatalf("local base accepted for wrong template: %q, %v", got, ok)
+	}
+
+	archives := t.TempDir()
+	fcMust(t, os.Chmod(archives, 0700))
+	baseArchive := filepath.Join(archives, "base")
+	fcMust(t, f.ExportTemplateBaseCheckpoint(ctx, baseID, templateID, runtime, baseArchive))
+	decoded := t.TempDir()
+	d, _, err := fcReadArchive(ctx, openArchive(t, baseArchive), runtime, decoded)
+	fcMust(t, err)
+	if d.SourceID != baseID || d.TemplateID != templateID || d.CaptureID != loaded[0].identity[:32] {
+		t.Fatalf("wrong template base descriptor: %+v", d)
+	}
+	for _, name := range fcCheckpointFiles {
+		fcAssertImage(t, filepath.Join(decoded, name), fcBytes(t, filepath.Join(source, name)), firecracker.RestoreInputMode)
+	}
+	baseState := filepath.Join(baseDir, "snapshot.state")
+	fcPut(t, baseState, 0, []byte("S"))
+	refused := filepath.Join(archives, "tampered")
+	if err = f.ExportTemplateBaseCheckpoint(ctx, baseID, templateID, runtime, refused); err == nil {
+		t.Fatal("template export accepted same-size state tampering")
+	}
+	if _, err = os.Lstat(refused); !os.IsNotExist(err) {
+		t.Fatalf("tampered template archive published: %v", err)
+	}
+	fcPut(t, baseState, 0, []byte("s"))
+
+	target := t.TempDir()
+	targetDisk := filepath.Join(target, "rootfs.ext4")
+	fcSparseDisk(t, targetDisk, manifest.RootfsBytes)
+	fcPut(t, targetDisk, page, []byte("retained disk bytes"))
+	fcPut(t, targetDisk, 2*page, []byte("new disk bytes"))
+	clear(mem[:page])
+	fcMust(t, os.WriteFile(filepath.Join(target, "snapshot.mem"), mem, 0600))
+	fcMust(t, os.WriteFile(filepath.Join(target, "snapshot.state"), []byte("replacement state"), 0600))
+	fcMust(t, writeFCTemplateDescriptor(target, instance.ID, templateID))
+	descriptor := fcBytes(t, filepath.Join(target, fcDescriptorName))
+	var members []checkpointstore.DiffSourceMember
+	for _, name := range fcCheckpointFiles {
+		member := checkpointstore.DiffSourceMember{Name: name, TargetPath: filepath.Join(target, name)}
+		if name != "snapshot.state" {
+			member.Mode, member.BasePath = checkpointstore.ArchiveMemberModeOverlay, filepath.Join(baseDir, name)
+		}
+		members = append(members, member)
+	}
+	diff, err := os.OpenFile(filepath.Join(archives, "diff"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	fcMust(t, err)
+	defer diff.Close()
+	fcMust(t, checkpointstore.WriteDiffArchiveFromFiles(ctx, diff, descriptor, members))
+	graph, err := f.InspectTemplateCheckpointArchive(ctx, templateID, openArchive(t, diff.Name()), runtime)
+	fcMust(t, err)
+	sha, err := fileSHA256Hex(diff.Name())
+	fcMust(t, err)
+	fence, err := NewCheckpointImportFence(importID, f.w.resources.Identity(), c.Home, sha, graph)
+	fcMust(t, err)
+
+	if err = f.ImportIncrementalCheckpointFromBaseDir(ctx, baseDir+"/", diff, importID, graph, fence); err == nil {
+		t.Fatal("local import accepted a path other than the exact validated cache directory")
+	}
+	baseMem := filepath.Join(baseDir, "snapshot.mem")
+	fcPut(t, baseMem, 0, []byte("X"))
+	if got, ok := f.LocalIncrementalBaseDir(ctx, baseID, templateID, runtime); ok || got != "" {
+		t.Fatalf("tampered template recognized as a local base: %q, %v", got, ok)
+	}
+	if err = f.ImportIncrementalCheckpointFromBaseDir(ctx, baseDir, diff, importID, graph, fence); err == nil {
+		t.Fatal("local import accepted same-size base memory tampering")
+	}
+	fcPut(t, baseMem, 0, []byte("m"))
+
+	fcMust(t, f.ImportIncrementalCheckpointFromBaseDir(ctx, baseDir, diff, importID, graph, fence))
+	fcMust(t, f.ProveCheckpointImportSettled(ctx, fence, graph))
+	imported := filepath.Join(c.Home, "snapshots", importID)
+	for _, name := range fcCheckpointFiles {
+		fcAssertImage(t, filepath.Join(imported, name), fcBytes(t, filepath.Join(target, name)), firecracker.RestoreInputMode)
+	}
+	fcAssertImage(t, filepath.Join(imported, fcDescriptorName), descriptor, 0600)
 }

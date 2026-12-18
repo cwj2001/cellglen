@@ -5,13 +5,14 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/worker"
-	"os"
-	"path/filepath"
-	"strings"
 )
 
 type checkpointImport struct {
@@ -34,15 +35,46 @@ func checkpointDownloadSize(d checkpointstore.Descriptor) (bytes, inodes int64) 
 	return d.ArchiveBytes + d.BaseArchiveBytes, inodes
 }
 
-// Borrow both files and resolve backend capability before recording an effect.
+func resolveLocalIncrementalBase(ctx context.Context, backend checkpointBackend, d checkpointstore.Descriptor, templateID string) string {
+	if d.Version != 2 || d.ParentCheckpointID == "" {
+		return ""
+	}
+	inc, ok := backend.(localBaseIncrementalImportBackend)
+	if !ok {
+		return ""
+	}
+	dir, ok := inc.LocalIncrementalBaseDir(ctx, d.ParentCheckpointID, templateID, d.Runtime)
+	if !ok {
+		return ""
+	}
+	return dir
+}
+
+func checkpointDownloadSizeFor(d checkpointstore.Descriptor, localBase bool) (bytes, inodes int64) {
+	if localBase {
+		return d.ArchiveBytes, 2
+	}
+	return checkpointDownloadSize(d)
+}
+
+// Borrow the staged files and resolve backend capability before recording an effect.
 // Only the returned action may cross the native import fence.
-func prepareNativeImport(ctx context.Context, backend checkpointBackend, bundle *checkpointstore.Bundle, id string, graph worker.CheckpointGraph, fence worker.CheckpointImportFence) (func() error, error) {
+func prepareNativeImport(ctx context.Context, backend checkpointBackend, bundle *checkpointstore.Bundle, localBaseDir, id string, graph worker.CheckpointGraph, fence worker.CheckpointImportFence) (func() error, error) {
 	archive, err := bundle.NativeArchive()
 	if err != nil {
 		return nil, err
 	}
 	if !bundle.IsIncremental() {
 		return func() error { return backend.ImportCheckpoint(ctx, archive, id, graph, fence) }, nil
+	}
+	if localBaseDir != "" {
+		inc, ok := backend.(localBaseIncrementalImportBackend)
+		if !ok {
+			return nil, errors.ErrUnsupported
+		}
+		return func() error {
+			return inc.ImportIncrementalCheckpointFromBaseDir(ctx, localBaseDir, archive, id, graph, fence)
+		}, nil
 	}
 	inc, ok := backend.(incrementalImportBackend)
 	if !ok {
@@ -213,6 +245,11 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 	if backend.CheckpointCompatible(descriptor.Runtime) != nil {
 		return refused("checkpoint_incompatible")
 	}
+	selectedTemplate := request.TemplateID
+	if selectedTemplate == "" {
+		selectedTemplate = descriptor.TemplateID
+	}
+	localBaseDir := resolveLocalIncrementalBase(ctx, backend, descriptor, selectedTemplate)
 	parent := filepath.Join(a.cfg.StateDir, "checkpoint-downloads")
 	if protectedDir(parent) != nil {
 		return pendingCheckpointTarget(a, request.ID)
@@ -222,7 +259,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		return pendingCheckpointTarget(a, request.ID)
 	}
 	var downloadClaim *worker.DiskCacheClaim
-	reserveBytes, downloadInodes := checkpointDownloadSize(descriptor)
+	reserveBytes, downloadInodes := checkpointDownloadSizeFor(descriptor, localBaseDir != "")
 	if reserveBytes < 1 {
 		reserveBytes = a.cfg.CheckpointStore.MaxArchiveBytes
 	}
@@ -237,7 +274,11 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 			return pendingCheckpointTarget(a, request.ID)
 		}
 	}
-	bundle, err := a.checkpoints.Materialize(ctx, *q.Checkpoint, downloadDir)
+	materialize := a.checkpoints.Materialize
+	if localBaseDir != "" {
+		materialize = a.checkpoints.MaterializeDiff
+	}
+	bundle, err := materialize(ctx, *q.Checkpoint, downloadDir)
 	if err != nil {
 		_ = os.Remove(downloadDir)
 		if downloadClaim != nil {
@@ -273,10 +314,6 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		return refused("checkpoint_incompatible")
 	}
 	binding, ok := a.selectedStorage(bundle.Spec.StorageMode, bundle.Spec.StorageBindingID)
-	selectedTemplate := request.TemplateID
-	if selectedTemplate == "" {
-		selectedTemplate = bundle.Spec.TemplateID
-	}
 	tpl, ready := a.templateInfo(selectedTemplate)
 	if !ready || !tpl.Ready {
 		return refused("template_unavailable")
@@ -344,7 +381,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 	if fenceErr != nil {
 		return refused("checkpoint_incompatible")
 	}
-	importArchive, err := prepareNativeImport(ctx, backend, bundle, artifactID, graph, fence)
+	importArchive, err := prepareNativeImport(ctx, backend, bundle, localBaseDir, artifactID, graph, fence)
 	if errors.Is(err, errors.ErrUnsupported) {
 		return refused("checkpoint_incompatible")
 	}

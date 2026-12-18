@@ -3,10 +3,11 @@ package nodeagent
 import (
 	"context"
 	"errors"
+	"os"
+
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/worker"
-	"os"
 )
 
 type checkpointBackend interface {
@@ -30,8 +31,17 @@ type incrementalExportBackend interface {
 	ExportDiffCheckpoint(context.Context, core.Snapshot, worker.CheckpointCapture, string) error
 }
 
+type templateBaseExportBackend interface {
+	ExportTemplateBaseCheckpoint(ctx context.Context, baseID, templateID string, runtime checkpointstore.RuntimeIdentity, archivePath string) error
+}
+
 type incrementalImportBackend interface {
 	ImportIncrementalCheckpoint(context.Context, *os.File, *os.File, string, worker.CheckpointGraph, worker.CheckpointImportFence) error
+}
+
+type localBaseIncrementalImportBackend interface {
+	LocalIncrementalBaseDir(ctx context.Context, baseID, templateID string, runtime checkpointstore.RuntimeIdentity) (string, bool)
+	ImportIncrementalCheckpointFromBaseDir(context.Context, string, *os.File, string, worker.CheckpointGraph, worker.CheckpointImportFence) error
 }
 
 func (s *serviceMethods) PublishCheckpoint(ctx context.Context, snapshotID, operationID string) (checkpointstore.Receipt, error) {

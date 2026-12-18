@@ -13,10 +13,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/fctemplate"
@@ -95,6 +97,163 @@ func fcTestEncode(t *testing.T, dir string, source fcHibernationSource) *fcHiber
 	fcMust(t, writeFCSizedDescriptor(dir, "guest", m.TemplateID, m.sizes()))
 	fcMust(t, writeSynced(filepath.Join(dir, "complete")))
 	return m
+}
+
+func TestFCBaseDigestCacheHitsAndRejectsTampering(t *testing.T) {
+	now := time.Unix(10, 0)
+	for _, age := range []time.Duration{-time.Second, fcDigestCacheMinAge - 1, fcDigestCacheMinAge} {
+		ts := now.Add(-age)
+		for _, stamp := range []fcFileStamp{
+			{mtimSec: ts.Unix(), mtimNs: int64(ts.Nanosecond())},
+			{ctimSec: ts.Unix(), ctimNs: int64(ts.Nanosecond())},
+		} {
+			if fcStampSettled(stamp, now) != (age >= fcDigestCacheMinAge) {
+				t.Fatalf("incorrect cache eligibility at age %v: %+v", age, stamp)
+			}
+		}
+	}
+
+	for _, change := range []string{"validated-cache", "in-place", "replacement", "truncate", "chmod", "hardlink"} {
+		t.Run(change, func(t *testing.T) {
+			cfg, manifest := fcTemplateFixture(t, 1)
+			dir := cfg.TemplateDir
+			mem := filepath.Join(dir, "snapshot.mem")
+			base := fcTemplateSnapshotBase("base", manifest)
+			check := func(valid bool, hashes int64) {
+				t.Helper()
+				before := fcBaseHashCalls.Load()
+				verified, err := base.open(t.Context(), dir)
+				verified.close()
+				if got := fcBaseHashCalls.Load() - before; (err == nil) != valid || got != hashes {
+					t.Fatalf("open: err=%v, hashes=%d; want valid=%t, hashes=%d", err, got, valid, hashes)
+				}
+			}
+			// Keep the real guard enabled: the next write must not share a
+			// timestamp with a cached file even on a coarse kernel clock.
+			time.Sleep(fcDigestCacheMinAge)
+			if change == "validated-cache" {
+				fcMust(t, validateFCCache(dir, manifest))
+				check(true, 0)
+				base.BaseMemSHA256 = digestBytes([]byte("wrong"))
+				check(false, 0)
+				return
+			}
+			check(true, 2)
+			check(true, 0)
+			switch change {
+			case "in-place":
+				info, err := os.Stat(mem)
+				fcMust(t, err)
+				fcPut(t, mem, 0, []byte("X"))
+				fcMust(t, os.Chtimes(mem, info.ModTime(), info.ModTime())) // ctime alone must suffice
+			case "replacement":
+				fcMust(t, os.WriteFile(mem+".new", []byte("Xemory"), 0600))
+				fcMust(t, os.Rename(mem+".new", mem))
+			case "truncate":
+				fcMust(t, os.Truncate(mem, base.BaseMemBytes-1))
+				check(false, 0)
+				return
+			case "chmod":
+				fcMust(t, os.Chmod(mem, 0640))
+				check(true, 1)
+				fcPut(t, mem, 0, []byte("X"))
+			case "hardlink":
+				fcMust(t, os.Link(mem, mem+".link"))
+				time.Sleep(fcDigestCacheMinAge)
+				check(true, 1)
+				check(true, 1)
+				fcPut(t, mem+".link", 0, []byte("X"))
+			}
+			check(false, 1)
+		})
+	}
+}
+
+func TestFCFiemapDiffRangesAndParity(t *testing.T) {
+	const page = fcSparsePageSize
+	extent := func(logical, physical, length uint64) fiemapExtent {
+		return fiemapExtent{Logical: logical, Physical: physical, Length: length, Flags: fiemapExtentShared}
+	}
+	check := func(name string, size int64, cur, base []fiemapExtent, want ...fcLogicalRange) {
+		t.Helper()
+		if got := fcDiffRangesFromExtents(cur, base, size); !slices.Equal(got, want) {
+			t.Fatalf("%s: compare %v, want %v", name, got, want)
+		}
+	}
+	check("holes", page+37, nil, nil)
+	check("shared, diverged, hole over data and data over hole", 6*page+37,
+		[]fiemapExtent{extent(0, 2*page, 73), extent(73, 2*page+73, page-73),
+			extent(page, 9*page, page), extent(2*page, 4*page, page), extent(4*page, 6*page, page)},
+		[]fiemapExtent{extent(0, 2*page, 3*page), extent(5*page, 7*page, page)},
+		fcLogicalRange{page, 2 * page}, fcLogicalRange{4 * page, 6 * page})
+	check("unaligned shared interior", 4*page+37,
+		[]fiemapExtent{extent(17, 2*page, 3*page)},
+		[]fiemapExtent{extent(0, 8*page, 17), extent(17, 2*page, 3*page), extent(3*page+17, 9*page, page-17)},
+		fcLogicalRange{0, page}, fcLogicalRange{3 * page, 4 * page})
+	check("partial tail change", page+37, nil, []fiemapExtent{extent(page+12, page, 1)}, fcLogicalRange{page, page + 37})
+	check("physical overflow", 2*page, []fiemapExtent{extent(0, ^uint64(0)-page+1, 2*page)},
+		[]fiemapExtent{extent(page, 0, page)}, fcLogicalRange{0, 2 * page})
+	plain := []fiemapExtent{{Length: page, Physical: page, Flags: fiemapExtentLast}}
+	shared := []fiemapExtent{extent(0, page, page)}
+	check("plain equal addresses", page, plain, shared)
+	for _, flag := range []uint32{2, 4, 8, 0x80, 0x100, 0x200, 0x400, 0x800, 0x1000, 1 << 31} {
+		unsafe := []fiemapExtent{shared[0]}
+		unsafe[0].Flags |= flag
+		name := fmt.Sprintf("unsafe flag %#x", flag)
+		check(name, page, unsafe, shared, fcLogicalRange{0, page})
+		check(name, page, shared, unsafe, fcLogicalRange{0, page})
+	}
+
+	const size = 5<<20 + 37
+	dir := t.TempDir()
+	src, err := os.CreateTemp(dir, "base")
+	fcMust(t, err)
+	fcMust(t, src.Truncate(size))
+	_, err = src.Write(bytes.Repeat([]byte{1}, fcArchiveBufferSize+page))
+	fcMust(t, err)
+	// More than one FIEMAP batch on filesystems with 4 KiB sparse extents.
+	for off := int64(2 << 20); off < 5<<20; off += 2 * page {
+		_, err = src.WriteAt([]byte{2}, off)
+		fcMust(t, err)
+	}
+	fcMust(t, src.Close())
+	base, err := openFCImage(src.Name(), os.O_RDONLY, size)
+	fcMust(t, err)
+	defer base.Close()
+	for _, method := range []string{"clone", "copy"} {
+		t.Run(method, func(t *testing.T) {
+			ctx := t.Context()
+			dst, err := os.CreateTemp(dir, method)
+			fcMust(t, err)
+			defer dst.Close()
+			if method == "clone" {
+				fcMust(t, checkpointstore.CloneFileCoW(ctx, base.File, dst, size))
+				// CloneFileCoW can fall back to a copy. Probe a known data page
+				// independently so silently disabling FIEMAP cannot pass here.
+				if unix.IoctlFileCloneRange(int(dst.Fd()), &unix.FileCloneRange{Src_fd: int64(base.Fd()), Src_length: page}) == nil {
+					ranges, ok := fcFiemapDiffRanges(ctx, dst, base.File, size)
+					if !ok || len(ranges) != 0 && ranges[0].start < page {
+						t.Fatalf("shared first page was not skipped: mapped=%t ranges=%v", ok, ranges)
+					}
+				}
+			} else {
+				fcMust(t, checkpointstore.CopySparseExtents(ctx, base.File, dst, size))
+			}
+			fcPut(t, dst.Name(), fcArchiveBufferSize-page, make([]byte, 2*page))
+			fcPut(t, dst.Name(), 2<<20+page, []byte("new data"))
+			fcPut(t, dst.Name(), size-1, []byte{3})
+			cur, err := openFCImage(dst.Name(), os.O_RDONLY, size)
+			fcMust(t, err)
+			defer cur.Close()
+			var mapped, sparse bytes.Buffer
+			var a, b fcHibernationPayload
+			fcMust(t, encodeDiffFileWithFiemap(ctx, &mapped, &a, cur, base, false, true))
+			fcMust(t, encodeDiffFileWithFiemap(ctx, &sparse, &b, cur, base, false, false))
+			if a != b || a.ExtentCount != 3 || a.DataBytes != 3*page+37 || !bytes.Equal(mapped.Bytes(), sparse.Bytes()) {
+				t.Fatalf("FIEMAP and sparse encodings differ: %+v vs %+v", a, b)
+			}
+		})
+	}
 }
 
 func TestFCDiffDirtyPagesRebaseAndClone(t *testing.T) {

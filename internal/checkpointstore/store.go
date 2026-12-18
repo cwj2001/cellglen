@@ -323,6 +323,39 @@ func (s *Store) Inspect(ctx context.Context, receipt Receipt) (Descriptor, error
 	if err != nil {
 		return Descriptor{}, err
 	}
+	return s.inspectManifest(ctx, m)
+}
+
+// LookupBase discovers a live full checkpoint and verifies its fork and archive
+// metadata without downloading the archive.
+func (s *Store) LookupBase(ctx context.Context, id string) (Receipt, Descriptor, error) {
+	if !checkpointID.MatchString(id) {
+		return Receipt{}, Descriptor{}, ErrInvalid
+	}
+	m, sha, err := s.loadManifest(ctx, Receipt{Version: manifestVersionV1, ID: id}, false)
+	if err != nil {
+		if err == ErrNotFound {
+			if deleted, tombErr := s.isTombstoned(ctx, id); tombErr != nil {
+				return Receipt{}, Descriptor{}, tombErr
+			} else if deleted {
+				return Receipt{}, Descriptor{}, ErrConflict
+			}
+		}
+		return Receipt{}, Descriptor{}, err
+	}
+	if deleted, err := s.isTombstoned(ctx, id); err != nil {
+		return Receipt{}, Descriptor{}, err
+	} else if deleted || m.Version != manifestVersionV1 {
+		return Receipt{}, Descriptor{}, ErrConflict
+	}
+	d, err := s.inspectManifest(ctx, m)
+	if err != nil {
+		return Receipt{}, Descriptor{}, err
+	}
+	return Receipt{Version: m.Version, ID: m.ID, ManifestSHA256: sha}, d, nil
+}
+
+func (s *Store) inspectManifest(ctx context.Context, m manifest) (Descriptor, error) {
 	spec, err := s.loadFork(ctx, m)
 	if err != nil {
 		return Descriptor{}, err
@@ -352,6 +385,16 @@ func (s *Store) Inspect(ctx context.Context, receipt Receipt) (Descriptor, error
 // Materialize never interprets a portable endpoint as a download URL. All keys
 // derive only from trusted config, a validated receipt, and validated digests.
 func (s *Store) Materialize(ctx context.Context, receipt Receipt, destinationParent string) (*Bundle, error) {
+	return s.materialize(ctx, receipt, destinationParent, true)
+}
+
+// MaterializeDiff downloads and verifies the diff without fetching its base.
+// The returned bundle requires a local base directory for coalescing.
+func (s *Store) MaterializeDiff(ctx context.Context, receipt Receipt, destinationParent string) (*Bundle, error) {
+	return s.materialize(ctx, receipt, destinationParent, false)
+}
+
+func (s *Store) materialize(ctx context.Context, receipt Receipt, destinationParent string, includeBase bool) (*Bundle, error) {
 	if !validReceipt(receipt) {
 		return nil, ErrInvalid
 	}
@@ -359,6 +402,9 @@ func (s *Store) Materialize(ctx context.Context, receipt Receipt, destinationPar
 	m, _, err := s.loadManifest(ctx, receipt, false)
 	if err != nil {
 		return nil, err
+	}
+	if !includeBase && m.BaseArchive == nil {
+		return nil, ErrInvalid
 	}
 	spec, err := s.loadFork(ctx, m)
 	if err != nil {
@@ -374,7 +420,9 @@ func (s *Store) Materialize(ctx context.Context, receipt Receipt, destinationPar
 			bundle.Close()
 		}
 	}()
-	if m.BaseArchive != nil {
+	bundle.incremental = m.BaseArchive != nil
+	withBase := bundle.incremental && includeBase
+	if withBase {
 		if err := bundle.createBaseArchive(); err != nil {
 			return nil, err
 		}
@@ -383,7 +431,7 @@ func (s *Store) Materialize(ctx context.Context, receipt Receipt, destinationPar
 		if err := bundle.allocateArchive(ctx, m.Archive.Bytes+1); err != nil {
 			return nil, err
 		}
-		if m.BaseArchive != nil {
+		if withBase {
 			if err := allocateFile(ctx, bundle.baseArchive, m.BaseArchive.Bytes+1); err != nil {
 				return nil, err
 			}
@@ -392,10 +440,12 @@ func (s *Store) Materialize(ctx context.Context, receipt Receipt, destinationPar
 	if err := s.verifyObject(ctx, s.key("archives", m.Archive.SHA256), m.Archive, bundle.archive); err != nil {
 		return nil, referencedError(err)
 	}
-	if m.BaseArchive != nil {
+	if bundle.incremental {
 		if err := checkEnvelope(ctx, bundle.archive, m.Archive.Bytes, ArchiveMagicDiff); err != nil {
 			return nil, err
 		}
+	}
+	if withBase {
 		base := *m.BaseArchive
 		if err := s.verifyObject(ctx, s.key("archives", base.SHA256), base, bundle.baseArchive); err != nil {
 			return nil, referencedError(err)

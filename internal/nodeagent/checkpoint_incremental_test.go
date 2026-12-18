@@ -4,8 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
+	"path"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -93,6 +97,10 @@ func (e *incrementalCheckpointModel) ImportIncrementalCheckpoint(ctx context.Con
 		return err
 	}
 	defer base.Close()
+	return e.importCoalescedCheckpoint(ctx, base, "", diffFile, id, graph, fence)
+}
+
+func (e *incrementalCheckpointModel) importCoalescedCheckpoint(ctx context.Context, base checkpointstore.ArchiveReader, baseDir string, diffFile *os.File, id string, graph worker.CheckpointGraph, fence worker.CheckpointImportFence) error {
 	diff, err := checkpointstore.NewArchiveReader(diffFile)
 	if err != nil {
 		return err
@@ -103,7 +111,13 @@ func (e *incrementalCheckpointModel) ImportIncrementalCheckpoint(ctx context.Con
 		return err
 	}
 	defer os.RemoveAll(dir)
-	if _, err = checkpointstore.CoalesceArchivesToDir(ctx, base, diff, dir, checkpointstore.CoalesceOptions{ExpectedMembers: []string{"state"}}); err != nil {
+	opts := checkpointstore.CoalesceOptions{ExpectedMembers: []string{"state"}}
+	if baseDir != "" {
+		_, err = checkpointstore.CoalesceFromBaseDir(ctx, baseDir, diff, dir, opts)
+	} else {
+		_, err = checkpointstore.CoalesceArchivesToDir(ctx, base, diff, dir, opts)
+	}
+	if err != nil {
 		return err
 	}
 	state, err := os.Open(filepath.Join(dir, "state"))
@@ -257,5 +271,168 @@ func TestRemoteSuspensionIncrementalCommitRecoveryAndResume(t *testing.T) {
 		sameSuspensionIdentity(t, original, running, "running")
 		requireRemoteSuspensionBacking(t, h, base, s, original, r)
 		mustOK(t, s.Remove(ctx, original.ID))
+	})
+}
+
+type templateIncrementalCheckpointModel struct {
+	*incrementalCheckpointModel
+	templateID, baseDir                       string
+	baseExports, localImports, archiveImports atomic.Int32
+}
+
+func (e *templateIncrementalCheckpointModel) LocalIncrementalBaseDir(_ context.Context, baseID, templateID string, runtime checkpointstore.RuntimeIdentity) (string, bool) {
+	if baseID != e.baseID || templateID != e.templateID || e.CheckpointCompatible(runtime) != nil {
+		return "", false
+	}
+	info, err := os.Stat(e.baseDir)
+	if err != nil || !info.IsDir() {
+		return "", false
+	}
+	return e.baseDir, true
+}
+
+func (e *templateIncrementalCheckpointModel) ExportTemplateBaseCheckpoint(ctx context.Context, baseID, templateID string, runtime checkpointstore.RuntimeIdentity, destination string) error {
+	e.baseExports.Add(1)
+	dir, ok := e.LocalIncrementalBaseDir(ctx, baseID, templateID, runtime)
+	if !ok {
+		return errors.New("model template base unavailable")
+	}
+	head := worker.CheckpointMember{ID: "snap_" + baseID[len("template-"):len("template-")+32], Digest: "sha256:" + digestPayload([]byte(baseID)), Name: "capture", Scope: "full"}
+	descriptor, err := json.Marshal(worker.CheckpointGraph{HeadID: head.ID, CapturedAt: time.Unix(1, 0).UTC(), Members: []worker.CheckpointMember{head}})
+	if err != nil {
+		return err
+	}
+	out, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	err = checkpointstore.WriteFullArchive(ctx, out, descriptor, []checkpointstore.ArchiveSourceMember{{Name: "state", Path: filepath.Join(dir, "state")}})
+	return errors.Join(err, out.Close())
+}
+
+func (e *templateIncrementalCheckpointModel) ImportIncrementalCheckpointFromBaseDir(ctx context.Context, baseDir string, diff *os.File, id string, graph worker.CheckpointGraph, fence worker.CheckpointImportFence) error {
+	e.localImports.Add(1)
+	if baseDir != e.baseDir {
+		return errors.New("wrong model template base")
+	}
+	return e.importCoalescedCheckpoint(ctx, nil, baseDir, diff, id, graph, fence)
+}
+
+func (e *templateIncrementalCheckpointModel) ImportIncrementalCheckpoint(ctx context.Context, base, diff *os.File, id string, graph worker.CheckpointGraph, fence worker.CheckpointImportFence) error {
+	e.archiveImports.Add(1)
+	return e.incrementalCheckpointModel.ImportIncrementalCheckpoint(ctx, base, diff, id, graph, fence)
+}
+
+func TestRemoteSuspensionTemplateBaseAutoPublishAndLocalCoalesce(t *testing.T) {
+	remoteSuspensionServices(t, func(t *testing.T, h *harness, base *remoteSuspensionEngine, _ *remoteSuspensionStore, s Service, local bool) {
+		ctx := t.Context()
+		h.stop()
+		store := &nodeCheckpointS3{objects: make(map[string][]byte)}
+		requests := make(map[[2]string]int)
+		store.config = checkpointtest.Start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			if strings.Contains(r.URL.Path, "/archives/") && (r.Method == http.MethodGet || r.Method == http.MethodPut) {
+				requests[[2]string{r.Method, path.Base(r.URL.Path)}]++
+			}
+			checkpointtest.ServeObjects(w, r, store.objects)
+		}))
+		h.cfg.CheckpointStore = &store.config
+		count := func(method, sha string) int {
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			return requests[[2]string{method, sha}]
+		}
+
+		baseID := "template-" + strings.Repeat("a", 64)
+		inc := &templateIncrementalCheckpointModel{
+			incrementalCheckpointModel: &incrementalCheckpointModel{checkpointModel: base.model, baseID: baseID},
+			templateID:                 h.cfg.TemplateID, baseDir: t.TempDir(),
+		}
+		mustOK(t, os.WriteFile(filepath.Join(inc.baseDir, "state"), []byte(baseID), 0600))
+		base.checkpointBackend = inc
+		engine := struct {
+			*remoteSuspensionEngine
+			incrementalExportBackend
+			incrementalImportBackend
+			templateBaseExportBackend
+			localBaseIncrementalImportBackend
+		}{base, inc, inc, inc, inc}
+		s = startRemoteSuspensionHarness(t, h, engine, local)
+		suspension := s.(SuspensionService)
+
+		suspend := func() (core.Instance, checkpointstore.Receipt) {
+			t.Helper()
+			original, err := s.Create(ctx, h.request())
+			mustOK(t, err)
+			suspended, err := suspension.Suspend(ctx, original.ID, "remote", original.ID)
+			mustOK(t, err)
+			sameSuspensionIdentity(t, original, suspended, "remote-hibernated")
+			r, err := h.agent.suspension(original.ID)
+			mustOK(t, err)
+			if r.Remote == nil || !r.Remote.LocalRetired || r.Remote.Receipt.Version != 2 {
+				t.Fatalf("remote suspension did not retire to a v2 receipt: %+v", r.Remote)
+			}
+			return original, r.Remote.Receipt
+		}
+		first, firstReceipt := suspend()
+		baseReceipt, baseDesc, err := h.agent.checkpoints.LookupBase(ctx, baseID)
+		mustOK(t, err)
+		baseSHA := baseDesc.ArchiveSHA256
+		if puts := count(http.MethodPut, baseSHA); baseReceipt.Version != 1 || baseDesc.Version != 1 || inc.baseExports.Load() != 1 || puts != 1 {
+			t.Fatalf("first suspension: base version=%d/%d, exports=%d PUTs=%d", baseReceipt.Version, baseDesc.Version, inc.baseExports.Load(), puts)
+		}
+		second, secondReceipt := suspend()
+		if puts := count(http.MethodPut, baseSHA); inc.baseExports.Load() != 1 || puts != 1 {
+			t.Fatalf("second suspension republished the base: exports=%d PUTs=%d", inc.baseExports.Load(), puts)
+		}
+		for _, receipt := range []checkpointstore.Receipt{firstReceipt, secondReceipt} {
+			d, err := s.CheckpointInfo(ctx, receipt)
+			mustOK(t, err)
+			if d.Version != 2 || d.ParentCheckpointID != baseID || d.BaseArchiveSHA256 != baseSHA || d.BaseArchiveBytes != baseDesc.ArchiveBytes {
+				t.Fatalf("incremental receipt does not bind the published template base: %+v", d)
+			}
+		}
+
+		// A fork gets a distinct execution owner; resume stays on the source.
+		target, model := checkpointHarnessPorts(t, store, "target-node", h.cfg.HTTPPorts)
+		target.stop()
+		peer := &templateIncrementalCheckpointModel{
+			incrementalCheckpointModel: &incrementalCheckpointModel{checkpointModel: model, baseID: baseID},
+			templateID:                 target.cfg.TemplateID, baseDir: inc.baseDir,
+		}
+		forks := startRemoteSuspensionHarness(t, target, peer, local)
+		checkImport := func(operation string, inc *templateIncrementalCheckpointModel, useLocal bool, run func()) {
+			t.Helper()
+			gets, localCalls, archiveCalls := count(http.MethodGet, baseSHA), inc.localImports.Load(), inc.archiveImports.Load()
+			run()
+			gets = count(http.MethodGet, baseSHA) - gets
+			localCalls, archiveCalls = inc.localImports.Load()-localCalls, inc.archiveImports.Load()-archiveCalls
+			if useLocal && (gets != 0 || localCalls != 1 || archiveCalls != 0) ||
+				!useLocal && (gets < 1 || localCalls != 0 || archiveCalls != 1) {
+				t.Fatalf("%s (local base=%t): base GETs=%d local imports=%d archive imports=%d", operation, useLocal, gets, localCalls, archiveCalls)
+			}
+		}
+		resumeAndRestore := func(original core.Instance, receipt checkpointstore.Receipt, useLocal bool) {
+			t.Helper()
+			checkImport("resume", inc, useLocal, func() {
+				running, err := suspension.Resume(ctx, original.ID, "resume")
+				mustOK(t, err)
+				sameSuspensionIdentity(t, original, running, "running")
+			})
+			checkImport("restore", peer, useLocal, func() {
+				req := target.request()
+				fork, err := forks.RestoreCheckpoint(ctx, receipt, req)
+				mustOK(t, err)
+				if fork.ID != req.ID || fork.AccessToken == original.AccessToken {
+					t.Fatal("checkpoint restore did not produce a new execution identity")
+				}
+				mustOK(t, forks.Remove(ctx, fork.ID))
+			})
+			mustOK(t, s.Remove(ctx, original.ID))
+		}
+		resumeAndRestore(first, firstReceipt, true)
+		mustOK(t, os.Rename(inc.baseDir, inc.baseDir+".unavailable"))
+		resumeAndRestore(second, secondReceipt, false)
 	})
 }

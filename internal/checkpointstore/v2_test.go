@@ -9,15 +9,23 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
 )
 
-func TestIncrementalPublicationAndRestore(t *testing.T) {
+type incrementalArchives struct {
+	baseDir                    string
+	full, diff                 []byte
+	original, want, descriptor []byte
+}
+
+func newIncrementalArchives(t *testing.T) incrementalArchives {
+	t.Helper()
 	ctx := t.Context()
-	f, wire := newExpectedReceiptFixture(t)
-	s := f.open(t)
 	baseDir := privateDestination(t)
 	mem := filepath.Join(baseDir, "memory")
 	state := filepath.Join(baseDir, "state")
@@ -48,16 +56,28 @@ func TestIncrementalPublicationAndRestore(t *testing.T) {
 	if diff.Len()*16 >= full.Len() {
 		t.Fatalf("diff %d bytes vs full %d bytes", diff.Len(), full.Len())
 	}
-	base := ParentRef{CheckpointID: "base", BaseArchiveSHA256: digest(full.Bytes()), BaseArchiveBytes: int64(full.Len())}
+	return incrementalArchives{
+		baseDir: baseDir, full: full.Bytes(), diff: diff.Bytes(),
+		original: original, want: want, descriptor: descriptor,
+	}
+}
+
+func TestIncrementalPublicationAndRestore(t *testing.T) {
+	ctx := t.Context()
+	f, wire := newExpectedReceiptFixture(t)
+	s := f.open(t)
+	archives := newIncrementalArchives(t)
+	full, diff := archives.full, archives.diff
+	base := ParentRef{CheckpointID: "base", BaseArchiveSHA256: digest(full), BaseArchiveBytes: int64(len(full))}
 	spec := forkSpec()
-	baseReceipt, err := s.Publish(ctx, base.CheckpointID, privateArchive(t, full.Bytes()), spec)
+	baseReceipt, err := s.Publish(ctx, base.CheckpointID, privateArchive(t, full), spec)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// The original v1 layout is frozen, including field order and absence of lineage.
 	runtime, _ := json.Marshal(spec.Runtime)
 	fork, _ := json.Marshal(spec)
-	legacy := fmt.Sprintf(`{"version":1,"id":"base","archive":{"sha256":"%s","bytes":%d},"spec":{"sha256":"%s","bytes":%d},"runtime":%s}`, base.BaseArchiveSHA256, full.Len(), digest(fork), len(fork), runtime)
+	legacy := fmt.Sprintf(`{"version":1,"id":"base","archive":{"sha256":"%s","bytes":%d},"spec":{"sha256":"%s","bytes":%d},"runtime":%s}`, base.BaseArchiveSHA256, len(full), digest(fork), len(fork), runtime)
 	if baseReceipt.Version != 1 || baseReceipt.ManifestSHA256 != digest([]byte(legacy)) {
 		t.Fatalf("v1 commitment changed: %+v", baseReceipt)
 	}
@@ -71,7 +91,7 @@ func TestIncrementalPublicationAndRestore(t *testing.T) {
 	}
 	spec.SourceID = "source-2"
 	requests, writes := wire.requests.Load(), wire.writes.Load()
-	expected, err := s.ExpectedIncrementalReceipt("child", digest(diff.Bytes()), int64(diff.Len()), spec, base)
+	expected, err := s.ExpectedIncrementalReceipt("child", digest(diff), int64(len(diff)), spec, base)
 	if err != nil || expected.Version != 2 || wire.requests.Load() != requests {
 		t.Fatalf("expected receipt: %+v, %v, requests=%d", expected, err, wire.requests.Load()-requests)
 	}
@@ -79,7 +99,7 @@ func TestIncrementalPublicationAndRestore(t *testing.T) {
 	f.archiveGets, f.specGets = 0, 0
 	f.dropManifestACK = true
 	f.mu.Unlock()
-	diffPath := privateArchive(t, diff.Bytes())
+	diffPath := privateArchive(t, diff)
 	receipt, err := s.PublishIncremental(ctx, "child", diffPath, spec, base)
 	if err != nil || receipt != expected || wire.writes.Load()-writes != 3 {
 		t.Fatalf("incremental lost-ACK publication: %+v, %v, writes=%d", receipt, err, wire.writes.Load()-writes)
@@ -87,7 +107,7 @@ func TestIncrementalPublicationAndRestore(t *testing.T) {
 	legacyCaller := receipt
 	legacyCaller.Version = 1
 	d, err := s.Inspect(ctx, legacyCaller)
-	if err != nil || d.Version != 2 || d.ParentCheckpointID != base.CheckpointID || d.BaseArchiveBytes != base.BaseArchiveBytes || d.BaseArchiveSHA256 != base.BaseArchiveSHA256 || d.ArchiveSHA256 != digest(diff.Bytes()) || d.ArchiveBytes != int64(diff.Len()) {
+	if err != nil || d.Version != 2 || d.ParentCheckpointID != base.CheckpointID || d.BaseArchiveBytes != base.BaseArchiveBytes || d.BaseArchiveSHA256 != base.BaseArchiveSHA256 || d.ArchiveSHA256 != digest(diff) || d.ArchiveBytes != int64(len(diff)) {
 		t.Fatalf("incremental descriptor: %+v, %v", d, err)
 	}
 	f.mu.Lock()
@@ -131,14 +151,14 @@ func TestIncrementalPublicationAndRestore(t *testing.T) {
 		var got []byte
 		var err error
 		if localBase {
-			got, err = b.CoalesceFromBaseDir(ctx, baseDir, dest, opts)
+			got, err = b.CoalesceFromBaseDir(ctx, archives.baseDir, dest, opts)
 		} else {
 			got, err = b.CoalesceToDir(ctx, dest, opts)
 		}
-		if err != nil || !bytes.Equal(got, descriptor) {
+		if err != nil || !bytes.Equal(got, archives.descriptor) {
 			t.Fatalf("coalesced descriptor = %q, %v", got, err)
 		}
-		for name, data := range map[string][]byte{"memory": want, "state": []byte("new state"), "descriptor.json": descriptor} {
+		for name, data := range map[string][]byte{"memory": archives.want, "state": []byte("new state"), "descriptor.json": archives.descriptor} {
 			path := filepath.Join(dest, name)
 			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, data) {
 				t.Fatalf("%s bytes differ: %v", name, err)
@@ -154,7 +174,7 @@ func TestIncrementalPublicationAndRestore(t *testing.T) {
 	}
 	checkRestore(t, b, false)
 	checkRestore(t, b, true)
-	if got, err := os.ReadFile(mem); err != nil || !bytes.Equal(original, got) {
+	if got, err := os.ReadFile(filepath.Join(archives.baseDir, "memory")); err != nil || !bytes.Equal(archives.original, got) {
 		t.Fatalf("local base was modified: %v", err)
 	}
 	borrow, err := b.OpenBaseReader(ctx)
@@ -166,7 +186,7 @@ func TestIncrementalPublicationAndRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertEmptyStageParent(t, staging)
-	if got, err := io.ReadAll(io.NewSectionReader(borrow, 0, borrow.Size())); err != nil || !bytes.Equal(got, full.Bytes()) {
+	if got, err := io.ReadAll(io.NewSectionReader(borrow, 0, borrow.Size())); err != nil || !bytes.Equal(got, full) {
 		t.Fatalf("borrow lost verified base after close: %v", err)
 	}
 	if _, err := b.BaseArchive(); !errors.Is(err, os.ErrClosed) {
@@ -209,6 +229,116 @@ func TestIncrementalPublicationAndRestore(t *testing.T) {
 	}
 	if data, err := os.ReadFile(after.baseArchivePath); err != nil || string(data) != "caller" {
 		t.Fatalf("Close removed or modified replacement: %v", err)
+	}
+}
+
+func TestLookupBaseAndMaterializeDiff(t *testing.T) {
+	ctx := t.Context()
+	f, wire := newExpectedReceiptFixture(t)
+	s := f.open(t)
+	if _, _, err := s.LookupBase(ctx, "../base"); err != ErrInvalid || wire.requests.Load() != 0 {
+		t.Fatalf("invalid base lookup: %v, requests=%d", err, wire.requests.Load())
+	}
+	if _, _, err := s.LookupBase(ctx, "base"); err != ErrNotFound {
+		t.Fatalf("missing base lookup: %v", err)
+	}
+
+	archives := newIncrementalArchives(t)
+	spec := forkSpec()
+	base, err := s.Publish(ctx, "base", privateArchive(t, archives.full), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDesc, err := s.Inspect(ctx, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	gets := f.archiveGets
+	f.mu.Unlock()
+	found, d, err := s.LookupBase(ctx, base.ID)
+	if err != nil || found != base || !reflect.DeepEqual(d, wantDesc) || len(d.GuestPorts) != 1 || d.GuestPorts[0] != core.EnvdPort {
+		t.Fatalf("LookupBase = %+v, %+v, %v; want %+v, %+v with historical guest ports", found, d, err, base, wantDesc)
+	}
+	f.mu.Lock()
+	lookupGets := f.archiveGets - gets
+	f.mu.Unlock()
+	if lookupGets != 0 {
+		t.Fatalf("LookupBase performed %d archive GETs", lookupGets)
+	}
+
+	staging := privateDestination(t)
+	if _, err := s.MaterializeDiff(ctx, base, staging); err != ErrInvalid {
+		t.Fatalf("MaterializeDiff accepted a full checkpoint: %v", err)
+	}
+	assertEmptyStageParent(t, staging)
+	parent := ParentRef{CheckpointID: base.ID, BaseArchiveSHA256: d.ArchiveSHA256, BaseArchiveBytes: d.ArchiveBytes}
+	child, err := s.PublishIncremental(ctx, "child", privateArchive(t, archives.diff), spec, parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.LookupBase(ctx, child.ID); err != ErrConflict {
+		t.Fatalf("LookupBase accepted an incremental checkpoint: %v", err)
+	}
+	full, err := s.Materialize(ctx, child, staging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer full.Close()
+
+	// The local base is sufficient even when the remote base blob is absent.
+	f.mu.Lock()
+	delete(f.objects, s.key("archives", d.ArchiveSHA256))
+	gets = f.archiveGets
+	f.mu.Unlock()
+	if _, _, err := s.LookupBase(ctx, base.ID); err != ErrCorrupt {
+		t.Fatalf("LookupBase accepted a missing archive: %v", err)
+	}
+	diff, err := s.MaterializeDiff(ctx, child, staging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer diff.Close()
+	f.mu.Lock()
+	diffGets := f.archiveGets - gets
+	f.mu.Unlock()
+	if diffGets != 1 || !diff.IsIncremental() {
+		t.Fatalf("diff-only bundle: archive GETs=%d, incremental=%t; want 1 and true", diffGets, diff.IsIncremental())
+	}
+	if _, err := diff.BaseArchive(); err != ErrInvalid {
+		t.Fatalf("diff-only bundle exposed a base: %v", err)
+	}
+	file, err := diff.NativeArchive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteAt([]byte("modified"), 0); err == nil {
+		t.Fatal("materialized diff was not sealed read-only")
+	}
+
+	opts := CoalesceOptions{MaxMemberBytes: 1 << 20, ExpectedMembers: []string{"memory", "state"}, WriteDescriptor: true}
+	fullDest, diffDest := privateDestination(t), privateDestination(t)
+	fullDescriptor, err := full.CoalesceToDir(ctx, fullDest, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := diff.CoalesceFromBaseDir(ctx, archives.baseDir, diffDest, opts)
+	if err != nil || !bytes.Equal(got, fullDescriptor) {
+		t.Fatalf("diff-only descriptor = %q, %v; want %q", got, err, fullDescriptor)
+	}
+	for _, name := range []string{"memory", "state", "descriptor.json"} {
+		got, diffErr := os.ReadFile(filepath.Join(diffDest, name))
+		want, fullErr := os.ReadFile(filepath.Join(fullDest, name))
+		if err := errors.Join(diffErr, fullErr); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("%s differs between diff-only and full materialization: %v", name, err)
+		}
+	}
+
+	if _, err := s.Delete(ctx, base.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.LookupBase(ctx, base.ID); err != ErrConflict {
+		t.Fatalf("LookupBase accepted a tombstoned checkpoint: %v", err)
 	}
 }
 

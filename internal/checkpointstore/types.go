@@ -193,6 +193,7 @@ type Bundle struct {
 	archivePath     string
 	baseArchive     *os.File
 	baseArchivePath string
+	incremental     bool
 	Spec            ForkSpec
 	mu              sync.Mutex
 	stage           *os.File

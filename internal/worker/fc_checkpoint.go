@@ -9,11 +9,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/fctemplate"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 
 	"golang.org/x/sys/unix"
 )
@@ -128,6 +130,47 @@ func (f *Firecracker) templateIdentityFor(templateID string) (fctemplate.Manifes
 
 func runtimeIdentityForManifest(t fctemplate.Manifest) checkpointstore.RuntimeIdentity {
 	return checkpointstore.RuntimeIdentity{Architecture: hostCheckpointArchitecture(), Format: fcCheckpointFormat, EngineSHA256: t.FirecrackerSHA256, FirmwareSHA256: t.KernelSHA256, EnvdSHA256: t.EnvdSHA256, CPUCount: t.VCPUs, MemoryMB: t.MemMiB, DiskSizeMB: t.DiskSizeMB, RAMBytes: int64(t.MemMiB) << 20}
+}
+
+const fcTemplateBasePrefix = "template-"
+
+func (f *Firecracker) validatedTemplateForBase(baseSnapshotID, templateID string, runtime checkpointstore.RuntimeIdentity) (fctemplate.Manifest, string, bool) {
+	identity, ok := strings.CutPrefix(baseSnapshotID, fcTemplateBasePrefix)
+	if !ok || !firecracker.ValidSnapshotID(baseSnapshotID) {
+		return fctemplate.Manifest{}, "", false
+	}
+	matches := func(t fctemplate.Manifest, dir string) bool {
+		if dir == "" || filepath.Base(dir) != baseSnapshotID || runtimeIdentityForManifest(t) != runtime {
+			return false
+		}
+		digest, err := t.Identity() // also validates the manifest
+		return err == nil && digest == identity
+	}
+	if len(f.templates) == 0 {
+		if matches(f.validatedTemplate, f.template) {
+			return f.validatedTemplate, f.template, true
+		}
+	} else if templateID != "" {
+		t := f.templates[templateID]
+		if matches(t.manifest, t.cacheDir) {
+			return t.manifest, t.cacheDir, true
+		}
+	} else {
+		for _, id := range f.templateOrder {
+			t := f.templates[id]
+			if matches(t.manifest, t.cacheDir) {
+				return t.manifest, t.cacheDir, true
+			}
+		}
+	}
+	return fctemplate.Manifest{}, "", false
+}
+
+func fcTemplateSnapshotBase(id string, t fctemplate.Manifest) fcSnapshotBase {
+	return fcSnapshotBase{
+		BaseSnapshotID: id, BaseMemSHA256: t.SnapshotMemSHA256, BaseMemBytes: t.SnapshotMemBytes,
+		BaseRootfsSHA256: t.RootfsSHA256, BaseRootfsBytes: t.RootfsBytes,
+	}
 }
 
 // runtimeIdentity binds checkpoints to the validated cached VMM, kernel, envd
@@ -370,12 +413,52 @@ func (f *Firecracker) ExportDiffCheckpoint(ctx context.Context, snapshot core.Sn
 	return f.exportCheckpoint(ctx, snapshot, captured, destination, true)
 }
 
-func (f *Firecracker) exportCheckpoint(ctx context.Context, snapshot core.Snapshot, captured CheckpointCapture, destination string, incremental bool) error {
-	if !filepath.IsAbs(destination) || filepath.Clean(destination) != destination {
-		return errors.New("invalid checkpoint export identity")
+// ExportTemplateBaseCheckpoint publishes a Full archive of a verified pristine template.
+func (f *Firecracker) ExportTemplateBaseCheckpoint(ctx context.Context, baseSnapshotID, templateID string, runtime checkpointstore.RuntimeIdentity, destination string) error {
+	if err := validateFCExportDestination(destination); err != nil {
+		return err
 	}
-	parentDir := filepath.Dir(destination)
-	if err := existingPrivateDir(parentDir); err != nil {
+	t, dir, ok := f.validatedTemplateForBase(baseSnapshotID, templateID, runtime)
+	if !ok {
+		return errors.New("Firecracker template base identity unavailable")
+	}
+	verified, err := fcTemplateSnapshotBase(baseSnapshotID, t).open(ctx, dir)
+	if err != nil {
+		return err
+	}
+	defer verified.close()
+	verifyState := func() error {
+		return fcVerifyFileSHA256(ctx, filepath.Join(dir, "snapshot.state"), t.SnapshotStateBytes, t.SnapshotStateSHA256)
+	}
+	if err = verifyState(); err != nil {
+		return err
+	}
+	d := fcCheckpointDescriptor{
+		Schema: fcCheckpointFormat, SourceID: baseSnapshotID, TemplateID: templateID,
+		CaptureID: baseSnapshotID[len(fcTemplateBasePrefix) : len(fcTemplateBasePrefix)+32],
+		Sizes: map[string]int64{
+			"rootfs.ext4": t.RootfsBytes, "snapshot.mem": t.SnapshotMemBytes, "snapshot.state": t.SnapshotStateBytes,
+		},
+	}
+	if !d.valid() {
+		return errors.New("invalid Firecracker template checkpoint descriptor")
+	}
+	encoded, err := json.Marshal(d)
+	if err != nil {
+		return err
+	}
+	return publishFCCheckpointArchive(destination, func(out io.Writer) error {
+		return writeFCFullArchive(ctx, out, dir, encoded)
+	}, func() error {
+		if err := verified.unchanged(); err != nil {
+			return err
+		}
+		return verifyState()
+	})
+}
+
+func (f *Firecracker) exportCheckpoint(ctx context.Context, snapshot core.Snapshot, captured CheckpointCapture, destination string, incremental bool) error {
+	if err := validateFCExportDestination(destination); err != nil {
 		return err
 	}
 	local, err := f.fcExportCapture(ctx, snapshot, captured)
@@ -385,11 +468,34 @@ func (f *Firecracker) exportCheckpoint(ctx context.Context, snapshot core.Snapsh
 	if incremental && (local.compact == nil || local.compact.Mode != fcHibernationModeDiff) {
 		return errors.New("Firecracker capture is not incremental")
 	}
-	if _, err = os.Lstat(destination); !os.IsNotExist(err) {
+	return publishFCCheckpointArchive(destination, func(out io.Writer) error {
+		if incremental {
+			return local.writeDiffArchive(ctx, out)
+		}
+		return local.writeFullArchive(ctx, out, filepath.Dir(destination))
+	}, func() error {
+		again, err := f.fcExportCapture(ctx, snapshot, captured)
+		if err != nil || (local.compact == nil) != (again.compact == nil) ||
+			local.compact != nil && *local.compact != *again.compact {
+			return errors.New("captured artifact changed during export")
+		}
+		return nil
+	})
+}
+
+func validateFCExportDestination(destination string) error {
+	if !filepath.IsAbs(destination) || filepath.Clean(destination) != destination {
+		return errors.New("invalid checkpoint export identity")
+	}
+	return existingPrivateDir(filepath.Dir(destination))
+}
+
+func publishFCCheckpointArchive(destination string, write func(io.Writer) error, verify func() error) error {
+	if _, err := os.Lstat(destination); !os.IsNotExist(err) {
 		return errors.New("checkpoint export destination already exists or unavailable")
 	}
 	partial := destination + ".partial"
-	if err = os.Remove(partial); err != nil && !os.IsNotExist(err) {
+	if err := os.Remove(partial); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	out, err := os.OpenFile(partial, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0600)
@@ -397,26 +503,19 @@ func (f *Firecracker) exportCheckpoint(ctx context.Context, snapshot core.Snapsh
 		return errors.New("checkpoint export destination unavailable")
 	}
 	defer out.Close()
-	if incremental {
-		err = local.writeDiffArchive(ctx, out)
-	} else {
-		err = local.writeFullArchive(ctx, out, parentDir)
-	}
-	if err != nil {
+	if err = write(out); err != nil {
 		return err
 	}
 	if err = out.Sync(); err != nil {
 		return err
 	}
-	parent, err := os.Open(parentDir)
+	parent, err := os.Open(filepath.Dir(destination))
 	if err != nil {
 		return err
 	}
 	defer parent.Close()
-	again, err := f.fcExportCapture(ctx, snapshot, captured)
-	if err != nil || (local.compact == nil) != (again.compact == nil) ||
-		local.compact != nil && *local.compact != *again.compact {
-		return errors.New("captured artifact changed during export")
+	if err = verify(); err != nil {
+		return err
 	}
 	if err = os.Rename(partial, destination); err != nil {
 		return err
@@ -442,11 +541,15 @@ func (local fcLocalCapture) writeFullArchive(ctx context.Context, out io.Writer,
 		}
 		dir = tmp
 	}
+	return writeFCFullArchive(ctx, out, dir, local.descriptor)
+}
+
+func writeFCFullArchive(ctx context.Context, out io.Writer, dir string, descriptor []byte) error {
 	members := make([]checkpointstore.ArchiveSourceMember, 0, len(fcCheckpointFiles))
 	for _, name := range fcCheckpointFiles {
 		members = append(members, checkpointstore.ArchiveSourceMember{Name: name, Path: filepath.Join(dir, name)})
 	}
-	return checkpointstore.WriteFullArchive(ctx, out, local.descriptor, members)
+	return checkpointstore.WriteFullArchive(ctx, out, descriptor, members)
 }
 
 func (local fcLocalCapture) writeDiffArchive(ctx context.Context, out io.Writer) (err error) {
