@@ -41,6 +41,12 @@ type authority struct {
 	// promptly so detached VMM/proxy children reparent to PID 1 automatically.
 	reaper *pidfdReaper
 
+	// Daemon-only. Old authorities keep their slots FD until their last
+	// teardown finishes, even though the queue spans policy generations.
+	teardown   *asyncTeardown
+	teardownWG sync.WaitGroup
+	netnsPool  *netnsPool
+
 	// slotFileCheck defaults to rootFile when nil. Overridden only in
 	// unprivileged unit tests of the daemon/slotIndex layer.
 	slotFileCheck func(*os.File, bool) error
@@ -48,13 +54,15 @@ type authority struct {
 	// Nil in production: verify installed policy and bind in the slot netns.
 	inspectNet  func(state) ([]netip.Addr, egress.RulesetPlan, error)
 	openAuditFD func(slot int, group uint16) (*os.File, error)
+	netOps      *netOps
 
 	// In-process locks layered BEFORE kernel flock(2) so contending daemon
 	// goroutines park in the Go scheduler instead of pinning OS threads while
 	// preserving cross-process flock serialization with CLI / policy-apply.
 	//
 	// Strict lock order:
-	//   helperpolicy.Lock -> lockSlot(n) -> leaf locks (idsMu, hostNFTMu, hostIFMu)
+	//   helperpolicy.Lock -> lockSlot/tryLockSlot -> leaf locks
+	//   (idsMu, hostNFTMu, hostIFMu, asyncTeardown.mu, netnsPool.mu)
 	locksMu   sync.Mutex
 	slotLocks map[int]*sync.Mutex
 	idsMu     sync.Mutex
@@ -289,6 +297,8 @@ func (h *authority) close() {
 	if h == nil {
 		return
 	}
+	h.netnsPool.Close()
+	h.teardownWG.Wait()
 	h.idxMu.Lock()
 	h.closeInotifyLocked()
 	h.idxInit = false
@@ -700,28 +710,45 @@ func (h *authority) reserveSlot(s state) error {
 }
 
 func (h *authority) lockSlot(n int) (func(), error) {
+	unlock, _, err := h.acquireSlotLock(n, false)
+	return unlock, err
+}
+
+func (h *authority) tryLockSlot(n int) (func(), bool, error) {
+	return h.acquireSlotLock(n, true)
+}
+
+func (h *authority) acquireSlotLock(n int, nonblock bool) (func(), bool, error) {
 	if _, err := h.config.VMMUID(n); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	mu := h.getSlotMutex(n)
-	mu.Lock()
+	how := unix.LOCK_EX
+	if nonblock {
+		if !mu.TryLock() {
+			return nil, false, nil
+		}
+		how |= unix.LOCK_NB
+	} else {
+		mu.Lock()
+	}
 	f, err := beneath(h.slots, strconv.Itoa(n)+".lock", unix.O_CREAT|unix.O_RDWR, 0600)
 	if err != nil {
 		mu.Unlock()
-		return nil, err
+		return nil, false, err
 	}
-	if err = unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
+	if err = unix.Flock(int(f.Fd()), how); err != nil {
 		f.Close()
 		mu.Unlock()
-		return nil, err
+		if nonblock && (errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN)) {
+			return nil, false, nil
+		}
+		return nil, false, err
 	}
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			_ = f.Close()
-			mu.Unlock()
-		})
-	}, nil
+	return sync.OnceFunc(func() {
+		_ = f.Close()
+		mu.Unlock()
+	}), true, nil
 }
 
 func (h *authority) recordFor(id string, n int) (state, error) {
