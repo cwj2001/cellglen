@@ -53,7 +53,7 @@ func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, m
 	return nil
 }
 
-func boot(s state, mode string) (result error) {
+func (h *authority) boot(peerGID int, s state, mode string) (result error) {
 	if s.ExecutionStarted {
 		return errors.New("guest execution already started")
 	}
@@ -67,10 +67,11 @@ func boot(s state, mode string) (result error) {
 	if alive, err := live(s.VMM); err != nil || !alive {
 		return errors.New("recorded VMM unavailable before first execution")
 	}
-	if err := inspectNetwork(s); err != nil {
+	inventory, _, err := h.inspectNetworkWithInventory(s)
+	if err != nil {
 		return err
 	}
-	root, err := beneath(current.vms, s.ID+"/root", unix.O_PATH|unix.O_DIRECTORY, 0)
+	root, err := beneath(h.vms, s.ID+"/root", unix.O_PATH|unix.O_DIRECTORY, 0)
 	if err != nil {
 		return err
 	}
@@ -120,24 +121,24 @@ func boot(s state, mode string) (result error) {
 		}
 		return nil
 	}
-	return currentBootPolicy(func(configuration firecracker.JailConfig) error {
-		inventory, err := hostAddresses()
-		if err != nil {
-			return err
-		}
+	return h.currentBootPolicy(func(configuration firecracker.JailConfig) error {
 		if err := executeFirstGuest(ctx, configuration, s, mode, inventory, api); err != nil {
 			return err
 		}
 		s.ExecutionStarted = true
-		if err := save(s); err != nil {
+		if err := h.save(s); err != nil {
 			return err
 		}
 		if err := os.Chmod(fmt.Sprintf("/proc/self/fd/%d", socket.Fd()), 0600); err != nil {
 			return err
 		}
-		if err := unix.Fchownat(int(socket.Fd()), "", configuration.NodeUID, current.gid, unix.AT_EMPTY_PATH); err != nil {
+		if err := unix.Fchownat(int(socket.Fd()), "", configuration.NodeUID, peerGID, unix.AT_EMPTY_PATH); err != nil {
 			return err
 		}
 		return nil
 	})
+}
+
+func boot(s state, mode string) error {
+	return current.boot(current.gid, s, mode)
 }

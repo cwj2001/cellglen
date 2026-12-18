@@ -271,26 +271,20 @@ func runDomainDNSQuery(
 	return firecracker.DomainDNSResponse{}, errors.New("empty DNS forwarder result")
 }
 
-func handleDomainDNS(ctx context.Context, id string, slot int, req firecracker.DomainDNSRequest) (firecracker.DomainDNSResponse, error) {
+func (h *authority) handleDomainDNS(ctx context.Context, id string, slot int, req firecracker.DomainDNSRequest) (firecracker.DomainDNSResponse, error) {
 	deps := domainQueryDeps{
-		lockSlot: func(n int) (func(), error) {
-			l, err := slotLock(n)
-			if err != nil {
-				return nil, err
-			}
-			return func() { _ = l.Close() }, nil
-		},
-		loadRecord: recordFor,
+		lockSlot:   h.lockSlot,
+		loadRecord: h.recordFor,
 		isVMMLive:  live,
-		inspectNet: inspectNetwork,
-		hostAddrs:  hostAddresses,
-		jailConfig: func() firecracker.JailConfig { return current.config },
+		inspectNet: h.inspectNetwork,
+		hostAddrs:  h.hostAddresses,
+		jailConfig: func() firecracker.JailConfig { return h.config },
 		newTransport: func(resolvers []netip.AddrPort) (egressdns.Transport, error) {
 			return egressdns.NewNumericTransport(resolvers, egressdns.DefaultUpstreamTimeout)
 		},
 		inNetNS: inNetworkNamespace,
 		leaseDeps: domainLeaseDeps{
-			saveState: save,
+			saveState: h.save,
 			runNFT: func(runCtx context.Context, script string) error {
 				c := exec.CommandContext(runCtx, "nft", "-f", "-")
 				c.Stdin = strings.NewReader(script)
@@ -306,4 +300,8 @@ func handleDomainDNS(ctx context.Context, id string, slot int, req firecracker.D
 		clock: time.Now,
 	}
 	return runDomainDNSQuery(ctx, id, slot, req, deps)
+}
+
+func handleDomainDNS(ctx context.Context, id string, slot int, req firecracker.DomainDNSRequest) (firecracker.DomainDNSResponse, error) {
+	return current.handleDomainDNS(ctx, id, slot, req)
 }

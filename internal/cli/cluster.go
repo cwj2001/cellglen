@@ -862,10 +862,14 @@ func serveSubcommandForRole(role string) string {
 func renderRoleSystemdUnit(role, description, binPath, configPath string, uid, stopTimeout int) []byte {
 	sub := serveSubcommandForRole(role)
 	execLine := ":" + quoteSystemdArg(binPath) + " " + quoteSystemdArg("serve") + " " + quoteSystemdArg(sub) + " " + quoteSystemdArg("-config") + " " + quoteSystemdArg(configPath)
+	wants := "network-online.target"
+	after := "network-online.target"
 	privPolicy := "NoNewPrivileges=yes\nCapabilityBoundingSet=\nAmbientCapabilities=\n"
 	killMode := "process"
 	switch role {
 	case "node-agent":
+		wants = "network-online.target cellglen-vmm-helper.service"
+		after = "network-online.target cellglen-vmm-helper.service"
 		privPolicy = "NoNewPrivileges=no\n" +
 			"CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SYS_RESOURCE CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_KILL CAP_AUDIT_WRITE\n" +
 			"AmbientCapabilities=\n"
@@ -875,8 +879,8 @@ func renderRoleSystemdUnit(role, description, binPath, configPath string, uid, s
 	}
 	unit := "[Unit]\n" +
 		"Description=" + description + "\n" +
-		"Wants=network-online.target\n" +
-		"After=network-online.target\n" +
+		"Wants=" + wants + "\n" +
+		"After=" + after + "\n" +
 		"StartLimitIntervalSec=infinity\n" +
 		"StartLimitBurst=3\n" +
 		"CollectMode=inactive\n" +

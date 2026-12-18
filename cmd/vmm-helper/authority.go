@@ -1,15 +1,19 @@
 package main
 
 import (
+	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/cwj2001/cellglen/internal/egress"
@@ -23,11 +27,43 @@ var identifier = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
 
 // authority pins every trusted directory once. No caller path is ever resolved
 // with root authority; all descendant lookups reject symlinks at every step.
+//
+// All concurrency primitives and caches on authority are zero-value usable so
+// existing test fixtures constructing literal &authority{...} keep working.
 type authority struct {
 	config                                          firecracker.JailConfig
 	home, state, slots, vms, cgroup, binary, kernel *os.File
 	gid                                             int
 	bootID                                          string
+
+	// reaper is non-nil only in resident daemon mode; CLI invocations exit
+	// promptly so detached VMM/proxy children reparent to PID 1 automatically.
+	reaper *pidfdReaper
+
+	// slotFileCheck defaults to rootFile when nil. Overridden only in
+	// unprivileged unit tests of the daemon/slotIndex layer.
+	slotFileCheck func(*os.File, bool) error
+
+	// In-process locks layered BEFORE kernel flock(2) so contending daemon
+	// goroutines park in the Go scheduler instead of pinning OS threads while
+	// preserving cross-process flock serialization with CLI / policy-apply.
+	//
+	// Strict lock order:
+	//   helperpolicy.Lock -> lockSlot(n) -> leaf locks (idsMu, hostNFTMu, hostIFMu)
+	locksMu   sync.Mutex
+	slotLocks map[int]*sync.Mutex
+	idsMu     sync.Mutex
+	hostNFTMu sync.RWMutex
+	hostIFMu  sync.RWMutex
+
+	// O(1) in-memory slot index kept synchronized with external mutations via
+	// an inotify watch on the pinned slots/ directory FD.
+	idxMu          sync.Mutex
+	idxInit        bool
+	idxInotifyOpen bool
+	idxInotifyFD   int
+	idxByID        map[string]int
+	idxBySlot      map[int]string
 }
 
 var current *authority
@@ -83,6 +119,18 @@ func nodeIDs(c firecracker.JailConfig) (int, int, error) {
 	return uid, gid, nil
 }
 
+func resolveNodePrimaryGID(nodeUID int, homeStat unix.Stat_t) int {
+	if u, err := user.LookupId(strconv.Itoa(nodeUID)); err == nil {
+		if gid, err := strconv.Atoi(u.Gid); err == nil && gid > 0 {
+			return gid
+		}
+	}
+	if homeStat.Gid > 0 {
+		return int(homeStat.Gid)
+	}
+	return nodeUID
+}
+
 func validateStateMount(flags int64) error {
 	const required = unix.ST_NOSUID | unix.ST_NOEXEC
 	if flags&required != required {
@@ -101,14 +149,26 @@ func requireProtectedHardlinks() error {
 	}
 	return nil
 }
-func openAuthority() (_ *authority, err error) {
+
+func openAuthority() (*authority, error) {
+	return openAuthorityMode(true, nil)
+}
+
+func openAuthorityForDaemon(reaper *pidfdReaper) (*authority, error) {
+	return openAuthorityMode(false, reaper)
+}
+
+func openAuthorityMode(requireSudoEnv bool, reaper *pidfdReaper) (_ *authority, err error) {
 	c, err := firecracker.LoadJailConfig(jailConfigPath)
 	if err != nil {
 		return nil, err
 	}
-	_, gid, err := nodeIDs(c)
-	if err != nil {
-		return nil, err
+	var gid int
+	if requireSudoEnv {
+		_, gid, err = nodeIDs(c)
+		if err != nil {
+			return nil, err
+		}
 	}
 	boot, err := hostBootID()
 	if err != nil {
@@ -117,7 +177,7 @@ func openAuthority() (_ *authority, err error) {
 	if err = requireProtectedHardlinks(); err != nil {
 		return nil, err
 	}
-	h := &authority{config: c, gid: gid, bootID: boot}
+	h := &authority{config: c, gid: gid, bootID: boot, reaper: reaper}
 	defer func() {
 		if err != nil {
 			h.close()
@@ -152,6 +212,9 @@ func openAuthority() (_ *authority, err error) {
 	}
 	if int(st.Uid) != c.NodeUID {
 		return nil, errors.New("home must be node-owned")
+	}
+	if !requireSudoEnv {
+		h.gid = resolveNodePrimaryGID(c.NodeUID, st)
 	}
 	if h.binary, err = absolute(c.Firecracker, unix.O_RDONLY); err != nil {
 		return nil, err
@@ -192,12 +255,118 @@ func openAuthority() (_ *authority, err error) {
 	}
 	return h, nil
 }
+func (h *authority) closeInotifyLocked() {
+	if h.idxInotifyOpen {
+		_ = unix.Close(h.idxInotifyFD)
+		h.idxInotifyOpen = false
+		h.idxInotifyFD = 0
+	}
+}
+
+func (h *authority) openInotifyLocked() {
+	if h.idxInotifyOpen || h.slots == nil {
+		return
+	}
+	ifd, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
+	if err != nil {
+		return
+	}
+	const watchMask = unix.IN_CREATE | unix.IN_DELETE | unix.IN_MOVED_TO | unix.IN_MOVED_FROM | unix.IN_CLOSE_WRITE
+	if _, err := unix.InotifyAddWatch(ifd, fmt.Sprintf("/proc/self/fd/%d", h.slots.Fd()), watchMask); err == nil {
+		h.idxInotifyFD = ifd
+		h.idxInotifyOpen = true
+	} else {
+		_ = unix.Close(ifd)
+	}
+}
+
 func (h *authority) close() {
+	if h == nil {
+		return
+	}
+	h.idxMu.Lock()
+	h.closeInotifyLocked()
+	h.idxInit = false
+	h.idxByID = nil
+	h.idxBySlot = nil
+	h.idxMu.Unlock()
 	for _, f := range []*os.File{h.home, h.state, h.slots, h.vms, h.cgroup, h.binary, h.kernel} {
 		if f != nil {
 			f.Close()
 		}
 	}
+}
+
+func (h *authority) checkSlotFile(f *os.File) error {
+	if h != nil && h.slotFileCheck != nil {
+		return h.slotFileCheck(f, false)
+	}
+	return rootFile(f, false)
+}
+
+func (h *authority) getSlotMutex(n int) *sync.Mutex {
+	h.locksMu.Lock()
+	defer h.locksMu.Unlock()
+	if h.slotLocks == nil {
+		h.slotLocks = make(map[int]*sync.Mutex)
+	}
+	mu := h.slotLocks[n]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		h.slotLocks[n] = mu
+	}
+	return mu
+}
+
+// withHostNFTLock coordinates host-namespace cellglen_vmm table reads (LOCK_SH)
+// and mutations (LOCK_EX) so concurrent net-up/net-down/net-update helpers do
+// not hit nf_tables netlink generation mismatch / NLM_F_DUMP_INTR errors.
+// Strict leaf lock: acquired inside lockSlot(n) (or without holding other locks)
+// and never acquires another lock.
+func (h *authority) withHostNFTLock(how int, fn func() error) error {
+	if h != nil && h.slots != nil {
+		if how == unix.LOCK_SH {
+			h.hostNFTMu.RLock()
+			defer h.hostNFTMu.RUnlock()
+		} else {
+			h.hostNFTMu.Lock()
+			defer h.hostNFTMu.Unlock()
+		}
+		lock, err := beneath(h.slots, "host-nft.lock", unix.O_CREAT|unix.O_RDWR, 0600)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		if err = unix.Flock(int(lock.Fd()), how); err != nil {
+			return err
+		}
+	}
+	return fn()
+}
+
+// withHostIFLock coordinates host-namespace interface/address netlink dumps
+// (LOCK_SH) against host-side slot veth add/del mutations (LOCK_EX) so
+// concurrent net-up/net-down waves do not trigger kernel NLM_F_DUMP_INTR
+// interrupts in hostAddresses(). Strict leaf lock: never acquires another lock.
+func (h *authority) withHostIFLock(how int, fn func() error) error {
+	if h != nil && h.slots != nil {
+		if how == unix.LOCK_SH {
+			h.hostIFMu.RLock()
+			defer h.hostIFMu.RUnlock()
+		} else {
+			h.hostIFMu.Lock()
+			defer h.hostIFMu.Unlock()
+		}
+		lock, err := beneath(h.slots, "host-if.lock", unix.O_CREAT|unix.O_RDWR, 0600)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		if err = unix.Flock(int(lock.Fd()), how); err != nil {
+			return err
+		}
+	}
+	return fn()
 }
 
 type state struct {
@@ -219,14 +388,15 @@ type state struct {
 }
 
 func stateName(n int) string { return strconv.Itoa(n) + ".json" }
-func load(n int) (state, error) {
+
+func (h *authority) load(n int) (state, error) {
 	var s state
-	f, err := beneath(current.slots, stateName(n), unix.O_RDONLY, 0)
+	f, err := beneath(h.slots, stateName(n), unix.O_RDONLY, 0)
 	if err != nil {
 		return s, err
 	}
 	defer f.Close()
-	if err = rootFile(f, false); err != nil {
+	if err = h.checkSlotFile(f); err != nil {
 		return s, err
 	}
 	err = json.NewDecoder(f).Decode(&s)
@@ -234,21 +404,22 @@ func load(n int) (state, error) {
 		err = errors.New("invalid slot record")
 	}
 	if err == nil {
-		err = receiptBootMatches(s, current.bootID)
+		err = receiptBootMatches(s, h.bootID)
 	}
 	return s, err
 }
-func save(s state) error {
+
+func (h *authority) save(s state) error {
 	b, err := json.Marshal(s)
 	if err != nil {
 		return err
 	}
 	name := stateName(s.Index) + ".tmp"
 	// slots is root-only and the slot lock excludes a second writer.
-	if err = unix.Unlinkat(int(current.slots.Fd()), name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+	if err = unix.Unlinkat(int(h.slots.Fd()), name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
 		return err
 	}
-	f, err := beneath(current.slots, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0600)
+	f, err := beneath(h.slots, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
@@ -259,33 +430,72 @@ func save(s state) error {
 	if err = f.Sync(); err != nil {
 		return err
 	}
-	if err = unix.Renameat(int(current.slots.Fd()), name, int(current.slots.Fd()), stateName(s.Index)); err != nil {
+	if err = unix.Renameat(int(h.slots.Fd()), name, int(h.slots.Fd()), stateName(s.Index)); err != nil {
 		return err
 	}
-	return current.slots.Sync()
+	if err = h.slots.Sync(); err != nil {
+		return err
+	}
+	h.noteSlotSaved(s.Index, s.ID)
+	return nil
 }
 
-// Slot locks isolate effects; this short reservation lock also makes the
-// identifier unique across slots so status-by-id cannot overlook a live run.
-func reserveSlot(s state) error {
-	lock, err := beneath(current.slots, "ids.lock", unix.O_CREAT|unix.O_RDWR, 0600)
-	if err != nil {
+func (h *authority) unlinkSlotState(n int) error {
+	if err := unix.Unlinkat(int(h.slots.Fd()), stateName(n), 0); err != nil {
 		return err
 	}
-	defer lock.Close()
-	if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
-		return err
+	h.noteSlotRemoved(n)
+	return nil
+}
+
+func (h *authority) noteSlotSaved(slot int, id string) {
+	h.idxMu.Lock()
+	defer h.idxMu.Unlock()
+	if !h.idxInit {
+		return
 	}
-	if _, err = load(s.Index); !errors.Is(err, os.ErrNotExist) {
-		if err == nil {
-			return errors.New("slot already reserved")
+	if oldID, ok := h.idxBySlot[slot]; ok && oldID != id {
+		if h.idxByID[oldID] == slot {
+			delete(h.idxByID, oldID)
 		}
-		return err
 	}
-	entries, err := current.slotEntries()
+	h.idxBySlot[slot] = id
+	h.idxByID[id] = slot
+}
+
+func (h *authority) noteSlotRemoved(slot int) {
+	h.idxMu.Lock()
+	defer h.idxMu.Unlock()
+	if !h.idxInit {
+		return
+	}
+	if oldID, ok := h.idxBySlot[slot]; ok {
+		if h.idxByID[oldID] == slot {
+			delete(h.idxByID, oldID)
+		}
+		delete(h.idxBySlot, slot)
+	}
+}
+
+func (h *authority) refreshSlotIndex(slot int) {
+	h.idxMu.Lock()
+	defer h.idxMu.Unlock()
+	if !h.idxInit {
+		return
+	}
+	_ = h.refreshSlotIndexEntryLocked(slot)
+}
+
+func (h *authority) rescanSlotIndexLocked() error {
+	h.idxInit = false
+	h.idxByID = nil
+	h.idxBySlot = nil
+	entries, err := h.slotEntries()
 	if err != nil {
 		return err
 	}
+	byID := make(map[string]int, len(entries))
+	bySlot := make(map[int]string, len(entries))
 	for _, entry := range entries {
 		if !strings.HasSuffix(entry.Name(), ".json") {
 			continue
@@ -294,35 +504,223 @@ func reserveSlot(s state) error {
 		if e != nil {
 			return e
 		}
-		existing, e := load(n)
+		s, e := h.load(n)
 		if errors.Is(e, os.ErrNotExist) {
 			continue
 		}
 		if e != nil {
 			return e
 		}
-		if existing.ID == s.ID {
-			return errors.New("id already owns a slot")
+		bySlot[n] = s.ID
+		byID[s.ID] = n
+	}
+	h.idxByID = byID
+	h.idxBySlot = bySlot
+	h.idxInit = true
+	return nil
+}
+
+func (h *authority) refreshSlotIndexEntryLocked(slot int) error {
+	if oldID, ok := h.idxBySlot[slot]; ok {
+		if h.idxByID[oldID] == slot {
+			delete(h.idxByID, oldID)
+		}
+		delete(h.idxBySlot, slot)
+	}
+	s, err := h.load(slot)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		// Invalidate index so subsequent calls never mask a persistent error.
+		h.idxInit = false
+		h.idxByID = nil
+		h.idxBySlot = nil
+		return err
+	}
+	h.idxBySlot[slot] = s.ID
+	h.idxByID[s.ID] = slot
+	return nil
+}
+
+// syncSlotIndexLocked keeps idxByID/idxBySlot synchronized with the slots/
+// directory in O(1) when no external modifications occurred (single non-blocking
+// read on the inotify FD returning EAGAIN), refreshing only changed slot files
+// when mutations occur, and falling back to a full rescan on queue overflow.
+func (h *authority) drainInotifyLocked() {
+	if !h.idxInotifyOpen {
+		return
+	}
+	var buf [4096]byte
+	for {
+		_, err := unix.Read(h.idxInotifyFD, buf[:])
+		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+			return
+		}
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		h.closeInotifyLocked()
+		return
+	}
+}
+
+func (h *authority) syncSlotIndexLocked() error {
+	if h.slots == nil {
+		return errors.New("slots authority unavailable")
+	}
+	if !h.idxInotifyOpen {
+		h.openInotifyLocked()
+		return h.rescanSlotIndexLocked()
+	}
+	if !h.idxInit {
+		h.drainInotifyLocked()
+		return h.rescanSlotIndexLocked()
+	}
+	var buf [4096]byte
+	var changed map[int]struct{}
+	needRescan := false
+	for {
+		n, err := unix.Read(h.idxInotifyFD, buf[:])
+		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+			break
+		}
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil || n < unix.SizeofInotifyEvent {
+			h.closeInotifyLocked()
+			needRescan = true
+			break
+		}
+		for off := 0; off+unix.SizeofInotifyEvent <= n; {
+			// struct inotify_event layout (Linux ABI): wd(0..4), mask(4..8), cookie(8..12), len(12..16).
+			mask := binary.NativeEndian.Uint32(buf[off+4 : off+8])
+			nameLen := binary.NativeEndian.Uint32(buf[off+12 : off+16])
+			if mask&(unix.IN_IGNORED|unix.IN_UNMOUNT) != 0 {
+				h.closeInotifyLocked()
+				needRescan = true
+			} else if mask&unix.IN_Q_OVERFLOW != 0 {
+				needRescan = true
+			}
+			nameStart := off + unix.SizeofInotifyEvent
+			if uint64(nameLen) > uint64(n-nameStart) {
+				h.closeInotifyLocked()
+				needRescan = true
+				break
+			}
+			nameEnd := nameStart + int(nameLen)
+			if !needRescan && nameLen > 0 {
+				rawName := buf[nameStart:nameEnd]
+				if idx := bytes.IndexByte(rawName, 0); idx >= 0 {
+					rawName = rawName[:idx]
+				}
+				name := string(rawName)
+				if strings.HasSuffix(name, ".json") {
+					slotNum, convErr := strconv.Atoi(strings.TrimSuffix(name, ".json"))
+					if convErr != nil {
+						needRescan = true
+					} else {
+						if changed == nil {
+							changed = make(map[int]struct{}, 4)
+						}
+						changed[slotNum] = struct{}{}
+					}
+				}
+			}
+			off = nameEnd
+		}
+		if !h.idxInotifyOpen {
+			break
 		}
 	}
-	return save(s)
+	if needRescan {
+		return h.rescanSlotIndexLocked()
+	}
+	for slotNum := range changed {
+		if err := h.refreshSlotIndexEntryLocked(slotNum); err != nil {
+			return err
+		}
+	}
+	return nil
 }
-func slotLock(n int) (*os.File, error) {
-	if _, err := current.config.VMMUID(n); err != nil {
+
+func (h *authority) lookupSlotByID(id string) (int, bool, error) {
+	h.idxMu.Lock()
+	defer h.idxMu.Unlock()
+	if err := h.syncSlotIndexLocked(); err != nil {
+		return 0, false, err
+	}
+	slot, ok := h.idxByID[id]
+	return slot, ok, nil
+}
+
+// Slot locks isolate effects; this short reservation lock also makes the
+// identifier unique across slots so status-by-id cannot overlook a live run.
+func (h *authority) reserveSlot(s state) error {
+	h.idsMu.Lock()
+	defer h.idsMu.Unlock()
+	lock, err := beneath(h.slots, "ids.lock", unix.O_CREAT|unix.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
+		return err
+	}
+	if _, err = h.load(s.Index); !errors.Is(err, os.ErrNotExist) {
+		if err == nil {
+			return errors.New("slot already reserved")
+		}
+		return err
+	}
+	// Check uniqueness across all slots in O(1) via the inotify-synchronized index,
+	// verifying any candidate hit directly against disk before refusing.
+	existingSlot, found, err := h.lookupSlotByID(s.ID)
+	if err != nil {
+		return err
+	}
+	if found {
+		existing, e := h.load(existingSlot)
+		if e == nil && existing.ID == s.ID {
+			return errors.New("id already owns a slot")
+		}
+		if e != nil && !errors.Is(e, os.ErrNotExist) {
+			return e
+		}
+		// Stale index entry (slot raced with concurrent net-down/reassignment): refresh.
+		h.refreshSlotIndex(existingSlot)
+	}
+	return h.save(s)
+}
+
+func (h *authority) lockSlot(n int) (func(), error) {
+	if _, err := h.config.VMMUID(n); err != nil {
 		return nil, err
 	}
-	f, err := beneath(current.slots, strconv.Itoa(n)+".lock", unix.O_CREAT|unix.O_RDWR, 0600)
+	mu := h.getSlotMutex(n)
+	mu.Lock()
+	f, err := beneath(h.slots, strconv.Itoa(n)+".lock", unix.O_CREAT|unix.O_RDWR, 0600)
 	if err != nil {
+		mu.Unlock()
 		return nil, err
 	}
 	if err = unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
 		f.Close()
+		mu.Unlock()
 		return nil, err
 	}
-	return f, nil
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			_ = f.Close()
+			mu.Unlock()
+		})
+	}, nil
 }
-func recordFor(id string, n int) (state, error) {
-	s, err := load(n)
+
+func (h *authority) recordFor(id string, n int) (state, error) {
+	s, err := h.load(n)
 	if err != nil {
 		return s, err
 	}
@@ -351,64 +749,57 @@ func requireDead(s state) error {
 
 // withID finds custody, takes the same lock as spawn/net-up, then reloads: a
 // concurrent net-down/reassignment must never turn an observation into authority.
-func withID(id string, slot int, fn func(state) error) error {
+func (h *authority) withID(id string, slot int, fn func(state) error) error {
 	if !identifier.MatchString(id) {
 		return errors.New("invalid id")
 	}
 	if slot != 0 {
-		l, err := slotLock(slot)
+		unlock, err := h.lockSlot(slot)
 		if err != nil {
 			return err
 		}
-		defer l.Close()
-		s, err := recordFor(id, slot)
+		defer unlock()
+		s, err := h.recordFor(id, slot)
 		if err != nil {
 			return err
 		}
 		return fn(s)
 	}
-	entries, err := current.slotEntries()
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		if !strings.HasSuffix(e.Name(), ".json") {
-			continue
-		}
-		n, err := strconv.Atoi(strings.TrimSuffix(e.Name(), ".json"))
+	for range 2 {
+		n, found, err := h.lookupSlotByID(id)
 		if err != nil {
 			return err
 		}
-		s, err := load(n)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
+		if !found {
+			return os.ErrNotExist
 		}
+		unlock, err := h.lockSlot(n)
 		if err != nil {
 			return err
 		}
-		if s.ID != id {
-			continue
-		}
-		l, err := slotLock(n)
+		s, err := h.recordFor(id, n)
 		if err != nil {
+			unlock()
+			if errors.Is(err, os.ErrNotExist) || err.Error() == "slot belongs to another id" {
+				// Index raced with a concurrent teardown/reassignment; resync slot once.
+				h.refreshSlotIndex(n)
+				continue
+			}
 			return err
 		}
-		defer l.Close()
-		s, err = recordFor(id, n)
-		if err != nil {
-			return err
-		}
+		defer unlock()
 		return fn(s)
 	}
 	return os.ErrNotExist
 }
-func input(name string, restore bool) (*os.File, error) {
-	f, err := beneath(current.home, name, unix.O_RDONLY|unix.O_NONBLOCK, 0)
+
+func (h *authority) input(name string, restore bool) (*os.File, error) {
+	f, err := beneath(h.home, name, unix.O_RDONLY|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
 	st, err := statFile(f)
-	if err == nil && (st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 || int(st.Uid) != current.config.NodeUID || (restore && st.Mode&0022 != 0)) {
+	if err == nil && (st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 || int(st.Uid) != h.config.NodeUID || (restore && st.Mode&0022 != 0)) {
 		err = errors.New("input must be node-owned single-link regular file; restore must not be writable by others")
 	}
 	if err != nil {
@@ -417,7 +808,7 @@ func input(name string, restore bool) (*os.File, error) {
 	}
 	return f, nil
 }
-func placementFD(name string) (*os.File, error) {
+func (h *authority) placementFD(name string) (*os.File, error) {
 	if name == "" {
 		name = "."
 	}
@@ -429,7 +820,7 @@ func placementFD(name string) (*os.File, error) {
 			return nil, errors.New("invalid relative cgroup name")
 		}
 	}
-	f, err := beneath(current.cgroup, name, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	f, err := beneath(h.cgroup, name, unix.O_RDONLY|unix.O_DIRECTORY, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -440,22 +831,72 @@ func placementFD(name string) (*os.File, error) {
 	}
 	return f, nil
 }
-func newVM(id string) (*os.File, error) {
+func (h *authority) newVM(id string) (*os.File, error) {
 	if !identifier.MatchString(id) {
 		return nil, errors.New("invalid id")
 	}
-	if err := unix.Mkdirat(int(current.vms.Fd()), id, 0711); err != nil {
+	if err := unix.Mkdirat(int(h.vms.Fd()), id, 0711); err != nil {
 		return nil, err
 	}
-	return beneath(current.vms, id, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	return beneath(h.vms, id, unix.O_RDONLY|unix.O_DIRECTORY, 0)
 }
-func clean(s state) error {
+func (h *authority) clean(s state) error {
 	if err := requireDead(s); err != nil {
 		return err
 	}
 	// Go's RemoveAll uses openat(O_NOFOLLOW|O_DIRECTORY), readdir and unlinkat
 	// recursively (src/os/removeall_at.go); the only ancestor is our pinned FD.
-	return os.RemoveAll(fmt.Sprintf("/proc/self/fd/%d/%s", current.vms.Fd(), s.ID))
+	return os.RemoveAll(fmt.Sprintf("/proc/self/fd/%d/%s", h.vms.Fd(), s.ID))
+}
+
+func (h *authority) slotEntries() ([]os.DirEntry, error) {
+	if h.state != nil {
+		f, err := beneath(h.state, "slots", unix.O_RDONLY|unix.O_DIRECTORY, 0)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		return f.ReadDir(-1)
+	}
+	if h.slots == nil {
+		return nil, errors.New("slots authority unavailable")
+	}
+	f, err := beneath(h.slots, ".", unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.ReadDir(-1)
+}
+
+// Package-level wrappers preserving existing test hooks on global `current`.
+func load(n int) (state, error)                         { return current.load(n) }
+func save(s state) error                                { return current.save(s) }
+func reserveSlot(s state) error                         { return current.reserveSlot(s) }
+func recordFor(id string, n int) (state, error)         { return current.recordFor(id, n) }
+func withID(id string, slot int, fn func(state) error) error {
+	return current.withID(id, slot, fn)
+}
+func input(name string, restore bool) (*os.File, error) { return current.input(name, restore) }
+func placementFD(name string) (*os.File, error)         { return current.placementFD(name) }
+func newVM(id string) (*os.File, error)                 { return current.newVM(id) }
+func clean(s state) error                               { return current.clean(s) }
+func withHostNFTLock(how int, fn func() error) error    { return current.withHostNFTLock(how, fn) }
+func withHostIFLock(how int, fn func() error) error     { return current.withHostIFLock(how, fn) }
+
+func slotLock(n int) (*os.File, error) {
+	if _, err := current.config.VMMUID(n); err != nil {
+		return nil, err
+	}
+	f, err := beneath(current.slots, strconv.Itoa(n)+".lock", unix.O_CREAT|unix.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err = unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 // Only an unnamed root-owned socketpair with a root peer authorizes internal

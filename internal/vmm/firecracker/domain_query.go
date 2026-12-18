@@ -206,7 +206,31 @@ func QueryDomainDNS(ctx context.Context, helper, id string, slot int, req Domain
 	if err != nil || len(data) > NetworkInputLimit {
 		return DomainDNSResponse{}, errors.New("invalid domain DNS helper input")
 	}
-	cmd := exec.CommandContext(ctx, "sudo", "-n", helper, "net-dns", "--id", id, "--slot", strconv.Itoa(slot))
+	args := []string{"--id", id, "--slot", strconv.Itoa(slot)}
+	res, used, daemonErr := CallHelperDaemon(ctx, helper, "net-dns", args, data)
+	if used {
+		if res.FD != nil {
+			_ = res.FD.Close()
+		}
+		if daemonErr != nil {
+			if ctx.Err() != nil {
+				return DomainDNSResponse{}, ctx.Err()
+			}
+			diagnostic := &auditHelperErrors{}
+			if res.ErrMsg != "" {
+				_, _ = diagnostic.Write([]byte(res.ErrMsg))
+			}
+			if code := diagnostic.code(); code != "" {
+				return DomainDNSResponse{}, auditReasonFailure(code)
+			}
+			return DomainDNSResponse{}, errors.New("network helper unavailable or refused net-dns")
+		}
+		if len(res.Output) > NetworkInputLimit {
+			return DomainDNSResponse{}, errors.New("network response limit")
+		}
+		return DecodeDomainDNSResponse(res.Output)
+	}
+	cmd := exec.CommandContext(ctx, "sudo", append([]string{"-n", helper, "net-dns"}, args...)...)
 	cmd.Stdin = bytes.NewReader(data)
 	output := networkOutput{}
 	diagnostic := &auditHelperErrors{}

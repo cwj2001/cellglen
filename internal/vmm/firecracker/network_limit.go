@@ -1,6 +1,7 @@
 package firecracker
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -82,8 +83,60 @@ func (l networkMutationLimiter) run(ctx context.Context, verb string, fn func() 
 // are held until the root helper exits.
 func RunNetworkHelper(ctx context.Context, helper, verb string, stdin io.Reader, stdout, stderr io.Writer, args ...string) error {
 	return networkMutations.run(ctx, verb, func() error {
+		if err := ctx.Err(); err != nil {
+			return networkNotDispatchedError{err: err}
+		}
+		var fallbackStdin io.Reader = stdin
+		sock, _, resolveErr := ResolveHelperDaemonSocket(helper)
+		if resolveErr != nil {
+			return resolveErr
+		}
+		if sock != "" {
+			inputBytes, readErr := readAllBounded(stdin, NetworkInputLimit)
+			if readErr != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return networkNotDispatchedError{err: ctxErr}
+				}
+				return readErr
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return networkNotDispatchedError{err: ctxErr}
+			}
+			waitAfterDispatch := verb == "net-up" || verb == "net-down" || verb == "net-update"
+			res, used, dispatched, err := callHelperDaemon(ctx, helper, verb, args, inputBytes, waitAfterDispatch)
+			if used {
+				if res.FD != nil {
+					_ = res.FD.Close()
+				}
+				if err != nil {
+					if !dispatched {
+						if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+							return networkNotDispatchedError{err: ctxErr}
+						}
+					}
+					if stderr != nil && res.ErrMsg != "" {
+						_, _ = io.WriteString(stderr, res.ErrMsg+"\n")
+					}
+					return err
+				}
+				if stdout != nil && len(res.Output) > 0 {
+					if _, werr := stdout.Write(res.Output); werr != nil {
+						return werr
+					}
+				}
+				return nil
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return networkNotDispatchedError{err: ctxErr}
+			}
+			if inputBytes != nil {
+				fallbackStdin = bytes.NewReader(inputBytes)
+			} else {
+				fallbackStdin = nil
+			}
+		}
 		cmd := exec.CommandContext(ctx, "sudo", append([]string{"-n", helper, verb}, args...)...)
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = fallbackStdin, stdout, stderr
 		if err := cmd.Start(); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 				return networkNotDispatchedError{err: ctxErr}

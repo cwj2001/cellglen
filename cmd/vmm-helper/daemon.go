@@ -1,0 +1,605 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/helperpolicy"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	daemonMaxConcurrentRPCs = 256
+	daemonReadTimeout       = 5 * time.Second
+	daemonWriteTimeout      = 5 * time.Second
+	daemonShutdownTimeout   = 15 * time.Second
+)
+
+// daemonVerbAllowed restricts RPC execution strictly to non-streaming,
+// node-callable sandbox lifecycle verbs. Administrative policy updates,
+// nested daemons, internal socketpair children, and streaming CLI readers are
+// unconditionally forbidden over the daemon socket.
+func daemonVerbAllowed(verb string) bool {
+	switch verb {
+	case "net-plan", "net-up", "net-update", "net-inspect", "net-down",
+		"net-dns", "audit-counters",
+		"spawn", "boot", "kill", "clean", "adopt",
+		"status", "list":
+		return true
+	default:
+		return false
+	}
+}
+
+type policyFileStamp struct {
+	dev  uint64
+	ino  uint64
+	size int64
+	mtim unix.Timespec
+	ctim unix.Timespec
+}
+
+func stampFromStat(st unix.Stat_t) (policyFileStamp, error) {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return policyFileStamp{}, errors.New("authority file is not a regular file")
+	}
+	return policyFileStamp{
+		dev:  uint64(st.Dev),
+		ino:  st.Ino,
+		size: st.Size,
+		mtim: st.Mtim,
+		ctim: st.Ctim,
+	}, nil
+}
+
+func statPolicyFile(path string) (policyFileStamp, error) {
+	var st unix.Stat_t
+	if err := unix.Lstat(path, &st); err != nil {
+		return policyFileStamp{}, err
+	}
+	return stampFromStat(st)
+}
+
+func statOpenRegularFile(f *os.File) (policyFileStamp, error) {
+	st, err := statFile(f)
+	if err != nil {
+		return policyFileStamp{}, err
+	}
+	return stampFromStat(st)
+}
+
+type cachedAuthority struct {
+	auth           *authority
+	stamp          policyFileStamp
+	hasBinaryStamp bool
+	binaryStamp    policyFileStamp
+	hasKernelStamp bool
+	kernelStamp    policyFileStamp
+	refs           int
+	retired        bool
+}
+
+type daemonServer struct {
+	socketPath string
+	policyPath string
+	reaper     *pidfdReaper
+
+	// Overridable only in unit tests; production always uses strict root defaults.
+	lockPolicy  func(path string) (io.Closer, error)
+	openAuth    func(reaper *pidfdReaper) (*authority, error)
+	verifyPeer  func(cred unix.Ucred, cfg firecracker.JailConfig) error
+	chownSocket func(path string, uid, gid int) error
+
+	mu      sync.Mutex
+	cached  *cachedAuthority
+	sockGID int
+
+	sockDev uint64
+	sockIno uint64
+
+	sem chan struct{}
+	wg  sync.WaitGroup
+}
+
+func defaultDaemonVerifyPeer(cred unix.Ucred, cfg firecracker.JailConfig) error {
+	if int(cred.Uid) != cfg.NodeUID || cred.Gid == 0 {
+		return errors.New("helper daemon peer UID does not match configured nodeUID")
+	}
+	return nil
+}
+
+func newDaemonServer(socketPath, policyPath string, reaper *pidfdReaper) *daemonServer {
+	return &daemonServer{
+		socketPath: socketPath,
+		policyPath: policyPath,
+		reaper:     reaper,
+		lockPolicy: func(path string) (io.Closer, error) {
+			return helperpolicy.Lock(path, false)
+		},
+		openAuth:    openAuthorityForDaemon,
+		verifyPeer:  defaultDaemonVerifyPeer,
+		chownSocket: os.Chown,
+		sem:         make(chan struct{}, daemonMaxConcurrentRPCs),
+	}
+}
+
+func (d *daemonServer) acquireAuthority() (*cachedAuthority, error) {
+	stamp, err := statPolicyFile(d.policyPath)
+	if err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	cand := d.cached
+	var binPath, kernPath string
+	var wantBin, wantKern policyFileStamp
+	var checkBin, checkKern bool
+	if cand != nil && cand.stamp == stamp {
+		if !cand.hasBinaryStamp && !cand.hasKernelStamp {
+			cand.refs++
+			d.mu.Unlock()
+			return cand, nil
+		}
+		checkBin, binPath, wantBin = cand.hasBinaryStamp, cand.auth.config.Firecracker, cand.binaryStamp
+		checkKern, kernPath, wantKern = cand.hasKernelStamp, cand.auth.config.Kernel, cand.kernelStamp
+	}
+	d.mu.Unlock()
+
+	if cand != nil && (checkBin || checkKern) {
+		artifactsMatch := true
+		if checkBin {
+			if cur, serr := statPolicyFile(binPath); serr != nil || cur != wantBin {
+				artifactsMatch = false
+			}
+		}
+		if artifactsMatch && checkKern {
+			if cur, serr := statPolicyFile(kernPath); serr != nil || cur != wantKern {
+				artifactsMatch = false
+			}
+		}
+		if artifactsMatch {
+			d.mu.Lock()
+			if d.cached == cand && cand.stamp == stamp {
+				cand.refs++
+				d.mu.Unlock()
+				return cand, nil
+			}
+			d.mu.Unlock()
+		}
+	}
+
+	fresh, err := d.openAuth(d.reaper)
+	if err != nil {
+		return nil, err
+	}
+	// Pin exact opened artifact file stamps via fstat so atomic replacements
+	// (e.g., `cellglen artifacts fetch`) trigger live reload on the next RPC.
+	entry := &cachedAuthority{
+		auth:  fresh,
+		stamp: stamp,
+		refs:  1,
+	}
+	if fresh.binary != nil {
+		bs, berr := statOpenRegularFile(fresh.binary)
+		if berr != nil {
+			fresh.close()
+			return nil, berr
+		}
+		entry.hasBinaryStamp = true
+		entry.binaryStamp = bs
+	}
+	if fresh.kernel != nil {
+		ks, kerr := statOpenRegularFile(fresh.kernel)
+		if kerr != nil {
+			fresh.close()
+			return nil, kerr
+		}
+		entry.hasKernelStamp = true
+		entry.kernelStamp = ks
+	}
+
+	var toClose *authority
+	var updateSocketGID int
+
+	d.mu.Lock()
+	if d.cached != nil && d.cached.stamp == entry.stamp &&
+		d.cached.hasBinaryStamp == entry.hasBinaryStamp && d.cached.binaryStamp == entry.binaryStamp &&
+		d.cached.hasKernelStamp == entry.hasKernelStamp && d.cached.kernelStamp == entry.kernelStamp {
+		// Another goroutine raced and loaded the exact same policy + artifact generation first.
+		existing := d.cached
+		existing.refs++
+		d.mu.Unlock()
+		fresh.close()
+		return existing, nil
+	}
+	old := d.cached
+	d.cached = entry
+	if d.sockGID > 0 && fresh.gid > 0 && d.sockGID != fresh.gid {
+		updateSocketGID = fresh.gid
+	}
+	if old != nil {
+		if old.refs == 0 {
+			toClose = old.auth
+		} else {
+			old.retired = true
+		}
+	}
+	d.mu.Unlock()
+
+	if toClose != nil {
+		toClose.close()
+	}
+	if updateSocketGID > 0 && d.chownSocket != nil && d.socketPath != "" {
+		if d.chownSocket(d.socketPath, 0, updateSocketGID) == nil {
+			d.mu.Lock()
+			if d.cached == entry {
+				d.sockGID = updateSocketGID
+			}
+			d.mu.Unlock()
+		}
+	}
+	return entry, nil
+}
+
+func (d *daemonServer) releaseAuthority(entry *cachedAuthority) {
+	if entry == nil {
+		return
+	}
+	var toClose *authority
+	d.mu.Lock()
+	entry.refs--
+	if entry.refs == 0 && entry.retired {
+		toClose = entry.auth
+	}
+	d.mu.Unlock()
+	if toClose != nil {
+		toClose.close()
+	}
+}
+
+// evictIdleAuthority closes the cached authority when no RPCs are in flight
+// (or marks it retired so the last active RPC closes it). Invoked on SIGHUP
+// and daemon shutdown.
+func (d *daemonServer) evictIdleAuthority() {
+	var toClose *authority
+	d.mu.Lock()
+	if d.cached != nil {
+		old := d.cached
+		d.cached = nil
+		if old.refs == 0 {
+			toClose = old.auth
+		} else {
+			old.retired = true
+		}
+	}
+	d.mu.Unlock()
+	if toClose != nil {
+		toClose.close()
+	}
+}
+
+// reloadOnSIGHUP evicts the cached authority and actively reloads under a brief
+// LOCK_SH so nodeGID migrations reconcile socket ownership proactively. If
+// policy-apply holds LOCK_EX (or reload fails), the cache stays evicted so the
+// next RPC reloads and reconciles socket ownership.
+func (d *daemonServer) reloadOnSIGHUP() {
+	d.evictIdleAuthority()
+	policyLock, err := d.lockPolicy(d.policyPath)
+	if err != nil {
+		return
+	}
+	defer policyLock.Close()
+	entry, err := d.acquireAuthority()
+	if err != nil {
+		return
+	}
+	d.releaseAuthority(entry)
+}
+
+func (d *daemonServer) cachedPeerConfig() (firecracker.JailConfig, policyFileStamp, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.cached == nil || d.cached.auth == nil {
+		return firecracker.JailConfig{}, policyFileStamp{}, false
+	}
+	return d.cached.auth.config, d.cached.stamp, true
+}
+
+func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn) {
+	defer conn.Close()
+
+	cred, err := firecracker.PeerCredentials(conn)
+	if err != nil || cred.Gid == 0 {
+		return
+	}
+	// Fast-path reject obviously unauthorized peers before reading request bytes,
+	// unless policy changed on disk (re-verified authoritatively under policyLock).
+	if cfg, stamp, ok := d.cachedPeerConfig(); ok {
+		if d.verifyPeer(cred, cfg) != nil {
+			if curStamp, sErr := statPolicyFile(d.policyPath); sErr == nil && curStamp == stamp {
+				_ = conn.SetWriteDeadline(time.Now().Add(daemonWriteTimeout))
+				_ = firecracker.WriteHelperRPCResponse(conn, firecracker.HelperRPCResponse{
+					OK:    false,
+					Error: "helper daemon peer UID does not match configured nodeUID",
+				}, nil, nil)
+				return
+			}
+		}
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(daemonReadTimeout))
+	req, input, err := firecracker.ReadHelperRPCRequest(conn)
+	if err != nil {
+		return
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+
+	writeErr := func(msg string) {
+		_ = conn.SetWriteDeadline(time.Now().Add(daemonWriteTimeout))
+		_ = firecracker.WriteHelperRPCResponse(conn, firecracker.HelperRPCResponse{
+			OK:    false,
+			Error: msg,
+		}, nil, nil)
+	}
+
+	if !daemonVerbAllowed(req.Verb) {
+		writeErr(fmt.Sprintf("unknown verb %q", req.Verb))
+		return
+	}
+
+	// Acquire LOCK_SH per request and release both authority ref and policyLock
+	// BEFORE writing the response so callers can immediately acquire
+	// LOCK_EX|LOCK_NB once their RPC completes.
+	var outBuf bytes.Buffer
+	err = func() error {
+		policyLock, err := d.lockPolicy(d.policyPath)
+		if err != nil {
+			return err
+		}
+		defer policyLock.Close()
+
+		entry, err := d.acquireAuthority()
+		if err != nil {
+			return err
+		}
+		defer d.releaseAuthority(entry)
+
+		if err := d.verifyPeer(cred, entry.auth.config); err != nil {
+			return err
+		}
+
+		return entry.auth.dispatchVerb(ctx, int(cred.Gid), req.Verb, req.Args, func() ([]byte, error) {
+			return input, nil
+		}, &outBuf)
+	}()
+	if err != nil {
+		writeErr(err.Error())
+		return
+	}
+	if outBuf.Len() > firecracker.MaxHelperRPCOutputBytes {
+		writeErr("helper RPC output exceeds bound")
+		return
+	}
+
+	_ = conn.SetWriteDeadline(time.Now().Add(daemonWriteTimeout))
+	_ = firecracker.WriteHelperRPCResponse(conn, firecracker.HelperRPCResponse{
+		OK: true,
+	}, outBuf.Bytes(), nil)
+}
+
+func (d *daemonServer) serve(ctx context.Context, ln *net.UnixListener) error {
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+	for {
+		conn, err := ln.AcceptUnix()
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				break
+			}
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				continue
+			}
+			// Brief backoff on transient EMFILE / accept errors.
+			select {
+			case <-ctx.Done():
+				break
+			case <-time.After(10 * time.Millisecond):
+				continue
+			}
+			break
+		}
+		select {
+		case d.sem <- struct{}{}:
+		case <-ctx.Done():
+			_ = conn.Close()
+			continue
+		}
+		d.wg.Add(1)
+		go func(c *net.UnixConn) {
+			defer d.wg.Done()
+			defer func() { <-d.sem }()
+			d.handleConn(ctx, c)
+		}(conn)
+	}
+	done := make(chan struct{})
+	go func() {
+		d.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(daemonShutdownTimeout):
+	}
+	d.evictIdleAuthority()
+	return nil
+}
+
+func bindDaemonSocket(socketPath string, nodeGID int, requireRootParent bool) (*net.UnixListener, uint64, uint64, error) {
+	if !filepath.IsAbs(socketPath) || filepath.Clean(socketPath) != socketPath || socketPath == "/" {
+		return nil, 0, 0, errors.New("daemon socket must be a canonical absolute path")
+	}
+	parentPath := filepath.Dir(socketPath)
+	baseName := filepath.Base(socketPath)
+	if requireRootParent {
+		if socketPath == firecracker.DefaultHelperDaemonSocket {
+			if err := os.Mkdir(parentPath, 0755); err != nil && !errors.Is(err, os.ErrExist) {
+				return nil, 0, 0, err
+			}
+		}
+		parentDir, err := absolute(parentPath, unix.O_RDONLY|unix.O_DIRECTORY)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		defer parentDir.Close()
+		if err := rootFile(parentDir, true); err != nil {
+			return nil, 0, 0, fmt.Errorf("daemon socket parent %s: %w", parentPath, err)
+		}
+		// Safely unlink only a pre-existing socket (never a regular file/symlink/dir).
+		var st unix.Stat_t
+		if err := unix.Fstatat(int(parentDir.Fd()), baseName, &st, unix.AT_SYMLINK_NOFOLLOW); err == nil {
+			if st.Mode&unix.S_IFMT != unix.S_IFSOCK {
+				return nil, 0, 0, errors.New("refusing to overwrite non-socket at daemon socket path")
+			}
+			if err := unix.Unlinkat(int(parentDir.Fd()), baseName, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+				return nil, 0, 0, err
+			}
+		} else if !errors.Is(err, unix.ENOENT) {
+			return nil, 0, 0, err
+		}
+	} else {
+		if fi, err := os.Lstat(socketPath); err == nil {
+			if fi.Mode()&os.ModeSocket == 0 {
+				return nil, 0, 0, errors.New("refusing to overwrite non-socket at daemon socket path")
+			}
+			if err := os.Remove(socketPath); err != nil {
+				return nil, 0, 0, err
+			}
+		}
+	}
+
+	prevMask := unix.Umask(0077)
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: socketPath, Net: "unix"})
+	unix.Umask(prevMask)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	// Do not let Go's UnixListener auto-unlink on Close; we verify (dev,ino)
+	// before unlinking so a restarted replacement daemon's socket is never deleted.
+	ln.SetUnlinkOnClose(false)
+
+	var st unix.Stat_t
+	if err := unix.Lstat(socketPath, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFSOCK {
+		_ = ln.Close()
+		return nil, 0, 0, errors.New("bound daemon socket verification failed")
+	}
+	if requireRootParent {
+		if err := os.Chown(socketPath, 0, nodeGID); err != nil {
+			_ = ln.Close()
+			_ = os.Remove(socketPath)
+			return nil, 0, 0, err
+		}
+	}
+	if err := os.Chmod(socketPath, 0660); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(socketPath)
+		return nil, 0, 0, err
+	}
+	return ln, uint64(st.Dev), st.Ino, nil
+}
+
+func unlinkOwnedSocket(socketPath string, dev, ino uint64) {
+	if socketPath == "" || ino == 0 {
+		return
+	}
+	var st unix.Stat_t
+	if err := unix.Lstat(socketPath, &st); err != nil {
+		return
+	}
+	if st.Mode&unix.S_IFMT == unix.S_IFSOCK && uint64(st.Dev) == dev && st.Ino == ino {
+		_ = os.Remove(socketPath)
+	}
+}
+
+func runDaemon(args []string) error {
+	if os.Getuid() != 0 || os.Geteuid() != 0 {
+		return errors.New("vmm-helper daemon requires root")
+	}
+	// Never allow the unprivileged node user to spawn a persistent daemon via
+	// the node sudoers rule. Administrators start it via systemd or directly as root.
+	if su := os.Getenv("SUDO_UID"); su != "" && su != "0" {
+		return errors.New("vmm-helper daemon must be started directly as root, not via sudo")
+	}
+	f := flag.NewFlagSet("daemon", flag.ContinueOnError)
+	f.SetOutput(io.Discard)
+	socketPath := f.String("socket", firecracker.DefaultHelperDaemonSocket, "")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if len(f.Args()) != 0 {
+		return errors.New("unexpected arguments")
+	}
+
+	reaper, err := newPidfdReaper()
+	if err != nil {
+		return err
+	}
+	defer reaper.Close()
+
+	srv := newDaemonServer(*socketPath, jailConfigPath, reaper)
+
+	// Validate initial policy and learn nodeGID under a brief LOCK_SH (released
+	// before entering the accept loop so policy-apply works when idle).
+	initLock, err := srv.lockPolicy(jailConfigPath)
+	if err != nil {
+		return err
+	}
+	entry, err := srv.acquireAuthority()
+	if err != nil {
+		initLock.Close()
+		return err
+	}
+	nodeGID := entry.auth.gid
+	srv.releaseAuthority(entry)
+	initLock.Close()
+
+	ln, dev, ino, err := bindDaemonSocket(*socketPath, nodeGID, true)
+	if err != nil {
+		srv.evictIdleAuthority()
+		return err
+	}
+	srv.sockDev, srv.sockIno, srv.sockGID = dev, ino, nodeGID
+	defer unlinkOwnedSocket(*socketPath, dev, ino)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	hupCh := make(chan os.Signal, 1)
+	signal.Notify(hupCh, syscall.SIGHUP)
+	defer signal.Stop(hupCh)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-hupCh:
+				srv.reloadOnSIGHUP()
+			}
+		}
+	}()
+
+	return srv.serve(ctx, ln)
+}

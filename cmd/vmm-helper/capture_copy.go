@@ -48,7 +48,7 @@ type captureCopySpec struct {
 // The parent transfers the empty inode to nodeUID before any write. The child
 // also drops all UIDs/groups and capabilities: root CAP_SYS_RESOURCE must not
 // bypass the node's quota when reflinking or allocating data blocks.
-func copyCaptureContents(source, target *os.File, checked captureStamp) error {
+func (h *authority) copyCaptureContents(peerGID int, source, target *os.File, checked captureStamp) error {
 	parent, child, err := requestSocket()
 	if err != nil {
 		return err
@@ -65,7 +65,7 @@ func copyCaptureContents(source, target *os.File, checked captureStamp) error {
 	if err = cmd.Start(); err != nil {
 		return err
 	}
-	spec := captureCopySpec{UID: current.config.NodeUID, GID: current.gid, Checked: checked}
+	spec := captureCopySpec{UID: h.config.NodeUID, GID: peerGID, Checked: checked}
 	if err = json.NewEncoder(parent).Encode(spec); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
@@ -76,6 +76,10 @@ func copyCaptureContents(source, target *os.File, checked captureStamp) error {
 		return fmt.Errorf("capture copy: %w: %s", err, cmd.Stderr.(*captureCopyErrors).message)
 	}
 	return nil
+}
+
+func copyCaptureContents(source, target *os.File, checked captureStamp) error {
+	return current.copyCaptureContents(current.gid, source, target, checked)
 }
 
 // Only fixed diagnostic text is returned; do not accumulate arbitrary output

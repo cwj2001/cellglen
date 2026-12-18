@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,7 +32,7 @@ type captureFile struct {
 	Size          int64
 }
 
-func copiedCaptureExists(dest *os.File, name string, want captureFile) (bool, error) {
+func (h *authority) copiedCaptureExists(dest *os.File, name string, want captureFile) (bool, error) {
 	f, err := beneath(dest, name, unix.O_RDONLY|unix.O_NONBLOCK, 0)
 	if errors.Is(err, unix.ENOENT) {
 		return false, nil
@@ -44,7 +45,7 @@ func copiedCaptureExists(dest *os.File, name string, want captureFile) (bool, er
 	if err != nil {
 		return false, err
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 || int(st.Uid) != current.config.NodeUID || uint64(st.Dev) != want.Device || st.Ino != want.Inode || st.Size != want.Size {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 || int(st.Uid) != h.config.NodeUID || uint64(st.Dev) != want.Device || st.Ino != want.Inode || st.Size != want.Size {
 		return false, os.ErrExist
 	}
 	return true, nil
@@ -53,8 +54,8 @@ func copiedCaptureExists(dest *os.File, name string, want captureFile) (bool, er
 // Deliver only a checked capture into a node-owned temporary inode. All data
 // allocation runs without root credentials; the root process only validates
 // and publishes the completed file under the pinned Home directory.
-func copyCapture(source, dest *os.File, name string, checked captureStamp, record func(captureFile) error) error {
-	limit, err := current.config.CaptureLimitBytes()
+func (h *authority) copyCapture(peerGID int, source, dest *os.File, name string, checked captureStamp, record func(captureFile) error) error {
+	limit, err := h.config.CaptureLimitBytes()
 	if err != nil {
 		return err
 	}
@@ -71,10 +72,10 @@ func copyCapture(source, dest *os.File, name string, checked captureStamp, recor
 	tmpName := filepath.Base(tmp.Name())
 	defer tmp.Close()
 	defer unix.Unlinkat(int(dest.Fd()), tmpName, 0)
-	if err = tmp.Chown(current.config.NodeUID, current.gid); err != nil {
+	if err = tmp.Chown(h.config.NodeUID, peerGID); err != nil {
 		return err
 	}
-	if err = copyCaptureContents(source, tmp, checked); err != nil {
+	if err = h.copyCaptureContents(peerGID, source, tmp, checked); err != nil {
 		return err
 	}
 	if err = captureUnchanged(source, checked); err != nil {
@@ -100,7 +101,7 @@ func copyCapture(source, dest *os.File, name string, checked captureStamp, recor
 	if err = unix.Renameat2(int(dest.Fd()), tmpName, int(dest.Fd()), name, unix.RENAME_NOREPLACE); err != nil {
 		return err
 	}
-	ok, err := copiedCaptureExists(dest, name, identity)
+	ok, err := h.copiedCaptureExists(dest, name, identity)
 	if err != nil {
 		return err
 	}
@@ -108,6 +109,14 @@ func copyCapture(source, dest *os.File, name string, checked captureStamp, recor
 		return errors.New("published capture disappeared")
 	}
 	return dest.Sync()
+}
+
+func copiedCaptureExists(dest *os.File, name string, want captureFile) (bool, error) {
+	return current.copiedCaptureExists(dest, name, want)
+}
+
+func copyCapture(source, dest *os.File, name string, checked captureStamp, record func(captureFile) error) error {
+	return current.copyCapture(current.gid, source, dest, name, checked, record)
 }
 
 func requestSocket() (*os.File, *os.File, error) {
@@ -137,54 +146,54 @@ func mkdir(dir *os.File, name string, mode uint32, uid, gid int) (*os.File, erro
 	}
 	return f, nil
 }
-func spawn(s spawnSpec) error {
+func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 	if !identifier.MatchString(s.ID) || (s.Snapshot != "" && !firecracker.ValidSnapshotID(s.Snapshot)) {
 		return errors.New("invalid id or snapshot")
 	}
-	record, err := recordFor(s.ID, s.Index)
+	record, err := h.recordFor(s.ID, s.Index)
 	if err != nil {
 		return err
 	}
 	if err = requireDead(record); err != nil {
 		return err
 	}
-	if err = inspectNetworkBeforeBoot(record); err != nil {
+	if err = h.inspectNetworkBeforeBoot(record); err != nil {
 		return err
 	}
 	if record.Restore && s.Snapshot == "" {
 		return errors.New("restore spawn requires its captured snapshot")
 	}
-	if err = s.Configuration.Validate(s.Snapshot != "", current.config.MaxCaptureMiB); err != nil {
+	if err = s.Configuration.Validate(s.Snapshot != "", h.config.MaxCaptureMiB); err != nil {
 		return err
 	}
-	uid, err := current.config.VMMUID(s.Index)
+	uid, err := h.config.VMMUID(s.Index)
 	if err != nil {
 		return err
 	}
-	disk, err := input("vms/"+s.ID+"/rootfs.ext4", false)
+	disk, err := h.input("vms/"+s.ID+"/rootfs.ext4", false)
 	if err != nil {
 		return err
 	}
 	defer disk.Close()
 	var mem, snapState *os.File
 	if s.Snapshot != "" {
-		mem, err = input("snapshots/"+s.Snapshot+"/snapshot.mem", true)
+		mem, err = h.input("snapshots/"+s.Snapshot+"/snapshot.mem", true)
 		if err != nil {
 			return err
 		}
 		defer mem.Close()
-		snapState, err = input("snapshots/"+s.Snapshot+"/snapshot.state", true)
+		snapState, err = h.input("snapshots/"+s.Snapshot+"/snapshot.state", true)
 		if err != nil {
 			return err
 		}
 		defer snapState.Close()
 	}
-	cg, err := placementFD(s.Cgroup)
+	cg, err := h.placementFD(s.Cgroup)
 	if err != nil {
 		return err
 	}
 	defer cg.Close()
-	vm, err := newVM(s.ID)
+	vm, err := h.newVM(s.ID)
 	if err != nil {
 		return err
 	}
@@ -196,22 +205,22 @@ func spawn(s spawnSpec) error {
 		return err
 	}
 	defer root.Close()
-	out, err := mkdir(vm, "out", 0700, uid, uid)
+	outDir, err := mkdir(vm, "out", 0700, uid, uid)
 	if err != nil {
 		return err
 	}
-	defer out.Close()
+	defer outDir.Close()
 	log, err := beneath(vm, "serial.log", unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
 	defer log.Close()
-	if err = setOwnerMode(log, current.config.NodeUID, current.gid, 0600); err != nil {
+	if err = setOwnerMode(log, h.config.NodeUID, peerGID, 0600); err != nil {
 		return err
 	}
 	// The VMM writes the disk through its slot group only: an owner could chmod
 	// it setuid and the node could then execute it as the slot UID outside the jail.
-	if err = setOwnerMode(disk, current.config.NodeUID, uid, 0660); err != nil {
+	if err = setOwnerMode(disk, h.config.NodeUID, uid, 0660); err != nil {
 		return err
 	}
 	netns, err := absolute("/run/netns/"+namespace(s.Index), unix.O_RDONLY)
@@ -241,12 +250,12 @@ func spawn(s spawnSpec) error {
 		files = append(files, mount)
 		return len(files) + 2, nil
 	}
-	spec := jailSpec{ID: s.ID, RootPath: filepath.Join(current.config.StateDir, "vms", s.ID, "root"), UID: uid}
+	spec := jailSpec{ID: s.ID, RootPath: filepath.Join(h.config.StateDir, "vms", s.ID, "root"), UID: uid}
 	for _, source := range []struct {
 		f  *os.File
 		ro bool
 		fd *int
-	}{{root, false, &spec.Root}, {out, false, &spec.Out}, {disk, false, &spec.Disk}, {current.binary, true, &spec.Binary}, {current.kernel, true, &spec.Kernel}} {
+	}{{root, false, &spec.Root}, {outDir, false, &spec.Out}, {disk, false, &spec.Disk}, {h.binary, true, &spec.Binary}, {h.kernel, true, &spec.Kernel}} {
 		if *source.fd, err = addMount(source.f, source.ro); err != nil {
 			return err
 		}
@@ -291,7 +300,8 @@ func spawn(s spawnSpec) error {
 	if err = c.Start(); err != nil {
 		return err
 	}
-	r, alive, err := firecracker.ProcessIdentity(c.Process.Pid)
+	childPID := c.Process.Pid
+	r, alive, err := firecracker.ProcessIdentity(childPID)
 	if err != nil || !alive {
 		_ = c.Process.Kill()
 		_ = c.Wait()
@@ -303,14 +313,18 @@ func spawn(s spawnSpec) error {
 	record.SnapshotID = s.Snapshot
 	record.ExecutionStarted = false
 	record.VMM = r
-	if err = save(record); err != nil {
+	if err = h.save(record); err != nil {
 		_ = c.Process.Kill()
 		_ = c.Wait()
 		return err
 	}
 	if err = json.NewEncoder(parent).Encode(spec); err != nil {
 		_ = firecracker.KillIdentity(r)
+		_ = c.Wait()
 		return err
+	}
+	if h.reaper != nil {
+		h.reaper.Watch(childPID)
 	}
 	_ = c.Process.Release()
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
@@ -326,7 +340,7 @@ func spawn(s spawnSpec) error {
 				if e != nil {
 					return e
 				}
-				return json.NewEncoder(os.Stdout).Encode(r)
+				return json.NewEncoder(out).Encode(r)
 			}
 			sock.Close()
 			if e != nil {
@@ -342,19 +356,23 @@ func spawn(s spawnSpec) error {
 	return errors.New("VMM control socket timeout")
 }
 
-func adopt(s state, snapshot string) error {
+func spawn(s spawnSpec) error {
+	return current.spawn(current.gid, s, os.Stdout)
+}
+
+func (h *authority) adopt(peerGID int, s state, snapshot string) error {
 	if !firecracker.ValidSnapshotID(snapshot) {
 		return errors.New("invalid snapshot")
 	}
-	uid, err := current.config.VMMUID(s.Index)
+	uid, err := h.config.VMMUID(s.Index)
 	if err != nil {
 		return err
 	}
-	limit, err := current.config.CaptureLimitBytes()
+	limit, err := h.config.CaptureLimitBytes()
 	if err != nil {
 		return err
 	}
-	vm, err := beneath(current.vms, s.ID, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	vm, err := beneath(h.vms, s.ID, unix.O_RDONLY|unix.O_DIRECTORY, 0)
 	if err != nil {
 		return err
 	}
@@ -364,7 +382,7 @@ func adopt(s state, snapshot string) error {
 		return err
 	}
 	defer out.Close()
-	dest, err := beneath(current.home, "snapshots/"+snapshot, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	dest, err := beneath(h.home, "snapshots/"+snapshot, unix.O_RDONLY|unix.O_DIRECTORY, 0)
 	if err != nil {
 		return err
 	}
@@ -373,7 +391,7 @@ func adopt(s state, snapshot string) error {
 	if err != nil {
 		return err
 	}
-	if int(st.Uid) != current.config.NodeUID {
+	if int(st.Uid) != h.config.NodeUID {
 		return errors.New("destination must be node-owned")
 	}
 	if err = unix.Mkdirat(int(vm.Fd()), "staging", 0700); err != nil && !errors.Is(err, unix.EEXIST) {
@@ -450,7 +468,7 @@ func adopt(s state, snapshot string) error {
 	// the original checked sizes/mtimes so retries cannot rebase a growing source.
 	for i, name := range names {
 		if proof, ok := r.Copied[name]; ok {
-			found, e := copiedCaptureExists(dest, name, proof)
+			found, e := h.copiedCaptureExists(dest, name, proof)
 			if e != nil {
 				return e
 			}
@@ -508,7 +526,7 @@ func adopt(s state, snapshot string) error {
 			continue
 		}
 		if !delivered[i] {
-			if err = copyCapture(sources[i], dest, name, checked[i], func(proof captureFile) error { r.Copied[name] = proof; return persist() }); err != nil {
+			if err = h.copyCapture(peerGID, sources[i], dest, name, checked[i], func(proof captureFile) error { r.Copied[name] = proof; return persist() }); err != nil {
 				return err
 			}
 		} else if err = dest.Sync(); err != nil {
@@ -523,6 +541,10 @@ func adopt(s state, snapshot string) error {
 		}
 	}
 	return nil
+}
+
+func adopt(s state, snapshot string) error {
+	return current.adopt(current.gid, s, snapshot)
 }
 
 func main() {
@@ -547,6 +569,9 @@ func mainErr() error {
 		return errors.New("verb required")
 	}
 	verb := os.Args[1]
+	if verb == "daemon" {
+		return runDaemon(os.Args[2:])
+	}
 	if verb == "net-audit" {
 		parent := os.Getppid()
 		if err := unix.Prctl(unix.PR_SET_PDEATHSIG, uintptr(unix.SIGTERM), 0, 0, 0); err != nil {
@@ -604,7 +629,51 @@ func mainErr() error {
 		}
 	}()
 	current = h
+	if verb == "net-audit" {
+		f := flag.NewFlagSet(verb, flag.ContinueOnError)
+		f.SetOutput(io.Discard)
+		id := f.String("id", "", "")
+		slot := f.Int("slot", 0, "")
+		if err = f.Parse(os.Args[2:]); err != nil {
+			return err
+		}
+		if len(f.Args()) != 0 {
+			return errors.New("unexpected arguments")
+		}
+		invalidFlag := false
+		f.Visit(func(value *flag.Flag) {
+			if !helperFlagAllowed(verb, value.Name) {
+				invalidFlag = true
+			}
+		})
+		if invalidFlag {
+			return errors.New("flag not supported by helper verb")
+		}
+		if !identifier.MatchString(*id) {
+			return errors.New("invalid id")
+		}
+		if *slot < 1 || *slot > 32767 {
+			return errors.New("exact audit slot required")
+		}
+		spec, socket, err := h.prepareAudit(h.gid, *id, *slot)
+		if err != nil {
+			return err
+		}
+		defer socket.Close()
+		// Retain only the exact namespace's netlink socket and inherited output
+		// pipe. No root directory/cgroup/artifact authority reaches the reader.
+		policyLock.Close()
+		h.close()
+		h = nil
+		current = nil
+		return runAuditReader(spec, int(socket.Fd()))
+	}
+	return h.dispatchVerb(context.Background(), h.gid, verb, os.Args[2:], networkInput, os.Stdout)
+}
+
+func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, args []string, readInput func() ([]byte, error), out io.Writer) error {
 	f := flag.NewFlagSet(verb, flag.ContinueOnError)
+	f.SetOutput(io.Discard)
 	id := f.String("id", "", "")
 	slot := f.Int("slot", 0, "")
 	snapshot := f.String("snapshot", "", "")
@@ -612,7 +681,7 @@ func mainErr() error {
 	mode := f.String("mode", "", "")
 	var ports stringsFlag
 	f.Var(&ports, "host-port", "")
-	if err = f.Parse(os.Args[2:]); err != nil {
+	if err := f.Parse(args); err != nil {
 		return err
 	}
 	if len(f.Args()) != 0 {
@@ -632,7 +701,7 @@ func mainErr() error {
 	}
 	switch verb {
 	case "audit-counters":
-		data, err := networkInput()
+		data, err := readInput()
 		if err != nil {
 			return err
 		}
@@ -640,29 +709,13 @@ func mainErr() error {
 		if err != nil {
 			return err
 		}
-		result, err := readAuditCounters(*id, *slot, receipt)
+		result, err := h.readAuditCounters(*id, *slot, receipt)
 		if err != nil {
 			return err
 		}
-		return json.NewEncoder(os.Stdout).Encode(result)
-	case "net-audit":
-		if *slot < 1 || *slot > 32767 {
-			return errors.New("exact audit slot required")
-		}
-		spec, socket, err := prepareAudit(*id, *slot)
-		if err != nil {
-			return err
-		}
-		defer socket.Close()
-		// Retain only the exact namespace's netlink socket and inherited output
-		// pipe. No root directory/cgroup/artifact authority reaches the reader.
-		policyLock.Close()
-		h.close()
-		h = nil
-		current = nil
-		return runAuditReader(spec, int(socket.Fd()))
+		return json.NewEncoder(out).Encode(result)
 	case "net-plan":
-		data, err := networkInput()
+		data, err := readInput()
 		if err != nil {
 			return err
 		}
@@ -670,27 +723,27 @@ func mainErr() error {
 		if err != nil {
 			return err
 		}
-		inventory, err := hostAddresses()
+		inventory, err := h.hostAddresses()
 		if err != nil {
 			return err
 		}
-		plan, err := prepareNetwork(current.config, *slot, request, inventory)
+		plan, err := prepareNetwork(h.config, *slot, request, inventory)
 		if err != nil {
 			return err
 		}
-		return json.NewEncoder(os.Stdout).Encode(plan)
+		return json.NewEncoder(out).Encode(plan)
 	case "net-inspect":
-		return withID(*id, *slot, func(s state) error {
-			if err := inspectNetwork(s); err != nil {
+		return h.withID(*id, *slot, func(s state) error {
+			if err := h.inspectNetwork(s); err != nil {
 				return err
 			}
-			return json.NewEncoder(os.Stdout).Encode(s.Receipt)
+			return json.NewEncoder(out).Encode(s.Receipt)
 		})
 	case "net-dns":
 		if *slot < 1 || *slot > 32767 {
 			return errors.New("exact DNS slot required")
 		}
-		data, err := networkInput()
+		data, err := readInput()
 		if err != nil {
 			return err
 		}
@@ -698,18 +751,18 @@ func mainErr() error {
 		if err != nil {
 			return err
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		dnsCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
-		resp, err := handleDomainDNS(ctx, *id, *slot, req)
+		resp, err := h.handleDomainDNS(dnsCtx, *id, *slot, req)
 		if err != nil {
 			return err
 		}
-		return json.NewEncoder(os.Stdout).Encode(resp)
+		return json.NewEncoder(out).Encode(resp)
 	case "net-up":
 		if !identifier.MatchString(*id) {
 			return errors.New("invalid id")
 		}
-		data, err := networkInput()
+		data, err := readInput()
 		if err != nil {
 			return err
 		}
@@ -717,12 +770,12 @@ func mainErr() error {
 		if err != nil {
 			return err
 		}
-		lock, err := slotLock(*slot)
+		unlock, err := h.lockSlot(*slot)
 		if err != nil {
 			return err
 		}
-		defer lock.Close()
-		return up(*id, *slot, ports, plan)
+		defer unlock()
+		return h.up(peerGID, *id, *slot, ports, plan, out)
 	case "net-update":
 		if !identifier.MatchString(*id) {
 			return errors.New("invalid id")
@@ -730,7 +783,7 @@ func mainErr() error {
 		if *slot < 1 || *slot > 32767 {
 			return errors.New("exact slot required")
 		}
-		data, err := networkInput()
+		data, err := readInput()
 		if err != nil {
 			return err
 		}
@@ -738,14 +791,14 @@ func mainErr() error {
 		if err != nil {
 			return err
 		}
-		lock, err := slotLock(*slot)
+		unlock, err := h.lockSlot(*slot)
 		if err != nil {
 			return err
 		}
-		defer lock.Close()
-		return updateNet(*id, *slot, plan)
+		defer unlock()
+		return h.updateNet(*id, *slot, plan, out)
 	case "spawn":
-		data, err := networkInput()
+		data, err := readInput()
 		if err != nil {
 			return err
 		}
@@ -753,37 +806,37 @@ func mainErr() error {
 		if err != nil {
 			return err
 		}
-		return withID(*id, *slot, func(s state) error {
-			return spawn(spawnSpec{ID: *id, Index: s.Index, Snapshot: *snapshot, Cgroup: *group, Configuration: configuration})
+		return h.withID(*id, *slot, func(s state) error {
+			return h.spawn(peerGID, spawnSpec{ID: *id, Index: s.Index, Snapshot: *snapshot, Cgroup: *group, Configuration: configuration}, out)
 		})
 	case "boot":
 		if *mode != "cold" && *mode != "load" {
 			return errors.New("boot mode must be cold or load")
 		}
-		return withID(*id, *slot, func(s state) error { return boot(s, *mode) })
+		return h.withID(*id, *slot, func(s state) error { return h.boot(peerGID, s, *mode) })
 	case "kill":
-		return withID(*id, *slot, func(s state) error {
+		return h.withID(*id, *slot, func(s state) error {
 			if s.VMM.PID == 0 {
 				return nil
 			}
 			return firecracker.KillIdentity(s.VMM)
 		})
 	case "clean":
-		return withID(*id, *slot, clean)
+		return h.withID(*id, *slot, h.clean)
 	case "adopt":
-		return withID(*id, *slot, func(s state) error { return adopt(s, *snapshot) })
+		return h.withID(*id, *slot, func(s state) error { return h.adopt(peerGID, s, *snapshot) })
 	case "net-down":
-		return withID(*id, *slot, func(s state) error { return down(s.ID, s.Index) })
+		return h.withID(*id, *slot, func(s state) error { return h.down(s.ID, s.Index) })
 	case "status":
-		err := withID(*id, *slot, func(s state) error {
+		err := h.withID(*id, *slot, func(s state) error {
 			alive, e := live(s.VMM)
 			if e != nil {
 				return e
 			}
-			return json.NewEncoder(os.Stdout).Encode(firecracker.Status{Run: s.VMM, Alive: alive, Slot: s.Index})
+			return json.NewEncoder(out).Encode(firecracker.Status{Run: s.VMM, Alive: alive, Slot: s.Index})
 		})
 		if errors.Is(err, os.ErrNotExist) {
-			return json.NewEncoder(os.Stdout).Encode(firecracker.Status{})
+			return json.NewEncoder(out).Encode(firecracker.Status{})
 		}
 		return err
 	case "list":
@@ -800,35 +853,27 @@ func mainErr() error {
 			if e != nil {
 				return e
 			}
-			lock, e := slotLock(n)
+			unlock, e := h.lockSlot(n)
 			if e != nil {
 				return e
 			}
-			s, e := load(n)
+			s, e := h.load(n)
 			if errors.Is(e, os.ErrNotExist) {
-				lock.Close()
+				unlock()
 				continue
 			}
 			if e != nil {
-				lock.Close()
+				unlock()
 				return e
 			}
 			alive, e := live(s.VMM)
-			lock.Close()
+			unlock()
 			if e != nil {
 				return e
 			}
 			records = append(records, firecracker.ListEntry{ID: s.ID, Slot: n, Run: s.VMM, Alive: alive, Namespace: namespace(n)})
 		}
-		return json.NewEncoder(os.Stdout).Encode(records)
+		return json.NewEncoder(out).Encode(records)
 	}
 	return fmt.Errorf("unknown verb %q", verb)
-}
-func (h *authority) slotEntries() ([]os.DirEntry, error) {
-	f, err := beneath(h.state, "slots", unix.O_RDONLY|unix.O_DIRECTORY, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	return f.ReadDir(-1)
 }

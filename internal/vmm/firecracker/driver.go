@@ -411,6 +411,18 @@ func (d *Driver) helper(ctx context.Context, args ...string) ([]byte, error) {
 }
 
 func (d *Driver) helperInput(ctx context.Context, input []byte, args ...string) ([]byte, error) {
+	if len(args) > 0 {
+		res, used, err := CallHelperDaemon(ctx, d.Helper, args[0], args[1:], input)
+		if used {
+			if res.FD != nil {
+				_ = res.FD.Close()
+			}
+			if err != nil {
+				return nil, err
+			}
+			return res.Output, nil
+		}
+	}
 	command := exec.CommandContext(ctx, "sudo", append([]string{"-n", d.Helper}, args...)...)
 	if len(args) > 0 && args[0] == "status" && ctx.Done() != nil {
 		// A cancelled sudo process may leave a descendant holding the output

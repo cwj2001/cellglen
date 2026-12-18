@@ -133,7 +133,7 @@ func openNFLOG(group uint16) (_ *os.File, err error) {
 	return file, nil
 }
 
-func prepareAudit(id string, index int) (auditSpec, *os.File, error) {
+func (h *authority) prepareAudit(peerGID int, id string, index int) (auditSpec, *os.File, error) {
 	var spec auditSpec
 	var socket *os.File
 	group, err := unix.Getpgid(0)
@@ -145,8 +145,9 @@ func prepareAudit(id string, index int) (auditSpec, *os.File, error) {
 			return spec, nil, err
 		}
 	}
-	err = withID(id, index, func(s state) error {
-		if err := inspectNetwork(s); err != nil {
+	err = h.withID(id, index, func(s state) error {
+		_, plan, err := h.inspectNetworkWithInventory(s)
+		if err != nil {
 			return err
 		}
 		if s.Audit.PID != 0 {
@@ -158,17 +159,9 @@ func prepareAudit(id string, index int) (auditSpec, *os.File, error) {
 				return errors.New("audit reader already attached")
 			}
 		}
-		inventory, err := hostAddresses()
-		if err != nil {
-			return err
-		}
-		plan, err := recordedNetworkPlan(current.config, s, inventory)
-		if err != nil {
-			return err
-		}
 		if err = inNetworkNamespace(namespace(index), func() error {
 			var err error
-			socket, err = openNFLOG(current.config.AuditSettings().Group)
+			socket, err = openNFLOG(h.config.AuditSettings().Group)
 			return err
 		}); err != nil {
 			return err
@@ -181,10 +174,10 @@ func prepareAudit(id string, index int) (auditSpec, *os.File, error) {
 			return errors.New("audit process identity unavailable")
 		}
 		s.Audit = identity
-		if err = save(s); err != nil {
+		if err = h.save(s); err != nil {
 			return err
 		}
-		spec = auditSpec{UID: current.config.NodeUID, GID: current.gid, ID: id, Receipt: s.Receipt, Rules: plan.Rules}
+		spec = auditSpec{UID: h.config.NodeUID, GID: peerGID, ID: id, Receipt: s.Receipt, Rules: plan.Rules}
 		return nil
 	})
 	if err != nil {
@@ -196,6 +189,10 @@ func prepareAudit(id string, index int) (auditSpec, *os.File, error) {
 	// The unprivileged reader cannot rewrite root custody on exit. Its exact
 	// stale process identity is retained and proved dead before reattachment.
 	return spec, socket, nil
+}
+
+func prepareAudit(id string, index int) (auditSpec, *os.File, error) {
+	return current.prepareAudit(current.gid, id, index)
 }
 
 func runAuditReader(spec auditSpec, fd int) error {

@@ -622,6 +622,45 @@ func computeNodeParentCPUMax(rt *worker.RuntimeCPUConfig, maxInstances, vcpus in
 	return uint64(maxInst) * uint64(v) * period, period
 }
 
+const vmmHelperSystemdUnitName = "cellglen-vmm-helper.service"
+
+func renderVMMHelperSystemdUnit(helperBinPath string) []byte {
+	execLine := ":" + quoteSystemdArg(helperBinPath) + " " + quoteSystemdArg("daemon") + " " + quoteSystemdArg("--socket") + " " + quoteSystemdArg(firecracker.DefaultHelperDaemonSocket)
+	unit := "[Unit]\n" +
+		"Description=CellGlen privileged VMM helper daemon\n" +
+		"After=local-fs.target\n" +
+		"StartLimitIntervalSec=infinity\n" +
+		"StartLimitBurst=5\n" +
+		"CollectMode=inactive\n" +
+		"\n" +
+		"[Service]\n" +
+		"Type=exec\n" +
+		"User=root\n" +
+		"UMask=0077\n" +
+		"RuntimeDirectory=cellglen\n" +
+		"RuntimeDirectoryMode=0755\n" +
+		"LimitCORE=0\n" +
+		"LimitNOFILE=1048576\n" +
+		"TasksMax=infinity\n" +
+		"NoNewPrivileges=no\n" +
+		"CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SYS_RESOURCE CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_KILL CAP_AUDIT_WRITE\n" +
+		"ExecStart=" + execLine + "\n" +
+		"Restart=on-failure\n" +
+		"RestartSec=1s\n" +
+		"TimeoutStopSec=15s\n" +
+		"KillSignal=SIGTERM\n" +
+		"SendSIGKILL=yes\n" +
+		"KillMode=process\n" +
+		"OOMPolicy=continue\n" +
+		"StandardOutput=journal\n" +
+		"StandardError=journal\n" +
+		"SyslogIdentifier=cellglen-vmm-helper\n" +
+		"\n" +
+		"[Install]\n" +
+		"WantedBy=multi-user.target\n"
+	return []byte(unit)
+}
+
 func resolveHostSystemdDst(env hostEnv, unitName string) string {
 	if env.systemdUnitDst != "" {
 		return filepath.Join(filepath.Dir(env.systemdUnitDst), unitName)
@@ -629,70 +668,125 @@ func resolveHostSystemdDst(env hostEnv, unitName string) string {
 	return filepath.Join("/etc/systemd/system", unitName)
 }
 
-func installSystemdUnitStep(ctx context.Context, env hostEnv, unitDst string, unitBytes []byte, res *hostSetupResult) (string, int) {
+func writeSystemdUnitFile(env hostEnv, unitDst string, unitBytes []byte) (bool, string, string, int) {
 	unitDir := filepath.Dir(unitDst)
-	if m, err := env.lstat(unitDir); err == nil && m.Exists && (m.IsLink || !m.IsDir) {
-		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: "unsafe non-directory or symlink at " + unitDir})
-		return "systemd_install_failed", 1
+	if m, err := env.lstat(unitDir); err != nil {
+		return false, "lstat failed: " + unitDir, "systemd_install_failed", 1
+	} else if m.Exists && (m.IsLink || !m.IsDir) {
+		return false, "unsafe non-directory or symlink at " + unitDir, "systemd_install_failed", 1
 	}
 	unitMeta, unitStatErr := env.lstat(unitDst)
 	if unitStatErr != nil {
-		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: "lstat failed: " + unitDst})
-		return "systemd_install_failed", 1
+		return false, "lstat failed: " + unitDst, "systemd_install_failed", 1
 	}
 	if unitMeta.Exists && (unitMeta.IsLink || !unitMeta.IsReg) {
-		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: "unsafe non-regular file or symlink at " + unitDst})
-		return "systemd_install_failed", 1
+		return false, "unsafe non-regular file or symlink at " + unitDst, "systemd_install_failed", 1
 	}
-	unitAlreadyOK := false
 	if unitMeta.Exists && unitMeta.UID == 0 && unitMeta.Mode == 0644 {
 		if cur, err := env.readFile(unitDst); err == nil && bytes.Equal(cur, unitBytes) {
-			unitAlreadyOK = true
+			return false, unitDst + " already matches candidate unit", "", 0
 		}
 	}
-	if unitAlreadyOK {
-		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "skipped", Detail: unitDst + " already matches candidate unit"})
-		return "", 0
-	}
 	if err := env.mkdirAll(unitDir, 0755); err != nil {
-		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: "mkdir " + unitDir + " failed"})
-		return "systemd_install_failed", 1
+		return false, "mkdir " + unitDir + " failed", "systemd_install_failed", 1
 	}
 	tmpUnit, err := env.createTemp(unitDir, ".cellglen-unit-*")
 	if err != nil {
-		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: "create temp unit failed"})
-		return "systemd_install_failed", 1
+		return false, "create temp unit failed", "systemd_install_failed", 1
 	}
 	if err := env.writeFile(tmpUnit, unitBytes, 0644); err != nil {
 		_ = env.remove(tmpUnit)
-		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: "write temp unit failed"})
-		return "systemd_install_failed", 1
+		return false, "write temp unit failed", "systemd_install_failed", 1
 	}
 	if err := env.chown(tmpUnit, 0, 0); err != nil {
 		_ = env.remove(tmpUnit)
-		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: "chown temp unit failed"})
-		return "systemd_install_failed", 1
+		return false, "chown temp unit failed", "systemd_install_failed", 1
 	}
 	if err := env.chmod(tmpUnit, 0644); err != nil {
 		_ = env.remove(tmpUnit)
-		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: "chmod temp unit failed"})
-		return "systemd_install_failed", 1
+		return false, "chmod temp unit failed", "systemd_install_failed", 1
 	}
 	if err := env.rename(tmpUnit, unitDst); err != nil {
 		_ = env.remove(tmpUnit)
-		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: "rename unit failed"})
-		return "systemd_install_failed", 1
+		return false, "rename unit failed", "systemd_install_failed", 1
 	}
+	return true, unitDst + " installed (0644)", "", 0
+}
+
+func reloadSystemdDaemon(ctx context.Context, env hostEnv) (string, string, int) {
 	systemctlBin, err := env.lookTool("systemctl")
 	if err != nil {
-		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: "systemctl not found"})
-		return "systemd_reload_failed", 1
+		return "systemctl not found", "systemd_reload_failed", 1
 	}
 	if _, _, err := env.runCmd(ctx, systemctlBin, []string{"daemon-reload"}, nil); err != nil {
-		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: "systemctl daemon-reload failed"})
-		return "systemd_reload_failed", 1
+		return "systemctl daemon-reload failed", "systemd_reload_failed", 1
 	}
-	res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "applied", Detail: unitDst + " installed (0644) and systemd reloaded"})
+	return "", "", 0
+}
+
+func installSystemdUnitStep(ctx context.Context, env hostEnv, unitDst string, unitBytes []byte, res *hostSetupResult) (string, int) {
+	changed, detail, code, exit := writeSystemdUnitFile(env, unitDst, unitBytes)
+	if code != "" {
+		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: detail})
+		return code, exit
+	}
+	if !changed {
+		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "skipped", Detail: detail})
+		return "", 0
+	}
+	if reloadDetail, reloadCode, reloadExit := reloadSystemdDaemon(ctx, env); reloadCode != "" {
+		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: reloadDetail})
+		return reloadCode, reloadExit
+	}
+	res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "applied", Detail: detail + " and systemd reloaded"})
+	return "", 0
+}
+
+func installKVMSystemdUnitsSteps(ctx context.Context, env hostEnv, helperBinPath, helperUnitDst, unitDst string, unitBytes []byte, res *hostSetupResult) (string, int) {
+	if err := verifyTrustedRootHelperBinary(helperBinPath, env); err != nil {
+		res.Steps = append(res.Steps, hostStepResult{Step: "helper_systemd_unit", Status: "failed", Detail: err.Error()})
+		return "unsafe_helper_binary", 2
+	}
+	helperUnitBytes := renderVMMHelperSystemdUnit(helperBinPath)
+	helperChanged, helperDetail, code, exit := writeSystemdUnitFile(env, helperUnitDst, helperUnitBytes)
+	if code != "" {
+		res.Steps = append(res.Steps, hostStepResult{Step: "helper_systemd_unit", Status: "failed", Detail: helperDetail})
+		return code, exit
+	}
+	helperStep := hostStepResult{Step: "helper_systemd_unit", Status: "skipped", Detail: helperDetail}
+	if helperChanged {
+		helperStep.Status = "applied"
+	}
+
+	roleChanged, roleDetail, code, exit := writeSystemdUnitFile(env, unitDst, unitBytes)
+	if code != "" {
+		res.Steps = append(res.Steps, helperStep, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: roleDetail})
+		return code, exit
+	}
+	roleStep := hostStepResult{Step: "systemd_unit", Status: "skipped", Detail: roleDetail}
+	if roleChanged {
+		roleStep.Status = "applied"
+	}
+
+	if helperChanged || roleChanged {
+		if reloadDetail, reloadCode, reloadExit := reloadSystemdDaemon(ctx, env); reloadCode != "" {
+			if roleChanged {
+				roleStep.Status = "failed"
+				roleStep.Detail = reloadDetail
+			} else {
+				helperStep.Status = "failed"
+				helperStep.Detail = reloadDetail
+			}
+			res.Steps = append(res.Steps, helperStep, roleStep)
+			return reloadCode, reloadExit
+		}
+		if roleChanged {
+			roleStep.Detail += " and systemd reloaded"
+		} else {
+			helperStep.Detail += " and systemd reloaded"
+		}
+	}
+	res.Steps = append(res.Steps, helperStep, roleStep)
 	return "", 0
 }
 
@@ -830,7 +924,7 @@ func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (
 	if !strings.HasPrefix(jailCfg.CgroupRoot, "/sys/fs/cgroup/") {
 		return res, "invalid_helper_config", 2
 	}
-	if helperBinPath == "" || !validSudoersHelperPath(helperBinPath) {
+	if helperBinPath == "" || !validSudoersHelperPath(helperBinPath) || !validSystemdExecPath(helperBinPath) {
 		return res, "unsafe_helper_path", 2
 	}
 	if runtimeCPU != nil && runtimeCPU.Root != jailCfg.CgroupRoot {
@@ -911,12 +1005,21 @@ func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (
 			Command: policyCmd,
 		})
 		if opts.installSystemd {
-			res.Steps = append(res.Steps, hostStepResult{
-				Step:    "systemd_unit",
-				Status:  "planned",
-				Detail:  fmt.Sprintf("install %s -> %s (0644) and reload systemd", unitSrc, unitDst),
-				Command: "install -o root -g root -m 0644 " + unitSrc + " " + unitDst + " && systemctl daemon-reload",
-			})
+			helperUnitDst := resolveHostSystemdDst(env, vmmHelperSystemdUnitName)
+			res.Steps = append(res.Steps,
+				hostStepResult{
+					Step:    "helper_systemd_unit",
+					Status:  "planned",
+					Detail:  fmt.Sprintf("install hardened %s (0644) for %s daemon", helperUnitDst, helperBinPath),
+					Command: "install -o root -g root -m 0644 <rendered> " + helperUnitDst,
+				},
+				hostStepResult{
+					Step:    "systemd_unit",
+					Status:  "planned",
+					Detail:  fmt.Sprintf("install %s -> %s (0644) and reload systemd", unitSrc, unitDst),
+					Command: "install -o root -g root -m 0644 " + unitSrc + " " + unitDst + " && systemctl daemon-reload",
+				},
+			)
 		}
 		return res, "", 0
 	}
@@ -1281,9 +1384,10 @@ func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (
 		res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "applied", Detail: env.jailConfigPath + " published atomically"})
 	}
 
-	// Step 6: Optional systemd unit installation (idempotent)
+	// Step 6: Optional systemd unit installation (idempotent; installs vmm-helper daemon + role unit)
 	if opts.installSystemd {
-		if code, exit := installSystemdUnitStep(ctx, env, unitDst, unitBytes, &res); code != "" {
+		helperUnitDst := resolveHostSystemdDst(env, vmmHelperSystemdUnitName)
+		if code, exit := installKVMSystemdUnitsSteps(ctx, env, helperBinPath, helperUnitDst, unitDst, unitBytes, &res); code != "" {
 			return res, code, exit
 		}
 	}

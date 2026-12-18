@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -25,6 +26,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/cwj2001/cellglen/internal/deploymentcheck"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
 func sha256Hex(b []byte) string {
@@ -291,8 +293,9 @@ func healthyDoctorEnv(t *testing.T, initDir string) (doctorEnv, map[string]fileM
 		"/var/lib/cellglen-vmm":            {Exists: true, IsDir: true, Mode: 0711, UID: 0},
 		"/sys/fs/cgroup/cellglen-workload": {Exists: true, IsDir: true, Mode: 0755, UID: uid},
 		"/opt/cellglen/firecracker":        {Exists: true, IsReg: true, Mode: 0755, UID: 0},
-		"/opt/cellglen/vmlinux":            {Exists: true, IsReg: true, Mode: 0644, UID: 0},
-		"/usr/local/share/cellglen/envd":   {Exists: true, IsReg: true, Mode: 0755, UID: 0},
+		"/opt/cellglen/vmlinux":               {Exists: true, IsReg: true, Mode: 0644, UID: 0},
+		"/usr/local/share/cellglen/envd":      {Exists: true, IsReg: true, Mode: 0755, UID: 0},
+		firecracker.DefaultHelperDaemonSocket: {Exists: true, IsSock: true, Mode: 0660, UID: 0},
 	}
 	files := map[string][]byte{
 		"/proc/sys/fs/protected_hardlinks":                        []byte("1\n"),
@@ -370,8 +373,8 @@ func TestDoctorHealthyAndFailingStates(t *testing.T) {
 		return nil
 	}
 	resNoDir := executeDoctor(doctorOptions{helperConfig: "/etc/cellglen/vmm-helper.json"}, envNoDir)
-	if !resNoDir.OK || resNoDir.Failed != 0 || resNoDir.Warned != 0 || resNoDir.Passed != 15 {
-		t.Fatalf("expected all 15 no-dir checks passing, got %+v", resNoDir)
+	if !resNoDir.OK || resNoDir.Failed != 0 || resNoDir.Warned != 0 || resNoDir.Passed != 16 {
+		t.Fatalf("expected all 16 no-dir checks passing, got %+v", resNoDir)
 	}
 	wantHome := filepath.Join(initDir, "home")
 	if probedNoDir != wantHome {
@@ -688,7 +691,7 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 		t.Fatalf("init failed: %s %s", out.String(), diag.String())
 	}
 
-	// 1. --dry-run works as non-root and produces complete 7-step plan without mutating anything.
+	// 1. --dry-run works as non-root and produces complete 8-step plan without mutating anything.
 	nonRootEnv, nonRootFS := newFakeHostEnv(t, initDir, 1000)
 	dryRes, code, exit := executeHostSetup(context.Background(), hostSetupOptions{
 		dir:            initDir,
@@ -696,8 +699,11 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 		installSystemd: true,
 		sudoersFile:    "/etc/sudoers.d/cellglen",
 	}, nonRootEnv)
-	if exit != 0 || code != "" || len(dryRes.Steps) != 7 || len(nonRootFS.cmds) != 0 {
+	if exit != 0 || code != "" || len(dryRes.Steps) != 8 || len(nonRootFS.cmds) != 0 {
 		t.Fatalf("dry-run unexpected: exit=%d code=%s steps=%d cmds=%v", exit, code, len(dryRes.Steps), nonRootFS.cmds)
+	}
+	if dryRes.Steps[6].Step != "helper_systemd_unit" || dryRes.Steps[6].Status != "planned" || dryRes.Steps[7].Step != "systemd_unit" || dryRes.Steps[7].Status != "planned" {
+		t.Fatalf("dry-run missing planned helper_systemd_unit/systemd_unit steps: %+v", dryRes.Steps)
 	}
 
 	// 2. Without --dry-run, non-root is immediately refused with root_required exit 3.
@@ -709,7 +715,7 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 		t.Fatalf("non-root host setup not refused: exit=%d code=%s", exit, code)
 	}
 
-	// 3. Full root execution runs all 7 steps cleanly and validates sudoers NEVER includes cellglen or vmm-helper-admin!
+	// 3. Full root execution runs all 8 steps cleanly and validates sudoers NEVER includes cellglen or vmm-helper-admin!
 	rootEnv, rootFS := newFakeHostEnv(t, initDir, 0)
 	rootFS.files["/etc/sudo.conf"] = []byte("# default ubuntu sudo.conf\n#Set probe_interfaces false\nPath askpass /usr/bin/ssh-askpass\n")
 	rootFS.metas["/etc/sudo.conf"] = fileMeta{Exists: true, IsReg: true, Mode: 0644, UID: 0}
@@ -718,7 +724,7 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 		installSystemd: true,
 		sudoersFile:    "/etc/sudoers.d/cellglen",
 	}, rootEnv)
-	if exit != 0 || code != "" || len(res.Steps) != 7 {
+	if exit != 0 || code != "" || len(res.Steps) != 8 {
 		t.Fatalf("root host setup failed: exit=%d code=%s res=%+v", exit, code, res)
 	}
 	sudoersContent := string(rootFS.files["/etc/sudoers.d/cellglen"])
@@ -751,15 +757,71 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 	if rootFS.metas["/etc/systemd/system/cellglen-local.service"].Mode != 0644 {
 		t.Fatalf("systemd unit mode wrong: %04o", rootFS.metas["/etc/systemd/system/cellglen-local.service"].Mode)
 	}
+	helperUnitPath := "/etc/systemd/system/cellglen-vmm-helper.service"
+	if m := rootFS.metas[helperUnitPath]; !m.Exists || !m.IsReg || m.UID != 0 || m.Mode != 0644 {
+		t.Fatalf("cellglen-vmm-helper.service meta wrong: %+v", m)
+	}
+	helperUnitStr := string(rootFS.files[helperUnitPath])
+	for _, want := range []string{
+		"Description=CellGlen privileged VMM helper daemon\n",
+		"After=local-fs.target\n",
+		"StartLimitIntervalSec=infinity\n",
+		"StartLimitBurst=5\n",
+		"CollectMode=inactive\n",
+		"Type=exec\n",
+		"User=root\n",
+		"UMask=0077\n",
+		"RuntimeDirectory=cellglen\n",
+		"RuntimeDirectoryMode=0755\n",
+		"LimitCORE=0\n",
+		"LimitNOFILE=1048576\n",
+		"TasksMax=infinity\n",
+		"NoNewPrivileges=no\n",
+		"CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SYS_RESOURCE CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_KILL CAP_AUDIT_WRITE\n",
+		`ExecStart=:"/usr/local/bin/vmm-helper" "daemon" "--socket" "/run/cellglen/vmm-helper.sock"` + "\n",
+		"Restart=on-failure\n",
+		"RestartSec=1s\n",
+		"TimeoutStopSec=15s\n",
+		"KillSignal=SIGTERM\n",
+		"SendSIGKILL=yes\n",
+		"KillMode=process\n",
+		"OOMPolicy=continue\n",
+		"StandardOutput=journal\n",
+		"StandardError=journal\n",
+		"SyslogIdentifier=cellglen-vmm-helper\n",
+		"WantedBy=multi-user.target\n",
+	} {
+		if !strings.Contains(helperUnitStr, want) {
+			t.Fatalf("cellglen-vmm-helper.service missing %q:\n%s", want, helperUnitStr)
+		}
+	}
+	localUnitStr := string(rootFS.files["/etc/systemd/system/cellglen-local.service"])
+	for _, want := range []string{
+		"Wants=network-online.target cellglen-vmm-helper.service\n",
+		"After=network-online.target cellglen-vmm-helper.service\n",
+	} {
+		if !strings.Contains(localUnitStr, want) {
+			t.Fatalf("cellglen-local.service missing %q:\n%s", want, localUnitStr)
+		}
+	}
+	reloadCount := 0
+	for _, cmd := range rootFS.cmds {
+		if cmd == "systemctl daemon-reload" {
+			reloadCount++
+		}
+	}
+	if reloadCount != 1 {
+		t.Fatalf("expected exactly 1 systemctl daemon-reload on initial install, got %d (%v)", reloadCount, rootFS.cmds)
+	}
 
-	// 4. Re-running host setup (including --install-systemd) is idempotent: all 7 steps skipped, zero commands executed.
+	// 4. Re-running host setup (including --install-systemd) is idempotent: all 8 steps skipped, zero commands executed.
 	rootFS.cmds = nil
 	res2, code, exit := executeHostSetup(context.Background(), hostSetupOptions{
 		dir:            initDir,
 		installSystemd: true,
 		sudoersFile:    "/etc/sudoers.d/cellglen",
 	}, rootEnv)
-	if exit != 0 || code != "" || len(res2.Steps) != 7 {
+	if exit != 0 || code != "" || len(res2.Steps) != 8 {
 		t.Fatalf("idempotent re-run failed: exit=%d code=%s res=%+v", exit, code, res2)
 	}
 	if len(rootFS.cmds) != 0 {
@@ -767,8 +829,27 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 	}
 	for _, s := range res2.Steps {
 		if s.Status != "skipped" {
-			t.Fatalf("idempotent re-run expected all 7 steps skipped, got %+v", s)
+			t.Fatalf("idempotent re-run expected all 8 steps skipped, got %+v", s)
 		}
+	}
+
+	// 4-helper-drift. Modifying ONLY cellglen-vmm-helper.service triggers rewrite + single daemon-reload while skipping role unit.
+	rootFS.files[helperUnitPath] = []byte("# stale unit\n")
+	rootFS.cmds = nil
+	resDrift, code, exit := executeHostSetup(context.Background(), hostSetupOptions{
+		dir:            initDir,
+		installSystemd: true,
+		sudoersFile:    "/etc/sudoers.d/cellglen",
+	}, rootEnv)
+	if exit != 0 || code != "" || len(resDrift.Steps) != 8 {
+		t.Fatalf("helper unit drift re-run failed: exit=%d code=%s res=%+v", exit, code, resDrift)
+	}
+	if resDrift.Steps[6].Step != "helper_systemd_unit" || resDrift.Steps[6].Status != "applied" ||
+		resDrift.Steps[7].Step != "systemd_unit" || resDrift.Steps[7].Status != "skipped" {
+		t.Fatalf("expected helper_systemd_unit applied and systemd_unit skipped, got %+v", resDrift.Steps[6:])
+	}
+	if len(rootFS.cmds) != 1 || rootFS.cmds[0] != "systemctl daemon-reload" {
+		t.Fatalf("expected single systemctl daemon-reload on helper unit drift, got %v", rootFS.cmds)
 	}
 
 	// 4a. Symlinked /etc/sudo.conf is refused cleanly and explicit 'Set probe_interfaces true' is rewritten to false.
@@ -956,6 +1037,23 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 		}
 		if _, written := badBinFS.files["/etc/sudoers.d/cellglen"]; written {
 			t.Fatalf("%s: sudoers file was written despite untrusted helper binary", tc.name)
+		}
+
+		// Even with --skip-sudoers, --install-systemd MUST refuse untrusted vmm-helper before writing cellglen-vmm-helper.service!
+		skipBadEnv, skipBadFS := newFakeHostEnv(t, initDir, 0)
+		tc.breakFn(skipBadFS)
+		if _, gotCode, gotExit := executeHostSetup(context.Background(), hostSetupOptions{
+			dir:            initDir,
+			skipSudoers:    true,
+			installSystemd: true,
+		}, skipBadEnv); gotExit != 2 || gotCode != "unsafe_helper_binary" {
+			t.Fatalf("%s (--skip-sudoers --install-systemd): expected unsafe_helper_binary exit 2, got exit=%d code=%s", tc.name, gotExit, gotCode)
+		}
+		if _, written := skipBadFS.files["/etc/systemd/system/cellglen-vmm-helper.service"]; written {
+			t.Fatalf("%s: cellglen-vmm-helper.service was written despite untrusted helper binary", tc.name)
+		}
+		if _, written := skipBadFS.files["/etc/systemd/system/cellglen-local.service"]; written {
+			t.Fatalf("%s: cellglen-local.service was written despite untrusted helper binary", tc.name)
 		}
 	}
 
@@ -1162,18 +1260,30 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 		return env, fs
 	}
 
-	// 1. host setup on node-agent dir runs all 7 KVM steps and installs cellglen-node-agent.service!
+	// 1. host setup on node-agent dir runs all 8 KVM steps and installs cellglen-vmm-helper.service + cellglen-node-agent.service!
 	nodeHostEnv, nodeFS := loadRoleFakeHost(nodeDir, []string{"config/node-agent.json", "config/vmm-helper.json", "config/cellglen-node-agent.service"}, 0)
 	nodeRes, code, exit := executeHostSetup(context.Background(), hostSetupOptions{
 		dir:            nodeDir,
 		installSystemd: true,
 		sudoersFile:    "/etc/sudoers.d/cellglen",
 	}, nodeHostEnv)
-	if exit != 0 || code != "" || nodeRes.Role != "node-agent" || len(nodeRes.Steps) != 7 {
+	if exit != 0 || code != "" || nodeRes.Role != "node-agent" || len(nodeRes.Steps) != 8 {
 		t.Fatalf("node-agent host setup failed: exit=%d code=%s res=%+v", exit, code, nodeRes)
+	}
+	if !nodeFS.metas["/etc/systemd/system/cellglen-vmm-helper.service"].Exists {
+		t.Fatal("cellglen-vmm-helper.service not installed on node-agent")
 	}
 	if !nodeFS.metas["/etc/systemd/system/cellglen-node-agent.service"].Exists {
 		t.Fatal("cellglen-node-agent.service not installed")
+	}
+	nodeUnitStr := string(nodeFS.files["/etc/systemd/system/cellglen-node-agent.service"])
+	for _, want := range []string{
+		"Wants=network-online.target cellglen-vmm-helper.service\n",
+		"After=network-online.target cellglen-vmm-helper.service\n",
+	} {
+		if !strings.Contains(nodeUnitStr, want) {
+			t.Fatalf("cellglen-node-agent.service missing %q:\n%s", want, nodeUnitStr)
+		}
 	}
 
 	// 2. host setup on controller dir skips KVM steps and installs ONLY cellglen-controller.service!
@@ -1186,8 +1296,11 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 	if exit != 0 || code != "" || ctrlRes.Role != "controller" || len(ctrlRes.Steps) != 1 || ctrlRes.Steps[0].Step != "systemd_unit" || ctrlRes.Steps[0].Status != "applied" {
 		t.Fatalf("controller host setup failed: exit=%d code=%s res=%+v", exit, code, ctrlRes)
 	}
-	if !ctrlFS.metas["/etc/systemd/system/cellglen-controller.service"].Exists || ctrlFS.metas["/etc/sudoers.d/cellglen"].Exists {
-		t.Fatal("controller host setup should install controller unit and skip sudoers/KVM")
+	if !ctrlFS.metas["/etc/systemd/system/cellglen-controller.service"].Exists || ctrlFS.metas["/etc/sudoers.d/cellglen"].Exists || ctrlFS.metas["/etc/systemd/system/cellglen-vmm-helper.service"].Exists {
+		t.Fatal("controller host setup should install controller unit and skip sudoers/KVM/helper-daemon unit")
+	}
+	if strings.Contains(string(ctrlFS.files["/etc/systemd/system/cellglen-controller.service"]), "cellglen-vmm-helper.service") {
+		t.Fatal("controller unit must not depend on cellglen-vmm-helper.service")
 	}
 
 	// 3. host setup on data-gateway dir skips KVM steps and installs ONLY cellglen-data-gateway.service!
@@ -1200,8 +1313,11 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 	if exit != 0 || code != "" || gwRes.Role != "data-gateway" || len(gwRes.Steps) != 1 || gwRes.Steps[0].Step != "systemd_unit" || gwRes.Steps[0].Status != "applied" {
 		t.Fatalf("gateway host setup failed: exit=%d code=%s res=%+v", exit, code, gwRes)
 	}
-	if !gwFS.metas["/etc/systemd/system/cellglen-data-gateway.service"].Exists || gwFS.metas["/etc/sudoers.d/cellglen"].Exists {
-		t.Fatal("gateway host setup should install data-gateway unit and skip sudoers/KVM")
+	if !gwFS.metas["/etc/systemd/system/cellglen-data-gateway.service"].Exists || gwFS.metas["/etc/sudoers.d/cellglen"].Exists || gwFS.metas["/etc/systemd/system/cellglen-vmm-helper.service"].Exists {
+		t.Fatal("gateway host setup should install data-gateway unit and skip sudoers/KVM/helper-daemon unit")
+	}
+	if strings.Contains(string(gwFS.files["/etc/systemd/system/cellglen-data-gateway.service"]), "cellglen-vmm-helper.service") {
+		t.Fatal("data-gateway unit must not depend on cellglen-vmm-helper.service")
 	}
 
 	// 4. Ambiguous directory with two role configs refused cleanly.
@@ -1218,7 +1334,7 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 		t.Fatalf("controller doctor failed: %+v", ctrlDoc)
 	}
 	for _, c := range ctrlDoc.Checks {
-		if c.Name == "kvm" || c.Name == "nested_kvm_density" || c.Name == "reflink" || c.Name == "vmm_helper_config" {
+		if c.Name == "kvm" || c.Name == "nested_kvm_density" || c.Name == "reflink" || c.Name == "vmm_helper_config" || c.Name == "vmm_helper_daemon" {
 			t.Fatalf("controller doctor unexpectedly ran KVM check %q", c.Name)
 		}
 	}
@@ -1278,7 +1394,7 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 	}
 	sawPendingWarn := false
 	for _, c := range gwDoc.Checks {
-		if c.Name == "kvm" || c.Name == "nested_kvm_density" || c.Name == "reflink" {
+		if c.Name == "kvm" || c.Name == "nested_kvm_density" || c.Name == "reflink" || c.Name == "vmm_helper_daemon" {
 			t.Fatalf("gateway doctor unexpectedly ran KVM check %q", c.Name)
 		}
 		if c.Name == "gateway_nodes" && c.Status == "warn" {
@@ -1451,5 +1567,166 @@ func TestDoctorEgressBrokerSecretFilePermissionsCheck(t *testing.T) {
 	}
 	if !foundCeilingFail {
 		t.Fatalf("expected failing egress_broker ceiling check: %+v", resMissing.Checks)
+	}
+}
+
+func TestDoctorVMMHelperDaemonAndServiceAlias(t *testing.T) {
+	parent := t.TempDir()
+	if err := os.Chmod(parent, 0700); err != nil {
+		t.Fatal(err)
+	}
+	initDir := filepath.Join(parent, "local-daemon-doc")
+	var out, diag bytes.Buffer
+	if code := Run(context.Background(), []string{"init", "--dir", initDir}, bytes.NewReader(nil), &out, &diag); code != 0 {
+		t.Fatalf("init failed: %s %s", out.String(), diag.String())
+	}
+
+	// 1. Pass case: root-owned 0660 Unix domain socket passes (non-required).
+	envPass, _, _, _ := healthyDoctorEnv(t, initDir)
+	resPass := executeDoctor(doctorOptions{dir: initDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, envPass)
+	if !resPass.OK || resPass.Warned != 0 || resPass.Failed != 0 {
+		t.Fatalf("expected healthy doctor pass, got %+v", resPass)
+	}
+	foundDaemonPass := false
+	for _, c := range resPass.Checks {
+		if c.Name == "vmm_helper_daemon" && c.Status == "pass" && !c.Required {
+			foundDaemonPass = true
+		}
+	}
+	if !foundDaemonPass {
+		t.Fatalf("missing passing non-required vmm_helper_daemon check: %+v", resPass.Checks)
+	}
+
+	// 2. Warn cases: absent, non-root owner, world-accessible mode, symlink, regular file, lstat error.
+	for _, tc := range []struct {
+		name       string
+		mutate     func(*doctorEnv, map[string]fileMeta)
+		wantDetail string
+		wantFix    string
+	}{
+		{
+			name: "absent",
+			mutate: func(_ *doctorEnv, m map[string]fileMeta) {
+				delete(m, firecracker.DefaultHelperDaemonSocket)
+			},
+			wantDetail: "resident vmm-helper daemon socket absent; falling back to sudo per call",
+			wantFix:    "sudo systemctl enable --now cellglen-vmm-helper.service",
+		},
+		{
+			name: "wrong-owner",
+			mutate: func(_ *doctorEnv, m map[string]fileMeta) {
+				m[firecracker.DefaultHelperDaemonSocket] = fileMeta{Exists: true, IsSock: true, Mode: 0660, UID: 1000}
+			},
+			wantDetail: "must be root-owned",
+			wantFix:    "cellglen-vmm-helper.service",
+		},
+		{
+			name: "world-accessible-mode",
+			mutate: func(_ *doctorEnv, m map[string]fileMeta) {
+				m[firecracker.DefaultHelperDaemonSocket] = fileMeta{Exists: true, IsSock: true, Mode: 0666, UID: 0}
+			},
+			wantDetail: "no world access",
+			wantFix:    "cellglen-vmm-helper.service",
+		},
+		{
+			name: "mode-0600-no-group-access",
+			mutate: func(_ *doctorEnv, m map[string]fileMeta) {
+				m[firecracker.DefaultHelperDaemonSocket] = fileMeta{Exists: true, IsSock: true, Mode: 0600, UID: 0}
+			},
+			wantDetail: "group rw",
+			wantFix:    "cellglen-vmm-helper.service",
+		},
+		{
+			name: "symlink",
+			mutate: func(_ *doctorEnv, m map[string]fileMeta) {
+				m[firecracker.DefaultHelperDaemonSocket] = fileMeta{Exists: true, IsLink: true, IsSock: true, Mode: 0777, UID: 0}
+			},
+			wantDetail: "not a Unix domain socket",
+			wantFix:    "cellglen-vmm-helper.service",
+		},
+		{
+			name: "regular-file",
+			mutate: func(_ *doctorEnv, m map[string]fileMeta) {
+				m[firecracker.DefaultHelperDaemonSocket] = fileMeta{Exists: true, IsReg: true, Mode: 0660, UID: 0}
+			},
+			wantDetail: "not a Unix domain socket",
+			wantFix:    "cellglen-vmm-helper.service",
+		},
+		{
+			name: "lstat-error",
+			mutate: func(e *doctorEnv, _ map[string]fileMeta) {
+				orig := e.lstat
+				e.lstat = func(p string) (fileMeta, error) {
+					if p == firecracker.DefaultHelperDaemonSocket {
+						return fileMeta{}, os.ErrPermission
+					}
+					return orig(p)
+				}
+			},
+			wantDetail: "unable to inspect",
+			wantFix:    "sudo systemctl enable --now cellglen-vmm-helper.service",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, m, _, _ := healthyDoctorEnv(t, initDir)
+			tc.mutate(&e, m)
+			r := executeDoctor(doctorOptions{dir: initDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, e)
+			if !r.OK || r.Failed != 0 || r.Warned != 1 {
+				t.Fatalf("%s: expected non-fatal OK=true with 1 warn, got %+v", tc.name, r)
+			}
+			found := false
+			for _, c := range r.Checks {
+				if c.Name == "vmm_helper_daemon" && c.Status == "warn" && !c.Required &&
+					strings.Contains(c.Detail, tc.wantDetail) && strings.Contains(c.Fix, tc.wantFix) {
+					if tc.name == "lstat-error" && strings.Contains(c.Detail, "falling back to sudo") {
+						t.Fatalf("lstat-error must not claim sudo fallback (EACCES fails closed): %+v", c)
+					}
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("%s: expected vmm_helper_daemon warn matching detail=%q fix=%q, got %+v", tc.name, tc.wantDetail, tc.wantFix, r.Checks)
+			}
+		})
+	}
+
+	// 3. Real osLstatMeta detects Unix domain sockets via IsSock.
+	// Use a short /tmp dir so sun_path stays well under Linux's 107-byte limit even with long CI TMPDIR.
+	sockDir, err := os.MkdirTemp("/tmp", "cg-doc-sock-*")
+	if err != nil {
+		t.Fatalf("mkdir temp sock dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "vmm-helper.sock")
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sockPath, Net: "unix"})
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer ln.Close()
+	sm, err := osLstatMeta(sockPath)
+	if err != nil || !sm.Exists || !sm.IsSock || sm.IsLink || sm.IsReg || sm.IsDir {
+		t.Fatalf("osLstatMeta on real unix socket wrong: meta=%+v err=%v", sm, err)
+	}
+
+	// 4. Service short alias "vmm-helper" works explicitly, and coexisting cellglen-vmm-helper.service
+	// does NOT make auto-detection ambiguous when cellglen-local.service is also installed.
+	r := &fakeServiceRunner{
+		units: map[string]bool{
+			"/etc/systemd/system/cellglen-local.service":      true,
+			"/etc/systemd/system/cellglen-vmm-helper.service": true,
+		},
+		euid:       1000,
+		showOutput: activeShowOutput,
+	}
+	out.Reset()
+	diag.Reset()
+	if exit := runServiceWithEnv(context.Background(), []string{"status"}, "json", &out, &diag, newFakeServiceEnv(r)); exit != 0 || !strings.Contains(out.String(), `"cellglen-local.service"`) {
+		t.Fatalf("service auto-detect became ambiguous with vmm-helper unit present: exit=%d out=%s diag=%s", exit, out.String(), diag.String())
+	}
+	r.showOutput = strings.ReplaceAll(activeShowOutput, "cellglen-local.service", "cellglen-vmm-helper.service")
+	out.Reset()
+	diag.Reset()
+	if exit := runServiceWithEnv(context.Background(), []string{"status", "--name", "vmm-helper"}, "json", &out, &diag, newFakeServiceEnv(r)); exit != 0 || !strings.Contains(out.String(), `"cellglen-vmm-helper.service"`) {
+		t.Fatalf("service --name vmm-helper failed: exit=%d out=%s diag=%s", exit, out.String(), diag.String())
 	}
 }

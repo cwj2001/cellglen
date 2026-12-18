@@ -1,0 +1,194 @@
+package firecracker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// daemonExpectedServerUID is always 0 (root) in production; tests in this
+// package may override it to test unprivileged in-process Unix sockets.
+var daemonExpectedServerUID uint32 = 0
+
+// daemonAutoSocketPath defaults to DefaultHelperDaemonSocket; tests may override
+// it to exercise auto-discovery without touching /run/cellglen.
+var daemonAutoSocketPath = DefaultHelperDaemonSocket
+
+// HelperDaemonError carries an error message returned by vmm-helper daemon for
+// an executed verb (mirroring helper stderr in CLI mode).
+type HelperDaemonError struct {
+	Verb    string
+	Message string
+}
+
+func (e *HelperDaemonError) Error() string {
+	return formatDaemonRPCError(e.Verb, e.Message).Error()
+}
+
+// ResolveHelperDaemonSocket determines whether a helper invocation should use
+// the resident vmm-helper daemon socket.
+//
+// Returns (socketPath, required, err):
+//   - If CELLGLEN_VMM_HELPER_SOCKET is "off"/"disabled"/"none", returns ("", false, nil).
+//   - If CELLGLEN_VMM_HELPER_SOCKET is set to a path, validates it is canonical
+//     absolute and returns (path, true, nil) so callers fail closed if unreachable.
+//   - If unset, returns (daemonAutoSocketPath, false, nil) ONLY when helper is an
+//     installed vmm-helper path (never a temporary fake helper script).
+func ResolveHelperDaemonSocket(helper string) (string, bool, error) {
+	if raw, ok := os.LookupEnv(HelperDaemonSocketEnv); ok {
+		v := strings.TrimSpace(raw)
+		switch strings.ToLower(v) {
+		case "", "off", "disabled", "none":
+			return "", false, nil
+		}
+		if !filepath.IsAbs(v) || filepath.Clean(v) != v {
+			return "", true, errors.New("CELLGLEN_VMM_HELPER_SOCKET must be a canonical absolute path or off")
+		}
+		return v, true, nil
+	}
+	if !IsInstalledHelperPath(helper) {
+		return "", false, nil
+	}
+	return daemonAutoSocketPath, false, nil
+}
+
+// HelperDaemonResult holds the output of one vmm-helper daemon RPC.
+type HelperDaemonResult struct {
+	Output []byte
+	ErrMsg string
+	FD     *os.File
+}
+
+// CallHelperDaemon invokes verb on the resident vmm-helper daemon if configured
+// or auto-discovered.
+//
+// When used == false and err == nil, the daemon is not enabled/running and the
+// caller may fall back to legacy `sudo -n <helper>`.
+// When used == true, the RPC was routed to the daemon (or failed closed).
+func CallHelperDaemon(ctx context.Context, helper, verb string, args []string, input []byte) (res HelperDaemonResult, used bool, err error) {
+	res, used, _, err = callHelperDaemon(ctx, helper, verb, args, input, false)
+	return res, used, err
+}
+
+// callHelperDaemon performs one RPC against the resident vmm-helper daemon.
+//
+// dispatched reports whether request transmission began; cancellation while
+// dispatched == false means no verb execution was initiated on the daemon.
+// When waitAfterDispatch is true (mutating network lifecycle verbs), context
+// cancellation after dispatch does not abort waiting for the daemon's terminal
+// response, preserving legacy sudo WaitDelay=0 permit and slot ownership
+// semantics until the privileged operation completes.
+func callHelperDaemon(ctx context.Context, helper, verb string, args []string, input []byte, waitAfterDispatch bool) (res HelperDaemonResult, used, dispatched bool, err error) {
+	socketPath, required, err := ResolveHelperDaemonSocket(helper)
+	if err != nil {
+		return HelperDaemonResult{}, true, false, err
+	}
+	if socketPath == "" {
+		return HelperDaemonResult{}, false, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		// If ctx is already cancelled before dispatch, report not dispatched
+		// cleanly without invoking sudo either.
+		return HelperDaemonResult{}, true, false, err
+	}
+
+	var dialer net.Dialer
+	rawConn, dialErr := dialer.DialContext(ctx, "unix", socketPath)
+	if dialErr != nil {
+		if !required && isDaemonAbsentError(dialErr) && ctx.Err() == nil {
+			return HelperDaemonResult{}, false, false, nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return HelperDaemonResult{}, true, false, ctxErr
+		}
+		return HelperDaemonResult{}, true, false, fmt.Errorf("connect vmm-helper daemon %s: %w", socketPath, dialErr)
+	}
+	conn, ok := rawConn.(*net.UnixConn)
+	if !ok {
+		_ = rawConn.Close()
+		return HelperDaemonResult{}, true, false, errors.New("vmm-helper daemon connection is not a unix socket")
+	}
+	defer conn.Close()
+
+	// Mutual authentication: verify server peer UID before sending any payload.
+	cred, credErr := PeerCredentials(conn)
+	if credErr != nil {
+		return HelperDaemonResult{}, true, false, fmt.Errorf("vmm-helper daemon peer credential check failed: %w", credErr)
+	}
+	if cred.Uid != daemonExpectedServerUID {
+		return HelperDaemonResult{}, true, false, fmt.Errorf("vmm-helper daemon peer UID %d does not match expected UID %d", cred.Uid, daemonExpectedServerUID)
+	}
+	if err := ctx.Err(); err != nil {
+		return HelperDaemonResult{}, true, false, err
+	}
+
+	if !waitAfterDispatch {
+		if deadline, ok := ctx.Deadline(); ok {
+			_ = conn.SetDeadline(deadline)
+		}
+		done := make(chan struct{})
+		defer close(done)
+		if ctx.Done() != nil {
+			go func() {
+				select {
+				case <-ctx.Done():
+					_ = conn.SetDeadline(time.Now())
+				case <-done:
+				}
+			}()
+		}
+	}
+
+	req := HelperRPCRequest{
+		Version: HelperRPCVersion,
+		Verb:    verb,
+		Args:    args,
+	}
+	if err := WriteHelperRPCRequest(conn, req, input); err != nil {
+		if !waitAfterDispatch && ctx.Err() != nil {
+			return HelperDaemonResult{}, true, true, ctx.Err()
+		}
+		return HelperDaemonResult{}, true, true, fmt.Errorf("send vmm-helper daemon request: %w", err)
+	}
+
+	resp, output, fd, err := ReadHelperRPCResponse(conn)
+	if err != nil {
+		if !waitAfterDispatch && ctx.Err() != nil {
+			return HelperDaemonResult{}, true, true, ctx.Err()
+		}
+		return HelperDaemonResult{}, true, true, fmt.Errorf("read vmm-helper daemon response: %w", err)
+	}
+	if !resp.OK {
+		if fd != nil {
+			_ = fd.Close()
+		}
+		return HelperDaemonResult{Output: output, ErrMsg: resp.Error}, true, true, &HelperDaemonError{Verb: verb, Message: resp.Error}
+	}
+	return HelperDaemonResult{Output: output, FD: fd}, true, true, nil
+}
+
+func isDaemonAbsentError(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ECONNREFUSED)
+}
+
+func readAllBounded(r io.Reader, limit int) ([]byte, error) {
+	if r == nil {
+		return nil, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(r, int64(limit)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > limit {
+		return nil, errors.New("helper input exceeds limit")
+	}
+	return data, nil
+}

@@ -1,0 +1,1246 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"golang.org/x/sys/unix"
+)
+
+func unprivLockPolicy(path string, exclusive bool) (*os.File, error) {
+	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	op := unix.LOCK_SH
+	if exclusive {
+		op = unix.LOCK_EX
+	}
+	if err := unix.Flock(int(f.Fd()), op|unix.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, errors.New("root policy authority busy")
+	}
+	return f, nil
+}
+
+func testDaemonConfig(nodeUID int) firecracker.JailConfig {
+	cfg := networkConfig()
+	cfg.NodeUID = nodeUID
+	return cfg
+}
+
+func allowSlotFile(*os.File, bool) error { return nil }
+
+func atomicWriteFileErr(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".policy-tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp policy: %w", err)
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("write temp policy: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("close temp policy: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("rename temp policy: %w", err)
+	}
+	return nil
+}
+
+func atomicWriteFile(t *testing.T, path string, data []byte) {
+	t.Helper()
+	if err := atomicWriteFileErr(path, data); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func shortSocketDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "cg-sock-*")
+	if err != nil {
+		t.Fatalf("create short socket dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+func startTestDaemonServer(t *testing.T, srv *daemonServer) string {
+	t.Helper()
+	ln, dev, ino, err := bindDaemonSocket(srv.socketPath, os.Getegid(), false)
+	if err != nil {
+		t.Fatalf("bindDaemonSocket: %v", err)
+	}
+	srv.sockDev, srv.sockIno, srv.sockGID = dev, ino, os.Getegid()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.serve(ctx, ln)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		unlinkOwnedSocket(srv.socketPath, dev, ino)
+	})
+	return srv.socketPath
+}
+
+func rawDaemonRPC(sockPath, verb string, args []string, input []byte) (firecracker.HelperRPCResponse, []byte, error) {
+	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: sockPath, Net: "unix"})
+	if err != nil {
+		return firecracker.HelperRPCResponse{}, nil, err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := firecracker.WriteHelperRPCRequest(conn, firecracker.HelperRPCRequest{
+		Verb: verb,
+		Args: args,
+	}, input); err != nil {
+		return firecracker.HelperRPCResponse{}, nil, err
+	}
+	resp, out, fd, err := firecracker.ReadHelperRPCResponse(conn)
+	if fd != nil {
+		_ = fd.Close()
+	}
+	return resp, out, err
+}
+
+func TestDaemonServerRejectsUnauthorizedPeer(t *testing.T) {
+	if os.Getegid() == 0 {
+		t.Skip("test expects non-zero GID peer")
+	}
+	dir := t.TempDir()
+	policyPath := filepath.Join(dir, "policy.json")
+	atomicWriteFile(t, policyPath, []byte(`{"gen":1}`))
+	slotsDir := filepath.Join(dir, "slots")
+	if err := os.Mkdir(slotsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	var lockCalls atomic.Int64
+	var slotCheckCalls atomic.Int64
+	// Configure NodeUID to mismatch our real UID so defaultDaemonVerifyPeer rejects us.
+	wrongUID := os.Geteuid() + 1
+
+	srv := newDaemonServer(filepath.Join(shortSocketDir(t), "d.sock"), policyPath, nil)
+	srv.chownSocket = nil
+	srv.lockPolicy = func(path string) (io.Closer, error) {
+		lockCalls.Add(1)
+		return unprivLockPolicy(path, false)
+	}
+	srv.openAuth = func(reaper *pidfdReaper) (*authority, error) {
+		f, err := os.Open(slotsDir)
+		if err != nil {
+			return nil, err
+		}
+		return &authority{
+			config: testDaemonConfig(wrongUID),
+			slots:  f,
+			gid:    os.Getegid(),
+			reaper: reaper,
+			slotFileCheck: func(f *os.File, dir bool) error {
+				slotCheckCalls.Add(1)
+				return nil
+			},
+		}, nil
+	}
+	sockPath := startTestDaemonServer(t, srv)
+
+	// Populate a slot file so any accidental verb execution would read it.
+	slotJSON, _ := json.Marshal(state{ID: "sbx-1", Index: 1})
+	if err := os.WriteFile(filepath.Join(slotsDir, "1.json"), slotJSON, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// First request (cold cache): acquires authority under policyLock, then fails
+	// authoritative SO_PEERCRED check before dispatching verb.
+	resp, _, err := rawDaemonRPC(sockPath, "list", nil, nil)
+	if err != nil {
+		t.Fatalf("cold unauthorized RPC transport error: %v", err)
+	}
+	if resp.OK || !strings.Contains(resp.Error, "peer UID") {
+		t.Fatalf("cold unauthorized RPC = %+v, want OK:false peer UID rejection", resp)
+	}
+	if lockCalls.Load() != 1 {
+		t.Fatalf("expected 1 policyLock acquisition on cold cache, got %d", lockCalls.Load())
+	}
+	if slotCheckCalls.Load() != 0 {
+		t.Fatalf("verb executed despite unauthorized peer UID (slot checks=%d)", slotCheckCalls.Load())
+	}
+
+	// Second request (warm cache): fast-path rejects BEFORE taking policyLock or
+	// reading request payload.
+	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: sockPath, Net: "unix"})
+	if err != nil {
+		t.Fatalf("dial warm unauthorized peer: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	resp, _, fd, err := firecracker.ReadHelperRPCResponse(conn)
+	if fd != nil {
+		_ = fd.Close()
+	}
+	if err != nil {
+		t.Fatalf("warm fast-path unauthorized response error: %v", err)
+	}
+	if resp.OK || !strings.Contains(resp.Error, "peer UID") {
+		t.Fatalf("warm fast-path unauthorized RPC = %+v, want OK:false peer UID rejection", resp)
+	}
+	if lockCalls.Load() != 1 {
+		t.Fatalf("warm fast-path rejection unexpectedly acquired policyLock (calls=%d)", lockCalls.Load())
+	}
+	if slotCheckCalls.Load() != 0 {
+		t.Fatalf("verb executed on warm unauthorized peer (slot checks=%d)", slotCheckCalls.Load())
+	}
+}
+
+func TestDaemonServerRejectsForbiddenVerbs(t *testing.T) {
+	if os.Getegid() == 0 {
+		t.Skip("test expects non-zero GID peer")
+	}
+	dir := t.TempDir()
+	policyPath := filepath.Join(dir, "policy.json")
+	atomicWriteFile(t, policyPath, []byte(`{"gen":1}`))
+	slotsDir := filepath.Join(dir, "slots")
+	if err := os.Mkdir(slotsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	var lockCalls atomic.Int64
+	srv := newDaemonServer(filepath.Join(shortSocketDir(t), "d.sock"), policyPath, nil)
+	srv.chownSocket = nil
+	srv.lockPolicy = func(path string) (io.Closer, error) {
+		lockCalls.Add(1)
+		return unprivLockPolicy(path, false)
+	}
+	srv.openAuth = func(reaper *pidfdReaper) (*authority, error) {
+		f, err := os.Open(slotsDir)
+		if err != nil {
+			return nil, err
+		}
+		return &authority{
+			config:        testDaemonConfig(os.Geteuid()),
+			slots:         f,
+			gid:           os.Getegid(),
+			reaper:        reaper,
+			slotFileCheck: allowSlotFile,
+		}, nil
+	}
+	sockPath := startTestDaemonServer(t, srv)
+
+	for _, verb := range []string{"policy-replace", "daemon", "jail", "capture-copy", "proxy", "net-audit"} {
+		resp, _, err := rawDaemonRPC(sockPath, verb, nil, nil)
+		if err != nil {
+			t.Fatalf("verb %q RPC transport error: %v", verb, err)
+		}
+		wantErr := fmt.Sprintf("unknown verb %q", verb)
+		if resp.OK || resp.Error != wantErr {
+			t.Fatalf("verb %q: got resp=%+v, want OK:false Error=%q", verb, resp, wantErr)
+		}
+	}
+	if lockCalls.Load() != 0 {
+		t.Fatalf("forbidden verbs unexpectedly acquired policyLock (%d calls)", lockCalls.Load())
+	}
+}
+
+func TestDaemonServerPolicyLockAndReload(t *testing.T) {
+	if os.Getegid() == 0 {
+		t.Skip("test expects non-zero GID peer")
+	}
+	dir := t.TempDir()
+	policyPath := filepath.Join(dir, "policy.json")
+	atomicWriteFile(t, policyPath, []byte(`{"gen":1}`))
+	slotsDir := filepath.Join(dir, "slots")
+	if err := os.Mkdir(slotsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	slotJSON, _ := json.Marshal(state{ID: "sbx-hold", Index: 1})
+	if err := os.WriteFile(filepath.Join(slotsDir, "1.json"), slotJSON, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu        sync.Mutex
+		opened    []*authority
+		chownGID  atomic.Int64
+		holdOnce  sync.Once
+		inFlight  = make(chan struct{})
+		releaseCh = make(chan struct{})
+		armHold   atomic.Bool
+	)
+
+	srv := newDaemonServer(filepath.Join(shortSocketDir(t), "d.sock"), policyPath, nil)
+	srv.chownSocket = func(path string, uid, gid int) error {
+		if path == srv.socketPath && uid == 0 {
+			chownGID.Store(int64(gid))
+		}
+		return nil
+	}
+	srv.lockPolicy = func(path string) (io.Closer, error) {
+		return unprivLockPolicy(path, false)
+	}
+	srv.openAuth = func(reaper *pidfdReaper) (*authority, error) {
+		f, err := os.Open(slotsDir)
+		if err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		gen := len(opened) + 1
+		mu.Unlock()
+		gid := os.Getegid()
+		if gen > 1 {
+			gid += gen // Simulate nodeGID update across policy reload.
+		}
+		h := &authority{
+			config: testDaemonConfig(os.Geteuid()),
+			slots:  f,
+			gid:    gid,
+			reaper: reaper,
+			slotFileCheck: func(sf *os.File, isDir bool) error {
+				if gen == 1 && armHold.Load() {
+					holdOnce.Do(func() {
+						close(inFlight)
+						<-releaseCh
+					})
+				}
+				return nil
+			},
+		}
+		mu.Lock()
+		opened = append(opened, h)
+		mu.Unlock()
+		return h, nil
+	}
+	sockPath := startTestDaemonServer(t, srv)
+
+	// 1. Warm the daemon with an initial list RPC.
+	resp, out, err := rawDaemonRPC(sockPath, "list", nil, nil)
+	if err != nil || !resp.OK {
+		t.Fatalf("initial list failed: resp=%+v err=%v", resp, err)
+	}
+	var entries []firecracker.ListEntry
+	if err := json.Unmarshal(out, &entries); err != nil || len(entries) != 1 || entries[0].ID != "sbx-hold" {
+		t.Fatalf("unexpected initial list: out=%q err=%v", out, err)
+	}
+
+	// 2. While daemon is idle, an external LOCK_EX|LOCK_NB on policy.lock MUST
+	//    succeed immediately (even in a tight post-RPC loop, since policyLock is
+	//    released BEFORE WriteHelperRPCResponse sends the reply).
+	for i := range 20 {
+		resp, _, err = rawDaemonRPC(sockPath, "list", nil, nil)
+		if err != nil || !resp.OK {
+			t.Fatalf("tight post-RPC list %d failed: resp=%+v err=%v", i, resp, err)
+		}
+		exLock, err := unprivLockPolicy(policyPath, true)
+		if err != nil {
+			t.Fatalf("policy.lock still held immediately after RPC %d returned: %v", i, err)
+		}
+		if err := exLock.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exLock, err := unprivLockPolicy(policyPath, true)
+	if err != nil {
+		t.Fatalf("daemon held policy.lock while idle: %v", err)
+	}
+
+	// 3. While external LOCK_EX is held, an RPC MUST fail with "root policy authority busy".
+	resp, _, err = rawDaemonRPC(sockPath, "list", nil, nil)
+	if err != nil {
+		_ = exLock.Close()
+		t.Fatalf("RPC during LOCK_EX transport error: %v", err)
+	}
+	if resp.OK || resp.Error != "root policy authority busy" {
+		_ = exLock.Close()
+		t.Fatalf("RPC during LOCK_EX = %+v, want Error=\"root policy authority busy\"", resp)
+	}
+	if err := exLock.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Verify cache reuse when policy file is unchanged.
+	resp, _, err = rawDaemonRPC(sockPath, "list", nil, nil)
+	if err != nil || !resp.OK {
+		t.Fatalf("list after lock release failed: resp=%+v err=%v", resp, err)
+	}
+	mu.Lock()
+	if len(opened) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected cached authority reuse (opened=1), got %d", len(opened))
+	}
+	auth1 := opened[0]
+	mu.Unlock()
+
+	// 5. Hold one RPC in flight on auth1, replace policy on disk, and trigger a
+	//    live reload via a concurrent RPC. auth1 MUST stay open until the
+	//    in-flight RPC completes, then close immediately once drained.
+	armHold.Store(true)
+	heldDone := make(chan error, 1)
+	go func() {
+		r, body, e := rawDaemonRPC(sockPath, "status", []string{"--id", "sbx-hold", "--slot", "1"}, nil)
+		if e != nil {
+			heldDone <- e
+			return
+		}
+		if !r.OK {
+			heldDone <- fmt.Errorf("held status failed: %s", r.Error)
+			return
+		}
+		var st firecracker.Status
+		if e := json.Unmarshal(body, &st); e != nil || st.Slot != 1 {
+			heldDone <- fmt.Errorf("unexpected held status body %q: %v", body, e)
+			return
+		}
+		heldDone <- nil
+	}()
+
+	select {
+	case <-inFlight:
+	case <-time.After(5 * time.Second):
+		close(releaseCh)
+		t.Fatal("timed out waiting for held RPC to enter auth1")
+	}
+
+	// Atomically replace policy file with a different size/inode while RPC #1 is in flight.
+	atomicWriteFile(t, policyPath, []byte(`{"gen":2,"reloaded":true}`))
+
+	// Trigger live reload via a second RPC that does not hit auth1's hold hook.
+	reqBytes, _ := json.Marshal(firecracker.NetworkRequest{})
+	resp, _, err = rawDaemonRPC(sockPath, "net-plan", []string{"--id", "sbx-new", "--slot", "2"}, reqBytes)
+	if err != nil || !resp.OK {
+		close(releaseCh)
+		t.Fatalf("net-plan triggering reload failed: resp=%+v err=%v", resp, err)
+	}
+
+	mu.Lock()
+	openedCount := len(opened)
+	var auth2 *authority
+	if openedCount >= 2 {
+		auth2 = opened[1]
+	}
+	mu.Unlock()
+	if openedCount != 2 || auth2 == nil {
+		close(releaseCh)
+		t.Fatalf("policy replacement did not trigger live reload (opened=%d)", openedCount)
+	}
+	if gotGID := int(chownGID.Load()); gotGID != auth2.gid {
+		close(releaseCh)
+		t.Fatalf("socket chown GID = %d, want %d after nodeGID change", gotGID, auth2.gid)
+	}
+
+	// Retired auth1 MUST still have open FDs while the held RPC is in flight.
+	if _, err := auth1.slots.Stat(); err != nil {
+		close(releaseCh)
+		t.Fatalf("retired auth1 closed prematurely while RPC still in flight: %v", err)
+	}
+
+	// Release the in-flight RPC and verify it completes cleanly.
+	close(releaseCh)
+	if err := <-heldDone; err != nil {
+		t.Fatalf("held RPC failed after reload: %v", err)
+	}
+
+	// Once in-flight RPC drains, retired auth1 MUST be closed while auth2 stays live.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		_, statErr := auth1.slots.Stat()
+		if errors.Is(statErr, os.ErrClosed) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("retired auth1 was not closed after in-flight RPC drained (statErr=%v)", statErr)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, err := auth2.slots.Stat(); err != nil {
+		t.Fatalf("active auth2 slots FD unexpectedly closed: %v", err)
+	}
+
+	// 6. Verify reloadOnSIGHUP reconciles sockGID even after eviction (old == nil),
+	//    and leaves cache evicted if LOCK_EX is busy so the next RPC reconciles.
+	srv.evictIdleAuthority()
+	busyLock, err := unprivLockPolicy(policyPath, true)
+	if err != nil {
+		t.Fatalf("acquire busyLock before SIGHUP: %v", err)
+	}
+	srv.reloadOnSIGHUP()
+	srv.mu.Lock()
+	cachedWhileBusy := srv.cached
+	srv.mu.Unlock()
+	if cachedWhileBusy != nil {
+		_ = busyLock.Close()
+		t.Fatal("expected cache to remain evicted when SIGHUP hits LOCK_EX busy")
+	}
+	if err := busyLock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Now run SIGHUP while idle -> actively reloads (gen 3 -> gid+3) and updates socket GID.
+	srv.reloadOnSIGHUP()
+	mu.Lock()
+	openedAfterHUP := len(opened)
+	var auth3 *authority
+	if openedAfterHUP >= 3 {
+		auth3 = opened[2]
+	}
+	mu.Unlock()
+	if openedAfterHUP != 3 || auth3 == nil {
+		t.Fatalf("reloadOnSIGHUP did not actively reload authority (opened=%d)", openedAfterHUP)
+	}
+	if gotGID := int(chownGID.Load()); gotGID != auth3.gid {
+		t.Fatalf("reloadOnSIGHUP socket chown GID = %d, want %d", gotGID, auth3.gid)
+	}
+	srv.mu.Lock()
+	trackedSockGID := srv.sockGID
+	srv.mu.Unlock()
+	if trackedSockGID != auth3.gid {
+		t.Fatalf("srv.sockGID = %d, want %d", trackedSockGID, auth3.gid)
+	}
+}
+
+func TestDaemonServerReloadsOnArtifactReplacement(t *testing.T) {
+	if os.Getegid() == 0 {
+		t.Skip("test expects non-zero GID peer")
+	}
+	dir := t.TempDir()
+	policyPath := filepath.Join(dir, "policy.json")
+	atomicWriteFile(t, policyPath, []byte(`{"gen":1}`))
+	binPath := filepath.Join(dir, "firecracker")
+	kernPath := filepath.Join(dir, "vmlinux")
+	atomicWriteFile(t, binPath, []byte("fc-binary-v1"))
+	atomicWriteFile(t, kernPath, []byte("kernel-v1"))
+	slotsDir := filepath.Join(dir, "slots")
+	if err := os.Mkdir(slotsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu     sync.Mutex
+		opened []*authority
+	)
+	srv := newDaemonServer(filepath.Join(shortSocketDir(t), "d.sock"), policyPath, nil)
+	srv.chownSocket = nil
+	srv.lockPolicy = func(path string) (io.Closer, error) {
+		return unprivLockPolicy(path, false)
+	}
+	srv.openAuth = func(reaper *pidfdReaper) (*authority, error) {
+		sf, err := os.Open(slotsDir)
+		if err != nil {
+			return nil, err
+		}
+		bf, err := os.Open(binPath)
+		if err != nil {
+			_ = sf.Close()
+			return nil, err
+		}
+		kf, err := os.Open(kernPath)
+		if err != nil {
+			_ = bf.Close()
+			_ = sf.Close()
+			return nil, err
+		}
+		cfg := testDaemonConfig(os.Geteuid())
+		cfg.Firecracker = binPath
+		cfg.Kernel = kernPath
+		h := &authority{
+			config:        cfg,
+			slots:         sf,
+			binary:        bf,
+			kernel:        kf,
+			gid:           os.Getegid(),
+			reaper:        reaper,
+			slotFileCheck: allowSlotFile,
+		}
+		mu.Lock()
+		opened = append(opened, h)
+		mu.Unlock()
+		return h, nil
+	}
+	sockPath := startTestDaemonServer(t, srv)
+
+	// Initial RPC loads v1; second RPC with unchanged artifacts reuses cache.
+	for range 2 {
+		resp, _, err := rawDaemonRPC(sockPath, "list", nil, nil)
+		if err != nil || !resp.OK {
+			t.Fatalf("list RPC failed: resp=%+v err=%v", resp, err)
+		}
+	}
+	mu.Lock()
+	if len(opened) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 authority load with unchanged artifacts, got %d", len(opened))
+	}
+	auth1 := opened[0]
+	mu.Unlock()
+
+	// Atomically replace Firecracker binary (policy file unchanged) -> triggers reload.
+	atomicWriteFile(t, binPath, []byte("fc-binary-v2-replaced"))
+	resp, _, err := rawDaemonRPC(sockPath, "list", nil, nil)
+	if err != nil || !resp.OK {
+		t.Fatalf("list after binary replacement failed: resp=%+v err=%v", resp, err)
+	}
+	mu.Lock()
+	if len(opened) != 2 {
+		mu.Unlock()
+		t.Fatalf("Firecracker binary replacement did not reload authority (opened=%d)", len(opened))
+	}
+	auth2 := opened[1]
+	mu.Unlock()
+	if _, err := auth1.binary.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("retired auth1 binary FD was not closed (err=%v)", err)
+	}
+
+	// Atomically replace Kernel image (policy file unchanged) -> triggers reload.
+	atomicWriteFile(t, kernPath, []byte("kernel-v2-replaced-image"))
+	resp, _, err = rawDaemonRPC(sockPath, "list", nil, nil)
+	if err != nil || !resp.OK {
+		t.Fatalf("list after kernel replacement failed: resp=%+v err=%v", resp, err)
+	}
+	mu.Lock()
+	if len(opened) != 3 {
+		mu.Unlock()
+		t.Fatalf("Kernel replacement did not reload authority (opened=%d)", len(opened))
+	}
+	auth3 := opened[2]
+	mu.Unlock()
+	if _, err := auth2.kernel.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("retired auth2 kernel FD was not closed (err=%v)", err)
+	}
+	if _, err := auth3.kernel.Stat(); err != nil {
+		t.Fatalf("active auth3 kernel FD unexpectedly closed: %v", err)
+	}
+}
+
+func TestDaemonServerStressReload(t *testing.T) {
+	if os.Getegid() == 0 {
+		t.Skip("test expects non-zero GID peer")
+	}
+	dir := t.TempDir()
+	policyPath := filepath.Join(dir, "policy.json")
+	atomicWriteFile(t, policyPath, []byte(`{"gen":0}`))
+	slotsDir := filepath.Join(dir, "slots")
+	if err := os.Mkdir(slotsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 4; i++ {
+		b, _ := json.Marshal(state{ID: fmt.Sprintf("sbx-%d", i), Index: i})
+		if err := os.WriteFile(filepath.Join(slotsDir, stateName(i)), b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var reloads atomic.Int64
+	var firstLoadedOnce sync.Once
+	firstLoaded := make(chan struct{})
+
+	srv := newDaemonServer(filepath.Join(shortSocketDir(t), "d.sock"), policyPath, nil)
+	srv.chownSocket = nil
+	srv.lockPolicy = func(path string) (io.Closer, error) {
+		return unprivLockPolicy(path, false)
+	}
+	srv.openAuth = func(reaper *pidfdReaper) (*authority, error) {
+		reloads.Add(1)
+		firstLoadedOnce.Do(func() { close(firstLoaded) })
+		f, err := os.Open(slotsDir)
+		if err != nil {
+			return nil, err
+		}
+		return &authority{
+			config:        testDaemonConfig(os.Geteuid()),
+			slots:         f,
+			gid:           os.Getegid(),
+			reaper:        reaper,
+			slotFileCheck: allowSlotFile,
+		}, nil
+	}
+	sockPath := startTestDaemonServer(t, srv)
+
+	netPlanInput, err := json.Marshal(firecracker.NetworkRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	forbiddenVerbs := []string{"policy-replace", "daemon", "jail", "capture-copy", "proxy", "net-audit"}
+
+	const workers = 32
+	const iters = 12
+	startCh := make(chan struct{})
+	stopReload := make(chan struct{})
+	reloadErrCh := make(chan error, 1)
+	var reloadWG sync.WaitGroup
+	reloadWG.Add(1)
+	go func() {
+		defer reloadWG.Done()
+		select {
+		case <-firstLoaded:
+		case <-stopReload:
+			return
+		}
+		for gen := 1; gen <= 6; gen++ {
+			payload := fmt.Sprintf(`{"gen":%d,"pad":%q}`, gen, strings.Repeat("x", gen*7))
+			if err := atomicWriteFileErr(policyPath, []byte(payload)); err != nil {
+				reloadErrCh <- err
+				return
+			}
+			select {
+			case <-stopReload:
+				return
+			case <-time.After(3 * time.Millisecond):
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*iters)
+	for w := range workers {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			<-startCh
+			for iter := range iters {
+				switch (worker + iter) % 4 {
+				case 0: // status
+					id := fmt.Sprintf("sbx-%d", (worker%4)+1)
+					resp, out, e := rawDaemonRPC(sockPath, "status", []string{"--id", id}, nil)
+					if e != nil || !resp.OK {
+						errCh <- fmt.Errorf("worker %d status %s: resp=%+v err=%v", worker, id, resp, e)
+						return
+					}
+					var st firecracker.Status
+					if e := json.Unmarshal(out, &st); e != nil || st.Slot != (worker%4)+1 {
+						errCh <- fmt.Errorf("worker %d status decode %q: %v", worker, out, e)
+						return
+					}
+				case 1: // list
+					resp, out, e := rawDaemonRPC(sockPath, "list", nil, nil)
+					if e != nil || !resp.OK {
+						errCh <- fmt.Errorf("worker %d list: resp=%+v err=%v", worker, resp, e)
+						return
+					}
+					var entries []firecracker.ListEntry
+					if e := json.Unmarshal(out, &entries); e != nil || len(entries) != 4 {
+						errCh <- fmt.Errorf("worker %d list decode (%d entries): %v", worker, len(entries), e)
+						return
+					}
+				case 2: // net-plan
+					slot := strconv.Itoa((worker % 32) + 1)
+					resp, out, e := rawDaemonRPC(sockPath, "net-plan", []string{"--id", fmt.Sprintf("plan-%d", worker), "--slot", slot}, netPlanInput)
+					if e != nil || !resp.OK {
+						errCh <- fmt.Errorf("worker %d net-plan: resp=%+v err=%v", worker, resp, e)
+						return
+					}
+					if _, e := firecracker.DecodeNetworkPlan(out); e != nil {
+						errCh <- fmt.Errorf("worker %d net-plan decode: %v", worker, e)
+						return
+					}
+				case 3: // forbidden verb
+					v := forbiddenVerbs[(worker+iter)%len(forbiddenVerbs)]
+					resp, _, e := rawDaemonRPC(sockPath, v, nil, nil)
+					if e != nil {
+						errCh <- fmt.Errorf("worker %d forbidden %s transport err: %v", worker, v, e)
+						return
+					}
+					wantErr := fmt.Sprintf("unknown verb %q", v)
+					if resp.OK || resp.Error != wantErr {
+						errCh <- fmt.Errorf("worker %d forbidden %s: got resp=%+v want %q", worker, v, resp, wantErr)
+						return
+					}
+				}
+			}
+		}(w)
+	}
+
+	close(startCh)
+	wg.Wait()
+	close(stopReload)
+	reloadWG.Wait()
+	close(reloadErrCh)
+	close(errCh)
+
+	for e := range reloadErrCh {
+		t.Fatal(e)
+	}
+	for e := range errCh {
+		t.Fatal(e)
+	}
+	if reloads.Load() < 2 {
+		t.Fatalf("expected at least one mid-flight policy reload (openAuth calls=%d)", reloads.Load())
+	}
+}
+
+func TestSlotIndexExternalMutations(t *testing.T) {
+	slotsDir := t.TempDir()
+	slotsFile, err := os.Open(slotsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &authority{
+		config:        testDaemonConfig(os.Geteuid()),
+		slots:         slotsFile,
+		slotFileCheck: allowSlotFile,
+	}
+	t.Cleanup(h.close)
+
+	// Populate initial slots via reserveSlot.
+	if err := h.reserveSlot(state{ID: "sbx-alpha", Index: 1}); err != nil {
+		t.Fatalf("reserveSlot 1: %v", err)
+	}
+	if err := h.reserveSlot(state{ID: "sbx-beta", Index: 2}); err != nil {
+		t.Fatalf("reserveSlot 2: %v", err)
+	}
+
+	// Verify O(1) lookup via withID and duplicate rejection via reserveSlot.
+	var gotSlot int
+	if err := h.withID("sbx-alpha", 0, func(s state) error {
+		gotSlot = s.Index
+		return nil
+	}); err != nil || gotSlot != 1 {
+		t.Fatalf("withID(sbx-alpha) = (slot=%d, err=%v), want (1, nil)", gotSlot, err)
+	}
+	if err := h.withID("sbx-beta", 0, func(s state) error {
+		gotSlot = s.Index
+		return nil
+	}); err != nil || gotSlot != 2 {
+		t.Fatalf("withID(sbx-beta) = (slot=%d, err=%v), want (2, nil)", gotSlot, err)
+	}
+	if err := h.withID("sbx-nonexistent", 0, func(state) error { return nil }); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("withID(nonexistent) = %v, want os.ErrNotExist", err)
+	}
+	if err := h.reserveSlot(state{ID: "sbx-alpha", Index: 3}); err == nil || !strings.Contains(err.Error(), "id already owns a slot") {
+		t.Fatalf("duplicate ID across slots got err=%v, want id already owns a slot", err)
+	}
+	if err := h.reserveSlot(state{ID: "sbx-gamma", Index: 1}); err == nil || !strings.Contains(err.Error(), "slot already reserved") {
+		t.Fatalf("duplicate slot got err=%v, want slot already reserved", err)
+	}
+
+	h.idxMu.Lock()
+	inotifyActive := h.idxInit && h.idxInotifyOpen
+	h.idxMu.Unlock()
+	if !inotifyActive {
+		t.Fatal("expected inotify-backed slotIndex to be initialized and open")
+	}
+
+	writeExternal := func(slot int, id string, viaRename bool) {
+		t.Helper()
+		raw, err := json.Marshal(state{ID: id, Index: slot})
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(slotsDir, stateName(slot))
+		if viaRename {
+			tmp := target + ".exttmp"
+			if err := os.WriteFile(tmp, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(tmp, target); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		if err := os.WriteFile(target, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	assertLookupAndWithID := func(id string, wantFound bool, wantSlot int) {
+		t.Helper()
+		slot, found, err := h.lookupSlotByID(id)
+		if err != nil {
+			t.Fatalf("lookupSlotByID(%q) error: %v", id, err)
+		}
+		if found != wantFound || (wantFound && slot != wantSlot) {
+			t.Fatalf("lookupSlotByID(%q) = (slot=%d, found=%v), want (slot=%d, found=%v)", id, slot, found, wantSlot, wantFound)
+		}
+		var seen int
+		err = h.withID(id, 0, func(s state) error {
+			seen = s.Index
+			return nil
+		})
+		if wantFound {
+			if err != nil || seen != wantSlot {
+				t.Fatalf("withID(%q) = (slot=%d, err=%v), want (slot=%d, nil)", id, seen, err, wantSlot)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("withID(%q) = %v, want os.ErrNotExist", id, err)
+		}
+	}
+
+	// Execute all external create, modify, and unlink mutations back-to-back with
+	// ZERO sleeps so they fall within the same coarse filesystem mtime tick.
+	// 1. External create via direct os.WriteFile.
+	writeExternal(10, "ext-write-created", false)
+	assertLookupAndWithID("ext-write-created", true, 10)
+
+	// 2. External create via os.Rename.
+	writeExternal(11, "ext-rename-created", true)
+	assertLookupAndWithID("ext-rename-created", true, 11)
+
+	// 3. External update of existing <n>.json to a new ID (both WriteFile and Rename).
+	writeExternal(10, "ext-write-updated", false)
+	assertLookupAndWithID("ext-write-created", false, 0)
+	assertLookupAndWithID("ext-write-updated", true, 10)
+
+	writeExternal(11, "ext-rename-updated", true)
+	assertLookupAndWithID("ext-rename-created", false, 0)
+	assertLookupAndWithID("ext-rename-updated", true, 11)
+
+	// 4. External unlink bypassing h.unlinkSlotState.
+	if err := os.Remove(filepath.Join(slotsDir, stateName(10))); err != nil {
+		t.Fatal(err)
+	}
+	assertLookupAndWithID("ext-write-updated", false, 0)
+
+	if err := os.Remove(filepath.Join(slotsDir, stateName(11))); err != nil {
+		t.Fatal(err)
+	}
+	assertLookupAndWithID("ext-rename-updated", false, 0)
+
+	// 5. Corrupt slot file must propagate errors persistently until cleaned up.
+	corruptPath := filepath.Join(slotsDir, stateName(12))
+	if err := os.WriteFile(corruptPath, []byte("{corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.lookupSlotByID("sbx-alpha"); err == nil {
+		t.Fatal("expected lookup error on corrupt slot file (1st call)")
+	}
+	if _, _, err := h.lookupSlotByID("sbx-alpha"); err == nil {
+		t.Fatal("expected lookup error on corrupt slot file (2nd call; must not mask)")
+	}
+	if err := os.Remove(corruptPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Recover cleanly, then inject a non-numeric bad.json while idxInit == true
+	// (forcing full rescan error path): two consecutive calls MUST both fail
+	// without masking the error behind stale idxInit=true maps.
+	assertLookupAndWithID("sbx-alpha", true, 1)
+	badNamePath := filepath.Join(slotsDir, "bad.json")
+	if err := os.WriteFile(badNamePath, []byte(`{"id":"x","slot":1}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.lookupSlotByID("sbx-alpha"); err == nil {
+		t.Fatal("expected lookup error on non-numeric bad.json (1st call)")
+	}
+	if _, _, err := h.lookupSlotByID("sbx-alpha"); err == nil {
+		t.Fatal("expected lookup error on non-numeric bad.json (2nd call; rescan failure masked error)")
+	}
+	if err := os.Remove(badNamePath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Original slots must remain intact after recovery.
+	assertLookupAndWithID("sbx-alpha", true, 1)
+	assertLookupAndWithID("sbx-beta", true, 2)
+}
+
+func TestPidfdReaper(t *testing.T) {
+	reaper, err := newPidfdReaper()
+	if err != nil {
+		t.Fatalf("newPidfdReaper: %v", err)
+	}
+	t.Cleanup(reaper.Close)
+
+	truePath, err := exec.LookPath("true")
+	if err != nil {
+		t.Fatalf("lookpath true: %v", err)
+	}
+	shPath, err := exec.LookPath("sh")
+	if err != nil {
+		t.Fatalf("lookpath sh: %v", err)
+	}
+
+	const count = 10
+	pids := make([]int, 0, count)
+	for i := range count {
+		var cmd *exec.Cmd
+		if i%2 == 0 {
+			cmd = exec.Command(truePath)
+		} else {
+			cmd = exec.Command(shPath, "-c", "sleep 0.02")
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start child %d: %v", i, err)
+		}
+		pid := cmd.Process.Pid
+		reaper.Watch(pid)
+		if err := cmd.Process.Release(); err != nil {
+			t.Fatalf("release child %d: %v", i, err)
+		}
+		pids = append(pids, pid)
+	}
+
+	// Every watched short-lived child MUST be reaped (no zombies left behind).
+	deadline := time.Now().Add(2 * time.Second)
+	for _, pid := range pids {
+		for {
+			err := unix.Kill(pid, 0)
+			if errors.Is(err, unix.ESRCH) {
+				break
+			}
+			if time.Now().After(deadline) {
+				stat, _ := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+				t.Fatalf("child pid %d was not reaped within 2s (kill err=%v, stat=%q)", pid, err, string(stat))
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	// Start a still-running child, watch it, then Close() the reaper.
+	// Close() MUST return cleanly WITHOUT signaling or killing the live child.
+	liveCmd := exec.Command(shPath, "-c", "sleep 30")
+	if err := liveCmd.Start(); err != nil {
+		t.Fatalf("start live child: %v", err)
+	}
+	livePID := liveCmd.Process.Pid
+	t.Cleanup(func() {
+		_ = unix.Kill(livePID, unix.SIGKILL)
+		for {
+			var ws unix.WaitStatus
+			_, werr := unix.Wait4(livePID, &ws, 0, nil)
+			if !errors.Is(werr, unix.EINTR) {
+				break
+			}
+		}
+	})
+	reaper.Watch(livePID)
+	if err := liveCmd.Process.Release(); err != nil {
+		t.Fatalf("release live child: %v", err)
+	}
+
+	closedCh := make(chan struct{})
+	go func() {
+		reaper.Close()
+		close(closedCh)
+	}()
+	select {
+	case <-closedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("reaper.Close() hung with a live watched child")
+	}
+
+	// Confirm the live child is still alive and NOT a zombie.
+	if err := unix.Kill(livePID, 0); err != nil {
+		t.Fatalf("reaper.Close() killed live child %d: %v", livePID, err)
+	}
+	statBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", livePID))
+	if err != nil {
+		t.Fatalf("read /proc/%d/stat after Close: %v", livePID, err)
+	}
+	if end := strings.LastIndexByte(string(statBytes), ')'); end >= 0 {
+		fields := strings.Fields(string(statBytes[end+1:]))
+		if len(fields) > 0 && fields[0] == "Z" {
+			t.Fatalf("live child %d became zombie after reaper.Close()", livePID)
+		}
+	}
+
+	// Idempotent second Close() and Watch() after Close() must not panic or race.
+	reaper.Close()
+	reaper.Watch(livePID)
+}
+
+func TestPartitionNamespaceRulesetKernelParity(t *testing.T) {
+	if _, err := exec.LookPath("nft"); err != nil {
+		t.Skip("nft not installed")
+	}
+	if _, err := exec.LookPath("unshare"); err != nil {
+		t.Skip("unshare not installed")
+	}
+	if os.Getenv("VMM_HELPER_TEST_RULESET_PARITY_USERNS") != "1" {
+		probe := exec.Command("unshare", "-Urn", "true")
+		probe.Env = append(os.Environ(), "LC_ALL=C")
+		if out, err := probe.CombinedOutput(); err != nil {
+			msg := string(out)
+			if strings.Contains(msg, "Operation not permitted") || (strings.Contains(msg, "uid_map") && strings.Contains(msg, "EPERM")) {
+				t.Skipf("unprivileged userns unavailable: %s", out)
+			}
+			t.Fatalf("userns prerequisite probe failed: %v\n%s", err, out)
+		}
+
+		cmd := exec.Command("unshare", "-Urn", os.Args[0], "-test.run=^TestPartitionNamespaceRulesetKernelParity$")
+		cmd.Env = append(os.Environ(), "VMM_HELPER_TEST_RULESET_PARITY_USERNS=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("userns ruleset parity test failed: %v\n%s", err, out)
+		}
+		return
+	}
+
+	inventory := []netip.Addr{netip.MustParseAddr("192.0.2.10")}
+	host, peer, err := addresses(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertParity := func(label string, cfg firecracker.JailConfig, req firecracker.NetworkRequest) {
+		t.Helper()
+		netPlan, err := prepareNetwork(cfg, 1, req, inventory)
+		if err != nil {
+			t.Fatalf("%s prepareNetwork: %v", label, err)
+		}
+		compiled, err := compileNetwork(cfg, 1, netPlan, inventory, []uint16{8080})
+		if err != nil {
+			t.Fatalf("%s compileNetwork: %v", label, err)
+		}
+		script, err := namespaceNATScript(compiled, host, peer, []portMapping{{host: 18080, guest: 8080}}, netPlan.HostStoragePorts, nil, netPlan.Policy)
+		if err != nil {
+			t.Fatalf("%s namespaceNATScript: %v", label, err)
+		}
+		if err := nft("flush ruleset\n" + script); err != nil {
+			t.Fatalf("%s install real namespace nft ruleset: %v", label, err)
+		}
+
+		slotState := state{ID: "sbx-parity", Index: 1, Policy: &netPlan.Policy}
+		now := time.Now
+
+		// Legacy 3x `nft -j list table ...` digest.
+		egressLegacyRaw, err := observeRawNFT("table", "inet", "cellglen_egress")
+		if err != nil {
+			t.Fatalf("%s legacy observe inet cellglen_egress: %v", label, err)
+		}
+		egressLegacyCanon, err := canonicalEgressTableNFT(egressLegacyRaw, slotState, nil, now)
+		if err != nil {
+			t.Fatalf("%s legacy canonicalEgressTableNFT: %v", label, err)
+		}
+		arpLegacyCanon, err := observeNFT("table", "arp", "cellglen_egress")
+		if err != nil {
+			t.Fatalf("%s legacy observe arp cellglen_egress: %v", label, err)
+		}
+		vmmLegacyCanon, err := observeNFT("table", "inet", "cellglen_vmm")
+		if err != nil {
+			t.Fatalf("%s legacy observe inet cellglen_vmm: %v", label, err)
+		}
+		legacySum := sha256.New()
+		for _, part := range [][]byte{egressLegacyCanon, arpLegacyCanon, vmmLegacyCanon} {
+			legacySum.Write(part)
+			legacySum.Write([]byte{0})
+		}
+		legacyDigest := hex.EncodeToString(legacySum.Sum(nil))
+
+		// New single `nft -j list ruleset` + partitionNamespaceRuleset digest.
+		rulesetRaw, err := observeRawRuleset()
+		if err != nil {
+			t.Fatalf("%s observe ruleset: %v", label, err)
+		}
+		egressPart, arpPart, vmmPart, err := partitionNamespaceRuleset(rulesetRaw)
+		if err != nil {
+			t.Fatalf("%s partitionNamespaceRuleset: %v", label, err)
+		}
+		egressNewCanon, err := canonicalEgressTableNFT(egressPart, slotState, nil, now)
+		if err != nil {
+			t.Fatalf("%s new canonicalEgressTableNFT: %v", label, err)
+		}
+		arpNewCanon, err := canonicalNFT(arpPart)
+		if err != nil {
+			t.Fatalf("%s new canonicalNFT(arp): %v", label, err)
+		}
+		vmmNewCanon, err := canonicalNFT(vmmPart)
+		if err != nil {
+			t.Fatalf("%s new canonicalNFT(vmm): %v", label, err)
+		}
+		newSum := sha256.New()
+		for _, part := range [][]byte{egressNewCanon, arpNewCanon, vmmNewCanon} {
+			newSum.Write(part)
+			newSum.Write([]byte{0})
+		}
+		newDigest := hex.EncodeToString(newSum.Sum(nil))
+
+		if !bytes.Equal(egressNewCanon, egressLegacyCanon) {
+			t.Fatalf("%s inet cellglen_egress canonical bytes diverged", label)
+		}
+		if !bytes.Equal(arpNewCanon, arpLegacyCanon) {
+			t.Fatalf("%s arp cellglen_egress canonical bytes diverged", label)
+		}
+		if !bytes.Equal(vmmNewCanon, vmmLegacyCanon) {
+			t.Fatalf("%s inet cellglen_vmm canonical bytes diverged", label)
+		}
+		if newDigest != legacyDigest {
+			t.Fatalf("%s SHA-256 digest mismatch: single-ruleset=%s legacy-3x=%s", label, newDigest, legacyDigest)
+		}
+	}
+
+	// 1. Numeric-only egress policy parity.
+	numCfg := networkConfig()
+	numCfg.Egress.Mode = egress.Allow
+	numCfg.Egress.Infrastructure = []egress.Rule{
+		endpointRule("172.30.0.1", 8443),
+		endpointRule("127.0.0.1", 8443),
+	}
+	assertParity("numeric", numCfg, firecracker.NetworkRequest{
+		Request: egress.Request{Internet: new(true)},
+		Storage: []firecracker.StorageEndpoint{{Address: "host", Port: 8443}},
+	})
+
+	// 2. Domain-bearing egress policy parity (dynamic timeout sets + counters + NAT).
+	domCfg := networkConfig()
+	domCfg.Egress.Mode = egress.Allowlist
+	domCfg.Egress.DNSServers = []netip.Addr{netip.MustParseAddr("192.0.2.53")}
+	domCfg.Egress.Domains = []egress.DomainRule{
+		{
+			Domain:   "*.example.com",
+			Protocol: egress.TCP,
+			Ports:    []egress.PortRange{{443, 443}},
+		},
+	}
+	domCfg.Egress.Infrastructure = []egress.Rule{
+		endpointRule("172.30.0.1", 8443),
+		endpointRule("127.0.0.1", 8443),
+	}
+	assertParity("domain", domCfg, firecracker.NetworkRequest{
+		Request: egress.Request{
+			Internet:     new(true),
+			AllowDomains: []string{"api.example.com"},
+		},
+		Storage: []firecracker.StorageEndpoint{{Address: "host", Port: 8443}},
+	})
+
+	// 3. Inject a rogue 4th table and assert partitionNamespaceRuleset rejects it.
+	if err := nft("add table ip rogue\n"); err != nil {
+		t.Fatalf("inject rogue table: %v", err)
+	}
+	rogueRaw, err := observeRawRuleset()
+	if err != nil {
+		t.Fatalf("observe ruleset with rogue table: %v", err)
+	}
+	if _, _, _, err := partitionNamespaceRuleset(rogueRaw); err == nil || err.Error() != "installed network policy mismatch" {
+		t.Fatalf("rogue 4th table got err=%v, want \"installed network policy mismatch\"", err)
+	}
+
+	// 4. Clean up rogue table and verify missing managed table is rejected.
+	if err := nft("delete table ip rogue\ndelete table arp cellglen_egress\n"); err != nil {
+		t.Fatalf("delete rogue and arp tables: %v", err)
+	}
+	incompleteRaw, err := observeRawRuleset()
+	if err != nil {
+		t.Fatalf("observe incomplete ruleset: %v", err)
+	}
+	if _, _, _, err := partitionNamespaceRuleset(incompleteRaw); err == nil || err.Error() != "nft projection inspection unavailable" {
+		t.Fatalf("missing managed table got err=%v, want \"nft projection inspection unavailable\"", err)
+	}
+
+	// 5. Verify aggregate ruleset budget accepts up to 6 MiB and rejects > 6 MiB.
+	if _, _, _, err := partitionNamespaceRuleset(make([]byte, maxNFTRulesetBytes+1)); err == nil || err.Error() != "nft observation exceeds bounds" {
+		t.Fatalf("oversized ruleset got err=%v, want nft observation exceeds bounds", err)
+	}
+}
