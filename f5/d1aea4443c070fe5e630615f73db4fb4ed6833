@@ -1,0 +1,99 @@
+internal/checkpointstore/archive_coalesce.go
+  s_0b45d60c0cefeb::t_3d52a73d1ee1e7 1-309
+internal/checkpointstore/archive_codec_test.go
+  s_0b45d60c0cefeb::t_7193030f2ca0d5 1-367
+internal/checkpointstore/archive_format.go
+  s_0b45d60c0cefeb::t_5093c1d501826a 1-192
+internal/checkpointstore/archive_sparse.go
+  s_0b45d60c0cefeb::t_ba0f963b2b79a4 1-145
+internal/checkpointstore/archive_write.go
+  s_0b45d60c0cefeb::t_e1b7675f3c8fc2 1-319
+internal/checkpointstore/expected_receipt.go
+  s_0b45d60c0cefeb::t_de998d433d87ac 9-18,21-48,50-58,61,63
+internal/checkpointstore/filesystem.go
+  s_0b45d60c0cefeb::t_d89bfd9b03abb9 177-178,181,183-195,198-203,209-212,216,226-229,232-259,262-275,293-296,299,306-308
+internal/checkpointstore/gc.go
+  s_0b45d60c0cefeb::t_f66145d4f9a356 1-370
+internal/checkpointstore/gc_test.go
+  s_0b45d60c0cefeb::t_379d98e5b16c03 1-380
+internal/checkpointstore/lifecycle.go
+  s_0b45d60c0cefeb::t_2bd6d455451510 1-374
+internal/checkpointstore/multipart_test.go
+  s_0b45d60c0cefeb::t_4a0f3df696b53f 11,13,22-24,58,60,68,153,164,171-208
+internal/checkpointstore/pin_test.go
+  s_0b45d60c0cefeb::t_481dcc07491a6b 1-296
+internal/checkpointstore/reader.go
+  s_0b45d60c0cefeb::t_73741a20982dbc 55-69,72-80,89-92,97-105,111-140
+internal/checkpointstore/store_test.go
+  s_0b45d60c0cefeb::t_096ecc5e664e7d 9,19,25,37-43,50,61-62,85,87-88,91-94,97-114,121-132,139,144-147,163,175,187-189,198-203,208-315,480-505
+internal/checkpointstore/types.go
+  s_0b45d60c0cefeb::t_0e69e3e251f522 1,170-175,177-181,192-202,213-214
+internal/checkpointstore/v2_integrity_test.go
+  s_0b45d60c0cefeb::t_16069dd37de167 1-262
+internal/checkpointstore/v2_test.go
+  s_0b45d60c0cefeb::t_163265238baa96 1-246
+internal/cli/checkpoint_test.go
+  s_0b45d60c0cefeb::t_83f2ff895ff621 1-344
+internal/cli/cli.go
+  s_0b45d60c0cefeb::t_9588576f1df993 215-216,225-227
+internal/cli/help.go
+  s_0b45d60c0cefeb::t_3981ceb9758039 26,624,630-632,638-639,644-685,921-923
+internal/cli/lifecycle.go
+  s_0b45d60c0cefeb::t_c9c6be2f1890d5 112,119,137,444-478,549,623,934-939,953,969-971,1051
+internal/cli/outcome.go
+  s_0b45d60c0cefeb::t_9a89996885728b 64-71
+internal/cli/output.go
+  s_0b45d60c0cefeb::t_4760853475c04d 11-12,70-77,143-186
+internal/nodeagent/checkpoint_fixture_test.go
+  s_0b45d60c0cefeb::t_f4b5fcf04c2914 9,39,43-44,46-53,55-56
+internal/nodeagent/checkpoint_incremental_test.go
+  s_0b45d60c0cefeb::t_0950747e53fdaf 1-261
+internal/nodeagent/checkpoint_protocol.go
+  s_0b45d60c0cefeb::t_101ac5f07e66ce 28-36
+internal/nodeagent/checkpoint_publish.go
+  s_0b45d60c0cefeb::t_f5fe47b91cdbb8 16-64,87,194-211,259,276-281,291
+internal/nodeagent/checkpoint_receipt.go
+  s_0b45d60c0cefeb::t_4a3e22e1077730 18,95
+internal/nodeagent/checkpointtest/s3.go
+  s_0b45d60c0cefeb::t_2fd587e17e6585 1-197
+internal/nodeagent/remote_suspension_codec.go
+  s_0b45d60c0cefeb::t_c90dfcc3b4aadd 158
+internal/nodeagent/remote_suspension_codec_test.go
+  s_0b45d60c0cefeb::t_2d8a728008930f 109-115,121
+internal/nodeagent/remote_suspension_test.go
+  s_0b45d60c0cefeb::t_24b48d0b0c55e3 241-245,254,293,296-297,371-373,426-522,633-639,856-861,864-866
+internal/nodeagent/suspension_backing.go
+  s_0b45d60c0cefeb::t_f56cd61b7f00b4 13,96,441
+internal/server/checkpoints.go
+  s_0b45d60c0cefeb::t_ff281043597235 5-10,18-19,22,24,28-116,170,204-211,299,304,313-340,346-347,355
+internal/server/checkpoints_test.go
+  s_0b45d60c0cefeb::t_9c6a4dcd377903 8,12,17-22,42,79,86-92,120-128,155-173,184,186,198,200-202,261-482
+internal/server/server.go
+  s_0b45d60c0cefeb::t_f9a3edde6cac43 12,21-29,40,75-80
+internal/worker/fc_checkpoint.go
+  s_0b45d60c0cefeb::t_952d740edf4579 21-22,205-217,220,224,227,231,236,238-239,245,258,262,266,272,277,281,284,338-361,365-374,377-378,381,385-389,400-405,408-411,415-421,424-430,432,434-435,439-443,445-447,449-464,468-478
+internal/worker/fc_checkpoint_archive.go
+  s_0b45d60c0cefeb::t_27448b676a7943 22-24,26,60-61,64-68,70-71,73,79,84-86,91,140
+internal/worker/fc_diff_checkpoint_test.go
+  s_0b45d60c0cefeb::t_e9e38538721e61 1-113
+internal/worker/fc_diff_snapshot.go
+  s_0b45d60c0cefeb::t_2060d4a484e29c 16,385,703,731,805
+internal/worker/fc_snapshot.go
+  s_0b45d60c0cefeb::t_2b8965a355610a 103,116-122,186
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f5d1aea4443c070fe5e630615f73db4fb4ed6833",
+  "prompts": {},
+  "sessions": {
+    "s_0b45d60c0cefeb": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "c7f2f24b-7aa7-4cd4-bf4c-57981fe1e54c",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
