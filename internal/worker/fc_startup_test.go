@@ -309,9 +309,21 @@ func fcStartupNetwork(t *testing.T, bin string, policy egress.Captured) {
 	t.Setenv("N1_PLAN", string(planJSON))
 	t.Setenv("N1_NETWORK", string(resultJSON))
 	for name, script := range map[string]string{
-		"sudo":   "#!/bin/sh\n[ \"$1\" = -n ] || exit 1\nshift\nexec \"$@\"\n",
-		"cp":     "#!/bin/sh\nshift\nexec /bin/cp \"$@\"\n",
-		"helper": "#!/bin/sh\ncase $1 in\nnet-plan) cat >/dev/null; printf '%s' \"$N1_PLAN\";;\nnet-up) cat >/dev/null; printf '%s' \"$N1_NETWORK\";;\nstatus) printf '%s' '{\"slot\":1}';;\nnet-down) exit 0;;\n*) exit 1;;\nesac\n",
+		"sudo": "#!/bin/sh\n[ \"$1\" = -n ] || exit 1\nshift\nexec \"$@\"\n",
+		"cp":   "#!/bin/sh\nshift\nexec /bin/cp \"$@\"\n",
+		"helper": `#!/bin/sh
+slot=$5
+case $1 in
+net-plan) cat >/dev/null; printf '%s' "$N1_PLAN";;
+net-up)
+	cat >/dev/null
+	printf '%s\n' "$N1_NETWORK" | sed "s/cgvm-1/cgvm-$slot/;s/\"slot\":1/\"slot\":$slot/"
+	;;
+status) printf '{"slot":%s}' "$slot";;
+net-down) exit 0;;
+*) exit 1;;
+esac
+`,
 	} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0700); err != nil {
 			t.Fatal(err)
@@ -619,7 +631,7 @@ func TestReserveNetworkCachesAndReleasesSlotsAndRemovePassesSlot(t *testing.T) {
 		}
 	}
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
-	f := &Firecracker{driver: driver, w: &Worker{resources: nRes, config: Config{Home: home, Helper: filepath.Join(binDir, "helper")}}}
+	f := &Firecracker{driver: driver, maxSlots: 4, w: &Worker{resources: nRes, config: Config{Home: home, Helper: filepath.Join(binDir, "helper")}}}
 
 	n2, err := f.reserveNetwork("sb-two")
 	if err != nil || n2.Index != 2 {
@@ -636,9 +648,41 @@ func TestReserveNetworkCachesAndReleasesSlotsAndRemovePassesSlot(t *testing.T) {
 	if driver.killSlotCalls != 1 || driver.lastSlot != 2 || driver.kills != 0 {
 		t.Fatalf("Remove did not route through KillSlot(slot=2): slotCalls=%d lastSlot=%d fallbackKills=%d", driver.killSlotCalls, driver.lastSlot, driver.kills)
 	}
-	// Next reservation must immediately reuse released slot 2 without rescanning.
-	nReuse, err := f.reserveNetwork("sb-reuse")
-	if err != nil || nReuse.Index != 2 {
-		t.Fatalf("reserve after release: %+v %v (want index 2)", nReuse, err)
+	if _, taken := f.netUsed[2]; taken {
+		t.Fatal("Remove retained slot 2 in the reservation cache")
+	}
+	// Only exhaustion should discover the external release of slot 1.
+	if err := os.Remove(f.netPath("preexisting")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		id   string
+		want int
+	}{{"sb-reuse", 4}, {"sb-wrap", 2}, {"sb-rescan", 1}} {
+		if n, err := f.reserveNetwork(tc.id); err != nil || n.Index != tc.want {
+			t.Fatalf("reserve %s: %+v %v (want index %d)", tc.id, n, err, tc.want)
+		}
+	}
+	if _, err := f.reserveNetwork("sb-full"); err == nil || err.Error() != "Firecracker network indices exhausted" {
+		t.Fatalf("reserve beyond slot limit: %v", err)
+	}
+}
+
+func TestReserveNetworkRotatesSlots(t *testing.T) {
+	home := t.TempDir()
+	if err := os.Mkdir(filepath.Join(home, "networks"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f := &Firecracker{w: &Worker{config: Config{Home: home}}, maxSlots: 3}
+	for k, want := range []int{1, 2, 3, 1, 2, 3, 1} {
+		id := fmt.Sprintf("sb-%d", k)
+		n, err := f.reserveNetwork(id)
+		if err != nil || n.Index != want {
+			t.Fatalf("reserve %s: %+v %v (want index %d)", id, n, err, want)
+		}
+		if err := os.Remove(f.netPath(id)); err != nil {
+			t.Fatal(err)
+		}
+		f.releaseNetworkIndex(id, n.Index)
 	}
 }

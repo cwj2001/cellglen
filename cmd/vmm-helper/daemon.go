@@ -22,8 +22,8 @@ import (
 
 const (
 	daemonMaxConcurrentRPCs = 256
-	daemonReadTimeout       = 5 * time.Second
-	daemonWriteTimeout      = 5 * time.Second
+	daemonReadTimeout       = 15 * time.Second
+	daemonWriteTimeout      = 15 * time.Second
 	daemonShutdownTimeout   = 15 * time.Second
 )
 

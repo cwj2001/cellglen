@@ -28,11 +28,11 @@ type forwardPeerEngine struct {
 }
 
 func (e *forwardPeerEngine) DirectPeerAddr(id string) (netip.Addr, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	if id != e.id {
 		return netip.Addr{}, errors.New("unexpected sandbox in peer lookup")
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	return e.resolve()
 }
 
@@ -198,5 +198,95 @@ func TestDirectPeerForwarding(t *testing.T) {
 	}
 	if calls.Load() != 4 {
 		t.Fatalf("guest received %d requests, want 4 authorized forwards", calls.Load())
+	}
+}
+
+func TestDirectPeerSlotReuseNeverPoolsAcrossSandboxes(t *testing.T) {
+	const path = "/process.Process/Start"
+	peer := netip.MustParseAddr("10.200.0.3")
+	host := netip.AddrPortFrom(peer, core.EnvdPort).String()
+	h := peerAdmissionHarness(t)
+	engine := &forwardPeerEngine{admissionPeerEngine: admissionPeerEngine{h.engine}}
+	engine.setPeer(peer, nil)
+	a, err := New(h.cfg, engine, h.resources)
+	mustOK(t, err)
+	h.agent = a
+
+	var current atomic.Pointer[httptest.Server]
+	var dials atomic.Int32
+	dial := a.guestTransport.DialContext
+	a.guestTransport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != host {
+			return nil, fmt.Errorf("unexpected guest dial address %q", addr)
+		}
+		dials.Add(1)
+		return dial(ctx, network, current.Load().Listener.Addr().String())
+	}
+
+	for k := 1; k <= 20; k++ {
+		name := fmt.Sprintf("sbx-%d", k)
+		q := h.request()
+		q.OperationID = name
+		q.ID, err = core.ExecutionIDForOperation(a.routeTag, false, name)
+		mustOK(t, err)
+		engine.mu.Lock()
+		engine.id = q.ID
+		engine.mu.Unlock()
+		i, err := a.Create(t.Context(), q)
+		mustOK(t, err)
+
+		var calls atomic.Int32
+		guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.RequestURI != path || r.Header.Get("X-Access-Token") != i.AccessToken {
+				t.Errorf("%s: unexpected guest request", name)
+			}
+			if calls.Add(1) == 1 {
+				io.WriteString(w, name)
+				return
+			}
+			// After the second reply, simulate net-down without a FIN or RST.
+			// Even one byte on this retired connection is a cross-sandbox write.
+			conn, buf, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			done := make(chan struct{})
+			defer close(done)
+			t.Cleanup(func() { conn.Close(); <-done })
+			if _, err := fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(name), name); err != nil {
+				t.Error(err)
+				return
+			}
+			if _, err := buf.ReadByte(); err == nil {
+				t.Errorf("received data on retired %s connection", name)
+				_ = conn.(*net.TCPConn).SetLinger(0)
+				_ = conn.Close()
+			}
+		}))
+		t.Cleanup(guest.Close)
+		current.Store(guest)
+		target, local, err := a.DataTarget(t.Context(), i.ID, i.AccessToken, core.EnvdPort)
+		mustOK(t, err)
+		client := http.Client{Transport: local, Timeout: 2 * time.Second}
+		for range 2 {
+			resp, err := client.Post(target.String()+path, "application/json", nil)
+			mustOK(t, err)
+			body, err := io.ReadAll(resp.Body)
+			mustOK(t, resp.Body.Close())
+			mustOK(t, err)
+			if resp.StatusCode != http.StatusOK || string(body) != name {
+				t.Fatalf("%s: got %d %q", name, resp.StatusCode, body)
+			}
+			if got := dials.Load(); got != int32(k) {
+				t.Fatalf("%s: got %d total dials, want %d (one per sandbox)", name, got, k)
+			}
+		}
+		mustOK(t, a.Remove(t.Context(), i.ID))
+	}
+	a.guestTransport.mu.RLock()
+	defer a.guestTransport.mu.RUnlock()
+	if n := len(a.guestTransport.sandboxes); n != 0 {
+		t.Fatalf("%d sandbox transports left after removal", n)
 	}
 }

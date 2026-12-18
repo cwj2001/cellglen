@@ -141,6 +141,7 @@ func testWarmPool(h *authority, watermark int) *netnsPool {
 	h.netnsPool = newNetnsPool(h, func() (io.Closer, error) {
 		return unprivLockPolicy(filepath.Join(h.slots.Name(), "policy"), false)
 	}, watermark, time.Hour)
+	h.netnsPool.quietWindow = 0
 	return h.netnsPool
 }
 
@@ -197,6 +198,42 @@ func TestWarmPoolRefillAndDrain(t *testing.T) {
 		if !p.IsDrained() || p.Len() != 0 || f.ns[3] != 99 || !f.links[4] || f.ns[5] != 1 {
 			t.Fatal("drain crossed custody or left warm entries")
 		}
+	})
+}
+
+func TestWarmPoolQuietWindowAndCursor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, f := slotNetworkFixture(t)
+		p := testWarmPool(h, 2)
+		p.quietWindow = 150 * time.Millisecond
+		p.Start()
+		defer p.Close()
+		synctest.Wait()
+		f.checkEvents(t, "create:1", "baseline", "create:2", "baseline")
+
+		// Keep up active across the claim and let slot 3 be the latest request.
+		endFirst := p.BeginUp(1)
+		if _, ok := p.Claim(1); !ok {
+			t.Fatal("slot 1 was not warm")
+		}
+		endUp := p.BeginUp(3)
+		endFirst()
+		p.Notify()
+		synctest.Wait()
+		f.checkEvents(t)
+		time.Sleep(p.quietWindow)
+		synctest.Wait()
+		f.checkEvents(t)
+
+		endUp()
+		synctest.Wait()
+		f.checkEvents(t)
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		f.checkEvents(t)
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+		f.checkEvents(t, "create:4", "baseline")
 	})
 }
 

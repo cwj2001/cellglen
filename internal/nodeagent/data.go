@@ -209,7 +209,7 @@ func (t *localDataTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 	if selected.GuestPort == core.EnvdPort {
 		out.Header.Set("X-Access-Token", i.AccessToken)
 	}
-	response, err := t.agent.guestTransport.RoundTrip(out)
+	response, err := t.agent.guestTransport.RoundTripFor(t.id, out)
 	if err != nil {
 		return nil, err
 	}

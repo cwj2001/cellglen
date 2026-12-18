@@ -91,18 +91,18 @@ func TestInternalHTTPIdlePools(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name    string
-		tr      *http.Transport
-		perHost int
+		name  string
+		tr    *http.Transport
+		total int
 	}{
-		{"mTLS", client, 64},
-		{"forwarding", newGuestTransport(0).Transport, 32},
+		{"mTLS", client, 128},
+		{"forwarding", newGuestTransport(0).Transport, 1024},
 	} {
 		if idle := tc.tr.IdleConnTimeout; idle != 30*time.Second || idle >= server.IdleTimeout {
 			t.Errorf("%s idle timeout = %v, want 30s below server timeout %v", tc.name, idle, server.IdleTimeout)
 		}
-		if tc.tr.MaxIdleConns != 128 || tc.tr.MaxIdleConnsPerHost != tc.perHost {
-			t.Errorf("%s idle pool = %d total, %d per host; want 128 and %d", tc.name, tc.tr.MaxIdleConns, tc.tr.MaxIdleConnsPerHost, tc.perHost)
+		if tc.tr.MaxIdleConns != tc.total || tc.tr.MaxIdleConnsPerHost != 64 {
+			t.Errorf("%s idle pool = %d total, %d per host; want %d and 64", tc.name, tc.tr.MaxIdleConns, tc.tr.MaxIdleConnsPerHost, tc.total)
 		}
 	}
 }
