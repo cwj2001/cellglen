@@ -19,6 +19,7 @@ const (
 	defaultTeardownWorkers    = 4
 	defaultTeardownQueue      = 256
 	defaultWarmRefillInterval = time.Second
+	defaultWarmQuietWindow    = 150 * time.Millisecond
 	warmPoolEnvVar            = "CELLGLEN_VMM_HELPER_WARM_POOL"
 )
 
@@ -173,13 +174,18 @@ type warmEntry struct {
 // Only fresh, never-claimed namespaces belong here. Claim permanently
 // transfers ownership to up; down always destroys the network.
 type netnsPool struct {
-	h          *authority
-	lockPolicy func() (io.Closer, error)
-	watermark  int
-	interval   time.Duration
-	wake       chan struct{}
-	stop       chan struct{}
-	refillDone chan struct{}
+	h           *authority
+	lockPolicy  func() (io.Closer, error)
+	watermark   int
+	interval    time.Duration
+	quietWindow time.Duration
+	epoch       time.Time
+	activeUp    atomic.Int32
+	lastUpDone  atomic.Int64
+	lastSlot    atomic.Int64
+	wake        chan struct{}
+	stop        chan struct{}
+	refillDone  chan struct{}
 
 	mu        sync.Mutex
 	warm      map[int]warmEntry
@@ -195,6 +201,7 @@ func newNetnsPool(h *authority, lockPolicy func() (io.Closer, error), watermark 
 	}
 	return &netnsPool{
 		h: h, lockPolicy: lockPolicy, watermark: watermark, interval: interval,
+		quietWindow: defaultWarmQuietWindow, epoch: time.Now(),
 		wake: make(chan struct{}, 1), stop: make(chan struct{}), refillDone: make(chan struct{}),
 		warm: make(map[int]warmEntry),
 	}
@@ -223,9 +230,49 @@ func (p *netnsPool) Notify() {
 	}
 }
 
+// Zero is reserved for a pool that has not completed any net-up yet.
+func (p *netnsPool) monoMark() int64 { return time.Since(p.epoch).Nanoseconds() + 1 }
+
+func (p *netnsPool) BeginUp(slot int) func() {
+	if p == nil {
+		return func() {}
+	}
+	if slot > 0 {
+		p.lastSlot.Store(int64(slot))
+	}
+	p.activeUp.Add(1)
+	return sync.OnceFunc(func() {
+		p.lastUpDone.Store(p.monoMark())
+		if p.activeUp.Add(-1) == 0 {
+			p.Notify()
+		}
+	})
+}
+
+func (p *netnsPool) quietRemaining() (wait time.Duration, busy bool) {
+	if p.activeUp.Load() > 0 {
+		return 0, true
+	}
+	if p.quietWindow <= 0 {
+		return 0, false
+	}
+	last := p.lastUpDone.Load()
+	if last == 0 {
+		return 0, false
+	}
+	elapsed := time.Duration(p.monoMark() - last)
+	if elapsed < p.quietWindow {
+		return p.quietWindow - elapsed, true
+	}
+	return 0, false
+}
+
 func (p *netnsPool) Claim(slot int) (warmEntry, bool) {
 	if p == nil {
 		return warmEntry{}, false
+	}
+	if slot > 0 {
+		p.lastSlot.Store(int64(slot))
 	}
 	p.mu.Lock()
 	entry, ok := p.warm[slot]
@@ -266,17 +313,30 @@ func (p *netnsPool) isStopped() bool {
 
 func (p *netnsPool) refillLoop() {
 	defer close(p.refillDone)
-	p.refillOnce()
 	ticker := time.NewTicker(p.interval)
 	defer ticker.Stop()
+	var quietTimer *time.Timer
+	var quietCh <-chan time.Time
+	stopQuiet := func() {
+		if quietTimer != nil {
+			quietTimer.Stop()
+			quietTimer, quietCh = nil, nil
+		}
+	}
+	defer stopQuiet()
 	for {
+		stopQuiet()
+		if wait := p.refillOnce(); wait > 0 {
+			quietTimer = time.NewTimer(wait)
+			quietCh = quietTimer.C
+		}
 		select {
 		case <-p.stop:
 			return
 		case <-p.wake:
+		case <-quietCh:
 		case <-ticker.C:
 		}
-		p.refillOnce()
 	}
 }
 
@@ -303,28 +363,41 @@ func (h *authority) slotStateAbsent(n int) bool {
 	return unix.Fstatat(int(h.slots.Fd()), stateName(n), &st, unix.AT_SYMLINK_NOFOLLOW) == unix.ENOENT
 }
 
-func (p *netnsPool) refillOnce() {
+func (p *netnsPool) refillOnce() time.Duration {
 	p.mu.Lock()
 	idle := p.closed || len(p.warm) >= p.watermark
 	p.mu.Unlock()
 	if idle {
-		return
+		return 0
+	}
+	if wait, busy := p.quietRemaining(); busy {
+		return wait
+	}
+	total := p.h.config.Slots
+	if total <= 0 {
+		return 0
 	}
 	occupied, err := p.h.occupiedSlots()
 	if err != nil {
-		return
+		return 0
 	}
-	for n := 1; n <= p.h.config.Slots; n++ {
+	start := int(p.lastSlot.Load())%total + 1
+	for offset := range total {
+		n := ((start - 1 + offset) % total) + 1
 		if p.isStopped() || p.Len() >= p.watermark {
-			return
+			return 0
+		}
+		if wait, busy := p.quietRemaining(); busy {
+			return wait
 		}
 		if occupied[n] || p.hasWarm(n) || p.h.teardown.IsInFlight(n) {
 			continue
 		}
 		if _, stopPass := p.warmOne(n); stopPass {
-			return
+			return 0
 		}
 	}
+	return 0
 }
 
 func (p *netnsPool) warmOne(n int) (warmed, stopPass bool) {

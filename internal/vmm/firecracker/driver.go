@@ -306,6 +306,11 @@ func (d *Driver) call(ctx context.Context, id, method, path string, body any, wa
 	return out, nil
 }
 
+// Reaping between open and read of /proc/<pid>/stat can return ESRCH.
+func isProcStatGone(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH)
+}
+
 // ProcessIdentity reads the kernel process start time, preventing PID reuse errors.
 func ProcessIdentity(pid int) (RunIdentity, bool, error) {
 	// Pin the group before reading its identity. Reading stat first could pair
@@ -319,7 +324,7 @@ func ProcessIdentity(pid int) (RunIdentity, bool, error) {
 	}
 	defer unix.Close(fd)
 	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-	if errors.Is(err, os.ErrNotExist) {
+	if isProcStatGone(err) {
 		return RunIdentity{}, false, nil
 	}
 	if err != nil {

@@ -36,6 +36,18 @@ func testDriver(t *testing.T) Driver {
 	t.Setenv("TEST_LIST", `[]`)
 	return Driver{Root: t.TempDir(), Helper: filepath.Join(dir, "helper")}
 }
+
+func TestIsProcStatGone(t *testing.T) {
+	for _, err := range []error{os.ErrNotExist, unix.ESRCH} {
+		if !isProcStatGone(&os.PathError{Op: "read", Path: "/proc/123/stat", Err: err}) {
+			t.Errorf("proc stat error %v did not identify an exited process", err)
+		}
+	}
+	if isProcStatGone(unix.EACCES) {
+		t.Fatal("unreadable proc stat treated as an exited process")
+	}
+}
+
 func TestIdentityAndHelperStatus(t *testing.T) {
 	r, alive, err := ProcessIdentity(os.Getpid())
 	if err != nil || !alive || r.StartTicks == 0 {

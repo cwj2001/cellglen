@@ -635,6 +635,57 @@ func TestDaemonServerReloadsOnArtifactReplacement(t *testing.T) {
 	}
 }
 
+func TestDaemonServerNetDownBurst(t *testing.T) {
+	if os.Getegid() == 0 {
+		t.Skip("test expects non-zero GID peer")
+	}
+	const burst = 128
+	policyPath := filepath.Join(t.TempDir(), "policy.json")
+	atomicWriteFile(t, policyPath, []byte(`{"gen":1}`))
+	slots := t.TempDir()
+	f := newFakeSlotNetwork()
+	for n := 1; n <= burst; n++ {
+		data, err := json.Marshal(state{ID: fmt.Sprintf("sbx-%d", n), Index: n})
+		if err != nil {
+			t.Fatal(err)
+		}
+		atomicWriteFile(t, filepath.Join(slots, stateName(n)), data)
+		f.ns[n], f.links[n] = uint64(n), true
+	}
+
+	srv := newDaemonServer(filepath.Join(shortSocketDir(t), "d.sock"), policyPath, nil)
+	srv.chownSocket = nil
+	srv.lockPolicy = func(path string) (io.Closer, error) { return unprivLockPolicy(path, false) }
+	srv.openAuth = func(*pidfdReaper) (*authority, error) {
+		h, err := f.open(slots)
+		if err != nil {
+			return nil, err
+		}
+		h.config.Slots = burst
+		return h, nil
+	}
+	srv.teardown = newAsyncTeardown(defaultTeardownWorkers, defaultTeardownQueue)
+	sock := startTestDaemonServer(t, srv)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for n := 1; n <= burst; n++ {
+		wg.Go(func() {
+			<-start
+			slot := strconv.Itoa(n)
+			resp, _, err := rawDaemonRPC(sock, "net-down", []string{"--id", "sbx-" + slot, "--slot", slot}, nil)
+			if err != nil || !resp.OK {
+				t.Errorf("net-down slot %d: %+v, %v", n, resp, err)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	srv.teardown.Close(0)
+	if len(f.ns) != 0 || len(f.links) != 0 {
+		t.Fatalf("burst left %d namespaces and %d links", len(f.ns), len(f.links))
+	}
+}
+
 func TestDaemonServerStressReload(t *testing.T) {
 	if os.Getegid() == 0 {
 		t.Skip("test expects non-zero GID peer")

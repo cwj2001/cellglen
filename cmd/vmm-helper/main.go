@@ -483,6 +483,7 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 	if err != nil {
 		return err
 	}
+	defer h.netnsPool.BeginUp(n)()
 	h.teardown.WaitSlot(n)
 	inventory, err := h.listHostAddresses()
 	if err != nil {

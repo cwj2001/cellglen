@@ -65,8 +65,8 @@ func NewSlotPeerHTTPTransport() *http.Transport {
 	return &http.Transport{
 		Proxy:               nil,
 		DialContext:         SlotPeerDialContext(nil),
-		MaxIdleConns:        128,
-		MaxIdleConnsPerHost: 32,
+		MaxIdleConns:        1024,
+		MaxIdleConnsPerHost: 64,
 		IdleConnTimeout:     30 * time.Second,
 	}
 }

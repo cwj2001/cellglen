@@ -94,6 +94,7 @@ func (a *Agent) canAllocatePortsLocked(count int) bool {
 
 func (a *Agent) releaseAdmission(id, kind string) {
 	if kind == "instance" {
+		a.guestTransport.Evict(id)
 		a.retireEgressAuditBindingLocked(id)
 		if ports, ok := a.reservedPorts[id]; ok {
 			delete(a.reservedPorts, id)

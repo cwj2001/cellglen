@@ -78,6 +78,24 @@ func CallHelperDaemon(ctx context.Context, helper, verb string, args []string, i
 	return res, used, err
 }
 
+// Linux returns EAGAIN when the Unix socket's listen backlog is full.
+// Retry only the dial, never a possibly dispatched RPC.
+func dialHelperDaemon(ctx context.Context, socketPath string) (net.Conn, error) {
+	var dialer net.Dialer
+	deadline := time.Now().Add(5 * time.Second)
+	for delay := 2 * time.Millisecond; ; delay = min(2*delay, 50*time.Millisecond) {
+		conn, err := dialer.DialContext(ctx, "unix", socketPath)
+		if !errors.Is(err, unix.EAGAIN) || time.Until(deadline) < delay {
+			return conn, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+}
+
 // callHelperDaemon performs one RPC against the resident vmm-helper daemon.
 //
 // dispatched reports whether request transmission began; cancellation while
@@ -100,8 +118,7 @@ func callHelperDaemon(ctx context.Context, helper, verb string, args []string, i
 		return HelperDaemonResult{}, true, false, err
 	}
 
-	var dialer net.Dialer
-	rawConn, dialErr := dialer.DialContext(ctx, "unix", socketPath)
+	rawConn, dialErr := dialHelperDaemon(ctx, socketPath)
 	if dialErr != nil {
 		if !required && isDaemonAbsentError(dialErr) && ctx.Err() == nil {
 			return HelperDaemonResult{}, false, false, nil

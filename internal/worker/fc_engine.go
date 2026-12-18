@@ -76,6 +76,8 @@ type Firecracker struct {
 	sparse4KProbe     func(string) bool              // optional test override for 4 KiB SEEK_DATA/SEEK_HOLE probe
 
 	netMu     sync.Mutex
+	maxSlots  int
+	nextSlot  int
 	netLoaded bool
 	netDir    string
 	netUsed   map[int]string
@@ -613,24 +615,33 @@ func (f *Firecracker) reserveNetwork(id string) (fcNetwork, error) {
 			return n, err
 		}
 	}
+	maxSlots := f.maxSlots
+	if maxSlots <= 0 || maxSlots > 32767 {
+		maxSlots = 32767
+	}
+	start := f.nextSlot
+	if start < 1 || start > maxSlots {
+		start = 1
+	}
 	findFree := func() int {
-		for idx := 1; idx < 32768; idx++ {
+		for offset := range maxSlots {
+			idx := ((start - 1 + offset) % maxSlots) + 1
 			if _, taken := f.netUsed[idx]; !taken {
 				return idx
 			}
 		}
-		return 32768
+		return 0
 	}
 	n.Index = findFree()
-	if n.Index == 32768 {
+	if n.Index == 0 {
 		// Reconcile against disk once in case records were deleted outside Remove.
 		if err = f.scanNetworksLocked(dir); err != nil {
 			return n, err
 		}
 		n.Index = findFree()
-	}
-	if n.Index == 32768 {
-		return n, errors.New("Firecracker network indices exhausted")
+		if n.Index == 0 {
+			return n, errors.New("Firecracker network indices exhausted")
+		}
 	}
 	if _, err = os.Stat(f.netPath(id)); !os.IsNotExist(err) {
 		return n, errors.New("Firecracker network already owned")
@@ -640,6 +651,7 @@ func (f *Firecracker) reserveNetwork(id string) (fcNetwork, error) {
 	}
 	f.netUsed[n.Index] = id
 	f.netByID[id] = n.Index
+	f.nextSlot = (n.Index % maxSlots) + 1
 	return n, nil
 }
 func reflink(ctx context.Context, src, dst string) error {

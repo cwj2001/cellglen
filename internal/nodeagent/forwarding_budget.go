@@ -13,12 +13,15 @@ import (
 
 const defaultMaxConcurrentGuestRequests = 64
 
-// guestTransport is the single node-to-guest transport for local and remote
-// forwarding. Admission is nonblocking and independent of the idle pool size.
+// Admission is node-wide, but idle connections must not follow a reused slot
+// address from one sandbox to another.
 type guestTransport struct {
 	*http.Transport
 	limit  int64
 	active atomic.Int64
+
+	mu        sync.RWMutex
+	sandboxes map[string]*http.Transport
 }
 
 func newGuestTransport(limit int) *guestTransport {
@@ -28,10 +31,71 @@ func newGuestTransport(limit int) *guestTransport {
 	return &guestTransport{
 		Transport: firecracker.NewSlotPeerHTTPTransport(),
 		limit:     int64(limit),
+		sandboxes: make(map[string]*http.Transport),
+	}
+}
+
+func (t *guestTransport) transportFor(sandboxID string) *http.Transport {
+	if sandboxID == "" {
+		return t.Transport
+	}
+	t.mu.RLock()
+	tr := t.sandboxes[sandboxID]
+	t.mu.RUnlock()
+	if tr != nil {
+		return tr
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if tr = t.sandboxes[sandboxID]; tr == nil {
+		if t.sandboxes == nil {
+			t.sandboxes = make(map[string]*http.Transport)
+		}
+		tr = t.Transport.Clone()
+		if tr.MaxIdleConnsPerHost <= 0 {
+			tr.MaxIdleConnsPerHost = 64
+		}
+		tr.MaxIdleConns = max(tr.MaxIdleConns, tr.MaxIdleConnsPerHost)
+		t.sandboxes[sandboxID] = tr
+	}
+	return tr
+}
+
+func (t *guestTransport) Evict(sandboxID string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	tr := t.sandboxes[sandboxID]
+	delete(t.sandboxes, sandboxID)
+	t.mu.Unlock()
+	if tr != nil {
+		tr.CloseIdleConnections()
+	}
+}
+
+func (t *guestTransport) CloseIdleConnections() {
+	if t == nil {
+		return
+	}
+	if t.Transport != nil {
+		t.Transport.CloseIdleConnections()
+	}
+	t.mu.Lock()
+	sandboxes := t.sandboxes
+	t.sandboxes = make(map[string]*http.Transport)
+	t.mu.Unlock()
+	for _, tr := range sandboxes {
+		tr.CloseIdleConnections()
 	}
 }
 
 func (t *guestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return t.RoundTripFor("", r)
+}
+
+func (t *guestTransport) RoundTripFor(sandboxID string, r *http.Request) (*http.Response, error) {
 	if err := r.Context().Err(); err != nil {
 		closeRefusedRequest(r)
 		return nil, err
@@ -67,7 +131,7 @@ func (t *guestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		closeRefusedRequest(r)
 		return nil, err
 	}
-	response, err := t.Transport.RoundTrip(r)
+	response, err := t.transportFor(sandboxID).RoundTrip(r)
 	if err != nil {
 		release()
 		return nil, err

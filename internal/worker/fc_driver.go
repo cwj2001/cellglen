@@ -64,8 +64,9 @@ func NewFirecracker(c Config, resources *NodeResources) (*Firecracker, error) {
 	}
 	tr := firecracker.NewSlotPeerHTTPTransport()
 	tr.DisableCompression = true
+	tr.DisableKeepAlives = true
 	w := &Worker{config: c, resources: resources, client: &http.Client{Transport: tr, Timeout: time.Duration(c.OperationTimeoutSeconds) * time.Second}}
-	f := &Firecracker{w: w, driver: fcDriverAdapter{&firecracker.Driver{Root: c.Home, Helper: c.Helper, DiskLimits: limits}}}
+	f := &Firecracker{w: w, maxSlots: jail.Slots, driver: fcDriverAdapter{&firecracker.Driver{Root: c.Home, Helper: c.Helper, DiskLimits: limits}}}
 	w.guestAddr = f.directPeerEndpoint
 	if len(c.Templates) == 0 {
 		f.template = loaded[0].cacheDir
