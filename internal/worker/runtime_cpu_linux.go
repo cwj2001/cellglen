@@ -15,11 +15,16 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-const runtimeCPUReadLimit = 64 << 10
+const (
+	runtimeCPUReadLimit     = 64 << 10
+	runtimeCPURetireTimeout = 250 * time.Millisecond
+	runtimeCPURetirePoll    = 5 * time.Millisecond
+)
 
 // RuntimeCPURoot retains an operator-created, exclusively delegated cgroup-v2
 // domain. It never enables controllers, changes parent limits, moves processes,
@@ -353,10 +358,16 @@ func (r *RuntimeCPURun) status() (RuntimeCPUStatus, error) {
 
 // Retire may be called ONLY after the parent has settled all accepted original
 // process births and fenced future native launches. It permanently fences Start
-// on this handle, verifies original identities and empty procs/events, then does
-// one rmdir. No polling, kill, recursive removal, migration or foreign adoption.
+// on this handle, verifies original identities and empty procs/events, then
+// removes the original directory with rmdir (polling within a brief bounded
+// window only while kernel cgroup teardown reports processes, populated=1, or
+// EBUSY). No kill, recursive removal, migration or foreign adoption.
 // Failure retains the handle and receipt for recovery, including partial creates.
 func (r *RuntimeCPURun) Retire() error {
+	return r.retire(runtimeCPURetireTimeout, runtimeCPURetirePoll, time.Now, time.Sleep, nil)
+}
+
+func (r *RuntimeCPURun) retire(timeout, poll time.Duration, now func() time.Time, sleep func(time.Duration), removeDir func(int, string) error) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.draining = true
@@ -368,36 +379,68 @@ func (r *RuntimeCPURun) Retire() error {
 			return err
 		}
 	}
-	if err := r.verify(); err != nil {
-		return err
+	if removeDir == nil {
+		removeDir = func(dirFD int, name string) error {
+			return unix.Unlinkat(dirFD, name, unix.AT_REMOVEDIR)
+		}
 	}
-	for _, name := range []string{"cgroup.procs", "cgroup.events"} {
-		value, err := runtimeCPUReadAt(r.child, name)
-		if err != nil {
+	deadline := now().Add(timeout)
+	for {
+		retry, err := r.retireAttempt(removeDir)
+		if err == nil {
+			r.receipt.Retired = true
+			r.receipt.Configured = false
+			return nil
+		}
+		if !retry {
 			return err
 		}
-		if name == "cgroup.procs" {
-			count, err := runtimeCPUProcessCount(value)
-			if err != nil || count != 0 {
-				return errors.New("runtime CPU retirement requires empty original cgroup.procs")
-			}
-		} else {
-			flags, err := runtimeCPUParseCounters(value)
-			populated, ok := flags["populated"]
-			if err != nil || !ok || populated != 0 {
-				return errors.New("runtime CPU retirement requires unpopulated original cgroup.events")
-			}
+		remaining := deadline.Sub(now())
+		if remaining <= 0 {
+			return err
 		}
+		wait := poll
+		if wait <= 0 || wait > remaining {
+			wait = remaining
+		}
+		sleep(wait)
+	}
+}
+
+func (r *RuntimeCPURun) retireAttempt(removeDir func(int, string) error) (bool, error) {
+	if err := r.verify(); err != nil {
+		return false, err
+	}
+	procs, err := runtimeCPUReadAt(r.child, "cgroup.procs")
+	if err != nil {
+		return false, err
+	}
+	count, err := runtimeCPUProcessCount(procs)
+	if err != nil {
+		return false, errors.New("runtime CPU retirement requires empty original cgroup.procs")
+	}
+	events, err := runtimeCPUReadAt(r.child, "cgroup.events")
+	if err != nil {
+		return false, err
+	}
+	flags, err := runtimeCPUParseCounters(events)
+	populated, ok := flags["populated"]
+	if err != nil || !ok || populated > 1 {
+		return false, errors.New("runtime CPU retirement requires unpopulated original cgroup.events")
+	}
+	if count != 0 {
+		return true, errors.New("runtime CPU retirement requires empty original cgroup.procs")
+	}
+	if populated != 0 {
+		return true, errors.New("runtime CPU retirement requires unpopulated original cgroup.events")
 	}
 	if err := r.verify(); err != nil {
-		return err
+		return false, err
 	}
-	if err := unix.Unlinkat(int(r.root.Fd()), r.receipt.Spec.Name, unix.AT_REMOVEDIR); err != nil {
-		return fmt.Errorf("retire original runtime CPU child: %w", err)
+	if err := removeDir(int(r.root.Fd()), r.receipt.Spec.Name); err != nil {
+		return errors.Is(err, unix.EBUSY), fmt.Errorf("retire original runtime CPU child: %w", err)
 	}
-	r.receipt.Retired = true
-	r.receipt.Configured = false
-	return nil
+	return false, nil
 }
 
 // Close relinquishes descriptor custody, NOT absence/retirement evidence. Parent

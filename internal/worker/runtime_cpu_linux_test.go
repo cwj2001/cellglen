@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -479,4 +480,185 @@ func TestRuntimeCPUModuleStatusRejectsUnknownEventsAndProcesses(t *testing.T) {
 			t.Fatalf("invalid raw evidence yielded success: %s=%q status=%+v err=%v", test.name, test.value, status, err)
 		}
 	}
+}
+
+func TestRuntimeCPUModuleRetirementSettlementPolling(t *testing.T) {
+	t.Run("transient procs and populated settle", func(t *testing.T) {
+		run, _, child := runtimeCPUTestObservation(t)
+		runtimeCPUTestWrite(t, child, "cgroup.procs", "4242\n")
+		runtimeCPUTestWrite(t, child, "cgroup.events", "populated 1\nfrozen 0\n")
+
+		cur := time.Unix(1000, 0)
+		sleeps := 0
+		removes := 0
+		err := run.retire(
+			runtimeCPURetireTimeout,
+			runtimeCPURetirePoll,
+			func() time.Time { return cur },
+			func(d time.Duration) {
+				if d != runtimeCPURetirePoll {
+					t.Fatalf("unexpected sleep duration %v", d)
+				}
+				cur = cur.Add(d)
+				sleeps++
+				if sleeps == 1 {
+					runtimeCPUTestWrite(t, child, "cgroup.procs", "")
+				} else if sleeps == 3 {
+					runtimeCPUTestWrite(t, child, "cgroup.events", "populated 0\nfrozen 0\n")
+				}
+			},
+			func(dirFD int, name string) error {
+				if dirFD != int(run.root.Fd()) || name != run.receipt.Spec.Name {
+					t.Fatalf("unexpected rmdir target fd=%d name=%q", dirFD, name)
+				}
+				removes++
+				return nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("expected transient populated settlement to succeed: %v", err)
+		}
+		if !run.Receipt().Retired || run.Receipt().Configured || sleeps != 3 || removes != 1 {
+			t.Fatalf("unexpected state: receipt=%+v sleeps=%d removes=%d", run.Receipt(), sleeps, removes)
+		}
+	})
+
+	t.Run("transient EBUSY settles", func(t *testing.T) {
+		run, _, _ := runtimeCPUTestObservation(t)
+
+		cur := time.Unix(1000, 0)
+		sleeps := 0
+		removes := 0
+		err := run.retire(
+			runtimeCPURetireTimeout,
+			runtimeCPURetirePoll,
+			func() time.Time { return cur },
+			func(d time.Duration) {
+				cur = cur.Add(d)
+				sleeps++
+			},
+			func(dirFD int, name string) error {
+				removes++
+				if removes < 3 {
+					return unix.EBUSY
+				}
+				return nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("expected transient EBUSY settlement to succeed: %v", err)
+		}
+		if !run.Receipt().Retired || sleeps != 2 || removes != 3 {
+			t.Fatalf("unexpected state: receipt=%+v sleeps=%d removes=%d", run.Receipt(), sleeps, removes)
+		}
+	})
+
+	t.Run("persistent populated fails closed after bounded window", func(t *testing.T) {
+		run, _, child := runtimeCPUTestObservation(t)
+		runtimeCPUTestWrite(t, child, "cgroup.events", "populated 1\nfrozen 0\n")
+
+		start := time.Unix(1000, 0)
+		cur := start
+		sleeps := 0
+		removes := 0
+		err := run.retire(
+			runtimeCPURetireTimeout,
+			runtimeCPURetirePoll,
+			func() time.Time { return cur },
+			func(d time.Duration) {
+				cur = cur.Add(d)
+				sleeps++
+			},
+			func(int, string) error {
+				removes++
+				return nil
+			},
+		)
+		if err == nil || run.Receipt().Retired || !run.draining {
+			t.Fatalf("persistent populated did not fail closed: err=%v receipt=%+v draining=%v", err, run.Receipt(), run.draining)
+		}
+		if elapsed := cur.Sub(start); elapsed != runtimeCPURetireTimeout || sleeps != 50 || removes != 0 {
+			t.Fatalf("unexpected poll bounds: elapsed=%v sleeps=%d removes=%d", elapsed, sleeps, removes)
+		}
+	})
+
+	t.Run("persistent EBUSY fails closed after bounded window", func(t *testing.T) {
+		run, _, _ := runtimeCPUTestObservation(t)
+
+		start := time.Unix(1000, 0)
+		cur := start
+		sleeps := 0
+		removes := 0
+		err := run.retire(
+			runtimeCPURetireTimeout,
+			runtimeCPURetirePoll,
+			func() time.Time { return cur },
+			func(d time.Duration) {
+				cur = cur.Add(d)
+				sleeps++
+			},
+			func(int, string) error {
+				removes++
+				return unix.EBUSY
+			},
+		)
+		if !errors.Is(err, unix.EBUSY) || run.Receipt().Retired || !run.draining {
+			t.Fatalf("persistent EBUSY did not fail closed: err=%v receipt=%+v draining=%v", err, run.Receipt(), run.draining)
+		}
+		if elapsed := cur.Sub(start); elapsed != runtimeCPURetireTimeout || sleeps != 50 || removes != 51 {
+			t.Fatalf("unexpected EBUSY poll bounds: elapsed=%v sleeps=%d removes=%d", elapsed, sleeps, removes)
+		}
+	})
+
+	t.Run("non-EBUSY and identity drift fail immediately without waiting", func(t *testing.T) {
+		for _, errno := range []syscall.Errno{unix.ENOTEMPTY, unix.ENOENT} {
+			run, _, _ := runtimeCPUTestObservation(t)
+			cur := time.Unix(1000, 0)
+			sleeps := 0
+			err := run.retire(
+				runtimeCPURetireTimeout,
+				runtimeCPURetirePoll,
+				func() time.Time { return cur },
+				func(d time.Duration) {
+					cur = cur.Add(d)
+					sleeps++
+				},
+				func(int, string) error { return errno },
+			)
+			if !errors.Is(err, errno) || run.Receipt().Retired || sleeps != 0 {
+				t.Fatalf("errno=%v should fail immediately: err=%v retired=%v sleeps=%d", errno, err, run.Receipt().Retired, sleeps)
+			}
+		}
+
+		// Custody/identity drift during settlement polling must abort on the next verify() without waiting out the window.
+		run, root, child := runtimeCPUTestObservation(t)
+		runtimeCPUTestWrite(t, child, "cgroup.events", "populated 1\nfrozen 0\n")
+		cur := time.Unix(1000, 0)
+		sleeps := 0
+		removes := 0
+		err := run.retire(
+			runtimeCPURetireTimeout,
+			runtimeCPURetirePoll,
+			func() time.Time { return cur },
+			func(d time.Duration) {
+				cur = cur.Add(d)
+				sleeps++
+				if sleeps == 1 {
+					if err := os.Rename(child, filepath.Join(root, "original-moved")); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Mkdir(child, 0700); err != nil {
+						t.Fatal(err)
+					}
+				}
+			},
+			func(int, string) error {
+				removes++
+				return nil
+			},
+		)
+		if err == nil || run.Receipt().Retired || sleeps != 1 || removes != 0 {
+			t.Fatalf("identity drift mid-poll did not fail immediately: err=%v retired=%v sleeps=%d removes=%d", err, run.Receipt().Retired, sleeps, removes)
+		}
+	})
 }
