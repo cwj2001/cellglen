@@ -227,7 +227,7 @@ func (f *Firecracker) fcCaptureEvidenceFor(sourceID, templateID, snapshotID stri
 		if !compact.matches(d) {
 			return zero, nil, errors.New("Firecracker hibernation descriptor mismatch")
 		}
-		if err = compact.provePayloads(dir); err != nil {
+		if err = compact.provePayloads(context.Background(), dir); err != nil {
 			return zero, nil, err
 		}
 		rawDir = "" // the descriptor, not a raw file, carries disk geometry

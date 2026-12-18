@@ -73,6 +73,7 @@ type Firecracker struct {
 	validatedIdentity string                         // canonical manifest SHA-256 (single-template mode)
 	templates         map[string]fcValidatedTemplate // validated templates keyed by logical ID (multi-template mode)
 	templateOrder     []string                       // sorted logical template IDs (multi-template mode)
+	sparse4KProbe     func(string) bool              // optional test override for 4 KiB SEEK_DATA/SEEK_HOLE probe
 
 	netMu     sync.Mutex
 	netLoaded bool
@@ -779,7 +780,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 				err = errors.New("hibernated rootfs exceeds guest inode limit")
 				return
 			}
-			if err = compact.prove(source); err != nil {
+			if err = compact.provePayloads(ctx, source); err != nil {
 				return
 			}
 			base, err = compact.fcSnapshotBase.open(ctx, filepath.Join(filepath.Dir(source), compact.BaseSnapshotID))

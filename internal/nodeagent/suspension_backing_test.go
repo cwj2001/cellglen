@@ -16,14 +16,58 @@ import (
 // the dependency decision and the boundary before reading an export can vary.
 type independentBackingTestEngine struct {
 	*remoteSuspensionEngine
-	liveRef      bool
-	diffHead     string
-	diffBase     string
-	referenceErr error
-	beforeExport func(context.Context) error
+	liveRef         bool
+	liveBacking     string
+	localOnly       bool
+	diffHead        string
+	diffBase        string
+	referenceErr    error
+	beforeExport    func(context.Context) error
+	beforeInspect   func(context.Context) error
+	confirmedAbsent map[string]int
 }
 
 var _ worker.IndependentSuspensionBackingEngine = (*independentBackingTestEngine)(nil)
+var _ worker.SnapshotCacheAbsenceConfirmer = (*independentBackingTestEngine)(nil)
+
+func (e *independentBackingTestEngine) ConfirmSnapshotCacheAbsent(ctx context.Context, snapshotID string) error {
+	if err := e.ProveCheckpointGraphAbsent(ctx, snapshotID); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	if e.confirmedAbsent == nil {
+		e.confirmedAbsent = map[string]int{}
+	}
+	e.confirmedAbsent[snapshotID]++
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *independentBackingTestEngine) CaptureSuspended(ctx context.Context, i core.Instance, id string, op worker.SuspensionIntent) (string, error) {
+	e.mu.Lock()
+	localOnly := e.localOnly
+	e.mu.Unlock()
+	if !localOnly {
+		return e.remoteSuspensionEngine.CaptureSuspended(ctx, i, id, op)
+	}
+	if err := e.ProveResidentPaused(ctx, i); err != nil {
+		return "", err
+	}
+	capture, err := e.model.CaptureCheckpoint(ctx, i, id)
+	return capture.Reference, err
+}
+
+func (e *independentBackingTestEngine) InspectSuspensionBacking(ctx context.Context, i core.Instance, s core.Snapshot) (worker.CheckpointMember, error) {
+	e.mu.Lock()
+	hook := e.beforeInspect
+	e.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx); err != nil {
+			return worker.CheckpointMember{}, err
+		}
+	}
+	return e.remoteSuspensionEngine.InspectSuspensionBacking(ctx, i, s)
+}
 
 func (e *independentBackingTestEngine) BackingStillReferenced(ctx context.Context, id, active, backing string) (bool, error) {
 	e.mu.Lock()
@@ -32,7 +76,8 @@ func (e *independentBackingTestEngine) BackingStillReferenced(ctx context.Contex
 		return false, e.referenceErr
 	}
 	_, live := e.live[id]
-	return e.liveRef && live || active != "" && active == e.diffHead && backing == e.diffBase, ctx.Err()
+	liveMatched := e.liveRef && live && (e.liveBacking == "" || e.liveBacking == backing)
+	return liveMatched || active != "" && active == e.diffHead && backing == e.diffBase, ctx.Err()
 }
 
 func (e *independentBackingTestEngine) ExportCheckpoint(ctx context.Context, s core.Snapshot, evidence worker.CheckpointCapture, path string) error {
@@ -194,8 +239,11 @@ func TestSuspensionBackingActiveDiffProtectsOnlyItsBase(t *testing.T) {
 		second := f.hibernate(t, "second")
 		before := f.check(t, 2, first.ID)
 		mustOK(t, f.e.ProveSnapshot(t.Context(), first))
-		// Restoring the detached child may retire only that child, not the
-		// protected backing that is still in the authority record.
+		// Restoring the detached child may retire only that child, not an older
+		// backing that is still referenced by the live execution.
+		f.e.mu.Lock()
+		f.e.liveRef, f.e.liveBacking = true, first.ID
+		f.e.mu.Unlock()
 		f.resume(t, "wake-second")
 		after := f.check(t, 1, first.ID)
 		if !reflect.DeepEqual(before.Backings, after.Backings) {
@@ -203,6 +251,9 @@ func TestSuspensionBackingActiveDiffProtectsOnlyItsBase(t *testing.T) {
 		}
 		f.removed(t, second.ID)
 		mustOK(t, f.e.ProveSnapshot(t.Context(), first))
+		f.e.mu.Lock()
+		f.e.liveRef, f.e.liveBacking = false, ""
+		f.e.mu.Unlock()
 		f.hibernate(t, "third")
 		f.check(t, 1)
 		f.removed(t, first.ID)
@@ -464,4 +515,135 @@ func TestSuspensionBackingRunningWitnessAllowsOnlyCapturedSubsequence(t *testing
 			t.Fatal("altered authority matched the original running witness")
 		}
 	}
+}
+
+func TestSuspensionBackingAlreadyAbsentConfirmsCacheAbsent(t *testing.T) {
+	independentBackingServices(t, func(t *testing.T, f *independentBackingFixture) {
+		f.e.mu.Lock()
+		f.e.liveRef = true
+		f.e.mu.Unlock()
+		s := f.hibernate(t, "sleep")
+		f.resume(t, "wake")
+		f.check(t, 1, s.ID)
+		// Simulate crash right after RemoveAll: artifact is already absent on
+		// disk before re-hibernation retires the backing.
+		f.e.mu.Lock()
+		f.e.liveRef = false
+		f.e.mu.Unlock()
+		mustOK(t, f.e.RemoveSnapshot(t.Context(), s))
+		second := f.hibernate(t, "sleep-2")
+		f.check(t, 1)
+		f.removed(t, s.ID)
+		f.e.mu.Lock()
+		confirmed := f.e.confirmedAbsent[s.ID]
+		f.e.mu.Unlock()
+		if confirmed == 0 {
+			t.Fatal("already-absent backing recovery did not call ConfirmSnapshotCacheAbsent")
+		}
+		// Simulate already-absent detached source on resume as well.
+		mustOK(t, f.e.RemoveSnapshot(t.Context(), second))
+		f.agent.mu.Lock()
+		r, err := f.agent.suspension(f.i.ID)
+		f.agent.mu.Unlock()
+		mustOK(t, err)
+		mustOK(t, f.agent.retireLocalSuspensionSource(t.Context(), f.i.ID, r, false, true))
+		f.e.mu.Lock()
+		confirmed2 := f.e.confirmedAbsent[second.ID]
+		f.e.mu.Unlock()
+		if confirmed2 == 0 {
+			t.Fatal("already-absent local source recovery did not call ConfirmSnapshotCacheAbsent")
+		}
+		f.remove(t)
+	})
+}
+
+func TestSuspensionBackingExportCompletesDuringResumeReleasesBacking(t *testing.T) {
+	independentBackingServices(t, func(t *testing.T, f *independentBackingFixture) {
+		f.agent.mu.Lock()
+		f.agent.policy.MaxSnapshots = 1
+		f.agent.mu.Unlock()
+		s := f.hibernate(t, "sleep")
+		exportEntered, releaseExport := make(chan struct{}), make(chan struct{})
+		inspectEntered, releaseInspect := make(chan struct{}), make(chan struct{})
+		unblockExport := sync.OnceFunc(func() { close(releaseExport) })
+		unblockInspect := sync.OnceFunc(func() { close(releaseInspect) })
+		f.e.mu.Lock()
+		f.e.beforeExport = func(ctx context.Context) error {
+			close(exportEntered)
+			select {
+			case <-releaseExport:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		f.e.beforeInspect = func(ctx context.Context) error {
+			close(inspectEntered)
+			select {
+			case <-releaseInspect:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		f.e.mu.Unlock()
+		exportDone := make(chan error, 1)
+		go func() {
+			_, err := f.service.PublishCheckpoint(t.Context(), s.ID, "race-export")
+			exportDone <- err
+		}()
+		defer func() { unblockExport(); unblockInspect() }()
+		<-exportEntered
+
+		resumeDone := make(chan error, 1)
+		go func() {
+			_, err := f.service.(SuspensionService).Resume(t.Context(), f.i.ID, "race-wake")
+			resumeDone <- err
+		}()
+		// retainRestoredAncestry has already returned true and entered
+		// pinSuspensionBacking while a.active[i.ID] is still held. Finish the
+		// export now so releaseExportBacking misses, then let resume finish.
+		<-inspectEntered
+		unblockExport()
+		mustOK(t, <-exportDone)
+		unblockInspect()
+		mustOK(t, <-resumeDone)
+
+		// Post-resume release must have freed the backing immediately so
+		// MaxSnapshots=1 is never stalled.
+		f.check(t, 0)
+		f.removed(t, s.ID)
+		next := f.hibernate(t, "sleep-after-race")
+		f.check(t, 1)
+		f.remove(t)
+		f.removed(t, next.ID)
+	})
+}
+
+func TestSuspensionBackingLocalOnlyProtectsLiveRawVM(t *testing.T) {
+	independentBackingServices(t, func(t *testing.T, f *independentBackingFixture) {
+		f.agent.mu.Lock()
+		f.agent.checkpoints = nil
+		f.agent.mu.Unlock()
+		f.e.mu.Lock()
+		f.e.liveRef = true
+		f.e.localOnly = true
+		f.e.mu.Unlock()
+		first := f.hibernate(t, "local-only-1")
+		f.resume(t, "local-only-wake-1")
+		// Live raw VM must keep its snapshot pinned even when checkpoints == nil.
+		f.check(t, 1, first.ID)
+		mustOK(t, f.e.ProveSnapshot(t.Context(), first))
+		second := f.hibernate(t, "local-only-2")
+		f.check(t, 1)
+		f.removed(t, first.ID)
+		// Detached compact snapshot still retires immediately when checkpoints == nil.
+		f.e.mu.Lock()
+		f.e.liveRef = false
+		f.e.mu.Unlock()
+		f.resume(t, "local-only-wake-2")
+		f.check(t, 0)
+		f.removed(t, second.ID)
+		f.remove(t)
+	})
 }

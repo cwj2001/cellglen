@@ -83,7 +83,7 @@ func (a *Agent) suspensionBackend(_ core.Instance) (worker.SuspensionEngine, boo
 	return backend, ok
 }
 
-func (a *Agent) suspensionCommand(ctx context.Context, q command) response {
+func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response) {
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
@@ -294,7 +294,14 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) response {
 	}
 	a.active[i.ID] = true
 	a.mu.Unlock()
-	defer func() { a.mu.Lock(); delete(a.active, i.ID); a.mu.Unlock() }()
+	defer func() {
+		a.mu.Lock()
+		delete(a.active, i.ID)
+		a.mu.Unlock()
+		if q.Operation == "resume" && resp.Instance != nil && resp.Instance.State == "running" {
+			a.releaseUnreferencedBackingsForInstance(ctx, i.ID)
+		}
+	}()
 	run, cancel := context.WithTimeout(ctx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
 	defer cancel()
 	r = a.recoverSuspensionStage(q, r)
@@ -977,6 +984,9 @@ func (a *Agent) retireLocalSuspensionSource(ctx context.Context, id string, r su
 		if proof.ProveSnapshotAbsent(ctx, s.ID) != nil {
 			return errors.New("suspension artifact absence unavailable")
 		}
+	}
+	if err = a.confirmSnapshotCacheAbsent(ctx, s.ID); err != nil {
+		return err
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
