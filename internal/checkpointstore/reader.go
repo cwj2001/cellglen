@@ -65,7 +65,7 @@ func checkEnvelope(ctx context.Context, file *os.File, size int64, want string) 
 	return nil
 }
 
-func (b *Bundle) IsIncremental() bool { return b.baseArchive != nil }
+func (b *Bundle) IsIncremental() bool { return b.incremental || b.baseArchive != nil }
 
 // OpenReader returns an independently owned Go-only borrow.
 func (b *Bundle) OpenReader(ctx context.Context) (ArchiveReader, error) {

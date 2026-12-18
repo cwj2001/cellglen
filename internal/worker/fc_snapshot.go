@@ -46,13 +46,10 @@ func (f *Firecracker) writeVMOrigin(id string, o fcVMOrigin) error {
 	}
 	defer os.Remove(file.Name())
 	err = json.NewEncoder(file).Encode(o)
-	if err = errors.Join(err, file.Chmod(0600), file.Sync(), file.Close()); err != nil {
+	if err = errors.Join(err, file.Chmod(0600), file.Close()); err != nil {
 		return err
 	}
-	if err = os.Rename(file.Name(), filepath.Join(dir, "origin.json")); err != nil {
-		return err
-	}
-	return syncFCPath(dir)
+	return os.Rename(file.Name(), filepath.Join(dir, "origin.json"))
 }
 
 func (f *Firecracker) recordVMOrigin(i core.Instance, snap *core.Snapshot, mem string, compact *fcHibernationMetadata) error {
@@ -76,7 +73,7 @@ func (f *Firecracker) recordVMOrigin(i core.Instance, snap *core.Snapshot, mem s
 	}
 	t, err := f.templateIdentityFor(i.TemplateID)
 	if err == nil && dir != "" && (snap == nil || fcFileHasSize(mem, t.SnapshotMemBytes) && fcFileHasSize(filepath.Join(f.vmDir(i.ID), "rootfs.ext4"), t.RootfsBytes)) {
-		o.fcSnapshotBase = fcSnapshotBase{BaseSnapshotID: filepath.Base(dir), BaseMemBytes: t.SnapshotMemBytes, BaseMemSHA256: t.SnapshotMemSHA256, BaseRootfsBytes: t.RootfsBytes, BaseRootfsSHA256: t.RootfsSHA256}
+		o.fcSnapshotBase = fcTemplateSnapshotBase(filepath.Base(dir), t)
 		if snap != nil {
 			o.ParentFullMemPath = mem
 		}

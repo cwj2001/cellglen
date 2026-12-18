@@ -433,6 +433,7 @@ func (a *Agent) materializeRemoteSuspension(ctx context.Context, q command, i co
 	if err != nil || descriptor.Runtime != captured.Spec.Runtime || descriptor.TemplateID != i.TemplateID || a.checkpointCompatibleForTemplate(backend, i.TemplateID, descriptor.Runtime) != nil {
 		return errors.New("remote checkpoint runtime is incompatible")
 	}
+	localBaseDir := resolveLocalIncrementalBase(ctx, backend, descriptor, i.TemplateID)
 	parent := filepath.Join(a.cfg.StateDir, "checkpoint-downloads")
 	if protectedDir(parent) != nil {
 		return errors.New("remote materialization directory unavailable")
@@ -442,7 +443,7 @@ func (a *Agent) materializeRemoteSuspension(ctx context.Context, q command, i co
 		return errors.New("remote materialization directory unavailable")
 	}
 	var downloadClaim *worker.DiskCacheClaim
-	reserveBytes, downloadInodes := checkpointDownloadSize(descriptor)
+	reserveBytes, downloadInodes := checkpointDownloadSizeFor(descriptor, localBaseDir != "")
 	if reserveBytes < 1 {
 		reserveBytes = a.cfg.CheckpointStore.MaxArchiveBytes
 	}
@@ -454,7 +455,11 @@ func (a *Agent) materializeRemoteSuspension(ctx context.Context, q command, i co
 			return reserveErr
 		}
 	}
-	bundle, err := a.checkpoints.Materialize(ctx, r.Remote.Receipt, downloadDir)
+	materialize := a.checkpoints.Materialize
+	if localBaseDir != "" {
+		materialize = a.checkpoints.MaterializeDiff
+	}
+	bundle, err := materialize(ctx, r.Remote.Receipt, downloadDir)
 	if err != nil {
 		_ = os.Remove(downloadDir)
 		if downloadClaim != nil {
@@ -500,7 +505,7 @@ func (a *Agent) materializeRemoteSuspension(ctx context.Context, q command, i co
 	if err != nil || backend.ProveCheckpointGraphAbsent(ctx, r.SnapshotID) != nil {
 		return errors.New("remote native graph scope is not absent")
 	}
-	importArchive, err := prepareNativeImport(ctx, backend, bundle, r.SnapshotID, graph, fence)
+	importArchive, err := prepareNativeImport(ctx, backend, bundle, localBaseDir, r.SnapshotID, graph, fence)
 	if err != nil {
 		return err
 	}

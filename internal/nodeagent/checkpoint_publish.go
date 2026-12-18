@@ -5,11 +5,14 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/worker"
-	"os"
-	"path/filepath"
 )
 
 type checkpointPublication struct {
@@ -38,6 +41,11 @@ func (a *Agent) checkpointParent(ctx context.Context, inc incrementalExportBacke
 		AND json_extract(CAST(payload AS TEXT),'$.receipt.version')=1
 		ORDER BY rowid DESC LIMIT 1`, baseID).Scan(&payload)
 	a.mu.Unlock()
+	if errors.Is(err, sql.ErrNoRows) && strings.HasPrefix(baseID, "template-") {
+		if exporter, ok := inc.(templateBaseExportBackend); ok {
+			return a.ensureTemplateBaseParent(ctx, exporter, baseID, captured)
+		}
+	}
 	var base checkpointPublication
 	if err != nil || json.Unmarshal(payload, &base) != nil || base.ID != base.Receipt.ID || base.Captured.Spec.Runtime != captured.Spec.Runtime {
 		return nil
@@ -47,6 +55,126 @@ func (a *Agent) checkpointParent(ctx context.Context, inc incrementalExportBacke
 		return nil
 	}
 	return &checkpointstore.ParentRef{CheckpointID: base.Receipt.ID, BaseArchiveSHA256: d.ArchiveSHA256, BaseArchiveBytes: d.ArchiveBytes}
+}
+
+type templateBasePublishLock struct {
+	sync.Mutex
+	refs int // holders and waiters, guarded by templateBasePublishLocks
+}
+
+var templateBasePublishLocks = struct {
+	sync.Mutex
+	byKey map[string]*templateBasePublishLock
+}{byKey: make(map[string]*templateBasePublishLock)}
+
+func lockTemplateBasePublish(key string) func() {
+	templateBasePublishLocks.Lock()
+	lock := templateBasePublishLocks.byKey[key]
+	if lock == nil {
+		lock = &templateBasePublishLock{}
+		templateBasePublishLocks.byKey[key] = lock
+	}
+	lock.refs++
+	templateBasePublishLocks.Unlock()
+
+	lock.Lock()
+	return func() {
+		lock.Unlock()
+		templateBasePublishLocks.Lock()
+		lock.refs--
+		if lock.refs == 0 {
+			delete(templateBasePublishLocks.byKey, key)
+		}
+		templateBasePublishLocks.Unlock()
+	}
+}
+
+func (a *Agent) ensureTemplateBaseParent(ctx context.Context, exporter templateBaseExportBackend, baseID string, captured capturedCheckpoint) *checkpointstore.ParentRef {
+	parentRef := func(d checkpointstore.Descriptor) *checkpointstore.ParentRef {
+		if d.Version != 1 || d.Runtime != captured.Spec.Runtime {
+			return nil
+		}
+		return &checkpointstore.ParentRef{CheckpointID: baseID, BaseArchiveSHA256: d.ArchiveSHA256, BaseArchiveBytes: d.ArchiveBytes}
+	}
+	lookup := func() (parent *checkpointstore.ParentRef, missing bool) {
+		_, d, err := a.checkpoints.LookupBase(ctx, baseID)
+		if err != nil {
+			return nil, errors.Is(err, checkpointstore.ErrNotFound)
+		}
+		return parentRef(d), false
+	}
+	if parent, missing := lookup(); !missing {
+		return parent
+	}
+	unlock := lockTemplateBasePublish(a.cfg.ID + "\x00" + baseID)
+	defer unlock()
+	if parent, missing := lookup(); !missing {
+		return parent
+	}
+
+	exportsDir := filepath.Join(a.cfg.StateDir, "checkpoint-exports")
+	if protectedDir(exportsDir) != nil {
+		return nil
+	}
+	maxBytes := a.cfg.CheckpointStore.MaxArchiveBytes
+	var claim *worker.DiskCacheClaim
+	var err error
+	if a.resources.DiskQuotaEnabled() {
+		claim, err = a.resources.ReserveCache(ctx, "staging-template-base:"+baseID, worker.DiskCacheStaging, a.cfg.Worker.Home, maxBytes, worker.DefaultStagingHostInodes)
+		if err != nil {
+			return nil
+		}
+	}
+	tmpDir, err := os.MkdirTemp(exportsDir, "tpl-base-*")
+	if err != nil {
+		if claim != nil {
+			_ = claim.Release()
+		}
+		return nil
+	}
+	defer func() {
+		removeErr := os.RemoveAll(tmpDir)
+		if claim != nil {
+			if removeErr == nil {
+				_ = claim.Release()
+			} else {
+				_ = claim.MarkUnknown("template-base-export-cleanup-pending")
+			}
+		}
+	}()
+
+	archivePath := filepath.Join(tmpDir, "archive.fc")
+	if err := exporter.ExportTemplateBaseCheckpoint(ctx, baseID, captured.Spec.TemplateID, captured.Spec.Runtime, archivePath); err != nil {
+		return nil
+	}
+	stat, err := os.Lstat(archivePath)
+	if err != nil || stat.Size() < 1 || stat.Size() > maxBytes {
+		return nil
+	}
+	if claim != nil {
+		_ = claim.Commit(worker.AllocatedFileBytes(archivePath), 2)
+	}
+	receipt, err := a.checkpoints.Publish(ctx, baseID, archivePath, checkpointstore.ForkSpec{
+		SourceID:    baseID,
+		Origin:      a.owner(1),
+		AccessToken: "template-base-" + strings.TrimPrefix(baseID, "template-"),
+		StorageMode: "none",
+		TemplateID:  captured.Spec.TemplateID,
+		Runtime:     captured.Spec.Runtime,
+		Version:     0,
+	})
+	if errors.Is(err, checkpointstore.ErrConflict) {
+		parent, _ := lookup()
+		return parent
+	}
+	if err != nil {
+		return nil
+	}
+	d, err := a.checkpoints.Inspect(ctx, receipt)
+	if err != nil {
+		return nil
+	}
+	return parentRef(d)
 }
 
 func (a *Agent) saveCheckpointExport(key, digest, phase string, record *checkpointPublication) bool {

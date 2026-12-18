@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
@@ -272,6 +274,60 @@ func fcProbeExact4KSparse(dir string) bool {
 	return errors.Is(err, unix.ENXIO)
 }
 
+type fcFileStamp struct {
+	dev, ino        uint64
+	size            int64
+	mtimSec, mtimNs int64
+	ctimSec, ctimNs int64
+	mode, uid, gid  uint32
+}
+
+func fcStampFromStat(s *unix.Stat_t) (fcFileStamp, bool) {
+	if s.Mode&unix.S_IFMT != unix.S_IFREG || s.Nlink != 1 || s.Size <= 0 {
+		return fcFileStamp{}, false
+	}
+	return fcFileStamp{
+		dev: s.Dev, ino: s.Ino, size: s.Size, mode: s.Mode, uid: s.Uid, gid: s.Gid,
+		mtimSec: s.Mtim.Sec, mtimNs: s.Mtim.Nsec, ctimSec: s.Ctim.Sec, ctimNs: s.Ctim.Nsec,
+	}, true
+}
+
+// Don't remember a digest while a later write could still get the same
+// coarse kernel timestamp. Future timestamps are not settled either.
+var fcDigestCacheMinAge = 25 * time.Millisecond
+
+func fcStampSettled(stamp fcFileStamp, now time.Time) bool {
+	return now.Sub(time.Unix(stamp.mtimSec, stamp.mtimNs)) >= fcDigestCacheMinAge &&
+		now.Sub(time.Unix(stamp.ctimSec, stamp.ctimNs)) >= fcDigestCacheMinAge
+}
+
+type fcDigestCache struct {
+	mu      sync.RWMutex
+	entries map[fcFileStamp]string
+}
+
+func (c *fcDigestCache) load(stamp fcFileStamp) (string, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	digest, ok := c.entries[stamp]
+	return digest, ok
+}
+
+func (c *fcDigestCache) store(stamp fcFileStamp, digest string) {
+	const maxEntries = 256
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[fcFileStamp]string)
+	} else if len(c.entries) >= maxEntries {
+		clear(c.entries)
+	}
+	c.entries[stamp] = digest
+}
+
+var fcVerifiedDigestCache fcDigestCache
+var fcBaseHashCalls atomic.Int64
+
 // Pin verified inodes across admission and clone. In particular, never reopen a
 // pathname to copy a different image than the one whose digest we checked.
 type fcImage struct {
@@ -298,7 +354,8 @@ func (f *fcImage) unchanged() error {
 	if err := unix.Fstat(int(f.Fd()), &s); err != nil {
 		return err
 	}
-	if s.Size != f.before.Size || s.Mtim != f.before.Mtim || s.Ctim != f.before.Ctim {
+	if s.Size != f.before.Size || s.Mtim != f.before.Mtim || s.Ctim != f.before.Ctim ||
+		s.Mode != f.before.Mode || s.Nlink != f.before.Nlink {
 		return errors.New("Firecracker image changed while in use")
 	}
 	return nil
@@ -335,15 +392,41 @@ func (b fcSnapshotBase) open(ctx context.Context, dir string) (*fcVerifiedBase, 
 		if err != nil {
 			return nil, err
 		}
-		h := sha256.New()
 		if in.before.Size != size {
-			err = errors.New("Firecracker base size mismatch")
-		} else if _, err = io.CopyN(h, archiveContextReader{ctx, in}, size); err == nil && hex.EncodeToString(h.Sum(nil)) != digest {
-			err = errors.New("Firecracker base digest mismatch")
+			in.Close()
+			return nil, errors.New("Firecracker base size mismatch")
 		}
-		if err != nil {
+		stamp, cacheable := fcStampFromStat(&in.before)
+		if cacheable {
+			if cached, ok := fcVerifiedDigestCache.load(stamp); ok {
+				if err := ctx.Err(); err != nil {
+					in.Close()
+					return nil, err
+				}
+				if cached != digest {
+					in.Close()
+					return nil, errors.New("Firecracker base digest mismatch")
+				}
+				return in, nil
+			}
+		}
+		h := sha256.New()
+		fcBaseHashCalls.Add(1)
+		if _, err = io.CopyN(h, archiveContextReader{ctx, in}, size); err != nil {
 			in.Close()
 			return nil, err
+		}
+		actual := hex.EncodeToString(h.Sum(nil))
+		if actual != digest {
+			in.Close()
+			return nil, errors.New("Firecracker base digest mismatch")
+		}
+		if err = in.unchanged(); err != nil {
+			in.Close()
+			return nil, err
+		}
+		if cacheable && fcStampSettled(stamp, time.Now()) {
+			fcVerifiedDigestCache.store(stamp, actual)
 		}
 		return in, nil
 	}
@@ -418,6 +501,10 @@ func encodeFCPayload(dir, name string, encode func(io.Writer, *fcHibernationPayl
 // other hand, a hole over data in the base is a change to zero. Visit the
 // union of the two sparse layouts in that case, never the shared holes.
 func encodeDiffFile(ctx context.Context, w io.Writer, p *fcHibernationPayload, current, base *fcImage, dirtyRAM bool) error {
+	return encodeDiffFileWithFiemap(ctx, w, p, current, base, dirtyRAM, true)
+}
+
+func encodeDiffFileWithFiemap(ctx context.Context, w io.Writer, p *fcHibernationPayload, current, base *fcImage, dirtyRAM, allowFiemap bool) error {
 	size := current.before.Size
 	if base != nil && base.before.Size != size {
 		return errors.New("Firecracker image and base differ in size")
@@ -428,8 +515,12 @@ func encodeDiffFile(ctx context.Context, w io.Writer, p *fcHibernationPayload, c
 	if err := fcWriteUint64(w, uint64(size)); err != nil {
 		return err
 	}
-	buf := make([]byte, min(size, fcArchiveBufferSize))
-	ref := make([]byte, len(buf))
+	var ranges []fcLogicalRange
+	var mapped bool
+	if allowFiemap && base != nil && !dirtyRAM && current.before.Dev == base.before.Dev {
+		ranges, mapped = fcFiemapDiffRanges(ctx, current.File, base.File, size)
+	}
+	var buf, ref []byte
 	// Keep just the offsets of a contiguous run. Most runs fit in the
 	// current buffer; only reread the prefix of a run spanning chunks.
 	var start, end, chunk int64
@@ -461,17 +552,27 @@ func encodeDiffFile(ctx context.Context, w io.Writer, p *fcHibernationPayload, c
 		return nil
 	}
 	for pos := int64(0); pos < size; {
-		data, hole, err := fcNextData(current.File, pos, size)
-		if err != nil {
-			return err
-		}
-		if base != nil && !dirtyRAM {
-			other, stop, err := fcNextData(base.File, pos, size)
+		var data, hole int64
+		var err error
+		if mapped {
+			if len(ranges) == 0 {
+				break
+			}
+			data, hole = ranges[0].start, ranges[0].end
+			ranges = ranges[1:]
+		} else {
+			data, hole, err = fcNextData(current.File, pos, size)
 			if err != nil {
 				return err
 			}
-			if other < data {
-				data, hole = other, stop
+			if base != nil && !dirtyRAM {
+				other, stop, err := fcNextData(base.File, pos, size)
+				if err != nil {
+					return err
+				}
+				if other < data {
+					data, hole = other, stop
+				}
 			}
 		}
 		if data != end {
@@ -482,6 +583,10 @@ func encodeDiffFile(ctx context.Context, w io.Writer, p *fcHibernationPayload, c
 		for pos = data; pos < hole; {
 			if err = ctx.Err(); err != nil {
 				return err
+			}
+			if buf == nil {
+				buf = make([]byte, min(size, fcArchiveBufferSize))
+				ref = make([]byte, len(buf))
 			}
 			chunk = pos
 			n := min(int64(len(buf)), hole-pos)

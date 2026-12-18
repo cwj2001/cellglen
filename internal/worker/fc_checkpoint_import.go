@@ -32,15 +32,36 @@ func (f *Firecracker) validateImportFence(fence CheckpointImportFence, graph Che
 }
 
 func (f *Firecracker) ImportCheckpoint(ctx context.Context, file *os.File, snapshotID string, graph CheckpointGraph, fence CheckpointImportFence) error {
-	return f.importCheckpoint(ctx, nil, file, snapshotID, graph, fence, checkpointstore.ArchiveMagicFull)
+	return f.importCheckpoint(ctx, nil, "", file, snapshotID, graph, fence, checkpointstore.ArchiveMagicFull)
 }
 
 // ImportIncrementalCheckpoint publishes the coalesced Full graph of the diff.
 func (f *Firecracker) ImportIncrementalCheckpoint(ctx context.Context, baseFile, diffFile *os.File, snapshotID string, graph CheckpointGraph, fence CheckpointImportFence) error {
-	return f.importCheckpoint(ctx, baseFile, diffFile, snapshotID, graph, fence, checkpointstore.ArchiveMagicDiff)
+	return f.importCheckpoint(ctx, baseFile, "", diffFile, snapshotID, graph, fence, checkpointstore.ArchiveMagicDiff)
 }
 
-func (f *Firecracker) importCheckpoint(ctx context.Context, baseFile, file *os.File, snapshotID string, graph CheckpointGraph, fence CheckpointImportFence, expectedMagic string) error {
+// LocalIncrementalBaseDir returns the compatible local template only if its
+// overlay inputs still match the validated manifest.
+func (f *Firecracker) LocalIncrementalBaseDir(ctx context.Context, parentCheckpointID, templateID string, runtime checkpointstore.RuntimeIdentity) (string, bool) {
+	t, dir, ok := f.validatedTemplateForBase(parentCheckpointID, templateID, runtime)
+	if !ok {
+		return "", false
+	}
+	verified, err := fcTemplateSnapshotBase(parentCheckpointID, t).open(ctx, dir)
+	if err != nil {
+		return "", false
+	}
+	verified.close()
+	return dir, true
+}
+
+// ImportIncrementalCheckpointFromBaseDir coalesces a diff over the exact
+// validated local template instead of unpacking a Full base archive.
+func (f *Firecracker) ImportIncrementalCheckpointFromBaseDir(ctx context.Context, baseDir string, diffFile *os.File, snapshotID string, graph CheckpointGraph, fence CheckpointImportFence) error {
+	return f.importCheckpoint(ctx, nil, baseDir, diffFile, snapshotID, graph, fence, checkpointstore.ArchiveMagicDiff)
+}
+
+func (f *Firecracker) importCheckpoint(ctx context.Context, baseFile *os.File, baseDir string, file *os.File, snapshotID string, graph CheckpointGraph, fence CheckpointImportFence, expectedMagic string) error {
 	if !identifier.MatchString(snapshotID) || fence.ArtifactID != snapshotID || len(graph.Members) != 1 {
 		return errors.New("invalid checkpoint import identity")
 	}
@@ -72,22 +93,42 @@ func (f *Firecracker) importCheckpoint(ctx context.Context, baseFile, file *os.F
 		return err
 	}
 	var base checkpointstore.ArchiveReader
+	var verifiedBase *fcVerifiedBase
 	var opts checkpointstore.CoalesceOptions
 	stateBytes := d.Sizes["snapshot.state"]
 	if magic == checkpointstore.ArchiveMagicDiff {
-		base, err = checkpointstore.NewArchiveReader(baseFile)
-		if err != nil {
-			return err
+		var matchesBase bool
+		if baseFile == nil {
+			if baseDir == "" {
+				return checkpointstore.ErrPrivatePath
+			}
+			id := filepath.Base(baseDir)
+			t, cacheDir, ok := f.validatedTemplateForBase(id, d.TemplateID, runtime)
+			if !ok || cacheDir != baseDir {
+				return errors.New("incremental checkpoint template base does not match validated cache")
+			}
+			verifiedBase, err = fcTemplateSnapshotBase(id, t).open(ctx, baseDir)
+			if err != nil {
+				return err
+			}
+			defer verifiedBase.close()
+			matchesBase = t.RootfsBytes == d.Sizes["rootfs.ext4"] && t.SnapshotMemBytes == d.Sizes["snapshot.mem"]
+		} else {
+			base, err = checkpointstore.NewArchiveReader(baseFile)
+			if err != nil {
+				return err
+			}
+			defer base.Close()
+			baseMagic, parent, _, _, err := fcReadArchiveEnvelope(ctx, base)
+			if err != nil {
+				return err
+			}
+			matchesBase = baseMagic == checkpointstore.ArchiveMagicFull && parent.matchesDisk(runtime.DiskSizeMB) &&
+				parent.Sizes["snapshot.mem"] == d.Sizes["snapshot.mem"]
+			// Both states occupy the same staging inode, one after the other.
+			stateBytes = max(stateBytes, parent.Sizes["snapshot.state"])
 		}
-		defer base.Close()
-		baseMagic, parent, _, _, err := fcReadArchiveEnvelope(ctx, base)
-		if err != nil {
-			return err
-		}
-		// Both states occupy the same staging inode, one after the other.
-		stateBytes = max(stateBytes, parent.Sizes["snapshot.state"])
-		if baseMagic != checkpointstore.ArchiveMagicFull || !parent.matchesDisk(runtime.DiskSizeMB) ||
-			!d.matchesDisk(runtime.DiskSizeMB) || parent.Sizes["snapshot.mem"] != d.Sizes["snapshot.mem"] ||
+		if !matchesBase || !d.matchesDisk(runtime.DiskSizeMB) ||
 			d.Sizes["snapshot.mem"] > runtime.RAMBytes || stateBytes > fcDiffMaxStateBytes {
 			return errors.New("incremental checkpoint does not match Firecracker base or runtime geometry")
 		}
@@ -123,11 +164,18 @@ func (f *Firecracker) importCheckpoint(ctx context.Context, baseFile, file *os.F
 		return errors.New("checkpoint import staging already exists or unavailable")
 	}
 	var actual CheckpointGraph
-	if base == nil {
+	if magic == checkpointstore.ArchiveMagicFull {
 		_, actual, err = fcReadArchive(ctx, reader, runtime, staging)
 	} else {
 		var encoded []byte
-		encoded, err = checkpointstore.CoalesceArchivesToDir(ctx, base, reader, staging, opts)
+		if verifiedBase != nil {
+			encoded, err = checkpointstore.CoalesceFromBaseDir(ctx, baseDir, reader, staging, opts)
+			if err == nil {
+				err = verifiedBase.unchanged()
+			}
+		} else {
+			encoded, err = checkpointstore.CoalesceArchivesToDir(ctx, base, reader, staging, opts)
+		}
 		if err == nil {
 			actual = fcCheckpointGraph(fcEvidence(encoded, "", runtime), time.Unix(0, 0))
 		}

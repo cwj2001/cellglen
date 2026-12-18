@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/imagespec"
@@ -164,7 +165,34 @@ func validateFCCache(dir string, expected fctemplate.Manifest) error {
 	if actual != expected {
 		return errors.New("Firecracker cached template identity mismatch")
 	}
-	return expected.ValidateArtifacts(dir)
+	// Reuse the artifact validation hashes only for the same settled inodes.
+	files := [...]struct {
+		path, digest string
+		before       fcFileStamp
+		cacheable    bool
+	}{
+		{path: filepath.Join(dir, "snapshot.mem"), digest: expected.SnapshotMemSHA256},
+		{path: filepath.Join(dir, "rootfs.ext4"), digest: expected.RootfsSHA256},
+	}
+	stamp := func(path string) (fcFileStamp, bool) {
+		var s unix.Stat_t
+		if unix.Lstat(path, &s) != nil {
+			return fcFileStamp{}, false
+		}
+		return fcStampFromStat(&s)
+	}
+	for i := range files {
+		files[i].before, files[i].cacheable = stamp(files[i].path)
+	}
+	if err := expected.ValidateArtifacts(dir); err != nil {
+		return err
+	}
+	for _, file := range files {
+		if after, ok := stamp(file.path); ok && file.cacheable && file.before == after && fcStampSettled(after, time.Now()) {
+			fcVerifiedDigestCache.store(after, file.digest)
+		}
+	}
+	return nil
 }
 
 func fcTemplateCacheBytes(m fctemplate.Manifest) (int64, error) {
