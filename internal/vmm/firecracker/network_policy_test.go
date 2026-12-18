@@ -212,6 +212,17 @@ func TestAuditObservationScopeAndLossVocabulary(t *testing.T) {
 	}
 }
 
+func TestApplyNetworkRejectsInvalidGuestPortsBeforeDispatch(t *testing.T) {
+	for message, ports := range map[string][]uint16{
+		"invalid published port":   {49983, 0},
+		"too many published ports": make([]uint16, egress.MaxRules+1),
+	} {
+		if _, err := ApplyNetwork(t.Context(), "", "guest", 1, NetworkPlan{}, ports); err == nil || err.Error() != message {
+			t.Errorf("ApplyNetwork error = %v, want %q", err, message)
+		}
+	}
+}
+
 func TestAppliedNetworkRequiresSlotBoundGuestConfiguration(t *testing.T) {
 	policy := policyCapture(t)
 	plan := NetworkPlan{Policy: policy}

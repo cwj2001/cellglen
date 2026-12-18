@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"net/netip"
 
 	"github.com/cwj2001/cellglen/internal/core"
 )
@@ -19,6 +20,11 @@ type Engine interface {
 	RunningIDs(context.Context) (map[string]bool, error)
 	SyncCredentials(context.Context, core.Instance, core.Storage) error
 	Config() Config
+}
+
+// DirectPeerEngine resolves the node-local address for published guest ports.
+type DirectPeerEngine interface {
+	DirectPeerAddr(sandboxID string) (netip.Addr, error)
 }
 
 // SuspensionIntent identifies the node's accepted operation, its recorded origin

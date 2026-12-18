@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -225,12 +224,6 @@ func TestLiveHelperChild(t *testing.T) {
 	defer cancel()
 	id := fmt.Sprintf("hh-live-%d", os.Getpid())
 	slot := 32000 + os.Getpid()%700
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := listener.Addr().(*net.TCPAddr).Port
-	listener.Close()
 	call := func(verb string, args ...string) ([]byte, error) {
 		a := append([]string{"-n", d.Helper, verb, "--id", id, "--slot", strconv.Itoa(slot)}, args...)
 		out, e := exec.CommandContext(ctx, "sudo", a...).CombinedOutput()
@@ -243,7 +236,7 @@ func TestLiveHelperChild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	applied, err := fc.ApplyNetwork(ctx, d.Helper, id, slot, networkPlan, [][2]uint16{{uint16(port), 49983}})
+	applied, err := fc.ApplyNetwork(ctx, d.Helper, id, slot, networkPlan, []uint16{49983})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +283,7 @@ func TestLiveHelperChild(t *testing.T) {
 	if state, e := d.State(ctx, id); e != nil || state != "Running" {
 		t.Fatalf("cold VMM state: %s %v", state, e)
 	}
-	waitHealth(t, ctx, port)
+	waitHealth(t, ctx, slot)
 	status, alive, err := d.Alive(id)
 	if err != nil || !alive || status != run {
 		t.Fatalf("status: %+v %v %v", status, alive, err)
@@ -340,15 +333,22 @@ func TestLiveHelperChild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitHealth(t, ctx, port)
+	waitHealth(t, ctx, slot)
 	t.Logf("pause; snapshot; adopt; kill; clean; restore pid=%d start=%d; health; deferred kill/clean/net-down", restored.PID, restored.StartTicks)
 }
-func waitHealth(t *testing.T, ctx context.Context, port int) {
+func waitHealth(t *testing.T, ctx context.Context, slot int) {
 	t.Helper()
-	client := http.Client{Timeout: time.Second}
+	peer, err := fc.SlotPeerAddr(slot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := fc.NewSlotPeerHTTPTransport()
+	defer tr.CloseIdleConnections()
+	client := http.Client{Transport: tr, Timeout: time.Second}
+	health := fmt.Sprintf("http://%s/health", netip.AddrPortFrom(peer, 49983))
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
-		req, err := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("http://127.0.0.1:%d/health", port), nil)
+		req, err := http.NewRequestWithContext(ctx, "GET", health, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -711,7 +711,6 @@ func (a *Agent) retainTerminalRemoteCaptureOwnership(ctx context.Context, i core
 		var sid, dg, operationPhase string
 		if ctx.Err() != nil || a.closed || a.active[r.SnapshotID] ||
 			i.Owner.Generation == 0 || i.Owner != a.owner(i.Owner.Generation) ||
-			!slices.Equal(i.Ports, a.reservedPorts[i.ID]) ||
 			a.journal.db.QueryRow("SELECT payload,phase FROM bindings WHERE id=? AND kind='instance'", i.ID).Scan(&facts.binding, &facts.bindingPhase) != nil {
 			return deny()
 		}
@@ -736,16 +735,10 @@ func (a *Agent) retainTerminalRemoteCaptureOwnership(ctx context.Context, i core
 			return deny()
 		}
 		var expires int64
-		var portCount int
-		if a.journal.db.QueryRow("SELECT expires FROM deadlines WHERE id=?", i.ID).Scan(&expires) != nil || expires != i.ExpiresAt.UnixNano() ||
-			a.journal.db.QueryRow("SELECT COUNT(*) FROM binding_ports WHERE id=?", i.ID).Scan(&portCount) != nil || portCount != len(i.Ports) {
+		ports, err := readBindingPorts(a.journal.db, i.ID)
+		if err != nil || !a.matchesPortReservationLocked(i.ID, i.Ports, ports) ||
+			a.journal.db.QueryRow("SELECT expires FROM deadlines WHERE id=?", i.ID).Scan(&expires) != nil || expires != i.ExpiresAt.UnixNano() {
 			return deny()
-		}
-		for _, port := range i.Ports {
-			var present bool
-			if a.journal.db.QueryRow("SELECT EXISTS(SELECT 1 FROM binding_ports WHERE id=? AND guest_port=? AND host_port=?)", i.ID, port.GuestPort, port.HostPort).Scan(&present) != nil || !present {
-				return deny()
-			}
 		}
 		if a.journal.db.QueryRow("SELECT payload,phase FROM bindings WHERE id=? AND kind='snapshot'", snapshot.ID).Scan(&facts.snapshot, &facts.snapshotPhase) != nil ||
 			(facts.snapshotPhase != "starting" && facts.snapshotPhase != "cancelling" && facts.snapshotPhase != "removing") ||

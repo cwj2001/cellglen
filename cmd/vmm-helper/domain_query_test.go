@@ -447,7 +447,7 @@ func TestHelperFlagAllowedNetDNS(t *testing.T) {
 	if !helperFlagAllowed("net-dns", "id") || !helperFlagAllowed("net-dns", "slot") {
 		t.Fatal("net-dns must allow --id and --slot")
 	}
-	for _, forbidden := range []string{"host-port", "snapshot", "group", "mode"} {
+	for _, forbidden := range []string{"guest-port", "host-port", "snapshot", "group", "mode"} {
 		if helperFlagAllowed("net-dns", forbidden) {
 			t.Fatalf("net-dns must not allow --%s", forbidden)
 		}

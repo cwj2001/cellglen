@@ -630,32 +630,11 @@ func mainErr() error {
 	}()
 	current = h
 	if verb == "net-audit" {
-		f := flag.NewFlagSet(verb, flag.ContinueOnError)
-		f.SetOutput(io.Discard)
-		id := f.String("id", "", "")
-		slot := f.Int("slot", 0, "")
-		if err = f.Parse(os.Args[2:]); err != nil {
+		id, slot, err := parseAuditArgs(verb, os.Args[2:])
+		if err != nil {
 			return err
 		}
-		if len(f.Args()) != 0 {
-			return errors.New("unexpected arguments")
-		}
-		invalidFlag := false
-		f.Visit(func(value *flag.Flag) {
-			if !helperFlagAllowed(verb, value.Name) {
-				invalidFlag = true
-			}
-		})
-		if invalidFlag {
-			return errors.New("flag not supported by helper verb")
-		}
-		if !identifier.MatchString(*id) {
-			return errors.New("invalid id")
-		}
-		if *slot < 1 || *slot > 32767 {
-			return errors.New("exact audit slot required")
-		}
-		spec, socket, err := h.prepareAudit(h.gid, *id, *slot)
+		spec, socket, err := h.prepareAudit(h.gid, id, slot)
 		if err != nil {
 			return err
 		}
@@ -679,8 +658,9 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 	snapshot := f.String("snapshot", "", "")
 	group := f.String("group", "", "")
 	mode := f.String("mode", "", "")
-	var ports stringsFlag
-	f.Var(&ports, "host-port", "")
+	var guestPorts, legacyHostPorts stringsFlag
+	f.Var(&guestPorts, "guest-port", "")
+	f.Var(&legacyHostPorts, "host-port", "")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
@@ -700,6 +680,17 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 		return errors.New("invalid id")
 	}
 	switch verb {
+	case "net-audit-open":
+		return errors.New("net-audit-open requires vmm-helper daemon")
+	case "net-audit-rules":
+		if *slot < 1 || *slot > 32767 {
+			return errors.New("exact audit slot required")
+		}
+		resp, err := h.handleAuditRules(*id, *slot)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(resp)
 	case "audit-counters":
 		data, err := readInput()
 		if err != nil {
@@ -762,6 +753,10 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 		if !identifier.MatchString(*id) {
 			return errors.New("invalid id")
 		}
+		published, err := parsePublishedGuestPorts(guestPorts, legacyHostPorts)
+		if err != nil {
+			return err
+		}
 		data, err := readInput()
 		if err != nil {
 			return err
@@ -775,7 +770,7 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 			return err
 		}
 		defer unlock()
-		return h.up(peerGID, *id, *slot, ports, plan, out)
+		return h.up(*id, *slot, published, plan, out)
 	case "net-update":
 		if !identifier.MatchString(*id) {
 			return errors.New("invalid id")

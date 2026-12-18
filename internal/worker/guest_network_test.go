@@ -78,8 +78,14 @@ func newGuestNetworkFixture(t *testing.T) *guestNetworkFixture {
 	return g
 }
 
-func (g *guestNetworkFixture) client(t *testing.T) *http.Client {
-	return &http.Client{Transport: suspensionTransport(func(r *http.Request) (*http.Response, error) {
+const guestNetworkTestID = "guest-network"
+
+func (g *guestNetworkFixture) engine(t *testing.T) *Firecracker {
+	t.Helper()
+	client := &http.Client{Transport: suspensionTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != testSlotOneEnvd {
+			t.Errorf("guest network envd request targeted %s", r.URL.Host)
+		}
 		switch r.URL.Path {
 		case "/init":
 			g.initialized++
@@ -138,6 +144,7 @@ func (g *guestNetworkFixture) client(t *testing.T) *http.Client {
 			return nil, nil
 		}
 	})}
+	return newTestPeerEngine(&Worker{client: client}, guestNetworkTestID)
 }
 
 func guestCapture(t *testing.T, enabled, deny bool, count int) egress.Captured {
@@ -179,8 +186,8 @@ func TestGuestNetworkFreshCapturedResolverAndRestoreRebind(t *testing.T) {
 	g := newGuestNetworkFixture(t)
 	policy := guestCapture(t, true, false, 2)
 	before, _ := json.Marshal(policy)
-	i := core.Instance{StorageMode: "none", AccessToken: strings.Repeat("a", 64), Egress: policy, Ports: []core.PortMapping{{GuestPort: core.EnvdPort, HostPort: 24983}}, EnvVars: map[string]string{"PATH": "/untrusted", "RES_OPTIONS": "attempts:9"}}
-	f := &Firecracker{w: &Worker{client: g.client(t)}}
+	i := core.Instance{ID: guestNetworkTestID, StorageMode: "none", AccessToken: strings.Repeat("a", 64), Egress: policy, Ports: []core.PortMapping{{GuestPort: core.EnvdPort}}, EnvVars: map[string]string{"PATH": "/untrusted", "RES_OPTIONS": "attempts:9"}}
+	f := g.engine(t)
 	if err := f.w.initializeFresh(context.Background(), i); err != nil {
 		t.Fatal(err)
 	}
@@ -232,9 +239,9 @@ func TestGuestNetworkDenyNoDNSAndResolverBounds(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			g := newGuestNetworkFixture(t)
 			p := guestCapture(t, false, tc.deny, tc.count)
-			i := core.Instance{Egress: p, AccessToken: "captured", Ports: []core.PortMapping{{GuestPort: core.EnvdPort, HostPort: 24983}}}
+			i := core.Instance{ID: guestNetworkTestID, Egress: p, AccessToken: "captured", Ports: []core.PortMapping{{GuestPort: core.EnvdPort}}}
 			g.token = i.AccessToken
-			f := &Firecracker{w: &Worker{client: g.client(t)}}
+			f := g.engine(t)
 			if err := f.bootstrapGuestNetwork(context.Background(), i, guestSlot(p, 1), false); err != nil {
 				t.Fatal(err)
 			}
@@ -261,9 +268,9 @@ func TestGuestNetworkRejectsUnsafePathsAndUnsupportedIPv6(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			g := newGuestNetworkFixture(t)
 			p := guestCapture(t, true, false, 1)
-			i := core.Instance{Egress: p, AccessToken: "captured", Ports: []core.PortMapping{{GuestPort: core.EnvdPort, HostPort: 24983}}}
+			i := core.Instance{ID: guestNetworkTestID, Egress: p, AccessToken: "captured", Ports: []core.PortMapping{{GuestPort: core.EnvdPort}}}
 			g.token = i.AccessToken
-			f := &Firecracker{w: &Worker{client: g.client(t)}}
+			f := g.engine(t)
 			restored := false
 			outside := filepath.Join(t.TempDir(), "sentinel")
 			if err := os.WriteFile(outside, []byte("unchanged"), 0600); err != nil {
@@ -321,7 +328,7 @@ func TestGuestNetworkRejectsUnboundCaptureBeforePrivilegedProcess(t *testing.T) 
 		t.Run(kind, func(t *testing.T) {
 			g := newGuestNetworkFixture(t)
 			n := guestSlot(p, 1)
-			i := core.Instance{Egress: p}
+			i := core.Instance{ID: guestNetworkTestID, Egress: p, Ports: []core.PortMapping{{GuestPort: core.EnvdPort}}}
 			switch kind {
 			case "slot":
 				n.Guest.Slot = 2
@@ -334,7 +341,7 @@ func TestGuestNetworkRejectsUnboundCaptureBeforePrivilegedProcess(t *testing.T) 
 			case "capture":
 				i.Egress.Digest = "'; false; '"
 			}
-			f := &Firecracker{w: &Worker{client: g.client(t)}}
+			f := g.engine(t)
 			if err := f.bootstrapGuestNetwork(context.Background(), i, n, false); err == nil || g.processes != 0 {
 				t.Fatal("unbound or unvalidated network reached root process")
 			}
@@ -352,9 +359,9 @@ func TestGuestResolverReplacementDoesNotFollowSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := guestCapture(t, false, false, 1)
-	i := core.Instance{Egress: p, AccessToken: "captured", Ports: []core.PortMapping{{GuestPort: core.EnvdPort, HostPort: 24983}}}
+	i := core.Instance{ID: guestNetworkTestID, Egress: p, AccessToken: "captured", Ports: []core.PortMapping{{GuestPort: core.EnvdPort}}}
 	g.token = i.AccessToken
-	f := &Firecracker{w: &Worker{client: g.client(t)}}
+	f := g.engine(t)
 	if err := f.bootstrapGuestNetwork(context.Background(), i, guestSlot(p, 1), false); err != nil {
 		t.Fatal(err)
 	}
@@ -385,12 +392,13 @@ func TestGuestNetworkDomainPolicyRoutesDNSThroughSlotGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	i := core.Instance{
+		ID:          guestNetworkTestID,
 		StorageMode: "none",
 		AccessToken: strings.Repeat("d", 64),
 		Egress:      policy,
-		Ports:       []core.PortMapping{{GuestPort: core.EnvdPort, HostPort: 24983}},
+		Ports:       []core.PortMapping{{GuestPort: core.EnvdPort}},
 	}
-	f := &Firecracker{w: &Worker{client: g.client(t)}}
+	f := g.engine(t)
 	if err := f.w.initializeFresh(context.Background(), i); err != nil {
 		t.Fatal(err)
 	}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -43,6 +44,10 @@ type authority struct {
 	// slotFileCheck defaults to rootFile when nil. Overridden only in
 	// unprivileged unit tests of the daemon/slotIndex layer.
 	slotFileCheck func(*os.File, bool) error
+
+	// Nil in production: verify installed policy and bind in the slot netns.
+	inspectNet  func(state) ([]netip.Addr, egress.RulesetPlan, error)
+	openAuditFD func(slot int, group uint16) (*os.File, error)
 
 	// In-process locks layered BEFORE kernel flock(2) so contending daemon
 	// goroutines park in the Go scheduler instead of pinning OS threads while
@@ -870,10 +875,10 @@ func (h *authority) slotEntries() ([]os.DirEntry, error) {
 }
 
 // Package-level wrappers preserving existing test hooks on global `current`.
-func load(n int) (state, error)                         { return current.load(n) }
-func save(s state) error                                { return current.save(s) }
-func reserveSlot(s state) error                         { return current.reserveSlot(s) }
-func recordFor(id string, n int) (state, error)         { return current.recordFor(id, n) }
+func load(n int) (state, error)                 { return current.load(n) }
+func save(s state) error                        { return current.save(s) }
+func reserveSlot(s state) error                 { return current.reserveSlot(s) }
+func recordFor(id string, n int) (state, error) { return current.recordFor(id, n) }
 func withID(id string, slot int, fn func(state) error) error {
 	return current.withID(id, slot, fn)
 }

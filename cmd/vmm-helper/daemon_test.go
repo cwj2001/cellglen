@@ -1103,7 +1103,7 @@ func TestPartitionNamespaceRulesetKernelParity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s compileNetwork: %v", label, err)
 		}
-		script, err := namespaceNATScript(compiled, host, peer, []portMapping{{host: 18080, guest: 8080}}, netPlan.HostStoragePorts, nil, netPlan.Policy)
+		script, err := namespaceNATScript(compiled, host, peer, []uint16{8080}, netPlan.HostStoragePorts, nil, netPlan.Policy)
 		if err != nil {
 			t.Fatalf("%s namespaceNATScript: %v", label, err)
 		}

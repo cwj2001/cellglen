@@ -43,7 +43,7 @@ func fcSuspensionFixture(t *testing.T) (*Firecracker, *fcSuspensionDriver, core.
 		t.Fatal(err)
 	}
 	n := openNumeric(t, filepath.Join(t.TempDir(), "resources"), Guaranteed, 8<<30, numericReader())
-	i := core.Instance{ID: "fc-suspend", StorageMode: "none", TemplateID: "qualified", AccessToken: strings.Repeat("a", 64), CPUCount: 1, MemoryMB: 512, DiskSizeMB: 512, Ports: []core.PortMapping{{GuestPort: core.EnvdPort, HostPort: 24983}}, CreatedAt: time.Now().Add(-time.Minute), ExpiresAt: time.Now().Add(time.Hour), Owner: core.ExecutionOwner{NodeID: "node-one", Incarnation: "incarnation-one", Generation: 1}}
+	i := core.Instance{ID: "fc-suspend", StorageMode: "none", TemplateID: "qualified", AccessToken: strings.Repeat("a", 64), CPUCount: 1, MemoryMB: 512, DiskSizeMB: 512, Ports: []core.PortMapping{{GuestPort: core.EnvdPort}}, CreatedAt: time.Now().Add(-time.Minute), ExpiresAt: time.Now().Add(time.Hour), Owner: core.ExecutionOwner{NodeID: "node-one", Incarnation: "incarnation-one", Generation: 1}}
 	claim, err := n.Acquire(context.Background(), i.ID, home, 1000, 512<<20)
 	if err != nil {
 		t.Fatal(err)
@@ -61,14 +61,16 @@ func fcSuspensionFixture(t *testing.T) (*Firecracker, *fcSuspensionDriver, core.
 	driver := &fcSuspensionDriver{run: fcRun{PID: os.Getpid(), StartTicks: counter.start}, state: "Running"}
 	w := &Worker{resources: n, config: Config{Home: home, CPUCount: 1, MemoryMB: 512, DiskSizeMB: 512, OperationTimeoutSeconds: 2}}
 	w.client = &http.Client{Transport: suspensionTransport(func(r *http.Request) (*http.Response, error) {
-		if r.Method != http.MethodPost || r.URL.Path != "/freeze" {
-			t.Errorf("unexpected guest effect during pause: %s %s", r.Method, r.URL.Path)
+		if r.Method != http.MethodPost || r.URL.Path != "/freeze" || r.URL.Host != testSlotOneEnvd {
+			t.Errorf("unexpected guest effect during pause: %s %s", r.Method, r.URL)
 			return nil, errors.New("unexpected guest effect")
 		}
 		*freezes++
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"frozen":2,"failed":0,"notFrozen":0,"unobservable":0,"requested":2,"mode":"legacy"}`))}, nil
 	})}
-	return &Firecracker{w: w, driver: driver}, driver, i, freezes
+	f := newTestPeerEngine(w, i.ID)
+	f.driver = driver
+	return f, driver, i, freezes
 }
 
 func TestFirecrackerPauseLostACKRedeliveryDoesNotRefreeze(t *testing.T) {
@@ -144,6 +146,18 @@ func TestForgetSuspensionRemovesWitnessIdempotently(t *testing.T) {
 	}
 	if err := f.ForgetSuspension(context.Background(), core.Instance{ID: "../escape"}); err == nil {
 		t.Fatal("accepted an invalid instance identity")
+	}
+}
+
+func TestSuspensionWitnessV1RequiresLegacyPort(t *testing.T) {
+	i := core.Instance{Ports: []core.PortMapping{{GuestPort: core.EnvdPort, HostPort: 24983}}}
+	identity, ok := suspensionIdentityV1(i)
+	if !ok || identity == "" {
+		t.Fatal("legacy execution lost its version 1 witness identity")
+	}
+	i.Ports[0].HostPort = 0
+	if identity, ok := suspensionIdentityV1(i); identity != "" || ok {
+		t.Fatal("direct execution acquired a legacy witness identity")
 	}
 }
 

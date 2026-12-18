@@ -56,8 +56,8 @@ Options:
   --max-instances N             Max concurrent sandboxes (default: 8)
   --max-snapshots N             Max local snapshots (default: 32)
   --memory-pool-mb N            Guaranteed RAM pool MiB (default: 4096)
-  --port-min N                  Start of local forwarding port range (default: 6000)
-  --port-max N                  End of local forwarding port range (default: 6999)
+  --port-min N                  Start of legacy host port range (default: 6000)
+  --port-max N                  End of legacy host port range (default: 6999)
   --bin-dir ABS_PATH            Directory containing cellglen/vmm-helper (default: /usr/local/bin)
   --firecracker ABS_PATH        Pinned Firecracker binary path (default: /opt/cellglen/firecracker)
   --kernel ABS_PATH             Pinned FUSE-capable guest kernel path (default: /opt/cellglen/vmlinux)
@@ -306,7 +306,7 @@ func parseInitArgs(args []string) (initOptions, helpKind, error) {
 	if *memoryPoolMB < *memoryMB || *memoryPoolMB > 16*1024*1024 {
 		return o, helpNone, errInput
 	}
-	if *portMin < 1024 || *portMax > 65535 || *portMax < *portMin || *maxInstances > (*portMax-*portMin+1) {
+	if *portMin < 1024 || *portMax > 65535 || *portMax < *portMin {
 		return o, helpNone, errInput
 	}
 	if *nodeUID <= 0 || *nodeUID == 65535 {

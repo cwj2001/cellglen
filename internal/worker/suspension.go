@@ -86,7 +86,7 @@ func suspensionIdentity(i core.Instance) string {
 // Authenticate the original scalar witness before promoting an explicit write.
 // An envd-only identity can never authorize a larger current allocation.
 func suspensionIdentityV1(i core.Instance) (string, bool) {
-	if len(i.Ports) != 1 || i.Ports[0].GuestPort != core.EnvdPort {
+	if len(i.Ports) != 1 || i.Ports[0].GuestPort != core.EnvdPort || i.Ports[0].HostPort == 0 {
 		return "", false
 	}
 	identity := struct {
@@ -143,7 +143,7 @@ func (w *Worker) ForgetSuspension(ctx context.Context, i core.Instance) error {
 	return d.Sync()
 }
 func (w *Worker) readSuspension(i core.Instance) (*suspensionWitness, error) {
-	if !identifier.MatchString(i.ID) || core.ValidatePortMappings(i.Ports) != nil {
+	if !identifier.MatchString(i.ID) || core.ValidateGuestPortMappings(i.Ports) != nil {
 		return nil, errors.New("invalid suspension identifier")
 	}
 	path := w.suspensionPath(i)
@@ -173,7 +173,7 @@ func (w *Worker) readSuspension(i core.Instance) (*suspensionWitness, error) {
 }
 
 func (w *Worker) writeSuspension(i core.Instance, record *suspensionWitness) error {
-	if core.ValidatePortMappings(i.Ports) != nil || !validSuspensionWitnessIdentity(i, record) {
+	if core.ValidateGuestPortMappings(i.Ports) != nil || !validSuspensionWitnessIdentity(i, record) {
 		return errors.New("invalid suspension witness identity")
 	}
 	next := *record

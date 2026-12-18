@@ -63,15 +63,17 @@ func (a *Agent) allowsGuestPorts(guests []int) bool {
 	return true
 }
 func (a *Agent) validAllocatedPorts(ports []core.PortMapping) bool {
-	if core.ValidatePortMappings(ports) != nil {
+	if core.ValidateGuestPortMappings(ports) != nil {
+		return false
+	}
+	direct := core.IsDirectPortMappings(ports)
+	if direct && a.directPeer == nil {
 		return false
 	}
 	for _, mapping := range ports {
-		if mapping.HostPort < a.cfg.PortMin || mapping.HostPort > a.cfg.PortMax {
+		if !direct && (mapping.HostPort < a.cfg.PortMin || mapping.HostPort > a.cfg.PortMax) {
 			return false
 		}
-	}
-	for _, mapping := range ports {
 		if mapping.GuestPort != core.EnvdPort {
 			if _, found := slices.BinarySearch(a.cfg.HTTPPorts, mapping.GuestPort); !found {
 				return false

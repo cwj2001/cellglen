@@ -4,31 +4,42 @@ import (
 	"context"
 	"errors"
 	"net"
-	"strconv"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
-// provePortListeners checks host publication separately from the managed guest
+// provePortListeners checks TCP publication separately from the managed guest
 // application's readiness probe. All listeners must accept in one complete pass
 // within the caller's existing operation deadline; no new readiness budget is added.
 func (w *Worker) provePortListeners(ctx context.Context, i core.Instance) error {
-	if err := core.ValidatePortMappings(i.Ports); err != nil {
+	if err := core.ValidateGuestPortMappings(i.Ports); err != nil {
 		return err
 	}
 	deadline, finite := ctx.Deadline()
 	if !finite || time.Until(deadline) <= 0 {
 		return errors.New("host listener readiness requires a live finite deadline")
 	}
-	dialer := net.Dialer{Timeout: 100 * time.Millisecond}
+	var dialer net.Dialer
 	for {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(errors.New("host listener readiness deadline expired"), err)
 		}
 		ready := true
 		for _, mapping := range i.Ports {
-			connection, err := dialer.DialContext(ctx, "tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(mapping.HostPort)))
+			endpoint, direct, err := w.guestDialTarget(i, mapping.GuestPort)
+			if err != nil {
+				return err
+			}
+			attemptCtx, cancelAttempt := context.WithTimeout(ctx, 100*time.Millisecond)
+			var connection net.Conn
+			if direct {
+				connection, err = firecracker.DialSlotPeerContext(attemptCtx, endpoint.Addr(), endpoint.Port())
+			} else {
+				connection, err = dialer.DialContext(attemptCtx, "tcp4", endpoint.String())
+			}
+			cancelAttempt()
 			if err != nil {
 				ready = false
 				break

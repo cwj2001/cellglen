@@ -117,7 +117,7 @@ If you are inspecting or customizing raw JSON manually instead of running `cellg
 | PostgreSQL DSN | Point `postgresDsnFile` to a `0600` URI file (`sslmode=verify-full` for remote DBs under the default policy). |
 | Template & geometry | Set `worker.firecracker`, `kernel`, `helper`, `templateDir`/`templates[]`, and matching `cpuCount`/`memoryMB`/`diskSizeMB`. |
 | Default storage mode | `controller.example.json` leaves `storageBindings` empty and omits `defaultStorageMode` so requests must pass `storageMode: "none"` explicitly; add `"defaultStorageMode": "none"` (matching `cellglen init`) if you want ordinary SDK creates to work without a storage selector. |
-| Capacity & ports | Size `memoryPoolBytes`, `maxInstances`, `maxSnapshots`, `portMin..portMax`, and optional `nodeResources.disk` / `runtimeCPU` to real host capacity. |
+| Capacity & ports | Size `memoryPoolBytes`, `maxInstances`, `maxSnapshots`, and optional `nodeResources.disk` / `runtimeCPU` to real host capacity. Keep `portMin..portMax` for compatibility. |
 | Gateway node `incarnation` | Auto-filled from PostgreSQL by `cellglen cluster gateway-bundle` after `cluster publish` (or read via `cellglen node list`). |
 
 Before starting services, validate with `cellglen config check --controller ... --node ... [--gateway ...]`, repeating `--node` for every node in the controller configuration.

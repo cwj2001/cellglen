@@ -2,13 +2,13 @@ package nodeagent
 
 import (
 	"context"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 )
 
 const defaultMaxConcurrentGuestRequests = 64
@@ -26,7 +26,7 @@ func newGuestTransport(limit int) *guestTransport {
 		limit = defaultMaxConcurrentGuestRequests
 	}
 	return &guestTransport{
-		Transport: &http.Transport{Proxy: nil, MaxIdleConns: 128, MaxIdleConnsPerHost: 32, IdleConnTimeout: 30 * time.Second},
+		Transport: firecracker.NewSlotPeerHTTPTransport(),
 		limit:     int64(limit),
 	}
 }

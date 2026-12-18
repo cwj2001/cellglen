@@ -323,9 +323,24 @@ func TestFirecrackerRestoreThawFailureRetainsExecution(t *testing.T) {
 			t.Setenv("N1_PLAN", string(planJSON))
 			t.Setenv("N1_NETWORK", string(resultJSON))
 			for name, script := range map[string]string{
-				"sudo":   "#!/bin/sh\n[ \"$1\" = -n ] || exit 1\nshift\nexec \"$@\"\n",
-				"cp":     "#!/bin/sh\nshift\nexec /bin/cp \"$@\"\n",
-				"helper": "#!/bin/sh\ncase $1 in\nnet-plan) cat >/dev/null; printf '%s' \"$N1_PLAN\";;\nnet-up) cat >/dev/null; printf '%s' \"$N1_NETWORK\";;\nstatus) printf '%s' '{\"slot\":1}';;\nnet-down) exit 0;;\n*) exit 1;;\nesac\n",
+				"sudo": "#!/bin/sh\n[ \"$1\" = -n ] || exit 1\nshift\nexec \"$@\"\n",
+				"cp":   "#!/bin/sh\nshift\nexec /bin/cp \"$@\"\n",
+				"helper": `#!/bin/sh
+case $1 in
+net-plan) cat >/dev/null; printf '%s' "$N1_PLAN";;
+net-up)
+	[ "$*" = 'net-up --id restored --slot 1 --guest-port 8080 --guest-port 49983' ] || {
+		printf 'unexpected net-up arguments: %s\n' "$*" >&2
+		exit 1
+	}
+	cat >/dev/null
+	printf '%s' "$N1_NETWORK"
+	;;
+status) printf '%s' '{"slot":1}';;
+net-down) exit 0;;
+*) exit 1;;
+esac
+`,
 			} {
 				if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0700); err != nil {
 					t.Fatal(err)
@@ -338,7 +353,7 @@ func TestFirecrackerRestoreThawFailureRetainsExecution(t *testing.T) {
 				t.Fatal(err)
 			}
 			driver := &fcRestoreStartupDriver{run: fcRun{PID: os.Getpid(), StartTicks: counters.start}}
-			i := core.Instance{ID: "restored", StorageMode: "none", AccessToken: strings.Repeat("a", 64), CPUCount: 1, MemoryMB: 512, DiskSizeMB: 512, Ports: []core.PortMapping{{GuestPort: core.EnvdPort, HostPort: 24983}}}
+			i := core.Instance{ID: "restored", StorageMode: "none", AccessToken: strings.Repeat("a", 64), CPUCount: 1, MemoryMB: 512, DiskSizeMB: 512, Ports: []core.PortMapping{{GuestPort: 8080}, {GuestPort: core.EnvdPort}}}
 			snap := core.Snapshot{ID: "captured", EngineRef: "platform-captured:capture", AccessToken: strings.Repeat("b", 64), StorageMode: "none"}
 			i.Egress, snap.Egress = policy, policy
 			thaws := 0
@@ -353,6 +368,9 @@ func TestFirecrackerRestoreThawFailureRetainsExecution(t *testing.T) {
 				currentToken = i.AccessToken
 			}
 			w.client = &http.Client{Transport: suspensionTransport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host != testSlotOneEnvd {
+					t.Errorf("startup envd request targeted %s", r.URL.Host)
+				}
 				status := http.StatusNoContent
 				switch r.URL.Path {
 				case "/health":
@@ -402,6 +420,7 @@ func TestFirecrackerRestoreThawFailureRetainsExecution(t *testing.T) {
 				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
 			})}
 			f := &Firecracker{w: w, driver: driver}
+			w.guestAddr = f.directPeerEndpoint
 			if fresh {
 				_, err = f.Provision(context.Background(), i, core.Storage{})
 			} else {

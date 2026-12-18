@@ -62,7 +62,7 @@ cellglen template build --preset base --rootfs /path/to/prepared-rootfs.ext4 \
 | `--with-s3fs` | Install `s3fs-fuse` for S3 `/dataset` bindings (default off). |
 | `--helper`, `--envd` | Absolute paths to `vmm-helper` (`/usr/local/bin/vmm-helper`) and `cellglen-envd`. |
 | `--rootfs` | Prebuilt ext4 image with guest init + `envd` already installed (skips container build). |
-| `--slot`, `--port` | Free temporary slot (`1..32767`, default `1`) and localhost port (`1024..65535`, default `49990`). |
+| `--slot`, `--port` | Free temporary slot (`1..32767`, default `1`). The builder contacts `envd` directly. Legacy `--port` (`0` or `1024..65535`) is accepted but does not bind a host port. |
 | `--vcpus`, `--memory`, `--disk-size-mib` | Exact geometry matching node config (defaults `1`, `512`, `1024`). |
 | `--source`, `--group`, `--dry-run` | Custom recipe dir (`Dockerfile` + `init.sh`), optional leaf cgroup, or dry-run plan. |
 

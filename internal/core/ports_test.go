@@ -1,6 +1,7 @@
 package core
 
 import (
+	"net/netip"
 	"slices"
 	"testing"
 )
@@ -33,6 +34,51 @@ func TestPortMappingsRequireWholeDistinctCanonicalSet(t *testing.T) {
 	}
 	if instance.RawURL() != "http://127.0.0.1:30002" {
 		t.Fatal("internal envd addressing selected the application listener")
+	}
+}
+
+func TestDirectGuestPortMappings(t *testing.T) {
+	direct := []PortMapping{{GuestPort: 1}, {GuestPort: EnvdPort}, {GuestPort: 65535}}
+	legacy := []PortMapping{{GuestPort: 1, HostPort: 30001}, {GuestPort: EnvdPort, HostPort: 30002}}
+	if !IsDirectPortMappings(direct) || IsDirectPortMappings(legacy) || IsDirectPortMappings(nil) ||
+		ValidateGuestPortMappings(direct) != nil || ValidateGuestPortMappings(legacy) != nil || ValidatePortMappings(direct) == nil {
+		t.Fatal("direct and legacy allocations were not distinguished")
+	}
+	for name, ports := range map[string][]PortMapping{
+		"empty":          nil,
+		"missing envd":   {{GuestPort: 8080}},
+		"duplicate":      {{GuestPort: EnvdPort}, {GuestPort: EnvdPort}},
+		"unordered":      {{GuestPort: EnvdPort}, {GuestPort: 8080}},
+		"zero":           {{GuestPort: 0}, {GuestPort: EnvdPort}},
+		"too high":       {{GuestPort: EnvdPort}, {GuestPort: 65536}},
+		"direct first":   {direct[0], legacy[1]},
+		"legacy first":   {legacy[0], direct[1]},
+		"duplicate host": {legacy[0], {GuestPort: EnvdPort, HostPort: 30001}},
+	} {
+		if ValidateGuestPortMappings(ports) == nil {
+			t.Errorf("accepted %s mappings", name)
+		}
+	}
+	i := Instance{Ports: direct}
+	if port, ok := i.HostPort(EnvdPort); ok || port != 0 || i.RawURL() != "" {
+		t.Fatal("a direct guest acquired a loopback endpoint")
+	}
+	peer := netip.MustParseAddr("10.200.0.3")
+	if u, ok := i.PeerURL(peer, EnvdPort); !ok || u != "http://10.200.0.3:49983" {
+		t.Fatalf("envd peer URL = %q, %v", u, ok)
+	}
+	if u, ok := (Instance{Ports: legacy}).PeerURL(peer, 1); !ok || u != "http://10.200.0.3:1" {
+		t.Fatalf("legacy guest peer URL = %q, %v", u, ok)
+	}
+	for _, port := range []int{0, 8080, 65536} {
+		if u, ok := i.PeerURL(peer, port); ok || u != "" || i.HasGuestPort(port) {
+			t.Errorf("unpublished guest port %d has URL %q", port, u)
+		}
+	}
+	for _, invalid := range []netip.Addr{{}, netip.MustParseAddr("::1"), netip.MustParseAddr("::ffff:10.200.0.3"), netip.MustParseAddr("fe80::1%eth0")} {
+		if u, ok := i.PeerURL(invalid, EnvdPort); ok || u != "" {
+			t.Errorf("invalid peer %s has URL %q", invalid, u)
+		}
 	}
 }
 

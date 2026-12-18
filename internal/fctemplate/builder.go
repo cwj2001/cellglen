@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
@@ -31,7 +33,7 @@ type BuildOptions struct {
 	BaseImage string
 	WithS3FS  bool
 	Slot      int
-	Port      int
+	Port      int // legacy localhost port; accepted for compatibility but not used
 	Memory    int
 	VCPUs     int
 	DiskMiB   int
@@ -53,7 +55,7 @@ func ValidateBuildOptions(o BuildOptions) error {
 	if o.DiskMiB < 1 || int64(o.DiskMiB) > (1<<63-1)/MiB || o.VCPUs < 1 || o.VCPUs > 32 || o.Memory < 128 || o.Memory > 1048576 {
 		return errors.New("invalid template CPU, memory or raw disk geometry")
 	}
-	if o.Port < 1024 || o.Port > 65535 {
+	if o.Port != 0 && (o.Port < 1024 || o.Port > 65535) {
 		return errors.New("invalid temporary localhost envd port")
 	}
 	if !ValidBaseImageRef(o.BaseImage) {
@@ -305,7 +307,7 @@ func Build(ctx context.Context, o BuildOptions) (err error) {
 	if e != nil {
 		return e
 	}
-	applied, e := firecracker.ApplyNetwork(ctx, o.Helper, id, o.Slot, networkPlan, [][2]uint16{{uint16(o.Port), 49983}})
+	applied, e := firecracker.ApplyNetwork(ctx, o.Helper, id, o.Slot, networkPlan, []uint16{core.EnvdPort})
 	if e != nil {
 		return e
 	}
@@ -318,14 +320,21 @@ func Build(ctx context.Context, o BuildOptions) (err error) {
 		err = errors.Join(err, d.Kill(context.Background(), id))
 		err = errors.Join(err, firecracker.RunNetworkHelper(context.Background(), o.Helper, "net-down", nil, stdout, stderr, "--id", id, "--slot", fmt.Sprint(o.Slot)))
 	}()
+	peer, e := firecracker.SlotPeerAddr(o.Slot)
+	if e != nil {
+		return e
+	}
 	n := struct{ Namespace, Tap, MAC string }{applied.Namespace, applied.Tap, applied.GuestMAC}
 	if _, e = d.Boot(ctx, id, firecracker.Machine{VCPUs: o.VCPUs, MemoryMiB: o.Memory}, disk, firecracker.Network{Namespace: n.Namespace, TapName: n.Tap, GuestMAC: n.MAC}, firecracker.Placement{Name: o.Group}, "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/init.sh quiet"); e != nil {
 		return e
 	}
-	client := &http.Client{Timeout: time.Second}
+	tr := firecracker.NewSlotPeerHTTPTransport()
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: time.Second}
+	healthURL := fmt.Sprintf("http://%s/health", netip.AddrPortFrom(peer, core.EnvdPort))
 	deadline := time.Now().Add(40 * time.Second)
 	for {
-		r, e := client.Get(fmt.Sprintf("http://127.0.0.1:%d/health", o.Port))
+		r, e := client.Get(healthURL)
 		if e == nil {
 			r.Body.Close()
 			if r.StatusCode == 204 {

@@ -36,13 +36,15 @@ func TestValidateBuildOptionsAndContainerBuildArgs(t *testing.T) {
 		Rootfs:    "/srv/cellglen/templates/.stage/rootfs.ext4",
 		BaseImage: "python:3.12-alpine",
 		Slot:      12,
-		Port:      49990,
 		VCPUs:     2,
 		Memory:    1024,
 		DiskMiB:   2048,
 	}
-	if err := ValidateBuildOptions(opts); err != nil {
-		t.Fatalf("ValidateBuildOptions valid: %v", err)
+	for _, port := range []int{0, 1024, 49990, 65535} {
+		opts.Port = port
+		if err := ValidateBuildOptions(opts); err != nil {
+			t.Errorf("ValidateBuildOptions with port %d: %v", port, err)
+		}
 	}
 
 	for _, tc := range []struct {
@@ -115,7 +117,9 @@ func TestValidateBuildOptionsRejections(t *testing.T) {
 		{"invalid vcpus", func(o *BuildOptions) { o.VCPUs = 0 }},
 		{"invalid memory", func(o *BuildOptions) { o.Memory = 64 }},
 		{"invalid disk", func(o *BuildOptions) { o.DiskMiB = 0 }},
-		{"invalid port", func(o *BuildOptions) { o.Port = 80 }},
+		{"negative port", func(o *BuildOptions) { o.Port = -1 }},
+		{"privileged port", func(o *BuildOptions) { o.Port = 80 }},
+		{"port above range", func(o *BuildOptions) { o.Port = 65536 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o := base

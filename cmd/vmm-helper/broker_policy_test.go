@@ -50,7 +50,7 @@ func TestTransparentBrokerPlanCompileAndMultiPortNATDNAT(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compileNetwork non-broker: %v", err)
 	}
-	nonBrokerScript, err := namespaceNATScript(nonBrokerNFT, host, peer, []portMapping{{20001, 49983}}, nonBrokerPlan.HostStoragePorts, nil, nonBrokerPlan.Policy)
+	nonBrokerScript, err := namespaceNATScript(nonBrokerNFT, host, peer, []uint16{49983}, nonBrokerPlan.HostStoragePorts, nil, nonBrokerPlan.Policy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +83,7 @@ func TestTransparentBrokerPlanCompileAndMultiPortNATDNAT(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	brokerScript, err := namespaceNATScript(brokerNFT, host, peer, []portMapping{{20001, 49983}}, brokerPlan.HostStoragePorts, brokerPorts, brokerPlan.Policy)
+	brokerScript, err := namespaceNATScript(brokerNFT, host, peer, []uint16{49983}, brokerPlan.HostStoragePorts, brokerPorts, brokerPlan.Policy)
 	if err != nil {
 		t.Fatal(err)
 	}

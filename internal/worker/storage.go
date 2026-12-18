@@ -136,7 +136,8 @@ timeout 12 stat /dataset >/dev/null 2>&1
 // The token must be the identity currently installed in envd, including during
 // frozen restore before the snapshot identity is rotated.
 func (w *Worker) readStorageMarker(ctx context.Context, i core.Instance, storage core.Storage, currentToken string) (err error) {
-	if err := core.ValidatePortMappings(i.Ports); err != nil {
+	baseURL, err := w.envdURL(i)
+	if err != nil {
 		return err
 	}
 	expected, err := hex.DecodeString(storage.ReadinessSHA256)
@@ -146,7 +147,7 @@ func (w *Worker) readStorageMarker(ctx context.Context, i core.Instance, storage
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, i.RawURL()+"/files?path="+url.QueryEscape(core.ReadinessPath), nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/files?path="+url.QueryEscape(core.ReadinessPath), nil)
 	if err != nil {
 		logSuspensionFailure(ctx, i, "", "storage-marker", "request-construct", err, 0)
 		return errors.New("cannot construct storage readiness request")
@@ -184,12 +185,13 @@ func (w *Worker) readStorageMarker(ctx context.Context, i core.Instance, storage
 // Restore supplies the captured token because refresh precedes identity rotation;
 // ordinary refresh supplies the instance's currently installed token.
 func (w *Worker) readCapturedCredentials(ctx context.Context, i core.Instance, token string) ([]byte, error) {
-	if err := core.ValidatePortMappings(i.Ports); err != nil {
+	baseURL, err := w.envdURL(i)
+	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, i.RawURL()+"/files?path=%2Frun%2Fplatform-storage%2Fpasswd", nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/files?path=%2Frun%2Fplatform-storage%2Fpasswd", nil)
 	if err != nil {
 		return nil, errors.New("cannot construct captured credential request")
 	}

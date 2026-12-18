@@ -31,7 +31,13 @@ func (a *Agent) loadAdmission() error {
 				err = errors.New("invalid durable complete port allocation")
 				break
 			}
-			expected[id] = value.Ports
+			if core.IsDirectPortMappings(value.Ports) {
+				// Direct bindings own only their declaration. Any SQL port row
+				// for one is rejected as an orphan below.
+				a.reservedPorts[id] = value.Ports
+			} else {
+				expected[id] = value.Ports
+			}
 			a.instanceCount++
 		} else if kind == "snapshot" {
 			a.snapshotCount++
@@ -82,6 +88,10 @@ func (a *Agent) loadAdmission() error {
 	return nil
 }
 
+func (a *Agent) canAllocatePortsLocked(count int) bool {
+	return a.directPeer != nil || len(a.freePorts) >= count
+}
+
 func (a *Agent) releaseAdmission(id, kind string) {
 	if kind == "instance" {
 		a.retireEgressAuditBindingLocked(id)
@@ -89,7 +99,9 @@ func (a *Agent) releaseAdmission(id, kind string) {
 			delete(a.reservedPorts, id)
 			a.instanceCount--
 			for _, mapping := range ports {
-				a.freePorts = append(a.freePorts, mapping.HostPort)
+				if mapping.HostPort > 0 {
+					a.freePorts = append(a.freePorts, mapping.HostPort)
+				}
 			}
 			a.publishPlacementGateLocked()
 		}

@@ -71,11 +71,11 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 	} else {
 		c.HTTPPorts = nil
 	}
-	portCount := len(c.HTTPPorts) + 1
-	if c.PortMax-c.PortMin+1 < portCount {
-		return c, errors.New("host port range cannot reserve the declared port set")
-	}
 	if c.MaxInstances == 0 {
+		portCount := len(c.HTTPPorts) + 1
+		if c.PortMax-c.PortMin+1 < portCount {
+			return c, errors.New("host port range cannot reserve the declared port set")
+		}
 		c.MaxInstances = (c.PortMax - c.PortMin + 1) / portCount
 	}
 	if c.MaxSnapshots == 0 {

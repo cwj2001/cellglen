@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -17,8 +18,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
-	"time"
 
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
@@ -72,9 +71,9 @@ func (h *authority) hostNFT(script string) error {
 }
 
 // inNetworkNamespace runs setup on one pinned thread. Exec inherits that
-// thread's namespace; the rest of the helper (including proxy listeners) stays
-// in the host namespace. A failed restore leaves the goroutine locked so Go
-// destroys its thread instead of returning it to the scheduler.
+// thread's namespace; the rest of the helper stays in the host namespace. A
+// failed restore leaves the goroutine locked so Go destroys its thread instead
+// of returning it to the scheduler.
 func inNetworkNamespace(name string, setup func() error) error {
 	ns, err := absolute("/run/netns/"+name, unix.O_RDONLY)
 	if err != nil {
@@ -211,12 +210,40 @@ func (h *authority) down(id string, n int) error {
 
 func down(id string, n int) error { return current.down(id, n) }
 
-type portMapping struct{ host, guest int }
+func parsePublishedGuestPorts(guestFlags, legacyHostFlags []string) ([]uint16, error) {
+	count := len(guestFlags) + len(legacyHostFlags)
+	if count > egress.MaxRules {
+		return nil, errors.New("too many published ports")
+	}
+	if count == 0 {
+		return nil, nil
+	}
+	published := make([]uint16, 0, count)
+	for _, p := range guestFlags {
+		gp, err := strconv.Atoi(p)
+		if err != nil || gp < 1 || gp > 65535 {
+			return nil, fmt.Errorf("invalid guest-port %q", p)
+		}
+		published = append(published, uint16(gp))
+	}
+	// Keep accepting legacy host:guest arguments, but never publish a host port.
+	for _, p := range legacyHostFlags {
+		host, guest, ok := strings.Cut(p, ":")
+		hp, hostErr := strconv.Atoi(host)
+		gp, guestErr := strconv.Atoi(guest)
+		if !ok || hostErr != nil || hp < 1 || hp > 65535 || guestErr != nil || gp < 1 || gp > 65535 {
+			return nil, fmt.Errorf("invalid host-port %q", p)
+		}
+		published = append(published, uint16(gp))
+	}
+	slices.Sort(published)
+	return slices.Compact(published), nil
+}
 
-func namespaceNATScript(plan egress.RulesetPlan, host, peer string, maps []portMapping, locals, brokerPorts []uint16, policy egress.Captured) (string, error) {
+func namespaceNATScript(plan egress.RulesetPlan, host, peer string, published, locals, brokerPorts []uint16, policy egress.Captured) (string, error) {
 	script := plan.NamespaceNFT + "add table inet cellglen_vmm\nflush table inet cellglen_vmm\ntable inet cellglen_vmm {\n chain prerouting { type nat hook prerouting priority dstnat; policy accept;\n"
-	for _, m := range maps {
-		script += fmt.Sprintf("iifname \"uplink\" ip daddr %s tcp dport %d dnat ip to 172.30.0.2:%d;\n", peer, m.guest, m.guest)
+	for _, gp := range published {
+		script += fmt.Sprintf("iifname \"uplink\" ip daddr %s tcp dport %d dnat ip to 172.30.0.2:%d;\n", peer, gp, gp)
 	}
 	// The guest reaches host-local storage at the constant gateway address baked
 	// into the template's /etc/hosts (guestHostAlias), so starts write no alias.
@@ -244,7 +271,7 @@ func namespaceNATScript(plan egress.RulesetPlan, host, peer string, maps []portM
 	return script, nil
 }
 
-func (h *authority) up(peerGID int, id string, n int, ports []string, input firecracker.NetworkPlan, out io.Writer) (err error) {
+func (h *authority) up(id string, n int, published []uint16, input firecracker.NetworkPlan, out io.Writer) (err error) {
 	host, peer, err := addresses(n)
 	if err != nil {
 		return err
@@ -267,25 +294,10 @@ func (h *authority) up(peerGID int, id string, n int, ports []string, input fire
 	} else if present {
 		return errors.New("veth already exists outside helper custody")
 	}
-	var maps []portMapping
-	var published []uint16
 	locals := input.HostStoragePorts
 	brokerPorts, err := effectiveBrokerPorts(input.Policy, input.CredentialBrokerPorts)
 	if err != nil {
 		return err
-	}
-	if len(ports) > 256 {
-		return errors.New("too many published ports")
-	}
-	for _, p := range ports {
-		a, b, ok := strings.Cut(p, ":")
-		hp, e := strconv.Atoi(a)
-		gp, f := strconv.Atoi(b)
-		if !ok || e != nil || f != nil || hp < 1 || hp > 65535 || gp < 1 || gp > 65535 {
-			return fmt.Errorf("invalid host-port %q", p)
-		}
-		maps = append(maps, portMapping{hp, gp})
-		published = append(published, uint16(gp))
 	}
 	inventory, err := h.hostAddresses()
 	if err != nil {
@@ -337,7 +349,7 @@ func (h *authority) up(peerGID int, id string, n int, ports []string, input fire
 	if err != nil {
 		return err
 	}
-	script, err := namespaceNATScript(plan, host, peer, maps, locals, brokerPorts, input.Policy)
+	script, err := namespaceNATScript(plan, host, peer, published, locals, brokerPorts, input.Policy)
 	if err != nil {
 		return err
 	}
@@ -402,75 +414,12 @@ func (h *authority) up(peerGID int, id string, n int, ports []string, input fire
 	if err = h.save(s); err != nil {
 		return err
 	}
-	if len(maps) > 0 {
-		var files []*os.File
-		defer func() {
-			for _, f := range files {
-				f.Close()
-			}
-		}()
-		proxyArgs := []string{"proxy"}
-		for _, m := range maps {
-			l, e := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: m.host})
-			if e != nil {
-				return e
-			}
-			f, e := l.File()
-			l.Close()
-			if e != nil {
-				return e
-			}
-			files = append(files, f)
-		}
-		exe, _ := os.Executable()
-		c := exec.Command(exe, proxyArgs...)
-		request := proxySpec{Peer: peer, UID: h.config.NodeUID, GID: peerGID, Ports: make([]string, len(maps))}
-		for i, m := range maps {
-			request.Ports[i] = strconv.Itoa(m.guest)
-		}
-		parent, child, e := requestSocket()
-		if e != nil {
-			return e
-		}
-		defer parent.Close()
-		defer child.Close()
-		c.ExtraFiles = append([]*os.File{child}, files...)
-		c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		if err = c.Start(); err != nil {
-			return err
-		}
-		proxyPID := c.Process.Pid
-		s.Proxy, _, err = firecracker.ProcessIdentity(proxyPID)
-		if err != nil {
-			_ = c.Process.Kill()
-			_ = c.Wait()
-			return err
-		}
-		if err = h.save(s); err != nil {
-			_ = c.Process.Kill()
-			_ = c.Wait()
-			return err
-		}
-		if err = json.NewEncoder(parent).Encode(request); err != nil {
-			_ = firecracker.KillIdentity(s.Proxy)
-			_ = c.Wait()
-			return err
-		}
-		if h.reaper != nil {
-			h.reaper.Watch(proxyPID)
-		}
-		_ = c.Process.Release()
-	}
 	guest := firecracker.GuestNetwork{Slot: n, PolicyDigest: input.Policy.Digest}
 	if input.Policy.IPv6 {
 		address, gateway, _, _ := slotIPv6(h.config, n)
 		guest.IPv6 = &firecracker.GuestIPv6{Address: netip.PrefixFrom(address, 64), Gateway: gateway}
 	}
 	return json.NewEncoder(out).Encode(firecracker.NetworkResult{Namespace: ns, Tap: "tap0", GuestMAC: "06:00:ac:1e:00:02", Guest: guest, Receipt: s.Receipt})
-}
-
-func up(id string, n int, ports []string, input firecracker.NetworkPlan) error {
-	return current.up(current.gid, id, n, ports, input, os.Stdout)
 }
 
 // updateNet atomically replaces an existing live slot's egress ruleset and NAT
@@ -521,11 +470,7 @@ func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, o
 	if err != nil {
 		return err
 	}
-	maps := make([]portMapping, len(s.PublishedTCP))
-	for i, gp := range s.PublishedTCP {
-		maps[i] = portMapping{guest: int(gp)}
-	}
-	script, err := namespaceNATScript(plan, host, peer, maps, s.HostStoragePorts, brokerPorts, input.Policy)
+	script, err := namespaceNATScript(plan, host, peer, s.PublishedTCP, s.HostStoragePorts, brokerPorts, input.Policy)
 	if err != nil {
 		return err
 	}
@@ -568,54 +513,23 @@ type proxySpec struct {
 	UID, GID int
 }
 
-func isReservedSlotListenerPort(port int) bool {
-	return port == int(firecracker.DomainDNSListenerPort) || port == int(firecracker.CredentialBrokerPort)
-}
-
-// dialProxyPeer dials a slot peer TCP endpoint while avoiding ephemeral source
-// ports that collide with the slot's fixed host DNS/broker listener ports when
-// net.ipv4.ip_local_port_range overlaps 15353 or 18080.
-func dialProxyPeer(peer, port string) (net.Conn, error) {
-	return dialProxyPeerWith(net.DialTimeout, peer, port)
-}
-
-func dialProxyPeerWith(dial func(network, address string, timeout time.Duration) (net.Conn, error), peer, port string) (net.Conn, error) {
-	addr := net.JoinHostPort(peer, port)
-	var rejected []net.Conn
-	defer func() {
-		for _, c := range rejected {
-			if tc, ok := c.(*net.TCPConn); ok {
-				// Send immediate RST so the colliding local port does not linger in TIME_WAIT.
-				_ = tc.SetLinger(0)
-			}
-			_ = c.Close()
-		}
-	}()
-	for range 4 {
-		c, err := dial("tcp", addr, 5*time.Second)
-		if err != nil {
-			return nil, err
-		}
-		la, ok := c.LocalAddr().(*net.TCPAddr)
-		if !ok || !isReservedSlotListenerPort(la.Port) {
-			return c, nil
-		}
-		// Keep colliding sockets open until retry completes so the kernel cannot
-		// hand back the same local port on the next attempt.
-		rejected = append(rejected, c)
-	}
-	return nil, errors.New("unable to allocate non-colliding local proxy port")
-}
-
 func proxy(peer string, ports []string) error {
+	peerAddr, err := netip.ParseAddr(peer)
+	if err != nil || !peerAddr.Is4() {
+		return fmt.Errorf("invalid proxy peer %q", peer)
+	}
 	for i, p := range ports {
+		port, err := strconv.ParseUint(p, 10, 16)
+		if err != nil || port == 0 {
+			return fmt.Errorf("invalid proxy port %q", p)
+		}
 		f := os.NewFile(uintptr(4+i), "listener")
 		l, err := net.FileListener(f)
 		f.Close()
 		if err != nil {
 			return err
 		}
-		go func(l net.Listener, p string) {
+		go func(l net.Listener, guestPort uint16) {
 			for {
 				a, e := l.Accept()
 				if e != nil {
@@ -623,7 +537,7 @@ func proxy(peer string, ports []string) error {
 				}
 				go func() {
 					defer a.Close()
-					b, e := dialProxyPeer(peer, p)
+					b, e := firecracker.DialSlotPeerContext(context.Background(), peerAddr, guestPort)
 					if e != nil {
 						return
 					}
@@ -643,7 +557,7 @@ func proxy(peer string, ports []string) error {
 					<-done
 				}()
 			}
-		}(l, p)
+		}(l, uint16(port))
 	}
 	select {}
 }

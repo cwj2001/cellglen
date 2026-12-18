@@ -219,12 +219,13 @@ func TestGuestNetworkCredentialOnlyDNSFreshAndRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	i := core.Instance{
+		ID:          guestNetworkTestID,
 		StorageMode: "none",
 		AccessToken: strings.Repeat("b", 64),
 		Egress:      policy,
-		Ports:       []core.PortMapping{{GuestPort: core.EnvdPort, HostPort: 24984}},
+		Ports:       []core.PortMapping{{GuestPort: core.EnvdPort}},
 	}
-	f := &Firecracker{w: &Worker{client: g.client(t)}}
+	f := g.engine(t)
 	if err := f.w.initializeFresh(context.Background(), i); err != nil {
 		t.Fatal(err)
 	}
@@ -379,12 +380,13 @@ func TestGuestNetworkIPv6CredentialRestoreAndStrippedResolverRestore(t *testing.
 		t.Fatalf("expected IPv6 and upstream DNS on resolved credential allowlist policy: %+v", credPolicy)
 	}
 	i := core.Instance{
+		ID:          guestNetworkTestID,
 		StorageMode: "none",
 		AccessToken: strings.Repeat("c", 64),
 		Egress:      credPolicy,
-		Ports:       []core.PortMapping{{GuestPort: core.EnvdPort, HostPort: 24986}},
+		Ports:       []core.PortMapping{{GuestPort: core.EnvdPort}},
 	}
-	f := &Firecracker{w: &Worker{client: g.client(t)}}
+	f := g.engine(t)
 	if err := f.w.initializeFresh(context.Background(), i); err != nil {
 		t.Fatal(err)
 	}

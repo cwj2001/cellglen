@@ -10,10 +10,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
-	"strings"
 	"testing"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
 func TestFirecrackerShellConnect(t *testing.T) {
@@ -57,14 +57,18 @@ func TestFirecrackerShellConnect(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			_, port, e := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
-			if e != nil {
-				t.Fatal(e)
+			tr := firecracker.NewSlotPeerHTTPTransport()
+			defer tr.CloseIdleConnections()
+			tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+				if address != testSlotOneEnvd {
+					return nil, errors.New("shell request did not target the slot peer")
+				}
+				var dialer net.Dialer
+				return dialer.DialContext(ctx, network, server.Listener.Addr().String())
 			}
-			hp, _ := strconv.Atoi(port)
-			f := &Firecracker{w: &Worker{client: server.Client()}}
-			i := core.Instance{Ports: []core.PortMapping{{GuestPort: 49983, HostPort: hp}}}
-			e = f.shell(context.Background(), i, "current-token", "true")
+			i := core.Instance{ID: "shell", Ports: []core.PortMapping{{GuestPort: core.EnvdPort}}}
+			f := newTestPeerEngine(&Worker{client: &http.Client{Transport: tr}}, i.ID)
+			e := f.shell(t.Context(), i, "current-token", "true")
 			if code == 0 && e != nil {
 				t.Fatal(e)
 			}

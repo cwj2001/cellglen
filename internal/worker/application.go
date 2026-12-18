@@ -68,7 +68,8 @@ func (w *Worker) startApplicationManifest(ctx context.Context, i core.Instance, 
 }
 
 func (w *Worker) applicationProcessPlan(ctx context.Context, i core.Instance, plan *imagespec.RuntimePlan, argv []string, tag string, wait bool) error {
-	if err := core.ValidatePortMappings(i.Ports); err != nil {
+	baseURL, err := w.envdURL(i)
+	if err != nil {
 		return err
 	}
 	args := append([]string{plan.User, plan.WorkingDir}, argv...)
@@ -78,7 +79,7 @@ func (w *Worker) applicationProcessPlan(ctx context.Context, i core.Instance, pl
 	}
 	var envelope [5]byte
 	binary.BigEndian.PutUint32(envelope[1:], uint32(len(body)))
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, i.RawURL()+"/process.Process/Start", io.MultiReader(bytes.NewReader(envelope[:]), bytes.NewReader(body)))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/process.Process/Start", io.MultiReader(bytes.NewReader(envelope[:]), bytes.NewReader(body)))
 	if err != nil {
 		return err
 	}
@@ -200,10 +201,11 @@ func (w *Worker) proveApplicationManifest(ctx context.Context, i core.Instance, 
 }
 
 func (w *Worker) requireApplicationProcess(ctx context.Context, i core.Instance) error {
-	if err := core.ValidatePortMappings(i.Ports); err != nil {
+	baseURL, err := w.envdURL(i)
+	if err != nil {
 		return err
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, i.RawURL()+"/process.Process/List", strings.NewReader("{}"))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/process.Process/List", strings.NewReader("{}"))
 	if err != nil {
 		return err
 	}

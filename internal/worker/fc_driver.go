@@ -59,8 +59,11 @@ func NewFirecracker(c Config, resources *NodeResources) (*Firecracker, error) {
 	if diskCfg, ok := resources.DiskQuota(); ok {
 		limits = firecracker.RootfsLimits{MaxDiskBytes: diskCfg.MaxSandboxDiskBytes, MaxInodes: diskCfg.MaxSandboxInodes}
 	}
-	w := &Worker{config: c, resources: resources, client: &http.Client{Transport: &http.Transport{Proxy: nil, DisableCompression: true}, Timeout: time.Duration(c.OperationTimeoutSeconds) * time.Second}}
+	tr := firecracker.NewSlotPeerHTTPTransport()
+	tr.DisableCompression = true
+	w := &Worker{config: c, resources: resources, client: &http.Client{Transport: tr, Timeout: time.Duration(c.OperationTimeoutSeconds) * time.Second}}
 	f := &Firecracker{w: w, driver: fcDriverAdapter{&firecracker.Driver{Root: c.Home, Helper: c.Helper, DiskLimits: limits}}}
+	w.guestAddr = f.directPeerEndpoint
 	if len(c.Templates) == 0 {
 		f.template = loaded[0].cacheDir
 		f.validatedTemplate = loaded[0].manifest

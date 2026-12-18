@@ -302,7 +302,7 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			a.mu.Unlock()
 			return pending()
 		}
-		if a.instanceCount >= a.policy.MaxInstances || len(a.freePorts) == 0 {
+		if a.instanceCount >= a.policy.MaxInstances || !a.canAllocatePortsLocked(1) {
 			a.mu.Unlock()
 			return refused("node_capacity")
 		}
@@ -389,7 +389,7 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 				return refused("egress_not_permitted")
 			}
 		}
-		if len(a.freePorts) < count {
+		if !a.canAllocatePortsLocked(count) {
 			a.mu.Unlock()
 			return refused("node_capacity")
 		}
@@ -488,7 +488,7 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			a.mu.Unlock()
 			return pending()
 		}
-		if a.instanceCount >= a.policy.MaxInstances || len(a.freePorts) < count {
+		if a.instanceCount >= a.policy.MaxInstances || !a.canAllocatePortsLocked(count) {
 			a.mu.Unlock()
 			return refused("node_capacity")
 		}
@@ -530,7 +530,10 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			} else if index > envdIndex {
 				guest = a.cfg.HTTPPorts[index-1]
 			}
-			ports[index] = core.PortMapping{GuestPort: guest, HostPort: a.freePorts[index]}
+			ports[index].GuestPort = guest
+			if a.directPeer == nil {
+				ports[index].HostPort = a.freePorts[index]
+			}
 		}
 		tpl, ready := a.templateInfo(req.TemplateID)
 		if !ready || !tpl.Ready {
@@ -771,8 +774,10 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 	if q.Operation == "create" || q.Operation == "restore" {
 		a.instanceCount++
 		a.reservedPorts[i.ID] = i.Ports
-		n := copy(a.freePorts, a.freePorts[len(i.Ports):])
-		a.freePorts = a.freePorts[:n]
+		if a.directPeer == nil {
+			n := copy(a.freePorts, a.freePorts[len(i.Ports):])
+			a.freePorts = a.freePorts[:n]
+		}
 		a.publishPlacementGateLocked()
 	}
 	if q.Operation == "capture" {

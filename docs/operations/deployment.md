@@ -22,7 +22,7 @@ These ports match the cluster setup examples; use your configured listeners.
 | Clients → gateway (`:8444`, optional) | HTTPS for sandbox data traffic (`publicTls`, `X-Access-Token`). |
 | Gateway → execution nodes (`:9443`, optional) | Private TLS 1.3 with a data-only role listed in `dataGatewayIdentities`. |
 | Controller → PostgreSQL | Private database endpoint. The default TLS policy requires `sslmode=verify-full` for remote PostgreSQL. |
-| Execution-node host ports (`portMin` to `portMax`) | Loopback mappings for `envd` and declared `httpPorts`. Keep the range outside `net.ipv4.ip_local_port_range`. |
+| Legacy execution-node ports (`portMin` to `portMax`) | Keep the configured range for existing reservations. New Firecracker sandboxes use private peer addresses, not host listeners. |
 
 ## Pre-flight validation (offline)
 

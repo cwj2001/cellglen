@@ -149,7 +149,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		a.mu.Unlock()
 		return refused("egress_audit_persistence_unavailable")
 	}
-	if lookupErr != nil && (a.policy.Draining || a.snapshotCount >= a.policy.MaxSnapshots || a.instanceCount >= a.policy.MaxInstances || len(a.freePorts) == 0) {
+	if lookupErr != nil && (a.policy.Draining || a.snapshotCount >= a.policy.MaxSnapshots || a.instanceCount >= a.policy.MaxInstances || !a.canAllocatePortsLocked(1)) {
 		a.mu.Unlock()
 		return refused("node_capacity")
 	}

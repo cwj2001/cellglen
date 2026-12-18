@@ -10,7 +10,6 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
 	"reflect"
-	"slices"
 	"strings"
 	"time"
 )
@@ -47,7 +46,11 @@ func (a *Agent) applicableObservationFromBindingAt(i, current instanceDTO, bindi
 	}
 	o := i.EnvdObservation
 	if !o.Valid() || o.Origin.Owner != i.Owner || o.Origin.SandboxID != i.ID ||
-		!sameObservationBinding(i.core(), current.core()) || !slices.Equal(i.Ports, a.reservedPorts[i.ID]) {
+		!sameObservationBinding(i.core(), current.core()) {
+		return false
+	}
+	ports, err := readBindingPorts(a.journal.db, i.ID)
+	if err != nil || !a.matchesPortReservationLocked(i.ID, current.Ports, ports) {
 		return false
 	}
 	var sid, recordedDigest, phase string
@@ -122,7 +125,7 @@ func (a *Agent) applicableObservationFromBindingAt(i, current instanceDTO, bindi
 // deliberately does not enter the create/restore proof memo or call the runtime.
 func (a *Agent) applicableResumeObservationAt(i, current instanceDTO, binding []byte, q command, recordedDigest string, result []byte, now time.Time) bool {
 	if q.ID != i.ID || !validCommand(q) || i.Owner.Generation == 0 || i.Owner != a.owner(i.Owner.Generation) ||
-		a.instanceExpiredAt(current.core(), now) || core.ValidatePortMappings(current.Ports) != nil {
+		a.instanceExpiredAt(current.core(), now) {
 		return false
 	}
 	currentJSON, err := json.Marshal(current)
@@ -199,26 +202,6 @@ func (a *Agent) applicableResumeObservationAt(i, current instanceDTO, binding []
 	if err != nil || !bytes.Equal(canonicalResult, result) ||
 		!a.sameObservationLifetimeBinding(current.core(), done.Instance.core()) {
 		return false
-	}
-	rows, err := a.journal.db.Query("SELECT guest_port,host_port FROM binding_ports WHERE id=? ORDER BY guest_port", i.ID)
-	if err != nil {
-		return false
-	}
-	var ports []core.PortMapping
-	for rows.Next() {
-		var mapping core.PortMapping
-		if err = rows.Scan(&mapping.GuestPort, &mapping.HostPort); err != nil {
-			break
-		}
-		ports = append(ports, mapping)
-	}
-	if errors.Join(err, rows.Err(), rows.Close()) != nil || !slices.Equal(ports, current.Ports) {
-		return false
-	}
-	for _, mapping := range ports {
-		if mapping.HostPort < a.cfg.PortMin || mapping.HostPort > a.cfg.PortMax {
-			return false
-		}
 	}
 	return true
 }

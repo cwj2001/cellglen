@@ -42,7 +42,8 @@ func (w *Worker) initializeFresh(ctx context.Context, i core.Instance) error {
 }
 
 func (w *Worker) initializeFreshWithBroker(ctx context.Context, i core.Instance, broker BrokerInitData) error {
-	if err := core.ValidatePortMappings(i.Ports); err != nil {
+	baseURL, err := w.envdURL(i)
+	if err != nil {
 		return err
 	}
 	payload := map[string]any{
@@ -62,7 +63,7 @@ func (w *Worker) initializeFreshWithBroker(ctx context.Context, i core.Instance,
 	if err != nil {
 		return errors.New("cannot encode fresh initialization")
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, i.RawURL()+"/init", bytes.NewReader(body))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/init", bytes.NewReader(body))
 	if err != nil {
 		return errors.New("cannot construct fresh initialization")
 	}
@@ -93,7 +94,8 @@ func (w *Worker) initializeFreshWithBroker(ctx context.Context, i core.Instance,
 // sandbox's ephemeral broker CA in cellglen-envd via the authenticated
 // host-only POST /broker/ca endpoint.
 func (w *Worker) syncBrokerCA(ctx context.Context, i core.Instance, token, caPEM string, envVars map[string]string) error {
-	if err := core.ValidatePortMappings(i.Ports); err != nil {
+	baseURL, err := w.envdURL(i)
+	if err != nil {
 		return err
 	}
 	payload := struct {
@@ -109,7 +111,7 @@ func (w *Worker) syncBrokerCA(ctx context.Context, i core.Instance, token, caPEM
 	if err != nil || len(body) > 128<<10 {
 		return errors.New("cannot encode broker CA update")
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, i.RawURL()+"/broker/ca", bytes.NewReader(body))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/broker/ca", bytes.NewReader(body))
 	if err != nil {
 		return errors.New("cannot construct broker CA update")
 	}
@@ -254,7 +256,8 @@ trap - EXIT
 }
 
 func (w *Worker) transactionStorage(ctx context.Context, i core.Instance, storage core.Storage, passwd []byte) error {
-	if err := core.ValidatePortMappings(i.Ports); err != nil {
+	baseURL, err := w.envdURL(i)
+	if err != nil {
 		return err
 	}
 	var ca []byte
@@ -292,7 +295,7 @@ func (w *Worker) transactionStorage(ctx context.Context, i core.Instance, storag
 	if !ok || remaining <= 0 {
 		return errors.New("bootstrap transaction deadline expired")
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, i.RawURL()+"/bootstrap/storage-v1", bytes.NewReader(body))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/bootstrap/storage-v1", bytes.NewReader(body))
 	if err != nil {
 		return errors.New("cannot construct bootstrap transaction")
 	}

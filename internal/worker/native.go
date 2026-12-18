@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -25,6 +26,7 @@ import (
 type Worker struct {
 	config           Config
 	client           *http.Client
+	guestAddr        func(core.Instance, int) (netip.AddrPort, error)
 	resources        *NodeResources
 	templateManifest imagespec.Manifest
 }
@@ -32,6 +34,29 @@ type Worker struct {
 var identifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,100}$`)
 
 func (w *Worker) Config() Config { return w.config }
+
+func (w *Worker) guestDialTarget(i core.Instance, guestPort int) (netip.AddrPort, bool, error) {
+	if w != nil && w.guestAddr != nil {
+		addr, err := w.guestAddr(i, guestPort)
+		return addr, true, err
+	}
+	port, ok := i.HostPort(guestPort)
+	if !ok {
+		return netip.AddrPort{}, false, errors.New("guest port is not published")
+	}
+	return netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), uint16(port)), false, nil
+}
+
+func (w *Worker) envdURL(i core.Instance) (string, error) {
+	if err := core.ValidateGuestPortMappings(i.Ports); err != nil {
+		return "", err
+	}
+	addr, _, err := w.guestDialTarget(i, core.EnvdPort)
+	if err != nil {
+		return "", err
+	}
+	return "http://" + addr.String(), nil
+}
 
 func privateDir(p string) error {
 	if err := os.MkdirAll(p, 0700); err != nil {
@@ -92,7 +117,7 @@ func (w *Worker) operation(ctx context.Context) (context.Context, context.Cancel
 }
 
 func (w *Worker) validateInstance(i core.Instance) error {
-	if !identifier.MatchString(i.ID) || core.ValidateStorageMode(i.StorageMode, i.StorageBindingID) != nil || (i.StorageMode != "none" && !identifier.MatchString(i.StorageBindingID)) || core.ValidatePortMappings(i.Ports) != nil || len(i.AccessToken) < 32 || strings.ContainsAny(i.AccessToken, "\r\n\x00") || i.CPUCount != w.config.CPUCount || i.MemoryMB != w.config.MemoryMB || i.DiskSizeMB != w.config.DiskSizeMB {
+	if !identifier.MatchString(i.ID) || core.ValidateStorageMode(i.StorageMode, i.StorageBindingID) != nil || (i.StorageMode != "none" && !identifier.MatchString(i.StorageBindingID)) || core.ValidateGuestPortMappings(i.Ports) != nil || len(i.AccessToken) < 32 || strings.ContainsAny(i.AccessToken, "\r\n\x00") || i.CPUCount != w.config.CPUCount || i.MemoryMB != w.config.MemoryMB || i.DiskSizeMB != w.config.DiskSizeMB {
 		return errors.New("instance violates fixed worker contract")
 	}
 	return nil
