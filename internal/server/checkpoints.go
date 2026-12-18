@@ -2,18 +2,116 @@ package server
 
 import (
 	"errors"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"time"
+
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/imagespec"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
-	"net/http"
 )
+
+var checkpointCursor = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 
 func (s *sandboxGateway) registerCheckpointRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/snapshots/{id}/publish", s.api(s.publishCheckpoint))
+	mux.HandleFunc("GET /v1/checkpoints", s.api(s.listCheckpoints))
 	mux.HandleFunc("GET /v1/checkpoints/{id}", s.api(s.checkpointInfo))
+	mux.HandleFunc("DELETE /v1/checkpoints/{id}", s.api(s.deleteCheckpoint))
 	mux.HandleFunc("POST /v1/checkpoints/{id}/restore", s.api(s.restoreCheckpoint))
+}
+
+func checkpointQuery(raw string) (url.Values, bool) {
+	query, err := url.ParseQuery(raw)
+	if err != nil {
+		return nil, false
+	}
+	for _, values := range query {
+		if len(values) != 1 || values[0] == "" {
+			return nil, false
+		}
+	}
+	return query, true
+}
+
+func (s *sandboxGateway) listCheckpoints(w http.ResponseWriter, r *http.Request) {
+	if s.checkpoints == nil {
+		reject(w, http.StatusNotImplemented, "shared checkpoints are not configured")
+		return
+	}
+	query, ok := checkpointQuery(r.URL.RawQuery)
+	if !ok {
+		reject(w, http.StatusBadRequest, "invalid checkpoint list query")
+		return
+	}
+	opts := checkpointstore.ListOptions{Limit: 50}
+	for key, values := range query {
+		switch key {
+		case "limit":
+			limit, err := strconv.ParseUint(values[0], 10, 8)
+			if err != nil || limit < 1 || limit > 200 {
+				reject(w, http.StatusBadRequest, "invalid checkpoint list limit")
+				return
+			}
+			opts.Limit = int(limit)
+		case "cursor":
+			if !checkpointCursor.MatchString(values[0]) {
+				reject(w, http.StatusBadRequest, "invalid checkpoint list cursor")
+				return
+			}
+			opts.Cursor = values[0]
+		default:
+			reject(w, http.StatusBadRequest, "invalid checkpoint list query")
+			return
+		}
+	}
+	page, err := s.checkpoints.List(r.Context(), opts)
+	if err != nil {
+		checkpointStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+func (s *sandboxGateway) deleteCheckpoint(w http.ResponseWriter, r *http.Request) {
+	if s.checkpoints == nil {
+		reject(w, http.StatusNotImplemented, "shared checkpoints are not configured")
+		return
+	}
+	if emptyBody(w, r) != nil {
+		reject(w, http.StatusBadRequest, "invalid checkpoint delete request")
+		return
+	}
+	tombstone, err := s.checkpoints.Delete(r.Context(), r.PathValue("id"))
+	if err != nil {
+		checkpointStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		ID             string    `json:"id"`
+		ManifestSHA256 string    `json:"manifestSHA256"`
+		DeletedAt      time.Time `json:"deletedAt"`
+		State          string    `json:"state"`
+	}{tombstone.ID, tombstone.ManifestSHA256, tombstone.DeletedAt, "tombstoned"})
+}
+
+func checkpointStoreError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, checkpointstore.ErrInvalid):
+		reject(w, http.StatusBadRequest, "invalid checkpoint request")
+	case errors.Is(err, checkpointstore.ErrNotFound):
+		reject(w, http.StatusNotFound, "checkpoint is not published")
+	case errors.Is(err, checkpointstore.ErrPinned):
+		reject(w, http.StatusConflict, "checkpoint is pinned by active remote-hibernated sandbox")
+	case errors.Is(err, checkpointstore.ErrConflict), errors.Is(err, checkpointstore.ErrCorrupt):
+		reject(w, http.StatusConflict, "checkpoint identity or content conflict")
+	default:
+		reject(w, http.StatusServiceUnavailable, "checkpoint store unavailable")
+	}
 }
 
 // These handlers use only the immutable node locator and receiver authority.
@@ -69,6 +167,7 @@ func (s *sandboxGateway) publishCheckpoint(w http.ResponseWriter, r *http.Reques
 
 type checkpointRestoreRequest struct {
 	Version          int      `json:"version,omitempty"`
+	ManifestVersion  int      `json:"manifestVersion,omitempty"`
 	State            string   `json:"state,omitempty"`
 	CheckpointID     string   `json:"checkpointID,omitempty"`
 	NodeIncarnation  string   `json:"nodeIncarnation,omitempty"`
@@ -99,6 +198,14 @@ func (d *executionRouter) checkpointReceiver(id string) (*executionNode, error) 
 func (s *sandboxGateway) restoreCheckpoint(w http.ResponseWriter, r *http.Request) {
 	var request checkpointRestoreRequest
 	if decode(w, r, &request) != nil || request.ManifestSHA256 == "" {
+		reject(w, 400, "invalid checkpoint restore request")
+		return
+	}
+	manifestVersion := request.ManifestVersion
+	if manifestVersion == 0 {
+		manifestVersion = 1
+	}
+	if !checkpointstore.ValidReceiptVersion(manifestVersion) {
 		reject(w, 400, "invalid checkpoint restore request")
 		return
 	}
@@ -189,12 +296,12 @@ func (s *sandboxGateway) restoreCheckpoint(w http.ResponseWriter, r *http.Reques
 	if len(restoreRoutes) > 0 {
 		command.Egress = egress.Request{Native: &egress.Selection{Mode: egress.Deny, CredentialRoutes: restoreRoutes}}
 	}
-	receipt := checkpointstore.Receipt{Version: 1, ID: r.PathValue("id"), ManifestSHA256: request.ManifestSHA256}
+	receipt := checkpointstore.Receipt{Version: manifestVersion, ID: r.PathValue("id"), ManifestSHA256: request.ManifestSHA256}
 	instance, err := node.service.RestoreCheckpoint(r.Context(), receipt, command)
 	if err != nil {
 		var execution *nodeagent.Error
 		if errors.As(err, &execution) && execution.Pending {
-			writeJSON(w, http.StatusAccepted, checkpointRestoreRequest{Version: 1, State: "unknown", CheckpointID: receipt.ID, ManifestSHA256: receipt.ManifestSHA256, Timeout: &seconds, NodeID: node.config.ID, NodeIncarnation: node.info.Owner.Incarnation, Generation: node.info.Owner.Generation, TemplateID: command.TemplateID, CPUCount: profileCPU, MemoryMB: profileMem, DiskSizeMB: profileDisk, OperationID: command.OperationID, SandboxID: command.ID, StorageBindingID: command.StorageBindingID, StorageMode: command.StorageMode, CredentialRoutes: restoreRoutes})
+			writeJSON(w, http.StatusAccepted, checkpointRestoreRequest{Version: 1, ManifestVersion: request.ManifestVersion, State: "unknown", CheckpointID: receipt.ID, ManifestSHA256: receipt.ManifestSHA256, Timeout: &seconds, NodeID: node.config.ID, NodeIncarnation: node.info.Owner.Incarnation, Generation: node.info.Owner.Generation, TemplateID: command.TemplateID, CPUCount: profileCPU, MemoryMB: profileMem, DiskSizeMB: profileDisk, OperationID: command.OperationID, SandboxID: command.ID, StorageBindingID: command.StorageBindingID, StorageMode: command.StorageMode, CredentialRoutes: restoreRoutes})
 			return
 		}
 		s.checkpointError(w, err)
@@ -203,14 +310,41 @@ func (s *sandboxGateway) restoreCheckpoint(w http.ResponseWriter, r *http.Reques
 	s.writeDescriptor(w, http.StatusCreated, instance, false, "restore:"+command.OperationID)
 }
 func (s *sandboxGateway) checkpointInfo(w http.ResponseWriter, r *http.Request) {
-	if len(r.URL.Query()) > 2 || r.URL.Query().Get("manifestSHA256") == "" {
+	query, ok := checkpointQuery(r.URL.RawQuery)
+	if !ok {
+		reject(w, 400, "invalid checkpoint info query")
+		return
+	}
+	receipt := checkpointstore.Receipt{Version: 1, ID: r.PathValue("id")}
+	var nodeID string
+	for key, values := range query {
+		switch key {
+		case "manifestSHA256":
+			receipt.ManifestSHA256 = values[0]
+		case "nodeID":
+			nodeID = values[0]
+		case "manifestVersion":
+			switch values[0] {
+			case "0", "1":
+			case "2":
+				receipt.Version = 2
+			default:
+				reject(w, 400, "invalid checkpoint manifest version")
+				return
+			}
+		default:
+			reject(w, 400, "invalid checkpoint info query")
+			return
+		}
+	}
+	if receipt.ManifestSHA256 == "" {
 		reject(w, 400, "checkpoint receipt digest required")
 		return
 	}
 	var node *executionNode
 	var err error
-	if id := r.URL.Query().Get("nodeID"); id != "" {
-		node, err = s.router.checkpointReceiver(id)
+	if nodeID != "" {
+		node, err = s.router.checkpointReceiver(nodeID)
 	} else {
 		node, err = s.router.candidate(r.Context())
 	}
@@ -218,7 +352,7 @@ func (s *sandboxGateway) checkpointInfo(w http.ResponseWriter, r *http.Request) 
 		s.checkpointError(w, err)
 		return
 	}
-	descriptor, err := node.service.CheckpointInfo(r.Context(), checkpointstore.Receipt{Version: 1, ID: r.PathValue("id"), ManifestSHA256: r.URL.Query().Get("manifestSHA256")})
+	descriptor, err := node.service.CheckpointInfo(r.Context(), receipt)
 	if err != nil {
 		s.checkpointError(w, err)
 		return

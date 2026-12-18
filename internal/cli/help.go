@@ -23,7 +23,7 @@ Sandboxes & Templates:
   exec              Run and manage commands inside a sandbox
   file              Read, write, list, and manage files inside a sandbox
   snapshot          Create, inspect, restore, and delete local snapshots
-  checkpoint        Publish, inspect, and restore shared checkpoints
+  checkpoint        Manage and restore shared checkpoints
 
 Operations & Diagnostics:
   node              List nodes, inspect policy, and drain or ready worker nodes
@@ -621,20 +621,66 @@ Subcommands (including request file and receipt options):
 
 const checkpointPrimaryHelp = `Usage: cellglen checkpoint SUBCOMMAND [OPTIONS]
 
-Publish local snapshots to the shared checkpoint store, inspect published
-checkpoint metadata, and restore sandboxes across worker nodes.
+Publish and manage shared checkpoints, and restore sandboxes across worker nodes.
 
 Subcommands:
   checkpoint publish SNAPSHOT_ID [--operation-id ID]
   checkpoint get     CHECKPOINT_ID --manifest-sha256 HEX [--node ID]
   checkpoint restore CHECKPOINT_ID --manifest-sha256 HEX [--template ID] [--node ID] [--timeout N] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME]
+  checkpoint list    [--limit N] [--cursor CHECKPOINT_ID]
+  checkpoint delete  CHECKPOINT_ID
+  checkpoint gc      [--dry-run] [--grace DURATION] [--config FILE]
 
 Examples:
   cellglen checkpoint publish snap_01j...
   cellglen checkpoint get ckpt_01j... --manifest-sha256 <64-hex>
   cellglen checkpoint restore ckpt_01j... --manifest-sha256 <64-hex> --storage-mode none
+  cellglen checkpoint list --limit 50
+  cellglen checkpoint gc --config controller.json --dry-run
 
 Run 'cellglen checkpoint --help-advanced' for --request-file, --operation-id, and --receipt.
+`
+
+const checkpointHelp = `Usage: cellglen checkpoint SUBCOMMAND
+
+Publish local snapshots to the configured shared checkpoint backend, inspect
+published checkpoint descriptors, and restore sandboxes from shared checkpoints.
+
+Subcommands:
+  checkpoint publish SNAPSHOT_ID [--operation-id ID] [--request-file FILE] [--receipt NEW_FILE]
+  checkpoint get CHECKPOINT_ID --manifest-sha256 HEX [--node ID]
+  checkpoint restore CHECKPOINT_ID [--manifest-sha256 HEX] [--template ID] [--node ID] [--timeout N] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME] [--operation-id ID] [--request-file FILE] [--receipt NEW_FILE]
+  checkpoint list [--limit N] [--cursor CHECKPOINT_ID | --next-token CHECKPOINT_ID]
+  checkpoint delete CHECKPOINT_ID [--receipt NEW_FILE]
+  checkpoint gc [--config FILE] [--dry-run] [--grace DURATION] [-o table|json]
+
+List returns up to 200 checkpoints per page (default 50). Use the next cursor
+as --cursor to continue. Delete tombstones a checkpoint; pinned checkpoints
+cannot be deleted. To reclaim expired data, run GC directly against the object
+store without a controller profile. See 'cellglen checkpoint gc --help' for S3 flags.
+`
+
+const checkpointGCHelp = `Usage: cellglen checkpoint gc [OPTIONS]
+
+Reclaim expired checkpoints and unreferenced data in the shared object store.
+Use --config with a controller/node config or a standalone checkpoint-store
+JSON file, or specify the S3 settings explicitly. No controller profile is used.
+
+Options:
+  --dry-run                 Report what would be reclaimed without changing S3
+  --grace DURATION          Minimum age for reclamation (default 24h)
+  --output table|json       Alias for -o
+  --endpoint URL            S3 endpoint (HTTPS by default)
+  --bucket NAME             Private S3 bucket
+  --region NAME             S3 region
+  --prefix PREFIX           Object key prefix
+  --credentials-file FILE   Private S3 credentials JSON file (absolute path)
+  --ca-file FILE            Custom TLS CA file (absolute path)
+  --allow-insecure-http     Permit HTTP for the S3 endpoint
+  --max-archive-bytes N     Maximum archive size (default 1 GiB)
+
+Examples:
+  cellglen checkpoint gc --config controller.json --dry-run -o json
 `
 
 const nodePrimaryHelp = `Usage: cellglen node SUBCOMMAND [OPTIONS]
@@ -872,6 +918,9 @@ func helpTextForCommand(cmd []string, advanced bool) string {
 		}
 		return snapshotPrimaryHelp
 	case "checkpoint":
+		if sub == "gc" {
+			return checkpointGCHelp
+		}
 		if advanced {
 			return checkpointHelp
 		}

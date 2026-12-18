@@ -155,7 +155,7 @@ func decodeSuspensionAuthority(raw []byte) (suspensionRecord, error) {
 		return bad()
 	}
 	receipt := source.Receipt
-	validReceipt := receipt.Version == 1 && remoteSuspensionReceiptID.MatchString(receipt.ID) && validCheckpointDigest(receipt.ManifestSHA256)
+	validReceipt := checkpointstore.ValidReceiptVersion(receipt.Version) && remoteSuspensionReceiptID.MatchString(receipt.ID) && validCheckpointDigest(receipt.ManifestSHA256)
 	if !validReceipt && receipt != (checkpointstore.Receipt{}) {
 		return bad()
 	}

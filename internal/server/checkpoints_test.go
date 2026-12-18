@@ -5,16 +5,21 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"github.com/cwj2001/cellglen/internal/checkpointstore"
-	"github.com/cwj2001/cellglen/internal/core"
-	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/nodeagent/checkpointtest"
+	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 // Stateful Service adapter at the agreed HTTP routing seam. Lifecycle/native
@@ -34,6 +39,7 @@ type checkpointHTTPAuthority struct {
 	contacts, creates                           int
 	lostRestoreACK, lostPublishACK, unavailable bool
 	restoreErr                                  error
+	checkpoints                                 *checkpointstore.Store
 }
 
 func (a *checkpointHTTPAuthority) RestoreCheckpoint(_ context.Context, receipt checkpointstore.Receipt, request nodeagent.CreateRequest) (core.Instance, error) {
@@ -70,12 +76,19 @@ func (a *checkpointHTTPAuthority) RestoreCheckpoint(_ context.Context, receipt c
 	}
 	return accepted.instance, nil
 }
-func (a *checkpointHTTPAuthority) CheckpointInfo(_ context.Context, receipt checkpointstore.Receipt) (checkpointstore.Descriptor, error) {
+func (a *checkpointHTTPAuthority) CheckpointInfo(ctx context.Context, receipt checkpointstore.Receipt) (checkpointstore.Descriptor, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.contacts++
 	if a.unavailable {
 		return checkpointstore.Descriptor{}, &nodeagent.Error{Code: "transport_uncertain", Pending: true, Started: true}
+	}
+	if a.checkpoints != nil {
+		desc, err := a.checkpoints.Inspect(ctx, receipt)
+		if errors.Is(err, checkpointstore.ErrCorrupt) {
+			return desc, &nodeagent.Error{Code: "checkpoint_corrupt"}
+		}
+		return desc, err
 	}
 	return checkpointstore.Descriptor{ID: receipt.ID, ArchiveBytes: 1024, ArchiveSHA256: strings.Repeat("c", 64), Runtime: checkpointstore.RuntimeIdentity{EnvdSHA256: strings.Repeat("a", 64)}}, nil
 }
@@ -104,7 +117,15 @@ func checkpointHTTPNode(id string, authority *checkpointHTTPAuthority) *executio
 }
 func checkpointHTTPServer(t *testing.T, router *executionRouter, timeout int) *httptest.Server {
 	t.Helper()
-	gateway := &sandboxGateway{cfg: Config{ManagementBodyTimeoutSeconds: 2, ClusterID: "cluster", TemplateID: "template", DefaultTimeoutSeconds: timeout, MaxTimeoutSeconds: 3600}, router: router, apiKeyHash: sha256.Sum256([]byte("fixture-management-key"))}
+	return serveCheckpointHTTPGateway(t, &sandboxGateway{
+		cfg:    Config{ManagementBodyTimeoutSeconds: 2, ClusterID: "cluster", TemplateID: "template", DefaultTimeoutSeconds: timeout, MaxTimeoutSeconds: 3600},
+		router: router,
+	})
+}
+
+func serveCheckpointHTTPGateway(t *testing.T, gateway *sandboxGateway) *httptest.Server {
+	t.Helper()
+	gateway.apiKeyHash = sha256.Sum256([]byte("fixture-management-key"))
 	mux := http.NewServeMux()
 	gateway.registerCheckpointRoutes(mux)
 	server := httptest.NewServer(mux)
@@ -131,6 +152,25 @@ func checkpointHTTPRequest(t *testing.T, server *httptest.Server, method, path s
 }
 
 func TestSharedRestoreHTTPUnknownDescriptorReplaysSameReceiverSIDAfterControllerRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		versionField    string
+		manifestVersion int
+		receiptVersion  int
+	}{
+		{name: "omitted", receiptVersion: 1},
+		{name: "zero", versionField: `,"manifestVersion":0`, receiptVersion: 1},
+		{name: "v1", versionField: `,"manifestVersion":1`, manifestVersion: 1, receiptVersion: 1},
+		{name: "v2", versionField: `,"manifestVersion":2`, manifestVersion: 2, receiptVersion: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testSharedRestoreReplay(t, tc.versionField, tc.manifestVersion, tc.receiptVersion)
+		})
+	}
+}
+
+func testSharedRestoreReplay(t *testing.T, manifestVersionField string, manifestVersion, receiptVersion int) {
+	t.Helper()
 	router := newExecutionRouter(time.Minute)
 	source := &checkpointHTTPAuthority{unavailable: true, accepted: make(map[string]checkpointHTTPAccepted), publications: make(map[string]checkpointstore.Receipt)}
 	target := &checkpointHTTPAuthority{lostRestoreACK: true, accepted: make(map[string]checkpointHTTPAccepted), publications: make(map[string]checkpointstore.Receipt)}
@@ -141,9 +181,9 @@ func TestSharedRestoreHTTPUnknownDescriptorReplaysSameReceiverSIDAfterController
 		t.Fatal(err)
 	}
 	server := checkpointHTTPServer(t, router, 90)
-	status, body := checkpointHTTPRequest(t, server, http.MethodPost, "/v1/checkpoints/committed/restore", []byte(`{"manifestSHA256":"`+strings.Repeat("b", 64)+`","nodeID":"receiver","operationID":"same-operation"}`))
+	status, body := checkpointHTTPRequest(t, server, http.MethodPost, "/v1/checkpoints/committed/restore", []byte(`{"manifestSHA256":"`+strings.Repeat("b", 64)+`","nodeID":"receiver","operationID":"same-operation"`+manifestVersionField+`}`))
 	var descriptor checkpointRestoreRequest
-	if json.Unmarshal(body, &descriptor) != nil || status != 202 || descriptor.State != "unknown" || descriptor.Version != 1 || descriptor.SandboxID == "" || descriptor.NodeID != "receiver" || descriptor.NodeIncarnation != "receiver-incarnation" || descriptor.Generation != 1 || descriptor.Timeout == nil || *descriptor.Timeout != 90 || descriptor.ManifestSHA256 == "" || descriptor.TemplateID != "template" || descriptor.CPUCount != 1 || descriptor.MemoryMB != 128 || descriptor.DiskSizeMB != 1024 || bytes.Contains(body, []byte("envdAccessToken")) {
+	if json.Unmarshal(body, &descriptor) != nil || status != 202 || descriptor.State != "unknown" || descriptor.Version != 1 || descriptor.ManifestVersion != manifestVersion || descriptor.SandboxID == "" || descriptor.NodeID != "receiver" || descriptor.NodeIncarnation != "receiver-incarnation" || descriptor.Generation != 1 || descriptor.Timeout == nil || *descriptor.Timeout != 90 || descriptor.ManifestSHA256 == "" || descriptor.TemplateID != "template" || descriptor.CPUCount != 1 || descriptor.MemoryMB != 128 || descriptor.DiskSizeMB != 1024 || bytes.Contains(body, []byte("envdAccessToken")) {
 		t.Fatal("unknown restore lacked complete non-ready replay descriptor")
 	}
 	server.Close()
@@ -155,7 +195,11 @@ func TestSharedRestoreHTTPUnknownDescriptorReplaysSameReceiverSIDAfterController
 	}
 	target.mu.Lock()
 	creates := target.creates
+	gotReceiptVersion := target.accepted["same-operation"].receipt.Version
 	target.mu.Unlock()
+	if gotReceiptVersion != receiptVersion {
+		t.Fatalf("restore receipt version = %d, want %d", gotReceiptVersion, receiptVersion)
+	}
 	source.mu.Lock()
 	sourceCalls := source.contacts
 	source.mu.Unlock()
@@ -212,5 +256,227 @@ func TestSharedReceiptInfoNeverNeedsSourceAndPublicationIdentityIsStable(t *test
 	source.mu.Unlock()
 	if count != 1 {
 		t.Fatal("publication replay invented another shared identity")
+	}
+}
+
+func checkpointGatewayWithStore(t *testing.T, cfg checkpointstore.Config) (*httptest.Server, *checkpointstore.Store) {
+	t.Helper()
+	store, err := checkpointstore.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No execution router or cluster policy: these routes operate on S3 only.
+	server := serveCheckpointHTTPGateway(t, &sandboxGateway{cfg: Config{ManagementBodyTimeoutSeconds: 2}, checkpoints: store})
+	return server, store
+}
+
+func checkpointListPage(t *testing.T, server *httptest.Server, query string) checkpointstore.ListPage {
+	t.Helper()
+	status, body := checkpointHTTPRequest(t, server, http.MethodGet, "/v1/checkpoints"+query, nil)
+	var page checkpointstore.ListPage
+	if err := json.Unmarshal(body, &page); status != http.StatusOK || err != nil || page.Items == nil {
+		t.Fatalf("list %q: status=%d body=%s err=%v", query, status, body, err)
+	}
+	return page
+}
+
+func checkpointExpectError(t *testing.T, server *httptest.Server, method, path string, request []byte, wantStatus int, wantMessage string) {
+	t.Helper()
+	status, body := checkpointHTTPRequest(t, server, method, path, request)
+	var response struct {
+		Code    int
+		Message string
+	}
+	if err := json.Unmarshal(body, &response); status != wantStatus || err != nil || response.Code != wantStatus || response.Message == "" || (wantMessage != "" && response.Message != wantMessage) {
+		t.Fatalf("%s %s: status=%d body=%s, want %d %q", method, path, status, body, wantStatus, wantMessage)
+	}
+}
+
+func TestCheckpointManagementLifecycle(t *testing.T) {
+	fixture := checkpointtest.New(t)
+	server, store := checkpointGatewayWithStore(t, fixture.Config)
+	ctx := context.Background()
+	base := checkpointtest.Publish(t, store, "A_base-1", []byte("base"), nil)
+	baseInfo, err := store.Inspect(ctx, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := checkpointtest.Publish(t, store, "b-child", []byte("diff"), &checkpointstore.ParentRef{
+		CheckpointID: base.ID, BaseArchiveSHA256: baseInfo.ArchiveSHA256, BaseArchiveBytes: baseInfo.ArchiveBytes,
+	})
+	childInfo, err := store.Inspect(ctx, child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := checkpointstore.Pin{
+		Version: 1, CheckpointID: child.ID, ManifestSHA256: child.ManifestSHA256,
+		SandboxID: "suspended", NodeID: "execution", PinnedAt: time.Now().UTC(),
+	}
+	if err := store.PutPin(ctx, pin); err != nil {
+		t.Fatal(err)
+	}
+
+	page := checkpointListPage(t, server, "?limit=200")
+	if len(page.Items) != 2 || page.NextCursor != "" {
+		t.Fatalf("complete checkpoint list: %+v", page)
+	}
+	gotBase, gotChild := page.Items[0], page.Items[1]
+	if gotBase.ID != base.ID || gotBase.ManifestSHA256 != base.ManifestSHA256 || gotBase.Version != 1 ||
+		gotBase.ArchiveBytes != baseInfo.ArchiveBytes || gotBase.TotalBytes != baseInfo.ArchiveBytes ||
+		gotBase.CreatedAt.IsZero() || gotBase.ParentCheckpointID != "" || gotBase.Pinned || gotBase.PinnedCount != 0 {
+		t.Fatalf("full checkpoint summary: %+v", gotBase)
+	}
+	if gotChild.ID != child.ID || gotChild.ManifestSHA256 != child.ManifestSHA256 || gotChild.Version != 2 ||
+		gotChild.ArchiveBytes != childInfo.ArchiveBytes || gotChild.BaseArchiveBytes != baseInfo.ArchiveBytes ||
+		gotChild.TotalBytes != childInfo.ArchiveBytes+baseInfo.ArchiveBytes || gotChild.CreatedAt.IsZero() ||
+		gotChild.ParentCheckpointID != base.ID || !gotChild.Pinned || gotChild.PinnedCount != 1 {
+		t.Fatalf("incremental checkpoint summary: %+v", gotChild)
+	}
+	if page := checkpointListPage(t, server, "?limit=1"); len(page.Items) != 1 || page.Items[0] != gotBase || page.NextCursor != base.ID {
+		t.Fatalf("first page: %+v", page)
+	}
+	if page := checkpointListPage(t, server, "?limit=1&cursor="+base.ID); len(page.Items) != 1 || page.Items[0] != gotChild || page.NextCursor != "" {
+		t.Fatalf("second page: %+v", page)
+	}
+	for _, cursor := range []string{"A", "z" + strings.Repeat("_", 127)} {
+		checkpointListPage(t, server, "?cursor="+cursor)
+	}
+
+	path := "/v1/checkpoints/" + child.ID
+	checkpointExpectError(t, server, http.MethodDelete, path, nil, http.StatusConflict, "checkpoint is pinned by active remote-hibernated sandbox")
+	if err := store.DeletePin(ctx, child.ID, pin.SandboxID); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []string{`{"force":true}`, `[]`, `{`, `{} {}`} {
+		checkpointExpectError(t, server, http.MethodDelete, path, []byte(invalid), http.StatusBadRequest, "invalid checkpoint delete request")
+	}
+	status, body := checkpointHTTPRequest(t, server, http.MethodDelete, path, nil)
+	var deleted struct {
+		ID             string
+		ManifestSHA256 string
+		DeletedAt      time.Time
+		State          string
+	}
+	if err := json.Unmarshal(body, &deleted); status != http.StatusOK || err != nil || deleted.ID != child.ID ||
+		deleted.ManifestSHA256 != child.ManifestSHA256 || deleted.DeletedAt.IsZero() || deleted.State != "tombstoned" {
+		t.Fatalf("delete: status=%d body=%s", status, body)
+	}
+	if page := checkpointListPage(t, server, ""); len(page.Items) != 1 || page.Items[0] != gotBase {
+		t.Fatalf("tombstoned checkpoint still listed: %+v", page)
+	}
+	for _, id := range []string{child.ID, "no-such-checkpoint"} {
+		checkpointExpectError(t, server, http.MethodDelete, "/v1/checkpoints/"+id, nil, http.StatusNotFound, "checkpoint is not published")
+	}
+}
+
+func TestCheckpointManagementRejectsInvalidQueriesAndIDs(t *testing.T) {
+	server, _ := checkpointGatewayWithStore(t, checkpointtest.New(t).Config)
+	for _, query := range []string{
+		"extra=1", "limit", "limit=", "limit=0", "limit=-1", "limit=201", "limit=2.0",
+		"limit=%2B1", "limit=1&limit=2", "limit=9999999999999999999", "limit=1;cursor=a",
+		"cursor", "cursor=", "cursor=%ZZ", "cursor=a&cursor=b", "cursor=_a", "cursor=-a",
+		"cursor=a.b", "cursor=a%2Fb", "cursor=a%20b", "cursor=" + strings.Repeat("a", 129),
+	} {
+		checkpointExpectError(t, server, http.MethodGet, "/v1/checkpoints?"+query, nil, http.StatusBadRequest, "")
+	}
+	for _, id := range []string{"_bad", "bad%2Fid"} {
+		checkpointExpectError(t, server, http.MethodDelete, "/v1/checkpoints/"+id, nil, http.StatusBadRequest, "invalid checkpoint request")
+	}
+}
+
+func TestCheckpointManagementSafeStoreErrors(t *testing.T) {
+	fixture := checkpointtest.New(t)
+	server, store := checkpointGatewayWithStore(t, fixture.Config)
+	receipt := checkpointtest.Publish(t, store, "corrupt", []byte("test"), nil)
+	fixture.Mu.Lock()
+	fixture.Objects[fixture.Config.Prefix+"/v1/manifests/"+receipt.ID] = []byte(`{"private-store-detail":`)
+	fixture.Mu.Unlock()
+	checkpointExpectError(t, server, http.MethodGet, "/v1/checkpoints", nil, http.StatusConflict, "checkpoint identity or content conflict")
+	checkpointExpectError(t, server, http.MethodDelete, "/v1/checkpoints/"+receipt.ID, nil, http.StatusConflict, "checkpoint identity or content conflict")
+
+	unavailable, _ := checkpointGatewayWithStore(t, checkpointtest.Start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		io.WriteString(w, `<Error><Code>AccessDenied</Code><Message>private store detail</Message></Error>`)
+	})))
+	checkpointExpectError(t, unavailable, http.MethodGet, "/v1/checkpoints", nil, http.StatusServiceUnavailable, "checkpoint store unavailable")
+	checkpointExpectError(t, unavailable, http.MethodDelete, "/v1/checkpoints/"+receipt.ID, nil, http.StatusServiceUnavailable, "checkpoint store unavailable")
+}
+
+func TestCheckpointManagementNotConfigured(t *testing.T) {
+	server := checkpointHTTPServer(t, nil, 60)
+	checkpointExpectError(t, server, http.MethodGet, "/v1/checkpoints", nil, http.StatusNotImplemented, "shared checkpoints are not configured")
+	checkpointExpectError(t, server, http.MethodDelete, "/v1/checkpoints/any", nil, http.StatusNotImplemented, "shared checkpoints are not configured")
+}
+
+func TestCheckpointControllerRejectsBadStoreAtStartup(t *testing.T) {
+	cfg := Config{
+		Listen: "127.0.0.1:8443", TemplateID: "base", ManagementBodyTimeoutSeconds: 2,
+		DefaultTimeoutSeconds: 300, MaxTimeoutSeconds: 3600, MaxInstances: 4,
+		PortMin: 40000, PortMax: 40099, APIKeySHA256: strings.Repeat("a", 64),
+		Worker: worker.Config{CPUCount: 1, MemoryMB: 512, DiskSizeMB: 1024, OperationTimeoutSeconds: 60},
+	}
+	fixture := checkpointtest.New(t)
+	for _, tc := range []struct {
+		name, endpoint, credentials string
+	}{
+		{name: "invalid endpoint", endpoint: "https://invalid.example/path", credentials: fixture.Config.CredentialsFile},
+		{name: "unreadable credentials", endpoint: fixture.Config.Endpoint, credentials: filepath.Join(t.TempDir(), "missing")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			storeCfg := fixture.Config
+			storeCfg.Endpoint, storeCfg.CredentialsFile = tc.endpoint, tc.credentials
+			cfg.CheckpointStore = &storeCfg
+			server, err := New(context.Background(), cfg)
+			if server != nil {
+				server.Close()
+			}
+			if err == nil || !strings.Contains(err.Error(), "checkpoint store configuration") {
+				t.Fatalf("startup error = %v, want checkpoint store configuration error", err)
+			}
+		})
+	}
+}
+
+func TestCheckpointInfoManifestVersion(t *testing.T) {
+	fixture := checkpointtest.New(t)
+	store, err := checkpointstore.Open(fixture.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := checkpointtest.Publish(t, store, "base", []byte("base"), nil)
+	baseInfo, err := store.Inspect(context.Background(), base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := checkpointtest.Publish(t, store, "child", []byte("diff"), &checkpointstore.ParentRef{
+		CheckpointID: base.ID, BaseArchiveSHA256: baseInfo.ArchiveSHA256, BaseArchiveBytes: baseInfo.ArchiveBytes,
+	})
+	router := newExecutionRouter(time.Minute)
+	if err := router.install(checkpointHTTPNode("receiver", &checkpointHTTPAuthority{checkpoints: store})); err != nil {
+		t.Fatal(err)
+	}
+	server := checkpointHTTPServer(t, router, 60)
+	childURL := "/v1/checkpoints/" + child.ID + "?nodeID=receiver&manifestSHA256=" + child.ManifestSHA256
+	for _, version := range []string{"", "&manifestVersion=0", "&manifestVersion=1", "&manifestVersion=2"} {
+		status, body := checkpointHTTPRequest(t, server, http.MethodGet, childURL+version, nil)
+		var info checkpointstore.Descriptor
+		if err := json.Unmarshal(body, &info); status != http.StatusOK || err != nil || info.ID != child.ID || info.Version != 2 || info.ParentCheckpointID != base.ID {
+			t.Fatalf("info %q: status=%d body=%s", version, status, body)
+		}
+	}
+	baseURL := "/v1/checkpoints/" + base.ID + "?nodeID=receiver&manifestSHA256=" + base.ManifestSHA256
+	checkpointExpectError(t, server, http.MethodGet, baseURL+"&manifestVersion=2", nil, http.StatusConflict, "")
+}
+
+func TestCheckpointReceiptValidationBeforeRouting(t *testing.T) {
+	server := checkpointHTTPServer(t, nil, 60)
+	infoURL := "/v1/checkpoints/a?manifestSHA256=" + strings.Repeat("a", 64)
+	for _, suffix := range []string{"&manifestVersion=3", "&manifestVersion=-1", "&manifestVersion=2.0", "&manifestVersion=", "&manifestVersion=1&manifestVersion=2", "&nodeID=", "&nodeID=a&nodeID=b", "&manifestSHA256=again", "&unknown=1", "&nodeID=%ZZ"} {
+		checkpointExpectError(t, server, http.MethodGet, infoURL+suffix, nil, http.StatusBadRequest, "")
+	}
+	checkpointExpectError(t, server, http.MethodGet, "/v1/checkpoints/a?nodeID=receiver", nil, http.StatusBadRequest, "checkpoint receipt digest required")
+	for _, version := range []string{"-1", "3", `"2"`, "2.0"} {
+		request := []byte(`{"manifestSHA256":"` + strings.Repeat("a", 64) + `","manifestVersion":` + version + `}`)
+		checkpointExpectError(t, server, http.MethodPost, "/v1/checkpoints/a/restore", request, http.StatusBadRequest, "invalid checkpoint restore request")
 	}
 }

@@ -13,13 +13,55 @@ import (
 )
 
 type checkpointPublication struct {
-	ID          string                  `json:"id"`
-	SnapshotID  string                  `json:"snapshotID"`
-	Owner       core.ExecutionOwner     `json:"owner"`
-	ArchivePath string                  `json:"archivePath"`
-	Archive     checkpointFile          `json:"archive"`
-	Captured    capturedCheckpoint      `json:"captured"`
-	Receipt     checkpointstore.Receipt `json:"receipt"`
+	ID          string                     `json:"id"`
+	SnapshotID  string                     `json:"snapshotID"`
+	Owner       core.ExecutionOwner        `json:"owner"`
+	ArchivePath string                     `json:"archivePath"`
+	Archive     checkpointFile             `json:"archive"`
+	Captured    capturedCheckpoint         `json:"captured"`
+	Receipt     checkpointstore.Receipt    `json:"receipt"`
+	Parent      *checkpointstore.ParentRef `json:"parent,omitempty"`
+}
+
+// A diff can reference only a committed full archive of the same runtime.
+// The caller owns the snapshot's active slot; neither native nor S3 probes
+// should hold the agent lock.
+func (a *Agent) checkpointParent(ctx context.Context, inc incrementalExportBackend, snapshot core.Snapshot, captured capturedCheckpoint) *checkpointstore.ParentRef {
+	baseID, diff, err := inc.DiffBaseSnapshotID(ctx, snapshot, captured.Evidence)
+	if err != nil || !diff {
+		return nil
+	}
+	var payload []byte
+	a.mu.Lock()
+	err = a.journal.db.QueryRowContext(ctx, `SELECT payload FROM checkpoint_publications
+		WHERE phase='done' AND json_extract(CAST(payload AS TEXT),'$.snapshotID')=?
+		AND json_extract(CAST(payload AS TEXT),'$.receipt.version')=1
+		ORDER BY rowid DESC LIMIT 1`, baseID).Scan(&payload)
+	a.mu.Unlock()
+	var base checkpointPublication
+	if err != nil || json.Unmarshal(payload, &base) != nil || base.ID != base.Receipt.ID || base.Captured.Spec.Runtime != captured.Spec.Runtime {
+		return nil
+	}
+	d, err := a.checkpoints.Inspect(ctx, base.Receipt)
+	if err != nil || d.Version > 1 || d.Runtime != captured.Spec.Runtime || d.ArchiveSHA256 != base.Archive.SHA256 || d.ArchiveBytes != base.Archive.Bytes {
+		return nil
+	}
+	return &checkpointstore.ParentRef{CheckpointID: base.Receipt.ID, BaseArchiveSHA256: d.ArchiveSHA256, BaseArchiveBytes: d.ArchiveBytes}
+}
+
+func (a *Agent) saveCheckpointExport(key, digest, phase string, record *checkpointPublication) bool {
+	payload, err := json.Marshal(record)
+	if err != nil {
+		return false
+	}
+	a.mu.Lock()
+	result, err := a.journal.db.Exec("UPDATE checkpoint_publications SET phase=?,payload=? WHERE key=? AND digest=? AND phase='export'", phase, payload, key, digest)
+	a.mu.Unlock()
+	if err != nil {
+		return false
+	}
+	changed, err := result.RowsAffected()
+	return err == nil && changed == 1
 }
 
 func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkpointBackend) (out response) {
@@ -42,7 +84,7 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 		}
 		if phase == "done" {
 			a.mu.Unlock()
-			if record.Receipt.Version != 1 || record.Receipt.ID != record.ID || !validCheckpointDigest(record.Receipt.ManifestSHA256) {
+			if !checkpointstore.ValidReceiptVersion(record.Receipt.Version) || record.Receipt.ID != record.ID || !validCheckpointDigest(record.Receipt.ManifestSHA256) {
 				return pending()
 			}
 			a.releaseUnreferencedBackingsAfterExport(ctx, record.SnapshotID)
@@ -149,7 +191,24 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 					return pending()
 				}
 			}
-			if backend.ExportCheckpoint(ctx, snapshot, record.Captured.Evidence, record.ArchivePath) != nil {
+			inc, capable := backend.(incrementalExportBackend)
+			if capable && record.Parent == nil {
+				record.Parent = a.checkpointParent(ctx, inc, snapshot, record.Captured)
+				// Journal the format before the atomic archive rename. A crash
+				// after rename must never deliver a diff as a standalone export.
+				if record.Parent != nil && !a.saveCheckpointExport(key, operationDigest, "export", &record) {
+					return pending()
+				}
+			}
+			if record.Parent != nil {
+				if !capable {
+					return pending()
+				}
+				err = inc.ExportDiffCheckpoint(ctx, snapshot, record.Captured.Evidence, record.ArchivePath)
+			} else {
+				err = backend.ExportCheckpoint(ctx, snapshot, record.Captured.Evidence, record.ArchivePath)
+			}
+			if err != nil {
 				_ = a.resources.MarkCacheUnknown("staging-export:"+record.ID, a.cfg.Worker.Home, "checkpoint-export-failed")
 				return pending()
 			}
@@ -197,11 +256,7 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 			return pending()
 		}
 		archiveVerified = true
-		encoded, _ = json.Marshal(record)
-		a.mu.Lock()
-		_, err = a.journal.db.Exec("UPDATE checkpoint_publications SET phase='delivery',payload=? WHERE key=? AND digest=? AND phase='export'", encoded, key, operationDigest)
-		a.mu.Unlock()
-		if err != nil {
+		if !a.saveCheckpointExport(key, operationDigest, "delivery", &record) {
 			_ = a.resources.MarkCacheUnknown("staging-export:"+record.ID, a.cfg.Worker.Home, "checkpoint-delivery-stage-failed")
 			return pending()
 		}
@@ -218,7 +273,12 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 	}
 	// Store.Publish computes and Resolves the SAME manifest ID/hash from this
 	// durable immutable archive+private spec before any conditional delivery.
-	receipt, err := a.checkpoints.Publish(ctx, record.ID, record.ArchivePath, record.Captured.Spec)
+	var receipt checkpointstore.Receipt
+	if record.Parent != nil {
+		receipt, err = a.checkpoints.PublishIncremental(ctx, record.ID, record.ArchivePath, record.Captured.Spec, *record.Parent)
+	} else {
+		receipt, err = a.checkpoints.Publish(ctx, record.ID, record.ArchivePath, record.Captured.Spec)
+	}
 	if err != nil {
 		out := checkpointFailure(err)
 		if !out.Pending {
@@ -228,7 +288,7 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 		}
 		return out
 	}
-	if receipt.Version != 1 || receipt.ID != record.ID || !validCheckpointDigest(receipt.ManifestSHA256) {
+	if !checkpointstore.ValidReceiptVersion(receipt.Version) || receipt.ID != record.ID || !validCheckpointDigest(receipt.ManifestSHA256) {
 		return pending()
 	}
 	record.Receipt = receipt

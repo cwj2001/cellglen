@@ -61,6 +61,14 @@ func expectedSuccess(r lifecycleRequest, status int, data any) bool {
 	if !ok {
 		return false
 	}
+	switch command {
+	case "checkpoint list":
+		_, ok := m["items"].([]any)
+		return ok
+	case "checkpoint delete":
+		id, _ := m["id"].(string)
+		return checkpointCLIIdentifier(id) && r.path == "/v1/checkpoints/"+id
+	}
 	if command == "snapshot create" || command == "snapshot get" || command == "checkpoint get" {
 		id, _ := m["id"].(string)
 		return identifier(id)

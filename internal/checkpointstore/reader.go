@@ -52,8 +52,32 @@ func (r *archiveReader) Close() error {
 	return r.err
 }
 
+// checkEnvelope borrows a held inode synchronously; ReadAt leaves the upload
+// or materialization offset alone.
+func checkEnvelope(ctx context.Context, file *os.File, size int64, want string) error {
+	magic, _, _, err := ReadArchiveEnvelope(ctx, &archiveReader{file: file, size: size})
+	if err != nil || magic != want {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return ErrCorrupt
+	}
+	return nil
+}
+
+func (b *Bundle) IsIncremental() bool { return b.baseArchive != nil }
+
 // OpenReader returns an independently owned Go-only borrow.
 func (b *Bundle) OpenReader(ctx context.Context) (ArchiveReader, error) {
+	return b.openReader(ctx, b.archive)
+}
+
+// OpenBaseReader borrows the verified full archive of an incremental bundle.
+func (b *Bundle) OpenBaseReader(ctx context.Context) (ArchiveReader, error) {
+	return b.openReader(ctx, b.baseArchive)
+}
+
+func (b *Bundle) openReader(ctx context.Context, file *os.File) (ArchiveReader, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -62,15 +86,56 @@ func (b *Bundle) OpenReader(ctx context.Context) (ArchiveReader, error) {
 	if b.closed {
 		return nil, os.ErrClosed
 	}
-	return NewArchiveReader(b.archive)
+	if file == nil {
+		return nil, ErrInvalid
+	}
+	return NewArchiveReader(file)
 }
 
 // NativeArchive returns the materialized archive file while the bundle is open.
 func (b *Bundle) NativeArchive() (*os.File, error) {
+	return b.heldFile(b.archive)
+}
+
+// BaseArchive returns the full base file while the incremental bundle is open.
+func (b *Bundle) BaseArchive() (*os.File, error) {
+	return b.heldFile(b.baseArchive)
+}
+
+func (b *Bundle) heldFile(file *os.File) (*os.File, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
 		return nil, os.ErrClosed
 	}
-	return b.archive, nil
+	if file == nil {
+		return nil, ErrInvalid
+	}
+	return file, nil
+}
+
+func (b *Bundle) CoalesceToDir(ctx context.Context, destDir string, opts CoalesceOptions) ([]byte, error) {
+	base, err := b.OpenBaseReader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer base.Close()
+	diff, err := b.OpenReader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer diff.Close()
+	return CoalesceArchivesToDir(ctx, base, diff, destDir, opts)
+}
+
+func (b *Bundle) CoalesceFromBaseDir(ctx context.Context, baseDir, destDir string, opts CoalesceOptions) ([]byte, error) {
+	if !b.IsIncremental() {
+		return nil, ErrInvalid
+	}
+	diff, err := b.OpenReader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer diff.Close()
+	return CoalesceFromBaseDir(ctx, baseDir, diff, destDir, opts)
 }

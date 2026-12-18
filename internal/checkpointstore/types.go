@@ -1,4 +1,4 @@
-// Package checkpointstore publishes private, self-contained native archives.
+// Package checkpointstore publishes private full and incremental native archives.
 // A receipt is public-safe; the archive, fork specification and manifest are not.
 // Only a committed manifest constitutes publication. No native actions occur here.
 package checkpointstore
@@ -167,8 +167,18 @@ type Receipt struct {
 	ManifestSHA256 string `json:"manifestSHA256"`
 }
 
+type ParentRef struct {
+	CheckpointID      string `json:"checkpointID"`
+	BaseArchiveSHA256 string `json:"baseArchiveSHA256"`
+	BaseArchiveBytes  int64  `json:"baseArchiveBytes"`
+}
+
 type Descriptor struct {
-	ID string `json:"id"`
+	ID                 string `json:"id"`
+	Version            int    `json:"version,omitempty"`
+	ParentCheckpointID string `json:"parentCheckpointID,omitempty"`
+	BaseArchiveBytes   int64  `json:"baseArchiveBytes,omitempty"`
+	BaseArchiveSHA256  string `json:"baseArchiveSHA256,omitempty"`
 	// TemplateID comes from the verified committed fork, not a caller hint.
 	TemplateID    string          `json:"templateID"`
 	Runtime       RuntimeIdentity `json:"runtime"`
@@ -179,15 +189,17 @@ type Descriptor struct {
 
 // Bundle retains verified content until Close. Go consumers borrow OpenReader.
 type Bundle struct {
-	archive     *os.File
-	archivePath string
-	Spec        ForkSpec
-	mu          sync.Mutex
-	stage       *os.File
-	parent      *os.File
-	stageName   string
-	closed      bool
-	closeErr    error
+	archive         *os.File
+	archivePath     string
+	baseArchive     *os.File
+	baseArchivePath string
+	Spec            ForkSpec
+	mu              sync.Mutex
+	stage           *os.File
+	parent          *os.File
+	stageName       string
+	closed          bool
+	closeErr        error
 }
 
 type Store struct {
@@ -198,6 +210,8 @@ type Store struct {
 var (
 	ErrInvalid           = errors.New("invalid checkpoint input")
 	ErrConflict          = errors.New("checkpoint identity conflicts with committed content")
+	ErrPinned            = errors.New("checkpoint is pinned by active remote-hibernated sandbox")
+	ErrGCLeaseHeld       = errors.New("checkpoint GC lease is held by another runner")
 	ErrNotFound          = errors.New("checkpoint is not published")
 	ErrCorrupt           = errors.New("checkpoint content is invalid")
 	ErrUnavailable       = errors.New("checkpoint store unavailable; publication may be unknown")

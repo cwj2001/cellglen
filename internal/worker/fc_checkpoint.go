@@ -1,7 +1,6 @@
 package worker
 
 import (
-	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -16,14 +15,11 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/fctemplate"
 
-	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sys/unix"
 )
 
-// fcCheckpointFormat is a self-contained single-Full sparse archive: a bounded
-// descriptor followed by one zstd extent stream in fcCheckpointFiles order.
-// Extent offsets and non-tail lengths are 4 KiB aligned to bound write syscalls.
-// There is no image or parent lineage; runtime identity binds the template.
+// fcCheckpointFormat identifies a sparse Firecracker capture. Full and
+// incremental archives carry the same descriptor and logical graph head.
 const fcCheckpointFormat = "firecracker.checkpoint/2"
 
 var fcCheckpointFiles = []string{"rootfs.ext4", "snapshot.mem", "snapshot.state"}
@@ -206,35 +202,47 @@ func (f *Firecracker) fcCaptureEvidence(sourceID, snapshotID string) (Checkpoint
 }
 
 func (f *Firecracker) fcCaptureEvidenceFor(sourceID, templateID, snapshotID string, expectedRuntime *checkpointstore.RuntimeIdentity) (CheckpointCapture, []byte, error) {
-	var zero CheckpointCapture
+	local, err := f.fcReadLocalCapture(context.Background(), sourceID, templateID, snapshotID, expectedRuntime)
+	return local.evidence, local.descriptor, err
+}
+
+type fcLocalCapture struct {
+	dir        string
+	evidence   CheckpointCapture
+	descriptor []byte
+	compact    *fcHibernationMetadata
+}
+
+func (f *Firecracker) fcReadLocalCapture(ctx context.Context, sourceID, templateID, snapshotID string, expectedRuntime *checkpointstore.RuntimeIdentity) (fcLocalCapture, error) {
+	var zero fcLocalCapture
 	dir := filepath.Join(f.Config().Home, "snapshots", snapshotID)
 	if info, err := os.Lstat(filepath.Join(dir, "complete")); err != nil || !info.Mode().IsRegular() {
-		return zero, nil, errors.New("Firecracker capture is not published")
+		return zero, errors.New("Firecracker capture is not published")
 	}
 	d, encoded, err := readFCDescriptor(dir)
 	if err != nil || d.SourceID != sourceID {
-		return zero, nil, errors.New("Firecracker capture identity unavailable")
+		return zero, errors.New("Firecracker capture identity unavailable")
 	}
 	if templateID != "" && d.TemplateID != "" && d.TemplateID != templateID {
-		return zero, nil, errors.New("Firecracker capture template mismatch")
+		return zero, errors.New("Firecracker capture template mismatch")
 	}
 	compact, err := readFCHibernation(dir)
 	if err != nil {
-		return zero, nil, err
+		return zero, err
 	}
 	rawDir := dir
 	if compact != nil {
 		if !compact.matches(d) {
-			return zero, nil, errors.New("Firecracker hibernation descriptor mismatch")
+			return zero, errors.New("Firecracker hibernation descriptor mismatch")
 		}
-		if err = compact.provePayloads(context.Background(), dir); err != nil {
-			return zero, nil, err
+		if err = compact.provePayloads(ctx, dir); err != nil {
+			return zero, err
 		}
 		rawDir = "" // the descriptor, not a raw file, carries disk geometry
 	} else {
 		for _, name := range fcCheckpointFiles {
 			if !fcFileHasSize(filepath.Join(dir, name), d.Sizes[name]) {
-				return zero, nil, errors.New("Firecracker capture member changed")
+				return zero, errors.New("Firecracker capture member changed")
 			}
 		}
 	}
@@ -247,33 +255,33 @@ func (f *Firecracker) fcCaptureEvidenceFor(sourceID, templateID, snapshotID stri
 	case len(f.templates) == 0 || effectiveTemplate != "":
 		t, terr := f.templateIdentityFor(effectiveTemplate)
 		if terr != nil {
-			return zero, nil, terr
+			return zero, terr
 		}
 		runtime = runtimeIdentityForManifest(t)
 		if expectedRuntime != nil && runtime != *expectedRuntime {
-			return zero, nil, errors.New("Firecracker capture runtime mismatch")
+			return zero, errors.New("Firecracker capture runtime mismatch")
 		}
 	case expectedRuntime != nil:
 		if err = f.CheckpointCompatible(*expectedRuntime); err != nil {
-			return zero, nil, err
+			return zero, err
 		}
 		runtime = *expectedRuntime
 	default:
 		resolved, rerr := f.resolveUntaggedDescriptorRuntime(d, rawDir)
 		if rerr != nil {
-			return zero, nil, rerr
+			return zero, rerr
 		}
 		runtime = resolved
 	}
 	if !d.matchesDisk(runtime.DiskSizeMB) {
-		return zero, nil, errors.New("Firecracker capture disk size mismatch")
+		return zero, errors.New("Firecracker capture disk size mismatch")
 	}
 	if rawDir != "" {
 		if err = validateFCRootfs(rawDir, runtime.DiskSizeMB); err != nil {
-			return zero, nil, err
+			return zero, err
 		}
 	}
-	return fcEvidence(encoded, "platform-"+snapshotID+":capture", runtime), encoded, nil
+	return fcLocalCapture{dir: dir, evidence: fcEvidence(encoded, "platform-"+snapshotID+":capture", runtime), descriptor: encoded, compact: compact}, nil
 }
 
 // resolveUntaggedDescriptorRuntime binds a legacy capture/archive whose
@@ -327,43 +335,58 @@ func fcCheckpointGraph(evidence CheckpointCapture, capturedAt time.Time) Checkpo
 	return CheckpointGraph{HeadID: evidence.NativeID, CapturedAt: capturedAt.UTC(), Members: []CheckpointMember{{ID: evidence.NativeID, Digest: evidence.NativeDigest, Name: "capture", Scope: "full"}}}
 }
 
+func (f *Firecracker) fcExportCapture(ctx context.Context, snapshot core.Snapshot, captured CheckpointCapture) (fcLocalCapture, error) {
+	id, err := fcSnapshotID(snapshot.EngineRef)
+	if err != nil || captured.Reference != snapshot.EngineRef {
+		return fcLocalCapture{}, errors.New("invalid checkpoint export identity")
+	}
+	local, err := f.fcReadLocalCapture(ctx, snapshot.SourceID, "", id, &captured.Runtime)
+	if err != nil || local.evidence != captured {
+		return fcLocalCapture{}, errors.New("captured artifact identity changed or unavailable")
+	}
+	return local, nil
+}
+
+// DiffBaseSnapshotID identifies the raw base named by a verified A2.1 diff.
+func (f *Firecracker) DiffBaseSnapshotID(ctx context.Context, snapshot core.Snapshot, captured CheckpointCapture) (string, bool, error) {
+	local, err := f.fcExportCapture(ctx, snapshot, captured)
+	if err != nil {
+		return "", false, err
+	}
+	if local.compact == nil || local.compact.Mode != fcHibernationModeDiff {
+		return "", false, nil
+	}
+	return local.compact.BaseSnapshotID, true, nil
+}
+
 // ExportCheckpoint publishes only a complete, synced archive: interrupted exports
 // remain at a private sibling .partial path and are replaced on the next attempt.
 func (f *Firecracker) ExportCheckpoint(ctx context.Context, snapshot core.Snapshot, captured CheckpointCapture, destination string) error {
-	id, err := fcSnapshotID(snapshot.EngineRef)
-	if err != nil || captured.Reference != snapshot.EngineRef || !filepath.IsAbs(destination) || filepath.Clean(destination) != destination {
+	return f.exportCheckpoint(ctx, snapshot, captured, destination, false)
+}
+
+// ExportDiffCheckpoint exports the local A2.1 payloads without reading the base.
+func (f *Firecracker) ExportDiffCheckpoint(ctx context.Context, snapshot core.Snapshot, captured CheckpointCapture, destination string) error {
+	return f.exportCheckpoint(ctx, snapshot, captured, destination, true)
+}
+
+func (f *Firecracker) exportCheckpoint(ctx context.Context, snapshot core.Snapshot, captured CheckpointCapture, destination string, incremental bool) error {
+	if !filepath.IsAbs(destination) || filepath.Clean(destination) != destination {
 		return errors.New("invalid checkpoint export identity")
 	}
-	if err = existingPrivateDir(filepath.Dir(destination)); err != nil {
+	parentDir := filepath.Dir(destination)
+	if err := existingPrivateDir(parentDir); err != nil {
 		return err
 	}
-	current, descriptor, err := f.fcCaptureEvidenceFor(snapshot.SourceID, "", id, &captured.Runtime)
-	if err != nil || current != captured {
-		return errors.New("captured artifact identity changed or unavailable")
-	}
-	if _, err = os.Lstat(destination); !os.IsNotExist(err) {
-		return errors.New("checkpoint export destination already exists or unavailable")
-	}
-	dir := filepath.Join(f.Config().Home, "snapshots", id)
-	compact, err := readFCHibernation(dir)
+	local, err := f.fcExportCapture(ctx, snapshot, captured)
 	if err != nil {
 		return err
 	}
-	if compact != nil {
-		base, err := compact.fcSnapshotBase.open(ctx, filepath.Join(filepath.Dir(dir), compact.BaseSnapshotID))
-		if err != nil {
-			return err
-		}
-		defer base.close()
-		tmp, err := os.MkdirTemp(filepath.Dir(destination), ".fc-export-")
-		if err != nil {
-			return err
-		}
-		defer os.RemoveAll(tmp)
-		if err = compact.materialize(ctx, dir, base, fcMaterialization{memDir: tmp, rootfsDir: tmp}); err != nil {
-			return err
-		}
-		dir = tmp
+	if incremental && (local.compact == nil || local.compact.Mode != fcHibernationModeDiff) {
+		return errors.New("Firecracker capture is not incremental")
+	}
+	if _, err = os.Lstat(destination); !os.IsNotExist(err) {
+		return errors.New("checkpoint export destination already exists or unavailable")
 	}
 	partial := destination + ".partial"
 	if err = os.Remove(partial); err != nil && !os.IsNotExist(err) {
@@ -374,53 +397,85 @@ func (f *Firecracker) ExportCheckpoint(ctx context.Context, snapshot core.Snapsh
 		return errors.New("checkpoint export destination unavailable")
 	}
 	defer out.Close()
-	// Omit holes and zero pages before compression instead of encoding their
-	// logical bytes. The plaintext descriptor permits bounded head inspection.
-	if err = fcWriteArchiveDescriptor(out, descriptor); err != nil {
-		return err
+	if incremental {
+		err = local.writeDiffArchive(ctx, out)
+	} else {
+		err = local.writeFullArchive(ctx, out, parentDir)
 	}
-	encoder, err := zstd.NewWriter(out, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(4))
 	if err != nil {
 		return err
 	}
-	defer encoder.Close()
-	stream := bufio.NewWriterSize(encoder, fcArchiveBufferSize)
-	if err = fcWriteUint64(stream, uint64(len(fcCheckpointFiles))); err != nil {
+	if err = out.Sync(); err != nil {
 		return err
 	}
-	buffer := make([]byte, fcArchiveBufferSize)
-	for _, name := range fcCheckpointFiles {
-		file, err := os.OpenFile(filepath.Join(dir, name), os.O_RDONLY|unix.O_NOFOLLOW, 0)
-		if err != nil {
-			return errors.New("checkpoint export member unavailable")
-		}
-		info, statErr := file.Stat()
-		if statErr != nil || !info.Mode().IsRegular() {
-			file.Close()
-			return errors.New("checkpoint export member unavailable")
-		}
-		err = fcWriteMember(ctx, stream, name, file, info.Size(), buffer)
-		err = errors.Join(err, file.Close())
-		if err != nil {
-			return err
-		}
-	}
-	if err = errors.Join(fcWriteUint64(stream, fcArchiveEnd), stream.Flush(), encoder.Close(), out.Sync()); err != nil {
-		return errors.New("checkpoint export durability failed")
-	}
-	parent, err := os.Open(filepath.Dir(destination))
+	parent, err := os.Open(parentDir)
 	if err != nil {
 		return err
 	}
 	defer parent.Close()
-	if again, _, err := f.fcCaptureEvidenceFor(snapshot.SourceID, "", id, &captured.Runtime); err != nil || again != captured {
+	again, err := f.fcExportCapture(ctx, snapshot, captured)
+	if err != nil || (local.compact == nil) != (again.compact == nil) ||
+		local.compact != nil && *local.compact != *again.compact {
 		return errors.New("captured artifact changed during export")
 	}
 	if err = os.Rename(partial, destination); err != nil {
 		return err
 	}
-	if err = parent.Sync(); err != nil {
+	return parent.Sync()
+}
+
+func (local fcLocalCapture) writeFullArchive(ctx context.Context, out io.Writer, parentDir string) error {
+	dir := local.dir
+	if compact := local.compact; compact != nil {
+		base, err := compact.fcSnapshotBase.open(ctx, filepath.Join(filepath.Dir(dir), compact.BaseSnapshotID))
+		if err != nil {
+			return err
+		}
+		defer base.close()
+		tmp, err := os.MkdirTemp(parentDir, ".fc-export-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(tmp)
+		if err = compact.materialize(ctx, dir, base, fcMaterialization{memDir: tmp, rootfsDir: tmp}); err != nil {
+			return err
+		}
+		dir = tmp
+	}
+	members := make([]checkpointstore.ArchiveSourceMember, 0, len(fcCheckpointFiles))
+	for _, name := range fcCheckpointFiles {
+		members = append(members, checkpointstore.ArchiveSourceMember{Name: name, Path: filepath.Join(dir, name)})
+	}
+	return checkpointstore.WriteFullArchive(ctx, out, local.descriptor, members)
+}
+
+func (local fcLocalCapture) writeDiffArchive(ctx context.Context, out io.Writer) (err error) {
+	compact := local.compact
+	members := [...]struct {
+		name    string
+		size    int64
+		payload fcHibernationPayload
+		mode    uint8
+	}{
+		{"rootfs.ext4", compact.RootfsLogicalBytes, compact.RootfsPayload, checkpointstore.ArchiveMemberModeOverlay},
+		{"snapshot.mem", compact.MemLogicalBytes, compact.MemPayload, checkpointstore.ArchiveMemberModeOverlay},
+		{"snapshot.state", compact.StateLogicalBytes, compact.StatePayload, checkpointstore.ArchiveMemberModeReplace},
+	}
+	w, err := checkpointstore.NewDiffArchiveWriter(out, local.descriptor, len(members))
+	if err != nil {
 		return err
+	}
+	defer func() { err = errors.Join(err, w.Close()) }()
+	for _, member := range members {
+		if err = w.BeginMember(member.name, member.size, member.mode); err != nil {
+			return err
+		}
+		if err = decodeFCPayload(ctx, filepath.Join(local.dir, member.payload.File), member.payload, member.size, nil, w.WriteExtent); err != nil {
+			return err
+		}
+		if err = w.EndMember(); err != nil {
+			return err
+		}
 	}
 	return nil
 }

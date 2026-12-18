@@ -1,0 +1,380 @@
+package checkpointstore
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"testing"
+	"time"
+)
+
+func TestRunGCMarksAndSweeps(t *testing.T) {
+	fixture := newMultipartFixture(t, false)
+	f := fixture.base
+	s := f.open(t)
+	ctx := context.Background()
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	cutoff := now.Add(-DefaultGCGracePeriod)
+	old := cutoff.Add(-time.Second)
+	var full, diff bytes.Buffer
+	descriptor := []byte(`{"checkpoint":"test"}`)
+	basePath := privateArchive(t, bytes.Repeat([]byte{'b'}, SparsePageSize))
+	if err := WriteFullArchive(ctx, &full, descriptor, []ArchiveSourceMember{{Name: "disk", Path: basePath}}); err != nil {
+		t.Fatal(err)
+	}
+	w, err := NewDiffArchiveWriter(&diff, descriptor, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.BeginMember("disk", SparsePageSize, ArchiveMemberModeOverlay); err != nil {
+		t.Fatal(err)
+	}
+	extent := make([]byte, SparsePageSize)
+	copy(extent, "updated")
+	if err := w.WriteExtent(0, extent); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.EndMember(); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	publish := func(id string, archive []byte) (Receipt, string, string) {
+		t.Helper()
+		spec := forkSpec()
+		spec.SourceID = id // Distinct spec blobs make parent-spec marking observable.
+		r, err := s.Publish(ctx, id, privateArchive(t, archive), spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, _, err := s.readManifest(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r, s.key("archives", m.Archive.SHA256), s.key("specs", m.Spec.SHA256)
+	}
+	parent, parentArchive, parentSpec := publish("parent", full.Bytes())
+	spec := forkSpec()
+	if _, err := s.PublishIncremental(ctx, "child", privateArchive(t, diff.Bytes()), spec, ParentRef{
+		CheckpointID: parent.ID, BaseArchiveSHA256: digest(full.Bytes()), BaseArchiveBytes: int64(full.Len()),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pinned, pinnedArchive, pinnedSpec := publish("pinned", []byte("pinned archive"))
+	aged, agedArchive, agedSpec := publish("aged", []byte("expired archive"))
+	young, youngArchive, youngSpec := publish("young", []byte("recently tombstoned archive"))
+	pin := Pin{Version: 1, CheckpointID: pinned.ID, ManifestSHA256: pinned.ManifestSHA256, SandboxID: "active.sandbox", NodeID: "node", PinnedAt: old}
+	if err := s.PutPin(ctx, pin); err != nil {
+		t.Fatal(err)
+	}
+	// Model a pre-existing tombstone alongside an active pin, and a tombstone
+	// whose manifest was already deleted by an interrupted sweep.
+	for _, entry := range []struct {
+		receipt Receipt
+		deleted time.Time
+	}{{parent, old}, {pinned, old}, {aged, old}, {young, cutoff}, {Receipt{ID: "orphan", ManifestSHA256: digest([]byte("gone"))}, old}} {
+		seedGCTombstone(t, f, s, entry.receipt, entry.deleted)
+	}
+	nonempty := []byte("orphaned bytes")
+	orphanArchive := s.key("archives", digest(nonempty))
+	orphanSpec := s.key("specs", digest(nonempty))
+	inFlightArchive := s.key("archives", digest([]byte("in flight")))
+	inFlightSpec := s.key("specs", digest([]byte("in flight")))
+	f.mu.Lock()
+	for key := range f.objects {
+		f.lastMod[key] = old
+	}
+	f.objects[orphanArchive], f.lastMod[orphanArchive] = nonempty, old
+	f.objects[orphanSpec], f.lastMod[orphanSpec] = nonempty, old
+	f.objects[inFlightArchive], f.lastMod[inFlightArchive] = []byte("in flight"), cutoff
+	f.objects[inFlightSpec], f.lastMod[inFlightSpec] = []byte("in flight"), now
+	f.listPageSize = 1 // Exercise both object and multipart pagination.
+	fixture.uploads["upload-fresh"] = &multipartSession{key: inFlightArchive, initiated: cutoff}
+	fixture.uploads["upload-stale"] = &multipartSession{key: inFlightArchive, initiated: old}
+	fixture.uploads["upload-other-prefix"] = &multipartSession{key: "other/v1/archives/blob", initiated: old}
+	wantBytes := int64(len(f.objects[agedArchive]) + len(f.objects[agedSpec]) + 2*len(nonempty))
+	f.mu.Unlock()
+
+	opts := GCOptions{DryRun: true, Now: func() time.Time { return now }}
+	want := GCReport{
+		DryRun: true, ScannedAt: now, GracePeriod: DefaultGCGracePeriod, LiveManifests: 3, PinnedManifests: 1,
+		ExpiredManifests: 2, ReclaimableArchives: 2, ReclaimableSpecs: 2, ProtectedYoungBlobs: 2,
+		StaleMultipartUploads: 1, ReclaimableBytes: wantBytes,
+	}
+	got, err := s.RunGC(ctx, opts)
+	if err != nil || got != want {
+		t.Fatalf("dry run: got %+v (%v), want %+v", got, err, want)
+	}
+	f.mu.Lock()
+	dryRunDeletes, dryRunAborts, dryRunLeasePuts := len(f.deletes), fixture.aborts, f.puts[s.key("gc", gcLeaseName)]
+	f.mu.Unlock()
+	if dryRunDeletes != 0 || dryRunAborts != 0 || dryRunLeasePuts != 0 {
+		t.Fatal("dry run mutated the store")
+	}
+
+	opts.DryRun = false
+	want.DryRun = false
+	want.DeletedManifests, want.DeletedTombstones = 2, 3
+	want.DeletedArchives, want.DeletedSpecs = 2, 2
+	want.AbortedMultipartUploads, want.ReclaimedBytes = 1, wantBytes
+	got, err = s.RunGC(ctx, opts)
+	if err != nil || got != want {
+		t.Fatalf("sweep: got %+v (%v), want %+v", got, err, want)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, key := range []string{parentArchive, parentSpec, pinnedArchive, pinnedSpec, youngArchive, youngSpec,
+		inFlightArchive, inFlightSpec, s.key("manifests", "child"), s.key("manifests", young.ID), s.key("manifests", pinned.ID),
+		s.key("tombstones", pinned.ID+".json"), s.key("tombstones", young.ID+".json"), s.key("pins", pinPath(pinned.ID, pin.SandboxID)),
+		s.key("archives", digest(diff.Bytes())),
+	} {
+		if _, ok := f.objects[key]; !ok {
+			t.Errorf("deleted protected object %s", key)
+		}
+	}
+	wantedOrder := [][]string{
+		{s.key("manifests", aged.ID), s.key("manifests", parent.ID)},
+		{s.key("tombstones", aged.ID+".json"), s.key("tombstones", "orphan.json"), s.key("tombstones", parent.ID+".json")},
+		{agedArchive, orphanArchive},
+		{agedSpec, orphanSpec},
+		{s.key("gc", gcLeaseName)},
+	}
+	at := 0
+	for _, group := range wantedOrder {
+		if at+len(group) > len(f.deletes) {
+			t.Fatalf("missing sweep deletions: %v", f.deletes)
+		}
+		actual := slices.Clone(f.deletes[at : at+len(group)])
+		slices.Sort(actual)
+		slices.Sort(group)
+		if !slices.Equal(actual, group) {
+			t.Fatalf("sweep deletion order at %d: got %v, want %v", at, actual, group)
+		}
+		for _, key := range group {
+			if _, ok := f.objects[key]; ok {
+				t.Errorf("swept object still exists: %s", key)
+			}
+		}
+		at += len(group)
+	}
+	if at != len(f.deletes) || fixture.aborts != 1 || len(fixture.uploads) != 2 || fixture.uploads["upload-fresh"] == nil || fixture.uploads["upload-other-prefix"] == nil {
+		t.Fatal("sweep mutated objects or uploads beyond its plan")
+	}
+}
+
+func TestRunGCLeaseContentionAndTakeover(t *testing.T) {
+	f := newMultipartFixture(t, false).base
+	s := f.open(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	key := s.key("gc", gcLeaseName)
+	opts := GCOptions{Now: func() time.Time { return now }}
+	entered, release := make(chan struct{}), make(chan struct{})
+	firstOpts := GCOptions{Now: func() time.Time {
+		f.mu.Lock()
+		_, held := f.objects[key]
+		f.mu.Unlock()
+		if held {
+			select {
+			case <-entered:
+			default:
+				close(entered)
+			}
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		}
+		return now
+	}}
+	first := make(chan error, 1)
+	go func() {
+		_, err := s.RunGC(ctx, firstOpts)
+		first <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-first:
+		t.Fatalf("first GC did not hold a lease: %v", err)
+	case <-ctx.Done():
+		t.Fatal("lease owner did not reach the sweep")
+	}
+	if _, err := s.RunGC(ctx, opts); !errors.Is(err, ErrGCLeaseHeld) {
+		t.Fatalf("active owner was not protected: %v", err)
+	}
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	lease, err := json.Marshal(gcLease{Holder: "previous", ExpiresAt: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	_, stillHeld := f.objects[key]
+	f.objects[key], f.etag[key], f.lastMod[key] = lease, `"stale-lease-etag"`, now
+	f.mu.Unlock()
+	if stillHeld {
+		t.Fatal("the first collector did not release its lease")
+	}
+	if _, err := s.RunGC(ctx, opts); err != nil {
+		t.Fatalf("stale lease was not replaced: %v", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, exists := f.objects[key]; exists || f.ifMatches[key] != 1 || f.puts[key] != 2 {
+		t.Fatalf("lease takeover did not use a single If-Match or was not released; attempts=%d, successful writes=%d, still held=%v", f.ifMatches[key], f.puts[key], exists)
+	}
+}
+
+func TestRunGCLeaseTakeoverDoesNotOverwriteConcurrentWinner(t *testing.T) {
+	f := newS3Fixture(t)
+	s := f.open(t)
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	key := s.key("gc", gcLeaseName)
+	expired, err := json.Marshal(gcLease{Holder: "expired", ExpiresAt: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	winner, err := json.Marshal(gcLease{Holder: "winner", ExpiresAt: now.Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.objects[key], f.etag[key], f.lastMod[key] = expired, "expired-etag", now
+	puts := 0
+	f.beforePut = func(_ context.Context, target string) {
+		if target == key {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			puts++
+			if puts == 2 {
+				// Another collector won after our contender's stale-lease GET.
+				f.objects[key], f.etag[key] = winner, "winner-etag"
+			}
+		}
+	}
+	f.mu.Unlock()
+	if _, err := s.RunGC(context.Background(), GCOptions{Now: func() time.Time { return now }}); !errors.Is(err, ErrGCLeaseHeld) {
+		t.Fatalf("losing stale-lease contender was not fenced: %v", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !bytes.Equal(f.objects[key], winner) || f.ifMatches[key] != 1 || len(f.deletes) != 0 {
+		t.Fatal("losing contender overwrote or removed the winning lease")
+	}
+}
+
+func TestRunGCReleaseRequiresSameHolder(t *testing.T) {
+	f := newS3Fixture(t)
+	s := f.open(t)
+	key := s.key("gc", gcLeaseName)
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	replacement, err := json.Marshal(gcLease{Holder: "new-owner", ExpiresAt: now.Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Switch owners after the collector acquired its lease but before release.
+	_, err = s.RunGC(t.Context(), GCOptions{Now: func() time.Time {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.puts[key] == 1 {
+			f.putObject(key, replacement)
+		}
+		return now
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !bytes.Equal(f.objects[key], replacement) || len(f.deletes) != 0 {
+		t.Fatal("collector removed another holder's lease")
+	}
+}
+
+func TestRunGCStopsSweepingWhenLeaseExpires(t *testing.T) {
+	f := newMultipartFixture(t, false).base
+	s := f.open(t)
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	for _, data := range [][]byte{[]byte("first orphan"), []byte("second orphan")} {
+		key := s.key("archives", digest(data))
+		f.mu.Lock()
+		f.objects[key], f.lastMod[key] = data, now.Add(-2*DefaultGCGracePeriod)
+		f.mu.Unlock()
+	}
+	r, err := s.RunGC(context.Background(), GCOptions{LeaseDuration: time.Minute, Now: func() time.Time {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.deletes) > 0 {
+			return now.Add(time.Minute)
+		}
+		return now
+	}})
+	if !errors.Is(err, ErrGCLeaseHeld) || r.ReclaimableArchives != 2 || r.DeletedArchives != 1 {
+		t.Fatalf("expired lease did not fence subsequent deletions: %+v (%v)", r, err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.deletes) != 1 || f.objects[s.key("gc", gcLeaseName)] == nil {
+		t.Fatal("an expired lease was released or more than one blob was removed")
+	}
+}
+
+func TestRunGCInvalidMetadataFailsClosed(t *testing.T) {
+	fixture := newMultipartFixture(t, false)
+	f := fixture.base
+	s := f.open(t)
+	ctx := context.Background()
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	data := []byte("retained archive")
+	r, err := s.Publish(ctx, "retained", privateArchive(t, data), forkSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := now.Add(-2 * DefaultGCGracePeriod)
+	archiveKey := s.key("archives", digest(data))
+	tombstoneKey := s.key("tombstones", r.ID+".json")
+	f.mu.Lock()
+	f.lastMod[archiveKey] = old
+	f.objects[tombstoneKey], f.lastMod[tombstoneKey] = []byte(`{"unparseable":true}`), old
+	f.mu.Unlock()
+	opts := GCOptions{Now: func() time.Time { return now }}
+	got, err := s.RunGC(ctx, opts)
+	if err != nil || got.LiveManifests != 1 || got.ReclaimableArchives != 0 || got.DeletedTombstones != 0 {
+		t.Fatalf("invalid tombstone did not protect the live checkpoint: %+v (%v)", got, err)
+	}
+
+	orphan := []byte("another orphan")
+	orphanKey := s.key("archives", digest(orphan))
+	f.mu.Lock()
+	f.objects[orphanKey], f.lastMod[orphanKey] = orphan, old
+	// A failure in the final mark step must preserve even known dead objects.
+	fixture.uploads["bad-initiation-time"] = &multipartSession{key: orphanKey}
+	f.mu.Unlock()
+	if got, err := s.RunGC(ctx, opts); !errors.Is(err, ErrCorrupt) || got.ReclaimableArchives != 1 || got.DeletedArchives != 0 {
+		t.Fatalf("incomplete mark was allowed to sweep: %+v (%v)", got, err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.objects[archiveKey] == nil || f.objects[orphanKey] == nil || f.objects[tombstoneKey] == nil {
+		t.Fatal("invalid metadata caused checkpoint content deletion")
+	}
+}
+
+func seedGCTombstone(t *testing.T, f *s3Fixture, s *Store, receipt Receipt, deletedAt time.Time) {
+	t.Helper()
+	data, err := json.Marshal(Tombstone{Version: 1, ID: receipt.ID, ManifestSHA256: receipt.ManifestSHA256, DeletedAt: deletedAt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := s.key("tombstones", receipt.ID+".json")
+	f.mu.Lock()
+	f.objects[key], f.lastMod[key] = data, deletedAt
+	f.mu.Unlock()
+}

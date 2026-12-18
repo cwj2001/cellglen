@@ -238,7 +238,11 @@ func (e *remoteSuspensionEngine) ProveCheckpointGraphAbsent(ctx context.Context,
 	return ctx.Err()
 }
 
-// Observe every checkpoint PUT, including unsuccessful conditional writes. The
+func immutablePublicationKey(key string) bool {
+	return strings.Contains(key, "/manifests/") || strings.Contains(key, "/archives/") || strings.Contains(key, "/specs/")
+}
+
+// Observe immutable checkpoint PUTs, including unsuccessful conditional writes. The
 // retained signed TLS S3 fixture remains the actual byte store. Losing a commit
 // ACK happens AFTER it accepted the exact manifest; reads can be withheld until
 // the caller explicitly performs its next lookup.
@@ -247,6 +251,7 @@ type remoteSuspensionStore struct {
 	mu              sync.Mutex
 	puts            int
 	loseCommitACK   bool
+	failPinMethod   string
 	withholdLookup  bool
 	lostManifestKey string
 }
@@ -285,10 +290,11 @@ func remoteSuspensionS3(t *testing.T) *remoteSuspensionStore {
 	}
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		store.mu.Lock()
-		if r.Method == http.MethodPut {
+		if r.Method == http.MethodPut && immutablePublicationKey(r.URL.Path) {
 			store.puts++
 		}
-		blocked := store.withholdLookup && (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.Contains(r.URL.Path, "/manifests/")
+		blocked := store.withholdLookup && (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.Contains(r.URL.Path, "/manifests/") ||
+			r.Method == store.failPinMethod && strings.Contains(r.URL.Path, "/pins/")
 		store.mu.Unlock()
 		if blocked {
 			w.Header().Set("Content-Type", "application/xml")
@@ -362,7 +368,9 @@ func remoteSuspensionObjects(store *remoteSuspensionStore) map[string][]byte {
 	defer store.nodeCheckpointS3.mu.Unlock()
 	objects := make(map[string][]byte, len(store.objects))
 	for key, body := range store.objects {
-		objects[key] = bytes.Clone(body)
+		if immutablePublicationKey(key) {
+			objects[key] = bytes.Clone(body)
+		}
 	}
 	return objects
 }
@@ -413,6 +421,103 @@ func discardRemoteSuspensionLocalSource(t *testing.T, h *harness, e *remoteSuspe
 	if retained {
 		t.Fatal("local serialized Full source remains before remote-only continuation")
 	}
+}
+
+// Refuse the actual native removal unless the exact S3 pin is already visible.
+type remotePinGuard struct {
+	*remoteSuspensionEngine
+	store *nodeCheckpointS3
+	key   string
+}
+
+func (e *remotePinGuard) RemoveSnapshot(ctx context.Context, snapshot core.Snapshot) error {
+	e.store.mu.Lock()
+	_, pinned := e.store.objects[e.key]
+	e.store.mu.Unlock()
+	if !pinned {
+		return errors.New("retiring local source before pin")
+	}
+	return e.remoteSuspensionEngine.RemoveSnapshot(ctx, snapshot)
+}
+
+func TestRemoteSuspensionPinProtectsSourceUntilRunning(t *testing.T) {
+	remoteSuspensionServices(t, func(t *testing.T, h *harness, e *remoteSuspensionEngine, store *remoteSuspensionStore, s Service, local bool) {
+		ctx := t.Context()
+		original, err := s.Create(ctx, h.request())
+		mustOK(t, err)
+		failPins := func(method string) {
+			store.mu.Lock()
+			store.failPinMethod = method
+			store.mu.Unlock()
+		}
+		failPins(http.MethodPut)
+		_, err = s.(SuspensionService).Suspend(ctx, original.ID, "remote", "suspend")
+		requirePending(t, err)
+		r, err := h.agent.suspension(original.ID)
+		mustOK(t, err)
+		if r.Stage != "remote-published" || r.Remote == nil || r.Remote.LocalRetired {
+			t.Fatal("pin failure lost the published receipt or retired the local source")
+		}
+		snapshot, ok := h.agent.suspensionSnapshot(r, original)
+		if !ok {
+			t.Fatal("pin failure lost snapshot custody")
+		}
+		mustOK(t, e.ProveSnapshot(ctx, snapshot))
+		receipt := r.Remote.Receipt
+		requirePin := func(want bool) {
+			t.Helper()
+			pinned, err := h.agent.checkpoints.HasPin(ctx, receipt.ID, original.ID)
+			mustOK(t, err)
+			if pinned != want {
+				t.Fatalf("pinned = %v, want %v", pinned, want)
+			}
+		}
+		requirePin(false)
+		objects, writes := remoteSuspensionObjects(store), store.writes()
+		failPins("")
+		h.stop()
+		guard := &remotePinGuard{e, store.nodeCheckpointS3, store.config.Prefix + "/v1/pins/" + receipt.ID + "/" + original.ID + ".json"}
+		s = startRemoteSuspensionHarness(t, h, guard, local)
+		suspended, err := s.(SuspensionService).Suspend(ctx, original.ID, "remote", "suspend")
+		mustOK(t, err)
+		sameSuspensionIdentity(t, original, suspended, "remote-hibernated")
+		mustOK(t, e.ProveCheckpointGraphAbsent(ctx, snapshot.ID))
+		pins, err := h.agent.checkpoints.ListPins(ctx, receipt.ID)
+		mustOK(t, err)
+		if len(pins) != 1 || pins[0].SandboxID != original.ID || pins[0].ManifestSHA256 != receipt.ManifestSHA256 || pins[0].NodeID != h.cfg.ID {
+			t.Fatal("remote source lacks its original sandbox, manifest and node pin")
+		}
+		if _, err := h.agent.checkpoints.Delete(ctx, receipt.ID); !errors.Is(err, checkpointstore.ErrPinned) {
+			t.Fatalf("delete pinned checkpoint: %v", err)
+		}
+		report, err := h.agent.checkpoints.RunGC(ctx, checkpointstore.GCOptions{})
+		mustOK(t, err)
+		if report.PinnedManifests != 1 || report.LiveManifests != 1 || report.DeletedManifests != 0 || report.ReclaimableArchives != 0 || report.ReclaimableSpecs != 0 {
+			t.Fatalf("pinned checkpoint not protected: %+v", report)
+		}
+		requirePin(true)
+		requireRemoteArchivesRetained(t, store, objects, writes)
+
+		failPins(http.MethodDelete)
+		_, err = s.(SuspensionService).Resume(ctx, original.ID, "resume")
+		requirePending(t, err)
+		requirePin(true)
+		r, err = h.agent.suspension(original.ID)
+		mustOK(t, err)
+		if r.Stage != "restored" || r.Remote == nil || r.Remote.Receipt != receipt {
+			t.Fatal("failed unpin discarded the original resume responsibility")
+		}
+		failPins("")
+		running, err := s.(SuspensionService).Resume(ctx, original.ID, "resume")
+		mustOK(t, err)
+		sameSuspensionIdentity(t, original, running, "running")
+		requirePin(false)
+		if e.model.importAttempts != 1 || e.restoreCalls != 1 {
+			t.Fatal("retrying unpin replayed import or restore")
+		}
+		mustOK(t, s.Remove(ctx, original.ID))
+		requireRemoteArchivesRetained(t, store, objects, writes)
+	})
 }
 
 func TestRemoteSuspensionDiscardsLocalSourceRestartsAndContinuesOriginalIdentity(t *testing.T) {
@@ -525,6 +630,13 @@ func TestRemoteSuspensionCommitACKLossResolvesExactReceiptWithoutLocalSourceOrRe
 		store.mu.Unlock()
 		h.stop()
 		s = startRemoteSuspensionHarness(t, h, e, local)
+		report, err := s.Reconcile(ctx, record.Key)
+		mustOK(t, err)
+		pinned, err := h.agent.checkpoints.HasPin(ctx, expected.ID, original.ID)
+		mustOK(t, err)
+		if pinned || report.Recovered != 0 || len(report.Unknown) != 1 {
+			t.Fatal("read-only recovery created a pin or completed without it")
+		}
 		completed, err := s.(SuspensionService).Suspend(ctx, original.ID, "remote", "lost-commit")
 		mustOK(t, err)
 		sameSuspensionIdentity(t, original, completed, "remote-hibernated")
@@ -741,8 +853,17 @@ func TestRemoteSuspensionDeletePreservesArchiveAndPreventsLateResume(t *testing.
 		mustOK(t, err)
 		_, err = s.(SuspensionService).Suspend(ctx, original.ID, "remote", "suspend")
 		mustOK(t, err)
+		record, err := h.agent.suspension(original.ID)
+		mustOK(t, err)
+		id := record.Remote.Receipt.ID
+		if pinned, err := h.agent.checkpoints.HasPin(ctx, id, original.ID); err != nil || !pinned {
+			t.Fatalf("missing pin before removal: %v", err)
+		}
 		objects, writes := remoteSuspensionObjects(store), store.writes()
 		mustOK(t, s.Remove(ctx, original.ID))
+		if pinned, err := h.agent.checkpoints.HasPin(ctx, id, original.ID); err != nil || pinned {
+			t.Fatalf("remove left the remote checkpoint pinned: %v", err)
+		}
 		h.stop()
 		s = startRemoteSuspensionHarness(t, h, e, local)
 		if _, err = s.(SuspensionService).Resume(ctx, original.ID, "late"); err == nil {

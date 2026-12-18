@@ -2,7 +2,6 @@ package worker
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -20,11 +19,11 @@ import (
 )
 
 const (
-	fcArchiveMagic       = "FCSPRS2\n"
-	fcArchiveEnd         = uint64(0x32444e4543465350)
-	fcExtentEnd          = ^uint64(0)
+	fcArchiveMagic       = checkpointstore.ArchiveMagicFull
+	fcArchiveEnd         = checkpointstore.ArchiveEnd
+	fcExtentEnd          = checkpointstore.ExtentEnd
 	fcArchiveBufferSize  = 1 << 20
-	fcSparsePageSize     = 4096
+	fcSparsePageSize     = checkpointstore.SparsePageSize
 	fcDecoderConcurrency = 4
 )
 
@@ -58,112 +57,38 @@ func fcWriteArchiveDescriptor(w io.Writer, descriptor []byte) error {
 // The envelope is deliberately outside compression: inspecting identity never
 // initializes a decoder or reads ahead into the member stream.
 func fcReadArchiveDescriptor(ctx context.Context, file checkpointstore.ArchiveReader) (fcCheckpointDescriptor, []byte, int64, error) {
-	var d fcCheckpointDescriptor
-	if file == nil || file.Size() < 16 {
-		return d, nil, 0, errors.New("archive managed reader invalid")
-	}
-	r := archiveContextReader{ctx, io.NewSectionReader(file, 0, file.Size())}
-	var magic [8]byte
-	if _, err := io.ReadFull(r, magic[:]); err != nil || string(magic[:]) != fcArchiveMagic {
-		return d, nil, 0, errors.New("checkpoint archive format invalid")
-	}
-	size, err := fcReadUint64(r)
-	if err != nil || size < 1 || size > 1<<16 {
-		return d, nil, 0, errors.New("checkpoint descriptor size invalid")
-	}
-	encoded := make([]byte, int(size))
-	if _, err = io.ReadFull(r, encoded); err != nil || json.Unmarshal(encoded, &d) != nil || !d.valid() {
-		return d, nil, 0, errors.New("checkpoint descriptor invalid")
-	}
-	return d, encoded, 16 + int64(size), nil
+	_, d, encoded, offset, err := fcReadArchiveEnvelope(ctx, file)
+	return d, encoded, offset, err
 }
 
-func fcWriteMember(ctx context.Context, w io.Writer, name string, file *os.File, size int64, buffer []byte) error {
-	if err := fcWriteUint64(w, uint64(len(name))); err != nil {
-		return err
+func fcReadArchiveEnvelope(ctx context.Context, file checkpointstore.ArchiveReader) (string, fcCheckpointDescriptor, []byte, int64, error) {
+	var d fcCheckpointDescriptor
+	magic, encoded, offset, err := checkpointstore.ReadArchiveEnvelope(ctx, file)
+	if err != nil {
+		return "", d, nil, 0, err
 	}
-	if _, err := io.WriteString(w, name); err != nil {
-		return err
+	if json.Unmarshal(encoded, &d) != nil || !d.valid() {
+		return "", d, nil, 0, errors.New("checkpoint descriptor invalid")
 	}
-	if err := fcWriteUint64(w, uint64(size)); err != nil {
-		return err
-	}
-	var zero [fcSparsePageSize]byte
-	for offset := int64(0); offset < size; {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		data, err := unix.Seek(int(file.Fd()), offset, unix.SEEK_DATA)
-		if errors.Is(err, unix.ENXIO) {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		hole, err := unix.Seek(int(file.Fd()), data, unix.SEEK_HOLE)
-		if err != nil || data < offset || hole <= data || data >= size {
-			return errors.New("checkpoint sparse file layout changed")
-		}
-		hole = min(hole, size)
-		// Filesystems may report sub-page data/hole boundaries. Include the
-		// surrounding hole bytes in zero detection so emitted runs always
-		// start on 4 KiB boundaries and end there unless they reach EOF.
-		data -= data % fcSparsePageSize
-		if tail := hole % fcSparsePageSize; tail != 0 {
-			hole += min(fcSparsePageSize-tail, size-hole)
-		}
-		for pos := data; pos < hole; {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			n := int(min(int64(len(buffer)), hole-pos))
-			if _, err := file.ReadAt(buffer[:n], pos); err != nil {
-				return err
-			}
-			for start := 0; start < n; {
-				end := min(start+fcSparsePageSize, n)
-				if bytes.Equal(buffer[start:end], zero[:end-start]) {
-					start = end
-					continue
-				}
-				for end < n {
-					next := min(end+fcSparsePageSize, n)
-					if bytes.Equal(buffer[end:next], zero[:next-end]) {
-						break
-					}
-					end = next
-				}
-				if err := fcWriteUint64(w, uint64(pos)+uint64(start)); err != nil {
-					return err
-				}
-				if err := fcWriteUint64(w, uint64(end-start)); err != nil {
-					return err
-				}
-				if _, err := w.Write(buffer[start:end]); err != nil {
-					return err
-				}
-				start = end
-			}
-			pos += int64(n)
-		}
-		offset = hole
-	}
-	return errors.Join(fcWriteUint64(w, fcExtentEnd), fcWriteUint64(w, 0))
+	return magic, d, encoded, offset, nil
 }
 
 // fcReadArchive performs the only member decode/validation pass, into a private
 // staging directory. The caller verifies the graph before publishing complete.
 func fcReadArchive(ctx context.Context, file checkpointstore.ArchiveReader, identity checkpointstore.RuntimeIdentity, destination string) (fcCheckpointDescriptor, CheckpointGraph, error) {
-	d, encoded, offset, err := fcReadArchiveDescriptor(ctx, file)
+	magic, d, encoded, offset, err := fcReadArchiveEnvelope(ctx, file)
 	var graph CheckpointGraph
 	if err != nil {
 		return d, graph, err
+	}
+	if magic != fcArchiveMagic {
+		return d, graph, errors.New("full checkpoint archive required")
 	}
 	if !d.matchesDisk(identity.DiskSizeMB) {
 		return d, graph, errors.New("checkpoint rootfs raw device length does not match runtime geometry")
 	}
 	raw := io.NewSectionReader(file, offset, file.Size()-offset)
-	frame := &fcZstdFrameReader{source: archiveContextReader{ctx, raw}}
+	frame := &checkpointstore.SingleZstdFrameReader{Source: archiveContextReader{ctx, raw}}
 	decoder, err := zstd.NewReader(frame, zstd.WithDecoderConcurrency(fcDecoderConcurrency), zstd.WithDecoderMaxMemory(64<<20), zstd.WithDecoderMaxWindow(64<<20))
 	if err != nil {
 		return d, graph, err
@@ -212,7 +137,7 @@ func fcReadArchive(ctx context.Context, file checkpointstore.ArchiveReader, iden
 	if err != nil || end != fcArchiveEnd {
 		return d, graph, errors.New("checkpoint archive end missing")
 	}
-	if _, err = r.ReadByte(); err != io.EOF {
+	if _, err = r.ReadByte(); err != io.EOF || !frame.Done() {
 		return d, graph, errors.New("checkpoint archive trailing data")
 	}
 	out, err := os.OpenFile(filepath.Join(destination, fcDescriptorName), os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0600)
@@ -272,82 +197,4 @@ func fcReadExtents(r io.Reader, out *os.File, size uint64, buffer []byte) error 
 			length -= uint64(n)
 		}
 	}
-}
-
-// Restrict zstd to exactly one frame, including its checksum. Otherwise its
-// concatenated-frame support would silently accept trailing empty/skippable
-// frames. Only framing headers are buffered here; zstd validates their content.
-type fcZstdFrameReader struct {
-	source                        io.Reader
-	header                        [zstd.HeaderMaxSize]byte
-	pending                       []byte
-	remaining                     int64
-	started, last, checksum, done bool
-}
-
-func (r *fcZstdFrameReader) Read(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	if len(r.pending) > 0 {
-		n := copy(p, r.pending)
-		r.pending = r.pending[n:]
-		return n, nil
-	}
-	if r.remaining > 0 {
-		n, err := r.source.Read(p[:min(int64(len(p)), r.remaining)])
-		r.remaining -= int64(n)
-		return n, err
-	}
-	if r.done {
-		var extra [1]byte
-		if _, err := io.ReadFull(r.source, extra[:]); err != io.EOF {
-			return 0, errors.New("checkpoint compressed trailing data")
-		}
-		return 0, io.EOF
-	}
-	if !r.started {
-		var header [zstd.HeaderMaxSize]byte
-		for n := 1; n <= len(header); n++ {
-			if _, err := io.ReadFull(r.source, header[n-1:n]); err != nil {
-				return 0, err
-			}
-			var h zstd.Header
-			err := h.Decode(header[:n])
-			if err == io.ErrUnexpectedEOF {
-				continue
-			}
-			if err != nil || h.Skippable {
-				return 0, errors.New("checkpoint zstd frame invalid")
-			}
-			r.started, r.checksum = true, h.HasCheckSum
-			copy(r.header[:], header[:n])
-			r.pending = r.header[:n]
-			return r.Read(p)
-		}
-		return 0, errors.New("checkpoint zstd header invalid")
-	}
-	if r.last {
-		r.done = true
-		if r.checksum {
-			r.remaining = 4
-		}
-		return r.Read(p)
-	}
-	var block [3]byte
-	if _, err := io.ReadFull(r.source, block[:]); err != nil {
-		return 0, err
-	}
-	h := uint32(block[0]) | uint32(block[1])<<8 | uint32(block[2])<<16
-	r.last = h&1 != 0
-	r.remaining = int64(h >> 3)
-	switch (h >> 1) & 3 {
-	case 1: // RLE blocks have one compressed byte regardless of logical size.
-		r.remaining = 1
-	case 3:
-		return 0, errors.New("checkpoint zstd block invalid")
-	}
-	copy(r.header[:], block[:])
-	r.pending = r.header[:len(block)]
-	return r.Read(p)
 }

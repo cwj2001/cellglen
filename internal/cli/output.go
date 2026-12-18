@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"text/tabwriter"
+
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
 )
 
 func writeDiagError(diag io.Writer, code, hint string) error {
@@ -65,6 +67,14 @@ func renderTableData(out io.Writer, command string, data any) (bool, error) {
 		return renderSandboxListTable(out, data)
 	case "snapshot list":
 		return renderSnapshotListTable(out, data)
+	case "checkpoint list":
+		return renderCheckpointListTable(out, data)
+	case "checkpoint gc":
+		report, ok := data.(checkpointstore.GCReport)
+		if !ok {
+			return false, nil
+		}
+		return true, renderCheckpointGCTable(out, report)
 	case "sandbox get":
 		return renderSandboxGetTable(out, data)
 	case "template list":
@@ -128,6 +138,50 @@ func orDash(s string) string {
 		return "-"
 	}
 	return s
+}
+
+func renderCheckpointListTable(out io.Writer, data any) (bool, error) {
+	page, ok := data.(map[string]any)
+	if !ok {
+		return false, nil
+	}
+	items, ok := page["items"].([]any)
+	if !ok {
+		return false, nil
+	}
+	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "ID\tVERSION\tARCHIVE BYTES\tTOTAL BYTES\tCREATED\tPARENT\tPINNED COUNT")
+	for _, item := range items {
+		row, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			mapStr(row, "id"), mapStr(row, "version"), mapStr(row, "archiveBytes"),
+			mapStr(row, "totalBytes"), mapStr(row, "createdAt"), orDash(mapStr(row, "parentCheckpointID")),
+			mapStr(row, "pinnedCount"))
+	}
+	if err := tw.Flush(); err != nil {
+		return true, err
+	}
+	if cursor := mapStr(page, "nextCursor"); cursor != "" {
+		_, err := fmt.Fprintf(out, "\nNext cursor: %s\n", cursor)
+		return true, err
+	}
+	return true, nil
+}
+
+func renderCheckpointGCTable(out io.Writer, r checkpointstore.GCReport) error {
+	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "METRIC\tVALUE")
+	fmt.Fprintf(tw, "Dry run\t%t\nGrace period\t%s\n", r.DryRun, r.GracePeriod)
+	fmt.Fprintf(tw, "Live manifests\t%d\nPinned manifests\t%d\nExpired manifests\t%d\nDeleted manifests\t%d\nDeleted tombstones\t%d\n",
+		r.LiveManifests, r.PinnedManifests, r.ExpiredManifests, r.DeletedManifests, r.DeletedTombstones)
+	fmt.Fprintf(tw, "Reclaimable archives\t%d\nDeleted archives\t%d\nReclaimable specs\t%d\nDeleted specs\t%d\nProtected young blobs\t%d\n",
+		r.ReclaimableArchives, r.DeletedArchives, r.ReclaimableSpecs, r.DeletedSpecs, r.ProtectedYoungBlobs)
+	fmt.Fprintf(tw, "Stale multipart uploads\t%d\nAborted multipart uploads\t%d\nReclaimable bytes\t%d\nReclaimed bytes\t%d\n",
+		r.StaleMultipartUploads, r.AbortedMultipartUploads, r.ReclaimableBytes, r.ReclaimedBytes)
+	return tw.Flush()
 }
 
 func renderSandboxListTable(out io.Writer, data any) (bool, error) {
