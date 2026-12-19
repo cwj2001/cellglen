@@ -374,22 +374,26 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			return refused("invalid_request")
 		}
 		req := *q.Create
+		// Select once, including when a restore inherits its template from the
+		// fork. A replacement can fit the same startup slot but change artifacts.
 		var tpl TemplateInfo
-		// A restore may inherit its template from the fork. Once a slot is
-		// held, the current profile must still fit that exact CPU reservation.
-		checkTemplate := func(unavailable string, cpu int64) string {
-			var ready bool
-			tpl, ready = a.templateInfo(req.TemplateID)
-			if req.TemplateManifestSHA256 != "" && tpl.ManifestSHA256 != req.TemplateManifestSHA256 {
+		checkTemplate := func(unavailable string) string {
+			current, ok := a.templateInfo(req.TemplateID)
+			if req.TemplateManifestSHA256 != "" && current.ManifestSHA256 != req.TemplateManifestSHA256 {
 				return "template_manifest_mismatch"
 			}
-			if !ready || !tpl.Ready || cpu != 0 && a.resources.StartupCPUDemand(tpl.Profile.CPUCount) != cpu {
+			if !ok || !current.Ready {
+				return unavailable
+			}
+			if !tpl.Ready {
+				tpl = current
+			} else if current != tpl {
 				return unavailable
 			}
 			return ""
 		}
 		if q.Operation == "create" || req.TemplateID != "" {
-			if code := checkTemplate("invalid_request", 0); code != "" {
+			if code := checkTemplate("invalid_request"); code != "" {
 				a.mu.Unlock()
 				return refused(code)
 			}
@@ -481,7 +485,7 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			}
 			if req.TemplateID == "" {
 				req.TemplateID = source.TemplateID
-				if code := checkTemplate("template_unavailable", 0); code != "" {
+				if code := checkTemplate("template_unavailable"); code != "" {
 					a.mu.Unlock()
 					return refused(code)
 				}
@@ -555,7 +559,7 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			return refused("closed")
 		}
 		defer releaseStartupSlot()
-		if code := checkTemplate("template_unavailable", cpu); code != "" {
+		if code := checkTemplate("template_unavailable"); code != "" {
 			return refused(code)
 		}
 		if a.checkEgressAuditPersistence(ctx) != nil {
@@ -669,7 +673,7 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			}
 		}
 		// Planning ran outside mu. Recheck before reserving the binding.
-		if code := checkTemplate("template_unavailable", cpu); code != "" {
+		if code := checkTemplate("template_unavailable"); code != "" {
 			a.mu.Unlock()
 			return refused(code)
 		}
@@ -997,10 +1001,10 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 		reserve()
 		admitCh := make(chan struct{})
 		if j.admittingKeys == nil {
-			j.admittingKeys = make(map[string]admittingOperation)
+			j.admittingKeys = make(map[string]journalAdmission)
 			j.admittingIDs = make(map[string]chan struct{})
 		}
-		j.admittingKeys[q.Key] = admittingOperation{done: admitCh, templateID: i.TemplateID}
+		j.admittingKeys[q.Key] = journalAdmission{done: admitCh, templateID: i.TemplateID}
 		j.admittingIDs[sid] = admitCh
 		if q.Operation == "capture" {
 			j.admittingIDs[related] = admitCh

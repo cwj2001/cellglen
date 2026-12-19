@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -295,6 +296,62 @@ func TestInProcessAuditBackpressureCancelAndClose(t *testing.T) {
 			t.Fatal("Close returned before reader exit")
 		}
 	})
+}
+
+type observedAuditConn struct {
+	syscall.RawConn
+	reads chan struct{}
+}
+
+func (c observedAuditConn) Read(fn func(uintptr) bool) error {
+	return c.RawConn.Read(func(fd uintptr) bool {
+		select {
+		case c.reads <- struct{}{}:
+		default:
+		}
+		return fn(fd)
+	})
+}
+
+func TestIdleAuditParksUntilCancellation(t *testing.T) {
+	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(pair[1])
+	file := os.NewFile(uintptr(pair[0]), "idle-audit")
+	raw, err := file.SyscallConn()
+	if err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s := decoderStream(t)
+	s.done = make(chan struct{})
+	s.polledFile = file
+	s.stopCancel = context.AfterFunc(ctx, s.triggerStop)
+	conn := observedAuditConn{raw, make(chan struct{}, 2)}
+	go s.readAudit(file, conn)
+	defer s.Close()
+	select {
+	case <-conn.reads:
+	case <-time.After(time.Second):
+		t.Fatal("reader did not enter poll")
+	}
+	select {
+	case <-conn.reads:
+		t.Fatal("idle poll retried recvmsg without an event")
+	case m := <-s.events:
+		t.Fatalf("unexpected idle event: %+v", m)
+	case <-time.After(1150 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case <-s.done:
+	case <-time.After(10 * time.Millisecond):
+		t.Fatal("cancellation failed to interrupt an idle poll")
+	}
 }
 
 func TestInProcessAuditTerminalErrors(t *testing.T) {

@@ -16,7 +16,7 @@ import (
 // (managed application mode probes separately via ProveApplication, and DNAT
 // rules for all declared ports are installed by ApplyNetwork). Legacy engines
 // probe every host loopback listener within the caller's operation deadline.
-func (w *Worker) provePortListeners(ctx context.Context, i core.Instance) error {
+func (w *Worker) provePortListeners(ctx context.Context, i core.Instance, freshEnvdReady bool) error {
 	if err := core.ValidateGuestPortMappings(i.Ports); err != nil {
 		return err
 	}
@@ -32,7 +32,9 @@ func (w *Worker) provePortListeners(ctx context.Context, i core.Instance) error 
 		}
 		ready := true
 		for _, mapping := range i.Ports {
-			if directPeer && mapping.GuestPort != core.EnvdPort {
+			// Fresh /health and /init already proved the direct envd listener.
+			// A proxy still needs an independent proof for every host port.
+			if directPeer && (mapping.GuestPort != core.EnvdPort || freshEnvdReady) {
 				continue
 			}
 			endpoint, direct, err := w.guestDialTarget(i, mapping.GuestPort)

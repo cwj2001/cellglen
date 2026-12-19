@@ -118,8 +118,29 @@ func TestWaitHealthBoundedPerAttemptTimeout(t *testing.T) {
 		defer cancel()
 		start := time.Now()
 		_, err := waitHealthWith(ctx, w, handshakeInstance(12345))
-		if elapsed := time.Since(start); err != nil || probes != 2 || elapsed >= 500*time.Millisecond {
+		// The first 350 ms probe expires, then the 2 ms backoff elapses.
+		if elapsed := time.Since(start); err != nil || probes != 2 || elapsed != 352*time.Millisecond {
 			t.Fatalf("lost SYN: probes=%d elapsed=%v err=%v", probes, elapsed, err)
+		}
+	})
+}
+
+func TestWaitHealthRepeatedTimeoutsPlateau(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// A sixth lost probe must keep the two-second ceiling.
+		want := []time.Duration{350 * time.Millisecond, 500 * time.Millisecond, time.Second, time.Second, 2 * time.Second, 2 * time.Second}
+		var waits []time.Duration
+		w := &Worker{client: &http.Client{Transport: suspensionTransport(func(r *http.Request) (*http.Response, error) {
+			if len(waits) == len(want) {
+				return &http.Response{StatusCode: 204, Body: http.NoBody}, nil
+			}
+			start := time.Now()
+			<-r.Context().Done()
+			waits = append(waits, time.Since(start))
+			return nil, r.Context().Err()
+		})}}
+		if _, err := waitHealthWith(t.Context(), w, handshakeInstance(12345)); err != nil || !slices.Equal(waits, want) {
+			t.Fatalf("health probe waits = %v, want %v, err=%v", waits, want, err)
 		}
 	})
 }
@@ -501,6 +522,10 @@ func TestEnvdHandshakeFastPathVsLegacyFallback(t *testing.T) {
 			}
 			var result core.LifecycleResult
 			var err error
+			if tc.storage {
+				i.Egress, err = f.PlanEgress(t.Context(), i.ID, i.Egress.Request, i.StorageMode, storage)
+				fcMust(t, err)
+			}
 			if tc.restored {
 				// The snapshot already has an identity. A restore must not replay /init.
 				rec := httptest.NewRecorder()
@@ -529,6 +554,11 @@ func TestEnvdHandshakeFastPathVsLegacyFallback(t *testing.T) {
 			}
 			if err != nil || result.EnvdVersion != version || !slices.Equal(calls, tc.want) {
 				t.Fatalf("version=%q err=%v requests=%v, want %v", result.EnvdVersion, err, calls, tc.want)
+			}
+			if tc.storage {
+				if trace := string(fcBytes(t, os.Getenv("N1_CALLS"))); trace != "net-plan\nnet-up\n" {
+					t.Fatalf("network helper calls for a preplanned create: %q", trace)
+				}
 			}
 			root := guest.cfg.NetworkRootDir
 			if got := string(fcBytes(t, filepath.Join(root, "etc/resolv.conf"))); got != "options timeout:1 attempts:1 ndots:1\nnameserver 192.0.2.1\n" {

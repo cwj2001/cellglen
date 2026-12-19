@@ -47,6 +47,11 @@ func (a *Agent) syncTemplate(ctx context.Context, req TemplateSyncRequest) respo
 	}
 	a.mu.Lock()
 	refusal := a.templateSyncRefusalLocked(req.TemplateID)
+	// Refuse a replacement before staging needs the journal writer that
+	// admission is waiting for. Recheck under mu at registration after the pull.
+	if refusal == "" && a.templateAdmissionPendingLocked(req.TemplateID) && a.dynamicTemplateDirs[req.TemplateID].Bundle.BundleSHA256 != req.BundleSHA256 {
+		refusal = "template_in_use"
+	}
 	a.mu.Unlock()
 	if refusal != "" {
 		return refused(refusal)
@@ -316,16 +321,23 @@ func (a *Agent) unregisterTemplateLocked(ctx context.Context, id string, reg *te
 	return response{}
 }
 
+// A batched admission releases mu before its binding is visible to WAL readers.
+// Its reservation pins the selected generation until the commit settles.
+func (a *Agent) templateAdmissionPendingLocked(id string) bool {
+	for _, admission := range a.journal.admittingKeys {
+		if admission.templateID == id {
+			return true
+		}
+	}
+	return false
+}
+
 // Capture, hibernation and checkpoint import atomically bind a snapshot and
 // its private fork. Even runtime-backing members keep that binding until
 // retirement; their fork, not the possibly pruned parent, owns the template.
 func (a *Agent) templateRemovalRefusalLocked(ctx context.Context, id string) string {
-	// A batched admission has released mu, but its binding may not be
-	// visible to WAL readers yet. Keep the selected generation pinned.
-	for _, op := range a.journal.admittingKeys {
-		if op.templateID == id {
-			return "template_in_use"
-		}
+	if a.templateAdmissionPendingLocked(id) {
+		return "template_in_use"
 	}
 	var use int
 	err := a.journal.reader().QueryRowContext(ctx, `WITH dependencies AS (

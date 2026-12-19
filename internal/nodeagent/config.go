@@ -180,8 +180,14 @@ func transport(c TLSFiles, own, peer string) (*http.Transport, error) {
 		}
 		return nil
 	}
-	// Retire idle connections well before peers close them, especially for non-retryable creates.
-	return &http.Transport{TLSClientConfig: tc, Proxy: nil, ForceAttemptHTTP2: true, MaxIdleConns: 128, MaxIdleConnsPerHost: 64, IdleConnTimeout: 30 * time.Second, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 0}, nil
+	// A custom TLS config needs ForceAttemptHTTP2. The server's SETTINGS,
+	// not the transport's idle connection pool, determine the stream limit.
+	return &http.Transport{
+		TLSClientConfig: tc, ForceAttemptHTTP2: true,
+		// Retire idle connections before peers close them, especially for non-retryable creates.
+		MaxIdleConns: 128, MaxIdleConnsPerHost: 64, IdleConnTimeout: 30 * time.Second,
+		TLSHandshakeTimeout: 10 * time.Second,
+	}, nil
 }
 
 // Resolve the longest existing prefix, including dangling symlinks (which

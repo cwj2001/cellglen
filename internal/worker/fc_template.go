@@ -19,6 +19,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// The boot adapter retains only the cache directory in single-template mode.
+// Key both catalogs (including online registrations) by the published inode,
+// never by template ID, path, or the operator's original file.
+var fcRootfsCache firecracker.RootfsCache
+
 type fcValidatedTemplate struct {
 	id          string
 	cache       *fcTemplateCache
@@ -424,6 +429,11 @@ func publishFCTemplateDirWithQuota(home, sourceDir string, t *fcValidatedTemplat
 		if err = validateFCCache(dest, m); err != nil {
 			return fmt.Errorf("refusing invalid Firecracker template cache: %w", err)
 		}
+		if resources.DiskQuotaEnabled() {
+			if _, err = validateFCRootfsWithQuota(dest, m.DiskSizeMB, resources); err != nil {
+				return err
+			}
+		}
 		if err = dir.Sync(); err != nil {
 			return err
 		}
@@ -450,11 +460,17 @@ func publishFCTemplateDirWithQuota(home, sourceDir string, t *fcValidatedTemplat
 	}
 	for _, name := range []string{"rootfs.ext4", "snapshot.mem", "snapshot.state"} {
 		path := filepath.Join(staging, name)
-		if err = reflink(context.Background(), filepath.Join(sourceDir, name), path); err != nil {
-			return err
+		var verified firecracker.VerifiedRootfs
+		if name == "rootfs.ext4" && resources.DiskQuotaEnabled() {
+			// Reuse the admission inspection only if the operator input still
+			// matches. Clone records the final (post-chmod) staging inode.
+			verified, err = verifyFCRootfs(sourceDir, m.DiskSizeMB, resources)
+			if err != nil {
+				return err
+			}
 		}
-		if err = os.Chmod(path, firecracker.RestoreInputMode); err != nil {
-			return err
+		if err = fcRootfsCache.Clone(context.Background(), filepath.Join(sourceDir, name), path, firecracker.RestoreInputMode, verified); err != nil {
+			return fmt.Errorf("Firecracker rootfs reflink failed: %w", err)
 		}
 		if err = syncFCPath(path); err != nil {
 			return err
@@ -484,6 +500,11 @@ func publishFCTemplateDirWithQuota(home, sourceDir string, t *fcValidatedTemplat
 	if errors.Is(err, unix.EEXIST) {
 		if err = validateFCCache(dest, m); err != nil {
 			return fmt.Errorf("refusing invalid concurrent Firecracker template cache: %w", err)
+		}
+		if resources.DiskQuotaEnabled() {
+			if _, err = validateFCRootfsWithQuota(dest, m.DiskSizeMB, resources); err != nil {
+				return err
+			}
 		}
 	} else if err != nil {
 		return err
@@ -519,12 +540,7 @@ func validateFCRootfs(dir string, diskMiB int) error {
 	if diskMiB < 1 || int64(diskMiB) > (1<<63-1)/fctemplate.MiB {
 		return errors.New("invalid Firecracker raw disk geometry")
 	}
-	file, err := os.OpenFile(filepath.Join(dir, "rootfs.ext4"), os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	info, err := file.Stat()
+	info, err := os.Lstat(filepath.Join(dir, "rootfs.ext4"))
 	if err != nil {
 		return err
 	}
@@ -535,17 +551,20 @@ func validateFCRootfs(dir string, diskMiB int) error {
 }
 
 func validateFCRootfsWithQuota(dir string, diskMiB int, resources *NodeResources) (firecracker.RootfsGeometry, error) {
-	if resources == nil || !resources.DiskQuotaEnabled() {
-		return firecracker.RootfsGeometry{}, validateFCRootfs(dir, diskMiB)
+	verified, err := verifyFCRootfs(dir, diskMiB, resources)
+	return verified.Geometry(), err
+}
+
+func verifyFCRootfs(dir string, diskMiB int, resources *NodeResources) (firecracker.VerifiedRootfs, error) {
+	diskCfg, ok := resources.DiskQuota()
+	if !ok {
+		return firecracker.VerifiedRootfs{}, validateFCRootfs(dir, diskMiB)
 	}
-	if diskMiB < 1 || int64(diskMiB) > (1<<63-1)/fctemplate.MiB {
-		return firecracker.RootfsGeometry{}, errors.New("invalid Firecracker raw disk geometry")
+	size := SandboxDiskDemand(diskMiB)
+	if size < 0 {
+		return firecracker.VerifiedRootfs{}, errors.New("invalid Firecracker raw disk geometry")
 	}
-	diskCfg, _ := resources.DiskQuota()
-	return firecracker.ValidateRootfsQuota(
-		filepath.Join(dir, "rootfs.ext4"),
-		int64(diskMiB)*fctemplate.MiB,
-		diskCfg.MaxSandboxDiskBytes,
-		diskCfg.MaxSandboxInodes,
-	)
+	return fcRootfsCache.Verify(filepath.Join(dir, "rootfs.ext4"), size, firecracker.RootfsLimits{
+		MaxDiskBytes: diskCfg.MaxSandboxDiskBytes, MaxInodes: diskCfg.MaxSandboxInodes,
+	})
 }

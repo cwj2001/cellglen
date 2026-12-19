@@ -561,6 +561,49 @@ func TestTemplateSyncConcurrentRoutineInfo(t *testing.T) {
 	mustOK(t, <-done)
 }
 
+func TestTemplateReplacementDuringStartupPlanning(t *testing.T) {
+	f := newTemplateSyncFixture(t, false, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req := f.publish(t, "dynamic-app", "build-1")
+	next := f.publish(t, req.TemplateID, "build-2")
+	_, err := f.agent.SyncTemplate(ctx, req)
+	mustOK(t, err)
+
+	engine := &stampedeEngine{f.engine, newStampedeStage(), newStampedeStage()}
+	close(engine.provision.resume)
+	f.agent.mu.Lock()
+	f.agent.engine = struct {
+		*stampedeEngine
+		worker.DynamicTemplateEngine
+	}{engine, f.agent.engine.(worker.DynamicTemplateEngine)}
+	f.agent.mu.Unlock()
+	create := f.request()
+	create.TemplateID = req.TemplateID
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.agent.Create(ctx, create)
+		done <- err
+	}()
+	select {
+	case <-engine.plan.entered:
+	case err := <-done:
+		t.Fatalf("create did not reach planning: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	// Both builds declare the same profile. A queued request must not silently
+	// switch to the new image or write a binding for the superseded selection.
+	_, err = f.agent.SyncTemplate(ctx, next)
+	mustOK(t, err)
+	close(engine.plan.resume)
+	requireTemplateCode(t, <-done, "template_unavailable")
+	_, err = f.agent.Create(ctx, create)
+	mustOK(t, err)
+	mustOK(t, f.agent.Remove(ctx, create.ID))
+	mustOK(t, f.agent.RemoveTemplate(ctx, req.TemplateID))
+}
+
 func TestTemplateRemovalFencesStartingAdmission(t *testing.T) {
 	f := newTemplateSyncFixture(t, false, nil)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -571,32 +614,38 @@ func TestTemplateRemovalFencesStartingAdmission(t *testing.T) {
 	mustOK(t, err)
 	create := f.request()
 	create.TemplateID, create.TemplateManifestSHA256 = req.TemplateID, req.ManifestSHA256
-	writer, err := f.agent.journal.db.Conn(ctx)
-	mustOK(t, err)
-	defer writer.Close()
 	f.engine.mu.Lock()
 	f.engine.entered, f.engine.release = make(chan struct{}, 1), make(chan struct{})
 	f.engine.mu.Unlock()
+	// Hold the only writer so the reservation exists but its binding cannot
+	// yet appear in the dependency scan.
+	writer, err := f.agent.journal.db.Conn(ctx)
+	mustOK(t, err)
+	defer writer.Close()
 	done := make(chan error, 1)
 	go func() {
 		_, err := f.agent.Create(ctx, create)
 		done <- err
 	}()
-	// The binding is still invisible to SQL during this part of admission.
 	for {
 		if f.agent.mu.TryLock() {
-			_, admitting := f.agent.journal.admittingKeys["create:"+create.ID]
+			reserved := f.agent.journal.admittingIDs[create.ID] != nil
 			f.agent.mu.Unlock()
-			if admitting {
+			if reserved {
 				break
 			}
 		}
-		if ctx.Err() != nil {
-			t.Fatal("create did not reach batched admission")
+		select {
+		case err := <-done:
+			t.Fatalf("create did not reserve admission: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(time.Millisecond):
 		}
-		time.Sleep(time.Millisecond)
 	}
 	requireTemplateCode(t, f.agent.RemoveTemplate(ctx, req.TemplateID), "template_in_use")
+	_, err = f.agent.SyncTemplate(ctx, replacement)
+	requireTemplateCode(t, err, "template_in_use")
 	mustOK(t, writer.Close())
 	select {
 	case <-f.engine.entered:

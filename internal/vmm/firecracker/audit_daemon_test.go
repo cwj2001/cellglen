@@ -300,14 +300,17 @@ func TestOpenAuditDaemonNetlinkLifecycle(t *testing.T) {
 		t.Fatalf("attachment: %+v %v", first, err)
 	}
 	checkAuditScope(t, first, receipt)
-	heartbeat, err := s.Next()
-	if err != nil || heartbeat.Kind != "heartbeat" || heartbeat.Receipt != nil || heartbeat.Packet != nil {
-		t.Fatalf("heartbeat: %+v %v", heartbeat, err)
+	select {
+	case m, ok := <-s.events:
+		t.Fatalf("idle stream woke: message=%+v open=%t", m, ok)
+	case <-time.After(1150 * time.Millisecond):
 	}
-	checkAuditScope(t, heartbeat, next)
+	if current, _ := s.auditSnapshot(); current != next {
+		t.Fatal("idle reader lost the updated receipt")
+	}
 	start := time.Now()
-	if err := s.Close(); err != nil || time.Since(start) >= 200*time.Millisecond {
-		t.Fatalf("close waited for heartbeat: %s, %v", time.Since(start), err)
+	if err := s.Close(); err != nil || time.Since(start) >= 10*time.Millisecond {
+		t.Fatalf("idle close took %s: %v", time.Since(start), err)
 	}
 	if _, err := s.Next(); err != io.EOF {
 		t.Fatalf("after Close: %v", err)
@@ -397,7 +400,7 @@ func TestAuditNetlinkCancelAndClose(t *testing.T) {
 		cancel()
 		select {
 		case <-s.done:
-		case <-time.After(500 * time.Millisecond):
+		case <-time.After(10 * time.Millisecond):
 			t.Fatal("lifetime cancellation failed to wake poll")
 		}
 		wg.Wait()

@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestFirecrackerConfigFields(t *testing.T) {
@@ -52,6 +54,7 @@ func TestFirecrackerSnapshotReference(t *testing.T) {
 }
 
 func TestFirecrackerReflinkSupportsCoWAndSparseFallback(t *testing.T) {
+	t.Setenv("PATH", t.TempDir()) // a cold clone must not depend on cp
 	checkDir := func(t *testing.T, dir string) {
 		t.Helper()
 		src := filepath.Join(dir, "src.ext4")
@@ -79,8 +82,14 @@ func TestFirecrackerReflinkSupportsCoWAndSparseFallback(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		var before, after unix.Rusage
+		fcMust(t, unix.Getrusage(unix.RUSAGE_CHILDREN, &before))
 		if err := reflink(context.Background(), src, dst); err != nil {
 			t.Fatalf("reflink(%s) failed: %v", dir, err)
+		}
+		fcMust(t, unix.Getrusage(unix.RUSAGE_CHILDREN, &after))
+		if before.Utime != after.Utime || before.Stime != after.Stime {
+			t.Fatal("disk clone ran a subprocess")
 		}
 		dstInfo, err := os.Stat(dst)
 		if err != nil {

@@ -200,7 +200,7 @@ func TestProvePortListenersDirectAndLegacy(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
-			if err := w.provePortListeners(ctx, i); err != nil {
+			if err := w.provePortListeners(ctx, i, name == "legacy"); err != nil {
 				t.Fatal(err)
 			}
 			for port, l := range listeners {
@@ -225,13 +225,37 @@ func TestProvePortListenersDirectAndLegacy(t *testing.T) {
 	}
 }
 
+func TestFreshDirectReadinessReusesEnvdProofOnly(t *testing.T) {
+	w := &Worker{guestAddr: func(core.Instance, int) (netip.AddrPort, error) {
+		t.Fatal("re-resolved a direct listener after successful /health and /init")
+		return netip.AddrPort{}, nil
+	}}
+	i := core.Instance{Ports: []core.PortMapping{{GuestPort: 8080}, {GuestPort: core.EnvdPort}}}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := w.provePortListeners(ctx, i, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.provePortListeners(context.Background(), i, true); err == nil {
+		t.Fatal("accepted unbounded readiness")
+	}
+	cancel()
+	if err := w.provePortListeners(ctx, i, true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ignored cancellation: %v", err)
+	}
+	i.Ports = i.Ports[:1]
+	if err := w.provePortListeners(ctx, i, true); err == nil || errors.Is(err, context.Canceled) {
+		t.Fatalf("skipped mapping validation: %v", err)
+	}
+}
+
 func TestFirecrackerPortReadinessRequiresSlot(t *testing.T) {
 	f := &Firecracker{w: &Worker{config: Config{Home: t.TempDir()}}}
 	f.w.guestAddr = f.directPeerEndpoint
 	i := core.Instance{ID: "absent", Ports: []core.PortMapping{{GuestPort: core.EnvdPort}}}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if err := f.w.provePortListeners(ctx, i); err == nil || errors.Is(err, context.DeadlineExceeded) {
+	if err := f.w.provePortListeners(ctx, i, false); err == nil || errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected lookup failure for missing slot, got %v", err)
 	}
 }
