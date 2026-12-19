@@ -1,0 +1,31 @@
+internal/phasetrace/trace.go
+  s_3a9c36fc9c2270::t_25caeadc15bc90 1-241
+internal/phasetrace/trace_test.go
+  s_3a9c36fc9c2270::t_1876a984de9906 1-251
+internal/server/execution_burst_pressure.go
+  s_3a9c36fc9c2270::t_5d6d94550568d7 1-249
+internal/server/execution_burst_pressure_test.go
+  s_3a9c36fc9c2270::t_0513774daa6cb2 1-275
+internal/worker/io_pagecache_linux.go
+  s_3a9c36fc9c2270::t_036c401cdc229e 1-217
+internal/worker/io_pagecache_other.go
+  s_3a9c36fc9c2270::t_e52d3a2e93b850 1-83
+internal/worker/io_pagecache_test.go
+  s_3a9c36fc9c2270::t_0a852d2f459625 1-308
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8a8bfb591b26edc761dc88b168137690ba0f2da2",
+  "prompts": {},
+  "sessions": {
+    "s_3a9c36fc9c2270": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "995e1cf0-301d-4ba2-926f-60c218cc791f",
+        "model": "claude-opus-5-5-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
