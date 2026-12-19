@@ -1,0 +1,35 @@
+internal/nodeagent/data.go
+  s_d0b27d2e8ec1f6::t_2773c2cc792465 12,59,131-205,219,262
+internal/nodeagent/data_stream.go
+  s_d0b27d2e8ec1f6::t_f6143cc792f05e 54,56,59,63,65-70,72-73,75-82,84-90,92,96-118,126,130-131,134-136,154-156,160,172-174,181-189
+internal/nodeagent/data_stream_concurrent_test.go
+  s_d0b27d2e8ec1f6::t_a957c8d5dc7c27 1-252
+internal/nodeagent/egress_broker.go
+  s_d0b27d2e8ec1f6::t_367f98e2e55a14 670,751
+internal/nodeagent/egress_dns.go
+  s_d0b27d2e8ec1f6::t_4ade56d4a1523f 279,529
+internal/nodeagent/journal.go
+  s_d0b27d2e8ec1f6::t_10773076a279a3 4,8,14,23,33-88,165-169,171,173-174,229-238,271-319
+internal/nodeagent/journal_cache_test.go
+  s_d0b27d2e8ec1f6::t_a412aabd546dec 1-211
+internal/worker/fc_engine.go
+  s_d0b27d2e8ec1f6::t_b4d2caf074996a 78,224-230
+internal/worker/fc_peer_test.go
+  s_d0b27d2e8ec1f6::t_032dc54fc1c754 11,66-118
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6f38928188bacfb50cded4e5daa9c5f9033f9ae6",
+  "prompts": {},
+  "sessions": {
+    "s_d0b27d2e8ec1f6": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "6cbb552d-f42f-4be7-b025-e4ccb091b8b3",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
