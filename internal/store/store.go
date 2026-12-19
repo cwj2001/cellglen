@@ -1,4 +1,4 @@
-// Package store owns low-frequency cluster policy only.
+// Package store owns cluster policy and managed template metadata.
 package store
 
 import (
@@ -21,12 +21,13 @@ var (
 )
 
 type Store struct {
-	db        *sql.DB
-	owner     *os.File
-	local     bool
-	localMu   sync.Mutex
-	closeOnce sync.Once
-	closeErr  error
+	db         *sql.DB
+	owner      *os.File
+	controller string // stable identity of this exclusively locked data directory
+	local      bool
+	localMu    sync.Mutex
+	closeOnce  sync.Once
+	closeErr   error
 }
 
 func (s *Store) Close() error {

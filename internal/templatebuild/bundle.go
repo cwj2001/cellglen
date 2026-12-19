@@ -354,7 +354,9 @@ func UnpackBundle(ctx context.Context, src io.Reader, expected BundleManifest, d
 func unpackBundleFile(file *os.File, archive io.Reader, expected BundleFile) (err error) {
 	defer func() { err = errors.Join(err, file.Close()) }()
 	sha := sha256.New()
-	n, err := io.Copy(io.MultiWriter(file, sha), archive)
+	// The validated file list bounds inode creation. Cap the write itself as
+	// well as checking tar headers and the decoded stream length.
+	n, err := io.CopyN(io.MultiWriter(file, sha), archive, expected.RawBytes)
 	if err != nil {
 		return err
 	}

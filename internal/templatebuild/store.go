@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 
@@ -24,7 +23,7 @@ type ArtifactStore interface {
 	Publish(ctx context.Context, templateID, buildID string, manifest BundleManifest, bundlePath string) error
 	GetManifest(ctx context.Context, templateID, buildID string) (BundleManifest, error)
 	OpenBundle(ctx context.Context, templateID, buildID string) (io.ReadCloser, BundleManifest, error)
-	Delete(ctx context.Context, templateID string) error
+	Delete(ctx context.Context, templateID, buildID string) error
 }
 
 type LocalArtifactStore struct{ root string }
@@ -253,9 +252,9 @@ func (s *LocalArtifactStore) OpenBundle(ctx context.Context, templateID, buildID
 	return file, m, nil
 }
 
-func (s *LocalArtifactStore) Delete(ctx context.Context, templateID string) error {
-	if !ValidTemplateID(templateID) {
-		return ErrInvalidSpec
+func (s *LocalArtifactStore) Delete(ctx context.Context, templateID, buildID string) error {
+	if err := checkBundleAddress(templateID, buildID); err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -268,23 +267,44 @@ func (s *LocalArtifactStore) Delete(ctx context.Context, templateID string) erro
 		return err
 	}
 	defer dir.Close()
-	// Reject a template symlink as we do on reads. Nested entries are removed
-	// with root-scoped operations (which do not follow directory symlinks).
-	child, err := openBundleDirectoryAt(dir, templateID, false)
+	parent, err := openBundleDirectoryAt(dir, templateID, false)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	child.Close()
-	root, err := os.OpenRoot(bundleFDPath(dir.Fd()))
-	if err != nil {
+	defer parent.Close()
+	build, err := openBundleDirectoryAt(parent, buildID, false)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	defer root.Close()
-	if err := root.RemoveAll(templateID); err != nil {
-		return fmt.Errorf("delete template artifacts: %w", err)
+	if build != nil {
+		defer build.Close()
+		// Remove the commit marker first. Never traverse a directory entry
+		// supplied by a listing, or follow a link at either level.
+		for _, name := range [...]string{bundleManifestName, bundleObjectName} {
+			if err := unix.Unlinkat(int(build.Fd()), name, 0); err != nil && err != unix.ENOENT {
+				return err
+			}
+		}
+		if err := build.Sync(); err != nil {
+			return err
+		}
+		if err := removeEmptyBundleDir(parent, buildID); err != nil {
+			return err
+		}
 	}
-	return dir.Sync()
+	return removeEmptyBundleDir(dir, templateID)
+}
+
+func removeEmptyBundleDir(parent *os.File, name string) error {
+	switch err := unix.Unlinkat(int(parent.Fd()), name, unix.AT_REMOVEDIR); err {
+	case nil:
+		return parent.Sync()
+	case unix.ENOENT, unix.ENOTEMPTY, unix.EEXIST:
+		return nil
+	default:
+		return err
+	}
 }

@@ -45,6 +45,13 @@ func (e *templateSyncTestEngine) RegisterTemplate(ctx context.Context, spec work
 		return worker.TemplateMetadata{}, err
 	}
 	meta := worker.TemplateMetadata{ID: spec.ID, ManifestSHA256: identity, Profile: imagespec.Profile{CPUCount: m.VCPUs, MemoryMB: m.MemMiB, DiskSizeMB: m.DiskSizeMB}}
+	if raw, err := os.ReadFile(filepath.Join(spec.Dir, "manifest.json")); err == nil {
+		var app imagespec.Manifest
+		if err := json.Unmarshal(raw, &app); err != nil {
+			return worker.TemplateMetadata{}, err
+		}
+		meta.Launch = app.Launch
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if err := ctx.Err(); err != nil {

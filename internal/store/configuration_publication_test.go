@@ -430,7 +430,7 @@ func TestConfigurationPublicationSchemaThreeUpgradeRetainsActionsAndCustody(t *t
 	}
 	var version int
 	var upgradedIdentity string
-	if err := s.db.QueryRowContext(ctx, "SELECT version,identity_token FROM schema_version WHERE singleton=1").Scan(&version, &upgradedIdentity); err != nil || version != 4 || upgradedIdentity != identity {
+	if err := s.db.QueryRowContext(ctx, "SELECT version,identity_token FROM schema_version WHERE singleton=1").Scan(&version, &upgradedIdentity); err != nil || version != 5 || upgradedIdentity != identity {
 		t.Fatalf("upgrade changed schema identity/version: %d, %v", version, err)
 	}
 	after, err := s.ReadNodePolicy(ctx, n.ID)

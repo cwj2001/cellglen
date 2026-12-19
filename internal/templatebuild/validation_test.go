@@ -105,8 +105,22 @@ func TestBuildConfigurationBounds(t *testing.T) {
 	fc := FirecrackerBuildConfig{Helper: "/helper", Envd: "/envd", Source: "/recipe", ContainerRuntime: "buildah"}
 	base.Backend, base.Firecracker = "firecracker", &fc
 	cfg, err = NormalizeConfigFields(base)
-	if err != nil || cfg.Firecracker.SlotMin != 1 || cfg.Firecracker.SlotMax != 16 || fc.SlotMax != 0 {
+	if err != nil || cfg.Firecracker.SlotMin <= 16 || cfg.Firecracker.SlotMax > 32767 || cfg.Firecracker.SlotMax-cfg.Firecracker.SlotMin+1 < cfg.MaxConcurrentBuilds || fc.SlotMax != 0 {
 		t.Fatalf("firecracker defaults: %+v %v", cfg.Firecracker, err)
+	}
+	jail, err := builderSlots(*cfg.Firecracker, 64)
+	if err != nil || jail.SlotMax != 64 || jail.SlotMin <= 60 {
+		t.Fatalf("defaults did not fit jail: %+v, %v", jail, err)
+	}
+	fc.SlotMin, fc.SlotMax = 16, 18
+	if _, err := NormalizeConfigFieldsForWorker(base, 16); err == nil {
+		t.Fatal("overlap with sandbox slot 16 accepted")
+	}
+	if _, err := builderSlots(fc, 17); err == nil {
+		t.Fatal("explicit slot range extended past the jail")
+	}
+	if _, err := NormalizeConfigFieldsForWorker(base, 15); err != nil {
+		t.Fatal(err)
 	}
 	fc.SlotMin, fc.SlotMax = 9, 8
 	if _, err := NormalizeConfigFields(base); err == nil {

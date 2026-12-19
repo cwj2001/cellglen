@@ -261,6 +261,10 @@ func TestTemplateBundleRejectsUntrustedTarEntries(t *testing.T) {
 			f[0].header.PAXRecords = map[string]string{"comment": "hidden tar header"}
 			return f
 		}},
+		{"expanded-file-overrun", func(f []fixtureTarFile) []fixtureTarFile {
+			f[1].data = append(f[1].data, 0)
+			return f
+		}},
 		{"duplicate", func(f []fixtureTarFile) []fixtureTarFile { return append(f, f[0]) }},
 		{"missing", func(f []fixtureTarFile) []fixtureTarFile { return f[:len(f)-1] }},
 		{"extra", func(f []fixtureTarFile) []fixtureTarFile {

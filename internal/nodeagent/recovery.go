@@ -147,6 +147,13 @@ func (a *Agent) prepareReadyProofs(ctx context.Context, records []bindingRecord)
 			}
 			i := dto.core()
 			if !a.validInstance(i) {
+				if reg, known := a.dynamicTemplateDirs[i.TemplateID]; known && !a.templateReady(i.TemplateID) &&
+					a.validInstanceForTemplate(i, reg.info()) && a.validAllocatedPorts(i.Ports) {
+					// Preserve ownership, but withhold readiness until the missing
+					// template can be verified again.
+					proofs = append(proofs, p)
+					continue
+				}
 				return nil, errors.New("journal instance owner or profile changed")
 			}
 			p.instance = &i

@@ -354,7 +354,14 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 		}
 		// Preparation checks the descriptor/head without decoding members;
 		// publication below binds the entire archive with SHA-256.
-		prepareErr := backend.PrepareCheckpointArchive(ctx, file, record.ArchivePath, record.Captured.Evidence, a.cfg.CheckpointStore.MaxArchiveBytes)
+		var prepareErr error
+		if perTemplate, ok := backend.(interface {
+			PrepareTemplateCheckpointArchive(context.Context, string, *os.File, string, worker.CheckpointCapture, int64) error
+		}); ok && record.Captured.Spec.TemplateID != "" {
+			prepareErr = perTemplate.PrepareTemplateCheckpointArchive(ctx, record.Captured.Spec.TemplateID, file, record.ArchivePath, record.Captured.Evidence, a.cfg.CheckpointStore.MaxArchiveBytes)
+		} else {
+			prepareErr = backend.PrepareCheckpointArchive(ctx, file, record.ArchivePath, record.Captured.Evidence, a.cfg.CheckpointStore.MaxArchiveBytes)
+		}
 		file.Close()
 		if prepareErr != nil {
 			if errors.Is(prepareErr, worker.ErrCheckpointArchiveTooLarge) {

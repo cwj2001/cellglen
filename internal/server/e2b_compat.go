@@ -588,10 +588,14 @@ func (s *sandboxGateway) e2bMetrics(w http.ResponseWriter, r *http.Request) {
 
 // e2bTemplates implements E2B v2.55.0 GET /v2/templates -> 200 Template[].
 func (s *sandboxGateway) e2bTemplates(w http.ResponseWriter, r *http.Request) {
-	entries, builds := s.visibleTemplates()
+	catalog, builds, err := s.visibleTemplates(r.Context(), true)
+	if err != nil {
+		templateBuildError(w, err)
+		return
+	}
 	now := time.Now().UTC()
-	out := make([]map[string]any, 0, len(entries))
-	for _, entry := range entries {
+	out := make([]map[string]any, 0, len(catalog.Templates))
+	for _, entry := range catalog.Templates {
 		buildID, alias := entry.ManifestSHA256, entry.TemplateID
 		created, updated := now, now
 		if build, ok := builds[entry.TemplateID]; ok && build.ManifestSHA256 == entry.ManifestSHA256 {
@@ -642,13 +646,15 @@ func (s *sandboxGateway) e2bTemplateAlias(w http.ResponseWriter, r *http.Request
 		reject(w, http.StatusNotFound, "template not found")
 		return
 	}
-	if s.templateBuilds != nil {
-		if id, ok := s.templateBuilds.ResolveAlias(alias); ok {
-			alias = id
-		}
+	catalog, builds, err := s.visibleTemplates(r.Context(), true)
+	if err != nil {
+		templateBuildError(w, err)
+		return
 	}
-	entries, _ := s.visibleTemplates()
-	for _, entry := range entries {
+	if rec := builds[alias]; rec != nil {
+		alias = rec.Spec.TemplateID
+	}
+	for _, entry := range catalog.Templates {
 		if entry.TemplateID == alias {
 			writeJSON(w, http.StatusOK, map[string]any{"templateID": entry.TemplateID, "public": true, "readyNodes": entry.ReadyNodes})
 			return

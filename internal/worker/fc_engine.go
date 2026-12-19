@@ -98,6 +98,7 @@ type Firecracker struct {
 	tplMu            sync.RWMutex
 	tplUpdateMu      sync.Mutex
 	dynamicTemplates map[string]fcValidatedTemplate
+	templateCaches   map[string]*fcTemplateCache
 
 	netMu     sync.RWMutex
 	maxSlots  int
@@ -174,6 +175,10 @@ func (f *Firecracker) TemplateCatalog() []TemplateMetadata {
 
 func (f *Firecracker) validateInstance(i core.Instance) error {
 	tpl, ok := f.registeredTemplate(i.TemplateID)
+	return f.validateTemplateInstance(i, tpl, ok)
+}
+
+func (f *Firecracker) validateTemplateInstance(i core.Instance, tpl fcValidatedTemplate, ok bool) error {
 	if !ok {
 		if len(f.w.config.Templates) == 0 {
 			return f.w.validateInstance(i)
@@ -624,6 +629,26 @@ func (f *Firecracker) releaseNetworkIndex(id string, index int) {
 	}
 }
 
+// ReserveBuildSlots partitions a local controller's jail before it starts
+// admitting work. An old assignment must be drained, never silently reused.
+func (f *Firecracker) ReserveBuildSlots(first, last int) error {
+	f.netMu.Lock()
+	defer f.netMu.Unlock()
+	if first <= 1 || last < first || last > f.maxSlots {
+		return errors.New("template build slots exceed Firecracker jail capacity")
+	}
+	if err := f.scanNetworksLocked(filepath.Dir(f.netPath(""))); err != nil {
+		return err
+	}
+	for slot := range f.netUsed {
+		if slot >= first && slot <= last {
+			return errors.New("template build slots overlap an existing sandbox")
+		}
+	}
+	f.maxSlots = first - 1
+	return nil
+}
+
 // reserveNetwork persists one unused index under the node-wide lock. An
 // uncertain helper result after this point still requires net-down cleanup.
 func (f *Firecracker) reserveNetwork(id string) (fcNetwork, error) {
@@ -653,22 +678,35 @@ func (f *Firecracker) reserveNetwork(id string) (fcNetwork, error) {
 	if start < 1 || start > maxSlots {
 		start = 1
 	}
-	findFree := func() int {
+	findFree := func() (int, error) {
 		for offset := range maxSlots {
 			idx := ((start - 1 + offset) % maxSlots) + 1
-			if _, taken := f.netUsed[idx]; !taken {
-				return idx
+			if _, taken := f.netUsed[idx]; taken {
+				continue
+			}
+			// A standalone builder may share this jail without sharing our
+			// in-memory network index. Hold the lease through writeNetwork.
+			if ok, err := firecracker.TryNetworkSlot(lock, idx); err != nil {
+				return 0, err
+			} else if ok {
+				return idx, nil
 			}
 		}
-		return 0
+		return 0, nil
 	}
-	n.Index = findFree()
+	n.Index, err = findFree()
+	if err != nil {
+		return n, err
+	}
 	if n.Index == 0 {
 		// Reconcile against disk once in case records were deleted outside Remove.
 		if err = f.scanNetworksLocked(dir); err != nil {
 			return n, err
 		}
-		n.Index = findFree()
+		n.Index, err = findFree()
+		if err != nil {
+			return n, err
+		}
 		if n.Index == 0 {
 			return n, errors.New("Firecracker network indices exhausted")
 		}
@@ -701,6 +739,8 @@ func (f *Firecracker) Restore(ctx context.Context, i core.Instance, s core.Stora
 // the original token stays, no identity rotation happens, and the witness is
 // advanced to running only after a confirmed workload thaw.
 func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage, snap *core.Snapshot, cont *suspensionWitness) (result core.LifecycleResult, err error) {
+	tpl, registered := f.pinTemplate(i.TemplateID)
+	defer f.releaseTemplate(tpl.cache)
 	stage := "validation"
 	owned := false
 	var claim *StartupClaim
@@ -753,7 +793,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 			err = &StartupError{cause: err, stage: stage, cleanupComplete: cleanup, nativeStarted: owned}
 		}
 	}()
-	if err = f.validateInstance(i); err != nil {
+	if err = f.validateTemplateInstance(i, tpl, registered); err != nil {
 		return
 	}
 	if err = validateInstanceStorage(i, s); err != nil {
@@ -774,16 +814,9 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	var compact *fcHibernationMetadata
 	var base *fcVerifiedBase
 	if snap == nil {
-		if tpl, ok := f.registeredTemplate(i.TemplateID); ok {
-			source = tpl.cacheDir
-		} else if len(f.w.config.Templates) == 0 {
-			source = f.template
-			if source == "" {
-				source = f.w.config.TemplateDir
-			}
-		} else {
-			err = errors.New("unknown Firecracker template")
-			return
+		source = tpl.cacheDir
+		if !registered && source == "" {
+			source = f.w.config.TemplateDir
 		}
 	} else {
 		var id string
@@ -827,6 +860,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 			if err = compact.provePayloads(ctx, source); err != nil {
 				return
 			}
+			defer f.releaseTemplate(f.pinTemplateBase(compact.BaseSnapshotID))
 			base, err = compact.fcSnapshotBase.open(ctx, filepath.Join(filepath.Dir(source), compact.BaseSnapshotID))
 			if err != nil {
 				return
@@ -929,7 +963,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 		}
 	}
 	input := fcSnapshot{Mem: filepath.Join(memDir, "snapshot.mem"), State: filepath.Join(memDir, "snapshot.state")}
-	if err = f.recordVMOrigin(i, snap, input.Mem, compact); err != nil {
+	if err = f.recordVMOrigin(i, snap, input.Mem, compact, tpl); err != nil {
 		return
 	}
 	mark("vmm restore")
@@ -1095,16 +1129,12 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	}
 	if snap == nil {
 		mark("application startup")
-		var manifest imagespec.Manifest
-		if manifest, err = f.appManifestFor(i.TemplateID); err != nil {
-			return
-		}
-		if err = f.w.startApplicationManifest(ctx, i, manifest); err != nil {
+		if err = f.w.startApplicationManifest(ctx, i, tpl.appManifest); err != nil {
 			return
 		}
 	}
 	mark("application readiness")
-	if err = f.ProveApplication(ctx, i); err != nil {
+	if err = f.w.proveApplicationManifest(ctx, i, tpl.appManifest); err != nil {
 		return
 	}
 	mark("host listener readiness")
@@ -1231,6 +1261,7 @@ func (f *Firecracker) Remove(ctx context.Context, i core.Instance) (err error) {
 	if err := os.RemoveAll(f.vmDir(i.ID)); err != nil {
 		return err
 	}
+	f.reapTemplateBackings()
 	return f.w.resources.ConfirmAbsent(i.ID, f.Config().Home)
 }
 func (f *Firecracker) ProveInstance(ctx context.Context, i core.Instance, s core.Storage) error {

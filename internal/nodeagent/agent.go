@@ -76,7 +76,7 @@ type Agent struct {
 	catalogSnap            atomic.Pointer[agentTemplateCatalog]
 	hasCatalog             bool // Immutable after construction; legacy readers do not hold mu.
 	staticTemplates        map[string]bool
-	dynamicTemplateDirs    map[string]string
+	dynamicTemplateDirs    map[string]templateRegistration
 	catalogEpoch           string
 	catalogRevision        uint64
 	terminalSeen           map[string]time.Time
@@ -173,9 +173,8 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (*
 		a.staticTemplates[id] = true
 	}
 	if templateStore != nil {
-		a.dynamicTemplateDirs = make(map[string]string)
+		a.dynamicTemplateDirs = make(map[string]templateRegistration)
 	}
-	a.publishTemplateCatalog()
 	a.guestTransport.DialContext = guestproxy.StreamDialContext(a.guestTransport.DialContext)
 	a.diagnosticCursorKey = randomID()
 	a.diagnosticSlots = make(chan struct{}, 16)
@@ -208,6 +207,16 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (*
 			}
 		}
 	}
+	if templateStore != nil {
+		if err = a.restoreTemplates(startup); err != nil {
+			j.close()
+			if t != nil {
+				t.CloseIdleConnections()
+			}
+			return nil, err
+		}
+	}
+	a.publishTemplateCatalog()
 	ctx, cancel := context.WithCancel(context.Background())
 	a.expiryCancel = cancel
 	a.lifeCtx = ctx

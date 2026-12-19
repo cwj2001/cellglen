@@ -36,22 +36,21 @@ import (
 var identifier = regexp.MustCompile(`^(?:[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}|tpl-[0-9a-f]{64})$`)
 var environmentKey = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,127}$`)
 
-// sandboxGateway receives execution authority only. Its handlers cannot call
-// PostgreSQL: administrative cluster policy belongs to the outer Server.
+// sandboxGateway receives execution and optional managed-template authority.
+// Administrative cluster policy and the database handle stay on Server.
 type sandboxGateway struct {
-	cfg             Config
-	router          *executionRouter
-	dataHandler     atomic.Pointer[datagateway.Handler]
-	checkpoints     *checkpointstore.Store
-	templateBuilds  *templatebuild.Manager
-	templateDeletes sync.Map // templateID -> deletion in progress
-	bindings        map[string]core.Storage
-	secrets         *secretVault
-	apiKeyHash      [32]byte
-	prevAPIKeyHash  [32]byte
-	hasPrevAPIKey   bool
-	wakeGroup       singleflight.Group
-	wakeBaseCtx     context.Context
+	cfg            Config
+	router         *executionRouter
+	dataHandler    atomic.Pointer[datagateway.Handler]
+	checkpoints    *checkpointstore.Store
+	templateBuilds *templatebuild.Manager
+	bindings       map[string]core.Storage
+	secrets        *secretVault
+	apiKeyHash     [32]byte
+	prevAPIKeyHash [32]byte
+	hasPrevAPIKey  bool
+	wakeGroup      singleflight.Group
+	wakeBaseCtx    context.Context
 }
 type Server struct {
 	*sandboxGateway
@@ -107,7 +106,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, err
 	}
 	if err = s.configureExecution(ctx); err == nil && cfg.TemplateBuild != nil && cfg.TemplateBuild.Enabled {
-		s.templateBuilds, err = templatebuild.NewManager(*cfg.TemplateBuild, s.syncTemplateToCluster)
+		s.templateBuilds, err = templatebuild.NewManager(*cfg.TemplateBuild, s.policy.db, s.syncTemplateToCluster, s.removeTemplateFromCluster)
 	}
 	if err != nil {
 		s.closeExecution()
@@ -468,14 +467,10 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		s.restoreFromE2BCreate(w, r, templateID, request)
 		return
 	}
-	if s.templateBuilds != nil {
-		if id, ok := s.templateBuilds.ResolveAlias(templateID); ok {
-			templateID = id
-		}
-		if _, deleting := s.templateDeletes.Load(templateID); deleting {
-			reject(w, http.StatusConflict, "template deletion in progress")
-			return
-		}
+	templateID, manifest, err := s.resolveTemplate(r.Context(), templateID)
+	if err != nil {
+		templateBuildError(w, err)
+		return
 	}
 	known, complete := s.router.templateStatus(templateID)
 	if !known {
@@ -529,6 +524,12 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		tried[attempt] = node
+		if manifest != "" {
+			if observed, ok := s.router.nodeTemplate(node, templateID); !ok || observed.ManifestSHA256 != manifest {
+				complete()
+				continue
+			}
+		}
 		command, err := s.requestForTemplate(node, templateID, seconds)
 		if err != nil {
 			complete()

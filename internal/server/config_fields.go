@@ -50,7 +50,11 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 		}
 	}
 	if cfg.TemplateBuild != nil {
-		build, err := templatebuild.NormalizeConfigFields(*cfg.TemplateBuild)
+		liveSlots := 0
+		if len(cfg.Nodes) == 0 {
+			liveSlots = cfg.MaxInstances
+		}
+		build, err := templatebuild.NormalizeConfigFieldsForWorker(*cfg.TemplateBuild, liveSlots)
 		if err != nil {
 			return cfg, fmt.Errorf("templateBuild: %w", err)
 		}

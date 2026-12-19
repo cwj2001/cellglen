@@ -20,6 +20,7 @@ import (
 
 type fcValidatedTemplate struct {
 	id          string
+	cache       *fcTemplateCache
 	cacheDir    string
 	identity    string
 	manifest    fctemplate.Manifest
@@ -226,12 +227,19 @@ func publishFCTemplateDirWithQuota(home, sourceDir string, t *fcValidatedTemplat
 			return err
 		}
 	}
-	published := false
+	published, created := false, false
 	staging := ""
 	defer func() {
 		var stagingRmErr error
 		if staging != "" {
 			stagingRmErr = os.RemoveAll(staging)
+		}
+		if created && !published {
+			// Only the winner owns this rename. Never unlink a pre-existing
+			// cache on a failed validation or a losing concurrent publish.
+			if os.RemoveAll(dest) == nil {
+				_ = syncFCPath(parent)
+			}
 		}
 		if cacheClaim != nil && !published {
 			stagingGone := staging == ""
@@ -308,6 +316,8 @@ func publishFCTemplateDirWithQuota(home, sourceDir string, t *fcValidatedTemplat
 		}
 	} else if err != nil {
 		return err
+	} else {
+		created = true
 	}
 	if err = syncFCPath(parent); err != nil {
 		return err

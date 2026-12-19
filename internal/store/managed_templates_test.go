@@ -1,0 +1,210 @@
+package store
+
+import (
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/templatebuild"
+)
+
+func templateReservation(id, alias string) templatebuild.BuildRecord {
+	now := time.Now().UTC()
+	return templatebuild.BuildRecord{
+		Spec:    templatebuild.BuildSpec{TemplateID: id, Alias: alias, BaseImage: "alpine", CPUCount: 2, MemoryMB: 256, DiskSizeMB: 32, Tags: []string{"v1"}, BuildArgs: map[string]string{"APP": "test"}},
+		BuildID: "build-" + id, Status: "building", CreatedAt: now, UpdatedAt: now,
+	}
+}
+
+func TestManagedTemplateTransactions(t *testing.T) {
+	t.Run("SQLite", func(t *testing.T) {
+		dir := localTestDir(t)
+		open := func() *Store {
+			s, err := OpenLocal(t.Context(), dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { s.Close() })
+			return s
+		}
+		s := open()
+		testManagedTemplates(t, s, s)
+		testInterruptedTemplates(t, s, open)
+	})
+	t.Run("PostgreSQL", func(t *testing.T) {
+		s, cfg := privateStore(t)
+		open := func(cfg Config) *Store {
+			db, err := Open(t.Context(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { db.Close() })
+			return db
+		}
+		peerConfig := cfg
+		peerConfig.DataDir = localTestDir(t)
+		peer := open(peerConfig)
+		testManagedTemplates(t, s, peer)
+		live := templateReservation("live", "live")
+		if err := peer.ReserveTemplate(t.Context(), live); err != nil {
+			t.Fatal(err)
+		}
+		testInterruptedTemplates(t, s, func() *Store { return open(cfg) })
+		if got, err := peer.LookupTemplate(t.Context(), "live"); err != nil || !reflect.DeepEqual(got, live) {
+			t.Fatalf("another controller's restart interrupted a live build: %+v, %v", got, err)
+		}
+	})
+}
+
+func testManagedTemplates(t *testing.T, a, b *Store) {
+	t.Helper()
+	ctx := t.Context()
+	// Reverse the ID/alias order: each claimant needs both of the same names.
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	claims := []templatebuild.BuildRecord{templateReservation("runtime", "py"), templateReservation("py", "runtime")}
+	for i, db := range []*Store{a, b} {
+		rec := claims[i]
+		go func() {
+			<-start
+			results <- db.ReserveTemplate(ctx, rec)
+		}()
+	}
+	close(start)
+	first, second := <-results, <-results
+	if first != nil {
+		first, second = second, first
+	}
+	if first != nil || !errors.Is(second, templatebuild.ErrConflict) {
+		t.Fatalf("concurrent reservations: %v, %v", first, second)
+	}
+	rec, err := a.LookupTemplate(ctx, "py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, alias := rec.Spec.TemplateID, rec.Spec.Alias
+	if id == claims[1].Spec.TemplateID {
+		a, b = b, a
+	}
+	if other, err := b.LookupTemplate(ctx, "runtime"); err != nil || !reflect.DeepEqual(other, rec) {
+		t.Fatalf("namespace split across controllers: %+v, %v", other, err)
+	}
+	for _, conflict := range []templatebuild.BuildRecord{
+		templateReservation(id, "available"), templateReservation(alias, "available"),
+		templateReservation("available", id), templateReservation("available", alias),
+	} {
+		if err := b.ReserveTemplate(ctx, conflict); !errors.Is(err, templatebuild.ErrConflict) {
+			t.Fatalf("accepted conflicting reservation %+v: %v", conflict.Spec, err)
+		}
+		if _, err := a.LookupTemplate(ctx, "available"); !errors.Is(err, templatebuild.ErrNotFound) {
+			t.Fatalf("partial reservation survived rollback: %v", err)
+		}
+	}
+	if _, err := b.BeginTemplateDelete(ctx, id); !errors.Is(err, templatebuild.ErrBuildInProgress) {
+		t.Fatalf("delete during build: %v", err)
+	}
+	rec.ManifestSHA256, rec.BundleSHA256, rec.BundleBytes = strings.Repeat("a", 64), strings.Repeat("b", 64), 54321
+	rec.UpdatedAt = time.Now().UTC()
+	if err := a.UpdateTemplateBuild(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := b.LookupTemplate(ctx, alias); err != nil || !reflect.DeepEqual(got, rec) {
+		t.Fatalf("published identity unavailable during sync: %+v, %v", got, err)
+	}
+	rec.Status, rec.SyncedNodes, rec.SyncErrors = "ready", []string{"node-a"}, map[string]string{"node-b": "offline"}
+	rec.UpdatedAt = time.Now().UTC()
+	rec.FinishedAt = rec.UpdatedAt
+	if err := a.UpdateTemplateBuild(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := b.ListManagedTemplates(ctx); err != nil || !reflect.DeepEqual(list, []templatebuild.BuildRecord{rec}) {
+		t.Fatalf("finished build not visible: %+v, %v", list, err)
+	}
+	previous, err := b.BeginTemplateDelete(ctx, id)
+	if err != nil || !reflect.DeepEqual(previous, rec) {
+		t.Fatalf("begin deletion: %+v, %v", previous, err)
+	}
+	if got, err := a.LookupTemplate(ctx, alias); err != nil || got.Status != "deleting" {
+		t.Fatalf("delete not visible: %+v, %v", got, err)
+	}
+	if _, err := a.BeginTemplateDelete(ctx, id); !errors.Is(err, templatebuild.ErrConflict) {
+		t.Fatalf("concurrent deletion: %v", err)
+	}
+	if err := b.AbortTemplateDelete(ctx, previous); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := a.BeginTemplateDelete(ctx, id); err != nil || got.Status != "ready" {
+		t.Fatalf("retry after abort: %+v, %v", got, err)
+	}
+	if err := a.CompleteTemplateDelete(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.BeginTemplateDelete(ctx, id); !errors.Is(err, templatebuild.ErrNotFound) {
+		t.Fatalf("deleted record retained: %v", err)
+	}
+	next := templateReservation(id, alias)
+	next.BuildID = "replacement"
+	if err := b.ReserveTemplate(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.UpdateTemplateBuild(ctx, rec); !errors.Is(err, templatebuild.ErrConflict) {
+		t.Fatalf("stale build overwrote replacement: %v", err)
+	}
+	next.Status, next.Error, next.FinishedAt = "error", "builder failed", time.Now().UTC()
+	if err := b.UpdateTemplateBuild(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.BeginTemplateDelete(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.CompleteTemplateDelete(ctx, rec); !errors.Is(err, templatebuild.ErrConflict) {
+		t.Fatalf("stale delete affected replacement: %v", err)
+	}
+	if err := b.AbortTemplateDelete(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := a.LookupTemplate(ctx, alias); err != nil || got.Status != "error" || got.Error != next.Error {
+		t.Fatalf("aborted deletion lost failure: %+v, %v", got, err)
+	}
+}
+
+func testInterruptedTemplates(t *testing.T, s *Store, reopen func() *Store) {
+	t.Helper()
+	ctx := t.Context()
+	for _, id := range []string{"syncing", "removing"} {
+		rec := templateReservation(id, id+"-name")
+		if err := s.ReserveTemplate(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+		rec.ManifestSHA256, rec.BundleSHA256, rec.BundleBytes = strings.Repeat("c", 64), strings.Repeat("d", 64), 123
+		if id == "removing" {
+			rec.Status, rec.FinishedAt = "ready", time.Now().UTC()
+		}
+		if err := s.UpdateTemplateBuild(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+		if id == "removing" {
+			if _, err := s.BeginTemplateDelete(ctx, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = reopen()
+	for _, id := range []string{"syncing", "removing"} {
+		rec, err := s.LookupTemplate(ctx, id+"-name")
+		if err != nil || rec.Status != "error" || rec.BuildID != "build-"+id || !strings.Contains(rec.Error, "restart") || rec.FinishedAt.IsZero() || rec.ManifestSHA256 != strings.Repeat("c", 64) || rec.BundleSHA256 != strings.Repeat("d", 64) || rec.BundleBytes != 123 {
+			t.Fatalf("interrupted build not recoverable: %+v, %v", rec, err)
+		}
+		if _, err := s.BeginTemplateDelete(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.CompleteTemplateDelete(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
