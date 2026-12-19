@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -24,6 +25,9 @@ import (
 
 const (
 	processKeepAliveInterval = 5 * time.Second
+	postExitPipeStallTimeout = 500 * time.Millisecond
+	postExitPipePollInterval = 25 * time.Millisecond
+	postExitPipeHardCap      = 5 * time.Second
 	maxSubscriberQueueEvents = 4096
 )
 
@@ -241,11 +245,12 @@ func (p *managedProcess) sendSignal(sig syscall.Signal) error {
 }
 
 type processManager struct {
-	mu      sync.RWMutex
-	spawnMu sync.RWMutex
-	byPID   map[uint32]*managedProcess
-	byTag   map[string]*managedProcess
-	cgroups *cgroupManager
+	mu        sync.RWMutex
+	spawnMu   sync.RWMutex
+	byPID     map[uint32]*managedProcess
+	byTag     map[string]*managedProcess
+	cgroups   *cgroupManager
+	pipeDrain pipeDrainConfig
 }
 
 func newProcessManager(cg *cgroupManager) *processManager {
@@ -432,6 +437,187 @@ func lookupExecutableInPATH(name string, env []string) string {
 		}
 	}
 	return name
+}
+
+type pipeDrainConfig struct {
+	stallTimeout time.Duration
+	pollInterval time.Duration
+	hardCap      time.Duration
+}
+
+func (cfg pipeDrainConfig) withDefaults() pipeDrainConfig {
+	if cfg.stallTimeout <= 0 {
+		cfg.stallTimeout = postExitPipeStallTimeout
+	}
+	if cfg.pollInterval <= 0 {
+		cfg.pollInterval = postExitPipePollInterval
+	}
+	cfg.pollInterval = min(cfg.pollInterval, cfg.stallTimeout)
+	if cfg.hardCap <= 0 {
+		cfg.hardCap = postExitPipeHardCap
+	}
+	return cfg
+}
+
+type pipeProgressTracker struct {
+	start       time.Time
+	bytesRead   atomic.Uint64
+	lastReadOff atomic.Int64
+}
+
+func newPipeProgressTracker() *pipeProgressTracker {
+	p := &pipeProgressTracker{start: time.Now()}
+	p.lastReadOff.Store(-1)
+	return p
+}
+
+func (p *pipeProgressTracker) record(n int) {
+	if n > 0 {
+		// Publish the timestamp before a snapshot can observe the new bytes.
+		p.lastReadOff.Store(int64(time.Since(p.start)))
+		p.bytesRead.Add(uint64(n))
+	}
+}
+
+func (p *pipeProgressTracker) snapshot() (bytes uint64, lastReadAt time.Time, ok bool) {
+	bytes = p.bytesRead.Load()
+	off := p.lastReadOff.Load()
+	if off < 0 {
+		return bytes, time.Time{}, false
+	}
+	return bytes, p.start.Add(time.Duration(off)), true
+}
+
+type pipeDrainState struct {
+	closed bool
+	unread int
+	hup    bool
+}
+
+func inspectPipeDrainState(f *os.File) pipeDrainState {
+	if f == nil {
+		return pipeDrainState{closed: true}
+	}
+	// File.Fd switches the pipe to blocking mode, so Close could no longer
+	// interrupt a reader waiting on a leaked writer.
+	rc, err := f.SyscallConn()
+	if err != nil {
+		return pipeDrainState{closed: true}
+	}
+	var st pipeDrainState
+	err = rc.Control(func(fd uintptr) {
+		// x/sys/unix names Linux's FIONREAD ioctl TIOCINQ.
+		if n, err := unix.IoctlGetInt(int(fd), unix.TIOCINQ); err == nil && n > 0 {
+			st.unread = n
+		}
+		fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+		for {
+			n, err := unix.Poll(fds, 0)
+			if err == unix.EINTR {
+				continue
+			}
+			if err == nil && n > 0 {
+				if fds[0].Revents&unix.POLLNVAL != 0 {
+					st.closed = true
+				} else if fds[0].Revents&unix.POLLHUP != 0 {
+					st.hup = true
+				}
+			}
+			return
+		}
+	})
+	if err != nil {
+		return pipeDrainState{closed: true}
+	}
+	return st
+}
+
+func waitForPipeDrain(ioDone <-chan struct{}, progress *pipeProgressTracker, cfg pipeDrainConfig, pipes ...*os.File) {
+	select {
+	case <-ioDone:
+		return
+	default:
+	}
+
+	cfg = cfg.withDefaults()
+	drainStart := time.Now()
+	lastActivity := drainStart
+	lastBytes, _, _ := progress.snapshot()
+	timer := time.NewTimer(cfg.stallTimeout)
+	defer timer.Stop()
+
+	var live []*os.File
+	for {
+		select {
+		case <-ioDone:
+			return
+		case <-timer.C:
+		}
+		// Both may have become ready while this goroutine was descheduled.
+		select {
+		case <-ioDone:
+			return
+		default:
+		}
+
+		live = live[:0]
+		openCount := 0
+		hasUnread := false
+		for _, f := range pipes {
+			st := inspectPipeDrainState(f)
+			if st.closed {
+				continue
+			}
+			openCount++
+			// HUP leaves only finite buffered data and EOF. Never close it,
+			// or let its backlog mask a stalled writer on the other pipe.
+			if st.hup {
+				continue
+			}
+			live = append(live, f)
+			hasUnread = hasUnread || st.unread > 0
+		}
+		if openCount == 0 {
+			<-ioDone
+			return
+		}
+		if len(live) == 0 {
+			timer.Reset(cfg.pollInterval)
+			continue
+		}
+
+		if curBytes, lastReadAt, ok := progress.snapshot(); curBytes > lastBytes {
+			lastBytes = curBytes
+			if ok && lastReadAt.After(lastActivity) {
+				lastActivity = lastReadAt
+			}
+		}
+		now := time.Now()
+		if hasUnread {
+			lastActivity = now
+		}
+		remaining := cfg.hardCap - now.Sub(drainStart)
+		idle := now.Sub(lastActivity)
+		hardCapReached := remaining <= 0
+		stalled := !hasUnread && idle >= cfg.stallTimeout
+		if hardCapReached || stalled {
+			for _, f := range live {
+				_ = f.Close()
+			}
+			if len(live) == openCount {
+				<-ioDone
+				return
+			}
+			timer.Reset(cfg.pollInterval)
+			continue
+		}
+
+		wait := cfg.stallTimeout - idle
+		if hasUnread || wait <= 0 {
+			wait = cfg.pollInterval
+		}
+		timer.Reset(min(wait, remaining))
+	}
 }
 
 type startProcessOpts struct {
@@ -725,6 +911,7 @@ func (pm *processManager) startProcess(opts startProcessOpts) (*managedProcess, 
 	}
 
 	var ioWG sync.WaitGroup
+	var pipeProgress *pipeProgressTracker
 	if isPTY {
 		ioWG.Add(1)
 		go func() {
@@ -743,6 +930,7 @@ func (pm *processManager) startProcess(opts startProcessOpts) (*managedProcess, 
 			}
 		}()
 	} else {
+		pipeProgress = newPipeProgressTracker()
 		ioWG.Add(2)
 		go func() {
 			defer ioWG.Done()
@@ -751,6 +939,7 @@ func (pm *processManager) startProcess(opts startProcessOpts) (*managedProcess, 
 			for {
 				n, rErr := stdoutR.Read(buf)
 				if n > 0 {
+					pipeProgress.record(n)
 					chunk := make([]byte, n)
 					copy(chunk, buf[:n])
 					proc.broadcast(ProcessEvent{Data: &ProcessDataEvent{Stdout: chunk}})
@@ -767,6 +956,7 @@ func (pm *processManager) startProcess(opts startProcessOpts) (*managedProcess, 
 			for {
 				n, rErr := stderrR.Read(buf)
 				if n > 0 {
+					pipeProgress.record(n)
 					chunk := make([]byte, n)
 					copy(chunk, buf[:n])
 					proc.broadcast(ProcessEvent{Data: &ProcessDataEvent{Stderr: chunk}})
@@ -806,13 +996,7 @@ func (pm *processManager) startProcess(opts startProcessOpts) (*managedProcess, 
 				<-ioDone
 			}
 		} else {
-			select {
-			case <-ioDone:
-			case <-time.After(500 * time.Millisecond):
-				_ = stdoutR.Close()
-				_ = stderrR.Close()
-				<-ioDone
-			}
+			waitForPipeDrain(ioDone, pipeProgress, pm.pipeDrain, stdoutR, stderrR)
 		}
 
 		proc.stdinMu.Lock()
