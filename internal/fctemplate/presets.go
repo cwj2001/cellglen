@@ -4,8 +4,11 @@ import (
 	"errors"
 	"regexp"
 	"strings"
+)
 
-	"github.com/cwj2001/cellglen/internal/codeinterp"
+const (
+	codeInterpreterEntrypoint = "/usr/local/bin/cellglen-codeinterp-kernel"
+	codeInterpreterKernelPath = "/usr/local/lib/cellglen/codeinterp-kernel.py"
 )
 
 type PresetSpec struct {
@@ -36,7 +39,7 @@ func (p PresetSpec) Validate() error {
 		}
 		return nil
 	}
-	if p.KernelEntrypoint != codeinterp.PreinstalledEntrypoint || p.KernelScriptPath != codeinterp.PreinstalledKernelPath || len(p.PythonPackages) == 0 {
+	if p.KernelEntrypoint != codeInterpreterEntrypoint || p.KernelScriptPath != codeInterpreterKernelPath || len(p.PythonPackages) == 0 {
 		return errors.New("invalid interpreter configuration")
 	}
 	for _, pkg := range p.PythonPackages {
@@ -56,8 +59,8 @@ func Presets() []PresetSpec {
 		{
 			Name: "code-interpreter", DefaultID: "code-interpreter", BaseImage: "python:3.12-slim",
 			Description:            "Persistent Python kernel with scientific and plotting packages",
-			IncludeCodeInterpreter: true, KernelEntrypoint: codeinterp.PreinstalledEntrypoint,
-			KernelScriptPath:     codeinterp.PreinstalledKernelPath,
+			IncludeCodeInterpreter: true, KernelEntrypoint: codeInterpreterEntrypoint,
+			KernelScriptPath:     codeInterpreterKernelPath,
 			PythonPackages:       []string{"numpy", "pandas", "matplotlib", "pillow"},
 			RecommendedMemoryMiB: 1024, RecommendedDiskMiB: 2048,
 		},

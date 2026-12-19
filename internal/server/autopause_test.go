@@ -165,47 +165,37 @@ func waitHTTPAutoPause(t *testing.T, f *controllerHTTPFixture, id, want string) 
 }
 
 func TestAutoPauseTrafficBeforeReaper(t *testing.T) {
-	for _, traffic := range []string{"data", "code-token", "code-api-key", "remote-code"} {
-		t.Run(traffic, func(t *testing.T) {
-			t.Parallel()
-			f, engine := autoPauseHTTPFixture(t, traffic == "remote-code")
-			t.Cleanup(f.app.closeCodeInterpreter)
-			created := f.request(f.public, "POST", "/v2/sandboxes", `{"autoPause":true,"timeout":1}`, nil, 201)
-			id, token := created["sandboxID"].(string), created["envdAccessToken"].(string)
-			contexts := "/v1/sandboxes/" + id + "/code/contexts"
-			i, err := f.app.owned(t.Context(), id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			// The one-second reaper started before create. Hit the active
-			// deadline just after its first tick, not an admitted suspension.
-			time.Sleep(time.Until(i.ExpiresAt))
-			var expired *nodeagent.Error
-			if _, err := f.app.owned(t.Context(), id); !errors.As(err, &expired) || expired.Code != "expired" {
-				t.Fatalf("expected pre-reaper expiry, got %v", err)
-			}
-			hostRequest(t, f, "GET", contexts, "", "wrong", "", 401)
-			f.request(f.public, "GET", contexts, "", map[string]string{"X-Access-Token": "wrong"}, 401)
-			if engine.restores.Load() != 0 {
-				t.Fatal("bad credentials woke the expired sandbox")
-			}
-			switch traffic {
-			case "data":
-				status, body, err := autoPauseHTTPData(f, id, token, "GET", "seed", "")
-				if err != nil || status != 200 || body != "retained" {
-					t.Fatalf("data after expiry: %d %q %v", status, body, err)
-				}
-			case "code-api-key":
-				f.request(f.public, "GET", contexts, "", nil, 200)
-			default:
-				hostRequest(t, f, "GET", contexts, "", token, "", 200)
-			}
-			awake, err := f.app.owned(t.Context(), id)
-			if err != nil || awake.State != "running" || !awake.ExpiresAt.After(i.ExpiresAt) || engine.restores.Load() != 1 {
-				t.Fatalf("expected one fresh running lease: state=%s restores=%d err=%v", awake.State, engine.restores.Load(), err)
-			}
-		})
-	}
+	t.Run("data", func(t *testing.T) {
+		t.Parallel()
+		f, engine := autoPauseHTTPFixture(t, false)
+		created := f.request(f.public, "POST", "/v2/sandboxes", `{"autoPause":true,"timeout":1}`, nil, 201)
+		id, token := created["sandboxID"].(string), created["envdAccessToken"].(string)
+		i, err := f.app.owned(t.Context(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The one-second reaper started before create. Hit the active
+		// deadline just after its first tick, not an admitted suspension.
+		time.Sleep(time.Until(i.ExpiresAt))
+		var expired *nodeagent.Error
+		if _, err := f.app.owned(t.Context(), id); !errors.As(err, &expired) || expired.Code != "expired" {
+			t.Fatalf("expected pre-reaper expiry, got %v", err)
+		}
+		if status, _, err := autoPauseHTTPData(f, id, "wrong", "GET", "seed", ""); err != nil || status != 401 {
+			t.Fatalf("bad credentials: status=%d err=%v", status, err)
+		}
+		if engine.restores.Load() != 0 {
+			t.Fatal("bad credentials woke the expired sandbox")
+		}
+		status, body, err := autoPauseHTTPData(f, id, token, "GET", "seed", "")
+		if err != nil || status != 200 || body != "retained" {
+			t.Fatalf("data after expiry: %d %q %v", status, body, err)
+		}
+		awake, err := f.app.owned(t.Context(), id)
+		if err != nil || awake.State != "running" || !awake.ExpiresAt.After(i.ExpiresAt) || engine.restores.Load() != 1 {
+			t.Fatalf("expected one fresh running lease: state=%s restores=%d err=%v", awake.State, engine.restores.Load(), err)
+		}
+	})
 }
 
 func TestAutoPauseHTTPExpiryAndConcurrentTraffic(t *testing.T) {

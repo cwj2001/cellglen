@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cwj2001/cellglen/internal/codeinterp"
 	"github.com/cwj2001/cellglen/internal/imagespec"
 )
 
@@ -236,7 +235,7 @@ func TestPrepareCodeInterpreterBuildContext(t *testing.T) {
 			t.Fatal(err)
 		}
 		script, err := os.ReadFile(filepath.Join(work, "codeinterp-kernel.py"))
-		if err != nil || string(script) != codeinterp.KernelScript {
+		if err != nil || !slices.Equal(script, codeInterpreterKernel) {
 			t.Fatalf("online=%t: missing or incorrect kernel payload: %v", online, err)
 		}
 		if online {
