@@ -1,0 +1,228 @@
+package volumes
+
+import (
+	"cmp"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"time"
+)
+
+type ManagerConfig struct {
+	Store           Store
+	Driver          Driver // nil for a metadata-only control plane
+	Clock           func() time.Time
+	DefaultLeaseTTL time.Duration
+}
+
+type Manager struct {
+	store  Store
+	driver Driver
+	clock  func() time.Time
+	ttl    time.Duration
+}
+
+func NewManager(cfg ManagerConfig) (*Manager, error) {
+	if cfg.Store == nil {
+		return nil, invalid("store is required")
+	}
+	if err := validateTTL(cfg.DefaultLeaseTTL); err != nil {
+		return nil, err
+	}
+	if cfg.Clock == nil {
+		cfg.Clock = time.Now
+	}
+	return &Manager{store: cfg.Store, driver: cfg.Driver, clock: cfg.Clock, ttl: cmp.Or(cfg.DefaultLeaseTTL, DefaultLeaseTTL)}, nil
+}
+
+func (m *Manager) now() time.Time { return m.clock().UTC() }
+
+func (m *Manager) Create(ctx context.Context, spec VolumeSpec) (Volume, error) {
+	if err := ValidateVolumeSpec(spec); err != nil {
+		return Volume{}, err
+	}
+	if spec.ID == "" {
+		var b [12]byte
+		rand.Read(b[:])
+		spec.ID = "vol_" + hex.EncodeToString(b[:])
+	}
+	now := m.now()
+	v, err := m.store.CreateVolume(ctx, Volume{
+		ID: spec.ID, Name: spec.Name, SizeMiB: spec.SizeMiB, Filesystem: cmp.Or(spec.Filesystem, FilesystemExt4),
+		Labels: spec.Labels, MountPath: cmp.Or(spec.MountPath, DefaultMountPath), State: VolumeStateAvailable,
+		CreatedAt: now, UpdatedAt: now, Revision: 1,
+	})
+	if err != nil {
+		return Volume{}, err
+	}
+	if m.driver != nil {
+		if err := m.driver.Provision(ctx, v); err != nil {
+			rollback := m.store.DeleteVolume(context.WithoutCancel(ctx), v.ID, v.Revision)
+			return Volume{}, errors.Join(err, rollback)
+		}
+	}
+	return v, nil
+}
+
+func (m *Manager) Get(ctx context.Context, id string) (Volume, error) {
+	return m.store.GetVolume(ctx, id)
+}
+
+func (m *Manager) GetByName(ctx context.Context, name string) (Volume, error) {
+	return m.store.GetVolumeByName(ctx, name)
+}
+
+func (m *Manager) List(ctx context.Context, opts ListOptions) (ListResult, error) {
+	return m.store.ListVolumes(ctx, opts)
+}
+
+// Delete reserves the idle volume before any destructive I/O. A failed driver
+// delete leaves it deleting, so a retry is safe and no new lease can start.
+func (m *Manager) Delete(ctx context.Context, id string, expectedRevision uint64) error {
+	if m.driver != nil {
+		v, err := m.store.UpdateVolumeState(ctx, id, VolumeStateDeleting, expectedRevision, m.now())
+		if err != nil {
+			return err
+		}
+		if err := m.driver.Delete(ctx, v); err != nil {
+			return err
+		}
+		expectedRevision = v.Revision
+	}
+	return m.store.DeleteVolume(ctx, id, expectedRevision)
+}
+
+// BeginAttach reserves the lease for a caller that must stage an image before
+// confirming it. Detach releases the reservation if staging fails.
+func (m *Manager) BeginAttach(ctx context.Context, spec AttachSpec) (Volume, Attachment, error) {
+	if err := ValidateAttachSpec(spec); err != nil {
+		return Volume{}, Attachment{}, err
+	}
+	spec.LeaseTTL = cmp.Or(spec.LeaseTTL, m.ttl)
+	return m.store.AttachVolume(ctx, spec, m.now())
+}
+
+// Attach completes both metadata transitions when no staging barrier is needed.
+func (m *Manager) Attach(ctx context.Context, spec AttachSpec) (Volume, Attachment, error) {
+	v, a, err := m.BeginAttach(ctx, spec)
+	if err != nil {
+		return Volume{}, Attachment{}, err
+	}
+	confirmed, err := m.ConfirmAttach(ctx, v.ID, a.SandboxID, a.FenceToken)
+	if err != nil {
+		_, rollback := m.Detach(context.WithoutCancel(ctx), v.ID, a.SandboxID, a.FenceToken)
+		return Volume{}, Attachment{}, errors.Join(err, rollback)
+	}
+	return v, confirmed, nil
+}
+
+func (m *Manager) ConfirmAttach(ctx context.Context, id, sandbox string, token uint64) (Attachment, error) {
+	return m.store.ConfirmAttach(ctx, id, sandbox, token, m.now())
+}
+
+func (m *Manager) RenewLease(ctx context.Context, id, sandbox string, token uint64, ttl time.Duration) (Attachment, error) {
+	if err := validateTTL(ttl); err != nil {
+		return Attachment{}, err
+	}
+	now := m.now()
+	return m.store.RenewLease(ctx, id, sandbox, token, now.Add(cmp.Or(ttl, m.ttl)), now)
+}
+
+// PrepareSuspend retains the binding even after its original expiry. Only a
+// resume or explicit detach releases it from the suspended-bound state.
+func (m *Manager) PrepareSuspend(ctx context.Context, id, sandbox string, token uint64) (Volume, Attachment, error) {
+	return m.store.PrepareSuspend(ctx, id, sandbox, token, m.now())
+}
+
+func (m *Manager) SuspendBind(ctx context.Context, id, sandbox string, token uint64) (Volume, Attachment, error) {
+	return m.PrepareSuspend(ctx, id, sandbox, token)
+}
+
+func (m *Manager) ReattachOnResume(ctx context.Context, spec ReattachSpec) (Volume, Attachment, error) {
+	if err := ValidateReattachSpec(spec); err != nil {
+		return Volume{}, Attachment{}, err
+	}
+	spec.LeaseTTL = cmp.Or(spec.LeaseTTL, m.ttl)
+	return m.store.ReattachOnResume(ctx, spec, m.now())
+}
+
+func (m *Manager) Detach(ctx context.Context, id, sandbox string, token uint64) (Volume, error) {
+	return m.store.DetachVolume(ctx, id, sandbox, token, m.now())
+}
+
+func (m *Manager) ForceEvictExpired(ctx context.Context) ([]EvictedAttachment, error) {
+	return m.ForceEvictExpiredAt(ctx, m.now())
+}
+
+func (m *Manager) ForceEvictExpiredAt(ctx context.Context, now time.Time) ([]EvictedAttachment, error) {
+	return m.store.ForceEvictExpired(ctx, now.UTC())
+}
+
+func (m *Manager) activeLease(ctx context.Context, id string, token uint64) (Attachment, error) {
+	if token == 0 {
+		return Attachment{}, ErrStaleFenceToken
+	}
+	leases, err := m.store.ListAttachments(ctx, id)
+	if err != nil {
+		return Attachment{}, err
+	}
+	for _, a := range leases {
+		if a.FenceToken == token && a.State != AttachmentStateSuspendedBound && a.LeaseExpiresAt.After(m.now()) {
+			return a, nil
+		}
+	}
+	return Attachment{}, ErrStaleFenceToken
+}
+
+func (m *Manager) Stage(ctx context.Context, id string, token uint64, targetDir string) (*StagedVolume, error) {
+	if m.driver == nil {
+		return nil, ErrUnsupportedState
+	}
+	v, err := m.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	a, err := m.activeLease(ctx, id, token)
+	if err != nil {
+		return nil, err
+	}
+	if a.State == AttachmentStateDetaching {
+		return nil, ErrUnsupportedState
+	}
+	staged, err := m.driver.Stage(ctx, v, token, targetDir)
+	if err != nil {
+		return nil, err
+	}
+	staged.ReadOnly = a.ReadOnly
+	return staged, nil
+}
+
+func (m *Manager) StageVolume(ctx context.Context, id string, token uint64, targetDir string) (*StagedVolume, error) {
+	return m.Stage(ctx, id, token, targetDir)
+}
+
+// SyncAndRelease consumes the working copy, not the lease. A read-only copy
+// is always discarded, even if the guest managed to modify its backing file.
+func (m *Manager) SyncAndRelease(ctx context.Context, staged *StagedVolume) error {
+	if m.driver == nil {
+		return ErrUnsupportedState
+	}
+	if staged == nil {
+		return invalid("stage")
+	}
+	a, err := m.activeLease(ctx, staged.VolumeID, staged.FenceToken)
+	if err != nil || a.ReadOnly {
+		return errors.Join(err, m.AbortStage(ctx, staged))
+	}
+	return m.driver.SyncAndRelease(ctx, staged)
+}
+
+func (m *Manager) AbortStage(ctx context.Context, staged *StagedVolume) error {
+	if d, ok := m.driver.(interface {
+		AbortStage(context.Context, *StagedVolume) error
+	}); ok {
+		return d.AbortStage(ctx, staged)
+	}
+	return staged.Release()
+}
