@@ -22,7 +22,7 @@ Requires an `x86_64` Linux host with `/dev/kvm`, root-installed `vmm-helper`, an
 | `base` | `alpine:3.23` | Shell and utilities (cluster default) |
 | `python` | `python:3.12-alpine` | Python workloads (single-host `up --preset python`) |
 | `node` | `node:22-alpine` | JavaScript runtimes and tooling |
-| `code-interpreter` | `python:3.12-slim` | Persistent Python kernel with `numpy`, `pandas`, `matplotlib`, `pillow` (defaults `1024 MiB` RAM / `2048 MiB` disk; see [Code Interpreter API](../reference/api.md#code-interpreter)) |
+| `code-interpreter` | `python:3.12-slim` | Scientific Python environment with `numpy`, `pandas`, `matplotlib`, `pillow` (defaults `1024 MiB` RAM / `2048 MiB` disk) |
 
 Keep all secrets out of templates. Pass `--with-s3fs` only when needed for read-only S3 `/dataset` bindings, `--dry-run` to preview, and `--slot`/`--port` if defaults are busy. Choose the workflow matching your host:
 
