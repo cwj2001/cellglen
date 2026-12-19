@@ -1,0 +1,31 @@
+cmd/vmm-helper/nft_netlink_test.go
+  s_6f4f80e725eb94::t_fa97888416018e 11,25,43-53,98,107,542-543,564-626,670-677,682-688,691-700,707-710,783-787,789,791-822,835-854,897-899,901-903,906-907,909-913,915-930,932-933,935-945
+internal/envd/network_bootstrap_test.go
+  s_6f4f80e725eb94::t_3c36c280cbc8e8 18,306-317,325-335,339-344
+internal/worker/envd_init_handshake_test.go
+  s_6f4f80e725eb94::t_4f789b68451918 30,288-291,293-294,298-299,302-306,321,330,399-404,409-410,413-425,433-435,449-451,459-484,496-501,518-529
+internal/worker/fc_diff_snapshot_test.go
+  s_6f4f80e725eb94::t_b134f3c124a5e0 864,897-899,1091-1093
+internal/worker/fc_engine.go
+  s_6f4f80e725eb94::t_5a53556080b674 940-952
+internal/worker/fc_uffd_linux.go
+  s_6f4f80e725eb94::t_dc15c3ad0114f9 177-181,187
+internal/worker/fc_uffd_linux_test.go
+  s_6f4f80e725eb94::t_228e10dae84bb0 19,660-661,684-806,851,854,867-872,875-884,903,1025-1098
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "313a71a63c7033006da4e93239d86a694faef955",
+  "prompts": {},
+  "sessions": {
+    "s_6f4f80e725eb94": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "6a03e60e-792b-49bd-bf7b-884c7f4d41ca",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
