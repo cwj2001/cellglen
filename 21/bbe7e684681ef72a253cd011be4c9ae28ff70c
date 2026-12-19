@@ -1,0 +1,25 @@
+internal/checkpointstore/range_chunk_reader.go
+  s_40e4663625014c::t_5a4b7e110e6b5e 1-669
+internal/checkpointstore/range_chunk_reader_test.go
+  s_40e4663625014c::t_f0d1c5c8835606 1-761
+internal/server/node_failover.go
+  s_40e4663625014c::t_b3f4b46e38128a 1-531
+internal/server/node_failover_test.go
+  s_40e4663625014c::t_7a508918af601a 1-762
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "21bbe7e684681ef72a253cd011be4c9ae28ff70c",
+  "prompts": {},
+  "sessions": {
+    "s_40e4663625014c": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "a5d99446-e999-471a-8100-eb28a29b432a",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
