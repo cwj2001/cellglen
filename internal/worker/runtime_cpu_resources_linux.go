@@ -94,12 +94,12 @@ func (r *linuxResourceReader) configureRuntimeCPUAccounting(root *RuntimeCPURoot
 
 func (r *linuxResourceReader) validateRuntimeCPUAccounting() error {
 	root := r.runtimeCPU
-	root.mu.Lock()
+	root.mu.RLock()
 	limit, err := root.validate()
 	if err == nil && limit != root.limit {
 		err = errors.New("original runtimeCPU parent capacity changed during node sampling")
 	}
-	root.mu.Unlock()
+	root.mu.RUnlock()
 	if err != nil {
 		return err
 	}

@@ -89,11 +89,8 @@ func (a *Agent) templateInfo(id string) (TemplateInfo, bool) {
 		info, ok := snap.byID[id]
 		return info, ok
 	}
-	// Some in-package callers construct Agents without a published snapshot.
-	if len(a.templates) > 0 {
-		info, ok := a.templates[id]
-		return info, ok
-	}
+	// Partial agents can have just the immutable single-template config.
+	// Never fall back to the writer's map: startup planning runs without mu.
 	if id == a.cfg.TemplateID {
 		p := a.cfg.Worker
 		return TemplateInfo{TemplateID: id, Profile: imagespec.Profile{CPUCount: p.CPUCount, MemoryMB: p.MemoryMB, DiskSizeMB: p.DiskSizeMB}, Ready: true, Managed: new(false)}, true
@@ -137,9 +134,6 @@ func (a *Agent) templateCatalogList() []TemplateInfo {
 	if snap := a.catalogSnap.Load(); snap != nil {
 		return snap.list
 	}
-	if len(a.templateList) > 0 {
-		return a.templateList
-	}
 	if a.cfg.TemplateID == "" {
 		return nil
 	}
@@ -164,9 +158,6 @@ func (a *Agent) readyTemplates() []string {
 func (a *Agent) anyReadyTemplateFits(fits func(vcpus, memoryMB, diskSizeMB int) bool, baselineCPU, baselineMem, baselineDisk int) bool {
 	if snap := a.catalogSnap.Load(); snap != nil {
 		return readyTemplateFits(snap.list, fits)
-	}
-	if len(a.templateList) > 0 {
-		return readyTemplateFits(a.templateList, fits)
 	}
 	return fits(baselineCPU, baselineMem, baselineDisk)
 }

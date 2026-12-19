@@ -300,13 +300,7 @@ func TestEgressDNSLifecyclePauseResumeHibernateRestoreExpiryAndDelete(t *testing
 	}
 
 	// Set controllable wall clock on agent so expiry is deterministic.
-	var clockMu sync.Mutex
-	now := time.Now().UTC()
-	h.agent.wallNow = func() time.Time {
-		clockMu.Lock()
-		defer clockMu.Unlock()
-		return now
-	}
+	setWallTime(h.agent, time.Now().UTC())
 	h.agent.mu.Lock()
 	h.agent.engine = engine
 	h.agent.egressDNS.listen = loopbackDNSListen
@@ -426,9 +420,7 @@ func TestEgressDNSLifecyclePauseResumeHibernateRestoreExpiryAndDelete(t *testing
 	}
 
 	// 7. Wall-clock expiry immediately refuses DNS locally without invoking root helper!
-	clockMu.Lock()
-	now = domInst.ExpiresAt.Add(time.Second)
-	clockMu.Unlock()
+	setWallTime(h.agent, domInst.ExpiresAt.Add(time.Second))
 	if hdr := sendLoopbackUDP(t, binding2.listener.UDPAddr(), makeDNSQueryBytes(t, 0x1006, "api.example.com")); hdr.ID != 0x1006 || hdr.RCode != dnsmessage.RCodeRefused {
 		t.Fatalf("expired sandbox must REFUSE DNS locally, got %+v", hdr)
 	}
@@ -611,11 +603,7 @@ func TestEgressDNSCacheRespectsLeaseExpiryAndDetach(t *testing.T) {
 		births:                make(map[string]string),
 	}
 
-	h.agent.wallNow = func() time.Time {
-		clockMu.Lock()
-		defer clockMu.Unlock()
-		return now
-	}
+	setWallTime(h.agent, now)
 	h.agent.mu.Lock()
 	h.agent.engine = engine
 	h.agent.egressDNS.listen = loopbackDNSListen
@@ -661,6 +649,7 @@ func TestEgressDNSCacheRespectsLeaseExpiryAndDetach(t *testing.T) {
 	// Advance past half the 10s lease (5s): cache expires before kernel lease, forcing refresh.
 	clockMu.Lock()
 	now = now.Add(6 * time.Second)
+	setWallTime(h.agent, now)
 	clockMu.Unlock()
 	hdr := sendLoopbackUDP(t, binding.listener.UDPAddr(), makeDNSQueryBytes(t, 0x3010, "api.example.com"))
 	if hdr.ID != 0x3010 || hdr.RCode != dnsmessage.RCodeSuccess {

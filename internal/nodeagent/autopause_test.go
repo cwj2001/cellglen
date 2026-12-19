@@ -31,30 +31,9 @@ func autoPauseHarness(t *testing.T, minPort, maxPort int) (*harness, *suspension
 	return h, &suspensionStateEngine{stateEngine: h.engine, paused: map[string]bool{}, freeze: map[string]string{}, pauseACK: map[string]bool{}, completed: map[string]worker.SuspensionIntent{}}
 }
 
-// Move only the journal clock. The actual expiry loop still selects the due
-// rows, revokes active streams and dispatches the native lifecycle operations.
-func setAutoPauseClock(a *Agent, now time.Time) {
-	fn := func() time.Time { return now }
-	a.wallClock.Store(&fn)
-}
-
 func waitAutoPausePhase(t *testing.T, a *Agent, id, want string) core.Instance {
 	t.Helper()
-	limit := time.Now().Add(6 * time.Second)
-	for {
-		a.mu.Lock()
-		i, phase, err := a.journal.instance(id)
-		active := a.active[id]
-		a.mu.Unlock()
-		mustOK(t, err)
-		if phase == want && !active {
-			return i
-		}
-		if time.Now().After(limit) {
-			t.Fatalf("waiting for %s: phase=%s active=%t", want, phase, active)
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+	return waitIdlePhase(t, a, id, want, time.Now().Add(6*time.Second))
 }
 
 func requireAutoPauseDeadline(t *testing.T, a *Agent, i core.Instance, want time.Time) {
@@ -105,7 +84,7 @@ func TestAutoPauseExpiryRevokesBusyStreamAndCyclesAcrossReopen(t *testing.T) {
 	h.agent.mu.Lock()
 	h.agent.active[i.ID] = true
 	h.agent.mu.Unlock()
-	setAutoPauseClock(h.agent, extended.ExpiresAt)
+	setWallTime(h.agent, extended.ExpiresAt)
 	select {
 	case <-guest.canceled:
 	case <-time.After(4 * time.Second):
@@ -153,14 +132,14 @@ func TestAutoPauseExpiryRevokesBusyStreamAndCyclesAcrossReopen(t *testing.T) {
 		t.Fatal("reopen changed the retained lease or auto-pause settings")
 	}
 	now := extended.ExpiresAt.Add(time.Minute)
-	setAutoPauseClock(h.agent, now)
+	setWallTime(h.agent, now)
 	resumed, err := h.agent.Resume(ctx, i.ID, "wake")
 	mustOK(t, err)
 	if !resumed.ExpiresAt.Equal(now.Add(30*time.Second)) || resumed.AccessToken != i.AccessToken || !resumed.CreatedAt.Equal(i.CreatedAt) {
 		t.Fatal("resume did not restore the original window on the same instance")
 	}
 	requireSuspensionEnvdReady(t, s, q, resumed, e.restoreVersion)
-	setAutoPauseClock(h.agent, resumed.ExpiresAt)
+	setWallTime(h.agent, resumed.ExpiresAt)
 	second := waitAutoPausePhase(t, h.agent, i.ID, "hibernated")
 	next, err := h.agent.suspension(i.ID)
 	mustOK(t, err)
@@ -202,19 +181,19 @@ func TestAutoPauseBoundedRetentionAndLegacyExpiry(t *testing.T) {
 			t.Fatal("reopen changed a running instance's lease policy")
 		}
 	}
-	setAutoPauseClock(h.agent, i.ExpiresAt)
+	setWallTime(h.agent, i.ExpiresAt)
 	waitAutoPausePhase(t, h.agent, legacy.ID, "removed")
 	hib := waitAutoPausePhase(t, h.agent, i.ID, "hibernated")
 	if !hib.ExpiresAt.Equal(i.ExpiresAt.Add(2 * time.Second)) {
 		t.Fatal("configured retention not applied")
 	}
-	setAutoPauseClock(h.agent, hib.ExpiresAt.Add(-time.Nanosecond))
+	setWallTime(h.agent, hib.ExpiresAt.Add(-time.Nanosecond))
 	current, err := s.Instance(ctx, i.ID)
 	mustOK(t, err)
 	if current.State != "hibernated" {
 		t.Fatal("lost hibernation before the end of retention")
 	}
-	setAutoPauseClock(h.agent, hib.ExpiresAt)
+	setWallTime(h.agent, hib.ExpiresAt)
 	if woke, _ := h.agent.MaybeWakeForTraffic(ctx, guestproxy.Request{ID: i.ID, Token: i.AccessToken, GuestPort: core.EnvdPort}, i.Owner); woke {
 		t.Fatal("traffic revived a sandbox after retention expired")
 	}
@@ -250,7 +229,7 @@ func TestAutoPauseFailedFreezeExpiresPendingAdmission(t *testing.T) {
 	q.AutoPause = true
 	i, err := s.Create(ctx, q)
 	mustOK(t, err)
-	setAutoPauseClock(h.agent, i.ExpiresAt)
+	setWallTime(h.agent, i.ExpiresAt)
 	select {
 	case <-e.enteredPause:
 	case <-time.After(4 * time.Second):
@@ -273,7 +252,7 @@ func TestAutoPauseFailedFreezeExpiresPendingAdmission(t *testing.T) {
 	if report.Recovered != 0 || len(report.Unknown) != 1 || e.paused[i.ID] || len(e.live) != 1 {
 		t.Fatal("unproven freeze was treated as a suspended VM")
 	}
-	setAutoPauseClock(h.agent, settlement)
+	setWallTime(h.agent, settlement)
 	requireAutoPauseReclaimed(t, h, i.ID)
 	var remaining int
 	mustOK(t, h.agent.journal.db.QueryRow("SELECT (SELECT count(*) FROM deadlines) + (SELECT count(*) FROM binding_ports)").Scan(&remaining))
@@ -295,21 +274,21 @@ func TestAutoPauseResumeSettlement(t *testing.T) {
 			q.AutoPause, q.TimeoutSeconds = true, 30
 			i, err := s.Create(ctx, q)
 			mustOK(t, err)
-			setAutoPauseClock(h.agent, i.ExpiresAt)
+			setWallTime(h.agent, i.ExpiresAt)
 			hib := waitAutoPausePhase(t, h.agent, i.ID, "hibernated")
 			retainedUntil := hib.ExpiresAt
 			requireAutoPauseDeadline(t, h.agent, hib, i.ExpiresAt.Add(30*24*time.Hour))
 
 			// A rollback must not start a new 30-day window either.
 			resumeAt := i.ExpiresAt.Add(time.Hour)
-			setAutoPauseClock(h.agent, resumeAt)
+			setWallTime(h.agent, resumeAt)
 			settleBy := resumeAt.Add(h.agent.autoPauseSettlementWindow())
 			if scenario == "unknown-failure" {
 				e.failRestoreUnknown = true
 				_, err = h.agent.Resume(ctx, i.ID, "wake")
 				requirePending(t, err)
 				requireAutoPauseDeadline(t, h.agent, waitAutoPausePhase(t, h.agent, i.ID, "suspension-pending"), settleBy)
-				setAutoPauseClock(h.agent, settleBy)
+				setWallTime(h.agent, settleBy)
 				requireAutoPauseReclaimed(t, h, i.ID)
 				return
 			}
@@ -324,7 +303,7 @@ func TestAutoPauseResumeSettlement(t *testing.T) {
 				requireAutoPauseDeadline(t, h.agent, waitAutoPausePhase(t, h.agent, i.ID, "suspension-pending"), settleBy)
 				h.stop()
 				s = startSuspensionHarness(t, h, e, true)
-				setAutoPauseClock(h.agent, resumeAt)
+				setWallTime(h.agent, resumeAt)
 				requireAutoPauseDeadline(t, h.agent, waitAutoPausePhase(t, h.agent, i.ID, "hibernated"), retainedUntil)
 			}
 			failed, err := h.agent.Resume(ctx, i.ID, "wake")
@@ -354,7 +333,7 @@ func TestAutoPauseResumeSettlement(t *testing.T) {
 			}
 
 			now := settleBy.Add(time.Second)
-			setAutoPauseClock(h.agent, now)
+			setWallTime(h.agent, now)
 			h.stop()
 			s = startSuspensionHarness(t, h, e, true)
 			// Wait for a real expiry scan, not a sleep or an immediate read.
@@ -362,7 +341,7 @@ func TestAutoPauseResumeSettlement(t *testing.T) {
 			probe.TimeoutSeconds = 1
 			other, err := s.Create(ctx, probe)
 			mustOK(t, err)
-			setAutoPauseClock(h.agent, now)
+			setWallTime(h.agent, now)
 			waitAutoPausePhase(t, h.agent, other.ID, "removed")
 			requireRetained()
 
@@ -395,7 +374,7 @@ func TestAutoPauseResumeSettlement(t *testing.T) {
 			q.AutoPause = true
 			i, err := s.Create(ctx, q)
 			mustOK(t, err)
-			setAutoPauseClock(h.agent, i.ExpiresAt)
+			setWallTime(h.agent, i.ExpiresAt)
 			waitAutoPausePhase(t, h.agent, i.ID, phase)
 
 			_, err = h.agent.Resume(ctx, i.ID, "wake")
@@ -404,12 +383,12 @@ func TestAutoPauseResumeSettlement(t *testing.T) {
 			requireAutoPauseDeadline(t, h.agent, waitAutoPausePhase(t, h.agent, i.ID, "suspension-pending"), settleBy)
 
 			now := i.ExpiresAt.Add(time.Second)
-			setAutoPauseClock(h.agent, now)
+			setWallTime(h.agent, now)
 			if phase == "paused" {
 				_, err := s.Reconcile(ctx, "resume:"+i.ID+":wake")
 				mustOK(t, err)
 				requireAutoPauseDeadline(t, h.agent, waitAutoPausePhase(t, h.agent, i.ID, "suspension-pending"), settleBy)
-				setAutoPauseClock(h.agent, settleBy)
+				setWallTime(h.agent, settleBy)
 				requireAutoPauseReclaimed(t, h, i.ID)
 				return
 			}
@@ -431,14 +410,14 @@ func TestAutoPauseRemoteResumeSettlement(t *testing.T) {
 		q.AutoPause = true
 		i, err := s.Create(ctx, q)
 		mustOK(t, err)
-		setAutoPauseClock(h.agent, i.ExpiresAt)
+		setWallTime(h.agent, i.ExpiresAt)
 		hib := waitAutoPausePhase(t, h.agent, i.ID, "hibernated")
 		ext := s.(SuspensionService)
 		_, err = ext.Suspend(ctx, i.ID, "remote", "publish")
 		mustOK(t, err)
 		requireAutoPauseDeadline(t, h.agent, hib, i.ExpiresAt.Add(30*24*time.Hour))
 		resumeAt := i.ExpiresAt.Add(time.Hour)
-		setAutoPauseClock(h.agent, resumeAt)
+		setWallTime(h.agent, resumeAt)
 		e.mu.Lock()
 		e.failRestoreClean = true
 		e.mu.Unlock()
@@ -457,7 +436,7 @@ func TestAutoPauseRemoteResumeSettlement(t *testing.T) {
 			h.stop()
 			s = startRemoteSuspensionHarness(t, h, e, local)
 			ext = s.(SuspensionService)
-			setAutoPauseClock(h.agent, resumeAt)
+			setWallTime(h.agent, resumeAt)
 			requireAutoPauseDeadline(t, h.agent, waitAutoPausePhase(t, h.agent, i.ID, "remote-hibernated"), hib.ExpiresAt)
 		}
 		_, err = ext.Resume(ctx, i.ID, "wake")
@@ -500,7 +479,7 @@ func TestAutoPauseSnapshotCapacityAndPreCaptureRefusal(t *testing.T) {
 			}
 			e.losePause = scenario == "reconcile-pause"
 			now := i.ExpiresAt
-			setAutoPauseClock(h.agent, now)
+			setWallTime(h.agent, now)
 			if scenario == "fills-after-scan" {
 				// Deliver the task selected before another capture took the slot.
 				out := h.agent.executeExpiryTask(ctx, command{Operation: "hibernate", ID: i.ID, Key: "hibernate:" + i.ID + ":" + apOpID(i.ExpiresAt), expiry: true})
@@ -516,7 +495,7 @@ func TestAutoPauseSnapshotCapacityAndPreCaptureRefusal(t *testing.T) {
 				e.pauseACK[i.ID] = true
 				e.mu.Unlock()
 				now = now.Add(time.Second)
-				setAutoPauseClock(h.agent, now)
+				setWallTime(h.agent, now)
 				report, err := s.Reconcile(ctx, residentExpiryCommand(i.ID, apOpID(i.ExpiresAt)).Key)
 				mustOK(t, err)
 				if report.Recovered != 1 {
@@ -580,7 +559,7 @@ func TestAutoPauseAdmissionAndStaleExpiry(t *testing.T) {
 	}
 	extended, err := s.SetTimeout(ctx, TimeoutRequest{ID: restored.ID, OperationID: "extend", TimeoutSeconds: 7200})
 	mustOK(t, err)
-	setAutoPauseClock(h.agent, restored.ExpiresAt)
+	setWallTime(h.agent, restored.ExpiresAt)
 	stale := command{Operation: "hibernate", ID: restored.ID, Key: "hibernate:" + restored.ID + ":" + apOpID(restored.ExpiresAt), expiry: true}
 	if out := h.agent.execute(ctx, stale); out.Code != "" || out.Pending || out.Instance != nil || e.pauseCalls != 0 {
 		t.Fatal("queued expiry overrode a newer active deadline")
@@ -605,7 +584,7 @@ func TestAutoPauseTrafficAtExpirySurvivesCallerCancellation(t *testing.T) {
 	i, err := s.Create(t.Context(), q)
 	mustOK(t, err)
 	// Race the ticker at the exact boundary; neither path may bypass pause.
-	setAutoPauseClock(h.agent, i.ExpiresAt)
+	setWallTime(h.agent, i.ExpiresAt)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	first := make(chan bool, 1)
@@ -713,7 +692,7 @@ func TestAutoPauseRelayAuthenticatesAndCoalesces(t *testing.T) {
 	q.AutoPause = true
 	i, err := s.Create(ctx, q)
 	mustOK(t, err)
-	setAutoPauseClock(h.agent, i.ExpiresAt)
+	setWallTime(h.agent, i.ExpiresAt)
 	waitAutoPausePhase(t, h.agent, i.ID, "hibernated")
 	for _, tc := range []struct {
 		token      string

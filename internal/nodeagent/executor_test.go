@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/worker"
@@ -62,7 +63,19 @@ func TestLostTemplateCheckpointRetirementRequiresCaptureAuthority(t *testing.T) 
 		changed := capture
 		change(&changed)
 		setCapture(changed)
-		requirePending(t, h.agent.RemoveSnapshot(ctx, snap.ID))
+		// A failed reproof needs only committed evidence, not the writer.
+		writer, err := h.agent.journal.db.Conn(ctx)
+		mustOK(t, err)
+		done := make(chan error, 1)
+		go func() { done <- h.agent.RemoveSnapshot(ctx, snap.ID) }()
+		select {
+		case err := <-done:
+			mustOK(t, writer.Close())
+			requirePending(t, err)
+		case <-time.After(time.Second):
+			writer.Close()
+			t.Fatal("lost-template proof blocked on the journal writer")
+		}
 		mustOK(t, model.ProveCheckpointCapture(ctx, snap, capture.Evidence))
 		_, phase, err := h.agent.journal.snapshot(snap.ID)
 		mustOK(t, err)

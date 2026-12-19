@@ -308,19 +308,7 @@ func TestRemoteTerminalCaptureWithoutAcknowledgementRetiresOnlyOwnedFull(t *test
 						<-time.After(time.Until(original.original.ExpiresAt) + 10*time.Millisecond)
 						// Keep the original four-second observation window anchored
 						// to the accepted expiry, not to fixture setup completion.
-						deadline := expiryDeadline
-						for {
-							h.agent.mu.Lock()
-							_, phase, err := h.agent.journal.instance(original.original.ID)
-							h.agent.mu.Unlock()
-							if err == nil && phase == "removed" {
-								break
-							}
-							if time.Now().After(deadline) {
-								t.Fatal("expiry retained the exact disposable ended-run Full")
-							}
-							time.Sleep(10 * time.Millisecond)
-						}
+						waitIdlePhase(t, h.agent, original.original.ID, "removed", expiryDeadline)
 					} else {
 						mustOK(t, service.Remove(ctx, original.original.ID))
 					}

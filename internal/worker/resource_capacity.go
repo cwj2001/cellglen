@@ -9,17 +9,6 @@ import (
 	"github.com/cwj2001/cellglen/internal/diagnostics"
 )
 
-// prospectiveBudgetLocked returns signed headroom for a new startup. Pending RAM
-// is already committed against the pool, but must also fit observed free memory.
-// A reacquired reservation credits only its existing durable pool charge.
-func (n *NodeResources) prospectiveBudgetLocked(credited int64) (cpuMilli, memoryBytes int64) {
-	return prospectiveBudget(n.frame.freeCPU, n.cpu, n.cfg.MemoryPoolBytes, n.committed, n.frame.memory, n.pending, credited)
-}
-
-func prospectiveBudget(freeCPU, cpu, pool, committed, memory, pending, credited int64) (int64, int64) {
-	return freeCPU - cpu, min(pool-committed+credited, memory-systemReserveBytes-pending)
-}
-
 // capacitySnapshot contains only immutable scalar copies, never sampler maps or
 // claims. The mutex-protected ledger/accounting remains the sole authority.
 // Writers publish coherent mutations before doing further synchronous ledger IO;
@@ -33,7 +22,8 @@ type capacitySnapshot struct {
 	pool                                   int64
 	cadence                                time.Duration
 	epoch                                  string
-	frameUnavailable, ledgerUnavailable    bool
+	frameReason                            string
+	ledgerUnavailable                      bool
 	diskEnabled                            bool
 	diskConfig                             DiskQuotaConfig
 	diskFrame                              diskFrame
@@ -47,10 +37,14 @@ type capacitySnapshot struct {
 	unconsumedDiskInodes                   int64
 }
 
-// publishCapacityLocked is called at accounting/frame/error mutation boundaries
-// under n.mu (or during construction before n escapes). Do not maintain counters
-// here: every value is derived from the admission authority in one cut.
-func (n *NodeResources) publishCapacityLocked() {
+// Pending RAM is already committed against the pool, but must also fit
+// observed free memory. Reacquisition credits only the durable pool charge.
+func (s *capacitySnapshot) prospectiveBudget(credited int64) (cpuMilli, memoryBytes int64) {
+	return s.freeCPU - s.cpu, min(s.pool-s.committed+credited, s.memory-systemReserveBytes-s.pending)
+}
+
+// Derive every value from the admission authority in one cut under n.mu.
+func (n *NodeResources) capacityLocked() capacitySnapshot {
 	s := capacitySnapshot{
 		at: n.frame.at, capacity: n.frame.capacity, freeCPU: n.frame.freeCPU,
 		memory: n.frame.memory, memoryTotal: n.frame.memoryTotal,
@@ -58,8 +52,11 @@ func (n *NodeResources) publishCapacityLocked() {
 		claims: int64(len(n.claims)), waiting: len(n.queue),
 		policy: n.cfg.MemoryPolicy, pool: n.cfg.MemoryPoolBytes,
 		cadence: n.cadence, epoch: n.placementEpoch,
-		frameUnavailable:  n.frame.err != nil || n.frame.reason != "",
+		frameReason:       n.frame.reason,
 		ledgerUnavailable: n.ledgerErr != nil || n.observeLedgerErr != nil,
+	}
+	if n.frame.err != nil {
+		s.frameReason = "node resource observation unavailable"
 	}
 	if n.cfg.Disk != nil {
 		s.diskEnabled = true
@@ -74,6 +71,12 @@ func (n *NodeResources) publishCapacityLocked() {
 		s.unconsumedDiskBytes = n.unconsumedDiskBytes
 		s.unconsumedDiskInodes = n.unconsumedDiskInodes
 	}
+	return s
+}
+
+// Publish at accounting/frame/error mutation boundaries under n.mu or at open.
+func (n *NodeResources) publishCapacityLocked() {
+	s := n.capacityLocked()
 	if previous := n.capacitySnapshot.Load(); previous == nil || *previous != s {
 		next := s
 		n.capacitySnapshot.Store(&next)
@@ -130,7 +133,7 @@ func (n *NodeResources) cachedCapacity(parent context.Context, placement bool) (
 	if cached == nil {
 		return observation, nil
 	}
-	cpu, memory := prospectiveBudget(cached.freeCPU, cached.cpu, cached.pool, cached.committed, cached.memory, cached.pending, 0)
+	cpu, memory := cached.prospectiveBudget(0)
 	s.MemoryPolicy = string(cached.policy)
 	s.MemoryPoolBytes = cached.pool
 	s.CommittedMemoryBytes = cached.committed
@@ -179,7 +182,7 @@ func (n *NodeResources) cachedCapacity(parent context.Context, placement bool) (
 	switch {
 	case cached.at.IsZero():
 		s.Availability, s.ReasonCode = "partial", "resource_missing"
-	case cached.frameUnavailable:
+	case cached.frameReason != "":
 		s.Availability, s.ReasonCode = "partial", "resource_unavailable"
 	case s.Stale:
 		s.Availability, s.ReasonCode = "partial", "resource_stale"

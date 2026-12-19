@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -89,16 +90,25 @@ type startingRun struct {
 }
 type executableIdentity struct{ device, inode uint64 }
 type resourceWaiter struct {
-	ctx            context.Context
-	sid, owner     string
-	cpu, memory    int64
-	declaredMemory int64
-	diskBytes      int64
-	diskInodes     int64
-	done           chan struct{}
-	lease          *StartupClaim
-	err            error
-	deadline       time.Time
+	ctx              context.Context
+	sid, owner       string
+	cpu, memory      int64
+	declaredMemory   int64
+	diskBytes        int64
+	diskInodes       int64
+	guestInodes      int64
+	externalPersist  bool
+	admitted         chan struct{}
+	probe            chan struct{}
+	probing          bool
+	probeCancel      context.CancelFunc
+	waitWriter       bool
+	existingChecked  bool
+	credit, previous residentReservation
+	done             chan struct{}
+	lease            *StartupClaim
+	err              error
+	deadline         time.Time
 }
 
 // result observes cancellation after admission, before transferring the claim.
@@ -122,6 +132,9 @@ type NodeResources struct {
 	placementSequence       atomic.Uint64
 	capacitySnapshot        atomic.Pointer[capacitySnapshot]
 	db                      *sql.DB
+	readDB                  *sql.DB
+	batcher                 SQLiteBatcher
+	inflight                sync.WaitGroup
 	lock                    *os.File
 	reader                  resourceReader
 	cadence                 time.Duration
@@ -129,7 +142,17 @@ type NodeResources struct {
 	queue                   []*resourceWaiter
 	starting                map[string]*startingRun
 	claims                  map[string]*StartupClaim
+	knownResidents          map[string]bool
+	removing                map[string]bool
+	registering             map[RunIdentity]bool
 	committed, pending, cpu int64
+	startupMu               sync.Mutex
+	startupActiveCPU        int64
+	startupCapacity         int64
+	startupQueue            []*startupWaiter
+	diskCommitSeq           uint64
+	diskCommitBytes         int64
+	diskCommitInodes        int64
 	disk                    *diskQuotaResources
 	committedDiskBytes      int64
 	committedDiskInodes     int64
@@ -171,6 +194,126 @@ func (n *NodeResources) StartupMemoryPercent() int { return n.cfg.StartupMemoryP
 
 // StartupOverflow returns the normalized node-authoritative queue policy.
 func (n *NodeResources) StartupOverflow() StartupOverflowConfig { return *n.cfg.StartupOverflow }
+
+// MaxConcurrentStarts is the pipeline limit for one-vCPU starts. The pipeline
+// is independent of the authoritative FIFO for actual resource reservations.
+func (n *NodeResources) MaxConcurrentStarts() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return max(1, int(n.frame.capacity/max(1, n.cfg.StartupCPUMilliPerVCPU)))
+}
+
+type startupWaiter struct {
+	ctx      context.Context
+	cpu      int64
+	deadline time.Time
+	done     chan struct{}
+	err      error
+}
+
+var errResourcesClosed = errors.New("node resource authority closed")
+
+// AcquireStartupSlot bounds planning and admission before any durable claim.
+// Releasing a slot never releases a resident or an actual startup reservation.
+func (n *NodeResources) AcquireStartupSlot(ctx context.Context, cpuMilli int64) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	n.mu.Lock()
+	perCPU := max(1, n.cfg.StartupCPUMilliPerVCPU)
+	policy := *n.cfg.StartupOverflow
+	n.startupMu.Lock()
+	n.startupCapacity = n.frame.capacity
+	n.mu.Unlock()
+	defer n.startupMu.Unlock()
+	select {
+	case <-n.stop:
+		return nil, errResourcesClosed
+	default:
+	}
+	if n.startupCapacity <= 0 {
+		n.startupCapacity = perCPU
+	}
+	demand := min(max(cpuMilli, perCPU), n.startupCapacity)
+	if len(n.startupQueue) == 0 && demand <= n.startupCapacity-n.startupActiveCPU {
+		n.startupActiveCPU += demand
+		return n.startupRelease(demand), nil
+	}
+	if policy.Mode != "queue" || len(n.startupQueue) >= policy.MaxQueued {
+		return nil, ErrResourceUnavailable
+	}
+	w := &startupWaiter{ctx: ctx, cpu: demand, deadline: time.Now().Add(time.Duration(policy.MaxWaitSeconds) * time.Second), done: make(chan struct{})}
+	n.startupQueue = append(n.startupQueue, w)
+	n.startupMu.Unlock()
+	timer := time.NewTimer(time.Until(w.deadline))
+	defer timer.Stop()
+	select {
+	case <-w.done:
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+	n.startupMu.Lock()
+	select {
+	case <-w.done:
+		// The grant or refusal won the race with the timer.
+	default:
+		for i, queued := range n.startupQueue {
+			if queued == w {
+				n.startupQueue = append(n.startupQueue[:i], n.startupQueue[i+1:]...)
+				break
+			}
+		}
+		n.drainStartupLocked()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, ErrResourceUnavailable
+	}
+	if w.err != nil {
+		return nil, w.err
+	}
+	if err := ctx.Err(); err != nil {
+		n.startupActiveCPU -= w.cpu
+		n.drainStartupLocked()
+		return nil, err
+	}
+	return n.startupRelease(w.cpu), nil
+}
+
+func (n *NodeResources) startupRelease(cpu int64) func() {
+	return sync.OnceFunc(func() {
+		n.startupMu.Lock()
+		n.startupActiveCPU -= cpu
+		n.drainStartupLocked()
+		n.startupMu.Unlock()
+	})
+}
+
+func (n *NodeResources) drainStartupLocked() {
+	for len(n.startupQueue) != 0 {
+		w := n.startupQueue[0]
+		select {
+		case <-n.stop:
+			w.err = errResourcesClosed
+		default:
+			w.err = w.ctx.Err()
+			if w.err == nil && !time.Now().Before(w.deadline) {
+				w.err = ErrResourceUnavailable
+			}
+		}
+		if w.err == nil {
+			cpu := min(w.cpu, n.startupCapacity)
+			if cpu > n.startupCapacity-n.startupActiveCPU {
+				return
+			}
+			w.cpu = cpu
+			n.startupActiveCPU += cpu
+		}
+		n.startupQueue[0] = nil
+		n.startupQueue = n.startupQueue[1:]
+		close(w.done)
+	}
+}
 
 func NewNodeResources(c NodeResourceConfig) (*NodeResources, error) {
 	if err := validateRuntimeCPUConfig(c); err != nil {
@@ -418,6 +561,11 @@ func openNodeResources(c NodeResourceConfig, reader resourceReader, cadence time
 	if n.cfg.StartupOverflow == nil {
 		n.cfg.StartupOverflow = &StartupOverflowConfig{Mode: "queue", MaxQueued: int(max(int64(1), min(int64(10000), defaultStartupQueueWaves*(n.frame.capacity/n.cfg.StartupCPUMilliPerVCPU)))), MaxWaitSeconds: 30}
 	}
+	n.readDB, err = OpenSQLiteWALReader(u)
+	if err != nil {
+		db.Close()
+		return fail(err)
+	}
 	n.publishCapacityLocked()
 	go n.observe()
 	opened = true
@@ -456,6 +604,25 @@ func persistentIdentity(db *sql.DB) (string, error) {
 	return identity, nil
 }
 
+func (n *NodeResources) readHandle() *sql.DB {
+	if n.readDB != nil {
+		return n.readDB
+	}
+	return n.db
+}
+
+// Called with mu held. Close takes the same lock before closing stop, so no
+// positive Add can race the shutdown Wait after the last operation finishes.
+func (n *NodeResources) beginWorkLocked() error {
+	select {
+	case <-n.stop:
+		return errResourcesClosed
+	default:
+		n.inflight.Add(1)
+		return nil
+	}
+}
+
 func (n *NodeResources) observe() {
 	defer close(n.stopped)
 	timer := time.NewTicker(n.cadence)
@@ -465,45 +632,74 @@ func (n *NodeResources) observe() {
 		case <-n.stop:
 			return
 		case <-timer.C:
-			n.mu.Lock()
-			n.frame = n.reader.sample(time.Now(), n.starting)
-			var pool, charge int64
-			var probeErr error
-			if err := n.db.QueryRow("SELECT pool,COALESCE((SELECT charged FROM resident LIMIT 1),0) FROM policy WHERE id=1").Scan(&pool, &charge); err != nil {
-				probeErr = err
-			}
-			if probeErr == nil && n.cfg.Disk != nil {
-				var diskPool int64
-				if err := n.db.QueryRow("SELECT pool_bytes FROM disk_policy WHERE id=1").Scan(&diskPool); err != nil {
-					probeErr = err
-				}
-			}
-			n.observeLedgerErr = probeErr
-			n.publishCapacityLocked()
-			n.drainLocked()
-			n.mu.Unlock()
 		}
+		n.mu.Lock()
+		select {
+		case <-n.stop:
+			n.mu.Unlock()
+			return
+		default:
+		}
+		runs := maps.Clone(n.starting)
+		seq, bytes, inodes := n.diskCommitSeq, n.diskCommitBytes, n.diskCommitInodes
+		n.mu.Unlock()
+
+		frame := n.reader.sample(time.Now(), runs)
+		var pool, charge int64
+		probeErr := n.readHandle().QueryRow("SELECT pool,COALESCE((SELECT charged FROM resident LIMIT 1),0) FROM policy WHERE id=1").Scan(&pool, &charge)
+		if probeErr == nil && n.cfg.Disk != nil {
+			probeErr = n.readHandle().QueryRow("SELECT pool_bytes FROM disk_policy WHERE id=1").Scan(&pool)
+		}
+
+		n.mu.Lock()
+		if n.diskCommitSeq != seq {
+			frame.disk.availBytes = max(0, frame.disk.availBytes-(n.diskCommitBytes-bytes))
+			frame.disk.freeInodes = max(0, frame.disk.freeInodes-(n.diskCommitInodes-inodes))
+		}
+		n.frame = frame.withoutDepartedRuns(n.starting, runs)
+		n.observeLedgerErr = probeErr
+		n.publishCapacityLocked()
+		n.drainLocked()
+		n.startupMu.Lock()
+		n.startupCapacity = frame.capacity
+		if n.startupCapacity <= 0 {
+			n.startupCapacity = max(1, n.cfg.StartupCPUMilliPerVCPU)
+		}
+		n.drainStartupLocked()
+		n.startupMu.Unlock()
+		n.mu.Unlock()
 	}
 }
+
 func (n *NodeResources) Close() error {
 	n.closeOnce.Do(func() {
-		close(n.stop)
-		<-n.stopped
 		n.mu.Lock()
-		defer n.mu.Unlock()
+		close(n.stop)
 		for _, w := range n.queue {
-			w.err = errors.New("node resource authority closed")
+			if w.probeCancel != nil {
+				w.probeCancel()
+			}
+			w.err = errResourcesClosed
 			close(w.done)
 		}
 		n.queue = nil
 		n.publishCapacityLocked()
+		n.mu.Unlock()
+		n.startupMu.Lock()
+		n.drainStartupLocked()
+		n.startupMu.Unlock()
+		<-n.stopped
+		n.inflight.Wait()
+		n.mu.Lock()
+		defer n.mu.Unlock()
 		// Close only this reference. IMPORT may retain the same flock OFD in
 		// a child; LOCK_UN here would incorrectly unlock every duplicate.
 		n.ownerClosed = true
+		if n.readDB != nil {
+			n.closeErr = n.readDB.Close()
+		}
 		n.closeErr = errors.Join(n.closeErr, n.closeRuntimeCPU(), n.closeDiskQuota(), n.db.Close(), n.lock.Close())
 	})
-	n.mu.Lock()
-	defer n.mu.Unlock()
 	return n.closeErr
 }
 
@@ -514,18 +710,25 @@ func (n *NodeResources) Acquire(ctx context.Context, sid, owner string, cpu, mem
 	return n.AcquireWithDisk(ctx, sid, owner, cpu, memory, 0, 0)
 }
 
-// AcquireWithDisk atomically reserves startup CPU, forecast RAM, and (when disk
-// quota is enrolled) worst-case private CoW disk bytes and host inodes before
-// any native creation.
-func (n *NodeResources) AcquireWithDisk(ctx context.Context, sid, owner string, cpu, memory, diskBytes, diskInodes int64) (*StartupClaim, error) {
-	return n.acquireWithDisk(ctx, sid, owner, cpu, memory, diskBytes, 0, diskInodes)
+// AcquireWithDisk atomically reserves startup CPU, forecast RAM, rootfs bytes
+// and host inodes. An optional verified guest inode count is persisted with
+// the reservation, without charging it against the host inode pool.
+func (n *NodeResources) AcquireWithDisk(ctx context.Context, sid, owner string, cpu, memory, rootfsBytes, diskInodes int64, guestInodes ...int64) (*StartupClaim, error) {
+	return n.acquireWithDisk(ctx, sid, owner, cpu, memory, rootfsBytes, 0, diskInodes, guestInodes...)
 }
 
 // Only the guest rootfs is geometry-limited. Queue and persist the entire
 // private reservation so overlays compete for the same physical headroom.
-func (n *NodeResources) acquireWithDisk(ctx context.Context, sid, owner string, cpu, memory, rootfsBytes, extraBytes, diskInodes int64) (*StartupClaim, error) {
+func (n *NodeResources) acquireWithDisk(ctx context.Context, sid, owner string, cpu, memory, rootfsBytes, extraBytes, diskInodes int64, guestInodes ...int64) (*StartupClaim, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	var guest int64
+	if len(guestInodes) == 1 {
+		guest = guestInodes[0]
+	}
+	if len(guestInodes) > 1 || guest < 0 || n.cfg.Disk == nil && guest != 0 || n.cfg.Disk != nil && guest > n.cfg.Disk.MaxSandboxInodes {
+		return nil, errors.New("invalid sandbox guest inode demand")
 	}
 	if !identifier.MatchString(sid) || !filepath.IsAbs(owner) || cpu <= 0 || memory <= 0 || rootfsBytes < 0 || extraBytes < 0 || diskInodes < 0 {
 		return nil, errors.New("invalid node resource demand")
@@ -539,6 +742,9 @@ func (n *NodeResources) acquireWithDisk(ctx context.Context, sid, owner string, 
 	}
 	declaredMemory := memory
 	memory = StartupMemoryDemand(memory, n.cfg.StartupMemoryPercent)
+	// An independently leased writer (e.g. ledger maintenance) is not a
+	// group commit. Keep the FIFO head unreserved until that lease returns.
+	waitWriter := n.batcher.writerLeased(n.db)
 	n.mu.Lock()
 	select {
 	case <-n.stop:
@@ -564,7 +770,12 @@ func (n *NodeResources) acquireWithDisk(ctx context.Context, sid, owner string, 
 		n.mu.Unlock()
 		return nil, fmt.Errorf("%w: startup queue full", ErrResourceUnavailable)
 	}
-	w := &resourceWaiter{ctx: ctx, sid: sid, owner: owner, cpu: cpu, memory: memory, declaredMemory: declaredMemory, diskBytes: diskBytes, diskInodes: diskInodes, done: make(chan struct{})}
+	w := &resourceWaiter{
+		ctx: ctx, sid: sid, owner: owner, cpu: cpu, memory: memory, declaredMemory: declaredMemory,
+		diskBytes: diskBytes, diskInodes: diskInodes, guestInodes: guest,
+		externalPersist: true, waitWriter: waitWriter, probe: make(chan struct{}),
+		admitted: make(chan struct{}), done: make(chan struct{}),
+	}
 	if n.cfg.StartupOverflow.Mode == "queue" {
 		w.deadline = time.Now().Add(time.Duration(n.cfg.StartupOverflow.MaxWaitSeconds) * time.Second)
 	}
@@ -572,456 +783,649 @@ func (n *NodeResources) acquireWithDisk(ctx context.Context, sid, owner string, 
 	n.publishCapacityLocked()
 	n.drainLocked()
 	n.mu.Unlock()
+
 	var timeout <-chan time.Time
-	if n.cfg.StartupOverflow.Mode == "queue" {
+	if !w.deadline.IsZero() {
 		timer := time.NewTimer(time.Until(w.deadline))
 		defer timer.Stop()
 		timeout = timer.C
 	}
-	select {
-	case <-w.done:
-		return w.result()
-	case <-timeout:
+	probe := w.probe
+	for {
+		select {
+		case <-w.done:
+			return w.result()
+		case <-w.admitted:
+			return n.persistAdmission(w)
+		case <-probe:
+			probe = nil
+			n.probeReservation(w)
+			continue
+		case <-timeout:
+		case <-ctx.Done():
+		}
 		n.mu.Lock()
-		for j, q := range n.queue {
-			if q == w {
-				n.queue = append(n.queue[:j], n.queue[j+1:]...)
+		for i, queued := range n.queue {
+			if queued == w {
+				n.queue = append(n.queue[:i], n.queue[i+1:]...)
 				n.publishCapacityLocked()
 				n.drainLocked()
 				n.mu.Unlock()
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				return nil, fmt.Errorf("%w: startup queue wait expired", ErrResourceUnavailable)
 			}
 		}
-		// Admission won the race with the deadline; its claim is authoritative.
+		// Admission won the race. Its in-flight reference and tentative
+		// reservation must be settled even if the caller just cancelled.
+		admitted := w.lease != nil
 		n.mu.Unlock()
+		if admitted {
+			return n.persistAdmission(w)
+		}
 		return w.result()
-	case <-ctx.Done():
-		n.mu.Lock()
-		for j, q := range n.queue {
-			if q == w {
-				n.queue = append(n.queue[:j], n.queue[j+1:]...)
-				n.publishCapacityLocked()
-				break
-			}
-		}
-		lease := w.lease
-		n.drainLocked()
-		n.mu.Unlock()
-		if lease != nil {
-			lease.Finish(false, false)
-		}
-		return nil, ctx.Err()
 	}
 }
 
-func (n *NodeResources) drainLocked() {
-	defer n.publishCapacityLocked()
-	for len(n.queue) > 0 {
-		w := n.queue[0]
-		if !w.deadline.IsZero() && !time.Now().Before(w.deadline) {
-			w.err = fmt.Errorf("%w: startup queue wait expired", ErrResourceUnavailable)
-			n.queue = n.queue[1:]
-			n.publishCapacityLocked()
-			close(w.done)
-			continue
+type residentReservation struct {
+	exists                          bool
+	charge                          int64
+	phase, reason                   string
+	diskBytes, diskInodes           int64
+	allocatedBytes, allocatedInodes int64
+	diskPhase, diskReason           string
+}
+
+var (
+	errMemoryGeometry = errors.New("sandbox memory reservation geometry or owner differs")
+	errDiskGeometry   = errors.New("sandbox disk reservation geometry or owner differs")
+	errResidentOwner  = errors.New("node memory reservation owner mismatch")
+)
+
+type residentReader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func (w *resourceWaiter) readReservation(ctx context.Context, db residentReader) (residentReservation, error) {
+	var r residentReservation
+	var bytes int64
+	var owner string
+	err := db.QueryRowContext(ctx, "SELECT bytes,owner,charged,phase,reason FROM resident WHERE sid=?", w.sid).Scan(&bytes, &owner, &r.charge, &r.phase, &r.reason)
+	if errors.Is(err, sql.ErrNoRows) {
+		return r, nil
+	}
+	if err != nil {
+		return r, err
+	}
+	if bytes != w.declaredMemory || owner != w.owner {
+		return r, errMemoryGeometry
+	}
+	r.exists = true
+	if w.diskBytes != 0 {
+		err = db.QueryRowContext(ctx, "SELECT owner,disk_bytes,disk_inodes,allocated_bytes,allocated_inodes,phase,reason FROM disk_resident WHERE sid=?", w.sid).
+			Scan(&owner, &r.diskBytes, &r.diskInodes, &r.allocatedBytes, &r.allocatedInodes, &r.diskPhase, &r.diskReason)
+		if errors.Is(err, sql.ErrNoRows) {
+			return r, errors.New("resident custody missing matching disk quota reservation")
 		}
-		if err := w.ctx.Err(); err != nil {
-			w.err = err
-			n.queue = n.queue[1:]
-			n.publishCapacityLocked()
-			close(w.done)
-			continue
+		if err != nil {
+			return r, err
 		}
-		if w.cpu > n.frame.capacity {
-			w.err = fmt.Errorf("%w: demand exceeds current assigned CPU capacity", ErrResourceUnavailable)
-			n.queue = n.queue[1:]
-			n.publishCapacityLocked()
-			close(w.done)
-			continue
+		if owner != w.owner || r.diskBytes != w.diskBytes || r.diskInodes != w.diskInodes {
+			return r, errDiskGeometry
 		}
-		if _, exists := n.claims[w.sid]; exists {
-			w.err = errors.New("startup claim already active for sandbox")
+	}
+	return r, nil
+}
+
+func (n *NodeResources) reservationErrorLocked(w *resourceWaiter, err error) {
+	w.err = err
+	if err != errMemoryGeometry && err != errDiskGeometry {
+		n.ledgerErr = err
+	}
+}
+
+// Only the head may need existing credit. Its caller performs the probe while
+// it retains its place; no other waiter can spend the same credit.
+func (n *NodeResources) probeReservation(w *resourceWaiter) {
+	n.mu.Lock()
+	if w.err != nil || !w.probing || n.beginWorkLocked() != nil {
+		n.mu.Unlock()
+		return
+	}
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if w.deadline.IsZero() {
+		ctx, cancel = context.WithCancel(w.ctx)
+	} else {
+		ctx, cancel = context.WithDeadline(w.ctx, w.deadline)
+	}
+	w.probeCancel = cancel
+	n.mu.Unlock()
+	defer n.inflight.Done()
+	defer cancel()
+
+	var err error
+	if w.waitWriter {
+		var conn *sql.Conn
+		conn, err = n.db.Conn(ctx)
+		if err == nil {
+			err = conn.Close()
+		}
+	}
+	var r residentReservation
+	if err == nil {
+		r, err = w.readReservation(ctx, n.readHandle())
+	}
+	n.mu.Lock()
+	w.probeCancel = nil
+	w.probing = false
+	if w.err == nil && !w.existingChecked && ctx.Err() == nil {
+		if err != nil {
+			n.reservationErrorLocked(w, err)
 		} else {
-			var bytes, charged int64
-			var owner, phase, reason string
-			err := n.db.QueryRow("SELECT bytes,owner,charged,phase,reason FROM resident WHERE sid=?", w.sid).Scan(&bytes, &owner, &charged, &phase, &reason)
-			existing := err == nil
-			var prevDiskBytes, prevDiskInodes, prevDiskAllocBytes, prevDiskAllocInodes int64
-			var prevDiskPhase, prevDiskReason string
-			var diskRowErr error
-			if err == nil && n.cfg.Disk != nil {
-				var diskOwner string
-				diskRowErr = n.db.QueryRow("SELECT owner,disk_bytes,disk_inodes,allocated_bytes,allocated_inodes,phase,reason FROM disk_resident WHERE sid=?", w.sid).
-					Scan(&diskOwner, &prevDiskBytes, &prevDiskInodes, &prevDiskAllocBytes, &prevDiskAllocInodes, &prevDiskPhase, &prevDiskReason)
-				if diskRowErr != nil {
-					if errors.Is(diskRowErr, sql.ErrNoRows) {
-						err = errors.New("resident custody missing matching disk quota reservation")
-					} else {
-						err = diskRowErr
-					}
-				} else if diskOwner != w.owner || prevDiskBytes != w.diskBytes || prevDiskInodes != w.diskInodes {
-					err = errors.New("sandbox disk reservation geometry or owner differs")
-				}
-			}
-			creditedDiskBytes, creditedDiskInodes := int64(0), int64(0)
-			creditedUnconsumedBytes, creditedUnconsumedInodes := int64(0), int64(0)
-			if existing && n.cfg.Disk != nil && err == nil {
-				creditedDiskBytes = prevDiskBytes
-				creditedDiskInodes = prevDiskInodes
-				creditedUnconsumedBytes = prevDiskBytes - prevDiskAllocBytes
-				creditedUnconsumedInodes = prevDiskInodes - prevDiskAllocInodes
-			}
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				w.err = err
-				if diskRowErr != nil || !strings.Contains(err.Error(), "geometry or owner differs") {
-					n.ledgerErr = err
-				}
-			} else if existing && (bytes != w.declaredMemory || owner != w.owner) {
-				w.err = errors.New("sandbox memory reservation geometry or owner differs")
-			} else if w.memory-charged > n.cfg.MemoryPoolBytes-n.committed {
-				w.err = fmt.Errorf("%w: resident maximum RAM commitments fill assigned pool", ErrResourceUnavailable)
-			} else if n.cfg.Disk != nil && w.diskBytes-creditedDiskBytes > saturatingSub(n.cfg.Disk.PoolBytes, n.committedDiskBytes) {
-				w.err = fmt.Errorf("%w: resident disk commitments fill assigned pool", ErrResourceUnavailable)
-			} else if n.cfg.Disk != nil && w.diskInodes-creditedDiskInodes > saturatingSub(n.cfg.Disk.InodePool, n.committedDiskInodes) {
-				w.err = fmt.Errorf("%w: resident host inode commitments fill assigned pool", ErrResourceUnavailable)
-			} else if n.cfg.Disk != nil && n.frame.disk.observed && diskLimitShrank(n.cfg.Disk, n.frame.disk) {
-				w.err = fmt.Errorf("%w: assigned disk or inode limit shrank below persisted pool", ErrResourceUnavailable)
-			} else if n.cfg.Disk != nil && n.frame.disk.observed && diskStateReserveLow(n.cfg.Disk, n.frame.disk) {
-				w.err = fmt.Errorf("%w: state filesystem below disk recovery reserve", ErrResourceUnavailable)
-			} else if n.cfg.Disk != nil && n.frame.disk.observed && func() bool {
-				ab, ai := prospectiveDiskBudget(n.cfg.Disk, n.frame.disk, n.committedDiskBytes, n.committedDiskInodes, n.unconsumedDiskBytes, n.unconsumedDiskInodes, creditedDiskBytes, creditedUnconsumedBytes, creditedDiskInodes, creditedUnconsumedInodes)
-				return w.diskBytes > ab || w.diskInodes > ai
-			}() {
-				w.err = fmt.Errorf("%w: insufficient physical disk byte or inode headroom", ErrResourceUnavailable)
-			} else if !w.deadline.IsZero() && !time.Now().Before(w.deadline) {
-				w.err = fmt.Errorf("%w: startup queue wait expired", ErrResourceUnavailable)
-			} else if !n.admissionWithDiskLocked(w.cpu, w.memory, charged, w.diskBytes, w.diskInodes, creditedDiskBytes, creditedUnconsumedBytes, creditedDiskInodes, creditedUnconsumedInodes).Accepting {
-				return
-			} else {
-				tx, txErr := n.db.Begin()
-				if txErr != nil {
-					err = txErr
-				} else {
-					if !existing {
-						_, err = tx.Exec("INSERT INTO resident(sid,bytes,charged,phase,owner) VALUES(?,?,?,'reserved',?)", w.sid, w.declaredMemory, w.memory, w.owner)
-						if err == nil && n.cfg.Disk != nil {
-							_, err = tx.Exec("INSERT INTO disk_resident(sid,owner,disk_bytes,disk_inodes,allocated_bytes,allocated_inodes,guest_inodes,phase,reason) VALUES(?,?,?,?,0,0,0,'reserved','')", w.sid, w.owner, w.diskBytes, w.diskInodes)
-						}
-					} else {
-						_, err = tx.Exec("UPDATE resident SET charged=?,phase='reserved',reason='' WHERE sid=?", w.memory, w.sid)
-						if err == nil && n.cfg.Disk != nil {
-							_, err = tx.Exec("UPDATE disk_resident SET phase='reserved',reason='' WHERE sid=?", w.sid)
-						}
-					}
-					if err == nil {
-						err = tx.Commit()
-					} else {
-						_ = tx.Rollback()
-					}
-				}
+			w.credit, w.existingChecked = r, true
+		}
+	}
+	n.drainLocked()
+	n.mu.Unlock()
+}
+
+func (n *NodeResources) hardLimitLocked(w *resourceWaiter) error {
+	r := w.credit
+	if w.memory-r.charge > n.cfg.MemoryPoolBytes-n.committed {
+		return fmt.Errorf("%w: resident maximum RAM commitments fill assigned pool", ErrResourceUnavailable)
+	}
+	cfg, df := n.cfg.Disk, n.frame.disk
+	if cfg == nil {
+		return nil
+	}
+	if w.diskBytes-r.diskBytes > saturatingSub(cfg.PoolBytes, n.committedDiskBytes) {
+		return fmt.Errorf("%w: resident disk commitments fill assigned pool", ErrResourceUnavailable)
+	}
+	if w.diskInodes-r.diskInodes > saturatingSub(cfg.InodePool, n.committedDiskInodes) {
+		return fmt.Errorf("%w: resident host inode commitments fill assigned pool", ErrResourceUnavailable)
+	}
+	if df.observed {
+		if diskLimitShrank(cfg, df) {
+			return fmt.Errorf("%w: assigned disk or inode limit shrank below persisted pool", ErrResourceUnavailable)
+		}
+		if diskStateReserveLow(cfg, df) {
+			return fmt.Errorf("%w: state filesystem below disk recovery reserve", ErrResourceUnavailable)
+		}
+		ab, ai := prospectiveDiskBudget(cfg, df, n.committedDiskBytes, n.committedDiskInodes, n.unconsumedDiskBytes, n.unconsumedDiskInodes, r.diskBytes, r.diskBytes-r.allocatedBytes, r.diskInodes, r.diskInodes-r.allocatedInodes)
+		if w.diskBytes > ab || w.diskInodes > ai {
+			return fmt.Errorf("%w: insufficient physical disk byte or inode headroom", ErrResourceUnavailable)
+		}
+	}
+	return nil
+}
+
+func (n *NodeResources) drainLocked() {
+	for len(n.queue) != 0 {
+		w := n.queue[0]
+		switch {
+		case w.err != nil:
+		case !w.deadline.IsZero() && !time.Now().Before(w.deadline):
+			w.err = fmt.Errorf("%w: startup queue wait expired", ErrResourceUnavailable)
+		case w.ctx.Err() != nil:
+			w.err = w.ctx.Err()
+		case w.cpu > n.frame.capacity:
+			w.err = fmt.Errorf("%w: demand exceeds current assigned CPU capacity", ErrResourceUnavailable)
+		case n.claims[w.sid] != nil || n.removing[w.sid]:
+			w.err = errors.New("startup claim already active for sandbox")
+		case w.probing:
+			return
+		default:
+			if !w.externalPersist {
+				// Synchronous internal waiters have no caller to run a probe.
+				r, err := w.readReservation(w.ctx, n.db)
 				if err != nil {
-					w.err = err
-					n.ledgerErr = err
-				} else {
-					n.committed += w.memory - charged
-					if n.cfg.Disk != nil {
-						if !existing {
-							n.committedDiskBytes = saturatingAdd(n.committedDiskBytes, w.diskBytes)
-							n.committedDiskInodes = saturatingAdd(n.committedDiskInodes, w.diskInodes)
-							n.unconsumedDiskBytes = saturatingAdd(n.unconsumedDiskBytes, w.diskBytes)
-							n.unconsumedDiskInodes = saturatingAdd(n.unconsumedDiskInodes, w.diskInodes)
-						}
-						n.pendingDiskBytes = saturatingAdd(n.pendingDiskBytes, w.diskBytes)
-						n.pendingDiskInodes = saturatingAdd(n.pendingDiskInodes, w.diskInodes)
-					}
-					claim := &StartupClaim{
-						node: n, sid: w.sid, cpu: w.cpu, memory: w.memory,
-						diskBytes: w.diskBytes, diskInodes: w.diskInodes,
-						newReservation: !existing, previousCharge: charged, previousPhase: phase, previousReason: reason,
-						previousDiskBytes: prevDiskBytes, previousDiskInodes: prevDiskInodes,
-						previousDiskAllocatedBytes: prevDiskAllocBytes, previousDiskAllocatedInodes: prevDiskAllocInodes,
-						previousDiskPhase: prevDiskPhase, previousDiskReason: prevDiskReason,
-					}
-					n.claims[w.sid] = claim
-					n.cpu += w.cpu
-					n.pending += w.memory
-					w.lease = claim
+					n.reservationErrorLocked(w, err)
+					break
 				}
+				w.credit, w.existingChecked = r, true
+			}
+			limit := n.hardLimitLocked(w)
+			if !w.existingChecked && (limit != nil || n.knownResidents[w.sid] || w.waitWriter) {
+				w.probing = true
+				close(w.probe)
+				return
+			}
+			if limit != nil {
+				w.err = limit
+				break
+			}
+			r := w.credit
+			// Grants use live accounting, including any changes not yet published.
+			current := n.capacityLocked()
+			if !n.admissionWithDisk(&current, w.cpu, w.memory, w.diskBytes, w.diskInodes, &r).Accepting {
+				return
+			}
+			if w.externalPersist {
+				if w.err = n.beginWorkLocked(); w.err != nil {
+					break
+				}
+			} else if err := singleTransaction(context.Background(), n.db, w.persist); err != nil {
+				n.reservationErrorLocked(w, err)
+				break
+			}
+			c := &StartupClaim{node: n, sid: w.sid, cpu: w.cpu, memory: w.memory, diskBytes: w.diskBytes, diskInodes: w.diskInodes, guestInodes: w.guestInodes}
+			w.lease, n.claims[w.sid] = c, c
+			n.cpu += w.cpu
+			n.pending += w.memory
+			n.pendingDiskBytes += w.diskBytes
+			n.pendingDiskInodes += w.diskInodes
+			// Do not free any excess old charge until the replacement commits.
+			n.adjustCommitmentLocked(max(0, w.memory-r.charge), w.diskBytes-r.diskBytes, w.diskInodes-r.diskInodes, 0, 0)
+			if !w.externalPersist {
+				n.acceptReservationLocked(w)
 			}
 		}
+		n.queue[0] = nil
 		n.queue = n.queue[1:]
 		n.publishCapacityLocked()
-		close(w.done)
+		if w.externalPersist && w.lease != nil {
+			close(w.admitted)
+		} else {
+			close(w.done)
+		}
 	}
+}
+
+func (w *resourceWaiter) persist(tx *sql.Tx) error {
+	r, err := w.readReservation(context.Background(), tx)
+	if err != nil {
+		return err
+	}
+	if !r.exists {
+		_, err = tx.Exec("INSERT INTO resident(sid,bytes,charged,phase,owner) VALUES(?,?,?,'reserved',?)", w.sid, w.declaredMemory, w.memory, w.owner)
+		if err == nil && w.diskBytes != 0 {
+			_, err = tx.Exec("INSERT INTO disk_resident(sid,owner,disk_bytes,disk_inodes,allocated_bytes,allocated_inodes,guest_inodes,phase,reason) VALUES(?,?,?,?,0,0,?,'reserved','')", w.sid, w.owner, w.diskBytes, w.diskInodes, w.guestInodes)
+		}
+	} else {
+		_, err = tx.Exec("UPDATE resident SET charged=?,phase='reserved',reason='' WHERE sid=?", w.memory, w.sid)
+		if err == nil && w.diskBytes != 0 {
+			_, err = tx.Exec("UPDATE disk_resident SET phase='reserved',reason='',guest_inodes=COALESCE(NULLIF(?,0),guest_inodes) WHERE sid=?", w.guestInodes, w.sid)
+		}
+	}
+	w.previous = r
+	return err
+}
+
+func (n *NodeResources) adjustCommitmentLocked(memory, bytes, inodes, allocatedBytes, allocatedInodes int64) {
+	n.committed += memory
+	n.committedDiskBytes = saturatingAdd(n.committedDiskBytes, bytes)
+	n.committedDiskInodes = saturatingAdd(n.committedDiskInodes, inodes)
+	n.unconsumedDiskBytes = saturatingAdd(n.unconsumedDiskBytes, bytes-allocatedBytes)
+	n.unconsumedDiskInodes = saturatingAdd(n.unconsumedDiskInodes, inodes-allocatedInodes)
+}
+
+func (n *NodeResources) acceptReservationLocked(w *resourceWaiter) {
+	r, credit := w.previous, w.credit
+	// A previously unseen durable row may have been charged at open. Existing
+	// disk allocations remain unchanged and are never forecast a second time.
+	n.adjustCommitmentLocked(min(w.memory, credit.charge)-r.charge, credit.diskBytes-r.diskBytes, credit.diskInodes-r.diskInodes, 0, 0)
+	w.lease.previous, w.lease.newReservation = r, !r.exists
+	if n.knownResidents == nil {
+		n.knownResidents = make(map[string]bool)
+	}
+	n.knownResidents[w.sid] = true
+}
+
+func (n *NodeResources) persistAdmission(w *resourceWaiter) (*StartupClaim, error) {
+	defer n.inflight.Done()
+	err := n.batcher.Do(context.Background(), n.db, w.persist)
+	n.mu.Lock()
+	if err != nil {
+		delete(n.claims, w.sid)
+		n.releasePendingLocked(w.lease)
+		r := w.credit
+		n.adjustCommitmentLocked(min(0, r.charge-w.memory), r.diskBytes-w.diskBytes, r.diskInodes-w.diskInodes, 0, 0)
+		n.reservationErrorLocked(w, err)
+	} else {
+		n.acceptReservationLocked(w)
+	}
+	n.publishCapacityLocked()
+	n.drainLocked()
+	n.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if err := w.ctx.Err(); err != nil {
+		// Still protected by the admission's in-flight reference, even if
+		// shutdown has begun. No caller has observed this claim yet.
+		n.mu.Lock()
+		_ = w.lease.finishLocked(false, false)
+		return nil, err
+	}
+	return w.lease, nil
 }
 
 // StartupClaim is one exact-once startup lease, including guest init/storage/health.
 type StartupClaim struct {
-	node                        *NodeResources
-	sid                         string
-	cpu, memory                 int64
-	diskBytes, diskInodes       int64
-	newReservation              bool
-	previousCharge              int64
-	previousPhase               string
-	previousReason              string
-	previousDiskBytes           int64
-	previousDiskInodes          int64
-	previousDiskAllocatedBytes  int64
-	previousDiskAllocatedInodes int64
-	previousDiskPhase           string
-	previousDiskReason          string
-	nativeIntent                bool
-	finished                    bool
-	startAttempted              bool
-	runtimeCPUUnknown           bool
-	runtimeCPUOperation         string
+	// Serialize operations on this claim only, including Finish versus Start.
+	// Never acquire opMu while holding NodeResources.mu.
+	opMu                            sync.Mutex
+	node                            *NodeResources
+	sid                             string
+	cpu, memory                     int64
+	diskBytes, diskInodes           int64
+	guestInodes, pendingGuestInodes int64
+	newReservation                  bool
+	previous                        residentReservation
+	nativeIntent                    bool
+	finished                        bool
+	startAttempted                  bool
+	runtimeCPUUnknown               bool
+	runtimeCPUOperation             string
+}
+
+// On success the caller owns both locks. Drop node.mu before any I/O and
+// retain the per-claim lock and shutdown reference until endOperation.
+func (c *StartupClaim) lockOperation() error {
+	c.opMu.Lock()
+	n := c.node
+	n.mu.Lock()
+	if err := n.beginWorkLocked(); err != nil {
+		n.mu.Unlock()
+		c.opMu.Unlock()
+		return err
+	}
+	return nil
+}
+
+func (c *StartupClaim) endOperation() {
+	c.node.inflight.Done()
+	c.opMu.Unlock()
+}
+
+var errPreviousRun = errors.New("previous native run absence unproven before new mutation intent")
+
+func (c *StartupClaim) previousRunEnded(db residentReader) error {
+	if c.newReservation {
+		return nil
+	}
+	var previous RunIdentity
+	if err := db.QueryRowContext(context.Background(), "SELECT pid,start_ticks,uid FROM resident WHERE sid=?", c.sid).Scan(&previous.PID, &previous.StartTicks, &previous.UID); err != nil {
+		return err
+	}
+	if acceptedRunState(previous) != "run-ended" {
+		return errPreviousRun
+	}
+	return nil
 }
 
 // BeginNative durably records mutation intent before invoking a native creator.
 // It is not an ownership ACK. A previous ended run cannot prove this attempt absent.
 func (c *StartupClaim) BeginNative() error {
+	if err := c.lockOperation(); err != nil {
+		return err
+	}
+	defer c.endOperation()
 	n := c.node
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	defer n.publishCapacityLocked()
 	if c.finished || c.nativeIntent {
+		n.mu.Unlock()
 		return errors.New("startup native intent already entered or finished")
 	}
-	if !c.newReservation {
-		var previous RunIdentity
-		if err := n.db.QueryRow("SELECT pid,start_ticks,uid FROM resident WHERE sid=?", c.sid).Scan(&previous.PID, &previous.StartTicks, &previous.UID); err != nil {
-			n.ledgerErr = err
-			return err
-		}
-		if acceptedRunState(previous) != "run-ended" {
-			return errors.New("previous native run absence unproven before new mutation intent")
-		}
-	}
+	n.mu.Unlock()
+	var err error
 	if n.runtimeCPU != nil {
-		return c.beginRuntimeCPUNativeLocked()
-	}
-	tx, err := n.db.Begin()
-	if err != nil {
-		n.ledgerErr = err
-		return err
-	}
-	if _, err = tx.Exec("UPDATE resident SET phase='native-starting',reason='native-startup-identity-pending',pid=0,start_ticks=0,uid=0,exe_dev=0,exe_ino=0 WHERE sid=?", c.sid); err != nil {
-		_ = tx.Rollback()
-		n.ledgerErr = err
-		return err
-	}
-	if n.cfg.Disk != nil {
-		if _, err = tx.Exec("UPDATE disk_resident SET phase='native-starting',reason='native-startup-identity-pending' WHERE sid=?", c.sid); err != nil {
-			_ = tx.Rollback()
-			n.ledgerErr = err
-			return err
+		if err = c.previousRunEnded(n.readHandle()); err == nil {
+			err = c.beginRuntimeCPUNative()
 		}
+	} else {
+		err = n.batcher.Do(context.Background(), n.db, func(tx *sql.Tx) error {
+			if err := c.previousRunEnded(tx); err != nil {
+				return err
+			}
+			_, err := tx.Exec("UPDATE resident SET phase='native-starting',reason='native-startup-identity-pending',pid=0,start_ticks=0,uid=0,exe_dev=0,exe_ino=0 WHERE sid=?", c.sid)
+			if err == nil && n.cfg.Disk != nil {
+				_, err = tx.Exec("UPDATE disk_resident SET phase='native-starting',reason='native-startup-identity-pending',guest_inodes=COALESCE(NULLIF(?,0),guest_inodes) WHERE sid=?", c.pendingGuestInodes, c.sid)
+			}
+			return err
+		})
 	}
-	if err = tx.Commit(); err != nil {
+	n.mu.Lock()
+	if err == nil {
+		c.nativeIntent = true
+		c.pendingGuestInodes = 0
+	} else if err != errPreviousRun {
 		n.ledgerErr = err
-		return err
 	}
-	c.nativeIntent = true
-	return nil
+	n.publishCapacityLocked()
+	n.mu.Unlock()
+	return err
 }
 
-func (c *StartupClaim) Register(run RunIdentity, executable string) error {
+func (c *StartupClaim) registrationErrorLocked(run RunIdentity) error {
 	n := c.node
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	defer n.publishCapacityLocked()
 	if c.finished {
 		return errors.New("startup claim already finished")
 	}
 	if !c.nativeIntent {
 		return errors.New("native run registration requires prior durable startup intent")
 	}
-	if _, registered := n.starting[c.sid]; registered {
+	if n.starting[c.sid] != nil {
 		return errors.New("startup run identity already registered")
+	}
+	if n.registering[run] {
+		return errors.New("accepted native run is already bound to another startup")
 	}
 	for _, existing := range n.starting {
 		if existing.identity == run {
 			return errors.New("accepted native run is already bound to another startup")
 		}
 	}
+	return nil
+}
+
+func (c *StartupClaim) Register(run RunIdentity, executable string) error {
+	if err := c.lockOperation(); err != nil {
+		return err
+	}
+	defer c.endOperation()
+	n := c.node
+	if err := c.registrationErrorLocked(run); err != nil {
+		n.mu.Unlock()
+		return err
+	}
+	// Reserve identity, but don't give it any sampled CPU credit until durable.
+	if n.registering == nil {
+		n.registering = make(map[RunIdentity]bool)
+	}
+	n.registering[run] = true
+	var ownedRun *RuntimeCPURun
+	if n.runtimeCPU != nil {
+		ownedRun = n.runtimeCPU.runs[c.sid]
+	}
+	n.mu.Unlock()
+
 	var proof executableIdentity
 	var err error
 	if n.runtimeCPU != nil {
-		proof, err = c.validateRuntimeCPURegistrationLocked(run, executable)
+		proof, err = c.validateRuntimeCPURegistration(run, executable, ownedRun)
 	} else {
 		proof, err = n.reader.validate(run, executable)
 	}
-	if err != nil {
-		return err
+	validated := err == nil
+	if validated {
+		err = n.batcher.Do(context.Background(), n.db, func(tx *sql.Tx) error {
+			_, err := tx.Exec("UPDATE resident SET pid=?,start_ticks=?,uid=?,exe_dev=?,exe_ino=? WHERE sid=?", run.PID, run.StartTicks, run.UID, proof.device, proof.inode, c.sid)
+			return err
+		})
 	}
-	if _, err = n.db.Exec("UPDATE resident SET pid=?,start_ticks=?,uid=?,exe_dev=?,exe_ino=? WHERE sid=?", run.PID, run.StartTicks, run.UID, proof.device, proof.inode, c.sid); err != nil {
+	n.mu.Lock()
+	delete(n.registering, run)
+	if err == nil {
+		err = c.registrationErrorLocked(run)
+	}
+	if err == nil {
+		n.starting[c.sid] = &startingRun{identity: run, executable: executable, runtimeCPU: ownedRun}
+	} else if validated {
 		n.ledgerErr = err
-		if n.runtimeCPU != nil {
-			c.runtimeCPUUnknown = true
-			return n.runtimeCPUUnknownLocked(c.sid, err)
-		}
-		return err
 	}
-	starting := &startingRun{identity: run, executable: executable}
-	if n.runtimeCPU != nil {
-		starting.runtimeCPU = n.runtimeCPU.runs[c.sid]
+	n.publishCapacityLocked()
+	n.mu.Unlock()
+	if err != nil && n.runtimeCPU != nil {
+		return c.unknownRuntimeCPU(err)
 	}
-	n.starting[c.sid] = starting
-	return nil
+	return err
+}
+
+func (n *NodeResources) releasePendingLocked(c *StartupClaim) {
+	n.cpu -= c.cpu
+	n.pending -= c.memory
+	n.pendingDiskBytes -= c.diskBytes
+	n.pendingDiskInodes -= c.diskInodes
 }
 
 // Finish releases startup CPU. Unknown cleanup keeps RAM; only a successful
 // measured-headroom startup relinquishes its future RAM commitment.
 func (c *StartupClaim) Finish(owned, ready bool) error {
+	if err := c.lockOperation(); err != nil {
+		return err
+	}
+	defer c.endOperation()
+	return c.finishLocked(owned, ready)
+}
+
+// finishLocked consumes the resource lock and returns with it unlocked.
+func (c *StartupClaim) finishLocked(owned, ready bool) error {
 	n := c.node
-	n.mu.Lock()
-	defer n.mu.Unlock()
 	if c.finished {
+		n.mu.Unlock()
 		return nil
 	}
 	c.finished = true
-	// Remove subtraction membership before freeing forecast CPU: the departing
-	// guest becomes background in the same last-observed frame, without an idle gap.
 	delete(n.starting, c.sid)
-	if n.frame.current != nil && n.frame.err == nil {
+	if n.frame.current != nil {
 		if _, credited := n.frame.current.runs[c.sid]; credited {
-			delete(n.frame.current.runs, c.sid)
-			n.frame = cpuHeadroom(n.frame, n.frame.current, n.frame.previous, n.frame.physicalCapacity)
+			n.frame = n.frame.withoutDepartedRuns(n.starting, nil)
 		}
 	}
-	delete(n.claims, c.sid)
-	n.cpu -= c.cpu
-	n.pending -= c.memory
-	if n.cfg.Disk != nil {
-		n.pendingDiskBytes = saturatingSub(n.pendingDiskBytes, c.diskBytes)
-		n.pendingDiskInodes = saturatingSub(n.pendingDiskInodes, c.diskInodes)
-	}
+	n.releasePendingLocked(c)
+	// Keep claims[sid] as the exclusion token until durable settlement.
 	n.publishCapacityLocked()
-	var err error
+	n.mu.Unlock()
+
 	if c.runtimeCPUUnknown {
 		owned, ready = true, false
 	}
 	retain := owned || c.nativeIntent
-	if !retain && c.newReservation {
-		err = n.removeLocked(c.sid)
+	remove := !retain && c.newReservation
+	var removed residentReservation
+	var chargeDelta int64
+	var err error
+	if remove {
+		removed, err = n.removeResident(c.sid, "")
 	} else {
-		charged := c.memory
-		phase := "unknown"
-		reason := "startup-cleanup-pending"
-		diskPhase := "unknown"
-		diskReason := "startup-cleanup-pending"
+		charge, phase, reason := c.memory, "unknown", "startup-cleanup-pending"
 		if ready {
-			phase = "resident"
-			reason = ""
-			diskPhase = "resident"
-			diskReason = ""
+			phase, reason = "resident", ""
 			if n.cfg.MemoryPolicy == MeasuredHeadroom {
-				charged = 0
+				charge = 0
 			}
 		}
+		diskPhase, diskReason := phase, reason
 		if !retain {
-			charged = c.previousCharge
-			phase = c.previousPhase
-			reason = c.previousReason
-			diskPhase = c.previousDiskPhase
-			diskReason = c.previousDiskReason
+			charge, phase, reason = c.previous.charge, c.previous.phase, c.previous.reason
+			diskPhase, diskReason = c.previous.diskPhase, c.previous.diskReason
 		}
-		// Cleanup may already have proven absence and removed the row.
-		var declaredMemory, oldCharge int64
-		err = n.db.QueryRow("SELECT bytes,charged FROM resident WHERE sid=?", c.sid).Scan(&declaredMemory, &oldCharge)
-		if errors.Is(err, sql.ErrNoRows) {
-			err = nil
-		} else if err == nil {
+		err = n.batcher.Do(context.Background(), n.db, func(tx *sql.Tx) error {
+			var declared, old int64
+			err := tx.QueryRow("SELECT bytes,charged FROM resident WHERE sid=?", c.sid).Scan(&declared, &old)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
 			if c.runtimeCPUUnknown {
-				// RuntimeCPU custody uncertainty is not a healthy startup window.
-				// Keep its conservative full charge even when startup used a forecast.
-				charged = declaredMemory
+				charge = declared
 			}
-			tx, txErr := n.db.Begin()
-			if txErr != nil {
-				err = txErr
-			} else {
-				_, err = tx.Exec("UPDATE resident SET phase=?,charged=?,reason=? WHERE sid=?", phase, charged, reason, c.sid)
-				if err == nil && n.cfg.Disk != nil {
-					if diskPhase == "" {
-						diskPhase = phase
-					}
-					_, err = tx.Exec("UPDATE disk_resident SET phase=?,reason=? WHERE sid=?", diskPhase, diskReason, c.sid)
-				}
-				if err == nil {
-					err = tx.Commit()
-				} else {
-					_ = tx.Rollback()
-				}
+			chargeDelta = charge - old
+			_, err = tx.Exec("UPDATE resident SET phase=?,charged=?,reason=? WHERE sid=?", phase, charge, reason, c.sid)
+			if err == nil && n.cfg.Disk != nil {
+				_, err = tx.Exec("UPDATE disk_resident SET phase=?,reason=?,guest_inodes=COALESCE(NULLIF(?,0),guest_inodes) WHERE sid=?", diskPhase, diskReason, c.pendingGuestInodes, c.sid)
 			}
-			if err == nil {
-				n.committed += charged - oldCharge
-			}
-		}
+			return err
+		})
 	}
+	n.mu.Lock()
+	delete(n.claims, c.sid)
 	if err != nil {
 		n.ledgerErr = err
+	} else if remove {
+		n.forgetResidentLocked(c.sid, removed)
+	} else {
+		n.committed += chargeDelta
 	}
 	n.publishCapacityLocked()
 	n.drainLocked()
+	n.mu.Unlock()
 	return err
 }
-func (n *NodeResources) removeLocked(sid string) error {
-	defer n.publishCapacityLocked()
-	if err := n.retireRuntimeCPURunLocked(sid); err != nil {
-		return err
-	}
-	var bytes int64
-	err := n.db.QueryRow("SELECT charged FROM resident WHERE sid=?", sid).Scan(&bytes)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		n.ledgerErr = err
-		return err
-	}
-	var diskBytes, diskInodes, allocBytes, allocInodes int64
-	hasDiskRow := false
-	if n.cfg.Disk != nil {
-		dErr := n.db.QueryRow("SELECT disk_bytes,disk_inodes,allocated_bytes,allocated_inodes FROM disk_resident WHERE sid=?", sid).
-			Scan(&diskBytes, &diskInodes, &allocBytes, &allocInodes)
-		if dErr == nil {
-			hasDiskRow = true
-		} else if !errors.Is(dErr, sql.ErrNoRows) {
-			n.ledgerErr = dErr
-			return dErr
+
+// The caller owns either a claim or a removal guard for this SID. Authenticate
+// the owner before retiring a group, then read the exact debits and delete in
+// the same transaction. An empty owner denotes the claim's own reservation.
+func (n *NodeResources) removeResident(sid, owner string) (residentReservation, error) {
+	var r residentReservation
+	if n.runtimeCPU != nil {
+		if owner != "" {
+			var actual string
+			err := n.readHandle().QueryRow("SELECT owner FROM resident WHERE sid=?", sid).Scan(&actual)
+			if errors.Is(err, sql.ErrNoRows) {
+				return r, nil
+			}
+			if err != nil {
+				return r, err
+			}
+			if actual != owner {
+				return r, errResidentOwner
+			}
+		}
+		if err := n.retireRuntimeCPURun(sid); err != nil {
+			return r, err
 		}
 	}
-	tx, err := n.db.Begin()
-	if err != nil {
-		n.ledgerErr = err
-		return err
-	}
-	if hasDiskRow {
-		if _, err = tx.Exec("DELETE FROM disk_resident WHERE sid=?", sid); err != nil {
-			_ = tx.Rollback()
-			n.ledgerErr = err
+	err := n.batcher.Do(context.Background(), n.db, func(tx *sql.Tx) error {
+		var actual string
+		err := tx.QueryRow("SELECT owner,charged FROM resident WHERE sid=?", sid).Scan(&actual, &r.charge)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
 			return err
 		}
-	}
-	if _, err = tx.Exec("DELETE FROM resident WHERE sid=?", sid); err != nil {
-		_ = tx.Rollback()
-		n.ledgerErr = err
+		if owner != "" && actual != owner {
+			return errResidentOwner
+		}
+		if n.cfg.Disk != nil {
+			err = tx.QueryRow("SELECT disk_bytes,disk_inodes,allocated_bytes,allocated_inodes FROM disk_resident WHERE sid=?", sid).
+				Scan(&r.diskBytes, &r.diskInodes, &r.allocatedBytes, &r.allocatedInodes)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if _, err = tx.Exec("DELETE FROM disk_resident WHERE sid=?", sid); err != nil {
+				return err
+			}
+		}
+		_, err = tx.Exec("DELETE FROM resident WHERE sid=?", sid)
 		return err
+	})
+	return r, err
+}
+
+func (n *NodeResources) forgetResidentLocked(sid string, r residentReservation) {
+	delete(n.knownResidents, sid)
+	n.adjustCommitmentLocked(-r.charge, -r.diskBytes, -r.diskInodes, -r.allocatedBytes, -r.allocatedInodes)
+	// A FIFO head may have probed this row before absence was proved.
+	if len(n.queue) != 0 && n.queue[0].sid == sid {
+		n.queue[0].credit = residentReservation{}
+		n.queue[0].existingChecked = true
 	}
-	if err = tx.Commit(); err != nil {
-		n.ledgerErr = err
-		return err
-	}
-	n.committed -= bytes
-	if hasDiskRow {
-		n.committedDiskBytes = saturatingSub(n.committedDiskBytes, diskBytes)
-		n.committedDiskInodes = saturatingSub(n.committedDiskInodes, diskInodes)
-		n.unconsumedDiskBytes = saturatingSub(n.unconsumedDiskBytes, diskBytes-allocBytes)
-		n.unconsumedDiskInodes = saturatingSub(n.unconsumedDiskInodes, diskInodes-allocInodes)
-	}
-	return nil
 }
 
 // ResourceAdmission is the bounded prospective budget for one new sandbox.
@@ -1043,55 +1447,48 @@ func (n *NodeResources) Admission(cpuMilli, memoryBytes int64) ResourceAdmission
 	return n.AdmissionWithDisk(cpuMilli, memoryBytes, 0, 0)
 }
 
-// AdmissionWithDisk evaluates prospective CPU, RAM, disk byte and host inode
-// headroom against the cached authority state without mutating reservations.
-func (n *NodeResources) AdmissionWithDisk(cpuMilli, memoryBytes, diskBytes, diskInodes int64) ResourceAdmission {
-	n.mu.Lock()
-	defer n.mu.Unlock()
+// AdmissionWithDisk evaluates a new sandbox against one published snapshot.
+// Unlike the reservation queue, this projection takes rootfs bytes only.
+func (n *NodeResources) AdmissionWithDisk(cpuMilli, memoryBytes, rootfsBytes, diskInodes int64) ResourceAdmission {
 	if cpuMilli <= 0 {
 		return ResourceAdmission{Reason: "invalid node resource demand"}
 	}
-	a := n.admissionWithDiskLocked(cpuMilli, StartupMemoryDemand(memoryBytes, n.cfg.StartupMemoryPercent), 0, diskBytes, diskInodes, 0, 0, 0, 0)
-	if n.cfg.StartupOverflow.Mode == "queue" && cpuMilli <= n.frame.capacity {
-		a = n.admissionWithDiskLocked(0, StartupMemoryDemand(memoryBytes, n.cfg.StartupMemoryPercent), 0, diskBytes, diskInodes, 0, 0, 0, 0)
-		if a.Accepting && len(n.queue) >= n.cfg.StartupOverflow.MaxQueued {
-			a.Accepting = false
-			a.Reason = "startup queue full"
-		}
+	s := n.capacitySnapshot.Load()
+	queue := n.cfg.StartupOverflow.Mode == "queue" && cpuMilli <= s.capacity
+	if queue {
+		cpuMilli = 0 // CPU headroom can become available while queued.
 	}
-	if n.cfg.Disk != nil && diskBytes > n.cfg.Disk.MaxSandboxDiskBytes {
+	a := n.admissionWithDisk(s, cpuMilli, StartupMemoryDemand(memoryBytes, n.cfg.StartupMemoryPercent), rootfsBytes, diskInodes, &residentReservation{})
+	if s.diskEnabled && rootfsBytes > s.diskConfig.MaxSandboxDiskBytes {
 		a.Accepting = false
 		a.Reason = "sandbox disk demand exceeds configured maxSandboxDiskBytes"
+	} else if queue && a.Accepting && s.waiting >= n.cfg.StartupOverflow.MaxQueued {
+		a.Accepting = false
+		a.Reason = "startup queue full"
 	}
 	return a
 }
 
-func (n *NodeResources) admissionLocked(cpuMilli, memoryBytes, credited int64) ResourceAdmission {
-	return n.admissionWithDiskLocked(cpuMilli, memoryBytes, credited, 0, 0, 0, 0, 0, 0)
-}
-
-// credited is the existing durable charge when reacquiring an exact reservation.
-func (n *NodeResources) admissionWithDiskLocked(cpuMilli, memoryBytes, credited, diskBytes, diskInodes, creditedDiskBytes, creditedUnconsumedBytes, creditedDiskInodes, creditedUnconsumedInodes int64) ResourceAdmission {
-	availableCPU, availableMemory := n.prospectiveBudgetLocked(credited)
+// Only an exact reacquisition can credit an existing durable reservation.
+func (n *NodeResources) admissionWithDisk(s *capacitySnapshot, cpuMilli, memoryBytes, diskBytes, diskInodes int64, credit *residentReservation) ResourceAdmission {
+	availableCPU, availableMemory := s.prospectiveBudget(credit.charge)
 	a := ResourceAdmission{
-		CapacityCPU:          n.frame.capacity,
+		CapacityCPU:          s.capacity,
 		AvailableCPU:         availableCPU,
-		MemoryPoolBytes:      n.cfg.MemoryPoolBytes,
+		MemoryPoolBytes:      s.pool,
 		AvailableMemoryBytes: availableMemory,
 	}
-	if n.cfg.Disk != nil {
-		availDiskBytes, availDiskInodes := prospectiveDiskBudget(
-			n.cfg.Disk, n.frame.disk,
-			n.committedDiskBytes, n.committedDiskInodes,
-			n.unconsumedDiskBytes, n.unconsumedDiskInodes,
-			creditedDiskBytes, creditedUnconsumedBytes,
-			creditedDiskInodes, creditedUnconsumedInodes,
-		)
+	if s.diskEnabled {
 		a.DiskQuotaEnabled = true
-		a.DiskPoolBytes = n.cfg.Disk.PoolBytes
-		a.AvailableDiskBytes = availDiskBytes
-		a.DiskInodePool = n.cfg.Disk.InodePool
-		a.AvailableDiskInodes = availDiskInodes
+		a.DiskPoolBytes = s.diskConfig.PoolBytes
+		a.DiskInodePool = s.diskConfig.InodePool
+		a.AvailableDiskBytes, a.AvailableDiskInodes = prospectiveDiskBudget(
+			&s.diskConfig, s.diskFrame,
+			s.committedDiskBytes, s.committedDiskInodes,
+			s.unconsumedDiskBytes, s.unconsumedDiskInodes,
+			credit.diskBytes, credit.diskBytes-credit.allocatedBytes,
+			credit.diskInodes, credit.diskInodes-credit.allocatedInodes,
+		)
 	}
 	select {
 	case <-n.stop:
@@ -1102,31 +1499,29 @@ func (n *NodeResources) admissionWithDiskLocked(cpuMilli, memoryBytes, credited,
 		return a
 	}
 	switch {
-	case n.ledgerErr != nil || n.observeLedgerErr != nil:
+	case s.ledgerUnavailable:
 		a.Reason = "node resource ledger unavailable"
 	case cpuMilli < 0 || memoryBytes <= 0 || diskBytes < 0 || diskInodes < 0:
 		a.Reason = "invalid node resource demand"
-	case n.cfg.Disk != nil && (diskBytes <= 0 || diskInodes <= 0):
+	case s.diskEnabled && (diskBytes <= 0 || diskInodes <= 0):
 		a.Reason = "invalid node disk resource demand"
-	case n.cfg.Disk == nil && (diskBytes != 0 || diskInodes != 0):
+	case !s.diskEnabled && (diskBytes != 0 || diskInodes != 0):
 		a.Reason = "disk resource demand supplied to authority without disk quota"
-	case n.frame.err != nil:
-		a.Reason = "node resource observation unavailable"
-	case n.frame.reason != "":
-		a.Reason = n.frame.reason
-	case time.Since(n.frame.at) > 3*n.cadence:
+	case s.frameReason != "":
+		a.Reason = s.frameReason
+	case time.Since(s.at) > 3*s.cadence:
 		a.Reason = "CPU observation stale"
-	case n.cfg.MemoryPoolBytes > n.frame.memoryTotal-systemReserveBytes:
+	case s.pool > s.memoryTotal-systemReserveBytes:
 		a.Reason = "assigned memory limit shrank below persisted pool; existing promises retained, no new grants"
-	case n.cfg.Disk != nil && !n.frame.disk.observed:
+	case s.diskEnabled && !s.diskFrame.observed:
 		a.Reason = "node disk observation unavailable"
-	case n.cfg.Disk != nil && diskLimitShrank(n.cfg.Disk, n.frame.disk):
+	case s.diskEnabled && diskLimitShrank(&s.diskConfig, s.diskFrame):
 		a.Reason = "assigned disk or inode limit shrank below persisted pool; existing promises retained, no new grants"
-	case n.cfg.Disk != nil && diskStateReserveLow(n.cfg.Disk, n.frame.disk):
+	case s.diskEnabled && diskStateReserveLow(&s.diskConfig, s.diskFrame):
 		a.Reason = "state filesystem below disk recovery reserve"
-	case n.cfg.Disk != nil && diskBytes > a.AvailableDiskBytes:
+	case s.diskEnabled && diskBytes > a.AvailableDiskBytes:
 		a.Reason = "insufficient physical disk headroom"
-	case n.cfg.Disk != nil && diskInodes > a.AvailableDiskInodes:
+	case s.diskEnabled && diskInodes > a.AvailableDiskInodes:
 		a.Reason = "insufficient physical host inode headroom"
 	case cpuMilli > 0 && cpuMilli > a.AvailableCPU:
 		a.Reason = "insufficient startup CPU headroom"
@@ -1195,14 +1590,14 @@ func (n *NodeResources) Status() NodeResourceStatus {
 	} else if n.cfg.Disk != nil && diskStateReserveLow(n.cfg.Disk, n.frame.disk) {
 		s.Reason = "state filesystem below disk recovery reserve"
 	}
-	if err := n.db.QueryRow("SELECT COUNT(*) FROM resident").Scan(&s.TrackedResidents); err != nil {
+	if err := n.readHandle().QueryRow("SELECT COUNT(*) FROM resident").Scan(&s.TrackedResidents); err != nil {
 		s.Reason = "node resource ledger unavailable"
 		n.observeLedgerErr = err
 		n.publishCapacityLocked()
 	} else if n.ledgerErr != nil || n.observeLedgerErr != nil {
 		s.Reason = "node resource ledger unavailable"
 	}
-	rows, err := n.db.Query("SELECT sid,reason FROM resident WHERE reason!=''")
+	rows, err := n.readHandle().Query("SELECT sid,reason FROM resident WHERE reason!=''")
 	if err != nil {
 		s.Reason = "node resource ledger unavailable"
 		n.ledgerErr = err
@@ -1289,25 +1684,35 @@ func resourceTableMatches(statement, definition string) bool {
 // ConfirmAbsent is called only after the exclusive native authority proves absence.
 func (n *NodeResources) ConfirmAbsent(sid, owner string) error {
 	n.mu.Lock()
-	defer n.mu.Unlock()
-	defer n.publishCapacityLocked()
-	var actual string
-	err := n.db.QueryRow("SELECT owner FROM resident WHERE sid=?", sid).Scan(&actual)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		n.ledgerErr = err
-		return err
-	}
-	if actual != owner {
-		return errors.New("node memory reservation owner mismatch")
-	}
-	if _, active := n.claims[sid]; active {
+	if n.claims[sid] != nil || n.removing[sid] {
+		n.mu.Unlock()
 		return errors.New("cannot release resident memory while startup claim remains active")
 	}
-	err = n.removeLocked(sid)
+	if owner == "" {
+		n.mu.Unlock()
+		return errResidentOwner
+	}
+	if err := n.beginWorkLocked(); err != nil {
+		n.mu.Unlock()
+		return err
+	}
+	defer n.inflight.Done()
+	if n.removing == nil {
+		n.removing = make(map[string]bool)
+	}
+	n.removing[sid] = true
+	n.mu.Unlock()
+	removed, err := n.removeResident(sid, owner)
+	n.mu.Lock()
+	delete(n.removing, sid)
+	if err == nil {
+		n.forgetResidentLocked(sid, removed)
+	} else if err != errResidentOwner {
+		n.ledgerErr = err
+	}
+	n.publishCapacityLocked()
 	n.drainLocked()
+	n.mu.Unlock()
 	return err
 }
 
@@ -1316,7 +1721,7 @@ func (n *NodeResources) ConfirmAbsent(sid, owner string) error {
 func (n *NodeResources) residentIdentity(sid, owner string) (RunIdentity, bool, error) {
 	var id RunIdentity
 	var actual string
-	err := n.db.QueryRow("SELECT pid,start_ticks,uid,owner FROM resident WHERE sid=?", sid).Scan(&id.PID, &id.StartTicks, &id.UID, &actual)
+	err := n.readHandle().QueryRow("SELECT pid,start_ticks,uid,owner FROM resident WHERE sid=?", sid).Scan(&id.PID, &id.StartTicks, &id.UID, &actual)
 	if errors.Is(err, sql.ErrNoRows) {
 		return id, false, nil
 	}

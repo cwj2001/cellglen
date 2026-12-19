@@ -265,6 +265,33 @@ type harness struct {
 	ca         *testCA
 }
 
+// Publish an immutable instant. Readers include GC and DNS, not just callers
+// holding the admission mutex.
+func setWallTime(a *Agent, now time.Time) {
+	clock := func() time.Time { return now }
+	a.wallNow.Store(&clock)
+}
+
+// A WAL reader can see the committed phase before the executor reacquires mu
+// to retire its reservations. Wait for both before inspecting in-memory state.
+func waitIdlePhase(t *testing.T, a *Agent, id, want string, deadline time.Time) core.Instance {
+	t.Helper()
+	for {
+		a.mu.Lock()
+		i, phase, err := a.journal.instance(id)
+		active := a.active[id]
+		a.mu.Unlock()
+		mustOK(t, err)
+		if phase == want && !active {
+			return i
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("waiting for %s: phase=%s active=%t", want, phase, active)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func newHarness(t *testing.T, r *worker.NodeResources) *harness {
 	return newHarnessPorts(t, r, 1024, 65535)
 }

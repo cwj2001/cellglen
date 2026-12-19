@@ -48,8 +48,8 @@ func (a *Agent) abandonedStartingGraceWindow() time.Duration {
 }
 
 func (a *Agent) maybePruneTerminalEntities(ctx context.Context) {
-	now := a.wallTime()
 	a.mu.Lock()
+	now := a.wallTime()
 	if a.closed || (!a.lastPruneAt.IsZero() && now.Sub(a.lastPruneAt) < terminalPruneInterval) {
 		a.mu.Unlock()
 		return
@@ -75,10 +75,9 @@ func (a *Agent) reapAbandonedStarting(ctx context.Context) int {
 	if ctx.Err() != nil {
 		return 0
 	}
+	a.mu.Lock()
 	now := a.wallTime()
 	grace := a.abandonedStartingGraceWindow()
-
-	a.mu.Lock()
 	if a.closed || a.journal == nil || a.journal.db == nil {
 		a.mu.Unlock()
 		return 0
@@ -294,13 +293,12 @@ type terminalCandidate struct {
 // window. It never touches active, unsettled, or suspension-referenced rows,
 // keeping agent.sqlite and stateDir/outcomes bounded under continuous churn.
 func (a *Agent) pruneTerminalEntities() int {
-	now := a.wallTime()
-	retention := a.terminalRetentionWindow()
-
 	var prunedKeys []string
 	prunedCount := 0
 
 	a.mu.Lock()
+	now := a.wallTime()
+	retention := a.terminalRetentionWindow()
 	if a.closed || a.journal == nil || a.journal.db == nil {
 		a.mu.Unlock()
 		return 0

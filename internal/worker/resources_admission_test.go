@@ -157,6 +157,7 @@ func TestStartupMemoryForecastAdmission(t *testing.T) {
 			defer n.Close()
 			n.mu.Lock()
 			n.frame = reader.sample(time.Now(), n.starting)
+			n.publishCapacityLocked()
 			n.mu.Unlock()
 			var claims []*StartupClaim
 			for index := range tc.claims {
@@ -194,6 +195,7 @@ func TestStartupMemoryForecastPreservesGeometryAndReadyRelease(t *testing.T) {
 	defer n.Close()
 	n.mu.Lock()
 	n.frame = reader.sample(time.Now(), n.starting)
+	n.publishCapacityLocked()
 	n.mu.Unlock()
 	if !n.Admission(1, 512<<20).Accepting {
 		t.Fatal("declared geometry larger than pool refused despite fitting forecast")
@@ -222,6 +224,7 @@ func TestStartupMemoryForecastPreservesGeometryAndReadyRelease(t *testing.T) {
 	assertCharge(0)
 	n.mu.Lock()
 	n.frame.memory = systemReserveBytes + (51 << 20)
+	n.publishCapacityLocked()
 	n.mu.Unlock()
 	if n.Admission(1, 512<<20).Accepting {
 		t.Fatal("forecast bypassed observed memory headroom minus reserve")
@@ -299,6 +302,7 @@ func TestStartupCPUReservationAdmission(t *testing.T) {
 			n.mu.Lock()
 			n.frame = reader.sample(time.Now(), n.starting)
 			n.frame.freeCPU = 2000
+			n.publishCapacityLocked()
 			n.mu.Unlock()
 			demand := n.StartupCPUDemand(1)
 			if demand != tc.demand || n.StartupCPUDemand(2) != 2*tc.demand {
@@ -480,6 +484,7 @@ func TestAdmissionFailsClosedWithoutDiagnosticSQL(t *testing.T) {
 	defer n.Close()
 	n.mu.Lock()
 	n.frame = r.sample(time.Now(), n.starting)
+	n.publishCapacityLocked()
 	n.mu.Unlock()
 	// Hold the only SQLite connection: admission must not fetch resident counts,
 	// reason maps, or even a health query on its caller's heartbeat path.
@@ -512,9 +517,13 @@ func TestAdmissionFailsClosedWithoutDiagnosticSQL(t *testing.T) {
 			n.mu.Lock()
 			before := n.frame
 			tc.change()
-			a := n.admissionLocked(1000, 1<<30, 0)
+			n.publishCapacityLocked()
+			n.mu.Unlock()
+			a := n.Admission(1000, 1<<30)
+			n.mu.Lock()
 			n.frame = before
 			n.ledgerErr = nil
+			n.publishCapacityLocked()
 			n.mu.Unlock()
 			if a.Accepting || a.Reason == "" {
 				t.Fatalf("invalid authority admitted: %+v", a)

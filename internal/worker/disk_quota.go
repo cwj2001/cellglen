@@ -720,6 +720,9 @@ func (c *DiskCacheClaim) Commit(allocatedBytes, allocatedInodes int64) error {
 	// Deduct newly-credited physical consumption from the cached statfs frame
 	// immediately so avail - H - E - U never jumps upward before the next
 	// post-write statfs tick.
+	n.diskCommitSeq++
+	n.diskCommitBytes += max(0, allocatedBytes-oldAllocBytes)
+	n.diskCommitInodes += max(0, allocatedInodes-oldAllocInodes)
 	if deltaBytes := allocatedBytes - oldAllocBytes; deltaBytes > 0 {
 		n.frame.disk.availBytes = max(int64(0), saturatingSub(n.frame.disk.availBytes, deltaBytes))
 	}
@@ -861,9 +864,7 @@ func (n *NodeResources) pendingTemplateClaims(home string) ([]DiskCacheClaim, er
 	if !n.DiskQuotaEnabled() {
 		return nil, nil
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	rows, err := n.db.Query(`SELECT key,bytes,inodes FROM disk_cache
+	rows, err := n.readHandle().Query(`SELECT key,bytes,inodes FROM disk_cache
 		WHERE owner=? AND kind='template' AND key GLOB 'template:*' AND phase!='committed'`, home)
 	if err != nil {
 		return nil, err
@@ -887,9 +888,7 @@ func (n *NodeResources) ListCacheKeys(owner string, prefixes ...string) ([]strin
 	if !n.DiskQuotaEnabled() {
 		return nil, nil
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	rows, err := n.db.Query("SELECT key FROM disk_cache WHERE owner=?", owner)
+	rows, err := n.readHandle().Query("SELECT key FROM disk_cache WHERE owner=?", owner)
 	if err != nil {
 		return nil, err
 	}
@@ -959,8 +958,11 @@ func (c *StartupClaim) SetResidentGuestInodes(guestInodes int64) error {
 	if c == nil || c.node == nil || c.node.cfg.Disk == nil || guestInodes <= 0 {
 		return nil
 	}
+	if err := c.lockOperation(); err != nil {
+		return err
+	}
+	defer c.endOperation()
 	n := c.node
-	n.mu.Lock()
 	defer n.mu.Unlock()
 	if c.finished {
 		return errors.New("startup claim already finished")
@@ -968,9 +970,24 @@ func (c *StartupClaim) SetResidentGuestInodes(guestInodes int64) error {
 	if guestInodes > n.cfg.Disk.MaxSandboxInodes {
 		return fmt.Errorf("guest ext4 inode count %d exceeds configured sandbox inode limit %d", guestInodes, n.cfg.Disk.MaxSandboxInodes)
 	}
-	_, err := n.db.Exec("UPDATE disk_resident SET guest_inodes=? WHERE sid=?", guestInodes, c.sid)
+	if guestInodes == c.guestInodes {
+		return nil
+	}
+	if !c.nativeIntent {
+		c.guestInodes, c.pendingGuestInodes = guestInodes, guestInodes
+		return nil
+	}
+	n.mu.Unlock()
+	err := n.batcher.Do(context.Background(), n.db, func(tx *sql.Tx) error {
+		_, err := tx.Exec("UPDATE disk_resident SET guest_inodes=? WHERE sid=?", guestInodes, c.sid)
+		return err
+	})
+	n.mu.Lock()
 	if err != nil {
 		n.ledgerErr = err
+		n.publishCapacityLocked()
+	} else {
+		c.guestInodes = guestInodes
 	}
 	return err
 }

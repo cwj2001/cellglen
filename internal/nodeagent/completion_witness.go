@@ -49,11 +49,17 @@ func syncDirectory(path string) error {
 }
 
 func writePrivateAtomic(dir, name string, data []byte) error {
+	_, statErr := os.Lstat(dir)
+	if statErr != nil && !os.IsNotExist(statErr) {
+		return errors.New("private evidence directory unavailable")
+	}
 	if err := protectedDir(dir); err != nil {
 		return err
 	}
-	if err := syncDirectory(filepath.Dir(dir)); err != nil {
-		return err
+	if os.IsNotExist(statErr) {
+		if err := syncDirectory(filepath.Dir(dir)); err != nil {
+			return err
+		}
 	}
 	f, err := os.CreateTemp(dir, ".pending-")
 	if err != nil {

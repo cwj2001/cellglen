@@ -679,14 +679,18 @@ func TestSuspensionAdmissionLostACKNeverStartsUnacknowledgedEffect(t *testing.T)
 		ctx := context.Background()
 		i, err := s.Create(ctx, h.request())
 		mustOK(t, err)
+		h.agent.mu.Lock()
 		h.agent.journal.commitAdmission = func(tx *sql.Tx) error {
 			if err := tx.Commit(); err != nil {
 				return err
 			}
 			return errors.New("deterministic lost durable admission ACK")
 		}
+		h.agent.mu.Unlock()
 		_, err = s.(SuspensionService).Suspend(ctx, i.ID, "hibernate", "admission")
+		h.agent.mu.Lock()
 		h.agent.journal.commitAdmission = nil
+		h.agent.mu.Unlock()
 		if err == nil || e.pauseCalls != 0 || e.captures != 0 || h.agent.snapshotCount != 1 {
 			t.Fatal("unacknowledged accepted intent started native work or lost artifact budget")
 		}

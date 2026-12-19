@@ -94,6 +94,89 @@ func (a *Agent) acceptsID(id string, snapshot bool) bool {
 func (a *Agent) newID(snapshot bool) (string, error) {
 	return core.NewExecutionID(a.routeTag, snapshot)
 }
+
+// A different operation can address the same not-yet-visible binding (notably
+// Remove). Wait for that admission as well as for exact idempotency replays.
+// The caller holds a.mu on entry and return.
+func (a *Agent) waitAdmissionLocked(ctx context.Context, q command) string {
+	for {
+		if a.closed {
+			return "closed"
+		}
+		if ctx.Err() != nil {
+			return "request_cancelled"
+		}
+		ch := a.journal.admittingKeys[q.Key].done
+		if ch == nil {
+			ch = a.journal.admittingIDs[q.ID]
+		}
+		if ch == nil && q.Create != nil {
+			ch = a.journal.admittingIDs[q.Create.ID]
+		}
+		if ch == nil {
+			return ""
+		}
+		a.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+		}
+		a.mu.Lock()
+	}
+}
+
+// The checkpoint validators also serve recovery, where they use the original
+// journal connection. Give those read-only checks a WAL view of the current
+// immutable catalog and custody, never a copy of Agent's locks or live caches.
+func (a *Agent) admissionChecksLocked() *Agent {
+	checks := &Agent{
+		cfg: a.cfg, engine: a.engine, storageBindings: a.storageBindings,
+		journal: &journal{db: a.journal.reader(), incarnation: a.Incarnation()},
+	}
+	checks.catalogSnap.Store(a.catalogSnap.Load())
+	return checks
+}
+
+// The common case is verification, not a ceiling transition. A change must
+// use the normal drain check, including admissions not yet visible in SQLite.
+func (a *Agent) checkAdmissionCeilingLocked(digest string) error {
+	var raw []byte
+	var saved egressCustody
+	err := a.journal.reader().QueryRow("SELECT value FROM authority WHERE key='egressCustody'").Scan(&raw)
+	if err == nil && strictPersisted(raw, &saved) == nil && saved.Version == 1 && saved.CeilingDigest == digest && canonicalCommandDigest(digest) {
+		if a.egressAdmissionFence != "" {
+			a.egressAdmissionFence = ""
+			a.publishPlacementGateLocked()
+		}
+		return nil
+	}
+	if len(a.journal.admittingKeys) != 0 {
+		return errors.New("egress ceiling change during admission")
+	}
+	return a.acceptEgressCeilingLocked(digest)
+}
+
+func (a *Agent) clearActiveLocked(sid, related string, restore bool) {
+	delete(a.active, sid)
+	if related == "" {
+		return
+	}
+	if !restore {
+		delete(a.active, related)
+	} else if a.restoreRefs[related] <= 1 {
+		delete(a.restoreRefs, related)
+	} else {
+		a.restoreRefs[related]--
+	}
+}
+
+// Exact replays of a committed removal join its outcome. A different operation
+// on an active binding still needs the durable cancellation path.
+type removalWait struct {
+	done   chan struct{}
+	result response
+}
+
 func (a *Agent) execute(ctx context.Context, q command) response {
 	defer scrubCommandSecrets(&q)
 	if ctx.Err() != nil {
@@ -194,13 +277,17 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 		a.mu.Unlock()
 		return refused("invalid_request")
 	}
+	if code := a.waitAdmissionLocked(ctx, q); code != "" {
+		a.mu.Unlock()
+		return refused(code)
+	}
 	dg := digestPayload(encodedCommand)
 	var oldDigest, oldPhase string
 	var oldResult []byte
-	e := a.journal.db.QueryRow("SELECT digest,phase,result FROM operations WHERE key=?", q.Key).Scan(&oldDigest, &oldPhase, &oldResult)
+	e := a.journal.reader().QueryRow("SELECT digest,phase,result FROM operations WHERE key=?", q.Key).Scan(&oldDigest, &oldPhase, &oldResult)
 	if e == nil {
 		var original []byte
-		if a.journal.db.QueryRow("SELECT payload FROM intents WHERE key=?", q.Key).Scan(&original) == nil {
+		if a.journal.reader().QueryRow("SELECT payload FROM intents WHERE key=?", q.Key).Scan(&original) == nil {
 			accepted, valid := acceptedCommand(original, oldDigest, q)
 			if !valid {
 				a.mu.Unlock()
@@ -250,6 +337,21 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			a.mu.Unlock()
 			return out
 		}
+		// The intent/digest above authenticates this replay, including a
+		// foreground Remove racing the expiry worker's identical command.
+		if wait, running := a.removals[q.Key]; running {
+			if wait == nil {
+				wait = &removalWait{done: make(chan struct{})}
+				a.removals[q.Key] = wait
+			}
+			a.mu.Unlock()
+			select {
+			case <-wait.done:
+				return wait.result
+			case <-ctx.Done():
+				return pending()
+			}
+		}
 	} else if !errors.Is(e, sql.ErrNoRows) {
 		a.mu.Unlock()
 		return pending()
@@ -272,15 +374,24 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			return refused("invalid_request")
 		}
 		req := *q.Create
-		if q.Operation == "create" || req.TemplateID != "" {
-			tpl, ok := a.templateInfo(req.TemplateID)
+		var tpl TemplateInfo
+		// A restore may inherit its template from the fork. Once a slot is
+		// held, the current profile must still fit that exact CPU reservation.
+		checkTemplate := func(unavailable string, cpu int64) string {
+			var ready bool
+			tpl, ready = a.templateInfo(req.TemplateID)
 			if req.TemplateManifestSHA256 != "" && tpl.ManifestSHA256 != req.TemplateManifestSHA256 {
-				a.mu.Unlock()
-				return refused("template_manifest_mismatch")
+				return "template_manifest_mismatch"
 			}
-			if !ok || !tpl.Ready {
+			if !ready || !tpl.Ready || cpu != 0 && a.resources.StartupCPUDemand(tpl.Profile.CPUCount) != cpu {
+				return unavailable
+			}
+			return ""
+		}
+		if q.Operation == "create" || req.TemplateID != "" {
+			if code := checkTemplate("invalid_request", 0); code != "" {
 				a.mu.Unlock()
-				return refused("invalid_request")
+				return refused(code)
 			}
 		}
 		if _, supported := a.engine.(worker.SuspensionEngine); req.AutoPause && !supported {
@@ -298,7 +409,8 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			a.mu.Unlock()
 			return pendingCheckpointTarget(a, req.ID)
 		}
-		allowed, targetErr := a.checkpointTargetAllows(q)
+		checks := a.admissionChecksLocked()
+		allowed, targetErr := checks.checkpointTargetAllows(q)
 		if targetErr != nil {
 			a.mu.Unlock()
 			return pendingCheckpointTarget(a, req.ID)
@@ -337,7 +449,7 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			return refused("node_capacity")
 		}
 		if q.Operation == "restore" {
-			if a.suspensionReferences(q.ID) {
+			if checks.suspensionReferences(q.ID) {
 				a.mu.Unlock()
 				return refused("snapshot_in_use")
 			}
@@ -352,12 +464,12 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 				return refused("snapshot_owner_mismatch")
 			}
 			var raw []byte
-			if a.journal.db.QueryRow("SELECT payload FROM forks WHERE id=?", s.ID).Scan(&raw) != nil {
+			if a.journal.reader().QueryRow("SELECT payload FROM forks WHERE id=?", s.ID).Scan(&raw) != nil {
 				a.mu.Unlock()
 				return pending()
 			}
 			var dto forkDTO
-			if json.Unmarshal(raw, &dto) != nil || !a.validCapturedFork(s, dto) {
+			if json.Unmarshal(raw, &dto) != nil || !checks.validCapturedFork(s, dto) {
 				a.mu.Unlock()
 				return pending()
 			}
@@ -367,12 +479,18 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 				a.mu.Unlock()
 				return refused("snapshot_binding_mismatch")
 			}
-			req.TemplateID = source.TemplateID
-			if !a.validRestoreSource(s, source) {
+			if req.TemplateID == "" {
+				req.TemplateID = source.TemplateID
+				if code := checkTemplate("template_unavailable", 0); code != "" {
+					a.mu.Unlock()
+					return refused(code)
+				}
+			}
+			if !checks.validRestoreSource(s, source) {
 				a.mu.Unlock()
 				return refused("snapshot_binding_mismatch")
 			}
-			if record, importPhase, importErr := a.checkpointImport(s.ID); importErr == nil {
+			if record, importPhase, importErr := checks.checkpointImport(s.ID); importErr == nil {
 				if importPhase != "verified" {
 					a.mu.Unlock()
 					return pending()
@@ -423,10 +541,23 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			a.mu.Unlock()
 			return refused("node_capacity")
 		}
-		// Run slow audit-persistence probe and root helper egress planning
-		// outside a.mu so concurrent creates do not serialize behind net-plan.
+		cpu := a.resources.StartupCPUDemand(tpl.Profile.CPUCount)
 		a.mu.Unlock()
 
+		releaseStartupSlot, slotErr := a.resources.AcquireStartupSlot(ctx, cpu)
+		if slotErr != nil {
+			if ctx.Err() != nil {
+				return refused("request_cancelled")
+			}
+			if errors.Is(slotErr, worker.ErrResourceUnavailable) {
+				return refused("node_capacity")
+			}
+			return refused("closed")
+		}
+		defer releaseStartupSlot()
+		if code := checkTemplate("template_unavailable", cpu); code != "" {
+			return refused(code)
+		}
 		if a.checkEgressAuditPersistence(ctx) != nil {
 			return refused("egress_audit_persistence_unavailable")
 		}
@@ -473,13 +604,14 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 		}
 
 		a.mu.Lock()
-		if a.closed {
+		if code := a.waitAdmissionLocked(ctx, q); code != "" {
 			a.mu.Unlock()
-			return refused("closed")
+			return refused(code)
 		}
 		var racedPhase string
-		if raceErr := a.journal.db.QueryRow("SELECT phase FROM operations WHERE key=?", q.Key).Scan(&racedPhase); raceErr == nil {
+		if raceErr := a.journal.reader().QueryRow("SELECT phase FROM operations WHERE key=?", q.Key).Scan(&racedPhase); raceErr == nil {
 			a.mu.Unlock()
+			releaseStartupSlot()
 			return a.execute(ctx, q)
 		} else if !errors.Is(raceErr, sql.ErrNoRows) {
 			a.mu.Unlock()
@@ -489,7 +621,7 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			a.mu.Unlock()
 			return pendingCheckpointTarget(a, req.ID)
 		}
-		allowed, targetErr = a.checkpointTargetAllows(q)
+		allowed, targetErr = checks.checkpointTargetAllows(q)
 		if targetErr != nil {
 			a.mu.Unlock()
 			return pendingCheckpointTarget(a, req.ID)
@@ -523,7 +655,7 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			return refused("node_capacity")
 		}
 		if q.Operation == "restore" {
-			if a.suspensionReferences(q.ID) {
+			if checks.suspensionReferences(q.ID) {
 				a.mu.Unlock()
 				return refused("snapshot_in_use")
 			}
@@ -536,11 +668,16 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 				return pending()
 			}
 		}
+		// Planning ran outside mu. Recheck before reserving the binding.
+		if code := checkTemplate("template_unavailable", cpu); code != "" {
+			a.mu.Unlock()
+			return refused(code)
+		}
 		if !a.hasBrokerRoutes(captured.CredentialRoutes) {
 			a.mu.Unlock()
 			return refused("egress_not_permitted")
 		}
-		if a.acceptEgressCeilingLocked(ceilingDigest) != nil {
+		if a.checkAdmissionCeilingLocked(ceilingDigest) != nil {
 			a.mu.Unlock()
 			return refused("egress_ceiling_unavailable")
 		}
@@ -564,15 +701,6 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			if a.directPeer == nil {
 				ports[index].HostPort = a.freePorts[index]
 			}
-		}
-		tpl, ready := a.templateInfo(req.TemplateID)
-		if req.TemplateManifestSHA256 != "" && tpl.ManifestSHA256 != req.TemplateManifestSHA256 {
-			a.mu.Unlock()
-			return refused("template_manifest_mismatch")
-		}
-		if !ready || !tpl.Ready {
-			a.mu.Unlock()
-			return refused("template_unavailable")
 		}
 		if q.Operation == "restore" && (source.CPUCount != tpl.Profile.CPUCount || source.MemoryMB != tpl.Profile.MemoryMB || source.DiskSizeMB != tpl.Profile.DiskSizeMB) {
 			a.mu.Unlock()
@@ -615,7 +743,7 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			a.mu.Unlock()
 			return response{}
 		}
-		if q.Operation == "remove" && a.ambiguousAdmissions[i.ID] {
+		if q.Operation == "remove" && a.ambiguousAdmissions[i.ID] && !a.active[i.ID] {
 			out := a.cancelNoEffect(i.ID, "instance", q.Key, dg, false)
 			a.mu.Unlock()
 			return out
@@ -649,6 +777,10 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 					return refused("invalid_request")
 				}
 			}
+			if a.active[id] {
+				a.mu.Unlock()
+				return pending()
+			}
 			if a.ambiguousAdmissions[id] {
 				out := pending()
 				out.Snapshot = &snapshotDTO{ID: id, SourceID: i.ID, Owner: a.owner(1)}
@@ -681,7 +813,8 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			related = s.ID
 		}
 	case "removeSnapshot":
-		if a.suspensionReferences(q.ID) {
+		checks := a.admissionChecksLocked()
+		if checks.suspensionReferences(q.ID) {
 			a.mu.Unlock()
 			return refused("snapshot_in_use")
 		}
@@ -708,7 +841,7 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			a.mu.Unlock()
 			return response{}
 		}
-		if a.ambiguousAdmissions[s.ID] {
+		if a.ambiguousAdmissions[s.ID] && !a.active[s.ID] {
 			out := a.cancelNoEffect(s.ID, "snapshot", q.Key, dg, false)
 			a.mu.Unlock()
 			return out
@@ -722,7 +855,7 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			a.mu.Unlock()
 			return pending()
 		}
-		if record, importPhase, importErr := a.checkpointImport(s.ID); importErr == nil {
+		if record, importPhase, importErr := checks.checkpointImport(s.ID); importErr == nil {
 			if !a.ownsCheckpointImport(record, s.ID) || (importPhase != "accepted" && importPhase != "effect" && importPhase != "verified" && importPhase != "cancelled") {
 				a.mu.Unlock()
 				return pending()
@@ -742,7 +875,7 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			switch phase {
 			case "ready", "removing", "cancelling", "starting":
 			case "unknown":
-				if s.ID != q.ID || !a.proveLostTemplateCaptureLocked(ctx, s) {
+				if s.ID != q.ID || !a.proveLostTemplateCaptureLocked(ctx, s, checks) {
 					a.mu.Unlock()
 					return pending()
 				}
@@ -775,90 +908,138 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 	if q.Operation == "removeSnapshot" {
 		sid = s.ID
 	}
-	tx, err := a.journal.db.Begin()
-	if err != nil {
-		a.mu.Unlock()
-		return pending()
-	}
-	fail := func() response { tx.Rollback(); a.mu.Unlock(); return pending() }
+	starting := q.Operation == "create" || q.Operation == "restore"
 	accepted := pending()
-	switch q.Operation {
-	case "create", "restore":
-		if putBinding(tx, i.ID, "instance", instanceWire(i), i.Ports, "starting") != nil {
-			return fail()
-		}
+	if starting {
 		d := instanceWire(i)
 		accepted.Instance = &d
-	case "capture":
-		if putBinding(tx, s.ID, "snapshot", snapshotWire(s), nil, "starting") != nil {
-			return fail()
-		}
-		raw, _ := json.Marshal(forkWire(source, source.GuestPorts()))
-		if _, err = tx.Exec("INSERT INTO forks VALUES(?,?)", s.ID, raw); err != nil {
-			return fail()
-		}
-		// Persist the source fence before native freeze. If outcome evidence or
-		// completion commit is lost, data cannot mistake an unproved thaw for ready.
-		_, err = tx.Exec("UPDATE bindings SET phase='capture-unknown' WHERE id=?", i.ID)
+	} else if q.Operation == "capture" {
 		d := snapshotWire(s)
 		accepted.Snapshot = &d
-	case "refresh":
-		_, err = tx.Exec("UPDATE bindings SET phase='refresh-unknown' WHERE id=?", i.ID)
-	case "remove", "removeSnapshot":
-		_, err = tx.Exec("UPDATE bindings SET phase='removing' WHERE id=?", sid)
-		if err == nil && q.Operation == "removeSnapshot" && imported != nil && importedPhase != "verified" {
-			err = a.fencePendingCheckpointTarget(tx, s.ID)
+	}
+	stmtsOK := false
+	writeAdmission := func(tx *sql.Tx) error {
+		var err error
+		switch q.Operation {
+		case "create", "restore":
+			err = putBinding(tx, i.ID, "instance", *accepted.Instance, i.Ports, "starting")
+		case "capture":
+			if err = putBinding(tx, s.ID, "snapshot", *accepted.Snapshot, nil, "starting"); err != nil {
+				return err
+			}
+			raw, _ := json.Marshal(forkWire(source, source.GuestPorts()))
+			if _, err = tx.Exec("INSERT INTO forks VALUES(?,?)", s.ID, raw); err != nil {
+				return err
+			}
+			// Fence the source before native freeze: a missing witness cannot prove thaw.
+			_, err = tx.Exec("UPDATE bindings SET phase='capture-unknown' WHERE id=?", i.ID)
+		case "refresh":
+			_, err = tx.Exec("UPDATE bindings SET phase='refresh-unknown' WHERE id=?", i.ID)
+		case "remove", "removeSnapshot":
+			_, err = tx.Exec("UPDATE bindings SET phase='removing' WHERE id=?", sid)
+			if err == nil && q.Operation == "removeSnapshot" && imported != nil && importedPhase != "verified" {
+				err = a.fencePendingCheckpointTarget(tx, s.ID)
+			}
 		}
-	}
-	if err != nil {
-		return fail()
-	}
-	raw, _ := json.Marshal(accepted)
-	if _, err = tx.Exec("INSERT INTO operations(key,sid,digest,phase,result) VALUES(?,?,?,'pending',?) ON CONFLICT(key) DO NOTHING", q.Key, sid, dg, raw); err != nil {
-		return fail()
-	}
-	if _, err = tx.Exec("INSERT INTO intents VALUES(?,?) ON CONFLICT(key) DO NOTHING", q.Key, encodedCommand); err != nil {
-		return fail()
-	}
-	if q.Operation == "create" || q.Operation == "restore" {
-		a.instanceCount++
-		a.reservedPorts[i.ID] = i.Ports
-		if a.directPeer == nil {
-			n := copy(a.freePorts, a.freePorts[len(i.Ports):])
-			a.freePorts = a.freePorts[:n]
+		if err != nil {
+			return err
 		}
-		a.publishPlacementGateLocked()
+		raw, _ := json.Marshal(accepted)
+		if _, err = tx.Exec("INSERT INTO operations(key,sid,digest,phase,result) VALUES(?,?,?,'pending',?) ON CONFLICT(key) DO NOTHING", q.Key, sid, dg, raw); err != nil {
+			return err
+		}
+		_, err = tx.Exec("INSERT INTO intents VALUES(?,?) ON CONFLICT(key) DO NOTHING", q.Key, encodedCommand)
+		stmtsOK = err == nil
+		return err
 	}
-	if q.Operation == "capture" {
-		a.snapshotCount++
-		a.reservedSnapshots[s.ID] = true
-	}
-	if q.Operation == "capture" || q.Operation == "refresh" || q.Operation == "remove" {
-		a.invalidateDataStreamsLocked(i.ID)
-	}
-	commitErr := error(nil)
-	if a.journal.commitAdmission == nil {
-		commitErr = tx.Commit()
-	} else {
-		commitErr = a.journal.commitAdmission(tx)
-	}
-	if commitErr != nil {
-		if q.Operation == "create" || q.Operation == "restore" {
-			a.ambiguousAdmissions[i.ID] = true
+	reserve := func() {
+		if starting {
+			a.instanceCount++
+			a.reservedPorts[i.ID] = i.Ports
+			if a.directPeer == nil {
+				n := copy(a.freePorts, a.freePorts[len(i.Ports):])
+				a.freePorts = a.freePorts[:n]
+			}
+			a.publishPlacementGateLocked()
 		}
 		if q.Operation == "capture" {
+			a.snapshotCount++
+			a.reservedSnapshots[s.ID] = true
+		}
+		if q.Operation == "capture" || q.Operation == "refresh" || q.Operation == "remove" {
+			a.invalidateDataStreamsLocked(i.ID)
+		}
+		a.active[sid] = true
+		if related != "" {
+			if q.Operation == "restore" {
+				a.restoreRefs[related]++
+			} else {
+				a.active[related] = true
+			}
+		}
+	}
+	j := a.journal
+	var commitErr error
+	if j.commitAdmission != nil {
+		tx, beginErr := j.db.Begin()
+		if beginErr != nil {
+			a.mu.Unlock()
+			return pending()
+		}
+		if writeAdmission(tx) != nil {
+			_ = tx.Rollback()
+			a.mu.Unlock()
+			return pending()
+		}
+		reserve()
+		commitErr = j.commitAdmission(tx)
+	} else {
+		reserve()
+		admitCh := make(chan struct{})
+		if j.admittingKeys == nil {
+			j.admittingKeys = make(map[string]admittingOperation)
+			j.admittingIDs = make(map[string]chan struct{})
+		}
+		j.admittingKeys[q.Key] = admittingOperation{done: admitCh, templateID: i.TemplateID}
+		j.admittingIDs[sid] = admitCh
+		if q.Operation == "capture" {
+			j.admittingIDs[related] = admitCh
+		}
+		a.mu.Unlock()
+		commitErr = j.batcher.Do(context.Background(), j.db, writeAdmission)
+		a.mu.Lock()
+		delete(j.admittingKeys, q.Key)
+		delete(j.admittingIDs, sid)
+		if q.Operation == "capture" {
+			delete(j.admittingIDs, related)
+		}
+		close(admitCh)
+	}
+	if commitErr != nil {
+		a.clearActiveLocked(sid, related, q.Operation == "restore")
+		if !stmtsOK {
+			if starting {
+				a.releaseAdmission(i.ID, "instance")
+			} else if q.Operation == "capture" {
+				a.releaseAdmission(s.ID, "snapshot")
+			}
+			a.mu.Unlock()
+			return pending()
+		}
+		if starting {
+			a.ambiguousAdmissions[i.ID] = true
+		} else if q.Operation == "capture" {
 			a.ambiguousAdmissions[s.ID] = true
 		}
 		a.mu.Unlock()
 		return accepted
 	}
-	a.active[sid] = true
-	if related != "" {
-		if q.Operation == "restore" {
-			a.restoreRefs[related]++
-		} else {
-			a.active[related] = true
+	removing := q.Operation == "remove" || q.Operation == "removeSnapshot"
+	if removing {
+		if a.removals == nil {
+			a.removals = make(map[string]*removalWait)
 		}
+		a.removals[q.Key] = nil
 	}
 	a.mu.Unlock()
 	run, cancel := context.WithTimeout(ctx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
@@ -965,7 +1146,7 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			}
 		}
 	}
-	if (q.Operation == "remove" || q.Operation == "removeSnapshot") && err != nil {
+	if removing && err != nil {
 		out.Pending = true
 		out.CleanupConfirmed = false
 	}
@@ -1016,145 +1197,156 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			captured = w.Captured
 		}
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	defer delete(a.active, sid)
-	if related != "" {
-		if q.Operation == "restore" {
-			defer func() {
-				if a.restoreRefs[related] <= 1 {
-					delete(a.restoreRefs, related)
-				} else {
-					a.restoreRefs[related]--
-				}
-			}()
-		} else {
-			defer delete(a.active, related)
-		}
-	}
-	if (q.Operation == "create" || q.Operation == "restore") && out.CleanupConfirmed {
+	if starting && out.CleanupConfirmed {
+		a.mu.Lock()
 		a.ambiguousAdmissions[i.ID] = true
+		a.retireSandboxBrokerSession(i.ID)
+		a.mu.Unlock()
 	}
 	if q.Operation == "capture" && ref == "" && err != nil && out.CleanupConfirmed && !out.NativeStarted {
+		a.mu.Lock()
 		a.ambiguousAdmissions[s.ID] = true
+		a.mu.Unlock()
 	}
-	if needWitness {
-		if witnessErr != nil || a.adoptCompletionLifetime(context.Background(), q, w) != nil {
-			return accepted
+	validatedLifetime := false
+	finalize := func(tx *sql.Tx) error {
+		if needWitness && starting {
+			if validationErr := a.validateCompletionLifetimeInTx(tx, q, w); validationErr != nil {
+				return validationErr
+			}
+			validatedLifetime = true
 		}
-	}
-	tx, dbErr := a.journal.db.Begin()
-	if dbErr != nil {
-		return accepted
-	}
-	defer tx.Rollback()
-	var currentPhase string
-	if dbErr = tx.QueryRow("SELECT phase FROM bindings WHERE id=?", sid).Scan(&currentPhase); dbErr != nil {
-		return accepted
-	}
-	cancelled := currentPhase == "cancelling"
-	switch q.Operation {
-	case "create", "restore":
-		if err == nil {
-			phase = "ready"
-			if cancelled {
-				phase = "cancelling"
-				out = pending()
+		var dbErr error
+		var currentPhase string
+		if dbErr = tx.QueryRow("SELECT phase FROM bindings WHERE id=?", sid).Scan(&currentPhase); dbErr != nil {
+			return dbErr
+		}
+		cancelled := currentPhase == "cancelling"
+		switch q.Operation {
+		case "create", "restore":
+			if err == nil {
+				phase = "ready"
+				if cancelled {
+					phase = "cancelling"
+					out = pending()
+				}
+				raw, _ := json.Marshal(instanceWire(i))
+				_, dbErr = tx.Exec("UPDATE bindings SET payload=?,phase=? WHERE id=?", raw, phase, i.ID)
+				if dbErr == nil {
+					_, dbErr = tx.Exec("INSERT INTO deadlines VALUES(?,?) ON CONFLICT(id) DO UPDATE SET expires=excluded.expires", i.ID, i.ExpiresAt.UnixNano())
+				}
+				d := instanceWire(i)
+				out.Instance = &d
+			} else if out.CleanupConfirmed {
+				dbErr = terminalBinding(tx, i.ID, "removed")
+				if dbErr == nil && q.Operation == "restore" && imported != nil && a.ownsCheckpointImport(*imported, s.ID) &&
+					imported.TargetSID == i.ID && q.Key == "restore:"+imported.RestoreRequest.OperationID {
+					if _, dbErr = tx.Exec("UPDATE bindings SET phase='cancelling' WHERE id=? AND phase NOT IN ('removed','cancelled')", s.ID); dbErr == nil {
+						_, dbErr = tx.Exec("INSERT INTO cancellations VALUES(?,'snapshot') ON CONFLICT(id) DO NOTHING", s.ID)
+					}
+				}
 			}
-			raw, _ := json.Marshal(instanceWire(i))
-			_, dbErr = tx.Exec("UPDATE bindings SET payload=?,phase=? WHERE id=?", raw, phase, i.ID)
+		case "capture":
+			if ref == "platform-"+s.ID+":capture" {
+				var artifactPhase string
+				if dbErr = tx.QueryRow("SELECT phase FROM bindings WHERE id=?", s.ID).Scan(&artifactPhase); dbErr != nil {
+					return dbErr
+				}
+				phase = "ready"
+				if artifactPhase == "cancelling" {
+					phase = "cancelling"
+					out = pending()
+				}
+				if cancelled {
+					out = pending()
+				}
+				raw, _ := json.Marshal(snapshotWire(s))
+				_, dbErr = tx.Exec("UPDATE bindings SET payload=?,phase=? WHERE id=?", raw, phase, s.ID)
+				if dbErr == nil && captured != nil {
+					dbErr = putCapturedCheckpoint(tx, s.ID, *captured)
+				}
+				d := snapshotWire(s)
+				out.Snapshot = &d
+			} else if err != nil && out.CleanupConfirmed && !out.NativeStarted {
+				dbErr = terminalBinding(tx, s.ID, "removed")
+			}
+			// Capture already attempted thaw. A source thaw error cannot erase a proved
+			// complete artifact, and never authorizes another unverified thaw here.
+			// Pre-freeze refusal (!NativeStarted && CleanupConfirmed) never touched
+			// the running source or native snapshot storage, so the source stays ready.
 			if dbErr == nil {
-				_, dbErr = tx.Exec("INSERT INTO deadlines VALUES(?,?) ON CONFLICT(id) DO UPDATE SET expires=excluded.expires", i.ID, i.ExpiresAt.UnixNano())
+				sourcePhase := "ready"
+				if err != nil && (!out.CleanupConfirmed || out.NativeStarted) {
+					sourcePhase = "capture-unknown"
+				}
+				_, dbErr = tx.Exec("UPDATE bindings SET phase=CASE WHEN phase='cancelling' THEN phase ELSE ? END WHERE id=?", sourcePhase, i.ID)
 			}
-			d := instanceWire(i)
-			out.Instance = &d
-		} else if out.CleanupConfirmed {
-			a.retireSandboxBrokerSession(i.ID)
-			dbErr = terminalBinding(tx, i.ID, "removed")
-			if dbErr == nil && q.Operation == "restore" && imported != nil && a.ownsCheckpointImport(*imported, s.ID) &&
-				imported.TargetSID == i.ID && q.Key == "restore:"+imported.RestoreRequest.OperationID {
-				if _, dbErr = tx.Exec("UPDATE bindings SET phase='cancelling' WHERE id=? AND phase NOT IN ('removed','cancelled')", s.ID); dbErr == nil {
-					_, dbErr = tx.Exec("INSERT INTO cancellations VALUES(?,'snapshot') ON CONFLICT(id) DO NOTHING", s.ID)
+		case "refresh":
+			if err == nil || (!out.Pending && errors.Is(err, worker.ErrStorageBusy)) {
+				phase = "ready"
+				if cancelled {
+					phase = "cancelling"
+					out = pending()
+				}
+				_, dbErr = tx.Exec("UPDATE bindings SET phase=? WHERE id=?", phase, i.ID)
+				if err == nil {
+					d := instanceWire(i)
+					out.Instance = &d
+				}
+			}
+		case "remove", "removeSnapshot":
+			if err == nil {
+				dbErr = terminalBinding(tx, sid, "removed")
+				if dbErr == nil {
+					_, dbErr = tx.Exec("DELETE FROM deadlines WHERE id=?", sid)
+				}
+				if dbErr == nil && q.Operation == "removeSnapshot" && imported != nil {
+					_, dbErr = tx.Exec("UPDATE checkpoint_imports SET phase='cancelled' WHERE id=?", s.ID)
 				}
 			}
 		}
-	case "capture":
-		if ref == "platform-"+s.ID+":capture" {
-			var artifactPhase string
-			if dbErr = tx.QueryRow("SELECT phase FROM bindings WHERE id=?", s.ID).Scan(&artifactPhase); dbErr != nil {
-				return accepted
-			}
-			phase = "ready"
-			if artifactPhase == "cancelling" {
-				phase = "cancelling"
-				out = pending()
-			}
-			if cancelled {
-				out = pending()
-			}
-			raw, _ := json.Marshal(snapshotWire(s))
-			_, dbErr = tx.Exec("UPDATE bindings SET payload=?,phase=? WHERE id=?", raw, phase, s.ID)
-			if dbErr == nil && captured != nil {
-				dbErr = putCapturedCheckpoint(tx, s.ID, *captured)
-			}
-			d := snapshotWire(s)
-			out.Snapshot = &d
-		} else if err != nil && out.CleanupConfirmed && !out.NativeStarted {
-			dbErr = terminalBinding(tx, s.ID, "removed")
+		if dbErr == nil && (removing && err == nil || starting && out.CleanupConfirmed) {
+			_, dbErr = tx.Exec("DELETE FROM cancellations WHERE id=?", sid)
 		}
-		// Capture already attempted thaw. A source thaw error cannot erase a proved
-		// complete artifact, and never authorizes another unverified thaw here.
-		// Pre-freeze refusal (!NativeStarted && CleanupConfirmed) never touched
-		// the running source or native snapshot storage, so the source stays ready.
-		if dbErr == nil {
-			sourcePhase := "ready"
-			if err != nil && (!out.CleanupConfirmed || out.NativeStarted) {
-				sourcePhase = "capture-unknown"
-			}
-			_, dbErr = tx.Exec("UPDATE bindings SET phase=CASE WHEN phase='cancelling' THEN phase ELSE ? END WHERE id=?", sourcePhase, i.ID)
+		if dbErr == nil && q.Operation == "capture" && ref == "" && err != nil && out.CleanupConfirmed && !out.NativeStarted {
+			_, dbErr = tx.Exec("DELETE FROM cancellations WHERE id=?", s.ID)
 		}
-	case "refresh":
-		if err == nil || (!out.Pending && errors.Is(err, worker.ErrStorageBusy)) {
-			phase = "ready"
-			if cancelled {
-				phase = "cancelling"
-				out = pending()
-			}
-			_, dbErr = tx.Exec("UPDATE bindings SET phase=? WHERE id=?", phase, i.ID)
-			if err == nil {
-				d := instanceWire(i)
-				out.Instance = &d
-			}
+		final := !out.Pending
+		if final && dbErr == nil {
+			raw, _ := json.Marshal(out)
+			_, dbErr = tx.Exec("UPDATE operations SET phase='done',result=? WHERE key=?", raw, q.Key)
+		} else if dbErr == nil {
+			raw, _ := json.Marshal(out)
+			_, dbErr = tx.Exec("UPDATE operations SET result=? WHERE key=?", raw, q.Key)
 		}
-	case "remove", "removeSnapshot":
-		if err == nil {
-			dbErr = terminalBinding(tx, sid, "removed")
-			if dbErr == nil {
-				_, dbErr = tx.Exec("DELETE FROM deadlines WHERE id=?", sid)
-			}
-			if dbErr == nil && q.Operation == "removeSnapshot" && imported != nil {
-				_, dbErr = tx.Exec("UPDATE checkpoint_imports SET phase='cancelled' WHERE id=?", s.ID)
-			}
+		return dbErr
+	}
+	finalErr := witnessErr
+	if finalErr == nil {
+		finalErr = j.batcher.Do(context.Background(), j.db, finalize)
+		if finalErr != nil && validatedLifetime {
+			// A failed ready publication must not discard the authenticated
+			// completion's lifetime. Revalidate on a fresh journal cut.
+			_ = a.adoptCompletionLifetime(context.Background(), q, w)
 		}
 	}
-	if dbErr == nil && ((q.Operation == "remove" || q.Operation == "removeSnapshot") && err == nil || (q.Operation == "create" || q.Operation == "restore") && out.CleanupConfirmed) {
-		_, dbErr = tx.Exec("DELETE FROM cancellations WHERE id=?", sid)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.clearActiveLocked(sid, related, q.Operation == "restore")
+	if removing {
+		if wait := a.removals[q.Key]; wait != nil {
+			wait.result = out
+			if finalErr != nil {
+				wait.result = accepted
+			}
+			defer close(wait.done)
+		}
+		delete(a.removals, q.Key)
 	}
-	if dbErr == nil && q.Operation == "capture" && ref == "" && err != nil && out.CleanupConfirmed && !out.NativeStarted {
-		_, dbErr = tx.Exec("DELETE FROM cancellations WHERE id=?", s.ID)
-	}
-	final := !out.Pending
-	if final && dbErr == nil {
-		raw, _ := json.Marshal(out)
-		_, dbErr = tx.Exec("UPDATE operations SET phase='done',result=? WHERE key=?", raw, q.Key)
-	} else if dbErr == nil {
-		raw, _ := json.Marshal(out)
-		_, dbErr = tx.Exec("UPDATE operations SET result=? WHERE key=?", raw, q.Key)
-	}
-	if dbErr != nil || tx.Commit() != nil {
+	if finalErr != nil {
 		return accepted
 	}
-	if (q.Operation == "create" || q.Operation == "restore") && err != nil && out.CleanupConfirmed {
+	if starting && err != nil && out.CleanupConfirmed {
 		a.releaseAdmission(i.ID, "instance")
 	}
 	if q.Operation == "remove" && err == nil {
@@ -1177,15 +1369,15 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 // Recovery uses "unknown" for every failed snapshot proof. Only a missing
 // dynamic template may be waived for retirement; the fork, optional capture
 // record and native artifact must still prove the exact same local capture.
-func (a *Agent) proveLostTemplateCaptureLocked(ctx context.Context, s core.Snapshot) bool {
+func (a *Agent) proveLostTemplateCaptureLocked(ctx context.Context, s core.Snapshot, checks *Agent) bool {
 	if !a.acceptsID(s.ID, true) || s.EngineRef != "platform-"+s.ID+":capture" || s.State != "ready" {
 		return false
 	}
 	var raw, capture []byte
 	var fork forkDTO
-	err := a.journal.db.QueryRowContext(ctx, `SELECT f.payload,c.payload FROM forks f
+	err := checks.journal.db.QueryRowContext(ctx, `SELECT f.payload,c.payload FROM forks f
 		LEFT JOIN checkpoint_captures c ON c.id=f.id WHERE f.id=?`, s.ID).Scan(&raw, &capture)
-	if err != nil || json.Unmarshal(raw, &fork) != nil || !a.validCapturedFork(s, fork) {
+	if err != nil || json.Unmarshal(raw, &fork) != nil || !checks.validCapturedFork(s, fork) {
 		return false
 	}
 	source := fork.core()
@@ -1204,7 +1396,7 @@ func (a *Agent) proveLostTemplateCaptureLocked(ctx context.Context, s core.Snaps
 		// catalog, so require an independent matching non-static source
 		// binding and an absent (not corrupt) registration in that case.
 		var exists bool
-		if a.templateStore == nil || a.journal.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM authority WHERE key=?)", templateKey+source.TemplateID).Scan(&exists) != nil || exists {
+		if a.templateStore == nil || checks.journal.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM authority WHERE key=?)", templateKey+source.TemplateID).Scan(&exists) != nil || exists {
 			return false
 		}
 		parent, _, err := a.journal.instanceContext(ctx, source.ID)
@@ -1224,7 +1416,7 @@ func (a *Agent) proveLostTemplateCaptureLocked(ctx context.Context, s core.Snaps
 		if json.Unmarshal(capture, &record) != nil {
 			return false
 		}
-		expected, err := a.captureRecordContext(ctx, s, &record.Evidence)
+		expected, err := checks.captureRecordContext(ctx, s, &record.Evidence)
 		if err != nil {
 			return false
 		}
@@ -1233,7 +1425,7 @@ func (a *Agent) proveLostTemplateCaptureLocked(ctx context.Context, s core.Snaps
 			return false
 		}
 	}
-	prove := a.prepareCheckpointProof(s)
+	prove := checks.prepareCheckpointProof(s)
 	if prove == nil {
 		return false
 	}
@@ -1292,7 +1484,7 @@ func (a *Agent) expiry(ctx context.Context) {
 		case <-ticker.C:
 			tasks := make([]command, 0, 64)
 			a.mu.Lock()
-			rows, err := a.journal.db.Query("SELECT id,expires FROM deadlines WHERE expires<=? AND (expires>? OR (expires=? AND id>?)) ORDER BY expires,id LIMIT 32", a.wallTime().UnixNano(), expiryCursor, expiryCursor, expiryID)
+			rows, err := a.journal.reader().Query("SELECT id,expires FROM deadlines WHERE expires<=? AND (expires>? OR (expires=? AND id>?)) ORDER BY expires,id LIMIT 32", a.wallTime().UnixNano(), expiryCursor, expiryCursor, expiryID)
 			found := false
 			if err == nil {
 				for rows.Next() {
@@ -1307,8 +1499,7 @@ func (a *Agent) expiry(ctx context.Context) {
 				}
 				rows.Close()
 			}
-			// The journal has one connection. Resolve bindings only after
-			// the deadline cursor has released it, still under the same lock.
+			// Release the deadline cursor before resolving individual bindings.
 			for n := range tasks {
 				tasks[n] = a.expiryCommandLocked(tasks[n].ID)
 			}
@@ -1316,7 +1507,7 @@ func (a *Agent) expiry(ctx context.Context) {
 				expiryCursor = 0
 				expiryID = ""
 			}
-			rows, err = a.journal.db.Query("SELECT id,kind FROM cancellations WHERE id>? ORDER BY id LIMIT 32", cancelCursor)
+			rows, err = a.journal.reader().Query("SELECT id,kind FROM cancellations WHERE id>? ORDER BY id LIMIT 32", cancelCursor)
 			found = false
 			if err == nil {
 				for rows.Next() {
@@ -1368,7 +1559,13 @@ func (a *Agent) queueCancellation(id, kind string) {
 		return
 	}
 	defer tx.Rollback()
-	if _, err = tx.Exec("UPDATE bindings SET phase='cancelling' WHERE id=?", id); err != nil {
+	// A concurrent finalize can retire the binding while we wait for the
+	// writer. Never resurrect a terminal binding from an earlier WAL read.
+	result, err := tx.Exec("UPDATE bindings SET phase='cancelling' WHERE id=? AND phase NOT IN ('removed','cancelled')", id)
+	if err != nil {
+		return
+	}
+	if changed, err := result.RowsAffected(); err != nil || changed != 1 {
 		return
 	}
 	if kind == "snapshot" {

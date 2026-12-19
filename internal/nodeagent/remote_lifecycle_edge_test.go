@@ -358,20 +358,7 @@ func TestRemoteLifecycleUnknownDeliveryTerminalRetiresNativeChildAndBackings(t *
 					mustOK(t, service.Remove(ctx, original.ID))
 				} else {
 					time.Sleep(time.Until(original.ExpiresAt) + 10*time.Millisecond)
-					deadline := time.Now().Add(4 * time.Second)
-					for {
-						h.agent.mu.Lock()
-						_, phase, readErr := h.agent.journal.instance(original.ID)
-						h.agent.mu.Unlock()
-						mustOK(t, readErr)
-						if phase == "removed" {
-							break
-						}
-						if time.Now().After(deadline) {
-							t.Fatal("original expiry retained disposable native child/backings behind independent unknown S3 delivery")
-						}
-						time.Sleep(10 * time.Millisecond)
-					}
+					waitIdlePhase(t, h.agent, original.ID, "removed", time.Now().Add(4*time.Second))
 				}
 				mustOK(t, e.ProveCheckpointGraphAbsent(ctx, source.SnapshotID))
 				mustOK(t, e.ProveCheckpointGraphAbsent(ctx, parent.Backings[0].SnapshotID))

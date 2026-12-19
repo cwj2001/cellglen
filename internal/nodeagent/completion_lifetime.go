@@ -2,6 +2,7 @@ package nodeagent
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"github.com/cwj2001/cellglen/internal/core"
@@ -15,6 +16,35 @@ func (a *Agent) adoptCompletionLifetime(ctx context.Context, q command, w comple
 	if q.Operation != "create" && q.Operation != "restore" {
 		return nil
 	}
+	tx, err := a.journal.db.BeginTx(ctx, nil)
+	if err != nil {
+		return errors.New("canonical lease journal unavailable")
+	}
+	defer tx.Rollback()
+	if err := a.validateCompletionLifetimeInTx(tx, q, w); err != nil {
+		return err
+	}
+	expected, err := json.Marshal(w.Result.Instance)
+	if err != nil {
+		return errors.New("canonical completion encoding invalid")
+	}
+	if _, err = tx.Exec("UPDATE bindings SET payload=?,phase='completion-unknown' WHERE id=?", expected, w.Entity); err == nil {
+		_, err = tx.Exec("INSERT INTO deadlines VALUES(?,?) ON CONFLICT(id) DO UPDATE SET expires=excluded.expires", w.Entity, w.ExpiresAt.UnixNano())
+	}
+	if err == nil {
+		pendingResult := pending()
+		pendingResult.Instance = w.Result.Instance
+		encoded, _ := json.Marshal(pendingResult)
+		_, err = tx.Exec("UPDATE operations SET result=? WHERE key=? AND phase='pending'", encoded, w.Key)
+	}
+	if err != nil || tx.Commit() != nil {
+		return errors.New("canonical lease publication uncertain")
+	}
+	return nil
+}
+
+// Validation and the publication it authorizes must see the same journal cut.
+func (a *Agent) validateCompletionLifetimeInTx(tx *sql.Tx, q command, w completionWitness) error {
 	if q.Create == nil || w.Result.Instance == nil || w.Result.Pending || w.Result.Code != "" || w.Key != q.Key || w.CommandSHA256 != digest(q) || w.Entity != q.Create.ID || w.Owner.NodeID != a.cfg.ID || w.Owner.Incarnation != a.Incarnation() || w.Owner.Generation == 0 || w.PoolUUID != a.resources.Identity() || w.NativeHome != a.entityHomeIdentity(w.Entity) {
 		return errors.New("canonical completion identity invalid")
 	}
@@ -22,11 +52,6 @@ func (a *Agent) adoptCompletionLifetime(ctx context.Context, q command, w comple
 	if canonical.Owner != w.Owner || w.ReadyAt.IsZero() || !canonical.CreatedAt.Equal(w.ReadyAt) || !canonical.ExpiresAt.Equal(w.ExpiresAt) || !w.ExpiresAt.Equal(w.ReadyAt.Add(time.Duration(q.Create.TimeoutSeconds)*time.Second)) {
 		return errors.New("canonical completion lease invalid")
 	}
-	tx, err := a.journal.db.BeginTx(ctx, nil)
-	if err != nil {
-		return errors.New("canonical lease journal unavailable")
-	}
-	defer tx.Rollback()
 	var phase, digest, operationPhase string
 	var raw []byte
 	var cancelled bool
@@ -54,23 +79,6 @@ func (a *Agent) adoptCompletionLifetime(ctx context.Context, q command, w comple
 	expected, _ := json.Marshal(published)
 	if string(actual) != string(expected) {
 		return errors.New("canonical accepted identity changed")
-	}
-	// Publish the authenticated completion's exact canonical instance.
-	expected, err = json.Marshal(w.Result.Instance)
-	if err != nil {
-		return errors.New("canonical completion encoding invalid")
-	}
-	if _, err = tx.Exec("UPDATE bindings SET payload=?,phase='completion-unknown' WHERE id=?", expected, w.Entity); err == nil {
-		_, err = tx.Exec("INSERT INTO deadlines VALUES(?,?) ON CONFLICT(id) DO UPDATE SET expires=excluded.expires", w.Entity, w.ExpiresAt.UnixNano())
-	}
-	if err == nil {
-		pendingResult := pending()
-		pendingResult.Instance = w.Result.Instance
-		encoded, _ := json.Marshal(pendingResult)
-		_, err = tx.Exec("UPDATE operations SET result=? WHERE key=? AND phase='pending'", encoded, w.Key)
-	}
-	if err != nil || tx.Commit() != nil {
-		return errors.New("canonical lease publication uncertain")
 	}
 	return nil
 }

@@ -64,6 +64,7 @@ func TestObservationConstructorChargesFiniteCPUQuota(t *testing.T) {
 	// raw inputs change; the public admission projection is the asserted seam.
 	n.mu.Lock()
 	n.frame = n.reader.sample(time.Now(), n.starting)
+	n.publishCapacityLocked()
 	n.mu.Unlock()
 	denied := n.Admission(1000, 1<<30)
 	boundary := n.Admission(500, 1<<30)
@@ -97,6 +98,7 @@ func observeModel(n *NodeResources, model *observationModel, change func(*observ
 		model.mu.Unlock()
 	}
 	n.frame = n.reader.sample(time.Now(), n.starting)
+	n.publishCapacityLocked()
 	n.drainLocked()
 }
 
@@ -276,6 +278,7 @@ func TestObservationOwnsRetainedDomainsAndUsesSamplerFreshness(t *testing.T) {
 	}
 	n.mu.Lock()
 	n.frame = n.reader.sample(time.Now().Add(-time.Second), n.starting)
+	n.publishCapacityLocked()
 	n.mu.Unlock()
 	if a := n.Admission(1000, 1<<30); a.Accepting || a.Reason != "CPU observation stale" {
 		t.Fatalf("actual sampler publication freshness bypassed: %+v", a)
