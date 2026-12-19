@@ -29,6 +29,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/store"
+	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -38,17 +39,19 @@ var environmentKey = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,127}$`)
 // sandboxGateway receives execution authority only. Its handlers cannot call
 // PostgreSQL: administrative cluster policy belongs to the outer Server.
 type sandboxGateway struct {
-	cfg            Config
-	router         *executionRouter
-	dataHandler    atomic.Pointer[datagateway.Handler]
-	checkpoints    *checkpointstore.Store
-	bindings       map[string]core.Storage
-	secrets        *secretVault
-	apiKeyHash     [32]byte
-	prevAPIKeyHash [32]byte
-	hasPrevAPIKey  bool
-	wakeGroup      singleflight.Group
-	wakeBaseCtx    context.Context
+	cfg             Config
+	router          *executionRouter
+	dataHandler     atomic.Pointer[datagateway.Handler]
+	checkpoints     *checkpointstore.Store
+	templateBuilds  *templatebuild.Manager
+	templateDeletes sync.Map // templateID -> deletion in progress
+	bindings        map[string]core.Storage
+	secrets         *secretVault
+	apiKeyHash      [32]byte
+	prevAPIKeyHash  [32]byte
+	hasPrevAPIKey   bool
+	wakeGroup       singleflight.Group
+	wakeBaseCtx     context.Context
 }
 type Server struct {
 	*sandboxGateway
@@ -103,7 +106,10 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		s.policy.Close()
 		return nil, err
 	}
-	if err = s.configureExecution(ctx); err != nil {
+	if err = s.configureExecution(ctx); err == nil && cfg.TemplateBuild != nil && cfg.TemplateBuild.Enabled {
+		s.templateBuilds, err = templatebuild.NewManager(*cfg.TemplateBuild, s.syncTemplateToCluster)
+	}
+	if err != nil {
 		s.closeExecution()
 		_ = s.secrets.Close()
 		s.policy.Close()
@@ -133,6 +139,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /sandboxes/{id}/fork", s.api(s.e2bFork))
 	mux.HandleFunc("GET /snapshots", s.api(s.e2bListSnapshots))
 	mux.HandleFunc("GET /v2/templates", s.api(s.e2bTemplates))
+	s.registerTemplateV3Routes(mux)
 	mux.HandleFunc("GET /templates/aliases/{alias}", s.api(s.e2bTemplateAlias))
 	mux.HandleFunc("DELETE /templates/{templateID}", s.api(s.e2bDeleteTemplateOrSnapshot))
 	mux.HandleFunc("PUT /sandboxes/{id}/network", s.api(s.e2bUpdateNetwork))
@@ -165,7 +172,7 @@ func (s *Server) routes() http.Handler {
 	// Explicit 501 for known E2B endpoints intentionally deferred past v0.1.0.
 	for _, unimpl := range []string{
 		"/volumes", "/volumes/", "/volumecontent/",
-		"/v3/templates", "/teams", "/teams/",
+		"/teams", "/teams/",
 		"GET /sandboxes/metrics",
 		"GET /sandboxes/{id}/logs", "GET /v2/sandboxes/{id}/logs",
 	} {
@@ -186,6 +193,9 @@ func (s *Server) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
 		s.cancel()
+		if s.templateBuilds != nil {
+			err = s.templateBuilds.Close()
+		}
 		<-s.observeDone
 		if s.policyDone != nil {
 			<-s.policyDone
@@ -194,7 +204,7 @@ func (s *Server) Close() error {
 		if s.secrets != nil {
 			_ = s.secrets.Close()
 		}
-		err = s.policy.Close()
+		err = errors.Join(err, s.policy.Close())
 	})
 	return err
 }
@@ -452,6 +462,15 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 	if core.IsSnapshotID(templateID) {
 		s.restoreFromE2BCreate(w, r, templateID, request)
 		return
+	}
+	if s.templateBuilds != nil {
+		if id, ok := s.templateBuilds.ResolveAlias(templateID); ok {
+			templateID = id
+		}
+		if _, deleting := s.templateDeletes.Load(templateID); deleting {
+			reject(w, http.StatusConflict, "template deletion in progress")
+			return
+		}
 	}
 	known, complete := s.router.templateStatus(templateID)
 	if !known {

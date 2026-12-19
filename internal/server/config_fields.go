@@ -11,6 +11,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/store"
+	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
@@ -45,6 +46,13 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 		if err := egressbroker.ValidateConfigFields(*cfg.EgressBroker); err != nil {
 			return cfg, err
 		}
+	}
+	if cfg.TemplateBuild != nil {
+		build, err := templatebuild.NormalizeConfigFields(*cfg.TemplateBuild)
+		if err != nil {
+			return cfg, fmt.Errorf("templateBuild: %w", err)
+		}
+		cfg.TemplateBuild = &build
 	}
 	if cfg.MaxSnapshots == 0 {
 		cfg.MaxSnapshots = 32

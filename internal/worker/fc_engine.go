@@ -76,6 +76,12 @@ type Firecracker struct {
 	templateOrder     []string                       // sorted logical template IDs (multi-template mode)
 	sparse4KProbe     func(string) bool              // optional test override for 4 KiB SEEK_DATA/SEEK_HOLE probe
 
+	// Existing checkpoint and snapshot readers rely on the boot catalog above
+	// being immutable. Online changes are kept in a separate registry.
+	tplMu            sync.RWMutex
+	tplUpdateMu      sync.Mutex
+	dynamicTemplates map[string]fcValidatedTemplate
+
 	netMu     sync.RWMutex
 	maxSlots  int
 	nextSlot  int
@@ -113,48 +119,48 @@ func (f *Firecracker) Config() Config {
 	return c
 }
 
-// TemplateCatalog reports the immutable validated templates held by this
-// Firecracker worker. In single-template legacy mode, ID is empty and the
-// caller binds the single entry to its configured default template ID.
+// TemplateCatalog reports the current validated templates held by this
+// Firecracker worker. The legacy entry has an empty ID, which the caller binds
+// to its configured default template ID.
 func (f *Firecracker) TemplateCatalog() []TemplateMetadata {
-	if len(f.templates) > 0 {
-		out := make([]TemplateMetadata, 0, len(f.templateOrder))
-		for _, id := range f.templateOrder {
-			entry := f.templates[id]
-			out = append(out, TemplateMetadata{
-				ID:             entry.id,
-				ManifestSHA256: entry.identity,
-				Profile:        imagespec.Profile{CPUCount: entry.manifest.VCPUs, MemoryMB: entry.manifest.MemMiB, DiskSizeMB: entry.manifest.DiskSizeMB},
-				Launch:         entry.appManifest.Launch,
-				Manifest:       entry.manifest,
-			})
+	f.tplMu.RLock()
+	defer f.tplMu.RUnlock()
+	legacy := f.validatedTemplate.Validate() == nil && len(f.w.config.Templates) == 0
+	count := len(f.templateOrder) + len(f.dynamicTemplates)
+	if legacy {
+		count++
+	}
+	if count == 0 {
+		return nil
+	}
+	out := make([]TemplateMetadata, 0, count)
+	if legacy {
+		identity := f.validatedIdentity
+		if identity == "" {
+			identity, _ = f.validatedTemplate.Identity()
 		}
-		return out
+		out = append(out, fcTemplateMetadata(fcValidatedTemplate{
+			identity: identity, manifest: f.validatedTemplate, appManifest: f.w.templateManifest,
+		}))
 	}
-	if f.validatedTemplate.Validate() != nil {
-		return nil
+	for _, id := range f.templateOrder {
+		out = append(out, fcTemplateMetadata(f.templates[id]))
 	}
-	id := f.validatedIdentity
-	if id == "" {
-		id, _ = f.validatedTemplate.Identity()
+	if len(f.dynamicTemplates) != 0 {
+		for _, entry := range f.dynamicTemplates {
+			out = append(out, fcTemplateMetadata(entry))
+		}
+		slices.SortFunc(out, func(a, b TemplateMetadata) int { return strings.Compare(a.ID, b.ID) })
 	}
-	if id == "" {
-		return nil
-	}
-	return []TemplateMetadata{{
-		ManifestSHA256: id,
-		Profile:        imagespec.Profile{CPUCount: f.validatedTemplate.VCPUs, MemoryMB: f.validatedTemplate.MemMiB, DiskSizeMB: f.validatedTemplate.DiskSizeMB},
-		Launch:         f.w.templateManifest.Launch,
-		Manifest:       f.validatedTemplate,
-	}}
+	return out
 }
 
 func (f *Firecracker) validateInstance(i core.Instance) error {
-	if len(f.templates) == 0 {
-		return f.w.validateInstance(i)
-	}
-	tpl, ok := f.templates[i.TemplateID]
+	tpl, ok := f.registeredTemplate(i.TemplateID)
 	if !ok {
+		if len(f.w.config.Templates) == 0 {
+			return f.w.validateInstance(i)
+		}
 		return errors.New("unknown Firecracker template")
 	}
 	if !identifier.MatchString(i.ID) || core.ValidateStorageMode(i.StorageMode, i.StorageBindingID) != nil || (i.StorageMode != "none" && !identifier.MatchString(i.StorageBindingID)) || core.ValidateGuestPortMappings(i.Ports) != nil || len(i.AccessToken) < 32 || strings.ContainsAny(i.AccessToken, "\r\n\x00") || i.CPUCount != tpl.manifest.VCPUs || i.MemoryMB != tpl.manifest.MemMiB || i.DiskSizeMB != tpl.manifest.DiskSizeMB {
@@ -174,14 +180,13 @@ func (f *Firecracker) validateSuspension(ctx context.Context, i core.Instance) e
 }
 
 func (f *Firecracker) appManifestFor(templateID string) (imagespec.Manifest, error) {
-	if len(f.templates) > 0 {
-		tpl, ok := f.templates[templateID]
-		if !ok {
-			return imagespec.Manifest{}, errors.New("unknown Firecracker template")
-		}
+	if tpl, ok := f.registeredTemplate(templateID); ok {
 		return tpl.appManifest, nil
 	}
-	return f.w.templateManifest, nil
+	if len(f.w.config.Templates) == 0 {
+		return f.w.templateManifest, nil
+	}
+	return imagespec.Manifest{}, errors.New("unknown Firecracker template")
 }
 
 func (f *Firecracker) ProveApplication(ctx context.Context, i core.Instance) error {
@@ -752,18 +757,16 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	var compact *fcHibernationMetadata
 	var base *fcVerifiedBase
 	if snap == nil {
-		if len(f.templates) > 0 {
-			tpl, ok := f.templates[i.TemplateID]
-			if !ok {
-				err = errors.New("unknown Firecracker template")
-				return
-			}
+		if tpl, ok := f.registeredTemplate(i.TemplateID); ok {
 			source = tpl.cacheDir
-		} else {
-			source = f.Config().TemplateDir
-			if f.template != "" {
-				source = f.template
+		} else if len(f.w.config.Templates) == 0 {
+			source = f.template
+			if source == "" {
+				source = f.w.config.TemplateDir
 			}
+		} else {
+			err = errors.New("unknown Firecracker template")
+			return
 		}
 	} else {
 		var id string

@@ -1,0 +1,164 @@
+package worker
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"slices"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/fctemplate"
+	"github.com/cwj2001/cellglen/internal/imagespec"
+)
+
+// DynamicTemplateEngine can install and remove templates on a running worker.
+type DynamicTemplateEngine interface {
+	RegisterTemplate(ctx context.Context, spec TemplateConfig) (TemplateMetadata, error)
+	UnregisterTemplate(id string) error
+}
+
+var _ DynamicTemplateEngine = (*Firecracker)(nil)
+
+func (f *Firecracker) RegisterTemplate(ctx context.Context, spec TemplateConfig) (TemplateMetadata, error) {
+	if len(spec.ID) > 64 || core.IsSnapshotID(spec.ID) {
+		return TemplateMetadata{}, errors.New("invalid Firecracker template identifier")
+	}
+	if err := ValidateTemplatesFields(Config{Templates: []TemplateConfig{spec}}, true); err != nil {
+		return TemplateMetadata{}, err
+	}
+	if f.staticTemplateID(spec.ID) {
+		return TemplateMetadata{}, errors.New("cannot replace a static Firecracker template")
+	}
+	if err := ctx.Err(); err != nil {
+		return TemplateMetadata{}, err
+	}
+	c := f.w.config
+	manifest, err := fctemplate.Read(spec.Dir)
+	if err != nil {
+		return TemplateMetadata{}, err
+	}
+	if manifest.VCPUs != spec.CPUCount || manifest.MemMiB != spec.MemoryMB || manifest.DiskSizeMB != spec.DiskSizeMB {
+		return TemplateMetadata{}, errors.New("Firecracker template CPU, memory or raw disk geometry does not match registration")
+	}
+	if err = pinnedFile(c.Firecracker, manifest.FirecrackerSHA256); err != nil {
+		return TemplateMetadata{}, err
+	}
+	if err = pinnedFile(c.Kernel, manifest.KernelSHA256); err != nil {
+		return TemplateMetadata{}, err
+	}
+	if err = manifest.ValidateArtifactsContext(ctx, spec.Dir); err != nil {
+		return TemplateMetadata{}, err
+	}
+	resources := f.w.resources
+	if resources.DiskQuotaEnabled() {
+		if _, err = validateFCRootfsWithQuota(spec.Dir, spec.DiskSizeMB, resources); err != nil {
+			return TemplateMetadata{}, err
+		}
+	}
+	identity, err := manifest.Identity()
+	if err != nil {
+		return TemplateMetadata{}, err
+	}
+	appManifest, err := loadFCAppManifest(spec.Dir)
+	if err != nil {
+		return TemplateMetadata{}, err
+	}
+	entry := fcValidatedTemplate{
+		id:          spec.ID,
+		cacheDir:    filepath.Join(c.Home, "snapshots", "template-"+identity),
+		identity:    identity,
+		manifest:    manifest,
+		appManifest: appManifest,
+	}
+
+	// Serialize publishers and removals across cache admission. Readers need
+	// only the short registry lock and never wait for artifact I/O.
+	f.tplUpdateMu.Lock()
+	defer f.tplUpdateMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return TemplateMetadata{}, err
+	}
+	f.tplMu.RLock()
+	_, replacing := f.dynamicTemplates[spec.ID]
+	count := len(f.dynamicTemplates) + len(c.Templates)
+	if len(c.Templates) == 0 && f.template != "" {
+		count++
+	}
+	f.tplMu.RUnlock()
+	if !replacing && count >= MaxTemplates {
+		return TemplateMetadata{}, errors.New("Firecracker template catalog is full")
+	}
+	if err = publishFCTemplateDirWithQuota(c.Home, spec.Dir, &entry, resources); err != nil {
+		return TemplateMetadata{}, err
+	}
+	if err = ctx.Err(); err != nil {
+		return TemplateMetadata{}, err
+	}
+	f.tplMu.Lock()
+	if f.dynamicTemplates == nil {
+		f.dynamicTemplates = make(map[string]fcValidatedTemplate)
+	}
+	f.dynamicTemplates[spec.ID] = entry
+	f.tplMu.Unlock()
+	return fcTemplateMetadata(entry), nil
+}
+
+func (f *Firecracker) UnregisterTemplate(id string) error {
+	if f.staticTemplateID(id) {
+		return errors.New("cannot remove a static Firecracker template")
+	}
+	f.tplUpdateMu.Lock()
+	defer f.tplUpdateMu.Unlock()
+	f.tplMu.Lock()
+	defer f.tplMu.Unlock()
+	if _, ok := f.dynamicTemplates[id]; !ok {
+		return errors.New("unknown Firecracker template")
+	}
+	// The immutable cache may still be used by other IDs or open operations.
+	delete(f.dynamicTemplates, id)
+	return nil
+}
+
+func (f *Firecracker) registeredTemplate(id string) (fcValidatedTemplate, bool) {
+	f.tplMu.RLock()
+	defer f.tplMu.RUnlock()
+	if entry, ok := f.dynamicTemplates[id]; ok {
+		return entry, true
+	}
+	entry, ok := f.templates[id]
+	return entry, ok
+}
+
+func (f *Firecracker) staticTemplateID(id string) bool {
+	if id == "" && len(f.w.config.Templates) == 0 && f.template != "" {
+		return true
+	}
+	for _, spec := range f.w.config.Templates {
+		if spec.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func fcTemplateMetadata(entry fcValidatedTemplate) TemplateMetadata {
+	m := entry.manifest
+	var launch *imagespec.RuntimePlan
+	if plan := entry.appManifest.Launch; plan != nil {
+		copyPlan := *plan
+		copyPlan.Command = slices.Clone(plan.Command)
+		if plan.Readiness != nil {
+			probe := *plan.Readiness
+			probe.Command = slices.Clone(probe.Command)
+			copyPlan.Readiness = &probe
+		}
+		launch = &copyPlan
+	}
+	return TemplateMetadata{
+		ID:             entry.id,
+		ManifestSHA256: entry.identity,
+		Profile:        imagespec.Profile{CPUCount: m.VCPUs, MemoryMB: m.MemMiB, DiskSizeMB: m.DiskSizeMB},
+		Launch:         launch,
+		Manifest:       m,
+	}
+}

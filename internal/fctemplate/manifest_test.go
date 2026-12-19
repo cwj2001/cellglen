@@ -1,6 +1,7 @@
 package fctemplate
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -40,7 +41,7 @@ func TestValidateArtifactsParallelAndOrdered(t *testing.T) {
 				if filepath.Base(path) == "rootfs.ext4" {
 					<-root
 				}
-				return measure(path)
+				return measureContext(context.Background(), path)
 			})
 		}()
 		synctest.Wait()

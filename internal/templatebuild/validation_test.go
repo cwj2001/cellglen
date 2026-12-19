@@ -1,0 +1,115 @@
+package templatebuild
+
+import (
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/cwj2001/cellglen/internal/core"
+)
+
+func TestBuildSpecValidation(t *testing.T) {
+	snapshotID, err := core.ExecutionIDForOperation("abcdefg", true, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := BuildSpec{TemplateID: "py-3_12", BaseImage: "registry.example:5000/python:3.12-slim", BuildArgs: map[string]string{"FLAG": "a value; not a shell"}}
+	got, err := ValidateSpec(base, Config{})
+	if err != nil || got.CPUCount != 1 || got.MemoryMB != 512 || got.DiskSizeMB != 1024 || got.Alias != base.TemplateID {
+		t.Fatalf("defaulted specification = %+v, %v", got, err)
+	}
+	for _, bad := range []string{"", "-flag", "a..b", "a.b", "a/b", "../escape", snapshotID, strings.Repeat("a", 65)} {
+		for _, spec := range []BuildSpec{{TemplateID: bad, BaseImage: "alpine"}, {TemplateID: "tpl", Alias: bad, BaseImage: "alpine"}} {
+			if spec.TemplateID == "tpl" && bad == "" {
+				continue
+			}
+			if _, err := ValidateSpec(spec, Config{}); !errors.Is(err, ErrInvalidSpec) {
+				t.Errorf("accepted ID/alias %q: %v", bad, err)
+			}
+		}
+	}
+	for _, img := range []string{"", "--build-arg", "bad image", "a;true", "a..b", "bad\x00image"} {
+		spec := base
+		spec.BaseImage = img
+		if _, err := ValidateSpec(spec, Config{}); !errors.Is(err, ErrInvalidSpec) {
+			t.Errorf("accepted image %q: %v", img, err)
+		}
+	}
+	for _, bad := range []BuildSpec{
+		{CPUCount: -1}, {CPUCount: 9}, {MemoryMB: 127}, {MemoryMB: 16385}, {DiskSizeMB: -1}, {DiskSizeMB: 16385},
+		{ReadyCmd: "check"}, {StartCmd: "bad\x00cmd"}, {StartCmd: strings.Repeat("x", 2049)}, {StartCmd: "app", ReadyCmd: "\x00"},
+		{BuildArgs: map[string]string{"1bad": "val"}}, {BuildArgs: map[string]string{"ARG": "\r\n"}}, {BuildArgs: map[string]string{"OK": "\x00"}},
+		{BuildArgs: map[string]string{"OK": strings.Repeat("a", 1025)}}, {Tags: []string{"../escape"}}, {Tags: []string{""}},
+	} {
+		bad.TemplateID, bad.BaseImage = base.TemplateID, base.BaseImage
+		if _, err := ValidateSpec(bad, Config{}); !errors.Is(err, ErrInvalidSpec) {
+			t.Errorf("accepted bad spec %+v: %v", bad, err)
+		}
+	}
+	c := Config{DefaultCPUCount: 2, MaxCPUCount: 2, DefaultDiskSizeMB: 1, MaxDiskSizeMB: 1, DefaultMemoryMB: 128, MaxMemoryMB: 128}
+	got, err = ValidateSpec(base, c)
+	if err != nil || got.CPUCount != 2 || got.DiskSizeMB != 1 || got.MemoryMB != 128 {
+		t.Fatalf("custom profile = %+v, %v", got, err)
+	}
+	base.CPUCount = 3
+	if _, err := ValidateSpec(base, c); !errors.Is(err, ErrInvalidSpec) {
+		t.Errorf("ignored controller CPU limit: %v", err)
+	}
+}
+
+func TestOnlineDockerfileValidation(t *testing.T) {
+	for _, recipe := range []string{
+		"# FROM ignored\nfRoM alpine:3.20\nRUN echo test\n",
+		"FROM --platform=linux/amd64 golang AS build\nFROM alpine\nCOPY --from=build /go/app /bin/app",
+		"FROM alpine\nCOPY --chown=0:0 [\"file name\",\"/root/file\"]\nADD ./a ./b /app/",
+		"FROM alpine\nRUN --mount=type=cache,target=/tmp apk update",
+	} {
+		if _, err := ValidateSpec(BuildSpec{TemplateID: "app", Dockerfile: recipe}, Config{}); err != nil {
+			t.Errorf("rejected valid Dockerfile %q: %v", recipe, err)
+		}
+	}
+	for _, recipe := range []string{
+		"# FROM alpine", "RUN echo FROM alpine", "FROM", "FROM -flag", "FROM x;y", "FROM alpine other", "FROM alpine\x00", "FROM alpine\n" + strings.Repeat(" ", 65536),
+		"FROM alpine\nCOPY ../host /app", "FROM alpine\nCOPY --chown=0:0 ok /etc/passwd /app/", "FROM alpine\nADD a/../b /app",
+		`FROM alpine
+COPY ["\u002e\u002e/host", "/app"]`, "FROM alpine\nCOPY \"/root/file\" /app", "FROM alpine\nCOPY --from= /host /app",
+		"FROM alpine\nRUN --mount=type=bind,target=/src echo test", "FROM alpine\nRUN --mount=type=secret,id=x echo test", "FROM alpine\nRUN --mount=type=ssh git clone git://example",
+		"FROM alpine\nRUN --mount=target=/app,type=bind true", "FROM alpine\nRUN --mount=target=/app true", "FROM alpine\nONBUILD ADD ../x /x",
+		"FROM alpine\nCO\\\nPY ../x /x", "FROM alpine\nRUN --mou\\\nnt=type=ssh true", "FROM alpine\nCOPY foo \\\n  # hidden\n  ../x /app/",
+	} {
+		if _, err := ValidateSpec(BuildSpec{TemplateID: "app", Dockerfile: recipe}, Config{}); !errors.Is(err, ErrInvalidSpec) {
+			t.Errorf("accepted unsafe Dockerfile %.100q: %v", recipe, err)
+		}
+	}
+	if _, err := ValidateSpec(BuildSpec{TemplateID: "app", Dockerfile: "FROM alpine"}, Config{MaxDockerfileBytes: 10}); !errors.Is(err, ErrInvalidSpec) {
+		t.Error("ignored Dockerfile byte limit")
+	}
+}
+
+func TestBuildConfigurationBounds(t *testing.T) {
+	base := Config{Enabled: true, Backend: "fake", WorkDir: "/work", Store: StoreConfig{LocalDir: "/bundles"}}
+	cfg, err := NormalizeConfigFields(base)
+	if err != nil || !*cfg.AutoSyncNodes || cfg.MaxConcurrentBuilds != 2 || cfg.BuildTimeoutSeconds != 900 || cfg.MaxDockerfileBytes != 65536 {
+		t.Fatalf("build defaults = %+v, %v", cfg, err)
+	}
+	for _, change := range []func(*Config){
+		func(c *Config) { c.Backend = "" }, func(c *Config) { c.Backend = "firecracker" }, func(c *Config) { c.Backend = "docker" }, func(c *Config) { c.WorkDir = "/" }, func(c *Config) { c.WorkDir = "/tmp/../work" }, func(c *Config) { c.Store.LocalDir = "relative" }, func(c *Config) { c.Store.Prefix = "../templates" },
+		func(c *Config) { c.MaxConcurrentBuilds = 17 }, func(c *Config) { c.BuildTimeoutSeconds = 9 }, func(c *Config) { c.BuildTimeoutSeconds = 3601 }, func(c *Config) { c.MaxDockerfileBytes = 262145 }, func(c *Config) { c.MaxCPUCount = 33 }, func(c *Config) { c.DefaultCPUCount = 9 }, func(c *Config) { c.MaxMemoryMB = 1048577 }, func(c *Config) { c.MaxDiskSizeMB = 1048577 },
+	} {
+		bad := base
+		change(&bad)
+		if _, err := NormalizeConfigFields(bad); err == nil {
+			t.Errorf("accepted invalid config %+v", bad)
+		}
+	}
+	fc := FirecrackerBuildConfig{Helper: "/helper", Envd: "/envd", Source: "/recipe", ContainerRuntime: "buildah"}
+	base.Backend, base.Firecracker = "firecracker", &fc
+	cfg, err = NormalizeConfigFields(base)
+	if err != nil || cfg.Firecracker.SlotMin != 1 || cfg.Firecracker.SlotMax != 16 || fc.SlotMax != 0 {
+		t.Fatalf("firecracker defaults: %+v %v", cfg.Firecracker, err)
+	}
+	fc.SlotMin, fc.SlotMax = 9, 8
+	if _, err := NormalizeConfigFields(base); err == nil {
+		t.Error("accepted inverted slot range")
+	}
+}

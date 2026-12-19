@@ -4,6 +4,7 @@
 package fctemplate
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -97,8 +98,13 @@ func Read(dir string) (Manifest, error) {
 // Measure records the actual produced bytes. The requested geometry must match
 // the raw rootfs length; the builder does not silently resize a captured disk.
 func (m Manifest) Measure(dir string) (Manifest, error) {
+	return m.MeasureContext(context.Background(), dir)
+}
+
+// MeasureContext is Measure with cancellation between artifact reads.
+func (m Manifest) MeasureContext(ctx context.Context, dir string) (Manifest, error) {
 	for _, a := range m.artifacts() {
-		size, digest, err := measure(filepath.Join(dir, a.name))
+		size, digest, err := measureContext(ctx, filepath.Join(dir, a.name))
 		if err != nil {
 			return m, err
 		}
@@ -120,6 +126,14 @@ func (m *Manifest) artifacts() []artifact {
 // ValidateArtifacts checks every restore input, including byte lengths. A cache
 // directory's existence is not evidence that it is complete or intact.
 func (m Manifest) ValidateArtifacts(dir string) error {
+	return m.ValidateArtifactsContext(context.Background(), dir)
+}
+
+// ValidateArtifactsContext is ValidateArtifacts with cancellation between reads.
+func (m Manifest) ValidateArtifactsContext(ctx context.Context, dir string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := m.Validate(); err != nil {
 		return err
 	}
@@ -130,7 +144,9 @@ func (m Manifest) ValidateArtifacts(dir string) error {
 	if !info.IsDir() {
 		return errors.New("Firecracker template is not a directory")
 	}
-	return m.validateArtifacts(dir, measure)
+	return m.validateArtifacts(dir, func(path string) (int64, string, error) {
+		return measureContext(ctx, path)
+	})
 }
 
 func (m *Manifest) validateArtifacts(dir string, measure func(string) (int64, string, error)) error {
@@ -148,7 +164,10 @@ func (m *Manifest) validateArtifacts(dir string, measure func(string) (int64, st
 	})
 }
 
-func measure(path string) (int64, string, error) {
+func measureContext(ctx context.Context, path string) (int64, string, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, "", err
+	}
 	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return 0, "", err
@@ -162,7 +181,7 @@ func measure(path string) (int64, string, error) {
 		return 0, "", fmt.Errorf("invalid template artifact %s", path)
 	}
 	h := sha256.New()
-	n, err := io.Copy(h, f)
+	n, err := io.Copy(h, contextReader{ctx: ctx, reader: f})
 	if err != nil {
 		return 0, "", err
 	}
@@ -174,4 +193,16 @@ func measure(path string) (int64, string, error) {
 		return 0, "", errors.New("template artifact changed during validation")
 	}
 	return n, hex.EncodeToString(h.Sum(nil)), nil
+}
+
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r contextReader) Read(buf []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.reader.Read(buf)
 }

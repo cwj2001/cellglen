@@ -1,0 +1,420 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/managementjson"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/startup"
+	"github.com/cwj2001/cellglen/internal/templatebuild"
+)
+
+func (s *sandboxGateway) registerTemplateV3Routes(mux *http.ServeMux) {
+	register := func(pattern string, handler http.HandlerFunc) {
+		if s.templateBuilds == nil {
+			handler = s.notImplemented
+		}
+		mux.HandleFunc(pattern, s.api(handler))
+	}
+	register("GET /v3/templates", s.e2bTemplates)
+	register("POST /v3/templates", s.createTemplateV3)
+	register("POST /v3/templates/{templateID}/builds/{buildID}", s.triggerTemplateBuildV3)
+	register("GET /v3/templates/{templateID}/builds/{buildID}/status", s.templateBuildStatusV3)
+	register("DELETE /v3/templates/{templateID}", s.deleteTemplateV3)
+}
+
+// Reject duplicate keys, case variants, nulls and unknown fields before
+// collapsing the SDK's synonymous names to the builder's single input shape.
+func decodeTemplateBuild(raw json.RawMessage) (templatebuild.BuildSpec, error) {
+	var spec templatebuild.BuildSpec
+	var name, from, image string
+	fields, err := createIntentObject(raw, "templateID", "alias", "name", "baseImage", "fromImage", "image", "dockerfile", "buildArgs", "cpuCount", "memoryMB", "diskSizeMB", "startCmd", "readyCmd", "withS3FS", "tags")
+	if err != nil {
+		return spec, templatebuild.ErrInvalidSpec
+	}
+	for key, dst := range map[string]any{
+		"templateID": &spec.TemplateID, "alias": &spec.Alias, "name": &name,
+		"baseImage": &spec.BaseImage, "fromImage": &from, "image": &image, "dockerfile": &spec.Dockerfile,
+		"cpuCount": &spec.CPUCount, "memoryMB": &spec.MemoryMB, "diskSizeMB": &spec.DiskSizeMB,
+		"startCmd": &spec.StartCmd, "readyCmd": &spec.ReadyCmd, "withS3FS": &spec.WithS3FS, "tags": &spec.Tags,
+	} {
+		if _, exists := fields[key]; !exists {
+			continue
+		}
+		if !createIntentRequired(fields, key, dst) {
+			return spec, templatebuild.ErrInvalidSpec
+		}
+		if size, ok := dst.(*int); ok && *size < 1 {
+			return spec, templatebuild.ErrInvalidSpec
+		}
+	}
+	if args, ok := fields["buildArgs"]; ok {
+		spec.BuildArgs, err = createIntentStringMap(args)
+		if err != nil || spec.BuildArgs == nil {
+			return spec, templatebuild.ErrInvalidSpec
+		}
+	}
+	for _, ref := range []string{from, image} {
+		if ref == "" {
+			continue
+		}
+		if spec.BaseImage != "" && spec.BaseImage != ref {
+			return spec, templatebuild.ErrInvalidSpec
+		}
+		spec.BaseImage = ref
+	}
+	if name != "" && !templatebuild.ValidTemplateID(name) {
+		return spec, templatebuild.ErrInvalidSpec
+	}
+	if spec.Alias == "" {
+		spec.Alias = name
+	}
+	if spec.TemplateID == "" {
+		spec.TemplateID = spec.Alias
+	}
+	if spec.TemplateID == "" {
+		spec.TemplateID, err = newSecret("tpl-", 8)
+	}
+	return spec, err
+}
+
+func (s *sandboxGateway) createTemplateV3(w http.ResponseWriter, r *http.Request) {
+	limit := max(256<<10, s.cfg.TemplateBuild.MaxDockerfileBytes+(32<<10))
+	var raw json.RawMessage
+	if managementjson.Decode(w, r, &raw, int64(limit)) != nil {
+		reject(w, http.StatusBadRequest, "invalid template build request")
+		return
+	}
+	spec, err := decodeTemplateBuild(raw)
+	if err != nil {
+		templateBuildError(w, err)
+		return
+	}
+	if s.router.hasTemplateName(spec.TemplateID, spec.Alias) {
+		templateBuildError(w, templatebuild.ErrConflict)
+		return
+	}
+	rec, err := s.templateBuilds.StartBuild(r.Context(), spec)
+	if err != nil {
+		templateBuildError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, templateBuildInfo(rec))
+}
+
+// Static IDs remain reserved even when a node is not currently accepting.
+func (d *executionRouter) hasTemplateName(id, alias string) bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	matches := func(name string) bool { return name != "" && (name == id || name == alias) }
+	for _, n := range d.byID {
+		if matches(n.config.TemplateID) {
+			return true
+		}
+		for _, t := range n.info.TemplateCatalog {
+			if matches(t.TemplateID) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func templateBuildInfo(rec templatebuild.BuildRecord) map[string]any {
+	spec := rec.Spec
+	return map[string]any{
+		"templateID": spec.TemplateID, "buildID": rec.BuildID, "status": rec.Status,
+		"alias": spec.Alias, "aliases": []string{spec.Alias}, "names": []string{spec.Alias},
+		"cpuCount": spec.CPUCount, "memoryMB": spec.MemoryMB, "diskSizeMB": spec.DiskSizeMB, "createdAt": rec.CreatedAt,
+	}
+}
+
+// The initial POST already queued the build. The SDK trigger acknowledges that
+// exact build without re-running it or changing its immutable specification.
+func (s *sandboxGateway) triggerTemplateBuildV3(w http.ResponseWriter, r *http.Request) {
+	if r.ContentLength != 0 {
+		var body map[string]json.RawMessage
+		if managementjson.Decode(w, r, &body, 256<<10) != nil {
+			reject(w, 400, "invalid build trigger")
+			return
+		}
+	}
+	rec, err := s.templateBuilds.GetTemplate(r.PathValue("templateID"))
+	if err != nil || rec.BuildID != r.PathValue("buildID") {
+		templateBuildError(w, templatebuild.ErrNotFound)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, templateBuildInfo(rec))
+}
+
+type templateBuildLog struct {
+	Timestamp time.Time `json:"timestamp"`
+	Level     string    `json:"level"`
+	Message   string    `json:"message"`
+}
+
+func (s *sandboxGateway) templateBuildStatusV3(w http.ResponseWriter, r *http.Request) {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	var offset uint64
+	if values, ok := query["logsOffset"]; ok && err == nil && len(values) == 1 {
+		offset, err = strconv.ParseUint(values[0], 10, strconv.IntSize-1)
+	}
+	if err != nil || len(query) != 0 && (len(query) != 1 || len(query["logsOffset"]) != 1) {
+		reject(w, http.StatusBadRequest, "logsOffset must be a non-negative integer")
+		return
+	}
+	rec, err := s.templateBuilds.GetBuild(r.PathValue("templateID"), r.PathValue("buildID"), int(offset))
+	if err != nil {
+		templateBuildError(w, err)
+		return
+	}
+	out := templateBuildInfo(rec)
+	if rec.Logs == nil {
+		rec.Logs = []string{}
+	}
+	if rec.SyncedNodes == nil {
+		rec.SyncedNodes = []string{}
+	}
+	if rec.SyncErrors == nil {
+		rec.SyncErrors = map[string]string{}
+	}
+	entries := make([]templateBuildLog, len(rec.Logs))
+	for i, msg := range rec.Logs {
+		entries[i] = templateBuildLog{Timestamp: rec.LogTimes[i], Level: "info", Message: msg}
+	}
+	out["logs"], out["logEntries"], out["logsOffset"] = rec.Logs, entries, rec.LogOffset
+	out["manifestSHA256"], out["bundleSHA256"], out["bundleBytes"] = rec.ManifestSHA256, rec.BundleSHA256, rec.BundleBytes
+	out["syncedNodes"], out["syncErrors"] = rec.SyncedNodes, rec.SyncErrors
+	out["updatedAt"], out["finishedAt"] = rec.UpdatedAt, nil
+	if !rec.FinishedAt.IsZero() {
+		out["finishedAt"] = rec.FinishedAt
+	}
+	if rec.Error != "" {
+		out["error"], out["reason"] = rec.Error, map[string]string{"message": rec.Error}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func templateBuildError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, templatebuild.ErrInvalidSpec):
+		reject(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, templatebuild.ErrNotFound):
+		reject(w, http.StatusNotFound, templatebuild.ErrNotFound.Error())
+	case errors.Is(err, templatebuild.ErrConflict), errors.Is(err, templatebuild.ErrBuildInProgress), errors.Is(err, templatebuild.ErrTemplateInUse):
+		reject(w, http.StatusConflict, err.Error())
+	case errors.Is(err, templatebuild.ErrDisabled):
+		reject(w, http.StatusNotImplemented, templatebuild.ErrDisabled.Error())
+	default:
+		reject(w, http.StatusServiceUnavailable, "template operation unavailable")
+	}
+}
+
+// Published templates without a ready host (e.g. autoSyncNodes=false) remain
+// discoverable, but only the validated node catalog can make them schedulable.
+func (s *sandboxGateway) visibleTemplates() ([]templateCatalogEntry, map[string]templatebuild.BuildRecord) {
+	entries := s.router.templateCatalog(s.cfg.TemplateID).Templates
+	if s.templateBuilds == nil {
+		return entries, nil
+	}
+	managed := s.templateBuilds.ListTemplates()
+	builds := make(map[string]templatebuild.BuildRecord, len(managed))
+	// Both lists are sorted by template ID, including multiple node variants.
+	index := 0
+	observed := entries
+	for _, rec := range managed {
+		spec := rec.Spec
+		builds[spec.TemplateID] = rec
+		for index < len(observed) && observed[index].TemplateID < spec.TemplateID {
+			index++
+		}
+		if index == len(observed) || observed[index].TemplateID != spec.TemplateID {
+			entries = append(entries, templateCatalogEntry{TemplateID: spec.TemplateID, ManifestSHA256: rec.ManifestSHA256, CPUCount: spec.CPUCount, MemoryMB: spec.MemoryMB, DiskSizeMB: spec.DiskSizeMB})
+		}
+	}
+	if len(entries) > len(observed) {
+		// Only absent IDs were appended. Keep the router's manifest, CPU,
+		// memory and disk ordering for variants of the same template.
+		slices.SortStableFunc(entries, func(a, b templateCatalogEntry) int {
+			return strings.Compare(a.TemplateID, b.TemplateID)
+		})
+	}
+	return entries, builds
+}
+
+// A post-mutation read must not join a single-flight Info request started
+// before the mutation. Reuse the router's generation, custody and policy checks.
+func (s *sandboxGateway) refreshNodeCatalog(ctx context.Context, n *executionNode) error {
+	ctx, cancel := context.WithTimeout(ctx, observationTimeout)
+	defer cancel()
+	// Concurrent build completions must not supersede one another's Info
+	// generations. Hold only this node's gate, never the router lock, over RPC.
+	select {
+	case n.catalogRefresh <- struct{}{}:
+		defer func() { <-n.catalogRefresh }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	start, ok := s.router.beginObservation(n)
+	if !ok {
+		return nodeagent.ErrConflict
+	}
+	info, err := n.service.Info(ctx)
+	if err != nil {
+		s.router.observationFailed(n, start)
+		return err
+	}
+	if !s.router.recordObservation(n, info, s.cfg.ClusterID, start) {
+		return nodeagent.ErrConflict
+	}
+	return nil
+}
+
+func (s *sandboxGateway) syncTemplateToCluster(ctx context.Context, rec templatebuild.BuildRecord) ([]string, map[string]string, error) {
+	nodes := s.router.nodes()
+	req := nodeagent.TemplateSyncRequest{TemplateID: rec.Spec.TemplateID, BuildID: rec.BuildID, ManifestSHA256: rec.ManifestSHA256, BundleSHA256: rec.BundleSHA256}
+	failures := make([]string, len(nodes))
+	startup.For(len(nodes), 4, func(i int) {
+		n := nodes[i]
+		service, ok := n.service.(nodeagent.TemplateSyncService)
+		if !ok {
+			failures[i] = "template_sync_unsupported"
+			return
+		}
+		installed, err := service.SyncTemplate(ctx, req)
+		if err != nil {
+			failures[i] = "template_sync_failed"
+			var refusal *nodeagent.Error
+			if errors.As(err, &refusal) {
+				failures[i] = refusal.Code
+			}
+			return
+		}
+		if err := s.refreshNodeCatalog(ctx, n); err != nil {
+			failures[i] = "template_catalog_unavailable"
+			return
+		}
+		observed, ok := s.router.nodeTemplate(n, req.TemplateID)
+		if !ok || installed != observed || observed.ManifestSHA256 != req.ManifestSHA256 {
+			failures[i] = "template_catalog_mismatch"
+		}
+	})
+	synced := make([]string, 0, len(nodes))
+	syncErrors := make(map[string]string)
+	for i, n := range nodes {
+		if failures[i] != "" {
+			syncErrors[n.config.ID] = failures[i]
+		} else {
+			synced = append(synced, n.config.ID)
+		}
+	}
+	err := ctx.Err()
+	if err == nil && len(nodes) > 0 && len(synced) == 0 {
+		err = errors.New("no execution node synced template")
+	}
+	return synced, syncErrors, err
+}
+
+// The legacy endpoint also calls this after handling snapshot IDs. It still
+// distinguishes static templates from missing IDs when v3 is disabled.
+func (s *sandboxGateway) deleteTemplateV3(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("templateID")
+	if s.templateBuilds != nil {
+		if _, busy := s.templateDeletes.LoadOrStore(id, struct{}{}); busy {
+			reject(w, 409, "template deletion in progress")
+			return
+		}
+		defer s.templateDeletes.Delete(id)
+		rec, err := s.templateBuilds.GetTemplate(id)
+		if err == nil {
+			if rec.Status == "building" {
+				templateBuildError(w, templatebuild.ErrBuildInProgress)
+				return
+			}
+			if rec.ManifestSHA256 != "" {
+				if err := s.removeTemplateFromCluster(r.Context(), rec); err != nil {
+					templateBuildError(w, err)
+					return
+				}
+			}
+			if err := s.templateBuilds.DeleteTemplate(r.Context(), id); err != nil {
+				templateBuildError(w, err)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if !errors.Is(err, templatebuild.ErrNotFound) {
+			templateBuildError(w, err)
+			return
+		}
+	}
+	if s.router.hasTemplateName(id, "") {
+		reject(w, http.StatusNotImplemented, "static node templates cannot be deleted via API")
+		return
+	}
+	reject(w, http.StatusNotFound, "template or snapshot not found")
+}
+
+func (s *sandboxGateway) removeTemplateFromCluster(ctx context.Context, rec templatebuild.BuildRecord) error {
+	id := rec.Spec.TemplateID
+	nodes := s.router.nodes()
+	targets := make([]nodeagent.TemplateSyncService, len(nodes))
+	// The aggregate list intentionally tolerates partial outages. Deletion
+	// requires a complete page chain from every node before the first removal.
+	err := startup.Check(len(nodes), 4, func(i int) error {
+		n := nodes[i]
+		instances, err := s.router.nodeCatalog(ctx, n.config.ID)
+		if err != nil {
+			return err
+		}
+		for _, instance := range instances {
+			if instance.TemplateID == id {
+				return templatebuild.ErrTemplateInUse
+			}
+		}
+		if err := s.refreshNodeCatalog(ctx, n); err != nil {
+			return err
+		}
+		s.router.mu.RLock()
+		present := slices.ContainsFunc(n.info.TemplateCatalog, func(t nodeagent.TemplateInfo) bool {
+			return t.TemplateID == id && t.ManifestSHA256 == rec.ManifestSHA256
+		})
+		s.router.mu.RUnlock()
+		if present {
+			service, ok := n.service.(nodeagent.TemplateSyncService)
+			if !ok {
+				return errors.New("node does not support template removal")
+			}
+			targets[i] = service
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return startup.Check(len(nodes), 4, func(i int) error {
+		if targets[i] == nil {
+			return nil
+		}
+		// The node checks its journal again under the admission lock, closing
+		// the race with a new sandbox after the controller preflight.
+		err := targets[i].RemoveTemplate(ctx, id)
+		if err != nil && !errors.Is(err, nodeagent.ErrNotFound) {
+			var refusal *nodeagent.Error
+			if errors.Is(err, nodeagent.ErrConflict) || errors.As(err, &refusal) && refusal.Code == "template_in_use" {
+				return templatebuild.ErrTemplateInUse
+			}
+			return err
+		}
+		return s.refreshNodeCatalog(ctx, nodes[i])
+	})
+}

@@ -312,14 +312,7 @@ func (s *sandboxGateway) e2bDeleteTemplateOrSnapshot(w http.ResponseWriter, r *h
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	cat := s.router.templateCatalog(s.cfg.TemplateID)
-	for _, entry := range cat.Templates {
-		if entry.TemplateID == id {
-			reject(w, http.StatusNotImplemented, "static node templates cannot be deleted via API")
-			return
-		}
-	}
-	reject(w, http.StatusNotFound, "template or snapshot not found")
+	s.deleteTemplateV3(w, r)
 }
 
 // restoreFromE2BCreate handles E2B Sandbox.create(snapshotId) on both create routes.
@@ -595,11 +588,16 @@ func (s *sandboxGateway) e2bMetrics(w http.ResponseWriter, r *http.Request) {
 
 // e2bTemplates implements E2B v2.55.0 GET /v2/templates -> 200 Template[].
 func (s *sandboxGateway) e2bTemplates(w http.ResponseWriter, r *http.Request) {
-	cat := s.router.templateCatalog(s.cfg.TemplateID)
-	now := time.Now().UTC().Format(time.RFC3339)
-	out := make([]map[string]any, 0, len(cat.Templates))
-	for _, entry := range cat.Templates {
-		buildID := entry.ManifestSHA256
+	entries, builds := s.visibleTemplates()
+	now := time.Now().UTC()
+	out := make([]map[string]any, 0, len(entries))
+	for _, entry := range entries {
+		buildID, alias := entry.ManifestSHA256, entry.TemplateID
+		created, updated := now, now
+		if build, ok := builds[entry.TemplateID]; ok && build.ManifestSHA256 == entry.ManifestSHA256 {
+			buildID, alias = build.BuildID, build.Spec.Alias
+			created, updated = build.CreatedAt, build.UpdatedAt
+		}
 		if buildID == "" {
 			buildID = entry.TemplateID
 		}
@@ -610,10 +608,11 @@ func (s *sandboxGateway) e2bTemplates(w http.ResponseWriter, r *http.Request) {
 			"memoryMB":      entry.MemoryMB,
 			"diskSizeMB":    entry.DiskSizeMB,
 			"public":        true,
-			"aliases":       []string{entry.TemplateID},
-			"names":         []string{entry.TemplateID},
-			"createdAt":     now,
-			"updatedAt":     now,
+			"aliases":       []string{alias},
+			"names":         []string{alias},
+			"readyNodes":    entry.ReadyNodes,
+			"createdAt":     created.Format(time.RFC3339),
+			"updatedAt":     updated.Format(time.RFC3339),
 			"createdBy":     nil,
 			"lastSpawnedAt": nil,
 			"spawnCount":    0,
@@ -643,10 +642,15 @@ func (s *sandboxGateway) e2bTemplateAlias(w http.ResponseWriter, r *http.Request
 		reject(w, http.StatusNotFound, "template not found")
 		return
 	}
-	cat := s.router.templateCatalog(s.cfg.TemplateID)
-	for _, entry := range cat.Templates {
+	if s.templateBuilds != nil {
+		if id, ok := s.templateBuilds.ResolveAlias(alias); ok {
+			alias = id
+		}
+	}
+	entries, _ := s.visibleTemplates()
+	for _, entry := range entries {
 		if entry.TemplateID == alias {
-			writeJSON(w, http.StatusOK, map[string]any{"templateID": entry.TemplateID, "public": true})
+			writeJSON(w, http.StatusOK, map[string]any{"templateID": entry.TemplateID, "public": true, "readyNodes": entry.ReadyNodes})
 			return
 		}
 	}

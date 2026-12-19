@@ -68,10 +68,28 @@ func buildAgentTemplateCatalog(c Config, e worker.Engine) (map[string]TemplateIn
 	return map[string]TemplateInfo{c.TemplateID: info}, []TemplateInfo{info}, hasCatalog, nil
 }
 
+// Published maps and slices are immutable. Writers replace them under a.mu.
+type agentTemplateCatalog struct {
+	byID       map[string]TemplateInfo
+	list       []TemplateInfo
+	hasCatalog bool
+}
+
+func (a *Agent) publishTemplateCatalog() {
+	a.catalogSnap.Store(&agentTemplateCatalog{
+		byID: a.templates, list: a.templateList, hasCatalog: a.hasCatalog,
+	})
+}
+
 func (a *Agent) templateInfo(id string) (TemplateInfo, bool) {
 	if id == "" {
 		return TemplateInfo{}, false
 	}
+	if snap := a.catalogSnap.Load(); snap != nil {
+		info, ok := snap.byID[id]
+		return info, ok
+	}
+	// Some in-package callers construct Agents without a published snapshot.
 	if len(a.templates) > 0 {
 		info, ok := a.templates[id]
 		return info, ok
@@ -100,8 +118,16 @@ func (a *Agent) templateHome(id string) string {
 	return a.cfg.Worker.Home
 }
 func (a *Agent) templateCatalog() []TemplateInfo {
+	return slices.Clone(a.templateCatalogList())
+}
+
+// Internal borrowed view; callers exposing the list must clone it.
+func (a *Agent) templateCatalogList() []TemplateInfo {
+	if snap := a.catalogSnap.Load(); snap != nil {
+		return snap.list
+	}
 	if len(a.templateList) > 0 {
-		return slices.Clone(a.templateList)
+		return a.templateList
 	}
 	if a.cfg.TemplateID == "" {
 		return nil
@@ -111,7 +137,7 @@ func (a *Agent) templateCatalog() []TemplateInfo {
 }
 
 func (a *Agent) readyTemplates() []string {
-	catalog := a.templateCatalog()
+	catalog := a.templateCatalogList()
 	if len(catalog) == 0 {
 		return nil
 	}
@@ -125,13 +151,20 @@ func (a *Agent) readyTemplates() []string {
 }
 
 func (a *Agent) anyReadyTemplateFits(fits func(vcpus, memoryMB, diskSizeMB int) bool, baselineCPU, baselineMem, baselineDisk int) bool {
+	if snap := a.catalogSnap.Load(); snap != nil {
+		return readyTemplateFits(snap.list, fits)
+	}
 	if len(a.templateList) > 0 {
-		for _, tpl := range a.templateList {
-			if tpl.Ready && fits(tpl.Profile.CPUCount, tpl.Profile.MemoryMB, tpl.Profile.DiskSizeMB) {
-				return true
-			}
-		}
-		return false
+		return readyTemplateFits(a.templateList, fits)
 	}
 	return fits(baselineCPU, baselineMem, baselineDisk)
+}
+
+func readyTemplateFits(list []TemplateInfo, fits func(vcpus, memoryMB, diskSizeMB int) bool) bool {
+	for _, tpl := range list {
+		if tpl.Ready && fits(tpl.Profile.CPUCount, tpl.Profile.MemoryMB, tpl.Profile.DiskSizeMB) {
+			return true
+		}
+	}
+	return false
 }

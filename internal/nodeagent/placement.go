@@ -301,6 +301,7 @@ func ValidatePlacementInfo(info NodeInfo) error {
 // These observations remain advisory: execute rechecks current admission state.
 type placementSnapshot struct {
 	info            *NodeInfo
+	templates       *agentTemplateCatalog
 	slots           int
 	activeInstances int
 	closed          bool
@@ -330,7 +331,7 @@ func (a *Agent) publishPlacementGateLocked() {
 	}
 	slots := a.placementSlotsLocked()
 	if slots != previous.slots || a.instanceCount != previous.activeInstances || a.closed != previous.closed || a.egressAdmissionFence != previous.admissionReason {
-		a.infoEnvelope.current.Store(&placementSnapshot{info: previous.info, slots: slots, activeInstances: a.instanceCount, closed: a.closed, admissionReason: a.egressAdmissionFence})
+		a.infoEnvelope.current.Store(&placementSnapshot{info: previous.info, templates: previous.templates, slots: slots, activeInstances: a.instanceCount, closed: a.closed, admissionReason: a.egressAdmissionFence})
 	}
 }
 
@@ -338,9 +339,14 @@ func (a *Agent) cacheInfoEnvelope() {
 	p := a.cfg.Worker
 	info := NodeInfo{Owner: a.owner(1), Heartbeat: core.NodeHeartbeat{ID: a.cfg.ID, Incarnation: a.Incarnation(), TemplateID: a.cfg.TemplateID, CPUCount: p.CPUCount, MemoryMB: p.MemoryMB, DiskSizeMB: p.DiskSizeMB}, RouteTag: a.routeTag, PoolIdentity: a.resources.Identity(), NativeHomeIdentity: a.nativeHomeIdentity, PortMin: a.cfg.PortMin, PortMax: a.cfg.PortMax, HTTPPorts: append([]int(nil), a.cfg.HTTPPorts...), MaxInstances: a.policy.MaxInstances, MaxSnapshots: a.policy.MaxSnapshots, PolicyVersion: a.policy.Version, Diagnostics: true}
 
+	templates := a.catalogSnap.Load()
+	hasCatalog := a.hasCatalog
+	if templates != nil {
+		hasCatalog = templates.hasCatalog
+	}
 	info.Heartbeat.ReadyTemplates = a.readyTemplates()
-	if a.hasCatalog {
-		info.TemplateCatalog = a.templateCatalog()
+	if hasCatalog {
+		info.TemplateCatalog = a.templateCatalogList()
 	}
 	if len(a.cfg.HTTPPorts) <= PlacementMaxHTTPPorts && len(a.storageBindings) <= PlacementMaxStorageBindings && len(info.TemplateCatalog) <= PlacementMaxCatalogEntries {
 		ids := make([]string, 0, len(a.storageBindings))
@@ -349,11 +355,11 @@ func (a *Agent) cacheInfoEnvelope() {
 		}
 		sort.Strings(ids)
 		info.Placement = &PlacementInfo{Version: PlacementVersion, Storage: &PlacementStorage{None: true, Bindings: ids, Complete: true}}
-		if a.hasCatalog {
-			info.Placement.Catalog = &PlacementCatalog{Availability: "available", Epoch: a.catalogEpoch, Revision: 1, Complete: true}
+		if hasCatalog {
+			info.Placement.Catalog = &PlacementCatalog{Availability: "available", Epoch: a.catalogEpoch, Revision: max(uint64(1), a.catalogRevision), Complete: true}
 		}
 	}
-	a.infoEnvelope.current.Store(&placementSnapshot{info: &info, slots: a.placementSlotsLocked(), activeInstances: a.instanceCount, closed: a.closed, admissionReason: a.egressAdmissionFence})
+	a.infoEnvelope.current.Store(&placementSnapshot{info: &info, templates: templates, slots: a.placementSlotsLocked(), activeInstances: a.instanceCount, closed: a.closed, admissionReason: a.egressAdmissionFence})
 }
 
 func (a *Agent) copyInfoEnvelope(snapshot *placementSnapshot) NodeInfo {
@@ -410,7 +416,12 @@ func (a *Agent) routineInfo(ctx context.Context) response {
 		}
 		return cpuAccepting && diskAccepting && worker.StartupMemoryDemand(int64(memoryMB)<<20, a.resources.StartupMemoryPercent()) <= c.AvailableMemoryBytes
 	}
-	profileAccepting := a.anyReadyTemplateFits(fitsProfile, info.Heartbeat.CPUCount, info.Heartbeat.MemoryMB, info.Heartbeat.DiskSizeMB)
+	var profileAccepting bool
+	if snapshot.templates != nil {
+		profileAccepting = readyTemplateFits(snapshot.templates.list, fitsProfile)
+	} else {
+		profileAccepting = a.anyReadyTemplateFits(fitsProfile, info.Heartbeat.CPUCount, info.Heartbeat.MemoryMB, info.Heartbeat.DiskSizeMB)
+	}
 	info.Heartbeat.Accepting = c.Availability == "available" && slots > 0 && profileAccepting
 	if info.Placement != nil {
 		p := info.Placement

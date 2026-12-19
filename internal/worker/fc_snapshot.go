@@ -64,15 +64,11 @@ func (f *Firecracker) recordVMOrigin(i core.Instance, snap *core.Snapshot, mem s
 			return f.writeVMOrigin(i.ID, o)
 		}
 	}
-	dir := f.template
-	if len(f.templates) != 0 {
-		dir = f.templates[i.TemplateID].cacheDir
-	}
+	t, dir := f.snapshotTemplate(i.TemplateID)
 	if snap == nil {
 		dir = filepath.Dir(mem)
 	}
-	t, err := f.templateIdentityFor(i.TemplateID)
-	if err == nil && dir != "" && (snap == nil || fcFileHasSize(mem, t.SnapshotMemBytes) && fcFileHasSize(filepath.Join(f.vmDir(i.ID), "rootfs.ext4"), t.RootfsBytes)) {
+	if dir != "" && t.Validate() == nil && (snap == nil || fcFileHasSize(mem, t.SnapshotMemBytes) && fcFileHasSize(filepath.Join(f.vmDir(i.ID), "rootfs.ext4"), t.RootfsBytes)) {
 		o.fcSnapshotBase = fcTemplateSnapshotBase(filepath.Base(dir), t)
 		if snap != nil {
 			o.ParentFullMemPath = mem
