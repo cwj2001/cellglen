@@ -710,6 +710,10 @@ func validateDomainSetObject(
 		}
 		return nil
 	}
+	return validateDomainSetElements(spec, allowedByAddr, readSet, clock)
+}
+
+func validateDomainSetElements(spec egress.DomainSetSpec, allowedByAddr map[netip.Addr]domainLeaseBound, readSet egressdns.SetElementReader, clock func() time.Time) error {
 	readAt := clock()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -991,6 +995,13 @@ func partitionNamespaceRuleset(data []byte) (egressInet, egressARP, vmmInet []by
 }
 
 func (h *authority) enforcementDigest(s state) (string, error) {
+	native, err := useNFTNetlink()
+	if err != nil {
+		return "", err
+	}
+	if native {
+		return h.enforcementDigestNetlink(s)
+	}
 	sum := sha256.New()
 	if err := inNetworkNamespace(namespace(s.Index), func() error {
 		rulesetRaw, err := observeRawRuleset()
