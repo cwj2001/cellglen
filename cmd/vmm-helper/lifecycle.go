@@ -216,9 +216,22 @@ func jailCommand(exe string, jailer *os.File, files []*os.File) *exec.Cmd {
 	return c
 }
 
-// VMMJ v1: 64-byte big-endian header (magic, version, UFFD, ID length,
+// VMMJ v1: 64-byte big-endian header (magic, version, flags, ID length,
 // path length, UID, 12 descriptors), then raw ID and root path bytes and EOF.
-func encodeJailSpecBinary(s jailSpec) ([]byte, error) {
+// Only the C jailer honors jailFlagMemoryMerge; the Go jail never sees it.
+const (
+	jailFlagUFFD        = 1 << 0
+	jailFlagMemoryMerge = 1 << 1
+)
+
+// jailerMemoryMerge reports the CELLGLEN_VMM_JAILER_MEMORY_MERGE opt-in to
+// process-wide KSM for Firecracker. It is off unless set to 1 or true.
+func jailerMemoryMerge() bool {
+	v := os.Getenv("CELLGLEN_VMM_JAILER_MEMORY_MERGE")
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+func encodeJailSpecBinary(s jailSpec, memoryMerge bool) ([]byte, error) {
 	if !identifier.MatchString(s.ID) || !filepath.IsAbs(s.RootPath) ||
 		len(s.RootPath) >= unix.PathMax || strings.IndexByte(s.RootPath, 0) >= 0 {
 		return nil, errors.New("invalid jail id or root path")
@@ -235,7 +248,10 @@ func encodeJailSpecBinary(s jailSpec) ([]byte, error) {
 	copy(buf, "VMMJ")
 	buf[4] = 1
 	if s.UFFD {
-		buf[5] = 1
+		buf[5] |= jailFlagUFFD
+	}
+	if memoryMerge {
+		buf[5] |= jailFlagMemoryMerge
 	}
 	binary.BigEndian.PutUint16(buf[6:], uint16(len(s.ID)))
 	binary.BigEndian.PutUint32(buf[8:], uint32(len(s.RootPath)))
@@ -404,7 +420,7 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 	var payload []byte
 	if jailer != nil {
 		defer jailer.Close()
-		if payload, err = encodeJailSpecBinary(spec); err != nil {
+		if payload, err = encodeJailSpecBinary(spec, jailerMemoryMerge()); err != nil {
 			return err
 		}
 	}

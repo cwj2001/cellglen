@@ -55,6 +55,7 @@ type sandboxGateway struct {
 	hasPrevAPIKey    bool
 	wakeGroup        singleflight.Group
 	wakeBaseCtx      context.Context
+	prewarms         prewarmTracker
 }
 type Server struct {
 	*sandboxGateway
@@ -141,6 +142,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/create-intents", s.api(s.postCreateIntent))
 	mux.HandleFunc("GET /v1/create-intents/{descriptor}", s.api(s.getCreateIntent))
 	mux.HandleFunc("POST /v2/sandboxes/{id}/connect", s.api(s.connect))
+	mux.HandleFunc("POST /v2/sandboxes/{id}/prewarm", s.managementInput(s.prewarm))
 	mux.HandleFunc("POST /sandboxes/{id}/timeout", s.api(s.setTimeout))
 	mux.HandleFunc("GET /sandboxes/{id}", s.api(s.info))
 	mux.HandleFunc("GET /sandboxes/{id}/metrics", s.api(s.e2bMetrics))
@@ -190,7 +192,7 @@ func (s *Server) routes() http.Handler {
 	}
 	mux.HandleFunc("/", s.unmatched)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.isDataRequest(r) {
+		if s.isDataRequest(r) && !s.isPrewarmRequest(r) {
 			s.proxy(w, r)
 			return
 		}
@@ -203,6 +205,7 @@ func (s *Server) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
 		s.cancel()
+		s.prewarms.close()
 		if s.templateBuilds != nil {
 			err = s.templateBuilds.Close()
 		}

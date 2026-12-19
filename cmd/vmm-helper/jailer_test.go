@@ -116,7 +116,7 @@ func TestEncodeJailSpecRejectsInvalidInput(t *testing.T) {
 	} {
 		s := testJailSpec()
 		change(&s)
-		if _, err := encodeJailSpecBinary(s); err == nil {
+		if _, err := encodeJailSpecBinary(s, false); err == nil {
 			t.Errorf("accepted %s", name)
 		}
 	}
@@ -153,32 +153,143 @@ func TestJailerProtocolRoundTrip(t *testing.T) {
 int main(void) {
     struct jail_spec s;
     read_spec(&s);
-    printf("%s %s %u %d %d %d %d %d %d %d %d %d %d %d %d %d",
-           s.id, s.root_path, s.uid, s.uffd, s.root, s.out, s.disk, s.binary,
+    printf("%s %s %u %d %d %d %d %d %d %d %d %d %d %d %d %d %d",
+           s.id, s.root_path, s.uid, s.uffd, s.memory_merge, s.root, s.out, s.disk, s.binary,
            s.kernel, s.backend, s.state, s.netns, s.devices[0], s.devices[1], s.devices[2], s.devices[3]);
     return 0;
 }`)
-	for _, mode := range []string{"boot", "file", "uffd"} {
+	for _, mode := range []string{"boot", "file", "uffd", "merge-boot", "merge-uffd"} {
 		s := testJailSpec()
-		s.UFFD = mode == "uffd"
-		flag := 0
-		if s.UFFD {
-			flag = 1
-		}
-		if mode == "boot" {
+		s.UFFD = strings.HasSuffix(mode, "uffd")
+		merge := strings.HasPrefix(mode, "merge")
+		if strings.HasSuffix(mode, "boot") {
 			s.State, s.Backend = 0, 0
 			s.ID, s.RootPath = strings.Repeat("a", 64), "/"+strings.Repeat("b", unix.PathMax-2)
 		}
-		data, err := encodeJailSpecBinary(s)
+		data, err := encodeJailSpecBinary(s, merge)
 		uffdMust(t, err)
 		cmd := exec.Command(decoder)
 		cmd.ExtraFiles = []*os.File{jailerRequest(t, data)}
 		out, err := cmd.CombinedOutput()
-		want := fmt.Sprintf("%s %s %d %d 4 5 6 7 8 %d %d 9 10 11 12 13", s.ID, s.RootPath, s.UID, flag, s.Backend, s.State)
+		want := fmt.Sprintf("%s %s %d %d %d 4 5 6 7 8 %d %d 9 10 11 12 13", s.ID, s.RootPath, s.UID, btoi(s.UFFD), btoi(merge), s.Backend, s.State)
 		if err != nil || string(out) != want {
 			t.Fatalf("%s round trip: %v: got %q want %q", mode, err, out, want)
 		}
 	}
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func TestJailerMemoryMergeFlag(t *testing.T) {
+	for value, want := range map[string]bool{"": false, "0": false, "off": false, "false": false, "yes": false, "1": true, "true": true, "TRUE": true} {
+		t.Setenv("CELLGLEN_VMM_JAILER_MEMORY_MERGE", value)
+		if got := jailerMemoryMerge(); got != want {
+			t.Errorf("CELLGLEN_VMM_JAILER_MEMORY_MERGE=%q: got %t want %t", value, got, want)
+		}
+	}
+	for _, tc := range []struct {
+		uffd, merge bool
+		flags       byte
+	}{{false, false, 0}, {true, false, 1}, {false, true, 2}, {true, true, 3}} {
+		s := testJailSpec()
+		s.UFFD = tc.uffd
+		data, err := encodeJailSpecBinary(s, tc.merge)
+		uffdMust(t, err)
+		if data[5] != tc.flags {
+			t.Errorf("uffd=%t merge=%t: flags %#x want %#x", tc.uffd, tc.merge, data[5], tc.flags)
+		}
+	}
+}
+
+// Substitute prctl to exercise each kernel answer without changing this process.
+func TestJailerMemoryMergeFallback(t *testing.T) {
+	probe := compileJailer(t, `
+#define prctl fake_prctl
+#define main jailer_main
+#include "main.c"
+#undef main
+#undef prctl
+#include <stdarg.h>
+#include <stdlib.h>
+static int fake_errno, calls;
+int fake_prctl(int option, ...) {
+    va_list ap;
+    va_start(ap, option);
+    unsigned long enable = va_arg(ap, unsigned long);
+    va_end(ap);
+    calls++;
+    if (option != PR_SET_MEMORY_MERGE || enable != 1) {
+        errno = EFAULT;
+        return -1;
+    }
+    errno = fake_errno;
+    return fake_errno ? -1 : 0;
+}
+int main(int argc, char **argv) {
+    if (argc != 3)
+        return 2;
+    struct jail_spec s = {.memory_merge = atoi(argv[1])};
+    fake_errno = atoi(argv[2]);
+    merge_memory(&s);
+    printf("calls=%d", calls);
+    return 0;
+}`)
+	for _, tc := range []struct {
+		merge bool
+		errno unix.Errno
+		want  string
+	}{
+		{false, 0, "calls=0"}, {false, unix.ENOMEM, "calls=0"}, {true, 0, "calls=1"},
+		{true, unix.EINVAL, "calls=1"}, {true, unix.ENOSYS, "calls=1"},
+	} {
+		out, err := exec.Command(probe, fmt.Sprint(btoi(tc.merge)), fmt.Sprint(int(tc.errno))).CombinedOutput()
+		if err != nil || string(out) != tc.want {
+			t.Fatalf("merge=%t errno=%v: %v: got %q want %q", tc.merge, tc.errno, err, out, tc.want)
+		}
+	}
+	out, err := exec.Command(probe, "1", fmt.Sprint(int(unix.ENOMEM))).CombinedOutput()
+	if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 || !strings.Contains(string(out), "vmm-jailer: memory_merge: ") {
+		t.Fatalf("unexpected failure must stop the boot: %v: %s", err, out)
+	}
+}
+
+// The running kernel either keeps KSM across execve or declines it harmlessly.
+func TestJailerMemoryMergeKernel(t *testing.T) {
+	probe := compileJailer(t, `
+#define main jailer_main
+#include "main.c"
+#undef main
+int main(int argc, char **argv) {
+    (void)argv;
+    if (argc > 1) {
+        int merge = prctl(68 /* PR_GET_MEMORY_MERGE */, 0UL, 0UL, 0UL, 0UL);
+        if (merge < 0)
+            printf("unsupported");
+        else
+            printf("%d", merge);
+        return 0;
+    }
+    struct jail_spec s = {.memory_merge = 1};
+    merge_memory(&s);
+    char *args[] = {"/proc/self/exe", "probe", NULL};
+    execv(args[0], args);
+    return 2;
+}`)
+	out, err := exec.Command(probe).CombinedOutput()
+	switch {
+	case err != nil:
+		t.Fatalf("memory merge failed the boot: %v: %s", err, out)
+	case string(out) == "0":
+		t.Skip("kernel supports PR_SET_MEMORY_MERGE but drops it at execve (before Linux 6.7)")
+	case string(out) != "1" && string(out) != "unsupported":
+		t.Fatalf("unexpected memory merge state %q", out)
+	}
+	t.Logf("PR_GET_MEMORY_MERGE after execve: %s", out)
 }
 
 func TestJailerProcess(t *testing.T) {
@@ -233,7 +344,7 @@ func TestJailerProcess(t *testing.T) {
 			run(t, f, true, "requires unnamed socketpair")
 			uffdMust(t, f.Close())
 		}
-		valid, err := encodeJailSpecBinary(testJailSpec())
+		valid, err := encodeJailSpecBinary(testJailSpec(), false)
 		uffdMust(t, err)
 		run(t, jailerRequest(t, valid), true, "jail requires PID namespace")
 		for _, n := range []int{0, 63, 64, len(valid) - 1} {
@@ -245,7 +356,7 @@ func TestJailerProcess(t *testing.T) {
 			value  byte
 			reason string
 		}{
-			{0, 'X', "invalid request header"}, {4, 2, "invalid request header"}, {5, 2, "invalid request header"},
+			{0, 'X', "invalid request header"}, {4, 2, "invalid request header"}, {5, 4, "invalid request header"},
 			{7, 0, "invalid request lengths"}, {7, 65, "invalid request lengths"}, {8, 1, "invalid request lengths"},
 			{64, '/', "invalid jail id"}, {65, 0, "invalid jail id"}, {64 + len(testJailSpec().ID), 'x', "invalid jail path"},
 			{len(valid) - 1, 0, "invalid jail path"}, {39, 0, "invalid restore descriptors"}, {43, 0, "invalid restore descriptors"},
