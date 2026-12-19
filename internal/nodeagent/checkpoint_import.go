@@ -507,7 +507,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 func (a *Agent) acceptCheckpointImport(record checkpointImport, digest string, selected TemplateInfo) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if current, ok := a.templateInfo(record.Spec.TemplateID); !ok || current != selected {
+	if current, ok := a.templateInfo(record.Spec.TemplateID); !ok || !current.Equal(selected) {
 		return errors.New("checkpoint template changed during download")
 	}
 	if a.closed || a.egressAdmissionFence != "" || a.snapshotCount >= a.policy.MaxSnapshots {

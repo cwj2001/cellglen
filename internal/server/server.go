@@ -45,7 +45,9 @@ type sandboxGateway struct {
 	checkpoints      *checkpointstore.Store
 	templateBuilds   *templatebuild.Manager
 	templateMetadata templatebuild.MetadataReader
-	managedNames     sync.Map // Previously observed reservations can veto, never grant, admission.
+	managedNamesMu   sync.Mutex
+	managedNamesSeq  uint64
+	managedNames     map[string]uint64 // Last positive observation; can veto, never grant, admission.
 	bindings         map[string]core.Storage
 	secrets          *secretVault
 	apiKeyHash       [32]byte
@@ -104,14 +106,9 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	}
 	s.templateMetadata = s.policy.db
 	if cfg.TemplateBuild == nil || !cfg.TemplateBuild.Enabled {
-		managed, err := s.policy.db.ListManagedTemplates(ctx)
-		if err != nil {
+		if _, err := s.listManagedTemplates(ctx); err != nil {
 			s.policy.Close()
 			return nil, fmt.Errorf("read managed templates: %w", err)
-		}
-		for i := range managed {
-			s.managedNames.Store(managed[i].Spec.TemplateID, struct{}{})
-			s.managedNames.Store(managed[i].Spec.Alias, struct{}{})
 		}
 	}
 	s.secrets, err = openSecretVault(ctx, cfg)

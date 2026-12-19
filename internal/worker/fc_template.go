@@ -239,6 +239,39 @@ func lockFCTemplateParent(parent string, mode int) (*os.File, error) {
 	return dir, nil
 }
 
+func removeFCTemplateStage(dir string, removePayload func(string) error) error {
+	marker := filepath.Join(dir, fcTemplateStageMarker)
+	info, err := os.Lstat(marker)
+	if os.IsNotExist(err) || err == nil && !info.Mode().IsRegular() {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := existingPrivateDir(dir); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.Name() != fcTemplateStageMarker {
+			if err := removePayload(filepath.Join(dir, entry.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	// Keep proof of ownership durable until all payload removals are durable.
+	if err := syncFCPath(dir); err != nil {
+		return err
+	}
+	if err := os.Remove(marker); err != nil {
+		return err
+	}
+	return os.Remove(dir)
+}
+
 func reconcileFCTemplateCache(home string, specs []TemplateConfig, static []fcValidatedTemplate, resources *NodeResources) error {
 	parent := filepath.Join(home, "snapshots")
 	dir, err := lockFCTemplateParent(parent, unix.LOCK_EX)
@@ -266,17 +299,7 @@ func reconcileFCTemplateCache(home string, specs []TemplateConfig, static []fcVa
 		if protected(path) {
 			continue
 		}
-		marker, err := os.Lstat(filepath.Join(path, fcTemplateStageMarker))
-		if os.IsNotExist(err) || err == nil && !marker.Mode().IsRegular() {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if err := existingPrivateDir(path); err != nil {
-			return err
-		}
-		if err := os.RemoveAll(path); err != nil {
+		if err := removeFCTemplateStage(path, os.RemoveAll); err != nil {
 			return err
 		}
 	}
@@ -373,7 +396,7 @@ func publishFCTemplateDirWithQuota(home, sourceDir string, t *fcValidatedTemplat
 	defer func() {
 		var stagingRmErr error
 		if staging != "" {
-			stagingRmErr = os.RemoveAll(staging)
+			stagingRmErr = removeFCTemplateStage(staging, os.RemoveAll)
 		}
 		if created && !published {
 			// Only the winner owns this rename. Never unlink a pre-existing
@@ -419,6 +442,7 @@ func publishFCTemplateDirWithQuota(home, sourceDir string, t *fcValidatedTemplat
 		return err
 	}
 	if err = os.WriteFile(filepath.Join(staging, fcTemplateStageMarker), nil, 0600); err != nil {
+		_ = os.Remove(staging) // No marker to reclaim an empty directory if creation failed.
 		return err
 	}
 	if err = syncFCPath(staging); err != nil {
@@ -465,6 +489,7 @@ func publishFCTemplateDirWithQuota(home, sourceDir string, t *fcValidatedTemplat
 		return err
 	} else {
 		created = true
+		staging = ""
 		// Keep the marker until the staging name is gone.
 		if err = os.Remove(filepath.Join(dest, fcTemplateStageMarker)); err != nil {
 			return err

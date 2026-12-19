@@ -82,7 +82,7 @@ func (m *e2bCompatMockService) Info(context.Context) (nodeagent.NodeInfo, error)
 		MaxSnapshots:       32,
 		PolicyVersion:      1,
 		TemplateCatalog: []nodeagent.TemplateInfo{
-			{TemplateID: "base", Ready: true, Profile: imagespec.Profile{CPUCount: 1, MemoryMB: 512, DiskSizeMB: 1024}},
+			{TemplateID: "base", Ready: true, Managed: new(false), Profile: imagespec.Profile{CPUCount: 1, MemoryMB: 512, DiskSizeMB: 1024}},
 		},
 		Heartbeat: core.NodeHeartbeat{
 			ID:             m.owner.NodeID,

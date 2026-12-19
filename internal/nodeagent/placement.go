@@ -367,7 +367,7 @@ func (a *Agent) copyInfoEnvelope(snapshot *placementSnapshot) NodeInfo {
 	info.HTTPPorts = append([]int(nil), info.HTTPPorts...)
 	info.Heartbeat.ReadyTemplates = append([]string(nil), info.Heartbeat.ReadyTemplates...)
 	if info.TemplateCatalog != nil {
-		info.TemplateCatalog = append([]TemplateInfo(nil), info.TemplateCatalog...)
+		info.TemplateCatalog = cloneTemplateCatalog(info.TemplateCatalog)
 	}
 	if info.Placement != nil {
 		p := *info.Placement

@@ -137,7 +137,7 @@ func (a *Agent) syncTemplate(ctx context.Context, req TemplateSyncRequest) respo
 		}
 		if old := a.dynamicTemplateDirs[req.TemplateID]; old.Dir == reg.Dir && a.templateReady(req.TemplateID) {
 			// The existing directory and its original claim remain authoritative.
-			info := a.templates[req.TemplateID]
+			info := old.info()
 			return response{Template: &info}
 		}
 		if _, err := removeTemplateEntry(root, reg.CacheKey, source.Inode); err != nil {
@@ -221,11 +221,11 @@ func (a *Agent) registerTemplate(ctx context.Context, dyn worker.DynamicTemplate
 		}
 		return refused(refusal), old
 	}
-	info := reg.info()
 	next := maps.Clone(a.templates)
-	next[id] = info
+	next[id] = reg.info()
 	a.dynamicTemplateDirs[id] = reg
 	a.updateTemplateCatalogLocked(next)
+	info := reg.info()
 	return response{Template: &info}, old
 }
 
@@ -375,7 +375,7 @@ func (r templateRegistration) spec() worker.TemplateConfig {
 }
 
 func (r templateRegistration) info() TemplateInfo {
-	return TemplateInfo{TemplateID: r.Bundle.TemplateID, ManifestSHA256: r.Bundle.ManifestSHA256, Profile: r.Bundle.Profile, Ready: true, Managed: true}
+	return TemplateInfo{TemplateID: r.Bundle.TemplateID, ManifestSHA256: r.Bundle.ManifestSHA256, Profile: r.Bundle.Profile, Ready: true, Managed: new(true)}
 }
 
 func (r templateRegistration) matches(meta worker.TemplateMetadata) bool {

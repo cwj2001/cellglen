@@ -194,6 +194,7 @@ func (n *executionNode) templateFor(templateID string) (nodeagent.TemplateInfo, 
 			TemplateID: n.config.TemplateID,
 			Profile:    imagespec.Profile{CPUCount: n.config.CPUCount, MemoryMB: n.config.MemoryMB, DiskSizeMB: n.config.DiskSizeMB},
 			Ready:      true,
+			Managed:    new(false),
 		}, true
 	}
 	return nodeagent.TemplateInfo{}, false
@@ -214,6 +215,7 @@ func (n *executionNode) templates() []nodeagent.TemplateInfo {
 			TemplateID: n.config.TemplateID,
 			Profile:    imagespec.Profile{CPUCount: n.config.CPUCount, MemoryMB: n.config.MemoryMB, DiskSizeMB: n.config.DiskSizeMB},
 			Ready:      true,
+			Managed:    new(false),
 		}}
 	}
 	return nil
@@ -564,7 +566,7 @@ func (d *executionRouter) recordObservation(n *executionNode, info nodeagent.Nod
 	if info.TemplateCatalog != nil {
 		n.catalogGeneration = start.generation
 	}
-	catalogChanged := info.TemplateCatalog != nil && !slices.Equal(n.info.TemplateCatalog, info.TemplateCatalog)
+	catalogChanged := info.TemplateCatalog != nil && !slices.EqualFunc(n.info.TemplateCatalog, info.TemplateCatalog, nodeagent.TemplateInfo.Equal)
 	if catalogChanged {
 		n.info.TemplateCatalog = slices.Clone(info.TemplateCatalog)
 	}

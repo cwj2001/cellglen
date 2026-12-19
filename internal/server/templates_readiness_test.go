@@ -184,6 +184,63 @@ func (stalledTemplateReader) ListManagedTemplates(ctx context.Context) ([]templa
 	return nil, ctx.Err()
 }
 
+// Hold negative snapshots after the store read, not while it holds a database lock.
+type delayedTemplateMiss struct {
+	templatebuild.MetadataReader
+	started chan struct{}
+	release chan struct{}
+}
+
+func (r delayedTemplateMiss) LookupTemplate(ctx context.Context, name string) (templatebuild.BuildRecord, error) {
+	rec, err := r.MetadataReader.LookupTemplate(ctx, name)
+	if errors.Is(err, templatebuild.ErrNotFound) {
+		r.started <- struct{}{}
+		<-r.release
+	}
+	return rec, err
+}
+
+func (r delayedTemplateMiss) ListManagedTemplates(ctx context.Context) ([]templatebuild.BuildRecord, error) {
+	list, err := r.MetadataReader.ListManagedTemplates(ctx)
+	if err == nil && len(list) == 0 {
+		r.started <- struct{}{}
+		<-r.release
+	}
+	return list, err
+}
+
+func TestOnlineTemplateLateMissPreservesReservation(t *testing.T) {
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1)
+	reader := delayedTemplateMiss{f.app.templateMetadata, make(chan struct{}, 2), make(chan struct{})}
+	f.app.templateMetadata = reader
+	resume := sync.OnceFunc(func() { close(reader.release) })
+	var reads sync.WaitGroup
+	defer func() { resume(); reads.Wait() }()
+	ctx := t.Context()
+	reads.Go(func() { _, _ = f.app.lookupManagedTemplate(ctx, "base") })
+	reads.Go(func() { _, _, _ = f.app.visibleTemplates(ctx, false) })
+	for range 2 {
+		select {
+		case <-reader.started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("metadata reads did not capture the empty namespace")
+		}
+	}
+
+	rec := templatebuild.BuildRecord{BuildID: "build-1", Spec: templatebuild.BuildSpec{TemplateID: "base", Alias: "reserved"}, CreatedAt: time.Now(), UpdatedAt: time.Now()}
+	if err := f.app.policy.db.ReserveTemplate(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	f.request(f.public, "POST", "/sandboxes", `{"templateID":"base"}`, nil, 409)
+	resume()
+	reads.Wait()
+	if err := f.app.policy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.request(f.public, "GET", "/v2/templates", "", nil, 503)
+	f.request(f.public, "POST", "/sandboxes", `{"templateID":"base"}`, nil, 503)
+}
+
 func TestOnlineTemplateStalledMetadataAllowsStaticRequests(t *testing.T) {
 	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1)
 	f.app.templateMetadata = stalledTemplateReader{}
@@ -227,6 +284,31 @@ func TestOnlineTemplateInstalledButUnpublished(t *testing.T) {
 	cold.public.Timeout = time.Second
 	cold.request(cold.public, "POST", "/v2/sandboxes", `{"templateID":"runtime"}`, nil, 503)
 	requireOnlyStaticTemplate(t, cold)
+
+	t.Run("older-agent-omits-managed", func(t *testing.T) {
+		peer := readOnlyTemplatePeer(t, f)
+		peer.app.templateMetadata = stalledTemplateReader{}
+		router := peer.app.router
+		router.mu.Lock()
+		catalog := n.info.TemplateCatalog
+		n.info.TemplateCatalog = slices.Clone(catalog)
+		for i := range n.info.TemplateCatalog {
+			n.info.TemplateCatalog[i].Managed = nil
+		}
+		router.mu.Unlock()
+		defer func() {
+			router.mu.Lock()
+			n.info.TemplateCatalog = catalog
+			router.mu.Unlock()
+		}()
+
+		if tpl, ok := router.nodeTemplate(n, "runtime"); !ok || matchesPublication(tpl, "") {
+			t.Fatal("expected an installed template without proof of static ownership")
+		}
+		peer.request(peer.public, "GET", "/v2/templates", "", nil, 503)
+		peer.request(peer.public, "GET", "/templates/aliases/runtime", "", nil, 503)
+		peer.request(peer.public, "POST", "/v2/sandboxes", `{"templateID":"runtime"}`, nil, 503)
+	})
 
 	peer := readOnlyTemplatePeer(t, f)
 	requireTemplateHidden(t, f, "template is not ready")
@@ -330,7 +412,7 @@ func TestOnlineTemplateReadOnlyReplicaAndGenerationRetry(t *testing.T) {
 }
 
 func TestOnlineTemplateReadOnlyMetadataPromotion(t *testing.T) {
-	for _, via := range []string{"static", "startup", "lookup", "list", "delete"} {
+	for _, via := range []string{"static", "startup", "lookup", "alias", "list", "delete"} {
 		t.Run(via, func(t *testing.T) {
 			f := newControllerHTTPFixtureWithCapacity(t, nil, 1, 1)
 			f.request(f.public, "GET", "/v2/templates", "", nil, 200)
@@ -344,6 +426,8 @@ func TestOnlineTemplateReadOnlyMetadataPromotion(t *testing.T) {
 					restartIntentController(t, f, f.app.cfg)
 				case "lookup":
 					f.create(409)
+				case "alias":
+					f.request(f.public, "POST", "/v2/sandboxes", `{"templateID":"reserved"}`, nil, 409)
 				case "list":
 					f.request(f.public, "GET", "/templates/aliases/test", "", nil, 404)
 				case "delete":

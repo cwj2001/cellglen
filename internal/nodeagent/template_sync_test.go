@@ -180,18 +180,22 @@ func TestTemplateSyncLiveCatalog(t *testing.T) {
 			req := f.publish(t, "dynamic-app", "build-1")
 			before, err := f.service.Info(ctx)
 			mustOK(t, err)
+			if len(before.TemplateCatalog) != 1 || before.TemplateCatalog[0].Managed == nil || *before.TemplateCatalog[0].Managed {
+				t.Fatalf("static template not explicitly marked: %+v", before.TemplateCatalog)
+			}
 			info, err := syncer.SyncTemplate(ctx, req)
 			mustOK(t, err)
-			want := TemplateInfo{TemplateID: req.TemplateID, ManifestSHA256: req.ManifestSHA256, Profile: imagespec.Profile{CPUCount: 2, MemoryMB: 128, DiskSizeMB: 1}, Ready: true, Managed: true}
-			if info != want {
+			want := TemplateInfo{TemplateID: req.TemplateID, ManifestSHA256: req.ManifestSHA256, Profile: imagespec.Profile{CPUCount: 2, MemoryMB: 128, DiskSizeMB: 1}, Ready: true, Managed: new(true)}
+			if !info.Equal(want) {
 				t.Fatalf("sync info %+v, want %+v", info, want)
 			}
+			*info.Managed = false // A local reply must not mutate the published catalog.
 			if got := f.cacheEntries(t); !slices.Equal(got, []string{req.TemplateID + "-" + req.ManifestSHA256[:16]}) {
 				t.Fatalf("cache after sync = %v", got)
 			}
 			after, err := f.service.Info(ctx)
 			mustOK(t, err)
-			if !slices.Contains(after.TemplateCatalog, want) || !slices.Equal(after.Heartbeat.ReadyTemplates, []string{req.TemplateID, f.cfg.TemplateID}) ||
+			if !slices.ContainsFunc(after.TemplateCatalog, want.Equal) || !slices.Equal(after.Heartbeat.ReadyTemplates, []string{req.TemplateID, f.cfg.TemplateID}) ||
 				after.Placement.Catalog.Epoch != before.Placement.Catalog.Epoch || after.Placement.Catalog.Revision != before.Placement.Catalog.Revision+1 {
 				t.Fatalf("catalog did not publish immediately: %+v / %+v", after, after.Placement.Catalog)
 			}
@@ -216,7 +220,7 @@ func TestTemplateSyncLiveCatalog(t *testing.T) {
 			}
 			end, err := f.service.Info(ctx)
 			mustOK(t, err)
-			if !slices.Equal(end.Heartbeat.ReadyTemplates, []string{f.cfg.TemplateID}) || slices.Contains(end.TemplateCatalog, want) || end.Placement.Catalog.Revision != after.Placement.Catalog.Revision+1 || len(f.cacheEntries(t)) != 0 {
+			if !slices.Equal(end.Heartbeat.ReadyTemplates, []string{f.cfg.TemplateID}) || slices.ContainsFunc(end.TemplateCatalog, want.Equal) || end.Placement.Catalog.Revision != after.Placement.Catalog.Revision+1 || len(f.cacheEntries(t)) != 0 {
 				t.Fatalf("removal did not retire catalog and cache: %+v", end)
 			}
 			create = f.request()
@@ -474,7 +478,7 @@ func TestTemplateSyncRejectsTamperedBundle(t *testing.T) {
 	requireTemplateCode(t, err, "template_bundle_invalid")
 	after, err := f.service.Info(ctx)
 	mustOK(t, err)
-	if !slices.Equal(before.TemplateCatalog, after.TemplateCatalog) || !slices.Equal(before.Heartbeat.ReadyTemplates, after.Heartbeat.ReadyTemplates) || *before.Placement.Catalog != *after.Placement.Catalog || len(f.cacheEntries(t)) != 0 {
+	if !slices.EqualFunc(before.TemplateCatalog, after.TemplateCatalog, TemplateInfo.Equal) || !slices.Equal(before.Heartbeat.ReadyTemplates, after.Heartbeat.ReadyTemplates) || *before.Placement.Catalog != *after.Placement.Catalog || len(f.cacheEntries(t)) != 0 {
 		t.Fatalf("failed pull changed catalog or left staging: %+v; cache=%v", after, f.cacheEntries(t))
 	}
 }
