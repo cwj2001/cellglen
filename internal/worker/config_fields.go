@@ -80,6 +80,9 @@ func normalizeResourceFields(c *NodeResourceConfig) error {
 		if err := limits.Validate(); err != nil {
 			return fmt.Errorf("diskIO: %w", err)
 		}
+		if c.RuntimeCPU == nil {
+			return errors.New("diskIO requires runtimeCPU cgroup enrollment")
+		}
 		c.DiskIO = &limits
 	}
 	if c.StartupOverflow != nil {

@@ -115,6 +115,75 @@ func TestRangeChunkUFFDBacking(t *testing.T) {
 	}
 }
 
+type fcBlockedRangeObject struct {
+	fcRangeObject
+	entered chan context.Context
+	release chan struct{}
+}
+
+func (obj fcBlockedRangeObject) GetObjectRange(ctx context.Context, key string, off, n int64, etag string) ([]byte, error) {
+	if off != 0 { // Index and footer reads are not page faults.
+		return obj.fcRangeObject.GetObjectRange(ctx, key, off, n, etag)
+	}
+	obj.entered <- ctx
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-obj.release:
+		return nil, context.Canceled
+	}
+}
+
+func TestRangeChunkUFFDHandlerCloseCancelsRead(t *testing.T) {
+	const page = fcSparsePageSize
+	data, err := checkpointstore.EncodeRangeChunkedObject([][]byte{bytes.Repeat([]byte{1}, page)}, page, checkpointstore.EncodeRangeChunkOptions{})
+	fcMust(t, err)
+	obj := fcBlockedRangeObject{fcRangeObject(data), make(chan context.Context, 1), make(chan struct{})}
+	r, err := checkpointstore.OpenRangeChunkReader(t.Context(), obj, "uffd/ram", checkpointstore.RangeChunkReaderOptions{InitialTailReadBytes: checkpointstore.RangeChunkFooterSize})
+	fcMust(t, err)
+	defer r.Close()
+	b, err := NewRangeChunkUFFDBacking(t.Context(), r, nil, false)
+	fcMust(t, err)
+	defer b.Close()
+	h, err := firecracker.NewUFFDHandler(filepath.Join(t.TempDir(), "uffd.sock"), b)
+	fcMust(t, err)
+	defer func() {
+		close(obj.release)
+		_ = h.Close()
+	}()
+	peer := fcUFFDPair(t, h, page)
+	defer unix.Close(peer)
+	var msg [32]byte
+	msg[0] = firecracker.UFFD_EVENT_PAGEFAULT
+	binary.NativeEndian.PutUint64(msg[16:], fcUFFDAddr)
+	_, err = unix.Write(peer, msg[:])
+	fcMust(t, err)
+
+	var readCtx context.Context
+	select {
+	case readCtx = <-obj.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("fault did not reach the blocked object read")
+	}
+	if deadline, ok := readCtx.Deadline(); !ok || time.Until(deadline) > rangeChunkFaultTimeout {
+		t.Fatalf("remote fault read is not bounded: %v", deadline)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- h.Close() }()
+	select {
+	case err = <-closed:
+		fcMust(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("closing the handler waited for the blocked fault")
+	}
+	if err := readCtx.Err(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pending fault was not canceled by teardown: %v", err)
+	}
+	if _, err := r.ReadChunk(readCtx, 0); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("teardown did not close the range reader: %v", err)
+	}
+}
+
 func TestRangeChunkUFFDShortInteriorChunks(t *testing.T) {
 	const page = fcSparsePageSize
 	want := append(make([]byte, page/2), bytes.Repeat([]byte{17}, page+page/2)...)
@@ -241,16 +310,23 @@ func TestFCRemoteRangeRestore(t *testing.T) {
 			i.ID, i.AccessToken = "fork", strings.Repeat("b", 64)
 			small, err := checkpointstore.EncodeRangeChunkedObject(chunks[:1], 1<<20, checkpointstore.EncodeRangeChunkOptions{Zstd: true})
 			fcMust(t, err)
-			_, err = f.Restore(WithRemoteRangeReader(t.Context(), fcRangeReader(t, small)), i, core.Storage{}, snap)
+			rejected := fcRangeReader(t, small)
+			_, err = f.Restore(WithRemoteRangeReader(t.Context(), rejected), i, core.Storage{}, snap)
 			var startup *StartupError
 			if !errors.As(err, &startup) || startup.NativeStarted() || d.calls != 0 || !strings.Contains(err.Error(), "size mismatch") {
 				t.Fatalf("remote RAM geometry not checked before startup: %v", err)
 			}
+			if _, err := rejected.ReadChunk(t.Context(), 0); !errors.Is(err, os.ErrClosed) {
+				t.Fatalf("rejected image leaked its range reader: %v", err)
+			}
 			r := fcRangeReader(t, data)
 			before := r.Stats().RangeRequests
-			ctx := WithRemoteRangeReader(t.Context(), r)
+			ctx, holder := BindRemoteRangeReader(t.Context(), r)
 			_, err = f.Restore(ctx, i, core.Storage{}, snap)
 			fcMust(t, err)
+			if holder.Take() != nil {
+				t.Fatal("caller still owns the active pager's range reader")
+			}
 			if d.input.Mem != "" || r.Stats().RangeRequests != before || d.calls != 1 {
 				t.Fatalf("not a lazy remote restore: %+v, %+v", d.input, r.Stats())
 			}
@@ -274,6 +350,9 @@ func TestFCRemoteRangeRestore(t *testing.T) {
 				t.Fatalf("fault did not fetch exactly one remote chunk: %+v", r.Stats())
 			}
 			fcMust(t, f.Remove(t.Context(), i))
+			if _, err := r.ReadChunk(t.Context(), 0); !errors.Is(err, os.ErrClosed) {
+				t.Fatalf("range reader survived pager teardown: %v", err)
+			}
 		})
 	}
 }

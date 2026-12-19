@@ -37,6 +37,7 @@ type CreateRequest struct {
 	TemplateID             string                      `json:"templateId"`
 	TemplateManifestSHA256 string                      `json:"templateManifestSHA256,omitempty"`
 	CheckpointAdmission    CheckpointAdmission         `json:"checkpointAdmission,omitempty"`
+	AdoptCheckpointPin     bool                        `json:"adoptCheckpointPin,omitempty"`
 	TimeoutSeconds         int                         `json:"timeoutSeconds"`
 	AutoPause              bool                        `json:"autoPause,omitempty"`
 	Metadata               map[string]string           `json:"metadata,omitempty"`

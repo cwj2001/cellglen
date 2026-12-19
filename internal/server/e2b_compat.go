@@ -358,6 +358,7 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 	command.TemplateID = ""
 	command.StorageMode = storageMode
 	command.StorageBindingID = bindingID
+	command.Volumes = request.Volumes
 	if routes := request.egress.RequestedCredentialRoutes(); len(routes) > 0 {
 		command.Egress = egress.Request{Native: &egress.Selection{Mode: egress.Deny, CredentialRoutes: routes}}
 	}

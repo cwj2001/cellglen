@@ -37,10 +37,14 @@ func TestDriverDelegatesFirstExecutionWithoutCallingGuestAPIActions(t *testing.T
 			network := Network{Namespace: "cgvm-1", TapName: "tap0", GuestMAC: "02:00:00:00:00:01"}
 			var err error
 			if restore {
-				snapshot := Snapshot{Mem: filepath.Join(root, "snapshots", "captured", "snapshot.mem"), State: filepath.Join(root, "snapshots", "captured", "snapshot.state")}
+				snapshot := Snapshot{
+					Mem: filepath.Join(root, "snapshots", "captured", "snapshot.mem"), State: filepath.Join(root, "snapshots", "captured", "snapshot.state"),
+					VolumeSlots: 2, VolumePaths: []string{"/staged/data"},
+				}
 				_, err = driver.Restore(context.Background(), "owned", snapshot, disk, network, Placement{})
 			} else {
-				_, err = driver.Boot(context.Background(), "owned", Machine{VCPUs: 1, MemoryMiB: 64}, disk, network, Placement{}, "console=ttyS0")
+				machine := Machine{VCPUs: 1, MemoryMiB: 64, VolumeSlots: 2, Balloon: &BalloonConfig{DeflateOnOOM: true, StatsPollingIntervalS: 2}}
+				_, err = driver.Boot(context.Background(), "owned", machine, disk, network, Placement{}, "console=ttyS0")
 			}
 			if err != nil {
 				t.Fatalf("driver attempted node-side first execution instead of root-owned boot: %v", err)
@@ -56,8 +60,19 @@ func TestDriverDelegatesFirstExecutionWithoutCallingGuestAPIActions(t *testing.T
 			if !strings.Contains(string(commands), "boot --id owned --slot 1 --mode "+mode) {
 				t.Fatalf("root boot command missing: %s", commands)
 			}
-			if _, err := os.Stat(input); err != nil {
-				t.Fatal("typed spawn configuration was not delivered to helper")
+			raw, err := os.ReadFile(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := DecodeSpawnConfiguration(raw)
+			if err != nil || cfg.VolumeSlots != 2 {
+				t.Fatalf("typed spawn configuration = %+v: %v", cfg, err)
+			}
+			if restore && (len(cfg.VolumePaths) != 1 || cfg.VolumePaths[0] != "/staged/data" || cfg.Balloon != nil) {
+				t.Fatalf("restore configuration = %+v", cfg)
+			}
+			if !restore && (len(cfg.VolumePaths) != 0 || cfg.Balloon == nil || !cfg.Balloon.DeflateOnOOM || cfg.Balloon.StatsPollingIntervalS != 2) {
+				t.Fatalf("cold configuration = %+v", cfg)
 			}
 		})
 	}

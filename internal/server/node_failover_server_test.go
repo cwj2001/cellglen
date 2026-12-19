@@ -118,6 +118,9 @@ func TestFailoverFencedCheckpointReplay(t *testing.T) {
 	if target.creates != 1 || target.contacts != 2 || other.contacts != 0 || c.Metrics().Snapshot().RelocationsSucceeded != 1 {
 		t.Fatalf("restore replay: creates=%d contacts=%d other=%d metrics=%+v", target.creates, target.contacts, other.contacts, c.Metrics().Snapshot())
 	}
+	if !target.accepted[pins[0].SandboxID].request.AdoptCheckpointPin {
+		t.Fatal("replacement restore left the receiver without responsibility for its pin")
+	}
 	stale := FailoverSandbox{SourceNodeID: "source", SandboxID: id, PinnedCheckpointID: receipt.ID, PinnedManifestSHA256: receipt.ManifestSHA256, PinnedManifestVersion: receipt.Version}
 	if err := c.cfg.Relocator.VerifyPinnedCheckpoint(ctx, stale); !errors.Is(err, ErrUnpinnedCheckpoint) {
 		t.Fatalf("stale listing authorized after pin transfer: %v", err)

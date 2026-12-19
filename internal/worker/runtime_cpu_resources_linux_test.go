@@ -558,18 +558,21 @@ func TestDiskIOResourceConfig(t *testing.T) {
 	want := DiskIOLimits{ReadBPS: 1000, WriteBPS: 2000, ReadIOPS: 30, WriteIOPS: 40}
 	limits := want
 	cfg.DiskIO = &limits
+	if _, err := NormalizeResourceConfigFields(cfg); err == nil || !strings.Contains(err.Error(), "runtimeCPU") {
+		t.Fatalf("diskIO without cgroup enrollment: %v", err)
+	}
+	if n, err := openNodeResources(cfg, numericReader(), time.Hour); err == nil {
+		n.Close()
+		t.Fatal("opened a resource authority with unenforceable diskIO limits")
+	}
+	cfg.RuntimeCPU = &RuntimeCPUConfig{Root: "/delegated/workloads", QuotaUS: 100000, PeriodUS: 100000, Weight: 100}
 	normalized, err := NormalizeResourceConfigFields(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, err := openNodeResources(cfg, numericReader(), time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer n.Close()
 	limits = DiskIOLimits{}
-	if normalized.DiskIO == nil || *normalized.DiskIO != want || n.cfg.DiskIO == nil || *n.cfg.DiskIO != want {
-		t.Fatalf("diskIO was not snapshotted: normalized=%+v constructor=%+v", normalized.DiskIO, n.cfg.DiskIO)
+	if normalized.DiskIO == nil || *normalized.DiskIO != want {
+		t.Fatalf("diskIO was not snapshotted: %+v", normalized.DiskIO)
 	}
 	data, err = json.Marshal(normalized)
 	if err != nil || !strings.Contains(string(data), `"diskIO":{"readBPS":1000,"writeBPS":2000,"readIOPS":30,"writeIOPS":40}`) {

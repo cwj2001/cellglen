@@ -1,6 +1,7 @@
 package volumes
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -125,6 +126,31 @@ func TestManagerSplitBrain(t *testing.T) {
 		checkBlock(t, fresh, 0, "node-b-committed-data")
 		requireOK(t, m.AbortStage(ctx, fresh))
 	})
+}
+
+func TestManagerRetainsStageWhenLeaseLookupFails(t *testing.T) {
+	ctx := t.Context()
+	m, _, _ := testManager(t, localForTest(t, LocalDriverConfig{SkipFormat: true}))
+	v := createTestVolume(t, m)
+	_, a, err := m.Attach(ctx, AttachSpec{VolumeID: v.ID, SandboxID: "sb-a", NodeID: "node-a"})
+	requireOK(t, err)
+	dir := t.TempDir()
+	staged, err := m.Stage(ctx, v.ID, a.FenceToken, dir)
+	requireOK(t, err)
+	t.Cleanup(func() { requireOK(t, staged.Release()) })
+	writeBlock(t, staged, 0, "retained")
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	requireError(t, m.SyncAndRelease(canceled, staged), context.Canceled)
+	checkBlock(t, staged, 0, "retained")
+	_, err = m.Stage(ctx, v.ID, a.FenceToken, t.TempDir())
+	requireError(t, err, ErrVolumeBusy)
+
+	requireOK(t, m.SyncAndRelease(ctx, staged))
+	fresh, err := m.Stage(ctx, v.ID, a.FenceToken, dir)
+	requireOK(t, err)
+	t.Cleanup(func() { requireOK(t, fresh.Release()) })
+	checkBlock(t, fresh, 0, "retained")
 }
 
 func TestManagerLifecycle(t *testing.T) {

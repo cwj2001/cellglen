@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"os"
 	"time"
 )
 
@@ -117,6 +118,11 @@ func (m *Manager) Attach(ctx context.Context, spec AttachSpec) (Volume, Attachme
 	return v, confirmed, nil
 }
 
+// ListNodeAttachments returns the persistent leases owned by a node.
+func (m *Manager) ListNodeAttachments(ctx context.Context, nodeID string) ([]Attachment, error) {
+	return m.store.ListNodeAttachments(ctx, nodeID)
+}
+
 func (m *Manager) ConfirmAttach(ctx context.Context, id, sandbox string, token uint64) (Attachment, error) {
 	return m.store.ConfirmAttach(ctx, id, sandbox, token, m.now())
 }
@@ -202,8 +208,33 @@ func (m *Manager) StageVolume(ctx context.Context, id string, token uint64, targ
 	return m.Stage(ctx, id, token, targetDir)
 }
 
-// SyncAndRelease consumes the working copy, not the lease. A read-only copy
-// is always discarded, even if the guest managed to modify its backing file.
+// RecoverStage reopens the existing working image for a persisted attachment.
+// A missing working image is valid: its publication or abort may already have
+// completed before the process could update the lease.
+func (m *Manager) RecoverStage(ctx context.Context, a Attachment, targetDir string) (*StagedVolume, error) {
+	driver, ok := m.driver.(interface {
+		recoverStage(context.Context, Volume, Attachment, string) (*StagedVolume, error)
+	})
+	if !ok {
+		return nil, ErrUnsupportedState
+	}
+	v, err := m.Get(ctx, a.VolumeID)
+	if err != nil {
+		return nil, err
+	}
+	staged, err := driver.recoverStage(ctx, v, a, targetDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	staged.ReadOnly = a.ReadOnly
+	return staged, nil
+}
+
+// SyncAndRelease consumes the working copy, not the lease. A retryable
+// failure leaves the stage intact. Read-only and fenced copies are discarded.
 func (m *Manager) SyncAndRelease(ctx context.Context, staged *StagedVolume) error {
 	if m.driver == nil {
 		return ErrUnsupportedState
@@ -212,8 +243,14 @@ func (m *Manager) SyncAndRelease(ctx context.Context, staged *StagedVolume) erro
 		return invalid("stage")
 	}
 	a, err := m.activeLease(ctx, staged.VolumeID, staged.FenceToken)
-	if err != nil || a.ReadOnly {
+	if errors.Is(err, ErrStaleFenceToken) {
 		return errors.Join(err, m.AbortStage(ctx, staged))
+	}
+	if err != nil {
+		return err
+	}
+	if a.ReadOnly {
+		return m.AbortStage(ctx, staged)
 	}
 	return m.driver.SyncAndRelease(ctx, staged)
 }

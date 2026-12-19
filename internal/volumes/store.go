@@ -25,5 +25,6 @@ type Store interface {
 	ForceEvictExpired(ctx context.Context, now time.Time) ([]EvictedAttachment, error)
 	GetAttachment(ctx context.Context, volumeID, sandboxID string) (Attachment, error)
 	ListAttachments(ctx context.Context, volumeID string) ([]Attachment, error)
+	ListNodeAttachments(ctx context.Context, nodeID string) ([]Attachment, error)
 	Close() error
 }

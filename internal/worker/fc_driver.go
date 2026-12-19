@@ -20,12 +20,12 @@ func (n fcNetwork) driverNetwork() firecracker.Network {
 }
 
 func (d fcDriverAdapter) Restore(ctx context.Context, id string, s fcSnapshot, disk string, n fcNetwork, p RuntimeCPUPlacement) (fcRun, error) {
-	r, err := d.Driver.Restore(ctx, id, firecracker.Snapshot(s), disk, n.driverNetwork(), firecracker.Placement{Name: p.Name})
+	r, err := d.Driver.Restore(ctx, id, s, disk, n.driverNetwork(), firecracker.Placement{Name: p.Name})
 	return fcRun(r), err
 }
 
 func (d fcDriverAdapter) RestoreWithUFFD(ctx context.Context, id string, s fcSnapshot, disk string, n fcNetwork, p RuntimeCPUPlacement, uffdSock string) (fcRun, error) {
-	r, err := d.Driver.RestoreWithUFFD(ctx, id, firecracker.Snapshot(s), disk, n.driverNetwork(), firecracker.Placement{Name: p.Name}, uffdSock)
+	r, err := d.Driver.RestoreWithUFFD(ctx, id, s, disk, n.driverNetwork(), firecracker.Placement{Name: p.Name}, uffdSock)
 	return fcRun(r), err
 }
 func (d fcDriverAdapter) CreateSnapshot(ctx context.Context, id, dest string) error {

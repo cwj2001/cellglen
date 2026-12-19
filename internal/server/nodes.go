@@ -101,6 +101,9 @@ func (s *Server) configureExecution(ctx context.Context) error {
 				MaxConcurrentGuestRequests: s.cfg.MaxConcurrentGuestRequests,
 				AutoPauseRetentionSeconds:  s.cfg.AutoPauseRetentionSeconds,
 			}
+			if s.volumes != nil {
+				local.Volumes = &nodeagent.VolumeNodeConfig{Manager: s.volumes.manager}
+			}
 			if build := s.cfg.TemplateBuild; build != nil && build.Enabled {
 				local.TemplateStore = &build.Store
 				if fc := build.Firecracker; build.Backend == "firecracker" && build.Builder == nil && fc != nil {

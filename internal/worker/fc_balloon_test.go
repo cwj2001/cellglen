@@ -155,7 +155,9 @@ func TestFirecrackerBalloonDelegation(t *testing.T) {
 	for _, driver := range []bool{false, true} {
 		f := new(Firecracker)
 		client := testFCBalloonClient(t, fcBalloonSequence(t,
-			fcBalloonExchange{"PUT", "/balloon", `{"amount_mib":16,"deflate_on_oom":true,"stats_polling_interval_s":2}`, 204, ""},
+			fcBalloonExchange{"GET", "/balloon", "", 200, `{"amount_mib":0,"deflate_on_oom":true,"stats_polling_interval_s":1}`},
+			fcBalloonExchange{"PATCH", "/balloon/statistics", `{"stats_polling_interval_s":2}`, 204, ""},
+			fcBalloonExchange{"PATCH", "/balloon", `{"amount_mib":16}`, 204, ""},
 			fcBalloonExchange{"PATCH", "/balloon", `{"amount_mib":24}`, 204, ""},
 			fcBalloonExchange{"GET", "/balloon/statistics", "", 200, `{"actual_mib":23,"target_mib":24}`},
 		))
@@ -187,10 +189,11 @@ func TestFirecrackerStartupBalloon(t *testing.T) {
 	fcMust(t, f.Remove(t.Context(), i))
 	resolver, err := JailedFCSocketResolver(t.TempDir())
 	fcMust(t, err)
-	const body = `{"amount_mib":17,"deflate_on_oom":true,"stats_polling_interval_s":0}`
+	const body = `{"amount_mib":17}`
 	serveFCBalloon(t, resolver, i.ID, fcBalloonSequence(t,
-		fcBalloonExchange{"PUT", "/balloon", body, 204, ""},
-		fcBalloonExchange{"PUT", "/balloon", body, 400, `{"fault_message":"refused"}`},
+		fcBalloonExchange{"PATCH", "/balloon", body, 204, ""},
+		fcBalloonExchange{"PATCH", "/balloon", body, 400, `{"fault_message":"Balloon update error: Failed perform action on device: Device not found"}`},
+		fcBalloonExchange{"PATCH", "/balloon", body, 400, `{"fault_message":"refused"}`},
 	))
 	client, err := NewFCBalloonClient(resolver)
 	fcMust(t, err)
@@ -200,9 +203,13 @@ func TestFirecrackerStartupBalloon(t *testing.T) {
 	fcMust(t, err)
 	fcMust(t, f.Remove(t.Context(), i))
 	f.w.config.Balloon = &FCBalloonConfig{AmountMiB: 17}
-	_, err = f.Provision(t.Context(), i, core.Storage{})
-	fcMust(t, err)
-	fcMust(t, f.Remove(t.Context(), i))
+	// A captured balloon can be updated; a legacy capture without one can
+	// still start. Neither launch tries to add a device after snapshot load.
+	for range 2 {
+		_, err = f.Provision(t.Context(), i, core.Storage{})
+		fcMust(t, err)
+		fcMust(t, f.Remove(t.Context(), i))
+	}
 	_, err = f.Provision(t.Context(), i, core.Storage{})
 	var startup *StartupError
 	if !IsFCBalloonStatus(err, 400) || !errors.As(err, &startup) || !startup.NativeStarted() || startup.CleanupComplete() {

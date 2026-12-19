@@ -17,7 +17,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-type firstExecutionAPI func(context.Context, string, any) error
+type firstExecutionAPI func(context.Context, string, string, any) error
 
 func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, mode string, inventory []netip.Addr, api firstExecutionAPI) error {
 	if s.ExecutionStarted {
@@ -37,7 +37,26 @@ func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, m
 		if s.UFFD {
 			backend = firecracker.MemBackendUffd
 		}
-		return api(ctx, "/snapshot/load", firecracker.SnapshotLoadPayload(backend, firecracker.JailUFFDSock))
+		load := firecracker.SnapshotLoadPayload(backend, firecracker.JailUFFDSock)
+		count := len(s.SpawnConfiguration.VolumePaths)
+		load["resume_vm"] = count == 0
+		if err := api(ctx, http.MethodPut, "/snapshot/load", load); err != nil {
+			return err
+		}
+		if count == 0 {
+			return nil
+		}
+		// Restore the captured topology, switch only the provisioned slots,
+		// and then resume. No guest I/O can race against the drive switches.
+		for i := range count {
+			id := firecracker.VolumeDriveID(i)
+			if err := api(ctx, http.MethodPatch, "/drives/"+id, map[string]string{
+				"drive_id": id, "path_on_host": firecracker.JailVolumeImage(i),
+			}); err != nil {
+				return err
+			}
+		}
+		return api(ctx, http.MethodPatch, "/vm", map[string]string{"state": "Resumed"})
 	}
 	configuration := s.SpawnConfiguration
 	for _, request := range []struct {
@@ -48,13 +67,25 @@ func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, m
 		{"/boot-source", map[string]any{"kernel_image_path": firecracker.JailKernel, "boot_args": configuration.BootArgs}},
 		{"/drives/rootfs", map[string]any{"drive_id": "rootfs", "path_on_host": firecracker.JailDisk, "is_root_device": true, "is_read_only": false}},
 		{"/network-interfaces/eth0", map[string]any{"iface_id": "eth0", "host_dev_name": "tap0", "guest_mac": fmt.Sprintf("02:fc:00:00:%02x:%02x", s.Index>>8, s.Index&255)}},
-		{"/actions", map[string]any{"action_type": "InstanceStart"}},
 	} {
-		if err := api(ctx, request.path, request.body); err != nil {
+		if err := api(ctx, http.MethodPut, request.path, request.body); err != nil {
 			return err
 		}
 	}
-	return nil
+	for i := range configuration.VolumeSlots {
+		id := firecracker.VolumeDriveID(i)
+		if err := api(ctx, http.MethodPut, "/drives/"+id, map[string]any{
+			"drive_id": id, "path_on_host": firecracker.JailVolumePlaceholder(i), "is_root_device": false, "is_read_only": false,
+		}); err != nil {
+			return err
+		}
+	}
+	if configuration.Balloon != nil {
+		if err := api(ctx, http.MethodPut, "/balloon", configuration.Balloon); err != nil {
+			return err
+		}
+	}
+	return api(ctx, http.MethodPut, "/actions", map[string]any{"action_type": "InstanceStart"})
 }
 
 // Firecracker needed to create api.sock, but from now on it needs only
@@ -115,12 +146,12 @@ func (h *authority) boot(peerGID int, s state, mode string) (result error) {
 	}}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	api := func(ctx context.Context, path string, body any) error {
+	api := func(ctx context.Context, method, path string, body any) error {
 		raw, err := json.Marshal(body)
 		if err != nil {
 			return err
 		}
-		request, err := http.NewRequestWithContext(ctx, http.MethodPut, "http://firecracker"+path, bytes.NewReader(raw))
+		request, err := http.NewRequestWithContext(ctx, method, "http://firecracker"+path, bytes.NewReader(raw))
 		if err != nil {
 			return err
 		}
@@ -132,7 +163,7 @@ func (h *authority) boot(peerGID int, s state, mode string) (result error) {
 		defer response.Body.Close()
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 		if response.StatusCode != 204 {
-			return errors.New("first-execution API refused")
+			return fmt.Errorf("first-execution API refused %s %s: HTTP %d", method, path, response.StatusCode)
 		}
 		return nil
 	}

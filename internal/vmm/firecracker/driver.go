@@ -29,8 +29,10 @@ type VM struct {
 	Dir string
 }
 type Machine struct {
-	VCPUs     int
-	MemoryMiB int
+	VCPUs       int
+	MemoryMiB   int
+	VolumeSlots int
+	Balloon     *BalloonConfig
 }
 type Network struct {
 	Namespace string
@@ -62,7 +64,11 @@ type ListEntry struct {
 	Pager     RunIdentity `json:"pager,omitzero"`
 	Namespace string      `json:"namespace"`
 }
-type Snapshot struct{ Mem, State string }
+type Snapshot struct {
+	Mem, State  string
+	VolumeSlots int
+	VolumePaths []string
+}
 
 // Paths as seen by the jailed VMM. Host paths never reach the Firecracker API.
 const (
@@ -373,6 +379,9 @@ func (d *Driver) CloneRootfs(ctx context.Context, src, dst string, verified Veri
 
 // start materializes the per-VM disk and has the helper spawn the jailed VMM.
 func (d *Driver) start(ctx context.Context, id, rootfs string, n Network, p Placement, opts startOptions) (RunIdentity, error) {
+	if err := opts.configuration.Validate(opts.snapshotID != "", 1<<31-1); err != nil {
+		return RunIdentity{}, err
+	}
 	v, err := d.vm(id)
 	if err != nil {
 		return RunIdentity{}, err
@@ -445,10 +454,9 @@ func stderr(err error) string {
 	return ""
 }
 func (d *Driver) Boot(ctx context.Context, id string, m Machine, rootfs string, n Network, p Placement, args string) (r RunIdentity, err error) {
-	if m.VCPUs < 1 || m.MemoryMiB < 1 {
-		return r, errors.New("invalid machine size")
-	}
-	return d.start(ctx, id, rootfs, n, p, startOptions{configuration: SpawnConfiguration{VCPUs: m.VCPUs, MemoryMiB: m.MemoryMiB, BootArgs: args}})
+	return d.start(ctx, id, rootfs, n, p, startOptions{configuration: SpawnConfiguration{
+		VCPUs: m.VCPUs, MemoryMiB: m.MemoryMiB, BootArgs: args, VolumeSlots: m.VolumeSlots, Balloon: m.Balloon,
+	}})
 }
 func (d *Driver) Restore(ctx context.Context, id string, s Snapshot, rootfs string, n Network, p Placement) (RunIdentity, error) {
 	if !filepath.IsAbs(s.Mem) || !filepath.IsAbs(s.State) {
@@ -458,7 +466,9 @@ func (d *Driver) Restore(ctx context.Context, id string, s Snapshot, rootfs stri
 	if err != nil {
 		return RunIdentity{}, err
 	}
-	return d.start(ctx, id, rootfs, n, p, startOptions{snapshotID: snapshot})
+	return d.start(ctx, id, rootfs, n, p, startOptions{
+		snapshotID: snapshot, configuration: SpawnConfiguration{VolumeSlots: s.VolumeSlots, VolumePaths: s.VolumePaths},
+	})
 }
 
 // RestoreWithUFFD uses the caller's listener as the only RAM source. Mem
@@ -478,7 +488,9 @@ func (d *Driver) RestoreWithUFFD(ctx context.Context, id string, s Snapshot, roo
 	if err := checkUFFDSocket(filepath.Dir(expected), os.Geteuid()); err != nil {
 		return RunIdentity{}, fmt.Errorf("check UFFD socket: %w", err)
 	}
-	return d.start(ctx, id, rootfs, n, p, startOptions{snapshotID: snapshot, uffd: true})
+	return d.start(ctx, id, rootfs, n, p, startOptions{
+		snapshotID: snapshot, uffd: true, configuration: SpawnConfiguration{VolumeSlots: s.VolumeSlots, VolumePaths: s.VolumePaths},
+	})
 }
 func (d *Driver) Pause(ctx context.Context, id string) error {
 	return d.api(ctx, id, "PATCH", "/vm", map[string]string{"state": "Paused"})

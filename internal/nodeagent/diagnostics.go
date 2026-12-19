@@ -365,7 +365,7 @@ func diagnosticBindingPhase(phase string) (string, string) {
 		return phase, phase
 	case "removing", "cancelling":
 		return phase, "removing"
-	case "unknown", "proof-unknown", "capture-unknown", "refresh-unknown", "completion-unknown", "suspension-pending", "suspension-unknown":
+	case "unknown", "proof-unknown", "capture-unknown", "refresh-unknown", "completion-unknown", "suspension-pending", "suspension-unknown", "rewind-pending":
 		return phase, "unknown"
 	}
 	return "unknown", "unknown"

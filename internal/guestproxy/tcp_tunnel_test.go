@@ -11,6 +11,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"runtime"
 	"slices"
@@ -464,9 +466,9 @@ func (s *tcpTestServer) result(t *testing.T, reason TCPTunnelCloseReason) TCPTun
 	return out.stats
 }
 
-func (s *tcpTestServer) dial(t *testing.T, method string, pipeline []byte) (*net.TCPConn, *bufio.Reader) {
+func (s *tcpTestServer) dial(t *testing.T, server *httptest.Server, method string, pipeline []byte) (*net.TCPConn, *bufio.Reader) {
 	t.Helper()
-	conn, err := net.DialTimeout("tcp", s.server.Listener.Addr().String(), time.Second)
+	conn, err := net.DialTimeout("tcp", server.Listener.Addr().String(), time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -486,8 +488,13 @@ type tcpTestPair struct {
 
 func (s *tcpTestServer) open(t *testing.T, method string, pipeline []byte) tcpTestPair {
 	t.Helper()
-	client, reader := s.dial(t, method, pipeline)
+	client, reader := s.dial(t, s.server, method, pipeline)
 	tcpTestReadHandshake(t, reader)
+	return tcpTestPair{client, s.accept(t), reader}
+}
+
+func (s *tcpTestServer) accept(t *testing.T) *net.TCPConn {
+	t.Helper()
 	_ = s.guest.SetDeadline(time.Now().Add(time.Second))
 	guest, err := s.guest.AcceptTCP()
 	if err != nil {
@@ -495,7 +502,7 @@ func (s *tcpTestServer) open(t *testing.T, method string, pipeline []byte) tcpTe
 	}
 	t.Cleanup(func() { guest.Close() })
 	_ = guest.SetDeadline(time.Now().Add(5 * time.Second))
-	return tcpTestPair{client, guest, reader}
+	return guest
 }
 
 func TestTCPTunnelBinaryEchoAndHalfClose(t *testing.T) {
@@ -538,6 +545,73 @@ func TestTCPTunnelBinaryEchoAndHalfClose(t *testing.T) {
 			if stats.BytesClientToGuest != int64(len(payload)) || stats.BytesGuestToClient != int64(len(payload)) {
 				t.Fatalf("wrong binary transfer counts: %+v", stats)
 			}
+		})
+	}
+}
+
+func TestTCPTunnelProxyHalfClose(t *testing.T) {
+	for _, first := range []string{"client", "guest"} {
+		t.Run(first, func(t *testing.T) {
+			s := newTCPTestServer(t, TCPTunnelOptions{})
+			target := &url.URL{Scheme: "http", Host: s.server.Listener.Addr().String()}
+			transport := &http.Transport{DialContext: StreamDialContext(nil)}
+			t.Cleanup(transport.CloseIdleConnections)
+			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r, finish := BindStreamIO(w, r)
+				defer finish()
+				w = BindUpgradeWriter(r.Context(), w)
+				proxy := httputil.ReverseProxy{
+					Rewrite:   func(p *httputil.ProxyRequest) { p.SetURL(target) },
+					Transport: transport,
+					ModifyResponse: func(resp *http.Response) error {
+						PrepareStreamResponse(r.Context(), w, resp)
+						return nil
+					},
+				}
+				proxy.ServeHTTP(w, r)
+			}))
+			t.Cleanup(gateway.Close)
+
+			const prefix, suffix, reply = "pipelined\x00", "request\xff", "final reply\x01"
+			client, reader := s.dial(t, gateway, http.MethodGet, []byte(prefix))
+			res, err := http.ReadResponse(reader, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.StatusCode != http.StatusSwitchingProtocols || res.Header.Get("Upgrade") != TCPTunnelUpgradeProtocol ||
+				res.Header.Get(HeaderTCPTunnelVersion) != TCPTunnelProtocolVersion {
+				t.Fatalf("unexpected upgrade: %s %v", res.Status, res.Header)
+			}
+			guest := s.accept(t)
+			writeAndFIN := func(c *net.TCPConn, payload string) {
+				t.Helper()
+				if _, err := io.WriteString(c, payload); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.CloseWrite(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			readToFIN := func(r io.Reader, want string) {
+				t.Helper()
+				got, err := io.ReadAll(r)
+				if err != nil || string(got) != want {
+					t.Fatalf("read %q, want %q before FIN: %v", got, want, err)
+				}
+			}
+			if first == "guest" {
+				// Receiving the guest FIN must not prevent later client writes.
+				writeAndFIN(guest, reply)
+				readToFIN(reader, reply)
+			}
+			writeAndFIN(client, suffix)
+			readToFIN(guest, prefix+suffix)
+			if first == "client" {
+				// The guest only sends its reply after receiving the client FIN.
+				writeAndFIN(guest, reply)
+				readToFIN(reader, reply)
+			}
+			s.result(t, TCPTunnelCloseNormal)
 		})
 	}
 }
@@ -671,7 +745,7 @@ func TestTCPTunnelPermitCapacity(t *testing.T) {
 		t.Fatalf("active=%d, want 2", limiter.Active())
 	}
 	start := time.Now()
-	_, refused := s.dial(t, http.MethodGet, nil)
+	_, refused := s.dial(t, s.server, http.MethodGet, nil)
 	response, err := http.ReadResponse(refused, nil)
 	if err != nil {
 		t.Fatal(err)

@@ -489,12 +489,14 @@ func (d *TieredDemoter) dispatch(ctx context.Context, queue []scoredDemotion, m 
 			continue
 		}
 		wakeCtx, cancel := context.WithCancelCause(ctx)
-		d.flights[job.id] = &demotionFlight{done: make(chan struct{}), cancel: cancel}
+		flight = &demotionFlight{done: make(chan struct{}), cancel: cancel}
+		d.flights[job.id] = flight
 		d.mu.Unlock()
 
 		d.publish(m)
 		running++
-		go func() { finished <- d.demote(wakeCtx, job) }()
+		call := context.WithValue(wakeCtx, demotionFlightKey{}, flight)
+		go func() { finished <- d.demote(call, job) }()
 		resample = true
 	}
 	return nil
@@ -574,9 +576,37 @@ func (d *TieredDemoter) account(m *DemoterMetrics, r demotionResult) {
 	}
 }
 
+type demotionFlightKey struct{}
+
 type demotionFlight struct {
 	done   chan struct{}
 	cancel context.CancelCauseFunc // nil for an external transition or wake guard
+
+	mu        sync.Mutex
+	committed bool
+}
+
+// commitDemotion is the cutoff between wake cancellation and waiting for the
+// irreversible transition. Serialize it with cancellation of this exact flight.
+func commitDemotion(ctx context.Context) bool {
+	if f, _ := ctx.Value(demotionFlightKey{}).(*demotionFlight); f != nil {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if ctx.Err() != nil {
+			return false
+		}
+		f.committed = true
+		return true
+	}
+	return ctx.Err() == nil
+}
+
+func (f *demotionFlight) preempt() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.committed && f.cancel != nil {
+		f.cancel(errDemotionWake)
+	}
 }
 
 // TryBeginTransition reserves a sandbox for an external transition without
@@ -612,14 +642,14 @@ func (d *TieredDemoter) NotifyWake(sandboxID string) {
 	d.mu.Lock()
 	f := d.flights[sandboxID]
 	d.mu.Unlock()
-	if f != nil && f.cancel != nil {
-		f.cancel(errDemotionWake)
+	if f != nil {
+		f.preempt()
 	}
 }
 
-// PreemptForWake cancels any demotion and waits for both transition locks to
-// be released. Waiters reserve priority across the handoff: a new demotion
-// cannot slip in between the old flight ending and the wake guard starting.
+// PreemptForWake cancels a demotion before commitment and waits for both
+// transition locks to be released. Waiters reserve priority across the handoff:
+// a new demotion cannot slip in before the wake guard starts.
 func (d *TieredDemoter) PreemptForWake(ctx context.Context, sandboxID string) (release func(), err error) {
 	if ctx == nil {
 		return nil, errors.New("tiered demoter: nil wake context")
@@ -633,9 +663,7 @@ func (d *TieredDemoter) PreemptForWake(ctx context.Context, sandboxID string) (r
 		}
 		d.wakeWaiters[sandboxID]++
 		d.mu.Unlock()
-		if f.cancel != nil {
-			f.cancel(errDemotionWake)
-		}
+		f.preempt()
 		select {
 		case <-f.done:
 		case <-ctx.Done():

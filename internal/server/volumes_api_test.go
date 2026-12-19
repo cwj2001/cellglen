@@ -10,8 +10,54 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/volumes"
 )
+
+type volumeHTTPWorker struct{ *controllerStateEngine }
+
+func (volumeHTTPWorker) SupportsVolumeDrives(string, int, bool) bool { return true }
+
+func TestVolumeAttachmentsCreateAndRestore(t *testing.T) {
+	ctx := t.Context()
+	api, err := openVolumes(ctx, &Config{DataDir: t.TempDir(), Volumes: &VolumesConfig{Enabled: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { api.store.Close() })
+	if _, err := api.manager.Create(ctx, volumes.VolumeSpec{ID: "work", Name: "work", SizeMiB: 8}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, engine := newJournalHTTPNode(t, "base", 5)
+	cfg.PortMin, cfg.PortMax = 14000, 14003
+	cfg.Volumes = &nodeagent.VolumeNodeConfig{Manager: api.manager}
+	f := newJournalHTTPFixture(t, cfg, volumeHTTPWorker{engine}, false, httptest.NewServer)
+	for _, invalid := range []string{
+		`[{"volumeID":"work","mountPath":"/home"}]`,
+		`[{"volumeID":"work"},{"volumeID":"work","mountPath":"/mnt"}]`,
+		`[{"volumeID":"work","mountPath":"/mnt"},{"volumeID":"two","mountPath":"/mnt/sub"}]`,
+		`[{"volumeID":"work","readOlny":true}]`,
+	} {
+		f.request(f.public, "POST", "/v2/sandboxes", `{"volumes":`+invalid+`}`, nil, 400)
+	}
+	const field = `"volumes":[{"volumeID":"work","mountPath":"/mnt/work"}]`
+	create := func(path, body string) string {
+		t.Helper()
+		id := f.request(f.public, "POST", path, body, nil, 201)["sandboxID"].(string)
+		lease, err := api.store.GetAttachment(ctx, "work", id)
+		if err != nil || lease.MountPath != "/mnt/work" || lease.ReadOnly || lease.NodeID != cfg.ID {
+			t.Fatalf("attachment missing from controller catalog: %+v %v", lease, err)
+		}
+		return id
+	}
+	id := create("/v2/sandboxes", `{`+field+`}`)
+	snap := f.request(f.public, "POST", "/v1/sandboxes/"+id+"/snapshots", `{}`, nil, 201)["id"].(string)
+	f.request(f.public, "DELETE", "/sandboxes/"+id, "", nil, 204)
+	id = create("/v1/snapshots/"+snap+"/restore", `{`+field+`}`)
+	f.request(f.public, "DELETE", "/sandboxes/"+id, "", nil, 204)
+	id = create("/v2/sandboxes", `{"templateID":"`+snap+`",`+field+`}`)
+	f.request(f.public, "DELETE", "/sandboxes/"+id, "", nil, 204)
+}
 
 func TestVolumesAPI(t *testing.T) {
 	const key = "volumes-key"

@@ -107,12 +107,13 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 	if request == nil || !a.acceptsID(request.ID, false) || request.TimeoutSeconds < 1 || request.TimeoutSeconds > 86400 || request.OperationID == "" {
 		return refused("invalid_request")
 	}
-	// The permission applies to this RPC only. Neither the import digest nor
-	// the inner restore command may depend on today's publication state.
-	admission := request.CheckpointAdmission
-	if admission != "" {
+	// Admission and pin adoption apply to the checkpoint RPC. The import's
+	// identity and its inner restore command do not depend on either.
+	admission, adoptPin := request.CheckpointAdmission, request.AdoptCheckpointPin
+	if admission != "" || adoptPin {
 		original := *request
 		original.CheckpointAdmission = ""
+		original.AdoptCheckpointPin = false
 		request = &original
 		q.Create = request
 	}
@@ -211,13 +212,19 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 			a.mu.Unlock()
 			return refused("checkpoint_incompatible")
 		}
-		if phase == "verified" {
-			a.mu.Unlock()
-			return runImportedRestore()
-		}
 		if phase == "cancelled" {
 			a.mu.Unlock()
 			return refused("instance_cancelled")
+		}
+		// An exact replay can adopt the controller's replacement pin even
+		// when this import was originally admitted without pin custody.
+		if adoptPin && retainCheckpointPin(a.journal.db, record.TargetSID, record.Receipt) != nil {
+			a.mu.Unlock()
+			return pendingCheckpointTarget(a, request.ID)
+		}
+		if phase == "verified" {
+			a.mu.Unlock()
+			return runImportedRestore()
 		}
 	}
 	if request.TemplateID != "" && !a.templateReady(request.TemplateID) {
@@ -439,7 +446,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		if record.Snapshot.CreatedAt.IsZero() {
 			return refused("checkpoint_corrupt")
 		}
-		if a.acceptCheckpointImport(record, operationDigest, tpl) != nil {
+		if a.acceptCheckpointImport(record, operationDigest, tpl, adoptPin) != nil {
 			return pendingCheckpointTarget(a, request.ID)
 		}
 	}
@@ -506,7 +513,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 	releaseImport()
 	return runImportedRestore()
 }
-func (a *Agent) acceptCheckpointImport(record checkpointImport, digest string, selected TemplateInfo) error {
+func (a *Agent) acceptCheckpointImport(record checkpointImport, digest string, selected TemplateInfo, adoptPin bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if current, ok := a.templateInfo(record.Spec.TemplateID); !ok || !current.Equal(selected) {
@@ -537,6 +544,11 @@ func (a *Agent) acceptCheckpointImport(record checkpointImport, digest string, s
 	encoded, _ := json.Marshal(record)
 	if _, err = tx.Exec("INSERT INTO checkpoint_imports VALUES(?,?,?,'accepted',?)", record.ID, record.TargetSID, digest, encoded); err != nil {
 		return err
+	}
+	if adoptPin {
+		if err = retainCheckpointPin(tx, record.TargetSID, record.Receipt); err != nil {
+			return err
+		}
 	}
 	// Reserve in memory before commit acknowledgement; uncertainty retains it.
 	a.snapshotCount++

@@ -5,7 +5,71 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
 )
+
+func TestFailoverReplacementPinRetiresAfterRestart(t *testing.T) {
+	ctx := t.Context()
+	s3 := checkpointS3(t)
+	source, _ := checkpointHarness(t, s3, "source-node")
+	original, _, receipt := capturePublished(t, source)
+	store := source.agent.checkpoints
+	pin := func(t *testing.T, id, node string) {
+		t.Helper()
+		mustOK(t, store.PutPin(ctx, checkpointstore.Pin{Version: 1, CheckpointID: receipt.ID, ManifestSHA256: receipt.ManifestSHA256, SandboxID: id, NodeID: node, PinnedAt: time.Now().UTC()}))
+	}
+	pin(t, original.ID, original.Owner.NodeID)
+
+	for _, expiry := range []bool{false, true} {
+		name := "remove"
+		if expiry {
+			name = "expire_after_adopted_replay"
+		}
+		t.Run(name, func(t *testing.T) {
+			target, receiver := checkpointHarness(t, s3, "target-node")
+			request := target.request()
+			pin(t, request.ID, target.cfg.ID)
+			// Model an accepted restore from before pin adoption existed in
+			// the expiry case. The replay must attach custody to that same VM.
+			request.AdoptCheckpointPin = !expiry
+			before, err := target.client.RestoreCheckpoint(ctx, receipt, request)
+			mustOK(t, err)
+			request.AdoptCheckpointPin = true
+			replayed, err := target.client.RestoreCheckpoint(ctx, receipt, request)
+			mustOK(t, err)
+			if replayed.ID != before.ID || replayed.AccessToken != before.AccessToken || !replayed.ExpiresAt.Equal(before.ExpiresAt) {
+				t.Fatal("failover replay did not retain the original receiver")
+			}
+
+			restartCheckpointHarness(t, target, receiver)
+			pinned, err := store.HasPin(ctx, receipt.ID, request.ID)
+			mustOK(t, err)
+			if !pinned {
+				t.Fatal("live replacement lost its checkpoint pin")
+			}
+			if expiry {
+				// Stop the background reaper and drive the real expiry path at
+				// the persisted deadline rather than waiting for wall time.
+				target.agent.expiryCancel()
+				target.agent.wg.Wait()
+				setWallTime(target.agent, before.ExpiresAt)
+				target.agent.mu.Lock()
+				task := target.agent.expiryCommandLocked(request.ID)
+				target.agent.mu.Unlock()
+				mustOK(t, remoteError(target.agent.executeExpiryTask(ctx, task)))
+			} else {
+				mustOK(t, target.client.Remove(ctx, request.ID))
+			}
+
+			pins, err := store.ListPins(ctx, receipt.ID)
+			mustOK(t, err)
+			if len(pins) != 1 || pins[0].SandboxID != original.ID {
+				t.Fatalf("terminal receiver did not release only its replacement pin: %+v", pins)
+			}
+		})
+	}
+}
 
 func TestSharedRestoreReentryRequiresCurrentReadyAfterBusinessProofDemotion(t *testing.T) {
 	store := checkpointS3(t)

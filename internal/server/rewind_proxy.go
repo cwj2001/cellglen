@@ -22,12 +22,20 @@ type rewindProxy struct {
 	gateway *sandboxGateway
 	node    *executionNode
 	ctx     context.Context
+	local   *nodeagent.RewindManager
+	port    int
+	release func()
 }
 
 func (s *sandboxGateway) registerRewindRoutes(mux *http.ServeMux) {
 	wrap := func(handler func(*RewindAPI, http.ResponseWriter, *http.Request)) http.HandlerFunc {
 		return s.api(func(w http.ResponseWriter, r *http.Request) {
 			proxy := &rewindProxy{gateway: s, ctx: r.Context()}
+			defer func() {
+				if proxy.release != nil {
+					proxy.release()
+				}
+			}()
 			api := NewRewindAPI(proxy, proxy, WithRewindOptionalContentType())
 			api.management = true
 			handler(api, w, r)
@@ -38,18 +46,33 @@ func (s *sandboxGateway) registerRewindRoutes(mux *http.ServeMux) {
 
 func (p *rewindProxy) AuthorizeSandbox(r *http.Request, id string) (nodeagent.SandboxIdentity, error) {
 	i, err := p.gateway.owned(r.Context(), id)
-	if err != nil {
-		var execution *nodeagent.Error
+	var execution *nodeagent.Error
+	retry := i.State == "rewind-pending" && strings.HasSuffix(r.URL.Path, "/rewind") && errors.As(err, &execution) && execution.Pending
+	if err != nil && !retry {
 		if errors.Is(err, nodeagent.ErrNotFound) || errors.Is(err, nodeagent.ErrDenied) || errors.As(err, &execution) && execution.Code == "expired" {
 			err = ErrRewindSandboxNotFound
 		}
 		return nodeagent.SandboxIdentity{}, err
 	}
 	n, err := p.gateway.router.resolve(id)
-	if err != nil || i.ID != id || i.Owner != n.info.Owner || i.State != "running" || !i.ExpiresAt.After(time.Now()) {
+	if err != nil || i.ID != id || i.Owner != n.info.Owner || i.State != "running" && !retry || !i.ExpiresAt.After(time.Now()) {
 		return nodeagent.SandboxIdentity{}, ErrRewindSandboxNotFound
 	}
 	p.node = n
+	if n.config.Address == "" {
+		a, ok := n.service.(*nodeagent.Agent)
+		if !ok {
+			return nodeagent.SandboxIdentity{}, nodeagent.ErrRewindBackendUnavailable
+		}
+		p.local, p.release, err = a.LocalRewind(r.Context(), i, r.Method == http.MethodGet)
+		if err != nil {
+			return nodeagent.SandboxIdentity{}, err
+		}
+		p.port, _ = i.HostPort(core.EnvdPort)
+		if p.port == 0 {
+			p.port = core.EnvdPort // Direct peer networking has no host port.
+		}
+	}
 	return nodeagent.SandboxIdentity{SandboxID: id, AccessToken: i.AccessToken, EnvdPort: core.EnvdPort, TemplateID: i.TemplateID, LeaseDeadline: i.ExpiresAt}, nil
 }
 
@@ -126,6 +149,10 @@ func (step rewindCheckpointResponse) checkpoint() nodeagent.StepCheckpoint {
 }
 
 func (p *rewindProxy) CaptureStep(ctx context.Context, req nodeagent.CaptureStepRequest) (nodeagent.StepCheckpoint, error) {
+	if p.local != nil {
+		req.Identity.EnvdPort = p.port
+		return p.local.CaptureStep(ctx, req)
+	}
 	var step rewindCheckpointResponse
 	body := map[string]any{"step": req.Step, "overwrite": req.Overwrite}
 	if err := p.call(ctx, req.Identity.SandboxID, "checkpoints/step", body, 201, &step); err != nil {
@@ -138,6 +165,9 @@ func (p *rewindProxy) CaptureStep(ctx context.Context, req nodeagent.CaptureStep
 }
 
 func (p *rewindProxy) ListStepsWithGeneration(id string) ([]nodeagent.StepCheckpoint, uint64, error) {
+	if p.local != nil {
+		return p.local.ListStepsWithGeneration(id)
+	}
 	var result struct {
 		SandboxID  string
 		Generation uint64
@@ -160,6 +190,12 @@ func (p *rewindProxy) ListStepsWithGeneration(id string) ([]nodeagent.StepCheckp
 }
 
 func (p *rewindProxy) Rewind(ctx context.Context, req nodeagent.RewindRequest) (nodeagent.RewindResult, error) {
+	if p.local != nil {
+		req.Identity.EnvdPort = p.port
+		result, err := p.local.Rewind(ctx, req)
+		result.Identity.EnvdPort = core.EnvdPort
+		return result, err
+	}
 	var result struct {
 		SandboxID string
 		nodeagent.RewindResult

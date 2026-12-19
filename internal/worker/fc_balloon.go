@@ -118,9 +118,16 @@ type FCBalloonClient struct {
 }
 
 type fcBalloonDriver interface {
-	ConfigureBalloon(context.Context, string, FCBalloonConfig) (FCBalloonConfigureResult, error)
+	GetBalloonConfig(context.Context, string) (FCBalloonConfig, error)
 	SetBalloonTarget(context.Context, string, int64) error
+	SetBalloonStatsInterval(context.Context, string, int) error
 	GetBalloonStats(context.Context, string) (FCBalloonStats, error)
+}
+
+func isFCBalloonMissing(err error) bool {
+	var apiErr *FCBalloonAPIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest &&
+		apiErr.FaultMessage == "Balloon update error: Failed perform action on device: Device not found"
 }
 
 func (f *Firecracker) SetBalloonClient(c *FCBalloonClient) { f.balloon = c }
@@ -136,12 +143,33 @@ func (f *Firecracker) balloonDriver() (fcBalloonDriver, error) {
 	return f.balloon, nil
 }
 
+// ConfigureBalloon applies the mutable settings of an already restored balloon.
+// Device features (including whether polling is enabled) come from the build.
 func (f *Firecracker) ConfigureBalloon(ctx context.Context, sandboxID string, cfg FCBalloonConfig) (FCBalloonConfigureResult, error) {
+	if cfg.AmountMiB < 0 || cfg.StatsPollingIntervalS < 0 {
+		return FCBalloonConfigureResult{}, errors.New("negative balloon amount or polling interval")
+	}
 	driver, err := f.balloonDriver()
 	if err != nil {
 		return FCBalloonConfigureResult{}, err
 	}
-	return driver.ConfigureBalloon(ctx, sandboxID, cfg)
+	effective, err := driver.GetBalloonConfig(ctx, sandboxID)
+	if err != nil {
+		return FCBalloonConfigureResult{}, err
+	}
+	if effective.StatsPollingIntervalS > 0 && cfg.StatsPollingIntervalS > 0 && effective.StatsPollingIntervalS != cfg.StatsPollingIntervalS {
+		if err := driver.SetBalloonStatsInterval(ctx, sandboxID, cfg.StatsPollingIntervalS); err != nil {
+			return FCBalloonConfigureResult{}, err
+		}
+		effective.StatsPollingIntervalS = cfg.StatsPollingIntervalS
+	}
+	if effective.AmountMiB != cfg.AmountMiB {
+		if err := driver.SetBalloonTarget(ctx, sandboxID, cfg.AmountMiB); err != nil {
+			return FCBalloonConfigureResult{}, err
+		}
+		effective.AmountMiB = cfg.AmountMiB
+	}
+	return FCBalloonConfigureResult{EffectiveConfig: effective, FreePageReportingActive: effective.FreePageReporting}, nil
 }
 
 func (f *Firecracker) SetBalloonTarget(ctx context.Context, sandboxID string, amountMiB int64) error {

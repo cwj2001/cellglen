@@ -9,6 +9,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/fctemplate"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
 var (
@@ -53,14 +54,16 @@ type StoreConfig struct {
 }
 
 type FirecrackerBuildConfig struct {
-	Helper           string `json:"helper"`
-	Envd             string `json:"envd"`
-	Source           string `json:"source"`
-	ContainerRuntime string `json:"containerRuntime,omitempty"`
-	SlotMin          int    `json:"slotMin,omitempty"`
-	SlotMax          int    `json:"slotMax,omitempty"`
-	Group            string `json:"group,omitempty"`
-	autoSlots        bool   // resolve the high end against the actual jail at startup
+	Helper           string                     `json:"helper"`
+	Envd             string                     `json:"envd"`
+	Source           string                     `json:"source"`
+	ContainerRuntime string                     `json:"containerRuntime,omitempty"`
+	SlotMin          int                        `json:"slotMin,omitempty"`
+	SlotMax          int                        `json:"slotMax,omitempty"`
+	Group            string                     `json:"group,omitempty"`
+	VolumeSlots      int                        `json:"volumeSlots,omitempty"`
+	Balloon          *firecracker.BalloonConfig `json:"balloon,omitempty"`
+	autoSlots        bool                       // resolve the high end against the actual jail at startup
 }
 
 type Config struct {

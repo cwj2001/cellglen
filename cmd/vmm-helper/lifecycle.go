@@ -217,11 +217,12 @@ func jailCommand(exe string, jailer *os.File, files []*os.File) *exec.Cmd {
 }
 
 // VMMJ v1: 64-byte big-endian header (magic, version, flags, ID length,
-// path length, UID, 12 descriptors), then raw ID and root path bytes and EOF.
-// Only the C jailer honors jailFlagMemoryMerge; the Go jail never sees it.
+// path length, UID, 12 descriptors), then raw ID and root path bytes. With
+// jailFlagVolumes, two arrays of eight descriptors follow before EOF.
 const (
 	jailFlagUFFD        = 1 << 0
 	jailFlagMemoryMerge = 1 << 1
+	jailFlagVolumes     = 1 << 2
 )
 
 // jailerMemoryMerge reports the CELLGLEN_VMM_JAILER_MEMORY_MERGE opt-in to
@@ -266,7 +267,19 @@ func encodeJailSpecBinary(s jailSpec, memoryMerge bool) ([]byte, error) {
 		binary.BigEndian.PutUint32(buf[16+4*i:], uint32(fd))
 	}
 	buf = append(buf, s.ID...)
-	return append(buf, s.RootPath...), nil
+	buf = append(buf, s.RootPath...)
+	if s.Placeholders[0] != 0 {
+		buf[5] |= jailFlagVolumes
+		for _, fds := range [2][firecracker.MaxVolumeSlots]int{s.Placeholders, s.VolumeImages} {
+			for _, fd := range fds {
+				if fd != 0 && (fd < 4 || fd > math.MaxInt32) {
+					return nil, errors.New("invalid inherited volume fd")
+				}
+				buf = binary.BigEndian.AppendUint32(buf, uint32(fd))
+			}
+		}
+	}
+	return buf, nil
 }
 
 func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
@@ -374,6 +387,35 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 		fd *int
 	}{{root, false, &spec.Root}, {outDir, false, &spec.Out}, {disk, false, &spec.Disk}, {h.binary, true, &spec.Binary}, {h.kernel, true, &spec.Kernel}} {
 		if *source.fd, err = addMount(source.f, source.ro); err != nil {
+			return err
+		}
+	}
+	for i := range s.Configuration.VolumeSlots {
+		f, err := beneath(vm, "placeholder-"+firecracker.VolumeDriveID(i), unix.O_RDWR|unix.O_CREAT|unix.O_EXCL, 0600)
+		if err != nil {
+			return err
+		}
+		// A writable, unformatted sector per unused device; no shared inode and
+		// no path at all to an attachment unless it is staged for this run.
+		if err = f.Truncate(512); err == nil {
+			err = setOwnerMode(f, 0, uid, 0660)
+		}
+		if err == nil {
+			spec.Placeholders[i], err = addMount(f, false)
+		}
+		f.Close()
+		if err != nil {
+			return err
+		}
+	}
+	for i, path := range s.Configuration.VolumePaths {
+		f, err := h.openVolumeImage(path, uid)
+		if err != nil {
+			return err
+		}
+		spec.VolumeImages[i], err = addMount(f, false)
+		f.Close()
+		if err != nil {
 			return err
 		}
 	}

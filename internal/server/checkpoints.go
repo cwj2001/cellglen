@@ -165,25 +165,26 @@ func (s *sandboxGateway) publishCheckpoint(w http.ResponseWriter, r *http.Reques
 }
 
 type checkpointRestoreRequest struct {
-	Version                int      `json:"version,omitempty"`
-	ManifestVersion        int      `json:"manifestVersion,omitempty"`
-	State                  string   `json:"state,omitempty"`
-	CheckpointID           string   `json:"checkpointID,omitempty"`
-	NodeIncarnation        string   `json:"nodeIncarnation,omitempty"`
-	Generation             uint64   `json:"generation,omitempty"`
-	TemplateID             string   `json:"templateID,omitempty"`
-	TemplateManifestSHA256 string   `json:"templateManifestSHA256,omitempty"`
-	CPUCount               int      `json:"cpuCount,omitempty"`
-	MemoryMB               int      `json:"memoryMB,omitempty"`
-	DiskSizeMB             int      `json:"diskSizeMB,omitempty"`
-	ManifestSHA256         string   `json:"manifestSHA256"`
-	Timeout                *int     `json:"timeout"`
-	NodeID                 string   `json:"nodeID"`
-	OperationID            string   `json:"operationID"`
-	SandboxID              string   `json:"sandboxID"`
-	StorageBindingID       string   `json:"storageBindingID"`
-	StorageMode            string   `json:"storageMode,omitempty"`
-	CredentialRoutes       []string `json:"credentialRoutes,omitempty"`
+	Version                int               `json:"version,omitempty"`
+	ManifestVersion        int               `json:"manifestVersion,omitempty"`
+	State                  string            `json:"state,omitempty"`
+	CheckpointID           string            `json:"checkpointID,omitempty"`
+	NodeIncarnation        string            `json:"nodeIncarnation,omitempty"`
+	Generation             uint64            `json:"generation,omitempty"`
+	TemplateID             string            `json:"templateID,omitempty"`
+	TemplateManifestSHA256 string            `json:"templateManifestSHA256,omitempty"`
+	CPUCount               int               `json:"cpuCount,omitempty"`
+	MemoryMB               int               `json:"memoryMB,omitempty"`
+	DiskSizeMB             int               `json:"diskSizeMB,omitempty"`
+	ManifestSHA256         string            `json:"manifestSHA256"`
+	Timeout                *int              `json:"timeout"`
+	NodeID                 string            `json:"nodeID"`
+	OperationID            string            `json:"operationID"`
+	SandboxID              string            `json:"sandboxID"`
+	StorageBindingID       string            `json:"storageBindingID"`
+	StorageMode            string            `json:"storageMode,omitempty"`
+	CredentialRoutes       []string          `json:"credentialRoutes,omitempty"`
+	Volumes                volumeAttachments `json:"volumes,omitempty"`
 }
 
 func (d *executionRouter) checkpointReceiver(id string) (*executionNode, error) {
@@ -351,6 +352,7 @@ func (s *sandboxGateway) restoreCheckpoint(w http.ResponseWriter, r *http.Reques
 	}
 	command.StorageBindingID = request.StorageBindingID
 	command.StorageMode = request.StorageMode
+	command.Volumes = request.Volumes
 	if len(restoreRoutes) > 0 {
 		command.Egress = egress.Request{Native: &egress.Selection{Mode: egress.Deny, CredentialRoutes: restoreRoutes}}
 	}
@@ -362,7 +364,7 @@ func (s *sandboxGateway) restoreCheckpoint(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		if errors.As(err, &execution) && execution.Pending {
-			writeJSON(w, http.StatusAccepted, checkpointRestoreRequest{Version: 1, ManifestVersion: request.ManifestVersion, State: "unknown", CheckpointID: receipt.ID, ManifestSHA256: receipt.ManifestSHA256, Timeout: &seconds, NodeID: node.config.ID, NodeIncarnation: node.info.Owner.Incarnation, Generation: node.info.Owner.Generation, TemplateID: command.TemplateID, TemplateManifestSHA256: command.TemplateManifestSHA256, CPUCount: profileCPU, MemoryMB: profileMem, DiskSizeMB: profileDisk, OperationID: command.OperationID, SandboxID: command.ID, StorageBindingID: command.StorageBindingID, StorageMode: command.StorageMode, CredentialRoutes: restoreRoutes})
+			writeJSON(w, http.StatusAccepted, checkpointRestoreRequest{Version: 1, ManifestVersion: request.ManifestVersion, State: "unknown", CheckpointID: receipt.ID, ManifestSHA256: receipt.ManifestSHA256, Timeout: &seconds, NodeID: node.config.ID, NodeIncarnation: node.info.Owner.Incarnation, Generation: node.info.Owner.Generation, TemplateID: command.TemplateID, TemplateManifestSHA256: command.TemplateManifestSHA256, CPUCount: profileCPU, MemoryMB: profileMem, DiskSizeMB: profileDisk, OperationID: command.OperationID, SandboxID: command.ID, StorageBindingID: command.StorageBindingID, StorageMode: command.StorageMode, CredentialRoutes: restoreRoutes, Volumes: command.Volumes})
 			return
 		}
 		s.checkpointError(w, err)

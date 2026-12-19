@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -255,7 +256,8 @@ func TestLiveHelperChild(t *testing.T) {
 		}
 	}()
 	network := fc.Network{Namespace: applied.Namespace, TapName: applied.Tap, GuestMAC: applied.GuestMAC}
-	run, err := d.Boot(ctx, id, fc.Machine{VCPUs: 1, MemoryMiB: 512}, os.Getenv("FCLIVE_DISK"), network, fc.Placement{}, "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/init.sh quiet")
+	machine := fc.Machine{VCPUs: 1, MemoryMiB: 512, VolumeSlots: 2, Balloon: &fc.BalloonConfig{DeflateOnOOM: true, StatsPollingIntervalS: 2}}
+	run, err := d.Boot(ctx, id, machine, os.Getenv("FCLIVE_DISK"), network, fc.Placement{}, "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/init.sh quiet")
 	if err != nil {
 		serial, _ := os.ReadFile(filepath.Join(c.StateDir, "vms", id, "serial.log"))
 		t.Fatalf("cold boot: %v\n%s", err, serial)
@@ -284,6 +286,7 @@ func TestLiveHelperChild(t *testing.T) {
 		t.Fatalf("cold VMM state: %s %v", state, e)
 	}
 	waitHealth(t, ctx, slot)
+	assertLiveDevices(t, ctx, c.StateDir, id, fc.JailVolumePlaceholder(0))
 	status, alive, err := d.Alive(id)
 	if err != nil || !alive || status != run {
 		t.Fatalf("status: %+v %v %v", status, alive, err)
@@ -329,13 +332,74 @@ func TestLiveHelperChild(t *testing.T) {
 	if _, alive, err = fc.ProcessIdentity(run.PID); err != nil || alive {
 		t.Fatalf("cold VMM survived kill: %v %v", alive, err)
 	}
-	restored, err := d.Restore(ctx, id, fc.Snapshot{Mem: filepath.Join(capture, "snapshot.mem"), State: filepath.Join(capture, "snapshot.state")}, saved, network, fc.Placement{})
+	// This image is outside the VMM directory and inaccessible from inside
+	// the jail without the real helper's pinned mount.
+	volumePath := filepath.Join(c.Home, "attached.ext4")
+	volume, err := os.OpenFile(volumePath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(volume.Truncate(2<<20), volume.Close()); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := d.Restore(ctx, id, fc.Snapshot{
+		Mem: filepath.Join(capture, "snapshot.mem"), State: filepath.Join(capture, "snapshot.state"),
+		VolumeSlots: machine.VolumeSlots, VolumePaths: []string{volumePath},
+	}, saved, network, fc.Placement{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	waitHealth(t, ctx, slot)
+	assertLiveDevices(t, ctx, c.StateDir, id, fc.JailVolumeImage(0))
 	t.Logf("pause; snapshot; adopt; kill; clean; restore pid=%d start=%d; health; deferred kill/clean/net-down", restored.PID, restored.StartTicks)
 }
+
+func assertLiveDevices(t *testing.T, ctx context.Context, state, id, volumePath string) {
+	t.Helper()
+	fd, err := unix.Open(filepath.Join(state, "vms", id, "root", "run"), unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", fmt.Sprintf("/proc/self/fd/%d/api.sock", fd))
+	}}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 2 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://firecracker/vm/config", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var config struct {
+		Drives []struct {
+			ID       string `json:"drive_id"`
+			Path     string `json:"path_on_host"`
+			ReadOnly bool   `json:"is_read_only"`
+		} `json:"drives"`
+		Balloon *fc.BalloonConfig `json:"balloon"`
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("get Firecracker configuration: %s", resp.Status)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&config); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"vol0": volumePath, "vol1": fc.JailVolumePlaceholder(1)}
+	for _, disk := range config.Drives {
+		if path, ok := want[disk.ID]; ok && disk.Path == path && !disk.ReadOnly {
+			delete(want, disk.ID)
+		}
+	}
+	if len(want) != 0 || config.Balloon == nil || !config.Balloon.DeflateOnOOM || config.Balloon.StatsPollingIntervalS != 2 {
+		t.Fatalf("unexpected live Firecracker drives=%+v balloon=%+v", config.Drives, config.Balloon)
+	}
+}
+
 func waitHealth(t *testing.T, ctx context.Context, slot int) {
 	t.Helper()
 	peer, err := fc.SlotPeerAddr(slot)

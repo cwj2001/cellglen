@@ -15,6 +15,35 @@ import (
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 )
 
+func TestRewindEmbedded(t *testing.T) {
+	f, engine := autoPauseHTTPFixture(t, false)
+	created := f.request(f.public, "POST", "/v2/sandboxes", `{"templateID":"base"}`, nil, 201)
+	id := created["sandboxID"].(string)
+	path := "/v2/sandboxes/" + id
+	const body = `{"step":"before"}`
+	step := f.request(f.public, "POST", path+"/checkpoints/step", body, nil, 201)
+	list := f.request(f.public, "GET", path+"/checkpoints/steps", "", nil, 200)
+	steps := list["steps"].([]any)
+	if len(steps) != 1 || steps[0].(map[string]any)["artifactRef"] != step["artifactRef"] || step["name"] != "before" {
+		t.Fatalf("captured step not listed: %v", list)
+	}
+	// Fail once after the source has been removed. Authorization for the
+	// retry must resolve the pending owner, not require a running VM.
+	engine.mu.Lock()
+	engine.allowEmptyEnv = false
+	engine.mu.Unlock()
+	f.request(f.public, "POST", path+"/rewind", body, nil, 503)
+	engine.mu.Lock()
+	engine.allowEmptyEnv = true
+	engine.mu.Unlock()
+	result := f.request(f.public, "POST", path+"/rewind", body, nil, 200)
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+	if result["generation"] != float64(1) || result["identityPreserved"] != true || engine.live[id].AccessToken != created["envdAccessToken"] {
+		t.Fatalf("local rewind lost sandbox identity: %v", result)
+	}
+}
+
 func TestRewindProxy(t *testing.T) {
 	const cluster, key = "step-cluster", "step-key"
 	svc := newE2BCompatMockService(t, "step-node", cluster)

@@ -46,9 +46,15 @@ func main() {
 	if mode != "cold" {
 		state = "state"
 	}
-	if mode == "file" {
+	if mode == "file" || mode == "volumes" {
 		mem = "memory"
 	}
+	if mode == "volumes" {
+		checkFile("/volumes/vol0", "placeholder0")
+		checkFile("/volumes/vol1", "placeholder1")
+		checkFile("/attachments/vol0", "attached")
+	}
+	checkFile("/attachments/vol1", "")
 	checkFile("/restore/snapshot.state", state)
 	checkFile("/restore/snapshot.mem", mem)
 	sock, err := os.Stat("/run/uffd.sock")

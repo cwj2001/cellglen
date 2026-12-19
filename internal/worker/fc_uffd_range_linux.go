@@ -9,6 +9,8 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/phasetrace"
@@ -17,15 +19,44 @@ import (
 
 type remoteRangeReaderKey struct{}
 
+// RemoteRangeReaderHolder holds a pinned RAM image until UFFD or the caller
+// takes it. The taker owns its lifetime.
+type RemoteRangeReaderHolder struct {
+	reader atomic.Pointer[checkpointstore.RangeChunkReader]
+}
+
+func BindRemoteRangeReader(ctx context.Context, reader *checkpointstore.RangeChunkReader) (context.Context, *RemoteRangeReaderHolder) {
+	holder := &RemoteRangeReaderHolder{}
+	holder.reader.Store(reader)
+	return context.WithValue(ctx, remoteRangeReaderKey{}, holder), holder
+}
+
 // WithRemoteRangeReader supplies one pinned RAM image for a single startup.
 // UFFD takes ownership on selection; a file-backed start leaves it to the caller.
 func WithRemoteRangeReader(ctx context.Context, reader *checkpointstore.RangeChunkReader) context.Context {
-	return context.WithValue(ctx, remoteRangeReaderKey{}, reader)
+	ctx, _ = BindRemoteRangeReader(ctx, reader)
+	return ctx
 }
 
+func (h *RemoteRangeReaderHolder) Take() *checkpointstore.RangeChunkReader {
+	if h == nil {
+		return nil
+	}
+	return h.reader.Swap(nil)
+}
+
+func TakeRemoteRangeReader(ctx context.Context) *checkpointstore.RangeChunkReader {
+	h, _ := ctx.Value(remoteRangeReaderKey{}).(*RemoteRangeReaderHolder)
+	return h.Take()
+}
+
+// RemoteRangeReaderFromContext borrows the reader without changing custody.
 func RemoteRangeReaderFromContext(ctx context.Context) *checkpointstore.RangeChunkReader {
-	r, _ := ctx.Value(remoteRangeReaderKey{}).(*checkpointstore.RangeChunkReader)
-	return r
+	h, _ := ctx.Value(remoteRangeReaderKey{}).(*RemoteRangeReaderHolder)
+	if h == nil {
+		return nil
+	}
+	return h.reader.Load()
 }
 
 // EncodeMemoryToRangeChunkObject borrows mem without moving its offset.
@@ -43,6 +74,9 @@ func EncodeMemoryToRangeChunkObject(ctx context.Context, mem *os.File, logicalSi
 	return checkpointstore.EncodeRangeChunkedReader(ctx, io.NewSectionReader(mem, 0, logicalSize), logicalSize, chunkSize,
 		checkpointstore.EncodeRangeChunkOptions{Zstd: true, SparseZeros: true})
 }
+
+// A stalled object store must not pin the shared poller (including retries).
+const rangeChunkFaultTimeout = 5 * time.Second
 
 // RangeChunkUFFDBacking pages a dense CGUFFD1 logical image. A sparse entry
 // explicitly overrides any base with zeros; a failed GET is never a gap.
@@ -139,6 +173,7 @@ func (b *RangeChunkUFFDBacking) ReadAt(dst []byte, off int64) error {
 	if off < 0 || int64(len(dst)) > b.Size()-off {
 		return io.ErrUnexpectedEOF
 	}
+	var readCtx context.Context
 	for len(dst) > 0 {
 		idx, start, entry := b.locate(off)
 		within := off - start
@@ -146,7 +181,12 @@ func (b *RangeChunkUFFDBacking) ReadAt(dst []byte, off int64) error {
 		if entry.Flags == checkpointstore.RangeChunkFlagZero {
 			clear(dst[:n])
 		} else {
-			data, err := b.reader.ReadChunk(b.ctx, idx)
+			if readCtx == nil {
+				var cancel context.CancelFunc
+				readCtx, cancel = context.WithTimeout(b.ctx, rangeChunkFaultTimeout)
+				defer cancel()
+			}
+			data, err := b.reader.ReadChunk(readCtx, idx)
 			if err != nil {
 				return err
 			}
@@ -157,9 +197,12 @@ func (b *RangeChunkUFFDBacking) ReadAt(dst []byte, off int64) error {
 	return nil
 }
 
+// CancelReads interrupts in-flight faults without closing shared backing state.
+func (b *RangeChunkUFFDBacking) CancelReads() { b.cancel() }
+
 func (b *RangeChunkUFFDBacking) Close() error {
 	b.closeOnce.Do(func() {
-		b.cancel()
+		b.CancelReads()
 		if b.reader != nil {
 			b.closeErr = b.reader.Close()
 		}

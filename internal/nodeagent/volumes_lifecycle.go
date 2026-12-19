@@ -3,6 +3,7 @@ package nodeagent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -12,6 +13,8 @@ import (
 
 type VolumeNodeConfig struct {
 	MaxTotalBytes int64 `json:"maxTotalBytes,omitempty"`
+	// Manager is a caller-owned catalog and driver for embedded operation.
+	Manager *volumes.Manager `json:"-"`
 }
 
 type volumeBinding struct {
@@ -25,6 +28,10 @@ type sandboxVolumes struct {
 }
 
 func (a *Agent) openVolumeManager(ctx context.Context, cfg VolumeNodeConfig) error {
+	if cfg.Manager != nil {
+		a.volumeMgr = cfg.Manager
+		return nil
+	}
 	root := filepath.Join(a.cfg.StateDir, "volume-data")
 	driver, err := volumes.NewLocalDriver(volumes.LocalDriverConfig{RootDir: root, MaxTotalBytes: cfg.MaxTotalBytes})
 	if err != nil {
@@ -45,7 +52,7 @@ func (a *Agent) SetVolumeManager(m *volumes.Manager) {
 	a.mu.Unlock()
 }
 
-func volumeMounts(specs []VolumeAttachmentRequest) ([]volumes.VolumeMountSpec, error) {
+func ValidateVolumeMounts(specs []VolumeAttachmentRequest) ([]volumes.VolumeMountSpec, error) {
 	var mounts [volumes.MaxVolumesPerSandbox]volumes.VolumeMountSpec
 	if len(specs) > len(mounts) {
 		return nil, volumes.ErrInvalidInput
@@ -60,9 +67,74 @@ func (a *Agent) volumeStageDir(id string) string {
 	return filepath.Join(a.cfg.StateDir, "staged-volumes", id)
 }
 
+// recoverVolumes runs before serving or reconciling operations. The SQLite
+// leases identify both the original drive order and the exact staged files.
+func (a *Agent) recoverVolumes(ctx context.Context) error {
+	manager := a.volumeMgr
+	if manager == nil {
+		return nil
+	}
+	leases, err := manager.ListNodeAttachments(ctx, a.cfg.ID)
+	if err != nil {
+		return err
+	}
+	for _, lease := range leases {
+		if err := volumes.ValidateSandboxID(lease.SandboxID); err != nil {
+			return err
+		}
+		b := volumeBinding{Attachment: lease}
+		if lease.State != volumes.AttachmentStateSuspendedBound {
+			b.staged, err = manager.RecoverStage(ctx, lease, a.volumeStageDir(lease.SandboxID))
+			if err != nil {
+				return fmt.Errorf("recover volume %s for sandbox %s: %w", lease.VolumeID, lease.SandboxID, err)
+			}
+		}
+		shard := a.shard(lease.SandboxID)
+		if shard.volumes == nil {
+			shard.volumes = make(map[string]*sandboxVolumes)
+		}
+		set := shard.volumes[lease.SandboxID]
+		if set == nil {
+			set = &sandboxVolumes{manager: manager}
+			shard.volumes[lease.SandboxID] = set
+		}
+		set.bindings = append(set.bindings, b)
+	}
+
+	// Renew now, not half a lease from now: time spent offline still counts.
+	for idx := range a.sandboxShards {
+		for id, set := range a.sandboxShards[idx].volumes {
+			active, err := set.renew(ctx)
+			if err != nil {
+				return fmt.Errorf("renew recovered sandbox volumes for %s: %w", id, err)
+			}
+			if active {
+				a.scheduleVolumeRenewal(id)
+			}
+		}
+	}
+	return nil
+}
+
+// closeVolumeStages runs after all volume operations stop, or on startup
+// failure. It relinquishes process-local ownership, not the durable leases.
+func (a *Agent) closeVolumeStages() error {
+	var result error
+	for idx := range a.sandboxShards {
+		for _, set := range a.sandboxShards[idx].volumes {
+			for _, b := range set.bindings {
+				if b.staged != nil {
+					result = errors.Join(result, b.staged.Close())
+				}
+			}
+		}
+	}
+	return result
+}
+
 // AttachSandboxVolumes prepares one ordered drive set before guest startup.
 func (a *Agent) AttachSandboxVolumes(ctx context.Context, id string, specs []VolumeAttachmentRequest) ([]worker.FCVolumeDrive, error) {
-	mounts, err := volumeMounts(specs)
+	mounts, err := ValidateVolumeMounts(specs)
 	if err != nil || len(mounts) == 0 {
 		return nil, err
 	}
@@ -88,6 +160,10 @@ func (a *Agent) AttachSandboxVolumes(ctx context.Context, id string, specs []Vol
 		return nil, err
 	}
 	set := &sandboxVolumes{manager: manager, bindings: make([]volumeBinding, 0, len(mounts))}
+	if shard.volumes == nil {
+		shard.volumes = make(map[string]*sandboxVolumes)
+	}
+	shard.volumes[id] = set
 	for _, mount := range mounts {
 		_, lease, err := manager.BeginAttach(ctx, volumes.AttachSpec{
 			VolumeID: mount.VolumeID, SandboxID: id, NodeID: a.cfg.ID, MountPath: mount.MountPath,
@@ -108,14 +184,13 @@ func (a *Agent) AttachSandboxVolumes(ctx context.Context, id string, specs []Vol
 		}
 		if err != nil {
 			cleanup := set.release(context.WithoutCancel(ctx), false, true)
-			_ = os.Remove(dir)
+			if cleanup == nil {
+				delete(shard.volumes, id)
+				_ = os.Remove(dir)
+			}
 			return nil, errors.Join(err, cleanup)
 		}
 	}
-	if shard.volumes == nil {
-		shard.volumes = make(map[string]*sandboxVolumes)
-	}
-	shard.volumes[id] = set
 	a.scheduleVolumeRenewal(id)
 	return set.drives(), nil
 }
@@ -142,16 +217,20 @@ func (set *sandboxVolumes) release(ctx context.Context, suspend, abort bool) err
 		}
 		var err error
 		if b.staged != nil {
-			if abort || b.ReadOnly {
+			if abort || b.ReadOnly || b.State == volumes.AttachmentStateAttaching {
 				err = set.manager.AbortStage(ctx, b.staged)
 			} else {
 				err = set.manager.SyncAndRelease(ctx, b.staged)
+				if !suspend && errors.Is(err, volumes.ErrStaleFenceToken) {
+					// A fenced copy can no longer be committed; complete its
+					// cleanup even if the lease was already evicted.
+					err = set.manager.AbortStage(ctx, b.staged)
+				}
 			}
-			if err != nil && !abort {
+			if err != nil {
 				result = errors.Join(result, err)
 				continue
 			}
-			result = errors.Join(result, err)
 			b.staged = nil
 		}
 		if suspend {
@@ -161,8 +240,9 @@ func (set *sandboxVolumes) release(ctx context.Context, suspend, abort bool) err
 			}
 		} else {
 			_, err = set.manager.Detach(ctx, b.VolumeID, b.SandboxID, b.FenceToken)
-			if err == nil {
+			if err == nil || errors.Is(err, volumes.ErrStaleFenceToken) || errors.Is(err, volumes.ErrAttachmentNotFound) || errors.Is(err, volumes.ErrNotFound) {
 				b.FenceToken = 0
+				err = nil
 			}
 		}
 		result = errors.Join(result, err)
@@ -200,6 +280,10 @@ func (a *Agent) resumeVolumes(ctx context.Context, id string) (context.Context, 
 	if set == nil {
 		return ctx, nil
 	}
+	dir := a.volumeStageDir(id)
+	if err := protectedDir(dir); err != nil {
+		return ctx, err
+	}
 	for n := range set.bindings {
 		b := &set.bindings[n]
 		_, lease, err := set.manager.ReattachOnResume(ctx, volumes.ReattachSpec{
@@ -208,7 +292,7 @@ func (a *Agent) resumeVolumes(ctx context.Context, id string) (context.Context, 
 		})
 		if err == nil {
 			b.Attachment = lease
-			b.staged, err = set.manager.Stage(ctx, b.VolumeID, b.FenceToken, a.volumeStageDir(id))
+			b.staged, err = set.manager.Stage(ctx, b.VolumeID, b.FenceToken, dir)
 		}
 		if err != nil {
 			return ctx, errors.Join(err, set.release(context.WithoutCancel(ctx), true, true))
@@ -216,6 +300,21 @@ func (a *Agent) resumeVolumes(ctx context.Context, id string) (context.Context, 
 	}
 	a.scheduleVolumeRenewal(id)
 	return worker.WithVolumeDrives(ctx, set.drives()), nil
+}
+
+func (set *sandboxVolumes) renew(ctx context.Context) (active bool, result error) {
+	for _, b := range set.bindings {
+		if b.FenceToken == 0 || b.State != volumes.AttachmentStateAttached {
+			continue
+		}
+		_, err := set.manager.RenewLease(ctx, b.VolumeID, b.SandboxID, b.FenceToken, volumes.MaxLeaseTTL)
+		if errors.Is(err, volumes.ErrStaleFenceToken) || errors.Is(err, volumes.ErrAttachmentNotFound) || errors.Is(err, volumes.ErrNotFound) {
+			continue
+		}
+		active = true
+		result = errors.Join(result, err)
+	}
+	return active, result
 }
 
 // Lease extensions and resident pauses may outlive a single volume lease.
@@ -226,11 +325,8 @@ func (a *Agent) scheduleVolumeRenewal(id string) {
 		if set == nil || a.lifeCtx.Err() != nil {
 			return
 		}
-		for _, b := range set.bindings {
-			if b.staged != nil {
-				_, _ = set.manager.RenewLease(a.lifeCtx, b.VolumeID, id, b.FenceToken, volumes.MaxLeaseTTL)
-			}
+		if active, _ := set.renew(a.lifeCtx); active {
+			a.scheduleVolumeRenewal(id)
 		}
-		a.scheduleVolumeRenewal(id)
 	})
 }

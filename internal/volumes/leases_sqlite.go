@@ -56,6 +56,19 @@ func (s *SQLiteStore) ListAttachments(ctx context.Context, id string) ([]Attachm
 	return collectAttachments(rows)
 }
 
+// ListNodeAttachments returns each sandbox's bindings in insertion order,
+// which is also its drive order. Lease changes update rows in place.
+func (s *SQLiteStore) ListNodeAttachments(ctx context.Context, nodeID string) ([]Attachment, error) {
+	if err := ValidateNodeID(nodeID); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+attachmentColumns+` FROM volume_attachments WHERE node_id=? ORDER BY sandbox_id,rowid`, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	return collectAttachments(rows)
+}
+
 func (s *SQLiteStore) AttachVolume(ctx context.Context, spec AttachSpec, now time.Time) (Volume, Attachment, error) {
 	if err := ValidateAttachSpec(spec); err != nil {
 		return Volume{}, Attachment{}, err

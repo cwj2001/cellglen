@@ -34,18 +34,21 @@ type StagedVolume struct {
 // File and directory descriptors pin the original objects, even across a
 // rename. Public fields are informational, never authority to open a path.
 type workingImage struct {
-	mu       sync.Mutex
-	owner    Driver
-	dir      *os.File
-	file     *os.File
-	lock     *os.File
-	name     string
-	id       string
-	token    uint64
-	size     int64
-	base     *VolumeManifest
-	headETag string
-	chunks   map[string]ChunkDescriptor // verified descriptors by raw digest
+	mu                    sync.Mutex
+	owner                 Driver
+	dir                   *os.File
+	file                  *os.File
+	lock                  *os.File
+	name                  string
+	id                    string
+	token                 uint64
+	size                  int64
+	base                  *VolumeManifest
+	headETag              string
+	chunks                map[string]ChunkDescriptor // verified descriptors by raw digest
+	pending               *objectPublication
+	localCommitGeneration uint64
+	committed             bool
 }
 
 func imageSize(v Volume) (int64, error) {
@@ -73,10 +76,10 @@ func stageDir(id string, token uint64, target string) (*os.File, error) {
 	return openHostDir(target, false)
 }
 
-// newStage takes ownership of the directory on success.
-func newStage(owner Driver, dir *os.File, id string, token uint64, size int64) (*StagedVolume, error) {
+// openStage takes ownership of the directory on success.
+func openStage(owner Driver, dir *os.File, id string, token uint64, size int64, flags int) (*StagedVolume, error) {
 	name := fmt.Sprintf("%s-fence-%d.ext4", id, token)
-	f, err := openRegular(dir, name, os.O_RDWR|os.O_CREATE|os.O_EXCL)
+	f, err := openRegular(dir, name, os.O_RDWR|flags)
 	if errors.Is(err, os.ErrExist) {
 		return nil, ErrVolumeBusy
 	}
@@ -98,15 +101,34 @@ func (s *StagedVolume) Release() error {
 	return h.release()
 }
 
+// Close closes the host descriptors without deleting the working image. A
+// replacement agent can recover it using the persistent lease.
+func (s *StagedVolume) Close() error {
+	if s == nil || s.stage == nil {
+		return invalid("stage")
+	}
+	h := s.stage
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.close()
+}
+
 func (h *workingImage) release() error {
 	if h.file == nil {
 		return nil
 	}
 	err := unix.Unlinkat(int(h.dir.Fd()), h.name, 0)
-	if errors.Is(err, os.ErrNotExist) {
-		err = nil
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
-	err = errors.Join(err, h.file.Close(), h.dir.Close())
+	return h.close()
+}
+
+func (h *workingImage) close() error {
+	if h.file == nil {
+		return nil
+	}
+	err := errors.Join(h.file.Close(), h.dir.Close())
 	h.file = nil
 	if h.lock != nil {
 		err = errors.Join(err, h.lock.Close())
@@ -114,7 +136,7 @@ func (h *workingImage) release() error {
 	return err
 }
 
-func (s *StagedVolume) consume(owner Driver, commit func(*workingImage) error) (err error) {
+func (s *StagedVolume) consume(owner Driver, commit func(*workingImage) error) error {
 	if s == nil || s.stage == nil || s.stage.owner != owner {
 		return invalid("stage owner")
 	}
@@ -124,12 +146,17 @@ func (s *StagedVolume) consume(owner Driver, commit func(*workingImage) error) (
 	if h.file == nil {
 		return ErrUnsupportedState
 	}
-	defer func() { err = errors.Join(err, h.release()) }()
 	if s.FenceToken != h.token || s.VolumeID != h.id {
-		return ErrStaleFenceToken
+		return errors.Join(ErrStaleFenceToken, h.release())
 	}
-	if s.ReadOnly {
-		return nil
+	if !s.ReadOnly && !h.committed {
+		if err := commit(h); err != nil {
+			if errors.Is(err, ErrStaleFenceToken) {
+				return errors.Join(err, h.release())
+			}
+			return err
+		}
+		h.committed = true
 	}
-	return commit(h)
+	return h.release()
 }

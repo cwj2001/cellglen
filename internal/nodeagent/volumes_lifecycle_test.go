@@ -9,23 +9,30 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/volumes"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
-func installTestVolumes(t *testing.T, a *Agent, ids ...string) *volumes.SQLiteStore {
+func openTestVolumeManager(t *testing.T, root string, clock func() time.Time) (*volumes.Manager, *volumes.SQLiteStore) {
 	t.Helper()
-	store, err := volumes.NewSQLiteStore(filepath.Join(t.TempDir(), "metadata.sqlite"))
+	store, err := volumes.NewSQLiteStore(filepath.Join(root, "metadata.sqlite"))
 	mustOK(t, err)
 	t.Cleanup(func() { store.Close() })
-	driver, err := volumes.NewLocalDriver(volumes.LocalDriverConfig{RootDir: filepath.Join(t.TempDir(), "images"), SkipFormat: true})
+	driver, err := volumes.NewLocalDriver(volumes.LocalDriverConfig{RootDir: filepath.Join(root, "images"), SkipFormat: true})
 	mustOK(t, err)
-	manager, err := volumes.NewManager(volumes.ManagerConfig{Driver: driver, Store: store})
+	manager, err := volumes.NewManager(volumes.ManagerConfig{Driver: driver, Store: store, Clock: clock})
 	mustOK(t, err)
+	return manager, store
+}
+
+func installTestVolumes(t *testing.T, a *Agent, ids ...string) *volumes.SQLiteStore {
+	t.Helper()
+	manager, store := openTestVolumeManager(t, t.TempDir(), nil)
 	for _, id := range ids {
-		_, err = manager.Create(t.Context(), volumes.VolumeSpec{ID: id, Name: id, SizeMiB: 1})
+		_, err := manager.Create(t.Context(), volumes.VolumeSpec{ID: id, Name: id, SizeMiB: 1})
 		mustOK(t, err)
 	}
 	a.SetVolumeManager(manager)
@@ -37,6 +44,8 @@ type volumeEngine struct {
 	drives []worker.FCVolumeDrive
 	refuse bool
 }
+
+func (*volumeEngine) SupportsVolumeDrives(string, int, bool) bool { return true }
 
 func (e *volumeEngine) Provision(ctx context.Context, i core.Instance, s core.Storage) (core.LifecycleResult, error) {
 	e.drives = worker.VolumeDrivesFromContext(ctx)
@@ -54,6 +63,24 @@ func (e *volumeEngine) Restore(ctx context.Context, i core.Instance, s core.Stor
 func (e *volumeEngine) RestoreSuspended(ctx context.Context, i core.Instance, storage core.Storage, snap core.Snapshot, intent worker.SuspensionIntent) error {
 	e.drives = worker.VolumeDrivesFromContext(ctx)
 	return e.suspensionStateEngine.RestoreSuspended(ctx, i, storage, snap, intent)
+}
+
+func TestVolumeUnsupportedWorkerRefusedBeforeLease(t *testing.T) {
+	h, engine := autoPauseHarness(t, 13000, 13009)
+	s := startSuspensionHarness(t, h, engine, true)
+	store := installTestVolumes(t, h.agent, "work")
+	q := h.request()
+	q.Volumes = []VolumeAttachmentRequest{{VolumeID: "work"}}
+	_, err := s.Create(t.Context(), q)
+	var nodeErr *Error
+	if !errors.As(err, &nodeErr) || nodeErr.Code != "volumes_unavailable" || !NotAccepted(err) {
+		t.Fatalf("unsupported volume drives: %v", err)
+	}
+	v, err := store.GetVolume(t.Context(), "work")
+	mustOK(t, err)
+	if v.Revision != 1 || v.State != volumes.VolumeStateAvailable || engine.starts != 0 {
+		t.Fatal("unsupported worker acquired a volume lease or started the sandbox")
+	}
 }
 
 func TestAgentVolumeValidationAndAdmissionRollback(t *testing.T) {
@@ -143,26 +170,8 @@ func TestAgentVolumeCommitSuspendResumeAndRestore(t *testing.T) {
 	if len(e.drives) != 2 || e.drives[0].MountPath != "/workspace" || !e.drives[1].ReadOnly || filepath.Dir(e.drives[0].HostPath) != filepath.Join(h.cfg.StateDir, "staged-volumes", i.ID) {
 		t.Fatalf("bad startup disks: %+v", e.drives)
 	}
-	write := func(n int, value string) {
-		t.Helper()
-		f, err := os.OpenFile(e.drives[n].HostPath, os.O_WRONLY, 0)
-		mustOK(t, err)
-		_, err = f.WriteAt([]byte(value), 4096)
-		mustOK(t, err)
-		mustOK(t, f.Close())
-	}
-	check := func(n int, value string) {
-		t.Helper()
-		f, err := os.Open(e.drives[n].HostPath)
-		mustOK(t, err)
-		defer f.Close()
-		data := make([]byte, len(value))
-		_, err = f.ReadAt(data, 4096)
-		mustOK(t, err)
-		if string(data) != value {
-			t.Fatalf("drive %d: got %q want %q", n, data, value)
-		}
-	}
+	write := func(n int, value string) { writeVolumeMarker(t, e.drives[n].HostPath, value) }
+	check := func(n int, value string) { checkVolumeMarker(t, e.drives[n].HostPath, value) }
 	write(0, "persisted")
 	write(1, "discarded")
 	original := e.drives
@@ -215,4 +224,139 @@ func TestAgentVolumeCommitSuspendResumeAndRestore(t *testing.T) {
 	}
 	check(0, "new value")
 	mustOK(t, s.Remove(ctx, restored.ID))
+}
+
+func writeVolumeMarker(t *testing.T, path, marker string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	mustOK(t, err)
+	_, err = f.WriteAt([]byte(marker), 4096)
+	mustOK(t, err)
+	mustOK(t, f.Close())
+}
+
+func checkVolumeMarker(t *testing.T, path, marker string) {
+	t.Helper()
+	f, err := os.Open(path)
+	mustOK(t, err)
+	defer f.Close()
+	got := make([]byte, len(marker))
+	_, err = f.ReadAt(got, 4096)
+	mustOK(t, err)
+	if string(got) != marker {
+		t.Fatalf("volume read %q, want %q", got, marker)
+	}
+}
+
+func TestVolumeRemoveRetriesFailedPublication(t *testing.T) {
+	ctx := t.Context()
+	h, base := autoPauseHarness(t, 13000, 13009)
+	e := &volumeEngine{suspensionStateEngine: base}
+	root := t.TempDir()
+	manager, store := openTestVolumeManager(t, root, nil)
+	h.cfg.Volumes = &VolumeNodeConfig{Manager: manager}
+	s := startRemoteSuspensionHarness(t, h, e, true)
+	_, err := manager.Create(ctx, volumes.VolumeSpec{ID: "alpha", Name: "alpha", SizeMiB: 1})
+	mustOK(t, err)
+	q := h.request()
+	q.Volumes = []VolumeAttachmentRequest{{VolumeID: "alpha"}}
+	i, err := s.Create(ctx, q)
+	mustOK(t, err)
+	drive := e.drives[0]
+	writeVolumeMarker(t, drive.HostPath, "retry me")
+
+	// Block the driver's atomic image rename, after it has read the working file.
+	dir := filepath.Join(root, "images", "volumes", "alpha")
+	blocker := filepath.Join(dir, "image.next")
+	mustOK(t, os.Mkdir(blocker, 0700))
+	requirePending(t, s.Remove(ctx, i.ID))
+	checkVolumeMarker(t, drive.HostPath, "retry me")
+	_, err = manager.Stage(ctx, drive.VolumeID, drive.FenceToken, t.TempDir())
+	if !errors.Is(err, volumes.ErrVolumeBusy) {
+		t.Fatalf("commit failure did not retain the stage lock: %v", err)
+	}
+
+	mustOK(t, os.Remove(blocker))
+	mustOK(t, s.Remove(ctx, i.ID))
+	checkVolumeMarker(t, filepath.Join(dir, "image.ext4"), "retry me")
+	if _, err := os.Stat(drive.HostPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("committed stage was not removed: %v", err)
+	}
+	if _, err := store.GetAttachment(ctx, drive.VolumeID, i.ID); !errors.Is(err, volumes.ErrAttachmentNotFound) {
+		t.Fatalf("committed lease was not detached: %v", err)
+	}
+}
+
+func TestVolumeCustodyAcrossRestart(t *testing.T) {
+	ctx := t.Context()
+	h, base := autoPauseHarness(t, 13000, 13009)
+	e := &volumeEngine{suspensionStateEngine: base}
+	root := t.TempDir()
+	now := time.Now().UTC()
+	start := func() (Service, *volumes.Manager, *volumes.SQLiteStore) {
+		manager, store := openTestVolumeManager(t, root, func() time.Time { return now })
+		h.cfg.Volumes = &VolumeNodeConfig{Manager: manager}
+		return startRemoteSuspensionHarness(t, h, e, true), manager, store
+	}
+
+	s, manager, store := start()
+	for _, id := range []string{"alpha", "zeta"} {
+		_, err := manager.Create(ctx, volumes.VolumeSpec{ID: id, Name: id, SizeMiB: 1})
+		mustOK(t, err)
+	}
+	q := h.request()
+	q.Volumes = []VolumeAttachmentRequest{{VolumeID: "zeta"}, {VolumeID: "alpha", MountPath: "/data", ReadOnly: true}}
+	i, err := s.Create(ctx, q)
+	mustOK(t, err)
+	original := e.drives
+	writeVolumeMarker(t, original[0].HostPath, "hibernated")
+	_, err = h.agent.Suspend(ctx, i.ID, "hibernate", "sleep")
+	mustOK(t, err)
+	mustOK(t, h.agent.Close())
+	h.stop()
+	mustOK(t, store.Close())
+
+	// A hibernated sandbox has no working images to reopen. Restore its drive
+	// order and original tokens from the persisted suspended bindings.
+	s, _, store = start()
+	_, err = h.agent.Resume(ctx, i.ID, "wake")
+	mustOK(t, err)
+	if len(e.drives) != len(original) {
+		t.Fatalf("resume restored %d drives, want %d", len(e.drives), len(original))
+	}
+	for idx, want := range original {
+		if got := e.drives[idx]; got != want {
+			t.Fatalf("resume drive %d = %+v, want %+v", idx, got, want)
+		}
+	}
+	checkVolumeMarker(t, original[0].HostPath, "hibernated")
+	writeVolumeMarker(t, original[0].HostPath, "uncommitted")
+	before, err := store.GetAttachment(ctx, original[0].VolumeID, i.ID)
+	mustOK(t, err)
+	mustOK(t, h.agent.Close())
+	h.stop()
+	mustOK(t, store.Close())
+	now = now.Add(time.Minute)
+
+	s, manager, store = start()
+	checkVolumeMarker(t, original[0].HostPath, "uncommitted")
+	renewed, err := store.GetAttachment(ctx, original[0].VolumeID, i.ID)
+	mustOK(t, err)
+	if renewed.FenceToken != before.FenceToken || !renewed.LeaseExpiresAt.Equal(before.LeaseExpiresAt.Add(time.Minute)) {
+		t.Fatalf("running lease before restart %+v, after %+v", before, renewed)
+	}
+	_, err = manager.Stage(ctx, original[0].VolumeID, original[0].FenceToken, t.TempDir())
+	if !errors.Is(err, volumes.ErrVolumeBusy) {
+		t.Fatalf("startup did not reacquire the existing stage lock: %v", err)
+	}
+	mustOK(t, s.Remove(ctx, i.ID))
+	for _, drive := range original {
+		if _, err := os.Stat(drive.HostPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("restart removal left %s: %v", drive.HostPath, err)
+		}
+		if _, err := store.GetAttachment(ctx, drive.VolumeID, i.ID); !errors.Is(err, volumes.ErrAttachmentNotFound) {
+			t.Fatalf("restart removal left %s attached: %v", drive.VolumeID, err)
+		}
+	}
+	checkVolumeMarker(t, filepath.Join(root, "images", "volumes", "zeta", "image.ext4"), "uncommitted")
 }
