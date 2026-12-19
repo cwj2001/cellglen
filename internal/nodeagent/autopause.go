@@ -32,10 +32,10 @@ func putSuspensionDeadline(tx *sql.Tx, i core.Instance) error {
 	return err
 }
 
-// Only an expiry admission replaces the active lease with a settlement
-// deadline. The pending binding and reaper deadline must change together.
-func markSuspensionPending(tx *sql.Tx, i core.Instance, autoPause bool) error {
-	if !autoPause {
+// Auto-pause and its resume commit the pending binding and settlement
+// deadline together. Manual suspensions keep their active lease.
+func markSuspensionPending(tx *sql.Tx, i core.Instance, settling bool) error {
+	if !settling {
 		_, err := tx.Exec("UPDATE bindings SET phase='suspension-pending' WHERE id=?", i.ID)
 		return err
 	}

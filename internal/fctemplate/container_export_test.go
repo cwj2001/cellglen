@@ -3,11 +3,13 @@ package fctemplate
 import (
 	"archive/tar"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -67,8 +69,12 @@ func TestContainerExportBoundsBeforeExtraction(t *testing.T) {
 			if err := exportContainerTree(t.Context(), io.Discard, false, runtime, "image", tree, MiB); err == nil {
 				t.Fatal("unbounded or unsafe export accepted")
 			}
-			if _, err := os.Lstat(filepath.Join(tree, tc.forbidden)); !os.IsNotExist(err) {
+			// GNU tar can leave a regular placeholder for a deferred symlink.
+			if _, err := os.Lstat(filepath.Join(tree, tc.forbidden)); !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
 				t.Fatalf("offending entry reached the extractor: %v", err)
+			}
+			if _, err := os.Lstat(filepath.Join(base, "escape")); !os.IsNotExist(err) {
+				t.Fatalf("entry escaped the extraction tree: %v", err)
 			}
 		})
 	}

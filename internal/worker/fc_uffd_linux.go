@@ -242,14 +242,17 @@ func (f *Firecracker) restoreWithUFFD(ctx context.Context, id string, input fcSn
 	// context. Don't turn off a working pager before it proves termination.
 	driver := f.driver.(fcUFFDRestoreDriver) // checked before materialization
 	run, err := driver.RestoreWithUFFD(ctx, id, input, disk, n, placement, sock)
+	// Spawn returns the run identity even when boot loses its ACK. Rollback
+	// can fail, so supervision must not depend on the ACK or caller lifetime.
+	identity := firecracker.RunIdentity(run)
+	go f.superviseUFFD(driver, id, n.Index, identity, h)
+	if run.PID > 0 {
+		if watchErr := h.WatchProcess(identity); watchErr != nil {
+			return run, errors.Join(err, fmt.Errorf("watch UFFD VMM: %w", watchErr))
+		}
+	}
 	if err != nil {
 		return run, err
-	}
-	identity := firecracker.RunIdentity(run)
-	if run.PID > 0 {
-		if err := h.WatchProcess(identity); err != nil {
-			return run, fmt.Errorf("watch UFFD VMM: %w", err)
-		}
 	}
 	select {
 	case <-ctx.Done():
@@ -260,14 +263,9 @@ func (f *Firecracker) restoreWithUFFD(ctx context.Context, id string, input fcSn
 	// Ready is also closed on failure to unblock waiters. An exited VMM
 	// can have a nil handler error, but is never a successful restore.
 	if !h.ActiveFor(identity) {
-		f.forgetUFFD(id, h)
 		return run, errors.Join(errors.New("UFFD stopped during restore"), h.Close())
 	}
-	if err := ctx.Err(); err != nil {
-		return run, err
-	}
-	go f.superviseUFFD(driver, id, n.Index, identity, h)
-	return run, nil
+	return run, ctx.Err()
 }
 
 // checkUFFDRun is used both for startup inventory and individual liveness

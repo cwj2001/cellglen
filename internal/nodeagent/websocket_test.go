@@ -1,6 +1,8 @@
 package nodeagent_test
 
 import (
+	"bufio"
+	"encoding/base64"
 	"errors"
 	"io"
 	"net"
@@ -123,6 +125,94 @@ func TestNodeWebSocketLifecycle(t *testing.T) {
 				time.Sleep(time.Millisecond)
 			}
 		})
+	}
+}
+
+// Only the handshake uses the buffered writer. Neither copier can make
+// progress on the pipe once the client stops reading after the 101.
+type stalledWebSocket struct {
+	net.Conn
+	writing, writeDone, readDone chan struct{}
+}
+
+func (c *stalledWebSocket) Write(p []byte) (int, error) {
+	close(c.writing)
+	defer close(c.writeDone)
+	return c.Conn.Write(p)
+}
+
+func (c *stalledWebSocket) Read(p []byte) (int, error) {
+	defer close(c.readDone)
+	return c.Conn.Read(p)
+}
+
+type webSocketPipeWriter struct {
+	*httptest.ResponseRecorder
+	downstream *stalledWebSocket
+}
+
+func (*webSocketPipeWriter) EnableFullDuplex() error { return nil }
+
+func (w *webSocketPipeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn := w.downstream.Conn
+	return w.downstream, bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn)), nil
+}
+
+func TestWebSocketRevocationInterruptsStalledDownstream(t *testing.T) {
+	guestDone := make(chan struct{})
+	f := nodeagent.NewAppStreamFixtureTest(t, websocket.Handler(func(ws *websocket.Conn) {
+		defer close(guestDone)
+		if err := websocket.Message.Send(ws, "unread"); err != nil {
+			t.Error(err)
+			return
+		}
+		_, _ = io.Copy(io.Discard, ws)
+	}), "gateway", 60)
+	gateway := appStreamGateway(t, f, "gateway")
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	client.SetDeadline(time.Now().Add(5 * time.Second))
+	c := &stalledWebSocket{server, make(chan struct{}), make(chan struct{}), make(chan struct{})}
+	r := httptest.NewRequest("GET", "http://8080-"+f.Instance.ID+".apps.test/stream", nil)
+	r.Header.Set("Connection", "Upgrade")
+	r.Header.Set("Upgrade", "websocket")
+	r.Header.Set("Sec-WebSocket-Version", "13")
+	r.Header.Set("Sec-WebSocket-Key", base64.StdEncoding.EncodeToString([]byte("the sample nonce")))
+	r.Header.Set("Origin", "https://client.example")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() {
+			if v := recover(); v != nil && v != http.ErrAbortHandler {
+				t.Errorf("gateway panic: %v", v)
+			}
+		}()
+		gateway.Config.Handler.ServeHTTP(&webSocketPipeWriter{httptest.NewRecorder(), c}, r)
+	}()
+	res, err := http.ReadResponse(bufio.NewReader(client), r)
+	if err != nil || res.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("websocket handshake: %v, %v", res, err)
+	}
+	defer res.Body.Close()
+	select {
+	case <-c.writing:
+	case <-time.After(2 * time.Second):
+		t.Fatal("gateway never reached the stalled downstream write")
+	}
+	if err := f.Service.Remove(t.Context(), f.Instance.ID); err != nil {
+		t.Fatal(err)
+	}
+	until := time.Now().Add(2 * time.Second)
+	for side, stopped := range map[string]<-chan struct{}{"gateway": done, "upload": c.readDone, "download": c.writeDone, "guest": guestDone} {
+		select {
+		case <-stopped:
+		case <-time.After(time.Until(until)):
+			t.Fatalf("%s still blocked after revocation", side)
+		}
+	}
+	if _, err := client.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("downstream socket not closed: %v", err)
 	}
 }
 
