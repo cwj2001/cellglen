@@ -98,12 +98,14 @@ type managedProcess struct {
 	config  *ProcessConfig
 	isPTY   bool
 	cmd     *exec.Cmd
-	stdinMu sync.Mutex
-	stdin   io.WriteCloser
-	ptyFile *os.File
 	cancel  context.CancelFunc
 	ownPgrp bool
 	doneCh  chan struct{}
+
+	stdinMu   sync.Mutex
+	stdin     *os.File
+	stdinOnce sync.Once
+	ptyFile   *os.File
 
 	subMu       sync.Mutex
 	subscribers map[*eventSubscriber]struct{}
@@ -203,12 +205,18 @@ func (p *managedProcess) closeStdin() error {
 	if p.stdin == nil {
 		return nil
 	}
-	err := p.stdin.Close()
+	err := p.closeStdinPipe(p.stdin)
 	p.stdin = nil
 	if err != nil {
 		return newConnectError(connectInternal, "failed to close stdin")
 	}
 	return nil
+}
+
+func (p *managedProcess) closeStdinPipe(w *os.File) error {
+	var err error
+	p.stdinOnce.Do(func() { err = w.Close() })
+	return err
 }
 
 func (p *managedProcess) resize(cols, rows uint32) error {
@@ -870,17 +878,13 @@ func (pm *processManager) startProcess(opts startProcessOpts) (*managedProcess, 
 	}
 
 	initialSub := newEventSubscriber()
-	var stdinCloser io.WriteCloser
-	if stdinW != nil {
-		stdinCloser = stdinW
-	}
 	proc := &managedProcess{
 		pid:         pid,
 		tag:         tagCopy,
 		config:      cfgCopy,
 		isPTY:       isPTY,
 		cmd:         cmd,
-		stdin:       stdinCloser,
+		stdin:       stdinW,
 		ptyFile:     ptyMaster,
 		cancel:      opts.procCancel,
 		ownPgrp:     true,
@@ -970,6 +974,14 @@ func (pm *processManager) startProcess(opts startProcessOpts) (*managedProcess, 
 
 	go func() {
 		waitErr := cmd.Wait()
+		if stdinW != nil {
+			// A descendant can retain the read end and leave a Write
+			// blocked under stdinMu. Close the pipe before taking the lock.
+			_ = proc.closeStdinPipe(stdinW)
+			proc.stdinMu.Lock()
+			proc.stdin = nil
+			proc.stdinMu.Unlock()
+		}
 		if stopCtxCancel != nil {
 			stopCtxCancel()
 		}
@@ -987,28 +999,15 @@ func (pm *processManager) startProcess(opts startProcessOpts) (*managedProcess, 
 			select {
 			case <-ioDone:
 			case <-time.After(150 * time.Millisecond):
-				proc.stdinMu.Lock()
-				if proc.ptyFile != nil {
-					_ = proc.ptyFile.Close()
-					proc.ptyFile = nil
-				}
-				proc.stdinMu.Unlock()
-				<-ioDone
 			}
+			proc.stdinMu.Lock()
+			_ = proc.ptyFile.Close()
+			proc.ptyFile = nil
+			proc.stdinMu.Unlock()
+			<-ioDone
 		} else {
 			waitForPipeDrain(ioDone, pipeProgress, pm.pipeDrain, stdoutR, stderrR)
 		}
-
-		proc.stdinMu.Lock()
-		if proc.stdin != nil {
-			_ = proc.stdin.Close()
-			proc.stdin = nil
-		}
-		if proc.ptyFile != nil {
-			_ = proc.ptyFile.Close()
-			proc.ptyFile = nil
-		}
-		proc.stdinMu.Unlock()
 
 		end := buildEndEvent(cmd.ProcessState, waitErr)
 		pm.remove(proc)

@@ -21,7 +21,7 @@ func (a *Agent) restoreCheckpoint(ctx context.Context, q command, backend checkp
 	if a.closed || a.active[q.Create.ID] {
 		return pendingCheckpointTarget(a, q.Create.ID)
 	}
-	current := a.readLocked(command{Operation: "instance", ID: q.Create.ID})
+	current := a.readLocked(ctx, command{Operation: "instance", ID: q.Create.ID})
 	if current.Code != "" || current.Pending {
 		return current
 	}

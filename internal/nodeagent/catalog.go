@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/worker"
+	"maps"
+	"slices"
 	"sort"
 )
 
@@ -97,7 +100,7 @@ func (a *Agent) describe(ctx context.Context, prove bool) response {
 	}
 	return response{Info: &info}
 }
-func (a *Agent) readLocked(q command) response {
+func (a *Agent) readLocked(ctx context.Context, q command) response {
 	switch q.Operation {
 	case "instance":
 		i, p, e := a.journal.instance(q.ID)
@@ -159,7 +162,7 @@ func (a *Agent) readLocked(q command) response {
 	bytesUsed := 0
 	count := 0
 	if kind == "snapshot" {
-		rows, e := a.journal.db.Query("SELECT id,payload,phase FROM bindings WHERE kind=? AND id>? AND phase!='runtime-backing' AND (phase IN ('ready','paused','hibernated','remote-hibernated') OR (kind='snapshot' AND phase NOT IN ('removed','cancelled') AND (EXISTS(SELECT 1 FROM checkpoint_imports WHERE checkpoint_imports.id=bindings.id) OR EXISTS(SELECT 1 FROM authority WHERE key GLOB 'suspension:*' AND json_extract(CAST(value AS TEXT),'$.snapshotID')=bindings.id)))) AND (kind='snapshot' OR id IN (SELECT id FROM deadlines WHERE expires>?) OR EXISTS(SELECT 1 FROM operations o WHERE o.sid=bindings.id AND o.key GLOB 'lifetimeSet:*')) ORDER BY id LIMIT ?", kind, req.Cursor, now.UnixNano(), req.Limit+1)
+		rows, e := a.journal.db.QueryContext(ctx, "SELECT id,payload,phase FROM bindings WHERE kind=? AND id>? AND phase!='runtime-backing' AND (phase IN ('ready','paused','hibernated','remote-hibernated') OR (kind='snapshot' AND phase NOT IN ('removed','cancelled') AND (EXISTS(SELECT 1 FROM checkpoint_imports WHERE checkpoint_imports.id=bindings.id) OR EXISTS(SELECT 1 FROM authority WHERE key GLOB 'suspension:*' AND json_extract(CAST(value AS TEXT),'$.snapshotID')=bindings.id)))) AND (kind='snapshot' OR id IN (SELECT id FROM deadlines WHERE expires>?) OR EXISTS(SELECT 1 FROM operations o WHERE o.sid=bindings.id AND o.key GLOB 'lifetimeSet:*')) ORDER BY id LIMIT ?", kind, req.Cursor, now.UnixNano(), req.Limit+1)
 		if e != nil {
 			return pending()
 		}
@@ -195,71 +198,123 @@ func (a *Agent) readLocked(q command) response {
 		return out
 	}
 
-	entries, err := a.journal.cachedCatalogInstances()
+	entries, err := a.journal.cachedCatalogInstances(ctx)
 	if err != nil {
 		return pending()
 	}
 	nowNano := now.UnixNano()
 	for n := range entries {
 		entry := &entries[n]
-		if entry.phase == "ready" && entry.hasDeadline && entry.deadline > nowNano {
+		if entry.phase == "ready" && entry.deadline.Valid && entry.deadline.Int64 > nowNano {
 			out.Running++
 		}
 	}
 	start := sort.Search(len(entries), func(i int) bool { return entries[i].id > req.Cursor })
 	entries = entries[start:]
-	pageSize := min(len(entries), req.Limit)
-	out.Instances = make([]instanceDTO, 0, pageSize)
-	instanceBindings := make([][]byte, 0, pageSize)
-	instancePhases := make([]string, 0, pageSize)
+	page := make([]catalogItem, 0, min(len(entries), req.Limit))
+	var lifetimes map[string]bool
 	for n := range entries {
 		entry := &entries[n]
-		if !(entry.hasDeadline && entry.deadline > nowNano) && !entry.hasLifetimeOp {
-			continue
+		if !entry.deadline.Valid || entry.deadline.Int64 <= nowNano {
+			if lifetimes == nil {
+				lifetimes, err = a.journal.cachedCatalogLifetimes(ctx)
+				if err != nil {
+					return pending()
+				}
+			}
+			if !lifetimes[entry.id] {
+				continue
+			}
 		}
-		if count >= req.Limit || bytesUsed+len(entry.raw) > 1<<20 {
+		if len(page) >= req.Limit || bytesUsed+entry.payloadLen > 1<<20 {
 			out.NextCursor = req.Cursor
 			out.Complete = false
-			if count == 0 {
+			if len(page) == 0 {
 				return refused("catalog_record_too_large")
 			}
 			break
 		}
 		req.Cursor = entry.id
-		count++
-		bytesUsed += len(entry.raw)
-		if entry.decodeFailed {
-			return pending()
+		bytesUsed += entry.payloadLen
+		page = append(page, catalogItem{catalogInstance: entry})
+	}
+	if err := a.journal.loadCatalogBindings(ctx, page); err != nil {
+		return pending()
+	}
+	out.Instances = make([]instanceDTO, 0, len(page))
+	for _, entry := range page {
+		if ctx.Err() != nil {
+			return refused("request_cancelled")
 		}
-		if a.instanceExpiredAt(entry.dto.core(), now) {
+		binding := entry.binding
+		i := binding.dto.core()
+		if a.instanceExpiredAt(i, now) {
 			continue
 		}
-		out.Instances = append(out.Instances, entry.dto)
-		instanceBindings = append(instanceBindings, entry.raw)
-		instancePhases = append(instancePhases, entry.phase)
-	}
-	for n, dto := range out.Instances {
-		// Selection and byte accounting use the original binding. Retain its
-		// unprojected state and raw bytes for proof under this same lock.
-		current := dto
-		phase := instancePhases[n]
-		dto.State = "unknown"
-		if phase == "ready" && !a.egressIntegrityFencedLocked(dto.ID) {
-			dto.State = "running"
+		i.State = entry.phase
+		if a.egressIntegrityFencedLocked(i.ID) {
+			i.State = "unknown"
+		} else if entry.phase == "ready" {
+			i.State = "running"
 		}
-		if (phase == "paused" || phase == "hibernated" || phase == "remote-hibernated") && !a.egressIntegrityFencedLocked(dto.ID) {
-			dto.State = phase
-		}
-		dto = instanceWire(dto.core())
-		if !dto.EnvdObservation.IsZero() && !a.applicableObservationFromBindingAt(dto, current, instanceBindings[n], phase, now) {
+		dto := instanceWire(i)
+		// Prove the projection against the original, unredacted binding.
+		if !dto.EnvdObservation.IsZero() && !a.applicableObservationFromBindingAt(ctx, dto, binding.dto, binding.raw, entry.phase, now) {
 			dto.EnvdObservation = core.EnvdObservation{}
 		}
+		// core() already detached Ports. Drop private fields rather than
+		// copying them, and detach all other mutable data before delivery.
 		dto.EnvVars = nil
 		dto.AccessToken = ""
-		out.Instances[n] = dto
+		dto.Metadata = maps.Clone(dto.Metadata)
+		detachCatalogEgress(&dto.Egress)
+		out.Instances = append(out.Instances, dto)
 	}
 	return out
 }
+
+func detachCatalogEgress(c *egress.Captured) {
+	rules := func(in []egress.Rule) []egress.Rule {
+		out := slices.Clone(in)
+		for n := range out {
+			out[n].Ports = slices.Clone(out[n].Ports)
+		}
+		return out
+	}
+	domains := func(in []egress.DomainRule) []egress.DomainRule {
+		out := slices.Clone(in)
+		for n := range out {
+			out[n].Ports = slices.Clone(out[n].Ports)
+		}
+		return out
+	}
+	r := &c.Request
+	if r.Internet != nil {
+		r.Internet = new(*r.Internet)
+	}
+	if r.Native != nil {
+		r.Native = new(*r.Native)
+		r.Native.Rules = rules(r.Native.Rules)
+		r.Native.Domains = domains(r.Native.Domains)
+		r.Native.CredentialRoutes = slices.Clone(r.Native.CredentialRoutes)
+	}
+	r.AllowOut = slices.Clone(r.AllowOut)
+	r.DenyOut = slices.Clone(r.DenyOut)
+	r.AllowDomains = slices.Clone(r.AllowDomains)
+	r.DenyDomains = slices.Clone(r.DenyDomains)
+	r.CredentialRoutes = slices.Clone(r.CredentialRoutes)
+	r.Infrastructure = rules(r.Infrastructure)
+	c.Effective = rules(c.Effective)
+	c.Domains = domains(c.Domains)
+	c.DomainDeny = slices.Clone(c.DomainDeny)
+	c.DomainProtectedAllow = rules(c.DomainProtectedAllow)
+	c.CredentialRoutes = slices.Clone(c.CredentialRoutes)
+	c.BrokerHosts = slices.Clone(c.BrokerHosts)
+	c.DNS = rules(c.DNS)
+	c.Infrastructure = rules(c.Infrastructure)
+	c.ProtectedAllow = rules(c.ProtectedAllow)
+}
+
 func (a *Agent) policyLocked(p *NodePolicy) response {
 	if p == nil || p.Version == 0 || p.MaxInstances < 1 || p.MaxSnapshots < 1 {
 		return refused("invalid_policy")

@@ -317,6 +317,95 @@ func TestProcessLeakedGrandchildTerminatesWithinStallTimeout(t *testing.T) {
 	}
 }
 
+func TestProcessExitInterruptsBlockedStdinWrite(t *testing.T) {
+	srv, _, curUser := newTestServer(t)
+	u, err := srv.users.lookupUser(curUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.procs.pipeDrain = pipeDrainConfig{stallTimeout: 75 * time.Millisecond, hardCap: 200 * time.Millisecond}
+	// Save stdin explicitly: a background job otherwise gets /dev/null.
+	// Keep it open even after the output drain closes the stdout reader.
+	proc, sub, err := srv.procs.startProcess(startProcessOpts{
+		user:        u,
+		defaultDirs: t.TempDir(),
+		req: &StartRequest{Process: &ProcessConfig{
+			Cmd: "/bin/sh",
+			Args: []string{"-c", `
+trap 'exit 0' TERM
+exec 3<&0
+(trap '' PIPE; while printf x; do sleep 0.02; done; exec sleep 30) <&3 3<&- 2>/dev/null &
+wait
+`},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proc.unsubscribe(sub)
+	defer unix.Kill(-int(proc.pid), unix.SIGKILL)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	next := func() ProcessEvent {
+		t.Helper()
+		ev, ok, err := sub.Next(ctx)
+		if err != nil || !ok {
+			t.Fatalf("missing process event: %v", err)
+		}
+		return ev
+	}
+	proc.stdinMu.Lock()
+	stdin := proc.stdin
+	proc.stdinMu.Unlock()
+	writeDone := make(chan error, 1)
+	go func() { writeDone <- proc.writeInput(make([]byte, 2<<20)) }()
+	// No one reads stdin. Once the oversized write has filled the pipe,
+	// the writer holds stdinMu until the pipe is closed.
+	for {
+		ev := next()
+		if ev.End != nil {
+			t.Fatalf("early exit: %+v", ev.End)
+		}
+		if ev.Data != nil && len(ev.Data.Stdout) != 0 && inspectPipeDrainState(stdin).unread > 0 {
+			break
+		}
+	}
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- proc.closeStdin() }()
+	if err := proc.sendSignal(unix.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-writeDone:
+		var inputErr *connectError
+		if !errors.As(err, &inputErr) || inputErr.Code != connectFailedPrecondition {
+			t.Fatalf("blocked write returned %v; want failed precondition", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("blocked write was not interrupted by process exit")
+	}
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("concurrent CloseStdin: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("CloseStdin was not released")
+	}
+	for {
+		if end := next().End; end != nil {
+			if !end.Exited || end.ExitCode != 0 {
+				t.Fatalf("unexpected EndEvent: %+v", end)
+			}
+			break
+		}
+	}
+	if err := unix.Kill(-int(proc.pid), 0); err != nil {
+		t.Fatalf("grandchild did not outlive EndEvent: %v", err)
+	}
+}
+
 func TestProcessStartCleanEnvAndNonZeroExit(t *testing.T) {
 	_, h, curUser := newTestServer(t)
 	dir := t.TempDir()

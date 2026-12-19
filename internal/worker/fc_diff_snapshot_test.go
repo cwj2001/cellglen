@@ -708,6 +708,52 @@ func TestFCPayloadWireCompatibility(t *testing.T) {
 	}
 }
 
+func TestFCPayloadCancellationStopsAfterFirstChunk(t *testing.T) {
+	const dataSize = 8 * fcArchiveBufferSize
+	for _, name := range []string{"mem.diff.zst", "snapshot.state.zst"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			p, err := encodeFCPayload(dir, name, func(w io.Writer, p *fcHibernationPayload) error {
+				p.DataBytes = dataSize
+				if name == "mem.diff.zst" {
+					p.ExtentCount = 1
+					_, err := io.WriteString(w, fcDiffStreamMagic)
+					fcMust(t, err)
+					fcMust(t, fcWriteUint64(w, dataSize))
+					fcMust(t, fcWriteUint64(w, 0))
+					fcMust(t, fcWriteUint64(w, dataSize))
+				}
+				for range dataSize / fcArchiveBufferSize {
+					_, err := w.Write(fcZeroChunk[:])
+					fcMust(t, err)
+				}
+				if p.ExtentCount != 0 {
+					fcMust(t, fcWriteUint64(w, fcDiffStreamEnd))
+					fcMust(t, fcWriteUint64(w, 0))
+				}
+				return nil
+			})
+			fcMust(t, err)
+			// The entire compressed payload fits in the disk read-ahead buffer.
+			if p.CompressedBytes >= fcDiffIOBufferSize {
+				t.Fatalf("compressed fixture exceeds read-ahead buffer: %d bytes", p.CompressedBytes)
+			}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			chunks := 0
+			err = decodeFCPayload(ctx, filepath.Join(dir, name), p, dataSize, nil, func(int64, []byte) error {
+				chunks++
+				cancel()
+				return nil
+			})
+			if !errors.Is(err, context.Canceled) || chunks != 1 {
+				t.Fatalf("decode applied %d chunks and returned %v; want one chunk and context.Canceled", chunks, err)
+			}
+		})
+	}
+}
+
 func TestFCHibernationRejectsMalformedStreamsAndCleansOutputs(t *testing.T) {
 	dir, good := fcSmallFull(t)
 	const page = fcSparsePageSize
@@ -793,7 +839,7 @@ func TestFCDiffRejectsBadHeaderBeforeReadingData(t *testing.T) {
 	for _, x := range []fcTestExtent{{1, 4096, nil}, {0, 5, nil}, {8192, 4096, nil}, {4096, ^uint64(0), nil}, {0, 8192, nil}} {
 		x.body = []byte("unconsumed")
 		r := bytes.NewReader(fcTestDiffStream(8192, x))
-		err := readFCExtentStream(r, fcHibernationPayload{ExtentCount: 1, DataBytes: 4096}, 8192, func(int64, []byte) error {
+		err := readFCExtentStream(t.Context(), r, fcHibernationPayload{ExtentCount: 1, DataBytes: 4096}, 8192, func(int64, []byte) error {
 			t.Fatal("invalid extent was applied")
 			return nil
 		})
