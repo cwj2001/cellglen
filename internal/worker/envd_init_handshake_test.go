@@ -27,6 +27,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/envd"
+	"github.com/cwj2001/cellglen/internal/imagespec"
 )
 
 const handshakeToken = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -284,19 +285,25 @@ func TestStartupKeepAliveReusesSingleTCPConnectionAndClosesOnExit(t *testing.T) 
 	}
 }
 
-// Project the legacy v0.2.0 wire contract while retaining real envd token
-// binding, rotation, and file reads. Reject a network payload sent to /init.
-type legacyEnvdWriter struct{ http.ResponseWriter }
+type handshakeWriter struct {
+	http.ResponseWriter
+	rewrite func(http.Header)
+}
 
-func (w legacyEnvdWriter) WriteHeader(status int) {
-	w.Header().Del("X-Envd-Guest-Network")
-	w.Header().Del("X-Envd-Init-Ready")
-	w.Header().Set("X-Envd-Version", "0.2.0")
+func (w handshakeWriter) WriteHeader(status int) {
+	w.rewrite(w.Header())
 	w.ResponseWriter.WriteHeader(status)
 }
 
+// Project the legacy v0.2.0 wire contract while retaining real envd token
+// binding, rotation, and file reads. Reject a network payload sent to /init.
 func (g *handshakeGuest) legacy(tb testing.TB, policy egress.Captured, restored bool, token string) http.Handler {
 	tb.Helper()
+	legacyHeaders := func(h http.Header) {
+		h.Del("X-Envd-Guest-Network")
+		h.Del("X-Envd-Init-Ready")
+		h.Set("X-Envd-Version", "0.2.0")
+	}
 	root := g.cfg.NetworkRootDir
 	if err := os.Symlink("/usr", filepath.Join(root, "usr")); err != nil {
 		tb.Fatal(err)
@@ -311,7 +318,7 @@ func (g *handshakeGuest) legacy(tb testing.TB, policy egress.Captured, restored 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
 		case "GET /health":
-			g.ServeHTTP(legacyEnvdWriter{w}, r)
+			g.ServeHTTP(handshakeWriter{w, legacyHeaders}, r)
 		case "POST /init":
 			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
 			var fields map[string]json.RawMessage
@@ -320,7 +327,7 @@ func (g *handshakeGuest) legacy(tb testing.TB, policy egress.Captured, restored 
 				return
 			}
 			r.Body = io.NopCloser(bytes.NewReader(body))
-			g.ServeHTTP(legacyEnvdWriter{w}, r)
+			g.ServeHTTP(handshakeWriter{w, legacyHeaders}, r)
 		case "POST /process.Process/Start":
 			var header [5]byte
 			var request struct {
@@ -389,17 +396,33 @@ func TestEnvdHandshakeFastPathVsLegacyFallback(t *testing.T) {
 		process  = "POST /process.Process/Start"
 		rotate   = "POST /identity/rotate"
 		thaw     = "POST /unfreeze"
+		network  = "POST /bootstrap/network-v1"
+
+		appliedHeader = "X-Envd-Guest-Network"
+		readyHeader   = "X-Envd-Init-Ready"
+		versionHeader = "X-Envd-Version"
+		proofVersion  = "0.3.1"
 	)
 	for _, tc := range []struct {
 		name                      string
 		legacy, restored, storage bool
+		initHeader                string
+		duplicate, failBootstrap  bool
 		want                      []string
 	}{
-		{"Fast", false, false, false, []string{health, init}},
-		{"Storage", false, false, true, []string{health, init, "POST /bootstrap/storage-v1", "GET /files?path=" + url.QueryEscape(core.ReadinessPath)}},
-		{"Restore", false, true, false, []string{health, "POST /bootstrap/network-v1", rotate, hostname, rotate, thaw, hostname, health}},
-		{"Legacy", true, false, false, []string{health, init, process, hostname, health}},
-		{"LegacyRestore", true, true, false, []string{health, process, rotate, hostname, rotate, thaw, hostname, health}},
+		{name: "Fast", want: []string{health, init}},
+		{name: "Storage", storage: true, want: []string{health, init, "POST /bootstrap/storage-v1", "GET /files?path=" + url.QueryEscape(core.ReadinessPath)}},
+		{name: "Restore", restored: true, want: []string{health, network, rotate, hostname, rotate, thaw, hostname, health}},
+		{name: "Legacy", legacy: true, want: []string{health, init, process, hostname, health}},
+		{name: "LegacyRestore", legacy: true, restored: true, want: []string{health, process, rotate, hostname, rotate, thaw, hostname, health}},
+		{name: "MissingApplied", initHeader: appliedHeader, want: []string{health, init, network}},
+		{name: "AmbiguousApplied", initHeader: appliedHeader, duplicate: true, want: []string{health, init, network}},
+		{name: "MissingReady", initHeader: readyHeader, want: []string{health, init, hostname, health}},
+		{name: "AmbiguousReady", initHeader: readyHeader, duplicate: true, want: []string{health, init, hostname, health}},
+		{name: "MissingVersion", initHeader: versionHeader, want: []string{health, init, hostname, health}},
+		{name: "AmbiguousVersion", initHeader: versionHeader, duplicate: true, want: []string{health, init, hostname, health}},
+		{name: "FailedProvisionBootstrap", initHeader: appliedHeader, failBootstrap: true, want: []string{health, init, network}},
+		{name: "FailedRestoreBootstrap", restored: true, failBootstrap: true, want: []string{health, network}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			guest := newHandshakeGuest(t)
@@ -407,6 +430,9 @@ func TestEnvdHandshakeFastPathVsLegacyFallback(t *testing.T) {
 			oldToken := strings.Repeat("b", 64)
 			var handler http.Handler = guest
 			version := envd.DefaultVersion
+			if tc.initHeader == readyHeader || tc.initHeader == versionHeader {
+				version = proofVersion
+			}
 			if tc.legacy {
 				token := handshakeToken
 				if tc.restored {
@@ -420,7 +446,9 @@ func TestEnvdHandshakeFastPathVsLegacyFallback(t *testing.T) {
 			var peer string
 			w, i := loopbackEnvd(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				mu.Lock()
-				calls = append(calls, r.Method+" "+r.URL.RequestURI())
+				call := r.Method + " " + r.URL.RequestURI()
+				calls = append(calls, call)
+				first := len(calls) == 1
 				// The final TCP listener proof doesn't send an HTTP request.
 				if peer == "" {
 					peer = r.RemoteAddr
@@ -428,6 +456,32 @@ func TestEnvdHandshakeFastPathVsLegacyFallback(t *testing.T) {
 					t.Errorf("%s opened a second HTTP connection", r.URL.Path)
 				}
 				mu.Unlock()
+				switch {
+				case tc.initHeader != "" && call == init:
+					w = handshakeWriter{w, func(h http.Header) {
+						if h.Get(appliedHeader) != "applied-v1" || h.Get(readyHeader) != "ready-v1" || h.Get(versionHeader) != envd.DefaultVersion {
+							t.Error("expected a complete native init acknowledgement before altering one header")
+						}
+						if tc.duplicate {
+							h.Add(tc.initHeader, h.Get(tc.initHeader))
+						} else {
+							h.Del(tc.initHeader)
+						}
+					}}
+				case tc.initHeader != "" && call == health && !first:
+					// Distinguish the readiness proof from both earlier replies.
+					w = handshakeWriter{w, func(h http.Header) { h.Set(versionHeader, proofVersion) }}
+				case tc.failBootstrap && call == network:
+					token := handshakeToken
+					if tc.restored {
+						token = oldToken
+					}
+					if r.Header.Get("X-Access-Token") != token {
+						t.Error("native bootstrap used the wrong guest identity")
+					}
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
 				handler.ServeHTTP(w, r)
 			}), nil)
 			i.Egress = policy
@@ -439,6 +493,12 @@ func TestEnvdHandshakeFastPathVsLegacyFallback(t *testing.T) {
 				fcMust(t, os.WriteFile(storage.CredentialsFile, []byte(`{"accessKey":"fixture","secretKey":"fixture"}`), 0o600))
 			}
 			f := handshakeEngine(t, w, i)
+			if tc.failBootstrap {
+				w.templateManifest.Launch = &imagespec.RuntimePlan{
+					Mode: imagespec.ApplicationMode, Command: []string{"/bin/user-app"}, User: "user", WorkingDir: "/home/user",
+					Readiness: &imagespec.Probe{Kind: "command", Command: []string{"/bin/true"}, TimeoutSeconds: 1},
+				}
+			}
 			var result core.LifecycleResult
 			var err error
 			if tc.restored {
@@ -455,6 +515,18 @@ func TestEnvdHandshakeFastPathVsLegacyFallback(t *testing.T) {
 			}
 			mu.Lock()
 			defer mu.Unlock()
+			if tc.failBootstrap {
+				for _, forbidden := range []string{rotate, thaw, process} {
+					if slices.Contains(calls, forbidden) {
+						t.Errorf("failed native bootstrap allowed %s", forbidden)
+					}
+				}
+				var startup *StartupError
+				if !errors.As(err, &startup) || !startup.NativeStarted() || startup.CleanupComplete() || startup.StartupStage() != "envd initialization" || !slices.Equal(calls, tc.want) {
+					t.Fatalf("native bootstrap failure: err=%v requests=%v, want %v", err, calls, tc.want)
+				}
+				return
+			}
 			if err != nil || result.EnvdVersion != version || !slices.Equal(calls, tc.want) {
 				t.Fatalf("version=%q err=%v requests=%v, want %v", result.EnvdVersion, err, calls, tc.want)
 			}

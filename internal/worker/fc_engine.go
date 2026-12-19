@@ -937,14 +937,19 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	if f.w.resources.DiskQuotaEnabled() {
 		rootfsBytes = SandboxDiskDemand(i.DiskSizeMB)
 		diskInodes = f.w.resources.SandboxHostInodeDemand()
-		if compact != nil && compact.Mode == fcHibernationModeDiff {
-			// Both backends retain the compressed parent for the next capture.
-			extraBytes = compact.MemPayload.CompressedBytes
-			diskInodes++
-			if memBackend == firecracker.MemBackendUffd {
-				// Charge the private overlay even for pages that decode to zero.
-				extraBytes = saturatingAdd(extraBytes, compact.MemPayload.DataBytes)
-				diskInodes++
+		if compact != nil {
+			// Beyond the normal VM envelope: matDir, snapshot.state, and
+			// snapshot.mem (potentially a full private copy) or its UFFD overlay.
+			memBytes := compact.MemLogicalBytes
+			if compact.usesUFFDOverlay(memBackend) {
+				memBytes = compact.MemPayload.DataBytes
+			}
+			extraBytes = saturatingAdd(memBytes, compact.StateLogicalBytes)
+			diskInodes = saturatingAdd(diskInodes, 3)
+			if compact.Mode == fcHibernationModeDiff {
+				// Both backends retain the compressed parent for the next capture.
+				extraBytes = saturatingAdd(extraBytes, compact.MemPayload.CompressedBytes)
+				diskInodes = saturatingAdd(diskInodes, 1)
 			}
 		}
 	}

@@ -174,12 +174,17 @@ func fcPinnedMemOverlay(ctx context.Context, source, vmDir string, m *fcHibernat
 	return backing, err
 }
 
+// Admission and materialization must agree on which private RAM file is needed.
+func (m *fcHibernationMetadata) usesUFFDOverlay(backend firecracker.MemBackend) bool {
+	return backend == firecracker.MemBackendUffd && m.Mode == fcHibernationModeDiff
+}
+
 // A diff UFFD restore needs just disk and state on disk. The ordinary
 // materializer also clones and patches all of snapshot.mem, so use its
 // verified decoder and output checks on these two members only. start owns
 // both private output directories and removes them on any pre-boot failure.
 func fcMaterializeRestore(ctx context.Context, source string, m *fcHibernationMetadata, base *fcVerifiedBase, dest fcMaterialization, backend firecracker.MemBackend) error {
-	if backend != firecracker.MemBackendUffd || m.Mode != fcHibernationModeDiff {
+	if !m.usesUFFDOverlay(backend) {
 		return m.materialize(ctx, source, base, dest)
 	}
 	if base == nil || base.fcSnapshotBase != m.fcSnapshotBase {
