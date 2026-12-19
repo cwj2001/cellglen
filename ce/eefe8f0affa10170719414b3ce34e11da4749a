@@ -1,0 +1,65 @@
+internal/cli/autopause_test.go
+  s_fad1c446643811::t_2853bd11852462 1-59
+internal/cli/help.go
+  s_fad1c446643811::t_526821e6689fb6 488,501,512
+internal/cli/lifecycle.go
+  s_fad1c446643811::t_2feeefc215c424 49,132,168,185-193
+internal/core/model.go
+  s_fad1c446643811::t_9646ffcf4bd4eb 82-84
+internal/nodeagent/agent.go
+  s_fad1c446643811::t_b49cf5c505e6d2 14,39,418-424
+internal/nodeagent/autopause.go
+  s_fad1c446643811::t_3a0b8d3b8a79f9 1-184
+internal/nodeagent/autopause_test.go
+  s_fad1c446643811::t_b7884422b38bcb 1-481
+internal/nodeagent/config.go
+  s_fad1c446643811::t_70c3634621db54 52,104-106
+internal/nodeagent/config_fields.go
+  s_fad1c446643811::t_8fd74636c2bb1c 87-89
+internal/nodeagent/data.go
+  s_fad1c446643811::t_aa8956454918e4 61
+internal/nodeagent/executor.go
+  s_fad1c446643811::t_2bf0d0ff83f2ad 260-263,552-555,584,1186,1194-1198,1239
+internal/nodeagent/service.go
+  s_fad1c446643811::t_3ab8a24bd2da92 24
+internal/nodeagent/suspension.go
+  s_fad1c446643811::t_9a85c36bb4ba4b 33,94,97-99,118-129,236,283,474-482,802-804,824,856,916-918
+internal/nodeagent/wire.go
+  s_fad1c446643811::t_de2564cdd36b81 44-46,50,53
+internal/server/autopause_test.go
+  s_fad1c446643811::t_59ae2ecc6640c2 1-458
+internal/server/autopause_wake.go
+  s_fad1c446643811::t_5ec0c511a5b243 1-150
+internal/server/config.go
+  s_fad1c446643811::t_c3edf3a8002114 26
+internal/server/config_fields.go
+  s_fad1c446643811::t_870b2a3f77b871 29-34
+internal/server/e2b_compat.go
+  s_fad1c446643811::t_0d8ed36d18165b 325,327,355
+internal/server/nodes.go
+  s_fad1c446643811::t_59430015c6154f 85
+internal/server/server.go
+  s_fad1c446643811::t_0f255e40ba7b2b 32,50-51,114-121,124,175,329,345,465,517
+internal/server/suspension.go
+  s_fad1c446643811::t_c1d9874cc52939 78
+internal/worker/fc_suspension_test.go
+  s_fad1c446643811::t_5a9e1df86f2232 5,40-44,111-155
+internal/worker/suspension.go
+  s_fad1c446643811::t_0959b4e74ab47c 73-82,88-90,119
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ceeefe8f0affa10170719414b3ce34e11da4749a",
+  "prompts": {},
+  "sessions": {
+    "s_fad1c446643811": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7d7e8e98-c1e7-4e02-a01a-182e86aa0aea",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
