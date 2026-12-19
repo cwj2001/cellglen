@@ -84,6 +84,9 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 	if c.MaxInstances < 1 || c.MaxSnapshots < 1 {
 		return c, errors.New("invalid node limits")
 	}
+	if c.AutoPauseRetentionSeconds < 0 {
+		return c, errors.New("autoPauseRetentionSeconds must not be negative")
+	}
 	if c.MaxConcurrentGuestRequests < 0 {
 		return c, errors.New("invalid maximum concurrent guest requests")
 	}

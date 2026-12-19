@@ -322,9 +322,9 @@ func (s *sandboxGateway) e2bDeleteTemplateOrSnapshot(w http.ResponseWriter, r *h
 	reject(w, http.StatusNotFound, "template or snapshot not found")
 }
 
-// restoreFromE2BCreate handles E2B Sandbox.create(snapshotId) via POST /v2/sandboxes.
+// restoreFromE2BCreate handles E2B Sandbox.create(snapshotId) on both create routes.
 func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Request, snapshotID string, request createRequest) {
-	if (request.AutoPause != nil && *request.AutoPause) || len(request.IAM) > 0 || len(request.MCP) > 0 || len(request.AutoPauseMemory) > 0 || autoResumeUnsupported(request.AutoResume) {
+	if len(request.IAM) > 0 || len(request.MCP) > 0 || len(request.AutoPauseMemory) > 0 || autoResumeUnsupported(request.AutoResume) {
 		reject(w, 400, "IAM, MCP and pause/resume overrides are not supported")
 		return
 	}
@@ -352,6 +352,7 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 		reject(w, 503, "sandbox identity unavailable")
 		return
 	}
+	command.AutoPause = request.AutoPause != nil && *request.AutoPause
 	command.TemplateID = ""
 	command.StorageMode = storageMode
 	command.StorageBindingID = bindingID

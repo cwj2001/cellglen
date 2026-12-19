@@ -260,6 +260,10 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			return refused("invalid_request")
 		}
 		req := *q.Create
+		if _, supported := a.engine.(worker.SuspensionEngine); req.AutoPause && !supported {
+			a.mu.Unlock()
+			return refused("suspension_unsupported")
+		}
 		if req.StorageMode != "" && core.ValidateStorageMode(req.StorageMode, req.StorageBindingID) != nil {
 			a.mu.Unlock()
 			return refused("invalid_request")
@@ -548,6 +552,10 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			return refused("snapshot_binding_mismatch")
 		}
 		i = core.Instance{ID: req.ID, StorageBindingID: req.StorageBindingID, StorageMode: req.StorageMode, TemplateID: req.TemplateID, Ports: ports, AccessToken: randomID(), CPUCount: tpl.Profile.CPUCount, MemoryMB: tpl.Profile.MemoryMB, DiskSizeMB: tpl.Profile.DiskSizeMB, Metadata: req.Metadata, EnvVars: req.EnvVars, Owner: a.owner(1), State: "starting"}
+		if req.AutoPause {
+			i.AutoPause = true
+			i.AutoPauseTimeoutSeconds = req.TimeoutSeconds
+		}
 		i.CreatedAt = time.Now().UTC()
 		i.Egress = captured
 		i.ExpiresAt = i.CreatedAt.Add(time.Duration(req.TimeoutSeconds) * time.Second)
@@ -576,7 +584,7 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			a.mu.Unlock()
 			return response{}
 		}
-		if q.Operation == "remove" && q.expiry && !a.instanceExpired(i) {
+		if q.Operation == "remove" && q.expiry && (!a.instanceExpired(i) || i.AutoPause && phase == "ready") {
 			a.mu.Unlock()
 			return response{}
 		}
@@ -1178,13 +1186,18 @@ func (a *Agent) expiry(ctx context.Context) {
 					var id string
 					var deadline int64
 					if rows.Scan(&id, &deadline) == nil {
-						tasks = append(tasks, command{Operation: "remove", ID: id, Key: "remove:" + id, expiry: true})
+						tasks = append(tasks, command{ID: id})
 						expiryCursor = deadline
 						expiryID = id
 						found = true
 					}
 				}
 				rows.Close()
+			}
+			// The journal has one connection. Resolve bindings only after
+			// the deadline cursor has released it, still under the same lock.
+			for n := range tasks {
+				tasks[n] = a.expiryCommandLocked(tasks[n].ID)
 			}
 			if !found {
 				expiryCursor = 0
@@ -1226,7 +1239,7 @@ func (a *Agent) expiry(ctx context.Context) {
 						if ctx.Err() != nil {
 							return
 						}
-						a.execute(ctx, q)
+						a.executeExpiryTask(ctx, q)
 					}
 				}()
 			}

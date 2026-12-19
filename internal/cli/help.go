@@ -485,7 +485,7 @@ Create, inspect, and manage sandbox lifecycles. Access handles returned by
 create/connect/resume are cached privately (0600) for 'exec' and 'file'.
 
 Subcommands:
-  sandbox create    [--template ID] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME]
+  sandbox create    [--template ID] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME] [--auto-pause]
   sandbox list      [--state STATES] [--filter-template ID] [--limit N] [--order asc|desc] [--next-token TOKEN]
   sandbox get       ID
   sandbox connect   ID [--seconds N]
@@ -498,7 +498,7 @@ Subcommands:
   sandbox delete      ID
 
 Examples:
-  cellglen sandbox create --storage-mode none
+  cellglen sandbox create --storage-mode none --auto-pause
   cellglen sandbox create --storage-mode none --credential openai
   cellglen sandbox list
   cellglen sandbox delete sbx_01j...
@@ -509,7 +509,7 @@ Run 'cellglen sandbox --help-advanced' for --request-file, --receipt, create-int
 const sandboxAdvancedHelp = `Usage: cellglen sandbox SUBCOMMAND [OPTIONS]
 
 All sandbox subcommands (including protocol-level create-intent and receipts):
-  sandbox create [--template ID] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME] [--request-file FILE] [--receipt NEW_FILE]
+  sandbox create [--template ID] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME] [--auto-pause] [--request-file FILE] [--receipt NEW_FILE]
   sandbox create-intent --request-file FILE [--receipt NEW_FILE]
   sandbox intent-get --request-file FILE | --descriptor DESCRIPTOR
   sandbox list [--limit N] [--next-token TOKEN] [--order asc|desc] [--state STATES] [--filter-template ID]

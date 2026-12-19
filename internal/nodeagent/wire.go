@@ -41,13 +41,16 @@ type instanceDTO struct {
 	EnvVars          map[string]string    `json:"envVars"`
 	Owner            core.ExecutionOwner  `json:"owner"`
 	State            string               `json:"state"`
+
+	AutoPause               bool `json:"autoPause,omitempty"`
+	AutoPauseTimeoutSeconds int  `json:"autoPauseTimeoutSeconds,omitempty"`
 }
 
 func instanceWire(i core.Instance) instanceDTO {
-	return instanceDTO{Egress: i.Egress, EnvdObservation: i.EnvdObservation, ID: i.ID, StorageBindingID: i.StorageBindingID, StorageMode: i.StorageMode, TemplateID: i.TemplateID, Ports: i.Ports, AccessToken: i.AccessToken, CPUCount: i.CPUCount, MemoryMB: i.MemoryMB, DiskSizeMB: i.DiskSizeMB, CreatedAt: i.CreatedAt.UTC(), ExpiresAt: i.ExpiresAt.UTC(), Metadata: i.Metadata, EnvVars: i.EnvVars, Owner: i.Owner, State: i.State}
+	return instanceDTO{Egress: i.Egress, EnvdObservation: i.EnvdObservation, ID: i.ID, StorageBindingID: i.StorageBindingID, StorageMode: i.StorageMode, TemplateID: i.TemplateID, Ports: i.Ports, AccessToken: i.AccessToken, CPUCount: i.CPUCount, MemoryMB: i.MemoryMB, DiskSizeMB: i.DiskSizeMB, CreatedAt: i.CreatedAt.UTC(), ExpiresAt: i.ExpiresAt.UTC(), AutoPause: i.AutoPause, AutoPauseTimeoutSeconds: i.AutoPauseTimeoutSeconds, Metadata: i.Metadata, EnvVars: i.EnvVars, Owner: i.Owner, State: i.State}
 }
 func (i instanceDTO) core() core.Instance {
-	return core.Instance{Egress: i.Egress, EnvdObservation: i.EnvdObservation, ID: i.ID, StorageBindingID: i.StorageBindingID, StorageMode: i.StorageMode, TemplateID: i.TemplateID, Ports: slices.Clone(i.Ports), AccessToken: i.AccessToken, CPUCount: i.CPUCount, MemoryMB: i.MemoryMB, DiskSizeMB: i.DiskSizeMB, CreatedAt: i.CreatedAt, ExpiresAt: i.ExpiresAt, Metadata: i.Metadata, EnvVars: i.EnvVars, Owner: i.Owner, State: i.State}
+	return core.Instance{Egress: i.Egress, EnvdObservation: i.EnvdObservation, ID: i.ID, StorageBindingID: i.StorageBindingID, StorageMode: i.StorageMode, TemplateID: i.TemplateID, Ports: slices.Clone(i.Ports), AccessToken: i.AccessToken, CPUCount: i.CPUCount, MemoryMB: i.MemoryMB, DiskSizeMB: i.DiskSizeMB, CreatedAt: i.CreatedAt, ExpiresAt: i.ExpiresAt, AutoPause: i.AutoPause, AutoPauseTimeoutSeconds: i.AutoPauseTimeoutSeconds, Metadata: i.Metadata, EnvVars: i.EnvVars, Owner: i.Owner, State: i.State}
 }
 
 // Only responses from the authenticated execution authority cross this seam.

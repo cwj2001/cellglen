@@ -21,6 +21,7 @@ type CreateRequest struct {
 	StorageMode        string                      `json:"storageMode,omitempty"`
 	TemplateID         string                      `json:"templateId"`
 	TimeoutSeconds     int                         `json:"timeoutSeconds"`
+	AutoPause          bool                        `json:"autoPause,omitempty"`
 	Metadata           map[string]string           `json:"metadata,omitempty"`
 	EnvVars            map[string]string           `json:"envVars,omitempty"`
 }

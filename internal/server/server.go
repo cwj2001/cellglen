@@ -29,6 +29,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/store"
+	"golang.org/x/sync/singleflight"
 )
 
 var identifier = regexp.MustCompile(`^(?:[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}|tpl-[0-9a-f]{64})$`)
@@ -46,6 +47,8 @@ type sandboxGateway struct {
 	apiKeyHash     [32]byte
 	prevAPIKeyHash [32]byte
 	hasPrevAPIKey  bool
+	wakeGroup      singleflight.Group
+	wakeBaseCtx    context.Context
 }
 type Server struct {
 	*sandboxGateway
@@ -108,8 +111,17 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	}
 	loopCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
+	s.wakeBaseCtx = loopCtx
+	s.handler = s.routes()
+	go s.observeNodes(loopCtx)
+	s.startPolicyReconciliation(loopCtx)
+	return s, nil
+}
+
+func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v2/sandboxes", s.api(s.create))
+	mux.HandleFunc("POST /sandboxes", s.api(s.create))
 	mux.HandleFunc("POST /v1/create-intents", s.api(s.postCreateIntent))
 	mux.HandleFunc("GET /v1/create-intents/{descriptor}", s.api(s.getCreateIntent))
 	mux.HandleFunc("POST /v2/sandboxes/{id}/connect", s.api(s.connect))
@@ -160,16 +172,13 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		mux.HandleFunc(unimpl, s.api(s.notImplemented))
 	}
 	mux.HandleFunc("/", s.unmatched)
-	s.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if guestproxy.HasSelection(r) {
 			s.proxy(w, r)
 			return
 		}
 		mux.ServeHTTP(w, r)
 	})
-	go s.observeNodes(loopCtx)
-	s.startPolicyReconciliation(loopCtx)
-	return s, nil
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.handler.ServeHTTP(w, r) }
@@ -317,6 +326,7 @@ func (s *sandboxGateway) descriptor(instance core.Instance, details bool) (map[s
 	}
 	result["cpuCount"], result["memoryMB"], result["diskSizeMB"] = instance.CPUCount, instance.MemoryMB, instance.DiskSizeMB
 	result["startedAt"], result["endAt"], result["state"] = instance.CreatedAt, instance.ExpiresAt, instance.State
+	result["autoPause"] = instance.AutoPause
 	result["metadata"], result["allowInternetAccess"] = instance.Metadata, len(instance.Egress.Effective) != 0 || len(instance.Egress.Domains) != 0
 	result["network"] = e2bNetworkView(instance.Egress)
 	if instance.StorageBindingID != "" {
@@ -332,6 +342,7 @@ func (s *sandboxGateway) descriptor(instance core.Instance, details bool) (map[s
 func (s *sandboxGateway) details(instance core.Instance) map[string]any {
 	result := map[string]any{"clientID": s.cfg.ClusterID, "sandboxID": instance.ID, "templateID": instance.TemplateID, "cpuCount": instance.CPUCount, "memoryMB": instance.MemoryMB, "diskSizeMB": instance.DiskSizeMB, "startedAt": instance.CreatedAt, "endAt": instance.ExpiresAt, "state": instance.State, "metadata": instance.Metadata, "allowInternetAccess": false}
 	result["egress"] = effectiveEgress(instance.Egress)
+	result["autoPause"] = instance.AutoPause
 	result["network"] = e2bNetworkView(instance.Egress)
 	result["allowInternetAccess"] = len(instance.Egress.Effective) != 0 || len(instance.Egress.Domains) != 0
 	if instance.StorageBindingID != "" {
@@ -451,7 +462,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if (request.AutoPause != nil && *request.AutoPause) || len(request.IAM) > 0 || len(request.MCP) > 0 || len(request.AutoPauseMemory) > 0 || autoResumeUnsupported(request.AutoResume) {
+	if len(request.IAM) > 0 || len(request.MCP) > 0 || len(request.AutoPauseMemory) > 0 || autoResumeUnsupported(request.AutoResume) {
 		reject(w, 400, "IAM, MCP and pause/resume overrides are not supported")
 		return
 	}
@@ -503,6 +514,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		command.StorageBindingID = bindingID
 		command.StorageMode = storageMode
 		command.Metadata, command.EnvVars = request.Metadata, request.EnvVars
+		command.AutoPause = request.AutoPause != nil && *request.AutoPause
 		command.Egress = request.egress
 		if len(dynCreds) > 0 {
 			command.DynamicCredentials = egressbroker.CloneDynamicRoutes(dynCreds)

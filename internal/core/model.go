@@ -79,6 +79,9 @@ type Instance struct {
 	ExpiresAt        time.Time         `json:"expiresAt"`
 	Metadata         map[string]string `json:"metadata"`
 	EnvVars          map[string]string `json:"-"`
+
+	AutoPause               bool `json:"autoPause,omitempty"`
+	AutoPauseTimeoutSeconds int  `json:"-"`
 }
 
 func (s Instance) RawURL() string {

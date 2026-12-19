@@ -23,6 +23,7 @@ type Config struct {
 	MaxInstances                 int                       `json:"maxInstances"`
 	MaxSnapshots                 int                       `json:"maxSnapshots"`
 	MaxConcurrentGuestRequests   int                       `json:"maxConcurrentGuestRequests,omitempty"`
+	AutoPauseRetentionSeconds    int                       `json:"autoPauseRetentionSeconds,omitempty"`
 	PortMin                      int                       `json:"portMin"`
 	PortMax                      int                       `json:"portMax"`
 	HTTPPorts                    []int                     `json:"httpPorts,omitempty"`
