@@ -42,6 +42,7 @@ type sandboxGateway struct {
 	cfg             Config
 	router          *executionRouter
 	dataHandler     atomic.Pointer[datagateway.Handler]
+	interpreter     codeInterpreterState
 	checkpoints     *checkpointstore.Store
 	templateBuilds  *templatebuild.Manager
 	templateDeletes sync.Map // templateID -> deletion in progress
@@ -159,6 +160,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/sandboxes/{id}/resume", s.api(s.resume))
 	s.registerCheckpointRoutes(mux)
 	s.registerDiagnosticRoutes(mux)
+	isCodeTokenRequest := s.registerCodeInterpreterRoutes(mux)
 	mux.HandleFunc("POST /v1/sandboxes/{id}/storage/refresh", s.api(s.refreshStorage))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	mux.HandleFunc("GET /readyz", s.readyz)
@@ -180,7 +182,7 @@ func (s *Server) routes() http.Handler {
 	}
 	mux.HandleFunc("/", s.unmatched)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.isDataRequest(r) {
+		if s.isDataRequest(r) && !isCodeTokenRequest(r) {
 			s.proxy(w, r)
 			return
 		}
@@ -200,6 +202,7 @@ func (s *Server) Close() error {
 		if s.policyDone != nil {
 			<-s.policyDone
 		}
+		s.closeCodeInterpreter()
 		s.closeExecution()
 		if s.secrets != nil {
 			_ = s.secrets.Close()
@@ -242,19 +245,18 @@ func (s *Server) readyz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, code, status)
 }
 
+func (s *sandboxGateway) validAPIKey(values []string) bool {
+	if len(values) != 1 || values[0] == "" {
+		return false
+	}
+	digest := sha256.Sum256([]byte(values[0]))
+	return subtle.ConstantTimeCompare(digest[:], s.apiKeyHash[:]) == 1 ||
+		s.hasPrevAPIKey && subtle.ConstantTimeCompare(digest[:], s.prevAPIKeyHash[:]) == 1
+}
+
 func (s *sandboxGateway) api(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		values := r.Header.Values("X-API-KEY")
-		if len(values) != 1 || values[0] == "" {
-			reject(w, 401, "invalid API key")
-			return
-		}
-		digest := sha256.Sum256([]byte(values[0]))
-		ok := subtle.ConstantTimeCompare(digest[:], s.apiKeyHash[:]) == 1
-		if !ok && s.hasPrevAPIKey {
-			ok = subtle.ConstantTimeCompare(digest[:], s.prevAPIKeyHash[:]) == 1
-		}
-		if !ok {
+		if !s.validAPIKey(r.Header.Values("X-API-KEY")) {
 			reject(w, 401, "invalid API key")
 			return
 		}
@@ -623,6 +625,7 @@ func (s *sandboxGateway) kill(w http.ResponseWriter, r *http.Request) {
 		s.instanceError(w, err)
 		return
 	}
+	s.cleanupCodeInterpreter(r.PathValue("id"))
 	w.WriteHeader(204)
 }
 

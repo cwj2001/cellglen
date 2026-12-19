@@ -48,13 +48,17 @@ func isSuspendedState(state string) bool {
 	return state == "paused" || state == "hibernated" || state == "remote-hibernated"
 }
 
+func pendingWakeObservation(err error) bool {
+	var pending *nodeagent.Error
+	return errors.Is(err, nodeagent.ErrConflict) || errors.As(err, &pending) && pending.Pending
+}
+
 // Instance can carry an authenticated unknown observation alongside a pending
 // error during suspension. It is enough to wait, never enough to issue Resume.
 func (w wakeDataTarget) wakeInstance(ctx context.Context, selected guestproxy.Request) (core.Instance, error) {
 	i, err := w.node.service.Instance(ctx, selected.ID)
 	if err != nil {
-		var pending *nodeagent.Error
-		if !errors.Is(err, nodeagent.ErrConflict) && !(errors.As(err, &pending) && pending.Pending) {
+		if !pendingWakeObservation(err) {
 			return core.Instance{}, err
 		}
 		if i.ID == "" {

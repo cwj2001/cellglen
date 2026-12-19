@@ -16,7 +16,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
-const templateHelp = `Usage: cellglen template SUBCOMMAND
+var templateHelp = `Usage: cellglen template SUBCOMMAND
 
 Manage and inspect Firecracker templates.
 
@@ -27,7 +27,7 @@ Subcommands:
 Build options:
   --id ID                Logical template identifier (default: preset name, or base)
   --out ABS_DIR          New template output directory; must not already contain template.json (required)
-  --preset NAME          Built-in recipe preset: base (alpine:3.23) | python (python:3.12-alpine) | node (node:22-alpine)
+  --preset NAME          Built-in recipe preset: ` + templatePresetHelp + `
   --image IMAGE          Optional base Docker/OCI container image (passed as BASE_IMAGE build-arg; conflicts with --preset)
   --with-s3fs            Compile and install s3fs-fuse inside the guest for S3 /dataset bindings (default: off)
   --helper ABS_FILE      Path to root-owned vmm-helper (default: /usr/local/bin/vmm-helper)
@@ -37,42 +37,50 @@ Build options:
   --slot N               Unused temporary helper network slot 1..32767 (default: 1)
   --port N               Legacy option (0 or 1024..65535); no host port is used
   --vcpus N              Template vCPUs 1..32 (default: 1)
-  --memory N             Template memory MiB 128..1048576 (default: 512)
-  --disk-size-mib N      Raw rootfs device size MiB (default: 1024)
+  --memory N             Template memory MiB 128..1048576 (default: 512; code-interpreter: 1024)
+  --disk-size-mib N      Raw rootfs device size MiB (default: 1024; code-interpreter: 2048)
   --group PATH           Optional leaf cgroup beneath helper cgroupRoot
   --dry-run              Validate inputs, resolve recipe/envd, and print plan without executing
 `
 
 type templatePreset struct {
-	defaultID string
-	baseImage string
+	defaultID           string
+	baseImage           string
+	withCodeInterpreter bool
+	memory, diskSizeMiB int
 }
 
-var templatePresets = map[string]templatePreset{
-	"base":   {defaultID: "base", baseImage: "alpine:3.23"},
-	"python": {defaultID: "python", baseImage: "python:3.12-alpine"},
-	"node":   {defaultID: "node", baseImage: "node:22-alpine"},
+func lookupTemplatePreset(name string) (templatePreset, error) {
+	p, ok := fctemplate.LookupPreset(name)
+	if !ok {
+		return templatePreset{}, hintErr("unknown --preset (supported: " + strings.Join(fctemplate.PresetNames(), ", ") + ")")
+	}
+	return templatePreset{
+		defaultID: p.DefaultID, baseImage: p.BaseImage, withCodeInterpreter: p.IncludeCodeInterpreter,
+		memory: p.RecommendedMemoryMiB, diskSizeMiB: p.RecommendedDiskMiB,
+	}, nil
 }
 
 var templateIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
 
 type templateBuildOptions struct {
-	id          string
-	out         string
-	preset      string
-	image       string
-	withS3FS    bool
-	helper      string
-	envd        string
-	source      string
-	rootfs      string
-	slot        int
-	port        int
-	vcpus       int
-	memory      int
-	diskSizeMiB int
-	group       string
-	dryRun      bool
+	id                  string
+	out                 string
+	preset              string
+	image               string
+	withS3FS            bool
+	withCodeInterpreter bool
+	helper              string
+	envd                string
+	source              string
+	rootfs              string
+	slot                int
+	port                int
+	vcpus               int
+	memory              int
+	diskSizeMiB         int
+	group               string
+	dryRun              bool
 }
 
 type templateBuildResult struct {
@@ -81,6 +89,7 @@ type templateBuildResult struct {
 	Preset           string                `json:"preset,omitempty"`
 	BaseImage        string                `json:"baseImage,omitempty"`
 	WithS3FS         bool                  `json:"withS3FS"`
+	CodeInterpreter  bool                  `json:"codeInterpreter,omitempty"`
 	DryRun           bool                  `json:"dryRun"`
 	SourceDir        string                `json:"sourceDir"`
 	EnvdBinary       string                `json:"envdBinary,omitempty"`
@@ -122,7 +131,7 @@ func parseTemplateBuildArgs(args []string) (templateBuildOptions, helpKind, erro
 	if f.NArg() != 0 {
 		return o, helpNone, hintErr("unexpected positional argument")
 	}
-	var idSet, presetSet, imageSet bool
+	var idSet, presetSet, imageSet, memorySet, diskSet bool
 	f.Visit(func(fl *flag.Flag) {
 		switch fl.Name {
 		case "id":
@@ -131,17 +140,28 @@ func parseTemplateBuildArgs(args []string) (templateBuildOptions, helpKind, erro
 			presetSet = true
 		case "image":
 			imageSet = true
+		case "memory":
+			memorySet = true
+		case "disk-size-mib":
+			diskSet = true
 		}
 	})
 	if presetSet && imageSet {
 		return o, helpNone, hintErr("--preset and --image cannot be used together")
 	}
 	if presetSet {
-		p, ok := templatePresets[o.preset]
-		if !ok {
-			return o, helpNone, hintErr("unknown --preset (supported: base, python, node)")
+		p, err := lookupTemplatePreset(o.preset)
+		if err != nil {
+			return o, helpNone, err
 		}
 		o.image = p.baseImage
+		o.withCodeInterpreter = p.withCodeInterpreter
+		if !memorySet {
+			o.memory = p.memory
+		}
+		if !diskSet {
+			o.diskSizeMiB = p.diskSizeMiB
+		}
 		if !idSet {
 			o.id = p.defaultID
 		}
@@ -247,6 +267,9 @@ func writeTemplateBuildTable(out io.Writer, res templateBuildResult) error {
 		fmt.Fprintf(&b, "  base image:        %s\n", res.BaseImage)
 	}
 	fmt.Fprintf(&b, "  s3fs-fuse:         %v\n", res.WithS3FS)
+	if res.CodeInterpreter {
+		fmt.Fprintln(&b, "  code-interpreter:  true")
+	}
 	snippet, _ := json.MarshalIndent(res.WorkerTemplate, "  ", "  ")
 	fmt.Fprintf(&b, "\nAdd to worker.templates in sandboxd.json:\n  %s\n", string(snippet))
 	_, err := io.WriteString(out, b.String())
@@ -343,19 +366,20 @@ func executeTemplateBuild(ctx context.Context, opts templateBuildOptions, mode s
 		return res, "envd_not_found", 2
 	}
 	buildOpts := fctemplate.BuildOptions{
-		Out:       opts.out,
-		Helper:    opts.helper,
-		Envd:      envdPath,
-		Source:    sourceDir,
-		Rootfs:    opts.rootfs,
-		BaseImage: opts.image,
-		WithS3FS:  opts.withS3FS,
-		Slot:      opts.slot,
-		Port:      opts.port,
-		Memory:    opts.memory,
-		VCPUs:     opts.vcpus,
-		DiskMiB:   opts.diskSizeMiB,
-		Group:     opts.group,
+		Out:                 opts.out,
+		Helper:              opts.helper,
+		Envd:                envdPath,
+		Source:              sourceDir,
+		Rootfs:              opts.rootfs,
+		BaseImage:           opts.image,
+		WithS3FS:            opts.withS3FS,
+		WithCodeInterpreter: opts.withCodeInterpreter,
+		Slot:                opts.slot,
+		Port:                opts.port,
+		Memory:              opts.memory,
+		VCPUs:               opts.vcpus,
+		DiskMiB:             opts.diskSizeMiB,
+		Group:               opts.group,
 	}
 	if err := fctemplate.ValidateBuildOptions(buildOpts); err != nil {
 		return res, "invalid_arguments", 2
@@ -368,15 +392,16 @@ func executeTemplateBuild(ctx context.Context, opts templateBuildOptions, mode s
 		DiskSizeMB: opts.diskSizeMiB,
 	}
 	res = templateBuildResult{
-		ID:             opts.id,
-		Dir:            opts.out,
-		Preset:         opts.preset,
-		BaseImage:      opts.image,
-		WithS3FS:       opts.withS3FS,
-		DryRun:         opts.dryRun,
-		SourceDir:      sourceDir,
-		EnvdBinary:     envdPath,
-		WorkerTemplate: workerEntry,
+		ID:              opts.id,
+		Dir:             opts.out,
+		Preset:          opts.preset,
+		BaseImage:       opts.image,
+		WithS3FS:        opts.withS3FS,
+		CodeInterpreter: opts.withCodeInterpreter,
+		DryRun:          opts.dryRun,
+		SourceDir:       sourceDir,
+		EnvdBinary:      envdPath,
+		WorkerTemplate:  workerEntry,
 	}
 	if opts.dryRun {
 		return res, "", 0

@@ -319,6 +319,18 @@ func TestTemplateBuildAutoDetectsBundledEnvd(t *testing.T) {
 	}
 }
 
+func TestUpCodeInterpreterProfile(t *testing.T) {
+	env, state := newFakeUpEnv(0, "alice")
+	var out, diag bytes.Buffer
+	if code := runUpWithEnv(t.Context(), []string{"--preset", "code-interpreter"}, "table", &out, &diag, env); code != 0 {
+		t.Fatal(diag.String())
+	}
+	commands := strings.Join(state.userCalls, "\n")
+	if !strings.Contains(commands, "--memory-mb 1024 --disk-mb 2048") || !strings.Contains(commands, "template build --preset code-interpreter") || !strings.Contains(strings.Join(state.rootCalls, "\n"), "rootfs:python:3.12-slim:alice") {
+		t.Fatalf("inconsistent bootstrap: %s, %v", commands, state.rootCalls)
+	}
+}
+
 func TestTemplateBuildPresetsAndWithS3FS(t *testing.T) {
 	var captured fctemplate.BuildOptions
 	origBuild := templateBuildFunc
@@ -330,7 +342,7 @@ func TestTemplateBuildPresetsAndWithS3FS(t *testing.T) {
 
 	dir, recipeDir, _, helperFile, envdFile := setupTemplateStubFixture(t, "")
 
-	// 1. All three built-in presets derive default --id and base image, with s3fs off by default.
+	// 1. Built-in presets derive default --id and base image, with s3fs off by default.
 	for _, tc := range []struct {
 		preset    string
 		wantID    string
@@ -339,6 +351,7 @@ func TestTemplateBuildPresetsAndWithS3FS(t *testing.T) {
 		{"base", "base", "alpine:3.23"},
 		{"python", "python", "python:3.12-alpine"},
 		{"node", "node", "node:22-alpine"},
+		{"code-interpreter", "code-interpreter", "python:3.12-slim"},
 	} {
 		t.Run("preset_"+tc.preset, func(t *testing.T) {
 			var out, diag bytes.Buffer
@@ -364,7 +377,7 @@ func TestTemplateBuildPresetsAndWithS3FS(t *testing.T) {
 			if env.Data.ID != tc.wantID || env.Data.WorkerTemplate.ID != tc.wantID {
 				t.Fatalf("preset %s: got id=%q workerID=%q want %q", tc.preset, env.Data.ID, env.Data.WorkerTemplate.ID, tc.wantID)
 			}
-			if env.Data.Preset != tc.preset || env.Data.BaseImage != tc.wantImage || env.Data.WithS3FS {
+			if env.Data.Preset != tc.preset || env.Data.BaseImage != tc.wantImage || env.Data.WithS3FS || env.Data.CodeInterpreter != (tc.preset == "code-interpreter") {
 				t.Fatalf("preset %s: unexpected metadata %+v", tc.preset, env.Data)
 			}
 		})
@@ -452,6 +465,27 @@ func TestTemplateBuildPresetsAndWithS3FS(t *testing.T) {
 		}
 	}
 
+	t.Run("code interpreter plan and build", func(t *testing.T) {
+		args := []string{"template", "build", "--preset", "code-interpreter", "--id", "notebook",
+			"--out", filepath.Join(dir, "notebook"), "--helper", helperFile, "--envd", envdFile, "--source", recipeDir}
+		var out, diag bytes.Buffer
+		if code := Run(t.Context(), append(args, "--dry-run"), bytes.NewReader(nil), &out, &diag); code != 0 {
+			t.Fatalf("dry run: %s", diag.String())
+		}
+		for _, want := range []string{`for "notebook"`, "code-interpreter:  true", "python:3.12-slim"} {
+			if !strings.Contains(out.String(), want) {
+				t.Fatalf("plan missing %q: %s", want, out.String())
+			}
+		}
+		out.Reset()
+		if code := Run(t.Context(), append(args, "--with-s3fs", "--disk-size-mib", "1", "--memory", "768"), bytes.NewReader(nil), &out, &diag); code != 0 {
+			t.Fatalf("build: %s", diag.String())
+		}
+		if !captured.WithCodeInterpreter || !captured.WithS3FS || captured.BaseImage != "python:3.12-slim" || captured.Memory != 768 || captured.DiskMiB != 1 {
+			t.Fatalf("unexpected interpreter build: %+v", captured)
+		}
+	})
+
 	// 5. Rejections: --preset + --image conflict, unknown preset, empty explicit --id with preset.
 	for _, tc := range []struct {
 		name     string
@@ -507,7 +541,7 @@ func TestTemplateBuildPresetsAndWithS3FS(t *testing.T) {
 		if code := Run(context.Background(), args, bytes.NewReader(nil), &out, &diag); code != 0 {
 			t.Fatalf("%v exited %d", args, code)
 		}
-		for _, want := range []string{"--preset", "--with-s3fs"} {
+		for _, want := range []string{"--preset", "--with-s3fs", "code-interpreter"} {
 			if !strings.Contains(out.String(), want) {
 				t.Fatalf("%v output missing %q:\n%s", args, want, out.String())
 			}

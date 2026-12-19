@@ -30,21 +30,22 @@ var baseImagePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/@:+-]{0,255}
 
 // BuildOptions configures an in-process Firecracker template build.
 type BuildOptions struct {
-	Out       string
-	Helper    string
-	Envd      string
-	Source    string
-	Rootfs    string // optional prebuilt ext4 rootfs file; when set, skips container/mkfs build
-	BaseImage string
-	WithS3FS  bool
-	Slot      int
-	Port      int // legacy localhost port; accepted for compatibility but not used
-	Memory    int
-	VCPUs     int
-	DiskMiB   int
-	Group     string
-	Stdout    io.Writer
-	Stderr    io.Writer
+	Out                 string
+	Helper              string
+	Envd                string
+	Source              string
+	Rootfs              string // optional prebuilt ext4 rootfs file; when set, skips container/mkfs build
+	BaseImage           string
+	WithS3FS            bool
+	WithCodeInterpreter bool
+	Slot                int
+	Port                int // legacy localhost port; accepted for compatibility but not used
+	Memory              int
+	VCPUs               int
+	DiskMiB             int
+	Group               string
+	Stdout              io.Writer
+	Stderr              io.Writer
 
 	ContainerRuntime  string
 	DockerfileContent string
@@ -92,7 +93,8 @@ func ValidateBuildOptions(o BuildOptions) error {
 		if !buildArgName.MatchString(key) || len(value) > 1024 || strings.ContainsAny(value, "\x00\r\n") {
 			return errors.New("invalid container build argument")
 		}
-		if (key == "BASE_IMAGE" && o.BaseImage != "") || (key == "INCLUDE_S3FS" && o.WithS3FS) {
+		if (key == "BASE_IMAGE" && o.BaseImage != "") || (key == "INCLUDE_S3FS" && o.WithS3FS) ||
+			(key == "INCLUDE_CODE_INTERPRETER" && o.WithCodeInterpreter) {
 			return fmt.Errorf("container build argument %s conflicts with a build option", key)
 		}
 	}
@@ -124,6 +126,9 @@ func ContainerBuildArgsWithOptions(tag, work string, o BuildOptions) []string {
 	}
 	if o.WithS3FS {
 		args = append(args, "--build-arg", "INCLUDE_S3FS=1")
+	}
+	if o.WithCodeInterpreter {
+		args = append(args, "--build-arg", "INCLUDE_CODE_INTERPRETER=1")
 	}
 	for _, key := range slices.Sorted(maps.Keys(o.BuildArgs)) {
 		args = append(args, "--build-arg", key+"="+o.BuildArgs[key])

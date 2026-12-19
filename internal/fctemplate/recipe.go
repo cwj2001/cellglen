@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/cwj2001/cellglen/internal/codeinterp"
 	"github.com/cwj2001/cellglen/internal/imagespec"
 )
 
@@ -75,6 +76,10 @@ func prepareBuildContext(o BuildOptions, work string) (err error) {
 	file := filepath.Join(work, "Dockerfile")
 	inline := o.DockerfileContent != ""
 	if !inline {
+		// The stock recipe can select the kernel stage via a preset or an online build arg.
+		if err = os.WriteFile(filepath.Join(work, "codeinterp-kernel.py"), []byte(codeinterp.KernelScript), 0644); err != nil {
+			return err
+		}
 		if err = copyFile(filepath.Join(o.Source, "Dockerfile"), file); err != nil || o.StartCmd == "" {
 			return err
 		}
