@@ -1,0 +1,97 @@
+internal/fctemplate/builder.go
+  s_55f820eac73eac::t_4ed870ffa4550c 5,12,19,21-22,48-53,64-66,80-99,103,108,113-117,119-123,125,128-130,136-144,161,168,188-190,214-219,225,227,230-231,233-241,243-244,246-275,293-333,366-377,404-405,418-424,434-436,446-447,481,486,490-495,506-532
+internal/fctemplate/builder_test.go
+  s_55f820eac73eac::t_6b87bb3e225fbf 5,7-12,14,16-18,33,36-38,40,134-159,173-377
+internal/fctemplate/manifest.go
+  s_55f820eac73eac::t_1ea34bd94989ce 7,101-105,107,129-136,147-149,167-170,184,197-208
+internal/fctemplate/manifest_test.go
+  s_55f820eac73eac::t_0b1fa3dd5d5355 4,44
+internal/fctemplate/recipe.go
+  s_55f820eac73eac::t_2b4ad2469d4373 1-163
+internal/nodeagent/agent.go
+  s_55f820eac73eac::t_0354bc1b4f9828 13,22,68-81,125-135,166-167,171-178,214-216,424-427,429,579-584
+internal/nodeagent/client.go
+  s_55f820eac73eac::t_139cfd6e971c47 36-37
+internal/nodeagent/config.go
+  s_55f820eac73eac::t_cfb1bdc86ad089 12,32-54
+internal/nodeagent/config_fields.go
+  s_55f820eac73eac::t_eadbb1580c6b88 9-10,114-125
+internal/nodeagent/executor.go
+  s_55f820eac73eac::t_70f490289a46dd 105-110
+internal/nodeagent/methods.go
+  s_55f820eac73eac::t_df2f2e19bd2b72 175-191
+internal/nodeagent/placement.go
+  s_55f820eac73eac::t_913e75f109de21 304,334,342-346,348-349,358-359,362,419-424
+internal/nodeagent/template_sync.go
+  s_55f820eac73eac::t_b22dbf397c43a5 1-299
+internal/nodeagent/template_sync_test.go
+  s_55f820eac73eac::t_9bbdf9ca32b9cb 1-489
+internal/nodeagent/templates.go
+  s_55f820eac73eac::t_828ee134760703 71-83,88-92,121-128,130,140,154-156,158,162-170
+internal/nodeagent/wire.go
+  s_55f820eac73eac::t_01182b9b09db43 130,157-159,161-164,256
+internal/server/config.go
+  s_55f820eac73eac::t_98825a0e14282a 8,37
+internal/server/config_fields.go
+  s_55f820eac73eac::t_acf34ba7ca0e45 14,50-56
+internal/server/e2b_compat.go
+  s_55f820eac73eac::t_e748c413087aa5 315,591-600,611-615,645-651,653
+internal/server/execution.go
+  s_55f820eac73eac::t_e74c0295d7ad55 73,118,151-169,562-563,567,569-578
+internal/server/nodes.go
+  s_55f820eac73eac::t_e357631c12f9db 104-107,289-290,293,296-301
+internal/server/server.go
+  s_55f820eac73eac::t_2ea1f8f4aa6dd6 32,42-43,45-52,109-112,142,175,196-198,207,466-474
+internal/server/templates_v3.go
+  s_55f820eac73eac::t_c24707463d5894 1-420
+internal/server/templates_v3_test.go
+  s_55f820eac73eac::t_22aade410d3fbd 1-394
+internal/templatebuild/builder.go
+  s_55f820eac73eac::t_0764a951591fa1 1-220
+internal/templatebuild/builder_test.go
+  s_55f820eac73eac::t_6869903a2fac63 1-66
+internal/templatebuild/bundle.go
+  s_55f820eac73eac::t_bfaa1853ea79f2 1-368
+internal/templatebuild/bundle_test.go
+  s_55f820eac73eac::t_18a4fe97841b91 1-333
+internal/templatebuild/manager.go
+  s_55f820eac73eac::t_d167c525cfa229 1-409
+internal/templatebuild/manager_test.go
+  s_55f820eac73eac::t_f56a28956dabb4 1-502
+internal/templatebuild/store.go
+  s_55f820eac73eac::t_3f16dcb494dbca 1-290
+internal/templatebuild/store_filesystem.go
+  s_55f820eac73eac::t_84fa9e9fdf9400 1-107
+internal/templatebuild/store_s3.go
+  s_55f820eac73eac::t_96493b53f2cfb2 1-304
+internal/templatebuild/store_test.go
+  s_55f820eac73eac::t_3e4e65b625bc59 1-553
+internal/templatebuild/types.go
+  s_55f820eac73eac::t_e4526597155eff 1-101
+internal/templatebuild/validation.go
+  s_55f820eac73eac::t_cfff8a0be469f8 1-289
+internal/templatebuild/validation_test.go
+  s_55f820eac73eac::t_fb9baf1ed84b11 1-115
+internal/worker/fc_engine.go
+  s_55f820eac73eac::t_83dd73deb61ee4 79-84,122-124,126-133,136-144,146-147,149-155,159,161-163,183,186-189,760,762-765,767-769
+internal/worker/fc_template_dynamic.go
+  s_55f820eac73eac::t_be78e04d069fd9 1-164
+internal/worker/fc_template_dynamic_test.go
+  s_55f820eac73eac::t_289aa0aa808abe 1-128,162-275
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "53b44a036c22f18fcfc01a68ffb700c8918ff86f",
+  "prompts": {},
+  "sessions": {
+    "s_55f820eac73eac": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "fb2c5785-4865-4fcf-be5d-caed8ca58213",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
