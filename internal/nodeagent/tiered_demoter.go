@@ -1,0 +1,650 @@
+package nodeagent
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// DemotionTier is a stable suspension phase, not a pending transition.
+type DemotionTier string
+
+const (
+	DemotionTierPaused           DemotionTier = "paused"            // Resident, no disk I/O, ~30 ms wake.
+	DemotionTierHibernated       DemotionTier = "hibernated"        // Local diff, no RAM or KVM slot, ~250 ms wake.
+	DemotionTierRemoteHibernated DemotionTier = "remote-hibernated" // S3 manifest v2.
+)
+
+// PressureState describes the most recent sample, including hysteresis.
+type PressureState string
+
+const (
+	PressureStateNormal          PressureState = "normal"
+	PressureStateTier1Active     PressureState = "tier1_active"
+	PressureStateTier2Active     PressureState = "tier2_active"
+	PressureStateTier1And2Active PressureState = "tier1_and_tier2_active"
+	PressureStateEmergency       PressureState = "emergency"
+)
+
+// DefaultTier1MaxIdleDuration is an opt-in cap for resident autoPause leases.
+const DefaultTier1MaxIdleDuration = 15 * time.Minute
+
+// TieredDemoterConfig uses percentages in [0, 100]. Zero selects the default,
+// except that a zero MaxIdleDuration disables dwell-only demotion for that tier.
+type TieredDemoterConfig struct {
+	SweepInterval          time.Duration
+	Tier1HighRAMPercent    float64
+	Tier1LowRAMPercent     float64
+	Tier1HighSlotPercent   float64
+	Tier1LowSlotPercent    float64
+	Tier1MaxIdleDuration   time.Duration
+	Tier2HighCachePercent  float64
+	Tier2LowCachePercent   float64
+	Tier2MaxIdleDuration   time.Duration
+	EmergencyRAMPercent    float64
+	EmergencySlotPercent   float64
+	EmergencyCachePercent  float64
+	MinIdleBeforeDemote    time.Duration
+	MaxConcurrentDemotions int
+	FailureCooldown        time.Duration
+	DemotionTimeout        time.Duration
+	Now                    func() time.Time
+}
+
+func (c *TieredDemoterConfig) normalize() error {
+	if c.SweepInterval < 0 || c.Tier1MaxIdleDuration < 0 || c.Tier2MaxIdleDuration < 0 ||
+		c.MinIdleBeforeDemote < 0 || c.FailureCooldown < 0 || c.DemotionTimeout < 0 {
+		return errors.New("tiered demoter: durations cannot be negative")
+	}
+	if c.MaxConcurrentDemotions < 0 {
+		return errors.New("tiered demoter: MaxConcurrentDemotions cannot be negative")
+	}
+	c.SweepInterval = cmp.Or(c.SweepInterval, 5*time.Second)
+	c.MinIdleBeforeDemote = cmp.Or(c.MinIdleBeforeDemote, 10*time.Second)
+	c.MaxConcurrentDemotions = min(cmp.Or(c.MaxConcurrentDemotions, 2), 4)
+	c.FailureCooldown = cmp.Or(c.FailureCooldown, time.Minute)
+	c.DemotionTimeout = cmp.Or(c.DemotionTimeout, 2*time.Minute)
+	if c.Now == nil {
+		c.Now = time.Now
+	}
+
+	c.Tier1LowRAMPercent = cmp.Or(c.Tier1LowRAMPercent, 60)
+	c.Tier1HighRAMPercent = cmp.Or(c.Tier1HighRAMPercent, 70)
+	c.Tier1LowSlotPercent = cmp.Or(c.Tier1LowSlotPercent, 60)
+	c.Tier1HighSlotPercent = cmp.Or(c.Tier1HighSlotPercent, 70)
+	c.Tier2LowCachePercent = cmp.Or(c.Tier2LowCachePercent, 65)
+	c.Tier2HighCachePercent = cmp.Or(c.Tier2HighCachePercent, 75)
+	for _, w := range []struct {
+		resource  string
+		low, high float64
+		emergency *float64
+	}{
+		{"RAM", c.Tier1LowRAMPercent, c.Tier1HighRAMPercent, &c.EmergencyRAMPercent},
+		{"VM slots", c.Tier1LowSlotPercent, c.Tier1HighSlotPercent, &c.EmergencySlotPercent},
+		{"local cache", c.Tier2LowCachePercent, c.Tier2HighCachePercent, &c.EmergencyCachePercent},
+	} {
+		// Positive comparisons also reject NaN. Only the computed default can
+		// coincide with a high watermark of 100%.
+		if !(0 <= w.low && w.low < w.high && w.high <= 100) {
+			return fmt.Errorf("tiered demoter: %s requires 0 <= low < high <= 100", w.resource)
+		}
+		if *w.emergency == 0 {
+			*w.emergency = min(100, max(92, w.high+5))
+		} else if !(w.high < *w.emergency && *w.emergency <= 100) {
+			return fmt.Errorf("tiered demoter: %s requires high < emergency <= 100", w.resource)
+		}
+	}
+	return nil
+}
+
+// NodePressureSnapshot reports utilization as percentages, not fractions.
+type NodePressureSnapshot struct {
+	RAMUtilization            float64
+	ActiveVMSlotsUtilization  float64
+	LocalCacheUtilization     float64
+	RemoteStoreAvailable      bool
+	ForegroundCreatesInFlight int
+}
+
+// DemotionCandidate describes a paused or locally hibernated sandbox. A zero
+// IdleDuration falls back to time since LastActiveAt when available.
+type DemotionCandidate struct {
+	SandboxID          string
+	Tier               DemotionTier
+	IdleDuration       time.Duration
+	LastActiveAt       time.Time
+	RSSMiB             int64
+	LocalDiskMiB       int64
+	Waking             bool
+	ForegroundTargeted bool
+}
+
+// DemotionExecutor owns the node's authoritative transition lock and native
+// suspension operations. ListCandidates returns one entry per sandbox. A list
+// is advisory: TryBeginTransition must refuse a busy or waking sandbox. The
+// executor must support concurrent calls and honor context cancellation.
+type DemotionExecutor interface {
+	PressureSnapshot(ctx context.Context) (NodePressureSnapshot, error)
+	ListCandidates(ctx context.Context) ([]DemotionCandidate, error)
+	TryBeginTransition(sandboxID string) (release func(), ok bool)
+	DemoteToTier2(ctx context.Context, sandboxID string) error
+	DemoteToTier3(ctx context.Context, sandboxID string) error
+}
+
+// DemoterMetrics is a point-in-time snapshot. Counters are cumulative.
+type DemoterMetrics struct {
+	Tier1ToTier2Success  uint64
+	Tier1ToTier2Failed   uint64
+	Tier2ToTier3Success  uint64
+	Tier2ToTier3Failed   uint64
+	YieldedToForeground  uint64
+	SkippedWaking        uint64
+	CurrentPressureState PressureState
+	LastSweepAt          time.Time
+}
+
+var (
+	errDemoterStopped = errors.New("tiered demoter stopped")
+	errDemotionWake   = errors.New("demotion preempted by traffic wake")
+)
+
+// TieredDemoter moves idle sandboxes one tier at a time. It can be swept
+// manually without starting the periodic loop. Stop is terminal.
+type TieredDemoter struct {
+	cfg      TieredDemoterConfig
+	executor DemotionExecutor
+
+	// Only the sweep holding the gate updates policy, cooldowns and metrics.
+	// Workers return their outcomes to it; scrapes read immutable snapshots.
+	gate          chan struct{}
+	pressure      demotionPressure
+	cooldownUntil map[string]time.Time
+	metrics       atomic.Pointer[DemoterMetrics]
+
+	mu          sync.Mutex // lifecycle and per-sandbox admission, never held across executor calls
+	wg          sync.WaitGroup
+	stopped     bool
+	cancelLoop  context.CancelFunc
+	cancelSweep context.CancelFunc
+	flights     map[string]*demotionFlight
+	wakeWaiters map[string]int
+}
+
+// NewTieredDemoter validates and copies cfg without starting any goroutines.
+func NewTieredDemoter(cfg TieredDemoterConfig, executor DemotionExecutor) (*TieredDemoter, error) {
+	if executor == nil {
+		return nil, errors.New("tiered demoter requires an executor")
+	}
+	if err := cfg.normalize(); err != nil {
+		return nil, err
+	}
+	d := &TieredDemoter{
+		cfg:           cfg,
+		executor:      executor,
+		gate:          make(chan struct{}, 1),
+		cooldownUntil: make(map[string]time.Time),
+		flights:       make(map[string]*demotionFlight),
+		wakeWaiters:   make(map[string]int),
+	}
+	d.metrics.Store(&DemoterMetrics{CurrentPressureState: PressureStateNormal})
+	return d, nil
+}
+
+// Metrics returns a consistent snapshot without taking the admission lock.
+func (d *TieredDemoter) Metrics() DemoterMetrics { return *d.metrics.Load() }
+
+func (d *TieredDemoter) publish(m *DemoterMetrics) {
+	if *m != d.Metrics() {
+		snapshot := *m
+		d.metrics.Store(&snapshot)
+	}
+}
+
+// Start runs a sweep on each tick until ctx is canceled or Stop is called.
+// Repeated calls while running leave the original loop and context in place.
+func (d *TieredDemoter) Start(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("tiered demoter: nil start context")
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.stopped {
+		return errDemoterStopped
+	}
+	if d.cancelLoop != nil {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	d.cancelLoop = cancel
+	d.wg.Go(func() {
+		defer func() {
+			cancel()
+			d.mu.Lock()
+			d.cancelLoop = nil
+			d.mu.Unlock()
+		}()
+		ticker := time.NewTicker(d.cfg.SweepInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				// A failed observation aborts this sweep, not the loop.
+				_ = d.Sweep(ctx)
+			}
+		}
+	})
+	return nil
+}
+
+// Stop cancels and joins the periodic loop and any manual sweep, including
+// workers still unwinding their executor locks. Concurrent callers all wait.
+func (d *TieredDemoter) Stop() {
+	d.mu.Lock()
+	d.stopped = true
+	loop, sweep := d.cancelLoop, d.cancelSweep
+	d.mu.Unlock()
+	if loop != nil {
+		loop()
+	}
+	if sweep != nil {
+		sweep()
+	}
+	d.wg.Wait()
+}
+
+// Sweep runs one serialized pass. Observation errors are returned to the
+// caller; individual demotion failures are counted and backed off instead.
+func (d *TieredDemoter) Sweep(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("tiered demoter: nil sweep context")
+	}
+	select {
+	case d.gate <- struct{}{}:
+		defer func() { <-d.gate }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	d.mu.Lock()
+	if d.stopped {
+		d.mu.Unlock()
+		return errDemoterStopped
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	d.cancelSweep = cancel
+	d.wg.Add(1)
+	d.mu.Unlock()
+	defer func() {
+		cancel()
+		d.mu.Lock()
+		d.cancelSweep = nil
+		d.mu.Unlock()
+		d.wg.Done()
+	}()
+
+	now := d.cfg.Now()
+	for id, until := range d.cooldownUntil {
+		if !now.Before(until) {
+			delete(d.cooldownUntil, id)
+		}
+	}
+	m := d.Metrics()
+	m.LastSweepAt = now
+	defer d.publish(&m)
+	if err := d.sample(ctx, &m); err != nil {
+		return err
+	}
+	p := &d.pressure
+	if !p.tier1Active && d.cfg.Tier1MaxIdleDuration == 0 &&
+		!p.tier2Active && (!p.remote || d.cfg.Tier2MaxIdleDuration == 0) {
+		return nil
+	}
+	candidates, err := d.executor.ListCandidates(ctx)
+	if err != nil {
+		return err
+	}
+	queue := d.rank(candidates, now, &m)
+	if len(queue) > 0 {
+		if err := d.dispatch(ctx, queue, &m); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+type demotionPressure struct {
+	tier1Active, tier2Active       bool
+	tier1Emergency, tier2Emergency bool
+	remote, foreground             bool
+}
+
+func (d *TieredDemoter) sample(ctx context.Context, m *DemoterMetrics) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s, err := d.executor.PressureSnapshot(ctx)
+	if err != nil {
+		return err
+	}
+	p, c := &d.pressure, &d.cfg
+	p.remote = s.RemoteStoreAvailable
+	p.foreground = s.ForegroundCreatesInFlight > 0
+	// RAM and VM slots share a latch: either can enter, both must clear.
+	if s.RAMUtilization >= c.Tier1HighRAMPercent || s.ActiveVMSlotsUtilization >= c.Tier1HighSlotPercent {
+		p.tier1Active = true
+	} else if s.RAMUtilization <= c.Tier1LowRAMPercent && s.ActiveVMSlotsUtilization <= c.Tier1LowSlotPercent {
+		p.tier1Active = false
+	}
+	if !p.remote || s.LocalCacheUtilization <= c.Tier2LowCachePercent {
+		p.tier2Active = false
+	} else if s.LocalCacheUtilization >= c.Tier2HighCachePercent {
+		p.tier2Active = true
+	}
+	p.tier1Emergency = s.RAMUtilization >= c.EmergencyRAMPercent || s.ActiveVMSlotsUtilization >= c.EmergencySlotPercent
+	p.tier2Emergency = p.remote && s.LocalCacheUtilization >= c.EmergencyCachePercent
+	switch {
+	case p.tier1Emergency || p.tier2Emergency:
+		m.CurrentPressureState = PressureStateEmergency
+	case p.tier1Active && p.tier2Active:
+		m.CurrentPressureState = PressureStateTier1And2Active
+	case p.tier1Active:
+		m.CurrentPressureState = PressureStateTier1Active
+	case p.tier2Active:
+		m.CurrentPressureState = PressureStateTier2Active
+	default:
+		m.CurrentPressureState = PressureStateNormal
+	}
+	d.publish(m)
+	return ctx.Err()
+}
+
+type scoredDemotion struct {
+	id    string
+	tier  DemotionTier
+	idle  time.Duration
+	score float64
+	dwell bool
+}
+
+func (d *TieredDemoter) rank(candidates []DemotionCandidate, now time.Time, m *DemoterMetrics) []scoredDemotion {
+	var queue []scoredDemotion
+	for _, c := range candidates {
+		if c.SandboxID == "" {
+			continue
+		}
+		if c.Waking || c.ForegroundTargeted {
+			m.SkippedWaking++
+			continue
+		}
+		idle := c.IdleDuration
+		if idle == 0 && !c.LastActiveAt.IsZero() {
+			idle = now.Sub(c.LastActiveAt)
+		}
+		if idle < d.cfg.MinIdleBeforeDemote || now.Before(d.cooldownUntil[c.SandboxID]) {
+			continue
+		}
+		var weight int64
+		var limit time.Duration
+		var active bool
+		switch c.Tier {
+		case DemotionTierPaused:
+			weight, limit, active = max(c.RSSMiB, 16), d.cfg.Tier1MaxIdleDuration, d.pressure.tier1Active
+		case DemotionTierHibernated:
+			if !d.pressure.remote {
+				continue
+			}
+			weight, limit, active = max(c.LocalDiskMiB, 1), d.cfg.Tier2MaxIdleDuration, d.pressure.tier2Active
+		default:
+			continue
+		}
+		dwell := limit > 0 && idle >= limit
+		if active || dwell {
+			queue = append(queue, scoredDemotion{c.SandboxID, c.Tier, idle, idle.Seconds() * float64(weight), dwell})
+		}
+	}
+	slices.SortFunc(queue, func(a, b scoredDemotion) int {
+		if a.tier != b.tier {
+			if a.tier == DemotionTierPaused {
+				return -1
+			}
+			return 1
+		}
+		if n := cmp.Compare(b.score, a.score); n != 0 {
+			return n
+		}
+		if n := cmp.Compare(b.idle, a.idle); n != 0 {
+			return n
+		}
+		return cmp.Compare(a.id, b.id)
+	})
+	return queue
+}
+
+// Wait for capacity *before* sampling again. A slot freed by a demotion is
+// not permission to start another one using the old pressure reading.
+func (d *TieredDemoter) dispatch(ctx context.Context, queue []scoredDemotion, m *DemoterMetrics) error {
+	finished := make(chan demotionResult, d.cfg.MaxConcurrentDemotions)
+	running := 0
+	collect := func() {
+		r := <-finished
+		running--
+		d.account(m, r)
+		d.publish(m)
+	}
+	defer func() {
+		for running > 0 {
+			collect()
+		}
+	}()
+
+	var yielded DemotionTier
+	resample := false
+	for _, job := range queue {
+		if job.tier == yielded {
+			continue
+		}
+		if running == cap(finished) {
+			collect()
+		}
+		if resample {
+			if err := d.sample(ctx, m); err != nil {
+				return err
+			}
+			resample = false
+		}
+		p := &d.pressure
+		active, emergency := p.tier1Active, p.tier1Emergency
+		if job.tier == DemotionTierHibernated {
+			if !p.remote {
+				continue
+			}
+			active, emergency = p.tier2Active, p.tier2Emergency
+		}
+		if !active && !job.dwell {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		d.mu.Lock()
+		flight := d.flights[job.id]
+		switch {
+		case d.wakeWaiters[job.id] > 0 || (flight != nil && flight.cancel == nil):
+			d.mu.Unlock()
+			m.SkippedWaking++
+			continue
+		case flight != nil:
+			d.mu.Unlock()
+			continue
+		case p.foreground && !emergency:
+			d.mu.Unlock()
+			yielded = job.tier
+			m.YieldedToForeground++
+			continue
+		}
+		wakeCtx, cancel := context.WithCancelCause(ctx)
+		d.flights[job.id] = &demotionFlight{done: make(chan struct{}), cancel: cancel}
+		d.mu.Unlock()
+
+		d.publish(m)
+		running++
+		go func() { finished <- d.demote(wakeCtx, job) }()
+		resample = true
+	}
+	return nil
+}
+
+type demotionOutcome uint8
+
+const (
+	demotionCanceled demotionOutcome = iota
+	demotionSkipped
+	demotionSucceeded
+	demotionFailed
+)
+
+type demotionResult struct {
+	id      string
+	tier    DemotionTier
+	outcome demotionOutcome
+	retryAt time.Time
+}
+
+func (d *TieredDemoter) demote(ctx context.Context, job scoredDemotion) demotionResult {
+	defer d.endTransition(job.id)
+	r := demotionResult{id: job.id, tier: job.tier}
+	release, ok := d.executor.TryBeginTransition(job.id)
+	if !ok {
+		r.outcome = demotionSkipped
+		return r
+	}
+	defer release()
+	// The wake canceler was registered before executor admission. Check it
+	// again here so a wake during admission never reaches native suspension.
+	call, cancel := context.WithTimeout(ctx, d.cfg.DemotionTimeout)
+	defer cancel()
+	err := call.Err()
+	if err == nil {
+		if job.tier == DemotionTierPaused {
+			err = d.executor.DemoteToTier2(call, job.id)
+		} else {
+			err = d.executor.DemoteToTier3(call, job.id)
+		}
+	}
+	switch {
+	case err == nil:
+		r.outcome = demotionSucceeded
+	case context.Cause(ctx) == errDemotionWake:
+		r.outcome = demotionSkipped
+	case ctx.Err() != nil:
+		r.outcome = demotionCanceled
+	default:
+		// A timeout of the call itself is a failure, unlike cancellation
+		// of the enclosing sweep or a wake preemption.
+		r.outcome = demotionFailed
+		r.retryAt = d.cfg.Now().Add(d.cfg.FailureCooldown)
+	}
+	return r
+}
+
+func (d *TieredDemoter) account(m *DemoterMetrics, r demotionResult) {
+	switch r.outcome {
+	case demotionSucceeded:
+		delete(d.cooldownUntil, r.id)
+		if r.tier == DemotionTierPaused {
+			m.Tier1ToTier2Success++
+		} else {
+			m.Tier2ToTier3Success++
+		}
+	case demotionSkipped:
+		m.SkippedWaking++
+	case demotionFailed:
+		d.cooldownUntil[r.id] = r.retryAt
+		if r.tier == DemotionTierPaused {
+			m.Tier1ToTier2Failed++
+		} else {
+			m.Tier2ToTier3Failed++
+		}
+	}
+}
+
+type demotionFlight struct {
+	done   chan struct{}
+	cancel context.CancelCauseFunc // nil for an external transition or wake guard
+}
+
+// TryBeginTransition reserves a sandbox for an external transition without
+// waiting. On success the caller owns the guard until the idempotent release.
+func (d *TieredDemoter) TryBeginTransition(sandboxID string) (release func(), ok bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.flights[sandboxID] != nil || d.wakeWaiters[sandboxID] > 0 {
+		return nil, false
+	}
+	return d.guardLocked(sandboxID), true
+}
+
+func (d *TieredDemoter) guardLocked(id string) func() {
+	d.flights[id] = &demotionFlight{done: make(chan struct{})}
+	return sync.OnceFunc(func() { d.endTransition(id) })
+}
+
+func (d *TieredDemoter) endTransition(id string) {
+	d.mu.Lock()
+	f := d.flights[id]
+	delete(d.flights, id)
+	close(f.done)
+	d.mu.Unlock()
+	if f.cancel != nil {
+		f.cancel(nil)
+	}
+}
+
+// NotifyWake signals authenticated traffic without waiting for a demotion to
+// unwind. Use PreemptForWake to also exclude demotions throughout the wake.
+func (d *TieredDemoter) NotifyWake(sandboxID string) {
+	d.mu.Lock()
+	f := d.flights[sandboxID]
+	d.mu.Unlock()
+	if f != nil && f.cancel != nil {
+		f.cancel(errDemotionWake)
+	}
+}
+
+// PreemptForWake cancels any demotion and waits for both transition locks to
+// be released. Waiters reserve priority across the handoff: a new demotion
+// cannot slip in between the old flight ending and the wake guard starting.
+func (d *TieredDemoter) PreemptForWake(ctx context.Context, sandboxID string) (release func(), err error) {
+	if ctx == nil {
+		return nil, errors.New("tiered demoter: nil wake context")
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for ctx.Err() == nil {
+		f := d.flights[sandboxID]
+		if f == nil {
+			return d.guardLocked(sandboxID), nil
+		}
+		d.wakeWaiters[sandboxID]++
+		d.mu.Unlock()
+		if f.cancel != nil {
+			f.cancel(errDemotionWake)
+		}
+		select {
+		case <-f.done:
+		case <-ctx.Done():
+		}
+		d.mu.Lock()
+		d.wakeWaiters[sandboxID]--
+		if d.wakeWaiters[sandboxID] == 0 {
+			delete(d.wakeWaiters, sandboxID)
+		}
+	}
+	return nil, ctx.Err()
+}
