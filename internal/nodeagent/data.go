@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"strconv"
 )
 
@@ -55,7 +56,7 @@ func (a *Agent) gateLocked(id, token string, owner core.ExecutionOwner, envdHeal
 	if a.closed {
 		return core.Instance{}, &guestproxy.Error{Status: 503, Message: "execution node unavailable"}
 	}
-	i, phase, err := a.journal.instance(id)
+	i, phase, err := a.journal.cachedInstance(id)
 	if err != nil || i.Owner.NodeID != owner.NodeID || i.Owner.Incarnation != owner.Incarnation || i.Owner.Generation == 0 || (owner.Generation != 0 && i.Owner.Generation != owner.Generation) || !guestproxy.MatchToken(i.AccessToken, token) {
 		return core.Instance{}, &guestproxy.Error{Status: 401, Message: "invalid sandbox credentials"}
 	}
@@ -127,6 +128,81 @@ type localDataTransport struct {
 	target    url.URL
 }
 
+func (t *localDataTransport) validateTargetLocked(selected guestproxy.Request, envdHealth bool) (core.Instance, error) {
+	i, e := t.agent.gateLocked(selected.ID, selected.Token, t.owner, envdHealth)
+	if e != nil {
+		return core.Instance{}, e
+	}
+	if i.Owner != t.owner {
+		return core.Instance{}, &guestproxy.Error{Status: 401, Message: "invalid sandbox credentials"}
+	}
+	if selected.ID != t.id || selected.GuestPort != t.guestPort || t.target.Scheme != "http" {
+		return core.Instance{}, errors.New("execution target changed")
+	}
+	host, e := t.agent.guestTargetHostLocked(i, selected.GuestPort)
+	if e != nil {
+		return core.Instance{}, e
+	}
+	if t.target.Host != host {
+		return core.Instance{}, errors.New("execution target changed")
+	}
+	return i, nil
+}
+
+func (t *localDataTransport) registerStream(ctx context.Context, selected guestproxy.Request, envdHealth bool) (context.Context, func(), error) {
+	a := t.agent
+	var preparedTimer *os.File
+	var preparedDeadline dataStreamDeadline
+	for attempts := 0; ; attempts++ {
+		// A prepared timer conveys no authority. Repeat every check after
+		// opening it, and attach under the same lock as the final gate.
+		a.mu.Lock()
+		i, err := t.validateTargetLocked(selected, envdHealth)
+		var grant dataStreamGrant
+		if err == nil {
+			grant, err = a.dataStreamGrantLocked(ctx, i)
+		}
+		if err != nil {
+			a.mu.Unlock()
+			if preparedTimer != nil {
+				_ = preparedTimer.Close()
+			}
+			return nil, nil, err
+		}
+
+		group, stale := a.dataStreamGroupLocked(i.ID, grant)
+		if group == nil && preparedTimer != nil && preparedDeadline == grant.deadline {
+			group = a.installDataStreamGroupLocked(i.ID, grant, preparedTimer)
+			preparedTimer = nil
+		}
+		var streamCtx context.Context
+		var finish func()
+		if group != nil {
+			streamCtx, finish = a.attachDataStreamLocked(ctx, i.ID, group)
+		} else if attempts == 2 {
+			// Two successive extensions raced preparation. Make progress
+			// under the lock using the same path as broker admission.
+			streamCtx, finish, err = a.registerDataStreamLocked(ctx, i)
+		}
+		a.mu.Unlock()
+
+		if stale != nil {
+			stale.close(errDataStreamRevoked)
+		}
+		if preparedTimer != nil {
+			_ = preparedTimer.Close()
+		}
+		if finish != nil || err != nil {
+			return streamCtx, finish, err
+		}
+		preparedDeadline = grant.deadline
+		preparedTimer, err = openDataStreamTimer(preparedDeadline)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+}
+
 func (t *localDataTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r.URL.Scheme != t.target.Scheme || r.URL.Host != t.target.Host {
 		return nil, errors.New("invalid execution target")
@@ -140,31 +216,7 @@ func (t *localDataTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 		return nil, e
 	}
 	envdHealth := r.Method == http.MethodGet && selected.GuestPort == core.EnvdPort && selected.Path == "/health"
-	t.agent.mu.Lock()
-	i, e := t.agent.gateLocked(selected.ID, selected.Token, t.owner, envdHealth)
-	if e != nil {
-		t.agent.mu.Unlock()
-		return nil, e
-	}
-	if i.Owner != t.owner {
-		t.agent.mu.Unlock()
-		return nil, &guestproxy.Error{Status: 401, Message: "invalid sandbox credentials"}
-	}
-	if selected.ID != t.id || selected.GuestPort != t.guestPort || t.target.Scheme != "http" {
-		t.agent.mu.Unlock()
-		return nil, errors.New("execution target changed")
-	}
-	host, e := t.agent.guestTargetHostLocked(i, selected.GuestPort)
-	if e != nil {
-		t.agent.mu.Unlock()
-		return nil, e
-	}
-	if t.target.Host != host {
-		t.agent.mu.Unlock()
-		return nil, errors.New("execution target changed")
-	}
-	ctx, finishStream, err := t.agent.registerDataStreamLocked(r.Context(), i)
-	t.agent.mu.Unlock()
+	ctx, finishStream, err := t.registerStream(r.Context(), selected, envdHealth)
 	if err != nil {
 		return nil, err
 	}
@@ -207,7 +259,7 @@ func (t *localDataTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 		out.Header.Del(key)
 	}
 	if selected.GuestPort == core.EnvdPort {
-		out.Header.Set("X-Access-Token", i.AccessToken)
+		out.Header.Set("X-Access-Token", selected.Token)
 	}
 	response, err := t.agent.guestTransport.RoundTripFor(t.id, out)
 	if err != nil {

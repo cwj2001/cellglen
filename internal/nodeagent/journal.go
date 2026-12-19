@@ -1,15 +1,17 @@
 package nodeagent
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/worker"
-	_ "github.com/mattn/go-sqlite3"
+	"github.com/mattn/go-sqlite3"
 	"golang.org/x/sys/unix"
 	"io"
 	"net/url"
@@ -18,6 +20,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 )
 
 type journal struct {
@@ -27,6 +30,62 @@ type journal struct {
 	// Allows a journal-driver fault to report a lost commit acknowledgement.
 	// Production uses sql.Tx.Commit directly.
 	commitAdmission func(*sql.Tx) error
+
+	// Leaf lock: Agent.mu -> SQLite connection -> cacheMu. Never enter
+	// SQLite or take Agent.mu while holding cacheMu.
+	cacheMu     sync.RWMutex
+	cacheClosed bool
+	cacheGen    uint64
+	byID        map[string]cachedInstanceEntry
+	idByRowID   map[int64]string
+}
+
+type cachedInstanceEntry struct {
+	rowid int64
+	inst  core.Instance
+	phase string
+}
+
+// Each journal owns its hooks, including on replacement connections.
+type journalConnector struct {
+	driver *sqlite3.SQLiteDriver
+	dsn    string
+}
+
+func (c *journalConnector) Connect(context.Context) (driver.Conn, error) {
+	return c.driver.Open(c.dsn)
+}
+
+func (c *journalConnector) Driver() driver.Driver { return c.driver }
+
+func (j *journal) connectHook(conn *sqlite3.SQLiteConn) error {
+	j.cacheMu.Lock()
+	j.resetInstanceCache()
+	j.cacheMu.Unlock()
+	conn.RegisterUpdateHook(func(op int, _ string, table string, rowid int64) {
+		if table != "bindings" {
+			return
+		}
+		j.cacheMu.Lock()
+		defer j.cacheMu.Unlock()
+		// Invalidate before commit. A rollback just costs another miss.
+		j.cacheGen++
+		switch op {
+		case sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE, sqlite3.SQLITE_INSERT:
+			if id, ok := j.idByRowID[rowid]; ok {
+				delete(j.byID, id)
+				delete(j.idByRowID, rowid)
+			}
+		}
+	})
+	return nil
+}
+
+// Caller holds cacheMu exclusively.
+func (j *journal) resetInstanceCache() {
+	j.cacheGen++
+	clear(j.byID)
+	clear(j.idByRowID)
 }
 
 // Journal custody binds the node's configured execution profile.
@@ -103,14 +162,16 @@ func openJournal(c Config, pool string) (*journal, error) {
 		return fail(e)
 	}
 	u := url.URL{Scheme: "file", Path: path}
-	db, e := sql.Open("sqlite3", u.String()+"?_journal_mode=WAL&_synchronous=FULL&_foreign_keys=on&_busy_timeout=10000&_txlock=immediate")
-	if e != nil {
-		return fail(errors.New("cannot open agent journal"))
-	}
+	j := &journal{lock: lock}
+	db := sql.OpenDB(&journalConnector{
+		driver: &sqlite3.SQLiteDriver{ConnectHook: j.connectHook},
+		dsn:    u.String() + "?_journal_mode=WAL&_synchronous=FULL&_foreign_keys=on&_busy_timeout=10000&_txlock=immediate",
+	})
 	db.SetMaxOpenConns(1)
+	j.db = db
 	abort := func() (*journal, error) {
-		db.Close()
-		return fail(errors.New("agent journal unavailable or identity changed"))
+		j.close()
+		return nil, errors.New("agent journal unavailable or identity changed")
 	}
 	if initializeCheckpointJournal(db) != nil {
 		return abort()
@@ -165,9 +226,17 @@ func openJournal(c Config, pool string) (*journal, error) {
 			return abort()
 		}
 	}
-	return &journal{db: db, lock: lock, incarnation: inc}, nil
+	j.incarnation = inc
+	return j, nil
 }
-func (j *journal) close() error { return errors.Join(j.db.Close(), j.lock.Close()) }
+
+func (j *journal) close() error {
+	j.cacheMu.Lock()
+	j.cacheClosed = true
+	j.resetInstanceCache()
+	j.cacheMu.Unlock()
+	return errors.Join(j.db.Close(), j.lock.Close())
+}
 
 func journalCustodyFor(c Config, pool string) journalCustody {
 	execution := c.Worker
@@ -199,6 +268,55 @@ func (j *journal) instance(id string) (core.Instance, string, error) {
 	}
 	return i.core(), p, e
 }
+
+// cachedInstance returns a read-only instance. Callers must not mutate its
+// slices or maps, including those nested in its egress policy.
+func (j *journal) cachedInstance(id string) (core.Instance, string, error) {
+	j.cacheMu.RLock()
+	if j.cacheClosed {
+		j.cacheMu.RUnlock()
+		return core.Instance{}, "", ErrClosed
+	}
+	if entry, ok := j.byID[id]; ok {
+		j.cacheMu.RUnlock()
+		return entry.inst, entry.phase, nil
+	}
+	gen := j.cacheGen
+	j.cacheMu.RUnlock()
+
+	var rowid int64
+	var payload []byte
+	var phase string
+	if err := j.db.QueryRow("SELECT rowid, payload, phase FROM bindings WHERE id=? AND kind='instance'", id).Scan(&rowid, &payload, &phase); err != nil {
+		return core.Instance{}, "", err
+	}
+	var dto instanceDTO
+	if err := json.Unmarshal(payload, &dto); err != nil {
+		return core.Instance{}, phase, err
+	}
+	inst := dto.core()
+
+	// Scan releases the connection before decoding. A write or reconnect
+	// since the miss must prevent this reader from repopulating stale data.
+	j.cacheMu.Lock()
+	if !j.cacheClosed && j.cacheGen == gen {
+		if j.byID == nil {
+			j.byID = make(map[string]cachedInstanceEntry)
+			j.idByRowID = make(map[int64]string)
+		}
+		if old, ok := j.byID[id]; ok && old.rowid != rowid {
+			delete(j.idByRowID, old.rowid)
+		}
+		if oldID, ok := j.idByRowID[rowid]; ok && oldID != id {
+			delete(j.byID, oldID)
+		}
+		j.byID[id] = cachedInstanceEntry{rowid: rowid, inst: inst, phase: phase}
+		j.idByRowID[rowid] = id
+	}
+	j.cacheMu.Unlock()
+	return inst, phase, nil
+}
+
 func (j *journal) snapshot(id string) (core.Snapshot, string, error) {
 	b, p, e := j.binding(id, "snapshot")
 	var s snapshotDTO

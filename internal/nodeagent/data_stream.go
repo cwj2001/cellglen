@@ -51,45 +51,71 @@ type dataStreamRegistration struct {
 	once   sync.Once
 }
 
-// registerDataStreamLocked follows the final gate and target validation in the
-// same critical section. No transition can slip between admission and custody.
-func (a *Agent) registerDataStreamLocked(ctx context.Context, i core.Instance) (context.Context, func(), error) {
+func (a *Agent) dataStreamGrantLocked(ctx context.Context, i core.Instance) (dataStreamGrant, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return dataStreamGrant{}, err
 	}
 	if err := a.lifeCtx.Err(); err != nil {
-		return nil, nil, err
+		return dataStreamGrant{}, err
 	}
 	deadline, err := a.dataStreamDeadlineLocked(i)
 	if err != nil {
-		return nil, nil, err
+		return dataStreamGrant{}, err
 	}
-	grant := dataStreamGrant{owner: i.Owner, token: i.AccessToken, deadline: deadline}
-	group := a.dataStreams[i.ID]
+	return dataStreamGrant{owner: i.Owner, token: i.AccessToken, deadline: deadline}, nil
+}
+
+// The caller owns closing any unlinked stale group.
+func (a *Agent) dataStreamGroupLocked(id string, grant dataStreamGrant) (live, stale *dataStreamGroup) {
+	group := a.dataStreams[id]
 	if group != nil && (group.grant != grant || group.ctx.Err() != nil) {
-		a.detachDataStreamGroupLocked(i.ID, group, errDataStreamRevoked)
-		group = nil
+		a.unlinkDataStreamGroupLocked(id, group)
+		return nil, group
 	}
-	if group == nil {
-		timer, err := openDataStreamTimer(deadline)
-		if err != nil {
-			return nil, nil, err
-		}
-		groupCtx, cancel := context.WithCancelCause(a.lifeCtx)
-		group = &dataStreamGroup{grant: grant, ctx: groupCtx, cancel: cancel, timer: timer, streams: make(map[*dataStreamRegistration]struct{})}
-		if a.dataStreams == nil {
-			a.dataStreams = make(map[string]*dataStreamGroup)
-		}
-		a.dataStreams[i.ID] = group
-		a.wg.Add(1)
-		go a.waitDataStreamDeadline(i.ID, group)
+	return group, nil
+}
+
+func (a *Agent) installDataStreamGroupLocked(id string, grant dataStreamGrant, timer *os.File) *dataStreamGroup {
+	ctx, cancel := context.WithCancelCause(a.lifeCtx)
+	group := &dataStreamGroup{grant: grant, ctx: ctx, cancel: cancel, timer: timer, streams: make(map[*dataStreamRegistration]struct{})}
+	if a.dataStreams == nil {
+		a.dataStreams = make(map[string]*dataStreamGroup)
 	}
+	a.dataStreams[id] = group
+	a.wg.Add(1)
+	go a.waitDataStreamDeadline(id, group)
+	return group
+}
+
+func (a *Agent) attachDataStreamLocked(ctx context.Context, id string, group *dataStreamGroup) (context.Context, func()) {
 	streamCtx, cancel := context.WithCancelCause(ctx)
-	registration := &dataStreamRegistration{agent: a, id: i.ID, group: group, cancel: cancel}
+	registration := &dataStreamRegistration{agent: a, id: id, group: group, cancel: cancel}
 	registration.stop = context.AfterFunc(group.ctx, func() { cancel(context.Cause(group.ctx)) })
 	group.streams[registration] = struct{}{}
 	a.wg.Add(1)
-	return streamCtx, registration.finish, nil
+	return streamCtx, registration.finish
+}
+
+// registerDataStreamLocked follows the final gate and target validation in the
+// same critical section. No transition can slip between admission and custody.
+func (a *Agent) registerDataStreamLocked(ctx context.Context, i core.Instance) (context.Context, func(), error) {
+	grant, err := a.dataStreamGrantLocked(ctx, i)
+	if err != nil {
+		return nil, nil, err
+	}
+	group, stale := a.dataStreamGroupLocked(i.ID, grant)
+	if stale != nil {
+		stale.close(errDataStreamRevoked)
+	}
+	if group == nil {
+		timer, err := openDataStreamTimer(grant.deadline)
+		if err != nil {
+			return nil, nil, err
+		}
+		group = a.installDataStreamGroupLocked(i.ID, grant, timer)
+	}
+	streamCtx, finish := a.attachDataStreamLocked(ctx, i.ID, group)
+	return streamCtx, finish, nil
 }
 
 func (registration *dataStreamRegistration) finish() {
@@ -97,12 +123,17 @@ func (registration *dataStreamRegistration) finish() {
 		registration.stop()
 		registration.cancel(errDataStreamComplete)
 		a := registration.agent
+		var detached *dataStreamGroup
 		a.mu.Lock()
 		delete(registration.group.streams, registration)
 		if len(registration.group.streams) == 0 {
-			a.detachDataStreamGroupLocked(registration.id, registration.group, errDataStreamComplete)
+			detached = registration.group
+			a.unlinkDataStreamGroupLocked(registration.id, detached)
 		}
 		a.mu.Unlock()
+		if detached != nil {
+			detached.close(errDataStreamComplete)
+		}
 		a.wg.Done()
 	})
 }
@@ -120,12 +151,13 @@ func (a *Agent) waitDataStreamDeadline(id string, group *dataStreamGroup) {
 		group.close(errDataStreamExpired)
 	}
 	cause := context.Cause(group.ctx)
+	if cause == errDataStreamComplete {
+		return // The last registration unlinked the group before closing it.
+	}
 	a.mu.Lock()
 	a.detachDataStreamGroupLocked(id, group, cause)
 	a.mu.Unlock()
-	if cause != errDataStreamComplete {
-		a.guestTransport.Evict(id)
-	}
+	a.guestTransport.Evict(id)
 }
 
 func (group *dataStreamGroup) close(cause error) {
@@ -137,19 +169,24 @@ func (group *dataStreamGroup) close(cause error) {
 	})
 }
 
-// Detach by pointer, never SID alone: an old waiter or final body Close must not
-// cancel a replacement READY grant. Context callbacks close bodies asynchronously;
-// no guest socket or body is closed while Agent.mu is held.
-func (a *Agent) detachDataStreamGroupLocked(id string, group *dataStreamGroup, cause error) {
-	if group == nil {
-		return
-	}
+// Unlink by pointer, never SID alone: an old waiter or final body Close must
+// not remove a replacement READY grant.
+func (a *Agent) unlinkDataStreamGroupLocked(id string, group *dataStreamGroup) {
 	if a.dataStreams[id] == group {
 		delete(a.dataStreams, id)
 		if len(a.dataStreams) == 0 {
 			a.dataStreams = nil
 		}
 	}
+}
+
+// Context callbacks close bodies asynchronously; no guest socket or body
+// is closed while Agent.mu is held.
+func (a *Agent) detachDataStreamGroupLocked(id string, group *dataStreamGroup, cause error) {
+	if group == nil {
+		return
+	}
+	a.unlinkDataStreamGroupLocked(id, group)
 	group.close(cause)
 }
 

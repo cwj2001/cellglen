@@ -276,7 +276,7 @@ func (a *Agent) authorizeEgressDNSQuery(slot int, birth string) (egressDNSAuth, 
 	if strictPersisted(raw, &binding) != nil || binding.Version != 1 || binding.Receipt.Validate() != nil || binding.Receipt.Birth != birth {
 		return egressDNSAuth{}, false
 	}
-	instance, phase, err := a.journal.instance(binding.SandboxID)
+	instance, phase, err := a.journal.cachedInstance(binding.SandboxID)
 	if err != nil || instance.Owner != binding.Owner || instance.Egress.Digest != binding.Receipt.PolicyDigest || (len(instance.Egress.Domains) == 0 && !instance.Egress.HasBroker()) {
 		return egressDNSAuth{}, false
 	}
@@ -526,7 +526,7 @@ func (a *Agent) attachEgressDNS(ctx context.Context, helper, id string, slot int
 	}
 	a.mu.Lock()
 	closed := a.closed
-	instance, phase, readErr := a.journal.instance(id)
+	instance, phase, readErr := a.journal.cachedInstance(id)
 	fenced := a.egressIntegrityFencedLocked(id)
 	a.mu.Unlock()
 	if closed {
