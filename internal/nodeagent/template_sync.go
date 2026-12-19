@@ -320,8 +320,15 @@ func (a *Agent) unregisterTemplateLocked(ctx context.Context, id string, reg *te
 // its private fork. Even runtime-backing members keep that binding until
 // retirement; their fork, not the possibly pruned parent, owns the template.
 func (a *Agent) templateRemovalRefusalLocked(ctx context.Context, id string) string {
+	// A batched admission has released mu, but its binding may not be
+	// visible to WAL readers yet. Keep the selected generation pinned.
+	for _, op := range a.journal.admittingKeys {
+		if op.templateID == id {
+			return "template_in_use"
+		}
+	}
 	var use int
-	err := a.journal.db.QueryRowContext(ctx, `WITH dependencies AS (
+	err := a.journal.reader().QueryRowContext(ctx, `WITH dependencies AS (
 		SELECT CASE b.kind
 			WHEN 'instance' THEN json_extract(CAST(b.payload AS TEXT),'$.templateId')
 			WHEN 'snapshot' THEN json_extract(CAST(f.payload AS TEXT),'$.source.templateId')

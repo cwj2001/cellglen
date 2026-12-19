@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -365,23 +366,15 @@ func TestCatalogAndInstanceUseConsistentExpiryClockSnapshot(t *testing.T) {
 
 		// A clock that crosses ExpiresAt between consecutive wallTime() reads
 		// must never produce a torn running descriptor with an empty envdVersion.
-		var calls int
-		h.agent.mu.Lock()
-		h.agent.wallNow = func() time.Time {
-			calls++
-			if calls == 1 {
+		var crossed atomic.Bool
+		clock := func() time.Time {
+			if !crossed.Swap(true) {
 				return created.ExpiresAt.Add(-time.Millisecond)
 			}
 			return created.ExpiresAt.Add(time.Millisecond)
 		}
-		h.agent.mu.Unlock()
-		defer func() {
-			h.agent.mu.Lock()
-			h.agent.wallNow = nil
-			h.agent.mu.Unlock()
-		}()
-
-		calls = 0
+		h.agent.wallNow.Store(&clock)
+		defer h.agent.wallNow.Store(nil)
 		page, err := service.Instances(context.Background(), CatalogRequest{})
 		mustOK(t, err)
 		if len(page.Items) != 1 {
@@ -389,14 +382,12 @@ func TestCatalogAndInstanceUseConsistentExpiryClockSnapshot(t *testing.T) {
 		}
 		requireEnvdVersion(t, page.Items[0], "0.10.0-observed")
 
-		calls = 0
+		crossed.Store(false)
 		got, err := service.Instance(context.Background(), q.ID)
 		mustOK(t, err)
 		requireEnvdVersion(t, got, "0.10.0-observed")
 
-		h.agent.mu.Lock()
-		h.agent.wallNow = nil
-		h.agent.mu.Unlock()
+		h.agent.wallNow.Store(nil)
 		mustOK(t, service.Remove(context.Background(), q.ID))
 	})
 }

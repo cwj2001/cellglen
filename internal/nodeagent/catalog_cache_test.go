@@ -47,10 +47,11 @@ func seedCatalogAgent(t testing.TB, count int) *Agent {
 	})
 	now := time.Now().UTC()
 	a := &Agent{
-		cfg: cfg, journal: j, resources: resources, wallNow: func() time.Time { return now },
+		cfg: cfg, journal: j, resources: resources,
 		reservedPorts: make(map[string][]core.PortMapping, count),
 		egressAudit:   &egressAuditRuntime{integrity: make(map[string]bool)},
 	}
+	setWallTime(a, now)
 	policy, err := egress.Resolve(egress.Ceiling{Version: egress.SchemaVersion, Mode: egress.Deny}, egress.Request{})
 	if err != nil {
 		t.Fatal(err)
@@ -303,7 +304,8 @@ func TestCatalogCacheWarmReadDoesNotWaitForSQLite(t *testing.T) {
 func TestCatalogCacheBindingDeadlineAndLifetimeInvalidation(t *testing.T) {
 	j := newCacheJournal(t)
 	now := time.Now().UTC()
-	a := &Agent{journal: j, wallNow: func() time.Time { return now }}
+	a := &Agent{journal: j}
+	setWallTime(a, now)
 	check := func(state string, running int) {
 		t.Helper()
 		page := readCatalogPage(a, CatalogRequest{})
@@ -422,7 +424,7 @@ func TestCatalogCacheProjectsLiveFenceAndExpiry(t *testing.T) {
 	delete(r.integrity, i.ID)
 	r.mu.Unlock()
 	requireCatalogItem(t, readCatalogPage(a, CatalogRequest{}), "running", true)
-	a.wallNow = func() time.Time { return i.ExpiresAt.Add(time.Nanosecond) }
+	setWallTime(a, i.ExpiresAt.Add(time.Nanosecond))
 	if page := readCatalogPage(a, CatalogRequest{}); !page.Complete || len(page.Instances) != 0 || page.Running != 0 {
 		t.Fatalf("expired instance survived: complete=%v items=%d running=%d", page.Complete, len(page.Instances), page.Running)
 	}

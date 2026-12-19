@@ -23,7 +23,7 @@ func TestPruneTerminalEntitiesReclaimsRowsAndWitnesses(t *testing.T) {
 	h := newHarness(t, r)
 	now := time.Now().UTC()
 	h.agent.mu.Lock()
-	h.agent.wallNow = func() time.Time { return now }
+	setWallTime(h.agent, now)
 	h.agent.terminalRetention = time.Minute
 	h.agent.mu.Unlock()
 
@@ -50,9 +50,7 @@ func TestPruneTerminalEntitiesReclaimsRowsAndWitnesses(t *testing.T) {
 	}
 
 	// Advance past retention and prune.
-	h.agent.mu.Lock()
-	now = now.Add(2 * time.Minute)
-	h.agent.mu.Unlock()
+	setWallTime(h.agent, now.Add(2*time.Minute))
 
 	if pruned := h.agent.pruneTerminalEntities(); pruned != 1 {
 		t.Fatalf("expected 1 pruned terminal entity, got %d", pruned)
@@ -96,7 +94,7 @@ func TestPruneTerminalEntitiesReclaimsSettledPendingCreateOp(t *testing.T) {
 	h := newHarness(t, r)
 	now := time.Now().UTC()
 	h.agent.mu.Lock()
-	h.agent.wallNow = func() time.Time { return now }
+	setWallTime(h.agent, now)
 	h.agent.terminalRetention = time.Minute
 	h.agent.mu.Unlock()
 
@@ -113,9 +111,7 @@ func TestPruneTerminalEntitiesReclaimsSettledPendingCreateOp(t *testing.T) {
 	if pruned := h.agent.pruneTerminalEntities(); pruned != 0 {
 		t.Fatalf("pruned %d before retention", pruned)
 	}
-	h.agent.mu.Lock()
-	now = now.Add(2 * time.Minute)
-	h.agent.mu.Unlock()
+	setWallTime(h.agent, now.Add(2*time.Minute))
 	if pruned := h.agent.pruneTerminalEntities(); pruned != 1 {
 		t.Fatalf("expected settled removed entity with stale pending create op to be pruned, got %d", pruned)
 	}
@@ -140,7 +136,7 @@ func TestPruneTerminalEntitiesReclaimsPauseAndHibernateSuspensionWitnesses(t *te
 	s := startSuspensionHarness(t, h, e, true)
 	now := time.Now().UTC()
 	h.agent.mu.Lock()
-	h.agent.wallNow = func() time.Time { return now }
+	setWallTime(h.agent, now)
 	h.agent.terminalRetention = time.Minute
 	h.agent.mu.Unlock()
 
@@ -167,9 +163,7 @@ func TestPruneTerminalEntitiesReclaimsPauseAndHibernateSuspensionWitnesses(t *te
 	if pruned := h.agent.pruneTerminalEntities(); pruned != 0 {
 		t.Fatalf("pruned %d before retention", pruned)
 	}
-	h.agent.mu.Lock()
-	now = now.Add(2 * time.Minute)
-	h.agent.mu.Unlock()
+	setWallTime(h.agent, now.Add(2*time.Minute))
 	if pruned := h.agent.pruneTerminalEntities(); pruned < 1 {
 		t.Fatalf("expected pruned entity, got %d", pruned)
 	}
@@ -192,7 +186,7 @@ func TestPruneTerminalEntitiesReclaimsSettledPendingSuspensionOps(t *testing.T) 
 	h := newHarness(t, r)
 	now := time.Now().UTC()
 	h.agent.mu.Lock()
-	h.agent.wallNow = func() time.Time { return now }
+	setWallTime(h.agent, now)
 	h.agent.terminalRetention = time.Minute
 	h.agent.mu.Unlock()
 
@@ -220,9 +214,7 @@ func TestPruneTerminalEntitiesReclaimsSettledPendingSuspensionOps(t *testing.T) 
 	if pruned := h.agent.pruneTerminalEntities(); pruned != 0 {
 		t.Fatalf("pruned %d before retention", pruned)
 	}
-	h.agent.mu.Lock()
-	now = now.Add(2 * time.Minute)
-	h.agent.mu.Unlock()
+	setWallTime(h.agent, now.Add(2*time.Minute))
 	if pruned := h.agent.pruneTerminalEntities(); pruned != 1 {
 		t.Fatalf("expected removed binding with stale pending suspension ops to be pruned, got %d", pruned)
 	}
@@ -287,7 +279,7 @@ func TestReapAbandonedStartingSnapshotReleasesDiskCacheAndRespectsWitness(t *tes
 	h := newHarness(t, r)
 	now := time.Now().UTC()
 	h.agent.mu.Lock()
-	h.agent.wallNow = func() time.Time { return now }
+	setWallTime(h.agent, now)
 	h.agent.abandonedStartingGrace = time.Minute
 	h.agent.mu.Unlock()
 
@@ -352,9 +344,7 @@ func TestReapAbandonedStartingSnapshotReleasesDiskCacheAndRespectsWitness(t *tes
 	}
 
 	// Advance past abandonedStartingGrace: only the unwitnessed abandoned snapshot is reaped.
-	h.agent.mu.Lock()
-	now = now.Add(2 * time.Minute)
-	h.agent.mu.Unlock()
+	setWallTime(h.agent, now.Add(2*time.Minute))
 
 	if reaped := h.agent.reapAbandonedStarting(ctx); reaped != 1 {
 		_, p1, e1 := h.agent.journal.snapshot(abandonedID)
@@ -404,7 +394,7 @@ func TestReapAbandonedStartingInstanceReleasesPortsAndRespectsWitness(t *testing
 	h := newHarness(t, r)
 	now := time.Now().UTC()
 	h.agent.mu.Lock()
-	h.agent.wallNow = func() time.Time { return now }
+	setWallTime(h.agent, now)
 	h.agent.abandonedStartingGrace = time.Minute
 	h.agent.mu.Unlock()
 
@@ -472,9 +462,7 @@ func TestReapAbandonedStartingInstanceReleasesPortsAndRespectsWitness(t *testing
 		t.Fatalf("reaped %d instances before grace window", reaped)
 	}
 
-	h.agent.mu.Lock()
-	now = now.Add(2 * time.Minute)
-	h.agent.mu.Unlock()
+	setWallTime(h.agent, now.Add(2*time.Minute))
 
 	if reaped := h.agent.reapAbandonedStarting(ctx); reaped != 1 {
 		_, p1, e1 := h.agent.journal.instance(abandonedID)
@@ -525,7 +513,7 @@ func TestGCProtectsNativeCompleteSnapshotAndSourceWithStartingCapture(t *testing
 	h := newHarness(t, r)
 	now := time.Now().UTC()
 	h.agent.mu.Lock()
-	h.agent.wallNow = func() time.Time { return now }
+	setWallTime(h.agent, now)
 	h.agent.abandonedStartingGrace = time.Minute
 	h.agent.terminalRetention = time.Minute
 	h.agent.mu.Unlock()
@@ -575,9 +563,7 @@ func TestGCProtectsNativeCompleteSnapshotAndSourceWithStartingCapture(t *testing
 	// First scan records timestamps; advance past both grace & retention windows.
 	h.agent.reapAbandonedStarting(ctx)
 	h.agent.pruneTerminalEntities()
-	h.agent.mu.Lock()
-	now = now.Add(3 * time.Minute)
-	h.agent.mu.Unlock()
+	setWallTime(h.agent, now.Add(3*time.Minute))
 
 	// 1. Native-complete starting snapshot must NOT be reaped!
 	if reaped := h.agent.reapAbandonedStarting(ctx); reaped != 0 {

@@ -31,7 +31,7 @@ const (
 // or discovers children. Only an authenticated original receipt authorizes
 // RecoverRun; Close does not close child custody.
 type RuntimeCPURoot struct {
-	mu     sync.Mutex
+	mu     sync.RWMutex
 	dir    *os.File
 	path   string
 	id     RuntimeCPUDirectoryIdentity
@@ -136,8 +136,10 @@ func (r *RuntimeCPURoot) validate() (RuntimeCPULimit, error) {
 // The parent must retain this exact result and receipt for error settlement.
 // Recovery after restart requires RecoverRun and the authenticated original receipt.
 func (r *RuntimeCPURoot) CreateRun(spec RuntimeCPURunSpec) (*RuntimeCPURun, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	// Only Close mutates the root. Distinct children use exclusive mkdirat;
+	// a slow child configuration must not stall the accounting sampler.
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	if err := runtimeCPUValidateSpec(spec, r.limit); err != nil {
 		return nil, err
 	}

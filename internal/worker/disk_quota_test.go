@@ -327,7 +327,10 @@ func TestOverlayDiskQuotaSeparatesRootfsFromPrivateStorage(t *testing.T) {
 	cfg.PoolBytes = cfg.MaxSandboxDiskBytes + extra
 	n, _ := openDiskNumeric(t, filepath.Join(root, "state"), cfg, testDiskFrame(), Guaranteed)
 	acquire := func(rootfs, private int64) (*StartupClaim, error) {
-		return n.acquireWithDisk(t.Context(), "vm", root, 500, 256<<20, rootfs, private, cfg.PerSandboxHostInodes+2)
+		return n.acquireWithDisk(t.Context(), "vm", root, 500, 256<<20, rootfs, private, cfg.PerSandboxHostInodes+2, cfg.MaxSandboxInodes)
+	}
+	if a := n.AdmissionWithDisk(500, 256<<20, cfg.MaxSandboxDiskBytes+1, cfg.PerSandboxHostInodes); a.Accepting || !strings.Contains(a.Reason, "maxSandboxDiskBytes") {
+		t.Fatalf("oversized rootfs advertised despite free physical capacity: %+v", a)
 	}
 	if _, err := acquire(cfg.MaxSandboxDiskBytes+1, 0); !errors.Is(err, ErrResourceUnavailable) {
 		t.Fatalf("oversized rootfs admitted: %v", err)
@@ -338,6 +341,11 @@ func TestOverlayDiskQuotaSeparatesRootfsFromPrivateStorage(t *testing.T) {
 	claim, err := acquire(cfg.MaxSandboxDiskBytes, extra)
 	fcMust(t, err)
 	defer claim.Finish(false, false)
+	var bytes, host, guest int64
+	fcMust(t, n.readHandle().QueryRow("SELECT disk_bytes,disk_inodes,guest_inodes FROM disk_resident WHERE sid='vm'").Scan(&bytes, &host, &guest))
+	if bytes != cfg.PoolBytes || host != cfg.PerSandboxHostInodes+2 || guest != cfg.MaxSandboxInodes {
+		t.Fatalf("wrong private storage reservation: bytes=%d host=%d guest=%d", bytes, host, guest)
+	}
 	if s := n.Status(); s.CommittedDiskBytes != cfg.PoolBytes || s.AvailableDiskBytes != 0 {
 		t.Fatalf("private storage not fully charged: %+v", s)
 	}
@@ -369,6 +377,45 @@ func TestDiskInodePoolExhaustionRefusesBeforeOvercommit(t *testing.T) {
 	}
 	if _, err := n.AcquireWithDisk(context.Background(), "ino-3", root, 500, 256<<20, 1<<30, 64); !errors.Is(err, ErrResourceUnavailable) {
 		t.Fatalf("inode pool overflow admitted 3rd sandbox: %v", err)
+	}
+}
+
+func TestBatchDiskReadsWhileWriterAndAdmissionAreBusy(t *testing.T) {
+	root := t.TempDir()
+	cfg := testDiskConfig(root)
+	n, _ := openDiskNumeric(t, filepath.Join(root, "state"), cfg, testDiskFrame(), Guaranteed)
+	key := "template:" + strings.Repeat("a", 64)
+	claim, err := n.ReserveCache(t.Context(), key, DiskCacheTemplate, root, 4096, 1)
+	fcMust(t, err)
+	defer claim.Release()
+	writer, err := n.db.Conn(t.Context())
+	fcMust(t, err)
+	defer writer.Close()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	done := make(chan error, 1)
+	go func() {
+		if a := n.AdmissionWithDisk(500, 256<<20, cfg.MaxSandboxDiskBytes, cfg.PerSandboxHostInodes); !a.Accepting {
+			done <- fmt.Errorf("healthy disk admission refused: %+v", a)
+			return
+		}
+		keys, err := n.ListCacheKeys(root, "template:")
+		if err != nil || !slices.Equal(keys, []string{key}) {
+			done <- fmt.Errorf("cache keys %v: %v", keys, err)
+			return
+		}
+		pending, err := n.pendingTemplateClaims(root)
+		if err != nil || len(pending) != 1 || pending[0].key != key || pending[0].bytes != 4096 {
+			done <- fmt.Errorf("missing pending template claim: %v", err)
+			return
+		}
+		done <- nil
+	}()
+	select {
+	case err := <-done:
+		fcMust(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("disk reads waited for the admission mutex or SQLite writer")
 	}
 }
 

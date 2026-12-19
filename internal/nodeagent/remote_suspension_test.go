@@ -1362,20 +1362,7 @@ func TestRemoteSuspensionMixedLocalAndRemoteCyclesRetainChargedAncestryUntilSafe
 					mustOK(t, s.Remove(ctx, original.ID))
 				} else {
 					<-time.After(time.Until(original.ExpiresAt) + 10*time.Millisecond)
-					deadline := time.Now().Add(4 * time.Second)
-					for {
-						h.agent.mu.Lock()
-						_, phase, readErr := h.agent.journal.instance(original.ID)
-						removed := readErr == nil && phase == "removed"
-						h.agent.mu.Unlock()
-						if removed {
-							break
-						}
-						if time.Now().After(deadline) {
-							t.Fatal("mixed ancestry natural expiry did not settle native responsibility")
-						}
-						time.Sleep(10 * time.Millisecond)
-					}
+					waitIdlePhase(t, h.agent, original.ID, "removed", time.Now().Add(4*time.Second))
 				}
 				e.nativeMu.Lock()
 				retired := slices.Clone(e.cleanup[cleanupBefore:])
@@ -1549,20 +1536,7 @@ func TestRemoteSuspensionTerminalUnknownExportRetiresOnlyNativeObligation(t *tes
 				}
 				if boundary == "expired" {
 					<-time.After(time.Until(original.ExpiresAt) + 10*time.Millisecond)
-					deadline := time.Now().Add(4 * time.Second)
-					for {
-						h.agent.mu.Lock()
-						_, phase, readErr := h.agent.journal.instance(original.ID)
-						removed := readErr == nil && phase == "removed"
-						h.agent.mu.Unlock()
-						if removed {
-							break
-						}
-						if time.Now().After(deadline) {
-							t.Fatal("expired unknown export retained disposable current native obligation")
-						}
-						time.Sleep(10 * time.Millisecond)
-					}
+					waitIdlePhase(t, h.agent, original.ID, "removed", time.Now().Add(4*time.Second))
 				} else {
 					mustOK(t, s.Remove(ctx, original.ID))
 				}
@@ -1624,20 +1598,7 @@ func TestRemoteSuspensionTerminalChildBeforeResumeRetiresChildAndBackingAncestor
 						mustOK(t, s.Remove(ctx, original.ID))
 					} else {
 						<-time.After(time.Until(original.ExpiresAt) + 10*time.Millisecond)
-						deadline := time.Now().Add(4 * time.Second)
-						for {
-							h.agent.mu.Lock()
-							_, phase, readErr := h.agent.journal.instance(original.ID)
-							removed := readErr == nil && phase == "removed"
-							h.agent.mu.Unlock()
-							if removed {
-								break
-							}
-							if time.Now().After(deadline) {
-								t.Fatal("expiry failed to finish child-before-resume ancestry cleanup")
-							}
-							time.Sleep(10 * time.Millisecond)
-						}
+						waitIdlePhase(t, h.agent, original.ID, "removed", time.Now().Add(4*time.Second))
 					}
 					cleaned, err := h.agent.suspension(original.ID)
 					mustOK(t, err)

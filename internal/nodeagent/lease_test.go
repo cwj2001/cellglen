@@ -13,9 +13,7 @@ func TestLeaseExtendsOnlyAcrossServices(t *testing.T) {
 		created, err := s.Create(ctx, h.request())
 		mustOK(t, err)
 		now := created.CreatedAt.Add(time.Second)
-		h.agent.mu.Lock()
-		h.agent.wallNow = func() time.Time { return now }
-		h.agent.mu.Unlock()
+		setWallTime(h.agent, now)
 		for _, extendOnly := range []bool{false, true} {
 			shorter, err := s.SetTimeout(ctx, TimeoutRequest{ID: created.ID, OperationID: map[bool]string{false: "short", true: "short-connect"}[extendOnly], TimeoutSeconds: 60, ExtendOnly: extendOnly})
 			mustOK(t, err)
@@ -52,9 +50,7 @@ func TestLeaseExactReplayRetainsOriginalDeadlineAfterExpiryAndRemoval(t *testing
 		if !replayed.ExpiresAt.Equal(original.ExpiresAt) {
 			t.Fatal("replay returned current rather than original deadline")
 		}
-		h.agent.mu.Lock()
-		h.agent.wallNow = func() time.Time { return original.ExpiresAt.Add(24 * time.Hour) }
-		h.agent.mu.Unlock()
+		setWallTime(h.agent, original.ExpiresAt.Add(24*time.Hour))
 		replayed, err = s.SetTimeout(ctx, q)
 		mustOK(t, err)
 		if !replayed.ExpiresAt.Equal(original.ExpiresAt) {
@@ -101,17 +97,13 @@ func TestLeaseExpiredRemovedAndMissingAreNotFound(t *testing.T) {
 		ctx := context.Background()
 		created, err := s.Create(ctx, h.request())
 		mustOK(t, err)
-		h.agent.mu.Lock()
-		h.agent.wallNow = func() time.Time { return created.ExpiresAt }
-		h.agent.mu.Unlock()
+		setWallTime(h.agent, created.ExpiresAt)
 		q := TimeoutRequest{ID: created.ID, OperationID: "expired", TimeoutSeconds: 7200}
 		_, err = s.SetTimeout(ctx, q)
 		if !errors.Is(err, ErrNotFound) {
 			t.Fatalf("expired instance extended: %v", err)
 		}
-		h.agent.mu.Lock()
-		h.agent.wallNow = nil
-		h.agent.mu.Unlock()
+		h.agent.wallNow.Store(nil)
 		_, err = s.SetTimeout(ctx, q)
 		if !errors.Is(err, ErrNotFound) {
 			t.Fatalf("original not_found was not replayed: %v", err)

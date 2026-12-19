@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -532,6 +533,30 @@ func (r *linuxResourceReader) sample(now time.Time, runs map[string]*startingRun
 	previous := r.previous
 	r.previous = current
 	return cpuHeadroom(frame, current, previous, int64(len(r.cpus))*1000)
+}
+
+// The sampler retains current as its next baseline. Never edit that snapshot,
+// even when Finish races publication or a new claim reuses a departed SID.
+func (frame resourceFrame) withoutDepartedRuns(starting, sampled map[string]*startingRun) resourceFrame {
+	if frame.current == nil {
+		return frame
+	}
+	var current *linuxSnapshot
+	for sid := range frame.current.runs {
+		if run := starting[sid]; run != nil && (sampled == nil || sampled[sid] == run) {
+			continue
+		}
+		if current == nil {
+			clone := *frame.current
+			clone.runs = maps.Clone(clone.runs)
+			current = &clone
+		}
+		delete(current.runs, sid)
+	}
+	if current == nil {
+		return frame
+	}
+	return cpuHeadroom(frame, current, frame.previous, frame.physicalCapacity)
 }
 
 func cpuHeadroom(frame resourceFrame, current, previous *linuxSnapshot, physicalCapacity int64) resourceFrame {

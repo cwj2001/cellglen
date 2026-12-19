@@ -101,6 +101,7 @@ func TestWholeSetScarcityAtomicityReopenAndTerminalHistory(t *testing.T) {
 func TestWholeSetLostCommitRetainsEveryMappingUntilProvenCancellation(t *testing.T) {
 	h := portSetHarness(t, 6)
 	ctx := context.Background()
+	h.agent.mu.Lock()
 	h.agent.journal.commitAdmission = func(tx *sql.Tx) error {
 		err := tx.Commit()
 		if err == nil {
@@ -108,10 +109,13 @@ func TestWholeSetLostCommitRetainsEveryMappingUntilProvenCancellation(t *testing
 		}
 		return err
 	}
+	h.agent.mu.Unlock()
 	request := h.request()
 	held, err := h.client.Create(ctx, request)
 	requirePending(t, err)
+	h.agent.mu.Lock()
 	h.agent.journal.commitAdmission = nil
+	h.agent.mu.Unlock()
 	if len(held.Ports) != 3 || allocationRows(t, h.agent) != 3 || len(h.agent.freePorts) != 3 {
 		t.Fatal("unknown admission lost full-set custody")
 	}

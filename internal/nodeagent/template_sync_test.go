@@ -570,7 +570,10 @@ func TestTemplateRemovalFencesStartingAdmission(t *testing.T) {
 	_, err := f.agent.SyncTemplate(ctx, req)
 	mustOK(t, err)
 	create := f.request()
-	create.TemplateID = req.TemplateID
+	create.TemplateID, create.TemplateManifestSHA256 = req.TemplateID, req.ManifestSHA256
+	writer, err := f.agent.journal.db.Conn(ctx)
+	mustOK(t, err)
+	defer writer.Close()
 	f.engine.mu.Lock()
 	f.engine.entered, f.engine.release = make(chan struct{}, 1), make(chan struct{})
 	f.engine.mu.Unlock()
@@ -579,6 +582,22 @@ func TestTemplateRemovalFencesStartingAdmission(t *testing.T) {
 		_, err := f.agent.Create(ctx, create)
 		done <- err
 	}()
+	// The binding is still invisible to SQL during this part of admission.
+	for {
+		if f.agent.mu.TryLock() {
+			_, admitting := f.agent.journal.admittingKeys["create:"+create.ID]
+			f.agent.mu.Unlock()
+			if admitting {
+				break
+			}
+		}
+		if ctx.Err() != nil {
+			t.Fatal("create did not reach batched admission")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	requireTemplateCode(t, f.agent.RemoveTemplate(ctx, req.TemplateID), "template_in_use")
+	mustOK(t, writer.Close())
 	select {
 	case <-f.engine.entered:
 	case err := <-done:

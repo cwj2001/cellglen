@@ -953,14 +953,9 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 			}
 		}
 	}
-	claim, err = f.w.resources.acquireWithDisk(ctx, i.ID, f.Config().Home, f.w.resources.StartupCPUDemand(i.CPUCount), int64(i.MemoryMB)<<20, rootfsBytes, extraBytes, diskInodes)
+	claim, err = f.w.resources.acquireWithDisk(ctx, i.ID, f.Config().Home, f.w.resources.StartupCPUDemand(i.CPUCount), int64(i.MemoryMB)<<20, rootfsBytes, extraBytes, diskInodes, int64(rootfsGeom.InodesCount))
 	if err != nil {
 		return
-	}
-	if rootfsGeom.InodesCount > 0 {
-		if err = claim.SetResidentGuestInodes(int64(rootfsGeom.InodesCount)); err != nil {
-			return
-		}
 	}
 	mark("native restore")
 	var alive bool

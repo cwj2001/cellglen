@@ -23,10 +23,21 @@ import (
 	"sync"
 )
 
+type admittingOperation struct {
+	done       chan struct{}
+	templateID string
+}
+
 type journal struct {
-	db          *sql.DB
-	lock        *os.File
-	incarnation string
+	db      *sql.DB
+	readDB  *sql.DB
+	batcher worker.SQLiteBatcher
+	// Agent.mu protects the interval between reservation and durable admission.
+	admittingKeys   map[string]admittingOperation
+	admittingIDs    map[string]chan struct{}
+	createdOutcomes string
+	lock            *os.File
+	incarnation     string
 	// Allows a journal-driver fault to report a lost commit acknowledgement.
 	// Production uses sql.Tx.Commit directly.
 	commitAdmission func(*sql.Tx) error
@@ -333,8 +344,32 @@ func openJournal(c Config, pool string) (*journal, error) {
 			return abort()
 		}
 	}
+	outcomes := filepath.Join(c.StateDir, "outcomes")
+	_, inspectErr := os.Lstat(outcomes)
+	if inspectErr != nil && !os.IsNotExist(inspectErr) {
+		return abort()
+	}
+	if protectedDir(outcomes) != nil || syncDirectory(c.StateDir) != nil {
+		return abort()
+	}
+	if os.IsNotExist(inspectErr) {
+		j.createdOutcomes = outcomes
+	}
+	j.readDB, e = worker.OpenSQLiteWALReader(u)
+	if e != nil {
+		return abort()
+	}
 	j.incarnation = inc
 	return j, nil
+}
+
+// The WAL pool may see the last committed version during an in-flight write.
+// Never repopulate a cache from such a read after the pre-commit update hook.
+func (j *journal) reader() *sql.DB {
+	if j.readDB != nil {
+		return j.readDB
+	}
+	return j.db
 }
 
 func (j *journal) close() error {
@@ -342,7 +377,20 @@ func (j *journal) close() error {
 	j.cacheClosed = true
 	j.resetInstanceCache()
 	j.cacheMu.Unlock()
-	return errors.Join(j.db.Close(), j.lock.Close())
+	var readErr error
+	if j.readDB != nil {
+		readErr = j.readDB.Close()
+	}
+	dbErr := j.db.Close()
+	// A journal opened only for maintenance need not leave an unused witness
+	// directory behind. Rmdir cannot remove a file or any retained evidence.
+	var dirErr error
+	if j.createdOutcomes != "" {
+		if err := unix.Rmdir(j.createdOutcomes); err != nil && err != unix.ENOTEMPTY && err != unix.ENOENT {
+			dirErr = err
+		}
+	}
+	return errors.Join(readErr, dbErr, dirErr, j.lock.Close())
 }
 
 func journalCustodyFor(c Config, pool string) journalCustody {
@@ -364,7 +412,7 @@ func digestPayload(b []byte) string {
 func (j *journal) binding(ctx context.Context, id, kind string) ([]byte, string, error) {
 	var b []byte
 	var phase string
-	e := j.db.QueryRowContext(ctx, "SELECT payload,phase FROM bindings WHERE id=? AND kind=?", id, kind).Scan(&b, &phase)
+	e := j.reader().QueryRowContext(ctx, "SELECT payload,phase FROM bindings WHERE id=? AND kind=?", id, kind).Scan(&b, &phase)
 	return b, phase, e
 }
 func (j *journal) instance(id string) (core.Instance, string, error) {
@@ -594,9 +642,12 @@ func (j *journal) cachedBindingPorts(ctx context.Context, id string) ([]core.Por
 	gen := j.portsGen
 	j.cacheMu.RUnlock()
 
-	ports, err := scanBindingPorts(j.db.QueryContext(ctx, bindingPortsQuery, id))
-	if err != nil {
-		return nil, err
+	// A WAL miss concurrent with the writer may precede COMMIT but follow
+	// its invalidation hook. Such reads are safe to use, not to cache.
+	cacheable := j.db.Stats().InUse == 0
+	ports, err := scanBindingPorts(j.reader().QueryContext(ctx, bindingPortsQuery, id))
+	if err != nil || !cacheable {
+		return ports, err
 	}
 	j.cacheMu.Lock()
 	if !j.cacheClosed && j.portsGen == gen {
@@ -629,13 +680,17 @@ func (j *journal) cachedObservationAuthority(ctx context.Context, opKey string) 
 	j.cacheMu.RUnlock()
 
 	var v cachedObservationAuth
-	err := j.db.QueryRowContext(ctx, `
+	cacheable := j.db.Stats().InUse == 0
+	err := j.reader().QueryRowContext(ctx, `
 		SELECT o.sid,o.digest,o.phase,o.result,t.payload,
 		       EXISTS(SELECT 1 FROM authority WHERE key='suspension:'||o.sid)
 		FROM operations o JOIN intents t ON t.key=o.key WHERE o.key=?`, opKey).
 		Scan(&v.sid, &v.digest, &v.phase, &v.result, &v.intentPayload, &v.hasSuspension)
 	if err != nil {
 		return cachedObservationAuth{}, err
+	}
+	if !cacheable {
+		return v, nil
 	}
 
 	j.cacheMu.Lock()

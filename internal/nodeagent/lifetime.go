@@ -41,11 +41,8 @@ func (a *Agent) instanceExpiredAt(i core.Instance, now time.Time) bool {
 	return !now.Before(i.ExpiresAt)
 }
 func (a *Agent) wallTime() time.Time {
-	if fn := a.wallClock.Load(); fn != nil && *fn != nil {
-		return (*fn)()
-	}
-	if a.wallNow != nil {
-		return a.wallNow()
+	if now := a.wallNow.Load(); now != nil {
+		return (*now)()
 	}
 	return time.Now()
 }

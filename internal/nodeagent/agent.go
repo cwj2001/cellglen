@@ -36,6 +36,7 @@ type Agent struct {
 	checkpoints                  *checkpointstore.Store
 	mu                           sync.Mutex
 	active                       map[string]bool
+	removals                     map[string]*removalWait // Under mu; nil entry until the first exact replay.
 	restoreRefs                  map[string]int
 	dataStreams                  map[string]*dataStreamGroup
 	wakeGroup                    singleflight.Group
@@ -50,8 +51,7 @@ type Agent struct {
 	expiryCancel                 context.CancelFunc
 	policy                       NodePolicy
 	lifeCtx                      context.Context
-	wallNow                      func() time.Time
-	wallClock                    atomic.Pointer[func() time.Time]
+	wallNow                      atomic.Pointer[func() time.Time] // Also read outside mu.
 	nativeHomeIdentity           string
 	routeTag                     string
 	instanceCount, snapshotCount int

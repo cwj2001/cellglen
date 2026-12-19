@@ -14,11 +14,12 @@ func TestOvercommittedMemoryBudgetDoesNotOverflow(t *testing.T) {
 	n, _ := diagnosticResourcePool(t)
 	n.mu.Lock()
 	n.committed = math.MaxInt64
-	_, uncredited := n.prospectiveBudgetLocked(0)
-	_, credited := n.prospectiveBudgetLocked(math.MaxInt64)
 	pool := n.cfg.MemoryPoolBytes
 	n.publishCapacityLocked()
 	n.mu.Unlock()
+	s := n.capacitySnapshot.Load()
+	_, uncredited := s.prospectiveBudget(0)
+	_, credited := s.prospectiveBudget(math.MaxInt64)
 	if uncredited != pool-math.MaxInt64 || uncredited >= 0 || credited != pool {
 		t.Fatalf("overcommitment wrapped headroom: uncredited=%d credited=%d pool=%d", uncredited, credited, pool)
 	}

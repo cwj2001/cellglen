@@ -67,23 +67,12 @@ func TestDeleteFencesLateCreateCompletionAndRecoversCleanup(t *testing.T) {
 		requirePending(t, s.Remove(context.Background(), q.ID))
 		close(h.engine.release)
 		requirePending(t, <-done)
-		deadline := time.Now().Add(4 * time.Second)
-		for {
-			h.agent.mu.Lock()
-			_, phase, e := h.agent.journal.instance(q.ID)
-			count := h.agent.instanceCount
-			h.agent.mu.Unlock()
-			mustOK(t, e)
-			if phase == "removed" {
-				if count != 0 {
-					t.Fatal("proved removal retained admission count")
-				}
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("durable cancellation did not recover owned cleanup")
-			}
-			time.Sleep(10 * time.Millisecond)
+		waitIdlePhase(t, h.agent, q.ID, "removed", time.Now().Add(4*time.Second))
+		h.agent.mu.Lock()
+		count := h.agent.instanceCount
+		h.agent.mu.Unlock()
+		if count != 0 {
+			t.Fatal("proved removal retained admission count")
 		}
 		h.engine.mu.Lock()
 		_, exists := h.engine.live[q.ID]
