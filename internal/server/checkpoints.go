@@ -11,7 +11,6 @@ import (
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
-	"github.com/cwj2001/cellglen/internal/imagespec"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 )
 
@@ -166,24 +165,25 @@ func (s *sandboxGateway) publishCheckpoint(w http.ResponseWriter, r *http.Reques
 }
 
 type checkpointRestoreRequest struct {
-	Version          int      `json:"version,omitempty"`
-	ManifestVersion  int      `json:"manifestVersion,omitempty"`
-	State            string   `json:"state,omitempty"`
-	CheckpointID     string   `json:"checkpointID,omitempty"`
-	NodeIncarnation  string   `json:"nodeIncarnation,omitempty"`
-	Generation       uint64   `json:"generation,omitempty"`
-	TemplateID       string   `json:"templateID,omitempty"`
-	CPUCount         int      `json:"cpuCount,omitempty"`
-	MemoryMB         int      `json:"memoryMB,omitempty"`
-	DiskSizeMB       int      `json:"diskSizeMB,omitempty"`
-	ManifestSHA256   string   `json:"manifestSHA256"`
-	Timeout          *int     `json:"timeout"`
-	NodeID           string   `json:"nodeID"`
-	OperationID      string   `json:"operationID"`
-	SandboxID        string   `json:"sandboxID"`
-	StorageBindingID string   `json:"storageBindingID"`
-	StorageMode      string   `json:"storageMode,omitempty"`
-	CredentialRoutes []string `json:"credentialRoutes,omitempty"`
+	Version                int      `json:"version,omitempty"`
+	ManifestVersion        int      `json:"manifestVersion,omitempty"`
+	State                  string   `json:"state,omitempty"`
+	CheckpointID           string   `json:"checkpointID,omitempty"`
+	NodeIncarnation        string   `json:"nodeIncarnation,omitempty"`
+	Generation             uint64   `json:"generation,omitempty"`
+	TemplateID             string   `json:"templateID,omitempty"`
+	TemplateManifestSHA256 string   `json:"templateManifestSHA256,omitempty"`
+	CPUCount               int      `json:"cpuCount,omitempty"`
+	MemoryMB               int      `json:"memoryMB,omitempty"`
+	DiskSizeMB             int      `json:"diskSizeMB,omitempty"`
+	ManifestSHA256         string   `json:"manifestSHA256"`
+	Timeout                *int     `json:"timeout"`
+	NodeID                 string   `json:"nodeID"`
+	OperationID            string   `json:"operationID"`
+	SandboxID              string   `json:"sandboxID"`
+	StorageBindingID       string   `json:"storageBindingID"`
+	StorageMode            string   `json:"storageMode,omitempty"`
+	CredentialRoutes       []string `json:"credentialRoutes,omitempty"`
 }
 
 func (d *executionRouter) checkpointReceiver(id string) (*executionNode, error) {
@@ -231,8 +231,18 @@ func (s *sandboxGateway) restoreCheckpoint(w http.ResponseWriter, r *http.Reques
 		reject(w, 400, "invalid restore identity")
 		return
 	}
+	fresh := request.SandboxID == ""
+	selectedTemplate := request.TemplateID
+	var manifest string
+	if fresh && selectedTemplate != "" {
+		selectedTemplate, manifest, err = s.resolveTemplate(r.Context(), selectedTemplate)
+		if err != nil {
+			templateBuildError(w, err)
+			return
+		}
+	}
 	var node *executionNode
-	if request.SandboxID != "" {
+	if !fresh {
 		node, err = s.router.resolve(request.SandboxID)
 		if err == nil && request.NodeID != "" && node.config.ID != request.NodeID {
 			reject(w, 409, "saved restore target conflicts with requested node")
@@ -241,30 +251,49 @@ func (s *sandboxGateway) restoreCheckpoint(w http.ResponseWriter, r *http.Reques
 	} else if request.NodeID != "" {
 		node, err = s.router.checkpointReceiver(request.NodeID)
 	} else {
-		node, err = s.router.candidateFor(r.Context(), request.TemplateID)
+		node, err = s.router.candidateFor(r.Context(), selectedTemplate)
 	}
 	if err != nil {
 		s.checkpointError(w, err)
 		return
 	}
-	selectedTemplate := request.TemplateID
+	receipt := checkpointstore.Receipt{Version: manifestVersion, ID: r.PathValue("id"), ManifestSHA256: request.ManifestSHA256}
+	if selectedTemplate == "" {
+		var ok bool
+		selectedTemplate, ok = s.router.nodeDefaultCheckpointTemplate(node)
+		if !ok {
+			reject(w, 409, "saved restore owner or profile changed")
+			return
+		}
+		if fresh {
+			// Multi-template receivers otherwise infer the ID from the archive
+			// after admission, bypassing the controller's publication check.
+			if selectedTemplate == "" && s.templateMetadata != nil {
+				desc, err := node.service.CheckpointInfo(r.Context(), receipt)
+				if err != nil {
+					s.checkpointError(w, err)
+					return
+				}
+				selectedTemplate = desc.TemplateID
+			}
+			selectedTemplate, manifest, err = s.resolveTemplate(r.Context(), selectedTemplate)
+			if err != nil {
+				templateBuildError(w, err)
+				return
+			}
+		}
+	}
 	var profileCPU, profileMem, profileDisk int
 	if selectedTemplate != "" {
 		tpl, ok := s.router.nodeTemplate(node, selectedTemplate)
-		if !ok {
+		if !ok || manifest != "" && tpl.ManifestSHA256 != manifest {
 			reject(w, 409, "saved restore owner or profile changed")
 			return
 		}
 		profileCPU, profileMem, profileDisk = tpl.Profile.CPUCount, tpl.Profile.MemoryMB, tpl.Profile.DiskSizeMB
-	} else {
-		var profile imagespec.Profile
-		var ok bool
-		selectedTemplate, profile, ok = s.router.nodeDefaultCheckpointTemplate(node)
-		if !ok {
-			reject(w, 409, "saved restore owner or profile changed")
-			return
+		if fresh {
+			request.TemplateManifestSHA256 = tpl.ManifestSHA256
 		}
-		profileCPU, profileMem, profileDisk = profile.CPUCount, profile.MemoryMB, profile.DiskSizeMB
 	}
 	if (request.Version != 0 && request.Version != 1) || (request.CheckpointID != "" && request.CheckpointID != r.PathValue("id")) || (request.NodeIncarnation != "" && request.NodeIncarnation != node.info.Owner.Incarnation) || (request.Generation != 0 && request.Generation != node.info.Owner.Generation) || (request.CPUCount != 0 && request.CPUCount != profileCPU) || (request.MemoryMB != 0 && request.MemoryMB != profileMem) || (request.DiskSizeMB != 0 && request.DiskSizeMB != profileDisk) {
 		reject(w, 409, "saved restore owner or profile changed")
@@ -291,17 +320,18 @@ func (s *sandboxGateway) restoreCheckpoint(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
+	// Replay the original command digest, including legacy unpinned restores.
+	command.TemplateManifestSHA256 = request.TemplateManifestSHA256
 	command.StorageBindingID = request.StorageBindingID
 	command.StorageMode = request.StorageMode
 	if len(restoreRoutes) > 0 {
 		command.Egress = egress.Request{Native: &egress.Selection{Mode: egress.Deny, CredentialRoutes: restoreRoutes}}
 	}
-	receipt := checkpointstore.Receipt{Version: manifestVersion, ID: r.PathValue("id"), ManifestSHA256: request.ManifestSHA256}
 	instance, err := node.service.RestoreCheckpoint(r.Context(), receipt, command)
 	if err != nil {
 		var execution *nodeagent.Error
 		if errors.As(err, &execution) && execution.Pending {
-			writeJSON(w, http.StatusAccepted, checkpointRestoreRequest{Version: 1, ManifestVersion: request.ManifestVersion, State: "unknown", CheckpointID: receipt.ID, ManifestSHA256: receipt.ManifestSHA256, Timeout: &seconds, NodeID: node.config.ID, NodeIncarnation: node.info.Owner.Incarnation, Generation: node.info.Owner.Generation, TemplateID: command.TemplateID, CPUCount: profileCPU, MemoryMB: profileMem, DiskSizeMB: profileDisk, OperationID: command.OperationID, SandboxID: command.ID, StorageBindingID: command.StorageBindingID, StorageMode: command.StorageMode, CredentialRoutes: restoreRoutes})
+			writeJSON(w, http.StatusAccepted, checkpointRestoreRequest{Version: 1, ManifestVersion: request.ManifestVersion, State: "unknown", CheckpointID: receipt.ID, ManifestSHA256: receipt.ManifestSHA256, Timeout: &seconds, NodeID: node.config.ID, NodeIncarnation: node.info.Owner.Incarnation, Generation: node.info.Owner.Generation, TemplateID: command.TemplateID, TemplateManifestSHA256: command.TemplateManifestSHA256, CPUCount: profileCPU, MemoryMB: profileMem, DiskSizeMB: profileDisk, OperationID: command.OperationID, SandboxID: command.ID, StorageBindingID: command.StorageBindingID, StorageMode: command.StorageMode, CredentialRoutes: restoreRoutes})
 			return
 		}
 		s.checkpointError(w, err)
@@ -375,7 +405,7 @@ func (s *sandboxGateway) checkpointError(w http.ResponseWriter, err error) {
 		case "checkpoint_invalid", "invalid_request":
 			reject(w, 400, "invalid checkpoint request")
 			return
-		case "checkpoint_incompatible", "checkpoint_corrupt", "checkpoint_conflict", "operation_conflict", "snapshot_binding_mismatch", "instance_cancelled", "instance_conflict":
+		case "checkpoint_incompatible", "checkpoint_corrupt", "checkpoint_conflict", "operation_conflict", "snapshot_binding_mismatch", "template_manifest_mismatch", "instance_cancelled", "instance_conflict":
 			reject(w, 409, "checkpoint identity, compatibility or target binding conflict")
 			return
 		}

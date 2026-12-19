@@ -855,6 +855,34 @@ func (n *NodeResources) EnsureStagingCache(ctx context.Context, key, owner strin
 	return n.ReserveCache(ctx, key, DiskCacheStaging, owner, bytes, inodes)
 }
 
+// ListCacheKeys returns reservations in any phase for this owner and key namespace.
+func (n *NodeResources) ListCacheKeys(owner string, prefixes ...string) ([]string, error) {
+	if !n.DiskQuotaEnabled() {
+		return nil, nil
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	rows, err := n.db.Query("SELECT key FROM disk_cache WHERE owner=?", owner)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var keys []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(key, prefix) {
+				keys = append(keys, key)
+				break
+			}
+		}
+	}
+	return keys, rows.Err()
+}
+
 // ConfirmCacheAbsent removes a cache reservation only after the caller has
 // proven the underlying directory/files and readers are absent.
 func (n *NodeResources) ConfirmCacheAbsent(key, owner string) error {

@@ -11,8 +11,9 @@ import (
 // memoryMetadata is for isolated manager tests without a controller store.
 // The ID and alias point to the same record, including during deletion.
 type memoryMetadata struct {
-	mu    sync.Mutex
-	names map[string]*BuildRecord
+	mu             sync.Mutex
+	names          map[string]*BuildRecord
+	deletingActive map[string]bool
 }
 
 func (m *memoryMetadata) ReserveTemplate(_ context.Context, rec BuildRecord) error {
@@ -69,9 +70,12 @@ func (m *memoryMetadata) BeginTemplateDelete(_ context.Context, id string) (Buil
 	case StatusBuilding:
 		return BuildRecord{}, ErrBuildInProgress
 	case StatusDeleting:
-		return BuildRecord{}, ErrConflict
+		if m.deletingActive[id] {
+			return BuildRecord{}, ErrConflict
+		}
 	}
 	previous := cloneRecord(*rec)
+	m.deletingActive[id] = true
 	rec.Status, rec.UpdatedAt = StatusDeleting, time.Now().UTC()
 	return previous, nil
 }
@@ -80,9 +84,10 @@ func (m *memoryMetadata) AbortTemplateDelete(_ context.Context, rec BuildRecord)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	current := m.names[rec.Spec.TemplateID]
-	if current == nil || current.BuildID != rec.BuildID || current.Status != StatusDeleting {
+	if current == nil || current.BuildID != rec.BuildID || current.Status != StatusDeleting || !m.deletingActive[rec.Spec.TemplateID] {
 		return ErrConflict
 	}
+	delete(m.deletingActive, rec.Spec.TemplateID)
 	current.Status, current.UpdatedAt = rec.Status, time.Now().UTC()
 	return nil
 }
@@ -91,9 +96,10 @@ func (m *memoryMetadata) CompleteTemplateDelete(_ context.Context, rec BuildReco
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	current := m.names[rec.Spec.TemplateID]
-	if current == nil || current.BuildID != rec.BuildID || current.Status != StatusDeleting {
+	if current == nil || current.BuildID != rec.BuildID || current.Status != StatusDeleting || !m.deletingActive[rec.Spec.TemplateID] {
 		return ErrConflict
 	}
+	delete(m.deletingActive, rec.Spec.TemplateID)
 	delete(m.names, rec.Spec.TemplateID)
 	delete(m.names, rec.Spec.Alias)
 	return nil

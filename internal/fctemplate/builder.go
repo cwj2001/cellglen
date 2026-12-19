@@ -26,6 +26,13 @@ import (
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
+const BuilderVMIDPrefix = "template-builder-"
+
+var builderVMID = regexp.MustCompile(`^` + BuilderVMIDPrefix + `[a-z0-9]+$`)
+
+// IsBuilderVMID recognizes temporary VMMs created by Build.
+func IsBuilderVMID(id string) bool { return builderVMID.MatchString(id) }
+
 var baseImagePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/@:+-]{0,255}$`)
 
 // BuildOptions configures an in-process Firecracker template build.
@@ -415,7 +422,7 @@ func Build(ctx context.Context, o BuildOptions) (err error) {
 	}
 
 	d := firecracker.Driver{Helper: o.Helper, Root: root}
-	id := "template-builder-" + strings.ToLower(rand.Text())
+	id := BuilderVMIDPrefix + strings.ToLower(rand.Text())
 	capture := filepath.Join(root, "snapshots", id)
 	if e = os.MkdirAll(filepath.Dir(capture), 0700); e != nil {
 		return e

@@ -13,17 +13,18 @@ import (
 )
 
 type CreateRequest struct {
-	Egress             egress.Request              `json:"egress"`
-	DynamicCredentials []egressbroker.DynamicRoute `json:"dynamicCredentials,omitempty"`
-	ID                 string                      `json:"id,omitempty"`
-	OperationID        string                      `json:"operationId,omitempty"`
-	StorageBindingID   string                      `json:"storageBindingId"`
-	StorageMode        string                      `json:"storageMode,omitempty"`
-	TemplateID         string                      `json:"templateId"`
-	TimeoutSeconds     int                         `json:"timeoutSeconds"`
-	AutoPause          bool                        `json:"autoPause,omitempty"`
-	Metadata           map[string]string           `json:"metadata,omitempty"`
-	EnvVars            map[string]string           `json:"envVars,omitempty"`
+	Egress                 egress.Request              `json:"egress"`
+	DynamicCredentials     []egressbroker.DynamicRoute `json:"dynamicCredentials,omitempty"`
+	ID                     string                      `json:"id,omitempty"`
+	OperationID            string                      `json:"operationId,omitempty"`
+	StorageBindingID       string                      `json:"storageBindingId"`
+	StorageMode            string                      `json:"storageMode,omitempty"`
+	TemplateID             string                      `json:"templateId"`
+	TemplateManifestSHA256 string                      `json:"templateManifestSHA256,omitempty"`
+	TimeoutSeconds         int                         `json:"timeoutSeconds"`
+	AutoPause              bool                        `json:"autoPause,omitempty"`
+	Metadata               map[string]string           `json:"metadata,omitempty"`
+	EnvVars                map[string]string           `json:"envVars,omitempty"`
 }
 
 // UpdateNetworkRequest atomically replaces a running sandbox's egress policy

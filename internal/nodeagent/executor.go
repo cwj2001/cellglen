@@ -55,6 +55,11 @@ func (a *Agent) validateStartupOwnership(parent context.Context) error {
 	if err := a.validateSuspensionBackingOwnership(ctx); err != nil {
 		return err
 	}
+	if reaper, ok := a.engine.(interface{ ReapOrphanedBuildVMs(context.Context) error }); ok {
+		if err := reaper.ReapOrphanedBuildVMs(ctx); err != nil {
+			return err
+		}
+	}
 	ids, err := a.engine.RunningIDs(ctx)
 	if err != nil {
 		return errors.New("native startup ownership unavailable")
@@ -261,11 +266,22 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 	related := ""
 	switch q.Operation {
 	case "create", "restore":
-		if q.Create == nil || !a.acceptsID(q.Create.ID, false) || q.Create.TimeoutSeconds < 1 || q.Create.TimeoutSeconds > 86400 || ((q.Operation == "create" || q.Create.TemplateID != "") && !a.templateReady(q.Create.TemplateID)) {
+		if q.Create == nil || !a.acceptsID(q.Create.ID, false) || q.Create.TimeoutSeconds < 1 || q.Create.TimeoutSeconds > 86400 {
 			a.mu.Unlock()
 			return refused("invalid_request")
 		}
 		req := *q.Create
+		if q.Operation == "create" || req.TemplateID != "" {
+			tpl, ok := a.templateInfo(req.TemplateID)
+			if req.TemplateManifestSHA256 != "" && tpl.ManifestSHA256 != req.TemplateManifestSHA256 {
+				a.mu.Unlock()
+				return refused("template_manifest_mismatch")
+			}
+			if !ok || !tpl.Ready {
+				a.mu.Unlock()
+				return refused("invalid_request")
+			}
+		}
 		if _, supported := a.engine.(worker.SuspensionEngine); req.AutoPause && !supported {
 			a.mu.Unlock()
 			return refused("suspension_unsupported")
@@ -549,6 +565,10 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			}
 		}
 		tpl, ready := a.templateInfo(req.TemplateID)
+		if req.TemplateManifestSHA256 != "" && tpl.ManifestSHA256 != req.TemplateManifestSHA256 {
+			a.mu.Unlock()
+			return refused("template_manifest_mismatch")
+		}
 		if !ready || !tpl.Ready {
 			a.mu.Unlock()
 			return refused("template_unavailable")
@@ -714,7 +734,10 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 				return pending()
 			}
 		} else {
-			if phase != "ready" && phase != "removing" && phase != "cancelling" && phase != "starting" {
+			// Losing a template can demote an owned capture to unknown. It
+			// cannot be restored, but its exact native artifact can be retired.
+			demoted := phase == "unknown" && s.ID == q.ID && a.acceptsID(q.ID, true) && s.EngineRef == "platform-"+q.ID+":capture"
+			if phase != "ready" && phase != "removing" && phase != "cancelling" && phase != "starting" && !demoted {
 				a.mu.Unlock()
 				return pending()
 			}

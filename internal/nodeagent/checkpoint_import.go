@@ -315,6 +315,9 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 	}
 	binding, ok := a.selectedStorage(bundle.Spec.StorageMode, bundle.Spec.StorageBindingID)
 	tpl, ready := a.templateInfo(selectedTemplate)
+	if request.TemplateManifestSHA256 != "" && tpl.ManifestSHA256 != request.TemplateManifestSHA256 {
+		return refused("template_manifest_mismatch")
+	}
 	if !ready || !tpl.Ready {
 		return refused("template_unavailable")
 	}

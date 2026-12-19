@@ -380,8 +380,8 @@ func TestManagerStorageErrorsKeepNamespaceSafe(t *testing.T) {
 				if _, err := m.StartBuild(t.Context(), BuildSpec{TemplateID: "other", Alias: "stored", BaseImage: "alpine"}); !errors.Is(err, ErrConflict) {
 					t.Fatalf("failed deletion released the namespace: %v", err)
 				}
-				if present, err := m.GetTemplate(t.Context(), "stored"); err != nil || present.BuildID != rec.BuildID || present.Status != got.Status {
-					t.Fatalf("failed deletion removed the stored record: %+v, %v", present, err)
+				if present, err := m.GetTemplate(t.Context(), "stored"); err != nil || present.BuildID != rec.BuildID || present.Status != StatusDeleting {
+					t.Fatalf("uncertain bundle deletion must stay unpublished: %+v, %v", present, err)
 				}
 				if err := os.Remove(storePath); err != nil {
 					t.Fatal(err)
@@ -396,6 +396,47 @@ func TestManagerStorageErrorsKeepNamespaceSafe(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestManagerDeleteRequiresProofToRepublish(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		m := newLifecycleManager(t, lifecycleConfig(t, FakeBuilder{}), nil)
+		startLifecycleBuild(t, ctx, m, "runtime")
+		synctest.Wait()
+		for _, tc := range []struct {
+			err  error
+			want string
+		}{
+			{MarkDeleteNoEffect(ErrTemplateInUse), StatusReady},
+			{ErrTemplateInUse, StatusDeleting},
+			{MarkDeleteNoEffect(ErrTemplateInUse), StatusDeleting},
+		} {
+			m.onDelete = func(ctx context.Context, rec BuildRecord) error {
+				if _, err := m.metadata.BeginTemplateDelete(ctx, rec.Spec.TemplateID); !errors.Is(err, ErrConflict) {
+					t.Fatalf("concurrent delete: %v", err)
+				}
+				return tc.err
+			}
+			if err := m.DeleteTemplate(ctx, "runtime"); !errors.Is(err, ErrTemplateInUse) {
+				t.Fatalf("lost removal error: %v", err)
+			}
+			rec, err := m.GetTemplate(ctx, "runtime")
+			if err != nil || rec.Status != tc.want {
+				t.Fatalf("status after refusal = %s, %v; want %s", rec.Status, err, tc.want)
+			}
+			if err := m.metadata.CompleteTemplateDelete(ctx, rec); !errors.Is(err, ErrConflict) {
+				t.Fatalf("completion without a lease: %v", err)
+			}
+		}
+		m.onDelete = nil
+		if err := m.DeleteTemplate(ctx, "runtime"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.GetTemplate(ctx, "runtime"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("retry left metadata: %v", err)
+		}
+	})
 }
 
 func TestManagerBuildTimeoutCancelsBuilder(t *testing.T) {

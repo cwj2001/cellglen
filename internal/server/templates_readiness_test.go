@@ -11,9 +11,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 )
+
+func readOnlyTemplatePeer(t *testing.T, builder *controllerHTTPFixture) *controllerHTTPFixture {
+	t.Helper()
+	peer := newOnlineTemplateController(t, nil, 0)
+	peer.app.templateMetadata = builder.app.policy.db
+	peer.app.router = builder.app.router
+	peer.resources, peer.heartbeats = builder.resources, builder.heartbeats
+	peer.app.cfg.TemplateID = "runtime"
+	return peer
+}
 
 func requireTemplateHidden(t *testing.T, f *controllerHTTPFixture, message string) {
 	t.Helper()
@@ -28,12 +39,16 @@ func requireTemplateHidden(t *testing.T, f *controllerHTTPFixture, message strin
 			}
 		}
 		f.request(f.public, "GET", "/templates/aliases/"+name, "", nil, 404)
+		f.request(f.public, "POST", "/v1/checkpoints/cp/restore", `{"templateID":"`+name+`","manifestSHA256":"`+strings.Repeat("b", 64)+`"}`, nil, 409)
 	}
 	intent := strings.Replace(intentFixtureBody(t, f, "managed"), `"templateID":"test"`, `"templateID":"runtime"`, 1)
 	if got := f.request(f.public, "POST", "/v1/create-intents", intent, nil, 409); got["acceptance"] != "unaccepted" || got["code"] != "template_not_ready" {
 		t.Fatalf("fresh create intent bypassed managed state: %v", got)
 	}
 	for _, route := range []string{"/v1/templates", "/v2/templates", "/v3/templates"} {
+		if f.app.templateBuilds == nil && route == "/v3/templates" {
+			continue
+		}
 		resp, raw := doE2BReq(t, f.server, f.key, "GET", route, "")
 		var cat templateCatalogResponse
 		var err error
@@ -42,7 +57,7 @@ func requireTemplateHidden(t *testing.T, f *controllerHTTPFixture, message strin
 		} else {
 			err = json.Unmarshal(raw, &cat.Templates)
 		}
-		if resp.StatusCode != 200 || err != nil || len(cat.Templates) != 1 || cat.Templates[0].TemplateID != "base" {
+		if resp.StatusCode != 200 || err != nil || cat.DefaultTemplateID == "runtime" || len(cat.Templates) != 1 || cat.Templates[0].TemplateID != "base" {
 			t.Fatalf("%s exposed a non-ready template or hid a static template: %d %s", route, resp.StatusCode, raw)
 		}
 	}
@@ -177,7 +192,12 @@ func TestOnlineTemplateInstalledButUnpublished(t *testing.T) {
 	if len(publishing["manifestSHA256"].(string)) != 64 || len(publishing["bundleSHA256"].(string)) != 64 || publishing["bundleBytes"].(float64) <= 0 || publishing["finishedAt"] != nil {
 		t.Fatalf("published identity missing during install: %v", publishing)
 	}
+	peer := readOnlyTemplatePeer(t, f)
 	requireTemplateHidden(t, f, "template is not ready")
+	requireTemplateHidden(t, peer, "template is not ready")
+	if got := peer.request(peer.public, "DELETE", "/templates/runtime", "", nil, 501); got["message"] != templatebuild.ErrDisabled.Error() {
+		t.Fatalf("managed template mistaken for a static one: %v", got)
+	}
 	// A subsequent invalid Info is not a generation conflict. The earlier
 	// matching catalog must not make that unvalidated response successful.
 	resume()
@@ -186,11 +206,13 @@ func TestOnlineTemplateInstalledButUnpublished(t *testing.T) {
 		t.Fatalf("lost failure or artifact identity: %v", failed)
 	}
 	requireTemplateHidden(t, f, "template is not ready")
+	requireTemplateHidden(t, peer, "template is not ready")
 	previous, err := f.app.policy.db.BeginTemplateDelete(t.Context(), "runtime")
 	if err != nil {
 		t.Fatal(err)
 	}
 	requireTemplateHidden(t, f, "template deletion in progress")
+	requireTemplateHidden(t, peer, "template deletion in progress")
 	if err := f.app.policy.db.AbortTemplateDelete(t.Context(), previous); err != nil {
 		t.Fatal(err)
 	}
@@ -200,13 +222,73 @@ func TestOnlineTemplateInstalledButUnpublished(t *testing.T) {
 	}
 }
 
+type generationCreateService struct {
+	nodeagent.Service
+	calls *atomic.Int32
+	want  string
+}
+
+func (s generationCreateService) Create(ctx context.Context, req nodeagent.CreateRequest) (core.Instance, error) {
+	if req.TemplateManifestSHA256 != s.want {
+		return core.Instance{}, errors.New("wrong generation pin")
+	}
+	if s.calls.Add(1) == 1 {
+		return core.Instance{}, &nodeagent.Error{Code: "template_manifest_mismatch", Cleaned: true}
+	}
+	return s.Service.Create(ctx, req)
+}
+
+func TestOnlineTemplateReadOnlyReplicaAndGenerationRetry(t *testing.T) {
+	for _, count := range []int{1, 2} {
+		f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, count)
+		build := f.request(f.public, "POST", "/v3/templates", `{"templateID":"runtime","alias":"py","image":"python"}`, nil, 202)
+		_, status := awaitOnlineTemplate(t, f, build, "ready")
+		peer := readOnlyTemplatePeer(t, f)
+		if got := peer.request(peer.public, "GET", "/templates/aliases/py", "", nil, 200); got["templateID"] != "runtime" || got["readyNodes"] != float64(count) {
+			t.Fatalf("published alias unavailable on replica: %v", got)
+		}
+		for _, id := range []string{"base", "py"} {
+			got := peer.request(peer.public, "POST", "/sandboxes", `{"templateID":"`+id+`"}`, nil, 201)
+			peer.request(peer.public, "DELETE", "/sandboxes/"+got["sandboxID"].(string), "", nil, 204)
+		}
+		if count == 1 {
+			// A different generation appeared on the node after a static
+			// catalog observation. The unpinned command would have succeeded.
+			n := peer.app.router.nodes()[0]
+			peer.app.router.mu.Lock()
+			n.info.TemplateCatalog = slices.Clone(n.info.TemplateCatalog)
+			n.info.TemplateCatalog[0].ManifestSHA256 = strings.Repeat("c", 64)
+			peer.app.router.mu.Unlock()
+			peer.request(peer.public, "POST", "/sandboxes", `{"templateID":"base"}`, nil, 409)
+		}
+		var calls atomic.Int32
+		for _, n := range peer.app.router.nodes() {
+			n.service = generationCreateService{n.service, &calls, status["manifestSHA256"].(string)}
+		}
+		want := 409
+		if count == 2 {
+			want = 201
+		}
+		peer.request(peer.public, "POST", "/v2/sandboxes", `{"templateID":"py"}`, nil, want)
+		if int(calls.Load()) != count {
+			t.Fatalf("generation refusal: attempted %d of %d nodes", calls.Load(), count)
+		}
+	}
+}
+
 func TestOnlineTemplateMetadataUnavailableFailsClosed(t *testing.T) {
 	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1)
 	build := f.request(f.public, "POST", "/v3/templates", `{"templateID":"runtime","alias":"py","image":"python"}`, nil, 202)
 	path, _ := awaitOnlineTemplate(t, f, build, "ready")
+	peer := readOnlyTemplatePeer(t, f)
 	if err := f.app.policy.Close(); err != nil {
 		t.Fatal(err)
 	}
+	peer.request(peer.public, "GET", "/v1/templates", "", nil, 503)
+	peer.request(peer.public, "GET", "/v2/templates", "", nil, 503)
+	peer.request(peer.public, "GET", "/templates/aliases/py", "", nil, 503)
+	peer.request(peer.public, "POST", "/sandboxes", `{"templateID":"base"}`, nil, 503)
+	peer.request(peer.public, "DELETE", "/templates/runtime", "", nil, 503)
 	for _, name := range []string{"runtime", "py", "base"} {
 		f.request(f.public, "POST", "/sandboxes", `{"templateID":"`+name+`"}`, nil, 503)
 		f.request(f.public, "GET", "/templates/aliases/"+name, "", nil, 503)
