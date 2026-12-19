@@ -24,11 +24,11 @@ const (
 
 var fcNodeSharedChunks = NewSharedChunkCache(fcDefaultSharedChunkCacheBytes)
 
-// SharedChunkKey identifies an entry in a verified guest-sorted index, not a
-// guest address: multiple dirty runs can occupy the same 64 KiB window.
+// SharedChunkKey identifies a verified stream and an entry in its guest-sorted
+// index. Multiple dirty runs can occupy the same 64 KiB window.
 type SharedChunkKey struct {
-	PayloadSHA256 [32]byte
-	ChunkIdx      uint32
+	CompressedSHA256 [32]byte
+	ChunkIdx         uint32
 }
 
 // SharedChunkCache is a node-wide LRU of immutable, verified chunks. Lookups
@@ -153,7 +153,7 @@ func (c *SharedChunkCache) load(key SharedChunkKey, b *fcChunkPager, prefetch bo
 	if c.maxBytes == 0 {
 		return read()
 	}
-	s := &c.shards[(uint32(key.PayloadSHA256[0])^key.ChunkIdx)&(fcSharedChunkShards-1)]
+	s := &c.shards[(uint32(key.CompressedSHA256[0])^key.ChunkIdx)&(fcSharedChunkShards-1)]
 	var stop <-chan struct{}
 	if prefetch {
 		stop = b.stop
@@ -248,8 +248,7 @@ func withSharedBase() fcChunkOption {
 	return func(b *fcChunkPager) { b.borrowBase = true }
 }
 
-// Cache identity always comes from the verified index. A single-layer
-// caller may additionally pin the expected binary payload digest.
+// A single-layer caller may additionally pin the expected stream digest.
 func withSharedChunkCache(c *SharedChunkCache, expected ...[32]byte) fcChunkOption {
 	return func(b *fcChunkPager) {
 		b.shared = c
@@ -277,8 +276,9 @@ func (l *fcChunkLayer) readIndex(ctx context.Context, image *fcImage, p fcHibern
 	if err != nil {
 		return err
 	}
-	// fcReadChunkIndex verified the exact, lowercase SHA-256 string.
-	_, err = hex.Decode(l.digest[:], []byte(p.PayloadSHA256))
+	// Admission verified the full stream. The index digest alone covers
+	// only the layout and CRC32C values, not the chunk bytes.
+	_, err = hex.Decode(l.digest[:], []byte(p.CompressedSHA256))
 	return err
 }
 

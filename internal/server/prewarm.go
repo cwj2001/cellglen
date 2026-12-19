@@ -189,7 +189,7 @@ func (s *sandboxGateway) prewarm(w http.ResponseWriter, r *http.Request) {
 			defer s.prewarms.done(id)
 			ctx, cancel := context.WithTimeout(base, target.wakeTimeout())
 			defer cancel()
-			if _, err := target.maybeWake(ctx, selected); err != nil && !errors.Is(err, context.Canceled) {
+			if _, err := target.maybeWake(ctx, selected, true); err != nil && !errors.Is(err, context.Canceled) {
 				slog.Warn("sandbox prewarm failed", "sandboxID", id, "error", err)
 			}
 		}()

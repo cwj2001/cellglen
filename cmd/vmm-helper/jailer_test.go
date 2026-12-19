@@ -379,6 +379,84 @@ func TestJailerProcess(t *testing.T) {
 	})
 }
 
+func TestJailerExecve(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("jailer mounts and credential drop require root")
+	}
+	testuserns.Require(t, "-mpf") // unshare also makes the new mounts private.
+	jailer, err := os.Open(compileJailer(t, `#include "main.c"`))
+	uffdMust(t, err)
+	defer jailer.Close()
+
+	// The pivoted root has no dynamic loader.
+	probe := filepath.Join(t.TempDir(), "firecracker")
+	build := exec.Command("go", "build", "-o", probe, "./testdata/jailer_probe.go")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build execve probe: %v\n%s", err, out)
+	}
+
+	for _, mode := range []string{"cold", "file", "uffd"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := shortSocketDir(t)
+			s := jailSpec{ID: mode, UID: 12345, RootPath: filepath.Join(dir, "root"), UFFD: mode == "uffd"}
+			out := filepath.Join(dir, "out")
+			uffdMust(t, os.Mkdir(s.RootPath, 0755))
+			uffdMust(t, os.Mkdir(out, 0755))
+			marker := func(name string) string {
+				path := filepath.Join(dir, name)
+				uffdMust(t, os.WriteFile(path, []byte(filepath.Base(name)), 0644))
+				return path
+			}
+			marker("root/jail-root")
+			marker("out/output")
+
+			files := []*os.File{nil} // fd 3 is filled once the mount numbers are known.
+			mount := func(path string, readOnly bool) int {
+				t.Helper()
+				src, err := absolute(path, unix.O_PATH)
+				uffdMust(t, err)
+				defer src.Close()
+				m, err := cloneMount(src, readOnly)
+				uffdMust(t, err)
+				t.Cleanup(func() { m.Close() })
+				files = append(files, m)
+				return len(files) + 2
+			}
+			s.Root, s.Out = mount(s.RootPath, false), mount(out, false)
+			s.Disk = mount(marker("disk"), false)
+			s.Binary, s.Kernel = mount(probe, true), mount(marker("kernel"), true)
+			for i := range s.Devices {
+				s.Devices[i] = mount("/dev/null", false)
+			}
+			if mode != "cold" {
+				s.State = mount(marker("state"), true)
+				if s.UFFD {
+					path := filepath.Join(dir, "uffd.sock")
+					listenUFFD(t, path)
+					s.Backend = mount(path, true)
+				} else {
+					s.Backend = mount(marker("memory"), true)
+				}
+			}
+			netns, err := os.Open("/proc/self/ns/net")
+			uffdMust(t, err)
+			defer netns.Close()
+			s.NetNS = 3 + len(files)
+			files = append(files, netns, netns) // Include an unreferenced extra fd.
+			data, err := encodeJailSpecBinary(s, false)
+			uffdMust(t, err)
+			files[0] = jailerRequest(t, data)
+			cmd := jailCommand("", jailer, files)
+			cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS | unix.CLONE_NEWPID}
+			got, err := cmd.CombinedOutput()
+			if want := fmt.Sprintf("%s %d %d", mode, s.UID, s.UID); err != nil || string(got) != want {
+				t.Fatalf("jailer execve: %v: got %q, want %q", err, got, want)
+			}
+		})
+	}
+}
+
 // Measure process startup through the first authorization failure, not VM boot.
 func BenchmarkJailerStartup(b *testing.B) {
 	helper := filepath.Join(b.TempDir(), "vmm-helper")

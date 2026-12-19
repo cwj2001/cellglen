@@ -38,7 +38,7 @@ func (w wakeDataTarget) DataTarget(ctx context.Context, id, token string, guestP
 		problem.Status == http.StatusBadGateway && guestPort == core.EnvdPort && guestproxy.IsEnvdHealthProbe(ctx)) {
 		return target, transport, err
 	}
-	woke, wakeErr := w.maybeWake(ctx, guestproxy.TargetSelection(ctx, id, token, guestPort))
+	woke, wakeErr := w.maybeWake(ctx, guestproxy.TargetSelection(ctx, id, token, guestPort), false)
 	if wakeErr != nil {
 		return url.URL{}, nil, wakeErr
 	}
@@ -113,13 +113,19 @@ func (w wakeDataTarget) wakeInstance(ctx context.Context, selected guestproxy.Re
 	return i, nil
 }
 
-func (w wakeDataTarget) maybeWake(ctx context.Context, selected guestproxy.Request) (bool, error) {
+func (w wakeDataTarget) maybeWake(ctx context.Context, selected guestproxy.Request, prewarm bool) (bool, error) {
+	// Bound authentication by ctx, but keep a prewarm admitted until the
+	// shared wake (which has its own timeout) finishes, even during shutdown.
+	waitCtx := ctx
+	if prewarm {
+		waitCtx = context.WithoutCancel(ctx)
+	}
 	if local, ok := w.node.service.(trafficWakeService); ok {
-		woke, problem := local.MaybeWakeForTraffic(ctx, selected, w.node.info.Owner)
+		woke, problem := local.MaybeWakeForTraffic(waitCtx, selected, w.node.info.Owner)
 		if problem != nil {
 			return false, problem
 		}
-		return woke, ctx.Err()
+		return woke, waitCtx.Err()
 	}
 	svc, ok := w.node.service.(nodeagent.SuspensionService)
 	if !ok {
@@ -147,8 +153,8 @@ func (w wakeDataTarget) maybeWake(ctx context.Context, selected guestproxy.Reque
 		return nil, w.resumeForTraffic(wakeCtx, selected, svc)
 	})
 	select {
-	case <-ctx.Done():
-		return false, ctx.Err()
+	case <-waitCtx.Done():
+		return false, waitCtx.Err()
 	case res := <-ch:
 		return res.Err == nil, res.Err
 	}

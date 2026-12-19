@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
@@ -385,6 +386,39 @@ func TestPrewarmStaysOnControlPlane(t *testing.T) {
 			t.Fatalf("%s was captured by prewarm", path)
 		}
 	}
+}
+
+func TestPrewarmTracksCancelledWakeUntilResumeReturns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newPrewarmFixture(t, "hibernated", true)
+		// Hold Resume after it observes cancellation but before it returns.
+		f.probe.resumeReturns = make(chan error)
+		status, body := f.call(f.id, f.tokenHeader())
+		expectPrewarm(t, status, body, http.StatusAccepted, "waking")
+		f.waitStarted()
+		f.cancel()
+		drained := make(chan struct{})
+		go func() {
+			f.app.prewarms.close()
+			close(drained)
+		}()
+		synctest.Wait()
+		if f.inflight() != 1 {
+			t.Error("cancellation released the prewarm slot before Resume returned")
+		}
+		select {
+		case <-drained:
+			t.Error("prewarm drain finished before Resume returned")
+		default:
+		}
+		if err := <-f.probe.resumeReturns; !errors.Is(err, context.Canceled) {
+			t.Errorf("Resume returned %v, want cancellation", err)
+		}
+		<-drained
+		if f.inflight() != 0 {
+			t.Fatal("completed wake retained its prewarm slot")
+		}
+	})
 }
 
 func TestPrewarmCloseDrains(t *testing.T) {

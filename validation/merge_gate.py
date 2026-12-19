@@ -31,6 +31,7 @@ EXCLUDED = {
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestCaptureHugeSparseFileRemainsSparse"),
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestCaptureCopyBoundsMutationAndOwnership"),
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestNetworkSetupAndChildrenStayInPrivateNamespace"),
+    ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestJailerExecve"),
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestRootOnlyAPISocketBecomesNodeAccessibleOnlyAtHandoff"),
     # Ubuntu 24.04 GitHub Actions AppArmor can deny the uid_map write for unshare -Ur or -Urn.
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestHostNATPrefixObservationIsolatedPerSlot"),
@@ -46,6 +47,9 @@ EXCLUDED = {
     # Unprivileged Linux hosts default vm.unprivileged_userfaultfd=0; exercised in root/KVM runs.
     ("github.com/cwj2001/cellglen/internal/vmm/firecracker", "TestUFFDRealKernelPageIn"),
     ("github.com/cwj2001/cellglen/internal/worker", "TestFCUFFDZstdOverlay/kernel"),
+    ("github.com/cwj2001/cellglen/internal/worker", "TestFCUFFDChunkParityAndRebase/32MiB/kernel"),
+    ("github.com/cwj2001/cellglen/internal/worker", "TestFCUFFDChunkParityAndRebase/256MiB/kernel"),
+    ("github.com/cwj2001/cellglen/internal/worker", "TestFCChunkHotFrontAndRestore/kernel"),
     ("github.com/cwj2001/cellglen/internal/helperpolicy", "TestRootPolicyReplacementAndInitialBootstrap"),
     ("github.com/cwj2001/cellglen/internal/helperpolicy", "TestMissingCurrentPolicyRetainsPredecessorCustody"),
 }

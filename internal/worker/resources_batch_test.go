@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -117,6 +118,46 @@ func TestBatchSQLiteConcurrentDurability(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBatchSQLiteLeaderReturnsWhileFollowersQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		db := batchDatabase(t, filepath.Join(t.TempDir(), "writes.sqlite"))
+		var b SQLiteBatcher
+		submit := func(id int, release <-chan struct{}) <-chan error {
+			done := make(chan error, 1)
+			go func() {
+				done <- b.Do(t.Context(), db, func(tx *sql.Tx) error {
+					<-release
+					_, err := tx.Exec("INSERT INTO writes VALUES(?)", id)
+					return err
+				})
+			}()
+			synctest.Wait()
+			return done
+		}
+
+		commit, drain := make(chan struct{}), make(chan struct{})
+		leader := submit(1, commit)
+		first := submit(2, drain)
+		close(commit)
+		synctest.Wait() // The first follower now holds the writer.
+		second := submit(3, drain)
+		select {
+		case err := <-leader:
+			if err != nil {
+				t.Error(err)
+			}
+		default:
+			t.Error("committed leader still waiting for followers")
+		}
+		close(drain)
+		for _, done := range []<-chan error{first, second} {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
 }
 
 func TestBatchSQLiteOuterRollbackFailsEveryFollower(t *testing.T) {

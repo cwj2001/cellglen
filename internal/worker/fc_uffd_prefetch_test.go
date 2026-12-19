@@ -225,7 +225,7 @@ func TestFCUFFDPrefetchCloseDuringSharedFlight(t *testing.T) {
 	mem, path, p, _ := fcTestChunkWire(t)
 	leader := fcOpenTestChunks(t, mem, path, p, fcChunkTestSize, withChunkPrefetchBudget(0))
 	cache := NewSharedChunkCache(2 * fcDiffChunkSize)
-	key := SharedChunkKey{PayloadSHA256: leader.layers[0].digest, ChunkIdx: 1}
+	key := SharedChunkKey{CompressedSHA256: leader.layers[0].digest, ChunkIdx: 1}
 	synctest.Test(t, func(t *testing.T) {
 		release := make(chan struct{})
 		go func() {

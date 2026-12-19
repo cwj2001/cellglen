@@ -64,14 +64,14 @@ func (b *SQLiteBatcher) writerLeased(db *sql.DB) bool {
 func (b *SQLiteBatcher) record(size uint64) {
 	b.batches.Add(1)
 	b.ops.Add(size)
-	// Only the current leader records stats.
+	// Only the current writer records stats.
 	if size > b.maxBatch.Load() {
 		b.maxBatch.Store(size)
 	}
 }
 
 // Do returns success only after COMMIT. Once submitted, wait for the outcome
-// even on cancellation: the callback may already be executing on the leader.
+// even on cancellation: the callback may already be executing.
 func (b *SQLiteBatcher) Do(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -89,12 +89,23 @@ func (b *SQLiteBatcher) Do(ctx context.Context, db *sql.DB, fn func(*sql.Tx) err
 	// No channel, queue allocation, savepoint or batching delay when idle.
 	b.record(1)
 	result := singleTransaction(ctx, db, fn)
+	b.mu.Lock()
+	pending := len(b.pending) != 0
+	b.running = pending
+	b.mu.Unlock()
+	if pending {
+		go b.drain(db)
+	}
+	return result
+}
+
+func (b *SQLiteBatcher) drain(db *sql.DB) {
 	for {
 		b.mu.Lock()
 		if len(b.pending) == 0 {
 			b.running = false
 			b.mu.Unlock()
-			return result
+			return
 		}
 		size := min(256, len(b.pending))
 		batch := b.pending[:size:size]
