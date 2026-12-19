@@ -9,16 +9,20 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
+	"golang.org/x/sys/unix"
 )
 
 func connectFrame(payload []byte) []byte {
@@ -79,6 +83,238 @@ func readAllConnectJSONFrames(t *testing.T, body io.Reader) ([]parsedStreamEvent
 		events = append(events, ev)
 	}
 	return events, endFrame
+}
+
+type drainTestPipe struct {
+	r, w *os.File
+	gate <-chan struct{}
+	done chan struct{}
+	out  bytes.Buffer
+	err  error
+}
+
+func newDrainTestPipe(t *testing.T, gate <-chan struct{}) *drainTestPipe {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = w.Close()
+		_ = r.Close()
+	})
+	return &drainTestPipe{r: r, w: w, gate: gate, done: make(chan struct{})}
+}
+
+func (p *drainTestPipe) writeAndClose(t *testing.T, data string) {
+	t.Helper()
+	if _, err := p.w.WriteString(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.w.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (p *drainTestPipe) read(progress *pipeProgressTracker) {
+	defer close(p.done)
+	defer p.r.Close()
+	if p.gate != nil {
+		<-p.gate
+	}
+	var buf [256]byte
+	for {
+		n, err := p.r.Read(buf[:])
+		if n > 0 {
+			progress.record(n)
+			p.out.Write(buf[:n])
+		}
+		if err != nil {
+			p.err = err
+			return
+		}
+	}
+}
+
+func (p *drainTestPipe) checkOutput(t *testing.T, want string) {
+	t.Helper()
+	if p.err != io.EOF || p.out.String() != want {
+		t.Errorf("read %q, %v; want %q, EOF", p.out.String(), p.err, want)
+	}
+}
+
+func startTestPipeDrain(cfg pipeDrainConfig, pipes ...*drainTestPipe) <-chan struct{} {
+	progress := newPipeProgressTracker()
+	files := make([]*os.File, len(pipes))
+	for i, p := range pipes {
+		files[i] = p.r
+		go p.read(progress)
+	}
+	ioDone := make(chan struct{})
+	go func() {
+		for _, p := range pipes {
+			<-p.done
+		}
+		close(ioDone)
+	}()
+	drained := make(chan struct{})
+	go func() {
+		waitForPipeDrain(ioDone, progress, cfg, files...)
+		close(drained)
+	}()
+	return drained
+}
+
+func awaitTestPipeDrain(t *testing.T, drained <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-drained:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for pipe drain")
+	}
+}
+
+func TestWaitForPipeDrainDelayedReaderWithUnreadBytes(t *testing.T) {
+	cfg := pipeDrainConfig{stallTimeout: 50 * time.Millisecond, hardCap: 120 * time.Millisecond}
+	gate := make(chan struct{})
+	stdout := newDrainTestPipe(t, gate)
+	stderr := newDrainTestPipe(t, gate)
+	stdout.writeAndClose(t, "dp-ok\n")
+	stderr.writeAndClose(t, "err-ok\n")
+
+	drained := startTestPipeDrain(cfg, stdout, stderr)
+	time.Sleep(220 * time.Millisecond)
+	close(gate)
+	awaitTestPipeDrain(t, drained)
+	stdout.checkOutput(t, "dp-ok\n")
+	stderr.checkOutput(t, "err-ok\n")
+}
+
+func TestWaitForPipeDrainActiveProgressAndHardCap(t *testing.T) {
+	t.Run("active_progress_extends_deadline", func(t *testing.T) {
+		cfg := pipeDrainConfig{stallTimeout: 70 * time.Millisecond, hardCap: 500 * time.Millisecond}
+		p := newDrainTestPipe(t, nil)
+		drained := startTestPipeDrain(cfg, p)
+		for _, chunk := range []string{"one", "two", "three"} {
+			if _, err := p.w.WriteString(chunk); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(35 * time.Millisecond)
+		}
+		p.writeAndClose(t, "four")
+		awaitTestPipeDrain(t, drained)
+		p.checkOutput(t, "onetwothreefour")
+	})
+
+	t.Run("noisy_grandchild_bounded_by_hard_cap", func(t *testing.T) {
+		cfg := pipeDrainConfig{stallTimeout: 70 * time.Millisecond, hardCap: 200 * time.Millisecond}
+		p := newDrainTestPipe(t, nil)
+		ticker := time.NewTicker(15 * time.Millisecond)
+		t.Cleanup(ticker.Stop)
+		deadline := time.After(time.Second)
+		start := time.Now()
+		drained := startTestPipeDrain(cfg, p)
+		for {
+			select {
+			case <-ticker.C:
+				if _, err := p.w.WriteString("x"); err != nil && !errors.Is(err, unix.EPIPE) {
+					t.Fatal(err)
+				}
+			case <-drained:
+				elapsed := time.Since(start)
+				if elapsed < cfg.hardCap || elapsed >= time.Second || !errors.Is(p.err, os.ErrClosed) || p.out.Len() == 0 {
+					t.Fatalf("drained after %v, read %d bytes, err=%v", elapsed, p.out.Len(), p.err)
+				}
+				return
+			case <-deadline:
+				t.Fatal("continuous writes prevented the hard cap from ending the drain")
+			}
+		}
+	})
+}
+
+func TestWaitForPipeDrainOnePipeHupUnreadOtherPipeLeaked(t *testing.T) {
+	cfg := pipeDrainConfig{stallTimeout: 60 * time.Millisecond, hardCap: time.Second}
+	gate := make(chan struct{})
+	stdout := newDrainTestPipe(t, gate)
+	stdout.writeAndClose(t, "buffered-stdout\n")
+	stderr := newDrainTestPipe(t, nil)
+
+	start := time.Now()
+	drained := startTestPipeDrain(cfg, stdout, stderr)
+	select {
+	case <-stderr.done:
+		if elapsed := time.Since(start); elapsed < cfg.stallTimeout || !errors.Is(stderr.err, os.ErrClosed) {
+			t.Errorf("silent stderr finished after %v, err=%v", elapsed, stderr.err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Error("silent stderr still open while buffered stdout waits for its reader")
+	}
+	time.Sleep(time.Until(start.Add(140 * time.Millisecond)))
+	close(gate)
+	awaitTestPipeDrain(t, drained)
+	stdout.checkOutput(t, "buffered-stdout\n")
+}
+
+func TestProcessLeakedGrandchildTerminatesWithinStallTimeout(t *testing.T) {
+	srv, _, curUser := newTestServer(t)
+	u, err := srv.users.lookupUser(curUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	stdinOff := false
+	start := time.Now()
+	proc, sub, err := srv.procs.startProcess(startProcessOpts{
+		user:        u,
+		defaultDirs: dir,
+		req: &StartRequest{
+			Process: &ProcessConfig{
+				Cmd:  "/bin/sh",
+				Args: []string{"-c", `sleep 30 & echo $! > child.pid; printf "parent-out\n"`},
+			},
+			Stdin: &stdinOff,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proc.unsubscribe(sub)
+	t.Cleanup(func() {
+		raw, err := os.ReadFile(filepath.Join(dir, "child.pid"))
+		pid, ok := parseUint32Strict(strings.TrimSpace(string(raw)))
+		if err != nil || !ok || pid <= 1 {
+			_ = proc.sendSignal(unix.SIGKILL)
+			t.Errorf("invalid child PID file: %q, %v", raw, err)
+			return
+		}
+		if err := unix.Kill(int(pid), unix.SIGKILL); err != nil {
+			t.Errorf("kill leaked sleep: %v", err)
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	var stdout bytes.Buffer
+	for {
+		ev, ok, err := sub.Next(ctx)
+		if err != nil || !ok {
+			t.Fatalf("missing EndEvent: %v", err)
+		}
+		if ev.Data != nil {
+			stdout.Write(ev.Data.Stdout)
+		}
+		if ev.End != nil {
+			elapsed := time.Since(start)
+			if !ev.End.Exited || ev.End.ExitCode != 0 || stdout.String() != "parent-out\n" {
+				t.Fatalf("EndEvent=%+v, stdout=%q", ev.End, stdout.String())
+			}
+			if elapsed < postExitPipeStallTimeout || elapsed >= 2*time.Second {
+				t.Fatalf("unexpected time to EndEvent: %v", elapsed)
+			}
+			return
+		}
+	}
 }
 
 func TestProcessStartCleanEnvAndNonZeroExit(t *testing.T) {
