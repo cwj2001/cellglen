@@ -1,0 +1,33 @@
+internal/datagateway/handler.go
+  s_b49cf954baacf4::t_7f227670af7f7f 11,14-17,44-84,93,98,120-183
+internal/datagateway/handler_bench_test.go
+  s_b49cf954baacf4::t_0067b900d4e9f6 1-48
+internal/guestproxy/policy.go
+  s_b49cf954baacf4::t_71091ce1bb880f 13-14,48-56,65-73,77-97,100-102,106-109,112,115,118,121,126-127,133,139-182,199-201,226-250,253,256-270,272
+internal/guestproxy/policy_test.go
+  s_b49cf954baacf4::t_d28ceae06e2264 4,7,10-11,181,210-382,384,386-397
+internal/nodeagent/data.go
+  s_b49cf954baacf4::t_f7a0f922f63fb7 11,207-216,221-227,265-270,274-275,278-285
+internal/nodeagent/data_bench_test.go
+  s_b49cf954baacf4::t_4980f231ec37e9 1-301
+internal/server/proxy.go
+  s_b49cf954baacf4::t_c5c2396030fef8 5-6,9-24,26-30
+internal/server/server.go
+  s_b49cf954baacf4::t_d6da7cb4d6fbff 20,25,42,78
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7b5cc36fb6a2e6f1bd2f56780d9898473cb73b9f",
+  "prompts": {},
+  "sessions": {
+    "s_b49cf954baacf4": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "77c92b37-3d81-4492-8ae2-99350c9af9c8",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
