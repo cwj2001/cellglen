@@ -23,7 +23,7 @@ import (
 	"sync"
 )
 
-type admittingOperation struct {
+type journalAdmission struct {
 	done       chan struct{}
 	templateID string
 }
@@ -33,7 +33,7 @@ type journal struct {
 	readDB  *sql.DB
 	batcher worker.SQLiteBatcher
 	// Agent.mu protects the interval between reservation and durable admission.
-	admittingKeys   map[string]admittingOperation
+	admittingKeys   map[string]journalAdmission
 	admittingIDs    map[string]chan struct{}
 	createdOutcomes string
 	lock            *os.File

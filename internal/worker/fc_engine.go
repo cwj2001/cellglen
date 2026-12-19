@@ -13,7 +13,6 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -109,6 +108,10 @@ type Firecracker struct {
 	netDir                     string
 	netUsed                    map[int]string
 	netByID                    map[string]int
+
+	planMu    sync.Mutex
+	plans     map[string]*fcNetworkPlan
+	planSweep time.Time
 }
 
 var _ Engine = (*Firecracker)(nil)
@@ -342,15 +345,20 @@ func (f *Firecracker) network(ctx context.Context, i core.Instance, s core.Stora
 		}
 		guestPorts[idx] = uint16(p.GuestPort)
 	}
+	cached := f.takeNetworkPlan(i.ID)
 	var plan firecracker.NetworkPlan
 	if i.StorageMode != "none" {
 		request, err := networkRequest(i.Egress.Request, i.StorageMode, s)
 		if err != nil {
 			return n, err
 		}
-		plan, err = firecracker.PrepareNetwork(ctx, f.Config().Helper, i.ID, n.Index, request)
-		if err != nil {
-			return n, err
+		if !restore && cached.matches(request, i.Egress.Digest) {
+			plan = cached.plan
+		} else {
+			plan, err = firecracker.PrepareNetwork(ctx, f.Config().Helper, i.ID, n.Index, request)
+			if err != nil {
+				return n, err
+			}
 		}
 	}
 	if egress.ValidateCaptured(i.Egress) != nil {
@@ -474,6 +482,30 @@ func (f *Firecracker) UpdateNetwork(ctx context.Context, i core.Instance, newEgr
 	return n.Index, updated.Receipt, nil
 }
 
+// Only the storage projection survives into net-up. Match the exact helper
+// wire request (including ordered pins) without retaining caller-owned slices.
+type fcNetworkPlan struct {
+	request []byte
+	plan    firecracker.NetworkPlan
+	expires time.Time
+}
+
+func (p *fcNetworkPlan) matches(request firecracker.NetworkRequest, digest string) bool {
+	if p == nil || p.plan.Policy.Digest != digest || !time.Now().Before(p.expires) {
+		return false
+	}
+	wire, err := json.Marshal(request)
+	return err == nil && bytes.Equal(wire, p.request)
+}
+
+func (f *Firecracker) takeNetworkPlan(id string) *fcNetworkPlan {
+	f.planMu.Lock()
+	defer f.planMu.Unlock()
+	p := f.plans[id]
+	delete(f.plans, id)
+	return p
+}
+
 // PlanEgress resolves through the root helper before accepting a create. Planning
 // has no native effect; slot one supplies the node-wide fenced topology inventory.
 func (f *Firecracker) PlanEgress(ctx context.Context, id string, request egress.Request, mode string, storage core.Storage) (egress.Captured, error) {
@@ -482,7 +514,39 @@ func (f *Firecracker) PlanEgress(ctx context.Context, id string, request egress.
 		return egress.Captured{}, err
 	}
 	plan, err := firecracker.PrepareNetwork(ctx, f.Config().Helper, id, 1, r)
-	return plan.Policy, err
+	if err != nil || mode == "none" {
+		return plan.Policy, err
+	}
+	wire, err := json.Marshal(r)
+	if err != nil {
+		return egress.Captured{}, err
+	}
+	// Abandoned admissions are short-lived and bounded. The helper still
+	// authorizes the captured policy against live inventory at net-up.
+	const maxPlans = 1024
+	const ttl = 30 * time.Second
+	now := time.Now()
+	f.planMu.Lock()
+	defer f.planMu.Unlock()
+	if f.plans == nil {
+		f.plans = make(map[string]*fcNetworkPlan)
+	}
+	if !now.Before(f.planSweep) {
+		for key, p := range f.plans {
+			if !now.Before(p.expires) {
+				delete(f.plans, key)
+			}
+		}
+		f.planSweep = now.Add(ttl)
+	}
+	if len(f.plans) >= maxPlans {
+		for key := range f.plans {
+			delete(f.plans, key)
+			break
+		}
+	}
+	f.plans[id] = &fcNetworkPlan{request: wire, plan: plan, expires: now.Add(ttl)}
+	return plan.Policy, nil
 }
 
 func (f *Firecracker) CheckEgressRestore(ctx context.Context, id string, captured egress.Captured, mode string, storage core.Storage) error {
@@ -774,8 +838,20 @@ func (f *Firecracker) reserveNetwork(id string) (fcNetwork, error) {
 	return n, nil
 }
 func reflink(ctx context.Context, src, dst string) error {
-	if err := exec.CommandContext(ctx, "cp", "--reflink=auto", "--sparse=always", "--", src, dst).Run(); err != nil {
-		return errors.New("Firecracker rootfs reflink failed")
+	return cloneFCRootfs(ctx, nil, src, dst, firecracker.VerifiedRootfs{})
+}
+
+func cloneFCRootfs(ctx context.Context, driver fcDriver, src, dst string, verified firecracker.VerifiedRootfs) error {
+	var err error
+	if cloner, ok := driver.(interface {
+		CloneRootfs(context.Context, string, string, firecracker.VerifiedRootfs) error
+	}); ok {
+		err = cloner.CloneRootfs(ctx, src, dst, verified)
+	} else {
+		err = fcRootfsCache.Clone(ctx, src, dst, 0600, verified)
+	}
+	if err != nil {
+		return fmt.Errorf("Firecracker rootfs reflink failed: %w", err)
 	}
 	return nil
 }
@@ -919,12 +995,15 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 			defer base.close()
 		}
 	}
-	var rootfsGeom firecracker.RootfsGeometry
+	var verified firecracker.VerifiedRootfs
 	if compact == nil {
-		if rootfsGeom, err = validateFCRootfsWithQuota(source, i.DiskSizeMB, f.w.resources); err != nil {
+		if verified, err = verifyFCRootfs(source, i.DiskSizeMB, f.w.resources); err != nil {
 			return
 		}
 	}
+	// Templates and raw snapshots supply the guest inode count at admission.
+	// Compact restores can only verify and record it after materialization.
+	rootfsGeom := verified.Geometry()
 	var passwd []byte
 	if i.StorageMode != "none" {
 		passwd, err = readCredentials(s)
@@ -958,20 +1037,26 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 		return
 	}
 	mark("native restore")
-	var alive bool
-	alive, err = f.IsRunning(ctx, i)
-	if err != nil {
-		return
+	_, vmErr := os.Lstat(f.vmDir(i.ID))
+	_, netErr := os.Lstat(f.netPath(i.ID))
+	// A fresh, locally absent ID still goes through exclusive slot reservation
+	// and the root helper's custody checks. Recovery must also prove UFFD custody.
+	if snap != nil || cont != nil || !os.IsNotExist(vmErr) || !os.IsNotExist(netErr) {
+		var alive bool
+		alive, err = f.IsRunning(ctx, i)
+		if err != nil {
+			return
+		}
+		if alive {
+			err = errors.New("Firecracker instance already running")
+			return
+		}
 	}
-	if alive {
-		err = errors.New("Firecracker instance already running")
-		return
-	}
-	if _, e := os.Stat(f.vmDir(i.ID)); !os.IsNotExist(e) {
+	if !os.IsNotExist(vmErr) {
 		err = errors.New("Firecracker VM directory already exists")
 		return
 	}
-	if _, e := os.Lstat(f.netPath(i.ID)); !os.IsNotExist(e) {
+	if !os.IsNotExist(netErr) {
 		err = errors.New("Firecracker network record already exists")
 		return
 	}
@@ -992,7 +1077,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	disk := filepath.Join(f.vmDir(i.ID), "rootfs.ext4")
 	memDir := source
 	if compact == nil {
-		if err = reflink(ctx, filepath.Join(source, "rootfs.ext4"), disk); err != nil {
+		if err = cloneFCRootfs(ctx, f.driver, filepath.Join(source, "rootfs.ext4"), disk, verified); err != nil {
 			return
 		}
 	} else {
@@ -1193,7 +1278,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 		return
 	}
 	mark("host listener readiness")
-	err = f.w.provePortListeners(ctx, i)
+	err = f.w.provePortListeners(ctx, i, snap == nil)
 	if err == nil {
 		mark("done")
 	}
@@ -1273,6 +1358,7 @@ func (f *Firecracker) Remove(ctx context.Context, i core.Instance) (err error) {
 	if !identifier.MatchString(i.ID) {
 		return errors.New("invalid instance ID")
 	}
+	f.takeNetworkPlan(i.ID)
 	b, e := os.ReadFile(f.netPath(i.ID))
 	var n fcNetwork
 	validNetwork := e == nil && json.Unmarshal(b, &n) == nil && n.Index >= 1 && n.Index <= 32767

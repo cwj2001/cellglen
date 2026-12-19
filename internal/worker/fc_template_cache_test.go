@@ -10,6 +10,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/fctemplate"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
 func quotaTemplate(t *testing.T) (*Firecracker, TemplateConfig, fctemplate.Manifest, string) {
@@ -198,6 +199,14 @@ func TestFirecrackerTemplateCacheInterruptedPublication(t *testing.T) {
 			_, err = f.RegisterTemplate(ctx, spec)
 			fcMust(t, err)
 			fcMust(t, validateFCCache(dest, m))
+			if reused {
+				// The interrupted publisher ran without quota. Registration must
+				// inspect the existing cache inode before handing it to a VM.
+				noReopen := watchRootfsOpens(t, filepath.Join(dest, "rootfs.ext4"))
+				_, err = validateFCRootfsWithQuota(dest, spec.DiskSizeMB, n)
+				fcMust(t, err)
+				noReopen()
+			}
 			checkCharge(true)
 			fcMust(t, f.UnregisterTemplate(spec.ID))
 			checkCharge(false)
@@ -327,6 +336,12 @@ func TestFirecrackerDynamicTemplatePostPublishCancellationAndReplacement(t *test
 	requireTemplateCache(t, f, dir, m, false)
 	_, err = f.RegisterTemplate(t.Context(), spec)
 	fcMust(t, err)
+	// Rebuild the same input path with different ext4 geometry but the same
+	// raw size. The replacement must not inherit the old cached inode ceiling.
+	rootfs := filepath.Join(spec.Dir, "rootfs.ext4")
+	makeExt4File(t, rootfs, m.RootfsBytes, 1024)
+	want, err := firecracker.InspectRootfsExt4(rootfs)
+	fcMust(t, err)
 	fcMust(t, os.WriteFile(filepath.Join(spec.Dir, "snapshot.state"), []byte("new state"), 0600))
 	next, err := m.Measure(spec.Dir)
 	fcMust(t, err)
@@ -350,8 +365,51 @@ func TestFirecrackerDynamicTemplatePostPublishCancellationAndReplacement(t *test
 		t.Fatalf("superseded cache not reclaimed: %v", err)
 	}
 	requireTemplateCache(t, f, newDir, next, true)
+	noReopen := watchRootfsOpens(t, filepath.Join(newDir, "rootfs.ext4"))
+	geometry, err := validateFCRootfsWithQuota(newDir, spec.DiskSizeMB, f.w.resources)
+	if err != nil || geometry != want {
+		t.Fatalf("replacement geometry: %+v, want %+v, err=%v", geometry, want, err)
+	}
+	noReopen()
 	fcMust(t, f.UnregisterTemplate(spec.ID))
 	requireTemplateCache(t, f, newDir, next, false)
+}
+
+func TestFirecrackerTemplateGuestInodesAcrossRestores(t *testing.T) {
+	t.Setenv(firecracker.MemBackendEnv, "file")
+	f, _, i := fcCycleFixture(t)
+	ctx := t.Context()
+	n := f.w.resources
+	check := func(id string, extraHost int64) {
+		t.Helper()
+		geom, err := firecracker.InspectRootfsExt4(filepath.Join(f.vmDir(id), "rootfs.ext4"))
+		fcMust(t, err)
+		var guest, host int64
+		fcMust(t, n.readHandle().QueryRow("SELECT guest_inodes,disk_inodes FROM disk_resident WHERE sid=?", id).Scan(&guest, &host))
+		if guest != int64(geom.InodesCount) || host != n.SandboxHostInodeDemand()+extraHost || n.Status().CommittedDiskInodes != host {
+			t.Fatalf("%s: guest=%d host=%d, want guest=%d host=%d", id, guest, host, geom.InodesCount, n.SandboxHostInodeDemand()+extraHost)
+		}
+	}
+	check(i.ID, 0)
+
+	// Same raw size, different ext4 ceilings: neither restore may use the
+	// cached template's geometry or charge guest inodes to the host pool.
+	disk := filepath.Join(f.vmDir(i.ID), "rootfs.ext4")
+	makeExt4File(t, disk, SandboxDiskDemand(i.DiskSizeMB), 1024)
+	compact, resume := fcHibernate(t, f, i, "compact")
+	fcMust(t, f.RestoreSuspended(ctx, i, core.Storage{}, compact, resume))
+	check(i.ID, 4) // materialization directory, memory, state and retained diff
+
+	makeExt4File(t, disk, SandboxDiskDemand(i.DiskSizeMB), 2048)
+	raw := fcCycleSnapshot(i, "raw")
+	_, err := f.Capture(ctx, i, raw.ID)
+	fcMust(t, err)
+	fcMust(t, f.Remove(ctx, i))
+	fork := i
+	fork.ID, fork.AccessToken = "fork", strings.Repeat("b", 64)
+	_, err = f.Restore(ctx, fork, core.Storage{}, raw)
+	fcMust(t, err)
+	check(fork.ID, 0)
 }
 
 func TestFirecrackerDynamicTemplateCacheRetainedByVMOrigin(t *testing.T) {

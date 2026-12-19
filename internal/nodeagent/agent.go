@@ -547,7 +547,11 @@ func (a *Agent) newHTTPServer() (*http.Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &http.Server{Addr: a.cfg.Listen, Handler: a.Handler(), TLSConfig: tc, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 32 << 10}, nil
+	return &http.Server{
+		Addr: a.cfg.Listen, Handler: a.Handler(), TLSConfig: tc,
+		HTTP2:             &http.HTTP2Config{MaxConcurrentStreams: 2048},
+		ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 32 << 10,
+	}, nil
 }
 
 func (a *Agent) Run(ctx context.Context) error {

@@ -19,7 +19,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
-type fcAbsentDriver struct{ kills int }
+type fcAbsentDriver struct{ kills, aliveChecks int }
 
 func (d *fcAbsentDriver) Restore(context.Context, string, fcSnapshot, string, fcNetwork, RuntimeCPUPlacement) (fcRun, error) {
 	return fcRun{}, errors.New("unexpected Restore")
@@ -38,8 +38,11 @@ func (d *fcAbsentDriver) State(context.Context, string) (string, error) {
 	return "", errors.New("unexpected State")
 }
 func (d *fcAbsentDriver) Kill(context.Context, string) error { d.kills++; return nil }
-func (d *fcAbsentDriver) Alive(string) (fcRun, bool, error)  { return fcRun{}, false, nil }
-func (d *fcAbsentDriver) List() ([]string, error)            { return nil, nil }
+func (d *fcAbsentDriver) Alive(string) (fcRun, bool, error) {
+	d.aliveChecks++
+	return fcRun{}, false, nil
+}
+func (d *fcAbsentDriver) List() ([]string, error) { return nil, nil }
 
 func TestFirecrackerIsRunningForwardsCancellation(t *testing.T) {
 	dir := t.TempDir()
@@ -91,6 +94,9 @@ func TestFirecrackerStartupPreservesExistingArtifacts(t *testing.T) {
 			}
 			if driver.kills != 0 {
 				t.Fatal("removed preexisting native artifacts")
+			}
+			if driver.aliveChecks != 1 {
+				t.Fatal("skipped status despite preexisting native state")
 			}
 			if _, e = os.Stat(path); e != nil {
 				t.Fatal("preexisting artifact removed:", e)
@@ -308,10 +314,12 @@ func fcStartupNetwork(t *testing.T, bin string, policy egress.Captured) {
 	}
 	t.Setenv("N1_PLAN", string(planJSON))
 	t.Setenv("N1_NETWORK", string(resultJSON))
+	t.Setenv("N1_CALLS", filepath.Join(bin, "network-calls"))
 	for name, script := range map[string]string{
 		"sudo": "#!/bin/sh\n[ \"$1\" = -n ] || exit 1\nshift\nexec \"$@\"\n",
-		"cp":   "#!/bin/sh\nshift\nexec /bin/cp \"$@\"\n",
+		"cp":   "#!/bin/sh\nexit 99\n",
 		"helper": `#!/bin/sh
+printf '%s\n' "$1" >> "$N1_CALLS"
 slot=$5
 case $1 in
 net-plan) cat >/dev/null; printf '%s' "$N1_PLAN";;
@@ -363,7 +371,7 @@ func TestFirecrackerRestoreThawFailureRetainsExecution(t *testing.T) {
 			t.Setenv("N1_NETWORK", string(resultJSON))
 			for name, script := range map[string]string{
 				"sudo": "#!/bin/sh\n[ \"$1\" = -n ] || exit 1\nshift\nexec \"$@\"\n",
-				"cp":   "#!/bin/sh\nshift\nexec /bin/cp \"$@\"\n",
+				"cp":   "#!/bin/sh\nexit 99\n",
 				"helper": `#!/bin/sh
 case $1 in
 net-plan) cat >/dev/null; printf '%s' "$N1_PLAN";;
@@ -468,6 +476,9 @@ esac
 			var startup *StartupError
 			if !errors.As(err, &startup) || !startup.NativeStarted() {
 				t.Fatalf("missing startup disposition: %v", err)
+			}
+			if (fresh && driver.aliveChecks != 0) || (!fresh && driver.aliveChecks != 1) {
+				t.Fatalf("fresh=%t: status checks=%d", fresh, driver.aliveChecks)
 			}
 			retained := true
 			if bootstraps != 1 {

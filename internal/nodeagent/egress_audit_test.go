@@ -113,12 +113,14 @@ func TestAuditDiagnosticsRetainPersistenceFailureAcrossRecovery(t *testing.T) {
 var auditTestServerUID uint32
 
 type nodeAuditDaemon struct {
-	id       string
-	receipt  atomic.Pointer[firecracker.NetworkReceipt]
-	opens    atomic.Int32
-	failOpen atomic.Bool
-	refresh  func() string
-	counters chan firecracker.NetworkReceipt
+	id                 string
+	receipt            atomic.Pointer[firecracker.NetworkReceipt]
+	opens              atomic.Int32
+	failOpen           atomic.Bool
+	refresh            func() string
+	counters           chan firecracker.NetworkReceipt
+	denied, suppressed atomic.Uint64
+	counterReads       atomic.Int32
 }
 
 func (d *nodeAuditDaemon) serveAuditRPC(t *testing.T, conn *net.UnixConn) {
@@ -165,7 +167,9 @@ func (d *nodeAuditDaemon) serveAuditRPC(t *testing.T, conn *net.UnixConn) {
 		case d.counters <- asked:
 		default:
 		}
-		result = nflog.CounterSnapshot{Birth: asked.Birth, Generation: asked.Generation, ObservedAt: time.Now().UTC()}
+		d.counterReads.Add(1)
+		result = nflog.CounterSnapshot{Birth: asked.Birth, Generation: asked.Generation, ObservedAt: time.Now().UTC(),
+			Denied: d.denied.Load(), Suppressed: d.suppressed.Load()}
 	default:
 		t.Errorf("unexpected audit verb %q", req.Verb)
 		return
@@ -214,12 +218,15 @@ func attachNodeAudit(t *testing.T, refresh func() string) (*Agent, *egressAuditS
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		// A final counter read can run while a policy refresh is still blocked.
+		var calls sync.WaitGroup
+		defer calls.Wait()
 		for {
 			conn, err := ln.AcceptUnix()
 			if err != nil {
 				return
 			}
-			d.serveAuditRPC(t, conn)
+			calls.Go(func() { d.serveAuditRPC(t, conn) })
 		}
 	}()
 	t.Cleanup(func() {
@@ -400,19 +407,19 @@ func TestReattachEgressAuditDetachDuringRefresh(t *testing.T) {
 func TestEgressCounterPollsStaggerAndCancel(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// A saturated pool records each attempted poll without spawning a helper.
-		r := &egressAuditRuntime{store: &egressaudit.Store{}, counterSlots: make(chan struct{}, 1)}
+		r := &egressAuditRuntime{store: &egressaudit.Store{}, counterSlots: make(chan struct{}, 1),
+			counterIdle: 120 * time.Second, counterActive: 30 * time.Second}
 		r.counterSlots <- struct{}{}
-		a := &Agent{egressAudit: r}
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		for _, slot := range []int{30, 31} {
-			go a.pollEgressCounters(ctx, "", "", slot, firecracker.NetworkReceipt{})
+			go r.pollEgressCountersDynamic(&egressAuditStream{life: ctx, slot: slot}, "/helper", firecracker.ReadAuditCounters)
 		}
 		delayed, stop := context.WithCancel(ctx)
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			a.pollEgressCounters(delayed, "", "", 29, firecracker.NetworkReceipt{})
+			r.pollEgressCountersDynamic(&egressAuditStream{life: delayed, slot: 29}, "/helper", firecracker.ReadAuditCounters)
 		}()
 		synctest.Wait()
 		stop()
@@ -422,14 +429,136 @@ func TestEgressCounterPollsStaggerAndCancel(t *testing.T) {
 		default:
 			t.Fatal("poller did not exit during its initial delay")
 		}
-		// Slot 30 polls at 1s, 31s; slot 31 polls at 2s, 32s (both strictly within
-		// the first 30s baseline period, staggered 1s apart).
-		for i, seconds := range []int{1, 1, 29, 1} {
-			time.Sleep(time.Duration(seconds) * time.Second)
+		// Stagger the baseline, then keep the two idle streams quiet for
+		// four active intervals rather than polling both every 30 seconds.
+		for _, step := range []struct {
+			seconds int
+			want    uint64
+		}{{1, 1}, {1, 2}, {30, 2}, {88, 2}, {1, 3}, {1, 4}} {
+			time.Sleep(time.Duration(step.seconds) * time.Second)
 			synctest.Wait()
-			if got := r.store.Snapshot().Unknown; got != uint64(i+1) {
-				t.Fatalf("got %d poll attempts, want %d", got, i+1)
+			if got := r.store.Snapshot().Unknown; got != step.want {
+				t.Fatalf("got %d poll attempts, want %d", got, step.want)
 			}
+		}
+	})
+}
+
+func TestEgressCounterActivityAcceleratesThenReturnsToIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		r := &egressAuditRuntime{store: &egressaudit.Store{}, counterSlots: make(chan struct{}, 1),
+			counterIdle: 120 * time.Millisecond, counterActive: 30 * time.Millisecond}
+		collector := egressaudit.NewCollector(ctx, r.store, "node", func(int, string) (string, string, bool) {
+			return "", "", false
+		})
+		defer collector.Close()
+		s := &egressAuditStream{slot: 29, life: ctx, activity: make(chan struct{}, 1)}
+		s.receipt.Store(&firecracker.NetworkReceipt{Birth: "test", Generation: 1})
+		var calls atomic.Int32
+		var denied, suppressed atomic.Uint64
+		go r.pollEgressCountersDynamic(s, "/helper", func(_ context.Context, _, _ string, _ int, receipt firecracker.NetworkReceipt) (nflog.CounterSnapshot, error) {
+			calls.Add(1)
+			return nflog.CounterSnapshot{Birth: receipt.Birth, Generation: receipt.Generation, ObservedAt: time.Now(), Denied: denied.Load(), Suppressed: suppressed.Load()}, nil
+		})
+		check := func(ms time.Duration, want int32) {
+			t.Helper()
+			time.Sleep(ms * time.Millisecond)
+			synctest.Wait()
+			if got := calls.Load(); got != want {
+				t.Fatalf("got %d reads, want %d", got, want)
+			}
+		}
+		check(30, 1) // baseline
+		s.offer(collector, firecracker.AuditMessage{Kind: "packet", Verdict: "allow"})
+		check(30, 1)
+		denied.Store(5)
+		s.offer(collector, firecracker.AuditMessage{Kind: "packet", Verdict: "deny"})
+		check(0, 2)
+		for range 50 {
+			s.offer(collector, firecracker.AuditMessage{Kind: "packet", Verdict: "deny"})
+		}
+		check(29, 2) // a burst is not a burst of RPCs
+		check(1, 3)
+		check(30, 4)
+		check(30, 4) // quiet
+		s.offer(collector, firecracker.AuditMessage{Kind: "loss", Reason: "netlink_overrun"})
+		check(0, 5)
+		check(30, 6)
+		suppressed.Store(3)
+		check(119, 6)
+		check(1, 7)
+		check(30, 8) // suppression delta alone reactivated the stream
+		if got := r.store.Snapshot(); got.DeniedPackets != 5 || got.Suppressed != 3 {
+			t.Fatalf("wrong aggregate deltas: %+v", got)
+		}
+	})
+}
+
+func TestEgressCounterDiagnosticsAndFinalFlush(t *testing.T) {
+	a, s, d := attachNodeAudit(t, func() string { return "" })
+	query := func(id string) egressaudit.Counters {
+		t.Helper()
+		out := a.egressAuditCommand(t.Context(), command{Operation: "egressAudit", Audit: &EgressAuditQuery{SandboxID: id}}, nil)
+		if out.Audit == nil {
+			t.Fatalf("diagnostics: %s", out.Code)
+		}
+		return out.Audit.Page.Counters
+	}
+	query("unrelated")
+	if n := d.counterReads.Load(); n != 0 {
+		t.Fatalf("unrelated query polled the stream %d times", n)
+	}
+	query(s.id) // establish the real helper baseline
+	d.denied.Store(9)
+	d.suppressed.Store(2)
+	if got := query(s.id); got.DeniedPackets != 9 || got.Suppressed != 2 {
+		t.Fatalf("diagnostics returned stale counters: %+v", got)
+	}
+	d.denied.Store(17)
+	d.suppressed.Store(6)
+	a.DetachEgressAudit(s.slot, s.birth)
+	if got := a.egressAudit.store.Snapshot(); got.DeniedPackets != 17 || got.Suppressed != 6 {
+		t.Fatalf("teardown missed final deltas: %+v", got)
+	}
+	if s.life.Err() == nil {
+		t.Fatal("final poll left the stream running")
+	}
+	a.DetachEgressAudit(s.slot, s.birth)
+	query(s.id)
+	if n := d.counterReads.Load(); n != 3 {
+		t.Fatalf("got %d helper calls, want two diagnostics and one final poll", n)
+	}
+}
+
+func TestEgressCounterDetachBoundsWedgedRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		life, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s := &egressAuditStream{life: life, cancel: cancel, id: "test", birth: "birth", slot: 1,
+			polls: make(chan counterRequest), activity: make(chan struct{}, 1)}
+		s.receipt.Store(&firecracker.NetworkReceipt{Birth: s.birth, Generation: 1})
+		r := &egressAuditRuntime{ctx: t.Context(), store: &egressaudit.Store{}, streams: map[string]*egressAuditStream{s.birth: s},
+			counterSlots: make(chan struct{}, 1), counterIdle: 120 * time.Second, counterActive: 30 * time.Second}
+		a := &Agent{egressAudit: r}
+		entered := make(chan struct{})
+		go r.pollEgressCountersDynamic(s, "/helper", func(ctx context.Context, _, _ string, _ int, _ firecracker.NetworkReceipt) (nflog.CounterSnapshot, error) {
+			close(entered)
+			<-ctx.Done()
+			return nflog.CounterSnapshot{}, ctx.Err()
+		})
+		start := time.Now()
+		done := make(chan struct{})
+		go func() { a.DetachEgressAudit(s.slot, s.birth); close(done) }()
+		<-entered
+		if !r.mu.TryLock() {
+			t.Fatal("teardown held the registry lock across a helper call")
+		}
+		r.mu.Unlock()
+		<-done
+		if elapsed := time.Since(start); elapsed > time.Second || life.Err() == nil {
+			t.Fatalf("wedged final poll blocked detach: %s, %v", elapsed, life.Err())
 		}
 	})
 }

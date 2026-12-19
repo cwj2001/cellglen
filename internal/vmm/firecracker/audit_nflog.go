@@ -51,7 +51,8 @@ func openInProcessAuditStream(ctx context.Context, id string, receipt NetworkRec
 	if err != nil {
 		return nil, errors.New("nonblocking NFLOG receive unavailable")
 	}
-	if err = polledFile.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+	// Verify pollability without arming a timer for idle sandboxes.
+	if err = polledFile.SetReadDeadline(time.Time{}); err != nil {
 		return nil, errors.New("nonblocking NFLOG receive unavailable")
 	}
 	s := &AuditStream{
@@ -96,12 +97,12 @@ func (s *AuditStream) readAudit(polledFile *os.File, rawConn syscall.RawConn) {
 		close(s.events)
 		close(s.done)
 	}()
-	if err := s.pollAudit(polledFile, rawConn); err != context.Canceled {
+	if err := s.pollAudit(rawConn); err != context.Canceled {
 		s.streamErr = err
 	}
 }
 
-func (s *AuditStream) pollAudit(polledFile *os.File, rawConn syscall.RawConn) error {
+func (s *AuditStream) pollAudit(rawConn syscall.RawConn) error {
 	var sequence nflog.SequenceTracker
 	var buffer []byte
 	for {
@@ -112,17 +113,14 @@ func (s *AuditStream) pollAudit(polledFile *os.File, rawConn syscall.RawConn) er
 			return nil
 		default:
 		}
-		if err := polledFile.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-			s.wakeMu.Unlock()
-			return errors.New("NFLOG poll unavailable")
-		}
+		// triggerStop installs a permanent past deadline, so even a stop
+		// between this unlock and Read interrupts the netpoll wait.
 		s.wakeMu.Unlock()
 
 		var (
 			n, flags int
 			from     unix.Sockaddr
 			recvErr  error
-			gotEvent bool
 		)
 		pollErr := rawConn.Read(func(fd uintptr) bool {
 			if buffer == nil {
@@ -133,7 +131,6 @@ func (s *AuditStream) pollAudit(polledFile *os.File, rawConn syscall.RawConn) er
 						return false
 					}
 					recvErr = pe
-					gotEvent = true
 					return true
 				}
 				buffer = make([]byte, 65536)
@@ -143,7 +140,6 @@ func (s *AuditStream) pollAudit(polledFile *os.File, rawConn syscall.RawConn) er
 			if recvErr == unix.EAGAIN || recvErr == unix.EWOULDBLOCK {
 				return false
 			}
-			gotEvent = true
 			return true
 		})
 		select {
@@ -151,18 +147,8 @@ func (s *AuditStream) pollAudit(polledFile *os.File, rawConn syscall.RawConn) er
 			return nil
 		default:
 		}
-		if errors.Is(pollErr, os.ErrDeadlineExceeded) {
-			receipt, _ := s.auditSnapshot()
-			if err := s.sendAudit(receipt, AuditMessage{Kind: "heartbeat"}); err != nil {
-				return err
-			}
-			continue
-		}
 		if pollErr != nil {
 			return errors.New("NFLOG poll unavailable")
-		}
-		if !gotEvent {
-			continue
 		}
 		if err := s.processAuditRead(&sequence, buffer, n, flags, from, recvErr); err != nil {
 			return err

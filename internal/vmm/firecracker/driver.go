@@ -77,6 +77,7 @@ const (
 type Driver struct {
 	Root, Helper string
 	DiskLimits   RootfsLimits
+	rootfs       RootfsCache
 
 	uffdMu       sync.Mutex
 	uffdHandlers map[string]*UFFDHandler
@@ -110,6 +111,266 @@ type startOptions struct {
 	uffd          bool
 }
 
+// A path is not an image identity. Include ctime even when the caller restores
+// the original mtime, and never follow a symlink to obtain a cache key.
+type rootfsStamp struct {
+	dev, ino     uint64
+	size         int64
+	mtime, ctime unix.Timespec
+	mode         uint32
+}
+
+func imageStamp(st *unix.Stat_t) rootfsStamp {
+	return rootfsStamp{st.Dev, st.Ino, st.Size, st.Mtim, st.Ctim, st.Mode}
+}
+
+// VerifiedRootfs binds the result of an inspection to the exact input inode.
+// Its zero value permits a plain copy but can never seed a quota cache.
+type VerifiedRootfs struct {
+	stamp    rootfsStamp
+	geometry RootfsGeometry
+}
+
+func (v VerifiedRootfs) Geometry() RootfsGeometry { return v.geometry }
+
+// RootfsCache keeps template admissions separate from the churn of per-VM
+// disks. Its zero value is ready for use. Limits are never cached.
+type RootfsCache struct {
+	mu      sync.Mutex
+	entries map[rootfsStamp]RootfsGeometry
+}
+
+func (c *RootfsCache) remember(stamp rootfsStamp, g RootfsGeometry) {
+	const maxEntries = 1024
+	if c.entries == nil {
+		c.entries = make(map[rootfsStamp]RootfsGeometry)
+	} else if len(c.entries) >= maxEntries {
+		for key := range c.entries {
+			delete(c.entries, key)
+			break
+		}
+	}
+	c.entries[stamp] = g
+}
+
+// Verify checks the current admission limits even on an exact stamp hit.
+func (c *RootfsCache) Verify(path string, expected int64, limits RootfsLimits) (VerifiedRootfs, error) {
+	if !filepath.IsAbs(path) {
+		return VerifiedRootfs{}, errors.New("Firecracker rootfs path must be absolute")
+	}
+	if expected < 0 || limits.MaxDiskBytes < 0 || limits.MaxInodes < 0 {
+		return VerifiedRootfs{}, errors.New("invalid Firecracker rootfs quota bounds")
+	}
+	var st unix.Stat_t
+	if err := unix.Lstat(path, &st); err != nil {
+		return VerifiedRootfs{}, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return VerifiedRootfs{}, errors.New("Firecracker rootfs is not a valid regular ext4 image")
+	}
+	stamp := imageStamp(&st)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	g, ok := c.entries[stamp]
+	if !ok {
+		var err error
+		g, err = ValidateRootfsQuota(path, expected, limits.MaxDiskBytes, limits.MaxInodes)
+		if err != nil {
+			return VerifiedRootfs{}, err
+		}
+		if err = unix.Lstat(path, &st); err != nil || imageStamp(&st) != stamp {
+			return VerifiedRootfs{}, errors.New("Firecracker rootfs changed during geometry inspection")
+		}
+		c.remember(stamp, g)
+	} else if expected > 0 && g.RawBytes != expected {
+		return VerifiedRootfs{}, errors.New("Firecracker rootfs raw device length does not match diskSizeMB")
+	} else if max := limits.MaxDiskBytes; max > 0 && (g.RawBytes > max || g.FilesystemBytes > max) {
+		return VerifiedRootfs{}, fmt.Errorf("Firecracker rootfs size %d exceeds sandbox disk limit %d", g.RawBytes, max)
+	} else if max := limits.MaxInodes; max > 0 && g.InodesCount > uint64(max) {
+		return VerifiedRootfs{}, fmt.Errorf("Firecracker rootfs ext4 inode count %d exceeds sandbox inode limit %d", g.InodesCount, max)
+	}
+	return VerifiedRootfs{stamp, g}, nil
+}
+
+// Clone creates a new private inode, propagating geometry only from a verified,
+// unchanged source descriptor to the descriptor we exclusively created.
+func (c *RootfsCache) Clone(ctx context.Context, src, dst string, mode os.FileMode, verified VerifiedRootfs) error {
+	return c.clone(ctx, src, dst, mode, verified, unix.IoctlFileClone)
+}
+
+func (c *RootfsCache) clone(ctx context.Context, src, dst string, mode os.FileMode, verified VerifiedRootfs, clone func(int, int) error) (err error) {
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	in, err := os.OpenFile(src, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	var before, after, target unix.Stat_t
+	if err = unix.Fstat(int(in.Fd()), &before); err != nil {
+		return err
+	}
+	if before.Mode&unix.S_IFMT != unix.S_IFREG {
+		return errors.New("Firecracker clone source is not a regular file")
+	}
+	checked := verified.geometry.RawBytes != 0
+	if checked && verified.stamp != imageStamp(&before) {
+		return errors.New("Firecracker rootfs changed before clone")
+	}
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0600)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		// On failure only unlink the inode we created, not a replacement.
+		if err != nil {
+			_ = unix.Fstat(int(out.Fd()), &target)
+		}
+		if closeErr := out.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			var current unix.Stat_t
+			if unix.Lstat(dst, &current) == nil && current.Dev == target.Dev && current.Ino == target.Ino {
+				_ = os.Remove(dst)
+			}
+		} else if checked {
+			c.mu.Lock()
+			c.remember(imageStamp(&target), verified.geometry)
+			c.mu.Unlock()
+		}
+	}()
+	if before.Size > 0 {
+		switch err = clone(int(out.Fd()), int(in.Fd())); err {
+		case unix.EOPNOTSUPP, unix.EXDEV, unix.ENOTTY, unix.EINVAL:
+			err = copySparseFile(ctx, in, out, before.Size)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err = unix.Fstat(int(in.Fd()), &after); err != nil {
+		return err
+	}
+	if imageStamp(&after) != imageStamp(&before) {
+		return errors.New("Firecracker clone source changed during copy")
+	}
+	if mode != 0600 {
+		if err = out.Chmod(mode); err != nil {
+			return err
+		}
+	}
+	if err = unix.Fstat(int(out.Fd()), &target); err != nil {
+		return err
+	}
+	if target.Size != before.Size {
+		return errors.New("Firecracker cloned disk length mismatch")
+	}
+	if err = unix.Lstat(dst, &after); err != nil || imageStamp(&after) != imageStamp(&target) {
+		return errors.New("Firecracker clone destination changed during copy")
+	}
+	return ctx.Err()
+}
+
+// Copy only data extents. Cross-filesystem copy_file_range can itself return
+// EXDEV; use positional I/O then, without materializing holes or trailing EOF.
+func copySparseFile(ctx context.Context, in, out *os.File, size int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := out.Truncate(0); err != nil {
+		return err
+	}
+	if err := out.Truncate(size); err != nil {
+		return err
+	}
+	src, dst := int(in.Fd()), int(out.Fd())
+	var buf []byte
+	for pos := int64(0); pos < size; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		data, err := unix.Seek(src, pos, unix.SEEK_DATA)
+		if err == unix.ENXIO {
+			break
+		}
+		var hole int64
+		if err == nil {
+			hole, err = unix.Seek(src, data, unix.SEEK_HOLE)
+		}
+		if err == unix.EINVAL || err == unix.EOPNOTSUPP {
+			// Filesystems without sparse seeks can still copy in bounded
+			// chunks. Skip all-zero chunks rather than expanding large holes.
+			return copySparseBlocks(ctx, in, out, pos, size)
+		}
+		if err != nil {
+			return err
+		}
+		if data < pos || hole <= data || hole > size {
+			return errors.New("invalid Firecracker sparse file layout")
+		}
+		for pos = data; pos < hole; {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if buf == nil {
+				off := pos
+				n, err := unix.CopyFileRange(src, &off, dst, &pos, int(min(hole-pos, 4<<20)), 0)
+				switch err {
+				case nil:
+					if n == 0 {
+						return io.ErrUnexpectedEOF
+					}
+					continue
+				case unix.EINTR:
+					continue
+				case unix.EXDEV, unix.EOPNOTSUPP, unix.EINVAL, unix.ENOSYS, unix.ENOTTY:
+					buf = make([]byte, min(size, 128<<10))
+				default:
+					return err
+				}
+			}
+			chunk := buf[:min(int64(len(buf)), hole-pos)]
+			if _, err := in.ReadAt(chunk, pos); err != nil {
+				return err
+			}
+			if _, err := out.WriteAt(chunk, pos); err != nil {
+				return err
+			}
+			pos += int64(len(chunk))
+		}
+	}
+	return ctx.Err()
+}
+
+func copySparseBlocks(ctx context.Context, in, out *os.File, pos, size int64) error {
+	var zero [64 << 10]byte
+	buf := make([]byte, min(int64(len(zero)), size-pos))
+	for pos < size {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		chunk := buf[:min(int64(len(buf)), size-pos)]
+		if _, err := in.ReadAt(chunk, pos); err != nil {
+			return err
+		}
+		if !bytes.Equal(chunk, zero[:len(chunk)]) {
+			if _, err := out.WriteAt(chunk, pos); err != nil {
+				return err
+			}
+		}
+		pos += int64(len(chunk))
+	}
+	return ctx.Err()
+}
+
+// CloneRootfs lets the worker hand off an admitted disk before either restore
+// mode. start still checks the destination stamp and its own quota policy.
+func (d *Driver) CloneRootfs(ctx context.Context, src, dst string, verified VerifiedRootfs) error {
+	return d.rootfs.Clone(ctx, src, dst, 0600, verified)
+}
+
 // start materializes the per-VM disk and has the helper spawn the jailed VMM.
 func (d *Driver) start(ctx context.Context, id, rootfs string, n Network, p Placement, opts startOptions) (RunIdentity, error) {
 	v, err := d.vm(id)
@@ -119,13 +380,12 @@ func (d *Driver) start(ctx context.Context, id, rootfs string, n Network, p Plac
 	if !filepath.IsAbs(rootfs) || !filepath.IsAbs(d.Helper) {
 		return RunIdentity{}, errors.New("helper and rootfs must be absolute")
 	}
-	var expectedRawBytes int64
+	var verified VerifiedRootfs
 	if d.DiskLimits.MaxDiskBytes > 0 || d.DiskLimits.MaxInodes > 0 {
-		geom, err := ValidateRootfsQuota(rootfs, 0, d.DiskLimits.MaxDiskBytes, d.DiskLimits.MaxInodes)
+		verified, err = d.rootfs.Verify(rootfs, 0, d.DiskLimits)
 		if err != nil {
 			return RunIdentity{}, err
 		}
-		expectedRawBytes = geom.RawBytes
 	}
 	index, err := strconv.Atoi(strings.TrimPrefix(n.Namespace, "cgvm-"))
 	if err != nil || n.Namespace != fmt.Sprintf("cgvm-%d", index) || index < 1 || index > 32767 {
@@ -139,17 +399,14 @@ func (d *Driver) start(ctx context.Context, id, rootfs string, n Network, p Plac
 	}
 	target := filepath.Join(v.Dir, "rootfs.ext4")
 	if rootfs != target {
-		if out, e := exec.CommandContext(ctx, "cp", "--reflink=auto", "--sparse=always", "--", rootfs, target).CombinedOutput(); e != nil {
-			return RunIdentity{}, fmt.Errorf("reflink rootfs: %w: %s", e, out)
+		if err = d.CloneRootfs(ctx, rootfs, target, verified); err != nil {
+			return RunIdentity{}, fmt.Errorf("reflink rootfs: %w", err)
 		}
-		if d.DiskLimits.MaxDiskBytes > 0 || d.DiskLimits.MaxInodes > 0 {
-			if _, err = ValidateRootfsQuota(target, expectedRawBytes, d.DiskLimits.MaxDiskBytes, d.DiskLimits.MaxInodes); err != nil {
-				return RunIdentity{}, err
-			}
+	} else if verified.stamp.mode&07777 != 0600 {
+		// chmod, even with the same mode, invalidates ctime.
+		if err = os.Chmod(target, 0600); err != nil {
+			return RunIdentity{}, err
 		}
-	}
-	if err = os.Chmod(target, 0600); err != nil {
-		return RunIdentity{}, err
 	}
 	args := []string{"spawn", "--id", id, "--slot", strconv.Itoa(index)}
 	mode := "cold"
