@@ -1,0 +1,57 @@
+internal/cli/help.go
+  s_5dae2e45488369::t_a205372f3a3cce 6-7,70,87,456-464,474,479-480
+internal/cli/template.go
+  s_5dae2e45488369::t_18b6521f9fa13a 19,30,40-41,47-50,53-61,67-83,92,134,143-146,153-155,158-164,270-272,369-382,395-404
+internal/cli/template_test.go
+  s_5dae2e45488369::t_c0d650fc2f404e 322-333,345,354,380,468-488,544
+internal/cli/up.go
+  s_5dae2e45488369::t_0b6e6a93ccceea 25,212-222,338-340,342,457,486-488
+internal/codeinterp/backend.go
+  s_5dae2e45488369::t_6f7e6656c9cee6 1-94
+internal/codeinterp/codeinterp_test.go
+  s_5dae2e45488369::t_ec26d413493490 1-555
+internal/codeinterp/envd_backend.go
+  s_5dae2e45488369::t_a92bef31e70c6e 1-252
+internal/codeinterp/kernel.py
+  s_5dae2e45488369::t_d4a8155078e9a1 1-259
+internal/codeinterp/local_backend.go
+  s_5dae2e45488369::t_3a93ab38afa8fe 1-104
+internal/codeinterp/manager.go
+  s_5dae2e45488369::t_1b051584148bf3 1-423
+internal/codeinterp/types.go
+  s_5dae2e45488369::t_9231733c37c2c1 1-122
+internal/fctemplate/builder.go
+  s_5dae2e45488369::t_dad1358865d221 33-48,116-117,124-125,127,130-132
+internal/fctemplate/builder_test.go
+  s_5dae2e45488369::t_8518e12df400f6 104-111,113-116
+internal/fctemplate/presets.go
+  s_5dae2e45488369::t_33c692cbc6e0f8 1-83
+internal/fctemplate/presets_test.go
+  s_5dae2e45488369::t_d80d75682d7e69 1-51
+internal/server/code_interpreter.go
+  s_5dae2e45488369::t_b5765a9ca5e568 1-4,5-11,13-29,31-33,35-59,61-81,88,92-96,100-110,121-128,130-132,148-211
+internal/server/code_interpreter_test.go
+  s_5dae2e45488369::t_a2ca6d629024df 1-28,29-31,34-45,103-309
+internal/server/server.go
+  s_5dae2e45488369::t_6179ca4abe9620 205,628
+scripts/fc-template/Dockerfile
+  s_5dae2e45488369::t_d01381c48d75dc 3,106-118
+scripts/fc-template/init.sh
+  s_5dae2e45488369::t_37f3ab5afeb9a3 42-44
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2a2deaf353ade320ea38bfeeeecf1dd26d38da0f",
+  "prompts": {},
+  "sessions": {
+    "s_5dae2e45488369": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "28deea72-6bab-4a78-86d5-ab3475a1e9d9",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
