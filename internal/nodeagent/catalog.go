@@ -1,6 +1,7 @@
 package nodeagent
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -330,17 +331,31 @@ func (a *Agent) policyLocked(p *NodePolicy) response {
 	if p.Version < a.policy.Version {
 		return refused("policy_version_conflict")
 	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return refused("invalid_policy")
+	}
 	if p.Version == a.policy.Version {
-		if *p == a.policy {
+		current, _ := json.Marshal(a.policy)
+		if bytes.Equal(raw, current) {
 			return response{}
 		}
 		return refused("policy_version_conflict")
 	}
-	raw, _ := json.Marshal(p)
+	d, err := a.newDemoter(p.TieredDemotion)
+	if err != nil {
+		return refused("invalid_policy")
+	}
 	if _, err := a.journal.db.Exec("INSERT INTO authority VALUES('policy',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", raw); err != nil {
 		return pending()
 	}
 	a.policy = *p
+	if p.TieredDemotion != nil {
+		cfg := *p.TieredDemotion
+		a.policy.TieredDemotion = &cfg
+		d.Start(a.lifeCtx)
+	}
+	a.demoter.Store(d)
 	a.cacheInfoEnvelope()
 	return response{}
 }

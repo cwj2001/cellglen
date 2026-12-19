@@ -582,9 +582,20 @@ func (a *Agent) advanceRemoteResume(ctx context.Context, q command, i core.Insta
 		if !valid || err != nil || !a.proveCheckpointArtifact(ctx, snapshot) {
 			return unknown()
 		}
-		if err = portable.RestoreSuspendedCheckpoint(ctx, i, storage, snapshot, captured.Spec.Runtime, intent); err != nil {
+		restore, reader, err := a.tryOpenRemoteRangeReader(ctx, r.Remote.Receipt)
+		if err != nil {
+			return a.finishSuspension(ctx, q, i, r, "remote-hibernated", true)
+		}
+		restore, err = a.resumeVolumes(restore, i.ID)
+		if err != nil {
+			a.finishRangeRestore(i.ID, reader, err)
+			return a.finishSuspension(ctx, q, i, r, "remote-hibernated", true)
+		}
+		err = portable.RestoreSuspendedCheckpoint(restore, i, storage, snapshot, captured.Spec.Runtime, intent)
+		a.finishRangeRestore(i.ID, reader, err)
+		if err != nil {
 			var cleanup interface{ CleanupComplete() bool }
-			if errors.As(err, &cleanup) && cleanup.CleanupComplete() && a.proveSuspensionAbsent(ctx, i) {
+			if errors.As(err, &cleanup) && cleanup.CleanupComplete() && a.proveSuspensionAbsent(ctx, i) && a.releaseSandboxVolumes(ctx, i.ID, true, true) == nil {
 				return a.finishSuspension(ctx, q, i, r, "remote-hibernated", true)
 			}
 			return unknown()

@@ -1,0 +1,90 @@
+package nodeagent
+
+import "context"
+
+var _ DemotionExecutor = (*Agent)(nil)
+
+func (a *Agent) tieredDemoter() *TieredDemoter { return a.demoter.Load() }
+func (a *Agent) TieredDemoter() *TieredDemoter { return a.tieredDemoter() }
+
+func (a *Agent) newDemoter(cfg *TieredDemoterConfig) (*TieredDemoter, error) {
+	if cfg == nil {
+		return nil, nil
+	}
+	c := *cfg
+	if c.Now == nil {
+		c.Now = a.wallTime
+	}
+	return NewTieredDemoter(c, a)
+}
+
+func utilization(used, total int64) float64 {
+	if total <= 0 {
+		return 0
+	}
+	return 100 * float64(min(total, max(0, used))) / float64(total)
+}
+
+func (a *Agent) PressureSnapshot(ctx context.Context) (NodePressureSnapshot, error) {
+	a.mu.Lock()
+	limit := a.policy.MaxInstances
+	a.mu.Unlock()
+	// Hibernated instances retain their identity and admission reservation,
+	// but no longer consume a resident VM slot.
+	var resident int64
+	err := a.journal.reader().QueryRowContext(ctx, `SELECT count(*) FROM bindings WHERE kind='instance'
+		AND phase NOT IN ('removed','cancelled','hibernated','remote-hibernated')`).Scan(&resident)
+	if err != nil {
+		return NodePressureSnapshot{}, err
+	}
+	capacity := a.resources.ObserveCapacity(ctx)
+	s := NodePressureSnapshot{
+		RAMUtilization:            utilization(capacity.MemoryPoolBytes-capacity.AvailableMemoryBytes, capacity.MemoryPoolBytes),
+		ActiveVMSlotsUtilization:  utilization(resident, int64(limit)),
+		RemoteStoreAvailable:      a.checkpoints != nil,
+		ForegroundCreatesInFlight: int(a.foregroundCreates.Load()),
+	}
+	if disk := capacity.Disk; disk != nil {
+		s.LocalCacheUtilization = utilization(disk.CacheBudgetBytes-disk.CacheAvailableBytes, disk.CacheBudgetBytes)
+	}
+	return s, ctx.Err()
+}
+
+func (a *Agent) ListCandidates(ctx context.Context) ([]DemotionCandidate, error) {
+	var candidates []DemotionCandidate
+	err := a.visitResourceCandidates(ctx, false, func(i instanceDTO, phase string, activity sandboxActivity) {
+		candidates = append(candidates, DemotionCandidate{
+			SandboxID: i.ID, Tier: DemotionTier(phase), LastActiveAt: activity.lastActiveAt,
+			RSSMiB: int64(i.MemoryMB), LocalDiskMiB: int64(i.DiskSizeMB), ForegroundTargeted: activity.inflight != 0,
+		})
+	})
+	return candidates, err
+}
+
+func (a *Agent) TryBeginTransition(id string) (func(), bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed || a.active[id] {
+		return nil, false
+	}
+	// The demoter holds its flight guard. Only suspensionCommand may take
+	// a.active, atomically with rechecking the candidate's current phase.
+	return func() {}, true
+}
+
+func (a *Agent) DemoteToTier2(ctx context.Context, id string) error {
+	return a.demote(ctx, id, "hibernate")
+}
+
+func (a *Agent) DemoteToTier3(ctx context.Context, id string) error {
+	return a.demote(ctx, id, "remoteHibernate")
+}
+
+func (a *Agent) demote(ctx context.Context, id, operation string) error {
+	op, err := a.newID(false)
+	if err != nil {
+		return err
+	}
+	out := a.execute(ctx, command{Operation: operation, ID: id, Key: operation + ":" + id + ":" + op, demotion: true})
+	return remoteError(out)
+}

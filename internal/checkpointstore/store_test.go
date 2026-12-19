@@ -47,6 +47,7 @@ type s3Fixture struct {
 	failResolveAfterACK   bool
 	manifestReadsToFail   int
 	archiveGets           int
+	manifestGets          int
 	specGets              int
 	onArchiveGet          func()
 	dropManifestACK       bool
@@ -108,6 +109,9 @@ func (f *s3Fixture) serve(w http.ResponseWriter, r *http.Request) {
 			listMultipartUploads(w, query, uploads, f.listLimit(query, "max-uploads"))
 			return
 		}
+	}
+	if r.Method == http.MethodGet && strings.Contains(key, "/manifests/") {
+		f.manifestGets++
 	}
 	if r.Method == http.MethodGet && strings.Contains(key, "/specs/") {
 		f.specGets++
@@ -185,6 +189,10 @@ func (f *s3Fixture) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("ETag", f.quotedETag(key))
+		if r.Method == http.MethodGet && r.Header.Get("Range") != "" && strings.Contains(key, "/uffd/") {
+			http.ServeContent(w, r, key, f.lastMod[key], bytes.NewReader(data))
+			return
+		}
 		w.Header().Set("Last-Modified", f.lastMod[key].UTC().Format(http.TimeFormat))
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		w.WriteHeader(200)

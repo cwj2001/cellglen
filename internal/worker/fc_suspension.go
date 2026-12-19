@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/phasetrace"
 )
 
 var _ SuspensionEngine = (*Firecracker)(nil)
@@ -60,6 +61,11 @@ func (f *Firecracker) BeginResidentResume(ctx context.Context, i core.Instance, 
 		return nil, nil, err
 	}
 	return run, cancel, nil
+}
+
+func (f *Firecracker) pauseVM(ctx context.Context, id string) error {
+	defer phasetrace.StartFromContext(ctx, phasetrace.CategoryHibernate, "pause_vm").End()
+	return f.driver.Pause(ctx, id)
 }
 
 func (f *Firecracker) PauseResident(ctx context.Context, i core.Instance, intent SuspensionIntent) (err error) {
@@ -136,7 +142,7 @@ func (f *Firecracker) pauseResident(ctx context.Context, i core.Instance, intent
 		return errors.New("another suspension transition remains unsettled")
 	}
 	// PATCH /vm Paused is idempotent on an already paused VMM.
-	if err = f.driver.Pause(ctx, i.ID); err != nil {
+	if err = f.pauseVM(ctx, i.ID); err != nil {
 		return err
 	}
 	record.Phase = "paused"
@@ -271,16 +277,9 @@ func (f *Firecracker) CaptureSuspended(ctx context.Context, i core.Instance, sna
 	if record.Phase != "paused" || record.FreezeKey != intent.FreezeKey {
 		return "", errors.New("suspended capture already entered; reconcile exact artifact")
 	}
-	var cacheClaim *DiskCacheClaim
-	if f.w.resources != nil && f.w.resources.DiskQuotaEnabled() {
-		snapBytes, sizeErr := fcHibernationCacheBytes(i.DiskSizeMB, i.MemoryMB)
-		if sizeErr != nil {
-			return "", &StartupError{cause: sizeErr, stage: "node resources", cleanupComplete: true, nativeStarted: false}
-		}
-		cacheClaim, err = f.w.resources.ReserveCache(ctx, "snapshot:"+snapshotID, DiskCacheSnapshot, f.Config().Home, snapBytes, DefaultSnapshotHostInodes)
-		if err != nil {
-			return "", &StartupError{cause: err, stage: "node resources", cleanupComplete: true, nativeStarted: false}
-		}
+	cacheClaim, err := f.reserveHibernation(ctx, i, snapshotID)
+	if err != nil {
+		return "", err
 	}
 	record.Phase, record.SnapshotID, record.OperationKey = "capture-intent", snapshotID, intent.OperationKey
 	if err = f.w.writeSuspension(i, record); err != nil {
@@ -290,7 +289,10 @@ func (f *Firecracker) CaptureSuspended(ctx context.Context, i core.Instance, sna
 		return "", &StartupError{cause: err, stage: "node resources", cleanupComplete: true, nativeStarted: false}
 	}
 	dir := filepath.Join(f.Config().Home, "snapshots", snapshotID)
-	if err = f.captureHibernation(ctx, i, dir, cacheClaim); err != nil {
+	if err = os.Mkdir(dir, 0700); err == nil {
+		err = f.captureHibernation(ctx, i, dir, cacheClaim)
+	}
+	if err != nil {
 		return "", errors.Join(err, cacheClaim.MarkUnknown("suspended-capture-incomplete"))
 	}
 	ref = "platform-" + snapshotID + ":capture"
@@ -304,6 +306,22 @@ func (f *Firecracker) CaptureSuspended(ctx context.Context, i core.Instance, sna
 	return ref, nil
 }
 
+func (f *Firecracker) reserveHibernation(ctx context.Context, i core.Instance, snapshotID string) (*DiskCacheClaim, error) {
+	if !f.w.resources.DiskQuotaEnabled() {
+		return nil, nil
+	}
+	size, err := fcHibernationCacheBytes(i.DiskSizeMB, i.MemoryMB)
+	var claim *DiskCacheClaim
+	if err == nil {
+		claim, err = f.w.resources.ReserveCache(ctx, "snapshot:"+snapshotID, DiskCacheSnapshot, f.w.config.Home, size, DefaultSnapshotHostInodes)
+	}
+	if err != nil {
+		return nil, &StartupError{cause: err, stage: "node resources", cleanupComplete: true}
+	}
+	return claim, nil
+}
+
+// The caller exclusively created dir and owns its cleanup or reconciliation.
 func (f *Firecracker) captureHibernation(ctx context.Context, i core.Instance, dir string, claim *DiskCacheClaim) error {
 	vm := f.vmDir(i.ID)
 	geom, err := validateFCRootfsWithQuota(vm, i.DiskSizeMB, f.w.resources)
@@ -327,17 +345,19 @@ func (f *Firecracker) captureHibernation(ctx context.Context, i core.Instance, d
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if err = os.Mkdir(dir, 0700); err != nil {
-		return err
-	}
 	capture := f.driver.CreateSnapshot
 	if source.dirtyRAM {
 		capture = f.driver.CreateDiffSnapshot
 	}
-	if err = capture(ctx, i.ID, dir); err != nil {
+	span := phasetrace.StartFromContext(ctx, phasetrace.CategoryHibernate, "snapshot_create")
+	err = capture(ctx, i.ID, dir)
+	span.End()
+	if err != nil {
 		return err
 	}
+	span = phasetrace.StartFromContext(ctx, phasetrace.CategoryHibernate, "encode_diff")
 	m, err := source.encode(ctx, dir)
+	span.End()
 	if err != nil {
 		return err
 	}

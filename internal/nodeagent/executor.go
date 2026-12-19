@@ -9,6 +9,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/phasetrace"
 	"github.com/cwj2001/cellglen/internal/worker"
 	"sort"
 	"strings"
@@ -26,7 +27,14 @@ func (a *Agent) loadAuthority(ctx context.Context) error {
 		}
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return errors.New("node policy unavailable")
+	} else {
+		a.policy.TieredDemotion = a.cfg.TieredDemotion
 	}
+	demoter, err := a.newDemoter(a.policy.TieredDemotion)
+	if err != nil {
+		return err
+	}
+	a.demoter.Store(demoter)
 	if err = a.validatePrivateVersionFormats(ctx); err != nil {
 		return err
 	}
@@ -80,7 +88,7 @@ func (a *Agent) validateStartupOwnership(parent context.Context) error {
 		}
 		for _, ref := range refs {
 			var count int
-			if (a.journal.db.QueryRow("SELECT COUNT(*) FROM bindings WHERE kind='snapshot' AND phase NOT IN ('removed','cancelled') AND ('platform-'||id||':capture')=?", ref).Scan(&count) != nil || count != 1) && !a.ownsCheckpointNativeRef(ref) && !a.ownsRemoteCheckpointNativeRef(ref) && !a.ownsSuspensionBackingNativeRef(ref) {
+			if (a.journal.db.QueryRow("SELECT COUNT(*) FROM bindings WHERE kind='snapshot' AND phase NOT IN ('removed','cancelled') AND ('platform-'||id||':capture')=?", ref).Scan(&count) != nil || count != 1) && !a.ownsCheckpointNativeRef(ref) && !a.ownsRemoteCheckpointNativeRef(ref) && !a.ownsSuspensionBackingNativeRef(ref) && !a.ownsStepSnapshot(ref) {
 				return errors.New("untracked native artifact requires controlled import")
 			}
 		}
@@ -179,6 +187,18 @@ type removalWait struct {
 
 func (a *Agent) execute(ctx context.Context, q command) response {
 	defer scrubCommandSecrets(&q)
+	switch q.Operation {
+	case "create":
+		defer phasetrace.StartFromContext(ctx, phasetrace.CategoryCreate, "nodeagent").End()
+	case "restore":
+		defer phasetrace.StartFromContext(ctx, phasetrace.CategoryRestore, "nodeagent").End()
+	case "checkpointRestore":
+		defer phasetrace.StartFromContext(ctx, phasetrace.CategoryRestore, "nodeagent_checkpoint").End()
+	case "resume":
+		defer phasetrace.StartFromContext(ctx, phasetrace.CategoryRestore, "nodeagent_resume").End()
+	case "hibernate", "remoteHibernate":
+		defer phasetrace.StartFromContext(ctx, phasetrace.CategoryHibernate, "nodeagent").End()
+	}
 	if ctx.Err() != nil {
 		return refused("request_cancelled")
 	}
@@ -243,6 +263,16 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 		a.mu.Unlock()
 		return refused("closed")
 	}
+	if q.Create != nil && len(q.Create.Volumes) > 0 {
+		if a.volumeMgr == nil {
+			a.mu.Unlock()
+			return refused("volumes_unavailable")
+		}
+		if _, err := volumeMounts(q.Create.Volumes); err != nil {
+			a.mu.Unlock()
+			return refused("invalid_request")
+		}
+	}
 	switch q.Operation {
 	case "createResult":
 		out := a.createResultLocked(*q.CreateResult)
@@ -269,8 +299,13 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 		}
 		return out
 	case "policy":
+		previous := a.tieredDemoter()
 		out := a.policyLocked(q.Policy)
+		replaced := previous != nil && previous != a.tieredDemoter()
 		a.mu.Unlock()
+		if replaced {
+			previous.Stop() // A draining sweep may itself be waiting for a.mu.
+		}
 		return out
 	}
 	if len(q.Key) < 1 || len(q.Key) > 256 || strings.ContainsAny(q.Key, "\r\n\x00") {
@@ -545,6 +580,8 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			a.mu.Unlock()
 			return refused("node_capacity")
 		}
+		a.foregroundCreates.Add(1)
+		defer a.foregroundCreates.Add(-1)
 		cpu := a.resources.StartupCPUDemand(tpl.Profile.CPUCount)
 		a.mu.Unlock()
 
@@ -1053,29 +1090,48 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 	var captureEvidence *worker.CheckpointCapture
 	captureRuntimeRequired := false
 	var lifecycle core.LifecycleResult
+	var attached, dispatched bool
 	switch q.Operation {
-	case "create":
+	case "create", "restore":
 		if len(validatedDynamicCreds) > 0 {
 			if _, sessErr := a.setSandboxBrokerSession(i.ID, i.Egress.CredentialRoutes, validatedDynamicCreds); sessErr != nil {
 				err = sessErr
 				break
 			}
 		}
-		lifecycle, err = a.engine.Provision(run, i, storage)
-	case "restore":
-		if len(validatedDynamicCreds) > 0 {
-			if _, sessErr := a.setSandboxBrokerSession(i.ID, i.Egress.CredentialRoutes, validatedDynamicCreds); sessErr != nil {
-				err = sessErr
+		if len(q.Create.Volumes) > 0 {
+			drives, attachErr := a.AttachSandboxVolumes(run, i.ID, q.Create.Volumes)
+			if attachErr != nil {
+				err = attachErr
+				break
+			}
+			attached = true
+			run = worker.WithVolumeDrives(run, drives)
+			// A concurrent Remove may have cancelled admission during staging.
+			_, current, readErr := a.journal.instance(i.ID)
+			if readErr != nil || current != "starting" || run.Err() != nil {
+				err = errors.New("volume startup cancelled")
 				break
 			}
 		}
-		if imported != nil {
+		if q.Operation == "create" {
+			dispatched = true
+			lifecycle, err = a.engine.Provision(run, i, storage)
+		} else if imported != nil {
 			if backend, ok := a.engine.(checkpointBackend); ok {
-				lifecycle, err = backend.RestoreCheckpoint(run, i, storage, s, imported.Spec.Runtime)
+				restore, reader, openErr := a.tryOpenRemoteRangeReader(run, imported.Receipt)
+				if openErr != nil {
+					err = openErr
+					break
+				}
+				dispatched = true
+				lifecycle, err = backend.RestoreCheckpoint(restore, i, storage, s, imported.Spec.Runtime)
+				a.finishRangeRestore(i.ID, reader, err)
 			} else {
 				err = errors.New("checkpoint restore unsupported")
 			}
 		} else {
+			dispatched = true
 			lifecycle, err = a.engine.Restore(run, i, storage, s)
 		}
 	case "capture":
@@ -1099,6 +1155,11 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 		err = a.engine.SyncCredentials(run, i, storage)
 	case "remove":
 		err = a.engine.Remove(run, i)
+		if err == nil {
+			a.closeRemoteRangeReader(i.ID)
+			a.forgetBalloon(i.ID)
+			err = errors.Join(a.DetachSandboxVolumes(run, i.ID), a.purgeSteps(run, i.ID))
+		}
 		if err == nil {
 			err = a.removeSuspensionArtifacts(run, i.ID)
 		}
@@ -1147,6 +1208,16 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			if q.Operation == "refresh" {
 				out.Pending = !onlyStorageBusy(err)
 				out.CleanupConfirmed = false
+			}
+		}
+	}
+	if starting && err != nil && (len(q.Create.Volumes) != 0 || imported != nil && a.cfg.EnableRangeUFFDRestore) {
+		if !dispatched {
+			out = refused("execution_failed")
+		}
+		if attached && (out.CleanupConfirmed || !out.NativeStarted) {
+			if a.releaseSandboxVolumes(run, i.ID, false, !out.NativeStarted) != nil {
+				out.CleanupConfirmed, out.Pending = false, true
 			}
 		}
 	}
@@ -1334,8 +1405,15 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			_ = a.adoptCompletionLifetime(context.Background(), q, w)
 		}
 	}
+	ready := starting && finalErr == nil && err == nil && phase == "ready"
+	if ready {
+		a.configureBalloon(run, i)
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if ready {
+		a.scheduleExpiry(i.ID, i.ExpiresAt)
+	}
 	a.clearActiveLocked(sid, related, q.Operation == "restore")
 	if removing {
 		if wait := a.removals[q.Key]; wait != nil {
@@ -1486,6 +1564,7 @@ func (a *Agent) expiry(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			a.expiryWheel.Advance(a.wallTime())
 			tasks := make([]command, 0, 64)
 			a.mu.Lock()
 			rows, err := a.journal.reader().Query("SELECT id,expires FROM deadlines WHERE expires<=? AND (expires>? OR (expires=? AND id>?)) ORDER BY expires,id LIMIT 32", a.wallTime().UnixNano(), expiryCursor, expiryCursor, expiryID)

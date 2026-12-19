@@ -407,11 +407,26 @@ func (c *StartupClaim) beginRuntimeCPUNative() error {
 		return c.unknownRuntimeCPU(err)
 	}
 	run, createErr := n.runtimeCPU.root.CreateRun(receipt.Spec)
+	return c.completeRuntimeCPUCreation(run, createErr, operation, encoded)
+}
+
+// The original handle remains in custody even if applying I/O limits fails.
+func (c *StartupClaim) completeRuntimeCPUCreation(run *RuntimeCPURun, createErr error, operation, encoded string) error {
+	n := c.node
+	var receipt RuntimeCPUReceipt
+	var err error
 	if run != nil {
 		n.mu.Lock()
 		n.runtimeCPU.runs[c.sid] = run
 		n.mu.Unlock()
 		receipt = run.Receipt()
+		if createErr == nil && n.cfg.DiskIO != nil {
+			var dev DeviceID
+			dev, createErr = n.resolveDevice(receipt.Spec.Home)
+			if createErr == nil {
+				createErr = run.ApplyDiskIO(dev, *n.cfg.DiskIO)
+			}
+		}
 		state := "unknown"
 		if createErr == nil && receipt.Configured {
 			state = "configured"

@@ -42,6 +42,10 @@ type Config struct {
 	NodeResources                worker.NodeResourceConfig  `json:"nodeResources"`
 	StorageBindings              []core.StorageBinding      `json:"storageBindings"`
 	CheckpointStore              *checkpointstore.Config    `json:"checkpointStore,omitempty"`
+	EnableRangeUFFDRestore       bool                       `json:"enableRangeUffdRestore,omitempty"`
+	Volumes                      *VolumeNodeConfig          `json:"volumes,omitempty"`
+	TieredDemotion               *TieredDemoterConfig       `json:"tieredDemotion,omitempty"`
+	BalloonReclaim               *BalloonReclaimConfig      `json:"balloonReclaim,omitempty"`
 	TemplateStore                *templatebuild.StoreConfig `json:"templateStore,omitempty"`
 	TemplateCacheDir             string                     `json:"templateCacheDir,omitempty"`
 	EgressBroker                 *egressbroker.Config       `json:"egressBroker,omitempty"`

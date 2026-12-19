@@ -1,0 +1,134 @@
+package nodeagent
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
+)
+
+type balloonEngine struct {
+	*suspensionStateEngine
+	BalloonDriver
+}
+
+func waitBalloonCapacity(t *testing.T, a *Agent) {
+	t.Helper()
+	// The first sample establishes a CPU baseline; the resource authority
+	// does not publish usable memory pressure until its second sample.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		capacity := a.resources.ObserveCapacity(t.Context())
+		if capacity.Availability == "available" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("resource sampler unavailable: %s", capacity.ReasonCode)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestAgentBalloonReadyTrafficWakeAndForget(t *testing.T) {
+	h, base := autoPauseHarness(t, 12000, 12003)
+	startSuspensionHarness(t, h, base, true)
+	q := h.request()
+	h.stop()
+	lab := newBalloonLab(t, BalloonReclaimConfig{}, q.ID)
+	h.cfg.BalloonReclaim = &BalloonReclaimConfig{MinGuestHeadroomMiB: 8, MinStepMiB: 1, SweepIntervalSeconds: 60}
+	s := startRemoteSuspensionHarness(t, h, &balloonEngine{base, lab.client}, true)
+	ctx, a, vm := t.Context(), h.agent, lab.vms[q.ID]
+	i, err := s.Create(ctx, q)
+	mustOK(t, err)
+	if puts := vm.snapshot().puts; len(puts) != 1 || !puts[0].DeflateOnOOM || puts[0].AmountMiB != 0 {
+		t.Fatalf("ready balloon config: %+v", puts)
+	}
+	setWallTime(a, i.CreatedAt.Add(time.Minute))
+	_, _, err = s.DataTarget(ctx, i.ID, i.AccessToken, core.EnvdPort)
+	mustOK(t, err)
+	waitBalloonCapacity(t, a)
+	report, err := a.ReconcileBalloon(ctx)
+	mustOK(t, err)
+	if len(report.Decisions) != 1 || report.Decisions[0].Action != "skipped_idle_dwell" {
+		t.Fatalf("recently accessed VM not protected: %+v", report)
+	}
+	setWallTime(a, i.CreatedAt.Add(2*time.Minute))
+	c := a.balloonController()
+	report, err = c.Reconcile(ctx, balloonDeficit(16), []SandboxBalloonCandidate{{SandboxID: i.ID, State: "running", AssignedMemoryMiB: int64(i.MemoryMB)}})
+	mustOK(t, err)
+	if report.Inflated != 1 {
+		t.Fatalf("idle guest not reclaimed: %+v", report)
+	}
+	_, err = a.Suspend(ctx, i.ID, "resident", "pause")
+	mustOK(t, err)
+	report, err = a.ReconcileBalloon(ctx)
+	mustOK(t, err)
+	if len(report.Decisions) != 0 {
+		t.Fatal("paused guest polled")
+	}
+	_, err = a.Resume(ctx, i.ID, "wake")
+	mustOK(t, err)
+	checkBalloonPatches(t, vm, 16, 0)
+	_, err = a.Suspend(ctx, i.ID, "hibernate", "sleep")
+	mustOK(t, err)
+	_, err = a.Resume(ctx, i.ID, "restore")
+	mustOK(t, err)
+	checkBalloonPatches(t, vm, 16, 0, 0)
+	mustOK(t, s.Remove(ctx, i.ID))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries[i.ID] != nil || c.Metrics().CurrentReclaimedBytes != 0 {
+		t.Fatal("removed guest still consumes a balloon entry")
+	}
+}
+
+func TestAgentActivityCoversLocalAndRelayedResponseBodies(t *testing.T) {
+	guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "stream")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer guest.Close()
+	h, i, remote := newBudgetAgent(t, guest.URL, 2, false)
+	a := h.agent
+	lab := newBalloonLab(t, BalloonReclaimConfig{}, i.ID)
+	a.SetBalloonController(lab.BalloonReclaimController)
+	local, err := budgetDataRequest(t, t.Context(), a, i, "/files")
+	mustOK(t, err)
+	defer local.Body.Close()
+	relay, err := budgetDataRequest(t, t.Context(), remote, i, "/files")
+	mustOK(t, err)
+	defer relay.Body.Close()
+	activity := func() sandboxActivity {
+		defer a.sandboxLocks.RLock(i.ID)()
+		return a.shard(i.ID).activity[i.ID]
+	}
+	if got := activity(); got.inflight != 2 || got.lastActiveAt.Before(i.CreatedAt) {
+		t.Fatalf("incomplete live traffic sample: %+v", got)
+	}
+	waitBalloonCapacity(t, a)
+	report, err := a.ReconcileBalloon(t.Context())
+	mustOK(t, err)
+	if len(report.Decisions) != 1 || report.Decisions[0].Action != "skipped_active" {
+		t.Fatalf("active guest not protected: %+v", report)
+	}
+	local.Body.Close()
+	if got := activity(); got.inflight != 1 {
+		t.Fatalf("local response release: %+v", got)
+	}
+	relay.Body.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	for activity().inflight != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("relayed stream never released")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	mustOK(t, a.Remove(t.Context(), i.ID))
+	if !activity().lastActiveAt.IsZero() {
+		t.Fatal("stale activity after removal")
+	}
+}

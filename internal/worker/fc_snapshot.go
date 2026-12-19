@@ -54,6 +54,22 @@ func (f *Firecracker) writeVMOrigin(id string, o fcVMOrigin) error {
 
 func (f *Firecracker) recordVMOrigin(i core.Instance, snap *core.Snapshot, mem string, compact *fcHibernationMetadata, tpl fcValidatedTemplate) error {
 	o := fcVMOrigin{DetachedBacking: snap == nil || compact != nil}
+	if mem == "" {
+		// Remote RAM is a complete image, not a retained local diff. The
+		// next capture must compare the entire VM against its template.
+		o.DetachedBacking, o.DirtyBitmapReset = true, true
+		if snap != nil {
+			o.SourceSnapshotID = snap.ID
+		}
+		if compact != nil && compact.Mode == fcHibernationModeDiff {
+			o.fcSnapshotBase = compact.fcSnapshotBase
+		} else if tpl.cacheDir != "" && tpl.manifest.Validate() == nil {
+			o.fcSnapshotBase = fcTemplateSnapshotBase(filepath.Base(tpl.cacheDir), tpl.manifest)
+		} else if snap == nil {
+			return nil
+		}
+		return f.writeVMOrigin(i.ID, o)
+	}
 	if snap != nil {
 		o.SourceSnapshotID = snap.ID
 		if compact == nil {

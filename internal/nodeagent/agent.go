@@ -11,6 +11,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
+	"github.com/cwj2001/cellglen/internal/volumes"
 	"github.com/cwj2001/cellglen/internal/worker"
 	"golang.org/x/sync/singleflight"
 	"io"
@@ -34,6 +35,16 @@ type Agent struct {
 	egressAdmissionFence         string
 	storageBindings              map[string]core.Storage
 	checkpoints                  *checkpointstore.Store
+	rangeReaders                 sync.Map // sandbox ID -> *checkpointstore.RangeChunkReader
+	sandboxLocks                 *ShardedSandboxLocks
+	sandboxShards                []sandboxShard
+	expiryWheel                  *TimerWheel
+	volumeMgr                    *volumes.Manager
+	volumeStore                  *volumes.SQLiteStore
+	demoter                      atomic.Pointer[TieredDemoter]
+	foregroundCreates            atomic.Int64
+	balloon                      *BalloonReclaimController
+	rewind                       *RewindManager
 	mu                           sync.Mutex
 	active                       map[string]bool
 	removals                     map[string]*removalWait // Under mu; nil entry until the first exact replay.
@@ -167,6 +178,25 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (*
 		return nil, err
 	}
 	a := &Agent{cfg: c, engine: e, resources: r, journal: j, storageBindings: bindings, active: make(map[string]bool), restoreRefs: make(map[string]int), heartbeatTransport: t, guestTransport: newGuestTransport(c.MaxConcurrentGuestRequests), templates: templates, templateList: templateList, hasCatalog: hasCatalog}
+	a.sandboxLocks = NewShardedSandboxLocks(DefaultSandboxLockShards)
+	a.sandboxShards = make([]sandboxShard, a.sandboxLocks.Shards())
+	a.expiryWheel = NewTimerWheel(TimerWheelConfig{TickInterval: 100 * time.Millisecond, Now: a.wallTime})
+	a.rewind, err = NewRewindManager(agentRewindBackend{a}, RewindConfig{Clock: a.wallTime})
+	if err != nil {
+		j.close()
+		return nil, err
+	}
+	if driver, ok := e.(BalloonDriver); ok && c.BalloonReclaim != nil {
+		cfg := *c.BalloonReclaim
+		if cfg.Now == nil {
+			cfg.Now = a.wallTime
+		}
+		a.balloon, err = NewBalloonReclaimController(driver, cfg)
+		if err != nil {
+			j.close()
+			return nil, err
+		}
+	}
 	a.directPeer, _ = e.(worker.DirectPeerEngine)
 	a.templateStore = templateStore
 	a.catalogRevision = 1
@@ -250,7 +280,16 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (*
 		}
 		return nil, err
 	}
-	if err = a.recoverAuthority(startup); err != nil {
+	if c.Volumes != nil {
+		err = a.openVolumeManager(startup, *c.Volumes)
+	}
+	if err == nil {
+		err = a.recoverAuthority(startup)
+	}
+	if err != nil {
+		if a.volumeStore != nil {
+			a.volumeStore.Close()
+		}
 		cancel()
 		a.stopEgressAudit()
 		j.close()
@@ -262,6 +301,13 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (*
 	// Firecracker placement uses the shared node's RuntimeCPU observation.
 	a.cacheInfoEnvelope()
 	a.serviceMethods = serviceMethods{invoke: a.invoke, generate: a.newID, validatedInfo: true}
+	if d := a.tieredDemoter(); d != nil {
+		d.Start(a.lifeCtx)
+	}
+	if a.balloon != nil {
+		a.wg.Go(a.balloonLoop)
+	}
+	a.expiryWheel.Start(a.lifeCtx)
 	a.wg.Add(1)
 	go a.expiry(ctx)
 	return a, nil
@@ -332,6 +378,10 @@ func answer(w http.ResponseWriter, r response) {
 	json.NewEncoder(w).Encode(r)
 }
 func (a *Agent) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/v1/sandboxes/") {
+		a.serveRewind(w, r)
+		return
+	}
 	data := strings.HasPrefix(r.URL.EscapedPath(), "/v1/executions/")
 	g, ok := a.authorized(r, data)
 	if !ok {
@@ -356,6 +406,7 @@ func (a *Agent) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	w, r = traceManagement(w, r, "commands")
 	allowance, _ := managementjson.Allowance(a.cfg.ManagementBodyTimeoutSeconds)
 	r = managementjson.WithAllowance(r, allowance)
 	var q command
@@ -621,16 +672,29 @@ func (a *Agent) Close() error {
 		}
 		server := a.server
 		a.mu.Unlock()
+		if a.expiryWheel != nil {
+			a.expiryWheel.Stop()
+		}
+		if d := a.tieredDemoter(); d != nil {
+			d.Stop()
+		}
 		if server != nil {
 			server.Close()
 		}
 		a.wg.Wait()
+		a.rangeReaders.Range(func(id, _ any) bool {
+			a.closeRemoteRangeReader(id.(string))
+			return true
+		})
 		a.stopEgressAudit()
 		if a.heartbeatTransport != nil {
 			a.heartbeatTransport.CloseIdleConnections()
 		}
 		a.guestTransport.CloseIdleConnections()
-		a.closeErr = a.journal.close()
+		if a.volumeStore != nil {
+			a.closeErr = a.volumeStore.Close()
+		}
+		a.closeErr = errors.Join(a.closeErr, a.journal.close())
 	})
 	return a.closeErr
 }

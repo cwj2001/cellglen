@@ -399,6 +399,42 @@ func TestDiskIOApplyVerifyClear(t *testing.T) {
 	diskIOTestContents(t, replacement, "not the pinned group")
 }
 
+func TestRuntimeCPURunDiskIOCustody(t *testing.T) {
+	limits := DiskIOLimits{WriteBPS: 4096}
+	dev := DeviceID{Major: 8, Minor: 1}
+	for _, tc := range []struct {
+		state string
+		fence func(*RuntimeCPURun) error
+	}{
+		{"draining", func(r *RuntimeCPURun) error { r.draining = true; return nil }},
+		{"retired", func(r *RuntimeCPURun) error { r.receipt.Retired = true; return nil }},
+		{"closed", (*RuntimeCPURun).Close},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			run, _, child := runtimeCPUTestObservation(t)
+			path := filepath.Join(child, "io.max")
+			diskIOTestWrite(t, filepath.Join(child, "cgroup.controllers"), "cpu io\n")
+			diskIOTestWrite(t, path, "")
+			if err := run.ApplyDiskIO(dev, limits); err != nil {
+				t.Fatal(err)
+			}
+			// A different but valid observed value must fail verification.
+			const changed = "8:1 rbps=max wbps=2048 riops=max wiops=max\n"
+			diskIOTestWrite(t, path, changed)
+			if err := VerifyDiskIOLimits(int(run.child.Fd()), dev, limits); !errors.Is(err, ErrDiskIOReadbackMismatch) {
+				t.Fatalf("changed limit passed verification: %v", err)
+			}
+			if err := tc.fence(run); err != nil {
+				t.Fatal(err)
+			}
+			if err := run.ApplyDiskIO(dev, limits); err == nil {
+				t.Fatal("applied limits without live group custody")
+			}
+			diskIOTestContents(t, path, changed)
+		})
+	}
+}
+
 func TestDiskIOReadback(t *testing.T) {
 	fd, dir := diskIOTestCgroup(t)
 	path := filepath.Join(dir, "io.max")

@@ -152,6 +152,7 @@ func (a *Agent) executeLifetime(ctx context.Context, q command) response {
 		return pending()
 	}
 	if extended {
+		a.scheduleExpiry(i.ID, i.ExpiresAt)
 		a.extendDataStreamsLocked(q.ID, i.core())
 	}
 	return out

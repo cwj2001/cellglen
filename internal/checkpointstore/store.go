@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 
 	"github.com/cwj2001/cellglen/internal/core"
@@ -48,6 +49,62 @@ func (s *Store) key(kind, identity string) string {
 	}
 	return key
 }
+
+// RangeClient returns the range client configured for this store.
+func (s *Store) RangeClient() RangeObjectClient {
+	if s.rangeClient != nil {
+		return s.rangeClient
+	}
+	return MinIORangeObjectClient{Client: s.client, Bucket: s.config.Bucket}
+}
+
+// SetRangeClient overrides range requests; nil restores the MinIO adapter.
+// Configure it before sharing the store with concurrent callers.
+func (s *Store) SetRangeClient(c RangeObjectClient) {
+	s.rangeClient = c
+}
+
+// RangeChunkKey returns the companion range object's key for an archive digest.
+func (s *Store) RangeChunkKey(archiveSHA256 string) (string, error) {
+	if !sha256Hex.MatchString(archiveSHA256) {
+		return "", ErrInvalid
+	}
+	return s.key("uffd", archiveSHA256), nil
+}
+
+// PutRangeChunkObject conditionally creates the companion range object, then
+// confirms presence and size. An existing same-sized object wins.
+func (s *Store) PutRangeChunkObject(ctx context.Context, archiveSHA256 string, data []byte) error {
+	key, err := s.RangeChunkKey(archiveSHA256)
+	if err != nil || len(data) < RangeChunkFooterSize {
+		return ErrInvalid
+	}
+	var putErr error
+	if s.client != nil {
+		ref := objectRef{Bytes: int64(len(data))}
+		if ref.Bytes > archivePartBytes {
+			// Conditional multipart completion verifies the bytes sent, not
+			// the digest of the distinct checkpoint archive naming this key.
+			ref.SHA256 = digest(data)
+		}
+		putErr = s.putIfAbsent(ctx, key, bytes.NewReader(data), ref, false)
+		if putErr == ErrCorrupt {
+			return ErrCorrupt
+		}
+	}
+	size, _, err := s.RangeClient().HeadObject(ctx, key)
+	if err != nil {
+		if putErr != nil && errors.Is(err, ErrNotFound) {
+			return safeError(ctx, putErr)
+		}
+		return err
+	}
+	if size != int64(len(data)) {
+		return ErrCorrupt
+	}
+	return nil
+}
+
 func validRuntime(r RuntimeIdentity) bool {
 	return (r.Architecture == "amd64" || r.Architecture == "arm64" || r.Architecture == "x86_64" || r.Architecture == "aarch64") && r.Format != "" && len(r.Format) <= 128 && sha256Hex.MatchString(r.EngineSHA256) && sha256Hex.MatchString(r.FirmwareSHA256) && sha256Hex.MatchString(r.EnvdSHA256) && r.CPUCount > 0 && r.MemoryMB > 0 && r.DiskSizeMB > 0 && r.RAMBytes > 0
 }
@@ -212,15 +269,18 @@ func (s *Store) publish(ctx context.Context, id, archivePath string, spec ForkSp
 	return Receipt{}, resolveErr
 }
 
-func (s *Store) putImmutable(ctx context.Context, key string, reader io.Reader, ref objectRef, small bool) error {
-	var putErr error
+func (s *Store) putIfAbsent(ctx context.Context, key string, reader io.Reader, ref objectRef, small bool) error {
 	if !small && ref.Bytes > archivePartBytes {
-		putErr = s.putArchiveMultipart(ctx, key, reader, ref)
-	} else {
-		opts := minio.PutObjectOptions{ContentType: "application/octet-stream", DisableMultipart: true}
-		opts.SetMatchETagExcept("*")
-		_, putErr = s.client.PutObject(ctx, s.config.Bucket, key, reader, ref.Bytes, opts)
+		return s.putArchiveMultipart(ctx, key, reader, ref)
 	}
+	opts := minio.PutObjectOptions{ContentType: "application/octet-stream", DisableMultipart: true}
+	opts.SetMatchETagExcept("*")
+	_, err := s.client.PutObject(ctx, s.config.Bucket, key, reader, ref.Bytes, opts)
+	return err
+}
+
+func (s *Store) putImmutable(ctx context.Context, key string, reader io.Reader, ref objectRef, small bool) error {
+	putErr := s.putIfAbsent(ctx, key, reader, ref, small)
 	if putErr == ErrCorrupt {
 		return ErrCorrupt
 	}
@@ -326,6 +386,27 @@ func (s *Store) Inspect(ctx context.Context, receipt Receipt) (Descriptor, error
 	return s.inspectManifest(ctx, m)
 }
 
+// OpenRangeChunkForReceipt verifies the active checkpoint metadata and opens
+// its companion object without downloading the checkpoint archive.
+func (s *Store) OpenRangeChunkForReceipt(ctx context.Context, receipt Receipt, opts RangeChunkReaderOptions) (*RangeChunkReader, Descriptor, ForkSpec, error) {
+	if !validReceipt(receipt) {
+		return nil, Descriptor{}, ForkSpec{}, ErrInvalid
+	}
+	m, _, err := s.loadManifest(ctx, receipt, true)
+	if err != nil {
+		return nil, Descriptor{}, ForkSpec{}, err
+	}
+	spec, err := s.loadFork(ctx, m)
+	if err != nil {
+		return nil, Descriptor{}, ForkSpec{}, err
+	}
+	reader, err := OpenRangeChunkReader(ctx, s.RangeClient(), s.key("uffd", m.Archive.SHA256), opts)
+	if err != nil {
+		return nil, Descriptor{}, ForkSpec{}, err
+	}
+	return reader, m.descriptor(spec), spec, nil
+}
+
 // LookupBase discovers a live full checkpoint and verifies its fork and archive
 // metadata without downloading the archive.
 func (s *Store) LookupBase(ctx context.Context, id string) (Receipt, Descriptor, error) {
@@ -363,6 +444,15 @@ func (s *Store) inspectManifest(ctx context.Context, m manifest) (Descriptor, er
 	if err := s.statArchive(ctx, m.Archive); err != nil {
 		return Descriptor{}, err
 	}
+	if m.BaseArchive != nil {
+		if err := s.statArchive(ctx, *m.BaseArchive); err != nil {
+			return Descriptor{}, err
+		}
+	}
+	return m.descriptor(spec), nil
+}
+
+func (m manifest) descriptor(spec ForkSpec) Descriptor {
 	guests := spec.GuestPorts
 	if spec.Version == 0 {
 		guests = []int{core.EnvdPort}
@@ -372,14 +462,11 @@ func (s *Store) inspectManifest(ctx context.Context, m manifest) (Descriptor, er
 		ArchiveBytes: m.Archive.Bytes, ArchiveSHA256: m.Archive.SHA256, GuestPorts: guests,
 	}
 	if m.BaseArchive != nil {
-		if err := s.statArchive(ctx, *m.BaseArchive); err != nil {
-			return Descriptor{}, err
-		}
 		d.ParentCheckpointID = m.ParentCheckpointID
 		d.BaseArchiveBytes = m.BaseArchive.Bytes
 		d.BaseArchiveSHA256 = m.BaseArchive.SHA256
 	}
-	return d, nil
+	return d
 }
 
 // Materialize never interprets a portable endpoint as a download URL. All keys

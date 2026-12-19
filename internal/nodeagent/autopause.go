@@ -73,7 +73,7 @@ func (a *Agent) autoPauseCommandLocked(i core.Instance) command {
 	// An active operation can delay suspension, but cannot extend a data grant.
 	a.invalidateDataStreamsLocked(i.ID)
 	op := apOpID(i.ExpiresAt)
-	if a.snapshotCount >= a.policy.MaxSnapshots {
+	if a.tieredDemoter() != nil || a.snapshotCount >= a.policy.MaxSnapshots {
 		return residentExpiryCommand(i.ID, op)
 	}
 	return command{Operation: "hibernate", ID: i.ID, Key: "hibernate:" + i.ID + ":" + op, expiry: true}
@@ -142,6 +142,13 @@ func (a *Agent) MaybeWakeForTraffic(ctx context.Context, selected guestproxy.Req
 
 func (a *Agent) wakeForTraffic(ctx context.Context, selected guestproxy.Request, owner core.ExecutionOwner) error {
 	id := selected.ID
+	if d := a.tieredDemoter(); d != nil {
+		release, err := d.PreemptForWake(ctx, id)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	for ctx.Err() == nil {
 		a.mu.Lock()
 		i, phase, problem := a.trafficInstanceLocked(selected, owner)
@@ -174,6 +181,7 @@ func (a *Agent) wakeForTraffic(ctx context.Context, selected guestproxy.Request,
 				continue
 			}
 		case phase == "ready":
+			a.deflateForWake(ctx, id)
 			return nil
 		case expired || !stableSuspensionPhase(phase):
 			return ErrConflict
