@@ -36,6 +36,9 @@
 #define SYS_pivot_root 155
 #endif
 #endif
+#ifndef PR_SET_MEMORY_MERGE
+#define PR_SET_MEMORY_MERGE 67
+#endif
 #ifndef CLOSE_RANGE_CLOEXEC
 #define CLOSE_RANGE_CLOEXEC (1U << 2)
 #endif
@@ -63,9 +66,11 @@ struct open_how { uint64_t flags, mode, resolve; };
 
 // VMMJ v1: network byte order, then exactly id_len and path_len bytes and EOF.
 // Keep in sync with encodeJailSpecBinary in cmd/vmm-helper/lifecycle.go.
+#define JAIL_FLAG_UFFD (1U << 0)
+#define JAIL_FLAG_MEMORY_MERGE (1U << 1)
 struct header {
     char magic[4];
-    uint8_t version, uffd;
+    uint8_t version, flags;
     uint16_t id_len;
     uint32_t path_len, uid;
     uint32_t root, out, disk, binary, kernel, backend, state, netns, devices[4];
@@ -74,7 +79,7 @@ _Static_assert(sizeof(struct header) == 64, "unexpected wire layout");
 
 struct jail_spec {
     uid_t uid;
-    int uffd, root, out, disk, binary, kernel, backend, state, netns, devices[4];
+    int uffd, memory_merge, root, out, disk, binary, kernel, backend, state, netns, devices[4];
     char id[65], root_path[PATH_MAX];
 };
 
@@ -151,7 +156,8 @@ static void read_spec(struct jail_spec *s)
 {
     struct header h;
     read_exact(&h, sizeof(h));
-    if (memcmp(h.magic, "VMMJ", 4) || h.version != 1 || h.uffd > 1)
+    if (memcmp(h.magic, "VMMJ", 4) || h.version != 1 ||
+        (h.flags & ~(JAIL_FLAG_UFFD | JAIL_FLAG_MEMORY_MERGE)))
         fail("invalid request header");
     size_t id_len = ntohs(h.id_len), path_len = ntohl(h.path_len);
     if (!id_len || id_len >= sizeof(s->id) || !path_len || path_len >= sizeof(s->root_path))
@@ -159,7 +165,8 @@ static void read_spec(struct jail_spec *s)
     s->uid = ntohl(h.uid);
     if (!s->uid || s->uid == UINT32_MAX) // -1 would leave credentials unchanged
         fail("invalid jail uid");
-    s->uffd = h.uffd;
+    s->uffd = !!(h.flags & JAIL_FLAG_UFFD);
+    s->memory_merge = !!(h.flags & JAIL_FLAG_MEMORY_MERGE);
     s->root = required_fd(h.root);
     s->out = required_fd(h.out);
     s->disk = required_fd(h.disk);
@@ -168,7 +175,7 @@ static void read_spec(struct jail_spec *s)
     s->netns = required_fd(h.netns);
     for (int i = 0; i < 4; ++i)
         s->devices[i] = required_fd(h.devices[i]);
-    if ((!h.state && (h.backend || h.uffd)) || (h.state && !h.backend))
+    if ((!h.state && (h.backend || s->uffd)) || (h.state && !h.backend))
         fail("invalid restore descriptors");
     s->state = h.state ? required_fd(h.state) : 0;
     s->backend = h.backend ? required_fd(h.backend) : 0;
@@ -228,6 +235,15 @@ static void jail_file(int root, int source, const char *name)
     attach(source, fd, name);
 }
 
+// Linux 6.4+ makes every anonymous mapping a KSM candidate; 6.7+ keeps the
+// setting across execve. Kernels without it (or CONFIG_KSM) still boot the VM.
+static void merge_memory(const struct jail_spec *s)
+{
+    if (s->memory_merge && prctl(PR_SET_MEMORY_MERGE, 1UL, 0UL, 0UL, 0UL) &&
+        errno != EINVAL && errno != ENOSYS)
+        check(-1, "memory_merge");
+}
+
 static void enter_jail(const struct jail_spec *s)
 {
     check(setns(s->netns, CLONE_NEWNET), "setns");
@@ -279,6 +295,7 @@ static void enter_jail(const struct jail_spec *s)
     check(prctl(PR_SET_NO_NEW_PRIVS, 1UL, 0UL, 0UL, 0UL), "no_new_privs");
     char *args[] = {"/firecracker", "--api-sock", "/run/api.sock", "--id", (char *)s->id, NULL};
     char *env[] = {"PATH=/", NULL};
+    merge_memory(s);
     check(execve(args[0], args, env), "exec firecracker");
 }
 
