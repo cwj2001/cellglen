@@ -9,10 +9,10 @@
 
 Building on the `v0.2.0`/`v0.2.1` resident-helper and high-density baseline, `v0.3.0` ships the AI agent UX, online template loop, and universal cold-start/restore latency improvements:
 
-- **Automatic pause & traffic wake-up**: `autoPause` on `POST /v2/sandboxes` (`cellglen sandbox create --auto-pause`), automatic hibernation on lease expiry with configurable `autoPauseRetentionSeconds` (default 30 days), and `singleflight`-coalesced same-identity wake-up on authenticated data-plane or Code Interpreter traffic.
-- **Online OCI/Dockerfile template builds & cluster sync**: `POST /v3/templates` and build status/log streaming (`GET /v3/templates/{templateID}/builds/{buildID}/status`), backed by controller `templateBuild`, local or S3 `templateStore`, and live mTLS distribution to execution nodes without restarts.
+- **Automatic pause & traffic wake-up**: `autoPause` on `POST /v2/sandboxes` (`cellglen sandbox create --auto-pause`), automatic hibernation on lease expiry with configurable `autoPauseRetentionSeconds` (default 30 days), and `singleflight`-coalesced same-identity wake-up on authenticated data-plane traffic.
+- **Online OCI/Dockerfile template builds & cluster sync**: Opt-in `POST /v3/templates` and build status/log streaming (`GET /v3/templates/{templateID}/builds/{buildID}/status`), backed by controller `templateBuild`, local or S3 `templateStore`, and live mTLS distribution to execution nodes without restarts.
 - **`getHost` forwarding, RFC 6455 WebSockets & signed file URLs**: `<port>-<sandboxID>.<sandboxDomain>` Host routing, operator opt-in `publicAppPorts`, RFC 6455 WebSocket upgrades on declared `httpPorts`, and `v1_`/`v2_` signed `downloadUrl`/`uploadUrl` access on `envd` `/files`.
-- **Code Interpreter API & preset**: Persistent Python execution contexts (`/v1/sandboxes/{id}/code/contexts` and `/execute`) with rich output capture and a built-in `code-interpreter` template preset (`python:3.12-slim` with `numpy`, `pandas`, `matplotlib`, `pillow`).
+- **Scientific Python preset**: Built-in `code-interpreter` template preset (`python:3.12-slim` with `numpy`, `pandas`, `matplotlib`, `pillow`) while keeping upper-layer REPL/session protocols outside the core runtime.
 - **Cold-start & restore engine speedups**: Native Netlink `nf_tables` replacing hot-path `nft` CLI forks in `vmm-helper` (`CELLGLEN_VMM_HELPER_NFT_BACKEND`), slim `envd` readiness handshake with inline native guest network init, and Firecracker UFFD lazy page-in snapshot restore (`CELLGLEN_FC_MEM_BACKEND`, jailed `/run/uffd.sock`).
 
 See [project status and limits](docs/reference/limits.md) and the [CLI reference](docs/reference/cli.md) for the complete shipped scope.

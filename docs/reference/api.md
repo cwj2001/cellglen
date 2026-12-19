@@ -10,7 +10,6 @@ For SDK method parity, see [compatibility](compatibility.md); for CLI equivalent
 - **Network and credentials**: [network updates](#update-a-running-sandbox) and [secrets](#secrets).
 - **Recoverable creation**: [create-intent protocol](#create-intent-protocol) (opt in before submitting).
 - **Snapshots and checkpoints**: [local snapshots](#local-snapshots) and [shared checkpoints](#shared-full-checkpoints).
-- **Code Interpreter**: [persistent Python contexts & execution](#code-interpreter).
 - **Read-only inspection & egress audit**: [diagnostics](#diagnostics).
 - **Commands, files, PTY, watch, `getHost` & declared apps**: [fixed sandbox data plane](#fixed-sandbox-data-plane).
 
@@ -101,7 +100,7 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 - **`volumeMounts`**: alternative to `storageMode` and `storageBindingID`. A nonempty array must contain one `{"name":"<binding ID>","path":"/dataset"}` entry selecting a configured read-only dataset binding.
 - **`timeout`**: integer seconds (`1..maxTimeoutSeconds`, hard ceiling `86400`); omission uses `defaultTimeoutSeconds`.
 - **`metadata` / `envVars`**: up to `64` entries each; keys `1..128` bytes (`envVars` keys match `[A-Za-z_][A-Za-z0-9_]{0,127}`), values up to `4096` bytes without NUL.
-- **`autoPause`**: optional boolean (`false` by default). When `true`, lease expiry automatically hibernates the sandbox (falling back to resident `paused` if `maxSnapshots` is full) for `autoPauseRetentionSeconds` (default 30 days) instead of deleting it, and incoming authenticated data-plane or Code Interpreter traffic wakes it via a `singleflight`-coalesced same-identity resume.
+- **`autoPause`**: optional boolean (`false` by default). When `true`, lease expiry automatically hibernates the sandbox (falling back to resident `paused` if `maxSnapshots` is full) for `autoPauseRetentionSeconds` (default 30 days) instead of deleting it, and incoming authenticated data-plane traffic wakes it via a `singleflight`-coalesced same-identity resume.
 - **Rejected overrides**: `autoPauseMemory`, enabled or malformed `autoResume` (no-op `false`, `null`, and `{"enabled": false}` are accepted), `iam`, and `mcp` return `400`.
 - **Non-idempotent**: each `POST /v2/sandboxes` starts a separate sandbox. Set SDK `retries: 0` and do not replay on lost reply.
 
@@ -162,7 +161,7 @@ Both routes require `X-API-KEY` and a caller-persisted `operationID` matching `^
 
 - `POST /v1/sandboxes/{id}/suspend`: `{"level": "resident" | "hibernate" | "remote", "operationID": "..."}` transitions to `paused`, `hibernated`, or `remote-hibernated` (without `checkpointStore`, remote cluster workers return authenticated `501`, while an embedded single-host node returns `503`).
 - `POST /v1/sandboxes/{id}/resume`: `{"operationID": "..."}` resumes the **same** SID, token, owner, port set, and original `endAt` (never extends the lease).
-- **Management `connect` & `autoPause` traffic wake-up**: `POST /v2/sandboxes/{id}/connect` resumes suspended states (`201`), preserving `endAt` unless an explicit `timeout` extends it. Sandboxes created with `autoPause: true` also wake automatically on incoming authenticated data-plane or Code Interpreter requests (extending an expired lease by `defaultTimeoutSeconds`); sandboxes without `autoPause` are never woken by data traffic. Expired non-`autoPause` sandboxes (or `autoPause` sandboxes past `autoPauseRetentionSeconds`) cannot be revived.
+- **Management `connect` & `autoPause` traffic wake-up**: `POST /v2/sandboxes/{id}/connect` resumes suspended states (`201`), preserving `endAt` unless an explicit `timeout` extends it. Sandboxes created with `autoPause: true` also wake automatically on incoming authenticated data-plane requests (extending an expired lease by `defaultTimeoutSeconds`); sandboxes without `autoPause` are never woken by data traffic. Expired non-`autoPause` sandboxes (or `autoPause` sandboxes past `autoPauseRetentionSeconds`) cannot be revived.
 
 ### Details and list
 
@@ -213,19 +212,6 @@ Requires `templateBuild.enabled: true` on the controller (returns `501` when dis
 | `DELETE /v3/templates/{templateID}` | No body | `204` after removing a managed template from store and synced nodes; `409` if a build is in progress or sandboxes use it |
 
 When `autoSyncNodes` is enabled (default), completed bundles are pushed to execution nodes over private controller-role mTLS (`SyncTemplate`) and registered without restarting nodes.
-
-## Code Interpreter
-
-Persistent Python execution contexts running inside a sandbox via `envd` (works best with the `code-interpreter` preset). Routes accept `X-API-KEY`, `X-Access-Token`, or both (a lone `X-Access-Token` is accepted only when no explicit sandbox selector headers or `getHost` authority are present) and automatically wake `autoPause` sandboxes.
-
-| Method and path | Request | Response |
-| --- | --- | --- |
-| `POST /v1/sandboxes/{id}/code/contexts` | Optional `{language?: "python", cwd?}` | `201` `{id, language, cwd, createdAt}`; `429` above `16` contexts per sandbox |
-| `GET /v1/sandboxes/{id}/code/contexts` | No body | `200` array of context records |
-| `DELETE /v1/sandboxes/{id}/code/contexts/{contextID}` | No body | `204` (`404` if missing) |
-| `POST /v1/sandboxes/{id}/code/execute` | `{code, contextID?, language?, timeoutMs?, envVars?}` | `200` `{contextID, executionCount, results, logs: {stdout, stderr}, error, truncated}` |
-
-- **Bounds**: `code` is `1` byte to `2 MiB`; `timeoutMs` is `50..300000` (default `30000`); `envVars` up to `64` entries; output capture caps at `1 MiB` (`truncated: true` when exceeded). Each `results[]` item can include `text`, `html`, `markdown`, `svg`, `png`, `jpeg`, `json`, `data`, and `isMainResult`.
 
 ## Secrets
 
