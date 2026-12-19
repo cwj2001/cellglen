@@ -5,17 +5,21 @@ package worker
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -64,7 +68,7 @@ func fcUFFDPair(t *testing.T, h *firecracker.UFFDHandler, size int64) int {
 	return pair[1]
 }
 
-func fcUFFDEncodeDiff(t *testing.T, base, current string, size int64) fcHibernationPayload {
+func fcUFFDEncodeDiff(t testing.TB, base, current string, size int64) fcHibernationPayload {
 	t.Helper()
 	b, err := openFCImage(base, os.O_RDONLY, size)
 	fcMust(t, err)
@@ -77,6 +81,14 @@ func fcUFFDEncodeDiff(t *testing.T, base, current string, size int64) fcHibernat
 	})
 	fcMust(t, err)
 	return p
+}
+
+func fcTestPinnedMemOverlay(t *testing.T, source, vmDir string, m *fcHibernationMetadata, base *fcVerifiedBase) (firecracker.UFFDBacking, error) {
+	t.Helper()
+	overlay, err := fcOpenUFFDOverlay(t.Context(), source, m, base)
+	fcMust(t, err)
+	defer overlay.close()
+	return fcPinnedMemOverlay(t.Context(), vmDir, overlay)
 }
 
 // A socketpair isn't a kernel UFFD: the real ioctl must fail with ENOTTY.
@@ -201,7 +213,7 @@ func TestFCUFFDZstdOverlay(t *testing.T) {
 	fcMust(t, err)
 	vmDir := t.TempDir()
 	m := &fcHibernationMetadata{MemPayload: bad, MemLogicalBytes: size}
-	if b, err := fcPinnedMemOverlay(t.Context(), dir, vmDir, m, &fcVerifiedBase{mem: mem}); err == nil || b != nil {
+	if b, err := fcTestPinnedMemOverlay(t, dir, vmDir, m, &fcVerifiedBase{mem: mem}); err == nil || b != nil {
 		t.Fatalf("accepted corrupt pinned overlay: %v", err)
 	}
 	fcMust(t, mem.Close())
@@ -229,6 +241,656 @@ func TestFCUFFDZstdOverlay(t *testing.T) {
 			t.Fatalf("real overlay stats: %+v", stats)
 		}
 	})
+}
+
+func fcOpenTestChunks(t *testing.T, base, path string, p fcHibernationPayload, size int64, opts ...fcChunkOption) *ChunkIndexedUFFDBacking {
+	t.Helper()
+	file, err := os.Open(path)
+	fcMust(t, err)
+	b, err := fcBuildSparseMemBacking(base)
+	fcMust(t, err)
+	backing, err := NewChunkIndexedUFFDBacking(b, file, p, size, opts...)
+	fcMust(t, err)
+	t.Cleanup(func() { fcMust(t, backing.Close()) })
+	return backing
+}
+
+// Unlike a directory listing, IN_CREATE also catches an immediately unlinked
+// overlay. Watch both the source directory and the VM's private directory.
+func fcWatchCreations(t *testing.T, dirs ...string) func() []string {
+	t.Helper()
+	fd, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
+	fcMust(t, err)
+	t.Cleanup(func() { unix.Close(fd) })
+	for _, dir := range dirs {
+		_, err := unix.InotifyAddWatch(fd, dir, unix.IN_CREATE)
+		fcMust(t, err)
+	}
+	return func() []string {
+		var buf [4096]byte
+		var names []string
+		for {
+			n, err := unix.Read(fd, buf[:])
+			if errors.Is(err, unix.EAGAIN) {
+				return names
+			}
+			fcMust(t, err)
+			for data := buf[:n]; len(data) > 0; {
+				size := unix.SizeofInotifyEvent + int(binary.NativeEndian.Uint32(data[12:]))
+				names = append(names, string(bytes.TrimRight(data[unix.SizeofInotifyEvent:size], "\x00")))
+				data = data[size:]
+			}
+		}
+	}
+}
+
+func TestFCUFFDChunkAdmissionCannotFallBackToDecodedOverlay(t *testing.T) {
+	base, path, p, _ := fcTestChunkWire(t)
+	mem, err := openFCImage(base, os.O_RDONLY, fcChunkTestSize)
+	fcMust(t, err)
+	defer mem.Close()
+	m := &fcHibernationMetadata{Mode: fcHibernationModeDiff, MemPayload: p, MemLogicalBytes: fcChunkTestSize}
+	overlay, err := fcOpenUFFDOverlay(t.Context(), filepath.Dir(path), m, &fcVerifiedBase{mem: mem})
+	fcMust(t, err)
+	defer overlay.close()
+
+	// Change the magic to a zstd frame after admission without changing size.
+	// A fresh format probe would create an uncharged overlay before failing.
+	fcPut(t, path, 0, []byte{0x28, 0xb5, 0x2f, 0xfd})
+	vmDir := t.TempDir()
+	created := fcWatchCreations(t, vmDir)
+	if b, err := fcPinnedMemOverlay(t.Context(), vmDir, overlay); err == nil || b != nil {
+		t.Fatalf("accepted changed chunk stream: %v", err)
+	}
+	if names := created(); len(names) != 0 {
+		t.Fatalf("changed chunk stream created VM files: %v", names)
+	}
+}
+
+func fcCheckChunkBatches(t *testing.T, b firecracker.UFFDBacking, want []byte) {
+	t.Helper()
+	const page = fcSparsePageSize
+	buf := make([]byte, 1<<20)
+	for off := int64(0); off < int64(len(want)); {
+		maxLen := min(int64(len(buf)), int64(len(want))-off)
+		n, zero, err := b.PlanBatch(off, maxLen, page)
+		if err != nil || n < page || n%page != 0 || n > maxLen {
+			t.Fatalf("plan at %d: %d, zero=%t, err=%v", off, n, zero, err)
+		}
+		fcMust(t, b.ReadAt(buf[:n], off))
+		if !bytes.Equal(buf[:n], want[off:off+n]) || zero && !bytes.Equal(buf[:n], fcZeroChunk[:n]) {
+			t.Fatalf("wrong batch at [%d,%d), zero=%t", off, off+n, zero)
+		}
+		off += n
+	}
+}
+
+func TestFCUFFDChunkParityAndRebase(t *testing.T) {
+	for _, size := range []int64{32 << 20, 256 << 20} {
+		t.Run(fmt.Sprintf("%dMiB", size>>20), func(t *testing.T) {
+			const page = fcSparsePageSize
+			baseDir, dir, vmDir := t.TempDir(), t.TempDir(), t.TempDir()
+			mem, root := filepath.Join(baseDir, "snapshot.mem"), filepath.Join(baseDir, "rootfs.ext4")
+			dirty := filepath.Join(dir, "snapshot.mem")
+			fcSparseDisk(t, mem, size)
+			fcSparseDisk(t, root, 4*page)
+			fcSparseDisk(t, dirty, size)
+			want := make([]byte, size)
+			put := func(path string, off int64, data []byte) {
+				fcPut(t, path, off, data)
+				copy(want[off:], data)
+			}
+			put(mem, 0, bytes.Repeat([]byte{0x81}, 3*page))
+			put(mem, 4<<20, bytes.Repeat([]byte{0xde}, 1<<20+page))
+			put(mem, size-2*page, bytes.Repeat([]byte{0xa2}, page))
+			base := fcTestBase(t, baseDir)
+			put(dirty, page, make([]byte, 2*page))
+			rng := rand.NewChaCha8([32]byte{23, 71})
+			random := make([]byte, 1<<20)
+			rng.Read(random)
+			put(dirty, 3*page, random)
+			put(dirty, 3*page+1<<20, bytes.Repeat([]byte{0x3c}, 2<<20))
+			put(dirty, 4<<20, make([]byte, 1<<20+page))
+			for off := int64(7 << 20); off < size; off += 3 << 20 {
+				rng.Read(random[:page])
+				put(dirty, off, random[:page])
+			}
+			put(dirty, size-page, bytes.Repeat([]byte{0x9a}, page))
+			m := fcTestEncode(t, dir, fcHibernationSource{base: base, dirtyRAM: true, rootfs: root})
+			diff := filepath.Join(dir, m.MemPayload.File)
+			materialize := func(dir string, m *fcHibernationMetadata) {
+				out := t.TempDir()
+				fcMust(t, m.materialize(t.Context(), dir, base, fcMaterialization{memDir: out, rootfsDir: out, keepParent: true}))
+				fcAssertImage(t, filepath.Join(out, "snapshot.mem"), want, firecracker.RestoreInputMode)
+				fcMust(t, fcVerifyFileSHA256(t.Context(), filepath.Join(out, fcParentMemName), m.MemPayload.CompressedBytes, m.MemPayload.CompressedSHA256))
+			}
+			materialize(dir, m)
+			created := fcWatchCreations(t, dir, vmDir)
+			before := fcUFFDFDCount(t)
+			open := func() firecracker.UFFDBacking {
+				b, err := fcBuildOverlayMemBacking(t.Context(), mem, diff, m.MemPayload, size)
+				fcMust(t, err)
+				if _, ok := b.(*ChunkIndexedUFFDBacking); !ok {
+					t.Fatalf("unexpected overlay backing %T", b)
+				}
+				return b
+			}
+			b := open()
+			fcCheckChunkBatches(t, b, want)
+			fcMust(t, b.Close())
+			for _, off := range []int64{0, page, 3 * page, 3*page + 1<<20, 4 << 20, size - page} {
+				fcUFFDCheckDispatch(t, open(), off, want[off:off+page], off == page || off == 4<<20)
+			}
+			t.Run("kernel", func(t *testing.T) {
+				fcRequireKernelUFFD(t)
+				h, err := firecracker.NewUFFDHandler(filepath.Join(t.TempDir(), "uffd.sock"), open(), firecracker.WithUFFDPrefetchBytes(1<<20))
+				fcMust(t, err)
+				defer h.Close()
+				fcUFFDFaultKernel(t, h, want)
+				fcMust(t, h.Close())
+			})
+			direct := fcOpenTestChunks(t, mem, diff, m.MemPayload, size, withChunkPrefetchBudget(0))
+			fcMust(t, direct.Close())
+			bad := *m
+			bad.MemPayload.PayloadSHA256 = strings.Repeat("0", 64)
+			if b, err := fcTestPinnedMemOverlay(t, dir, vmDir, &bad, base); b != nil || err == nil {
+				t.Fatal("pinned corrupt index")
+			}
+			if names := created(); len(names) != 0 {
+				t.Fatalf("unexpected file creation before valid pin: %v", names)
+			}
+			if files, err := os.ReadDir(vmDir); err != nil || len(files) != 0 {
+				t.Fatalf("failed pin left files: %v, %v", files, err)
+			}
+			pinned, err := fcTestPinnedMemOverlay(t, dir, vmDir, m, base)
+			fcMust(t, err)
+			if names := created(); len(names) != 1 || names[0] != fcParentMemName {
+				t.Fatalf("pin created %v, want only %s", names, fcParentMemName)
+			}
+			if got := fcUFFDFDCount(t); got != before+2 {
+				t.Fatalf("expected just the base and parent descriptors: %d -> %d", before, got)
+			}
+			parent := filepath.Join(vmDir, fcParentMemName)
+			fcAssertImage(t, parent, fcBytes(t, diff), 0600)
+			fcMust(t, os.RemoveAll(dir))
+			fcCheckChunkBatches(t, pinned, want)
+			fcMust(t, pinned.Close())
+			if got := fcUFFDFDCount(t); got != before {
+				t.Fatalf("pinned overlay FD leak: %d -> %d", before, got)
+			}
+
+			// Rebase after removing the source. New dirty zeroes beat the
+			// parent, while untouched dirty zeroes still mask the template.
+			next := t.TempDir()
+			dirty = filepath.Join(next, "snapshot.mem")
+			fcSparseDisk(t, dirty, size)
+			put(dirty, 3*page, make([]byte, page))
+			put(dirty, 4<<20+page, bytes.Repeat([]byte{0xcd}, page))
+			put(dirty, size-2*page, make([]byte, page))
+			second := fcTestEncode(t, next, fcHibernationSource{base: base, dirtyRAM: true, rootfs: root, parentMemDiffPath: parent, parent: &m.MemPayload})
+			materialize(next, second)
+			b, err = fcBuildOverlayMemBacking(t.Context(), mem, filepath.Join(next, second.MemPayload.File), second.MemPayload, size)
+			fcMust(t, err)
+			fcCheckChunkBatches(t, b, want)
+			fcMust(t, b.Close())
+		})
+	}
+}
+
+func TestFCUFFDLegacyFCSDF1CustodyAndFileRestore(t *testing.T) {
+	const page, size = fcSparsePageSize, 8 * fcSparsePageSize
+	dir, baseDir, vm := t.TempDir(), t.TempDir(), t.TempDir()
+	mem, root := filepath.Join(baseDir, "snapshot.mem"), filepath.Join(baseDir, "rootfs.ext4")
+	dirty := filepath.Join(dir, "dirty")
+	for _, path := range []string{mem, root, dirty} {
+		fcSparseDisk(t, path, size)
+	}
+	fcPut(t, mem, 0, bytes.Repeat([]byte{0x9b}, 3*page))
+	fcPut(t, dirty, page, make([]byte, page))
+	fcPut(t, dirty, 2*page, bytes.Repeat([]byte{0x53}, page))
+	want := fcBytes(t, mem)
+	copy(want[page:], fcBytes(t, dirty)[page:])
+	base := fcTestBase(t, baseDir)
+	m := &fcHibernationMetadata{
+		Schema: fcHibernationSchema, Mode: fcHibernationModeDiff, fcSnapshotBase: base.fcSnapshotBase,
+		MemLogicalBytes: size, RootfsLogicalBytes: size, StateLogicalBytes: 5,
+		MemPayload: fcUFFDEncodeDiff(t, mem, dirty, size),
+	}
+	var err error
+	m.RootfsPayload, err = encodeFCPayload(dir, "rootfs.diff.zst", func(w io.Writer, p *fcHibernationPayload) error {
+		return encodeDiffFile(t.Context(), w, p, base.rootfs, base.rootfs, false)
+	})
+	fcMust(t, err)
+	m.StatePayload, err = encodeFCPayload(dir, "snapshot.state.zst", func(w io.Writer, p *fcHibernationPayload) error {
+		p.DataBytes = 5
+		_, err := io.WriteString(w, "state")
+		return err
+	})
+	fcMust(t, err)
+	path := filepath.Join(dir, m.MemPayload.File)
+	wire := fcBytes(t, path)
+	if !bytes.HasPrefix(wire, []byte{0x28, 0xb5, 0x2f, 0xfd}) {
+		t.Fatal("fixture is not a legacy zstd frame")
+	}
+	out := t.TempDir()
+	fcMust(t, fcMaterializeRestore(t.Context(), dir, m, base, fcMaterialization{memDir: out, rootfsDir: out, keepParent: true}, firecracker.MemBackendFile))
+	fcAssertImage(t, filepath.Join(out, "snapshot.mem"), want, firecracker.RestoreInputMode)
+	fcAssertImage(t, filepath.Join(out, fcParentMemName), wire, 0600)
+	b, err := fcBuildOverlayMemBacking(t.Context(), mem, path, m.MemPayload, size)
+	fcMust(t, err)
+	fcCheckChunkBatches(t, b, want)
+	fcMust(t, b.Close())
+	created := fcWatchCreations(t, vm)
+	b, err = fcTestPinnedMemOverlay(t, dir, vm, m, base)
+	fcMust(t, err)
+	if names := created(); len(names) != 2 || !slices.Contains(names, fcParentMemName) || !slices.Contains(names, "uffd.overlay") {
+		t.Fatalf("legacy restore did not create the parent and decoded overlay: %v", names)
+	}
+	fcMust(t, os.RemoveAll(dir))
+	fcCheckChunkBatches(t, b, want)
+	fcMust(t, b.Close())
+	fcAssertImage(t, filepath.Join(vm, fcParentMemName), wire, 0600)
+}
+
+func TestFCUFFDChunkWindows(t *testing.T) {
+	const chunk, page = 64 << 10, fcSparsePageSize
+	base, path, p, want := fcTestChunkWire(t)
+	b := fcOpenTestChunks(t, base, path, p, fcChunkTestSize, withChunkPrefetchBudget(0))
+	for _, v := range [][3]int64{
+		{0, page, 0}, {0, page, -1}, {-page, page, page}, {1, page, page},
+		{0, page - 1, page}, {0, page + 1, page}, {fcChunkTestSize, page, page}, {0, 1 << 62, page},
+	} {
+		if _, _, err := b.PlanBatch(v[0], v[1], v[2]); err == nil {
+			t.Fatalf("accepted invalid window %v", v)
+		}
+	}
+	for _, off := range []int64{-1, fcChunkTestSize - page + 1, 1 << 62} {
+		if err := b.ReadAt(make([]byte, page), off); err == nil {
+			t.Fatalf("accepted out-of-range read at %d", off)
+		}
+	}
+	for _, tc := range []struct {
+		off, window, page, n int64
+		zero                 bool
+	}{
+		{page, 2 * chunk, page, chunk - page, false},
+		{chunk, 2 * chunk, page, chunk, false},
+		{2 * chunk, chunk, page, 2 * page, true},
+		{2 * chunk, chunk, 4 * page, 4 * page, false},
+		{0, fcChunkTestSize, 2 * chunk, 2 * chunk, false},
+		{2*chunk + 3*page, chunk, page, chunk - 3*page, true},
+		{3 * chunk, chunk, chunk, chunk, false},
+	} {
+		n, zero, err := b.PlanBatch(tc.off, tc.window, tc.page)
+		if err != nil || n != tc.n || zero != tc.zero {
+			t.Fatalf("plan %+v: n=%d zero=%t err=%v", tc, n, zero, err)
+		}
+	}
+	buf := bytes.Repeat([]byte{0xff}, len(want)-3)
+	fcMust(t, b.ReadAt(buf, 2))
+	if !bytes.Equal(buf, want[2:len(want)-1]) {
+		t.Fatal("unaligned read crossing raw, zstd, zero and base differed")
+	}
+	fcMust(t, b.Close())
+	if err := b.ReadAt(buf, 2); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("closed backing read: %v", err)
+	}
+}
+
+// Encode the page number in every dirty page so random reads check both
+// decompression and cache key selection. The benchmark adds 50% entropy.
+func fcDenseDirtyMemory(t testing.TB, size int64, entropy bool) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	base, dirty := filepath.Join(dir, "base"), filepath.Join(dir, "dirty")
+	f, err := os.Create(base)
+	fcMust(t, err)
+	fcMust(t, f.Truncate(size))
+	fcMust(t, f.Close())
+	f, err = os.Create(dirty)
+	fcMust(t, err)
+	rng := rand.NewChaCha8([32]byte{42})
+	block := bytes.Repeat([]byte{0x3c}, 1<<20)
+	for off := int64(0); off < size; off += int64(len(block)) {
+		if entropy {
+			rng.Read(block[:len(block)/2])
+		}
+		for n := 0; n < len(block); n += fcSparsePageSize {
+			binary.LittleEndian.PutUint64(block[n:], uint64(off+int64(n))/fcSparsePageSize+1)
+		}
+		_, err = f.Write(block)
+		fcMust(t, err)
+	}
+	fcMust(t, f.Close())
+	return base, dirty
+}
+
+func TestFCUFFDChunkCacheAndPrefetch256M(t *testing.T) {
+	const size, chunk, page = 256 << 20, 64 << 10, fcSparsePageSize
+	base, dirty := fcDenseDirtyMemory(t, size, false)
+	p := fcTestEncodeChunks(t, base, dirty, size)
+	if p.DataBytes != size || p.ExtentCount != 1 {
+		t.Fatalf("not a fully dirty image: %+v", p)
+	}
+	path := filepath.Join(filepath.Dir(dirty), p.File)
+	before, goroutines := fcUFFDFDCount(t), runtime.NumGoroutine()
+	open := func(opts ...fcChunkOption) *ChunkIndexedUFFDBacking {
+		return fcOpenTestChunks(t, base, path, p, size, opts...)
+	}
+	read := func(b *ChunkIndexedUFFDBacking, buf []byte, off int64) error {
+		if err := b.ReadAt(buf, off); err != nil {
+			return err
+		}
+		if binary.LittleEndian.Uint64(buf) != uint64(off/page+1) || buf[page-1] != 0x3c {
+			return fmt.Errorf("wrong page at %d", off)
+		}
+		return nil
+	}
+	b := open()
+	b.wg.Wait()
+	if b.cachedBytes != 2<<20 {
+		t.Fatalf("prefetch warmed %d bytes", b.cachedBytes)
+	}
+	buf := make([]byte, page)
+	rng := rand.New(rand.NewPCG(52, 20))
+	for _, i := range rng.Perm(size / chunk) {
+		off := int64(i*chunk + rng.IntN(chunk/page)*page)
+		fcMust(t, read(b, buf, off))
+		if b.cachedBytes > 4<<20 || b.cachedBytes != len(b.cache)*chunk {
+			t.Fatalf("cache after fault at %d: %d bytes, %d entries", off, b.cachedBytes, len(b.cache))
+		}
+	}
+	fcMust(t, b.Close())
+	if b.cachedBytes != 0 || len(b.cache) != 0 || b.lru.Len() != 0 {
+		t.Fatal("close retained cached chunks")
+	}
+
+	// Race demand reads with prefetch (including duplicate misses) and
+	// exercise cancellation immediately after startup.
+	b = open()
+	var wg sync.WaitGroup
+	for j := range 4 {
+		wg.Go(func() {
+			buf := make([]byte, page)
+			for i := range 96 {
+				if err := read(b, buf, int64(i*chunk+j*page)); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	fcMust(t, b.Close())
+	for range 8 {
+		fcMust(t, open().Close())
+	}
+
+	small := open(withChunkCacheMaxBytes(2*chunk), withChunkPrefetchBudget(8*chunk))
+	small.wg.Wait()
+	if small.cachedBytes != 2*chunk {
+		t.Fatalf("prefetch exceeded the custom cache budget: %d", small.cachedBytes)
+	}
+	fcMust(t, read(small, buf, 0))       // promote chunk 0 over chunk 1
+	fcMust(t, read(small, buf, 2*chunk)) // evict chunk 1
+	noCache := open(withChunkCacheMaxBytes(page))
+	fcMust(t, read(noCache, buf, 0))
+	if noCache.cachedBytes != 0 {
+		t.Fatal("cached a chunk larger than the cap")
+	}
+	// A cached spatial neighbor must still work without any file reads.
+	fcMust(t, os.Truncate(path, 32))
+	fcMust(t, read(small, buf, page))
+	fcMust(t, read(small, buf, 2*chunk+page))
+	if small.ReadAt(buf, chunk) == nil || noCache.ReadAt(buf, page) == nil {
+		t.Fatal("evicted or uncached chunk survived a short pread")
+	}
+	fcMust(t, small.Close())
+	fcMust(t, noCache.Close())
+	if got := fcUFFDFDCount(t); got != before {
+		t.Fatalf("chunk pager leaked descriptors: %d -> %d", before, got)
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for runtime.NumGoroutine() > goroutines && time.Now().Before(deadline) {
+		runtime.Gosched()
+	}
+	if got := runtime.NumGoroutine(); got > goroutines {
+		t.Fatalf("chunk pager leaked goroutines: %d -> %d", goroutines, got)
+	}
+}
+
+// Re-sign mutations so a stale hash cannot conceal a missing structural or
+// per-chunk check. Use the original table location even for forged offsets.
+func fcSealTestChunks(wire []byte, indexOff int, p *fcHibernationPayload) {
+	h := sha256.New()
+	h.Write(wire[:32])
+	h.Write(wire[indexOff : len(wire)-88])
+	sum := h.Sum(nil)
+	copy(wire[len(wire)-48:], sum)
+	p.PayloadSHA256 = fmt.Sprintf("%x", sum)
+	p.CompressedSHA256 = digestBytes(wire)
+	p.CompressedBytes = int64(len(wire))
+}
+
+func TestFCChunkMalformedIndexBothReaders(t *testing.T) {
+	const chunk, page = 64 << 10, fcSparsePageSize
+	base, path, good, _ := fcTestChunkWire(t)
+	original := fcBytes(t, path)
+	le := binary.LittleEndian
+	footer := len(original) - 88
+	index := int(le.Uint64(original[footer:]))
+	zero := index + 2*32
+	put32 := func(at int, n uint32) func([]byte) { return func(w []byte) { le.PutUint32(w[at:], n) } }
+	put64 := func(at int, n uint64) func([]byte) { return func(w []byte) { le.PutUint64(w[at:], n) } }
+	for _, tc := range []struct {
+		name   string
+		change func([]byte)
+	}{
+		{"header size", put64(8, fcChunkTestSize+page)},
+		{"chunk size zero", put32(16, 0)},
+		{"chunk size unaligned", put32(16, chunk+1)},
+		{"chunk size too large", put32(16, 257<<10)},
+		{"header flags", put32(20, 1)},
+		{"reserved", put64(24, 1)},
+		{"footer magic", put64(footer+80, 0)},
+		{"footer flags", put64(footer+72, 1)},
+		{"footer logical size", put64(footer+16, 1)},
+		{"index underflow", put64(footer, 31)},
+		{"index overflow", put64(footer, ^uint64(0))},
+		{"chunk count overflow", put64(footer+8, 1<<63)},
+		{"incorrect count", put64(footer+8, 3)},
+		{"noncontiguous offset", put64(index+32+8, chunk+33)},
+		{"overlapping payloads", put64(index+32+8, chunk+31)},
+		{"overlapping guest ranges", put64(index+32, chunk-page)},
+		{"unsorted guest ranges", put64(index+3*32, 0)},
+		{"unaligned offset", put64(index+3*32, 3*chunk+1)},
+		{"unaligned length", put32(index+3*32+20, page-1)},
+		{"guest overflow", put64(index+3*32, ^uint64(page-1))},
+		{"past guest end", put64(index+3*32, fcChunkTestSize)},
+		{"empty chunk", put32(index+20, 0)},
+		{"oversized chunk", put32(index+3*32+20, chunk+page)},
+		{"exceeds declared chunk size", put32(16, chunk-page)},
+		{"invalid kind", put32(index+24, 3)},
+		{"entry flags", put32(index+24, 0x102)},
+		{"short raw", put32(index+16, chunk-1)},
+		{"empty zstd", put32(index+32+16, 0)},
+		{"expanded zstd", put32(index+32+16, chunk)},
+		{"zero run offset", put64(zero+8, 32)},
+		{"zero run payload", put32(zero+16, 1)},
+		{"zero run checksum", put32(zero+28, 1)},
+		{"zero run oversized", put32(zero+20, 1<<30+page)},
+		{"footer data bytes", put64(footer+32, uint64(good.DataBytes+page))},
+		{"footer extents", put64(footer+24, 3)},
+		{"wrong DataBytes", put64(footer+32, uint64(good.DataBytes+page))},
+		{"wrong ExtentCount", put64(footer+24, 3)},
+		{"indexSHA256", nil}, {"PayloadSHA256", nil}, {"truncated", nil},
+		{"trailing bytes", nil}, {"unindexed data", nil}, {"short file", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire, p := bytes.Clone(original), good
+			if tc.change != nil {
+				tc.change(wire)
+			}
+			fcSealTestChunks(wire, index, &p)
+			switch tc.name {
+			case "wrong DataBytes":
+				p.DataBytes += page
+			case "wrong ExtentCount":
+				p.ExtentCount++
+			case "indexSHA256":
+				wire[footer+40] ^= 1
+			case "PayloadSHA256":
+				p.PayloadSHA256 = strings.Repeat("1", 64)
+			case "truncated":
+				wire = wire[:len(wire)-1]
+				p.CompressedBytes--
+			case "short file":
+				wire = wire[:len(wire)-1]
+			case "trailing bytes":
+				wire = append(wire, 0)
+				p.CompressedBytes++
+			case "unindexed data":
+				wire = append(wire[:index:index], append([]byte{0}, wire[index:]...)...)
+				le.PutUint64(wire[footer+1:], uint64(index+1))
+				fcSealTestChunks(wire, index+1, &p)
+			}
+			p.CompressedSHA256 = digestBytes(wire)
+			fcMust(t, os.WriteFile(path, wire, 0600))
+			before := fcUFFDFDCount(t)
+			b, err := fcBuildSparseMemBacking(base)
+			fcMust(t, err)
+			file, err := os.Open(path)
+			fcMust(t, err)
+			if got, err := NewChunkIndexedUFFDBacking(b, file, p, fcChunkTestSize); err == nil || got != nil {
+				t.Fatalf("UFFD accepted malformed index: %v", err)
+			}
+			err = decodeFCPayload(t.Context(), path, p, fcChunkTestSize, nil, func(int64, []byte) error {
+				t.Fatal("applied bytes before validating the whole index")
+				return nil
+			})
+			if err == nil {
+				t.Fatal("file restore accepted malformed index")
+			}
+			if got := fcUFFDFDCount(t); got != before {
+				t.Fatalf("failed open leaked descriptors: %d -> %d", before, got)
+			}
+		})
+	}
+}
+
+func TestFCChunkCorruptDataBothReaders(t *testing.T) {
+	const chunk = 64 << 10
+	base, path, good, _ := fcTestChunkWire(t)
+	original := fcBytes(t, path)
+	index := int(binary.LittleEndian.Uint64(original[len(original)-88:]))
+	for _, tc := range []struct {
+		name       string
+		at, faulty int
+	}{
+		{"raw byte", 32 + 100, 0},
+		{"zstd frame", 32 + chunk, 1},
+		{"zstd checksum", index + 32 + 28, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire, p := bytes.Clone(original), good
+			wire[tc.at] ^= 0xff
+			fcSealTestChunks(wire, index, &p)
+			fcMust(t, os.WriteFile(path, wire, 0600))
+			b := fcOpenTestChunks(t, base, path, p, fcChunkTestSize)
+			b.wg.Wait()
+			if len(b.cache) != tc.faulty {
+				t.Fatalf("prefetch cached corrupt bytes or read past corruption: %d entries", len(b.cache))
+			}
+			off := int64(tc.faulty * chunk)
+			buf := bytes.Repeat([]byte{0x7a}, fcSparsePageSize)
+			if b.ReadAt(buf, off) == nil || !bytes.Equal(buf, bytes.Repeat([]byte{0x7a}, len(buf))) {
+				t.Fatal("foreground read returned corrupt bytes")
+			}
+			fcMust(t, b.Close())
+			err := decodeFCPayload(t.Context(), path, p, fcChunkTestSize, nil, func(pos int64, data []byte) error {
+				if pos+int64(len(data)) > off {
+					t.Fatal("file restore delivered corrupt bytes")
+				}
+				return nil
+			})
+			if err == nil {
+				t.Fatal("file restore ignored chunk corruption")
+			}
+		})
+	}
+}
+
+func TestFCChunkAdjacentZeroRuns(t *testing.T) {
+	const chunk, page = 64 << 10, fcSparsePageSize
+	base, path, p, _ := fcTestChunkWire(t)
+	wire := fcBytes(t, path)
+	le := binary.LittleEndian
+	index := int(le.Uint64(wire[len(wire)-88:]))
+	zero := index + 2*32
+	// Split a two-page zero run into two consecutive entries.
+	le.PutUint32(wire[zero+20:], page)
+	second := bytes.Clone(wire[zero : zero+32])
+	le.PutUint64(second, 2*chunk+page)
+	wire = append(wire[:zero+32:zero+32], append(second, wire[zero+32:]...)...)
+	le.PutUint64(wire[len(wire)-80:], 5)
+	fcSealTestChunks(wire, index, &p)
+	fcMust(t, os.WriteFile(path, wire, 0600))
+	b := fcOpenTestChunks(t, base, path, p, fcChunkTestSize, withChunkPrefetchBudget(0))
+	fcMust(t, os.Truncate(path, 0))
+	n, allZero, err := b.PlanBatch(2*chunk, chunk, page)
+	if n != 2*page || !allZero || err != nil {
+		t.Fatalf("adjacent zero batch: %d %t %v", n, allZero, err)
+	}
+	buf := bytes.Repeat([]byte{0x88}, 2*page)
+	fcMust(t, b.ReadAt(buf, 2*chunk))
+	if !bytes.Equal(buf, make([]byte, len(buf))) {
+		t.Fatal("zero pages leaked base data")
+	}
+}
+
+func BenchmarkFCUFFDOpenOverlay128M(b *testing.B) {
+	const size = 128 << 20
+	basePath, dirty := fcDenseDirtyMemory(b, size, true)
+	dir := filepath.Dir(dirty)
+	legacy := fcUFFDEncodeDiff(b, basePath, dirty, size)
+	legacyPath := filepath.Join(dir, "legacy.zst")
+	fcMust(b, os.Rename(filepath.Join(dir, legacy.File), legacyPath))
+	indexed := fcTestEncodeChunks(b, basePath, dirty, size)
+	indexedPath := filepath.Join(dir, indexed.File)
+	if legacy.DataBytes != size || indexed.DataBytes != size {
+		b.Fatalf("not a 128 MiB dirty diff: %d / %d", legacy.DataBytes, indexed.DataBytes)
+	}
+	for _, tc := range []struct {
+		name string
+		p    fcHibernationPayload
+		open func(firecracker.UFFDBacking) (firecracker.UFFDBacking, error)
+	}{
+		{"legacy_FCSDF1", legacy, func(base firecracker.UFFDBacking) (firecracker.UFFDBacking, error) {
+			return fcDecodeMemOverlay(b.Context(), base, legacyPath, dir, legacy, size, nil)
+		}},
+		{"chunk_indexed_FCSDC1", indexed, func(base firecracker.UFFDBacking) (firecracker.UFFDBacking, error) {
+			f, err := os.Open(indexedPath)
+			if err != nil {
+				return nil, errors.Join(err, base.Close())
+			}
+			return NewChunkIndexedUFFDBacking(base, f, indexed, size)
+		}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			for b.Loop() {
+				base, err := fcBuildSparseMemBacking(basePath)
+				if err != nil {
+					b.Fatal(err)
+				}
+				overlay, err := tc.open(base)
+				b.StopTimer() // measure startup, not cancellation/descriptor teardown
+				fcMust(b, err)
+				fcMust(b, overlay.Close())
+				b.StartTimer()
+			}
+			b.ReportMetric(float64(tc.p.CompressedBytes), "compressed_B")
+		})
+	}
 }
 
 func TestFCUFFDResolveMemBackend(t *testing.T) {
@@ -648,8 +1310,9 @@ func TestFCUFFDCompactRestoreDoesNotMaterializeRAM(t *testing.T) {
 	source := filepath.Join(f.Config().Home, "snapshots", s.ID)
 	m, err := readFCHibernation(source)
 	fcMust(t, err)
-	if m.Mode != fcHibernationModeDiff {
-		t.Fatal("expected a template-relative capture")
+	wire := fcBytes(t, filepath.Join(source, m.MemPayload.File))
+	if m.Mode != fcHibernationModeDiff || m.MemPayload.DataBytes == 0 || !bytes.HasPrefix(wire, []byte(fcChunkStreamMagic)) {
+		t.Fatal("expected a nonempty FCSDC1 capture")
 	}
 	d := fcUseUFFDTestDriver(t, f)
 	if err := firecracker.ProbeUserfaultFD(); err == nil {
@@ -657,16 +1320,16 @@ func TestFCUFFDCompactRestoreDoesNotMaterializeRAM(t *testing.T) {
 	}
 	fcMust(t, f.RestoreSuspended(t.Context(), i, core.Storage{}, s, resume))
 	status := f.w.resources.Status()
-	wantBytes := SandboxDiskDemand(i.DiskSizeMB) + m.StateLogicalBytes + m.MemPayload.DataBytes + m.MemPayload.CompressedBytes
-	if status.CommittedMemoryBytes != int64(i.MemoryMB)<<20 || status.CommittedDiskBytes != wantBytes || status.CommittedDiskInodes != f.w.resources.SandboxHostInodeDemand()+4 {
-		t.Fatalf("incorrect overlay admission: %+v", status)
+	wantBytes := SandboxDiskDemand(i.DiskSizeMB) + m.StateLogicalBytes + m.MemPayload.CompressedBytes
+	if status.CommittedMemoryBytes != int64(i.MemoryMB)<<20 || status.CommittedDiskBytes != wantBytes || status.CommittedDiskInodes != f.w.resources.SandboxHostInodeDemand()+3 {
+		t.Fatalf("incorrect FCSDC1 admission: %+v", status)
 	}
-	if _, err := os.Lstat(filepath.Join(f.materializedSnapshotDir(i.ID), "snapshot.mem")); !os.IsNotExist(err) {
-		t.Fatalf("full RAM materialized: %v", err)
+	if _, err := os.Lstat(filepath.Join(f.materializedSnapshotDir(i.ID), "snapshot.mem")); !os.IsNotExist(err) || d.input.Mem != "" {
+		t.Fatalf("unexpected RAM file: input=%q, stat=%v", d.input.Mem, err)
 	}
 	fcAssertImage(t, d.input.State, []byte("captured state"), firecracker.RestoreInputMode)
 	fcAssertImage(t, disk, wantDisk, 0600)
-	fcAssertImage(t, filepath.Join(f.vmDir(i.ID), fcParentMemName), fcBytes(t, filepath.Join(source, m.MemPayload.File)), 0600)
+	fcAssertImage(t, filepath.Join(f.vmDir(i.ID), fcParentMemName), wire, 0600)
 	origin, err := f.readVMOrigin(i.ID)
 	fcMust(t, err)
 	if !origin.DetachedBacking || origin.ParentMemPayload == nil || *origin.ParentMemPayload != m.MemPayload || origin.BaseSnapshotID != m.BaseSnapshotID {
@@ -683,27 +1346,44 @@ func TestFCUFFDCompactRestoreDoesNotMaterializeRAM(t *testing.T) {
 
 func TestFCCompactRestoreDiskQuota(t *testing.T) {
 	for _, tc := range []struct {
-		name, mode string
-		uffd       bool
-		inodes     int64
+		name, mode   string
+		uffd, legacy bool
+		inodes       int64
 	}{
-		{"file/diff", fcHibernationModeDiff, false, 4},
-		{"file/full", fcHibernationModeFull, false, 3},
-		{"uffd/diff", fcHibernationModeDiff, true, 4},
-		{"uffd/full", fcHibernationModeFull, true, 3},
+		{"file/diff", fcHibernationModeDiff, false, false, 4},
+		{"file/full", fcHibernationModeFull, false, false, 3},
+		{"uffd/diff/FCSDC1", fcHibernationModeDiff, true, false, 3},
+		{"uffd/diff/FCSDF1", fcHibernationModeDiff, true, true, 4},
+		{"uffd/full", fcHibernationModeFull, true, false, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(firecracker.MemBackendEnv, "file")
 			f, cycle, i := fcCycleFixture(t)
 			cycle.setPage(3, 0x74)
+			wantRAM := cycle.ram
 			if tc.mode == fcHibernationModeFull {
 				fcMust(t, os.Rename(f.template, f.template+".offline"))
 			}
 			snap, _ := fcHibernate(t, f, i, "quota")
-			m, err := readFCHibernation(filepath.Join(f.Config().Home, "snapshots", snap.ID))
+			source := filepath.Join(f.Config().Home, "snapshots", snap.ID)
+			m, err := readFCHibernation(source)
 			fcMust(t, err)
 			if m == nil || m.Mode != tc.mode {
 				t.Fatalf("expected %s capture, got %+v", tc.mode, m)
+			}
+			if tc.legacy {
+				// Re-encode the same guest RAM with the pre-FCSDC1 writer.
+				raw := filepath.Join(source, "snapshot.mem")
+				fcMust(t, os.WriteFile(raw, wantRAM, 0600))
+				fcMust(t, os.Remove(filepath.Join(source, m.MemPayload.File)))
+				m.MemPayload = fcUFFDEncodeDiff(t, filepath.Join(f.template, "snapshot.mem"), raw, m.MemLogicalBytes)
+				fcMust(t, os.Remove(raw))
+				meta := filepath.Join(source, fcHibernationMetaName)
+				fcMust(t, os.Remove(meta))
+				fcMust(t, writeFCJSON(meta, m))
+			}
+			if tc.mode == fcHibernationModeDiff && (m.MemPayload.DataBytes == 0 || m.MemPayload.DataBytes >= m.MemLogicalBytes) {
+				t.Fatalf("expected a partial memory diff, got %+v", m.MemPayload)
 			}
 			i.ID, i.AccessToken = "clone", strings.Repeat("b", 64)
 			setFailures := func(boot, kill error) { cycle.restoreErr, cycle.killErr = boot, kill }
@@ -716,13 +1396,14 @@ func TestFCCompactRestoreDiskQuota(t *testing.T) {
 			cfg.MaxSandboxDiskBytes = SandboxDiskDemand(i.DiskSizeMB)
 			cfg.InodePool = cfg.PerSandboxHostInodes + tc.inodes
 			cfg.PoolBytes = cfg.MaxSandboxDiskBytes + m.StateLogicalBytes
-			switch {
-			case tc.mode == fcHibernationModeFull:
+			wantMem := !tc.uffd || tc.mode == fcHibernationModeFull
+			if wantMem {
 				cfg.PoolBytes += m.MemLogicalBytes
-			case tc.uffd:
-				cfg.PoolBytes += m.MemPayload.DataBytes + m.MemPayload.CompressedBytes
-			default:
-				cfg.PoolBytes += m.MemLogicalBytes + m.MemPayload.CompressedBytes
+			} else if tc.legacy {
+				cfg.PoolBytes += m.MemPayload.DataBytes
+			}
+			if tc.mode == fcHibernationModeDiff {
+				cfg.PoolBytes += m.MemPayload.CompressedBytes
 			}
 			// A persisted pool cannot shrink. Give each admission boundary its
 			// own ledger, then reopen the exact-fit ledger to exercise recovery.
@@ -787,9 +1468,18 @@ func TestFCCompactRestoreDiskQuota(t *testing.T) {
 				} else {
 					fcMust(t, err)
 				}
-				wantMem := !tc.uffd || tc.mode == fcHibernationModeFull
-				if !fcFileHasSize(filepath.Join(mat, "snapshot.state"), m.StateLogicalBytes) || fcFileHasSize(filepath.Join(mat, "snapshot.mem"), m.MemLogicalBytes) != wantMem {
-					t.Fatalf("wrong materialization in %s custody", phase)
+				fcAssertImage(t, filepath.Join(mat, "snapshot.state"), []byte("captured state"), firecracker.RestoreInputMode)
+				mem := filepath.Join(mat, "snapshot.mem")
+				if wantMem {
+					fcAssertImage(t, mem, wantRAM, firecracker.RestoreInputMode)
+				} else if _, err := os.Lstat(mem); !os.IsNotExist(err) {
+					t.Fatalf("unexpected snapshot.mem in %s custody: %v", phase, err)
+				}
+				parent := filepath.Join(f.vmDir(i.ID), fcParentMemName)
+				if tc.mode == fcHibernationModeDiff {
+					fcMust(t, fcVerifyFileSHA256(t.Context(), parent, m.MemPayload.CompressedBytes, m.MemPayload.CompressedSHA256))
+				} else if _, err := os.Lstat(parent); !os.IsNotExist(err) {
+					t.Fatalf("unexpected retained parent in %s custody: %v", phase, err)
 				}
 				assertHeld(phase)
 				open(state, cfg)

@@ -940,6 +940,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	var source string
 	var compact *fcHibernationMetadata
 	var base *fcVerifiedBase
+	var overlay *fcUFFDOverlay
 	if snap == nil {
 		source = tpl.cacheDir
 		if !registered && source == "" {
@@ -993,6 +994,13 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 				return
 			}
 			defer base.close()
+			if compact.usesUFFDOverlay(memBackend) {
+				overlay, err = fcOpenUFFDOverlay(ctx, source, compact, base)
+				if err != nil {
+					return
+				}
+				defer overlay.close()
+			}
 		}
 	}
 	var verified firecracker.VerifiedRootfs
@@ -1017,14 +1025,17 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 		rootfsBytes = SandboxDiskDemand(i.DiskSizeMB)
 		diskInodes = f.w.resources.SandboxHostInodeDemand()
 		if compact != nil {
-			// Beyond the normal VM envelope: matDir, snapshot.state, and
-			// snapshot.mem (potentially a full private copy) or its UFFD overlay.
-			memBytes := compact.MemLogicalBytes
-			if compact.usesUFFDOverlay(memBackend) {
-				memBytes = compact.MemPayload.DataBytes
+			// All compact restores create matDir and snapshot.state.
+			extraBytes = compact.StateLogicalBytes
+			diskInodes = saturatingAdd(diskInodes, 2)
+			switch {
+			case overlay == nil: // Private snapshot.mem, even for UFFD full.
+				extraBytes = saturatingAdd(extraBytes, compact.MemLogicalBytes)
+				diskInodes = saturatingAdd(diskInodes, 1)
+			case overlay.chunks == nil: // Only FCSDF1 writes uffd.overlay.
+				extraBytes = saturatingAdd(extraBytes, compact.MemPayload.DataBytes)
+				diskInodes = saturatingAdd(diskInodes, 1)
 			}
-			extraBytes = saturatingAdd(memBytes, compact.StateLogicalBytes)
-			diskInodes = saturatingAdd(diskInodes, 3)
 			if compact.Mode == fcHibernationModeDiff {
 				// Both backends retain the compressed parent for the next capture.
 				extraBytes = saturatingAdd(extraBytes, compact.MemPayload.CompressedBytes)
@@ -1115,7 +1126,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 		return
 	}
 	if memBackend == firecracker.MemBackendUffd {
-		run, err = f.restoreWithUFFD(ctx, i.ID, input, disk, n, placement, source, compact, base)
+		run, err = f.restoreWithUFFD(ctx, i.ID, input, disk, n, placement, overlay)
 	} else {
 		run, err = f.driver.Restore(ctx, i.ID, input, disk, n, placement)
 	}
