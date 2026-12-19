@@ -1,0 +1,87 @@
+internal/cli/checkpoint_test.go
+  s_3ea0107c64e19e::t_e0eae3b9083c50 345-402
+internal/cli/lifecycle.go
+  s_3ea0107c64e19e::t_575a327fe6b8fe 550-568,634
+internal/fctemplate/container_export_test.go
+  s_3ea0107c64e19e::t_0cccafb1d5db47 83-123
+internal/nodeagent/agent.go
+  s_3ea0107c64e19e::t_ecb9ab9a5ac35e 71,128-130,179,212-215,217
+internal/nodeagent/checkpoint_import.go
+  s_3ea0107c64e19e::t_9defe88ddb9a1f 107,110-118,189-198,223-226,271-273
+internal/nodeagent/checkpoint_import_test.go
+  s_3ea0107c64e19e::t_02b1318c2e1bdf 1-93
+internal/nodeagent/config.go
+  s_3ea0107c64e19e::t_3523542a911d91 186-206
+internal/nodeagent/config_fields.go
+  s_3ea0107c64e19e::t_b41122134cd9fc 134-137,146-200
+internal/nodeagent/create_result.go
+  s_3ea0107c64e19e::t_2093de500201a4 122-128
+internal/nodeagent/create_result_test.go
+  s_3ea0107c64e19e::t_a624f643c59f3d 107-150
+internal/nodeagent/executor.go
+  s_3ea0107c64e19e::t_968ffe0c04a5c0 4,717-721,742-749,1176-1250
+internal/nodeagent/executor_test.go
+  s_3ea0107c64e19e::t_8ae453a23ea1a1 1-78
+internal/nodeagent/service.go
+  s_3ea0107c64e19e::t_86cb5a68cc8bc3 15-23,33
+internal/nodeagent/template_quota_test.go
+  s_3ea0107c64e19e::t_2fb77e48123c4f 37-38,48-54,78
+internal/nodeagent/template_recovery_test.go
+  s_3ea0107c64e19e::t_4a9753ad876e71 12,46-327
+internal/nodeagent/template_sync.go
+  s_3ea0107c64e19e::t_d555dedb7ec3b4 6,10,77-88,91,97-100,102,105,116,118-119,125-130,143-146,151-152,154,159-161,239-241,243-250,257-272,285-288,291-292,294,297-299,311-315,343-344,358-361,363-369,405-428,430-432,435-485,488-565,567-583,588,591-592,599-607,609-611,615-636,639-667,671-673,684-690
+internal/nodeagent/template_sync_test.go
+  s_3ea0107c64e19e::t_f741d0801adeda 159-161,375-376,378,380-388,423,426,429-430,433-437
+internal/nodeagent/wire.go
+  s_3ea0107c64e19e::t_4b101b0b5350f3 140-144,159
+internal/server/checkpoints.go
+  s_3ea0107c64e19e::t_ac058170ee0423 15,117-118,268-271,273,276-295,301-315,345-351,360-363
+internal/server/checkpoints_test.go
+  s_3ea0107c64e19e::t_238cbed936fc30 40,42,58-59,68-74,229,232-234,236-244,251-260,264-281,286
+internal/server/create_intent.go
+  s_3ea0107c64e19e::t_1ff4a9da983e18 331-332,341-345,387,389,392,396,399,403,409,412,415,417-418,420,422,424,458,460-461
+internal/server/create_intent_template_test.go
+  s_3ea0107c64e19e::t_4ab0a998ebd4ed 1-147
+internal/server/server.go
+  s_3ea0107c64e19e::t_9dd6e80caf0637 42-56,106-119
+internal/server/template_slots_test.go
+  s_3ea0107c64e19e::t_897e79fdcf7ca8 4-6,11,15-68
+internal/server/templates_readiness_test.go
+  s_3ea0107c64e19e::t_b7cd5b373202b5 225-229,232-234,238-241,245,274-275,277-278,285-291,296-335
+internal/server/templates_v3.go
+  s_3ea0107c64e19e::t_0f06fe4a4205bf 227-231,233-257,274-279,281,283-285,288-293,448-449
+internal/server/templates_v3_test.go
+  s_3ea0107c64e19e::t_f192da34b81d64 76,126-127
+internal/store/configuration_publication_test.go
+  s_3ea0107c64e19e::t_14dfefaf10ce24 425
+internal/store/postgres_test.go
+  s_3ea0107c64e19e::t_a10d425f412270 5,10,373-446
+internal/templatebuild/builder.go
+  s_3ea0107c64e19e::t_fad5b954e2f849 11,43-51,53,57-65,69-84,92-133
+internal/templatebuild/builder_test.go
+  s_3ea0107c64e19e::t_faa8159e626fee 4,6,15,18-154
+internal/worker/disk_quota.go
+  s_3ea0107c64e19e::t_7f9652ec20f336 858-884
+internal/worker/fc_template.go
+  s_3ea0107c64e19e::t_9135496950facb 11,129-133,222-344,348-352,375,385,392,397,401,410,456,460
+internal/worker/fc_template_cache_test.go
+  s_3ea0107c64e19e::t_98d32eadb8ddd0 20-25,34,54-199,319,348
+internal/worker/fc_template_dynamic.go
+  s_3ea0107c64e19e::t_84e1667172adc3 131-148
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7ec0224cf4c2d044f7ac7c7d948fa1e7cbcc47a6",
+  "prompts": {},
+  "sessions": {
+    "s_3ea0107c64e19e": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "a571fee9-1be9-4e1e-bb62-7d768197ea5b",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
