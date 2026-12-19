@@ -7,6 +7,7 @@ require (
 	github.com/mattn/go-sqlite3 v1.14.34
 	github.com/minio/minio-go/v7 v7.0.90
 	golang.org/x/net v0.39.0
+	golang.org/x/sync v0.13.0
 )
 
 require (
@@ -31,7 +32,6 @@ require (
 	github.com/prometheus/common v0.63.0
 	github.com/rs/xid v1.6.0 // indirect
 	golang.org/x/crypto v0.37.0 // indirect
-	golang.org/x/sync v0.13.0 // indirect
 	golang.org/x/sys v0.32.0
 	golang.org/x/text v0.24.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/worker"
+	"sort"
 )
 
 func (a *Agent) describe(ctx context.Context, prove bool) response {
@@ -155,49 +156,31 @@ func (a *Agent) readLocked(q command) response {
 	}
 	now := a.wallTime()
 	out := response{Complete: true}
-	if kind == "instance" {
-		if a.journal.db.QueryRow("SELECT COUNT(*) FROM bindings b JOIN deadlines d ON b.id=d.id WHERE b.kind='instance' AND b.phase='ready' AND d.expires>?", now.UnixNano()).Scan(&out.Running) != nil {
-			return pending()
-		}
-	}
-	rows, e := a.journal.db.Query("SELECT id,payload,phase FROM bindings WHERE kind=? AND id>? AND phase!='runtime-backing' AND (phase IN ('ready','paused','hibernated','remote-hibernated') OR (kind='snapshot' AND phase NOT IN ('removed','cancelled') AND (EXISTS(SELECT 1 FROM checkpoint_imports WHERE checkpoint_imports.id=bindings.id) OR EXISTS(SELECT 1 FROM authority WHERE key GLOB 'suspension:*' AND json_extract(CAST(value AS TEXT),'$.snapshotID')=bindings.id)))) AND (kind='snapshot' OR id IN (SELECT id FROM deadlines WHERE expires>?) OR EXISTS(SELECT 1 FROM operations o WHERE o.sid=bindings.id AND o.key GLOB 'lifetimeSet:*')) ORDER BY id LIMIT ?", kind, req.Cursor, now.UnixNano(), req.Limit+1)
-	if e != nil {
-		return pending()
-	}
-	defer rows.Close()
 	bytesUsed := 0
 	count := 0
-	var instanceBindings [][]byte
-	var instancePhases []string
-	for rows.Next() {
-		var id, p string
-		var raw []byte
-		if rows.Scan(&id, &raw, &p) != nil {
+	if kind == "snapshot" {
+		rows, e := a.journal.db.Query("SELECT id,payload,phase FROM bindings WHERE kind=? AND id>? AND phase!='runtime-backing' AND (phase IN ('ready','paused','hibernated','remote-hibernated') OR (kind='snapshot' AND phase NOT IN ('removed','cancelled') AND (EXISTS(SELECT 1 FROM checkpoint_imports WHERE checkpoint_imports.id=bindings.id) OR EXISTS(SELECT 1 FROM authority WHERE key GLOB 'suspension:*' AND json_extract(CAST(value AS TEXT),'$.snapshotID')=bindings.id)))) AND (kind='snapshot' OR id IN (SELECT id FROM deadlines WHERE expires>?) OR EXISTS(SELECT 1 FROM operations o WHERE o.sid=bindings.id AND o.key GLOB 'lifetimeSet:*')) ORDER BY id LIMIT ?", kind, req.Cursor, now.UnixNano(), req.Limit+1)
+		if e != nil {
 			return pending()
 		}
-		if count >= req.Limit || bytesUsed+len(raw) > 1<<20 {
-			out.NextCursor = req.Cursor
-			out.Complete = false
-			if count == 0 {
-				return refused("catalog_record_too_large")
-			}
-			break
-		}
-		req.Cursor = id
-		count++
-		bytesUsed += len(raw)
-		if kind == "instance" {
-			var dto instanceDTO
-			if json.Unmarshal(raw, &dto) != nil {
+		defer rows.Close()
+		for rows.Next() {
+			var id, p string
+			var raw []byte
+			if rows.Scan(&id, &raw, &p) != nil {
 				return pending()
 			}
-			if a.instanceExpiredAt(dto.core(), now) {
-				continue
+			if count >= req.Limit || bytesUsed+len(raw) > 1<<20 {
+				out.NextCursor = req.Cursor
+				out.Complete = false
+				if count == 0 {
+					return refused("catalog_record_too_large")
+				}
+				break
 			}
-			out.Instances = append(out.Instances, dto)
-			instanceBindings = append(instanceBindings, raw)
-			instancePhases = append(instancePhases, p)
-		} else {
+			req.Cursor = id
+			count++
+			bytesUsed += len(raw)
 			var dto snapshotDTO
 			if json.Unmarshal(raw, &dto) != nil {
 				return pending()
@@ -206,11 +189,55 @@ func (a *Agent) readLocked(q command) response {
 			dto.State = p
 			out.Snapshots = append(out.Snapshots, dto)
 		}
+		if rows.Err() != nil {
+			return pending()
+		}
+		return out
 	}
-	if rows.Err() != nil {
+
+	entries, err := a.journal.cachedCatalogInstances()
+	if err != nil {
 		return pending()
 	}
-	rows.Close()
+	nowNano := now.UnixNano()
+	for n := range entries {
+		entry := &entries[n]
+		if entry.phase == "ready" && entry.hasDeadline && entry.deadline > nowNano {
+			out.Running++
+		}
+	}
+	start := sort.Search(len(entries), func(i int) bool { return entries[i].id > req.Cursor })
+	entries = entries[start:]
+	pageSize := min(len(entries), req.Limit)
+	out.Instances = make([]instanceDTO, 0, pageSize)
+	instanceBindings := make([][]byte, 0, pageSize)
+	instancePhases := make([]string, 0, pageSize)
+	for n := range entries {
+		entry := &entries[n]
+		if !(entry.hasDeadline && entry.deadline > nowNano) && !entry.hasLifetimeOp {
+			continue
+		}
+		if count >= req.Limit || bytesUsed+len(entry.raw) > 1<<20 {
+			out.NextCursor = req.Cursor
+			out.Complete = false
+			if count == 0 {
+				return refused("catalog_record_too_large")
+			}
+			break
+		}
+		req.Cursor = entry.id
+		count++
+		bytesUsed += len(entry.raw)
+		if entry.decodeFailed {
+			return pending()
+		}
+		if a.instanceExpiredAt(entry.dto.core(), now) {
+			continue
+		}
+		out.Instances = append(out.Instances, entry.dto)
+		instanceBindings = append(instanceBindings, entry.raw)
+		instancePhases = append(instancePhases, entry.phase)
+	}
 	for n, dto := range out.Instances {
 		// Selection and byte accounting use the original binding. Retain its
 		// unprojected state and raw bytes for proof under this same lock.

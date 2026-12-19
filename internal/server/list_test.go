@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -32,7 +33,7 @@ func (a *listHTTPAuthority) Instances(_ context.Context, _ nodeagent.CatalogRequ
 	return nodeagent.InstancePage{Items: a.instances, Running: running, Complete: true}, nil
 }
 
-func listHTTPInstance(t *testing.T, operation string, offset time.Duration) core.Instance {
+func listHTTPInstance(t testing.TB, operation string, offset time.Duration) core.Instance {
 	t.Helper()
 	owner := core.ExecutionOwner{NodeID: "list-node", Incarnation: "list-incarnation", Generation: 1}
 	tag := core.ExecutionRouteTag(owner.NodeID, owner.Incarnation, "cluster")
@@ -55,7 +56,7 @@ func listHTTPInstance(t *testing.T, operation string, offset time.Duration) core
 	return instance
 }
 
-func listHTTPServer(t *testing.T, instances ...core.Instance) *httptest.Server {
+func listHTTPServer(t testing.TB, instances ...core.Instance) *httptest.Server {
 	t.Helper()
 	owner := instances[0].Owner
 	tag := core.ExecutionRouteTag(owner.NodeID, owner.Incarnation, "cluster")
@@ -79,7 +80,7 @@ func listHTTPServer(t *testing.T, instances ...core.Instance) *httptest.Server {
 	return server
 }
 
-func listHTTPGet(t *testing.T, server *httptest.Server, query url.Values) (int, http.Header, []byte) {
+func listHTTPGet(t testing.TB, server *httptest.Server, query url.Values) (int, http.Header, []byte) {
 	t.Helper()
 	request, err := http.NewRequest(http.MethodGet, server.URL+"/v2/sandboxes?"+query.Encode(), nil)
 	if err != nil {
@@ -98,7 +99,7 @@ func listHTTPGet(t *testing.T, server *httptest.Server, query url.Values) (int, 
 	return response.StatusCode, response.Header, body
 }
 
-func listHTTPPage(t *testing.T, server *httptest.Server, query url.Values, total string, wantIDs []string) string {
+func listHTTPPage(t testing.TB, server *httptest.Server, query url.Values, total string, wantIDs []string) string {
 	t.Helper()
 	status, headers, body := listHTTPGet(t, server, query)
 	if status != http.StatusOK {
@@ -128,6 +129,28 @@ func listHTTPPage(t *testing.T, server *httptest.Server, query url.Values, total
 		}
 	}
 	return headers.Get("X-Next-Token")
+}
+
+func BenchmarkSandboxListPaginated1000(b *testing.B) {
+	instances := make([]core.Instance, 1000)
+	ids := make([]string, len(instances))
+	for n := range instances {
+		instances[n] = listHTTPInstance(b, "list-"+strconv.Itoa(n), time.Duration(len(instances)-n)*time.Second)
+		ids[n] = instances[n].ID
+	}
+	server := listHTTPServer(b, instances...)
+	query := url.Values{"limit": {"100"}, "template": {"template"}}
+	b.ReportAllocs()
+	for b.Loop() {
+		query.Del("nextToken")
+		for start := 0; start < len(ids); start += 100 {
+			next := listHTTPPage(b, server, query, "1000", ids[start:start+100])
+			if (next == "") != (start+100 == len(ids)) {
+				b.Fatalf("unexpected continuation after %d sandboxes: %q", start+100, next)
+			}
+			query.Set("nextToken", next)
+		}
+	}
 }
 
 func TestSandboxListFilteredRunningTotalBeforePagination(t *testing.T) {

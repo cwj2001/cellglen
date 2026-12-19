@@ -13,6 +13,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/egressaudit"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/cwj2001/cellglen/internal/worker"
+	"golang.org/x/sync/singleflight"
 )
 
 type EgressAuditQuery struct {
@@ -99,6 +100,11 @@ type egressAuditRuntime struct {
 	wg           sync.WaitGroup
 	ctx          context.Context
 	counterSlots chan struct{}
+
+	probeGroup   singleflight.Group
+	probeOKUntil time.Time // guarded by mu
+	probeNow     func() time.Time
+	probeFn      func(context.Context) error
 }
 
 func (a *Agent) stopEgressAudit() {
@@ -110,6 +116,7 @@ func (a *Agent) stopEgressAudit() {
 	}
 	r.mu.Lock()
 	r.closed = true
+	r.probeOKUntil = time.Time{}
 	for key, pending := range r.attaching {
 		pending.cancel()
 		delete(r.attaching, key)
@@ -179,14 +186,85 @@ func (a *Agent) startEgressAudit(ctx context.Context) error {
 // egressaudit's _busy_timeout=1000) tolerates brief write contention while
 // still failing fast on wedged storage.
 const egressAuditPersistenceProbeTimeout = time.Second
+const egressAuditPersistenceProbeTTL = 500 * time.Millisecond
+
+func storeAvailable(r *egressAuditRuntime) bool {
+	return r.store == nil || r.store.Snapshot().PersistenceAvailable
+}
+
+func (r *egressAuditRuntime) cachedPersistenceProbe(now func() time.Time) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return false, egressaudit.ErrPersistenceUnavailable
+	}
+	if !r.probeOKUntil.IsZero() && now().Before(r.probeOKUntil) {
+		if storeAvailable(r) {
+			return true, nil
+		}
+		// A failed write or store close overrides even a recent success.
+		r.probeOKUntil = time.Time{}
+	}
+	return false, nil
+}
 
 func (a *Agent) checkEgressAuditPersistence(ctx context.Context) error {
-	if a.egressAudit == nil {
+	r := a.egressAudit
+	if r == nil {
 		return egressaudit.ErrPersistenceUnavailable
 	}
-	probe, cancel := context.WithTimeout(ctx, egressAuditPersistenceProbeTimeout)
-	defer cancel()
-	return a.egressAudit.store.CheckPersistence(probe)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	now := r.probeNow
+	if now == nil {
+		now = time.Now
+	}
+	if ok, err := r.cachedPersistenceProbe(now); ok || err != nil {
+		return err
+	}
+
+	ch := r.probeGroup.DoChan("persistence", func() (any, error) {
+		// A previous flight may have completed since the initial miss.
+		if ok, err := r.cachedPersistenceProbe(now); ok || err != nil {
+			return nil, err
+		}
+		// The runtime owns the write. Each caller can independently stop waiting.
+		base := r.ctx
+		if base == nil {
+			base = context.Background()
+		}
+		probe, cancel := context.WithTimeout(base, egressAuditPersistenceProbeTimeout)
+		defer cancel()
+		probeFn := r.probeFn
+		if probeFn == nil {
+			probeFn = r.store.CheckPersistence
+		}
+		err := probeFn(probe)
+		r.mu.Lock()
+		if err == nil && !r.closed && storeAvailable(r) {
+			r.probeOKUntil = now().Add(egressAuditPersistenceProbeTTL)
+		} else {
+			r.probeOKUntil = time.Time{}
+		}
+		r.mu.Unlock()
+		return nil, err
+	})
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return res.Err
+		}
+		r.mu.Lock()
+		closed := r.closed
+		r.mu.Unlock()
+		if closed || !storeAvailable(r) {
+			return egressaudit.ErrPersistenceUnavailable
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // AttachEgressAudit finishes attachment before guest execution.

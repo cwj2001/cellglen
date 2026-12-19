@@ -117,11 +117,12 @@ func (s *sandboxGateway) list(w http.ResponseWriter, r *http.Request) {
 	total := 0
 	hasNext := false
 	var nextToken string
+	templateFilter := query.Get("template")
 	for _, instance := range instances {
 		if instance.State != "running" && instance.State != "paused" && instance.State != "hibernated" && instance.State != "remote-hibernated" {
 			continue
 		}
-		if !states[instance.State] || (!after.IsZero() && instance.CreatedAt.Before(after)) || (query.Get("template") != "" && query.Get("template") != instance.TemplateID) {
+		if !states[instance.State] || (!after.IsZero() && instance.CreatedAt.Before(after)) || (templateFilter != "" && templateFilter != instance.TemplateID) {
 			continue
 		}
 		matches := true
