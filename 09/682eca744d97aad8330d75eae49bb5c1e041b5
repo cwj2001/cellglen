@@ -1,0 +1,49 @@
+CHANGELOG.md
+  s_69b92381726cdc::t_71ee929b7aaeba 9-43,129-130
+README.md
+  s_69b92381726cdc::t_17925d97e41b8d 25-27,46
+ROADMAP.md
+  s_69b92381726cdc::t_5733c61fce14b8 3,8,10,12-16,20,22-24
+docs/.vitepress/config.mts
+  s_69b92381726cdc::t_e76c8f0fb8ab39 77
+docs/.vitepress/theme/Home.vue
+  s_69b92381726cdc::t_2133aa1cb0a5c3 11,57-58
+docs/concepts/architecture.md
+  s_69b92381726cdc::t_2b2a71088f1e67 74,83
+docs/concepts/lifecycle.md
+  s_69b92381726cdc::t_c13520ddd328b2 90
+docs/getting-started/installation.md
+  s_69b92381726cdc::t_bb73040ac3aa94 33,36-37,40-42,140,175
+docs/guides/application-http.md
+  s_69b92381726cdc::t_cb59950dd25f80 5,23,41-42,71
+docs/guides/templates.md
+  s_69b92381726cdc::t_97e79519014404 25,61,67,100-107
+docs/operations/security.md
+  s_69b92381726cdc::t_dea28c90cf23db 49,67
+docs/reference/api.md
+  s_69b92381726cdc::t_e28bf00943df71 9,13,15,104-105,144,165,172,175,203-229,315,323,327,334-335,339-342
+docs/reference/cli.md
+  s_69b92381726cdc::t_8cb4d8d9fa3df3 3,26,89,107
+docs/reference/compatibility.md
+  s_69b92381726cdc::t_adca55c721f811 10,19,25,28,45-46,61,63
+docs/reference/configuration.md
+  s_69b92381726cdc::t_8bf6424c49563c 92,95-96,105,158,160,167,337,343-344,355,407-408
+docs/reference/limits.md
+  s_69b92381726cdc::t_1e6b9f242a8bd1 5,9,12,14,16,21,28
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "09682eca744d97aad8330d75eae49bb5c1e041b5",
+  "prompts": {},
+  "sessions": {
+    "s_69b92381726cdc": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "f000c95f-79f6-4313-9bac-e55577083eab",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
