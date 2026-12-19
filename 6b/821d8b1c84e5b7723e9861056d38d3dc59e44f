@@ -1,0 +1,23 @@
+internal/nodeagent/catalog.go
+  s_367d27eeae7333::t_905cdf941127fc 9,11-12,103,165,201,208,214-215,218-227,229,232,238-247,249-251,254-258,260-262,265-266,269-271,275-317
+internal/nodeagent/catalog_cache_test.go
+  s_367d27eeae7333::t_6f55f912e461d1 5,107,122-240,289-292,343,348,354,357,360
+internal/nodeagent/journal.go
+  s_367d27eeae7333::t_31facdd7bc227c 43-45,51,60-103,132,144-146,157,174,183,193,425-427,433,440-445,450-451,453,456,469-579,592,607,613,621,632
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6b821d8b1c84e5b7723e9861056d38d3dc59e44f",
+  "prompts": {},
+  "sessions": {
+    "s_367d27eeae7333": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "ff148fab-e36b-4d2c-bbf4-412090394d52",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
