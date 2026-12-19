@@ -1,0 +1,33 @@
+internal/envd/network_bootstrap.go
+  s_041568b43a3192::t_dce7e0c84f07f2 1-348
+internal/envd/network_bootstrap_test.go
+  s_041568b43a3192::t_6830881b1e9d96 1-401
+internal/envd/server.go
+  s_041568b43a3192::t_689799df2030a8 51-53,87-89,182-184,257-262,394,399-409,472-482,524-529
+internal/worker/bootstrap.go
+  s_041568b43a3192::t_3c8f70111a7385 38-96,102-108,111,126-128,131,135,140,144,146-148,150-151,153-162,187-191,193,196,200,204,206,210-223,227-288,291-297,302,306-308,322,325,327,336-337,339,344,352,382,387-388,391,457
+internal/worker/envd_init_handshake_test.go
+  s_041568b43a3192::t_1ef0916928482d 1-522
+internal/worker/fc_engine.go
+  s_041568b43a3192::t_929cbb7e463a4b 927-928,934-935,938,940,953-966,970-973,983,986,989,1009,1013,1021,1037,1042-1046,1051-1059,1100-1101
+internal/worker/fc_envd.go
+  s_041568b43a3192::t_f81d8fc84193c3 28-32,58
+internal/worker/lifecycle.go
+  s_041568b43a3192::t_d0e2e11b8f1544 18-34,92-94
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "656fcf6b3e12b9af7417a7cfd6948a5da739608a",
+  "prompts": {},
+  "sessions": {
+    "s_041568b43a3192": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "59fca269-b938-4ff3-b171-7d572f456ff0",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
