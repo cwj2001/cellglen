@@ -1,0 +1,748 @@
+package nodeagent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/worker"
+)
+
+// Each guest has its own Unix socket. The guest acknowledges target changes
+// immediately; tests can also supply a different actual size or guest sample.
+type balloonTestVM struct {
+	mu sync.Mutex
+	t  *testing.T
+	balloonVMState
+}
+
+type balloonVMState struct {
+	stats           worker.FCBalloonStats
+	requests        int
+	puts            []worker.FCBalloonConfig
+	patches         []int64
+	rejectReporting bool
+	failMethod      string
+	gate            *balloonRequestGate
+}
+
+type balloonRequestGate struct {
+	method  string
+	arrived chan struct{}
+	release chan struct{}
+}
+
+func (vm *balloonTestVM) snapshot() balloonVMState {
+	vm.mu.Lock()
+	defer vm.mu.Unlock()
+	return vm.balloonVMState // Request logs are append-only.
+}
+
+func (vm *balloonTestVM) sample(target, actual, availableMiB int64) {
+	vm.mu.Lock()
+	defer vm.mu.Unlock()
+	vm.stats = worker.FCBalloonStats{TargetMiB: target, ActualMiB: actual, AvailableMemory: availableMiB << 20, TotalMemory: 1024 << 20}
+}
+
+func (vm *balloonTestVM) fail(method string) {
+	vm.mu.Lock()
+	vm.failMethod = method
+	vm.mu.Unlock()
+}
+
+// Pause a single response after taking the sample or accepting the mutation,
+// without holding the server lock while the test drives a concurrent operation.
+func (vm *balloonTestVM) pause(method string) (<-chan struct{}, func()) {
+	gate := &balloonRequestGate{method: method, arrived: make(chan struct{}), release: make(chan struct{})}
+	vm.mu.Lock()
+	vm.gate = gate
+	vm.mu.Unlock()
+	release := sync.OnceFunc(func() { close(gate.release) })
+	vm.t.Cleanup(release)
+	return gate.arrived, release
+}
+
+func (vm *balloonTestVM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Amount    *int64 `json:"amount_mib"`
+		Deflate   *bool  `json:"deflate_on_oom"`
+		Interval  *int   `json:"stats_polling_interval_s"`
+		Reporting *bool  `json:"free_page_reporting"`
+	}
+	if r.Method != "GET" {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Amount == nil || *body.Amount < 0 {
+			vm.t.Errorf("bad balloon mutation: %+v, %v", body, err)
+			w.WriteHeader(400)
+			return
+		}
+	}
+	vm.mu.Lock()
+	vm.requests++
+	status := http.StatusNoContent
+	if r.Method == vm.failMethod {
+		status = http.StatusInternalServerError
+	}
+	switch r.Method + " " + r.RequestURI {
+	case "GET /balloon/statistics":
+		if status != 500 {
+			status = http.StatusOK
+		}
+	case "PUT /balloon":
+		if body.Deflate == nil || !*body.Deflate || body.Interval == nil || (body.Reporting != nil && !*body.Reporting) {
+			vm.t.Error("missing or unsafe balloon configuration")
+			status = 400
+		} else {
+			vm.puts = append(vm.puts, worker.FCBalloonConfig{
+				AmountMiB: *body.Amount, DeflateOnOOM: *body.Deflate,
+				StatsPollingIntervalS: *body.Interval, FreePageReporting: body.Reporting != nil,
+			})
+			if vm.rejectReporting && body.Reporting != nil {
+				status = 400
+			}
+		}
+	case "PATCH /balloon":
+		vm.patches = append(vm.patches, *body.Amount)
+	default:
+		vm.t.Errorf("unexpected Firecracker operation %s %s", r.Method, r.RequestURI)
+		status = 404
+	}
+	if status == 204 {
+		// Only pages actually transferred change guest memory. A pending
+		// target may differ from the actual balloon size at the last poll.
+		vm.stats.AvailableMemory += (vm.stats.ActualMiB - *body.Amount) << 20
+		vm.stats.TargetMiB, vm.stats.ActualMiB = *body.Amount, *body.Amount
+	}
+	stats := vm.stats
+	gate := vm.gate
+	if gate != nil && gate.method == r.Method {
+		vm.gate = nil
+		vm.mu.Unlock()
+		close(gate.arrived)
+		select {
+		case <-gate.release:
+		case <-r.Context().Done():
+			return
+		}
+	} else {
+		vm.mu.Unlock()
+	}
+	w.WriteHeader(status)
+	switch status {
+	case 200:
+		json.NewEncoder(w).Encode(stats)
+	case 400:
+		fmt.Fprint(w, `{"fault_message":"unknown field free_page_reporting"}`)
+	case 500:
+		fmt.Fprint(w, `{"fault_message":"guest unavailable"}`)
+	}
+}
+
+type balloonLab struct {
+	*BalloonReclaimController
+	vms    map[string]*balloonTestVM
+	client *worker.FCBalloonClient
+	clock  atomic.Int64
+}
+
+func (l *balloonLab) now() time.Time          { return time.Unix(1700000000, l.clock.Load()) }
+func (l *balloonLab) advance(d time.Duration) { l.clock.Add(int64(d)) }
+
+func newBalloonLab(t *testing.T, cfg BalloonReclaimConfig, ids ...string) *balloonLab {
+	t.Helper()
+	root := t.TempDir()
+	resolve, err := worker.DirectFCSocketResolver(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lab := &balloonLab{vms: make(map[string]*balloonTestVM, len(ids))}
+	for _, id := range ids {
+		vm := &balloonTestVM{t: t}
+		vm.sample(0, 0, 768)
+		lab.vms[id] = vm
+		dirName := filepath.Join(root, id)
+		if err := os.Mkdir(dirName, 0700); err != nil {
+			t.Fatal(err)
+		}
+		dir, err := os.Open(dirName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { dir.Close() })
+		listener, err := net.Listen("unix", fmt.Sprintf("/proc/self/fd/%d/api.sock", dir.Fd()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		server := &http.Server{Handler: vm}
+		done := make(chan error, 1)
+		go func() { done <- server.Serve(listener) }()
+		t.Cleanup(func() {
+			server.Close()
+			if err := <-done; !errors.Is(err, http.ErrServerClosed) {
+				t.Error(err)
+			}
+		})
+	}
+	lab.client, err = worker.NewFCBalloonClient(resolve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Now = lab.now
+	lab.BalloonReclaimController, err = NewBalloonReclaimController(lab.client, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lab
+}
+
+func balloonCandidate(id string) SandboxBalloonCandidate {
+	return SandboxBalloonCandidate{SandboxID: id, State: "running", AssignedMemoryMiB: 1024}
+}
+
+func balloonDeficit(mib int64) HostMemoryPressure {
+	return HostMemoryPressure{TotalBytes: 8192 << 20, TargetFreeBytes: mib << 20}
+}
+
+func (l *balloonLab) reconcile(t *testing.T, pressure HostMemoryPressure, candidates ...SandboxBalloonCandidate) BalloonReconcileReport {
+	t.Helper()
+	r, err := l.Reconcile(t.Context(), pressure, candidates)
+	if err != nil || r.Errors != 0 || len(r.Decisions) != len(candidates) || r.Inflated+r.Deflated+r.Unchanged+r.Skipped != len(candidates) {
+		t.Fatalf("reconcile: %+v, %v", r, err)
+	}
+	for i, d := range r.Decisions {
+		if d.SandboxID != candidates[i].SandboxID || d.Err != nil || d.Action == "" {
+			t.Fatalf("unexpected decision %d for %s: %+v", i, candidates[i].SandboxID, d)
+		}
+	}
+	return r
+}
+
+func checkBalloonDecision(t *testing.T, d BalloonReconcileDecision, action string, previous, target int64) {
+	t.Helper()
+	if d.Action != action || d.PreviousTargetMiB != previous || d.NewTargetMiB != target {
+		t.Fatalf("decision %+v, want %s %d -> %d", d, action, previous, target)
+	}
+}
+
+func checkBalloonPatches(t *testing.T, vm *balloonTestVM, want ...int64) {
+	t.Helper()
+	if got := vm.snapshot().patches; !slices.Equal(got, want) {
+		t.Fatalf("PATCH targets = %v, want %v", got, want)
+	}
+}
+
+func TestBalloonReclaimConfigure(t *testing.T) {
+	l := newBalloonLab(t, BalloonReclaimConfig{EnableFreePageReporting: true, StatsPollingIntervalS: 3}, "legacy", "modern")
+	legacy := l.vms["legacy"]
+	legacy.mu.Lock()
+	legacy.rejectReporting = true
+	legacy.mu.Unlock()
+	ctx := t.Context()
+	result, err := l.ConfigureSandboxDefault(ctx, "legacy", 1024)
+	base := worker.FCBalloonConfig{DeflateOnOOM: true, StatsPollingIntervalS: 3}
+	withReporting := base
+	withReporting.FreePageReporting = true
+	if err != nil || result != (worker.FCBalloonConfigureResult{EffectiveConfig: base, FallbackWithoutFreePageReporting: true}) {
+		t.Fatalf("legacy configure = %+v, %v", result, err)
+	}
+	if got := legacy.snapshot().puts; !slices.Equal(got, []worker.FCBalloonConfig{withReporting, base}) {
+		t.Fatalf("legacy PUTs = %+v", got)
+	}
+	cfg := worker.FCBalloonConfig{AmountMiB: 64, FreePageReporting: true}
+	result, err = l.ConfigureSandbox(ctx, "modern", 1024, cfg)
+	cfg.DeflateOnOOM = true
+	if err != nil || !result.FreePageReportingActive || result.EffectiveConfig != cfg || !slices.Equal(l.vms["modern"].snapshot().puts, []worker.FCBalloonConfig{cfg}) {
+		t.Fatalf("modern configure = %+v, %v", result, err)
+	}
+	if m := l.Metrics(); m.FallbackWithoutFreePageReporting != 1 || m.CurrentReclaimedBytes != 64<<20 || m.Errors != 0 {
+		t.Fatalf("configuration accounting: %+v", m)
+	}
+	if _, err := l.ConfigureSandboxDefault(ctx, "modern", 1024); err != nil || l.Metrics().CurrentReclaimedBytes != 0 {
+		t.Fatalf("reconfiguration retained old target: %+v, %v", l.Metrics(), err)
+	}
+}
+
+func TestBalloonReclaimValidation(t *testing.T) {
+	l := newBalloonLab(t, BalloonReclaimConfig{}, "vm")
+	if _, err := NewBalloonReclaimController(nil, BalloonReclaimConfig{}); err == nil {
+		t.Fatal("accepted nil driver")
+	}
+	for _, invalid := range []BalloonReclaimConfig{
+		{MinGuestHeadroomMiB: -1}, {MaxReclaimRatio: -0.1}, {MaxReclaimRatio: 1}, {MaxReclaimRatio: math.NaN()}, {MaxReclaimRatio: math.Inf(1)},
+		{MinStepMiB: -1}, {IdleDwellTime: -1}, {Cooldown: -1}, {StatsPollingIntervalS: -1},
+		{PressureHighWatermark: 1}, {PressureLowWatermark: -1}, {PressureLowWatermark: 0.8}, {PressureHighWatermark: 0.5},
+		{PressureHighWatermark: math.NaN()}, {PressureLowWatermark: math.Inf(1)},
+	} {
+		if _, err := NewBalloonReclaimController(l.client, invalid); err == nil {
+			t.Errorf("accepted invalid reclaim configuration: %+v", invalid)
+		}
+	}
+	ctx := t.Context()
+	for _, res := range []*worker.NodeResources{nil, {}} {
+		if pressure, ok := HostMemoryPressureFromResources(ctx, res); ok || pressure != (HostMemoryPressure{}) {
+			t.Errorf("unavailable resource sample accepted: %+v", pressure)
+		}
+	}
+	for _, tc := range []struct {
+		id       string
+		assigned int64
+		amount   int64
+		interval int
+	}{
+		{"", 1024, 0, 0}, {"../escape", 1024, 0, 0}, {"a/b", 1024, 0, 0}, {"vm", 0, 0, 0},
+		{"vm", 1024, -1, 0}, {"vm", 1024, 513, 0}, {"vm", 160, 33, 0}, {"vm", 1024, 0, -1},
+	} {
+		if _, err := l.ConfigureSandbox(ctx, tc.id, tc.assigned, worker.FCBalloonConfig{AmountMiB: tc.amount, StatsPollingIntervalS: tc.interval}); err == nil {
+			t.Errorf("accepted unsafe configuration %+v", tc)
+		}
+	}
+	if err := l.DeflateForWake(ctx, "../invalid"); err == nil {
+		t.Error("accepted invalid wake ID")
+	}
+	for _, total := range []int64{-1, 0} {
+		if r, err := l.Reconcile(ctx, HostMemoryPressure{TotalBytes: total}, []SandboxBalloonCandidate{balloonCandidate("vm")}); err == nil || r.Errors != 1 {
+			t.Errorf("accepted invalid host total %d: %+v, %v", total, r, err)
+		}
+	}
+	if m := l.Metrics(); m.Errors != 11 || l.vms["vm"].snapshot().requests != 0 {
+		t.Fatalf("invalid inputs reached Firecracker or escaped error accounting: %+v", m)
+	}
+	l.vms["vm"].fail("PUT")
+	if _, err := l.ConfigureSandboxDefault(ctx, "vm", 1024); !worker.IsFCBalloonStatus(err, 500) || l.Metrics().Errors != 12 {
+		t.Fatalf("configuration RPC failure: %v, %+v", err, l.Metrics())
+	}
+}
+
+func TestBalloonReclaimSafetyCeilings(t *testing.T) {
+	l := newBalloonLab(t, BalloonReclaimConfig{}, "ratio", "floor", "actual", "small", "tiny", "unknown", "lagging")
+	floor := l.vms["floor"]
+	floor.mu.Lock()
+	floor.stats.AvailableMemory = (168 << 20) - 1 // 167 whole MiB, not 168.
+	floor.mu.Unlock()
+	l.vms["actual"].sample(60, 64, 200)
+	l.vms["lagging"].sample(75, 40, 138)
+	unknown := l.vms["unknown"]
+	unknown.mu.Lock()
+	unknown.stats.TotalMemory = 0
+	unknown.mu.Unlock()
+	candidates := []SandboxBalloonCandidate{
+		balloonCandidate("ratio"), balloonCandidate("floor"), balloonCandidate("actual"),
+		balloonCandidate("small"), balloonCandidate("tiny"), balloonCandidate("unknown"), balloonCandidate("lagging"),
+	}
+	candidates[0].AssignedMemoryMiB = 1025
+	candidates[3].AssignedMemoryMiB = 180
+	candidates[4].AssignedMemoryMiB = 96
+	r := l.reconcile(t, balloonDeficit(4096), candidates...)
+	checkBalloonDecision(t, r.Decisions[0], "inflated", 0, 512)
+	checkBalloonDecision(t, r.Decisions[1], "inflated", 0, 39)
+	checkBalloonDecision(t, r.Decisions[2], "inflated", 64, 136)
+	checkBalloonDecision(t, r.Decisions[3], "inflated", 0, 52)
+	checkBalloonDecision(t, r.Decisions[4], "unchanged", 0, 0)
+	checkBalloonDecision(t, r.Decisions[5], "skipped_no_stats", 0, 0)
+	checkBalloonDecision(t, r.Decisions[6], "deflated", 75, 50)
+	if r.Inflated != 4 || r.Deflated != 1 || r.Skipped != 1 || r.Unchanged != 1 {
+		t.Fatalf("summary: %+v", r)
+	}
+	checkBalloonPatches(t, l.vms["ratio"], 512)
+	checkBalloonPatches(t, floor, 39)
+	checkBalloonPatches(t, unknown)
+	// Both adjustments must bypass the active five-second cooldown. One
+	// also falls below MinStepMiB, the other is a geometry change.
+	l.vms["actual"].sample(136, 136, 127)
+	candidates[0].AssignedMemoryMiB = 800
+	neutral := HostMemoryPressure{TotalBytes: 1000 << 20, AvailableBytes: 300 << 20}
+	r = l.reconcile(t, neutral, candidates[2], candidates[0])
+	checkBalloonDecision(t, r.Decisions[0], "deflated", 136, 135)
+	checkBalloonDecision(t, r.Decisions[1], "deflated", 512, 400)
+	checkBalloonPatches(t, l.vms["actual"], 136, 135)
+	checkBalloonPatches(t, l.vms["ratio"], 512, 400)
+	if m := l.Metrics(); m.CurrentReclaimedBytes != 676<<20 || m.BytesReturned != 138<<20 || m.BytesReclaimed != 675<<20 {
+		t.Fatalf("observed vs adjusted targets: %+v", m)
+	}
+}
+
+func TestBalloonReclaimProportionalSharing(t *testing.T) {
+	for _, order := range [][]string{{"b", "z", "a"}, {"a", "b", "z"}} {
+		t.Run(strings.Join(order, "-"), func(t *testing.T) {
+			l := newBalloonLab(t, BalloonReclaimConfig{}, order...)
+			l.vms["a"].sample(0, 0, 192)   // 64 MiB spare.
+			l.vms["b"].sample(0, 0, 256)   // 128 MiB spare.
+			l.vms["z"].sample(20, 18, 126) // Must return 4 MiB.
+			var candidates []SandboxBalloonCandidate
+			for _, id := range order {
+				candidates = append(candidates, balloonCandidate(id))
+			}
+			// An explicit target overrides low pressure. 45 MiB + 1 byte rounds
+			// up to 46 MiB; plus 4 returned gives 50, split 17/33 by ID.
+			p := HostMemoryPressure{TotalBytes: 1000 << 20, AvailableBytes: 700 << 20, TargetFreeBytes: (745 << 20) + 1}
+			r := l.reconcile(t, p, candidates...)
+			if r.Inflated != 2 || r.Deflated != 1 {
+				t.Fatalf("sharing summary: %+v", r)
+			}
+			checkBalloonPatches(t, l.vms["a"], 17)
+			checkBalloonPatches(t, l.vms["b"], 33)
+			checkBalloonPatches(t, l.vms["z"], 16)
+			if m := l.Metrics(); m.BytesReclaimed != 50<<20 || m.BytesReturned != 4<<20 || m.CurrentReclaimedBytes != 66<<20 {
+				t.Fatalf("net reclamation: %+v", m)
+			}
+			l.advance(5 * time.Second)
+			p = HostMemoryPressure{TotalBytes: 1000 << 20, AvailableBytes: 300 << 20}
+			if r := l.reconcile(t, p, candidates...); r.Unchanged != 3 {
+				t.Fatalf("deadband moved targets: %+v", r)
+			}
+			p.AvailableBytes = 400 << 20
+			if r := l.reconcile(t, p, candidates...); r.Deflated != 3 || l.Metrics().CurrentReclaimedBytes != 0 {
+				t.Fatalf("low watermark failed to release: %+v, %+v", r, l.Metrics())
+			}
+		})
+	}
+}
+
+func TestBalloonReclaimPressureBoundaries(t *testing.T) {
+	l := newBalloonLab(t, BalloonReclaimConfig{MinStepMiB: 1, MaxReclaimRatio: 0.25, MinGuestHeadroomMiB: 64}, "vm")
+	vm := balloonCandidate("vm")
+	p := HostMemoryPressure{TotalBytes: 1000 << 20, AvailableBytes: 200 << 20}
+	checkBalloonDecision(t, l.reconcile(t, p, vm).Decisions[0], "unchanged", 0, 0)
+	p.AvailableBytes = (170 << 20) - 1
+	checkBalloonDecision(t, l.reconcile(t, p, vm).Decisions[0], "inflated", 0, 31)
+	l.advance(5 * time.Second)
+	p.AvailableBytes, p.TargetFreeBytes = 950<<20, 2000<<20
+	checkBalloonDecision(t, l.reconcile(t, p, vm).Decisions[0], "inflated", 31, 81)
+	l.advance(5 * time.Second)
+	p.AvailableBytes = p.TotalBytes + 1
+	checkBalloonDecision(t, l.reconcile(t, p, vm).Decisions[0], "deflated", 81, 0)
+	l.advance(5 * time.Second)
+	checkBalloonDecision(t, l.reconcile(t, HostMemoryPressure{TotalBytes: math.MaxInt64, TargetFreeBytes: math.MaxInt64}, vm).Decisions[0], "inflated", 0, 256)
+	checkBalloonPatches(t, l.vms["vm"], 31, 81, 0, 256)
+}
+
+func TestBalloonReclaimLifecycleAndIdleDwell(t *testing.T) {
+	states := []string{"paused", "hibernated", "remote-hibernated", "suspension-pending", "starting", "removing", "removed"}
+	l := newBalloonLab(t, BalloonReclaimConfig{}, append(states, "active", "recent", "marked", "empty")...)
+	var candidates []SandboxBalloonCandidate
+	for _, state := range states {
+		candidate := balloonCandidate(state)
+		candidate.State = state
+		candidates = append(candidates, candidate)
+	}
+	candidates = append(candidates, balloonCandidate("../escape"), SandboxBalloonCandidate{SandboxID: "empty", State: "running"})
+	r := l.reconcile(t, balloonDeficit(100), candidates...)
+	for _, d := range r.Decisions {
+		checkBalloonDecision(t, d, "skipped_state", 0, 0)
+	}
+	active, recent, marked := balloonCandidate("active"), balloonCandidate("recent"), balloonCandidate("marked")
+	active.ActivelyExecuting = true
+	recent.State, recent.LastActiveAt = "ready", l.now()
+	l.MarkSandboxActive("marked", l.now())
+	l.MarkSandboxActive("marked", l.now().Add(-time.Hour))
+	r = l.reconcile(t, balloonDeficit(300), active, recent, marked)
+	checkBalloonDecision(t, r.Decisions[0], "skipped_active", 0, 0)
+	for _, d := range r.Decisions[1:] {
+		checkBalloonDecision(t, d, "skipped_idle_dwell", 0, 0)
+	}
+	active.ActivelyExecuting = false
+	l.advance(10*time.Second - time.Nanosecond)
+	r = l.reconcile(t, balloonDeficit(300), active, recent, marked)
+	for _, d := range r.Decisions {
+		checkBalloonDecision(t, d, "skipped_idle_dwell", 0, 0)
+	}
+	for id, vm := range l.vms {
+		if n := vm.snapshot().requests; n != 0 {
+			t.Errorf("ineligible sandbox %s received %d requests", id, n)
+		}
+	}
+	l.advance(time.Nanosecond)
+	r = l.reconcile(t, balloonDeficit(300), active, recent, marked)
+	for _, d := range r.Decisions {
+		checkBalloonDecision(t, d, "inflated", 0, 100)
+	}
+}
+
+func TestBalloonReclaimCooldownAndHysteresis(t *testing.T) {
+	l := newBalloonLab(t, BalloonReclaimConfig{}, "vm", "sibling", "residual")
+	vm := balloonCandidate("vm")
+	checkBalloonDecision(t, l.reconcile(t, balloonDeficit(64), vm).Decisions[0], "inflated", 0, 64)
+	l.advance(5*time.Second - time.Nanosecond)
+	r := l.reconcile(t, balloonDeficit(96), vm, balloonCandidate("sibling"))
+	checkBalloonDecision(t, r.Decisions[0], "skipped_cooldown", 64, 64)
+	checkBalloonDecision(t, r.Decisions[1], "inflated", 0, 96)
+	l.advance(time.Nanosecond)
+	checkBalloonDecision(t, l.reconcile(t, balloonDeficit(15), vm).Decisions[0], "skipped_hysteresis", 64, 64)
+	checkBalloonPatches(t, l.vms["vm"], 64)
+	checkBalloonDecision(t, l.reconcile(t, balloonDeficit(16), vm).Decisions[0], "inflated", 64, 80)
+	low := HostMemoryPressure{TotalBytes: 1024 << 20, AvailableBytes: 900 << 20}
+	checkBalloonDecision(t, l.reconcile(t, low, vm).Decisions[0], "skipped_cooldown", 80, 80)
+	l.advance(5 * time.Second)
+	l.vms["residual"].sample(7, 7, 512)
+	r = l.reconcile(t, low, vm, balloonCandidate("residual"))
+	checkBalloonDecision(t, r.Decisions[0], "deflated", 80, 0)
+	checkBalloonDecision(t, r.Decisions[1], "deflated", 7, 0)
+	checkBalloonPatches(t, l.vms["vm"], 64, 80, 0)
+	checkBalloonPatches(t, l.vms["residual"], 0)
+}
+
+func TestBalloonReclaimInstantDeflation(t *testing.T) {
+	l := newBalloonLab(t, BalloonReclaimConfig{}, "wake", "small", "untracked")
+	ctx := t.Context()
+	wake, small := balloonCandidate("wake"), balloonCandidate("small")
+	l.reconcile(t, balloonDeficit(80), wake)
+	if _, err := l.ConfigureSandbox(ctx, "small", 1024, worker.FCBalloonConfig{AmountMiB: 7}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"wake", "small", "untracked"} {
+		if err := l.DeflateForWake(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l.advance(9 * time.Second)
+	if err := l.DeflateForWake(ctx, "wake"); err != nil {
+		t.Fatal(err)
+	}
+	checkBalloonPatches(t, l.vms["wake"], 80, 0)
+	checkBalloonPatches(t, l.vms["small"], 0)
+	checkBalloonPatches(t, l.vms["untracked"], 0)
+	if m := l.Metrics(); m.Deflations != 3 || m.BytesReturned != 87<<20 || m.CurrentReclaimedBytes != 0 {
+		t.Fatalf("wake accounting: %+v", m)
+	}
+	l.advance(time.Second)
+	checkBalloonDecision(t, l.reconcile(t, balloonDeficit(100), wake).Decisions[0], "skipped_idle_dwell", 0, 0)
+	l.advance(9 * time.Second)
+	if r := l.reconcile(t, balloonDeficit(100), wake, small); r.Inflated != 2 {
+		t.Fatalf("expected two inflations: %+v", r)
+	}
+	for range 2 {
+		if err := l.DeflateOnPressureDrop(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkBalloonPatches(t, l.vms["wake"], 80, 0, 50, 0)
+	checkBalloonPatches(t, l.vms["small"], 0, 50, 0)
+	checkBalloonPatches(t, l.vms["untracked"], 0)
+	if m := l.Metrics(); m.Deflations != 5 || m.BytesReturned != 187<<20 || m.CurrentReclaimedBytes != 0 || m.Errors != 0 {
+		t.Fatalf("pressure-drop accounting: %+v", m)
+	}
+}
+
+func TestBalloonReclaimErrorIsolationAndForget(t *testing.T) {
+	l := newBalloonLab(t, BalloonReclaimConfig{}, "badstats", "badpatch", "healthy", "other")
+	l.vms["badstats"].fail("GET")
+	l.vms["badpatch"].fail("PATCH")
+	ctx := t.Context()
+	candidates := []SandboxBalloonCandidate{balloonCandidate("badstats"), balloonCandidate("missing"), balloonCandidate("badpatch"), balloonCandidate("healthy")}
+	r, err := l.Reconcile(ctx, balloonDeficit(200), candidates)
+	if !worker.IsFCBalloonStatus(err, 500) || !errors.Is(err, os.ErrNotExist) || r.Errors != 3 || r.Inflated != 1 {
+		t.Fatalf("lost sibling failures: %+v, %v", r, err)
+	}
+	for _, d := range r.Decisions[:3] {
+		if d.Action != "error" || d.Err == nil || !strings.Contains(err.Error(), d.SandboxID) || d.NewTargetMiB != 0 {
+			t.Fatalf("missing or misaccounted failure: %+v", d)
+		}
+	}
+	checkBalloonDecision(t, r.Decisions[3], "inflated", 0, 100)
+	checkBalloonPatches(t, l.vms["healthy"], 100)
+	if m := l.Metrics(); m.Errors != 3 || m.Inflations != 1 || m.CurrentReclaimedBytes != 100<<20 {
+		t.Fatalf("failed adjustments counted: %+v", m)
+	}
+	l.ForgetSandbox("healthy")
+	l.ForgetSandbox("healthy")
+	if m := l.Metrics(); m.CurrentReclaimedBytes != 0 || m.BytesReturned != 0 || m.Deflations != 0 {
+		t.Fatalf("forget leaked target or fabricated a deflation: %+v", m)
+	}
+	l.vms["healthy"].sample(0, 0, 768)
+	l.vms["badpatch"].fail("")
+	r = l.reconcile(t, balloonDeficit(300), balloonCandidate("healthy"), balloonCandidate("badpatch"), balloonCandidate("other"))
+	if r.Inflated != 3 || l.Metrics().CurrentReclaimedBytes != 300<<20 {
+		t.Fatalf("old lifetime or failed PATCH poisoned retry: %+v, %+v", r, l.Metrics())
+	}
+	l.vms["healthy"].fail("PATCH")
+	l.vms["badpatch"].fail("PATCH")
+	err = l.DeflateOnPressureDrop(ctx)
+	if !worker.IsFCBalloonStatus(err, 500) || !strings.Contains(err.Error(), "healthy") || !strings.Contains(err.Error(), "badpatch") {
+		t.Fatalf("pressure-drop errors not joined: %v", err)
+	}
+	checkBalloonPatches(t, l.vms["other"], 100, 0)
+	if err := l.DeflateForWake(ctx, "healthy"); !worker.IsFCBalloonStatus(err, 500) {
+		t.Fatalf("wake error lost: %v", err)
+	}
+	if m := l.Metrics(); m.Errors != 6 || m.Deflations != 1 || m.BytesReturned != 100<<20 || m.CurrentReclaimedBytes != 200<<20 {
+		t.Fatalf("failed deflation changed target: %+v", m)
+	}
+}
+
+func TestBalloonReclaimConcurrentFences(t *testing.T) {
+	for _, action := range []string{"mark", "wake", "forget and reuse", "reconfigure", "mark during PATCH", "mark during sibling poll"} {
+		t.Run(action, func(t *testing.T) {
+			l := newBalloonLab(t, BalloonReclaimConfig{}, "vm", "sibling")
+			vm := l.vms["vm"]
+			blocked, method := vm, "GET"
+			candidates := []SandboxBalloonCandidate{balloonCandidate("vm")}
+			if action == "mark during PATCH" {
+				method = "PATCH"
+			} else if action == "mark during sibling poll" {
+				blocked = l.vms["sibling"]
+				candidates = append(candidates, balloonCandidate("sibling"))
+			}
+			arrived, release := blocked.pause(method)
+			defer release()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			type outcome struct {
+				report BalloonReconcileReport
+				err    error
+			}
+			done := make(chan outcome, 1)
+			go func() {
+				r, err := l.Reconcile(ctx, balloonDeficit(128), candidates)
+				done <- outcome{r, err}
+			}()
+			select {
+			case <-arrived:
+			case <-ctx.Done():
+				t.Fatal("request did not arrive")
+			}
+			var wantPatches []int64
+			wantAction := "skipped_active"
+			switch action {
+			case "mark", "mark during sibling poll":
+				l.MarkSandboxActive("vm", l.now())
+			case "mark during PATCH":
+				l.MarkSandboxActive("vm", l.now())
+				wantPatches = []int64{128, 0}
+			case "wake":
+				if err := l.DeflateForWake(ctx, "vm"); err != nil {
+					t.Fatal(err)
+				}
+				wantPatches = []int64{0}
+			case "forget and reuse", "reconfigure":
+				wantAction = "unchanged"
+				if action == "forget and reuse" {
+					l.ForgetSandbox("vm")
+					wantAction = "skipped_state"
+				}
+				if _, err := l.ConfigureSandboxDefault(ctx, "vm", 1024); err != nil {
+					t.Fatal(err)
+				}
+			}
+			release()
+			select {
+			case got := <-done:
+				if got.err != nil || got.report.Decisions[0].Action != wantAction {
+					t.Fatalf("stale reconciliation: %+v, %v", got.report, got.err)
+				}
+			case <-ctx.Done():
+				t.Fatal("reconcile did not finish")
+			}
+			checkBalloonPatches(t, vm, wantPatches...)
+			if vm.snapshot().stats.TargetMiB != 0 || (len(candidates) == 1 && l.Metrics().CurrentReclaimedBytes != 0) {
+				t.Fatalf("fenced target remained inflated: %+v", l.Metrics())
+			}
+		})
+	}
+}
+
+func TestBalloonReclaimConcurrentLifecycle(t *testing.T) {
+	const count = 12
+	var ids []string
+	var candidates []SandboxBalloonCandidate
+	for i := range count {
+		id := fmt.Sprintf("vm-%02d", i)
+		ids = append(ids, id)
+		candidates = append(candidates, balloonCandidate(id))
+	}
+	l := newBalloonLab(t, BalloonReclaimConfig{IdleDwellTime: time.Nanosecond, Cooldown: time.Nanosecond}, ids...)
+	ctx := t.Context()
+	l.reconcile(t, balloonDeficit(1200), candidates...)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for kind := range 10 {
+		wg.Go(func() {
+			<-start
+			for i := range 24 {
+				l.advance(time.Millisecond)
+				id := ids[(i+kind)%count]
+				var err error
+				switch kind {
+				case 0, 1, 2:
+					p := balloonDeficit(1200)
+					if (i+kind)%4 == 0 {
+						p.AvailableBytes, p.TargetFreeBytes = p.TotalBytes, 0
+					}
+					_, err = l.Reconcile(ctx, p, candidates)
+				case 3, 4:
+					err = l.DeflateForWake(ctx, id)
+				case 5:
+					err = l.DeflateOnPressureDrop(ctx)
+				case 6:
+					_, err = l.ConfigureSandboxDefault(ctx, id, 1024)
+				case 7:
+					l.MarkSandboxActive(id, l.now())
+				case 8:
+					l.ForgetSandbox(id)
+				case 9:
+					for range 100 {
+						m := l.Metrics()
+						if m.CurrentReclaimedBytes < 0 || m.CurrentReclaimedBytes > count*512<<20 {
+							t.Errorf("impossible live gauge: %+v", m)
+							return
+						}
+					}
+				}
+				if err != nil {
+					t.Errorf("concurrent operation %d on %s: %v", kind, id, err)
+					return
+				}
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	// Rediscover any still-running VM forgotten by the last iteration, then
+	// compare the gauge to the remote targets before and after a full drain.
+	l.advance(time.Second)
+	neutral := HostMemoryPressure{TotalBytes: 1000 << 20, AvailableBytes: 300 << 20}
+	l.reconcile(t, neutral, candidates...)
+	var total int64
+	var inflated uint64
+	for id, vm := range l.vms {
+		state := vm.snapshot()
+		if len(state.patches) == 0 || state.patches[0] != 100 {
+			t.Fatalf("missing initial pressure allocation for %s: %v", id, state.patches)
+		}
+		for _, target := range state.patches {
+			if target < 0 || target > 512 {
+				t.Errorf("unsafe PATCH on %s: %d", id, target)
+			}
+		}
+		total += state.stats.TargetMiB
+		if state.stats.TargetMiB > 0 {
+			inflated++
+		}
+	}
+	before := l.Metrics()
+	if before.CurrentReclaimedBytes != total<<20 || before.Errors != 0 || before.Inflations < count || before.BytesReclaimed < 1200<<20 {
+		t.Fatalf("metrics disagree with %d MiB on sockets: %+v", total, before)
+	}
+	if err := l.DeflateOnPressureDrop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	after := l.Metrics()
+	if after.CurrentReclaimedBytes != 0 || after.Deflations != before.Deflations+inflated || after.BytesReturned != before.BytesReturned+uint64(total)<<20 || after.Errors != 0 {
+		t.Fatalf("inconsistent final accounting: before=%+v after=%+v", before, after)
+	}
+	for id, vm := range l.vms {
+		if got := vm.snapshot().stats.TargetMiB; got != 0 {
+			t.Errorf("%s still inflated by %d MiB", id, got)
+		}
+	}
+}
