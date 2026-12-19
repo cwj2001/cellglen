@@ -1,10 +1,14 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"math"
 	"math/bits"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
 )
 
 const (
@@ -13,6 +17,72 @@ const (
 	maxSelectionHints         = 4096
 	selectionExpiryBatch      = 32
 )
+
+// A nil map leaves placement untouched. Compute scores once per request,
+// before either placement profile samples owners or retries a refusal.
+type labelScores map[*executionNode]int
+
+func (s *sandboxGateway) placementLabels(templateID string, selector *LabelSelector) (labelScores, error) {
+	if selector == nil {
+		return nil, nil
+	}
+	s.router.mu.RLock()
+	defer s.router.mu.RUnlock()
+	scores := make(labelScores)
+	candidates := 0
+	for _, n := range s.router.byID {
+		if _, ok := n.templateFor(templateID); !ok && n.capabilityObserved {
+			continue
+		}
+		candidates++
+		labels := s.cfg.NodeLabels[n.config.ID]
+		if selector.Matches(labels) {
+			scores[n] = selector.PreferenceScore(labels)
+		}
+	}
+	if len(scores) == 0 {
+		return nil, &PlacementLabelRefusalError{Reason: LabelPlacementRefusalReason, CandidateCount: candidates, Selector: *selector}
+	}
+	return scores, nil
+}
+
+func (scores labelScores) allows(n *executionNode) bool {
+	_, ok := scores[n]
+	return scores == nil || ok
+}
+
+func (d *executionRouter) nodePressure(n *executionNode, base uint64, now time.Time) uint64 {
+	if d.burst != nil {
+		return ComposeBps(base, d.burst.BurstPenaltyBps(n.config.ID, now))
+	}
+	return base
+}
+
+func (d *executionRouter) betterSelection(n, best *executionNode, labels labelScores, now time.Time) bool {
+	if best == nil {
+		return true
+	}
+	if labels[n] != labels[best] {
+		return labels[n] > labels[best]
+	}
+	if d.burst != nil {
+		pressure := func(node *executionNode) uint64 {
+			base := pressureBasisPoints(int64(node.outstanding), int64(max(1, node.config.MaxInstances)))
+			return d.nodePressure(node, base, now)
+		}
+		if a, b := pressure(n), pressure(best); a != b {
+			return a < b
+		}
+	}
+	return n.outstanding < best.outstanding
+}
+
+func (d *executionRouter) createOnNode(ctx context.Context, id string, service nodeagent.Service, command nodeagent.CreateRequest) (core.Instance, error) {
+	if d.burst != nil {
+		defer d.burst.Acquire(id, time.Now())()
+	}
+	return service.Create(ctx, command)
+}
 
 type selectionDemand struct {
 	cpuMilli, memoryBytes, diskBytes, inodes int64

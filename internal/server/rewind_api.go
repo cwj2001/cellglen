@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 )
 
@@ -37,6 +38,7 @@ type RewindAPI struct {
 	svc                 RewindService
 	auth                RewindAuthorizer
 	optionalContentType bool
+	management          bool
 }
 
 type RewindAPIOption func(*RewindAPI)
@@ -56,9 +58,13 @@ func NewRewindAPI(svc RewindService, auth RewindAuthorizer, opts ...RewindAPIOpt
 }
 
 func (api *RewindAPI) Register(mux *http.ServeMux) {
-	mux.HandleFunc("POST /v2/sandboxes/{id}/checkpoints/step", api.CreateStepCheckpoint)
-	mux.HandleFunc("GET /v2/sandboxes/{id}/checkpoints/steps", api.ListStepCheckpoints)
-	mux.HandleFunc("POST /v2/sandboxes/{id}/rewind", api.RewindSandbox)
+	registerRewindHandlers(mux, api.CreateStepCheckpoint, api.ListStepCheckpoints, api.RewindSandbox)
+}
+
+func registerRewindHandlers(mux *http.ServeMux, capture, list, rewind http.HandlerFunc) {
+	mux.HandleFunc("POST /v2/sandboxes/{id}/checkpoints/step", capture)
+	mux.HandleFunc("GET /v2/sandboxes/{id}/checkpoints/steps", list)
+	mux.HandleFunc("POST /v2/sandboxes/{id}/rewind", rewind)
 }
 
 func (api *RewindAPI) rewindAuthorize(w http.ResponseWriter, r *http.Request) (nodeagent.SandboxIdentity, bool) {
@@ -92,6 +98,9 @@ func (api *RewindAPI) rewindDecode(w http.ResponseWriter, r *http.Request, body 
 		if err != nil || mediaType != "application/json" {
 			return false
 		}
+	}
+	if api.management {
+		return managementjson.Decode(w, r, body, rewindBodyLimit) == nil
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, rewindBodyLimit)
 	decoder := json.NewDecoder(r.Body)

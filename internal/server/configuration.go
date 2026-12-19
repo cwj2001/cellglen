@@ -15,6 +15,9 @@ import (
 func configurationRouter(cfg Config) *executionRouter {
 	d := newExecutionRouter(time.Duration(cfg.NodeLeaseSeconds) * time.Second)
 	d.placementProfile = cfg.PlacementProfile
+	if cfg.BurstPressure != nil {
+		d.burst = NewBurstPressureTracker(*cfg.BurstPressure)
+	}
 	d.cluster = cfg.ClusterID
 	d.defaultProfile = imagespec.Profile{CPUCount: cfg.Worker.CPUCount, MemoryMB: cfg.Worker.MemoryMB, DiskSizeMB: cfg.Worker.DiskSizeMB}
 	return d

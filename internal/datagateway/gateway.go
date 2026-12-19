@@ -16,12 +16,13 @@ import (
 // Gateway owns only data transports and an immutable directory. New does not
 // contact any node, controller or database; node authorization is always live.
 type Gateway struct {
-	listen    string
-	tls       *tls.Config
-	handler   http.Handler
-	byTag     map[string]*nodeagent.DataClient
-	clients   []*nodeagent.DataClient
-	closeOnce sync.Once
+	listen        string
+	tls           *tls.Config
+	handler       http.Handler
+	byTag         map[string]*nodeagent.DataClient
+	clients       []*nodeagent.DataClient
+	closeOnce     sync.Once
+	revokeTunnels context.CancelFunc
 }
 
 func New(cfg Config) (_ *Gateway, err error) {
@@ -54,9 +55,13 @@ func New(cfg Config) (_ *Gateway, err error) {
 		}
 		g.byTag[tag] = client
 	}
-	data := NewHandlerWithOptions(g.resolve, HandlerOptions{SandboxDomain: cfg.SandboxDomain, PublicAppPorts: cfg.PublicAppPorts})
+	data := NewHandlerWithOptions(g.resolve, HandlerOptions{
+		SandboxDomain: cfg.SandboxDomain, PublicAppPorts: cfg.PublicAppPorts,
+		MaxConcurrentTCPTunnels: cfg.MaxConcurrentTCPTunnels,
+	})
+	data.tunnelCtx, g.revokeTunnels = context.WithCancel(context.Background())
 	g.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if guestproxy.HasSelection(r) || cfg.SandboxDomain != "" && guestproxy.HasHostSelection(r, cfg.SandboxDomain) {
+		if guestproxy.HasSelection(r) || guestproxy.HasHostSelection(r, cfg.SandboxDomain) || guestproxy.IsTCPTunnelUpgrade(r) {
 			data.ServeHTTP(w, r)
 			return
 		}
@@ -84,6 +89,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) { g.handler.
 // server first so active streams receive normal shutdown/cancellation semantics.
 func (g *Gateway) Close() error {
 	g.closeOnce.Do(func() {
+		if g.revokeTunnels != nil {
+			g.revokeTunnels()
+		}
 		for _, client := range g.clients {
 			client.Close()
 		}

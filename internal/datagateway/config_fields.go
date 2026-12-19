@@ -18,6 +18,9 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	if _, _, err := net.SplitHostPort(cfg.Listen); err != nil {
 		return cfg, errors.New("gateway listen must be host:port")
 	}
+	if cfg.MaxConcurrentTCPTunnels < 0 {
+		return cfg, errors.New("maxConcurrentTCPTunnels must not be negative")
+	}
 	var err error
 	cfg.SandboxDomain, err = guestproxy.NormalizeSandboxDomain(cfg.SandboxDomain)
 	if err != nil {

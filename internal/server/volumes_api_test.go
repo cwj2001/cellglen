@@ -1,0 +1,111 @@
+package server
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/cwj2001/cellglen/internal/volumes"
+)
+
+func TestVolumesAPI(t *testing.T) {
+	const key = "volumes-key"
+	ctx := t.Context()
+	cfg := Config{DataDir: filepath.Join(t.TempDir(), "data"), ManagementBodyTimeoutSeconds: 2}
+	start := func() (*Server, *httptest.Server) {
+		t.Helper()
+		policy, err := openClusterPolicy(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, cancel := context.WithCancel(ctx)
+		app := &Server{sandboxGateway: &sandboxGateway{cfg: cfg, apiKeyHash: sha256.Sum256([]byte(key))}, policy: policy, cancel: cancel, observeDone: make(chan struct{})}
+		close(app.observeDone)
+		t.Cleanup(func() { app.Close() })
+		app.volumes, err = openVolumes(ctx, &cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(app.routes())
+		t.Cleanup(srv.Close)
+		return app, srv
+	}
+	app, srv := start()
+	call := func(auth, method, suffix, body string, want int) []byte {
+		t.Helper()
+		resp, data := doE2BReq(t, srv, auth, method, "/v2/volumes"+suffix, body)
+		if resp.StatusCode != want {
+			t.Fatalf("%s %s: got %d want %d: %s", method, suffix, resp.StatusCode, want, data)
+		}
+		return data
+	}
+	call(key, "GET", "", "", 404)
+	call(key, "POST", "", `{}`, 404)
+	for _, name := range []string{"volumes", "volumes.sqlite"} {
+		if _, err := os.Stat(filepath.Join(cfg.DataDir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("disabled feature opened %s: %v", name, err)
+		}
+	}
+	srv.Close()
+	if err := app.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Volumes = &VolumesConfig{Enabled: true}
+	app, srv = start()
+	for _, tc := range []struct{ method, path string }{{"GET", ""}, {"POST", ""}, {"GET", "/one"}, {"DELETE", "/one"}} {
+		call("", tc.method, tc.path, "", 401)
+	}
+	call(key, "POST", "", `{"name":"one","sizeMiB":8,"mountPath":"/home"}`, 400)
+	const spec = `{"id":"one","name":"cache","sizeMiB":8,"mountPath":"/data","labels":{"team":"a+b"}}`
+	var vol volumes.Volume
+	if err := json.Unmarshal(call(key, "POST", "", spec, 201), &vol); err != nil || vol.ID != "one" || vol.MountPath != "/data" || vol.Revision != 1 {
+		t.Fatalf("create: %+v %v", vol, err)
+	}
+	image := filepath.Join(cfg.DataDir, "volumes", "one", "image.ext4")
+	if file, err := os.Stat(image); err != nil || file.Size() != 8<<20 {
+		t.Fatalf("missing local image: %v", err)
+	}
+	call(key, "POST", "", spec, 409)
+	call(key, "POST", "", `{"name":"second","sizeMiB":8,"labels":{"team":"a+b"}}`, 201)
+	call(key, "POST", "", `{"name":"other","sizeMiB":8}`, 201)
+	for _, suffix := range []string{"?limit=501", "?limit=bad", "?state=unknown", "?cursor=bad", "?label=bad"} {
+		call(key, "GET", suffix, "", 400)
+	}
+	const filter = "?label=team%3Da%2Bb&state=available&limit=1"
+	var first, second volumes.ListResult
+	if err := json.Unmarshal(call(key, "GET", filter, "", 200), &first); err != nil || len(first.Volumes) != 1 || first.Volumes[0].ID != "one" || first.NextCursor == "" {
+		t.Fatalf("first page: %+v %v", first, err)
+	}
+	if err := json.Unmarshal(call(key, "GET", filter+"&cursor="+first.NextCursor, "", 200), &second); err != nil || len(second.Volumes) != 1 || second.Volumes[0].Name != "second" || second.NextCursor != "" {
+		t.Fatalf("filtered continuation: %+v %v", second, err)
+	}
+	srv.Close()
+	if err := app.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.volumes.manager.Get(ctx, "one"); err == nil {
+		t.Fatal("volume store still open after Server.Close")
+	}
+	app, srv = start()
+	if err := json.Unmarshal(call(key, "GET", "/one", "", 200), &vol); err != nil || vol.Name != "cache" || vol.Labels["team"] != "a+b" {
+		t.Fatalf("restart lost volume: %+v %v", vol, err)
+	}
+	call(key, "DELETE", "/one?expectedRevision=invalid", "", 400)
+	call(key, "DELETE", "/one?expectedRevision=2", "", 409)
+	call(key, "DELETE", "/one?expectedRevision=1", "", 204)
+	if _, err := os.Stat(image); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("image still present: %v", err)
+	}
+	call(key, "GET", "/one", "", 404)
+	call(key, "DELETE", "/one", "", 404)
+	id := second.Volumes[0].ID
+	if _, _, err := app.volumes.manager.Attach(ctx, volumes.AttachSpec{VolumeID: id, SandboxID: "box", NodeID: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	call(key, "DELETE", "/"+id, "", 409)
+}

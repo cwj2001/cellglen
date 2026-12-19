@@ -49,6 +49,9 @@ func (s *Server) observeNodes(ctx context.Context) {
 				}
 			}
 			sweep.Wait()
+			if s.router.burst != nil {
+				s.router.burst.EvictIdle(time.Now())
+			}
 		}
 	}
 }

@@ -193,6 +193,16 @@ controller:
     nodeLeaseSeconds: 15
     # Optional: "" (default) or "capacity-v1" (CPU/RAM/disk-aware placement, <= 64 nodes).
     placementProfile: ""
+    # Node ID -> labels for sandbox nodeSelector matching.
+    nodeLabels: {}
+    # null disables each engine; {} uses its defaults. Durations are nanoseconds.
+    burstPressure: null
+    writeGuard: null
+    # Requires one controller replica and a shared checkpointStore. Only list
+    # drained, externally fenced node IDs and exact incarnations in fencedIncarnations.
+    nodeFailover: null
+    # Also requires X-CellGlen-Phase-Trace: 1 on the management request.
+    phaseTrace: false
     # Optional override of cluster.sandboxDomain (empty inherits cluster.sandboxDomain).
     sandboxDomain: ""
     # Optional override of cluster.publicAppPorts (empty inherits cluster.publicAppPorts).

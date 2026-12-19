@@ -516,6 +516,8 @@ class HelmChartValidationTests(unittest.TestCase):
             ("short apiKeySha256", {"controller": {"apiKeySha256": "deadbeef"}}),
             ("invalid memoryPolicy", {"nodeAgent": {"nodeResources": {"memoryPolicy": "unlimited"}}}),
             ("invalid placementProfile", {"controller": {"config": {"placementProfile": "round-robin"}}}),
+            ("replicated in-memory failover", {"controller": {"config": {"nodeFailover": {}}, "checkpointStore": {"enabled": True}}}),
+            ("failover without checkpoints", {"controller": {"replicas": 1, "config": {"nodeFailover": {}}}}),
             ("nodeLeaseSeconds out of range", {"controller": {"config": {"nodeLeaseSeconds": 2}}}),
         ]
         for label, bad_override in invalid_cases:
@@ -555,6 +557,10 @@ class HelmChartValidationTests(unittest.TestCase):
         self.assertFalse(any(kind == "Ingress" for kind, _ in kinds))
         self.assertFalse(any(kind == "ServiceMonitor" for kind, _ in kinds))
         self.assertFalse(any(kind == "NetworkPolicy" for kind, _ in kinds))
+
+        controller = self.extract_configmap_json(docs, "-controller-config", "controller.json")
+        for field in ("nodeLabels", "burstPressure", "writeGuard", "nodeFailover", "phaseTrace"):
+            self.assertNotIn(field, controller)
 
         # Controller probes, replicas, security context, CLI args, vault key env.
         ctrl_dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "cellglen-controller")
@@ -773,8 +779,14 @@ class HelmChartValidationTests(unittest.TestCase):
             },
             "controller": {
                 "apiKeySha256": sha256_valid,
+                "replicas": 1,
                 "config": {
                     "placementProfile": "capacity-v1",
+                    "nodeLabels": {"node-a": {"zone": "east"}},
+                    "burstPressure": {},
+                    "writeGuard": {"maxConcurrentWrites": 4},
+                    "nodeFailover": {"maxConcurrentRelocations": 2},
+                    "phaseTrace": True,
                 },
                 "checkpointStore": {
                     "enabled": True,
@@ -832,6 +844,11 @@ class HelmChartValidationTests(unittest.TestCase):
         ctrl_cfg = self.extract_configmap_json(docs, "-controller-config", "controller.json")
         gw_cfg = self.extract_configmap_json(docs, "-gateway-config", "gateway.json")
         na_cfg = self.extract_configmap_json(docs, "-node-agent-config", "node.json")
+
+        for key, value in rich_overrides["controller"]["config"].items():
+            self.assertEqual(ctrl_cfg[key], value)
+        controller = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "cellglen-controller")
+        self.assertEqual(controller["spec"]["strategy"]["type"], "Recreate")
 
         server_fields = parse_go_struct_json_fields(ROOT / "internal/server/config.go", "Config")
         gateway_fields = parse_go_struct_json_fields(ROOT / "internal/datagateway/config.go", "Config")

@@ -89,6 +89,17 @@ func IsTCPTunnelUpgrade(r *http.Request) bool {
 // ValidateTCPTunnelRequest requires a token even for selection before a live
 // binding is available. Check credentials before disclosing the allowed ports.
 func ValidateTCPTunnelRequest(r *http.Request, policy TCPTunnelPolicy) (TCPTunnelRequest, *Error) {
+	req, problem := selectTCPTunnel(r, policy)
+	if problem != nil {
+		return TCPTunnelRequest{}, problem
+	}
+	if !policy.AllowsPort(req.TCPPort) {
+		return TCPTunnelRequest{}, &Error{http.StatusForbidden, "sandbox TCP port is not exposed"}
+	}
+	return req, nil
+}
+
+func selectTCPTunnel(r *http.Request, policy TCPTunnelPolicy) (TCPTunnelRequest, *Error) {
 	if r == nil {
 		return TCPTunnelRequest{}, &Error{http.StatusForbidden, "missing sandbox TCP upgrade request"}
 	}
@@ -125,7 +136,7 @@ func ValidateTCPTunnelRequest(r *http.Request, policy TCPTunnelPolicy) (TCPTunne
 	if i := policy.Instance; i != nil && (i.ID != id || !MatchToken(i.AccessToken, token)) {
 		return TCPTunnelRequest{}, invalidCredentials()
 	}
-	if !policy.AllowsPort(uint16(port)) {
+	if port == 0 || port == core.EnvdPort {
 		return TCPTunnelRequest{}, &Error{http.StatusForbidden, "sandbox TCP port is not exposed"}
 	}
 	return TCPTunnelRequest{ID: id, Token: token, TCPPort: uint16(port), Method: r.Method}, nil
@@ -219,11 +230,14 @@ func ServeTCPTunnel(ctx context.Context, w http.ResponseWriter, r *http.Request,
 			// Pipelined tunnel bytes are not another HTTP request.
 			w.Header().Set("Connection", "close")
 		}
-		w.WriteHeader(problem.Status)
-		_ = json.NewEncoder(w).Encode(struct {
+		body, _ := json.Marshal(struct {
 			Code    int    `json:"code"`
 			Message string `json:"message"`
 		}{problem.Status, problem.Message})
+		body = append(body, '\n')
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		w.WriteHeader(problem.Status)
+		_, _ = w.Write(body)
 		return TCPTunnelStats{CloseReason: reason}, problem
 	}
 	req, problem := ValidateTCPTunnelRequest(r, opts.Policy)

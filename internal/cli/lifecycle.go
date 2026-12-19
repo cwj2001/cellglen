@@ -47,6 +47,7 @@ type createRequest struct {
 	StorageBindingID string            `json:"storageBindingID,omitempty"`
 	Timeout          int               `json:"timeout,omitempty"`
 	AutoPause        *bool             `json:"autoPause,omitempty"`
+	TCPPorts         []uint16          `json:"tcpPorts,omitempty"`
 	Metadata         map[string]string `json:"metadata,omitempty"`
 	EnvVars          map[string]string `json:"envVars,omitempty"`
 	Internet         json.RawMessage   `json:"allow_internet_access,omitempty"`

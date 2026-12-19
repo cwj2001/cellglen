@@ -43,12 +43,15 @@ type ObservedNodeHealth struct {
 }
 
 type FailoverSandbox struct {
-	SandboxID            string
-	SourceNodeID         string
-	TemplateID           string
-	RequiredLabels       map[string]string
-	PinnedCheckpointID   string
-	PinnedManifestSHA256 string
+	SandboxID             string
+	SourceNodeID          string
+	TemplateID            string
+	RequiredLabels        map[string]string
+	PinnedCheckpointID    string
+	PinnedManifestVersion int
+	PinnedManifestSHA256  string
+	// A previous restore may have reached this receiver without an ACK.
+	PendingReplacementID string
 	CheckpointPinned     bool
 	Metadata             map[string]string
 }
@@ -252,19 +255,22 @@ func (m *FailoverMetrics) WritePrometheus(w io.Writer) error {
 }
 
 type NodeFailoverConfig struct {
-	ControllerID             string
-	DeadNodeGracePeriod      time.Duration
-	LeaseTTL                 time.Duration
-	MaxConcurrentRelocations int
-	PollInterval             time.Duration
-	RetryBaseBackoff         time.Duration
-	RetryMaxBackoff          time.Duration
-	LeaseReleaseTimeout      time.Duration
-	Now                      func() time.Time
-	Observer                 NodeHealthObserver
-	Leases                   FailoverLeaseStore
-	Selector                 RelocationTargetSelector
-	Relocator                CheckpointRelocator
+	ControllerID             string        `json:"controllerId,omitempty"`
+	DeadNodeGracePeriod      time.Duration `json:"deadNodeGracePeriod,omitempty"`
+	LeaseTTL                 time.Duration `json:"leaseTTL,omitempty"`
+	MaxConcurrentRelocations int           `json:"maxConcurrentRelocations,omitempty"`
+	PollInterval             time.Duration `json:"pollInterval,omitempty"`
+	RetryBaseBackoff         time.Duration `json:"retryBaseBackoff,omitempty"`
+	RetryMaxBackoff          time.Duration `json:"retryMaxBackoff,omitempty"`
+	LeaseReleaseTimeout      time.Duration `json:"leaseReleaseTimeout,omitempty"`
+	// Operator confirmation of out-of-band fencing, keyed by node ID.
+	// A missed heartbeat or a drain alone is never evidence of fencing.
+	FencedIncarnations map[string]string        `json:"fencedIncarnations,omitempty"`
+	Now                func() time.Time         `json:"-"`
+	Observer           NodeHealthObserver       `json:"-"`
+	Leases             FailoverLeaseStore       `json:"-"`
+	Selector           RelocationTargetSelector `json:"-"`
+	Relocator          CheckpointRelocator      `json:"-"`
 }
 
 type relocationBackoff struct {

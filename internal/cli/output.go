@@ -67,6 +67,8 @@ func renderTableData(out io.Writer, command string, data any) (bool, error) {
 		return renderSandboxListTable(out, data)
 	case "snapshot list":
 		return renderSnapshotListTable(out, data)
+	case "volumes create", "volumes list", "volumes get":
+		return renderVolumesTable(out, data)
 	case "checkpoint list":
 		return renderCheckpointListTable(out, data)
 	case "checkpoint gc":

@@ -191,6 +191,18 @@
     },
     "controller": {
       "type": "object",
+      "if": {
+        "required": ["config"],
+        "properties": {
+          "config": { "required": ["nodeFailover"], "properties": { "nodeFailover": { "type": "object" } } }
+        }
+      },
+      "then": {
+        "properties": {
+          "replicas": { "const": 1 },
+          "checkpointStore": { "properties": { "enabled": { "const": true } } }
+        }
+      },
       "properties": {
         "enabled": { "type": "boolean" },
         "replicas": { "type": "integer", "minimum": 1 },
@@ -250,6 +262,14 @@
             "portMax": { "$ref": "#/definitions/legacyHostPort" },
             "nodeLeaseSeconds": { "type": "integer", "minimum": 3, "maximum": 300 },
             "placementProfile": { "type": "string", "enum": ["", "capacity-v1"] },
+            "nodeLabels": {
+              "type": "object",
+              "additionalProperties": { "type": "object", "maxProperties": 32, "additionalProperties": { "type": "string" } }
+            },
+            "burstPressure": { "type": ["object", "null"] },
+            "writeGuard": { "type": ["object", "null"] },
+            "nodeFailover": { "type": ["object", "null"] },
+            "phaseTrace": { "type": "boolean" },
             "sandboxDomain": { "type": "string", "maxLength": 253 },
             "publicAppPorts": { "$ref": "#/definitions/guestPortList" },
             "defaultStorageMode": { "type": "string", "enum": ["", "none"] },

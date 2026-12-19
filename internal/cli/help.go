@@ -26,6 +26,7 @@ Sandboxes & Templates:
   file              Read, write, list, and manage files inside a sandbox
   snapshot          Create, inspect, restore, and delete local snapshots
   checkpoint        Manage and restore shared checkpoints
+  volumes           Create, list, inspect, and delete writable volumes
 
 Operations & Diagnostics:
   node              List nodes, inspect policy, and drain or ready worker nodes
@@ -940,6 +941,8 @@ func helpTextForCommand(cmd []string, advanced bool) string {
 			return nodeHelp
 		}
 		return nodePrimaryHelp
+	case "volumes":
+		return volumesHelp
 	case "secret":
 		return secretPrimaryHelp
 	case "egress":

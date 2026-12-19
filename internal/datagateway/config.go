@@ -14,14 +14,15 @@ import (
 // Config is a trusted, immutable owner directory. It contains no management,
 // database, placement, worker, or guest storage configuration.
 type Config struct {
-	Listen          string             `json:"listen"`
-	SandboxDomain   string             `json:"sandboxDomain,omitempty"`
-	PublicAppPorts  []int              `json:"publicAppPorts,omitempty"`
-	PublicTLS       PublicTLS          `json:"publicTls"`
-	ClusterID       string             `json:"clusterId"`
-	GatewayIdentity string             `json:"gatewayIdentity"`
-	TLS             nodeagent.TLSFiles `json:"tls"`
-	Nodes           []Node             `json:"nodes"`
+	Listen                  string             `json:"listen"`
+	SandboxDomain           string             `json:"sandboxDomain,omitempty"`
+	PublicAppPorts          []int              `json:"publicAppPorts,omitempty"`
+	MaxConcurrentTCPTunnels int                `json:"maxConcurrentTCPTunnels,omitempty"`
+	PublicTLS               PublicTLS          `json:"publicTls"`
+	ClusterID               string             `json:"clusterId"`
+	GatewayIdentity         string             `json:"gatewayIdentity"`
+	TLS                     nodeagent.TLSFiles `json:"tls"`
+	Nodes                   []Node             `json:"nodes"`
 }
 
 type PublicTLS struct {
