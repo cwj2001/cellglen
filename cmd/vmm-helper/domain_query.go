@@ -286,6 +286,13 @@ func (h *authority) handleDomainDNS(ctx context.Context, id string, slot int, re
 		leaseDeps: domainLeaseDeps{
 			saveState: h.save,
 			runNFT: func(runCtx context.Context, script string) error {
+				native, err := useNFTNetlink()
+				if err != nil {
+					return err
+				}
+				if native {
+					return applyDomainLeaseScriptNetlink(runCtx, script)
+				}
 				c := exec.CommandContext(runCtx, "nft", "-f", "-")
 				c.Stdin = strings.NewReader(script)
 				out, err := c.CombinedOutput()

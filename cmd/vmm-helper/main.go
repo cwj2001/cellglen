@@ -82,12 +82,16 @@ type netOps struct {
 	hostAddresses       func() ([]netip.Addr, error)
 }
 
-func (h *authority) hostNFT(script string) error {
+func (h *authority) hostNFT(native bool, scriptForCLI func() string, applyNetlink func() error) error {
 	return h.withHostNFTLock(unix.LOCK_EX, func() error {
 		if h.netOps != nil && h.netOps.runHostNFT != nil {
+			script := scriptForCLI()
 			return h.netOps.runHostNFT(script)
 		}
-		return nft(script)
+		if native {
+			return applyNetlink()
+		}
+		return nft(scriptForCLI())
 	})
 }
 
@@ -323,7 +327,7 @@ func (h *authority) configureSlotNS(n int, warm bool, host, peer string, vmUID i
 				return err
 			}
 		}
-		return nft(script)
+		return applyNamespaceScript(script)
 	})
 }
 
@@ -335,6 +339,10 @@ func (h *authority) enableRouteLocalnet(n int) error {
 }
 
 func (h *authority) down(id string, n int) error {
+	native, err := useNFTNetlink()
+	if err != nil {
+		return err
+	}
 	s, err := h.recordFor(id, n)
 	if err != nil {
 		return err
@@ -368,7 +376,10 @@ func (h *authority) down(id string, n int) error {
 			return err
 		}
 	}
-	if err = h.hostNFT(hostDownNFTScript(n, veth(n))); err != nil {
+	if err = h.hostNFT(native,
+		func() string { return hostDownNFTScript(n, veth(n)) },
+		func() error { return applyHostDownNetlink(n, veth(n)) },
+	); err != nil {
 		return err
 	}
 	if err = h.unlinkSlotState(n); err != nil || h.teardown == nil {
@@ -466,6 +477,10 @@ func (h *authority) claimWarmSlot(n int) (warmEntry, bool, error) {
 }
 
 func (h *authority) up(id string, n int, published []uint16, input firecracker.NetworkPlan, out io.Writer) (err error) {
+	native, err := useNFTNetlink()
+	if err != nil {
+		return err
+	}
 	host, peer, err := addresses(n)
 	if err != nil {
 		return err
@@ -563,7 +578,10 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 			return err
 		}
 	}
-	if err = h.hostNFT(hostUpNFTScript(n, veth(n), host, locals)); err != nil {
+	if err = h.hostNFT(native,
+		func() string { return hostUpNFTScript(n, veth(n), host, locals) },
+		func() error { return applyHostUpNetlink(n, veth(n), host, locals) },
+	); err != nil {
 		return err
 	}
 	dev, ino, err := h.netnsIdentity(n)
@@ -643,7 +661,7 @@ func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, o
 	}
 	ns := namespace(n)
 	if err := inNetworkNamespace(ns, func() error {
-		return nft(script)
+		return applyNamespaceScript(script)
 	}); err != nil {
 		return err
 	}
