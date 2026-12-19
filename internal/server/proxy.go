@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/cwj2001/cellglen/internal/datagateway"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
 )
 
 func (s *sandboxGateway) resolveDataTarget(id string) (datagateway.DataTarget, error) {
@@ -14,8 +15,19 @@ func (s *sandboxGateway) resolveDataTarget(id string) (datagateway.DataTarget, e
 	return s.wakeableDataTarget(node), nil
 }
 
+func (s *sandboxGateway) isDataRequest(r *http.Request) bool {
+	return guestproxy.HasSelection(r) || guestproxy.HasHostSelection(r, s.cfg.SandboxDomain)
+}
+
 func (s *sandboxGateway) initDataHandler() *datagateway.Handler {
-	h := datagateway.NewHandler(s.resolveDataTarget)
+	var h datagateway.Handler
+	if s.cfg.SandboxDomain != "" || len(s.cfg.PublicAppPorts) != 0 {
+		h = datagateway.NewHandlerWithOptions(s.resolveDataTarget, datagateway.HandlerOptions{
+			SandboxDomain: s.cfg.SandboxDomain, PublicAppPorts: s.cfg.PublicAppPorts,
+		})
+	} else {
+		h = datagateway.NewHandler(s.resolveDataTarget)
+	}
 	if s.dataHandler.CompareAndSwap(nil, &h) {
 		return &h
 	}

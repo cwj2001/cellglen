@@ -10,6 +10,7 @@ import (
 	"net/http/httputil"
 	"net/textproto"
 	"net/url"
+	"strings"
 	"sync"
 
 	"github.com/cwj2001/cellglen/internal/core"
@@ -47,6 +48,7 @@ var strippedGatewayHeaders = [...]string{
 	textproto.CanonicalMIMEHeaderKey(nodeagent.HeaderIncarnation),
 	textproto.CanonicalMIMEHeaderKey(nodeagent.HeaderGeneration),
 	textproto.CanonicalMIMEHeaderKey(nodeagent.HeaderClusterID),
+	textproto.CanonicalMIMEHeaderKey(nodeagent.HeaderPublicApp),
 }
 
 var sharedProxy = httputil.ReverseProxy{
@@ -68,7 +70,6 @@ type proxyState struct {
 	in        *http.Request
 	target    url.URL
 	transport http.RoundTripper
-	selection guestproxy.Request
 	binding   guestproxy.OutboundBinding
 }
 
@@ -87,15 +88,49 @@ func (s *proxyState) Value(key any) any {
 // there is no response buffering, lifecycle timeout, or management fallback.
 func NewHandler(resolve Resolver) Handler { return Handler{resolve: resolve} }
 
-type Handler struct{ resolve Resolver }
+type HandlerOptions struct {
+	SandboxDomain  string
+	PublicAppPorts []int
+}
+
+type Handler struct {
+	resolve        Resolver
+	sandboxDomain  string
+	publicAppPorts []int
+	invalid        bool
+}
+
+// NewHandlerWithOptions snapshots the routing policy. Config loaders report
+// validation errors; a malformed direct construction must not enable access.
+func NewHandlerWithOptions(resolve Resolver, opts HandlerOptions) Handler {
+	domain, domainErr := guestproxy.NormalizeSandboxDomain(opts.SandboxDomain)
+	ports, portsErr := guestproxy.NormalizePublicAppPorts(opts.PublicAppPorts)
+	return Handler{resolve: resolve, sandboxDomain: domain, publicAppPorts: ports, invalid: domainErr != nil || portsErr != nil}
+}
 
 func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	validated, policyErr := guestproxy.InspectValidated(r, r.URL.EscapedPath())
+	if h.invalid {
+		reject(w, http.StatusServiceUnavailable, "invalid gateway configuration")
+		return
+	}
+	var validated guestproxy.ValidatedRequest
+	var policyErr *guestproxy.Error
+	if h.sandboxDomain == "" && len(h.publicAppPorts) == 0 {
+		validated, policyErr = guestproxy.InspectValidated(r, r.URL.EscapedPath())
+	} else {
+		validated, policyErr = guestproxy.InspectValidatedWithOptions(r, r.URL.EscapedPath(), guestproxy.InspectOptions{
+			SandboxDomain: h.sandboxDomain, PublicAppPorts: h.publicAppPorts,
+		})
+	}
 	if policyErr != nil {
 		reject(w, policyErr.Status, policyErr.Message)
 		return
 	}
 	selection := validated.Request()
+	if selection.WebSocket && r.ProtoMajor != 1 {
+		reject(w, http.StatusUpgradeRequired, "websocket upgrade requires HTTP/1.1")
+		return
+	}
 	node, err := h.resolve(selection.ID)
 	if err != nil {
 		reject(w, http.StatusUnauthorized, "invalid sandbox credentials")
@@ -108,7 +143,11 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r, finishStream := guestproxy.BindStreamIO(w, r)
 	defer finishStream()
 	targetCtx := r.Context()
-	if r.Method == http.MethodGet && selection.GuestPort == core.EnvdPort && selection.Path == "/health" {
+	if selection.SignedFile != nil {
+		targetCtx = guestproxy.WithSignedFileAuth(targetCtx, *selection.SignedFile)
+	} else if selection.PublicApp {
+		targetCtx = guestproxy.WithPublicAppAccess(targetCtx)
+	} else if r.Method == http.MethodGet && selection.GuestPort == core.EnvdPort && selection.Path == "/health" {
 		targetCtx = guestproxy.WithEnvdHealthProbe(targetCtx)
 	}
 	target, transport, err := node.DataTarget(targetCtx, selection.ID, selection.Token, selection.GuestPort)
@@ -117,19 +156,19 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		targetError(w, err)
 		return
 	}
-	state := &proxyState{
-		Context: r.Context(), w: w, in: r,
-		target: target, transport: transport, selection: selection,
+	if selection.WebSocket {
+		w = guestproxy.BindUpgradeWriter(r.Context(), w)
 	}
-	if target.Path == "" {
-		state.binding = guestproxy.NewOutboundBinding(validated)
+	state := &proxyState{
+		Context: targetCtx, w: w, in: r,
+		target: target, transport: transport, binding: guestproxy.NewOutboundBinding(validated),
 	}
 	sharedProxy.ServeHTTP(w, r.WithContext(state))
 }
 
 func rewriteProxyRequest(request *httputil.ProxyRequest) {
 	state := request.In.Context().Value(proxyStateKey{}).(*proxyState)
-	target, selection := state.target, state.selection
+	target, selection := state.target, state.binding.Request()
 	request.SetURL(&target)
 	out := request.Out
 	if target.Path == "" {
@@ -145,10 +184,10 @@ func rewriteProxyRequest(request *httputil.ProxyRequest) {
 	out.URL.RawQuery = request.In.URL.RawQuery
 	out.URL.ForceQuery = request.In.URL.ForceQuery
 	out.Host = target.Host
-	for _, key := range strippedGatewayHeaders[:] {
-		delete(out.Header, key)
-	}
-	if cur := out.Header["X-Access-Token"]; len(cur) != 1 || cur[0] != selection.Token {
+	guestproxy.StripPrivateHeaders(out.Header, strippedGatewayHeaders[:])
+	if selection.GuestPort != core.EnvdPort || selection.SignedFile != nil {
+		delete(out.Header, "X-Access-Token")
+	} else if cur := out.Header["X-Access-Token"]; len(cur) != 1 || cur[0] != selection.Token {
 		out.Header["X-Access-Token"] = []string{selection.Token}
 	}
 	guestproxy.PrepareStreamRequest(out)
@@ -170,6 +209,9 @@ func (proxyDispatchTransport) RoundTrip(r *http.Request) (*http.Response, error)
 
 func modifyProxyResponse(response *http.Response) error {
 	state := response.Request.Context().Value(proxyStateKey{}).(*proxyState)
+	if response.StatusCode == http.StatusSwitchingProtocols && (!state.binding.Request().WebSocket || !strings.EqualFold(response.Header.Get("Upgrade"), "websocket")) {
+		return errors.New("unexpected protocol upgrade")
+	}
 	guestproxy.PrepareServiceUnavailableResponse(state.w, state.in, response)
 	guestproxy.PrepareStreamResponse(state.in.Context(), state.w, response)
 	return nil

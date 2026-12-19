@@ -15,6 +15,8 @@ import (
 // database, placement, worker, or guest storage configuration.
 type Config struct {
 	Listen          string             `json:"listen"`
+	SandboxDomain   string             `json:"sandboxDomain,omitempty"`
+	PublicAppPorts  []int              `json:"publicAppPorts,omitempty"`
 	PublicTLS       PublicTLS          `json:"publicTls"`
 	ClusterID       string             `json:"clusterId"`
 	GatewayIdentity string             `json:"gatewayIdentity"`

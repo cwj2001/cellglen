@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/store"
@@ -116,6 +118,21 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 		}
 	} else {
 		cfg.HTTPPorts = nil
+	}
+	cfg.SandboxDomain, err = guestproxy.NormalizeSandboxDomain(cfg.SandboxDomain)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.PublicAppPorts, err = guestproxy.NormalizePublicAppPorts(cfg.PublicAppPorts)
+	if err != nil {
+		return cfg, err
+	}
+	if len(cfg.Nodes) == 0 {
+		for _, port := range cfg.PublicAppPorts {
+			if _, ok := slices.BinarySearch(cfg.HTTPPorts, port); !ok {
+				return cfg, errors.New("publicAppPorts must be declared in httpPorts")
+			}
+		}
 	}
 	if cfg.PlacementProfile == "capacity-v1" && (len(cfg.HTTPPorts) > nodeagent.PlacementMaxHTTPPorts || len(cfg.StorageBindings) > nodeagent.PlacementMaxStorageBindings) {
 		return cfg, errors.New("capacity-v1 exceeds supported HTTP declaration or storage binding bounds")

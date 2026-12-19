@@ -4,9 +4,11 @@ import (
 	"errors"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/worker"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -72,6 +74,16 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 		}
 	} else {
 		c.HTTPPorts = nil
+	}
+	var err error
+	c.PublicAppPorts, err = guestproxy.NormalizePublicAppPorts(c.PublicAppPorts)
+	if err != nil {
+		return c, err
+	}
+	for _, port := range c.PublicAppPorts {
+		if _, ok := slices.BinarySearch(c.HTTPPorts, port); !ok {
+			return c, errors.New("publicAppPorts must be declared in httpPorts")
+		}
 	}
 	if c.MaxInstances == 0 {
 		portCount := len(c.HTTPPorts) + 1

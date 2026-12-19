@@ -21,6 +21,7 @@ const (
 	HeaderIncarnation = "X-CellGlen-Incarnation"
 	HeaderGeneration  = "X-CellGlen-Generation"
 	HeaderClusterID   = "X-CellGlen-Cluster-ID"
+	HeaderPublicApp   = "X-CellGlen-Public-App"
 )
 
 type instanceDTO struct {

@@ -34,7 +34,7 @@ func (w wakeDataTarget) DataTarget(ctx context.Context, id, token string, guestP
 		problem.Status == http.StatusBadGateway && guestPort == core.EnvdPort && guestproxy.IsEnvdHealthProbe(ctx)) {
 		return target, transport, err
 	}
-	woke, wakeErr := w.maybeWake(ctx, id, token)
+	woke, wakeErr := w.maybeWake(ctx, guestproxy.TargetSelection(ctx, id, token, guestPort))
 	if wakeErr != nil {
 		return url.URL{}, nil, wakeErr
 	}
@@ -50,8 +50,8 @@ func isSuspendedState(state string) bool {
 
 // Instance can carry an authenticated unknown observation alongside a pending
 // error during suspension. It is enough to wait, never enough to issue Resume.
-func (w wakeDataTarget) wakeInstance(ctx context.Context, id, token string) (core.Instance, error) {
-	i, err := w.node.service.Instance(ctx, id)
+func (w wakeDataTarget) wakeInstance(ctx context.Context, selected guestproxy.Request) (core.Instance, error) {
+	i, err := w.node.service.Instance(ctx, selected.ID)
 	if err != nil {
 		var pending *nodeagent.Error
 		if !errors.Is(err, nodeagent.ErrConflict) && !(errors.As(err, &pending) && pending.Pending) {
@@ -62,20 +62,23 @@ func (w wakeDataTarget) wakeInstance(ctx context.Context, id, token string) (cor
 		}
 		i.State = "unknown"
 	}
-	if i.ID != id || i.Owner != w.node.info.Owner || !guestproxy.MatchToken(i.AccessToken, token) {
+	if i.Owner != w.node.info.Owner {
 		return core.Instance{}, &guestproxy.Error{Status: http.StatusUnauthorized, Message: "invalid sandbox credentials"}
+	}
+	if problem := selected.CheckAccess(&i, w.s.cfg.PublicAppPorts); problem != nil {
+		return core.Instance{}, problem
 	}
 	return i, nil
 }
 
-func (w wakeDataTarget) maybeWake(ctx context.Context, id, token string) (bool, error) {
+func (w wakeDataTarget) maybeWake(ctx context.Context, selected guestproxy.Request) (bool, error) {
 	svc, ok := w.node.service.(nodeagent.SuspensionService)
 	if !ok {
 		return false, nil
 	}
 	// Every waiter must authenticate independently, even when a valid request
 	// has already started the shared resume.
-	i, err := w.wakeInstance(ctx, id, token)
+	i, err := w.wakeInstance(ctx, selected)
 	if err != nil {
 		if problem, ok := err.(*guestproxy.Error); ok {
 			return false, problem
@@ -85,7 +88,7 @@ func (w wakeDataTarget) maybeWake(ctx context.Context, id, token string) (bool, 
 	if !i.AutoPause || (!isSuspendedState(i.State) && i.State != "unknown" && i.State != "suspension-pending" && i.State != "running") {
 		return false, nil
 	}
-	ch := w.s.wakeGroup.DoChan(id, func() (any, error) {
+	ch := w.s.wakeGroup.DoChan(selected.ID, func() (any, error) {
 		base := w.s.wakeBaseCtx
 		if base == nil {
 			base = context.Background()
@@ -96,7 +99,7 @@ func (w wakeDataTarget) maybeWake(ctx context.Context, id, token string) (bool, 
 		}
 		wakeCtx, cancel := context.WithTimeout(base, timeout)
 		defer cancel()
-		return nil, w.resumeForTraffic(wakeCtx, id, token, svc)
+		return nil, w.resumeForTraffic(wakeCtx, selected, svc)
 	})
 	select {
 	case <-ctx.Done():
@@ -106,10 +109,11 @@ func (w wakeDataTarget) maybeWake(ctx context.Context, id, token string) (bool, 
 	}
 }
 
-func (w wakeDataTarget) resumeForTraffic(ctx context.Context, id, token string, svc nodeagent.SuspensionService) error {
+func (w wakeDataTarget) resumeForTraffic(ctx context.Context, selected guestproxy.Request, svc nodeagent.SuspensionService) error {
+	id := selected.ID
 	settleBy := time.Now().Add(2 * time.Second)
 	for {
-		current, err := w.wakeInstance(ctx, id, token)
+		current, err := w.wakeInstance(ctx, selected)
 		if errors.Is(err, nodeagent.ErrConflict) || err == nil && (current.State == "unknown" || current.State == "suspension-pending") {
 			if time.Now().After(settleBy) {
 				return nodeagent.ErrConflict

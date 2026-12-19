@@ -96,6 +96,7 @@ func (s *Server) configureExecution(ctx context.Context) error {
 				PortMin:                    cfg.PortMin,
 				PortMax:                    cfg.PortMax,
 				HTTPPorts:                  s.cfg.HTTPPorts,
+				PublicAppPorts:             s.cfg.PublicAppPorts,
 				MaxInstances:               cfg.MaxInstances,
 				MaxSnapshots:               s.cfg.MaxSnapshots,
 				MaxConcurrentGuestRequests: s.cfg.MaxConcurrentGuestRequests,

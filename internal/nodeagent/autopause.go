@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -82,28 +81,22 @@ func (a *Agent) executeExpiryTask(ctx context.Context, q command) response {
 	return out
 }
 
-func trafficCredentialsMatch(i *core.Instance, id, token string, owner core.ExecutionOwner) bool {
-	return i.ID == id && i.Owner.NodeID == owner.NodeID && i.Owner.Incarnation == owner.Incarnation &&
-		i.Owner.Generation != 0 && (owner.Generation == 0 || i.Owner.Generation == owner.Generation) &&
-		guestproxy.MatchToken(i.AccessToken, token)
-}
-
-func (a *Agent) maybeWakeForTraffic(ctx context.Context, id, token string, owner core.ExecutionOwner) (bool, *guestproxy.Error) {
+func (a *Agent) maybeWakeForTraffic(ctx context.Context, selected guestproxy.Request, owner core.ExecutionOwner) (bool, *guestproxy.Error) {
 	// Authenticate each caller before joining a flight, not just its leader.
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
 		return false, nil
 	}
-	i, _, err := a.journal.cachedInstance(id)
+	i, _, problem := a.trafficInstanceLocked(selected, owner)
 	a.mu.Unlock()
-	if err != nil || !trafficCredentialsMatch(&i, id, token, owner) {
-		return false, &guestproxy.Error{Status: http.StatusUnauthorized, Message: "invalid sandbox credentials"}
+	if problem != nil {
+		return false, problem
 	}
 	if !i.AutoPause || ctx.Err() != nil {
 		return false, nil
 	}
-	ch := a.wakeGroup.DoChan(id, func() (any, error) {
+	ch := a.wakeGroup.DoChan(selected.ID, func() (any, error) {
 		// The last waiting relay may disconnect before this goroutine exits.
 		// Join it independently so Close cannot tear down the journal under it.
 		a.mu.Lock()
@@ -116,7 +109,7 @@ func (a *Agent) maybeWakeForTraffic(ctx context.Context, id, token string, owner
 		defer a.wg.Done()
 		wakeCtx, cancel := context.WithTimeout(a.lifeCtx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
 		defer cancel()
-		return nil, a.wakeForTraffic(wakeCtx, id, token, owner)
+		return nil, a.wakeForTraffic(wakeCtx, selected, owner)
 	})
 	select {
 	case <-ctx.Done():
@@ -127,13 +120,14 @@ func (a *Agent) maybeWakeForTraffic(ctx context.Context, id, token string, owner
 	}
 }
 
-func (a *Agent) wakeForTraffic(ctx context.Context, id, token string, owner core.ExecutionOwner) error {
+func (a *Agent) wakeForTraffic(ctx context.Context, selected guestproxy.Request, owner core.ExecutionOwner) error {
+	id := selected.ID
 	for ctx.Err() == nil {
 		a.mu.Lock()
-		i, phase, err := a.journal.cachedInstance(id)
-		if err != nil || !trafficCredentialsMatch(&i, id, token, owner) {
+		i, phase, problem := a.trafficInstanceLocked(selected, owner)
+		if problem != nil {
 			a.mu.Unlock()
-			return &guestproxy.Error{Status: http.StatusUnauthorized, Message: "invalid sandbox credentials"}
+			return problem
 		}
 		if !i.AutoPause || a.closed || a.egressIntegrityFencedLocked(id) {
 			a.mu.Unlock()

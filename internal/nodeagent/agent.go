@@ -442,7 +442,8 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 		http.Error(w, "execution relay denied", 403)
 		return
 	}
-	selection, problem := guestproxy.Inspect(r, "/"+suffix)
+	// serveHTTP has already verified the mTLS role and execution owner.
+	selection, problem := guestproxy.InspectWithOptions(r, "/"+suffix, guestproxy.InspectOptions{AllowPublicAppHeader: true})
 	if problem != nil {
 		http.Error(w, problem.Message, problem.Status)
 		return
@@ -451,13 +452,19 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 		http.Error(w, "execution relay denied", 403)
 		return
 	}
+	if selection.WebSocket && r.ProtoMajor != 1 {
+		http.Error(w, "websocket upgrade requires HTTP/1.1", http.StatusUpgradeRequired)
+		return
+	}
 	envdHealth := r.Method == http.MethodGet && selection.GuestPort == core.EnvdPort && selection.Path == "/health"
-	target, owner, problem := a.guestTarget(id, selection.Token, selection.GuestPort, a.owner(g), envdHealth)
+	owner := a.owner(g)
+	transport, problem := a.guestTarget(selection, owner, envdHealth)
 	if problem != nil && problem.Status != http.StatusUnauthorized && problem.Status != http.StatusForbidden {
-		if woke, wakeErr := a.maybeWakeForTraffic(r.Context(), id, selection.Token, a.owner(g)); wakeErr != nil {
+		if woke, wakeErr := a.maybeWakeForTraffic(r.Context(), selection, owner); wakeErr != nil {
 			problem = wakeErr
 		} else if woke {
-			target, owner, problem = a.guestTarget(id, selection.Token, selection.GuestPort, a.owner(g), envdHealth)
+			// Resolve again before touching the upload or upgrading the socket.
+			transport, problem = a.guestTarget(selection, owner, envdHealth)
 		}
 	}
 	if problem != nil {
@@ -470,15 +477,21 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 	}
 	r, finishStreamIO := guestproxy.BindStreamIO(w, r)
 	defer finishStreamIO()
+	if selection.WebSocket {
+		w = guestproxy.BindUpgradeWriter(r.Context(), w)
+	}
 	proxy := httputil.ReverseProxy{Rewrite: func(p *httputil.ProxyRequest) {
-		p.SetURL(&target)
+		p.SetURL(&transport.target)
 		p.Out.URL.Path = selection.Path
 		p.Out.URL.RawPath = selection.RawPath
 		p.Out.URL.RawQuery = p.In.URL.RawQuery
 		p.Out.URL.ForceQuery = p.In.URL.ForceQuery
-		p.Out.Host = target.Host
+		p.Out.Host = transport.target.Host
 		guestproxy.PrepareStreamRequest(p.Out)
-	}, Transport: &localDataTransport{agent: a, id: id, token: selection.Token, guestPort: selection.GuestPort, owner: owner, target: target}, FlushInterval: -1, ModifyResponse: func(response *http.Response) error {
+	}, Transport: transport, FlushInterval: -1, ModifyResponse: func(response *http.Response) error {
+		if response.StatusCode == http.StatusSwitchingProtocols && (!selection.WebSocket || !strings.EqualFold(response.Header.Get("Upgrade"), "websocket")) {
+			return errors.New("unexpected protocol upgrade")
+		}
 		guestproxy.PrepareStreamResponse(r.Context(), w, response)
 		guestproxy.PrepareServiceUnavailableResponse(w, r, response)
 		return nil
