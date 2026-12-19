@@ -1,0 +1,21 @@
+internal/guestproxy/tcp_tunnel.go
+  s_305fbb00c30965::t_fb7b3ccc2b3420 1-506
+internal/guestproxy/tcp_tunnel_test.go
+  s_305fbb00c30965::t_8c173ca66fd83c 1-750
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "232c043378513a8e122909e646c69e93a2a0278f",
+  "prompts": {},
+  "sessions": {
+    "s_305fbb00c30965": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "3a55cc85-9934-4fd2-ab1b-005139b45035",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
