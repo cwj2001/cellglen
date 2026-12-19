@@ -110,9 +110,10 @@ func (s *sandboxGateway) authenticateCodeInterpreter(w http.ResponseWriter, r *h
 	id := r.PathValue("id")
 	ctx := r.Context()
 	node, err := s.router.resolve(id)
+	target := wakeDataTarget{s: s, node: node}
 	var instance core.Instance
 	if err == nil {
-		instance, err = node.service.Instance(ctx, id)
+		instance, err = target.trafficInstance(ctx, id)
 	}
 	if err != nil && instance.AutoPause && pendingWakeObservation(err) {
 		// A pending observation can authenticate a waiter, never a running session.
@@ -134,7 +135,6 @@ func (s *sandboxGateway) authenticateCodeInterpreter(w http.ResponseWriter, r *h
 	// traffic wake only after checking every supplied credential, then reload
 	// the active lease and recheck the same binding before exposing a session.
 	if instance.AutoPause && instance.State != "running" {
-		target := wakeDataTarget{s: s, node: node}
 		selected := guestproxy.Request{ID: id, Token: instance.AccessToken, GuestPort: core.EnvdPort}
 		woke, wakeErr := target.maybeWake(ctx, selected)
 		if wakeErr == nil && woke {

@@ -124,12 +124,12 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 			a.mu.Unlock()
 			return response{}
 		}
-		retentionDeadline := a.wallTime().Add(a.autoPauseRetention()).UTC()
-		if !retentionDeadline.After(i.ExpiresAt) {
+		settleBy := a.wallTime().Add(a.autoPauseSettlementWindow()).UTC()
+		if !settleBy.After(i.ExpiresAt) {
 			a.mu.Unlock()
 			return pending()
 		}
-		i.ExpiresAt = retentionDeadline
+		i.ExpiresAt = settleBy
 	} else if a.instanceExpired(i) {
 		a.mu.Unlock()
 		return refused("expired")
@@ -484,6 +484,8 @@ func (a *Agent) finishSuspension(ctx context.Context, q command, i core.Instance
 				}
 			}
 		}
+	} else if r.autoPauseAdmission() && a.retainAutoPause(tx, &i) != nil {
+		return pending()
 	}
 	out := suspensionResponse(i, bindingPhase)
 	if failure {
@@ -825,7 +827,8 @@ func (a *Agent) handlePreCaptureHibernateRefusal(ctx context.Context, q command,
 		}
 	}
 	targetPhase, bindingPhase := "paused", "paused"
-	if r.Origin == "ready" && !q.expiry {
+	autoPause := r.autoPauseAdmission()
+	if r.Origin == "ready" && !autoPause {
 		// Re-check expiry/cancellation before resuming the paused VM so an
 		// expired or cancelled sandbox is never resumed and abandoned running.
 		a.mu.Lock()
@@ -857,7 +860,7 @@ func (a *Agent) handlePreCaptureHibernateRefusal(ctx context.Context, q command,
 			return response{}, false
 		}
 		targetPhase, bindingPhase = "running", "ready"
-	} else if r.Origin == "paused" || q.expiry {
+	} else if r.Origin == "paused" || autoPause {
 		if err := backend.ProveResidentPaused(ctx, i); err != nil {
 			logSuspensionFailure(ctx, i, q.Key, r.Stage, "pre-capture-paused-proof", err)
 			return response{}, false
@@ -911,13 +914,16 @@ func (a *Agent) handlePreCaptureHibernateRefusal(ctx context.Context, q command,
 	if err = putSuspension(tx, i.ID, next); err != nil {
 		return response{}, false
 	}
+	if autoPause && a.retainAutoPause(tx, &i) != nil {
+		return response{}, false
+	}
 	instOut := suspensionResponse(i, bindingPhase)
 	instRaw, _ := json.Marshal(instOut.Instance)
 	if _, err = tx.Exec("UPDATE bindings SET payload=?,phase=? WHERE id=?", instRaw, bindingPhase, i.ID); err != nil {
 		return response{}, false
 	}
 	out := response{Code: code, CleanupConfirmed: true}
-	if q.expiry {
+	if autoPause {
 		out = instOut
 	}
 	outRaw, _ := json.Marshal(out)

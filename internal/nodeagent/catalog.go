@@ -113,7 +113,15 @@ func (a *Agent) readLocked(ctx context.Context, q command) response {
 
 		now := a.wallTime()
 		if !i.ExpiresAt.IsZero() && a.instanceExpiredAt(i, now) {
-			return refused("expired")
+			out := refused("expired")
+			if p == "ready" && i.AutoPause {
+				// The controller can authenticate a traffic waiter before the
+				// reaper admits suspension. This is never an active lease.
+				i.State = "unknown"
+				d := instanceWire(i)
+				out.Instance = &d
+			}
+			return out
 		}
 		if !stableSuspensionPhase(p) || a.egressIntegrityFencedLocked(i.ID) {
 			i.State = "unknown"

@@ -64,6 +64,7 @@ func (e *controllerStateEngine) ResumeResident(_ context.Context, i core.Instanc
 	if current.State != "paused" || e.suspensionFreeze[i.ID] != intent.FreezeKey {
 		return errors.New("accepted suspension freeze absent")
 	}
+	current.ExpiresAt = i.ExpiresAt
 	current.State = "running"
 	e.live[i.ID] = current
 	delete(e.suspensionFreeze, i.ID)
@@ -84,7 +85,8 @@ func (e *controllerStateEngine) RestoreSuspended(_ context.Context, i core.Insta
 	defer e.mu.Unlock()
 	source, ok := e.snapshots[snapshot.EngineRef]
 	_, live := e.live[i.ID]
-	if !ok || intent.Origin != "hibernated" || live || source.ID != i.ID || source.AccessToken != i.AccessToken || source.Owner != i.Owner || !slices.Equal(source.Ports, i.Ports) || !source.ExpiresAt.Equal(i.ExpiresAt) || storage.CredentialsFile != e.storage[i.StorageBindingID].CredentialsFile || intent.OperationKey == "" || intent.FreezeKey == "" || e.suspensionFreeze[i.ID] != intent.FreezeKey {
+	// The node may promote the settlement lease after capturing the source.
+	if !ok || intent.Origin != "hibernated" || live || source.ID != i.ID || source.AccessToken != i.AccessToken || source.Owner != i.Owner || !slices.Equal(source.Ports, i.Ports) || !source.CreatedAt.Equal(i.CreatedAt) || i.ExpiresAt.Before(source.ExpiresAt) || storage.CredentialsFile != e.storage[i.StorageBindingID].CredentialsFile || intent.OperationKey == "" || intent.FreezeKey == "" || e.suspensionFreeze[i.ID] != intent.FreezeKey {
 		return errors.New("same suspended identity or storage absent")
 	}
 	i.State = "running"
