@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -161,6 +163,96 @@ func mkdir(dir *os.File, name string, mode uint32, uid, gid int) (*os.File, erro
 	}
 	return f, nil
 }
+
+func validateJailerStat(dir, file unix.Stat_t, owner uint32) bool {
+	return dir.Uid == owner && dir.Mode&unix.S_IFMT == unix.S_IFDIR && dir.Mode&0022 == 0 &&
+		file.Uid == owner && file.Mode&unix.S_IFMT == unix.S_IFREG &&
+		file.Mode&0100 != 0 && file.Mode&06022 == 0
+}
+
+// A missing or untrusted optional jailer always selects the built-in Go jail.
+// Pin both lookups: even a rename of an ancestor can't change what we execute.
+func resolveJailerBinary(exe string, owner uint32) *os.File {
+	path := os.Getenv("CELLGLEN_VMM_JAILER_PATH")
+	if path == "" {
+		path = filepath.Join(filepath.Dir(exe), "vmm-jailer")
+	}
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return nil
+	}
+	parent, name := filepath.Split(path)
+	dir, err := absolute(parent+".", unix.O_PATH|unix.O_DIRECTORY)
+	if err != nil {
+		return nil
+	}
+	defer dir.Close()
+	ds, err := statFile(dir)
+	if err != nil {
+		return nil
+	}
+	f, err := beneath(dir, name, unix.O_PATH, 0)
+	if err != nil {
+		return nil
+	}
+	st, err := statFile(f)
+	if err != nil || !validateJailerStat(ds, st, owner) {
+		f.Close()
+		return nil
+	}
+	return f
+}
+
+func jailCommand(exe string, jailer *os.File, files []*os.File) *exec.Cmd {
+	if jailer == nil {
+		c := exec.Command(exe, "jail")
+		c.ExtraFiles = files
+		return c
+	}
+	// Append the pin after the request and mount fds so their numbers don't
+	// change. The jailer's close_range marks it CLOEXEC before Firecracker.
+	c := exec.Command(fdPath(3 + len(files)))
+	c.ExtraFiles = append(files, jailer)
+	c.Env = []string{"PATH=/"}
+	return c
+}
+
+// VMMJ v1: 64-byte big-endian header (magic, version, UFFD, ID length,
+// path length, UID, 12 descriptors), then raw ID and root path bytes and EOF.
+func encodeJailSpecBinary(s jailSpec) ([]byte, error) {
+	if !identifier.MatchString(s.ID) || !filepath.IsAbs(s.RootPath) ||
+		len(s.RootPath) >= unix.PathMax || strings.IndexByte(s.RootPath, 0) >= 0 {
+		return nil, errors.New("invalid jail id or root path")
+	}
+	if s.UID <= 0 || uint64(s.UID) >= math.MaxUint32 {
+		return nil, errors.New("invalid jail uid")
+	}
+	if (s.State == 0) != (s.Backend == 0) || (s.UFFD && s.State == 0) {
+		return nil, errors.New("invalid jail restore descriptors")
+	}
+	fds := [...]int{s.Root, s.Out, s.Disk, s.Binary, s.Kernel, s.Backend, s.State, s.NetNS,
+		s.Devices[0], s.Devices[1], s.Devices[2], s.Devices[3]}
+	buf := make([]byte, 64, 64+len(s.ID)+len(s.RootPath))
+	copy(buf, "VMMJ")
+	buf[4] = 1
+	if s.UFFD {
+		buf[5] = 1
+	}
+	binary.BigEndian.PutUint16(buf[6:], uint16(len(s.ID)))
+	binary.BigEndian.PutUint32(buf[8:], uint32(len(s.RootPath)))
+	binary.BigEndian.PutUint32(buf[12:], uint32(s.UID))
+	for i, fd := range fds {
+		if (i == 5 || i == 6) && fd == 0 { // absent backend and state
+			continue
+		}
+		if fd < 4 || fd > math.MaxInt32 {
+			return nil, errors.New("invalid inherited jail fd")
+		}
+		binary.BigEndian.PutUint32(buf[16+4*i:], uint32(fd))
+	}
+	buf = append(buf, s.ID...)
+	return append(buf, s.RootPath...), nil
+}
+
 func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 	if !identifier.MatchString(s.ID) || (s.Snapshot != "" && !firecracker.ValidSnapshotID(s.Snapshot)) {
 		return errors.New("invalid id or snapshot")
@@ -308,8 +400,15 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	c := exec.Command(exe, "jail")
-	c.ExtraFiles = files
+	jailer := resolveJailerBinary(exe, 0)
+	var payload []byte
+	if jailer != nil {
+		defer jailer.Close()
+		if payload, err = encodeJailSpecBinary(spec); err != nil {
+			return err
+		}
+	}
+	c := jailCommand(exe, jailer, files)
 	c.Dir = "/"
 	c.Stdout = log
 	c.Stderr = log
@@ -332,7 +431,13 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 		_ = c.Wait()
 		return err
 	}
-	if err = json.NewEncoder(parent).Encode(spec); err != nil {
+	if jailer == nil {
+		err = json.NewEncoder(parent).Encode(spec)
+	} else {
+		_, err = parent.Write(payload)
+		parent.Close() // EOF terminates the single binary request.
+	}
+	if err != nil {
 		_ = firecracker.KillIdentity(r)
 		_ = c.Wait()
 		return err

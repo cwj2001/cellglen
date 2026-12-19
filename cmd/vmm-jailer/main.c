@@ -1,0 +1,301 @@
+// Single-threaded child of vmm-helper. Only the unnamed socket on fd 3
+// authorizes a request; every mount source is an inherited detached mount.
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <limits.h>
+#include <sched.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+// Linux x86_64 and arm64, including libc toolchains without Linux UAPI headers.
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
+#ifndef SYS_move_mount
+#define SYS_move_mount 429
+#endif
+#ifndef SYS_close_range
+#define SYS_close_range 436
+#endif
+#ifndef SYS_pivot_root
+#ifdef __aarch64__
+#define SYS_pivot_root 41
+#else
+#define SYS_pivot_root 155
+#endif
+#endif
+#ifndef CLOSE_RANGE_CLOEXEC
+#define CLOSE_RANGE_CLOEXEC (1U << 2)
+#endif
+#ifndef MOVE_MOUNT_F_EMPTY_PATH
+#define MOVE_MOUNT_F_EMPTY_PATH 0x04
+#endif
+#ifndef MOVE_MOUNT_T_EMPTY_PATH
+#define MOVE_MOUNT_T_EMPTY_PATH 0x40
+#endif
+#ifdef __has_include
+#if __has_include(<linux/openat2.h>)
+#include <linux/openat2.h>
+#endif
+#endif
+#ifndef RESOLVE_BENEATH
+struct open_how { uint64_t flags, mode, resolve; };
+#define RESOLVE_BENEATH 0x08
+#endif
+#ifndef RESOLVE_NO_SYMLINKS
+#define RESOLVE_NO_SYMLINKS 0x04
+#endif
+#ifndef RESOLVE_NO_MAGICLINKS
+#define RESOLVE_NO_MAGICLINKS 0x02
+#endif
+
+// VMMJ v1: network byte order, then exactly id_len and path_len bytes and EOF.
+// Keep in sync with encodeJailSpecBinary in cmd/vmm-helper/lifecycle.go.
+struct header {
+    char magic[4];
+    uint8_t version, uffd;
+    uint16_t id_len;
+    uint32_t path_len, uid;
+    uint32_t root, out, disk, binary, kernel, backend, state, netns, devices[4];
+};
+_Static_assert(sizeof(struct header) == 64, "unexpected wire layout");
+
+struct jail_spec {
+    uid_t uid;
+    int uffd, root, out, disk, binary, kernel, backend, state, netns, devices[4];
+    char id[65], root_path[PATH_MAX];
+};
+
+static _Noreturn void fail(const char *reason)
+{
+    dprintf(STDERR_FILENO, "vmm-jailer: %s\n", reason);
+    _exit(1);
+}
+
+static int check(long result, const char *operation)
+{
+    if (result < 0) {
+        dprintf(STDERR_FILENO, "vmm-jailer: %s: %s\n", operation, strerror(errno));
+        _exit(1);
+    }
+    return (int)result;
+}
+
+static void authorize(void)
+{
+    struct ucred peer;
+    struct stat st;
+    int type;
+    socklen_t len = sizeof(peer);
+    if (getsockopt(3, SOL_SOCKET, SO_PEERCRED, &peer, &len) ||
+        len != sizeof(peer) || peer.uid != 0)
+        fail("requires root peer");
+    if (fstat(3, &st) || !S_ISSOCK(st.st_mode) || st.st_uid != 0)
+        fail("requires root-owned socket");
+    len = sizeof(type);
+    if (getsockopt(3, SOL_SOCKET, SO_TYPE, &type, &len) || type != SOCK_STREAM)
+        fail("requires stream socket");
+    struct sockaddr_un addr;
+    len = sizeof(addr);
+    if (getsockname(3, (struct sockaddr *)&addr, &len) ||
+        len != sizeof(sa_family_t) || addr.sun_family != AF_UNIX)
+        fail("requires unnamed socketpair");
+    len = sizeof(addr);
+    if (getpeername(3, (struct sockaddr *)&addr, &len) ||
+        len != sizeof(sa_family_t) || addr.sun_family != AF_UNIX)
+        fail("requires unnamed socketpair");
+}
+
+static int read_some(void *dst, size_t len)
+{
+    ssize_t n;
+    do {
+        n = read(3, dst, len);
+    } while (n < 0 && errno == EINTR);
+    return check(n, "read request");
+}
+
+static void read_exact(void *dst, size_t len)
+{
+    char *p = dst;
+    while (len) {
+        int n = read_some(p, len);
+        if (!n)
+            fail("truncated request");
+        p += n;
+        len -= n;
+    }
+}
+
+static int required_fd(uint32_t wire)
+{
+    uint32_t fd = ntohl(wire);
+    if (fd < 4 || fd > INT32_MAX)
+        fail("invalid inherited fd");
+    return (int)fd;
+}
+
+static void read_spec(struct jail_spec *s)
+{
+    struct header h;
+    read_exact(&h, sizeof(h));
+    if (memcmp(h.magic, "VMMJ", 4) || h.version != 1 || h.uffd > 1)
+        fail("invalid request header");
+    size_t id_len = ntohs(h.id_len), path_len = ntohl(h.path_len);
+    if (!id_len || id_len >= sizeof(s->id) || !path_len || path_len >= sizeof(s->root_path))
+        fail("invalid request lengths");
+    s->uid = ntohl(h.uid);
+    if (!s->uid || s->uid == UINT32_MAX) // -1 would leave credentials unchanged
+        fail("invalid jail uid");
+    s->uffd = h.uffd;
+    s->root = required_fd(h.root);
+    s->out = required_fd(h.out);
+    s->disk = required_fd(h.disk);
+    s->binary = required_fd(h.binary);
+    s->kernel = required_fd(h.kernel);
+    s->netns = required_fd(h.netns);
+    for (int i = 0; i < 4; ++i)
+        s->devices[i] = required_fd(h.devices[i]);
+    if ((!h.state && (h.backend || h.uffd)) || (h.state && !h.backend))
+        fail("invalid restore descriptors");
+    s->state = h.state ? required_fd(h.state) : 0;
+    s->backend = h.backend ? required_fd(h.backend) : 0;
+
+    read_exact(s->id, id_len);
+    read_exact(s->root_path, path_len);
+    char extra;
+    if (read_some(&extra, 1))
+        fail("trailing request data");
+    s->id[id_len] = s->root_path[path_len] = '\0';
+    for (size_t i = 0; i < id_len; ++i) {
+        char c = s->id[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || (i && (c == '-' || c == '_'))))
+            fail("invalid jail id");
+    }
+    if (s->root_path[0] != '/' || memchr(s->root_path, '\0', path_len))
+        fail("invalid jail path");
+}
+
+static int beneath(int dir, const char *name, int flags, mode_t mode)
+{
+    struct open_how how = {
+        .flags = flags | O_CLOEXEC | O_NOFOLLOW, .mode = mode,
+        .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+    };
+    return check(syscall(SYS_openat2, dir, name, &how, sizeof(how)), name);
+}
+
+static int absolute(const char *path)
+{
+    int dir = check(open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC), "open /");
+    int fd = beneath(dir, path + 1, O_RDONLY | O_DIRECTORY, 0);
+    check(close(dir), "close /");
+    return fd;
+}
+
+static void attach(int source, int target, const char *name)
+{
+    check(syscall(SYS_move_mount, source, "", target, "",
+                  MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH), name);
+    check(close(target), "close mount target");
+}
+
+static void jail_dir(int root, const char *name, mode_t mode, uid_t uid)
+{
+    check(mkdirat(root, name, mode), name);
+    int fd = beneath(root, name, O_RDONLY | O_DIRECTORY, 0);
+    if (uid)
+        check(fchown(fd, uid, uid), name);
+    check(close(fd), name);
+}
+
+static void jail_file(int root, int source, const char *name)
+{
+    int fd = beneath(root, name, O_CREAT | O_EXCL | O_RDONLY, 0600);
+    attach(source, fd, name);
+}
+
+static void enter_jail(const struct jail_spec *s)
+{
+    check(setns(s->netns, CLONE_NEWNET), "setns");
+    check(mount("", "/", "", MS_REC | MS_PRIVATE, ""), "private mounts");
+    int dest = absolute(s->root_path);
+    struct stat before, target;
+    check(fstat(s->root, &before), "stat root mount");
+    check(fstat(dest, &target), "stat root target");
+    if (before.st_dev != target.st_dev || before.st_ino != target.st_ino)
+        fail("jail root identity changed");
+    attach(s->root, dest, "attach jail root");
+    int root = absolute(s->root_path);
+    jail_dir(root, "dev", 0755, 0);
+    jail_dir(root, "dev/net", 0755, 0);
+    jail_dir(root, "restore", 0755, 0);
+    jail_dir(root, "run", 0711, s->uid);
+    jail_dir(root, "proc", 0555, 0);
+    jail_file(root, s->devices[0], "dev/kvm");
+    jail_file(root, s->devices[1], "dev/net/tun");
+    jail_file(root, s->devices[2], "dev/null");
+    jail_file(root, s->devices[3], "dev/urandom");
+    jail_file(root, s->binary, "firecracker");
+    jail_file(root, s->kernel, "kernel");
+    jail_file(root, s->disk, "rootfs.ext4");
+    check(mkdirat(root, "out", 0700), "mkdir out");
+    int out = beneath(root, "out", O_RDONLY | O_DIRECTORY, 0);
+    check(fchmod(out, 0700), "chmod out");
+    attach(s->out, out, "attach out");
+    if (s->state) {
+        jail_file(root, s->state, "restore/snapshot.state");
+        jail_file(root, s->backend, s->uffd ? "run/uffd.sock" : "restore/snapshot.mem");
+    }
+    int proc = beneath(root, "proc", O_PATH | O_DIRECTORY, 0);
+    char path[64];
+    check(snprintf(path, sizeof(path), "/proc/self/fd/%d", proc), "proc path");
+    check(mount("proc", path, "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, ""), "mount proc");
+    check(close(proc), "close proc");
+    check(fchdir(root), "chdir root");
+    check(syscall(SYS_pivot_root, ".", "."), "pivot_root");
+    check(umount2(".", MNT_DETACH), "detach old root");
+    check(chdir("/"), "chdir /");
+    check(close(root), "close root");
+    check(syscall(SYS_close_range, 3U, ~0U, CLOSE_RANGE_CLOEXEC), "close_range");
+    check(setrlimit(RLIMIT_NOFILE, &(struct rlimit){256, 256}), "RLIMIT_NOFILE");
+    check(setrlimit(RLIMIT_CORE, &(struct rlimit){0, 0}), "RLIMIT_CORE");
+    check(setgroups(0, NULL), "setgroups");
+    check(setresgid(s->uid, s->uid, s->uid), "setresgid");
+    check(setresuid(s->uid, s->uid, s->uid), "setresuid");
+    check(prctl(PR_SET_NO_NEW_PRIVS, 1UL, 0UL, 0UL, 0UL), "no_new_privs");
+    char *args[] = {"/firecracker", "--api-sock", "/run/api.sock", "--id", (char *)s->id, NULL};
+    char *env[] = {"PATH=/", NULL};
+    check(execve(args[0], args, env), "exec firecracker");
+}
+
+int main(int argc, char **argv)
+{
+    (void)argv;
+    if (argc != 1)
+        fail("unexpected arguments");
+    if (geteuid() != 0)
+        fail("requires root");
+    umask(0022);
+    authorize();
+    struct jail_spec spec;
+    read_spec(&spec); // The parent records durable custody before sending.
+    check(close(3), "close request");
+    if (getpid() != 1)
+        fail("jail requires PID namespace");
+    enter_jail(&spec);
+    return 1;
+}
