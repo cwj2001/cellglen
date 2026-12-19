@@ -15,9 +15,23 @@ import (
 // envdResponse retains only the response values consumed by lifecycle callers.
 // Unavailable version metadata does not change HTTP readiness or native custody.
 type envdResponse struct {
-	status      int
-	body        []byte
-	envdVersion string
+	status          int
+	body            []byte
+	envdVersion     string
+	guestNetworkCap string
+}
+
+// Duplicated or comma-joined headers are not an acknowledgement.
+func hasEnvdCapability(header http.Header, name, want string) bool {
+	values := header.Values(name)
+	return len(values) == 1 && values[0] == want
+}
+
+func envdVersionHeader(header http.Header) string {
+	if versions := header.Values("X-Envd-Version"); len(versions) == 1 && core.ValidEnvdVersion(versions[0]) {
+		return versions[0]
+	}
+	return ""
 }
 
 func (w *Worker) response(ctx context.Context, i core.Instance, method, path, token string, body any) (envdResponse, error) {
@@ -75,8 +89,9 @@ func (w *Worker) response(ctx context.Context, i core.Instance, method, path, to
 	}
 	value := envdResponse{status: res.StatusCode, body: b}
 	if path == "/health" {
-		if versions := res.Header.Values("X-Envd-Version"); len(versions) == 1 && core.ValidEnvdVersion(versions[0]) {
-			value.envdVersion = versions[0]
+		value.envdVersion = envdVersionHeader(res.Header)
+		if hasEnvdCapability(res.Header, "X-Envd-Guest-Network", "native-v1") {
+			value.guestNetworkCap = "native-v1"
 		}
 	}
 	return value, nil
