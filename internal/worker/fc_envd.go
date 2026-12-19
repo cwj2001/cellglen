@@ -25,7 +25,11 @@ func (e fcProcessExit) Error() string { return "envd guest process failed" }
 // The "_system" tag keeps platform commands in envd's root cgroup: they run while
 // the workload freezer is set (frozen storage refresh during restore).
 func (f *Firecracker) shell(ctx context.Context, i core.Instance, token, script string) error {
-	baseURL, e := f.w.envdURL(i)
+	return f.shellWith(ctx, f.w, i, token, script)
+}
+
+func (f *Firecracker) shellWith(ctx context.Context, w *Worker, i core.Instance, token, script string) error {
+	baseURL, e := w.envdURL(i)
 	if e != nil {
 		return e
 	}
@@ -51,7 +55,7 @@ func (f *Firecracker) shell(ctx context.Context, i core.Instance, token, script 
 		}
 		req.Header.Set("Connect-Timeout-Ms", strconv.FormatInt(remaining, 10))
 	}
-	response, e := f.w.client.Do(req)
+	response, e := w.client.Do(req)
 	if e != nil {
 		return errors.New("guest process transport failed")
 	}

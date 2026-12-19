@@ -933,15 +933,20 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	if err = claim.Register(RunIdentity{PID: uint32(run.PID), StartTicks: run.StartTicks, UID: uid}, f.Config().Firecracker); err != nil {
 		return
 	}
+	sw, closeStartupClient := f.w.withStartupKeepAlive()
+	defer closeStartupClient()
 	mark("envd health wait")
 	healthIdentity := i
 	if snap != nil {
 		healthIdentity.AccessToken = snap.AccessToken
 	}
-	if err = f.waitHealth(ctx, healthIdentity); err != nil {
+	healthWait, err := waitHealthWith(ctx, sw, healthIdentity)
+	if err != nil {
 		return
 	}
+	nativeGuestNet := healthWait.guestNetworkCap == "native-v1"
 	mark("envd initialization")
+	var initRes initFreshResult
 	if snap == nil {
 		var brokerInit BrokerInitData
 		if i.Egress.HasBroker() {
@@ -954,12 +959,27 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 				return
 			}
 		}
-		if err = f.w.initializeFreshWithBroker(ctx, i, brokerInit); err != nil {
+		var guestNet *guestNetworkPayload
+		if nativeGuestNet {
+			if err = validateGuestNetworkInputs(healthIdentity, n); err != nil {
+				return
+			}
+			var payload guestNetworkPayload
+			payload, err = buildGuestNetworkPayload(healthIdentity.Egress, n.Guest, false)
+			if err != nil {
+				return
+			}
+			guestNet = &payload
+		}
+		initRes, err = sw.initializeFreshWithOptions(ctx, i, brokerInit, guestNet)
+		if err != nil {
 			return
 		}
 	}
-	if err = f.bootstrapGuestNetwork(ctx, healthIdentity, n, snap != nil); err != nil {
-		return
+	if snap != nil || !nativeGuestNet || !initRes.guestNetworkApplied {
+		if err = f.bootstrapGuestNetworkWith(ctx, sw, healthIdentity, n, snap != nil, nativeGuestNet); err != nil {
+			return
+		}
 	}
 	if snap != nil {
 		if i.StorageMode != "none" {
@@ -969,13 +989,13 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 			}
 		}
 		if cont == nil {
-			if err = f.w.expect(ctx, i, http.MethodPost, "/identity/rotate", snap.AccessToken, map[string]string{"accessToken": i.AccessToken}, 204); err != nil {
+			if err = sw.expect(ctx, i, http.MethodPost, "/identity/rotate", snap.AccessToken, map[string]string{"accessToken": i.AccessToken}, 204); err != nil {
 				return
 			}
-			if err = f.w.expect(ctx, i, http.MethodGet, "/files?path=%2Fetc%2Fhostname", snap.AccessToken, nil, 401); err != nil {
+			if err = sw.expect(ctx, i, http.MethodGet, "/files?path=%2Fetc%2Fhostname", snap.AccessToken, nil, 401); err != nil {
 				return
 			}
-			if err = f.w.expect(ctx, i, http.MethodPost, "/identity/rotate", snap.AccessToken, map[string]string{"accessToken": snap.AccessToken}, 401); err != nil {
+			if err = sw.expect(ctx, i, http.MethodPost, "/identity/rotate", snap.AccessToken, map[string]string{"accessToken": snap.AccessToken}, 401); err != nil {
 				return
 			}
 		} else {
@@ -995,11 +1015,11 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 			if err != nil {
 				return
 			}
-			if err = f.w.syncBrokerCA(ctx, i, i.AccessToken, brokerRestore.CAPEM, brokerRestore.EnvVars); err != nil {
+			if err = sw.syncBrokerCA(ctx, i, i.AccessToken, brokerRestore.CAPEM, brokerRestore.EnvVars); err != nil {
 				return
 			}
 		} else if cont == nil && (f.broker != nil || snap.Egress.HasBroker()) {
-			if err = f.w.syncBrokerCA(ctx, i, i.AccessToken, "", nil); err != nil {
+			if err = sw.syncBrokerCA(ctx, i, i.AccessToken, "", nil); err != nil {
 				return
 			}
 		}
@@ -1007,7 +1027,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 		// Beyond dispatch, retain execution and custody for reconciliation or
 		// an explicit delete, including ordinary new-identity Full restores.
 		retain = true
-		if err = f.Unfreeze(ctx, i); err != nil {
+		if err = sw.Unfreeze(ctx, i); err != nil {
 			return
 		}
 		if cont != nil {
@@ -1023,25 +1043,30 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 		}
 	} else if i.StorageMode != "none" {
 		mark("storage bootstrap transaction")
-		if err = f.w.transactionStorage(ctx, i, s, passwd); err != nil {
+		if err = sw.transactionStorage(ctx, i, s, passwd); err != nil {
 			return
 		}
 	}
 	mark("envd health")
-	if i.StorageMode == "none" {
-		err = f.w.expect(ctx, i, http.MethodGet, "/files?path=%2Fetc%2Fhostname", i.AccessToken, nil, 200)
+	inlineReady := snap == nil && initRes.initReady && initRes.envdVersion != ""
+	if i.StorageMode != "none" {
+		err = sw.readStorageMarker(ctx, i, s, i.AccessToken)
+	} else if !inlineReady {
+		err = sw.expect(ctx, i, http.MethodGet, "/files?path=%2Fetc%2Fhostname", i.AccessToken, nil, 200)
+	}
+	if err != nil {
+		return
+	}
+	if inlineReady {
+		result.EnvdVersion = initRes.envdVersion
 	} else {
-		err = f.w.readStorageMarker(ctx, i, s, i.AccessToken)
+		var health envdResponse
+		health, err = sw.expectResponse(ctx, i, http.MethodGet, "/health", i.AccessToken, nil, 204)
+		if err != nil {
+			return
+		}
+		result.EnvdVersion = health.envdVersion
 	}
-	if err != nil {
-		return
-	}
-	var health envdResponse
-	health, err = f.w.expectResponse(ctx, i, http.MethodGet, "/health", i.AccessToken, nil, 204)
-	if err != nil {
-		return
-	}
-	result.EnvdVersion = health.envdVersion
 	if snap == nil {
 		mark("application startup")
 		var manifest imagespec.Manifest
@@ -1081,16 +1106,8 @@ func processUID(pid int) (uint32, error) {
 	return 0, errors.New("process UID unavailable")
 }
 func (f *Firecracker) waitHealth(ctx context.Context, i core.Instance) error {
-	for {
-		if f.w.expect(ctx, i, http.MethodGet, "/health", i.AccessToken, nil, 204) == nil {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return errors.New("Firecracker envd health deadline expired")
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
+	_, err := waitHealthWith(ctx, f.w, i)
+	return err
 }
 func (f *Firecracker) Unfreeze(ctx context.Context, i core.Instance) error {
 	return f.w.Unfreeze(ctx, i)

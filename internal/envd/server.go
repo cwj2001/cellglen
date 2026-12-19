@@ -48,6 +48,9 @@ type Config struct {
 	SystemCABundlePath   string
 	StorageRunner        func(context.Context, time.Duration) error
 	StorageExpectedOwner func() (uint32, uint32)
+	NetworkRootDir       string
+	NetworkExpectedOwner func() (uint32, uint32)
+	NetworkIPRunner      func(context.Context, ...string) error
 }
 
 // Server serves all guest REST and ConnectRPC endpoints.
@@ -81,6 +84,9 @@ type Server struct {
 	systemCABundlePath   string
 	storageRunner        func(context.Context, time.Duration) error
 	storageExpectedOwner func() (uint32, uint32)
+	networkRootDir       string
+	networkExpectedOwner func() (uint32, uint32)
+	networkIPRunner      func(context.Context, ...string) error
 
 	reapStop chan struct{}
 	reapOnce sync.Once
@@ -173,6 +179,9 @@ func NewServer(cfg Config) *Server {
 		systemCABundlePath:   systemCABundlePath,
 		storageRunner:        cfg.StorageRunner,
 		storageExpectedOwner: cfg.StorageExpectedOwner,
+		networkRootDir:       cfg.NetworkRootDir,
+		networkExpectedOwner: cfg.NetworkExpectedOwner,
+		networkIPRunner:      cfg.NetworkIPRunner,
 		reapStop:             make(chan struct{}),
 	}
 
@@ -245,6 +254,12 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleStorageBootstrap(w, r)
+	case "/bootstrap/network-v1":
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handleNetworkBootstrap(w, r)
 	case "/broker/ca":
 		if r.Method != http.MethodPost {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -376,20 +391,22 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "")
 	w.Header().Set("X-Envd-Version", s.cfg.Version)
+	w.Header().Set("X-Envd-Guest-Network", "native-v1")
 	w.WriteHeader(http.StatusNoContent)
 }
 
 type initRequest struct {
-	AccessToken    *string           `json:"accessToken"`
-	DefaultUser    *string           `json:"defaultUser"`
-	DefaultWorkdir *string           `json:"defaultWorkdir"`
-	EnvVars        map[string]string `json:"envVars"`
-	Timestamp      *string           `json:"timestamp"`
-	HyperloopIP    *string           `json:"hyperloopIP"`
-	LifecycleID    *string           `json:"lifecycleID"`
-	CABundle       *string           `json:"caBundle"`
-	BrokerCA       string            `json:"brokerCA,omitempty"`
-	BrokerEnvVars  map[string]string `json:"brokerEnvVars,omitempty"`
+	AccessToken    *string             `json:"accessToken"`
+	DefaultUser    *string             `json:"defaultUser"`
+	DefaultWorkdir *string             `json:"defaultWorkdir"`
+	EnvVars        map[string]string   `json:"envVars"`
+	Timestamp      *string             `json:"timestamp"`
+	HyperloopIP    *string             `json:"hyperloopIP"`
+	LifecycleID    *string             `json:"lifecycleID"`
+	CABundle       *string             `json:"caBundle"`
+	BrokerCA       string              `json:"brokerCA,omitempty"`
+	BrokerEnvVars  map[string]string   `json:"brokerEnvVars,omitempty"`
+	GuestNetwork   *guestNetworkConfig `json:"guestNetwork,omitempty"`
 }
 
 func (s *Server) handleInit(w http.ResponseWriter, r *http.Request) {
@@ -452,6 +469,17 @@ func (s *Server) handleInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.GuestNetwork != nil {
+		if err := validateGuestNetworkConfig(req.GuestNetwork); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := s.applyGuestNetwork(r.Context(), req.GuestNetwork); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "failed applying guest network")
+			return
+		}
+	}
+
 	if req.Timestamp != nil && *req.Timestamp != "" {
 		if ts, err := time.Parse(time.RFC3339Nano, *req.Timestamp); err == nil {
 			tv := unix.NsecToTimeval(ts.UnixNano())
@@ -493,6 +521,12 @@ func (s *Server) handleInit(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Envd-Version", s.cfg.Version)
 	w.Header().Set("X-Envd-Process-Env-Mode", "explicit-v1")
 	w.Header().Set("X-Envd-Storage-Bootstrap", "transaction-v1")
+	if req.GuestNetwork != nil {
+		w.Header().Set("X-Envd-Guest-Network", "applied-v1")
+	}
+	if s.tokens.IsSet() {
+		w.Header().Set("X-Envd-Init-Ready", "ready-v1")
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 

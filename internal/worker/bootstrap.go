@@ -35,16 +35,80 @@ type BrokerProvider interface {
 	BrokerRestoreFor(sandboxID string, routes []string) (BrokerInitData, error)
 }
 
-// Initialization remains separate: no privileged operation or storage credential
-// data is sent until this runtime positively acknowledges both implemented modes.
+// A slot address can be reused by another sandbox. Never share idle connections
+// across starts, or change the transport used by the rest of the worker.
+func (w *Worker) withStartupKeepAlive() (*Worker, func()) {
+	if w == nil || w.client == nil {
+		return w, func() {}
+	}
+	base, ok := w.client.Transport.(*http.Transport)
+	if !ok {
+		return w, func() {}
+	}
+	tr := base.Clone()
+	tr.DisableKeepAlives = false
+	tr.MaxIdleConns = 4
+	tr.MaxIdleConnsPerHost = 2
+	tr.IdleConnTimeout = 10 * time.Second
+	scoped := *w
+	scoped.client = &http.Client{Transport: tr, Timeout: w.client.Timeout, CheckRedirect: w.client.CheckRedirect}
+	return &scoped, tr.CloseIdleConnections
+}
+
+var (
+	healthWaitBackoff = []time.Duration{
+		2 * time.Millisecond, 4 * time.Millisecond, 8 * time.Millisecond, 15 * time.Millisecond, 25 * time.Millisecond,
+	}
+	healthWaitAttemptTimeout = []time.Duration{
+		100 * time.Millisecond, 100 * time.Millisecond, 250 * time.Millisecond, 250 * time.Millisecond, 500 * time.Millisecond,
+	}
+)
+
+// Bound each probe separately: a SYN lost during virtio-net wakeup shouldn't
+// consume the whole operation deadline before we get another chance to dial.
+func waitHealthWith(ctx context.Context, w *Worker, i core.Instance) (envdResponse, error) {
+	for attempt := 0; ctx.Err() == nil; attempt++ {
+		timeout := healthWaitAttemptTimeout[min(attempt, len(healthWaitAttemptTimeout)-1)]
+		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
+		res, err := w.expectResponse(attemptCtx, i, http.MethodGet, "/health", i.AccessToken, nil, http.StatusNoContent)
+		cancel()
+		if err == nil {
+			return res, nil
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		timer := time.NewTimer(healthWaitBackoff[min(attempt, len(healthWaitBackoff)-1)])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+	return envdResponse{}, errors.New("Firecracker envd health deadline expired")
+}
+
+type initFreshResult struct {
+	envdVersion         string
+	guestNetworkApplied bool
+	initReady           bool
+}
+
 func (w *Worker) initializeFresh(ctx context.Context, i core.Instance) error {
 	return w.initializeFreshWithBroker(ctx, i, BrokerInitData{})
 }
 
 func (w *Worker) initializeFreshWithBroker(ctx context.Context, i core.Instance, broker BrokerInitData) error {
+	_, err := w.initializeFreshWithOptions(ctx, i, broker, nil)
+	return err
+}
+
+// Only a fresh guest advertising native networking receives it inline. Storage
+// credentials still wait for positive acknowledgement of both required modes.
+func (w *Worker) initializeFreshWithOptions(ctx context.Context, i core.Instance, broker BrokerInitData, guestNet *guestNetworkPayload) (initFreshResult, error) {
 	baseURL, err := w.envdURL(i)
 	if err != nil {
-		return err
+		return initFreshResult{}, err
 	}
 	payload := map[string]any{
 		"accessToken":    i.AccessToken,
@@ -59,35 +123,44 @@ func (w *Worker) initializeFreshWithBroker(ctx context.Context, i core.Instance,
 			payload["brokerEnvVars"] = broker.EnvVars
 		}
 	}
+	if guestNet != nil {
+		payload["guestNetwork"] = guestNet
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return errors.New("cannot encode fresh initialization")
+		return initFreshResult{}, errors.New("cannot encode fresh initialization")
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/init", bytes.NewReader(body))
 	if err != nil {
-		return errors.New("cannot construct fresh initialization")
+		return initFreshResult{}, errors.New("cannot construct fresh initialization")
 	}
 	request.Header.Set("Content-Type", "application/json")
 	response, err := w.client.Do(request)
 	if err != nil {
-		return errors.New("fresh initialization transport failed")
+		return initFreshResult{}, errors.New("fresh initialization transport failed")
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusNoContent {
-		return errors.New("fresh initialization refused")
+		return initFreshResult{}, errors.New("fresh initialization refused")
 	}
-	values := response.Header.Values("X-Envd-Process-Env-Mode")
-	if len(values) != 1 || values[0] != "explicit-v1" {
-		return errors.New("fresh runtime lacks explicit process environment capability")
+	drainEnvdAck(response.Body)
+	if !hasEnvdCapability(response.Header, "X-Envd-Process-Env-Mode", "explicit-v1") {
+		return initFreshResult{}, errors.New("fresh runtime lacks explicit process environment capability")
 	}
-	if i.StorageMode == "none" {
-		return nil
+	if i.StorageMode != "none" && !hasEnvdCapability(response.Header, "X-Envd-Storage-Bootstrap", "transaction-v1") {
+		return initFreshResult{}, errors.New("fresh runtime lacks storage transaction capability")
 	}
-	values = response.Header.Values("X-Envd-Storage-Bootstrap")
-	if len(values) != 1 || values[0] != "transaction-v1" {
-		return errors.New("fresh runtime lacks storage transaction capability")
+	return initFreshResult{
+		envdVersion:         envdVersionHeader(response.Header),
+		guestNetworkApplied: hasEnvdCapability(response.Header, "X-Envd-Guest-Network", "applied-v1"),
+		initReady:           hasEnvdCapability(response.Header, "X-Envd-Init-Ready", "ready-v1"),
+	}, nil
+}
+
+func drainEnvdAck(body io.Reader) {
+	if body != http.NoBody {
+		_, _ = io.Copy(io.Discard, io.LimitReader(body, 4096))
 	}
-	return nil
 }
 
 // syncBrokerCA installs, rotates, or removes (when caPEM is empty) the
@@ -111,59 +184,128 @@ func (w *Worker) syncBrokerCA(ctx context.Context, i core.Instance, token, caPEM
 	if err != nil || len(body) > 128<<10 {
 		return errors.New("cannot encode broker CA update")
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/broker/ca", bytes.NewReader(body))
+	return w.postHostUpdate(ctx, baseURL+"/broker/ca", token, body, "broker CA update")
+}
+
+func (w *Worker) postHostUpdate(ctx context.Context, url, token string, body []byte, operation string) error {
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return errors.New("cannot construct broker CA update")
+		return errors.New("cannot construct " + operation)
 	}
 	request.Header.Set("X-Access-Token", token)
-	request.Header.Set("Authorization", "Basic cm9vdDo=")
+	request.SetBasicAuth("root", "")
 	request.Header.Set("Content-Type", "application/json")
 	response, err := w.client.Do(request)
 	if err != nil {
-		return errors.New("broker CA update transport failed")
+		return errors.New(operation + " transport failed")
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusNoContent {
-		return errors.New("broker CA update refused")
+		return errors.New(operation + " refused")
 	}
+	drainEnvdAck(response.Body)
 	return nil
 }
 
-// bootstrapGuestNetwork uses the existing authenticated root/_system process
-// seam. Restored workload cgroups remain frozen until this acknowledges; no
-// fresh identity, environment, resolver file or application is initialized there.
-func (f *Firecracker) bootstrapGuestNetwork(ctx context.Context, i core.Instance, n fcNetwork, restored bool) error {
+type guestNetworkPayload struct {
+	ResolvMode   string            `json:"resolvMode"`
+	Resolvers    []string          `json:"resolvers,omitempty"`
+	StaleSlotDNS string            `json:"staleSlotDns,omitempty"`
+	Restored     bool              `json:"restored,omitempty"`
+	IPv6         *guestIPv6Payload `json:"ipv6,omitempty"`
+}
+
+type guestIPv6Payload struct {
+	Address string `json:"address"`
+	Gateway string `json:"gateway"`
+}
+
+func validateGuestNetworkInputs(i core.Instance, n fcNetwork) error {
 	if egress.ValidateCaptured(i.Egress) != nil || n.Receipt.PolicyDigest != i.Egress.Digest {
 		return errors.New("invalid captured guest network")
 	}
-	if err := n.Guest.Validate(n.Index, i.Egress); err != nil {
+	return n.Guest.Validate(n.Index, i.Egress)
+}
+
+// Both the native handshake and the legacy shell projection use this policy.
+func buildGuestNetworkPayload(policy egress.Captured, guest firecracker.GuestNetwork, restored bool) (guestNetworkPayload, error) {
+	payload := guestNetworkPayload{ResolvMode: "replace", Restored: restored}
+	if restored && !policy.HasBroker() {
+		if len(policy.Domains) > 0 {
+			payload.ResolvMode = "keep"
+		} else {
+			// A credential-stripped restore must not retain the parent's slot
+			// proxy, but must preserve unrelated user-managed resolvers.
+			payload.ResolvMode = "replace-if-stale-slot-dns"
+			payload.StaleSlotDNS = firecracker.GuestHostAlias
+		}
+	}
+	if len(policy.Domains) > 0 || policy.HasBroker() {
+		// Never publish upstream resolvers when the slot DNS proxy is required.
+		payload.Resolvers = []string{firecracker.GuestHostAlias}
+	} else if len(policy.DNS) > 0 {
+		resolvers := make([]netip.Addr, 0, egress.MaxResolvers)
+		for _, rule := range policy.DNS {
+			address := rule.CIDR.Addr()
+			if slices.Contains(resolvers, address) {
+				continue
+			}
+			if len(resolvers) == egress.MaxResolvers {
+				return guestNetworkPayload{}, errors.New("too many captured guest resolvers")
+			}
+			resolvers = append(resolvers, address)
+		}
+		payload.Resolvers = make([]string, len(resolvers))
+		for j, address := range resolvers {
+			payload.Resolvers[j] = address.String()
+		}
+	}
+	if v6 := guest.IPv6; v6 != nil {
+		payload.IPv6 = &guestIPv6Payload{Address: v6.Address.String(), Gateway: v6.Gateway.String()}
+	}
+	return payload, nil
+}
+
+func (w *Worker) bootstrapGuestNetworkNative(ctx context.Context, i core.Instance, payload guestNetworkPayload) error {
+	baseURL, err := w.envdURL(i)
+	if err != nil {
 		return err
+	}
+	body, err := json.Marshal(payload)
+	if err != nil || len(body) > 16<<10 {
+		return errors.New("cannot encode guest network bootstrap")
+	}
+	return w.postHostUpdate(ctx, baseURL+"/bootstrap/network-v1", i.AccessToken, body, "guest network bootstrap")
+}
+
+func (f *Firecracker) bootstrapGuestNetwork(ctx context.Context, i core.Instance, n fcNetwork, restored bool) error {
+	return f.bootstrapGuestNetworkWith(ctx, f.w, i, n, restored, false)
+}
+
+// Restored workloads remain frozen and use their captured identity until the
+// destination network has been acknowledged. Never downgrade a native failure.
+func (f *Firecracker) bootstrapGuestNetworkWith(ctx context.Context, w *Worker, i core.Instance, n fcNetwork, restored, native bool) error {
+	if err := validateGuestNetworkInputs(i, n); err != nil {
+		return err
+	}
+	if native {
+		payload, err := buildGuestNetworkPayload(i.Egress, n.Guest, restored)
+		if err != nil {
+			return err
+		}
+		return w.bootstrapGuestNetworkNative(ctx, i, payload)
 	}
 	script, err := guestNetworkScript(i.Egress, n.Guest, restored)
 	if err != nil {
 		return err
 	}
-	return f.shell(ctx, i, i.AccessToken, script)
+	return f.shellWith(ctx, w, i, i.AccessToken, script)
 }
 
 func guestNetworkScript(policy egress.Captured, guest firecracker.GuestNetwork, restored bool) (string, error) {
-	var resolvers []netip.Addr
-	if len(policy.Domains) > 0 || policy.HasBroker() {
-		// Domain-bearing and credential-broker policies route all guest DNS
-		// queries through the fixed IPv4 slot gateway (DNAT'd to the node's
-		// per-slot DNS proxy). Never publish direct upstream numeric resolvers
-		// into /etc/resolv.conf.
-		resolvers = []netip.Addr{netip.MustParseAddr(firecracker.GuestHostAlias)}
-	} else {
-		for _, rule := range policy.DNS {
-			address := rule.CIDR.Addr()
-			if !slices.Contains(resolvers, address) {
-				resolvers = append(resolvers, address)
-			}
-		}
-		if len(resolvers) > egress.MaxResolvers {
-			return "", errors.New("too many captured guest resolvers")
-		}
+	payload, err := buildGuestNetworkPayload(policy, guest, restored)
+	if err != nil {
+		return "", err
 	}
 	// Paths are fixed and relative to the process's explicit cwd "/", including
 	// PATH. No default user environment, working directory or shell text enters
@@ -177,12 +319,12 @@ for dir in etc run; do
 done
 `
 	dns := "options timeout:1 attempts:1 ndots:1\n"
-	if len(resolvers) == 0 {
+	if len(payload.Resolvers) == 0 {
 		dns += "nameserver 127.0.0.1\n"
 	}
-	for _, address := range resolvers {
+	for _, address := range payload.Resolvers {
 		// Validated canonical numeric addresses cannot introduce shell syntax.
-		dns += "nameserver " + address.String() + "\n"
+		dns += "nameserver " + address + "\n"
 	}
 	writeResolv := `next=$(mktemp etc/.cellglen-resolv.XXXXXX)
 trap 'rm -f -- "$next"' EXIT
@@ -191,17 +333,15 @@ chmod 644 "$next"
 mv -fT -- "$next" etc/resolv.conf
 trap - EXIT
 `
-	if !restored || policy.HasBroker() {
+	switch payload.ResolvMode {
+	case "replace":
 		script += writeResolv
-	} else if len(policy.Domains) == 0 {
-		// On a credential-stripped restore where no per-slot DNS proxy runs,
-		// replace a stale 172.30.0.1 resolver inherited from a credentialed
-		// parent without disturbing user-managed resolv.conf files.
+	case "replace-if-stale-slot-dns":
 		script += `if test -f etc/resolv.conf && test ! -L etc/resolv.conf; then
  stale_slot_dns=0
  while IFS= read -r line || test -n "$line"; do
   case "$line" in
-   "nameserver ` + firecracker.GuestHostAlias + `"|"nameserver ` + firecracker.GuestHostAlias + ` "*) stale_slot_dns=1; break;;
+   "nameserver ` + payload.StaleSlotDNS + `"|"nameserver ` + payload.StaleSlotDNS + ` "*) stale_slot_dns=1; break;;
   esac
  done < etc/resolv.conf
  if test "$stale_slot_dns" = 1; then
@@ -209,7 +349,7 @@ trap - EXIT
 fi
 `
 	}
-	if guest.IPv6 == nil {
+	if payload.IPv6 == nil {
 		// Native default-deny is authoritative even on IPv4-only guest kernels.
 		script += `if test -e proc/sys/net/ipv6/conf/eth0/disable_ipv6; then
  printf '1\n' > proc/sys/net/ipv6/conf/eth0/disable_ipv6
@@ -239,16 +379,16 @@ test "$(stat -c '%s' run/platform-network/ipv6)" -le 64
 read -r previous < run/platform-network/ipv6
 case "$previous" in *[!0-9a-f:/]*|'') exit 1;; esac
 case "$previous" in */64) ;; *) exit 1;; esac
-if test "$previous" != '` + guest.IPv6.Address.String() + `'; then
+if test "$previous" != '` + payload.IPv6.Address + `'; then
  ip -6 addr del "$previous" dev eth0
 fi
 `
 	}
-	script += "ip -6 addr replace " + guest.IPv6.Address.String() + " dev eth0 nodad\n" +
-		"ip -6 route replace default via " + guest.IPv6.Gateway.String() + " dev eth0\n" +
+	script += "ip -6 addr replace " + payload.IPv6.Address + " dev eth0 nodad\n" +
+		"ip -6 route replace default via " + payload.IPv6.Gateway + " dev eth0\n" +
 		`next=$(mktemp run/platform-network/.ipv6.XXXXXX)
 trap 'rm -f -- "$next"' EXIT
-printf '%s\n' '` + guest.IPv6.Address.String() + `' > "$next"
+printf '%s\n' '` + payload.IPv6.Address + `' > "$next"
 mv -fT -- "$next" run/platform-network/ipv6
 trap - EXIT
 `
@@ -314,5 +454,6 @@ func (w *Worker) transactionStorage(ctx context.Context, i core.Instance, storag
 	if response.StatusCode != http.StatusNoContent {
 		return errors.New("bootstrap transaction refused")
 	}
+	drainEnvdAck(response.Body)
 	return nil
 }
