@@ -1,0 +1,39 @@
+CHANGELOG.md
+  s_b3da982d60fd84::t_e43e6c6c81a5a3 20
+docs/reference/api.md
+  s_b3da982d60fd84::t_14e27bf6adfd73 163-168
+internal/envd/auth_test.go
+  s_b3da982d60fd84::t_b761aeea399b6f 4-10,36-136
+internal/guestproxy/stream.go
+  s_b3da982d60fd84::t_1d130cdf8305c7 300-345
+internal/guestproxy/stream_transport.go
+  s_b3da982d60fd84::t_759d91c6e130c1 64-66,90,93,98-99,124
+internal/nodeagent/autopause.go
+  s_b3da982d60fd84::t_bf8643fb3b5cfc 36-37
+internal/nodeagent/autopause_test.go
+  s_b3da982d60fd84::t_6cc00241c6147e 171-175,289-377,427-457
+internal/nodeagent/suspension.go
+  s_b3da982d60fd84::t_c623ca0bfb2a4a 34,247,251,499-505,626
+internal/nodeagent/websocket_test.go
+  s_b3da982d60fd84::t_8ff33220dd5da3 5,17,133-134,137,142-144,157-158,164-219,223-231,235-239,248-252,267,269-274,281-285,290-294
+internal/server/autopause_test.go
+  s_b3da982d60fd84::t_52e62e96a3ad62 45,47,51,54-62,75-82,116,129-134,137-138,142,146,183-217,221-245,252-258,263,267,273-274,276-291,295-308,351-356,419-421,423,593,640,739,741-742
+internal/server/signed_urls_test.go
+  s_b3da982d60fd84::t_ec3aacc2d35bb6 132,146-153,155-156
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ff34c487b5e03508a67a2adbb9f13e83a129f501",
+  "prompts": {},
+  "sessions": {
+    "s_b3da982d60fd84": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "092c6fca-465f-4273-8e08-0fafe1668b76",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
