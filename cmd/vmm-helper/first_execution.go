@@ -23,7 +23,7 @@ func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, m
 	if s.ExecutionStarted {
 		return errors.New("guest execution already started")
 	}
-	if mode != "cold" && mode != "load" || (mode == "load") != (s.SnapshotID != "") {
+	if mode != "cold" && mode != "load" || (mode == "load") != (s.SnapshotID != "") || s.UFFD && mode != "load" {
 		return errors.New("boot mode does not match recorded spawn")
 	}
 	if err := s.SpawnConfiguration.Validate(mode == "load", c.MaxCaptureMiB); err != nil {
@@ -33,7 +33,11 @@ func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, m
 		return err
 	}
 	if mode == "load" {
-		return api(ctx, "/snapshot/load", map[string]any{"snapshot_path": "/restore/snapshot.state", "mem_backend": map[string]any{"backend_path": "/restore/snapshot.mem", "backend_type": "File"}, "enable_diff_snapshots": true, "resume_vm": true, "network_overrides": []any{map[string]any{"iface_id": "eth0", "host_dev_name": "tap0"}}})
+		backend := firecracker.MemBackendFile
+		if s.UFFD {
+			backend = firecracker.MemBackendUffd
+		}
+		return api(ctx, "/snapshot/load", firecracker.SnapshotLoadPayload(backend, firecracker.JailUFFDSock))
 	}
 	configuration := s.SpawnConfiguration
 	for _, request := range []struct {
@@ -51,6 +55,24 @@ func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, m
 		}
 	}
 	return nil
+}
+
+// Firecracker needed to create api.sock, but from now on it needs only
+// search permission on /run to reach the separately mounted UFFD socket.
+func prebootAPISocket(run *os.File) (*os.File, error) {
+	if err := setOwnerMode(run, 0, 0, 0755); err != nil {
+		return nil, err
+	}
+	socket, err := beneath(run, "api.sock", unix.O_PATH, 0)
+	if err != nil {
+		return nil, err
+	}
+	status, err := statFile(socket)
+	if err != nil || status.Mode&unix.S_IFMT != unix.S_IFSOCK || status.Uid != 0 || status.Mode&0077 != 0 {
+		socket.Close()
+		return nil, errors.New("preboot API socket is not root-only")
+	}
+	return socket, nil
 }
 
 func (h *authority) boot(peerGID int, s state, mode string) (result error) {
@@ -81,18 +103,11 @@ func (h *authority) boot(peerGID int, s state, mode string) (result error) {
 		return err
 	}
 	defer run.Close()
-	if err := setOwnerMode(run, 0, 0, 0755); err != nil {
-		return err
-	}
-	socket, err := beneath(run, "api.sock", unix.O_PATH, 0)
+	socket, err := prebootAPISocket(run)
 	if err != nil {
 		return err
 	}
 	defer socket.Close()
-	status, err := statFile(socket)
-	if err != nil || status.Mode&unix.S_IFMT != unix.S_IFSOCK || status.Uid != 0 || status.Mode&0077 != 0 {
-		return errors.New("preboot API socket is not root-only")
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {

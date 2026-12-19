@@ -57,7 +57,7 @@ func (f *Firecracker) recordVMOrigin(i core.Instance, snap *core.Snapshot, mem s
 	if snap != nil {
 		o.SourceSnapshotID = snap.ID
 		if compact == nil {
-			o.ParentFullMemPath = mem // v0.1: still bound inside the jail
+			o.ParentFullMemPath = mem // v0.1: retained by the file mount or UFFD backing
 		} else if compact.Mode == fcHibernationModeDiff {
 			o.fcSnapshotBase = compact.fcSnapshotBase
 			o.ParentMemDiffFile, o.ParentMemPayload = fcParentMemName, &compact.MemPayload

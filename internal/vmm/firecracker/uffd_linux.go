@@ -23,10 +23,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// vmm-helper jails Firecracker with pivot_root. To use UFFD the helper must
-// bind-mount <Home>/vms/<id>/uffd.sock at /run/uffd.sock and issue the first
-// PUT /snapshot/load with backend_type "Uffd". A host path alone won't work.
-const JailUFFDSock = "/run/uffd.sock"
+// Only the socket inode is bound into the jail, never its host directory.
+const (
+	UFFDSocketName = "uffd.sock"
+	JailUFFDSock   = "/run/" + UFFDSocketName
+)
 
 type MemBackend string
 
@@ -141,7 +142,9 @@ type UFFDMemoryMapping struct {
 	BaseHostVirtAddr uint64 `json:"base_host_virt_addr"`
 	Size             uint64 `json:"size"`
 	Offset           uint64 `json:"offset"`
-	PageSizeKiB      uint64 `json:"page_size_kib,omitempty"`
+	PageSize         uint64 `json:"page_size,omitempty"`
+	// Firecracker 1.17 sends both fields in bytes despite the legacy name.
+	PageSizeKiB uint64 `json:"page_size_kib,omitempty"`
 }
 
 type uffdRegion struct {
@@ -156,14 +159,16 @@ func uffdRegions(mappings []UFFDMemoryMapping, size int64) ([]uffdRegion, error)
 	sort.Slice(mappings, func(i, j int) bool { return mappings[i].BaseHostVirtAddr < mappings[j].BaseHostVirtAddr })
 	regions := make([]uffdRegion, len(mappings))
 	for i, m := range mappings {
-		page := uint64(os.Getpagesize())
-		if m.PageSizeKiB != 0 {
-			if m.PageSizeKiB > (1<<30)/1024 {
-				return nil, errors.New("UFFD page size too large")
-			}
-			page = m.PageSizeKiB * 1024
+		page := m.PageSize
+		if page == 0 {
+			page = m.PageSizeKiB
+		} else if m.PageSizeKiB != 0 && m.PageSizeKiB != page {
+			return nil, errors.New("conflicting UFFD page sizes")
 		}
-		if page < uint64(os.Getpagesize()) || page&(page-1) != 0 || m.BaseHostVirtAddr%page != 0 || m.Size == 0 || m.Size%page != 0 || m.Offset%page != 0 {
+		if page == 0 {
+			page = uint64(os.Getpagesize())
+		}
+		if page < uint64(os.Getpagesize()) || page > 1<<30 || page&(page-1) != 0 || m.BaseHostVirtAddr%page != 0 || m.Size == 0 || m.Size%page != 0 || m.Offset%page != 0 {
 			return nil, fmt.Errorf("invalid UFFD mapping alignment at region %d", i)
 		}
 		if m.Size > math.MaxUint64-m.BaseHostVirtAddr || m.Offset > uint64(size) || m.Size > uint64(size)-m.Offset {
@@ -530,23 +535,22 @@ func (l *uffdLoop) listen() error {
 	if err != nil {
 		return err
 	}
-	path := l.path
-	if len(path) > 95 {
-		dir, err := unix.Open(filepath.Dir(path), unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-		if err != nil {
-			return err
-		}
-		defer unix.Close(dir)
-		path = fmt.Sprintf("/proc/self/fd/%d/%s", dir, filepath.Base(path))
-	}
-	if err = unix.Bind(l.listenFD, &unix.SockaddrUnix{Name: path}); err != nil {
-		return err
-	}
-	l.socket, err = os.Lstat(l.path)
+	// Pin the private parent before bind, even for short paths. This also
+	// keeps long VM identifiers and Homes out of sun_path.
+	dir, err := openUFFDDir(filepath.Dir(l.path))
 	if err != nil {
 		return err
 	}
-	if err = os.Chmod(l.path, 0600); err != nil {
+	defer unix.Close(dir)
+	path := fmt.Sprintf("/proc/self/fd/%d/%s", dir, filepath.Base(l.path))
+	if err = unix.Bind(l.listenFD, &unix.SockaddrUnix{Name: path}); err != nil {
+		return err
+	}
+	l.socket, err = os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if err = os.Chmod(path, 0600); err != nil {
 		return err
 	}
 	if err = unix.Listen(l.listenFD, 1); err != nil {
@@ -928,12 +932,52 @@ func (l *uffdLoop) populate(r *uffdRegion, idx, addr uint64, length int64, zero 
 	return errUFFDStopped
 }
 
+func openUFFDDir(path string) (int, error) {
+	return unix.Openat2(unix.AT_FDCWD, path, &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW,
+		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	})
+}
+
+// ValidateUFFDSocket is shared by the node preflight and the helper. Each
+// side must stat its own pinned descriptors; the node's check grants no trust.
+func ValidateUFFDSocket(dir, sock *unix.Stat_t, nodeUID int) error {
+	if sock.Mode&unix.S_IFMT != unix.S_IFSOCK || sock.Nlink != 1 || int(sock.Uid) != nodeUID {
+		return errors.New("UFFD input must be a node-owned single-link socket")
+	}
+	if dir.Mode&unix.S_IFMT != unix.S_IFDIR || int(dir.Uid) != nodeUID || dir.Mode&0022 != 0 {
+		return errors.New("UFFD VM directory must be node-owned and not writable by others")
+	}
+	return nil
+}
+
+func checkUFFDSocket(vmDir string, nodeUID int) error {
+	dir, err := openUFFDDir(vmDir)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(dir)
+	fd, err := unix.Openat(dir, UFFDSocketName, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	var parent, sock unix.Stat_t
+	if err = unix.Fstat(dir, &parent); err != nil {
+		return err
+	}
+	if err = unix.Fstat(fd, &sock); err != nil {
+		return err
+	}
+	return ValidateUFFDSocket(&parent, &sock, nodeUID)
+}
+
 func (d *Driver) UFFDSocketPath(id string) (string, error) {
 	v, err := d.vm(id)
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(v.Dir, "uffd.sock"), nil
+	return filepath.Join(v.Dir, UFFDSocketName), nil
 }
 
 // StartUFFD takes ownership of backing on success, independently of the

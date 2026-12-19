@@ -19,13 +19,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// UFFD is an explicit capability, not a change to the existing helper
-// protocol. The socket is the only RAM source: for a diff, s.Mem is not
-// materialized. The driver must expose the socket in the jail before load.
-type fcUFFDRestoreDriver interface {
-	RestoreWithUFFD(ctx context.Context, id string, s fcSnapshot, disk string, n fcNetwork, p RuntimeCPUPlacement, uffdSock string) (fcRun, error)
-}
-
 type fcUFFDManager struct {
 	mu             sync.Mutex
 	handlers       map[string]*firecracker.UFFDHandler
@@ -186,6 +179,7 @@ func (f *Firecracker) restoreWithUFFD(ctx context.Context, id string, input fcSn
 	var err error
 	if compact != nil && compact.Mode == fcHibernationModeDiff && base != nil {
 		backing, err = fcPinnedMemOverlay(ctx, source, f.vmDir(id), compact, base)
+		input.Mem = "" // Only snapshot.state exists in the materialized directory.
 	} else {
 		backing, err = fcBuildSparseMemBacking(input.Mem)
 	}
@@ -218,7 +212,7 @@ func (f *Firecracker) startUFFD(id string, backing firecracker.UFFDBacking) (*fi
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, "", err
 	}
-	path := filepath.Join(dir, "uffd.sock")
+	path := filepath.Join(dir, firecracker.UFFDSocketName)
 	h, err := firecracker.NewUFFDHandler(path, backing, m.uffdOpts...)
 	if err != nil {
 		return nil, "", err

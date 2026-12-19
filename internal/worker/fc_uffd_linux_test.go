@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -244,7 +245,7 @@ func TestFCUFFDResolveMemBackend(t *testing.T) {
 	}
 }
 
-// Keep the fcDriver interface unchanged. Only this mock advertises UFFD.
+// Exercise page faults and failure cleanup without a jailed VMM.
 type fcUFFDTestDriver struct {
 	fcAbsentDriver
 	t           *testing.T
@@ -436,6 +437,156 @@ func TestFCUFFDUnsupportedDriverAndProbe(t *testing.T) {
 			t.Fatal("auto did not use File restore")
 		}
 		fcMust(t, f.Remove(t.Context(), i))
+	}
+}
+
+// Keep the production adapter, driver, backing selection and handler. Only
+// the privileged helper is replaced; the fixture already supplies networking.
+func fcWiredRestoreDriver(t *testing.T, f *Firecracker) string {
+	t.Helper()
+	home := f.Config().Home
+	helper := filepath.Join(t.TempDir(), "helper")
+	counters, err := readProcessCounters(uint32(os.Getpid()))
+	fcMust(t, err)
+	t.Setenv(firecracker.HelperDaemonSocketEnv, "off")
+	t.Setenv("FC_TEST_HOME", home)
+	t.Setenv("FC_TEST_RUN", fmt.Sprintf(`{"PID":%d,"StartTicks":%d}`, os.Getpid(), counters.start))
+	t.Setenv("FC_TEST_FAIL_BOOT", "")
+	fcMust(t, os.WriteFile(helper, []byte(`#!/bin/sh
+set -eu
+case "$1" in
+status) printf '{"slot":%s}' "${5:-0}";;
+spawn)
+	printf '%s\n' "$*" >> "$FC_TEST_HOME/restore.log"
+	[ "$(cat)" = '{}' ]
+	[ -f "$FC_TEST_HOME/snapshots/$7/snapshot.state" ]
+	if [ "${8:-}" = --uffd ]; then
+		[ -S "$FC_TEST_HOME/vms/$3/uffd.sock" ]
+	else
+		[ ! -e "$FC_TEST_HOME/vms/$3/uffd.sock" ]
+		[ -f "$FC_TEST_HOME/snapshots/$7/snapshot.mem" ]
+	fi
+	printf '%s' "$FC_TEST_RUN";;
+boot)
+	printf '%s\n' "$*" >> "$FC_TEST_HOME/restore.log"
+	[ -z "$FC_TEST_FAIL_BOOT" ];;
+kill|clean) exit 0;;
+*) exit 1;;
+esac
+`), 0700))
+	f.maxSlots = 1
+	f.driver = fcDriverAdapter{&firecracker.Driver{Root: home, Helper: helper}}
+	t.Cleanup(func() { _ = f.CloseUFFD() })
+	return filepath.Join(home, "restore.log")
+}
+
+func TestFCWiredRestoreBackends(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode string
+		probe      error
+		uffd       bool
+	}{
+		{"file", "file", nil, false},
+		{"uffd", "uffd", nil, true},
+		{"auto-available", "auto", nil, true},
+		{"auto-denied", "auto", unix.EPERM, false},
+		{"auto-unavailable", "auto", unix.ENOSYS, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(firecracker.MemBackendEnv, "file")
+			f, cycle, i := fcCycleFixture(t)
+			cycle.setPage(3, 0x74)
+			wantDiff := bytes.Clone(cycle.ram)
+			snap, _ := fcHibernate(t, f, i, "wired")
+			commands := fcWiredRestoreDriver(t, f)
+			t.Setenv(firecracker.MemBackendEnv, tc.mode)
+			f.uffd.probe = func() error {
+				if tc.mode == "file" {
+					t.Fatal("explicit file restore probed userfaultfd")
+				}
+				return tc.probe
+			}
+			var logs bytes.Buffer
+			previous := log.Writer()
+			defer log.SetOutput(previous)
+			log.SetOutput(&logs)
+			for _, diff := range []bool{false, true} {
+				fcMust(t, os.WriteFile(commands, nil, 0600))
+				dir := f.template
+				want := fcBytes(t, filepath.Join(dir, "snapshot.mem"))
+				var err error
+				if diff {
+					i.ID, i.AccessToken = "clone", strings.Repeat("b", 64)
+					dir, want = f.materializedSnapshotDir(i.ID), wantDiff
+					_, err = f.Restore(t.Context(), i, core.Storage{}, snap)
+				} else {
+					_, err = f.Provision(t.Context(), i, core.Storage{})
+				}
+				fcMust(t, err)
+				suffix := ""
+				h := f.uffdHandler(i.ID)
+				if tc.uffd {
+					suffix = " --uffd"
+					if h == nil {
+						t.Fatal("missing worker listener")
+					}
+					if firecracker.ProbeUserfaultFD() == nil {
+						fcUFFDFaultKernel(t, h, want)
+					} else {
+						peer := fcUFFDPair(t, h, int64(len(want)))
+						defer unix.Close(peer)
+					}
+				} else if h != nil {
+					t.Fatal("file restore retained a handler")
+				}
+				mem := filepath.Join(dir, "snapshot.mem")
+				if diff && tc.uffd {
+					if _, err := os.Lstat(mem); !os.IsNotExist(err) {
+						t.Fatalf("overlay restore materialized RAM: %v", err)
+					}
+				} else if !bytes.Equal(fcBytes(t, mem), want) {
+					t.Fatal("incorrect file-backed RAM")
+				}
+				expected := fmt.Sprintf("spawn --id %s --slot 1 --snapshot %s%s\nboot --id %s --slot 1 --mode load\n", i.ID, filepath.Base(dir), suffix, i.ID)
+				if got := string(fcBytes(t, commands)); got != expected {
+					t.Fatalf("unexpected helper commands:\n%s\nwant:\n%s", got, expected)
+				}
+				fcMust(t, f.Remove(t.Context(), i))
+				if _, err := os.Lstat(f.vmDir(i.ID)); !os.IsNotExist(err) || f.uffdHandler(i.ID) != nil {
+					t.Fatalf("retained handler or VM directory after remove: %v", err)
+				}
+			}
+			log.SetOutput(previous)
+			expected := 0
+			if tc.probe != nil {
+				expected = 1
+			}
+			if count := strings.Count(logs.String(), "firecracker_mem_backend requested=auto selected=file"); count != expected {
+				t.Fatalf("fallback logged %d times, want %d: %s", count, expected, logs.String())
+			}
+		})
+	}
+}
+
+func TestFCWiredAutoDoesNotRetryDispatchedRestore(t *testing.T) {
+	t.Setenv(firecracker.MemBackendEnv, "file")
+	f, _, i := fcCycleFixture(t)
+	fcMust(t, f.Remove(t.Context(), i))
+	commands := fcWiredRestoreDriver(t, f)
+	t.Setenv(firecracker.MemBackendEnv, "auto")
+	t.Setenv("FC_TEST_FAIL_BOOT", "1")
+	f.uffd.probe = func() error { return nil }
+	_, err := f.Provision(t.Context(), i, core.Storage{})
+	var startup *StartupError
+	if !errors.As(err, &startup) || !startup.CleanupComplete() {
+		t.Fatalf("failed load did not clean up: %v", err)
+	}
+	got := string(fcBytes(t, commands))
+	if strings.Count(got, "spawn ") != 1 || strings.Count(got, "boot ") != 1 || !strings.Contains(got, " --uffd\n") {
+		t.Fatalf("unexpected retry or fallback after dispatch: %s", got)
+	}
+	if _, err := os.Lstat(f.vmDir(i.ID)); !os.IsNotExist(err) || f.uffdHandler(i.ID) != nil {
+		t.Fatalf("failed load retained handler or VM directory: %v", err)
 	}
 }
 

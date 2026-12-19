@@ -215,8 +215,8 @@ func TestUFFDHandshakeRejectsInvalidInput(t *testing.T) {
 	page := uint64(os.Getpagesize())
 	one := UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: page}
 	valid := uffdJSON(t, one)
-	mapping := func(addr, n, off, kib uint64) []byte {
-		return uffdJSON(t, UFFDMemoryMapping{addr, n, off, kib})
+	mapping := func(addr, n, off, pageSize uint64) []byte {
+		return uffdJSON(t, UFFDMemoryMapping{BaseHostVirtAddr: addr, Size: n, Offset: off, PageSize: pageSize})
 	}
 	mem := uffdFile(t, 8, nil)
 	for _, tc := range []struct {
@@ -230,12 +230,13 @@ func TestUFFDHandshakeRejectsInvalidInput(t *testing.T) {
 		{"oversized", append(bytes.Repeat([]byte(" "), 64<<10), valid...), 1},
 		{"base", mapping(uffdTestAddr+1, page, 0, 0), 1}, {"size", mapping(uffdTestAddr, page+1, 0, 0), 1},
 		{"zero-size", mapping(uffdTestAddr, 0, 0, 0), 1}, {"offset", mapping(uffdTestAddr, page, 1, 0), 1},
-		{"small-page", mapping(uffdTestAddr, page, 0, 1), 1}, {"non-power-of-two", mapping(0, page*3, 0, 3*page/1024), 1},
-		{"page-overflow", mapping(0, page, 0, math.MaxUint64/1024+1), 1}, {"page-limit", mapping(0, page, 0, 1<<21), 1},
+		{"small-page", mapping(uffdTestAddr, page, 0, 1), 1}, {"non-power-of-two", mapping(0, page*3, 0, 3*page), 1},
+		{"page-limit", mapping(0, page, 0, 1<<31), 1},
+		{"inconsistent-pages", uffdJSON(t, UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: page, PageSize: page, PageSizeKiB: 2 * page}), 1},
 		{"address-overflow", mapping(math.MaxUint64-page+1, page, 0, 0), 1},
 		{"offset-overflow", mapping(0, page, math.MaxUint64-page+1, 0), 1},
 		{"out-of-bounds", mapping(0, 2*page, 7*page, 0), 1},
-		{"overlap", uffdJSON(t, one, UFFDMemoryMapping{uffdTestAddr - page, 2 * page, page, 0}), 1},
+		{"overlap", uffdJSON(t, one, UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr - page, Size: 2 * page, Offset: page}), 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := uffdFDCount(t)
@@ -293,7 +294,9 @@ func TestUFFDSocketAndSplitHandshake(t *testing.T) {
 	}
 	pair := uffdSocketPair(t)
 	conn := uffdConnect(t, path)
-	payload := uffdJSON(t, UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: uint64(os.Getpagesize())})
+	// The deprecated page_size_kib is also in bytes on the v1.17 wire.
+	page := os.Getpagesize()
+	payload := fmt.Appendf(nil, `[{"base_host_virt_addr":%d,"size":%d,"offset":0,"page_size":%d,"page_size_kib":%d}]`, uffdTestAddr, page, page, page)
 	uffdMust(t, unix.Sendmsg(conn, payload[:2], unix.UnixRights(pair[0]), nil, 0))
 	uffdMust(t, unix.Close(pair[0]))
 	uffdMust(t, unix.Sendmsg(conn, payload[2:], nil, nil, 0))
@@ -546,7 +549,7 @@ func TestUFFDOverlayPageIn(t *testing.T) {
 func TestUFFDMultiRegionAndInvalidFault(t *testing.T) {
 	p := uint64(os.Getpagesize())
 	mem := uffdFile(t, 4, map[int]byte{1: 0x31, 2: 0x32})
-	mapping := []UFFDMemoryMapping{{uffdTestAddr + 5*p, 2 * p, 0, p / 1024}, {uffdTestAddr, 2 * p, 2 * p, 0}}
+	mapping := []UFFDMemoryMapping{{BaseHostVirtAddr: uffdTestAddr + 5*p, Size: 2 * p, PageSizeKiB: p}, {BaseHostVirtAddr: uffdTestAddr, Size: 2 * p, Offset: 2 * p}}
 	calls, stats, err := uffdRun(t, uffdOpen(t, mem), mapping, []uffdMsg{uffdFault(0), uffdFault(6), uffdFault(3)}, nil)
 	if err == nil || stats.Errors != 1 || stats.Faults != 3 {
 		t.Fatalf("gap accepted: %+v, %v", stats, err)
@@ -591,7 +594,7 @@ func TestUFFDPrefetchLimitsAndHugePage(t *testing.T) {
 	p := uint64(os.Getpagesize())
 	const huge = 2 << 20
 	mem := uffdFile(t, 2*huge/int(p), map[int]byte{1: 0xc4})
-	mappings := []UFFDMemoryMapping{{uffdTestAddr, 2 * huge, 0, huge / 1024}}
+	mappings := []UFFDMemoryMapping{{BaseHostVirtAddr: uffdTestAddr, Size: 2 * huge, PageSize: huge}}
 	calls, stats, err := uffdRun(t, uffdOpen(t, mem), mappings, []uffdMsg{uffdFault(1), uffdFault(huge / p)}, nil)
 	uffdMust(t, err)
 	if len(calls) != 2 || calls[0].addr != uffdTestAddr || calls[0].length != huge || calls[0].data[p] != 0xc4 || calls[1].kind != "zero" || calls[1].length != huge || stats.PrefetchPages != 0 {
