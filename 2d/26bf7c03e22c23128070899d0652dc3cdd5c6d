@@ -1,0 +1,21 @@
+internal/envd/process.go
+  s_1e07eb78a3d252::t_f20db8d25d51ec 19,28-30,248-253,442-622,914,933,942,959,999
+internal/envd/process_test.go
+  s_1e07eb78a3d252::t_0e935f7af0a424 12,17-18,25,88-319
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2d26bf7c03e22c23128070899d0652dc3cdd5c6d",
+  "prompts": {},
+  "sessions": {
+    "s_1e07eb78a3d252": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "b030174d-696f-4c33-9e73-f8fcd493ddd6",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
