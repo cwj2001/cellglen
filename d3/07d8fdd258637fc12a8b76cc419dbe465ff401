@@ -1,0 +1,27 @@
+CHANGELOG.md
+  s_d72d187f9dc822::t_b0fb2df81bfbba 9-49,75-76
+README.md
+  s_d72d187f9dc822::t_ac37b18ad5e093 26,39,45
+ROADMAP.md
+  s_d72d187f9dc822::t_50c8ab29a433f4 3,5,7,9,11-33,35,37-38,40-41,45,48-50
+docs/.vitepress/config.mts
+  s_d72d187f9dc822::t_a388e9a54652d2 77
+docs/.vitepress/theme/Home.vue
+  s_d72d187f9dc822::t_76d712ecdbf4ca 11,57-58
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d307d8fdd258637fc12a8b76cc419dbe465ff401",
+  "prompts": {},
+  "sessions": {
+    "s_d72d187f9dc822": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a25e8d-a2da-71ff-a9f1-02ed8f98ac2e",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
