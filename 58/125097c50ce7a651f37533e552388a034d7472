@@ -1,0 +1,81 @@
+internal/datagateway/config.go
+  s_49de5ba153613f::t_353949b114833b 18-19
+internal/datagateway/config_fields.go
+  s_49de5ba153613f::t_e0b0d9db4ce013 6,21-29
+internal/datagateway/gateway.go
+  s_49de5ba153613f::t_34a089d46f58d9 57,59
+internal/datagateway/handler.go
+  s_49de5ba153613f::t_f25b951c12d5f1 13,51,91-109,112-124,130-133,146-150,159-160,162-164,171,187-190,212-214
+internal/datagateway/host_test.go
+  s_49de5ba153613f::t_bb6f1e37cb7802 1-243
+internal/envd/auth.go
+  s_49de5ba153613f::t_48d3e09e987f86 8,14,61-77
+internal/envd/auth_test.go
+  s_49de5ba153613f::t_2ce69c84daaece 1-28
+internal/guestproxy/host.go
+  s_49de5ba153613f::t_fda1902f3acc6d 1-80
+internal/guestproxy/host_test.go
+  s_49de5ba153613f::t_ece9fe12232224 1-107
+internal/guestproxy/policy.go
+  s_49de5ba153613f::t_08f98751484f89 12,14,20-29,69-77,120-134,153-180,186,189-196,200,206-224,235-248,257-261,282-284,306
+internal/guestproxy/signed_url.go
+  s_49de5ba153613f::t_1ba3e220d6eb44 1-165
+internal/guestproxy/signed_url_test.go
+  s_49de5ba153613f::t_4d98e53dd0c3c6 1-153
+internal/guestproxy/stream.go
+  s_49de5ba153613f::t_e38ec3d4c56e95 4,8,29-31,246-279,332-339,392,403-409,414,457,459
+internal/guestproxy/websocket.go
+  s_49de5ba153613f::t_e5610d170ef7ea 1-40
+internal/guestproxy/websocket_test.go
+  s_49de5ba153613f::t_9b067301dd7d9b 1-131
+internal/nodeagent/agent.go
+  s_49de5ba153613f::t_0648521a93c9ff 445-446,455-458,480-482,484,489,491-494
+internal/nodeagent/client.go
+  s_49de5ba153613f::t_ae63b9250b759d 24-28,56,66-70,189,195-197,209-212,216-225,228-233
+internal/nodeagent/config_fields.go
+  s_49de5ba153613f::t_119640a028ad7e 7,11,78-87
+internal/nodeagent/data.go
+  s_49de5ba153613f::t_5958b25e5ae746 13-15,57,67-69,73,114,117,119,121,123-130,133,137,141-146,150,170,188,214,219,229,242,246-248,251,295,300-301
+internal/nodeagent/data_client.go
+  s_49de5ba153613f::t_3a6dd096e26b9e 5,9-11,23-36,52,55-59,62,65,67-68,72-77
+internal/nodeagent/data_stream_concurrent_test.go
+  s_49de5ba153613f::t_f063ff5aa715dc 87
+internal/nodeagent/export_stream_test.go
+  s_49de5ba153613f::t_108565001fe2cb 7,36-60,64,66-68
+internal/nodeagent/journal_cache_test.go
+  s_49de5ba153613f::t_8d25f680b16104 13,206
+internal/nodeagent/signed_url_test.go
+  s_49de5ba153613f::t_4d47d6cffbbd1b 1-208
+internal/nodeagent/websocket_test.go
+  s_49de5ba153613f::t_4264e0615ff004 1-172
+internal/nodeagent/wire.go
+  s_49de5ba153613f::t_64a61c6a7b8198 24
+internal/server/config.go
+  s_49de5ba153613f::t_b29c85c25d1e03 31-32
+internal/server/config_fields.go
+  s_49de5ba153613f::t_c65f666df40a38 8,12,122-136
+internal/server/proxy.go
+  s_49de5ba153613f::t_c261f35ed2c44a 7,18-21,23-30
+internal/server/server.go
+  s_49de5ba153613f::t_41718ed7fc29fd 183,332-334,357-359
+internal/server/signed_urls.go
+  s_49de5ba153613f::t_100767ea5fe280 1-130
+internal/server/signed_urls_test.go
+  s_49de5ba153613f::t_3ea1bc73025f07 1-355
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "58125097c50ce7a651f37533e552388a034d7472",
+  "prompts": {},
+  "sessions": {
+    "s_49de5ba153613f": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "53b87fe7-a7f1-43ce-ae1f-57da6b21a579",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
