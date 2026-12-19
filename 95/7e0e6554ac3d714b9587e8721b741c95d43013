@@ -1,0 +1,29 @@
+cmd/vmm-helper/jailer_test.go
+  s_71900ed9223050::t_99752faef63f87 1-15,17-192,194-212,222,235,269-294
+cmd/vmm-helper/lifecycle.go
+  s_71900ed9223050::t_17a17f25abb417 5,11,166-255,403-411,434-440
+cmd/vmm-jailer/Makefile
+  s_71900ed9223050::t_d62c1f0193e895 1-13
+cmd/vmm-jailer/main.c
+  s_71900ed9223050::t_7f7416227572e2 1-301
+internal/vmm/firecracker/uffd_linux.go
+  s_71900ed9223050::t_bffb9dbbd473f4 485-486,511-516,604-609,611-612,621-746,748-759,769,786-792,796-800,804,806,818,828,831,833,850-855,859-861,863-886,888-897,899-901,904,907-921,923-926,928,933-945,955-982,984-991,997-1011,1013,1018-1029,1035,1047,1051,1055,1061-1099,1102-1109,1112-1139,1141-1142,1152-1165,1167-1168,1171,1174,1185,1217,1220-1229,1233,1240,1243,1273-1276
+internal/vmm/firecracker/uffd_linux_test.go
+  s_71900ed9223050::t_4395fbdd249a93 14,672-674,920-1055,1056-1075,1083-1144
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "957e0e6554ac3d714b9587e8721b741c95d43013",
+  "prompts": {},
+  "sessions": {
+    "s_71900ed9223050": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "9fb42dad-da42-4f7a-8c33-2f446da8a700",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
