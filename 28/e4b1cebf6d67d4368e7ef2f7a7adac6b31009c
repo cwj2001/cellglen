@@ -1,0 +1,51 @@
+cmd/vmm-helper/authority.go
+  s_a7b86ebfde2804::t_8d827f9a2907ce 398-415,434-436
+cmd/vmm-helper/daemon.go
+  s_a7b86ebfde2804::t_fc60cb3beed1d2 425-427
+cmd/vmm-helper/lifecycle.go
+  s_a7b86ebfde2804::t_d50edd2b92d568 23-26,32,40,684-685,697,699-701,834-841,843-844,852-854,856-858,876,914
+cmd/vmm-helper/main.go
+  s_a7b86ebfde2804::t_e53cf2e1871ecd 79,82,328-336,598,629-631,649,660-674,678,681-683,686
+cmd/vmm-helper/netns_pool_test.go
+  s_a7b86ebfde2804::t_4ffa72e7c1e63a 111
+cmd/vmm-helper/network_policy.go
+  s_a7b86ebfde2804::t_d55d3c3bec551e 997-1012,1014,1018-1020,1138,1145,1158,1170,1172-1173
+cmd/vmm-helper/nft_netlink_test.go
+  s_a7b86ebfde2804::t_a6e85f8024f834 7,10,41-131,746,749
+cmd/vmm-helper/uffd_test.go
+  s_a7b86ebfde2804::t_cfe9587df42744 4-5,7,265-306
+internal/envd/network_bootstrap.go
+  s_a7b86ebfde2804::t_060dae993d61a3 152-161,285,290,293
+internal/envd/network_bootstrap_test.go
+  s_a7b86ebfde2804::t_47c2b5462df884 15,21-23,283-350
+internal/vmm/firecracker/driver.go
+  s_a7b86ebfde2804::t_c5382d68025218 53-54,61-62,360-363,391-398,427,430-440,460,463-470,477-480,488-495,562,566
+internal/vmm/firecracker/uffd_linux.go
+  s_a7b86ebfde2804::t_26392fff861d06 316-322,326-328,335-358,361,363-364,367,369,374-376,383-391,393-395,397,404,409-410,421,424,488-493,506-510,527,537-591,602-605,610-611,614-618,628,632,636-640,692-693,698,754-755,757,774-776,778-779
+internal/vmm/firecracker/uffd_linux_test.go
+  s_a7b86ebfde2804::t_f36ff21eb5d897 7,14,511-548,764-864
+internal/worker/fc_driver.go
+  s_a7b86ebfde2804::t_cee656fba2fca7 16,38-39
+internal/worker/fc_engine.go
+  s_a7b86ebfde2804::t_b585cd95229d9f 59-62,66,70-75,855-860,873,1145-1153,1159-1179,1211-1213
+internal/worker/fc_uffd_linux.go
+  s_a7b86ebfde2804::t_7af5a56f9cda01 69,72-75,78-80,87-97,99-122,128-132,138,148,155-164,170-172,174,237,241-242,246-267,269,273-319
+internal/worker/fc_uffd_linux_test.go
+  s_a7b86ebfde2804::t_1efffc6adf6fa3 15,165-170,199-209,211,266-271,280-282,303-305,319-320,323,329-333,336,395-590,615-618,711-725,745-756,771
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "28e4b1cebf6d67d4368e7ef2f7a7adac6b31009c",
+  "prompts": {},
+  "sessions": {
+    "s_a7b86ebfde2804": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "9c1ae90b-32ff-4437-896b-e0859ed1ee2d",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
