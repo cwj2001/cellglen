@@ -9,6 +9,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/managementjson"
+	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/worker"
 	"golang.org/x/sys/unix"
 	"io"
@@ -28,28 +29,30 @@ type TLSFiles struct {
 	CAFile   string `json:"caFile"`
 }
 type Config struct {
-	ID                           string                    `json:"id"`
-	StateDir                     string                    `json:"stateDir"`
-	Listen                       string                    `json:"listen"`
-	ControlPlaneURL              string                    `json:"controlPlaneUrl"`
-	ControllerIdentity           string                    `json:"controllerIdentity"`
-	DataGatewayIdentities        []string                  `json:"dataGatewayIdentities,omitempty"`
-	ClusterID                    string                    `json:"clusterId"`
-	TemplateID                   string                    `json:"templateId"`
-	TLS                          TLSFiles                  `json:"tls"`
-	Worker                       worker.Config             `json:"worker"`
-	NodeResources                worker.NodeResourceConfig `json:"nodeResources"`
-	StorageBindings              []core.StorageBinding     `json:"storageBindings"`
-	CheckpointStore              *checkpointstore.Config   `json:"checkpointStore,omitempty"`
-	EgressBroker                 *egressbroker.Config      `json:"egressBroker,omitempty"`
-	HeartbeatIntervalSeconds     int                       `json:"heartbeatIntervalSeconds"`
-	ManagementBodyTimeoutSeconds int                       `json:"managementBodyTimeoutSeconds"`
-	PortMin                      int                       `json:"portMin"`
-	PortMax                      int                       `json:"portMax"`
-	HTTPPorts                    []int                     `json:"httpPorts,omitempty"`
-	MaxInstances                 int                       `json:"maxInstances"`
-	MaxSnapshots                 int                       `json:"maxSnapshots"`
-	AutoPauseRetentionSeconds    int                       `json:"autoPauseRetentionSeconds,omitempty"`
+	ID                           string                     `json:"id"`
+	StateDir                     string                     `json:"stateDir"`
+	Listen                       string                     `json:"listen"`
+	ControlPlaneURL              string                     `json:"controlPlaneUrl"`
+	ControllerIdentity           string                     `json:"controllerIdentity"`
+	DataGatewayIdentities        []string                   `json:"dataGatewayIdentities,omitempty"`
+	ClusterID                    string                     `json:"clusterId"`
+	TemplateID                   string                     `json:"templateId"`
+	TLS                          TLSFiles                   `json:"tls"`
+	Worker                       worker.Config              `json:"worker"`
+	NodeResources                worker.NodeResourceConfig  `json:"nodeResources"`
+	StorageBindings              []core.StorageBinding      `json:"storageBindings"`
+	CheckpointStore              *checkpointstore.Config    `json:"checkpointStore,omitempty"`
+	TemplateStore                *templatebuild.StoreConfig `json:"templateStore,omitempty"`
+	TemplateCacheDir             string                     `json:"templateCacheDir,omitempty"`
+	EgressBroker                 *egressbroker.Config       `json:"egressBroker,omitempty"`
+	HeartbeatIntervalSeconds     int                        `json:"heartbeatIntervalSeconds"`
+	ManagementBodyTimeoutSeconds int                        `json:"managementBodyTimeoutSeconds"`
+	PortMin                      int                        `json:"portMin"`
+	PortMax                      int                        `json:"portMax"`
+	HTTPPorts                    []int                      `json:"httpPorts,omitempty"`
+	MaxInstances                 int                        `json:"maxInstances"`
+	MaxSnapshots                 int                        `json:"maxSnapshots"`
+	AutoPauseRetentionSeconds    int                        `json:"autoPauseRetentionSeconds,omitempty"`
 
 	// MaxConcurrentGuestRequests bounds live node-to-guest requests; zero uses 64.
 	// This transient forwarding limit is not part of durable execution identity.

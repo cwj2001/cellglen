@@ -6,6 +6,8 @@ import (
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/worker"
+	"path/filepath"
+	"strings"
 )
 
 // NormalizeConfigFields applies node defaults and validates configuration fields
@@ -108,6 +110,18 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 			return c, errors.New("invalid node storage binding")
 		}
 		bindings[binding.ID] = true
+	}
+	if c.TemplateStore != nil {
+		if err := c.TemplateStore.Validate(); err != nil {
+			return c, err
+		}
+		if c.TemplateCacheDir == "" {
+			c.TemplateCacheDir = filepath.Join(c.StateDir, "template-cache")
+		}
+	}
+	if c.TemplateCacheDir != "" && (!filepath.IsAbs(c.TemplateCacheDir) ||
+		filepath.Clean(c.TemplateCacheDir) != c.TemplateCacheDir || c.TemplateCacheDir == "/" || strings.ContainsRune(c.TemplateCacheDir, 0)) {
+		return c, errors.New("nodeagent templateCacheDir must be a canonical absolute non-root path")
 	}
 	if c.EgressBroker != nil {
 		if err := egressbroker.ValidateConfigFields(*c.EgressBroker); err != nil {

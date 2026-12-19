@@ -33,6 +33,8 @@ var _ SuspensionService = (*Client)(nil)
 var _ SuspensionService = (*Agent)(nil)
 var _ NetworkUpdateService = (*Client)(nil)
 var _ NetworkUpdateService = (*Agent)(nil)
+var _ TemplateSyncService = (*Client)(nil)
+var _ TemplateSyncService = (*Agent)(nil)
 
 func NewClient(c ClientConfig) (*Client, error) {
 	if !identifier.MatchString(c.NodeID) || c.ClusterID == "" || c.ControllerIdentity == "" || c.ControllerIdentity == c.NodeID || c.Worker.CPUCount < 1 || c.Worker.MemoryMB < 1 || c.Worker.DiskSizeMB < 1 || c.Worker.OperationTimeoutSeconds < 1 {

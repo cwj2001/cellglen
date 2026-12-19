@@ -1,0 +1,101 @@
+// Package templatebuild builds immutable Firecracker templates and publishes
+// verified bundles for execution nodes. Only the controller runs builders.
+package templatebuild
+
+import (
+	"errors"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
+	"github.com/cwj2001/cellglen/internal/fctemplate"
+)
+
+var (
+	ErrInvalidSpec     = errors.New("invalid template build specification")
+	ErrNotFound        = errors.New("template or build not found")
+	ErrConflict        = errors.New("template ID or alias already in use")
+	ErrBuildInProgress = errors.New("template build in progress")
+	ErrTemplateInUse   = errors.New("template in use")
+	ErrDisabled        = errors.New("template builds disabled")
+)
+
+type StoreConfig struct {
+	LocalDir string                  `json:"localDir,omitempty"`
+	S3       *checkpointstore.Config `json:"s3,omitempty"`
+	Prefix   string                  `json:"prefix,omitempty"`
+}
+
+type FirecrackerBuildConfig struct {
+	Helper           string `json:"helper"`
+	Envd             string `json:"envd"`
+	Source           string `json:"source"`
+	ContainerRuntime string `json:"containerRuntime,omitempty"`
+	SlotMin          int    `json:"slotMin,omitempty"`
+	SlotMax          int    `json:"slotMax,omitempty"`
+	Group            string `json:"group,omitempty"`
+}
+
+type Config struct {
+	Enabled             bool                    `json:"enabled"`
+	Backend             string                  `json:"backend"`
+	WorkDir             string                  `json:"workDir"`
+	Store               StoreConfig             `json:"store"`
+	Firecracker         *FirecrackerBuildConfig `json:"firecracker,omitempty"`
+	MaxConcurrentBuilds int                     `json:"maxConcurrentBuilds,omitempty"`
+	BuildTimeoutSeconds int                     `json:"buildTimeoutSeconds,omitempty"`
+	MaxDockerfileBytes  int                     `json:"maxDockerfileBytes,omitempty"`
+	DefaultCPUCount     int                     `json:"defaultCPUCount,omitempty"`
+	DefaultMemoryMB     int                     `json:"defaultMemoryMB,omitempty"`
+	DefaultDiskSizeMB   int                     `json:"defaultDiskSizeMB,omitempty"`
+	MaxCPUCount         int                     `json:"maxCPUCount,omitempty"`
+	MaxMemoryMB         int                     `json:"maxMemoryMB,omitempty"`
+	MaxDiskSizeMB       int                     `json:"maxDiskSizeMB,omitempty"`
+	AutoSyncNodes       *bool                   `json:"autoSyncNodes,omitempty"`
+	Builder             Builder                 `json:"-"` // Explicit Go injection, never a wire option.
+}
+
+type BuildSpec struct {
+	TemplateID string            `json:"templateID"`
+	Alias      string            `json:"alias,omitempty"`
+	BaseImage  string            `json:"baseImage,omitempty"`
+	Dockerfile string            `json:"dockerfile,omitempty"`
+	BuildArgs  map[string]string `json:"buildArgs,omitempty"`
+	CPUCount   int               `json:"cpuCount,omitempty"`
+	MemoryMB   int               `json:"memoryMB,omitempty"`
+	DiskSizeMB int               `json:"diskSizeMB,omitempty"`
+	StartCmd   string            `json:"startCmd,omitempty"`
+	ReadyCmd   string            `json:"readyCmd,omitempty"`
+	WithS3FS   bool              `json:"withS3FS,omitempty"`
+	Tags       []string          `json:"tags,omitempty"`
+}
+
+type BuildRequest struct {
+	Spec    BuildSpec
+	BuildID string
+	OutDir  string
+}
+
+type BuildArtifact struct {
+	Dir      string
+	Manifest fctemplate.Manifest
+}
+
+// BuildRecord is a point-in-time view. LogOffset is the absolute index of
+// Logs[0], including any lines already evicted from the bounded history.
+type BuildRecord struct {
+	Spec           BuildSpec
+	BuildID        string
+	Status         string
+	Error          string
+	ManifestSHA256 string
+	BundleSHA256   string
+	BundleBytes    int64
+	Logs           []string
+	LogTimes       []time.Time
+	LogOffset      int
+	SyncedNodes    []string
+	SyncErrors     map[string]string
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+	FinishedAt     time.Time
+}

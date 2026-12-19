@@ -2,19 +2,24 @@ package fctemplate
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
@@ -40,6 +45,12 @@ type BuildOptions struct {
 	Group     string
 	Stdout    io.Writer
 	Stderr    io.Writer
+
+	ContainerRuntime  string
+	DockerfileContent string
+	BuildArgs         map[string]string
+	StartCmd          string
+	ReadyCmd          string
 }
 
 // ValidBaseImageRef reports whether ref is empty or a safe Docker/OCI container reference.
@@ -50,7 +61,9 @@ func ValidBaseImageRef(ref string) bool {
 	return baseImagePattern.MatchString(ref) && !strings.Contains(ref, "..")
 }
 
-// ValidateBuildOptions validates template build geometry, port, and container image ref.
+var buildArgName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
+
+// ValidateBuildOptions validates both the fixed VM geometry and optional build inputs.
 func ValidateBuildOptions(o BuildOptions) error {
 	if o.DiskMiB < 1 || int64(o.DiskMiB) > (1<<63-1)/MiB || o.VCPUs < 1 || o.VCPUs > 32 || o.Memory < 128 || o.Memory > 1048576 {
 		return errors.New("invalid template CPU, memory or raw disk geometry")
@@ -64,35 +77,71 @@ func ValidateBuildOptions(o BuildOptions) error {
 	if o.Rootfs != "" && (!filepath.IsAbs(o.Rootfs) || filepath.Clean(o.Rootfs) != o.Rootfs) {
 		return errors.New("rootfs must be a canonical absolute path")
 	}
-	return nil
+	switch o.ContainerRuntime {
+	case "", "docker", "podman", "buildah":
+	default:
+		return errors.New("container runtime must be docker, podman or buildah")
+	}
+	if len(o.DockerfileContent) > 256<<10 || strings.IndexByte(o.DockerfileContent, 0) >= 0 {
+		return errors.New("inline Dockerfile exceeds 256 KiB or contains a NUL")
+	}
+	if len(o.BuildArgs) > 32 {
+		return errors.New("too many container build arguments")
+	}
+	for key, value := range o.BuildArgs {
+		if !buildArgName.MatchString(key) || len(value) > 1024 || strings.ContainsAny(value, "\x00\r\n") {
+			return errors.New("invalid container build argument")
+		}
+		if (key == "BASE_IMAGE" && o.BaseImage != "") || (key == "INCLUDE_S3FS" && o.WithS3FS) {
+			return fmt.Errorf("container build argument %s conflicts with a build option", key)
+		}
+	}
+	return validateAppCommands(o)
 }
 
 func detectContainerRuntime(lookPath func(string) (string, error)) (string, error) {
-	for _, rt := range []string{"docker", "podman"} {
+	for _, rt := range []string{"docker", "podman", "buildah"} {
 		if _, err := lookPath(rt); err == nil {
 			return rt, nil
 		}
 	}
-	return "", errors.New("neither docker nor podman found in PATH")
+	return "", errors.New("docker, podman and buildah not found in PATH")
 }
 
 // ContainerBuildArgs returns the `<runtime> build` arguments for the template recipe.
 func ContainerBuildArgs(tag, work, baseImage string, withS3FS bool) []string {
+	return ContainerBuildArgsWithOptions(tag, work, BuildOptions{BaseImage: baseImage, WithS3FS: withS3FS})
+}
+
+// ContainerBuildArgsWithOptions returns the container build argv for validated options.
+func ContainerBuildArgsWithOptions(tag, work string, o BuildOptions) []string {
 	args := []string{"build"}
-	if baseImage != "" {
-		args = append(args, "--build-arg", "BASE_IMAGE="+baseImage)
+	if o.ContainerRuntime == "buildah" {
+		args[0] = "bud"
 	}
-	if withS3FS {
+	if o.BaseImage != "" {
+		args = append(args, "--build-arg", "BASE_IMAGE="+o.BaseImage)
+	}
+	if o.WithS3FS {
 		args = append(args, "--build-arg", "INCLUDE_S3FS=1")
+	}
+	for _, key := range slices.Sorted(maps.Keys(o.BuildArgs)) {
+		args = append(args, "--build-arg", key+"="+o.BuildArgs[key])
 	}
 	return append(args, "-t", tag, work)
 }
 
 func maybeSudoCmd(ctx context.Context, useSudo bool, name string, args ...string) *exec.Cmd {
 	if useSudo {
-		return exec.CommandContext(ctx, "sudo", append([]string{"-n", name}, args...)...)
+		cmd := exec.CommandContext(ctx, "sudo", append([]string{"-n", name}, args...)...)
+		// Give sudo a chance to forward cancellation to its privileged child.
+		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+		cmd.WaitDelay = 5 * time.Second
+		return cmd
 	}
-	return exec.CommandContext(ctx, name, args...)
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = 5 * time.Second
+	return cmd
 }
 
 func runMaybeSudo(ctx context.Context, stdout, stderr io.Writer, useSudo bool, name string, args ...string) error {
@@ -109,14 +158,14 @@ func runCommand(ctx context.Context, stdout, stderr io.Writer, name string, args
 	return c.Run()
 }
 
-func hashFile(path string) (string, error) {
+func hashFile(ctx context.Context, path string) (string, error) {
 	f, e := os.Open(path)
 	if e != nil {
 		return "", e
 	}
 	defer f.Close()
 	h := sha256.New()
-	if _, e = io.Copy(h, f); e != nil {
+	if _, e = io.Copy(h, contextReader{ctx: ctx, reader: f}); e != nil {
 		return "", e
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
@@ -136,10 +185,9 @@ func copyFile(src, dst string) error {
 	return errors.Join(e, b.Close())
 }
 
-// BuildRootfs builds the guest container image (using docker or podman), exports
-// its root filesystem, and writes a populated ext4 image to diskPath. When the
-// caller is already real+effective root, container/tar/mkfs commands run
-// directly without invoking sudo; otherwise sudo -n is used.
+// BuildRootfs builds the guest container image, accesses its filesystem, and
+// writes a populated ext4 image to diskPath. When already real+effective root,
+// container/tar/mkfs commands run directly; otherwise sudo -n is used.
 func BuildRootfs(ctx context.Context, o BuildOptions, diskPath string) error {
 	if err := ValidateBuildOptions(o); err != nil {
 		return err
@@ -163,60 +211,68 @@ func BuildRootfs(ctx context.Context, o BuildOptions, diskPath string) error {
 	}
 	useSudo := os.Getuid() != 0 || os.Geteuid() != 0
 
-	runtime, e := detectContainerRuntime(exec.LookPath)
-	if e != nil {
-		return e
+	if o.ContainerRuntime == "" {
+		runtime, err := detectContainerRuntime(exec.LookPath)
+		if err != nil {
+			return err
+		}
+		o.ContainerRuntime = runtime
 	}
 	work, e := os.MkdirTemp("", "cellglen-rootfs-work-")
 	if e != nil {
 		return e
 	}
-	defer func() { _ = runMaybeSudo(context.Background(), stdout, stderr, useSudo, "rm", "-rf", "--", work) }()
+	defer cleanupContainerCommand(useSudo, "rm", "-rf", "--", work)
 
-	for src, dst := range map[string]string{
-		filepath.Join(o.Source, "Dockerfile"): "Dockerfile",
-		filepath.Join(o.Source, "init.sh"):    "init.sh",
-		o.Envd:                                "envd",
-	} {
-		if e = copyFile(src, filepath.Join(work, dst)); e != nil {
-			return e
+	if e = prepareBuildContext(o, work); e != nil {
+		return e
+	}
+	return buildContainerDisk(ctx, stdout, stderr, useSudo, o, work, diskPath)
+}
+
+func buildContainerDisk(ctx context.Context, stdout, stderr io.Writer, useSudo bool, o BuildOptions, work, diskPath string) error {
+	runtime := o.ContainerRuntime
+	unique := strings.ToLower(rand.Text())
+	tag := "localhost/cellglen-fc-template:" + unique
+	container := "cellglen-fc-template-" + unique
+	if runtime == "buildah" {
+		defer cleanupContainerCommand(useSudo, runtime, "rmi", tag)
+	} else {
+		defer cleanupContainerCommand(useSudo, runtime, "image", "rm", tag)
+	}
+	if err := runMaybeSudo(ctx, stdout, stderr, useSudo, runtime, ContainerBuildArgsWithOptions(tag, work, o)...); err != nil {
+		return err
+	}
+
+	var tree string
+	if runtime == "buildah" {
+		defer cleanupContainerCommand(useSudo, runtime, "rm", container)
+		if err := runMaybeSudo(ctx, stdout, stderr, useSudo, runtime, "from", "--pull=never", "--name", container, tag); err != nil {
+			return err
 		}
-	}
-	tag := fmt.Sprintf("cellglen-fc-template:%d", os.Getpid())
-	if e = runMaybeSudo(ctx, stdout, stderr, useSudo, runtime, ContainerBuildArgs(tag, work, o.BaseImage, o.WithS3FS)...); e != nil {
-		return e
-	}
-	defer func() { _ = runMaybeSudo(context.Background(), stdout, stderr, useSudo, runtime, "image", "rm", tag) }()
-
-	c := maybeSudoCmd(ctx, useSudo, runtime, "create", tag)
-	b, e := c.Output()
-	if e != nil {
-		return e
-	}
-	container := strings.TrimSpace(string(b))
-	defer func() { _ = runMaybeSudo(context.Background(), stdout, stderr, useSudo, runtime, "rm", container) }()
-
-	tree := filepath.Join(work, "tree")
-	if e = os.Mkdir(tree, 0755); e != nil {
-		return e
-	}
-	export := maybeSudoCmd(ctx, useSudo, runtime, "export", container)
-	extract := maybeSudoCmd(ctx, useSudo, "tar", "-xf", "-", "-C", tree)
-	pipe, e := export.StdoutPipe()
-	if e != nil {
-		return e
-	}
-	extract.Stdin = pipe
-	export.Stderr = stderr
-	extract.Stderr = stderr
-	if e = extract.Start(); e != nil {
-		return e
-	}
-	if e = export.Run(); e != nil {
-		return e
-	}
-	if e = extract.Wait(); e != nil {
-		return e
+		defer cleanupContainerCommand(useSudo, runtime, "umount", container)
+		mount := maybeSudoCmd(ctx, useSudo, runtime, "mount", container)
+		mount.Stderr = stderr
+		path, err := mount.Output()
+		if err != nil {
+			return err
+		}
+		tree = strings.TrimSuffix(string(path), "\n")
+		if !filepath.IsAbs(tree) || filepath.Clean(tree) != tree || tree == "/" || strings.ContainsAny(tree, "\r\n") {
+			return errors.New("Buildah did not return an absolute root filesystem mount path")
+		}
+	} else {
+		defer cleanupContainerCommand(useSudo, runtime, "rm", "--force", container)
+		if err := runMaybeSudo(ctx, stdout, stderr, useSudo, runtime, "create", "--name", container, tag, "/bin/true"); err != nil {
+			return err
+		}
+		tree = filepath.Join(work, "tree")
+		if err := os.Mkdir(tree, 0755); err != nil {
+			return err
+		}
+		if err := exportContainerTree(ctx, stderr, useSudo, runtime, container, tree); err != nil {
+			return err
+		}
 	}
 	f, e := os.OpenFile(diskPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if e != nil {
@@ -232,6 +288,47 @@ func BuildRootfs(ctx context.Context, o BuildOptions, diskPath string) error {
 		return e
 	}
 	return nil
+}
+
+func cleanupContainerCommand(useSudo bool, name string, args ...string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = runMaybeSudo(ctx, io.Discard, io.Discard, useSudo, name, args...)
+}
+
+type serializedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (w *serializedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.w.Write(p)
+}
+
+func exportContainerTree(ctx context.Context, stderr io.Writer, useSudo bool, runtime, container, tree string) error {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	defer writer.Close()
+	diagnostics := &serializedWriter{w: stderr}
+	export := maybeSudoCmd(ctx, useSudo, runtime, "export", container)
+	export.Stdout, export.Stderr = writer, diagnostics
+	extract := maybeSudoCmd(ctx, useSudo, "tar", "-xf", "-", "-C", tree)
+	extract.Stdin, extract.Stderr = reader, diagnostics
+	if err = extract.Start(); err != nil {
+		return err
+	}
+	_ = reader.Close()
+	exportErr := export.Start()
+	_ = writer.Close()
+	if exportErr == nil {
+		exportErr = export.Wait()
+	}
+	return errors.Join(exportErr, extract.Wait())
 }
 
 // Build builds (unless o.Rootfs is supplied) an Alpine/Debian+envd ext4 rootfs,
@@ -266,8 +363,18 @@ func Build(ctx context.Context, o BuildOptions) (err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
-	defer cancel()
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 15*time.Minute)
+		defer cancel()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	peer, e := firecracker.SlotPeerAddr(o.Slot)
+	if e != nil {
+		return e
+	}
 	if _, e := os.Stat(filepath.Join(o.Out, "template.json")); e == nil {
 		return errors.New("template already exists")
 	}
@@ -294,8 +401,8 @@ func Build(ctx context.Context, o BuildOptions) (err error) {
 	}
 
 	d := firecracker.Driver{Helper: o.Helper, Root: root}
-	id := "template-builder"
-	capture := filepath.Join(root, "snapshots", "template-builder")
+	id := "template-builder-" + strings.ToLower(rand.Text())
+	capture := filepath.Join(root, "snapshots", id)
 	if e = os.MkdirAll(filepath.Dir(capture), 0700); e != nil {
 		return e
 	}
@@ -308,6 +415,13 @@ func Build(ctx context.Context, o BuildOptions) (err error) {
 		return e
 	}
 	applied, e := firecracker.ApplyNetwork(ctx, o.Helper, id, o.Slot, networkPlan, []uint16{core.EnvdPort})
+	if !errors.Is(e, firecracker.ErrNetworkHelperNotDispatched) {
+		defer func() {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			err = errors.Join(err, firecracker.RunNetworkHelper(cleanupCtx, o.Helper, "net-down", nil, stdout, stderr, "--id", id, "--slot", fmt.Sprint(o.Slot)))
+		}()
+	}
 	if e != nil {
 		return e
 	}
@@ -317,13 +431,10 @@ func Build(ctx context.Context, o BuildOptions) (err error) {
 				_, _ = stderr.Write(serial)
 			}
 		}
-		err = errors.Join(err, d.Kill(context.Background(), id))
-		err = errors.Join(err, firecracker.RunNetworkHelper(context.Background(), o.Helper, "net-down", nil, stdout, stderr, "--id", id, "--slot", fmt.Sprint(o.Slot)))
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		err = errors.Join(err, d.KillSlot(cleanupCtx, id, o.Slot))
 	}()
-	peer, e := firecracker.SlotPeerAddr(o.Slot)
-	if e != nil {
-		return e
-	}
 	n := struct{ Namespace, Tap, MAC string }{applied.Namespace, applied.Tap, applied.GuestMAC}
 	if _, e = d.Boot(ctx, id, firecracker.Machine{VCPUs: o.VCPUs, MemoryMiB: o.Memory}, disk, firecracker.Network{Namespace: n.Namespace, TapName: n.Tap, GuestMAC: n.MAC}, firecracker.Placement{Name: o.Group}, "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/init.sh quiet"); e != nil {
 		return e
@@ -332,19 +443,8 @@ func Build(ctx context.Context, o BuildOptions) (err error) {
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr, Timeout: time.Second}
 	healthURL := fmt.Sprintf("http://%s/health", netip.AddrPortFrom(peer, core.EnvdPort))
-	deadline := time.Now().Add(40 * time.Second)
-	for {
-		r, e := client.Get(healthURL)
-		if e == nil {
-			r.Body.Close()
-			if r.StatusCode == 204 {
-				break
-			}
-		}
-		if time.Now().After(deadline) {
-			return errors.New("envd health timeout; inspect VM serial.log")
-		}
-		time.Sleep(10 * time.Millisecond)
+	if e = waitBuildHealth(ctx, client, healthURL); e != nil {
+		return e
 	}
 	serial, e := os.ReadFile(filepath.Join(jail.StateDir, "vms", id, "serial.log"))
 	if e != nil {
@@ -378,13 +478,19 @@ func Build(ctx context.Context, o BuildOptions) (err error) {
 		path   string
 		digest *string
 	}{{binary, &meta.FirecrackerSHA256}, {kernel, &meta.KernelSHA256}, {o.Envd, &meta.EnvdSHA256}} {
-		*asset.digest, e = hashFile(asset.path)
+		*asset.digest, e = hashFile(ctx, asset.path)
 		if e != nil {
 			return e
 		}
 	}
-	meta, e = meta.Measure(o.Out)
+	meta, e = meta.MeasureContext(ctx, o.Out)
 	if e != nil {
+		return e
+	}
+	if e = WriteAppManifest(o); e != nil {
+		return e
+	}
+	if e = ctx.Err(); e != nil {
 		return e
 	}
 	b, e := json.MarshalIndent(meta, "", "  ")
@@ -396,4 +502,31 @@ func Build(ctx context.Context, o BuildOptions) (err error) {
 	}
 	fmt.Fprintf(stdout, "template ready: %s\n", o.Out)
 	return nil
+}
+
+func waitBuildHealth(ctx context.Context, client *http.Client, url string) error {
+	healthCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(healthCtx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if response, err := client.Do(request); err == nil {
+			response.Body.Close()
+			if response.StatusCode == http.StatusNoContent {
+				return nil
+			}
+		}
+		select {
+		case <-healthCtx.Done():
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return errors.New("envd health timeout; inspect VM serial.log")
+		case <-ticker.C:
+		}
+	}
 }

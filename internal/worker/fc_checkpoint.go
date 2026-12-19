@@ -114,18 +114,22 @@ func (f *Firecracker) templateIdentity() (fctemplate.Manifest, error) {
 	return t, nil
 }
 
-func (f *Firecracker) templateIdentityFor(templateID string) (fctemplate.Manifest, error) {
-	if len(f.templates) > 0 {
-		tpl, ok := f.templates[templateID]
-		if !ok {
-			return fctemplate.Manifest{}, errors.New("validated Firecracker template identity unavailable")
-		}
-		if err := tpl.manifest.Validate(); err != nil {
-			return tpl.manifest, errors.New("validated Firecracker template identity unavailable")
-		}
-		return tpl.manifest, nil
+// Resolve the manifest and cache together. An online template takes precedence
+// over the unnamed legacy template even on a single-template worker.
+func (f *Firecracker) snapshotTemplate(templateID string) (fctemplate.Manifest, string) {
+	t, ok := f.registeredTemplate(templateID)
+	if !ok && len(f.templates) == 0 {
+		return f.validatedTemplate, f.template
 	}
-	return f.templateIdentity()
+	return t.manifest, t.cacheDir
+}
+
+func (f *Firecracker) templateIdentityFor(templateID string) (fctemplate.Manifest, error) {
+	t, _ := f.snapshotTemplate(templateID)
+	if err := t.Validate(); err != nil {
+		return t, errors.New("validated Firecracker template identity unavailable")
+	}
+	return t, nil
 }
 
 func runtimeIdentityForManifest(t fctemplate.Manifest) checkpointstore.RuntimeIdentity {
@@ -146,14 +150,10 @@ func (f *Firecracker) validatedTemplateForBase(baseSnapshotID, templateID string
 		digest, err := t.Identity() // also validates the manifest
 		return err == nil && digest == identity
 	}
-	if len(f.templates) == 0 {
-		if matches(f.validatedTemplate, f.template) {
-			return f.validatedTemplate, f.template, true
-		}
-	} else if templateID != "" {
-		t := f.templates[templateID]
-		if matches(t.manifest, t.cacheDir) {
-			return t.manifest, t.cacheDir, true
+	if templateID != "" || len(f.templates) == 0 {
+		t, dir := f.snapshotTemplate(templateID)
+		if matches(t, dir) {
+			return t, dir, true
 		}
 	} else {
 		for _, id := range f.templateOrder {

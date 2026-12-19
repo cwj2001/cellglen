@@ -127,6 +127,7 @@ type command struct {
 	CreateResult   *CreateResultRequest     `json:"createResult,omitempty"`
 	Timeout        *TimeoutRequest          `json:"timeout,omitempty"`
 	UpdateNetwork  *UpdateNetworkRequest    `json:"updateNetwork,omitempty"`
+	TemplateSync   *TemplateSyncRequest     `json:"templateSync,omitempty"`
 	Audit          *EgressAuditQuery        `json:"egressAudit,omitempty"`
 	expiry         bool
 }
@@ -153,7 +154,14 @@ func validCommand(q command) bool {
 	if q.Checkpoint != nil && q.Operation != "checkpointInfo" && q.Operation != "checkpointRestore" {
 		return false
 	}
+	if q.TemplateSync != nil && q.Operation != "templateSync" {
+		return false
+	}
 	switch q.Operation {
+	case "templateSync":
+		return q.TemplateSync != nil && q.ID == "" && q.Key == "" && q.Create == nil && q.Catalog == nil && q.Policy == nil
+	case "templateRemove":
+		return q.Key == "" && q.Create == nil && q.Catalog == nil && q.Policy == nil
 	case "egressAudit":
 		return q.Audit != nil && validEgressAuditQuery(*q.Audit) && q.ID == "" && q.Key == "" && q.Create == nil && q.Catalog == nil && q.Policy == nil && q.Checkpoint == nil && q.Diagnostic == nil && q.CreateResult == nil && q.Timeout == nil
 	case "lifetimeSet":
@@ -245,7 +253,7 @@ func (e *Error) NativeStarted() bool   { return e.Started }
 func (e *Error) AuthenticatedDisposition() bool { return e.authenticatedDisposition }
 
 func (e *Error) Is(target error) bool {
-	return (target == worker.ErrStorageNotApplicable && e.Code == "storage_not_applicable") || (target == worker.ErrStorageBusy && e.Code == "storage_busy") || (target == ErrNotFound && e.Code == "not_found") || (target == ErrDenied && e.Code == "access_denied") || (target == ErrConflict && (e.Code == "operation_conflict" || e.Code == "policy_version_conflict"))
+	return (target == worker.ErrStorageNotApplicable && e.Code == "storage_not_applicable") || (target == worker.ErrStorageBusy && e.Code == "storage_busy") || (target == ErrNotFound && e.Code == "not_found") || (target == ErrDenied && e.Code == "access_denied") || (target == ErrConflict && (e.Code == "operation_conflict" || e.Code == "policy_version_conflict" || e.Code == "template_in_use" || e.Code == "template_static_conflict"))
 }
 
 var ErrClosed = errors.New("execution agent closed")

@@ -102,6 +102,12 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 	if q.Operation == "info" {
 		return a.routineInfo(ctx)
 	}
+	if q.Operation == "templateSync" {
+		return a.syncTemplate(ctx, *q.TemplateSync)
+	}
+	if q.Operation == "templateRemove" {
+		return a.removeTemplate(ctx, q.ID)
+	}
 	if q.Operation == "lifetimeSet" {
 		out := a.executeLifetime(ctx, q)
 		if out.Instance != nil {

@@ -172,6 +172,23 @@ func (s *serviceMethods) Remove(ctx context.Context, id string) error {
 	_, e := s.invoke(ctx, command{Operation: "remove", ID: id, Key: "remove:" + id})
 	return e
 }
+func (s *serviceMethods) SyncTemplate(ctx context.Context, q TemplateSyncRequest) (TemplateInfo, error) {
+	r, err := s.invoke(ctx, command{Operation: "templateSync", TemplateSync: &q})
+	if err != nil {
+		return TemplateInfo{}, err
+	}
+	if r.Template == nil || r.Template.TemplateID != q.TemplateID || r.Template.ManifestSHA256 != q.ManifestSHA256 ||
+		!r.Template.Ready || r.Template.Profile.CPUCount < 1 || r.Template.Profile.MemoryMB < 1 || r.Template.Profile.DiskSizeMB < 1 {
+		return TemplateInfo{}, &Error{Code: "response_uncertain", Pending: true, Started: true}
+	}
+	return *r.Template, nil
+}
+
+func (s *serviceMethods) RemoveTemplate(ctx context.Context, id string) error {
+	_, err := s.invoke(ctx, command{Operation: "templateRemove", ID: id})
+	return err
+}
+
 func (s *serviceMethods) RemoveSnapshot(ctx context.Context, id string) error {
 	_, e := s.invoke(ctx, command{Operation: "removeSnapshot", ID: id, Key: "removeSnapshot:" + id})
 	return e
