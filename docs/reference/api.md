@@ -160,8 +160,12 @@ egress: object             effective policy and digest
 Both routes require `X-API-KEY` and a caller-persisted `operationID` matching `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`. Choose a fresh ID for each distinct operation:
 
 - `POST /v1/sandboxes/{id}/suspend`: `{"level": "resident" | "hibernate" | "remote", "operationID": "..."}` transitions to `paused`, `hibernated`, or `remote-hibernated` (without `checkpointStore`, remote cluster workers return authenticated `501`, while an embedded single-host node returns `503`).
-- `POST /v1/sandboxes/{id}/resume`: `{"operationID": "..."}` resumes the **same** SID, token, owner, port set, and original `endAt` (never extends the lease).
-- **Management `connect` & `autoPause` traffic wake-up**: `POST /v2/sandboxes/{id}/connect` resumes suspended states (`201`), preserving `endAt` unless an explicit `timeout` extends it. Sandboxes created with `autoPause: true` also wake automatically on incoming authenticated data-plane requests (extending an expired lease by `defaultTimeoutSeconds`); sandboxes without `autoPause` are never woken by data traffic. Expired non-`autoPause` sandboxes (or `autoPause` sandboxes past `autoPauseRetentionSeconds`) cannot be revived.
+- `POST /v1/sandboxes/{id}/resume`: `{"operationID": "..."}` resumes the **same** SID, token, owner, and port set. Without `autoPause`, resume preserves `endAt`.
+- `POST /v2/sandboxes/{id}/connect` also resumes suspended sandboxes (`201`). An explicit `timeout` can extend the lease after resume.
+
+**`autoPause` wake-up:** Authenticated data-plane requests wake only sandboxes created with `autoPause: true`. After automatic pause, resume grants a fresh active lease of the sandbox's original creation `timeout`, which defaults to `defaultTimeoutSeconds` if omitted at creation. After manual suspension with `autoPause: true`, resume keeps the later of the existing `endAt` and `now + original timeout`.
+
+On legacy nodes without a recorded timeout, traffic wake falls back to `defaultTimeoutSeconds` if the resumed lease has expired or has at most one second left. Expired non-`autoPause` sandboxes and sandboxes past `autoPauseRetentionSeconds` cannot be revived.
 
 ### Details and list
 

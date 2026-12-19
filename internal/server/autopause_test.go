@@ -37,25 +37,29 @@ func (e *autoPauseHTTPEngine) RestoreSuspended(ctx context.Context, i core.Insta
 	return e.controllerStateEngine.RestoreSuspended(ctx, i, storage, snap, intent)
 }
 
-// Use the production route table, one pinned node and its real journal. The
-// controller's administrative PostgreSQL policy is not needed for these routes.
 func autoPauseHTTPFixture(t *testing.T, remote bool) (*controllerHTTPFixture, *autoPauseHTTPEngine) {
 	t.Helper()
 	return autoPauseHTTPFixtureWithApp(t, remote, nil)
 }
 
-func autoPauseHTTPFixtureWithApp(t *testing.T, remote bool, app http.Handler) (*controllerHTTPFixture, *autoPauseHTTPEngine) {
+func newJournalHTTPNode(t *testing.T, templateID string, operationTimeoutSeconds int) (nodeagent.Config, *controllerStateEngine) {
 	t.Helper()
-	ctx := t.Context()
-	profile := worker.Config{Home: t.TempDir(), CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256, OperationTimeoutSeconds: 5}
+	profile := worker.Config{Home: t.TempDir(), CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256, OperationTimeoutSeconds: operationTimeoutSeconds}
 	if err := os.Chmod(profile.Home, 0700); err != nil {
 		t.Fatal(err)
 	}
-	engine := &autoPauseHTTPEngine{controllerStateEngine: &controllerStateEngine{
+	engine := &controllerStateEngine{
 		cfg: profile, version: "0.11.7-fixture.node", allowEmptyEnv: true,
 		live: make(map[string]core.Instance), snapshots: make(map[string]core.Instance), files: map[string]string{"seed": "retained"},
-	}}
-	cfg := nodeagent.Config{ID: "node-a", ClusterID: "test", TemplateID: "base", StateDir: filepath.Join(t.TempDir(), "journal"), Worker: profile, MaxInstances: 1, MaxSnapshots: 4, ManagementBodyTimeoutSeconds: 2}
+	}
+	cfg := nodeagent.Config{ID: "node-a", ClusterID: "test", TemplateID: templateID, StateDir: filepath.Join(t.TempDir(), "journal"), Worker: profile, MaxInstances: 1, MaxSnapshots: 4, ManagementBodyTimeoutSeconds: 2}
+	return cfg, engine
+}
+
+func autoPauseHTTPFixtureWithApp(t *testing.T, remote bool, app http.Handler) (*controllerHTTPFixture, *autoPauseHTTPEngine) {
+	t.Helper()
+	cfg, state := newJournalHTTPNode(t, "base", 5)
+	engine := &autoPauseHTTPEngine{controllerStateEngine: state}
 	if app == nil {
 		guest := httptest.NewServer(http.HandlerFunc(engine.guest))
 		t.Cleanup(guest.Close)
@@ -68,6 +72,14 @@ func autoPauseHTTPFixtureWithApp(t *testing.T, remote bool, app http.Handler) (*
 		cfg.PortMin, cfg.PortMax = listenApplicationPair(t, mux)
 		cfg.HTTPPorts, cfg.PublicAppPorts = []int{8080}, []int{8080}
 	}
+	return newJournalHTTPFixture(t, cfg, engine, remote, httptest.NewServer), engine
+}
+
+// Use the production route table, one pinned node and its real SQLite journal.
+// These routes don't need the controller's administrative PostgreSQL policy.
+func newJournalHTTPFixture(t *testing.T, cfg nodeagent.Config, engine worker.Engine, remote bool, serve func(http.Handler) *httptest.Server) *controllerHTTPFixture {
+	t.Helper()
+	ctx, profile := t.Context(), cfg.Worker
 	resources, err := worker.NewNodeResourcesWithObservationSource(worker.NodeResourceConfig{StateDir: filepath.Join(t.TempDir(), "pool"), MemoryPoolBytes: 1 << 30}, newControllerResourceObservations())
 	if err != nil {
 		t.Fatal(err)
@@ -101,7 +113,7 @@ func autoPauseHTTPFixtureWithApp(t *testing.T, remote bool, app http.Handler) (*
 		}
 	}
 	t.Cleanup(func() { svc.Close() })
-	if err := svc.ApplyPolicy(ctx, nodeagent.NodePolicy{Version: 1, MaxInstances: 1, MaxSnapshots: 4}); err != nil {
+	if err := svc.ApplyPolicy(ctx, nodeagent.NodePolicy{Version: 1, MaxInstances: cfg.MaxInstances, MaxSnapshots: cfg.MaxSnapshots}); err != nil {
 		t.Fatal(err)
 	}
 	requireControllerResourceReady(t, resources, profile)
@@ -114,20 +126,24 @@ func autoPauseHTTPFixtureWithApp(t *testing.T, remote bool, app http.Handler) (*
 		cfg:    Config{ClusterID: cfg.ClusterID, TemplateID: cfg.TemplateID, Worker: profile, DefaultStorageMode: "none", ManagementBodyTimeoutSeconds: 2, DefaultTimeoutSeconds: 300, MaxTimeoutSeconds: 600},
 		router: newExecutionRouter(time.Minute), apiKeyHash: sha256.Sum256([]byte(f.key)), wakeBaseCtx: ctx,
 	}}
-	if app != nil {
-		f.app.cfg.SandboxDomain, f.app.cfg.PublicAppPorts = "apps.example", cfg.PublicAppPorts
+	if len(cfg.HTTPPorts) != 0 {
+		f.app.cfg.SandboxDomain, err = guestproxy.NormalizeSandboxDomain("Apps.Example")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.app.cfg.PublicAppPorts = cfg.PublicAppPorts
 		f.app.initDataHandler()
 	}
-	nodeConfig := core.NodeConfig{ID: cfg.ID, TemplateID: cfg.TemplateID, CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256, PortMin: cfg.PortMin, PortMax: cfg.PortMax, MaxInstances: 1}
-	if err := f.app.router.install(&executionNode{config: nodeConfig, info: info, service: svc, heartbeat: info.Heartbeat, seen: time.Now(), policyVersion: 1, maxSnapshots: 4, capabilityObserved: true}); err != nil {
+	nodeConfig := core.NodeConfig{ID: cfg.ID, TemplateID: cfg.TemplateID, CPUCount: profile.CPUCount, MemoryMB: profile.MemoryMB, DiskSizeMB: profile.DiskSizeMB, PortMin: cfg.PortMin, PortMax: cfg.PortMax, MaxInstances: cfg.MaxInstances}
+	if err := f.app.router.install(&executionNode{config: nodeConfig, info: info, service: svc, heartbeat: info.Heartbeat, seen: time.Now(), policyVersion: 1, maxSnapshots: cfg.MaxSnapshots, capabilityObserved: true}); err != nil {
 		t.Fatal(err)
 	}
 	f.app.handler = f.app.routes()
-	f.server = httptest.NewServer(f.app)
+	f.server = serve(f.app)
 	t.Cleanup(f.server.Close)
 	f.public = f.server.Client()
 	f.public.Timeout = 8 * time.Second
-	return f, engine
+	return f
 }
 
 func autoPauseHTTPData(f *controllerHTTPFixture, id, token, method, path, body string) (int, string, error) {
@@ -164,38 +180,130 @@ func waitHTTPAutoPause(t *testing.T, f *controllerHTTPFixture, id, want string) 
 	}
 }
 
+type reaperGateEngine struct {
+	*autoPauseHTTPEngine
+	blockerID     string
+	reaperBlocked chan struct{}
+	releaseReaper chan struct{}
+	reaperDone    chan error
+	pauses        atomic.Int32
+}
+
+func (e *reaperGateEngine) Provision(ctx context.Context, i core.Instance, storage core.Storage) (core.LifecycleResult, error) {
+	// Register the only non-autoPause sandbox before its lease starts, even
+	// if the client is descheduled while waiting for the create response.
+	if !i.AutoPause {
+		e.blockerID = i.ID
+	}
+	return e.autoPauseHTTPEngine.Provision(ctx, i, storage)
+}
+
+func (e *reaperGateEngine) Remove(ctx context.Context, i core.Instance) error {
+	if i.ID == e.blockerID {
+		close(e.reaperBlocked)
+		select {
+		case <-e.releaseReaper:
+		case <-ctx.Done():
+		}
+		e.reaperDone <- ctx.Err()
+	}
+	return e.autoPauseHTTPEngine.Remove(ctx, i)
+}
+
+func (e *reaperGateEngine) PauseResident(ctx context.Context, i core.Instance, intent worker.SuspensionIntent) error {
+	e.pauses.Add(1)
+	return e.autoPauseHTTPEngine.PauseResident(ctx, i, intent)
+}
+
 func TestAutoPauseTrafficBeforeReaper(t *testing.T) {
 	t.Run("data", func(t *testing.T) {
 		t.Parallel()
-		f, engine := autoPauseHTTPFixture(t, false)
+		cfg, state := newJournalHTTPNode(t, "base", 10)
+		cfg.MaxInstances = 2
+		engine := &reaperGateEngine{
+			autoPauseHTTPEngine: &autoPauseHTTPEngine{controllerStateEngine: state},
+			reaperBlocked:       make(chan struct{}),
+			releaseReaper:       make(chan struct{}),
+			reaperDone:          make(chan error, 1),
+		}
+		cfg.PortMin, cfg.PortMax = listenApplicationPair(t, http.HandlerFunc(engine.guest))
+		f := newJournalHTTPFixture(t, cfg, engine, false, httptest.NewServer)
+		release := sync.OnceFunc(func() { close(engine.releaseReaper) })
+		t.Cleanup(release)
+		blocker := f.request(f.public, "POST", "/v2/sandboxes", `{"timeout":1}`, nil, 201)
+		blockerID := blocker["sandboxID"].(string)
+		select {
+		case <-engine.reaperBlocked:
+			if engine.blockerID != blockerID {
+				t.Fatalf("reaper blocked on %s, want %s", engine.blockerID, blockerID)
+			}
+		case <-time.After(8 * time.Second):
+			t.Fatal("reaper did not start removing the blocker")
+		}
+
+		// The reaper waits for all removals before its next scan, so the
+		// target cannot be in a reaper batch until we release the blocker.
 		created := f.request(f.public, "POST", "/v2/sandboxes", `{"autoPause":true,"timeout":1}`, nil, 201)
 		id, token := created["sandboxID"].(string), created["envdAccessToken"].(string)
 		i, err := f.app.owned(t.Context(), id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		// The one-second reaper started before create. Hit the active
-		// deadline just after its first tick, not an admitted suspension.
-		time.Sleep(time.Until(i.ExpiresAt))
+		checkTransitions := func(want int32) {
+			t.Helper()
+			if pauses, restores := engine.pauses.Load(), engine.restores.Load(); pauses != want || restores != want {
+				t.Fatalf("pauses=%d restores=%d, want %d of each", pauses, restores, want)
+			}
+		}
+		time.Sleep(time.Until(i.ExpiresAt) + 5*time.Millisecond)
 		var expired *nodeagent.Error
 		if _, err := f.app.owned(t.Context(), id); !errors.As(err, &expired) || expired.Code != "expired" {
 			t.Fatalf("expected pre-reaper expiry, got %v", err)
 		}
+		checkTransitions(0)
 		if status, _, err := autoPauseHTTPData(f, id, "wrong", "GET", "seed", ""); err != nil || status != 401 {
 			t.Fatalf("bad credentials: status=%d err=%v", status, err)
 		}
-		if engine.restores.Load() != 0 {
-			t.Fatal("bad credentials woke the expired sandbox")
-		}
+		checkTransitions(0)
 		status, body, err := autoPauseHTTPData(f, id, token, "GET", "seed", "")
 		if err != nil || status != 200 || body != "retained" {
 			t.Fatalf("data after expiry: %d %q %v", status, body, err)
 		}
 		awake, err := f.app.owned(t.Context(), id)
-		if err != nil || awake.State != "running" || !awake.ExpiresAt.After(i.ExpiresAt) || engine.restores.Load() != 1 {
-			t.Fatalf("expected one fresh running lease: state=%s restores=%d err=%v", awake.State, engine.restores.Load(), err)
+		if err != nil || awake.State != "running" || !awake.ExpiresAt.After(i.ExpiresAt) {
+			t.Fatalf("expected fresh running lease: state=%s end=%s err=%v", awake.State, awake.ExpiresAt, err)
 		}
+		checkTransitions(1)
+		select {
+		case err := <-engine.reaperDone:
+			t.Fatalf("reaper left the blocker before traffic woke the target: %v", err)
+		default:
+		}
+		release()
+		select {
+		case err := <-engine.reaperDone:
+			if err != nil {
+				t.Fatalf("reaper timed out while blocked: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("reaper did not resume after release")
+		}
+		waitHTTPAutoPause(t, f, blockerID, "removed")
 	})
+}
+
+func requireHTTPWakeLease(t *testing.T, f *controllerHTTPFixture, id string, before time.Time, want time.Duration) time.Time {
+	t.Helper()
+	running := f.request(f.public, "GET", "/sandboxes/"+id, "", nil, 200)
+	if running["state"] != "running" || running["autoPause"] != true {
+		t.Fatalf("unexpected wake state=%v autoPause=%v", running["state"], running["autoPause"])
+	}
+	end, err := time.Parse(time.RFC3339Nano, running["endAt"].(string))
+	earliest, latest := before.Add(want), time.Now().Add(want)
+	if err != nil || end.Before(earliest) || end.After(latest) {
+		t.Fatalf("wake endAt=%v, want a fresh %s lease in [%s, %s]: %v", running["endAt"], want, earliest, latest, err)
+	}
+	return end
 }
 
 func TestAutoPauseHTTPExpiryAndConcurrentTraffic(t *testing.T) {
@@ -240,10 +348,12 @@ func TestAutoPauseHTTPExpiryAndConcurrentTraffic(t *testing.T) {
 			before := time.Now()
 			close(start)
 			wg.Wait()
-			running := f.request(f.public, "GET", path, "", nil, 200)
-			end, err := time.Parse(time.RFC3339Nano, running["endAt"].(string))
-			if err != nil || end.Before(before.Add(2*time.Second)) || end.After(time.Now().Add(2*time.Second)) || running["state"] != "running" || running["autoPause"] != true || e.restores.Load() != 1 {
-				t.Fatalf("wake did not grant exactly one fresh active window: end=%s restores=%d", end, e.restores.Load())
+			end := requireHTTPWakeLease(t, f, id, before, 2*time.Second)
+			if !end.Before(before.Add(time.Duration(f.app.cfg.DefaultTimeoutSeconds) * time.Second)) {
+				t.Fatal("wake used the 300s default instead of the requested 2s timeout")
+			}
+			if restores := e.restores.Load(); restores != 1 {
+				t.Fatalf("concurrent traffic caused %d restores, want 1", restores)
 			}
 			e.mu.Lock()
 			for n := 1; n < 16; n += 2 {
@@ -306,7 +416,11 @@ func TestAutoPauseGetHostWebSocketAndSignedFiles(t *testing.T) {
 			if engine.restores.Load() != 0 {
 				t.Fatal("invalid credentials or unexposed port woke the sandbox")
 			}
+			// Creation omitted timeout. Even a manual suspension must renew
+			// the full default window from wake, not keep the original endAt.
+			before := time.Now()
 			hostRequest(t, f, "POST", upload, "after wake", "", "", 204)
+			requireHTTPWakeLease(t, f, id, before, 300*time.Second)
 			suspend("download")
 			if got := hostRequest(t, f, "GET", download, "", "", "", 200); got != "after wake" {
 				t.Fatalf("signed file body after wake = %q", got)
@@ -476,6 +590,7 @@ type wakeProbeService struct {
 	mu                         sync.Mutex
 	instance                   core.Instance
 	reads, resumes, extensions int
+	extensionSeconds           int
 	started, release           chan struct{}
 	waiters                    chan struct{}
 	status                     int
@@ -522,6 +637,7 @@ func (p *wakeProbeService) SetTimeout(_ context.Context, q nodeagent.TimeoutRequ
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.extensions++
+	p.extensionSeconds = q.TimeoutSeconds
 	p.instance.ExpiresAt = time.Now().Add(time.Duration(q.TimeoutSeconds) * time.Second)
 	return p.instance, nil
 }
@@ -620,10 +736,10 @@ func TestAutoPauseControllerSingleflightAndCredentialFence(t *testing.T) {
 	close(p.release)
 	wg.Wait()
 	p.mu.Lock()
-	reads, resumes, extensions := p.reads, p.resumes, p.extensions
+	reads, resumes, extensions, seconds := p.reads, p.resumes, p.extensions, p.extensionSeconds
 	p.mu.Unlock()
-	if resumes != 1 || extensions != 1 {
-		t.Fatalf("expected one resume and one defensive lease extension, got %d and %d", resumes, extensions)
+	if resumes != 1 || extensions != 1 || seconds != gateway.cfg.DefaultTimeoutSeconds {
+		t.Fatalf("legacy wake: resumes=%d extensions=%d timeout=%ds, want one resume and one %ds extension", resumes, extensions, seconds, gateway.cfg.DefaultTimeoutSeconds)
 	}
 	if _, _, err := w.DataTarget(t.Context(), id, token, core.EnvdPort); err != nil || p.reads != reads {
 		t.Fatal("running fast path contacted management")

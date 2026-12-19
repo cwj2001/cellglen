@@ -129,7 +129,7 @@ func TestLocalPublicPortConfig(t *testing.T) {
 }
 
 func TestSandboxDescriptorOmitsUnconfiguredDomain(t *testing.T) {
-	f := newControllerHTTPFixtureConfigured(t, nil, 1, 1, nil)
+	f := newHostController(t, nil, false)
 	created := f.create(201)
 	id := created["sandboxID"].(string)
 	details := f.request(f.public, "GET", "/sandboxes/"+id, "", nil, 200)
@@ -143,17 +143,17 @@ func TestSandboxDescriptorOmitsUnconfiguredDomain(t *testing.T) {
 
 func newHostController(t *testing.T, app http.Handler, public bool) *controllerHTTPFixture {
 	t.Helper()
-	low, high := listenApplicationPair(t, app)
-	var ports []int
-	if public {
-		ports = []int{8080}
+	cfg, engine := newJournalHTTPNode(t, "test", 5)
+	if app == nil {
+		app = http.HandlerFunc(engine.guest)
+	} else {
+		cfg.HTTPPorts = []int{8080}
+		if public {
+			cfg.PublicAppPorts = []int{8080}
+		}
 	}
-	return newControllerHTTPFixtureWithNodeConfiguration(t, nil, 1, 1, func(c *Config) {
-		c.SandboxDomain, c.PublicAppPorts = "Apps.Example", ports
-	}, func(_ int, c *nodeagent.Config) {
-		c.HTTPPorts, c.PublicAppPorts = []int{8080}, ports
-		c.PortMin, c.PortMax = low, high
-	})
+	cfg.PortMin, cfg.PortMax = listenApplicationPair(t, app)
+	return newJournalHTTPFixture(t, cfg, engine, false, httptest.NewTLSServer)
 }
 
 func hostRequest(t *testing.T, f *controllerHTTPFixture, method, raw, body, token, headerID string, want int) string {
