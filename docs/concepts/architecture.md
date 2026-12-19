@@ -7,7 +7,7 @@ For a runnable walkthrough, see [Your first sandbox](../getting-started/quicksta
 ## Core components
 
 - **Controller (`cellglen serve controller`):** Authenticates management requests, reads cluster policy, selects a node for new sandboxes, and routes requests for existing sandboxes to their owning nodes.
-- **Execution node (`cellglen serve node-agent`, or part of the local controller):** Runs jailed Firecracker VMs through `vmm-helper`. It records operations and leases in a local SQLite journal, manages host capacity, and enforces sandbox network policy.
+- **Execution node (`cellglen serve node-agent`, or part of the local controller):** Runs jailed Firecracker VMs through the resident `vmm-helper daemon` (`/run/cellglen/vmm-helper.sock`, zero per-VM proxy/audit processes; automatic `sudo` fallback if absent). It dials guest slot peer IPs directly, multiplexes NFLOG audit sockets in-process, records operations and leases in a local SQLite journal, manages host capacity, and enforces sandbox network policy.
 - **Guest microVM:** Runs its own Linux kernel and private ext4 filesystem. The `cellglen-envd` guest daemon serves commands, files, PTY, and directory watch on port `49983`.
 - **Optional data gateway (`cellglen serve gateway`):** Relays authenticated data requests to the owning node over data-role mTLS. It does not use the policy database or expose management operations.
 
@@ -67,7 +67,7 @@ Clients use two HTTPS origins with separate credentials (sharing one URL in sing
 | `worker.home` | Execution node | Private runtime directory with template caches, per-VM ext4 disks, local snapshots, and network records. |
 | `/etc/cellglen/vmm-helper.json` | Host administrator | Root-owned jail, cgroup, and network policy, including the node's egress ceiling. |
 
-Run daemons as the dedicated non-root service user (`vmm-helper` runs via exact-path `NOPASSWD` sudo only; admin changes like `sudo cellglen host policy-apply` stay separate).
+Run daemons as the dedicated non-root service user. On KVM hosts, `cellglen-vmm-helper.service` runs as root behind `/run/cellglen/vmm-helper.sock` (`0660 root:<nodeGID>`, mutual `SO_PEERCRED` auth), with exact-path `NOPASSWD` `sudo` as automatic fallback if the daemon socket is absent; admin changes like `sudo cellglen host policy-apply` stay separate.
 
 ## Storage bindings and templates
 
@@ -80,7 +80,7 @@ Run daemons as the dedicated non-root service user (`vmm-helper` runs via exact-
 ## Feature boundaries
 
 - **Default-deny egress & host broker**: operators set a node ceiling and optional [credential brokering](../guides/credentials.md) (host-side key injection; captures can still hold secrets echoed by upstreams).
-- **Explicit non-goals in v0.1.0**: data requests never wake suspended sandboxes; writable remote volumes, general WebSocket/TCP forwarding, SDK `getHost`, signed file URLs, Code Interpreter, and tenant billing/IAM are out of scope ([limits](../reference/limits.md)).
+- **Explicit non-goals in v0.2.0**: data requests never wake suspended sandboxes; writable remote volumes, general WebSocket/TCP forwarding, SDK `getHost`, signed file URLs, Code Interpreter, and tenant billing/IAM are out of scope ([limits](../reference/limits.md)).
 
 ## SDK language support
 

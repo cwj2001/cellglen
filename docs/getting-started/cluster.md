@@ -12,7 +12,7 @@ Deploy a PostgreSQL-backed controller and one or more KVM workers, with optional
 | **Replica controller (optional)** | `10.0.1.12:8443` | Same PostgreSQL DB + original vault key; private `0600` DSN file. |
 
 Before starting, keep three operational rules straight:
-- **Two accounts per host**: Use your normal **admin account (with `sudo`)** for one-time host steps (`install -d`, `artifacts fetch`, `host setup`, `service start`). Create a **dedicated non-root service account** per role (do **not** add it to `sudo`, `wheel`, or `docker`) with an empty `/srv/...` dir owned by it (non-symlink parents) to run `cluster` commands, `doctor`, template capture, and the daemon itself (`host setup` grants workers exact-path `vmm-helper` sudo only).
+- **Two accounts per host**: Use your normal **admin account (with `sudo`)** for one-time host steps (`install -d`, `artifacts fetch`, `host setup`, `service start`). Create a **dedicated non-root service account** per role (do **not** add it to `sudo`, `wheel`, or `docker`) with an empty `/srv/...` dir owned by it (non-symlink parents) to run `cluster` commands, `doctor`, template capture, and the daemon itself (`host setup` installs `cellglen-vmm-helper.service` plus exact-path `vmm-helper` sudo fallback on workers).
 - **Target numeric UIDs**: Generated systemd units use numeric `User=`. Pass the target host's `id -u` (`--node-uid`, `--gateway-uid`, `--controller-uid`), **not** the primary's UID.
 - **Complete `controlAddresses` inventory**: List every numeric IPv4/IPv6 address of all controllers, worker management endpoints, gateways, and load balancers *before* generating worker bundles ([helper policy](../reference/configuration.md#firecracker-vmm-jail-etccellglenvmm-helperjson)). Use a private network for node management.
 
@@ -105,7 +105,7 @@ cellglen cluster join \
   --dir /srv/cellglen-node
 ```
 
-As the **administrator**, review [Host jail invariants](installation.md#host-jail-invariants) (pass `--skip-sudoers` if using IP-based sudoers rules) and install the host jail and systemd unit:
+As the **administrator**, review [Host jail invariants](installation.md#host-jail-invariants) (pass `--skip-sudoers` if using IP-based sudoers rules) and install the host jail and systemd units (`cellglen-vmm-helper.service` + `cellglen-node-agent.service`):
 
 ```sh
 sudo cellglen host setup --dir /srv/cellglen-node --install-systemd --dry-run &&
@@ -127,14 +127,14 @@ cellglen template build \
   --vcpus 1 --memory 512 --disk-size-mib 1024
 ```
 
-Only after `doctor` passes and templates are in place, start the unit as the **administrator**, then check status as the **worker service user**:
+Only after `doctor` passes and templates are in place, start the unit as the **administrator** (`cellglen-node-agent.service` pulls in `cellglen-vmm-helper.service` via `Wants=`), then check both units as the **worker service user**:
 
 ```sh
 sudo cellglen service start --name node-agent --enable
 ```
 
 ```sh
-cellglen service status --name node-agent
+cellglen service status --name node-agent && cellglen service status --name vmm-helper
 ```
 
 Repeat on each worker. Set any [extra catalog entries](../guides/templates.md#multiple-templates-on-one-node) before first start, keeping `templateId` (`base`) and geometry aligned with the controller. `node-bundle` enables `runtimeCPU` by default ([restore limits](../operations/backup-and-recovery.md#restore-node-metadata)).

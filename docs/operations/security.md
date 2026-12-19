@@ -35,7 +35,8 @@ CellGlen isolates workloads in Firecracker microVMs, enforces a node-level egres
 | **Dataset S3 credentials** | Read-only `/dataset` FUSE mount (`ro,nosuid,nodev,noexec`) | Checkpoint bucket writes or deletes |
 | **Checkpoint-store credentials** | Host-only sparse zstd S3 checkpoint publish/restore | Inside guest microVMs |
 | **Broker `secretFile` values** | Host-side injection into approved HTTPS requests (`egressBroker`) | Guest env vars or operational logs |
-| **Root `vmm-helper` sudo rule** | Exact-path `NOPASSWD` sudo for `vmm-helper` only | `cellglen`, `docker`, `mkfs.ext4`, or general root access |
+| **Resident `vmm-helper` daemon socket** | Root-owned `/run/cellglen/vmm-helper.sock` (`0660 root:<nodeGID>`, mutual `SO_PEERCRED` auth) for sandbox lifecycle verbs and `SCM_RIGHTS` NFLOG FD passing | Administrative verbs (`policy-apply`), nested `daemon`, non-`nodeUID` peers, or general root access |
+| **Root `vmm-helper` sudo rule (fallback)** | Exact-path `NOPASSWD` `sudo` for `vmm-helper` only when the resident daemon socket is absent or disabled (`CELLGLEN_VMM_HELPER_SOCKET=off`) | `cellglen`, `docker`, `mkfs.ext4`, `vmm-helper daemon` (refuses `SUDO_UID`), or general root access |
 
 ## Layered isolation model
 
@@ -44,13 +45,13 @@ CellGlen isolates workloads in Firecracker microVMs, enforces a node-level egres
 - **Per-sandbox jail**: PID, mount, and network namespaces under dedicated UID `uidBase + slot` (no supplementary groups, `no-new-privileges`, `RLIMIT_NOFILE=256`, core dumps disabled).
 - **Files API vs. command UID**: `envd`'s Files API is root-capable even when commands default to UID `1000` — never share one sandbox token across untrusted users.
 - **Command timeouts**: `Start` RPC execution deadline terminates the guest process; `Connect` deadlines or client disconnects only stop waiting (sandbox lease is separate).
-- **Host helper jail**: `vmm-helper` enforces root-owned `0711` `stateDir` on a `nosuid,noexec` mount (behind root-only `0700` parent) plus `fs.protected_hardlinks=1`, owns initial Firecracker boot under policy locks, and hands `api.sock` to the unprivileged node only after verifying policy and nftables state.
-- **Physical quotas**: `nodeResources.disk` (`--enable-disk-quota`) enforces ext4 byte, inode, and cache budgets alongside CPU/RAM and delegated cgroup v2 `runtimeCPU` (controller write limits and disk I/O bandwidth caps are outside v0.1.0).
+- **Host helper jail & resident daemon**: `vmm-helper` enforces root-owned `0711` `stateDir` on a `nosuid,noexec` mount (behind root-only `0700` parent) plus `fs.protected_hardlinks=1`, owns initial Firecracker boot under policy locks, and hands `api.sock` to the unprivileged node only after verifying policy and nftables state. `cellglen-vmm-helper.service` runs as root (refusing invocation via `sudo`), authenticates peers via mutual `SO_PEERCRED`, live-reloads `/etc/cellglen/vmm-helper.json` and Firecracker/kernel artifact pins (and on `SIGHUP`), and maintains a fresh, never-reused warm blank `netns` pool (`CELLGLEN_VMM_HELPER_WARM_POOL`) drained on policy reload and shutdown.
+- **Physical quotas**: `nodeResources.disk` (`--enable-disk-quota`) enforces ext4 byte, inode, and cache budgets alongside CPU/RAM and delegated cgroup v2 `runtimeCPU` (controller write limits and disk I/O bandwidth caps are outside v0.2.0).
 
 ### Kernel egress enforcement, DNS proxy, and NFLOG audit
 
 - **Ceiling & DNS proxy**: root-owned `/etc/cellglen/vmm-helper.json` sets the node ceiling (`deny`/`allow`/`allowlist`; `controlAddresses` always blocked). Domain allowlists force guest DNS through `172.30.0.1:53`, rejecting protected IPs (anti-DNS-rebinding) and installing netlink-verified timed nftables sets.
-- **Audit & updates**: `vmm-helper net-audit` drops to node UID/GID with zero capabilities and logs headers only (no payloads/secrets). Update `/etc/cellglen/vmm-helper.json` **only while drained** via `sudo cellglen host policy-apply --file <FILE>` (never edit in place).
+- **Audit & updates**: `vmm-helper daemon` opens each slot's NFLOG netlink socket inside the sandbox namespace and passes the FD over `SCM_RIGHTS` to unprivileged `cellglen` for in-process netpoller multiplexing (legacy `vmm-helper net-audit` fallback drops to node UID/GID with zero capabilities); audit stores metadata only (no payloads/secrets). Update `/etc/cellglen/vmm-helper.json` **only while drained** via `sudo cellglen host policy-apply --file <FILE>` (never edit in place); `vmm-helper daemon` detects the updated policy automatically or on `SIGHUP`.
 - **Integrity & IPv6**: unverified egress enforcement records a persistent restriction blocking data access — delete the sandbox via the API to clear the restriction. IPv4 enforcement/brokering/audit are KVM-verified; routed IPv6 is opt-in and requires separate operator verification.
 
 ### Brokered API credentials
@@ -64,7 +65,7 @@ CellGlen isolates workloads in Firecracker microVMs, enforces a node-level egres
 ### Declared application HTTP & private-file hygiene
 
 - **Declared HTTP**: only `envd` (`49983`) is exposed by default. For declared `httpPorts`, the node checks token/lease and strips `E2b-Sandbox-Id`, `E2b-Sandbox-Port`, `X-Access-Token`, `X-API-KEY`, and internal headers; application `Authorization` passes through, while `CONNECT` and `Upgrade` (WebSocket) return `403` ([Declared application HTTP](../guides/application-http.md)).
-- **Sensitive captures & permissions**: local captures (`worker.home/snapshots/<id>/snapshot.mem`) and S3 checkpoints contain guest RAM and private disk (standard file deletion does not wipe underlying disk blocks). Keep private dirs `0700`, secret files `0600` (no symlinks/hardlinks), and sanitize diagnostics/receipts before sharing.
+- **Sensitive captures & permissions**: local full snapshots (`snapshot.mem`), local diff hibernations (`hibernation.json` + `.zst` payloads under `worker.home/snapshots/<id>/`), and S3 `manifest v1`/`v2` checkpoints contain guest RAM and private disk (standard file deletion does not wipe underlying disk blocks). Keep private dirs `0700`, secret files `0600` (no symlinks/hardlinks), and sanitize diagnostics/receipts before sharing.
 
 ## Credential renewal and compromise response
 

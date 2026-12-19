@@ -86,7 +86,7 @@ cellglen config check \
 | `managementBodyTimeoutSeconds` | Required, no default | Positive representable whole-second management JSON input allowance; zero/missing/negative is invalid. See [input allowance](#management-json-input-allowance). |
 | `defaultTimeoutSeconds` | Required, positive | Default lifetime for requests that start a new sandbox and omit `timeout`. Must not exceed `maxTimeoutSeconds`. |
 | `maxTimeoutSeconds` | Required, at most `86400` | Maximum **per-request** timeout in seconds, not a command deadline or a total age limit. Repeated lease extensions can keep a sandbox running longer than this interval from creation. Must be positive and at least `defaultTimeoutSeconds`. |
-| `maxInstances` | Required, positive | Instance ceiling. Local mode needs one complete envd/application port set per instance; RAM and disk remain separate admission limits. |
+| `maxInstances` | Required, positive | Instance ceiling. RAM, CPU, slots, and optional disk quotas remain separate admission limits. |
 | `maxSnapshots` | `32` when zero | Positive snapshot limit used by the local execution authority and administrative snapshot policy. |
 | `maxConcurrentGuestRequests` | Local mode: `64` when omitted or zero | Shared live node-to-guest HTTP request limit passed to the embedded Agent. Negative values are invalid; any positive integer is accepted. Remote mode rejects any nonzero value: configure the actual node instead. |
 | `portMin`, `portMax` | Required in local mode | Ordered legacy host-port range (`1024..65535`). Preserve the range on existing nodes. It does not limit Firecracker capacity. Unused in remote mode. |
@@ -98,7 +98,7 @@ cellglen config check \
 | `storageBindings` | May be empty | Catalog of unique logical IDs and trusted storage definitions. |
 | `defaultStorageBindingID` | Empty allowed | Default binding for ordinary SDK create. Mutually exclusive with `defaultStorageMode: "none"`. If nonempty, it must identify a configured binding. |
 | `defaultStorageMode` | Omitted (`""`) or `"none"` | Used when create omits both storage selectors. Mutually exclusive with `defaultStorageBindingID`. `cellglen init` and `cellglen cluster init` emit `"none"`. If neither default is configured, requests must select a binding or explicitly set `storageMode: "none"`. |
-| `checkpointStore` | Omitted | Optional host-side artifact backend. Basic command and file use needs no checkpoint-store credential. |
+| `checkpointStore` | Omitted | Optional host-side S3 artifact backend. Enables controller-side `GET /v1/checkpoints` and `DELETE /v1/checkpoints/{id}` in both single-host and multi-node modes (and local-mode publish/restore). Basic command and file use needs no checkpoint-store credential. |
 | `egressBroker` | Omitted; local execution only | Optional [broker configuration](#egress-credential-broker). In remote mode, configure the execution nodes, not the controller. The controller still hosts the encrypted vault. |
 | `clusterId` | Required for remote mode | Stable cluster identity. Local mode reuses the stored ID or creates and persists one when omitted. Do not change it to bypass ownership checks. |
 | `controllerIdentity` | Required with TLS / remote nodes | Controller identity matching its certificate common name, distinct from node identities. |
@@ -200,7 +200,7 @@ Schema: [`internal/worker/config.go`](https://github.com/cwj2001/cellglen/blob/m
 | --- | --- | --- |
 | `firecracker` | Required | Pinned Firecracker binary. Its SHA-256 must equal `firecrackerSHA256` in the template's `template.json`. |
 | `kernel` | Required | Guest kernel image. Its SHA-256 must equal the template's `kernelSHA256`. |
-| `helper` | Required | Root-owned `vmm-helper`, run by the node through `sudo -n`. It owns network namespaces, TAPs, nft rules and the VMM jail. |
+| `helper` | Required | Root-owned `vmm-helper`. Connects to the resident `vmm-helper daemon` at `/run/cellglen/vmm-helper.sock` by default (`0` hot-path `sudo`, `0` per-VM helpers) with automatic legacy `sudo -n` fallback when absent. Owns network namespaces, TAPs, nft rules, and the VMM jail. |
 | `templateDir` | Required when `templates` is omitted; must be empty when `templates` is set | Single-template mode: operator-built pristine template directory from `cellglen template build` (`template.json`, `rootfs.ext4`, `snapshot.mem`, `snapshot.state`, and optional `manifest.json`). Mutually exclusive with `templates`. |
 | `templates` | Optional (`1..32` entries); mutually exclusive with `templateDir` | Multi-template catalog (`{id, dir, cpuCount, memoryMB, diskSizeMB}`; local mode or each worker, rejected on remote controllers). Validates every template's hashes, geometry, and disk/inode ceilings at startup before materializing into `home/snapshots/template-<identity>`. |
 | `home` | Required | Private runtime home (`0700`) for VM directories, captures, network records, and suspension records. Must not be `/` or alias any template directory. |
@@ -305,7 +305,7 @@ Every Firecracker VMM runs jailed by `vmm-helper` (there is no unjailed mode). T
 }
 ```
 
-- **Exact-path sudo & atomic updates**: never grant the service user sudo to `cellglen` (sudoers permits **only** `vmm-helper`). Administrators bootstrap with `sudo cellglen host setup` and update drained nodes with `sudo cellglen host policy-apply --file <FILE>` (verifies empty slots, saves `.previous`; `--initial` required for absent/legacy policy).
+- **Resident daemon, fallback `sudo` & atomic updates**: `cellglen-vmm-helper.service` runs `vmm-helper daemon --socket /run/cellglen/vmm-helper.sock` as root (`KillMode=process`, `LimitNOFILE=1048576`; refuses launch via `sudo`). Never grant the service user sudo to `cellglen` (the legacy fallback sudoers rule permits **only** `vmm-helper`). Administrators bootstrap with `sudo cellglen host setup` and update drained nodes with `sudo cellglen host policy-apply --file <FILE>` (verifies empty slots, saves `.previous`; `--initial` required for absent/legacy policy). `vmm-helper daemon` detects policy and Firecracker/kernel artifact updates automatically (and on `SIGHUP`), draining its warm `netns` pool before publishing the new authority.
 - **Mandatory host-alias mount**: `stateDir` must be root-owned `0711` (behind a root-owned `0700` backing parent) on a `nosuid,noexec` bind mount with `fs.protected_hardlinks=1` ([host jail invariants](../getting-started/installation.md#host-jail-invariants)):
   ```fstab
   /var/lib/cellglen-vmm-private/state /var/lib/cellglen-vmm none bind,nosuid,noexec 0 0
@@ -315,7 +315,7 @@ Every Firecracker VMM runs jailed by `vmm-helper` (there is no unjailed mode). T
 | Field | Requirement |
 | --- | --- |
 | `uidBase`, `slots` | `uidBase >= 100000`; `slots` `1..32767`. Slot `N` runs as unallocated UID `uidBase + N` (one live VMM per slot). |
-| `nodeUID` | Non-root invoking `SUDO_UID`; never a slot UID. Other callers are refused. |
+| `nodeUID` | Non-root invoking UID verified via `SO_PEERCRED` (daemon socket) or `SUDO_UID` (legacy `sudo` fallback); never a slot UID. Other callers are refused. |
 | `home`, `firecracker`, `kernel` | Canonical absolute paths matching `worker` (`home` node-owned; `firecracker` and `kernel` root-owned regular files, not group/other-writable). |
 | `cgroupRoot` | Canonical absolute delegated cgroup-v2 subtree matching `nodeResources.runtimeCPU.root` when enrolled. |
 | `stateDir` | Canonical absolute root-owned `0711` dir on a `nosuid,noexec` mount, distinct from `home` and other state dirs, with no unprotected host alias. |
@@ -327,14 +327,22 @@ Every Firecracker VMM runs jailed by `vmm-helper` (there is no unjailed mode). T
 
 - **Storage infrastructure grants**: numeric external S3 pins require explicit `infrastructure` grants for their address/transport/port; special `host` storage requires both `172.30.0.1/32` and `127.0.0.1/32` on the target TCP port. Use an unused slot for `cellglen template build`.
 
+#### Resident `vmm-helper daemon` environment variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CELLGLEN_VMM_HELPER_SOCKET` | Unset (auto-discover `/run/cellglen/vmm-helper.sock`) | Set on `cellglen` (`local`/`node-agent`). When unset, installed helpers dial `/run/cellglen/vmm-helper.sock` and fall back automatically to `sudo -n vmm-helper` if absent (`ENOENT`/`ECONNREFUSED`). Setting a canonical absolute path requires that socket and **fails closed** if unreachable; setting `off`, `disabled`, `none`, or empty forces legacy `sudo -n`. |
+| `CELLGLEN_VMM_HELPER_WARM_POOL` | `min(32, slots/4)` | Set on `cellglen-vmm-helper.service`. Non-negative integer (clamped to `slots`; `0` disables) controlling the pool of fresh, never-reused blank slot network namespaces. Drained cleanly on policy reload and daemon shutdown. Teardown runs through a 4-worker bounded queue (256 entries) with per-slot `WaitSlot` fencing. |
+
 <details>
 <summary>Internal jail isolation, capture adoption, and vmm-helper CLI</summary>
 
 - **Pinning & namespaces**: `vmm-helper` opens all inputs beneath pinned FDs with `openat2` (no symlinks/magic links, single-link regular files). Each VMM runs as PID 1 in isolated PID/mount/network namespaces with no supplementary groups, `no_new_privs`, `RLIMIT_NOFILE=256`, core dumps disabled, and only `root/run/api.sock` reachable by the node.
-- **Slot locks & quota-safe capture adoption**: root-only `stateDir/slots/<slot>.json` + `flock` bind IDs to VMM/proxy identities (`kill` uses `pidfd` + start ticks; `clean`/`net-down` refuse live VMMs). Capture `adopt` seals outputs in root staging, checks `maxCaptureMiB`, and copies bounded reflink or `SEEK_DATA`/`SEEK_HOLE` extents via an unprivileged `nodeUID` helper child before `RENAME_NOREPLACE` publication (preventing root quota bypass and preserving idempotent redelivery).
-- **Internal helper CLI** (`<id>` matches `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`; `<snapshot>` uses the same grammar or canonical `template-<64 hex>`; `jail`, `proxy`, `capture-copy` are internal authenticated root-peer children; use the API/CLI rather than calling `vmm-helper` directly):
+- **Daemon protocol, reaper & slot locks**: the resident daemon serves non-streaming lifecycle RPCs over `/run/cellglen/vmm-helper.sock` (`0660 root:<nodeGID>`, mutual `SO_PEERCRED`, `SCM_RIGHTS` FD passing for `net-audit-open`), tracks children via an `epoll+pidfd` reaper, indexes `stateDir/slots/*.json` via `inotify`, and coalesces `nft -j list ruleset`. Root-only `stateDir/slots/<slot>.json` + `flock` bind IDs to VMM identities (`kill` uses `pidfd` + start ticks; `clean`/`net-down` refuse live VMMs). Capture `adopt` seals outputs in root staging, checks `maxCaptureMiB`, and copies bounded reflink or `SEEK_DATA`/`SEEK_HOLE` extents via an unprivileged `nodeUID` helper child before `RENAME_NOREPLACE` publication.
+- **Internal helper CLI** (`<id>` matches `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`; `<snapshot>` uses the same grammar or canonical `template-<64 hex>`; `jail`, `proxy`, `capture-copy` are internal authenticated root-peer children; `daemon` refuses launch via `sudo`; use the API/CLI rather than calling `vmm-helper` directly):
   ```text
-  net-plan|net-up|net-update|net-dns|net-inspect|net-audit|audit-counters --id <id> --slot <N>
+  daemon [--socket /run/cellglen/vmm-helper.sock]
+  net-plan|net-up|net-update|net-dns|net-inspect|net-audit-open|net-audit-rules|net-audit|audit-counters --id <id> --slot <N>
   spawn --id <id> --slot <N> [--snapshot <snapshot>] [--group <relative-cgroup-name>]
   boot --id <id> --slot <N> --mode cold|load
   status|kill|clean|net-down --id <id> [--slot <N>]
@@ -378,7 +386,7 @@ Use the exact capitalized field names below for `checkpointStore`; they follow t
 
 Checkpoint archives and specifications may contain credentials and captured RAM. Keep them private and separate from pristine template releases. See [checkpoints](../guides/checkpoints.md) and [backup and recovery](../operations/backup-and-recovery.md).
 
-Firecracker checkpoints are self-contained sparse zstd archives of the private disk, guest RAM, and VM state. Restore checks the archive digest and requires matching Firecracker, kernel, `envd`, and VM geometry on the receiver. Size `MaxArchiveBytes` for the compressed archive; it does not cap the expanded disk or RAM. Upload time counts against the operation deadline.
+Firecracker checkpoints store either self-contained `manifest v1` (`FCSPRS2`) sparse zstd archives or incremental `manifest v2` (`FCSDF2`) diff archives referencing a shared `template-<sha256>` base (`v1/manifests/`, `v1/specs/`, `v1/archives/`, `v1/pins/`, `v1/tombstones/`, `v1/gc/lease.json` under optional `Prefix`). Restore checks archive digests and requires matching Firecracker, kernel, `envd`, and VM geometry on the receiver. Size `MaxArchiveBytes` for the compressed archive; it does not cap the expanded disk or RAM. Upload time counts against the operation deadline.
 
 <a id="standalone-data-gateway-datagateway-config"></a>
 

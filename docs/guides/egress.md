@@ -134,7 +134,7 @@ Even when a sandbox firewall allows a packet, hosts running Docker or another fi
 
 ## Audit storage, retention, and degradation
 
-- **Sanitized & bounded**: `net-audit` drops privileges after binding NFLOG and stores metadata only (no payloads, headers, query strings, or secrets) in `egress-audit.sqlite`, bounded to **24 h, 100,000 rows, and 48 MiB** of SQLite pages (evicting older entries earlier as needed).
+- **Sanitized & bounded**: `vmm-helper daemon` opens each slot's NFLOG netlink socket inside the sandbox namespace and passes the FD over `SCM_RIGHTS` to unprivileged `cellglen` for in-process netpoller multiplexing (legacy `vmm-helper net-audit` fallback drops privileges after binding NFLOG). Audit stores metadata only (no payloads, headers, query strings, or secrets) in `egress-audit.sqlite`, bounded to **24 h, 100,000 rows, and 48 MiB** of SQLite pages (evicting older entries earlier as needed).
 - **Failure modes**: if audit persistence is unavailable, new creates/restores requiring it are refused while existing firewalls remain active. Unverified sandbox policy enforcement blocks sandbox access until deleted by exact ID ([owned-resource release](../operations/troubleshooting.md#owned-resource-release-after-an-uncertain-operation)).
 - **Scope**: audit logs are best-effort and bounded — eviction drops older entries, and an `allow` verdict records firewall admission rather than upstream delivery.
 

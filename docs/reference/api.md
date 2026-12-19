@@ -247,17 +247,21 @@ The CellGlen-specific API uses separate paths and response fields:
 | `DELETE /v1/snapshots/{id}` | No body | `204` local removal |
 | `POST /v1/snapshots/{id}/restore` | Optional `{timeout, storageMode, storageBindingID, credentialRoutes}` | `201` new sandbox creation response (inherits zero credential routes unless `credentialRoutes` is explicitly granted) |
 
-## Shared full checkpoints
+<a id="shared-full-checkpoints"></a>
+
+## Shared checkpoints
 
 | Method & Path | Request / Query | Success |
 | --- | --- | --- |
-| `POST /v1/snapshots/{id}/publish` | Optional `operationID` (`<=200` B) or saved `202` descriptor | `201` `{version: 1, id, manifestSHA256}` or `202` unknown descriptor |
-| `GET /v1/checkpoints/{id}` | Required query `manifestSHA256`; optional `nodeID` | `200` `{id, templateID, guestPorts, runtime, archiveBytes, archiveSHA256}` |
-| `POST /v1/checkpoints/{id}/restore` | Required `manifestSHA256`, optional target/timeout/`credentialRoutes`/`operationID` (`<=180` B) or saved `202` descriptor | `201` new sandbox or `202` unknown descriptor |
+| `POST /v1/snapshots/{id}/publish` | Optional `operationID` (`<=200` B) or saved `202` descriptor | `201` `{version: 1\|2, id, manifestSHA256}` or `202` unknown descriptor |
+| `GET /v1/checkpoints` | Optional query `limit` (`1..200`, default `50`), `cursor` (checkpoint ID) | `200` `{items: [...], nextCursor?}` (`id`, `version`, `manifestSHA256`, `archiveBytes`, optional `baseArchiveBytes`, `totalBytes`, `createdAt`, optional `parentCheckpointID`, `pinnedCount`, `pinned`) |
+| `GET /v1/checkpoints/{id}` | Required query `manifestSHA256`; optional `nodeID`, `manifestVersion` (`1` or `2`, default `1`) | `200` `{id, version?, parentCheckpointID?, baseArchiveBytes?, baseArchiveSHA256?, templateID, guestPorts?, runtime, archiveBytes, archiveSHA256}` |
+| `DELETE /v1/checkpoints/{id}` | Empty body | `200` `{id, manifestSHA256, deletedAt, state: "tombstoned"}`; `409` if pinned by an active remote-hibernated sandbox; `404` if not published |
+| `POST /v1/checkpoints/{id}/restore` | Required `manifestSHA256`, optional `manifestVersion` (`1` or `2`, default `1`), target/timeout/`credentialRoutes`/`operationID` (`<=180` B) or saved `202` descriptor | `201` new sandbox or `202` unknown descriptor |
 
-An initial restore that supplies `operationID` must pin the receiver with `nodeID` (`--node` with CLI `--operation-id`). To continue a `202`, submit the saved descriptor unchanged; the API requires a `nodeID` or saved `sandboxID` when `operationID` is present.
-
-Shared list, delete, and GC endpoints are not exposed in v0.1.0. Unconfigured `checkpointStore` returns `501`.
+- An initial restore that supplies `operationID` must pin the receiver with `nodeID` (`--node` with CLI `--operation-id`). To continue a `202`, submit the saved descriptor unchanged; the API requires a `nodeID` or saved `sandboxID` when `operationID` is present.
+- `GET /v1/checkpoints` and `DELETE /v1/checkpoints/{id}` run directly against the controller's `checkpointStore` (returning `501` if `checkpointStore` is omitted on the controller). Publish, inspect, and restore require `checkpointStore` on the handling execution node (`501` if unconfigured).
+- Active remote-hibernated sandboxes record S3 pins (`v1/pins/<checkpointID>/<sandboxID>.json`); `DELETE /v1/checkpoints/{id}` returns `409` (`checkpoint is pinned by active remote-hibernated sandbox`) until the sandbox is resumed or removed. Reclaiming expired tombstones and unreferenced objects runs directly against S3 via `cellglen checkpoint gc` (no HTTP GC endpoint; zero PostgreSQL rows).
 
 ## Diagnostics
 

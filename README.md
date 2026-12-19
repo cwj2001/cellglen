@@ -23,7 +23,7 @@
 
 - **Self-hosted without Kubernetes:** Start on one Linux host with SQLite, or scale across KVM nodes with PostgreSQL (policy and vault only—live sandbox state stays on execution nodes so database outages don't disrupt running VMs) and an optional standalone data gateway.
 - **Default-deny egress & host-side secrets:** Outbound traffic is blocked in kernel `nftables` by default. Allow destinations and inject HTTPS credentials on the host via [egress policy](docs/guides/egress.md) and [credential brokering](docs/guides/credentials.md)—no sidecars, and brokered API keys stay on the host.
-- **Pause, hibernate, and restore:** Pause or hibernate sandboxes and resume them with the same ID on their owning node, or restore local snapshots and S3 checkpoints into new sandboxes.
+- **Pause, hibernate, and restore:** Pause or hibernate sandboxes (with local sparse compressed diff hibernation) and resume them with the same ID on their owning node, or publish/manage incremental S3 checkpoints (`cellglen checkpoint list|delete|gc`) and restore them into new sandboxes.
 
 ## Benchmark highlights
 
@@ -36,13 +36,13 @@
   </a>
 </p>
 
-Full setups, concurrency tables, and caveats: [benchmarks and sizing](docs/operations/benchmarks.md) · [`validation/benchmarks/`](validation/benchmarks/README.md).
+In **`v0.2.0`** (single-host nested KVM vs. `v0.1.0`): resident `vmm-helper daemon` (`0` per-VM helpers, `0` hot-path `sudo`), **`29.5×` lower helper PSS** at `1,000` idle VMs (`241.6 MiB` vs. `7,122 MiB`), **`+24%` active `32 MiB` density** (`532` vs. `429` VMs on 31.1 GiB; `950/950` on 62.5 GiB), **`15.5×` faster `1,000`-VM teardown** (`21.57 s`), and **`3.84×` sustained data-plane `exec`** (`4,493.1 ops/s`, `220.6 MiB/s` 64 KiB file RT at `c=1000`). Full setups, tables, and `v0.1.0` bare-metal / HA / soak baselines: [benchmarks and sizing](docs/operations/benchmarks.md) · [`validation/benchmarks/`](validation/benchmarks/README.md).
 
 ## Quick start
 
 | Step | Guide |
 | --- | --- |
-| **1. Single-host install** | [Install v0.1.0 & bootstrap with `cellglen up`](docs/getting-started/installation.md) (Linux `/dev/kvm`) |
+| **1. Single-host install** | [Install v0.2.0 & bootstrap with `cellglen up`](docs/getting-started/installation.md) (Linux `/dev/kvm`) |
 | **2. First sandbox** | [Run your first sandbox](docs/getting-started/quickstart.md) — CLI · [Python](docs/examples/first-sandbox.py) · [Async](docs/examples/first-sandbox-async.py) · [JavaScript](docs/examples/first-sandbox.mjs) |
 | **3. Multi-node HA cluster** | [Deploy controllers, PostgreSQL, KVM nodes & data gateway](docs/getting-started/cluster.md) |
 | **4. Zero-trust egress** | [Run the isolation & credential-brokering demo](examples/zero-trust-demo/README.md) |

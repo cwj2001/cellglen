@@ -72,7 +72,13 @@ Capture freezes the guest, copies the private disk and saves RAM/VM state, then 
 | **Shared S3 checkpoint restore** | Committed receipt, `checkpointStore`, compatible receiver | New sandbox on receiver without contacting source node. |
 | **Same-node suspension** | `resident`, `hibernate`, or `remote` suspension | Same sandbox ID, token, and lease on owning node. |
 
-Same-node restore alongside a live source requires capacity and host ports for **two** sandboxes; if you have only one slot, delete the source first.
+Same-node restore alongside a live source requires capacity and slots for **two** sandboxes; if you have only one slot, delete the source first.
+
+## Diff hibernation and incremental S3 checkpoints
+
+- **Local sparse compressed diff hibernation (`firecracker.hibernation/1`)**: Local hibernation (`level: "hibernate"`) uses Firecracker dirty-page tracking (`snapshot_type: "Diff"`), Linux `FS_IOC_FIEMAP` rootfs diffing (skipping shared reflink extents), and zstd-compressed `FCSDF1` sparse streams with a stat-keyed base SHA-256 cache. When `nodeResources.disk` is enrolled, cache reservations immediately shrink (`Shrink`) to the actual compressed diff size and release to zero on cleanup. Uncompressed `v0.1.0` local hibernation snapshots remain readable on restore.
+- **Incremental S3 checkpoints (`manifest v2` / `FCSDF2`)**: Remote hibernation (`level: "remote"`) auto-publishes the shared verified template base `template-<sha256>` (`manifest v1`, `FCSPRS2`) once per template identity and uploads each sandbox's diff as `manifest v2` (`FCSDF2`). On resume or restore of a `v2` checkpoint, a node that already holds the verified local template base coalesces locally (`CoalesceFromBaseDir`) with zero S3 base `GET`s; other compatible nodes download and verify the base archive from S3. Explicit `POST /v1/snapshots/{id}/publish` emits self-contained `manifest v1` checkpoints.
+- **Active remote-hibernation pins**: Remote hibernation writes `v1/pins/<checkpointID>/<sandboxID>.json` before releasing local VM state and removes it on resume, deletion, or expiry cleanup. While any pin exists, `DELETE /v1/checkpoints/{id}` returns `409 Conflict` and `checkpoint gc` retains the checkpoint and its base.
 
 ## Compatibility, ports, and egress rules
 
@@ -162,10 +168,10 @@ See automated harnesses [`validation/sdk/acceptance.mjs`](https://github.com/cwj
 
 | HTTP status | Meaning |
 | --- | --- |
-| `200` (`GET` inspect) | Checks receipt digest, manifest, metadata, and archive length (metadata only; does not download the archive or test restore compatibility). |
+| `200` (`GET` / `DELETE`) | `GET /v1/checkpoints` returns a paginated summary list; `GET /v1/checkpoints/{id}` checks receipt digest, manifest, metadata, and archive length (metadata only; does not download the archive or test restore compatibility); `DELETE /v1/checkpoints/{id}` tombstones an unpinned checkpoint. |
 | `201` / `202` (`POST`) | `201` = committed/ready; `202` = pending or outcome **unknown** (save the raw HTTP JSON body — or CLI `.data` — verbatim and continue on the same path/receiver). |
 | `400` / `401` / `404` | Invalid input or incompatible egress / invalid key / snapshot, receiver, or checkpoint not found. |
-| `409` | Target conflict, incompatible runtime/storage/ports, corrupt artifact — **or** post-acceptance `runtime_version_unavailable` (the restored sandbox may already exist; preserve the response body and inspect the returned SID before retrying). |
+| `409` | Pinned checkpoint on `DELETE` (active remote-hibernated sandbox), target conflict, incompatible runtime/storage/ports, corrupt artifact — **or** post-acceptance `runtime_version_unavailable` (the restored sandbox may already exist; preserve the response body and inspect the returned SID before retrying). |
 | `501` / `502` / `503` | `checkpointStore` unconfigured / outcome unknown (inspect, do not repeat) / operation unavailable. |
 
 ## Retention and cleanup
@@ -175,5 +181,19 @@ cellglen sandbox delete "${FORK_SID:?Set the sandbox ID from the successful rest
 cellglen snapshot delete "${SNAP_ID:?Set the ID from the successful capture}"
 ```
 
-- Deleting a local snapshot does not delete published S3 checkpoints (v0.1.0 has no checkpoint GC API — manage S3 retention directly while preserving active/unresolved objects).
+Deleting a local snapshot does not delete published S3 checkpoints. To list, tombstone, and reclaim S3 checkpoints:
+
+```sh
+# 1. List published checkpoints (requires checkpointStore on the controller; up to 200/page)
+cellglen checkpoint list --limit 50
+
+# 2. Tombstone an unpinned checkpoint (returns 409 if pinned by an active remote-hibernated sandbox)
+cellglen checkpoint delete "${CKPT_ID:?Set the checkpoint ID}"
+
+# 3. Preview and sweep expired tombstones, unreferenced blobs, and stale multipart uploads directly in S3
+cellglen checkpoint gc --config /srv/cellglen-controller/config/controller.json --dry-run
+cellglen checkpoint gc --config /srv/cellglen-controller/config/controller.json --grace 24h
+```
+
+- `checkpoint gc` talks directly to S3 without a controller profile or PostgreSQL rows, acquiring a conditional 5-minute lease (`v1/gc/lease.json`) for non-dry-run sweeps and completing a full mark phase before deleting any expired manifest, archive, spec, or stale multipart upload (shared `template-<sha256>` bases stay live while any non-expired child `v2` manifest references them).
 - If host release is uncertain, follow [owned-resource release](../operations/troubleshooting.md#owned-resource-release-after-an-uncertain-operation).

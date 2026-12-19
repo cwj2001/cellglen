@@ -7,7 +7,7 @@ CellGlen runs Firecracker microVMs on Linux `x86_64` hosts with `/dev/kvm`. Depl
 The repository pins **E2B JavaScript and Python `2.55.0`**. Use Node.js **22+** for JavaScript or TypeScript (`npm install e2b@2.55.0`), or Python 3.11+ for the sync and async examples (`pip install e2b==2.55.0`). Point the SDK's management and data origins at your own deployment and trust its CA.
 
 - [First sandbox quickstart](../getting-started/quickstart.md) and [command examples](../guides/commands-and-files.md).
-- [JavaScript compatibility runner](https://github.com/cwj2001/cellglen/blob/main/validation/sdk/e2b-compat.mjs) and [Python validation suite](https://github.com/cwj2001/cellglen/blob/main/validation/sdk-python/README.md) for runnable coverage. The matrix documents implemented v0.1.0 behavior against pinned E2B `2.55.0`.
+- [JavaScript compatibility runner](https://github.com/cwj2001/cellglen/blob/main/validation/sdk/e2b-compat.mjs) and [Python validation suite](https://github.com/cwj2001/cellglen/blob/main/validation/sdk-python/README.md) for runnable coverage. The matrix documents implemented v0.2.0 behavior against pinned E2B `2.55.0`.
 
 ## JS and Python E2B SDK per-method support matrix
 

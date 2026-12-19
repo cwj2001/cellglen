@@ -1,6 +1,6 @@
 # Day-two operations
 
-Observe a running v0.1.0 deployment, drain or remove execution nodes, and rotate credentials.
+Observe a running v0.2.0 deployment, drain or remove execution nodes, and rotate credentials.
 
 Every operational check separates **three independent signals**:
 - **Liveness**: service running (`cellglen service status`) and `GET /healthz` (`204`) on controllers/gateways.
@@ -21,7 +21,7 @@ cellglen template list
 
 | Question | Command / endpoint | What to verify |
 | --- | --- | --- |
-| Service running? | `cellglen service status`, `GET /healthz` (`204`) | `ActiveState=active`, `SubState=running` (liveness only; check `/readyz` for admission). |
+| Service running? | `cellglen service status` (`--name vmm-helper` on KVM hosts), `GET /healthz` (`204`) | `ActiveState=active`, `SubState=running` for role unit and `cellglen-vmm-helper.service` (liveness only; check `/readyz` for admission). |
 | Config synced with PG? | `cellglen cluster status --dir <ctrl-dir>` | Published PG revision, registered nodes, policy versions, zero config drift. |
 | Controller ready? | `GET /readyz` | `200` (`ready: true`); check `admitting` separately for new placements. |
 | Node accepting work? | `cellglen node list -o json` | Expected `incarnation`, `leaseFresh: true`, `state: "ready"`, `accepting: true` (`HEALTH` in table). |
@@ -37,10 +37,11 @@ Run `cellglen doctor --dir "$DEPLOY_DIR"` (read-only on cluster state; briefly c
 
 | Check | What `doctor` verifies |
 | --- | --- |
+| `vmm_helper_daemon` | Verifies `/run/cellglen/vmm-helper.sock` is a root-owned `0660` Unix socket (`cellglen-vmm-helper.service`); warns when absent and falling back to per-call `sudo`. |
 | `arp_neighbor_table` | IPv4 neighbor table has at least `3 × maxInstances + 128` entries. |
-| `port_range_overlap` | Forwarded ports and unreserved slot DNS/broker ports do not overlap host ephemeral ports. |
+| `port_range_overlap` | Legacy `portMin..portMax` and unreserved slot DNS/broker ports (`15353`, `18080`) do not overlap host ephemeral ports. |
 | `nested_kvm_density` | Advises `maxInstances <= 900` per host on nested KVM (use bare-metal KVM for higher density). |
-| `sudo_probe_interfaces` | Checks `/etc/sudo.conf` for `Set probe_interfaces false` (host-wide; review if using IP-based sudoers — [Host jail invariants](../getting-started/installation.md#host-jail-invariants)). |
+| `sudo_probe_interfaces` | Checks `/etc/sudo.conf` for `Set probe_interfaces false` (for legacy `sudo` fallback; host-wide — review if using IP-based sudoers — [Host jail invariants](../getting-started/installation.md#host-jail-invariants)). |
 | `kvm_jail_access` | Checks `/dev/kvm` permissions (`0666` / ACL warning) so jailed Firecracker UIDs (`uidBase + slot`, no supplementary groups) can open `/dev/kvm` (file-mode check only). |
 | TLS certificates & vault key | On separate cluster roles (controllers, workers, gateways), flags invalid/expired certs (warning within 30 days) and checks the controller vault key. On single-host local mode (`sandboxd.json`), verify local cert expiry and `data/secrets.key` separately. |
 
