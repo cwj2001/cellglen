@@ -1,0 +1,21 @@
+internal/nodeagent/tiered_demoter.go
+  s_10c1639d50d63f::t_505e44c5a80169 1-650
+internal/nodeagent/tiered_demoter_test.go
+  s_10c1639d50d63f::t_d7ebc53d419f41 1-749
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "423ad4fb709577bceb3ca9ff3748de4bb908c8a7",
+  "prompts": {},
+  "sessions": {
+    "s_10c1639d50d63f": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "5771527a-f22c-4d3b-a7b7-376c2087da77",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
