@@ -1,0 +1,51 @@
+internal/fctemplate/container_export_test.go
+  s_53954be63e550f::t_68c1403e10ae38 6,12,72-73,76-78
+internal/guestproxy/stream.go
+  s_53954be63e550f::t_cb5f7dc8d772d5 6,11,33,237-247,266,272,298,300,431-437,453-455
+internal/guestproxy/stream_transport.go
+  s_53954be63e550f::t_32b7f86320ce41 9-12,59-122
+internal/nodeagent/autopause.go
+  s_53954be63e550f::t_84ddbcd9dc59bd 35-38
+internal/nodeagent/autopause_test.go
+  s_3f39310e06be3c::t_fa7904de6555ed 283-332
+internal/nodeagent/suspension.go
+  s_3f39310e06be3c::t_1fc2584e0ee3ba 244-252,296
+internal/nodeagent/websocket_test.go
+  s_53954be63e550f::t_24b4eaff52d5ef 4,130-217
+internal/worker/disk_quota_test.go
+  s_53954be63e550f::t_420787f1da6c51 322-344
+internal/worker/fc_diff_snapshot_test.go
+  s_53954be63e550f::t_a41d79e1b91e94 1087-1089
+internal/worker/fc_engine.go
+  s_53954be63e550f::t_ede131d13dd93a 885,887,889-891,893-897,900
+internal/worker/fc_uffd_linux.go
+  s_53954be63e550f::t_94c6219835e8e0 245-246,248,250-251,254-256,268
+internal/worker/fc_uffd_linux_test.go
+  s_53954be63e550f::t_7751571a2a9117 311,500-545,659-660
+internal/worker/resources.go
+  s_53954be63e550f::t_5dc0c8a3387e9d 521-526,530,533,536,554,1062-1065
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "cb8debcbd07a67621366b7770502b70333204cfa",
+  "prompts": {},
+  "sessions": {
+    "s_3f39310e06be3c": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a12e0e-d277-7465-adb6-bd97e4bee675",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_53954be63e550f": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "2102795d-0949-45c2-8b90-3ae5e8eceeb4",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
