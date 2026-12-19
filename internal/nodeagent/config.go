@@ -49,6 +49,7 @@ type Config struct {
 	HTTPPorts                    []int                     `json:"httpPorts,omitempty"`
 	MaxInstances                 int                       `json:"maxInstances"`
 	MaxSnapshots                 int                       `json:"maxSnapshots"`
+	AutoPauseRetentionSeconds    int                       `json:"autoPauseRetentionSeconds,omitempty"`
 
 	// MaxConcurrentGuestRequests bounds live node-to-guest requests; zero uses 64.
 	// This transient forwarding limit is not part of durable execution identity.
@@ -99,6 +100,9 @@ func decodeNodeConfig(source io.Reader) (Config, error) {
 	var extra any
 	if d.Decode(&extra) != io.EOF {
 		return c, errors.New("invalid node agent configuration")
+	}
+	if c.AutoPauseRetentionSeconds < 0 {
+		return c, errors.New("autoPauseRetentionSeconds must not be negative")
 	}
 	if c.MaxConcurrentGuestRequests < 0 {
 		return c, errors.New("invalid maximum concurrent guest requests")

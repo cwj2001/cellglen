@@ -1,0 +1,458 @@
+package server
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/worker"
+)
+
+type autoPauseHTTPEngine struct {
+	*controllerStateEngine
+	restores atomic.Int32
+}
+
+func (e *autoPauseHTTPEngine) RestoreSuspended(ctx context.Context, i core.Instance, storage core.Storage, snap core.Snapshot, intent worker.SuspensionIntent) error {
+	e.restores.Add(1)
+	return e.controllerStateEngine.RestoreSuspended(ctx, i, storage, snap, intent)
+}
+
+// Use the production route table, one pinned node and its real journal. The
+// controller's administrative PostgreSQL policy is not needed for these routes.
+func autoPauseHTTPFixture(t *testing.T, remote bool) (*controllerHTTPFixture, *autoPauseHTTPEngine) {
+	t.Helper()
+	ctx := t.Context()
+	profile := worker.Config{Home: t.TempDir(), CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256, OperationTimeoutSeconds: 5}
+	if err := os.Chmod(profile.Home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	engine := &autoPauseHTTPEngine{controllerStateEngine: &controllerStateEngine{
+		cfg: profile, version: "0.11.7-fixture.node", allowEmptyEnv: true,
+		live: make(map[string]core.Instance), snapshots: make(map[string]core.Instance), files: map[string]string{"seed": "retained"},
+	}}
+	guest := httptest.NewServer(http.HandlerFunc(engine.guest))
+	t.Cleanup(guest.Close)
+	port := guest.Listener.Addr().(*net.TCPAddr).Port
+	resources, err := worker.NewNodeResourcesWithObservationSource(worker.NodeResourceConfig{StateDir: filepath.Join(t.TempDir(), "pool"), MemoryPoolBytes: 1 << 30}, newControllerResourceObservations())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { resources.Close() })
+	cfg := nodeagent.Config{ID: "node-a", ClusterID: "test", TemplateID: "base", StateDir: filepath.Join(t.TempDir(), "journal"), Worker: profile, PortMin: port, PortMax: port, MaxInstances: 1, MaxSnapshots: 4, ManagementBodyTimeoutSeconds: 2}
+	var svc nodeagent.Service
+	if remote {
+		ca := newControllerCA(t)
+		cfg.Listen, cfg.ControlPlaneURL, cfg.ControllerIdentity = "127.0.0.1:0", "https://127.0.0.1:1", "controller"
+		cfg.TLS = ca.identity(t, cfg.ID)
+		agent, err := nodeagent.New(cfg, engine, resources)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { agent.Close() })
+		node := httptest.NewUnstartedServer(agent.Handler())
+		node.TLS, err = nodeagent.ServerTLS(cfg.TLS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		node.StartTLS()
+		t.Cleanup(node.Close)
+		svc, err = nodeagent.NewClient(nodeagent.ClientConfig{Address: node.URL, TLS: ca.identity(t, cfg.ControllerIdentity), NodeID: cfg.ID, Incarnation: agent.Incarnation(), ControllerIdentity: cfg.ControllerIdentity, ClusterID: cfg.ClusterID, Worker: profile})
+		if err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		svc, err = nodeagent.NewLocal(cfg, engine, resources)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { svc.Close() })
+	if err := svc.ApplyPolicy(ctx, nodeagent.NodePolicy{Version: 1, MaxInstances: 1, MaxSnapshots: 4}); err != nil {
+		t.Fatal(err)
+	}
+	requireControllerResourceReady(t, resources, profile)
+	info, err := svc.Info(ctx)
+	if err != nil || !info.Heartbeat.Accepting {
+		t.Fatalf("execution fixture unavailable: %v", err)
+	}
+	f := &controllerHTTPFixture{t: t, key: "test-api-key", resources: resources}
+	f.app = &Server{sandboxGateway: &sandboxGateway{
+		cfg:    Config{ClusterID: cfg.ClusterID, TemplateID: cfg.TemplateID, Worker: profile, DefaultStorageMode: "none", ManagementBodyTimeoutSeconds: 2, DefaultTimeoutSeconds: 300, MaxTimeoutSeconds: 600},
+		router: newExecutionRouter(time.Minute), apiKeyHash: sha256.Sum256([]byte(f.key)), wakeBaseCtx: ctx,
+	}}
+	nodeConfig := core.NodeConfig{ID: cfg.ID, TemplateID: cfg.TemplateID, CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256, PortMin: port, PortMax: port, MaxInstances: 1}
+	if err := f.app.router.install(&executionNode{config: nodeConfig, info: info, service: svc, heartbeat: info.Heartbeat, seen: time.Now(), policyVersion: 1, maxSnapshots: 4, capabilityObserved: true}); err != nil {
+		t.Fatal(err)
+	}
+	f.app.handler = f.app.routes()
+	f.server = httptest.NewServer(f.app)
+	t.Cleanup(f.server.Close)
+	f.public = f.server.Client()
+	f.public.Timeout = 8 * time.Second
+	return f, engine
+}
+
+func autoPauseHTTPData(f *controllerHTTPFixture, id, token, method, path, body string) (int, string, error) {
+	req, err := http.NewRequest(method, f.server.URL+"/files?path="+path, strings.NewReader(body))
+	if err != nil {
+		return 0, "", err
+	}
+	req.Header.Set("E2b-Sandbox-Id", id)
+	req.Header.Set("E2b-Sandbox-Port", strconv.Itoa(core.EnvdPort))
+	if token != "" {
+		req.Header.Set("X-Access-Token", token)
+	}
+	resp, err := f.public.Do(req)
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(data), err
+}
+
+func waitHTTPAutoPause(t *testing.T, f *controllerHTTPFixture, id, want string) {
+	t.Helper()
+	until := time.Now().Add(8 * time.Second)
+	for {
+		i, err := f.app.owned(t.Context(), id)
+		if want == "removed" && errors.Is(err, nodeagent.ErrNotFound) || err == nil && i.State == want {
+			return
+		}
+		if time.Now().After(until) || want != "removed" && errors.Is(err, nodeagent.ErrNotFound) {
+			t.Fatalf("waiting for %s: state=%q err=%v", want, i.State, err)
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+}
+
+func TestAutoPauseHTTPExpiryAndConcurrentTraffic(t *testing.T) {
+	for _, route := range []string{"/v2/sandboxes", "/sandboxes"} {
+		t.Run(route, func(t *testing.T) {
+			t.Parallel()
+			f, e := autoPauseHTTPFixture(t, route == "/sandboxes")
+			created := f.request(f.public, "POST", route, `{"templateID":"base","autoPause":true,"timeout":2}`, nil, 201)
+			id, token := created["sandboxID"].(string), created["envdAccessToken"].(string)
+			path := "/sandboxes/" + id
+			initial := f.request(f.public, "GET", path, "", nil, 200)
+			listed := suspensionList(t, f, "")
+			if initial["autoPause"] != true || initial["state"] != "running" || len(listed) != 1 || listed[0]["sandboxID"] != id || listed[0]["autoPause"] != true {
+				t.Fatal("autoPause not exposed by info and list")
+			}
+			waitHTTPAutoPause(t, f, id, "hibernated")
+			for _, bad := range []string{"", strings.Repeat("z", len(token))} {
+				status, _, err := autoPauseHTTPData(f, id, bad, "GET", "seed", "")
+				if err != nil || status != 401 {
+					t.Fatalf("bad credentials: status=%d err=%v", status, err)
+				}
+			}
+			hib := f.request(f.public, "GET", path, "", nil, 200)
+			if hib["state"] != "hibernated" || hib["autoPause"] != true || e.restores.Load() != 0 {
+				t.Fatal("unauthorized request woke the retained sandbox")
+			}
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for n := range 16 {
+				wg.Go(func() {
+					<-start
+					method, key, body, want, reply := "GET", "seed", "", 200, "retained"
+					if n%2 == 1 {
+						method, key, body, want, reply = "POST", strconv.Itoa(n), fmt.Sprintf("payload-%d", n), 204, ""
+					}
+					status, data, err := autoPauseHTTPData(f, id, token, method, key, body)
+					if err != nil || status != want || data != reply {
+						t.Errorf("%s status=%d body=%q err=%v", method, status, data, err)
+					}
+				})
+			}
+			before := time.Now()
+			close(start)
+			wg.Wait()
+			running := f.request(f.public, "GET", path, "", nil, 200)
+			end, err := time.Parse(time.RFC3339Nano, running["endAt"].(string))
+			if err != nil || end.Before(before.Add(2*time.Second)) || end.After(time.Now().Add(2*time.Second)) || running["state"] != "running" || running["autoPause"] != true || e.restores.Load() != 1 {
+				t.Fatalf("wake did not grant exactly one fresh active window: end=%s restores=%d", end, e.restores.Load())
+			}
+			e.mu.Lock()
+			for n := 1; n < 16; n += 2 {
+				if e.files[strconv.Itoa(n)] != fmt.Sprintf("payload-%d", n) {
+					t.Errorf("lost POST body %d", n)
+				}
+			}
+			e.mu.Unlock()
+			f.request(f.public, "DELETE", path, "", nil, 204)
+			f.request(f.public, "GET", path, "", nil, 404)
+		})
+	}
+}
+
+func TestAutoPauseHTTPDisabledExpiryAndManualPause(t *testing.T) {
+	for _, option := range []string{"", `,"autoPause":false`} {
+		t.Run(option, func(t *testing.T) {
+			t.Parallel()
+			f, e := autoPauseHTTPFixture(t, false)
+			created := f.request(f.public, "POST", "/sandboxes", `{"timeout":2`+option+`}`, nil, 201)
+			id := created["sandboxID"].(string)
+			path := "/sandboxes/" + id
+			paused := f.request(f.public, "POST", "/v1"+path+"/suspend", `{"level":"resident","operationID":"manual"}`, nil, 200)
+			status, _, err := autoPauseHTTPData(f, id, created["envdAccessToken"].(string), "GET", "seed", "")
+			info := f.request(f.public, "GET", path, "", nil, 200)
+			if err != nil || status != 409 || paused["autoPause"] != false || info["autoPause"] != false || info["state"] != "paused" {
+				t.Fatalf("disabled sandbox woke on traffic: status=%d err=%v", status, err)
+			}
+			resumed := f.request(f.public, "POST", "/v1"+path+"/resume", `{"operationID":"explicit"}`, nil, 200)
+			if resumed["autoPause"] != false || resumed["endAt"] != paused["endAt"] {
+				t.Fatal("manual resume changed the legacy lifetime")
+			}
+			waitHTTPAutoPause(t, f, id, "removed")
+			f.request(f.public, "GET", path, "", nil, 404)
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			if len(e.live) != 0 || len(e.snapshots) != 0 {
+				t.Fatal("disabled auto-pause retained an expired native execution")
+			}
+		})
+	}
+}
+
+func TestAutoPauseHTTPRestoreAndDeleteHibernation(t *testing.T) {
+	f, engine := autoPauseHTTPFixture(t, false)
+	created := f.request(f.public, "POST", "/sandboxes", `{"templateID":"base"}`, nil, 201)
+	path := "/sandboxes/" + created["sandboxID"].(string)
+	snap := f.request(f.public, "POST", "/v1"+path+"/snapshots", `{}`, nil, 201)
+	f.request(f.public, "DELETE", path, "", nil, 204)
+	id := snap["id"].(string)
+	for _, template := range []string{"base", id} {
+		for _, param := range []string{`"autoResume":true`, `"autoPauseMemory":true`, `"iam":{}`, `"mcp":{}`} {
+			f.request(f.public, "POST", "/v2/sandboxes", `{"templateID":"`+template+`","autoPause":true,`+param+`}`, nil, 400)
+		}
+	}
+	restored := f.request(f.public, "POST", "/v2/sandboxes", `{"templateID":"`+id+`","autoPause":true,"autoResume":{"enabled":false}}`, nil, 201)
+	path = "/sandboxes/" + restored["sandboxID"].(string)
+	f.request(f.public, "DELETE", "/v1/snapshots/"+id, "", nil, 204)
+	hib := f.request(f.public, "POST", "/v1"+path+"/suspend", `{"level":"hibernate","operationID":"explicit"}`, nil, 200)
+	if hib["autoPause"] != true || hib["state"] != "hibernated" {
+		t.Fatal("restored instance lost autoPause")
+	}
+	f.request(f.public, "DELETE", path, "", nil, 204)
+	f.request(f.public, "GET", path, "", nil, 404)
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+	if len(engine.snapshots) != 0 || len(engine.live) != 0 {
+		t.Fatal("DELETE did not retire the suspended execution and its artifact")
+	}
+}
+
+// Deliberately return 409 even for a wrong token. The controller must establish
+// credentials independently before it joins or starts a privileged operation.
+type wakeProbeService struct {
+	nodeagent.Service
+	nodeagent.SuspensionService
+	mu                         sync.Mutex
+	instance                   core.Instance
+	reads, resumes, extensions int
+	started, release           chan struct{}
+	waiters                    chan struct{}
+	status                     int
+}
+
+func (p *wakeProbeService) DataTarget(context.Context, string, string, int) (url.URL, http.RoundTripper, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.instance.State == "running" {
+		return url.URL{Scheme: "http", Host: "guest"}, http.DefaultTransport, nil
+	}
+	return url.URL{}, nil, &guestproxy.Error{Status: p.status}
+}
+
+func (p *wakeProbeService) Instance(context.Context, string) (core.Instance, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.reads++
+	if p.waiters != nil {
+		p.waiters <- struct{}{}
+	}
+	return p.instance, nil
+}
+
+func (p *wakeProbeService) Resume(ctx context.Context, id, op string) (core.Instance, error) {
+	p.mu.Lock()
+	p.resumes++
+	if p.resumes == 1 {
+		close(p.started)
+	}
+	p.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return core.Instance{}, ctx.Err()
+	case <-p.release:
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.instance.State = "running"
+	return p.instance, nil
+}
+
+func (p *wakeProbeService) SetTimeout(_ context.Context, q nodeagent.TimeoutRequest) (core.Instance, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.extensions++
+	p.instance.ExpiresAt = time.Now().Add(time.Duration(q.TimeoutSeconds) * time.Second)
+	return p.instance, nil
+}
+
+func TestAutoPauseControllerSingleflightAndCredentialFence(t *testing.T) {
+	owner := core.ExecutionOwner{NodeID: "node", Incarnation: "birth", Generation: 1}
+	const id, token = "sandbox", "valid-private-traffic-token"
+	p := &wakeProbeService{instance: core.Instance{ID: id, Owner: owner, AccessToken: token, AutoPause: true, State: "remote-hibernated"}, status: 409, started: make(chan struct{}), release: make(chan struct{})}
+	node := &executionNode{service: p, info: nodeagent.NodeInfo{Owner: owner, RouteTag: core.ExecutionRouteTag(owner.NodeID, owner.Incarnation, "cluster")}}
+	gateway := &sandboxGateway{cfg: Config{DefaultTimeoutSeconds: 300}, wakeBaseCtx: t.Context()}
+	w := gateway.wakeableDataTarget(node)
+	denied := func(token string, want int) {
+		t.Helper()
+		_, _, err := w.DataTarget(t.Context(), id, token, core.EnvdPort)
+		var problem *guestproxy.Error
+		if !errors.As(err, &problem) || problem.Status != want {
+			t.Fatalf("expected %d, got %v", want, err)
+		}
+	}
+	for _, status := range []int{401, 403, 502} {
+		p.status = status
+		denied(token, status)
+	}
+	if p.reads != 0 {
+		t.Fatal("attempted a management lookup for a non-wakeable refusal")
+	}
+	p.status = 409
+	denied("wrong", 401)
+	p.instance.Owner.Generation++
+	denied(token, 401)
+	p.instance.Owner = owner
+	p.instance.ID = "replacement"
+	denied(token, 401)
+	p.instance.ID, p.instance.AutoPause = id, false
+	denied(token, 409)
+	if p.resumes != 0 {
+		t.Fatal("unauthorized or disabled request invoked Resume")
+	}
+	p.instance.AutoPause = true
+	// An envd health probe starts the flight, then disconnects while the
+	// operation is blocked. Other requests must still share its outcome.
+	p.status = 502
+	ctx, cancel := context.WithCancel(guestproxy.WithEnvdHealthProbe(t.Context()))
+	defer cancel()
+	first := make(chan error, 1)
+	go func() {
+		_, _, err := w.DataTarget(ctx, id, token, core.EnvdPort)
+		first <- err
+	}()
+	select {
+	case <-p.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("health probe did not start a wake")
+	}
+	cancel()
+	if err := <-first; !errors.Is(err, context.Canceled) {
+		t.Fatalf("caller cancellation lost: %v", err)
+	}
+	p.mu.Lock()
+	p.status = 409
+	p.mu.Unlock()
+	denied("wrong", 401)
+	waiters := make(chan struct{}, 16)
+	p.mu.Lock()
+	p.waiters = waiters
+	p.mu.Unlock()
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			target, transport, err := w.DataTarget(t.Context(), id, token, core.EnvdPort)
+			if err != nil || target.Host != "guest" || transport == nil {
+				t.Errorf("coalesced request did not reach the guest target: %v", err)
+			}
+		})
+	}
+	for range 16 {
+		select {
+		case <-waiters:
+		case <-time.After(3 * time.Second):
+			close(p.release)
+			t.Fatal("not all authenticated waiters joined the blocked wake")
+		}
+	}
+	p.mu.Lock()
+	p.waiters = nil
+	p.mu.Unlock()
+	close(p.release)
+	wg.Wait()
+	p.mu.Lock()
+	reads, resumes, extensions := p.reads, p.resumes, p.extensions
+	p.mu.Unlock()
+	if resumes != 1 || extensions != 1 {
+		t.Fatalf("expected one resume and one defensive lease extension, got %d and %d", resumes, extensions)
+	}
+	if _, _, err := w.DataTarget(t.Context(), id, token, core.EnvdPort); err != nil || p.reads != reads {
+		t.Fatal("running fast path contacted management")
+	}
+}
+
+type settlingWakeService struct {
+	*wakeProbeService
+	observations atomic.Int32
+}
+
+func (p *settlingWakeService) Instance(ctx context.Context, id string) (core.Instance, error) {
+	i, err := p.wakeProbeService.Instance(ctx, id)
+	switch p.observations.Add(1) {
+	case 1:
+		i.State = "unknown"
+		return i, &nodeagent.Error{Code: "operation_pending", Pending: true}
+	case 2:
+		return core.Instance{}, nodeagent.ErrConflict
+	case 3:
+		i.State = "suspension-pending"
+	}
+	return i, err
+}
+
+func TestAutoPauseControllerWaitsForSuspension(t *testing.T) {
+	owner := core.ExecutionOwner{NodeID: "node", Incarnation: "birth", Generation: 1}
+	i := core.Instance{ID: "sandbox", Owner: owner, AccessToken: "valid", State: "paused", AutoPause: true, AutoPauseTimeoutSeconds: 30}
+	p := &settlingWakeService{wakeProbeService: &wakeProbeService{instance: i, status: 409, started: make(chan struct{}), release: make(chan struct{})}}
+	close(p.release)
+	node := &executionNode{service: p, info: nodeagent.NodeInfo{Owner: owner, RouteTag: core.ExecutionRouteTag(owner.NodeID, owner.Incarnation, "cluster")}}
+	target := (&sandboxGateway{}).wakeableDataTarget(node)
+	_, _, err := target.DataTarget(t.Context(), i.ID, i.AccessToken, core.EnvdPort)
+	if err != nil || p.observations.Load() < 4 || p.resumes != 1 || p.extensions != 0 {
+		t.Fatalf("pending suspension did not settle into one wake: %v", err)
+	}
+}
+
+func TestAutoPauseRetentionControllerConfig(t *testing.T) {
+	for _, cfg := range []Config{
+		{ManagementBodyTimeoutSeconds: 2, AutoPauseRetentionSeconds: -1},
+		{ManagementBodyTimeoutSeconds: 2, AutoPauseRetentionSeconds: 1, Nodes: []core.NodeConfig{{ID: "remote"}}},
+	} {
+		if _, err := NormalizeConfigFields(cfg); err == nil || !strings.Contains(err.Error(), "autoPauseRetentionSeconds") {
+			t.Fatalf("invalid controller retention not rejected: %v", err)
+		}
+	}
+}

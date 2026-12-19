@@ -58,7 +58,7 @@ func (a *Agent) gateLocked(id, token string, owner core.ExecutionOwner, envdHeal
 		return core.Instance{}, &guestproxy.Error{Status: 503, Message: "execution node unavailable"}
 	}
 	i, phase, err := a.journal.cachedInstance(id)
-	if err != nil || i.Owner.NodeID != owner.NodeID || i.Owner.Incarnation != owner.Incarnation || i.Owner.Generation == 0 || (owner.Generation != 0 && i.Owner.Generation != owner.Generation) || !guestproxy.MatchToken(i.AccessToken, token) {
+	if err != nil || !trafficCredentialsMatch(&i, id, token, owner) {
 		return core.Instance{}, &guestproxy.Error{Status: 401, Message: "invalid sandbox credentials"}
 	}
 	if phase == "removed" || phase == "cancelled" {

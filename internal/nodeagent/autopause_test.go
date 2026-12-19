@@ -1,0 +1,481 @@
+package nodeagent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/worker"
+)
+
+func autoPauseHarness(t *testing.T, minPort, maxPort int) (*harness, *suspensionStateEngine) {
+	t.Helper()
+	r, err := worker.NewNodeResources(worker.NodeResourceConfig{StateDir: filepath.Join(t.TempDir(), "resources"), MemoryPoolBytes: 1 << 20})
+	mustOK(t, err)
+	t.Cleanup(func() { r.Close() })
+	h := newHarnessConfig(t, r, minPort, maxPort)
+	h.engine.version, h.engine.restoreVersion = "0.10.0-source", "0.11.0-destination"
+	return h, &suspensionStateEngine{stateEngine: h.engine, paused: map[string]bool{}, freeze: map[string]string{}, pauseACK: map[string]bool{}, completed: map[string]worker.SuspensionIntent{}}
+}
+
+// Move only the journal clock. The actual expiry loop still selects the due
+// rows, revokes active streams and dispatches the native lifecycle operations.
+func setAutoPauseClock(a *Agent, now time.Time) {
+	a.mu.Lock()
+	a.wallNow = func() time.Time { return now }
+	a.mu.Unlock()
+}
+
+func waitAutoPausePhase(t *testing.T, a *Agent, id, want string) core.Instance {
+	t.Helper()
+	limit := time.Now().Add(6 * time.Second)
+	for {
+		a.mu.Lock()
+		i, phase, err := a.journal.instance(id)
+		active := a.active[id]
+		a.mu.Unlock()
+		mustOK(t, err)
+		if phase == want && !active {
+			return i
+		}
+		if time.Now().After(limit) {
+			t.Fatalf("waiting for %s: phase=%s active=%t", want, phase, active)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func requireAutoPauseReclaimed(t *testing.T, h *harness, id string) {
+	t.Helper()
+	waitAutoPausePhase(t, h.agent, id, "removed")
+	if _, err := h.agent.Instance(t.Context(), id); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("removed instance still addressable: %v", err)
+	}
+	h.agent.mu.Lock()
+	instances, snapshots := h.agent.instanceCount, h.agent.snapshotCount
+	h.agent.mu.Unlock()
+	h.engine.mu.Lock()
+	defer h.engine.mu.Unlock()
+	if len(h.engine.live) != 0 || len(h.engine.artifacts) != 0 || instances != 0 || snapshots != 0 {
+		t.Fatalf("reclamation left live=%d artifacts=%d instances=%d snapshots=%d", len(h.engine.live), len(h.engine.artifacts), instances, snapshots)
+	}
+}
+
+func TestAutoPauseExpiryRevokesBusyStreamAndCyclesAcrossReopen(t *testing.T) {
+	t.Parallel()
+	guest := newLifetimeStreamGuest(t)
+	f := newStreamLifecycleFixture(t, guest.server.URL, 2)
+	h, e := f.harness, f.engine
+	e.version, e.restoreVersion = "0.10.0-source", "0.11.0-destination"
+	ctx := t.Context()
+	q := suspensionEnvdRequest(t, h)
+	q.AutoPause, q.TimeoutSeconds = true, 30
+	i, err := f.service.Create(ctx, q)
+	mustOK(t, err)
+	if !i.AutoPause || i.AutoPauseTimeoutSeconds != 30 {
+		t.Fatal("create lost the original auto-pause window over the wire")
+	}
+	extended, err := f.service.SetTimeout(ctx, TimeoutRequest{ID: i.ID, OperationID: "extend", TimeoutSeconds: 120})
+	mustOK(t, err)
+	if !extended.ExpiresAt.After(i.ExpiresAt) || extended.AutoPauseTimeoutSeconds != 30 {
+		t.Fatal("SetTimeout must extend only the current deadline")
+	}
+	stream := openLifetimeStream(t, ctx, h.agent, extended)
+	h.agent.mu.Lock()
+	h.agent.active[i.ID] = true
+	h.agent.mu.Unlock()
+	setAutoPauseClock(h.agent, extended.ExpiresAt)
+	select {
+	case <-guest.canceled:
+	case <-time.After(4 * time.Second):
+		t.Fatal("busy execution kept an active stream after expiry")
+	}
+	if cause := context.Cause(stream.Request.Context()); cause != errDataStreamRevoked {
+		t.Fatalf("unexpected termination cause: %v", cause)
+	}
+	stream.Body.Close()
+	h.agent.mu.Lock()
+	_, phase, err := h.agent.journal.instance(i.ID)
+	delete(h.agent.active, i.ID)
+	h.agent.mu.Unlock()
+	mustOK(t, err)
+	if phase != "ready" {
+		t.Fatalf("expiry raced the existing mutation: %s", phase)
+	}
+	first := waitAutoPausePhase(t, h.agent, i.ID, "hibernated")
+	if !first.ExpiresAt.Equal(extended.ExpiresAt.Add(30 * 24 * time.Hour)) {
+		t.Fatalf("wrong default retention deadline: %v", first.ExpiresAt)
+	}
+	r, err := h.agent.suspension(i.ID)
+	mustOK(t, err)
+	var raw []byte
+	mustOK(t, h.agent.journal.db.QueryRow("SELECT payload FROM forks WHERE id=?", r.SnapshotID).Scan(&raw))
+	var fork forkDTO
+	mustOK(t, json.Unmarshal(raw, &fork))
+	if !r.AutoPaused || !fork.ExpiresAt.Equal(first.ExpiresAt) || fork.AutoPauseTimeoutSeconds != 30 {
+		t.Fatal("capture did not use the admitted retention lease")
+	}
+	e.mu.Lock()
+	live, artifacts := len(e.live), len(e.artifacts)
+	e.mu.Unlock()
+	h.agent.mu.Lock()
+	instances := h.agent.instanceCount
+	h.agent.mu.Unlock()
+	if live != 0 || artifacts != 1 || instances != 1 {
+		t.Fatalf("unexpected hibernation custody: live=%d artifacts=%d instances=%d", live, artifacts, instances)
+	}
+
+	h.stop()
+	h.cfg.AutoPauseRetentionSeconds = 60 // future admissions only, not journal identity
+	s := startSuspensionHarness(t, h, e, true)
+	retained, err := s.Instance(ctx, i.ID)
+	mustOK(t, err)
+	if retained.State != "hibernated" || !retained.AutoPause || retained.AutoPauseTimeoutSeconds != 30 || !retained.ExpiresAt.Equal(first.ExpiresAt) {
+		t.Fatal("reopen changed the retained lease or auto-pause settings")
+	}
+	now := extended.ExpiresAt.Add(time.Minute)
+	setAutoPauseClock(h.agent, now)
+	resumed, err := h.agent.Resume(ctx, i.ID, "wake")
+	mustOK(t, err)
+	if !resumed.ExpiresAt.Equal(now.Add(30*time.Second)) || resumed.AccessToken != i.AccessToken || !resumed.CreatedAt.Equal(i.CreatedAt) {
+		t.Fatal("resume did not restore the original window on the same instance")
+	}
+	requireSuspensionEnvdReady(t, s, q, resumed, e.restoreVersion)
+	setAutoPauseClock(h.agent, resumed.ExpiresAt)
+	second := waitAutoPausePhase(t, h.agent, i.ID, "hibernated")
+	next, err := h.agent.suspension(i.ID)
+	mustOK(t, err)
+	if !second.ExpiresAt.Equal(resumed.ExpiresAt.Add(time.Minute)) || next.Key == r.Key || next.SnapshotID == r.SnapshotID {
+		t.Fatal("second expiry reused the first cycle or its retention policy")
+	}
+	mustOK(t, s.Remove(ctx, i.ID))
+	requireAutoPauseReclaimed(t, h, i.ID)
+}
+
+func TestAutoPauseBoundedRetentionAndLegacyExpiry(t *testing.T) {
+	t.Parallel()
+	h, e := autoPauseHarness(t, 12000, 12001)
+	h.cfg.AutoPauseRetentionSeconds = 2
+	s := startSuspensionHarness(t, h, e, true)
+	ctx := t.Context()
+	legacy, err := s.Create(ctx, h.request())
+	mustOK(t, err)
+	payload, _, err := h.agent.journal.binding(legacy.ID, "instance")
+	mustOK(t, err)
+	if bytes.Contains(payload, []byte(`"autoPause`)) {
+		t.Fatal("disabled auto-pause changed legacy binding bytes")
+	}
+	q := h.request()
+	q.AutoPause = true
+	i, err := s.Create(ctx, q)
+	mustOK(t, err)
+	h.stop()
+	s = startSuspensionHarness(t, h, e, true)
+	for _, original := range []core.Instance{legacy, i} {
+		current, err := s.Instance(ctx, original.ID)
+		mustOK(t, err)
+		if current.AutoPause != original.AutoPause || current.AutoPauseTimeoutSeconds != original.AutoPauseTimeoutSeconds {
+			t.Fatal("reopen changed a running instance's lease policy")
+		}
+	}
+	setAutoPauseClock(h.agent, i.ExpiresAt)
+	waitAutoPausePhase(t, h.agent, legacy.ID, "removed")
+	hib := waitAutoPausePhase(t, h.agent, i.ID, "hibernated")
+	if !hib.ExpiresAt.Equal(i.ExpiresAt.Add(2 * time.Second)) {
+		t.Fatal("configured retention not applied")
+	}
+	setAutoPauseClock(h.agent, hib.ExpiresAt.Add(-time.Nanosecond))
+	current, err := s.Instance(ctx, i.ID)
+	mustOK(t, err)
+	if current.State != "hibernated" {
+		t.Fatal("lost hibernation before the end of retention")
+	}
+	setAutoPauseClock(h.agent, hib.ExpiresAt)
+	if woke, _ := h.agent.maybeWakeForTraffic(ctx, i.ID, i.AccessToken, i.Owner); woke {
+		t.Fatal("traffic revived a sandbox after retention expired")
+	}
+	requireAutoPauseReclaimed(t, h, i.ID)
+}
+
+func TestAutoPauseSnapshotCapacityAndPreCaptureRefusal(t *testing.T) {
+	for _, scenario := range []string{"full", "fills-after-scan", "capture-refused"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			h, e := autoPauseHarness(t, 12000, 12000)
+			h.cfg.MaxSnapshots = 1
+			backend := &preCaptureRefuseEngine{suspensionStateEngine: e}
+			s, err := NewLocal(h.cfg, backend, h.resources)
+			mustOK(t, err)
+			h.agent = s.(*Agent)
+			ctx := t.Context()
+			q := h.request()
+			q.AutoPause = true
+			i, err := s.Create(ctx, q)
+			mustOK(t, err)
+			if scenario == "capture-refused" {
+				backend.refuseOnce.Store(true)
+			} else {
+				_, err = s.Capture(ctx, i.ID, "fills-capacity")
+				mustOK(t, err)
+			}
+			setAutoPauseClock(h.agent, i.ExpiresAt)
+			if scenario == "fills-after-scan" {
+				// Deliver the task selected before another capture took the slot.
+				out := h.agent.executeExpiryTask(ctx, command{Operation: "hibernate", ID: i.ID, Key: "hibernate:" + i.ID + ":" + apOpID(i.ExpiresAt), expiry: true})
+				if out.Code != "" || out.Pending || out.Instance == nil || out.Instance.State != "paused" {
+					t.Fatalf("clean capacity refusal did not immediately pause: %s", out.Code)
+				}
+			}
+			waitAutoPausePhase(t, h.agent, i.ID, "paused")
+			r, err := h.agent.suspension(i.ID)
+			mustOK(t, err)
+			if !r.AutoPaused || r.SnapshotID != "" || e.resumes != 0 || e.pauseCalls != 1 || e.ProveResidentPaused(ctx, i) != nil {
+				t.Fatal("expired VM was thawed or a snapshot reservation survived fallback")
+			}
+			if scenario == "capture-refused" {
+				var bindings, forks int
+				mustOK(t, h.agent.journal.db.QueryRow("SELECT (SELECT count(*) FROM bindings WHERE kind='snapshot'), (SELECT count(*) FROM forks)").Scan(&bindings, &forks))
+				if bindings != 0 || forks != 0 || h.agent.snapshotCount != 0 || len(h.agent.reservedSnapshots) != 0 {
+					t.Fatal("clean capture refusal leaked an artifact or snapshot slot")
+				}
+			} else if !strings.HasPrefix(r.Key, "pause:"+i.ID+":ap-p-") {
+				t.Fatal("resident fallback did not have an independent operation ID")
+			}
+			resumed, err := h.agent.Resume(ctx, i.ID, "resume-fallback")
+			mustOK(t, err)
+			if !resumed.ExpiresAt.Equal(i.ExpiresAt.Add(time.Hour)) || e.resumes != 1 {
+				t.Fatal("resident wake did not replace retention with the active lease")
+			}
+		})
+	}
+}
+
+func TestAutoPauseAdmissionAndStaleExpiry(t *testing.T) {
+	h, e := autoPauseHarness(t, 12000, 12001)
+	if _, err := decodeNodeConfig(strings.NewReader(`{"autoPauseRetentionSeconds":-1}`)); err == nil {
+		t.Fatal("negative retention decoded")
+	}
+	bad := h.cfg
+	bad.AutoPauseRetentionSeconds = -1
+	if _, err := NormalizeConfigFields(bad, true); err == nil {
+		t.Fatal("negative retention normalized")
+	}
+	h.start()
+	ctx := t.Context()
+	q := h.request()
+	q.AutoPause = true
+	_, err := h.client.Create(ctx, q)
+	var refusal *Error
+	if !errors.As(err, &refusal) || refusal.Code != "suspension_unsupported" || !NotAccepted(err) || e.starts != 0 {
+		t.Fatalf("unsupported create was not refused before provision: %v", err)
+	}
+	h.stop()
+	s := startSuspensionHarness(t, h, e, true)
+	original, err := s.Create(ctx, h.request())
+	mustOK(t, err)
+	snap, err := s.Capture(ctx, original.ID, "source")
+	mustOK(t, err)
+	restored, err := s.RestoreSandbox(ctx, snap.ID, q)
+	mustOK(t, err)
+	if !restored.AutoPause || restored.AutoPauseTimeoutSeconds != q.TimeoutSeconds {
+		t.Fatal("restore lost the requested lease policy")
+	}
+	extended, err := s.SetTimeout(ctx, TimeoutRequest{ID: restored.ID, OperationID: "extend", TimeoutSeconds: 7200})
+	mustOK(t, err)
+	setAutoPauseClock(h.agent, restored.ExpiresAt)
+	stale := command{Operation: "hibernate", ID: restored.ID, Key: "hibernate:" + restored.ID + ":" + apOpID(restored.ExpiresAt), expiry: true}
+	if out := h.agent.execute(ctx, stale); out.Code != "" || out.Pending || out.Instance != nil || e.pauseCalls != 0 {
+		t.Fatal("queued expiry overrode a newer active deadline")
+	}
+	_, err = h.agent.Suspend(ctx, restored.ID, "resident", "manual")
+	mustOK(t, err)
+	running, err := h.agent.Resume(ctx, restored.ID, "manual-resume")
+	mustOK(t, err)
+	if !running.ExpiresAt.Equal(extended.ExpiresAt) {
+		t.Fatal("manual pause shortened an explicitly extended lease")
+	}
+}
+
+func TestAutoPauseTrafficAtExpirySurvivesCallerCancellation(t *testing.T) {
+	h, e := autoPauseHarness(t, 12000, 12000)
+	e.enteredPause, e.releasePause = make(chan struct{}), make(chan struct{})
+	s := startSuspensionHarness(t, h, e, true)
+	release := sync.OnceFunc(func() { close(e.releasePause) })
+	defer release()
+	q := h.request()
+	q.AutoPause = true
+	i, err := s.Create(t.Context(), q)
+	mustOK(t, err)
+	// Race the ticker at the exact boundary; neither path may bypass pause.
+	setAutoPauseClock(h.agent, i.ExpiresAt)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	first := make(chan bool, 1)
+	go func() {
+		woke, _ := h.agent.maybeWakeForTraffic(ctx, i.ID, i.AccessToken, i.Owner)
+		first <- woke
+	}()
+	select {
+	case <-e.enteredPause:
+	case <-time.After(4 * time.Second):
+		t.Fatal("expired traffic did not enter suspension")
+	}
+	cancel()
+	if <-first {
+		t.Fatal("cancelled request forwarded while suspension was pending")
+	}
+	if woke, problem := h.agent.maybeWakeForTraffic(t.Context(), i.ID, "wrong", i.Owner); woke || problem == nil || problem.Status != 401 {
+		t.Fatal("invalid caller joined pending wake")
+	}
+	release()
+	if woke, problem := h.agent.maybeWakeForTraffic(t.Context(), i.ID, i.AccessToken, i.Owner); !woke || problem != nil {
+		t.Fatalf("second caller did not obtain the detached wake: %v", problem)
+	}
+	current, err := s.Instance(t.Context(), i.ID)
+	mustOK(t, err)
+	if current.State != "running" || e.pauseCalls != 1 || e.restores != 1 || !current.ExpiresAt.Equal(i.ExpiresAt.Add(time.Hour)) {
+		t.Fatal("traffic at expiry bypassed suspension or repeated the transition")
+	}
+}
+
+type closingWakeEngine struct {
+	*suspensionStateEngine
+	entered chan struct{}
+	stopped chan struct{}
+}
+
+func (e *closingWakeEngine) RestoreSuspended(ctx context.Context, _ core.Instance, _ core.Storage, _ core.Snapshot, _ worker.SuspensionIntent) error {
+	close(e.entered)
+	<-ctx.Done()
+	close(e.stopped)
+	return ctx.Err()
+}
+
+func TestAutoPauseCloseCancelsAndJoinsDetachedWake(t *testing.T) {
+	h, e := autoPauseHarness(t, 12000, 12000)
+	engine := &closingWakeEngine{suspensionStateEngine: e, entered: make(chan struct{}), stopped: make(chan struct{})}
+	s, err := NewLocal(h.cfg, engine, h.resources)
+	mustOK(t, err)
+	h.agent = s.(*Agent)
+	q := h.request()
+	q.AutoPause = true
+	i, err := s.Create(t.Context(), q)
+	mustOK(t, err)
+	_, err = h.agent.Suspend(t.Context(), i.ID, "hibernate", "sleep")
+	mustOK(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.agent.maybeWakeForTraffic(ctx, i.ID, i.AccessToken, i.Owner)
+	}()
+	select {
+	case <-engine.entered:
+	case <-time.After(4 * time.Second):
+		t.Fatal("wake did not enter restore")
+	}
+	cancel()
+	<-done
+	mustOK(t, s.Close())
+	select {
+	case <-engine.stopped:
+	default:
+		t.Fatal("Close returned with detached restore still running")
+	}
+}
+
+func TestAutoPauseRelayAuthenticatesAndCoalesces(t *testing.T) {
+	t.Parallel()
+	guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "awake")
+	}))
+	t.Cleanup(guest.Close)
+	port := guest.Listener.Addr().(*net.TCPAddr).Port
+	h, e := autoPauseHarness(t, port, port)
+	h.cfg.DataGatewayIdentities = []string{"data-gateway"}
+	s := startSuspensionHarness(t, h, e, false)
+	d, err := NewDataClient(DataClientConfig{NodeID: h.cfg.ID, Incarnation: h.agent.Incarnation(), ClusterID: h.cfg.ClusterID, NodeIdentity: h.cfg.ID, GatewayIdentity: "data-gateway", URL: h.server.URL, Generation: 1, TLS: h.ca.identity(t, "data-gateway")})
+	mustOK(t, err)
+	t.Cleanup(func() { d.Close() })
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	manual, err := s.Create(ctx, h.request())
+	mustOK(t, err)
+	_, err = h.agent.Suspend(ctx, manual.ID, "resident", "manual")
+	mustOK(t, err)
+	resp, err := budgetDataRequest(t, ctx, d, manual, "/files")
+	mustOK(t, err)
+	resp.Body.Close()
+	if resp.StatusCode != 409 || e.resumes != 0 {
+		t.Fatalf("manual pause woke on traffic: status=%d", resp.StatusCode)
+	}
+	mustOK(t, s.Remove(ctx, manual.ID))
+	q := h.request()
+	q.AutoPause = true
+	i, err := s.Create(ctx, q)
+	mustOK(t, err)
+	setAutoPauseClock(h.agent, i.ExpiresAt)
+	waitAutoPausePhase(t, h.agent, i.ID, "hibernated")
+	for _, tc := range []struct {
+		token      string
+		generation uint64
+	}{{"", 1}, {strings.Repeat("z", len(i.AccessToken)), 1}, {i.AccessToken, 2}} {
+		req, err := http.NewRequestWithContext(ctx, "GET", h.server.URL+"/v1/executions/"+i.ID+"/files", nil)
+		mustOK(t, err)
+		headers(req, h.cfg.ID, h.agent.Incarnation(), h.cfg.ClusterID, tc.generation)
+		req.Header.Set("E2b-Sandbox-Id", i.ID)
+		req.Header.Set("E2b-Sandbox-Port", strconv.Itoa(core.EnvdPort))
+		if tc.token != "" {
+			req.Header.Set("X-Access-Token", tc.token)
+		}
+		resp, err := d.transport.RoundTrip(req)
+		mustOK(t, err)
+		resp.Body.Close()
+		if resp.StatusCode != 401 || e.restores != 0 {
+			t.Fatalf("invalid credentials reached wake: status=%d restores=%d", resp.StatusCode, e.restores)
+		}
+	}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for n := range 16 {
+		wg.Go(func() {
+			<-start
+			var resp *http.Response
+			var err error
+			if n%2 == 0 {
+				resp, err = budgetDataRequest(t, ctx, d, i, "/files")
+			} else {
+				resp, err = budgetDataRequest(t, ctx, h.client, i, "/files")
+			}
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer resp.Body.Close()
+			data, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != 200 || string(data) != "awake" {
+				t.Errorf("relay wake status=%d data=%q err=%v", resp.StatusCode, data, err)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.restores != 1 {
+		t.Fatalf("16 relay requests caused %d restores", e.restores)
+	}
+}

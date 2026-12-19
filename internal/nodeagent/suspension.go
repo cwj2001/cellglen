@@ -30,6 +30,7 @@ type suspensionRecord struct {
 	SnapshotID      string                  `json:"snapshotID,omitempty"`
 	EnvdObservation core.EnvdObservation    `json:"envdObservation,omitzero"`
 	PreviousKey     string                  `json:"previousKey,omitempty"`
+	AutoPaused      bool                    `json:"autoPaused,omitempty"`
 }
 
 func validSuspensionOperationID(id string) bool {
@@ -94,8 +95,12 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 		return refused("closed")
 	}
 	i, phase, err := a.journal.instance(q.ID)
+	autoPause := q.expiry && (q.Operation == "hibernate" || q.Operation == "pause")
 	if errors.Is(err, sql.ErrNoRows) || phase == "removed" || phase == "cancelled" {
 		a.mu.Unlock()
+		if autoPause {
+			return response{}
+		}
 		return refused("not_found")
 	}
 	if err != nil {
@@ -114,7 +119,18 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 		a.mu.Unlock()
 		return refused("storage_binding_missing")
 	}
-	if a.instanceExpired(i) {
+	if autoPause {
+		if !i.AutoPause || phase != "ready" || !a.instanceExpired(i) {
+			a.mu.Unlock()
+			return response{}
+		}
+		retentionDeadline := a.wallTime().Add(a.autoPauseRetention()).UTC()
+		if !retentionDeadline.After(i.ExpiresAt) {
+			a.mu.Unlock()
+			return pending()
+		}
+		i.ExpiresAt = retentionDeadline
+	} else if a.instanceExpired(i) {
 		a.mu.Unlock()
 		return refused("expired")
 	}
@@ -221,6 +237,7 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 		r.Key, r.Digest, r.Origin = q.Key, digest(q), phase
 		if phase == "ready" {
 			r.FreezeKey = q.Key
+			r.AutoPaused = autoPause
 			r.Remote, r.SnapshotID = nil, ""
 			setSuspensionAuthorityFormat(&r)
 		}
@@ -267,7 +284,7 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 		if _, e = tx.Exec("INSERT INTO operations VALUES(?,?,?,?,?)", q.Key, i.ID, r.Digest, out, "pending"); e != nil {
 			return abort()
 		}
-		if _, e = tx.Exec("UPDATE bindings SET phase='suspension-pending' WHERE id=?", i.ID); e != nil {
+		if markSuspensionPending(tx, i, autoPause) != nil {
 			return abort()
 		}
 		a.invalidateDataStreamsLocked(i.ID)
@@ -458,6 +475,15 @@ func (a *Agent) finishSuspension(ctx context.Context, q command, i core.Instance
 	}
 	if phase == "running" {
 		bindingPhase = "ready"
+		if !failure && i.AutoPause && i.AutoPauseTimeoutSeconds > 0 {
+			fresh := a.wallTime().Add(time.Duration(i.AutoPauseTimeoutSeconds) * time.Second).UTC()
+			if r.AutoPaused || fresh.After(i.ExpiresAt) {
+				i.ExpiresAt = fresh
+				if err = putSuspensionDeadline(tx, i); err != nil {
+					return pending()
+				}
+			}
+		}
 	}
 	out := suspensionResponse(i, bindingPhase)
 	if failure {
@@ -777,9 +803,9 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 
 // handlePreCaptureHibernateRefusal cleanly unwinds a hibernate attempt when
 // CaptureSuspended proves refusal before any snapshot artifact was created
-// (for example, insufficient disk/cache budget). The sandbox returns to its
-// prior stable phase (running or paused), the unused snapshot slot is freed,
-// and callers receive a clean NotAccepted (503) refusal instead of 502 unknown.
+// (for example, insufficient disk/cache budget). Explicit requests return to
+// their prior phase with a clean refusal. Expiry keeps the proven resident
+// paused instead of thawing it under a retention lease.
 func (a *Agent) handlePreCaptureHibernateRefusal(ctx context.Context, q command, i core.Instance, r suspensionRecord, backend worker.SuspensionEngine, storage core.Storage, captureErr error) (response, bool) {
 	var startup interface {
 		CleanupComplete() bool
@@ -799,7 +825,7 @@ func (a *Agent) handlePreCaptureHibernateRefusal(ctx context.Context, q command,
 		}
 	}
 	targetPhase, bindingPhase := "paused", "paused"
-	if r.Origin == "ready" {
+	if r.Origin == "ready" && !q.expiry {
 		// Re-check expiry/cancellation before resuming the paused VM so an
 		// expired or cancelled sandbox is never resumed and abandoned running.
 		a.mu.Lock()
@@ -831,7 +857,7 @@ func (a *Agent) handlePreCaptureHibernateRefusal(ctx context.Context, q command,
 			return response{}, false
 		}
 		targetPhase, bindingPhase = "running", "ready"
-	} else if r.Origin == "paused" {
+	} else if r.Origin == "paused" || q.expiry {
 		if err := backend.ProveResidentPaused(ctx, i); err != nil {
 			logSuspensionFailure(ctx, i, q.Key, r.Stage, "pre-capture-paused-proof", err)
 			return response{}, false
@@ -891,6 +917,9 @@ func (a *Agent) handlePreCaptureHibernateRefusal(ctx context.Context, q command,
 		return response{}, false
 	}
 	out := response{Code: code, CleanupConfirmed: true}
+	if q.expiry {
+		out = instOut
+	}
 	outRaw, _ := json.Marshal(out)
 	if _, err = tx.Exec("UPDATE operations SET result=?,phase='done' WHERE key=? AND digest=? AND phase='pending'", outRaw, q.Key, digest(q)); err != nil {
 		return response{}, false

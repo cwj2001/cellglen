@@ -11,7 +11,7 @@ func (s *sandboxGateway) resolveDataTarget(id string) (datagateway.DataTarget, e
 	if err != nil {
 		return nil, err
 	}
-	return node.service, nil
+	return s.wakeableDataTarget(node), nil
 }
 
 func (s *sandboxGateway) initDataHandler() *datagateway.Handler {

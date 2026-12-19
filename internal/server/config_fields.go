@@ -26,6 +26,12 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	if cfg.PlacementProfile == "capacity-v1" && len(cfg.Nodes) > nodeagent.PlacementMaxNodes {
 		return cfg, errors.New("capacity-v1 supports at most 64 execution nodes")
 	}
+	if cfg.AutoPauseRetentionSeconds < 0 {
+		return cfg, errors.New("autoPauseRetentionSeconds must not be negative")
+	}
+	if len(cfg.Nodes) != 0 && cfg.AutoPauseRetentionSeconds != 0 {
+		return cfg, errors.New("configure autoPauseRetentionSeconds on each remote execution node")
+	}
 	if cfg.MaxConcurrentGuestRequests < 0 {
 		return cfg, errors.New("maxConcurrentGuestRequests must not be negative")
 	}

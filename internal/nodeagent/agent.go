@@ -11,6 +11,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/worker"
+	"golang.org/x/sync/singleflight"
 	"io"
 	"net/http"
 	"net/http/httputil"
@@ -35,6 +36,7 @@ type Agent struct {
 	active                       map[string]bool
 	restoreRefs                  map[string]int
 	dataStreams                  map[string]*dataStreamGroup
+	wakeGroup                    singleflight.Group
 	closed                       bool
 	wg                           sync.WaitGroup
 	server                       *http.Server
@@ -413,6 +415,13 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 	}
 	envdHealth := r.Method == http.MethodGet && selection.GuestPort == core.EnvdPort && selection.Path == "/health"
 	target, owner, problem := a.guestTarget(id, selection.Token, selection.GuestPort, a.owner(g), envdHealth)
+	if problem != nil && problem.Status != http.StatusUnauthorized && problem.Status != http.StatusForbidden {
+		if woke, wakeErr := a.maybeWakeForTraffic(r.Context(), id, selection.Token, a.owner(g)); wakeErr != nil {
+			problem = wakeErr
+		} else if woke {
+			target, owner, problem = a.guestTarget(id, selection.Token, selection.GuestPort, a.owner(g), envdHealth)
+		}
+	}
 	if problem != nil {
 		http.Error(w, problem.Message, problem.Status)
 		return

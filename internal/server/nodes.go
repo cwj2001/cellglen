@@ -82,7 +82,7 @@ func (s *Server) configureExecution(ctx context.Context) error {
 				resources.Close()
 				return e
 			}
-			service, e = nodeagent.NewLocal(nodeagent.Config{ID: cfg.ID, StateDir: filepath.Join(s.cfg.DataDir, "execution"), ClusterID: cluster, ControllerIdentity: s.cfg.ControllerIdentity, TemplateID: cfg.TemplateID, Worker: s.cfg.Worker, NodeResources: s.cfg.NodeResources, CheckpointStore: s.cfg.CheckpointStore, EgressBroker: s.cfg.EgressBroker, StorageBindings: s.cfg.StorageBindings, PortMin: cfg.PortMin, PortMax: cfg.PortMax, HTTPPorts: s.cfg.HTTPPorts, MaxInstances: cfg.MaxInstances, MaxSnapshots: s.cfg.MaxSnapshots, MaxConcurrentGuestRequests: s.cfg.MaxConcurrentGuestRequests}, engine, resources)
+			service, e = nodeagent.NewLocal(nodeagent.Config{ID: cfg.ID, StateDir: filepath.Join(s.cfg.DataDir, "execution"), ClusterID: cluster, ControllerIdentity: s.cfg.ControllerIdentity, TemplateID: cfg.TemplateID, Worker: s.cfg.Worker, NodeResources: s.cfg.NodeResources, CheckpointStore: s.cfg.CheckpointStore, EgressBroker: s.cfg.EgressBroker, StorageBindings: s.cfg.StorageBindings, PortMin: cfg.PortMin, PortMax: cfg.PortMax, HTTPPorts: s.cfg.HTTPPorts, MaxInstances: cfg.MaxInstances, MaxSnapshots: s.cfg.MaxSnapshots, MaxConcurrentGuestRequests: s.cfg.MaxConcurrentGuestRequests, AutoPauseRetentionSeconds: s.cfg.AutoPauseRetentionSeconds}, engine, resources)
 			if e != nil {
 				resources.Close()
 				return e

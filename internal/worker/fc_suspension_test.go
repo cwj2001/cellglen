@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -34,6 +35,11 @@ func (d *fcSuspensionDriver) Pause(context.Context, string) error {
 	d.pauses++
 	d.state = "Paused" // the mutation lands even when its ACK is lost
 	return d.pauseErr
+}
+
+func (d *fcSuspensionDriver) Resume(context.Context, string) error {
+	d.state = "Running"
+	return nil
 }
 
 func fcSuspensionFixture(t *testing.T) (*Firecracker, *fcSuspensionDriver, core.Instance, *int) {
@@ -99,6 +105,51 @@ func TestFirecrackerPauseLostACKRedeliveryDoesNotRefreeze(t *testing.T) {
 	}
 	if err = f.PauseResident(context.Background(), i, SuspensionIntent{Origin: "ready", OperationKey: "pause-two", FreezeKey: "pause-two"}); err == nil {
 		t.Fatal("different operation accepted over an unsettled pause cycle")
+	}
+}
+
+func TestFirecrackerSuspensionCyclesAcrossLeaseChanges(t *testing.T) {
+	f, driver, i, freezes := fcSuspensionFixture(t)
+	freezeTransport := f.w.client.Transport
+	f.w.client.Transport = suspensionTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/unfreeze" || r.URL.Path == "/health" {
+			return &http.Response{StatusCode: http.StatusNoContent, Header: make(http.Header), Body: http.NoBody}, nil
+		}
+		return freezeTransport.RoundTrip(r)
+	})
+	first := SuspensionIntent{Origin: "ready", OperationKey: "pause-one", FreezeKey: "pause-one"}
+	fcMust(t, f.PauseResident(t.Context(), i, first))
+
+	// An existing v2 witness on disk is authenticated with its original
+	// expiry and promoted on the next write, not discarded or re-frozen.
+	record, err := f.w.readSuspension(i)
+	fcMust(t, err)
+	record.Identity = suspensionIdentityLegacyWithExpiry(i)
+	raw, err := json.Marshal(record)
+	fcMust(t, err)
+	fcMust(t, os.WriteFile(f.w.suspensionPath(i), raw, 0600))
+	fcMust(t, f.ProveResidentPaused(t.Context(), i))
+	legacyV3 := *record
+	legacyV3.Version, legacyV3.FrozenEnvdSHA256 = 3, strings.Repeat("a", 64)
+	if !validSuspensionWitnessIdentity(i, &legacyV3) {
+		t.Fatal("legacy portable witness rejected")
+	}
+	fcMust(t, f.ResumeResident(t.Context(), i, core.Storage{}, SuspensionIntent{Origin: "paused", OperationKey: "wake-one", FreezeKey: first.FreezeKey}))
+	i.ExpiresAt = i.ExpiresAt.Add(-30 * time.Minute)
+	if validSuspensionWitnessIdentity(i, record) {
+		t.Fatal("legacy digest ignored the original expiry")
+	}
+	fcMust(t, f.PauseResident(t.Context(), i, SuspensionIntent{Origin: "ready", OperationKey: "pause-two", FreezeKey: "pause-two"}))
+	i.ExpiresAt = i.ExpiresAt.Add(time.Hour)
+	fcMust(t, f.ProveResidentPaused(t.Context(), i))
+	second, err := f.w.readSuspension(i)
+	fcMust(t, err)
+	if second.Cycle != 2 || driver.pauses != 2 || *freezes != 2 || second.Identity != suspensionIdentity(i) {
+		t.Fatal("new lease lost or duplicated a suspension cycle")
+	}
+	i.AccessToken = strings.Repeat("b", 64)
+	if err := f.ProveResidentPaused(t.Context(), i); err == nil {
+		t.Fatal("a different execution token reused the suspension witness")
 	}
 }
 

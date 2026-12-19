@@ -46,6 +46,7 @@ type createRequest struct {
 	StorageMode      string            `json:"storageMode,omitempty"`
 	StorageBindingID string            `json:"storageBindingID,omitempty"`
 	Timeout          int               `json:"timeout,omitempty"`
+	AutoPause        *bool             `json:"autoPause,omitempty"`
 	Metadata         map[string]string `json:"metadata,omitempty"`
 	EnvVars          map[string]string `json:"envVars,omitempty"`
 	Internet         json.RawMessage   `json:"allow_internet_access,omitempty"`
@@ -128,6 +129,7 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 	receipt := f.String("receipt", "", "")
 	request := f.String("request-file", "", "")
 	template := f.String("template", "", "")
+	autoPause := f.Bool("auto-pause", false, "")
 	storageMode := f.String("storage-mode", "", "")
 	storageBinding := f.String("storage-binding", "", "")
 	seconds := f.Int("seconds", 0, "")
@@ -163,7 +165,7 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 	body := any(nil)
 	switch group + " " + verb {
 	case "sandbox create":
-		allow("request-file", "template", "storage-mode", "storage-binding", "credential")
+		allow("request-file", "template", "storage-mode", "storage-binding", "credential", "auto-pause")
 		r.path = "/v2/sandboxes"
 		r.method = "POST"
 		r.effect = true
@@ -179,6 +181,15 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 				return r, hintErr("invalid --request-file JSON")
 			}
 			original = b
+		}
+		if supplied["auto-pause"] {
+			if c.AutoPause != nil && *c.AutoPause != *autoPause {
+				return r, hintErr("--auto-pause conflicts with autoPause in --request-file")
+			}
+			if c.AutoPause == nil {
+				c.AutoPause = autoPause
+				original = nil
+			}
 		}
 		fileTemplate, fileStorageMode, fileStorageBinding := c.TemplateID, c.StorageMode, c.StorageBindingID
 		fileEgress := append([]byte(nil), c.Egress...)
