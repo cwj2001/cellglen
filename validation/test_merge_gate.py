@@ -93,9 +93,13 @@ class GoEvidence(unittest.TestCase):
             ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestCurrentBootPolicyUsesOnlyDaemonHeldGeneration"),
             ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestJailUFFDSocketMount"),
             ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestJailerProcess/root"),
+            ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestJailerExecve"),
             ("github.com/cwj2001/cellglen/internal/helperpolicy", "TestLockTightensModeOnlyWhenNeeded"),
             ("github.com/cwj2001/cellglen/internal/vmm/firecracker", "TestUFFDRealKernelPageIn"),
             ("github.com/cwj2001/cellglen/internal/worker", "TestFCUFFDZstdOverlay/kernel"),
+            ("github.com/cwj2001/cellglen/internal/worker", "TestFCUFFDChunkParityAndRebase/32MiB/kernel"),
+            ("github.com/cwj2001/cellglen/internal/worker", "TestFCUFFDChunkParityAndRebase/256MiB/kernel"),
+            ("github.com/cwj2001/cellglen/internal/worker", "TestFCChunkHotFrontAndRestore/kernel"),
         ]
         for package, test in cases:
             with self.subTest(package=package, test=test):

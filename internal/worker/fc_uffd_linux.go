@@ -296,7 +296,7 @@ func (b *fcChunkPager) readChunk(ref fcChunkRef, dst []byte, off int64) error {
 	e := layer.entries[ref.index]
 	start := off - e.guestOffset
 	if b.shared != nil {
-		key := SharedChunkKey{PayloadSHA256: layer.digest, ChunkIdx: uint32(ref.index)}
+		key := SharedChunkKey{CompressedSHA256: layer.digest, ChunkIdx: uint32(ref.index)}
 		data, err := b.shared.load(key, b, dst == nil, func() ([]byte, error) {
 			buf, err := b.loadChunk(layer.file, e)
 			if err != nil {
@@ -560,10 +560,7 @@ func fcPinnedMemOverlay(ctx context.Context, vmDir string, overlay *fcUFFDOverla
 	pinned := firecracker.NewSparseFileUFFDBacking(os.NewFile(uintptr(fd), base.mem.Name()), base.mem.before.Size, true)
 	if src != nil {
 		if err = checkpointstore.CloneFileCoW(ctx, src.File, parent, p.CompressedBytes); err == nil {
-			err = parent.Chmod(0600)
-		}
-		if err == nil {
-			err = errors.Join(checkFCOutput(parent, 0600, p.CompressedBytes), src.unchanged(), base.unchanged(), ctx.Err())
+			err = errors.Join(finishFCOutput(parent, 0600, p.CompressedBytes), src.unchanged(), base.unchanged(), ctx.Err())
 		}
 		if err != nil {
 			return nil, errors.Join(err, pinned.Close())
