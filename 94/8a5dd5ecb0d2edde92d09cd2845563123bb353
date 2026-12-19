@@ -1,0 +1,14 @@
+internal/nodeagent/autopause_test.go
+  h_ccf8ab871ccace 176
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "948a5dd5ecb0d2edde92d09cd2845563123bb353",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
