@@ -50,7 +50,8 @@ cellglen --config "$CLIENT_CFG" -o json egress audit "$SID"
 | Gateway `/healthz` is `204`, but sandbox data fails | Compare gateway `nodes[].incarnation` with `cellglen node list -o json`, `dataGatewayIdentities`, and sandbox lease/token | Regenerate the gateway bundle, transfer privately, preview/apply via `cluster join --update`, and restart per [bundle refresh](day-two.md#restart-certificate-renewal-and-directory-refresh). |
 | `capture exceeds configured maxCaptureMiB` | Compare VM `memoryMB` + snapshot state overhead against `maxCaptureMiB` in `/etc/cellglen/vmm-helper.json` | Drain node and update `maxCaptureMiB` via `sudo cellglen host policy-apply --file <FILE>`. |
 | Firecracker fails to open `/dev/kvm` (`permission denied` / `os error 13`) | `cellglen doctor --dir "$DEPLOY_DIR"` (`kvm_jail_access`) and `stat -c '%a %U:%G' /dev/kvm` | Grant jailed VMM UIDs (`uidBase + slot`) read/write access via a persistent udev permission policy or equivalent ACLs; see [Host jail invariants](../getting-started/installation.md#host-jail-invariants). |
-| Create/delete slows down sharply above ~300 VMs (high `sudo` latency) | `cellglen doctor --dir "$DEPLOY_DIR"` (`sudo_probe_interfaces`) and check `/etc/sudo.conf` | Review and set `Set probe_interfaces false` in `/etc/sudo.conf` (host-wide; check IP-based sudoers rules first) and `!fqdn, !use_pty` in `/etc/sudoers.d/cellglen`; see [Host jail invariants](../getting-started/installation.md#host-jail-invariants). |
+| `vmm_helper_daemon` warning or `connect vmm-helper daemon` error | `cellglen doctor --dir "$DEPLOY_DIR"`, `cellglen service status --name vmm-helper`, `stat -c '%a %U:%G' /run/cellglen/vmm-helper.sock` | Enable and start `cellglen-vmm-helper.service` (`sudo systemctl enable --now cellglen-vmm-helper.service`). Verify `/run/cellglen/vmm-helper.sock` is a root-owned `0660` socket matching `nodeGID`. Note that explicitly setting `CELLGLEN_VMM_HELPER_SOCKET` to a path fails closed when unreachable; leave it unset for auto-discovery with `sudo` fallback. |
+| Create/delete slows down sharply above ~300 VMs (high `sudo` latency) | `cellglen doctor --dir "$DEPLOY_DIR"` (`vmm_helper_daemon`, `sudo_probe_interfaces`) | Enable `cellglen-vmm-helper.service` to eliminate hot-path `sudo` calls (`0` invocations). If running in legacy `sudo` fallback mode, set `Set probe_interfaces false` in `/etc/sudo.conf` (host-wide; check IP-based sudoers rules first) and `!fqdn, !use_pty` in `/etc/sudoers.d/cellglen`; see [Host jail invariants](../getting-started/installation.md#host-jail-invariants). |
 
 ## Admission, leases, and node policy
 
@@ -92,6 +93,8 @@ Use `cellglen sandbox suspend`, `pause`, `hibernate`, or `resume` for explicit l
 | Checkpoint restore returns `400` | Check the request and `manifestSHA256`. For `egress_restore_incompatible`, select a receiver with a compatible egress ceiling. |
 | Checkpoint restore returns `409` | Check runtime/template geometry, allowed `httpPorts`, storage selection, or target conflicts. If `409` reports `runtime_version_unavailable`, the restored sandbox may already exist — preserve the response body and inspect the returned SID before retrying. |
 | Publish or restore returns `202` | Save every continuation field in a [private request file](backup-and-recovery.md#recover-a-committed-full-checkpoint) and resubmit unchanged to the same route and receiver. |
+| `DELETE /v1/checkpoints/{id}` returns `409` or `501` | `409` (`checkpoint is pinned by active remote-hibernated sandbox`) means an active `remote-hibernated` sandbox holds an S3 pin (`v1/pins/<cpID>/<sbID>.json`) — resume or delete that sandbox first. `501` means `checkpointStore` is not configured on the controller. |
+| `cellglen checkpoint gc` exits `4` (`gc_lease_held`) | Another GC process holds `v1/gc/lease.json` (5-minute lease) or the lease expired during sweep. Wait for lease expiry and inspect remaining work with `cellglen checkpoint gc --dry-run`. |
 
 ## Owned-resource release after an uncertain operation
 
@@ -111,7 +114,7 @@ cellglen --config "$CLIENT_CFG" -o json diagnostics operation --node "$NODE_ID" 
 
 ### 3. Check host resources on the execution node
 
-Use the configured, root-owned `vmm-helper` executable (shown at its standard installation path). Get the slot from the helper record before checking the namespace:
+Use the configured, root-owned `vmm-helper` executable for manual host inspection (shown at its standard installation path; works alongside the resident daemon). Get the slot from the helper record before checking the namespace:
 
 ```sh
 sudo -n /usr/local/bin/vmm-helper status --id "$SID"

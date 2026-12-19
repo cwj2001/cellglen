@@ -74,8 +74,8 @@ Suspension keeps the sandbox on its owning node. Choose a level based on where t
 | Level | Completed state | Retained state |
 | --- | --- | --- |
 | `resident` | `paused` | Paused VM in host memory |
-| `hibernate` | `hibernated` | Snapshot of guest memory and private disk on the node |
-| `remote` | `remote-hibernated` | Checkpoint archive in the configured S3 `checkpointStore` |
+| `hibernate` | `hibernated` | Local sparse compressed diff bundle (`FCSDF1`, dirty RAM + `FIEMAP` rootfs diff + zstd) on the node with immediate R1 disk cache shrink |
+| `remote` | `remote-hibernated` | Incremental `manifest v2` (`FCSDF2`) diff archive in S3 `checkpointStore` (sharing a `template-<sha256>` `v1` base), protected by an active S3 pin |
 
 Choose one suspension command for a running sandbox:
 
@@ -88,7 +88,7 @@ cellglen sandbox hibernate "$SID" --level remote      # Requires checkpointStore
 - **CLI & native HTTP**: `cellglen sandbox resume "$SID"` resumes without extending `endAt`. Native HTTP uses `POST /v1/sandboxes/{id}/suspend` (`level` + `operationID`) and `/resume` (`operationID`) with `X-API-KEY` (persist a fresh `operationID` before dispatch; reuse only with identical input on lost replies).
 - **Identity & limits**: resume preserves SID, token, guest PIDs, RAM, disk, and `endAt` on the same node; expired sandboxes cannot resume.
 - **Management `connect`**: `POST /v2/sandboxes/{id}/connect` also resumes suspended states (`200` already running, `201` resumed; optional `timeout` extends `endAt` after resume; `memory: false` returns `400`). Data requests never wake suspended sandboxes.
-- **Retention**: captures can hold guest secrets; remote S3 archives are not auto-deleted on resume, delete, or expiry ([checkpoint retention](../guides/checkpoints.md#retention-and-cleanup)).
+- **Retention & pins**: captures can hold guest secrets. Active `remote-hibernated` sandboxes write an S3 pin (`v1/pins/<checkpointID>/<sandboxID>.json`) that blocks `DELETE /v1/checkpoints/{id}` (`409 Conflict`) and protects the checkpoint from GC until the sandbox is resumed, deleted, or expired. Once unpinned, S3 archives remain until tombstoned with `cellglen checkpoint delete` and reclaimed via `cellglen checkpoint gc` ([checkpoint retention](../guides/checkpoints.md#retention-and-cleanup)).
 
 ## Disconnect, abort, kill, and delete are different
 

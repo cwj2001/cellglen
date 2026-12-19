@@ -73,4 +73,4 @@ Always use `cellglen checkpoint` (or the [checkpoint API](../guides/checkpoints.
 
 ## Retention notes
 
-Keep committed checkpoint archives, receipts, and the exact Firecracker/kernel/`envd`/template set required to restore them. v0.1.0 has no automatic shared-checkpoint GC — retire local snapshots via `cellglen snapshot delete` and verify uncertain host cleanup with [owned-resource release](troubleshooting.md#owned-resource-release-after-an-uncertain-operation).
+Keep committed checkpoint archives, receipts, and the exact Firecracker/kernel/`envd`/template set required to restore them. Retire local snapshots via `cellglen snapshot delete`, list and tombstone unneeded S3 checkpoints via `cellglen checkpoint list` and `cellglen checkpoint delete` (active remote-hibernated pins are protected with `409`), and reclaim expired S3 objects directly with `cellglen checkpoint gc --config <FILE> --dry-run` / `--grace 24h` ([checkpoint retention and GC](../guides/checkpoints.md#retention-and-cleanup)). Verify uncertain host cleanup with [owned-resource release](troubleshooting.md#owned-resource-release-after-an-uncertain-operation).

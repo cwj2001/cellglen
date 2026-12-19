@@ -1,6 +1,6 @@
 # CellGlen CLI
 
-`cellglen` provisions hosts, runs controller/worker/gateway daemons, and manages sandboxes. Install from a verified v0.1.0 release archive or build locally (`go build -o ./bin/ ./cmd/cellglen ./cmd/cellglen-envd ./cmd/vmm-helper`). Run `cellglen <group> --help` (or `--help-advanced`) for exact flags.
+`cellglen` provisions hosts, runs controller/worker/gateway daemons, and manages sandboxes. Install from a verified v0.2.0 release archive or build locally (`go build -o ./bin/ ./cmd/cellglen ./cmd/cellglen-envd ./cmd/vmm-helper`). Run `cellglen <group> --help` (or `--help-advanced`) for exact flags.
 
 ## Grammar, output, and cached handles
 
@@ -82,10 +82,10 @@ Role bundles are unsigned `0600` archives containing CA-signed leaf certs/keys (
 
 | Command | Behavior |
 | --- | --- |
-| `host setup --dir DEPLOY_DIR [OPTIONS]` | Provision VMM state mount, cgroups, scoped `vmm-helper` sudo rule (`!fqdn, !syslog, !pam_session, !use_pty`), host-wide `/etc/sudo.conf` (`Set probe_interfaces false`, skipped with `--skip-sudoers`), helper policy, and systemd unit (`--install-systemd`, `--sudoers-file`, `--replace`, `--dry-run`; skips KVM on controllers/gateways). |
-| `host policy-apply --file FILE [--initial] [--dry-run]` | Validate and atomically install `/etc/cellglen/vmm-helper.json` (root + drained slots required). |
-| `doctor [--dir DEPLOY_DIR] [OPTIONS]` | Role-specific host and offline config checks without changing deployment state (`--helper`, `--helper-config`, `--firecracker`, `--kernel`, `--envd`). Separate controller/cluster dirs also check cert expiry and vault keys ([vault key](configuration.md#secret-vault-key)); single-host `sandboxd.json` runs offline config + host checks only. |
-| `service status\|start\|stop\|restart\|logs [--name UNIT]` | Manage installed `cellglen-{local,controller,node-agent,data-gateway}.service` (`start --enable`; `logs [-n 100] [-f]`; pass `--name` when multiple units exist). |
+| `host setup --dir DEPLOY_DIR [OPTIONS]` | Provision VMM state mount, cgroups, scoped `vmm-helper` sudo rule (`!fqdn, !syslog, !pam_session, !use_pty`), host-wide `/etc/sudo.conf` (`Set probe_interfaces false`, skipped with `--skip-sudoers`), helper policy, and systemd units (installs `cellglen-vmm-helper.service` alongside `local`/`node-agent` with `--install-systemd`, `--sudoers-file`, `--replace`, `--dry-run`; skips KVM on controllers/gateways). |
+| `host policy-apply --file FILE [--initial] [--dry-run]` | Validate and atomically install `/etc/cellglen/vmm-helper.json` (root + drained slots required; `vmm-helper daemon` detects changes automatically or on `SIGHUP`). |
+| `doctor [--dir DEPLOY_DIR] [OPTIONS]` | Role-specific host (including `vmm_helper_daemon` socket check) and offline config checks without changing deployment state (`--helper`, `--helper-config`, `--firecracker`, `--kernel`, `--envd`). Separate controller/cluster dirs also check cert expiry and vault keys ([vault key](configuration.md#secret-vault-key)); single-host `sandboxd.json` runs offline config + host checks only. |
+| `service status\|start\|stop\|restart\|logs [--name UNIT]` | Manage installed `cellglen-{local,controller,node-agent,data-gateway,vmm-helper}.service` (`start --enable`; `logs [-n 100] [-f]`; `--name vmm-helper` targets the resident helper daemon; pass `--name` when multiple units exist). |
 | `template build --out ABS_DIR (--preset NAME \| --image IMAGE) [OPTIONS]` | Build a pristine Firecracker template (`base\|python\|node` or custom OCI image; see complete flags in [Templates](../guides/templates.md#build-a-template)). |
 
 ## Configuration checks, node admin, and diagnostics
@@ -110,17 +110,21 @@ Role bundles are unsigned `0600` archives containing CA-signed leaf certs/keys (
 | `sandbox connect\|timeout` | Get/resume handle (`connect ID [--seconds N]`; omitted `--seconds` preserves lease) or extend-only lease update (`timeout ID --seconds N`, `1..86400`). |
 | `sandbox suspend\|pause\|hibernate\|resume` | Same-ID suspension and resume (`suspend ID --level resident\|hibernate\|remote`; `hibernate ID [--level hibernate\|remote]`). |
 | `snapshot list\|get\|create\|restore\|delete` | Local full snapshots (`list [--sandbox SID]`, `create SID`, `restore ID [--credential NAME] [--request-file FILE]`, `delete ID`). Restores create a new sandbox and require a fresh `--credential` grant for static routes. |
-| `checkpoint publish\|get\|restore` | Shared S3 checkpoints (`publish SNAPSHOT_ID`, `get ID --manifest-sha256 HEX [--node ID]`, `restore ID` — see full flags below and [checkpoint API](api.md#shared-full-checkpoints)). |
+| `checkpoint publish\|get\|restore\|list\|delete\|gc` | Shared S3 checkpoints (`publish SNAPSHOT_ID`, `get ID --manifest-sha256 HEX [--node ID]`, `restore ID`, `list [--limit N] [--cursor ID]`, `delete ID`, and direct S3 `gc` — see full flags below and [checkpoint API](api.md#shared-full-checkpoints)). |
 | `secret create\|update\|list\|get\|delete` | Vault CRUD using `--value-file FILE` or `--value-stdin` (strips one trailing LF/CRLF; returns metadata only; never pass secrets as CLI arguments). |
 | `sandbox network set SID [OPTIONS]` | Replaces workload egress and dynamic rules (`--allow-internet`, `--allow-out`, `--deny-out`, `--rule HOST:HEADER=VALUE`, or `--clear` alone; single-quote `${e2b.secrets.<name>}`). |
 | `operation get\|recover --receipt FILE` | Inspect saved receipt (`$XDG_STATE_HOME/cellglen/operations/`) or replay saved `sandbox timeout`, `connect`, `suspend`, `pause`, `hibernate`, `resume` only (refuses create/capture/exec/upload). |
 
 <details>
-<summary>Checkpoint restore options and receipt coverage</summary>
+<summary>Checkpoint subcommand options and receipt coverage</summary>
 
-- **`checkpoint publish`**: `[--operation-id ID] [--request-file FILE] [--receipt NEW_FILE]`
-- **`checkpoint restore`**: `[--manifest-sha256 HEX] [--template ID] [--node ID] [--timeout N] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME] [--operation-id ID] [--request-file FILE] [--receipt NEW_FILE]` (initial restore with `--operation-id` requires `--node`).
-- **Receipts (`--receipt NEW_FILE`)**: supported on mutating `sandbox`, `snapshot`, `checkpoint`, `exec`, `file`, and `node drain`/`ready` commands — not `secret`, `sandbox network set`, or local cluster/host commands.
+- **`checkpoint publish`**: `SNAPSHOT_ID [--operation-id ID] [--request-file FILE] [--receipt NEW_FILE]`
+- **`checkpoint get`**: `CHECKPOINT_ID --manifest-sha256 HEX [--node ID]`
+- **`checkpoint restore`**: `CHECKPOINT_ID [--manifest-sha256 HEX] [--template ID] [--node ID] [--timeout N] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME] [--operation-id ID] [--request-file FILE] [--receipt NEW_FILE]` (initial restore with `--operation-id` requires `--node`).
+- **`checkpoint list`**: `[--limit N] [--cursor CHECKPOINT_ID | --next-token CHECKPOINT_ID]` (`limit` `1..200`, default `50`; requires `checkpointStore` on the controller).
+- **`checkpoint delete`**: `CHECKPOINT_ID [--receipt NEW_FILE]` (tombstones an unpinned checkpoint; returns `409` if pinned by an active remote-hibernated sandbox; requires `checkpointStore` on the controller).
+- **`checkpoint gc`**: `[--config FILE] [--dry-run] [--grace DURATION] [--output table|json] [--endpoint URL] [--bucket NAME] [--region NAME] [--prefix PREFIX] [--credentials-file FILE] [--ca-file FILE] [--allow-insecure-http] [--max-archive-bytes N]` — runs mark-and-sweep directly against S3 without a controller profile or PostgreSQL rows (`--config` reads a controller/node config with `checkpointStore` or a direct checkpoint-store JSON file; default `--grace 24h`, conditional 5-minute lease `v1/gc/lease.json`, exits `4` on `gc_lease_held`).
+- **Receipts (`--receipt NEW_FILE`)**: supported on mutating `sandbox`, `snapshot`, `checkpoint` (`publish`/`restore`/`delete`), `exec`, `file`, and `node drain`/`ready` commands — not `secret`, `sandbox network set`, `checkpoint gc`, or local cluster/host commands.
 
 </details>
 
@@ -154,7 +158,7 @@ Config resolution: `--config FILE` → `CELLGLEN_CONFIG` → `$XDG_CONFIG_HOME/c
 | `1` | Local/internal error (server may already have acted). |
 | `2` | Usage, argument, profile, or input-file error (also non-root live `up`). |
 | `3` | Authorization failure or root required. |
-| `4` | Resource not found. |
+| `4` | Resource not found (or `gc_lease_held` on `checkpoint gc`). |
 | `5` | Definite refusal or conflict. |
 | `6` | Operation outcome unresolved — inspect original identity/receipt. |
 | `7` | Unsupported command or capability. |

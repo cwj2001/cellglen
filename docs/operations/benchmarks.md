@@ -1,17 +1,110 @@
 # Benchmarks and capacity sizing
 
-These measurements come from v0.1.0 development runs on bare-metal and nested-KVM hosts. MiB totals and per-VM means are independently rounded, and percentiles are shown as recorded; benchmark on your own hardware to size production workloads.
+This page compares **`v0.2.0` vs. `v0.1.0`** on single-host nested KVM and preserves the full **`v0.1.0`** bare-metal, HA chaos, dual-worker, and 24-hour soak baselines. MiB totals and per-VM means are independently rounded, and percentiles are shown as recorded; benchmark on your own hardware to size production workloads.
 
 Benchmark harnesses live in [`validation/benchmarks/`](https://github.com/cwj2001/cellglen/blob/main/validation/benchmarks/README.md) — **destructive tests intended only for dedicated, disposable test deployments.**
 
-## Summary of observed development results
+## v0.2.0 vs. v0.1.0 comparison (nested KVM)
+
+All `v0.2.0` comparisons ran apples-to-apples against `v0.1.0` (`c7518f21`) using Firecracker `v1.17.0`, template `base` (`1 vCPU / 512 MiB RAM / 1,024 MiB rootfs.ext4`), default-deny egress with allowlist ceiling and NFLOG audit, `measured-headroom`, XFS (`reflink=1`), and the resident `vmm-helper daemon` (`/run/cellglen/vmm-helper.sock`, `CELLGLEN_VMM_HELPER_WARM_POOL=32`, **`0` `sudo` invocations**).
+
+### Lifecycle, bursts, and 250-VM steady state
+
+Measured on `kvm-test-node-2` (32 vCPU Xeon Gold 5120 @ 2.20 GHz, 62 GiB RAM, Rocky Linux 9.4; `v0.2.0 @ 263ea59e`, `WARM_POOL=32`):
+
+| Workload | Metric | `v0.1.0` | `v0.2.0` | Delta |
+| --- | --- | ---: | ---: | --- |
+| Sequential create (`N=20`) | P50 / P95 / P99 (`network` P50) | `491.3 / 1,211.7 / 1,246.5 ms` (`154.0 ms`) | **`315.7 / 320.4 / 321.4 ms`** (`70.0 ms`) | **-36% / -74% / -74%** |
+| Sequential exec / delete (`N=20`) | Exec P50 / Delete P50 | `11.8 ms` / `208.9 ms` | **`9.8 ms`** / **`54.7 ms`** (`0/20` err) | **-17% / 3.8× faster** |
+| Burst `c=64` | Create / Delete throughput (`0%` err) | `9.38/s` / `32.82/s` | **`10.42/s`** / **`53.64/s`** | **+11% / 1.6×** |
+| Burst `c=256` | Create / Delete throughput (`0%` err) | `7.77/s` / `8.99/s` (`28.49 s`) | **`8.57/s`** / **`45.99/s`** (`5.57 s`) | **+10% / 5.1× faster** |
+| `250` live VMs steady state | Total CellGlen processes | `1,001` (`750` helpers/sudo) | **`252`** (`250 fc + 1 daemon + 1 cg`) | **-99.9% helpers** |
+| `250` live VMs steady state | Control + helper PSS | `2,770.5 MiB` (`8,589 MiB` RSS) | **`150.3 MiB`** (`149.3 MiB` RSS) | **18.4× lower PSS** |
+| `250` live VMs steady state | Loaded create / delete P50 | `760.1 ms` / `302.7 ms` | **`420.2 ms`** / **`73.4 ms`** | **-45% / 4.1× faster** |
+| `250` live VMs steady state | `UpdateNetwork` P50 / Teardown (`c=64`) | `258.1 ms` / `20.68 s` (`12.1/s`) | **`113.6 ms`** / **`4.76 s`** (`52.5/s`) | **2.3× / 4.3× faster** |
+
+### High-density single-host scaling (`1,000` idle / `532` & `950` active `32 MiB`)
+
+Measured from a separate LAN Go load generator (`v0.2.0 @ 86e6c0a2`, `LimitNOFILE=131072`, exact same `32 MiB` guest `mempad` method giving `43.72–44.02 MiB/VM` Firecracker PSS, **`0` OOM kills**, **`0` `sudo` calls**, **`0` leaked FDs or host residue across `2,492` VM lifecycles**):
+
+| Suite & Host | Metric | `v0.1.0` | `v0.2.0` | Delta |
+| --- | --- | ---: | ---: | --- |
+| **Idle `100 → 1,000`** *(16 vCPU / 31.1 GiB, exact same host)* | Live VMs (errors) / Total ramp | `1,000` (`1×502`) / `369.1 s` | **`1,000` (`0` err)** / **`188.9 s`** | **1.95× faster** |
+| | Final wave `900 → 1,000` / Create P95 | `81.8 s` (`1.22/s`) / `13.08 s` | **`30.5 s` (`3.28/s`)** / **`5.06 s`** | **2.68× faster (-61% P95)** |
+| | Helper / daemon PSS at `1,000` VMs | `7,122 MiB` | **`241.6 MiB`** (`220.0` cg + `21.6` vh) | **29.5× lower PSS** |
+| | Host RAM used / available at `1,000` | `26,995` / `4,838 MiB` | **`16,394` / `15,439 MiB`** | **+10.35 GiB free** |
+| | 50-way `exec` P50 / P95 (hold P95) | `228 / 471 ms` (`257–349 ms`) | **`97 / 169 ms`** (**`38–54 ms`**) | **2.8×–6.5× lower P95** |
+| | Full `1,000`-VM teardown (`c=64`) | `335.1 s` (`2.98/s`) | **`21.57 s` API** (`46.36/s`, `21.94 s` drain) | **15.5× faster** |
+| **Active `32 MiB` ceiling** *(16 vCPU / 31.1 GiB, exact same host)* | Max live VMs (`0` OOM, clean `503`) | `429` (`3,991 MiB` avail) | **`532`** (`4,008 MiB` avail) | **+103 VMs (+24.0%)** |
+| | Helper / daemon PSS at ceiling | `3,308 MiB` | **`176.3 MiB`** (`152.2` cg + `24.1` vh) | **18.8× lower PSS** |
+| | 50-way `exec` P50 / P95 (hold P95) | `240 / 276 ms` (`166–185 ms`) | **`53 / 73 ms`** (**`36–47 ms`**) | **3.8×–4.5× lower P95** |
+| | Full ceiling teardown (`c=64`) | `35.9 s` (`11.9/s`) | **`12.66 s` API** (`42.02/s`, `14.38 s` drain) | **3.5× higher rate** |
+| **Active `32 MiB` ceiling** *(32 vCPU / 62.5 GiB, `maxInstances=950`)* | Live VMs (`0` err, `0` OOM) / Ramp | `876` *(v0.1 2-node ceiling)* | **`950 / 950`** / **`244.4 s`** | **`16.85 GiB` RAM still free** |
+| | Control + daemon PSS / RAM avail | `~6–9 GiB` / `~4 GiB` | **`266.7 MiB`** / **`17,255 MiB`** | `231.3` cg + `35.4` vh |
+| | 50-way `exec` P50 / P95 / Teardown | `387 ms` P95 (64-way) / — | **`65 / 84 ms`** (hold `41–44 ms`) / **`21.43 s`** | `44.33/s`, `21.98 s` drain |
+
+<details>
+<summary>FD scaling, thread stability, and GET /v2/sandboxes behavior at 1,000 VMs</summary>
+
+- **File descriptors**: `cellglen` uses `~3.1 FDs/VM` (`23 → 3,123 → 23` at `1,000` VMs) and `vmm-helper daemon` uses `1.0 FD/VM` (`16 → 1,016 → 16`), with flat OS threads (`22` `cellglen`, `35` steady / `78` peak `vmm-helper` on 16 vCPU; `37` / `73` on 32 vCPU).
+- **Listing dense fleets**: single-call `GET /v2/sandboxes?limit=1000` scales linearly (`306.3 ms` at `1,000` idle VMs; `357.7 ms` at `950` active VMs), whereas default `limit=100` cursor pagination takes 10 pages (`2,850.4–3,213.9 ms`). Pass `limit=1000` when listing dense hosts.
+
+</details>
+
+### Local diff hibernation (`FCSDF1`) and incremental S3 checkpoints (`manifest v2`)
+
+Measured on `kvm-test-node-2` against local MinIO + counting proxy (`v0.2.0 @ 263ea59e`, confirmed on `86e6c0a2`):
+
+| Workload | Metric | `v0.1.0` | `v0.2.0` | Delta |
+| --- | --- | ---: | ---: | --- |
+| Local hibernate — idle (`~0 MiB` dirty) | On-disk / R1 cache quota | `577.34 MiB` / `+~1,552 MiB` | **`0.52 MiB`** / **`+537–557 KB`** (`Shrink`) | **1,110× smaller** |
+| | Hibernate / Restore P50 | `1,389.7 ms` / `1,280.6 ms` | **`294.1 ms`** / **`404.5 ms`** | **4.7× / 3.2× faster** |
+| Local hibernate — dirty (`32 MiB` RAM + `8 MiB` ext4) | On-disk / R1 cache quota | `585.40 MiB` / `+~1,552 MiB` | **`25.26 MiB`** / **`+25.1–25.6 MiB`** (`Shrink`) | **23.2× smaller** |
+| | Hibernate / Restore P50 | `977.7 ms` / `589.0 ms` | `1,471.2 ms` / `1,470.0 ms` (`6/6` SHA-256) | Trades ~0.5 s for 23× disk |
+| S3 remote hibernate — cold base (`dirty 32M+8M`) | Publish (`template-<sha>` `v1` + `v2`) / Resume dl | `3,974 ms` / `60.14 MiB` | `4,584–4,892 ms` / **`25.0–25.5 MiB`** (`1,180–1,647 ms`) | **-58% resume S3 dl** (`0` base GETs) |
+| S3 remote hibernate — warm base (`dirty 32M+8M`) | Upload & download / Latency | `60.14 MiB` / `3,974 ms` (`v1`) | **`25.32 MiB`** / **`3,282.8 ms`** (`v2`; `3,059.6 ms` on `86e6c0a2`) | **-58% S3 traffic, -17% faster** |
+| S3 remote hibernate — warm base (`idle`) | Upload & download / Latency | `~36–60 MiB` / `~3,974 ms` (`v1`) | **`0.51 MiB`** / **`664.2 ms`** (`v2`; `694.5 ms` on `86e6c0a2`) | **6.0× faster, ~70–118× less S3** |
+| Active remote-hibernated pin & GC | `DELETE` pinned / `checkpoint gc --grace 1s` | Unsupported | **`409 Conflict`** / swept `4/4` (`111.6 MiB`), kept `1` base | Enforced & verified |
+
+### Sustained data-plane throughput (`500` live VMs, 32 vCPU nested KVM)
+
+Measured on `kvm-test-node-2` (32 vCPU / 62.5 GiB, `500` live `base` VMs, `maxConcurrentGuestRequests: 4096`, LAN Go driver `throughputbench`; `v0.1.0 @ c7518f21` vs. `v0.2.0 @ 6f389281`):
+
+| Workload | Metric | `v0.1.0` | `v0.2.0` (`6f389281`) | Delta |
+| --- | --- | ---: | ---: | --- |
+| Boot `500` live VMs (`c=32`) | Wall / Rate (`vmm-helper` PSS) | `98.45 s` / `5.08/s` (`4,749.8 MiB`) | **`68.87 s` / `7.26/s`** (**`22.0 MiB`**) | **+42.9% / 216× lower PSS** |
+| Direct `exec` — sustained `c=1000` (`16,000` ops) | Throughput / P50 / P95 | *(plateaued `~1,170 ops/s`)* / `858.2 / 979.4 ms` | **`4,493.1 ops/s`** / **`89.8 / 904.9 ms`** | **3.84× throughput, 9.56× ↓ P50** |
+| | Host CPU busy / `FC` / `cg` / `vh` cores | `54.2%` / `9.51` / `2.56` / `1.25` | **`92.8%`** / **`22.59`** / `3.61` / **`0.06`** | Guest-CPU saturated |
+| `64 KiB` file RT — sustained `c=1000` (`6,000` RTs) | Throughput (`MiB/s`) / P50 / Err | *(plateaued `~608` / `76.0 MiB/s`)* / `1,595 ms` | **`1,764.5 rt/s` (`220.6 MiB/s`)** / **`316.5 ms`** / **`0.00%`** | **2.90× throughput, 5.04× ↓ P50** |
+| `500`-VM teardown (`c=64`) | API wall / Rate (`0` errs) | `120.97 s` / `4.13/s` (`1×502`) | **`10.01 s` / `49.95/s`** (`14.34 s` drain) | **12.1× faster** |
+| `c=1000` burst create + delete | `201`s (`creates/s`) / Delete rate | `267` (`7.21/s`) / `9.27/s` (`28.81 s`) | **`279`** (`8.15/s`, `1×502`*) / **`50.73/s`** (`5.50 s`) | **+13.0% / 5.47× delete** |
+| Full-run `sudo vmm-helper` calls | `/var/log/secure` | `10,820` | **`0`** | **100% eliminated** |
+
+*\*Across `36,480` total `exec` ops at `90–95%` host CPU, `10` (`0.027%`) returned `exitCode=0` with empty stdout due to a pre-existing `500 ms` guest `envd` pipe-drain cutoff under vCPU preemption; `file c=2048` saw `1/4,096` `502` (`0.003%` of file HTTP ops); the `c=1000` burst saw `1/1,000` `502` from the `1 s` egress-audit persistence probe timeout (clean rollback, `0` residue). All three are tracked for `v0.2.1`.*
+
+<details>
+<summary>Full c=64..2048 data-plane concurrency ladder (500 live VMs, v0.1.0 vs. v0.2.0 @ 6f389281)</summary>
+
+| Concurrency | `exec` `v0.1.0` (`ops/s`, P50) | `exec` `v0.2.0` (`ops/s`, P50 / P95) | `64 KiB` file `v0.1.0` (`rt/s` / `MiB/s`) | `64 KiB` file `v0.2.0` (`rt/s` / `MiB/s`, P50) |
+| ---: | ---: | ---: | ---: | ---: |
+| `64` | `394.6` (`66.0 ms`) | `473.3` (`36.5 / 612.0 ms`) | `310.3` (`38.8`) | `409.8` (`51.2`, `123.3 ms`) |
+| `128` | `1,183.8` (`107.3 ms`) | **`1,601.2`** (`35.6 / 259.9 ms`) | `656.4` (`82.1`) | **`1,344.5`** (`168.1`, `58.8 ms`) |
+| `256` | `1,170.3` (`222.6 ms`) | **`2,061.3`** (`75.0 / 386.5 ms`) | `585.1` (`73.1`) | **`1,251.2`** (`156.4`, `147.8 ms`) |
+| `512` | `1,119.1` (`446.0 ms`) | **`2,211.3`** (`142.8 / 641.1 ms`) | `628.2` (`78.5`) | **`1,594.8`** (`199.4`, `243.2 ms`) |
+| `1,000` *(short burst)* | `1,169.6` (`858.2 ms`) | **`2,041.5`** (`258.4 / 1,484.2 ms`) | `607.9` (`76.0`) | **`1,007.7`** (`126.0`, `751.5 ms`) |
+| `2,048` *(short burst)* | `1,298.3` (`1,542.4 ms`) | **`2,538.9`** (`484.6 / 2,204.5 ms`) | `617.8` (`77.2`) | **`845.0`** (`105.6`, `1,844.6 ms`) |
+| **`1,000` (sustained)** | `~1,170` (`858.2 ms`) | **`4,493.1`** (**`89.8 / 904.9 ms`**) | `~608` (`76.0`) | **`1,764.5`** (**`220.6`**, **`316.5 ms`**) |
+
+</details>
+
+## Summary of v0.1.0 bare-metal, HA, and soak baselines
 
 <p class="docs-diagram docs-diagram-svg" tabindex="0">
   <img src="../public/readme/benchmarks-light.svg#gh-light-mode-only" alt="CellGlen v0.1.0 measured development baselines across bare-metal active density, data-plane throughput, dual-worker scaling, 24-hour soak, and 20-minute HA chaos" />
   <img src="../public/readme/benchmarks-dark.svg#gh-dark-mode-only" alt="CellGlen v0.1.0 measured development baselines across bare-metal active density, data-plane throughput, dual-worker scaling, 24-hour soak, and 20-minute HA chaos" />
 </p>
 
-| Workload | Observed result | Environment |
+| Workload (`v0.1.0` baselines) | Observed result | Environment |
 | --- | --- | --- |
 | Single-host active density (`32 MiB` dirty RAM/VM) | `4,989` live VMs (`94.7%` RAM, `0` OOM; final 11/500 creates returned `502`) | 104 vCPU / 376.3 GiB bare metal (Ubuntu 24.04) |
 | Single-host density (nested KVM) | `1,000` idle (`4,838 MiB` free) / `429` active `32 MiB` (`3,991 MiB` free, `0` OOM) | 16 vCPU / 31.1 GiB no-swap nested KVM (Rocky 9.8) |
@@ -26,10 +119,11 @@ Benchmark harnesses live in [`validation/benchmarks/`](https://github.com/cwj200
 
 ## Capacity sizing and host tuning
 
-- **Memory & helper budget**: Size RAM for active guest working sets plus **`7.1–13.7 MiB/VM`** of per-sandbox host helpers (`7.12 MiB` on Rocky 9.8, `10.43–13.69 MiB` on Ubuntu 24.04), leaving at least the default `4 GiB` system reserve.
-- **Synchronous network setup (`rtnl_lock` / `nf_tables`)**: Reflink clones stay `1–10 ms`, while synchronous `netns`/`veth`/`nft` setup caps single-host create bursts at `28.1/s` on 104 vCPUs (`0.46–1.6/s` at `2,000–4,989` VMs). Teardown scales independently (`4,490` VMs deleted in `131.98 s`).
-- **Hibernate disk bandwidth**: Full-RAM hibernation writes `~511 MiB` per 512 MiB VM; align concurrency with block throughput and set any custom `worker.operationTimeoutSeconds` before initializing a node (immutable afterward).
-- **Listing & restart sizing**: Parallel startup checks brought empty-node verification to `11.2–14.0 s` and 300-VM restarts to `21.2–24.5 s` (including template verification and audit reattachment).
+- **Memory & helper budget**: With `v0.2.0`'s resident `vmm-helper daemon`, combined `cellglen` + `vmm-helper` overhead stays at **`~150–267 MiB` total** across `250–1,000` live VMs (`0` per-VM helpers, replacing `v0.1.0`'s `7.1–13.7 MiB/VM` helper cost). Size RAM for guest working sets plus at least the default `4 GiB` system reserve.
+- **Warm netns pool & teardown**: `vmm-helper daemon` pre-warms up to `min(32, slots/4)` fresh blank namespaces (`CELLGLEN_VMM_HELPER_WARM_POOL`) and runs 4-worker async teardown (`42–53 deletes/s` API rate on nested KVM). Sustained create waves above the warm pool remain bounded by kernel `rtnl_lock` / `nf_tables` setup.
+- **Hibernate disk & S3 sizing**: Local `FCSDF1` diff hibernation stores only dirty RAM pages and changed rootfs extents compressed with zstd (`0.52 MiB` idle, `25.26 MiB` with `32 MiB` RAM + `8 MiB` ext4 dirty vs. `~580 MiB` uncompressed in `v0.1.0`), and R1 disk quotas shrink immediately to actual compressed bytes. Remote hibernation (`manifest v2`) uploads the template base once per template and only the diff thereafter.
+- **File descriptors (`LimitNOFILE`)**: `cellglen` uses `~3.1 FDs/VM` plus active data-plane connections, and `vmm-helper daemon` uses `1.0 FD/VM`. `cellglen-vmm-helper.service` sets `LimitNOFILE=1048576`; keep `LimitNOFILE >= 65536` on `cellglen-local.service` / `cellglen-node-agent.service` for dense hosts (`>300` VMs).
+- **Listing & restart sizing**: Pass `limit=1000` to `GET /v2/sandboxes` on dense fleets (`306–358 ms` at `950–1,000` VMs). Parallel startup checks keep 300-VM restarts at `21.2–24.5 s`.
 - **Nested-KVM ~1,000-VM/host cliff**: Cap nested KVM at `maxInstances <= 900` per worker and use bare-metal KVM for higher density (details below).
 
 <details>
@@ -41,13 +135,13 @@ On cloud nested-KVM `node-2` (32 vCPU / 62 GiB), controlled `+1` stepping remain
 
 ### Guest forwarding limit
 
-Default `maxConcurrentGuestRequests` is `64` per node. On high-core bare-metal hosts serving hundreds of concurrent commands or transfers, raise it in `node-agent.json` or `sandboxd.json` (e.g., `1024–4096`; the 104-vCPU run used `4096` and hit `2,592.4 ops/s` with `0.0%` errors through `c=2,048`) after measuring latency and refusal rates under your own workload.
+Default `maxConcurrentGuestRequests` is `64` per node. On high-core hosts serving hundreds of concurrent commands or transfers, raise it in `node-agent.json` or `sandboxd.json` (e.g., `1024–4096`; `v0.2.0` on 32 vCPU nested KVM used `4096` and sustained `4,493.1 ops/s` `exec` and `220.6 MiB/s` file RT at `c=1,000`, while `v0.1.0` on 104-vCPU bare metal hit `2,592.4 ops/s` with `0.0%` errors through `c=2,048`) after measuring latency and refusal rates under your own workload.
 
 ### Network and host settings for dense hosts
 
-- **`/etc/sudo.conf` & `/dev/kvm`**: Configure `Set probe_interfaces false` and `/dev/kvm` jail access — see [Host jail invariants](../getting-started/installation.md#host-jail-invariants).
+- **Resident helper daemon & `/dev/kvm`**: Enable `cellglen-vmm-helper.service` (`cellglen doctor` checks `vmm_helper_daemon`) for `0` hot-path `sudo` calls and `0` per-VM helpers; keep `Set probe_interfaces false` for legacy `sudo` fallback and configure `/dev/kvm` jail access — see [Host jail invariants](../getting-started/installation.md#host-jail-invariants).
 - **IPv4 neighbor table**: Start with `net.ipv4.neigh.default.gc_thresh1=2048`, `gc_thresh2=4096`, `gc_thresh3=8192` (`16384 / 32768 / 65536` for 4,000–16,000 bare-metal slots). `cellglen doctor` checks `gc_thresh3 >= 3 × maxInstances + 128`.
-- **Port reservation**: Keep forwarded ports outside `net.ipv4.ip_local_port_range` and add `15353` / `18080` to `net.ipv4.ip_local_reserved_ports` if they overlap (`port_range_overlap` in `doctor`).
+- **Port reservation**: Keep legacy `portMin..portMax` outside `net.ipv4.ip_local_port_range` and add slot DNS/broker ports `15353` / `18080` to `net.ipv4.ip_local_reserved_ports` if they overlap (`port_range_overlap` in `doctor`).
 - **Unmanaged `cgv*` veths**: Apply the [NetworkManager / `systemd-networkd` exclusion](day-two.md#high-density-host-and-certificate-checks) so host network daemons ignore sandbox veth churn.
 
 ## Test environment (nested KVM baseline)

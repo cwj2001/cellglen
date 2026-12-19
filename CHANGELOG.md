@@ -6,7 +6,47 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Planned `v0.2.0` work is tracked in [ROADMAP.md](ROADMAP.md).
+- Planned `v0.2.1` and `v0.3.0` work is tracked in [ROADMAP.md](ROADMAP.md).
+
+## [0.2.0] - 2026-12-19
+
+Runtime density, latency, hibernation, incremental checkpoint, and data-plane throughput release. Eliminates per-sandbox helper processes and hot-path `sudo` calls while adding sparse compressed diff hibernation, incremental S3 checkpoints with active-pin protection and leased GC, and lock-free data-plane hot paths.
+
+### Added
+
+- **Resident privileged `vmm-helper daemon`**:
+  - New `cellglen-vmm-helper.service` (`KillMode=process`, `LimitNOFILE=1048576`) listening on root-owned `/run/cellglen/vmm-helper.sock` (`0660 root:<nodeGID>`) with mutual `SO_PEERCRED` peer authentication, `SCM_RIGHTS` FD passing, live `/etc/cellglen/vmm-helper.json` and Firecracker/kernel artifact reload (including `SIGHUP`), an `epoll+pidfd` VMM reaper, an `inotify` O(1) slot index, and single `nft -j list ruleset` coalescing.
+  - `cellglen host setup --install-systemd` installs `cellglen-vmm-helper.service` alongside `cellglen-local.service` and `cellglen-node-agent.service` (which declare `Wants=`/`After=cellglen-vmm-helper.service`).
+  - `cellglen doctor` adds a `vmm_helper_daemon` socket check, and `cellglen service` supports the `--name vmm-helper` alias.
+  - Controlled via `CELLGLEN_VMM_HELPER_SOCKET` (unset auto-discovers `/run/cellglen/vmm-helper.sock` with automatic legacy `sudo -n vmm-helper` fallback when absent; a canonical absolute path fails closed; `off`/`disabled`/`none` forces legacy `sudo`).
+- **Fresh warm slot netns pool & async teardown**:
+  - Daemon-managed fresh, never-reused blank network namespace pool (`CELLGLEN_VMM_HELPER_WARM_POOL`, default `min(32, slots/4)`, `0` disables; drained cleanly on policy reload and shutdown) paired with a 4-worker bounded `asyncTeardown` queue with per-slot `WaitSlot` fencing.
+- **Local sparse compressed diff hibernation (`firecracker.hibernation/1`)**:
+  - Uses Firecracker dirty-page tracking (`snapshot_type: "Diff"`), Linux `FS_IOC_FIEMAP` rootfs diffing (skipping shared reflink extents), and zstd-compressed `FCSDF1` sparse streams with a stat-keyed base SHA-256 cache.
+  - Reclaims unused R1 disk cache quota immediately via `Shrink(actualBytes)` to the actual compressed diff size (backwards-compatible with `v0.1.0` uncompressed local hibernation snapshots).
+- **Incremental S3 checkpoints (`manifest v2`), active pins, lifecycle API & leased GC**:
+  - Remote hibernation auto-publishes the shared `template-<sha256>` `v1` base once per template identity and emits incremental `manifest v2` (`FCSDF2`) diff archives; receivers holding the verified local template base coalesce locally via `CoalesceFromBaseDir` with zero S3 base `GET`s.
+  - Active remote-hibernated sandboxes record S3 pins at `v1/pins/<checkpointID>/<sandboxID>.json`, causing `DELETE /v1/checkpoints/{id}` to return `409 Conflict` until resumed or removed.
+  - New controller HTTP routes `GET /v1/checkpoints` (`limit` 1..200, `cursor`) and `DELETE /v1/checkpoints/{id}` (tombstones checkpoint; requires `checkpointStore` configured on the controller), plus `manifestVersion` support on `GET /v1/checkpoints/{id}` and `POST /v1/checkpoints/{id}/restore`.
+  - New CLI commands `cellglen checkpoint list`, `cellglen checkpoint delete`, and `cellglen checkpoint gc` (runs directly against S3 with conditional `v1/gc/lease.json` locking, `--dry-run`, and `--grace`, requiring zero PostgreSQL rows).
+
+### Changed
+
+- **Direct slot-peer dialing & in-process NFLOG audit multiplexing**:
+  - Eliminates per-sandbox `vmm-helper proxy` and `vmm-helper net-audit` child processes (`0` per-VM helpers). `cellglen` dials guest slot peer IPs directly on port `49983` and declared `httpPorts`, and multiplexes `SCM_RIGHTS`-passed NFLOG netlink FDs on Go's shared runtime netpoller with flat OS thread counts.
+  - Firecracker nodes no longer allocate host `portMin..portMax` loopback ports (fields remain accepted in configuration JSON for compatibility; `maxInstances` is no longer capped by the port range).
+
+### Performance
+
+- **Data-plane hot-path optimization**: Added an SQLite `UpdateHook`-invalidated in-memory instance binding cache, moved `timerfd` open/close off `Agent.mu`, and switched Firecracker peer slot lookup to `RWMutex`.
+- **Verified single-host nested-KVM gains vs. `v0.1.0`** (see [`docs/operations/benchmarks.md`](docs/operations/benchmarks.md)):
+  - **Sustained data plane (`c=1000` across `500` live VMs, 32 vCPU)**: **`4,493.1 ops/s`** direct `exec` (`3.84×`, P50 `858.2 → 89.8 ms`) and **`1,764.5 rt/s` / `220.6 MiB/s`** 64 KiB file write+read (`2.90×`, `0.00%` error, P50 `1,595 → 316.5 ms`).
+  - **Density (16 vCPU / 31.1 GiB, exact same host)**: `1,000` idle VMs (`0` errors) with `29.5×` lower helper/daemon PSS (`7,122 → 241.6 MiB`), `+10.35 GiB` more free RAM, `1.95×` faster total ramp (`369.1 → 188.9 s`), and `15.5×` faster teardown (`335.1 → 21.57 s`); active `32 MiB` ceiling rose `+24.0%` (`429 → 532` live VMs, `0` OOM). Reached `950/950` active `32 MiB` VMs with `16.85 GiB` RAM still free on 32 vCPU / 62.5 GiB.
+  - **Lifecycle & hibernation (32 vCPU / 62 GiB)**: Sequential create P50/P95 `491.3/1,211.7 → 315.7/320.4 ms` (`-36%/-74%`), delete P50 `208.9 → 54.7 ms` (`3.8×`), `0` hot-path `sudo` calls; idle local diff hibernation `577.34 → 0.52 MiB` (`1,110×` smaller, `4.7×` faster), warm-base S3 `manifest v2` remote hibernation `-58%` bandwidth on dirty VMs (`25.32 MiB`) and `0.51 MiB` on idle VMs.
+
+### Fixed
+
+- Added a bounded `250 ms` (`5 ms` step) cgroup v2 `populated`/`EBUSY` settlement poll in `RuntimeCPURun.Retire()` (re-verifying inode custody on each attempt) so fast async teardowns do not transiently trigger `ledger_unavailable`.
 
 ## [0.1.0] - 2026-12-16
 
@@ -32,5 +72,6 @@ Initial open-source release of CellGlen: self-hosted, E2B-compatible Firecracker
 - **Documentation & repeatable verification suites**:
   - Full operator and integration documentation under [`docs/`](docs/index.md), benchmark baselines in [`docs/operations/benchmarks.md`](docs/operations/benchmarks.md), repeatable harnesses in [`validation/benchmarks/`](validation/benchmarks/README.md), and the zero-trust demo in [`examples/zero-trust-demo/`](examples/zero-trust-demo/README.md).
 
-[Unreleased]: https://github.com/cwj2001/cellglen/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/cwj2001/cellglen/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/cwj2001/cellglen/releases/tag/v0.2.0
 [0.1.0]: https://github.com/cwj2001/cellglen/releases/tag/v0.1.0
