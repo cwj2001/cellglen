@@ -1,0 +1,29 @@
+internal/vmm/firecracker/driver.go
+  s_0fd7fc8b66c2f8::t_fe1a41b0bc41c2 21,77-79,402,407-409
+internal/vmm/firecracker/uffd_linux.go
+  s_0fd7fc8b66c2f8::t_117bf8e818f5c0 1-996
+internal/vmm/firecracker/uffd_linux_test.go
+  s_0fd7fc8b66c2f8::t_017f0dedfe7af7 1-811
+internal/worker/fc_engine.go
+  s_0fd7fc8b66c2f8::t_ab71413e032492 68,740-743,889,917-921,1119,1123-1125
+internal/worker/fc_uffd_linux.go
+  s_0fd7fc8b66c2f8::t_2e0ecceae2f203 1-262
+internal/worker/fc_uffd_linux_test.go
+  s_0fd7fc8b66c2f8::t_2ec9f836cc47ae 1-517
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "23c0c3ea66e8b6efe918652817777543d215bd55",
+  "prompts": {},
+  "sessions": {
+    "s_0fd7fc8b66c2f8": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "a795175d-bc7d-4938-bec1-c31036b9b0f9",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
