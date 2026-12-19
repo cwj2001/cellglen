@@ -28,7 +28,7 @@ func (a *Agent) applicableObservationAt(i instanceDTO, now time.Time) bool {
 		json.Unmarshal(binding, &current) != nil {
 		return false
 	}
-	return a.applicableObservationFromBindingAt(i, current, binding, phase, now)
+	return a.applicableObservationFromBindingAt(context.Background(), i, current, binding, phase, now)
 }
 
 // The caller holds a.mu and supplies the current binding read under that same
@@ -36,10 +36,10 @@ func (a *Agent) applicableObservationAt(i instanceDTO, now time.Time) bool {
 // and full metadata decode; the unprojected binding and its original bytes must
 // come from that same record and still match DONE.
 func (a *Agent) applicableObservationFromBinding(i, current instanceDTO, binding []byte, bindingPhase string) bool {
-	return a.applicableObservationFromBindingAt(i, current, binding, bindingPhase, a.wallTime())
+	return a.applicableObservationFromBindingAt(context.Background(), i, current, binding, bindingPhase, a.wallTime())
 }
 
-func (a *Agent) applicableObservationFromBindingAt(i, current instanceDTO, binding []byte, bindingPhase string, now time.Time) bool {
+func (a *Agent) applicableObservationFromBindingAt(ctx context.Context, i, current instanceDTO, binding []byte, bindingPhase string, now time.Time) bool {
 	if bindingPhase != "ready" || current.CreatedAt.IsZero() || current.ExpiresAt.IsZero() ||
 		a.instanceExpiredAt(current.core(), now) {
 		return false
@@ -49,11 +49,11 @@ func (a *Agent) applicableObservationFromBindingAt(i, current instanceDTO, bindi
 		!sameObservationBinding(i.core(), current.core()) {
 		return false
 	}
-	ports, err := a.journal.cachedBindingPorts(i.ID)
+	ports, err := a.journal.cachedBindingPorts(ctx, i.ID)
 	if err != nil || !a.matchesPortReservationLocked(i.ID, current.Ports, ports) {
 		return false
 	}
-	auth, err := a.journal.cachedObservationAuthority(o.Origin.OperationKey)
+	auth, err := a.journal.cachedObservationAuthority(ctx, o.Origin.OperationKey)
 	sid, recordedDigest, phase := auth.sid, auth.digest, auth.phase
 	original, result := auth.intentPayload, auth.result
 	if err != nil || sid != i.ID || phase != "done" || digestPayload(original) != recordedDigest {
@@ -64,7 +64,7 @@ func (a *Agent) applicableObservationFromBindingAt(i, current instanceDTO, bindi
 		if json.Unmarshal(original, &q) != nil || digest(q) != recordedDigest || q.Key != o.Origin.OperationKey || q.Operation != "resume" {
 			return false
 		}
-		return a.applicableResumeObservationAt(i, current, binding, q, recordedDigest, result, now)
+		return a.applicableResumeObservationAt(ctx, i, current, binding, q, recordedDigest, result, now)
 	}
 	// Once suspension has established another execution cycle, an original
 	// create/restore DONE cannot make its older process sample current again.
@@ -123,7 +123,7 @@ func (a *Agent) applicableObservationFromBindingAt(i, current instanceDTO, bindi
 
 // Resume metadata uses the existing current-cycle stage witness and DONE. It
 // deliberately does not enter the create/restore proof memo or call the runtime.
-func (a *Agent) applicableResumeObservationAt(i, current instanceDTO, binding []byte, q command, recordedDigest string, result []byte, now time.Time) bool {
+func (a *Agent) applicableResumeObservationAt(ctx context.Context, i, current instanceDTO, binding []byte, q command, recordedDigest string, result []byte, now time.Time) bool {
 	if q.ID != i.ID || !validCommand(q) || i.Owner.Generation == 0 || i.Owner != a.owner(i.Owner.Generation) ||
 		a.instanceExpiredAt(current.core(), now) {
 		return false
@@ -133,7 +133,7 @@ func (a *Agent) applicableResumeObservationAt(i, current instanceDTO, binding []
 		return false
 	}
 	var recordRaw []byte
-	if a.journal.db.QueryRow("SELECT value FROM authority WHERE key=?", "suspension:"+i.ID).Scan(&recordRaw) != nil {
+	if a.journal.db.QueryRowContext(ctx, "SELECT value FROM authority WHERE key=?", "suspension:"+i.ID).Scan(&recordRaw) != nil {
 		return false
 	}
 	r, err := decodeSuspensionAuthority(recordRaw)
@@ -167,7 +167,7 @@ func (a *Agent) applicableResumeObservationAt(i, current instanceDTO, binding []
 		}
 	}
 	var expires int64
-	if a.journal.db.QueryRow("SELECT expires FROM deadlines WHERE id=?", i.ID).Scan(&expires) != nil || expires != current.ExpiresAt.UnixNano() {
+	if a.journal.db.QueryRowContext(ctx, "SELECT expires FROM deadlines WHERE id=?", i.ID).Scan(&expires) != nil || expires != current.ExpiresAt.UnixNano() {
 		return false
 	}
 	// Original capture facts stay audit-only. Authenticate the transferred

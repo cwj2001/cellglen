@@ -901,7 +901,20 @@ func writeFCJSON(path string, value any) error {
 	return errors.Join(err, file.Sync(), file.Close())
 }
 
-func readFCExtentStream(r io.Reader, p fcHibernationPayload, size int64, apply func(int64, []byte) error) error {
+// Read from the decoder only while live, and check again before the caller
+// can apply the result. Compressed read-ahead can bypass the disk-level check.
+func readFCDecodedChunk(ctx context.Context, r io.Reader, chunk []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err := io.ReadFull(r, chunk)
+	if err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+func readFCExtentStream(ctx context.Context, r io.Reader, p fcHibernationPayload, size int64, apply func(int64, []byte) error) error {
 	var magic [8]byte
 	if _, err := io.ReadFull(r, magic[:]); err != nil || string(magic[:]) != fcDiffStreamMagic {
 		return errors.New("invalid Firecracker sparse stream magic")
@@ -919,6 +932,9 @@ func readFCExtentStream(r io.Reader, p fcHibernationPayload, size int64, apply f
 	var end uint64
 	var count, data int64
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		off, err := fcReadUint64(r)
 		if err != nil {
 			return err
@@ -943,7 +959,7 @@ func readFCExtentStream(r io.Reader, p fcHibernationPayload, size int64, apply f
 		end = off + n
 		for off < end {
 			chunk := buf[:min(uint64(len(buf)), end-off)]
-			if _, err = io.ReadFull(r, chunk); err != nil {
+			if err = readFCDecodedChunk(ctx, r, chunk); err != nil {
 				return err
 			}
 			if err = apply(int64(off), chunk); err != nil {
@@ -957,6 +973,9 @@ func readFCExtentStream(r io.Reader, p fcHibernationPayload, size int64, apply f
 // All callers use validated metadata. When retaining a parent, tee the exact
 // verified compressed bytes into VM custody rather than reopening the path.
 func decodeFCPayload(ctx context.Context, path string, p fcHibernationPayload, size int64, retain *os.File, apply func(int64, []byte) error) (err error) {
+	if err = ctx.Err(); err != nil {
+		return err
+	}
 	in, err := openFCImage(path, os.O_RDONLY, p.CompressedBytes)
 	if err != nil {
 		return err
@@ -1016,7 +1035,7 @@ func decodeFCPayload(ctx context.Context, path string, p fcHibernationPayload, s
 		buf := *b
 		for pos := int64(0); pos < size; {
 			chunk := buf[:min(int64(len(buf)), size-pos)]
-			if _, err = io.ReadFull(r, chunk); err != nil {
+			if err = readFCDecodedChunk(ctx, r, chunk); err != nil {
 				return err
 			}
 			if err = apply(pos, chunk); err != nil {
@@ -1024,12 +1043,15 @@ func decodeFCPayload(ctx context.Context, path string, p fcHibernationPayload, s
 			}
 			pos += int64(len(chunk))
 		}
-	} else if err = readFCExtentStream(r, p, size, apply); err != nil {
+	} else if err = readFCExtentStream(ctx, r, p, size, apply); err != nil {
 		return err
 	}
 	var extra [1]byte
 	_, err = io.ReadFull(r, extra[:])
 	release()
+	if cancelErr := ctx.Err(); cancelErr != nil {
+		return cancelErr
+	}
 	if err != io.EOF || !frame.Done() || limited.N != 1 {
 		return errors.New("invalid Firecracker payload termination")
 	}

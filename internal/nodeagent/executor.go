@@ -167,8 +167,11 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 		}
 		return response{Reconcile: &report}
 	case "instance", "snapshot", "instances", "snapshots":
-		out := a.readLocked(q)
+		out := a.readLocked(ctx, q)
 		a.mu.Unlock()
+		if ctx.Err() != nil {
+			return refused("request_cancelled")
+		}
 		return out
 	case "policy":
 		out := a.policyLocked(q.Policy)

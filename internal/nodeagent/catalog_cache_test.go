@@ -2,6 +2,7 @@ package nodeagent
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -103,7 +104,7 @@ func seedCatalogAgent(t testing.TB, count int) *Agent {
 func readCatalogPage(a *Agent, req CatalogRequest) response {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.readLocked(command{Operation: "instances", Catalog: &req})
+	return a.readLocked(context.Background(), command{Operation: "instances", Catalog: &req})
 }
 
 func requireCatalogItem(t *testing.T, page response, state string, observed bool) instanceDTO {
@@ -116,6 +117,125 @@ func requireCatalogItem(t *testing.T, page response, state string, observed bool
 		t.Fatalf("invalid projection: state=%q observed=%v private fields present=%v", i.State, !i.EnvdObservation.IsZero(), i.EnvVars != nil || i.AccessToken != "")
 	}
 	return i
+}
+
+func TestLocalInstancesOwnCatalogFields(t *testing.T) {
+	j := newCacheJournal(t)
+	a := &Agent{journal: j, lifeCtx: t.Context()}
+	a.serviceMethods.invoke = a.invoke
+	i := insertCacheBinding(t, j, "a")
+	i.Metadata = map[string]string{"label": "original"}
+	i.EnvVars = map[string]string{"PRIVATE": "value"}
+	req, err := egress.DecodeRequest([]byte(`{"egress":{"mode":"allowlist","rules":[{"cidr":"203.0.113.0/24","protocol":"tcp","ports":[[443,443]]}]}}`))
+	mustOK(t, err)
+	i.Egress, err = egress.Resolve(egress.Ceiling{Version: egress.SchemaVersion, Mode: egress.Allow}, req)
+	mustOK(t, err)
+	catalogExec(t, j.db, "UPDATE bindings SET payload=? WHERE id='a'", fixtureJSON(t, instanceWire(i)))
+	catalogExec(t, j.db, "INSERT INTO deadlines VALUES('a',?)", i.ExpiresAt.UnixNano())
+
+	read := func() core.Instance {
+		t.Helper()
+		page, err := a.Instances(t.Context(), CatalogRequest{})
+		mustOK(t, err)
+		if len(page.Items) != 1 || page.Items[0].EnvVars != nil || page.Items[0].AccessToken != "" {
+			t.Fatal("expected one redacted instance")
+		}
+		return page.Items[0]
+	}
+	first := read()
+	changed := make(chan struct{})
+	go func() {
+		first.Metadata["label"] = "changed"
+		first.Ports[0].HostPort++
+		first.Egress.Effective[0].Ports[0][0]++
+		first.Egress.Request.Native.Rules[0].Ports[0][1]++
+		first.Egress.Request.Native.Mode = egress.Deny
+		close(changed)
+	}()
+	concurrent := read()
+	<-changed
+	for _, got := range []core.Instance{concurrent, read()} {
+		if got.Metadata["label"] != "original" || got.Ports[0] != i.Ports[0] || egress.ValidateCaptured(got.Egress) != nil {
+			t.Fatal("mutating a local result corrupted the cached instance")
+		}
+	}
+}
+
+func TestCatalogCacheOnlyRetainsBoundedSelectedPayloads(t *testing.T) {
+	j := newCacheJournal(t)
+	a := &Agent{journal: j}
+	const size = 1 << 20
+	const count = catalogCacheBytes/size + 1
+	for n := range count {
+		id := fmt.Sprintf("instance-%02d", n)
+		i := insertCacheBinding(t, j, id)
+		raw := fixtureJSON(t, instanceWire(i))
+		raw = append(raw, bytes.Repeat([]byte(" "), size-len(raw))...)
+		catalogExec(t, j.db, "UPDATE bindings SET payload=? WHERE id=?", raw, id)
+		catalogExec(t, j.db, "INSERT INTO deadlines VALUES(?,?)", id, i.ExpiresAt.UnixNano())
+	}
+	var cursor string
+	for n := range count {
+		page := readCatalogPage(a, CatalogRequest{Cursor: cursor, Limit: 100})
+		if len(page.Instances) != 1 || page.Instances[0].ID != fmt.Sprintf("instance-%02d", n) || page.Complete != (n == count-1) {
+			t.Fatalf("page %d: code=%q count=%d cursor=%q", n, page.Code, len(page.Instances), page.NextCursor)
+		}
+		cursor = page.NextCursor
+		retained := 0
+		for _, row := range j.catalogBindings.entries {
+			retained += len(row.raw)
+		}
+		if retained > catalogCacheBytes || n == 0 && retained != size {
+			t.Fatalf("after page %d: cached %d binding bytes", n, retained)
+		}
+	}
+	// Eviction must not affect traversal in either direction.
+	page := readCatalogPage(a, CatalogRequest{Limit: 1})
+	if len(page.Instances) != 1 || page.Instances[0].ID != "instance-00" {
+		t.Fatal("first record was not available after eviction")
+	}
+}
+
+func TestCatalogCancellationReleasesSQLiteWait(t *testing.T) {
+	a := seedCatalogAgent(t, 2)
+	a.lifeCtx = t.Context()
+	a.serviceMethods.invoke = a.invoke
+	for _, cursor := range []string{"", "sandbox-0000"} {
+		// On the second call the index and only the first payload are warm.
+		if cursor != "" {
+			page := readCatalogPage(a, CatalogRequest{Limit: 1})
+			if page.NextCursor != cursor {
+				t.Fatalf("unexpected first cursor: %q", page.NextCursor)
+			}
+		}
+		tx, err := a.journal.db.Begin()
+		mustOK(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		done := make(chan error, 1)
+		go func() {
+			_, err := a.Instances(ctx, CatalogRequest{Cursor: cursor, Limit: 1})
+			done <- err
+		}()
+		select {
+		case err = <-done:
+		case <-time.After(2 * time.Second):
+			cancel()
+			tx.Rollback()
+			<-done
+			t.Fatalf("catalog with cursor %q ignored cancellation waiting for SQLite", cursor)
+		}
+		cancel()
+		mustOK(t, tx.Rollback())
+		var refusal *Error
+		if !errors.As(err, &refusal) || refusal.Code != "request_cancelled" {
+			t.Fatalf("catalog with cursor %q: %v", cursor, err)
+		}
+	}
+	// Recovery combines the warm first binding with the cancelled miss.
+	page := readCatalogPage(a, CatalogRequest{})
+	if !page.Complete || len(page.Instances) != 2 || page.Instances[0].ID != "sandbox-0000" || page.Instances[1].ID != "sandbox-0001" {
+		t.Fatal("catalog did not recover an ordered page after cancellation")
+	}
 }
 
 func TestCatalogCacheWarmReadDoesNotWaitForSQLite(t *testing.T) {
@@ -165,6 +285,10 @@ func TestCatalogCacheBindingDeadlineAndLifetimeInvalidation(t *testing.T) {
 	catalogExec(t, j.db, "UPDATE deadlines SET expires=? WHERE id='a'", now.UnixNano())
 	check("", 0)
 	catalogExec(t, j.db, "INSERT INTO operations(key,sid,digest,phase) VALUES('lifetimeSet:a:extend','a','digest','done')")
+	check("paused", 0)
+	catalogExec(t, j.db, "UPDATE operations SET key='other' WHERE sid='a'")
+	check("", 0)
+	catalogExec(t, j.db, "UPDATE operations SET key='lifetimeSet:a:extend' WHERE sid='a'")
 	check("paused", 0)
 	catalogExec(t, j.db, "DELETE FROM bindings WHERE id='a'")
 	check("", 0)
@@ -216,24 +340,24 @@ func TestCatalogCacheReconnectAndClose(t *testing.T) {
 	j.db.SetMaxIdleConns(1)
 	mustOK(t, j.db.Ping())
 	requireCatalogItem(t, readCatalogPage(a, CatalogRequest{}), "paused", false)
-	ports, err := j.cachedBindingPorts(i.ID)
+	ports, err := j.cachedBindingPorts(t.Context(), i.ID)
 	mustOK(t, err)
 	if len(ports) != 1 || ports[0].HostPort != 22000 {
 		t.Fatalf("stale port reservation after reconnect: %v", ports)
 	}
-	auth, err := j.cachedObservationAuthority(key)
+	auth, err := j.cachedObservationAuthority(t.Context(), key)
 	mustOK(t, err)
 	if auth.phase != "pending" {
 		t.Fatalf("stale operation phase after reconnect: %q", auth.phase)
 	}
 	mustOK(t, j.close())
-	if _, err := j.cachedCatalogInstances(); !errors.Is(err, ErrClosed) {
+	if _, err := j.cachedCatalogInstances(t.Context()); !errors.Is(err, ErrClosed) {
 		t.Fatalf("catalog after close: %v", err)
 	}
-	if _, err := j.cachedBindingPorts(i.ID); !errors.Is(err, ErrClosed) {
+	if _, err := j.cachedBindingPorts(t.Context(), i.ID); !errors.Is(err, ErrClosed) {
 		t.Fatalf("ports after close: %v", err)
 	}
-	if _, err := j.cachedObservationAuthority(key); !errors.Is(err, ErrClosed) {
+	if _, err := j.cachedObservationAuthority(t.Context(), key); !errors.Is(err, ErrClosed) {
 		t.Fatalf("observation after close: %v", err)
 	}
 	if page := readCatalogPage(a, CatalogRequest{}); !page.Pending || len(page.Instances) != 0 {

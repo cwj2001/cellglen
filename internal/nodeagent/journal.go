@@ -1,7 +1,6 @@
 package nodeagent
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -41,14 +40,15 @@ type journal struct {
 	idByRowID   map[int64]string
 
 	catalogGen       uint64
-	catalogValid     bool
-	catalogInstances []cachedCatalogInstance
+	catalogInstances []catalogInstance
+	catalogBindings  catalogCache[*catalogBinding]
+	catalogLifetimes map[string]bool
 
 	portsGen     uint64
 	bindingPorts map[string][]core.PortMapping
 
 	obsAuthGen uint64
-	obsAuth    map[string]cachedObservationAuth
+	obsAuth    catalogCache[cachedObservationAuth]
 }
 
 type cachedInstanceEntry struct {
@@ -57,16 +57,50 @@ type cachedInstanceEntry struct {
 	phase string
 }
 
-// Cached rows and their nested maps, slices and original bytes are read-only.
-type cachedCatalogInstance struct {
-	id            string
-	phase         string
-	raw           []byte
-	dto           instanceDTO
-	decodeFailed  bool
-	hasDeadline   bool
-	deadline      int64
-	hasLifetimeOp bool
+// The ordered index is instance-only. It never owns decoded payloads.
+type catalogInstance struct {
+	id, phase  string
+	payloadLen int
+	deadline   sql.NullInt64
+}
+
+// Both the original proof bytes and the decoded fields are read-only.
+type catalogBinding struct {
+	raw []byte
+	dto instanceDTO
+}
+
+// Bound binding and observation caches independently by their source bytes.
+// FIFO keeps the most recently loaded pages without any writes on a hit.
+const catalogCacheBytes = 8 << 20
+
+type catalogCharge struct {
+	key  string
+	size int
+}
+
+type catalogCache[T any] struct {
+	entries map[string]T
+	order   []catalogCharge
+	bytes   int
+}
+
+func (c *catalogCache[T]) put(key string, value T, size int) {
+	if _, ok := c.entries[key]; ok || size > catalogCacheBytes {
+		return
+	}
+	if c.entries == nil {
+		c.entries = make(map[string]T)
+	}
+	for c.bytes+size > catalogCacheBytes {
+		old := c.order[0]
+		delete(c.entries, old.key)
+		c.bytes -= old.size
+		c.order = c.order[1:]
+	}
+	c.entries[key] = value
+	c.order = append(c.order, catalogCharge{key, size})
+	c.bytes += size
 }
 
 type cachedObservationAuth struct {
@@ -95,7 +129,7 @@ func (j *journal) connectHook(conn *sqlite3.SQLiteConn) error {
 	j.resetInstanceCache()
 	j.cacheMu.Unlock()
 	conn.RegisterUpdateHook(func(op int, _ string, table string, rowid int64) {
-		catalog := table == "bindings" || table == "deadlines" || table == "operations"
+		catalog := table == "bindings" || table == "deadlines"
 		ports := table == "binding_ports"
 		auth := table == "operations" || table == "intents" || table == "authority"
 		if !catalog && !ports && !auth {
@@ -107,6 +141,9 @@ func (j *journal) connectHook(conn *sqlite3.SQLiteConn) error {
 		if catalog {
 			j.invalidateCatalogLocked()
 		}
+		if table == "operations" {
+			j.catalogLifetimes = nil
+		}
 		if ports {
 			j.invalidatePortsLocked()
 		}
@@ -117,6 +154,7 @@ func (j *journal) connectHook(conn *sqlite3.SQLiteConn) error {
 			return
 		}
 		j.cacheGen++
+		j.catalogBindings = catalogCache[*catalogBinding]{}
 		switch op {
 		case sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE, sqlite3.SQLITE_INSERT:
 			if id, ok := j.idByRowID[rowid]; ok {
@@ -133,6 +171,7 @@ func (j *journal) resetInstanceCache() {
 	j.cacheGen++
 	clear(j.byID)
 	clear(j.idByRowID)
+	j.catalogBindings = catalogCache[*catalogBinding]{}
 	j.invalidateCatalogLocked()
 	j.invalidatePortsLocked()
 	j.invalidateObservationAuthLocked()
@@ -140,8 +179,8 @@ func (j *journal) resetInstanceCache() {
 
 func (j *journal) invalidateCatalogLocked() {
 	j.catalogGen++
-	j.catalogValid = false
 	j.catalogInstances = nil
+	j.catalogLifetimes = nil
 }
 
 func (j *journal) invalidatePortsLocked() {
@@ -151,7 +190,7 @@ func (j *journal) invalidatePortsLocked() {
 
 func (j *journal) invalidateObservationAuthLocked() {
 	j.obsAuthGen++
-	clear(j.obsAuth)
+	j.obsAuth = catalogCache[cachedObservationAuth]{}
 }
 
 // Journal custody binds the node's configured execution profile.
@@ -383,63 +422,161 @@ func (j *journal) cachedInstance(id string) (core.Instance, string, error) {
 	return inst, phase, nil
 }
 
-func (j *journal) cachedCatalogInstances() ([]cachedCatalogInstance, error) {
+const catalogInstanceFilter = `b.kind='instance' AND b.phase IN ('ready','paused','hibernated','remote-hibernated')`
+
+func (j *journal) cachedCatalogInstances(ctx context.Context) ([]catalogInstance, error) {
 	j.cacheMu.RLock()
 	if j.cacheClosed {
 		j.cacheMu.RUnlock()
 		return nil, ErrClosed
 	}
-	if j.catalogValid {
-		entries := j.catalogInstances
+	if entries := j.catalogInstances; entries != nil {
 		j.cacheMu.RUnlock()
 		return entries, nil
 	}
 	gen := j.catalogGen
 	j.cacheMu.RUnlock()
 
-	rows, err := j.db.Query(`
-		SELECT b.id, b.payload, b.phase, d.expires,
-		       EXISTS(SELECT 1 FROM operations o WHERE o.sid=b.id AND o.key GLOB 'lifetimeSet:*')
-		FROM bindings b
-		LEFT JOIN deadlines d ON d.id = b.id
-		WHERE b.kind='instance'
-		  AND b.phase IN ('ready','paused','hibernated','remote-hibernated')
-		ORDER BY b.id`)
+	// octet_length reads the SQLite record header, not the payload, and
+	// counts bytes even for a binding stored with TEXT affinity.
+	rows, err := j.db.QueryContext(ctx, `
+		SELECT b.id, b.phase, octet_length(b.payload), d.expires
+		FROM bindings b LEFT JOIN deadlines d ON d.id=b.id
+		WHERE `+catalogInstanceFilter+` ORDER BY b.id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var entries []cachedCatalogInstance
+	entries := make([]catalogInstance, 0)
+	var entry catalogInstance
 	for rows.Next() {
-		var id, phase string
-		var raw sql.RawBytes
-		var expires sql.NullInt64
-		var hasLifetimeOp bool
-		if err := rows.Scan(&id, &raw, &phase, &expires, &hasLifetimeOp); err != nil {
+		if err := rows.Scan(&entry.id, &entry.phase, &entry.payloadLen, &entry.deadline); err != nil {
 			return nil, err
 		}
-		rawCopy := bytes.Clone(raw)
-		var dto instanceDTO
-		decodeFailed := json.Unmarshal(rawCopy, &dto) != nil
-		entries = append(entries, cachedCatalogInstance{
-			id: id, phase: phase, raw: rawCopy, dto: dto, decodeFailed: decodeFailed,
-			hasDeadline: expires.Valid, deadline: expires.Int64, hasLifetimeOp: hasLifetimeOp,
-		})
+		entries = append(entries, entry)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-
 	j.cacheMu.Lock()
 	if !j.cacheClosed && j.catalogGen == gen {
 		j.catalogInstances = entries
-		j.catalogValid = true
 	}
 	j.cacheMu.Unlock()
 	return entries, nil
 }
 
-func (j *journal) cachedBindingPorts(id string) ([]core.PortMapping, error) {
+// Only a missing or elapsed deadline needs the lifetimeSet exception. Keep
+// this set separate so operation writes never discard the ordered index.
+func (j *journal) cachedCatalogLifetimes(ctx context.Context) (map[string]bool, error) {
+	j.cacheMu.RLock()
+	if ids := j.catalogLifetimes; ids != nil {
+		j.cacheMu.RUnlock()
+		return ids, nil
+	}
+	gen, authGen := j.catalogGen, j.obsAuthGen
+	j.cacheMu.RUnlock()
+
+	rows, err := j.db.QueryContext(ctx, `SELECT b.id FROM bindings b WHERE `+catalogInstanceFilter+`
+		AND EXISTS(SELECT 1 FROM operations o WHERE o.sid=b.id AND o.key GLOB 'lifetimeSet:*')`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := make(map[string]bool)
+	var id string
+	for rows.Next() {
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	j.cacheMu.Lock()
+	if !j.cacheClosed && j.catalogGen == gen && j.obsAuthGen == authGen {
+		j.catalogLifetimes = ids
+	}
+	j.cacheMu.Unlock()
+	return ids, nil
+}
+
+type catalogItem struct {
+	*catalogInstance
+	binding *catalogBinding
+}
+
+// Fetch just the misses in one ordered query, then release the connection
+// before decoding or reading any of the observation proof inputs.
+func (j *journal) loadCatalogBindings(ctx context.Context, page []catalogItem) error {
+	j.cacheMu.RLock()
+	gen := j.cacheGen
+	var missing []*catalogItem
+	for n := range page {
+		item := &page[n]
+		item.binding = j.catalogBindings.entries[item.id]
+		if item.binding == nil {
+			if missing == nil {
+				missing = make([]*catalogItem, 0, len(page)-n)
+			}
+			missing = append(missing, item)
+		}
+	}
+	j.cacheMu.RUnlock()
+	if len(missing) == 0 {
+		return nil
+	}
+
+	ids := make([]any, len(missing))
+	for n, item := range missing {
+		ids[n] = item.id
+	}
+	rows, err := j.db.QueryContext(ctx, `SELECT id,phase,payload FROM bindings
+		WHERE kind='instance' AND id IN (?`+strings.Repeat(",?", len(ids)-1)+`) ORDER BY id`, ids...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	n := 0
+	var id, phase string
+	for rows.Next() {
+		item := missing[n]
+		b := new(catalogBinding)
+		if err := rows.Scan(&id, &phase, &b.raw); err != nil {
+			return err
+		}
+		if id != item.id || phase != item.phase || len(b.raw) != item.payloadLen {
+			return errors.New("catalog binding changed")
+		}
+		item.binding = b
+		n++
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if n != len(missing) {
+		return sql.ErrNoRows
+	}
+	for _, item := range missing {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := json.Unmarshal(item.binding.raw, &item.binding.dto); err != nil {
+			return err
+		}
+	}
+	j.cacheMu.Lock()
+	if !j.cacheClosed && j.cacheGen == gen {
+		for _, item := range missing {
+			j.catalogBindings.put(item.id, item.binding, item.payloadLen)
+		}
+	}
+	j.cacheMu.Unlock()
+	return nil
+}
+
+func (j *journal) cachedBindingPorts(ctx context.Context, id string) ([]core.PortMapping, error) {
 	j.cacheMu.RLock()
 	if j.cacheClosed {
 		j.cacheMu.RUnlock()
@@ -452,7 +589,7 @@ func (j *journal) cachedBindingPorts(id string) ([]core.PortMapping, error) {
 	gen := j.portsGen
 	j.cacheMu.RUnlock()
 
-	ports, err := readBindingPorts(j.db, id)
+	ports, err := scanBindingPorts(j.db.QueryContext(ctx, bindingPortsQuery, id))
 	if err != nil {
 		return nil, err
 	}
@@ -467,13 +604,13 @@ func (j *journal) cachedBindingPorts(id string) ([]core.PortMapping, error) {
 	return ports, nil
 }
 
-func (j *journal) cachedObservationAuthority(opKey string) (cachedObservationAuth, error) {
+func (j *journal) cachedObservationAuthority(ctx context.Context, opKey string) (cachedObservationAuth, error) {
 	j.cacheMu.RLock()
 	if j.cacheClosed {
 		j.cacheMu.RUnlock()
 		return cachedObservationAuth{}, ErrClosed
 	}
-	if v, ok := j.obsAuth[opKey]; ok {
+	if v, ok := j.obsAuth.entries[opKey]; ok {
 		j.cacheMu.RUnlock()
 		return v, nil
 	}
@@ -481,7 +618,7 @@ func (j *journal) cachedObservationAuthority(opKey string) (cachedObservationAut
 	j.cacheMu.RUnlock()
 
 	var v cachedObservationAuth
-	err := j.db.QueryRow(`
+	err := j.db.QueryRowContext(ctx, `
 		SELECT o.sid,o.digest,o.phase,o.result,t.payload,
 		       EXISTS(SELECT 1 FROM authority WHERE key='suspension:'||o.sid)
 		FROM operations o JOIN intents t ON t.key=o.key WHERE o.key=?`, opKey).
@@ -489,15 +626,10 @@ func (j *journal) cachedObservationAuthority(opKey string) (cachedObservationAut
 	if err != nil {
 		return cachedObservationAuth{}, err
 	}
-	v.result = bytes.Clone(v.result)
-	v.intentPayload = bytes.Clone(v.intentPayload)
 
 	j.cacheMu.Lock()
 	if !j.cacheClosed && j.obsAuthGen == gen {
-		if j.obsAuth == nil {
-			j.obsAuth = make(map[string]cachedObservationAuth)
-		}
-		j.obsAuth[opKey] = v
+		j.obsAuth.put(opKey, v, len(opKey)+len(v.sid)+len(v.digest)+len(v.phase)+len(v.result)+len(v.intentPayload))
 	}
 	j.cacheMu.Unlock()
 	return v, nil

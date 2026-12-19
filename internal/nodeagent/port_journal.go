@@ -24,8 +24,13 @@ func reservePortMappings(tx *sql.Tx, id string, ports []core.PortMapping) error 
 
 // The v8 journal stores only real host reservations in binding_ports. A
 // direct binding's complete guest list lives in the instance payload.
+const bindingPortsQuery = "SELECT guest_port,host_port FROM binding_ports WHERE id=? ORDER BY guest_port"
+
 func readBindingPorts(db agentSchemaReader, id string) ([]core.PortMapping, error) {
-	rows, err := db.Query("SELECT guest_port,host_port FROM binding_ports WHERE id=? ORDER BY guest_port", id)
+	return scanBindingPorts(db.Query(bindingPortsQuery, id))
+}
+
+func scanBindingPorts(rows *sql.Rows, err error) ([]core.PortMapping, error) {
 	if err != nil {
 		return nil, err
 	}
