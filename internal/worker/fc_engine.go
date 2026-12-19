@@ -30,7 +30,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
-type fcSnapshot struct{ Mem, State string }
+type fcSnapshot = firecracker.Snapshot
 type fcNetwork struct {
 	Namespace string                     `json:"namespace"`
 	TapName   string                     `json:"tap"`
@@ -81,21 +81,20 @@ type fcSlotKiller interface {
 // Firecracker shares only the envd protocol helpers with the native backend.
 // No operation on this backend invokes the msb executable.
 type Firecracker struct {
-	w                    *Worker
-	driver               fcDriver
-	uffd                 fcUFFDManager
-	balloon              *FCBalloonClient
-	volumeSocketResolver FCBalloonSocketResolver
-	mountGuestVolumes    bool
-	auditAttach          func(context.Context, string, string, int, firecracker.NetworkReceipt) error
-	auditDetach          func(int, string)
-	broker               BrokerProvider
-	template             string                         // node-materialized pristine snapshot beneath Home (single-template mode)
-	validatedTemplate    fctemplate.Manifest            // immutable identity of the validated cache (single-template mode)
-	validatedIdentity    string                         // canonical manifest SHA-256 (single-template mode)
-	templates            map[string]fcValidatedTemplate // validated templates keyed by logical ID (multi-template mode)
-	templateOrder        []string                       // sorted logical template IDs (multi-template mode)
-	sparse4KProbe        func(string) bool              // optional test override for 4 KiB SEEK_DATA/SEEK_HOLE probe
+	w                 *Worker
+	driver            fcDriver
+	uffd              fcUFFDManager
+	balloon           *FCBalloonClient
+	mountGuestVolumes bool
+	auditAttach       func(context.Context, string, string, int, firecracker.NetworkReceipt) error
+	auditDetach       func(int, string)
+	broker            BrokerProvider
+	template          string                         // node-materialized pristine snapshot beneath Home (single-template mode)
+	validatedTemplate fctemplate.Manifest            // immutable identity of the validated cache (single-template mode)
+	validatedIdentity string                         // canonical manifest SHA-256 (single-template mode)
+	templates         map[string]fcValidatedTemplate // validated templates keyed by logical ID (multi-template mode)
+	templateOrder     []string                       // sorted logical template IDs (multi-template mode)
+	sparse4KProbe     func(string) bool              // optional test override for 4 KiB SEEK_DATA/SEEK_HOLE probe
 
 	// Existing checkpoint and snapshot readers rely on the boot catalog above
 	// being immutable. Online changes are kept in a separate registry.
@@ -943,16 +942,23 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	if err = validateInstanceStorage(i, s); err != nil {
 		return
 	}
-	drives := VolumeDrivesFromContext(ctx)
-	var driveDriver fcVolumeDriveDriver
+	drives, _ := ctx.Value(fcVolumeDrivesKey{}).([]FCVolumeDrive)
+	var volumePaths []string
 	if len(drives) > 0 {
 		if drives, err = ValidateFCVolumeDrives(drives); err != nil {
 			return
 		}
-		driveDriver, _ = f.driver.(fcVolumeDriveDriver)
-		if driveDriver == nil && f.volumeSocketResolver == nil {
-			err = errors.New("Firecracker volume drives require a driver or API socket")
+		if len(drives) > tpl.manifest.VolumeSlots {
+			err = errors.New("Firecracker template does not have enough volume slots")
 			return
+		}
+		volumePaths = make([]string, len(drives))
+		for n, drive := range drives {
+			if drive.ReadOnly {
+				err = errors.New("Firecracker template volume slots do not support read-only attachments")
+				return
+			}
+			volumePaths[n] = drive.HostPath
 		}
 	}
 	memBackend, err := f.resolveMemBackend()
@@ -961,7 +967,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	}
 	var remote *RangeChunkUFFDBacking
 	if memBackend == firecracker.MemBackendUffd {
-		if reader := RemoteRangeReaderFromContext(ctx); reader != nil {
+		if reader := TakeRemoteRangeReader(ctx); reader != nil {
 			if reader.LogicalSize() != uint64(i.MemoryMB)<<20 {
 				err = errors.Join(errors.New("remote UFFD memory size mismatch"), reader.Close())
 				return
@@ -1164,7 +1170,10 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 			}
 		}
 	}
-	input := fcSnapshot{Mem: filepath.Join(memDir, "snapshot.mem"), State: filepath.Join(memDir, "snapshot.state")}
+	input := fcSnapshot{
+		Mem: filepath.Join(memDir, "snapshot.mem"), State: filepath.Join(memDir, "snapshot.state"),
+		VolumeSlots: tpl.manifest.VolumeSlots, VolumePaths: volumePaths,
+	}
 	if remote != nil {
 		input.Mem = ""
 	}
@@ -1173,17 +1182,6 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	}
 	mark("vmm restore")
 	phase("vmm_restore")
-	if len(drives) > 0 {
-		// PUT /drives is a pre-boot operation, not a guest hotplug API.
-		if driveDriver != nil {
-			err = driveDriver.ConfigureVolumeDrives(ctx, i.ID, drives)
-		} else {
-			err = ConfigureFCVolumeDrives(ctx, f.volumeSocketResolver, i.ID, drives)
-		}
-		if err != nil {
-			return
-		}
-	}
 	var run fcRun
 	// The single start attempt: the node authority names the exact original
 	// cgroup child and the helper places the VMM there before it executes.
@@ -1211,8 +1209,11 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	if err = claim.Register(RunIdentity{PID: uint32(run.PID), StartTicks: run.StartTicks, UID: uid}, f.Config().Firecracker); err != nil {
 		return
 	}
-	if f.w.config.Balloon != nil {
-		if _, err = f.ConfigureBalloon(ctx, i.ID, *f.w.config.Balloon); err != nil {
+	if cfg := f.w.config.Balloon; cfg != nil {
+		// A snapshot captures device features, including whether a balloon
+		// exists and supports stats. Only resize the captured device here.
+		if e := f.SetBalloonTarget(ctx, i.ID, cfg.AmountMiB); e != nil && !isFCBalloonMissing(e) {
+			err = e
 			return
 		}
 	}

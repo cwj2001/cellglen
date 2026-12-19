@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"net"
+	"net/http"
 	"net/http/httptrace"
 	"sync"
 	"syscall"
@@ -56,6 +57,14 @@ func (c *streamTransportConn) Close() error {
 	return c.Conn.Close()
 }
 
+// A FIN leaves the transport's read side live; only Close marks it terminal.
+func (c *streamTransportConn) CloseWrite() error {
+	if conn, ok := c.Conn.(halfCloseStream); ok {
+		return conn.CloseWrite()
+	}
+	return http.ErrNotSupported
+}
+
 // ReverseProxy cannot read a relay EOF while its copier is stuck writing to
 // the client. Observe hangup without consuming bytes or timing out a live peer.
 // Arm the check only during writes, not for idle WebSockets or ordinary HTTP.
@@ -68,7 +77,7 @@ type upgradeConn struct {
 
 const upgradeCheckInterval = 25 * time.Millisecond
 
-func watchUpgrade(client, peer net.Conn, done <-chan struct{}) net.Conn {
+func watchUpgrade(client, peer net.Conn, done <-chan struct{}, tcp bool) net.Conn {
 	if tc, ok := peer.(*tls.Conn); ok {
 		peer = tc.NetConn()
 	}
@@ -77,8 +86,10 @@ func watchUpgrade(client, peer net.Conn, done <-chan struct{}) net.Conn {
 	}
 	socket, ok := peer.(syscall.Conn)
 	if !ok {
-		if _, ok := client.(halfCloseStream); ok {
-			return struct{ net.Conn }{client}
+		if !tcp {
+			if _, ok := client.(halfCloseStream); ok {
+				return struct{ net.Conn }{client}
+			}
 		}
 		return client
 	}
@@ -86,6 +97,10 @@ func watchUpgrade(client, peer net.Conn, done <-chan struct{}) net.Conn {
 	if err != nil {
 		_ = client.Close()
 		return client
+	}
+	var events int16
+	if !tcp {
+		events = unix.POLLRDHUP
 	}
 	c := &upgradeConn{Conn: client, check: time.NewTicker(upgradeCheckInterval), closed: make(chan struct{})}
 	c.check.Stop()
@@ -100,9 +115,11 @@ func watchUpgrade(client, peer net.Conn, done <-chan struct{}) net.Conn {
 			case <-c.check.C:
 				var hungUp bool
 				err := raw.Control(func(fd uintptr) {
-					fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLRDHUP}}
+					fds := []unix.PollFd{{Fd: int32(fd), Events: events}}
 					n, _ := unix.Poll(fds, 0) // POLLERR and POLLHUP are implicit.
-					hungUp = n > 0
+					// TCP may report HUP after two clean FINs even
+					// while the final reply is still being copied.
+					hungUp = n > 0 && (!tcp || fds[0].Revents&unix.POLLERR != 0)
 				})
 				if err != nil || hungUp {
 					_ = c.Close()

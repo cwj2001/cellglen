@@ -31,6 +31,7 @@ type Manifest struct {
 	MemMiB              int    `json:"memMiB"`
 	DiskSizeMB          int    `json:"diskSizeMB"`
 	DrivePath           string `json:"drivePath"`
+	VolumeSlots         int    `json:"volumeSlots,omitempty"`
 	FirecrackerSHA256   string `json:"firecrackerSHA256"`
 	KernelSHA256        string `json:"kernelSHA256"`
 	EnvdSHA256          string `json:"envdSHA256"`
@@ -45,6 +46,9 @@ type Manifest struct {
 func (m Manifest) Validate() error {
 	if m.Schema != Schema || m.VCPUs < 1 || m.VCPUs > 32 || m.MemMiB < 128 || m.MemMiB > 1048576 || m.DiskSizeMB < 1 || int64(m.DiskSizeMB) > math.MaxInt64/MiB || m.RootfsBytes != int64(m.DiskSizeMB)*MiB || m.SnapshotMemBytes < 1 || m.SnapshotStateBytes < 1 || m.DrivePath != firecracker.JailDisk {
 		return errors.New("invalid Firecracker template schema or geometry; rebuild template with cellglen template build")
+	}
+	if m.VolumeSlots < 0 || m.VolumeSlots > firecracker.MaxVolumeSlots {
+		return errors.New("invalid Firecracker template volume slot count")
 	}
 	for _, digest := range []string{m.FirecrackerSHA256, m.KernelSHA256, m.EnvdSHA256, m.RootfsSHA256, m.SnapshotMemSHA256, m.SnapshotStateSHA256} {
 		b, err := hex.DecodeString(digest)

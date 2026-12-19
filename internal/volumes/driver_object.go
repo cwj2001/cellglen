@@ -183,7 +183,11 @@ func (d *ObjectStoreDriver) Provision(ctx context.Context, v Volume) error {
 		return err
 	}
 	m := VolumeManifest{Version: 1, VolumeID: v.ID, Generation: 1, SizeBytes: size, ChunkSize: d.cfg.ChunkSize}
-	err = d.publish(ctx, image, m, nil, "")
+	publication, err := d.preparePublication(ctx, image, m, nil)
+	if err != nil {
+		return err
+	}
+	err = d.publish(ctx, publication, "")
 	if errors.Is(err, ErrPreconditionFailed) {
 		return ErrAlreadyExists
 	}
@@ -214,7 +218,7 @@ func (d *ObjectStoreDriver) Stage(ctx context.Context, v Volume, token uint64, t
 	if err != nil {
 		return nil, err
 	}
-	staged, err := newStage(d, dir, v.ID, token, head.SizeBytes)
+	staged, err := openStage(d, dir, v.ID, token, head.SizeBytes, os.O_CREATE|os.O_EXCL)
 	if err != nil {
 		return nil, err
 	}
@@ -290,15 +294,25 @@ func (d *ObjectStoreDriver) SyncAndRelease(ctx context.Context, staged *StagedVo
 		if head.FenceToken > h.token {
 			return ErrStaleFenceToken
 		}
+		// The previous conditional PUT may have succeeded despite a lost response.
+		if h.pending != nil && head.ManifestSHA256 == h.pending.head.ManifestSHA256 {
+			return nil
+		}
 		// Two copies of the same lease must not silently overwrite each other.
 		if etag != h.headETag || head.Generation != h.base.Generation {
 			return ErrPreconditionFailed
 		}
-		m := VolumeManifest{
-			Version: 1, VolumeID: h.id, FenceToken: h.token, Generation: head.Generation + 1,
-			ParentManifestKey: head.ManifestKey, SizeBytes: h.size, ChunkSize: h.base.ChunkSize,
+		if h.pending == nil {
+			m := VolumeManifest{
+				Version: 1, VolumeID: h.id, FenceToken: h.token, Generation: head.Generation + 1,
+				ParentManifestKey: head.ManifestKey, SizeBytes: h.size, ChunkSize: h.base.ChunkSize,
+			}
+			h.pending, err = d.preparePublication(ctx, h.file, m, h.chunks)
+			if err != nil {
+				return err
+			}
 		}
-		err = d.publish(ctx, h.file, m, h.chunks, etag)
+		err = d.publish(ctx, h.pending, etag)
 		if errors.Is(err, ErrPreconditionFailed) {
 			current, _, readErr := d.readHead(ctx, h.id)
 			if readErr != nil {
@@ -312,9 +326,14 @@ func (d *ObjectStoreDriver) SyncAndRelease(ctx context.Context, staged *StagedVo
 	})
 }
 
-// publish writes immutable content first. Only the final conditional pointer
-// update makes a snapshot visible; losing that CAS cannot replace the winner.
-func (d *ObjectStoreDriver) publish(ctx context.Context, f *os.File, m VolumeManifest, known map[string]ChunkDescriptor, etag string) error {
+type objectPublication struct {
+	head     VolumeHead
+	manifest []byte
+}
+
+// preparePublication uploads immutable chunks and builds one publication
+// attempt. Keep the exact manifest for retry if its PUT result is uncertain.
+func (d *ObjectStoreDriver) preparePublication(ctx context.Context, f *os.File, m VolumeManifest, known map[string]ChunkDescriptor) (*objectPublication, error) {
 	prefix := d.prefix(m.VolumeID)
 	var compressed []byte
 	m.Chunks = make([]ChunkDescriptor, 0, len(known))
@@ -342,23 +361,39 @@ func (d *ObjectStoreDriver) publish(ctx context.Context, f *os.File, m VolumeMan
 		return nil
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	m.ImageSHA256, m.CreatedAt = hash, time.Now().UTC()
 	data, err := json.Marshal(m)
 	if err != nil {
-		return err
-	}
-	key := manifestKey(prefix, m.FenceToken, m.Generation)
-	create := PutOptions{ContentType: "application/json", IfNoneMatch: "*"}
-	if _, err := d.cfg.Client.PutObject(ctx, key, bytes.NewReader(data), int64(len(data)), create); err != nil {
-		return err
+		return nil, err
 	}
 	head := VolumeHead{
 		Version: 1, VolumeID: m.VolumeID, FenceToken: m.FenceToken, Generation: m.Generation,
-		ManifestKey: key, ManifestSHA256: shaHex(data), SizeBytes: m.SizeBytes, ImageSHA256: hash, UpdatedAt: m.CreatedAt,
+		ManifestKey: manifestKey(prefix, m.FenceToken, m.Generation), ManifestSHA256: shaHex(data),
+		SizeBytes: m.SizeBytes, ImageSHA256: hash, UpdatedAt: m.CreatedAt,
 	}
-	data, err = json.Marshal(head)
+	return &objectPublication{head: head, manifest: data}, nil
+}
+
+// Only the conditional head PUT makes a snapshot visible. A competing
+// commit's manifest or head must never be replaced.
+func (d *ObjectStoreDriver) publish(ctx context.Context, p *objectPublication, etag string) error {
+	create := PutOptions{ContentType: "application/json", IfNoneMatch: "*"}
+	if data := p.manifest; data != nil {
+		key := p.head.ManifestKey
+		if _, err := d.cfg.Client.PutObject(ctx, key, bytes.NewReader(data), int64(len(data)), create); err != nil {
+			if !errors.Is(err, ErrPreconditionFailed) {
+				return err
+			}
+			existing, _, readErr := d.get(ctx, key, max(mib, p.head.SizeBytes))
+			if !bytes.Equal(existing, data) {
+				return errors.Join(err, readErr)
+			}
+		}
+		p.manifest = nil
+	}
+	data, err := json.Marshal(p.head)
 	if err != nil {
 		return err
 	}
@@ -366,7 +401,7 @@ func (d *ObjectStoreDriver) publish(ctx context.Context, f *os.File, m VolumeMan
 	if etag != "" {
 		opts = PutOptions{ContentType: "application/json", IfMatch: etag}
 	}
-	_, err = d.cfg.Client.PutObject(ctx, prefix+"head.json", bytes.NewReader(data), int64(len(data)), opts)
+	_, err = d.cfg.Client.PutObject(ctx, d.prefix(p.head.VolumeID)+"head.json", bytes.NewReader(data), int64(len(data)), opts)
 	return err
 }
 

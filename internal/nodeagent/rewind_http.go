@@ -82,7 +82,7 @@ func (a *Agent) serveRewind(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.mu.Lock()
-	i, err := a.rewindInstanceLocked(sid)
+	i, err := a.rewindInstanceLocked(sid, op == "rewind")
 	if err == nil {
 		a.wg.Add(1)
 	}
@@ -128,7 +128,7 @@ func (a *Agent) serveRewind(w http.ResponseWriter, r *http.Request) {
 	stop := context.AfterFunc(a.lifeCtx, cancel)
 	defer stop()
 	identity := rewindIdentity(i)
-	if op != "step" { // CaptureStep already verifies before touching the engine.
+	if op == "steps" {
 		if err := a.rewind.backend.VerifySandboxState(ctx, identity); err != nil {
 			writeStepError(w, err)
 			return

@@ -126,6 +126,9 @@ func (a *Agent) readLocked(ctx context.Context, q command) response {
 		}
 		if !stableSuspensionPhase(p) || a.egressIntegrityFencedLocked(i.ID) {
 			i.State = "unknown"
+			if p == "rewind-pending" && !a.egressIntegrityFencedLocked(i.ID) {
+				i.State = p
+			}
 			out := pending()
 			d := a.descriptorInstanceAt(ctx, i, now)
 			out.Instance = &d
@@ -331,7 +334,11 @@ func (a *Agent) policyLocked(p *NodePolicy) response {
 	if p.Version < a.policy.Version {
 		return refused("policy_version_conflict")
 	}
-	raw, err := json.Marshal(p)
+	next := *p
+	if next.TieredDemotion == nil {
+		next.TieredDemotion = a.policy.TieredDemotion
+	}
+	raw, err := json.Marshal(next)
 	if err != nil {
 		return refused("invalid_policy")
 	}
@@ -342,20 +349,23 @@ func (a *Agent) policyLocked(p *NodePolicy) response {
 		}
 		return refused("policy_version_conflict")
 	}
-	d, err := a.newDemoter(p.TieredDemotion)
-	if err != nil {
-		return refused("invalid_policy")
+	var replacement *TieredDemoter
+	if p.TieredDemotion != nil {
+		cfg := *p.TieredDemotion
+		replacement, err = a.newDemoter(&cfg)
+		if err != nil {
+			return refused("invalid_policy")
+		}
+		next.TieredDemotion = &cfg
 	}
 	if _, err := a.journal.db.Exec("INSERT INTO authority VALUES('policy',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", raw); err != nil {
 		return pending()
 	}
-	a.policy = *p
-	if p.TieredDemotion != nil {
-		cfg := *p.TieredDemotion
-		a.policy.TieredDemotion = &cfg
-		d.Start(a.lifeCtx)
+	a.policy = next
+	if replacement != nil {
+		replacement.Start(a.lifeCtx)
+		a.demoter.Store(replacement)
 	}
-	a.demoter.Store(d)
 	a.cacheInfoEnvelope()
 	return response{}
 }

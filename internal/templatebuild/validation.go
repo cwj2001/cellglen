@@ -118,7 +118,10 @@ func NormalizeConfigFieldsForWorker(c Config, liveSlots int) (Config, error) {
 			fc.Group != "" && (!filepath.IsLocal(fc.Group) || filepath.Clean(fc.Group) != fc.Group || strings.ContainsRune(fc.Group, 0)) {
 			return c, errors.New("invalid Firecracker builder paths, group or slot range")
 		}
-		if err := fctemplate.ValidateBuildOptions(fctemplate.BuildOptions{ContainerRuntime: fc.ContainerRuntime, VCPUs: c.DefaultCPUCount, Memory: c.DefaultMemoryMB, DiskMiB: c.DefaultDiskSizeMB}); err != nil {
+		if err := fctemplate.ValidateBuildOptions(fctemplate.BuildOptions{
+			ContainerRuntime: fc.ContainerRuntime, VCPUs: c.DefaultCPUCount, Memory: c.DefaultMemoryMB, DiskMiB: c.DefaultDiskSizeMB,
+			VolumeSlots: fc.VolumeSlots, Balloon: fc.Balloon,
+		}); err != nil {
 			return c, err
 		}
 		c.Firecracker = &fc

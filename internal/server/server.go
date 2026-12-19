@@ -134,8 +134,8 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		s.policy.Close()
 		return nil, err
 	}
-	if err = s.configureExecution(ctx); err == nil {
-		s.volumes, err = openVolumes(ctx, &cfg)
+	if s.volumes, err = openVolumes(ctx, &cfg); err == nil {
+		err = s.configureExecution(ctx)
 	}
 	if err == nil && cfg.TemplateBuild != nil && cfg.TemplateBuild.Enabled {
 		s.templateBuilds, err = templatebuild.NewManager(*cfg.TemplateBuild, s.policy.db, s.syncTemplateToCluster, s.removeTemplateFromCluster)
@@ -338,6 +338,7 @@ type createRequest struct {
 	StorageBindingID string            `json:"storageBindingID"`
 	StorageMode      string            `json:"storageMode,omitempty"`
 	VolumeMounts     []volumeMount     `json:"volumeMounts,omitempty"`
+	Volumes          volumeAttachments `json:"volumes,omitempty"`
 	TCPPorts         []uint16          `json:"tcpPorts,omitempty"`
 	Metadata         map[string]string `json:"metadata"`
 	EnvVars          map[string]string `json:"envVars"`
@@ -612,6 +613,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		command.TemplateManifestSHA256 = observed.ManifestSHA256
 		command.StorageBindingID = bindingID
 		command.StorageMode = storageMode
+		command.Volumes = request.Volumes
 		command.Metadata, command.EnvVars = request.Metadata, request.EnvVars
 		if len(request.TCPPorts) != 0 {
 			command.Metadata = tcpMetadata(request.Metadata, command.ID, request.TCPPorts)
@@ -754,10 +756,11 @@ func (s *sandboxGateway) deleteSnapshot(w http.ResponseWriter, r *http.Request) 
 }
 func (s *sandboxGateway) restore(w http.ResponseWriter, r *http.Request) {
 	var request struct {
-		Timeout          *int     `json:"timeout"`
-		StorageMode      string   `json:"storageMode,omitempty"`
-		StorageBindingID string   `json:"storageBindingID"`
-		CredentialRoutes []string `json:"credentialRoutes,omitempty"`
+		Timeout          *int              `json:"timeout"`
+		StorageMode      string            `json:"storageMode,omitempty"`
+		StorageBindingID string            `json:"storageBindingID"`
+		CredentialRoutes []string          `json:"credentialRoutes,omitempty"`
+		Volumes          volumeAttachments `json:"volumes,omitempty"`
 	}
 	if r.ContentLength != 0 {
 		if err := decode(w, r, &request); err != nil {
@@ -794,6 +797,7 @@ func (s *sandboxGateway) restore(w http.ResponseWriter, r *http.Request) {
 	command.TemplateID = ""
 	command.StorageMode = request.StorageMode
 	command.StorageBindingID = request.StorageBindingID
+	command.Volumes = request.Volumes
 	if len(restoreRoutes) > 0 {
 		command.Egress = egress.Request{Native: &egress.Selection{Mode: egress.Deny, CredentialRoutes: restoreRoutes}}
 	}

@@ -64,10 +64,12 @@ struct open_how { uint64_t flags, mode, resolve; };
 #define RESOLVE_NO_MAGICLINKS 0x02
 #endif
 
-// VMMJ v1: network byte order, then exactly id_len and path_len bytes and EOF.
+// VMMJ v1: network byte order, id_len and path_len bytes, optional volume FDs, and EOF.
 // Keep in sync with encodeJailSpecBinary in cmd/vmm-helper/lifecycle.go.
 #define JAIL_FLAG_UFFD (1U << 0)
 #define JAIL_FLAG_MEMORY_MERGE (1U << 1)
+#define JAIL_FLAG_VOLUMES (1U << 2)
+#define MAX_VOLUME_SLOTS 8
 struct header {
     char magic[4];
     uint8_t version, flags;
@@ -80,6 +82,7 @@ _Static_assert(sizeof(struct header) == 64, "unexpected wire layout");
 struct jail_spec {
     uid_t uid;
     int uffd, memory_merge, root, out, disk, binary, kernel, backend, state, netns, devices[4];
+    int placeholders[MAX_VOLUME_SLOTS], images[MAX_VOLUME_SLOTS];
     char id[65], root_path[PATH_MAX];
 };
 
@@ -157,7 +160,7 @@ static void read_spec(struct jail_spec *s)
     struct header h;
     read_exact(&h, sizeof(h));
     if (memcmp(h.magic, "VMMJ", 4) || h.version != 1 ||
-        (h.flags & ~(JAIL_FLAG_UFFD | JAIL_FLAG_MEMORY_MERGE)))
+        (h.flags & ~(JAIL_FLAG_UFFD | JAIL_FLAG_MEMORY_MERGE | JAIL_FLAG_VOLUMES)))
         fail("invalid request header");
     size_t id_len = ntohs(h.id_len), path_len = ntohl(h.path_len);
     if (!id_len || id_len >= sizeof(s->id) || !path_len || path_len >= sizeof(s->root_path))
@@ -182,6 +185,20 @@ static void read_spec(struct jail_spec *s)
 
     read_exact(s->id, id_len);
     read_exact(s->root_path, path_len);
+    if (h.flags & JAIL_FLAG_VOLUMES) {
+        uint32_t placeholders[MAX_VOLUME_SLOTS], images[MAX_VOLUME_SLOTS];
+        read_exact(placeholders, sizeof(placeholders));
+        read_exact(images, sizeof(images));
+        if (!placeholders[0])
+            fail("missing placeholder volume");
+        for (int i = 0; i < MAX_VOLUME_SLOTS; ++i) {
+            if ((placeholders[i] && i && !placeholders[i - 1]) ||
+                (images[i] && (!placeholders[i] || !s->state || (i && !images[i - 1]))))
+                fail("invalid inherited volume fds");
+            s->placeholders[i] = placeholders[i] ? required_fd(placeholders[i]) : 0;
+            s->images[i] = images[i] ? required_fd(images[i]) : 0;
+        }
+    }
     char extra;
     if (read_some(&extra, 1))
         fail("trailing request data");
@@ -268,6 +285,19 @@ static void enter_jail(const struct jail_spec *s)
     jail_file(root, s->binary, "firecracker");
     jail_file(root, s->kernel, "kernel");
     jail_file(root, s->disk, "rootfs.ext4");
+    if (s->placeholders[0]) {
+        jail_dir(root, "volumes", 0755, 0);
+        jail_dir(root, "attachments", 0755, 0);
+        for (int i = 0; i < MAX_VOLUME_SLOTS && s->placeholders[i]; ++i) {
+            char name[32];
+            check(snprintf(name, sizeof(name), "volumes/vol%d", i), "placeholder path");
+            jail_file(root, s->placeholders[i], name);
+            if (s->images[i]) {
+                check(snprintf(name, sizeof(name), "attachments/vol%d", i), "volume path");
+                jail_file(root, s->images[i], name);
+            }
+        }
+    }
     check(mkdirat(root, "out", 0700), "mkdir out");
     int out = beneath(root, "out", O_RDONLY | O_DIRECTORY, 0);
     check(fchmod(out, 0700), "chmod out");
@@ -308,7 +338,7 @@ int main(int argc, char **argv)
         fail("requires root");
     umask(0022);
     authorize();
-    struct jail_spec spec;
+    struct jail_spec spec = {0};
     read_spec(&spec); // The parent records durable custody before sending.
     check(close(3), "close request");
     if (getpid() != 1)

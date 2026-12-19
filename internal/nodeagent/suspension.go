@@ -259,6 +259,12 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 		}
 		r.Stage = "accepted"
 		r.EnvdObservation = core.EnvdObservation{}
+		// Tier 3 already starts from a captured VM. Once admitted, wake
+		// must wait for publication rather than interrupt a pending binding.
+		if q.demotion && q.Operation == "remoteHibernate" && !commitDemotion(ctx) {
+			a.mu.Unlock()
+			return refused("operation_conflict")
+		}
 		tx, e := a.journal.db.Begin()
 		if e != nil {
 			a.mu.Unlock()
@@ -645,6 +651,20 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 		return unknown()
 	}
 	if q.Operation == "pause" || hibernateSuspensionOperation(q.Operation) {
+		beforeCaptureFailure := func() response {
+			if q.demotion && context.Cause(ctx) == errDemotionWake {
+				// This delivery has not called the worker capture. Reprove
+				// the paused VM and restore its binding before releasing wake.
+				run, stop := context.WithTimeout(a.lifeCtx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
+				defer stop()
+				bounded, cancel := a.suspensionBoundedContext(run, i)
+				defer cancel()
+				if out, ok := a.unwindPreCaptureHibernate(bounded, q, i, r, backend, storage, "execution_failed"); ok {
+					return out
+				}
+			}
+			return unknown()
+		}
 		captureProven := false
 		if r.Stage == "accepted" {
 			if r.Origin == "hibernated" {
@@ -659,7 +679,7 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 			}
 			if r.Origin == "paused" {
 				if backend.ProveResidentPaused(ctx, i) != nil || !stage("resident-paused") {
-					return unknown()
+					return beforeCaptureFailure()
 				}
 			} else {
 				if !mutate || !stage("pause-intent") {
@@ -691,18 +711,22 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 				return a.finishSuspension(ctx, q, i, r, "paused", false)
 			}
 			if !mutate || !stage("capture-intent") {
-				return unknown()
+				return beforeCaptureFailure()
+			}
+			if q.demotion {
+				if !commitDemotion(ctx) {
+					return beforeCaptureFailure()
+				}
+				// Keep the existing lease and operation deadline, but finish
+				// capture, proof, removal and projection even if the sweep stops.
+				deadline, _ := ctx.Deadline()
+				var stop context.CancelFunc
+				ctx, stop = context.WithDeadline(context.WithoutCancel(ctx), deadline)
+				defer stop()
 			}
 			ref, err := backend.CaptureSuspended(ctx, i, r.SnapshotID, intent)
 			if err != nil || ref != "platform-"+r.SnapshotID+":capture" {
 				if err != nil {
-					// A preempted no-effect capture still needs fresh proof of the
-					// paused source before the waiting wake can safely resume it.
-					if q.demotion && context.Cause(ctx) == errDemotionWake {
-						var stop context.CancelFunc
-						ctx, stop = context.WithTimeout(a.lifeCtx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
-						defer stop()
-					}
 					if resp, handled := a.handlePreCaptureHibernateRefusal(ctx, q, i, r, backend, storage, err); handled {
 						return resp
 					}
@@ -861,6 +885,14 @@ func (a *Agent) handlePreCaptureHibernateRefusal(ctx context.Context, q command,
 	if !errors.As(captureErr, &startup) || !startup.CleanupComplete() || startup.NativeStarted() {
 		return response{}, false
 	}
+	code := "execution_failed"
+	if errors.Is(captureErr, worker.ErrResourceUnavailable) {
+		code = "node_capacity"
+	}
+	return a.unwindPreCaptureHibernate(ctx, q, i, r, backend, storage, code)
+}
+
+func (a *Agent) unwindPreCaptureHibernate(ctx context.Context, q command, i core.Instance, r suspensionRecord, backend worker.SuspensionEngine, storage core.Storage, code string) (response, bool) {
 	if r.SnapshotID == "" {
 		return response{}, false
 	}
@@ -912,10 +944,6 @@ func (a *Agent) handlePreCaptureHibernateRefusal(ctx context.Context, q command,
 		}
 	} else {
 		return response{}, false
-	}
-	code := "execution_failed"
-	if errors.Is(captureErr, worker.ErrResourceUnavailable) {
-		code = "node_capacity"
 	}
 	snapshotID := r.SnapshotID
 	// Keep next.Key == q.Key (so operation retries replay the recorded refusal)

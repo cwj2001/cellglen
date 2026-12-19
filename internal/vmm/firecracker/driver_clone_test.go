@@ -160,7 +160,7 @@ esac
 	writeSyntheticExt4(t, src, size, 1024, 1024, 1024, 1024, 2)
 	d.DiskLimits = RootfsLimits{MaxDiskBytes: size, MaxInodes: 1024}
 	for _, id := range []string{"one", "two"} {
-		run, err := d.Boot(t.Context(), id, Machine{1, 128}, src, Network{Namespace: "cgvm-1"}, Placement{}, "")
+		run, err := d.Boot(t.Context(), id, Machine{VCPUs: 1, MemoryMiB: 128}, src, Network{Namespace: "cgvm-1"}, Placement{}, "")
 		if err != nil || run.PID != 123 {
 			t.Fatalf("boot from template: %+v, %v", run, err)
 		}

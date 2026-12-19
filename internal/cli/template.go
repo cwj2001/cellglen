@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/cwj2001/cellglen/internal/fctemplate"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
@@ -39,6 +40,8 @@ Build options:
   --vcpus N              Template vCPUs 1..32 (default: 1)
   --memory N             Template memory MiB 128..1048576 (default: 512; code-interpreter: 1024)
   --disk-size-mib N      Raw rootfs device size MiB (default: 1024; code-interpreter: 2048)
+  --volume-slots N       Writable persistent volume slots captured in the snapshot (default: 0; max: 8)
+  --balloon              Capture a balloon device with OOM deflation and statistics enabled
   --group PATH           Optional leaf cgroup beneath helper cgroupRoot
   --dry-run              Validate inputs, resolve recipe/envd, and print plan without executing
 `
@@ -79,6 +82,8 @@ type templateBuildOptions struct {
 	vcpus               int
 	memory              int
 	diskSizeMiB         int
+	volumeSlots         int
+	balloon             bool
 	group               string
 	dryRun              bool
 }
@@ -90,6 +95,8 @@ type templateBuildResult struct {
 	BaseImage        string                `json:"baseImage,omitempty"`
 	WithS3FS         bool                  `json:"withS3FS"`
 	CodeInterpreter  bool                  `json:"codeInterpreter,omitempty"`
+	VolumeSlots      int                   `json:"volumeSlots,omitempty"`
+	Balloon          bool                  `json:"balloon,omitempty"`
 	DryRun           bool                  `json:"dryRun"`
 	SourceDir        string                `json:"sourceDir"`
 	EnvdBinary       string                `json:"envdBinary,omitempty"`
@@ -122,6 +129,8 @@ func parseTemplateBuildArgs(args []string) (templateBuildOptions, helpKind, erro
 	f.IntVar(&o.vcpus, "vcpus", 1, "")
 	f.IntVar(&o.memory, "memory", 512, "")
 	f.IntVar(&o.diskSizeMiB, "disk-size-mib", 1024, "")
+	f.IntVar(&o.volumeSlots, "volume-slots", 0, "")
+	f.BoolVar(&o.balloon, "balloon", false, "")
 	f.StringVar(&o.group, "group", "", "")
 	f.BoolVar(&o.dryRun, "dry-run", false, "")
 
@@ -379,7 +388,11 @@ func executeTemplateBuild(ctx context.Context, opts templateBuildOptions, mode s
 		Memory:              opts.memory,
 		VCPUs:               opts.vcpus,
 		DiskMiB:             opts.diskSizeMiB,
+		VolumeSlots:         opts.volumeSlots,
 		Group:               opts.group,
+	}
+	if opts.balloon {
+		buildOpts.Balloon = &firecracker.BalloonConfig{DeflateOnOOM: true, StatsPollingIntervalS: 2}
 	}
 	if err := fctemplate.ValidateBuildOptions(buildOpts); err != nil {
 		return res, "invalid_arguments", 2
@@ -398,6 +411,8 @@ func executeTemplateBuild(ctx context.Context, opts templateBuildOptions, mode s
 		BaseImage:       opts.image,
 		WithS3FS:        opts.withS3FS,
 		CodeInterpreter: opts.withCodeInterpreter,
+		VolumeSlots:     opts.volumeSlots,
+		Balloon:         opts.balloon,
 		DryRun:          opts.dryRun,
 		SourceDir:       sourceDir,
 		EnvdBinary:      envdPath,

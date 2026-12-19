@@ -70,6 +70,7 @@ func writeValidSyntheticTemplate(opts fctemplate.BuildOptions) error {
 		MemMiB:              opts.Memory,
 		DiskSizeMB:          opts.DiskMiB,
 		DrivePath:           firecracker.JailDisk,
+		VolumeSlots:         opts.VolumeSlots,
 		FirecrackerSHA256:   pin,
 		KernelSHA256:        pin,
 		EnvdSHA256:          pin,
@@ -115,6 +116,8 @@ func TestTemplateBuildDryRunAndInProcessExecution(t *testing.T) {
 		"--vcpus", "2",
 		"--memory", "512",
 		"--disk-size-mib", "1",
+		"--volume-slots", "2",
+		"--balloon",
 		"--port", "0",
 		"--dry-run",
 	}, bytes.NewReader(nil), &out, &diag)
@@ -131,7 +134,8 @@ func TestTemplateBuildDryRunAndInProcessExecution(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &env); err != nil {
 		t.Fatalf("decode dry-run json: %v", err)
 	}
-	if !env.Data.DryRun || env.Data.BaseImage != "python:3.12-alpine" || env.Data.WorkerTemplate.ID != "python-312" {
+	if !env.Data.DryRun || env.Data.BaseImage != "python:3.12-alpine" || env.Data.WorkerTemplate.ID != "python-312" ||
+		env.Data.VolumeSlots != 2 || !env.Data.Balloon {
 		t.Fatalf("unexpected dry-run result: %+v", env.Data)
 	}
 
@@ -150,6 +154,8 @@ func TestTemplateBuildDryRunAndInProcessExecution(t *testing.T) {
 		"--vcpus", "2",
 		"--memory", "512",
 		"--disk-size-mib", "1",
+		"--volume-slots", "2",
+		"--balloon",
 	}, bytes.NewReader(nil), &out, &diag)
 	if code != 0 {
 		t.Fatalf("template build failed: code=%d out=%s diag=%s", code, out.String(), diag.String())
@@ -164,7 +170,8 @@ func TestTemplateBuildDryRunAndInProcessExecution(t *testing.T) {
 	if buildEnv.Data.ManifestSchema != fctemplate.Schema || len(buildEnv.Data.ManifestIdentity) != sha256.Size*2 {
 		t.Fatalf("unexpected verified manifest metadata: %+v", buildEnv.Data)
 	}
-	if !called || captured.BaseImage != "python:3.12-alpine" || captured.Slot != 7 || captured.VCPUs != 2 || captured.WithS3FS {
+	if !called || captured.BaseImage != "python:3.12-alpine" || captured.Slot != 7 || captured.VCPUs != 2 || captured.WithS3FS ||
+		captured.VolumeSlots != 2 || captured.Balloon == nil || !captured.Balloon.DeflateOnOOM || captured.Balloon.StatsPollingIntervalS == 0 {
 		t.Fatalf("unexpected in-process build opts: %+v", captured)
 	}
 

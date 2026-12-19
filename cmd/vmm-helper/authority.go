@@ -940,6 +940,33 @@ func (h *authority) input(dir *os.File, name string, restore bool) (*os.File, er
 	return f, nil
 }
 
+// Pin and inspect the image before reopening it for metadata changes. The node
+// can supply paths on a different filesystem but cannot pass a symlink, device,
+// or any inode not already owned by the authenticated NodeUID.
+func (h *authority) openVolumeImage(path string, slotUID int) (*os.File, error) {
+	pin, err := absolute(path, unix.O_PATH)
+	if err != nil {
+		return nil, err
+	}
+	defer pin.Close()
+	st, err := statFile(pin)
+	if err != nil {
+		return nil, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != h.config.NodeUID || st.Nlink != 1 || st.Size < 512 || st.Size%512 != 0 {
+		return nil, errors.New("volume image must be a node-owned, single-link regular file of whole sectors")
+	}
+	f, err := os.Open(fdPath(int(pin.Fd())))
+	if err != nil {
+		return nil, err
+	}
+	if err := setOwnerMode(f, h.config.NodeUID, slotUID, 0660); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
 // Resolve the disk and optional listener relative to the same VM inode,
 // even if the node renames the directory during spawn.
 func (h *authority) spawnInputs(s spawnSpec) (disk, snapState, backend *os.File, err error) {

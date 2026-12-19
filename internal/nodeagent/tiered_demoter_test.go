@@ -538,6 +538,44 @@ func TestTieredDemoterWakeUpRaceCancellation(t *testing.T) {
 	})
 }
 
+func TestTieredDemoterWakeWaitsForCommittedDemotion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		committed, finish := make(chan context.Context), make(chan struct{})
+		e := &demoterTestExecutor{
+			pressure: NodePressureSnapshot{RAMUtilization: 75}, candidates: []DemotionCandidate{pausedForDemotion("vm")},
+			demote: func(ctx context.Context, _ string) error {
+				commitDemotion(ctx)
+				committed <- ctx
+				<-finish
+				return ctx.Err()
+			},
+		}
+		d := newTestTieredDemoter(t, TieredDemoterConfig{}, e)
+		done := sweepDemoterAsync(t.Context(), d)
+		call := <-committed
+		guard := make(chan func(), 1)
+		go func() {
+			release, err := d.PreemptForWake(t.Context(), "vm")
+			if err != nil {
+				t.Errorf("wake: %v", err)
+			}
+			guard <- release
+		}()
+		synctest.Wait()
+		if call.Err() != nil || len(guard) != 0 {
+			t.Errorf("wake interrupted or overlapped the committed demotion: %v", call.Err())
+		}
+		close(finish)
+		if release := <-guard; release != nil {
+			release()
+		}
+		mustOK(t, <-done)
+		if m := d.Metrics(); m.Tier1ToTier2Success != 1 || m.SkippedWaking != 0 {
+			t.Fatalf("committed demotion counted as preempted: %+v", m)
+		}
+	})
+}
+
 func TestTieredDemoterFailureCooldownBackoff(t *testing.T) {
 	now := time.Unix(1000, 0)
 	e := &demoterTestExecutor{

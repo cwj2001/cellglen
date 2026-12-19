@@ -344,7 +344,7 @@ func (d *LocalDriver) Stage(ctx context.Context, v Volume, token uint64, targetD
 		if err != nil {
 			return err
 		}
-		staged, err = newStage(d, target, v.ID, token, m.SizeBytes)
+		staged, err = openStage(d, target, v.ID, token, m.SizeBytes, os.O_CREATE|os.O_EXCL)
 		if err != nil {
 			active.Close()
 			return err
@@ -385,11 +385,52 @@ func (d *LocalDriver) Stage(ctx context.Context, v Volume, token uint64, targetD
 	return staged, nil
 }
 
+func (d *LocalDriver) recoverStage(ctx context.Context, v Volume, a Attachment, targetDir string) (*StagedVolume, error) {
+	target, err := stageDir(v.ID, a.FenceToken, targetDir)
+	if err != nil {
+		return nil, err
+	}
+	staged, err := openStage(d, target, v.ID, a.FenceToken, v.SizeMiB*mib, 0)
+	if err != nil {
+		target.Close()
+		return nil, err
+	}
+	h := staged.stage
+	err = d.locked(ctx, v.ID, func(dir *os.File, m localMeta) error {
+		// An attaching lease may have crashed before initializing the file.
+		// It cannot have reached guest I/O, and will only be aborted.
+		if a.State != AttachmentStateAttaching {
+			info, err := h.file.Stat()
+			if err != nil {
+				return err
+			}
+			if info.Size() != h.size || info.Size() != m.SizeBytes {
+				return ErrCorrupt
+			}
+		}
+		active, err := lockFile(dir, fenceLockName(a.FenceToken), true)
+		if err != nil {
+			return err
+		}
+		h.lock = active
+		staged.Generation, staged.ImageSHA256 = m.Generation, m.ImageSHA256
+		return nil
+	})
+	if err != nil {
+		return nil, errors.Join(err, staged.Close())
+	}
+	return staged, nil
+}
+
 func (d *LocalDriver) SyncAndRelease(ctx context.Context, staged *StagedVolume) error {
 	return staged.consume(d, func(h *workingImage) error {
 		return d.locked(ctx, h.id, func(dir *os.File, m localMeta) error {
 			if m.FenceToken != h.token {
 				return ErrStaleFenceToken
+			}
+			// locked finished any durable meta.next left by a previous attempt.
+			if m.Generation == h.localCommitGeneration {
+				return nil
 			}
 			if err := h.file.Sync(); err != nil {
 				return err
@@ -408,6 +449,7 @@ func (d *LocalDriver) SyncAndRelease(ctx context.Context, staged *StagedVolume) 
 			}
 			m.Generation++
 			m.UpdatedAt = time.Now().UTC()
+			h.localCommitGeneration = m.Generation
 			if err := writeMeta(dir, "meta.next", m); err != nil {
 				return err
 			}

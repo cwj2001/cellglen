@@ -50,6 +50,8 @@ type BuildOptions struct {
 	Memory              int
 	VCPUs               int
 	DiskMiB             int
+	VolumeSlots         int
+	Balloon             *firecracker.BalloonConfig
 	Group               string
 	Stdout              io.Writer
 	Stderr              io.Writer
@@ -75,6 +77,14 @@ var buildArgName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
 func ValidateBuildOptions(o BuildOptions) error {
 	if o.DiskMiB < 1 || int64(o.DiskMiB) > (1<<63-1)/MiB || o.VCPUs < 1 || o.VCPUs > 32 || o.Memory < 128 || o.Memory > 1048576 {
 		return errors.New("invalid template CPU, memory or raw disk geometry")
+	}
+	if o.VolumeSlots < 0 || o.VolumeSlots > firecracker.MaxVolumeSlots {
+		return errors.New("invalid template volume slot count")
+	}
+	if o.Balloon != nil {
+		if err := o.Balloon.Validate(o.Memory); err != nil {
+			return err
+		}
 	}
 	if o.Port != 0 && (o.Port < 1024 || o.Port > 65535) {
 		return errors.New("invalid temporary localhost envd port")
@@ -462,7 +472,8 @@ func Build(ctx context.Context, o BuildOptions) (err error) {
 		err = errors.Join(err, d.KillSlot(cleanupCtx, id, o.Slot))
 	}()
 	n := struct{ Namespace, Tap, MAC string }{applied.Namespace, applied.Tap, applied.GuestMAC}
-	if _, e = d.Boot(ctx, id, firecracker.Machine{VCPUs: o.VCPUs, MemoryMiB: o.Memory}, disk, firecracker.Network{Namespace: n.Namespace, TapName: n.Tap, GuestMAC: n.MAC}, firecracker.Placement{Name: o.Group}, "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/init.sh quiet"); e != nil {
+	machine := firecracker.Machine{VCPUs: o.VCPUs, MemoryMiB: o.Memory, VolumeSlots: o.VolumeSlots, Balloon: o.Balloon}
+	if _, e = d.Boot(ctx, id, machine, disk, firecracker.Network{Namespace: n.Namespace, TapName: n.Tap, GuestMAC: n.MAC}, firecracker.Placement{Name: o.Group}, "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/init.sh quiet"); e != nil {
 		return e
 	}
 	tr := firecracker.NewSlotPeerHTTPTransport()
@@ -499,7 +510,7 @@ func Build(ctx context.Context, o BuildOptions) (err error) {
 	if e = os.Chmod(filepath.Join(o.Out, "rootfs.ext4"), 0444); e != nil {
 		return e
 	}
-	meta := Manifest{Schema: Schema, VCPUs: o.VCPUs, MemMiB: o.Memory, DiskSizeMB: o.DiskMiB, DrivePath: firecracker.JailDisk}
+	meta := Manifest{Schema: Schema, VCPUs: o.VCPUs, MemMiB: o.Memory, DiskSizeMB: o.DiskMiB, DrivePath: firecracker.JailDisk, VolumeSlots: o.VolumeSlots}
 	for _, asset := range []struct {
 		path   string
 		digest *string

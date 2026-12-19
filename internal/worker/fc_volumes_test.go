@@ -16,31 +16,43 @@ import (
 	"github.com/cwj2001/cellglen/internal/volumes"
 )
 
-type fcStagedDrives struct {
+type fcVolumeRestoreDriver struct {
 	fcDriver
-	id     string
-	drives []FCVolumeDrive
+	input fcSnapshot
 }
 
-func (d *fcStagedDrives) ConfigureVolumeDrives(_ context.Context, id string, drives []FCVolumeDrive) error {
-	d.id, d.drives = id, drives
-	return nil
+func (d *fcVolumeRestoreDriver) Restore(ctx context.Context, id string, input fcSnapshot, disk string, n fcNetwork, p RuntimeCPUPlacement) (fcRun, error) {
+	d.input = input
+	return d.fcDriver.Restore(ctx, id, input, disk, n, p)
 }
 
 func TestFCStartupVolumeDrives(t *testing.T) {
 	f, cycle, i := fcCycleFixture(t)
 	fcMust(t, f.Remove(t.Context(), i))
-	driver := &fcStagedDrives{fcDriver: cycle}
+	driver := &fcVolumeRestoreDriver{fcDriver: cycle}
 	f.driver = driver
-	ctx := WithVolumeDrives(t.Context(), []FCVolumeDrive{{VolumeID: "disk", HostPath: "relative"}})
-	_, err := f.Provision(ctx, i, core.Storage{})
-	var startup *StartupError
-	if !errors.Is(err, volumes.ErrInvalidInput) || !errors.As(err, &startup) || startup.NativeStarted() || driver.id != "" {
-		t.Fatalf("invalid drive reached native startup: %v", err)
+	drive := FCVolumeDrive{VolumeID: "disk", HostPath: "/images/disk"}
+	for _, tc := range []struct {
+		name, path string
+		slots      int
+		readOnly   bool
+	}{
+		{"invalid path", "relative", 1, false},
+		{"missing slots", drive.HostPath, 0, false},
+		{"read-only", drive.HostPath, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.validatedTemplate.VolumeSlots = tc.slots
+			ctx := WithVolumeDrives(t.Context(), []FCVolumeDrive{{VolumeID: "disk", HostPath: tc.path, ReadOnly: tc.readOnly}})
+			_, err := f.Provision(ctx, i, core.Storage{})
+			var startup *StartupError
+			if !errors.As(err, &startup) || startup.NativeStarted() || len(driver.input.VolumePaths) != 0 {
+				t.Fatalf("unsupported drive reached native startup: %v", err)
+			}
+		})
 	}
-
-	drive := FCVolumeDrive{VolumeID: "disk", HostPath: "/images/disk", ReadOnly: true}
-	ctx = WithVolumeDrives(t.Context(), []FCVolumeDrive{drive})
+	f.validatedTemplate.VolumeSlots = 2
+	ctx := WithVolumeDrives(t.Context(), []FCVolumeDrive{drive})
 	mounts := 0
 	next := f.w.client.Transport
 	f.w.client.Transport = suspensionTransport(func(r *http.Request) (*http.Response, error) {
@@ -49,29 +61,21 @@ func TestFCStartupVolumeDrives(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			if strings.Contains(string(body), "mount -o ro -- '/dev/vdb' '/workspace'") {
+			if strings.Contains(string(body), "mount -- '/dev/vdb' '/workspace'") {
 				mounts++
 			}
 		}
 		return next.RoundTrip(r)
 	})
 	f.SetGuestVolumeMounts(true)
-	_, err = f.Provision(ctx, i, core.Storage{})
+	_, err := f.Provision(ctx, i, core.Storage{})
 	fcMust(t, err)
-	drive.DriveID, drive.GuestDev, drive.MountPath = "vol0", "/dev/vdb", "/workspace"
-	if driver.id != i.ID || !reflect.DeepEqual(driver.drives, []FCVolumeDrive{drive}) || mounts != 1 {
-		t.Fatalf("startup drives = %q %+v, mounts = %d", driver.id, driver.drives, mounts)
+	if driver.input.VolumeSlots != 2 || !reflect.DeepEqual(driver.input.VolumePaths, []string{drive.HostPath}) || mounts != 1 {
+		t.Fatalf("startup drives = (%d, %v), mounts = %d", driver.input.VolumeSlots, driver.input.VolumePaths, mounts)
 	}
 	fcMust(t, f.Remove(t.Context(), i))
 
-	f.driver = cycle
 	f.SetGuestVolumeMounts(false)
-	resolver, err := DirectFCSocketResolver(t.TempDir())
-	fcMust(t, err)
-	serveFCBalloon(t, resolver, i.ID, fcBalloonSequence(t,
-		fcBalloonExchange{"PUT", "/drives/vol0", `{"drive_id":"vol0","path_on_host":"/images/disk","is_root_device":false,"is_read_only":true}`, 204, ""},
-	))
-	f.SetVolumeSocketResolver(resolver)
 	_, err = f.Provision(ctx, i, core.Storage{})
 	fcMust(t, err)
 	if mounts != 1 {
@@ -152,29 +156,25 @@ func TestVolumeDrivesContextCopies(t *testing.T) {
 	}
 }
 
-func TestConfigureFCVolumeDrivesWire(t *testing.T) {
-	resolver, err := DirectFCSocketResolver(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
+func TestFCSupportsVolumeDrives(t *testing.T) {
+	f, _, _ := fcCycleFixture(t)
+	f.template = f.w.config.TemplateDir
+	if f.SupportsVolumeDrives("legacy", 1, false) {
+		t.Fatal("legacy snapshot advertises volume slots")
 	}
-	serveFCBalloon(t, resolver, "vm", fcBalloonSequence(t,
-		fcBalloonExchange{method: http.MethodPut, path: "/drives/vol0", body: `{"drive_id":"vol0","path_on_host":"/images/one","is_root_device":false,"is_read_only":false}`, status: http.StatusNoContent},
-		fcBalloonExchange{method: http.MethodPut, path: "/drives/vol1", body: `{"drive_id":"vol1","path_on_host":"/images/two","is_root_device":false,"is_read_only":true}`, status: http.StatusBadRequest, response: `{"fault_message":"drive rejected"}`},
-	))
-	drives := []FCVolumeDrive{
-		{VolumeID: "one", HostPath: "/images/one", SizeBytes: 42, FenceToken: 5},
-		{VolumeID: "two", HostPath: "/images/two", MountPath: "/data", ReadOnly: true},
-		{VolumeID: "three", HostPath: "/images/three", MountPath: "/mnt"},
+	f.validatedTemplate.VolumeSlots = 1
+	if !f.SupportsVolumeDrives("legacy", 1, false) || f.SupportsVolumeDrives("legacy", 2, false) || f.SupportsVolumeDrives("legacy", 1, true) {
+		t.Fatal("single-template drive limits not enforced")
 	}
-	var apiErr *FCBalloonAPIError
-	err = ConfigureFCVolumeDrives(t.Context(), resolver, "vm", drives)
-	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest || apiErr.Path != "/drives/vol1" || apiErr.FaultMessage != "drive rejected" {
-		t.Fatalf("got %v, want the Firecracker error for vol1", err)
-	}
-	// The configured socket expects no further requests, including from invalid batches.
-	drives[2].GuestDev = "/dev/vda"
-	if err := ConfigureFCVolumeDrives(t.Context(), resolver, "vm", drives); !errors.Is(err, volumes.ErrInvalidInput) {
-		t.Fatalf("got %v, want ErrInvalidInput", err)
+	f.w.config.Templates = []TemplateConfig{{ID: "static"}}
+	static, dynamic := fcValidatedTemplate{manifest: f.validatedTemplate}, fcValidatedTemplate{manifest: f.validatedTemplate}
+	dynamic.manifest.VolumeSlots = 2
+	f.templates = map[string]fcValidatedTemplate{"static": static}
+	f.dynamicTemplates = map[string]fcValidatedTemplate{"dynamic": dynamic}
+	if f.SupportsVolumeDrives("unknown", 1, false) || f.SupportsVolumeDrives("static", 2, false) ||
+		!f.SupportsVolumeDrives("dynamic", 2, false) || f.SupportsVolumeDrives("dynamic", -1, false) ||
+		f.SupportsVolumeDrives("dynamic", 2, true) {
+		t.Fatal("registered template drive limits not enforced")
 	}
 }
 

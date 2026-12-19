@@ -114,13 +114,18 @@ func decodeCreateIntent(raw json.RawMessage) (createIntentRequest, error) {
 		!validCreateIntentScope(request.ClusterID, request.Owner) {
 		return request, errCreateIntentShape
 	}
-	spec, err := createIntentObject(values["spec"], "templateID", "storageBindingID", "timeout", "metadata", "envVars", "allow_internet_access", "network", "egress")
+	spec, err := createIntentObject(values["spec"], "templateID", "storageBindingID", "timeout", "volumes", "metadata", "envVars", "allow_internet_access", "network", "egress")
 	if err != nil || !createIntentRequired(spec, "templateID", &request.Spec.TemplateID) ||
 		!createIntentRequired(spec, "storageBindingID", &request.Spec.StorageBindingID) ||
 		!createIntentRequired(spec, "timeout", &request.Spec.TimeoutSeconds) ||
 		!identifier.MatchString(request.Spec.TemplateID) || !identifier.MatchString(request.Spec.StorageBindingID) ||
 		request.Spec.TimeoutSeconds < 1 || request.Spec.TimeoutSeconds > 86400 {
 		return request, errCreateIntentShape
+	}
+	if raw, ok := spec["volumes"]; ok {
+		if err := json.Unmarshal(raw, (*volumeAttachments)(&request.Spec.Volumes)); err != nil {
+			return request, errCreateIntentShape
+		}
 	}
 	request.Spec.Egress, err = decodeEgressFields(spec)
 	if err != nil {

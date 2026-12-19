@@ -468,7 +468,7 @@ Build and list Firecracker VM templates.
 
 Subcommands:
   template list
-  template build --out ABS_DIR [--preset NAME | --image IMAGE] [--id ID] [--with-s3fs] [--vcpus N] [--memory N] [--disk-size-mib N] [--dry-run]
+  template build --out ABS_DIR [--preset NAME | --image IMAGE] [--id ID] [--with-s3fs] [--vcpus N] [--memory N] [--disk-size-mib N] [--volume-slots N] [--balloon] [--dry-run]
 
 Options (build):
   --out ABS_DIR        New template output directory (required)
@@ -479,6 +479,8 @@ Options (build):
   --vcpus N            Template vCPUs 1..32 (default: 1)
   --memory N           Template memory MiB 128..1048576 (default: 512; code-interpreter: 1024)
   --disk-size-mib N    Raw rootfs size MiB (default: 1024; code-interpreter: 2048)
+  --volume-slots N     Writable volume slots captured in the snapshot (default: 0; max: 8)
+  --balloon            Capture a balloon device with OOM deflation and statistics enabled
   --dry-run            Validate inputs and print build plan without executing
 
 Examples:

@@ -32,15 +32,26 @@ func publishRangeCompanion(t *testing.T, a *Agent, receipt checkpointstore.Recei
 type rangeCheckpointEngine struct {
 	*checkpointModel
 	reader *checkpointstore.RangeChunkReader
+	take   bool
+	pager  *worker.RangeChunkUFFDBacking
 }
 
 func (e *rangeCheckpointEngine) RestoreCheckpoint(ctx context.Context, i core.Instance, storage core.Storage, snapshot core.Snapshot, runtime checkpointstore.RuntimeIdentity) (core.LifecycleResult, error) {
-	e.reader = worker.RemoteRangeReaderFromContext(ctx)
+	if e.take {
+		e.reader = worker.TakeRemoteRangeReader(ctx)
+		pager, err := worker.NewRangeChunkUFFDBacking(ctx, e.reader, nil, false)
+		if err != nil {
+			return core.LifecycleResult{}, err
+		}
+		e.pager = pager
+	} else {
+		e.reader = worker.RemoteRangeReaderFromContext(ctx)
+	}
 	return e.checkpointModel.RestoreCheckpoint(ctx, i, storage, snapshot, runtime)
 }
 
 func TestAgentRangeCheckpointRestoreAndLegacyFallback(t *testing.T) {
-	for _, mode := range []string{"range", "disabled", "missing", "corrupt", "restore-error"} {
+	for _, mode := range []string{"range", "disabled", "missing", "corrupt", "restore-error", "retained-error"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			store := checkpointS3(t)
@@ -49,16 +60,28 @@ func TestAgentRangeCheckpointRestoreAndLegacyFallback(t *testing.T) {
 			target, model := checkpointHarness(t, store, "range-target")
 			target.stop()
 			target.cfg.EnableRangeUFFDRestore = mode != "disabled"
-			e := &rangeCheckpointEngine{checkpointModel: model}
+			e := &rangeCheckpointEngine{checkpointModel: model, take: mode == "retained-error"}
 			s := startRemoteSuspensionHarness(t, target, e, true)
 			if mode != "missing" {
 				publishRangeCompanion(t, target.agent, receipt, mode == "corrupt")
 			}
-			if mode == "restore-error" {
+			switch mode {
+			case "restore-error":
 				e.restoreErr = startupDisposition{clean: true}
+			case "retained-error":
+				e.restoreErr = startupDisposition{started: true, stage: "vmm restore"}
 			}
 			i, err := s.RestoreCheckpoint(ctx, receipt, target.request())
-			if mode == "restore-error" {
+			if mode == "retained-error" {
+				if err == nil || e.pager == nil {
+					t.Fatalf("expected ambiguous startup with pager custody: %v", err)
+				}
+				t.Cleanup(func() { mustOK(t, e.pager.Close()) })
+				if _, err := e.reader.ReadChunk(ctx, 0); err != nil {
+					t.Fatalf("ambiguous startup closed the active pager's range reader: %v", err)
+				}
+				mustOK(t, e.pager.Close())
+			} else if mode == "restore-error" {
 				if err == nil || e.reader == nil {
 					t.Fatal("expected failed range-backed startup")
 				}
@@ -90,6 +113,8 @@ type rangeSuspensionEngine struct {
 	reader *checkpointstore.RangeChunkReader
 	drives []worker.FCVolumeDrive
 }
+
+func (*rangeSuspensionEngine) SupportsVolumeDrives(string, int, bool) bool { return true }
 
 func (e *rangeSuspensionEngine) RestoreSuspendedCheckpoint(ctx context.Context, i core.Instance, s core.Storage, snap core.Snapshot, runtime checkpointstore.RuntimeIdentity, op worker.SuspensionIntent) error {
 	e.reader = worker.RemoteRangeReaderFromContext(ctx)

@@ -10,7 +10,7 @@ import (
 
 // The companion supplies RAM only. The verified archive import still owns
 // the VM state, disk, and graph fence; legacy archives use its RAM as well.
-func (a *Agent) tryOpenRemoteRangeReader(ctx context.Context, receipt checkpointstore.Receipt) (context.Context, *checkpointstore.RangeChunkReader, error) {
+func (a *Agent) tryOpenRemoteRangeReader(ctx context.Context, receipt checkpointstore.Receipt) (context.Context, *worker.RemoteRangeReaderHolder, error) {
 	if !a.cfg.EnableRangeUFFDRestore || a.checkpoints == nil {
 		return ctx, nil, nil
 	}
@@ -25,10 +25,12 @@ func (a *Agent) tryOpenRemoteRangeReader(ctx context.Context, receipt checkpoint
 		r.Close()
 		return ctx, nil, nil
 	}
-	return worker.WithRemoteRangeReader(ctx, r), r, nil
+	ctx, holder := worker.BindRemoteRangeReader(ctx, r)
+	return ctx, holder, nil
 }
 
-func (a *Agent) finishRangeRestore(id string, reader *checkpointstore.RangeChunkReader, err error) {
+func (a *Agent) finishRangeRestore(id string, holder *worker.RemoteRangeReaderHolder, err error) {
+	reader := holder.Take()
 	if reader == nil {
 		return
 	}
@@ -36,8 +38,7 @@ func (a *Agent) finishRangeRestore(id string, reader *checkpointstore.RangeChunk
 		reader.Close()
 		return
 	}
-	// The UFFD backing closes its reader too. Close is idempotent; retain
-	// custody for engines that did not select UFFD at startup.
+	// Retain custody only for engines that did not take the reader.
 	a.rangeReaders.Store(id, reader)
 }
 

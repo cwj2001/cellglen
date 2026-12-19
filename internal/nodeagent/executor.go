@@ -27,7 +27,8 @@ func (a *Agent) loadAuthority(ctx context.Context) error {
 		}
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return errors.New("node policy unavailable")
-	} else {
+	}
+	if a.policy.TieredDemotion == nil {
 		a.policy.TieredDemotion = a.cfg.TieredDemotion
 	}
 	demoter, err := a.newDemoter(a.policy.TieredDemotion)
@@ -268,7 +269,7 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			a.mu.Unlock()
 			return refused("volumes_unavailable")
 		}
-		if _, err := volumeMounts(q.Create.Volumes); err != nil {
+		if _, err := ValidateVolumeMounts(q.Create.Volumes); err != nil {
 			a.mu.Unlock()
 			return refused("invalid_request")
 		}
@@ -551,6 +552,19 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			if a.active[s.ID] {
 				a.mu.Unlock()
 				return pending()
+			}
+		}
+		if len(req.Volumes) > 0 {
+			driver, ok := a.engine.(interface {
+				SupportsVolumeDrives(templateID string, count int, readOnly bool) bool
+			})
+			var readOnly bool
+			for _, mount := range req.Volumes {
+				readOnly = readOnly || mount.ReadOnly
+			}
+			if !ok || !driver.SupportsVolumeDrives(req.TemplateID, len(req.Volumes), readOnly) {
+				a.mu.Unlock()
+				return refused("volumes_unavailable")
 			}
 		}
 		var ok bool
@@ -1168,6 +1182,9 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 		if f, ok := a.engine.(suspensionWitnessBackend); ok && err == nil {
 			err = f.ForgetSuspension(run, i)
 		}
+		if err == nil {
+			err = a.releaseCheckpointPin(run, i.ID)
+		}
 	case "removeSnapshot":
 		if imported != nil {
 			if backend, ok := a.engine.(checkpointBackend); ok {
@@ -1220,6 +1237,12 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 				out.CleanupConfirmed, out.Pending = false, true
 			}
 		}
+	}
+	if imported != nil && q.Operation == "restore" && out.CleanupConfirmed && a.releaseCheckpointPin(run, i.ID) != nil {
+		a.mu.Lock()
+		a.queueCancellation(i.ID, "instance")
+		a.mu.Unlock()
+		out.CleanupConfirmed, out.Pending = false, true
 	}
 	if removing && err != nil {
 		out.Pending = true

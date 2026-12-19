@@ -198,6 +198,68 @@ func TestAgentStepRequiresControllerAndSurvivesOwnershipReopen(t *testing.T) {
 	}
 }
 
+func TestRewindRetryAfterReplacementFailure(t *testing.T) {
+	h := protocolHarness(t)
+	ctx := t.Context()
+	i, err := h.agent.Create(ctx, h.request())
+	mustOK(t, err)
+	id := rewindIdentity(i)
+	_, err = h.agent.rewind.CaptureStep(ctx, CaptureStepRequest{Identity: id, Step: "retry"})
+	mustOK(t, err)
+	// The engine rejects mismatched storage only at Provision, after Remove.
+	h.engine.storage.CredentialsFile = "unavailable"
+	_, err = h.agent.rewind.Rewind(ctx, RewindRequest{Identity: id, Step: "retry"})
+	if err == nil {
+		t.Fatal("replacement failure not surfaced")
+	}
+	live, err := h.engine.IsRunning(ctx, i)
+	mustOK(t, err)
+	if live {
+		t.Fatal("failed replacement left the source running")
+	}
+	h.stop()
+	h.engine.storage = h.cfg.StorageBindings[0].Storage
+	h.start()
+	pending, err := h.client.Instance(ctx, i.ID)
+	if err == nil || pending.State != "rewind-pending" {
+		t.Fatalf("lost rewind transition: %q, %v", pending.State, err)
+	}
+	resp, err := h.client.http.Post(h.server.URL+"/v1/sandboxes/"+i.ID+"/rewind", "application/json", strings.NewReader(`{"step":"retry"}`))
+	mustOK(t, err)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("retry status: %d", resp.StatusCode)
+	}
+	current, err := h.client.Instance(ctx, i.ID)
+	mustOK(t, err)
+	if current.State != "running" || !rewindIdentity(current).Equal(id) {
+		t.Fatal("retry changed identity or failed to publish readiness")
+	}
+	mustOK(t, h.agent.Remove(ctx, i.ID))
+}
+
+func TestRewindCaptureIntentSurvivesCrash(t *testing.T) {
+	h := protocolHarness(t)
+	ctx := t.Context()
+	i, err := h.agent.Create(ctx, h.request())
+	mustOK(t, err)
+	snapID, err := h.agent.newID(true)
+	mustOK(t, err)
+	// Native publication made it to disk, but not the capture acknowledgement.
+	_, err = h.agent.journal.db.Exec("INSERT INTO authority VALUES(?, '')", "step:"+i.ID+":"+snapID)
+	mustOK(t, err)
+	_, err = h.engine.Capture(ctx, i, snapID)
+	mustOK(t, err)
+	h.stop()
+	h.start()
+	refs, err := h.engine.SnapshotRefs(ctx)
+	mustOK(t, err)
+	if len(refs) != 0 {
+		t.Fatalf("uncommitted native step survived recovery: %v", refs)
+	}
+	mustOK(t, h.agent.Remove(ctx, i.ID))
+}
+
 type nativeStepEngine struct {
 	*stateEngine
 	captured, restored string

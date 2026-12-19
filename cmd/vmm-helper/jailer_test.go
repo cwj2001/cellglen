@@ -356,7 +356,7 @@ func TestJailerProcess(t *testing.T) {
 			value  byte
 			reason string
 		}{
-			{0, 'X', "invalid request header"}, {4, 2, "invalid request header"}, {5, 4, "invalid request header"},
+			{0, 'X', "invalid request header"}, {4, 2, "invalid request header"}, {5, 8, "invalid request header"},
 			{7, 0, "invalid request lengths"}, {7, 65, "invalid request lengths"}, {8, 1, "invalid request lengths"},
 			{64, '/', "invalid jail id"}, {65, 0, "invalid jail id"}, {64 + len(testJailSpec().ID), 'x', "invalid jail path"},
 			{len(valid) - 1, 0, "invalid jail path"}, {39, 0, "invalid restore descriptors"}, {43, 0, "invalid restore descriptors"},
@@ -396,7 +396,7 @@ func TestJailerExecve(t *testing.T) {
 		t.Fatalf("build execve probe: %v\n%s", err, out)
 	}
 
-	for _, mode := range []string{"cold", "file", "uffd"} {
+	for _, mode := range []string{"cold", "file", "uffd", "volumes"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := shortSocketDir(t)
 			s := jailSpec{ID: mode, UID: 12345, RootPath: filepath.Join(dir, "root"), UFFD: mode == "uffd"}
@@ -438,6 +438,11 @@ func TestJailerExecve(t *testing.T) {
 				} else {
 					s.Backend = mount(marker("memory"), true)
 				}
+			}
+			if mode == "volumes" {
+				s.Placeholders[0] = mount(marker("placeholder0"), false)
+				s.Placeholders[1] = mount(marker("placeholder1"), false)
+				s.VolumeImages[0] = mount(marker("attached"), false)
 			}
 			netns, err := os.Open("/proc/self/ns/net")
 			uffdMust(t, err)

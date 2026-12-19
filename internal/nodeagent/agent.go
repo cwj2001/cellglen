@@ -282,11 +282,15 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (*
 	}
 	if c.Volumes != nil {
 		err = a.openVolumeManager(startup, *c.Volumes)
+		if err == nil {
+			err = a.recoverVolumes(startup)
+		}
 	}
 	if err == nil {
 		err = a.recoverAuthority(startup)
 	}
 	if err != nil {
+		_ = a.closeVolumeStages()
 		if a.volumeStore != nil {
 			a.volumeStore.Close()
 		}
@@ -691,8 +695,9 @@ func (a *Agent) Close() error {
 			a.heartbeatTransport.CloseIdleConnections()
 		}
 		a.guestTransport.CloseIdleConnections()
+		a.closeErr = a.closeVolumeStages()
 		if a.volumeStore != nil {
-			a.closeErr = a.volumeStore.Close()
+			a.closeErr = errors.Join(a.closeErr, a.volumeStore.Close())
 		}
 		a.closeErr = errors.Join(a.closeErr, a.journal.close())
 	})

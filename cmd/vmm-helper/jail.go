@@ -21,6 +21,7 @@ type jailSpec struct {
 	ID, RootPath                                                string
 	Root, Out, Disk, Binary, Kernel, Backend, State, NetNS, UID int
 	Devices                                                     [4]int
+	Placeholders, VolumeImages                                  [firecracker.MaxVolumeSlots]int
 	UFFD                                                        bool
 }
 
@@ -135,6 +136,26 @@ func enterJail(s jailSpec) error {
 	}{{s.Devices[0], "dev/kvm"}, {s.Devices[1], "dev/net/tun"}, {s.Devices[2], "dev/null"}, {s.Devices[3], "dev/urandom"}, {s.Binary, "firecracker"}, {s.Kernel, "kernel"}, {s.Disk, "rootfs.ext4"}} {
 		if err := mountJailFile(root, e.source, e.name); err != nil {
 			return err
+		}
+	}
+	if s.Placeholders[0] != 0 {
+		for _, dir := range []string{"volumes", "attachments"} {
+			if err := unix.Mkdirat(rootFD, dir, 0755); err != nil {
+				return err
+			}
+		}
+		for i, source := range s.Placeholders {
+			if source == 0 {
+				break
+			}
+			if err := mountJailFile(root, source, firecracker.JailVolumePlaceholder(i)[1:]); err != nil {
+				return err
+			}
+			if image := s.VolumeImages[i]; image != 0 {
+				if err := mountJailFile(root, image, firecracker.JailVolumeImage(i)[1:]); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	out, err := mkdir(root, "out", 0700, 0, 0)

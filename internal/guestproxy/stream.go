@@ -261,7 +261,7 @@ func BindStreamIO(w http.ResponseWriter, r *http.Request) (*http.Request, func()
 }
 
 // BindUpgradeWriter keeps a hijacked downstream socket within the original
-// stream's revocation scope. Only WebSocket requests need this wrapper.
+// stream's revocation scope and preserves the upgrade's stream semantics.
 func BindUpgradeWriter(ctx context.Context, w http.ResponseWriter) http.ResponseWriter {
 	s, ok := ctx.Value(streamIOKey{}).(*streamIO)
 	if !ok {
@@ -276,13 +276,17 @@ type upgradeResponseWriter struct {
 	done   <-chan struct{}
 }
 
-// ReverseProxy waits for the opposite copy after a successful CloseWrite.
-// WebSockets have no independent half-streams: hide CloseWrite on both ends
-// so even clean EOF makes the proxy close the whole tunnel.
 type halfCloseStream interface {
 	io.ReadWriteCloser
 	CloseWrite() error
 }
+
+type halfCloseConn struct {
+	net.Conn
+	halfCloser halfCloseStream
+}
+
+func (c *halfCloseConn) CloseWrite() error { return c.halfCloser.CloseWrite() }
 
 func (u *upgradeResponseWriter) Unwrap() http.ResponseWriter { return u.ResponseWriter }
 
@@ -301,12 +305,13 @@ func (u *upgradeResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	s.hijacked, s.hijackedConn = true, conn
 	peer := s.upgradePeer
 	s.mu.Unlock()
-	if s.tcp != nil && s.tcp.target != nil {
+	tcp := s.tcp != nil
+	if tcp && s.tcp.target != nil {
 		// ServeTCPTunnel handles buffered input, FINs and interruption itself.
 		return conn, rw, nil
 	}
 
-	watched := watchUpgrade(conn, peer, u.done)
+	watched := watchUpgrade(conn, peer, u.done, tcp)
 	if rw == nil {
 		rw = &bufio.ReadWriter{}
 	}
@@ -334,6 +339,13 @@ func (u *upgradeResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	} else if rw.Reader.Buffered() != 0 {
 		// ReverseProxy reads the tunnel from conn, not rw.Reader.
 		watched = &bufferedUpgradeConn{Conn: watched, reader: rw.Reader}
+	}
+	if tcp {
+		if _, preserved := watched.(halfCloseStream); !preserved {
+			if halfCloser, ok := conn.(halfCloseStream); ok {
+				watched = &halfCloseConn{Conn: watched, halfCloser: halfCloser}
+			}
+		}
 	}
 	return watched, rw, nil
 }
@@ -406,9 +418,12 @@ func PrepareStreamResponse(ctx context.Context, w http.ResponseWriter, response 
 		return
 	}
 	if response != nil && response.StatusCode == http.StatusSwitchingProtocols {
-		// Preserve the duplex body and upgrade framing, but not CloseWrite.
-		if body, ok := response.Body.(halfCloseStream); ok {
-			response.Body = struct{ io.ReadWriteCloser }{body}
+		if s.tcp == nil {
+			// WebSocket EOF must close the whole tunnel. For TCP, let
+			// ReverseProxy send a FIN and wait for the opposite copy.
+			if body, ok := response.Body.(halfCloseStream); ok {
+				response.Body = struct{ io.ReadWriteCloser }{body}
+			}
 		}
 		if s.input != nil {
 			s.input.stop()

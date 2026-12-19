@@ -1,7 +1,9 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
@@ -9,12 +11,29 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/volumes"
 )
 
 // VolumesConfig enables the controller's local SQLite catalog and ext4 images.
 type VolumesConfig struct {
 	Enabled bool `json:"enabled"`
+}
+
+type volumeAttachments []nodeagent.VolumeAttachmentRequest
+
+func (v *volumeAttachments) UnmarshalJSON(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var specs []nodeagent.VolumeAttachmentRequest
+	if err := dec.Decode(&specs); err != nil {
+		return err
+	}
+	if _, err := nodeagent.ValidateVolumeMounts(specs); err != nil {
+		return err
+	}
+	*v = specs
+	return nil
 }
 
 type volumeAPI struct {

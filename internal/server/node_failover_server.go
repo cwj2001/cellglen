@@ -242,7 +242,7 @@ func (a *serverFailover) RestoreSandbox(ctx context.Context, req RelocationResto
 	if !ok || template != sb.TemplateID || !matchesPublication(tpl, manifest) {
 		return RelocationResult{}, ErrNoHealthyTarget
 	}
-	command := nodeagent.CreateRequest{ID: id, OperationID: id, TemplateID: template, TemplateManifestSHA256: tpl.ManifestSHA256, TimeoutSeconds: a.cfg.DefaultTimeoutSeconds}
+	command := nodeagent.CreateRequest{ID: id, OperationID: id, TemplateID: template, TemplateManifestSHA256: tpl.ManifestSHA256, TimeoutSeconds: a.cfg.DefaultTimeoutSeconds, AdoptCheckpointPin: true}
 	if manifest == "" {
 		command.CheckpointAdmission = nodeagent.CheckpointStaticOnly
 	}

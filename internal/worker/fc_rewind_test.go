@@ -69,6 +69,24 @@ func TestFCStepRewindPreservesIdentityAndEarlierDirtyPages(t *testing.T) {
 	fcMust(t, f.PauseResident(ctx, i, SuspensionIntent{Origin: "ready", FreezeKey: "pause", OperationKey: "pause"}))
 }
 
+func TestFCStepRewindRetriesWithoutLiveSource(t *testing.T) {
+	ctx := t.Context()
+	f, d, i := fcCycleFixture(t)
+	snap := fcCycleSnapshot(i, "retry")
+	d.setPage(1, 0x21)
+	_, _, err := f.CaptureStepInPlace(ctx, i, snap.ID)
+	fcMust(t, err)
+	d.restoreErr = errors.New("replacement unavailable")
+	if err := f.RestoreStepInPlace(ctx, i, core.Storage{}, snap); err == nil || d.process != nil {
+		t.Fatalf("expected failed replacement with no resident VM: %v", err)
+	}
+	d.restoreErr = nil
+	fcMust(t, f.RestoreStepInPlace(ctx, i, core.Storage{}, snap))
+	if d.process == nil || d.ram[fcSparsePageSize] != 0x21 {
+		t.Fatal("retry failed to restore captured RAM")
+	}
+}
+
 func TestFCStepRewindRefusesInvalidCaptureBeforeRemoval(t *testing.T) {
 	ctx := t.Context()
 	f, d, i := fcCycleFixture(t)

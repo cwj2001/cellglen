@@ -149,6 +149,7 @@ func (b *FirecrackerBuilder) Build(ctx context.Context, req BuildRequest, logf f
 	o := buildOptions(req)
 	o.Helper, o.Envd, o.Source = cfg.Helper, cfg.Envd, cfg.Source
 	o.ContainerRuntime, o.Slot, o.Group = cfg.ContainerRuntime, slot, cfg.Group
+	o.VolumeSlots, o.Balloon = cfg.VolumeSlots, cfg.Balloon
 	o.Stdout, o.Stderr = &stdout, &stderr
 	if err := fctemplate.Build(ctx, o); err != nil {
 		return BuildArtifact{}, err

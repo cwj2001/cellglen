@@ -604,11 +604,19 @@ func (h *UFFDHandler) stop() {
 	if !h.closing.Swap(true) {
 		p := h.poller
 		p.mu.Lock()
-		if l := p.sessions[h.id]; l != nil {
+		l := p.sessions[h.id]
+		if l != nil {
 			p.waiting[l] = struct{}{}
 			p.signal()
 		}
 		p.mu.Unlock()
+		if l != nil {
+			// The poller may be inside ReadAt and unable to finish teardown.
+			// Cancellation must be safe concurrently with I/O and Close.
+			if backing, ok := l.backing.(interface{ CancelReads() }); ok {
+				backing.CancelReads()
+			}
+		}
 	}
 }
 
@@ -1158,6 +1166,9 @@ func (l *uffdSession) drain() error {
 		case UFFD_EVENT_PAGEFAULT:
 			l.stats.faults.Add(1)
 			if err := l.fault(msg.pagefaultAddress()); err != nil {
+				if l.closing.Load() {
+					return errUFFDStopped
+				}
 				return err
 			}
 		case UFFD_EVENT_REMOVE, UFFD_EVENT_UNMAP:

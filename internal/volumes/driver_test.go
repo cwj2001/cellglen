@@ -389,6 +389,46 @@ func TestObjectSplitBrainCAS(t *testing.T) {
 	}
 }
 
+type interruptedPublicationClient struct {
+	*MemoryObjectClient
+	loseResponseFor string
+}
+
+func (c *interruptedPublicationClient) PutObject(ctx context.Context, key string, r io.Reader, size int64, opts PutOptions) (ObjectInfo, error) {
+	info, err := c.MemoryObjectClient.PutObject(ctx, key, r, size, opts)
+	if err == nil && key == c.loseResponseFor {
+		c.loseResponseFor = ""
+		return ObjectInfo{}, io.ErrUnexpectedEOF
+	}
+	return info, err
+}
+
+func TestObjectRetryAfterInterruptedPublication(t *testing.T) {
+	ctx := t.Context()
+	c := &interruptedPublicationClient{MemoryObjectClient: NewMemoryObjectClient()}
+	d := objectForTest(t, c)
+	v := testImage()
+	requireOK(t, d.Provision(ctx, v))
+	stage := stageImage(t, d, v, 1)
+	writeBlock(t, stage, 0, "durable-retry")
+
+	c.loseResponseFor = manifestKey(testPrefix, 1, 2)
+	requireError(t, d.SyncAndRelease(ctx, stage), io.ErrUnexpectedEOF)
+	checkBlock(t, stage, 0, "durable-retry")
+	c.loseResponseFor = testPrefix + "head.json"
+	requireError(t, d.SyncAndRelease(ctx, stage), io.ErrUnexpectedEOF)
+	checkBlock(t, stage, 0, "durable-retry")
+
+	requireOK(t, d.SyncAndRelease(ctx, stage))
+	_, err := os.Stat(stage.HostPath)
+	requireError(t, err, os.ErrNotExist)
+	fresh := stageImage(t, d, v, 1)
+	if fresh.Generation != 2 {
+		t.Fatalf("retry published generation %d, want one commit", fresh.Generation)
+	}
+	checkBlock(t, fresh, 0, "durable-retry")
+}
+
 func TestObjectSameFenceLostUpdate(t *testing.T) {
 	ctx := t.Context()
 	d := objectForTest(t, NewMemoryObjectClient())
