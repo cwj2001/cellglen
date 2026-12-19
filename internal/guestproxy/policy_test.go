@@ -1,10 +1,14 @@
 package guestproxy
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/cwj2001/cellglen/internal/core"
 )
 
 func request(method, pathname string) *http.Request {
@@ -174,7 +178,7 @@ func TestApplicationPathsAndAuthorizationRemainOpaque(t *testing.T) {
 }
 
 func TestInspectRejectsNoncanonicalSelectorsAndTunnels(t *testing.T) {
-	for _, port := range []string{"0", "65536", "-1", "+80", "080", " 80", "80 ", "8e1", "80,80", ""} {
+	for _, port := range []string{"0", "65536", "99999", "100000", "18446744073709551617", "-1", "+80", "080", " 80", "80 ", "8e1", "80,80", "1\x00", "９", ""} {
 		r := request(http.MethodGet, "/health")
 		r.Header.Set("E2b-Sandbox-Port", port)
 		if _, err := Inspect(r, "/health"); err == nil {
@@ -203,9 +207,192 @@ func TestHasSelectionIncludesEmptyAndPartialCredentials(t *testing.T) {
 		t.Fatal("ordinary health request selected guest dispatch")
 	}
 	for _, key := range []string{"E2b-Sandbox-Id", "E2b-Sandbox-Port", "X-Access-Token"} {
-		r.Header = http.Header{key: {""}}
-		if !HasSelection(r) {
-			t.Fatalf("empty selector escaped guest dispatch: %s", key)
+		for _, spelling := range []string{key, strings.ToUpper(key), strings.ToLower(key)} {
+			r.Header = http.Header{spelling: {""}}
+			if !HasSelection(r) {
+				t.Fatalf("empty selector escaped guest dispatch: %s", spelling)
+			}
 		}
 	}
+}
+
+func TestInspectSelectorBoundaries(t *testing.T) {
+	r := request(http.MethodGet, "/health")
+	for _, id := range []string{"0", "aZ09_.-", "A" + strings.Repeat(".", 63)} {
+		r.Header.Set("E2b-Sandbox-Id", id)
+		for _, port := range []int{1, 9, 10, 8080, core.EnvdPort, 65535} {
+			r.Header.Set("E2b-Sandbox-Port", strconv.Itoa(port))
+			got, err := Inspect(r, "/health")
+			if err != nil || got.ID != id || got.GuestPort != port {
+				t.Fatalf("valid selector %q:%d changed or refused: %v", id, port, err)
+			}
+		}
+	}
+	for _, id := range []string{"", "-a", "_a", ".a", "ab/c", "a b", "a\n", "a\x00", "é", "a\xff", strings.Repeat("a", 65)} {
+		r.Header.Set("E2b-Sandbox-Id", id)
+		if _, err := Inspect(r, "/health"); err == nil || err.Status != http.StatusUnauthorized {
+			t.Errorf("invalid identifier %q: %v", id, err)
+		}
+	}
+}
+
+func TestInspectWithTarget(t *testing.T) {
+	const id, token = "sbx-1", "pinned-token"
+	r := request(http.MethodPost, "/")
+	r.Header.Add("X-Access-Token", "not-authoritative")
+	r.Header.Set("Connection", "keep-alive, , upgrade-insecure-requests")
+	r.SetBasicAuth("user", "")
+	for _, path := range []string{"/files", "//files", "files", "/tmp/../%2566iles"} {
+		got, err := InspectWithTarget(r, id, token, core.EnvdPort, path)
+		if err != nil || got != (Request{ID: id, Token: token, GuestPort: core.EnvdPort, Path: "/files"}) {
+			t.Errorf("envd path %q: %+v, %v", path, got, err)
+		}
+	}
+	for _, path := range []string{"/process.Process/Start", "/filesystem.Filesystem/ListDir"} {
+		got, err := InspectWithTarget(&http.Request{Method: http.MethodPost}, id, token, core.EnvdPort, path)
+		if err != nil || got.Path != path {
+			t.Errorf("headerless RPC %q: %+v, %v", path, got, err)
+		}
+	}
+	r.Header.Set("Authorization", "Bearer application")
+	const escaped = "/api%2Fv1//%252e"
+	got, err := InspectWithTarget(r, id, token, 8080, escaped)
+	if err != nil || got != (Request{ID: id, Token: token, GuestPort: 8080, Path: "/api/v1//%2e", RawPath: escaped}) {
+		t.Fatalf("application selection: %+v, %v", got, err)
+	}
+	if r.Header.Get("Authorization") != "Bearer application" || len(r.Header["X-Access-Token"]) != 2 {
+		t.Fatal("inspection modified the input headers")
+	}
+}
+
+func TestInspectWithTargetRefusals(t *testing.T) {
+	const id, token, envd = "sbx-1", "pinned-token", core.EnvdPort
+	for _, tc := range []struct {
+		name, method, path string
+		id, token          string
+		port               int
+		header             http.Header
+		status             int
+	}{
+		{"connect", "CONNECT", "/files", id, token, envd, nil, 403},
+		{"upgrade", "GET", "/", id, token, 8080, http.Header{"Upgrade": {""}}, 403},
+		{"connection", "GET", "/files", id, token, envd, http.Header{"Connection": {"keep-alive", "close,, \tUpGrAdE ,other"}}, 403},
+		{"identifier", "GET", "/files", "a/b", token, envd, nil, 401},
+		{"token", "GET", "/", id, "", 8080, nil, 401},
+		{"zero-port", "GET", "/", id, token, 0, nil, 403},
+		{"negative-port", "GET", "/", id, token, -1, nil, 403},
+		{"large-port", "GET", "/", id, token, 65536, nil, 403},
+		{"application-relative", "GET", "api", id, token, 8080, nil, 400},
+		{"application-escape", "GET", "/bad%", id, token, 8080, nil, 400},
+		{"envd-escape", "GET", "/bad%", id, token, envd, nil, 403},
+		{"envd-private", "GET", "/files/%252e%252e/init", id, token, envd, nil, 403},
+		{"envd-method", "POST", "/health", id, token, envd, nil, 403},
+		{"envd-user", "GET", "/files", id, token, envd, http.Header{"Authorization": {"Bearer app"}}, 400},
+		{"envd-password", "GET", "/files", id, token, envd, http.Header{"Authorization": {"Basic dXNlcjpwdw=="}}, 400},
+		{"envd-duplicate", "GET", "/files", id, token, envd, http.Header{"Authorization": {"Basic dXNlcjo=", "Basic dXNlcjo="}}, 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &http.Request{Method: tc.method, Header: tc.header}
+			got, err := InspectWithTarget(r, tc.id, tc.token, tc.port, tc.path)
+			if err == nil || err.Status != tc.status || got != (Request{}) {
+				t.Fatalf("wanted refusal %d without a selection, got %+v, %v", tc.status, got, err)
+			}
+		})
+	}
+}
+
+func TestValidatedOutboundBinding(t *testing.T) {
+	const escaped = "/api%2Fv1"
+	in := request(http.MethodGet, "/api/v1")
+	in.Header.Set("E2b-Sandbox-Port", "8080")
+	v, err := InspectValidated(in, escaped)
+	want := Request{ID: "sbx-owned", Token: "current-token", GuestPort: 8080, Path: "/api/v1", RawPath: escaped}
+	if err != nil || v.Request() != want {
+		t.Fatalf("unexpected validation: %+v, %v", v.Request(), err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*http.Request, *Request)
+	}{
+		{"with-context", nil},
+		{"cloned-url", func(r *http.Request, _ *Request) { r.URL = r.Clone(r.Context()).URL }},
+		{"missing-url", func(r *http.Request, _ *Request) { r.URL = nil }},
+		{"path", func(r *http.Request, _ *Request) { r.URL.Path = "/other" }},
+		{"raw-path", func(r *http.Request, _ *Request) { r.URL.RawPath = "/api%2fv1" }},
+		{"method", func(r *http.Request, _ *Request) { r.Method = http.MethodConnect }},
+		{"id", func(_ *http.Request, target *Request) { target.ID = "sbx-other" }},
+		{"token", func(_ *http.Request, target *Request) { target.Token = "changed-token" }},
+		{"port", func(_ *http.Request, target *Request) { target.GuestPort = core.EnvdPort }},
+		{"upgrade", func(r *http.Request, _ *Request) { r.Header.Set("Upgrade", "websocket") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := in.Clone(in.Context())
+			out.URL.RawPath = escaped
+			b := NewOutboundBinding(v)
+			b.Bind(out)
+			value, ok := b.ContextValue(outboundBindingKey{})
+			if !ok || value != &b {
+				t.Fatal("missing outbound binding")
+			}
+			if _, ok := b.ContextValue(struct{}{}); ok {
+				t.Fatal("binding claimed an unrelated context key")
+			}
+			// Like ReverseProxy's trace installation, change only the request shell.
+			r := out.WithContext(context.WithValue(out.Context(), outboundBindingKey{}, value))
+			target := v.Request()
+			if tc.change != nil {
+				tc.change(r, &target)
+			}
+			got, matched := MatchValidatedOutbound(r, target.ID, target.Token, target.GuestPort)
+			if tc.change == nil {
+				if !matched || got != want {
+					t.Fatalf("valid handoff lost: %+v, matched=%v", got, matched)
+				}
+			} else if matched || got != (Request{}) {
+				t.Fatal("changed outbound request retained its validation")
+			}
+		})
+	}
+}
+
+func TestValidatedOutboundRejectsUnboundOrForgedRequests(t *testing.T) {
+	r := request(http.MethodGet, "/files")
+	v, err := InspectValidated(r, "/files")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := v.Request()
+	reject := func(b *OutboundBinding) {
+		t.Helper()
+		ctx := context.WithValue(r.Context(), outboundBindingKey{}, b)
+		if _, ok := MatchValidatedOutbound(r.WithContext(ctx), want.ID, want.Token, want.GuestPort); ok {
+			t.Fatal("unverified or unbound request matched")
+		}
+	}
+	reject(nil)
+	reject(&OutboundBinding{req: want, method: r.Method, boundURL: r.URL})
+	failed, problem := InspectValidated(r, "/init")
+	if problem == nil {
+		t.Fatal("private route validated")
+	}
+	for _, invalid := range []ValidatedRequest{{}, failed} {
+		b := NewOutboundBinding(invalid)
+		b.Bind(r)
+		if _, ok := b.ContextValue(outboundBindingKey{}); ok {
+			t.Fatal("unverified request published a binding")
+		}
+		reject(&b)
+	}
+	b := NewOutboundBinding(v)
+	b.Bind(nil)
+	b.Bind(&http.Request{})
+	reject(&b)
+	r.URL.Path = "/init"
+	b.Bind(r)
+	r.URL.Path = want.Path
+	reject(&b)
+	r.URL.RawPath = "/%66iles"
+	b.Bind(r)
+	r.URL.RawPath = want.RawPath
+	reject(&b)
 }

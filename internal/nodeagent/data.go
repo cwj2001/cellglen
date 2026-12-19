@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/textproto"
 	"net/url"
 	"os"
 	"strconv"
@@ -203,17 +204,27 @@ func (t *localDataTransport) registerStream(ctx context.Context, selected guestp
 	}
 }
 
+var strippedLocalDataHeaders = [...]string{
+	textproto.CanonicalMIMEHeaderKey(HeaderNodeID),
+	textproto.CanonicalMIMEHeaderKey(HeaderIncarnation),
+	textproto.CanonicalMIMEHeaderKey(HeaderGeneration),
+	textproto.CanonicalMIMEHeaderKey(HeaderClusterID),
+	textproto.CanonicalMIMEHeaderKey("X-API-KEY"),
+	textproto.CanonicalMIMEHeaderKey("E2b-Sandbox-Id"),
+	textproto.CanonicalMIMEHeaderKey("E2b-Sandbox-Port"),
+}
+
 func (t *localDataTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r.URL.Scheme != t.target.Scheme || r.URL.Host != t.target.Host {
 		return nil, errors.New("invalid execution target")
 	}
-	out := r.Clone(r.Context())
-	out.Header.Set("E2b-Sandbox-Id", t.id)
-	out.Header.Set("E2b-Sandbox-Port", strconv.Itoa(t.guestPort))
-	out.Header.Set("X-Access-Token", t.token)
-	selected, e := guestproxy.Inspect(out, out.URL.EscapedPath())
-	if e != nil {
-		return nil, e
+	selected, validated := guestproxy.MatchValidatedOutbound(r, t.id, t.token, t.guestPort)
+	if !validated {
+		var e *guestproxy.Error
+		selected, e = guestproxy.InspectWithTarget(r, t.id, t.token, t.guestPort, r.URL.EscapedPath())
+		if e != nil {
+			return nil, e
+		}
 	}
 	envdHealth := r.Method == http.MethodGet && selected.GuestPort == core.EnvdPort && selected.Path == "/health"
 	ctx, finishStream, err := t.registerStream(r.Context(), selected, envdHealth)
@@ -251,15 +262,27 @@ func (t *localDataTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 			complete()
 		}
 	}()
-	out = out.WithContext(ctx)
+	var out *http.Request
+	if validated {
+		out = r.WithContext(ctx)
+	} else {
+		out = r.Clone(ctx)
+	}
 	out.URL.Path = selected.Path
 	out.URL.RawPath = selected.RawPath
 	out.Host = t.target.Host
-	for _, key := range []string{HeaderNodeID, HeaderIncarnation, HeaderGeneration, HeaderClusterID, "X-API-KEY", "E2b-Sandbox-Id", "E2b-Sandbox-Port", "X-Access-Token"} {
-		out.Header.Del(key)
+	for _, key := range strippedLocalDataHeaders[:] {
+		delete(out.Header, key)
 	}
 	if selected.GuestPort == core.EnvdPort {
-		out.Header.Set("X-Access-Token", selected.Token)
+		if out.Header == nil {
+			out.Header = make(http.Header, 1)
+		}
+		if cur := out.Header["X-Access-Token"]; len(cur) != 1 || cur[0] != selected.Token {
+			out.Header["X-Access-Token"] = []string{selected.Token}
+		}
+	} else {
+		delete(out.Header, "X-Access-Token")
 	}
 	response, err := t.agent.guestTransport.RoundTripFor(t.id, out)
 	if err != nil {

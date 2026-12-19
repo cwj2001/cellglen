@@ -17,10 +17,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/datagateway"
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
@@ -37,6 +39,7 @@ var environmentKey = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,127}$`)
 type sandboxGateway struct {
 	cfg            Config
 	router         *executionRouter
+	dataHandler    atomic.Pointer[datagateway.Handler]
 	checkpoints    *checkpointstore.Store
 	bindings       map[string]core.Storage
 	secrets        *secretVault
@@ -72,6 +75,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		}
 	}
 	s := &Server{sandboxGateway: &sandboxGateway{cfg: cfg, bindings: make(map[string]core.Storage, len(cfg.StorageBindings))}, observeDone: make(chan struct{})}
+	s.initDataHandler()
 	if cfg.CheckpointStore != nil {
 		s.checkpoints, err = checkpointstore.Open(*cfg.CheckpointStore)
 		if err != nil {
