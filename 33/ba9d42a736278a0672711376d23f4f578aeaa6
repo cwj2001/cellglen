@@ -1,0 +1,37 @@
+internal/guestproxy/stream.go
+  s_0684c7fe2933fe::t_0eefb4a2c699b4 261-268,285-287,344-347
+internal/nodeagent/agent.go
+  s_0684c7fe2933fe::t_83ef72b1c8da9f 463
+internal/nodeagent/autopause.go
+  s_0684c7fe2933fe::t_d83015181fd624 24-29,35-36,52-62,86,101-103
+internal/nodeagent/autopause_test.go
+  s_0684c7fe2933fe::t_c5e2f109e30a1c 61-69,128,135-136,214,220-282,284,304-306,314-330,347,416,428,432,472
+internal/nodeagent/catalog.go
+  s_0684c7fe2933fe::t_090651cfba97ae 116-124
+internal/nodeagent/suspension.go
+  s_0684c7fe2933fe::t_5b62bda308b245 127-128,132,487-488,830-831,863,917-919,926
+internal/server/autopause_test.go
+  s_0684c7fe2933fe::t_6d0371b5ea7d7d 20,167-210,356-423,646,653-654,658-662,668-682
+internal/server/autopause_wake.go
+  s_0684c7fe2933fe::t_96b2a3480aa25e 21-24,55-61,64-91,97,117-123,145
+internal/server/code_interpreter.go
+  s_0684c7fe2933fe::t_5be8ac6d6ab41d 113,116
+internal/server/suspension_test.go
+  s_0684c7fe2933fe::t_8e84e6a3efe68a 67,88-89
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "33ba9d42a736278a0672711376d23f4f578aeaa6",
+  "prompts": {},
+  "sessions": {
+    "s_0684c7fe2933fe": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7a0e82ba-9eb4-4807-81d6-7654b09beddd",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
