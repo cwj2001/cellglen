@@ -29,14 +29,18 @@ const (
 	StatusDeleting = "deleting"
 )
 
-// MetadataStore owns the shared ID/alias namespace. Lookup includes aliases and
-// all states; mutations are fenced by the canonical template and build IDs.
-// BeginTemplateDelete returns the previous record for removal or rollback.
-type MetadataStore interface {
-	ReserveTemplate(context.Context, BuildRecord) error
-	UpdateTemplateBuild(context.Context, BuildRecord) error
+// MetadataReader exposes the shared namespace, including unpublished reservations.
+type MetadataReader interface {
 	LookupTemplate(ctx context.Context, name string) (BuildRecord, error)
 	ListManagedTemplates(context.Context) ([]BuildRecord, error)
+}
+
+// MetadataStore fences mutations by the canonical template and build IDs.
+// BeginTemplateDelete returns the previous record for removal or rollback.
+type MetadataStore interface {
+	MetadataReader
+	ReserveTemplate(context.Context, BuildRecord) error
+	UpdateTemplateBuild(context.Context, BuildRecord) error
 	BeginTemplateDelete(ctx context.Context, templateID string) (BuildRecord, error)
 	AbortTemplateDelete(context.Context, BuildRecord) error
 	CompleteTemplateDelete(context.Context, BuildRecord) error

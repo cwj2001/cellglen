@@ -60,6 +60,9 @@ func (e *onlineTemplateEngine) UnregisterTemplate(id string) error {
 	return nil
 }
 func (e *onlineTemplateEngine) Provision(ctx context.Context, i core.Instance, storage core.Storage) (core.LifecycleResult, error) {
+	if i.TemplateID == "base" {
+		return e.controllerStateEngine.Provision(ctx, i, storage)
+	}
 	e.mu.Lock()
 	meta, ok := e.registered[i.TemplateID]
 	e.mu.Unlock()
@@ -67,6 +70,10 @@ func (e *onlineTemplateEngine) Provision(ctx context.Context, i core.Instance, s
 		return core.LifecycleResult{}, errors.New("template not registered with requested geometry")
 	}
 	return e.controllerStateEngine.Provision(ctx, i, storage)
+}
+
+func onlineTemplateNodeConfig(cluster string, node core.NodeConfig, profile worker.Config, store *templatebuild.StoreConfig) nodeagent.Config {
+	return nodeagent.Config{ID: node.ID, ClusterID: cluster, TemplateID: node.TemplateID, Worker: profile, StateDir: filepath.Join(profile.Home, "journal"), PortMin: node.PortMin, PortMax: node.PortMax, MaxInstances: node.MaxInstances, MaxSnapshots: 8, TemplateStore: store}
 }
 
 func newOnlineTemplateController(t *testing.T, cfg *templatebuild.Config, nodeCount int) *controllerHTTPFixture {
@@ -90,6 +97,7 @@ func onlineTemplateController(t *testing.T, cfg *templatebuild.Config, nodeCount
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { app.policy.Close() })
+		gw.templateMetadata = app.policy.db
 		cfg.WorkDir = t.TempDir()
 		if cfg.Store.LocalDir == "" {
 			cfg.Store = templatebuild.StoreConfig{LocalDir: t.TempDir()}
@@ -119,11 +127,12 @@ func onlineTemplateController(t *testing.T, cfg *templatebuild.Config, nodeCount
 			if err := os.Chmod(profile.Home, 0700); err != nil {
 				t.Fatal(err)
 			}
-			engine := &onlineTemplateEngine{controllerStateEngine: &controllerStateEngine{cfg: profile, version: "0.11.7-fixture.node", live: map[string]core.Instance{}, allowEmptyEnv: true}, registered: make(map[string]worker.TemplateMetadata)}
+			engine := &onlineTemplateEngine{controllerStateEngine: &controllerStateEngine{cfg: profile, version: "0.11.7-fixture.node", live: map[string]core.Instance{}, snapshots: map[string]core.Instance{}, allowEmptyEnv: true}, registered: make(map[string]worker.TemplateMetadata)}
+			fixture.engines = append(fixture.engines, engine.controllerStateEngine)
 			port := 44000 + index*4
 			node := core.NodeConfig{ID: id, TemplateID: "base", CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256, PortMin: port, PortMax: port + 3, MaxInstances: 4}
 			gw.cfg.Nodes = append(gw.cfg.Nodes, node)
-			service, err := nodeagent.NewLocal(nodeagent.Config{ID: id, ClusterID: gw.cfg.ClusterID, TemplateID: "base", Worker: profile, StateDir: filepath.Join(t.TempDir(), "journal"), PortMin: port, PortMax: port + 3, MaxInstances: 4, MaxSnapshots: 8, TemplateStore: &cfg.Store}, engine, resources)
+			service, err := nodeagent.NewLocal(onlineTemplateNodeConfig(gw.cfg.ClusterID, node, profile, &cfg.Store), engine, resources)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -148,6 +157,7 @@ func onlineTemplateController(t *testing.T, cfg *templatebuild.Config, nodeCount
 	}
 	mux := http.NewServeMux()
 	gw.registerTemplateV3Routes(mux)
+	gw.registerCheckpointRoutes(mux)
 	mux.HandleFunc("GET /v1/templates", gw.api(gw.templates))
 	mux.HandleFunc("GET /v2/templates", gw.api(gw.e2bTemplates))
 	mux.HandleFunc("GET /templates/aliases/{alias}", gw.api(gw.e2bTemplateAlias))

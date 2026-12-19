@@ -255,16 +255,16 @@ func (d *executionRouter) nodeTemplate(n *executionNode, templateID string) (nod
 	return n.templateFor(templateID)
 }
 
-func (d *executionRouter) nodeDefaultCheckpointTemplate(n *executionNode) (string, imagespec.Profile, bool) {
+func (d *executionRouter) nodeDefaultCheckpointTemplate(n *executionNode) (string, bool) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	if n == nil || d.byID[n.config.ID] != n {
-		return "", imagespec.Profile{}, false
+		return "", false
 	}
-	if n.config.TemplateID != "" && len(n.info.TemplateCatalog) <= 1 {
-		return n.config.TemplateID, imagespec.Profile{CPUCount: n.config.CPUCount, MemoryMB: n.config.MemoryMB, DiskSizeMB: n.config.DiskSizeMB}, true
+	if len(n.info.TemplateCatalog) <= 1 {
+		return n.config.TemplateID, true
 	}
-	return "", imagespec.Profile{}, true
+	return "", true
 }
 
 func (d *executionRouter) updateEligible(n *executionNode) {

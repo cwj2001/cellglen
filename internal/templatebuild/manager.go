@@ -86,7 +86,7 @@ func NewManager(cfg Config, metadata MetadataStore, onReady OnReadyFunc, onDelet
 		return nil, fmt.Errorf("create template build work directory: %w", err)
 	}
 	if metadata == nil {
-		metadata = &memoryMetadata{names: make(map[string]*BuildRecord)}
+		metadata = &memoryMetadata{names: make(map[string]*BuildRecord), deletingActive: make(map[string]bool)}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{
@@ -330,16 +330,24 @@ func (m *Manager) GetTemplate(ctx context.Context, templateID string) (BuildReco
 // ResolveAlias accepts either name. Only ErrNotFound permits a static fallback.
 func (m *Manager) ResolveAlias(ctx context.Context, name string) (BuildRecord, error) {
 	rec, err := m.metadata.LookupTemplate(ctx, name)
+	if err == nil {
+		err = rec.PublicationError()
+	}
 	if err != nil {
 		return BuildRecord{}, err
 	}
+	return rec, nil
+}
+
+// PublicationError applies the same admission rule on builders and read-only replicas.
+func (rec BuildRecord) PublicationError() error {
 	switch rec.Status {
 	case StatusReady:
-		return rec, nil
+		return nil
 	case StatusDeleting:
-		return BuildRecord{}, ErrDeleting
+		return ErrDeleting
 	default:
-		return BuildRecord{}, ErrNotReady
+		return ErrNotReady
 	}
 }
 
@@ -347,6 +355,18 @@ func (m *Manager) ResolveAlias(ctx context.Context, name string) (BuildRecord, e
 // catalog entries that do not yet have publication authority.
 func (m *Manager) ListTemplates(ctx context.Context) ([]BuildRecord, error) {
 	return m.metadata.ListManagedTemplates(ctx)
+}
+
+type deleteNoEffect struct{ error }
+
+func (e deleteNoEffect) Unwrap() error { return e.error }
+
+// MarkDeleteNoEffect certifies that no node could have started removal.
+func MarkDeleteNoEffect(err error) error {
+	if err == nil {
+		return nil
+	}
+	return deleteNoEffect{err}
 }
 
 func (m *Manager) DeleteTemplate(ctx context.Context, templateID string) error {
@@ -366,8 +386,11 @@ func (m *Manager) DeleteTemplate(ctx context.Context, templateID string) error {
 	if err != nil {
 		return err
 	}
+	restorePrevious := false
 	if rec.ManifestSHA256 != "" && m.onDelete != nil {
 		err = m.onDelete(ctx, rec)
+		var noEffect deleteNoEffect
+		restorePrevious = errors.As(err, &noEffect)
 	}
 	if err == nil {
 		err = m.store.Delete(ctx, templateID, rec.BuildID)
@@ -380,11 +403,16 @@ func (m *Manager) DeleteTemplate(ctx context.Context, templateID string) error {
 	// Do not strand the reservation if the client disconnected during removal.
 	finish, cancelFinish := context.WithTimeout(context.WithoutCancel(ctx), metadataTimeout)
 	defer cancelFinish()
-	if err != nil {
-		return errors.Join(err, m.metadata.AbortTemplateDelete(finish, rec))
+	if err == nil {
+		err = m.metadata.CompleteTemplateDelete(finish, rec)
 	}
-	if err := m.metadata.CompleteTemplateDelete(finish, rec); err != nil {
-		return err
+	if err != nil {
+		// Once removal may have started, release only the active lease. A
+		// retry can finish cleanup, but cannot republish a partial build.
+		if !restorePrevious {
+			rec.Status = StatusDeleting
+		}
+		return errors.Join(err, m.metadata.AbortTemplateDelete(finish, rec))
 	}
 	m.mu.Lock()
 	if logs := m.logs[templateID]; logs != nil && logs.buildID == rec.BuildID {

@@ -39,18 +39,19 @@ var environmentKey = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,127}$`)
 // sandboxGateway receives execution and optional managed-template authority.
 // Administrative cluster policy and the database handle stay on Server.
 type sandboxGateway struct {
-	cfg            Config
-	router         *executionRouter
-	dataHandler    atomic.Pointer[datagateway.Handler]
-	checkpoints    *checkpointstore.Store
-	templateBuilds *templatebuild.Manager
-	bindings       map[string]core.Storage
-	secrets        *secretVault
-	apiKeyHash     [32]byte
-	prevAPIKeyHash [32]byte
-	hasPrevAPIKey  bool
-	wakeGroup      singleflight.Group
-	wakeBaseCtx    context.Context
+	cfg              Config
+	router           *executionRouter
+	dataHandler      atomic.Pointer[datagateway.Handler]
+	checkpoints      *checkpointstore.Store
+	templateBuilds   *templatebuild.Manager
+	templateMetadata templatebuild.MetadataReader
+	bindings         map[string]core.Storage
+	secrets          *secretVault
+	apiKeyHash       [32]byte
+	prevAPIKeyHash   [32]byte
+	hasPrevAPIKey    bool
+	wakeGroup        singleflight.Group
+	wakeBaseCtx      context.Context
 }
 type Server struct {
 	*sandboxGateway
@@ -100,6 +101,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.templateMetadata = s.policy.db
 	s.secrets, err = openSecretVault(ctx, cfg)
 	if err != nil {
 		s.policy.Close()
@@ -411,6 +413,8 @@ func (s *sandboxGateway) operationError(w http.ResponseWriter, err error, messag
 		reject(w, 401, "invalid sandbox credentials")
 	case errors.Is(err, nodeagent.ErrNotFound) || errors.As(err, &execution) && execution.Code == "expired":
 		reject(w, 404, "sandbox not found")
+	case errors.As(err, &execution) && execution.Code == "template_manifest_mismatch":
+		reject(w, http.StatusConflict, "template generation changed")
 	case errors.Is(err, nodeagent.ErrConflict):
 		reject(w, 409, "sandbox operation in progress")
 	case errors.As(err, &execution) && execution.Code == "lifetime_unsupported":
@@ -524,11 +528,10 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		tried[attempt] = node
-		if manifest != "" {
-			if observed, ok := s.router.nodeTemplate(node, templateID); !ok || observed.ManifestSHA256 != manifest {
-				complete()
-				continue
-			}
+		observed, ok := s.router.nodeTemplate(node, templateID)
+		if !ok || manifest != "" && observed.ManifestSHA256 != manifest {
+			complete()
+			continue
 		}
 		command, err := s.requestForTemplate(node, templateID, seconds)
 		if err != nil {
@@ -536,6 +539,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 			reject(w, 503, "sandbox identity unavailable")
 			return
 		}
+		command.TemplateManifestSHA256 = observed.ManifestSHA256
 		command.StorageBindingID = bindingID
 		command.StorageMode = storageMode
 		command.Metadata, command.EnvVars = request.Metadata, request.EnvVars

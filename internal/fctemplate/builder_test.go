@@ -2,6 +2,7 @@ package fctemplate
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,17 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/imagespec"
 )
+
+func TestBuilderVMID(t *testing.T) {
+	if !IsBuilderVMID(BuilderVMIDPrefix + strings.ToLower(rand.Text())) {
+		t.Fatal("generated builder ID not recognized")
+	}
+	for _, id := range []string{BuilderVMIDPrefix, "sandbox", "not-" + BuilderVMIDPrefix + "abc", BuilderVMIDPrefix + "../sandbox"} {
+		if IsBuilderVMID(id) {
+			t.Fatalf("not a builder ID: %q", id)
+		}
+	}
+}
 
 func TestDetectContainerRuntime(t *testing.T) {
 	lookup := func(avail ...string) func(string) (string, error) {

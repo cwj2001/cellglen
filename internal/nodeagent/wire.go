@@ -134,6 +134,9 @@ type command struct {
 }
 
 func validCommand(q command) bool {
+	if q.Create != nil && q.Create.TemplateManifestSHA256 != "" && !validCheckpointDigest(q.Create.TemplateManifestSHA256) {
+		return false
+	}
 	if q.AcceptedEgress != nil && ((q.Operation != "create" && q.Operation != "restore") || egress.ValidateCaptured(*q.AcceptedEgress) != nil) {
 		return false
 	}
@@ -146,8 +149,11 @@ func validCommand(q command) bool {
 	if q.UpdateNetwork != nil && q.Operation != "updateNetwork" {
 		return false
 	}
-	if q.CreateResult != nil && q.Operation != "createResult" {
-		return false
+	if q.CreateResult != nil {
+		expected := q.CreateResult.Expected
+		if q.Operation != "createResult" || expected != nil && expected.TemplateManifestSHA256 != "" && !validCheckpointDigest(expected.TemplateManifestSHA256) {
+			return false
+		}
 	}
 	if q.Diagnostic != nil && q.Operation != "diagnostics" {
 		return false

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/imagespec"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
@@ -222,6 +223,231 @@ func TestTemplateSyncLiveCatalog(t *testing.T) {
 			requireTemplateCode(t, err, "invalid_request")
 		})
 	}
+}
+
+func TestTemplateManifestAdmissionAndReplay(t *testing.T) {
+	ctx := t.Context()
+	f := newTemplateSyncFixture(t, true, nil)
+	syncer := f.service.(TemplateSyncService)
+	old := f.publish(t, "runtime", "first")
+	next := f.publish(t, old.TemplateID, "second")
+	_, err := syncer.SyncTemplate(ctx, old)
+	mustOK(t, err)
+	create := createIntentRequest(f.harness)
+	create.TemplateID, create.TemplateManifestSHA256 = old.TemplateID, old.ManifestSHA256
+	mustOK(t, syncer.RemoveTemplate(ctx, old.TemplateID))
+	_, err = syncer.SyncTemplate(ctx, next)
+	mustOK(t, err)
+	_, err = f.service.Create(ctx, create)
+	requireTemplateCode(t, err, "template_manifest_mismatch")
+	if !NotAccepted(err) {
+		t.Fatal("stale generation not retryable")
+	}
+	lookupCreateResult(t, f.service, create, true, "unaccepted", "not_accepted")
+	create.TemplateManifestSHA256 = "invalid"
+	_, err = f.service.Create(ctx, create)
+	requireTemplateCode(t, err, "invalid_request")
+	create.TemplateManifestSHA256 = next.ManifestSHA256
+	instance, err := f.service.Create(ctx, create)
+	mustOK(t, err)
+	lookupCreateResult(t, f.service, create, true, "accepted", "ready")
+	create.TemplateManifestSHA256 = old.ManifestSHA256
+	requireCreateResultConflict(t, f.service, create)
+	snap, err := f.service.Capture(ctx, instance.ID, "retained")
+	mustOK(t, err)
+	mustOK(t, f.service.Remove(ctx, instance.ID))
+	restore := f.request()
+	restore.TemplateID, restore.TemplateManifestSHA256 = next.TemplateID, old.ManifestSHA256
+	_, err = f.service.RestoreSandbox(ctx, snap.ID, restore)
+	requireTemplateCode(t, err, "template_manifest_mismatch")
+	restore.TemplateManifestSHA256 = next.ManifestSHA256
+	child, err := f.service.RestoreSandbox(ctx, snap.ID, restore)
+	mustOK(t, err)
+	mustOK(t, f.service.Remove(ctx, child.ID))
+}
+
+type planningTemplateEngine struct {
+	*templateSyncTestEngine
+	duringPlan func(string)
+}
+
+func (e *planningTemplateEngine) PlanEgress(_ context.Context, id string, request egress.Request, _ string, _ core.Storage) (egress.Captured, error) {
+	e.duringPlan(id)
+	return egress.Resolve(egress.Ceiling{Version: egress.SchemaVersion, Mode: egress.Deny}, request)
+}
+
+func TestTemplateManifestRecheckedAfterEgressPlanning(t *testing.T) {
+	ctx := t.Context()
+	f := newTemplateSyncFixture(t, false, nil)
+	old := f.publish(t, "runtime", "first")
+	next := f.publish(t, old.TemplateID, "second")
+	_, err := f.agent.SyncTemplate(ctx, old)
+	mustOK(t, err)
+	create := f.request()
+	create.TemplateID, create.TemplateManifestSHA256 = old.TemplateID, old.ManifestSHA256
+	f.stop()
+	registry := &templateSyncTestEngine{stateEngine: f.engine, defaultID: f.cfg.TemplateID, installed: make(map[string]worker.TemplateMetadata)}
+	engine := &planningTemplateEngine{registry, func(id string) {
+		if id == create.ID {
+			_, err := f.agent.SyncTemplate(ctx, next)
+			mustOK(t, err)
+		}
+	}}
+	service, err := NewLocal(f.cfg, engine, f.resources)
+	mustOK(t, err)
+	f.agent = service.(*Agent)
+	_, err = service.Create(ctx, create)
+	requireTemplateCode(t, err, "template_manifest_mismatch")
+	if !NotAccepted(err) || f.engine.starts != 0 || registry.installed[next.TemplateID].ManifestSHA256 != next.ManifestSHA256 {
+		t.Fatal("replacement during egress planning crossed the native admission fence")
+	}
+}
+
+type pinnedCheckpointEngine struct{ *checkpointModel }
+
+func (e *pinnedCheckpointEngine) TemplateCatalog() []worker.TemplateMetadata {
+	return []worker.TemplateMetadata{{ManifestSHA256: testTemplateDigest("current"), Profile: imagespec.Profile{CPUCount: e.cfg.CPUCount, MemoryMB: e.cfg.MemoryMB, DiskSizeMB: e.cfg.DiskSizeMB}}}
+}
+
+func TestTemplateManifestCheckpointImport(t *testing.T) {
+	ctx := t.Context()
+	store := checkpointS3(t)
+	source, _ := checkpointHarness(t, store, "source")
+	_, _, receipt := capturePublished(t, source)
+	target, model := checkpointHarness(t, store, "target")
+	target.stop()
+	service, err := NewLocal(target.cfg, &pinnedCheckpointEngine{model}, target.resources)
+	mustOK(t, err)
+	target.agent = service.(*Agent)
+	restore := target.request()
+	restore.TemplateManifestSHA256 = testTemplateDigest("stale")
+	_, err = service.RestoreCheckpoint(ctx, receipt, restore)
+	requireTemplateCode(t, err, "template_manifest_mismatch")
+	if !NotAccepted(err) || model.importAttempts != 0 {
+		t.Fatal("stale pin admitted a checkpoint import")
+	}
+	restore.TemplateManifestSHA256 = testTemplateDigest("current")
+	instance, err := service.RestoreCheckpoint(ctx, receipt, restore)
+	mustOK(t, err)
+	replay, err := service.RestoreCheckpoint(ctx, receipt, restore)
+	mustOK(t, err)
+	if replay.ID != instance.ID || model.imports != 1 || model.restores != 1 {
+		t.Fatal("pinned restore did not replay the original import")
+	}
+}
+
+func TestTemplateRemovalChecksForkWithoutRegistration(t *testing.T) {
+	ctx := t.Context()
+	f := newTemplateSyncFixture(t, false, nil)
+	req := f.publish(t, "runtime", "first")
+	_, err := f.agent.SyncTemplate(ctx, req)
+	mustOK(t, err)
+	create := f.request()
+	create.TemplateID = req.TemplateID
+	instance, err := f.agent.Create(ctx, create)
+	mustOK(t, err)
+	snap, err := f.agent.Capture(ctx, instance.ID, "retained")
+	mustOK(t, err)
+	mustOK(t, f.agent.Remove(ctx, instance.ID))
+	_, err = f.agent.journal.db.Exec("DELETE FROM authority WHERE key=?", templateKey+req.TemplateID)
+	mustOK(t, err)
+	f.restart(t, nil)
+	requireTemplateCode(t, f.agent.RemoveTemplate(ctx, req.TemplateID), "template_in_use")
+	_, err = f.agent.Snapshot(ctx, snap.ID)
+	requirePending(t, err)
+	saved, _, err := f.agent.journal.binding(ctx, snap.ID, "snapshot")
+	mustOK(t, err)
+	foreign := snapshotWire(snap)
+	foreign.EngineRef = "platform-foreign:capture"
+	_, err = f.agent.journal.db.Exec("UPDATE bindings SET payload=? WHERE id=?", fixtureJSON(t, foreign), snap.ID)
+	mustOK(t, err)
+	requirePending(t, f.agent.RemoveSnapshot(ctx, snap.ID))
+	_, err = f.agent.journal.db.Exec("UPDATE bindings SET payload=? WHERE id=?", saved, snap.ID)
+	mustOK(t, err)
+	mustOK(t, f.agent.RemoveSnapshot(ctx, snap.ID))
+	requireTemplateCode(t, f.agent.RemoveTemplate(ctx, req.TemplateID), "not_found")
+}
+
+func TestTemplateSyncReclaimsInterruptedSources(t *testing.T) {
+	ctx := t.Context()
+	base := t.TempDir()
+	_, _, resources, _ := openDiskCheckpointTestAgent(t, base, 4<<20)
+	h := newHarnessConfig(t, resources, 21000, 21010)
+	h.cfg.TemplateCacheDir = filepath.Join(base, "cache")
+	h.cfg.TemplateStore = &templatebuild.StoreConfig{LocalDir: filepath.Join(base, "bundles")}
+	store, err := templatebuild.OpenStore(*h.cfg.TemplateStore)
+	mustOK(t, err)
+	f := templateSyncFixture{harness: h, store: store}
+	f.restart(t, nil)
+	budget := resources.Status()
+	home := h.cfg.Worker.Home
+	// Crash after reserving the entire budget but before finishing extraction.
+	_, err = resources.ReserveCache(ctx, "tplstage-interrupted", worker.DiskCacheTemplate, home, budget.CacheBudgetBytes, budget.CacheBudgetInodes)
+	mustOK(t, err)
+	staging, err := os.MkdirTemp(f.cfg.TemplateCacheDir, ".template-")
+	mustOK(t, err)
+	mustOK(t, os.WriteFile(filepath.Join(staging, "partial"), []byte("partial"), 0600))
+	if os.Geteuid() != 0 {
+		// A failed sweep must not credit any of the orphan's quota.
+		f.stop()
+		mustOK(t, os.Chmod(staging, 0500))
+		service, err := NewLocal(f.cfg, &templateSyncTestEngine{stateEngine: f.engine}, resources)
+		mustOK(t, os.Chmod(staging, 0700))
+		if err == nil {
+			service.Close()
+			t.Fatal("startup accepted an incomplete cache sweep")
+		}
+		if st := resources.Status(); st.CommittedCacheBytes != budget.CacheBudgetBytes || st.CommittedCacheInodes != budget.CacheBudgetInodes {
+			t.Fatalf("failed cleanup released quota: %+v", st)
+		}
+	}
+	f.restart(t, nil)
+	if st := resources.Status(); st.CommittedCacheBytes != 0 || st.CommittedCacheInodes != 0 || len(f.cacheEntries(t)) != 0 {
+		t.Fatalf("partial extraction survived restart: %+v", st)
+	}
+	kept := f.publish(t, "app", "first")
+	_, err = f.agent.SyncTemplate(ctx, kept)
+	mustOK(t, err)
+	owned := f.agent.dynamicTemplateDirs[kept.TemplateID]
+	before := resources.Status()
+	// Model a pre-upgrade registration. The superseded claim is unowned
+	// even though the committed directory is still in use.
+	owned.CacheKey = "template-source:owned"
+	legacy, err := f.agent.reserveTemplateSource(ctx, owned)
+	mustOK(t, err)
+	mustOK(t, legacy.Commit(0, int64(len(owned.Bundle.Files)+1)))
+	mustOK(t, f.agent.saveTemplate(ctx, owned))
+	// The replacement reached rename and quota commit, but not saveTemplate.
+	next := f.publish(t, kept.TemplateID, "replacement")
+	rc, bundle, err := store.OpenBundle(ctx, next.TemplateID, next.BuildID)
+	mustOK(t, err)
+	reg := templateRegistration{Bundle: bundle, Dir: f.agent.templateDir(bundle), CacheKey: "tplstage-unpublished"}
+	claim, err := f.agent.reserveTemplateSource(ctx, reg)
+	mustOK(t, err)
+	staging, err = os.MkdirTemp(f.cfg.TemplateCacheDir, ".template-")
+	mustOK(t, err)
+	_, err = templatebuild.UnpackBundle(ctx, rc, bundle, staging)
+	mustOK(t, errors.Join(err, rc.Close()))
+	mustOK(t, os.Rename(staging, reg.Dir))
+	mustOK(t, claim.Commit(0, int64(len(bundle.Files)+1)))
+	_, err = resources.ReserveCache(ctx, "template-source:retired", worker.DiskCacheTemplate, home, 4096, 1)
+	mustOK(t, err)
+	f.restart(t, nil)
+	if st := resources.Status(); st.CommittedCacheBytes != before.CommittedCacheBytes || st.CommittedCacheInodes != before.CommittedCacheInodes {
+		t.Fatalf("orphan reservation survived restart: %+v", st)
+	}
+	if got := f.cacheEntries(t); !slices.Equal(got, []string{filepath.Base(owned.Dir)}) || !f.agent.templateReady(kept.TemplateID) {
+		t.Fatalf("wrong source restored: %v", got)
+	}
+	keys, err := resources.ListCacheKeys(home, "tplstage-", "template-source:")
+	mustOK(t, err)
+	if !slices.Equal(keys, []string{owned.CacheKey}) {
+		t.Fatalf("wrong cache claims after restart: %v", keys)
+	}
+	mustOK(t, f.agent.RemoveTemplate(ctx, kept.TemplateID))
+	full, err := resources.ReserveCache(ctx, "full", worker.DiskCacheTemplate, home, budget.CacheBudgetBytes, budget.CacheBudgetInodes)
+	mustOK(t, err)
+	mustOK(t, full.Release())
 }
 
 func TestTemplateSyncRejectsTamperedBundle(t *testing.T) {

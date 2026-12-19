@@ -14,6 +14,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/testpg"
+	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 // A fresh controller has its own execution observations, manager and DB handle.
@@ -83,6 +84,93 @@ func TestOnlineTemplateRestartRetainsBuildAndDeletionAuthority(t *testing.T) {
 	}
 	if data, err := os.ReadFile(filepath.Join(foreign, "bundle.json")); err != nil || string(data) != "preserve" {
 		t.Fatalf("foreign build changed: %s, %v", data, err)
+	}
+}
+
+func TestOnlineTemplateDeleteRetainedSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		nodes int
+		want  string
+	}{
+		{"unavailable registration", 1, templatebuild.StatusReady},
+		{"partial removal", 2, templatebuild.StatusDeleting},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, tc.nodes)
+			build := f.request(f.public, "POST", "/v3/templates", `{"templateID":"runtime","alias":"py","image":"python"}`, nil, 202)
+			path, status := awaitOnlineTemplate(t, f, build, "ready")
+			nodes := f.app.router.nodes()
+			n := nodes[0]
+			i, err := n.service.Create(ctx, nodeagent.CreateRequest{TemplateID: "runtime", TimeoutSeconds: 60, StorageMode: "none"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			snap, err := n.service.Capture(ctx, i.ID, "retained")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := n.service.Remove(ctx, i.ID); err != nil {
+				t.Fatal(err)
+			}
+			base := f.engines[0]
+			cfg := onlineTemplateNodeConfig(f.app.cfg.ClusterID, n.config, base.cfg, &f.app.cfg.TemplateBuild.Store)
+			restart := func() {
+				t.Helper()
+				if err := n.service.Close(); err != nil {
+					t.Fatal(err)
+				}
+				engine := &onlineTemplateEngine{controllerStateEngine: base, registered: make(map[string]worker.TemplateMetadata)}
+				service, err := nodeagent.NewLocal(cfg, engine, f.resources)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { service.Close() })
+				n.service = service
+				if err := f.app.refreshNodeCatalog(ctx, n, nil); err != nil {
+					t.Fatal(err)
+				}
+				if _, ok := f.app.router.nodeTemplate(n, "runtime"); ok {
+					t.Fatal("missing source was advertised")
+				}
+			}
+			if err := os.RemoveAll(filepath.Join(cfg.StateDir, "template-cache", "runtime-"+status["manifestSHA256"].(string)[:16])); err != nil {
+				t.Fatal(err)
+			}
+			restart()
+			bundle := filepath.Join(cfg.TemplateStore.LocalDir, "runtime", build["buildID"].(string), "bundle.tar.zst")
+			for range 2 {
+				// On retry the second node has no registration. Its not_found
+				// must not undo the first attempt's successful removal.
+				got := f.request(f.public, "DELETE", "/v3/templates/runtime", "", nil, 409)
+				if got["message"] != templatebuild.ErrTemplateInUse.Error() {
+					t.Fatalf("lost retained fork: %v", got)
+				}
+				if got := f.request(f.public, "GET", path, "", nil, 200); got["status"] != tc.want {
+					t.Fatalf("wrong publication after refusal: %v", got)
+				}
+				if _, err := os.Stat(bundle); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.nodes == 2 {
+				if _, ok := f.app.router.nodeTemplate(nodes[1], "runtime"); ok {
+					t.Fatal("second node was not removed")
+				}
+				f.request(f.public, "GET", "/templates/aliases/py", "", nil, 404)
+			}
+			f.request(f.public, "DELETE", "/templates/"+snap.ID, "", nil, 204)
+			f.request(f.public, "DELETE", "/v3/templates/runtime", "", nil, 204)
+			f.request(f.public, "GET", path, "", nil, 404)
+			if _, err := os.Stat(bundle); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("bundle still exists: %v", err)
+			}
+			restart()
+			if err := n.service.(nodeagent.TemplateSyncService).RemoveTemplate(ctx, "runtime"); !errors.Is(err, nodeagent.ErrNotFound) {
+				t.Fatalf("unavailable registration survived deletion: %v", err)
+			}
+		})
 	}
 }
 

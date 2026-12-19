@@ -69,6 +69,7 @@ type fcUFFDRestoreDriver interface {
 
 type fcCustodyDriver interface {
 	fcUFFDRunKiller
+	fcSlotKiller
 	Status(context.Context, string) (firecracker.Status, error)
 	ListEntries(context.Context) ([]firecracker.ListEntry, error)
 }
@@ -100,13 +101,14 @@ type Firecracker struct {
 	dynamicTemplates map[string]fcValidatedTemplate
 	templateCaches   map[string]*fcTemplateCache
 
-	netMu     sync.RWMutex
-	maxSlots  int
-	nextSlot  int
-	netLoaded bool
-	netDir    string
-	netUsed   map[int]string
-	netByID   map[string]int
+	netMu                      sync.RWMutex
+	maxSlots                   int
+	buildSlotMin, buildSlotMax int
+	nextSlot                   int
+	netLoaded                  bool
+	netDir                     string
+	netUsed                    map[int]string
+	netByID                    map[string]int
 }
 
 var _ Engine = (*Firecracker)(nil)
@@ -646,7 +648,56 @@ func (f *Firecracker) ReserveBuildSlots(first, last int) error {
 		}
 	}
 	f.maxSlots = first - 1
+	f.buildSlotMin, f.buildSlotMax = first, last
 	return nil
+}
+
+func (f *Firecracker) isReservedBuilderEntry(id string, slot int) bool {
+	return f.buildSlotMin > 0 && slot >= f.buildSlotMin && slot <= f.buildSlotMax && fctemplate.IsBuilderVMID(id)
+}
+
+// ReapOrphanedBuildVMs runs once, before sandbox inventory. A standalone
+// builder may still be using the jail, so never infer abandonment from ID alone.
+func (f *Firecracker) ReapOrphanedBuildVMs(ctx context.Context) error {
+	driver, ok := f.driver.(fcCustodyDriver)
+	if f.buildSlotMin == 0 || !ok {
+		return nil
+	}
+	entries, err := driver.ListEntries(ctx)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if f.isReservedBuilderEntry(entry.ID, entry.Slot) {
+			if err := f.reapBuildVM(ctx, driver, entry); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (f *Firecracker) reapBuildVM(ctx context.Context, driver fcSlotKiller, entry firecracker.ListEntry) error {
+	cfg := f.w.config
+	lease, err := os.OpenFile(filepath.Join(cfg.Home, "networks.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer lease.Close()
+	// ReserveBuildSlots already excluded durable sandbox assignments. Use
+	// the builder's byte-range lock to distinguish a live lease from I/O errors.
+	if acquired, err := firecracker.TryNetworkSlot(lease, entry.Slot); err != nil || !acquired {
+		return err
+	}
+	if err := driver.KillSlot(ctx, entry.ID, entry.Slot); err != nil {
+		return err
+	}
+	if cfg.Helper != "" {
+		if err := f.downNetwork(ctx, entry.ID, entry.Slot); err != nil {
+			return err
+		}
+	}
+	return os.RemoveAll(filepath.Join(cfg.Home, "snapshots", entry.ID))
 }
 
 // reserveNetwork persists one unused index under the node-wide lock. An
@@ -1197,7 +1248,7 @@ func (f *Firecracker) RunningIDs(ctx context.Context) (map[string]bool, error) {
 		}
 		out := make(map[string]bool, len(entries))
 		for _, entry := range entries {
-			if !entry.Alive {
+			if !entry.Alive || f.isReservedBuilderEntry(entry.ID, entry.Slot) {
 				continue
 			}
 			if entry.UFFD {

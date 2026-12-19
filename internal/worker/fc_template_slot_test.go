@@ -1,6 +1,8 @@
 package worker
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -43,10 +45,96 @@ func TestTemplateBuilderAndWorkerShareNetworkSlotAuthority(t *testing.T) {
 	}
 }
 
+type builderInventoryDriver struct {
+	fcDriverAdapter
+	home    string
+	entries []firecracker.ListEntry
+	killed  []string
+	killErr error
+}
+
+func (d *builderInventoryDriver) ListEntries(context.Context) ([]firecracker.ListEntry, error) {
+	return d.entries, nil
+}
+
+func (d *builderInventoryDriver) KillSlot(_ context.Context, id string, slot int) error {
+	if lease, err := firecracker.ReserveBuildSlot(d.home, slot); err == nil {
+		lease.Close()
+		return errors.New("cleanup did not hold the builder lease")
+	}
+	d.killed = append(d.killed, id)
+	return d.killErr
+}
+
+func TestTemplateBuilderStartupReapsOnlyUnleasedReservedVMs(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	fcMust(t, os.Mkdir(filepath.Join(home, "networks"), 0700))
+	driver := &builderInventoryDriver{home: home, entries: []firecracker.ListEntry{
+		{ID: "template-builder-orphan", Slot: 3, Alive: true},
+		{ID: "template-builder-live", Slot: 4, Alive: true},
+		{ID: "template-builder-misplaced", Slot: 2, Alive: true},
+		{ID: "foreign", Slot: 5, Alive: true},
+	}}
+	f := &Firecracker{w: &Worker{config: Config{Home: home}}, driver: driver, maxSlots: 5}
+	fcMust(t, f.ReapOrphanedBuildVMs(ctx))
+	ids, err := f.RunningIDs(ctx)
+	fcMust(t, err)
+	if len(ids) != 4 || len(driver.killed) != 0 {
+		t.Fatal("unpartitioned worker claimed builder custody")
+	}
+	fcMust(t, f.ReserveBuildSlots(3, 5))
+	lease, err := firecracker.ReserveBuildSlot(home, 4)
+	fcMust(t, err)
+	defer lease.Close()
+	for _, entry := range driver.entries {
+		fcMust(t, os.MkdirAll(filepath.Join(home, "snapshots", entry.ID), 0700))
+	}
+	driver.killErr = errors.New("native cleanup failed")
+	if err := f.ReapOrphanedBuildVMs(ctx); !errors.Is(err, driver.killErr) {
+		t.Fatalf("lost cleanup failure: %v", err)
+	}
+	driver.killErr, driver.killed = nil, nil
+	f.w.config.Helper = "/helper"
+	t.Setenv("PATH", home)
+	t.Setenv("NET_LOG", filepath.Join(home, "net.log"))
+	fcMust(t, os.WriteFile(filepath.Join(home, "sudo"), []byte(`#!/bin/sh
+case "$3" in
+status) echo '{"slot":3}' ;;
+net-down) echo "$*" >> "$NET_LOG" ;;
+*) exit 1 ;;
+esac
+`), 0700))
+	fcMust(t, f.ReapOrphanedBuildVMs(ctx))
+	if got := string(fcBytes(t, filepath.Join(home, "net.log"))); got != "-n /helper net-down --id template-builder-orphan --slot 3\n" {
+		t.Fatalf("unexpected network cleanup: %q", got)
+	}
+	if len(driver.killed) != 1 || driver.killed[0] != "template-builder-orphan" {
+		t.Fatalf("wrong VMs reaped: %v", driver.killed)
+	}
+	for _, entry := range driver.entries {
+		_, err := os.Stat(filepath.Join(home, "snapshots", entry.ID))
+		if entry.Slot == 3 && !errors.Is(err, os.ErrNotExist) || entry.Slot != 3 && err != nil {
+			t.Fatalf("unexpected capture custody for %s: %v", entry.ID, err)
+		}
+	}
+	reusable, err := firecracker.ReserveBuildSlot(home, 3)
+	fcMust(t, err)
+	fcMust(t, reusable.Close())
+	ids, err = f.RunningIDs(ctx)
+	fcMust(t, err)
+	if len(ids) != 2 || !ids["template-builder-misplaced"] || !ids["foreign"] {
+		t.Fatalf("sandbox inventory: %v", ids)
+	}
+}
+
 func TestTemplateBuilderReservedRangeExcludedFromLiveRotation(t *testing.T) {
 	home := t.TempDir()
 	fcMust(t, os.Mkdir(filepath.Join(home, "networks"), 0700))
 	f := &Firecracker{w: &Worker{config: Config{Home: home}}, maxSlots: 4}
+	if f.ReserveBuildSlots(4, 3) == nil {
+		t.Fatal("reversed range accepted")
+	}
 	if f.ReserveBuildSlots(3, 5) == nil {
 		t.Fatal("out-of-jail slot accepted")
 	}

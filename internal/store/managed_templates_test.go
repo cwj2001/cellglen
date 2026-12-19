@@ -138,7 +138,25 @@ func testManagedTemplates(t *testing.T, a, b *Store) {
 	if got, err := a.BeginTemplateDelete(ctx, id); err != nil || got.Status != "ready" {
 		t.Fatalf("retry after abort: %+v, %v", got, err)
 	}
-	if err := a.CompleteTemplateDelete(ctx, rec); err != nil {
+	partial := rec
+	partial.Status = templatebuild.StatusDeleting
+	if err := a.AbortTemplateDelete(ctx, partial); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.CompleteTemplateDelete(ctx, rec); !errors.Is(err, templatebuild.ErrConflict) {
+		t.Fatalf("released owner completed deletion: %v", err)
+	}
+	if err := a.AbortTemplateDelete(ctx, rec); !errors.Is(err, templatebuild.ErrConflict) {
+		t.Fatalf("released owner republished build: %v", err)
+	}
+	retry, err := b.BeginTemplateDelete(ctx, id)
+	if err != nil || retry.Status != templatebuild.StatusDeleting || retry.BuildID != rec.BuildID {
+		t.Fatalf("retry of partial delete: %+v, %v", retry, err)
+	}
+	if _, err := a.BeginTemplateDelete(ctx, id); !errors.Is(err, templatebuild.ErrConflict) {
+		t.Fatalf("concurrent retry: %v", err)
+	}
+	if err := b.CompleteTemplateDelete(ctx, retry); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := b.BeginTemplateDelete(ctx, id); !errors.Is(err, templatebuild.ErrNotFound) {

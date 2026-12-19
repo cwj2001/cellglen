@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/managementjson"
@@ -225,24 +226,30 @@ func templateBuildError(w http.ResponseWriter, err error) {
 
 // Only a definitive namespace miss permits the static node catalog fallback.
 func (s *sandboxGateway) resolveTemplate(ctx context.Context, name string) (id, manifest string, err error) {
-	if s.templateBuilds == nil {
+	if s.templateMetadata == nil {
 		return name, "", nil
 	}
-	rec, err := s.templateBuilds.ResolveAlias(ctx, name)
+	rec, err := s.templateMetadata.LookupTemplate(ctx, name)
 	if errors.Is(err, templatebuild.ErrNotFound) {
 		return name, "", nil
 	}
-	return rec.Spec.TemplateID, rec.ManifestSHA256, err
+	if err == nil {
+		err = rec.PublicationError()
+	}
+	if err != nil {
+		return "", "", err
+	}
+	return rec.Spec.TemplateID, rec.ManifestSHA256, nil
 }
 
 // Read the namespace once, including reservations that must mask an installed
 // node entry. The SDK also lists published templates without a ready host.
 func (s *sandboxGateway) visibleTemplates(ctx context.Context, includeUninstalled bool) (templateCatalogResponse, map[string]*templatebuild.BuildRecord, error) {
 	catalog := s.router.templateCatalog(s.cfg.TemplateID)
-	if s.templateBuilds == nil {
+	if s.templateMetadata == nil {
 		return catalog, nil, nil
 	}
-	managed, err := s.templateBuilds.ListTemplates(ctx)
+	managed, err := s.templateMetadata.ListManagedTemplates(ctx)
 	if err != nil {
 		return templateCatalogResponse{}, nil, err
 	}
@@ -400,6 +407,15 @@ func (s *sandboxGateway) deleteTemplateV3(w http.ResponseWriter, r *http.Request
 			templateBuildError(w, err)
 			return
 		}
+	} else if s.templateMetadata != nil {
+		_, err := s.templateMetadata.LookupTemplate(r.Context(), id)
+		if err == nil {
+			err = templatebuild.ErrDisabled
+		}
+		if !errors.Is(err, templatebuild.ErrNotFound) {
+			templateBuildError(w, err)
+			return
+		}
 	}
 	if s.router.hasTemplateName(id, "") {
 		reject(w, http.StatusNotImplemented, "static node templates cannot be deleted via API")
@@ -428,31 +444,40 @@ func (s *sandboxGateway) removeTemplateFromCluster(ctx context.Context, rec temp
 		if err := s.refreshNodeCatalog(ctx, n, nil); err != nil {
 			return err
 		}
+		// A missing cache can hide a registration and its retained forks
+		// from Info. Only the node's journal can prove absence.
+		if service, ok := n.service.(nodeagent.TemplateSyncService); ok {
+			targets[i] = service
+			return nil
+		}
 		s.router.mu.RLock()
 		present := slices.ContainsFunc(n.info.TemplateCatalog, func(t nodeagent.TemplateInfo) bool {
-			return t.TemplateID == id && t.ManifestSHA256 == rec.ManifestSHA256
+			return t.TemplateID == id
 		})
 		s.router.mu.RUnlock()
-		if present {
-			service, ok := n.service.(nodeagent.TemplateSyncService)
-			if !ok {
-				return errors.New("node does not support template removal")
-			}
-			targets[i] = service
+		if present || slices.Contains(rec.SyncedNodes, n.config.ID) {
+			return errors.New("node does not support template removal")
 		}
 		return nil
 	})
 	if err != nil {
-		return err
+		return templatebuild.MarkDeleteNoEffect(err)
 	}
-	return startup.Check(len(nodes), 4, func(i int) error {
+	var mutated atomic.Bool
+	err = startup.Check(len(nodes), 4, func(i int) error {
 		if targets[i] == nil {
 			return nil
 		}
 		// The node checks its journal again under the admission lock, closing
 		// the race with a new sandbox after the controller preflight.
 		err := targets[i].RemoveTemplate(ctx, id)
-		if err != nil && !errors.Is(err, nodeagent.ErrNotFound) {
+		if errors.Is(err, nodeagent.ErrNotFound) {
+			return nil
+		}
+		if !nodeagent.NotAccepted(err) {
+			mutated.Store(true)
+		}
+		if err != nil {
 			var refusal *nodeagent.Error
 			if errors.Is(err, nodeagent.ErrConflict) || errors.As(err, &refusal) && refusal.Code == "template_in_use" {
 				return templatebuild.ErrTemplateInUse
@@ -461,4 +486,8 @@ func (s *sandboxGateway) removeTemplateFromCluster(ctx context.Context, rec temp
 		}
 		return s.refreshNodeCatalog(ctx, nodes[i], nil)
 	})
+	if err != nil && !mutated.Load() {
+		return templatebuild.MarkDeleteNoEffect(err)
+	}
+	return err
 }

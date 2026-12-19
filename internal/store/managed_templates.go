@@ -43,7 +43,7 @@ CREATE INDEX IF NOT EXISTS managed_template_names_owner ON managed_template_name
 `
 
 const managedTemplateColumns = `template_id,alias,build_id,status,spec_json,manifest_sha256,bundle_sha256,bundle_bytes,
- synced_nodes_json,sync_errors_json,error_message,created_at,updated_at,finished_at`
+ synced_nodes_json,sync_errors_json,error_message,created_at,updated_at,finished_at,owner_controller`
 
 // Only the process holding the prior owner's private directory lock may
 // interrupt its work. A partially removed template must not become ready again.
@@ -129,33 +129,34 @@ func templateMutation(result sql.Result, err error) error {
 	return nil
 }
 
-func scanManagedTemplate(row scanner) (templatebuild.BuildRecord, error) {
+func scanManagedTemplate(row scanner) (templatebuild.BuildRecord, string, error) {
 	var rec templatebuild.BuildRecord
-	var id, alias string
+	var id, alias, owner string
 	var spec, nodes, failures []byte
 	var created, updated, finished int64
 	err := row.Scan(&id, &alias, &rec.BuildID, &rec.Status, &spec, &rec.ManifestSHA256, &rec.BundleSHA256, &rec.BundleBytes,
-		&nodes, &failures, &rec.Error, &created, &updated, &finished)
+		&nodes, &failures, &rec.Error, &created, &updated, &finished, &owner)
 	if errors.Is(err, sql.ErrNoRows) {
-		return rec, templatebuild.ErrNotFound
+		return rec, "", templatebuild.ErrNotFound
 	}
 	if err != nil {
-		return rec, databaseError(err)
+		return rec, "", databaseError(err)
 	}
 	if json.Unmarshal(spec, &rec.Spec) != nil || rec.Spec.TemplateID != id || rec.Spec.Alias != alias ||
 		json.Unmarshal(nodes, &rec.SyncedNodes) != nil || json.Unmarshal(failures, &rec.SyncErrors) != nil {
-		return templatebuild.BuildRecord{}, errors.New("invalid managed template metadata")
+		return templatebuild.BuildRecord{}, "", errors.New("invalid managed template metadata")
 	}
 	rec.CreatedAt, rec.UpdatedAt = time.Unix(0, created).UTC(), time.Unix(0, updated).UTC()
 	if finished != 0 {
 		rec.FinishedAt = time.Unix(0, finished).UTC()
 	}
-	return rec, nil
+	return rec, owner, nil
 }
 
 func (s *Store) LookupTemplate(ctx context.Context, name string) (templatebuild.BuildRecord, error) {
-	return scanManagedTemplate(s.db.QueryRowContext(ctx, `SELECT `+managedTemplateColumns+` FROM managed_templates
+	rec, _, err := scanManagedTemplate(s.db.QueryRowContext(ctx, `SELECT `+managedTemplateColumns+` FROM managed_templates
  WHERE template_id=(SELECT template_id FROM managed_template_names WHERE name=$1)`, name))
+	return rec, err
 }
 
 func (s *Store) ListManagedTemplates(ctx context.Context) ([]templatebuild.BuildRecord, error) {
@@ -166,7 +167,7 @@ func (s *Store) ListManagedTemplates(ctx context.Context) ([]templatebuild.Build
 	defer rows.Close()
 	var list []templatebuild.BuildRecord
 	for rows.Next() {
-		rec, err := scanManagedTemplate(rows)
+		rec, _, err := scanManagedTemplate(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -182,7 +183,7 @@ func (s *Store) BeginTemplateDelete(ctx context.Context, id string) (templatebui
 		return templatebuild.BuildRecord{}, databaseError(err)
 	}
 	defer tx.Rollback()
-	rec, err := scanManagedTemplate(tx.QueryRowContext(ctx, `SELECT `+managedTemplateColumns+` FROM managed_templates WHERE template_id=$1`+s.forUpdate(), id))
+	rec, owner, err := scanManagedTemplate(tx.QueryRowContext(ctx, `SELECT `+managedTemplateColumns+` FROM managed_templates WHERE template_id=$1`+s.forUpdate(), id))
 	if err != nil {
 		return templatebuild.BuildRecord{}, err
 	}
@@ -190,7 +191,9 @@ func (s *Store) BeginTemplateDelete(ctx context.Context, id string) (templatebui
 	case templatebuild.StatusBuilding:
 		return templatebuild.BuildRecord{}, templatebuild.ErrBuildInProgress
 	case templatebuild.StatusDeleting:
-		return templatebuild.BuildRecord{}, templatebuild.ErrConflict
+		if owner != "" {
+			return templatebuild.BuildRecord{}, templatebuild.ErrConflict
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE managed_templates SET status='deleting',updated_at=$1,owner_controller=$2 WHERE template_id=$3`, time.Now().UnixNano(), s.controller, id); err != nil {
 		return templatebuild.BuildRecord{}, databaseError(err)
@@ -199,8 +202,12 @@ func (s *Store) BeginTemplateDelete(ctx context.Context, id string) (templatebui
 }
 
 func (s *Store) AbortTemplateDelete(ctx context.Context, rec templatebuild.BuildRecord) error {
-	return templateMutation(s.db.ExecContext(ctx, `UPDATE managed_templates SET status=$1,updated_at=$2
- WHERE template_id=$3 AND build_id=$4 AND status='deleting' AND owner_controller=$5`, rec.Status, time.Now().UnixNano(), rec.Spec.TemplateID, rec.BuildID, s.controller))
+	owner := s.controller
+	if rec.Status == templatebuild.StatusDeleting {
+		owner = ""
+	}
+	return templateMutation(s.db.ExecContext(ctx, `UPDATE managed_templates SET status=$1,updated_at=$2,owner_controller=$3
+ WHERE template_id=$4 AND build_id=$5 AND status='deleting' AND owner_controller=$6`, rec.Status, time.Now().UnixNano(), owner, rec.Spec.TemplateID, rec.BuildID, s.controller))
 }
 
 func (s *Store) CompleteTemplateDelete(ctx context.Context, rec templatebuild.BuildRecord) error {

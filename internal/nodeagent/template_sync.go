@@ -72,7 +72,7 @@ func (a *Agent) syncTemplate(ctx context.Context, req TemplateSyncRequest) respo
 	// The staging directory becomes the durable registration source by rename.
 	// Its claim follows that directory; the worker separately owns the shared,
 	// immutable restore cache (which does not contain the launch manifest).
-	reg := templateRegistration{Bundle: bundle, Dir: a.templateDir(bundle), CacheKey: "template-source:" + randomID()}
+	reg := templateRegistration{Bundle: bundle, Dir: a.templateDir(bundle), CacheKey: templateStageKeyPrefix + bundle.TemplateID + "-" + bundle.BuildID + "-" + randomID()}
 	claim, err := a.reserveTemplateSource(ctx, reg)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -241,15 +241,15 @@ func (a *Agent) unregisterTemplateLocked(ctx context.Context, id string, reg tem
 	if a.staticTemplates[id] {
 		return refused("template_static_conflict")
 	}
+	if refusal := a.templateRemovalRefusalLocked(ctx, id); refusal != "" {
+		return refused(refusal)
+	}
 	if reg.Dir == "" {
 		return refused("not_found")
 	}
 	dyn, ok := a.engine.(worker.DynamicTemplateEngine)
 	if !ok {
 		return refused("template_sync_unsupported")
-	}
-	if refusal := a.templateRemovalRefusalLocked(ctx, id); refusal != "" {
-		return refused(refusal)
 	}
 	installed := a.templateReady(id)
 	if installed {
@@ -261,7 +261,7 @@ func (a *Agent) unregisterTemplateLocked(ctx context.Context, id string, reg tem
 		if installed {
 			_, _ = dyn.RegisterTemplate(context.Background(), reg.spec())
 		}
-		return refused("template_unregistration_failed")
+		return response{Code: "template_unregistration_failed", NativeStarted: true}
 	}
 	next := maps.Clone(a.templates)
 	delete(next, id)
@@ -292,7 +292,11 @@ func (a *Agent) templateRemovalRefusalLocked(ctx context.Context, id string) str
 	return ""
 }
 
-const templateKey = "dynamic-template:"
+const (
+	templateKey                = "dynamic-template:"
+	templateStageKeyPrefix     = "tplstage-"
+	legacyTemplateSourcePrefix = "template-source:"
+)
 
 // One atomic authority row is the commit point. Never infer registrations
 // from directory contents: a crash can leave an unpublished or retired copy.
@@ -361,6 +365,8 @@ func (a *Agent) restoreTemplates(ctx context.Context) error {
 		return err
 	}
 	defer rows.Close()
+	ownedDirs := make(map[string]bool)
+	ownedKeys := make(map[string]bool)
 	for rows.Next() {
 		var key string
 		var raw []byte
@@ -369,9 +375,10 @@ func (a *Agent) restoreTemplates(ctx context.Context) error {
 		}
 		var reg templateRegistration
 		if json.Unmarshal(raw, &reg) != nil || reg.Bundle.Validate() != nil || key != templateKey+reg.Bundle.TemplateID ||
-			reg.Dir != a.templateDir(reg.Bundle) || !strings.HasPrefix(reg.CacheKey, "template-source:") {
+			reg.Dir != a.templateDir(reg.Bundle) || !(strings.HasPrefix(reg.CacheKey, templateStageKeyPrefix) || strings.HasPrefix(reg.CacheKey, legacyTemplateSourcePrefix)) {
 			continue
 		}
+		ownedDirs[reg.Dir], ownedKeys[reg.CacheKey] = true, true
 		id := reg.Bundle.TemplateID
 		if a.templateSyncRefusalLocked(id) != "" {
 			continue
@@ -405,8 +412,38 @@ func (a *Agent) restoreTemplates(ctx context.Context) error {
 		}
 		a.templates[id] = reg.info()
 	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
 	a.templateList = sortedTemplates(a.templates)
-	return rows.Err()
+
+	// Before RPCs start, the journal is the sole owner of this private
+	// directory. Remove interrupted extractions and retired sources before
+	// releasing any of their reservations, including pre-upgrade claims.
+	entries, err := os.ReadDir(a.cfg.TemplateCacheDir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		path := filepath.Join(a.cfg.TemplateCacheDir, entry.Name())
+		if !ownedDirs[path] {
+			if err := os.RemoveAll(path); err != nil {
+				return err
+			}
+		}
+	}
+	keys, err := a.resources.ListCacheKeys(a.cfg.Worker.Home, templateStageKeyPrefix, legacyTemplateSourcePrefix)
+	if err != nil {
+		return err
+	}
+	for _, key := range keys {
+		if !ownedKeys[key] {
+			if err := a.resources.ConfirmCacheAbsent(key, a.cfg.Worker.Home); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func sortedTemplates(templates map[string]TemplateInfo) []TemplateInfo {
