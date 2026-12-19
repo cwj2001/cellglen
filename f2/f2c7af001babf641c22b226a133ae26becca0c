@@ -1,0 +1,137 @@
+internal/fctemplate/builder.go
+  s_f67354d4e67e9f::t_995101498304bd 226,278,315-321,325,328-336,338-342,385-387,427-431
+internal/fctemplate/container_export.go
+  s_f67354d4e67e9f::t_bb31758abf0736 1-94
+internal/fctemplate/container_export_test.go
+  s_f67354d4e67e9f::t_86a3a67b88d807 1-111
+internal/nodeagent/agent.go
+  s_f67354d4e67e9f::t_4f15d5b5e9a464 79,176,210-219
+internal/nodeagent/catalog.go
+  s_f67354d4e67e9f::t_ef9840d9de9a1f 340-344,349
+internal/nodeagent/checkpoint_import.go
+  s_f67354d4e67e9f::t_6532b1076cdb70 249-251,411,478,481-483
+internal/nodeagent/checkpoint_protocol.go
+  s_f67354d4e67e9f::t_4a978a5a82d4e8 85
+internal/nodeagent/checkpoint_publish.go
+  s_f67354d4e67e9f::t_a822897ce74900 357-364
+internal/nodeagent/recovery.go
+  s_f67354d4e67e9f::t_6566509721a1af 150-156
+internal/nodeagent/template_checkpoint_test.go
+  s_f67354d4e67e9f::t_8e5a43125a12d1 1-107
+internal/nodeagent/template_quota_test.go
+  s_f67354d4e67e9f::t_3413931497a113 1-124
+internal/nodeagent/template_recovery_test.go
+  s_f67354d4e67e9f::t_3ca55f19077af0 1-177
+internal/nodeagent/template_sync.go
+  s_f67354d4e67e9f::t_78159c8e6e7fe8 7,13,18,69-82,85,88-94,96,107-111,115,117,123-130,134-139,141-146,169-170,173,175,177-179,184-185,190,192,194-209,212,214,224-225,227,234,236,239,242,244-245,249,252,254-264,270,273-275,277-286,289,295-413,416-420
+internal/nodeagent/template_sync_test.go
+  s_f67354d4e67e9f::t_d7121d7f6fdb36 48-54
+internal/server/config_fields.go
+  s_f67354d4e67e9f::t_c74110cba29ba7 53-57
+internal/server/create_intent.go
+  s_f67354d4e67e9f::t_35303b04caced8 5,19,331,385,392-402,415
+internal/server/e2b_compat.go
+  s_f67354d4e67e9f::t_4fd8a146fb6ad2 591-595,597-598,649-655,657
+internal/server/execution.go
+  s_f67354d4e67e9f::t_4a24820e2a2093 72,523,564-566
+internal/server/nodes.go
+  s_f67354d4e67e9f::t_767e921cc6d1a0 19-20,106-111,302
+internal/server/server.go
+  s_f67354d4e67e9f::t_3e1ba4cc111859 39-40,42-54,110,473-476,530-535
+internal/server/template_slots_test.go
+  s_f67354d4e67e9f::t_824724d72b341b 1-33
+internal/server/templates.go
+  s_f67354d4e67e9f::t_a71e96c684954e 93-98
+internal/server/templates_durability_test.go
+  s_f67354d4e67e9f::t_23576751780d03 1-164
+internal/server/templates_readiness_test.go
+  s_f67354d4e67e9f::t_64a4c39281d013 1-219
+internal/server/templates_v3.go
+  s_f67354d4e67e9f::t_d683c27d09c9cb 150-155,178,216-217,226-227,229-268,270-275,278-279,283,288,299-331,333,356-360,365,390,395-398,428,462
+internal/server/templates_v3_test.go
+  s_f67354d4e67e9f::t_993fedaf78e4e3 23,73-77,82,86-92,94-96,104,155,157
+internal/store/configuration_publication_test.go
+  s_f67354d4e67e9f::t_acaef2a73f3b9f 433
+internal/store/managed_templates.go
+  s_f67354d4e67e9f::t_66c56401af2a0e 1-209
+internal/store/managed_templates_test.go
+  s_f67354d4e67e9f::t_fac8b15481c050 1-210
+internal/store/postgres.go
+  s_f67354d4e67e9f::t_891e2d8fa92378 5,244-248,252,256-258,263,268,271-274,284,287-291
+internal/store/postgres_test.go
+  s_f67354d4e67e9f::t_de7317e4b2ebaa 315,337,360-361
+internal/store/schema.go
+  s_f67354d4e67e9f::t_1f680a9ecac9a5 35,100-104,111-112
+internal/store/sqlite.go
+  s_f67354d4e67e9f::t_d3a02ceb834813 64-67,69,144,209-213,219-220
+internal/store/sqlite_test.go
+  s_f67354d4e67e9f::t_41abf61c4a79e8 263-267,288-291
+internal/store/store.go
+  s_f67354d4e67e9f::t_299366c6c5341e 1,24-30
+internal/templatebuild/builder.go
+  s_f67354d4e67e9f::t_316515a5ed80cc 32-50,55
+internal/templatebuild/bundle.go
+  s_f67354d4e67e9f::t_7dd0c7ad52bf6d 357-359
+internal/templatebuild/bundle_test.go
+  s_f67354d4e67e9f::t_e86483f5886728 263-266
+internal/templatebuild/manager.go
+  s_f67354d4e67e9f::t_5f1264eaa2ed3d 9,22,29-30,32-41,43-44,47-48,58,73-76,88-90,93,95,99-108,124-139,142,148,154,158,161,163,165,168,178,180,183,187,193,197,200,203,206-213,216-219,221,224,227-228,230-240,243,246,271,277-283,299,303-307,310,313-316,318,321-324,327,330-342,346-349,356-358,365-382,384,386-393
+internal/templatebuild/manager_test.go
+  s_f67354d4e67e9f::t_fc694c47442bcc 35,54,210-211,213-214,231,239-240,242-243,251,254-255,383
+internal/templatebuild/metadata_memory.go
+  s_f67354d4e67e9f::t_dd4a3af61d2591 1-100
+internal/templatebuild/store.go
+  s_f67354d4e67e9f::t_66f2f8813af2ee 26,255-257,270,277-279,282-308
+internal/templatebuild/store_s3.go
+  s_f67354d4e67e9f::t_9acd0936718ff8 262-269,272
+internal/templatebuild/store_test.go
+  s_f67354d4e67e9f::t_a78a9dbf05fe7c 104-108,110,114-116,119-122,124-129,167-171,208-209,247-248,273-275,316-320,346,381-384,387,389-391,393,397,400-409,429
+internal/templatebuild/types.go
+  s_f67354d4e67e9f::t_b15df24c977157 6,19-20,25-44,59
+internal/templatebuild/validation.go
+  s_f67354d4e67e9f::t_422fa943f743af 72-77,107-117
+internal/templatebuild/validation_test.go
+  s_f67354d4e67e9f::t_6327843c1ec391 108,111-124
+internal/vmm/firecracker/build_slot.go
+  s_f67354d4e67e9f::t_32460accbdea60 1-75
+internal/worker/fc_checkpoint.go
+  s_f67354d4e67e9f::t_317c9014c53347 99-124,126-129,131,163,166,168-173,175-176,178-181,183,186,223-227,230,233,307,346-350,357-359,429,433-434,478-480,602-607,625,655-656,665-673
+internal/worker/fc_checkpoint_import.go
+  s_f67354d4e67e9f::t_0065db64df0188 46,50-51,56,88-93,111-113,116,304,492
+internal/worker/fc_engine.go
+  s_f67354d4e67e9f::t_81407eea214314 90,167-170,621-640,670,673-681,684-688,695-698,731-732,785,806-808,852,949,1115,1120,1222
+internal/worker/fc_snapshot.go
+  s_f67354d4e67e9f::t_fac0ffe017466b 55,67,169-171,287
+internal/worker/fc_suspension.go
+  s_f67354d4e67e9f::t_b173d87076c975 317,502
+internal/worker/fc_template.go
+  s_f67354d4e67e9f::t_147ef85e2c20c8 23,230,237-243,319-320
+internal/worker/fc_template_cache.go
+  s_f67354d4e67e9f::t_ac55f37ba98861 1-175
+internal/worker/fc_template_cache_test.go
+  s_f67354d4e67e9f::t_bd578105ddeae8 1-198
+internal/worker/fc_template_checkpoint_test.go
+  s_f67354d4e67e9f::t_c0cb8912a42ba9 1-103
+internal/worker/fc_template_dynamic.go
+  s_f67354d4e67e9f::t_11c7617e463ef3 76,78-81,98-99,101-102,105,120-124,127
+internal/worker/fc_template_dynamic_test.go
+  s_f67354d4e67e9f::t_4c0f34df720718 145-149,151
+internal/worker/fc_template_slot_test.go
+  s_f67354d4e67e9f::t_6a28eff0397ee3 1-68
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f2f2c7af001babf641c22b226a133ae26becca0c",
+  "prompts": {},
+  "sessions": {
+    "s_f67354d4e67e9f": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "e25efc7e-e0b4-43cc-a085-33ee8f7859d0",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
