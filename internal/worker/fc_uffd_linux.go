@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
@@ -69,109 +70,112 @@ const (
 	fcUFFDChunkPrefetchBytes = 2 << 20
 )
 
-type fcChunkOption func(*ChunkIndexedUFFDBacking)
+// UFFDStats counts work at the backing, before the kernel's copy/zero ioctl.
+// A nonzero plan and its subsequent read are one fault, not two.
+type UFFDStats struct {
+	FaultCount, PagesServed, PagesZeroed uint64
+	PrefetchedChunks, PrefetchHits       uint64
+	SharedCacheHits, SharedCacheMisses   uint64
+	CompressedBytesRead                  uint64
+	TotalFaultServiceNanos               uint64
+}
+
+type fcUFFDCounters struct {
+	faults, served, zeroed       atomic.Uint64
+	prefetched, prefetchHits     atomic.Uint64
+	sharedHits, sharedMisses     atomic.Uint64
+	compressedBytes, serviceTime atomic.Uint64
+}
+
+func (b *fcChunkPager) Stats() UFFDStats {
+	s := &b.stats
+	return UFFDStats{
+		FaultCount: s.faults.Load(), PagesServed: s.served.Load(), PagesZeroed: s.zeroed.Load(),
+		PrefetchedChunks: s.prefetched.Load(), PrefetchHits: s.prefetchHits.Load(),
+		SharedCacheHits: s.sharedHits.Load(), SharedCacheMisses: s.sharedMisses.Load(),
+		CompressedBytesRead: s.compressedBytes.Load(), TotalFaultServiceNanos: s.serviceTime.Load(),
+	}
+}
+
+func (s *fcUFFDCounters) fault(start time.Time, served, zeroed uint64) {
+	s.faults.Add(1)
+	if served != 0 {
+		s.served.Add(served)
+	}
+	if zeroed != 0 {
+		s.zeroed.Add(zeroed)
+	}
+	s.serviceTime.Add(uint64(time.Since(start)))
+}
+
+type fcChunkOption func(*fcChunkPager)
 
 func withChunkCacheMaxBytes(n int) fcChunkOption {
-	return func(b *ChunkIndexedUFFDBacking) { b.maxCacheBytes = min(max(0, n), fcUFFDChunkCacheMaxBytes) }
+	return func(b *fcChunkPager) { b.maxCacheBytes = min(max(0, n), fcUFFDChunkCacheMaxBytes) }
 }
 
-func withChunkPrefetchBudget(n int) fcChunkOption {
-	return func(b *ChunkIndexedUFFDBacking) { b.prefetchBudget = max(0, n) }
-}
+type fcChunkRef struct{ layer, index int }
 
 type fcCachedChunk struct {
-	index int
-	data  *[]byte
+	ref        fcChunkRef
+	data       *[]byte
+	prefetched bool
 }
 
 // ChunkIndexedUFFDBacking overlays immutable, individually verified FCSDC1
 // chunks on a sparse base. Only the index is needed to start paging.
-type ChunkIndexedUFFDBacking struct {
-	base     firecracker.UFFDBacking
-	diffFile *os.File
-	entries  []fcChunkEntry
+type ChunkIndexedUFFDBacking struct{ fcChunkPager }
 
-	// life excludes teardown from foreground operations. Prefetch is joined
-	// separately and never needs life, even while Close is waiting for it.
-	life sync.RWMutex
-	stop chan struct{}
-	wg   sync.WaitGroup
+// Both backings use one resolution and fault path. In particular an upper
+// layer's gap bounds every lower lookup, including delegation to the base.
+type fcChunkPager struct {
+	base       firecracker.UFFDBacking
+	borrowBase bool
+	layers     []fcChunkLayer
+	stats      fcUFFDCounters
 
+	life      sync.RWMutex
+	closeOnce sync.Once
+	closeErr  error
+
+	fcChunkPrefetch
+	shared         *SharedChunkCache
+	expectedDigest *[32]byte
 	mu             sync.Mutex
-	cache          map[int]*list.Element
+	cache          map[fcChunkRef]*list.Element
 	lru            list.List
 	cachedBytes    int
 	maxCacheBytes  int
-	prefetchBudget int
 }
 
-// NewChunkIndexedUFFDBacking consumes both descriptors, including on error.
-// All metadata reads are positional; no chunk is required to open the file.
-func NewChunkIndexedUFFDBacking(base firecracker.UFFDBacking, diffFile *os.File, payload fcHibernationPayload, size int64, opts ...fcChunkOption) (_ *ChunkIndexedUFFDBacking, err error) {
-	defer func() {
-		if err != nil {
-			if base != nil {
-				err = errors.Join(err, base.Close())
-			}
-			if diffFile != nil {
-				err = errors.Join(err, diffFile.Close())
-			}
-		}
-	}()
-	if base == nil || base.Size() != size || size%fcSparsePageSize != 0 || payload.File != "mem.diff.zst" || diffFile == nil {
-		return nil, errors.New("invalid Firecracker chunk overlay inputs")
-	}
-	in := fcImage{File: diffFile}
-	if err = unix.Fstat(int(diffFile.Fd()), &in.before); err != nil {
+// NewChunkIndexedUFFDBacking consumes both descriptors, including on error,
+// unless withSharedBase requests a borrowed base. All metadata reads are
+// positional; no chunk is required to open the file.
+func NewChunkIndexedUFFDBacking(base firecracker.UFFDBacking, diffFile *os.File, payload fcHibernationPayload, size int64, opts ...fcChunkOption) (*ChunkIndexedUFFDBacking, error) {
+	b := new(ChunkIndexedUFFDBacking)
+	if err := b.open(base, []LayeredDiffLayer{{File: diffFile, Payload: payload}}, size, opts); err != nil {
 		return nil, err
 	}
-	if in.before.Mode&unix.S_IFMT != unix.S_IFREG {
-		return nil, errors.New("invalid Firecracker chunk overlay file")
-	}
-	entries, err := fcReadChunkIndex(context.Background(), diffFile, in.before.Size, payload, size)
-	if err != nil {
-		return nil, err
-	}
-	if err = in.unchanged(); err != nil {
-		return nil, err
-	}
-	return fcStartChunkBacking(base, diffFile, entries, opts...), nil
+	return b, nil
 }
 
-// The pinned restore has already validated the source index before cloning.
-func fcStartChunkBacking(base firecracker.UFFDBacking, diff *os.File, entries []fcChunkEntry, opts ...fcChunkOption) *ChunkIndexedUFFDBacking {
-	b := &ChunkIndexedUFFDBacking{
-		base: base, diffFile: diff, entries: entries, cache: make(map[int]*list.Element),
-		maxCacheBytes: fcUFFDChunkCacheMaxBytes, prefetchBudget: fcUFFDChunkPrefetchBytes,
-	}
-	for _, opt := range opts {
-		opt(b)
-	}
-	b.prefetchBudget = min(b.prefetchBudget, b.maxCacheBytes)
-	if b.prefetchBudget > 0 && len(entries) > 0 {
-		b.stop = make(chan struct{})
-		b.wg.Go(b.prefetch)
-	}
-	return b
-}
+func (b *fcChunkPager) Size() int64 { return b.base.Size() }
 
-func (b *ChunkIndexedUFFDBacking) Size() int64 { return b.base.Size() }
-
-// span returns -1 for a gap. Adjacent zero entries are one I/O-free span,
-// but a nonzero span never requires decoding a second chunk.
-func (b *ChunkIndexedUFFDBacking) span(off, n int64) (int, int64) {
-	i := sort.Search(len(b.entries), func(i int) bool { return b.entries[i].end() > off })
-	if i == len(b.entries) {
+// Adjacent zero entries are one I/O-free span, but a nonzero span never
+// requires decoding a second chunk.
+func fcChunkSpan(entries []fcChunkEntry, off, n int64) (int, int64) {
+	i := sort.Search(len(entries), func(i int) bool { return entries[i].end() > off })
+	if i == len(entries) {
 		return -1, n
 	}
-	e := b.entries[i]
+	e := entries[i]
 	if off < e.guestOffset {
 		return -1, min(n, e.guestOffset-off)
 	}
 	end := e.end()
 	if e.kind == fcChunkKindZero {
-		for j := i + 1; j < len(b.entries) && end-off < n; j++ {
-			next := b.entries[j]
+		for j := i + 1; j < len(entries) && end-off < n; j++ {
+			next := entries[j]
 			if next.kind != fcChunkKindZero || next.guestOffset != end {
 				break
 			}
@@ -181,137 +185,195 @@ func (b *ChunkIndexedUFFDBacking) span(off, n int64) (int, int64) {
 	return i, min(n, end-off)
 }
 
-func (b *ChunkIndexedUFFDBacking) PlanBatch(off, maxLen, page int64) (int64, bool, error) {
+func (b *fcChunkPager) resolve(off, limit int64) (fcChunkRef, int64) {
+	for l := range b.layers {
+		i, n := fcChunkSpan(b.layers[l].entries, off, limit)
+		if i >= 0 {
+			return fcChunkRef{l, i}, n
+		}
+		limit = n
+	}
+	return fcChunkRef{layer: -1}, limit
+}
+
+func (b *fcChunkPager) PlanBatch(off, maxLen, page int64) (n int64, zero bool, err error) {
 	b.life.RLock()
 	defer b.life.RUnlock()
-	if b.diffFile == nil {
+	if b.layers == nil {
 		return 0, false, os.ErrClosed
 	}
 	if page <= 0 || off < 0 || off%page != 0 || maxLen < page || maxLen%page != 0 || maxLen > b.Size()-off {
 		return 0, false, errors.New("invalid chunk UFFD window")
 	}
-	i, n := b.span(off, maxLen)
+	start := b.beginDemand(off)
+	defer b.endDemand()
+	ref, n := b.resolve(off, maxLen)
 	if n < page {
 		return page, false, nil // ReadAt composes a huge page across sources.
 	}
 	n -= n % page
-	if i < 0 {
-		return b.base.PlanBatch(off, n, page)
+	if ref.layer < 0 {
+		n, zero, err = b.base.PlanBatch(off, n, page)
+	} else {
+		zero = b.layers[ref.layer].entries[ref.index].kind == fcChunkKindZero
 	}
-	return n, b.entries[i].kind == fcChunkKindZero, nil
+	if zero && err == nil {
+		b.stats.fault(start, 0, uint64(n/page))
+	}
+	return n, zero, err
 }
 
-func (b *ChunkIndexedUFFDBacking) ReadAt(dst []byte, off int64) error {
+func (b *fcChunkPager) ReadAt(dst []byte, off int64) error {
 	b.life.RLock()
 	defer b.life.RUnlock()
-	if b.diffFile == nil {
+	if b.layers == nil {
 		return os.ErrClosed
 	}
 	if off < 0 || int64(len(dst)) > b.Size()-off {
 		return io.ErrUnexpectedEOF
 	}
+	start := b.beginDemand(off)
+	defer b.endDemand()
+	var served, zeroed uint64
+	defer func() { b.stats.fault(start, served, zeroed) }()
 	for len(dst) > 0 {
-		i, n := b.span(off, int64(len(dst)))
+		ref, n := b.resolve(off, int64(len(dst)))
+		pages := uint64(fcMaxExtents(n))
 		switch {
-		case i < 0:
+		case ref.layer < 0:
 			if err := b.base.ReadAt(dst[:n], off); err != nil {
 				return err
 			}
-		case b.entries[i].kind == fcChunkKindZero:
+			// Direct and huge-page reads can include sparse base pages
+			// without having gone through an all-zero PlanBatch.
+			for pos := int64(0); pos < n; pos += fcSparsePageSize {
+				data := dst[pos:min(n, pos+fcSparsePageSize)]
+				if bytes.Equal(data, fcZeroChunk[:len(data)]) {
+					zeroed++
+				} else {
+					served++
+				}
+			}
+		case b.layers[ref.layer].entries[ref.index].kind == fcChunkKindZero:
 			clear(dst[:n])
+			zeroed += pages
 		default:
-			if err := b.readChunk(i, dst[:n], off-b.entries[i].guestOffset); err != nil {
+			if err := b.readChunk(ref, dst[:n], off); err != nil {
 				return err
 			}
+			served += pages
 		}
 		off, dst = off+n, dst[n:]
 	}
 	return nil
 }
 
-func (b *ChunkIndexedUFFDBacking) evictOldest() {
-	v := b.lru.Remove(b.lru.Back()).(fcCachedChunk)
-	delete(b.cache, v.index)
+func (b *fcChunkPager) evictOldest() {
+	v := b.lru.Remove(b.lru.Back()).(*fcCachedChunk)
+	delete(b.cache, v.ref)
 	b.cachedBytes -= len(*v.data)
 	fcReleaseChunk(v.data)
 }
 
-// Copy under the lock on hits so eviction cannot recycle live bytes. On a
-// miss we own a private buffer and never block a fault on prefetch I/O.
-func (b *ChunkIndexedUFFDBacking) readChunk(i int, dst []byte, start int64) error {
+func (b *fcChunkPager) loadChunk(file *os.File, e fcChunkEntry) (*[]byte, error) {
+	job := fcChunkJob{entry: e, data: fcBorrowChunk(int(e.compLen))}
+	if _, err := file.ReadAt(*job.data, e.fileOffset); err != nil {
+		fcReleaseChunk(job.data)
+		return nil, err
+	}
+	b.stats.compressedBytes.Add(uint64(e.compLen))
+	if err := job.unpack(); err != nil {
+		fcReleaseChunk(job.data)
+		return nil, fmt.Errorf("Firecracker memory chunk at %d: %w", e.guestOffset, err)
+	}
+	return job.data, nil
+}
+
+// A nil destination is speculative. Private hits copy under the lock so
+// eviction cannot recycle live bytes. Shared hits borrow immutable storage.
+func (b *fcChunkPager) readChunk(ref fcChunkRef, dst []byte, off int64) error {
+	layer := &b.layers[ref.layer]
+	e := layer.entries[ref.index]
+	start := off - e.guestOffset
+	if b.shared != nil {
+		key := SharedChunkKey{PayloadSHA256: layer.digest, ChunkIdx: uint32(ref.index)}
+		data, err := b.shared.load(key, b, dst == nil, func() ([]byte, error) {
+			buf, err := b.loadChunk(layer.file, e)
+			if err != nil {
+				return nil, err
+			}
+			// Detach from the pool forever, including after eviction.
+			return *buf, nil
+		})
+		if err == nil {
+			copy(dst, data[start:])
+		}
+		return err
+	}
 	b.mu.Lock()
-	if hit := b.cache[i]; hit != nil {
+	if hit := b.cache[ref]; hit != nil {
+		v := hit.Value.(*fcCachedChunk)
+		if dst != nil && v.prefetched {
+			v.prefetched = false
+			b.stats.prefetchHits.Add(1)
+		}
 		b.lru.MoveToFront(hit)
-		copy(dst, (*hit.Value.(fcCachedChunk).data)[start:])
+		copy(dst, (*v.data)[start:])
 		b.mu.Unlock()
 		return nil
 	}
 	b.mu.Unlock()
 
-	e := b.entries[i]
-	job := fcChunkJob{entry: e, data: fcBorrowChunk(int(e.compLen))}
-	if _, err := b.diffFile.ReadAt(*job.data, e.fileOffset); err != nil {
-		fcReleaseChunk(job.data)
+	if dst == nil && !b.waitIdle() {
+		return os.ErrClosed
+	}
+	data, err := b.loadChunk(layer.file, e)
+	if err != nil {
 		return err
 	}
-	if err := job.unpack(); err != nil {
-		fcReleaseChunk(job.data)
-		return fmt.Errorf("Firecracker memory chunk at %d: %w", e.guestOffset, err)
-	}
-	copy(dst, (*job.data)[start:])
-	n := len(*job.data)
+	copy(dst, (*data)[start:])
+	n := len(*data)
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if n > b.maxCacheBytes || b.cache[i] != nil {
+	if n > b.maxCacheBytes || b.cache[ref] != nil {
 		// A concurrent demand read or prefetch may have won the race.
-		fcReleaseChunk(job.data)
+		fcReleaseChunk(data)
 		return nil
 	}
 	for b.cachedBytes+n > b.maxCacheBytes {
 		b.evictOldest()
 	}
-	b.cache[i] = b.lru.PushFront(fcCachedChunk{i, job.data})
+	b.cache[ref] = b.lru.PushFront(&fcCachedChunk{ref, data, dst == nil})
 	b.cachedBytes += n
+	if dst == nil {
+		b.stats.prefetched.Add(1)
+	}
 	return nil
 }
 
-func (b *ChunkIndexedUFFDBacking) prefetch() {
-	left := b.prefetchBudget
-	for i, e := range b.entries {
-		select {
-		case <-b.stop:
-			return
-		default:
+func (b *fcChunkPager) Close() error {
+	b.closeOnce.Do(func() {
+		// Stop speculative work even if a foreground reader still owns life.
+		if b.stop != nil {
+			close(b.stop)
+			b.wg.Wait()
 		}
-		if e.kind == fcChunkKindZero {
-			continue
+		b.life.Lock()
+		defer b.life.Unlock()
+		for b.lru.Len() != 0 {
+			b.evictOldest()
 		}
-		if int(e.rawLen) > left || b.readChunk(i, nil, 0) != nil {
-			return // Demand reads must verify the chunk for themselves.
+		for _, layer := range b.layers {
+			if !layer.borrowed {
+				b.closeErr = errors.Join(b.closeErr, layer.file.Close())
+			}
 		}
-		left -= int(e.rawLen)
-		if left == 0 {
-			return
+		b.layers = nil
+		if !b.borrowBase {
+			b.closeErr = errors.Join(b.closeErr, b.base.Close())
 		}
-	}
-}
-
-func (b *ChunkIndexedUFFDBacking) Close() error {
-	b.life.Lock()
-	defer b.life.Unlock()
-	if b.diffFile == nil {
-		return nil
-	}
-	if b.stop != nil {
-		close(b.stop)
-		b.wg.Wait()
-	}
-	for b.lru.Len() != 0 {
-		b.evictOldest()
-	}
-	err := errors.Join(b.diffFile.Close(), b.base.Close())
-	b.diffFile = nil
-	return err
+	})
+	return b.closeErr
 }
 
 // Return the very inode whose magic we checked, or nil for the legacy
@@ -459,14 +521,14 @@ func (o *fcUFFDOverlay) close() {
 func fcPinnedMemOverlay(ctx context.Context, vmDir string, overlay *fcUFFDOverlay) (backing firecracker.UFFDBacking, err error) {
 	p, size := overlay.meta.MemPayload, overlay.meta.MemLogicalBytes
 	base, src := overlay.base, overlay.chunks
-	var entries []fcChunkEntry
+	var layer fcChunkLayer
 	access := os.O_WRONLY
 	if src != nil {
 		if base.mem.before.Size != size {
 			return nil, errors.New("Firecracker UFFD base size mismatch")
 		}
 		// Reject a bad address map before creating anything in VM custody.
-		entries, err = fcReadChunkIndex(ctx, src.File, src.before.Size, p, size)
+		err = layer.readIndex(ctx, src, p, size)
 		if err != nil {
 			return nil, err
 		}
@@ -506,7 +568,14 @@ func fcPinnedMemOverlay(ctx context.Context, vmDir string, overlay *fcUFFDOverla
 		if err != nil {
 			return nil, errors.Join(err, pinned.Close())
 		}
-		return fcStartChunkBacking(pinned, parent, entries), nil
+		layer.file = parent
+		b := new(ChunkIndexedUFFDBacking)
+		// All VMs in this worker can share decompressed bytes from the
+		// verified fork point, even though each owns a different clone.
+		b.configure(pinned, []fcChunkOption{withSharedChunkCache(fcNodeSharedChunks)})
+		b.layers = []fcChunkLayer{layer}
+		b.start()
+		return b, nil
 	}
 	backing, err = fcDecodeMemOverlay(ctx, pinned, overlay.path, vmDir, p, size, parent)
 	if err == nil {
