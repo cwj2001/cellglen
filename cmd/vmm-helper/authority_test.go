@@ -509,6 +509,103 @@ func TestHelperReservesOneSlotPerID(t *testing.T) {
 	}
 }
 
+func TestSlotIndexRecognizesOwnPublications(t *testing.T) {
+	h, _ := slotNetworkFixture(t)
+	s := state{ID: "saved", Index: 1}
+	check := func(id string, present bool, reloads uint64) {
+		t.Helper()
+		slot, found, err := h.lookupSlotByID(id)
+		if err != nil || found != present || found && slot != s.Index {
+			t.Fatalf("lookup %q: slot=%d found=%t err=%v", id, slot, found, err)
+		}
+		if h.idxReloads != reloads {
+			t.Fatalf("lookup %q: %d disk reloads, want %d", id, h.idxReloads, reloads)
+		}
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(h.reserveSlot(s))
+	check(s.ID, true, 0)
+	s.ExecutionStarted = true
+	must(h.save(s))
+	check(s.ID, true, 0)
+	must(h.unlinkSlotState(s.Index))
+	check(s.ID, false, 0)
+
+	path := filepath.Join(h.slots.Name(), stateName(s.Index))
+	record := func(id string) []byte {
+		t.Helper()
+		b, err := json.Marshal(state{ID: id, Index: s.Index})
+		must(err)
+		return b
+	}
+	must(os.WriteFile(path, record("first"), 0600))
+	check("first", true, 1)
+	must(os.WriteFile(path, record("other"), 0600))
+	check("first", false, 2)
+	check("other", true, 2)
+	atomicWriteFile(t, path, record("third"))
+	check("other", false, 3)
+	check("third", true, 3)
+	must(os.Remove(path))
+	check("third", false, 4)
+
+	// A second MOVED_TO can coalesce with our own. The inode check must
+	// still reject the saved stamp. Mixed move/write masks must reload too.
+	must(h.save(s))
+	atomicWriteFile(t, path, record("moved"))
+	check(s.ID, false, 5)
+	check("moved", true, 5)
+	must(h.save(s))
+	must(os.WriteFile(path, record("mixed"), 0600))
+	check(s.ID, false, 6)
+	check("mixed", true, 6)
+}
+
+func TestReserveSlotDuplicateCleansTemporaryFile(t *testing.T) {
+	h, network := slotNetworkFixture(t)
+	other, err := network.open(h.slots.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.close()
+	// Separate authorities contend on ids.lock, with disjoint slot locks.
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for i, a := range []*authority{h, other} {
+		go func() {
+			<-start
+			unlock, err := a.lockSlot(i + 1)
+			if err == nil {
+				err = a.reserveSlot(state{ID: "one-owner", Index: i + 1})
+				unlock()
+			}
+			results <- err
+		}()
+	}
+	close(start)
+	successes := 0
+	for range 2 {
+		if err := <-results; err == nil {
+			successes++
+		} else if !strings.Contains(err.Error(), "id already owns a slot") {
+			t.Errorf("unexpected reservation error: %v", err)
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("duplicate ID acquired %d slots", successes)
+	}
+	for _, n := range []int{1, 2} {
+		if _, err := os.Lstat(filepath.Join(h.slots.Name(), stateName(n)+".tmp")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("slot %d temporary file after reservation: %v", n, err)
+		}
+	}
+}
+
 func TestStateMountRequiresNosuidNoexec(t *testing.T) {
 	for _, flags := range []int64{0, unix.ST_NOSUID, unix.ST_NOEXEC} {
 		if err := validateStateMount(flags); err == nil {

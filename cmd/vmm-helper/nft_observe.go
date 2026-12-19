@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash"
 	"net/netip"
+	"os"
 	"slices"
 	"time"
 
@@ -27,39 +28,154 @@ var (
 	errNFTBounds      = errors.New("nft observation exceeds bounds")
 )
 
+type verifiedDigestEntry struct {
+	birth             string
+	generation        uint32
+	policyDigest      string
+	planDigest        string
+	nsDev, nsIno      uint64
+	nsNFTGen          uint32
+	hostNFTGen        uint32
+	hasLocals         bool
+	digestFormat      string
+	enforcementDigest string
+}
+
+func (h *authority) invalidateDigestCache(n int) {
+	h.digestMu.Lock()
+	delete(h.digestCache, n)
+	h.digestMu.Unlock()
+}
+
+func currentNFTGeneration() (uint32, error) {
+	conn, err := newNFTReader()
+	if err != nil {
+		return 0, err
+	}
+	defer conn.CloseLasting()
+	return conn.generation()
+}
+
+// A single GETGEN is atomic; unlike a multipart projection it doesn't need
+// to exclude other slots' NAT commits. Any uncertainty requires a full dump.
+func (h *authority) cachedEnforcementDigest(s state, ns *os.File, st unix.Stat_t) (string, bool) {
+	h.digestMu.Lock()
+	entry, ok := h.digestCache[s.Index]
+	h.digestMu.Unlock()
+	r := &s.Receipt
+	if !ok || entry.digestFormat != s.EnforcementDigestFormat ||
+		entry.birth != r.Birth || entry.generation != r.Generation ||
+		entry.policyDigest != r.PolicyDigest || entry.planDigest != r.PlanDigest ||
+		entry.hasLocals != (len(s.HostStoragePorts) > 0) || entry.enforcementDigest != r.EnforcementDigest ||
+		entry.nsDev != uint64(st.Dev) || entry.nsIno != st.Ino {
+		return "", false
+	}
+	var gen uint32
+	err := inPinnedNetworkNamespace(ns, func() error {
+		var err error
+		gen, err = currentNFTGeneration()
+		return err
+	})
+	if err != nil || gen != entry.nsNFTGen {
+		return "", false
+	}
+	gen, err = currentNFTGeneration()
+	if err != nil || gen != entry.hostNFTGen {
+		return "", false
+	}
+	return entry.enforcementDigest, true
+}
+
 func (h *authority) enforcementDigestNetlink(s state) (string, error) {
+	// Both the generation probe and the full dump use this exact inode.
+	ns, err := absolute(netnsDir+"/"+namespace(s.Index), unix.O_RDONLY)
+	if err != nil {
+		return "", err
+	}
+	defer ns.Close()
+	st, err := statFile(ns)
+	if err != nil {
+		return "", err
+	}
+	r := &s.Receipt
+	sameNS := r.NamespaceInode == 0 || r.NamespaceDevice == uint64(st.Dev) && r.NamespaceInode == st.Ino
+	// Lease deadlines and dynamic elements must be checked on every read.
+	cacheable := r.Birth != "" && s.DomainLeases == nil
+	if cacheable && sameNS && r.EnforcementDigest != "" {
+		if digest, ok := h.cachedEnforcementDigest(s, ns, st); ok {
+			return digest, nil
+		}
+	}
+
 	sum := sha256.New()
-	if err := inNetworkNamespace(namespace(s.Index), func() error {
+	var nsGen uint32
+	if err := inPinnedNetworkNamespace(ns, func() error {
 		conn, err := newNFTReader()
 		if err != nil {
 			return err
 		}
 		defer conn.CloseLasting()
-		digest, err := observeNamespaceRulesetNetlink(conn, s, egressdns.ReadSetElementsNetlink, time.Now)
+		h.digestDumps.Add(1)
+		digest, gen, err := observeNamespaceRulesetNetlink(conn, s, egressdns.ReadSetElementsNetlink, time.Now)
 		if err != nil {
 			return err
 		}
+		nsGen = gen
 		sum.Write(digest)
 		return nil
 	}); err != nil {
 		return "", err
 	}
-	if err := h.withHostNFTLock(unix.LOCK_SH, func() error {
+	hostGen, err := h.observeHostNAT(sum, s, true)
+	if err != nil {
+		return "", err
+	}
+	if !sameNS {
+		return "", errors.New("network namespace identity mismatch")
+	}
+	digest := hex.EncodeToString(sum.Sum(nil))
+	if cacheable {
+		entry := verifiedDigestEntry{
+			birth: r.Birth, generation: r.Generation, policyDigest: r.PolicyDigest, planDigest: r.PlanDigest,
+			nsDev: uint64(st.Dev), nsIno: st.Ino, nsNFTGen: nsGen, hostNFTGen: hostGen,
+			hasLocals: len(s.HostStoragePorts) > 0, digestFormat: s.EnforcementDigestFormat, enforcementDigest: digest,
+		}
+		h.digestMu.Lock()
+		if h.digestCache == nil {
+			h.digestCache = make(map[int]verifiedDigestEntry)
+		}
+		h.digestCache[s.Index] = entry
+		h.digestMu.Unlock()
+	}
+	return digest, nil
+}
+
+func (h *authority) observeHostNAT(sum hash.Hash, s state, native bool) (uint32, error) {
+	var hostGen uint32
+	err := h.withHostNFTLock(unix.LOCK_SH, func() (err error) {
+		defer func() {
+			if err != nil {
+				h.hostNATReady.Store(false)
+			}
+		}()
+		locals := len(s.HostStoragePorts) > 0
+		if !native {
+			return observeHostNATCLI(sum, s.Index, locals)
+		}
 		conn, err := newNFTReader()
 		if err != nil {
 			return err
 		}
 		defer conn.CloseLasting()
-		digest, err := observeHostNATNetlink(conn, s.Index, veth(s.Index), len(s.HostStoragePorts) > 0)
+		digest, gen, err := observeHostNATNetlink(conn, s.Index, locals)
 		if err != nil {
 			return err
 		}
+		hostGen = gen
 		sum.Write(digest)
 		return nil
-	}); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(sum.Sum(nil)), nil
+	})
+	return hostGen, err
 }
 
 // Frame each field by kind and length; expressions and rules are never
@@ -116,11 +232,28 @@ func (c *nftReader) generation() (uint32, error) {
 	return 0, errNFTUnavailable
 }
 
-func observeNamespaceRulesetNetlink(conn *nftReader, s state, readSet egressdns.SetElementReader, clock func() time.Time) ([]byte, error) {
+func (conn *nftReader) stableProjection(dump func() ([]byte, error)) ([]byte, uint32, error) {
 	gen, err := conn.generation()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
+	digest, err := dump()
+	if end, e := conn.generation(); e != nil || gen != end {
+		return nil, 0, errNFTUnavailable
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	return digest, gen, nil
+}
+
+func observeNamespaceRulesetNetlink(conn *nftReader, s state, readSet egressdns.SetElementReader, clock func() time.Time) ([]byte, uint32, error) {
+	return conn.stableProjection(func() ([]byte, error) {
+		return conn.namespaceRuleset(s, readSet, clock)
+	})
+}
+
+func (conn *nftReader) namespaceRuleset(s state, readSet egressdns.SetElementReader, clock func() time.Time) ([]byte, error) {
 	tables, err := conn.ListTables()
 	if err != nil {
 		return nil, err
@@ -196,9 +329,6 @@ func observeNamespaceRulesetNetlink(conn *nftReader, s state, readSet egressdns.
 		if len(p.anonymous) != 0 {
 			return nil, errNFTMismatch
 		}
-	}
-	if end, err := conn.generation(); err != nil || gen != end {
-		return nil, errNFTUnavailable
 	}
 	return p.sum.Sum(nil), nil
 }
@@ -297,59 +427,173 @@ func (p *nftProjection) tableSets(conn *nftReader, table *nftables.Table, s stat
 	return nil
 }
 
-func observeHostNATNetlink(conn *nftReader, n int, iface string, locals bool) ([]byte, error) {
+func observeHostNATNetlink(conn *nftReader, n int, locals bool) ([]byte, uint32, error) {
+	return conn.stableProjection(func() ([]byte, error) {
+		return conn.hostNATProjection(n, locals)
+	})
+}
+
+func (conn *nftReader) hostNATProjection(n int, locals bool) ([]byte, error) {
 	table, err := conn.ListTableOfFamily(vmmTableName, nftables.TableFamilyINet)
 	if err != nil {
 		return nil, err
 	}
-	table.Use = 0
+	if table.Flags != 0 {
+		return nil, errNFTMismatch
+	}
+	table.Use = 0 // sibling DNAT chains are not part of this slot's receipt
 	p := nftProjection{sum: sha256.New()}
-	observe := func(name string) error {
-		chain, err := conn.ListChain(table, name)
-		if err != nil {
-			return err
-		}
-		return p.chain(conn, chain)
+	if err := p.metadata("table", table); err != nil {
+		return nil, err
 	}
 	if locals {
-		if err := observe(fmt.Sprintf("vm_%d", n)); err != nil {
+		chain, err := conn.ListChain(table, fmt.Sprintf("vm_%d", n))
+		if err != nil {
+			return nil, err
+		}
+		if err := p.chain(conn, chain); err != nil {
 			return nil, err
 		}
 	}
-	if err := observe(hostNATChainName); err != nil {
-		return nil, err
-	}
-	set, err := conn.GetSetByName(table, hostNATSetName)
+	chain, err := conn.ListChain(table, hostNATChainName)
 	if err != nil {
 		return nil, err
 	}
-	if set.KeyType != nftables.TypeIFName || set.Anonymous || set.Interval || set.Dynamic || set.IsMap || set.HasTimeout || set.Concatenation {
+	raw, err := conn.hostNATRule(chain)
+	if err != nil {
+		return nil, err
+	}
+	p.field(hostNATChainName, raw)
+	return p.sum.Sum(nil), nil
+}
+
+// Verify the wire expressions, not GetRules: the latter silently drops
+// unknown expressions. A newly minted receipt must reject drift too.
+func (conn *nftReader) hostNATRule(chain *nftables.Chain) ([]byte, error) {
+	if chain.Type != nftables.ChainTypeNAT || chain.Hooknum == nil || *chain.Hooknum != *nftables.ChainHookPostrouting ||
+		chain.Priority == nil || *chain.Priority != *nftables.ChainPriorityNATSource ||
+		chain.Policy == nil || *chain.Policy != nftables.ChainPolicyAccept {
 		return nil, errNFTMismatch
 	}
-	set.ID = 0
-	if err := p.metadata("set", set); err != nil {
+	rules, err := conn.chainRules(chain)
+	if err != nil {
 		return nil, err
 	}
-	key := ifnameBytes(iface)
-	if err := conn.hostNATElement(key); err != nil {
+	if len(rules) != 1 {
+		return nil, errNFTMismatch
+	}
+	ad, err := netlink.NewAttributeDecoder(rules[0].Data[4:])
+	if err != nil {
 		return nil, err
 	}
-	p.field("slot", key)
-	return p.sum.Sum(nil), nil
+	var raw []byte
+	for ad.Next() {
+		switch ad.Type() {
+		case unix.NFTA_RULE_TABLE:
+			if ad.String() != vmmTableName {
+				return nil, errNFTMismatch
+			}
+		case unix.NFTA_RULE_CHAIN:
+			if ad.String() != hostNATChainName {
+				return nil, errNFTMismatch
+			}
+		case unix.NFTA_RULE_HANDLE, unix.NFTA_RULE_POSITION, unix.NFTA_RULE_PAD:
+		case unix.NFTA_RULE_EXPRESSIONS:
+			if raw != nil {
+				return nil, errNFTMismatch
+			}
+			raw = ad.Bytes()
+			ad.Nested(checkHostNATExpressions)
+		default:
+			return nil, errNFTMismatch
+		}
+	}
+	if err := ad.Err(); err != nil {
+		return nil, err
+	}
+	if raw == nil {
+		return nil, errNFTMismatch
+	}
+	return raw, nil
+}
+
+func checkHostNATExpressions(list *netlink.AttributeDecoder) error {
+	if list.Len() != len(hostNATExprs) {
+		return errNFTMismatch
+	}
+	list.ByteOrder = binary.BigEndian
+	for _, want := range hostNATExprs {
+		if !list.Next() || list.Type() != unix.NFTA_LIST_ELEM {
+			return errNFTMismatch
+		}
+		list.Nested(func(e *netlink.AttributeDecoder) error {
+			if e.Len() != 2 || !e.Next() || e.Type() != unix.NFTA_EXPR_NAME {
+				return errNFTMismatch
+			}
+			name := e.String()
+			if !e.Next() || e.Type() != unix.NFTA_EXPR_DATA {
+				return errNFTMismatch
+			}
+			e.Nested(func(data *netlink.AttributeDecoder) error {
+				u32 := func(key uint16, value uint32) bool {
+					return data.Next() && data.Type() == key && data.Uint32() == value
+				}
+				switch x := want.(type) {
+				case *expr.Meta:
+					if name != "meta" || data.Len() != 2 || !u32(unix.NFTA_META_KEY, uint32(x.Key)) || !u32(unix.NFTA_META_DREG, x.Register) {
+						return errNFTMismatch
+					}
+				case *expr.Cmp:
+					if name != "cmp" || data.Len() != 3 || !u32(unix.NFTA_CMP_SREG, x.Register) || !u32(unix.NFTA_CMP_OP, uint32(x.Op)) ||
+						!data.Next() || data.Type() != unix.NFTA_CMP_DATA {
+						return errNFTMismatch
+					}
+					data.Nested(func(value *netlink.AttributeDecoder) error {
+						if value.Len() != 1 || !value.Next() || value.Type() != unix.NFTA_DATA_VALUE || !bytes.Equal(value.Bytes(), x.Data) {
+							return errNFTMismatch
+						}
+						return nil
+					})
+				case *expr.Masq:
+					if name != "masq" || data.Len() != 0 {
+						return errNFTMismatch
+					}
+				default:
+					return errNFTMismatch
+				}
+				return data.Err()
+			})
+			return e.Err()
+		})
+	}
+	return list.Err()
+}
+
+func (conn *nftReader) chainRules(chain *nftables.Chain) ([]netlink.Message, error) {
+	a := netlink.NewAttributeEncoder()
+	a.String(unix.NFTA_RULE_TABLE, chain.Table.Name)
+	a.String(unix.NFTA_RULE_CHAIN, chain.Name)
+	msg, err := nftMessage(unix.NFT_MSG_GETRULE, chain.Table.Family, netlink.Dump, a)
+	if err != nil {
+		return nil, err
+	}
+	rules, err := conn.wire.Execute(msg)
+	if err != nil {
+		return nil, err
+	}
+	for _, rule := range rules {
+		if rule.Header.Type != unix.NFNL_SUBSYS_NFTABLES<<8|unix.NFT_MSG_NEWRULE || rule.Header.Flags&unix.NLM_F_DUMP_INTR != 0 || len(rule.Data) < 4 || nftables.TableFamily(rule.Data[0]) != chain.Table.Family {
+			return nil, errNFTUnavailable
+		}
+	}
+	return rules, nil
 }
 
 func (p *nftProjection) chain(conn *nftReader, chain *nftables.Chain) error {
 	if err := p.metadata("chain", chain); err != nil {
 		return err
 	}
-	a := netlink.NewAttributeEncoder()
-	a.String(unix.NFTA_RULE_TABLE, chain.Table.Name)
-	a.String(unix.NFTA_RULE_CHAIN, chain.Name)
-	msg, err := nftMessage(unix.NFT_MSG_GETRULE, chain.Table.Family, netlink.Dump, a)
-	if err != nil {
-		return err
-	}
-	rules, err := conn.wire.Execute(msg)
+	rules, err := conn.chainRules(chain)
 	if err != nil {
 		return err
 	}
@@ -358,9 +602,6 @@ func (p *nftProjection) chain(conn *nftReader, chain *nftables.Chain) error {
 		return errNFTBounds
 	}
 	for _, rule := range rules {
-		if rule.Header.Type != unix.NFNL_SUBSYS_NFTABLES<<8|unix.NFT_MSG_NEWRULE || rule.Header.Flags&unix.NLM_F_DUMP_INTR != 0 || len(rule.Data) < 4 || nftables.TableFamily(rule.Data[0]) != chain.Table.Family {
-			return errNFTUnavailable
-		}
 		p.field("rule", nil)
 		ad, err := netlink.NewAttributeDecoder(rule.Data[4:])
 		if err != nil {

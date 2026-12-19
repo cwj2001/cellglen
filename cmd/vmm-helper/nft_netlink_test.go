@@ -12,7 +12,6 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +19,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egress/nflog"
 	"github.com/cwj2001/cellglen/internal/egressdns"
+	"github.com/cwj2001/cellglen/internal/testuserns"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/google/nftables"
 	"golang.org/x/net/dns/dnsmessage"
@@ -161,7 +161,10 @@ func compileNFTScenario(t *testing.T, cfg firecracker.JailConfig, req firecracke
 	nftRequire(t, err)
 	script, err := namespaceNATScript(rules, host, peer, published, plan.HostStoragePorts, broker, plan.Policy)
 	nftRequire(t, err)
-	return nftScenario{script, state{Index: 1, Policy: &plan.Policy, HostStoragePorts: plan.HostStoragePorts, PublishedTCP: published}}
+	return nftScenario{script, state{
+		Index: 1, Policy: &plan.Policy, HostStoragePorts: plan.HostStoragePorts, PublishedTCP: published,
+		Receipt: firecracker.NetworkReceipt{Generation: generation, PolicyDigest: plan.Policy.Digest, PlanDigest: rules.Digest},
+	}}
 }
 
 func domainNFTScenario(t *testing.T, generation uint32) (nftScenario, *egress.DomainDestinationPolicy) {
@@ -253,40 +256,35 @@ func TestNetlinkCounterScope(t *testing.T) {
 	}
 }
 
-// Probe only the prerequisite. Failures in the actual namespace test must
-// still surface even if they also report EPERM.
 func requireUnprivilegedUserNS(t *testing.T) {
 	t.Helper()
-	if _, err := exec.LookPath("unshare"); err != nil {
-		t.Skipf("unshare not installed: %v", err)
-	}
-	probe := exec.Command("unshare", "-Urn", "true")
-	probe.Env = append(os.Environ(), "LC_ALL=C")
-	if out, err := probe.CombinedOutput(); err != nil {
-		msg := string(out)
-		if strings.Contains(msg, "Operation not permitted") || (strings.Contains(msg, "uid_map") && strings.Contains(msg, "EPERM")) {
-			t.Skipf("unprivileged userns unavailable: %s", out)
-		}
-		t.Fatalf("userns prerequisite probe failed: %v\n%s", err, out)
-	}
+	testuserns.Require(t, "-Urn")
 }
 
-// Run in one disposable user, mount and network namespace. Do not skip
-// silently if this host cannot exercise the actual nf_tables ABI.
-func TestNFTNetlinkKernel(t *testing.T) {
-	const marker = "VMM_HELPER_NFT_TEST_PARENT_NETNS"
+// Probe only in the parent, before re-exec in disposable user, mount and
+// network namespaces. A failure in the child is always a test failure.
+func privateTestNetNS(t *testing.T) bool {
+	t.Helper()
+	const marker = "VMM_HELPER_TEST_PARENT_NETNS"
 	ns, err := os.Readlink("/proc/self/ns/net")
 	nftRequire(t, err)
 	if parent := os.Getenv(marker); parent == "" {
 		requireUnprivilegedUserNS(t)
-		cmd := exec.Command("unshare", "-Urn", "-m", os.Args[0], "-test.run=^TestNFTNetlinkKernel$", "-test.v")
+		cmd := exec.Command("unshare", "-Urn", "-m", os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
 		cmd.Env = append(os.Environ(), marker+"="+ns, "VMM_HELPER_TEST_MOUNT_NS=1")
 		out, err := cmd.CombinedOutput()
 		t.Logf("unshare -Urn: \n%s", out)
 		nftRequire(t, err)
-		return
+		return false
 	} else if parent == ns {
 		t.Fatal("refusing to modify parent network namespace")
+	}
+	return true
+}
+
+func TestNFTNetlinkKernel(t *testing.T) {
+	if !privateTestNetNS(t) {
+		return
 	}
 	t.Setenv(nftBackendEnv, "netlink")
 	t.Run("RulesetParity", testNFTRulesetParity)
@@ -295,6 +293,7 @@ func TestNFTNetlinkKernel(t *testing.T) {
 	t.Run("Counters", testNFTCounters)
 	t.Run("Enforcement", testNFTEnforcement)
 	t.Run("NamespaceIsolation", testNFTNamespaceIsolation)
+	t.Run("DigestCache", testNFTDigestCache)
 }
 
 func nftTestReader(t *testing.T) *nftReader {
@@ -307,7 +306,7 @@ func nftTestReader(t *testing.T) *nftReader {
 
 func nftNamespaceObservation(t *testing.T, conn *nftReader, s state) []byte {
 	t.Helper()
-	digest, err := observeNamespaceRulesetNetlink(conn, s, egressdns.ReadSetElementsNetlink, time.Now)
+	digest, _, err := observeNamespaceRulesetNetlink(conn, s, egressdns.ReadSetElementsNetlink, time.Now)
 	nftRequire(t, err)
 	return digest
 }
@@ -436,86 +435,149 @@ func testNFTRulesetParity(t *testing.T) {
 
 func testNFTHostNAT(t *testing.T) {
 	conn := nftTestReader(t)
+	table := &nftables.Table{Name: vmmTableName, Family: nftables.TableFamilyINet}
 	const host = "10.200.0.2"
-	const iface = "cgv1"
 	observe := func(locals bool) []byte {
 		t.Helper()
-		d, err := observeHostNATNetlink(conn, 1, iface, locals)
+		d, _, err := observeHostNATNetlink(conn, 1, locals)
 		nftRequire(t, err)
 		return d
 	}
-	cliObservation := func(locals bool) []byte {
+	wire := func() []byte {
 		t.Helper()
-		chain, err := observeNFT("chain", "inet", vmmTableName, hostNATChainName)
+		chain, err := conn.ListChain(table, hostNATChainName)
 		nftRequire(t, err)
-		elem, err := observeHostNATElement(iface)
+		raw, err := conn.hostNATRule(chain)
 		nftRequire(t, err)
-		parts := [][]byte{chain, elem}
-		if locals {
-			dnat, err := observeNFT("chain", "inet", vmmTableName, "vm_1")
-			nftRequire(t, err)
-			parts = append(parts, dnat)
+		return raw
+	}
+	generation := func() uint32 {
+		t.Helper()
+		gen, err := conn.generation()
+		nftRequire(t, err)
+		return gen
+	}
+	absent := func(name string) {
+		t.Helper()
+		chains, err := conn.ListChains()
+		nftRequire(t, err)
+		for _, c := range chains {
+			if c.Table.Name == vmmTableName && c.Name == name {
+				t.Fatalf("stale chain %s", name)
+			}
 		}
-		return bytes.Join(parts, []byte{0})
 	}
 	for _, ports := range [][]uint16{nil, {8443, 9443}} {
 		enabled := len(ports) > 0
 		nftRequire(t, nft("flush ruleset\n"))
-		nftRequire(t, applyHostUpNetlink(1, iface, host, ports))
-		nftRequire(t, applyHostUpNetlink(1, iface, host, ports))
-		native := cliObservation(enabled)
+		h := &authority{teardown: &asyncTeardown{}}
+		nftRequire(t, h.ensureHostNATInitialized(true))
+		before := generation()
+		first := state{Index: 1, HostStoragePorts: ports}
+		for range 2 {
+			nftRequire(t, h.upHostNAT(true, first, host))
+		}
+		if !enabled && generation() != before {
+			t.Fatal("ordinary net-up committed host rules")
+		}
+		raw := wire()
+		native, err := observeNFT("table", "inet", vmmTableName)
+		nftRequire(t, err)
 		baseline := observe(enabled)
-		nftRequire(t, applyHostUpNetlink(2, "cgv2", "10.200.0.4", []uint16{443}))
+		second := state{Index: 2, HostStoragePorts: []uint16{443}}
+		nftRequire(t, h.upHostNAT(true, second, "10.200.0.4"))
 		if !bytes.Equal(observe(enabled), baseline) {
 			t.Fatal("sibling up changed host identity")
 		}
-		nftRequire(t, applyHostDownNetlink(2, "cgv2"))
+		nftRequire(t, h.downHostNAT(true, second))
+		absent("vm_2")
 		if !bytes.Equal(observe(enabled), baseline) {
 			t.Fatal("sibling down changed host identity")
 		}
-		nftRequire(t, nft("flush ruleset\n"+hostUpNFTScript(1, iface, host, ports)))
-		sameNFTBytes(t, native, cliObservation(enabled))
-		if !bytes.Equal(observe(enabled), baseline) {
-			t.Fatal("host digest differs by installer")
+		before = generation()
+		h = &authority{teardown: &asyncTeardown{}}
+		nftRequire(t, h.ensureHostNATInitialized(true))
+		if generation() != before || h.hostLocalChains[1] != enabled {
+			t.Fatal("restart rewrote correct NAT or lost local DNAT inventory")
+		}
+		nftRequire(t, h.upHostNAT(true, state{Index: 1}, host))
+		absent("vm_1")
+		before = generation()
+		nftRequire(t, h.downHostNAT(true, state{Index: 1}))
+		if generation() != before {
+			t.Fatal("ordinary net-down committed host rules")
+		}
+		nftRequire(t, nft("flush ruleset\n"+hostInitNFTScript()+hostUpNFTScript(1, veth(1), host, ports)))
+		cli, err := observeNFT("table", "inet", vmmTableName)
+		nftRequire(t, err)
+		sameNFTBytes(t, native, cli)
+		if !bytes.Equal(wire(), raw) || !bytes.Equal(observe(enabled), baseline) {
+			t.Fatal("host rule bytes or digest differ by installer")
 		}
 	}
-	nftRequire(t, applyHostUpNetlink(1, iface, host, nil))
-	if _, err := observeHostNATNetlink(conn, 1, iface, true); err == nil {
+	nftRequire(t, applyHostUpNetlink(1, veth(1), host, nil))
+	if _, _, err := observeHostNATNetlink(conn, 1, true); err == nil {
 		t.Fatal("obsolete local chain survived")
 	}
-	nftRequire(t, applyHostUpNetlink(1, iface, host, []uint16{443}))
+	nftRequire(t, applyHostUpNetlink(1, veth(1), host, []uint16{443}))
 	nftRequire(t, nft("add chain inet cellglen_vmm vmnat_1\nadd rule inet cellglen_vmm vmnat_1 accept\n"))
 	for range 2 {
-		nftRequire(t, applyHostDownNetlink(1, iface))
+		nftRequire(t, destroyHostNFT(1, true))
 	}
-	if _, err := observeHostNATElement(iface); err == nil {
-		t.Fatal("slot element survived down")
-	}
-	if _, err := observeHostNATNetlink(conn, 1, iface, false); err == nil {
-		t.Fatal("missing slot element accepted")
-	}
-	chains, err := conn.ListChains()
-	nftRequire(t, err)
-	for _, c := range chains {
-		if c.Name == "vm_1" || c.Name == "vmnat_1" {
-			t.Errorf("stale chain %s", c.Name)
-		}
-	}
+	absent("vm_1")
+	absent("vmnat_1")
+	observe(false)
 	nftRequire(t, nft("flush ruleset\n"))
-	nftRequire(t, applyHostDownNetlink(1, iface))
-	nftRequire(t, applyHostDownNetlink(1, iface))
-	set, err := conn.GetSetByName(&nftables.Table{Name: vmmTableName, Family: nftables.TableFamilyINet}, hostNATSetName)
-	nftRequire(t, err)
-	if set.KeyType != nftables.TypeIFName {
-		t.Fatalf("unexpected host set key: %+v", set)
+	for range 2 {
+		nftRequire(t, destroyHostNFT(1, true))
 	}
 	// Exercise the pre-DESTROY fallback on a kernel with both APIs.
-	nftRequire(t, applyHostUpNetlink(1, iface, host, []uint16{1234}))
+	nftRequire(t, initHostNATNetlink(make(map[int]bool)))
+	nftRequire(t, applyHostUpNetlink(1, veth(1), host, []uint16{1234}))
 	for range 2 {
-		nftRequire(t, deleteExistingHostNFT([]string{"vm_1", "vmnat_1"}, iface, true))
+		nftRequire(t, deleteExistingHostNFT([]string{"vm_1", "vmnat_1"}))
 	}
-	if _, err := observeHostNATElement(iface); err == nil {
-		t.Fatal("legacy deletion left slot membership")
+	absent("vm_1")
+	for _, native := range []bool{true, false} {
+		nftRequire(t, nft(`flush ruleset
+add table inet cellglen_vmm
+add set inet cellglen_vmm vmnat_ifaces { type ifname; }
+add element inet cellglen_vmm vmnat_ifaces { "cgv1" }
+add chain inet cellglen_vmm vmnat_slots { type nat hook postrouting priority srcnat; policy accept; }
+add rule inet cellglen_vmm vmnat_slots meta nfproto ipv4 iifname @vmnat_ifaces masquerade
+`+hostUpNFTScript(1, veth(1), host, []uint16{8443})))
+		h := &authority{teardown: &asyncTeardown{}}
+		nftRequire(t, h.ensureHostNATInitialized(native))
+		observe(true)
+		sets, err := conn.GetSets(table)
+		nftRequire(t, err)
+		if len(sets) != 0 || !h.hostLocalChains[1] {
+			t.Fatalf("upgrade left old set or lost local chain (native=%t)", native)
+		}
+		nftRequire(t, h.upHostNAT(native, state{Index: 1}, host))
+		absent("vm_1")
+		before := generation()
+		h = &authority{teardown: &asyncTeardown{}}
+		nftRequire(t, h.ensureHostNATInitialized(native))
+		if generation() != before {
+			t.Fatalf("valid rule reinstalled (native=%t)", native)
+		}
+		for _, change := range []string{
+			"flush chain inet cellglen_vmm vmnat_slots",
+			`flush chain inet cellglen_vmm vmnat_slots; add rule inet cellglen_vmm vmnat_slots meta nfproto ipv4 iifname "cgv" masquerade`,
+			`flush chain inet cellglen_vmm vmnat_slots; add rule inet cellglen_vmm vmnat_slots meta nfproto ipv4 iifname "cg*" masquerade`,
+			`flush chain inet cellglen_vmm vmnat_slots; add rule inet cellglen_vmm vmnat_slots iifname "cgv*" masquerade`,
+			"add rule inet cellglen_vmm vmnat_slots accept",
+			"delete chain inet cellglen_vmm vmnat_slots",
+			"delete table inet cellglen_vmm",
+		} {
+			nftRequire(t, nft(change+"\n"))
+			if _, err := h.observeHostNAT(sha256.New(), state{Index: 1}, native); err == nil || h.hostNATReady.Load() {
+				t.Fatalf("accepted %q or retained readiness (native=%t)", change, native)
+			}
+			nftRequire(t, h.upHostNAT(native, state{Index: 1}, host))
+			observe(false)
+		}
 	}
 }
 
@@ -721,7 +783,7 @@ func testNFTEnforcement(t *testing.T) {
 	baseline := nftNamespaceObservation(t, conn, scenario.slot)
 	reject := func(slot state, want string) {
 		t.Helper()
-		_, err := observeNamespaceRulesetNetlink(conn, slot, egressdns.ReadSetElementsNetlink, time.Now)
+		_, _, err := observeNamespaceRulesetNetlink(conn, slot, egressdns.ReadSetElementsNetlink, time.Now)
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("wanted %q, got %v", want, err)
 		}
@@ -780,14 +842,195 @@ func testNFTEnforcement(t *testing.T) {
 	}
 }
 
+func testNFTDigestCache(t *testing.T) {
+	nftRequire(t, nft("flush ruleset\n"))
+	nftRequire(t, unix.Mount("tmpfs", "/run", "tmpfs", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, "size=1m"))
+	defer unix.Unmount("/run", unix.MNT_DETACH)
+	slots, err := os.Open("/run")
+	nftRequire(t, err)
+	h := &authority{slots: slots}
+	defer h.close()
+	nftRequire(t, h.ensureHostNATInitialized(true))
+	scenario := compileNFTScenario(t, networkConfig(), firecracker.NetworkRequest{}, nil, 1)
+	s := scenario.slot
+	s.EnforcementDigestFormat = digestFormatNetlink
+	s.Receipt.Birth = "cache-birth"
+	name := namespace(s.Index)
+	install := func() {
+		t.Helper()
+		nftRequire(t, createNetNSNative(name))
+		nftRequire(t, inNetworkNamespace(name, func() error { return applyNamespaceScript(scenario.script) }))
+	}
+	install()
+	defer deleteNetNSNative(name)
+	s.Receipt.NamespaceDevice, s.Receipt.NamespaceInode, err = namespaceIdentity(s.Index)
+	nftRequire(t, err)
+
+	entry := func() verifiedDigestEntry {
+		t.Helper()
+		h.digestMu.Lock()
+		defer h.digestMu.Unlock()
+		e, ok := h.digestCache[s.Index]
+		if !ok {
+			t.Fatal("verified digest not cached")
+		}
+		return e
+	}
+	observe := func(slot state, dumps uint64, wantErr bool) string {
+		t.Helper()
+		before := h.digestDumps.Load()
+		d, err := h.enforcementDigest(slot)
+		if (err != nil) != wantErr || h.digestDumps.Load()-before != dumps {
+			t.Fatalf("digest=%q err=%v dumps=%d, want error=%t dumps=%d", d, err, h.digestDumps.Load()-before, wantErr, dumps)
+		}
+		return d
+	}
+	baseline := observe(s, 1, false)
+	initial := entry()
+	if len(baseline) != 2*sha256.Size || initial.enforcementDigest != baseline ||
+		initial.nsDev != s.Receipt.NamespaceDevice || initial.nsIno != s.Receipt.NamespaceInode {
+		t.Fatalf("incorrect initial verification: %+v", initial)
+	}
+	s.Receipt.EnforcementDigest = baseline
+	unchanged := func(dumps uint64) {
+		t.Helper()
+		if got := observe(s, dumps, false); got != baseline {
+			t.Fatalf("unchanged slot digest=%q, want %q", got, baseline)
+		}
+	}
+	unchanged(0)
+	unchanged(0)
+
+	t.Run("ReceiptFormat", func(t *testing.T) {
+		t.Setenv(nftBackendEnv, "cli")
+		unchanged(0) // A netlink receipt still uses GETGEN after a backend switch.
+
+		// Keep even the digest bytes identical to the cached receipt. Only
+		// the stored format distinguishes these requests from a cache hit.
+		t.Setenv(nftBackendEnv, "netlink")
+		ns, err := absolute(netnsDir+"/"+name, unix.O_RDONLY)
+		nftRequire(t, err)
+		defer ns.Close()
+		st, err := statFile(ns)
+		nftRequire(t, err)
+		var cliDigest string
+		for _, format := range []string{digestFormatCLI, ""} {
+			slot := s
+			slot.EnforcementDigestFormat = format
+			if _, ok := h.cachedEnforcementDigest(slot, ns, st); ok {
+				t.Fatalf("netlink cache hit for receipt format %q", format)
+			}
+			got := observe(slot, 0, false)
+			if len(got) != 2*sha256.Size || got == baseline {
+				t.Fatalf("invalid CLI projection for format %q: %q", format, got)
+			}
+			if cliDigest != "" && got != cliDigest {
+				t.Fatalf("legacy digest=%q, want CLI digest %q", got, cliDigest)
+			}
+			cliDigest = got
+		}
+		unchanged(0) // Neither CLI observation can replace the netlink entry.
+	})
+
+	t.Run("ReplacementNamespace", func(t *testing.T) {
+		// Pin the old inode while replacing it with identical rules at the
+		// same generation. GETGEN alone cannot distinguish these namespaces.
+		old, err := absolute(netnsDir+"/"+name, unix.O_RDONLY)
+		nftRequire(t, err)
+		defer old.Close()
+		nftRequire(t, deleteNetNSNative(name))
+		install()
+		observe(s, 1, true) // the old receipt must not authorize this inode
+		s.Receipt.NamespaceDevice, s.Receipt.NamespaceInode, err = namespaceIdentity(s.Index)
+		nftRequire(t, err)
+		unchanged(1)
+		replaced := entry()
+		if replaced.nsIno == initial.nsIno || replaced.nsNFTGen != initial.nsNFTGen {
+			t.Fatalf("expected new inode with same generation: old=%+v new=%+v", initial, replaced)
+		}
+		unchanged(0)
+	})
+
+	t.Run("SiblingNAT", func(t *testing.T) {
+		sibling := state{Index: 2, HostStoragePorts: []uint16{443}}
+		for _, change := range []func() error{
+			func() error { return h.upHostNAT(true, sibling, "10.200.0.4") },
+			func() error { return h.downHostNAT(true, sibling) },
+		} {
+			before := entry()
+			nftRequire(t, change())
+			unchanged(1)
+			after := entry()
+			if before.hostNFTGen == after.hostNFTGen || before.nsNFTGen != after.nsNFTGen {
+				t.Fatalf("sibling change did not refresh only host generation: %+v -> %+v", before, after)
+			}
+			unchanged(0)
+		}
+	})
+
+	t.Run("HostTampering", func(t *testing.T) {
+		before := entry()
+		nftRequire(t, nft("add rule inet cellglen_vmm vmnat_slots accept\n"))
+		gen, err := currentNFTGeneration()
+		nftRequire(t, err)
+		if gen == before.hostNFTGen {
+			t.Fatal("tampering did not change host generation")
+		}
+		observe(s, 1, true)
+		if h.hostNATReady.Load() {
+			t.Fatal("retained readiness for tampered NAT")
+		}
+		nftRequire(t, h.ensureHostNATInitialized(true))
+		unchanged(1)
+		unchanged(0)
+	})
+
+	t.Run("SlotTampering", func(t *testing.T) {
+		before := entry()
+		nftRequire(t, inNetworkNamespace(name, func() error {
+			return nft("add rule inet cellglen_egress guest tcp dport 1111 accept\n")
+		}))
+		if got := observe(s, 1, false); got == baseline || entry().nsNFTGen == before.nsNFTGen {
+			t.Fatal("slot rule mutation did not change generation and enforcement digest")
+		}
+		nftRequire(t, inNetworkNamespace(name, func() error { return applyNamespaceScript(scenario.script) }))
+		unchanged(1)
+		unchanged(0)
+	})
+
+	t.Run("LeaseJournal", func(t *testing.T) {
+		leased := s
+		leased.DomainLeases = &domainLeaseJournal{}
+		observe(leased, 1, false)
+		h.invalidateDigestCache(s.Index)
+		observe(leased, 1, false)
+		unchanged(1) // the observation with a journal must not populate the cache
+		unchanged(0)
+	})
+
+	t.Run("GenerationChangedDuringDump", func(t *testing.T) {
+		reader := nftTestReader(t)
+		_, _, err := reader.stableProjection(func() ([]byte, error) {
+			digest, err := reader.hostNATProjection(s.Index, false)
+			if err != nil {
+				return nil, err
+			}
+			return digest, applyHostUpNetlink(2, veth(2), "10.200.0.4", []uint16{443})
+		})
+		if !errors.Is(err, errNFTUnavailable) {
+			t.Fatalf("host generation changed during dump: %v", err)
+		}
+	})
+}
+
 func nftKernelAuthority(t *testing.T) *authority {
 	t.Helper()
+	t.Setenv(netBackendEnv, "")
 	nftRequire(t, nft("flush ruleset\n"))
 	nftRequire(t, run("ip", "link", "set", "lo", "up"))
 	// /run and the named network namespaces are private to the userns child.
 	nftRequire(t, unix.Mount("tmpfs", "/run", "tmpfs", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, "size=1m"))
 	t.Cleanup(func() { nftRequire(t, unix.Unmount("/run", unix.MNT_DETACH)) })
-	nftRequire(t, os.Mkdir("/run/netns", 0700))
 	boot, err := hostBootID()
 	nftRequire(t, err)
 	slots, err := os.Open("/run")
@@ -816,23 +1059,12 @@ func nftDomainPlan(t *testing.T, h *authority) firecracker.NetworkPlan {
 }
 
 // Pre-create only the namespace and veth so up can take its warm path
-// without ip or a TAP. All nft operations and observations run unmodified.
+// without a TAP. All nft operations and observations run unmodified.
 func warmNFTSlot(t *testing.T, h *authority, n int) {
 	t.Helper()
-	path := "/run/netns/" + namespace(n)
-	nftRequire(t, os.WriteFile(path, nil, 0600))
-	done := make(chan error, 1)
-	go func() {
-		// Exit pinned so the runtime discards this temporary setup thread.
-		runtime.LockOSThread()
-		if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-			done <- err
-			return
-		}
-		done <- unix.Mount("/proc/thread-self/ns/net", path, "", unix.MS_BIND, "")
-	}()
-	nftRequire(t, <-done)
-	nftRequire(t, run("ip", "link", "add", veth(n), "type", "veth", "peer", "name", "uplink", "netns", namespace(n)))
+	host, _, err := addresses(n)
+	nftRequire(t, err)
+	nftRequire(t, h.createHostVeth(n, host))
 	t.Cleanup(func() { nftRequire(t, h.destroySlotNet(n)) })
 	dev, ino, err := namespaceIdentity(n)
 	nftRequire(t, err)
@@ -849,9 +1081,13 @@ func requireMissingNFT(t *testing.T, err error) {
 
 func testNFTNamespaceIsolation(t *testing.T) {
 	h := nftKernelAuthority(t)
+	// Use the daemon's DNAT inventory, but run teardown inline so its
+	// errors surface and the pinned namespace can be remounted immediately.
+	h.teardown = newAsyncTeardown(0, 0)
+	defer h.teardown.Close(0)
 	warmNFTSlot(t, h, 1)
 	nftRequire(t, nft("add table inet caller\n"))
-	path := "/run/netns/" + namespace(1)
+	path := netnsDir + "/" + namespace(1)
 	ns, err := os.Open(path)
 	nftRequire(t, err)
 	defer ns.Close()
@@ -880,7 +1116,7 @@ func testNFTNamespaceIsolation(t *testing.T) {
 	nftRequire(t, check("caller"))
 	sentinel := errors.New("setup failed")
 	err = inNetworkNamespace(namespace(1), func() error {
-		if err := applyHostUpNetlink(1, "cgv1", "10.200.0.2", nil); err != nil {
+		if err := initHostNATNetlink(make(map[int]bool)); err != nil {
 			return err
 		}
 		return sentinel
@@ -896,13 +1132,12 @@ func testNFTNamespaceIsolation(t *testing.T) {
 	nftRequire(t, conn.Flush())
 	warmNFTSlot(t, h, 2)
 	warmNFTSlot(t, h, 3)
-	ip, err := exec.LookPath("ip")
-	nftRequire(t, err)
 	h.config.Egress.Infrastructure = []egress.Rule{endpointRule(guestHostAlias, 443), endpointRule(hostStorageTarget, 443)}
 	plan := nftDomainPlan(t, h)
-	sibling := slotPlan(t, h, firecracker.StorageEndpoint{Address: "host", Port: 443})
+	storage := slotPlan(t, h, firecracker.StorageEndpoint{Address: "host", Port: 443})
 	t.Setenv("PATH", "")
 	t.Setenv(nftBackendEnv, "")
+	nftRequire(t, h.ensureHostNATInitialized(true))
 	nftRequire(t, upSlot(h, "tenant", plan, io.Discard))
 	s, err := h.load(1)
 	nftRequire(t, err)
@@ -910,22 +1145,21 @@ func testNFTNamespaceIsolation(t *testing.T) {
 		t.Fatalf("unexpected default receipt: %+v", s)
 	}
 	t.Setenv(nftBackendEnv, "netlink")
-	nftRequire(t, h.up("sibling", 2, nil, sibling, io.Discard))
+	nftRequire(t, h.up("storage", 2, nil, storage, io.Discard))
 	t.Setenv(nftBackendEnv, "cli")
 	requireNFTInspection(t, h, s)
 	requireMissingNFT(t, h.updateNet(s.ID, s.Index, plan, io.Discard))
 	requireNFTInspection(t, h, s)
-
-	// Only ip needs an absolute path for teardown with PATH empty. Leave
-	// runHostNFT, configureSlotNS, updateSlotNS and computeDigest untouched.
-	h.netOps = &netOps{
-		deleteNetns: func(n int) error { return run(ip, "netns", "del", namespace(n)) },
-		deleteVeth:  func(n int) error { return run(ip, "link", "del", veth(n)) },
-	}
 	requireMissingNFT(t, h.up("new-slot", 3, nil, plan, io.Discard))
-	requireMissingNFT(t, h.down("sibling", 2))
+	if !h.slotStateAbsent(3) {
+		t.Fatal("failed CLI net-up retained the ordinary slot")
+	}
+
+	// Only the storage sibling has per-slot DNAT to remove. A failed CLI
+	// cleanup must retain custody so the native backend can retry it.
+	requireMissingNFT(t, h.down("storage", 2))
 	t.Setenv(nftBackendEnv, "netlink")
-	nftRequire(t, h.down("sibling", 2))
+	nftRequire(t, h.down("storage", 2))
 	nftRequire(t, h.updateNet(s.ID, s.Index, plan, io.Discard))
 	updated, err := h.load(1)
 	nftRequire(t, err)
@@ -934,14 +1168,37 @@ func testNFTNamespaceIsolation(t *testing.T) {
 	}
 	t.Setenv(nftBackendEnv, "cli")
 	requireNFTInspection(t, h, updated)
-	t.Setenv(nftBackendEnv, "")
-	nftRequire(t, downSlot(h, s.ID))
 
-	// Re-expose the unchanged slot rules through the pinned descriptor:
-	// only the host membership should now be missing from the projection.
+	// Ordinary daemon teardown needs neither the nft executable nor a host
+	// commit, even with the CLI backend selected and PATH empty.
+	host := nftTestReader(t)
+	before, err := host.generation()
+	nftRequire(t, err)
+	nftRequire(t, downSlot(h, s.ID))
+	after, err := host.generation()
+	nftRequire(t, err)
+	if after != before {
+		t.Fatalf("ordinary net-down changed host generation: %d -> %d", before, after)
+	}
+
+	// Re-expose the unchanged slot rules. The shared masquerade has no
+	// per-slot membership, so teardown must preserve the combined digest.
 	nftRequire(t, os.WriteFile(path, nil, 0600))
 	nftRequire(t, unix.Mount(fdPath(int(ns.Fd())), path, "", unix.MS_BIND, ""))
-	if _, err := h.enforcementDigest(updated); !errors.Is(err, unix.ENOENT) {
-		t.Fatalf("expected missing host membership, got %v", err)
+	digest, err := h.enforcementDigest(updated)
+	nftRequire(t, err)
+	if digest != updated.Receipt.EnforcementDigest {
+		t.Fatal("ordinary net-down changed enforcement identity")
+	}
+	host.DelChain(&nftables.Chain{Name: hostNATChainName, Table: &nftables.Table{Name: vmmTableName, Family: nftables.TableFamilyINet}})
+	nftRequire(t, host.Flush())
+	if _, err := h.enforcementDigest(updated); err == nil || h.hostNATReady.Load() {
+		t.Fatal("accepted missing host masquerade or retained readiness")
+	}
+	nftRequire(t, h.ensureHostNATInitialized(true))
+	repaired, err := h.enforcementDigest(updated)
+	nftRequire(t, err)
+	if repaired != digest {
+		t.Fatal("repaired host NAT changed enforcement identity")
 	}
 }

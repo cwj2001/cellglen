@@ -19,7 +19,7 @@ const (
 	defaultTeardownWorkers    = 4
 	defaultTeardownQueue      = 256
 	defaultWarmRefillInterval = time.Second
-	defaultWarmQuietWindow    = 150 * time.Millisecond
+	defaultWarmQuietWindow    = 0
 	warmPoolEnvVar            = "CELLGLEN_VMM_HELPER_WARM_POOL"
 )
 
@@ -162,7 +162,7 @@ func warmPoolWatermark(cfg firecracker.JailConfig) int {
 	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv(warmPoolEnvVar))); err == nil && v >= 0 {
 		return min(v, cfg.Slots)
 	}
-	return min(32, cfg.Slots/4)
+	return min(128, cfg.Slots/2)
 }
 
 type warmEntry struct {
@@ -250,11 +250,11 @@ func (p *netnsPool) BeginUp(slot int) func() {
 }
 
 func (p *netnsPool) quietRemaining() (wait time.Duration, busy bool) {
-	if p.activeUp.Load() > 0 {
-		return 0, true
-	}
 	if p.quietWindow <= 0 {
 		return 0, false
+	}
+	if p.activeUp.Load() > 0 {
+		return 0, true
 	}
 	last := p.lastUpDone.Load()
 	if last == 0 {

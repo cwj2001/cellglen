@@ -1116,20 +1116,8 @@ func TestPartitionNamespaceRulesetKernelParity(t *testing.T) {
 	if _, err := exec.LookPath("nft"); err != nil {
 		t.Skip("nft not installed")
 	}
-	if _, err := exec.LookPath("unshare"); err != nil {
-		t.Skip("unshare not installed")
-	}
 	if os.Getenv("VMM_HELPER_TEST_RULESET_PARITY_USERNS") != "1" {
-		probe := exec.Command("unshare", "-Urn", "true")
-		probe.Env = append(os.Environ(), "LC_ALL=C")
-		if out, err := probe.CombinedOutput(); err != nil {
-			msg := string(out)
-			if strings.Contains(msg, "Operation not permitted") || (strings.Contains(msg, "uid_map") && strings.Contains(msg, "EPERM")) {
-				t.Skipf("unprivileged userns unavailable: %s", out)
-			}
-			t.Fatalf("userns prerequisite probe failed: %v\n%s", err, out)
-		}
-
+		requireUnprivilegedUserNS(t)
 		cmd := exec.Command("unshare", "-Urn", os.Args[0], "-test.run=^TestPartitionNamespaceRulesetKernelParity$")
 		cmd.Env = append(os.Environ(), "VMM_HELPER_TEST_RULESET_PARITY_USERNS=1")
 		if out, err := cmd.CombinedOutput(); err != nil {

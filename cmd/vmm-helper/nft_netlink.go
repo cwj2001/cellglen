@@ -4,9 +4,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"fmt"
-	"os"
-	"strings"
 	"time"
 
 	"github.com/google/nftables"
@@ -18,15 +15,7 @@ import (
 const nftBackendEnv = "CELLGLEN_VMM_HELPER_NFT_BACKEND"
 
 func useNFTNetlink() (bool, error) {
-	value := os.Getenv(nftBackendEnv)
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "", "netlink":
-		return true, nil
-	case "cli":
-		return false, nil
-	default:
-		return false, fmt.Errorf("invalid %s %q: expected netlink or cli", nftBackendEnv, value)
-	}
+	return useNetlinkBackend(nftBackendEnv)
 }
 
 func applyNamespaceScript(script string) error {
@@ -105,7 +94,7 @@ func newNFTablesConnInNetNSFD(nsFD int, opts ...nftables.ConnOption) (*nftables.
 }
 
 // Keep the wire socket alongside the high-level reader: v0.3.0 silently
-// omits unknown expressions in GetRules and lacks single-key set queries.
+// omits unknown expressions in GetRules.
 // Both APIs share one lasting connection, opened on the namespace thread.
 type nftReader struct {
 	*nftables.Conn

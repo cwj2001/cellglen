@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -196,103 +198,78 @@ func TestNetworkSetupAndChildrenStayInPrivateNamespace(t *testing.T) {
 	}
 }
 
-func TestHostNFTScriptsUseSharedSetAndOnDemandPrerouting(t *testing.T) {
+func TestHostNFTScriptsUseStaticPrefixAndOnDemandPrerouting(t *testing.T) {
+	init := hostInitNFTScript()
+	if !strings.Contains(init, `add rule inet cellglen_vmm vmnat_slots meta nfproto ipv4 iifname "cgv*" masquerade`) ||
+		strings.Contains(init, "add set") || strings.Contains(init, "flush chain") {
+		t.Fatalf("unexpected static masquerade:\n%s", init)
+	}
 	noLocals := hostUpNFTScript(7, "cgv7", "10.200.0.14", nil)
-	if strings.Contains(noLocals, "add chain inet cellglen_vmm vm_7") {
-		t.Fatalf("unexpected vm_7 chain when no host storage ports configured:\n%s", noLocals)
+	if noLocals != "destroy chain inet cellglen_vmm vm_7\n" {
+		t.Fatalf("unexpected cleanup:\n%s", noLocals)
 	}
-	if !strings.Contains(noLocals, "destroy chain inet cellglen_vmm vm_7") ||
-		!strings.Contains(noLocals, `add set inet cellglen_vmm vmnat_ifaces { type ifname; }`) ||
-		!strings.Contains(noLocals, `add rule inet cellglen_vmm vmnat_slots meta nfproto ipv4 iifname @vmnat_ifaces masquerade`) ||
-		!strings.Contains(noLocals, `add element inet cellglen_vmm vmnat_ifaces { "cgv7" }`) {
-		t.Fatalf("hostUpNFTScript(no locals) missing expected O(1) NAT rules:\n%s", noLocals)
-	}
-
 	withLocals := hostUpNFTScript(7, "cgv7", "10.200.0.14", []uint16{9000})
-	if !strings.Contains(withLocals, "add chain inet cellglen_vmm vm_7") ||
+	if strings.Contains(withLocals, "vmnat_") || !strings.Contains(withLocals, "add chain inet cellglen_vmm vm_7") ||
 		!strings.Contains(withLocals, `add rule inet cellglen_vmm vm_7 iifname "cgv7" ip daddr 10.200.0.14 tcp dport 9000 dnat ip to 127.0.0.1:9000`) {
-		t.Fatalf("hostUpNFTScript(with locals) missing vm_7 dnat rule:\n%s", withLocals)
+		t.Fatalf("unexpected DNAT:\n%s", withLocals)
 	}
-
-	downScript := hostDownNFTScript(7, "cgv7")
-	if !strings.Contains(downScript, `destroy element inet cellglen_vmm vmnat_ifaces { "cgv7" }`) ||
-		!strings.Contains(downScript, "destroy chain inet cellglen_vmm vm_7") ||
-		!strings.Contains(downScript, "destroy chain inet cellglen_vmm vmnat_7") {
-		t.Fatalf("hostDownNFTScript missing cleanup statements:\n%s", downScript)
+	down := hostDownNFTScript(7)
+	if !strings.Contains(down, "destroy chain inet cellglen_vmm vm_7") ||
+		!strings.Contains(down, "destroy chain inet cellglen_vmm vmnat_7") ||
+		strings.Contains(down, hostNATChainName) || strings.Contains(down, legacyHostNATSet) {
+		t.Fatalf("unexpected teardown:\n%s", down)
 	}
 }
 
-func TestHostNATSetObservationIsolatedPerSlot(t *testing.T) {
+func TestHostNATPrefixObservationIsolatedPerSlot(t *testing.T) {
 	if _, err := exec.LookPath("nft"); err != nil {
 		t.Skip("nft not installed")
 	}
-	if _, err := exec.LookPath("unshare"); err != nil {
-		t.Skip("unshare not installed")
-	}
-	if os.Getenv("VMM_HELPER_TEST_NFT_USERNS") != "1" {
-		probe := exec.Command("unshare", "-Urn", "true")
-		probe.Env = append(os.Environ(), "LC_ALL=C")
-		if out, err := probe.CombinedOutput(); err != nil {
-			msg := string(out)
-			if strings.Contains(msg, "Operation not permitted") || (strings.Contains(msg, "uid_map") && strings.Contains(msg, "EPERM")) {
-				t.Skipf("unprivileged userns unavailable: %s", out)
-			}
-			t.Fatalf("userns prerequisite probe failed: %v\n%s", err, out)
-		}
-
-		cmd := exec.Command("unshare", "-Urn", os.Args[0], "-test.run=^TestHostNATSetObservationIsolatedPerSlot$")
-		cmd.Env = append(os.Environ(), "VMM_HELPER_TEST_NFT_USERNS=1")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("userns nft test failed: %v\n%s", err, out)
-		}
+	if !privateTestNetNS(t) {
 		return
 	}
-
-	if err := nft(hostUpNFTScript(1, "cgv1", "10.200.0.2", nil)); err != nil {
-		t.Fatalf("slot 1 up: %v", err)
+	t.Setenv(nftBackendEnv, "cli")
+	h := &authority{teardown: &asyncTeardown{}}
+	first := state{Index: 1}
+	second := state{Index: 2, HostStoragePorts: []uint16{9000}}
+	digest := func(slot state) []byte {
+		t.Helper()
+		sum := sha256.New()
+		_, err := h.observeHostNAT(sum, slot, false)
+		nftRequire(t, err)
+		return sum.Sum(nil)
 	}
-	chain1, err := observeNFT("chain", "inet", "cellglen_vmm", hostNATChainName)
-	if err != nil {
-		t.Fatalf("observe chain after slot 1: %v", err)
+	nftRequire(t, h.upHostNAT(false, first, "10.200.0.2"))
+	baseline := digest(first)
+	nftRequire(t, h.upHostNAT(false, second, "10.200.0.4"))
+	digest(second)
+	if !bytes.Equal(digest(first), baseline) {
+		t.Fatal("sibling DNAT changed CLI digest")
 	}
-	elem1, err := observeHostNATElement("cgv1")
-	if err != nil {
-		t.Fatalf("observe cgv1 after slot 1: %v", err)
+	nftRequire(t, h.downHostNAT(false, second))
+	if _, err := observeNFT("chain", "inet", vmmTableName, "vm_2"); err == nil || !bytes.Equal(digest(first), baseline) {
+		t.Fatal("sibling down left DNAT or changed CLI digest")
 	}
-
-	// Bring up slot 2 and tear down slot 2; slot 1's observed chain and element MUST stay identical.
-	if err := nft(hostUpNFTScript(2, "cgv2", "10.200.0.4", nil)); err != nil {
-		t.Fatalf("slot 2 up: %v", err)
+	for range 2 {
+		nftRequire(t, nft(hostDownNFTScript(1)))
 	}
-	chainAfter2, err := observeNFT("chain", "inet", "cellglen_vmm", hostNATChainName)
-	if err != nil || string(chainAfter2) != string(chain1) {
-		t.Fatalf("shared chain digest changed on sibling up: err=%v\nbefore=%s\nafter=%s", err, chain1, chainAfter2)
+	if !bytes.Equal(digest(first), baseline) {
+		t.Fatal("repeated teardown changed static NAT")
 	}
-	elem1After2, err := observeHostNATElement("cgv1")
-	if err != nil || string(elem1After2) != string(elem1) {
-		t.Fatalf("cgv1 element changed on sibling up: err=%v\nbefore=%s\nafter=%s", err, elem1, elem1After2)
-	}
-
-	if err := nft(hostDownNFTScript(2, "cgv2")); err != nil {
-		t.Fatalf("slot 2 down: %v", err)
-	}
-	if _, err := observeHostNATElement("cgv2"); err == nil {
-		t.Fatal("cgv2 still present after hostDownNFTScript")
-	}
-	elem1AfterDown2, err := observeHostNATElement("cgv1")
-	if err != nil || string(elem1AfterDown2) != string(elem1) {
-		t.Fatalf("cgv1 element changed on sibling down: err=%v", err)
-	}
-
-	// Retried teardown on slot 1 must succeed idempotently.
-	if err := nft(hostDownNFTScript(1, "cgv1")); err != nil {
-		t.Fatalf("slot 1 down: %v", err)
-	}
-	if err := nft(hostDownNFTScript(1, "cgv1")); err != nil {
-		t.Fatalf("slot 1 repeated down: %v", err)
-	}
-	if _, err := observeHostNATElement("cgv1"); err == nil {
-		t.Fatal("cgv1 still present after down")
+	for _, change := range []string{
+		"flush chain inet cellglen_vmm vmnat_slots",
+		"add rule inet cellglen_vmm vmnat_slots accept",
+		"delete chain inet cellglen_vmm vmnat_slots",
+		"delete table inet cellglen_vmm",
+	} {
+		nftRequire(t, nft(change+"\n"))
+		if _, err := h.observeHostNAT(sha256.New(), first, false); err == nil || h.hostNATReady.Load() {
+			t.Fatalf("CLI accepted %q or retained readiness", change)
+		}
+		nftRequire(t, h.upHostNAT(false, first, "10.200.0.2"))
+		if !bytes.Equal(digest(first), baseline) {
+			t.Fatalf("CLI failed to recover after %q", change)
+		}
 	}
 }
 

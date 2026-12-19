@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net/netip"
 	"os"
@@ -202,7 +203,7 @@ func netlinkDump(proto, family uint16) ([]byte, error) {
 	}
 }
 
-func dumpHostInterfaceAddrsOnce(allowUnknownIface bool) ([]hostInterfaceAddr, bool, error) {
+func dumpHostInterfaceAddrsOnce(allowUnknownIface bool, slotIfIndexes map[int]bool) ([]hostInterfaceAddr, bool, error) {
 	linkTab, err := netlinkDump(syscall.RTM_GETLINK, syscall.AF_UNSPEC)
 	if err != nil {
 		retry := errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.EAGAIN)
@@ -296,20 +297,27 @@ func dumpHostInterfaceAddrsOnce(allowUnknownIface bool) ([]hostInterfaceAddr, bo
 		}
 		entries = append(entries, hostInterfaceAddr{ifaceName: name, addr: addr})
 	}
+	if slotIfIndexes != nil {
+		// Include links with no addresses. A later rename from a non-slot
+		// interface to cgv<n> must not masquerade as a new slot.
+		for index, name := range ifNames {
+			slotIfIndexes[index] = isSlotVethName(name)
+		}
+	}
 	return entries, false, nil
 }
 
 // listHostInterfaceAddrs reads every host IPv4/IPv6 address with its owning
 // interface name in O(N) using one RTM_GETLINK dump and one RTM_GETADDR dump
 // coordinated under host-if.lock (LOCK_SH) against sibling slot veth add/del.
-func (h *authority) listHostInterfaceAddrs() ([]hostInterfaceAddr, error) {
+func (h *authority) listHostInterfaceAddrs(slotIfIndexes map[int]bool) ([]hostInterfaceAddr, error) {
 	const maxAttempts = 10
 	for attempt := range maxAttempts {
 		var entries []hostInterfaceAddr
 		var retry bool
 		var err error
 		lockErr := h.withHostIFLock(unix.LOCK_SH, func() error {
-			entries, retry, err = dumpHostInterfaceAddrsOnce(attempt == maxAttempts-1)
+			entries, retry, err = dumpHostInterfaceAddrsOnce(attempt == maxAttempts-1, slotIfIndexes)
 			return nil
 		})
 		if lockErr != nil {
@@ -348,16 +356,27 @@ func filterHostAddresses(entries []hostInterfaceAddr, protected []netip.Prefix) 
 	return out, nil
 }
 
-func (h *authority) hostAddresses() ([]netip.Addr, error) {
-	entries, err := h.listHostInterfaceAddrs()
-	if err != nil {
-		return nil, err
-	}
+func (h *authority) protectedHostPrefixes() []netip.Prefix {
 	protected := egress.ProtectedPrefixes()
 	if h != nil && h.config.NetworkIPv6 != nil {
 		protected = append(protected, h.config.NetworkIPv6.GuestPrefix, h.config.NetworkIPv6.UplinkPrefix)
 	}
-	return filterHostAddresses(entries, protected)
+	return protected
+}
+
+func (h *authority) hostAddresses() ([]netip.Addr, error) {
+	if h != nil && h.hostIPCache != nil {
+		entries, err := h.hostIPCache.list()
+		if err != nil {
+			return nil, err
+		}
+		return filterHostAddresses(entries, h.hostIPCache.protected)
+	}
+	entries, err := h.listHostInterfaceAddrs(nil)
+	if err != nil {
+		return nil, err
+	}
+	return filterHostAddresses(entries, h.protectedHostPrefixes())
 }
 
 func hostAddresses() ([]netip.Addr, error) {
@@ -537,7 +556,7 @@ func infrastructureEndpoint(c egress.Captured, a netip.Addr, port uint16) bool {
 }
 
 func namespaceIdentity(index int) (uint64, uint64, error) {
-	f, err := absolute("/run/netns/"+namespace(index), unix.O_RDONLY)
+	f, err := absolute(netnsDir+"/"+namespace(index), unix.O_RDONLY)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -875,51 +894,138 @@ func (o *boundedNFTOutput) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-const (
-	hostNATChainName = "vmnat_slots"
-	hostNATSetName   = "vmnat_ifaces"
-)
+func hostInitNFTScript() string {
+	return `add table inet cellglen_vmm
+destroy chain inet cellglen_vmm vmnat_slots
+destroy set inet cellglen_vmm vmnat_ifaces
+add chain inet cellglen_vmm vmnat_slots { type nat hook postrouting priority srcnat; policy accept; }
+add rule inet cellglen_vmm vmnat_slots meta nfproto ipv4 iifname "cgv*" masquerade
+`
+}
 
 func hostUpNFTScript(n int, iface, host string, locals []uint16) string {
-	var b strings.Builder
-	b.WriteString("add table inet cellglen_vmm\n")
-	if len(locals) > 0 {
-		fmt.Fprintf(&b, "add chain inet cellglen_vmm vm_%d { type nat hook prerouting priority -101; policy accept; }\n", n)
-		fmt.Fprintf(&b, "flush chain inet cellglen_vmm vm_%d\n", n)
-		for _, p := range locals {
-			fmt.Fprintf(&b, "add rule inet cellglen_vmm vm_%d iifname %q ip daddr %s tcp dport %d dnat ip to %s:%d\n", n, iface, host, p, hostStorageTarget, p)
-		}
-	} else {
-		fmt.Fprintf(&b, "destroy chain inet cellglen_vmm vm_%d\n", n)
+	if len(locals) == 0 {
+		return fmt.Sprintf("destroy chain inet cellglen_vmm vm_%d\n", n)
 	}
-	fmt.Fprintf(&b, "add set inet cellglen_vmm %s { type ifname; }\n", hostNATSetName)
-	fmt.Fprintf(&b, "add chain inet cellglen_vmm %s { type nat hook postrouting priority srcnat; policy accept; }\n", hostNATChainName)
-	fmt.Fprintf(&b, "flush chain inet cellglen_vmm %s\n", hostNATChainName)
-	fmt.Fprintf(&b, "add rule inet cellglen_vmm %s meta nfproto ipv4 iifname @%s masquerade\n", hostNATChainName, hostNATSetName)
-	fmt.Fprintf(&b, "add element inet cellglen_vmm %s { %q }\n", hostNATSetName, iface)
+	var b strings.Builder
+	fmt.Fprintf(&b, "add chain inet cellglen_vmm vm_%d { type nat hook prerouting priority -101; policy accept; }\n", n)
+	fmt.Fprintf(&b, "flush chain inet cellglen_vmm vm_%d\n", n)
+	for _, p := range locals {
+		fmt.Fprintf(&b, "add rule inet cellglen_vmm vm_%d iifname %q ip daddr %s tcp dport %d dnat ip to %s:%d\n", n, iface, host, p, hostStorageTarget, p)
+	}
 	return b.String()
 }
 
-func hostDownNFTScript(n int, iface string) string {
-	return fmt.Sprintf(
-		"add table inet cellglen_vmm\nadd set inet cellglen_vmm %s { type ifname; }\ndestroy element inet cellglen_vmm %s { %q }\ndestroy chain inet cellglen_vmm vm_%d\ndestroy chain inet cellglen_vmm vmnat_%d\n",
-		hostNATSetName, hostNATSetName, iface, n, n,
-	)
+func hostDownNFTScript(n int) string {
+	return fmt.Sprintf("destroy chain inet cellglen_vmm vm_%d\ndestroy chain inet cellglen_vmm vmnat_%d\n", n, n)
 }
 
-func observeHostNATElement(iface string) ([]byte, error) {
-	cmd := exec.Command("nft", "get", "element", "inet", "cellglen_vmm", hostNATSetName, fmt.Sprintf("{ %q }", iface))
-	var out boundedNFTOutput
-	cmd.Stdout = &out
-	cmd.Stderr = io.Discard
-	if cmd.Run() != nil {
-		return nil, errors.New("host NAT set element inspection unavailable")
+func hostTableCLI() (bool, error) {
+	raw, err := observeRawNFT("tables", "inet")
+	if err != nil {
+		return false, err
 	}
-	trimmed := bytes.TrimSpace(out.data)
-	if len(trimmed) == 0 || !bytes.Contains(trimmed, []byte(fmt.Sprintf("%q", iface))) {
-		return nil, errors.New("host NAT set element missing")
+	var wire struct {
+		NFTables []struct {
+			Table struct {
+				Name, Family string
+				Flags        []string
+			}
+		}
 	}
-	return trimmed, nil
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return false, err
+	}
+	for _, obj := range wire.NFTables {
+		if obj.Table.Family == "inet" && obj.Table.Name == vmmTableName {
+			if len(obj.Table.Flags) != 0 {
+				return false, errNFTMismatch
+			}
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func initHostNATCLI(locals map[int]bool) error {
+	exists, err := hostTableCLI()
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return nft(hostInitNFTScript())
+	}
+	// Only initialization enumerates sibling chains, to recover after restart.
+	raw, err := observeRawNFTWithLimit(maxNFTRulesetBytes, "table", "inet", vmmTableName)
+	if err != nil {
+		return err
+	}
+	var wire struct {
+		NFTables []struct {
+			Chain, Set struct{ Name string }
+		}
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return err
+	}
+	var shared, legacy bool
+	for _, obj := range wire.NFTables {
+		noteLocalChain(locals, obj.Chain.Name)
+		shared = shared || obj.Chain.Name == hostNATChainName
+		legacy = legacy || obj.Set.Name == legacyHostNATSet
+	}
+	if shared {
+		if _, err := staticHostNATCLI(); err == nil {
+			if legacy {
+				return nft("delete set inet cellglen_vmm vmnat_ifaces\n")
+			}
+			return nil
+		} else if !errors.Is(err, errNFTMismatch) {
+			return err
+		}
+	}
+	return nft(hostInitNFTScript())
+}
+
+// Compare the entire canonical projection, including hook, priority, policy,
+// expression order and all operands. No extra rules or statements are allowed.
+func staticHostNATCLI() ([]byte, error) {
+	const expected = `[{"chain":{"family":"inet","hook":"postrouting","name":"vmnat_slots","policy":"accept","prio":100,"table":"cellglen_vmm","type":"nat"}},` +
+		`{"rule":{"chain":"vmnat_slots","expr":[{"match":{"left":{"meta":{"key":"nfproto"}},"op":"==","right":"ipv4"}},` +
+		`{"match":{"left":{"meta":{"key":"iifname"}},"op":"==","right":"cgv*"}},{"masquerade":null}],"family":"inet","table":"cellglen_vmm"}}]`
+	chain, err := observeNFT("chain", "inet", vmmTableName, hostNATChainName)
+	if err != nil {
+		return nil, err
+	}
+	if string(chain) != expected {
+		return nil, errNFTMismatch
+	}
+	return chain, nil
+}
+
+func observeHostNATCLI(sum hash.Hash, n int, locals bool) error {
+	exists, err := hostTableCLI()
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return errNFTMismatch
+	}
+	if locals {
+		b, err := observeNFT("chain", "inet", vmmTableName, fmt.Sprintf("vm_%d", n))
+		if err != nil {
+			return err
+		}
+		sum.Write(b)
+		sum.Write([]byte{0})
+	}
+	b, err := staticHostNATCLI()
+	if err != nil {
+		return err
+	}
+	sum.Write(b)
+	sum.Write([]byte{0})
+	return nil
 }
 
 // partitionNamespaceRuleset splits a single `nft -j list ruleset` dump from a
@@ -1049,29 +1155,7 @@ func (h *authority) enforcementDigest(s state) (string, error) {
 	}); err != nil {
 		return "", err
 	}
-	if err := h.withHostNFTLock(unix.LOCK_SH, func() error {
-		if len(s.HostStoragePorts) > 0 {
-			b, err := observeNFT("chain", "inet", "cellglen_vmm", fmt.Sprintf("vm_%d", s.Index))
-			if err != nil {
-				return err
-			}
-			sum.Write(b)
-			sum.Write([]byte{0})
-		}
-		b, err := observeNFT("chain", "inet", "cellglen_vmm", hostNATChainName)
-		if err != nil {
-			return err
-		}
-		sum.Write(b)
-		sum.Write([]byte{0})
-		elem, err := observeHostNATElement(veth(s.Index))
-		if err != nil {
-			return err
-		}
-		sum.Write(elem)
-		sum.Write([]byte{0})
-		return nil
-	}); err != nil {
+	if _, err := h.observeHostNAT(sum, s, false); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(sum.Sum(nil)), nil

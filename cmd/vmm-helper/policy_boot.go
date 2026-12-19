@@ -8,6 +8,9 @@ import (
 )
 
 func (h *authority) currentBootPolicy(fn func(firecracker.JailConfig) error) error {
+	if h.policyHeld {
+		return fn(h.config)
+	}
 	lock, err := helperpolicy.Lock(jailConfigPath, false)
 	if err != nil {
 		return err

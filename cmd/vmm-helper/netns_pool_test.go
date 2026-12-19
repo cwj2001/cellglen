@@ -122,8 +122,10 @@ func (f *fakeSlotNetwork) open(dir string) (*authority, error) {
 	}
 	cfg := testDaemonConfig(os.Geteuid())
 	cfg.Slots = 8
-	return &authority{config: cfg, slots: slots, gid: os.Getegid(), bootID: "00112233-4455-6677-8899-aabbccddeeff",
-		slotFileCheck: allowSlotFile, netOps: f.ops()}, nil
+	h := &authority{config: cfg, slots: slots, gid: os.Getegid(), bootID: "00112233-4455-6677-8899-aabbccddeeff",
+		slotFileCheck: allowSlotFile, netOps: f.ops(), hostLocalChains: make(map[int]bool)}
+	h.hostNATReady.Store(true) // startup has already reconciled the shared rule
+	return h, nil
 }
 
 func slotNetworkFixture(t *testing.T) (*authority, *fakeSlotNetwork) {
@@ -141,7 +143,6 @@ func testWarmPool(h *authority, watermark int) *netnsPool {
 	h.netnsPool = newNetnsPool(h, func() (io.Closer, error) {
 		return unprivLockPolicy(filepath.Join(h.slots.Name(), "policy"), false)
 	}, watermark, time.Hour)
-	h.netnsPool.quietWindow = 0
 	return h.netnsPool
 }
 
@@ -150,7 +151,7 @@ func TestWarmPoolWatermark(t *testing.T) {
 		slots int
 		env   string
 		want  int
-	}{{3, "", 0}, {15, "", 3}, {512, "", 32}, {8, "-1", 2}, {8, "invalid", 2}, {8, "5", 5}, {8, "99", 8}, {8, "0", 0}} {
+	}{{1, "", 0}, {3, "", 1}, {15, "", 7}, {512, "", 128}, {8, "-1", 4}, {8, "invalid", 4}, {8, "5", 5}, {8, "99", 8}, {8, "0", 0}} {
 		t.Setenv(warmPoolEnvVar, tc.env)
 		if got := warmPoolWatermark(firecracker.JailConfig{Slots: tc.slots}); got != tc.want {
 			t.Errorf("slots=%d env=%q: got %d, want %d", tc.slots, tc.env, got, tc.want)
@@ -198,6 +199,30 @@ func TestWarmPoolRefillAndDrain(t *testing.T) {
 		if !p.IsDrained() || p.Len() != 0 || f.ns[3] != 99 || !f.links[4] || f.ns[5] != 1 {
 			t.Fatal("drain crossed custody or left warm entries")
 		}
+	})
+}
+
+func TestWarmPoolRefillsDuringActiveUps(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, f := slotNetworkFixture(t)
+		p := testWarmPool(h, 2)
+		p.Start()
+		defer p.Close()
+		synctest.Wait()
+		f.checkEvents(t, "create:1", "baseline", "create:2", "baseline")
+
+		// Neither up completes between the claims and their replacements.
+		for n := 1; n <= 2; n++ {
+			defer p.BeginUp(n)()
+			if _, ok := p.Claim(n); !ok {
+				t.Fatalf("slot %d was not warm", n)
+			}
+			synctest.Wait()
+			if p.Len() != 2 || !p.hasWarm(n+2) {
+				t.Fatalf("refill stalled with %d active net-ups", n)
+			}
+		}
+		f.checkEvents(t, "create:3", "baseline", "create:4", "baseline")
 	})
 }
 
@@ -463,7 +488,7 @@ func TestWarmUpAndFreshRefill(t *testing.T) {
 					t.Fatal(err)
 				}
 				synctest.Wait()
-				f.checkEvents(t, hostDownNFTScript(1, "cgv1"), "delns:1", "dellink:1", "create:1", "baseline")
+				f.checkEvents(t, hostDownNFTScript(1), "delns:1", "dellink:1", "create:1", "baseline")
 				if !p.hasWarm(1) || f.ns[1] == 0 || f.ns[1] == s.Receipt.NamespaceInode {
 					t.Fatal("claimed network was reused or not replenished")
 				}
@@ -580,10 +605,91 @@ func TestCLIDownIsSynchronous(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.checkEvents(t, "create:1", "configure:warm=false,ipv6=false", hostUpNFTScript(1, "cgv1", "10.200.0.2", nil),
-		"delns:1", "dellink:1", hostDownNFTScript(1, "cgv1"))
+		"delns:1", "dellink:1", hostDownNFTScript(1))
 	if !h.slotStateAbsent(1) {
 		t.Fatal("CLI left slot state behind")
 	}
+}
+
+func TestDaemonHostNATColdInitAndOrdinarySlots(t *testing.T) {
+	h, f := slotNetworkFixture(t)
+	h.teardown = newAsyncTeardown(1, 1)
+	defer h.teardown.Close(0)
+	h.hostNATReady.Store(false)
+	run := h.netOps.runHostNFT
+	h.netOps.runHostNFT = func(string) error { return io.ErrUnexpectedEOF }
+	if err := h.ensureHostNATInitialized(true); !errors.Is(err, io.ErrUnexpectedEOF) || h.hostNATReady.Load() {
+		t.Fatalf("failed initialization published readiness: %v", err)
+	}
+	h.netOps.runHostNFT = run
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			if err := h.ensureHostNATInitialized(true); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	f.checkEvents(t, hostInitNFTScript())
+
+	// An ordinary up/down must finish even while another slot holds a reader.
+	plan := slotPlan(t, h)
+	h.hostNFTMu.RLock()
+	done := make(chan error, 1)
+	go func() {
+		if err := upSlot(h, "ordinary", plan, io.Discard); err != nil {
+			done <- err
+			return
+		}
+		done <- downSlot(h, "ordinary")
+	}()
+	select {
+	case err := <-done:
+		h.hostNFTMu.RUnlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		h.hostNFTMu.RUnlock()
+		t.Fatalf("ordinary slot blocked on host NFT writer lock: %v", <-done)
+	}
+	h.teardown.WaitSlot(1)
+	f.checkEvents(t, "create:1", "configure:warm=false,ipv6=false", "delns:1", "dellink:1")
+}
+
+func TestDaemonHostLocalChainTracking(t *testing.T) {
+	h, f := slotNetworkFixture(t)
+	h.teardown = newAsyncTeardown(1, 1)
+	defer h.teardown.Close(0)
+	local := state{Index: 1, HostStoragePorts: []uint16{8443}}
+	plain := state{Index: 1}
+	for _, down := range []bool{true, false} {
+		if err := h.upHostNAT(true, local, "10.200.0.2"); err != nil {
+			t.Fatal(err)
+		}
+		f.checkEvents(t, hostUpNFTScript(1, "cgv1", "10.200.0.2", local.HostStoragePorts))
+		if down {
+			if err := h.downHostNAT(true, plain); err != nil {
+				t.Fatal(err)
+			}
+			f.checkEvents(t, hostDownNFTScript(1))
+		} else {
+			if err := h.upHostNAT(true, plain, "10.200.0.2"); err != nil {
+				t.Fatal(err)
+			}
+			f.checkEvents(t, hostUpNFTScript(1, "cgv1", "10.200.0.2", nil))
+		}
+		if err := h.downHostNAT(true, plain); err != nil {
+			t.Fatal(err)
+		}
+		f.checkEvents(t)
+	}
+	// A custody record with ports requires cleanup even without a map entry.
+	if err := h.downHostNAT(true, local); err != nil {
+		t.Fatal(err)
+	}
+	f.checkEvents(t, hostDownNFTScript(1))
 }
 
 func TestAsyncDownAndImmediateUp(t *testing.T) {
@@ -591,11 +697,13 @@ func TestAsyncDownAndImmediateUp(t *testing.T) {
 		h, f := slotNetworkFixture(t)
 		h.teardown = newAsyncTeardown(1, 1)
 		defer h.teardown.Close(0)
+		h.config.Egress.Infrastructure = []egress.Rule{endpointRule("172.30.0.1", 8443), endpointRule("127.0.0.1", 8443)}
+		local := slotPlan(t, h, firecracker.StorageEndpoint{Address: "host", Port: 8443})
 		plan := slotPlan(t, h)
-		if err := upSlot(h, "first", plan, io.Discard); err != nil {
+		if err := upSlot(h, "first", local, io.Discard); err != nil {
 			t.Fatal(err)
 		}
-		f.checkEvents(t, "create:1", "configure:warm=false,ipv6=false", hostUpNFTScript(1, "cgv1", "10.200.0.2", nil))
+		f.checkEvents(t, "create:1", "configure:warm=false,ipv6=false", "localnet", hostUpNFTScript(1, "cgv1", "10.200.0.2", local.HostStoragePorts))
 		hostNFT := h.netOps.runHostNFT
 		h.netOps.runHostNFT = func(string) error { return io.ErrUnexpectedEOF }
 		if err := downSlot(h, "first"); !errors.Is(err, io.ErrUnexpectedEOF) {
@@ -616,7 +724,7 @@ func TestAsyncDownAndImmediateUp(t *testing.T) {
 		if _, err := h.load(1); !errors.Is(err, os.ErrNotExist) || !h.teardown.IsInFlight(1) {
 			t.Fatalf("slot not freed while deletion pending: %v", err)
 		}
-		f.checkEvents(t, hostDownNFTScript(1, "cgv1"))
+		f.checkEvents(t, hostDownNFTScript(1))
 		up := make(chan error, 1)
 		go func() { up <- upSlot(h, "second", plan, io.Discard) }()
 		synctest.Wait()
@@ -627,7 +735,7 @@ func TestAsyncDownAndImmediateUp(t *testing.T) {
 		if err := <-up; err != nil {
 			t.Fatal(err)
 		}
-		f.checkEvents(t, "delns:1", "dellink:1", "create:1", "configure:warm=false,ipv6=false", hostUpNFTScript(1, "cgv1", "10.200.0.2", nil))
+		f.checkEvents(t, "delns:1", "dellink:1", "create:1", "configure:warm=false,ipv6=false")
 	})
 }
 

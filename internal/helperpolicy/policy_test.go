@@ -4,13 +4,58 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/cwj2001/cellglen/internal/testuserns"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
 )
+
+func TestLockTightensModeOnlyWhenNeeded(t *testing.T) {
+	if os.Geteuid() != 0 {
+		testuserns.Require(t, "-Ur")
+		cmd := exec.Command("unshare", "-Ur", os.Args[0], "-test.run=^"+t.Name()+"$")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("root-owned lock in user namespace: %v\n%s", err, out)
+		}
+		return
+	}
+	path := filepath.Join(t.TempDir(), "policy.json")
+	if err := os.WriteFile(path+".lock", nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path+".lock", 0644); err != nil {
+		t.Fatal(err)
+	}
+	lockStat := func(exclusive bool) unix.Stat_t {
+		t.Helper()
+		f, err := Lock(path, exclusive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		var st unix.Stat_t
+		if err := unix.Fstat(int(f.Fd()), &st); err != nil {
+			t.Fatal(err)
+		}
+		if st.Mode&07777 != 0600 {
+			t.Fatalf("lock mode = %04o, want 0600", st.Mode&07777)
+		}
+		return st
+	}
+	before := lockStat(false)
+	// Cross a filesystem timestamp tick so a redundant chmod is observable.
+	time.Sleep(20 * time.Millisecond)
+	for _, exclusive := range []bool{false, true} {
+		if after := lockStat(exclusive); after.Ctim != before.Ctim {
+			t.Fatalf("locking a 0600 file changed ctime: %v -> %v", before.Ctim, after.Ctim)
+		}
+	}
+}
 
 func TestAtomicPublicationRetainsPrevious(t *testing.T) {
 	directory := t.TempDir()

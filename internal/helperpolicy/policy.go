@@ -31,19 +31,19 @@ func open(path string, flags int, mode uint32) (*os.File, error) {
 	return os.NewFile(uintptr(fd), path), nil
 }
 
-func protected(file *os.File, directory bool) error {
+func protected(file *os.File, directory bool) (uint32, error) {
 	var st unix.Stat_t
 	if err := unix.Fstat(int(file.Fd()), &st); err != nil {
-		return err
+		return 0, err
 	}
 	kind := uint32(unix.S_IFREG)
 	if directory {
 		kind = unix.S_IFDIR
 	}
 	if st.Uid != 0 || st.Mode&unix.S_IFMT != kind || st.Mode&0022 != 0 {
-		return errors.New("policy authority must be root-owned and not writable by others")
+		return 0, errors.New("policy authority must be root-owned and not writable by others")
 	}
-	return nil
+	return st.Mode, nil
 }
 
 // Lock excludes policy publication from helper operations. It never waits.
@@ -52,7 +52,8 @@ func Lock(path string, exclusive bool) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = protected(file, false); err == nil {
+	mode, err := protected(file, false)
+	if err == nil && mode&07777 != 0600 {
 		err = file.Chmod(0600)
 	}
 	if err != nil {
@@ -104,7 +105,7 @@ func Replace(path string, input io.Reader, initial bool) error {
 		return err
 	}
 	defer pinned.Close()
-	if err := protected(pinned, true); err != nil {
+	if _, err := protected(pinned, true); err != nil {
 		return err
 	}
 	previous, err := readPolicy(path)
@@ -157,7 +158,7 @@ func readPolicy(path string) ([]byte, error) {
 		return nil, err
 	}
 	defer file.Close()
-	if err := protected(file, false); err != nil {
+	if _, err := protected(file, false); err != nil {
 		return nil, err
 	}
 	return bounded(file)
@@ -172,7 +173,7 @@ func drained(stateDir string) error {
 		return err
 	}
 	defer directory.Close()
-	if err := protected(directory, true); err != nil {
+	if _, err := protected(directory, true); err != nil {
 		return err
 	}
 	slots, err := open(filepath.Join(stateDir, "slots"), unix.O_RDONLY|unix.O_DIRECTORY, 0)
@@ -183,7 +184,7 @@ func drained(stateDir string) error {
 		return err
 	}
 	defer slots.Close()
-	if err := protected(slots, true); err != nil {
+	if _, err := protected(slots, true); err != nil {
 		return err
 	}
 	return recordsAbsent(slots)
