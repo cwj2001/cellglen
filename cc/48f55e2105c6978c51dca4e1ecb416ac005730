@@ -1,0 +1,67 @@
+deploy/helm/cellglen/.helmignore
+  s_c5ca28fc7d23c7::t_7130a89696b6c8 1-22
+deploy/helm/cellglen/Chart.yaml
+  s_c5ca28fc7d23c7::t_a8a0e79c0bf9c1 1-20
+deploy/helm/cellglen/templates/NOTES.txt
+  s_bfead5e2546d0a::t_e854debfdbcfbc 1-55
+deploy/helm/cellglen/templates/_helpers.tpl
+  s_bfead5e2546d0a::t_0a2c887f30e2bc 1-453
+deploy/helm/cellglen/templates/controller-configmap.yaml
+  s_bfead5e2546d0a::t_ac26be54a92d81 1-15
+deploy/helm/cellglen/templates/controller-deployment.yaml
+  s_bfead5e2546d0a::t_732adaa752fe11 1-225
+deploy/helm/cellglen/templates/controller-ingress.yaml
+  s_bfead5e2546d0a::t_fc4f1e0f41e80d 1-36
+deploy/helm/cellglen/templates/controller-pdb.yaml
+  s_bfead5e2546d0a::t_6ea2d7f1d1d33c 1-22
+deploy/helm/cellglen/templates/controller-service.yaml
+  s_bfead5e2546d0a::t_7f2857b057afb7 1-35
+deploy/helm/cellglen/templates/gateway-configmap.yaml
+  s_bfead5e2546d0a::t_fd3f83125f04d1 1-15
+deploy/helm/cellglen/templates/gateway-deployment.yaml
+  s_bfead5e2546d0a::t_1f221b94874e4d 1-160
+deploy/helm/cellglen/templates/gateway-ingress.yaml
+  s_bfead5e2546d0a::t_a8f6aefd26d2ed 1-51
+deploy/helm/cellglen/templates/gateway-pdb.yaml
+  s_bfead5e2546d0a::t_85f5087fa211c4 1-22
+deploy/helm/cellglen/templates/gateway-service.yaml
+  s_bfead5e2546d0a::t_9c598887cf8a2c 1-29
+deploy/helm/cellglen/templates/networkpolicy.yaml
+  s_bfead5e2546d0a::t_d2334aa449ff71 1-156
+deploy/helm/cellglen/templates/node-agent-configmap.yaml
+  s_bfead5e2546d0a::t_b7e7a3439f7ae6 1-15
+deploy/helm/cellglen/templates/node-agent-daemonset.yaml
+  s_bfead5e2546d0a::t_f1677069a528da 1-316
+deploy/helm/cellglen/templates/node-agent-service.yaml
+  s_bfead5e2546d0a::t_b7a2e81047da77 1-26
+deploy/helm/cellglen/templates/serviceaccount.yaml
+  s_bfead5e2546d0a::t_7734b24f9cb187 1-18
+deploy/helm/cellglen/templates/servicemonitor.yaml
+  s_bfead5e2546d0a::t_17a27221be63b4 1-56
+deploy/helm/cellglen/values.yaml
+  s_bfead5e2546d0a::t_5d0477ecf60d17 1-724
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "cc48f55e2105c6978c51dca4e1ecb416ac005730",
+  "prompts": {},
+  "sessions": {
+    "s_bfead5e2546d0a": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "11552ca9-edab-4937-afaf-48fc4e32f9bb",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_c5ca28fc7d23c7": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "36e2400b-c845-4b08-8fa7-3086fae1ddec",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
