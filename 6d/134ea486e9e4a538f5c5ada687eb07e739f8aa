@@ -1,0 +1,49 @@
+internal/volumes/driver.go
+  s_f1c4315ec8761c::t_acfc107b6943c9 1-135
+internal/volumes/driver_local.go
+  s_f1c4315ec8761c::t_947647ebc145be 1-440
+internal/volumes/driver_object.go
+  s_f1c4315ec8761c::t_10017d22449f4d 1-399
+internal/volumes/driver_test.go
+  s_f1c4315ec8761c::t_dad107e9f7a171 1-516
+internal/volumes/errors.go
+  s_f1c4315ec8761c::t_b9a2894a19b5b2 1-19
+internal/volumes/image.go
+  s_f1c4315ec8761c::t_72eb4a2cc5778e 1-181
+internal/volumes/leases_sqlite.go
+  s_f1c4315ec8761c::t_d08d37f761f0fe 1-291
+internal/volumes/manager.go
+  s_f1c4315ec8761c::t_73ba1bebff2e91 1-228
+internal/volumes/object_client.go
+  s_f1c4315ec8761c::t_ed96f79aa88e69 1-134
+internal/volumes/object_minio.go
+  s_f1c4315ec8761c::t_81b2549bebee04 1-91
+internal/volumes/store.go
+  s_f1c4315ec8761c::t_84614efcfa9b4d 1-29
+internal/volumes/store_sqlite.go
+  s_f1c4315ec8761c::t_f34609d68c82c2 1-349
+internal/volumes/store_sqlite_test.go
+  s_f1c4315ec8761c::t_c63e8bfee42674 1-254
+internal/volumes/types.go
+  s_f1c4315ec8761c::t_ffc0ce8e286200 1-102
+internal/volumes/validation.go
+  s_f1c4315ec8761c::t_ed0b3e1038551d 1-179
+internal/volumes/volumes_test.go
+  s_f1c4315ec8761c::t_7822c1ba3ad811 1-292
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6d134ea486e9e4a538f5c5ada687eb07e739f8aa",
+  "prompts": {},
+  "sessions": {
+    "s_f1c4315ec8761c": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "669b0dd6-4f2c-46a6-8c69-4c93bbb30790",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
