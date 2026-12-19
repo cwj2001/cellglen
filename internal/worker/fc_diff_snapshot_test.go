@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"math/rand/v2"
 	"net"
@@ -703,6 +704,182 @@ func TestFCPayloadWireCompatibility(t *testing.T) {
 			}))
 			if !bytes.Equal(got, image) {
 				t.Fatal("legacy frame restored different bytes")
+			}
+		})
+	}
+}
+
+func fcTestEncodeChunks(t testing.TB, base, dirty string, size int64) fcHibernationPayload {
+	t.Helper()
+	b, err := openFCImage(base, os.O_RDONLY, size)
+	fcMust(t, err)
+	defer b.Close()
+	in, err := openFCImage(dirty, os.O_RDONLY, size)
+	fcMust(t, err)
+	defer in.Close()
+	p, err := encodeChunkedDiffPayload(t.Context(), filepath.Dir(dirty), in, b, true)
+	fcMust(t, err)
+	if !p.valid("mem.diff.zst", size) {
+		t.Fatalf("invalid chunk payload metadata: %+v", p)
+	}
+	return p
+}
+
+const fcChunkTestSize = 4 * (64 << 10)
+
+// Four entries in two logical extents: raw, compressed, zero, gap, compressed.
+func fcTestChunkWire(t *testing.T) (base, path string, p fcHibernationPayload, want []byte) {
+	t.Helper()
+	const chunk, page = 64 << 10, fcSparsePageSize
+	dir := t.TempDir()
+	base, dirty := filepath.Join(dir, "base"), filepath.Join(dir, "dirty")
+	fcSparseDisk(t, base, fcChunkTestSize)
+	fcSparseDisk(t, dirty, fcChunkTestSize)
+	fcPut(t, base, 2*chunk, bytes.Repeat([]byte{0x7a}, 3*page))
+	want = fcBytes(t, base)
+	rand.NewChaCha8([32]byte{18, 91}).Read(want[:chunk])
+	copy(want[chunk:], bytes.Repeat([]byte{0x31}, chunk))
+	clear(want[2*chunk : 2*chunk+2*page])
+	copy(want[3*chunk:], bytes.Repeat([]byte{0x5c}, page))
+	fcPut(t, dirty, 0, want[:2*chunk+2*page])
+	fcPut(t, dirty, 3*chunk, want[3*chunk:3*chunk+page])
+	p = fcTestEncodeChunks(t, base, dirty, fcChunkTestSize)
+	return base, filepath.Join(dir, p.File), p, want
+}
+
+func TestFCChunkStreamWireAndDelivery(t *testing.T) {
+	const chunk, page = 64 << 10, fcSparsePageSize
+	base, path, p, want := fcTestChunkWire(t)
+	wire := fcBytes(t, path)
+	le := binary.LittleEndian
+	header, footer := wire[:32], wire[len(wire)-88:]
+	index := wire[le.Uint64(footer) : len(wire)-88]
+	sum := sha256.New()
+	sum.Write(header)
+	sum.Write(index)
+	if string(header[:8]) != "FCSDC1\n\x00" || le.Uint64(header[8:]) != fcChunkTestSize || le.Uint32(header[16:]) != chunk ||
+		!bytes.Equal(header[20:], make([]byte, 12)) || string(footer[80:]) != "1CDCSFCF" || le.Uint64(footer[72:]) != 0 ||
+		le.Uint64(footer[8:]) != 4 || len(index) != 4*32 || le.Uint64(footer[16:]) != fcChunkTestSize ||
+		le.Uint64(footer[24:]) != 2 || le.Uint64(footer[32:]) != 2*chunk+3*page || !bytes.Equal(footer[40:72], sum.Sum(nil)) {
+		t.Fatal("invalid FCSDC1 framing or index digest")
+	}
+	if p.ExtentCount != 2 || p.DataBytes != 2*chunk+3*page || p.CompressedBytes != int64(len(wire)) ||
+		p.CompressedBytes > 120+p.DataBytes+p.DataBytes/128 || p.CompressedSHA256 != digestBytes(wire) || p.PayloadSHA256 != fmt.Sprintf("%x", sum.Sum(nil)) {
+		t.Fatalf("incorrect FCSDC1 metadata: %+v", p)
+	}
+	packed := uint64(32)
+	for i, expected := range []struct{ off, n, kind int }{
+		{0, chunk, 2}, {chunk, chunk, 1}, {2 * chunk, 2 * page, 0}, {3 * chunk, page, 1},
+	} {
+		e := index[32*i:]
+		n := le.Uint32(e[16:])
+		if le.Uint64(e) != uint64(expected.off) || le.Uint32(e[20:]) != uint32(expected.n) || le.Uint32(e[24:]) != uint32(expected.kind) {
+			t.Fatalf("incorrect entry %d: %x", i, e[:32])
+		}
+		if expected.kind == 0 {
+			if n != 0 || le.Uint64(e[8:]) != 0 || le.Uint32(e[28:]) != 0 {
+				t.Fatal("dirty zero run stored a payload")
+			}
+			continue
+		}
+		data := want[expected.off : expected.off+expected.n]
+		if le.Uint64(e[8:]) != packed || le.Uint32(e[28:]) != crc32.Checksum(data, crc32.MakeTable(crc32.Castagnoli)) ||
+			expected.kind == 1 && (n == 0 || int(n) >= len(data)) ||
+			expected.kind == 2 && !bytes.Equal(wire[packed:packed+uint64(n)], data) {
+			t.Fatalf("wrong encoding of chunk %d", i)
+		}
+		packed += uint64(n)
+	}
+	if packed != le.Uint64(footer) {
+		t.Fatal("gap or trailing bytes in packed region")
+	}
+
+	got := fcBytes(t, base)
+	var end int64
+	retain, err := os.CreateTemp(t.TempDir(), "parent")
+	fcMust(t, err)
+	fcMust(t, decodeFCPayload(t.Context(), path, p, fcChunkTestSize, retain, func(off int64, data []byte) error {
+		if off < end {
+			t.Fatalf("out-of-order delivery %d after %d", off, end)
+		}
+		end = off + int64(len(data))
+		copy(got[off:], data)
+		return nil
+	}))
+	fcMust(t, retain.Close())
+	if !bytes.Equal(got, want) || !bytes.Equal(fcBytes(t, retain.Name()), wire) {
+		t.Fatal("decoded image or retained FCSDC1 stream differed")
+	}
+	bad := p
+	bad.CompressedSHA256 = strings.Repeat("0", 64)
+	if err := decodeFCPayload(t.Context(), path, bad, fcChunkTestSize, nil, func(int64, []byte) error { return nil }); err == nil {
+		t.Fatal("file restore ignored the compressed file digest")
+	}
+	for _, stop := range []error{context.Canceled, unix.ENOSPC} {
+		ctx, cancel := context.WithCancel(t.Context())
+		calls := 0
+		err := decodeFCPayload(ctx, path, p, fcChunkTestSize, nil, func(int64, []byte) error {
+			calls++
+			if stop == context.Canceled {
+				cancel()
+				return nil
+			}
+			return stop
+		})
+		cancel()
+		if !errors.Is(err, stop) || calls != 1 {
+			t.Fatalf("decode after %v: %d callbacks, err=%v", stop, calls, err)
+		}
+	}
+}
+
+func TestFCChunkStreamEmptyTailAndLongZero(t *testing.T) {
+	const page, size = fcSparsePageSize, 3<<20 + 37
+	for _, tc := range []string{"empty", "tail", "zero"} {
+		t.Run(tc, func(t *testing.T) {
+			dir := t.TempDir()
+			base, dirty := filepath.Join(dir, "base"), filepath.Join(dir, "dirty")
+			fcSparseDisk(t, base, size)
+			fcSparseDisk(t, dirty, size)
+			want := make([]byte, size)
+			switch tc {
+			case "tail":
+				want[size-1] = 0xa7
+				fcPut(t, dirty, size-37, want[size-37:])
+			case "zero":
+				fcPut(t, base, 0, bytes.Repeat([]byte{9}, size))
+				fcPut(t, dirty, 0, want)
+			}
+			p := fcTestEncodeChunks(t, base, dirty, size)
+			if tc == "empty" && (p.DataBytes != 0 || p.ExtentCount != 0 || p.CompressedBytes != 120) ||
+				tc == "tail" && (p.DataBytes != 37 || p.ExtentCount != 1) ||
+				tc == "zero" && (p.DataBytes != size || p.ExtentCount != 1 || p.CompressedBytes != 152) {
+				t.Fatalf("wrong %s run: %+v", tc, p)
+			}
+			got := fcBytes(t, base)
+			path := filepath.Join(dir, p.File)
+			fcMust(t, decodeFCPayload(t.Context(), path, p, size, nil, func(off int64, data []byte) error {
+				if off%page != 0 || len(data) > len(fcZeroChunk) {
+					t.Fatalf("bad callback at %d, len=%d", off, len(data))
+				}
+				copy(got[off:], data)
+				return nil
+			}))
+			if !bytes.Equal(got, want) {
+				t.Fatal("wrong partial-page image")
+			}
+			if tc == "zero" {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				calls := 0
+				err := decodeFCPayload(ctx, path, p, size, nil, func(int64, []byte) error {
+					calls++
+					cancel()
+					return nil
+				})
+				if calls != 1 || !errors.Is(err, context.Canceled) {
+					t.Fatalf("long zero run ignored cancellation: calls=%d err=%v", calls, err)
+				}
 			}
 		})
 	}

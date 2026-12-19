@@ -5,10 +5,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"os"
 	"path/filepath"
@@ -31,11 +33,25 @@ const (
 	fcHibernationModeFull = "full"
 	fcDiffStreamMagic     = "FCSDF1\n\x00"
 	fcDiffStreamEnd       = uint64(0x31444e4546444346)
+	fcChunkStreamMagic    = "FCSDC1\n\x00"
+	fcChunkFooterMagic    = "1CDCSFCF"
+	fcChunkHeaderSize     = 32
+	fcChunkEntrySize      = 32
+	fcChunkFooterSize     = 88
+	fcDiffChunkSize       = 64 << 10
+	fcMaxChunkSize        = 256 << 10
+	fcMaxZeroRun          = 1 << 30
 	fcDiffMaxStateBytes   = 64 << 20
 	fcDiffMaxLogicalBytes = 1 << 40
 	fcDiffMaxMetaBytes    = 64 << 10
 	fcDiffIOBufferSize    = 256 << 10
 	fcParentMemName       = "parent-mem.diff.zst"
+)
+
+const (
+	fcChunkKindZero = iota
+	fcChunkKindZstd
+	fcChunkKindRaw
 )
 
 func fcDiffZstdConcurrency() int { return min(4, max(1, runtime.GOMAXPROCS(0))) }
@@ -48,13 +64,17 @@ func fcNewBufferPool(size int) sync.Pool {
 }
 
 var (
-	fcDiffEncoderPool sync.Pool // *zstd.Encoder
-	fcDiffDecoderPool sync.Pool // *zstd.Decoder
-	fcDiffBufferPool  = fcNewBufferPool(fcArchiveBufferSize)
-	fcHashChunkPool   = fcNewBufferPool(fcDiffIOBufferSize)
-	fcDiffReaderPool  = sync.Pool{New: func() any { return bufio.NewReaderSize(nil, fcDiffIOBufferSize) }}
-	fcDiffWriterPool  = sync.Pool{New: func() any { return bufio.NewWriterSize(nil, fcDiffIOBufferSize) }}
-	fcZeroChunk       [fcArchiveBufferSize]byte // read-only
+	fcDiffEncoderPool  sync.Pool // *zstd.Encoder
+	fcDiffDecoderPool  sync.Pool // *zstd.Decoder
+	fcChunkEncoderPool sync.Pool // single-threaded *zstd.Encoder
+	fcChunkDecoderPool sync.Pool // single-threaded *zstd.Decoder
+	fcChunkBuffers     [fcMaxChunkSize / fcSparsePageSize]sync.Pool
+	fcChunkCRC         = crc32.MakeTable(crc32.Castagnoli)
+	fcDiffBufferPool   = fcNewBufferPool(fcArchiveBufferSize)
+	fcHashChunkPool    = fcNewBufferPool(fcDiffIOBufferSize)
+	fcDiffReaderPool   = sync.Pool{New: func() any { return bufio.NewReaderSize(nil, fcDiffIOBufferSize) }}
+	fcDiffWriterPool   = sync.Pool{New: func() any { return bufio.NewWriterSize(nil, fcDiffIOBufferSize) }}
+	fcZeroChunk        [fcArchiveBufferSize]byte // read-only
 )
 
 func fcDiffWriter(dst io.Writer) *bufio.Writer {
@@ -174,7 +194,7 @@ type fcHibernationPayload struct {
 	CompressedSHA256 string `json:"compressedSHA256"`
 	DataBytes        int64  `json:"dataBytes"`
 	ExtentCount      int64  `json:"extentCount"`
-	PayloadSHA256    string `json:"payloadSHA256"` // entire uncompressed stream, including framing
+	PayloadSHA256    string `json:"payloadSHA256"` // FCSDC1 header + index, or entire uncompressed legacy stream
 }
 
 func fcLogicalSize(size int64) bool { return size > 0 && size <= fcDiffMaxLogicalBytes }
@@ -635,19 +655,55 @@ func encodeDiffFile(ctx context.Context, w io.Writer, p *fcHibernationPayload, c
 }
 
 func encodeDiffFileWithFiemap(ctx context.Context, w io.Writer, p *fcHibernationPayload, current, base *fcImage, dirtyRAM, allowFiemap bool) error {
+	if _, err := io.WriteString(w, fcDiffStreamMagic); err != nil {
+		return err
+	}
+	if err := fcWriteUint64(w, uint64(current.before.Size)); err != nil {
+		return err
+	}
+	scan := fcDiffScan{dirtyRAM: dirtyRAM, allowFiemap: allowFiemap}
+	err := scan.walk(ctx, current, base, func(start, length int64, tail []byte) error {
+		if err := fcWriteUint64(w, uint64(start)); err != nil {
+			return err
+		}
+		if err := fcWriteUint64(w, uint64(length)); err != nil {
+			return err
+		}
+		p.DataBytes += length
+		p.ExtentCount++
+		// FCSDF1 needs the length before the bytes. Only reread the prefix
+		// of a run that no longer fits in the comparison buffer.
+		if n := length - int64(len(tail)); n > 0 {
+			if err := fcCopyN(w, archiveContextReader{ctx, io.NewSectionReader(current, start, n)}, n); err != nil {
+				return err
+			}
+		}
+		if len(tail) != 0 {
+			_, err := w.Write(tail)
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return errors.Join(fcWriteUint64(w, fcDiffStreamEnd), fcWriteUint64(w, 0))
+}
+
+type fcDiffScan struct {
+	dirtyRAM, allowFiemap, splitBlocks bool
+}
+
+// walk compares pages once for both formats. With splitBlocks the entire
+// run is borrowed from the current block; otherwise only its tail may be.
+func (s fcDiffScan) walk(ctx context.Context, current, base *fcImage, emit func(start, length int64, tail []byte) error) error {
 	size := current.before.Size
 	if base != nil && base.before.Size != size {
 		return errors.New("Firecracker image and base differ in size")
 	}
-	if _, err := io.WriteString(w, fcDiffStreamMagic); err != nil {
-		return err
-	}
-	if err := fcWriteUint64(w, uint64(size)); err != nil {
-		return err
-	}
 	var ranges []fcLogicalRange
 	var mapped bool
-	if allowFiemap && base != nil && !dirtyRAM && current.before.Dev == base.before.Dev {
+	if s.allowFiemap && base != nil && !s.dirtyRAM && current.before.Dev == base.before.Dev {
 		ranges, mapped = fcFiemapDiffRanges(ctx, current.File, base.File, size)
 	}
 	// Reuse the next base interval across scattered dirty pages. A coarse
@@ -662,35 +718,14 @@ func encodeDiffFileWithFiemap(ctx context.Context, w io.Writer, p *fcHibernation
 		return err
 	}
 	var buf, ref []byte
-	// Keep just the offsets of a contiguous run. Most runs fit in the
-	// current buffer; only reread the prefix of a run spanning chunks.
 	var start, end, chunk int64
 	flush := func() error {
 		if start == end {
 			return nil
 		}
-		if err := fcWriteUint64(w, uint64(start)); err != nil {
-			return err
-		}
-		if err := fcWriteUint64(w, uint64(end-start)); err != nil {
-			return err
-		}
-		p.DataBytes += end - start
-		p.ExtentCount++
-		if start < chunk {
-			n := min(chunk, end) - start
-			if err := fcCopyN(w, archiveContextReader{ctx, io.NewSectionReader(current, start, n)}, n); err != nil {
-				return err
-			}
-			start += n
-		}
-		if start < end {
-			if _, err := w.Write(buf[start-chunk : end-chunk]); err != nil {
-				return err
-			}
-		}
+		err := emit(start, end-start, buf[max(start, chunk)-chunk:end-chunk])
 		start = end
-		return nil
+		return err
 	}
 	for pos := int64(0); pos < size; {
 		var data, hole int64
@@ -706,7 +741,7 @@ func encodeDiffFileWithFiemap(ctx context.Context, w io.Writer, p *fcHibernation
 			if err != nil {
 				return err
 			}
-			if base != nil && !dirtyRAM {
+			if base != nil && !s.dirtyRAM {
 				if err = nextBase(pos); err != nil {
 					return err
 				}
@@ -764,13 +799,447 @@ func encodeDiffFileWithFiemap(ctx context.Context, w io.Writer, p *fcHibernation
 				}
 				end = pos + next
 			}
+			if s.splitBlocks {
+				if err = flush(); err != nil {
+					return err
+				}
+			}
 			pos += n
 		}
 	}
 	if err := flush(); err != nil {
 		return err
 	}
-	return errors.Join(fcWriteUint64(w, fcDiffStreamEnd), fcWriteUint64(w, 0), current.unchanged())
+	return current.unchanged()
+}
+
+// FCSDC1 stores only dirty runs. A gap means "use the base", never zero.
+// The header and fixed-width index are authenticated independently of the
+// data so a pager can validate the complete address map without reading RAM.
+type fcChunkEntry struct {
+	guestOffset, fileOffset int64
+	compLen, rawLen         uint32
+	kind, checksum          uint32
+}
+
+func (e fcChunkEntry) end() int64 { return e.guestOffset + int64(e.rawLen) }
+
+func (e fcChunkEntry) appendTo(index []byte) []byte {
+	le := binary.LittleEndian
+	index = le.AppendUint64(index, uint64(e.guestOffset))
+	index = le.AppendUint64(index, uint64(e.fileOffset))
+	index = le.AppendUint32(index, e.compLen)
+	index = le.AppendUint32(index, e.rawLen)
+	index = le.AppendUint32(index, e.kind)
+	return le.AppendUint32(index, e.checksum)
+}
+
+func fcIsChunkStream(file *os.File) (bool, error) {
+	var magic [8]byte
+	_, err := file.ReadAt(magic[:], 0)
+	return string(magic[:]) == fcChunkStreamMagic, err
+}
+
+func fcReadChunkIndex(ctx context.Context, file *os.File, fileSize int64, p fcHibernationPayload, size int64) ([]fcChunkEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !p.valid(p.File, size) || fileSize != p.CompressedBytes || fileSize < fcChunkHeaderSize+fcChunkFooterSize {
+		return nil, errors.New("invalid Firecracker chunk payload size or metadata")
+	}
+	var header [fcChunkHeaderSize]byte
+	var footer [fcChunkFooterSize]byte
+	if _, err := file.ReadAt(header[:], 0); err != nil {
+		return nil, err
+	}
+	footerOff := fileSize - fcChunkFooterSize
+	if _, err := file.ReadAt(footer[:], footerOff); err != nil {
+		return nil, err
+	}
+	le := binary.LittleEndian
+	chunkSize := le.Uint32(header[16:])
+	if string(header[:8]) != fcChunkStreamMagic || le.Uint64(header[8:]) != uint64(size) ||
+		chunkSize < fcSparsePageSize || chunkSize > fcMaxChunkSize || chunkSize%fcSparsePageSize != 0 ||
+		le.Uint32(header[20:]) != 0 || le.Uint64(header[24:]) != 0 {
+		return nil, errors.New("invalid Firecracker chunk header")
+	}
+	indexOff, count := int64(le.Uint64(footer[:])), le.Uint64(footer[8:])
+	if string(footer[80:]) != fcChunkFooterMagic || le.Uint64(footer[72:]) != 0 ||
+		le.Uint64(footer[16:]) != uint64(size) || le.Uint64(footer[24:]) != uint64(p.ExtentCount) || le.Uint64(footer[32:]) != uint64(p.DataBytes) ||
+		indexOff < fcChunkHeaderSize || indexOff > footerOff || count > uint64(fcMaxExtents(p.DataBytes)) ||
+		count*fcChunkEntrySize != uint64(footerOff-indexOff) {
+		return nil, errors.New("invalid Firecracker chunk footer")
+	}
+
+	h := sha256.New()
+	h.Write(header[:])
+	// Don't allocate a potentially enormous table based on a forged count.
+	entries := make([]fcChunkEntry, 0, min(count, fcDiffIOBufferSize/fcChunkEntrySize))
+	var end, data, extents int64
+	packed := int64(fcChunkHeaderSize)
+	if count != 0 {
+		buf := fcHashChunkPool.Get().(*[]byte)
+		defer fcHashChunkPool.Put(buf)
+		for off := indexOff; off < footerOff; {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			block := (*buf)[:min(footerOff-off, int64(len(*buf)))]
+			if _, err := file.ReadAt(block, off); err != nil {
+				return nil, err
+			}
+			h.Write(block)
+			off += int64(len(block))
+			for len(block) != 0 {
+				e := fcChunkEntry{
+					guestOffset: int64(le.Uint64(block)), fileOffset: int64(le.Uint64(block[8:])),
+					compLen: le.Uint32(block[16:]), rawLen: le.Uint32(block[20:]),
+					kind: le.Uint32(block[24:]), checksum: le.Uint32(block[28:]),
+				}
+				block = block[fcChunkEntrySize:]
+				if e.guestOffset < end || e.guestOffset%fcSparsePageSize != 0 || e.rawLen == 0 || int64(e.rawLen) > size-e.guestOffset ||
+					e.rawLen%fcSparsePageSize != 0 && e.end() != size {
+					return nil, errors.New("invalid Firecracker chunk range")
+				}
+				switch e.kind {
+				case fcChunkKindZero:
+					if e.rawLen > fcMaxZeroRun || e.fileOffset != 0 || e.compLen != 0 || e.checksum != 0 {
+						return nil, errors.New("invalid Firecracker zero run")
+					}
+				case fcChunkKindZstd, fcChunkKindRaw:
+					if e.rawLen > chunkSize || e.fileOffset != packed || e.compLen == 0 ||
+						e.kind == fcChunkKindZstd && e.compLen >= e.rawLen || e.kind == fcChunkKindRaw && e.compLen != e.rawLen {
+						return nil, errors.New("invalid Firecracker packed chunk")
+					}
+					packed += int64(e.compLen)
+					if packed > indexOff {
+						return nil, errors.New("Firecracker chunk overlaps index")
+					}
+				default:
+					return nil, errors.New("invalid Firecracker chunk flags")
+				}
+				if len(entries) == 0 || e.guestOffset != end {
+					extents++
+				}
+				end = e.end()
+				data += int64(e.rawLen)
+				entries = append(entries, e)
+			}
+		}
+	}
+	if packed != indexOff || extents != p.ExtentCount || data != p.DataBytes {
+		return nil, errors.New("Firecracker chunk totals mismatch")
+	}
+	sum := h.Sum(nil)
+	if !bytes.Equal(sum, footer[40:72]) || hex.EncodeToString(sum) != p.PayloadSHA256 {
+		return nil, errors.New("Firecracker chunk index checksum mismatch")
+	}
+	return entries, ctx.Err()
+}
+
+// Page-sized classes keep a cached one-page fault from pinning a 64 KiB
+// allocation. The slice length is the exact size to read, write or verify.
+func fcBorrowChunk(n int) *[]byte {
+	i := (n - 1) / fcSparsePageSize
+	if b, _ := fcChunkBuffers[i].Get().(*[]byte); b != nil {
+		*b = (*b)[:n]
+		return b
+	}
+	b := make([]byte, n, (i+1)*fcSparsePageSize)
+	return &b
+}
+
+func fcReleaseChunk(b *[]byte) {
+	fcChunkBuffers[(cap(*b)-1)/fcSparsePageSize].Put(b)
+}
+
+type fcChunkJob struct {
+	entry fcChunkEntry
+	data  *[]byte // nil for zero runs
+	done  chan error
+}
+
+type fcSubmitChunk func(fcChunkEntry, *[]byte) error
+
+// submit transfers the buffer even on error. Only the producer/consumer
+// touches the stream. A fixed ring bounds both work in flight and results
+// awaiting an earlier chunk, and drains all borrowed buffers on failure.
+func fcProcessChunks(ctx context.Context, produce func(fcSubmitChunk) error, work, consume func(*fcChunkJob) error) error {
+	n := fcDiffZstdConcurrency()
+	queue := make(chan *fcChunkJob, n)
+	var wg sync.WaitGroup
+	for range n {
+		wg.Go(func() {
+			for job := range queue {
+				err := ctx.Err()
+				if err == nil && job.data != nil {
+					err = work(job)
+				}
+				job.done <- err
+			}
+		})
+	}
+	slots := make([]fcChunkJob, 2*n)
+	var head, pending int
+	var err error
+	drain := func() {
+		job := &slots[head]
+		result := <-job.done
+		if err == nil {
+			err = result
+			if err == nil {
+				err = ctx.Err()
+			}
+			if err == nil {
+				err = consume(job)
+			}
+		}
+		if job.data != nil {
+			fcReleaseChunk(job.data)
+			job.data = nil
+		}
+		head = (head + 1) % len(slots)
+		pending--
+	}
+	err = produce(func(e fcChunkEntry, data *[]byte) error {
+		job := &slots[(head+pending)%len(slots)]
+		if job.done == nil {
+			job.done = make(chan error, 1)
+		}
+		job.entry, job.data = e, data
+		queue <- job
+		pending++
+		if pending == len(slots) {
+			drain()
+		}
+		return err
+	})
+	close(queue)
+	for pending > 0 {
+		drain()
+	}
+	wg.Wait()
+	if err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+func fcCompressChunk(job *fcChunkJob) error {
+	enc, _ := fcChunkEncoderPool.Get().(*zstd.Encoder)
+	if enc == nil {
+		var err error
+		enc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1), zstd.WithEncoderCRC(false))
+		if err != nil {
+			return err
+		}
+	}
+	raw := *job.data
+	job.entry.checksum = crc32.Checksum(raw, fcChunkCRC)
+	dst := fcBorrowChunk(enc.MaxEncodedSize(len(raw)))
+	*dst = enc.EncodeAll(raw, (*dst)[:0])
+	fcChunkEncoderPool.Put(enc)
+	if len(*dst) < len(raw) {
+		job.data, dst = dst, job.data
+		job.entry.kind = fcChunkKindZstd
+	} else {
+		job.entry.kind = fcChunkKindRaw
+	}
+	fcReleaseChunk(dst)
+	job.entry.compLen = uint32(len(*job.data))
+	return nil
+}
+
+// unpack is shared by streaming restore and individual faults. The job
+// always owns exactly one buffer on return, including on decode failure.
+func (job *fcChunkJob) unpack() error {
+	e := job.entry
+	if e.kind == fcChunkKindZstd {
+		dec, _ := fcChunkDecoderPool.Get().(*zstd.Decoder)
+		if dec == nil {
+			var err error
+			dec, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(1<<20),
+				zstd.WithDecoderMaxWindow(1<<20), zstd.WithDecodeAllCapLimit(true))
+			if err != nil {
+				return err
+			}
+		}
+		dst := fcBorrowChunk(int(e.rawLen))
+		raw, err := dec.DecodeAll(*job.data, (*dst)[:0:e.rawLen])
+		fcChunkDecoderPool.Put(dec)
+		fcReleaseChunk(job.data)
+		job.data = dst
+		if err != nil {
+			return err
+		}
+		if len(raw) != int(e.rawLen) {
+			return errors.New("Firecracker chunk decoded length mismatch")
+		}
+	}
+	if crc32.Checksum(*job.data, fcChunkCRC) != e.checksum {
+		return errors.New("Firecracker chunk CRC32C mismatch")
+	}
+	return nil
+}
+
+func encodeChunkedDiffPayload(ctx context.Context, dir string, current, base *fcImage, dirtyRAM bool) (fcHibernationPayload, error) {
+	p := fcHibernationPayload{File: "mem.diff.zst"}
+	out, err := os.OpenFile(filepath.Join(dir, p.File), os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0600)
+	if err != nil {
+		return p, err
+	}
+	defer out.Close()
+	compressed := newFCAsyncHasher()
+	defer compressed.Close()
+	bw := fcDiffWriter(out)
+	err = writeFCChunkStream(ctx, io.MultiWriter(bw, compressed), &p, current, base, dirtyRAM)
+	if err = errors.Join(err, fcFlushDiffWriter(bw)); err != nil {
+		return p, err
+	}
+	if err = out.Sync(); err != nil {
+		return p, err
+	}
+	p.CompressedSHA256 = compressed.SumHex()
+	return p, nil
+}
+
+func writeFCChunkStream(ctx context.Context, w io.Writer, p *fcHibernationPayload, current, base *fcImage, dirtyRAM bool) error {
+	le := binary.LittleEndian
+	var header [fcChunkHeaderSize]byte
+	copy(header[:], fcChunkStreamMagic)
+	le.PutUint64(header[8:], uint64(current.before.Size))
+	le.PutUint32(header[16:], fcDiffChunkSize)
+	if _, err := w.Write(header[:]); err != nil {
+		return err
+	}
+	produce := func(submit fcSubmitChunk) error {
+		scan := fcDiffScan{dirtyRAM: dirtyRAM, allowFiemap: true, splitBlocks: true}
+		return scan.walk(ctx, current, base, func(off, _ int64, data []byte) error {
+			for len(data) != 0 {
+				n := min(fcSparsePageSize, len(data))
+				zero := bytes.Equal(data[:n], fcZeroChunk[:n])
+				for n < len(data) && (zero || n < fcDiffChunkSize) {
+					next := min(n+fcSparsePageSize, len(data))
+					if bytes.Equal(data[n:next], fcZeroChunk[:next-n]) != zero {
+						break
+					}
+					n = next
+				}
+				var buf *[]byte
+				if !zero {
+					buf = fcBorrowChunk(n)
+					copy(*buf, data[:n])
+				}
+				if err := submit(fcChunkEntry{guestOffset: off, rawLen: uint32(n)}, buf); err != nil {
+					return err
+				}
+				off, data = off+int64(n), data[n:]
+			}
+			return nil
+		})
+	}
+	var index []byte
+	var prev fcChunkEntry
+	packed := int64(fcChunkHeaderSize)
+	consume := func(job *fcChunkJob) error {
+		e := job.entry
+		p.DataBytes += int64(e.rawLen)
+		if len(index) == 0 || e.guestOffset != prev.end() {
+			p.ExtentCount++
+		} else if e.kind == fcChunkKindZero && prev.kind == fcChunkKindZero && prev.rawLen+e.rawLen <= fcMaxZeroRun {
+			prev.rawLen += e.rawLen
+			le.PutUint32(index[len(index)-fcChunkEntrySize+20:], prev.rawLen)
+			return nil
+		}
+		if job.data != nil {
+			e.fileOffset = packed
+			if _, err := w.Write(*job.data); err != nil {
+				return err
+			}
+			packed += int64(e.compLen)
+		}
+		index = e.appendTo(index)
+		prev = e
+		return nil
+	}
+	if err := fcProcessChunks(ctx, produce, fcCompressChunk, consume); err != nil {
+		return err
+	}
+	h := sha256.New()
+	h.Write(header[:])
+	h.Write(index)
+	var footer [fcChunkFooterSize]byte
+	le.PutUint64(footer[:], uint64(packed))
+	le.PutUint64(footer[8:], uint64(len(index)/fcChunkEntrySize))
+	le.PutUint64(footer[16:], uint64(current.before.Size))
+	le.PutUint64(footer[24:], uint64(p.ExtentCount))
+	le.PutUint64(footer[32:], uint64(p.DataBytes))
+	h.Sum(footer[40:40])
+	copy(footer[80:], fcChunkFooterMagic)
+	p.PayloadSHA256 = hex.EncodeToString(footer[40:72])
+	p.CompressedBytes = packed + int64(len(index)) + fcChunkFooterSize
+	if _, err := w.Write(index); err != nil {
+		return err
+	}
+	_, err := w.Write(footer[:])
+	return err
+}
+
+func decodeChunkedFCPayload(ctx context.Context, in *fcImage, p fcHibernationPayload, size int64, source io.Reader, apply func(int64, []byte) error) error {
+	entries, err := fcReadChunkIndex(ctx, in.File, in.before.Size, p, size)
+	if err != nil {
+		return err
+	}
+	// The metadata preads did not advance source. Consume every byte in
+	// wire order through the existing compressed hash and retention tee.
+	var header [fcChunkHeaderSize]byte
+	if err := readFCDecodedChunk(ctx, source, header[:]); err != nil {
+		return err
+	}
+	produce := func(submit fcSubmitChunk) error {
+		for _, e := range entries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			var buf *[]byte
+			if e.compLen != 0 {
+				buf = fcBorrowChunk(int(e.compLen))
+				if err := readFCDecodedChunk(ctx, source, *buf); err != nil {
+					fcReleaseChunk(buf)
+					return err
+				}
+			}
+			if err := submit(e, buf); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	consume := func(job *fcChunkJob) error {
+		e := job.entry
+		if job.data != nil {
+			return apply(e.guestOffset, *job.data)
+		}
+		for off := e.guestOffset; off < e.end(); {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			n := min(e.end()-off, int64(len(fcZeroChunk)))
+			if err := apply(off, fcZeroChunk[:n]); err != nil {
+				return err
+			}
+			off += n
+		}
+		return nil
+	}
+	if err := fcProcessChunks(ctx, produce, (*fcChunkJob).unpack, consume); err != nil {
+		return err
+	}
+	trailer := int64(len(entries))*fcChunkEntrySize + fcChunkFooterSize
+	if err := fcCopyN(io.Discard, archiveContextReader{ctx, source}, trailer); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 // A parent is a validated, independent copy of the previous memory stream.
@@ -856,9 +1325,13 @@ func (s fcHibernationSource) encode(ctx context.Context, dir string) (*fcHiberna
 			}
 		}
 		var err error
-		m.MemPayload, err = encodeFCPayload(dir, "mem."+m.Mode+".zst", func(w io.Writer, p *fcHibernationPayload) error {
-			return encodeDiffFile(ctx, w, p, mem, baseMem, s.dirtyRAM)
-		})
+		if m.Mode == fcHibernationModeDiff {
+			m.MemPayload, err = encodeChunkedDiffPayload(ctx, dir, mem, baseMem, s.dirtyRAM)
+		} else {
+			m.MemPayload, err = encodeFCPayload(dir, "mem.full.zst", func(w io.Writer, p *fcHibernationPayload) error {
+				return encodeDiffFile(ctx, w, p, mem, nil, false)
+			})
+		}
 		return err
 	})
 	g.Go(func() error {
@@ -984,9 +1457,15 @@ func decodeFCPayload(ctx context.Context, path string, p fcHibernationPayload, s
 	if in.before.Size != p.CompressedBytes {
 		return errors.New("Firecracker compressed payload size changed")
 	}
-	compressed, plain := newFCAsyncHasher(), newFCAsyncHasher()
+	chunked := false
+	if p.File != "snapshot.state.zst" {
+		chunked, err = fcIsChunkStream(in.File)
+		if err != nil {
+			return err
+		}
+	}
+	compressed := newFCAsyncHasher()
 	defer compressed.Close()
-	defer plain.Close()
 	// Bound disk read-ahead, but count only bytes consumed by the frame.
 	br := fcDiffReaderPool.Get().(*bufio.Reader)
 	br.Reset(io.LimitReader(archiveContextReader{ctx, in}, p.CompressedBytes+1))
@@ -1001,6 +1480,17 @@ func decodeFCPayload(ctx context.Context, path string, p fcHibernationPayload, s
 		defer func() { err = errors.Join(err, fcFlushDiffWriter(bw)) }()
 		source = io.TeeReader(source, bw)
 	}
+	if chunked {
+		if err = decodeChunkedFCPayload(ctx, in, p, size, source, apply); err != nil {
+			return err
+		}
+		if compressed.SumHex() != p.CompressedSHA256 {
+			return errors.New("Firecracker chunk stream checksum mismatch")
+		}
+		return in.unchanged()
+	}
+	plain := newFCAsyncHasher()
+	defer plain.Close()
 	frame := &checkpointstore.SingleZstdFrameReader{Source: source}
 	dec, _ := fcDiffDecoderPool.Get().(*zstd.Decoder)
 	if dec == nil {
@@ -1073,6 +1563,10 @@ func finishFCOutput(out *os.File, mode os.FileMode, size int64) error {
 	if err := out.Sync(); err != nil {
 		return err
 	}
+	return checkFCOutput(out, mode, size)
+}
+
+func checkFCOutput(out *os.File, mode os.FileMode, size int64) error {
 	var s unix.Stat_t
 	if err := unix.Fstat(int(out.Fd()), &s); err != nil || s.Size != size || s.Mode&0777 != uint32(mode) {
 		return errors.New("Firecracker restore file size or permissions changed")
