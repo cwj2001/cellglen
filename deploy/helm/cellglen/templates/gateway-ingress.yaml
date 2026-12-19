@@ -1,0 +1,51 @@
+{{- if and .Values.gateway.enabled .Values.gateway.ingress.enabled }}
+{{- $sandboxDomain := default .Values.cluster.sandboxDomain .Values.gateway.config.sandboxDomain }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "cellglen.fullname" . }}-gateway
+  labels:
+    {{- include "cellglen.componentLabels" (dict "root" . "component" "gateway") | nindent 4 }}
+  {{- if or .Values.commonAnnotations .Values.gateway.ingress.annotations }}
+  annotations:
+    {{- with .Values.commonAnnotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- with .Values.gateway.ingress.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+spec:
+  {{- if .Values.gateway.ingress.className }}
+  ingressClassName: {{ .Values.gateway.ingress.className | quote }}
+  {{- end }}
+  {{- with .Values.gateway.ingress.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- if .Values.gateway.ingress.host }}
+    - host: {{ .Values.gateway.ingress.host | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "cellglen.fullname" . }}-gateway
+                port:
+                  name: https
+    {{- end }}
+    {{- if and .Values.gateway.ingress.includeWildcardSandboxDomain $sandboxDomain }}
+    - host: {{ printf "*.%s" $sandboxDomain | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "cellglen.fullname" . }}-gateway
+                port:
+                  name: https
+    {{- end }}
+{{- end }}

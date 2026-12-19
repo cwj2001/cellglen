@@ -1,0 +1,26 @@
+{{- if and .Values.nodeAgent.enabled .Values.nodeAgent.service.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "cellglen.fullname" . }}-node-agent
+  labels:
+    {{- include "cellglen.componentLabels" (dict "root" . "component" "node-agent") | nindent 4 }}
+  {{- if or .Values.commonAnnotations .Values.nodeAgent.service.annotations }}
+  annotations:
+    {{- with .Values.commonAnnotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- with .Values.nodeAgent.service.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+spec:
+  clusterIP: None
+  ports:
+    - name: https
+      port: {{ .Values.nodeAgent.service.port }}
+      targetPort: https
+      protocol: TCP
+  selector:
+    {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "node-agent") | nindent 4 }}
+{{- end }}

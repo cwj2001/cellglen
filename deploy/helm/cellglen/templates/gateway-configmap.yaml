@@ -1,0 +1,15 @@
+{{- if .Values.gateway.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "cellglen.fullname" . }}-gateway-config
+  labels:
+    {{- include "cellglen.componentLabels" (dict "root" . "component" "gateway") | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  gateway.json: |
+    {{- include "cellglen.gateway.configJson" . | nindent 4 }}
+{{- end }}

@@ -1,0 +1,316 @@
+{{- if .Values.nodeAgent.enabled }}
+{{- $sidecar := eq .Values.nodeAgent.vmmHelper.mode "sidecar" }}
+{{- $socketDir := dir .Values.nodeAgent.vmmHelper.socketPath }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "cellglen.fullname" . }}-node-agent
+  labels:
+    {{- include "cellglen.componentLabels" (dict "root" . "component" "node-agent") | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "node-agent") | nindent 6 }}
+  updateStrategy:
+    {{- toYaml .Values.nodeAgent.updateStrategy | nindent 4 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include "cellglen.nodeAgent.configJson" . | sha256sum }}
+        {{- with .Values.commonAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- with .Values.nodeAgent.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "cellglen.componentLabels" (dict "root" . "component" "node-agent") | nindent 8 }}
+        {{- with .Values.nodeAgent.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "cellglen.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.nodeAgent.priorityClassName }}
+      priorityClassName: {{ .Values.nodeAgent.priorityClassName | quote }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.nodeAgent.terminationGracePeriodSeconds }}
+      {{- if $sidecar }}
+      # SECURITY WARNING: Privileged vmm-helper sidecar mode requires hostPID
+      # and hostNetwork so vmm-helper can manage host netns, TAPs, nf_tables,
+      # and Firecracker jails. Prefer host-systemd mode whenever possible.
+      hostPID: true
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.nodeAgent.podSecurityContext | nindent 8 }}
+      initContainers:
+        # Stage node.json, node role mTLS material, and optional S3 credentials
+        # as owned, single-link, non-symlink 0600 regular files in a memory-backed
+        # emptyDir to satisfy CellGlen's O_NOFOLLOW + 0600 file loader.
+        - name: stage-runtime-files
+          image: {{ include "cellglen.stageFilesImage" . }}
+          imagePullPolicy: {{ .Values.stageFilesImage.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.nodeAgent.securityContext | nindent 12 }}
+          {{- if .Values.nodeAgent.useKubeNodeNameAsId }}
+          env:
+            - name: KUBE_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          {{- end }}
+          command:
+            - /bin/sh
+            - -eu
+            - -c
+            - |
+              umask 077
+              mkdir -p /var/run/cellglen/config /var/run/cellglen/private/tls
+              chmod 0700 /var/run/cellglen /var/run/cellglen/config /var/run/cellglen/private /var/run/cellglen/private/tls
+              {{- if .Values.nodeAgent.useKubeNodeNameAsId }}
+              sed "s/\"id\": \"{{ .Values.nodeAgent.nodeId }}\"/\"id\": \"${KUBE_NODE_NAME}\"/" /mnt/config/node.json > /var/run/cellglen/config/node.json
+              {{- else }}
+              cp -L /mnt/config/node.json /var/run/cellglen/config/node.json
+              {{- end }}
+              chmod 0600 /var/run/cellglen/config/node.json
+              cp -L /mnt/tls/{{ .Values.nodeAgent.tls.certKey }} /var/run/cellglen/private/tls/tls.crt
+              cp -L /mnt/tls/{{ .Values.nodeAgent.tls.keyKey }} /var/run/cellglen/private/tls/tls.key
+              cp -L /mnt/tls/{{ .Values.nodeAgent.tls.caKey }} /var/run/cellglen/private/tls/ca.crt
+              chmod 0600 /var/run/cellglen/private/tls/tls.crt /var/run/cellglen/private/tls/tls.key /var/run/cellglen/private/tls/ca.crt
+              {{- if and .Values.nodeAgent.checkpointStore.enabled .Values.nodeAgent.checkpointStore.existingCredentialsSecret }}
+              cp -L /mnt/checkpoint-creds/{{ .Values.nodeAgent.checkpointStore.credentialsKey }} /var/run/cellglen/private/checkpoint-store-credentials.json
+              chmod 0600 /var/run/cellglen/private/checkpoint-store-credentials.json
+              {{- end }}
+              {{- if and .Values.nodeAgent.templateStore.enabled .Values.nodeAgent.templateStore.s3.enabled .Values.nodeAgent.templateStore.s3.existingCredentialsSecret }}
+              cp -L /mnt/template-store-creds/{{ .Values.nodeAgent.templateStore.s3.credentialsKey }} /var/run/cellglen/private/template-store-credentials.json
+              chmod 0600 /var/run/cellglen/private/template-store-credentials.json
+              {{- end }}
+          volumeMounts:
+            - name: runtime-private
+              mountPath: /var/run/cellglen
+            - name: node-config-raw
+              mountPath: /mnt/config
+              readOnly: true
+            - name: node-tls-raw
+              mountPath: /mnt/tls
+              readOnly: true
+            {{- if and .Values.nodeAgent.checkpointStore.enabled .Values.nodeAgent.checkpointStore.existingCredentialsSecret }}
+            - name: checkpoint-creds-raw
+              mountPath: /mnt/checkpoint-creds
+              readOnly: true
+            {{- end }}
+            {{- if and .Values.nodeAgent.templateStore.enabled .Values.nodeAgent.templateStore.s3.enabled .Values.nodeAgent.templateStore.s3.existingCredentialsSecret }}
+            - name: template-store-creds-raw
+              mountPath: /mnt/template-store-creds
+              readOnly: true
+            {{- end }}
+      containers:
+        - name: node-agent
+          image: {{ include "cellglen.image" (dict "root" . "override" .Values.nodeAgent.image) }}
+          imagePullPolicy: {{ include "cellglen.imagePullPolicy" (dict "root" . "override" .Values.nodeAgent.image) }}
+          args:
+            - serve
+            - node-agent
+            - -config
+            - /var/run/cellglen/config/node.json
+          securityContext:
+            {{- toYaml .Values.nodeAgent.securityContext | nindent 12 }}
+          ports:
+            - name: https
+              containerPort: {{ .Values.nodeAgent.port }}
+              protocol: TCP
+          env:
+            - name: CELLGLEN_VMM_HELPER_SOCKET
+              value: {{ .Values.nodeAgent.vmmHelper.socketPath | quote }}
+            - name: CELLGLEN_VMM_HELPER_NFT_BACKEND
+              value: {{ .Values.nodeAgent.vmmHelper.nftBackend | quote }}
+            - name: CELLGLEN_FC_MEM_BACKEND
+              value: {{ .Values.nodeAgent.fcMemBackend | quote }}
+            {{- with .Values.nodeAgent.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          # node-agent enforces TLS 1.3 mTLS (RequireAndVerifyClientCert) on :9443
+          # and serves no unauthenticated /healthz or /readyz HTTP route.
+          livenessProbe:
+            tcpSocket:
+              port: https
+            initialDelaySeconds: {{ .Values.nodeAgent.livenessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.nodeAgent.livenessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.nodeAgent.livenessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.nodeAgent.livenessProbe.failureThreshold }}
+          readinessProbe:
+            tcpSocket:
+              port: https
+            initialDelaySeconds: {{ .Values.nodeAgent.readinessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.nodeAgent.readinessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.nodeAgent.readinessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.nodeAgent.readinessProbe.failureThreshold }}
+          resources:
+            {{- toYaml .Values.nodeAgent.resources | nindent 12 }}
+          volumeMounts:
+            - name: runtime-private
+              mountPath: /var/run/cellglen
+              readOnly: true
+            - name: dev-kvm
+              mountPath: {{ .Values.nodeAgent.hostPaths.kvmDevice | quote }}
+            - name: vmm-helper-socket
+              {{- if and (not $sidecar) (eq .Values.nodeAgent.vmmHelper.hostSocketType "Socket") }}
+              mountPath: {{ .Values.nodeAgent.vmmHelper.socketPath | quote }}
+              {{- else }}
+              mountPath: {{ $socketDir | quote }}
+              {{- end }}
+            - name: vmm-state-dir
+              mountPath: {{ .Values.nodeAgent.hostPaths.vmmStateDir | quote }}
+            - name: node-data-dir
+              mountPath: {{ .Values.nodeAgent.hostPaths.nodeDataDir | quote }}
+            - name: opt-bin-dir
+              mountPath: {{ .Values.nodeAgent.hostPaths.optBinDir | quote }}
+              readOnly: true
+            {{- if .Values.nodeAgent.nodeResources.runtimeCPU.enabled }}
+            - name: cgroup-root
+              mountPath: {{ .Values.nodeAgent.hostPaths.cgroupRoot | quote }}
+            {{- end }}
+        {{- if $sidecar }}
+        # SECURITY WARNING: Privileged vmm-helper sidecar container.
+        # Runs as root with privileged: true to manage Firecracker jails,
+        # network namespaces, TAP devices, and host nf_tables. Use the
+        # recommended host-systemd mode unless host systemd is unavailable.
+        - name: vmm-helper
+          image: {{ include "cellglen.image" (dict "root" . "override" .Values.nodeAgent.vmmHelper.sidecar.image) }}
+          imagePullPolicy: {{ include "cellglen.imagePullPolicy" (dict "root" . "override" .Values.nodeAgent.vmmHelper.sidecar.image) }}
+          command:
+            - {{ .Values.nodeAgent.worker.helper | quote }}
+          args:
+            - daemon
+            - --socket
+            - {{ .Values.nodeAgent.vmmHelper.socketPath | quote }}
+          securityContext:
+            runAsNonRoot: false
+            runAsUser: 0
+            privileged: true
+            readOnlyRootFilesystem: true
+          env:
+            - name: CELLGLEN_VMM_HELPER_NFT_BACKEND
+              value: {{ .Values.nodeAgent.vmmHelper.nftBackend | quote }}
+            {{- if .Values.nodeAgent.vmmHelper.warmPool }}
+            - name: CELLGLEN_VMM_HELPER_WARM_POOL
+              value: {{ .Values.nodeAgent.vmmHelper.warmPool | quote }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.nodeAgent.vmmHelper.sidecar.resources | nindent 12 }}
+          volumeMounts:
+            - name: vmm-helper-socket
+              mountPath: {{ $socketDir | quote }}
+            - name: vmm-helper-policy
+              mountPath: /etc/cellglen/vmm-helper.json
+              readOnly: true
+            - name: dev-kvm
+              mountPath: {{ .Values.nodeAgent.hostPaths.kvmDevice | quote }}
+            - name: vmm-state-dir
+              mountPath: {{ .Values.nodeAgent.hostPaths.vmmStateDir | quote }}
+              mountPropagation: Bidirectional
+            - name: node-data-dir
+              mountPath: {{ .Values.nodeAgent.hostPaths.nodeDataDir | quote }}
+            - name: opt-bin-dir
+              mountPath: {{ .Values.nodeAgent.hostPaths.optBinDir | quote }}
+              readOnly: true
+            - name: cgroup-root
+              mountPath: {{ .Values.nodeAgent.hostPaths.cgroupRoot | quote }}
+        {{- end }}
+      volumes:
+        - name: runtime-private
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        - name: node-config-raw
+          configMap:
+            name: {{ include "cellglen.fullname" . }}-node-agent-config
+            defaultMode: 0400
+        {{- if .Values.nodeAgent.tls.hostTlsDir }}
+        - name: node-tls-raw
+          hostPath:
+            path: {{ .Values.nodeAgent.tls.hostTlsDir | quote }}
+            type: Directory
+        {{- else }}
+        - name: node-tls-raw
+          secret:
+            secretName: {{ .Values.nodeAgent.tls.existingSecret }}
+            defaultMode: 0400
+        {{- end }}
+        {{- if and .Values.nodeAgent.checkpointStore.enabled .Values.nodeAgent.checkpointStore.existingCredentialsSecret }}
+        - name: checkpoint-creds-raw
+          secret:
+            secretName: {{ .Values.nodeAgent.checkpointStore.existingCredentialsSecret }}
+            defaultMode: 0400
+        {{- end }}
+        {{- if and .Values.nodeAgent.templateStore.enabled .Values.nodeAgent.templateStore.s3.enabled .Values.nodeAgent.templateStore.s3.existingCredentialsSecret }}
+        - name: template-store-creds-raw
+          secret:
+            secretName: {{ .Values.nodeAgent.templateStore.s3.existingCredentialsSecret }}
+            defaultMode: 0400
+        {{- end }}
+        - name: dev-kvm
+          hostPath:
+            path: {{ .Values.nodeAgent.hostPaths.kvmDevice | quote }}
+            type: CharDevice
+        {{- if $sidecar }}
+        - name: vmm-helper-socket
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Mi
+        - name: vmm-helper-policy
+          hostPath:
+            path: {{ .Values.nodeAgent.vmmHelper.policyHostPath | quote }}
+            type: File
+        {{- else }}
+        - name: vmm-helper-socket
+          hostPath:
+            {{- if eq .Values.nodeAgent.vmmHelper.hostSocketType "Socket" }}
+            path: {{ .Values.nodeAgent.vmmHelper.socketPath | quote }}
+            type: Socket
+            {{- else }}
+            path: {{ $socketDir | quote }}
+            type: Directory
+            {{- end }}
+        {{- end }}
+        - name: vmm-state-dir
+          hostPath:
+            path: {{ .Values.nodeAgent.hostPaths.vmmStateDir | quote }}
+            type: DirectoryOrCreate
+        - name: node-data-dir
+          hostPath:
+            path: {{ .Values.nodeAgent.hostPaths.nodeDataDir | quote }}
+            type: DirectoryOrCreate
+        - name: opt-bin-dir
+          hostPath:
+            path: {{ .Values.nodeAgent.hostPaths.optBinDir | quote }}
+            type: Directory
+        {{- if or $sidecar .Values.nodeAgent.nodeResources.runtimeCPU.enabled }}
+        - name: cgroup-root
+          hostPath:
+            path: {{ .Values.nodeAgent.hostPaths.cgroupRoot | quote }}
+            type: Directory
+        {{- end }}
+      {{- with .Values.nodeAgent.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeAgent.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeAgent.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

@@ -1,0 +1,724 @@
+# Default values for CellGlen Helm chart.
+# All sensitive inputs (PostgreSQL DSN, mTLS private keys, public TLS keys,
+# secret vault key, S3 credentials) must be provided via pre-created Kubernetes
+# Secrets. Never store real credentials in values.yaml.
+
+nameOverride: ""
+fullnameOverride: ""
+
+# Common labels and annotations applied to all rendered resources.
+commonLabels: {}
+commonAnnotations: {}
+
+# Global cluster identity shared across controller, node-agent, and data-gateway.
+cluster:
+  # Stable cluster identifier matching mTLS role bundles and PostgreSQL metadata.
+  id: "cellglen"
+  # Optional DNS suffix (never a URL or IP, max 253 chars) enabling getHost
+  # routing (<port>-<sandboxID>.<sandboxDomain>) on controller and gateway.
+  sandboxDomain: ""
+  # Optional operator opt-in list of guest application ports (1..65535, excluding
+  # envd 49983) accessible without X-Access-Token.
+  publicAppPorts: []
+  # Optional shared default template ID across controller and nodes.
+  defaultTemplateId: "base"
+
+# Container image configuration shared across roles (overridable per component).
+image:
+  repository: "ghcr.io/cwj2001/cellglen"
+  # Overrides the image tag whose default is Chart.appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# Lightweight utility image used by initContainers to stage Kubernetes ConfigMap
+# and Secret files as owned, single-link, non-symlink 0600 regular files inside a
+# memory-backed emptyDir (required by CellGlen's O_NOFOLLOW + 0600 file loader).
+stageFilesImage:
+  repository: "busybox"
+  tag: "1.37.0"
+  pullPolicy: IfNotPresent
+
+serviceAccount:
+  create: true
+  automountServiceAccountToken: false
+  annotations: {}
+  name: ""
+
+# ------------------------------------------------------------------------------
+# Controller (`cellglen serve controller`)
+# ------------------------------------------------------------------------------
+controller:
+  enabled: true
+  # Active-active HA controller replicas sharing the same PostgreSQL database
+  # and AES-256-GCM vault key (CELLGLEN_SECRETS_KEY_FILE).
+  replicas: 2
+  # Role identity matching the controller TLS certificate Common Name (CN).
+  identity: "controller"
+
+  image:
+    repository: ""
+    tag: ""
+    pullPolicy: ""
+
+  # Non-root UID/GID for controller pods. Staged config/secrets are owned by this UID.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+  priorityClassName: ""
+  terminationGracePeriodSeconds: 45
+
+  # Container port for HTTPS management & internal mTLS RPCs.
+  port: 8443
+
+  service:
+    type: ClusterIP
+    port: 8443
+    annotations: {}
+    # Optional static ClusterIP or LoadBalancerIP when required.
+    clusterIP: ""
+
+  # PodDisruptionBudget for HA controller availability during cluster upgrades.
+  pdb:
+    enabled: true
+    minAvailable: 1
+    maxUnavailable: null
+
+  # Optional Ingress for external management API traffic.
+  # SECURITY: Keep /internal/* private; never expose /internal/* through public Ingress.
+  ingress:
+    enabled: false
+    className: ""
+    host: "api.cellglen.example.com"
+    annotations:
+      nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"
+      nginx.ingress.kubernetes.io/proxy-http-version: "1.1"
+      nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+      nginx.ingress.kubernetes.io/proxy-send-timeout: "300"
+      nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    tls: []
+    # Example:
+    #   - secretName: cellglen-controller-ingress-tls
+    #     hosts:
+    #       - api.cellglen.example.com
+
+  # Probes aligned with CellGlen's real server routes:
+  # - GET /healthz -> 204 No Content (process liveness)
+  # - GET /readyz  -> 200 OK (ready: true; remains 200 when draining) / 503 otherwise
+  livenessProbe:
+    path: /healthz
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+    successThreshold: 1
+
+  readinessProbe:
+    path: /readyz
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+    successThreshold: 1
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi
+
+  # Pre-created Secret containing PostgreSQL connection URI (staged 0600).
+  postgres:
+    existingSecret: "cellglen-postgres-dsn"
+    dsnKey: "postgres.dsn"
+    # PostgreSQL schema matching [a-z_][a-z0-9_]{0,62}.
+    schema: "cellglen"
+    # External PostgreSQL TLS policy: "strict" (recommended), "verify-ca", or "insecure".
+    tlsPolicy: "strict"
+
+  # Pre-created Secret containing controller role TLS cert, private key, and role CA.
+  tls:
+    existingSecret: "cellglen-controller-tls"
+    certKey: "tls.crt"
+    keyKey: "tls.key"
+    caKey: "ca.crt"
+
+  # Pre-created Secret containing the shared AES-256-GCM vault encryption key
+  # (32 raw bytes or 64 hex chars, staged 0600 and exported via CELLGLEN_SECRETS_KEY_FILE).
+  # Required for multi-replica HA controllers sharing a vault.
+  secretsKey:
+    enabled: true
+    existingSecret: "cellglen-vault-key"
+    key: "secrets.key"
+
+  # Management API key SHA-256 hex digest (64 hex chars). Clients send the raw
+  # key via X-API-KEY header, never this digest.
+  # Replace the documented placeholder before production deployment.
+  apiKeySha256: "REPLACE_WITH_SHA256_HEX_OF_EXACT_ISSUED_RAW_KEY_BYTES"
+  # Optional previous management API key SHA-256 hex digest during zero-downtime rotation.
+  previousApiKeySha256: ""
+
+  # Controller runtime limits and placement settings (`server.Config`).
+  config:
+    dataDir: "/var/lib/cellglen/controller"
+    # Positive whole-second timeout for reading management JSON bodies (required, >= 1).
+    managementBodyTimeoutSeconds: 30
+    defaultTimeoutSeconds: 300
+    maxTimeoutSeconds: 3600
+    maxInstances: 100
+    maxSnapshots: 32
+    portMin: 24000
+    portMax: 24999
+    nodeLeaseSeconds: 15
+    # Optional: "" (default) or "capacity-v1" (CPU/RAM/disk-aware placement, <= 64 nodes).
+    placementProfile: ""
+    # Optional override of cluster.sandboxDomain (empty inherits cluster.sandboxDomain).
+    sandboxDomain: ""
+    # Optional override of cluster.publicAppPorts (empty inherits cluster.publicAppPorts).
+    publicAppPorts: []
+    # Mutually exclusive with defaultStorageBindingID.
+    defaultStorageMode: "none"
+    defaultStorageBindingID: ""
+    # Trusted guest S3 dataset bindings catalog (must match workers).
+    storageBindings: []
+
+  # Baseline worker profile metadata validated by the controller (`worker.Config`).
+  # In remote cluster mode, worker.templates must remain empty on the controller.
+  workerProfile:
+    firecracker: "/opt/cellglen/firecracker"
+    kernel: "/opt/cellglen/vmlinux"
+    helper: "/opt/cellglen/vmm-helper"
+    templateDir: "/var/lib/cellglen/templates/base"
+    home: "/var/lib/cellglen/runtime"
+    cpuCount: 1
+    memoryMB: 512
+    diskSizeMB: 1024
+    operationTimeoutSeconds: 60
+
+  # Pinned remote KVM execution node directory (`server.Config.nodes[]`).
+  # Each entry must match the corresponding node-agent ID, fixed HTTPS origin,
+  # geometry, limits, and port range.
+  nodes:
+    - id: "node-a"
+      address: "https://node-a.cellglen.example.test:9443"
+      templateId: "base"
+      cpuCount: 1
+      memoryMB: 512
+      diskSizeMB: 1024
+      maxInstances: 32
+      portMin: 24000
+      portMax: 24999
+
+  # Optional host-side S3 checkpoint store (`checkpointstore.Config`).
+  # Enables controller-side GET /v1/checkpoints and DELETE /v1/checkpoints/{id}.
+  checkpointStore:
+    enabled: false
+    endpoint: ""
+    bucket: ""
+    region: ""
+    prefix: ""
+    existingCredentialsSecret: ""
+    credentialsKey: "credentials.json"
+    caFile: ""
+    addresses: []
+    maxArchiveBytes: 10737418240
+    preallocateMaterializedArchive: false
+    allowInsecureHttp: false
+
+  # Opt-in online OCI/Dockerfile template builder (`POST /v3/templates`).
+  templateBuild:
+    enabled: false
+    # "firecracker" or "fake" (testing only).
+    backend: "firecracker"
+    workDir: "/var/lib/cellglen/template-builds"
+    store:
+      localDir: ""
+      prefix: ""
+      s3:
+        enabled: false
+        endpoint: ""
+        bucket: ""
+        region: ""
+        prefix: ""
+        existingCredentialsSecret: ""
+        credentialsKey: "credentials.json"
+        caFile: ""
+        addresses: []
+        maxArchiveBytes: 10737418240
+        preallocateMaterializedArchive: false
+        allowInsecureHttp: false
+    firecracker:
+      helper: "/opt/cellglen/vmm-helper"
+      envd: "/opt/cellglen/cellglen-envd"
+      source: "/var/lib/cellglen/templates/base"
+      containerRuntime: ""
+      slotMin: 0
+      slotMax: 0
+      group: ""
+    maxConcurrentBuilds: 2
+    buildTimeoutSeconds: 900
+    maxDockerfileBytes: 65536
+    defaultCPUCount: 1
+    defaultMemoryMB: 512
+    defaultDiskSizeMB: 1024
+    maxCPUCount: 8
+    maxMemoryMB: 8192
+    maxDiskSizeMB: 16384
+    autoSyncNodes: true
+
+  extraEnv: []
+
+# ------------------------------------------------------------------------------
+# Optional Standalone Data Gateway (`cellglen serve gateway`)
+# ------------------------------------------------------------------------------
+gateway:
+  enabled: false
+  replicas: 2
+  # Role identity matching the gateway private mTLS client cert CN; must appear
+  # in each worker's dataGatewayIdentities.
+  identity: "data-gateway"
+
+  image:
+    repository: ""
+    tag: ""
+    pullPolicy: ""
+
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10002
+    runAsGroup: 10002
+    fsGroup: 10002
+    seccompProfile:
+      type: RuntimeDefault
+
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+  priorityClassName: ""
+  terminationGracePeriodSeconds: 60
+
+  port: 8444
+
+  service:
+    type: ClusterIP
+    port: 8444
+    annotations: {}
+    clusterIP: ""
+
+  pdb:
+    enabled: true
+    minAvailable: 1
+    maxUnavailable: null
+
+  # Wildcard *.sandboxDomain Ingress with WebSocket and long-lived streaming
+  # support for <port>-<sandboxID>.<sandboxDomain> guest routing.
+  ingress:
+    enabled: false
+    className: ""
+    # Primary data gateway hostname (SDK sandboxUrl).
+    host: "sandbox.cellglen.example.com"
+    # Automatically adds a wildcard rule for *.<sandboxDomain> when sandboxDomain is set.
+    includeWildcardSandboxDomain: true
+    annotations:
+      nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"
+      nginx.ingress.kubernetes.io/proxy-http-version: "1.1"
+      nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+      nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+      nginx.ingress.kubernetes.io/proxy-buffering: "off"
+      nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
+      nginx.ingress.kubernetes.io/upstream-vhost: "$http_host"
+    tls: []
+    # Example:
+    #   - secretName: cellglen-gateway-wildcard-tls
+    #     hosts:
+    #       - sandbox.cellglen.example.com
+    #       - "*.sandboxes.cellglen.example.com"
+
+  # datagateway exposes public HTTPS GET /healthz (204 No Content) and does not
+  # implement a separate /readyz route. readinessProbe defaults to /healthz.
+  livenessProbe:
+    path: /healthz
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+    successThreshold: 1
+
+  readinessProbe:
+    path: /healthz
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+    successThreshold: 1
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi
+
+  # Public TLS certificate presented to SDK clients and guest HTTP/WebSocket traffic.
+  publicTls:
+    existingSecret: "cellglen-gateway-public-tls"
+    certKey: "tls.crt"
+    keyKey: "tls.key"
+
+  # Separate private mTLS role credentials used upstream toward KVM node-agents.
+  roleTls:
+    existingSecret: "cellglen-gateway-role-tls"
+    certKey: "tls.crt"
+    keyKey: "tls.key"
+    caKey: "ca.crt"
+
+  config:
+    # Optional override of cluster.sandboxDomain (empty inherits cluster.sandboxDomain).
+    sandboxDomain: ""
+    # Optional override of cluster.publicAppPorts (empty inherits cluster.publicAppPorts).
+    publicAppPorts: []
+
+  # Fixed operator-pinned execution node directory (`datagateway.Config.nodes[]`).
+  # Populate each node's actual persisted incarnation from `cellglen node list`.
+  nodes:
+    - id: "node-a"
+      identity: "node-a"
+      incarnation: "REPLACE_WITH_REGISTERED_NODE_INCARNATION"
+      url: "https://node-a.cellglen.example.test:9443"
+
+  extraEnv: []
+
+# ------------------------------------------------------------------------------
+# Execution Node Agent DaemonSet (`cellglen serve node-agent`)
+# ------------------------------------------------------------------------------
+nodeAgent:
+  enabled: true
+  # Logical node ID (must match controller.nodes[].id and node TLS cert CN).
+  # For homogeneous multi-node DaemonSets where each host carries its own
+  # per-node cert under hostTlsDir, enable useKubeNodeNameAsId.
+  nodeId: "node-a"
+  # When true, the initContainer substitutes node.json's "id" with the Kubernetes
+  # node name (spec.nodeName) at pod startup.
+  useKubeNodeNameAsId: false
+
+  image:
+    repository: ""
+    tag: ""
+    pullPolicy: ""
+
+  # Targets dedicated KVM execution nodes.
+  nodeSelector:
+    cellglen.io/kvm: "true"
+  tolerations: []
+  affinity: {}
+  priorityClassName: ""
+
+  # RollingUpdate with maxUnavailable: 1; operators draining stateful Firecracker
+  # nodes may prefer OnDelete for explicit drain-before-restart control.
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+
+  # Tuned for clean in-flight sandbox and stream draining before SIGKILL.
+  terminationGracePeriodSeconds: 120
+
+  podAnnotations: {}
+  podLabels: {}
+
+  # Must match nodeUID configured in /etc/cellglen/vmm-helper.json (verified via SO_PEERCRED).
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+
+  port: 9443
+
+  # Headless Service for private mTLS node-agent discovery (never expose publicly).
+  service:
+    enabled: true
+    port: 9443
+    annotations: {}
+
+  # node-agent enforces TLS 1.3 mutual authentication (RequireAndVerifyClientCert)
+  # on :9443 and serves no unauthenticated /healthz or /readyz HTTP route.
+  # TCP socket probes verify listener liveness/readiness; full node health and
+  # admission status are reported via mTLS heartbeats to controller /readyz.
+  livenessProbe:
+    initialDelaySeconds: 10
+    periodSeconds: 15
+    timeoutSeconds: 5
+    failureThreshold: 3
+
+  readinessProbe:
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: "4"
+      memory: 4Gi
+
+  # Pre-created Secret containing node role TLS cert, private key, and role CA.
+  # Alternatively set hostTlsDir to load per-node credentials from the KVM host.
+  tls:
+    existingSecret: "cellglen-node-agent-tls"
+    certKey: "tls.crt"
+    keyKey: "tls.key"
+    caKey: "ca.crt"
+    # Optional hostPath directory containing per-node tls.crt, tls.key, ca.crt.
+    # When set, overrides existingSecret so each DaemonSet pod uses its node's identity.
+    hostTlsDir: ""
+
+  # vmm-helper daemon integration mode:
+  # - "host-systemd" (RECOMMENDED): Connects to the host's root-owned
+  #   cellglen-vmm-helper.service over /run/cellglen/vmm-helper.sock via hostPath.
+  #   Keeps every Kubernetes pod unprivileged (runAsNonRoot: true).
+  # - "sidecar" (PRIVILEGED — USE WITH CAUTION): Runs a privileged root vmm-helper
+  #   daemon sidecar container inside the node-agent DaemonSet pod with hostPID
+  #   and hostNetwork. Only use when host systemd management is unavailable.
+  vmmHelper:
+    mode: "host-systemd"
+    socketPath: "/run/cellglen/vmm-helper.sock"
+    # hostPath type in host-systemd mode: "Socket" (mounts exact socket file) or
+    # "Directory" (mounts parent /run/cellglen so host daemon restarts seamlessly).
+    hostSocketType: "Socket"
+    # Native Netlink nf_tables ("netlink", default) or legacy CLI ("cli").
+    nftBackend: "netlink"
+    # Optional pre-warmed blank netns pool size for sidecar mode (empty = daemon default).
+    warmPool: ""
+    # Host path to root-owned /etc/cellglen/vmm-helper.json (mounted in sidecar mode).
+    policyHostPath: "/etc/cellglen/vmm-helper.json"
+    sidecar:
+      image:
+        repository: ""
+        tag: ""
+        pullPolicy: ""
+      resources:
+        requests:
+          cpu: 100m
+          memory: 128Mi
+        limits:
+          cpu: "1"
+          memory: 512Mi
+
+  # Firecracker snapshot restore memory backend: "file" (default), "uffd", or "auto".
+  fcMemBackend: "file"
+
+  # Host paths mounted into KVM node-agent pods.
+  hostPaths:
+    kvmDevice: "/dev/kvm"
+    # Host-alias nosuid,noexec bind mount required by vmm-helper jail invariants.
+    vmmStateDir: "/var/lib/cellglen-vmm"
+    # Persistent node data root (journal, resources ledger, runtime home, templates).
+    nodeDataDir: "/var/lib/cellglen"
+    # Root-owned pinned Firecracker, vmlinux, and vmm-helper binaries on the KVM host.
+    optBinDir: "/opt/cellglen"
+    # Optional delegated cgroup-v2 subtree root (mounted only when runtimeCPU.enabled).
+    cgroupRoot: "/sys/fs/cgroup"
+
+  # Node agent configuration (`nodeagent.Config`).
+  config:
+    # Optional explicit controlPlaneUrl; empty auto-computes the in-cluster
+    # HTTPS controller Service URL.
+    controlPlaneUrl: ""
+    # Additional mTLS gateway identities allowed on /v1/executions/* data routes.
+    # When empty and gateway.enabled is true, automatically includes gateway.identity.
+    dataGatewayIdentities: []
+    stateDir: "/var/lib/cellglen/node/journal"
+    heartbeatIntervalSeconds: 5
+    managementBodyTimeoutSeconds: 30
+    portMin: 24000
+    portMax: 24999
+    httpPorts: []
+    publicAppPorts: []
+    maxInstances: 32
+    maxSnapshots: 32
+    autoPauseRetentionSeconds: 0
+    maxConcurrentGuestRequests: 64
+    storageBindings: []
+
+  worker:
+    firecracker: "/opt/cellglen/firecracker"
+    kernel: "/opt/cellglen/vmlinux"
+    helper: "/opt/cellglen/vmm-helper"
+    templateDir: "/var/lib/cellglen/templates/base"
+    # Optional multi-template catalog (mutually exclusive with templateDir).
+    templates: []
+    home: "/var/lib/cellglen/runtime"
+    cpuCount: 1
+    memoryMB: 512
+    diskSizeMB: 1024
+    operationTimeoutSeconds: 60
+
+  nodeResources:
+    stateDir: "/var/lib/cellglen/node/resources"
+    # "guaranteed" or "measured-headroom".
+    memoryPolicy: "guaranteed"
+    # 0 initializes from observed headroom minus 4 GiB reserve.
+    memoryPoolBytes: 0
+    startupCPUMilliPerVCPU: 1000
+    startupMemoryPercent: 100
+    startupOverflow:
+      enabled: false
+      mode: "queue"
+      maxQueued: 128
+      maxWaitSeconds: 30
+    runtimeCPU:
+      enabled: false
+      root: "/sys/fs/cgroup/cellglen-workload"
+      quotaUS: 100000
+      periodUS: 100000
+      weight: 100
+    disk:
+      enabled: false
+      root: "/var/lib/cellglen"
+      poolBytes: 0
+      headroomBytes: 0
+      recoveryReserveBytes: 0
+      inodePool: 0
+      headroomInodes: 0
+      recoveryReserveInodes: 0
+      maxSandboxDiskBytes: 0
+      maxSandboxInodes: 0
+      perSandboxHostInodes: 0
+      cacheBudgetBytes: 0
+      cacheBudgetInodes: 0
+
+  # Optional shared template bundle store for live controller->node template sync.
+  templateStore:
+    enabled: false
+    cacheDir: "/var/lib/cellglen/node/template-cache"
+    localDir: ""
+    prefix: ""
+    s3:
+      enabled: false
+      endpoint: ""
+      bucket: ""
+      region: ""
+      prefix: ""
+      existingCredentialsSecret: ""
+      credentialsKey: "credentials.json"
+      caFile: ""
+      addresses: []
+      maxArchiveBytes: 10737418240
+      preallocateMaterializedArchive: false
+      allowInsecureHttp: false
+
+  # Optional host-side S3 checkpoint store (`checkpointstore.Config`).
+  checkpointStore:
+    enabled: false
+    endpoint: ""
+    bucket: ""
+    region: ""
+    prefix: ""
+    existingCredentialsSecret: ""
+    credentialsKey: "credentials.json"
+    caFile: ""
+    addresses: []
+    maxArchiveBytes: 10737418240
+    preallocateMaterializedArchive: false
+    allowInsecureHttp: false
+
+  # Optional transparent selective-SNI egress credential broker (`egressbroker.Config`).
+  egressBroker:
+    enabled: false
+    routes: []
+    maxInFlightPerSlot: 16
+    maxRequestBodyBytes: 10485760
+    upstreamTimeoutSeconds: 30
+    protectedPrefixes: []
+    dynamicCAFile: ""
+    dynamicAllowedPrivateCIDRs: []
+
+  extraEnv: []
+
+# ------------------------------------------------------------------------------
+# Observability & Monitoring
+# ------------------------------------------------------------------------------
+monitoring:
+  # Adds standard prometheus.io/* scrape annotations to the controller Service.
+  scrapeAnnotations:
+    enabled: false
+    path: "/v1/diagnostics/nodes/node-a/metrics"
+
+  # Optional Prometheus Operator ServiceMonitor (`monitoring.coreos.com/v1`).
+  # CellGlen serves per-node Prometheus gauges on the controller at
+  # GET /v1/diagnostics/nodes/{nodeID}/metrics over authenticated HTTPS (X-API-KEY).
+  serviceMonitor:
+    enabled: false
+    namespace: ""
+    labels: {}
+    interval: "30s"
+    scrapeTimeout: "10s"
+    # Optional explicit list of node IDs to scrape; defaults to controller.nodes[].id.
+    nodeIds: []
+    # TLS config for scraping HTTPS controller endpoints (set ca/serverName in prod).
+    tlsConfig:
+      insecureSkipVerify: false
+    # Optional Prometheus Operator authorization / extra endpoint settings.
+    authorization: {}
+    relabelings: []
+    metricRelabelings: []
+
+# ------------------------------------------------------------------------------
+# Optional Kubernetes NetworkPolicies
+# ------------------------------------------------------------------------------
+networkPolicy:
+  enabled: false
+  # Optional peer selectors allowed to reach the controller API (:8443) externally.
+  controllerIngressFrom: []
+  # Optional peer selectors allowed to reach the data gateway (:8444) externally.
+  gatewayIngressFrom: []
+  # Optional PostgreSQL CIDR ranges and port reachable from the controller.
+  postgresPort: 5432
+  postgresCIDRs: []
+  # Allow outbound HTTPS (443) for S3 checkpoint/template stores and OCI registries.
+  allowExternalHTTPS: true

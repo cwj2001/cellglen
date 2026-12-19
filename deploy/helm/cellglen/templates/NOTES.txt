@@ -1,0 +1,55 @@
+CellGlen ({{ .Chart.AppVersion }}) has been rendered for release {{ .Release.Name }} in namespace {{ .Release.Namespace }}.
+
+=== Deployed Components ===
+{{- if .Values.controller.enabled }}
+- Controller: {{ include "cellglen.fullname" . }}-controller ({{ .Values.controller.replicas }} replicas, HTTPS :{{ .Values.controller.service.port }})
+  - Liveness:  GET /healthz (204)
+  - Readiness: GET /readyz  (200 ready / 503 not ready)
+  - Service:   https://{{ include "cellglen.fullname" . }}-controller.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.controller.service.port }}
+{{- end }}
+{{- if .Values.gateway.enabled }}
+- Data Gateway: {{ include "cellglen.fullname" . }}-gateway ({{ .Values.gateway.replicas }} replicas, HTTPS :{{ .Values.gateway.service.port }})
+  - Liveness/Readiness: GET /healthz (204)
+  - Service:   https://{{ include "cellglen.fullname" . }}-gateway.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.gateway.service.port }}
+{{- end }}
+{{- if .Values.nodeAgent.enabled }}
+- Node Agent DaemonSet: {{ include "cellglen.fullname" . }}-node-agent (mTLS :{{ .Values.nodeAgent.port }})
+  - vmm-helper mode: {{ .Values.nodeAgent.vmmHelper.mode }}
+  - Firecracker memory backend: {{ .Values.nodeAgent.fcMemBackend }}
+{{- end }}
+
+=== Pre-flight Reminders ===
+1. Ensure pre-created Kubernetes Secrets exist before pods start:
+{{- if .Values.controller.enabled }}
+   - PostgreSQL DSN:      {{ .Values.controller.postgres.existingSecret }} (key: {{ .Values.controller.postgres.dsnKey }})
+   - Controller role TLS: {{ .Values.controller.tls.existingSecret }}
+{{- if .Values.controller.secretsKey.enabled }}
+   - Shared vault key:    {{ .Values.controller.secretsKey.existingSecret }} (key: {{ .Values.controller.secretsKey.key }})
+{{- end }}
+{{- end }}
+{{- if .Values.gateway.enabled }}
+   - Gateway public TLS:  {{ .Values.gateway.publicTls.existingSecret }}
+   - Gateway role TLS:    {{ .Values.gateway.roleTls.existingSecret }}
+{{- end }}
+{{- if and .Values.nodeAgent.enabled (not .Values.nodeAgent.tls.hostTlsDir) }}
+   - Node-agent role TLS: {{ .Values.nodeAgent.tls.existingSecret }}
+{{- end }}
+{{- if eq .Values.controller.apiKeySha256 "REPLACE_WITH_SHA256_HEX_OF_EXACT_ISSUED_RAW_KEY_BYTES" }}
+
+WARNING: controller.apiKeySha256 is still set to the documentation placeholder.
+Replace it with the 64-character SHA-256 hex digest of your issued management API key before opening traffic.
+{{- end }}
+{{- if and .Values.nodeAgent.enabled (eq .Values.nodeAgent.vmmHelper.mode "sidecar") }}
+
+SECURITY WARNING: nodeAgent.vmmHelper.mode is set to "sidecar".
+This runs a privileged root container with hostPID and hostNetwork inside the node-agent DaemonSet.
+Prefer mode: "host-systemd" (host cellglen-vmm-helper.service over /run/cellglen/vmm-helper.sock) whenever possible.
+{{- end }}
+{{- if and .Values.controller.enabled .Values.controller.ingress.enabled }}
+
+SECURITY REMINDER: Controller Ingress is enabled. Block /internal/* at your Ingress controller or edge proxy; /internal/* endpoints are for private mTLS node heartbeats only.
+{{- end }}
+{{- if and .Values.monitoring.serviceMonitor.enabled }}
+
+OBSERVABILITY NOTE: CellGlen serves per-node Prometheus metrics at GET /v1/diagnostics/nodes/{nodeID}/metrics over HTTPS requiring X-API-KEY authentication. Configure your Prometheus scrape auth or sidecar proxy accordingly.
+{{- end }}

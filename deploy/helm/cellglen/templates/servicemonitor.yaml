@@ -1,0 +1,56 @@
+{{- if and .Values.monitoring.serviceMonitor.enabled .Values.controller.enabled }}
+{{- $sm := .Values.monitoring.serviceMonitor }}
+{{- $nodeIds := $sm.nodeIds }}
+{{- if empty $nodeIds }}
+  {{- range .Values.controller.nodes }}
+    {{- $nodeIds = append $nodeIds .id }}
+  {{- end }}
+{{- end }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "cellglen.fullname" . }}-controller
+  {{- if $sm.namespace }}
+  namespace: {{ $sm.namespace }}
+  {{- end }}
+  labels:
+    {{- include "cellglen.componentLabels" (dict "root" . "component" "controller") | nindent 4 }}
+    {{- with $sm.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "controller") | nindent 6 }}
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace }}
+  endpoints:
+    {{- range $nodeIds }}
+    - port: https
+      scheme: https
+      path: {{ printf "/v1/diagnostics/nodes/%s/metrics" . | quote }}
+      interval: {{ $sm.interval | quote }}
+      scrapeTimeout: {{ $sm.scrapeTimeout | quote }}
+      {{- with $sm.tlsConfig }}
+      tlsConfig:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $sm.authorization }}
+      authorization:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $sm.relabelings }}
+      relabelings:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $sm.metricRelabelings }}
+      metricRelabelings:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
+{{- end }}

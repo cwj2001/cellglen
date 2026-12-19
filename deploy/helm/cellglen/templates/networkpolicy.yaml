@@ -1,0 +1,156 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- if .Values.controller.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "cellglen.fullname" . }}-controller
+  labels:
+    {{- include "cellglen.componentLabels" (dict "root" . "component" "controller") | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "controller") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "node-agent") | nindent 14 }}
+        {{- with .Values.networkPolicy.controllerIngressFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.controller.port }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "node-agent") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.nodeAgent.port }}
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- if .Values.networkPolicy.postgresCIDRs }}
+    - to:
+        {{- range .Values.networkPolicy.postgresCIDRs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.postgresPort }}
+    {{- else }}
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.postgresPort }}
+    {{- end }}
+    {{- if .Values.networkPolicy.allowExternalHTTPS }}
+    - ports:
+        - protocol: TCP
+          port: 443
+    {{- end }}
+{{- end }}
+{{- if .Values.gateway.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "cellglen.fullname" . }}-gateway
+  labels:
+    {{- include "cellglen.componentLabels" (dict "root" . "component" "gateway") | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "gateway") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.gateway.port }}
+      {{- with .Values.networkPolicy.gatewayIngressFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "node-agent") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.nodeAgent.port }}
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+{{- end }}
+{{- if .Values.nodeAgent.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "cellglen.fullname" . }}-node-agent
+  labels:
+    {{- include "cellglen.componentLabels" (dict "root" . "component" "node-agent") | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "node-agent") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "controller") | nindent 14 }}
+        {{- if .Values.gateway.enabled }}
+        - podSelector:
+            matchLabels:
+              {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "gateway") | nindent 14 }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.nodeAgent.port }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "controller") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.controller.port }}
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- if .Values.networkPolicy.allowExternalHTTPS }}
+    - ports:
+        - protocol: TCP
+          port: 443
+    {{- end }}
+{{- end }}
+{{- end }}

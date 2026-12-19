@@ -1,0 +1,160 @@
+{{- if .Values.gateway.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "cellglen.fullname" . }}-gateway
+  labels:
+    {{- include "cellglen.componentLabels" (dict "root" . "component" "gateway") | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  replicas: {{ .Values.gateway.replicas }}
+  selector:
+    matchLabels:
+      {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "gateway") | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include "cellglen.gateway.configJson" . | sha256sum }}
+        {{- with .Values.commonAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- with .Values.gateway.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "cellglen.componentLabels" (dict "root" . "component" "gateway") | nindent 8 }}
+        {{- with .Values.gateway.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "cellglen.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.gateway.priorityClassName }}
+      priorityClassName: {{ .Values.gateway.priorityClassName | quote }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.gateway.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.gateway.podSecurityContext | nindent 8 }}
+      initContainers:
+        # Stage gateway.json, public TLS, and upstream role mTLS credentials as
+        # owned single-link 0600 regular files in a memory-backed emptyDir.
+        - name: stage-runtime-files
+          image: {{ include "cellglen.stageFilesImage" . }}
+          imagePullPolicy: {{ .Values.stageFilesImage.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.gateway.securityContext | nindent 12 }}
+          command:
+            - /bin/sh
+            - -eu
+            - -c
+            - |
+              umask 077
+              mkdir -p /var/run/cellglen/config /var/run/cellglen/private/public-tls /var/run/cellglen/private/role-tls
+              chmod 0700 /var/run/cellglen /var/run/cellglen/config /var/run/cellglen/private /var/run/cellglen/private/public-tls /var/run/cellglen/private/role-tls
+              cp -L /mnt/config/gateway.json /var/run/cellglen/config/gateway.json
+              chmod 0600 /var/run/cellglen/config/gateway.json
+              cp -L /mnt/public-tls/{{ .Values.gateway.publicTls.certKey }} /var/run/cellglen/private/public-tls/tls.crt
+              cp -L /mnt/public-tls/{{ .Values.gateway.publicTls.keyKey }} /var/run/cellglen/private/public-tls/tls.key
+              chmod 0600 /var/run/cellglen/private/public-tls/tls.crt /var/run/cellglen/private/public-tls/tls.key
+              cp -L /mnt/role-tls/{{ .Values.gateway.roleTls.certKey }} /var/run/cellglen/private/role-tls/tls.crt
+              cp -L /mnt/role-tls/{{ .Values.gateway.roleTls.keyKey }} /var/run/cellglen/private/role-tls/tls.key
+              cp -L /mnt/role-tls/{{ .Values.gateway.roleTls.caKey }} /var/run/cellglen/private/role-tls/ca.crt
+              chmod 0600 /var/run/cellglen/private/role-tls/tls.crt /var/run/cellglen/private/role-tls/tls.key /var/run/cellglen/private/role-tls/ca.crt
+          volumeMounts:
+            - name: runtime-private
+              mountPath: /var/run/cellglen
+            - name: gateway-config-raw
+              mountPath: /mnt/config
+              readOnly: true
+            - name: gateway-public-tls-raw
+              mountPath: /mnt/public-tls
+              readOnly: true
+            - name: gateway-role-tls-raw
+              mountPath: /mnt/role-tls
+              readOnly: true
+      containers:
+        - name: gateway
+          image: {{ include "cellglen.image" (dict "root" . "override" .Values.gateway.image) }}
+          imagePullPolicy: {{ include "cellglen.imagePullPolicy" (dict "root" . "override" .Values.gateway.image) }}
+          args:
+            - serve
+            - gateway
+            - -config
+            - /var/run/cellglen/config/gateway.json
+          securityContext:
+            {{- toYaml .Values.gateway.securityContext | nindent 12 }}
+          ports:
+            - name: https
+              containerPort: {{ .Values.gateway.port }}
+              protocol: TCP
+          {{- with .Values.gateway.extraEnv }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.gateway.livenessProbe.path }}
+              port: https
+              scheme: HTTPS
+            initialDelaySeconds: {{ .Values.gateway.livenessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.gateway.livenessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.gateway.livenessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.gateway.livenessProbe.failureThreshold }}
+            successThreshold: {{ .Values.gateway.livenessProbe.successThreshold }}
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.gateway.readinessProbe.path }}
+              port: https
+              scheme: HTTPS
+            initialDelaySeconds: {{ .Values.gateway.readinessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.gateway.readinessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.gateway.readinessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.gateway.readinessProbe.failureThreshold }}
+            successThreshold: {{ .Values.gateway.readinessProbe.successThreshold }}
+          resources:
+            {{- toYaml .Values.gateway.resources | nindent 12 }}
+          volumeMounts:
+            - name: runtime-private
+              mountPath: /var/run/cellglen
+              readOnly: true
+      volumes:
+        - name: runtime-private
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        - name: gateway-config-raw
+          configMap:
+            name: {{ include "cellglen.fullname" . }}-gateway-config
+            defaultMode: 0400
+        - name: gateway-public-tls-raw
+          secret:
+            secretName: {{ .Values.gateway.publicTls.existingSecret }}
+            defaultMode: 0400
+        - name: gateway-role-tls-raw
+          secret:
+            secretName: {{ .Values.gateway.roleTls.existingSecret }}
+            defaultMode: 0400
+      {{- with .Values.gateway.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gateway.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gateway.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gateway.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
