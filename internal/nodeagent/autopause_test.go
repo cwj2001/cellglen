@@ -173,7 +173,7 @@ func TestAutoPauseBoundedRetentionAndLegacyExpiry(t *testing.T) {
 	ctx := t.Context()
 	legacy, err := s.Create(ctx, h.request())
 	mustOK(t, err)
-	payload, _, err := h.agent.journal.binding(legacy.ID, "instance")
+	payload, _, err := h.agent.journal.binding(ctx, legacy.ID, "instance")
 	mustOK(t, err)
 	if bytes.Contains(payload, []byte(`"autoPause`)) {
 		t.Fatal("disabled auto-pause changed legacy binding bytes")
