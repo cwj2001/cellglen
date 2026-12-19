@@ -75,7 +75,7 @@ type Firecracker struct {
 	templateOrder     []string                       // sorted logical template IDs (multi-template mode)
 	sparse4KProbe     func(string) bool              // optional test override for 4 KiB SEEK_DATA/SEEK_HOLE probe
 
-	netMu     sync.Mutex
+	netMu     sync.RWMutex
 	maxSlots  int
 	nextSlot  int
 	netLoaded bool
@@ -221,6 +221,13 @@ func (f *Firecracker) DirectPeerAddr(id string) (netip.Addr, error) {
 }
 
 func (f *Firecracker) slotForInstance(id string) (int, error) {
+	f.netMu.RLock()
+	if slot, ok := f.netByID[id]; ok && slot >= 1 && slot <= 32767 {
+		f.netMu.RUnlock()
+		return slot, nil
+	}
+	f.netMu.RUnlock()
+
 	// Keep the read and cache fill under the same lock as release so that a
 	// lookup racing with removal cannot republish a released index.
 	f.netMu.Lock()

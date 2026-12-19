@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -59,6 +60,59 @@ func TestFirecrackerDirectPeerRecovery(t *testing.T) {
 		if got, err := reader.reserveNetwork(tc.id); err != nil || got.Index != tc.slot {
 			t.Fatalf("reserve %s after partial lookup = %d, %v; want %d", tc.id, got.Index, err, tc.slot)
 		}
+	}
+}
+
+func TestFirecrackerConcurrentPeerLookupAndRelease(t *testing.T) {
+	f := newTestPeerEngine(&Worker{config: Config{Home: t.TempDir()}}, "held")
+	if err := os.Mkdir(filepath.Dir(f.netPath("moving")), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.writeNetwork("moving", fcNetwork{Index: 2}); err != nil {
+		t.Fatal(err)
+	}
+
+	start := make(chan struct{})
+	var readers sync.WaitGroup
+	want := netip.MustParseAddr("10.200.0.3")
+	for range 16 {
+		readers.Go(func() {
+			<-start
+			for range 64 {
+				// Only the cached entry exists for held; moving starts cold.
+				if peer, err := f.DirectPeerAddr("held"); err != nil || peer != want {
+					t.Errorf("held peer = %v, %v", peer, err)
+					return
+				}
+				if slot, err := f.slotForInstance("moving"); err != nil || (slot != 2 && slot != 3) {
+					t.Errorf("moving slot = %d, %v", slot, err)
+					return
+				}
+			}
+		})
+	}
+	close(start)
+	current := 2
+	for n := range 16 {
+		next := 3 - n%2
+		if err := f.writeNetwork("moving", fcNetwork{Index: next}); err != nil {
+			t.Error(err)
+			break
+		}
+		f.releaseNetworkIndex("moving", current)
+		current = next
+		if slot, err := f.slotForInstance("moving"); err != nil || slot != next {
+			t.Errorf("slot after release = %d, %v; want %d", slot, err, next)
+			break
+		}
+	}
+	readers.Wait()
+	if err := os.Remove(f.netPath("moving")); err != nil {
+		t.Fatal(err)
+	}
+	f.releaseNetworkIndex("moving", current)
+	if got, err := f.DirectPeerAddr("moving"); err == nil || got.IsValid() {
+		t.Fatalf("released peer still resolves: %v, %v", got, err)
 	}
 }
 

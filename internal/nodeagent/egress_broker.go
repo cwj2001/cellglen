@@ -667,7 +667,7 @@ func (a *Agent) authorizeEgressBroker(reqCtx context.Context, slot int, birth st
 	if strictPersisted(raw, &binding) != nil || binding.Version != 1 || binding.Receipt.Validate() != nil || binding.Receipt.Birth != birth {
 		return egressbroker.AuthGrant{}, egressbroker.ErrUnauthorized
 	}
-	instance, phase, err := a.journal.instance(binding.SandboxID)
+	instance, phase, err := a.journal.cachedInstance(binding.SandboxID)
 	if err != nil {
 		return egressbroker.AuthGrant{}, egressbroker.ErrUnauthorized
 	}
@@ -748,7 +748,7 @@ func (a *Agent) attachEgressBroker(ctx context.Context, id string, slot int, rec
 	}
 	a.mu.Lock()
 	closed := a.closed
-	instance, phase, readErr := a.journal.instance(id)
+	instance, phase, readErr := a.journal.cachedInstance(id)
 	fenced := a.egressIntegrityFencedLocked(id)
 	a.mu.Unlock()
 	if closed {
