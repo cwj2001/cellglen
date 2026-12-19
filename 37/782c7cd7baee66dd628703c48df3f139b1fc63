@@ -1,0 +1,57 @@
+cmd/vmm-helper/authority.go
+  s_c5ca28fc7d23c7::t_b77cdde3ded685 18,47-62,94-95,324-327,330,363-364,434-444,446-449,459-465,480-489,494-496,499,503-516,518-519,522-527,530-539,542-550,555-556,560-562,566-569,573,583,595,599-603,608-610,612-613,616-619,621-622,630-632,634,639,642,646-658,677-678,692,736,738,751-754,774,785-788,808
+cmd/vmm-helper/authority_test.go
+  s_c5ca28fc7d23c7::t_0daa5d11410d58 512-608
+cmd/vmm-helper/daemon.go
+  s_c5ca28fc7d23c7::t_95bd7e61f69257 142-159,271
+cmd/vmm-helper/host_ip_cache.go
+  s_c5ca28fc7d23c7::t_c5dcfc3efc9e4b 1-271
+cmd/vmm-helper/host_ip_cache_test.go
+  s_c5ca28fc7d23c7::t_8170df394fdb1c 1-268
+cmd/vmm-helper/main.go
+  s_c5ca28fc7d23c7::t_454be1948340eb 98,103-106,160-161,175,179-182,200-203,209-211,219-221,229-238,250-253,255-257,263-266,276-281,308,334-337,339-344,372-375,413,511-513,606,612
+cmd/vmm-helper/main_test.go
+  s_c5ca28fc7d23c7::t_d88d9ea7ef3289 4-5,201-205,207-209,212,214,216-220,224,228,231-272
+cmd/vmm-helper/net_netlink.go
+  s_c5ca28fc7d23c7::t_bc304809ac65d0 1-392
+cmd/vmm-helper/net_netlink_test.go
+  s_c5ca28fc7d23c7::t_a7963bfb16601c 1-90,92-330
+cmd/vmm-helper/netns_pool.go
+  s_c5ca28fc7d23c7::t_e108958494f53f 22,165,256-258
+cmd/vmm-helper/netns_pool_test.go
+  s_c5ca28fc7d23c7::t_1a0da6c51f61e6 125-128,154,205-228,491,608,614-694,700-701,703,706,727,738
+cmd/vmm-helper/network_policy.go
+  s_c5ca28fc7d23c7::t_bcface40484d87 11,206,300-306,313,320,359,364-379,559,897-904,907-909,911-915,919-920,923-966,968-1024,1026-1028,1158,1229
+cmd/vmm-helper/nft_host.go
+  s_c5ca28fc7d23c7::t_66aa89337219e3 8-10,18-25,27-32,35-55,58-67,72-95,97-104,107-121,124-140,143-183,186-206,209-211,216,218,224-225,230,241-242
+cmd/vmm-helper/nft_netlink.go
+  s_c5ca28fc7d23c7::t_cf0185487792ee 18,97
+cmd/vmm-helper/nft_netlink_test.go
+  s_c5ca28fc7d23c7::t_7b3edf41c4dde2 164-167,266-268,273,278,282-288,296,309,438,442,446,448-450,452-456,458-467,473-485,487-488,492-493,497-515,518-519,522,525,527-529,531-532,535-536,538-547,549-580,786,845-855,857-903,935-1025,1119,1140,1174,1193-1194,1196-1198,1200-1202
+cmd/vmm-helper/nft_observe.go
+  s_c5ca28fc7d23c7::t_2cb8337afafdb9 13,31-39,41-65,68-88,90-109,111-112,118-119,123,129-140,142-164,170,174,177-178,235,238-242,244-256,430-436,441-444,446-447,450-454,458-459,462,466-475,478-479,482-486,489-517,520-567,569-572,578,581-596
+cmd/vmm-helper/policy_boot.go
+  s_c5ca28fc7d23c7::t_14c20d8081264a 11-13
+cmd/vmm-helper/preboot_policy_test.go
+  s_c5ca28fc7d23c7::t_aa590ddec22b3f 4-5,7-8,13,17-72
+internal/helperpolicy/policy.go
+  s_c5ca28fc7d23c7::t_3d194e12fe54a8 34,37,44,46,55-56,108,161,176,187
+internal/helperpolicy/policy_test.go
+  s_c5ca28fc7d23c7::t_32f8df767bdd22 7,11,18-19,21-59
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "37782c7cd7baee66dd628703c48df3f139b1fc63",
+  "prompts": {},
+  "sessions": {
+    "s_c5ca28fc7d23c7": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "36e2400b-c845-4b08-8fa7-3086fae1ddec",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
