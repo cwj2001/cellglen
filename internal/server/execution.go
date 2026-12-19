@@ -752,7 +752,7 @@ func (d *executionRouter) catalog(ctx context.Context) ([]core.Instance, error) 
 						reqCtx, pageCancel = context.WithTimeout(ctx, offlineCatalogProbeTimeout)
 					}
 					var page nodeagent.InstancePage
-					page, err = n.service.Instances(reqCtx, nodeagent.CatalogRequest{Cursor: cursor, Limit: 256})
+					page, err = n.service.Instances(reqCtx, nodeagent.CatalogRequest{Cursor: cursor, Limit: 1000})
 					if pageCancel != nil {
 						pageCancel()
 					}
@@ -835,7 +835,7 @@ func (d *executionRouter) nodeCatalog(ctx context.Context, id string) ([]core.In
 	var items []core.Instance
 	cursor := ""
 	for {
-		page, err := n.service.Instances(ctx, nodeagent.CatalogRequest{Cursor: cursor, Limit: 256})
+		page, err := n.service.Instances(ctx, nodeagent.CatalogRequest{Cursor: cursor, Limit: 1000})
 		if err != nil {
 			return nil, err
 		}

@@ -1,6 +1,7 @@
 package nodeagent
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -38,12 +39,43 @@ type journal struct {
 	cacheGen    uint64
 	byID        map[string]cachedInstanceEntry
 	idByRowID   map[int64]string
+
+	catalogGen       uint64
+	catalogValid     bool
+	catalogInstances []cachedCatalogInstance
+
+	portsGen     uint64
+	bindingPorts map[string][]core.PortMapping
+
+	obsAuthGen uint64
+	obsAuth    map[string]cachedObservationAuth
 }
 
 type cachedInstanceEntry struct {
 	rowid int64
 	inst  core.Instance
 	phase string
+}
+
+// Cached rows and their nested maps, slices and original bytes are read-only.
+type cachedCatalogInstance struct {
+	id            string
+	phase         string
+	raw           []byte
+	dto           instanceDTO
+	decodeFailed  bool
+	hasDeadline   bool
+	deadline      int64
+	hasLifetimeOp bool
+}
+
+type cachedObservationAuth struct {
+	sid           string
+	digest        string
+	phase         string
+	result        []byte
+	intentPayload []byte
+	hasSuspension bool
 }
 
 // Each journal owns its hooks, including on replacement connections.
@@ -63,12 +95,27 @@ func (j *journal) connectHook(conn *sqlite3.SQLiteConn) error {
 	j.resetInstanceCache()
 	j.cacheMu.Unlock()
 	conn.RegisterUpdateHook(func(op int, _ string, table string, rowid int64) {
-		if table != "bindings" {
+		catalog := table == "bindings" || table == "deadlines" || table == "operations"
+		ports := table == "binding_ports"
+		auth := table == "operations" || table == "intents" || table == "authority"
+		if !catalog && !ports && !auth {
 			return
 		}
 		j.cacheMu.Lock()
 		defer j.cacheMu.Unlock()
 		// Invalidate before commit. A rollback just costs another miss.
+		if catalog {
+			j.invalidateCatalogLocked()
+		}
+		if ports {
+			j.invalidatePortsLocked()
+		}
+		if auth {
+			j.invalidateObservationAuthLocked()
+		}
+		if table != "bindings" {
+			return
+		}
 		j.cacheGen++
 		switch op {
 		case sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE, sqlite3.SQLITE_INSERT:
@@ -86,6 +133,25 @@ func (j *journal) resetInstanceCache() {
 	j.cacheGen++
 	clear(j.byID)
 	clear(j.idByRowID)
+	j.invalidateCatalogLocked()
+	j.invalidatePortsLocked()
+	j.invalidateObservationAuthLocked()
+}
+
+func (j *journal) invalidateCatalogLocked() {
+	j.catalogGen++
+	j.catalogValid = false
+	j.catalogInstances = nil
+}
+
+func (j *journal) invalidatePortsLocked() {
+	j.portsGen++
+	clear(j.bindingPorts)
+}
+
+func (j *journal) invalidateObservationAuthLocked() {
+	j.obsAuthGen++
+	clear(j.obsAuth)
 }
 
 // Journal custody binds the node's configured execution profile.
@@ -315,6 +381,126 @@ func (j *journal) cachedInstance(id string) (core.Instance, string, error) {
 	}
 	j.cacheMu.Unlock()
 	return inst, phase, nil
+}
+
+func (j *journal) cachedCatalogInstances() ([]cachedCatalogInstance, error) {
+	j.cacheMu.RLock()
+	if j.cacheClosed {
+		j.cacheMu.RUnlock()
+		return nil, ErrClosed
+	}
+	if j.catalogValid {
+		entries := j.catalogInstances
+		j.cacheMu.RUnlock()
+		return entries, nil
+	}
+	gen := j.catalogGen
+	j.cacheMu.RUnlock()
+
+	rows, err := j.db.Query(`
+		SELECT b.id, b.payload, b.phase, d.expires,
+		       EXISTS(SELECT 1 FROM operations o WHERE o.sid=b.id AND o.key GLOB 'lifetimeSet:*')
+		FROM bindings b
+		LEFT JOIN deadlines d ON d.id = b.id
+		WHERE b.kind='instance'
+		  AND b.phase IN ('ready','paused','hibernated','remote-hibernated')
+		ORDER BY b.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var entries []cachedCatalogInstance
+	for rows.Next() {
+		var id, phase string
+		var raw sql.RawBytes
+		var expires sql.NullInt64
+		var hasLifetimeOp bool
+		if err := rows.Scan(&id, &raw, &phase, &expires, &hasLifetimeOp); err != nil {
+			return nil, err
+		}
+		rawCopy := bytes.Clone(raw)
+		var dto instanceDTO
+		decodeFailed := json.Unmarshal(rawCopy, &dto) != nil
+		entries = append(entries, cachedCatalogInstance{
+			id: id, phase: phase, raw: rawCopy, dto: dto, decodeFailed: decodeFailed,
+			hasDeadline: expires.Valid, deadline: expires.Int64, hasLifetimeOp: hasLifetimeOp,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	j.cacheMu.Lock()
+	if !j.cacheClosed && j.catalogGen == gen {
+		j.catalogInstances = entries
+		j.catalogValid = true
+	}
+	j.cacheMu.Unlock()
+	return entries, nil
+}
+
+func (j *journal) cachedBindingPorts(id string) ([]core.PortMapping, error) {
+	j.cacheMu.RLock()
+	if j.cacheClosed {
+		j.cacheMu.RUnlock()
+		return nil, ErrClosed
+	}
+	if ports, ok := j.bindingPorts[id]; ok {
+		j.cacheMu.RUnlock()
+		return ports, nil
+	}
+	gen := j.portsGen
+	j.cacheMu.RUnlock()
+
+	ports, err := readBindingPorts(j.db, id)
+	if err != nil {
+		return nil, err
+	}
+	j.cacheMu.Lock()
+	if !j.cacheClosed && j.portsGen == gen {
+		if j.bindingPorts == nil {
+			j.bindingPorts = make(map[string][]core.PortMapping)
+		}
+		j.bindingPorts[id] = ports
+	}
+	j.cacheMu.Unlock()
+	return ports, nil
+}
+
+func (j *journal) cachedObservationAuthority(opKey string) (cachedObservationAuth, error) {
+	j.cacheMu.RLock()
+	if j.cacheClosed {
+		j.cacheMu.RUnlock()
+		return cachedObservationAuth{}, ErrClosed
+	}
+	if v, ok := j.obsAuth[opKey]; ok {
+		j.cacheMu.RUnlock()
+		return v, nil
+	}
+	gen := j.obsAuthGen
+	j.cacheMu.RUnlock()
+
+	var v cachedObservationAuth
+	err := j.db.QueryRow(`
+		SELECT o.sid,o.digest,o.phase,o.result,t.payload,
+		       EXISTS(SELECT 1 FROM authority WHERE key='suspension:'||o.sid)
+		FROM operations o JOIN intents t ON t.key=o.key WHERE o.key=?`, opKey).
+		Scan(&v.sid, &v.digest, &v.phase, &v.result, &v.intentPayload, &v.hasSuspension)
+	if err != nil {
+		return cachedObservationAuth{}, err
+	}
+	v.result = bytes.Clone(v.result)
+	v.intentPayload = bytes.Clone(v.intentPayload)
+
+	j.cacheMu.Lock()
+	if !j.cacheClosed && j.obsAuthGen == gen {
+		if j.obsAuth == nil {
+			j.obsAuth = make(map[string]cachedObservationAuth)
+		}
+		j.obsAuth[opKey] = v
+	}
+	j.cacheMu.Unlock()
+	return v, nil
 }
 
 func (j *journal) snapshot(id string) (core.Snapshot, string, error) {

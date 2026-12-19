@@ -49,14 +49,14 @@ func (a *Agent) applicableObservationFromBindingAt(i, current instanceDTO, bindi
 		!sameObservationBinding(i.core(), current.core()) {
 		return false
 	}
-	ports, err := readBindingPorts(a.journal.db, i.ID)
+	ports, err := a.journal.cachedBindingPorts(i.ID)
 	if err != nil || !a.matchesPortReservationLocked(i.ID, current.Ports, ports) {
 		return false
 	}
-	var sid, recordedDigest, phase string
-	var original, result []byte
-	var hasSuspension bool
-	if a.journal.db.QueryRow("SELECT o.sid,o.digest,o.phase,o.result,t.payload,EXISTS(SELECT 1 FROM authority WHERE key='suspension:'||o.sid) FROM operations o JOIN intents t ON t.key=o.key WHERE o.key=?", o.Origin.OperationKey).Scan(&sid, &recordedDigest, &phase, &result, &original, &hasSuspension) != nil || sid != i.ID || phase != "done" || digestPayload(original) != recordedDigest {
+	auth, err := a.journal.cachedObservationAuthority(o.Origin.OperationKey)
+	sid, recordedDigest, phase := auth.sid, auth.digest, auth.phase
+	original, result := auth.intentPayload, auth.result
+	if err != nil || sid != i.ID || phase != "done" || digestPayload(original) != recordedDigest {
 		return false
 	}
 	if strings.HasPrefix(o.Origin.OperationKey, "resume:") {
@@ -71,7 +71,7 @@ func (a *Agent) applicableObservationFromBindingAt(i, current instanceDTO, bindi
 	// A pre-capture hibernate refusal that unwound directly back to running
 	// (Stage=="running", Origin=="ready", PreviousKey=="") never started a new
 	// cycle, so the original create/restore witness remains authoritative.
-	if hasSuspension {
+	if auth.hasSuspension {
 		r, rErr := a.suspension(i.ID)
 		if rErr != nil || r.Stage != "running" || r.Origin != "ready" || r.PreviousKey != "" {
 			return false

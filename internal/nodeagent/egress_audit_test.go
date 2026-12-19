@@ -434,6 +434,137 @@ func TestEgressCounterPollsStaggerAndCancel(t *testing.T) {
 	})
 }
 
+func TestCheckEgressAuditPersistenceCoalescesBurst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store, err := egressaudit.Open(filepath.Join(t.TempDir(), "audit"))
+		mustOK(t, err)
+		defer store.Close()
+		var calls atomic.Int32
+		release := make(chan struct{})
+		a := &Agent{egressAudit: &egressAuditRuntime{
+			store: store,
+			probeFn: func(ctx context.Context) error {
+				calls.Add(1)
+				<-release
+				return store.CheckPersistence(ctx)
+			},
+		}}
+		const callers = 256
+		results := make(chan error, callers)
+		for range callers {
+			go func() { results <- a.checkEgressAuditPersistence(t.Context()) }()
+		}
+		// All callers have joined the flight before its SQLite write can start.
+		synctest.Wait()
+		close(release)
+		for range callers {
+			mustOK(t, <-results)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("%d concurrent callers ran %d probes", callers, got)
+		}
+		time.Sleep(egressAuditPersistenceProbeTTL - time.Nanosecond)
+		for range 3 {
+			mustOK(t, a.checkEgressAuditPersistence(t.Context()))
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("calls inside TTL ran %d probes", got)
+		}
+		time.Sleep(time.Nanosecond)
+		mustOK(t, a.checkEgressAuditPersistence(t.Context()))
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("at TTL expiry got %d probes, want 2", got)
+		}
+	})
+}
+
+func TestCheckEgressAuditPersistenceIsolatesCancelledCaller(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		release := make(chan struct{})
+		a := &Agent{egressAudit: &egressAuditRuntime{
+			ctx: t.Context(),
+			probeFn: func(ctx context.Context) error {
+				calls.Add(1)
+				<-release
+				return ctx.Err()
+			},
+		}}
+		leader, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		first := make(chan error, 1)
+		go func() { first <- a.checkEgressAuditPersistence(leader) }()
+		synctest.Wait()
+		others := make(chan error, 8)
+		for range cap(others) {
+			go func() { others <- a.checkEgressAuditPersistence(t.Context()) }()
+		}
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-first:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("cancelled caller returned %v", err)
+			}
+		default:
+			t.Error("cancelled caller stayed blocked on the shared probe")
+		}
+		close(release)
+		for range cap(others) {
+			mustOK(t, <-others)
+		}
+		if err := a.checkEgressAuditPersistence(leader); !errors.Is(err, context.Canceled) {
+			t.Fatalf("already-cancelled caller received cached result: %v", err)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("cancelling the first caller caused %d probes, want 1", got)
+		}
+	})
+}
+
+func TestCheckEgressAuditPersistenceNeverCachesErrorsAndInvalidatesOnFailure(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "audit")
+	store, err := egressaudit.Open(dir)
+	mustOK(t, err)
+	defer store.Close()
+	var calls atomic.Int32
+	now := time.Now().UTC()
+	a := &Agent{egressAudit: &egressAuditRuntime{
+		store:    store,
+		probeNow: func() time.Time { return now },
+		probeFn: func(ctx context.Context) error {
+			calls.Add(1)
+			return store.CheckPersistence(ctx)
+		},
+	}}
+	ctx := t.Context()
+	mustOK(t, a.checkEgressAuditPersistence(ctx))
+	fault, err := sql.Open("sqlite3", filepath.Join(dir, "egress-audit.sqlite"))
+	mustOK(t, err)
+	defer fault.Close()
+	_, err = fault.Exec("CREATE TRIGGER audit_write_failure BEFORE INSERT ON metadata BEGIN SELECT RAISE(FAIL,'fixture write failure'); END")
+	mustOK(t, err)
+	if _, err := store.Put(ctx, egressaudit.Record{SandboxID: "sandbox", First: now, Last: now, Count: 1}); err == nil {
+		t.Fatal("trigger did not fail the audit write")
+	}
+	// The probe clock has not advanced: the prior success would still be valid.
+	for want := int32(2); want <= 4; want++ {
+		if err := a.checkEgressAuditPersistence(ctx); !errors.Is(err, egressaudit.ErrPersistenceUnavailable) {
+			t.Fatalf("probe %d after failed write: %v", want, err)
+		}
+		if got := calls.Load(); got != want {
+			t.Fatalf("got %d probes, want %d; failure was cached", got, want)
+		}
+	}
+	_, err = fault.Exec("DROP TRIGGER audit_write_failure")
+	mustOK(t, err)
+	mustOK(t, a.checkEgressAuditPersistence(ctx))
+	if got := calls.Load(); got != 5 {
+		t.Fatalf("recovery ran %d probes, want 5", got)
+	}
+}
+
 func TestEgressAuditPersistenceProbeToleratesBriefWriteContention(t *testing.T) {
 	if egressAuditPersistenceProbeTimeout < time.Second {
 		t.Fatalf("probe timeout %v too short under high-concurrency SQLite WAL contention", egressAuditPersistenceProbeTimeout)
