@@ -1,0 +1,31 @@
+internal/worker/fc_diff_snapshot.go
+  s_13578139195602::t_772ab6d8514b30 6,19-20,698-700,711-746,769,772,776,792-795,853,883-886,922-923,955,959-960,984-1008,1158-1161,1171,1182,1192,1197-1198,1218,1223-1228,1237,1243-1245,1248-1269,1272,1279,1285-1286,1297-1301,1308-1310,1347-1429,1462,1515
+internal/worker/fc_diff_snapshot_hot_test.go
+  s_13578139195602::t_8c64febae8b7c5 1-196
+internal/worker/fc_uffd_linux.go
+  s_13578139195602::t_696d94aaf608d0 19,73-81,83-97,100-108,111-118,120-122,127-135,137-139,141-143,145,151-156,159,162,164-168,171,177-178,188-199,202,208-210,215-218,220-223,226,229,235-238,240-241,243,247-257,259,261,264,271-273,278-312,314-319,321,327-328,330-332,334-335,338,340,346,348-350,354-359,361-364,366-369,371-373,375-376,524,531,571-578
+internal/worker/fc_uffd_prefetch.go
+  s_13578139195602::t_6a4cd183dbc8aa 1-247
+internal/worker/fc_uffd_prefetch_test.go
+  s_13578139195602::t_8bfa8c951d8e39 1-274
+internal/worker/fc_uffd_shared_cache.go
+  s_13578139195602::t_de0921a65dba22 1-328
+internal/worker/fc_uffd_shared_cache_test.go
+  s_13578139195602::t_840887fae0e8ab 1-438
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6f42d23c90414c259431f8a96aa2751b3fe59960",
+  "prompts": {},
+  "sessions": {
+    "s_13578139195602": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "fca2f99b-af30-49b3-9957-c0a1108df34b",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
