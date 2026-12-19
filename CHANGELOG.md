@@ -6,7 +6,41 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Planned `v0.3.0` work is tracked in [ROADMAP.md](ROADMAP.md).
+- Planned `v0.4.0` work is tracked in [ROADMAP.md](ROADMAP.md).
+
+## [0.3.0] - 2026-12-19
+
+AI agent UX, online template loop, and universal cold-start/restore latency release. Ships automatic pause with traffic wake-up, online OCI/Dockerfile template builds with mTLS cluster distribution, `getHost` subdomain routing with RFC 6455 WebSockets and signed file URLs, a persistent Code Interpreter API and preset, native Netlink `nf_tables`, slim `envd` cold-start readiness/network init, and Firecracker UFFD lazy page-in restore.
+
+### Added
+
+- **Automatic pause on lease expiry (`autoPause`) & singleflight traffic wake-up (F1)**:
+  - `POST /v2/sandboxes` accepts `autoPause: true` (and `cellglen sandbox create --auto-pause`); sandbox details and listings expose `autoPause`.
+  - When an `autoPause` sandbox's lease expires, the owning node automatically hibernates it (falling back to resident `paused` if `maxSnapshots` is full) and retains it for `autoPauseRetentionSeconds` (default `2592000` s / 30 days; configured on `sandboxd.json` locally or each `node-agent.json` in cluster mode).
+  - Incoming authenticated data-plane or Code Interpreter requests to a suspended `autoPause` sandbox coalesce onto a single controller-side `singleflight` same-identity resume (with independent per-waiter credential verification) and extend an expired lease by `defaultTimeoutSeconds` before forwarding.
+- **Online OCI/Dockerfile template builds (`POST /v3/templates`) & live mTLS cluster sync (F2)**:
+  - Added `GET /v3/templates`, `POST /v3/templates`, `POST /v3/templates/{templateID}/builds/{buildID}`, `GET /v3/templates/{templateID}/builds/{buildID}/status` (with incremental `logsOffset` polling), and `DELETE /v3/templates/{templateID}` gated by controller `templateBuild` (`enabled`, `backend`, `workDir`, `store`, `firecracker`, resource/concurrency caps, and `autoSyncNodes`).
+  - Execution nodes add `templateStore` (`localDir` or `s3`) and `templateCacheDir` to fetch verified template bundles over private controller-role mTLS (`SyncTemplate`/`RemoveTemplate`) and register them dynamically into `worker.DynamicTemplateEngine` without restarting nodes.
+- **`getHost` subdomain routing, RFC 6455 WebSocket upgrades, and signed file URLs (F3)**:
+  - Added `sandboxDomain` on controller (`server.Config`) and standalone data gateway (`datagateway.Config`) to return `domain` on create/connect/details and route `<port>-<sandboxID>.<sandboxDomain>` requests alongside `E2b-Sandbox-Id`/`E2b-Sandbox-Port` headers.
+  - Added operator opt-in `publicAppPorts` (subset of declared `httpPorts`, excluding `49983`) on controller, `node-agent`, and `data-gateway` for unauthenticated browser/client access to declared application ports.
+  - Enabled validated RFC 6455 WebSocket upgrades (`GET`, `Upgrade: websocket`, `Connection: upgrade`, `Sec-WebSocket-Version: 13`, 16-byte base64 `Sec-WebSocket-Key`, zero body) on declared application `httpPorts` (`CONNECT` and non-WebSocket upgrades remain `403`).
+  - Added signed file URL verification on `envd` `/files` (`GET` read / `POST` write) supporting E2B `v1_` (unpadded standard-base64 SHA-256) and `v2_` (HMAC-SHA256 with required `signature_expiration`) signatures without exposing `envdAccessToken` in URLs.
+- **Code Interpreter API & `code-interpreter` preset (F4)**:
+  - Added `POST /v1/sandboxes/{id}/code/contexts`, `GET /v1/sandboxes/{id}/code/contexts`, `DELETE /v1/sandboxes/{id}/code/contexts/{contextID}`, and `POST /v1/sandboxes/{id}/code/execute` (accepting `X-API-KEY`, `X-Access-Token`, or both; up to 16 persistent Python contexts per sandbox, 2 MiB code limit, 1 MiB output limit, rich text/HTML/Markdown/SVG/PNG/JPEG/JSON result capture).
+  - Added built-in `code-interpreter` template preset (`python:3.12-slim` with `numpy`, `pandas`, `matplotlib`, `pillow`, preinstalled persistent Python kernel, recommended `1024 MiB` RAM / `2048 MiB` disk) in `cellglen up --preset code-interpreter` and `cellglen template build --preset code-interpreter`.
+- **Firecracker UFFD lazy page-in snapshot restore & jailed `/run/uffd.sock` (A3)**:
+  - Implemented Linux `userfaultfd` lazy page-in snapshot restore (`internal/vmm/firecracker/uffd_linux.go`, `internal/worker/fc_uffd_linux.go`) streaming pages on demand from `snapshot.mem` or local sparse diff bundles (`FCSDF1`) without expanding RAM files.
+  - Extended `vmm-helper` (`spawn --snapshot ID --uffd`) to bind-mount only `snapshot.state` and the VM's node-owned `/run/uffd.sock` inside the jail.
+  - Controlled via `CELLGLEN_FC_MEM_BACKEND` (`file` default, `uffd`, or `auto` with pre-dispatch fallback to `file` when kernel-mode `userfaultfd` is unavailable).
+
+### Performance
+
+- **Native Netlink `nf_tables` in `vmm-helper` (A1)**:
+  - Replaced hot-path `nft` CLI forks in `vmm-helper` (namespace policy apply, host NAT, domain sets, observation, and counters) with native Netlink `nf_tables` (`github.com/google/nftables`, 4 MiB socket buffers, redundant `NEWRULE` echo suppression).
+  - Controlled via `CELLGLEN_VMM_HELPER_NFT_BACKEND` on `cellglen-vmm-helper.service` (`netlink` default; `cli` restores legacy `nft` subprocesses).
+- **Slim `envd` cold-start readiness handshake & inline native guest network init (A2)**:
+  - Extended `cellglen-envd` `POST /init` (and `POST /bootstrap/network-v1`) to apply `/etc/resolv.conf` and IPv6 guest network configuration inline and return `X-Envd-Guest-Network: applied-v1` and `X-Envd-Init-Ready: ready-v1` (`X-Envd-Guest-Network: native-v1` on `GET /health`), eliminating separate guest shell bootstrap round-trips during create and restore while retaining backwards-compatible fallback for older `envd` images.
 
 ## [0.2.1] - 2026-12-19
 
@@ -92,7 +126,8 @@ Initial open-source release of CellGlen: self-hosted, E2B-compatible Firecracker
 - **Documentation & repeatable verification suites**:
   - Full operator and integration documentation under [`docs/`](docs/index.md), benchmark baselines in [`docs/operations/benchmarks.md`](docs/operations/benchmarks.md), repeatable harnesses in [`validation/benchmarks/`](validation/benchmarks/README.md), and the zero-trust demo in [`examples/zero-trust-demo/`](examples/zero-trust-demo/README.md).
 
-[Unreleased]: https://github.com/cwj2001/cellglen/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/cwj2001/cellglen/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/cwj2001/cellglen/releases/tag/v0.3.0
 [0.2.1]: https://github.com/cwj2001/cellglen/releases/tag/v0.2.1
 [0.2.0]: https://github.com/cwj2001/cellglen/releases/tag/v0.2.0
 [0.1.0]: https://github.com/cwj2001/cellglen/releases/tag/v0.1.0

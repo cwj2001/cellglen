@@ -2,7 +2,7 @@
 
 # Access an HTTP application in a sandbox
 
-Use the deployment's authenticated HTTPS data origin (`sandboxUrl`) to reach an HTTP service on an operator-declared guest port. By default, only the guest agent (`envd`, port `49983`) is accessible. Declared application ports do not provide public `getHost()` URLs, general TCP forwarding, HTTP CONNECT, or WebSocket upgrades.
+Use the deployment's HTTPS data origin (`sandboxUrl`) — via explicit routing headers or `<port>-<sandboxID>.<sandboxDomain>` (`getHost`) — to reach an HTTP or RFC 6455 WebSocket service on an operator-declared guest port. By default, only the guest agent (`envd`, port `49983`) is accessible. Declared application ports require `X-Access-Token` unless listed in `publicAppPorts`; general raw TCP forwarding and HTTP `CONNECT` remain unsupported (`403`).
 
 ## Prerequisites
 
@@ -20,6 +20,7 @@ In a single-host deployment, add `httpPorts` at the top level of `sandboxd.json`
 
 - **Allowed ports**: unique integers `1..65535` (omit `49983`, added automatically). Firecracker helper supports up to 256 mappings/sandbox; `capacity-v1` placement supports at most 16 declared application ports per node.
 - **Capacity**: Firecracker nodes connect to each sandbox's private network peer on the declared guest port. No host port is reserved. Keep `portMin..portMax` configured for compatibility; specify `maxInstances` explicitly to avoid the legacy range-based default on `node-agent`.
+- **Public opt-in (`publicAppPorts`) & `sandboxDomain`**: configure `sandboxDomain` on the controller (and standalone `data-gateway`) to return `domain` on sandbox descriptors and route `<port>-<sandboxID>.<sandboxDomain>` requests. Add a subset of `httpPorts` (excluding `49983`) to `publicAppPorts` to permit unauthenticated browser/client access without `X-Access-Token`.
 - **Immutable per node**: `httpPorts` is pinned in the node journal; changing it requires a fresh replacement node.
 
 ## Request routing and header isolation
@@ -37,8 +38,8 @@ Send one value for each header:
 | `E2b-Sandbox-Port` | Declared guest port as decimal digits without leading zeros, for example `8080` |
 | `X-Access-Token` | Current `envdAccessToken` for that sandbox |
 
-- Any of these three headers routes the request to the sandbox data path before management/health routes (even if empty/invalid). The owning node validates ownership, token, running state, `endAt`, and port mapping on every call (never wakes a suspended sandbox).
-- The relay forwards method, path, and query, rewrites `Host` to the private peer address and guest port, strips the 3 routing/token headers + `X-API-KEY` + internal node headers, and passes end-to-end `Authorization` through to your app. Port `49983` instead uses [restricted `envd` routes](../reference/api.md#envd-target-port-49983).
+- Any of these three headers (or a `Host` matching `<port>-<sandboxID>.<sandboxDomain>`) routes the request to the sandbox data path before management/health routes (even if empty/invalid). The owning node validates ownership, token (unless the port is in `publicAppPorts`), running state, `endAt`, and port mapping on every call. Sandboxes created with `autoPause: true` wake automatically on valid traffic; other suspended sandboxes return `409`.
+- The relay forwards method, path, query, and validated RFC 6455 WebSocket upgrades (`GET`, `Upgrade: websocket`, `Connection: upgrade`, `Sec-WebSocket-Version: 13`, 16-byte base64 `Sec-WebSocket-Key`, no request body), rewrites `Host` to the private peer address and guest port, strips the 3 routing/token headers + `X-API-KEY` + internal node headers, and passes end-to-end `Authorization` through to your app. Port `49983` instead uses [restricted `envd` routes](../reference/api.md#envd-target-port-49983) (including `v1_`/`v2_` signed `/files` URLs).
 
 ## Example request
 
@@ -67,7 +68,7 @@ Guest application status codes pass through, so the status alone does not identi
 | --- | --- |
 | `400` | Invalid application path |
 | `401` | Missing, duplicate, or invalid sandbox ID or token; unknown, removed, or mismatched sandbox |
-| `403` | Missing, invalid, or undeclared port; HTTP CONNECT or Upgrade; node rejects relay authorization |
+| `403` | Missing, invalid, or undeclared port; HTTP `CONNECT` or invalid/non-WebSocket `Upgrade`; node rejects relay authorization |
 | `409` | Sandbox suspended or otherwise not ready, including while a lifecycle operation is in progress |
 | `410` | The sandbox lease has expired and its record is still available |
 | `502` | Forwarding failed, for example because the node or guest listener is unreachable; the application may already have received the request |

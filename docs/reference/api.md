@@ -6,12 +6,13 @@ For SDK method parity, see [compatibility](compatibility.md); for CLI equivalent
 
 ## Route families at a glance
 
-- **Templates and lifecycle**: [sandbox management](#sandbox-management-routes) and [template discovery](#template-discovery).
+- **Templates and lifecycle**: [sandbox management](#sandbox-management-routes), [template discovery](#template-discovery), and [online template builds](#online-template-builds).
 - **Network and credentials**: [network updates](#update-a-running-sandbox) and [secrets](#secrets).
 - **Recoverable creation**: [create-intent protocol](#create-intent-protocol) (opt in before submitting).
 - **Snapshots and checkpoints**: [local snapshots](#local-snapshots) and [shared checkpoints](#shared-full-checkpoints).
+- **Code Interpreter**: [persistent Python contexts & execution](#code-interpreter).
 - **Read-only inspection & egress audit**: [diagnostics](#diagnostics).
-- **Commands, files, PTY, watch & declared apps**: [fixed sandbox data plane](#fixed-sandbox-data-plane).
+- **Commands, files, PTY, watch, `getHost` & declared apps**: [fixed sandbox data plane](#fixed-sandbox-data-plane).
 
 Do not apply retry rules across route families: `200` and `202` carry route-specific meanings.
 
@@ -100,7 +101,8 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 - **`volumeMounts`**: alternative to `storageMode` and `storageBindingID`. A nonempty array must contain one `{"name":"<binding ID>","path":"/dataset"}` entry selecting a configured read-only dataset binding.
 - **`timeout`**: integer seconds (`1..maxTimeoutSeconds`, hard ceiling `86400`); omission uses `defaultTimeoutSeconds`.
 - **`metadata` / `envVars`**: up to `64` entries each; keys `1..128` bytes (`envVars` keys match `[A-Za-z_][A-Za-z0-9_]{0,127}`), values up to `4096` bytes without NUL.
-- **Rejected overrides**: `autoPause: true`, `autoPauseMemory`, enabled or malformed `autoResume` (no-op `false`, `null`, and `{"enabled": false}` are accepted), `iam`, and `mcp` return `400`.
+- **`autoPause`**: optional boolean (`false` by default). When `true`, lease expiry automatically hibernates the sandbox (falling back to resident `paused` if `maxSnapshots` is full) for `autoPauseRetentionSeconds` (default 30 days) instead of deleting it, and incoming authenticated data-plane or Code Interpreter traffic wakes it via a `singleflight`-coalesced same-identity resume.
+- **Rejected overrides**: `autoPauseMemory`, enabled or malformed `autoResume` (no-op `false`, `null`, and `{"enabled": false}` are accepted), `iam`, and `mcp` return `400`.
 - **Non-idempotent**: each `POST /v2/sandboxes` starts a separate sandbox. Set SDK `retries: 0` and do not replay on lost reply.
 
 ### Node-bounded egress
@@ -139,6 +141,7 @@ sandboxID: string          exact sandbox identity
 templateID: string
 envdVersion: string        execution-observed guest envd version
 envdAccessToken: string    secret data-plane capability
+domain: string             configured sandboxDomain (omitted when unset)
 egress: object             effective policy and digest
 ```
 
@@ -159,17 +162,17 @@ Both routes require `X-API-KEY` and a caller-persisted `operationID` matching `^
 
 - `POST /v1/sandboxes/{id}/suspend`: `{"level": "resident" | "hibernate" | "remote", "operationID": "..."}` transitions to `paused`, `hibernated`, or `remote-hibernated` (without `checkpointStore`, remote cluster workers return authenticated `501`, while an embedded single-host node returns `503`).
 - `POST /v1/sandboxes/{id}/resume`: `{"operationID": "..."}` resumes the **same** SID, token, owner, port set, and original `endAt` (never extends the lease).
-- **Management `connect` resume**: resumes suspended states (`201`), preserving `endAt` unless an explicit `timeout` extends it. Expired sandboxes cannot be revived, and data-plane traffic never wakes suspended sandboxes.
+- **Management `connect` & `autoPause` traffic wake-up**: `POST /v2/sandboxes/{id}/connect` resumes suspended states (`201`), preserving `endAt` unless an explicit `timeout` extends it. Sandboxes created with `autoPause: true` also wake automatically on incoming authenticated data-plane or Code Interpreter requests (extending an expired lease by `defaultTimeoutSeconds`); sandboxes without `autoPause` are never woken by data traffic. Expired non-`autoPause` sandboxes (or `autoPause` sandboxes past `autoPauseRetentionSeconds`) cannot be revived.
 
 ### Details and list
 
 `GET /sandboxes/{id}` and items in `GET /v2/sandboxes` return:
 
 ```text
-clientID, sandboxID, templateID, envdVersion,
+clientID, sandboxID, templateID, envdVersion, domain (when sandboxDomain set),
 cpuCount, memoryMB, diskSizeMB,
 startedAt, endAt, state ("running" | "paused" | "hibernated" | "remote-hibernated"),
-metadata, allowInternetAccess, egress, network, volumeMounts
+autoPause, metadata, allowInternetAccess, egress, network, volumeMounts
 ```
 
 `network` is the E2B view of the effective policy, not a copy of the request. It has `allowPublicTraffic: false`, may include `allowOut` or `denyOut`, and shows only broker rule hosts with empty header maps. `volumeMounts` is `[]` or one `{name, path}` entry for a `/dataset` binding. Suspended details can omit `envdVersion` when it is unavailable.
@@ -196,6 +199,33 @@ List query parameters (`GET /v2/sandboxes`):
 | `GET /v2/templates` | `200` array of observed node templates; no query filtering or pagination. Rows contain `templateID`, `buildID`, `aliases`, `names`, `public`, `cpuCount`, `memoryMB`, `diskSizeMB`, `createdAt`, `updatedAt`, `createdBy`, `lastSpawnedAt`, `spawnCount`, `buildCount`, `buildStatus`, and `envdVersion`. Compatibility fields (`buildID`, `spawnCount`, etc.) are static placeholders, not build history. |
 | `GET /templates/aliases/{alias}` | `200` `{templateID, public}` for an observed template ID (`public: true`) or a ready snapshot ID (`public: false`); otherwise `404`. This route still requires the management key. |
 | `DELETE /templates/{templateID}` | `204` after snapshot removal; `501` for an observed static node template; `404` for an unknown ID. |
+
+## Online template builds
+
+Requires `templateBuild.enabled: true` on the controller (returns `501` when disabled). All routes require `X-API-KEY`.
+
+| Method and path | Request / Query | Response |
+| --- | --- | --- |
+| `GET /v3/templates` | No body | `200` array of observed and managed templates |
+| `POST /v3/templates` | `{templateID?, alias\|name?, baseImage\|fromImage\|image?, dockerfile?, buildArgs?, cpuCount?, memoryMB?, diskSizeMB?, startCmd?, readyCmd?, withS3FS?, tags?}` | `202` `{templateID, buildID, status, alias, aliases, names, cpuCount, memoryMB, diskSizeMB, createdAt}`; `409` on ID/alias conflict |
+| `POST /v3/templates/{templateID}/builds/{buildID}` | Empty or JSON object | `202` build-trigger acknowledgment for the queued build (`404` if unknown) |
+| `GET /v3/templates/{templateID}/builds/{buildID}/status` | Optional `?logsOffset=N` | `200` build info plus `logs`, `logEntries`, `logsOffset`, `manifestSHA256`, `bundleSHA256`, `bundleBytes`, `syncedNodes`, `syncErrors`, `updatedAt`, `finishedAt`, and optional `error`/`reason` |
+| `DELETE /v3/templates/{templateID}` | No body | `204` after removing a managed template from store and synced nodes; `409` if a build is in progress or sandboxes use it |
+
+When `autoSyncNodes` is enabled (default), completed bundles are pushed to execution nodes over private controller-role mTLS (`SyncTemplate`) and registered without restarting nodes.
+
+## Code Interpreter
+
+Persistent Python execution contexts running inside a sandbox via `envd` (works best with the `code-interpreter` preset). Routes accept `X-API-KEY`, `X-Access-Token`, or both (a lone `X-Access-Token` is accepted only when no explicit sandbox selector headers or `getHost` authority are present) and automatically wake `autoPause` sandboxes.
+
+| Method and path | Request | Response |
+| --- | --- | --- |
+| `POST /v1/sandboxes/{id}/code/contexts` | Optional `{language?: "python", cwd?}` | `201` `{id, language, cwd, createdAt}`; `429` above `16` contexts per sandbox |
+| `GET /v1/sandboxes/{id}/code/contexts` | No body | `200` array of context records |
+| `DELETE /v1/sandboxes/{id}/code/contexts/{contextID}` | No body | `204` (`404` if missing) |
+| `POST /v1/sandboxes/{id}/code/execute` | `{code, contextID?, language?, timeoutMs?, envVars?}` | `200` `{contextID, executionCount, results, logs: {stdout, stderr}, error, truncated}` |
+
+- **Bounds**: `code` is `1` byte to `2 MiB`; `timeoutMs` is `50..300000` (default `30000`); `envVars` up to `64` entries; output capture caps at `1 MiB` (`truncated: true` when exceeded). Each `results[]` item can include `text`, `html`, `markdown`, `svg`, `png`, `jpeg`, `json`, `data`, and `isMainResult`.
 
 ## Secrets
 
@@ -282,7 +312,7 @@ Controller diagnostics enforce a 5-second RPC budget, 16 concurrent slots, and a
 
 ## Fixed sandbox data plane
 
-Send **exactly one** of each header to `sandboxUrl` (controller proxy or standalone `data-gateway`):
+Route requests to `sandboxUrl` (controller proxy or standalone `data-gateway`) using **either** explicit routing headers **or** `getHost` subdomain routing when `sandboxDomain` is configured:
 
 ```http
 E2b-Sandbox-Id: <sandboxID>
@@ -290,23 +320,26 @@ E2b-Sandbox-Port: 49983
 X-Access-Token: <envdAccessToken>
 ```
 
-Set `E2b-Sandbox-Port` to `49983` for `envd` or to an operator-declared guest `httpPort` (canonical decimal integer only). Any of these headers dispatches directly to data routing before management or health probes.
+Or via `Host` authority `<port>-<sandboxID>.<sandboxDomain>` (returned as `domain` in sandbox descriptors). Set the target port to `49983` for `envd` or to an operator-declared guest `httpPort` (canonical decimal integer only). Explicit headers or a matching `sandboxDomain` `Host` dispatch directly to data routing before management or health probes.
 
 ### `envd` target (port `49983`)
 
-Allowed normalized paths (internal `/init`, `/broker`, `/broker/*` such as `/broker/ca`, `/identity/rotate`, `/upgrade`, `/freeze`, and `/unfreeze` are always blocked):
+Allowed normalized paths (internal `/init`, `/bootstrap/network-v1`, `/broker`, `/broker/*` such as `/broker/ca`, `/identity/rotate`, `/upgrade`, `/freeze`, and `/unfreeze` are always blocked):
 
 | Method | Allowed Paths |
 | --- | --- |
 | `GET` | `/health`, `/files`, `/envs`, `/metrics` |
 | `POST` | `/files`, `/files/compose`, `/process.Process/{method}`, `/filesystem.Filesystem/{method}` |
 
-Optional Basic `Authorization` selects the guest username (empty password, `<=128` B) rather than management auth.
+- Optional Basic `Authorization` selects the guest username (empty password, `<=128` B) rather than management auth.
+- **Signed file URLs (`GET` / `POST /files`)**: Instead of `X-Access-Token`, callers may supply query parameters `path`, `signature`, optional `username`, and `signature_expiration` (Unix seconds). Supports both E2B `v1_` (unpadded standard-base64 SHA-256) and `v2_` (HMAC-SHA256, requires `signature_expiration`) signatures without exposing `envdAccessToken` in the URL; expired or invalid signatures return `401`.
 
 ### Declared application HTTP (`httpPorts`)
 
-- When a node's immutable `httpPorts` includes a guest port (e.g. `8080`), set `E2b-Sandbox-Port: 8080`. The relay strips platform headers (`E2b-Sandbox-Id`, `E2b-Sandbox-Port`, `X-Access-Token`, `X-API-KEY`, node authority headers), rewrites `Host`, and preserves application `Authorization`. `CONNECT` and HTTP `Upgrade` (WebSocket) return `403`.
-- Active HTTP/Connect streams on both `envd` and app targets follow committed `endAt` and close on expiry, delete, capture, suspension, storage refresh, ambiguous lease commits, or network integrity failures. Data requests never wake suspended sandboxes.
+- When a node's immutable `httpPorts` includes a guest port (e.g. `8080`), target it via `E2b-Sandbox-Port: 8080` or `Host: 8080-<sandboxID>.<sandboxDomain>`. The relay strips platform headers (`E2b-Sandbox-Id`, `E2b-Sandbox-Port`, `X-Access-Token`, `X-API-KEY`, node authority headers), rewrites `Host`, and preserves application `Authorization`.
+- **Public application ports**: ports additionally listed in `publicAppPorts` (excluding `49983`) allow unauthenticated access without `X-Access-Token`; all other declared ports require `X-Access-Token`.
+- **WebSockets**: validated RFC 6455 WebSocket upgrades (`GET`, `Upgrade: websocket`, `Connection: upgrade`, `Sec-WebSocket-Version: 13`, 16-byte base64 `Sec-WebSocket-Key`, no request body) are forwarded on declared `httpPorts`. HTTP `CONNECT` and invalid/non-WebSocket upgrades return `403`.
+- Active HTTP, Connect, and WebSocket streams on both `envd` and app targets follow committed `endAt` and close on expiry, delete, capture, suspension, storage refresh, ambiguous lease commits, or network integrity failures. Data requests wake suspended sandboxes only when created with `autoPause: true`.
 
 ## Internal operator and transport routes
 

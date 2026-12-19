@@ -22,8 +22,9 @@
 ## Why CellGlen
 
 - **Self-hosted without Kubernetes:** Start on one Linux host with SQLite, or scale across KVM nodes with PostgreSQL (policy and vault only—live sandbox state stays on execution nodes so database outages don't disrupt running VMs) and an optional standalone data gateway.
-- **Default-deny egress & host-side secrets:** Outbound traffic is blocked in kernel `nftables` by default. Allow destinations and inject HTTPS credentials on the host via [egress policy](docs/guides/egress.md) and [credential brokering](docs/guides/credentials.md)—no sidecars, and brokered API keys stay on the host.
-- **Pause, hibernate, and restore:** Pause or hibernate sandboxes (with local sparse compressed diff hibernation) and resume them with the same ID on their owning node, or publish/manage incremental S3 checkpoints (`cellglen checkpoint list|delete|gc`) and restore them into new sandboxes.
+- **Default-deny egress & host-side secrets:** Outbound traffic is blocked in kernel `nftables` (configured via native Netlink) by default. Allow destinations and inject HTTPS credentials on the host via [egress policy](docs/guides/egress.md) and [credential brokering](docs/guides/credentials.md)—no sidecars, and brokered API keys stay on the host.
+- **Auto-pause, hibernate, and restore:** Enable `autoPause` for automatic hibernation on lease expiry with singleflight traffic wake-up, pause or hibernate manually (with local sparse compressed diff hibernation and optional Firecracker UFFD lazy page-in restore), or publish/manage incremental S3 checkpoints (`cellglen checkpoint list|delete|gc`).
+- **Online templates, `getHost` & Code Interpreter:** Build OCI/Dockerfile templates online (`POST /v3/templates`) with live mTLS cluster sync, expose declared guest apps over `<port>-<sandboxID>.<sandboxDomain>` with RFC 6455 WebSocket upgrades and signed `downloadUrl`/`uploadUrl`, and run persistent Python sessions with the [Code Interpreter API](docs/reference/api.md#code-interpreter) and `code-interpreter` preset.
 
 ## Benchmark highlights
 
@@ -42,7 +43,7 @@ In **`v0.2.0`** (single-host nested KVM vs. `v0.1.0`): resident `vmm-helper daem
 
 | Step | Guide |
 | --- | --- |
-| **1. Single-host install** | [Install v0.2.0 & bootstrap with `cellglen up`](docs/getting-started/installation.md) (Linux `/dev/kvm`) |
+| **1. Single-host install** | [Install v0.3.0 & bootstrap with `cellglen up`](docs/getting-started/installation.md) (Linux `/dev/kvm`) |
 | **2. First sandbox** | [Run your first sandbox](docs/getting-started/quickstart.md) — CLI · [Python](docs/examples/first-sandbox.py) · [Async](docs/examples/first-sandbox-async.py) · [JavaScript](docs/examples/first-sandbox.mjs) |
 | **3. Multi-node HA cluster** | [Deploy controllers, PostgreSQL, KVM nodes & data gateway](docs/getting-started/cluster.md) |
 | **4. Zero-trust egress** | [Run the isolation & credential-brokering demo](examples/zero-trust-demo/README.md) |

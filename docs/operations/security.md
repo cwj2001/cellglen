@@ -46,7 +46,7 @@ CellGlen isolates workloads in Firecracker microVMs, enforces a node-level egres
 - **Files API vs. command UID**: `envd`'s Files API is root-capable even when commands default to UID `1000` — never share one sandbox token across untrusted users.
 - **Command timeouts**: `Start` RPC execution deadline terminates the guest process; `Connect` deadlines or client disconnects only stop waiting (sandbox lease is separate).
 - **Host helper jail & resident daemon**: `vmm-helper` enforces root-owned `0711` `stateDir` on a `nosuid,noexec` mount (behind root-only `0700` parent) plus `fs.protected_hardlinks=1`, owns initial Firecracker boot under policy locks, and hands `api.sock` to the unprivileged node only after verifying policy and nftables state. `cellglen-vmm-helper.service` runs as root (refusing invocation via `sudo`), authenticates peers via mutual `SO_PEERCRED`, live-reloads `/etc/cellglen/vmm-helper.json` and Firecracker/kernel artifact pins (and on `SIGHUP`), and maintains a fresh, never-reused warm blank `netns` pool (`CELLGLEN_VMM_HELPER_WARM_POOL`) drained on policy reload and shutdown.
-- **Physical quotas**: `nodeResources.disk` (`--enable-disk-quota`) enforces ext4 byte, inode, and cache budgets alongside CPU/RAM and delegated cgroup v2 `runtimeCPU` (controller write limits and disk I/O bandwidth caps are outside v0.2.0).
+- **Physical quotas**: `nodeResources.disk` (`--enable-disk-quota`) enforces ext4 byte, inode, and cache budgets alongside CPU/RAM and delegated cgroup v2 `runtimeCPU` (controller write limits and disk I/O bandwidth caps are outside v0.3.0).
 
 ### Kernel egress enforcement, DNS proxy, and NFLOG audit
 
@@ -64,7 +64,7 @@ CellGlen isolates workloads in Firecracker microVMs, enforces a node-level egres
 
 ### Declared application HTTP & private-file hygiene
 
-- **Declared HTTP**: only `envd` (`49983`) is exposed by default. For declared `httpPorts`, the node checks token/lease and strips `E2b-Sandbox-Id`, `E2b-Sandbox-Port`, `X-Access-Token`, `X-API-KEY`, and internal headers; application `Authorization` passes through, while `CONNECT` and `Upgrade` (WebSocket) return `403` ([Declared application HTTP](../guides/application-http.md)).
+- **Declared HTTP, `publicAppPorts`, WebSockets & signed file URLs**: only `envd` (`49983`) is exposed by default. For declared `httpPorts`, the node checks token/lease (unless the port is explicitly listed in `publicAppPorts`), strips `E2b-Sandbox-Id`, `E2b-Sandbox-Port`, `X-Access-Token`, `X-API-KEY`, and internal headers, passes application `Authorization` through, and forwards validated RFC 6455 WebSocket upgrades while returning `403` for `CONNECT` and non-WebSocket upgrades ([Declared application HTTP](../guides/application-http.md)). Signed `envd` `/files` URLs (`v1_` SHA-256 and `v2_` HMAC-SHA256) verify path, operation, username, and expiration without placing `envdAccessToken` in URLs.
 - **Sensitive captures & permissions**: local full snapshots (`snapshot.mem`), local diff hibernations (`hibernation.json` + `.zst` payloads under `worker.home/snapshots/<id>/`), and S3 `manifest v1`/`v2` checkpoints contain guest RAM and private disk (standard file deletion does not wipe underlying disk blocks). Keep private dirs `0700`, secret files `0600` (no symlinks/hardlinks), and sanitize diagnostics/receipts before sharing.
 
 ## Credential renewal and compromise response
