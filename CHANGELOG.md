@@ -6,7 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Planned `v0.4.0` work is tracked in [ROADMAP.md](ROADMAP.md).
+- Planned `v0.5.0` and `v1.0.0` work is tracked in [ROADMAP.md](ROADMAP.md).
+
+## [0.4.0] - 2026-12-20
+
+Enterprise storage, fleet autonomy, dynamic memory management, in-place step rollback, and cloud-native packaging release on top of `v0.3.1`.
+
+### Added
+
+- **Writable persistent workspace volumes (`internal/volumes`, `POST/GET/DELETE /v2/volumes`, `cellglen volumes`)**:
+  - Host-side isolated staging (`LocalDriver` and chunked zstd `ObjectStoreDriver` with `If-Match` ETag CAS) attached as native Firecracker `virtio-blk` drives (`/dev/vdb`..`/dev/vdi`, up to 8 volumes per sandbox) with SQLite single-writer `FenceToken` leases, non-overlapping mount path validation, restart custody recovery, and resume/restore reattachment.
+- **Same-ID in-place step rollback (`POST /v2/sandboxes/{id}/checkpoints/step`, `GET .../steps`, `POST .../rewind`)**:
+  - Bounded named step checkpoints (`MaxStepsPerSandbox`) backed by compact `FCSDC1` diffs with exclusive per-sandbox mutation fencing, identity/token/lease preservation across rewind, embedded local and mTLS remote dispatch, and crash-safe recovery.
+- **Dynamic memory management (`virtio-balloon` + watermark-driven tiered demotion)**:
+  - Pre-boot Firecracker `virtio-balloon` configuration (`deflate_on_oom: true`, optional `free_page_reporting`) with post-restore `PATCH /balloon` reclaim controller (`BalloonReclaimController`, wake deflation, headroom floors).
+  - Dual-watermark (`RAM` / `ActiveVMSlots`) adaptive tiered demotion (`TieredDemoter`: `ready -> paused -> hibernated -> remote-hibernated`) with capture-safe traffic wake preemption.
+- **Fleet scheduling, autonomy & raw TCP tunneling**:
+  - Label-based node placement (`nodeSelector` / `nodeLabels`), burst create vs. steady-state pressure scoring (`BurstPressureTracker`), controller write-capacity guard (`503 + Retry-After`), and batch metrics (`GET /sandboxes/metrics`).
+  - Opt-in fenced dead-node relocation (`NodeFailoverController` with replacement checkpoint pin custody) and S3 HTTP Range GET chunked UFFD remote restore (`RangeChunkUFFDBacking` with legacy fallback).
+  - Authenticated lease-bound raw TCP tunneling (`tcpPorts`, strictly excluding `49983`, preserving half-close `CloseWrite`, and tearing down immediately on revocation/expiry).
+- **Disk I/O caps, 100-core scale primitives, streaming Page Cache isolation, phase trace & Helm chart**:
+  - Per-sandbox cgroup v2 `io.max` disk bps/IOPS caps (`DiskIO`), 128-shard padded sandbox locks (`ShardedSandboxLocks`), hierarchical `TimerWheel` expiry scheduler, one-shot `sync_file_range + FADV_DONTNEED` streaming Page Cache isolation (never evicting shared read-only `snapshot.mem`), opt-in zero-overhead microsecond phase tracing (`internal/phasetrace`), and an official Helm chart (`deploy/helm/cellglen/`) with schema validation (`validation/test_helm_chart.py`).
 
 ## [0.3.1] - 2026-12-20
 
