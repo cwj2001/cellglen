@@ -1,0 +1,25 @@
+internal/worker/runtime_io_common.go
+  s_74a16501849aa7::t_bdb59924c5b0cc 1-161
+internal/worker/runtime_io_linux.go
+  s_74a16501849aa7::t_6887007c4302f9 1-356
+internal/worker/runtime_io_linux_test.go
+  s_74a16501849aa7::t_9618973f00463a 1-578
+internal/worker/runtime_io_other.go
+  s_74a16501849aa7::t_3baaa7d4bceae3 1-19
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "52933b62100bdffa380b0f789f858fb97e79c640",
+  "prompts": {},
+  "sessions": {
+    "s_74a16501849aa7": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "08154d97-8a98-474b-9cf0-89c591e8a2e0",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
