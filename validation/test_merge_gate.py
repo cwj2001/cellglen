@@ -92,6 +92,7 @@ class GoEvidence(unittest.TestCase):
             ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestHostIPCacheDirtyDuringFill"),
             ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestCurrentBootPolicyUsesOnlyDaemonHeldGeneration"),
             ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestJailUFFDSocketMount"),
+            ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestJailerProcess/root"),
             ("github.com/cwj2001/cellglen/internal/helperpolicy", "TestLockTightensModeOnlyWhenNeeded"),
             ("github.com/cwj2001/cellglen/internal/vmm/firecracker", "TestUFFDRealKernelPageIn"),
             ("github.com/cwj2001/cellglen/internal/worker", "TestFCUFFDZstdOverlay/kernel"),

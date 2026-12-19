@@ -669,6 +669,9 @@ func TestUFFDIoctlProgressAndRaces(t *testing.T) {
 		{"present-fault", hole, []uffdMsg{uffdFault(0), uffdFault(0)}, []uffdResult{{0, unix.EEXIST}, {-int64(unix.EEXIST), unix.EEXIST}}, []string{"zero:0+4", "zero:0+1", "wake:0+1", "wake:0+1"}, 0, 0, 2},
 		{"retry", data, []uffdMsg{uffdFault(0)}, []uffdResult{{0, unix.EAGAIN}, {p, unix.EAGAIN}}, []string{"copy:0+4", "copy:0+4", "copy:1+3"}, 4, 3, 0},
 		{"retry-zero", hole, []uffdMsg{uffdFault(0)}, []uffdResult{{0, unix.EAGAIN}}, []string{"zero:0+4", "zero:0+4"}, 4, 3, 0},
+		{"resume-batch", data, []uffdMsg{uffdFault(0), uffdFault(3), uffdFault(2)},
+			[]uffdResult{{p, unix.EAGAIN}, {0, unix.EAGAIN}, {3 * p, nil}, {0, unix.EINTR}},
+			[]string{"copy:0+4", "copy:1+3", "copy:1+3", "wake:3+1", "wake:3+1", "wake:2+1"}, 4, 3, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls, stats, err := uffdRun(t, uffdOpen(t, tc.path), nil, tc.events, tc.results, WithUFFDPrefetchBytes(int(4*p)))
@@ -750,7 +753,7 @@ func TestUFFDCloseLifecycle(t *testing.T) {
 			if after := uffdFDCount(t); after != before {
 				t.Fatalf("fd count %d -> %d", before, after)
 			}
-			// Close publishes done as the last action of the handler goroutine.
+			// The last session publishes done just before the poller returns.
 			for runtime.NumGoroutine() > goroutines && time.Since(start) < 500*time.Millisecond {
 				runtime.Gosched()
 			}
@@ -762,7 +765,7 @@ func TestUFFDCloseLifecycle(t *testing.T) {
 }
 
 func TestUFFDProcessExitReleasesBacking(t *testing.T) {
-	for _, phase := range []string{"before-handshake", "after-handshake", "already-exited", "recycled"} {
+	for _, phase := range []string{"before-handshake", "after-handshake", "already-exited", "recycled", "recycled-before-listen"} {
 		t.Run(phase, func(t *testing.T) {
 			cmd := exec.Command("cat")
 			in, err := cmd.StdinPipe()
@@ -781,8 +784,11 @@ func TestUFFDProcessExitReleasesBacking(t *testing.T) {
 			case "already-exited":
 				uffdMust(t, in.Close())
 				uffdMust(t, cmd.Wait())
-			case "recycled":
+			case "recycled", "recycled-before-listen":
 				run.StartTicks++
+				if phase == "recycled-before-listen" {
+					opts = append(opts, WithUFFDProcess(run))
+				}
 			}
 			b := uffdOpen(t, uffdFile(t, 1, nil))
 			h := uffdStartTest(t, filepath.Join(t.TempDir(), "uffd.sock"), b, opts...)
@@ -791,17 +797,25 @@ func TestUFFDProcessExitReleasesBacking(t *testing.T) {
 				peer := uffdAttach(t, h, UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: uint64(b.Size())})
 				defer unix.Close(peer)
 			}
-			if phase != "before-handshake" {
+			if len(opts) == 0 {
 				uffdMust(t, h.WatchProcess(run))
 			}
 			if phase == "before-handshake" || phase == "after-handshake" {
 				if !h.ActiveFor(run) {
 					t.Fatal("pager stopped before VMM exit")
 				}
+				stale := run
+				stale.StartTicks++
+				if h.ActiveFor(stale) || h.WatchProcess(run) == nil {
+					t.Fatal("pager accepted a different run or duplicate watch")
+				}
 				uffdMust(t, in.Close())
 			}
 			uffdWait(t, h.Done())
 			uffdMust(t, h.Err())
+			if h.ActiveFor(run) {
+				t.Fatal("exited VMM still has an active pager")
+			}
 			if _, err := b.file.Stat(); !errors.Is(err, os.ErrClosed) {
 				t.Fatalf("VMM exit retained backing: %v", err)
 			}
@@ -809,6 +823,47 @@ func TestUFFDProcessExitReleasesBacking(t *testing.T) {
 				t.Fatalf("VMM exit retained socket: %v", err)
 			}
 		})
+	}
+}
+
+type uffdPausedOps struct {
+	linuxUFFDOps
+	started, resume chan struct{}
+}
+
+func (o *uffdPausedOps) zero(_ int, _, length uint64) (int64, error) {
+	close(o.started)
+	<-o.resume
+	return int64(length), nil
+}
+
+func TestUFFDExitPrecedesQueuedFault(t *testing.T) {
+	cmd := exec.Command("cat")
+	stdin, err := cmd.StdinPipe()
+	uffdMust(t, err)
+	uffdMust(t, cmd.Start())
+	defer func() { _ = stdin.Close(); _ = cmd.Wait() }()
+	run, _, err := ProcessIdentity(cmd.Process.Pid)
+	uffdMust(t, err)
+
+	ops := &uffdPausedOps{started: make(chan struct{}), resume: make(chan struct{}, 1)}
+	defer close(ops.resume)
+	h := uffdStartTest(t, filepath.Join(t.TempDir(), "uffd.sock"), uffdOpen(t, uffdFile(t, 1, nil)), withUFFDOps(ops))
+	peer := uffdAttach(t, h, UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: uint64(os.Getpagesize())})
+	defer unix.Close(peer)
+	uffdSendEvents(t, peer, uffdFault(0))
+	uffdWait(t, ops.started)
+	// Install the watch during paging. Queue an out-of-range fault first,
+	// then let the VMM exit before the poller can take the next batch.
+	uffdMust(t, h.WatchProcess(run))
+	uffdSendEvents(t, peer, uffdFault(1))
+	uffdMust(t, stdin.Close())
+	uffdMust(t, cmd.Wait())
+	ops.resume <- struct{}{}
+	uffdWait(t, h.Done())
+	uffdMust(t, h.Err())
+	if got := h.Stats(); got.Faults != 1 || got.Errors != 0 {
+		t.Fatalf("processed input after VMM exit: %+v", got)
 	}
 }
 
@@ -860,6 +915,231 @@ func TestUFFDDriverFailedKillKeepsPager(t *testing.T) {
 			uffdMust(t, unix.Close(peer))
 		})
 	}
+}
+
+func uffdCheckResources(t *testing.T, shards, fds, goroutines int) {
+	t.Helper()
+	if got := uffdActivePollerShards(); got != shards {
+		t.Fatalf("active poller shards = %d, want %d", got, shards)
+	}
+	if got := uffdFDCount(t); got != fds {
+		t.Fatalf("open descriptors = %d, want %d", got, fds)
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for runtime.NumGoroutine() > goroutines && time.Now().Before(deadline) {
+		runtime.Gosched()
+	}
+	if got := runtime.NumGoroutine(); got > goroutines {
+		t.Fatalf("goroutines = %d, want at most %d", got, goroutines)
+	}
+}
+
+func TestUFFDSharedPollers(t *testing.T) {
+	const count = 64
+	dir := t.TempDir()
+	data := make(map[int]byte, count)
+	for i := range count {
+		data[i] = byte(i + 1)
+	}
+	mem := uffdFile(t, count, data)
+	before, goroutines := uffdFDCount(t), runtime.NumGoroutine()
+	page := uint64(os.Getpagesize())
+	var vms [count]struct {
+		h          *UFFDHandler
+		ops        uffdRecorder
+		conn, peer int
+		payload    []byte
+	}
+	// Leave every handshake incomplete, with its descriptor attached to
+	// the first fragment. Each VM maps a different page of the same image.
+	for i := range vms {
+		vm := &vms[i]
+		path := filepath.Join(dir, fmt.Sprintf("%d.sock", i))
+		vm.h = uffdStartTest(t, path, uffdOpen(t, mem), withUFFDOps(&vm.ops))
+		vm.payload = uffdJSON(t, UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: page, Offset: uint64(i) * page})
+		pair := uffdSocketPair(t)
+		vm.conn, vm.peer = uffdConnect(t, path), pair[1]
+		uffdMust(t, unix.Sendmsg(vm.conn, vm.payload[:2], unix.UnixRights(pair[0]), nil, unix.MSG_NOSIGNAL))
+		uffdMust(t, unix.Close(pair[0]))
+	}
+	var fault [32]byte
+	fault[0] = UFFD_EVENT_PAGEFAULT
+	binary.NativeEndian.PutUint64(fault[16:], uffdTestAddr+37)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range vms {
+		vm := &vms[i]
+		wg.Go(func() {
+			<-start
+			defer unix.Close(vm.conn)
+			if err := unix.Sendmsg(vm.conn, vm.payload[2:], nil, nil, unix.MSG_NOSIGNAL); err != nil {
+				t.Error(err)
+				return
+			}
+			if n, err := unix.Write(vm.peer, fault[:]); err != nil || n != len(fault) {
+				t.Errorf("fault write: %d, %v", n, err)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	for i := range vms {
+		uffdWait(t, vms[i].h.Ready())
+		uffdMust(t, vms[i].h.Err())
+	}
+	shards := min(max(runtime.NumCPU(), 2), 8)
+	// Per VM: backing, received fd and test peer. Only the pollers own
+	// epoll/eventfd pairs, and all client goroutines have returned.
+	uffdCheckResources(t, shards, before+3*count+2*shards, goroutines+shards)
+	for i := range vms {
+		uffdMust(t, unix.Close(vms[i].peer))
+	}
+	for i := range vms {
+		vm := &vms[i]
+		uffdWait(t, vm.h.done)
+		uffdMust(t, vm.h.Close())
+		uffdExpectCalls(t, vm.ops.calls, "copy:0+1")
+		if !bytes.Equal(vm.ops.calls[0].data, bytes.Repeat([]byte{data[i]}, int(page))) {
+			t.Fatalf("VM %d served another mapping", i)
+		}
+		if got := vm.h.Stats(); got != (UFFDStats{Faults: 1, PagesServed: 1, PagesCopied: 1, CopyIoctls: 1}) {
+			t.Fatalf("VM %d: %+v", i, got)
+		}
+	}
+	uffdCheckResources(t, 0, before, goroutines)
+}
+
+func TestUFFDSharedShardRetryAndDeadline(t *testing.T) {
+	mem := uffdFile(t, 1, nil)
+	start := func(opts ...UFFDOption) *UFFDHandler {
+		return uffdStartTest(t, filepath.Join(t.TempDir(), "uffd.sock"), uffdOpen(t, mem), opts...)
+	}
+	ops := &uffdRetryOps{started: make(chan struct{})}
+	busy := start(withUFFDOps(ops))
+	peer := uffdAttach(t, busy, UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: uint64(os.Getpagesize())})
+	defer unix.Close(peer)
+	uffdSendEvents(t, peer, uffdFault(0))
+	uffdWait(t, ops.started)
+	// Round-robin back to the busy shard twice. Neither a new deadline
+	// nor a complete fault should have to wait for the first VM to stop.
+	for range len(uffdPollerPool) - 1 {
+		start()
+	}
+	short := start(WithUFFDHandshakeTimeout(50 * time.Millisecond))
+	uffdWait(t, short.Ready())
+	if !errors.Is(short.Close(), os.ErrDeadlineExceeded) {
+		t.Fatalf("lost deadline: %v", short.Err())
+	}
+	for range len(uffdPollerPool) - 1 {
+		start()
+	}
+	calls, _, err := uffdRun(t, uffdOpen(t, mem), nil, []uffdMsg{uffdFault(0)}, nil)
+	uffdMust(t, err)
+	uffdExpectCalls(t, calls, "zero:0+1")
+	uffdMust(t, busy.Close())
+}
+
+func TestUFFDPidFDExit(t *testing.T) {
+	mem := uffdFile(t, 1, nil)
+	before, goroutines := uffdFDCount(t), runtime.NumGoroutine()
+	cmd := exec.Command("cat")
+	stdin, err := cmd.StdinPipe()
+	uffdMust(t, err)
+	uffdMust(t, cmd.Start())
+	defer func() {
+		if cmd.ProcessState == nil {
+			stdin.Close()
+			cmd.Wait()
+		}
+	}()
+	pidfd, err := unix.PidfdOpen(cmd.Process.Pid, 0)
+	uffdMust(t, err)
+	h := uffdStartTest(t, filepath.Join(t.TempDir(), "uffd.sock"), uffdOpen(t, mem), WithUFFDPidFD(pidfd))
+	peer := uffdAttach(t, h, UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: uint64(os.Getpagesize())})
+	uffdMust(t, stdin.Close())
+	uffdWait(t, h.done) // pidfd readable before wait; UFFD peer still open
+	uffdMust(t, cmd.Wait())
+	uffdMust(t, h.Close())
+	uffdMust(t, unix.Close(pidfd)) // the original is still ours
+	uffdMust(t, unix.Close(peer))
+	if _, err := os.Lstat(h.SocketPath()); !os.IsNotExist(err) || h.Stats().Errors != 0 {
+		t.Fatalf("VM exit retained socket or reported a fault: %v %+v", err, h.Stats())
+	}
+	uffdCheckResources(t, 0, before, goroutines)
+}
+
+func TestUFFDPidFDRegistrationFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "uffd.sock")
+	b := uffdOpen(t, uffdFile(t, 1, nil))
+	defer b.Close()
+	before, goroutines := uffdFDCount(t), runtime.NumGoroutine()
+	pidfd, err := unix.PidfdOpen(os.Getpid(), 0)
+	uffdMust(t, err)
+	if h, err := NewUFFDHandler(path, b, WithUFFDPidFD(pidfd), WithUFFDProcess(RunIdentity{PID: os.Getpid()})); err == nil {
+		h.Close()
+		t.Fatal("accepted two process watches")
+	}
+	uffdMust(t, unix.Close(pidfd)) // failure leaves the caller's descriptor intact
+	// A regular file can be duplicated but cannot be added to epoll.
+	if h, err := NewUFFDHandler(path, b, WithUFFDPidFD(int(b.file.Fd()))); !errors.Is(err, unix.EPERM) {
+		if h != nil {
+			h.Close()
+		}
+		t.Fatalf("unexpected registration result: %v", err)
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatalf("failed registration retained socket: %v", err)
+	}
+	uffdMust(t, b.ReadAt(make([]byte, 1), 0))
+	uffdCheckResources(t, 0, before, goroutines)
+}
+
+func TestUFFDConcurrentRegisterClose(t *testing.T) {
+	dir, mem := t.TempDir(), uffdFile(t, 1, nil)
+	before, goroutines := uffdFDCount(t), runtime.NumGoroutine()
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Go(func() {
+			path := filepath.Join(dir, fmt.Sprintf("%d.sock", i))
+			for round := range 20 {
+				b, err := OpenSparseFileUFFDBacking(mem)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				var pipe [2]int
+				if err := unix.Pipe2(pipe[:], unix.O_CLOEXEC); err != nil {
+					b.Close()
+					t.Error(err)
+					return
+				}
+				h, err := NewUFFDHandler(path, b, WithUFFDPidFD(pipe[0]))
+				unix.Close(pipe[0])
+				if err != nil {
+					unix.Close(pipe[1])
+					b.Close()
+					t.Error(err)
+					return
+				}
+				// Race explicit cancellation with HUP and reuse the same
+				// socket path immediately after Close returns.
+				unix.Close(pipe[1])
+				if round%2 == 0 {
+					select {
+					case <-h.done:
+					case <-time.After(3 * time.Second):
+						t.Error("process hangup did not stop listener")
+					}
+				}
+				if err = h.Close(); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	uffdCheckResources(t, 0, before, goroutines)
 }
 
 func TestUFFDDriverKillAndCloseAll(t *testing.T) {

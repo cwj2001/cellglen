@@ -1,0 +1,294 @@
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"math"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/cwj2001/cellglen/internal/testuserns"
+	"golang.org/x/sys/unix"
+)
+
+func TestJailerStat(t *testing.T) {
+	dir := unix.Stat_t{Mode: unix.S_IFDIR | 0755}
+	file := unix.Stat_t{Mode: unix.S_IFREG | 0755}
+	for _, mode := range []uint32{0755, 0750, 0700} {
+		if !validateJailerStat(dir, unix.Stat_t{Mode: unix.S_IFREG | mode}, 0) {
+			t.Errorf("rejected trusted mode %o", mode)
+		}
+	}
+	for _, st := range []unix.Stat_t{
+		{Mode: file.Mode, Uid: 1}, {Mode: unix.S_IFREG | 0775}, {Mode: unix.S_IFREG | 0757},
+		{Mode: unix.S_IFREG | 04755}, {Mode: unix.S_IFREG | 02755}, {Mode: unix.S_IFREG | 0655},
+		{Mode: unix.S_IFLNK | 0755}, {Mode: unix.S_IFIFO | 0700}, dir,
+	} {
+		if validateJailerStat(dir, st, 0) {
+			t.Errorf("accepted file uid=%d mode=%o", st.Uid, st.Mode)
+		}
+	}
+	for _, st := range []unix.Stat_t{{Mode: dir.Mode, Uid: 1}, {Mode: unix.S_IFDIR | 0775}, {Mode: unix.S_IFDIR | 0757}, file} {
+		if validateJailerStat(st, file, 0) {
+			t.Errorf("accepted parent uid=%d mode=%o", st.Uid, st.Mode)
+		}
+	}
+}
+
+func TestJailerSelection(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "vmm-helper")
+	path := filepath.Join(dir, "vmm-jailer")
+	owner := uint32(os.Geteuid())
+	check := func(override string, want bool) {
+		t.Helper()
+		t.Setenv("CELLGLEN_VMM_JAILER_PATH", override)
+		f := resolveJailerBinary(exe, owner)
+		if f != nil {
+			defer f.Close()
+		}
+		if (f != nil) != want {
+			t.Fatalf("override %q: selected jailer=%t, want %t", override, f != nil, want)
+		}
+		if !want {
+			c := jailCommand(exe, f, nil)
+			if c.Path != exe || len(c.Args) != 2 || c.Args[1] != "jail" {
+				t.Fatalf("wrong fallback: %v", c.Args)
+			}
+		}
+	}
+	check("", false)
+	uffdMust(t, os.WriteFile(path, nil, 0700))
+	check("", true)
+	check(path+"-missing", false)
+	check("relative", false)
+	uffdMust(t, os.Chmod(path, 0775))
+	check("", false)
+	uffdMust(t, os.Chmod(path, 0700))
+	uffdMust(t, os.Chmod(dir, 0770))
+	check(path, false)
+	uffdMust(t, os.Chmod(dir, 0700))
+	other := path + "-other"
+	uffdMust(t, os.Rename(path, other))
+	uffdMust(t, os.Symlink(other, path))
+	check("", false)
+	check(other, true)
+	link := filepath.Join(t.TempDir(), "linked")
+	uffdMust(t, os.Symlink(dir, link))
+	check(filepath.Join(link, filepath.Base(other)), false)
+}
+
+func testJailSpec() jailSpec {
+	return jailSpec{ID: "vm_a-7", RootPath: "/var/lib/vms/vm_a-7/root", UID: 0x10203,
+		Root: 4, Out: 5, Disk: 6, Binary: 7, Kernel: 8, NetNS: 9,
+		Devices: [4]int{10, 11, 12, 13}, Backend: 14, State: 15, UFFD: true}
+}
+
+func TestEncodeJailSpecRejectsInvalidInput(t *testing.T) {
+	for name, change := range map[string]func(*jailSpec){
+		"empty-id":        func(s *jailSpec) { s.ID = "" },
+		"long-id":         func(s *jailSpec) { s.ID = strings.Repeat("x", 65) },
+		"slash":           func(s *jailSpec) { s.ID = "a/b" },
+		"nul-id":          func(s *jailSpec) { s.ID = "a\x00b" },
+		"empty-path":      func(s *jailSpec) { s.RootPath = "" },
+		"relative":        func(s *jailSpec) { s.RootPath = "relative" },
+		"nul-path":        func(s *jailSpec) { s.RootPath = "/a\x00b" },
+		"long-path":       func(s *jailSpec) { s.RootPath = "/" + strings.Repeat("a", unix.PathMax-1) },
+		"zero-uid":        func(s *jailSpec) { s.UID = 0 },
+		"negative-uid":    func(s *jailSpec) { s.UID = -1 },
+		"unchanged-uid":   func(s *jailSpec) { s.UID = math.MaxUint32 },
+		"overflow-uid":    func(s *jailSpec) { s.UID = math.MaxUint32 + 1 },
+		"control-fd":      func(s *jailSpec) { s.Root = 3 },
+		"negative-fd":     func(s *jailSpec) { s.NetNS = -1 },
+		"overflow-fd":     func(s *jailSpec) { s.Kernel = math.MaxInt32 + 1 },
+		"device":          func(s *jailSpec) { s.Devices[3] = 0 },
+		"missing-backend": func(s *jailSpec) { s.Backend = 0 },
+		"bad-backend":     func(s *jailSpec) { s.Backend = -1 },
+		"bad-state":       func(s *jailSpec) { s.State = -1 },
+		"missing-state":   func(s *jailSpec) { s.State = 0 },
+		"no-restore":      func(s *jailSpec) { s.State, s.Backend = 0, 0 },
+	} {
+		s := testJailSpec()
+		change(&s)
+		if _, err := encodeJailSpecBinary(s); err == nil {
+			t.Errorf("accepted %s", name)
+		}
+	}
+}
+
+func compileJailer(t testing.TB, source string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "vmm-jailer")
+	cmd := exec.Command("cc", "-O2", "-Wall", "-Wextra", "-Werror", "-s", "-I../vmm-jailer", "-x", "c", "-", "-o", path)
+	cmd.Stdin = strings.NewReader(source)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("compile jailer: %v\n%s", err, out)
+	}
+	return path
+}
+
+func jailerRequest(t *testing.T, data []byte) *os.File {
+	t.Helper()
+	parent, child, err := requestSocket()
+	uffdMust(t, err)
+	t.Cleanup(func() { child.Close() })
+	_, err = parent.Write(data)
+	uffdMust(t, err)
+	uffdMust(t, parent.Close())
+	return child
+}
+
+func TestJailerProtocolRoundTrip(t *testing.T) {
+	// Call the actual decoder without adding a probe verb to a privileged binary.
+	decoder := compileJailer(t, `
+#define main jailer_main
+#include "main.c"
+#undef main
+int main(void) {
+    struct jail_spec s;
+    read_spec(&s);
+    printf("%s %s %u %d %d %d %d %d %d %d %d %d %d %d %d %d",
+           s.id, s.root_path, s.uid, s.uffd, s.root, s.out, s.disk, s.binary,
+           s.kernel, s.backend, s.state, s.netns, s.devices[0], s.devices[1], s.devices[2], s.devices[3]);
+    return 0;
+}`)
+	for _, mode := range []string{"boot", "file", "uffd"} {
+		s := testJailSpec()
+		s.UFFD = mode == "uffd"
+		flag := 0
+		if s.UFFD {
+			flag = 1
+		}
+		if mode == "boot" {
+			s.State, s.Backend = 0, 0
+			s.ID, s.RootPath = strings.Repeat("a", 64), "/"+strings.Repeat("b", unix.PathMax-2)
+		}
+		data, err := encodeJailSpecBinary(s)
+		uffdMust(t, err)
+		cmd := exec.Command(decoder)
+		cmd.ExtraFiles = []*os.File{jailerRequest(t, data)}
+		out, err := cmd.CombinedOutput()
+		want := fmt.Sprintf("%s %s %d %d 4 5 6 7 8 %d %d 9 10 11 12 13", s.ID, s.RootPath, s.UID, flag, s.Backend, s.State)
+		if err != nil || string(out) != want {
+			t.Fatalf("%s round trip: %v: got %q want %q", mode, err, out, want)
+		}
+	}
+}
+
+func TestJailerProcess(t *testing.T) {
+	path := compileJailer(t, `#include "main.c"`)
+	t.Setenv("CELLGLEN_VMM_JAILER_PATH", path)
+	pin := resolveJailerBinary("", uint32(os.Geteuid()))
+	if pin == nil {
+		t.Fatal("trusted executable rejected")
+	}
+	defer pin.Close()
+	uffdMust(t, os.Rename(path, path+"-moved")) // execution must use the pin
+	run := func(t *testing.T, fd *os.File, root bool, reason string, args ...string) {
+		t.Helper()
+		cmd := jailCommand("", pin, []*os.File{fd})
+		cmd.Args = append(cmd.Args, args...)
+		if root && os.Geteuid() != 0 {
+			// The socket creator and owner map to root just inside the child.
+			cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWUSER,
+				UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Geteuid(), Size: 1}}}
+		} else if !root && os.Geteuid() == 0 {
+			cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65534, Gid: 65534}}
+		}
+		out, err := cmd.CombinedOutput()
+		if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 || !strings.Contains(string(out), "vmm-jailer: "+reason) {
+			t.Fatalf("want rejection %q, got %v: %s", reason, err, out)
+		}
+	}
+	r, w, err := os.Pipe()
+	uffdMust(t, err)
+	defer r.Close()
+	uffdMust(t, w.Close())
+	run(t, r, false, "requires root")
+	run(t, r, false, "unexpected arguments", "--probe")
+	t.Run("root", func(t *testing.T) {
+		if os.Geteuid() != 0 {
+			// CLONE_NEWUSER above needs the same uid_map permission as -Ur.
+			testuserns.Require(t, "-Ur")
+		}
+		run(t, r, true, "requires root peer")
+		ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: fmt.Sprintf("@jailer-test-%d", os.Getpid()), Net: "unix"})
+		uffdMust(t, err)
+		defer ln.Close()
+		client, err := net.DialUnix("unix", nil, ln.Addr().(*net.UnixAddr))
+		uffdMust(t, err)
+		defer client.Close()
+		server, err := ln.AcceptUnix()
+		uffdMust(t, err)
+		defer server.Close()
+		for _, conn := range []*net.UnixConn{client, server} {
+			f, err := conn.File()
+			uffdMust(t, err)
+			run(t, f, true, "requires unnamed socketpair")
+			uffdMust(t, f.Close())
+		}
+		valid, err := encodeJailSpecBinary(testJailSpec())
+		uffdMust(t, err)
+		run(t, jailerRequest(t, valid), true, "jail requires PID namespace")
+		for _, n := range []int{0, 63, 64, len(valid) - 1} {
+			run(t, jailerRequest(t, valid[:n]), true, "truncated request")
+		}
+		run(t, jailerRequest(t, append(bytes.Clone(valid), 1)), true, "trailing request data")
+		for _, tc := range []struct {
+			offset int
+			value  byte
+			reason string
+		}{
+			{0, 'X', "invalid request header"}, {4, 2, "invalid request header"}, {5, 2, "invalid request header"},
+			{7, 0, "invalid request lengths"}, {7, 65, "invalid request lengths"}, {8, 1, "invalid request lengths"},
+			{64, '/', "invalid jail id"}, {65, 0, "invalid jail id"}, {64 + len(testJailSpec().ID), 'x', "invalid jail path"},
+			{len(valid) - 1, 0, "invalid jail path"}, {39, 0, "invalid restore descriptors"}, {43, 0, "invalid restore descriptors"},
+		} {
+			data := bytes.Clone(valid)
+			data[tc.offset] = tc.value
+			run(t, jailerRequest(t, data), true, tc.reason)
+		}
+		for offset := 12; offset < 64; offset += 4 {
+			data := bytes.Clone(valid)
+			binary.BigEndian.PutUint32(data[offset:], math.MaxUint32)
+			if offset == 12 {
+				run(t, jailerRequest(t, data), true, "invalid jail uid")
+			} else {
+				run(t, jailerRequest(t, data), true, "invalid inherited fd")
+				binary.BigEndian.PutUint32(data[offset:], 3)
+				run(t, jailerRequest(t, data), true, "invalid inherited fd")
+			}
+		}
+	})
+}
+
+// Measure process startup through the first authorization failure, not VM boot.
+func BenchmarkJailerStartup(b *testing.B) {
+	helper := filepath.Join(b.TempDir(), "vmm-helper")
+	if out, err := exec.Command("go", "build", "-o", helper, ".").CombinedOutput(); err != nil {
+		b.Fatalf("build helper: %v\n%s", err, out)
+	}
+	jailer := "../vmm-jailer/vmm-jailer"
+	if _, err := os.Stat(jailer); os.IsNotExist(err) {
+		jailer = compileJailer(b, `#include "main.c"`)
+	}
+	for _, tc := range []struct {
+		name, path string
+		args       []string
+	}{{"Go", helper, []string{"jail"}}, {"C", jailer, nil}} {
+		b.Run(tc.name, func(b *testing.B) {
+			for b.Loop() {
+				err := exec.Command(tc.path, tc.args...).Run()
+				if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 {
+					b.Fatalf("unexpected startup result: %v", err)
+				}
+			}
+		})
+	}
+}

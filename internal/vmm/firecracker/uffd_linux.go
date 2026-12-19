@@ -482,13 +482,13 @@ type UFFDHandler struct {
 	stats       uffdCounters
 	ready, done chan struct{}
 	closing     atomic.Bool
-	stopOnce    sync.Once
-	eventFD     int
+	id          uint64
+	poller      *uffdPoller
 	err         error // published by closing done
 
-	// Serialize post-spawn epoll registration with descriptor teardown.
+	// Serialize post-spawn registration with teardown, without holding the
+	// shard lock while checking the process identity in /proc.
 	watchMu sync.Mutex
-	epollFD int
 	pidFD   int
 	process RunIdentity
 }
@@ -506,6 +506,12 @@ func WithUFFDHandshakeTimeout(d time.Duration) UFFDOption {
 // WithUFFDProcess watches a VMM whose identity is known before listen.
 func WithUFFDProcess(run RunIdentity) UFFDOption {
 	return func(h *UFFDHandler) { h.process = run }
+}
+
+// WithUFFDPidFD stops the handler when the VM exits, even during the
+// handshake. NewUFFDHandler duplicates the descriptor; the caller retains it.
+func WithUFFDPidFD(pidfd int) UFFDOption {
+	return func(h *UFFDHandler) { h.pidFD = pidfd }
 }
 
 func withUFFDOps(ops uffdOps) UFFDOption {
@@ -534,28 +540,15 @@ func (h *UFFDHandler) Err() error {
 	}
 }
 
-// A distinct epoll tag lets the loop recognize an exit without reading
-// pidFD concurrently with a post-spawn WatchProcess.
-const uffdProcessExit = -1
-
-// WatchProcess pins the thread group before checking start ticks. A missing
-// or replaced process is a normal exit, not a pager failure.
-func (h *UFFDHandler) WatchProcess(run RunIdentity) error {
-	h.watchMu.Lock()
-	defer h.watchMu.Unlock()
-	if h.closing.Load() {
-		return nil // Done/Err publish the terminal result
-	}
-	if h.pidFD >= 0 || run.PID <= 0 {
-		return errors.New("invalid or duplicate UFFD process watch")
-	}
+// Pin the thread group before checking start ticks. A missing or replaced
+// process is a normal exit (-1, nil), not a pager failure.
+func openUFFDProcess(run RunIdentity) (int, error) {
 	fd, err := unix.PidfdOpen(run.PID, 0)
 	if errors.Is(err, unix.ESRCH) {
-		h.stop()
-		return nil
+		return -1, nil
 	}
 	if err != nil {
-		return err
+		return -1, err
 	}
 	var exited bool
 	if run.StartTicks != 0 {
@@ -566,14 +559,33 @@ func (h *UFFDHandler) WatchProcess(run RunIdentity) error {
 	} else {
 		exited, err = pollGroupExit(fd, 0)
 	}
-	if err == nil && !exited {
-		err = unix.EpollCtl(h.epollFD, unix.EPOLL_CTL_ADD, fd, &unix.EpollEvent{Fd: uffdProcessExit, Events: unix.EPOLLIN})
-	}
 	if err != nil || exited {
 		unix.Close(fd)
-		if err == nil {
-			h.stop()
-		}
+		return -1, err
+	}
+	return fd, nil
+}
+
+// WatchProcess attaches the VMM returned by the helper to this session.
+func (h *UFFDHandler) WatchProcess(run RunIdentity) error {
+	h.watchMu.Lock()
+	defer h.watchMu.Unlock()
+	if h.closing.Load() {
+		return nil // Done/Err publish the terminal result
+	}
+	if h.pidFD >= 0 || run.PID <= 0 {
+		return errors.New("invalid or duplicate UFFD process watch")
+	}
+	fd, err := openUFFDProcess(run)
+	if err != nil {
+		return err
+	}
+	if fd < 0 {
+		h.stop()
+		return nil
+	}
+	if err := h.poller.watch(fd, h.id<<1|1); err != nil {
+		unix.Close(fd)
 		return err
 	}
 	h.pidFD, h.process = fd, run
@@ -589,16 +601,15 @@ func (h *UFFDHandler) ActiveFor(run RunIdentity) bool {
 }
 
 func (h *UFFDHandler) stop() {
-	h.stopOnce.Do(func() {
-		h.closing.Store(true)
-		var one [8]byte
-		binary.NativeEndian.PutUint64(one[:], 1)
-		for {
-			if _, err := unix.Write(h.eventFD, one[:]); err != unix.EINTR {
-				break // EAGAIN also means the eventfd is already readable
-			}
+	if !h.closing.Swap(true) {
+		p := h.poller
+		p.mu.Lock()
+		if l := p.sessions[h.id]; l != nil {
+			p.waiting[l] = struct{}{}
+			p.signal()
 		}
-	})
+		p.mu.Unlock()
+	}
 }
 
 func (h *UFFDHandler) Close() error {
@@ -607,15 +618,145 @@ func (h *UFFDHandler) Close() error {
 	return h.err
 }
 
-// Keep the backing and paging state off the public handle so a dead VM
-// cannot retain its overlay.
-type uffdLoop struct {
+var (
+	uffdPollerPool = make([]uffdPoller, min(max(runtime.NumCPU(), 2), 8))
+	uffdNextID     atomic.Uint64
+	errUFFDStopped = errors.New("UFFD stopped")
+	errUFFDRetry   = errors.New("retry UFFD ioctl")
+)
+
+// Each slot lives only while it has sessions. mu serializes registration,
+// cancellation and last-user teardown, never backing I/O or fault handling.
+type uffdPoller struct {
+	mu              sync.Mutex
+	epollFD, wakeFD int
+	sessions        map[uint64]*uffdSession
+	waiting         map[*uffdSession]struct{} // handshakes and pending closes
+	retries         map[*uffdSession]struct{} // poller only
+}
+
+func uffdActivePollerShards() int {
+	active := 0
+	for i := range uffdPollerPool {
+		p := &uffdPollerPool[i]
+		p.mu.Lock()
+		if len(p.sessions) != 0 {
+			active++
+		}
+		p.mu.Unlock()
+	}
+	return active
+}
+
+// epoll data is a lifetime token, not an fd number. An event already copied
+// into a batch cannot address a new session after close and fd reuse. Zero
+// denotes the wake fd; the low bit distinguishes the optional process watch.
+func (p *uffdPoller) watch(fd int, token uint64) error {
+	return unix.EpollCtl(p.epollFD, unix.EPOLL_CTL_ADD, fd, &unix.EpollEvent{
+		Events: unix.EPOLLIN, Fd: int32(token), Pad: int32(token >> 32),
+	})
+}
+
+func (p *uffdPoller) unwatch(fd int) {
+	// Explicitly delete before close: the sender can still hold another
+	// reference to the same open file description.
+	_ = unix.EpollCtl(p.epollFD, unix.EPOLL_CTL_DEL, fd, nil)
+}
+
+func (p *uffdPoller) signal() {
+	var one [8]byte
+	binary.NativeEndian.PutUint64(one[:], 1)
+	for {
+		if _, err := unix.Write(p.wakeFD, one[:]); err != unix.EINTR {
+			return // EAGAIN also means the eventfd is already readable
+		}
+	}
+}
+
+func (p *uffdPoller) start() error {
+	var err error
+	p.epollFD, err = unix.EpollCreate1(unix.EPOLL_CLOEXEC)
+	if err != nil {
+		return err
+	}
+	p.wakeFD, err = unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
+	if err != nil {
+		unix.Close(p.epollFD)
+		return err
+	}
+	if err = p.watch(p.wakeFD, 0); err != nil {
+		p.stop()
+		return err
+	}
+	p.sessions = make(map[uint64]*uffdSession)
+	p.waiting = make(map[*uffdSession]struct{})
+	p.retries = make(map[*uffdSession]struct{})
+	return nil
+}
+
+func (p *uffdPoller) stop() {
+	unix.Close(p.wakeFD)
+	unix.Close(p.epollFD)
+	p.sessions, p.waiting, p.retries = nil, nil, nil
+}
+
+func (p *uffdPoller) register(l *uffdSession) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	first := len(p.sessions) == 0
+	if first {
+		if err := p.start(); err != nil {
+			return err
+		}
+	}
+	err := p.watch(l.fd, l.id<<1)
+	if err == nil && l.pidFD >= 0 {
+		if err = p.watch(l.pidFD, l.id<<1|1); err != nil {
+			p.unwatch(l.fd)
+		}
+	}
+	if err != nil {
+		if first {
+			p.stop()
+		}
+		return err
+	}
+	l.deadline = time.Now().Add(l.timeout)
+	p.sessions[l.id] = l
+	p.waiting[l] = struct{}{}
+	if first {
+		go p.run()
+	} else {
+		p.signal() // the new handler may have an earlier deadline
+	}
+	return nil
+}
+
+type uffdPhase uint8
+
+const (
+	uffdPhaseListen uffdPhase = iota
+	uffdPhaseHandshake
+	uffdPhaseServing
+	uffdPhaseClosed
+)
+
+// Only the poller touches a session after registration. The public handle
+// doesn't retain the backing, partial mapping or paging buffers after exit.
+type uffdSession struct {
 	*UFFDHandler
-	backing                  UFFDBacking
-	socket                   os.FileInfo
-	listenFD, connFD, uffdFD int
-	regions                  []uffdRegion
-	scratch                  []byte
+	backing  UFFDBacking
+	socket   os.FileInfo
+	phase    uffdPhase
+	fd       int // listener, then accepted connection, then userfaultfd
+	received int // SCM_RIGHTS pending a complete mapping
+	deadline time.Time
+	partial  []byte
+	regions  []uffdRegion
+	scratch  []byte
+	messages [16]uffdMsg
+	pending  []uffdMsg
+	retry    uffdRetry
 }
 
 // NewUFFDHandler takes ownership of backing on success. The caller must
@@ -625,26 +766,44 @@ func NewUFFDHandler(sockPath string, backing UFFDBacking, opts ...UFFDOption) (*
 		return nil, errors.New("invalid UFFD socket path or backing")
 	}
 	h := &UFFDHandler{path: sockPath, prefetch: 64 << 10, timeout: 15 * time.Second, ops: linuxUFFDOps{},
-		ready: make(chan struct{}), done: make(chan struct{}), eventFD: -1, epollFD: -1, pidFD: -1}
+		ready: make(chan struct{}), done: make(chan struct{}), pidFD: -1}
 	for _, opt := range opts {
 		opt(h)
 	}
-	l := &uffdLoop{UFFDHandler: h, backing: backing, listenFD: -1, connFD: -1, uffdFD: -1}
+	if h.process.PID != 0 {
+		if h.pidFD >= 0 {
+			return nil, errors.New("duplicate UFFD process watch")
+		}
+		fd, err := openUFFDProcess(h.process)
+		if err != nil {
+			return nil, err
+		}
+		h.pidFD = fd
+		if fd < 0 {
+			h.closing.Store(true) // register already queues the session for the poller
+		}
+	} else if h.pidFD >= 0 {
+		fd, err := unix.FcntlInt(uintptr(h.pidFD), unix.F_DUPFD_CLOEXEC, 0)
+		if err != nil {
+			return nil, err
+		}
+		h.pidFD = fd
+	}
+	l := &uffdSession{UFFDHandler: h, backing: backing, fd: -1, received: -1}
 	if err := l.listen(); err != nil {
 		return nil, errors.Join(err, l.cleanup())
 	}
-	if h.process.PID != 0 {
-		if err := h.WatchProcess(h.process); err != nil {
-			return nil, errors.Join(err, l.cleanup())
-		}
+	h.id = uffdNextID.Add(1)
+	h.poller = &uffdPollerPool[h.id%uint64(len(uffdPollerPool))]
+	if err := h.poller.register(l); err != nil {
+		return nil, errors.Join(err, l.cleanup())
 	}
-	go l.run()
 	return h, nil
 }
 
-func (l *uffdLoop) listen() error {
+func (l *uffdSession) listen() error {
 	var err error
-	l.listenFD, err = unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	l.fd, err = unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return err
 	}
@@ -656,7 +815,7 @@ func (l *uffdLoop) listen() error {
 	}
 	defer unix.Close(dir)
 	path := fmt.Sprintf("/proc/self/fd/%d/%s", dir, filepath.Base(l.path))
-	if err = unix.Bind(l.listenFD, &unix.SockaddrUnix{Name: path}); err != nil {
+	if err = unix.Bind(l.fd, &unix.SockaddrUnix{Name: path}); err != nil {
 		return err
 	}
 	l.socket, err = os.Lstat(path)
@@ -666,36 +825,16 @@ func (l *uffdLoop) listen() error {
 	if err = os.Chmod(path, 0600); err != nil {
 		return err
 	}
-	if err = unix.Listen(l.listenFD, 1); err != nil {
-		return err
-	}
-	l.eventFD, err = unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
-	if err != nil {
-		return err
-	}
-	l.epollFD, err = unix.EpollCreate1(unix.EPOLL_CLOEXEC)
-	if err != nil {
-		return err
-	}
-	if err = l.watch(l.eventFD); err != nil {
-		return err
-	}
-	return l.watch(l.listenFD)
+	return unix.Listen(l.fd, 1)
 }
 
-func (l *uffdLoop) watch(fd int) error {
-	return unix.EpollCtl(l.epollFD, unix.EPOLL_CTL_ADD, fd, &unix.EpollEvent{Fd: int32(fd), Events: unix.EPOLLIN})
-}
-
-func (l *uffdLoop) cleanup() error {
+func (l *uffdSession) cleanup() error {
 	var err error
-	l.watchMu.Lock()
-	for _, fd := range [...]int{l.uffdFD, l.connFD, l.listenFD, l.pidFD, l.epollFD, l.eventFD} {
+	for _, fd := range [...]int{l.fd, l.received, l.pidFD} {
 		if fd >= 0 {
 			err = errors.Join(err, unix.Close(fd))
 		}
 	}
-	l.watchMu.Unlock()
 	if l.socket != nil {
 		st, e := os.Lstat(l.path)
 		if e == nil && os.SameFile(st, l.socket) {
@@ -708,115 +847,192 @@ func (l *uffdLoop) cleanup() error {
 	return err
 }
 
-var errUFFDStopped = errors.New("UFFD stopped")
-
-func (l *uffdLoop) run() {
-	var err error
-	defer func() {
-		// Synchronize with any eventfd writer before closing the descriptor:
-		// a subsequent Close must never write to a recycled fd number.
-		l.stopOnce.Do(func() { l.closing.Store(true) })
-		if err == errUFFDStopped {
-			err = nil
-		}
-		l.err = errors.Join(err, l.cleanup(), l.backing.Close())
-		if l.err != nil {
-			l.stats.errors.Add(1)
-		}
-		close(l.done)
-		select {
-		case <-l.ready:
-		default:
-			close(l.ready)
-		}
-	}()
-	if err = l.handshake(time.Now().Add(l.timeout)); err != nil {
-		return
+// The last completion closes both shard descriptors before publishing done.
+// Once it returns true the old poller must exit without touching the slot:
+// another registration can already be running a new generation.
+func (p *uffdPoller) finish(l *uffdSession, err error) bool {
+	l.closing.Store(true)
+	p.unwatch(l.fd)
+	// Drain any WatchProcess that saw the session open. No later watch can
+	// install a pidfd, so cleanup and last-user shard teardown are now safe.
+	l.watchMu.Lock()
+	if l.pidFD >= 0 {
+		p.unwatch(l.pidFD)
 	}
-	close(l.ready)
-	for {
-		var events uint32
-		events, err = l.wait(time.Time{})
-		if err != nil {
-			return
-		}
-		if events&unix.EPOLLIN != 0 {
-			if err = l.drain(); err != nil {
-				return
-			}
-		}
-		if events&(unix.EPOLLHUP|unix.EPOLLERR) != 0 {
-			return
-		}
+	l.watchMu.Unlock()
+	delete(p.retries, l)
+	if err == errUFFDStopped {
+		err = nil
 	}
+	l.err = errors.Join(err, l.cleanup(), l.backing.Close())
+	if l.err != nil {
+		l.stats.errors.Add(1)
+	}
+	ready := l.phase == uffdPhaseServing
+	l.phase = uffdPhaseClosed
+	p.mu.Lock()
+	delete(p.waiting, l)
+	delete(p.sessions, l.id)
+	last := len(p.sessions) == 0
+	if last {
+		p.stop()
+	}
+	p.mu.Unlock()
+	close(l.done)
+	if !ready {
+		close(l.ready)
+	}
+	return last
 }
 
-// Each phase watches one input, the cancellation eventfd and an optional
-// pidfd. Give exit priority even if an input is also ready.
-func (l *uffdLoop) wait(deadline time.Time) (uint32, error) {
-	var events [3]unix.EpollEvent
-	for !l.closing.Load() {
-		ms := -1
-		if !deadline.IsZero() {
-			left := time.Until(deadline)
-			if left <= 0 {
-				return 0, fmt.Errorf("UFFD handshake: %w", os.ErrDeadlineExceeded)
-			}
-			ms = int(min(left.Milliseconds()+1, math.MaxInt32))
+// Established VMs don't participate in deadline scans. The original
+// deadline spans both accept and all fragments of the stream handshake.
+func (p *uffdPoller) next() (int, *uffdSession) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ms := -1
+	for l := range p.waiting {
+		left := time.Until(l.deadline)
+		if l.closing.Load() || left <= 0 {
+			return 0, l
 		}
-		n, err := unix.EpollWait(l.epollFD, events[:], ms)
+		wait := int(min((left-1).Milliseconds()+1, math.MaxInt32))
+		if ms < 0 || wait < ms {
+			ms = wait
+		}
+	}
+	return ms, nil
+}
+
+func (l *uffdSession) stopReason() error {
+	if l.closing.Load() {
+		return errUFFDStopped
+	}
+	return fmt.Errorf("UFFD handshake: %w", os.ErrDeadlineExceeded)
+}
+
+func (p *uffdPoller) run() {
+	var events [64]unix.EpollEvent
+	var mapping [64<<10 + 1]byte
+	for {
+		ms, expired := p.next()
+		if expired != nil {
+			if p.finish(expired, expired.stopReason()) {
+				return
+			}
+			continue
+		}
+		if len(p.retries) != 0 {
+			ms = 0 // service other VMs between attempts, even on persistent EAGAIN
+		}
+		n, err := unix.EpollWait(p.epollFD, events[:], ms)
 		if err == unix.EINTR {
 			continue
 		}
 		if err != nil {
-			return 0, err
-		}
-		for _, e := range events[:n] {
-			if e.Fd == uffdProcessExit || int(e.Fd) == l.eventFD || l.closing.Load() {
-				return 0, errUFFDStopped
+			// Failure of the shared wait affects every registered descriptor.
+			for {
+				p.mu.Lock()
+				var failed *uffdSession
+				for _, failed = range p.sessions {
+					break
+				}
+				p.mu.Unlock()
+				if p.finish(failed, err) {
+					return
+				}
 			}
 		}
-		if n > 0 {
-			return events[0].Events, nil
+		// Process exits take priority over input from the same batch. A
+		// queued fault from a dead VM must not trigger a supervisor fence.
+		exits := 0
+		for i, event := range events[:n] {
+			if event.Fd&1 != 0 {
+				events[i], events[exits] = events[exits], event
+				exits++
+			}
+		}
+		for _, event := range events[:n] {
+			token := uint64(uint32(event.Fd)) | uint64(uint32(event.Pad))<<32
+			if token == 0 {
+				var buf [8]byte
+				_, _ = unix.Read(p.wakeFD, buf[:])
+				continue
+			}
+			p.mu.Lock()
+			l := p.sessions[token>>1]
+			p.mu.Unlock()
+			if l == nil {
+				continue // stale event for a completed session
+			}
+			switch {
+			case token&1 != 0 || l.closing.Load():
+				err = errUFFDStopped
+			case l.phase != uffdPhaseServing && time.Until(l.deadline) <= 0:
+				err = l.stopReason()
+			case l.retry.length != 0:
+				continue // resume the pending batch below before reading more
+			default:
+				err = l.handle(event.Events, mapping[:])
+			}
+			if err == errUFFDRetry {
+				p.retries[l] = struct{}{}
+			} else if err != nil && p.finish(l, err) {
+				return
+			}
+		}
+		for l := range p.retries {
+			err := l.drain()
+			if err == errUFFDRetry {
+				continue
+			}
+			delete(p.retries, l)
+			if err != nil && p.finish(l, err) {
+				return
+			}
 		}
 	}
-	return 0, errUFFDStopped
 }
 
-func (l *uffdLoop) handshake(deadline time.Time) error {
-	for {
-		if _, err := l.wait(deadline); err != nil {
-			return err
-		}
-		fd, _, err := unix.Accept4(l.listenFD, unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC)
+func (l *uffdSession) advance(fd int, phase uffdPhase) error {
+	l.poller.unwatch(l.fd)
+	unix.Close(l.fd)
+	l.fd = fd
+	if err := l.poller.watch(fd, l.id<<1); err != nil {
+		return err
+	}
+	l.phase = phase
+	return nil
+}
+
+func (l *uffdSession) handle(events uint32, buf []byte) error {
+	switch l.phase {
+	case uffdPhaseListen:
+		fd, _, err := unix.Accept4(l.fd, unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC)
 		if err == unix.EINTR || err == unix.EAGAIN {
-			continue
+			return nil
 		}
 		if err != nil {
 			return err
 		}
-		l.connFD = fd
-		unix.Close(l.listenFD) // closing the last reference removes it from epoll
-		l.listenFD = -1
-		break
+		return l.advance(fd, uffdPhaseHandshake)
+	case uffdPhaseHandshake:
+		return l.receiveMappings(buf)
+	case uffdPhaseServing:
+		// Level-triggered input is handled one batch at a time. In particular,
+		// don't discard unread messages when HUP arrives together with IN.
+		if events&unix.EPOLLIN != 0 {
+			return l.drain()
+		}
+		return errUFFDStopped
+	default:
+		panic("event for closed UFFD session")
 	}
-	if err := l.watch(l.connFD); err != nil {
-		return err
-	}
-	if err := l.receiveMappings(deadline); err != nil {
-		return err
-	}
-	unix.Close(l.connFD)
-	l.connFD = -1
-	if err := unix.SetNonblock(l.uffdFD, true); err != nil {
-		return err
-	}
-	return l.watch(l.uffdFD)
 }
 
 // Account for every installed descriptor even on truncation or malformed
 // input. MSG_CMSG_CLOEXEC prevents inheritance between recvmsg and validation.
-func (l *uffdLoop) receiveRights(oob []byte) error {
+func (l *uffdSession) receiveRights(oob []byte) error {
 	messages, err := unix.ParseSocketControlMessage(oob)
 	if err != nil {
 		return err
@@ -828,68 +1044,102 @@ func (l *uffdLoop) receiveRights(oob []byte) error {
 			continue
 		}
 		for _, fd := range fds {
-			if l.uffdFD >= 0 {
+			if l.received >= 0 {
 				unix.Close(fd)
 				err = errors.New("multiple UFFD descriptors")
 			} else {
-				l.uffdFD = fd
+				l.received = fd
 			}
 		}
 	}
-	if l.uffdFD < 0 {
+	if l.received < 0 {
 		return errors.New("missing UFFD descriptor")
 	}
 	return err
 }
 
-func (l *uffdLoop) receiveMappings(deadline time.Time) error {
-	const limit = 64 << 10
-	buf, oob := make([]byte, limit+1), make([]byte, unix.CmsgSpace(4*2))
-	used := 0
-	for {
-		if _, err := l.wait(deadline); err != nil {
-			return err
-		}
-		n, oobn, flags, _, err := unix.Recvmsg(l.connFD, buf[used:], oob, unix.MSG_CMSG_CLOEXEC)
-		if err == unix.EAGAIN || err == unix.EINTR {
-			continue
+func (l *uffdSession) receiveMappings(buf []byte) error {
+	var oob [32]byte
+	n, oobn, flags, _, err := unix.Recvmsg(l.fd, buf[len(l.partial):], oob[:], unix.MSG_CMSG_CLOEXEC)
+	if err == unix.EAGAIN || err == unix.EINTR {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err = l.receiveRights(oob[:oobn]); err != nil {
+		return err
+	}
+	used := len(l.partial) + n
+	if n == 0 || used == len(buf) || flags&(unix.MSG_TRUNC|unix.MSG_CTRUNC) != 0 {
+		return errors.New("truncated or oversized UFFD handshake")
+	}
+	// Borrow the shard buffer for the common single-recvmsg case.
+	copy(buf, l.partial)
+	var mappings []UFFDMemoryMapping
+	dec := json.NewDecoder(bytes.NewReader(buf[:used]))
+	err = dec.Decode(&mappings)
+	if err == io.ErrUnexpectedEOF || err == io.EOF {
+		l.partial = append(l.partial, buf[len(l.partial):used]...)
+		return nil
+	}
+	if err != nil || len(bytes.TrimSpace(buf[dec.InputOffset():used])) != 0 {
+		return errors.New("invalid UFFD mapping JSON")
+	}
+	l.partial = nil
+	l.regions, err = uffdRegions(mappings, l.backing.Size())
+	if err != nil {
+		return err
+	}
+	if err := unix.SetNonblock(l.received, true); err != nil {
+		return err
+	}
+	fd := l.received
+	l.received = -1
+	if err := l.advance(fd, uffdPhaseServing); err != nil {
+		return err
+	}
+	p := l.poller
+	p.mu.Lock()
+	if !l.closing.Load() {
+		delete(p.waiting, l)
+	}
+	p.mu.Unlock()
+	close(l.ready)
+	return nil
+}
+
+// Suspend an ioctl with no progress rather than spinning on one VM. Keep
+// its exact suffix and the rest of this read in order until it completes.
+type uffdRetry struct {
+	region       *uffdRegion // nil for WAKE
+	idx, addr    uint64
+	length, done int64
+	zero         bool
+}
+
+func (l *uffdSession) drain() error {
+	if l.closing.Load() {
+		return errUFFDStopped
+	}
+	if r := l.retry; r.length != 0 {
+		var err error
+		if r.region == nil {
+			err = l.wake(r.addr, uint64(r.length))
+		} else {
+			err = l.populate(r.region, r.idx, r.addr, r.length, r.zero, r.done)
 		}
 		if err != nil {
 			return err
 		}
-		if err = l.receiveRights(oob[:oobn]); err != nil {
-			return err
-		}
-		used += n
-		if n == 0 || used > limit || flags&(unix.MSG_TRUNC|unix.MSG_CTRUNC) != 0 {
-			return errors.New("truncated or oversized UFFD handshake")
-		}
-		var mappings []UFFDMemoryMapping
-		dec := json.NewDecoder(bytes.NewReader(buf[:used]))
-		err = dec.Decode(&mappings)
-		if err == io.ErrUnexpectedEOF || err == io.EOF {
-			continue // SOCK_STREAM can split a single sendmsg across reads
-		}
-		if err != nil || len(bytes.TrimSpace(buf[dec.InputOffset():used])) != 0 {
-			return errors.New("invalid UFFD mapping JSON")
-		}
-		l.regions, err = uffdRegions(mappings, l.backing.Size())
-		return err
-	}
-}
-
-func (l *uffdLoop) drain() error {
-	var messages [16]uffdMsg
-	buf := unsafe.Slice((*byte)(unsafe.Pointer(&messages[0])), unsafe.Sizeof(messages))
-	for !l.closing.Load() {
-		n, err := unix.Read(l.uffdFD, buf)
-		switch err {
-		case unix.EINTR:
-			continue
-		case unix.EAGAIN:
+		l.retry = uffdRetry{}
+	} else {
+		buf := unsafe.Slice((*byte)(unsafe.Pointer(&l.messages[0])), unsafe.Sizeof(l.messages))
+		n, err := unix.Read(l.fd, buf)
+		if err == unix.EINTR || err == unix.EAGAIN {
 			return nil
-		case nil:
-		default:
+		}
+		if err != nil {
 			return err
 		}
 		if n == 0 {
@@ -899,26 +1149,29 @@ func (l *uffdLoop) drain() error {
 		if n%msgSize != 0 {
 			return errors.New("short UFFD event")
 		}
-		for _, msg := range messages[:n/msgSize] {
-			switch msg.event {
-			case UFFD_EVENT_PAGEFAULT:
-				l.stats.faults.Add(1)
-				if err := l.fault(msg.pagefaultAddress()); err != nil {
-					return err
-				}
-			case UFFD_EVENT_REMOVE, UFFD_EVENT_UNMAP:
-				for i := range l.regions {
-					l.regions[i].invalidate(msg.removeRange())
-				}
-			default:
-				return fmt.Errorf("unsupported UFFD event %#x", msg.event)
+		l.pending = l.messages[:n/msgSize]
+	}
+	for len(l.pending) > 0 && !l.closing.Load() {
+		msg := l.pending[0]
+		l.pending = l.pending[1:]
+		switch msg.event {
+		case UFFD_EVENT_PAGEFAULT:
+			l.stats.faults.Add(1)
+			if err := l.fault(msg.pagefaultAddress()); err != nil {
+				return err
 			}
+		case UFFD_EVENT_REMOVE, UFFD_EVENT_UNMAP:
+			for i := range l.regions {
+				l.regions[i].invalidate(msg.removeRange())
+			}
+		default:
+			return fmt.Errorf("unsupported UFFD event %#x", msg.event)
 		}
 	}
-	return errUFFDStopped
+	return nil
 }
 
-func (l *uffdLoop) buffer(n int64) []byte {
+func (l *uffdSession) buffer(n int64) []byte {
 	if int64(len(l.scratch)) < n {
 		// UFFDIO_COPY needs a host-page aligned source, even for huge guests.
 		align := os.Getpagesize()
@@ -929,7 +1182,7 @@ func (l *uffdLoop) buffer(n int64) []byte {
 	return l.scratch[:n]
 }
 
-func (l *uffdLoop) fault(addr uint64) error {
+func (l *uffdSession) fault(addr uint64) error {
 	i := sort.Search(len(l.regions), func(i int) bool { return l.regions[i].end > addr })
 	if i == len(l.regions) || addr < l.regions[i].base {
 		return fmt.Errorf("UFFD fault outside mappings: %#x", addr)
@@ -961,36 +1214,33 @@ func (l *uffdLoop) fault(addr uint64) error {
 		}
 		n, zero = uffdPageRun(buf, int64(page))
 	}
-	return l.populate(r, idx, addr, n, zero)
+	return l.populate(r, idx, addr, n, zero, 0)
 }
 
-func (l *uffdLoop) wake(addr, page uint64) error {
-	for !l.closing.Load() {
-		err := l.ops.wake(l.uffdFD, addr, page)
-		switch err {
-		case unix.EINTR, unix.EAGAIN:
-			continue
-		case unix.ESRCH, unix.EBADF:
-			return errUFFDStopped
-		default:
-			return err
-		}
+func (l *uffdSession) wake(addr, page uint64) error {
+	err := l.ops.wake(l.fd, addr, page)
+	switch err {
+	case unix.EINTR, unix.EAGAIN:
+		l.retry = uffdRetry{addr: addr, length: int64(page)}
+		return errUFFDRetry
+	case unix.ESRCH, unix.EBADF:
+		return errUFFDStopped
+	default:
+		return err
 	}
-	return errUFFDStopped
 }
 
-func (l *uffdLoop) populate(r *uffdRegion, idx, addr uint64, length int64, zero bool) error {
+func (l *uffdSession) populate(r *uffdRegion, idx, addr uint64, length int64, zero bool, done int64) error {
 	page := int64(r.pageSize)
-	var done int64
 	for !l.closing.Load() {
 		var count int64
 		var err error
 		if zero {
 			l.stats.zeroIoctls.Add(1)
-			count, err = l.ops.zero(l.uffdFD, addr+uint64(done), uint64(length-done))
+			count, err = l.ops.zero(l.fd, addr+uint64(done), uint64(length-done))
 		} else {
 			l.stats.copyIoctls.Add(1)
-			count, err = l.ops.copy(l.uffdFD, addr+uint64(done), l.scratch[done:length])
+			count, err = l.ops.copy(l.fd, addr+uint64(done), l.scratch[done:length])
 		}
 		// The kernel can report a completed prefix alongside errno. Never
 		// mark the rest of the speculative window as resident.
@@ -1020,6 +1270,10 @@ func (l *uffdLoop) populate(r *uffdRegion, idx, addr uint64, length int64, zero 
 			}
 		case unix.EINTR, unix.EAGAIN:
 			// Retry only the suffix; a short copy normally returns EAGAIN.
+			if count <= 0 {
+				l.retry = uffdRetry{r, idx, addr, length, done, zero}
+				return errUFFDRetry
+			}
 		case unix.EEXIST:
 			l.stats.eexistCount.Add(1)
 			if done != 0 {
