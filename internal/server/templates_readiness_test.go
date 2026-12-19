@@ -222,17 +222,27 @@ func TestOnlineTemplateInstalledButUnpublished(t *testing.T) {
 	}
 }
 
+type generationAttempts struct {
+	mu      sync.Mutex
+	nodeIDs []string
+}
+
 type generationCreateService struct {
 	nodeagent.Service
-	calls *atomic.Int32
-	want  string
+	attempts *generationAttempts
+	nodeID   string
+	want     string
 }
 
 func (s generationCreateService) Create(ctx context.Context, req nodeagent.CreateRequest) (core.Instance, error) {
+	s.attempts.mu.Lock()
+	first := len(s.attempts.nodeIDs) == 0
+	s.attempts.nodeIDs = append(s.attempts.nodeIDs, s.nodeID)
+	s.attempts.mu.Unlock()
 	if req.TemplateManifestSHA256 != s.want {
 		return core.Instance{}, errors.New("wrong generation pin")
 	}
-	if s.calls.Add(1) == 1 {
+	if first {
 		return core.Instance{}, &nodeagent.Error{Code: "template_manifest_mismatch", Cleaned: true}
 	}
 	return s.Service.Create(ctx, req)
@@ -261,18 +271,65 @@ func TestOnlineTemplateReadOnlyReplicaAndGenerationRetry(t *testing.T) {
 			peer.app.router.mu.Unlock()
 			peer.request(peer.public, "POST", "/sandboxes", `{"templateID":"base"}`, nil, 409)
 		}
-		var calls atomic.Int32
+		var attempts generationAttempts
+		var owners []string
 		for _, n := range peer.app.router.nodes() {
-			n.service = generationCreateService{n.service, &calls, status["manifestSHA256"].(string)}
+			owners = append(owners, n.config.ID)
+			n.service = generationCreateService{Service: n.service, attempts: &attempts, nodeID: n.config.ID, want: status["manifestSHA256"].(string)}
 		}
 		want := 409
 		if count == 2 {
 			want = 201
 		}
 		peer.request(peer.public, "POST", "/v2/sandboxes", `{"templateID":"py"}`, nil, want)
-		if int(calls.Load()) != count {
-			t.Fatalf("generation refusal: attempted %d of %d nodes", calls.Load(), count)
+		attempts.mu.Lock()
+		got := slices.Clone(attempts.nodeIDs)
+		attempts.mu.Unlock()
+		slices.Sort(got)
+		slices.Sort(owners)
+		if len(got) != count || !slices.Equal(got, owners) {
+			t.Fatalf("generation refusal: attempted %v, want each owner once: %v", got, owners)
 		}
+	}
+}
+
+func TestOnlineTemplateReadOnlyMetadataPromotion(t *testing.T) {
+	for _, via := range []string{"static", "startup", "lookup", "list", "delete"} {
+		t.Run(via, func(t *testing.T) {
+			f := newControllerHTTPFixtureWithCapacity(t, nil, 1, 1)
+			f.request(f.public, "GET", "/v2/templates", "", nil, 200)
+			if via != "static" {
+				rec := templatebuild.BuildRecord{BuildID: "build-1", Spec: templatebuild.BuildSpec{TemplateID: "test", Alias: "reserved"}, CreatedAt: time.Now(), UpdatedAt: time.Now()}
+				if err := f.app.policy.db.ReserveTemplate(t.Context(), rec); err != nil {
+					t.Fatal(err)
+				}
+				switch via {
+				case "startup":
+					restartIntentController(t, f, f.app.cfg)
+				case "lookup":
+					f.create(409)
+				case "list":
+					f.request(f.public, "GET", "/templates/aliases/test", "", nil, 404)
+				case "delete":
+					got := f.request(f.public, "DELETE", "/templates/test", "", nil, 501)
+					if got["message"] != templatebuild.ErrDisabled.Error() {
+						t.Fatalf("managed reservation mistaken for static: %v", got)
+					}
+				}
+			}
+			if err := f.app.policy.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if via == "static" {
+				f.request(f.public, "GET", "/v2/templates", "", nil, 200)
+				f.request(f.public, "GET", "/templates/aliases/test", "", nil, 200)
+				f.request(f.public, "DELETE", "/templates/test", "", nil, 501)
+				f.request(f.public, "POST", "/sandboxes", `{"templateID":"test","envVars":{"PRIVATE":"retained"}}`, nil, 201)
+				return
+			}
+			f.request(f.public, "GET", "/v2/templates", "", nil, 503)
+			f.create(503)
+		})
 	}
 }
 

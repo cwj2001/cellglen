@@ -17,6 +17,12 @@ func quotaTemplate(t *testing.T) (*Firecracker, TemplateConfig, fctemplate.Manif
 	f := dynamicFirecrackerFixture(t, false)
 	c := f.Config()
 	f.w.resources, _ = openDiskNumeric(t, filepath.Join(t.TempDir(), "resources"), testDiskConfig(c.Home), testDiskFrame(), Guaranteed)
+	spec, m, path := quotaTemplateSpec(t, c)
+	return f, spec, m, path
+}
+
+func quotaTemplateSpec(t *testing.T, c Config) (TemplateConfig, fctemplate.Manifest, string) {
+	t.Helper()
 	dir, m := buildFCTemplateDir(t, c.Firecracker, c.Kernel, 2, 256, 4, "envd", strings.Repeat("m", fcSparsePageSize), "state", nil)
 	makeExt4File(t, filepath.Join(dir, "rootfs.ext4"), 4<<20, 512)
 	m, err := m.Measure(dir)
@@ -25,7 +31,7 @@ func quotaTemplate(t *testing.T) (*Firecracker, TemplateConfig, fctemplate.Manif
 	identity, err := m.Identity()
 	fcMust(t, err)
 	spec := TemplateConfig{ID: "online", Dir: dir, CPUCount: 2, MemoryMB: 256, DiskSizeMB: 4}
-	return f, spec, m, filepath.Join(c.Home, "snapshots", "template-"+identity)
+	return spec, m, filepath.Join(c.Home, "snapshots", "template-"+identity)
 }
 
 func requireTemplateCache(t *testing.T, f *Firecracker, dir string, m fctemplate.Manifest, present bool) {
@@ -43,6 +49,152 @@ func requireTemplateCache(t *testing.T, f *Firecracker, dir string, m fctemplate
 	if status.CommittedCacheBytes != bytes || status.CommittedCacheInodes != DefaultTemplateCacheHostInodes {
 		t.Fatalf("cache charge = %d bytes, %d inodes, want one immutable identity", status.CommittedCacheBytes, status.CommittedCacheInodes)
 	}
+}
+
+func TestFirecrackerTemplateCacheInterruptedPublication(t *testing.T) {
+	for _, phase := range []string{"reserving", "unknown-staging", "renamed", "unknown-renamed", "committed", "corrupt", "wrong-identity"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx := t.Context()
+			c, boot := fcTemplateFixture(t, 4)
+			makeExt4File(t, filepath.Join(c.TemplateDir, "rootfs.ext4"), 4<<20, 512)
+			boot, err := boot.Measure(c.TemplateDir)
+			fcMust(t, err)
+			writeFCTemplateManifest(t, c.TemplateDir, boot)
+			spec, m, dest := quotaTemplateSpec(t, c)
+			identity, err := m.Identity()
+			fcMust(t, err)
+			bootBytes, err := fcTemplateCacheBytes(boot)
+			fcMust(t, err)
+			bytes, err := fcTemplateCacheBytes(m)
+			fcMust(t, err)
+			disk := testDiskConfig(filepath.Dir(c.Home))
+			disk.CacheBudgetBytes = bootBytes + bytes
+			disk.CacheBudgetInodes = 2 * DefaultTemplateCacheHostInodes
+			state := filepath.Join(t.TempDir(), "resources")
+			n, _ := openDiskNumeric(t, state, disk, testDiskFrame(), Guaranteed)
+			_, bootDir, err := loadFCTemplateWithQuota(c, n)
+			fcMust(t, err)
+			bootInfo, err := os.Stat(bootDir)
+			fcMust(t, err)
+			claim, err := n.ReserveCache(ctx, "template:"+identity, DiskCacheTemplate, c.Home, bytes, DefaultTemplateCacheHostInodes)
+			fcMust(t, err)
+			var published os.FileInfo
+			stage := filepath.Join(filepath.Dir(dest), ".template-interrupted")
+			switch phase {
+			case "reserving", "unknown-staging":
+				fcMust(t, os.Mkdir(stage, 0700))
+				fcMust(t, os.WriteFile(filepath.Join(stage, "snapshot.mem"), []byte("partial"), 0600))
+			default:
+				// Publish real, synced copies without settling the outstanding claim.
+				entry := fcValidatedTemplate{identity: identity, cacheDir: dest, manifest: m}
+				fcMust(t, publishFCTemplateDirWithQuota(c.Home, spec.Dir, &entry, nil))
+				published, err = os.Stat(dest)
+				fcMust(t, err)
+				switch phase {
+				case "corrupt":
+					fcMust(t, os.Remove(filepath.Join(dest, "snapshot.state")))
+				case "wrong-identity":
+					fcMust(t, os.Remove(filepath.Join(dest, "template.json")))
+					writeFCTemplateManifest(t, dest, boot)
+				case "committed":
+					fcMust(t, claim.Commit(0, 5))
+				}
+			}
+			if strings.HasPrefix(phase, "unknown-") {
+				fcMust(t, claim.MarkUnknown("interrupted"))
+			}
+			// An interrupted static registration must also be reusable before
+			// the loader tries to reserve its immutable identity.
+			bootID, err := boot.Identity()
+			fcMust(t, err)
+			fcMust(t, n.MarkCacheUnknown("template:"+bootID, c.Home, "interrupted"))
+			fcMust(t, n.Close())
+			n, _ = openDiskNumeric(t, state, disk, testDiskFrame(), Guaranteed)
+			loaded, cache, err := loadFCTemplateWithQuota(c, n)
+			fcMust(t, err)
+			info, err := os.Stat(cache)
+			fcMust(t, err)
+			if !os.SameFile(bootInfo, info) || loaded != boot {
+				t.Fatal("startup replaced the static template")
+			}
+			if _, err := os.Lstat(stage); !os.IsNotExist(err) {
+				t.Fatalf("staging survived restart: %v", err)
+			}
+			if pending, err := n.HasResponsibility(); err != nil || pending {
+				t.Fatalf("startup left unsettled quota: %v, %v", pending, err)
+			}
+			checkCharge := func(dynamic bool) {
+				t.Helper()
+				wantBytes, wantInodes := bootBytes, DefaultTemplateCacheHostInodes
+				if dynamic {
+					wantBytes += bytes
+					wantInodes += DefaultTemplateCacheHostInodes
+				}
+				if st := n.Status(); st.CommittedCacheBytes != wantBytes || st.CommittedCacheInodes != wantInodes {
+					t.Fatalf("cache charge %d/%d, want %d/%d", st.CommittedCacheBytes, st.CommittedCacheInodes, wantBytes, wantInodes)
+				}
+			}
+			reused := published != nil && phase != "corrupt" && phase != "wrong-identity"
+			checkCharge(reused)
+			if reused {
+				info, err := os.Stat(dest)
+				fcMust(t, err)
+				if !os.SameFile(published, info) {
+					t.Fatal("interrupted valid cache was replaced")
+				}
+				fcMust(t, validateFCCache(dest, m))
+			} else if _, err := os.Lstat(dest); !os.IsNotExist(err) {
+				t.Fatalf("interrupted cache not absent: %v", err)
+			}
+			f := &Firecracker{w: &Worker{config: c, resources: n}, template: cache, validatedTemplate: boot, validatedIdentity: bootID}
+			_, err = f.RegisterTemplate(ctx, spec)
+			fcMust(t, err)
+			fcMust(t, validateFCCache(dest, m))
+			checkCharge(true)
+			fcMust(t, f.UnregisterTemplate(spec.ID))
+			checkCharge(false)
+			if _, err := os.Lstat(dest); !os.IsNotExist(err) {
+				t.Fatalf("last unregister left cache: %v", err)
+			}
+			f.RetireTemplateCache(bootID)
+			fcMust(t, validateFCCache(cache, boot))
+			checkCharge(false)
+		})
+	}
+}
+
+// Force the invalid-cache branch while a durable reader still needs the
+// immutable files. The missing publication metadata must not authorize unlink.
+func recoverDependentTemplate(t *testing.T, f *Firecracker, dir string, m fctemplate.Manifest) {
+	t.Helper()
+	n := f.w.resources
+	identity, err := m.Identity()
+	fcMust(t, err)
+	fcMust(t, n.MarkCacheUnknown("template:"+identity, f.w.config.Home, "interrupted"))
+	fcMust(t, os.Remove(filepath.Join(dir, "template.json")))
+	before, err := os.Stat(filepath.Join(dir, "snapshot.mem"))
+	fcMust(t, err)
+	fcMust(t, n.Close())
+	f.w.resources, _ = openDiskNumeric(t, n.cfg.StateDir, n.cfg.Disk, testDiskFrame(), Guaranteed)
+	fcMust(t, reconcileFCTemplateCache(f.w.config.Home, nil, nil, f.w.resources))
+	after, err := os.Stat(filepath.Join(dir, "snapshot.mem"))
+	fcMust(t, err)
+	if !os.SameFile(before, after) {
+		t.Fatal("recovery replaced a live template backing")
+	}
+	requireTemplateCache(t, f, dir, m, true)
+}
+
+func TestFirecrackerTemplateRetireOfflineRegistration(t *testing.T) {
+	f, spec, m, dir := quotaTemplate(t)
+	meta, err := f.RegisterTemplate(t.Context(), spec)
+	fcMust(t, err)
+	f.RetireTemplateCache(meta.ManifestSHA256)
+	requireTemplateCache(t, f, dir, m, true)
+	// A fresh registry has no dynamic handle to unregister.
+	restarted := &Firecracker{w: f.w, templates: f.templates, templateOrder: f.templateOrder}
+	restarted.RetireTemplateCache(meta.ManifestSHA256)
+	requireTemplateCache(t, restarted, dir, m, false)
 }
 
 func TestFirecrackerDynamicTemplateCacheLastRegistrationAndReader(t *testing.T) {
@@ -164,6 +316,7 @@ func TestFirecrackerDynamicTemplateCacheRetainedByVMOrigin(t *testing.T) {
 	fcMust(t, f.writeVMOrigin(i.ID, fcVMOrigin{fcSnapshotBase: fcTemplateSnapshotBase(filepath.Base(dir), m)}))
 	fcMust(t, f.UnregisterTemplate(spec.ID))
 	requireTemplateCache(t, f, dir, m, true)
+	recoverDependentTemplate(t, f, dir, m)
 	fcMust(t, f.Remove(t.Context(), i))
 	requireTemplateCache(t, f, dir, m, false)
 }
@@ -192,6 +345,7 @@ func TestFirecrackerDynamicTemplateCacheRetainedByDiff(t *testing.T) {
 	fcMust(t, writeSynced(filepath.Join(snapshot, "complete")))
 	fcMust(t, f.UnregisterTemplate(spec.ID))
 	requireTemplateCache(t, f, dir, m, true)
+	recoverDependentTemplate(t, f, dir, m)
 	fcMust(t, meta.prove(ctx, snapshot))
 	fcMust(t, f.RemoveSnapshot(ctx, s))
 	requireTemplateCache(t, f, dir, m, false)

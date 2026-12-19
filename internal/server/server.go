@@ -39,19 +39,21 @@ var environmentKey = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,127}$`)
 // sandboxGateway receives execution and optional managed-template authority.
 // Administrative cluster policy and the database handle stay on Server.
 type sandboxGateway struct {
-	cfg              Config
-	router           *executionRouter
-	dataHandler      atomic.Pointer[datagateway.Handler]
-	checkpoints      *checkpointstore.Store
-	templateBuilds   *templatebuild.Manager
-	templateMetadata templatebuild.MetadataReader
-	bindings         map[string]core.Storage
-	secrets          *secretVault
-	apiKeyHash       [32]byte
-	prevAPIKeyHash   [32]byte
-	hasPrevAPIKey    bool
-	wakeGroup        singleflight.Group
-	wakeBaseCtx      context.Context
+	cfg                   Config
+	router                *executionRouter
+	dataHandler           atomic.Pointer[datagateway.Handler]
+	checkpoints           *checkpointstore.Store
+	templateBuilds        *templatebuild.Manager
+	templateMetadata      templatebuild.MetadataReader
+	probeTemplateMetadata templatebuild.MetadataReader
+	managedMetadataActive atomic.Bool
+	bindings              map[string]core.Storage
+	secrets               *secretVault
+	apiKeyHash            [32]byte
+	prevAPIKeyHash        [32]byte
+	hasPrevAPIKey         bool
+	wakeGroup             singleflight.Group
+	wakeBaseCtx           context.Context
 }
 type Server struct {
 	*sandboxGateway
@@ -101,7 +103,20 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.templateMetadata = s.policy.db
+	if cfg.TemplateBuild != nil && cfg.TemplateBuild.Enabled {
+		s.templateMetadata = s.policy.db
+	} else {
+		managed, err := s.policy.db.ListManagedTemplates(ctx)
+		if err != nil {
+			s.policy.Close()
+			return nil, fmt.Errorf("read managed templates: %w", err)
+		}
+		if len(managed) > 0 {
+			s.templateMetadata = s.policy.db
+		} else {
+			s.probeTemplateMetadata = s.policy.db
+		}
+	}
 	s.secrets, err = openSecretVault(ctx, cfg)
 	if err != nil {
 		s.policy.Close()

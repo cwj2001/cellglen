@@ -1,6 +1,7 @@
 package nodeagent
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -713,7 +714,11 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			return out
 		}
 		if a.active[s.ID] || a.restoreRefs[s.ID] > 0 {
-			a.queueCancellation(s.ID, "snapshot")
+			// A concurrent reproof must not turn unknown custody into a
+			// cancellation that bypasses the retirement check below.
+			if phase != "unknown" {
+				a.queueCancellation(s.ID, "snapshot")
+			}
 			a.mu.Unlock()
 			return pending()
 		}
@@ -734,10 +739,14 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 				return pending()
 			}
 		} else {
-			// Losing a template can demote an owned capture to unknown. It
-			// cannot be restored, but its exact native artifact can be retired.
-			demoted := phase == "unknown" && s.ID == q.ID && a.acceptsID(q.ID, true) && s.EngineRef == "platform-"+q.ID+":capture"
-			if phase != "ready" && phase != "removing" && phase != "cancelling" && phase != "starting" && !demoted {
+			switch phase {
+			case "ready", "removing", "cancelling", "starting":
+			case "unknown":
+				if s.ID != q.ID || !a.proveLostTemplateCaptureLocked(ctx, s) {
+					a.mu.Unlock()
+					return pending()
+				}
+			default:
 				a.mu.Unlock()
 				return pending()
 			}
@@ -1164,6 +1173,81 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 	}
 	return out
 }
+
+// Recovery uses "unknown" for every failed snapshot proof. Only a missing
+// dynamic template may be waived for retirement; the fork, optional capture
+// record and native artifact must still prove the exact same local capture.
+func (a *Agent) proveLostTemplateCaptureLocked(ctx context.Context, s core.Snapshot) bool {
+	if !a.acceptsID(s.ID, true) || s.EngineRef != "platform-"+s.ID+":capture" || s.State != "ready" {
+		return false
+	}
+	var raw, capture []byte
+	var fork forkDTO
+	err := a.journal.db.QueryRowContext(ctx, `SELECT f.payload,c.payload FROM forks f
+		LEFT JOIN checkpoint_captures c ON c.id=f.id WHERE f.id=?`, s.ID).Scan(&raw, &capture)
+	if err != nil || json.Unmarshal(raw, &fork) != nil || !a.validCapturedFork(s, fork) {
+		return false
+	}
+	source := fork.core()
+	storage, ok := a.selectedStorage(s.StorageMode, s.StorageBindingID)
+	if !ok || storage.Endpoint != s.Endpoint || storage.Bucket != s.Bucket ||
+		!restoreSourceMatchesSnapshot(s, source) || source.Owner != s.Owner || !a.acceptsID(source.ID, false) ||
+		a.staticTemplates[source.TemplateID] || a.templateReady(source.TemplateID) {
+		return false
+	}
+	if reg, known := a.dynamicTemplateDirs[source.TemplateID]; known {
+		if !a.validInstanceForTemplate(source, reg.info()) {
+			return false
+		}
+	} else {
+		// The registration itself can be lost. The journal pins the static
+		// catalog, so require an independent matching non-static source
+		// binding and an absent (not corrupt) registration in that case.
+		var exists bool
+		if a.templateStore == nil || a.journal.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM authority WHERE key=?)", templateKey+source.TemplateID).Scan(&exists) != nil || exists {
+			return false
+		}
+		parent, _, err := a.journal.instanceContext(ctx, source.ID)
+		if err != nil {
+			return false
+		}
+		parent.Ports = nil
+		parent.Egress, err = egress.StripCredentialRoutes(parent.Egress)
+		if err != nil || !sameInstanceIdentity(parent, source) {
+			return false
+		}
+	}
+	if capture != nil {
+		// In addition to the snapshot fields checked by validCapturedFork,
+		// authenticate the full captured spec against this private fork.
+		var record capturedCheckpoint
+		if json.Unmarshal(capture, &record) != nil {
+			return false
+		}
+		expected, err := a.captureRecordContext(ctx, s, &record.Evidence)
+		if err != nil {
+			return false
+		}
+		encoded, err := json.Marshal(expected)
+		if err != nil || !bytes.Equal(encoded, capture) {
+			return false
+		}
+	}
+	prove := a.prepareCheckpointProof(s)
+	if prove == nil {
+		return false
+	}
+	// Keep exclusive custody without holding the agent mutex over native I/O.
+	a.active[s.ID] = true
+	a.mu.Unlock()
+	run, cancel := context.WithTimeout(ctx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
+	proved := prove(run) && run.Err() == nil
+	cancel()
+	a.mu.Lock()
+	delete(a.active, s.ID)
+	return proved && !a.closed && !a.templateReady(source.TemplateID)
+}
+
 func (a *Agent) cancelNoEffect(id, kind, key, dg string, missing bool) response {
 	tx, err := a.journal.db.Begin()
 	if err != nil {

@@ -128,6 +128,24 @@ func (f *Firecracker) UnregisterTemplate(id string) error {
 	return nil
 }
 
+// RetireTemplateCache releases a durable registration that was never installed
+// in this worker (for example, after restarting with template sync disabled).
+// Use the normal last-reader path so static aliases, live pins and persistent
+// VM/snapshot backings have exactly the same protection as on unregister.
+func (f *Firecracker) RetireTemplateCache(identity string) {
+	if !validSHA256(identity) {
+		return
+	}
+	entry := fcValidatedTemplate{
+		identity: identity,
+		cacheDir: filepath.Join(f.w.config.Home, "snapshots", fcTemplateBasePrefix+identity),
+	}
+	f.tplMu.Lock()
+	cache := f.referenceTemplateLocked(entry)
+	f.tplMu.Unlock()
+	f.releaseTemplate(cache)
+}
+
 func (f *Firecracker) registeredTemplate(id string) (fcValidatedTemplate, bool) {
 	f.tplMu.RLock()
 	defer f.tplMu.RUnlock()

@@ -34,8 +34,8 @@ func (b *observedBundle) Read(p []byte) (int, error) {
 	return b.ReadCloser.Read(p)
 }
 
-func TestTemplateSyncQuotaBeforeExpansionAndCleanup(t *testing.T) {
-	ctx := t.Context()
+func newQuotaTemplateFixture(t *testing.T) templateSyncFixture {
+	t.Helper()
 	base := t.TempDir()
 	_, _, resources, _ := openDiskCheckpointTestAgent(t, base, 4<<20)
 	h := newHarnessConfig(t, resources, 21000, 21010)
@@ -45,6 +45,13 @@ func TestTemplateSyncQuotaBeforeExpansionAndCleanup(t *testing.T) {
 	mustOK(t, err)
 	f := templateSyncFixture{harness: h, store: store}
 	f.restart(t, nil)
+	return f
+}
+
+func TestTemplateSyncQuotaBeforeExpansionAndCleanup(t *testing.T) {
+	ctx := t.Context()
+	f := newQuotaTemplateFixture(t)
+	resources, store := f.resources, f.store
 	req := f.publish(t, "app", "first")
 	reads := 0
 	f.agent.templateStore = observedTemplateStore{store, func() {
@@ -68,7 +75,7 @@ func TestTemplateSyncQuotaBeforeExpansionAndCleanup(t *testing.T) {
 	bad := f.publish(t, "bad", "broken")
 	path := filepath.Join(f.cfg.TemplateStore.LocalDir, bad.TemplateID, bad.BuildID, "bundle.tar.zst")
 	mustOK(t, os.Truncate(path, 8))
-	_, err = f.agent.SyncTemplate(ctx, bad)
+	_, err := f.agent.SyncTemplate(ctx, bad)
 	if err == nil {
 		t.Fatal("truncated bundle installed")
 	}

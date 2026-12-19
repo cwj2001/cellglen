@@ -183,6 +183,27 @@ func transport(c TLSFiles, own, peer string) (*http.Transport, error) {
 	// Retire idle connections well before peers close them, especially for non-retryable creates.
 	return &http.Transport{TLSClientConfig: tc, Proxy: nil, ForceAttemptHTTP2: true, MaxIdleConns: 128, MaxIdleConnsPerHost: 64, IdleConnTimeout: 30 * time.Second, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 0}, nil
 }
+
+// Resolve the longest existing prefix, including dangling symlinks (which
+// fail closed), before MkdirAll can follow an alias into another authority.
+func resolveTemplatePath(path string) (string, error) {
+	parent := path
+	for {
+		_, err := os.Lstat(parent)
+		if err == nil {
+			resolved, err := filepath.EvalSymlinks(parent)
+			if err != nil {
+				return "", err
+			}
+			return filepath.Join(resolved, path[len(parent):]), nil
+		}
+		if !os.IsNotExist(err) || filepath.Dir(parent) == parent {
+			return "", err
+		}
+		parent = filepath.Dir(parent)
+	}
+}
+
 func protectedDir(dir string) error {
 	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
 		return errors.New("agent stateDir must be canonical absolute path")

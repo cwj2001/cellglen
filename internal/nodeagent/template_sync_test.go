@@ -156,7 +156,9 @@ func (f templateSyncFixture) cacheEntries(t *testing.T) []string {
 	mustOK(t, err)
 	names := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		names = append(names, entry.Name())
+		if entry.Name() != templateCacheMarker {
+			names = append(names, entry.Name())
+		}
 	}
 	return names
 }
@@ -370,23 +372,20 @@ func TestTemplateRemovalChecksForkWithoutRegistration(t *testing.T) {
 
 func TestTemplateSyncReclaimsInterruptedSources(t *testing.T) {
 	ctx := t.Context()
-	base := t.TempDir()
-	_, _, resources, _ := openDiskCheckpointTestAgent(t, base, 4<<20)
-	h := newHarnessConfig(t, resources, 21000, 21010)
-	h.cfg.TemplateCacheDir = filepath.Join(base, "cache")
-	h.cfg.TemplateStore = &templatebuild.StoreConfig{LocalDir: filepath.Join(base, "bundles")}
-	store, err := templatebuild.OpenStore(*h.cfg.TemplateStore)
-	mustOK(t, err)
-	f := templateSyncFixture{harness: h, store: store}
-	f.restart(t, nil)
+	f := newQuotaTemplateFixture(t)
+	resources, store := f.resources, f.store
 	budget := resources.Status()
-	home := h.cfg.Worker.Home
+	home := f.cfg.Worker.Home
 	// Crash after reserving the entire budget but before finishing extraction.
-	_, err = resources.ReserveCache(ctx, "tplstage-interrupted", worker.DiskCacheTemplate, home, budget.CacheBudgetBytes, budget.CacheBudgetInodes)
+	key := templateStageKeyPrefix + randomID()
+	req := f.publish(t, "partial", "broken")
+	source := templateSource{Dir: filepath.Join(f.cfg.TemplateCacheDir, "partial-"+req.ManifestSHA256[:16]), RootID: f.agent.templateCacheID, Identity: req.ManifestSHA256}
+	mustOK(t, f.agent.trackTemplateSource(ctx, key, source))
+	_, err := resources.ReserveCache(ctx, key, worker.DiskCacheTemplate, home, budget.CacheBudgetBytes, budget.CacheBudgetInodes)
 	mustOK(t, err)
-	staging, err := os.MkdirTemp(f.cfg.TemplateCacheDir, ".template-")
-	mustOK(t, err)
-	mustOK(t, os.WriteFile(filepath.Join(staging, "partial"), []byte("partial"), 0600))
+	staging := filepath.Join(f.cfg.TemplateCacheDir, key)
+	mustOK(t, os.Mkdir(staging, 0700))
+	mustOK(t, os.WriteFile(filepath.Join(staging, "snapshot.mem"), []byte("partial"), 0600))
 	if os.Geteuid() != 0 {
 		// A failed sweep must not credit any of the orphan's quota.
 		f.stop()
@@ -421,16 +420,21 @@ func TestTemplateSyncReclaimsInterruptedSources(t *testing.T) {
 	next := f.publish(t, kept.TemplateID, "replacement")
 	rc, bundle, err := store.OpenBundle(ctx, next.TemplateID, next.BuildID)
 	mustOK(t, err)
-	reg := templateRegistration{Bundle: bundle, Dir: f.agent.templateDir(bundle), CacheKey: "tplstage-unpublished"}
+	reg := templateRegistration{Bundle: bundle, Dir: f.agent.templateDir(bundle), CacheKey: templateStageKeyPrefix + randomID()}
 	claim, err := f.agent.reserveTemplateSource(ctx, reg)
 	mustOK(t, err)
-	staging, err = os.MkdirTemp(f.cfg.TemplateCacheDir, ".template-")
-	mustOK(t, err)
+	staging = filepath.Join(f.cfg.TemplateCacheDir, reg.CacheKey)
 	_, err = templatebuild.UnpackBundle(ctx, rc, bundle, staging)
 	mustOK(t, errors.Join(err, rc.Close()))
+	source = f.agent.templateSource(reg)
+	mustOK(t, f.agent.bindTemplateSource(ctx, reg.CacheKey, &source, staging))
 	mustOK(t, os.Rename(staging, reg.Dir))
 	mustOK(t, claim.Commit(0, int64(len(bundle.Files)+1)))
-	_, err = resources.ReserveCache(ctx, "template-source:retired", worker.DiskCacheTemplate, home, 4096, 1)
+	// A different removal reached the journal commit, but not the unlink.
+	retired := f.publish(t, "retired", "first")
+	_, err = f.agent.SyncTemplate(ctx, retired)
+	mustOK(t, err)
+	_, err = f.agent.journal.db.Exec("DELETE FROM authority WHERE key=?", templateKey+retired.TemplateID)
 	mustOK(t, err)
 	f.restart(t, nil)
 	if st := resources.Status(); st.CommittedCacheBytes != before.CommittedCacheBytes || st.CommittedCacheInodes != before.CommittedCacheInodes {

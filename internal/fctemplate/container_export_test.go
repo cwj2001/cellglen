@@ -80,6 +80,47 @@ func TestContainerExportBoundsBeforeExtraction(t *testing.T) {
 	}
 }
 
+func TestCopyContainerTreeRejectsBeforeWritingHeader(t *testing.T) {
+	// Two filesystem blocks suffice to exercise both byte and entry limits.
+	const budget = 2 * 4096
+	for _, tc := range []struct {
+		name     string
+		accepted []tar.Header
+		rejected tar.Header
+	}{
+		{"one oversized file", nil, tar.Header{Name: "too-big", Size: budget + 1}},
+		{"aggregate bytes", []tar.Header{{Name: "large", Size: 4096}}, tar.Header{Name: "overflow", Size: 4097}},
+		{"entries", []tar.Header{{Name: "first"}, {Name: "second"}}, tar.Header{Name: "third"}},
+		{"implicit directories", nil, tar.Header{Name: "a/b/child"}},
+		{"symlink traversal", []tar.Header{{Name: "link", Typeflag: tar.TypeSymlink, Linkname: ".."}}, tar.Header{Name: "link/escape", Size: 1}},
+		{"parent traversal", nil, tar.Header{Name: "../escape", Size: 1}},
+		{"device", nil, tar.Header{Name: "device", Typeflag: tar.TypeChar}},
+		{"absolute path", nil, tar.Header{Name: "/escape"}},
+		{"duplicate path", []tar.Header{{Name: "file"}}, tar.Header{Name: "./file"}},
+		{"unknown hard link target", nil, tar.Header{Name: "link", Typeflag: tar.TypeLink, Linkname: "missing"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := containerTar(t, append(tc.accepted, tc.rejected)...)
+			var out bytes.Buffer
+			if err := copyContainerTree(t.Context(), &out, bytes.NewReader(src), budget); err == nil {
+				t.Fatalf("accepted %q", tc.rejected.Name)
+			}
+			tr := tar.NewReader(&out)
+			for _, want := range tc.accepted {
+				h, err := tr.Next()
+				if err != nil || h.Name != want.Name || h.Size != want.Size {
+					t.Fatalf("expected admitted entry %q, got %+v, %v", want.Name, h, err)
+				}
+			}
+			// Next skips the last admitted payload, but needs only a header
+			// (not the rejected payload) to expose a late bounds check.
+			if h, err := tr.Next(); err != io.EOF {
+				t.Fatalf("expected EOF before %q, got %+v, %v", tc.rejected.Name, h, err)
+			}
+		})
+	}
+}
+
 func TestBuildRootfsUsesDiskWorkspaceAndBoundedExport(t *testing.T) {
 	bin, base := t.TempDir(), t.TempDir()
 	for name, script := range map[string]string{

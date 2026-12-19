@@ -131,9 +131,10 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 			c.TemplateCacheDir = filepath.Join(c.StateDir, "template-cache")
 		}
 	}
-	if c.TemplateCacheDir != "" && (!filepath.IsAbs(c.TemplateCacheDir) ||
-		filepath.Clean(c.TemplateCacheDir) != c.TemplateCacheDir || c.TemplateCacheDir == "/" || strings.ContainsRune(c.TemplateCacheDir, 0)) {
-		return c, errors.New("nodeagent templateCacheDir must be a canonical absolute non-root path")
+	if c.TemplateCacheDir != "" {
+		if err := validateTemplateCacheDir(c, c.TemplateCacheDir, false); err != nil {
+			return c, err
+		}
 	}
 	if c.EgressBroker != nil {
 		if err := egressbroker.ValidateConfigFields(*c.EgressBroker); err != nil {
@@ -141,4 +142,59 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 		}
 	}
 	return c, nil
+}
+
+// Field-only validation must also work for configurations on another host.
+// At startup repeat the check against the existing filesystem ancestors.
+func validateTemplateCacheDir(c Config, cache string, localPaths bool) error {
+	if !filepath.IsAbs(cache) || filepath.Clean(cache) != cache || cache == "/" || strings.ContainsRune(cache, 0) {
+		return errors.New("nodeagent templateCacheDir must be a canonical absolute non-root path")
+	}
+	if localPaths {
+		if resolved, err := resolveTemplatePath(cache); err != nil || resolved != cache {
+			return errors.New("nodeagent templateCacheDir must not traverse symlinks")
+		}
+	}
+	contains := func(parent, path string) bool {
+		return parent == path || parent == "/" || strings.HasPrefix(path, parent+"/")
+	}
+	// StateDir itself may contain a dedicated cache, but never the reverse.
+	paths := []string{c.StateDir, c.Worker.Home, c.Worker.TemplateDir, c.NodeResources.StateDir,
+		c.Worker.Firecracker, c.Worker.Kernel, c.Worker.Helper, c.TLS.KeyFile, c.TLS.CertFile, c.TLS.CAFile}
+	for _, name := range []string{"agent.lock", "agent.sqlite", "agent.sqlite-wal", "agent.sqlite-shm", "agent.sqlite-journal",
+		"egress-audit.sqlite", "egress-audit.sqlite-journal", "outcomes", "checkpoint-downloads", "checkpoint-exports"} {
+		paths = append(paths, filepath.Join(c.StateDir, name))
+	}
+	for _, spec := range c.Worker.Templates {
+		paths = append(paths, spec.Dir)
+	}
+	if c.TemplateStore != nil {
+		paths = append(paths, c.TemplateStore.LocalDir)
+		if s := c.TemplateStore.S3; s != nil {
+			paths = append(paths, s.CredentialsFile, s.CAFile)
+		}
+	}
+	if s := c.CheckpointStore; s != nil {
+		paths = append(paths, s.CredentialsFile, s.CAFile)
+	}
+	for _, binding := range c.StorageBindings {
+		paths = append(paths, binding.Storage.CredentialsFile, binding.Storage.CAFile)
+	}
+	for i, path := range paths {
+		if path == "" {
+			continue
+		}
+		path = filepath.Clean(path)
+		if localPaths {
+			var err error
+			path, err = resolveTemplatePath(path)
+			if err != nil {
+				return errors.New("cannot verify nodeagent templateCacheDir isolation")
+			}
+		}
+		if contains(cache, path) || i != 0 && contains(path, cache) {
+			return errors.New("nodeagent templateCacheDir overlaps an authoritative path")
+		}
+	}
+	return nil
 }

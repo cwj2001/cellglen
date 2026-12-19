@@ -12,6 +12,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/templatebuild"
 )
 
 var checkpointCursor = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
@@ -113,9 +114,8 @@ func checkpointStoreError(w http.ResponseWriter, err error) {
 	}
 }
 
-// These handlers use only the immutable node locator and receiver authority.
-// They never read PostgreSQL, proxy data traffic, or contact the source after a
-// committed shared receipt. An uncertain receiver is NEVER replaced by another.
+// Publication and accepted restore history belong to the pinned node. Current
+// template metadata governs only new admissions, never a change of receiver.
 type checkpointPublishRequest struct {
 	Version         int    `json:"version,omitempty"`
 	SnapshotID      string `json:"snapshotID,omitempty"`
@@ -265,34 +265,54 @@ func (s *sandboxGateway) restoreCheckpoint(w http.ResponseWriter, r *http.Reques
 			reject(w, 409, "saved restore owner or profile changed")
 			return
 		}
-		if fresh {
-			// Multi-template receivers otherwise infer the ID from the archive
-			// after admission, bypassing the controller's publication check.
-			if selectedTemplate == "" && s.templateMetadata != nil {
-				desc, err := node.service.CheckpointInfo(r.Context(), receipt)
-				if err != nil {
-					s.checkpointError(w, err)
-					return
-				}
-				selectedTemplate = desc.TemplateID
-			}
-			selectedTemplate, manifest, err = s.resolveTemplate(r.Context(), selectedTemplate)
+		// Resolve an implicit multi-template selection before first admission.
+		// Never inspect an archive just to replay a saved command.
+		if fresh && selectedTemplate == "" && (s.activeTemplateMetadata() != nil || s.probeTemplateMetadata != nil) {
+			desc, err := node.service.CheckpointInfo(r.Context(), receipt)
 			if err != nil {
-				templateBuildError(w, err)
+				s.checkpointError(w, err)
 				return
 			}
+			selectedTemplate = desc.TemplateID
+		}
+	}
+
+	// A saved SID proves routing, not acceptance. Preserve the original
+	// command even if the name was withdrawn or rebound to another template.
+	var publicationErr error
+	if !fresh || request.TemplateID == "" {
+		resolved, pin, err := s.resolveTemplate(r.Context(), selectedTemplate)
+		switch {
+		case err != nil:
+			publicationErr = err
+		case !fresh && resolved != selectedTemplate, selectedTemplate == "" && s.activeTemplateMetadata() != nil:
+			publicationErr = templatebuild.ErrNotReady
+		default:
+			selectedTemplate, manifest = resolved, pin
+		}
+		if fresh && publicationErr != nil {
+			templateBuildError(w, publicationErr)
+			return
 		}
 	}
 	var profileCPU, profileMem, profileDisk int
 	if selectedTemplate != "" {
 		tpl, ok := s.router.nodeTemplate(node, selectedTemplate)
-		if !ok || manifest != "" && tpl.ManifestSHA256 != manifest {
-			reject(w, 409, "saved restore owner or profile changed")
-			return
-		}
-		profileCPU, profileMem, profileDisk = tpl.Profile.CPUCount, tpl.Profile.MemoryMB, tpl.Profile.DiskSizeMB
-		if fresh {
-			request.TemplateManifestSHA256 = tpl.ManifestSHA256
+		if !ok || manifest != "" && tpl.ManifestSHA256 != manifest ||
+			(!fresh || request.TemplateManifestSHA256 != "") && request.TemplateManifestSHA256 != tpl.ManifestSHA256 {
+			if fresh {
+				reject(w, 409, "saved restore owner or profile changed")
+				return
+			}
+			if publicationErr == nil {
+				publicationErr = templatebuild.ErrNotReady
+			}
+			profileCPU, profileMem, profileDisk = request.CPUCount, request.MemoryMB, request.DiskSizeMB
+		} else {
+			profileCPU, profileMem, profileDisk = tpl.Profile.CPUCount, tpl.Profile.MemoryMB, tpl.Profile.DiskSizeMB
+			if fresh {
+				request.TemplateManifestSHA256 = tpl.ManifestSHA256
+			}
 		}
 	}
 	if (request.Version != 0 && request.Version != 1) || (request.CheckpointID != "" && request.CheckpointID != r.PathValue("id")) || (request.NodeIncarnation != "" && request.NodeIncarnation != node.info.Owner.Incarnation) || (request.Generation != 0 && request.Generation != node.info.Owner.Generation) || (request.CPUCount != 0 && request.CPUCount != profileCPU) || (request.MemoryMB != 0 && request.MemoryMB != profileMem) || (request.DiskSizeMB != 0 && request.DiskSizeMB != profileDisk) {
@@ -322,6 +342,13 @@ func (s *sandboxGateway) restoreCheckpoint(w http.ResponseWriter, r *http.Reques
 	}
 	// Replay the original command digest, including legacy unpinned restores.
 	command.TemplateManifestSHA256 = request.TemplateManifestSHA256
+	if publicationErr != nil {
+		command.CheckpointAdmission = nodeagent.CheckpointReplayOnly
+	} else if manifest == "" && (s.activeTemplateMetadata() != nil || s.probeTemplateMetadata != nil) {
+		// A namespace miss authorizes static templates, not a stale dynamic
+		// installation left in the receiver catalog after deletion.
+		command.CheckpointAdmission = nodeagent.CheckpointStaticOnly
+	}
 	command.StorageBindingID = request.StorageBindingID
 	command.StorageMode = request.StorageMode
 	if len(restoreRoutes) > 0 {
@@ -330,6 +357,10 @@ func (s *sandboxGateway) restoreCheckpoint(w http.ResponseWriter, r *http.Reques
 	instance, err := node.service.RestoreCheckpoint(r.Context(), receipt, command)
 	if err != nil {
 		var execution *nodeagent.Error
+		if publicationErr != nil && nodeagent.NotAccepted(err) && errors.As(err, &execution) && execution.Code == "not_accepted" {
+			templateBuildError(w, publicationErr)
+			return
+		}
 		if errors.As(err, &execution) && execution.Pending {
 			writeJSON(w, http.StatusAccepted, checkpointRestoreRequest{Version: 1, ManifestVersion: request.ManifestVersion, State: "unknown", CheckpointID: receipt.ID, ManifestSHA256: receipt.ManifestSHA256, Timeout: &seconds, NodeID: node.config.ID, NodeIncarnation: node.info.Owner.Incarnation, Generation: node.info.Owner.Generation, TemplateID: command.TemplateID, TemplateManifestSHA256: command.TemplateManifestSHA256, CPUCount: profileCPU, MemoryMB: profileMem, DiskSizeMB: profileDisk, OperationID: command.OperationID, SandboxID: command.ID, StorageBindingID: command.StorageBindingID, StorageMode: command.StorageMode, CredentialRoutes: restoreRoutes})
 			return
