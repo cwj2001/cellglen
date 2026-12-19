@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -302,6 +303,18 @@ func TestGuestNetworkIPv6ReaperWaitsForIP(t *testing.T) {
 		if len(pm.list()) != 0 {
 			t.Fatal("internal ip command visible in process list")
 		}
+
+		// Before the reaper starts, runGuestIP must hold a read lock:
+		// writers are excluded, but another reader can still enter.
+		if pm.spawnMu.TryLock() {
+			pm.spawnMu.Unlock()
+			t.Fatal("runGuestIP left spawnMu unlocked before cmd.Wait")
+		}
+		if !pm.spawnMu.TryRLock() {
+			t.Fatal("spawnMu already blocks readers before the reaper starts")
+		}
+		pm.spawnMu.RUnlock()
+
 		go func() {
 			pm.reapOrphanedZombiesIn(g.path("proc"), func(pid int) {
 				var ws unix.WaitStatus
@@ -309,10 +322,26 @@ func TestGuestNetworkIPv6ReaperWaitsForIP(t *testing.T) {
 				reaped <- err
 			})
 		}()
+
+		// The reaper locks spawnMu before scanning /proc. While runGuestIP
+		// still holds its read lock, only a queued writer can stop new readers.
+		deadline := time.Now().Add(2 * time.Second)
+		for pm.spawnMu.TryRLock() {
+			pm.spawnMu.RUnlock()
+			if time.Now().After(deadline) {
+				t.Fatal("reaper did not queue on spawnMu")
+			}
+			runtime.Gosched()
+		}
 		select {
 		case err := <-reaped:
 			t.Fatalf("reaper reached ip before cmd.Wait: %v", err)
-		case <-time.After(40 * time.Millisecond):
+		default:
+		}
+		var info unix.Siginfo
+		requireNetworkOK(t, unix.Waitid(unix.P_PID, pid, &info, unix.WEXITED|unix.WNOWAIT|unix.WNOHANG, nil))
+		if info.Signo != int32(unix.SIGCHLD) {
+			t.Fatal("ip is not waitable while the reaper is blocked")
 		}
 		return nil
 	}

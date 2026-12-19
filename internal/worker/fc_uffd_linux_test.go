@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -656,8 +657,8 @@ func TestFCUFFDCompactRestoreDoesNotMaterializeRAM(t *testing.T) {
 	}
 	fcMust(t, f.RestoreSuspended(t.Context(), i, core.Storage{}, s, resume))
 	status := f.w.resources.Status()
-	wantBytes := SandboxDiskDemand(i.DiskSizeMB) + m.MemPayload.DataBytes + m.MemPayload.CompressedBytes
-	if status.CommittedMemoryBytes != int64(i.MemoryMB)<<20 || status.CommittedDiskBytes != wantBytes || status.CommittedDiskInodes != f.w.resources.SandboxHostInodeDemand()+2 {
+	wantBytes := SandboxDiskDemand(i.DiskSizeMB) + m.StateLogicalBytes + m.MemPayload.DataBytes + m.MemPayload.CompressedBytes
+	if status.CommittedMemoryBytes != int64(i.MemoryMB)<<20 || status.CommittedDiskBytes != wantBytes || status.CommittedDiskInodes != f.w.resources.SandboxHostInodeDemand()+4 {
 		t.Fatalf("incorrect overlay admission: %+v", status)
 	}
 	if _, err := os.Lstat(filepath.Join(f.materializedSnapshotDir(i.ID), "snapshot.mem")); !os.IsNotExist(err) {
@@ -677,6 +678,129 @@ func TestFCUFFDCompactRestoreDoesNotMaterializeRAM(t *testing.T) {
 		if stats := d.h.Stats(); stats.PagesCopied != 1 || stats.PagesZeroed != uint64(len(want)/fcSparsePageSize-1) || stats.Errors != 0 {
 			t.Fatalf("wrong compact page-in stats: %+v", stats)
 		}
+	}
+}
+
+func TestFCCompactRestoreDiskQuota(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode string
+		uffd       bool
+		inodes     int64
+	}{
+		{"file/diff", fcHibernationModeDiff, false, 4},
+		{"file/full", fcHibernationModeFull, false, 3},
+		{"uffd/diff", fcHibernationModeDiff, true, 4},
+		{"uffd/full", fcHibernationModeFull, true, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(firecracker.MemBackendEnv, "file")
+			f, cycle, i := fcCycleFixture(t)
+			cycle.setPage(3, 0x74)
+			if tc.mode == fcHibernationModeFull {
+				fcMust(t, os.Rename(f.template, f.template+".offline"))
+			}
+			snap, _ := fcHibernate(t, f, i, "quota")
+			m, err := readFCHibernation(filepath.Join(f.Config().Home, "snapshots", snap.ID))
+			fcMust(t, err)
+			if m == nil || m.Mode != tc.mode {
+				t.Fatalf("expected %s capture, got %+v", tc.mode, m)
+			}
+			i.ID, i.AccessToken = "clone", strings.Repeat("b", 64)
+			setFailures := func(boot, kill error) { cycle.restoreErr, cycle.killErr = boot, kill }
+			if tc.uffd {
+				d := fcUseUFFDTestDriver(t, f)
+				setFailures = func(boot, kill error) { d.failure, d.killErr = boot, kill }
+			}
+
+			cfg := testDiskConfig(f.Config().Home)
+			cfg.MaxSandboxDiskBytes = SandboxDiskDemand(i.DiskSizeMB)
+			cfg.InodePool = cfg.PerSandboxHostInodes + tc.inodes
+			cfg.PoolBytes = cfg.MaxSandboxDiskBytes + m.StateLogicalBytes
+			switch {
+			case tc.mode == fcHibernationModeFull:
+				cfg.PoolBytes += m.MemLogicalBytes
+			case tc.uffd:
+				cfg.PoolBytes += m.MemPayload.DataBytes + m.MemPayload.CompressedBytes
+			default:
+				cfg.PoolBytes += m.MemLogicalBytes + m.MemPayload.CompressedBytes
+			}
+			// A persisted pool cannot shrink. Give each admission boundary its
+			// own ledger, then reopen the exact-fit ledger to exercise recovery.
+			open := func(state string, policy *DiskQuotaConfig) {
+				t.Helper()
+				fcMust(t, f.w.resources.Close())
+				f.w.resources, _ = openDiskNumeric(t, filepath.Join(state, "resources"), policy, testDiskFrame(), Guaranteed)
+			}
+			mat := f.materializedSnapshotDir(i.ID)
+			for _, short := range []struct{ bytes, inodes int64 }{{1, 0}, {0, 1}} {
+				tight := *cfg
+				tight.PoolBytes -= short.bytes
+				tight.InodePool -= short.inodes
+				open(t.TempDir(), &tight)
+				_, err := f.Restore(t.Context(), i, core.Storage{}, snap)
+				var startup *StartupError
+				if !errors.Is(err, ErrResourceUnavailable) || !errors.As(err, &startup) || startup.NativeStarted() || !startup.CleanupComplete() {
+					t.Fatalf("short %+v: expected pre-native refusal, got %v", short, err)
+				}
+				for _, path := range []string{f.netPath(i.ID), f.vmDir(i.ID), mat} {
+					if _, err := os.Lstat(path); !os.IsNotExist(err) {
+						t.Fatalf("short %+v: unexpected restore artifact %s: %v", short, path, err)
+					}
+				}
+				if st := f.w.resources.Status(); st.CommittedDiskBytes != 0 || st.CommittedDiskInodes != 0 {
+					t.Fatalf("refused restore retained quota: %+v", st)
+				}
+			}
+
+			state := t.TempDir()
+			open(state, cfg)
+			f.auditAttach = func(context.Context, string, string, int, firecracker.NetworkReceipt) error {
+				if st := f.w.resources.Status(); st.PendingDiskBytes != cfg.PoolBytes || st.PendingDiskInodes != cfg.InodePool {
+					t.Errorf("incomplete reservation at network setup: %+v", st)
+				}
+				return nil
+			}
+			assertHeld := func(phase string) {
+				t.Helper()
+				var got string
+				var bytes, inodes int64
+				fcMust(t, f.w.resources.db.QueryRow("SELECT phase,disk_bytes,disk_inodes FROM disk_resident WHERE sid=?", i.ID).Scan(&got, &bytes, &inodes))
+				if got != phase || bytes != cfg.PoolBytes || inodes != cfg.InodePool {
+					t.Fatalf("disk custody = %s %d/%d, want %s %d/%d", got, bytes, inodes, phase, cfg.PoolBytes, cfg.InodePool)
+				}
+				if st := f.w.resources.Status(); st.CommittedDiskBytes != bytes || st.CommittedDiskInodes != inodes || st.PendingDiskBytes != 0 || st.PendingDiskInodes != 0 {
+					t.Fatalf("%s reservation not retained: %+v", phase, st)
+				}
+			}
+			for _, phase := range []string{"unknown", "resident"} {
+				boot, kill := errors.New("boot failed"), errors.New("rollback failed")
+				if phase == "unknown" {
+					setFailures(boot, kill)
+				}
+				_, err := f.Restore(t.Context(), i, core.Storage{}, snap)
+				setFailures(nil, nil)
+				if phase == "unknown" {
+					var startup *StartupError
+					if !errors.Is(err, boot) || !errors.Is(err, kill) || !errors.As(err, &startup) || startup.CleanupComplete() {
+						t.Fatalf("expected failed boot and rollback, got %v", err)
+					}
+				} else {
+					fcMust(t, err)
+				}
+				wantMem := !tc.uffd || tc.mode == fcHibernationModeFull
+				if !fcFileHasSize(filepath.Join(mat, "snapshot.state"), m.StateLogicalBytes) || fcFileHasSize(filepath.Join(mat, "snapshot.mem"), m.MemLogicalBytes) != wantMem {
+					t.Fatalf("wrong materialization in %s custody", phase)
+				}
+				assertHeld(phase)
+				open(state, cfg)
+				assertHeld(phase)
+				fcMust(t, f.Remove(t.Context(), i))
+				fcMust(t, f.ProveInstanceAbsent(t.Context(), i.ID))
+				if st := f.w.resources.Status(); st.CommittedDiskBytes != 0 || st.CommittedDiskInodes != 0 {
+					t.Fatalf("removal did not release %s reservation: %+v", phase, st)
+				}
+			}
+		})
 	}
 }
 
@@ -724,8 +848,10 @@ func fcWiredRestoreDriver(t *testing.T, f *Firecracker) string {
 	t.Setenv("FC_TEST_HOME", home)
 	t.Setenv("FC_TEST_RUN", fmt.Sprintf(`{"PID":%d,"StartTicks":%d}`, os.Getpid(), counters.start))
 	t.Setenv("FC_TEST_FAIL_BOOT", "")
+	t.Setenv("FC_TEST_VMM_PID", "")
 	fcMust(t, os.WriteFile(helper, []byte(`#!/bin/sh
 set -eu
+vmm_ticks() { awk '{print $22}' "/proc/$FC_TEST_VMM_PID/stat"; }
 case "$1" in
 status) printf '{"slot":%s}' "${5:-0}";;
 spawn)
@@ -738,11 +864,24 @@ spawn)
 		[ ! -e "$FC_TEST_HOME/vms/$3/uffd.sock" ]
 		[ -f "$FC_TEST_HOME/snapshots/$7/snapshot.mem" ]
 	fi
-	printf '%s' "$FC_TEST_RUN";;
+	if [ -n "$FC_TEST_VMM_PID" ]; then
+		[ "$8" = --uffd ]
+		printf '{"PID":%s,"StartTicks":%s}' "$FC_TEST_VMM_PID" "$(vmm_ticks)"
+	else
+		printf '%s' "$FC_TEST_RUN"
+	fi;;
 boot)
 	printf '%s\n' "$*" >> "$FC_TEST_HOME/restore.log"
-	[ -z "$FC_TEST_FAIL_BOOT" ];;
-kill|clean) exit 0;;
+	[ -z "$FC_TEST_FAIL_BOOT" ] || { echo 'lost boot ack' >&2; exit 1; };;
+kill)
+	printf '%s\n' "$*" >> "$FC_TEST_HOME/restore.log"
+	if [ -n "$FC_TEST_VMM_PID" ]; then
+		[ "$#" = 9 ] || { echo 'rollback refused' >&2; exit 1; }
+		[ "$6" = --pid ] && [ "$7" = "$FC_TEST_VMM_PID" ] || exit 1
+		[ "$8" = --start-ticks ] && [ "$9" = "$(vmm_ticks)" ] || exit 1
+		kill -KILL "$FC_TEST_VMM_PID"
+	fi;;
+clean) exit 0;;
 *) exit 1;;
 esac
 `), 0700))
@@ -761,7 +900,7 @@ type fcWiredUFFDDriver struct {
 
 func (d fcWiredUFFDDriver) RestoreWithUFFD(ctx context.Context, id string, s fcSnapshot, disk string, n fcNetwork, p RuntimeCPUPlacement, sock string) (fcRun, error) {
 	run, err := d.fcDriverAdapter.RestoreWithUFFD(ctx, id, s, disk, n, p, sock)
-	if err == nil {
+	if run.PID > 0 { // A dispatched VMM can connect even if boot loses its ACK.
 		d.connect(id)
 	}
 	return run, err
@@ -880,6 +1019,80 @@ func TestFCWiredAutoDoesNotRetryDispatchedRestore(t *testing.T) {
 	}
 	if _, err := os.Lstat(f.vmDir(i.ID)); !os.IsNotExist(err) || f.uffdHandler(i.ID) != nil {
 		t.Fatalf("failed load retained handler or VM directory: %v", err)
+	}
+}
+
+func TestFCWiredFailedRollbackFencesSpawnedRun(t *testing.T) {
+	t.Setenv(firecracker.MemBackendEnv, "file")
+	f, _, i := fcCycleFixture(t)
+	fcMust(t, f.Remove(t.Context(), i))
+	commands := fcWiredRestoreDriver(t, f)
+
+	// Keep the VMM substitute a direct child so the test can reap it even
+	// when the helper fails. The spawn helper reads its own kernel receipt.
+	cmd := exec.Command("cat")
+	stdin, err := cmd.StdinPipe()
+	fcMust(t, err)
+	fcMust(t, cmd.Start())
+	exited := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(exited)
+	}()
+	t.Cleanup(func() {
+		_ = stdin.Close()
+		_ = cmd.Process.Kill()
+		<-exited
+	})
+	run, alive, err := firecracker.ProcessIdentity(cmd.Process.Pid)
+	fcMust(t, err)
+	if !alive || run.PID == os.Getpid() || run.StartTicks == 0 {
+		t.Fatalf("invalid VMM fixture: %+v alive=%t", run, alive)
+	}
+	t.Setenv("FC_TEST_VMM_PID", fmt.Sprint(run.PID))
+	t.Setenv("FC_TEST_FAIL_BOOT", "1")
+	t.Setenv(firecracker.MemBackendEnv, "auto")
+	f.uffd.probe = func() error { return nil }
+	peer := -1
+	f.driver = fcWiredUFFDDriver{f.driver.(fcDriverAdapter), func(id string) {
+		peer = fcUFFDPair(t, f.uffdHandler(id), f.validatedTemplate.SnapshotMemBytes)
+		t.Cleanup(func() { unix.Close(peer) })
+	}}
+	_, err = f.Provision(t.Context(), i, core.Storage{})
+	var startup *StartupError
+	if !errors.As(err, &startup) || !startup.NativeStarted() || startup.CleanupComplete() ||
+		!strings.Contains(err.Error(), "lost boot ack") || !strings.Contains(err.Error(), "rollback refused") {
+		t.Fatalf("failed boot and rollback lost custody: %v", err)
+	}
+	before := fmt.Sprintf("spawn --id %s --slot 1 --snapshot %s --uffd\nboot --id %s --slot 1 --mode load\nkill --id %s --slot 1\n", i.ID, filepath.Base(f.template), i.ID, i.ID)
+	if got := string(fcBytes(t, commands)); got != before {
+		t.Fatalf("unexpected dispatch and rollback:\n%s\nwant:\n%s", got, before)
+	}
+	h := f.uffdHandler(i.ID)
+	other := run
+	other.StartTicks++
+	current, alive, err := firecracker.ProcessIdentity(run.PID)
+	fcMust(t, err)
+	if !alive || current != run || h == nil || !h.ActiveFor(run) || h.ActiveFor(other) {
+		t.Fatalf("pager did not retain exact live run %+v after failed rollback", run)
+	}
+
+	var fault [32]byte
+	fault[0] = firecracker.UFFD_EVENT_PAGEFAULT
+	binary.NativeEndian.PutUint64(fault[16:], fcUFFDAddr)
+	_, err = unix.Write(peer, fault[:]) // socketpair cannot service a UFFD ioctl
+	fcMust(t, err)
+	select {
+	case <-exited:
+		if !errors.Is(h.Err(), unix.ENOTTY) || f.uffdHandler(i.ID) != nil || cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+			t.Fatalf("fatal pager did not fence the VMM: pager=%v process=%v", h.Err(), cmd.ProcessState)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("VMM survived fatal fault: pager=%v commands=%s", h.Err(), fcBytes(t, commands))
+	}
+	want := before + fmt.Sprintf("kill --id %s --slot 1 --pid %d --start-ticks %d\n", i.ID, run.PID, run.StartTicks)
+	if got := string(fcBytes(t, commands)); got != want {
+		t.Fatalf("unexpected guarded fence:\n%s\nwant:\n%s", got, want)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -21,6 +22,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/egressdns"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/google/nftables"
+	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/sys/unix"
 )
 
@@ -35,6 +37,17 @@ func TestNFTBackend(t *testing.T) {
 		} else if err != nil || native == strings.EqualFold(strings.TrimSpace(value), "cli") {
 			t.Fatalf("%q: native=%t err=%v", value, native, err)
 		}
+	}
+}
+
+func requireNFTInspection(t *testing.T, h *authority, s state) {
+	t.Helper()
+	var out bytes.Buffer
+	nftRequire(t, h.dispatchVerb(t.Context(), h.gid, "net-inspect", []string{"--id", s.ID, "--slot", "1"}, nil, &out))
+	var receipt firecracker.NetworkReceipt
+	nftRequire(t, json.Unmarshal(out.Bytes(), &receipt))
+	if receipt != s.Receipt {
+		t.Fatal("inspection replaced the original receipt")
 	}
 }
 
@@ -82,13 +95,7 @@ func TestNetworkReceiptBackendSwitch(t *testing.T) {
 			}
 
 			t.Setenv(nftBackendEnv, tc.next)
-			var out bytes.Buffer
-			nftRequire(t, h.dispatchVerb(t.Context(), h.gid, "net-inspect", []string{"--id", s.ID, "--slot", "1"}, nil, &out))
-			var receipt firecracker.NetworkReceipt
-			nftRequire(t, json.Unmarshal(out.Bytes(), &receipt))
-			if receipt != s.Receipt {
-				t.Fatal("inspection replaced the original receipt")
-			}
+			requireNFTInspection(t, h, s)
 
 			// A digest matching only the newly configured backend must not
 			// allow an update to overwrite the mismatched installation.
@@ -97,7 +104,7 @@ func TestNetworkReceiptBackendSwitch(t *testing.T) {
 			if err := h.updateNet(s.ID, 1, plan, io.Discard); !errors.Is(err, errNFTMismatch) || installed != 1 {
 				t.Fatalf("net-update on mismatched receipt: generation=%d err=%v", installed, err)
 			}
-			s.Receipt = receipt
+			s.Receipt.EnforcementDigest = tc.before
 			nftRequire(t, h.save(s))
 			nftRequire(t, h.updateNet(s.ID, 1, plan, io.Discard))
 			updated, err := h.load(1)
@@ -532,6 +539,8 @@ func readNFTLeaseSet(t *testing.T, name, family string) map[string]egressdns.Obs
 	return byAddr
 }
 
+// The transaction and tampering tests need exact millisecond bounds and
+// multi-address batches. Test the helper's actual DNS installer separately.
 func installTestLeases(t *testing.T, s *state, dp *egress.DomainDestinationPolicy, ttl time.Duration, ips ...string) {
 	t.Helper()
 	const domain = "api.example.com"
@@ -552,6 +561,69 @@ func installTestLeases(t *testing.T, s *state, dp *egress.DomainDestinationPolic
 }
 
 func testNFTDomainLeases(t *testing.T) {
+	t.Run("Dispatch", testNFTDomainLeaseDispatch)
+	t.Run("Transactions", testNFTDomainLeaseTransactions)
+}
+
+func testNFTDomainLeaseDispatch(t *testing.T) {
+	h := nftKernelAuthority(t)
+	warmNFTSlot(t, h, 1)
+	plan := nftDomainPlan(t, h)
+	// handleDomainDNS owns the production lease dependencies. Answer its
+	// pinned resolver on this private loopback, never on the host network.
+	dns, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 53})
+	nftRequire(t, err)
+	defer dns.Close()
+	t.Setenv("PATH", "")
+	t.Setenv(nftBackendEnv, "")
+	nftRequire(t, upSlot(h, "tenant", plan, io.Discard))
+	s, err := h.load(1)
+	nftRequire(t, err)
+	s.VMM, _, err = firecracker.ProcessIdentity(os.Getpid())
+	nftRequire(t, err)
+	nftRequire(t, h.save(s))
+
+	addr := netip.MustParseAddr("198.51.100.10")
+	for _, backend := range []string{"", "netlink"} {
+		t.Setenv(nftBackendEnv, backend)
+		done := make(chan error, 1)
+		go func() {
+			var buf [egressdns.MaxQueryBytes]byte
+			n, peer, err := dns.ReadFromUDPAddrPort(buf[:])
+			if err == nil {
+				_, err = dns.WriteToUDPAddrPort(makeUpstreamAReply(buf[:n], addr.As4(), 60), peer)
+			}
+			done <- err
+		}()
+		resp, err := h.handleDomainDNS(t.Context(), s.ID, s.Index, firecracker.DomainDNSRequest{
+			Version: 1, Receipt: s.Receipt, ExecutionCutoff: time.Now().Add(time.Minute),
+			Query: makeGuestQuery(t, 42, "api.example.com", dnsmessage.TypeA),
+		})
+		nftRequire(t, err)
+		if resp.RCode != 0 || !resp.LeaseExpiresAt.After(time.Now()) {
+			t.Fatalf("backend %q: unconfirmed DNS lease: %+v", backend, resp)
+		}
+		nftRequire(t, <-done)
+		saved, err := h.load(s.Index)
+		nftRequire(t, err)
+		j := saved.DomainLeases
+		if j == nil || j.Pending != nil || len(j.Committed) != 1 || j.Committed[0].Address != addr {
+			t.Fatalf("backend %q: unexpected lease journal: %+v", backend, j)
+		}
+		var elems []egressdns.ObservedElement
+		nftRequire(t, inNetworkNamespace(namespace(s.Index), func() error {
+			var err error
+			elems, err = egressdns.ReadSetElementsNetlink(t.Context(), egressdns.NFTTableName, "cg_d4_0000", "ipv4")
+			return err
+		}))
+		if len(elems) != 1 || elems[0].Address != addr || elems[0].Expiration <= 0 {
+			t.Fatalf("backend %q: unexpected installed lease: %+v", backend, elems)
+		}
+		requireNFTInspection(t, h, s)
+	}
+}
+
+func testNFTDomainLeaseTransactions(t *testing.T) {
 	const name, first, sibling = "cg_d4_0000", "198.51.100.10", "198.51.100.20"
 	scenario, dp := domainNFTScenario(t, 1)
 	nftRequire(t, nft("flush ruleset\n"))
@@ -595,28 +667,47 @@ func testNFTDomainLeases(t *testing.T) {
 }
 
 func testNFTCounters(t *testing.T) {
-	nftRequire(t, nft(`flush ruleset
+	h := nftKernelAuthority(t)
+	warmNFTSlot(t, h, 1)
+	nftRequire(t, upSlot(h, "tenant", slotPlan(t, h), io.Discard))
+	s, err := h.load(1)
+	nftRequire(t, err)
+	var raw []byte
+	nftRequire(t, inNetworkNamespace(namespace(1), func() error {
+		if err := nft(`flush ruleset
 add table inet cellglen_egress
 add counter inet cellglen_egress denied_packets { packets 4294967300 bytes 9876543210; }
 add counter inet cellglen_egress audit_suppressed { packets 17 bytes 12345; }
 add counter inet cellglen_egress allowed_flows
-`))
-	raw, err := observeRawNFT("counters", "table", "inet", egressdns.NFTTableName)
-	nftRequire(t, err)
+`); err != nil {
+			return err
+		}
+		var err error
+		raw, err = observeRawNFT("counters", "table", "inet", egressdns.NFTTableName)
+		return err
+	}))
 	wantD, wantS, err := nflog.ParseCounters(raw)
 	nftRequire(t, err)
-	d, s, err := readAuditCountersNetlink(t.Context())
-	nftRequire(t, err)
-	if d != wantD || s != wantS || d != 4294967300 || s != 17 {
-		t.Fatalf("netlink %d/%d, CLI %d/%d", d, s, wantD, wantS)
+	path := os.Getenv("PATH")
+	t.Setenv("PATH", "")
+	for _, backend := range []string{"", "netlink"} {
+		t.Setenv(nftBackendEnv, backend)
+		got, err := h.readAuditCounters(s.ID, s.Index, s.Receipt)
+		nftRequire(t, err)
+		if got.Birth != s.Receipt.Birth || got.Generation != s.Receipt.Generation ||
+			got.Denied != wantD || got.Suppressed != wantS || got.Denied != 4294967300 || got.Suppressed != 17 {
+			t.Fatalf("backend %q: snapshot %+v, CLI %d/%d", backend, got, wantD, wantS)
+		}
 	}
 	for _, change := range []string{
 		"add counter inet cellglen_egress rogue\n",
 		"delete counter inet cellglen_egress rogue\ndelete counter inet cellglen_egress audit_suppressed\n",
 		"add counter inet cellglen_egress audit_suppressed\ndelete counter inet cellglen_egress denied_packets\n",
 	} {
-		nftRequire(t, nft(change))
-		if _, _, err := readAuditCountersNetlink(t.Context()); err == nil {
+		t.Setenv("PATH", path)
+		nftRequire(t, inNetworkNamespace(namespace(1), func() error { return nft(change) }))
+		t.Setenv("PATH", "")
+		if _, err := h.readAuditCounters(s.ID, s.Index, s.Receipt); err == nil {
 			t.Fatalf("accepted bad counters after %s", change)
 		}
 	}
@@ -689,14 +780,46 @@ func testNFTEnforcement(t *testing.T) {
 	}
 }
 
-func testNFTNamespaceIsolation(t *testing.T) {
-	nftRequire(t, nft("flush ruleset\nadd table inet caller\n"))
-	// /run and the bind mount below live only in this test's private mount
-	// namespace. Keep the new netns alive by its mount, like ip netns add.
+func nftKernelAuthority(t *testing.T) *authority {
+	t.Helper()
+	nftRequire(t, nft("flush ruleset\n"))
+	nftRequire(t, run("ip", "link", "set", "lo", "up"))
+	// /run and the named network namespaces are private to the userns child.
 	nftRequire(t, unix.Mount("tmpfs", "/run", "tmpfs", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, "size=1m"))
-	defer unix.Unmount("/run", unix.MNT_DETACH)
+	t.Cleanup(func() { nftRequire(t, unix.Unmount("/run", unix.MNT_DETACH)) })
 	nftRequire(t, os.Mkdir("/run/netns", 0700))
-	path := "/run/netns/" + namespace(1)
+	boot, err := hostBootID()
+	nftRequire(t, err)
+	slots, err := os.Open("/run")
+	nftRequire(t, err)
+	h := &authority{slots: slots, bootID: boot, config: networkConfig()}
+	h.netnsPool = newNetnsPool(h, nil, 0, 0)
+	t.Cleanup(h.close)
+	return h
+}
+
+func nftDomainPlan(t *testing.T, h *authority) firecracker.NetworkPlan {
+	t.Helper()
+	c := &h.config.Egress
+	c.Mode = egress.Allowlist
+	c.Domains = []egress.DomainRule{{Domain: "*.example.com", Protocol: egress.TCP, Ports: []egress.PortRange{{443, 443}, {8443, 8443}}}}
+	c.DNSServers = []netip.Addr{netip.MustParseAddr("127.0.0.1")}
+	c.ProtectedAllow = []egress.Rule{
+		endpointRule("127.0.0.1", 53),
+		{CIDR: netip.MustParsePrefix("127.0.0.1/32"), Protocol: egress.UDP, Ports: []egress.PortRange{{53, 53}}},
+	}
+	inv, err := h.hostAddresses()
+	nftRequire(t, err)
+	plan, err := prepareNetwork(h.config, 1, firecracker.NetworkRequest{Request: egress.Request{Internet: new(true)}}, inv)
+	nftRequire(t, err)
+	return plan
+}
+
+// Pre-create only the namespace and veth so up can take its warm path
+// without ip or a TAP. All nft operations and observations run unmodified.
+func warmNFTSlot(t *testing.T, h *authority, n int) {
+	t.Helper()
+	path := "/run/netns/" + namespace(n)
 	nftRequire(t, os.WriteFile(path, nil, 0600))
 	done := make(chan error, 1)
 	go func() {
@@ -709,6 +832,26 @@ func testNFTNamespaceIsolation(t *testing.T) {
 		done <- unix.Mount("/proc/thread-self/ns/net", path, "", unix.MS_BIND, "")
 	}()
 	nftRequire(t, <-done)
+	nftRequire(t, run("ip", "link", "add", veth(n), "type", "veth", "peer", "name", "uplink", "netns", namespace(n)))
+	t.Cleanup(func() { nftRequire(t, h.destroySlotNet(n)) })
+	dev, ino, err := namespaceIdentity(n)
+	nftRequire(t, err)
+	h.netnsPool.warm[n] = warmEntry{slot: n, nsDev: dev, nsIno: ino}
+}
+
+func requireMissingNFT(t *testing.T, err error) {
+	t.Helper()
+	var lookup *exec.Error
+	if !errors.As(err, &lookup) || lookup.Name != "nft" || !errors.Is(lookup, exec.ErrNotFound) {
+		t.Fatalf("expected missing nft executable, got %v", err)
+	}
+}
+
+func testNFTNamespaceIsolation(t *testing.T) {
+	h := nftKernelAuthority(t)
+	warmNFTSlot(t, h, 1)
+	nftRequire(t, nft("add table inet caller\n"))
+	path := "/run/netns/" + namespace(1)
 	ns, err := os.Open(path)
 	nftRequire(t, err)
 	defer ns.Close()
@@ -749,31 +892,56 @@ func testNFTNamespaceIsolation(t *testing.T) {
 	_, err = conn.ListTableOfFamily(vmmTableName, nftables.TableFamilyINet)
 	nftRequire(t, err)
 
-	// Exercise the real slot switch and shared host lock with no nft binary
-	// available. The caller namespace must supply only the host projection.
 	conn.FlushRuleset()
 	nftRequire(t, conn.Flush())
-	slots, err := os.Open("/run")
+	warmNFTSlot(t, h, 2)
+	warmNFTSlot(t, h, 3)
+	ip, err := exec.LookPath("ip")
 	nftRequire(t, err)
-	defer slots.Close()
-	h := &authority{slots: slots}
-	scenario, _ := domainNFTScenario(t, 1)
+	h.config.Egress.Infrastructure = []egress.Rule{endpointRule(guestHostAlias, 443), endpointRule(hostStorageTarget, 443)}
+	plan := nftDomainPlan(t, h)
+	sibling := slotPlan(t, h, firecracker.StorageEndpoint{Address: "host", Port: 443})
 	t.Setenv("PATH", "")
 	t.Setenv(nftBackendEnv, "")
-	nftRequire(t, inNetworkNamespace(namespace(1), func() error { return applyNamespaceScript(scenario.script) }))
-	nftRequire(t, applyHostUpNetlink(1, veth(1), "10.200.0.2", nil))
-	scenario.slot.EnforcementDigestFormat = "netlink"
-	digest, err := h.enforcementDigest(scenario.slot)
+	nftRequire(t, upSlot(h, "tenant", plan, io.Discard))
+	s, err := h.load(1)
 	nftRequire(t, err)
-	t.Setenv(nftBackendEnv, "cli")
-	nftRequire(t, applyHostUpNetlink(2, veth(2), "10.200.0.4", []uint16{443}))
-	again, err := h.enforcementDigest(scenario.slot)
-	nftRequire(t, err)
-	if len(digest) != 2*sha256.Size || again != digest {
-		t.Fatal("unstable combined enforcement digest")
+	if s.EnforcementDigestFormat != digestFormatNetlink || len(s.Receipt.EnforcementDigest) != 2*sha256.Size {
+		t.Fatalf("unexpected default receipt: %+v", s)
 	}
-	nftRequire(t, applyHostDownNetlink(1, veth(1)))
-	if _, err := h.enforcementDigest(scenario.slot); err == nil {
-		t.Fatal("accepted missing host membership")
+	t.Setenv(nftBackendEnv, "netlink")
+	nftRequire(t, h.up("sibling", 2, nil, sibling, io.Discard))
+	t.Setenv(nftBackendEnv, "cli")
+	requireNFTInspection(t, h, s)
+	requireMissingNFT(t, h.updateNet(s.ID, s.Index, plan, io.Discard))
+	requireNFTInspection(t, h, s)
+
+	// Only ip needs an absolute path for teardown with PATH empty. Leave
+	// runHostNFT, configureSlotNS, updateSlotNS and computeDigest untouched.
+	h.netOps = &netOps{
+		deleteNetns: func(n int) error { return run(ip, "netns", "del", namespace(n)) },
+		deleteVeth:  func(n int) error { return run(ip, "link", "del", veth(n)) },
+	}
+	requireMissingNFT(t, h.up("new-slot", 3, nil, plan, io.Discard))
+	requireMissingNFT(t, h.down("sibling", 2))
+	t.Setenv(nftBackendEnv, "netlink")
+	nftRequire(t, h.down("sibling", 2))
+	nftRequire(t, h.updateNet(s.ID, s.Index, plan, io.Discard))
+	updated, err := h.load(1)
+	nftRequire(t, err)
+	if updated.Receipt.Generation != 2 || updated.EnforcementDigestFormat != digestFormatNetlink {
+		t.Fatalf("unexpected updated receipt: %+v", updated)
+	}
+	t.Setenv(nftBackendEnv, "cli")
+	requireNFTInspection(t, h, updated)
+	t.Setenv(nftBackendEnv, "")
+	nftRequire(t, downSlot(h, s.ID))
+
+	// Re-expose the unchanged slot rules through the pinned descriptor:
+	// only the host membership should now be missing from the projection.
+	nftRequire(t, os.WriteFile(path, nil, 0600))
+	nftRequire(t, unix.Mount(fdPath(int(ns.Fd())), path, "", unix.MS_BIND, ""))
+	if _, err := h.enforcementDigest(updated); !errors.Is(err, unix.ENOENT) {
+		t.Fatalf("expected missing host membership, got %v", err)
 	}
 }
