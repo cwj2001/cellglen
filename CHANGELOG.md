@@ -6,7 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Planned `v0.2.1` and `v0.3.0` work is tracked in [ROADMAP.md](ROADMAP.md).
+- Planned `v0.3.0` work is tracked in [ROADMAP.md](ROADMAP.md).
+
+## [0.2.1] - 2026-12-19
+
+Maintenance, zero-error high-concurrency polish, and hot-path efficiency release on top of `v0.2.0`.
+
+### Fixed
+
+- **Guest `envd` post-exit pipe-drain cutoff under heavy vCPU contention**: Replaced the fixed `500 ms` post-exit wait in `internal/envd/process.go` with kernel-informed pipe draining (`TIOCINQ` / `POLLHUP` via `SyscallConn`), closing non-PTY stdin immediately after `cmd.Wait()` outside `stdinMu` while keeping a `500 ms` stall / `5 s` hard cap for leaked grandchildren. Eliminated transient truncated/empty `exec` stdout under `c=1000` CPU preemption (`36,480/36,480` requests with `0` errors on 32 vCPU / 62.5 GiB nested KVM, down from `10/36,480` on `v0.2.0`).
+
+### Performance
+
+- **Burst egress-audit probe coalescing & indexed `Sandbox.list` catalog cache**:
+  - Coalesced concurrent egress-audit persistence probes via `singleflight` with a `500 ms` positive-only TTL, eliminating SQLite writer contention and `502` bursts during dense concurrent creates (`0/1,000` `502`s at `c=1000`).
+  - Added an `UpdateHook`-invalidated lightweight catalog index with batched page-only loading, byte-bounded caches, deep-copied delivery boundaries, and cancellation-aware queries. On `500` live VMs, `GET /v2/sandboxes` dropped from `211.7 → 51.4 ms` (`limit=1000`) and `848.7 → 206.1 ms` (5-page `limit=100`, `4.12×` faster).
+- **`data-gateway` & `node-agent` zero-redundancy data-plane forwarding**:
+  - Reused the `datagateway.Handler` and shared reverse proxy across requests, introduced unforgeable `InspectValidated` / `OutboundBinding`, and removed duplicate inspect passes and redundant header cloning.
+  - Reduced `BenchmarkDataGatewayProxy` latency by `-31.0%` (`-26 allocs/op`), cut `cellglen` CPU/request by `-12.4%` to `-20.0%` on `64 KiB` file traffic, and sustained `4,581.5 ops/s` (`0` errors) on `c=1000` `exec`.
+- **Parallel pooled local `FCSDF1` diff hibernation & restore**:
+  - Pooled multi-core `zstd` (`SpeedFastest`, wire-compatible RFC 8878), pipelined async SHA-256 verification, `errgroup`-parallel `mem`/`rootfs`/`state` processing, `SEEK_DATA` hole skipping, and per-chunk cancellation checks.
+  - Cut 32 MiB memory + 8 MiB rootfs dirty local hibernation P50 from `1,471 → 738.6 ms` (`1.99×` faster) and restore P50 from `1,470 → 854.3 ms` (`1.72×` faster) at identical `25.10 MiB` archive size.
 
 ## [0.2.0] - 2026-12-19
 
@@ -72,6 +92,7 @@ Initial open-source release of CellGlen: self-hosted, E2B-compatible Firecracker
 - **Documentation & repeatable verification suites**:
   - Full operator and integration documentation under [`docs/`](docs/index.md), benchmark baselines in [`docs/operations/benchmarks.md`](docs/operations/benchmarks.md), repeatable harnesses in [`validation/benchmarks/`](validation/benchmarks/README.md), and the zero-trust demo in [`examples/zero-trust-demo/`](examples/zero-trust-demo/README.md).
 
-[Unreleased]: https://github.com/cwj2001/cellglen/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/cwj2001/cellglen/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/cwj2001/cellglen/releases/tag/v0.2.1
 [0.2.0]: https://github.com/cwj2001/cellglen/releases/tag/v0.2.0
 [0.1.0]: https://github.com/cwj2001/cellglen/releases/tag/v0.1.0

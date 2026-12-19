@@ -17,13 +17,15 @@ Building on the `v0.1.0` Firecracker single-host/PostgreSQL HA baseline, `v0.2.0
 
 See [project status and limits](docs/reference/limits.md) and the [CLI reference](docs/reference/cli.md) for the complete shipped scope.
 
-## v0.2.1 (maintenance & high-density polish)
+## v0.2.1 (current maintenance & high-density polish)
 
-- Fix high-load guest `envd` `500 ms` post-exit pipe-drain cutoff under heavy vCPU contention.
-- Coalesce burst egress-audit persistence health probes to eliminate SQLite writer contention during large create bursts.
-- Add O(1) cursor-indexed paginated `Sandbox.list` for dense fleets.
-- Reduce `data-gateway` per-request allocations and redundant inspect work.
-- Speed up local dirty-page hibernation compression (`SpeedFastest` / parallel zstd) and add batch observability improvements such as `GET /sandboxes/metrics`.
+Shipped on top of `v0.2.0`:
+
+- Fixed high-load guest `envd` `500 ms` post-exit pipe-drain cutoff under heavy vCPU contention.
+- Coalesced burst egress-audit persistence health probes to eliminate SQLite writer contention during large create bursts.
+- Added an `UpdateHook`-invalidated lightweight catalog index with page-only loading for fast paginated `Sandbox.list` on dense fleets.
+- Reduced `data-gateway` and `node-agent` per-request allocations and eliminated duplicate inspect / header cloning work.
+- Parallelized and pooled local dirty-page `FCSDF1` diff hibernation and restore (`SpeedFastest` multi-core zstd + pipelined SHA-256).
 
 ## v0.3.0 (AI agent UX & template loop)
 
