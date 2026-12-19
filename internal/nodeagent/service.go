@@ -76,6 +76,7 @@ type TemplateInfo struct {
 	ManifestSHA256 string            `json:"manifestSHA256"`
 	Profile        imagespec.Profile `json:"profile"`
 	Ready          bool              `json:"ready"`
+	Managed        bool              `json:"managed,omitempty"`
 }
 type NodeInfo struct {
 	Owner                      core.ExecutionOwner `json:"owner"`

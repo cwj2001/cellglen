@@ -375,7 +375,7 @@ func (r templateRegistration) spec() worker.TemplateConfig {
 }
 
 func (r templateRegistration) info() TemplateInfo {
-	return TemplateInfo{TemplateID: r.Bundle.TemplateID, ManifestSHA256: r.Bundle.ManifestSHA256, Profile: r.Bundle.Profile, Ready: true}
+	return TemplateInfo{TemplateID: r.Bundle.TemplateID, ManifestSHA256: r.Bundle.ManifestSHA256, Profile: r.Bundle.Profile, Ready: true, Managed: true}
 }
 
 func (r templateRegistration) matches(meta worker.TemplateMetadata) bool {

@@ -70,6 +70,22 @@ func TestFirecrackerDynamicTemplateCheckpointRoundTrip(t *testing.T) {
 			fcMust(t, f.ImportCheckpoint(ctx, file, fence.ArtifactID, graph, fence))
 			fcMust(t, f.ProveCheckpointGraph(ctx, fence.ArtifactID, graph))
 			fcMust(t, f.RemoveCheckpointGraph(ctx, fence.ArtifactID, graph))
+
+			// A restart can lose both registrations while the agent still
+			// holds the capture evidence needed to retire this snapshot.
+			fcMust(t, f.UnregisterTemplate(alias.ID))
+			fcMust(t, f.UnregisterTemplate(spec.ID))
+			if f.TemplateCheckpointCompatible(spec.ID, capture.Runtime) == nil {
+				t.Fatal("lost template still available for restore")
+			}
+			fcMust(t, f.ProveCheckpointCapture(ctx, s, capture))
+			foreign := capture
+			foreign.NativeDigest = "sha256:" + digestBytes([]byte("other"))
+			if f.ProveCheckpointCapture(ctx, s, foreign) == nil {
+				t.Fatal("accepted foreign capture evidence without a template")
+			}
+			fcMust(t, f.RemoveSnapshot(ctx, s))
+			fcMust(t, f.ProveSnapshotAbsent(ctx, s.ID))
 		})
 	}
 }

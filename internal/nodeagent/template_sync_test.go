@@ -182,7 +182,7 @@ func TestTemplateSyncLiveCatalog(t *testing.T) {
 			mustOK(t, err)
 			info, err := syncer.SyncTemplate(ctx, req)
 			mustOK(t, err)
-			want := TemplateInfo{TemplateID: req.TemplateID, ManifestSHA256: req.ManifestSHA256, Profile: imagespec.Profile{CPUCount: 2, MemoryMB: 128, DiskSizeMB: 1}, Ready: true}
+			want := TemplateInfo{TemplateID: req.TemplateID, ManifestSHA256: req.ManifestSHA256, Profile: imagespec.Profile{CPUCount: 2, MemoryMB: 128, DiskSizeMB: 1}, Ready: true, Managed: true}
 			if info != want {
 				t.Fatalf("sync info %+v, want %+v", info, want)
 			}

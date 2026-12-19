@@ -172,6 +172,35 @@ func (g *installedTemplateGate) Info(ctx context.Context) (nodeagent.NodeInfo, e
 	return info, err
 }
 
+type stalledTemplateReader struct{}
+
+func (stalledTemplateReader) LookupTemplate(ctx context.Context, _ string) (templatebuild.BuildRecord, error) {
+	<-ctx.Done()
+	return templatebuild.BuildRecord{}, ctx.Err()
+}
+
+func (stalledTemplateReader) ListManagedTemplates(ctx context.Context) ([]templatebuild.BuildRecord, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestOnlineTemplateStalledMetadataAllowsStaticRequests(t *testing.T) {
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1)
+	f.app.templateMetadata = stalledTemplateReader{}
+	f.public.Timeout = time.Second
+	f.request(f.public, "GET", "/v2/templates", "", nil, 200)
+	f.request(f.public, "POST", "/v2/sandboxes", `{"templateID":"base"}`, nil, 201)
+}
+
+func requireOnlyStaticTemplate(t *testing.T, f *controllerHTTPFixture) {
+	t.Helper()
+	resp, raw := doE2BReq(t, f.server, f.key, "GET", "/v2/templates", "")
+	var list []templateCatalogEntry
+	if resp.StatusCode != 200 || json.Unmarshal(raw, &list) != nil || len(list) != 1 || list[0].TemplateID != "base" {
+		t.Fatalf("expected only the static template: %d %s", resp.StatusCode, raw)
+	}
+}
+
 func TestOnlineTemplateInstalledButUnpublished(t *testing.T) {
 	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1)
 	n := f.app.router.nodes()[0]
@@ -192,6 +221,13 @@ func TestOnlineTemplateInstalledButUnpublished(t *testing.T) {
 	if len(publishing["manifestSHA256"].(string)) != 64 || len(publishing["bundleSHA256"].(string)) != 64 || publishing["bundleBytes"].(float64) <= 0 || publishing["finishedAt"] != nil {
 		t.Fatalf("published identity missing during install: %v", publishing)
 	}
+	// This replica saw the installation but has never read the reservation.
+	cold := readOnlyTemplatePeer(t, f)
+	cold.app.templateMetadata = stalledTemplateReader{}
+	cold.public.Timeout = time.Second
+	cold.request(cold.public, "POST", "/v2/sandboxes", `{"templateID":"runtime"}`, nil, 503)
+	requireOnlyStaticTemplate(t, cold)
+
 	peer := readOnlyTemplatePeer(t, f)
 	requireTemplateHidden(t, f, "template is not ready")
 	requireTemplateHidden(t, peer, "template is not ready")
@@ -341,16 +377,18 @@ func TestOnlineTemplateMetadataUnavailableFailsClosed(t *testing.T) {
 	if err := f.app.policy.Close(); err != nil {
 		t.Fatal(err)
 	}
-	peer.request(peer.public, "GET", "/v1/templates", "", nil, 503)
-	peer.request(peer.public, "GET", "/v2/templates", "", nil, 503)
-	peer.request(peer.public, "GET", "/templates/aliases/py", "", nil, 503)
-	peer.request(peer.public, "POST", "/sandboxes", `{"templateID":"base"}`, nil, 503)
-	peer.request(peer.public, "DELETE", "/templates/runtime", "", nil, 503)
-	for _, name := range []string{"runtime", "py", "base"} {
-		f.request(f.public, "POST", "/sandboxes", `{"templateID":"`+name+`"}`, nil, 503)
-		f.request(f.public, "GET", "/templates/aliases/"+name, "", nil, 503)
+	for _, replica := range []*controllerHTTPFixture{peer, f} {
+		replica.request(replica.public, "GET", "/v1/templates", "", nil, 200)
+		requireOnlyStaticTemplate(t, replica)
+		replica.request(replica.public, "GET", "/templates/aliases/base", "", nil, 200)
+		replica.request(replica.public, "POST", "/sandboxes", `{"templateID":"base"}`, nil, 201)
+		for _, name := range []string{"runtime", "py"} {
+			replica.request(replica.public, "POST", "/sandboxes", `{"templateID":"`+name+`"}`, nil, 503)
+			replica.request(replica.public, "GET", "/templates/aliases/"+name, "", nil, 503)
+		}
 	}
-	for _, route := range []string{"/v1/templates", "/v2/templates", "/v3/templates", path} {
+	peer.request(peer.public, "DELETE", "/templates/runtime", "", nil, 503)
+	for _, route := range []string{"/v3/templates", path} {
 		f.request(f.public, "GET", route, "", nil, 503)
 	}
 	f.request(f.public, "POST", strings.TrimSuffix(path, "/status"), "", nil, 503)

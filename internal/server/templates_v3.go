@@ -224,31 +224,46 @@ func templateBuildError(w http.ResponseWriter, err error) {
 	}
 }
 
-// Builders and replicas that have observed even one reservation fail closed.
-// The readers are immutable after startup; promotion is one-way.
-func (s *sandboxGateway) activeTemplateMetadata() templatebuild.MetadataReader {
-	if s.templateMetadata != nil {
-		return s.templateMetadata
+// Metadata can mask a static name, but an outage must not gate unrelated
+// static templates. Only a current ready publication authorizes a managed one.
+const templateReadTimeout = 100 * time.Millisecond
+
+func (s *sandboxGateway) staticTemplate(name string) bool {
+	s.router.mu.RLock()
+	defer s.router.mu.RUnlock()
+	for _, n := range s.router.byID {
+		if t, ok := n.templateFor(name); ok && !t.Managed {
+			return true
+		}
 	}
-	if s.managedMetadataActive.Load() {
-		return s.probeTemplateMetadata
+	return false
+}
+
+// Check the selected observation too: it can change during placement.
+func matchesPublication(t nodeagent.TemplateInfo, manifest string) bool {
+	if manifest == "" {
+		return !t.Managed
 	}
-	return nil
+	return t.ManifestSHA256 == manifest
 }
 
 func (s *sandboxGateway) lookupManagedTemplate(ctx context.Context, name string) (templatebuild.BuildRecord, error) {
-	if reader := s.activeTemplateMetadata(); reader != nil {
-		return reader.LookupTemplate(ctx, name)
-	}
-	if s.probeTemplateMetadata == nil {
+	if s.templateMetadata == nil {
 		return templatebuild.BuildRecord{}, templatebuild.ErrNotFound
 	}
-	rec, err := s.probeTemplateMetadata.LookupTemplate(ctx, name)
-	if err == nil {
-		s.managedMetadataActive.Store(true)
-	} else if !s.managedMetadataActive.Load() {
-		// A concurrent positive probe also makes this read strict.
-		return templatebuild.BuildRecord{}, templatebuild.ErrNotFound
+	ctx, cancel := context.WithTimeout(ctx, templateReadTimeout)
+	defer cancel()
+	rec, err := s.templateMetadata.LookupTemplate(ctx, name)
+	switch {
+	case errors.Is(err, templatebuild.ErrNotFound):
+		s.managedNames.Delete(name)
+	case s.staticTemplate(name):
+		// Remember namespace collisions, not a history of every online build.
+		if err == nil {
+			s.managedNames.Store(name, struct{}{})
+		} else if _, reserved := s.managedNames.Load(name); !reserved {
+			err = templatebuild.ErrNotFound
+		}
 	}
 	return rec, err
 }
@@ -271,40 +286,45 @@ func (s *sandboxGateway) resolveTemplate(ctx context.Context, name string) (id, 
 // node entry. The SDK also lists published templates without a ready host.
 func (s *sandboxGateway) visibleTemplates(ctx context.Context, includeUninstalled bool) (templateCatalogResponse, map[string]*templatebuild.BuildRecord, error) {
 	catalog := s.router.templateCatalog(s.cfg.TemplateID)
-	reader := s.activeTemplateMetadata()
-	if reader == nil {
-		reader = s.probeTemplateMetadata
-		if reader == nil {
-			return catalog, nil, nil
+	var managed []templatebuild.BuildRecord
+	var err error
+	if s.templateMetadata != nil {
+		readCtx, cancel := context.WithTimeout(ctx, templateReadTimeout)
+		managed, err = s.templateMetadata.ListManagedTemplates(readCtx)
+		cancel()
+		if err != nil {
+			managed = nil
+			catalog.Complete = false
 		}
 	}
-	managed, err := reader.ListManagedTemplates(ctx)
-	if err != nil {
-		if s.activeTemplateMetadata() == nil {
-			return catalog, nil, nil
+	var builds map[string]*templatebuild.BuildRecord
+	if len(managed) != 0 {
+		builds = make(map[string]*templatebuild.BuildRecord, len(managed))
+		for i := range managed {
+			rec := &managed[i]
+			builds[rec.Spec.TemplateID], builds[rec.Spec.Alias] = rec, rec
 		}
-		return templateCatalogResponse{}, nil, err
-	}
-	if len(managed) == 0 {
-		return catalog, nil, nil
-	}
-	if s.templateMetadata == nil {
-		s.managedMetadataActive.Store(true)
-	}
-	builds := make(map[string]*templatebuild.BuildRecord, len(managed))
-	for i := range managed {
-		rec := &managed[i]
-		builds[rec.Spec.TemplateID], builds[rec.Spec.Alias] = rec, rec
 	}
 	catalog.Templates = slices.DeleteFunc(catalog.Templates, func(entry templateCatalogEntry) bool {
 		rec := builds[entry.TemplateID]
-		return rec != nil && (rec.Status != templatebuild.StatusReady || rec.Spec.TemplateID != entry.TemplateID || rec.ManifestSHA256 != entry.ManifestSHA256)
+		if rec != nil {
+			if !entry.managed {
+				s.managedNames.Store(entry.TemplateID, struct{}{})
+			}
+			return rec.Status != templatebuild.StatusReady || rec.Spec.TemplateID != entry.TemplateID || rec.ManifestSHA256 != entry.ManifestSHA256
+		}
+		if err != nil {
+			_, reserved := s.managedNames.Load(entry.TemplateID)
+			return entry.managed || reserved
+		}
+		s.managedNames.Delete(entry.TemplateID)
+		return entry.managed
 	})
-	if rec := builds[catalog.DefaultTemplateID]; rec != nil && rec.Status != templatebuild.StatusReady {
+	if catalog.DefaultTemplateID != "" && !slices.ContainsFunc(catalog.Templates, func(entry templateCatalogEntry) bool { return entry.Default }) {
 		catalog.DefaultTemplateID = ""
 	}
-	if !includeUninstalled {
-		return catalog, builds, nil
+	if !includeUninstalled || len(managed) == 0 {
+		return catalog, builds, err
 	}
 	observed := catalog.Templates
 	for i := range managed {

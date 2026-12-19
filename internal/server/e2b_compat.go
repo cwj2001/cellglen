@@ -589,7 +589,7 @@ func (s *sandboxGateway) e2bMetrics(w http.ResponseWriter, r *http.Request) {
 // e2bTemplates implements E2B v2.55.0 GET /v2/templates -> 200 Template[].
 func (s *sandboxGateway) e2bTemplates(w http.ResponseWriter, r *http.Request) {
 	catalog, builds, err := s.visibleTemplates(r.Context(), true)
-	if err != nil {
+	if err != nil && (len(catalog.Templates) == 0 || r.URL.Path == "/v3/templates") {
 		templateBuildError(w, err)
 		return
 	}
@@ -647,10 +647,6 @@ func (s *sandboxGateway) e2bTemplateAlias(w http.ResponseWriter, r *http.Request
 		return
 	}
 	catalog, builds, err := s.visibleTemplates(r.Context(), true)
-	if err != nil {
-		templateBuildError(w, err)
-		return
-	}
 	if rec := builds[alias]; rec != nil {
 		alias = rec.Spec.TemplateID
 	}
@@ -659,6 +655,10 @@ func (s *sandboxGateway) e2bTemplateAlias(w http.ResponseWriter, r *http.Request
 			writeJSON(w, http.StatusOK, map[string]any{"templateID": entry.TemplateID, "public": true, "readyNodes": entry.ReadyNodes})
 			return
 		}
+	}
+	if err != nil {
+		templateBuildError(w, err)
+		return
 	}
 	reject(w, http.StatusNotFound, "template not found")
 }

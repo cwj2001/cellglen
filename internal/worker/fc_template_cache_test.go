@@ -51,6 +51,33 @@ func requireTemplateCache(t *testing.T, f *Firecracker, dir string, m fctemplate
 	}
 }
 
+func TestFirecrackerTemplateStagingOwnership(t *testing.T) {
+	c, _ := fcTemplateFixture(t, 1)
+	parent := filepath.Join(c.Home, "snapshots")
+	for _, name := range []string{".template-store", ".template-link", ".template-dir", ".template-interrupted"} {
+		fcMust(t, os.MkdirAll(filepath.Join(parent, name), 0700))
+	}
+	data := filepath.Join(parent, ".template-store", "data")
+	fcMust(t, os.WriteFile(data, []byte("keep"), 0600))
+	fcMust(t, os.Symlink(data, filepath.Join(parent, ".template-link", fcTemplateStageMarker)))
+	fcMust(t, os.Mkdir(filepath.Join(parent, ".template-dir", fcTemplateStageMarker), 0700))
+	stage := filepath.Join(parent, ".template-interrupted")
+	fcMust(t, os.WriteFile(filepath.Join(stage, fcTemplateStageMarker), nil, 0600))
+
+	_, _, err := loadFCTemplate(c)
+	fcMust(t, err)
+	if got, err := os.ReadFile(data); err != nil || string(got) != "keep" {
+		t.Fatalf("unrelated template store changed: %q, %v", got, err)
+	}
+	for _, name := range []string{".template-link", ".template-dir"} {
+		_, err := os.Lstat(filepath.Join(parent, name, fcTemplateStageMarker))
+		fcMust(t, err)
+	}
+	if _, err := os.Lstat(stage); !os.IsNotExist(err) {
+		t.Fatalf("interrupted staging survived startup: %v", err)
+	}
+}
+
 func TestFirecrackerTemplateCacheInterruptedPublication(t *testing.T) {
 	for _, phase := range []string{"reserving", "unknown-staging", "renamed", "unknown-renamed", "committed", "corrupt", "wrong-identity"} {
 		t.Run(phase, func(t *testing.T) {
@@ -83,6 +110,7 @@ func TestFirecrackerTemplateCacheInterruptedPublication(t *testing.T) {
 			switch phase {
 			case "reserving", "unknown-staging":
 				fcMust(t, os.Mkdir(stage, 0700))
+				fcMust(t, os.WriteFile(filepath.Join(stage, fcTemplateStageMarker), nil, 0600))
 				fcMust(t, os.WriteFile(filepath.Join(stage, "snapshot.mem"), []byte("partial"), 0600))
 			default:
 				// Publish real, synced copies without settling the outstanding claim.
