@@ -44,8 +44,9 @@ type journal struct {
 	catalogBindings  catalogCache[*catalogBinding]
 	catalogLifetimes map[string]bool
 
-	portsGen     uint64
-	bindingPorts map[string][]core.PortMapping
+	portsGen       uint64
+	portCacheLimit int
+	bindingPorts   map[string][]core.PortMapping
 
 	obsAuthGen uint64
 	obsAuth    catalogCache[cachedObservationAuth]
@@ -130,7 +131,8 @@ func (j *journal) connectHook(conn *sqlite3.SQLiteConn) error {
 	j.cacheMu.Unlock()
 	conn.RegisterUpdateHook(func(op int, _ string, table string, rowid int64) {
 		catalog := table == "bindings" || table == "deadlines"
-		ports := table == "binding_ports"
+		// Direct peers have no binding_ports rows to invalidate on pruning.
+		ports := table == "binding_ports" || table == "bindings" && op == sqlite3.SQLITE_DELETE
 		auth := table == "operations" || table == "intents" || table == "authority"
 		if !catalog && !ports && !auth {
 			return
@@ -267,7 +269,7 @@ func openJournal(c Config, pool string) (*journal, error) {
 		return fail(e)
 	}
 	u := url.URL{Scheme: "file", Path: path}
-	j := &journal{lock: lock}
+	j := &journal{lock: lock, portCacheLimit: max(1, c.MaxInstances)}
 	db := sql.OpenDB(&journalConnector{
 		driver: &sqlite3.SQLiteDriver{ConnectHook: j.connectHook},
 		dsn:    u.String() + "?_journal_mode=WAL&_synchronous=FULL&_foreign_keys=on&_busy_timeout=10000&_txlock=immediate",
@@ -359,14 +361,17 @@ func digestPayload(b []byte) string {
 	h := sha256.Sum256(b)
 	return hex.EncodeToString(h[:])
 }
-func (j *journal) binding(id, kind string) ([]byte, string, error) {
+func (j *journal) binding(ctx context.Context, id, kind string) ([]byte, string, error) {
 	var b []byte
 	var phase string
-	e := j.db.QueryRow("SELECT payload,phase FROM bindings WHERE id=? AND kind=?", id, kind).Scan(&b, &phase)
+	e := j.db.QueryRowContext(ctx, "SELECT payload,phase FROM bindings WHERE id=? AND kind=?", id, kind).Scan(&b, &phase)
 	return b, phase, e
 }
 func (j *journal) instance(id string) (core.Instance, string, error) {
-	b, p, e := j.binding(id, "instance")
+	return j.instanceContext(context.Background(), id)
+}
+func (j *journal) instanceContext(ctx context.Context, id string) (core.Instance, string, error) {
+	b, p, e := j.binding(ctx, id, "instance")
 	var i instanceDTO
 	if e == nil {
 		e = json.Unmarshal(b, &i)
@@ -597,6 +602,12 @@ func (j *journal) cachedBindingPorts(ctx context.Context, id string) ([]core.Por
 	if !j.cacheClosed && j.portsGen == gen {
 		if j.bindingPorts == nil {
 			j.bindingPorts = make(map[string][]core.PortMapping)
+		} else if len(j.bindingPorts) >= j.portCacheLimit {
+			// Empty reservations count too, including during terminal retention.
+			for old := range j.bindingPorts {
+				delete(j.bindingPorts, old)
+				break
+			}
 		}
 		j.bindingPorts[id] = ports
 	}
@@ -636,7 +647,10 @@ func (j *journal) cachedObservationAuthority(ctx context.Context, opKey string) 
 }
 
 func (j *journal) snapshot(id string) (core.Snapshot, string, error) {
-	b, p, e := j.binding(id, "snapshot")
+	return j.snapshotContext(context.Background(), id)
+}
+func (j *journal) snapshotContext(ctx context.Context, id string) (core.Snapshot, string, error) {
+	b, p, e := j.binding(ctx, id, "snapshot")
 	var s snapshotDTO
 	if e == nil {
 		e = json.Unmarshal(b, &s)

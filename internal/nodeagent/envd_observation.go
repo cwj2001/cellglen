@@ -17,18 +17,16 @@ import (
 // applicableObservation authenticates the accepted command and completion.
 // A transfer retains its audit observation but cannot advertise it as current.
 func (a *Agent) applicableObservation(i instanceDTO) bool {
-	return a.applicableObservationAt(i, a.wallTime())
+	return a.applicableObservationAt(context.Background(), i, a.wallTime())
 }
 
-func (a *Agent) applicableObservationAt(i instanceDTO, now time.Time) bool {
-	var binding []byte
-	var phase string
+func (a *Agent) applicableObservationAt(ctx context.Context, i instanceDTO, now time.Time) bool {
+	binding, phase, err := a.journal.binding(ctx, i.ID, "instance")
 	var current instanceDTO
-	if a.journal.db.QueryRow("SELECT payload,phase FROM bindings WHERE id=? AND kind='instance'", i.ID).Scan(&binding, &phase) != nil ||
-		json.Unmarshal(binding, &current) != nil {
+	if err != nil || json.Unmarshal(binding, &current) != nil {
 		return false
 	}
-	return a.applicableObservationFromBindingAt(context.Background(), i, current, binding, phase, now)
+	return a.applicableObservationFromBindingAt(ctx, i, current, binding, phase, now)
 }
 
 // The caller holds a.mu and supplies the current binding read under that same
@@ -72,7 +70,7 @@ func (a *Agent) applicableObservationFromBindingAt(ctx context.Context, i, curre
 	// (Stage=="running", Origin=="ready", PreviousKey=="") never started a new
 	// cycle, so the original create/restore witness remains authoritative.
 	if auth.hasSuspension {
-		r, rErr := a.suspension(i.ID)
+		r, rErr := a.suspensionContext(ctx, i.ID)
 		if rErr != nil || r.Stage != "running" || r.Origin != "ready" || r.PreviousKey != "" {
 			return false
 		}
@@ -174,17 +172,17 @@ func (a *Agent) applicableResumeObservationAt(ctx context.Context, i, current in
 	// current-cycle source independently of its different destination sample.
 	currentRemoteBacking := false
 	for _, backing := range r.Backings {
-		snapshot, phase, readErr := a.journal.snapshot(backing.SnapshotID)
+		snapshot, phase, readErr := a.journal.snapshotContext(ctx, backing.SnapshotID)
 		if readErr != nil || phase != suspensionBackingPhase || snapshot.Owner != i.Owner || snapshot.SourceID != i.ID ||
 			snapshot.AccessToken != i.AccessToken || snapshot.StorageMode != i.StorageMode || snapshot.StorageBindingID != i.StorageBindingID {
 			return false
 		}
-		captured, captureErr := a.capturedCheckpoint(backing.SnapshotID)
+		captured, captureErr := a.capturedCheckpointContext(ctx, backing.SnapshotID)
 		if captureErr == nil {
-			if !a.authenticSuspensionCapture(snapshot, captured) {
+			if !a.authenticSuspensionCapture(ctx, snapshot, captured) {
 				return false
 			}
-		} else if backing.Kind == "imported" {
+		} else if backing.Kind == "imported" || ctx.Err() != nil {
 			return false
 		}
 		if backing.Kind == "imported" && backing.OperationKey == q.Key && backing.FreezeKey == r.FreezeKey {
@@ -271,12 +269,12 @@ func (a *Agent) sameObservationLifetimeBinding(current, canonical core.Instance)
 }
 
 func (a *Agent) descriptorInstance(i core.Instance) instanceDTO {
-	return a.descriptorInstanceAt(i, a.wallTime())
+	return a.descriptorInstanceAt(context.Background(), i, a.wallTime())
 }
 
-func (a *Agent) descriptorInstanceAt(i core.Instance, now time.Time) instanceDTO {
+func (a *Agent) descriptorInstanceAt(ctx context.Context, i core.Instance, now time.Time) instanceDTO {
 	d := instanceWire(i)
-	if !d.EnvdObservation.IsZero() && !a.applicableObservationAt(d, now) {
+	if !d.EnvdObservation.IsZero() && !a.applicableObservationAt(ctx, d, now) {
 		d.EnvdObservation = core.EnvdObservation{}
 	}
 	return d
