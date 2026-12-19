@@ -258,6 +258,14 @@ type upgradeResponseWriter struct {
 	stream *streamIO
 }
 
+// ReverseProxy waits for the opposite copy after a successful CloseWrite.
+// WebSockets have no independent half-streams: hide CloseWrite on both ends
+// so even clean EOF makes the proxy close the whole tunnel.
+type halfCloseStream interface {
+	io.ReadWriteCloser
+	CloseWrite() error
+}
+
 func (u *upgradeResponseWriter) Unwrap() http.ResponseWriter { return u.ResponseWriter }
 
 func (u *upgradeResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
@@ -274,6 +282,9 @@ func (u *upgradeResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	}
 	s.hijacked, s.hijackedConn = true, conn
 	s.mu.Unlock()
+	if _, ok := conn.(halfCloseStream); ok {
+		conn = struct{ net.Conn }{conn}
+	}
 	return conn, rw, nil
 }
 
@@ -330,8 +341,10 @@ func PrepareStreamResponse(ctx context.Context, w http.ResponseWriter, response 
 		return
 	}
 	if response != nil && response.StatusCode == http.StatusSwitchingProtocols {
-		// ReverseProxy needs the original io.ReadWriteCloser, not the
-		// one-way HTTP response wrapper or Connection: close framing.
+		// Preserve the duplex body and upgrade framing, but not CloseWrite.
+		if body, ok := response.Body.(halfCloseStream); ok {
+			response.Body = struct{ io.ReadWriteCloser }{body}
+		}
 		if s.input != nil {
 			s.input.stop()
 		}

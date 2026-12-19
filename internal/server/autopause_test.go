@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
@@ -163,6 +164,50 @@ func waitHTTPAutoPause(t *testing.T, f *controllerHTTPFixture, id, want string) 
 	}
 }
 
+func TestAutoPauseTrafficBeforeReaper(t *testing.T) {
+	for _, traffic := range []string{"data", "code-token", "code-api-key", "remote-code"} {
+		t.Run(traffic, func(t *testing.T) {
+			t.Parallel()
+			f, engine := autoPauseHTTPFixture(t, traffic == "remote-code")
+			t.Cleanup(f.app.closeCodeInterpreter)
+			created := f.request(f.public, "POST", "/v2/sandboxes", `{"autoPause":true,"timeout":1}`, nil, 201)
+			id, token := created["sandboxID"].(string), created["envdAccessToken"].(string)
+			contexts := "/v1/sandboxes/" + id + "/code/contexts"
+			i, err := f.app.owned(t.Context(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The one-second reaper started before create. Hit the active
+			// deadline just after its first tick, not an admitted suspension.
+			time.Sleep(time.Until(i.ExpiresAt))
+			var expired *nodeagent.Error
+			if _, err := f.app.owned(t.Context(), id); !errors.As(err, &expired) || expired.Code != "expired" {
+				t.Fatalf("expected pre-reaper expiry, got %v", err)
+			}
+			hostRequest(t, f, "GET", contexts, "", "wrong", "", 401)
+			f.request(f.public, "GET", contexts, "", map[string]string{"X-Access-Token": "wrong"}, 401)
+			if engine.restores.Load() != 0 {
+				t.Fatal("bad credentials woke the expired sandbox")
+			}
+			switch traffic {
+			case "data":
+				status, body, err := autoPauseHTTPData(f, id, token, "GET", "seed", "")
+				if err != nil || status != 200 || body != "retained" {
+					t.Fatalf("data after expiry: %d %q %v", status, body, err)
+				}
+			case "code-api-key":
+				f.request(f.public, "GET", contexts, "", nil, 200)
+			default:
+				hostRequest(t, f, "GET", contexts, "", token, "", 200)
+			}
+			awake, err := f.app.owned(t.Context(), id)
+			if err != nil || awake.State != "running" || !awake.ExpiresAt.After(i.ExpiresAt) || engine.restores.Load() != 1 {
+				t.Fatalf("expected one fresh running lease: state=%s restores=%d err=%v", awake.State, engine.restores.Load(), err)
+			}
+		})
+	}
+}
+
 func TestAutoPauseHTTPExpiryAndConcurrentTraffic(t *testing.T) {
 	for _, route := range []string{"/v2/sandboxes", "/sandboxes"} {
 		t.Run(route, func(t *testing.T) {
@@ -304,6 +349,74 @@ func TestAutoPauseGetHostWebSocketAndSignedFiles(t *testing.T) {
 				t.Fatalf("echo=%q restores=%d err=%v", reply, engine.restores.Load(), err)
 			}
 			f.request(f.public, "DELETE", "/sandboxes/"+id, "", nil, 204)
+		})
+	}
+}
+
+func TestIdleRemoteWebSocketTermination(t *testing.T) {
+	for _, action := range []string{"delete", "suspend", "expiry", "client-fin"} {
+		t.Run(action, func(t *testing.T) {
+			t.Parallel()
+			disconnected := make(chan struct{})
+			f, _ := autoPauseHTTPFixtureWithApp(t, true, websocket.Handler(func(ws *websocket.Conn) {
+				defer close(disconnected)
+				_, _ = io.Copy(io.Discard, ws)
+			}))
+			body := `{"autoPause":true}`
+			if action == "expiry" {
+				body = `{"autoPause":true,"timeout":2}`
+			}
+			created := f.request(f.public, "POST", "/v2/sandboxes", body, nil, 201)
+			id := created["sandboxID"].(string)
+			done := make(chan struct{})
+			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				f.app.ServeHTTP(w, r)
+			}))
+			defer gateway.Close()
+			conn, err := net.DialTimeout("tcp", gateway.Listener.Addr().String(), 3*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			conn.SetDeadline(time.Now().Add(5 * time.Second))
+			cfg, err := websocket.NewConfig("ws://8080-"+id+".apps.example/echo", "https://client.example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ws, err := websocket.NewClient(cfg, conn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ws.Close()
+			switch action {
+			case "delete":
+				f.request(f.public, "DELETE", "/sandboxes/"+id, "", nil, 204)
+			case "suspend":
+				f.request(f.public, "POST", "/v1/sandboxes/"+id+"/suspend", `{"level":"resident","operationID":"idle"}`, nil, 200)
+			case "client-fin":
+				if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Do not read the FIN or close the client to help the proxy return.
+			// Receiving EOF alone would also pass on a leaked half-open tunnel.
+			until := time.Now().Add(2 * time.Second)
+			if action == "expiry" {
+				until = until.Add(2 * time.Second)
+			}
+			for side, settled := range map[string]<-chan struct{}{"gateway": done, "guest": disconnected} {
+				select {
+				case <-settled:
+				case <-time.After(time.Until(until)):
+					t.Fatalf("%s handler still blocked after %s", side, action)
+				}
+			}
+			conn.SetReadDeadline(until)
+			var netErr net.Error
+			if n, err := conn.Read(make([]byte, 1)); n != 0 || err == nil || errors.As(err, &netErr) && netErr.Timeout() {
+				t.Fatalf("downstream socket still open: n=%d err=%v", n, err)
+			}
 		})
 	}
 }
@@ -530,33 +643,43 @@ func TestAutoPauseControllerSingleflightAndCredentialFence(t *testing.T) {
 type settlingWakeService struct {
 	*wakeProbeService
 	observations atomic.Int32
+	settledAt    time.Time
 }
 
 func (p *settlingWakeService) Instance(ctx context.Context, id string) (core.Instance, error) {
 	i, err := p.wakeProbeService.Instance(ctx, id)
 	switch p.observations.Add(1) {
 	case 1:
+		return core.Instance{}, &nodeagent.Error{Code: "expired"}
+	case 2:
 		i.State = "unknown"
 		return i, &nodeagent.Error{Code: "operation_pending", Pending: true}
-	case 2:
-		return core.Instance{}, nodeagent.ErrConflict
 	case 3:
-		i.State = "suspension-pending"
+		return core.Instance{}, nodeagent.ErrConflict
+	default:
+		if time.Now().Before(p.settledAt) {
+			i.State = "suspension-pending"
+		}
 	}
 	return i, err
 }
 
 func TestAutoPauseControllerWaitsForSuspension(t *testing.T) {
-	owner := core.ExecutionOwner{NodeID: "node", Incarnation: "birth", Generation: 1}
-	i := core.Instance{ID: "sandbox", Owner: owner, AccessToken: "valid", Ports: []core.PortMapping{{GuestPort: core.EnvdPort}}, State: "paused", AutoPause: true, AutoPauseTimeoutSeconds: 30}
-	p := &settlingWakeService{wakeProbeService: &wakeProbeService{instance: i, status: 409, started: make(chan struct{}), release: make(chan struct{})}}
-	close(p.release)
-	node := &executionNode{service: p, info: nodeagent.NodeInfo{Owner: owner, RouteTag: core.ExecutionRouteTag(owner.NodeID, owner.Incarnation, "cluster")}}
-	target := (&sandboxGateway{}).wakeableDataTarget(node)
-	_, _, err := target.DataTarget(t.Context(), i.ID, i.AccessToken, core.EnvdPort)
-	if err != nil || p.observations.Load() < 4 || p.resumes != 1 || p.extensions != 0 {
-		t.Fatalf("pending suspension did not settle into one wake: %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		owner := core.ExecutionOwner{NodeID: "node", Incarnation: "birth", Generation: 1}
+		i := core.Instance{ID: "sandbox", Owner: owner, AccessToken: "valid", Ports: []core.PortMapping{{GuestPort: core.EnvdPort}}, State: "paused", AutoPause: true, AutoPauseTimeoutSeconds: 30}
+		p := &settlingWakeService{
+			wakeProbeService: &wakeProbeService{instance: i, status: 409, started: make(chan struct{}), release: make(chan struct{})},
+			settledAt:        time.Now().Add(2200 * time.Millisecond),
+		}
+		close(p.release)
+		node := &executionNode{service: p, info: nodeagent.NodeInfo{Owner: owner, RouteTag: core.ExecutionRouteTag(owner.NodeID, owner.Incarnation, "cluster")}}
+		target := (&sandboxGateway{cfg: Config{Worker: worker.Config{OperationTimeoutSeconds: 3}}}).wakeableDataTarget(node)
+		_, _, err := target.DataTarget(t.Context(), i.ID, i.AccessToken, core.EnvdPort)
+		if err != nil || time.Now().Before(p.settledAt) || p.resumes != 1 || p.extensions != 0 {
+			t.Fatalf("pending suspension did not settle into one wake: %v", err)
+		}
+	})
 }
 
 func TestAutoPauseRetentionControllerConfig(t *testing.T) {

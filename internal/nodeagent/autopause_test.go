@@ -58,6 +58,15 @@ func waitAutoPausePhase(t *testing.T, a *Agent, id, want string) core.Instance {
 	}
 }
 
+func requireAutoPauseDeadline(t *testing.T, a *Agent, i core.Instance, want time.Time) {
+	t.Helper()
+	var expires int64
+	mustOK(t, a.journal.db.QueryRow("SELECT expires FROM deadlines WHERE id=?", i.ID).Scan(&expires))
+	if !i.ExpiresAt.Equal(want) || expires != want.UnixNano() {
+		t.Fatalf("binding deadline %s, reaper deadline %s, want %s", i.ExpiresAt, time.Unix(0, expires), want)
+	}
+}
+
 func requireAutoPauseReclaimed(t *testing.T, h *harness, id string) {
 	t.Helper()
 	waitAutoPausePhase(t, h.agent, id, "removed")
@@ -116,17 +125,15 @@ func TestAutoPauseExpiryRevokesBusyStreamAndCyclesAcrossReopen(t *testing.T) {
 		t.Fatalf("expiry raced the existing mutation: %s", phase)
 	}
 	first := waitAutoPausePhase(t, h.agent, i.ID, "hibernated")
-	if !first.ExpiresAt.Equal(extended.ExpiresAt.Add(30 * 24 * time.Hour)) {
-		t.Fatalf("wrong default retention deadline: %v", first.ExpiresAt)
-	}
+	requireAutoPauseDeadline(t, h.agent, first, extended.ExpiresAt.Add(30*24*time.Hour))
 	r, err := h.agent.suspension(i.ID)
 	mustOK(t, err)
 	var raw []byte
 	mustOK(t, h.agent.journal.db.QueryRow("SELECT payload FROM forks WHERE id=?", r.SnapshotID).Scan(&raw))
 	var fork forkDTO
 	mustOK(t, json.Unmarshal(raw, &fork))
-	if !r.AutoPaused || !fork.ExpiresAt.Equal(first.ExpiresAt) || fork.AutoPauseTimeoutSeconds != 30 {
-		t.Fatal("capture did not use the admitted retention lease")
+	if !r.AutoPaused || !fork.ExpiresAt.After(extended.ExpiresAt) || !fork.ExpiresAt.Before(first.ExpiresAt) || fork.AutoPauseTimeoutSeconds != 30 {
+		t.Fatal("capture did not preserve the bounded admission lease")
 	}
 	e.mu.Lock()
 	live, artifacts := len(e.live), len(e.artifacts)
@@ -204,14 +211,77 @@ func TestAutoPauseBoundedRetentionAndLegacyExpiry(t *testing.T) {
 		t.Fatal("lost hibernation before the end of retention")
 	}
 	setAutoPauseClock(h.agent, hib.ExpiresAt)
-	if woke, _ := h.agent.maybeWakeForTraffic(ctx, guestproxy.Request{ID: i.ID, Token: i.AccessToken, GuestPort: core.EnvdPort}, i.Owner); woke {
+	if woke, _ := h.agent.MaybeWakeForTraffic(ctx, guestproxy.Request{ID: i.ID, Token: i.AccessToken, GuestPort: core.EnvdPort}, i.Owner); woke {
 		t.Fatal("traffic revived a sandbox after retention expired")
 	}
 	requireAutoPauseReclaimed(t, h, i.ID)
 }
 
+type failedAutoPauseEngine struct{ *suspensionStateEngine }
+
+func (e *failedAutoPauseEngine) PauseResident(ctx context.Context, _ core.Instance, _ worker.SuspensionIntent) error {
+	e.mu.Lock()
+	e.pauseCalls++
+	e.mu.Unlock()
+	close(e.enteredPause)
+	select {
+	case <-e.releasePause:
+		return errors.New("freeze failed before pausing the VM")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestAutoPauseFailedFreezeExpiresPendingAdmission(t *testing.T) {
+	t.Parallel()
+	h, e := autoPauseHarness(t, 12000, 12000)
+	e.enteredPause, e.releasePause = make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(e.releasePause) })
+	defer release()
+	s, err := NewLocal(h.cfg, &failedAutoPauseEngine{e}, h.resources)
+	mustOK(t, err)
+	h.agent = s.(*Agent)
+	ctx := t.Context()
+	q := h.request()
+	q.AutoPause = true
+	i, err := s.Create(ctx, q)
+	mustOK(t, err)
+	setAutoPauseClock(h.agent, i.ExpiresAt)
+	select {
+	case <-e.enteredPause:
+	case <-time.After(4 * time.Second):
+		t.Fatal("expiry did not attempt to freeze the VM")
+	}
+	admitted, phase, err := h.agent.journal.instance(i.ID)
+	mustOK(t, err)
+	r, err := h.agent.suspension(i.ID)
+	mustOK(t, err)
+	if phase != "suspension-pending" || r.Stage != "pause-intent" || !r.AutoPaused || r.SnapshotID == "" {
+		t.Fatalf("missing auto-pause admission: phase=%s stage=%s", phase, r.Stage)
+	}
+	settlement := i.ExpiresAt.Add(2 * time.Duration(h.cfg.Worker.OperationTimeoutSeconds) * time.Second)
+	requireAutoPauseDeadline(t, h.agent, admitted, settlement)
+	release()
+	pending := waitAutoPausePhase(t, h.agent, i.ID, "suspension-pending")
+	requireAutoPauseDeadline(t, h.agent, pending, settlement)
+	report, err := s.Reconcile(ctx, r.Key)
+	mustOK(t, err)
+	if report.Recovered != 0 || len(report.Unknown) != 1 || e.paused[i.ID] || len(e.live) != 1 {
+		t.Fatal("unproven freeze was treated as a suspended VM")
+	}
+	setAutoPauseClock(h.agent, settlement)
+	requireAutoPauseReclaimed(t, h, i.ID)
+	var remaining int
+	mustOK(t, h.agent.journal.db.QueryRow("SELECT (SELECT count(*) FROM deadlines) + (SELECT count(*) FROM binding_ports)").Scan(&remaining))
+	_, snapshotPhase, err := h.agent.journal.snapshot(r.SnapshotID)
+	mustOK(t, err)
+	if remaining != 0 || snapshotPhase != "removed" || e.pauseCalls != 1 || e.captures != 0 || e.resumes != 0 || e.restores != 0 {
+		t.Fatal("expiry retained resources or replayed an uncertain suspension")
+	}
+}
+
 func TestAutoPauseSnapshotCapacityAndPreCaptureRefusal(t *testing.T) {
-	for _, scenario := range []string{"full", "fills-after-scan", "capture-refused"} {
+	for _, scenario := range []string{"full", "fills-after-scan", "capture-refused", "reconcile-pause"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			h, e := autoPauseHarness(t, 12000, 12000)
@@ -231,7 +301,9 @@ func TestAutoPauseSnapshotCapacityAndPreCaptureRefusal(t *testing.T) {
 				_, err = s.Capture(ctx, i.ID, "fills-capacity")
 				mustOK(t, err)
 			}
-			setAutoPauseClock(h.agent, i.ExpiresAt)
+			e.losePause = scenario == "reconcile-pause"
+			now := i.ExpiresAt
+			setAutoPauseClock(h.agent, now)
 			if scenario == "fills-after-scan" {
 				// Deliver the task selected before another capture took the slot.
 				out := h.agent.executeExpiryTask(ctx, command{Operation: "hibernate", ID: i.ID, Key: "hibernate:" + i.ID + ":" + apOpID(i.ExpiresAt), expiry: true})
@@ -239,7 +311,23 @@ func TestAutoPauseSnapshotCapacityAndPreCaptureRefusal(t *testing.T) {
 					t.Fatalf("clean capacity refusal did not immediately pause: %s", out.Code)
 				}
 			}
-			waitAutoPausePhase(t, h.agent, i.ID, "paused")
+			if scenario == "reconcile-pause" {
+				waitAutoPausePhase(t, h.agent, i.ID, "suspension-pending")
+				// The original pause took effect. Make its ACK provable only
+				// after delivery, then recover from the persisted intent.
+				e.mu.Lock()
+				e.pauseACK[i.ID] = true
+				e.mu.Unlock()
+				now = now.Add(time.Second)
+				setAutoPauseClock(h.agent, now)
+				report, err := s.Reconcile(ctx, residentExpiryCommand(i.ID, apOpID(i.ExpiresAt)).Key)
+				mustOK(t, err)
+				if report.Recovered != 1 {
+					t.Fatal("reconcile did not recover the original pause")
+				}
+			}
+			paused := waitAutoPausePhase(t, h.agent, i.ID, "paused")
+			requireAutoPauseDeadline(t, h.agent, paused, now.Add(defaultAutoPauseRetention))
 			r, err := h.agent.suspension(i.ID)
 			mustOK(t, err)
 			if !r.AutoPaused || r.SnapshotID != "" || e.resumes != 0 || e.pauseCalls != 1 || e.ProveResidentPaused(ctx, i) != nil {
@@ -256,7 +344,7 @@ func TestAutoPauseSnapshotCapacityAndPreCaptureRefusal(t *testing.T) {
 			}
 			resumed, err := h.agent.Resume(ctx, i.ID, "resume-fallback")
 			mustOK(t, err)
-			if !resumed.ExpiresAt.Equal(i.ExpiresAt.Add(time.Hour)) || e.resumes != 1 {
+			if !resumed.ExpiresAt.Equal(now.Add(time.Hour)) || e.resumes != 1 {
 				t.Fatal("resident wake did not replace retention with the active lease")
 			}
 		})
@@ -325,7 +413,7 @@ func TestAutoPauseTrafficAtExpirySurvivesCallerCancellation(t *testing.T) {
 	defer cancel()
 	first := make(chan bool, 1)
 	go func() {
-		woke, _ := h.agent.maybeWakeForTraffic(ctx, guestproxy.Request{ID: i.ID, Token: i.AccessToken, GuestPort: core.EnvdPort}, i.Owner)
+		woke, _ := h.agent.MaybeWakeForTraffic(ctx, guestproxy.Request{ID: i.ID, Token: i.AccessToken, GuestPort: core.EnvdPort}, i.Owner)
 		first <- woke
 	}()
 	select {
@@ -337,11 +425,11 @@ func TestAutoPauseTrafficAtExpirySurvivesCallerCancellation(t *testing.T) {
 	if <-first {
 		t.Fatal("cancelled request forwarded while suspension was pending")
 	}
-	if woke, problem := h.agent.maybeWakeForTraffic(t.Context(), guestproxy.Request{ID: i.ID, Token: "wrong", GuestPort: core.EnvdPort}, i.Owner); woke || problem == nil || problem.Status != 401 {
+	if woke, problem := h.agent.MaybeWakeForTraffic(t.Context(), guestproxy.Request{ID: i.ID, Token: "wrong", GuestPort: core.EnvdPort}, i.Owner); woke || problem == nil || problem.Status != 401 {
 		t.Fatal("invalid caller joined pending wake")
 	}
 	release()
-	if woke, problem := h.agent.maybeWakeForTraffic(t.Context(), guestproxy.Request{ID: i.ID, Token: i.AccessToken, GuestPort: core.EnvdPort}, i.Owner); !woke || problem != nil {
+	if woke, problem := h.agent.MaybeWakeForTraffic(t.Context(), guestproxy.Request{ID: i.ID, Token: i.AccessToken, GuestPort: core.EnvdPort}, i.Owner); !woke || problem != nil {
 		t.Fatalf("second caller did not obtain the detached wake: %v", problem)
 	}
 	current, err := s.Instance(t.Context(), i.ID)
@@ -381,7 +469,7 @@ func TestAutoPauseCloseCancelsAndJoinsDetachedWake(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		h.agent.maybeWakeForTraffic(ctx, guestproxy.Request{ID: i.ID, Token: i.AccessToken, GuestPort: core.EnvdPort}, i.Owner)
+		h.agent.MaybeWakeForTraffic(ctx, guestproxy.Request{ID: i.ID, Token: i.AccessToken, GuestPort: core.EnvdPort}, i.Owner)
 	}()
 	select {
 	case <-engine.entered:

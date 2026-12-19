@@ -18,6 +18,10 @@ type wakeDataTarget struct {
 	node *executionNode
 }
 
+type trafficWakeService interface {
+	MaybeWakeForTraffic(context.Context, guestproxy.Request, core.ExecutionOwner) (bool, *guestproxy.Error)
+}
+
 func (s *sandboxGateway) wakeableDataTarget(node *executionNode) datagateway.DataTarget {
 	return wakeDataTarget{s: s, node: node}
 }
@@ -48,15 +52,49 @@ func isSuspendedState(state string) bool {
 	return state == "paused" || state == "hibernated" || state == "remote-hibernated"
 }
 
+func (w wakeDataTarget) wakeTimeout() time.Duration {
+	if seconds := w.s.cfg.Worker.OperationTimeoutSeconds; seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	return time.Minute
+}
+
 func pendingWakeObservation(err error) bool {
 	var pending *nodeagent.Error
-	return errors.Is(err, nodeagent.ErrConflict) || errors.As(err, &pending) && pending.Pending
+	return errors.Is(err, nodeagent.ErrConflict) || errors.As(err, &pending) && (pending.Pending || pending.Code == "expired")
+}
+
+// Older suspension services may omit the binding between expiry and reaper
+// admission. Wait for credentials independently; never join a wake without them.
+func (w wakeDataTarget) trafficInstance(ctx context.Context, id string) (core.Instance, error) {
+	i, err := w.node.service.Instance(ctx, id)
+	var execution *nodeagent.Error
+	if i.ID != "" || !errors.As(err, &execution) || execution.Code != "expired" {
+		return i, err
+	}
+	if _, local := w.node.service.(trafficWakeService); local {
+		return i, err
+	}
+	if _, ok := w.node.service.(nodeagent.SuspensionService); !ok {
+		return i, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, w.wakeTimeout())
+	defer cancel()
+	for i.ID == "" && pendingWakeObservation(err) {
+		select {
+		case <-ctx.Done():
+			return i, err
+		case <-time.After(20 * time.Millisecond):
+			i, err = w.node.service.Instance(ctx, id)
+		}
+	}
+	return i, err
 }
 
 // Instance can carry an authenticated unknown observation alongside a pending
 // error during suspension. It is enough to wait, never enough to issue Resume.
 func (w wakeDataTarget) wakeInstance(ctx context.Context, selected guestproxy.Request) (core.Instance, error) {
-	i, err := w.node.service.Instance(ctx, selected.ID)
+	i, err := w.trafficInstance(ctx, selected.ID)
 	if err != nil {
 		if !pendingWakeObservation(err) {
 			return core.Instance{}, err
@@ -76,6 +114,13 @@ func (w wakeDataTarget) wakeInstance(ctx context.Context, selected guestproxy.Re
 }
 
 func (w wakeDataTarget) maybeWake(ctx context.Context, selected guestproxy.Request) (bool, error) {
+	if local, ok := w.node.service.(trafficWakeService); ok {
+		woke, problem := local.MaybeWakeForTraffic(ctx, selected, w.node.info.Owner)
+		if problem != nil {
+			return false, problem
+		}
+		return woke, ctx.Err()
+	}
 	svc, ok := w.node.service.(nodeagent.SuspensionService)
 	if !ok {
 		return false, nil
@@ -97,11 +142,7 @@ func (w wakeDataTarget) maybeWake(ctx context.Context, selected guestproxy.Reque
 		if base == nil {
 			base = context.Background()
 		}
-		timeout := time.Duration(w.s.cfg.Worker.OperationTimeoutSeconds) * time.Second
-		if timeout <= 0 {
-			timeout = time.Minute
-		}
-		wakeCtx, cancel := context.WithTimeout(base, timeout)
+		wakeCtx, cancel := context.WithTimeout(base, w.wakeTimeout())
 		defer cancel()
 		return nil, w.resumeForTraffic(wakeCtx, selected, svc)
 	})
@@ -115,13 +156,9 @@ func (w wakeDataTarget) maybeWake(ctx context.Context, selected guestproxy.Reque
 
 func (w wakeDataTarget) resumeForTraffic(ctx context.Context, selected guestproxy.Request, svc nodeagent.SuspensionService) error {
 	id := selected.ID
-	settleBy := time.Now().Add(2 * time.Second)
 	for {
 		current, err := w.wakeInstance(ctx, selected)
 		if errors.Is(err, nodeagent.ErrConflict) || err == nil && (current.State == "unknown" || current.State == "suspension-pending") {
-			if time.Now().After(settleBy) {
-				return nodeagent.ErrConflict
-			}
 			select {
 			case <-ctx.Done():
 				return ctx.Err()

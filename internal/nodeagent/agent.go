@@ -460,7 +460,7 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 	owner := a.owner(g)
 	transport, problem := a.guestTarget(selection, owner, envdHealth)
 	if problem != nil && problem.Status != http.StatusUnauthorized && problem.Status != http.StatusForbidden {
-		if woke, wakeErr := a.maybeWakeForTraffic(r.Context(), selection, owner); wakeErr != nil {
+		if woke, wakeErr := a.MaybeWakeForTraffic(r.Context(), selection, owner); wakeErr != nil {
 			problem = wakeErr
 		} else if woke {
 			// Resolve again before touching the upload or upgrading the socket.

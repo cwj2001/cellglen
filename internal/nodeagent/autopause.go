@@ -21,13 +21,19 @@ func (a *Agent) autoPauseRetention() time.Duration {
 	return time.Duration(a.cfg.AutoPauseRetentionSeconds) * time.Second
 }
 
+func (a *Agent) autoPauseSettlementWindow() time.Duration {
+	// Allow one operation budget for delivery and another for read-only
+	// recovery, without outliving a shorter configured retention period.
+	return min(2*time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second, a.autoPauseRetention())
+}
+
 func putSuspensionDeadline(tx *sql.Tx, i core.Instance) error {
 	_, err := tx.Exec("INSERT INTO deadlines VALUES(?,?) ON CONFLICT(id) DO UPDATE SET expires=excluded.expires", i.ID, i.ExpiresAt.UnixNano())
 	return err
 }
 
-// Only an expiry admission can replace the active lease with retention. Neither
-// the longer deadline nor the pending binding can be observed independently.
+// Only an expiry admission replaces the active lease with a settlement
+// deadline. The pending binding and reaper deadline must change together.
 func markSuspensionPending(tx *sql.Tx, i core.Instance, autoPause bool) error {
 	if !autoPause {
 		_, err := tx.Exec("UPDATE bindings SET phase='suspension-pending' WHERE id=?", i.ID)
@@ -41,6 +47,17 @@ func markSuspensionPending(tx *sql.Tx, i core.Instance, autoPause bool) error {
 		return err
 	}
 	return putSuspensionDeadline(tx, i)
+}
+
+// The expiry flag is not serialized in the command. Use the accepted cycle
+// on recovery, but never renew retention on a later resume or level change.
+func (r suspensionRecord) autoPauseAdmission() bool {
+	return r.AutoPaused && r.Origin == "ready"
+}
+
+func (a *Agent) retainAutoPause(tx *sql.Tx, i *core.Instance) error {
+	i.ExpiresAt = a.wallTime().Add(a.autoPauseRetention()).UTC()
+	return putSuspensionDeadline(tx, *i)
 }
 
 func apOpID(deadline time.Time) string {
@@ -66,7 +83,7 @@ func (a *Agent) expiryCommandLocked(id string) command {
 	if err == nil && i.AutoPause && phase == "ready" && a.instanceExpired(i) {
 		return a.autoPauseCommandLocked(i)
 	}
-	// A suspended binding's deadline is final, including retained auto-pauses.
+	// Both unresolved settlement and suspended retention expire into removal.
 	return command{Operation: "remove", ID: id, Key: "remove:" + id, expiry: true}
 }
 
@@ -81,7 +98,9 @@ func (a *Agent) executeExpiryTask(ctx context.Context, q command) response {
 	return out
 }
 
-func (a *Agent) maybeWakeForTraffic(ctx context.Context, selected guestproxy.Request, owner core.ExecutionOwner) (bool, *guestproxy.Error) {
+// MaybeWakeForTraffic joins the node's authenticated wake, including when
+// traffic beats the expiry scan. Callers must resolve the target again on success.
+func (a *Agent) MaybeWakeForTraffic(ctx context.Context, selected guestproxy.Request, owner core.ExecutionOwner) (bool, *guestproxy.Error) {
 	// Authenticate each caller before joining a flight, not just its leader.
 	a.mu.Lock()
 	if a.closed {
