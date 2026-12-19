@@ -8,6 +8,33 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Planned `v0.4.0` work is tracked in [ROADMAP.md](ROADMAP.md).
 
+## [0.3.1] - 2026-12-20
+
+Cold-create concurrency scaling, zero-fork datapath, ultra-light C jailer, chunk-indexed zero-disk-write UFFD hibernation, and speculative wake-ahead release on top of `v0.3.0`.
+
+### Added
+
+- **Ultra-light zero-dependency C `vmm-jailer` (`cmd/vmm-jailer/main.c`)**:
+  - Replaces per-VM Go runtime re-exec (`vmm-helper jail`) with a stripped ~20 KiB static C binary preserving 1:1 mount/pivot/rlimit/uid/gid/FD security parity and automatic Go fallback when unavailable.
+  - Adds opt-in `CELLGLEN_VMM_JAILER_MEMORY_MERGE=1` (`prctl(PR_SET_MEMORY_MERGE, 1)`, degrading safely with non-fatal `EINVAL`/`ENOSYS` on pre-6.4 kernels) for Linux 6.4+ KSM deduplication across UFFD VMs.
+- **Chunk-indexed compressed diff (`FCSDC1`) & zero-disk-write UFFD paging**:
+  - Encodes dirty memory diffs into independent 64 KiB zstd chunks with a trailing `guest_offset -> (file_off, comp_len)` index; restores serve demand faults directly via `pread` + decompress + `UFFDIO_COPY` with `0 B` expanded RAM disk write and full backwards compatibility with `FCSDF1` and `file` mode.
+  - Adds `HotChunkHint` hot-front physical layout & preemptive idle-aware prefetch, multi-layer `LayeredChunkUFFDBacking` (1–4 read-only diff layers), 64-shard SHA-256-keyed `SharedChunkCache` for multi-branch tree-forks, and atomic `UFFDStats` telemetry.
+- **Speculative wake-ahead (`POST /v2/sandboxes/{id}/prewarm`)**:
+  - Adds an idempotent, bounded async prewarm endpoint (`200`/`202` in ~1 ms) sharing the existing `singleflight` wake path so agent frameworks can warm suspended sandboxes ahead of tool execution.
+
+### Performance
+
+- **Zero-fork `vmm-helper` Netlink datapath & WAL group-commit**:
+  - Eliminated remaining hot-path `ip`, `nft`, `cp`, and Go `vmm-helper jail` subprocesses via pure-Go Netlink `netns`/`veth`/`tap0` management, zero-commit static `iifname "cgv*" masquerade` host NAT, RTNETLINK host IP caching, `NFT_MSG_GETGEN` digest caching, and zero-fork `FICLONE` rootfs cloning.
+  - Added `SQLiteBatcher` WAL group-commit (`_synchronous=FULL`, `SAVEPOINT` per-op isolation, non-starving leader handoff), lock-free resource/catalog sampling, pre-admission startup slot gating, shared bounded UFFD epoll multiplexing (`<= 8` shards), 0-wakeup idle NFLOG netpoller, and HTTP/2 `MaxConcurrentStreams: 2048`.
+- **Verified single-host 32 vCPU / 62.5 GiB nested-KVM gains vs. `v0.3.0`**:
+  - **Sequential create P50**: `231.1 → 137.0 ms` (`file`, **`-40.7%`**) and `221.5 → 151.2 ms` (`uffd`, **`-31.7%`**); `0` `nft`/`ip`/`cp`/Go-jail forks; `vmm-helper` CPU cut `-54.7%` to `-64.4%`; parallel `c=128` delete `3.5×–4.5×` faster (`132–305.6/s`).
+  - **Concurrent `uffd` create (`0` `503`s)**: `c=32` (`500` VMs) `14.90 → 17.39/s` (`-30.7%` P50), `c=64` `16.74 → 26.55/s` (**`+58.6%`**), `c=128` `20.01 → 26.37/s` (`+31.8%`), `c=256` `22.16 → 25.93/s` (`+17.0%`); `c=1000` burst `466 → 540` `201`s (`+15.9%` VMs, `-33.8%` P50).
+  - **Dirty local wake & `/prewarm` (`FCSDC1`, `0 B` RAM disk write)**: `32M+8M` cold wake `771.1 → 512.7 ms` (`-33.5%`; pure 32M RAM `412–423 ms`); settled `/prewarm` client `FirstExec` **`28.8 ms`** (`26.8×` vs `v0.3.0`, `31.4 ms` on `128M`); `HotChunkHint` prefetch cuts pager fault service time `-41.1%` to `-43.2%`.
+  - **64-branch Tree-Fork (`LayeredChunkUFFDBacking` + `SharedChunkCache`)**: `98.79%` cache hit ratio, compressed disk reads cut **`65.7×`** (`1,096.6 → 16.7 MiB`), fault service time **`6.99×`** faster, `verifyExec` P50 **`2.04×`** faster.
+  - **25-round repeated hibernate-wake stability**: `25/25` PASS, flat wake latency (`377.6` vs `390.3 ms`), flat diff size (`11.7–13.7 MiB`), `0` FD leaks.
+
 ## [0.3.0] - 2026-12-19
 
 Runtime capability, online template conversion, and universal cold-start/restore latency release. Ships automatic pause with traffic wake-up, opt-in online OCI/Dockerfile template builds with mTLS cluster distribution, `getHost` subdomain routing with RFC 6455 WebSockets and signed file URLs, a `code-interpreter` scientific-Python template preset, native Netlink `nf_tables`, slim `envd` cold-start readiness/network init, and Firecracker UFFD lazy page-in restore.

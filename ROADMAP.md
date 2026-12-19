@@ -1,27 +1,27 @@
 # CellGlen roadmap
 
+<a id="v031-current-release"></a>
 <a id="v030-current-release"></a>
 <a id="v020-current-release"></a>
 <a id="v010-current-release"></a>
 <a id="v020-next"></a>
 
-## v0.3.0 (current release)
+## v0.3.1 (current release)
 
-Building on the `v0.2.0`/`v0.2.1` resident-helper and high-density baseline, `v0.3.0` ships the AI agent UX, online template loop, and universal cold-start/restore latency improvements:
+Building on `v0.3.0`, `v0.3.1` eliminates the remaining hot-path subprocess forks, SQLite commit bottlenecks, and full-overlay decompression writes for high-concurrency creates and stateful agent wakes:
 
-- **Automatic pause & traffic wake-up**: `autoPause` on `POST /v2/sandboxes` (`cellglen sandbox create --auto-pause`), automatic hibernation on lease expiry with configurable `autoPauseRetentionSeconds` (default 30 days), and `singleflight`-coalesced same-identity wake-up on authenticated data-plane traffic.
-- **Online OCI/Dockerfile template builds & cluster sync**: Opt-in `POST /v3/templates` and build status/log streaming (`GET /v3/templates/{templateID}/builds/{buildID}/status`), backed by controller `templateBuild`, local or S3 `templateStore`, and live mTLS distribution to execution nodes without restarts.
-- **`getHost` forwarding, RFC 6455 WebSockets & signed file URLs**: `<port>-<sandboxID>.<sandboxDomain>` Host routing, operator opt-in `publicAppPorts`, RFC 6455 WebSocket upgrades on declared `httpPorts`, and `v1_`/`v2_` signed `downloadUrl`/`uploadUrl` access on `envd` `/files`.
-- **Scientific Python preset**: Built-in `code-interpreter` template preset (`python:3.12-slim` with `numpy`, `pandas`, `matplotlib`, `pillow`) while keeping upper-layer REPL/session protocols outside the core runtime.
-- **Cold-start & restore engine speedups**: Native Netlink `nf_tables` replacing hot-path `nft` CLI forks in `vmm-helper` (`CELLGLEN_VMM_HELPER_NFT_BACKEND`), slim `envd` readiness handshake with inline native guest network init, and Firecracker UFFD lazy page-in snapshot restore (`CELLGLEN_FC_MEM_BACKEND`, jailed `/run/uffd.sock`).
+- **Zero-fork Netlink & ultra-light C `vmm-jailer`**: Pure-Go Netlink `netns`/`veth`/`tap0`, zero-commit static host NAT, RTNETLINK host IP cache, zero-fork `FICLONE`, and a ~20 KiB C `vmm-jailer` (`CELLGLEN_VMM_JAILER_MEMORY_MERGE` opt-in for Linux 6.4+ KSM).
+- **WAL group-commit & bounded UFFD multiplexing**: `SQLiteBatcher` (`_synchronous=FULL` with `SAVEPOINT` isolation and non-starving leader handoff), lock-free sampling, pre-admission startup gating, shared `<= 8`-shard UFFD epoll multiplexer, and 0-wakeup idle NFLOG netpoller.
+- **Chunk-indexed zero-disk-write UFFD (`FCSDC1`) & speculative `/prewarm`**: 64 KiB chunk-indexed compressed diffs (`0 B` expanded RAM disk write), `HotChunkHint` hot-front layout & preemptive prefetch, multi-layer `LayeredChunkUFFDBacking` + 64-shard SHA-256 `SharedChunkCache`, atomic `UFFDStats`, and async `POST /v2/sandboxes/{id}/prewarm`.
 
-See [project status and limits](docs/reference/limits.md) and the [CLI reference](docs/reference/cli.md) for the complete shipped scope.
+## Previous releases (`v0.1.0` – `v0.3.0`)
 
-## Previous releases (`v0.1.0` – `v0.2.1`)
-
+- **`v0.3.0`**: Shipped `autoPause` & `singleflight` traffic wake-up, opt-in `POST /v3/templates` online OCI/Dockerfile builds & mTLS cluster sync, `getHost` subdomain routing with RFC 6455 WebSockets & `v1_`/`v2_` signed file URLs, `code-interpreter` preset, native Netlink `nf_tables`, slim `envd` readiness/inline network init, and jailed Firecracker UFFD lazy page-in restore.
 - **`v0.2.1`**: Fixed high-load guest `envd` pipe-drain cutoff under vCPU preemption, coalesced burst egress-audit probes, added an `UpdateHook`-invalidated paginated catalog index, cut `data-gateway`/`node-agent` hot-path allocations, and parallelized pooled local `FCSDF1` diff hibernation/restore.
 - **`v0.2.0`**: Shipped resident `vmm-helper daemon` (`/run/cellglen/vmm-helper.sock`, `0` per-VM helpers, `0` hot-path `sudo`), warm `netns` pool & async teardown, local sparse compressed diff hibernation (`FCSDF1`), incremental S3 checkpoints (`manifest v2`, active pins, `cellglen checkpoint list|delete|gc`), and data-plane hot-path optimizations.
 - **`v0.1.0`**: Initial self-hosted Firecracker microVM runtime, single-host SQLite / multi-node PostgreSQL HA clusters, default-deny `nftables` egress, DNS proxy, host-side HTTPS credential broker, and E2B `2.55.0` SDK compatibility. See [CHANGELOG.md](CHANGELOG.md) for full details.
+
+See [project status and limits](docs/reference/limits.md) and the [CLI reference](docs/reference/cli.md) for the complete shipped scope.
 
 ## v0.4.0 (enterprise storage, fleet autonomy & cloud-native)
 

@@ -1,8 +1,32 @@
 # Benchmarks and capacity sizing
 
-This page compares **`v0.2.0` vs. `v0.1.0`** on single-host nested KVM and preserves the full **`v0.1.0`** bare-metal, HA chaos, dual-worker, and 24-hour soak baselines. MiB totals and per-VM means are independently rounded, and percentiles are shown as recorded; benchmark on your own hardware to size production workloads.
+This page compares **`v0.3.1` vs. `v0.3.0` vs. `v0.2.0` vs. `v0.1.0`** on single-host nested KVM and preserves the full **`v0.1.0`** bare-metal, HA chaos, dual-worker, and 24-hour soak baselines. MiB totals and per-VM means are independently rounded, and percentiles are shown as recorded; benchmark on your own hardware to size production workloads.
 
 Benchmark harnesses live in [`validation/benchmarks/`](https://github.com/cwj2001/cellglen/blob/main/validation/benchmarks/README.md) — **destructive tests intended only for dedicated, disposable test deployments.**
+
+## v0.3.1 vs. v0.3.0 comparison (nested KVM)
+
+Measured apples-to-apples on a 32 vCPU / 62.5 GiB nested-KVM Linux host (Firecracker `v1.17.0`, template `base` `1 vCPU / 512 MiB RAM / 1,024 MiB rootfs.ext4`, default-deny Netlink `nf_tables` + NFLOG audit, `measured-headroom`, XFS `reflink=1`, resident `vmm-helper daemon`, stripped `20 KiB` C `vmm-jailer`; `strace -f` verified **`0` `nft`, `0` `ip`, `0` `cp`, and `0` Go `vmm-helper jail` forks**):
+
+| Workload | Metric | `v0.3.0` (`file` / `uffd`) | `v0.3.1` (`file` / `uffd`) | Delta (`v0.3.1` vs `v0.3.0`) |
+| --- | --- | ---: | ---: | --- |
+| Sequential create (`N=20`) | Create P50 | `231.1 ms` / `221.5 ms` | **`137.0 ms`** / **`151.2 ms`** | **-40.7% (`file`) / -31.7% (`uffd`)** |
+| Concurrent create (`c=32`, `500` VMs, `0` `503`s) | Throughput / P50 (`uffd`) | `14.90/s` / `2,018 ms` | **`17.39/s`** / **`1,399.0 ms`** | **+16.7% / -30.7% P50** |
+| Concurrent create (`c=64`, `256` VMs, `0` `503`s) | Throughput / P50 (`uffd`) | `16.74/s` / `3,612 ms` | **`26.55/s`** / **`2,219.4 ms`** | **+58.6% (`1.59×`) / -38.6% P50** |
+| Concurrent create (`c=128`, `256` VMs, `0` `503`s) | Throughput (`uffd`) | `20.01/s` | **`26.37/s`** | **+31.8%** |
+| Concurrent create (`c=256`, `256` VMs, `0` `503`s) | Throughput (`uffd`) | `22.16/s` | **`25.93/s`** | **+17.0%** |
+| Single-wave `c=1000` burst | `201 Created` (`uffd`, rate / P50) | `466` (`12.82/s` / `16,477 ms`) | **`540`** (**`15.74/s` / `10,909.0 ms`**) | **+15.9% VMs / +22.8% / -33.8% P50** |
+| Parallel delete (`c=128`) | Delete throughput | `67–75/s` | **`132–305.6/s`** | **3.5×–4.5× faster** |
+| Cold Time-to-First-Tool-Result (TTFT) | `Ready + echo ok` / Heavy exec (`uffd`) | — | **`194.0–195.6 ms`** / **`541.9–639.0 ms`** | Only `3.8%–10.0%` of `512 MiB` faulted |
+| Local dirty wake (`32M RAM + 8M ext4`) | Cold wake P50 (`uffd`, `0 B` RAM disk write) | `771.1 ms` | **`512.7 ms`** (`412–423 ms` pure 32M RAM) | **-33.5% (`1.50×`), `0 B` RAM write** |
+| Local dirty wake (`128M RAM + 8M ext4`) | Cold wake P50 (`file` vs `uffd`) | — | `1,888.3 ms` (`file`) / **`1,122.1 ms`** (`uffd`) | **`1.68×` faster on `uffd`** |
+| Speculative `/prewarm` (`202` in `1.0 ms`) | Settled client `FirstExec` (`32M` / `128M`) | `771.1 ms` *(unwarmed)* | **`28.8 ms`** / **`31.4 ms`** | **`26.8×` / `36.6×` faster** |
+| `HotChunkHint` prefetch (`FCSDC1`) | Pager fault service time (`32M` / `128M`) | `34.5 ms` / `30.4 ms` *(cold)* | **`19.6 ms`** / **`17.9 ms`** | **-43.2% / -41.1% fault time** |
+| 64-branch Tree-Fork (`SharedChunkCache`) | Cache hit / Compressed read / `verifyExec` P50 | `0%` / `1,096.6 MiB` / `3,230.3 ms` | **`98.79%`** / **`16.70 MiB`** / **`1,585.0 ms`** | **`65.7×` less disk I/O, `2.04×` P50** |
+| 25-round hibernate-wake stability | First-5 vs last-5 wake / Bundle / FDs | — | `377.6` vs `390.3 ms` / `11.7–13.7 MiB` / `0` leak | **Zero drift, zero bloat, zero leak** |
+| 500-VM idle density (`file` vs `uffd`) | FC PSS (`file` / `uffd`) & boot wall | `10.9` / `30.5 MiB/VM` | **`10.02`** (`50.55 s`) / **`30.59 MiB/VM`** (**`25.29 s`**) | **`2.00×` faster boot on `uffd`**\* |
+
+*\*Memory trade-off note: `file` mode (`MAP_PRIVATE` on `snapshot.mem`) shares read-only page-cache pages across VMs (`10.02 MiB/VM` FC PSS at 500 VMs), whereas `uffd` (`UFFDIO_COPY`) populates private anonymous pages (`30.59 MiB/VM` FC PSS) while doubling concurrent create speed. Enabling `CELLGLEN_VMM_JAILER_MEMORY_MERGE=1` issues `prctl(PR_SET_MEMORY_MERGE, 1)` inside the C jailer for KSM deduplication on Linux `>= 6.4` kernels and degrades cleanly (`EINVAL` ignored, `0` errors) on older 5.14 kernels.*
 
 ## v0.2.0 vs. v0.1.0 comparison (nested KVM)
 
