@@ -56,10 +56,21 @@ type fcDriver interface {
 	List() ([]string, error)
 }
 
+type fcUFFDRunKiller interface {
+	KillUFFDRun(context.Context, string, int, firecracker.RunIdentity) error
+}
+
 // A diff restore uses the listener as its only RAM source. Drivers without
 // this capability must be detected before choosing what to materialize.
 type fcUFFDRestoreDriver interface {
+	fcUFFDRunKiller
 	RestoreWithUFFD(ctx context.Context, id string, s fcSnapshot, disk string, n fcNetwork, p RuntimeCPUPlacement, uffdSock string) (fcRun, error)
+}
+
+type fcCustodyDriver interface {
+	fcUFFDRunKiller
+	Status(context.Context, string) (firecracker.Status, error)
+	ListEntries(context.Context) ([]firecracker.ListEntry, error)
 }
 
 type fcSlotKiller interface {
@@ -841,6 +852,12 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	if f.w.resources.DiskQuotaEnabled() {
 		diskBytes = SandboxDiskDemand(i.DiskSizeMB)
 		diskInodes = f.w.resources.SandboxHostInodeDemand()
+		if memBackend == firecracker.MemBackendUffd && compact != nil && compact.Mode == fcHibernationModeDiff {
+			// The overlay is private resident storage, not another guest-sized
+			// RAM allocation. Reserve even pages we may discover are zero.
+			diskBytes = saturatingAdd(diskBytes, compact.MemPayload.DataBytes)
+			diskInodes++
+		}
 	}
 	claim, err = f.w.resources.AcquireWithDisk(ctx, i.ID, f.Config().Home, f.w.resources.StartupCPUDemand(i.CPUCount), int64(i.MemoryMB)<<20, diskBytes, diskInodes)
 	if err != nil {
@@ -853,7 +870,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	}
 	mark("native restore")
 	var alive bool
-	_, alive, err = f.driver.Alive(i.ID)
+	alive, err = f.IsRunning(ctx, i)
 	if err != nil {
 		return
 	}
@@ -1125,16 +1142,41 @@ func (f *Firecracker) IsRunning(ctx context.Context, i core.Instance) (bool, err
 	if !identifier.MatchString(i.ID) {
 		return false, errors.New("invalid instance ID")
 	}
-	if driver, ok := f.driver.(interface {
-		AliveContext(context.Context, string) (fcRun, bool, error)
-	}); ok {
-		_, alive, err := driver.AliveContext(ctx, i.ID)
-		return alive, err
+	if driver, ok := f.driver.(fcCustodyDriver); ok {
+		s, err := driver.Status(ctx, i.ID)
+		if err != nil {
+			return false, err
+		}
+		if s.Alive && s.UFFD {
+			return f.checkUFFDRun(ctx, driver, i.ID, s.Slot, s.Run, s.Pager)
+		}
+		return s.Alive, nil
 	}
 	_, alive, err := f.driver.Alive(i.ID)
 	return alive, err
 }
 func (f *Firecracker) RunningIDs(ctx context.Context) (map[string]bool, error) {
+	if driver, ok := f.driver.(fcCustodyDriver); ok {
+		entries, err := driver.ListEntries(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out := make(map[string]bool, len(entries))
+		for _, entry := range entries {
+			if !entry.Alive {
+				continue
+			}
+			if entry.UFFD {
+				alive, e := f.checkUFFDRun(ctx, driver, entry.ID, entry.Slot, entry.Run, entry.Pager)
+				if !alive {
+					err = errors.Join(err, e)
+					continue
+				}
+			}
+			out[entry.ID] = true
+		}
+		return out, err
+	}
 	ids, e := f.driver.List()
 	out := make(map[string]bool, len(ids))
 	for _, id := range ids {
@@ -1145,9 +1187,6 @@ func (f *Firecracker) RunningIDs(ctx context.Context) (map[string]bool, error) {
 func (f *Firecracker) Remove(ctx context.Context, i core.Instance) (err error) {
 	if !identifier.MatchString(i.ID) {
 		return errors.New("invalid instance ID")
-	}
-	if uffdErr := f.closeUFFD(i.ID); uffdErr != nil {
-		defer func() { err = errors.Join(err, uffdErr) }()
 	}
 	b, e := os.ReadFile(f.netPath(i.ID))
 	var n fcNetwork
@@ -1168,6 +1207,9 @@ func (f *Firecracker) Remove(ctx context.Context, i core.Instance) (err error) {
 	}
 	if killErr != nil {
 		return killErr
+	}
+	if uffdErr := f.closeUFFD(i.ID); uffdErr != nil {
+		defer func() { err = errors.Join(err, uffdErr) }()
 	}
 	if err := os.RemoveAll(f.materializedSnapshotDir(i.ID)); err != nil {
 		return err

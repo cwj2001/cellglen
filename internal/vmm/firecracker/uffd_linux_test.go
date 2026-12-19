@@ -4,12 +4,14 @@ package firecracker
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -506,6 +508,44 @@ func TestUFFDBackingValidation(t *testing.T) {
 	uffdMust(t, base.ReadAt(data, 0))
 }
 
+func TestUFFDFileOverlayReadsPinnedFiles(t *testing.T) {
+	p := int64(os.Getpagesize())
+	base := uffdOpen(t, uffdFile(t, 4, map[int]byte{0: 1, 1: 2, 2: 3, 3: 4}))
+	f, err := os.CreateTemp(t.TempDir(), "overlay")
+	uffdMust(t, err)
+	uffdMust(t, os.Remove(f.Name()))
+	uffdMust(t, f.Truncate(base.Size()))
+	_, err = f.WriteAt(bytes.Repeat([]byte{5}, int(p)), p)
+	uffdMust(t, err)
+	b, err := NewFileOverlayUFFDBacking(base, f, []OverlayRange{{p, 2 * p}})
+	uffdMust(t, err)
+	// Change the inode after construction: a heap copy would return 5.
+	_, err = f.WriteAt([]byte{6}, p)
+	uffdMust(t, err)
+	if n, zero, err := b.PlanBatch(2*p, 2*p, p); err != nil || !zero || n != p {
+		t.Fatalf("dirty hole plan = %d, %t, %v", n, zero, err)
+	}
+	if n, zero, err := b.PlanBatch(0, 4*p, 2*p); err != nil || zero || n != 2*p {
+		t.Fatalf("mixed huge page plan = %d, %t, %v", n, zero, err)
+	}
+	_, err = f.Seek(17, 0)
+	uffdMust(t, err)
+	got := make([]byte, 4*p)
+	uffdMust(t, b.ReadAt(got, 0))
+	if got[0] != 1 || got[p] != 6 || got[p+1] != 5 || !isAllZero(got[2*p:3*p]) || got[3*p] != 4 {
+		t.Fatal("overlay failed to compose base, data and dirty hole")
+	}
+	if pos, err := f.Seek(0, 1); err != nil || pos != 17 {
+		t.Fatalf("overlay read changed file position: %d, %v", pos, err)
+	}
+	uffdMust(t, b.Close())
+	for _, file := range []*os.File{base.file, f} {
+		if _, err := file.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("backing %s not closed: %v", file.Name(), err)
+		}
+	}
+}
+
 func TestUFFDOverlayPageIn(t *testing.T) {
 	p := os.Getpagesize()
 	original := bytes.Repeat([]byte{0x5a}, 8*p)
@@ -717,6 +757,107 @@ func TestUFFDCloseLifecycle(t *testing.T) {
 			if runtime.NumGoroutine() > goroutines {
 				t.Fatal("goroutine leak after close")
 			}
+		})
+	}
+}
+
+func TestUFFDProcessExitReleasesBacking(t *testing.T) {
+	for _, phase := range []string{"before-handshake", "after-handshake", "already-exited", "recycled"} {
+		t.Run(phase, func(t *testing.T) {
+			cmd := exec.Command("cat")
+			in, err := cmd.StdinPipe()
+			uffdMust(t, err)
+			uffdMust(t, cmd.Start())
+			defer func() { _ = in.Close(); _ = cmd.Wait() }()
+			run, alive, err := ProcessIdentity(cmd.Process.Pid)
+			uffdMust(t, err)
+			if !alive {
+				t.Fatal("child exited before watch")
+			}
+			var opts []UFFDOption
+			switch phase {
+			case "before-handshake":
+				opts = append(opts, WithUFFDProcess(run))
+			case "already-exited":
+				uffdMust(t, in.Close())
+				uffdMust(t, cmd.Wait())
+			case "recycled":
+				run.StartTicks++
+			}
+			b := uffdOpen(t, uffdFile(t, 1, nil))
+			h := uffdStartTest(t, filepath.Join(t.TempDir(), "uffd.sock"), b, opts...)
+			if phase == "after-handshake" {
+				// Hold the peer open: no UFFD HUP can signal the exit.
+				peer := uffdAttach(t, h, UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: uint64(b.Size())})
+				defer unix.Close(peer)
+			}
+			if phase != "before-handshake" {
+				uffdMust(t, h.WatchProcess(run))
+			}
+			if phase == "before-handshake" || phase == "after-handshake" {
+				if !h.ActiveFor(run) {
+					t.Fatal("pager stopped before VMM exit")
+				}
+				uffdMust(t, in.Close())
+			}
+			uffdWait(t, h.Done())
+			uffdMust(t, h.Err())
+			if _, err := b.file.Stat(); !errors.Is(err, os.ErrClosed) {
+				t.Fatalf("VMM exit retained backing: %v", err)
+			}
+			if _, err := os.Lstat(h.SocketPath()); !os.IsNotExist(err) {
+				t.Fatalf("VMM exit retained socket: %v", err)
+			}
+		})
+	}
+}
+
+func TestUFFDWatchConcurrentClose(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "uffd.sock")
+	mem := uffdFile(t, 1, nil)
+	before := uffdFDCount(t)
+	for range 20 {
+		h := uffdStartTest(t, path, uffdOpen(t, mem))
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			if err := h.WatchProcess(RunIdentity{PID: os.Getpid()}); err != nil {
+				t.Errorf("watch: %v", err)
+			}
+		})
+		uffdMust(t, h.Close())
+		wg.Wait()
+	}
+	if after := uffdFDCount(t); after != before {
+		t.Fatalf("process watch leaked descriptors: %d -> %d", before, after)
+	}
+}
+
+func TestUFFDDriverFailedKillKeepsPager(t *testing.T) {
+	for _, failure := range []string{"status", "kill", "cancelled"} {
+		t.Run(failure, func(t *testing.T) {
+			d := testDriver(t)
+			defer d.CloseAllUFFD()
+			// testDriver refuses kill for any ID other than "one".
+			h, _, err := d.StartUFFD("two", uffdOpen(t, uffdFile(t, 1, nil)))
+			uffdMust(t, err)
+			ctx := t.Context()
+			t.Setenv("TEST_STATUS", `{"slot":2,"alive":true,"uffd":true}`)
+			switch failure {
+			case "status":
+				t.Setenv("TEST_STATUS", "bad status")
+			case "cancelled":
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+			if err := d.Kill(ctx, "two"); err == nil {
+				t.Fatal("failed teardown reported success")
+			}
+			if d.UFFDHandler("two") != h {
+				t.Fatal("lost pager after failed teardown")
+			}
+			peer := uffdAttach(t, h, UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: uint64(os.Getpagesize())})
+			uffdMust(t, unix.Close(peer))
 		})
 	}
 }

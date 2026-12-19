@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -257,6 +260,48 @@ func TestUFFDSpawnProtocol(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUFFDCustodyStatusListAndGuardedKill(t *testing.T) {
+	h, _ := slotNetworkFixture(t)
+	cmd := exec.Command("sleep", "30")
+	uffdMust(t, cmd.Start())
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	run, _, err := firecracker.ProcessIdentity(cmd.Process.Pid)
+	uffdMust(t, err)
+	pager, _, err := firecracker.ProcessIdentity(os.Getpid())
+	uffdMust(t, err)
+	s := state{ID: "vm", Index: 1}
+	s.recordSpawn(spawnSpec{Snapshot: "snap", UFFD: true, Pager: pager}, run)
+	uffdMust(t, h.save(s))
+
+	var out bytes.Buffer
+	args := []string{"--id", "vm", "--slot", "1"}
+	uffdMust(t, h.dispatchVerb(t.Context(), h.gid, "status", args, nil, &out))
+	var status firecracker.Status
+	uffdMust(t, json.Unmarshal(out.Bytes(), &status))
+	if !status.Alive || !status.UFFD || status.Run != run || status.Pager != pager {
+		t.Fatalf("wrong status custody: %+v", status)
+	}
+	out.Reset()
+	uffdMust(t, h.dispatchVerb(t.Context(), h.gid, "list", nil, nil, &out))
+	var entries []firecracker.ListEntry
+	uffdMust(t, json.Unmarshal(out.Bytes(), &entries))
+	if len(entries) != 1 || entries[0].ID != s.ID || !entries[0].Alive || !entries[0].UFFD || entries[0].Run != run || entries[0].Pager != pager {
+		t.Fatalf("wrong list custody: %+v", entries)
+	}
+
+	kill := func(ticks uint64) error {
+		return h.dispatchVerb(t.Context(), h.gid, "kill", append(args, "--pid", fmt.Sprint(run.PID), "--start-ticks", fmt.Sprint(ticks)), nil, io.Discard)
+	}
+	if err := kill(run.StartTicks + 1); err == nil {
+		t.Fatal("accepted stale pager's kill")
+	}
+	if alive, err := live(run); err != nil || !alive {
+		t.Fatalf("stale kill affected replacement: %v", err)
+	}
+	uffdMust(t, kill(run.StartTicks))
+	uffdMust(t, requireDead(s))
 }
 
 func TestUFFDSlotCustody(t *testing.T) {
