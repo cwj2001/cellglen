@@ -1,0 +1,20 @@
+docs/guides/templates.md
+  h_80542e13e8372a 131-133
+docs/operations/backup-and-recovery.md
+  h_80542e13e8372a 133-134
+docs/operations/troubleshooting.md
+  h_80542e13e8372a 267-269
+docs/reference/configuration.md
+  h_80542e13e8372a 238,258,461,469
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "303879146c34b9574a21c37a8739494a157fee99",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

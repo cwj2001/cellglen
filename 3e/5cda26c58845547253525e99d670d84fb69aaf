@@ -1,0 +1,96 @@
+docs/examples/first-sandbox.py
+  s_72c51b783933e2::t_74d095ae5e9bf8 2
+docs/development/contributing.md
+  s_72c51b783933e2::t_3723170b3d43bb 3,5,15,17,21-24,26-27,33,36-37,40,46-48,55,63,69,71,73,78-80,82,84
+docs/development/documentation.md
+  s_72c51b783933e2::t_afab70fbd92f3b 10,56,134
+docs/.vitepress/config.mts
+  s_72c51b783933e2::t_7171fa13e51b50 28-29,60
+docs/guides/egress.md
+  s_72c51b783933e2::t_82ccf3a2c42298 3,45,52,118-119,131,163
+docs/guides/application-http.md
+  s_72c51b783933e2::t_15b0820732e094 97,99-101
+docs/examples/first-sandbox-async.py
+  s_72c51b783933e2::t_ba50459450662d 2
+docs/operations/backup-and-recovery.md
+  s_72c51b783933e2::t_d52d220770bd64 13
+docs/guides/templates.md
+  s_72c51b783933e2::t_74cc94b440b00e 13,25
+docs/getting-started/overview.md
+  s_72c51b783933e2::t_0331dfdb0cae36 5,10,21,26,31,55-56,63,73-74
+docs/getting-started/quickstart.md
+  s_72c51b783933e2::t_7977bd11a656ef 3,48,50,57,102,104,108,125,127
+docs/operations/deployment.md
+  s_72c51b783933e2::t_6b1543c36bf658 3,62
+examples/zero-trust-demo/README.md
+  s_72c51b783933e2::t_8a8b353ac0dd09 9-12,14
+docs/getting-started/configuration.md
+  s_72c51b783933e2::t_1c52873a5a0ffa 94,124
+docs/concepts/architecture.md
+  s_72c51b783933e2::t_4390b3fb24b929 10-11,13,44,53,69,80,99,101-102,111
+docs/.vitepress/theme/Home.vue
+  s_72c51b783933e2::t_1eee37a9c6dc9f 39,58
+docs/reference/cli.md
+  s_72c51b783933e2::t_b40ff5494a75f5 60,70
+ROADMAP.md
+  s_72c51b783933e2::t_8b1fb5bb028f5e 1,3,5,7,9-13,15,17,19-20,22,24-29,31,33-36,40,42-45
+docs/examples/first-sandbox.mjs
+  s_72c51b783933e2::t_e1ac3e937dfcf2 1
+CONTRIBUTING.md
+  s_72c51b783933e2::t_8534523f3b27ad 3,11-13,15,21-24,27,32-34,45,47,49,51-53,55,57-59,63,72-73,75-78,80,82,84,86,94,96,98
+docs/scripts/first-sandbox.test.mjs
+  s_72c51b783933e2::t_9917bb565e4e87 126
+docs/guides/commands-and-files.md
+  s_72c51b783933e2::t_c4218b6fba449f 3,23,26,166
+docs/operations/day-two.md
+  s_72c51b783933e2::t_e7b4448855d3b5 72,126
+docs/operations/security.md
+  s_72c51b783933e2::t_37abfb23c9f899 34,49,54,57,67,92
+docs/operations/upgrades.md
+  s_72c51b783933e2::t_1feb13defa5cb4 9,18,47,95,99,101-103
+docs/reference/compatibility.md
+  s_72c51b783933e2::t_59a3e170d02fb6 3,5,7,9-11,13,15,19-21,27,29,42,46-47,51,54,56,61,64-65,80,89,93,95,99-101
+docs/concepts/lifecycle.md
+  s_72c51b783933e2::t_1605bd9730141b 71,86,125,127-129
+docs/reference/configuration.md
+  s_72c51b783933e2::t_9acd39afd37387 28,32,144,195,197,325,381,426,533,549
+docs/public/readme/sdk-badge.svg
+  s_72c51b783933e2::t_ebbe4002b9e117 1-6
+docs/guides/pty-and-watch.md
+  s_72c51b783933e2::t_793c0e1f8e69a0 14,25,109,161,163
+docs/getting-started/installation.md
+  s_72c51b783933e2::t_671e0ac992f876 1,3,5-6,8,10-13,24,26,28,37,39,46,48,50,61-64,66,68,76,78,91,95,97,99,102,105,108-109,112-115,118,121,124,126,128-132,134,136-138
+docs/operations/troubleshooting.md
+  s_72c51b783933e2::t_5ae939fa238000 48
+README.md
+  s_72c51b783933e2::t_1db66040236493 2-3,7,9,14,18-20,22,26,28-32,34,36,39-40,43,46,49,53-54,60,62,64,68,73-75,80,82,86,91,93-94,96-101,103-109,112,114,123-125,127,129-130,132
+docs/guides/storage.md
+  s_72c51b783933e2::t_21719e3ee9944e 105
+docs/reference/limits.md
+  s_72c51b783933e2::t_a91ca9b24f5a29 3,5,11-13,15,17-18,20,26,29,31,36
+docs/index.md
+  s_72c51b783933e2::t_d281578c7844c0 15,19
+docs/guides/checkpoints.md
+  s_72c51b783933e2::t_6306c2b6909c11 56-57
+docs/getting-started/cluster.md
+  s_72c51b783933e2::t_b523e940f718c8 9
+  s_72c51b783933e2::t_62bb9fac8db11f 1-8,10-157
+docs/reference/api.md
+  s_72c51b783933e2::t_e91a0b9fc9fe79 110
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3e5cda26c58845547253525e99d670d84fb69aaf",
+  "prompts": {},
+  "sessions": {
+    "s_72c51b783933e2": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "66217886-2c86-4f6e-be32-707f9b397163",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

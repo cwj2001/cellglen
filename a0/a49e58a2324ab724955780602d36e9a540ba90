@@ -1,0 +1,16 @@
+MERGE_POLICY.md
+  h_80542e13e8372a 134
+operations/README.md
+  h_80542e13e8372a 1654
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a0a49e58a2324ab724955780602d36e9a540ba90",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

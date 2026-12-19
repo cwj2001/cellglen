@@ -1,0 +1,39 @@
+validation/sdk/bounded-management-body.mjs
+  s_0a9554fa6c93f7::t_8846d7d1a3d4c2 4,39-48
+  s_0a9554fa6c93f7::t_7b4a9bdc6cbe53 49
+validation/native/test_explicit_suspension.py
+  s_0a9554fa6c93f7::t_057f085bfb99e6 8,32-106
+validation/native/explicit-suspension.py
+  s_0a9554fa6c93f7::t_d6b9a9d3c4865f 59,154,190-194,196-197,199-214
+validation/native/suspension-boundaries.py
+  s_0a9554fa6c93f7::t_5b50d6da262dd2 167-169,171-175,179-181
+  s_0a9554fa6c93f7::t_df2dcb0a6ab3c1 63,77-84,94,190,192-203,226,391-392,396-397,401-403,407,471-475
+validation/sdk/explicit-suspension-boundaries.mjs
+  s_0a9554fa6c93f7::t_53f0911d56adc5 25,96,129-130
+validation/sdk/bounded-management-body.test.mjs
+  s_0a9554fa6c93f7::t_8365855c8a3359 9,28-67
+  s_0a9554fa6c93f7::t_33e012ffd12127 68
+validation/native/test_suspension_boundaries.py
+  s_0a9554fa6c93f7::t_d0ae3df57262ee 250-265
+  s_0a9554fa6c93f7::t_b0da8dbae88295 9,38-72
+  s_0a9554fa6c93f7::t_b2b9f17e7e0b28 73-79
+operations/README.md
+  s_0a9554fa6c93f7::t_a4c07885382080 691-706,728-732
+  s_0a9554fa6c93f7::t_48ac09c40a1017 733
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "90da3d87622cab89055831f502371c39bd4e1005",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

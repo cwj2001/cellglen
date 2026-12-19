@@ -1,0 +1,40 @@
+internal/vmm/firecracker/driver.go
+  s_a850531b1e38e4::t_d398ce6dfb5ba7 418-420,422-425,427,434,436-441
+internal/worker/fc_startup_test.go
+  s_a850531b1e38e4::t_be12b5ce705968 5,7,282-352
+internal/worker/fc_engine.go
+  s_a850531b1e38e4::t_4c2b6caaea0360 149,153-172,193-195,219
+internal/vmm/firecracker/driver_test.go
+  s_a850531b1e38e4::t_905ddb1cb20a2b 6,138-175
+  s_a850531b1e38e4::t_7d74520be9995c 176
+docs/reference/configuration.md
+  s_fdb61a8c3594c9::t_c63d803da2b930 153
+cmd/vmm-helper/main_test.go
+  s_a850531b1e38e4::t_fd450b9427511d 119-154
+cmd/vmm-helper/main.go
+  s_a850531b1e38e4::t_751a5816bf0697 121-122,126-128,130-138,195-197
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "047919c465f695b00cc1c65f9d80d8cff269e4fe",
+  "prompts": {},
+  "sessions": {
+    "s_a850531b1e38e4": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1bec8-c963-7662-872e-2a3e20044ebf",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_fdb61a8c3594c9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1b728-5d42-70c7-adcc-f400e6659f54",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,24 @@
+docs/reference/configuration.md
+  s_fdb61a8c3594c9::t_1de373d359a364 273,277-278
+internal/worker/startup_overflow_test.go
+  s_fdb61a8c3594c9::t_81081c72478c3e 88-89
+internal/worker/resources.go
+  s_fdb61a8c3594c9::t_a9577503b53028 29-31
+  s_fdb61a8c3594c9::t_d1338e42ade07d 361
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "708ccf074c208e65055cfa458bff5473019cb39a",
+  "prompts": {},
+  "sessions": {
+    "s_fdb61a8c3594c9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1b728-5d42-70c7-adcc-f400e6659f54",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

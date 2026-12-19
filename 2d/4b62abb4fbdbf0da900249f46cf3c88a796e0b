@@ -1,0 +1,152 @@
+internal/worker/resident_control.go
+  s_a10ca75d93bcea::t_5b08af1091e441 1-13,24-42,48,59,66-74,77-101,104-134
+  s_a10ca75d93bcea::t_5d9e75a6e0aea1 43-47,49-58,60-65,75-76,102-103
+  s_a81991febb65e7::t_f5092f5092118c 14-23
+internal/worker/resident_control_catalog_linux.go
+  s_a10ca75d93bcea::t_d97507f1bd1467 124-126
+  s_a10ca75d93bcea::t_f5bf3017fe0851 1-123,127-132
+  s_a10ca75d93bcea::t_611ba21904ded9 133-135
+  s_1e1327e6e5fb99::t_efcc9472bc44ee 136-178
+internal/worker/resident_control_transition_linux_test.go
+  s_a81991febb65e7::t_edddcad00a726c 14-15,123,227-319,334-335
+  s_a81991febb65e7::t_393341ecf32606 23-29,31,159-161,166-177,179,181
+  s_a81991febb65e7::t_02389c147a6079 1-13,16-22,30,32-122,124-158,162-165,178,180,182-226,320-321,327-328,330-332,336,341-342
+  s_a81991febb65e7::t_6873ed41d7966a 322-326
+  s_a81991febb65e7::t_b1ed4495ff3782 329
+  s_a81991febb65e7::t_ab6def92f4b2b1 333
+  s_a81991febb65e7::t_bb53ded79f283b 337-340
+SANDBOX_PLAN.md
+  s_1e1327e6e5fb99::t_2669f266045c59 5187,5230-5309
+  s_1e1327e6e5fb99::t_03ef5fb1058065 4276-4282,4304-4311
+internal/worker/engine.go
+  s_99166fb2e1c406::t_2ad1db033e3229 43-44
+  s_99166fb2e1c406::t_8793bd39879f65 45
+  s_99166fb2e1c406::t_d03d8fadb1fcc6 24-26,28
+internal/worker/resident_control_linux_test.go
+  s_a10ca75d93bcea::t_f7217bf8c8dc52 29
+  s_a10ca75d93bcea::t_d873fe916d49d6 111-112,312-318,651-663
+  s_a10ca75d93bcea::t_e002130625fce7 456-650,664
+  s_a10ca75d93bcea::t_4e3af706e76adb 16,102,202-208,410
+  s_a81991febb65e7::t_32fa5dcbe12756 50-59,68,72-80,106-109,150-156
+  s_a10ca75d93bcea::t_962f40bbd2b416 1-15,17-28,30-49,60-67,69-71,81-101,103-105,110,113-149,157-201,209-311,319-409,411-455
+internal/worker/suspension_test.go
+  s_99166fb2e1c406::t_aa22ea676f8b34 525-540,544-558
+  s_99166fb2e1c406::t_6feac7372a6bda 232-233,256,265,270,488-490,497,502,504,512-513,517,520-521,613,618-620,672,675,678,719-721,780-792,818,821
+  s_99166fb2e1c406::t_b4f79745ed9502 679,769-772,774-779,804,806-811,815-817
+  s_75926ce0e56806::t_3eb68841738914 9,139-148,150-156,159,164,170-174,185-212,214-217,220-231,476,506-507,509
+  s_75926ce0e56806::t_89cae6dd258d46 157-158,160-163,165,167-169,175-178,180-181,183-184,468,669-671
+  s_99166fb2e1c406::t_419d38eab261b9 493,496,514-515,523-524,541-543,559-596,765,820
+  s_99166fb2e1c406::t_1a14584118259b 234
+  s_75926ce0e56806::t_1e424b13ced235 465-467
+  s_75926ce0e56806::t_7c75943e132ad6 469-471,473-475
+  s_99166fb2e1c406::t_a15214ba42b31c 491-492
+  s_99166fb2e1c406::t_4940b15a589c81 494-495
+  s_99166fb2e1c406::t_6443097402d42b 498-501
+  s_99166fb2e1c406::t_1342d4bdd6a618 503
+  s_75926ce0e56806::t_77f461de24c09d 508
+  s_99166fb2e1c406::t_9735b962ba8830 516
+  s_99166fb2e1c406::t_15d31fdca6e1b8 518-519
+  s_99166fb2e1c406::t_28d366cd080bba 522
+  s_99166fb2e1c406::t_88f5d30a581ed4 597-598
+  s_99166fb2e1c406::t_f23e8f253a53e2 621-622
+  s_99166fb2e1c406::t_b99755006e7aa2 673-674
+  s_99166fb2e1c406::t_d5da894dd7f984 676-677
+  s_99166fb2e1c406::t_304ebfda331a03 722-723
+  s_99166fb2e1c406::t_5516a226319185 763-764
+  s_99166fb2e1c406::t_f81df781101c36 793-795
+  s_99166fb2e1c406::t_ba3862d13a3dba 803
+  s_99166fb2e1c406::t_1652f5b71e8125 819
+  s_99166fb2e1c406::t_6136d9915ede69 822-823
+  s_cac23895a187fd::t_fe1f26b994866b 248,353,388,423,455-464,472,477-487,505,510-511,681,695,796,798,831,1203
+internal/worker/resident_control_linux.go
+  s_a10ca75d93bcea::t_feed167bf407ed 281-282
+  s_a10ca75d93bcea::t_b1c72b27db1001 1-47,53-73,75-80,82-85,90-103,105,119-185,187-190,192-215,217-223,225-244,246-271,273-280,283-284,286-292
+  s_a10ca75d93bcea::t_5d4048e81049fa 48-52
+  s_a10ca75d93bcea::t_882ac36d5a2d91 86-89
+  s_a10ca75d93bcea::t_e89515b351a7d1 224,245
+  s_a10ca75d93bcea::t_ba151014df8fac 74,81,104,106-118,186,191,216,272,285
+  s_a10ca75d93bcea::t_263e0d7ab8e56d 293-295
+  s_a81991febb65e7::t_7a1df5a2fa87d8 296-461
+internal/nodeagent/diagnostics_test.go
+  s_f8eb22b08456e8::t_3f417443323d44 92-95
+internal/nodeagent/suspension.go
+  s_1e1327e6e5fb99::t_f3e04ed30a464b 447,449-455,505
+internal/nodeagent/suspension_native_fixture_test.go
+  s_f8eb22b08456e8::t_7f9c208cf05799 678
+internal/nodeagent/suspension_test.go
+  s_99166fb2e1c406::t_87be57c4bb2c4d 42,58,84,98,124,149-161,175-177,369-380,390,398,403-407,417,991,1002-1003,1010-1016,1020-1030
+internal/nodeagent/templates.go
+  s_99166fb2e1c406::t_bab4d82613aee4 17,435-448
+internal/server/suspension_test.go
+  s_99166fb2e1c406::t_c04e024975edf3 26,50,65-68,79,97-105,110
+internal/worker/native.go
+  s_1e1327e6e5fb99::t_943a1da886fa7b 29-36
+internal/worker/suspension.go
+  s_1e1327e6e5fb99::t_c4fbaaca6da5c6 159,163-168,259,302,322,347-368,375,404,414,439,452-453,463,524,556,584-589,597-607
+operations/README.md
+  s_1e1327e6e5fb99::t_393a49bd5ba5ed 253-254,259-261
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2d4b62abb4fbdbf0da900249f46cf3c88a796e0b",
+  "prompts": {},
+  "sessions": {
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_75926ce0e56806": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16ac2-bf39-777f-b9c9-a6a363e05026",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_99166fb2e1c406": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16a9d-56a9-7620-8144-b31907cf0eb2",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_a10ca75d93bcea": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16a9d-568f-75b0-a320-3bb11d58502a",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_a81991febb65e7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16ac2-bf14-7342-b95b-aab34ea4e8a8",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_cac23895a187fd": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15e03-4936-751d-9e04-d7936ef76fdf",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_f8eb22b08456e8": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16aa5-c25a-77bc-9b7a-9cad30ec11b2",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

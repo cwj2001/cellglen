@@ -1,0 +1,105 @@
+validation/qualification/Makefile
+  s_e98e9124ba8519::t_39ec1c2d6531ae 1-11
+validation/qualification/ci_pg_gate.py
+  s_763129433cbffb::t_700b88a11af7db 120,151,161-163
+  s_763129433cbffb::t_d2af79ef4c32b0 1-93,95-102,113-119,122-150,152-160,164-187
+  s_763129433cbffb::t_9b02aa5dc797e6 110-112
+  s_763129433cbffb::t_e2ebc066a473cc 103-109
+  s_763129433cbffb::t_8d29922b077d27 94
+  s_763129433cbffb::t_68a1d1c853ff7f 121
+validation/qualification/test_run.py
+  s_e98e9124ba8519::t_fbbedafd8e8bce 198-217,355,364,380-390,393-394,425,448,485,510,516,522,524,591,600
+  s_e98e9124ba8519::t_af017881391d1b 34-40,42,58-113,118-120,122-124,147-196,374-379,391-392,512-513,520-521
+  s_0a9554fa6c93f7::t_4979545a4ce491 52-55
+  s_e98e9124ba8519::t_0fe5a0a73cf237 31-33
+  s_e98e9124ba8519::t_fbb4f3098e1046 41
+  s_e98e9124ba8519::t_3e771f8277590d 114-117
+  s_e98e9124ba8519::t_7a7371509e1888 121
+  s_e98e9124ba8519::t_07b0d9767f35b5 125-127,144-146
+  s_e98e9124ba8519::t_1f159068489f1f 197
+  s_e98e9124ba8519::t_49b8d42a814a7e 218-220,352-354
+  s_e98e9124ba8519::t_4e9ea80957a076 356-358,361-363
+  s_e98e9124ba8519::t_8fb78ec0732372 365-367,371-373
+  s_e98e9124ba8519::t_d4bf32397dce18 395-397,422-424
+  s_e98e9124ba8519::t_c740889b9d89c8 426-428,445-447
+  s_e98e9124ba8519::t_061773e6add37e 449-451,482-484
+  s_e98e9124ba8519::t_847f3197eb5d7c 486-488,507-509
+  s_e98e9124ba8519::t_4ca0c560846be6 511
+  s_e98e9124ba8519::t_e007596e8b1f55 514-515
+  s_e98e9124ba8519::t_83521e2746f024 517-519
+  s_e98e9124ba8519::t_8eb4de5ddd2963 523
+  s_e98e9124ba8519::t_b54727e9214ab5 525-527,588-590
+  s_e98e9124ba8519::t_d406145ae61275 592-594,597-599
+  s_e98e9124ba8519::t_10089aef83dbbe 601-603
+  s_1e1327e6e5fb99::t_b6528c88a09b62 1-30,43-51,56-57,128-143,221-351,359-360,368-370,398-421,429-444,452-481,489-506,528-587,595-596,604-622
+validation/qualification/README.md
+  s_e98e9124ba8519::t_e78816dd010361 1-89,91,98-101,106-159,167-200,203-217
+  s_e98e9124ba8519::t_c1ff3ca6f9a233 90,92-97,102-105
+  s_e98e9124ba8519::t_2b07fe498ebcc9 202
+  s_e98e9124ba8519::t_48e2023648abac 218-241
+  s_e98e9124ba8519::t_4a6bf917742b08 160-162,164-166
+  s_e98e9124ba8519::t_6331f56a887193 201
+  s_e98e9124ba8519::t_67cbfefbf6b81d 163
+validation/qualification/run.py
+  s_0a9554fa6c93f7::t_810b2b9a58bca0 138-143
+  s_e98e9124ba8519::t_e29dd951ab095c 24-73,165-273,314-330
+  s_e98e9124ba8519::t_16f57c5ffbdb3f 21-23
+  s_e98e9124ba8519::t_4725ee86bebc3d 274-276,311-313
+  s_e98e9124ba8519::t_98e6fe0c7d7efb 331-333
+validation/qualification/test_ci_pg_gate.py
+  s_763129433cbffb::t_cb8f12ed684cf1 1-127
+  s_763129433cbffb::t_5ee45258a6e1e4 128-130
+  s_7c0fd25fdaab97::t_b365bcd6ae97c1 131
+.github/workflows/regression.yml
+  s_763129433cbffb::t_4e38cc2daa9599 37,105
+  s_763129433cbffb::t_90a7fcda80ad0d 49,71-75,91-102
+  s_763129433cbffb::t_23bce974fb138e 69-70
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f4f9c094934afa4684daa611ddb06567b214a438",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_763129433cbffb": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16a24-423e-74d6-9066-896810b0aaa3",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_7c0fd25fdaab97": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16a2d-a229-70ff-832a-6e715f9279e5",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_e98e9124ba8519": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16a24-4213-722b-8288-69de5f629635",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

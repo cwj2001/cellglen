@@ -1,0 +1,24 @@
+validation/qualification/README.md
+  s_d89879add266cb::t_60119b143dba29 276-287
+validation/qualification/test_ci_pg_gate.py
+  s_d89879add266cb::t_b0bec16cb96ff8 174-195,245-246
+  s_d89879add266cb::t_52a71692c775ad 196-244,247-267
+validation/qualification/ci_pg_gate.py
+  s_d89879add266cb::t_d037750b9b84c6 23-73,259-262
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c42d59d29ead4084ab5059a70d22e3a7dd586140",
+  "prompts": {},
+  "sessions": {
+    "s_d89879add266cb": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1a05d-b252-7352-a601-f506e4892557",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

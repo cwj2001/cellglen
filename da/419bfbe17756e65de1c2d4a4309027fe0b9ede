@@ -1,0 +1,24 @@
+cmd/vmm-helper/domain_query.go
+  h_80542e13e8372a 64-69,83
+cmd/vmm-helper/domain_query_test.go
+  h_80542e13e8372a 456-527
+internal/egress/domain.go
+  h_80542e13e8372a 673-732
+internal/egress/domain_test.go
+  h_80542e13e8372a 419-471
+internal/nodeagent/egress_dns.go
+  h_80542e13e8372a 134
+internal/nodeagent/egress_dns_test.go
+  h_80542e13e8372a 574-657
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "da419bfbe17756e65de1c2d4a4309027fe0b9ede",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

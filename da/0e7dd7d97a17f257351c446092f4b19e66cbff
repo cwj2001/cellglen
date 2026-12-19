@@ -1,0 +1,46 @@
+internal/cli/correlation.go
+  s_9a09c743a2ccc1::t_0d8b1f62e88bb7 1-21
+  s_9a09c743a2ccc1::t_808cc3c67554c7 22-55
+internal/cli/lifecycle.go
+  s_9a09c743a2ccc1::t_d45dc8b26ae727 546-556,559
+  s_9a09c743a2ccc1::t_816c9d3a3f5f92 557-558,560-563,578-580
+internal/cli/regression_test.go
+  s_9a09c743a2ccc1::t_53d6a7f9917629 98-108
+  s_9a09c743a2ccc1::t_316f6f13ab2e6a 14
+  s_9a09c743a2ccc1::t_07224984ae8fd0 74-85
+  s_9a09c743a2ccc1::t_f9f14c2d6b7c39 27-38
+  s_9a09c743a2ccc1::t_e828da08507ab2 39-45
+  s_9a09c743a2ccc1::t_fa4750b724d16d 1-13,15-26
+  s_9a09c743a2ccc1::t_105b67bf6b80b1 86-97
+  s_9a09c743a2ccc1::t_cf6ac0be0c4acb 56-73
+  s_9a09c743a2ccc1::t_51d6757fb151cd 46-55
+  s_9a09c743a2ccc1::t_936bd11526bba9 109-261
+docs/reference/cli.md
+  s_9a09c743a2ccc1::t_7a28fe224ed78f 39,55,61,88
+internal/cli/receipt.go
+  s_9a09c743a2ccc1::t_575de1f48f86f5 10,72,181-185,208,211
+  s_9a09c743a2ccc1::t_d3ba1ed0879d30 212-213
+internal/cli/data.go
+  s_9a09c743a2ccc1::t_1c6c60a2be8415 290,295-297,305-318,354-357,409-423,524
+  s_9a09c743a2ccc1::t_eba3a0754d7251 424-433,435,442,445,452,468,478-479,509-510,513,522-523,525-527,533-535,588,642,647-648
+internal/cli/cli.go
+  s_9a09c743a2ccc1::t_e93cebb6603d79 58-59,63
+internal/cli/profile.go
+  s_9a09c743a2ccc1::t_c3ff39c743b4a1 53
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "da0e7dd7d97a17f257351c446092f4b19e66cbff",
+  "prompts": {},
+  "sessions": {
+    "s_9a09c743a2ccc1": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c471-2bf9-7311-ad6d-66d43edbbc14",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

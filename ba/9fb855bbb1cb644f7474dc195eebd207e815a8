@@ -1,0 +1,19 @@
+operations/controller-ha-contract.md
+  s_0d2cd4d3236cb1::t_3b454c490a3a8d 71-85
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ba9fb855bbb1cb644f7474dc195eebd207e815a8",
+  "prompts": {},
+  "sessions": {
+    "s_0d2cd4d3236cb1": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16e61-c5e4-7011-8fcb-8aeafb69eadd",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

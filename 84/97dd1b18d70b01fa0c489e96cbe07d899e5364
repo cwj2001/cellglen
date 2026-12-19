@@ -1,0 +1,30 @@
+validation/http-publication/README.md
+  s_c2afd283ee5e23::t_321fe026143a2c 174-185
+internal/server/node_observer_test.go
+  s_c2afd283ee5e23::t_bcd10c4f2674b9 645-683,726-727,735,737,758-759,766-780,786-791,795-831,840,851-861,874-876,914-916,923-962
+  s_de0d02a53d7492::t_8fd395d0689fc1 12
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8497dd1b18d70b01fa0c489e96cbe07d899e5364",
+  "prompts": {},
+  "sessions": {
+    "s_c2afd283ee5e23": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1a173-18fe-7077-8ed0-998e5ae46cf6",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_de0d02a53d7492": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18f96-8f85-7086-a7ff-af9b6a6f75e4",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

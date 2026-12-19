@@ -1,0 +1,22 @@
+internal/nodeagent/egress_audit_test.go
+  s_457cd36d83e241::t_17dd29e8d5fc83 4-5,7-8,10,54-94
+  s_457cd36d83e241::t_0c680043359656 95
+internal/egressaudit/validate.go
+  s_457cd36d83e241::t_390510e3ed7db1 57
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f21896b1deb047c66c02242ed43b64abf95a2151",
+  "prompts": {},
+  "sessions": {
+    "s_457cd36d83e241": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c526-5492-7229-8234-be841fb0636d",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

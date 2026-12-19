@@ -1,0 +1,72 @@
+internal/nodeagent/create_result.go
+  s_25fee97bc8c8ee::t_c0247d18d7bbe4 96,140
+  s_25fee97bc8c8ee::t_63f02cbc0f8c96 1-51,54-95,97-119,121-122,125-132,134-139,141-182,184-185,189-232
+  s_25fee97bc8c8ee::t_f09c5827051816 52-53
+  s_25fee97bc8c8ee::t_244342dd6e5543 120
+  s_25fee97bc8c8ee::t_d4ca38eb928a21 123-124
+  s_25fee97bc8c8ee::t_b4d21371e77f7d 133
+  s_25fee97bc8c8ee::t_b6bc50ff3f0318 183
+  s_25fee97bc8c8ee::t_ed5fdc4af33680 186-188
+  s_25fee97bc8c8ee::t_0c80245d207fb4 233-235
+  s_25fee97bc8c8ee::t_a8739200e04a8d 236-237
+internal/nodeagent/create_result_test.go
+  s_25fee97bc8c8ee::t_1030bf4fbfb3e8 1-20,24-62,66-70,72-73,75-130,133-243,247,249-264,266-268,270-290,292-304,306-394,397-444,446-458,460,462-481,485-486
+  s_25fee97bc8c8ee::t_fc1a246ce4598e 63-65,71,74,131-132,244-246
+  s_cac23895a187fd::t_06a801265f1ee2 21-23,248,265,269,291,305,395-396,445,459,461,482-484,487-595
+internal/server/create_intent_test.go
+  s_b401da84d70a82::t_abf44f1a669d55 389,399,401,424
+  s_b401da84d70a82::t_194c9038577e5c 1-3,7,14,18-69,448,476,676-677
+  s_b401da84d70a82::t_1ee6b22f949f9a 296-381
+  s_b401da84d70a82::t_d59074ebf4a31c 4-6,8,10-13,15-17,70-149,157-295,382-388,390-398,400,402-423,425-447,449-475,477-539,541-563,565-567
+  s_b401da84d70a82::t_7c17b0f867e985 564,568-584
+  s_b401da84d70a82::t_c3257f9e37bbe7 150-156,540,585-655,657-664,669-671,673-674
+  s_b401da84d70a82::t_e4718d44511321 656,665-668,672,675
+  s_b401da84d70a82::t_b6276dfcb81d0f 9
+internal/server/server.go
+  s_b401da84d70a82::t_8c46f5bedf343f 147-148
+internal/server/create_intent.go
+  s_b401da84d70a82::t_8665cb219acde3 1-120,126,132-143,179-240,242-246,250-281,283-285,287-310,312-314,317-339,341-344,346,349-399,409-453,455-458,462-493
+  s_b401da84d70a82::t_05ef5c71af87c4 241,247-249
+  s_b401da84d70a82::t_b931b8e8fd90aa 147-149,282,286,311,315-316,340,345,347-348,400-408,454,459-461
+  s_b401da84d70a82::t_9471b38e1111ed 121-125,127-131,144-146,150-178
+internal/nodeagent/wire.go
+  s_cac23895a187fd::t_3102012148e254 103-109,121,125-127,138-139,199
+internal/nodeagent/executor.go
+  s_25fee97bc8c8ee::t_dd261c7db6cc8f 107-110
+internal/nodeagent/methods.go
+  s_25fee97bc8c8ee::t_5de53ae0dd44df 48-63
+internal/nodeagent/service.go
+  s_25fee97bc8c8ee::t_5d7802393b3921 25-37,95
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4291dc0a4b9ee5e291a5a3f6884e3b1fe5aae983",
+  "prompts": {},
+  "sessions": {
+    "s_25fee97bc8c8ee": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16a24-2a08-769a-8599-eb0f085bc064",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_b401da84d70a82": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16a24-2a33-7639-aaf8-ec56697d3f2f",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_cac23895a187fd": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15e03-4936-751d-9e04-d7936ef76fdf",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

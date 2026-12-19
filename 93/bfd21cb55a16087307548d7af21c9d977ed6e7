@@ -1,0 +1,36 @@
+internal/server/server_engine_test.go
+  s_1e1327e6e5fb99::t_95676c0c8a8058 1-167,169-184,186-251,253-281
+  s_1e1327e6e5fb99::t_19235fb9005f63 168
+  s_1e1327e6e5fb99::t_d447ae97dcd6de 185,252
+internal/worker/engine.go
+  s_1e1327e6e5fb99::t_758f759c8beb92 1-43
+internal/server/server.go
+  s_1e1327e6e5fb99::t_c49ada7660f4da 159-167,270-274,277-282,306-309
+  s_1e1327e6e5fb99::t_3c8e75ea19d679 34,37,76-91
+  s_1e1327e6e5fb99::t_a4d335ec2b6004 372-373,377,654-655,659
+SANDBOX_PLAN.md
+  s_1e1327e6e5fb99::t_54c6a12fa2bb2b 2599,2601,2603,2605-2608,2610-2611,2613,2615-2617,2619-2634,2636,2638-2639
+internal/server/admission.go
+  s_1e1327e6e5fb99::t_533e65b9962df8 1-92,94-169
+  s_1e1327e6e5fb99::t_2f52634b776daf 93
+internal/server/admission_test.go
+  s_1e1327e6e5fb99::t_a5e287906e4c51 1-176,191-207
+  s_1e1327e6e5fb99::t_3912e699d09a8a 177-182
+  s_1e1327e6e5fb99::t_403113f28803e5 183-190
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9113c0d25a6c6706505643cd56bb0325066378cd",
+  "prompts": {},
+  "sessions": {
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "gemini-3.8-flash-high"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

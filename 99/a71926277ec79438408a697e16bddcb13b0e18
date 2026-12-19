@@ -1,0 +1,172 @@
+operations/native-physical-fixture-plan.md
+  s_db3ed4c52bc238::t_3d47966a1d3491 77-78
+  s_db3ed4c52bc238::t_301f9e26a2d48f 74-76
+  s_db3ed4c52bc238::t_a0d6fd37aa739d 59-73
+internal/worker/controller_metadata_recovery.go
+  s_db3ed4c52bc238::t_5e5a727e123599 91-94,98,108-117,135-140,335,337-338,345,360
+  s_db3ed4c52bc238::t_f219e74b6ef94b 1-8,10-73,75-90,102,105,107,118-119,121-132,141-150,155-156,162-175,177-273,282,286-333,343-344,346-347,358-359,361,373-376,382-383,385-386,394-395,397-398,404-405
+  s_db3ed4c52bc238::t_0d0bb42bee88bf 277-281
+  s_db3ed4c52bc238::t_f30945ee9879a0 396
+  s_db3ed4c52bc238::t_601bfb840c0882 9
+  s_db3ed4c52bc238::t_19ece2b3fac621 74
+  s_db3ed4c52bc238::t_8ad3f8ff8199e2 95-97
+  s_db3ed4c52bc238::t_0a7b58afcb1680 99-101
+  s_db3ed4c52bc238::t_34925074b1c699 103-104
+  s_db3ed4c52bc238::t_e6dcd8938ecf80 106
+  s_db3ed4c52bc238::t_9d0622c6946570 120
+  s_db3ed4c52bc238::t_cc6460c3a6026c 133-134
+  s_db3ed4c52bc238::t_d712b82cef4b54 151-154
+  s_db3ed4c52bc238::t_d0fa5d1896e042 157-161
+  s_db3ed4c52bc238::t_112a16033582ae 176
+  s_db3ed4c52bc238::t_9dd80dc74f3170 274-276
+  s_db3ed4c52bc238::t_025b23546baef5 283-285
+  s_db3ed4c52bc238::t_4a2e2936f4ab1d 334
+  s_db3ed4c52bc238::t_8c66d24b0d71ff 336
+  s_db3ed4c52bc238::t_a7d9629beed393 339-342
+  s_db3ed4c52bc238::t_79d2a3204e50f9 348-350,355-357
+  s_db3ed4c52bc238::t_6b7ffe569e1697 362-364,370-372
+  s_db3ed4c52bc238::t_2a201744e064bc 377-381
+  s_db3ed4c52bc238::t_cda585da80dab7 384
+  s_db3ed4c52bc238::t_0ee781e4f1edf7 387-389,391-393
+  s_db3ed4c52bc238::t_d262d7db21540e 399-403
+  s_db3ed4c52bc238::t_083fa70e32974f 406-408
+  s_352ac5758c488c::t_fb9d737cec66e5 351-354,365-369,390,409-421
+internal/worker/controller_metadata_operator_test.go
+  s_db3ed4c52bc238::t_451dafbc278388 75,123-133,136-138
+  s_db3ed4c52bc238::t_eb922dad4e1ec3 1-62,65-74,76-104,109-118,122,134-135,139-164,168,171-214,218-340
+  s_db3ed4c52bc238::t_768abfc49d7bae 63-64
+  s_db3ed4c52bc238::t_2a2ab0feaf9186 105-108
+  s_db3ed4c52bc238::t_69f9a9413a9958 119-121
+  s_db3ed4c52bc238::t_c5ea8fbe5ec132 165-167
+  s_db3ed4c52bc238::t_2ee33e288ab33a 169-170
+  s_db3ed4c52bc238::t_97a8d1c0aac7d5 215-217
+  s_db3ed4c52bc238::t_1e295cc6bb00e3 341-343
+  s_352ac5758c488c::t_ae0e8aef0d1176 344-350
+internal/worker/controller_metadata_publication_test.go
+  s_db3ed4c52bc238::t_b49f627795f618 1-3,5-7,9-69,71-119,121,124,127,130-135,139-167,169-192,194-201,208-248,277-279,281-311,318-328
+  s_db3ed4c52bc238::t_3e6e020d82ccdb 8,333-334,345-347,409-429,431,433
+  s_db3ed4c52bc238::t_721a0f86aeac2a 4,70,202-207,249-254,256-276,280,312-317
+  s_db3ed4c52bc238::t_dd6b4715390cd2 136-138
+  s_db3ed4c52bc238::t_bea9b958a90490 122,125,128,329-332,335-344,348-408,430
+  s_db3ed4c52bc238::t_e029c4557d99be 120
+  s_db3ed4c52bc238::t_c15f2f6e913722 123
+  s_db3ed4c52bc238::t_2f51bed2150f04 126
+  s_db3ed4c52bc238::t_aab48e8f70cb99 129
+  s_db3ed4c52bc238::t_ee131444452383 168
+  s_db3ed4c52bc238::t_1c478ce53d7dcf 193
+  s_db3ed4c52bc238::t_f5572a33135f73 255
+  s_db3ed4c52bc238::t_4f6643366ba4d1 432
+  s_db3ed4c52bc238::t_487429111e8638 434-436
+  s_352ac5758c488c::t_ee8f58375a15d3 437-495
+internal/imagedeploy/metadata_test.go
+  s_db3ed4c52bc238::t_55d77f491b0696 1-120
+  s_db3ed4c52bc238::t_c9907dab162b63 121-123
+internal/worker/controller_metadata.go
+  s_db3ed4c52bc238::t_1130e08b2814ad 276
+  s_db3ed4c52bc238::t_9efd4a0e831321 128-130,179-183
+  s_db3ed4c52bc238::t_1749ea3f7e3a1d 1-81,84-100,103-114,116-127,131-144,146-167,169-178,184-185,187,189-196,198-200,202,208-249,251,255-275,277-293,295-324,326-383,395-397,400,408-415,417-430,435-453
+  s_db3ed4c52bc238::t_f9cf9301dc0aee 82-83
+  s_db3ed4c52bc238::t_5a89b4a52cb73d 101-102
+  s_db3ed4c52bc238::t_acdd5c04ed3de6 115
+  s_db3ed4c52bc238::t_21c85a109b4f1d 145
+  s_db3ed4c52bc238::t_522bebc651a851 168
+  s_db3ed4c52bc238::t_119eec3aaf9bfa 186
+  s_db3ed4c52bc238::t_22f0f87b316961 188
+  s_db3ed4c52bc238::t_11cbc67f86b533 197
+  s_db3ed4c52bc238::t_0e50f175922492 201
+  s_db3ed4c52bc238::t_307422ca70af0e 203-207
+  s_db3ed4c52bc238::t_0be0fa4b044652 250
+  s_db3ed4c52bc238::t_70be8968208903 252-254
+  s_db3ed4c52bc238::t_415365a48d176a 294
+  s_db3ed4c52bc238::t_7310fb5e032611 325
+  s_db3ed4c52bc238::t_4d4709c11ad873 384-386,392-394
+  s_db3ed4c52bc238::t_ac9920bf261b85 398-399
+  s_db3ed4c52bc238::t_6a4b00be0df7d0 401-403,405-407
+  s_db3ed4c52bc238::t_62773879b958f7 416
+  s_db3ed4c52bc238::t_637fb8be760e3c 431-434
+  s_db3ed4c52bc238::t_77b808b1b1c6f8 454-456
+  s_352ac5758c488c::t_f3c3612841800c 387-391,404,457-686
+internal/imagedeploy/metadata.go
+  s_db3ed4c52bc238::t_4e42ae9473cbf4 1-70,73-95
+  s_db3ed4c52bc238::t_be1c434328e1c8 96-106,109
+  s_db3ed4c52bc238::t_908c497f1b0492 71-72
+  s_db3ed4c52bc238::t_cc16436fd24f9e 107-108
+  s_db3ed4c52bc238::t_60ef8718f3243f 110-112
+  s_db3ed4c52bc238::t_00a1aaf65cdd65 113-163
+internal/worker/controller_metadata_sql_test.go
+  s_db3ed4c52bc238::t_3a4a74a5c423fe 14,17
+  s_db3ed4c52bc238::t_2381f665fe93d4 1-13,15-16,18-61,63-139,141-270,272,275,279,292
+  s_db3ed4c52bc238::t_3a0f4cac02a3af 62
+  s_db3ed4c52bc238::t_e548cbb072c5f7 140
+  s_db3ed4c52bc238::t_bd3ba241ecacd6 271
+  s_db3ed4c52bc238::t_b26c158f52f8fe 273-274
+  s_db3ed4c52bc238::t_8b73839bd278d8 276-278
+  s_db3ed4c52bc238::t_96652cb07c0b67 280-282,289-291
+  s_db3ed4c52bc238::t_b58276e13617fb 293-295
+internal/worker/controller_metadata_sql.go
+  s_db3ed4c52bc238::t_2cdfd3f41d4608 1-11,13-24,26-62,70-140,145-147,152,154-156,158,160,163-184,187-188,191-195,197,199-214,217-223,225-226,231-232,234-245,260,275,280,283,285-313,316,321-327,329-332,334-365,367-369,376-379,381-389,391,393-407,409
+  s_db3ed4c52bc238::t_0499b546ad78e2 366,370-375,380,390,392
+  s_db3ed4c52bc238::t_1e84f49e151886 149,196,216,227,233,246-259,261-272,277-279,281-282,284
+  s_db3ed4c52bc238::t_b9c29fc22ddb4f 12
+  s_db3ed4c52bc238::t_f10dce098006c4 25
+  s_db3ed4c52bc238::t_6b84429cff6cf2 63-65,67-69
+  s_db3ed4c52bc238::t_892d215530f9b4 141-144
+  s_db3ed4c52bc238::t_236ed6cbd7b682 148
+  s_db3ed4c52bc238::t_fe4269c7538fb3 150-151
+  s_db3ed4c52bc238::t_dca236aecf857e 153
+  s_db3ed4c52bc238::t_03973deb2bfdf1 157
+  s_db3ed4c52bc238::t_b5358cecd2e3e8 159
+  s_db3ed4c52bc238::t_9d06e0b8e5ca35 161-162
+  s_db3ed4c52bc238::t_d0243b1721e88b 185-186
+  s_db3ed4c52bc238::t_2abfbead6833cf 189-190
+  s_db3ed4c52bc238::t_027d093a1d1386 198
+  s_db3ed4c52bc238::t_9221ef907895cc 215
+  s_db3ed4c52bc238::t_c0fd0be53c65f3 224
+  s_db3ed4c52bc238::t_676b31a1df439b 228-230
+  s_db3ed4c52bc238::t_31bf8e519867da 273-274
+  s_db3ed4c52bc238::t_8fdd2640211a1a 276
+  s_db3ed4c52bc238::t_8d7c605ea3fd78 314-315
+  s_db3ed4c52bc238::t_c3c6ffbf8ac786 317-320
+  s_db3ed4c52bc238::t_885846456d4d5e 328
+  s_db3ed4c52bc238::t_0c431bc2be303e 333
+  s_db3ed4c52bc238::t_b2c8e2a9dfb575 408
+  s_db3ed4c52bc238::t_c8e50594e3dcd9 410-412
+  s_db3ed4c52bc238::t_5d7fee9309e1a4 66,413-644
+internal/worker/controller_metadata_files.go
+  s_db3ed4c52bc238::t_3c52976bf10acb 1-41
+  s_db3ed4c52bc238::t_e6f687564714d3 42-44
+internal/imagedeploy/custody.go
+  s_db3ed4c52bc238::t_d5ad3dba75c455 20,34,41,53,56,65
+internal/imagedeploy/diagnostics.go
+  s_db3ed4c52bc238::t_6c45a824c90433 26
+internal/imagedeploy/manager.go
+  s_db3ed4c52bc238::t_09befa99776c2e 49,94-95,142-149,181,187,213-215,222-224,244,273,303-305,322,365,378,549,588,595,602,607,652-654,656-665,667-671,704,716,728,758,760,774,801,820,871-874
+internal/worker/staging_native.go
+  s_db3ed4c52bc238::t_cc6d449e1ec82b 537
+internal/worker/staging_provision.go
+  s_db3ed4c52bc238::t_4befb39a1bc3d4 307-314,333
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "99a71926277ec79438408a697e16bddcb13b0e18",
+  "prompts": {},
+  "sessions": {
+    "s_352ac5758c488c": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a19ac2-6f8e-706b-84ba-613bb0fd2bbb",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_db3ed4c52bc238": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18c90-8366-723b-b4e9-fe07f7f5b432",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

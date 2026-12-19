@@ -1,0 +1,32 @@
+MERGE_POLICY.md
+  s_9b8faa00660180::t_b77de225b14015 36-41,58-127,136-137,145-149,185-191,203-205,228-230
+  s_9b8faa00660180::t_5f29149515ef36 231-232
+.github/pull_request_template.md
+  s_4472a52f0fd5ad::t_f5610841d87307 19,24-38
+AGENTS.md
+  s_4472a52f0fd5ad::t_645861ca91c20a 43
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4a9504bbbe4f00857acfcbfca88ba06663ae55a4",
+  "prompts": {},
+  "sessions": {
+    "s_4472a52f0fd5ad": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1618d-2ec9-7757-bdd9-1241c25014f1",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_9b8faa00660180": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1614f-3015-71c3-a660-b8a609881665",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

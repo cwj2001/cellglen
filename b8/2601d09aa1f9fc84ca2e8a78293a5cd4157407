@@ -1,0 +1,26 @@
+validation/release_compatibility_test.py
+  s_3cefc34aa2bcee::t_9b8da56b864240 248,261
+  s_3cefc34aa2bcee::t_ec55bd31798e7d 152-203,206,212,214-215,218-220,243-245,263-277,280-290
+  s_3cefc34aa2bcee::t_816fe933a3486f 207-211,216-217,221-242
+  s_3cefc34aa2bcee::t_f4c14e131f4d6c 204-205,213,246-247,249-260,262,278-279
+validation/paired-schema-compat.py
+  s_3cefc34aa2bcee::t_9b5be7bbd06861 255-278,590,826
+docs/operations/upgrades.md
+  s_3cefc34aa2bcee::t_6d130ec325c92b 261-262
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b82601d09aa1f9fc84ca2e8a78293a5cd4157407",
+  "prompts": {},
+  "sessions": {
+    "s_3cefc34aa2bcee": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1a0d0-c76b-7126-8527-17637ee8dfdc",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

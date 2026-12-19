@@ -1,0 +1,29 @@
+SANDBOX_PLAN.md
+  s_e040677c6ffd7a::t_1c299be5531514 3108-3116,3118,3121-3122,3124-3125,3127-3137,3139-3140,3142-3154,3156-3165,3167-3178,3180-3190
+  s_e040677c6ffd7a::t_c9f6f68c6cb130 3117,3119-3120,3123,3126,3138,3141,3155,3166,3179
+  s_cac23895a187fd::t_a16585114aa343 3191-3192
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ccec1f6b0cb467527fd28f8dc7426798abcf7932",
+  "prompts": {},
+  "sessions": {
+    "s_cac23895a187fd": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15e03-4936-751d-9e04-d7936ef76fdf",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_e040677c6ffd7a": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15e21-07ed-76e2-8344-e9f76c7c99a1",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

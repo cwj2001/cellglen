@@ -1,0 +1,44 @@
+internal/worker/fc_startup_test.go
+  s_457cd36d83e241::t_c4b5b6e49fb3c6 241
+internal/core/model.go
+  s_457cd36d83e241::t_165f916a30c23f 62,92
+internal/nodeagent/suspension_backing.go
+  s_457cd36d83e241::t_0d5fa3c38f2cdb 103
+internal/checkpointstore/egress_test.go
+  s_457cd36d83e241::t_89f200dfe99224 1-32
+internal/nodeagent/persisted_codec.go
+  s_457cd36d83e241::t_8963407e03b97c 127-129
+internal/nodeagent/create_result.go
+  s_457cd36d83e241::t_bcc71bb69139b3 120-122,206
+  s_457cd36d83e241::t_498ca544598519 207-208
+docs/guides/checkpoints.md
+  s_457cd36d83e241::t_75711f273c69cd 57-76
+docs/operations/upgrades.md
+  s_457cd36d83e241::t_5fa7b0a48a7d31 18,29,33-40
+docs/reference/api.md
+  s_457cd36d83e241::t_8e1573bc91370b 108,112-143,152,224,275-277,280
+docs/reference/compatibility.md
+  s_457cd36d83e241::t_ba9ded7a2d1c17 17,54,61-67
+internal/nodeagent/checkpoint_schema_test.go
+  s_457cd36d83e241::t_4a829a816b95e9 153
+internal/nodeagent/remote_suspension_codec_test.go
+  s_457cd36d83e241::t_66da54982414ee 693,708
+internal/nodeagent/storage_binding_test.go
+  s_457cd36d83e241::t_5bac85a2f9adbc 122
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f663b23ec856ade20b1825147fe3e00b83504f10",
+  "prompts": {},
+  "sessions": {
+    "s_457cd36d83e241": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c526-5492-7229-8234-be841fb0636d",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

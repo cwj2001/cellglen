@@ -1,0 +1,21 @@
+internal/cli/service.go
+  s_e6f2c3b0f119e2::t_14ede67e977ed9 1-464
+internal/cli/service_test.go
+  s_e6f2c3b0f119e2::t_32a11775fb6fc4 1-274
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b240a522b8e61d2e84e45adbb6dfbb5c302ff390",
+  "prompts": {},
+  "sessions": {
+    "s_e6f2c3b0f119e2": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "63fc7bd9-4264-4a1f-bd27-a5efc4e03bc4",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

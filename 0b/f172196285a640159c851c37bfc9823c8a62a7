@@ -1,0 +1,21 @@
+validation/create-intents/acceptance.mjs
+  s_82b21f6cc9ed00::t_b9d1ec0a1bfc91 239-267
+validation/create-intents/case-plan.json
+  s_82b21f6cc9ed00::t_118896b1de6635 20,34
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0bf172196285a640159c851c37bfc9823c8a62a7",
+  "prompts": {},
+  "sessions": {
+    "s_82b21f6cc9ed00": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15f94-ee2f-765e-8e7f-e6ea9eac4b02",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

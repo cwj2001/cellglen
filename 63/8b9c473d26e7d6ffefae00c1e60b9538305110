@@ -1,0 +1,39 @@
+internal/imagedeploy/manager_test.go
+  s_57bc294b3c0f17::t_ae72e2ef7c5717 143-145,301-305
+internal/server/image_deployments_test.go
+  s_57bc294b3c0f17::t_70de567053ac8c 83-87,92-94,140-147,338,424,470,481
+internal/server/diagnostics_test.go
+  s_57bc294b3c0f17::t_b2c86f019e52f4 309-314,317,386
+  s_57bc294b3c0f17::t_ab9e3ed69933f2 315-316
+validation/qualification/README.md
+  s_57bc294b3c0f17::t_d78acf559492a3 71-75
+  s_57bc294b3c0f17::t_ccbe16846dba4e 68-70
+  s_57bc294b3c0f17::t_270b586c05b2ee 63-67
+build/roadmap-pg-gate-20261022/second-real-run-failure.json
+  s_0a9554fa6c93f7::t_b212da255d21b4 1-11,13-17
+  s_0a9554fa6c93f7::t_57e63ec2b37446 12
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "638b9c473d26e7d6ffefae00c1e60b9538305110",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_57bc294b3c0f17": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16183-7146-7618-8bd9-4982ac06ac5a",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

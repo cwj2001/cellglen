@@ -1,0 +1,22 @@
+operations/diagnostics.md
+  s_9b8faa00660180::t_4954234158888f 95-108
+internal/server/diagnostics_test.go
+  s_9b8faa00660180::t_5c440215cb7e49 303-305
+  s_9b8faa00660180::t_bf9bbd4d4ed448 307-311
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "712d8f74be9e5de11c1bce1fc95e200881282055",
+  "prompts": {},
+  "sessions": {
+    "s_9b8faa00660180": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1614f-3015-71c3-a660-b8a609881665",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
