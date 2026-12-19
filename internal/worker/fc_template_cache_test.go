@@ -62,9 +62,29 @@ func TestFirecrackerTemplateStagingOwnership(t *testing.T) {
 	fcMust(t, os.Symlink(data, filepath.Join(parent, ".template-link", fcTemplateStageMarker)))
 	fcMust(t, os.Mkdir(filepath.Join(parent, ".template-dir", fcTemplateStageMarker), 0700))
 	stage := filepath.Join(parent, ".template-interrupted")
-	fcMust(t, os.WriteFile(filepath.Join(stage, fcTemplateStageMarker), nil, 0600))
+	marker := filepath.Join(stage, fcTemplateStageMarker)
+	rootfs, mem := filepath.Join(stage, "rootfs.ext4"), filepath.Join(stage, "snapshot.mem")
+	for _, path := range []string{marker, rootfs, mem} {
+		fcMust(t, os.WriteFile(path, nil, 0600))
+	}
+	err := removeFCTemplateStage(stage, func(path string) error {
+		if path == mem {
+			return os.ErrPermission
+		}
+		return os.RemoveAll(path)
+	})
+	if !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("partial cleanup: %v", err)
+	}
+	if _, err := os.Lstat(rootfs); !os.IsNotExist(err) {
+		t.Fatalf("first payload not removed: %v", err)
+	}
+	for _, path := range []string{marker, mem} {
+		_, err := os.Lstat(path)
+		fcMust(t, err)
+	}
 
-	_, _, err := loadFCTemplate(c)
+	_, _, err = loadFCTemplate(c)
 	fcMust(t, err)
 	if got, err := os.ReadFile(data); err != nil || string(got) != "keep" {
 		t.Fatalf("unrelated template store changed: %q, %v", got, err)

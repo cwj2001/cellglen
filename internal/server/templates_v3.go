@@ -232,7 +232,7 @@ func (s *sandboxGateway) staticTemplate(name string) bool {
 	s.router.mu.RLock()
 	defer s.router.mu.RUnlock()
 	for _, n := range s.router.byID {
-		if t, ok := n.templateFor(name); ok && !t.Managed {
+		if t, ok := n.templateFor(name); ok && t.IsStatic() {
 			return true
 		}
 	}
@@ -242,9 +242,48 @@ func (s *sandboxGateway) staticTemplate(name string) bool {
 // Check the selected observation too: it can change during placement.
 func matchesPublication(t nodeagent.TemplateInfo, manifest string) bool {
 	if manifest == "" {
-		return !t.Managed
+		return t.IsStatic()
 	}
 	return t.ManifestSHA256 == manifest
+}
+
+// A negative read can only retire reservations observed before it started.
+func (s *sandboxGateway) beginTemplateRead() uint64 {
+	s.managedNamesMu.Lock()
+	defer s.managedNamesMu.Unlock()
+	s.managedNamesSeq++
+	return s.managedNamesSeq
+}
+
+func (s *sandboxGateway) rememberManagedNamesLocked(query string, spec *templatebuild.BuildSpec) {
+	if s.managedNames == nil {
+		s.managedNames = make(map[string]uint64)
+	}
+	s.managedNamesSeq++
+	for _, name := range [...]string{query, spec.TemplateID, spec.Alias} {
+		if name != "" {
+			s.managedNames[name] = s.managedNamesSeq
+		}
+	}
+}
+
+func (s *sandboxGateway) listManagedTemplates(ctx context.Context) ([]templatebuild.BuildRecord, error) {
+	start := s.beginTemplateRead()
+	records, err := s.templateMetadata.ListManagedTemplates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.managedNamesMu.Lock()
+	defer s.managedNamesMu.Unlock()
+	for i := range records {
+		s.rememberManagedNamesLocked("", &records[i].Spec)
+	}
+	for name, seq := range s.managedNames {
+		if seq < start {
+			delete(s.managedNames, name)
+		}
+	}
+	return records, nil
 }
 
 func (s *sandboxGateway) lookupManagedTemplate(ctx context.Context, name string) (templatebuild.BuildRecord, error) {
@@ -253,17 +292,25 @@ func (s *sandboxGateway) lookupManagedTemplate(ctx context.Context, name string)
 	}
 	ctx, cancel := context.WithTimeout(ctx, templateReadTimeout)
 	defer cancel()
+	start := s.beginTemplateRead()
 	rec, err := s.templateMetadata.LookupTemplate(ctx, name)
+	missing := errors.Is(err, templatebuild.ErrNotFound)
+	if err != nil && !missing && !s.staticTemplate(name) {
+		return rec, err
+	}
+	s.managedNamesMu.Lock()
+	defer s.managedNamesMu.Unlock()
 	switch {
-	case errors.Is(err, templatebuild.ErrNotFound):
-		s.managedNames.Delete(name)
-	case s.staticTemplate(name):
-		// Remember namespace collisions, not a history of every online build.
-		if err == nil {
-			s.managedNames.Store(name, struct{}{})
-		} else if _, reserved := s.managedNames.Load(name); !reserved {
-			err = templatebuild.ErrNotFound
+	case err == nil:
+		s.rememberManagedNamesLocked(name, &rec.Spec)
+	case missing:
+		if s.managedNames[name] < start {
+			delete(s.managedNames, name)
+		} else {
+			err = templatebuild.ErrNotReady
 		}
+	case s.managedNames[name] == 0:
+		err = templatebuild.ErrNotFound
 	}
 	return rec, err
 }
@@ -290,10 +337,9 @@ func (s *sandboxGateway) visibleTemplates(ctx context.Context, includeUninstalle
 	var err error
 	if s.templateMetadata != nil {
 		readCtx, cancel := context.WithTimeout(ctx, templateReadTimeout)
-		managed, err = s.templateMetadata.ListManagedTemplates(readCtx)
+		managed, err = s.listManagedTemplates(readCtx)
 		cancel()
 		if err != nil {
-			managed = nil
 			catalog.Complete = false
 		}
 	}
@@ -305,21 +351,15 @@ func (s *sandboxGateway) visibleTemplates(ctx context.Context, includeUninstalle
 			builds[rec.Spec.TemplateID], builds[rec.Spec.Alias] = rec, rec
 		}
 	}
+	s.managedNamesMu.Lock()
 	catalog.Templates = slices.DeleteFunc(catalog.Templates, func(entry templateCatalogEntry) bool {
 		rec := builds[entry.TemplateID]
 		if rec != nil {
-			if !entry.managed {
-				s.managedNames.Store(entry.TemplateID, struct{}{})
-			}
 			return rec.Status != templatebuild.StatusReady || rec.Spec.TemplateID != entry.TemplateID || rec.ManifestSHA256 != entry.ManifestSHA256
 		}
-		if err != nil {
-			_, reserved := s.managedNames.Load(entry.TemplateID)
-			return entry.managed || reserved
-		}
-		s.managedNames.Delete(entry.TemplateID)
-		return entry.managed
+		return entry.managed || s.managedNames[entry.TemplateID] != 0
 	})
+	s.managedNamesMu.Unlock()
 	if catalog.DefaultTemplateID != "" && !slices.ContainsFunc(catalog.Templates, func(entry templateCatalogEntry) bool { return entry.Default }) {
 		catalog.DefaultTemplateID = ""
 	}
@@ -385,7 +425,7 @@ func (s *sandboxGateway) refreshNodeCatalog(ctx context.Context, n *executionNod
 		matched := false
 		if installed != nil && superseded && n.catalogGeneration > start.generation {
 			observed, ok := n.templateFor(installed.TemplateID)
-			matched = ok && observed == *installed
+			matched = ok && observed.Equal(*installed)
 		}
 		s.router.mu.RUnlock()
 		if matched {
@@ -427,7 +467,7 @@ func (s *sandboxGateway) syncTemplateToCluster(ctx context.Context, rec template
 			return
 		}
 		observed, ok := s.router.nodeTemplate(n, req.TemplateID)
-		if !ok || installed != observed {
+		if !ok || !installed.Equal(observed) {
 			failures[i] = "template_catalog_mismatch"
 		}
 	})

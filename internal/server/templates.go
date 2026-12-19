@@ -55,7 +55,7 @@ func (d *executionRouter) templateCatalog(defaultTemplateID string) templateCata
 				}
 				entries[k] = entry
 			}
-			entry.managed = entry.managed || t.Managed
+			entry.managed = entry.managed || !t.IsStatic()
 			if eligible {
 				entry.ReadyNodes++
 			}

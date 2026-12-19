@@ -42,14 +42,14 @@ func buildAgentTemplateCatalog(c Config, e worker.Engine) (map[string]TemplateIn
 			if !ok || entry.Profile != expected {
 				return nil, nil, false, errors.New("engine template catalog does not match configured template profile")
 			}
-			info := TemplateInfo{TemplateID: spec.ID, ManifestSHA256: entry.ManifestSHA256, Profile: entry.Profile, Ready: true}
+			info := TemplateInfo{TemplateID: spec.ID, ManifestSHA256: entry.ManifestSHA256, Profile: entry.Profile, Ready: true, Managed: new(false)}
 			templates[spec.ID] = info
 			list = append(list, info)
 		}
 		return templates, list, true, nil
 	}
 	expected := imagespec.Profile{CPUCount: c.Worker.CPUCount, MemoryMB: c.Worker.MemoryMB, DiskSizeMB: c.Worker.DiskSizeMB}
-	info := TemplateInfo{TemplateID: c.TemplateID, Profile: expected, Ready: true}
+	info := TemplateInfo{TemplateID: c.TemplateID, Profile: expected, Ready: true, Managed: new(false)}
 	hasCatalog := false
 	if hasEngineCatalog {
 		meta := catEngine.TemplateCatalog()
@@ -96,7 +96,7 @@ func (a *Agent) templateInfo(id string) (TemplateInfo, bool) {
 	}
 	if id == a.cfg.TemplateID {
 		p := a.cfg.Worker
-		return TemplateInfo{TemplateID: id, Profile: imagespec.Profile{CPUCount: p.CPUCount, MemoryMB: p.MemoryMB, DiskSizeMB: p.DiskSizeMB}, Ready: true}, true
+		return TemplateInfo{TemplateID: id, Profile: imagespec.Profile{CPUCount: p.CPUCount, MemoryMB: p.MemoryMB, DiskSizeMB: p.DiskSizeMB}, Ready: true, Managed: new(false)}, true
 	}
 	return TemplateInfo{}, false
 }
@@ -118,7 +118,18 @@ func (a *Agent) templateHome(id string) string {
 	return a.cfg.Worker.Home
 }
 func (a *Agent) templateCatalog() []TemplateInfo {
-	return slices.Clone(a.templateCatalogList())
+	return cloneTemplateCatalog(a.templateCatalogList())
+}
+
+// Local replies must not expose mutable pointers into the catalog snapshot.
+func cloneTemplateCatalog(catalog []TemplateInfo) []TemplateInfo {
+	out := slices.Clone(catalog)
+	for i, t := range out {
+		if t.Managed != nil {
+			out[i].Managed = new(*t.Managed)
+		}
+	}
+	return out
 }
 
 // Internal borrowed view; callers exposing the list must clone it.
@@ -133,7 +144,7 @@ func (a *Agent) templateCatalogList() []TemplateInfo {
 		return nil
 	}
 	p := a.cfg.Worker
-	return []TemplateInfo{{TemplateID: a.cfg.TemplateID, Ready: true, Profile: imagespec.Profile{CPUCount: p.CPUCount, MemoryMB: p.MemoryMB, DiskSizeMB: p.DiskSizeMB}}}
+	return []TemplateInfo{{TemplateID: a.cfg.TemplateID, Ready: true, Managed: new(false), Profile: imagespec.Profile{CPUCount: p.CPUCount, MemoryMB: p.MemoryMB, DiskSizeMB: p.DiskSizeMB}}}
 }
 
 func (a *Agent) readyTemplates() []string {

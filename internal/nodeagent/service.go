@@ -76,8 +76,20 @@ type TemplateInfo struct {
 	ManifestSHA256 string            `json:"manifestSHA256"`
 	Profile        imagespec.Profile `json:"profile"`
 	Ready          bool              `json:"ready"`
-	Managed        bool              `json:"managed,omitempty"`
+	Managed        *bool             `json:"managed,omitempty"`
 }
+
+// Older agents omit managed even for dynamically installed templates.
+func (t TemplateInfo) IsStatic() bool {
+	return t.Managed != nil && !*t.Managed
+}
+
+func (t TemplateInfo) Equal(other TemplateInfo) bool {
+	return t.TemplateID == other.TemplateID && t.ManifestSHA256 == other.ManifestSHA256 &&
+		t.Profile == other.Profile && t.Ready == other.Ready &&
+		(t.Managed == other.Managed || t.Managed != nil && other.Managed != nil && *t.Managed == *other.Managed)
+}
+
 type NodeInfo struct {
 	Owner                      core.ExecutionOwner `json:"owner"`
 	Heartbeat                  core.NodeHeartbeat  `json:"heartbeat"`

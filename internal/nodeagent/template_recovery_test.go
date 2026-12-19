@@ -351,7 +351,7 @@ func TestTemplateRecoveryRestoresRunningAndSuspendedBeforeProofs(t *testing.T) {
 	info, err := f.agent.Info(ctx)
 	mustOK(t, err)
 	recovered := registry.installed[req.TemplateID]
-	if !slices.Contains(info.TemplateCatalog, want) || recovered.ManifestSHA256 != want.ManifestSHA256 ||
+	if !slices.ContainsFunc(info.TemplateCatalog, want.Equal) || recovered.ManifestSHA256 != want.ManifestSHA256 ||
 		recovered.Launch == nil || !slices.Equal(recovered.Launch.Command, []string{"/bin/sh", "-c", "exec /usr/local/bin/app"}) {
 		t.Fatal("recovered worker and advertised catalog disagree")
 	}
