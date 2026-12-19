@@ -1,0 +1,71 @@
+internal/fctemplate/builder.go
+  s_cf220949b7d420::t_bee7944928581e 29-35,425
+internal/fctemplate/builder_test.go
+  s_cf220949b7d420::t_6a03a56f8b24ea 5,22-32
+internal/nodeagent/agent_test.go
+  s_cf220949b7d420::t_733b9fa50b83df 329-369
+internal/nodeagent/checkpoint_import.go
+  s_cf220949b7d420::t_d31effce78978d 318-320
+internal/nodeagent/executor.go
+  s_cf220949b7d420::t_87efc16a8d83d6 58-62,269,274-284,568-571,737-740
+internal/nodeagent/service.go
+  s_cf220949b7d420::t_5cc5f9bf1db588 16-27
+internal/nodeagent/template_sync.go
+  s_cf220949b7d420::t_bb7053a8a4063e 75,244-246,264,295-299,368-369,378,381,415-417,419-446
+internal/nodeagent/template_sync_test.go
+  s_cf220949b7d420::t_8a8add29065141 16,228-452
+internal/nodeagent/wire.go
+  s_cf220949b7d420::t_adde5c3172c343 137-139,152-156
+internal/server/checkpoints.go
+  s_cf220949b7d420::t_627637710b94e5 168-186,234-243,245,254,260-285,289,294-295,323-324,334,408
+internal/server/checkpoints_test.go
+  s_cf220949b7d420::t_2391a6280e821d 22,43,95,156-248
+internal/server/execution.go
+  s_cf220949b7d420::t_c2150b0b025759 258,262,264-265,267
+internal/server/server.go
+  s_cf220949b7d420::t_edd641085a23c8 42-54,104,416-417,531-534,542
+internal/server/templates_durability_test.go
+  s_cf220949b7d420::t_9f6a3559ff9fe6 17,90-176
+internal/server/templates_readiness_test.go
+  s_cf220949b7d420::t_12671fe91e9807 14,19-28,42,49-51,60,195,197-200,209,215,225-278,283,287-291
+internal/server/templates_v3.go
+  s_cf220949b7d420::t_d8ae4e71642ccf 12,229,232,236-242,249,252,410-418,447-452,455,458-459,464,466-467,474-480,489-492
+internal/server/templates_v3_test.go
+  s_cf220949b7d420::t_e218ea735ac366 63-65,75-78,100,130-131,135,160
+internal/store/managed_templates.go
+  s_cf220949b7d420::t_39297f49501834 46,132,134,138,140,143,147,153,157,159,170,186,194-196,205-210
+internal/store/managed_templates_test.go
+  s_cf220949b7d420::t_3ae8c52760ba3a 141-159
+internal/templatebuild/manager.go
+  s_cf220949b7d420::t_b6b514d2c971e9 89,333-335,339-343,346,348,350,360-371,389,392-393,406-408,410-414
+internal/templatebuild/manager_test.go
+  s_cf220949b7d420::t_579ac98bd83d08 383-384,401-441
+internal/templatebuild/metadata_memory.go
+  s_cf220949b7d420::t_1b36178666041a 14-16,73-75,78,87,90,99,102
+internal/templatebuild/types.go
+  s_cf220949b7d420::t_f2060eacf106a3 32-38,41
+internal/worker/disk_quota.go
+  s_cf220949b7d420::t_3a04072b99e740 858-885
+internal/worker/disk_quota_test.go
+  s_cf220949b7d420::t_dc4505940613ba 13,375-396
+internal/worker/fc_engine.go
+  s_cf220949b7d420::t_2366384967f9f2 72,104-111,651,655-702,1251
+internal/worker/fc_template_slot_test.go
+  s_cf220949b7d420::t_62f231611b5f22 4-5,48-130,135-137
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1e3ab89d271363fab37f3688c4d08a4923a77dcc",
+  "prompts": {},
+  "sessions": {
+    "s_cf220949b7d420": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "5ee1c399-1c52-4ee7-b1c6-ea94f6b5c752",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
