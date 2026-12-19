@@ -29,12 +29,30 @@ type FirecrackerBuilder struct {
 	slots  chan int
 }
 
-func newFirecrackerBuilder(cfg FirecrackerBuildConfig) *FirecrackerBuilder {
+func builderSlots(cfg FirecrackerBuildConfig, slots int) (FirecrackerBuildConfig, error) {
+	if cfg.autoSlots {
+		cfg.SlotMin, cfg.SlotMax = max(1, slots-(cfg.SlotMax-cfg.SlotMin)), slots
+	}
+	if cfg.SlotMax > slots || cfg.SlotMin < 1 || cfg.SlotMin > cfg.SlotMax {
+		return cfg, errors.New("template build slot range outside Firecracker jail")
+	}
+	return cfg, nil
+}
+
+func newFirecrackerBuilder(cfg FirecrackerBuildConfig) (*FirecrackerBuilder, error) {
+	jail, err := firecracker.LoadJailConfig(firecracker.JailConfigPath)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err = builderSlots(cfg, jail.Slots)
+	if err != nil {
+		return nil, err
+	}
 	b := &FirecrackerBuilder{config: cfg, slots: make(chan int, cfg.SlotMax-cfg.SlotMin+1)}
 	for slot := cfg.SlotMin; slot <= cfg.SlotMax; slot++ {
 		b.slots <- slot
 	}
-	return b
+	return b, nil
 }
 
 func (b *FirecrackerBuilder) Build(ctx context.Context, req BuildRequest, logf func(string)) (BuildArtifact, error) {

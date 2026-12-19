@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/templatebuild"
 )
 
 // The 256-byte cluster may expand sixfold under encoding/json HTML escaping;
@@ -326,7 +328,7 @@ func (s *sandboxGateway) postCreateIntent(w http.ResponseWriter, r *http.Request
 		s.writeCreateIntent(w, true, locator, before, false)
 		return
 	}
-	if status, code := s.createIntentAdmission(locator.Owner, command); status != 0 {
+	if status, code := s.createIntentAdmission(r.Context(), locator.Owner, command); status != 0 {
 		result := nodeagent.CreateResult{Acceptance: "unaccepted", State: "not_accepted", Code: code}
 		if status == http.StatusServiceUnavailable {
 			result.Acceptance, result.State = "unknown", "unknown"
@@ -380,11 +382,22 @@ func (s *sandboxGateway) postCreateIntent(w http.ResponseWriter, r *http.Request
 
 // Current controller policy applies only to a proven new admission. It must not
 // reinterpret accepted history or merge mutable template/environment defaults.
-func (s *sandboxGateway) createIntentAdmission(owner core.ExecutionOwner, command nodeagent.CreateRequest) (int, string) {
+func (s *sandboxGateway) createIntentAdmission(ctx context.Context, owner core.ExecutionOwner, command nodeagent.CreateRequest) (int, string) {
 	if _, exists := s.bindings[command.StorageBindingID]; !exists {
 		return http.StatusBadRequest, "storage_binding_missing"
 	}
 	if command.TimeoutSeconds > s.cfg.MaxTimeoutSeconds {
+		return http.StatusBadRequest, "invalid_request"
+	}
+	id, manifest, err := s.resolveTemplate(ctx, command.TemplateID)
+	if errors.Is(err, templatebuild.ErrNotReady) || errors.Is(err, templatebuild.ErrDeleting) {
+		return http.StatusConflict, "template_not_ready"
+	}
+	if err != nil {
+		return http.StatusServiceUnavailable, "template_unavailable"
+	}
+	// A stable intent binds the exact submitted command, not a mutable alias.
+	if id != command.TemplateID {
 		return http.StatusBadRequest, "invalid_request"
 	}
 	s.router.mu.RLock()
@@ -399,7 +412,7 @@ func (s *sandboxGateway) createIntentAdmission(owner core.ExecutionOwner, comman
 	if n.info.PolicyVersion != n.policyVersion {
 		return http.StatusServiceUnavailable, "policy_unavailable"
 	}
-	if _, ok := n.templateFor(command.TemplateID); !ok {
+	if tpl, ok := n.templateFor(command.TemplateID); !ok || manifest != "" && tpl.ManifestSHA256 != manifest {
 		if !n.capabilityObserved {
 			return http.StatusServiceUnavailable, "owner_unavailable"
 		}

@@ -312,7 +312,7 @@ func TestPostgresMarkerRecoveryPreservesUnknownFiles(t *testing.T) {
 }
 
 func TestPostgresPolicySchemaRejectsUnsupportedVersions(t *testing.T) {
-	for _, version := range []int{0, -1, 1, 5} {
+	for _, version := range []int{0, -1, 1, 6} {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			s, cfg := privateStore(t)
 			ctx := context.Background()
@@ -334,7 +334,7 @@ func TestPostgresPolicySchemaRejectsUnsupportedVersions(t *testing.T) {
 	}
 }
 
-func TestPostgresFreshSchemaHasOnlyPolicyTables(t *testing.T) {
+func TestPostgresFreshSchemaTables(t *testing.T) {
 	s, cfg := privateStore(t)
 	ctx := context.Background()
 	rows, err := s.db.QueryContext(ctx, "SELECT table_name FROM information_schema.tables WHERE table_schema=$1 ORDER BY table_name", cfg.Schema)
@@ -357,6 +357,8 @@ func TestPostgresFreshSchemaHasOnlyPolicyTables(t *testing.T) {
 		"cluster_nodes",
 		"cluster_policy_metadata",
 		"configuration_publications",
+		"managed_template_names",
+		"managed_templates",
 		"node_policy",
 		"node_policy_actions",
 		"schema_version",

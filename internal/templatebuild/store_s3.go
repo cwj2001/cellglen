@@ -14,7 +14,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
@@ -260,30 +259,17 @@ func (s *S3ArtifactStore) OpenBundle(ctx context.Context, templateID, buildID st
 	return r, m, nil
 }
 
-func (s *S3ArtifactStore) Delete(ctx context.Context, templateID string) error {
-	if !ValidTemplateID(templateID) {
-		return ErrInvalidSpec
+func (s *S3ArtifactStore) Delete(ctx context.Context, templateID, buildID string) error {
+	if err := checkBundleAddress(templateID, buildID); err != nil {
+		return err
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	prefix := s.prefix + "/" + templateID + "/"
-	for obj := range s.client.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
-		if obj.Err != nil {
-			return artifactS3Error(ctx, obj.Err)
-		}
-		relative, ok := strings.CutPrefix(obj.Key, prefix)
-		if !ok {
-			return errors.New("S3 listed an object outside the requested template prefix")
-		}
-		buildID, name, ok := strings.Cut(relative, "/")
-		if !ok || !ValidBuildID(buildID) || (name != bundleObjectName && name != bundleManifestName) {
-			continue
-		}
-		if err := s.client.RemoveObject(ctx, s.bucket, s.key(templateID, buildID, name), minio.RemoveObjectOptions{}); err != nil {
-			return artifactS3Error(ctx, err)
+	for _, name := range [...]string{bundleManifestName, bundleObjectName} {
+		err := s.client.RemoveObject(ctx, s.bucket, s.key(templateID, buildID, name), minio.RemoveObjectOptions{})
+		if err = artifactS3Error(ctx, err); err != nil && !errors.Is(err, ErrNotFound) {
+			return err
 		}
 	}
-	return ctx.Err()
+	return nil
 }
 
 func artifactS3Error(ctx context.Context, err error) error {

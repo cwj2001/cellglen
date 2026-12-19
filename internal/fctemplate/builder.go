@@ -223,7 +223,7 @@ func BuildRootfs(ctx context.Context, o BuildOptions, diskPath string) error {
 		}
 		o.ContainerRuntime = runtime
 	}
-	work, e := os.MkdirTemp("", "cellglen-rootfs-work-")
+	work, e := os.MkdirTemp(filepath.Dir(diskPath), "cellglen-rootfs-work-")
 	if e != nil {
 		return e
 	}
@@ -275,7 +275,7 @@ func buildContainerDisk(ctx context.Context, stdout, stderr io.Writer, useSudo b
 		if err := os.Mkdir(tree, 0755); err != nil {
 			return err
 		}
-		if err := exportContainerTree(ctx, stderr, useSudo, runtime, container, tree); err != nil {
+		if err := exportContainerTree(ctx, stderr, useSudo, runtime, container, tree, int64(o.DiskMiB)*MiB); err != nil {
 			return err
 		}
 	}
@@ -312,28 +312,34 @@ func (w *serializedWriter) Write(p []byte) (int, error) {
 	return w.w.Write(p)
 }
 
-func exportContainerTree(ctx context.Context, stderr io.Writer, useSudo bool, runtime, container, tree string) error {
-	reader, writer, err := os.Pipe()
+func exportContainerTree(ctx context.Context, stderr io.Writer, useSudo bool, runtime, container, tree string, diskBytes int64) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	diagnostics := &serializedWriter{w: stderr}
+	export := maybeSudoCmd(ctx, useSudo, runtime, "export", container)
+	export.Stderr = diagnostics
+	reader, err := export.StdoutPipe()
 	if err != nil {
 		return err
 	}
-	defer reader.Close()
-	defer writer.Close()
-	diagnostics := &serializedWriter{w: stderr}
-	export := maybeSudoCmd(ctx, useSudo, runtime, "export", container)
-	export.Stdout, export.Stderr = writer, diagnostics
-	extract := maybeSudoCmd(ctx, useSudo, "tar", "-xf", "-", "-C", tree)
-	extract.Stdin, extract.Stderr = reader, diagnostics
-	if err = extract.Start(); err != nil {
+	if err = export.Start(); err != nil {
 		return err
 	}
-	_ = reader.Close()
-	exportErr := export.Start()
-	_ = writer.Close()
-	if exportErr == nil {
-		exportErr = export.Wait()
+	extract := maybeSudoCmd(ctx, useSudo, "tar", "--numeric-owner", "-xf", "-", "-C", tree)
+	extract.Stderr = diagnostics
+	writer, err := extract.StdinPipe()
+	if err == nil {
+		err = extract.Start()
 	}
-	return errors.Join(exportErr, extract.Wait())
+	if err != nil {
+		cancel()
+		return errors.Join(err, export.Wait())
+	}
+	err = copyContainerTree(ctx, writer, reader, diskBytes)
+	if err != nil {
+		cancel()
+	}
+	return errors.Join(err, writer.Close(), reader.Close(), export.Wait(), extract.Wait())
 }
 
 // Build builds (unless o.Rootfs is supplied) an Alpine/Debian+envd ext4 rootfs,
@@ -376,6 +382,9 @@ func Build(ctx context.Context, o BuildOptions) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if o.Slot > jail.Slots {
+		return errors.New("template build slot outside configured Firecracker jail")
+	}
 	peer, e := firecracker.SlotPeerAddr(o.Slot)
 	if e != nil {
 		return e
@@ -415,6 +424,11 @@ func Build(ctx context.Context, o BuildOptions) (err error) {
 		return e
 	}
 	defer os.RemoveAll(capture)
+	lease, e := firecracker.ReserveBuildSlot(root, o.Slot)
+	if e != nil {
+		return e
+	}
+	defer lease.Close()
 	networkPlan, e := firecracker.PrepareNetwork(ctx, o.Helper, id, o.Slot, firecracker.NetworkRequest{})
 	if e != nil {
 		return e

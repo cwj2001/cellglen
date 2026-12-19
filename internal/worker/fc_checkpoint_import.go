@@ -43,16 +43,17 @@ func (f *Firecracker) ImportIncrementalCheckpoint(ctx context.Context, baseFile,
 // LocalIncrementalBaseDir returns the compatible local template only if its
 // overlay inputs still match the validated manifest.
 func (f *Firecracker) LocalIncrementalBaseDir(ctx context.Context, parentCheckpointID, templateID string, runtime checkpointstore.RuntimeIdentity) (string, bool) {
-	t, dir, ok := f.validatedTemplateForBase(parentCheckpointID, templateID, runtime)
+	entry, ok := f.pinTemplateForBase(parentCheckpointID, templateID, runtime)
 	if !ok {
 		return "", false
 	}
-	verified, err := fcTemplateSnapshotBase(parentCheckpointID, t).open(ctx, dir)
+	defer f.releaseTemplate(entry.cache)
+	verified, err := fcTemplateSnapshotBase(parentCheckpointID, entry.manifest).open(ctx, entry.cacheDir)
 	if err != nil {
 		return "", false
 	}
 	verified.close()
-	return dir, true
+	return entry.cacheDir, true
 }
 
 // ImportIncrementalCheckpointFromBaseDir coalesces a diff over the exact
@@ -84,8 +85,12 @@ func (f *Firecracker) importCheckpoint(ctx context.Context, baseFile *os.File, b
 		return errors.New("checkpoint archive format does not match import")
 	}
 	var runtime checkpointstore.RuntimeIdentity
-	if len(f.templates) == 0 || d.TemplateID != "" {
-		runtime, err = f.runtimeIdentityFor(d.TemplateID)
+	if d.TemplateID != "" {
+		entry, _ := f.pinTemplate(d.TemplateID)
+		defer f.releaseTemplate(entry.cache)
+		if err = entry.manifest.Validate(); err == nil {
+			runtime = runtimeIdentityForManifest(entry.manifest)
+		}
 	} else {
 		runtime, err = f.resolveUntaggedDescriptorRuntime(d, "")
 	}
@@ -103,10 +108,12 @@ func (f *Firecracker) importCheckpoint(ctx context.Context, baseFile *os.File, b
 				return checkpointstore.ErrPrivatePath
 			}
 			id := filepath.Base(baseDir)
-			t, cacheDir, ok := f.validatedTemplateForBase(id, d.TemplateID, runtime)
-			if !ok || cacheDir != baseDir {
+			entry, ok := f.pinTemplateForBase(id, d.TemplateID, runtime)
+			defer f.releaseTemplate(entry.cache)
+			if !ok || entry.cacheDir != baseDir {
 				return errors.New("incremental checkpoint template base does not match validated cache")
 			}
+			t := entry.manifest
 			verifiedBase, err = fcTemplateSnapshotBase(id, t).open(ctx, baseDir)
 			if err != nil {
 				return err
@@ -294,6 +301,7 @@ func (f *Firecracker) RemoveCheckpointGraph(ctx context.Context, snapshotID stri
 	if err := f.ProveCheckpointGraphAbsent(ctx, snapshotID); err != nil {
 		return err
 	}
+	f.reapTemplateBackings()
 	if f.w.resources != nil {
 		return f.w.resources.ConfirmCacheAbsent("snapshot:"+snapshotID, f.Config().Home)
 	}
@@ -481,6 +489,7 @@ func (f *Firecracker) ConfirmSnapshotCacheAbsent(ctx context.Context, snapshotID
 	if err := f.ProveCheckpointGraphAbsent(ctx, snapshotID); err != nil {
 		return err
 	}
+	f.reapTemplateBackings()
 	if f.w.resources != nil {
 		return f.w.resources.ConfirmCacheAbsent("snapshot:"+snapshotID, f.Config().Home)
 	}

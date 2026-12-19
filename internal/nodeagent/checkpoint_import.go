@@ -242,12 +242,12 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 	if !a.allowsGuestPorts(descriptor.GuestPorts) {
 		return refused("checkpoint_incompatible")
 	}
-	if backend.CheckpointCompatible(descriptor.Runtime) != nil {
-		return refused("checkpoint_incompatible")
-	}
 	selectedTemplate := request.TemplateID
 	if selectedTemplate == "" {
 		selectedTemplate = descriptor.TemplateID
+	}
+	if a.checkpointCompatibleForTemplate(backend, selectedTemplate, descriptor.Runtime) != nil {
+		return refused("checkpoint_incompatible")
 	}
 	localBaseDir := resolveLocalIncrementalBase(ctx, backend, descriptor, selectedTemplate)
 	parent := filepath.Join(a.cfg.StateDir, "checkpoint-downloads")
@@ -408,7 +408,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		if record.Snapshot.CreatedAt.IsZero() {
 			return refused("checkpoint_corrupt")
 		}
-		if a.acceptCheckpointImport(record, operationDigest) != nil {
+		if a.acceptCheckpointImport(record, operationDigest, tpl) != nil {
 			return pendingCheckpointTarget(a, request.ID)
 		}
 	}
@@ -475,9 +475,12 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 	releaseImport()
 	return runImportedRestore()
 }
-func (a *Agent) acceptCheckpointImport(record checkpointImport, digest string) error {
+func (a *Agent) acceptCheckpointImport(record checkpointImport, digest string, selected TemplateInfo) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if current, ok := a.templateInfo(record.Spec.TemplateID); !ok || current != selected {
+		return errors.New("checkpoint template changed during download")
+	}
 	if a.closed || a.egressAdmissionFence != "" || a.snapshotCount >= a.policy.MaxSnapshots {
 		return errors.New("checkpoint admission unavailable")
 	}

@@ -345,12 +345,16 @@ func (a *Agent) policyLocked(p *NodePolicy) response {
 	return response{}
 }
 func (a *Agent) validInstanceMetadata(i core.Instance) bool {
+	tpl, ready := a.templateInfo(i.TemplateID)
+	return ready && tpl.Ready && a.validInstanceForTemplate(i, tpl)
+}
+
+func (a *Agent) validInstanceForTemplate(i core.Instance, tpl TemplateInfo) bool {
 	if !i.EnvdObservation.IsZero() && (!i.EnvdObservation.Valid() || i.EnvdObservation.Origin.SandboxID != i.ID) {
 		return false
 	}
 	_, ok := a.selectedStorage(i.StorageMode, i.StorageBindingID)
-	tpl, ready := a.templateInfo(i.TemplateID)
-	return ok && identifier.MatchString(i.ID) && i.Owner.NodeID == a.cfg.ID && i.Owner.Incarnation == a.Incarnation() && i.Owner.Generation > 0 && ready && tpl.Ready && len(i.AccessToken) >= 32 && len(i.AccessToken) <= 512 && i.CPUCount == tpl.Profile.CPUCount && i.MemoryMB == tpl.Profile.MemoryMB && i.DiskSizeMB == tpl.Profile.DiskSizeMB
+	return ok && identifier.MatchString(i.ID) && i.Owner.NodeID == a.cfg.ID && i.Owner.Incarnation == a.Incarnation() && i.Owner.Generation > 0 && len(i.AccessToken) >= 32 && len(i.AccessToken) <= 512 && i.CPUCount == tpl.Profile.CPUCount && i.MemoryMB == tpl.Profile.MemoryMB && i.DiskSizeMB == tpl.Profile.DiskSizeMB
 }
 func (a *Agent) validInstance(i core.Instance) bool {
 	return a.validInstanceMetadata(i) && a.validAllocatedPorts(i.Ports)

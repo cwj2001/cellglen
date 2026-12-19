@@ -73,8 +73,12 @@ func (f *Firecracker) RegisterTemplate(ctx context.Context, spec TemplateConfig)
 
 	// Serialize publishers and removals across cache admission. Readers need
 	// only the short registry lock and never wait for artifact I/O.
+	var retire *fcTemplateCache
 	f.tplUpdateMu.Lock()
-	defer f.tplUpdateMu.Unlock()
+	defer func() {
+		f.tplUpdateMu.Unlock()
+		f.releaseTemplate(retire)
+	}()
 	if err := ctx.Err(); err != nil {
 		return TemplateMetadata{}, err
 	}
@@ -91,10 +95,14 @@ func (f *Firecracker) RegisterTemplate(ctx context.Context, spec TemplateConfig)
 	if err = publishFCTemplateDirWithQuota(c.Home, spec.Dir, &entry, resources); err != nil {
 		return TemplateMetadata{}, err
 	}
+	f.tplMu.Lock()
+	entry.cache = f.referenceTemplateLocked(entry)
 	if err = ctx.Err(); err != nil {
+		retire = entry.cache
+		f.tplMu.Unlock()
 		return TemplateMetadata{}, err
 	}
-	f.tplMu.Lock()
+	retire = f.dynamicTemplates[spec.ID].cache
 	if f.dynamicTemplates == nil {
 		f.dynamicTemplates = make(map[string]fcValidatedTemplate)
 	}
@@ -108,14 +116,15 @@ func (f *Firecracker) UnregisterTemplate(id string) error {
 		return errors.New("cannot remove a static Firecracker template")
 	}
 	f.tplUpdateMu.Lock()
-	defer f.tplUpdateMu.Unlock()
 	f.tplMu.Lock()
-	defer f.tplMu.Unlock()
-	if _, ok := f.dynamicTemplates[id]; !ok {
+	entry, ok := f.dynamicTemplates[id]
+	delete(f.dynamicTemplates, id)
+	f.tplMu.Unlock()
+	f.tplUpdateMu.Unlock()
+	if !ok {
 		return errors.New("unknown Firecracker template")
 	}
-	// The immutable cache may still be used by other IDs or open operations.
-	delete(f.dynamicTemplates, id)
+	f.releaseTemplate(entry.cache)
 	return nil
 }
 

@@ -69,6 +69,12 @@ func (c *Config) applyBuildLimits() error {
 // NormalizeConfigFields is side-effect free: startup validates declared paths
 // here, and opens the store and builder only when explicitly enabled.
 func NormalizeConfigFields(c Config) (Config, error) {
+	return NormalizeConfigFieldsForWorker(c, 0)
+}
+
+// NormalizeConfigFieldsForWorker reserves the low slots for a colocated
+// sandbox worker. With no known worker, prefer the top of the jail range.
+func NormalizeConfigFieldsForWorker(c Config, liveSlots int) (Config, error) {
 	if !c.Enabled {
 		return c, nil
 	}
@@ -98,9 +104,17 @@ func NormalizeConfigFields(c Config) (Config, error) {
 	}
 	if c.Firecracker != nil {
 		fc := *c.Firecracker
-		fc.SlotMin = defaultInt(fc.SlotMin, 1)
-		fc.SlotMax = defaultInt(fc.SlotMax, 16)
-		if fc.SlotMin < 1 || fc.SlotMax < fc.SlotMin || fc.SlotMax > 32767 || !canonicalPath(fc.Helper) || !canonicalPath(fc.Envd) || !canonicalPath(fc.Source) ||
+		if fc.SlotMin == 0 && fc.SlotMax == 0 || fc.autoSlots && liveSlots > 0 {
+			if liveSlots > 0 {
+				if liveSlots >= 32767 {
+					return c, errors.New("no Firecracker network slots left for template builds")
+				}
+				fc.SlotMin, fc.SlotMax, fc.autoSlots = liveSlots+1, min(32767, liveSlots+c.MaxConcurrentBuilds), false
+			} else {
+				fc.SlotMin, fc.SlotMax, fc.autoSlots = 32768-c.MaxConcurrentBuilds, 32767, true
+			}
+		}
+		if fc.SlotMin < 1 || fc.SlotMin <= liveSlots || fc.SlotMax < fc.SlotMin || fc.SlotMax > 32767 || !canonicalPath(fc.Helper) || !canonicalPath(fc.Envd) || !canonicalPath(fc.Source) ||
 			fc.Group != "" && (!filepath.IsLocal(fc.Group) || filepath.Clean(fc.Group) != fc.Group || strings.ContainsRune(fc.Group, 0)) {
 			return c, errors.New("invalid Firecracker builder paths, group or slot range")
 		}

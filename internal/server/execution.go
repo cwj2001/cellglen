@@ -69,6 +69,7 @@ type executionNode struct {
 	outstanding            int
 	outstandingDemand      selectionDemandTotals
 	observationGeneration  uint64
+	catalogGeneration      uint64 // last catalog validated by recordObservation
 	refreshFlight          *nodeRefreshFlight
 	catalogRefresh         chan struct{}
 	placement              placementObservation
@@ -519,6 +520,7 @@ func (d *executionRouter) refreshAdmissionObserved(n *executionNode, info nodeag
 	n.info.NativeHomeIdentity = info.NativeHomeIdentity
 	if info.TemplateCatalog != nil {
 		n.info.TemplateCatalog = slices.Clone(info.TemplateCatalog)
+		n.catalogGeneration = 0 // admission refreshes are not full owner observations
 	}
 	d.acceptPlacement(n, info, start, time.Now())
 	n.info.Diagnostics = info.Diagnostics
@@ -558,6 +560,9 @@ func (d *executionRouter) recordObservation(n *executionNode, info nodeagent.Nod
 	n.info.NativeHomeIdentity = info.NativeHomeIdentity
 	if !n.capabilityObserved {
 		n.info.HTTPPorts = append([]int(nil), info.HTTPPorts...)
+	}
+	if info.TemplateCatalog != nil {
+		n.catalogGeneration = start.generation
 	}
 	catalogChanged := info.TemplateCatalog != nil && !slices.Equal(n.info.TemplateCatalog, info.TemplateCatalog)
 	if catalogChanged {

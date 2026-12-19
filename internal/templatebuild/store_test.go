@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"encoding/pem"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -14,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -103,17 +101,32 @@ func TestLocalArtifactStoreAtomicPublishOpenAndDelete(t *testing.T) {
 	if err := store.Publish(ctx, otherBuild.TemplateID, otherBuild.BuildID, otherBuild, source); err != nil {
 		t.Fatal(err)
 	}
+	owned := filepath.Join(root, m.TemplateID, m.BuildID)
+	extra := filepath.Join(owned, "foreign")
+	if err := os.WriteFile(extra, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	for range 2 {
-		if err := store.Delete(ctx, m.TemplateID); err != nil {
+		if err := store.Delete(ctx, m.TemplateID, m.BuildID); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for _, id := range []string{m.BuildID, otherBuild.BuildID} {
-		if _, _, err := store.OpenBundle(ctx, m.TemplateID, id); !errors.Is(err, ErrNotFound) {
-			t.Fatalf("deleted build %q remained openable: %v", id, err)
+	for _, name := range []string{bundleManifestName, bundleObjectName} {
+		if _, err := os.Stat(filepath.Join(owned, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("owned artifact %q not deleted: %v", name, err)
 		}
 	}
+	if data, err := os.ReadFile(extra); err != nil || string(data) != "keep" {
+		t.Fatalf("foreign object affected: %s, %v", data, err)
+	}
+	assertStoredBundle(t, store, otherBuild, archive)
 	assertStoredBundle(t, store, neighbor, archive)
+	if err := store.Delete(ctx, neighbor.TemplateID, neighbor.BuildID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, neighbor.TemplateID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("empty template directory retained: %v", err)
+	}
 }
 
 func TestLocalArtifactStoreRejectsUnsafePaths(t *testing.T) {
@@ -151,8 +164,11 @@ func TestLocalArtifactStoreRejectsUnsafePaths(t *testing.T) {
 			if err := store.Publish(ctx, "../escape", m.BuildID, m, source); !errors.Is(err, ErrInvalidSpec) {
 				t.Fatalf("publish with traversal: %v", err)
 			}
-			if err := store.Delete(ctx, "../escape"); !errors.Is(err, ErrInvalidSpec) {
-				t.Fatalf("delete with traversal: %v", err)
+			if err := store.Delete(ctx, "../escape", m.BuildID); !errors.Is(err, ErrInvalidSpec) {
+				t.Fatalf("delete with template traversal: %v", err)
+			}
+			if err := store.Delete(ctx, m.TemplateID, "../escape"); !errors.Is(err, ErrInvalidSpec) {
+				t.Fatalf("delete with build traversal: %v", err)
 			}
 			if err := store.Publish(ctx, m.TemplateID, m.BuildID, m, source); err != nil {
 				t.Fatal(err)
@@ -189,8 +205,8 @@ func TestLocalArtifactStoreRejectsUnsafePaths(t *testing.T) {
 				r.Close()
 				t.Fatalf("OpenBundle followed %s", kind)
 			}
-			if kind == "template-symlink" || kind == "retargeted-parent" {
-				if err := store.Delete(ctx, m.TemplateID); err == nil {
+			if kind == "template-symlink" || kind == "build-symlink" || kind == "retargeted-parent" {
+				if err := store.Delete(ctx, m.TemplateID, m.BuildID); err == nil {
 					t.Fatalf("Delete traversed %s", kind)
 				}
 			}
@@ -228,8 +244,8 @@ type fixtureArtifactS3 struct {
 	mu           sync.Mutex
 	objects      map[string][]byte
 	puts         []string
-	foreign      string
-	lastPrefix   string
+	deletes      []string
+	lists        int
 	manifestFail bool
 	redirect     string
 }
@@ -254,9 +270,9 @@ func (s *fixtureArtifactS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fixtureArtifactS3Error(w, http.StatusTemporaryRedirect, "TemporaryRedirect")
 		return
 	}
-	q := r.URL.Query()
-	if r.Method == http.MethodGet && q.Get("list-type") == "2" {
-		s.list(w, q)
+	if r.Method == http.MethodGet && r.URL.Query().Has("list-type") {
+		s.lists++
+		fixtureArtifactS3Error(w, 403, "AccessDenied")
 		return
 	}
 	key, ok := strings.CutPrefix(r.URL.Path, "/"+fixtureArtifactBucket+"/")
@@ -297,50 +313,16 @@ func (s *fixtureArtifactS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		_, _ = w.Write(data)
 	case http.MethodDelete:
+		s.deletes = append(s.deletes, key)
+		if !exists {
+			fixtureArtifactS3Error(w, 404, "NoSuchKey")
+			return
+		}
 		delete(s.objects, key)
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		fixtureArtifactS3Error(w, 405, "MethodNotAllowed")
 	}
-}
-
-func (s *fixtureArtifactS3) list(w http.ResponseWriter, query url.Values) {
-	type entry struct {
-		Key          string
-		LastModified time.Time
-		ETag         string
-		Size         int
-	}
-	result := struct {
-		XMLName               xml.Name `xml:"ListBucketResult"`
-		Name                  string
-		IsTruncated           bool
-		NextContinuationToken string  `xml:",omitempty"`
-		Contents              []entry `xml:"Contents"`
-	}{Name: fixtureArtifactBucket}
-	s.lastPrefix = query.Get("prefix")
-	if s.foreign != "" {
-		result.Contents = []entry{{Key: s.foreign}}
-	} else {
-		after := query.Get("continuation-token")
-		var keys []string
-		for k := range s.objects {
-			if k > after && strings.HasPrefix(k, s.lastPrefix) {
-				keys = append(keys, k)
-			}
-		}
-		sort.Strings(keys)
-		if len(keys) > 0 {
-			// One object per page exercises deletion while walking a paginated prefix.
-			result.Contents = []entry{{keys[0], time.Unix(1, 0).UTC(), `"fixture-etag"`, len(s.objects[keys[0]])}}
-			result.IsTruncated = len(keys) > 1
-			if result.IsTruncated {
-				result.NextContinuationToken = keys[0]
-			}
-		}
-	}
-	w.Header().Set("Content-Type", "application/xml")
-	_ = xml.NewEncoder(w).Encode(result)
 }
 
 func newArtifactS3Fixture(t *testing.T) (*fixtureArtifactS3, checkpointstore.Config) {
@@ -361,7 +343,7 @@ func newArtifactS3Fixture(t *testing.T) (*fixtureArtifactS3, checkpointstore.Con
 		CredentialsFile: credentials, CAFile: ca, Addresses: []string{"127.0.0.1"}, MaxArchiveBytes: 1 << 20}
 }
 
-func TestS3ArtifactStoreRoundTripAndPrefixDelete(t *testing.T) {
+func TestS3ArtifactStoreRoundTripAndExactBuildDelete(t *testing.T) {
 	ctx := t.Context()
 	wire, cfg := newArtifactS3Fixture(t)
 	// Use a DNS name on the test cert with no ambient DNS dependence.
@@ -396,35 +378,35 @@ func TestS3ArtifactStoreRoundTripAndPrefixDelete(t *testing.T) {
 	if err := store.Publish(ctx, neighbor.TemplateID, neighbor.BuildID, neighbor, source); err != nil {
 		t.Fatal(err)
 	}
-	extra := prefix + "/" + m.TemplateID + "/../foreign/" + bundleObjectName
-	wire.mu.Lock()
-	wire.objects[extra] = []byte("not a managed build key")
-	wire.foreign = prefix + "/" + neighbor.TemplateID + "/" + neighbor.BuildID + "/" + bundleObjectName
-	wire.mu.Unlock()
-	if err := store.Delete(ctx, m.TemplateID); err == nil {
-		t.Fatal("Delete accepted a foreign list response")
+	other := m
+	other.BuildID = "build-18"
+	if err := store.Publish(ctx, other.TemplateID, other.BuildID, other, source); err != nil {
+		t.Fatal(err)
 	}
-	assertStoredBundle(t, store, neighbor, archive)
 	wire.mu.Lock()
-	wire.foreign = ""
+	wire.objects[key+"foreign"] = []byte("keep")
 	wire.mu.Unlock()
+	if err := store.Delete(ctx, m.TemplateID, "../escape"); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("unsafe S3 build address: %v", err)
+	}
 	for range 2 {
-		if err := store.Delete(ctx, m.TemplateID); err != nil {
+		if err := store.Delete(ctx, m.TemplateID, m.BuildID); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, _, err := store.OpenBundle(ctx, m.TemplateID, m.BuildID); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("deleted build remained openable: %v", err)
-	}
+	assertStoredBundle(t, store, other, archive)
 	assertStoredBundle(t, store, neighbor, archive)
 	wire.mu.Lock()
-	_, blob := wire.objects[key+bundleObjectName]
-	_, meta := wire.objects[key+bundleManifestName]
-	_, extraExists := wire.objects[extra]
-	gotPrefix := wire.lastPrefix
-	wire.mu.Unlock()
-	if blob || meta || !extraExists || gotPrefix != prefix+"/"+m.TemplateID+"/" {
-		t.Fatalf("incorrect deletion scope: blob=%v, meta=%v, extra=%v, prefix=%q", blob, meta, extraExists, gotPrefix)
+	defer wire.mu.Unlock()
+	want := []string{key + bundleManifestName, key + bundleObjectName}
+	if wire.lists != 0 || !reflect.DeepEqual(wire.deletes, append(want, want...)) || string(wire.objects[key+"foreign"]) != "keep" {
+		t.Fatalf("incorrect deletion scope: %d lists, deletes=%v", wire.lists, wire.deletes)
+	}
+	if _, exists := wire.objects[key+bundleObjectName]; exists {
+		t.Fatal("owned S3 bundle not removed")
+	}
+	if _, exists := wire.objects[key+bundleManifestName]; exists {
+		t.Fatal("owned S3 manifest not removed")
 	}
 }
 
@@ -444,7 +426,7 @@ func TestS3ArtifactStoreDoesNotExposeUncommittedUpload(t *testing.T) {
 	if _, _, err := store.OpenBundle(t.Context(), m.TemplateID, m.BuildID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("uncommitted archive was visible: %v", err)
 	}
-	if err := store.Delete(t.Context(), m.TemplateID); err != nil {
+	if err := store.Delete(t.Context(), m.TemplateID, m.BuildID); err != nil {
 		t.Fatal(err)
 	}
 	wire.mu.Lock()

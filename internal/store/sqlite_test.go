@@ -260,6 +260,11 @@ func TestOpenLocalLifecyclePolicyAndRestart(t *testing.T) {
 		t.Fatalf("ReadConfigurationPolicies allowed in local mode: %v", err)
 	}
 
+	// Reopen the existing policy as a v1 database, without the template tables.
+	if _, err := s.db.ExecContext(ctx, `DROP TABLE managed_template_names; DROP TABLE managed_templates; UPDATE schema_version SET version=1`); err != nil {
+		t.Fatal(err)
+	}
+
 	// Simulate sandboxd local execution subdirectory created after OpenLocal.
 	if err := os.Mkdir(filepath.Join(dir, "execution"), 0700); err != nil {
 		t.Fatal(err)
@@ -280,6 +285,10 @@ func TestOpenLocalLifecyclePolicyAndRestart(t *testing.T) {
 		t.Fatalf("reopen OpenLocal: %v", err)
 	}
 	defer reopened.Close()
+	var version int
+	if err := reopened.db.QueryRowContext(ctx, "SELECT version FROM schema_version WHERE singleton=1").Scan(&version); err != nil || version != 2 {
+		t.Fatalf("SQLite schema upgrade: version=%d, err=%v", version, err)
+	}
 	got, err := reopened.NodePolicy(ctx, "local")
 	if err != nil || !got.Draining || got.MaxInstances != 8 || got.MaxSnapshots != 16 {
 		t.Fatalf("reopened NodePolicy mismatch: %+v %v", got, err)

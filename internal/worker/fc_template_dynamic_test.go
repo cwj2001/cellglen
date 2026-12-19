@@ -142,8 +142,13 @@ func TestFirecrackerDynamicTemplateSuspension(t *testing.T) {
 
 			// Both fresh starts and Full restores must rebase the next
 			// hibernation on the online image, not the boot-time default.
+			entry, ok := f.pinTemplate(i.TemplateID)
+			if !ok {
+				t.Fatal("registered template missing")
+			}
+			defer f.releaseTemplate(entry.cache)
 			for _, snap := range []*core.Snapshot{nil, {ID: "captured"}} {
-				fcMust(t, f.recordVMOrigin(i, snap, filepath.Join(cache, "snapshot.mem"), nil))
+				fcMust(t, f.recordVMOrigin(i, snap, filepath.Join(cache, "snapshot.mem"), nil, entry))
 				origin, err := f.readVMOrigin(i.ID)
 				fcMust(t, err)
 				if origin.BaseSnapshotID != filepath.Base(cache) || origin.BaseMemSHA256 != m.SnapshotMemSHA256 || origin.BaseRootfsSHA256 != m.RootfsSHA256 {

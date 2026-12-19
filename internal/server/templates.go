@@ -90,5 +90,10 @@ func (s *sandboxGateway) templates(w http.ResponseWriter, r *http.Request) {
 		reject(w, 400, "template catalog takes no query parameters")
 		return
 	}
-	writeJSON(w, http.StatusOK, s.router.templateCatalog(s.cfg.TemplateID))
+	catalog, _, err := s.visibleTemplates(r.Context(), false)
+	if err != nil {
+		templateBuildError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, catalog)
 }

@@ -16,9 +16,8 @@ import (
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
-// clusterPolicy is deliberately separate from executionRouter. PostgreSQL is
-// used only at trusted startup, identity registration and administrative policy
-// commits; no sandbox operation receives this dependency.
+// clusterPolicy is deliberately separate from executionRouter. The optional
+// template manager shares the store through its metadata interface only.
 type clusterPolicy struct {
 	db *store.Store
 	mu sync.Mutex
@@ -104,6 +103,12 @@ func (s *Server) configureExecution(ctx context.Context) error {
 			}
 			if build := s.cfg.TemplateBuild; build != nil && build.Enabled {
 				local.TemplateStore = &build.Store
+				if fc := build.Firecracker; build.Backend == "firecracker" && build.Builder == nil && fc != nil {
+					if err := engine.ReserveBuildSlots(fc.SlotMin, fc.SlotMax); err != nil {
+						resources.Close()
+						return err
+					}
+				}
 			}
 			service, e = nodeagent.NewLocal(local, engine, resources)
 			if e != nil {
@@ -294,7 +299,7 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 	needsCapability := node != nil && (!node.capabilityObserved || node.unknownReadyTemplate(h.ReadyTemplates))
 	s.router.mu.RUnlock()
 	if needsCapability {
-		if err := s.refreshNodeCatalog(r.Context(), node); err != nil {
+		if err := s.refreshNodeCatalog(r.Context(), node, nil); err != nil {
 			if errors.Is(err, nodeagent.ErrConflict) {
 				reject(w, 409, "node capability ownership changed")
 			} else {

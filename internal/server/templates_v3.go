@@ -147,8 +147,12 @@ func (s *sandboxGateway) triggerTemplateBuildV3(w http.ResponseWriter, r *http.R
 			return
 		}
 	}
-	rec, err := s.templateBuilds.GetTemplate(r.PathValue("templateID"))
-	if err != nil || rec.BuildID != r.PathValue("buildID") {
+	rec, err := s.templateBuilds.GetTemplate(r.Context(), r.PathValue("templateID"))
+	if err != nil {
+		templateBuildError(w, err)
+		return
+	}
+	if rec.BuildID != r.PathValue("buildID") {
 		templateBuildError(w, templatebuild.ErrNotFound)
 		return
 	}
@@ -171,7 +175,7 @@ func (s *sandboxGateway) templateBuildStatusV3(w http.ResponseWriter, r *http.Re
 		reject(w, http.StatusBadRequest, "logsOffset must be a non-negative integer")
 		return
 	}
-	rec, err := s.templateBuilds.GetBuild(r.PathValue("templateID"), r.PathValue("buildID"), int(offset))
+	rec, err := s.templateBuilds.GetBuild(r.Context(), r.PathValue("templateID"), r.PathValue("buildID"), int(offset))
 	if err != nil {
 		templateBuildError(w, err)
 		return
@@ -209,7 +213,8 @@ func templateBuildError(w http.ResponseWriter, err error) {
 		reject(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, templatebuild.ErrNotFound):
 		reject(w, http.StatusNotFound, templatebuild.ErrNotFound.Error())
-	case errors.Is(err, templatebuild.ErrConflict), errors.Is(err, templatebuild.ErrBuildInProgress), errors.Is(err, templatebuild.ErrTemplateInUse):
+	case errors.Is(err, templatebuild.ErrConflict), errors.Is(err, templatebuild.ErrBuildInProgress), errors.Is(err, templatebuild.ErrTemplateInUse),
+		errors.Is(err, templatebuild.ErrNotReady), errors.Is(err, templatebuild.ErrDeleting):
 		reject(w, http.StatusConflict, err.Error())
 	case errors.Is(err, templatebuild.ErrDisabled):
 		reject(w, http.StatusNotImplemented, templatebuild.ErrDisabled.Error())
@@ -218,41 +223,69 @@ func templateBuildError(w http.ResponseWriter, err error) {
 	}
 }
 
-// Published templates without a ready host (e.g. autoSyncNodes=false) remain
-// discoverable, but only the validated node catalog can make them schedulable.
-func (s *sandboxGateway) visibleTemplates() ([]templateCatalogEntry, map[string]templatebuild.BuildRecord) {
-	entries := s.router.templateCatalog(s.cfg.TemplateID).Templates
+// Only a definitive namespace miss permits the static node catalog fallback.
+func (s *sandboxGateway) resolveTemplate(ctx context.Context, name string) (id, manifest string, err error) {
 	if s.templateBuilds == nil {
-		return entries, nil
+		return name, "", nil
 	}
-	managed := s.templateBuilds.ListTemplates()
-	builds := make(map[string]templatebuild.BuildRecord, len(managed))
-	// Both lists are sorted by template ID, including multiple node variants.
-	index := 0
-	observed := entries
-	for _, rec := range managed {
+	rec, err := s.templateBuilds.ResolveAlias(ctx, name)
+	if errors.Is(err, templatebuild.ErrNotFound) {
+		return name, "", nil
+	}
+	return rec.Spec.TemplateID, rec.ManifestSHA256, err
+}
+
+// Read the namespace once, including reservations that must mask an installed
+// node entry. The SDK also lists published templates without a ready host.
+func (s *sandboxGateway) visibleTemplates(ctx context.Context, includeUninstalled bool) (templateCatalogResponse, map[string]*templatebuild.BuildRecord, error) {
+	catalog := s.router.templateCatalog(s.cfg.TemplateID)
+	if s.templateBuilds == nil {
+		return catalog, nil, nil
+	}
+	managed, err := s.templateBuilds.ListTemplates(ctx)
+	if err != nil {
+		return templateCatalogResponse{}, nil, err
+	}
+	builds := make(map[string]*templatebuild.BuildRecord, len(managed))
+	for i := range managed {
+		rec := &managed[i]
+		builds[rec.Spec.TemplateID], builds[rec.Spec.Alias] = rec, rec
+	}
+	catalog.Templates = slices.DeleteFunc(catalog.Templates, func(entry templateCatalogEntry) bool {
+		rec := builds[entry.TemplateID]
+		return rec != nil && (rec.Status != templatebuild.StatusReady || rec.Spec.TemplateID != entry.TemplateID || rec.ManifestSHA256 != entry.ManifestSHA256)
+	})
+	if rec := builds[catalog.DefaultTemplateID]; rec != nil && rec.Status != templatebuild.StatusReady {
+		catalog.DefaultTemplateID = ""
+	}
+	if !includeUninstalled {
+		return catalog, builds, nil
+	}
+	observed := catalog.Templates
+	for i := range managed {
+		rec := &managed[i]
+		if rec.Status != templatebuild.StatusReady {
+			continue
+		}
 		spec := rec.Spec
-		builds[spec.TemplateID] = rec
-		for index < len(observed) && observed[index].TemplateID < spec.TemplateID {
-			index++
-		}
-		if index == len(observed) || observed[index].TemplateID != spec.TemplateID {
-			entries = append(entries, templateCatalogEntry{TemplateID: spec.TemplateID, ManifestSHA256: rec.ManifestSHA256, CPUCount: spec.CPUCount, MemoryMB: spec.MemoryMB, DiskSizeMB: spec.DiskSizeMB})
+		_, found := slices.BinarySearchFunc(observed, spec.TemplateID, func(entry templateCatalogEntry, id string) int {
+			return strings.Compare(entry.TemplateID, id)
+		})
+		if !found {
+			catalog.Templates = append(catalog.Templates, templateCatalogEntry{TemplateID: spec.TemplateID, ManifestSHA256: rec.ManifestSHA256, CPUCount: spec.CPUCount, MemoryMB: spec.MemoryMB, DiskSizeMB: spec.DiskSizeMB})
 		}
 	}
-	if len(entries) > len(observed) {
-		// Only absent IDs were appended. Keep the router's manifest, CPU,
-		// memory and disk ordering for variants of the same template.
-		slices.SortStableFunc(entries, func(a, b templateCatalogEntry) int {
+	if len(catalog.Templates) > len(observed) {
+		slices.SortStableFunc(catalog.Templates, func(a, b templateCatalogEntry) int {
 			return strings.Compare(a.TemplateID, b.TemplateID)
 		})
 	}
-	return entries, builds
+	return catalog, builds, nil
 }
 
 // A post-mutation read must not join a single-flight Info request started
 // before the mutation. Reuse the router's generation, custody and policy checks.
-func (s *sandboxGateway) refreshNodeCatalog(ctx context.Context, n *executionNode) error {
+func (s *sandboxGateway) refreshNodeCatalog(ctx context.Context, n *executionNode, installed *nodeagent.TemplateInfo) error {
 	ctx, cancel := context.WithTimeout(ctx, observationTimeout)
 	defer cancel()
 	// Concurrent build completions must not supersede one another's Info
@@ -263,19 +296,41 @@ func (s *sandboxGateway) refreshNodeCatalog(ctx context.Context, n *executionNod
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	start, ok := s.router.beginObservation(n)
-	if !ok {
-		return nodeagent.ErrConflict
+	for range 2 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		start, ok := s.router.beginObservation(n)
+		if !ok {
+			return nodeagent.ErrConflict
+		}
+		info, err := n.service.Info(ctx)
+		if err != nil {
+			s.router.observationFailed(n, start)
+			return err
+		}
+		if s.router.recordObservation(n, info, s.cfg.ClusterID, start) {
+			return nil
+		}
+		// Never use an unvalidated reply or an older cached installation as
+		// evidence. A competing observer may have fetched a pre-install view;
+		// in that case make one fresh attempt within the original deadline.
+		s.router.mu.RLock()
+		superseded := s.router.byID[n.config.ID] == n && n.observationGeneration > start.generation
+		matched := false
+		if installed != nil && superseded && n.catalogGeneration > start.generation {
+			observed, ok := n.templateFor(installed.TemplateID)
+			matched = ok && observed == *installed
+		}
+		s.router.mu.RUnlock()
+		if matched {
+			return nil
+		}
+		if !superseded || installed == nil {
+			break
+		}
 	}
-	info, err := n.service.Info(ctx)
-	if err != nil {
-		s.router.observationFailed(n, start)
-		return err
-	}
-	if !s.router.recordObservation(n, info, s.cfg.ClusterID, start) {
-		return nodeagent.ErrConflict
-	}
-	return nil
+	return nodeagent.ErrConflict
 }
 
 func (s *sandboxGateway) syncTemplateToCluster(ctx context.Context, rec templatebuild.BuildRecord) ([]string, map[string]string, error) {
@@ -298,12 +353,16 @@ func (s *sandboxGateway) syncTemplateToCluster(ctx context.Context, rec template
 			}
 			return
 		}
-		if err := s.refreshNodeCatalog(ctx, n); err != nil {
+		if installed.TemplateID != req.TemplateID || installed.ManifestSHA256 != req.ManifestSHA256 {
+			failures[i] = "template_catalog_mismatch"
+			return
+		}
+		if err := s.refreshNodeCatalog(ctx, n, &installed); err != nil {
 			failures[i] = "template_catalog_unavailable"
 			return
 		}
 		observed, ok := s.router.nodeTemplate(n, req.TemplateID)
-		if !ok || installed != observed || observed.ManifestSHA256 != req.ManifestSHA256 {
+		if !ok || installed != observed {
 			failures[i] = "template_catalog_mismatch"
 		}
 	})
@@ -328,28 +387,13 @@ func (s *sandboxGateway) syncTemplateToCluster(ctx context.Context, rec template
 func (s *sandboxGateway) deleteTemplateV3(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("templateID")
 	if s.templateBuilds != nil {
-		if _, busy := s.templateDeletes.LoadOrStore(id, struct{}{}); busy {
-			reject(w, 409, "template deletion in progress")
+		err := s.templateBuilds.DeleteTemplate(r.Context(), id)
+		if err == nil {
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		defer s.templateDeletes.Delete(id)
-		rec, err := s.templateBuilds.GetTemplate(id)
-		if err == nil {
-			if rec.Status == "building" {
-				templateBuildError(w, templatebuild.ErrBuildInProgress)
-				return
-			}
-			if rec.ManifestSHA256 != "" {
-				if err := s.removeTemplateFromCluster(r.Context(), rec); err != nil {
-					templateBuildError(w, err)
-					return
-				}
-			}
-			if err := s.templateBuilds.DeleteTemplate(r.Context(), id); err != nil {
-				templateBuildError(w, err)
-				return
-			}
-			w.WriteHeader(http.StatusNoContent)
+		if errors.Is(err, templatebuild.ErrConflict) {
+			templateBuildError(w, templatebuild.ErrDeleting)
 			return
 		}
 		if !errors.Is(err, templatebuild.ErrNotFound) {
@@ -381,7 +425,7 @@ func (s *sandboxGateway) removeTemplateFromCluster(ctx context.Context, rec temp
 				return templatebuild.ErrTemplateInUse
 			}
 		}
-		if err := s.refreshNodeCatalog(ctx, n); err != nil {
+		if err := s.refreshNodeCatalog(ctx, n, nil); err != nil {
 			return err
 		}
 		s.router.mu.RLock()
@@ -415,6 +459,6 @@ func (s *sandboxGateway) removeTemplateFromCluster(ctx context.Context, rec temp
 			}
 			return err
 		}
-		return s.refreshNodeCatalog(ctx, nodes[i])
+		return s.refreshNodeCatalog(ctx, nodes[i], nil)
 	})
 }

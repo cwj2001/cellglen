@@ -32,7 +32,7 @@ func lifecycleConfig(t *testing.T, b Builder) Config {
 
 func newLifecycleManager(t *testing.T, cfg Config, ready OnReadyFunc) *Manager {
 	t.Helper()
-	m, err := NewManager(cfg, ready)
+	m, err := NewManager(cfg, nil, ready, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +51,7 @@ func startLifecycleBuild(t *testing.T, ctx context.Context, m *Manager, id strin
 
 func lifecycleStatus(t *testing.T, m *Manager, rec BuildRecord, offset int) BuildRecord {
 	t.Helper()
-	got, err := m.GetBuild(rec.Spec.TemplateID, rec.BuildID, offset)
+	got, err := m.GetBuild(t.Context(), rec.Spec.TemplateID, rec.BuildID, offset)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,11 +207,11 @@ func TestManagerReadyRecordsAreDetachedAndDeletionReleasesNames(t *testing.T) {
 		default:
 			t.Fatalf("sync hook was not called: %+v", lifecycleStatus(t, m, rec, 0))
 		}
-		if got := lifecycleStatus(t, m, rec, 0); got.Status != "building" {
-			t.Fatalf("exposed a terminal result before sync finished: %+v", got)
+		if got := lifecycleStatus(t, m, rec, 0); got.Status != "building" || got.ManifestSHA256 == "" || got.BundleSHA256 == "" || got.BundleBytes == 0 {
+			t.Fatalf("incorrect publication state during sync: %+v", got)
 		}
-		if id, ok := m.ResolveAlias("shortcut"); ok {
-			t.Fatalf("exposed alias for unsynced template %q", id)
+		if _, err := m.ResolveAlias(t.Context(), "shortcut"); !errors.Is(err, ErrNotReady) {
+			t.Fatalf("unsynced template alias: %v", err)
 		}
 		if err := m.DeleteTemplate(t.Context(), "owned"); !errors.Is(err, ErrBuildInProgress) {
 			t.Fatalf("delete before sync finished = %v", err)
@@ -228,7 +228,7 @@ func TestManagerReadyRecordsAreDetachedAndDeletionReleasesNames(t *testing.T) {
 		close(syncRelease)
 		synctest.Wait()
 		nodes[0], syncErrors["node-b"] = "changed", "changed"
-		got, err := m.GetLatestBuild("owned")
+		got, err := m.GetLatestBuild(t.Context(), "owned")
 		if err != nil || got.Status != "ready" || !slices.Equal(got.SyncedNodes, []string{"node-a"}) || got.SyncErrors["node-b"] != "offline" || got.FinishedAt.IsZero() || len(got.Logs) == 0 {
 			t.Fatalf("ready build = %+v, %v", got, err)
 		}
@@ -236,11 +236,11 @@ func TestManagerReadyRecordsAreDetachedAndDeletionReleasesNames(t *testing.T) {
 			t.Fatalf("callback mutation escaped to stored spec: %+v", got.Spec)
 		}
 		got.SyncedNodes[0], got.SyncErrors["node-b"] = "caller change", "caller change"
-		if id, ok := m.ResolveAlias("shortcut"); !ok || id != "owned" {
-			t.Fatalf("ready alias = %q, %t", id, ok)
+		if alias, err := m.ResolveAlias(t.Context(), "shortcut"); err != nil || alias.Spec.TemplateID != "owned" {
+			t.Fatalf("ready alias = %+v, %v", alias, err)
 		}
-		if list := m.ListTemplates(); len(list) != 1 || list[0].BuildID != rec.BuildID || len(list[0].Logs) > 0 || list[0].SyncedNodes[0] != "node-a" || list[0].SyncErrors["node-b"] != "offline" {
-			t.Fatalf("template listing = %+v", list)
+		if list, err := m.ListTemplates(t.Context()); err != nil || len(list) != 1 || list[0].BuildID != rec.BuildID || len(list[0].Logs) > 0 || list[0].SyncedNodes[0] != "node-a" || list[0].SyncErrors["node-b"] != "offline" {
+			t.Fatalf("template listing = %+v, %v", list, err)
 		}
 		if err := m.DeleteTemplate(t.Context(), "owned"); err != nil {
 			t.Fatal(err)
@@ -248,11 +248,11 @@ func TestManagerReadyRecordsAreDetachedAndDeletionReleasesNames(t *testing.T) {
 		if _, err := store.GetManifest(t.Context(), "owned", rec.BuildID); err == nil {
 			t.Fatal("deleted build is still published")
 		}
-		if _, err := m.GetTemplate("owned"); !errors.Is(err, ErrNotFound) {
+		if _, err := m.GetTemplate(t.Context(), "owned"); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("deleted template lookup = %v", err)
 		}
-		if id, ok := m.ResolveAlias("shortcut"); ok {
-			t.Fatalf("deleted alias resolves to %q", id)
+		if _, err := m.ResolveAlias(t.Context(), "shortcut"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("deleted alias lookup: %v", err)
 		}
 		if _, err := m.StartBuild(t.Context(), BuildSpec{TemplateID: "shortcut", Alias: "owned", BaseImage: "alpine", BuildArgs: map[string]string{"APP": "next"}, Tags: []string{"next"}}); err != nil {
 			t.Fatalf("deletion did not release both names: %v", err)
@@ -380,7 +380,7 @@ func TestManagerStorageErrorsKeepNamespaceSafe(t *testing.T) {
 				if _, err := m.StartBuild(t.Context(), BuildSpec{TemplateID: "other", Alias: "stored", BaseImage: "alpine"}); !errors.Is(err, ErrConflict) {
 					t.Fatalf("failed deletion released the namespace: %v", err)
 				}
-				if present, err := m.GetTemplate("stored"); err != nil || present.BuildID != rec.BuildID {
+				if present, err := m.GetTemplate(t.Context(), "stored"); err != nil || present.BuildID != rec.BuildID || present.Status != got.Status {
 					t.Fatalf("failed deletion removed the stored record: %+v, %v", present, err)
 				}
 				if err := os.Remove(storePath); err != nil {

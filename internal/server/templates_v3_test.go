@@ -20,6 +20,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/imagespec"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
@@ -70,14 +71,29 @@ func (e *onlineTemplateEngine) Provision(ctx context.Context, i core.Instance, s
 
 func newOnlineTemplateController(t *testing.T, cfg *templatebuild.Config, nodeCount int) *controllerHTTPFixture {
 	t.Helper()
+	return onlineTemplateController(t, cfg, nodeCount, store.Config{DataDir: filepath.Join(t.TempDir(), "policy")})
+}
+
+func onlineTemplateController(t *testing.T, cfg *templatebuild.Config, nodeCount int, db store.Config) *controllerHTTPFixture {
+	t.Helper()
 	const key = "test-online-builds"
 	gw := &sandboxGateway{cfg: Config{ClusterID: "controller-test", ControllerIdentity: "controller", TemplateID: "base", DefaultStorageMode: "none", DefaultTimeoutSeconds: 300, MaxTimeoutSeconds: 600, ManagementBodyTimeoutSeconds: 5}, apiKeyHash: sha256.Sum256([]byte(key)), router: newExecutionRouter(time.Minute)}
 	gw.router.cluster = gw.cfg.ClusterID
+	gw.bindings = map[string]core.Storage{"dataset-a": {}}
 	app := &Server{sandboxGateway: gw}
 	fixture := &controllerHTTPFixture{t: t, app: app, key: key}
 	if cfg != nil && cfg.Enabled {
+		gw.cfg.DataDir, gw.cfg.PostgresDSNFile, gw.cfg.PostgresSchema = db.DataDir, db.DSNFile, db.Schema
+		var err error
+		app.policy, err = openClusterPolicy(t.Context(), gw.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { app.policy.Close() })
 		cfg.WorkDir = t.TempDir()
-		cfg.Store = templatebuild.StoreConfig{LocalDir: t.TempDir()}
+		if cfg.Store.LocalDir == "" {
+			cfg.Store = templatebuild.StoreConfig{LocalDir: t.TempDir()}
+		}
 		cfg.DefaultDiskSizeMB = 1
 		cfg.DefaultMemoryMB = 128
 		build, err := templatebuild.NormalizeConfigFields(*cfg)
@@ -85,7 +101,7 @@ func newOnlineTemplateController(t *testing.T, cfg *templatebuild.Config, nodeCo
 			t.Fatal(err)
 		}
 		gw.cfg.TemplateBuild = &build
-		gw.templateBuilds, err = templatebuild.NewManager(build, gw.syncTemplateToCluster)
+		gw.templateBuilds, err = templatebuild.NewManager(build, app.policy.db, gw.syncTemplateToCluster, gw.removeTemplateFromCluster)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -136,7 +152,9 @@ func newOnlineTemplateController(t *testing.T, cfg *templatebuild.Config, nodeCo
 	mux.HandleFunc("GET /v2/templates", gw.api(gw.e2bTemplates))
 	mux.HandleFunc("GET /templates/aliases/{alias}", gw.api(gw.e2bTemplateAlias))
 	mux.HandleFunc("DELETE /templates/{templateID}", gw.api(gw.e2bDeleteTemplateOrSnapshot))
+	mux.HandleFunc("POST /sandboxes", gw.api(gw.create))
 	mux.HandleFunc("POST /v2/sandboxes", gw.api(gw.create))
+	mux.HandleFunc("POST /v1/create-intents", gw.api(gw.postCreateIntent))
 	mux.HandleFunc("GET /sandboxes/{id}", gw.api(gw.info))
 	mux.HandleFunc("DELETE /sandboxes/{id}", gw.api(gw.kill))
 	mux.HandleFunc("POST /internal/nodes/heartbeat", app.managementInput(app.heartbeat))

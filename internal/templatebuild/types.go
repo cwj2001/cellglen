@@ -3,6 +3,7 @@
 package templatebuild
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -15,9 +16,31 @@ var (
 	ErrNotFound        = errors.New("template or build not found")
 	ErrConflict        = errors.New("template ID or alias already in use")
 	ErrBuildInProgress = errors.New("template build in progress")
+	ErrNotReady        = errors.New("template is not ready")
+	ErrDeleting        = errors.New("template deletion in progress")
 	ErrTemplateInUse   = errors.New("template in use")
 	ErrDisabled        = errors.New("template builds disabled")
 )
+
+const (
+	StatusBuilding = "building"
+	StatusReady    = "ready"
+	StatusError    = "error"
+	StatusDeleting = "deleting"
+)
+
+// MetadataStore owns the shared ID/alias namespace. Lookup includes aliases and
+// all states; mutations are fenced by the canonical template and build IDs.
+// BeginTemplateDelete returns the previous record for removal or rollback.
+type MetadataStore interface {
+	ReserveTemplate(context.Context, BuildRecord) error
+	UpdateTemplateBuild(context.Context, BuildRecord) error
+	LookupTemplate(ctx context.Context, name string) (BuildRecord, error)
+	ListManagedTemplates(context.Context) ([]BuildRecord, error)
+	BeginTemplateDelete(ctx context.Context, templateID string) (BuildRecord, error)
+	AbortTemplateDelete(context.Context, BuildRecord) error
+	CompleteTemplateDelete(context.Context, BuildRecord) error
+}
 
 type StoreConfig struct {
 	LocalDir string                  `json:"localDir,omitempty"`
@@ -33,6 +56,7 @@ type FirecrackerBuildConfig struct {
 	SlotMin          int    `json:"slotMin,omitempty"`
 	SlotMax          int    `json:"slotMax,omitempty"`
 	Group            string `json:"group,omitempty"`
+	autoSlots        bool   // resolve the high end against the actual jail at startup
 }
 
 type Config struct {

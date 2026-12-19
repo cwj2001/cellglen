@@ -4,15 +4,18 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 
 	"github.com/cwj2001/cellglen/internal/fctemplate"
+	"github.com/cwj2001/cellglen/internal/imagespec"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/worker"
 	"golang.org/x/sys/unix"
@@ -63,12 +66,34 @@ func (a *Agent) syncTemplate(ctx context.Context, req TemplateSyncRequest) respo
 		return refused("template_bundle_mismatch")
 	}
 
+	if bundle.Validate() != nil {
+		return refused("template_bundle_invalid")
+	}
+	// The staging directory becomes the durable registration source by rename.
+	// Its claim follows that directory; the worker separately owns the shared,
+	// immutable restore cache (which does not contain the launch manifest).
+	reg := templateRegistration{Bundle: bundle, Dir: a.templateDir(bundle), CacheKey: "template-source:" + randomID()}
+	claim, err := a.reserveTemplateSource(ctx, reg)
+	if err != nil {
+		if ctx.Err() != nil {
+			return refused("request_cancelled")
+		}
+		return refused("node_capacity")
+	}
 	staging, err := os.MkdirTemp(a.cfg.TemplateCacheDir, ".template-")
 	if err != nil {
+		_ = claim.Release()
 		return refused("template_cache_unavailable")
 	}
-	defer os.RemoveAll(staging)
+	cleanup := func() {
+		if os.RemoveAll(staging) != nil {
+			_ = claim.MarkUnknown("template-staging-cleanup-failed")
+		} else {
+			_ = claim.Release()
+		}
+	}
 	if _, err = templatebuild.UnpackBundle(ctx, rc, bundle, staging); err != nil {
+		cleanup()
 		if ctx.Err() != nil {
 			return refused("request_cancelled")
 		}
@@ -79,34 +104,46 @@ func (a *Agent) syncTemplate(ctx context.Context, req TemplateSyncRequest) respo
 	// publication/revalidation with removal before committing engine and catalog.
 	a.templateMu.Lock()
 	defer a.templateMu.Unlock()
+	defer func() {
+		if staging != "" {
+			cleanup()
+		}
+	}()
 	if ctx.Err() != nil {
 		return refused("request_cancelled")
 	}
-	finalDir := filepath.Join(a.cfg.TemplateCacheDir, req.TemplateID+"-"+req.ManifestSHA256[:16])
-	err = unix.Renameat2(unix.AT_FDCWD, staging, unix.AT_FDCWD, finalDir, unix.RENAME_NOREPLACE)
-	newDir := err == nil
+	err = unix.Renameat2(unix.AT_FDCWD, staging, unix.AT_FDCWD, reg.Dir, unix.RENAME_NOREPLACE)
 	if errors.Is(err, unix.EEXIST) {
-		if err = validateCachedTemplate(ctx, finalDir, bundle); err != nil {
+		if err = validateCachedTemplate(ctx, reg.Dir, bundle); err != nil {
 			if ctx.Err() != nil {
 				return refused("request_cancelled")
 			}
 			return refused("template_cache_invalid")
 		}
+		if old := a.dynamicTemplateDirs[req.TemplateID]; old.Dir == reg.Dir && a.templateReady(req.TemplateID) {
+			// The existing directory and its original claim remain authoritative.
+			info := a.templates[req.TemplateID]
+			return response{Template: &info}
+		}
+		if os.RemoveAll(staging) != nil {
+			return refused("template_cache_unavailable")
+		}
 	} else if err != nil {
 		return refused("template_cache_unavailable")
 	}
-	keepDir := !newDir
-	defer func() {
-		if !keepDir {
-			_ = os.RemoveAll(finalDir)
-		}
-	}()
-
-	out, oldDir := a.registerTemplate(ctx, dyn, bundle, finalDir)
+	staging = reg.Dir
+	parent, err := os.Open(a.cfg.TemplateCacheDir)
+	if err != nil || errors.Join(parent.Sync(), parent.Close()) != nil || claim.Commit(0, int64(len(bundle.Files)+1)) != nil {
+		return refused("template_cache_unavailable")
+	}
+	out, old := a.registerTemplate(ctx, dyn, reg)
 	if out.Template != nil {
-		keepDir = true
-		if oldDir != "" && oldDir != finalDir {
-			_ = os.RemoveAll(oldDir)
+		staging = ""
+		if old.Dir == reg.Dir {
+			// A missing source was repaired. The new claim covers this path.
+			_ = a.resources.ConfirmCacheAbsent(old.CacheKey, a.cfg.Worker.Home)
+		} else if old.Dir != "" {
+			_ = a.cleanupTemplateSource(old)
 		}
 	}
 	return out
@@ -129,54 +166,52 @@ func (a *Agent) templateSyncRefusalLocked(id string) string {
 // snapshot is published, so unrelated admissions can continue while the worker
 // verifies and materializes the VM files. Replacement also needs the admission
 // lock, from the final live-binding check through the catalog swap.
-func (a *Agent) registerTemplate(ctx context.Context, dyn worker.DynamicTemplateEngine, bundle templatebuild.BundleManifest, dir string) (response, string) {
-	id := bundle.TemplateID
+func (a *Agent) registerTemplate(ctx context.Context, dyn worker.DynamicTemplateEngine, reg templateRegistration) (response, templateRegistration) {
+	id := reg.Bundle.TemplateID
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	old := a.dynamicTemplateDirs[id]
 	if refusal := a.templateSyncRefusalLocked(id); refusal != "" {
-		return refused(refusal), ""
+		return refused(refusal), old
 	}
-	if ctx.Err() != nil {
-		return refused("request_cancelled"), ""
-	}
-	oldDir := a.dynamicTemplateDirs[id]
-	if oldDir == dir {
-		// Replaying a verified bundle does not change the catalog revision.
-		info := a.templates[id]
-		return response{Template: &info}, ""
-	}
-	if oldDir != "" {
-		if refusal := a.templateRemovalRefusalLocked(ctx, id); refusal != "" {
-			return refused(refusal), ""
+	if old.Dir != "" {
+		if refusal := a.templateRemovalRefusalLocked(ctx, id); refusal != "" && (refusal != "template_in_use" || old.Bundle.BundleSHA256 != reg.Bundle.BundleSHA256) {
+			return refused(refusal), old
 		}
 	} else {
 		a.mu.Unlock()
 	}
-	profile := bundle.Profile
-	meta, err := dyn.RegisterTemplate(ctx, worker.TemplateConfig{
-		ID: id, Dir: dir, CPUCount: profile.CPUCount, MemoryMB: profile.MemoryMB, DiskSizeMB: profile.DiskSizeMB,
-	})
-	if oldDir == "" {
+	meta, err := dyn.RegisterTemplate(ctx, reg.spec())
+	if old.Dir == "" {
 		a.mu.Lock()
-		if err == nil {
-			if refusal := a.templateSyncRefusalLocked(id); refusal != "" {
-				_ = dyn.UnregisterTemplate(id)
-				return refused(refusal), ""
-			}
-		}
 	}
 	if err != nil {
 		if ctx.Err() != nil {
-			return refused("request_cancelled"), ""
+			return refused("request_cancelled"), old
 		}
-		return refused("template_registration_failed"), ""
+		return refused("template_registration_failed"), old
 	}
-	info := TemplateInfo{TemplateID: id, ManifestSHA256: meta.ManifestSHA256, Profile: meta.Profile, Ready: true}
+	refusal := a.templateSyncRefusalLocked(id)
+	reg.Launch = meta.Launch
+	if ctx.Err() != nil {
+		refusal = "request_cancelled"
+	} else if refusal == "" && (!reg.matches(meta) || a.saveTemplate(ctx, reg) != nil) {
+		refusal = "template_registration_failed"
+	}
+	if refusal != "" {
+		if !a.templateReady(id) {
+			_ = dyn.UnregisterTemplate(id)
+		} else {
+			_, _ = dyn.RegisterTemplate(context.Background(), old.spec())
+		}
+		return refused(refusal), old
+	}
+	info := reg.info()
 	next := maps.Clone(a.templates)
 	next[id] = info
-	a.dynamicTemplateDirs[id] = dir
+	a.dynamicTemplateDirs[id] = reg
 	a.updateTemplateCatalogLocked(next)
-	return response{Template: &info}, oldDir
+	return response{Template: &info}, old
 }
 
 func (a *Agent) removeTemplate(ctx context.Context, id string) response {
@@ -186,67 +221,203 @@ func (a *Agent) removeTemplate(ctx context.Context, id string) response {
 	a.templateMu.Lock()
 	defer a.templateMu.Unlock()
 	a.mu.Lock()
-	out, dir := a.unregisterTemplateLocked(ctx, id)
+	reg := a.dynamicTemplateDirs[id]
+	out := a.unregisterTemplateLocked(ctx, id, reg)
 	a.mu.Unlock()
-	if dir != "" && os.RemoveAll(dir) != nil {
+	if out.Code == "" && a.cleanupTemplateSource(reg) != nil {
 		// Unregistration committed, but cleanup did not complete.
 		return response{Code: "template_cache_cleanup_failed", NativeStarted: true}
 	}
 	return out
 }
 
-func (a *Agent) unregisterTemplateLocked(ctx context.Context, id string) (response, string) {
+func (a *Agent) unregisterTemplateLocked(ctx context.Context, id string, reg templateRegistration) response {
 	if a.closed {
-		return refused("closed"), ""
+		return refused("closed")
 	}
 	if ctx.Err() != nil {
-		return refused("request_cancelled"), ""
+		return refused("request_cancelled")
 	}
 	if a.staticTemplates[id] {
-		return refused("template_static_conflict"), ""
+		return refused("template_static_conflict")
 	}
-	dir := a.dynamicTemplateDirs[id]
-	if dir == "" {
-		return refused("not_found"), ""
+	if reg.Dir == "" {
+		return refused("not_found")
 	}
 	dyn, ok := a.engine.(worker.DynamicTemplateEngine)
 	if !ok {
-		return refused("template_sync_unsupported"), ""
+		return refused("template_sync_unsupported")
 	}
 	if refusal := a.templateRemovalRefusalLocked(ctx, id); refusal != "" {
-		return refused(refusal), ""
+		return refused(refusal)
 	}
-	if err := dyn.UnregisterTemplate(id); err != nil {
-		return refused("template_unregistration_failed"), ""
+	installed := a.templateReady(id)
+	if installed {
+		if err := dyn.UnregisterTemplate(id); err != nil {
+			return refused("template_unregistration_failed")
+		}
+	}
+	if _, err := a.journal.db.Exec("DELETE FROM authority WHERE key=?", templateKey+id); err != nil {
+		if installed {
+			_, _ = dyn.RegisterTemplate(context.Background(), reg.spec())
+		}
+		return refused("template_unregistration_failed")
 	}
 	next := maps.Clone(a.templates)
 	delete(next, id)
 	delete(a.dynamicTemplateDirs, id)
 	a.updateTemplateCatalogLocked(next)
-	return response{}, dir
+	return response{}
 }
 
-// Starting, suspended, and removing instances can still depend on their
-// template. A failed journal read is not proof that the template is unused.
+// Capture, hibernation and checkpoint import atomically bind a snapshot and
+// its private fork. Even runtime-backing members keep that binding until
+// retirement; their fork, not the possibly pruned parent, owns the template.
 func (a *Agent) templateRemovalRefusalLocked(ctx context.Context, id string) string {
-	var inUse bool
-	err := a.journal.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM bindings
-		WHERE kind='instance' AND phase NOT IN ('removed','cancelled')
-		AND json_extract(CAST(payload AS TEXT),'$.templateId')=?)`, id).Scan(&inUse)
-	if err != nil {
+	var use int
+	err := a.journal.db.QueryRowContext(ctx, `WITH dependencies AS (
+		SELECT CASE b.kind
+			WHEN 'instance' THEN json_extract(CAST(b.payload AS TEXT),'$.templateId')
+			WHEN 'snapshot' THEN json_extract(CAST(f.payload AS TEXT),'$.source.templateId')
+		END AS template FROM bindings b LEFT JOIN forks f ON f.id=b.id
+		WHERE b.phase NOT IN ('removed','cancelled')
+	) SELECT coalesce(max(CASE WHEN template=? THEN 2 WHEN template IS NULL OR template='' THEN 1 ELSE 0 END),0)
+	FROM dependencies`, id).Scan(&use)
+	if err != nil || use == 1 {
 		return "template_use_unknown"
 	}
-	if inUse {
+	if use == 2 {
 		return "template_in_use"
 	}
 	return ""
 }
 
-func (a *Agent) updateTemplateCatalogLocked(next map[string]TemplateInfo) {
-	a.templates = next
-	a.templateList = slices.SortedFunc(maps.Values(next), func(x, y TemplateInfo) int {
+const templateKey = "dynamic-template:"
+
+// One atomic authority row is the commit point. Never infer registrations
+// from directory contents: a crash can leave an unpublished or retired copy.
+type templateRegistration struct {
+	Bundle   templatebuild.BundleManifest `json:"bundle"`
+	Dir      string                       `json:"dir"`
+	CacheKey string                       `json:"cacheKey"`
+	Launch   *imagespec.RuntimePlan       `json:"launch,omitempty"`
+}
+
+func (a *Agent) templateDir(b templatebuild.BundleManifest) string {
+	return filepath.Join(a.cfg.TemplateCacheDir, b.TemplateID+"-"+b.ManifestSHA256[:16])
+}
+
+func (r templateRegistration) spec() worker.TemplateConfig {
+	p := r.Bundle.Profile
+	return worker.TemplateConfig{ID: r.Bundle.TemplateID, Dir: r.Dir, CPUCount: p.CPUCount, MemoryMB: p.MemoryMB, DiskSizeMB: p.DiskSizeMB}
+}
+
+func (r templateRegistration) info() TemplateInfo {
+	return TemplateInfo{TemplateID: r.Bundle.TemplateID, ManifestSHA256: r.Bundle.ManifestSHA256, Profile: r.Bundle.Profile, Ready: true}
+}
+
+func (r templateRegistration) matches(meta worker.TemplateMetadata) bool {
+	return meta.ID == r.Bundle.TemplateID && meta.ManifestSHA256 == r.Bundle.ManifestSHA256 && meta.Profile == r.Bundle.Profile && reflect.DeepEqual(meta.Launch, r.Launch)
+}
+
+func (a *Agent) saveTemplate(ctx context.Context, reg templateRegistration) error {
+	raw, err := json.Marshal(reg)
+	if err == nil {
+		_, err = a.journal.db.ExecContext(ctx, "INSERT INTO authority(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", templateKey+reg.Bundle.TemplateID, raw)
+	}
+	return err
+}
+
+func (a *Agent) reserveTemplateSource(ctx context.Context, reg templateRegistration) (*worker.DiskCacheClaim, error) {
+	if !a.resources.DiskQuotaEnabled() {
+		return nil, nil
+	}
+	// Validate bounds the sum (including tar padding) to 5 TiB.
+	bytes := int64(4096) // directory
+	for _, file := range reg.Bundle.Files {
+		bytes += (file.RawBytes + 4095) &^ 4095
+	}
+	return a.resources.ReserveCache(ctx, reg.CacheKey, worker.DiskCacheTemplate, a.cfg.Worker.Home, bytes, int64(len(reg.Bundle.Files)+1))
+}
+
+func (a *Agent) cleanupTemplateSource(reg templateRegistration) error {
+	if err := os.RemoveAll(reg.Dir); err != nil {
+		return errors.Join(err, a.resources.MarkCacheUnknown(reg.CacheKey, a.cfg.Worker.Home, "template-source-cleanup-failed"))
+	}
+	return a.resources.ConfirmCacheAbsent(reg.CacheKey, a.cfg.Worker.Home)
+}
+
+// Rebuild the catalog before loading any instance, fork or suspension proof.
+func (a *Agent) restoreTemplates(ctx context.Context) error {
+	if err := a.resources.VerifyStoragePath(a.cfg.TemplateCacheDir); err != nil {
+		return err
+	}
+	dyn, ok := a.engine.(worker.DynamicTemplateEngine)
+	if !ok {
+		return nil
+	}
+	rows, err := a.journal.db.QueryContext(ctx, "SELECT key,value FROM authority WHERE key GLOB 'dynamic-template:*' ORDER BY key")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key string
+		var raw []byte
+		if err := rows.Scan(&key, &raw); err != nil {
+			return err
+		}
+		var reg templateRegistration
+		if json.Unmarshal(raw, &reg) != nil || reg.Bundle.Validate() != nil || key != templateKey+reg.Bundle.TemplateID ||
+			reg.Dir != a.templateDir(reg.Bundle) || !strings.HasPrefix(reg.CacheKey, "template-source:") {
+			continue
+		}
+		id := reg.Bundle.TemplateID
+		if a.templateSyncRefusalLocked(id) != "" {
+			continue
+		}
+		// Keep custody of unavailable entries for repair or explicit removal,
+		// but never advertise them or accept new instances against them.
+		a.dynamicTemplateDirs[id] = reg
+		if _, err := os.Lstat(reg.Dir); errors.Is(err, os.ErrNotExist) {
+			if err = a.resources.ConfirmCacheAbsent(reg.CacheKey, a.cfg.Worker.Home); err != nil {
+				return err
+			}
+			continue
+		}
+		claim, err := a.reserveTemplateSource(ctx, reg)
+		if err != nil {
+			return err
+		}
+		if err = claim.Commit(0, int64(len(reg.Bundle.Files)+1)); err != nil {
+			return err
+		}
+		if validateCachedTemplate(ctx, reg.Dir, reg.Bundle) != nil {
+			continue
+		}
+		meta, err := dyn.RegisterTemplate(ctx, reg.spec())
+		if err != nil {
+			continue
+		}
+		if !reg.matches(meta) {
+			_ = dyn.UnregisterTemplate(id)
+			continue
+		}
+		a.templates[id] = reg.info()
+	}
+	a.templateList = sortedTemplates(a.templates)
+	return rows.Err()
+}
+
+func sortedTemplates(templates map[string]TemplateInfo) []TemplateInfo {
+	return slices.SortedFunc(maps.Values(templates), func(x, y TemplateInfo) int {
 		return strings.Compare(x.TemplateID, y.TemplateID)
 	})
+}
+
+func (a *Agent) updateTemplateCatalogLocked(next map[string]TemplateInfo) {
+	a.templates = next
+	a.templateList = sortedTemplates(next)
 	a.catalogRevision++
 	a.publishTemplateCatalog()
 	a.cacheInfoEnvelope()
