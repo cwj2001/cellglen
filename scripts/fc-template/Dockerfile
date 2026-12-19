@@ -1,5 +1,6 @@
 ARG BASE_IMAGE=alpine:3.23
 ARG INCLUDE_S3FS=0
+ARG INCLUDE_CODE_INTERPRETER=0
 ARG EXTRA_PACKAGES=""
 
 FROM ${BASE_IMAGE} AS platform-runtime
@@ -102,7 +103,19 @@ S3FS_RUNTIME
 COPY --from=platform-s3fs-build /opt/platform-build/s3fs /usr/bin/s3fs
 RUN /usr/bin/s3fs --version
 
-FROM platform-s3fs-${INCLUDE_S3FS}
+FROM platform-s3fs-${INCLUDE_S3FS} AS platform-ci-0
+
+FROM platform-s3fs-${INCLUDE_S3FS} AS platform-ci-1
+RUN pip install --no-cache-dir numpy pandas matplotlib pillow
+COPY codeinterp-kernel.py /usr/local/lib/cellglen/codeinterp-kernel.py
+RUN <<'KERNEL'
+set -eu
+printf '%s\n' '#!/bin/sh' 'exec python3 -u /usr/local/lib/cellglen/codeinterp-kernel.py "$@"' > /usr/local/bin/cellglen-codeinterp-kernel
+chmod 755 /usr/local/bin/cellglen-codeinterp-kernel
+python3 -m py_compile /usr/local/lib/cellglen/codeinterp-kernel.py
+KERNEL
+
+FROM platform-ci-${INCLUDE_CODE_INTERPRETER}
 COPY envd /usr/local/bin/envd
 COPY init.sh /init.sh
 RUN chmod 755 /init.sh /usr/local/bin/envd

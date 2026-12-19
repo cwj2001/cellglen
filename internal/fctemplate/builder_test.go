@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/codeinterp"
 	"github.com/cwj2001/cellglen/internal/imagespec"
 )
 
@@ -100,6 +101,19 @@ func TestValidateBuildOptionsAndContainerBuildArgs(t *testing.T) {
 		})
 	}
 
+	ci := BuildOptions{BaseImage: "python:3.12-slim", WithCodeInterpreter: true}
+	for _, s3 := range []bool{false, true} {
+		ci.WithS3FS = s3
+		want := []string{"build", "--build-arg", "BASE_IMAGE=python:3.12-slim"}
+		if s3 {
+			want = append(want, "--build-arg", "INCLUDE_S3FS=1")
+		}
+		want = append(want, "--build-arg", "INCLUDE_CODE_INTERPRETER=1", "-t", "image", "/work")
+		if got := ContainerBuildArgsWithOptions("image", "/work", ci); !slices.Equal(got, want) {
+			t.Errorf("code interpreter with s3fs=%v: got %v want %v", s3, got, want)
+		}
+	}
+
 	// Root execution omits sudo -n; non-root prepends sudo -n.
 	directCmd := maybeSudoCmd(context.Background(), false, "docker", "build", "-t", "tag:1", "/tmp/work")
 	if !slices.Equal(directCmd.Args, []string{"docker", "build", "-t", "tag:1", "/tmp/work"}) {
@@ -152,6 +166,9 @@ func TestValidateBuildOptionsRejections(t *testing.T) {
 		{"explicit s3fs conflict", func(o *BuildOptions) {
 			o.WithS3FS, o.BuildArgs = true, map[string]string{"INCLUDE_S3FS": "0"}
 		}},
+		{"explicit code interpreter conflict", func(o *BuildOptions) {
+			o.WithCodeInterpreter, o.BuildArgs = true, map[string]string{"INCLUDE_CODE_INTERPRETER": "0"}
+		}},
 		{"oversized start command", func(o *BuildOptions) { o.StartCmd = strings.Repeat("a", 2049) }},
 		{"start command NUL", func(o *BuildOptions) { o.StartCmd = "echo \x00" }},
 		{"oversized readiness command", func(o *BuildOptions) { o.StartCmd, o.ReadyCmd = "true", strings.Repeat("a", 2049) }},
@@ -173,7 +190,7 @@ func TestValidateBuildOptionsRejections(t *testing.T) {
 
 func TestContainerBuildArgsWithOptions(t *testing.T) {
 	o := BuildOptions{
-		VCPUs: 1, Memory: 128, DiskMiB: 1, BaseImage: "alpine", WithS3FS: true,
+		VCPUs: 1, Memory: 128, DiskMiB: 1, BaseImage: "python:3.12-slim", WithS3FS: true, WithCodeInterpreter: true,
 		BuildArgs: map[string]string{"Z": "$(echo 'literal'); --tag extra", "A": "", "_MID": "leading whitespace "},
 	}
 	for _, runtime := range []string{"", "docker", "podman", "buildah"} {
@@ -185,11 +202,47 @@ func TestContainerBuildArgsWithOptions(t *testing.T) {
 		if runtime == "buildah" {
 			verb = "bud"
 		}
-		want := []string{verb, "--build-arg", "BASE_IMAGE=alpine", "--build-arg", "INCLUDE_S3FS=1",
+		want := []string{verb, "--build-arg", "BASE_IMAGE=python:3.12-slim", "--build-arg", "INCLUDE_S3FS=1",
+			"--build-arg", "INCLUDE_CODE_INTERPRETER=1",
 			"--build-arg", "A=", "--build-arg", "Z=$(echo 'literal'); --tag extra", "--build-arg", "_MID=leading whitespace ",
 			"-t", "test:one", "/tmp/build context"}
 		if got := ContainerBuildArgsWithOptions("test:one", "/tmp/build context", o); !slices.Equal(got, want) {
 			t.Fatalf("%q argv = %q, want %q", runtime, got, want)
+		}
+	}
+}
+
+func TestPrepareCodeInterpreterBuildContext(t *testing.T) {
+	envd := filepath.Join(t.TempDir(), "envd")
+	if err := os.WriteFile(envd, []byte("guest envd"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	preset, _ := LookupPreset("code-interpreter")
+	for _, online := range []bool{false, true} {
+		o := BuildOptions{
+			Source: "../../scripts/fc-template", Envd: envd, BaseImage: preset.BaseImage, WithCodeInterpreter: preset.IncludeCodeInterpreter,
+			VCPUs: 1, Memory: preset.RecommendedMemoryMiB, DiskMiB: preset.RecommendedDiskMiB,
+		}
+		if online {
+			o.WithCodeInterpreter = false
+			o.BuildArgs = map[string]string{"INCLUDE_CODE_INTERPRETER": "1"}
+			o.StartCmd, o.ReadyCmd = "exec /app", "test -f /tmp/ready"
+		}
+		work := t.TempDir()
+		if err := ValidateBuildOptions(o); err != nil {
+			t.Fatal(err)
+		}
+		if err := prepareBuildContext(o, work); err != nil {
+			t.Fatal(err)
+		}
+		script, err := os.ReadFile(filepath.Join(work, "codeinterp-kernel.py"))
+		if err != nil || string(script) != codeinterp.KernelScript {
+			t.Fatalf("online=%t: missing or incorrect kernel payload: %v", online, err)
+		}
+		if online {
+			if _, err := os.Stat(filepath.Join(work, applicationLauncher)); err != nil {
+				t.Fatalf("missing online application launcher: %v", err)
+			}
 		}
 	}
 }

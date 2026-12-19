@@ -22,6 +22,7 @@ type upOptions struct {
 	dir             string
 	user            string
 	preset          string
+	recipe          templatePreset
 	listen          string
 	enableDiskQuota bool
 	withS3FS        bool
@@ -208,16 +209,17 @@ func buildRootfsAsRootForUser(ctx context.Context, exePath, deployDir string, pr
 	}
 	diskPath := filepath.Join(stageDir, "rootfs.ext4")
 	err = fctemplate.BuildRootfs(ctx, fctemplate.BuildOptions{
-		Envd:      envdPath,
-		Source:    sourceDir,
-		BaseImage: preset.baseImage,
-		WithS3FS:  withS3FS,
-		Port:      49990,
-		VCPUs:     1,
-		Memory:    512,
-		DiskMiB:   1024,
-		Stdout:    out,
-		Stderr:    diag,
+		Envd:                envdPath,
+		Source:              sourceDir,
+		BaseImage:           preset.baseImage,
+		WithS3FS:            withS3FS,
+		WithCodeInterpreter: preset.withCodeInterpreter,
+		Port:                49990,
+		VCPUs:               1,
+		Memory:              preset.memory,
+		DiskMiB:             preset.diskSizeMiB,
+		Stdout:              out,
+		Stderr:              diag,
 	}, diskPath)
 	if err != nil {
 		cleanup()
@@ -333,9 +335,11 @@ func parseUpArgs(args []string) (upOptions, helpKind, error) {
 	if o.dir != "" && !isCanonicalAbs(o.dir) {
 		return o, helpNone, hintErr("--dir must be an absolute canonical path")
 	}
-	if _, ok := templatePresets[o.preset]; !ok {
-		return o, helpNone, hintErr("unknown --preset (supported: base, python, node)")
+	recipe, err := lookupTemplatePreset(o.preset)
+	if err != nil {
+		return o, helpNone, err
 	}
+	o.recipe = recipe
 	if _, _, err := splitValidHostPort(o.listen, true); err != nil {
 		return o, helpNone, hintErr("--listen must be a valid host:port")
 	}
@@ -450,7 +454,7 @@ func executeUp(ctx context.Context, opts upOptions, mode string, diag io.Writer,
 	if code != "" {
 		return res, code, hint, exit
 	}
-	preset := templatePresets[opts.preset]
+	preset := opts.recipe
 	deployDir := opts.dir
 	if deployDir == "" {
 		deployDir = filepath.Join(targetUser.HomeDir, "cellglen-local")
@@ -478,6 +482,9 @@ func executeUp(ctx context.Context, opts upOptions, mode string, diag io.Writer,
 		"--template-id", templateID,
 		"--node-uid", strconv.Itoa(targetUser.UID),
 		"--set-default-profile",
+	}
+	if preset.withCodeInterpreter {
+		initArgs = append(initArgs, "--memory-mb", strconv.Itoa(preset.memory), "--disk-mb", strconv.Itoa(preset.diskSizeMiB))
 	}
 	if customPrefix {
 		initArgs = append(initArgs, "--bin-dir", binDir, "--helper", helperPath)
