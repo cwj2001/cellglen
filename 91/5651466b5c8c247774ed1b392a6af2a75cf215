@@ -1,0 +1,21 @@
+validation/merge_gate.py
+  s_a7b86ebfde2804::t_bf0e8208f01206 38-40
+validation/test_merge_gate.py
+  s_a7b86ebfde2804::t_6e0b171e4cafe0 88-89
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "915651466b5c8c247774ed1b392a6af2a75cf215",
+  "prompts": {},
+  "sessions": {
+    "s_a7b86ebfde2804": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "9c1ae90b-32ff-4437-896b-e0859ed1ee2d",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
