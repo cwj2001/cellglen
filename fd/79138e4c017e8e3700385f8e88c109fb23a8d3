@@ -1,0 +1,28 @@
+internal/nodeagent/catalog.go
+  h_ccf8ab871ccace 106,121,132,135
+internal/nodeagent/catalog_cache_test.go
+  h_ccf8ab871ccace 199-228,233-234,258-265,271-279
+internal/nodeagent/checkpoint_capture.go
+  h_ccf8ab871ccace 4,20-23,30,59-62,65
+internal/nodeagent/envd_observation.go
+  h_ccf8ab871ccace 20,23-24,26,29,73,175,180,182,185,272,275,277
+internal/nodeagent/journal.go
+  h_ccf8ab871ccace 47-49,134-135,272,364,367,371-374,605-610,650-653
+internal/nodeagent/suspension.go
+  h_ccf8ab871ccace 40-43,46
+internal/nodeagent/suspension_backing.go
+  h_ccf8ab871ccace 91
+internal/nodeagent/suspension_backing_ownership.go
+  h_ccf8ab871ccace 15-16,74
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "fd79138e4c017e8e3700385f8e88c109fb23a8d3",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
