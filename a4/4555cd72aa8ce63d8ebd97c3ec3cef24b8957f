@@ -1,0 +1,37 @@
+go.mod
+  s_137c3fb8572659::t_f94cf7c8360831 10
+internal/nodeagent/catalog.go
+  s_137c3fb8572659::t_af87590294ada7 10,161-163,166-170,173-179,181-183,192-195,197-199,202-240
+internal/nodeagent/catalog_cache_test.go
+  s_137c3fb8572659::t_a9bc9baf703be9 1-341
+internal/nodeagent/egress_audit.go
+  s_137c3fb8572659::t_dccc123f3d81fc 16,103-107,119,189-209,212-213,216-267
+internal/nodeagent/egress_audit_test.go
+  s_137c3fb8572659::t_8ca717efac490e 437-567
+internal/nodeagent/envd_observation.go
+  s_137c3fb8572659::t_5aa776585d980e 52,56-59,74
+internal/nodeagent/journal.go
+  s_137c3fb8572659::t_e0e81ef80995c9 4,42-51,60-80,98-101,107-118,136-154,386-505
+internal/server/execution.go
+  s_137c3fb8572659::t_5b82620b3000c3 755,838
+internal/server/list.go
+  s_137c3fb8572659::t_699f0568cf26b4 120,125
+internal/server/list_test.go
+  s_137c3fb8572659::t_eaabda50fa07f3 13,36,59,83,102,134-155
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a44555cd72aa8ce63d8ebd97c3ec3cef24b8957f",
+  "prompts": {},
+  "sessions": {
+    "s_137c3fb8572659": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "07ee62fe-356a-4a6e-b9cc-4a53d79d96ef",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
