@@ -1,0 +1,25 @@
+internal/nodeagent/balloon_reclaim.go
+  s_31859cae5eb0bf::t_c173595621c94a 1-573
+internal/nodeagent/balloon_reclaim_test.go
+  s_31859cae5eb0bf::t_804779ba50a9a5 1-748
+internal/worker/fc_balloon.go
+  s_31859cae5eb0bf::t_2209249b6fd68b 1-328
+internal/worker/fc_balloon_test.go
+  s_31859cae5eb0bf::t_4ab38442e7f851 1-469
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "53d837b5093f1f9c8c9dc80f166e30ca8c5cc786",
+  "prompts": {},
+  "sessions": {
+    "s_31859cae5eb0bf": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7d80e628-2fea-43ea-be1a-fdd0f89cec46",
+        "model": "gemini-4-carbon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
