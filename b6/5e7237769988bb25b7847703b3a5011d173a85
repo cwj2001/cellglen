@@ -1,0 +1,55 @@
+internal/nodeagent/checkpoint_import.go
+  s_b18f00fd90dd1c::t_5c770c9d18716f 510
+internal/nodeagent/placement.go
+  s_b18f00fd90dd1c::t_502ee416c5ec94 370
+internal/nodeagent/service.go
+  s_b18f00fd90dd1c::t_c028c54e3da0b4 79,81-92
+internal/nodeagent/template_recovery_test.go
+  s_b18f00fd90dd1c::t_74ea993f7b430d 354
+internal/nodeagent/template_sync.go
+  s_b18f00fd90dd1c::t_bf6e665bc59e21 140,225,228,378
+internal/nodeagent/template_sync_test.go
+  s_b18f00fd90dd1c::t_36e8a687f420ed 183-185,188-189,192,198,223,481
+internal/nodeagent/templates.go
+  s_b18f00fd90dd1c::t_21b637157b9f74 45,52,99,121-132,147
+internal/server/e2b_compat_test.go
+  s_b18f00fd90dd1c::t_8e8f7a174e4966 85
+internal/server/execution.go
+  s_b18f00fd90dd1c::t_f65b1c238b64d1 197,218,569
+internal/server/server.go
+  s_b18f00fd90dd1c::t_73d91b0afbe13f 48-50,109
+internal/server/templates.go
+  s_b18f00fd90dd1c::t_9ff2c603077464 58
+internal/server/templates_readiness_test.go
+  s_b18f00fd90dd1c::t_618c979d0468c6 187-243,288-312,415,429-430
+internal/server/templates_v3.go
+  s_b18f00fd90dd1c::t_6ea515dcad42ef 235,245,250-288,295,297-302,304-310,312-313,340,354,360,362,428,470
+internal/worker/fc_template.go
+  s_b18f00fd90dd1c::t_464ba39c28ca53 242-274,302,399,445,492
+internal/worker/fc_template_cache_test.go
+  s_d4c94b1f554605::t_a5fd060be00044 65-85,87
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b65e7237769988bb25b7847703b3a5011d173a85",
+  "prompts": {},
+  "sessions": {
+    "s_b18f00fd90dd1c": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "76f0d51f-c4c2-4b8e-873f-48751b5e0210",
+        "model": "gemini-4-carbon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_d4c94b1f554605": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "a78fa204-9ff3-45f5-9286-df2fd3a2213a",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
