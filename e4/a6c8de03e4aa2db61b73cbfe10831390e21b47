@@ -1,0 +1,25 @@
+internal/nodeagent/sharded_locks.go
+  s_e2ee72a586ba75::t_a2113ba679b6b5 1-184
+internal/nodeagent/sharded_locks_test.go
+  s_e2ee72a586ba75::t_d84c41b63aca26 1-351
+internal/nodeagent/timer_wheel.go
+  s_e2ee72a586ba75::t_0e50556a301f6f 1-405
+internal/nodeagent/timer_wheel_test.go
+  s_e2ee72a586ba75::t_a715aa7360afc1 1-540
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e4a6c8de03e4aa2db61b73cbfe10831390e21b47",
+  "prompts": {},
+  "sessions": {
+    "s_e2ee72a586ba75": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "92d50d04-3f5b-44b9-8d69-ba5b16461349",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
