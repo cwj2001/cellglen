@@ -103,7 +103,7 @@ func (a *Agent) describe(ctx context.Context, prove bool) response {
 func (a *Agent) readLocked(ctx context.Context, q command) response {
 	switch q.Operation {
 	case "instance":
-		i, p, e := a.journal.instance(q.ID)
+		i, p, e := a.journal.instanceContext(ctx, q.ID)
 		if errors.Is(e, sql.ErrNoRows) || p == "removed" || p == "cancelled" {
 			return refused("not_found")
 		}
@@ -118,7 +118,7 @@ func (a *Agent) readLocked(ctx context.Context, q command) response {
 		if !stableSuspensionPhase(p) || a.egressIntegrityFencedLocked(i.ID) {
 			i.State = "unknown"
 			out := pending()
-			d := a.descriptorInstanceAt(i, now)
+			d := a.descriptorInstanceAt(ctx, i, now)
 			out.Instance = &d
 			return out
 		}
@@ -129,10 +129,10 @@ func (a *Agent) readLocked(ctx context.Context, q command) response {
 		if p == "ready" {
 			i.State = "running"
 		}
-		d := a.descriptorInstanceAt(i, now)
+		d := a.descriptorInstanceAt(ctx, i, now)
 		return response{Instance: &d}
 	case "snapshot":
-		s, p, e := a.journal.snapshot(q.ID)
+		s, p, e := a.journal.snapshotContext(ctx, q.ID)
 		if errors.Is(e, sql.ErrNoRows) || p == "removed" || p == "cancelled" || p == suspensionBackingPhase {
 			return refused("not_found")
 		}

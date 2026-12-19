@@ -1,6 +1,7 @@
 package nodeagent
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -16,13 +17,17 @@ type capturedCheckpoint struct {
 }
 
 func (a *Agent) captureRecord(snapshot core.Snapshot, evidence *worker.CheckpointCapture) (capturedCheckpoint, error) {
+	return a.captureRecordContext(context.Background(), snapshot, evidence)
+}
+
+func (a *Agent) captureRecordContext(ctx context.Context, snapshot core.Snapshot, evidence *worker.CheckpointCapture) (capturedCheckpoint, error) {
 	var record capturedCheckpoint
 	if evidence == nil || evidence.Reference != snapshot.EngineRef || evidence.NativeID == "" || evidence.NativeDigest == "" || !validCheckpointDigest(evidence.Runtime.EnvdSHA256) {
 		return record, errors.New("capture-time runtime proof unavailable")
 	}
 	var raw []byte
 	var source forkDTO
-	if a.journal.db.QueryRow("SELECT payload FROM forks WHERE id=?", snapshot.ID).Scan(&raw) != nil || json.Unmarshal(raw, &source) != nil || source.ID != snapshot.SourceID || source.AccessToken != snapshot.AccessToken || source.StorageBindingID != snapshot.StorageBindingID || source.StorageMode != snapshot.StorageMode {
+	if a.journal.db.QueryRowContext(ctx, "SELECT payload FROM forks WHERE id=?", snapshot.ID).Scan(&raw) != nil || json.Unmarshal(raw, &source) != nil || source.ID != snapshot.SourceID || source.AccessToken != snapshot.AccessToken || source.StorageBindingID != snapshot.StorageBindingID || source.StorageMode != snapshot.StorageMode {
 		return record, errors.New("captured private fork identity unavailable")
 	}
 	if !a.allowsGuestPorts(source.GuestPorts) {
@@ -51,9 +56,13 @@ func putCapturedCheckpoint(tx *sql.Tx, id string, record capturedCheckpoint) err
 	return nil
 }
 func (a *Agent) capturedCheckpoint(id string) (capturedCheckpoint, error) {
+	return a.capturedCheckpointContext(context.Background(), id)
+}
+
+func (a *Agent) capturedCheckpointContext(ctx context.Context, id string) (capturedCheckpoint, error) {
 	var record capturedCheckpoint
 	var encoded []byte
-	if err := a.journal.db.QueryRow("SELECT payload FROM checkpoint_captures WHERE id=?", id).Scan(&encoded); err != nil {
+	if err := a.journal.db.QueryRowContext(ctx, "SELECT payload FROM checkpoint_captures WHERE id=?", id).Scan(&encoded); err != nil {
 		return record, err
 	}
 	if json.Unmarshal(encoded, &record) != nil {

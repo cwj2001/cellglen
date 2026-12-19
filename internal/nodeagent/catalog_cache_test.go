@@ -196,18 +196,42 @@ func TestCatalogCacheOnlyRetainsBoundedSelectedPayloads(t *testing.T) {
 	}
 }
 
+func TestCatalogCacheBoundsDirectPeerBindingPorts(t *testing.T) {
+	h := peerAdmissionHarness(t)
+	a := openPeerAgent(t, h)
+	j := a.journal
+	for n := range 32 {
+		i, err := a.Create(t.Context(), h.request())
+		mustOK(t, err)
+		got := requireCatalogItem(t, readCatalogPage(a, CatalogRequest{}), "running", true)
+		if got.ID != i.ID || !core.IsDirectPortMappings(got.Ports) || allocationRows(t, a) != 0 {
+			t.Fatal("expected a direct peer with no host reservations")
+		}
+		j.cacheMu.RLock()
+		ports, cached := j.bindingPorts[i.ID]
+		size := len(j.bindingPorts)
+		j.cacheMu.RUnlock()
+		if !cached || len(ports) != 0 || size > h.cfg.MaxInstances {
+			t.Fatalf("cycle %d: cached=%v ports=%v entries=%d, limit=%d", n, cached, ports, size, h.cfg.MaxInstances)
+		}
+		mustOK(t, a.Remove(t.Context(), i.ID))
+	}
+
+	// Pruning terminal bindings never deletes a binding_ports row for a direct peer.
+	catalogExec(t, j.db, "DELETE FROM bindings WHERE phase='removed'")
+	j.cacheMu.RLock()
+	defer j.cacheMu.RUnlock()
+	if len(j.bindingPorts) != 0 {
+		t.Fatalf("retained %d port entries after pruning", len(j.bindingPorts))
+	}
+}
+
 func TestCatalogCancellationReleasesSQLiteWait(t *testing.T) {
 	a := seedCatalogAgent(t, 2)
 	a.lifeCtx = t.Context()
 	a.serviceMethods.invoke = a.invoke
-	for _, cursor := range []string{"", "sandbox-0000"} {
-		// On the second call the index and only the first payload are warm.
-		if cursor != "" {
-			page := readCatalogPage(a, CatalogRequest{Limit: 1})
-			if page.NextCursor != cursor {
-				t.Fatalf("unexpected first cursor: %q", page.NextCursor)
-			}
-		}
+	checkCancelled := func(cursor string) {
+		t.Helper()
 		tx, err := a.journal.db.Begin()
 		mustOK(t, err)
 		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
@@ -231,11 +255,28 @@ func TestCatalogCancellationReleasesSQLiteWait(t *testing.T) {
 			t.Fatalf("catalog with cursor %q: %v", cursor, err)
 		}
 	}
+	checkCancelled("")
+	// On the second call the index and only the first payload are warm.
+	first := readCatalogPage(a, CatalogRequest{Limit: 1})
+	if first.NextCursor != "sandbox-0000" {
+		t.Fatalf("unexpected first cursor: %q", first.NextCursor)
+	}
+	checkCancelled(first.NextCursor)
+
 	// Recovery combines the warm first binding with the cancelled miss.
 	page := readCatalogPage(a, CatalogRequest{})
 	if !page.Complete || len(page.Instances) != 2 || page.Instances[0].ID != "sandbox-0000" || page.Instances[1].ID != "sandbox-0001" {
 		t.Fatal("catalog did not recover an ordered page after cancellation")
 	}
+
+	// A refused hibernate preserves the create observation but requires a
+	// fresh suspension proof even after warming every catalog cache.
+	id := page.Instances[1].ID
+	q := command{Operation: "hibernate", ID: id, Key: "hibernate:" + id + ":refused"}
+	r := suspensionRecord{Key: q.Key, Digest: digest(q), Stage: "running", Origin: "ready", FreezeKey: q.Key}
+	catalogExec(t, a.journal.db, "INSERT INTO authority(key,value) VALUES(?,?)", "suspension:"+id, fixtureJSON(t, r))
+	requireCatalogItem(t, readCatalogPage(a, CatalogRequest{Cursor: first.NextCursor}), "running", true)
+	checkCancelled(first.NextCursor)
 }
 
 func TestCatalogCacheWarmReadDoesNotWaitForSQLite(t *testing.T) {

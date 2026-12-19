@@ -37,9 +37,13 @@ func validSuspensionOperationID(id string) bool {
 }
 
 func (a *Agent) suspension(id string) (suspensionRecord, error) {
+	return a.suspensionContext(context.Background(), id)
+}
+
+func (a *Agent) suspensionContext(ctx context.Context, id string) (suspensionRecord, error) {
 	var raw []byte
 	var r suspensionRecord
-	err := a.journal.db.QueryRow("SELECT value FROM authority WHERE key=?", "suspension:"+id).Scan(&raw)
+	err := a.journal.db.QueryRowContext(ctx, "SELECT value FROM authority WHERE key=?", "suspension:"+id).Scan(&raw)
 	if err == nil {
 		r, err = decodeSuspensionAuthority(raw)
 	}
