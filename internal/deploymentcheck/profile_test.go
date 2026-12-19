@@ -180,7 +180,10 @@ func TestCoordinatedDeploymentRejectsMismatches(t *testing.T) {
 		{"disk", func(f *deploymentFixture) { f.nodes[0].Worker.DiskSizeMB = 2048 }},
 		{"worker timeout", func(f *deploymentFixture) { f.nodes[0].Worker.OperationTimeoutSeconds++ }},
 		{"port inventory", func(f *deploymentFixture) { f.nodes[0].PortMax++ }},
-		{"complete set exceeds ports", func(f *deploymentFixture) { f.nodes[0].HTTPPorts = []int{8080} }},
+		{"complete set exceeds ports", func(f *deploymentFixture) {
+			f.nodes[0].MaxInstances = 0
+			f.nodes[0].HTTPPorts = []int{8080}
+		}},
 		{"duplicate application port", func(f *deploymentFixture) { f.nodes[0].HTTPPorts = []int{8080, 8080} }},
 		{"envd application port", func(f *deploymentFixture) { f.nodes[0].HTTPPorts = []int{49983} }},
 		{"negative memory pool", func(f *deploymentFixture) { f.nodes[0].NodeResources.MemoryPoolBytes = -1 }},
