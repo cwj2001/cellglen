@@ -1,0 +1,21 @@
+internal/worker/fc_diff_snapshot.go
+  s_53f38cafa1d639::t_aab00a98af9dbc 4,15,23,37,41-148,281,305,307-312,318-319,321-323,329-331,534,597-603,605-609,611-614,625-626,653-663,682,710,713-714,728-730,737,739,742-752,756,847-848,851-862,864-869,871-877,879,913-918,959,968-978,981-983,986-1004,1014-1016,1031-1033,1036,1071-1072,1083,1085,1093,1105-1107,1110-1118,1120-1129,1131-1133,1135-1147
+internal/worker/fc_diff_snapshot_test.go
+  s_53f38cafa1d639::t_9a38c00fabcf7d 6,12,32,76,78-89,99-103,118-271,644-710
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "34721d602e9d96ba8df65b44d04835259bcf128d",
+  "prompts": {},
+  "sessions": {
+    "s_53f38cafa1d639": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "47778bd5-abae-4ef2-a5a8-7ec08f5e9af9",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
