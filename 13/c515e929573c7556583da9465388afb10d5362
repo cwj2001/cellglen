@@ -1,0 +1,57 @@
+cmd/vmm-helper/authority.go
+  s_367d27eeae7333::t_f10684ab7d0ff5 112-121,411,429,839-840,854-918,988-995
+cmd/vmm-helper/boot_permissions_test.go
+  s_367d27eeae7333::t_fc477ae9c1bf8a 13-14,72,78,84,88-104
+cmd/vmm-helper/first_execution.go
+  s_367d27eeae7333::t_6c039417698bc0 26,36-40,60-77,106
+cmd/vmm-helper/first_execution_test.go
+  s_367d27eeae7333::t_621f9271bb64c2 13-21,34,69-72,80-87
+cmd/vmm-helper/jail.go
+  s_367d27eeae7333::t_9d4d130f622685 10,21-24,50-75,132,135-136,139-151
+cmd/vmm-helper/lifecycle.go
+  s_367d27eeae7333::t_8dc4b4875a3c1c 27,31-38,162-164,185,190,192,279-280,283-290,293-294,323,343,677,824
+cmd/vmm-helper/network_policy.go
+  s_367d27eeae7333::t_ed8b7740c21d3c 1154
+cmd/vmm-helper/network_policy_test.go
+  s_367d27eeae7333::t_d1d09f399b1f1e 186
+cmd/vmm-helper/uffd_test.go
+  s_367d27eeae7333::t_b0506d25e52580 1-282
+internal/vmm/firecracker/doc.go
+  s_367d27eeae7333::t_bc3d50db1951cf 46-52
+internal/vmm/firecracker/driver.go
+  s_367d27eeae7333::t_863a93343fb98f 103-108,110,151-156,162,190,196-220,509-511
+internal/vmm/firecracker/rootfs_test.go
+  s_367d27eeae7333::t_fb4dfb8ac7bed4 172
+internal/vmm/firecracker/uffd_linux.go
+  s_367d27eeae7333::t_49096116a7fec6 26-30,145-147,162-169,171,538-542,544-545,549,553,935-974,980
+internal/vmm/firecracker/uffd_linux_test.go
+  s_367d27eeae7333::t_863a4972b531ec 218-219,233-235,239,297-299,552,597
+internal/vmm/firecracker/uffd_restore_test.go
+  s_367d27eeae7333::t_c14e6baf06f395 1-171
+internal/worker/fc_driver.go
+  s_367d27eeae7333::t_4288d0a6ecf7d3 15-20,22-28
+internal/worker/fc_engine.go
+  s_367d27eeae7333::t_4a90a66dc05d46 59-64
+internal/worker/fc_snapshot.go
+  s_367d27eeae7333::t_fe4369a1b382ba 60
+internal/worker/fc_uffd_linux.go
+  s_367d27eeae7333::t_7a3576b21eda80 182,215
+internal/worker/fc_uffd_linux_test.go
+  s_367d27eeae7333::t_f0f97016c07be5 13,248,443-592
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "13c515e929573c7556583da9465388afb10d5362",
+  "prompts": {},
+  "sessions": {
+    "s_367d27eeae7333": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "ff148fab-e36b-4d2c-bbf4-412090394d52",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
