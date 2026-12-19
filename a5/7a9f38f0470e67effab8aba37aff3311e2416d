@@ -1,0 +1,47 @@
+cmd/vmm-helper/audit_counters.go
+  s_0787fb8ebcf8c1::t_693e3bcf8e80c6 43,45-59
+cmd/vmm-helper/domain_query.go
+  s_0787fb8ebcf8c1::t_2b2b63535164a4 289-295
+cmd/vmm-helper/main.go
+  s_0787fb8ebcf8c1::t_7db7f00a3a8489 85,88,91-94,330,342-345,379-382,480-483,581-584,664
+cmd/vmm-helper/network_policy.go
+  s_0787fb8ebcf8c1::t_dbd5ccf97804b8 713-716,998-1004
+cmd/vmm-helper/nft_counters.go
+  s_0787fb8ebcf8c1::t_a1dc70863ba656 1-52
+cmd/vmm-helper/nft_domain.go
+  s_0787fb8ebcf8c1::t_6bb0c640c847ba 1-120
+cmd/vmm-helper/nft_expr.go
+  s_0787fb8ebcf8c1::t_e35b746bbff4fe 1-118
+cmd/vmm-helper/nft_filter.go
+  s_0787fb8ebcf8c1::t_3dd67438a68729 1-224
+cmd/vmm-helper/nft_host.go
+  s_0787fb8ebcf8c1::t_56a043a442e5d0 1-181
+cmd/vmm-helper/nft_namespace.go
+  s_0787fb8ebcf8c1::t_20e47bc8670981 1-385
+cmd/vmm-helper/nft_netlink.go
+  s_0787fb8ebcf8c1::t_4b9b9e48f89303 1-237
+cmd/vmm-helper/nft_netlink_test.go
+  s_0787fb8ebcf8c1::t_17f108777e5b9e 1-665
+cmd/vmm-helper/nft_observe.go
+  s_0787fb8ebcf8c1::t_10349aca61643f 1-450
+go.mod
+  s_0787fb8ebcf8c1::t_df54399d40d687 6,9,16-17
+go.sum
+  s_0787fb8ebcf8c1::t_66e34a05b24fd5 12-13,31-34,57-58
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a57a9f38f0470e67effab8aba37aff3311e2416d",
+  "prompts": {},
+  "sessions": {
+    "s_0787fb8ebcf8c1": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "f68055bc-87ff-47a7-baeb-dfcbf06ddab3",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
