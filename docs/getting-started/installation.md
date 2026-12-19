@@ -30,16 +30,16 @@ sudo dnf install -y ca-certificates curl e2fsprogs iproute jq nftables podman
 
 ## 1. Install the release archive
 
-Download, verify, preview, and install `v0.2.0` from a fresh directory:
+Download, verify, preview, and install `v0.3.0` from a fresh directory:
 
 ```sh
-RELEASE=https://github.com/cwj2001/cellglen/releases/download/v0.2.0
-curl -fsSLO "$RELEASE/cellglen-v0.2.0-linux-amd64.tar.gz" &&
+RELEASE=https://github.com/cwj2001/cellglen/releases/download/v0.3.0
+curl -fsSLO "$RELEASE/cellglen-v0.3.0-linux-amd64.tar.gz" &&
 curl -fsSLO "$RELEASE/SHA256SUMS" &&
 sha256sum -c SHA256SUMS &&
-tar -xzf cellglen-v0.2.0-linux-amd64.tar.gz &&
-bash cellglen-v0.2.0-linux-amd64/scripts/install.sh --dry-run --prefix /usr/local &&
-sudo bash cellglen-v0.2.0-linux-amd64/scripts/install.sh --prefix /usr/local
+tar -xzf cellglen-v0.3.0-linux-amd64.tar.gz &&
+bash cellglen-v0.3.0-linux-amd64/scripts/install.sh --dry-run --prefix /usr/local &&
+sudo bash cellglen-v0.3.0-linux-amd64/scripts/install.sh --prefix /usr/local
 ```
 
 - Installs `cellglen` and `vmm-helper` to `/usr/local/bin`, and the guest daemon (`envd`), licenses (`LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.txt`), and build assets to `/usr/local/share/cellglen`.
@@ -137,7 +137,7 @@ Requires `x86_64` Linux, **Go 1.26+**, and a C compiler (CGO-enabled SQLite). Ho
 <summary>Clone, build release archive, install, and inspect version metadata</summary>
 
 ```sh
-git clone --branch v0.2.0 --depth 1 https://github.com/cwj2001/cellglen.git &&
+git clone --branch v0.3.0 --depth 1 https://github.com/cwj2001/cellglen.git &&
 cd cellglen &&
 OUT_DIR="$(mktemp -d)" &&
 bash scripts/build-release.sh --version local --out-dir "$OUT_DIR/release" &&
@@ -172,7 +172,7 @@ cellglen serve controller --version
 | **Helper policy** | `/etc/cellglen/vmm-helper.json` owned by `root`, mode `0644`. Apply via `sudo cellglen host policy-apply --file FILE` (`--initial` on first setup); never edit in place. |
 | **Protected state mount** | `/var/lib/cellglen-vmm` owned by `root`, mode `0711`, on a `nosuid,noexec` bind mount under a root-only `0700` parent. Requires `fs.protected_hardlinks=1`. |
 | **Delegated cgroup v2** | Delegate `cgroupRoot` to the service UID with the CPU controller enabled and a finite `cpu.max`. |
-| **Resident helper daemon** | `cellglen-vmm-helper.service` runs `vmm-helper daemon --socket /run/cellglen/vmm-helper.sock` as root (`KillMode=process`, `LimitNOFILE=1048576`), binds `/run/cellglen/vmm-helper.sock` (`0660 root:<nodeGID>`, mutual `SO_PEERCRED`), and pre-warms up to `CELLGLEN_VMM_HELPER_WARM_POOL` (default `min(32, slots/4)`) fresh blank netns. `cellglen doctor` verifies `vmm_helper_daemon`. |
+| **Resident helper daemon** | `cellglen-vmm-helper.service` runs `vmm-helper daemon --socket /run/cellglen/vmm-helper.sock` as root (`KillMode=process`, `LimitNOFILE=1048576`), binds `/run/cellglen/vmm-helper.sock` (`0660 root:<nodeGID>`, mutual `SO_PEERCRED`), programs `nftables` over native Netlink (`CELLGLEN_VMM_HELPER_NFT_BACKEND`, default `netlink`), and pre-warms up to `CELLGLEN_VMM_HELPER_WARM_POOL` (default `min(32, slots/4)`) fresh blank netns. `cellglen doctor` verifies `vmm_helper_daemon`. |
 | **Scoped sudo & `sudo.conf` (fallback)** | `/etc/sudoers.d/cellglen` (`0440`) allows passwordless sudo **only** for the exact `vmm-helper` path (`Defaults:#<uid> !fqdn, !syslog, !pam_session, !use_pty`) as automatic fallback when the daemon socket is absent. Default `host setup` also sets `Set probe_interfaces false` in host-wide `/etc/sudo.conf` (pass `--skip-sudoers` if IP-based sudoers rules require manual management). |
 | **`/dev/kvm` jail access** | Jailed Firecracker UIDs (`uidBase + slot`) open `/dev/kvm` without supplementary groups. On `0660 root:kvm` hosts, configure a persistent udev rule (`/etc/udev/rules.d/99-kvm-cellglen.rules`: `KERNEL=="kvm", MODE="0666"`) or equivalent ACLs (`cellglen doctor` checks `kvm_jail_access`). |
 | **Host forwarding** | Check `cellglen doctor` for `host_ip_forward` and (especially with Docker) `host_forward_policy` — see [host forwarding prerequisite](../guides/egress.md#host-forwarding-prerequisite). |

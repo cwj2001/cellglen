@@ -52,27 +52,23 @@ func (f *Firecracker) writeVMOrigin(id string, o fcVMOrigin) error {
 	return os.Rename(file.Name(), filepath.Join(dir, "origin.json"))
 }
 
-func (f *Firecracker) recordVMOrigin(i core.Instance, snap *core.Snapshot, mem string, compact *fcHibernationMetadata) error {
+func (f *Firecracker) recordVMOrigin(i core.Instance, snap *core.Snapshot, mem string, compact *fcHibernationMetadata, tpl fcValidatedTemplate) error {
 	o := fcVMOrigin{DetachedBacking: snap == nil || compact != nil}
 	if snap != nil {
 		o.SourceSnapshotID = snap.ID
 		if compact == nil {
-			o.ParentFullMemPath = mem // v0.1: still bound inside the jail
+			o.ParentFullMemPath = mem // v0.1: retained by the file mount or UFFD backing
 		} else if compact.Mode == fcHibernationModeDiff {
 			o.fcSnapshotBase = compact.fcSnapshotBase
 			o.ParentMemDiffFile, o.ParentMemPayload = fcParentMemName, &compact.MemPayload
 			return f.writeVMOrigin(i.ID, o)
 		}
 	}
-	dir := f.template
-	if len(f.templates) != 0 {
-		dir = f.templates[i.TemplateID].cacheDir
-	}
+	t, dir := tpl.manifest, tpl.cacheDir
 	if snap == nil {
 		dir = filepath.Dir(mem)
 	}
-	t, err := f.templateIdentityFor(i.TemplateID)
-	if err == nil && dir != "" && (snap == nil || fcFileHasSize(mem, t.SnapshotMemBytes) && fcFileHasSize(filepath.Join(f.vmDir(i.ID), "rootfs.ext4"), t.RootfsBytes)) {
+	if dir != "" && t.Validate() == nil && (snap == nil || fcFileHasSize(mem, t.SnapshotMemBytes) && fcFileHasSize(filepath.Join(f.vmDir(i.ID), "rootfs.ext4"), t.RootfsBytes)) {
 		o.fcSnapshotBase = fcTemplateSnapshotBase(filepath.Base(dir), t)
 		if snap != nil {
 			o.ParentFullMemPath = mem
@@ -170,7 +166,9 @@ func fcNonSharedSnapshotBytes(dir string) int64 {
 }
 
 func (f *Firecracker) Capture(ctx context.Context, i core.Instance, id string) (ref string, err error) {
-	if err = f.validateInstance(i); err != nil {
+	tpl, registered := f.pinTemplate(i.TemplateID)
+	defer f.releaseTemplate(tpl.cache)
+	if err = f.validateTemplateInstance(i, tpl, registered); err != nil {
 		return "", &StartupError{cause: err, stage: "validation", cleanupComplete: true}
 	}
 	if !identifier.MatchString(id) {
@@ -286,6 +284,7 @@ func (f *Firecracker) RemoveSnapshot(ctx context.Context, s core.Snapshot) error
 	if _, statErr := os.Lstat(dir); !os.IsNotExist(statErr) {
 		return errors.New("Firecracker snapshot directory remains present after removal")
 	}
+	f.reapTemplateBackings()
 	if f.w.resources != nil {
 		return f.w.resources.ConfirmCacheAbsent("snapshot:"+id, f.Config().Home)
 	}

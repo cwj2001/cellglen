@@ -342,3 +342,61 @@ func TestCheckpointCLIRestoreReplayManifestVersion(t *testing.T) {
 		t.Fatalf("sent %d restore requests, want 3", got)
 	}
 }
+
+func TestCheckpointCLIRestorePinnedContinuation(t *testing.T) {
+	manifest := strings.Repeat("a", 64)
+	pin := strings.Repeat("0123456789abcdef", 4)
+	var requests atomic.Int32
+	var sent atomic.Value
+	h := newOpsHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/checkpoints/ckpt-pinned/restore" {
+			t.Errorf("unexpected restore request: %s %s", r.Method, r.URL)
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read restore body: %v", err)
+		}
+		requests.Add(1)
+		sent.Store(body)
+		w.WriteHeader(http.StatusAccepted)
+		fmt.Fprintf(w, `{"version":1,"state":"unknown","checkpointID":"ckpt-pinned","manifestSHA256":%q,"templateID":"base","templateManifestSHA256":%q,"timeout":60,"nodeID":"node","operationID":"op-pinned","sandboxID":"sbx-pinned"}`, manifest, pin)
+	})
+
+	exit, result, _ := h.runJSON("checkpoint", "restore", "ckpt-pinned", "--manifest-sha256", manifest, "--template", "base")
+	data, ok := result["data"].(map[string]any)
+	if exit != 0 || result["status"] != "accepted" || !ok || data["templateManifestSHA256"] != pin {
+		t.Fatalf("pinned continuation: exit=%d response=%v", exit, result)
+	}
+	path := filepath.Join(h.dir, "restore.json")
+	if err := savePrivate(path, data); err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exit, result, _ = h.runJSON("checkpoint", "restore", "ckpt-pinned", "--request-file", path)
+	if exit != 0 || !bytes.Equal(sent.Load().([]byte), original) {
+		t.Fatalf("continuation not replayed verbatim: exit=%d response=%v body=%s", exit, result, sent.Load())
+	}
+
+	exit, result, _ = h.runJSON("checkpoint", "restore", "ckpt-pinned", "--request-file", path, "--storage-mode", "none")
+	var merged map[string]any
+	if exit != 0 || json.Unmarshal(sent.Load().([]byte), &merged) != nil || merged["storageMode"] != "none" || merged["manifestSHA256"] != manifest || merged["templateManifestSHA256"] != pin {
+		t.Fatalf("merged continuation: exit=%d response=%v body=%s", exit, result, sent.Load())
+	}
+
+	for _, invalid := range []string{strings.Repeat("g", 64), strings.ToUpper(pin), pin[:63], pin + "0"} {
+		body := bytes.Replace(original, []byte(pin), []byte(invalid), 1)
+		if err := os.WriteFile(path, body, 0600); err != nil {
+			t.Fatal(err)
+		}
+		exit, result, _ = h.runJSON("checkpoint", "restore", "ckpt-pinned", "--request-file", path)
+		if exit != 2 {
+			t.Fatalf("invalid templateManifestSHA256 %q: exit=%d response=%v", invalid, exit, result)
+		}
+	}
+	if got := requests.Load(); got != 3 {
+		t.Fatalf("sent %d restore requests, want 3", got)
+	}
+}

@@ -1,0 +1,195 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/url"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/datagateway"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
+)
+
+type wakeDataTarget struct {
+	s    *sandboxGateway
+	node *executionNode
+}
+
+type trafficWakeService interface {
+	MaybeWakeForTraffic(context.Context, guestproxy.Request, core.ExecutionOwner) (bool, *guestproxy.Error)
+}
+
+func (s *sandboxGateway) wakeableDataTarget(node *executionNode) datagateway.DataTarget {
+	return wakeDataTarget{s: s, node: node}
+}
+
+func (w wakeDataTarget) DataTarget(ctx context.Context, id, token string, guestPort int) (url.URL, http.RoundTripper, error) {
+	// A remote client returns a relay transport immediately. Only the node
+	// admitting the stream can wake it; never replay an HTTP request or body.
+	target, transport, err := w.node.service.DataTarget(ctx, id, token, guestPort)
+	if err == nil {
+		return target, transport, nil
+	}
+	var problem *guestproxy.Error
+	if !errors.As(err, &problem) || !(problem.Status == http.StatusConflict || problem.Status == http.StatusGone ||
+		problem.Status == http.StatusBadGateway && guestPort == core.EnvdPort && guestproxy.IsEnvdHealthProbe(ctx)) {
+		return target, transport, err
+	}
+	woke, wakeErr := w.maybeWake(ctx, guestproxy.TargetSelection(ctx, id, token, guestPort))
+	if wakeErr != nil {
+		return url.URL{}, nil, wakeErr
+	}
+	if !woke {
+		return target, transport, err
+	}
+	return w.node.service.DataTarget(ctx, id, token, guestPort)
+}
+
+func isSuspendedState(state string) bool {
+	return state == "paused" || state == "hibernated" || state == "remote-hibernated"
+}
+
+func (w wakeDataTarget) wakeTimeout() time.Duration {
+	if seconds := w.s.cfg.Worker.OperationTimeoutSeconds; seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	return time.Minute
+}
+
+func pendingWakeObservation(err error) bool {
+	var pending *nodeagent.Error
+	return errors.Is(err, nodeagent.ErrConflict) || errors.As(err, &pending) && (pending.Pending || pending.Code == "expired")
+}
+
+// Older suspension services may omit the binding between expiry and reaper
+// admission. Wait for credentials independently; never join a wake without them.
+func (w wakeDataTarget) trafficInstance(ctx context.Context, id string) (core.Instance, error) {
+	i, err := w.node.service.Instance(ctx, id)
+	var execution *nodeagent.Error
+	if i.ID != "" || !errors.As(err, &execution) || execution.Code != "expired" {
+		return i, err
+	}
+	if _, local := w.node.service.(trafficWakeService); local {
+		return i, err
+	}
+	if _, ok := w.node.service.(nodeagent.SuspensionService); !ok {
+		return i, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, w.wakeTimeout())
+	defer cancel()
+	for i.ID == "" && pendingWakeObservation(err) {
+		select {
+		case <-ctx.Done():
+			return i, err
+		case <-time.After(20 * time.Millisecond):
+			i, err = w.node.service.Instance(ctx, id)
+		}
+	}
+	return i, err
+}
+
+// Instance can carry an authenticated unknown observation alongside a pending
+// error during suspension. It is enough to wait, never enough to issue Resume.
+func (w wakeDataTarget) wakeInstance(ctx context.Context, selected guestproxy.Request) (core.Instance, error) {
+	i, err := w.trafficInstance(ctx, selected.ID)
+	if err != nil {
+		if !pendingWakeObservation(err) {
+			return core.Instance{}, err
+		}
+		if i.ID == "" {
+			return core.Instance{}, nodeagent.ErrConflict
+		}
+		i.State = "unknown"
+	}
+	if i.Owner != w.node.info.Owner {
+		return core.Instance{}, &guestproxy.Error{Status: http.StatusUnauthorized, Message: "invalid sandbox credentials"}
+	}
+	if problem := selected.CheckAccess(&i, w.s.cfg.PublicAppPorts); problem != nil {
+		return core.Instance{}, problem
+	}
+	return i, nil
+}
+
+func (w wakeDataTarget) maybeWake(ctx context.Context, selected guestproxy.Request) (bool, error) {
+	if local, ok := w.node.service.(trafficWakeService); ok {
+		woke, problem := local.MaybeWakeForTraffic(ctx, selected, w.node.info.Owner)
+		if problem != nil {
+			return false, problem
+		}
+		return woke, ctx.Err()
+	}
+	svc, ok := w.node.service.(nodeagent.SuspensionService)
+	if !ok {
+		return false, nil
+	}
+	// Every waiter must authenticate independently, even when a valid request
+	// has already started the shared resume.
+	i, err := w.wakeInstance(ctx, selected)
+	if err != nil {
+		if problem, ok := err.(*guestproxy.Error); ok {
+			return false, problem
+		}
+		return false, nil
+	}
+	if !i.AutoPause || (!isSuspendedState(i.State) && i.State != "unknown" && i.State != "suspension-pending" && i.State != "running") {
+		return false, nil
+	}
+	ch := w.s.wakeGroup.DoChan(selected.ID, func() (any, error) {
+		base := w.s.wakeBaseCtx
+		if base == nil {
+			base = context.Background()
+		}
+		wakeCtx, cancel := context.WithTimeout(base, w.wakeTimeout())
+		defer cancel()
+		return nil, w.resumeForTraffic(wakeCtx, selected, svc)
+	})
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case res := <-ch:
+		return res.Err == nil, res.Err
+	}
+}
+
+func (w wakeDataTarget) resumeForTraffic(ctx context.Context, selected guestproxy.Request, svc nodeagent.SuspensionService) error {
+	id := selected.ID
+	for {
+		current, err := w.wakeInstance(ctx, selected)
+		if errors.Is(err, nodeagent.ErrConflict) || err == nil && (current.State == "unknown" || current.State == "suspension-pending") {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(20 * time.Millisecond):
+				continue
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if current.State == "running" {
+			return nil
+		}
+		if !current.AutoPause || !isSuspendedState(current.State) {
+			return nodeagent.ErrConflict
+		}
+		break
+	}
+	op, err := core.NewExecutionID(w.node.info.RouteTag, false)
+	if err != nil {
+		return err
+	}
+	resumed, err := svc.Resume(ctx, id, op)
+	if err != nil {
+		return err
+	}
+	if !completedSuspension(resumed, id, "running", w.node.info.Owner) {
+		return nodeagent.ErrConflict
+	}
+	if resumed.AutoPauseTimeoutSeconds == 0 && !resumed.ExpiresAt.After(time.Now().Add(time.Second)) {
+		_, err = w.node.service.SetTimeout(ctx, nodeagent.TimeoutRequest{ID: id, OperationID: op + ":t", TimeoutSeconds: w.s.cfg.DefaultTimeoutSeconds, ExtendOnly: true})
+	}
+	return err
+}

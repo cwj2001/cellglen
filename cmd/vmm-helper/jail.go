@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"syscall"
 
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
 )
 
@@ -17,9 +18,10 @@ const jailBinary = "/firecracker"
 // Linux refuses MS_BIND from them after CLONE_NEWNS. open_tree + move_mount
 // preserves descriptor authority without ever re-resolving a node/VMM path.
 type jailSpec struct {
-	ID, RootPath                                            string
-	Root, Out, Disk, Binary, Kernel, Mem, State, NetNS, UID int
-	Devices                                                 [4]int
+	ID, RootPath                                                string
+	Root, Out, Disk, Binary, Kernel, Backend, State, NetNS, UID int
+	Devices                                                     [4]int
+	UFFD                                                        bool
 }
 
 func fdPath(fd int) string { return fmt.Sprintf("/proc/self/fd/%d", fd) }
@@ -45,6 +47,32 @@ func cloneMount(source *os.File, readOnly bool) (*os.File, error) {
 func attachMount(source, target int) error {
 	return unix.MoveMount(source, "", target, "", unix.MOVE_MOUNT_F_EMPTY_PATH|unix.MOVE_MOUNT_T_EMPTY_PATH)
 }
+
+func mountJailFile(root *os.File, source int, name string) error {
+	target, err := beneath(root, name, unix.O_CREAT|unix.O_EXCL|unix.O_RDONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer target.Close()
+	if err := attachMount(source, int(target.Fd())); err != nil {
+		return fmt.Errorf("attach %s: %w", name, err)
+	}
+	return nil
+}
+
+func (s jailSpec) mountRestore(root *os.File) error {
+	if err := mountJailFile(root, s.State, "restore/snapshot.state"); err != nil {
+		return err
+	}
+	target := "restore/snapshot.mem"
+	if s.UFFD {
+		// move_mount requires matching directory-ness, not matching file
+		// types. Cover just the placeholder, never the API socket directory.
+		target = firecracker.JailUFFDSock[1:]
+	}
+	return mountJailFile(root, s.Backend, target)
+}
+
 func enterJail(s jailSpec) error {
 	runtime.LockOSThread()
 	if err := unix.Setns(s.NetNS, unix.CLONE_NEWNET); err != nil {
@@ -101,32 +129,26 @@ func enterJail(s jailSpec) error {
 			return e
 		}
 	}
-	type entry struct {
+	for _, e := range []struct {
 		source int
 		name   string
-		dir    bool
-	}
-	entries := []entry{{s.Devices[0], "dev/kvm", false}, {s.Devices[1], "dev/net/tun", false}, {s.Devices[2], "dev/null", false}, {s.Devices[3], "dev/urandom", false}, {s.Binary, "firecracker", false}, {s.Kernel, "kernel", false}, {s.Disk, "rootfs.ext4", false}, {s.Out, "out", true}}
-	if s.Mem != 0 {
-		entries = append(entries, entry{s.Mem, "restore/snapshot.mem", false}, entry{s.State, "restore/snapshot.state", false})
-	}
-	for _, e := range entries {
-		var target *os.File
-		if e.dir {
-			err = unix.Mkdirat(rootFD, e.name, 0700)
-			if err == nil {
-				target, err = beneath(root, e.name, unix.O_PATH|unix.O_DIRECTORY, 0)
-			}
-		} else {
-			target, err = beneath(root, e.name, unix.O_CREAT|unix.O_EXCL|unix.O_RDONLY, 0600)
-		}
-		if err != nil {
+	}{{s.Devices[0], "dev/kvm"}, {s.Devices[1], "dev/net/tun"}, {s.Devices[2], "dev/null"}, {s.Devices[3], "dev/urandom"}, {s.Binary, "firecracker"}, {s.Kernel, "kernel"}, {s.Disk, "rootfs.ext4"}} {
+		if err := mountJailFile(root, e.source, e.name); err != nil {
 			return err
 		}
-		err = attachMount(e.source, int(target.Fd()))
-		target.Close()
-		if err != nil {
-			return fmt.Errorf("attach %s: %w", e.name, err)
+	}
+	out, err := mkdir(root, "out", 0700, 0, 0)
+	if err != nil {
+		return err
+	}
+	err = attachMount(s.Out, int(out.Fd()))
+	out.Close()
+	if err != nil {
+		return fmt.Errorf("attach out: %w", err)
+	}
+	if s.State != 0 {
+		if err := s.mountRestore(root); err != nil {
+			return err
 		}
 	}
 	proc, err := beneath(root, "proc", unix.O_PATH|unix.O_DIRECTORY, 0)

@@ -5,6 +5,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
@@ -23,15 +24,19 @@ type Config struct {
 	MaxInstances                 int                       `json:"maxInstances"`
 	MaxSnapshots                 int                       `json:"maxSnapshots"`
 	MaxConcurrentGuestRequests   int                       `json:"maxConcurrentGuestRequests,omitempty"`
+	AutoPauseRetentionSeconds    int                       `json:"autoPauseRetentionSeconds,omitempty"`
 	PortMin                      int                       `json:"portMin"`
 	PortMax                      int                       `json:"portMax"`
 	HTTPPorts                    []int                     `json:"httpPorts,omitempty"`
+	SandboxDomain                string                    `json:"sandboxDomain,omitempty"`
+	PublicAppPorts               []int                     `json:"publicAppPorts,omitempty"`
 	Worker                       worker.Config             `json:"worker"`
 	NodeResources                worker.NodeResourceConfig `json:"nodeResources"`
 	APIKeySHA256                 string                    `json:"apiKeySha256"`
 	PreviousAPIKeySHA256         string                    `json:"previousApiKeySha256,omitempty"`
 	StorageBindings              []core.StorageBinding     `json:"storageBindings"`
 	CheckpointStore              *checkpointstore.Config   `json:"checkpointStore,omitempty"`
+	TemplateBuild                *templatebuild.Config     `json:"templateBuild,omitempty"`
 	EgressBroker                 *egressbroker.Config      `json:"egressBroker,omitempty"`
 	DefaultStorageBindingID      string                    `json:"defaultStorageBindingID"`
 	DefaultStorageMode           string                    `json:"defaultStorageMode,omitempty"`

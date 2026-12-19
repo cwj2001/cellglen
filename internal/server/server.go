@@ -29,23 +29,32 @@ import (
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/store"
+	"github.com/cwj2001/cellglen/internal/templatebuild"
+	"golang.org/x/sync/singleflight"
 )
 
 var identifier = regexp.MustCompile(`^(?:[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}|tpl-[0-9a-f]{64})$`)
 var environmentKey = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,127}$`)
 
-// sandboxGateway receives execution authority only. Its handlers cannot call
-// PostgreSQL: administrative cluster policy belongs to the outer Server.
+// sandboxGateway receives execution and optional managed-template authority.
+// Administrative cluster policy and the database handle stay on Server.
 type sandboxGateway struct {
-	cfg            Config
-	router         *executionRouter
-	dataHandler    atomic.Pointer[datagateway.Handler]
-	checkpoints    *checkpointstore.Store
-	bindings       map[string]core.Storage
-	secrets        *secretVault
-	apiKeyHash     [32]byte
-	prevAPIKeyHash [32]byte
-	hasPrevAPIKey  bool
+	cfg              Config
+	router           *executionRouter
+	dataHandler      atomic.Pointer[datagateway.Handler]
+	checkpoints      *checkpointstore.Store
+	templateBuilds   *templatebuild.Manager
+	templateMetadata templatebuild.MetadataReader
+	managedNamesMu   sync.Mutex
+	managedNamesSeq  uint64
+	managedNames     map[string]uint64 // Last positive observation; can veto, never grant, admission.
+	bindings         map[string]core.Storage
+	secrets          *secretVault
+	apiKeyHash       [32]byte
+	prevAPIKeyHash   [32]byte
+	hasPrevAPIKey    bool
+	wakeGroup        singleflight.Group
+	wakeBaseCtx      context.Context
 }
 type Server struct {
 	*sandboxGateway
@@ -95,12 +104,22 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.templateMetadata = s.policy.db
+	if cfg.TemplateBuild == nil || !cfg.TemplateBuild.Enabled {
+		if _, err := s.listManagedTemplates(ctx); err != nil {
+			s.policy.Close()
+			return nil, fmt.Errorf("read managed templates: %w", err)
+		}
+	}
 	s.secrets, err = openSecretVault(ctx, cfg)
 	if err != nil {
 		s.policy.Close()
 		return nil, err
 	}
-	if err = s.configureExecution(ctx); err != nil {
+	if err = s.configureExecution(ctx); err == nil && cfg.TemplateBuild != nil && cfg.TemplateBuild.Enabled {
+		s.templateBuilds, err = templatebuild.NewManager(*cfg.TemplateBuild, s.policy.db, s.syncTemplateToCluster, s.removeTemplateFromCluster)
+	}
+	if err != nil {
 		s.closeExecution()
 		_ = s.secrets.Close()
 		s.policy.Close()
@@ -108,8 +127,17 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	}
 	loopCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
+	s.wakeBaseCtx = loopCtx
+	s.handler = s.routes()
+	go s.observeNodes(loopCtx)
+	s.startPolicyReconciliation(loopCtx)
+	return s, nil
+}
+
+func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v2/sandboxes", s.api(s.create))
+	mux.HandleFunc("POST /sandboxes", s.api(s.create))
 	mux.HandleFunc("POST /v1/create-intents", s.api(s.postCreateIntent))
 	mux.HandleFunc("GET /v1/create-intents/{descriptor}", s.api(s.getCreateIntent))
 	mux.HandleFunc("POST /v2/sandboxes/{id}/connect", s.api(s.connect))
@@ -121,6 +149,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	mux.HandleFunc("POST /sandboxes/{id}/fork", s.api(s.e2bFork))
 	mux.HandleFunc("GET /snapshots", s.api(s.e2bListSnapshots))
 	mux.HandleFunc("GET /v2/templates", s.api(s.e2bTemplates))
+	s.registerTemplateV3Routes(mux)
 	mux.HandleFunc("GET /templates/aliases/{alias}", s.api(s.e2bTemplateAlias))
 	mux.HandleFunc("DELETE /templates/{templateID}", s.api(s.e2bDeleteTemplateOrSnapshot))
 	mux.HandleFunc("PUT /sandboxes/{id}/network", s.api(s.e2bUpdateNetwork))
@@ -153,23 +182,20 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	// Explicit 501 for known E2B endpoints intentionally deferred past v0.1.0.
 	for _, unimpl := range []string{
 		"/volumes", "/volumes/", "/volumecontent/",
-		"/v3/templates", "/teams", "/teams/",
+		"/teams", "/teams/",
 		"GET /sandboxes/metrics",
 		"GET /sandboxes/{id}/logs", "GET /v2/sandboxes/{id}/logs",
 	} {
 		mux.HandleFunc(unimpl, s.api(s.notImplemented))
 	}
 	mux.HandleFunc("/", s.unmatched)
-	s.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if guestproxy.HasSelection(r) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.isDataRequest(r) {
 			s.proxy(w, r)
 			return
 		}
 		mux.ServeHTTP(w, r)
 	})
-	go s.observeNodes(loopCtx)
-	s.startPolicyReconciliation(loopCtx)
-	return s, nil
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.handler.ServeHTTP(w, r) }
@@ -177,6 +203,9 @@ func (s *Server) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
 		s.cancel()
+		if s.templateBuilds != nil {
+			err = s.templateBuilds.Close()
+		}
 		<-s.observeDone
 		if s.policyDone != nil {
 			<-s.policyDone
@@ -185,7 +214,7 @@ func (s *Server) Close() error {
 		if s.secrets != nil {
 			_ = s.secrets.Close()
 		}
-		err = s.policy.Close()
+		err = errors.Join(err, s.policy.Close())
 	})
 	return err
 }
@@ -223,19 +252,18 @@ func (s *Server) readyz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, code, status)
 }
 
+func (s *sandboxGateway) validAPIKey(values []string) bool {
+	if len(values) != 1 || values[0] == "" {
+		return false
+	}
+	digest := sha256.Sum256([]byte(values[0]))
+	return subtle.ConstantTimeCompare(digest[:], s.apiKeyHash[:]) == 1 ||
+		s.hasPrevAPIKey && subtle.ConstantTimeCompare(digest[:], s.prevAPIKeyHash[:]) == 1
+}
+
 func (s *sandboxGateway) api(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		values := r.Header.Values("X-API-KEY")
-		if len(values) != 1 || values[0] == "" {
-			reject(w, 401, "invalid API key")
-			return
-		}
-		digest := sha256.Sum256([]byte(values[0]))
-		ok := subtle.ConstantTimeCompare(digest[:], s.apiKeyHash[:]) == 1
-		if !ok && s.hasPrevAPIKey {
-			ok = subtle.ConstantTimeCompare(digest[:], s.prevAPIKeyHash[:]) == 1
-		}
-		if !ok {
+		if !s.validAPIKey(r.Header.Values("X-API-KEY")) {
 			reject(w, 401, "invalid API key")
 			return
 		}
@@ -310,6 +338,9 @@ func (s *sandboxGateway) descriptor(instance core.Instance, details bool) (map[s
 		return nil, false
 	}
 	result := map[string]any{"clientID": s.cfg.ClusterID, "sandboxID": instance.ID, "templateID": instance.TemplateID, "envdVersion": version}
+	if s.cfg.SandboxDomain != "" {
+		result["domain"] = s.cfg.SandboxDomain
+	}
 	result["egress"] = effectiveEgress(instance.Egress)
 	if !details {
 		result["envdAccessToken"] = instance.AccessToken
@@ -317,6 +348,7 @@ func (s *sandboxGateway) descriptor(instance core.Instance, details bool) (map[s
 	}
 	result["cpuCount"], result["memoryMB"], result["diskSizeMB"] = instance.CPUCount, instance.MemoryMB, instance.DiskSizeMB
 	result["startedAt"], result["endAt"], result["state"] = instance.CreatedAt, instance.ExpiresAt, instance.State
+	result["autoPause"] = instance.AutoPause
 	result["metadata"], result["allowInternetAccess"] = instance.Metadata, len(instance.Egress.Effective) != 0 || len(instance.Egress.Domains) != 0
 	result["network"] = e2bNetworkView(instance.Egress)
 	if instance.StorageBindingID != "" {
@@ -331,7 +363,11 @@ func (s *sandboxGateway) descriptor(instance core.Instance, details bool) (map[s
 // metadata is unavailable. Legacy SDK descriptors still require that metadata.
 func (s *sandboxGateway) details(instance core.Instance) map[string]any {
 	result := map[string]any{"clientID": s.cfg.ClusterID, "sandboxID": instance.ID, "templateID": instance.TemplateID, "cpuCount": instance.CPUCount, "memoryMB": instance.MemoryMB, "diskSizeMB": instance.DiskSizeMB, "startedAt": instance.CreatedAt, "endAt": instance.ExpiresAt, "state": instance.State, "metadata": instance.Metadata, "allowInternetAccess": false}
+	if s.cfg.SandboxDomain != "" {
+		result["domain"] = s.cfg.SandboxDomain
+	}
 	result["egress"] = effectiveEgress(instance.Egress)
+	result["autoPause"] = instance.AutoPause
 	result["network"] = e2bNetworkView(instance.Egress)
 	result["allowInternetAccess"] = len(instance.Egress.Effective) != 0 || len(instance.Egress.Domains) != 0
 	if instance.StorageBindingID != "" {
@@ -386,6 +422,8 @@ func (s *sandboxGateway) operationError(w http.ResponseWriter, err error, messag
 		reject(w, 401, "invalid sandbox credentials")
 	case errors.Is(err, nodeagent.ErrNotFound) || errors.As(err, &execution) && execution.Code == "expired":
 		reject(w, 404, "sandbox not found")
+	case errors.As(err, &execution) && execution.Code == "template_manifest_mismatch":
+		reject(w, http.StatusConflict, "template generation changed")
 	case errors.Is(err, nodeagent.ErrConflict):
 		reject(w, 409, "sandbox operation in progress")
 	case errors.As(err, &execution) && execution.Code == "lifetime_unsupported":
@@ -442,6 +480,11 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		s.restoreFromE2BCreate(w, r, templateID, request)
 		return
 	}
+	templateID, manifest, err := s.resolveTemplate(r.Context(), templateID)
+	if err != nil {
+		templateBuildError(w, err)
+		return
+	}
 	known, complete := s.router.templateStatus(templateID)
 	if !known {
 		if complete {
@@ -451,7 +494,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if (request.AutoPause != nil && *request.AutoPause) || len(request.IAM) > 0 || len(request.MCP) > 0 || len(request.AutoPauseMemory) > 0 || autoResumeUnsupported(request.AutoResume) {
+	if len(request.IAM) > 0 || len(request.MCP) > 0 || len(request.AutoPauseMemory) > 0 || autoResumeUnsupported(request.AutoResume) {
 		reject(w, 400, "IAM, MCP and pause/resume overrides are not supported")
 		return
 	}
@@ -494,15 +537,22 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		tried[attempt] = node
+		observed, ok := s.router.nodeTemplate(node, templateID)
+		if !ok || !matchesPublication(observed, manifest) {
+			complete()
+			continue
+		}
 		command, err := s.requestForTemplate(node, templateID, seconds)
 		if err != nil {
 			complete()
 			reject(w, 503, "sandbox identity unavailable")
 			return
 		}
+		command.TemplateManifestSHA256 = observed.ManifestSHA256
 		command.StorageBindingID = bindingID
 		command.StorageMode = storageMode
 		command.Metadata, command.EnvVars = request.Metadata, request.EnvVars
+		command.AutoPause = request.AutoPause != nil && *request.AutoPause
 		command.Egress = request.egress
 		if len(dynCreds) > 0 {
 			command.DynamicCredentials = egressbroker.CloneDynamicRoutes(dynCreds)

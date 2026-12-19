@@ -82,7 +82,7 @@ func (s *serviceMethods) RestoreCheckpoint(ctx context.Context, receipt checkpoi
 func (a *Agent) checkpointCompatibleForTemplate(backend checkpointBackend, templateID string, identity checkpointstore.RuntimeIdentity) error {
 	if perTemplate, ok := backend.(interface {
 		TemplateCheckpointCompatible(string, checkpointstore.RuntimeIdentity) error
-	}); ok {
+	}); ok && templateID != "" {
 		return perTemplate.TemplateCheckpointCompatible(templateID, identity)
 	}
 	return backend.CheckpointCompatible(identity)

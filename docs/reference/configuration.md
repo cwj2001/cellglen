@@ -89,8 +89,11 @@ cellglen config check \
 | `maxInstances` | Required, positive | Instance ceiling. RAM, CPU, slots, and optional disk quotas remain separate admission limits. |
 | `maxSnapshots` | `32` when zero | Positive snapshot limit used by the local execution authority and administrative snapshot policy. |
 | `maxConcurrentGuestRequests` | Local mode: `64` when omitted or zero | Shared live node-to-guest HTTP request limit passed to the embedded Agent. Negative values are invalid; any positive integer is accepted. Remote mode rejects any nonzero value: configure the actual node instead. |
+| `autoPauseRetentionSeconds` | Local mode: `2592000` (30 days) when zero | Retention window in seconds for `autoPause` sandboxes after automatic hibernation/pause at lease expiry (`>= 0`). Remote mode rejects a nonzero value: configure on each execution node. |
 | `portMin`, `portMax` | Required in local mode | Ordered legacy host-port range (`1024..65535`). Preserve the range on existing nodes. It does not limit Firecracker capacity. Unused in remote mode. |
 | `httpPorts` | Empty: envd-only | Embedded execution only: operator-declared guest HTTP ports, excluding envd `49983`, duplicates and values outside `1..65535`. Remote mode rejects a nonempty top-level list; configure the actual node. See [application HTTP](../guides/application-http.md). |
+| `sandboxDomain` | Empty (disabled) | Optional DNS suffix (never a URL or IP, max 253 chars) returned as `domain` in sandbox descriptors to enable `getHost` routing (`<port>-<sandboxID>.<sandboxDomain>`). |
+| `publicAppPorts` | Empty (all require `X-Access-Token`) | Optional operator opt-in list of distinct application ports (`1..65535`, excluding `49983`) accessible without `X-Access-Token`. In local mode, every port must be declared in `httpPorts`. |
 | `worker` | Required | Worker profile described below. CPU/RAM/disk and operation-timeout metadata are checked in both modes; local mode also opens the native files and runtime home. |
 | `nodeResources` | Required for local execution | Local resource pool. Remote execution nodes manage their own pools. |
 | `apiKeySha256` | Required | SHA-256 hex digest that decodes to 32 bytes. Clients send the original key in a single `X-API-KEY` header, never the digest. |
@@ -99,6 +102,7 @@ cellglen config check \
 | `defaultStorageBindingID` | Empty allowed | Default binding for ordinary SDK create. Mutually exclusive with `defaultStorageMode: "none"`. If nonempty, it must identify a configured binding. |
 | `defaultStorageMode` | Omitted (`""`) or `"none"` | Used when create omits both storage selectors. Mutually exclusive with `defaultStorageBindingID`. `cellglen init` and `cellglen cluster init` emit `"none"`. If neither default is configured, requests must select a binding or explicitly set `storageMode: "none"`. |
 | `checkpointStore` | Omitted | Optional host-side S3 artifact backend. Enables controller-side `GET /v1/checkpoints` and `DELETE /v1/checkpoints/{id}` in both single-host and multi-node modes (and local-mode publish/restore). Basic command and file use needs no checkpoint-store credential. |
+| `templateBuild` | Omitted (disabled) | Optional online OCI/Dockerfile template builder (`POST /v3/templates`): `{enabled, backend: "firecracker"\|"fake", workDir, store: {localDir\|s3, prefix?}, firecracker?: {helper, envd, source, containerRuntime?, slotMin?, slotMax?, group?}, maxConcurrentBuilds?, buildTimeoutSeconds?, maxDockerfileBytes? (default 64 KiB, max 256 KiB), defaultCPUCount/MemoryMB/DiskSizeMB?, maxCPUCount/MemoryMB/DiskSizeMB?, autoSyncNodes?}`. |
 | `egressBroker` | Omitted; local execution only | Optional [broker configuration](#egress-credential-broker). In remote mode, configure the execution nodes, not the controller. The controller still hosts the encrypted vault. |
 | `clusterId` | Required for remote mode | Stable cluster identity. Local mode reuses the stored ID or creates and persists one when omitted. Do not change it to bypass ownership checks. |
 | `controllerIdentity` | Required with TLS / remote nodes | Controller identity matching its certificate common name, distinct from node identities. |
@@ -151,13 +155,16 @@ The controller learns and pins the incarnation of an initialized node; you do no
 | `nodeResources` | Required | Persistent resource pool shared by every template on this node. |
 | `storageBindings` | May be empty | Catalog of unique trusted bindings. Every entry is validated, even if the first request selects no binding. |
 | `httpPorts` | Empty: envd only | Operator-declared guest application HTTP ports in `1..65535`, excluding `49983` and duplicates. Recorded per sandbox at creation (immutable afterward). |
+| `publicAppPorts` | Empty (all require `X-Access-Token`) | Optional subset of `httpPorts` (excluding `49983`) allowing unauthenticated application traffic on this node. |
 | `checkpointStore` | Omitted | Optional private host-side artifact backend. |
+| `templateStore`, `templateCacheDir` | Omitted | Optional shared bundle store (`{localDir\|s3, prefix?}`) and local cache directory used by live controller-to-node mTLS template sync (`POST /v3/templates`). |
 | `egressBroker` | Omitted | Optional [broker configuration](#egress-credential-broker). |
 | `heartbeatIntervalSeconds` | `5` when zero | `1..300`. Choose an interval that fits the controller's freshness window and actual service conditions. |
 | `managementBodyTimeoutSeconds` | Required for HTTP serving, no default | Pre-dispatch management JSON body read timeout (independent of operation timeouts and sandbox lifetime). |
 | `portMin`, `portMax` | Required | Ordered inclusive range within `1024..65535`. Coordinate it with port ownership and the controller's node directory. |
 | `maxInstances` | `floor((portMax-portMin+1)/(1+len(httpPorts)))` when zero | The automatic limit must allow at least one sandbox. An explicit positive limit overrides this legacy default and can exceed the port range. Size it for the available VM slots and physical resources. |
 | `maxSnapshots` | Effective `maxInstances` when zero | Positive snapshot count limit; budget disk space separately. |
+| `autoPauseRetentionSeconds` | `2592000` (30 days) when zero | Retention window in seconds for `autoPause` sandboxes after automatic hibernation/pause at lease expiry (`>= 0`). |
 | `maxConcurrentGuestRequests` | `64` when omitted or zero | One live Agent's shared authenticated node-to-guest HTTP request allowance across all sandboxes, local/remote forwarding, gateways and HTTP/2 requests. Negative values are invalid; any positive integer is accepted. Choose for actual node capacity, not business quotas. |
 
 - **Guest ports**: Firecracker nodes reach `envd` and declared application ports through each sandbox's private network peer. New sandboxes need no host port reservations. Pre-upgrade reservations remain assigned until cleanup. Restore uses the captured guest port set (legacy captures remain `envd`-only; see [application HTTP](../guides/application-http.md) and [checkpoints](../guides/checkpoints.md)).
@@ -327,12 +334,14 @@ Every Firecracker VMM runs jailed by `vmm-helper` (there is no unjailed mode). T
 
 - **Storage infrastructure grants**: numeric external S3 pins require explicit `infrastructure` grants for their address/transport/port; special `host` storage requires both `172.30.0.1/32` and `127.0.0.1/32` on the target TCP port. Use an unused slot for `cellglen template build`.
 
-#### Resident `vmm-helper daemon` environment variables
+#### Runtime & `vmm-helper daemon` environment variables
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `CELLGLEN_VMM_HELPER_SOCKET` | Unset (auto-discover `/run/cellglen/vmm-helper.sock`) | Set on `cellglen` (`local`/`node-agent`). When unset, installed helpers dial `/run/cellglen/vmm-helper.sock` and fall back automatically to `sudo -n vmm-helper` if absent (`ENOENT`/`ECONNREFUSED`). Setting a canonical absolute path requires that socket and **fails closed** if unreachable; setting `off`, `disabled`, `none`, or empty forces legacy `sudo -n`. |
 | `CELLGLEN_VMM_HELPER_WARM_POOL` | `min(32, slots/4)` | Set on `cellglen-vmm-helper.service`. Non-negative integer (clamped to `slots`; `0` disables) controlling the pool of fresh, never-reused blank slot network namespaces. Drained cleanly on policy reload and daemon shutdown. Teardown runs through a 4-worker bounded queue (256 entries) with per-slot `WaitSlot` fencing. |
+| `CELLGLEN_VMM_HELPER_NFT_BACKEND` | `netlink` | Set on `cellglen-vmm-helper.service`. Selects native Netlink `nf_tables` (`netlink`, default when unset) or legacy `nft` CLI subprocesses (`cli`). Invalid values fail closed. |
+| `CELLGLEN_FC_MEM_BACKEND` | `file` | Set on `cellglen` (`local`/`node-agent`). Selects Firecracker snapshot restore memory backend: `file` (default), `uffd` (Linux `userfaultfd` lazy page-in via jailed `/run/uffd.sock` without expanding local diff RAM files; requires kernel-mode `userfaultfd` for the unprivileged VMM and a live worker serving faults), or `auto` (falls back to `file` before dispatch if `userfaultfd` is unavailable or denied). |
 
 <details>
 <summary>Internal jail isolation, capture adoption, and vmm-helper CLI</summary>
@@ -343,7 +352,7 @@ Every Firecracker VMM runs jailed by `vmm-helper` (there is no unjailed mode). T
   ```text
   daemon [--socket /run/cellglen/vmm-helper.sock]
   net-plan|net-up|net-update|net-dns|net-inspect|net-audit-open|net-audit-rules|net-audit|audit-counters --id <id> --slot <N>
-  spawn --id <id> --slot <N> [--snapshot <snapshot>] [--group <relative-cgroup-name>]
+  spawn --id <id> --slot <N> [--snapshot <snapshot>] [--uffd] [--group <relative-cgroup-name>]
   boot --id <id> --slot <N> --mode cold|load
   status|kill|clean|net-down --id <id> [--slot <N>]
   adopt --id <id> --slot <N> --snapshot <snapshot>
@@ -395,6 +404,8 @@ Firecracker checkpoints store either self-contained `manifest v1` (`FCSPRS2`) sp
 | JSON field | Requirement |
 | --- | --- |
 | `listen` | Required public HTTPS listener in `host:port` form. |
+| `sandboxDomain` | Optional DNS suffix enabling `getHost` subdomain routing (`<port>-<sandboxID>.<sandboxDomain>`). |
+| `publicAppPorts` | Optional operator opt-in list of distinct application ports (`1..65535`, excluding `49983`) forwarded without `X-Access-Token` (must also be permitted on the target execution node). |
 | `publicTls.certFile`, `publicTls.keyFile` | Public server certificate and private `0600` key. Uses TLS 1.3 without requiring public client certificates. |
 | `clusterId` | Required bounded cluster identifier matching the nodes and controller. |
 | `gatewayIdentity` | Required distinct bounded data-role identity. Must match the private client certificate and appear in node `dataGatewayIdentities`. |

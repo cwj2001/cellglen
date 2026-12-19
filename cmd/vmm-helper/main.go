@@ -76,26 +76,24 @@ type netOps struct {
 	configureHostIPv6   func(int) error
 	setupBlankNS        func(n int, host, peer string, vmUID int) error
 	configureSlotNS     func(n int, warm bool, host, peer string, vmUID int, ipv6 bool, script string) error
+	updateSlotNS        func(n int, script string) error
 	enableRouteLocalnet func(int) error
 	runHostNFT          func(string) error
-	computeDigest       func(state) (string, error)
+	computeDigest       func(s state, native bool) (string, error)
 	hostAddresses       func() ([]netip.Addr, error)
 }
 
-func (h *authority) hostNFT(script string) error {
+func (h *authority) hostNFT(native bool, scriptForCLI func() string, applyNetlink func() error) error {
 	return h.withHostNFTLock(unix.LOCK_EX, func() error {
 		if h.netOps != nil && h.netOps.runHostNFT != nil {
+			script := scriptForCLI()
 			return h.netOps.runHostNFT(script)
 		}
-		return nft(script)
+		if native {
+			return applyNetlink()
+		}
+		return nft(scriptForCLI())
 	})
-}
-
-func (h *authority) computeEnforcementDigest(s state) (string, error) {
-	if h.netOps != nil && h.netOps.computeDigest != nil {
-		return h.netOps.computeDigest(s)
-	}
-	return h.enforcementDigest(s)
 }
 
 func (h *authority) listHostAddresses() ([]netip.Addr, error) {
@@ -323,7 +321,16 @@ func (h *authority) configureSlotNS(n int, warm bool, host, peer string, vmUID i
 				return err
 			}
 		}
-		return nft(script)
+		return applyNamespaceScript(script)
+	})
+}
+
+func (h *authority) updateSlotNS(n int, script string) error {
+	if h.netOps != nil && h.netOps.updateSlotNS != nil {
+		return h.netOps.updateSlotNS(n, script)
+	}
+	return inNetworkNamespace(namespace(n), func() error {
+		return applyNamespaceScript(script)
 	})
 }
 
@@ -335,6 +342,10 @@ func (h *authority) enableRouteLocalnet(n int) error {
 }
 
 func (h *authority) down(id string, n int) error {
+	native, err := useNFTNetlink()
+	if err != nil {
+		return err
+	}
 	s, err := h.recordFor(id, n)
 	if err != nil {
 		return err
@@ -368,7 +379,10 @@ func (h *authority) down(id string, n int) error {
 			return err
 		}
 	}
-	if err = h.hostNFT(hostDownNFTScript(n, veth(n))); err != nil {
+	if err = h.hostNFT(native,
+		func() string { return hostDownNFTScript(n, veth(n)) },
+		func() error { return applyHostDownNetlink(n, veth(n)) },
+	); err != nil {
 		return err
 	}
 	if err = h.unlinkSlotState(n); err != nil || h.teardown == nil {
@@ -466,6 +480,10 @@ func (h *authority) claimWarmSlot(n int) (warmEntry, bool, error) {
 }
 
 func (h *authority) up(id string, n int, published []uint16, input firecracker.NetworkPlan, out io.Writer) (err error) {
+	native, err := useNFTNetlink()
+	if err != nil {
+		return err
+	}
 	host, peer, err := addresses(n)
 	if err != nil {
 		return err
@@ -563,7 +581,10 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 			return err
 		}
 	}
-	if err = h.hostNFT(hostUpNFTScript(n, veth(n), host, locals)); err != nil {
+	if err = h.hostNFT(native,
+		func() string { return hostUpNFTScript(n, veth(n), host, locals) },
+		func() error { return applyHostUpNetlink(n, veth(n), host, locals) },
+	); err != nil {
 		return err
 	}
 	dev, ino, err := h.netnsIdentity(n)
@@ -574,19 +595,7 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 		return errors.New("network namespace identity mismatch")
 	}
 	s.Receipt.NamespaceDevice, s.Receipt.NamespaceInode = dev, ino
-	s.Receipt.EnforcementDigest, err = h.computeEnforcementDigest(s)
-	if err != nil {
-		return err
-	}
-	if err = h.save(s); err != nil {
-		return err
-	}
-	guest := firecracker.GuestNetwork{Slot: n, PolicyDigest: input.Policy.Digest}
-	if input.Policy.IPv6 {
-		address, gateway, _, _ := slotIPv6(h.config, n)
-		guest.IPv6 = &firecracker.GuestIPv6{Address: netip.PrefixFrom(address, 64), Gateway: gateway}
-	}
-	return json.NewEncoder(out).Encode(firecracker.NetworkResult{Namespace: namespace(n), Tap: "tap0", GuestMAC: "06:00:ac:1e:00:02", Guest: guest, Receipt: s.Receipt})
+	return h.issueNetworkReceipt(&s, out)
 }
 
 // updateNet atomically replaces an existing live slot's egress ruleset and NAT
@@ -617,18 +626,14 @@ func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, o
 	if input.Policy.IPv6 != s.Policy.IPv6 {
 		return errors.New("cannot toggle IPv6 routing on a live sandbox")
 	}
-	dev, ino, err := namespaceIdentity(n)
-	if err != nil || dev != s.Receipt.NamespaceDevice || ino != s.Receipt.NamespaceInode {
-		return errors.New("network namespace identity mismatch")
+	inventory, _, err := h.inspectNetworkWithInventory(s)
+	if err != nil {
+		return err
 	}
 	// Preserve root-owned storage ports and published ports across runtime updates.
 	input.HostStoragePorts = slices.Clone(s.HostStoragePorts)
 	input.Restore = false
 	brokerPorts, err := effectiveBrokerPorts(input.Policy, input.CredentialBrokerPorts)
-	if err != nil {
-		return err
-	}
-	inventory, err := h.hostAddresses()
 	if err != nil {
 		return err
 	}
@@ -641,10 +646,7 @@ func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, o
 	if err != nil {
 		return err
 	}
-	ns := namespace(n)
-	if err := inNetworkNamespace(ns, func() error {
-		return nft(script)
-	}); err != nil {
+	if err := h.updateSlotNS(n, script); err != nil {
 		return err
 	}
 	s.Policy = &input.Policy
@@ -655,19 +657,33 @@ func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, o
 	s.Receipt.Generation = nextGen
 	s.Receipt.PolicyDigest = input.Policy.Digest
 	s.Receipt.PlanDigest = plan.Digest
-	s.Receipt.EnforcementDigest, err = h.enforcementDigest(s)
+	return h.issueNetworkReceipt(&s, out)
+}
+
+// Only issuance selects the configured backend. Persist the projection format
+// alongside the digest without changing the public network receipt.
+func (h *authority) issueNetworkReceipt(s *state, out io.Writer) error {
+	native, err := useNFTNetlink()
 	if err != nil {
 		return err
 	}
-	if err := h.save(s); err != nil {
+	s.EnforcementDigestFormat = digestFormatCLI
+	if native {
+		s.EnforcementDigestFormat = digestFormatNetlink
+	}
+	s.Receipt.EnforcementDigest, err = h.enforcementDigest(*s)
+	if err != nil {
 		return err
 	}
-	guest := firecracker.GuestNetwork{Slot: n, PolicyDigest: input.Policy.Digest}
-	if input.Policy.IPv6 {
-		address, gateway, _, _ := slotIPv6(h.config, n)
+	if err := h.save(*s); err != nil {
+		return err
+	}
+	guest := firecracker.GuestNetwork{Slot: s.Index, PolicyDigest: s.Policy.Digest}
+	if s.Policy.IPv6 {
+		address, gateway, _, _ := slotIPv6(h.config, s.Index)
 		guest.IPv6 = &firecracker.GuestIPv6{Address: netip.PrefixFrom(address, 64), Gateway: gateway}
 	}
-	return json.NewEncoder(out).Encode(firecracker.NetworkResult{Namespace: ns, Tap: "tap0", GuestMAC: "06:00:ac:1e:00:02", Guest: guest, Receipt: s.Receipt})
+	return json.NewEncoder(out).Encode(firecracker.NetworkResult{Namespace: namespace(s.Index), Tap: "tap0", GuestMAC: "06:00:ac:1e:00:02", Guest: guest, Receipt: s.Receipt})
 }
 
 func updateNet(id string, n int, input firecracker.NetworkPlan) error {

@@ -70,15 +70,24 @@ type suspensionWitness struct {
 }
 
 func suspensionIdentity(i core.Instance) string {
-	// State is node-owned and changes across this operation. Everything that
-	// authorizes the original execution and its lifetime is immutable.
+	// The node can extend a lease or replace retention with a fresh active
+	// window without changing the execution that owns the freeze.
+	return suspensionIdentityDigest(i, time.Time{})
+}
+
+func suspensionIdentityLegacyWithExpiry(i core.Instance) string {
+	return suspensionIdentityDigest(i, i.ExpiresAt.UTC())
+}
+
+func suspensionIdentityDigest(i core.Instance, expiry time.Time) string {
 	identity := struct {
 		Owner                              core.ExecutionOwner
 		ID, Binding, Mode, Template, Token string
 		Ports                              []core.PortMapping
 		CPU, Memory, Disk                  int
-		Created, Expires                   time.Time
-	}{i.Owner, i.ID, i.StorageBindingID, i.StorageMode, i.TemplateID, i.AccessToken, i.Ports, i.CPUCount, i.MemoryMB, i.DiskSizeMB, i.CreatedAt.UTC(), i.ExpiresAt.UTC()}
+		Created                            time.Time
+		Expires                            time.Time `json:",omitzero"`
+	}{i.Owner, i.ID, i.StorageBindingID, i.StorageMode, i.TemplateID, i.AccessToken, i.Ports, i.CPUCount, i.MemoryMB, i.DiskSizeMB, i.CreatedAt.UTC(), expiry}
 	b, _ := json.Marshal(identity)
 	return digestBytes(b)
 }
@@ -107,7 +116,7 @@ func validSuspensionWitnessIdentity(i core.Instance, record *suspensionWitness) 
 		identity, ok := suspensionIdentityV1(i)
 		return ok && record.Identity == identity
 	}
-	if record.Identity != suspensionIdentity(i) {
+	if record.Identity != suspensionIdentity(i) && record.Identity != suspensionIdentityLegacyWithExpiry(i) {
 		return false
 	}
 	if record.Version == 3 {

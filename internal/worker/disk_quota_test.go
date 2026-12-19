@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -319,6 +320,29 @@ func TestDiskAndInodeAdmissionRefusesBeforeOvercommit(t *testing.T) {
 	}
 }
 
+func TestOverlayDiskQuotaSeparatesRootfsFromPrivateStorage(t *testing.T) {
+	root := t.TempDir()
+	cfg := testDiskConfig(root)
+	const extra = 4096 + 73 // decoded page and compressed parent
+	cfg.PoolBytes = cfg.MaxSandboxDiskBytes + extra
+	n, _ := openDiskNumeric(t, filepath.Join(root, "state"), cfg, testDiskFrame(), Guaranteed)
+	acquire := func(rootfs, private int64) (*StartupClaim, error) {
+		return n.acquireWithDisk(t.Context(), "vm", root, 500, 256<<20, rootfs, private, cfg.PerSandboxHostInodes+2)
+	}
+	if _, err := acquire(cfg.MaxSandboxDiskBytes+1, 0); !errors.Is(err, ErrResourceUnavailable) {
+		t.Fatalf("oversized rootfs admitted: %v", err)
+	}
+	if _, err := acquire(cfg.MaxSandboxDiskBytes, extra+1); !errors.Is(err, ErrResourceUnavailable) {
+		t.Fatalf("private storage exceeded node pool: %v", err)
+	}
+	claim, err := acquire(cfg.MaxSandboxDiskBytes, extra)
+	fcMust(t, err)
+	defer claim.Finish(false, false)
+	if s := n.Status(); s.CommittedDiskBytes != cfg.PoolBytes || s.AvailableDiskBytes != 0 {
+		t.Fatalf("private storage not fully charged: %+v", s)
+	}
+}
+
 func TestDiskInodePoolExhaustionRefusesBeforeOvercommit(t *testing.T) {
 	root := t.TempDir()
 	diskCfg := testDiskConfig(root)
@@ -345,6 +369,28 @@ func TestDiskInodePoolExhaustionRefusesBeforeOvercommit(t *testing.T) {
 	}
 	if _, err := n.AcquireWithDisk(context.Background(), "ino-3", root, 500, 256<<20, 1<<30, 64); !errors.Is(err, ErrResourceUnavailable) {
 		t.Fatalf("inode pool overflow admitted 3rd sandbox: %v", err)
+	}
+}
+
+func TestDiskCacheKeysScopePersistedReservations(t *testing.T) {
+	root, other := t.TempDir(), t.TempDir()
+	state := filepath.Join(t.TempDir(), "state")
+	cfg := testDiskConfig(root)
+	n, _ := openDiskNumeric(t, state, cfg, testDiskFrame(), Guaranteed)
+	for key, owner := range map[string]string{"tplstage-current": root, "template-source:legacy": root, "snapshot:other": root, "tplstage-foreign": other} {
+		claim, err := n.ReserveCache(t.Context(), key, DiskCacheTemplate, owner, 4096, 1)
+		fcMust(t, err)
+		if key == "template-source:legacy" {
+			fcMust(t, claim.Commit(0, 1))
+		}
+	}
+	fcMust(t, n.Close())
+	reopened, _ := openDiskNumeric(t, state, cfg, testDiskFrame(), Guaranteed)
+	keys, err := reopened.ListCacheKeys(root, "tplstage-", "template-source:")
+	fcMust(t, err)
+	slices.Sort(keys)
+	if !slices.Equal(keys, []string{"template-source:legacy", "tplstage-current"}) {
+		t.Fatalf("wrong persisted source reservations: %v", keys)
 	}
 }
 

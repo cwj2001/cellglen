@@ -56,6 +56,24 @@ type fcDriver interface {
 	List() ([]string, error)
 }
 
+type fcUFFDRunKiller interface {
+	KillUFFDRun(context.Context, string, int, firecracker.RunIdentity) error
+}
+
+// A diff restore uses the listener as its only RAM source. Drivers without
+// this capability must be detected before choosing what to materialize.
+type fcUFFDRestoreDriver interface {
+	fcUFFDRunKiller
+	RestoreWithUFFD(ctx context.Context, id string, s fcSnapshot, disk string, n fcNetwork, p RuntimeCPUPlacement, uffdSock string) (fcRun, error)
+}
+
+type fcCustodyDriver interface {
+	fcUFFDRunKiller
+	fcSlotKiller
+	Status(context.Context, string) (firecracker.Status, error)
+	ListEntries(context.Context) ([]firecracker.ListEntry, error)
+}
+
 type fcSlotKiller interface {
 	KillSlot(context.Context, string, int) error
 }
@@ -65,6 +83,7 @@ type fcSlotKiller interface {
 type Firecracker struct {
 	w                 *Worker
 	driver            fcDriver
+	uffd              fcUFFDManager
 	auditAttach       func(context.Context, string, string, int, firecracker.NetworkReceipt) error
 	auditDetach       func(int, string)
 	broker            BrokerProvider
@@ -75,13 +94,21 @@ type Firecracker struct {
 	templateOrder     []string                       // sorted logical template IDs (multi-template mode)
 	sparse4KProbe     func(string) bool              // optional test override for 4 KiB SEEK_DATA/SEEK_HOLE probe
 
-	netMu     sync.RWMutex
-	maxSlots  int
-	nextSlot  int
-	netLoaded bool
-	netDir    string
-	netUsed   map[int]string
-	netByID   map[string]int
+	// Existing checkpoint and snapshot readers rely on the boot catalog above
+	// being immutable. Online changes are kept in a separate registry.
+	tplMu            sync.RWMutex
+	tplUpdateMu      sync.Mutex
+	dynamicTemplates map[string]fcValidatedTemplate
+	templateCaches   map[string]*fcTemplateCache
+
+	netMu                      sync.RWMutex
+	maxSlots                   int
+	buildSlotMin, buildSlotMax int
+	nextSlot                   int
+	netLoaded                  bool
+	netDir                     string
+	netUsed                    map[int]string
+	netByID                    map[string]int
 }
 
 var _ Engine = (*Firecracker)(nil)
@@ -112,48 +139,52 @@ func (f *Firecracker) Config() Config {
 	return c
 }
 
-// TemplateCatalog reports the immutable validated templates held by this
-// Firecracker worker. In single-template legacy mode, ID is empty and the
-// caller binds the single entry to its configured default template ID.
+// TemplateCatalog reports the current validated templates held by this
+// Firecracker worker. The legacy entry has an empty ID, which the caller binds
+// to its configured default template ID.
 func (f *Firecracker) TemplateCatalog() []TemplateMetadata {
-	if len(f.templates) > 0 {
-		out := make([]TemplateMetadata, 0, len(f.templateOrder))
-		for _, id := range f.templateOrder {
-			entry := f.templates[id]
-			out = append(out, TemplateMetadata{
-				ID:             entry.id,
-				ManifestSHA256: entry.identity,
-				Profile:        imagespec.Profile{CPUCount: entry.manifest.VCPUs, MemoryMB: entry.manifest.MemMiB, DiskSizeMB: entry.manifest.DiskSizeMB},
-				Launch:         entry.appManifest.Launch,
-				Manifest:       entry.manifest,
-			})
+	f.tplMu.RLock()
+	defer f.tplMu.RUnlock()
+	legacy := f.validatedTemplate.Validate() == nil && len(f.w.config.Templates) == 0
+	count := len(f.templateOrder) + len(f.dynamicTemplates)
+	if legacy {
+		count++
+	}
+	if count == 0 {
+		return nil
+	}
+	out := make([]TemplateMetadata, 0, count)
+	if legacy {
+		identity := f.validatedIdentity
+		if identity == "" {
+			identity, _ = f.validatedTemplate.Identity()
 		}
-		return out
+		out = append(out, fcTemplateMetadata(fcValidatedTemplate{
+			identity: identity, manifest: f.validatedTemplate, appManifest: f.w.templateManifest,
+		}))
 	}
-	if f.validatedTemplate.Validate() != nil {
-		return nil
+	for _, id := range f.templateOrder {
+		out = append(out, fcTemplateMetadata(f.templates[id]))
 	}
-	id := f.validatedIdentity
-	if id == "" {
-		id, _ = f.validatedTemplate.Identity()
+	if len(f.dynamicTemplates) != 0 {
+		for _, entry := range f.dynamicTemplates {
+			out = append(out, fcTemplateMetadata(entry))
+		}
+		slices.SortFunc(out, func(a, b TemplateMetadata) int { return strings.Compare(a.ID, b.ID) })
 	}
-	if id == "" {
-		return nil
-	}
-	return []TemplateMetadata{{
-		ManifestSHA256: id,
-		Profile:        imagespec.Profile{CPUCount: f.validatedTemplate.VCPUs, MemoryMB: f.validatedTemplate.MemMiB, DiskSizeMB: f.validatedTemplate.DiskSizeMB},
-		Launch:         f.w.templateManifest.Launch,
-		Manifest:       f.validatedTemplate,
-	}}
+	return out
 }
 
 func (f *Firecracker) validateInstance(i core.Instance) error {
-	if len(f.templates) == 0 {
-		return f.w.validateInstance(i)
-	}
-	tpl, ok := f.templates[i.TemplateID]
+	tpl, ok := f.registeredTemplate(i.TemplateID)
+	return f.validateTemplateInstance(i, tpl, ok)
+}
+
+func (f *Firecracker) validateTemplateInstance(i core.Instance, tpl fcValidatedTemplate, ok bool) error {
 	if !ok {
+		if len(f.w.config.Templates) == 0 {
+			return f.w.validateInstance(i)
+		}
 		return errors.New("unknown Firecracker template")
 	}
 	if !identifier.MatchString(i.ID) || core.ValidateStorageMode(i.StorageMode, i.StorageBindingID) != nil || (i.StorageMode != "none" && !identifier.MatchString(i.StorageBindingID)) || core.ValidateGuestPortMappings(i.Ports) != nil || len(i.AccessToken) < 32 || strings.ContainsAny(i.AccessToken, "\r\n\x00") || i.CPUCount != tpl.manifest.VCPUs || i.MemoryMB != tpl.manifest.MemMiB || i.DiskSizeMB != tpl.manifest.DiskSizeMB {
@@ -173,14 +204,13 @@ func (f *Firecracker) validateSuspension(ctx context.Context, i core.Instance) e
 }
 
 func (f *Firecracker) appManifestFor(templateID string) (imagespec.Manifest, error) {
-	if len(f.templates) > 0 {
-		tpl, ok := f.templates[templateID]
-		if !ok {
-			return imagespec.Manifest{}, errors.New("unknown Firecracker template")
-		}
+	if tpl, ok := f.registeredTemplate(templateID); ok {
 		return tpl.appManifest, nil
 	}
-	return f.w.templateManifest, nil
+	if len(f.w.config.Templates) == 0 {
+		return f.w.templateManifest, nil
+	}
+	return imagespec.Manifest{}, errors.New("unknown Firecracker template")
 }
 
 func (f *Firecracker) ProveApplication(ctx context.Context, i core.Instance) error {
@@ -601,6 +631,75 @@ func (f *Firecracker) releaseNetworkIndex(id string, index int) {
 	}
 }
 
+// ReserveBuildSlots partitions a local controller's jail before it starts
+// admitting work. An old assignment must be drained, never silently reused.
+func (f *Firecracker) ReserveBuildSlots(first, last int) error {
+	f.netMu.Lock()
+	defer f.netMu.Unlock()
+	if first <= 1 || last < first || last > f.maxSlots {
+		return errors.New("template build slots exceed Firecracker jail capacity")
+	}
+	if err := f.scanNetworksLocked(filepath.Dir(f.netPath(""))); err != nil {
+		return err
+	}
+	for slot := range f.netUsed {
+		if slot >= first && slot <= last {
+			return errors.New("template build slots overlap an existing sandbox")
+		}
+	}
+	f.maxSlots = first - 1
+	f.buildSlotMin, f.buildSlotMax = first, last
+	return nil
+}
+
+func (f *Firecracker) isReservedBuilderEntry(id string, slot int) bool {
+	return f.buildSlotMin > 0 && slot >= f.buildSlotMin && slot <= f.buildSlotMax && fctemplate.IsBuilderVMID(id)
+}
+
+// ReapOrphanedBuildVMs runs once, before sandbox inventory. A standalone
+// builder may still be using the jail, so never infer abandonment from ID alone.
+func (f *Firecracker) ReapOrphanedBuildVMs(ctx context.Context) error {
+	driver, ok := f.driver.(fcCustodyDriver)
+	if f.buildSlotMin == 0 || !ok {
+		return nil
+	}
+	entries, err := driver.ListEntries(ctx)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if f.isReservedBuilderEntry(entry.ID, entry.Slot) {
+			if err := f.reapBuildVM(ctx, driver, entry); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (f *Firecracker) reapBuildVM(ctx context.Context, driver fcSlotKiller, entry firecracker.ListEntry) error {
+	cfg := f.w.config
+	lease, err := os.OpenFile(filepath.Join(cfg.Home, "networks.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer lease.Close()
+	// ReserveBuildSlots already excluded durable sandbox assignments. Use
+	// the builder's byte-range lock to distinguish a live lease from I/O errors.
+	if acquired, err := firecracker.TryNetworkSlot(lease, entry.Slot); err != nil || !acquired {
+		return err
+	}
+	if err := driver.KillSlot(ctx, entry.ID, entry.Slot); err != nil {
+		return err
+	}
+	if cfg.Helper != "" {
+		if err := f.downNetwork(ctx, entry.ID, entry.Slot); err != nil {
+			return err
+		}
+	}
+	return os.RemoveAll(filepath.Join(cfg.Home, "snapshots", entry.ID))
+}
+
 // reserveNetwork persists one unused index under the node-wide lock. An
 // uncertain helper result after this point still requires net-down cleanup.
 func (f *Firecracker) reserveNetwork(id string) (fcNetwork, error) {
@@ -630,22 +729,35 @@ func (f *Firecracker) reserveNetwork(id string) (fcNetwork, error) {
 	if start < 1 || start > maxSlots {
 		start = 1
 	}
-	findFree := func() int {
+	findFree := func() (int, error) {
 		for offset := range maxSlots {
 			idx := ((start - 1 + offset) % maxSlots) + 1
-			if _, taken := f.netUsed[idx]; !taken {
-				return idx
+			if _, taken := f.netUsed[idx]; taken {
+				continue
+			}
+			// A standalone builder may share this jail without sharing our
+			// in-memory network index. Hold the lease through writeNetwork.
+			if ok, err := firecracker.TryNetworkSlot(lock, idx); err != nil {
+				return 0, err
+			} else if ok {
+				return idx, nil
 			}
 		}
-		return 0
+		return 0, nil
 	}
-	n.Index = findFree()
+	n.Index, err = findFree()
+	if err != nil {
+		return n, err
+	}
 	if n.Index == 0 {
 		// Reconcile against disk once in case records were deleted outside Remove.
 		if err = f.scanNetworksLocked(dir); err != nil {
 			return n, err
 		}
-		n.Index = findFree()
+		n.Index, err = findFree()
+		if err != nil {
+			return n, err
+		}
 		if n.Index == 0 {
 			return n, errors.New("Firecracker network indices exhausted")
 		}
@@ -678,6 +790,8 @@ func (f *Firecracker) Restore(ctx context.Context, i core.Instance, s core.Stora
 // the original token stays, no identity rotation happens, and the witness is
 // advanced to running only after a confirmed workload thaw.
 func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage, snap *core.Snapshot, cont *suspensionWitness) (result core.LifecycleResult, err error) {
+	tpl, registered := f.pinTemplate(i.TemplateID)
+	defer f.releaseTemplate(tpl.cache)
 	stage := "validation"
 	owned := false
 	var claim *StartupClaim
@@ -730,10 +844,14 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 			err = &StartupError{cause: err, stage: stage, cleanupComplete: cleanup, nativeStarted: owned}
 		}
 	}()
-	if err = f.validateInstance(i); err != nil {
+	if err = f.validateTemplateInstance(i, tpl, registered); err != nil {
 		return
 	}
 	if err = validateInstanceStorage(i, s); err != nil {
+		return
+	}
+	memBackend, err := f.resolveMemBackend()
+	if err != nil {
 		return
 	}
 	ctx, cancel := f.w.operation(ctx)
@@ -747,18 +865,9 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	var compact *fcHibernationMetadata
 	var base *fcVerifiedBase
 	if snap == nil {
-		if len(f.templates) > 0 {
-			tpl, ok := f.templates[i.TemplateID]
-			if !ok {
-				err = errors.New("unknown Firecracker template")
-				return
-			}
-			source = tpl.cacheDir
-		} else {
-			source = f.Config().TemplateDir
-			if f.template != "" {
-				source = f.template
-			}
+		source = tpl.cacheDir
+		if !registered && source == "" {
+			source = f.w.config.TemplateDir
 		}
 	} else {
 		var id string
@@ -802,6 +911,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 			if err = compact.provePayloads(ctx, source); err != nil {
 				return
 			}
+			defer f.releaseTemplate(f.pinTemplateBase(compact.BaseSnapshotID))
 			base, err = compact.fcSnapshotBase.open(ctx, filepath.Join(filepath.Dir(source), compact.BaseSnapshotID))
 			if err != nil {
 				return
@@ -823,12 +933,27 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 		}
 	}
 	mark("node resources")
-	var diskBytes, diskInodes int64
+	var rootfsBytes, extraBytes, diskInodes int64
 	if f.w.resources.DiskQuotaEnabled() {
-		diskBytes = SandboxDiskDemand(i.DiskSizeMB)
+		rootfsBytes = SandboxDiskDemand(i.DiskSizeMB)
 		diskInodes = f.w.resources.SandboxHostInodeDemand()
+		if compact != nil {
+			// Beyond the normal VM envelope: matDir, snapshot.state, and
+			// snapshot.mem (potentially a full private copy) or its UFFD overlay.
+			memBytes := compact.MemLogicalBytes
+			if compact.usesUFFDOverlay(memBackend) {
+				memBytes = compact.MemPayload.DataBytes
+			}
+			extraBytes = saturatingAdd(memBytes, compact.StateLogicalBytes)
+			diskInodes = saturatingAdd(diskInodes, 3)
+			if compact.Mode == fcHibernationModeDiff {
+				// Both backends retain the compressed parent for the next capture.
+				extraBytes = saturatingAdd(extraBytes, compact.MemPayload.CompressedBytes)
+				diskInodes = saturatingAdd(diskInodes, 1)
+			}
+		}
 	}
-	claim, err = f.w.resources.AcquireWithDisk(ctx, i.ID, f.Config().Home, f.w.resources.StartupCPUDemand(i.CPUCount), int64(i.MemoryMB)<<20, diskBytes, diskInodes)
+	claim, err = f.w.resources.acquireWithDisk(ctx, i.ID, f.Config().Home, f.w.resources.StartupCPUDemand(i.CPUCount), int64(i.MemoryMB)<<20, rootfsBytes, extraBytes, diskInodes)
 	if err != nil {
 		return
 	}
@@ -839,7 +964,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	}
 	mark("native restore")
 	var alive bool
-	_, alive, err = f.driver.Alive(i.ID)
+	alive, err = f.IsRunning(ctx, i)
 	if err != nil {
 		return
 	}
@@ -881,7 +1006,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 			return
 		}
 		dest := fcMaterialization{memDir: matDir, rootfsDir: f.vmDir(i.ID), keepParent: true}
-		if err = compact.materialize(ctx, source, base, dest); err != nil {
+		if err = fcMaterializeRestore(ctx, source, compact, base, dest, memBackend); err != nil {
 			return
 		}
 		if f.w.resources.DiskQuotaEnabled() {
@@ -898,7 +1023,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 		}
 	}
 	input := fcSnapshot{Mem: filepath.Join(memDir, "snapshot.mem"), State: filepath.Join(memDir, "snapshot.state")}
-	if err = f.recordVMOrigin(i, snap, input.Mem, compact); err != nil {
+	if err = f.recordVMOrigin(i, snap, input.Mem, compact, tpl); err != nil {
 		return
 	}
 	mark("vmm restore")
@@ -909,7 +1034,11 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	if placement, err = claim.nativePlacement(); err != nil {
 		return
 	}
-	run, err = f.driver.Restore(ctx, i.ID, input, disk, n, placement)
+	if memBackend == firecracker.MemBackendUffd {
+		run, err = f.restoreWithUFFD(ctx, i.ID, input, disk, n, placement, source, compact, base)
+	} else {
+		run, err = f.driver.Restore(ctx, i.ID, input, disk, n, placement)
+	}
 	if err != nil {
 		return
 	}
@@ -924,15 +1053,20 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	if err = claim.Register(RunIdentity{PID: uint32(run.PID), StartTicks: run.StartTicks, UID: uid}, f.Config().Firecracker); err != nil {
 		return
 	}
+	sw, closeStartupClient := f.w.withStartupKeepAlive()
+	defer closeStartupClient()
 	mark("envd health wait")
 	healthIdentity := i
 	if snap != nil {
 		healthIdentity.AccessToken = snap.AccessToken
 	}
-	if err = f.waitHealth(ctx, healthIdentity); err != nil {
+	healthWait, err := waitHealthWith(ctx, sw, healthIdentity)
+	if err != nil {
 		return
 	}
+	nativeGuestNet := healthWait.guestNetworkCap == "native-v1"
 	mark("envd initialization")
+	var initRes initFreshResult
 	if snap == nil {
 		var brokerInit BrokerInitData
 		if i.Egress.HasBroker() {
@@ -945,12 +1079,27 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 				return
 			}
 		}
-		if err = f.w.initializeFreshWithBroker(ctx, i, brokerInit); err != nil {
+		var guestNet *guestNetworkPayload
+		if nativeGuestNet {
+			if err = validateGuestNetworkInputs(healthIdentity, n); err != nil {
+				return
+			}
+			var payload guestNetworkPayload
+			payload, err = buildGuestNetworkPayload(healthIdentity.Egress, n.Guest, false)
+			if err != nil {
+				return
+			}
+			guestNet = &payload
+		}
+		initRes, err = sw.initializeFreshWithOptions(ctx, i, brokerInit, guestNet)
+		if err != nil {
 			return
 		}
 	}
-	if err = f.bootstrapGuestNetwork(ctx, healthIdentity, n, snap != nil); err != nil {
-		return
+	if snap != nil || !nativeGuestNet || !initRes.guestNetworkApplied {
+		if err = f.bootstrapGuestNetworkWith(ctx, sw, healthIdentity, n, snap != nil, nativeGuestNet); err != nil {
+			return
+		}
 	}
 	if snap != nil {
 		if i.StorageMode != "none" {
@@ -960,13 +1109,13 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 			}
 		}
 		if cont == nil {
-			if err = f.w.expect(ctx, i, http.MethodPost, "/identity/rotate", snap.AccessToken, map[string]string{"accessToken": i.AccessToken}, 204); err != nil {
+			if err = sw.expect(ctx, i, http.MethodPost, "/identity/rotate", snap.AccessToken, map[string]string{"accessToken": i.AccessToken}, 204); err != nil {
 				return
 			}
-			if err = f.w.expect(ctx, i, http.MethodGet, "/files?path=%2Fetc%2Fhostname", snap.AccessToken, nil, 401); err != nil {
+			if err = sw.expect(ctx, i, http.MethodGet, "/files?path=%2Fetc%2Fhostname", snap.AccessToken, nil, 401); err != nil {
 				return
 			}
-			if err = f.w.expect(ctx, i, http.MethodPost, "/identity/rotate", snap.AccessToken, map[string]string{"accessToken": snap.AccessToken}, 401); err != nil {
+			if err = sw.expect(ctx, i, http.MethodPost, "/identity/rotate", snap.AccessToken, map[string]string{"accessToken": snap.AccessToken}, 401); err != nil {
 				return
 			}
 		} else {
@@ -986,11 +1135,11 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 			if err != nil {
 				return
 			}
-			if err = f.w.syncBrokerCA(ctx, i, i.AccessToken, brokerRestore.CAPEM, brokerRestore.EnvVars); err != nil {
+			if err = sw.syncBrokerCA(ctx, i, i.AccessToken, brokerRestore.CAPEM, brokerRestore.EnvVars); err != nil {
 				return
 			}
 		} else if cont == nil && (f.broker != nil || snap.Egress.HasBroker()) {
-			if err = f.w.syncBrokerCA(ctx, i, i.AccessToken, "", nil); err != nil {
+			if err = sw.syncBrokerCA(ctx, i, i.AccessToken, "", nil); err != nil {
 				return
 			}
 		}
@@ -998,7 +1147,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 		// Beyond dispatch, retain execution and custody for reconciliation or
 		// an explicit delete, including ordinary new-identity Full restores.
 		retain = true
-		if err = f.Unfreeze(ctx, i); err != nil {
+		if err = sw.Unfreeze(ctx, i); err != nil {
 			return
 		}
 		if cont != nil {
@@ -1014,37 +1163,38 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 		}
 	} else if i.StorageMode != "none" {
 		mark("storage bootstrap transaction")
-		if err = f.w.transactionStorage(ctx, i, s, passwd); err != nil {
+		if err = sw.transactionStorage(ctx, i, s, passwd); err != nil {
 			return
 		}
 	}
 	mark("envd health")
-	if i.StorageMode == "none" {
-		err = f.w.expect(ctx, i, http.MethodGet, "/files?path=%2Fetc%2Fhostname", i.AccessToken, nil, 200)
+	inlineReady := snap == nil && initRes.initReady && initRes.envdVersion != ""
+	if i.StorageMode != "none" {
+		err = sw.readStorageMarker(ctx, i, s, i.AccessToken)
+	} else if !inlineReady {
+		err = sw.expect(ctx, i, http.MethodGet, "/files?path=%2Fetc%2Fhostname", i.AccessToken, nil, 200)
+	}
+	if err != nil {
+		return
+	}
+	if inlineReady {
+		result.EnvdVersion = initRes.envdVersion
 	} else {
-		err = f.w.readStorageMarker(ctx, i, s, i.AccessToken)
-	}
-	if err != nil {
-		return
-	}
-	var health envdResponse
-	health, err = f.w.expectResponse(ctx, i, http.MethodGet, "/health", i.AccessToken, nil, 204)
-	if err != nil {
-		return
-	}
-	result.EnvdVersion = health.envdVersion
-	if snap == nil {
-		mark("application startup")
-		var manifest imagespec.Manifest
-		if manifest, err = f.appManifestFor(i.TemplateID); err != nil {
+		var health envdResponse
+		health, err = sw.expectResponse(ctx, i, http.MethodGet, "/health", i.AccessToken, nil, 204)
+		if err != nil {
 			return
 		}
-		if err = f.w.startApplicationManifest(ctx, i, manifest); err != nil {
+		result.EnvdVersion = health.envdVersion
+	}
+	if snap == nil {
+		mark("application startup")
+		if err = f.w.startApplicationManifest(ctx, i, tpl.appManifest); err != nil {
 			return
 		}
 	}
 	mark("application readiness")
-	if err = f.ProveApplication(ctx, i); err != nil {
+	if err = f.w.proveApplicationManifest(ctx, i, tpl.appManifest); err != nil {
 		return
 	}
 	mark("host listener readiness")
@@ -1072,16 +1222,8 @@ func processUID(pid int) (uint32, error) {
 	return 0, errors.New("process UID unavailable")
 }
 func (f *Firecracker) waitHealth(ctx context.Context, i core.Instance) error {
-	for {
-		if f.w.expect(ctx, i, http.MethodGet, "/health", i.AccessToken, nil, 204) == nil {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return errors.New("Firecracker envd health deadline expired")
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
+	_, err := waitHealthWith(ctx, f.w, i)
+	return err
 }
 func (f *Firecracker) Unfreeze(ctx context.Context, i core.Instance) error {
 	return f.w.Unfreeze(ctx, i)
@@ -1090,16 +1232,41 @@ func (f *Firecracker) IsRunning(ctx context.Context, i core.Instance) (bool, err
 	if !identifier.MatchString(i.ID) {
 		return false, errors.New("invalid instance ID")
 	}
-	if driver, ok := f.driver.(interface {
-		AliveContext(context.Context, string) (fcRun, bool, error)
-	}); ok {
-		_, alive, err := driver.AliveContext(ctx, i.ID)
-		return alive, err
+	if driver, ok := f.driver.(fcCustodyDriver); ok {
+		s, err := driver.Status(ctx, i.ID)
+		if err != nil {
+			return false, err
+		}
+		if s.Alive && s.UFFD {
+			return f.checkUFFDRun(ctx, driver, i.ID, s.Slot, s.Run, s.Pager)
+		}
+		return s.Alive, nil
 	}
 	_, alive, err := f.driver.Alive(i.ID)
 	return alive, err
 }
 func (f *Firecracker) RunningIDs(ctx context.Context) (map[string]bool, error) {
+	if driver, ok := f.driver.(fcCustodyDriver); ok {
+		entries, err := driver.ListEntries(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out := make(map[string]bool, len(entries))
+		for _, entry := range entries {
+			if !entry.Alive || f.isReservedBuilderEntry(entry.ID, entry.Slot) {
+				continue
+			}
+			if entry.UFFD {
+				alive, e := f.checkUFFDRun(ctx, driver, entry.ID, entry.Slot, entry.Run, entry.Pager)
+				if !alive {
+					err = errors.Join(err, e)
+					continue
+				}
+			}
+			out[entry.ID] = true
+		}
+		return out, err
+	}
 	ids, e := f.driver.List()
 	out := make(map[string]bool, len(ids))
 	for _, id := range ids {
@@ -1107,7 +1274,7 @@ func (f *Firecracker) RunningIDs(ctx context.Context) (map[string]bool, error) {
 	}
 	return out, e
 }
-func (f *Firecracker) Remove(ctx context.Context, i core.Instance) error {
+func (f *Firecracker) Remove(ctx context.Context, i core.Instance) (err error) {
 	if !identifier.MatchString(i.ID) {
 		return errors.New("invalid instance ID")
 	}
@@ -1131,6 +1298,9 @@ func (f *Firecracker) Remove(ctx context.Context, i core.Instance) error {
 	if killErr != nil {
 		return killErr
 	}
+	if uffdErr := f.closeUFFD(i.ID); uffdErr != nil {
+		defer func() { err = errors.Join(err, uffdErr) }()
+	}
 	if err := os.RemoveAll(f.materializedSnapshotDir(i.ID)); err != nil {
 		return err
 	}
@@ -1151,6 +1321,7 @@ func (f *Firecracker) Remove(ctx context.Context, i core.Instance) error {
 	if err := os.RemoveAll(f.vmDir(i.ID)); err != nil {
 		return err
 	}
+	f.reapTemplateBackings()
 	return f.w.resources.ConfirmAbsent(i.ID, f.Config().Home)
 }
 func (f *Firecracker) ProveInstance(ctx context.Context, i core.Instance, s core.Storage) error {

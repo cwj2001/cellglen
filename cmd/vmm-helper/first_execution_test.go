@@ -10,8 +10,15 @@ import (
 )
 
 func TestRootFirstExecutionRefusesCeilingNarrowedAfterSpawn(t *testing.T) {
-	for _, mode := range []string{"cold", "load"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, backend, path string
+	}{
+		{"cold", "cold", "", ""},
+		{"file", "load", "File", "/restore/snapshot.mem"},
+		{"uffd", "load", "Uffd", "/run/uffd.sock"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mode := tc.mode
 			source := networkConfig()
 			source.Egress.Mode = egress.Allowlist
 			source.Egress.Rules = []egress.Rule{endpointRule("203.0.113.8", 443)}
@@ -24,8 +31,7 @@ func TestRootFirstExecutionRefusesCeilingNarrowedAfterSpawn(t *testing.T) {
 			slot := state{ID: "owned", Index: 1, Policy: &input.Policy, Restore: mode == "load", SpawnConfiguration: firecracker.SpawnConfiguration{VCPUs: 2, MemoryMiB: 96, BootArgs: "console=ttyS0"}}
 			startPath := "/actions"
 			if mode == "load" {
-				slot.SnapshotID = "root-recorded-capture"
-				slot.SpawnConfiguration = firecracker.SpawnConfiguration{}
+				slot.recordSpawn(spawnSpec{Snapshot: "root-recorded-capture", UFFD: tc.backend == "Uffd"}, firecracker.RunIdentity{PID: 123})
 				startPath = "/snapshot/load"
 			}
 			target := source
@@ -60,14 +66,25 @@ func TestRootFirstExecutionRefusesCeilingNarrowedAfterSpawn(t *testing.T) {
 					if !ok || value["snapshot_path"] != "/restore/snapshot.state" || value["resume_vm"] != true || value["enable_diff_snapshots"] != true {
 						t.Fatalf("snapshot load = %v; want captured jail state path, resume, and diff snapshots", body)
 					}
+					backend, ok := value["mem_backend"].(map[string]string)
+					if !ok || backend["backend_type"] != tc.backend || backend["backend_path"] != tc.path {
+						t.Fatalf("wrong RAM backend: %v", value["mem_backend"])
+					}
 				}
 				return nil
 			}
 			if err := executeFirstGuest(context.Background(), source, slot, mode, inventory, api); err != nil || !booted {
 				t.Fatalf("root did not perform first execution: paths=%v err=%v", paths, err)
 			}
-			slot.ExecutionStarted = true
 			count := len(paths)
+			if mode == "cold" {
+				slot.UFFD = true
+				if err := executeFirstGuest(t.Context(), source, slot, mode, inventory, api); err == nil || len(paths) != count {
+					t.Fatal("cold boot accepted a UFFD custody record")
+				}
+				slot.UFFD = false
+			}
+			slot.ExecutionStarted = true
 			if err := executeFirstGuest(context.Background(), source, slot, mode, inventory, api); err == nil || len(paths) != count {
 				t.Fatal("root boot could repeat first execution")
 			}

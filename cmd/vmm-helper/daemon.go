@@ -422,6 +422,9 @@ func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn) {
 			replyFD, err = entry.auth.dispatchAuditOpen(req.Args, &outBuf)
 			return err
 		}
+		if req.Verb == "spawn" {
+			ctx = context.WithValue(ctx, spawnPeerPIDKey{}, int(cred.Pid))
+		}
 		return entry.auth.dispatchVerb(ctx, int(cred.Gid), req.Verb, req.Args, func() ([]byte, error) {
 			return input, nil
 		}, &outBuf)

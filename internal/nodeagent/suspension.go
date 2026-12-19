@@ -30,6 +30,8 @@ type suspensionRecord struct {
 	SnapshotID      string                  `json:"snapshotID,omitempty"`
 	EnvdObservation core.EnvdObservation    `json:"envdObservation,omitzero"`
 	PreviousKey     string                  `json:"previousKey,omitempty"`
+	AutoPaused      bool                    `json:"autoPaused,omitempty"`
+	RetainUntil     time.Time               `json:"retainUntil,omitzero"`
 }
 
 func validSuspensionOperationID(id string) bool {
@@ -94,8 +96,12 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 		return refused("closed")
 	}
 	i, phase, err := a.journal.instance(q.ID)
+	autoPause := q.expiry && (q.Operation == "hibernate" || q.Operation == "pause")
 	if errors.Is(err, sql.ErrNoRows) || phase == "removed" || phase == "cancelled" {
 		a.mu.Unlock()
+		if autoPause {
+			return response{}
+		}
 		return refused("not_found")
 	}
 	if err != nil {
@@ -114,7 +120,18 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 		a.mu.Unlock()
 		return refused("storage_binding_missing")
 	}
-	if a.instanceExpired(i) {
+	if autoPause {
+		if !i.AutoPause || phase != "ready" || !a.instanceExpired(i) {
+			a.mu.Unlock()
+			return response{}
+		}
+		settleBy := a.wallTime().Add(a.autoPauseSettlementWindow()).UTC()
+		if !settleBy.After(i.ExpiresAt) {
+			a.mu.Unlock()
+			return pending()
+		}
+		i.ExpiresAt = settleBy
+	} else if a.instanceExpired(i) {
 		a.mu.Unlock()
 		return refused("expired")
 	}
@@ -221,8 +238,20 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 		r.Key, r.Digest, r.Origin = q.Key, digest(q), phase
 		if phase == "ready" {
 			r.FreezeKey = q.Key
+			r.AutoPaused = autoPause
 			r.Remote, r.SnapshotID = nil, ""
 			setSuspensionAuthorityFormat(&r)
+		}
+		// A thaw may run the guest even if its ACK or running proof is lost.
+		// Bound only a new admission, never renew it on replay.
+		r.RetainUntil = time.Time{}
+		settling := autoPause
+		if q.Operation == "resume" && r.AutoPaused {
+			if settleBy := a.wallTime().Add(a.autoPauseSettlementWindow()).UTC(); settleBy.Before(i.ExpiresAt) {
+				r.RetainUntil = i.ExpiresAt.UTC()
+				i.ExpiresAt = settleBy
+				settling = true
+			}
 		}
 		r.Stage = "accepted"
 		r.EnvdObservation = core.EnvdObservation{}
@@ -267,7 +296,7 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 		if _, e = tx.Exec("INSERT INTO operations VALUES(?,?,?,?,?)", q.Key, i.ID, r.Digest, out, "pending"); e != nil {
 			return abort()
 		}
-		if _, e = tx.Exec("UPDATE bindings SET phase='suspension-pending' WHERE id=?", i.ID); e != nil {
+		if markSuspensionPending(tx, i, settling) != nil {
 			return abort()
 		}
 		a.invalidateDataStreamsLocked(i.ID)
@@ -458,6 +487,24 @@ func (a *Agent) finishSuspension(ctx context.Context, q command, i core.Instance
 	}
 	if phase == "running" {
 		bindingPhase = "ready"
+		if !failure && i.AutoPause && i.AutoPauseTimeoutSeconds > 0 {
+			fresh := a.wallTime().Add(time.Duration(i.AutoPauseTimeoutSeconds) * time.Second).UTC()
+			if r.AutoPaused || fresh.After(i.ExpiresAt) {
+				i.ExpiresAt = fresh
+				if err = putSuspensionDeadline(tx, i); err != nil {
+					return pending()
+				}
+			}
+		}
+	} else if q.Operation == "resume" && !r.RetainUntil.IsZero() {
+		// Only a proven rollback reaches a suspended completion. Restore the
+		// original lease, not a new retention window from the time of failure.
+		i.ExpiresAt = r.RetainUntil.UTC()
+		if err = putSuspensionDeadline(tx, i); err != nil {
+			return pending()
+		}
+	} else if r.autoPauseAdmission() && a.retainAutoPause(tx, &i) != nil {
+		return pending()
 	}
 	out := suspensionResponse(i, bindingPhase)
 	if failure {
@@ -576,7 +623,7 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 	if r.Stage == "hibernated" {
 		s, ok := a.suspensionSnapshot(r, i)
 		if ok && a.proveCheckpointArtifact(ctx, s) && a.proveSuspensionAbsent(ctx, i) {
-			return a.finishSuspension(ctx, q, i, r, "hibernated", false)
+			return a.finishSuspension(ctx, q, i, r, "hibernated", q.Operation == "resume")
 		}
 		return unknown()
 	}
@@ -777,9 +824,9 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 
 // handlePreCaptureHibernateRefusal cleanly unwinds a hibernate attempt when
 // CaptureSuspended proves refusal before any snapshot artifact was created
-// (for example, insufficient disk/cache budget). The sandbox returns to its
-// prior stable phase (running or paused), the unused snapshot slot is freed,
-// and callers receive a clean NotAccepted (503) refusal instead of 502 unknown.
+// (for example, insufficient disk/cache budget). Explicit requests return to
+// their prior phase with a clean refusal. Expiry keeps the proven resident
+// paused instead of thawing it under a retention lease.
 func (a *Agent) handlePreCaptureHibernateRefusal(ctx context.Context, q command, i core.Instance, r suspensionRecord, backend worker.SuspensionEngine, storage core.Storage, captureErr error) (response, bool) {
 	var startup interface {
 		CleanupComplete() bool
@@ -799,7 +846,8 @@ func (a *Agent) handlePreCaptureHibernateRefusal(ctx context.Context, q command,
 		}
 	}
 	targetPhase, bindingPhase := "paused", "paused"
-	if r.Origin == "ready" {
+	autoPause := r.autoPauseAdmission()
+	if r.Origin == "ready" && !autoPause {
 		// Re-check expiry/cancellation before resuming the paused VM so an
 		// expired or cancelled sandbox is never resumed and abandoned running.
 		a.mu.Lock()
@@ -831,7 +879,7 @@ func (a *Agent) handlePreCaptureHibernateRefusal(ctx context.Context, q command,
 			return response{}, false
 		}
 		targetPhase, bindingPhase = "running", "ready"
-	} else if r.Origin == "paused" {
+	} else if r.Origin == "paused" || autoPause {
 		if err := backend.ProveResidentPaused(ctx, i); err != nil {
 			logSuspensionFailure(ctx, i, q.Key, r.Stage, "pre-capture-paused-proof", err)
 			return response{}, false
@@ -885,12 +933,18 @@ func (a *Agent) handlePreCaptureHibernateRefusal(ctx context.Context, q command,
 	if err = putSuspension(tx, i.ID, next); err != nil {
 		return response{}, false
 	}
+	if autoPause && a.retainAutoPause(tx, &i) != nil {
+		return response{}, false
+	}
 	instOut := suspensionResponse(i, bindingPhase)
 	instRaw, _ := json.Marshal(instOut.Instance)
 	if _, err = tx.Exec("UPDATE bindings SET payload=?,phase=? WHERE id=?", instRaw, bindingPhase, i.ID); err != nil {
 		return response{}, false
 	}
 	out := response{Code: code, CleanupConfirmed: true}
+	if autoPause {
+		out = instOut
+	}
 	outRaw, _ := json.Marshal(out)
 	if _, err = tx.Exec("UPDATE operations SET result=?,phase='done' WHERE key=? AND digest=? AND phase='pending'", outRaw, q.Key, digest(q)); err != nil {
 		return response{}, false

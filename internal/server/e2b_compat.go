@@ -312,19 +312,12 @@ func (s *sandboxGateway) e2bDeleteTemplateOrSnapshot(w http.ResponseWriter, r *h
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	cat := s.router.templateCatalog(s.cfg.TemplateID)
-	for _, entry := range cat.Templates {
-		if entry.TemplateID == id {
-			reject(w, http.StatusNotImplemented, "static node templates cannot be deleted via API")
-			return
-		}
-	}
-	reject(w, http.StatusNotFound, "template or snapshot not found")
+	s.deleteTemplateV3(w, r)
 }
 
-// restoreFromE2BCreate handles E2B Sandbox.create(snapshotId) via POST /v2/sandboxes.
+// restoreFromE2BCreate handles E2B Sandbox.create(snapshotId) on both create routes.
 func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Request, snapshotID string, request createRequest) {
-	if (request.AutoPause != nil && *request.AutoPause) || len(request.IAM) > 0 || len(request.MCP) > 0 || len(request.AutoPauseMemory) > 0 || autoResumeUnsupported(request.AutoResume) {
+	if len(request.IAM) > 0 || len(request.MCP) > 0 || len(request.AutoPauseMemory) > 0 || autoResumeUnsupported(request.AutoResume) {
 		reject(w, 400, "IAM, MCP and pause/resume overrides are not supported")
 		return
 	}
@@ -352,6 +345,7 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 		reject(w, 503, "sandbox identity unavailable")
 		return
 	}
+	command.AutoPause = request.AutoPause != nil && *request.AutoPause
 	command.TemplateID = ""
 	command.StorageMode = storageMode
 	command.StorageBindingID = bindingID
@@ -594,11 +588,20 @@ func (s *sandboxGateway) e2bMetrics(w http.ResponseWriter, r *http.Request) {
 
 // e2bTemplates implements E2B v2.55.0 GET /v2/templates -> 200 Template[].
 func (s *sandboxGateway) e2bTemplates(w http.ResponseWriter, r *http.Request) {
-	cat := s.router.templateCatalog(s.cfg.TemplateID)
-	now := time.Now().UTC().Format(time.RFC3339)
-	out := make([]map[string]any, 0, len(cat.Templates))
-	for _, entry := range cat.Templates {
-		buildID := entry.ManifestSHA256
+	catalog, builds, err := s.visibleTemplates(r.Context(), true)
+	if err != nil && (len(catalog.Templates) == 0 || r.URL.Path == "/v3/templates") {
+		templateBuildError(w, err)
+		return
+	}
+	now := time.Now().UTC()
+	out := make([]map[string]any, 0, len(catalog.Templates))
+	for _, entry := range catalog.Templates {
+		buildID, alias := entry.ManifestSHA256, entry.TemplateID
+		created, updated := now, now
+		if build, ok := builds[entry.TemplateID]; ok && build.ManifestSHA256 == entry.ManifestSHA256 {
+			buildID, alias = build.BuildID, build.Spec.Alias
+			created, updated = build.CreatedAt, build.UpdatedAt
+		}
 		if buildID == "" {
 			buildID = entry.TemplateID
 		}
@@ -609,10 +612,11 @@ func (s *sandboxGateway) e2bTemplates(w http.ResponseWriter, r *http.Request) {
 			"memoryMB":      entry.MemoryMB,
 			"diskSizeMB":    entry.DiskSizeMB,
 			"public":        true,
-			"aliases":       []string{entry.TemplateID},
-			"names":         []string{entry.TemplateID},
-			"createdAt":     now,
-			"updatedAt":     now,
+			"aliases":       []string{alias},
+			"names":         []string{alias},
+			"readyNodes":    entry.ReadyNodes,
+			"createdAt":     created.Format(time.RFC3339),
+			"updatedAt":     updated.Format(time.RFC3339),
 			"createdBy":     nil,
 			"lastSpawnedAt": nil,
 			"spawnCount":    0,
@@ -642,12 +646,19 @@ func (s *sandboxGateway) e2bTemplateAlias(w http.ResponseWriter, r *http.Request
 		reject(w, http.StatusNotFound, "template not found")
 		return
 	}
-	cat := s.router.templateCatalog(s.cfg.TemplateID)
-	for _, entry := range cat.Templates {
+	catalog, builds, err := s.visibleTemplates(r.Context(), true)
+	if rec := builds[alias]; rec != nil {
+		alias = rec.Spec.TemplateID
+	}
+	for _, entry := range catalog.Templates {
 		if entry.TemplateID == alias {
-			writeJSON(w, http.StatusOK, map[string]any{"templateID": entry.TemplateID, "public": true})
+			writeJSON(w, http.StatusOK, map[string]any{"templateID": entry.TemplateID, "public": true, "readyNodes": entry.ReadyNodes})
 			return
 		}
+	}
+	if err != nil {
+		templateBuildError(w, err)
+		return
 	}
 	reject(w, http.StatusNotFound, "template not found")
 }

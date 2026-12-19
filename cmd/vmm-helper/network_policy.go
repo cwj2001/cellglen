@@ -710,6 +710,10 @@ func validateDomainSetObject(
 		}
 		return nil
 	}
+	return validateDomainSetElements(spec, allowedByAddr, readSet, clock)
+}
+
+func validateDomainSetElements(spec egress.DomainSetSpec, allowedByAddr map[netip.Addr]domainLeaseBound, readSet egressdns.SetElementReader, clock func() time.Time) error {
 	readAt := clock()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -990,7 +994,33 @@ func partitionNamespaceRuleset(data []byte) (egressInet, egressARP, vmmInet []by
 	return egressInet, egressARP, vmmInet, nil
 }
 
+const (
+	digestFormatCLI     = "cli"
+	digestFormatNetlink = "netlink"
+)
+
+func netlinkDigestFormat(format string) (bool, error) {
+	switch format {
+	case "", digestFormatCLI: // Legacy slots used the CLI JSON projection.
+		return false, nil
+	case digestFormatNetlink:
+		return true, nil
+	default:
+		return false, fmt.Errorf("unknown enforcement digest format %q", format)
+	}
+}
+
 func (h *authority) enforcementDigest(s state) (string, error) {
+	native, err := netlinkDigestFormat(s.EnforcementDigestFormat)
+	if err != nil {
+		return "", err
+	}
+	if h.netOps != nil && h.netOps.computeDigest != nil {
+		return h.netOps.computeDigest(s, native)
+	}
+	if native {
+		return h.enforcementDigestNetlink(s)
+	}
 	sum := sha256.New()
 	if err := inNetworkNamespace(namespace(s.Index), func() error {
 		rulesetRaw, err := observeRawRuleset()
@@ -1105,14 +1135,14 @@ func (h *authority) inspectNetworkWithInventory(s state) ([]netip.Addr, egress.R
 	if s.Policy == nil || s.Receipt.Validate() != nil || s.Receipt.PolicyDigest != s.Policy.Digest {
 		return nil, egress.RulesetPlan{}, errors.New("network policy receipt missing or incompatible")
 	}
-	dev, ino, err := namespaceIdentity(s.Index)
+	dev, ino, err := h.netnsIdentity(s.Index)
 	if err != nil {
 		return nil, egress.RulesetPlan{}, err
 	}
 	if dev != s.Receipt.NamespaceDevice || ino != s.Receipt.NamespaceInode {
 		return nil, egress.RulesetPlan{}, errors.New("network namespace identity mismatch")
 	}
-	inventory, err := h.hostAddresses()
+	inventory, err := h.listHostAddresses()
 	if err != nil {
 		return nil, egress.RulesetPlan{}, err
 	}
@@ -1125,7 +1155,7 @@ func (h *authority) inspectNetworkWithInventory(s state) ([]netip.Addr, egress.R
 		return nil, egress.RulesetPlan{}, err
 	}
 	if observed != s.Receipt.EnforcementDigest {
-		return nil, egress.RulesetPlan{}, errors.New("installed network policy mismatch")
+		return nil, egress.RulesetPlan{}, errNFTMismatch
 	}
 	return inventory, plan, nil
 }
@@ -1137,10 +1167,12 @@ func helperFlagAllowed(verb, name string) bool {
 	switch verb {
 	case "net-up":
 		return name == "id" || name == "slot" || name == "guest-port" || name == "host-port"
-	case "net-plan", "net-update", "net-inspect", "net-audit", "net-audit-open", "net-audit-rules", "audit-counters", "net-dns", "kill", "clean", "net-down", "status":
+	case "net-plan", "net-update", "net-inspect", "net-audit", "net-audit-open", "net-audit-rules", "audit-counters", "net-dns", "clean", "net-down", "status":
 		return name == "id" || name == "slot"
+	case "kill":
+		return name == "id" || name == "slot" || name == "pid" || name == "start-ticks"
 	case "spawn":
-		return name == "id" || name == "slot" || name == "snapshot" || name == "group"
+		return name == "id" || name == "slot" || name == "snapshot" || name == "group" || name == "uffd"
 	case "boot":
 		return name == "id" || name == "slot" || name == "mode"
 	case "adopt":

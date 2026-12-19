@@ -3,6 +3,8 @@ package cli
 import (
 	"io"
 	"strings"
+
+	"github.com/cwj2001/cellglen/internal/fctemplate"
 )
 
 const help = `Usage: cellglen <command> [flags]
@@ -65,7 +67,7 @@ Global flags (--config, --profile, -o) may appear before or after COMMAND (alway
 Default output is 'raw' for 'exec run', 'exec attach', and 'diagnostics metrics' unless -o is set.
 `
 
-const upPrimaryHelp = `Usage: cellglen up [OPTIONS]
+var upPrimaryHelp = `Usage: cellglen up [OPTIONS]
 
 Bootstrap a single-host local CellGlen deployment end-to-end in 6 idempotent steps:
   1. artifacts fetch  (root)   Download and SHA-256 verify Firecracker + guest kernel
@@ -82,7 +84,7 @@ the service user.
 Options:
   --dir ABS_DIR          Deployment directory (default: ~<user>/cellglen-local)
   --user USERNAME        Non-root service user (default: $SUDO_USER or current user)
-  --preset NAME          Template preset: base | python | node (default: base)
+  --preset NAME          Template preset: ` + strings.Join(fctemplate.PresetNames(), " | ") + ` (default: base)
   --listen HOST:PORT     HTTPS listen address (default: 127.0.0.1:8443)
   --enable-disk-quota    Enable physical disk byte & inode quota
   --with-s3fs            Include s3fs-fuse in the built guest template (default: off)
@@ -451,7 +453,15 @@ Examples:
   cellglen service logs -n 50 -f
 `
 
-const templatePrimaryHelp = `Usage: cellglen template SUBCOMMAND [OPTIONS]
+var templatePresetHelp = func() string {
+	var options []string
+	for _, p := range fctemplate.Presets() {
+		options = append(options, p.Name+" ("+p.BaseImage+")")
+	}
+	return strings.Join(options, " | ")
+}()
+
+var templatePrimaryHelp = `Usage: cellglen template SUBCOMMAND [OPTIONS]
 
 Build and list Firecracker VM templates.
 
@@ -461,13 +471,13 @@ Subcommands:
 
 Options (build):
   --out ABS_DIR        New template output directory (required)
-  --preset NAME        Built-in recipe preset: base (alpine:3.23) | python (python:3.12-alpine) | node (node:22-alpine)
+  --preset NAME        Built-in recipe preset: ` + templatePresetHelp + `
   --id ID              Logical template identifier (default: preset name, or base)
   --image IMAGE        Custom base OCI/Docker container image (conflicts with --preset)
   --with-s3fs          Compile and install s3fs-fuse inside the guest for S3 /dataset bindings (default: off)
   --vcpus N            Template vCPUs 1..32 (default: 1)
-  --memory N           Template memory MiB 128..1048576 (default: 512)
-  --disk-size-mib N    Raw rootfs size MiB (default: 1024)
+  --memory N           Template memory MiB 128..1048576 (default: 512; code-interpreter: 1024)
+  --disk-size-mib N    Raw rootfs size MiB (default: 1024; code-interpreter: 2048)
   --dry-run            Validate inputs and print build plan without executing
 
 Examples:
@@ -485,7 +495,7 @@ Create, inspect, and manage sandbox lifecycles. Access handles returned by
 create/connect/resume are cached privately (0600) for 'exec' and 'file'.
 
 Subcommands:
-  sandbox create    [--template ID] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME]
+  sandbox create    [--template ID] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME] [--auto-pause]
   sandbox list      [--state STATES] [--filter-template ID] [--limit N] [--order asc|desc] [--next-token TOKEN]
   sandbox get       ID
   sandbox connect   ID [--seconds N]
@@ -498,7 +508,7 @@ Subcommands:
   sandbox delete      ID
 
 Examples:
-  cellglen sandbox create --storage-mode none
+  cellglen sandbox create --storage-mode none --auto-pause
   cellglen sandbox create --storage-mode none --credential openai
   cellglen sandbox list
   cellglen sandbox delete sbx_01j...
@@ -509,7 +519,7 @@ Run 'cellglen sandbox --help-advanced' for --request-file, --receipt, create-int
 const sandboxAdvancedHelp = `Usage: cellglen sandbox SUBCOMMAND [OPTIONS]
 
 All sandbox subcommands (including protocol-level create-intent and receipts):
-  sandbox create [--template ID] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME] [--request-file FILE] [--receipt NEW_FILE]
+  sandbox create [--template ID] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME] [--auto-pause] [--request-file FILE] [--receipt NEW_FILE]
   sandbox create-intent --request-file FILE [--receipt NEW_FILE]
   sandbox intent-get --request-file FILE | --descriptor DESCRIPTOR
   sandbox list [--limit N] [--next-token TOKEN] [--order asc|desc] [--state STATES] [--filter-template ID]

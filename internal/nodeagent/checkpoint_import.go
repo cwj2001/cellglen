@@ -104,8 +104,17 @@ func pendingCheckpointTarget(a *Agent, id string) response {
 }
 func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backend checkpointBackend) (out response) {
 	request := q.Create
-	if request == nil || !a.acceptsID(request.ID, false) || (request.TemplateID != "" && !a.templateReady(request.TemplateID)) || request.TimeoutSeconds < 1 || request.TimeoutSeconds > 86400 || request.OperationID == "" {
+	if request == nil || !a.acceptsID(request.ID, false) || request.TimeoutSeconds < 1 || request.TimeoutSeconds > 86400 || request.OperationID == "" {
 		return refused("invalid_request")
+	}
+	// The permission applies to this RPC only. Neither the import digest nor
+	// the inner restore command may depend on today's publication state.
+	admission := request.CheckpointAdmission
+	if admission != "" {
+		original := *request
+		original.CheckpointAdmission = ""
+		request = &original
+		q.Create = request
 	}
 	if request.StorageMode != "" && core.ValidateStorageMode(request.StorageMode, request.StorageBindingID) != nil {
 		return refused("invalid_request")
@@ -177,6 +186,16 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 			a.mu.Unlock()
 			return pendingCheckpointTarget(a, request.ID)
 		}
+		// Absence and the decision to admit share the same lock. Never
+		// inspect the store, download, or reserve a slot for replay alone.
+		if admission == CheckpointReplayOnly {
+			a.mu.Unlock()
+			return refused("not_accepted")
+		}
+		if admission == CheckpointStaticOnly && request.TemplateID != "" && !a.staticTemplates[request.TemplateID] {
+			a.mu.Unlock()
+			return refused("template_manifest_mismatch")
+		}
 	}
 	if lookupErr == nil {
 		var savedDigest string
@@ -200,6 +219,10 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 			a.mu.Unlock()
 			return refused("instance_cancelled")
 		}
+	}
+	if request.TemplateID != "" && !a.templateReady(request.TemplateID) {
+		a.mu.Unlock()
+		return refused("invalid_request")
 	}
 	if lookupErr != nil && a.egressAdmissionFence != "" {
 		reason := a.egressAdmissionFence
@@ -242,12 +265,15 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 	if !a.allowsGuestPorts(descriptor.GuestPorts) {
 		return refused("checkpoint_incompatible")
 	}
-	if backend.CheckpointCompatible(descriptor.Runtime) != nil {
-		return refused("checkpoint_incompatible")
-	}
 	selectedTemplate := request.TemplateID
 	if selectedTemplate == "" {
 		selectedTemplate = descriptor.TemplateID
+		if lookupErr != nil && admission == CheckpointStaticOnly && !a.staticTemplates[selectedTemplate] {
+			return refused("template_manifest_mismatch")
+		}
+	}
+	if a.checkpointCompatibleForTemplate(backend, selectedTemplate, descriptor.Runtime) != nil {
+		return refused("checkpoint_incompatible")
 	}
 	localBaseDir := resolveLocalIncrementalBase(ctx, backend, descriptor, selectedTemplate)
 	parent := filepath.Join(a.cfg.StateDir, "checkpoint-downloads")
@@ -315,6 +341,9 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 	}
 	binding, ok := a.selectedStorage(bundle.Spec.StorageMode, bundle.Spec.StorageBindingID)
 	tpl, ready := a.templateInfo(selectedTemplate)
+	if request.TemplateManifestSHA256 != "" && tpl.ManifestSHA256 != request.TemplateManifestSHA256 {
+		return refused("template_manifest_mismatch")
+	}
 	if !ready || !tpl.Ready {
 		return refused("template_unavailable")
 	}
@@ -408,7 +437,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		if record.Snapshot.CreatedAt.IsZero() {
 			return refused("checkpoint_corrupt")
 		}
-		if a.acceptCheckpointImport(record, operationDigest) != nil {
+		if a.acceptCheckpointImport(record, operationDigest, tpl) != nil {
 			return pendingCheckpointTarget(a, request.ID)
 		}
 	}
@@ -475,9 +504,12 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 	releaseImport()
 	return runImportedRestore()
 }
-func (a *Agent) acceptCheckpointImport(record checkpointImport, digest string) error {
+func (a *Agent) acceptCheckpointImport(record checkpointImport, digest string, selected TemplateInfo) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if current, ok := a.templateInfo(record.Spec.TemplateID); !ok || !current.Equal(selected) {
+		return errors.New("checkpoint template changed during download")
+	}
 	if a.closed || a.egressAdmissionFence != "" || a.snapshotCount >= a.policy.MaxSnapshots {
 		return errors.New("checkpoint admission unavailable")
 	}

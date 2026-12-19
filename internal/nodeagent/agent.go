@@ -10,13 +10,16 @@ import (
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/managementjson"
+	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/worker"
+	"golang.org/x/sync/singleflight"
 	"io"
 	"net/http"
 	"net/http/httputil"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -35,6 +38,7 @@ type Agent struct {
 	active                       map[string]bool
 	restoreRefs                  map[string]int
 	dataStreams                  map[string]*dataStreamGroup
+	wakeGroup                    singleflight.Group
 	closed                       bool
 	wg                           sync.WaitGroup
 	server                       *http.Server
@@ -47,6 +51,7 @@ type Agent struct {
 	policy                       NodePolicy
 	lifeCtx                      context.Context
 	wallNow                      func() time.Time
+	wallClock                    atomic.Pointer[func() time.Time]
 	nativeHomeIdentity           string
 	routeTag                     string
 	instanceCount, snapshotCount int
@@ -61,12 +66,21 @@ type Agent struct {
 	egressBroker                 *egressBrokerRuntime
 	// Positive verification fingerprints only, bounded by cfg.MaxInstances and
 	// guarded by mu. Every lookup still reads current authority and private bytes.
-	observationProofs map[string][32]byte
-	infoEnvelope      placementEnvelope
-	templates         map[string]TemplateInfo
-	templateList      []TemplateInfo
-	hasCatalog        bool
-	catalogEpoch      string
+	observationProofs      map[string][32]byte
+	infoEnvelope           placementEnvelope
+	templateStore          templatebuild.ArtifactStore
+	templateCacheID        string
+	templateCtx            context.Context
+	stopTemplates          context.CancelFunc
+	templateMu             sync.Mutex // Serializes cache publication/removal; acquired before mu.
+	templates              map[string]TemplateInfo
+	templateList           []TemplateInfo
+	catalogSnap            atomic.Pointer[agentTemplateCatalog]
+	hasCatalog             bool // Immutable after construction; legacy readers do not hold mu.
+	staticTemplates        map[string]bool
+	dynamicTemplateDirs    map[string]templateRegistration
+	catalogEpoch           string
+	catalogRevision        uint64
 	terminalSeen           map[string]time.Time
 	terminalRetention      time.Duration
 	terminalCursor         string
@@ -110,6 +124,20 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (*
 	if err != nil {
 		return nil, err
 	}
+	var templateStore templatebuild.ArtifactStore
+	if c.TemplateStore != nil {
+		if err = validateTemplateCacheDir(c, c.TemplateCacheDir, true); err != nil {
+			return nil, err
+		}
+		if err = protectedDir(c.TemplateCacheDir); err != nil {
+			return nil, errors.New("nodeagent templateCacheDir requires an owned private directory")
+		}
+		templateStore, err = templatebuild.OpenStore(*c.TemplateStore)
+		if err != nil {
+			return nil, errors.New("cannot initialize private template store")
+		}
+		hasCatalog = true
+	}
 	var t *http.Transport
 	if !local {
 		t, err = transport(c.TLS, c.ID, c.ControllerIdentity)
@@ -140,9 +168,16 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (*
 	}
 	a := &Agent{cfg: c, engine: e, resources: r, journal: j, storageBindings: bindings, active: make(map[string]bool), restoreRefs: make(map[string]int), heartbeatTransport: t, guestTransport: newGuestTransport(c.MaxConcurrentGuestRequests), templates: templates, templateList: templateList, hasCatalog: hasCatalog}
 	a.directPeer, _ = e.(worker.DirectPeerEngine)
+	a.templateStore = templateStore
+	a.catalogRevision = 1
 	if hasCatalog {
 		a.catalogEpoch = newPlacementEpoch()
 	}
+	a.staticTemplates = make(map[string]bool, len(templates))
+	for id := range templates {
+		a.staticTemplates[id] = true
+	}
+	a.dynamicTemplateDirs = make(map[string]templateRegistration)
 	a.guestTransport.DialContext = guestproxy.StreamDialContext(a.guestTransport.DialContext)
 	a.diagnosticCursorKey = randomID()
 	a.diagnosticSlots = make(chan struct{}, 16)
@@ -175,9 +210,20 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (*
 			}
 		}
 	}
+	if err = a.restoreTemplates(startup); err != nil {
+		j.close()
+		if t != nil {
+			t.CloseIdleConnections()
+		}
+		return nil, err
+	}
+	a.publishTemplateCatalog()
 	ctx, cancel := context.WithCancel(context.Background())
 	a.expiryCancel = cancel
 	a.lifeCtx = ctx
+	if templateStore != nil {
+		a.templateCtx, a.stopTemplates = context.WithCancel(ctx)
+	}
 	if err = a.startEgressBroker(ctx); err != nil {
 		cancel()
 		j.close()
@@ -385,8 +431,12 @@ func (a *Agent) dispatch(ctx context.Context, q command, o *core.ExecutionOwner)
 			return refused("owner_mismatch")
 		}
 	}
+	lifetime := a.lifeCtx
+	if q.Operation == "templateSync" && a.templateCtx != nil {
+		lifetime = a.templateCtx
+	}
 	run, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(a.lifeCtx, cancel)
+	stop := context.AfterFunc(lifetime, cancel)
 	defer stop()
 	defer cancel()
 	return a.execute(run, q)
@@ -402,7 +452,8 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 		http.Error(w, "execution relay denied", 403)
 		return
 	}
-	selection, problem := guestproxy.Inspect(r, "/"+suffix)
+	// serveHTTP has already verified the mTLS role and execution owner.
+	selection, problem := guestproxy.InspectWithOptions(r, "/"+suffix, guestproxy.InspectOptions{AllowPublicAppHeader: true})
 	if problem != nil {
 		http.Error(w, problem.Message, problem.Status)
 		return
@@ -411,8 +462,21 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 		http.Error(w, "execution relay denied", 403)
 		return
 	}
+	if selection.WebSocket && r.ProtoMajor != 1 {
+		http.Error(w, "websocket upgrade requires HTTP/1.1", http.StatusUpgradeRequired)
+		return
+	}
 	envdHealth := r.Method == http.MethodGet && selection.GuestPort == core.EnvdPort && selection.Path == "/health"
-	target, owner, problem := a.guestTarget(id, selection.Token, selection.GuestPort, a.owner(g), envdHealth)
+	owner := a.owner(g)
+	transport, problem := a.guestTarget(selection, owner, envdHealth)
+	if problem != nil && problem.Status != http.StatusUnauthorized && problem.Status != http.StatusForbidden {
+		if woke, wakeErr := a.MaybeWakeForTraffic(r.Context(), selection, owner); wakeErr != nil {
+			problem = wakeErr
+		} else if woke {
+			// Resolve again before touching the upload or upgrading the socket.
+			transport, problem = a.guestTarget(selection, owner, envdHealth)
+		}
+	}
 	if problem != nil {
 		http.Error(w, problem.Message, problem.Status)
 		return
@@ -423,15 +487,21 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 	}
 	r, finishStreamIO := guestproxy.BindStreamIO(w, r)
 	defer finishStreamIO()
+	if selection.WebSocket {
+		w = guestproxy.BindUpgradeWriter(r.Context(), w)
+	}
 	proxy := httputil.ReverseProxy{Rewrite: func(p *httputil.ProxyRequest) {
-		p.SetURL(&target)
+		p.SetURL(&transport.target)
 		p.Out.URL.Path = selection.Path
 		p.Out.URL.RawPath = selection.RawPath
 		p.Out.URL.RawQuery = p.In.URL.RawQuery
 		p.Out.URL.ForceQuery = p.In.URL.ForceQuery
-		p.Out.Host = target.Host
+		p.Out.Host = transport.target.Host
 		guestproxy.PrepareStreamRequest(p.Out)
-	}, Transport: &localDataTransport{agent: a, id: id, token: selection.Token, guestPort: selection.GuestPort, owner: owner, target: target}, FlushInterval: -1, ModifyResponse: func(response *http.Response) error {
+	}, Transport: transport, FlushInterval: -1, ModifyResponse: func(response *http.Response) error {
+		if response.StatusCode == http.StatusSwitchingProtocols && (!selection.WebSocket || !strings.EqualFold(response.Header.Get("Upgrade"), "websocket")) {
+			return errors.New("unexpected protocol upgrade")
+		}
 		guestproxy.PrepareStreamResponse(r.Context(), w, response)
 		guestproxy.PrepareServiceUnavailableResponse(w, r, response)
 		return nil
@@ -529,6 +599,12 @@ func (a *Agent) Run(ctx context.Context) error {
 }
 func (a *Agent) Close() error {
 	a.closeOnce.Do(func() {
+		// A replacement may be waiting on the worker while holding mu. Stop
+		// template work first, but revoke stream grants with their specific
+		// cause before canceling the shared agent lifetime.
+		if a.stopTemplates != nil {
+			a.stopTemplates()
+		}
 		a.mu.Lock()
 		a.closed = true
 		a.publishPlacementGateLocked()

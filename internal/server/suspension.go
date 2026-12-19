@@ -75,7 +75,7 @@ func (s *sandboxGateway) resume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Resume is an explicitly authorized token-bearing response, like connect;
-	// status/list/suspend remain token-free. No connect or data request wakes it.
+	// status/list/suspend remain token-free.
 	response := s.details(instance)
 	response["envdAccessToken"] = instance.AccessToken
 	writeJSON(w, 200, response)

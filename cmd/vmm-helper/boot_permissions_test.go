@@ -10,6 +10,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestNodeAPISocketPermissionProbe(t *testing.T) {
@@ -67,23 +69,39 @@ func TestRootOnlyAPISocketBecomesNodeAccessibleOnlyAtHandoff(t *testing.T) {
 	if copyErr != nil {
 		t.Fatal(copyErr)
 	}
-	probe := func(denied bool) {
+	probe := func(path string, denied bool) {
 		command := exec.Command(probePath, "-test.run=^TestNodeAPISocketPermissionProbe$")
 		flag := "0"
 		if denied {
 			flag = "1"
 		}
-		command.Env = append(os.Environ(), "CELLGLEN_TEST_API_SOCKET="+socket, "CELLGLEN_TEST_API_DENIED="+flag)
+		command.Env = append(os.Environ(), "CELLGLEN_TEST_API_SOCKET="+path, "CELLGLEN_TEST_API_DENIED="+flag)
 		command.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65534, Gid: 65534}}
 		if output, err := command.CombinedOutput(); err != nil {
 			t.Fatalf("node socket privilege proof failed: %v %s", err, output)
 		}
 	}
-	probe(true)
+	probe(socket, true)
 	if err := os.Chown(socket, 65534, 65534); err != nil {
 		t.Fatal(err)
 	}
-	probe(false)
+	probe(socket, false)
+
+	// The opposite direction: a slot may connect to the worker-owned
+	// listener through its group, without acquiring owner permissions.
+	uffd := filepath.Join(directory, "uffd.sock")
+	listenUFFD(t, uffd)
+	probe(uffd, true)
+	pinned, err := absolute(uffd, unix.O_PATH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pinned.Close()
+	uffdMust(t, setSocketOwnerMode(pinned, 1004, 65534, 0660))
+	probe(uffd, false)
+	if owner(t, uffd) != 1004 {
+		t.Fatal("slot acquired ownership of the UFFD socket")
+	}
 }
 
 func TestNodeHelperRefusesAdministrativePolicyVerb(t *testing.T) {

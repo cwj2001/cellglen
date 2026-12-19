@@ -40,16 +40,24 @@ func (h *authority) readAuditCounters(id string, slot int, receipt firecracker.N
 			return errors.New("audit counter boot mismatch")
 		}
 		return inNetworkNamespace(namespace(slot), func() error {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-			cmd := exec.CommandContext(ctx, "nft", "-j", "list", "counters", "table", "inet", "cellglen_egress")
-			var out auditCounterOutput
-			cmd.Stdout, cmd.Stderr = &out, io.Discard
-			err := cmd.Run()
-			cancel()
+			native, err := useNFTNetlink()
 			if err != nil {
-				return errors.New("audit counters unavailable")
+				return err
 			}
-			denied, suppressed, err := nflog.ParseCounters(out.data)
+			var denied, suppressed uint64
+			if native {
+				denied, suppressed, err = readAuditCountersNetlink(context.Background())
+			} else {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, "nft", "-j", "list", "counters", "table", "inet", "cellglen_egress")
+				var out auditCounterOutput
+				cmd.Stdout, cmd.Stderr = &out, io.Discard
+				if err := cmd.Run(); err != nil {
+					return errors.New("audit counters unavailable")
+				}
+				denied, suppressed, err = nflog.ParseCounters(out.data)
+			}
 			if err != nil {
 				return err
 			}

@@ -3,8 +3,6 @@ package nodeagent
 import (
 	"context"
 	"errors"
-	"github.com/cwj2001/cellglen/internal/core"
-	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"net"
 	"net/http"
 	"net/netip"
@@ -12,6 +10,9 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
 )
 
 func NotAccepted(err error) bool {
@@ -53,13 +54,26 @@ func (a *Agent) invoke(ctx context.Context, q command) (response, error) {
 	}
 	return r, remoteError(r)
 }
-func (a *Agent) gateLocked(id, token string, owner core.ExecutionOwner, envdHealth bool) (core.Instance, *guestproxy.Error) {
+
+func (a *Agent) trafficInstanceLocked(selected guestproxy.Request, owner core.ExecutionOwner) (core.Instance, string, *guestproxy.Error) {
+	i, phase, err := a.journal.cachedInstance(selected.ID)
+	if err != nil || i.Owner.NodeID != owner.NodeID || i.Owner.Incarnation != owner.Incarnation || i.Owner.Generation == 0 || (owner.Generation != 0 && i.Owner.Generation != owner.Generation) {
+		return core.Instance{}, "", &guestproxy.Error{Status: 401, Message: "invalid sandbox credentials"}
+	}
+	if problem := selected.CheckAccess(&i, a.cfg.PublicAppPorts); problem != nil {
+		return core.Instance{}, "", problem
+	}
+	return i, phase, nil
+}
+
+func (a *Agent) gateLocked(selected guestproxy.Request, owner core.ExecutionOwner, envdHealth bool) (core.Instance, *guestproxy.Error) {
 	if a.closed {
 		return core.Instance{}, &guestproxy.Error{Status: 503, Message: "execution node unavailable"}
 	}
-	i, phase, err := a.journal.cachedInstance(id)
-	if err != nil || i.Owner.NodeID != owner.NodeID || i.Owner.Incarnation != owner.Incarnation || i.Owner.Generation == 0 || (owner.Generation != 0 && i.Owner.Generation != owner.Generation) || !guestproxy.MatchToken(i.AccessToken, token) {
-		return core.Instance{}, &guestproxy.Error{Status: 401, Message: "invalid sandbox credentials"}
+	id := selected.ID
+	i, phase, problem := a.trafficInstanceLocked(selected, owner)
+	if problem != nil {
+		return core.Instance{}, problem
 	}
 	if phase == "removed" || phase == "cancelled" {
 		if envdHealth {
@@ -84,53 +98,56 @@ func (a *Agent) gateLocked(id, token string, owner core.ExecutionOwner, envdHeal
 }
 
 func (a *Agent) guestTargetHostLocked(i core.Instance, guestPort int) (string, *guestproxy.Error) {
-	if i.HasGuestPort(guestPort) {
-		if a.directPeer != nil {
-			peer, err := a.directPeer.DirectPeerAddr(i.ID)
-			if err != nil || !peer.IsValid() || !peer.Is4() {
-				return "", &guestproxy.Error{Status: http.StatusBadGateway, Message: "sandbox endpoint unavailable"}
-			}
-			return netip.AddrPortFrom(peer, uint16(guestPort)).String(), nil
+	if a.directPeer != nil {
+		peer, err := a.directPeer.DirectPeerAddr(i.ID)
+		if err != nil || !peer.IsValid() || !peer.Is4() {
+			return "", &guestproxy.Error{Status: http.StatusBadGateway, Message: "sandbox endpoint unavailable"}
 		}
-		if port, ok := i.HostPort(guestPort); ok {
-			return net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), nil
-		}
+		return netip.AddrPortFrom(peer, uint16(guestPort)).String(), nil
+	}
+	if port, ok := i.HostPort(guestPort); ok {
+		return net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), nil
 	}
 	return "", &guestproxy.Error{Status: http.StatusForbidden, Message: "sandbox port is not exposed"}
 }
 
-func (a *Agent) guestTarget(id, token string, guestPort int, owner core.ExecutionOwner, envdHealth bool) (url.URL, core.ExecutionOwner, *guestproxy.Error) {
+func (a *Agent) guestTarget(selected guestproxy.Request, owner core.ExecutionOwner, envdHealth bool) (*localDataTransport, *guestproxy.Error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	i, e := a.gateLocked(id, token, owner, envdHealth)
+	i, e := a.gateLocked(selected, owner, envdHealth)
 	if e != nil {
-		return url.URL{}, core.ExecutionOwner{}, e
+		return nil, e
 	}
-	host, e := a.guestTargetHostLocked(i, guestPort)
+	host, e := a.guestTargetHostLocked(i, selected.GuestPort)
 	if e != nil {
-		return url.URL{}, core.ExecutionOwner{}, e
+		return nil, e
 	}
-	return url.URL{Scheme: "http", Host: host}, i.Owner, nil
+	return &localDataTransport{
+		agent: a, id: selected.ID, token: selected.Token, guestPort: selected.GuestPort, signedFile: selected.SignedFile,
+		owner: i.Owner, target: url.URL{Scheme: "http", Host: host},
+	}, nil
 }
 
 func (a *Agent) DataTarget(ctx context.Context, id, token string, guestPort int) (url.URL, http.RoundTripper, error) {
-	target, owner, e := a.guestTarget(id, token, guestPort, a.owner(0), guestPort == core.EnvdPort && guestproxy.IsEnvdHealthProbe(ctx))
+	selected := guestproxy.TargetSelection(ctx, id, token, guestPort)
+	t, e := a.guestTarget(selected, a.owner(0), guestPort == core.EnvdPort && guestproxy.IsEnvdHealthProbe(ctx))
 	if e != nil {
 		return url.URL{}, nil, e
 	}
-	return target, &localDataTransport{agent: a, id: id, token: token, guestPort: guestPort, owner: owner, target: target}, nil
+	return t.target, t, nil
 }
 
 type localDataTransport struct {
-	agent     *Agent
-	id, token string
-	guestPort int
-	owner     core.ExecutionOwner
-	target    url.URL
+	agent      *Agent
+	id, token  string
+	guestPort  int
+	signedFile *guestproxy.SignedFileAuth
+	owner      core.ExecutionOwner
+	target     url.URL
 }
 
 func (t *localDataTransport) validateTargetLocked(selected guestproxy.Request, envdHealth bool) (core.Instance, error) {
-	i, e := t.agent.gateLocked(selected.ID, selected.Token, t.owner, envdHealth)
+	i, e := t.agent.gateLocked(selected, t.owner, envdHealth)
 	if e != nil {
 		return core.Instance{}, e
 	}
@@ -150,7 +167,7 @@ func (t *localDataTransport) validateTargetLocked(selected guestproxy.Request, e
 	return i, nil
 }
 
-func (t *localDataTransport) registerStream(ctx context.Context, selected guestproxy.Request, envdHealth bool) (context.Context, func(), error) {
+func (t *localDataTransport) registerStream(ctx context.Context, selected guestproxy.Request, envdHealth bool) (context.Context, string, func(), error) {
 	a := t.agent
 	var preparedTimer *os.File
 	var preparedDeadline dataStreamDeadline
@@ -168,7 +185,7 @@ func (t *localDataTransport) registerStream(ctx context.Context, selected guestp
 			if preparedTimer != nil {
 				_ = preparedTimer.Close()
 			}
-			return nil, nil, err
+			return nil, "", nil, err
 		}
 
 		group, stale := a.dataStreamGroupLocked(i.ID, grant)
@@ -194,12 +211,12 @@ func (t *localDataTransport) registerStream(ctx context.Context, selected guestp
 			_ = preparedTimer.Close()
 		}
 		if finish != nil || err != nil {
-			return streamCtx, finish, err
+			return streamCtx, i.AccessToken, finish, err
 		}
 		preparedDeadline = grant.deadline
 		preparedTimer, err = openDataStreamTimer(preparedDeadline)
 		if err != nil {
-			return nil, nil, err
+			return nil, "", nil, err
 		}
 	}
 }
@@ -209,6 +226,7 @@ var strippedLocalDataHeaders = [...]string{
 	textproto.CanonicalMIMEHeaderKey(HeaderIncarnation),
 	textproto.CanonicalMIMEHeaderKey(HeaderGeneration),
 	textproto.CanonicalMIMEHeaderKey(HeaderClusterID),
+	textproto.CanonicalMIMEHeaderKey(HeaderPublicApp),
 	textproto.CanonicalMIMEHeaderKey("X-API-KEY"),
 	textproto.CanonicalMIMEHeaderKey("E2b-Sandbox-Id"),
 	textproto.CanonicalMIMEHeaderKey("E2b-Sandbox-Port"),
@@ -221,13 +239,16 @@ func (t *localDataTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 	selected, validated := guestproxy.MatchValidatedOutbound(r, t.id, t.token, t.guestPort)
 	if !validated {
 		var e *guestproxy.Error
-		selected, e = guestproxy.InspectWithTarget(r, t.id, t.token, t.guestPort, r.URL.EscapedPath())
+		selected, e = guestproxy.InspectWithTargetOptions(r, t.id, t.token, t.guestPort, r.URL.EscapedPath(), guestproxy.InspectOptions{PublicAppPorts: t.agent.cfg.PublicAppPorts})
 		if e != nil {
 			return nil, e
 		}
+		if t.signedFile != nil && (selected.SignedFile == nil || *selected.SignedFile != *t.signedFile) {
+			return nil, &guestproxy.Error{Status: 401, Message: "invalid sandbox credentials"}
+		}
 	}
 	envdHealth := r.Method == http.MethodGet && selected.GuestPort == core.EnvdPort && selected.Path == "/health"
-	ctx, finishStream, err := t.registerStream(r.Context(), selected, envdHealth)
+	ctx, accessToken, finishStream, err := t.registerStream(r.Context(), selected, envdHealth)
 	if err != nil {
 		return nil, err
 	}
@@ -271,15 +292,13 @@ func (t *localDataTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 	out.URL.Path = selected.Path
 	out.URL.RawPath = selected.RawPath
 	out.Host = t.target.Host
-	for _, key := range strippedLocalDataHeaders[:] {
-		delete(out.Header, key)
-	}
+	guestproxy.StripPrivateHeaders(out.Header, strippedLocalDataHeaders[:])
 	if selected.GuestPort == core.EnvdPort {
 		if out.Header == nil {
 			out.Header = make(http.Header, 1)
 		}
-		if cur := out.Header["X-Access-Token"]; len(cur) != 1 || cur[0] != selected.Token {
-			out.Header["X-Access-Token"] = []string{selected.Token}
+		if cur := out.Header["X-Access-Token"]; len(cur) != 1 || cur[0] != accessToken {
+			out.Header["X-Access-Token"] = []string{accessToken}
 		}
 	} else {
 		delete(out.Header, "X-Access-Token")

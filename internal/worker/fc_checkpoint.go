@@ -96,36 +96,62 @@ func (m *fcHibernationMetadata) matches(d fcCheckpointDescriptor) bool {
 		m.RootfsLogicalBytes == d.Sizes["rootfs.ext4"] && m.StateLogicalBytes == d.Sizes["snapshot.state"]
 }
 
-func (f *Firecracker) templateIdentity() (fctemplate.Manifest, error) {
-	if len(f.templates) > 0 {
-		if len(f.templateOrder) == 1 {
-			t := f.templates[f.templateOrder[0]].manifest
-			if err := t.Validate(); err != nil {
-				return t, errors.New("validated Firecracker template identity unavailable")
-			}
-			return t, nil
+// Iterate one consistent catalog, including the unnamed legacy entry. Do not
+// take another registry lock or perform artifact I/O inside the loop.
+func (f *Firecracker) checkpointTemplates(yield func(fcValidatedTemplate) bool) {
+	f.tplMu.RLock()
+	defer f.tplMu.RUnlock()
+	f.checkpointTemplatesLocked(yield)
+}
+
+func (f *Firecracker) checkpointTemplatesLocked(yield func(fcValidatedTemplate) bool) {
+	if len(f.templates) == 0 && f.validatedTemplate.Validate() == nil {
+		if !yield(fcValidatedTemplate{manifest: f.validatedTemplate, cacheDir: f.template, identity: f.validatedIdentity}) {
+			return
 		}
-		return fctemplate.Manifest{}, errors.New("validated Firecracker template identity requires template selection")
 	}
-	t := f.validatedTemplate
+	for _, t := range f.templates {
+		if !yield(t) {
+			return
+		}
+	}
+	for _, t := range f.dynamicTemplates {
+		if !yield(t) {
+			return
+		}
+	}
+}
+
+func (f *Firecracker) templateIdentity() (fctemplate.Manifest, error) {
+	var t fctemplate.Manifest
+	for entry := range f.checkpointTemplates {
+		if t != (fctemplate.Manifest{}) {
+			return fctemplate.Manifest{}, errors.New("validated Firecracker template identity requires template selection")
+		}
+		t = entry.manifest
+	}
 	if err := t.Validate(); err != nil {
 		return t, errors.New("validated Firecracker template identity unavailable")
 	}
 	return t, nil
 }
 
-func (f *Firecracker) templateIdentityFor(templateID string) (fctemplate.Manifest, error) {
-	if len(f.templates) > 0 {
-		tpl, ok := f.templates[templateID]
-		if !ok {
-			return fctemplate.Manifest{}, errors.New("validated Firecracker template identity unavailable")
-		}
-		if err := tpl.manifest.Validate(); err != nil {
-			return tpl.manifest, errors.New("validated Firecracker template identity unavailable")
-		}
-		return tpl.manifest, nil
+// Resolve the manifest and cache together. An online template takes precedence
+// over the unnamed legacy template even on a single-template worker.
+func (f *Firecracker) snapshotTemplate(templateID string) (fctemplate.Manifest, string) {
+	t, ok := f.registeredTemplate(templateID)
+	if !ok && len(f.templates) == 0 {
+		return f.validatedTemplate, f.template
 	}
-	return f.templateIdentity()
+	return t.manifest, t.cacheDir
+}
+
+func (f *Firecracker) templateIdentityFor(templateID string) (fctemplate.Manifest, error) {
+	t, _ := f.snapshotTemplate(templateID)
+	if err := t.Validate(); err != nil {
+		return t, errors.New("validated Firecracker template identity unavailable")
+	}
+	return t, nil
 }
 
 func runtimeIdentityForManifest(t fctemplate.Manifest) checkpointstore.RuntimeIdentity {
@@ -134,36 +160,30 @@ func runtimeIdentityForManifest(t fctemplate.Manifest) checkpointstore.RuntimeId
 
 const fcTemplateBasePrefix = "template-"
 
-func (f *Firecracker) validatedTemplateForBase(baseSnapshotID, templateID string, runtime checkpointstore.RuntimeIdentity) (fctemplate.Manifest, string, bool) {
+func (f *Firecracker) pinTemplateForBase(baseSnapshotID, templateID string, runtime checkpointstore.RuntimeIdentity) (fcValidatedTemplate, bool) {
 	identity, ok := strings.CutPrefix(baseSnapshotID, fcTemplateBasePrefix)
 	if !ok || !firecracker.ValidSnapshotID(baseSnapshotID) {
-		return fctemplate.Manifest{}, "", false
+		return fcValidatedTemplate{}, false
 	}
-	matches := func(t fctemplate.Manifest, dir string) bool {
-		if dir == "" || filepath.Base(dir) != baseSnapshotID || runtimeIdentityForManifest(t) != runtime {
-			return false
+	f.tplMu.Lock()
+	defer f.tplMu.Unlock()
+	_, dynamic := f.dynamicTemplates[templateID]
+	for entry := range f.checkpointTemplatesLocked {
+		if templateID != "" && entry.id != templateID && (entry.id != "" || dynamic) {
+			continue
 		}
-		digest, err := t.Identity() // also validates the manifest
-		return err == nil && digest == identity
-	}
-	if len(f.templates) == 0 {
-		if matches(f.validatedTemplate, f.template) {
-			return f.validatedTemplate, f.template, true
+		if entry.cacheDir == "" || filepath.Base(entry.cacheDir) != baseSnapshotID || runtimeIdentityForManifest(entry.manifest) != runtime {
+			continue
 		}
-	} else if templateID != "" {
-		t := f.templates[templateID]
-		if matches(t.manifest, t.cacheDir) {
-			return t.manifest, t.cacheDir, true
-		}
-	} else {
-		for _, id := range f.templateOrder {
-			t := f.templates[id]
-			if matches(t.manifest, t.cacheDir) {
-				return t.manifest, t.cacheDir, true
+		digest, err := entry.manifest.Identity()
+		if err == nil && digest == identity {
+			if entry.cache != nil {
+				entry.cache.refs++
 			}
+			return entry, true
 		}
 	}
-	return fctemplate.Manifest{}, "", false
+	return fcValidatedTemplate{}, false
 }
 
 func fcTemplateSnapshotBase(id string, t fctemplate.Manifest) fcSnapshotBase {
@@ -200,28 +220,17 @@ func (f *Firecracker) verifyPinnedRuntime(identity checkpointstore.RuntimeIdenti
 }
 
 func (f *Firecracker) CheckpointCompatible(identity checkpointstore.RuntimeIdentity) error {
-	if len(f.templates) > 0 {
-		matched := false
-		for _, id := range f.templateOrder {
-			t := f.templates[id].manifest
-			if t.Validate() == nil && runtimeIdentityForManifest(t) == identity {
-				matched = true
-				break
-			}
+	matched := false
+	for entry := range f.checkpointTemplates {
+		if entry.manifest.Validate() == nil && runtimeIdentityForManifest(entry.manifest) == identity {
+			matched = true
+			break
 		}
-		if !matched {
-			return errors.New("checkpoint runtime incompatible with receiver")
-		}
-		return f.verifyPinnedRuntime(identity)
 	}
-	local, err := f.runtimeIdentity()
-	if err != nil {
-		return err
-	}
-	if identity != local {
+	if !matched {
 		return errors.New("checkpoint runtime incompatible with receiver")
 	}
-	return f.verifyPinnedRuntime(local)
+	return f.verifyPinnedRuntime(identity)
 }
 
 // TemplateCheckpointCompatible binds a checkpoint runtime identity to one
@@ -245,7 +254,7 @@ func (f *Firecracker) fcCaptureEvidence(sourceID, snapshotID string) (Checkpoint
 }
 
 func (f *Firecracker) fcCaptureEvidenceFor(sourceID, templateID, snapshotID string, expectedRuntime *checkpointstore.RuntimeIdentity) (CheckpointCapture, []byte, error) {
-	local, err := f.fcReadLocalCapture(context.Background(), sourceID, templateID, snapshotID, expectedRuntime)
+	local, err := f.fcReadLocalCapture(context.Background(), sourceID, templateID, snapshotID, expectedRuntime, false)
 	return local.evidence, local.descriptor, err
 }
 
@@ -256,7 +265,7 @@ type fcLocalCapture struct {
 	compact    *fcHibernationMetadata
 }
 
-func (f *Firecracker) fcReadLocalCapture(ctx context.Context, sourceID, templateID, snapshotID string, expectedRuntime *checkpointstore.RuntimeIdentity) (fcLocalCapture, error) {
+func (f *Firecracker) fcReadLocalCapture(ctx context.Context, sourceID, templateID, snapshotID string, expectedRuntime *checkpointstore.RuntimeIdentity, proofOnly bool) (fcLocalCapture, error) {
 	var zero fcLocalCapture
 	dir := filepath.Join(f.Config().Home, "snapshots", snapshotID)
 	if info, err := os.Lstat(filepath.Join(dir, "complete")); err != nil || !info.Mode().IsRegular() {
@@ -295,15 +304,19 @@ func (f *Firecracker) fcReadLocalCapture(ctx context.Context, sourceID, template
 	}
 	var runtime checkpointstore.RuntimeIdentity
 	switch {
-	case len(f.templates) == 0 || effectiveTemplate != "":
+	case proofOnly && d.TemplateID != "":
+		// A tagged capture can outlive its registration. Only custody
+		// proof may use the journaled runtime instead of a live template.
+		runtime = *expectedRuntime
+		if t, installed := f.registeredTemplate(d.TemplateID); installed {
+			runtime = runtimeIdentityForManifest(t.manifest)
+		}
+	case effectiveTemplate != "":
 		t, terr := f.templateIdentityFor(effectiveTemplate)
 		if terr != nil {
 			return zero, terr
 		}
 		runtime = runtimeIdentityForManifest(t)
-		if expectedRuntime != nil && runtime != *expectedRuntime {
-			return zero, errors.New("Firecracker capture runtime mismatch")
-		}
 	case expectedRuntime != nil:
 		if err = f.CheckpointCompatible(*expectedRuntime); err != nil {
 			return zero, err
@@ -315,6 +328,9 @@ func (f *Firecracker) fcReadLocalCapture(ctx context.Context, sourceID, template
 			return zero, rerr
 		}
 		runtime = resolved
+	}
+	if expectedRuntime != nil && runtime != *expectedRuntime {
+		return zero, errors.New("Firecracker capture runtime mismatch")
 	}
 	if !d.matchesDisk(runtime.DiskSizeMB) {
 		return zero, errors.New("Firecracker capture disk size mismatch")
@@ -334,21 +350,20 @@ func (f *Firecracker) fcReadLocalCapture(ctx context.Context, sourceID, template
 func (f *Firecracker) resolveUntaggedDescriptorRuntime(d fcCheckpointDescriptor, dir string) (checkpointstore.RuntimeIdentity, error) {
 	var matched checkpointstore.RuntimeIdentity
 	matches := 0
-	for _, id := range f.templateOrder {
-		t := f.templates[id].manifest
-		if t.Validate() != nil || !d.matchesDisk(t.DiskSizeMB) {
-			continue
+	for entry := range f.checkpointTemplates {
+		t := entry.manifest
+		if t.Validate() == nil && d.matchesDisk(t.DiskSizeMB) {
+			matched = runtimeIdentityForManifest(t)
+			matches++
 		}
-		if dir != "" && validateFCRootfs(dir, t.DiskSizeMB) != nil {
-			continue
-		}
-		matched = runtimeIdentityForManifest(t)
-		matches++
 	}
 	switch matches {
 	case 0:
 		return checkpointstore.RuntimeIdentity{}, errors.New("Firecracker rootfs raw device length does not match diskSizeMB")
 	case 1:
+		if dir != "" {
+			return matched, validateFCRootfs(dir, matched.DiskSizeMB)
+		}
 		return matched, nil
 	default:
 		return checkpointstore.RuntimeIdentity{}, errors.New("untagged Firecracker capture is ambiguous across multiple templates")
@@ -383,7 +398,7 @@ func (f *Firecracker) fcExportCapture(ctx context.Context, snapshot core.Snapsho
 	if err != nil || captured.Reference != snapshot.EngineRef {
 		return fcLocalCapture{}, errors.New("invalid checkpoint export identity")
 	}
-	local, err := f.fcReadLocalCapture(ctx, snapshot.SourceID, "", id, &captured.Runtime)
+	local, err := f.fcReadLocalCapture(ctx, snapshot.SourceID, "", id, &captured.Runtime, false)
 	if err != nil || local.evidence != captured {
 		return fcLocalCapture{}, errors.New("captured artifact identity changed or unavailable")
 	}
@@ -418,10 +433,12 @@ func (f *Firecracker) ExportTemplateBaseCheckpoint(ctx context.Context, baseSnap
 	if err := validateFCExportDestination(destination); err != nil {
 		return err
 	}
-	t, dir, ok := f.validatedTemplateForBase(baseSnapshotID, templateID, runtime)
+	entry, ok := f.pinTemplateForBase(baseSnapshotID, templateID, runtime)
 	if !ok {
 		return errors.New("Firecracker template base identity unavailable")
 	}
+	defer f.releaseTemplate(entry.cache)
+	t, dir := entry.manifest, entry.cacheDir
 	verified, err := fcTemplateSnapshotBase(baseSnapshotID, t).open(ctx, dir)
 	if err != nil {
 		return err
@@ -464,6 +481,9 @@ func (f *Firecracker) exportCheckpoint(ctx context.Context, snapshot core.Snapsh
 	local, err := f.fcExportCapture(ctx, snapshot, captured)
 	if err != nil {
 		return err
+	}
+	if local.compact != nil {
+		defer f.releaseTemplate(f.pinTemplateBase(local.compact.BaseSnapshotID))
 	}
 	if incremental && (local.compact == nil || local.compact.Mode != fcHibernationModeDiff) {
 		return errors.New("Firecracker capture is not incremental")
@@ -586,6 +606,12 @@ func (local fcLocalCapture) writeDiffArchive(ctx context.Context, out io.Writer)
 // PrepareCheckpointArchive leaves the self-contained export in place and reads
 // only its descriptor to prove the immutable captured head is unchanged.
 func (f *Firecracker) PrepareCheckpointArchive(ctx context.Context, source *os.File, path string, evidence CheckpointCapture, maxArchiveBytes int64) error {
+	return f.PrepareTemplateCheckpointArchive(ctx, "", source, path, evidence, maxArchiveBytes)
+}
+
+// PrepareTemplateCheckpointArchive additionally verifies the journal's logical
+// template selection, even when two IDs share the same runtime.
+func (f *Firecracker) PrepareTemplateCheckpointArchive(ctx context.Context, templateID string, source *os.File, path string, evidence CheckpointCapture, maxArchiveBytes int64) error {
 	info, err := source.Stat()
 	if err != nil || info.Size() < 1 || maxArchiveBytes < 1 {
 		return errors.New("checkpoint archive invalid")
@@ -603,7 +629,7 @@ func (f *Firecracker) PrepareCheckpointArchive(ctx context.Context, source *os.F
 		return err
 	}
 	defer reader.Close()
-	graph, err := f.InspectCheckpointArchive(ctx, reader, evidence.Runtime)
+	graph, err := f.InspectTemplateCheckpointArchive(ctx, templateID, reader, evidence.Runtime)
 	if err != nil {
 		return err
 	}
@@ -625,15 +651,6 @@ func (f *Firecracker) InspectCheckpointArchive(ctx context.Context, file checkpo
 // refusing cross-template or ambiguous untagged archives before import staging.
 func (f *Firecracker) InspectTemplateCheckpointArchive(ctx context.Context, templateID string, file checkpointstore.ArchiveReader, identity checkpointstore.RuntimeIdentity) (CheckpointGraph, error) {
 	var graph CheckpointGraph
-	if templateID != "" {
-		if err := f.TemplateCheckpointCompatible(templateID, identity); err != nil {
-			return graph, err
-		}
-	} else {
-		if err := f.CheckpointCompatible(identity); err != nil {
-			return graph, err
-		}
-	}
 	d, encoded, _, err := fcReadArchiveDescriptor(ctx, file)
 	if err != nil {
 		return graph, err
@@ -642,12 +659,8 @@ func (f *Firecracker) InspectTemplateCheckpointArchive(ctx context.Context, temp
 		if templateID != "" && d.TemplateID != templateID {
 			return graph, errors.New("checkpoint archive template does not match selected template")
 		}
-		if templateID == "" {
-			if err := f.TemplateCheckpointCompatible(d.TemplateID, identity); err != nil {
-				return graph, err
-			}
-		}
-	} else if len(f.templates) > 1 {
+		templateID = d.TemplateID
+	} else {
 		resolved, err := f.resolveUntaggedDescriptorRuntime(d, "")
 		if err != nil {
 			return graph, err
@@ -655,6 +668,15 @@ func (f *Firecracker) InspectTemplateCheckpointArchive(ctx context.Context, temp
 		if resolved != identity {
 			return graph, errors.New("checkpoint runtime incompatible with receiver template")
 		}
+	}
+	if templateID != "" {
+		err = f.TemplateCheckpointCompatible(templateID, identity)
+	} else {
+		// The untagged lookup above already proved a unique runtime.
+		err = f.verifyPinnedRuntime(identity)
+	}
+	if err != nil {
+		return graph, err
 	}
 	if !d.matchesDisk(identity.DiskSizeMB) {
 		return graph, errors.New("checkpoint rootfs raw device length does not match runtime geometry")

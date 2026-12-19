@@ -21,6 +21,7 @@ const (
 	HeaderIncarnation = "X-CellGlen-Incarnation"
 	HeaderGeneration  = "X-CellGlen-Generation"
 	HeaderClusterID   = "X-CellGlen-Cluster-ID"
+	HeaderPublicApp   = "X-CellGlen-Public-App"
 )
 
 type instanceDTO struct {
@@ -41,13 +42,16 @@ type instanceDTO struct {
 	EnvVars          map[string]string    `json:"envVars"`
 	Owner            core.ExecutionOwner  `json:"owner"`
 	State            string               `json:"state"`
+
+	AutoPause               bool `json:"autoPause,omitempty"`
+	AutoPauseTimeoutSeconds int  `json:"autoPauseTimeoutSeconds,omitempty"`
 }
 
 func instanceWire(i core.Instance) instanceDTO {
-	return instanceDTO{Egress: i.Egress, EnvdObservation: i.EnvdObservation, ID: i.ID, StorageBindingID: i.StorageBindingID, StorageMode: i.StorageMode, TemplateID: i.TemplateID, Ports: i.Ports, AccessToken: i.AccessToken, CPUCount: i.CPUCount, MemoryMB: i.MemoryMB, DiskSizeMB: i.DiskSizeMB, CreatedAt: i.CreatedAt.UTC(), ExpiresAt: i.ExpiresAt.UTC(), Metadata: i.Metadata, EnvVars: i.EnvVars, Owner: i.Owner, State: i.State}
+	return instanceDTO{Egress: i.Egress, EnvdObservation: i.EnvdObservation, ID: i.ID, StorageBindingID: i.StorageBindingID, StorageMode: i.StorageMode, TemplateID: i.TemplateID, Ports: i.Ports, AccessToken: i.AccessToken, CPUCount: i.CPUCount, MemoryMB: i.MemoryMB, DiskSizeMB: i.DiskSizeMB, CreatedAt: i.CreatedAt.UTC(), ExpiresAt: i.ExpiresAt.UTC(), AutoPause: i.AutoPause, AutoPauseTimeoutSeconds: i.AutoPauseTimeoutSeconds, Metadata: i.Metadata, EnvVars: i.EnvVars, Owner: i.Owner, State: i.State}
 }
 func (i instanceDTO) core() core.Instance {
-	return core.Instance{Egress: i.Egress, EnvdObservation: i.EnvdObservation, ID: i.ID, StorageBindingID: i.StorageBindingID, StorageMode: i.StorageMode, TemplateID: i.TemplateID, Ports: slices.Clone(i.Ports), AccessToken: i.AccessToken, CPUCount: i.CPUCount, MemoryMB: i.MemoryMB, DiskSizeMB: i.DiskSizeMB, CreatedAt: i.CreatedAt, ExpiresAt: i.ExpiresAt, Metadata: i.Metadata, EnvVars: i.EnvVars, Owner: i.Owner, State: i.State}
+	return core.Instance{Egress: i.Egress, EnvdObservation: i.EnvdObservation, ID: i.ID, StorageBindingID: i.StorageBindingID, StorageMode: i.StorageMode, TemplateID: i.TemplateID, Ports: slices.Clone(i.Ports), AccessToken: i.AccessToken, CPUCount: i.CPUCount, MemoryMB: i.MemoryMB, DiskSizeMB: i.DiskSizeMB, CreatedAt: i.CreatedAt, ExpiresAt: i.ExpiresAt, AutoPause: i.AutoPause, AutoPauseTimeoutSeconds: i.AutoPauseTimeoutSeconds, Metadata: i.Metadata, EnvVars: i.EnvVars, Owner: i.Owner, State: i.State}
 }
 
 // Only responses from the authenticated execution authority cross this seam.
@@ -124,11 +128,20 @@ type command struct {
 	CreateResult   *CreateResultRequest     `json:"createResult,omitempty"`
 	Timeout        *TimeoutRequest          `json:"timeout,omitempty"`
 	UpdateNetwork  *UpdateNetworkRequest    `json:"updateNetwork,omitempty"`
+	TemplateSync   *TemplateSyncRequest     `json:"templateSync,omitempty"`
 	Audit          *EgressAuditQuery        `json:"egressAudit,omitempty"`
 	expiry         bool
 }
 
 func validCommand(q command) bool {
+	if q.Create != nil && q.Create.TemplateManifestSHA256 != "" && !validCheckpointDigest(q.Create.TemplateManifestSHA256) {
+		return false
+	}
+	if q.Create != nil && q.Create.CheckpointAdmission != "" {
+		if q.Operation != "checkpointRestore" || (q.Create.CheckpointAdmission != CheckpointReplayOnly && q.Create.CheckpointAdmission != CheckpointStaticOnly) {
+			return false
+		}
+	}
 	if q.AcceptedEgress != nil && ((q.Operation != "create" && q.Operation != "restore") || egress.ValidateCaptured(*q.AcceptedEgress) != nil) {
 		return false
 	}
@@ -141,8 +154,11 @@ func validCommand(q command) bool {
 	if q.UpdateNetwork != nil && q.Operation != "updateNetwork" {
 		return false
 	}
-	if q.CreateResult != nil && q.Operation != "createResult" {
-		return false
+	if q.CreateResult != nil {
+		expected := q.CreateResult.Expected
+		if q.Operation != "createResult" || expected != nil && (expected.CheckpointAdmission != "" || expected.TemplateManifestSHA256 != "" && !validCheckpointDigest(expected.TemplateManifestSHA256)) {
+			return false
+		}
 	}
 	if q.Diagnostic != nil && q.Operation != "diagnostics" {
 		return false
@@ -150,7 +166,14 @@ func validCommand(q command) bool {
 	if q.Checkpoint != nil && q.Operation != "checkpointInfo" && q.Operation != "checkpointRestore" {
 		return false
 	}
+	if q.TemplateSync != nil && q.Operation != "templateSync" {
+		return false
+	}
 	switch q.Operation {
+	case "templateSync":
+		return q.TemplateSync != nil && q.ID == "" && q.Key == "" && q.Create == nil && q.Catalog == nil && q.Policy == nil
+	case "templateRemove":
+		return q.Key == "" && q.Create == nil && q.Catalog == nil && q.Policy == nil
 	case "egressAudit":
 		return q.Audit != nil && validEgressAuditQuery(*q.Audit) && q.ID == "" && q.Key == "" && q.Create == nil && q.Catalog == nil && q.Policy == nil && q.Checkpoint == nil && q.Diagnostic == nil && q.CreateResult == nil && q.Timeout == nil
 	case "lifetimeSet":
@@ -242,7 +265,7 @@ func (e *Error) NativeStarted() bool   { return e.Started }
 func (e *Error) AuthenticatedDisposition() bool { return e.authenticatedDisposition }
 
 func (e *Error) Is(target error) bool {
-	return (target == worker.ErrStorageNotApplicable && e.Code == "storage_not_applicable") || (target == worker.ErrStorageBusy && e.Code == "storage_busy") || (target == ErrNotFound && e.Code == "not_found") || (target == ErrDenied && e.Code == "access_denied") || (target == ErrConflict && (e.Code == "operation_conflict" || e.Code == "policy_version_conflict"))
+	return (target == worker.ErrStorageNotApplicable && e.Code == "storage_not_applicable") || (target == worker.ErrStorageBusy && e.Code == "storage_busy") || (target == ErrNotFound && e.Code == "not_found") || (target == ErrDenied && e.Code == "access_denied") || (target == ErrConflict && (e.Code == "operation_conflict" || e.Code == "policy_version_conflict" || e.Code == "template_in_use" || e.Code == "template_static_conflict"))
 }
 
 var ErrClosed = errors.New("execution agent closed")

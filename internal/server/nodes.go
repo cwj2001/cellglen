@@ -16,9 +16,8 @@ import (
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
-// clusterPolicy is deliberately separate from executionRouter. PostgreSQL is
-// used only at trusted startup, identity registration and administrative policy
-// commits; no sandbox operation receives this dependency.
+// clusterPolicy is deliberately separate from executionRouter. The optional
+// template manager shares the store through its metadata interface only.
 type clusterPolicy struct {
 	db *store.Store
 	mu sync.Mutex
@@ -82,7 +81,36 @@ func (s *Server) configureExecution(ctx context.Context) error {
 				resources.Close()
 				return e
 			}
-			service, e = nodeagent.NewLocal(nodeagent.Config{ID: cfg.ID, StateDir: filepath.Join(s.cfg.DataDir, "execution"), ClusterID: cluster, ControllerIdentity: s.cfg.ControllerIdentity, TemplateID: cfg.TemplateID, Worker: s.cfg.Worker, NodeResources: s.cfg.NodeResources, CheckpointStore: s.cfg.CheckpointStore, EgressBroker: s.cfg.EgressBroker, StorageBindings: s.cfg.StorageBindings, PortMin: cfg.PortMin, PortMax: cfg.PortMax, HTTPPorts: s.cfg.HTTPPorts, MaxInstances: cfg.MaxInstances, MaxSnapshots: s.cfg.MaxSnapshots, MaxConcurrentGuestRequests: s.cfg.MaxConcurrentGuestRequests}, engine, resources)
+			local := nodeagent.Config{
+				ID:                         cfg.ID,
+				StateDir:                   filepath.Join(s.cfg.DataDir, "execution"),
+				ClusterID:                  cluster,
+				ControllerIdentity:         s.cfg.ControllerIdentity,
+				TemplateID:                 cfg.TemplateID,
+				Worker:                     s.cfg.Worker,
+				NodeResources:              s.cfg.NodeResources,
+				CheckpointStore:            s.cfg.CheckpointStore,
+				EgressBroker:               s.cfg.EgressBroker,
+				StorageBindings:            s.cfg.StorageBindings,
+				PortMin:                    cfg.PortMin,
+				PortMax:                    cfg.PortMax,
+				HTTPPorts:                  s.cfg.HTTPPorts,
+				PublicAppPorts:             s.cfg.PublicAppPorts,
+				MaxInstances:               cfg.MaxInstances,
+				MaxSnapshots:               s.cfg.MaxSnapshots,
+				MaxConcurrentGuestRequests: s.cfg.MaxConcurrentGuestRequests,
+				AutoPauseRetentionSeconds:  s.cfg.AutoPauseRetentionSeconds,
+			}
+			if build := s.cfg.TemplateBuild; build != nil && build.Enabled {
+				local.TemplateStore = &build.Store
+				if fc := build.Firecracker; build.Backend == "firecracker" && build.Builder == nil && fc != nil {
+					if err := engine.ReserveBuildSlots(fc.SlotMin, fc.SlotMax); err != nil {
+						resources.Close()
+						return err
+					}
+				}
+			}
+			service, e = nodeagent.NewLocal(local, engine, resources)
 			if e != nil {
 				resources.Close()
 				return e
@@ -264,28 +292,19 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// Relearn declared capabilities once on the pinned transport when a persisted
-	// owner was unavailable at startup, including fixed-template nodes.
+	// A heartbeat may announce a newly pulled template, but only Info on the
+	// pinned transport can establish its manifest identity and geometry.
 	s.router.mu.RLock()
 	node := s.router.byID[h.ID]
-	needsCapability := node != nil && !node.capabilityObserved
+	needsCapability := node != nil && (!node.capabilityObserved || node.unknownReadyTemplate(h.ReadyTemplates))
 	s.router.mu.RUnlock()
 	if needsCapability {
-		start, ok := s.router.beginObservation(node)
-		if !ok {
-			reject(w, 503, "node capabilities unavailable")
-			return
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), observationTimeout)
-		info, err := node.service.Info(ctx)
-		cancel()
-		if err != nil {
-			s.router.observationFailed(node, start)
-			reject(w, 503, "node capabilities unavailable")
-			return
-		}
-		if !s.router.recordObservation(node, info, s.cfg.ClusterID, start) {
-			reject(w, 409, "node capability ownership changed")
+		if err := s.refreshNodeCatalog(r.Context(), node, nil); err != nil {
+			if errors.Is(err, nodeagent.ErrConflict) {
+				reject(w, 409, "node capability ownership changed")
+			} else {
+				reject(w, 503, "node capabilities unavailable")
+			}
 			return
 		}
 	}

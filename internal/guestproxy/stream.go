@@ -1,10 +1,14 @@
 package guestproxy
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,8 +27,11 @@ type streamIO struct {
 	cancel         context.CancelFunc
 	finished       bool
 	interrupted    bool
-	completions    []func()
 	preparedClose  bool
+	hijacked       bool
+	hijackedConn   net.Conn
+	upgradePeer    net.Conn
+	completions    []func()
 	stopCaller     func() bool
 	stopConnection func()
 	callerDone     chan struct{}
@@ -227,7 +234,17 @@ func BindStreamIO(w http.ResponseWriter, r *http.Request) (*http.Request, func()
 		s.input.remaining.Store(r.ContentLength)
 	}
 	ctx = context.WithValue(ctx, streamIOKey{}, s)
-	ctx, s.stopConnection = bindStreamConnection(ctx, func() { stopStreamInput(ctx) })
+	if s.input == nil && r.Header.Get("Upgrade") != "" {
+		// The transport hands off its socket on 101. Keep the final attempt
+		// for hangup observation only; the proxy still owns all relay I/O.
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+			s.mu.Lock()
+			s.upgradePeer = info.Conn
+			s.mu.Unlock()
+		}})
+	} else {
+		ctx, s.stopConnection = bindStreamConnection(ctx, func() { stopStreamInput(ctx) })
+	}
 	bound := r.WithContext(ctx)
 	if s.input != nil {
 		bound.Body = s.input
@@ -237,6 +254,95 @@ func BindStreamIO(w http.ResponseWriter, r *http.Request) (*http.Request, func()
 		s.interrupt()
 	})
 	return bound, s.finish
+}
+
+// BindUpgradeWriter keeps a hijacked downstream socket within the original
+// stream's revocation scope. Only WebSocket requests need this wrapper.
+func BindUpgradeWriter(ctx context.Context, w http.ResponseWriter) http.ResponseWriter {
+	s, ok := ctx.Value(streamIOKey{}).(*streamIO)
+	if !ok {
+		return w
+	}
+	return &upgradeResponseWriter{ResponseWriter: w, stream: s, done: ctx.Done()}
+}
+
+type upgradeResponseWriter struct {
+	http.ResponseWriter
+	stream *streamIO
+	done   <-chan struct{}
+}
+
+// ReverseProxy waits for the opposite copy after a successful CloseWrite.
+// WebSockets have no independent half-streams: hide CloseWrite on both ends
+// so even clean EOF makes the proxy close the whole tunnel.
+type halfCloseStream interface {
+	io.ReadWriteCloser
+	CloseWrite() error
+}
+
+func (u *upgradeResponseWriter) Unwrap() http.ResponseWriter { return u.ResponseWriter }
+
+func (u *upgradeResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(u.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	s := u.stream
+	s.mu.Lock()
+	if s.interrupted || s.finished {
+		s.mu.Unlock()
+		_ = conn.Close()
+		return nil, nil, errors.New("sandbox stream revoked")
+	}
+	s.hijacked, s.hijackedConn = true, conn
+	peer := s.upgradePeer
+	s.mu.Unlock()
+
+	watched := watchUpgrade(conn, peer, u.done)
+	if rw == nil {
+		rw = &bufio.ReadWriter{}
+	}
+	// ReverseProxy writes and flushes the 101 through rw, before either
+	// tunnel copier starts. Reuse the hijacker's buffer, not its raw writer.
+	if rw.Writer == nil {
+		rw.Writer = bufio.NewWriter(watched)
+	} else {
+		if rw.Writer.Buffered() != 0 {
+			// Reset would discard pending output. Supervise the old writer's
+			// flush as well, since it still targets the unwrapped connection.
+			if c, ok := watched.(*upgradeConn); ok {
+				c.check.Reset(upgradeCheckInterval)
+				defer c.check.Stop()
+			}
+			if err := rw.Flush(); err != nil {
+				_ = watched.Close()
+				return nil, nil, err
+			}
+		}
+		rw.Writer.Reset(watched)
+	}
+	if rw.Reader == nil {
+		rw.Reader = bufio.NewReader(watched)
+	} else if rw.Reader.Buffered() != 0 {
+		// ReverseProxy reads the tunnel from conn, not rw.Reader.
+		watched = &bufferedUpgradeConn{Conn: watched, reader: rw.Reader}
+	}
+	return watched, rw, nil
+}
+
+type bufferedUpgradeConn struct {
+	net.Conn
+	mu     sync.Mutex
+	reader *bufio.Reader
+}
+
+func (c *bufferedUpgradeConn) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.reader.Buffered() != 0 {
+		return c.reader.Read(p)
+	}
+	return c.Conn.Read(p)
 }
 
 // PrepareStreamRequest observes transport Close outside ReverseProxy's
@@ -291,6 +397,16 @@ func PrepareStreamResponse(ctx context.Context, w http.ResponseWriter, response 
 	if s.finished {
 		return
 	}
+	if response != nil && response.StatusCode == http.StatusSwitchingProtocols {
+		// Preserve the duplex body and upgrade framing, but not CloseWrite.
+		if body, ok := response.Body.(halfCloseStream); ok {
+			response.Body = struct{ io.ReadWriteCloser }{body}
+		}
+		if s.input != nil {
+			s.input.stop()
+		}
+		return
+	}
 	if response != nil && response.Body != nil {
 		if body, wrapped := response.Body.(*streamResponse); !wrapped || body.stream != s {
 			response.Body = &streamResponse{ReadCloser: response.Body, stream: s}
@@ -342,8 +458,8 @@ func AfterStreamIO(ctx context.Context, complete func()) bool {
 
 func (s *streamIO) interrupt() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.finished || s.interrupted {
+		s.mu.Unlock()
 		return
 	}
 	s.interrupted = true
@@ -354,17 +470,34 @@ func (s *streamIO) interrupt() {
 	// Interrupt the original read before anyone closes a native HTTP/1 body:
 	// its Read and Close share a mutex, and Close can itself drain input.
 	now := time.Now()
+	if conn := s.hijackedConn; conn != nil {
+		s.hijackedConn = nil
+		s.mu.Unlock()
+		// A relay FIN can sit behind an entire blocked TCP send queue.
+		// On revocation discard queued data so the gateway sees the reset.
+		if tc, ok := conn.(*tls.Conn); ok {
+			if tcp, ok := tc.NetConn().(*net.TCPConn); ok {
+				_ = tcp.SetLinger(0)
+			}
+		}
+		_ = conn.SetDeadline(now)
+		_ = conn.Close()
+		return
+	}
 	_ = s.controller.SetReadDeadline(now)
 	// A missing write control is not a successful interruption guarantee.
 	// finish will abort on the handler goroutine in either case.
 	_ = s.controller.SetWriteDeadline(now)
+	s.mu.Unlock()
 }
 
 func (s *streamIO) finish() {
 	s.finishOnce.Do(func() {
 		defer func() {
 			s.joinCaller()
-			s.stopConnection()
+			if s.stopConnection != nil {
+				s.stopConnection()
+			}
 			// Join direct revocation too. Calls after this point are inert.
 			s.mu.Lock()
 			s.finished = true
@@ -400,9 +533,9 @@ func (s *streamIO) settleInput() {
 			s.interrupt()
 		}
 		s.mu.Lock()
-		interrupted := s.interrupted
+		interrupted, hijacked := s.interrupted, s.hijacked
 		s.mu.Unlock()
-		if interrupted {
+		if interrupted || hijacked {
 			return
 		}
 		// Keep interruption live during this possibly blocked downstream

@@ -9,6 +9,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/managementjson"
+	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/worker"
 	"golang.org/x/sys/unix"
 	"io"
@@ -28,27 +29,31 @@ type TLSFiles struct {
 	CAFile   string `json:"caFile"`
 }
 type Config struct {
-	ID                           string                    `json:"id"`
-	StateDir                     string                    `json:"stateDir"`
-	Listen                       string                    `json:"listen"`
-	ControlPlaneURL              string                    `json:"controlPlaneUrl"`
-	ControllerIdentity           string                    `json:"controllerIdentity"`
-	DataGatewayIdentities        []string                  `json:"dataGatewayIdentities,omitempty"`
-	ClusterID                    string                    `json:"clusterId"`
-	TemplateID                   string                    `json:"templateId"`
-	TLS                          TLSFiles                  `json:"tls"`
-	Worker                       worker.Config             `json:"worker"`
-	NodeResources                worker.NodeResourceConfig `json:"nodeResources"`
-	StorageBindings              []core.StorageBinding     `json:"storageBindings"`
-	CheckpointStore              *checkpointstore.Config   `json:"checkpointStore,omitempty"`
-	EgressBroker                 *egressbroker.Config      `json:"egressBroker,omitempty"`
-	HeartbeatIntervalSeconds     int                       `json:"heartbeatIntervalSeconds"`
-	ManagementBodyTimeoutSeconds int                       `json:"managementBodyTimeoutSeconds"`
-	PortMin                      int                       `json:"portMin"`
-	PortMax                      int                       `json:"portMax"`
-	HTTPPorts                    []int                     `json:"httpPorts,omitempty"`
-	MaxInstances                 int                       `json:"maxInstances"`
-	MaxSnapshots                 int                       `json:"maxSnapshots"`
+	ID                           string                     `json:"id"`
+	StateDir                     string                     `json:"stateDir"`
+	Listen                       string                     `json:"listen"`
+	ControlPlaneURL              string                     `json:"controlPlaneUrl"`
+	ControllerIdentity           string                     `json:"controllerIdentity"`
+	DataGatewayIdentities        []string                   `json:"dataGatewayIdentities,omitempty"`
+	ClusterID                    string                     `json:"clusterId"`
+	TemplateID                   string                     `json:"templateId"`
+	TLS                          TLSFiles                   `json:"tls"`
+	Worker                       worker.Config              `json:"worker"`
+	NodeResources                worker.NodeResourceConfig  `json:"nodeResources"`
+	StorageBindings              []core.StorageBinding      `json:"storageBindings"`
+	CheckpointStore              *checkpointstore.Config    `json:"checkpointStore,omitempty"`
+	TemplateStore                *templatebuild.StoreConfig `json:"templateStore,omitempty"`
+	TemplateCacheDir             string                     `json:"templateCacheDir,omitempty"`
+	EgressBroker                 *egressbroker.Config       `json:"egressBroker,omitempty"`
+	HeartbeatIntervalSeconds     int                        `json:"heartbeatIntervalSeconds"`
+	ManagementBodyTimeoutSeconds int                        `json:"managementBodyTimeoutSeconds"`
+	PortMin                      int                        `json:"portMin"`
+	PortMax                      int                        `json:"portMax"`
+	HTTPPorts                    []int                      `json:"httpPorts,omitempty"`
+	PublicAppPorts               []int                      `json:"publicAppPorts,omitempty"`
+	MaxInstances                 int                        `json:"maxInstances"`
+	MaxSnapshots                 int                        `json:"maxSnapshots"`
+	AutoPauseRetentionSeconds    int                        `json:"autoPauseRetentionSeconds,omitempty"`
 
 	// MaxConcurrentGuestRequests bounds live node-to-guest requests; zero uses 64.
 	// This transient forwarding limit is not part of durable execution identity.
@@ -99,6 +104,9 @@ func decodeNodeConfig(source io.Reader) (Config, error) {
 	var extra any
 	if d.Decode(&extra) != io.EOF {
 		return c, errors.New("invalid node agent configuration")
+	}
+	if c.AutoPauseRetentionSeconds < 0 {
+		return c, errors.New("autoPauseRetentionSeconds must not be negative")
 	}
 	if c.MaxConcurrentGuestRequests < 0 {
 		return c, errors.New("invalid maximum concurrent guest requests")
@@ -175,6 +183,27 @@ func transport(c TLSFiles, own, peer string) (*http.Transport, error) {
 	// Retire idle connections well before peers close them, especially for non-retryable creates.
 	return &http.Transport{TLSClientConfig: tc, Proxy: nil, ForceAttemptHTTP2: true, MaxIdleConns: 128, MaxIdleConnsPerHost: 64, IdleConnTimeout: 30 * time.Second, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 0}, nil
 }
+
+// Resolve the longest existing prefix, including dangling symlinks (which
+// fail closed), before MkdirAll can follow an alias into another authority.
+func resolveTemplatePath(path string) (string, error) {
+	parent := path
+	for {
+		_, err := os.Lstat(parent)
+		if err == nil {
+			resolved, err := filepath.EvalSymlinks(parent)
+			if err != nil {
+				return "", err
+			}
+			return filepath.Join(resolved, path[len(parent):]), nil
+		}
+		if !os.IsNotExist(err) || filepath.Dir(parent) == parent {
+			return "", err
+		}
+		parent = filepath.Dir(parent)
+	}
+}
+
 func protectedDir(dir string) error {
 	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
 		return errors.New("agent stateDir must be canonical absolute path")

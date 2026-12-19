@@ -2,10 +2,33 @@ package fctemplate
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/imagespec"
 )
+
+func TestBuilderVMID(t *testing.T) {
+	if !IsBuilderVMID(BuilderVMIDPrefix + strings.ToLower(rand.Text())) {
+		t.Fatal("generated builder ID not recognized")
+	}
+	for _, id := range []string{BuilderVMIDPrefix, "sandbox", "not-" + BuilderVMIDPrefix + "abc", BuilderVMIDPrefix + "../sandbox"} {
+		if IsBuilderVMID(id) {
+			t.Fatalf("not a builder ID: %q", id)
+		}
+	}
+}
 
 func TestDetectContainerRuntime(t *testing.T) {
 	lookup := func(avail ...string) func(string) (string, error) {
@@ -19,11 +42,14 @@ func TestDetectContainerRuntime(t *testing.T) {
 	if rt, err := detectContainerRuntime(lookup("docker", "podman")); err != nil || rt != "docker" {
 		t.Fatalf("both present: got (%q, %v), want (docker, nil)", rt, err)
 	}
-	if rt, err := detectContainerRuntime(lookup("podman")); err != nil || rt != "podman" {
+	if rt, err := detectContainerRuntime(lookup("podman", "buildah")); err != nil || rt != "podman" {
 		t.Fatalf("podman fallback: got (%q, %v), want (podman, nil)", rt, err)
 	}
+	if rt, err := detectContainerRuntime(lookup("buildah")); err != nil || rt != "buildah" {
+		t.Fatalf("buildah fallback: got (%q, %v), want (buildah, nil)", rt, err)
+	}
 	if rt, err := detectContainerRuntime(lookup()); err == nil || rt != "" {
-		t.Fatalf("neither present: got (%q, %v), want error", rt, err)
+		t.Fatalf("none present: got (%q, %v), want error", rt, err)
 	}
 }
 
@@ -86,6 +112,19 @@ func TestValidateBuildOptionsAndContainerBuildArgs(t *testing.T) {
 		})
 	}
 
+	ci := BuildOptions{BaseImage: "python:3.12-slim", WithCodeInterpreter: true}
+	for _, s3 := range []bool{false, true} {
+		ci.WithS3FS = s3
+		want := []string{"build", "--build-arg", "BASE_IMAGE=python:3.12-slim"}
+		if s3 {
+			want = append(want, "--build-arg", "INCLUDE_S3FS=1")
+		}
+		want = append(want, "--build-arg", "INCLUDE_CODE_INTERPRETER=1", "-t", "image", "/work")
+		if got := ContainerBuildArgsWithOptions("image", "/work", ci); !slices.Equal(got, want) {
+			t.Errorf("code interpreter with s3fs=%v: got %v want %v", s3, got, want)
+		}
+	}
+
 	// Root execution omits sudo -n; non-root prepends sudo -n.
 	directCmd := maybeSudoCmd(context.Background(), false, "docker", "build", "-t", "tag:1", "/tmp/work")
 	if !slices.Equal(directCmd.Args, []string{"docker", "build", "-t", "tag:1", "/tmp/work"}) {
@@ -117,6 +156,35 @@ func TestValidateBuildOptionsRejections(t *testing.T) {
 		{"invalid vcpus", func(o *BuildOptions) { o.VCPUs = 0 }},
 		{"invalid memory", func(o *BuildOptions) { o.Memory = 64 }},
 		{"invalid disk", func(o *BuildOptions) { o.DiskMiB = 0 }},
+		{"invalid container runtime", func(o *BuildOptions) { o.ContainerRuntime = "docker --debug" }},
+		{"oversized Dockerfile", func(o *BuildOptions) { o.DockerfileContent = strings.Repeat("a", 256<<10+1) }},
+		{"Dockerfile NUL", func(o *BuildOptions) { o.DockerfileContent = "FROM alpine\x00\n" }},
+		{"build arg key", func(o *BuildOptions) { o.BuildArgs = map[string]string{"0VAR": "a"} }},
+		{"build arg long key", func(o *BuildOptions) { o.BuildArgs = map[string]string{strings.Repeat("a", 65): "v"} }},
+		{"build arg long value", func(o *BuildOptions) { o.BuildArgs = map[string]string{"VAR": strings.Repeat("a", 1025)} }},
+		{"build arg NUL", func(o *BuildOptions) { o.BuildArgs = map[string]string{"VAR": "x\x00"} }},
+		{"build arg CR", func(o *BuildOptions) { o.BuildArgs = map[string]string{"VAR": "x\r"} }},
+		{"build arg LF", func(o *BuildOptions) { o.BuildArgs = map[string]string{"VAR": "x\n"} }},
+		{"too many build args", func(o *BuildOptions) {
+			o.BuildArgs = make(map[string]string, 33)
+			for i := range 33 {
+				o.BuildArgs[fmt.Sprintf("VAR%d", i)] = "x"
+			}
+		}},
+		{"explicit base image conflict", func(o *BuildOptions) {
+			o.BaseImage, o.BuildArgs = "alpine", map[string]string{"BASE_IMAGE": "debian"}
+		}},
+		{"explicit s3fs conflict", func(o *BuildOptions) {
+			o.WithS3FS, o.BuildArgs = true, map[string]string{"INCLUDE_S3FS": "0"}
+		}},
+		{"explicit code interpreter conflict", func(o *BuildOptions) {
+			o.WithCodeInterpreter, o.BuildArgs = true, map[string]string{"INCLUDE_CODE_INTERPRETER": "0"}
+		}},
+		{"oversized start command", func(o *BuildOptions) { o.StartCmd = strings.Repeat("a", 2049) }},
+		{"start command NUL", func(o *BuildOptions) { o.StartCmd = "echo \x00" }},
+		{"oversized readiness command", func(o *BuildOptions) { o.StartCmd, o.ReadyCmd = "true", strings.Repeat("a", 2049) }},
+		{"readiness command NUL", func(o *BuildOptions) { o.StartCmd, o.ReadyCmd = "true", "test \x00" }},
+		{"readiness without start", func(o *BuildOptions) { o.ReadyCmd = "true" }},
 		{"negative port", func(o *BuildOptions) { o.Port = -1 }},
 		{"privileged port", func(o *BuildOptions) { o.Port = 80 }},
 		{"port above range", func(o *BuildOptions) { o.Port = 65536 }},
@@ -128,5 +196,246 @@ func TestValidateBuildOptionsRejections(t *testing.T) {
 				t.Fatalf("expected rejection for %s (%+v)", tc.name, o)
 			}
 		})
+	}
+}
+
+func TestContainerBuildArgsWithOptions(t *testing.T) {
+	o := BuildOptions{
+		VCPUs: 1, Memory: 128, DiskMiB: 1, BaseImage: "python:3.12-slim", WithS3FS: true, WithCodeInterpreter: true,
+		BuildArgs: map[string]string{"Z": "$(echo 'literal'); --tag extra", "A": "", "_MID": "leading whitespace "},
+	}
+	for _, runtime := range []string{"", "docker", "podman", "buildah"} {
+		o.ContainerRuntime = runtime
+		if err := ValidateBuildOptions(o); err != nil {
+			t.Fatalf("%q: valid options rejected: %v", runtime, err)
+		}
+		verb := "build"
+		if runtime == "buildah" {
+			verb = "bud"
+		}
+		want := []string{verb, "--build-arg", "BASE_IMAGE=python:3.12-slim", "--build-arg", "INCLUDE_S3FS=1",
+			"--build-arg", "INCLUDE_CODE_INTERPRETER=1",
+			"--build-arg", "A=", "--build-arg", "Z=$(echo 'literal'); --tag extra", "--build-arg", "_MID=leading whitespace ",
+			"-t", "test:one", "/tmp/build context"}
+		if got := ContainerBuildArgsWithOptions("test:one", "/tmp/build context", o); !slices.Equal(got, want) {
+			t.Fatalf("%q argv = %q, want %q", runtime, got, want)
+		}
+	}
+}
+
+func TestPrepareCodeInterpreterBuildContext(t *testing.T) {
+	envd := filepath.Join(t.TempDir(), "envd")
+	if err := os.WriteFile(envd, []byte("guest envd"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	preset, _ := LookupPreset("code-interpreter")
+	for _, online := range []bool{false, true} {
+		o := BuildOptions{
+			Source: "../../scripts/fc-template", Envd: envd, BaseImage: preset.BaseImage, WithCodeInterpreter: preset.IncludeCodeInterpreter,
+			VCPUs: 1, Memory: preset.RecommendedMemoryMiB, DiskMiB: preset.RecommendedDiskMiB,
+		}
+		if online {
+			o.WithCodeInterpreter = false
+			o.BuildArgs = map[string]string{"INCLUDE_CODE_INTERPRETER": "1"}
+			o.StartCmd, o.ReadyCmd = "exec /app", "test -f /tmp/ready"
+		}
+		work := t.TempDir()
+		if err := ValidateBuildOptions(o); err != nil {
+			t.Fatal(err)
+		}
+		if err := prepareBuildContext(o, work); err != nil {
+			t.Fatal(err)
+		}
+		script, err := os.ReadFile(filepath.Join(work, "codeinterp-kernel.py"))
+		if err != nil || !slices.Equal(script, codeInterpreterKernel) {
+			t.Fatalf("online=%t: missing or incorrect kernel payload: %v", online, err)
+		}
+		if online {
+			if _, err := os.Stat(filepath.Join(work, applicationLauncher)); err != nil {
+				t.Fatalf("missing online application launcher: %v", err)
+			}
+		}
+	}
+}
+
+func TestPrepareInlineBuildContext(t *testing.T) {
+	source, work := t.TempDir(), t.TempDir()
+	envd := filepath.Join(t.TempDir(), "envd.bin")
+	if err := os.WriteFile(filepath.Join(source, "init.sh"), []byte("guest init"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(envd, []byte("guest envd"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// The source intentionally has no stock Dockerfile. Keep the user's
+	// multi-stage recipe and restore root for platform setup after USER.
+	const inline = "FROM alpine AS tools\nRUN echo built >/out\nFROM debian\nCOPY --from=tools /out /out\nUSER nobody"
+	o := BuildOptions{Source: source, Envd: envd, DockerfileContent: inline, StartCmd: "exec /app"}
+	if err := prepareBuildContext(o, work); err != nil {
+		t.Fatal(err)
+	}
+	copied := func(name string) string {
+		t.Helper()
+		content, err := os.ReadFile(filepath.Join(work, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(content)
+	}
+	if got := copied("init.sh"); got != "guest init" {
+		t.Fatalf("init payload = %q", got)
+	}
+	if got := copied("envd"); got != "guest envd" {
+		t.Fatalf("envd payload = %q", got)
+	}
+	recipe := copied("Dockerfile")
+	suffix, ok := strings.CutPrefix(recipe, inline+"\n\nUSER 0\n")
+	if !ok {
+		t.Fatalf("original recipe or stage boundary lost: %s", recipe)
+	}
+	for _, fragment := range []string{"apk add --no-cache bash", "apt-get install -y --no-install-recommends bash",
+		"iproute2", "COPY envd /usr/local/bin/envd\nCOPY init.sh /init.sh", "chmod 755 /init.sh /usr/local/bin/envd",
+		"COPY platform-application /usr/local/bin/platform-application", "chmod 755 /usr/local/bin/platform-application"} {
+		if !strings.Contains(suffix, fragment) {
+			t.Errorf("composed recipe missing %q", fragment)
+		}
+	}
+}
+
+func TestWriteAppManifest(t *testing.T) {
+	for _, tc := range []struct{ name, start, ready, wantReady string }{
+		{name: "agent"},
+		{name: "default readiness", start: "exec /app --label 'two words'", wantReady: ":"},
+		{name: "custom readiness", start: "exec /app", ready: "test -f /tmp/ready", wantReady: "test -f /tmp/ready"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := BuildOptions{Out: t.TempDir(), VCPUs: 2, Memory: 256, DiskMiB: 4, StartCmd: tc.start, ReadyCmd: tc.ready}
+			if err := WriteAppManifest(o); err != nil {
+				t.Fatal(err)
+			}
+			b, err := os.ReadFile(filepath.Join(o.Out, "manifest.json"))
+			if tc.start == "" {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("agent-mode manifest read error = %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var m imagespec.Manifest
+			if err := json.Unmarshal(b, &m); err != nil {
+				t.Fatal(err)
+			}
+			p := m.Launch
+			if m.Version != 2 || p == nil || p.Mode != imagespec.ApplicationMode || p.User != "user" || p.WorkingDir != "/" ||
+				!slices.Equal(p.Command, []string{"/bin/sh", "-c", tc.start}) {
+				t.Fatalf("invalid launch manifest: %+v, launch %+v", m, p)
+			}
+			if r := p.Readiness; r == nil || r.Kind != "command" || r.TimeoutSeconds != 30 ||
+				!slices.Equal(r.Command, []string{"/bin/sh", "-c", tc.wantReady}) {
+				t.Fatalf("invalid readiness: %+v", r)
+			}
+		})
+	}
+}
+
+func TestBuildHealthCancelsInFlightRequest(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started, release := make(chan struct{}, 1), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+	done := make(chan error, 1)
+	go func() { done <- waitBuildHealth(ctx, srv.Client(), srv.URL) }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("health probe did not send a request")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("health probe returned %v after cancellation", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("health probe request ignored cancellation")
+	}
+}
+
+func TestBuildahBuildFromMount(t *testing.T) {
+	bin, work := t.TempDir(), t.TempDir()
+	tree := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tree, "guest-file"), []byte("mounted root"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(t.TempDir(), "runtime-commands")
+	scripts := map[string]string{
+		"buildah": `#!/bin/sh
+set -eu
+printf '%s\n' "$*" >>"$BUILD_LOG"
+case "$1" in
+  bud|from|umount|rm|rmi) ;;
+  mount) printf '%s\n' "$BUILD_TREE" ;;
+  *) exit 1 ;;
+esac
+`,
+		"mkfs.ext4": `#!/bin/sh
+set -eu
+[ "$3" = "-d" ]
+cat "$4/guest-file" >"$5"
+`,
+	}
+	for name, script := range scripts {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("BUILD_TREE", tree)
+	t.Setenv("BUILD_LOG", log)
+	o := BuildOptions{ContainerRuntime: "buildah", DiskMiB: 1}
+	for _, name := range []string{"disk-a.ext4", "disk-b.ext4"} {
+		disk := filepath.Join(work, name)
+		if err := buildContainerDisk(context.Background(), io.Discard, io.Discard, false, o, work, disk); err != nil {
+			t.Fatal(err)
+		}
+		payload, err := os.ReadFile(disk)
+		if err != nil || string(payload) != "mounted root" {
+			t.Fatalf("disk payload = %q, %v", payload, err)
+		}
+	}
+	commands, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(commands)), "\n")
+	if len(lines) != 12 {
+		t.Fatalf("incomplete Buildah lifecycle: %s", commands)
+	}
+	var priorTag string
+	for i := 0; i < len(lines); i += 6 {
+		tag, ok := strings.CutPrefix(lines[i], "bud -t ")
+		tag, _, _ = strings.Cut(tag, " ")
+		_, container, from := strings.Cut(lines[i+1], "from --pull=never --name ")
+		container, _, _ = strings.Cut(container, " ")
+		if !ok || !from || tag == "" || container == "" || tag == priorTag ||
+			lines[i+1] != "from --pull=never --name "+container+" "+tag ||
+			lines[i+2] != "mount "+container || lines[i+3] != "umount "+container ||
+			lines[i+4] != "rm "+container || lines[i+5] != "rmi "+tag {
+			t.Fatalf("wrong or colliding Buildah lifecycle: %q", lines[i:i+6])
+		}
+		priorTag = tag
 	}
 }

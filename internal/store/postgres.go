@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -240,29 +241,37 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	}
 	// Recovery runs under the DataDir owner lock and only recognizes this
 	// writer's private uncommitted marker temporaries.
-	if err = bindPostgresDirectory(ctx, db, cfg.DataDir, schema); err != nil {
+	s := &Store{db: db, owner: owner}
+	if err = s.bindPostgresDirectory(ctx, cfg.DataDir, schema); err != nil {
+		return nil, err
+	}
+	if err = s.recoverInterruptedTemplates(ctx); err != nil {
 		return nil, err
 	}
 	keep = true
-	return &Store{db: db, owner: owner}, nil
+	return s, nil
 }
 
 type postgresDirectory struct {
-	Schema   string `json:"schema"`
-	Identity string `json:"identity"`
+	Schema     string `json:"schema"`
+	Identity   string `json:"identity"`
+	Controller string `json:"controller"`
 }
 
 // An unbound directory may contain only the startup lock and a provisioned
 // vault key. A persisted binding prevents switching to an unrelated database.
-func bindPostgresDirectory(ctx context.Context, db *sql.DB, dir, schema string) error {
+func (s *Store) bindPostgresDirectory(ctx context.Context, dir, schema string) error {
 	if err := recoverMarkerTemps(dir); err != nil {
 		return err
 	}
 	var identity string
-	if err := db.QueryRowContext(ctx, "SELECT identity_token FROM schema_version WHERE singleton=1").Scan(&identity); err != nil {
+	if err := s.db.QueryRowContext(ctx, "SELECT identity_token FROM schema_version WHERE singleton=1").Scan(&identity); err != nil {
 		return databaseError(err)
 	}
-	expected := postgresDirectory{Schema: schema, Identity: identity}
+	// Each replica binds its own private directory. The cluster identity and
+	// controller TLS name are shared, so neither can identify a dead builder.
+	s.controller = rand.Text()
+	expected := postgresDirectory{Schema: schema, Identity: identity, Controller: s.controller}
 	const filename = "postgres-state.json"
 	f, err := os.OpenFile(filepath.Join(dir, filename), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err == nil {
@@ -272,9 +281,14 @@ func bindPostgresDirectory(ctx context.Context, db *sql.DB, dir, schema string) 
 			return errors.New("invalid PostgreSQL dataDir binding")
 		}
 		var actual postgresDirectory
-		if json.NewDecoder(f).Decode(&actual) != nil || actual != expected {
+		if json.NewDecoder(f).Decode(&actual) != nil || actual.Schema != schema || actual.Identity != identity {
 			return errors.New("dataDir belongs to a different PostgreSQL database or schema")
 		}
+		if actual.Controller == "" {
+			// Upgrade an existing pre-v5 directory without changing its binding.
+			return persistPrivateJSON(dir, filename, expected)
+		}
+		s.controller = actual.Controller
 		return nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {

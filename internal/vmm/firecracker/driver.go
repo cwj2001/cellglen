@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -49,12 +50,16 @@ type Status struct {
 	Run   RunIdentity `json:"run"`
 	Alive bool        `json:"alive"`
 	Slot  int         `json:"slot"`
+	UFFD  bool        `json:"uffd"`
+	Pager RunIdentity `json:"pager,omitzero"`
 }
 type ListEntry struct {
 	ID        string      `json:"id"`
 	Slot      int         `json:"slot"`
 	Run       RunIdentity `json:"run"`
 	Alive     bool        `json:"alive"`
+	UFFD      bool        `json:"uffd"`
+	Pager     RunIdentity `json:"pager,omitzero"`
 	Namespace string      `json:"namespace"`
 }
 type Snapshot struct{ Mem, State string }
@@ -72,6 +77,9 @@ const (
 type Driver struct {
 	Root, Helper string
 	DiskLimits   RootfsLimits
+
+	uffdMu       sync.Mutex
+	uffdHandlers map[string]*UFFDHandler
 
 	// Defaults to LoadJailConfig; tests can supply a non-root fixture.
 	loadAPIJailConfig func(string) (JailConfig, error)
@@ -96,9 +104,14 @@ func (d *Driver) vm(id string) (VM, error) {
 	return VM{id, filepath.Join(d.Root, "vms", id)}, nil
 }
 
+type startOptions struct {
+	configuration SpawnConfiguration
+	snapshotID    string
+	uffd          bool
+}
+
 // start materializes the per-VM disk and has the helper spawn the jailed VMM.
-// restore is the host snapshot to bind read-only, or zero for a cold boot.
-func (d *Driver) start(ctx context.Context, id, rootfs string, restore Snapshot, n Network, p Placement, configuration SpawnConfiguration) (RunIdentity, error) {
+func (d *Driver) start(ctx context.Context, id, rootfs string, n Network, p Placement, opts startOptions) (RunIdentity, error) {
 	v, err := d.vm(id)
 	if err != nil {
 		return RunIdentity{}, err
@@ -139,17 +152,18 @@ func (d *Driver) start(ctx context.Context, id, rootfs string, restore Snapshot,
 		return RunIdentity{}, err
 	}
 	args := []string{"spawn", "--id", id, "--slot", strconv.Itoa(index)}
-	if restore != (Snapshot{}) {
-		snapshot, e := d.snapshotID(restore)
-		if e != nil {
-			return RunIdentity{}, e
+	mode := "cold"
+	if opts.snapshotID != "" {
+		mode = "load"
+		args = append(args, "--snapshot", opts.snapshotID)
+		if opts.uffd {
+			args = append(args, "--uffd")
 		}
-		args = append(args, "--snapshot", snapshot)
 	}
 	if p.Name != "" {
 		args = append(args, "--group", p.Name)
 	}
-	payload, err := json.Marshal(configuration)
+	payload, err := json.Marshal(opts.configuration)
 	if err != nil {
 		return RunIdentity{}, err
 	}
@@ -163,10 +177,6 @@ func (d *Driver) start(ctx context.Context, id, rootfs string, restore Snapshot,
 	}
 	// The monitor socket remains root-only until root performs the first guest
 	// execution under current-policy authorization and hands the socket over.
-	mode := "cold"
-	if restore != (Snapshot{}) {
-		mode = "load"
-	}
 	_, err = d.helper(ctx, "boot", "--id", id, "--slot", strconv.Itoa(index), "--mode", mode)
 	return r, err
 }
@@ -181,13 +191,37 @@ func (d *Driver) Boot(ctx context.Context, id string, m Machine, rootfs string, 
 	if m.VCPUs < 1 || m.MemoryMiB < 1 {
 		return r, errors.New("invalid machine size")
 	}
-	return d.start(ctx, id, rootfs, Snapshot{}, n, p, SpawnConfiguration{VCPUs: m.VCPUs, MemoryMiB: m.MemoryMiB, BootArgs: args})
+	return d.start(ctx, id, rootfs, n, p, startOptions{configuration: SpawnConfiguration{VCPUs: m.VCPUs, MemoryMiB: m.MemoryMiB, BootArgs: args}})
 }
 func (d *Driver) Restore(ctx context.Context, id string, s Snapshot, rootfs string, n Network, p Placement) (RunIdentity, error) {
 	if !filepath.IsAbs(s.Mem) || !filepath.IsAbs(s.State) {
 		return RunIdentity{}, errors.New("snapshot paths must be absolute")
 	}
-	return d.start(ctx, id, rootfs, s, n, p, SpawnConfiguration{})
+	snapshot, err := d.snapshotID(s)
+	if err != nil {
+		return RunIdentity{}, err
+	}
+	return d.start(ctx, id, rootfs, n, p, startOptions{snapshotID: snapshot})
+}
+
+// RestoreWithUFFD uses the caller's listener as the only RAM source. Mem
+// may be omitted for a diff; only the snapshot ID and mode go to root.
+func (d *Driver) RestoreWithUFFD(ctx context.Context, id string, s Snapshot, rootfs string, n Network, p Placement, uffdSock string) (RunIdentity, error) {
+	snapshot, err := d.snapshotID(s)
+	if err != nil {
+		return RunIdentity{}, err
+	}
+	expected, err := d.UFFDSocketPath(id)
+	if err != nil {
+		return RunIdentity{}, err
+	}
+	if uffdSock != expected || filepath.Clean(d.Root) != d.Root {
+		return RunIdentity{}, errors.New("UFFD socket must be the VM's canonical uffd.sock")
+	}
+	if err := checkUFFDSocket(filepath.Dir(expected), os.Geteuid()); err != nil {
+		return RunIdentity{}, fmt.Errorf("check UFFD socket: %w", err)
+	}
+	return d.start(ctx, id, rootfs, n, p, startOptions{snapshotID: snapshot, uffd: true})
 }
 func (d *Driver) Pause(ctx context.Context, id string) error {
 	return d.api(ctx, id, "PATCH", "/vm", map[string]string{"state": "Paused"})
@@ -323,6 +357,10 @@ func ProcessIdentity(pid int) (RunIdentity, bool, error) {
 		return RunIdentity{}, false, err
 	}
 	defer unix.Close(fd)
+	return pinnedProcessIdentity(pid, fd)
+}
+
+func pinnedProcessIdentity(pid, fd int) (RunIdentity, bool, error) {
 	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if isProcStatGone(err) {
 		return RunIdentity{}, false, nil
@@ -350,8 +388,14 @@ func ProcessIdentity(pid int) (RunIdentity, bool, error) {
 	exited, err := pollGroupExit(fd, 0)
 	return identity, !exited, err
 }
-func (d *Driver) status(ctx context.Context, id string) (Status, error) {
-	return d.statusSlot(ctx, id, 0)
+
+// Status includes the root-recorded paging custody of the current run.
+func (d *Driver) Status(ctx context.Context, id string) (Status, error) {
+	s, err := d.statusSlot(ctx, id, 0)
+	if err != nil && ctx.Err() != nil {
+		return Status{}, ctx.Err()
+	}
+	return s, err
 }
 func (d *Driver) statusSlot(ctx context.Context, id string, slot int) (Status, error) {
 	var s Status
@@ -380,11 +424,19 @@ func (d *Driver) Alive(id string) (RunIdentity, bool, error) {
 
 // AliveContext bounds the helper status lookup by the caller's proof lifetime.
 func (d *Driver) AliveContext(ctx context.Context, id string) (RunIdentity, bool, error) {
-	s, err := d.status(ctx, id)
-	if err != nil && ctx.Err() != nil {
-		return RunIdentity{}, false, ctx.Err()
-	}
+	s, err := d.Status(ctx, id)
 	return s.Run, s.Alive, err
+}
+
+// KillUFFDRun fences only the observed run. The helper checks both identity
+// fields under the slot lock. Normal removal still owns disk/network cleanup.
+func (d *Driver) KillUFFDRun(ctx context.Context, id string, slot int, run RunIdentity) error {
+	if !validID.MatchString(id) || slot < 1 || slot > 32767 || run.PID <= 0 || run.StartTicks == 0 {
+		return errors.New("invalid UFFD run identity")
+	}
+	_, err := d.helper(ctx, "kill", "--id", id, "--slot", strconv.Itoa(slot),
+		"--pid", strconv.Itoa(run.PID), "--start-ticks", strconv.FormatUint(run.StartTicks, 10))
+	return err
 }
 func (d *Driver) Kill(ctx context.Context, id string) error {
 	return d.killWithSlot(ctx, id, 0)
@@ -395,7 +447,7 @@ func (d *Driver) KillSlot(ctx context.Context, id string, slot int) error {
 	}
 	return d.killWithSlot(ctx, id, slot)
 }
-func (d *Driver) killWithSlot(ctx context.Context, id string, slot int) error {
+func (d *Driver) killWithSlot(ctx context.Context, id string, slot int) (err error) {
 	v, err := d.vm(id)
 	if err != nil {
 		return err
@@ -405,24 +457,40 @@ func (d *Driver) killWithSlot(ctx context.Context, id string, slot int) error {
 		return err
 	}
 	if s.Slot != 0 {
-		slotArg := strconv.Itoa(s.Slot)
-		if _, err = d.helper(ctx, "kill", "--id", id, "--slot", slotArg); err != nil {
+		if _, err = d.helper(ctx, "kill", "--id", id, "--slot", strconv.Itoa(s.Slot)); err != nil {
 			return err
 		}
-		if _, err = d.helper(ctx, "clean", "--id", id, "--slot", slotArg); err != nil {
+	}
+	// A failed status or kill is not proof of absence. Keep paging until
+	// the helper has confirmed that the guest can no longer fault.
+	if uffdErr := d.CloseUFFD(id); uffdErr != nil {
+		defer func() { err = errors.Join(err, uffdErr) }()
+	}
+	if s.Slot != 0 {
+		if _, err = d.helper(ctx, "clean", "--id", id, "--slot", strconv.Itoa(s.Slot)); err != nil {
 			return err
 		}
 	}
 	// This is node authority, not root authority: it owns its disk directory.
 	return os.RemoveAll(v.Dir)
 }
-func (d *Driver) List() ([]string, error) {
-	out, err := d.helper(context.Background(), "list")
+
+// ListEntries retains slot and process identities for recovery decisions.
+func (d *Driver) ListEntries(ctx context.Context) ([]ListEntry, error) {
+	out, err := d.helper(ctx, "list")
 	if err != nil {
 		return nil, err
 	}
 	var entries []ListEntry
 	if err = json.Unmarshal(out, &entries); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+func (d *Driver) List() ([]string, error) {
+	entries, err := d.ListEntries(context.Background())
+	if err != nil {
 		return nil, err
 	}
 	ids := make([]string, 0, len(entries))
@@ -473,8 +541,9 @@ func (d *Driver) snapshotDirID(dir string) (string, error) {
 	return id, nil
 }
 func (d *Driver) snapshotID(s Snapshot) (string, error) {
-	id, err := d.snapshotDirID(filepath.Dir(s.Mem))
-	if err != nil || s.Mem != filepath.Join(d.Root, "snapshots", id, "snapshot.mem") || s.State != filepath.Join(d.Root, "snapshots", id, "snapshot.state") {
+	dir := filepath.Dir(s.State)
+	id, err := d.snapshotDirID(dir)
+	if err != nil || s.State != filepath.Join(dir, "snapshot.state") || s.Mem != "" && s.Mem != filepath.Join(dir, "snapshot.mem") {
 		return "", errors.New("invalid snapshot input layout")
 	}
 	return id, nil
@@ -490,11 +559,11 @@ func KillIdentity(r RunIdentity) error {
 		return err
 	}
 	defer unix.Close(fd)
-	current, _, err := ProcessIdentity(r.PID)
+	current, alive, err := pinnedProcessIdentity(r.PID, fd)
 	if err != nil {
 		return err
 	}
-	if current != r {
+	if !alive || current != r {
 		return nil
 	}
 	if err = unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0); err != nil && !errors.Is(err, unix.ESRCH) {

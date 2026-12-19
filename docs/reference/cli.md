@@ -1,6 +1,6 @@
 # CellGlen CLI
 
-`cellglen` provisions hosts, runs controller/worker/gateway daemons, and manages sandboxes. Install from a verified v0.2.0 release archive or build locally (`go build -o ./bin/ ./cmd/cellglen ./cmd/cellglen-envd ./cmd/vmm-helper`). Run `cellglen <group> --help` (or `--help-advanced`) for exact flags.
+`cellglen` provisions hosts, runs controller/worker/gateway daemons, and manages sandboxes. Install from a verified v0.3.0 release archive or build locally (`go build -o ./bin/ ./cmd/cellglen ./cmd/cellglen-envd ./cmd/vmm-helper`). Run `cellglen <group> --help` (or `--help-advanced`) for exact flags.
 
 ## Grammar, output, and cached handles
 
@@ -23,7 +23,7 @@ Operate on local files, PostgreSQL, or systemd (no remote client profile require
 | Command | Behavior |
 | --- | --- |
 | `version` | Print compiled build identity offline (no profile loaded). |
-| `up [--dir ABS_DIR] [--user USER] [--preset base\|python\|node] [--listen HOST:PORT] [--enable-disk-quota] [--with-s3fs] [--dry-run]` | Guided single-host install (`artifacts fetch` → `init` → `host setup` → `doctor` → `template build` → `service start`). Live run requires root + non-root `--user`; defaults `127.0.0.1:8443`, `base`. |
+| `up [--dir ABS_DIR] [--user USER] [--preset base\|python\|node\|code-interpreter] [--listen HOST:PORT] [--enable-disk-quota] [--with-s3fs] [--dry-run]` | Guided single-host install (`artifacts fetch` → `init` → `host setup` → `doctor` → `template build` → `service start`). Live run requires root + non-root `--user`; defaults `127.0.0.1:8443`, `base` (`code-interpreter` defaults to `1024 MiB` RAM / `2048 MiB` disk). |
 | `serve controller\|node-agent\|gateway -config FILE` | Run daemon in foreground (`--version` prints offline build info; controller supports `--publish-config --expected-revision N`). |
 | `artifacts fetch [--out ABS_DIR] [--artifacts-file FILE] [--dry-run]` | Download and SHA-256 verify pinned Firecracker + guest kernel into `/opt/cellglen` (honors proxy env vars). |
 | `init --dir ABS_DIR [OPTIONS]` | Initialize private single-host deployment (`policy.sqlite`, `defaultStorageMode: "none"`, TLS, client profile); refuses nonempty dir. |
@@ -86,7 +86,7 @@ Role bundles are unsigned `0600` archives containing CA-signed leaf certs/keys (
 | `host policy-apply --file FILE [--initial] [--dry-run]` | Validate and atomically install `/etc/cellglen/vmm-helper.json` (root + drained slots required; `vmm-helper daemon` detects changes automatically or on `SIGHUP`). |
 | `doctor [--dir DEPLOY_DIR] [OPTIONS]` | Role-specific host (including `vmm_helper_daemon` socket check) and offline config checks without changing deployment state (`--helper`, `--helper-config`, `--firecracker`, `--kernel`, `--envd`). Separate controller/cluster dirs also check cert expiry and vault keys ([vault key](configuration.md#secret-vault-key)); single-host `sandboxd.json` runs offline config + host checks only. |
 | `service status\|start\|stop\|restart\|logs [--name UNIT]` | Manage installed `cellglen-{local,controller,node-agent,data-gateway,vmm-helper}.service` (`start --enable`; `logs [-n 100] [-f]`; `--name vmm-helper` targets the resident helper daemon; pass `--name` when multiple units exist). |
-| `template build --out ABS_DIR (--preset NAME \| --image IMAGE) [OPTIONS]` | Build a pristine Firecracker template (`base\|python\|node` or custom OCI image; see complete flags in [Templates](../guides/templates.md#build-a-template)). |
+| `template build --out ABS_DIR (--preset NAME \| --image IMAGE) [OPTIONS]` | Build a pristine Firecracker template (`base\|python\|node\|code-interpreter` or custom OCI image; see complete flags in [Templates](../guides/templates.md#build-a-template)). |
 
 ## Configuration checks, node admin, and diagnostics
 
@@ -104,7 +104,7 @@ Role bundles are unsigned `0600` archives containing CA-signed leaf certs/keys (
 
 | Command | Behavior |
 | --- | --- |
-| `sandbox create [OPTIONS]` | Non-idempotent `POST /v2/sandboxes` (`--template`, `--storage-mode none\|binding`, `--storage-binding`, repeatable `--credential`, `--request-file`, `--receipt`). Without `--request-file`, falls back to `profile.defaults.templateID`; **with `--request-file`, the profile default is skipped** so the file or `--template` must supply a template ID. Request files omit `volumeMounts` and dynamic `network.rules` (use `sandbox network set`). |
+| `sandbox create [OPTIONS]` | Non-idempotent `POST /v2/sandboxes` (`--template`, `--storage-mode none\|binding`, `--storage-binding`, repeatable `--credential`, `--auto-pause`, `--request-file`, `--receipt`). Without `--request-file`, falls back to `profile.defaults.templateID`; **with `--request-file`, the profile default is skipped** so the file or `--template` must supply a template ID. Request files omit `volumeMounts` and dynamic `network.rules` (use `sandbox network set`). |
 | `sandbox create-intent --request-file FILE` · `sandbox intent-get` | Submit a scoped create intent or inspect read-only via `--request-file FILE` or `--descriptor DESCRIPTOR` ([create intents](../guides/create-intents.md)). |
 | `sandbox get\|list\|delete` | Inspect (`get ID`), filter/paginate (`list --limit --next-token --order --state --filter-template`), or remove (`delete ID`). |
 | `sandbox connect\|timeout` | Get/resume handle (`connect ID [--seconds N]`; omitted `--seconds` preserves lease) or extend-only lease update (`timeout ID --seconds N`, `1..86400`). |

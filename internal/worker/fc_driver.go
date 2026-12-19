@@ -12,9 +12,21 @@ import (
 
 type fcDriverAdapter struct{ *firecracker.Driver }
 
+var _ fcUFFDRestoreDriver = fcDriverAdapter{}
+var _ fcCustodyDriver = fcDriverAdapter{}
+
+func (n fcNetwork) driverNetwork() firecracker.Network {
+	return firecracker.Network{Namespace: n.Namespace, TapName: n.TapName, GuestMAC: n.GuestMAC}
+}
+
 func (d fcDriverAdapter) Restore(ctx context.Context, id string, s fcSnapshot, disk string, n fcNetwork, p RuntimeCPUPlacement) (fcRun, error) {
-	r, e := d.Driver.Restore(ctx, id, firecracker.Snapshot{Mem: s.Mem, State: s.State}, disk, firecracker.Network{Namespace: n.Namespace, TapName: n.TapName, GuestMAC: n.GuestMAC}, firecracker.Placement{Name: p.Name})
-	return fcRun{r.PID, r.StartTicks}, e
+	r, err := d.Driver.Restore(ctx, id, firecracker.Snapshot(s), disk, n.driverNetwork(), firecracker.Placement{Name: p.Name})
+	return fcRun(r), err
+}
+
+func (d fcDriverAdapter) RestoreWithUFFD(ctx context.Context, id string, s fcSnapshot, disk string, n fcNetwork, p RuntimeCPUPlacement, uffdSock string) (fcRun, error) {
+	r, err := d.Driver.RestoreWithUFFD(ctx, id, firecracker.Snapshot(s), disk, n.driverNetwork(), firecracker.Placement{Name: p.Name}, uffdSock)
+	return fcRun(r), err
 }
 func (d fcDriverAdapter) CreateSnapshot(ctx context.Context, id, dest string) error {
 	return d.Driver.CreateSnapshot(ctx, id, dest)
@@ -23,11 +35,8 @@ func (d fcDriverAdapter) CreateDiffSnapshot(ctx context.Context, id, dest string
 	return d.Driver.CreateDiffSnapshot(ctx, id, dest)
 }
 func (d fcDriverAdapter) Alive(id string) (fcRun, bool, error) {
-	return d.AliveContext(context.Background(), id)
-}
-func (d fcDriverAdapter) AliveContext(ctx context.Context, id string) (fcRun, bool, error) {
-	r, ok, e := d.Driver.AliveContext(ctx, id)
-	return fcRun{r.PID, r.StartTicks}, ok, e
+	r, ok, e := d.Driver.Alive(id)
+	return fcRun(r), ok, e
 }
 func (d fcDriverAdapter) KillSlot(ctx context.Context, id string, slot int) error {
 	return d.Driver.KillSlot(ctx, id, slot)

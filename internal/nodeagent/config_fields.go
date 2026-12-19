@@ -4,8 +4,12 @@ import (
 	"errors"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/worker"
+	"path/filepath"
+	"slices"
+	"strings"
 )
 
 // NormalizeConfigFields applies node defaults and validates configuration fields
@@ -71,6 +75,16 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 	} else {
 		c.HTTPPorts = nil
 	}
+	var err error
+	c.PublicAppPorts, err = guestproxy.NormalizePublicAppPorts(c.PublicAppPorts)
+	if err != nil {
+		return c, err
+	}
+	for _, port := range c.PublicAppPorts {
+		if _, ok := slices.BinarySearch(c.HTTPPorts, port); !ok {
+			return c, errors.New("publicAppPorts must be declared in httpPorts")
+		}
+	}
 	if c.MaxInstances == 0 {
 		portCount := len(c.HTTPPorts) + 1
 		if c.PortMax-c.PortMin+1 < portCount {
@@ -83,6 +97,9 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 	}
 	if c.MaxInstances < 1 || c.MaxSnapshots < 1 {
 		return c, errors.New("invalid node limits")
+	}
+	if c.AutoPauseRetentionSeconds < 0 {
+		return c, errors.New("autoPauseRetentionSeconds must not be negative")
 	}
 	if c.MaxConcurrentGuestRequests < 0 {
 		return c, errors.New("invalid maximum concurrent guest requests")
@@ -106,10 +123,78 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 		}
 		bindings[binding.ID] = true
 	}
+	if c.TemplateStore != nil {
+		if err := c.TemplateStore.Validate(); err != nil {
+			return c, err
+		}
+		if c.TemplateCacheDir == "" {
+			c.TemplateCacheDir = filepath.Join(c.StateDir, "template-cache")
+		}
+	}
+	if c.TemplateCacheDir != "" {
+		if err := validateTemplateCacheDir(c, c.TemplateCacheDir, false); err != nil {
+			return c, err
+		}
+	}
 	if c.EgressBroker != nil {
 		if err := egressbroker.ValidateConfigFields(*c.EgressBroker); err != nil {
 			return c, err
 		}
 	}
 	return c, nil
+}
+
+// Field-only validation must also work for configurations on another host.
+// At startup repeat the check against the existing filesystem ancestors.
+func validateTemplateCacheDir(c Config, cache string, localPaths bool) error {
+	if !filepath.IsAbs(cache) || filepath.Clean(cache) != cache || cache == "/" || strings.ContainsRune(cache, 0) {
+		return errors.New("nodeagent templateCacheDir must be a canonical absolute non-root path")
+	}
+	if localPaths {
+		if resolved, err := resolveTemplatePath(cache); err != nil || resolved != cache {
+			return errors.New("nodeagent templateCacheDir must not traverse symlinks")
+		}
+	}
+	contains := func(parent, path string) bool {
+		return parent == path || parent == "/" || strings.HasPrefix(path, parent+"/")
+	}
+	// StateDir itself may contain a dedicated cache, but never the reverse.
+	paths := []string{c.StateDir, c.Worker.Home, c.Worker.TemplateDir, c.NodeResources.StateDir,
+		c.Worker.Firecracker, c.Worker.Kernel, c.Worker.Helper, c.TLS.KeyFile, c.TLS.CertFile, c.TLS.CAFile}
+	for _, name := range []string{"agent.lock", "agent.sqlite", "agent.sqlite-wal", "agent.sqlite-shm", "agent.sqlite-journal",
+		"egress-audit.sqlite", "egress-audit.sqlite-journal", "outcomes", "checkpoint-downloads", "checkpoint-exports"} {
+		paths = append(paths, filepath.Join(c.StateDir, name))
+	}
+	for _, spec := range c.Worker.Templates {
+		paths = append(paths, spec.Dir)
+	}
+	if c.TemplateStore != nil {
+		paths = append(paths, c.TemplateStore.LocalDir)
+		if s := c.TemplateStore.S3; s != nil {
+			paths = append(paths, s.CredentialsFile, s.CAFile)
+		}
+	}
+	if s := c.CheckpointStore; s != nil {
+		paths = append(paths, s.CredentialsFile, s.CAFile)
+	}
+	for _, binding := range c.StorageBindings {
+		paths = append(paths, binding.Storage.CredentialsFile, binding.Storage.CAFile)
+	}
+	for i, path := range paths {
+		if path == "" {
+			continue
+		}
+		path = filepath.Clean(path)
+		if localPaths {
+			var err error
+			path, err = resolveTemplatePath(path)
+			if err != nil {
+				return errors.New("cannot verify nodeagent templateCacheDir isolation")
+			}
+		}
+		if contains(cache, path) || i != 0 && contains(path, cache) {
+			return errors.New("nodeagent templateCacheDir overlaps an authoritative path")
+		}
+	}
+	return nil
 }

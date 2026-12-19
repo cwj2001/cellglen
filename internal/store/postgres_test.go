@@ -2,10 +2,12 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -312,7 +314,7 @@ func TestPostgresMarkerRecoveryPreservesUnknownFiles(t *testing.T) {
 }
 
 func TestPostgresPolicySchemaRejectsUnsupportedVersions(t *testing.T) {
-	for _, version := range []int{0, -1, 1, 5} {
+	for _, version := range []int{0, -1, 1, 6} {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			s, cfg := privateStore(t)
 			ctx := context.Background()
@@ -334,7 +336,7 @@ func TestPostgresPolicySchemaRejectsUnsupportedVersions(t *testing.T) {
 	}
 }
 
-func TestPostgresFreshSchemaHasOnlyPolicyTables(t *testing.T) {
+func TestPostgresFreshSchemaTables(t *testing.T) {
 	s, cfg := privateStore(t)
 	ctx := context.Background()
 	rows, err := s.db.QueryContext(ctx, "SELECT table_name FROM information_schema.tables WHERE table_schema=$1 ORDER BY table_name", cfg.Schema)
@@ -357,6 +359,8 @@ func TestPostgresFreshSchemaHasOnlyPolicyTables(t *testing.T) {
 		"cluster_nodes",
 		"cluster_policy_metadata",
 		"configuration_publications",
+		"managed_template_names",
+		"managed_templates",
 		"node_policy",
 		"node_policy_actions",
 		"schema_version",
@@ -364,6 +368,80 @@ func TestPostgresFreshSchemaHasOnlyPolicyTables(t *testing.T) {
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("unexpected tables in fresh PostgreSQL schema: got %v want %v", got, want)
 	}
+}
+
+func TestPostgresSchemaFourUpgradeRetainsPolicyAndPublications(t *testing.T) {
+	s, cfg, n, request := policyActionFixture(t)
+	ctx := t.Context()
+	if _, err := s.db.ExecContext(ctx, "DROP TABLE managed_template_names, managed_templates"); err != nil {
+		t.Fatal(err)
+	}
+	var identity string
+	if err := s.db.QueryRowContext(ctx, "UPDATE schema_version SET version=4 WHERE singleton=1 RETURNING identity_token").Scan(&identity); err != nil {
+		t.Fatal(err)
+	}
+
+	config := publicationConfig(n)
+	config.ClusterID = request.ClusterID
+	first, err := s.PublishConfiguration(ctx, 0, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.ControllerIdentity = "next-controller"
+	latest, err := s.PublishConfiguration(ctx, first.Revision, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	action, err := s.DecideNodePolicyAction(ctx, request, "")
+	if err != nil || action.Decision != "committed" {
+		t.Fatalf("action: %+v, %v", action, err)
+	}
+	before, err := s.ReadNodePolicy(ctx, n.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-v5 directories bound the schema and database identity, but had
+	// no per-directory controller identity for managed template ownership.
+	const marker = "postgres-state.json"
+	if err := persistPrivateJSON(cfg.DataDir, marker, map[string]string{"schema": cfg.Schema, "identity": identity}); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	var version int
+	var upgradedIdentity string
+	if err := reopened.db.QueryRowContext(ctx, "SELECT version,identity_token FROM schema_version WHERE singleton=1").Scan(&version, &upgradedIdentity); err != nil || version != 5 || upgradedIdentity != identity {
+		t.Fatalf("upgrade changed schema identity/version: %d, %v", version, err)
+	}
+	data, err := os.ReadFile(filepath.Join(cfg.DataDir, marker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var binding postgresDirectory
+	if err := json.Unmarshal(data, &binding); err != nil || binding.Schema != cfg.Schema || binding.Identity != identity || binding.Controller == "" || binding.Controller != reopened.controller {
+		t.Fatalf("upgrade did not preserve binding and persist controller identity: %v", err)
+	}
+	if after, err := reopened.ReadNodePolicy(ctx, n.ID); err != nil || after != before {
+		t.Fatalf("upgrade changed custody/policy: %+v, %v", after, err)
+	}
+	if got, err := reopened.ReadNodePolicyAction(ctx, request.ActionID); err != nil || got != action {
+		t.Fatalf("upgrade changed action history: %+v, %v", got, err)
+	}
+	if got, err := reopened.Configuration(ctx); err != nil || !reflect.DeepEqual(got, latest) {
+		t.Fatalf("upgrade changed current publication: %+v, %v", got, err)
+	}
+	if got, err := reopened.PublishConfiguration(ctx, first.PreviousRevision, first.Configuration); err != nil || !reflect.DeepEqual(got, first) {
+		t.Fatalf("upgrade lost historical publication: %+v, %v", got, err)
+	}
+
+	testManagedTemplates(t, reopened, reopened)
 }
 
 func TestPostgresMarkerRecoveryRequiresDirectoryOwnerLock(t *testing.T) {

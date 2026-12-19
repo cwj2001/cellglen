@@ -326,6 +326,47 @@ func (h *harness) request() CreateRequest {
 	mustOK(h.t, e)
 	return CreateRequest{ID: id, TemplateID: h.cfg.TemplateID, StorageBindingID: "dataset-a", TimeoutSeconds: 3600, EnvVars: map[string]string{"PRIVATE_VALUE": "restored-value"}, Metadata: map[string]string{"source": "captured"}}
 }
+
+type startupBuilderEngine struct {
+	*stateEngine
+	orphan string
+	err    error
+}
+
+func (e *startupBuilderEngine) ReapOrphanedBuildVMs(ctx context.Context) error {
+	if e.err != nil {
+		return e.err
+	}
+	return e.Remove(ctx, core.Instance{ID: e.orphan})
+}
+
+func TestStartupOwnershipReapsBuildersBeforeInventory(t *testing.T) {
+	r, err := worker.NewNodeResources(worker.NodeResourceConfig{StateDir: filepath.Join(t.TempDir(), "resources"), MemoryPoolBytes: 1 << 30})
+	mustOK(t, err)
+	t.Cleanup(func() { r.Close() })
+	h := newHarnessConfig(t, r, 43000, 43010)
+	engine := &startupBuilderEngine{stateEngine: h.engine, orphan: "template-builder-orphan", err: errors.New("slot cleanup failed")}
+	engine.live[engine.orphan] = core.Instance{ID: engine.orphan}
+	if _, err := NewLocal(h.cfg, engine, r); !errors.Is(err, engine.err) {
+		t.Fatalf("startup ignored failed cleanup: %v", err)
+	}
+	engine.err = nil
+	for _, id := range []string{"template-builder-misplaced", "foreign"} {
+		engine.live[id] = core.Instance{ID: id}
+		if _, err := NewLocal(h.cfg, engine, r); err == nil || err.Error() != "untracked native execution requires controlled import" {
+			t.Fatalf("untracked %q did not fence startup: %v", id, err)
+		}
+		delete(engine.live, id)
+	}
+	engine.live[engine.orphan] = core.Instance{ID: engine.orphan}
+	service, err := NewLocal(h.cfg, engine, r)
+	mustOK(t, err)
+	mustOK(t, service.Close())
+	if len(engine.live) != 0 {
+		t.Fatalf("unreaped native execution: %v", engine.live)
+	}
+}
+
 func testServices(t *testing.T, run func(*testing.T, *harness, Service)) {
 	t.Helper()
 	for _, mode := range []string{"remote", "local"} {

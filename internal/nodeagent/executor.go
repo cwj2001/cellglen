@@ -1,6 +1,7 @@
 package nodeagent
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -55,6 +56,11 @@ func (a *Agent) validateStartupOwnership(parent context.Context) error {
 	if err := a.validateSuspensionBackingOwnership(ctx); err != nil {
 		return err
 	}
+	if reaper, ok := a.engine.(interface{ ReapOrphanedBuildVMs(context.Context) error }); ok {
+		if err := reaper.ReapOrphanedBuildVMs(ctx); err != nil {
+			return err
+		}
+	}
 	ids, err := a.engine.RunningIDs(ctx)
 	if err != nil {
 		return errors.New("native startup ownership unavailable")
@@ -101,6 +107,12 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 	}
 	if q.Operation == "info" {
 		return a.routineInfo(ctx)
+	}
+	if q.Operation == "templateSync" {
+		return a.syncTemplate(ctx, *q.TemplateSync)
+	}
+	if q.Operation == "templateRemove" {
+		return a.removeTemplate(ctx, q.ID)
 	}
 	if q.Operation == "lifetimeSet" {
 		out := a.executeLifetime(ctx, q)
@@ -255,11 +267,26 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 	related := ""
 	switch q.Operation {
 	case "create", "restore":
-		if q.Create == nil || !a.acceptsID(q.Create.ID, false) || q.Create.TimeoutSeconds < 1 || q.Create.TimeoutSeconds > 86400 || ((q.Operation == "create" || q.Create.TemplateID != "") && !a.templateReady(q.Create.TemplateID)) {
+		if q.Create == nil || !a.acceptsID(q.Create.ID, false) || q.Create.TimeoutSeconds < 1 || q.Create.TimeoutSeconds > 86400 {
 			a.mu.Unlock()
 			return refused("invalid_request")
 		}
 		req := *q.Create
+		if q.Operation == "create" || req.TemplateID != "" {
+			tpl, ok := a.templateInfo(req.TemplateID)
+			if req.TemplateManifestSHA256 != "" && tpl.ManifestSHA256 != req.TemplateManifestSHA256 {
+				a.mu.Unlock()
+				return refused("template_manifest_mismatch")
+			}
+			if !ok || !tpl.Ready {
+				a.mu.Unlock()
+				return refused("invalid_request")
+			}
+		}
+		if _, supported := a.engine.(worker.SuspensionEngine); req.AutoPause && !supported {
+			a.mu.Unlock()
+			return refused("suspension_unsupported")
+		}
 		if req.StorageMode != "" && core.ValidateStorageMode(req.StorageMode, req.StorageBindingID) != nil {
 			a.mu.Unlock()
 			return refused("invalid_request")
@@ -539,6 +566,10 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			}
 		}
 		tpl, ready := a.templateInfo(req.TemplateID)
+		if req.TemplateManifestSHA256 != "" && tpl.ManifestSHA256 != req.TemplateManifestSHA256 {
+			a.mu.Unlock()
+			return refused("template_manifest_mismatch")
+		}
 		if !ready || !tpl.Ready {
 			a.mu.Unlock()
 			return refused("template_unavailable")
@@ -548,6 +579,10 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			return refused("snapshot_binding_mismatch")
 		}
 		i = core.Instance{ID: req.ID, StorageBindingID: req.StorageBindingID, StorageMode: req.StorageMode, TemplateID: req.TemplateID, Ports: ports, AccessToken: randomID(), CPUCount: tpl.Profile.CPUCount, MemoryMB: tpl.Profile.MemoryMB, DiskSizeMB: tpl.Profile.DiskSizeMB, Metadata: req.Metadata, EnvVars: req.EnvVars, Owner: a.owner(1), State: "starting"}
+		if req.AutoPause {
+			i.AutoPause = true
+			i.AutoPauseTimeoutSeconds = req.TimeoutSeconds
+		}
 		i.CreatedAt = time.Now().UTC()
 		i.Egress = captured
 		i.ExpiresAt = i.CreatedAt.Add(time.Duration(req.TimeoutSeconds) * time.Second)
@@ -576,7 +611,7 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			a.mu.Unlock()
 			return response{}
 		}
-		if q.Operation == "remove" && q.expiry && !a.instanceExpired(i) {
+		if q.Operation == "remove" && q.expiry && (!a.instanceExpired(i) || i.AutoPause && phase == "ready") {
 			a.mu.Unlock()
 			return response{}
 		}
@@ -679,7 +714,11 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			return out
 		}
 		if a.active[s.ID] || a.restoreRefs[s.ID] > 0 {
-			a.queueCancellation(s.ID, "snapshot")
+			// A concurrent reproof must not turn unknown custody into a
+			// cancellation that bypasses the retirement check below.
+			if phase != "unknown" {
+				a.queueCancellation(s.ID, "snapshot")
+			}
 			a.mu.Unlock()
 			return pending()
 		}
@@ -700,7 +739,14 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 				return pending()
 			}
 		} else {
-			if phase != "ready" && phase != "removing" && phase != "cancelling" && phase != "starting" {
+			switch phase {
+			case "ready", "removing", "cancelling", "starting":
+			case "unknown":
+				if s.ID != q.ID || !a.proveLostTemplateCaptureLocked(ctx, s) {
+					a.mu.Unlock()
+					return pending()
+				}
+			default:
 				a.mu.Unlock()
 				return pending()
 			}
@@ -1127,6 +1173,81 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 	}
 	return out
 }
+
+// Recovery uses "unknown" for every failed snapshot proof. Only a missing
+// dynamic template may be waived for retirement; the fork, optional capture
+// record and native artifact must still prove the exact same local capture.
+func (a *Agent) proveLostTemplateCaptureLocked(ctx context.Context, s core.Snapshot) bool {
+	if !a.acceptsID(s.ID, true) || s.EngineRef != "platform-"+s.ID+":capture" || s.State != "ready" {
+		return false
+	}
+	var raw, capture []byte
+	var fork forkDTO
+	err := a.journal.db.QueryRowContext(ctx, `SELECT f.payload,c.payload FROM forks f
+		LEFT JOIN checkpoint_captures c ON c.id=f.id WHERE f.id=?`, s.ID).Scan(&raw, &capture)
+	if err != nil || json.Unmarshal(raw, &fork) != nil || !a.validCapturedFork(s, fork) {
+		return false
+	}
+	source := fork.core()
+	storage, ok := a.selectedStorage(s.StorageMode, s.StorageBindingID)
+	if !ok || storage.Endpoint != s.Endpoint || storage.Bucket != s.Bucket ||
+		!restoreSourceMatchesSnapshot(s, source) || source.Owner != s.Owner || !a.acceptsID(source.ID, false) ||
+		a.staticTemplates[source.TemplateID] || a.templateReady(source.TemplateID) {
+		return false
+	}
+	if reg, known := a.dynamicTemplateDirs[source.TemplateID]; known {
+		if !a.validInstanceForTemplate(source, reg.info()) {
+			return false
+		}
+	} else {
+		// The registration itself can be lost. The journal pins the static
+		// catalog, so require an independent matching non-static source
+		// binding and an absent (not corrupt) registration in that case.
+		var exists bool
+		if a.templateStore == nil || a.journal.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM authority WHERE key=?)", templateKey+source.TemplateID).Scan(&exists) != nil || exists {
+			return false
+		}
+		parent, _, err := a.journal.instanceContext(ctx, source.ID)
+		if err != nil {
+			return false
+		}
+		parent.Ports = nil
+		parent.Egress, err = egress.StripCredentialRoutes(parent.Egress)
+		if err != nil || !sameInstanceIdentity(parent, source) {
+			return false
+		}
+	}
+	if capture != nil {
+		// In addition to the snapshot fields checked by validCapturedFork,
+		// authenticate the full captured spec against this private fork.
+		var record capturedCheckpoint
+		if json.Unmarshal(capture, &record) != nil {
+			return false
+		}
+		expected, err := a.captureRecordContext(ctx, s, &record.Evidence)
+		if err != nil {
+			return false
+		}
+		encoded, err := json.Marshal(expected)
+		if err != nil || !bytes.Equal(encoded, capture) {
+			return false
+		}
+	}
+	prove := a.prepareCheckpointProof(s)
+	if prove == nil {
+		return false
+	}
+	// Keep exclusive custody without holding the agent mutex over native I/O.
+	a.active[s.ID] = true
+	a.mu.Unlock()
+	run, cancel := context.WithTimeout(ctx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
+	proved := prove(run) && run.Err() == nil
+	cancel()
+	a.mu.Lock()
+	delete(a.active, s.ID)
+	return proved && !a.closed && !a.templateReady(source.TemplateID)
+}
+
 func (a *Agent) cancelNoEffect(id, kind, key, dg string, missing bool) response {
 	tx, err := a.journal.db.Begin()
 	if err != nil {
@@ -1178,13 +1299,18 @@ func (a *Agent) expiry(ctx context.Context) {
 					var id string
 					var deadline int64
 					if rows.Scan(&id, &deadline) == nil {
-						tasks = append(tasks, command{Operation: "remove", ID: id, Key: "remove:" + id, expiry: true})
+						tasks = append(tasks, command{ID: id})
 						expiryCursor = deadline
 						expiryID = id
 						found = true
 					}
 				}
 				rows.Close()
+			}
+			// The journal has one connection. Resolve bindings only after
+			// the deadline cursor has released it, still under the same lock.
+			for n := range tasks {
+				tasks[n] = a.expiryCommandLocked(tasks[n].ID)
 			}
 			if !found {
 				expiryCursor = 0
@@ -1226,7 +1352,7 @@ func (a *Agent) expiry(ctx context.Context) {
 						if ctx.Err() != nil {
 							return
 						}
-						a.execute(ctx, q)
+						a.executeExpiryTask(ctx, q)
 					}
 				}()
 			}

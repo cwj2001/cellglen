@@ -314,6 +314,7 @@ func (f *Firecracker) captureHibernation(ctx context.Context, i core.Instance, d
 	// Missing origins (old workers), evicted templates and mismatches require
 	// a self-contained Full. Never interpret a dirty-memory hole as zero.
 	if o, e := f.readVMOrigin(i.ID); e == nil && o.BaseSnapshotID != "" && fcFileHasSize(source.rootfs, o.BaseRootfsBytes) {
+		defer f.releaseTemplate(f.pinTemplateBase(o.BaseSnapshotID))
 		source.base, _ = o.fcSnapshotBase.open(ctx, filepath.Join(f.Config().Home, "snapshots", o.BaseSnapshotID))
 		defer source.base.close()
 		source.dirtyRAM = source.base != nil && !o.DirtyBitmapReset && o.ParentFullMemPath == "" &&
@@ -498,6 +499,7 @@ func (f *Firecracker) ProveSnapshot(ctx context.Context, s core.Snapshot) error 
 		return err
 	}
 	if compact != nil {
+		defer f.releaseTemplate(f.pinTemplateBase(compact.BaseSnapshotID))
 		return compact.prove(ctx, dir)
 	}
 	for _, name := range []string{"complete", "rootfs.ext4", "snapshot.mem", "snapshot.state"} {

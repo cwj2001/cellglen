@@ -71,7 +71,7 @@ Run daemons as the dedicated non-root service user. On KVM hosts, `cellglen-vmm-
 
 ## Storage bindings and templates
 
-- **Templates:** Operators build [templates](../guides/templates.md) ahead of use with `cellglen template build`. A template is a credential-free starting filesystem and snapshot, not an application backup.
+- **Templates:** Operators build [templates](../guides/templates.md) ahead of use with `cellglen template build` (including the `code-interpreter` preset) or dynamically via `POST /v3/templates` when controller `templateBuild` and node `templateStore` are enabled. A template is a credential-free starting filesystem and snapshot, not an application backup.
 - **Guest storage:** The private disk is separate from the optional [read-only S3 dataset](../guides/storage.md) at `/dataset`. Applications select a configured binding ID or `storageMode: "none"`. Dataset credentials are separate from host-only checkpoint store credentials.
 - **Snapshots and checkpoints:** A [capture](../guides/checkpoints.md) contains guest memory, VM state, and private disk, not external `/dataset` objects or cluster policy. Protect it as sensitive material.
 
@@ -80,7 +80,7 @@ Run daemons as the dedicated non-root service user. On KVM hosts, `cellglen-vmm-
 ## Feature boundaries
 
 - **Default-deny egress & host broker**: operators set a node ceiling and optional [credential brokering](../guides/credentials.md) (host-side key injection; captures can still hold secrets echoed by upstreams).
-- **Explicit non-goals in v0.2.0**: data requests never wake suspended sandboxes; writable remote volumes, general WebSocket/TCP forwarding, SDK `getHost`, signed file URLs, Code Interpreter, and tenant billing/IAM are out of scope ([limits](../reference/limits.md)).
+- **Explicit non-goals in v0.3.0**: non-`autoPause` sandboxes are never woken by data traffic; writable remote volumes, general raw TCP forwarding, HTTP `CONNECT`, and tenant billing/IAM remain out of scope ([limits](../reference/limits.md)).
 
 ## SDK language support
 

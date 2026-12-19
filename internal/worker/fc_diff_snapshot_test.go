@@ -861,6 +861,7 @@ type fcCycleDriver struct {
 	ram                  []byte
 	dirty                map[int]bool
 	aliveErr, restoreErr error
+	killErr              error
 }
 
 func (d *fcCycleDriver) Restore(_ context.Context, _ string, s fcSnapshot, _ string, _ fcNetwork, _ RuntimeCPUPlacement) (fcRun, error) {
@@ -893,6 +894,9 @@ func (d *fcCycleDriver) Alive(string) (fcRun, bool, error) {
 	return d.run, d.process != nil, d.aliveErr
 }
 func (d *fcCycleDriver) Kill(context.Context, string) error {
+	if d.killErr != nil {
+		return d.killErr
+	}
 	if d.process == nil {
 		return nil
 	}
@@ -1084,6 +1088,10 @@ func TestFCCompactHibernationLifecycle(t *testing.T) {
 	fcAssertImage(t, filepath.Join(extracted, "snapshot.mem"), wantMem, 0644)
 	fcAssertImage(t, filepath.Join(extracted, "rootfs.ext4"), wantRoot, 0644)
 	fcMust(t, f.RestoreSuspended(ctx, i, core.Storage{}, s, resume))
+	wantBytes := SandboxDiskDemand(i.DiskSizeMB) + m.MemLogicalBytes + m.StateLogicalBytes + m.MemPayload.CompressedBytes
+	if st := f.w.resources.Status(); st.CommittedDiskBytes != wantBytes || st.CommittedDiskInodes != f.w.resources.SandboxHostInodeDemand()+4 {
+		t.Fatalf("file restore did not charge private memory, state and parent: %+v", st)
+	}
 	mat := f.materializedSnapshotDir(i.ID)
 	if d.input.Mem != filepath.Join(mat, "snapshot.mem") || d.input.State != filepath.Join(mat, "snapshot.state") {
 		t.Fatalf("wrong restore inputs: %+v", d.input)

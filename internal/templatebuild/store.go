@@ -1,0 +1,310 @@
+package templatebuild
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	bundleObjectName       = "bundle.tar.zst"
+	bundleManifestName     = "bundle.json"
+	maxBundleManifestBytes = 64 << 10
+)
+
+type ArtifactStore interface {
+	Publish(ctx context.Context, templateID, buildID string, manifest BundleManifest, bundlePath string) error
+	GetManifest(ctx context.Context, templateID, buildID string) (BundleManifest, error)
+	OpenBundle(ctx context.Context, templateID, buildID string) (io.ReadCloser, BundleManifest, error)
+	Delete(ctx context.Context, templateID, buildID string) error
+}
+
+type LocalArtifactStore struct{ root string }
+
+func OpenStore(cfg StoreConfig) (ArtifactStore, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	if cfg.LocalDir != "" {
+		dir, err := openBundleDirectory(cfg.LocalDir, true, nil)
+		if err != nil {
+			return nil, err
+		}
+		dir.Close()
+		return &LocalArtifactStore{root: cfg.LocalDir}, nil
+	}
+	prefix := cfg.Prefix
+	if prefix == "" {
+		prefix = "templates"
+	}
+	return openS3ArtifactStore(*cfg.S3, prefix)
+}
+
+func checkBundleAddress(templateID, buildID string) error {
+	if !ValidTemplateID(templateID) || !ValidBuildID(buildID) {
+		return ErrInvalidSpec
+	}
+	return nil
+}
+
+func checkPublishedManifest(m BundleManifest, templateID, buildID string, limit int64) error {
+	if err := checkBundleAddress(templateID, buildID); err != nil {
+		return err
+	}
+	if err := m.Validate(); err != nil {
+		return err
+	}
+	if m.TemplateID != templateID || m.BuildID != buildID {
+		return errors.New("template bundle manifest does not match store address")
+	}
+	if m.BundleBytes > limit {
+		return errors.New("template bundle exceeds store size limit")
+	}
+	return nil
+}
+
+func readPublishedManifest(ctx context.Context, r io.Reader, templateID, buildID string, limit int64) (BundleManifest, error) {
+	var m BundleManifest
+	limited := &io.LimitedReader{R: bundleContextReader{ctx, r}, N: maxBundleManifestBytes + 1}
+	dec := json.NewDecoder(limited)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&m); err != nil {
+		return BundleManifest{}, err
+	}
+	if err := dec.Decode(new(any)); err != io.EOF || limited.N == 0 {
+		if ctx.Err() != nil {
+			return BundleManifest{}, ctx.Err()
+		}
+		return BundleManifest{}, errors.New("trailing data or size limit exceeded in template bundle manifest")
+	}
+	if err := checkPublishedManifest(m, templateID, buildID, limit); err != nil {
+		return BundleManifest{}, err
+	}
+	return m, nil
+}
+
+func copyVerifiedBundle(ctx context.Context, dst io.Writer, src io.Reader, m BundleManifest) error {
+	sha := sha256.New()
+	n, err := io.Copy(io.MultiWriter(dst, sha), io.LimitReader(bundleContextReader{ctx, src}, m.BundleBytes+1))
+	if err != nil {
+		return err
+	}
+	if n != m.BundleBytes || hex.EncodeToString(sha.Sum(nil)) != m.BundleSHA256 {
+		return errors.New("template bundle upload size or SHA256 mismatch")
+	}
+	return nil
+}
+
+func writeBundleFile(dir *os.File, name string, write func(io.Writer) error) (err error) {
+	f, err := createBundleFileAt(int(dir.Fd()), name)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, f.Close()) }()
+	if err := write(f); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
+func (s *LocalArtifactStore) Publish(ctx context.Context, templateID, buildID string, m BundleManifest, bundlePath string) error {
+	if err := checkPublishedManifest(m, templateID, buildID, maxBundleBytes); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	source, err := openBundleRegularPath(bundlePath)
+	if err != nil {
+		return err
+	}
+	defer source.Close()
+	root, err := openBundleDirectory(s.root, false, nil)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	parent, err := openBundleDirectoryAt(root, templateID, true)
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+
+	// Stage both files together; no reader can observe a partially published
+	// build. RENAME_NOREPLACE makes a build ID immutable across controllers.
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return err
+	}
+	temp := ".publish-" + hex.EncodeToString(nonce[:])
+	parentFD := int(parent.Fd())
+	if err := unix.Mkdirat(parentFD, temp, 0700); err != nil {
+		return err
+	}
+	staging, err := openBundleDirectoryAt(parent, temp, false)
+	if err != nil {
+		_ = unix.Unlinkat(parentFD, temp, unix.AT_REMOVEDIR)
+		return err
+	}
+	published := false
+	defer func() {
+		if !published {
+			_ = unix.Unlinkat(int(staging.Fd()), bundleManifestName, 0)
+			_ = unix.Unlinkat(int(staging.Fd()), bundleObjectName, 0)
+			_ = unix.Unlinkat(parentFD, temp, unix.AT_REMOVEDIR)
+		}
+		staging.Close()
+	}()
+	if err := writeBundleFile(staging, bundleObjectName, func(w io.Writer) error { return copyVerifiedBundle(ctx, w, source, m) }); err != nil {
+		return err
+	}
+	if err := writeBundleFile(staging, bundleManifestName, func(w io.Writer) error { return json.NewEncoder(w).Encode(m) }); err != nil {
+		return err
+	}
+	if err := staging.Sync(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := unix.Renameat2(parentFD, temp, parentFD, buildID, unix.RENAME_NOREPLACE); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return ErrConflict
+		}
+		return err
+	}
+	published = true
+	return errors.Join(parent.Sync(), root.Sync())
+}
+
+func (s *LocalArtifactStore) openBuild(ctx context.Context, templateID, buildID string) (*os.File, error) {
+	if err := checkBundleAddress(templateID, buildID); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	root, err := openBundleDirectory(s.root, false, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	parent, err := openBundleDirectoryAt(root, templateID, false)
+	if err != nil {
+		return nil, localBundleError(err)
+	}
+	defer parent.Close()
+	dir, err := openBundleDirectoryAt(parent, buildID, false)
+	return dir, localBundleError(err)
+}
+
+func localBundleError(err error) error {
+	if errors.Is(err, os.ErrNotExist) {
+		return ErrNotFound
+	}
+	return err
+}
+
+func readLocalManifest(ctx context.Context, dir *os.File, templateID, buildID string) (BundleManifest, error) {
+	file, err := openBundleRegularAt(int(dir.Fd()), bundleManifestName)
+	if err != nil {
+		return BundleManifest{}, localBundleError(err)
+	}
+	defer file.Close()
+	return readPublishedManifest(ctx, file, templateID, buildID, maxBundleBytes)
+}
+
+func (s *LocalArtifactStore) GetManifest(ctx context.Context, templateID, buildID string) (BundleManifest, error) {
+	dir, err := s.openBuild(ctx, templateID, buildID)
+	if err != nil {
+		return BundleManifest{}, err
+	}
+	defer dir.Close()
+	return readLocalManifest(ctx, dir, templateID, buildID)
+}
+
+func (s *LocalArtifactStore) OpenBundle(ctx context.Context, templateID, buildID string) (io.ReadCloser, BundleManifest, error) {
+	dir, err := s.openBuild(ctx, templateID, buildID)
+	if err != nil {
+		return nil, BundleManifest{}, err
+	}
+	defer dir.Close()
+	m, err := readLocalManifest(ctx, dir, templateID, buildID)
+	if err != nil {
+		return nil, BundleManifest{}, err
+	}
+	file, err := openBundleRegularAt(int(dir.Fd()), bundleObjectName)
+	if err != nil {
+		return nil, BundleManifest{}, localBundleError(err)
+	}
+	info, err := file.Stat()
+	if err != nil || info.Size() != m.BundleBytes {
+		file.Close()
+		return nil, BundleManifest{}, errors.New("invalid stored template bundle size")
+	}
+	return file, m, nil
+}
+
+func (s *LocalArtifactStore) Delete(ctx context.Context, templateID, buildID string) error {
+	if err := checkBundleAddress(templateID, buildID); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dir, err := openBundleDirectory(s.root, false, nil)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	parent, err := openBundleDirectoryAt(dir, templateID, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	build, err := openBundleDirectoryAt(parent, buildID, false)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if build != nil {
+		defer build.Close()
+		// Remove the commit marker first. Never traverse a directory entry
+		// supplied by a listing, or follow a link at either level.
+		for _, name := range [...]string{bundleManifestName, bundleObjectName} {
+			if err := unix.Unlinkat(int(build.Fd()), name, 0); err != nil && err != unix.ENOENT {
+				return err
+			}
+		}
+		if err := build.Sync(); err != nil {
+			return err
+		}
+		if err := removeEmptyBundleDir(parent, buildID); err != nil {
+			return err
+		}
+	}
+	return removeEmptyBundleDir(dir, templateID)
+}
+
+func removeEmptyBundleDir(parent *os.File, name string) error {
+	switch err := unix.Unlinkat(int(parent.Fd()), name, unix.AT_REMOVEDIR); err {
+	case nil:
+		return parent.Sync()
+	case unix.ENOENT, unix.ENOTEMPTY, unix.EEXIST:
+		return nil
+	default:
+		return err
+	}
+}

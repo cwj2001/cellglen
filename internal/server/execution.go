@@ -69,7 +69,9 @@ type executionNode struct {
 	outstanding            int
 	outstandingDemand      selectionDemandTotals
 	observationGeneration  uint64
+	catalogGeneration      uint64 // last catalog validated by recordObservation
 	refreshFlight          *nodeRefreshFlight
+	catalogRefresh         chan struct{}
 	placement              placementObservation
 	placementOrdinal       uint8
 }
@@ -114,6 +116,7 @@ func (d *executionRouter) install(n *executionNode) error {
 		d.placementOwners[n.placementOrdinal] = n
 	}
 	n.slot = -1
+	n.catalogRefresh = make(chan struct{}, 1)
 	d.byID[n.config.ID], d.byTag[n.info.RouteTag] = n, n
 	// This envelope changes with policy application; it is not an original wire
 	// reply. Keep versioned placement only in its separately validated authority.
@@ -146,6 +149,25 @@ func (n *executionNode) hasAnyTemplate() bool {
 	return false
 }
 
+// The caller holds the router lock. A legacy node may advertise its configured
+// default without an explicit catalog.
+func (n *executionNode) unknownReadyTemplate(ids []string) bool {
+	if len(ids) > nodeagent.PlacementMaxCatalogEntries {
+		return false // observe will reject this without a capability RPC.
+	}
+	for _, id := range ids {
+		if len(n.info.TemplateCatalog) == 0 && id == n.config.TemplateID {
+			continue
+		}
+		if !slices.ContainsFunc(n.info.TemplateCatalog, func(t nodeagent.TemplateInfo) bool {
+			return t.TemplateID == id && t.Ready
+		}) {
+			return true
+		}
+	}
+	return false
+}
+
 func (n *executionNode) templateFor(templateID string) (nodeagent.TemplateInfo, bool) {
 	if templateID == "" {
 		return nodeagent.TemplateInfo{}, false
@@ -172,6 +194,7 @@ func (n *executionNode) templateFor(templateID string) (nodeagent.TemplateInfo, 
 			TemplateID: n.config.TemplateID,
 			Profile:    imagespec.Profile{CPUCount: n.config.CPUCount, MemoryMB: n.config.MemoryMB, DiskSizeMB: n.config.DiskSizeMB},
 			Ready:      true,
+			Managed:    new(false),
 		}, true
 	}
 	return nodeagent.TemplateInfo{}, false
@@ -192,6 +215,7 @@ func (n *executionNode) templates() []nodeagent.TemplateInfo {
 			TemplateID: n.config.TemplateID,
 			Profile:    imagespec.Profile{CPUCount: n.config.CPUCount, MemoryMB: n.config.MemoryMB, DiskSizeMB: n.config.DiskSizeMB},
 			Ready:      true,
+			Managed:    new(false),
 		}}
 	}
 	return nil
@@ -233,16 +257,16 @@ func (d *executionRouter) nodeTemplate(n *executionNode, templateID string) (nod
 	return n.templateFor(templateID)
 }
 
-func (d *executionRouter) nodeDefaultCheckpointTemplate(n *executionNode) (string, imagespec.Profile, bool) {
+func (d *executionRouter) nodeDefaultCheckpointTemplate(n *executionNode) (string, bool) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	if n == nil || d.byID[n.config.ID] != n {
-		return "", imagespec.Profile{}, false
+		return "", false
 	}
-	if n.config.TemplateID != "" && len(n.info.TemplateCatalog) <= 1 {
-		return n.config.TemplateID, imagespec.Profile{CPUCount: n.config.CPUCount, MemoryMB: n.config.MemoryMB, DiskSizeMB: n.config.DiskSizeMB}, true
+	if len(n.info.TemplateCatalog) <= 1 {
+		return n.config.TemplateID, true
 	}
-	return "", imagespec.Profile{}, true
+	return "", true
 }
 
 func (d *executionRouter) updateEligible(n *executionNode) {
@@ -498,6 +522,7 @@ func (d *executionRouter) refreshAdmissionObserved(n *executionNode, info nodeag
 	n.info.NativeHomeIdentity = info.NativeHomeIdentity
 	if info.TemplateCatalog != nil {
 		n.info.TemplateCatalog = slices.Clone(info.TemplateCatalog)
+		n.catalogGeneration = 0 // admission refreshes are not full owner observations
 	}
 	d.acceptPlacement(n, info, start, time.Now())
 	n.info.Diagnostics = info.Diagnostics
@@ -539,16 +564,25 @@ func (d *executionRouter) recordObservation(n *executionNode, info nodeagent.Nod
 		n.info.HTTPPorts = append([]int(nil), info.HTTPPorts...)
 	}
 	if info.TemplateCatalog != nil {
+		n.catalogGeneration = start.generation
+	}
+	catalogChanged := info.TemplateCatalog != nil && !slices.EqualFunc(n.info.TemplateCatalog, info.TemplateCatalog, nodeagent.TemplateInfo.Equal)
+	if catalogChanged {
 		n.info.TemplateCatalog = slices.Clone(info.TemplateCatalog)
 	}
 	d.acceptPlacement(n, info, start, time.Now())
-	if n.seen == start.seen && n.capabilityObserved == start.capabilityObserved &&
-		info.PolicyVersion == n.info.PolicyVersion && info.PolicyVersion == n.policyVersion &&
+	if info.PolicyVersion == n.info.PolicyVersion && info.PolicyVersion == n.policyVersion &&
 		info.MaxInstances == n.config.MaxInstances && info.MaxSnapshots == n.maxSnapshots {
-		h := info.Heartbeat
-		h.ReadyTemplates = slices.Clone(h.ReadyTemplates)
-		n.heartbeat = h
-		n.seen = time.Now()
+		if n.seen == start.seen && n.capabilityObserved == start.capabilityObserved {
+			h := info.Heartbeat
+			h.ReadyTemplates = slices.Clone(h.ReadyTemplates)
+			n.heartbeat = h
+			n.seen = time.Now()
+		} else if catalogChanged {
+			// Preserve newer coarse admission evidence while replacing the ID
+			// projection together with its validated catalog.
+			n.heartbeat.ReadyTemplates = slices.Clone(info.Heartbeat.ReadyTemplates)
+		}
 	}
 	// Static capabilities belong to the validated owner, not its applied policy.
 	// An owner unavailable at startup must relearn them before policy convergence.

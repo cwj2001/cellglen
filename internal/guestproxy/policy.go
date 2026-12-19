@@ -9,17 +9,72 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 )
 
 type Request struct {
-	ID        string
-	Token     string
-	GuestPort int
-	Path      string
-	RawPath   string
+	ID         string
+	Token      string
+	GuestPort  int
+	Path       string
+	RawPath    string
+	SignedFile *SignedFileAuth
+	WebSocket  bool
+	PublicApp  bool
+}
+
+// TargetSelection recovers the authentication mode pinned by the gateway.
+// A supplied token never falls back to a signed file or public app grant.
+func TargetSelection(ctx context.Context, id, token string, guestPort int) Request {
+	selected := Request{ID: id, Token: token, GuestPort: guestPort}
+	if token == "" {
+		if auth, ok := SignedFileAuthFromContext(ctx); ok {
+			selected.SignedFile = &auth
+		} else {
+			selected.PublicApp = IsPublicAppAccess(ctx)
+		}
+	}
+	return selected
+}
+
+// CheckAccess checks the selected credentials and port against a live binding
+// before either waking or forwarding. Callers must also fence the execution
+// owner and, before forwarding, check readiness and lease validity.
+func (r *Request) CheckAccess(i *core.Instance, publicAppPorts []int) *Error {
+	if i.ID != r.ID {
+		return invalidCredentials()
+	}
+	var authorized bool
+	switch {
+	case r.Token != "":
+		authorized = MatchToken(i.AccessToken, r.Token)
+	case r.SignedFile != nil:
+		authorized = r.GuestPort == core.EnvdPort && VerifySignedFile(i.AccessToken, *r.SignedFile, time.Now())
+	case r.PublicApp && r.GuestPort != core.EnvdPort:
+		_, authorized = slices.BinarySearch(publicAppPorts, r.GuestPort)
+	}
+	if !authorized {
+		return invalidCredentials()
+	}
+	if !i.HasGuestPort(r.GuestPort) {
+		return &Error{http.StatusForbidden, "sandbox port is not exposed"}
+	}
+	return nil
+}
+
+type InspectOptions struct {
+	SandboxDomain        string
+	PublicAppPorts       []int // Sorted, excluding envd.
+	AllowPublicAppHeader bool  // Only for the authenticated node relay protocol.
+	Now                  func() time.Time
+}
+
+func invalidCredentials() *Error {
+	return &Error{http.StatusUnauthorized, "invalid sandbox credentials"}
 }
 
 type Error struct {
@@ -62,6 +117,21 @@ func HasSelection(r *http.Request) bool {
 	return false
 }
 
+// StripPrivateHeaders also reserves the platform namespaces for future wire
+// fields. A client cannot introduce private metadata via an unknown header.
+func StripPrivateHeaders(h http.Header, known []string) {
+	for _, key := range known {
+		delete(h, key)
+	}
+	for key := range h {
+		if len(key) >= len("X-CellGlen-") && strings.EqualFold(key[:len("X-CellGlen-")], "X-CellGlen-") ||
+			len(key) >= len("E2b-Sandbox-") && strings.EqualFold(key[:len("E2b-Sandbox-")], "E2b-Sandbox-") ||
+			key != "X-Access-Token" && strings.EqualFold(key, "X-Access-Token") || strings.EqualFold(key, "X-API-KEY") {
+			delete(h, key)
+		}
+	}
+}
+
 // ValidatedRequest carries a successful inspection, not execution authority.
 // Request returns a copy so changes cannot affect the outbound binding.
 type ValidatedRequest struct {
@@ -80,43 +150,78 @@ func Inspect(r *http.Request, escapedPath string) (Request, *Error) {
 
 // InspectValidated retains proof of inspection for the gateway's outbound request.
 func InspectValidated(r *http.Request, escapedPath string) (ValidatedRequest, *Error) {
-	req, err := inspect(r, Request{
-		ID:        singleHeader(r.Header["E2b-Sandbox-Id"]),
-		Token:     singleHeader(r.Header["X-Access-Token"]),
-		GuestPort: parseStrictPort(singleHeader(r.Header["E2b-Sandbox-Port"])),
-	}, escapedPath)
+	return InspectValidatedWithOptions(r, escapedPath, InspectOptions{})
+}
+
+func InspectWithOptions(r *http.Request, escapedPath string, opts InspectOptions) (Request, *Error) {
+	v, err := InspectValidatedWithOptions(r, escapedPath, opts)
+	return v.Request(), err
+}
+
+func InspectValidatedWithOptions(r *http.Request, escapedPath string, opts InspectOptions) (ValidatedRequest, *Error) {
+	ids, hasID := r.Header["E2b-Sandbox-Id"]
+	ports, hasPort := r.Header["E2b-Sandbox-Port"]
+	tokens, hasToken := r.Header["X-Access-Token"]
+	req := Request{ID: singleHeader(ids), Token: singleHeader(tokens), GuestPort: parseStrictPort(singleHeader(ports))}
+	if opts.SandboxDomain != "" {
+		if port, id, ok := ParseSandboxHost(r.Host, opts.SandboxDomain); ok {
+			if !hasID {
+				req.ID = id
+			} else if req.ID != id {
+				req.ID = "" // Fail closed, including on empty/duplicate selectors.
+			}
+			if !hasPort {
+				req.GuestPort = port
+			} else if req.GuestPort != port {
+				req.GuestPort = 0
+			}
+		}
+	}
+	req, err := inspect(r, req, escapedPath, opts, hasToken)
 	return ValidatedRequest{req: req, verified: err == nil}, err
 }
 
 // InspectWithTarget uses the transport's pinned selectors instead of headers.
 func InspectWithTarget(r *http.Request, id, token string, guestPort int, escapedPath string) (Request, *Error) {
-	return inspect(r, Request{ID: id, Token: token, GuestPort: guestPort}, escapedPath)
+	return InspectWithTargetOptions(r, id, token, guestPort, escapedPath, InspectOptions{})
 }
 
-func inspect(r *http.Request, req Request, escapedPath string) (Request, *Error) {
-	if r.Method == http.MethodConnect || len(r.Header["Upgrade"]) != 0 {
+func InspectWithTargetOptions(r *http.Request, id, token string, guestPort int, escapedPath string, opts InspectOptions) (Request, *Error) {
+	_, hasToken := r.Header["X-Access-Token"]
+	return inspect(r, Request{ID: id, Token: token, GuestPort: guestPort}, escapedPath, opts, hasToken)
+}
+
+func inspect(r *http.Request, req Request, escapedPath string, opts InspectOptions, hasToken bool) (Request, *Error) {
+	req.WebSocket = HasUpgradeIntent(r)
+	if r.Method == http.MethodConnect || req.WebSocket && (req.GuestPort == core.EnvdPort || !IsValidWebSocketUpgrade(r)) {
 		return Request{}, &Error{http.StatusForbidden, "sandbox tunnels and upgrades are not exposed"}
 	}
-	for _, value := range r.Header["Connection"] {
-		for {
-			token, rest, more := strings.Cut(value, ",")
-			if strings.EqualFold(strings.TrimSpace(token), "upgrade") {
-				return Request{}, &Error{http.StatusForbidden, "sandbox tunnels and upgrades are not exposed"}
-			}
-			if !more {
-				break
-			}
-			value = rest
-		}
-	}
 	if !isValidIdentifier(req.ID) {
-		return Request{}, &Error{http.StatusUnauthorized, "invalid sandbox credentials"}
+		return Request{}, invalidCredentials()
 	}
 	if req.GuestPort < 1 || req.GuestPort > 65535 {
 		return Request{}, &Error{http.StatusForbidden, "sandbox port is not exposed"}
 	}
 	if req.Token == "" {
-		return Request{}, &Error{http.StatusUnauthorized, "invalid sandbox credentials"}
+		// Presence pins token authentication, even for empty or repeated
+		// headers. Never downgrade bad credentials to a weaker mechanism.
+		if hasToken {
+			return Request{}, invalidCredentials()
+		}
+		for key := range r.Header {
+			if strings.EqualFold(key, "X-Access-Token") {
+				return Request{}, invalidCredentials()
+			}
+		}
+		if req.GuestPort != core.EnvdPort {
+			_, optedIn := slices.BinarySearch(opts.PublicAppPorts, req.GuestPort)
+			if !optedIn && !(opts.AllowPublicAppHeader && singleHeader(r.Header.Values("X-CellGlen-Public-App")) == "1") {
+				return Request{}, invalidCredentials()
+			}
+			req.PublicApp = true
+		} else if r.URL == nil || r.URL.RawQuery == "" {
+			return Request{}, invalidCredentials()
+		}
 	}
 	if req.GuestPort != core.EnvdPort {
 		pathname, err := url.PathUnescape(escapedPath)
@@ -127,6 +232,20 @@ func inspect(r *http.Request, req Request, escapedPath string) (Request, *Error)
 		return req, nil
 	}
 	pathname, err := normalizedPath(escapedPath)
+	if req.Token == "" {
+		if err != nil || pathname != "/files" {
+			return Request{}, invalidCredentials()
+		}
+		now := opts.Now
+		if now == nil {
+			now = time.Now
+		}
+		auth, problem := ParseSignedFileQuery(r.Method, r.URL.RawQuery, now())
+		if problem != nil {
+			return Request{}, problem
+		}
+		req.SignedFile = &auth
+	}
 	if err != nil || !dataRoute(r.Method, pathname) {
 		return Request{}, &Error{http.StatusForbidden, "route is not exposed by the sandbox data plane"}
 	}
@@ -134,6 +253,11 @@ func inspect(r *http.Request, req Request, escapedPath string) (Request, *Error)
 		username, password, valid := r.BasicAuth()
 		if len(values) != 1 || !valid || password != "" || username == "" || len(username) > 128 || strings.ContainsAny(username, "\r\n\x00") {
 			return Request{}, &Error{http.StatusBadRequest, "invalid guest user selection"}
+		}
+		// envd uses Basic auth as a fallback when the URL omits username.
+		// Do not allow an unsigned header to select another filesystem user.
+		if req.SignedFile != nil && username != req.SignedFile.Username {
+			return Request{}, invalidCredentials()
 		}
 	}
 	req.Path = pathname
@@ -154,6 +278,9 @@ type OutboundBinding struct {
 func NewOutboundBinding(v ValidatedRequest) OutboundBinding {
 	return OutboundBinding{req: v.req, verified: v.verified}
 }
+
+// Request returns the inspected selection without a second copy in proxy state.
+func (b *OutboundBinding) Request() Request { return b.req }
 
 func (b *OutboundBinding) Bind(out *http.Request) {
 	if b.verified && out != nil && out.URL != nil && out.URL.Path == b.req.Path && out.URL.RawPath == b.req.RawPath {
@@ -176,7 +303,7 @@ func MatchValidatedOutbound(r *http.Request, id, token string, guestPort int) (R
 	if b != nil && b.verified && b.boundURL != nil && b.boundURL == r.URL &&
 		b.method == r.Method && r.URL.Path == b.req.Path && r.URL.RawPath == b.req.RawPath &&
 		b.req.ID == id && b.req.GuestPort == guestPort && MatchToken(token, b.req.Token) &&
-		len(r.Header["Upgrade"]) == 0 {
+		!b.req.WebSocket && b.req.SignedFile == nil && !b.req.PublicApp && len(r.Header["Upgrade"]) == 0 && !connectionUpgrade(r.Header) {
 		return b.req, true
 	}
 	return Request{}, false

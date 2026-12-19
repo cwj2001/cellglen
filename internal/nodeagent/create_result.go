@@ -119,6 +119,13 @@ func (a *Agent) createResultLocked(q CreateResultRequest) response {
 		if expectedDigest != "" {
 			comparable := originalCommand
 			comparable.AcceptedEgress = nil
+			// An unpinned client intent did not choose the generation. Keep
+			// explicit pins binding, including on direct Create replays.
+			if q.Expected.TemplateManifestSHA256 == "" && comparable.Create.TemplateManifestSHA256 != "" {
+				client := *comparable.Create
+				client.TemplateManifestSHA256 = ""
+				comparable.Create = &client
+			}
 			if digest(comparable) != expectedDigest {
 				return refused("operation_conflict")
 			}

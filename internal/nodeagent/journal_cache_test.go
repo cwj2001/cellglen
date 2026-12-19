@@ -10,6 +10,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
 )
 
 func newCacheJournal(t testing.TB) *journal {
@@ -202,7 +203,7 @@ func BenchmarkGateLockedCached(b *testing.B) {
 	}
 	for b.Loop() {
 		a.mu.Lock()
-		_, err := a.gateLocked(i.ID, i.AccessToken, i.Owner, false)
+		_, err := a.gateLocked(guestproxy.Request{ID: i.ID, Token: i.AccessToken, GuestPort: core.EnvdPort}, i.Owner, false)
 		a.mu.Unlock()
 		if err != nil {
 			b.Fatal(err)

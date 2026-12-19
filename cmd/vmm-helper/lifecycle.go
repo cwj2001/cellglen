@@ -20,11 +20,26 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// Only the daemon has an authenticated caller PID. In CLI mode the direct
+// parent may be sudo, not the owner of the UFFD listener.
+type spawnPeerPIDKey struct{}
+
 type spawnSpec struct {
 	ID               string
 	Index            int
 	Snapshot, Cgroup string
+	UFFD             bool
+	Pager            firecracker.RunIdentity
 	Configuration    firecracker.SpawnConfiguration
+}
+
+func (s *state) recordSpawn(spec spawnSpec, run firecracker.RunIdentity) {
+	s.SpawnConfiguration = spec.Configuration
+	s.SnapshotID = spec.Snapshot
+	s.UFFD = spec.UFFD
+	s.Pager = spec.Pager
+	s.ExecutionStarted = false
+	s.VMM = run
 }
 
 type captureFile struct {
@@ -150,6 +165,9 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 	if !identifier.MatchString(s.ID) || (s.Snapshot != "" && !firecracker.ValidSnapshotID(s.Snapshot)) {
 		return errors.New("invalid id or snapshot")
 	}
+	if s.UFFD && s.Snapshot == "" {
+		return errors.New("--uffd requires --snapshot")
+	}
 	record, err := h.recordFor(s.ID, s.Index)
 	if err != nil {
 		return err
@@ -170,23 +188,14 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	disk, err := h.input("vms/"+s.ID+"/rootfs.ext4", false)
+	disk, snapState, backend, err := h.spawnInputs(s)
 	if err != nil {
 		return err
 	}
 	defer disk.Close()
-	var mem, snapState *os.File
-	if s.Snapshot != "" {
-		mem, err = h.input("snapshots/"+s.Snapshot+"/snapshot.mem", true)
-		if err != nil {
-			return err
-		}
-		defer mem.Close()
-		snapState, err = h.input("snapshots/"+s.Snapshot+"/snapshot.state", true)
-		if err != nil {
-			return err
-		}
+	if snapState != nil {
 		defer snapState.Close()
+		defer backend.Close()
 	}
 	cg, err := h.placementFD(s.Cgroup)
 	if err != nil {
@@ -273,14 +282,22 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 			return e
 		}
 	}
-	if mem != nil {
-		if err = ensureFileMode(mem, firecracker.RestoreInputMode); err != nil {
-			return err
-		}
+	if snapState != nil {
 		if err = ensureFileMode(snapState, firecracker.RestoreInputMode); err != nil {
 			return err
 		}
-		if spec.Mem, err = addMount(mem, true); err != nil {
+		if s.UFFD {
+			// connect(2) checks write permission on the socket inode. Like
+			// the disk, ownership and chmod authority stay with the node.
+			err = setSocketOwnerMode(backend, h.config.NodeUID, uid, 0660)
+		} else {
+			err = ensureFileMode(backend, firecracker.RestoreInputMode)
+		}
+		if err != nil {
+			return err
+		}
+		spec.UFFD = s.UFFD
+		if spec.Backend, err = addMount(backend, true); err != nil {
 			return err
 		}
 		if spec.State, err = addMount(snapState, true); err != nil {
@@ -309,10 +326,7 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 	}
 	// Custody is durable before the child is allowed to enter a namespace or
 	// execute any VMM code. A failed reply leaves a discoverable recorded run.
-	record.SpawnConfiguration = s.Configuration
-	record.SnapshotID = s.Snapshot
-	record.ExecutionStarted = false
-	record.VMM = r
+	record.recordSpawn(s, r)
 	if err = h.save(record); err != nil {
 		_ = c.Process.Kill()
 		_ = c.Wait()
@@ -332,10 +346,7 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 		if e == nil {
 			st, e := statFile(sock)
 			if e == nil && st.Mode&unix.S_IFMT == unix.S_IFSOCK {
-				e = unix.Fchownat(int(sock.Fd()), "", 0, 0, unix.AT_EMPTY_PATH)
-				if e == nil {
-					e = os.Chmod(fmt.Sprintf("/proc/self/fd/%d", sock.Fd()), 0600)
-				}
+				e = setSocketOwnerMode(sock, 0, 0, 0600)
 				sock.Close()
 				if e != nil {
 					return e
@@ -669,6 +680,9 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 	id := f.String("id", "", "")
 	slot := f.Int("slot", 0, "")
 	snapshot := f.String("snapshot", "", "")
+	uffd := f.Bool("uffd", false, "")
+	pid := f.Int("pid", 0, "")
+	startTicks := f.Uint64("start-ticks", 0, "")
 	group := f.String("group", "", "")
 	mode := f.String("mode", "", "")
 	var guestPorts, legacyHostPorts stringsFlag
@@ -680,8 +694,11 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 	if len(f.Args()) != 0 {
 		return errors.New("unexpected arguments")
 	}
-	invalidFlag := false
+	invalidFlag, guardedKill := false, false
 	f.Visit(func(value *flag.Flag) {
+		if value.Name == "pid" || value.Name == "start-ticks" {
+			guardedKill = true
+		}
 		if !helperFlagAllowed(verb, value.Name) {
 			invalidFlag = true
 		}
@@ -814,8 +831,17 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 		if err != nil {
 			return err
 		}
+		spec := spawnSpec{ID: *id, Snapshot: *snapshot, UFFD: *uffd, Cgroup: *group, Configuration: configuration}
+		if peerPID, ok := ctx.Value(spawnPeerPIDKey{}).(int); ok && spec.UFFD {
+			var alive bool
+			spec.Pager, alive, err = firecracker.ProcessIdentity(peerPID)
+			if err != nil || !alive {
+				return errors.Join(errors.New("UFFD pager process unavailable"), err)
+			}
+		}
 		return h.withID(*id, *slot, func(s state) error {
-			return h.spawn(peerGID, spawnSpec{ID: *id, Index: s.Index, Snapshot: *snapshot, Cgroup: *group, Configuration: configuration}, out)
+			spec.Index = s.Index
+			return h.spawn(peerGID, spec, out)
 		})
 	case "boot":
 		if *mode != "cold" && *mode != "load" {
@@ -823,7 +849,13 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 		}
 		return h.withID(*id, *slot, func(s state) error { return h.boot(peerGID, s, *mode) })
 	case "kill":
+		if guardedKill && (*slot <= 0 || *pid <= 0 || *startTicks == 0) {
+			return errors.New("incomplete UFFD kill identity")
+		}
 		return h.withID(*id, *slot, func(s state) error {
+			if guardedKill && (!s.UFFD || s.VMM.PID != *pid || s.VMM.StartTicks != *startTicks) {
+				return errors.New("UFFD run changed before kill")
+			}
 			if s.VMM.PID == 0 {
 				return nil
 			}
@@ -841,7 +873,7 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 			if e != nil {
 				return e
 			}
-			return json.NewEncoder(out).Encode(firecracker.Status{Run: s.VMM, Alive: alive, Slot: s.Index})
+			return json.NewEncoder(out).Encode(firecracker.Status{Run: s.VMM, Alive: alive, Slot: s.Index, UFFD: s.UFFD, Pager: s.Pager})
 		})
 		if errors.Is(err, os.ErrNotExist) {
 			return json.NewEncoder(out).Encode(firecracker.Status{})
@@ -879,7 +911,7 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 			if e != nil {
 				return e
 			}
-			records = append(records, firecracker.ListEntry{ID: s.ID, Slot: n, Run: s.VMM, Alive: alive, Namespace: namespace(n)})
+			records = append(records, firecracker.ListEntry{ID: s.ID, Slot: n, Run: s.VMM, Alive: alive, UFFD: s.UFFD, Pager: s.Pager, Namespace: namespace(n)})
 		}
 		return json.NewEncoder(out).Encode(records)
 	}
