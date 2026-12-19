@@ -1,0 +1,55 @@
+internal/nodeagent/agent.go
+  s_46fc133a397839::t_a34b71c2ea1c15 540-544
+internal/nodeagent/config.go
+  s_46fc133a397839::t_ee51c3c98031fd 183-190
+internal/nodeagent/egress_audit.go
+  s_46fc133a397839::t_9de80f17c2c035 85-93,101-112,148-152,378-382,385,388-413,544-546,557-567,585-591,594-605,607,614-616,623-624,628-630,632-646,648-653,655,657,659-681,686-707,709,714,719-725,727
+internal/nodeagent/egress_audit_test.go
+  s_46fc133a397839::t_13eb34f6e85538 116-123,170-172,221-223,229,410-411,416,422,432-467,469-470,473-562
+internal/nodeagent/http2_concurrency_test.go
+  s_46fc133a397839::t_613400de138aff 1-101
+internal/vmm/firecracker/audit_daemon_test.go
+  s_46fc133a397839::t_cce5de87f0855c 303-309,312-313,403
+internal/vmm/firecracker/audit_nflog.go
+  s_46fc133a397839::t_bf9c590014b098 54-55,100,105,116-117
+internal/vmm/firecracker/audit_nflog_test.go
+  s_46fc133a397839::t_1fef46f30f00ac 13,301-356
+internal/vmm/firecracker/driver.go
+  s_46fc133a397839::t_3a8c3763e78542 76,110-369,379,381,398-399,401-404
+internal/vmm/firecracker/driver_clone_test.go
+  s_46fc133a397839::t_7fe6fb2ad77ed0 1-223
+internal/worker/bootstrap.go
+  s_46fc133a397839::t_54e369a5f0715c 63
+internal/worker/envd_init_handshake_test.go
+  s_46fc133a397839::t_de8f587395617f 100,424-427,445-449
+internal/worker/fc_cold_create_test.go
+  s_46fc133a397839::t_41006bde15a29f 1-163
+internal/worker/fc_config_test.go
+  s_46fc133a397839::t_8f341a15b0eaed 10-11,57,85-86,90-93
+internal/worker/fc_engine.go
+  s_46fc133a397839::t_0cf4039bfdab12 97-100,330,337-343,467-490,499-531,741-754,902,904,908,932-945,947,951,972,1177,1232
+internal/worker/fc_peer_test.go
+  s_46fc133a397839::t_192759f34accb3 203,228-251,258
+internal/worker/fc_startup_test.go
+  s_46fc133a397839::t_c1ec3c0f8b51cd 22,41-45,98-100,317,320,322,374,480-482
+internal/worker/fc_template.go
+  s_46fc133a397839::t_ecfbf00f96b169 21-25,260-264,284-291,293-294,325-329,357,368-375,377-383
+internal/worker/port_readiness.go
+  s_46fc133a397839::t_3c38bbb919e46a 19,35-37
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3ef72c2a130c9a5c348621957af2a959e0e0706d",
+  "prompts": {},
+  "sessions": {
+    "s_46fc133a397839": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "0407de46-24ac-4832-ab72-a6ad44c7dbc9",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
