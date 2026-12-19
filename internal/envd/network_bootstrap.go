@@ -149,7 +149,16 @@ func writeNetworkSysctl(path, value string) error {
 
 const guestIPPath = "/usr/sbin:/usr/bin:/sbin:/bin"
 
-func runGuestIP(ctx context.Context, args ...string) error {
+func (s *Server) runGuestIP(ctx context.Context, args ...string) error {
+	// ip isn't registered in byPID. Keep the PID-1 reaper out from Start
+	// through Wait, including when the request is canceled.
+	if pm := s.procs; pm != nil {
+		pm.spawnMu.RLock()
+		defer pm.spawnMu.RUnlock()
+	}
+	if s.networkIPRunner != nil {
+		return s.networkIPRunner(ctx, args...)
+	}
 	for dir := range strings.SplitSeq(guestIPPath, ":") {
 		path := filepath.Join(dir, "ip")
 		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() || unix.Access(path, unix.X_OK) != nil {
@@ -267,25 +276,21 @@ func (s *Server) applyGuestNetwork(ctx context.Context, cfg *guestNetworkConfig)
 	if _, err := checkNetworkPath(netDir, os.ModeDir|0o700, uid, gid); err != nil {
 		return err
 	}
-	ip := s.networkIPRunner
-	if ip == nil {
-		ip = runGuestIP
-	}
 	if cfg.Restored {
 		previous, err := readIPv6Witness(filepath.Join(netDir, "ipv6"), uid, gid)
 		if err != nil {
 			return err
 		}
 		if previous != cfg.IPv6.Address {
-			if err := ip(ctx, "-6", "addr", "del", previous, "dev", "eth0"); err != nil {
+			if err := s.runGuestIP(ctx, "-6", "addr", "del", previous, "dev", "eth0"); err != nil {
 				return err
 			}
 		}
 	}
-	if err := ip(ctx, "-6", "addr", "replace", cfg.IPv6.Address, "dev", "eth0", "nodad"); err != nil {
+	if err := s.runGuestIP(ctx, "-6", "addr", "replace", cfg.IPv6.Address, "dev", "eth0", "nodad"); err != nil {
 		return err
 	}
-	if err := ip(ctx, "-6", "route", "replace", "default", "via", cfg.IPv6.Gateway, "dev", "eth0"); err != nil {
+	if err := s.runGuestIP(ctx, "-6", "route", "replace", "default", "via", cfg.IPv6.Gateway, "dev", "eth0"); err != nil {
 		return err
 	}
 	return writeNetworkFile(netDir, "ipv6", ".ipv6.", cfg.IPv6.Address+"\n", 0o600)

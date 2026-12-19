@@ -50,12 +50,16 @@ type Status struct {
 	Run   RunIdentity `json:"run"`
 	Alive bool        `json:"alive"`
 	Slot  int         `json:"slot"`
+	UFFD  bool        `json:"uffd"`
+	Pager RunIdentity `json:"pager,omitzero"`
 }
 type ListEntry struct {
 	ID        string      `json:"id"`
 	Slot      int         `json:"slot"`
 	Run       RunIdentity `json:"run"`
 	Alive     bool        `json:"alive"`
+	UFFD      bool        `json:"uffd"`
+	Pager     RunIdentity `json:"pager,omitzero"`
 	Namespace string      `json:"namespace"`
 }
 type Snapshot struct{ Mem, State string }
@@ -353,6 +357,10 @@ func ProcessIdentity(pid int) (RunIdentity, bool, error) {
 		return RunIdentity{}, false, err
 	}
 	defer unix.Close(fd)
+	return pinnedProcessIdentity(pid, fd)
+}
+
+func pinnedProcessIdentity(pid, fd int) (RunIdentity, bool, error) {
 	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if isProcStatGone(err) {
 		return RunIdentity{}, false, nil
@@ -380,8 +388,14 @@ func ProcessIdentity(pid int) (RunIdentity, bool, error) {
 	exited, err := pollGroupExit(fd, 0)
 	return identity, !exited, err
 }
-func (d *Driver) status(ctx context.Context, id string) (Status, error) {
-	return d.statusSlot(ctx, id, 0)
+
+// Status includes the root-recorded paging custody of the current run.
+func (d *Driver) Status(ctx context.Context, id string) (Status, error) {
+	s, err := d.statusSlot(ctx, id, 0)
+	if err != nil && ctx.Err() != nil {
+		return Status{}, ctx.Err()
+	}
+	return s, err
 }
 func (d *Driver) statusSlot(ctx context.Context, id string, slot int) (Status, error) {
 	var s Status
@@ -410,11 +424,19 @@ func (d *Driver) Alive(id string) (RunIdentity, bool, error) {
 
 // AliveContext bounds the helper status lookup by the caller's proof lifetime.
 func (d *Driver) AliveContext(ctx context.Context, id string) (RunIdentity, bool, error) {
-	s, err := d.status(ctx, id)
-	if err != nil && ctx.Err() != nil {
-		return RunIdentity{}, false, ctx.Err()
-	}
+	s, err := d.Status(ctx, id)
 	return s.Run, s.Alive, err
+}
+
+// KillUFFDRun fences only the observed run. The helper checks both identity
+// fields under the slot lock. Normal removal still owns disk/network cleanup.
+func (d *Driver) KillUFFDRun(ctx context.Context, id string, slot int, run RunIdentity) error {
+	if !validID.MatchString(id) || slot < 1 || slot > 32767 || run.PID <= 0 || run.StartTicks == 0 {
+		return errors.New("invalid UFFD run identity")
+	}
+	_, err := d.helper(ctx, "kill", "--id", id, "--slot", strconv.Itoa(slot),
+		"--pid", strconv.Itoa(run.PID), "--start-ticks", strconv.FormatUint(run.StartTicks, 10))
+	return err
 }
 func (d *Driver) Kill(ctx context.Context, id string) error {
 	return d.killWithSlot(ctx, id, 0)
@@ -430,32 +452,45 @@ func (d *Driver) killWithSlot(ctx context.Context, id string, slot int) (err err
 	if err != nil {
 		return err
 	}
-	if uffdErr := d.CloseUFFD(id); uffdErr != nil {
-		defer func() { err = errors.Join(err, uffdErr) }()
-	}
 	s, err := d.statusSlot(ctx, id, slot)
 	if err != nil {
 		return err
 	}
 	if s.Slot != 0 {
-		slotArg := strconv.Itoa(s.Slot)
-		if _, err = d.helper(ctx, "kill", "--id", id, "--slot", slotArg); err != nil {
+		if _, err = d.helper(ctx, "kill", "--id", id, "--slot", strconv.Itoa(s.Slot)); err != nil {
 			return err
 		}
-		if _, err = d.helper(ctx, "clean", "--id", id, "--slot", slotArg); err != nil {
+	}
+	// A failed status or kill is not proof of absence. Keep paging until
+	// the helper has confirmed that the guest can no longer fault.
+	if uffdErr := d.CloseUFFD(id); uffdErr != nil {
+		defer func() { err = errors.Join(err, uffdErr) }()
+	}
+	if s.Slot != 0 {
+		if _, err = d.helper(ctx, "clean", "--id", id, "--slot", strconv.Itoa(s.Slot)); err != nil {
 			return err
 		}
 	}
 	// This is node authority, not root authority: it owns its disk directory.
 	return os.RemoveAll(v.Dir)
 }
-func (d *Driver) List() ([]string, error) {
-	out, err := d.helper(context.Background(), "list")
+
+// ListEntries retains slot and process identities for recovery decisions.
+func (d *Driver) ListEntries(ctx context.Context) ([]ListEntry, error) {
+	out, err := d.helper(ctx, "list")
 	if err != nil {
 		return nil, err
 	}
 	var entries []ListEntry
 	if err = json.Unmarshal(out, &entries); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+func (d *Driver) List() ([]string, error) {
+	entries, err := d.ListEntries(context.Background())
+	if err != nil {
 		return nil, err
 	}
 	ids := make([]string, 0, len(entries))
@@ -524,11 +559,11 @@ func KillIdentity(r RunIdentity) error {
 		return err
 	}
 	defer unix.Close(fd)
-	current, _, err := ProcessIdentity(r.PID)
+	current, alive, err := pinnedProcessIdentity(r.PID, fd)
 	if err != nil {
 		return err
 	}
-	if current != r {
+	if !alive || current != r {
 		return nil
 	}
 	if err = unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0); err != nil && !errors.Is(err, unix.ESRCH) {

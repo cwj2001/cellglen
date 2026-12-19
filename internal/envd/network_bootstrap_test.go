@@ -12,11 +12,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -273,6 +277,74 @@ func TestGuestNetworkIPv6FreshAndRestored(t *testing.T) {
 	}
 	if !reflect.DeepEqual(g.calls, want) {
 		t.Fatalf("ip commands = %v, want %v", g.calls, want)
+	}
+}
+
+func TestGuestNetworkIPv6ReaperWaitsForIP(t *testing.T) {
+	g := newNetworkTestGuest(t)
+	g.ipv6Sysctls()
+	pm := g.server.procs
+	reaped := make(chan error, 1)
+	g.server.networkIPRunner = func(ctx context.Context, args ...string) error {
+		cmd := exec.CommandContext(ctx, "/bin/true", args...)
+		if args[1] != "addr" {
+			return cmd.Run()
+		}
+		requireNetworkOK(t, cmd.Start())
+		defer func() { requireNetworkOK(t, cmd.Wait()) }()
+
+		// Leave a real zombie for cmd.Wait, but simulate envd being PID 1.
+		pid := cmd.Process.Pid
+		requireNetworkOK(t, unix.Waitid(unix.P_PID, pid, &unix.Siginfo{}, unix.WEXITED|unix.WNOWAIT, nil))
+		dir := fmt.Sprintf("proc/%d", pid)
+		g.mkdir(dir, 0o755)
+		g.file(dir+"/stat", fmt.Sprintf("%d (ip) Z 1\n", pid), 0o644)
+		if len(pm.list()) != 0 {
+			t.Fatal("internal ip command visible in process list")
+		}
+		go func() {
+			pm.reapOrphanedZombiesIn(g.path("proc"), func(pid int) {
+				var ws unix.WaitStatus
+				_, err := unix.Wait4(pid, &ws, unix.WNOHANG, nil)
+				reaped <- err
+			})
+		}()
+		select {
+		case err := <-reaped:
+			t.Fatalf("reaper reached ip before cmd.Wait: %v", err)
+		case <-time.After(40 * time.Millisecond):
+		}
+		return nil
+	}
+
+	g.init(ipv6NetworkJSON(false, "2001:db8::2/64", "2001:db8::1"), http.StatusNoContent)
+	select {
+	case err := <-reaped:
+		// Only the stale simulated /proc entry remains after cmd.Wait.
+		if !errors.Is(err, unix.ECHILD) {
+			t.Fatalf("reaper Wait4 after ip exited: %v, want ECHILD", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("reaper did not resume after ip exited")
+	}
+}
+
+func TestGuestIPCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, pm := range []*processManager{nil, newProcessManager(nil)} {
+		s := &Server{procs: pm, networkIPRunner: func(ctx context.Context, args ...string) error {
+			return exec.CommandContext(ctx, "/bin/true", args...).Run()
+		}}
+		if err := s.runGuestIP(ctx, "-6", "addr", "show"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled ip: %v, want context.Canceled", err)
+		}
+		if pm != nil {
+			if !pm.spawnMu.TryLock() {
+				t.Fatal("canceled ip still blocks the reaper")
+			}
+			pm.spawnMu.Unlock()
+		}
 	}
 }
 

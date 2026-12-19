@@ -395,22 +395,24 @@ func (h *authority) withHostIFLock(how int, fn func() error) error {
 }
 
 type state struct {
-	ID                    string                         `json:"id"`
-	Index                 int                            `json:"slot"`
-	Proxy                 firecracker.RunIdentity        `json:"proxy"`
-	VMM                   firecracker.RunIdentity        `json:"vmm"`
-	Policy                *egress.Captured               `json:"policy,omitempty"`
-	Restore               bool                           `json:"restore,omitempty"`
-	Receipt               firecracker.NetworkReceipt     `json:"receipt"`
-	HostStoragePorts      []uint16                       `json:"hostStoragePorts,omitempty"`
-	CredentialBrokerPorts []uint16                       `json:"credentialBrokerPorts,omitempty"`
-	PublishedTCP          []uint16                       `json:"publishedTCP,omitempty"`
-	Audit                 firecracker.RunIdentity        `json:"audit"`
-	SpawnConfiguration    firecracker.SpawnConfiguration `json:"spawnConfiguration"`
-	SnapshotID            string                         `json:"snapshotID,omitempty"`
-	UFFD                  bool                           `json:"uffd,omitempty"`
-	ExecutionStarted      bool                           `json:"executionStarted,omitempty"`
-	DomainLeases          *domainLeaseJournal            `json:"domainLeases,omitempty"`
+	ID                      string                         `json:"id"`
+	Index                   int                            `json:"slot"`
+	Proxy                   firecracker.RunIdentity        `json:"proxy"`
+	VMM                     firecracker.RunIdentity        `json:"vmm"`
+	Policy                  *egress.Captured               `json:"policy,omitempty"`
+	Restore                 bool                           `json:"restore,omitempty"`
+	Receipt                 firecracker.NetworkReceipt     `json:"receipt"`
+	EnforcementDigestFormat string                         `json:"enforcementDigestFormat,omitempty"`
+	HostStoragePorts        []uint16                       `json:"hostStoragePorts,omitempty"`
+	CredentialBrokerPorts   []uint16                       `json:"credentialBrokerPorts,omitempty"`
+	PublishedTCP            []uint16                       `json:"publishedTCP,omitempty"`
+	Audit                   firecracker.RunIdentity        `json:"audit"`
+	SpawnConfiguration      firecracker.SpawnConfiguration `json:"spawnConfiguration"`
+	SnapshotID              string                         `json:"snapshotID,omitempty"`
+	UFFD                    bool                           `json:"uffd,omitempty"`
+	Pager                   firecracker.RunIdentity        `json:"pager,omitzero"`
+	ExecutionStarted        bool                           `json:"executionStarted,omitempty"`
+	DomainLeases            *domainLeaseJournal            `json:"domainLeases,omitempty"`
 }
 
 func stateName(n int) string { return strconv.Itoa(n) + ".json" }
@@ -428,6 +430,9 @@ func (h *authority) load(n int) (state, error) {
 	err = json.NewDecoder(f).Decode(&s)
 	if err == nil && (!identifier.MatchString(s.ID) || s.Index != n || s.UFFD && !firecracker.ValidSnapshotID(s.SnapshotID)) {
 		err = errors.New("invalid slot record")
+	}
+	if err == nil {
+		_, err = netlinkDigestFormat(s.EnforcementDigestFormat)
 	}
 	if err == nil {
 		err = receiptBootMatches(s, h.bootID)

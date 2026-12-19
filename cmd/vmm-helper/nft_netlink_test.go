@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -32,6 +34,97 @@ func TestNFTBackend(t *testing.T) {
 			}
 		} else if err != nil || native == strings.EqualFold(strings.TrimSpace(value), "cli") {
 			t.Fatalf("%q: native=%t err=%v", value, native, err)
+		}
+	}
+}
+
+func TestNetworkReceiptBackendSwitch(t *testing.T) {
+	cli, netlink := strings.Repeat("c", 64), strings.Repeat("a", 64)
+	for _, tc := range []struct {
+		name, initial, next string
+		before, after       string
+	}{
+		{"cli-to-netlink", "cli", "netlink", cli, netlink},
+		{"legacy-to-netlink", "", "netlink", cli, netlink},
+		{"netlink-to-cli", "netlink", "cli", netlink, cli},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _ := slotNetworkFixture(t)
+			installed := uint32(1)
+			h.netOps.computeDigest = func(s state, native bool) (string, error) {
+				if s.Receipt.Generation != installed {
+					t.Fatalf("observing generation %d with generation %d installed", s.Receipt.Generation, installed)
+				}
+				if native {
+					return netlink, nil
+				}
+				return cli, nil
+			}
+			h.netOps.updateSlotNS = func(int, string) error {
+				installed++
+				return nil
+			}
+			initial := tc.initial
+			if initial == "" {
+				initial = "cli"
+			}
+			t.Setenv(nftBackendEnv, initial)
+			plan := slotPlan(t, h)
+			nftRequire(t, upSlot(h, "tenant", plan, io.Discard))
+			s, err := h.load(1)
+			nftRequire(t, err)
+			if s.EnforcementDigestFormat != initial || s.Receipt.EnforcementDigest != tc.before {
+				t.Fatalf("net-up recorded %q digest %s", s.EnforcementDigestFormat, s.Receipt.EnforcementDigest)
+			}
+			if tc.initial == "" {
+				s.EnforcementDigestFormat = "" // Legacy slot file omits the field.
+				nftRequire(t, h.save(s))
+			}
+
+			t.Setenv(nftBackendEnv, tc.next)
+			var out bytes.Buffer
+			nftRequire(t, h.dispatchVerb(t.Context(), h.gid, "net-inspect", []string{"--id", s.ID, "--slot", "1"}, nil, &out))
+			var receipt firecracker.NetworkReceipt
+			nftRequire(t, json.Unmarshal(out.Bytes(), &receipt))
+			if receipt != s.Receipt {
+				t.Fatal("inspection replaced the original receipt")
+			}
+
+			// A digest matching only the newly configured backend must not
+			// allow an update to overwrite the mismatched installation.
+			s.Receipt.EnforcementDigest = tc.after
+			nftRequire(t, h.save(s))
+			if err := h.updateNet(s.ID, 1, plan, io.Discard); !errors.Is(err, errNFTMismatch) || installed != 1 {
+				t.Fatalf("net-update on mismatched receipt: generation=%d err=%v", installed, err)
+			}
+			s.Receipt = receipt
+			nftRequire(t, h.save(s))
+			nftRequire(t, h.updateNet(s.ID, 1, plan, io.Discard))
+			updated, err := h.load(1)
+			nftRequire(t, err)
+			if updated.Receipt.Generation != 2 || updated.EnforcementDigestFormat != tc.next || updated.Receipt.EnforcementDigest != tc.after {
+				t.Fatalf("net-update recorded %q receipt %+v", updated.EnforcementDigestFormat, updated.Receipt)
+			}
+			t.Setenv(nftBackendEnv, initial)
+			nftRequire(t, h.inspectNetwork(updated))
+		})
+	}
+}
+
+func TestRejectUnknownEnforcementDigestFormat(t *testing.T) {
+	h, _ := slotNetworkFixture(t)
+	t.Setenv(nftBackendEnv, "netlink")
+	nftRequire(t, upSlot(h, "tenant", slotPlan(t, h), io.Discard))
+	s, err := h.load(1)
+	nftRequire(t, err)
+	for _, format := range []string{"unknown", "CLI", " netlink "} {
+		s.EnforcementDigestFormat = format
+		nftRequire(t, h.save(s))
+		if _, err := h.load(1); err == nil {
+			t.Errorf("loaded slot with digest format %q", format)
+		}
+		if err := h.inspectNetwork(s); err == nil {
+			t.Errorf("inspected slot with digest format %q", format)
 		}
 	}
 }
@@ -650,8 +743,10 @@ func testNFTNamespaceIsolation(t *testing.T) {
 	t.Setenv(nftBackendEnv, "")
 	nftRequire(t, inNetworkNamespace(namespace(1), func() error { return applyNamespaceScript(scenario.script) }))
 	nftRequire(t, applyHostUpNetlink(1, veth(1), "10.200.0.2", nil))
+	scenario.slot.EnforcementDigestFormat = "netlink"
 	digest, err := h.enforcementDigest(scenario.slot)
 	nftRequire(t, err)
+	t.Setenv(nftBackendEnv, "cli")
 	nftRequire(t, applyHostUpNetlink(2, veth(2), "10.200.0.4", []uint16{443}))
 	again, err := h.enforcementDigest(scenario.slot)
 	nftRequire(t, err)

@@ -313,63 +313,101 @@ type OverlayExtent struct {
 	Data   []byte
 }
 
-func (e OverlayExtent) end() int64 { return e.Offset + int64(len(e.Data)) }
+// OverlayRange selects the overlay even where its file has a hole: a dirty
+// zero page must mask the original bytes, not fall through to the base.
+type OverlayRange struct {
+	Offset, Length int64
+}
+
+func (r OverlayRange) end() int64 { return r.Offset + r.Length }
 
 type OverlayUFFDBacking struct {
 	base      UFFDBacking
-	extents   []OverlayExtent
+	ranges    []OverlayRange
+	file      *SparseFileUFFDBacking
+	extents   []OverlayExtent // only for the borrowed, in-memory constructor
 	closeBase bool
 }
 
 // NewOverlayUFFDBacking borrows the sorted extents and their immutable bytes.
 // Neither the contents nor the sparse layout of base are copied or modified.
 func NewOverlayUFFDBacking(base UFFDBacking, extents []OverlayExtent, closeBase bool) (*OverlayUFFDBacking, error) {
-	if base == nil || base.Size() <= 0 {
+	ranges := make([]OverlayRange, len(extents))
+	for i, e := range extents {
+		ranges[i] = OverlayRange{e.Offset, int64(len(e.Data))}
+	}
+	b := &OverlayUFFDBacking{base: base, ranges: ranges, extents: extents, closeBase: closeBase}
+	return b.validate()
+}
+
+// NewFileOverlayUFFDBacking takes ownership of both files on success. Only
+// the sorted dirty ranges are kept in memory; the file uses guest offsets.
+func NewFileOverlayUFFDBacking(base UFFDBacking, file *os.File, ranges []OverlayRange) (*OverlayUFFDBacking, error) {
+	st, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() || base == nil || st.Size() != base.Size() {
+		return nil, errors.New("invalid UFFD overlay file")
+	}
+	b := &OverlayUFFDBacking{base: base, ranges: ranges, file: NewSparseFileUFFDBacking(file, st.Size(), true), closeBase: true}
+	return b.validate()
+}
+
+func (b *OverlayUFFDBacking) validate() (*OverlayUFFDBacking, error) {
+	if b.base == nil || b.base.Size() <= 0 {
 		return nil, errors.New("invalid UFFD overlay base")
 	}
+	page := int64(os.Getpagesize())
 	var end int64
-	for _, e := range extents {
-		if e.Offset < end || e.Offset%int64(os.Getpagesize()) != 0 || len(e.Data) == 0 || len(e.Data)%os.Getpagesize() != 0 || int64(len(e.Data)) > base.Size()-e.Offset {
+	for _, r := range b.ranges {
+		if r.Offset < end || r.Offset%page != 0 || r.Length <= 0 || r.Length%page != 0 || r.Length > b.Size()-r.Offset {
 			return nil, errors.New("invalid or overlapping UFFD overlay extent")
 		}
-		end = e.end()
+		end = r.end()
 	}
-	return &OverlayUFFDBacking{base: base, extents: extents, closeBase: closeBase}, nil
+	return b, nil
 }
 
 func (b *OverlayUFFDBacking) Size() int64 { return b.base.Size() }
 func (b *OverlayUFFDBacking) Close() error {
+	if b.file != nil {
+		return errors.Join(b.file.Close(), b.base.Close())
+	}
 	if b.closeBase {
 		return b.base.Close()
 	}
 	return nil
 }
 
-// span returns the next contiguous source at off. A nil slice means base.
-func (b *OverlayUFFDBacking) span(off, n int64) ([]byte, int64) {
-	i := sort.Search(len(b.extents), func(i int) bool { return b.extents[i].end() > off })
-	if i == len(b.extents) {
-		return nil, n
+// span returns one contiguous source: either a backing or borrowed bytes.
+func (b *OverlayUFFDBacking) span(off, n int64) (UFFDBacking, []byte, int64) {
+	i := sort.Search(len(b.ranges), func(i int) bool { return b.ranges[i].end() > off })
+	if i == len(b.ranges) {
+		return b.base, nil, n
 	}
-	e := b.extents[i]
-	if off < e.Offset {
-		return nil, min(n, e.Offset-off)
+	r := b.ranges[i]
+	if off < r.Offset {
+		return b.base, nil, min(n, r.Offset-off)
 	}
-	n = min(n, e.end()-off)
-	return e.Data[off-e.Offset : off-e.Offset+n], n
+	n = min(n, r.end()-off)
+	if b.file != nil {
+		return b.file, nil, n
+	}
+	return nil, b.extents[i].Data[off-r.Offset : off-r.Offset+n], n
 }
 
 func (b *OverlayUFFDBacking) PlanBatch(off, n, page int64) (int64, bool, error) {
 	if !validUFFDWindow(b.Size(), off, n, page) {
 		return 0, false, errors.New("invalid overlay UFFD window")
 	}
-	data, n := b.span(off, n)
+	source, data, n := b.span(off, n)
 	if n < page {
 		return page, false, nil // ReadAt composes a huge page across sources
 	}
 	n -= n % page
-	if data == nil {
-		return b.base.PlanBatch(off, n, page)
+	if source != nil {
+		return source.PlanBatch(off, n, page)
 	}
 	n, zero := uffdPageRun(data[:n], page)
 	return n, zero, nil
@@ -380,10 +418,10 @@ func (b *OverlayUFFDBacking) ReadAt(dst []byte, off int64) error {
 		return io.ErrUnexpectedEOF
 	}
 	for len(dst) > 0 {
-		data, n := b.span(off, int64(len(dst)))
+		source, data, n := b.span(off, int64(len(dst)))
 		if data != nil {
 			copy(dst[:n], data)
-		} else if err := b.base.ReadAt(dst[:n], off); err != nil {
+		} else if err := source.ReadAt(dst[:n], off); err != nil {
 			return err
 		}
 		off, dst = off+n, dst[n:]
@@ -447,6 +485,12 @@ type UFFDHandler struct {
 	stopOnce    sync.Once
 	eventFD     int
 	err         error // published by closing done
+
+	// Serialize post-spawn epoll registration with descriptor teardown.
+	watchMu sync.Mutex
+	epollFD int
+	pidFD   int
+	process RunIdentity
 }
 
 type UFFDOption func(*UFFDHandler)
@@ -457,6 +501,11 @@ func WithUFFDPrefetchBytes(n int) UFFDOption {
 
 func WithUFFDHandshakeTimeout(d time.Duration) UFFDOption {
 	return func(h *UFFDHandler) { h.timeout = d }
+}
+
+// WithUFFDProcess watches a VMM whose identity is known before listen.
+func WithUFFDProcess(run RunIdentity) UFFDOption {
+	return func(h *UFFDHandler) { h.process = run }
 }
 
 func withUFFDOps(ops uffdOps) UFFDOption {
@@ -475,6 +524,7 @@ func (h *UFFDHandler) Stats() UFFDStats {
 
 func (h *UFFDHandler) SocketPath() string     { return h.path }
 func (h *UFFDHandler) Ready() <-chan struct{} { return h.ready }
+func (h *UFFDHandler) Done() <-chan struct{}  { return h.done }
 func (h *UFFDHandler) Err() error {
 	select {
 	case <-h.done:
@@ -484,7 +534,61 @@ func (h *UFFDHandler) Err() error {
 	}
 }
 
-func (h *UFFDHandler) Close() error {
+// A distinct epoll tag lets the loop recognize an exit without reading
+// pidFD concurrently with a post-spawn WatchProcess.
+const uffdProcessExit = -1
+
+// WatchProcess pins the thread group before checking start ticks. A missing
+// or replaced process is a normal exit, not a pager failure.
+func (h *UFFDHandler) WatchProcess(run RunIdentity) error {
+	h.watchMu.Lock()
+	defer h.watchMu.Unlock()
+	if h.closing.Load() {
+		return nil // Done/Err publish the terminal result
+	}
+	if h.pidFD >= 0 || run.PID <= 0 {
+		return errors.New("invalid or duplicate UFFD process watch")
+	}
+	fd, err := unix.PidfdOpen(run.PID, 0)
+	if errors.Is(err, unix.ESRCH) {
+		h.stop()
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var exited bool
+	if run.StartTicks != 0 {
+		var actual RunIdentity
+		var alive bool
+		actual, alive, err = pinnedProcessIdentity(run.PID, fd)
+		exited = !alive || actual != run
+	} else {
+		exited, err = pollGroupExit(fd, 0)
+	}
+	if err == nil && !exited {
+		err = unix.EpollCtl(h.epollFD, unix.EPOLL_CTL_ADD, fd, &unix.EpollEvent{Fd: uffdProcessExit, Events: unix.EPOLLIN})
+	}
+	if err != nil || exited {
+		unix.Close(fd)
+		if err == nil {
+			h.stop()
+		}
+		return err
+	}
+	h.pidFD, h.process = fd, run
+	return nil
+}
+
+// ActiveFor also covers the interval between listener registration and the
+// helper returning the new run's identity.
+func (h *UFFDHandler) ActiveFor(run RunIdentity) bool {
+	h.watchMu.Lock()
+	defer h.watchMu.Unlock()
+	return !h.closing.Load() && (h.process.PID == 0 || h.process == run)
+}
+
+func (h *UFFDHandler) stop() {
 	h.stopOnce.Do(func() {
 		h.closing.Store(true)
 		var one [8]byte
@@ -495,19 +599,23 @@ func (h *UFFDHandler) Close() error {
 			}
 		}
 	})
+}
+
+func (h *UFFDHandler) Close() error {
+	h.stop()
 	<-h.done
 	return h.err
 }
 
-// All descriptors and mutable paging state belong to a single goroutine.
-// Keep them off the public handle so a dead VM can't retain its overlay.
+// Keep the backing and paging state off the public handle so a dead VM
+// cannot retain its overlay.
 type uffdLoop struct {
 	*UFFDHandler
-	backing                           UFFDBacking
-	socket                            os.FileInfo
-	epollFD, listenFD, connFD, uffdFD int
-	regions                           []uffdRegion
-	scratch                           []byte
+	backing                  UFFDBacking
+	socket                   os.FileInfo
+	listenFD, connFD, uffdFD int
+	regions                  []uffdRegion
+	scratch                  []byte
 }
 
 // NewUFFDHandler takes ownership of backing on success. The caller must
@@ -517,13 +625,18 @@ func NewUFFDHandler(sockPath string, backing UFFDBacking, opts ...UFFDOption) (*
 		return nil, errors.New("invalid UFFD socket path or backing")
 	}
 	h := &UFFDHandler{path: sockPath, prefetch: 64 << 10, timeout: 15 * time.Second, ops: linuxUFFDOps{},
-		ready: make(chan struct{}), done: make(chan struct{}), eventFD: -1}
+		ready: make(chan struct{}), done: make(chan struct{}), eventFD: -1, epollFD: -1, pidFD: -1}
 	for _, opt := range opts {
 		opt(h)
 	}
-	l := &uffdLoop{UFFDHandler: h, backing: backing, epollFD: -1, listenFD: -1, connFD: -1, uffdFD: -1}
+	l := &uffdLoop{UFFDHandler: h, backing: backing, listenFD: -1, connFD: -1, uffdFD: -1}
 	if err := l.listen(); err != nil {
 		return nil, errors.Join(err, l.cleanup())
+	}
+	if h.process.PID != 0 {
+		if err := h.WatchProcess(h.process); err != nil {
+			return nil, errors.Join(err, l.cleanup())
+		}
 	}
 	go l.run()
 	return h, nil
@@ -576,11 +689,13 @@ func (l *uffdLoop) watch(fd int) error {
 
 func (l *uffdLoop) cleanup() error {
 	var err error
-	for _, fd := range [...]int{l.uffdFD, l.connFD, l.listenFD, l.epollFD, l.eventFD} {
+	l.watchMu.Lock()
+	for _, fd := range [...]int{l.uffdFD, l.connFD, l.listenFD, l.pidFD, l.epollFD, l.eventFD} {
 		if fd >= 0 {
 			err = errors.Join(err, unix.Close(fd))
 		}
 	}
+	l.watchMu.Unlock()
 	if l.socket != nil {
 		st, e := os.Lstat(l.path)
 		if e == nil && os.SameFile(st, l.socket) {
@@ -636,9 +751,10 @@ func (l *uffdLoop) run() {
 	}
 }
 
-// Exactly one input descriptor plus eventfd is watched in each phase.
+// Each phase watches one input, the cancellation eventfd and an optional
+// pidfd. Give exit priority even if an input is also ready.
 func (l *uffdLoop) wait(deadline time.Time) (uint32, error) {
-	var events [2]unix.EpollEvent
+	var events [3]unix.EpollEvent
 	for !l.closing.Load() {
 		ms := -1
 		if !deadline.IsZero() {
@@ -655,10 +771,12 @@ func (l *uffdLoop) wait(deadline time.Time) (uint32, error) {
 		if err != nil {
 			return 0, err
 		}
-		if n > 0 {
-			if l.closing.Load() || int(events[0].Fd) == l.eventFD {
-				break
+		for _, e := range events[:n] {
+			if e.Fd == uffdProcessExit || int(e.Fd) == l.eventFD || l.closing.Load() {
+				return 0, errUFFDStopped
 			}
+		}
+		if n > 0 {
 			return events[0].Events, nil
 		}
 	}
