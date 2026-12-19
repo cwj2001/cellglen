@@ -1151,7 +1151,7 @@ func helperFlagAllowed(verb, name string) bool {
 	case "net-plan", "net-update", "net-inspect", "net-audit", "net-audit-open", "net-audit-rules", "audit-counters", "net-dns", "kill", "clean", "net-down", "status":
 		return name == "id" || name == "slot"
 	case "spawn":
-		return name == "id" || name == "slot" || name == "snapshot" || name == "group"
+		return name == "id" || name == "slot" || name == "snapshot" || name == "group" || name == "uffd"
 	case "boot":
 		return name == "id" || name == "slot" || name == "mode"
 	case "adopt":

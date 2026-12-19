@@ -43,6 +43,13 @@ bounded reflink ranges or SEEK_DATA extents, and source size/mtime checks.
 Holes remain sparse; no bytes beyond the checked sizes are copied. The completed
 inode/size is recorded before atomic no-replace publication beneath Home.
 
+CELLGLEN_FC_MEM_BACKEND selects file (default), uffd or auto for worker
+restores. UFFD requires kernel-mode userfaultfd for the unprivileged VMM
+and a worker that stays alive to serve page faults. Auto falls back to file
+when the syscall is unavailable or denied, never after dispatch. With
+spawn --snapshot ID --uffd the helper binds only snapshot.state and the
+VM's node-owned uffd.sock for restore. Local diffs need no expanded RAM file.
+
 Build cmd/fc-template with -out, -helper, -envd and an unused -slot; runtime
 paths come from the helper config. scripts/fc-template supplies the Alpine,
 bash, s3fs and envd recipe and artifact pins. Template metadata records geometry

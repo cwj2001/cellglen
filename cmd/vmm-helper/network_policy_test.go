@@ -183,6 +183,7 @@ func TestHelperFlagsCannotBecomeAlternateGrantPaths(t *testing.T) {
 		{"net-update", "guest-port", false},
 		{"net-plan", "id", true}, {"net-plan", "slot", true}, {"net-audit", "group", false},
 		{"spawn", "group", true}, {"adopt", "snapshot", true}, {"list", "id", false},
+		{"spawn", "uffd", true}, {"spawn", "uffd-sock", false}, {"boot", "uffd", false}, {"adopt", "uffd", false},
 		{"unknown", "id", false},
 	} {
 		if helperFlagAllowed(tc.verb, tc.name) != tc.allowed {

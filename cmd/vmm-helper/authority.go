@@ -109,6 +109,16 @@ func setOwnerMode(f *os.File, uid, gid int, mode os.FileMode) error {
 	}
 	return f.Chmod(mode)
 }
+
+// A pathname socket can only be opened with O_PATH. Use the pinned inode
+// for both operations, including on kernels predating fchmodat2.
+func setSocketOwnerMode(f *os.File, uid, gid int, mode os.FileMode) error {
+	if err := unix.Fchownat(int(f.Fd()), "", uid, gid, unix.AT_EMPTY_PATH); err != nil {
+		return err
+	}
+	return os.Chmod(fdPath(int(f.Fd())), mode)
+}
+
 func rootFile(f *os.File, directory bool) error {
 	st, err := statFile(f)
 	if err != nil {
@@ -398,6 +408,7 @@ type state struct {
 	Audit                 firecracker.RunIdentity        `json:"audit"`
 	SpawnConfiguration    firecracker.SpawnConfiguration `json:"spawnConfiguration"`
 	SnapshotID            string                         `json:"snapshotID,omitempty"`
+	UFFD                  bool                           `json:"uffd,omitempty"`
 	ExecutionStarted      bool                           `json:"executionStarted,omitempty"`
 	DomainLeases          *domainLeaseJournal            `json:"domainLeases,omitempty"`
 }
@@ -415,7 +426,7 @@ func (h *authority) load(n int) (state, error) {
 		return s, err
 	}
 	err = json.NewDecoder(f).Decode(&s)
-	if err == nil && (!identifier.MatchString(s.ID) || s.Index != n) {
+	if err == nil && (!identifier.MatchString(s.ID) || s.Index != n || s.UFFD && !firecracker.ValidSnapshotID(s.SnapshotID)) {
 		err = errors.New("invalid slot record")
 	}
 	if err == nil {
@@ -825,8 +836,8 @@ func (h *authority) withID(id string, slot int, fn func(state) error) error {
 	return os.ErrNotExist
 }
 
-func (h *authority) input(name string, restore bool) (*os.File, error) {
-	f, err := beneath(h.home, name, unix.O_RDONLY|unix.O_NONBLOCK, 0)
+func (h *authority) input(dir *os.File, name string, restore bool) (*os.File, error) {
+	f, err := beneath(dir, name, unix.O_RDONLY|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -840,6 +851,71 @@ func (h *authority) input(name string, restore bool) (*os.File, error) {
 	}
 	return f, nil
 }
+
+// Resolve the disk and optional listener relative to the same VM inode,
+// even if the node renames the directory during spawn.
+func (h *authority) spawnInputs(s spawnSpec) (disk, snapState, backend *os.File, err error) {
+	vm, err := beneath(h.home, "vms/"+s.ID, unix.O_PATH|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer vm.Close()
+	disk, err = h.input(vm, "rootfs.ext4", false)
+	if err != nil || s.Snapshot == "" {
+		return disk, nil, nil, err
+	}
+	snapState, backend, err = h.restoreInputs(vm, s.Snapshot, s.UFFD)
+	if err != nil {
+		disk.Close()
+		return nil, nil, nil, err
+	}
+	return disk, snapState, backend, nil
+}
+
+// Pin exactly one RAM source. In particular a diff restore has no memory
+// file, and a base restore over UFFD must not expose that file to the VMM.
+func (h *authority) restoreInputs(vm *os.File, snapshot string, uffd bool) (snapState, backend *os.File, err error) {
+	dir, err := beneath(h.home, "snapshots/"+snapshot, unix.O_PATH|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer dir.Close()
+	snapState, err = h.input(dir, "snapshot.state", true)
+	if err != nil {
+		return nil, nil, err
+	}
+	if uffd {
+		backend, err = h.uffdSocket(vm)
+	} else {
+		backend, err = h.input(dir, "snapshot.mem", true)
+	}
+	if err != nil {
+		snapState.Close()
+		return nil, nil, err
+	}
+	return snapState, backend, nil
+}
+
+func (h *authority) uffdSocket(vm *os.File) (*os.File, error) {
+	dir, err := statFile(vm)
+	if err != nil {
+		return nil, err
+	}
+	sock, err := beneath(vm, firecracker.UFFDSocketName, unix.O_PATH, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open UFFD socket: %w", err)
+	}
+	st, err := statFile(sock)
+	if err == nil {
+		err = firecracker.ValidateUFFDSocket(&dir, &st, h.config.NodeUID)
+	}
+	if err != nil {
+		sock.Close()
+		return nil, err
+	}
+	return sock, nil
+}
+
 func (h *authority) placementFD(name string) (*os.File, error) {
 	if name == "" {
 		name = "."
@@ -909,12 +985,14 @@ func recordFor(id string, n int) (state, error) { return current.recordFor(id, n
 func withID(id string, slot int, fn func(state) error) error {
 	return current.withID(id, slot, fn)
 }
-func input(name string, restore bool) (*os.File, error) { return current.input(name, restore) }
-func placementFD(name string) (*os.File, error)         { return current.placementFD(name) }
-func newVM(id string) (*os.File, error)                 { return current.newVM(id) }
-func clean(s state) error                               { return current.clean(s) }
-func withHostNFTLock(how int, fn func() error) error    { return current.withHostNFTLock(how, fn) }
-func withHostIFLock(how int, fn func() error) error     { return current.withHostIFLock(how, fn) }
+func input(name string, restore bool) (*os.File, error) {
+	return current.input(current.home, name, restore)
+}
+func placementFD(name string) (*os.File, error)      { return current.placementFD(name) }
+func newVM(id string) (*os.File, error)              { return current.newVM(id) }
+func clean(s state) error                            { return current.clean(s) }
+func withHostNFTLock(how int, fn func() error) error { return current.withHostNFTLock(how, fn) }
+func withHostIFLock(how int, fn func() error) error  { return current.withHostIFLock(how, fn) }
 
 func slotLock(n int) (*os.File, error) {
 	if _, err := current.config.VMMUID(n); err != nil {

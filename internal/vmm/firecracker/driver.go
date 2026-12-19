@@ -100,9 +100,14 @@ func (d *Driver) vm(id string) (VM, error) {
 	return VM{id, filepath.Join(d.Root, "vms", id)}, nil
 }
 
+type startOptions struct {
+	configuration SpawnConfiguration
+	snapshotID    string
+	uffd          bool
+}
+
 // start materializes the per-VM disk and has the helper spawn the jailed VMM.
-// restore is the host snapshot to bind read-only, or zero for a cold boot.
-func (d *Driver) start(ctx context.Context, id, rootfs string, restore Snapshot, n Network, p Placement, configuration SpawnConfiguration) (RunIdentity, error) {
+func (d *Driver) start(ctx context.Context, id, rootfs string, n Network, p Placement, opts startOptions) (RunIdentity, error) {
 	v, err := d.vm(id)
 	if err != nil {
 		return RunIdentity{}, err
@@ -143,17 +148,18 @@ func (d *Driver) start(ctx context.Context, id, rootfs string, restore Snapshot,
 		return RunIdentity{}, err
 	}
 	args := []string{"spawn", "--id", id, "--slot", strconv.Itoa(index)}
-	if restore != (Snapshot{}) {
-		snapshot, e := d.snapshotID(restore)
-		if e != nil {
-			return RunIdentity{}, e
+	mode := "cold"
+	if opts.snapshotID != "" {
+		mode = "load"
+		args = append(args, "--snapshot", opts.snapshotID)
+		if opts.uffd {
+			args = append(args, "--uffd")
 		}
-		args = append(args, "--snapshot", snapshot)
 	}
 	if p.Name != "" {
 		args = append(args, "--group", p.Name)
 	}
-	payload, err := json.Marshal(configuration)
+	payload, err := json.Marshal(opts.configuration)
 	if err != nil {
 		return RunIdentity{}, err
 	}
@@ -167,10 +173,6 @@ func (d *Driver) start(ctx context.Context, id, rootfs string, restore Snapshot,
 	}
 	// The monitor socket remains root-only until root performs the first guest
 	// execution under current-policy authorization and hands the socket over.
-	mode := "cold"
-	if restore != (Snapshot{}) {
-		mode = "load"
-	}
 	_, err = d.helper(ctx, "boot", "--id", id, "--slot", strconv.Itoa(index), "--mode", mode)
 	return r, err
 }
@@ -185,13 +187,37 @@ func (d *Driver) Boot(ctx context.Context, id string, m Machine, rootfs string, 
 	if m.VCPUs < 1 || m.MemoryMiB < 1 {
 		return r, errors.New("invalid machine size")
 	}
-	return d.start(ctx, id, rootfs, Snapshot{}, n, p, SpawnConfiguration{VCPUs: m.VCPUs, MemoryMiB: m.MemoryMiB, BootArgs: args})
+	return d.start(ctx, id, rootfs, n, p, startOptions{configuration: SpawnConfiguration{VCPUs: m.VCPUs, MemoryMiB: m.MemoryMiB, BootArgs: args}})
 }
 func (d *Driver) Restore(ctx context.Context, id string, s Snapshot, rootfs string, n Network, p Placement) (RunIdentity, error) {
 	if !filepath.IsAbs(s.Mem) || !filepath.IsAbs(s.State) {
 		return RunIdentity{}, errors.New("snapshot paths must be absolute")
 	}
-	return d.start(ctx, id, rootfs, s, n, p, SpawnConfiguration{})
+	snapshot, err := d.snapshotID(s)
+	if err != nil {
+		return RunIdentity{}, err
+	}
+	return d.start(ctx, id, rootfs, n, p, startOptions{snapshotID: snapshot})
+}
+
+// RestoreWithUFFD uses the caller's listener as the only RAM source. Mem
+// may be omitted for a diff; only the snapshot ID and mode go to root.
+func (d *Driver) RestoreWithUFFD(ctx context.Context, id string, s Snapshot, rootfs string, n Network, p Placement, uffdSock string) (RunIdentity, error) {
+	snapshot, err := d.snapshotID(s)
+	if err != nil {
+		return RunIdentity{}, err
+	}
+	expected, err := d.UFFDSocketPath(id)
+	if err != nil {
+		return RunIdentity{}, err
+	}
+	if uffdSock != expected || filepath.Clean(d.Root) != d.Root {
+		return RunIdentity{}, errors.New("UFFD socket must be the VM's canonical uffd.sock")
+	}
+	if err := checkUFFDSocket(filepath.Dir(expected), os.Geteuid()); err != nil {
+		return RunIdentity{}, fmt.Errorf("check UFFD socket: %w", err)
+	}
+	return d.start(ctx, id, rootfs, n, p, startOptions{snapshotID: snapshot, uffd: true})
 }
 func (d *Driver) Pause(ctx context.Context, id string) error {
 	return d.api(ctx, id, "PATCH", "/vm", map[string]string{"state": "Paused"})
@@ -480,8 +506,9 @@ func (d *Driver) snapshotDirID(dir string) (string, error) {
 	return id, nil
 }
 func (d *Driver) snapshotID(s Snapshot) (string, error) {
-	id, err := d.snapshotDirID(filepath.Dir(s.Mem))
-	if err != nil || s.Mem != filepath.Join(d.Root, "snapshots", id, "snapshot.mem") || s.State != filepath.Join(d.Root, "snapshots", id, "snapshot.state") {
+	dir := filepath.Dir(s.State)
+	id, err := d.snapshotDirID(dir)
+	if err != nil || s.State != filepath.Join(dir, "snapshot.state") || s.Mem != "" && s.Mem != filepath.Join(dir, "snapshot.mem") {
 		return "", errors.New("invalid snapshot input layout")
 	}
 	return id, nil

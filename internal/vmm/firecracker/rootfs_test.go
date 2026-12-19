@@ -169,7 +169,7 @@ func TestDriverStartEnforcesRootfsLimitsBeforeCreatingVMDir(t *testing.T) {
 		Helper:     filepath.Join(dir, "missing-helper"),
 		DiskLimits: RootfsLimits{MaxDiskBytes: 4 << 20, MaxInodes: 2048},
 	}
-	_, err := d.start(context.Background(), "vm1", img, Snapshot{}, Network{Namespace: "cgvm-1", TapName: "tap1", GuestMAC: "02:00:00:00:00:01"}, Placement{}, SpawnConfiguration{})
+	_, err := d.Boot(context.Background(), "vm1", Machine{VCPUs: 1, MemoryMiB: 64}, img, Network{Namespace: "cgvm-1", TapName: "tap1", GuestMAC: "02:00:00:00:00:01"}, Placement{}, "")
 	if err == nil || !strings.Contains(err.Error(), "inode limit") {
 		t.Fatalf("driver did not reject over-inode rootfs before VM dir creation: %v", err)
 	}

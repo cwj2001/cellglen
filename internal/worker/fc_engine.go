@@ -56,6 +56,12 @@ type fcDriver interface {
 	List() ([]string, error)
 }
 
+// A diff restore uses the listener as its only RAM source. Drivers without
+// this capability must be detected before choosing what to materialize.
+type fcUFFDRestoreDriver interface {
+	RestoreWithUFFD(ctx context.Context, id string, s fcSnapshot, disk string, n fcNetwork, p RuntimeCPUPlacement, uffdSock string) (fcRun, error)
+}
+
 type fcSlotKiller interface {
 	KillSlot(context.Context, string, int) error
 }
