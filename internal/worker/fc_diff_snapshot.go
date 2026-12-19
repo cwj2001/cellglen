@@ -3,6 +3,7 @@ package worker
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -15,6 +16,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -692,6 +695,9 @@ func encodeDiffFileWithFiemap(ctx context.Context, w io.Writer, p *fcHibernation
 
 type fcDiffScan struct {
 	dirtyRAM, allowFiemap, splitBlocks bool
+	hotChunks                          []uint64
+	ranges                             []fcLogicalRange
+	mapped                             bool
 }
 
 // walk compares pages once for both formats. With splitBlocks the entire
@@ -701,10 +707,43 @@ func (s fcDiffScan) walk(ctx context.Context, current, base *fcImage, emit func(
 	if base != nil && base.before.Size != size {
 		return errors.New("Firecracker image and base differ in size")
 	}
-	var ranges []fcLogicalRange
-	var mapped bool
 	if s.allowFiemap && base != nil && !s.dirtyRAM && current.before.Dev == base.before.Dev {
-		ranges, mapped = fcFiemapDiffRanges(ctx, current.File, base.File, size)
+		s.ranges, s.mapped = fcFiemapDiffRanges(ctx, current.File, base.File, size)
+	}
+	// Visit a disjoint partition: priority windows first, then the gaps
+	// between them. Neither extra scans of RAM nor a spool of cold data
+	// are needed. Each window still uses the same dirty-hole semantics.
+	hot := fcHotChunks(s.hotChunks, size)
+	for _, idx := range hot {
+		off := int64(idx) * fcDiffChunkSize
+		if err := s.walkRange(ctx, current, base, off, min(size, off+fcDiffChunkSize), emit); err != nil {
+			return err
+		}
+	}
+	slices.Sort(hot)
+	var pos int64
+	for _, idx := range hot {
+		off := int64(idx) * fcDiffChunkSize
+		if pos < off {
+			if err := s.walkRange(ctx, current, base, pos, off, emit); err != nil {
+				return err
+			}
+		}
+		pos = off + fcDiffChunkSize
+	}
+	if pos < size {
+		if err := s.walkRange(ctx, current, base, pos, size, emit); err != nil {
+			return err
+		}
+	}
+	return current.unchanged()
+}
+
+func (s fcDiffScan) walkRange(ctx context.Context, current, base *fcImage, pos, limit int64, emit func(int64, int64, []byte) error) error {
+	size := current.before.Size
+	ranges := s.ranges
+	if s.mapped && pos != 0 {
+		ranges = ranges[sort.Search(len(ranges), func(i int) bool { return ranges[i].end > pos }):]
 	}
 	// Reuse the next base interval across scattered dirty pages. A coarse
 	// SEEK_DATA can cause extra reads, but only a known hole can skip one.
@@ -727,14 +766,14 @@ func (s fcDiffScan) walk(ctx context.Context, current, base *fcImage, emit func(
 		start = end
 		return err
 	}
-	for pos := int64(0); pos < size; {
+	for pos < limit {
 		var data, hole int64
 		var err error
-		if mapped {
+		if s.mapped {
 			if len(ranges) == 0 {
 				break
 			}
-			data, hole = ranges[0].start, ranges[0].end
+			data, hole = max(pos, ranges[0].start), ranges[0].end
 			ranges = ranges[1:]
 		} else {
 			data, hole, err = fcNextData(current.File, pos, size)
@@ -750,6 +789,10 @@ func (s fcDiffScan) walk(ctx context.Context, current, base *fcImage, emit func(
 				}
 			}
 		}
+		if data >= limit {
+			break
+		}
+		hole = min(hole, limit)
 		if data != end {
 			if err = flush(); err != nil {
 				return err
@@ -807,10 +850,7 @@ func (s fcDiffScan) walk(ctx context.Context, current, base *fcImage, emit func(
 			pos += n
 		}
 	}
-	if err := flush(); err != nil {
-		return err
-	}
-	return current.unchanged()
+	return flush()
 }
 
 // FCSDC1 stores only dirty runs. A gap means "use the base", never zero.
@@ -840,7 +880,10 @@ func fcIsChunkStream(file *os.File) (bool, error) {
 	return string(magic[:]) == fcChunkStreamMagic, err
 }
 
-func fcReadChunkIndex(ctx context.Context, file *os.File, fileSize int64, p fcHibernationPayload, size int64) ([]fcChunkEntry, error) {
+// fcReadChunkIndex returns the guest-sorted table. When requested, physical
+// receives the nonzero entry indices in file order, or nil for an already
+// packed table. The ordinary ordered case needs no permutation or sort.
+func fcReadChunkIndex(ctx context.Context, file *os.File, fileSize int64, p fcHibernationPayload, size int64, physical ...*[]uint32) ([]fcChunkEntry, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -876,6 +919,8 @@ func fcReadChunkIndex(ctx context.Context, file *os.File, fileSize int64, p fcHi
 	// Don't allocate a potentially enormous table based on a forged count.
 	entries := make([]fcChunkEntry, 0, min(count, fcDiffIOBufferSize/fcChunkEntrySize))
 	var end, data, extents int64
+	var reordered bool
+	var nonzero int
 	packed := int64(fcChunkHeaderSize)
 	if count != 0 {
 		buf := fcHashChunkPool.Get().(*[]byte)
@@ -907,10 +952,12 @@ func fcReadChunkIndex(ctx context.Context, file *os.File, fileSize int64, p fcHi
 						return nil, errors.New("invalid Firecracker zero run")
 					}
 				case fcChunkKindZstd, fcChunkKindRaw:
-					if e.rawLen > chunkSize || e.fileOffset != packed || e.compLen == 0 ||
+					if e.rawLen > chunkSize || e.compLen == 0 || e.fileOffset < fcChunkHeaderSize || e.fileOffset > indexOff-int64(e.compLen) ||
 						e.kind == fcChunkKindZstd && e.compLen >= e.rawLen || e.kind == fcChunkKindRaw && e.compLen != e.rawLen {
 						return nil, errors.New("invalid Firecracker packed chunk")
 					}
+					reordered = reordered || e.fileOffset != packed
+					nonzero++
 					packed += int64(e.compLen)
 					if packed > indexOff {
 						return nil, errors.New("Firecracker chunk overlaps index")
@@ -933,6 +980,31 @@ func fcReadChunkIndex(ctx context.Context, file *os.File, fileSize int64, p fcHi
 	sum := h.Sum(nil)
 	if !bytes.Equal(sum, footer[40:72]) || hex.EncodeToString(sum) != p.PayloadSHA256 {
 		return nil, errors.New("Firecracker chunk index checksum mismatch")
+	}
+	var order []uint32
+	if reordered {
+		order = make([]uint32, 0, nonzero)
+		for i, e := range entries {
+			if e.compLen != 0 {
+				order = append(order, uint32(i))
+			}
+		}
+		slices.SortFunc(order, func(i, j uint32) int {
+			return cmp.Compare(entries[i].fileOffset, entries[j].fileOffset)
+		})
+		// The sum check above proves the final end, but not that a gap
+		// and an overlap of equal length didn't cancel each other out.
+		next := int64(fcChunkHeaderSize)
+		for _, i := range order {
+			e := entries[i]
+			if e.fileOffset != next {
+				return nil, errors.New("gap or overlap in Firecracker packed chunks")
+			}
+			next += int64(e.compLen)
+		}
+	}
+	if len(physical) != 0 {
+		*physical[0] = order
 	}
 	return entries, ctx.Err()
 }
@@ -1083,6 +1155,10 @@ func (job *fcChunkJob) unpack() error {
 }
 
 func encodeChunkedDiffPayload(ctx context.Context, dir string, current, base *fcImage, dirtyRAM bool) (fcHibernationPayload, error) {
+	return fcEncodeMemChunked(ctx, dir, current, base, dirtyRAM, nil)
+}
+
+func fcEncodeMemChunked(ctx context.Context, dir string, current, base *fcImage, dirtyRAM bool, hotChunks []uint64) (fcHibernationPayload, error) {
 	p := fcHibernationPayload{File: "mem.diff.zst"}
 	out, err := os.OpenFile(filepath.Join(dir, p.File), os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0600)
 	if err != nil {
@@ -1092,7 +1168,7 @@ func encodeChunkedDiffPayload(ctx context.Context, dir string, current, base *fc
 	compressed := newFCAsyncHasher()
 	defer compressed.Close()
 	bw := fcDiffWriter(out)
-	err = writeFCChunkStream(ctx, io.MultiWriter(bw, compressed), &p, current, base, dirtyRAM)
+	err = writeFCChunkStream(ctx, io.MultiWriter(bw, compressed), &p, current, base, dirtyRAM, hotChunks)
 	if err = errors.Join(err, fcFlushDiffWriter(bw)); err != nil {
 		return p, err
 	}
@@ -1103,7 +1179,7 @@ func encodeChunkedDiffPayload(ctx context.Context, dir string, current, base *fc
 	return p, nil
 }
 
-func writeFCChunkStream(ctx context.Context, w io.Writer, p *fcHibernationPayload, current, base *fcImage, dirtyRAM bool) error {
+func writeFCChunkStream(ctx context.Context, w io.Writer, p *fcHibernationPayload, current, base *fcImage, dirtyRAM bool, hotChunks []uint64) error {
 	le := binary.LittleEndian
 	var header [fcChunkHeaderSize]byte
 	copy(header[:], fcChunkStreamMagic)
@@ -1113,12 +1189,13 @@ func writeFCChunkStream(ctx context.Context, w io.Writer, p *fcHibernationPayloa
 		return err
 	}
 	produce := func(submit fcSubmitChunk) error {
-		scan := fcDiffScan{dirtyRAM: dirtyRAM, allowFiemap: true, splitBlocks: true}
+		scan := fcDiffScan{dirtyRAM: dirtyRAM, allowFiemap: true, splitBlocks: true, hotChunks: hotChunks}
 		return scan.walk(ctx, current, base, func(off, _ int64, data []byte) error {
 			for len(data) != 0 {
 				n := min(fcSparsePageSize, len(data))
 				zero := bytes.Equal(data[:n], fcZeroChunk[:n])
-				for n < len(data) && (zero || n < fcDiffChunkSize) {
+				limit := fcDiffChunkSize - int(off%fcDiffChunkSize)
+				for n < len(data) && (zero || n < limit) {
 					next := min(n+fcSparsePageSize, len(data))
 					if bytes.Equal(data[n:next], fcZeroChunk[:next-n]) != zero {
 						break
@@ -1138,18 +1215,17 @@ func writeFCChunkStream(ctx context.Context, w io.Writer, p *fcHibernationPayloa
 			return nil
 		})
 	}
-	var index []byte
-	var prev fcChunkEntry
+	var entries []fcChunkEntry
 	packed := int64(fcChunkHeaderSize)
 	consume := func(job *fcChunkJob) error {
 		e := job.entry
 		p.DataBytes += int64(e.rawLen)
-		if len(index) == 0 || e.guestOffset != prev.end() {
-			p.ExtentCount++
-		} else if e.kind == fcChunkKindZero && prev.kind == fcChunkKindZero && prev.rawLen+e.rawLen <= fcMaxZeroRun {
-			prev.rawLen += e.rawLen
-			le.PutUint32(index[len(index)-fcChunkEntrySize+20:], prev.rawLen)
-			return nil
+		if e.kind == fcChunkKindZero && len(entries) > 0 {
+			prev := &entries[len(entries)-1]
+			if prev.kind == fcChunkKindZero && prev.end() == e.guestOffset && prev.rawLen+e.rawLen <= fcMaxZeroRun {
+				prev.rawLen += e.rawLen
+				return nil
+			}
 		}
 		if job.data != nil {
 			e.fileOffset = packed
@@ -1158,35 +1234,56 @@ func writeFCChunkStream(ctx context.Context, w io.Writer, p *fcHibernationPayloa
 			}
 			packed += int64(e.compLen)
 		}
-		index = e.appendTo(index)
-		prev = e
+		entries = append(entries, e)
 		return nil
 	}
 	if err := fcProcessChunks(ctx, produce, fcCompressChunk, consume); err != nil {
 		return err
 	}
+	if len(hotChunks) != 0 {
+		slices.SortFunc(entries, func(a, b fcChunkEntry) int { return cmp.Compare(a.guestOffset, b.guestOffset) })
+	}
 	h := sha256.New()
 	h.Write(header[:])
-	h.Write(index)
+	if len(entries) != 0 {
+		// Serialize in blocks rather than keeping a second copy of the index.
+		buf := fcHashChunkPool.Get().(*[]byte)
+		defer fcHashChunkPool.Put(buf)
+		block := (*buf)[:0]
+		for i, e := range entries {
+			if i == 0 || entries[i-1].end() != e.guestOffset {
+				p.ExtentCount++
+			}
+			block = e.appendTo(block)
+			if len(block) == fcDiffIOBufferSize || i == len(entries)-1 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				h.Write(block)
+				if _, err := w.Write(block); err != nil {
+					return err
+				}
+				block = block[:0]
+			}
+		}
+	}
 	var footer [fcChunkFooterSize]byte
 	le.PutUint64(footer[:], uint64(packed))
-	le.PutUint64(footer[8:], uint64(len(index)/fcChunkEntrySize))
+	le.PutUint64(footer[8:], uint64(len(entries)))
 	le.PutUint64(footer[16:], uint64(current.before.Size))
 	le.PutUint64(footer[24:], uint64(p.ExtentCount))
 	le.PutUint64(footer[32:], uint64(p.DataBytes))
 	h.Sum(footer[40:40])
 	copy(footer[80:], fcChunkFooterMagic)
 	p.PayloadSHA256 = hex.EncodeToString(footer[40:72])
-	p.CompressedBytes = packed + int64(len(index)) + fcChunkFooterSize
-	if _, err := w.Write(index); err != nil {
-		return err
-	}
+	p.CompressedBytes = packed + int64(len(entries))*fcChunkEntrySize + fcChunkFooterSize
 	_, err := w.Write(footer[:])
 	return err
 }
 
 func decodeChunkedFCPayload(ctx context.Context, in *fcImage, p fcHibernationPayload, size int64, source io.Reader, apply func(int64, []byte) error) error {
-	entries, err := fcReadChunkIndex(ctx, in.File, in.before.Size, p, size)
+	var physical []uint32
+	entries, err := fcReadChunkIndex(ctx, in.File, in.before.Size, p, size, &physical)
 	if err != nil {
 		return err
 	}
@@ -1197,15 +1294,20 @@ func decodeChunkedFCPayload(ctx context.Context, in *fcImage, p fcHibernationPay
 		return err
 	}
 	produce := func(submit fcSubmitChunk) error {
+		ahead := fcChunkReadAhead{physical: physical}
+		if physical != nil {
+			ahead.pending = make(map[int64]*[]byte)
+			defer ahead.close()
+		}
 		for _, e := range entries {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			var buf *[]byte
 			if e.compLen != 0 {
-				buf = fcBorrowChunk(int(e.compLen))
-				if err := readFCDecodedChunk(ctx, source, *buf); err != nil {
-					fcReleaseChunk(buf)
+				var err error
+				buf, err = ahead.read(ctx, source, entries, e)
+				if err != nil {
 					return err
 				}
 			}
@@ -1242,6 +1344,89 @@ func decodeChunkedFCPayload(ctx context.Context, in *fcImage, p fcHibernationPay
 	return ctx.Err()
 }
 
+// Encoded hot windows displace at most 16 MiB. Accept other valid FCSDC1
+// permutations too, without letting an arbitrary reverse index pin all RAM.
+// Only overflow uses an unlinked scratch file; source is always single-pass.
+type fcChunkReadAhead struct {
+	physical []uint32
+	pending  map[int64]*[]byte
+	bytes    int
+	spill    *os.File
+}
+
+// The incremental checkpoint writer requires guest order. Read ahead only
+// the displaced compressed chunks; submit them for parallel unpacking when
+// their guest offsets arrive.
+func (a *fcChunkReadAhead) read(ctx context.Context, source io.Reader, entries []fcChunkEntry, e fcChunkEntry) (*[]byte, error) {
+	if a.physical != nil {
+		for len(a.physical) > 0 && entries[a.physical[0]].fileOffset < e.fileOffset {
+			if err := a.save(ctx, source, entries[a.physical[0]]); err != nil {
+				return nil, err
+			}
+			a.physical = a.physical[1:]
+		}
+		if len(a.physical) == 0 || entries[a.physical[0]].fileOffset != e.fileOffset {
+			return a.take(e)
+		}
+		a.physical = a.physical[1:]
+	}
+	buf := fcBorrowChunk(int(e.compLen))
+	if err := readFCDecodedChunk(ctx, source, *buf); err != nil {
+		fcReleaseChunk(buf)
+		return nil, err
+	}
+	return buf, nil
+}
+
+func (a *fcChunkReadAhead) save(ctx context.Context, source io.Reader, e fcChunkEntry) error {
+	buf := fcBorrowChunk(int(e.compLen))
+	if err := readFCDecodedChunk(ctx, source, *buf); err != nil {
+		fcReleaseChunk(buf)
+		return err
+	}
+	if a.bytes+cap(*buf) <= fcUFFDMaxPrefetchBudget {
+		a.pending[e.fileOffset] = buf
+		a.bytes += cap(*buf)
+		return nil
+	}
+	defer fcReleaseChunk(buf)
+	if a.spill == nil {
+		f, err := os.CreateTemp("", "fc-chunks-*")
+		if err != nil {
+			return err
+		}
+		a.spill = f
+		if err := os.Remove(f.Name()); err != nil {
+			return err
+		}
+	}
+	_, err := a.spill.WriteAt(*buf, e.fileOffset)
+	return err
+}
+
+func (a *fcChunkReadAhead) take(e fcChunkEntry) (*[]byte, error) {
+	if buf := a.pending[e.fileOffset]; buf != nil {
+		delete(a.pending, e.fileOffset)
+		a.bytes -= cap(*buf)
+		return buf, nil
+	}
+	buf := fcBorrowChunk(int(e.compLen))
+	if _, err := a.spill.ReadAt(*buf, e.fileOffset); err != nil {
+		fcReleaseChunk(buf)
+		return nil, err
+	}
+	return buf, nil
+}
+
+func (a *fcChunkReadAhead) close() {
+	for _, buf := range a.pending {
+		fcReleaseChunk(buf)
+	}
+	if a.spill != nil {
+		a.spill.Close()
+	}
+}
+
 // A parent is a validated, independent copy of the previous memory stream.
 // Fold it into the disposable, node-owned staging inode, *only* where KVM
 // reported holes. Written zeroes in either generation must remain data.
@@ -1274,6 +1459,7 @@ type fcHibernationSource struct {
 	inodes             uint32
 	base               *fcVerifiedBase
 	dirtyRAM           bool
+	hotChunks          []uint64
 	parentMemDiffPath  string
 	parent             *fcHibernationPayload
 }
@@ -1326,7 +1512,7 @@ func (s fcHibernationSource) encode(ctx context.Context, dir string) (*fcHiberna
 		}
 		var err error
 		if m.Mode == fcHibernationModeDiff {
-			m.MemPayload, err = encodeChunkedDiffPayload(ctx, dir, mem, baseMem, s.dirtyRAM)
+			m.MemPayload, err = fcEncodeMemChunked(ctx, dir, mem, baseMem, s.dirtyRAM, s.hotChunks)
 		} else {
 			m.MemPayload, err = encodeFCPayload(dir, "mem.full.zst", func(w io.Writer, p *fcHibernationPayload) error {
 				return encodeDiffFile(ctx, w, p, mem, nil, false)
