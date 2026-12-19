@@ -1,0 +1,29 @@
+internal/server/metrics_batch.go
+  s_71d120e1dcbe8a::t_7cde5153fbfecc 1-265
+internal/server/metrics_batch_test.go
+  s_71d120e1dcbe8a::t_7fd76174d6fbb9 1-346
+internal/server/placement_labels.go
+  s_71d120e1dcbe8a::t_510e557bda0fd5 1-256
+internal/server/placement_labels_test.go
+  s_71d120e1dcbe8a::t_42c726eed7722c 1-209
+internal/server/write_guard.go
+  s_71d120e1dcbe8a::t_ce9b9840057899 1-264
+internal/server/write_guard_test.go
+  s_71d120e1dcbe8a::t_5c3780b239491c 1-360
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "71ebdb80e96c89ba323274be7a23969f25e3e2b9",
+  "prompts": {},
+  "sessions": {
+    "s_71d120e1dcbe8a": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "3b9b856d-240d-486f-bfbc-bd8c3754d61a",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
