@@ -25,6 +25,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/imagespec"
+	"github.com/cwj2001/cellglen/internal/phasetrace"
 	"github.com/cwj2001/cellglen/internal/startup"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
@@ -80,18 +81,21 @@ type fcSlotKiller interface {
 // Firecracker shares only the envd protocol helpers with the native backend.
 // No operation on this backend invokes the msb executable.
 type Firecracker struct {
-	w                 *Worker
-	driver            fcDriver
-	uffd              fcUFFDManager
-	auditAttach       func(context.Context, string, string, int, firecracker.NetworkReceipt) error
-	auditDetach       func(int, string)
-	broker            BrokerProvider
-	template          string                         // node-materialized pristine snapshot beneath Home (single-template mode)
-	validatedTemplate fctemplate.Manifest            // immutable identity of the validated cache (single-template mode)
-	validatedIdentity string                         // canonical manifest SHA-256 (single-template mode)
-	templates         map[string]fcValidatedTemplate // validated templates keyed by logical ID (multi-template mode)
-	templateOrder     []string                       // sorted logical template IDs (multi-template mode)
-	sparse4KProbe     func(string) bool              // optional test override for 4 KiB SEEK_DATA/SEEK_HOLE probe
+	w                    *Worker
+	driver               fcDriver
+	uffd                 fcUFFDManager
+	balloon              *FCBalloonClient
+	volumeSocketResolver FCBalloonSocketResolver
+	mountGuestVolumes    bool
+	auditAttach          func(context.Context, string, string, int, firecracker.NetworkReceipt) error
+	auditDetach          func(int, string)
+	broker               BrokerProvider
+	template             string                         // node-materialized pristine snapshot beneath Home (single-template mode)
+	validatedTemplate    fctemplate.Manifest            // immutable identity of the validated cache (single-template mode)
+	validatedIdentity    string                         // canonical manifest SHA-256 (single-template mode)
+	templates            map[string]fcValidatedTemplate // validated templates keyed by logical ID (multi-template mode)
+	templateOrder        []string                       // sorted logical template IDs (multi-template mode)
+	sparse4KProbe        func(string) bool              // optional test override for 4 KiB SEEK_DATA/SEEK_HOLE probe
 
 	// Existing checkpoint and snapshot readers rely on the boot catalog above
 	// being immutable. Online changes are kept in a separate registry.
@@ -119,6 +123,9 @@ var _ DirectPeerEngine = (*Firecracker)(nil)
 var _ TemplateCatalogEngine = (*Firecracker)(nil)
 
 func validateFCConfig(c Config) error {
+	if c.Balloon != nil && (c.Balloon.AmountMiB < 0 || c.Balloon.StatsPollingIntervalS < 0) {
+		return errors.New("negative balloon amount or polling interval")
+	}
 	if c.CPUCount < 1 || c.CPUCount > 32 || c.MemoryMB < 128 || c.MemoryMB > 1048576 || c.DiskSizeMB < 1 || int64(c.DiskSizeMB) > math.MaxInt64/fctemplate.MiB || c.OperationTimeoutSeconds < 1 || c.OperationTimeoutSeconds > 3600 {
 		return errors.New("invalid Firecracker resources or timeout")
 	}
@@ -136,11 +143,11 @@ func validateFCConfig(c Config) error {
 	return ValidateTemplatesFields(c, true)
 }
 
-func (f *Firecracker) Config() Config {
-	c := f.w.config
-	c.Templates = NormalizeTemplates(c.Templates)
-	return c
-}
+func (f *Firecracker) Config() Config { return f.w.config.normalized() }
+
+// SetGuestVolumeMounts opts into mounting attached block devices through envd
+// before the application starts or a restored workload thaws.
+func (f *Firecracker) SetGuestVolumeMounts(enabled bool) { f.mountGuestVolumes = enabled }
 
 // TemplateCatalog reports the current validated templates held by this
 // Firecracker worker. The legacy entry has an empty ID, which the caller binds
@@ -871,6 +878,15 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	stage := "validation"
 	owned := false
 	var claim *StartupClaim
+	category := phasetrace.CategoryCreate
+	if snap != nil {
+		category = phasetrace.CategoryRestore
+	}
+	var span phasetrace.Span
+	phase := func(name string) {
+		span.End()
+		span = phasetrace.StartFromContext(ctx, category, name)
+	}
 	// One line per startup with cumulative step boundaries: operators locate a
 	// slow or failed step without reading engine internals. Steps refine the
 	// wire stage, whose value set is closed (nodeagent/wire.go).
@@ -885,6 +901,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	}
 	retain := false
 	defer func() {
+		span.End()
 		cleanup := true
 		if claim != nil {
 			err = errors.Join(err, claim.Finish(owned, err == nil || retain))
@@ -926,9 +943,39 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	if err = validateInstanceStorage(i, s); err != nil {
 		return
 	}
+	drives := VolumeDrivesFromContext(ctx)
+	var driveDriver fcVolumeDriveDriver
+	if len(drives) > 0 {
+		if drives, err = ValidateFCVolumeDrives(drives); err != nil {
+			return
+		}
+		driveDriver, _ = f.driver.(fcVolumeDriveDriver)
+		if driveDriver == nil && f.volumeSocketResolver == nil {
+			err = errors.New("Firecracker volume drives require a driver or API socket")
+			return
+		}
+	}
 	memBackend, err := f.resolveMemBackend()
 	if err != nil {
 		return
+	}
+	var remote *RangeChunkUFFDBacking
+	if memBackend == firecracker.MemBackendUffd {
+		if reader := RemoteRangeReaderFromContext(ctx); reader != nil {
+			if reader.LogicalSize() != uint64(i.MemoryMB)<<20 {
+				err = errors.Join(errors.New("remote UFFD memory size mismatch"), reader.Close())
+				return
+			}
+			remote, err = NewRangeChunkUFFDBacking(ctx, reader, nil, false)
+			if err != nil {
+				return
+			}
+			defer func() {
+				if remote != nil {
+					err = errors.Join(err, remote.Close())
+				}
+			}()
+		}
 	}
 	ctx, cancel := f.w.operation(ctx)
 	defer cancel()
@@ -985,16 +1032,16 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 				err = errors.New("hibernated rootfs exceeds guest inode limit")
 				return
 			}
-			if err = compact.provePayloads(ctx, source); err != nil {
+			if err = compact.proveLocalPayloads(ctx, source, remote == nil); err != nil {
 				return
 			}
 			defer f.releaseTemplate(f.pinTemplateBase(compact.BaseSnapshotID))
-			base, err = compact.fcSnapshotBase.open(ctx, filepath.Join(filepath.Dir(source), compact.BaseSnapshotID))
+			base, err = compact.fcSnapshotBase.openForRestore(ctx, filepath.Join(filepath.Dir(source), compact.BaseSnapshotID), remote == nil)
 			if err != nil {
 				return
 			}
 			defer base.close()
-			if compact.usesUFFDOverlay(memBackend) {
+			if remote == nil && compact.usesUFFDOverlay(memBackend) {
 				overlay, err = fcOpenUFFDOverlay(ctx, source, compact, base)
 				if err != nil {
 					return
@@ -1020,6 +1067,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 		}
 	}
 	mark("node resources")
+	phase("resources")
 	var rootfsBytes, extraBytes, diskInodes int64
 	if f.w.resources.DiskQuotaEnabled() {
 		rootfsBytes = SandboxDiskDemand(i.DiskSizeMB)
@@ -1029,6 +1077,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 			extraBytes = compact.StateLogicalBytes
 			diskInodes = saturatingAdd(diskInodes, 2)
 			switch {
+			case remote != nil: // Remote RAM needs no private file or retained parent.
 			case overlay == nil: // Private snapshot.mem, even for UFFD full.
 				extraBytes = saturatingAdd(extraBytes, compact.MemLogicalBytes)
 				diskInodes = saturatingAdd(diskInodes, 1)
@@ -1036,8 +1085,8 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 				extraBytes = saturatingAdd(extraBytes, compact.MemPayload.DataBytes)
 				diskInodes = saturatingAdd(diskInodes, 1)
 			}
-			if compact.Mode == fcHibernationModeDiff {
-				// Both backends retain the compressed parent for the next capture.
+			if remote == nil && compact.Mode == fcHibernationModeDiff {
+				// Both local backends retain the compressed parent for the next capture.
 				extraBytes = saturatingAdd(extraBytes, compact.MemPayload.CompressedBytes)
 				diskInodes = saturatingAdd(diskInodes, 1)
 			}
@@ -1077,6 +1126,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	owned = true
 	var n fcNetwork
 	mark("network")
+	phase("network")
 	n, err = f.network(ctx, i, s, snap != nil)
 	if err != nil {
 		return
@@ -1085,6 +1135,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 		return
 	}
 	mark("disk")
+	phase("disk")
 	disk := filepath.Join(f.vmDir(i.ID), "rootfs.ext4")
 	memDir := source
 	if compact == nil {
@@ -1096,7 +1147,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 		if err = os.Mkdir(matDir, 0700); err != nil {
 			return
 		}
-		dest := fcMaterialization{memDir: matDir, rootfsDir: f.vmDir(i.ID), keepParent: true}
+		dest := fcMaterialization{memDir: matDir, rootfsDir: f.vmDir(i.ID), keepParent: true, skipMem: remote != nil}
 		if err = fcMaterializeRestore(ctx, source, compact, base, dest, memBackend); err != nil {
 			return
 		}
@@ -1114,10 +1165,25 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 		}
 	}
 	input := fcSnapshot{Mem: filepath.Join(memDir, "snapshot.mem"), State: filepath.Join(memDir, "snapshot.state")}
+	if remote != nil {
+		input.Mem = ""
+	}
 	if err = f.recordVMOrigin(i, snap, input.Mem, compact, tpl); err != nil {
 		return
 	}
 	mark("vmm restore")
+	phase("vmm_restore")
+	if len(drives) > 0 {
+		// PUT /drives is a pre-boot operation, not a guest hotplug API.
+		if driveDriver != nil {
+			err = driveDriver.ConfigureVolumeDrives(ctx, i.ID, drives)
+		} else {
+			err = ConfigureFCVolumeDrives(ctx, f.volumeSocketResolver, i.ID, drives)
+		}
+		if err != nil {
+			return
+		}
+	}
 	var run fcRun
 	// The single start attempt: the node authority names the exact original
 	// cgroup child and the helper places the VMM there before it executes.
@@ -1126,7 +1192,8 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 		return
 	}
 	if memBackend == firecracker.MemBackendUffd {
-		run, err = f.restoreWithUFFD(ctx, i.ID, input, disk, n, placement, overlay)
+		run, err = f.restoreWithUFFD(ctx, i.ID, input, disk, n, placement, overlay, remote)
+		remote = nil // restoreWithUFFD consumes the backing even on failure.
 	} else {
 		run, err = f.driver.Restore(ctx, i.ID, input, disk, n, placement)
 	}
@@ -1144,9 +1211,15 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	if err = claim.Register(RunIdentity{PID: uint32(run.PID), StartTicks: run.StartTicks, UID: uid}, f.Config().Firecracker); err != nil {
 		return
 	}
+	if f.w.config.Balloon != nil {
+		if _, err = f.ConfigureBalloon(ctx, i.ID, *f.w.config.Balloon); err != nil {
+			return
+		}
+	}
 	sw, closeStartupClient := f.w.withStartupKeepAlive()
 	defer closeStartupClient()
 	mark("envd health wait")
+	phase("envd_health")
 	healthIdentity := i
 	if snap != nil {
 		healthIdentity.AccessToken = snap.AccessToken
@@ -1189,6 +1262,11 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	}
 	if snap != nil || !nativeGuestNet || !initRes.guestNetworkApplied {
 		if err = f.bootstrapGuestNetworkWith(ctx, sw, healthIdentity, n, snap != nil, nativeGuestNet); err != nil {
+			return
+		}
+	}
+	if len(drives) > 0 && f.mountGuestVolumes {
+		if err = f.MountGuestVolumeDrives(ctx, healthIdentity, drives); err != nil {
 			return
 		}
 	}
@@ -1278,6 +1356,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 		}
 		result.EnvdVersion = health.envdVersion
 	}
+	phase("app_ready")
 	if snap == nil {
 		mark("application startup")
 		if err = f.w.startApplicationManifest(ctx, i, tpl.appManifest); err != nil {

@@ -1,0 +1,180 @@
+package nodeagent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/managementjson"
+)
+
+type stepResponse struct {
+	Name         string    `json:"name"`
+	SandboxID    string    `json:"sandboxID"`
+	CreatedAt    time.Time `json:"createdAt"`
+	Sequence     uint64    `json:"sequence"`
+	Active       bool      `json:"active"`
+	ArtifactRef  string    `json:"artifactRef"`
+	EvictedSteps []string  `json:"evictedSteps,omitempty"`
+}
+
+func publicStep(s StepCheckpoint) stepResponse {
+	return stepResponse{s.Name, s.SandboxID, s.CreatedAt, s.Sequence, s.Active, s.Artifact.Ref, s.EvictedSteps}
+}
+
+func writeStepJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeStepError(w http.ResponseWriter, err error) {
+	status := http.StatusServiceUnavailable
+	switch {
+	case errors.Is(err, ErrDenied):
+		status = http.StatusForbidden
+	case errors.Is(err, ErrInvalidSandboxID), errors.Is(err, ErrInvalidStepName):
+		status = http.StatusBadRequest
+	case errors.Is(err, ErrSandboxNotFound), errors.Is(err, ErrStepNotFound):
+		status = http.StatusNotFound
+	case errors.Is(err, ErrStepExists), errors.Is(err, ErrRewindInProgress):
+		status = http.StatusConflict
+	}
+	// Never send a native error, private artifact metadata or credentials.
+	writeStepJSON(w, status, map[string]string{"error": http.StatusText(status)})
+}
+
+func optionalStepHeader(r *http.Request, name, want string) bool {
+	values := r.Header.Values(name)
+	return len(values) == 0 || len(values) == 1 && values[0] == want
+}
+
+func (a *Agent) serveRewind(w http.ResponseWriter, r *http.Request) {
+	if !a.local && (r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.PeerCertificates) == 0 ||
+		a.cfg.ControllerIdentity == "" || r.TLS.PeerCertificates[0].Subject.CommonName != a.cfg.ControllerIdentity) ||
+		!optionalStepHeader(r, HeaderNodeID, a.cfg.ID) || !optionalStepHeader(r, HeaderClusterID, a.cfg.ClusterID) ||
+		!optionalStepHeader(r, HeaderIncarnation, a.Incarnation()) {
+		writeStepError(w, ErrDenied)
+		return
+	}
+	sid, path, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/v1/sandboxes/"), "/")
+	if !ValidRewindSandboxID(sid) || r.URL.RawPath != "" || r.URL.RawQuery != "" {
+		writeStepError(w, ErrInvalidSandboxID)
+		return
+	}
+	var op string
+	switch r.Method + " " + path {
+	case "POST checkpoints/step":
+		op = "step"
+	case "GET checkpoints/steps":
+		op = "steps"
+	case "POST rewind":
+		op = "rewind"
+	default:
+		writeStepError(w, ErrSandboxNotFound)
+		return
+	}
+	a.mu.Lock()
+	i, err := a.rewindInstanceLocked(sid)
+	if err == nil {
+		a.wg.Add(1)
+	}
+	a.mu.Unlock()
+	if err == nil {
+		defer a.wg.Done()
+	}
+	if !optionalStepHeader(r, HeaderGeneration, "0") && !optionalStepHeader(r, HeaderGeneration, strconv.FormatUint(i.Owner.Generation, 10)) {
+		writeStepError(w, ErrDenied)
+		return
+	}
+	w, r = traceManagement(w, r, op)
+	if err != nil {
+		writeStepError(w, err)
+		return
+	}
+	var input struct {
+		Step      string `json:"step"`
+		Overwrite bool   `json:"overwrite"`
+	}
+	if op != "steps" {
+		var rewind struct {
+			Step string `json:"step"`
+		}
+		var body any = &input
+		if op == "rewind" {
+			body = &rewind
+		}
+		if !a.decodeStep(w, r, body) {
+			writeStepError(w, ErrInvalidStepName)
+			return
+		}
+		if op == "rewind" {
+			input.Step = rewind.Step
+		}
+		if !ValidRewindStepName(input.Step) {
+			writeStepError(w, ErrInvalidStepName)
+			return
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
+	defer cancel()
+	stop := context.AfterFunc(a.lifeCtx, cancel)
+	defer stop()
+	identity := rewindIdentity(i)
+	if op != "step" { // CaptureStep already verifies before touching the engine.
+		if err := a.rewind.backend.VerifySandboxState(ctx, identity); err != nil {
+			writeStepError(w, err)
+			return
+		}
+	}
+	switch op {
+	case "step":
+		s, err := a.rewind.CaptureStep(ctx, CaptureStepRequest{Identity: identity, Step: input.Step, Overwrite: input.Overwrite})
+		if err != nil {
+			writeStepError(w, err)
+			return
+		}
+		writeStepJSON(w, http.StatusCreated, publicStep(s))
+	case "steps":
+		steps, generation, err := a.rewind.ListStepsWithGeneration(sid)
+		if err != nil {
+			writeStepError(w, err)
+			return
+		}
+		list := make([]stepResponse, len(steps))
+		for n, s := range steps {
+			list[n] = publicStep(s)
+		}
+		writeStepJSON(w, http.StatusOK, map[string]any{"sandboxID": sid, "generation": generation, "steps": list})
+	case "rewind":
+		result, err := a.rewind.Rewind(ctx, RewindRequest{Identity: identity, Step: input.Step})
+		if err != nil {
+			writeStepError(w, err)
+			return
+		}
+		writeStepJSON(w, http.StatusOK, map[string]any{"sandboxID": sid, "step": result.Step, "generation": result.Generation,
+			"previousGeneration": result.PreviousGeneration, "restoredAt": result.RestoredAt, "identityPreserved": result.IdentityPreserved})
+	}
+}
+
+func (a *Agent) decodeStep(w http.ResponseWriter, r *http.Request, body any) bool {
+	media, _, err := mime.ParseMediaType(one(r, "Content-Type"))
+	if err != nil || media != "application/json" {
+		return false
+	}
+	const limit = 16 << 10
+	if !a.local {
+		allowance, _ := managementjson.Allowance(a.cfg.ManagementBodyTimeoutSeconds)
+		return managementjson.Decode(w, managementjson.WithAllowance(r, allowance), body, limit) == nil
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(body) == nil && decoder.Decode(&struct{}{}) == io.EOF
+}

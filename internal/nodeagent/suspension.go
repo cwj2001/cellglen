@@ -135,6 +135,10 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 		a.mu.Unlock()
 		return refused("expired")
 	}
+	if q.demotion && (ctx.Err() != nil || q.Operation == "hibernate" && phase != "paused" || q.Operation == "remoteHibernate" && phase != "hibernated") {
+		a.mu.Unlock()
+		return refused("operation_conflict")
+	}
 	if phase == "cancelling" || phase == "removing" {
 		a.mu.Unlock()
 		return pending()
@@ -320,6 +324,9 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 			a.mu.Unlock()
 			return pending()
 		}
+		if settling {
+			a.scheduleExpiry(i.ID, i.ExpiresAt)
+		}
 		if hibernateSuspensionOperation(q.Operation) && phase != "hibernated" && phase != "remote-hibernated" {
 			a.snapshotCount++
 			a.reservedSnapshots[r.SnapshotID] = true
@@ -328,6 +335,9 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 	a.active[i.ID] = true
 	a.mu.Unlock()
 	defer func() {
+		if q.Operation == "resume" && resp.Instance != nil && resp.Instance.State == "running" {
+			a.deflateForWake(ctx, i.ID)
+		}
 		a.mu.Lock()
 		delete(a.active, i.ID)
 		a.mu.Unlock()
@@ -527,6 +537,7 @@ func (a *Agent) finishSuspension(ctx context.Context, q command, i core.Instance
 		logSuspensionFailure(ctx, i, q.Key, phase, "finish-commit", err)
 		return pending()
 	}
+	a.scheduleExpiry(i.ID, i.ExpiresAt)
 	if out.Instance != nil {
 		d := a.descriptorInstance(out.Instance.core())
 		out.Instance = &d
@@ -685,6 +696,13 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 			ref, err := backend.CaptureSuspended(ctx, i, r.SnapshotID, intent)
 			if err != nil || ref != "platform-"+r.SnapshotID+":capture" {
 				if err != nil {
+					// A preempted no-effect capture still needs fresh proof of the
+					// paused source before the waiting wake can safely resume it.
+					if q.demotion && context.Cause(ctx) == errDemotionWake {
+						var stop context.CancelFunc
+						ctx, stop = context.WithTimeout(a.lifeCtx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
+						defer stop()
+					}
 					if resp, handled := a.handlePreCaptureHibernateRefusal(ctx, q, i, r, backend, storage, err); handled {
 						return resp
 					}
@@ -727,6 +745,11 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 					return unknown()
 				}
 			}
+			a.closeRemoteRangeReader(i.ID)
+			a.forgetBalloon(i.ID)
+			if a.releaseSandboxVolumes(ctx, i.ID, true, false) != nil {
+				return unknown()
+			}
 			s, ok := a.suspensionSnapshot(r, i)
 			if !ok || !a.proveCheckpointArtifact(ctx, s) {
 				return unknown()
@@ -763,10 +786,13 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 				if !ok || !a.proveCheckpointArtifact(ctx, s) {
 					return unknown()
 				}
-				err := backend.RestoreSuspended(ctx, i, storage, s, intent)
+				restore, err := a.resumeVolumes(ctx, i.ID)
 				if err != nil {
+					return a.finishSuspension(ctx, q, i, r, "hibernated", true)
+				}
+				if err = backend.RestoreSuspended(restore, i, storage, s, intent); err != nil {
 					var cleanup interface{ CleanupComplete() bool }
-					if errors.As(err, &cleanup) && cleanup.CleanupComplete() && a.proveSuspensionAbsent(ctx, i) {
+					if errors.As(err, &cleanup) && cleanup.CleanupComplete() && a.proveSuspensionAbsent(ctx, i) && a.releaseSandboxVolumes(ctx, i.ID, true, true) == nil {
 						return a.finishSuspension(ctx, q, i, r, "hibernated", true)
 					}
 					return unknown()
@@ -952,6 +978,7 @@ func (a *Agent) handlePreCaptureHibernateRefusal(ctx context.Context, q command,
 	if err = tx.Commit(); err != nil {
 		return response{}, false
 	}
+	a.scheduleExpiry(i.ID, i.ExpiresAt)
 	if a.reservedSnapshots[snapshotID] {
 		delete(a.reservedSnapshots, snapshotID)
 		if a.snapshotCount > 0 {

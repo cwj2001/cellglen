@@ -40,9 +40,9 @@ type RuntimeCPURoot struct {
 }
 
 // RuntimeCPURun owns precisely one exclusive mkdir result, including custody
-// recovered with its authenticated original receipt. All operations check the
-// original directory identity; the retained FD is the clone3 cgroup FD, NOT a
-// native ExtraFile. There is no resource authority in this module.
+// recovered with its authenticated original receipt. The retained FD pins the
+// original directory and is the clone3 cgroup FD, NOT a native ExtraFile.
+// There is no resource authority in this module.
 type RuntimeCPURun struct {
 	mu       sync.Mutex
 	root     *os.File
@@ -235,6 +235,16 @@ func (r *RuntimeCPURun) Receipt() RuntimeCPUReceipt {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.receipt
+}
+
+// ApplyDiskIO writes and verifies a device rule on the retained run directory.
+func (r *RuntimeCPURun) ApplyDiskIO(dev DeviceID, limits DiskIOLimits) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.draining || r.receipt.Retired || r.child == nil {
+		return errors.New("original runtime CPU group is unavailable for disk I/O throttling")
+	}
+	return ApplyDiskIOLimits(int(r.child.Fd()), dev, limits)
 }
 
 // Start atomically places the command using clone3 before any native CLI/VMM

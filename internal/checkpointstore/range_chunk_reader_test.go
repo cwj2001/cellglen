@@ -2,6 +2,7 @@ package checkpointstore
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,6 +39,7 @@ type rangeTestCall struct {
 type rangeTestClient struct {
 	mu   sync.Mutex
 	data []byte
+	key  string
 	etag string
 
 	heads, changeOnGET int
@@ -50,7 +53,7 @@ func (c *rangeTestClient) HeadObject(ctx context.Context, key string) (int64, st
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.heads++
-	if key != rangeTestKey {
+	if key != cmp.Or(c.key, rangeTestKey) {
 		return 0, "", ErrNotFound
 	}
 	if len(c.headErrors) != 0 {
@@ -65,7 +68,7 @@ func (c *rangeTestClient) GetObjectRange(ctx context.Context, key string, offset
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.calls = append(c.calls, rangeTestCall{offset, length, etag})
-	if key != rangeTestKey {
+	if key != cmp.Or(c.key, rangeTestKey) {
 		return nil, ErrNotFound
 	}
 	if len(c.calls) == c.changeOnGET {
@@ -176,6 +179,164 @@ func TestRangeChunkReaderOpenReadsOnlyTailAndIndex(t *testing.T) {
 				t.Fatalf("unexpected open stats: %+v", s)
 			}
 		})
+	}
+}
+
+func TestStoreOpenRangeChunkForReceipt(t *testing.T) {
+	ctx := t.Context()
+	f := newS3Fixture(t)
+	s := f.open(t)
+	archive := []byte("legacy checkpoint archive")
+	spec := forkSpec()
+	receipt, err := s.Publish(ctx, "range-fork", privateArchive(t, archive), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := s.Inspect(ctx, receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pages := rangeTestPages(2)
+	c := newRangeTestClient(t, pages, EncodeRangeChunkOptions{})
+	if err := s.PutRangeChunkObject(ctx, digest(archive), c.data); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	manifests, specs, archives := f.manifestGets, f.specGets, f.archiveGets
+	f.mu.Unlock()
+
+	tail := RangeChunkFooterSize + len(pages)*RangeChunkIndexEntrySize
+	reader, descriptor, gotSpec, err := s.OpenRangeChunkForReceipt(ctx, receipt, RangeChunkReaderOptions{InitialTailReadBytes: int64(tail)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if !reflect.DeepEqual(descriptor, want) || !reflect.DeepEqual(gotSpec, spec) {
+		t.Fatal("range open did not return the committed descriptor and fork spec")
+	}
+	key := "operator/v1/uffd/" + digest(archive)
+	if reader.Key() != key {
+		t.Fatalf("range object key: %q, want %q", reader.Key(), key)
+	}
+	if stats := reader.Stats(); stats.RangeRequests != 1 || stats.BytesFetched != int64(tail) {
+		t.Fatalf("range open did not read only metadata: %+v", stats)
+	}
+	f.mu.Lock()
+	gotManifests, gotSpecs, gotArchives, conditional := f.manifestGets-manifests, f.specGets-specs, f.archiveGets-archives, f.ifMatches[key]
+	f.mu.Unlock()
+	if gotManifests != 1 || gotSpecs != 1 || gotArchives != 0 || conditional != 1 {
+		t.Fatalf("range open: %d manifest GETs, %d spec GETs, %d archive GETs, %d conditional range GETs", gotManifests, gotSpecs, gotArchives, conditional)
+	}
+	chunk, err := reader.ReadChunk(ctx, 1)
+	if err != nil || !bytes.Equal(chunk, pages[1]) {
+		t.Fatalf("reading committed companion chunk: %v", err)
+	}
+
+	if _, err := s.Delete(ctx, receipt.ID); err != nil {
+		t.Fatal(err)
+	}
+	if reader, _, _, err := s.OpenRangeChunkForReceipt(ctx, receipt, RangeChunkReaderOptions{}); reader != nil || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("open tombstoned checkpoint: reader=%p err=%v", reader, err)
+	}
+}
+
+func TestStoreOpenRangeChunkForLegacyReceipt(t *testing.T) {
+	ctx := t.Context()
+	f := newS3Fixture(t)
+	s := f.open(t)
+	archive := []byte("legacy checkpoint archive")
+	receipt, err := s.Publish(ctx, "legacy-range-fork", privateArchive(t, archive), forkSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	opts := RangeChunkReaderOptions{InitialTailReadBytes: RangeChunkFooterSize}
+	if reader, _, _, err := s.OpenRangeChunkForReceipt(ctx, receipt, opts); reader != nil || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("open missing companion: reader=%p err=%v", reader, err)
+	}
+
+	c := newRangeTestClient(t, rangeTestPages(1), EncodeRangeChunkOptions{})
+	c.key = "operator/v1/uffd/" + digest(archive)
+	s.SetRangeClient(c)
+	reader, _, _, err := s.OpenRangeChunkForReceipt(ctx, receipt, opts)
+	if err != nil {
+		t.Fatalf("open companion through override: %v", err)
+	}
+	reader.Close()
+	s.SetRangeClient(nil)
+
+	if err := s.PutRangeChunkObject(ctx, digest(archive), bytes.Repeat([]byte("legacy"), RangeChunkFooterSize)); err != nil {
+		t.Fatal(err)
+	}
+	if reader, _, _, err := s.OpenRangeChunkForReceipt(ctx, receipt, opts); reader != nil || !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("open non-range companion: reader=%p err=%v", reader, err)
+	}
+	if reader, _, _, err := s.OpenRangeChunkForReceipt(ctx, receipt, RangeChunkReaderOptions{InitialTailReadBytes: 1}); reader != nil || !errors.Is(err, ErrInvalid) {
+		t.Fatalf("open with invalid range options: reader=%p err=%v", reader, err)
+	}
+}
+
+func TestStoreRangeChunkInvalidInputs(t *testing.T) {
+	s := &Store{}
+	ctx := t.Context()
+	if reader, _, _, err := s.OpenRangeChunkForReceipt(ctx, Receipt{}, RangeChunkReaderOptions{}); reader != nil || !errors.Is(err, ErrInvalid) {
+		t.Fatalf("open invalid receipt: reader=%p err=%v", reader, err)
+	}
+	for _, sha := range []string{"", "../archive", strings.Repeat("A", 64)} {
+		if key, err := s.RangeChunkKey(sha); key != "" || !errors.Is(err, ErrInvalid) {
+			t.Fatalf("invalid digest %q: key=%q err=%v", sha, key, err)
+		}
+		if err := s.PutRangeChunkObject(ctx, sha, make([]byte, RangeChunkFooterSize)); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("put with invalid digest %q: %v", sha, err)
+		}
+	}
+	if err := s.PutRangeChunkObject(ctx, digest(nil), make([]byte, RangeChunkFooterSize-1)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("put truncated object: %v", err)
+	}
+}
+
+func TestStorePutRangeChunkObjectIsImmutable(t *testing.T) {
+	ctx := t.Context()
+	f := newS3Fixture(t)
+	s := f.open(t)
+	sha := digest([]byte("archive identity"))
+	c := newRangeTestClient(t, rangeTestPages(1), EncodeRangeChunkOptions{})
+	if err := s.PutRangeChunkObject(ctx, sha, c.data); err != nil {
+		t.Fatal(err)
+	}
+	different := bytes.Clone(c.data)
+	different[0] ^= 1
+	if err := s.PutRangeChunkObject(ctx, sha, different); err != nil {
+		t.Fatalf("existing same-sized object should win: %v", err)
+	}
+	if err := s.PutRangeChunkObject(ctx, sha, different[:len(different)-1]); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("existing wrong-sized object: %v", err)
+	}
+	key, err := s.RangeChunkKey(sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	unchanged, puts := bytes.Equal(f.objects[key], c.data), f.puts[key]
+	f.mu.Unlock()
+	if !unchanged || puts != 1 {
+		t.Fatalf("immutable upload: unchanged=%t writes=%d", unchanged, puts)
+	}
+}
+
+func TestStorePutRangeChunkObjectWithReadOnlyClient(t *testing.T) {
+	ctx := t.Context()
+	s := &Store{}
+	sha := digest([]byte("archive identity"))
+	data := newRangeTestClient(t, rangeTestPages(1), EncodeRangeChunkOptions{}).data
+	c := &rangeTestClient{key: "v1/uffd/" + sha, data: data, etag: rangeTestETag}
+	s.SetRangeClient(c)
+	if err := s.PutRangeChunkObject(ctx, sha, data); err != nil {
+		t.Fatalf("verify pre-existing companion with range client: %v", err)
+	}
+	if err := s.PutRangeChunkObject(ctx, digest(nil), data); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("verify missing companion with range client: %v", err)
 	}
 }
 
@@ -557,14 +718,51 @@ func TestRangeChunkReaderZstdSparseAndConcurrency(t *testing.T) {
 	wg.Wait()
 }
 
-func TestRangeChunkReaderZstdAndSparseCorruption(t *testing.T) {
-	for _, kind := range []string{"zstd frame", "zstd CRC", "decoded too large", "decoded too short", "sparse CRC"} {
+func TestRangeChunkReaderChunkEntry(t *testing.T) {
+	pages := [][]byte{make([]byte, rangePage), {1, 2}, make([]byte, 701), make([]byte, 701)}
+	c := newRangeTestClient(t, pages, EncodeRangeChunkOptions{SparseZeros: true})
+	r := openRangeTestReader(t, c, RangeChunkReaderOptions{})
+	want := []RangeChunkIndexEntry{
+		{LogicalLength: rangePage, CRC32C: crc32.Checksum(pages[0], rangeChunkCRC), Flags: RangeChunkFlagZero},
+		{StoredLength: 2, LogicalLength: 2, CRC32C: crc32.Checksum(pages[1], rangeChunkCRC)},
+		{Offset: 2, LogicalLength: 701, CRC32C: crc32.Checksum(pages[2], rangeChunkCRC), Flags: RangeChunkFlagZero},
+		{Offset: 2, LogicalLength: 701, CRC32C: crc32.Checksum(pages[3], rangeChunkCRC), Flags: RangeChunkFlagZero},
+	}
+	for i, expect := range want {
+		entry, ok := r.ChunkEntry(i)
+		if !ok || entry != expect {
+			t.Fatalf("entry %d: %+v, %t; want %+v", i, entry, ok, expect)
+		}
+		entry.Flags ^= RangeChunkFlagZero
+		if again, ok := r.ChunkEntry(i); !ok || again == entry {
+			t.Fatalf("mutating entry %d changed the reader's index", i)
+		}
+	}
+	for _, idx := range []int{-1, len(want)} {
+		if _, ok := r.ChunkEntry(idx); ok {
+			t.Fatalf("out-of-bounds entry %d reported present", idx)
+		}
+	}
+	if calls := c.takeCalls(); len(calls) != 0 {
+		t.Fatalf("entry lookup fetched payloads: %v", calls)
+	}
+}
+
+func TestRangeChunkReaderRejectsSparseCorruptionBeforeUse(t *testing.T) {
+	c := newRangeTestClient(t, [][]byte{make([]byte, rangePage-1)}, EncodeRangeChunkOptions{SparseZeros: true})
+	editRangeTestIndex(c.data, 1, func(index, _ []byte) {
+		index[16] ^= 1 // Replace the chunk CRC while keeping index and footer valid.
+	})
+	if reader, err := OpenRangeChunkReader(t.Context(), c, rangeTestKey, RangeChunkReaderOptions{}); reader != nil || !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("opened corrupt sparse chunk: reader=%p err=%v", reader, err)
+	}
+}
+
+func TestRangeChunkReaderZstdCorruption(t *testing.T) {
+	for _, kind := range []string{"zstd frame", "zstd CRC", "decoded too large", "decoded too short"} {
 		t.Run(kind, func(t *testing.T) {
 			page := bytes.Repeat([]byte{7}, rangePage-1)
-			if kind == "sparse CRC" {
-				clear(page)
-			}
-			c := newRangeTestClient(t, [][]byte{page}, EncodeRangeChunkOptions{Zstd: true, SparseZeros: true})
+			c := newRangeTestClient(t, [][]byte{page}, EncodeRangeChunkOptions{Zstd: true})
 			editRangeTestIndex(c.data, 1, func(index, footer []byte) {
 				switch kind {
 				case "zstd frame":

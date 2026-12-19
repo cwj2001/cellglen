@@ -44,6 +44,16 @@ type Config struct {
 	MemoryMB                int              `json:"memoryMB"`
 	DiskSizeMB              int              `json:"diskSizeMB"`
 	OperationTimeoutSeconds int              `json:"operationTimeoutSeconds"`
+	Balloon                 *FCBalloonConfig `json:"balloon,omitempty"`
+}
+
+func (c Config) normalized() Config {
+	c.Templates = NormalizeTemplates(c.Templates)
+	if c.Balloon != nil {
+		balloon := *c.Balloon
+		c.Balloon = &balloon
+	}
+	return c
 }
 
 // NormalizeTemplates returns a cloned copy of templates sorted ascending by ID,
@@ -78,6 +88,7 @@ func (c Config) Equal(other Config) bool {
 		c.MemoryMB == other.MemoryMB &&
 		c.DiskSizeMB == other.DiskSizeMB &&
 		c.OperationTimeoutSeconds == other.OperationTimeoutSeconds &&
+		(c.Balloon == other.Balloon || c.Balloon != nil && other.Balloon != nil && *c.Balloon == *other.Balloon) &&
 		slices.Equal(NormalizeTemplates(c.Templates), NormalizeTemplates(other.Templates))
 }
 

@@ -122,6 +122,10 @@ func (a *Agent) guestTarget(selected guestproxy.Request, owner core.ExecutionOwn
 	if e != nil {
 		return nil, e
 	}
+	// Both relay and DataTarget reach this point only after authorization.
+	if a.balloon != nil {
+		a.balloon.MarkSandboxActive(i.ID, a.wallTime())
+	}
 	return &localDataTransport{
 		agent: a, id: selected.ID, token: selected.Token, guestPort: selected.GuestPort, signedFile: selected.SignedFile,
 		owner: i.Owner, target: url.URL{Scheme: "http", Host: host},
@@ -134,6 +138,7 @@ func (a *Agent) DataTarget(ctx context.Context, id, token string, guestPort int)
 	if e != nil {
 		return url.URL{}, nil, e
 	}
+	a.recordActivity(id, 0)
 	return t.target, t, nil
 }
 
@@ -252,6 +257,7 @@ func (t *localDataTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 	if err != nil {
 		return nil, err
 	}
+	t.agent.recordActivity(t.id, 1)
 	// Authorization revocation, unlike normal body/caller cleanup, must also
 	// interrupt the original HTTP handler's input/output. AfterFunc runs this
 	// outside Agent.mu; the bound handler joins native-control lifetime.
@@ -270,6 +276,7 @@ func (t *localDataTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 		if stopIO() {
 			revokeIO()
 		}
+		t.agent.recordActivity(t.id, -1)
 		finishStream()
 	}
 	// The original HTTP scope, when present, owns registration through final

@@ -37,23 +37,23 @@ const DefaultTier1MaxIdleDuration = 15 * time.Minute
 // TieredDemoterConfig uses percentages in [0, 100]. Zero selects the default,
 // except that a zero MaxIdleDuration disables dwell-only demotion for that tier.
 type TieredDemoterConfig struct {
-	SweepInterval          time.Duration
-	Tier1HighRAMPercent    float64
-	Tier1LowRAMPercent     float64
-	Tier1HighSlotPercent   float64
-	Tier1LowSlotPercent    float64
-	Tier1MaxIdleDuration   time.Duration
-	Tier2HighCachePercent  float64
-	Tier2LowCachePercent   float64
-	Tier2MaxIdleDuration   time.Duration
-	EmergencyRAMPercent    float64
-	EmergencySlotPercent   float64
-	EmergencyCachePercent  float64
-	MinIdleBeforeDemote    time.Duration
-	MaxConcurrentDemotions int
-	FailureCooldown        time.Duration
-	DemotionTimeout        time.Duration
-	Now                    func() time.Time
+	SweepInterval          time.Duration    `json:"sweepInterval,omitempty"`
+	Tier1HighRAMPercent    float64          `json:"tier1HighRAMPercent,omitempty"`
+	Tier1LowRAMPercent     float64          `json:"tier1LowRAMPercent,omitempty"`
+	Tier1HighSlotPercent   float64          `json:"tier1HighSlotPercent,omitempty"`
+	Tier1LowSlotPercent    float64          `json:"tier1LowSlotPercent,omitempty"`
+	Tier1MaxIdleDuration   time.Duration    `json:"tier1MaxIdleDuration,omitempty"`
+	Tier2HighCachePercent  float64          `json:"tier2HighCachePercent,omitempty"`
+	Tier2LowCachePercent   float64          `json:"tier2LowCachePercent,omitempty"`
+	Tier2MaxIdleDuration   time.Duration    `json:"tier2MaxIdleDuration,omitempty"`
+	EmergencyRAMPercent    float64          `json:"emergencyRAMPercent,omitempty"`
+	EmergencySlotPercent   float64          `json:"emergencySlotPercent,omitempty"`
+	EmergencyCachePercent  float64          `json:"emergencyCachePercent,omitempty"`
+	MinIdleBeforeDemote    time.Duration    `json:"minIdleBeforeDemote,omitempty"`
+	MaxConcurrentDemotions int              `json:"maxConcurrentDemotions,omitempty"`
+	FailureCooldown        time.Duration    `json:"failureCooldown,omitempty"`
+	DemotionTimeout        time.Duration    `json:"demotionTimeout,omitempty"`
+	Now                    func() time.Time `json:"-"`
 }
 
 func (c *TieredDemoterConfig) normalize() error {

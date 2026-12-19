@@ -253,6 +253,49 @@ func TestMountPathValidation(t *testing.T) {
 	}
 }
 
+func TestValidateVolumeMounts(t *testing.T) {
+	valid := []VolumeMountSpec{
+		{VolumeID: "work", ReadOnly: true},
+		{VolumeID: "data", MountPath: "/data/one"},
+		{VolumeID: "more-data", MountPath: "/data/one-more"},
+		{VolumeID: "mnt", MountPath: "/mnt"},
+		{VolumeID: "volumes", MountPath: "/volumes"},
+		{VolumeID: "opt", MountPath: "/opt/volumes"},
+		{VolumeID: "two", MountPath: "/data/two"},
+		{VolumeID: "three", MountPath: "/data/three"},
+	}
+	normalized, err := ValidateVolumeMounts(valid)
+	requireOK(t, err)
+	if len(normalized) != len(valid) ||
+		normalized[0] != (VolumeMountSpec{VolumeID: "work", MountPath: DefaultMountPath, ReadOnly: true}) ||
+		normalized[2] != valid[2] {
+		t.Fatalf("unexpected normalized mounts: %+v", normalized)
+	}
+	normalized[1].MountPath = "/data/changed"
+	if valid[0].MountPath != "" || valid[1].MountPath != "/data/one" {
+		t.Fatalf("validation changed the input: %+v", valid)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		mounts []VolumeMountSpec
+	}{
+		{"over limit", append(valid, VolumeMountSpec{VolumeID: "four", MountPath: "/data/four"})},
+		{"invalid ID", []VolumeMountSpec{{VolumeID: "../escape"}}},
+		{"duplicate ID", []VolumeMountSpec{{VolumeID: "same"}, {VolumeID: "same", MountPath: "/data"}}},
+		{"duplicate path", []VolumeMountSpec{{VolumeID: "one"}, {VolumeID: "two", MountPath: "/workspace"}}},
+		{"nested path", []VolumeMountSpec{{VolumeID: "one", MountPath: "/workspace"}, {VolumeID: "two", MountPath: "/workspace/sub"}}},
+		{"nested path reversed", []VolumeMountSpec{{VolumeID: "one", MountPath: "/workspace/sub"}, {VolumeID: "two", MountPath: "/workspace"}}},
+		{"home", []VolumeMountSpec{{VolumeID: "one", MountPath: "/home"}}},
+		{"app", []VolumeMountSpec{{VolumeID: "one", MountPath: "/app"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ValidateVolumeMounts(tc.mounts)
+			requireError(t, err, ErrInvalidInput)
+		})
+	}
+}
+
 func TestSpecValidation(t *testing.T) {
 	for _, name := range []string{"0", "app-01", "abc.d_e", strings.Repeat("a", 63)} {
 		requireOK(t, ValidateVolumeName(name))

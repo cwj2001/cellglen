@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/url"
 	"os"
 	"os/exec"
@@ -518,6 +519,156 @@ func TestRuntimeCPUPreIntentPolicyRefusalCanSettleOwnNoEffectReservation(t *test
 	}
 	if n.ledgerErr == nil {
 		t.Fatal("settling a no-effect reservation unfenced the changed policy")
+	}
+}
+
+func TestDiskIOResourceConfig(t *testing.T) {
+	cfg := NodeResourceConfig{StateDir: filepath.Join(t.TempDir(), "node"), MemoryPoolBytes: 8 << 30}
+	absent, err := NormalizeResourceConfigFields(cfg)
+	if err != nil || absent.DiskIO != nil {
+		t.Fatalf("omitted diskIO opted in: %+v, %v", absent.DiskIO, err)
+	}
+	data, err := json.Marshal(absent)
+	if err != nil || strings.Contains(string(data), `"diskIO"`) {
+		t.Fatalf("omitted diskIO serialized: %s, %v", data, err)
+	}
+
+	for _, limits := range []DiskIOLimits{
+		{},
+		{ReadBPS: math.MaxInt64 + 1},
+		{WriteBPS: math.MaxInt64 + 1},
+		{ReadIOPS: math.MaxUint32 + 1},
+		{WriteIOPS: math.MaxUint32 + 1},
+	} {
+		cfg.DiskIO = &limits
+		if _, err := NormalizeResourceConfigFields(cfg); !errors.Is(err, ErrInvalidDiskIOLimits) {
+			t.Errorf("normalization accepted %+v: %v", limits, err)
+		}
+		if n, err := openNodeResources(cfg, numericReader(), time.Hour); !errors.Is(err, ErrInvalidDiskIOLimits) {
+			if n != nil {
+				n.Close()
+			}
+			t.Errorf("constructor accepted %+v: %v", limits, err)
+		}
+	}
+	if _, err := os.Stat(cfg.StateDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid diskIO changed authority state: %v", err)
+	}
+
+	want := DiskIOLimits{ReadBPS: 1000, WriteBPS: 2000, ReadIOPS: 30, WriteIOPS: 40}
+	limits := want
+	cfg.DiskIO = &limits
+	normalized, err := NormalizeResourceConfigFields(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := openNodeResources(cfg, numericReader(), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	limits = DiskIOLimits{}
+	if normalized.DiskIO == nil || *normalized.DiskIO != want || n.cfg.DiskIO == nil || *n.cfg.DiskIO != want {
+		t.Fatalf("diskIO was not snapshotted: normalized=%+v constructor=%+v", normalized.DiskIO, n.cfg.DiskIO)
+	}
+	data, err = json.Marshal(normalized)
+	if err != nil || !strings.Contains(string(data), `"diskIO":{"readBPS":1000,"writeBPS":2000,"readIOPS":30,"writeIOPS":40}`) {
+		t.Fatalf("unexpected diskIO JSON: %s, %v", data, err)
+	}
+	data, err = json.Marshal(DiskIOLimits{WriteIOPS: 40})
+	if err != nil || string(data) != `{"writeIOPS":40}` {
+		t.Fatalf("unlimited fields were not omitted: %s, %v", data, err)
+	}
+}
+
+func TestRuntimeCPUCreationDiskIO(t *testing.T) {
+	limits := DiskIOLimits{ReadBPS: 4096, WriteIOPS: 70}
+	dev := DeviceID{Major: 8, Minor: 16}
+	resolveErr := errors.New("backing device unavailable")
+	const untouched = "8:16 rbps=17 wbps=max riops=max wiops=max\n"
+	for _, tc := range []struct {
+		name, controllers, wantLine string
+		limits                      *DiskIOLimits
+		wantErr                     error
+	}{
+		{"enabled", "cpu io\n", "8:16 rbps=4096 wbps=max riops=max wiops=70\n", &limits, nil},
+		{"disabled", "cpu io\n", untouched, nil, nil},
+		{"resolution failure", "cpu io\n", untouched, &limits, resolveErr},
+		{"controller unavailable", "cpu\n", untouched, &limits, ErrDiskIOControllerUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "node"))
+			run, rootPath, child := runtimeCPUTestObservation(t)
+			// An ordinary-file stand-in for CreateRun's newly configured child.
+			// Use the real post-create path and its durable startup state.
+			n.cfg.RuntimeCPU.Root = rootPath
+			n.cfg.DiskIO = tc.limits
+			n.runtimeCPU.receipt.RootPath = rootPath
+			n.runtimeCPU.receipt.Root = run.receipt.Root
+			n.runtimeCPU.receipt.ParentLimit = run.receipt.ParentLimit
+			runtimeCPUEnrollSQL(t, n)
+			const sid = "disk-io"
+			runtimeCPUSQLReservation(t, n, sid)
+			intent := runtimeCPUSQLIntent(t, n, sid)
+			encoded, err := runtimeCPUEncodeReceipt(intent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			created := filepath.Join(rootPath, intent.Spec.Name)
+			if err = os.Rename(child, created); err != nil {
+				t.Fatal(err)
+			}
+			intent.Child, intent.Created, intent.Configured = run.receipt.Child, true, true
+			run.receipt = intent
+			runtimeCPUTestWrite(t, created, "cgroup.controllers", tc.controllers)
+			runtimeCPUTestWrite(t, created, "io.max", untouched)
+			runtimeCPUTestWrite(t, rootPath, "io.max", untouched)
+			calls := 0
+			n.SetBackingDeviceResolver(func(owner string) (DeviceID, error) {
+				calls++
+				if owner != "/owned/home" {
+					t.Fatalf("resolved %q, want the recorded VM home", owner)
+				}
+				record, err := n.readRuntimeCPURun(sid)
+				if err != nil || record.state != "intent" {
+					t.Fatalf("resolution ran outside durable intent: %+v, %v", record, err)
+				}
+				if tc.wantErr == resolveErr {
+					return DeviceID{}, resolveErr
+				}
+				return dev, nil
+			})
+
+			claim := &StartupClaim{node: n, sid: sid, nativeIntent: true, runtimeCPUOperation: intent.Spec.OperationID}
+			err = claim.completeRuntimeCPUCreation(run, nil, intent.Spec.OperationID, encoded)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("post-create error: %v, want %v", err, tc.wantErr)
+			}
+			wantCalls, wantState := 0, "configured"
+			if tc.limits != nil {
+				wantCalls = 1
+			}
+			if tc.wantErr != nil {
+				wantState = "unknown"
+				if !claim.runtimeCPUUnknown || !errors.Is(n.ledgerErr, tc.wantErr) || n.Admission(1, 1).Accepting {
+					t.Fatal("disk I/O error did not fence the claim and node")
+				}
+			}
+			record, err := n.readRuntimeCPURun(sid)
+			if err != nil || record.state != wantState || record.receipt != intent || n.runtimeCPU.runs[sid] != run {
+				t.Fatalf("wrong durable state or lost original custody: %+v, %v", record, err)
+			}
+			if calls != wantCalls {
+				t.Fatalf("resolved backing device %d times, want %d", calls, wantCalls)
+			}
+			diskIOTestContents(t, filepath.Join(created, "io.max"), tc.wantLine)
+			diskIOTestContents(t, filepath.Join(rootPath, "io.max"), untouched)
+			if tc.limits != nil && tc.wantErr == nil {
+				if err := VerifyDiskIOLimits(int(run.child.Fd()), dev, limits); err != nil {
+					t.Fatalf("verify new VM group: %v", err)
+				}
+			}
+		})
 	}
 }
 

@@ -427,6 +427,33 @@ func TestFCFiemapDiffRangesAndParity(t *testing.T) {
 	}
 }
 
+func TestFCSDC1PageCacheIsolationPreservesTemplate(t *testing.T) {
+	const size = 5 << 20 // cross the default 4 MiB writeback and read windows
+	dir, capture, out := t.TempDir(), t.TempDir(), t.TempDir()
+	mem, root := filepath.Join(dir, "snapshot.mem"), filepath.Join(dir, "rootfs.ext4")
+	original := bytes.Repeat([]byte{0x37}, size)
+	fcMust(t, os.WriteFile(mem, original, 0400))
+	fcMust(t, os.WriteFile(root, original[:fcSparsePageSize], 0400))
+	base := fcTestBase(t, dir)
+	want := make([]byte, size)
+	rand.NewChaCha8([32]byte{7}).Read(want)
+	fcMust(t, os.WriteFile(filepath.Join(capture, "snapshot.mem"), want, 0600))
+	disk := filepath.Join(t.TempDir(), "rootfs.ext4")
+	fcMust(t, os.WriteFile(disk, want[:fcSparsePageSize], 0600))
+	m := fcTestEncode(t, capture, fcHibernationSource{rootfs: disk, base: base})
+	wire := fcBytes(t, filepath.Join(capture, m.MemPayload.File))
+	if !bytes.HasPrefix(wire, []byte(fcChunkStreamMagic)) || len(wire) < 4<<20 {
+		t.Fatalf("expected multi-window FCSDC1, got %d bytes", len(wire))
+	}
+	fcMust(t, m.materialize(t.Context(), capture, base, fcMaterialization{memDir: out, rootfsDir: out, keepParent: true}))
+	fcAssertImage(t, filepath.Join(out, "snapshot.mem"), want, firecracker.RestoreInputMode)
+	fcAssertImage(t, filepath.Join(out, "rootfs.ext4"), want[:fcSparsePageSize], 0600)
+	fcAssertImage(t, filepath.Join(out, fcParentMemName), wire, 0600)
+	fcMust(t, base.unchanged())
+	fcAssertImage(t, mem, original, 0400)
+	fcAssertImage(t, root, original[:fcSparsePageSize], 0400)
+}
+
 func TestFCDiffDirtyPagesRebaseAndClone(t *testing.T) {
 	const size, page = 16 << 20, fcSparsePageSize
 	baseDir, dir, vm := t.TempDir(), t.TempDir(), t.TempDir()

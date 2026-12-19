@@ -21,6 +21,12 @@ const (
 	CheckpointStaticOnly CheckpointAdmission = "staticOnly"
 )
 
+type VolumeAttachmentRequest struct {
+	VolumeID  string `json:"volumeId"`
+	MountPath string `json:"mountPath,omitempty"`
+	ReadOnly  bool   `json:"readOnly,omitempty"`
+}
+
 type CreateRequest struct {
 	Egress                 egress.Request              `json:"egress"`
 	DynamicCredentials     []egressbroker.DynamicRoute `json:"dynamicCredentials,omitempty"`
@@ -35,6 +41,7 @@ type CreateRequest struct {
 	AutoPause              bool                        `json:"autoPause,omitempty"`
 	Metadata               map[string]string           `json:"metadata,omitempty"`
 	EnvVars                map[string]string           `json:"envVars,omitempty"`
+	Volumes                []VolumeAttachmentRequest   `json:"volumes,omitempty"`
 }
 
 // UpdateNetworkRequest atomically replaces a running sandbox's egress policy
@@ -128,6 +135,7 @@ type NodePolicy struct {
 	Version                    uint64
 	Draining                   bool
 	MaxInstances, MaxSnapshots int
+	TieredDemotion             *TieredDemoterConfig `json:"tieredDemotion,omitempty"`
 }
 
 // SuspensionService is an optional explicit lifecycle extension. Operation IDs

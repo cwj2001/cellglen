@@ -5,11 +5,12 @@ import (
 	"errors"
 	"github.com/cwj2001/cellglen/internal/core"
 	"slices"
+	"time"
 )
 
 // Rebuilt only at startup/import; ordinary admission never enumerates guests.
 func (a *Agent) loadAdmission() error {
-	rows, err := a.journal.db.Query("SELECT id,kind,payload FROM bindings WHERE phase NOT IN ('removed','cancelled') ORDER BY id")
+	rows, err := a.journal.db.Query("SELECT b.id,b.kind,b.payload,COALESCE(d.expires,0) FROM bindings b LEFT JOIN deadlines d ON d.id=b.id WHERE b.phase NOT IN ('removed','cancelled') ORDER BY b.id")
 	if err != nil {
 		return err
 	}
@@ -22,7 +23,8 @@ func (a *Agent) loadAdmission() error {
 	for rows.Next() {
 		var id, kind string
 		var raw []byte
-		if err = rows.Scan(&id, &kind, &raw); err != nil {
+		var deadline int64
+		if err = rows.Scan(&id, &kind, &raw, &deadline); err != nil {
 			break
 		}
 		if kind == "instance" {
@@ -37,6 +39,9 @@ func (a *Agent) loadAdmission() error {
 				a.reservedPorts[id] = value.Ports
 			} else {
 				expected[id] = value.Ports
+			}
+			if deadline != 0 {
+				a.scheduleExpiry(id, time.Unix(0, deadline))
 			}
 			a.instanceCount++
 		} else if kind == "snapshot" {
@@ -94,6 +99,8 @@ func (a *Agent) canAllocatePortsLocked(count int) bool {
 
 func (a *Agent) releaseAdmission(id, kind string) {
 	if kind == "instance" {
+		a.expiryWheel.Cancel(id)
+		a.forgetActivity(id)
 		a.guestTransport.Evict(id)
 		a.retireEgressAuditBindingLocked(id)
 		if ports, ok := a.reservedPorts[id]; ok {

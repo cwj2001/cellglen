@@ -11,6 +11,7 @@ import (
 	"hash/crc32"
 	"io"
 	"math"
+	"math/bits"
 	"net"
 	"net/http"
 	"os"
@@ -202,7 +203,50 @@ type EncodeRangeChunkOptions struct {
 
 // EncodeRangeChunkedObject builds a v1 object from nonempty logical chunks.
 func EncodeRangeChunkedObject(chunks [][]byte, chunkSize uint32, opts EncodeRangeChunkOptions) ([]byte, error) {
-	if chunkSize == 0 || len(chunks) == 0 || uint64(len(chunks)) > math.MaxUint32 || opts.GapBytes < 0 {
+	return encodeRangeChunks(len(chunks), chunkSize, opts, func(i int) ([]byte, error) {
+		return chunks[i], nil
+	})
+}
+
+// EncodeRangeChunkedReader reads exactly logicalSize bytes in order, reusing
+// the input buffer across chunks. It does not close r or read beyond that size.
+func EncodeRangeChunkedReader(ctx context.Context, r io.Reader, logicalSize int64, chunkSize uint32, opts EncodeRangeChunkOptions) ([]byte, error) {
+	if r == nil || logicalSize <= 0 || chunkSize == 0 {
+		return nil, ErrInvalid
+	}
+	count := (logicalSize-1)/int64(chunkSize) + 1
+	bufferSize := min(logicalSize, int64(chunkSize))
+	if count > math.MaxUint32 || count > (math.MaxInt-RangeChunkFooterSize)/RangeChunkIndexEntrySize || bufferSize > math.MaxInt {
+		return nil, ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var buf []byte
+	source := contextReader{ctx, r}
+	remaining := logicalSize
+	encoded, err := encodeRangeChunks(int(count), chunkSize, opts, func(_ int) ([]byte, error) {
+		if buf == nil {
+			buf = make([]byte, int(bufferSize))
+		}
+		chunk := buf[:min(remaining, bufferSize)]
+		if _, err := io.ReadFull(source, chunk); err != nil {
+			return nil, err
+		}
+		remaining -= int64(len(chunk))
+		return chunk, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return encoded, nil
+}
+
+func encodeRangeChunks(count int, chunkSize uint32, opts EncodeRangeChunkOptions, next func(int) ([]byte, error)) ([]byte, error) {
+	if chunkSize == 0 || count == 0 || uint64(count) > math.MaxUint32 || opts.GapBytes < 0 {
 		return nil, ErrInvalid
 	}
 	var encoder *zstd.Encoder
@@ -214,11 +258,15 @@ func EncodeRangeChunkedObject(chunks [][]byte, chunkSize uint32, opts EncodeRang
 		}
 		defer encoder.Close()
 	}
-	footer := rangeChunkFooter{Version: rangeChunkVersion, ChunkSize: chunkSize, ChunkCount: uint32(len(chunks))}
+	footer := rangeChunkFooter{Version: rangeChunkVersion, ChunkSize: chunkSize, ChunkCount: uint32(count)}
 	copy(footer.Magic[:], rangeChunkMagic)
-	entries := make([]RangeChunkIndexEntry, len(chunks))
+	entries := make([]RangeChunkIndexEntry, count)
 	var data []byte
-	for i, chunk := range chunks {
+	for i := range entries {
+		chunk, err := next(i)
+		if err != nil {
+			return nil, err
+		}
 		if len(chunk) == 0 || uint64(len(chunk)) > uint64(chunkSize) {
 			return nil, ErrInvalid
 		}
@@ -248,6 +296,9 @@ func EncodeRangeChunkedObject(chunks [][]byte, chunkSize uint32, opts EncodeRang
 			data = append(data[:start], chunk...)
 		}
 		entry.StoredLength = uint32(len(data) - start)
+	}
+	if count > (math.MaxInt-RangeChunkFooterSize-len(data))/RangeChunkIndexEntrySize {
+		return nil, ErrInvalid
 	}
 	footer.IndexOffset = uint64(len(data))
 	var err error
@@ -351,6 +402,15 @@ func (r *RangeChunkReader) LogicalSize() uint64 { return r.footer.LogicalSize }
 func (r *RangeChunkReader) ETag() string        { return r.etag }
 func (r *RangeChunkReader) Key() string         { return r.key }
 
+// ChunkEntry returns a copy of the immutable index entry at idx. Sparse entries
+// have already passed their logical CRC check. It returns false out of bounds.
+func (r *RangeChunkReader) ChunkEntry(idx int) (RangeChunkIndexEntry, bool) {
+	if idx < 0 || idx >= len(r.entries) {
+		return RangeChunkIndexEntry{}, false
+	}
+	return r.entries[idx], true
+}
+
 func (r *RangeChunkReader) Stats() RangeChunkReaderStats {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -423,6 +483,7 @@ func (r *RangeChunkReader) readIndex(ctx context.Context, size int64) error {
 		return ErrCorrupt
 	}
 	var previousEnd, logicalSize uint64
+	var zeroLength, zeroCRC uint32
 	for i, e := range r.entries {
 		if e.Offset < previousEnd || e.Offset > f.IndexOffset || uint64(e.StoredLength) > f.IndexOffset-e.Offset ||
 			e.LogicalLength == 0 || e.LogicalLength > f.ChunkSize || int64(max(e.StoredLength, e.LogicalLength)) > r.opts.MaxRangeBytes {
@@ -432,6 +493,15 @@ func (r *RangeChunkReader) readIndex(ctx context.Context, size int64) error {
 		case e.Flags == 0 && e.StoredLength == e.LogicalLength:
 		case e.Flags == RangeChunkFlagZstd && e.StoredLength != 0:
 		case e.Flags == RangeChunkFlagZero && e.StoredLength == 0:
+			// Fault handlers can trust the zero flag without materializing
+			// or rehashing the chunk. Most zero entries share one length.
+			if e.LogicalLength != zeroLength {
+				zeroLength = e.LogicalLength
+				zeroCRC = rangeZeroCRC32C(zeroLength)
+			}
+			if e.CRC32C != zeroCRC {
+				return fmt.Errorf("%w: range chunk %d checksum", ErrCorrupt, i)
+			}
 		default:
 			return fmt.Errorf("%w: invalid range chunk %d encoding", ErrCorrupt, i)
 		}
@@ -442,6 +512,43 @@ func (r *RangeChunkReader) readIndex(ctx context.Context, size int64) error {
 		return fmt.Errorf("%w: inconsistent logical size", ErrCorrupt)
 	}
 	return nil
+}
+
+// zeroCRCShift[k] maps a raw CRC state to its value after appending 2^k
+// zero bytes. Each row stores the images of the 32 basis vectors.
+var zeroCRCShift = sync.OnceValue(func() *[32][32]uint32 {
+	shifts := new([32][32]uint32)
+	for bit := range shifts[0] {
+		crc := uint32(1) << bit
+		shifts[0][bit] = crc>>8 ^ rangeChunkCRC[byte(crc)]
+	}
+	for k := 1; k < len(shifts); k++ {
+		for bit, crc := range shifts[k-1] {
+			shifts[k][bit] = shiftZeroCRC(&shifts[k-1], crc)
+		}
+	}
+	return shifts
+})
+
+func shiftZeroCRC(shift *[32]uint32, crc uint32) uint32 {
+	var result uint32
+	for crc != 0 {
+		result ^= shift[bits.TrailingZeros32(crc)]
+		crc &= crc - 1
+	}
+	return result
+}
+
+// Check even unusually large sparse lengths in logarithmic time without
+// allocating a zero buffer or doing work proportional to the logical size.
+func rangeZeroCRC32C(length uint32) uint32 {
+	shifts := zeroCRCShift()
+	crc := ^uint32(0)
+	for length != 0 {
+		crc = shiftZeroCRC(&shifts[bits.TrailingZeros32(length)], crc)
+		length &= length - 1
+	}
+	return ^crc
 }
 
 func (r *RangeChunkReader) request(ctx context.Context, rangeGET bool, do func() error) error {
@@ -501,10 +608,7 @@ var rangeChunkDecoder = sync.OnceValues(func() (*zstd.Decoder, error) {
 })
 
 func (e RangeChunkIndexEntry) decode(data []byte) ([]byte, error) {
-	switch e.Flags {
-	case RangeChunkFlagZero:
-		data = make([]byte, e.LogicalLength)
-	case RangeChunkFlagZstd:
+	if e.Flags == RangeChunkFlagZstd {
 		decoder, err := rangeChunkDecoder()
 		if err != nil {
 			return nil, err
@@ -548,12 +652,8 @@ func (r *RangeChunkReader) ReadChunks(ctx context.Context, chunkIndices []int) (
 		if cached := r.lookup(idx); cached != nil {
 			out[pos] = bytes.Clone(cached)
 		} else if e := r.entries[idx]; e.Flags == RangeChunkFlagZero {
-			// Synthesized zeros need not displace cached remote data.
-			data, err := e.decode(nil)
-			if err != nil {
-				return nil, err
-			}
-			out[pos] = data
+			// Open already verified the checksum; zeros do not need caching.
+			out[pos] = make([]byte, e.LogicalLength)
 		} else {
 			missing = append(missing, idx)
 		}

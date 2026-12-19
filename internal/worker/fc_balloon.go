@@ -117,6 +117,49 @@ type FCBalloonClient struct {
 	fallbacks atomic.Uint64
 }
 
+type fcBalloonDriver interface {
+	ConfigureBalloon(context.Context, string, FCBalloonConfig) (FCBalloonConfigureResult, error)
+	SetBalloonTarget(context.Context, string, int64) error
+	GetBalloonStats(context.Context, string) (FCBalloonStats, error)
+}
+
+func (f *Firecracker) SetBalloonClient(c *FCBalloonClient) { f.balloon = c }
+func (f *Firecracker) BalloonClient() *FCBalloonClient     { return f.balloon }
+
+func (f *Firecracker) balloonDriver() (fcBalloonDriver, error) {
+	if driver, ok := f.driver.(fcBalloonDriver); ok {
+		return driver, nil
+	}
+	if f.balloon == nil {
+		return nil, errors.New("Firecracker balloon client unavailable")
+	}
+	return f.balloon, nil
+}
+
+func (f *Firecracker) ConfigureBalloon(ctx context.Context, sandboxID string, cfg FCBalloonConfig) (FCBalloonConfigureResult, error) {
+	driver, err := f.balloonDriver()
+	if err != nil {
+		return FCBalloonConfigureResult{}, err
+	}
+	return driver.ConfigureBalloon(ctx, sandboxID, cfg)
+}
+
+func (f *Firecracker) SetBalloonTarget(ctx context.Context, sandboxID string, amountMiB int64) error {
+	driver, err := f.balloonDriver()
+	if err != nil {
+		return err
+	}
+	return driver.SetBalloonTarget(ctx, sandboxID, amountMiB)
+}
+
+func (f *Firecracker) GetBalloonStats(ctx context.Context, sandboxID string) (FCBalloonStats, error) {
+	driver, err := f.balloonDriver()
+	if err != nil {
+		return FCBalloonStats{}, err
+	}
+	return driver.GetBalloonStats(ctx, sandboxID)
+}
+
 type FCBalloonClientOption func(*FCBalloonClient) error
 
 func WithFCBalloonTimeout(d time.Duration) FCBalloonClientOption {

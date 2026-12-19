@@ -11,16 +11,17 @@ import (
 )
 
 const (
-	DefaultMountPath = "/workspace"
-	MinVolumeSizeMiB = 1
-	MaxVolumeSizeMiB = 1024 * 1024
-	DefaultLeaseTTL  = 5 * time.Minute
-	MaxLeaseTTL      = 24 * time.Hour
-	MaxLabelCount    = 64
-	MaxLabelKeyLen   = 63
-	MaxLabelValueLen = 256
-	MaxMountPathLen  = 256
-	mib              = 1 << 20
+	DefaultMountPath     = "/workspace"
+	MaxVolumesPerSandbox = 8
+	MinVolumeSizeMiB     = 1
+	MaxVolumeSizeMiB     = 1024 * 1024
+	DefaultLeaseTTL      = 5 * time.Minute
+	MaxLeaseTTL          = 24 * time.Hour
+	MaxLabelCount        = 64
+	MaxLabelKeyLen       = 63
+	MaxLabelValueLen     = 256
+	MaxMountPathLen      = 256
+	mib                  = 1 << 20
 )
 
 func invalid(field string) error { return fmt.Errorf("%w: %s", ErrInvalidInput, field) }
@@ -54,6 +55,48 @@ func ValidateMountPath(p string) error {
 		}
 	}
 	return invalid("mount root")
+}
+
+// VolumeMountSpec describes one volume mounted into a sandbox.
+type VolumeMountSpec struct {
+	VolumeID  string
+	MountPath string
+	ReadOnly  bool
+}
+
+// ValidateVolumeMounts returns a normalized copy of the supplied mounts.
+func ValidateVolumeMounts(mounts []VolumeMountSpec) ([]VolumeMountSpec, error) {
+	if len(mounts) > MaxVolumesPerSandbox {
+		return nil, invalid("too many volume mounts")
+	}
+	if len(mounts) == 0 {
+		return nil, nil
+	}
+
+	normalized := make([]VolumeMountSpec, len(mounts))
+	for i, mount := range mounts {
+		if err := ValidateVolumeID(mount.VolumeID); err != nil {
+			return nil, fmt.Errorf("volume mount %d: %w", i, err)
+		}
+		if mount.MountPath == "" {
+			mount.MountPath = DefaultMountPath
+		}
+		if err := ValidateMountPath(mount.MountPath); err != nil {
+			return nil, fmt.Errorf("volume mount %d: %w", i, err)
+		}
+		for j, prev := range normalized[:i] {
+			if mount.VolumeID == prev.VolumeID {
+				return nil, fmt.Errorf("volume mounts %d and %d: %w", j, i, invalid("duplicate volume ID"))
+			}
+			if mount.MountPath == prev.MountPath ||
+				strings.HasPrefix(mount.MountPath, prev.MountPath+"/") ||
+				strings.HasPrefix(prev.MountPath, mount.MountPath+"/") {
+				return nil, fmt.Errorf("volume mounts %d and %d: %w", j, i, invalid("overlapping mount paths"))
+			}
+		}
+		normalized[i] = mount
+	}
+	return normalized, nil
 }
 
 var (

@@ -311,6 +311,12 @@ func fcVerifyFileSHA256(ctx context.Context, path string, expectedSize int64, ex
 }
 
 func (m *fcHibernationMetadata) provePayloads(ctx context.Context, dir string) error {
+	return m.proveLocalPayloads(ctx, dir, true)
+}
+
+// A pinned remote RAM image replaces only the memory member. The publication
+// marker, descriptor, disk and state must still be proven locally.
+func (m *fcHibernationMetadata) proveLocalPayloads(ctx context.Context, dir string, includeMem bool) error {
 	marker, err := openFCImage(filepath.Join(dir, "complete"), os.O_RDONLY, 2)
 	if err != nil {
 		return err
@@ -327,6 +333,9 @@ func (m *fcHibernationMetadata) provePayloads(ctx context.Context, dir string) e
 	}
 	g, ctx := errgroup.WithContext(ctx)
 	for _, p := range [...]fcHibernationPayload{m.MemPayload, m.RootfsPayload, m.StatePayload} {
+		if !includeMem && p.File == m.MemPayload.File {
+			continue
+		}
 		g.Go(func() error {
 			return fcVerifyFileSHA256(ctx, filepath.Join(dir, p.File), p.CompressedBytes, p.CompressedSHA256)
 		})
@@ -510,7 +519,9 @@ type fcVerifiedBase struct {
 
 func (b *fcVerifiedBase) close() {
 	if b != nil {
-		b.mem.Close()
+		if b.mem != nil {
+			b.mem.Close()
+		}
 		b.rootfs.Close()
 	}
 }
@@ -519,10 +530,17 @@ func (b *fcVerifiedBase) unchanged() error {
 	if b == nil {
 		return nil
 	}
+	if b.mem == nil {
+		return b.rootfs.unchanged()
+	}
 	return errors.Join(b.mem.unchanged(), b.rootfs.unchanged())
 }
 
 func (b fcSnapshotBase) open(ctx context.Context, dir string) (*fcVerifiedBase, error) {
+	return b.openForRestore(ctx, dir, true)
+}
+
+func (b fcSnapshotBase) openForRestore(ctx context.Context, dir string, includeMem bool) (*fcVerifiedBase, error) {
 	if b == (fcSnapshotBase{}) {
 		return nil, nil
 	}
@@ -572,16 +590,21 @@ func (b fcSnapshotBase) open(ctx context.Context, dir string) (*fcVerifiedBase, 
 		}
 		return in, nil
 	}
-	mem, err := verify("snapshot.mem", b.BaseMemBytes, b.BaseMemSHA256)
+	verified := &fcVerifiedBase{fcSnapshotBase: b}
+	var err error
+	if includeMem {
+		verified.mem, err = verify("snapshot.mem", b.BaseMemBytes, b.BaseMemSHA256)
+		if err != nil {
+			return nil, err
+		}
+	}
+	verified.rootfs, err = verify("rootfs.ext4", b.BaseRootfsBytes, b.BaseRootfsSHA256)
 	if err != nil {
+		if verified.mem != nil {
+			verified.mem.Close()
+		}
 		return nil, err
 	}
-	rootfs, err := verify("rootfs.ext4", b.BaseRootfsBytes, b.BaseRootfsSHA256)
-	if err != nil {
-		mem.Close()
-		return nil, err
-	}
-	verified := &fcVerifiedBase{b, mem, rootfs}
 	if err = verified.unchanged(); err != nil {
 		verified.close()
 		return nil, err
@@ -617,6 +640,10 @@ func encodeFCPayload(dir, name string, encode func(io.Writer, *fcHibernationPayl
 		return p, err
 	}
 	defer out.Close()
+	drop, err := NewPageCacheDropWriter(out, PageCacheIsolatorOptions{})
+	if err != nil {
+		return p, err
+	}
 	enc, _ := fcDiffEncoderPool.Get().(*zstd.Encoder)
 	if enc == nil {
 		enc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest),
@@ -628,13 +655,13 @@ func encodeFCPayload(dir, name string, encode func(io.Writer, *fcHibernationPayl
 	compressed, plain := newFCAsyncHasher(), newFCAsyncHasher()
 	defer compressed.Close()
 	defer plain.Close()
-	bw := fcDiffWriter(out)
+	bw := fcDiffWriter(drop)
 	enc.Reset(io.MultiWriter(bw, compressed))
 	err = encode(io.MultiWriter(enc, plain), &p)
 	closeErr := enc.Close()
 	enc.Reset(nil)
 	fcDiffEncoderPool.Put(enc)
-	if err = errors.Join(err, closeErr, fcFlushDiffWriter(bw)); err != nil {
+	if err = errors.Join(err, closeErr, fcFlushDiffWriter(bw), drop.Finish()); err != nil {
 		return p, err
 	}
 	if err = out.Sync(); err != nil {
@@ -1165,11 +1192,15 @@ func fcEncodeMemChunked(ctx context.Context, dir string, current, base *fcImage,
 		return p, err
 	}
 	defer out.Close()
+	drop, err := NewPageCacheDropWriter(out, PageCacheIsolatorOptions{})
+	if err != nil {
+		return p, err
+	}
 	compressed := newFCAsyncHasher()
 	defer compressed.Close()
-	bw := fcDiffWriter(out)
+	bw := fcDiffWriter(drop)
 	err = writeFCChunkStream(ctx, io.MultiWriter(bw, compressed), &p, current, base, dirtyRAM, hotChunks)
-	if err = errors.Join(err, fcFlushDiffWriter(bw)); err != nil {
+	if err = errors.Join(err, fcFlushDiffWriter(bw), drop.Finish()); err != nil {
 		return p, err
 	}
 	if err = out.Sync(); err != nil {
@@ -1650,11 +1681,25 @@ func decodeFCPayload(ctx context.Context, path string, p fcHibernationPayload, s
 			return err
 		}
 	}
+	// Only the sequential compressed stream is disposable. Index preads
+	// leave its offset alone, and the shared template is never advised.
+	oneShot, err := NewPageCacheOneShotReader(in.File, PageCacheIsolatorOptions{})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if finishErr := oneShot.Finish(); finishErr != nil {
+			err = errors.Join(err, finishErr)
+		}
+		if err == nil {
+			err = in.unchanged()
+		}
+	}()
 	compressed := newFCAsyncHasher()
 	defer compressed.Close()
 	// Bound disk read-ahead, but count only bytes consumed by the frame.
 	br := fcDiffReaderPool.Get().(*bufio.Reader)
-	br.Reset(io.LimitReader(archiveContextReader{ctx, in}, p.CompressedBytes+1))
+	br.Reset(io.LimitReader(archiveContextReader{ctx, oneShot}, p.CompressedBytes+1))
 	defer func() {
 		br.Reset(nil)
 		fcDiffReaderPool.Put(br)
@@ -1662,8 +1707,12 @@ func decodeFCPayload(ctx context.Context, path string, p fcHibernationPayload, s
 	limited := &io.LimitedReader{R: br, N: p.CompressedBytes + 1}
 	source := io.TeeReader(limited, compressed)
 	if retain != nil {
-		bw := fcDiffWriter(retain)
-		defer func() { err = errors.Join(err, fcFlushDiffWriter(bw)) }()
+		drop, e := NewPageCacheDropWriter(retain, PageCacheIsolatorOptions{})
+		if e != nil {
+			return e
+		}
+		bw := fcDiffWriter(drop)
+		defer func() { err = errors.Join(err, fcFlushDiffWriter(bw), drop.Finish()) }()
 		source = io.TeeReader(source, bw)
 	}
 	if chunked {
@@ -1673,7 +1722,7 @@ func decodeFCPayload(ctx context.Context, path string, p fcHibernationPayload, s
 		if compressed.SumHex() != p.CompressedSHA256 {
 			return errors.New("Firecracker chunk stream checksum mismatch")
 		}
-		return in.unchanged()
+		return nil
 	}
 	plain := newFCAsyncHasher()
 	defer plain.Close()
@@ -1734,12 +1783,13 @@ func decodeFCPayload(ctx context.Context, path string, p fcHibernationPayload, s
 	if compressed.SumHex() != p.CompressedSHA256 || plain.SumHex() != p.PayloadSHA256 {
 		return errors.New("Firecracker hibernation checksum mismatch")
 	}
-	return in.unchanged()
+	return nil
 }
 
 type fcMaterialization struct {
 	memDir, rootfsDir string
 	keepParent        bool
+	skipMem           bool
 }
 
 func finishFCOutput(out *os.File, mode os.FileMode, size int64) error {
@@ -1804,6 +1854,9 @@ func (m *fcHibernationMetadata) materialize(ctx context.Context, dir string, bas
 		{dest.rootfsDir, "rootfs.ext4", 0600, m.RootfsLogicalBytes, m.RootfsPayload, root},
 		{dest.memDir, "snapshot.state", firecracker.RestoreInputMode, m.StateLogicalBytes, m.StatePayload, nil},
 	} {
+		if dest.skipMem && item.name == "snapshot.mem" {
+			continue
+		}
 		g.Go(func() (err error) {
 			out, err := create(filepath.Join(item.dir, item.name))
 			if err != nil {

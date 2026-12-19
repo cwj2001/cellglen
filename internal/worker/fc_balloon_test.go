@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
 )
 
 func serveFCBalloon(t *testing.T, resolver FCBalloonSocketResolver, id string, handler http.Handler) {
@@ -116,6 +118,97 @@ func fcBalloonSequence(t *testing.T, steps ...fcBalloonExchange) http.HandlerFun
 			io.WriteString(w, step.response)
 		}
 	}
+}
+
+func TestFirecrackerBalloonPolicy(t *testing.T) {
+	c, _ := fcTemplateFixture(t, 4)
+	c.Helper = "/opt/helper"
+	c.Balloon = &FCBalloonConfig{AmountMiB: 16, StatsPollingIntervalS: 2}
+	fcMust(t, ValidateConfigFields(c))
+	f := &Firecracker{w: &Worker{config: c}}
+	other := f.Config()
+	if !other.Equal(c) {
+		t.Fatal("identical balloon values differed")
+	}
+	other.Balloon.AmountMiB++
+	if other.Equal(c) || c.Balloon.AmountMiB != 16 {
+		t.Fatal("config aliases or ignores balloon settings")
+	}
+	other.Balloon = nil
+	if other.Equal(c) || c.Equal(other) {
+		t.Fatal("disabled balloon equals configured balloon")
+	}
+	for _, bad := range []FCBalloonConfig{{AmountMiB: -1}, {StatsPollingIntervalS: -1}} {
+		c.Balloon = &bad
+		if ValidateConfigFields(c) == nil {
+			t.Fatalf("invalid balloon accepted: %+v", bad)
+		}
+	}
+}
+
+type fcBalloonTestDriver struct {
+	fcDriver
+	*FCBalloonClient
+}
+
+func TestFirecrackerBalloonDelegation(t *testing.T) {
+	for _, driver := range []bool{false, true} {
+		f := new(Firecracker)
+		client := testFCBalloonClient(t, fcBalloonSequence(t,
+			fcBalloonExchange{"PUT", "/balloon", `{"amount_mib":16,"deflate_on_oom":true,"stats_polling_interval_s":2}`, 204, ""},
+			fcBalloonExchange{"PATCH", "/balloon", `{"amount_mib":24}`, 204, ""},
+			fcBalloonExchange{"GET", "/balloon/statistics", "", 200, `{"actual_mib":23,"target_mib":24}`},
+		))
+		if driver {
+			f.driver = fcBalloonTestDriver{&fcAbsentDriver{}, client}
+		} else {
+			f.SetBalloonClient(client)
+			if f.BalloonClient() != client {
+				t.Fatal("client override not retained")
+			}
+		}
+		cfg := FCBalloonConfig{AmountMiB: 16, StatsPollingIntervalS: 2, DeflateOnOOM: true}
+		result, err := f.ConfigureBalloon(t.Context(), "vm", cfg)
+		fcMust(t, err)
+		if result.EffectiveConfig != cfg {
+			t.Fatalf("effective configuration = %+v", result)
+		}
+		fcMust(t, f.SetBalloonTarget(t.Context(), "vm", 24))
+		stats, err := f.GetBalloonStats(t.Context(), "vm")
+		fcMust(t, err)
+		if stats.ActualMiB != 23 || stats.TargetMiB != 24 {
+			t.Fatalf("wrong balloon stats: %+v", stats)
+		}
+	}
+}
+
+func TestFirecrackerStartupBalloon(t *testing.T) {
+	f, _, i := fcCycleFixture(t)
+	fcMust(t, f.Remove(t.Context(), i))
+	resolver, err := JailedFCSocketResolver(t.TempDir())
+	fcMust(t, err)
+	const body = `{"amount_mib":17,"deflate_on_oom":true,"stats_polling_interval_s":0}`
+	serveFCBalloon(t, resolver, i.ID, fcBalloonSequence(t,
+		fcBalloonExchange{"PUT", "/balloon", body, 204, ""},
+		fcBalloonExchange{"PUT", "/balloon", body, 400, `{"fault_message":"refused"}`},
+	))
+	client, err := NewFCBalloonClient(resolver)
+	fcMust(t, err)
+	f.SetBalloonClient(client)
+	// Having an API client alone must not configure a balloon.
+	_, err = f.Provision(t.Context(), i, core.Storage{})
+	fcMust(t, err)
+	fcMust(t, f.Remove(t.Context(), i))
+	f.w.config.Balloon = &FCBalloonConfig{AmountMiB: 17}
+	_, err = f.Provision(t.Context(), i, core.Storage{})
+	fcMust(t, err)
+	fcMust(t, f.Remove(t.Context(), i))
+	_, err = f.Provision(t.Context(), i, core.Storage{})
+	var startup *StartupError
+	if !IsFCBalloonStatus(err, 400) || !errors.As(err, &startup) || !startup.NativeStarted() || startup.CleanupComplete() {
+		t.Fatalf("balloon failure lost post-boot custody: %v", err)
+	}
+	fcMust(t, f.Remove(t.Context(), i))
 }
 
 func TestFCBalloonConfigureWire(t *testing.T) {

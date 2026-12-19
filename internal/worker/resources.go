@@ -57,6 +57,8 @@ type NodeResourceConfig struct {
 	// Disk opts into hard per-sandbox and node-wide physical disk byte & inode
 	// protection. Nil preserves legacy behavior (reporting "disk" unsupported).
 	Disk *DiskQuotaConfig `json:"disk,omitempty"`
+	// DiskIO throttles the backing block device for newly created runtime CPU groups.
+	DiskIO *DiskIOLimits `json:"diskIO,omitempty"`
 }
 
 // StartupOverflowConfig bounds pre-native admission waits. Nil selects defaults.
@@ -169,7 +171,26 @@ type NodeResources struct {
 	closeOnce               sync.Once
 	closeErr                error
 	runtimeCPU              *runtimeCPUResources
+	resolveBackingDevice    func(string) (DeviceID, error)
 	ownerClosed             bool
+}
+
+// SetBackingDeviceResolver overrides backing-device discovery for new runs.
+// Passing nil restores the platform resolver.
+func (n *NodeResources) SetBackingDeviceResolver(resolve func(string) (DeviceID, error)) {
+	n.mu.Lock()
+	n.resolveBackingDevice = resolve
+	n.mu.Unlock()
+}
+
+func (n *NodeResources) resolveDevice(owner string) (DeviceID, error) {
+	n.mu.Lock()
+	resolve := n.resolveBackingDevice
+	n.mu.Unlock()
+	if resolve == nil {
+		resolve = ResolveBackingBlockDevice
+	}
+	return resolve(owner)
 }
 
 // StartupCPUDemand is the startup reservation shared by execution and placement.

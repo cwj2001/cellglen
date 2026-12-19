@@ -238,6 +238,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		return refused("node_capacity")
 	}
 	a.active[request.ID], a.active[artifactID] = true, true
+	a.foregroundCreates.Add(1)
 	a.mu.Unlock()
 	importActive := true
 	releaseImport := func() {
@@ -245,6 +246,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 			a.mu.Lock()
 			delete(a.active, request.ID)
 			delete(a.active, artifactID)
+			a.foregroundCreates.Add(-1)
 			a.mu.Unlock()
 			importActive = false
 		}

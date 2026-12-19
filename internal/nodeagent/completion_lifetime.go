@@ -40,6 +40,7 @@ func (a *Agent) adoptCompletionLifetime(ctx context.Context, q command, w comple
 	if err != nil || tx.Commit() != nil {
 		return errors.New("canonical lease publication uncertain")
 	}
+	a.scheduleExpiry(w.Entity, w.ExpiresAt)
 	return nil
 }
 

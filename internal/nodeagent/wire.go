@@ -131,6 +131,7 @@ type command struct {
 	TemplateSync   *TemplateSyncRequest     `json:"templateSync,omitempty"`
 	Audit          *EgressAuditQuery        `json:"egressAudit,omitempty"`
 	expiry         bool
+	demotion       bool // Local only; reject a stale tier observation before admission.
 }
 
 func validCommand(q command) bool {

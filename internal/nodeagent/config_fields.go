@@ -101,6 +101,17 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 	if c.AutoPauseRetentionSeconds < 0 {
 		return c, errors.New("autoPauseRetentionSeconds must not be negative")
 	}
+	if c.TieredDemotion != nil {
+		if _, err := NewTieredDemoter(*c.TieredDemotion, &Agent{}); err != nil {
+			return c, err
+		}
+	}
+	if c.BalloonReclaim != nil && (c.BalloonReclaim.SweepIntervalSeconds < 0 || c.BalloonReclaim.SweepIntervalSeconds > (1<<63-1)/1_000_000_000) {
+		return c, errors.New("invalid balloon reclaim sweep interval")
+	}
+	if c.Volumes != nil && c.Volumes.MaxTotalBytes < 0 {
+		return c, errors.New("invalid volume capacity")
+	}
 	if c.MaxConcurrentGuestRequests < 0 {
 		return c, errors.New("invalid maximum concurrent guest requests")
 	}
@@ -162,7 +173,8 @@ func validateTemplateCacheDir(c Config, cache string, localPaths bool) error {
 	paths := []string{c.StateDir, c.Worker.Home, c.Worker.TemplateDir, c.NodeResources.StateDir,
 		c.Worker.Firecracker, c.Worker.Kernel, c.Worker.Helper, c.TLS.KeyFile, c.TLS.CertFile, c.TLS.CAFile}
 	for _, name := range []string{"agent.lock", "agent.sqlite", "agent.sqlite-wal", "agent.sqlite-shm", "agent.sqlite-journal",
-		"egress-audit.sqlite", "egress-audit.sqlite-journal", "outcomes", "checkpoint-downloads", "checkpoint-exports"} {
+		"egress-audit.sqlite", "egress-audit.sqlite-journal", "outcomes", "checkpoint-downloads", "checkpoint-exports",
+		"volume-data", "staged-volumes"} {
 		paths = append(paths, filepath.Join(c.StateDir, name))
 	}
 	for _, spec := range c.Worker.Templates {

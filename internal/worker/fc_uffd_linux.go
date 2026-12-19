@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
+	"github.com/cwj2001/cellglen/internal/phasetrace"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
 )
@@ -129,6 +130,7 @@ type ChunkIndexedUFFDBacking struct{ fcChunkPager }
 // Both backings use one resolution and fault path. In particular an upper
 // layer's gap bounds every lower lookup, including delegation to the base.
 type fcChunkPager struct {
+	trace      *phasetrace.Recorder
 	base       firecracker.UFFDBacking
 	borrowBase bool
 	layers     []fcChunkLayer
@@ -224,6 +226,9 @@ func (b *fcChunkPager) PlanBatch(off, maxLen, page int64) (n int64, zero bool, e
 }
 
 func (b *fcChunkPager) ReadAt(dst []byte, off int64) error {
+	if b.trace != nil {
+		defer b.trace.Start(phasetrace.CategoryUFFD, "chunk_read").End()
+	}
 	b.life.RLock()
 	defer b.life.RUnlock()
 	if b.layers == nil {
@@ -413,6 +418,7 @@ func fcBuildOverlayMemBacking(ctx context.Context, baseMemPath, diffMemPath stri
 		if err != nil {
 			return nil, err
 		}
+		b.trace = phasetrace.FromContext(ctx)
 		return b, nil
 	}
 	return fcDecodeMemOverlay(ctx, base, diffMemPath, filepath.Dir(diffMemPath), payload, logicalSize, nil)
@@ -570,6 +576,7 @@ func fcPinnedMemOverlay(ctx context.Context, vmDir string, overlay *fcUFFDOverla
 		// All VMs in this worker can share decompressed bytes from the
 		// verified fork point, even though each owns a different clone.
 		b.configure(pinned, []fcChunkOption{withSharedChunkCache(fcNodeSharedChunks)})
+		b.trace = phasetrace.FromContext(ctx)
 		b.layers = []fcChunkLayer{layer}
 		b.start()
 		return b, nil
@@ -586,61 +593,23 @@ func (m *fcHibernationMetadata) usesUFFDOverlay(backend firecracker.MemBackend) 
 	return backend == firecracker.MemBackendUffd && m.Mode == fcHibernationModeDiff
 }
 
-// A diff UFFD restore needs just disk and state on disk. The ordinary
-// materializer also clones and patches all of snapshot.mem, so use its
-// verified decoder and output checks on these two members only. start owns
-// both private output directories and removes them on any pre-boot failure.
+// An overlay or a complete remote RAM image needs only disk and state locally.
 func fcMaterializeRestore(ctx context.Context, source string, m *fcHibernationMetadata, base *fcVerifiedBase, dest fcMaterialization, backend firecracker.MemBackend) error {
-	if !m.usesUFFDOverlay(backend) {
-		return m.materialize(ctx, source, base, dest)
-	}
-	if base == nil || base.fcSnapshotBase != m.fcSnapshotBase {
-		return errors.New("Firecracker UFFD restore base mismatch")
-	}
-	if err := base.unchanged(); err != nil {
-		return err
-	}
-	for _, item := range []struct {
-		path    string
-		mode    os.FileMode
-		size    int64
-		payload fcHibernationPayload
-		src     *os.File
-	}{
-		{filepath.Join(dest.rootfsDir, "rootfs.ext4"), 0600, m.RootfsLogicalBytes, m.RootfsPayload, base.rootfs.File},
-		{filepath.Join(dest.memDir, "snapshot.state"), firecracker.RestoreInputMode, m.StateLogicalBytes, m.StatePayload, nil},
-	} {
-		out, err := os.OpenFile(item.path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|unix.O_NOFOLLOW, 0600)
-		if err != nil {
-			return err
-		}
-		defer out.Close()
-		if item.src != nil {
-			if err := checkpointstore.CloneFileCoW(ctx, item.src, out, item.size); err != nil {
-				return err
-			}
-		}
-		err = decodeFCPayload(ctx, filepath.Join(source, item.payload.File), item.payload, item.size, nil, func(off int64, data []byte) error {
-			_, err := out.WriteAt(data, off)
-			return err
-		})
-		if err != nil {
-			return fmt.Errorf("decode %s: %w", item.payload.File, err)
-		}
-		if err := finishFCOutput(out, item.mode, item.size); err != nil {
-			return err
-		}
-	}
-	return base.unchanged()
+	dest.skipMem = dest.skipMem || m.usesUFFDOverlay(backend)
+	return m.materialize(ctx, source, base, dest)
 }
 
-func (f *Firecracker) restoreWithUFFD(ctx context.Context, id string, input fcSnapshot, disk string, n fcNetwork, placement RuntimeCPUPlacement, overlay *fcUFFDOverlay) (fcRun, error) {
+func (f *Firecracker) restoreWithUFFD(ctx context.Context, id string, input fcSnapshot, disk string, n fcNetwork, placement RuntimeCPUPlacement, overlay *fcUFFDOverlay, remote *RangeChunkUFFDBacking) (fcRun, error) {
+	defer phasetrace.StartFromContext(ctx, phasetrace.CategoryUFFD, "uffd_setup").End()
 	var backing firecracker.UFFDBacking
 	var err error
-	if overlay != nil {
+	switch {
+	case remote != nil:
+		backing = remote
+	case overlay != nil:
 		backing, err = fcPinnedMemOverlay(ctx, f.vmDir(id), overlay)
 		input.Mem = "" // Only snapshot.state exists in the materialized directory.
-	} else {
+	default:
 		backing, err = fcBuildSparseMemBacking(input.Mem)
 	}
 	if err != nil {

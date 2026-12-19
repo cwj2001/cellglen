@@ -59,10 +59,10 @@ func ParseDeviceID(s string) (DeviceID, error) {
 // DiskIOLimits specifies per-device ceilings in bytes or operations per second.
 // A zero field means max. Use ClearDiskIOLimits to remove all four ceilings.
 type DiskIOLimits struct {
-	ReadBPS   uint64
-	WriteBPS  uint64
-	ReadIOPS  uint64
-	WriteIOPS uint64
+	ReadBPS   uint64 `json:"readBPS,omitempty"`
+	WriteBPS  uint64 `json:"writeBPS,omitempty"`
+	ReadIOPS  uint64 `json:"readIOPS,omitempty"`
+	WriteIOPS uint64 `json:"writeIOPS,omitempty"`
 }
 
 func (l DiskIOLimits) IsZero() bool { return l == (DiskIOLimits{}) }

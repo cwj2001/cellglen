@@ -62,7 +62,15 @@ func NewFirecracker(c Config, resources *NodeResources) (*Firecracker, error) {
 	if resources.cfg.RuntimeCPU != nil && resources.cfg.RuntimeCPU.Root != jail.CgroupRoot {
 		return nil, errors.New("RuntimeCPU root disagrees with helper cgroup authority")
 	}
-	c.Templates = NormalizeTemplates(c.Templates)
+	resolver, e := JailedFCSocketResolver(jail.StateDir)
+	if e != nil {
+		return nil, e
+	}
+	balloon, e := NewFCBalloonClient(resolver)
+	if e != nil {
+		return nil, e
+	}
+	c = c.normalized()
 	loaded, e := loadFCTemplatesWithQuota(c, resources)
 	if e != nil {
 		return nil, e
@@ -75,7 +83,7 @@ func NewFirecracker(c Config, resources *NodeResources) (*Firecracker, error) {
 	tr.DisableCompression = true
 	tr.DisableKeepAlives = true
 	w := &Worker{config: c, resources: resources, client: &http.Client{Transport: tr, Timeout: time.Duration(c.OperationTimeoutSeconds) * time.Second}}
-	f := &Firecracker{w: w, maxSlots: jail.Slots, driver: fcDriverAdapter{&firecracker.Driver{Root: c.Home, Helper: c.Helper, DiskLimits: limits}}}
+	f := &Firecracker{w: w, balloon: balloon, maxSlots: jail.Slots, driver: fcDriverAdapter{&firecracker.Driver{Root: c.Home, Helper: c.Helper, DiskLimits: limits}}}
 	w.guestAddr = f.directPeerEndpoint
 	if len(c.Templates) == 0 {
 		f.template = loaded[0].cacheDir

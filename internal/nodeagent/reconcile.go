@@ -406,6 +406,9 @@ func (a *Agent) reconcileWitness(ctx context.Context, q command, w completionWit
 	if err != nil || tx.Commit() != nil {
 		return "journal_completion_uncertain"
 	}
+	if q.Operation == "create" || q.Operation == "restore" {
+		a.scheduleExpiry(w.Entity, w.ExpiresAt)
+	}
 	if q.Operation == "remove" {
 		if a.resources.ConfirmAbsent(w.Entity, a.entityHome(w.Entity)) != nil {
 			return "resource_release_unconfirmed"

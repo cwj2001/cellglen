@@ -204,8 +204,9 @@ type Bundle struct {
 }
 
 type Store struct {
-	client *minio.Client
-	config Config
+	client      *minio.Client
+	config      Config
+	rangeClient RangeObjectClient
 }
 
 var (

@@ -29,6 +29,8 @@ func (*RuntimeCPURoot) Close() error { return ErrRuntimeCPUUnsupported }
 
 func (*RuntimeCPURun) Receipt() RuntimeCPUReceipt { return RuntimeCPUReceipt{} }
 
+func (*RuntimeCPURun) ApplyDiskIO(DeviceID, DiskIOLimits) error { return ErrRuntimeIOUnsupported }
+
 func (*RuntimeCPURun) Start(*exec.Cmd) error { return ErrRuntimeCPUUnsupported }
 
 func (*RuntimeCPURun) Placement() (RuntimeCPUPlacement, error) {

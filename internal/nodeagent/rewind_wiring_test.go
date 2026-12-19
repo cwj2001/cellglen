@@ -1,0 +1,250 @@
+package nodeagent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/worker"
+)
+
+func TestAgentStepHTTPIdentityOwnershipAndPurge(t *testing.T) {
+	testServices(t, func(t *testing.T, h *harness, s Service) {
+		ctx := t.Context()
+		i, err := s.Create(ctx, h.request())
+		mustOK(t, err)
+		call := func(path, body string, status int, generation string) map[string]any {
+			t.Helper()
+			method := http.MethodPost
+			if body == "" {
+				method = http.MethodGet
+			}
+			url := "/v1/sandboxes/" + i.ID + "/" + path
+			if h.server != nil {
+				url = h.server.URL + url
+			}
+			r, err := http.NewRequestWithContext(ctx, method, url, strings.NewReader(body))
+			mustOK(t, err)
+			r.Header.Set("Content-Type", "application/json; charset=utf-8")
+			r.Header.Set(phaseTraceHeader, "1")
+			if generation != "" {
+				headers(r, h.cfg.ID, h.agent.Incarnation(), h.cfg.ClusterID, 0)
+				r.Header.Set(HeaderGeneration, generation)
+			}
+			var res *http.Response
+			if h.server != nil {
+				res, err = h.client.http.Do(r)
+				mustOK(t, err)
+			} else {
+				w := httptest.NewRecorder()
+				h.agent.Handler().ServeHTTP(w, r)
+				res = w.Result()
+			}
+			defer res.Body.Close()
+			raw, err := io.ReadAll(res.Body)
+			mustOK(t, err)
+			if res.StatusCode != status || strings.Contains(string(raw), i.AccessToken) || strings.Contains(string(raw), "platform-") || strings.Contains(string(raw), "engineRef") {
+				t.Fatalf("%s: status=%d, unsafe or unexpected response", path, res.StatusCode)
+			}
+			var out map[string]any
+			mustOK(t, json.Unmarshal(raw, &out))
+			if status >= 400 {
+				if len(out) != 1 || out["error"] == nil {
+					t.Fatalf("invalid error contract: %v", out)
+				}
+			} else {
+				var timings map[string]int64
+				mustOK(t, json.Unmarshal([]byte(res.Header.Get(phaseBreakdownHeader)), &timings))
+				if out["sandboxID"] != i.ID || len(timings) == 0 {
+					t.Fatal("response lost identity or trace")
+				}
+			}
+			return out
+		}
+		const capture = "checkpoints/step"
+		first := call(capture, `{"step":"before"}`, 201, "")
+		if first["name"] != "before" || first["sequence"] != float64(1) || first["active"] != true || !strings.HasPrefix(first["artifactRef"].(string), "step-p") || first["createdAt"] == nil || first["evictedSteps"] != nil {
+			t.Fatalf("capture: %+v", first)
+		}
+		call(capture, `{"step":"before"}`, 409, "0")
+		call(capture, `{"step":"after"}`, 201, "1")
+		call("rewind", `{"step":"missing"}`, 404, "")
+		mustOK(t, h.agent.validateStartupOwnership(ctx))
+		extended, err := s.SetTimeout(ctx, TimeoutRequest{ID: i.ID, OperationID: "extend", TimeoutSeconds: 7200})
+		mustOK(t, err)
+		out := call("rewind", `{"step":"before"}`, 200, "0")
+		if out["previousGeneration"] != float64(0) || out["generation"] != float64(1) || out["step"] != "before" || out["restoredAt"] == nil || out["identityPreserved"] != true {
+			t.Fatalf("rewind response: %+v", out)
+		}
+		h.engine.mu.Lock()
+		live := h.engine.live[i.ID]
+		h.engine.mu.Unlock()
+		if !rewindIdentity(live).Equal(rewindIdentity(extended)) || !slices.Equal(live.Ports, i.Ports) || !live.CreatedAt.Equal(i.CreatedAt) {
+			t.Fatal("in-place restore changed native identity or lease")
+		}
+		list := call("checkpoints/steps", "", 200, "1")
+		steps := list["steps"].([]any)
+		if list["generation"] != float64(1) || len(steps) != 2 || steps[0].(map[string]any)["active"] != true || steps[1].(map[string]any)["active"] != false {
+			t.Fatalf("list after rewind: %+v", list)
+		}
+		overwrite := call(capture, `{"step":"before","overwrite":true}`, 201, "")
+		if overwrite["artifactRef"] == first["artifactRef"] || overwrite["sequence"] != float64(3) {
+			t.Fatal("overwrite reused old artifact")
+		}
+		mustOK(t, s.Remove(ctx, i.ID))
+		call("checkpoints/steps", "", 404, "")
+		refs, err := h.engine.SnapshotRefs(ctx)
+		mustOK(t, err)
+		if _, err = h.agent.rewind.ListSteps(i.ID); !errors.Is(err, ErrSandboxNotFound) || len(refs) != 0 {
+			t.Fatalf("steps survived removal: %v %v", refs, err)
+		}
+	})
+}
+
+func TestAgentStepRequestValidation(t *testing.T) {
+	h, e := autoPauseHarness(t, 12000, 12003)
+	s := startSuspensionHarness(t, h, e, true)
+	i, err := s.Create(t.Context(), h.request())
+	mustOK(t, err)
+	request := func(id, path, media, body string, status int, headers ...string) {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, "/v1/sandboxes/"+id+"/"+path, strings.NewReader(body))
+		r.Header.Set("Content-Type", media)
+		for n := 0; n < len(headers); n += 2 {
+			r.Header.Add(headers[n], headers[n+1])
+		}
+		w := httptest.NewRecorder()
+		h.agent.Handler().ServeHTTP(w, r)
+		if w.Code != status || w.Header().Get(phaseBreakdownHeader) != "" || !json.Valid(w.Body.Bytes()) {
+			t.Fatalf("%s: status=%d want=%d body=%s", path, w.Code, status, w.Body.String())
+		}
+	}
+	const capture, media, good = "checkpoints/step", "application/json", `{"step":"safe"}`
+	request("bad.id", capture, media, good, 400)
+	request("missing", capture, media, good, 404)
+	request(i.ID, capture, "text/plain", good, 400)
+	request(i.ID, capture, "", good, 400)
+	for _, body := range []string{`{`, `{}`, `{"step":"/bad"}`, `{"step":"a","other":1}`, good + `{}`, good + strings.Repeat(" ", 16<<10)} {
+		request(i.ID, capture, media, body, 400)
+	}
+	request(i.ID, "rewind", media, `{"step":"safe","overwrite":false}`, 400)
+	for _, name := range []string{HeaderNodeID, HeaderClusterID, HeaderIncarnation, HeaderGeneration} {
+		request(i.ID, capture, media, good, 403, name, "wrong")
+	}
+	request(i.ID, capture, media, good, 403, HeaderGeneration, "2")
+	request(i.ID, capture, media, good, 403, HeaderGeneration, "0", HeaderGeneration, "0")
+	h.agent.mu.Lock()
+	h.agent.active[i.ID] = true
+	h.agent.mu.Unlock()
+	request(i.ID, capture, media, good, 409)
+	h.agent.mu.Lock()
+	delete(h.agent.active, i.ID)
+	h.agent.mu.Unlock()
+	request(i.ID, capture, media, good, 201)
+	e.removeErr = true
+	request(i.ID, "rewind", media, good, 503)
+	e.removeErr = false
+	e.mu.Lock()
+	clear(e.artifacts)
+	e.mu.Unlock()
+	request(i.ID, "rewind", media, good, 404)
+	running, err := e.IsRunning(t.Context(), i)
+	mustOK(t, err)
+	if !running {
+		t.Fatal("missing artifact destroyed the running VM")
+	}
+	mustOK(t, e.Remove(t.Context(), i))
+	request(i.ID, capture, media, `{"step":"new"}`, 404)
+	mustOK(t, s.Remove(t.Context(), i.ID))
+}
+
+func TestAgentStepRequiresControllerAndSurvivesOwnershipReopen(t *testing.T) {
+	h := protocolHarness(t)
+	i, err := h.agent.Create(t.Context(), h.request())
+	mustOK(t, err)
+	path := "/v1/sandboxes/" + i.ID + "/checkpoints/step"
+	r := httptest.NewRequest(http.MethodPost, path, nil)
+	w := httptest.NewRecorder()
+	h.agent.Handler().ServeHTTP(w, r)
+	if w.Code != 403 {
+		t.Fatal("missing mTLS peer accepted")
+	}
+	tr, err := transport(h.ca.identity(t, "gateway"), "gateway", h.cfg.ID)
+	mustOK(t, err)
+	defer tr.CloseIdleConnections()
+	res, err := (&http.Client{Transport: tr}).Post(h.server.URL+path, "application/json", strings.NewReader(`{"step":"test"}`))
+	mustOK(t, err)
+	res.Body.Close()
+	if res.StatusCode != 403 {
+		t.Fatal("non-controller peer accepted")
+	}
+	_, err = h.agent.rewind.CaptureStep(t.Context(), CaptureStepRequest{Identity: rewindIdentity(i), Step: "restart"})
+	mustOK(t, err)
+	h.stop()
+	h.start()
+	mustOK(t, h.agent.Remove(t.Context(), i.ID))
+	refs, err := h.engine.SnapshotRefs(t.Context())
+	mustOK(t, err)
+	if len(refs) != 0 {
+		t.Fatal("restart orphaned step snapshots")
+	}
+}
+
+type nativeStepEngine struct {
+	*stateEngine
+	captured, restored string
+}
+
+func (e *nativeStepEngine) CaptureStepInPlace(ctx context.Context, i core.Instance, id string) (string, int64, error) {
+	e.captured = id
+	ref, err := e.Capture(ctx, i, id)
+	return ref, 4096, err
+}
+
+func (e *nativeStepEngine) RestoreStepInPlace(ctx context.Context, i core.Instance, storage core.Storage, snap core.Snapshot) error {
+	if snap.SourceID != i.ID || snap.Endpoint != storage.Endpoint || snap.Bucket != storage.Bucket || snap.Owner != i.Owner || snap.Egress.Digest != i.Egress.Digest || snap.State != "ready" {
+		return errors.New("lost captured binding")
+	}
+	e.restored = snap.ID
+	return e.ProveSnapshot(ctx, snap)
+}
+
+func TestAgentNativeStepRewindInvalidatesStreams(t *testing.T) {
+	h, _ := autoPauseHarness(t, 12000, 12003)
+	e := &nativeStepEngine{stateEngine: h.engine}
+	s := startRemoteSuspensionHarness(t, h, e, true)
+	i, err := s.Create(t.Context(), h.request())
+	mustOK(t, err)
+	a, id := h.agent, rewindIdentity(i)
+	step, err := a.rewind.CaptureStep(t.Context(), CaptureStepRequest{Identity: id, Step: "one"})
+	mustOK(t, err)
+	a.mu.Lock()
+	stream, finish, err := a.registerDataStreamLocked(t.Context(), i)
+	a.mu.Unlock()
+	mustOK(t, err)
+	defer finish()
+	result, err := a.rewind.Rewind(t.Context(), RewindRequest{Identity: id, Step: step.Name})
+	mustOK(t, err)
+	if !result.Identity.Equal(id) || step.Artifact.SizeBytes != 4096 || e.restored != e.captured || e.restored == "" || e.starts != 1 {
+		t.Fatal("native step was forked or lost identity")
+	}
+	select {
+	case <-stream.Done():
+		if !errors.Is(context.Cause(stream), errDataStreamRevoked) {
+			t.Fatal("stream lost revocation cause")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("stale stream survived rewind")
+	}
+	mustOK(t, s.Remove(t.Context(), i.ID))
+}
+
+var _ worker.StepRewindEngine = (*nativeStepEngine)(nil)

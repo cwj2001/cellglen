@@ -24,16 +24,17 @@ type BalloonDriver interface {
 var _ BalloonDriver = (*worker.FCBalloonClient)(nil)
 
 type BalloonReclaimConfig struct {
-	MinGuestHeadroomMiB     int64
-	MaxReclaimRatio         float64
-	MinStepMiB              int64
-	IdleDwellTime           time.Duration
-	Cooldown                time.Duration
-	PressureHighWatermark   float64
-	PressureLowWatermark    float64
-	StatsPollingIntervalS   int
-	EnableFreePageReporting bool
-	Now                     func() time.Time
+	MinGuestHeadroomMiB     int64            `json:"minGuestHeadroomMiB,omitempty"`
+	MaxReclaimRatio         float64          `json:"maxReclaimRatio,omitempty"`
+	MinStepMiB              int64            `json:"minStepMiB,omitempty"`
+	IdleDwellTime           time.Duration    `json:"idleDwellTime,omitempty"`
+	Cooldown                time.Duration    `json:"cooldown,omitempty"`
+	PressureHighWatermark   float64          `json:"pressureHighWatermark,omitempty"`
+	PressureLowWatermark    float64          `json:"pressureLowWatermark,omitempty"`
+	StatsPollingIntervalS   int              `json:"statsPollingIntervalS,omitempty"`
+	EnableFreePageReporting bool             `json:"enableFreePageReporting,omitempty"`
+	SweepIntervalSeconds    int              `json:"sweepIntervalSeconds,omitempty"`
+	Now                     func() time.Time `json:"-"`
 }
 
 type HostMemoryPressure struct {

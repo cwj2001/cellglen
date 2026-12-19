@@ -2,6 +2,7 @@ package worker
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"path/filepath"
 
@@ -73,6 +74,13 @@ func normalizeResourceFields(c *NodeResourceConfig) error {
 	}
 	if err := validateDiskQuotaConfig(*c); err != nil {
 		return err
+	}
+	if c.DiskIO != nil {
+		limits := *c.DiskIO
+		if err := limits.Validate(); err != nil {
+			return fmt.Errorf("diskIO: %w", err)
+		}
+		c.DiskIO = &limits
 	}
 	if c.StartupOverflow != nil {
 		p := *c.StartupOverflow
