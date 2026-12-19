@@ -882,18 +882,22 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 		}
 	}
 	mark("node resources")
-	var diskBytes, diskInodes int64
+	var rootfsBytes, extraBytes, diskInodes int64
 	if f.w.resources.DiskQuotaEnabled() {
-		diskBytes = SandboxDiskDemand(i.DiskSizeMB)
+		rootfsBytes = SandboxDiskDemand(i.DiskSizeMB)
 		diskInodes = f.w.resources.SandboxHostInodeDemand()
-		if memBackend == firecracker.MemBackendUffd && compact != nil && compact.Mode == fcHibernationModeDiff {
-			// The overlay is private resident storage, not another guest-sized
-			// RAM allocation. Reserve even pages we may discover are zero.
-			diskBytes = saturatingAdd(diskBytes, compact.MemPayload.DataBytes)
+		if compact != nil && compact.Mode == fcHibernationModeDiff {
+			// Both backends retain the compressed parent for the next capture.
+			extraBytes = compact.MemPayload.CompressedBytes
 			diskInodes++
+			if memBackend == firecracker.MemBackendUffd {
+				// Charge the private overlay even for pages that decode to zero.
+				extraBytes = saturatingAdd(extraBytes, compact.MemPayload.DataBytes)
+				diskInodes++
+			}
 		}
 	}
-	claim, err = f.w.resources.AcquireWithDisk(ctx, i.ID, f.Config().Home, f.w.resources.StartupCPUDemand(i.CPUCount), int64(i.MemoryMB)<<20, diskBytes, diskInodes)
+	claim, err = f.w.resources.acquireWithDisk(ctx, i.ID, f.Config().Home, f.w.resources.StartupCPUDemand(i.CPUCount), int64(i.MemoryMB)<<20, rootfsBytes, extraBytes, diskInodes)
 	if err != nil {
 		return
 	}

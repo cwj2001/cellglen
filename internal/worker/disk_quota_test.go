@@ -319,6 +319,29 @@ func TestDiskAndInodeAdmissionRefusesBeforeOvercommit(t *testing.T) {
 	}
 }
 
+func TestOverlayDiskQuotaSeparatesRootfsFromPrivateStorage(t *testing.T) {
+	root := t.TempDir()
+	cfg := testDiskConfig(root)
+	const extra = 4096 + 73 // decoded page and compressed parent
+	cfg.PoolBytes = cfg.MaxSandboxDiskBytes + extra
+	n, _ := openDiskNumeric(t, filepath.Join(root, "state"), cfg, testDiskFrame(), Guaranteed)
+	acquire := func(rootfs, private int64) (*StartupClaim, error) {
+		return n.acquireWithDisk(t.Context(), "vm", root, 500, 256<<20, rootfs, private, cfg.PerSandboxHostInodes+2)
+	}
+	if _, err := acquire(cfg.MaxSandboxDiskBytes+1, 0); !errors.Is(err, ErrResourceUnavailable) {
+		t.Fatalf("oversized rootfs admitted: %v", err)
+	}
+	if _, err := acquire(cfg.MaxSandboxDiskBytes, extra+1); !errors.Is(err, ErrResourceUnavailable) {
+		t.Fatalf("private storage exceeded node pool: %v", err)
+	}
+	claim, err := acquire(cfg.MaxSandboxDiskBytes, extra)
+	fcMust(t, err)
+	defer claim.Finish(false, false)
+	if s := n.Status(); s.CommittedDiskBytes != cfg.PoolBytes || s.AvailableDiskBytes != 0 {
+		t.Fatalf("private storage not fully charged: %+v", s)
+	}
+}
+
 func TestDiskInodePoolExhaustionRefusesBeforeOvercommit(t *testing.T) {
 	root := t.TempDir()
 	diskCfg := testDiskConfig(root)

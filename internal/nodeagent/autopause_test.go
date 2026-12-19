@@ -280,6 +280,56 @@ func TestAutoPauseFailedFreezeExpiresPendingAdmission(t *testing.T) {
 	}
 }
 
+func TestAutoPauseResumeSettlement(t *testing.T) {
+	for _, phase := range []string{"paused", "hibernated"} {
+		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
+			h, e := autoPauseHarness(t, 12000, 12000)
+			var backend worker.Engine = e
+			if phase == "paused" {
+				refusal := &preCaptureRefuseEngine{suspensionStateEngine: e}
+				refusal.refuseOnce.Store(true)
+				backend = refusal
+				e.runningProofFault = func(core.Instance) error { return errors.New("running proof unavailable") }
+			} else {
+				e.loseRestore = true
+			}
+			s, err := NewLocal(h.cfg, backend, h.resources)
+			mustOK(t, err)
+			h.agent = s.(*Agent)
+			ctx := t.Context()
+			q := h.request()
+			q.AutoPause = true
+			i, err := s.Create(ctx, q)
+			mustOK(t, err)
+			setAutoPauseClock(h.agent, i.ExpiresAt)
+			waitAutoPausePhase(t, h.agent, i.ID, phase)
+
+			_, err = h.agent.Resume(ctx, i.ID, "wake")
+			requirePending(t, err)
+			settleBy := i.ExpiresAt.Add(h.agent.autoPauseSettlementWindow())
+			requireAutoPauseDeadline(t, h.agent, waitAutoPausePhase(t, h.agent, i.ID, "suspension-pending"), settleBy)
+
+			now := i.ExpiresAt.Add(time.Second)
+			setAutoPauseClock(h.agent, now)
+			if phase == "paused" {
+				_, err := s.Reconcile(ctx, "resume:"+i.ID+":wake")
+				mustOK(t, err)
+				requireAutoPauseDeadline(t, h.agent, waitAutoPausePhase(t, h.agent, i.ID, "suspension-pending"), settleBy)
+				setAutoPauseClock(h.agent, settleBy)
+				requireAutoPauseReclaimed(t, h, i.ID)
+				return
+			}
+			resumed, err := h.agent.Resume(ctx, i.ID, "wake")
+			mustOK(t, err)
+			if resumed.State != "running" || e.restores != 1 {
+				t.Fatal("lost restore ACK was not recovered without replay")
+			}
+			requireAutoPauseDeadline(t, h.agent, resumed, now.Add(time.Duration(q.TimeoutSeconds)*time.Second))
+		})
+	}
+}
+
 func TestAutoPauseSnapshotCapacityAndPreCaptureRefusal(t *testing.T) {
 	for _, scenario := range []string{"full", "fills-after-scan", "capture-refused", "reconcile-pause"} {
 		t.Run(scenario, func(t *testing.T) {

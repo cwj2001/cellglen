@@ -241,6 +241,15 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 			r.Remote, r.SnapshotID = nil, ""
 			setSuspensionAuthorityFormat(&r)
 		}
+		// A thaw may run the guest even if its ACK or running proof is lost.
+		// Bound only a new admission, never renew it on replay.
+		settling := autoPause
+		if q.Operation == "resume" && r.AutoPaused {
+			if settleBy := a.wallTime().Add(a.autoPauseSettlementWindow()).UTC(); settleBy.Before(i.ExpiresAt) {
+				i.ExpiresAt = settleBy
+				settling = true
+			}
+		}
 		r.Stage = "accepted"
 		r.EnvdObservation = core.EnvdObservation{}
 		tx, e := a.journal.db.Begin()
@@ -284,7 +293,7 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 		if _, e = tx.Exec("INSERT INTO operations VALUES(?,?,?,?,?)", q.Key, i.ID, r.Digest, out, "pending"); e != nil {
 			return abort()
 		}
-		if markSuspensionPending(tx, i, autoPause) != nil {
+		if markSuspensionPending(tx, i, settling) != nil {
 			return abort()
 		}
 		a.invalidateDataStreamsLocked(i.ID)

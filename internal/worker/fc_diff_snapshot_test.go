@@ -1084,6 +1084,9 @@ func TestFCCompactHibernationLifecycle(t *testing.T) {
 	fcAssertImage(t, filepath.Join(extracted, "snapshot.mem"), wantMem, 0644)
 	fcAssertImage(t, filepath.Join(extracted, "rootfs.ext4"), wantRoot, 0644)
 	fcMust(t, f.RestoreSuspended(ctx, i, core.Storage{}, s, resume))
+	if got := f.w.resources.Status().CommittedDiskBytes; got != SandboxDiskDemand(i.DiskSizeMB)+m.MemPayload.CompressedBytes {
+		t.Fatalf("file restore did not charge retained parent: %d", got)
+	}
 	mat := f.materializedSnapshotDir(i.ID)
 	if d.input.Mem != filepath.Join(mat, "snapshot.mem") || d.input.State != filepath.Join(mat, "snapshot.state") {
 		t.Fatalf("wrong restore inputs: %+v", d.input)

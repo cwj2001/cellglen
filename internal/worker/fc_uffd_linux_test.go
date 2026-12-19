@@ -307,11 +307,8 @@ func (d *fcUFFDTestDriver) RestoreWithUFFD(_ context.Context, id string, s fcSna
 	} else {
 		d.peer = fcUFFDPair(t, d.h, d.f.validatedTemplate.SnapshotMemBytes)
 	}
-	if d.failure != nil {
-		return fcRun{}, d.failure
-	}
 	counters, err := readProcessCounters(uint32(os.Getpid()))
-	return fcRun{PID: os.Getpid(), StartTicks: counters.start}, err
+	return fcRun{PID: os.Getpid(), StartTicks: counters.start}, errors.Join(err, d.failure)
 }
 
 func (d *fcUFFDTestDriver) State(context.Context, string) (string, error) { return "Running", nil }
@@ -500,6 +497,52 @@ func TestFCUFFDFailedRemoveKeepsPager(t *testing.T) {
 	fcMust(t, f.Remove(t.Context(), i))
 }
 
+func TestFCUFFDFailedRollbackStillSupervisesPager(t *testing.T) {
+	for _, cause := range []error{errors.New("lost boot ack"), context.Canceled} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			t.Setenv(firecracker.MemBackendEnv, "file")
+			f, _, i := fcCycleFixture(t)
+			fcMust(t, f.Remove(t.Context(), i))
+			d := fcUseUFFDTestDriver(t, f)
+			d.killErr = errors.New("rollback failed")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if cause == context.Canceled {
+				d.noHandshake = cancel
+			} else {
+				d.failure = cause
+			}
+			_, err := f.Provision(ctx, i, core.Storage{})
+			if !errors.Is(err, cause) || !errors.Is(err, d.killErr) || f.uffdHandler(i.ID) != d.h {
+				t.Fatalf("restore did not retain the unconfirmed run: %v", err)
+			}
+			run, _, err := firecracker.ProcessIdentity(os.Getpid())
+			fcMust(t, err)
+			other := run
+			other.StartTicks++
+			if !d.h.ActiveFor(run) || d.h.ActiveFor(other) {
+				t.Fatal("pager is not watching the dispatched VMM")
+			}
+			if d.peer < 0 {
+				d.peer = fcUFFDPair(t, d.h, f.validatedTemplate.SnapshotMemBytes)
+			}
+			var msg [32]byte
+			msg[0] = firecracker.UFFD_EVENT_PAGEFAULT
+			binary.NativeEndian.PutUint64(msg[16:], fcUFFDAddr)
+			_, err = unix.Write(d.peer, msg[:]) // socketpair rejects the paging ioctl
+			fcMust(t, err)
+			select {
+			case got := <-d.fenced:
+				if got != (fcUFFDFence{i.ID, f.netByID[i.ID], run}) || d.h.Err() == nil {
+					t.Fatalf("wrong fatal pager fence: %+v, %v", got, d.h.Err())
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("failed pager left the dispatched VMM running")
+			}
+		})
+	}
+}
+
 func TestFCUFFDRestoreRequiresHandshake(t *testing.T) {
 	t.Setenv(firecracker.MemBackendEnv, "file")
 	f, _, i := fcCycleFixture(t)
@@ -613,7 +656,8 @@ func TestFCUFFDCompactRestoreDoesNotMaterializeRAM(t *testing.T) {
 	}
 	fcMust(t, f.RestoreSuspended(t.Context(), i, core.Storage{}, s, resume))
 	status := f.w.resources.Status()
-	if status.CommittedMemoryBytes != int64(i.MemoryMB)<<20 || status.CommittedDiskBytes < SandboxDiskDemand(i.DiskSizeMB)+m.MemPayload.DataBytes {
+	wantBytes := SandboxDiskDemand(i.DiskSizeMB) + m.MemPayload.DataBytes + m.MemPayload.CompressedBytes
+	if status.CommittedMemoryBytes != int64(i.MemoryMB)<<20 || status.CommittedDiskBytes != wantBytes || status.CommittedDiskInodes != f.w.resources.SandboxHostInodeDemand()+2 {
 		t.Fatalf("incorrect overlay admission: %+v", status)
 	}
 	if _, err := os.Lstat(filepath.Join(f.materializedSnapshotDir(i.ID), "snapshot.mem")); !os.IsNotExist(err) {

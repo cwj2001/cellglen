@@ -6,6 +6,10 @@ import (
 	"net"
 	"net/http/httptrace"
 	"sync"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // StreamDialContext observes physical termination of connections owned by an
@@ -49,6 +53,70 @@ func (c *streamTransportConn) markTerminal() {
 
 func (c *streamTransportConn) Close() error {
 	c.markTerminal()
+	return c.Conn.Close()
+}
+
+// ReverseProxy cannot read a relay EOF while its copier is stuck writing to
+// the client. Observe hangup without consuming bytes or timing out a live peer.
+// Arm the check only during writes, not for idle WebSockets or ordinary HTTP.
+type upgradeConn struct {
+	net.Conn
+	check *time.Ticker
+}
+
+const upgradeCheckInterval = 25 * time.Millisecond
+
+func watchUpgrade(client, peer net.Conn, done <-chan struct{}) net.Conn {
+	if tc, ok := peer.(*tls.Conn); ok {
+		peer = tc.NetConn()
+	}
+	if sc, ok := peer.(*streamTransportConn); ok {
+		peer = sc.Conn
+	}
+	socket, ok := peer.(syscall.Conn)
+	if !ok {
+		if _, ok := client.(halfCloseStream); ok {
+			return struct{ net.Conn }{client}
+		}
+		return client
+	}
+	raw, err := socket.SyscallConn()
+	if err != nil {
+		_ = client.Close()
+		return client
+	}
+	c := &upgradeConn{Conn: client, check: time.NewTicker(upgradeCheckInterval)}
+	c.check.Stop()
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			case <-c.check.C:
+				var hungUp bool
+				err := raw.Control(func(fd uintptr) {
+					fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLRDHUP}}
+					n, _ := unix.Poll(fds, 0) // POLLERR and POLLHUP are implicit.
+					hungUp = n > 0
+				})
+				if err != nil || hungUp {
+					_ = c.Close()
+					return
+				}
+			}
+		}
+	}()
+	return c
+}
+
+func (c *upgradeConn) Write(p []byte) (int, error) {
+	c.check.Reset(upgradeCheckInterval)
+	defer c.check.Stop()
+	return c.Conn.Write(p)
+}
+
+func (c *upgradeConn) Close() error {
+	_ = c.SetDeadline(time.Now())
 	return c.Conn.Close()
 }
 

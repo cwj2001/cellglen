@@ -518,15 +518,22 @@ func (n *NodeResources) Acquire(ctx context.Context, sid, owner string, cpu, mem
 // quota is enrolled) worst-case private CoW disk bytes and host inodes before
 // any native creation.
 func (n *NodeResources) AcquireWithDisk(ctx context.Context, sid, owner string, cpu, memory, diskBytes, diskInodes int64) (*StartupClaim, error) {
+	return n.acquireWithDisk(ctx, sid, owner, cpu, memory, diskBytes, 0, diskInodes)
+}
+
+// Only the guest rootfs is geometry-limited. Queue and persist the entire
+// private reservation so overlays compete for the same physical headroom.
+func (n *NodeResources) acquireWithDisk(ctx context.Context, sid, owner string, cpu, memory, rootfsBytes, extraBytes, diskInodes int64) (*StartupClaim, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if !identifier.MatchString(sid) || !filepath.IsAbs(owner) || cpu <= 0 || memory <= 0 || diskBytes < 0 || diskInodes < 0 {
+	if !identifier.MatchString(sid) || !filepath.IsAbs(owner) || cpu <= 0 || memory <= 0 || rootfsBytes < 0 || extraBytes < 0 || diskInodes < 0 {
 		return nil, errors.New("invalid node resource demand")
 	}
-	if n.cfg.Disk != nil && (diskBytes <= 0 || diskInodes <= 0) {
+	if n.cfg.Disk != nil && (rootfsBytes <= 0 || diskInodes <= 0) {
 		return nil, errors.New("disk quota authority requires positive sandbox disk byte and inode demands")
 	}
+	diskBytes := saturatingAdd(rootfsBytes, extraBytes)
 	if n.cfg.Disk == nil && (diskBytes != 0 || diskInodes != 0) {
 		return nil, errors.New("disk resource demand supplied to authority without disk quota")
 	}
@@ -544,7 +551,7 @@ func (n *NodeResources) AcquireWithDisk(ctx context.Context, sid, owner string, 
 		return nil, fmt.Errorf("%w: demand exceeds assigned node CPU or memory pool", ErrResourceUnavailable)
 	}
 	if n.cfg.Disk != nil {
-		if diskBytes > n.cfg.Disk.MaxSandboxDiskBytes {
+		if rootfsBytes > n.cfg.Disk.MaxSandboxDiskBytes {
 			n.mu.Unlock()
 			return nil, fmt.Errorf("%w: sandbox disk demand exceeds configured maxSandboxDiskBytes", ErrResourceUnavailable)
 		}
@@ -1052,6 +1059,10 @@ func (n *NodeResources) AdmissionWithDisk(cpuMilli, memoryBytes, diskBytes, disk
 			a.Reason = "startup queue full"
 		}
 	}
+	if n.cfg.Disk != nil && diskBytes > n.cfg.Disk.MaxSandboxDiskBytes {
+		a.Accepting = false
+		a.Reason = "sandbox disk demand exceeds configured maxSandboxDiskBytes"
+	}
 	return a
 }
 
@@ -1113,8 +1124,6 @@ func (n *NodeResources) admissionWithDiskLocked(cpuMilli, memoryBytes, credited,
 		a.Reason = "assigned disk or inode limit shrank below persisted pool; existing promises retained, no new grants"
 	case n.cfg.Disk != nil && diskStateReserveLow(n.cfg.Disk, n.frame.disk):
 		a.Reason = "state filesystem below disk recovery reserve"
-	case n.cfg.Disk != nil && diskBytes > n.cfg.Disk.MaxSandboxDiskBytes:
-		a.Reason = "sandbox disk demand exceeds configured maxSandboxDiskBytes"
 	case n.cfg.Disk != nil && diskBytes > a.AvailableDiskBytes:
 		a.Reason = "insufficient physical disk headroom"
 	case n.cfg.Disk != nil && diskInodes > a.AvailableDiskInodes:
