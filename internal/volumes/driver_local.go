@@ -1,0 +1,440 @@
+package volumes
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+type LocalDriverConfig struct {
+	RootDir       string
+	MaxTotalBytes int64
+	SkipFormat    bool
+	MkfsBinary    string
+}
+
+type LocalDriver struct {
+	cfg       LocalDriverConfig
+	volumes   string
+	mu        sync.Mutex
+	allocated int64
+}
+
+var _ Driver = (*LocalDriver)(nil)
+
+type localMeta struct {
+	VolumeID    string         `json:"volume_id"`
+	SizeBytes   int64          `json:"size_bytes"`
+	Filesystem  FilesystemType `json:"filesystem"`
+	FenceToken  uint64         `json:"fence_token"`
+	Generation  uint64         `json:"generation"`
+	ImageSHA256 string         `json:"image_sha256"`
+	UpdatedAt   time.Time      `json:"updated_at"`
+}
+
+func NewLocalDriver(cfg LocalDriverConfig) (*LocalDriver, error) {
+	if cfg.MaxTotalBytes < 0 || cfg.RootDir == "/" {
+		return nil, invalid("local driver configuration")
+	}
+	root, err := openHostDir(cfg.RootDir, true)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(int(root.Fd()), &st); err != nil {
+		return nil, err
+	}
+	if st.Uid != uint32(os.Geteuid()) {
+		return nil, invalid("local root owner")
+	}
+	if st.Mode&07777 != 0700 {
+		// Only tighten a caller-supplied directory if it is empty.
+		if _, err := root.ReadDir(1); !errors.Is(err, io.EOF) {
+			return nil, invalid("local root must be private (0700)")
+		}
+		if err := root.Chmod(0700); err != nil {
+			return nil, err
+		}
+	}
+	dir, err := openDirAt(root, "volumes", true)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	d := &LocalDriver{cfg: cfg, volumes: dir.Name()}
+	if err := unix.Flock(int(dir.Fd()), unix.LOCK_EX); err != nil {
+		return nil, err
+	}
+	if err := d.scanQuota(dir); err != nil {
+		return nil, err
+	}
+	return d, nil
+}
+
+func (d *LocalDriver) scanQuota(parent *os.File) error {
+	entries, err := parent.ReadDir(-1)
+	if err != nil {
+		return err
+	}
+	var used int64
+	for _, entry := range entries {
+		if ValidateVolumeID(entry.Name()) != nil {
+			continue // unpublished temporary directories have a leading dot
+		}
+		dir, err := openDirAt(parent, entry.Name(), false)
+		if err != nil {
+			return err
+		}
+		meta, err := readMeta(dir, entry.Name())
+		dir.Close()
+		if err != nil {
+			return err
+		}
+		used += meta.SizeBytes
+	}
+	d.allocated = used
+	return nil
+}
+
+// The directory flock also serializes quota decisions by independent driver
+// instances. Refresh before a bounded reservation to account for their writes.
+func (d *LocalDriver) withQuota(ctx context.Context, fn func(parent *os.File) error) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	parent, err := openHostDir(d.volumes, false)
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	if err := unix.Flock(int(parent.Fd()), unix.LOCK_EX); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d.cfg.MaxTotalBytes > 0 {
+		if err := d.scanQuota(parent); err != nil {
+			return err
+		}
+	}
+	return fn(parent)
+}
+
+func readMeta(dir *os.File, id string) (localMeta, error) {
+	f, err := openRegular(dir, "meta.json", os.O_RDONLY)
+	if err != nil {
+		return localMeta{}, err
+	}
+	defer f.Close()
+	data, err := readBounded(f, 4096)
+	if err != nil {
+		return localMeta{}, err
+	}
+	var m localMeta
+	if json.Unmarshal(data, &m) != nil || m.VolumeID != id || m.Filesystem != FilesystemExt4 || m.Generation == 0 ||
+		m.SizeBytes%mib != 0 || ValidateSizeMiB(m.SizeBytes/mib) != nil || len(m.ImageSHA256) != 64 {
+		return localMeta{}, ErrCorrupt
+	}
+	return m, nil
+}
+
+func publishFile(dir, f *os.File, name string) error {
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	fd := int(dir.Fd())
+	if err := unix.Renameat(fd, filepath.Base(f.Name()), fd, name); err != nil {
+		return err
+	}
+	return dir.Sync()
+}
+
+func writeMeta(dir *os.File, name string, meta localMeta) error {
+	f, err := tempFile(dir)
+	if err != nil {
+		return err
+	}
+	defer discardTemp(dir, f)
+	if err := json.NewEncoder(f).Encode(meta); err != nil {
+		return err
+	}
+	return publishFile(dir, f, name)
+}
+
+// meta.next is a durable commit record. If a process dies between the two
+// renames, the next holder finishes the publication before using either file.
+func finishCommit(dir *os.File) error {
+	fd := int(dir.Fd())
+	var stat unix.Stat_t
+	err := unix.Fstatat(fd, "meta.next", &stat, unix.AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := unix.Renameat(fd, "image.next", fd, "image.ext4"); err != nil && !errors.Is(err, unix.ENOENT) {
+		return err
+	}
+	if err := dir.Sync(); err != nil {
+		return err
+	}
+	if err := unix.Renameat(fd, "meta.next", fd, "meta.json"); err != nil {
+		return err
+	}
+	return dir.Sync()
+}
+
+func removeVolumeDir(parent, dir *os.File, name string) error {
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if err := unix.Unlinkat(int(dir.Fd()), e.Name(), 0); err != nil {
+			return err
+		}
+	}
+	if err := unix.Unlinkat(int(parent.Fd()), name, unix.AT_REMOVEDIR); err != nil {
+		return err
+	}
+	return parent.Sync()
+}
+
+func (d *LocalDriver) Provision(ctx context.Context, v Volume) error {
+	size, err := imageSize(v)
+	if err != nil {
+		return err
+	}
+	return d.withQuota(ctx, func(parent *os.File) (err error) {
+		fd := int(parent.Fd())
+		var st unix.Stat_t
+		if err := unix.Fstatat(fd, v.ID, &st, unix.AT_SYMLINK_NOFOLLOW); err == nil {
+			return ErrAlreadyExists
+		} else if !errors.Is(err, unix.ENOENT) {
+			return err
+		}
+		if limit := d.cfg.MaxTotalBytes; limit > 0 && size > limit-d.allocated {
+			return ErrQuotaExceeded
+		}
+		name := ".create-" + rand.Text()
+		if err := unix.Mkdirat(fd, name, 0700); err != nil {
+			return err
+		}
+		dir, err := openDirAt(parent, name, false)
+		if err != nil {
+			unix.Unlinkat(fd, name, unix.AT_REMOVEDIR)
+			return err
+		}
+		defer dir.Close()
+		d.allocated += size
+		defer func() {
+			if err != nil {
+				d.allocated -= size
+				err = errors.Join(err, removeVolumeDir(parent, dir, name))
+			}
+		}()
+		lock, err := openRegular(dir, "volume.lock", os.O_RDWR|os.O_CREATE|os.O_EXCL)
+		if err != nil {
+			return err
+		}
+		lock.Close()
+		f, err := tempFile(dir)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		if err := formatImage(ctx, f, size, d.cfg.SkipFormat, d.cfg.MkfsBinary); err != nil {
+			return err
+		}
+		hash, err := walkImage(ctx, f, size, mib, nil)
+		if err != nil {
+			return err
+		}
+		if err := publishFile(dir, f, "image.ext4"); err != nil {
+			return err
+		}
+		meta := localMeta{VolumeID: v.ID, SizeBytes: size, Filesystem: FilesystemExt4, Generation: 1, ImageSHA256: hash, UpdatedAt: time.Now().UTC()}
+		if err := writeMeta(dir, "meta.json", meta); err != nil {
+			return err
+		}
+		if err := unix.Renameat(fd, name, fd, v.ID); err != nil {
+			return err
+		}
+		name = v.ID
+		return parent.Sync()
+	})
+}
+
+func lockFile(dir *os.File, name string, nonblock bool) (*os.File, error) {
+	flags, op := os.O_RDWR, unix.LOCK_EX
+	if nonblock {
+		flags |= os.O_CREATE
+		op |= unix.LOCK_NB
+	}
+	f, err := openRegular(dir, name, flags)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(f.Fd()), op); err != nil {
+		f.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return nil, ErrVolumeBusy
+		}
+		return nil, err
+	}
+	return f, nil
+}
+
+func (d *LocalDriver) locked(ctx context.Context, id string, fn func(*os.File, localMeta) error) error {
+	dir, err := openHostDir(filepath.Join(d.volumes, id), false)
+	if errors.Is(err, os.ErrNotExist) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	lock, err := lockFile(dir, "volume.lock", false)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := finishCommit(dir); err != nil {
+		return err
+	}
+	m, err := readMeta(dir, id)
+	if err != nil {
+		return err
+	}
+	return fn(dir, m)
+}
+
+func fenceLockName(token uint64) string { return fmt.Sprintf("active-%d.lock", token) }
+
+func (d *LocalDriver) Stage(ctx context.Context, v Volume, token uint64, targetDir string) (*StagedVolume, error) {
+	target, err := stageDir(v.ID, token, targetDir)
+	if err != nil {
+		return nil, err
+	}
+	var staged *StagedVolume
+	err = d.locked(ctx, v.ID, func(dir *os.File, m localMeta) error {
+		if token < m.FenceToken {
+			return ErrStaleFenceToken
+		}
+		if v.SizeMiB != 0 && v.SizeMiB != m.SizeBytes/mib {
+			return ErrCorrupt
+		}
+		// Hold only this epoch's lock for the lifetime of the stage. A new
+		// epoch can preempt it without waiting for a paused writer to return.
+		active, err := lockFile(dir, fenceLockName(token), true)
+		if err != nil {
+			return err
+		}
+		staged, err = newStage(d, target, v.ID, token, m.SizeBytes)
+		if err != nil {
+			active.Close()
+			return err
+		}
+		staged.stage.lock = active
+		image, err := openRegular(dir, "image.ext4", os.O_RDONLY)
+		if err != nil {
+			return err
+		}
+		defer image.Close()
+		hash, err := cloneImage(ctx, staged.stage.file, image, m.SizeBytes)
+		if err != nil {
+			return err
+		}
+		if hash != m.ImageSHA256 {
+			return ErrCorrupt
+		}
+		if token > m.FenceToken {
+			old := m.FenceToken
+			m.FenceToken, m.UpdatedAt = token, time.Now().UTC()
+			if err := writeMeta(dir, "meta.json", m); err != nil {
+				return err
+			}
+			if old > 0 {
+				unix.Unlinkat(int(dir.Fd()), fenceLockName(old), 0)
+			}
+		}
+		staged.Generation, staged.ImageSHA256 = m.Generation, hash
+		return nil
+	})
+	if err != nil {
+		if staged != nil {
+			return nil, errors.Join(err, staged.Release())
+		}
+		target.Close()
+		return nil, err
+	}
+	return staged, nil
+}
+
+func (d *LocalDriver) SyncAndRelease(ctx context.Context, staged *StagedVolume) error {
+	return staged.consume(d, func(h *workingImage) error {
+		return d.locked(ctx, h.id, func(dir *os.File, m localMeta) error {
+			if m.FenceToken != h.token {
+				return ErrStaleFenceToken
+			}
+			if err := h.file.Sync(); err != nil {
+				return err
+			}
+			f, err := tempFile(dir)
+			if err != nil {
+				return err
+			}
+			defer discardTemp(dir, f)
+			m.ImageSHA256, err = cloneImage(ctx, f, h.file, m.SizeBytes)
+			if err != nil {
+				return err
+			}
+			if err := publishFile(dir, f, "image.next"); err != nil {
+				return err
+			}
+			m.Generation++
+			m.UpdatedAt = time.Now().UTC()
+			if err := writeMeta(dir, "meta.next", m); err != nil {
+				return err
+			}
+			return finishCommit(dir)
+		})
+	})
+}
+
+func (d *LocalDriver) AbortStage(_ context.Context, staged *StagedVolume) error {
+	return staged.Release()
+}
+
+func (d *LocalDriver) Delete(ctx context.Context, v Volume) error {
+	if err := ValidateVolumeID(v.ID); err != nil {
+		return err
+	}
+	return d.withQuota(ctx, func(parent *os.File) error {
+		err := d.locked(ctx, v.ID, func(dir *os.File, m localMeta) error {
+			if err := removeVolumeDir(parent, dir, v.ID); err != nil {
+				return err
+			}
+			d.allocated -= m.SizeBytes
+			return nil
+		})
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		return err
+	})
+}
