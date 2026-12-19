@@ -287,12 +287,12 @@ func healthyDoctorEnv(t *testing.T, initDir string) (doctorEnv, map[string]fileM
 
 	uid := uint32(os.Geteuid())
 	metas := map[string]fileMeta{
-		"/dev/kvm":                         {Exists: true, IsChar: true, Mode: 0666},
-		"/usr/local/bin/vmm-helper":        {Exists: true, IsReg: true, Mode: 0755, UID: 0},
-		"/etc/cellglen/vmm-helper.json":    {Exists: true, IsReg: true, Mode: 0644, UID: 0},
-		"/var/lib/cellglen-vmm":            {Exists: true, IsDir: true, Mode: 0711, UID: 0},
-		"/sys/fs/cgroup/cellglen-workload": {Exists: true, IsDir: true, Mode: 0755, UID: uid},
-		"/opt/cellglen/firecracker":        {Exists: true, IsReg: true, Mode: 0755, UID: 0},
+		"/dev/kvm":                            {Exists: true, IsChar: true, Mode: 0666},
+		"/usr/local/bin/vmm-helper":           {Exists: true, IsReg: true, Mode: 0755, UID: 0},
+		"/etc/cellglen/vmm-helper.json":       {Exists: true, IsReg: true, Mode: 0644, UID: 0},
+		"/var/lib/cellglen-vmm":               {Exists: true, IsDir: true, Mode: 0711, UID: 0},
+		"/sys/fs/cgroup/cellglen-workload":    {Exists: true, IsDir: true, Mode: 0755, UID: uid},
+		"/opt/cellglen/firecracker":           {Exists: true, IsReg: true, Mode: 0755, UID: 0},
 		"/opt/cellglen/vmlinux":               {Exists: true, IsReg: true, Mode: 0644, UID: 0},
 		"/usr/local/share/cellglen/envd":      {Exists: true, IsReg: true, Mode: 0755, UID: 0},
 		firecracker.DefaultHelperDaemonSocket: {Exists: true, IsSock: true, Mode: 0660, UID: 0},
@@ -1011,7 +1011,7 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 
 	// 4h. Non-root-owned or group-writable vmm-helper binary is hard-refused before writing sudoers!
 	for _, tc := range []struct {
-		name  string
+		name    string
 		breakFn func(*fakeHostFS)
 	}{
 		{"non-root-helper", func(f *fakeHostFS) {

@@ -288,6 +288,28 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 	if mode == "jsonl" {
 		return emit(nil, 0, "unsupported_output", 2)
 	}
+	if a[0] == "volumes" {
+		command = "volumes"
+		if len(a) > 1 {
+			command += " " + a[1]
+		}
+		if mode == "raw" {
+			return emitHint(nil, 0, "unsupported_output", "volumes supports -o table or -o json", 2)
+		}
+		method, path, body, err := volumeRequest(a[1:])
+		if err == errUnsupported {
+			return emit(nil, 0, "unsupported_command", 7)
+		}
+		if err != nil {
+			return emitHint(nil, 0, "invalid_arguments", errorHint(err), 2)
+		}
+		p, err := loadProfile(gf.config, gf.profile)
+		if err != nil {
+			return emitHint(nil, 0, "invalid_profile", errorHint(err), 2)
+		}
+		data, _, status, code, hint, exit := doManagementJSON(ctx, p, method, path, body)
+		return emitHint(data, status, code, hint, exit)
+	}
 	if a[0] == "secret" {
 		return runSecret(ctx, a[1:], input, func() (profile, error) { return loadProfile(gf.config, gf.profile) }, mode, out, diag)
 	}

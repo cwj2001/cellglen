@@ -26,6 +26,8 @@ func (s *sandboxGateway) wakeableDataTarget(node *executionNode) datagateway.Dat
 	return wakeDataTarget{s: s, node: node}
 }
 
+func (w wakeDataTarget) TCPRouteContext() context.Context { return w.node.routeCtx }
+
 func (w wakeDataTarget) DataTarget(ctx context.Context, id, token string, guestPort int) (url.URL, http.RoundTripper, error) {
 	// A remote client returns a relay transport immediately. Only the node
 	// admitting the stream can wake it; never replay an HTTP request or body.

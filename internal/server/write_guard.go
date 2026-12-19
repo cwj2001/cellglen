@@ -41,14 +41,14 @@ func (e *WriteCapacityExceededError) RetryAfterSeconds() int {
 // WriteGuardConfig uses defaults for zero fields, except MaxStoreWriteLatency:
 // zero disables latency shedding while retaining latency measurements.
 type WriteGuardConfig struct {
-	MaxConcurrentWrites  int
-	WritesPerSecond      float64
-	Burst                int
-	MaxStoreWriteLatency time.Duration
-	LatencyWindowSize    int
-	MinLatencySamples    int
-	LatencyOpenDuration  time.Duration
-	Now                  func() time.Time
+	MaxConcurrentWrites  int              `json:"maxConcurrentWrites,omitempty"`
+	WritesPerSecond      float64          `json:"writesPerSecond,omitempty"`
+	Burst                int              `json:"burst,omitempty"`
+	MaxStoreWriteLatency time.Duration    `json:"maxStoreWriteLatency,omitempty"`
+	LatencyWindowSize    int              `json:"latencyWindowSize,omitempty"`
+	MinLatencySamples    int              `json:"minLatencySamples,omitempty"`
+	LatencyOpenDuration  time.Duration    `json:"latencyOpenDuration,omitempty"`
+	Now                  func() time.Time `json:"-"`
 }
 
 type WriteGuardMetrics struct {

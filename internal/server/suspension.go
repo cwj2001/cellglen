@@ -55,7 +55,10 @@ func (s *sandboxGateway) resume(w http.ResponseWriter, r *http.Request) {
 		reject(w, 400, "resume requires a stable operationID")
 		return
 	}
+	w, r, trace := s.traceRequest(w, r, "resume")
+	resolve := trace.Start("resume", "owner")
 	node, err := s.router.resolve(r.PathValue("id"))
+	resolve.End()
 	if err != nil {
 		s.instanceError(w, err)
 		return
@@ -65,7 +68,9 @@ func (s *sandboxGateway) resume(w http.ResponseWriter, r *http.Request) {
 		s.instanceError(w, nodeagent.ErrConflict)
 		return
 	}
+	call := trace.Start("resume", "node_resume")
 	instance, err := service.Resume(r.Context(), r.PathValue("id"), request.OperationID)
+	call.End()
 	if err != nil {
 		s.instanceError(w, err)
 		return

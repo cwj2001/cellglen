@@ -12,11 +12,13 @@ const burstFullScaleBps = 10000
 
 // BurstPressureConfig sets independent thresholds for outstanding and recent creates.
 type BurstPressureConfig struct {
-	SoftInFlight, HardInFlight     int
-	MaxPenaltyBps                  uint64
-	RateHalfLife                   time.Duration
-	SoftRatePerSec, HardRatePerSec float64
-	IdleEvictAfter                 time.Duration
+	SoftInFlight   int           `json:"softInFlight,omitempty"`
+	HardInFlight   int           `json:"hardInFlight,omitempty"`
+	MaxPenaltyBps  uint64        `json:"maxPenaltyBps,omitempty"`
+	RateHalfLife   time.Duration `json:"rateHalfLife,omitempty"`
+	SoftRatePerSec float64       `json:"softRatePerSec,omitempty"`
+	HardRatePerSec float64       `json:"hardRatePerSec,omitempty"`
+	IdleEvictAfter time.Duration `json:"idleEvictAfter,omitempty"`
 }
 
 func DefaultBurstPressureConfig() BurstPressureConfig {

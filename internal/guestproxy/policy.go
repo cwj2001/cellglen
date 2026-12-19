@@ -25,12 +25,16 @@ type Request struct {
 	SignedFile *SignedFileAuth
 	WebSocket  bool
 	PublicApp  bool
+	tcp        *tcpBinding
 }
 
 // TargetSelection recovers the authentication mode pinned by the gateway.
 // A supplied token never falls back to a signed file or public app grant.
 func TargetSelection(ctx context.Context, id, token string, guestPort int) Request {
 	selected := Request{ID: id, Token: token, GuestPort: guestPort}
+	if s, ok := ctx.Value(streamIOKey{}).(*streamIO); ok {
+		selected.tcp = s.tcp
+	}
 	if token == "" {
 		if auth, ok := SignedFileAuthFromContext(ctx); ok {
 			selected.SignedFile = &auth
@@ -57,11 +61,15 @@ func (r *Request) CheckAccess(i *core.Instance, publicAppPorts []int) *Error {
 	case r.PublicApp && r.GuestPort != core.EnvdPort:
 		_, authorized = slices.BinarySearch(publicAppPorts, r.GuestPort)
 	}
-	if !authorized {
+	if !authorized || r.tcp != nil && r.Token == "" {
 		return invalidCredentials()
 	}
 	if !i.HasGuestPort(r.GuestPort) {
 		return &Error{http.StatusForbidden, "sandbox port is not exposed"}
+	}
+	if r.tcp != nil {
+		// The execution mapping establishes a route, not a TCP grant.
+		return r.tcp.authorize(i, r.GuestPort)
 	}
 	return nil
 }
@@ -154,6 +162,15 @@ func InspectValidated(r *http.Request, escapedPath string) (ValidatedRequest, *E
 }
 
 func InspectWithOptions(r *http.Request, escapedPath string, opts InspectOptions) (Request, *Error) {
+	if IsTCPTunnelUpgrade(r) {
+		// The pinned data client strips all private headers before installing
+		// its selectors. Restore only the version already checked at ingress.
+		if s, ok := r.Context().Value(streamIOKey{}).(*streamIO); ok && s.tcp != nil {
+			r.Header.Set(HeaderTCPTunnelVersion, TCPTunnelProtocolVersion)
+		}
+		v, err := InspectTCPTunnel(r, opts.SandboxDomain)
+		return v.Request(), err
+	}
 	v, err := InspectValidatedWithOptions(r, escapedPath, opts)
 	return v.Request(), err
 }
@@ -187,6 +204,12 @@ func InspectWithTarget(r *http.Request, id, token string, guestPort int, escaped
 }
 
 func InspectWithTargetOptions(r *http.Request, id, token string, guestPort int, escapedPath string, opts InspectOptions) (Request, *Error) {
+	if s, ok := r.Context().Value(streamIOKey{}).(*streamIO); ok && s.tcp != nil {
+		// Only the local transport knows the resolved guest origin. It checks
+		// this address again under the same lock as lease registration.
+		s.tcp.target = r.URL
+		return Request{ID: id, Token: token, GuestPort: guestPort, tcp: s.tcp}, nil
+	}
 	_, hasToken := r.Header["X-Access-Token"]
 	return inspect(r, Request{ID: id, Token: token, GuestPort: guestPort}, escapedPath, opts, hasToken)
 }

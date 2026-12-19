@@ -16,18 +16,14 @@ func (s *sandboxGateway) resolveDataTarget(id string) (datagateway.DataTarget, e
 }
 
 func (s *sandboxGateway) isDataRequest(r *http.Request) bool {
-	return guestproxy.HasSelection(r) || guestproxy.HasHostSelection(r, s.cfg.SandboxDomain)
+	return guestproxy.HasSelection(r) || guestproxy.HasHostSelection(r, s.cfg.SandboxDomain) || guestproxy.IsTCPTunnelUpgrade(r)
 }
 
 func (s *sandboxGateway) initDataHandler() *datagateway.Handler {
-	var h datagateway.Handler
-	if s.cfg.SandboxDomain != "" || len(s.cfg.PublicAppPorts) != 0 {
-		h = datagateway.NewHandlerWithOptions(s.resolveDataTarget, datagateway.HandlerOptions{
-			SandboxDomain: s.cfg.SandboxDomain, PublicAppPorts: s.cfg.PublicAppPorts,
-		})
-	} else {
-		h = datagateway.NewHandler(s.resolveDataTarget)
-	}
+	h := datagateway.NewHandlerWithOptions(s.resolveDataTarget, datagateway.HandlerOptions{
+		SandboxDomain: s.cfg.SandboxDomain, PublicAppPorts: s.cfg.PublicAppPorts,
+		MaxConcurrentTCPTunnels: s.cfg.MaxConcurrentTCPTunnels,
+	})
 	if s.dataHandler.CompareAndSwap(nil, &h) {
 		return &h
 	}

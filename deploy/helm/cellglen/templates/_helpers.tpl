@@ -196,6 +196,17 @@ Render strict server.Config JSON for controller.json (internal/server/config.go)
 {{- if $cfg.placementProfile -}}
   {{- $_ := set $out "placementProfile" $cfg.placementProfile -}}
 {{- end -}}
+{{- if $cfg.nodeLabels -}}
+  {{- $_ := set $out "nodeLabels" $cfg.nodeLabels -}}
+{{- end -}}
+{{- range $key := list "burstPressure" "writeGuard" "nodeFailover" -}}
+  {{- if kindIs "map" (index $cfg $key) -}}
+    {{- $_ := set $out $key (index $cfg $key) -}}
+  {{- end -}}
+{{- end -}}
+{{- if $cfg.phaseTrace -}}
+  {{- $_ := set $out "phaseTrace" true -}}
+{{- end -}}
 {{- $sandboxDomain := default .Values.cluster.sandboxDomain $cfg.sandboxDomain -}}
 {{- if $sandboxDomain -}}
   {{- $_ := set $out "sandboxDomain" $sandboxDomain -}}

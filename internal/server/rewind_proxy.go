@@ -1,0 +1,175 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
+)
+
+// A request owns its proxy: the list interface has no context parameter, and
+// all three operations must use the exact node authorized for this request.
+type rewindProxy struct {
+	gateway *sandboxGateway
+	node    *executionNode
+	ctx     context.Context
+}
+
+func (s *sandboxGateway) registerRewindRoutes(mux *http.ServeMux) {
+	wrap := func(handler func(*RewindAPI, http.ResponseWriter, *http.Request)) http.HandlerFunc {
+		return s.api(func(w http.ResponseWriter, r *http.Request) {
+			proxy := &rewindProxy{gateway: s, ctx: r.Context()}
+			api := NewRewindAPI(proxy, proxy, WithRewindOptionalContentType())
+			api.management = true
+			handler(api, w, r)
+		})
+	}
+	registerRewindHandlers(mux, wrap((*RewindAPI).CreateStepCheckpoint), wrap((*RewindAPI).ListStepCheckpoints), wrap((*RewindAPI).RewindSandbox))
+}
+
+func (p *rewindProxy) AuthorizeSandbox(r *http.Request, id string) (nodeagent.SandboxIdentity, error) {
+	i, err := p.gateway.owned(r.Context(), id)
+	if err != nil {
+		var execution *nodeagent.Error
+		if errors.Is(err, nodeagent.ErrNotFound) || errors.Is(err, nodeagent.ErrDenied) || errors.As(err, &execution) && execution.Code == "expired" {
+			err = ErrRewindSandboxNotFound
+		}
+		return nodeagent.SandboxIdentity{}, err
+	}
+	n, err := p.gateway.router.resolve(id)
+	if err != nil || i.ID != id || i.Owner != n.info.Owner || i.State != "running" || !i.ExpiresAt.After(time.Now()) {
+		return nodeagent.SandboxIdentity{}, ErrRewindSandboxNotFound
+	}
+	p.node = n
+	return nodeagent.SandboxIdentity{SandboxID: id, AccessToken: i.AccessToken, EnvdPort: core.EnvdPort, TemplateID: i.TemplateID, LeaseDeadline: i.ExpiresAt}, nil
+}
+
+// The command client exposes neither an arbitrary HTTP method nor its private
+// transport. Use the same pinned mTLS role and execution headers, no redirects.
+func (p *rewindProxy) call(ctx context.Context, id, action string, body any, want int, out any) error {
+	n, cfg := p.node, &p.gateway.cfg
+	if n.config.Address == "" || cfg.TLS == nil {
+		return nodeagent.ErrRewindBackendUnavailable
+	}
+	tc, err := nodeagent.ClientTLS(*cfg.TLS, cfg.ControllerIdentity)
+	if err != nil {
+		return err
+	}
+	owner := n.info.Owner
+	tc.VerifyConnection = func(state tls.ConnectionState) error {
+		if len(state.VerifiedChains) == 0 || state.PeerCertificates[0].Subject.CommonName != owner.NodeID {
+			return nodeagent.ErrRewindBackendUnavailable
+		}
+		return nil
+	}
+	method := http.MethodGet
+	var reader io.Reader
+	if body != nil {
+		method = http.MethodPost
+		data, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		reader = bytes.NewReader(data)
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.Worker.OperationTimeoutSeconds)*time.Second)
+	defer cancel()
+	endpoint := strings.TrimSuffix(n.config.Address, "/") + "/v1/sandboxes/" + id + "/" + action
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
+	if err != nil {
+		return err
+	}
+	req.Header.Set(nodeagent.HeaderClusterID, cfg.ClusterID)
+	req.Header.Set(nodeagent.HeaderNodeID, owner.NodeID)
+	req.Header.Set(nodeagent.HeaderIncarnation, owner.Incarnation)
+	req.Header.Set(nodeagent.HeaderGeneration, strconv.FormatUint(owner.Generation, 10))
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	transport := &http.Transport{TLSClientConfig: tc, DisableKeepAlives: true}
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case 400:
+		return nodeagent.ErrInvalidStepName
+	case 404:
+		return nodeagent.ErrStepNotFound
+	case 409:
+		return nodeagent.ErrStepExists
+	case want:
+		limited := &io.LimitedReader{R: resp.Body, N: (2 << 20) + 1}
+		dec := json.NewDecoder(limited)
+		if dec.Decode(out) == nil && dec.Decode(new(any)) == io.EOF && limited.N > 0 {
+			return nil
+		}
+	}
+	return nodeagent.ErrRewindBackendUnavailable
+}
+
+func (step rewindCheckpointResponse) checkpoint() nodeagent.StepCheckpoint {
+	return nodeagent.StepCheckpoint{
+		Name: step.Name, SandboxID: step.SandboxID, CreatedAt: step.CreatedAt,
+		Sequence: step.Sequence, Active: step.Active, Artifact: nodeagent.StepArtifact{Ref: step.ArtifactRef}, EvictedSteps: step.EvictedSteps,
+	}
+}
+
+func (p *rewindProxy) CaptureStep(ctx context.Context, req nodeagent.CaptureStepRequest) (nodeagent.StepCheckpoint, error) {
+	var step rewindCheckpointResponse
+	body := map[string]any{"step": req.Step, "overwrite": req.Overwrite}
+	if err := p.call(ctx, req.Identity.SandboxID, "checkpoints/step", body, 201, &step); err != nil {
+		return nodeagent.StepCheckpoint{}, err
+	}
+	if step.SandboxID != req.Identity.SandboxID || step.Name != req.Step {
+		return nodeagent.StepCheckpoint{}, nodeagent.ErrRewindIdentityMismatch
+	}
+	return step.checkpoint(), nil
+}
+
+func (p *rewindProxy) ListStepsWithGeneration(id string) ([]nodeagent.StepCheckpoint, uint64, error) {
+	var result struct {
+		SandboxID  string
+		Generation uint64
+		Steps      []rewindCheckpointResponse
+	}
+	if err := p.call(p.ctx, id, "checkpoints/steps", nil, 200, &result); err != nil {
+		return nil, 0, err
+	}
+	if result.SandboxID != id {
+		return nil, 0, nodeagent.ErrRewindIdentityMismatch
+	}
+	steps := make([]nodeagent.StepCheckpoint, len(result.Steps))
+	for i, step := range result.Steps {
+		if step.SandboxID != id {
+			return nil, 0, nodeagent.ErrRewindIdentityMismatch
+		}
+		steps[i] = step.checkpoint()
+	}
+	return steps, result.Generation, nil
+}
+
+func (p *rewindProxy) Rewind(ctx context.Context, req nodeagent.RewindRequest) (nodeagent.RewindResult, error) {
+	var result struct {
+		SandboxID string
+		nodeagent.RewindResult
+	}
+	if err := p.call(ctx, req.Identity.SandboxID, "rewind", map[string]string{"step": req.Step}, 200, &result); err != nil {
+		return nodeagent.RewindResult{}, err
+	}
+	if result.SandboxID != req.Identity.SandboxID || result.Step != req.Step || !result.IdentityPreserved {
+		return nodeagent.RewindResult{}, nodeagent.ErrRewindIdentityMismatch
+	}
+	result.Identity = req.Identity
+	return result.RewindResult, nil
+}

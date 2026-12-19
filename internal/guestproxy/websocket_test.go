@@ -2,8 +2,8 @@ package guestproxy
 
 import (
 	"bufio"
-	"encoding/base64"
 	"context"
+	"encoding/base64"
 	"errors"
 	"io"
 	"net"

@@ -6,6 +6,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/phasetrace"
 )
 
 const lifetimeOperationHeader = "X-CellGlen-Operation-ID"
@@ -113,21 +114,26 @@ func (s *sandboxGateway) connect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	w, r, trace := s.traceRequest(w, r, "connect")
+	resolve := trace.Start("connect", "owner")
 	node, err := s.router.resolve(id)
+	resolve.End()
 	if err != nil {
 		s.instanceError(w, err)
 		return
 	}
 	// Check current state first so suspended sandboxes auto-resume per E2B v2.55.0
 	// (returning 201 Created), while running sandboxes retain the exact 200 OK path.
+	lookup := trace.Start("connect", "instance")
+	instance, err := node.service.Instance(r.Context(), id)
+	lookup.End()
+	if err == nil && (instance.State == "paused" || instance.State == "hibernated" || instance.State == "remote-hibernated") {
+		s.autoResumeConnect(w, r, node, id, request.Timeout, trace)
+		return
+	}
 	if request.Timeout == nil {
-		instance, err := node.service.Instance(r.Context(), id)
 		if err != nil {
 			s.instanceError(w, err)
-			return
-		}
-		if instance.State == "paused" || instance.State == "hibernated" || instance.State == "remote-hibernated" {
-			s.autoResumeConnect(w, r, node, id, nil)
 			return
 		}
 		if instance.State != "running" {
@@ -137,16 +143,13 @@ func (s *sandboxGateway) connect(w http.ResponseWriter, r *http.Request) {
 		s.writeDescriptor(w, http.StatusOK, instance, false, "")
 		return
 	}
-	// When timeout is provided, check whether the sandbox is currently suspended.
-	if current, err := node.service.Instance(r.Context(), id); err == nil && (current.State == "paused" || current.State == "hibernated" || current.State == "remote-hibernated") {
-		s.autoResumeConnect(w, r, node, id, request.Timeout)
-		return
-	}
 	operation, ok := lifetimeOperation(w, r, node)
 	if !ok {
 		return
 	}
+	update := trace.Start("connect", "extend")
 	_, err = node.service.SetTimeout(r.Context(), nodeagent.TimeoutRequest{ID: id, OperationID: operation, TimeoutSeconds: *request.Timeout, ExtendOnly: true})
+	update.End()
 	if err != nil {
 		s.operationError(w, err, "lifetime update failed")
 		return
@@ -155,7 +158,7 @@ func (s *sandboxGateway) connect(w http.ResponseWriter, r *http.Request) {
 	// lease has since expired or current readiness/custody cannot provide a
 	// connection. Never undo or resubmit the update because this read fails.
 	w.Header().Set(lifetimeOutcomeHeader, "succeeded")
-	instance, err := node.service.Instance(r.Context(), id)
+	instance, err = node.service.Instance(r.Context(), id)
 	if err != nil {
 		s.operationError(w, err, "lifetime update succeeded; current connection unavailable")
 		return
@@ -167,7 +170,7 @@ func (s *sandboxGateway) connect(w http.ResponseWriter, r *http.Request) {
 	s.writeDescriptor(w, http.StatusOK, instance, false, "lifetimeSet:"+operation)
 }
 
-func (s *sandboxGateway) autoResumeConnect(w http.ResponseWriter, r *http.Request, node *executionNode, id string, timeout *int) {
+func (s *sandboxGateway) autoResumeConnect(w http.ResponseWriter, r *http.Request, node *executionNode, id string, timeout *int, trace *phasetrace.Recorder) {
 	service, ok := node.service.(nodeagent.SuspensionService)
 	if !ok {
 		s.instanceError(w, nodeagent.ErrConflict)
@@ -177,7 +180,9 @@ func (s *sandboxGateway) autoResumeConnect(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
+	call := trace.Start("connect", "node_resume")
 	resumed, err := service.Resume(r.Context(), id, operation)
+	call.End()
 	if err != nil {
 		s.instanceError(w, err)
 		return

@@ -17,6 +17,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/phasetrace"
 )
 
 type volumeMount struct {
@@ -316,7 +317,7 @@ func (s *sandboxGateway) e2bDeleteTemplateOrSnapshot(w http.ResponseWriter, r *h
 }
 
 // restoreFromE2BCreate handles E2B Sandbox.create(snapshotId) on both create routes.
-func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Request, snapshotID string, request createRequest) {
+func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Request, snapshotID string, request createRequest, trace *phasetrace.Recorder) {
 	if len(request.IAM) > 0 || len(request.MCP) > 0 || len(request.AutoPauseMemory) > 0 || autoResumeUnsupported(request.AutoResume) {
 		reject(w, 400, "IAM, MCP and pause/resume overrides are not supported")
 		return
@@ -335,9 +336,17 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 		reject(w, 400, err.Error())
 		return
 	}
+	selection := trace.Start(phasetrace.CategoryCreate, "placement")
 	node, err := s.router.resolve(snapshotID)
+	selection.End()
 	if err != nil {
 		s.instanceError(w, err)
+		return
+	}
+	// A snapshot has exactly one possible owner. Never move it to satisfy
+	// a selector, or silently ignore a hard constraint.
+	if request.nodeSelector != nil && !request.nodeSelector.Matches(s.cfg.NodeLabels[node.config.ID]) {
+		s.creationError(w, ErrNoMatchingLabelNode)
 		return
 	}
 	command, err := s.requestFor(node, seconds)
@@ -361,7 +370,16 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 		defer egressbroker.ClearDynamicRoutes(dynCreds)
 		command.DynamicCredentials = egressbroker.CloneDynamicRoutes(dynCreds)
 	}
+	var release func()
+	if s.router.burst != nil {
+		release = s.router.burst.Acquire(node.config.ID, time.Now())
+	}
+	call := trace.Start(phasetrace.CategoryCreate, "node_restore")
 	instance, err := node.service.RestoreSandbox(r.Context(), snapshotID, command)
+	call.End()
+	if release != nil {
+		release()
+	}
 	egressbroker.ClearDynamicRoutes(command.DynamicCredentials)
 	command.DynamicCredentials = nil
 	if err != nil {

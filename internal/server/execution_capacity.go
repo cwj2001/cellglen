@@ -43,6 +43,7 @@ type placementStorage struct {
 
 type capacityRequest struct {
 	templateID string
+	labels     labelScores
 	profile    imagespec.Profile
 	storage    placementStorage
 	sampled    bool
@@ -160,8 +161,29 @@ func (d *executionRouter) acceptPlacement(n *executionNode, info nodeagent.NodeI
 func (d *executionRouter) drawCapacity(r *capacityRequest, view *placementView, mask uint64, limit int) {
 	mask &^= r.ownerMask
 	for mask != 0 && limit > 0 && r.count < placementCandidates {
+		draw := mask
+		if r.labels != nil {
+			// Filter before the four-owner bound. Rotate ties within the
+			// highest remaining preference tier, including during recovery.
+			draw = 0
+			best := -1
+			for left := mask; left != 0; left &= left - 1 {
+				i := bits.TrailingZeros64(left)
+				score, ok := r.labels[d.placementOwners[i]]
+				if !ok || score < best {
+					continue
+				}
+				if score > best {
+					best, draw = score, 0
+				}
+				draw |= 1 << i
+			}
+			if draw == 0 {
+				return
+			}
+		}
 		offset := int(view.next & 63)
-		ordinal := (bits.TrailingZeros64(bits.RotateLeft64(mask, -offset)) + offset) & 63
+		ordinal := (bits.TrailingZeros64(bits.RotateLeft64(draw, -offset)) + offset) & 63
 		bit := uint64(1) << ordinal
 		view.next = uint64((ordinal + 1) & 63)
 		r.nodes[r.count] = d.placementOwners[ordinal]
@@ -241,6 +263,7 @@ func saturatingAddInt64(a, b int64) int64 {
 
 type capacityRank struct {
 	node                  *executionNode
+	labelPreference       int
 	demand                selectionDemand
 	pressure              uint64
 	effectivePressure     uint64
@@ -343,7 +366,8 @@ func (d *executionRouter) rankCapacity(n *executionNode, r *capacityRequest, now
 		node:                  n,
 		demand:                selectionDemand{cpuMilli: cpu, memoryBytes: ram, diskBytes: diskBytes, inodes: inodes},
 		pressure:              pressure,
-		effectivePressure:     effectivePressure,
+		effectivePressure:     d.nodePressure(n, effectivePressure, now),
+		labelPreference:       r.labels[n],
 		startupSlots:          uint64(max(1, *v.CapacityCPUMilli/max(1, cpu))),
 		preferred:             pressure <= 8000 && *v.Waiting == 0 && n.outstanding < preferredLocalOutstanding,
 		immediateCPU:          immediateCPU,
@@ -352,6 +376,9 @@ func (d *executionRouter) rankCapacity(n *executionNode, r *capacityRequest, now
 	}, true
 }
 func betterCapacity(a, b capacityRank) bool {
+	if a.labelPreference != b.labelPreference {
+		return a.labelPreference > b.labelPreference
+	}
 	// Avoid queue latency first: a node that can start now beats any node that
 	// would only queue, regardless of its pressure tier.
 	if a.immediateCPU != b.immediateCPU {

@@ -1,8 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
+
 	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
 )
 
 func decodeEgressFields(fields map[string]json.RawMessage) (egress.Request, error) {
@@ -20,13 +23,33 @@ func decodeEgressFields(fields map[string]json.RawMessage) (egress.Request, erro
 }
 
 func (r *createRequest) UnmarshalJSON(data []byte) error {
-	fields, err := createIntentObject(data, "templateID", "storageBindingID", "storageMode", "volumeMounts", "metadata", "envVars", "timeout", "allow_internet_access", "network", "egress", "iam", "mcp", "autoPause", "autoPauseMemory", "autoResume")
+	fields, err := createIntentObject(data, "templateID", "storageBindingID", "storageMode", "volumeMounts", "tcpPorts", "metadata", "envVars", "timeout", "allow_internet_access", "network", "egress", "iam", "mcp", "autoPause", "autoPauseMemory", "autoResume", "nodeSelector")
 	if err != nil {
 		return err
 	}
 	type value createRequest
 	var decoded value
 	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	if raw, ok := fields["nodeSelector"]; ok {
+		// Never turn a misspelled hard constraint into unrestricted placement.
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&decoded.nodeSelector); err != nil {
+			return err
+		}
+		if decoded.nodeSelector != nil {
+			if err := ValidateLabelSelector(*decoded.nodeSelector); err != nil {
+				return err
+			}
+			if decoded.nodeSelector.IsEmpty() {
+				decoded.nodeSelector = nil
+			}
+		}
+	}
+	decoded.TCPPorts, err = guestproxy.NormalizeTCPPorts(decoded.TCPPorts)
+	if err != nil {
 		return err
 	}
 	egressFields := fields

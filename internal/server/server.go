@@ -28,6 +28,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/phasetrace"
 	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"golang.org/x/sync/singleflight"
@@ -56,6 +57,7 @@ type sandboxGateway struct {
 	wakeGroup        singleflight.Group
 	wakeBaseCtx      context.Context
 	prewarms         prewarmTracker
+	writeGuard       *WriteGuard
 }
 type Server struct {
 	*sandboxGateway
@@ -65,9 +67,12 @@ type Server struct {
 	observeDone       chan struct{}
 	policyPublication *store.ConfigurationPublication
 	policyDone        chan struct{}
+	failover          *NodeFailoverController
+	failoverDone      chan struct{}
 	handler           http.Handler
 	closeOnce         sync.Once
 	diagnosticSlots   chan struct{}
+	volumes           *volumeAPI
 }
 
 func New(ctx context.Context, cfg Config) (*Server, error) {
@@ -85,6 +90,18 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		}
 	}
 	s := &Server{sandboxGateway: &sandboxGateway{cfg: cfg, bindings: make(map[string]core.Storage, len(cfg.StorageBindings))}, observeDone: make(chan struct{})}
+	if cfg.WriteGuard != nil {
+		s.writeGuard, err = NewWriteGuard(*cfg.WriteGuard)
+		if err != nil {
+			return nil, fmt.Errorf("writeGuard: %w", err)
+		}
+	}
+	if cfg.NodeFailover != nil {
+		s.failover, err = s.newNodeFailover(*cfg.NodeFailover)
+		if err != nil {
+			return nil, err
+		}
+	}
 	s.initDataHandler()
 	if cfg.CheckpointStore != nil {
 		s.checkpoints, err = checkpointstore.Open(*cfg.CheckpointStore)
@@ -117,11 +134,17 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		s.policy.Close()
 		return nil, err
 	}
-	if err = s.configureExecution(ctx); err == nil && cfg.TemplateBuild != nil && cfg.TemplateBuild.Enabled {
+	if err = s.configureExecution(ctx); err == nil {
+		s.volumes, err = openVolumes(ctx, &cfg)
+	}
+	if err == nil && cfg.TemplateBuild != nil && cfg.TemplateBuild.Enabled {
 		s.templateBuilds, err = templatebuild.NewManager(*cfg.TemplateBuild, s.policy.db, s.syncTemplateToCluster, s.removeTemplateFromCluster)
 	}
 	if err != nil {
 		s.closeExecution()
+		if s.volumes != nil {
+			_ = s.volumes.store.Close()
+		}
 		_ = s.secrets.Close()
 		s.policy.Close()
 		return nil, err
@@ -132,19 +155,22 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	s.handler = s.routes()
 	go s.observeNodes(loopCtx)
 	s.startPolicyReconciliation(loopCtx)
+	s.startNodeFailover(loopCtx)
 	return s, nil
 }
 
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v2/sandboxes", s.api(s.create))
-	mux.HandleFunc("POST /sandboxes", s.api(s.create))
-	mux.HandleFunc("POST /v1/create-intents", s.api(s.postCreateIntent))
+	create := s.writeAPI(s.create)
+	mux.HandleFunc("POST /v2/sandboxes", create)
+	mux.HandleFunc("POST /sandboxes", create)
+	mux.HandleFunc("POST /v1/create-intents", s.writeAPI(s.postCreateIntent))
 	mux.HandleFunc("GET /v1/create-intents/{descriptor}", s.api(s.getCreateIntent))
 	mux.HandleFunc("POST /v2/sandboxes/{id}/connect", s.api(s.connect))
 	mux.HandleFunc("POST /v2/sandboxes/{id}/prewarm", s.managementInput(s.prewarm))
 	mux.HandleFunc("POST /sandboxes/{id}/timeout", s.api(s.setTimeout))
 	mux.HandleFunc("GET /sandboxes/{id}", s.api(s.info))
+	mux.HandleFunc("GET /sandboxes/metrics", s.api(s.e2bBatchMetrics))
 	mux.HandleFunc("GET /sandboxes/{id}/metrics", s.api(s.e2bMetrics))
 	mux.HandleFunc("POST /sandboxes/{id}/pause", s.api(s.e2bPause))
 	mux.HandleFunc("POST /sandboxes/{id}/snapshots", s.api(s.e2bCreateSnapshot))
@@ -155,11 +181,11 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /templates/aliases/{alias}", s.api(s.e2bTemplateAlias))
 	mux.HandleFunc("DELETE /templates/{templateID}", s.api(s.e2bDeleteTemplateOrSnapshot))
 	mux.HandleFunc("PUT /sandboxes/{id}/network", s.api(s.e2bUpdateNetwork))
-	mux.HandleFunc("POST /secrets", s.api(s.e2bCreateSecret))
+	mux.HandleFunc("POST /secrets", s.writeAPI(s.e2bCreateSecret))
 	mux.HandleFunc("GET /secrets", s.api(s.e2bListSecrets))
 	mux.HandleFunc("GET /secrets/{secretID}", s.api(s.e2bGetSecret))
-	mux.HandleFunc("POST /secrets/{secretID}", s.api(s.e2bUpdateSecret))
-	mux.HandleFunc("DELETE /secrets/{secretID}", s.api(s.e2bDeleteSecret))
+	mux.HandleFunc("POST /secrets/{secretID}", s.writeAPI(s.e2bUpdateSecret))
+	mux.HandleFunc("DELETE /secrets/{secretID}", s.writeAPI(s.e2bDeleteSecret))
 	mux.HandleFunc("DELETE /sandboxes/{id}", s.api(s.kill))
 	mux.HandleFunc("GET /v2/sandboxes", s.api(s.list))
 	mux.HandleFunc("GET /v1/templates", s.api(s.templates))
@@ -170,6 +196,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/sandboxes/{id}/suspend", s.api(s.suspend))
 	mux.HandleFunc("POST /v1/sandboxes/{id}/resume", s.api(s.resume))
 	s.registerCheckpointRoutes(mux)
+	s.registerRewindRoutes(mux)
+	s.registerVolumeRoutes(mux)
 	s.registerDiagnosticRoutes(mux)
 	mux.HandleFunc("POST /v1/sandboxes/{id}/storage/refresh", s.api(s.refreshStorage))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
@@ -185,14 +213,13 @@ func (s *Server) routes() http.Handler {
 	for _, unimpl := range []string{
 		"/volumes", "/volumes/", "/volumecontent/",
 		"/teams", "/teams/",
-		"GET /sandboxes/metrics",
 		"GET /sandboxes/{id}/logs", "GET /v2/sandboxes/{id}/logs",
 	} {
 		mux.HandleFunc(unimpl, s.api(s.notImplemented))
 	}
 	mux.HandleFunc("/", s.unmatched)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.isDataRequest(r) && !s.isPrewarmRequest(r) {
+		if s.isDataRequest(r) && (!s.isPrewarmRequest(r) || guestproxy.IsTCPTunnelUpgrade(r)) {
 			s.proxy(w, r)
 			return
 		}
@@ -205,6 +232,9 @@ func (s *Server) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
 		s.cancel()
+		if s.failoverDone != nil {
+			<-s.failoverDone
+		}
 		s.prewarms.close()
 		if s.templateBuilds != nil {
 			err = s.templateBuilds.Close()
@@ -216,6 +246,9 @@ func (s *Server) Close() error {
 		s.closeExecution()
 		if s.secrets != nil {
 			_ = s.secrets.Close()
+		}
+		if s.volumes != nil {
+			err = errors.Join(err, s.volumes.store.Close())
 		}
 		err = errors.Join(err, s.policy.Close())
 	})
@@ -273,6 +306,14 @@ func (s *sandboxGateway) api(next http.HandlerFunc) http.HandlerFunc {
 		s.managementInput(next)(w, r)
 	}
 }
+
+func (s *sandboxGateway) writeAPI(next http.HandlerFunc) http.HandlerFunc {
+	if s.writeGuard != nil {
+		next = s.writeGuard.WrapWriteHandler(next)
+	}
+	return s.api(next)
+}
+
 func newSecret(prefix string, n int) (string, error) {
 	value := make([]byte, n)
 	if _, err := rand.Read(value); err != nil {
@@ -285,7 +326,7 @@ func mapsValid(values map[string]string, env bool) bool {
 		return false
 	}
 	for key, value := range values {
-		if key == "" || len(key) > 128 || len(value) > 4096 || strings.ContainsRune(value, 0) || (env && !environmentKey.MatchString(key)) {
+		if key == "" || key == guestproxy.TCPPortsMetadata || len(key) > 128 || len(value) > 4096 || strings.ContainsRune(value, 0) || (env && !environmentKey.MatchString(key)) {
 			return false
 		}
 	}
@@ -297,6 +338,7 @@ type createRequest struct {
 	StorageBindingID string            `json:"storageBindingID"`
 	StorageMode      string            `json:"storageMode,omitempty"`
 	VolumeMounts     []volumeMount     `json:"volumeMounts,omitempty"`
+	TCPPorts         []uint16          `json:"tcpPorts,omitempty"`
 	Metadata         map[string]string `json:"metadata"`
 	EnvVars          map[string]string `json:"envVars"`
 	Timeout          *int              `json:"timeout"`
@@ -305,6 +347,7 @@ type createRequest struct {
 	Egress           json.RawMessage   `json:"egress"`
 	egress           egress.Request
 	networkRules     map[string][]e2bNetworkRule
+	nodeSelector     *LabelSelector
 	IAM              json.RawMessage `json:"iam"`
 	MCP              json.RawMessage `json:"mcp"`
 	AutoPause        *bool           `json:"autoPause"`
@@ -352,7 +395,7 @@ func (s *sandboxGateway) descriptor(instance core.Instance, details bool) (map[s
 	result["cpuCount"], result["memoryMB"], result["diskSizeMB"] = instance.CPUCount, instance.MemoryMB, instance.DiskSizeMB
 	result["startedAt"], result["endAt"], result["state"] = instance.CreatedAt, instance.ExpiresAt, instance.State
 	result["autoPause"] = instance.AutoPause
-	result["metadata"], result["allowInternetAccess"] = instance.Metadata, len(instance.Egress.Effective) != 0 || len(instance.Egress.Domains) != 0
+	result["metadata"], result["allowInternetAccess"] = publicMetadata(instance.Metadata), len(instance.Egress.Effective) != 0 || len(instance.Egress.Domains) != 0
 	result["network"] = e2bNetworkView(instance.Egress)
 	if instance.StorageBindingID != "" {
 		result["volumeMounts"] = []volumeMount{{Name: instance.StorageBindingID, Path: "/dataset"}}
@@ -365,7 +408,7 @@ func (s *sandboxGateway) descriptor(instance core.Instance, details bool) (map[s
 // details projects an accepted suspension outcome even when optional runtime
 // metadata is unavailable. Legacy SDK descriptors still require that metadata.
 func (s *sandboxGateway) details(instance core.Instance) map[string]any {
-	result := map[string]any{"clientID": s.cfg.ClusterID, "sandboxID": instance.ID, "templateID": instance.TemplateID, "cpuCount": instance.CPUCount, "memoryMB": instance.MemoryMB, "diskSizeMB": instance.DiskSizeMB, "startedAt": instance.CreatedAt, "endAt": instance.ExpiresAt, "state": instance.State, "metadata": instance.Metadata, "allowInternetAccess": false}
+	result := map[string]any{"clientID": s.cfg.ClusterID, "sandboxID": instance.ID, "templateID": instance.TemplateID, "cpuCount": instance.CPUCount, "memoryMB": instance.MemoryMB, "diskSizeMB": instance.DiskSizeMB, "startedAt": instance.CreatedAt, "endAt": instance.ExpiresAt, "state": instance.State, "metadata": publicMetadata(instance.Metadata), "allowInternetAccess": false}
 	if s.cfg.SandboxDomain != "" {
 		result["domain"] = s.cfg.SandboxDomain
 	}
@@ -419,6 +462,8 @@ func (s *sandboxGateway) operationError(w http.ResponseWriter, err error, messag
 	var policy *guestproxy.Error
 	var execution *nodeagent.Error
 	switch {
+	case errors.Is(err, ErrNoMatchingLabelNode):
+		reject(w, http.StatusServiceUnavailable, LabelPlacementRefusalReason)
 	case errors.As(err, &policy):
 		reject(w, policy.Status, policy.Message)
 	case errors.Is(err, nodeagent.ErrDenied):
@@ -467,6 +512,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		reject(w, 400, "invalid creation request")
 		return
 	}
+	w, r, trace := s.traceRequest(w, r, phasetrace.CategoryCreate)
 	templateID := request.TemplateID
 	if templateID == "" {
 		if s.cfg.TemplateID == "" {
@@ -480,10 +526,16 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if core.IsSnapshotID(templateID) {
-		s.restoreFromE2BCreate(w, r, templateID, request)
+		if len(request.TCPPorts) != 0 {
+			reject(w, 400, "snapshot restore cannot override tcpPorts")
+			return
+		}
+		s.restoreFromE2BCreate(w, r, templateID, request, trace)
 		return
 	}
+	lookup := trace.Start(phasetrace.CategoryCreate, "template")
 	templateID, manifest, err := s.resolveTemplate(r.Context(), templateID)
+	lookup.End()
 	if err != nil {
 		templateBuildError(w, err)
 		return
@@ -526,16 +578,22 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 	}
 	var lastErr error
 	var tried [placementCandidates]*executionNode
-	placement := capacityRequest{templateID: templateID, storage: placementStorage{Mode: storageMode, BindingID: bindingID}}
+	labels, err := s.placementLabels(templateID, request.nodeSelector)
+	if err != nil {
+		s.creationError(w, err)
+		return
+	}
+	placement := capacityRequest{templateID: templateID, labels: labels, storage: placementStorage{Mode: storageMode, BindingID: bindingID}}
 	for attempt := range placementCandidates {
 		var node *executionNode
 		var complete func()
-		var err error
+		selection := trace.Start(phasetrace.CategoryCreate, "placement")
 		if s.cfg.PlacementProfile == "capacity-v1" {
 			node, complete, err = s.router.capacityCandidate(r.Context(), &placement)
 		} else {
-			node, complete, err = s.router.automaticCandidateFor(r.Context(), templateID, tried[:attempt])
+			node, complete, err = s.router.selectCandidate(r.Context(), templateID, true, tried[:attempt], labels)
 		}
+		selection.End()
 		if err != nil {
 			break
 		}
@@ -555,12 +613,17 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		command.StorageBindingID = bindingID
 		command.StorageMode = storageMode
 		command.Metadata, command.EnvVars = request.Metadata, request.EnvVars
+		if len(request.TCPPorts) != 0 {
+			command.Metadata = tcpMetadata(request.Metadata, command.ID, request.TCPPorts)
+		}
 		command.AutoPause = request.AutoPause != nil && *request.AutoPause
 		command.Egress = request.egress
 		if len(dynCreds) > 0 {
 			command.DynamicCredentials = egressbroker.CloneDynamicRoutes(dynCreds)
 		}
-		instance, err := node.service.Create(r.Context(), command)
+		call := trace.Start(phasetrace.CategoryCreate, "node_create")
+		instance, err := s.router.createOnNode(r.Context(), node.config.ID, node.service, command)
+		call.End()
 		egressbroker.ClearDynamicRoutes(command.DynamicCredentials)
 		command.DynamicCredentials = nil
 		complete()
@@ -838,5 +901,5 @@ func Load(path string) (Config, error) {
 	if _, err = managementjson.Allowance(cfg.ManagementBodyTimeoutSeconds); err != nil {
 		return cfg, err
 	}
-	return cfg, nil
+	return cfg, validateConfiguredLabels(cfg)
 }

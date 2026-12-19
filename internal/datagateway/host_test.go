@@ -2,8 +2,8 @@ package datagateway
 
 import (
 	"bufio"
-	"encoding/base64"
 	"crypto/tls"
+	"encoding/base64"
 	"io"
 	"net"
 	"net/http"
@@ -177,7 +177,7 @@ func TestHandlerWebSocketRFC6455(t *testing.T) {
 	defer conn.Close()
 	must(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
 	_, err = io.WriteString(conn, "GET /echo%2Ftest?x=a%2Fb HTTP/1.1\r\nHost: 8080-Sb-X.apps.example\r\n"+
-		"Connection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + base64.StdEncoding.EncodeToString([]byte("the sample nonce")) + "\r\nOrigin: https://client.example\r\n"+
+		"Connection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: "+base64.StdEncoding.EncodeToString([]byte("the sample nonce"))+"\r\nOrigin: https://client.example\r\n"+
 		"E2b-Sandbox-Id: Sb-X\r\nE2b-Sandbox-Port: 8080\r\nX-Access-Token: private\r\nX-API-KEY: private\r\nX-CellGlen-Node-ID: forged\r\nX-CellGlen-Public-App: 1\r\nX-CellGlen-Other: private\r\nAuthorization: Bearer app\r\n\r\n")
 	must(t, err)
 	reader := bufio.NewReader(conn)

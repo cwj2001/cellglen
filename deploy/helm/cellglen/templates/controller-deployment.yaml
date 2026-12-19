@@ -11,6 +11,10 @@ metadata:
   {{- end }}
 spec:
   replicas: {{ .Values.controller.replicas }}
+  {{- if kindIs "map" .Values.controller.config.nodeFailover }}
+  strategy:
+    type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "controller") | nindent 6 }}

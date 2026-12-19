@@ -10,6 +10,7 @@ import (
 	"net/http/httputil"
 	"net/textproto"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -86,17 +87,20 @@ func (s *proxyState) Value(key any) any {
 // NewHandler is shared by the standalone gateway and colocated controller.
 // It preserves guest response headers (including CORS) and streams directly;
 // there is no response buffering, lifecycle timeout, or management fallback.
-func NewHandler(resolve Resolver) Handler { return Handler{resolve: resolve} }
+func NewHandler(resolve Resolver) Handler { return NewHandlerWithOptions(resolve, HandlerOptions{}) }
 
 type HandlerOptions struct {
-	SandboxDomain  string
-	PublicAppPorts []int
+	SandboxDomain           string
+	PublicAppPorts          []int
+	MaxConcurrentTCPTunnels int
 }
 
 type Handler struct {
 	resolve        Resolver
 	sandboxDomain  string
 	publicAppPorts []int
+	tunnels        *guestproxy.TCPTunnelLimiter
+	tunnelCtx      context.Context
 	invalid        bool
 }
 
@@ -105,7 +109,12 @@ type Handler struct {
 func NewHandlerWithOptions(resolve Resolver, opts HandlerOptions) Handler {
 	domain, domainErr := guestproxy.NormalizeSandboxDomain(opts.SandboxDomain)
 	ports, portsErr := guestproxy.NormalizePublicAppPorts(opts.PublicAppPorts)
-	return Handler{resolve: resolve, sandboxDomain: domain, publicAppPorts: ports, invalid: domainErr != nil || portsErr != nil}
+	limit := opts.MaxConcurrentTCPTunnels
+	if limit == 0 {
+		limit = 64
+	}
+	return Handler{resolve: resolve, sandboxDomain: domain, publicAppPorts: ports,
+		tunnels: guestproxy.NewTCPTunnelLimiter(limit), invalid: domainErr != nil || portsErr != nil || limit < 0}
 }
 
 func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -115,7 +124,12 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var validated guestproxy.ValidatedRequest
 	var policyErr *guestproxy.Error
-	if h.sandboxDomain == "" && len(h.publicAppPorts) == 0 {
+	tcp := guestproxy.IsTCPTunnelUpgrade(r)
+	if tcp {
+		// Never parse pipelined tunnel bytes as another HTTP request on refusal.
+		w.Header().Set("Connection", "close")
+		validated, policyErr = guestproxy.InspectTCPTunnel(r, h.sandboxDomain)
+	} else if h.sandboxDomain == "" && len(h.publicAppPorts) == 0 {
 		validated, policyErr = guestproxy.InspectValidated(r, r.URL.EscapedPath())
 	} else {
 		validated, policyErr = guestproxy.InspectValidatedWithOptions(r, r.URL.EscapedPath(), guestproxy.InspectOptions{
@@ -136,6 +150,17 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(w, http.StatusUnauthorized, "invalid sandbox credentials")
 		return
 	}
+	if tcp {
+		release, ok := h.tunnels.Acquire()
+		if !ok {
+			reject(w, http.StatusServiceUnavailable, "sandbox tunnel capacity exhausted")
+			return
+		}
+		defer release()
+		// Pin a Host selection for the same final check on both kinds of node.
+		r.Header.Set("E2b-Sandbox-Id", selection.ID)
+		r.Header.Set("E2b-Sandbox-Port", strconv.Itoa(selection.GuestPort))
+	}
 	if err := guestproxy.EnableFullDuplex(w, r); err != nil {
 		reject(w, http.StatusServiceUnavailable, "sandbox transport unavailable")
 		return
@@ -143,6 +168,16 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r, finishStream := guestproxy.BindStreamIO(w, r)
 	defer finishStream()
 	targetCtx := r.Context()
+	if tcp {
+		route := h.tunnelCtx
+		if pinned, ok := node.(interface{ TCPRouteContext() context.Context }); ok {
+			route = pinned.TCPRouteContext()
+		}
+		if route != nil {
+			stop := context.AfterFunc(route, func() { guestproxy.RevokeStreamIO(r.Context()) })
+			defer stop()
+		}
+	}
 	if selection.SignedFile != nil {
 		targetCtx = guestproxy.WithSignedFileAuth(targetCtx, *selection.SignedFile)
 	} else if selection.PublicApp {
@@ -156,7 +191,11 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		targetError(w, err)
 		return
 	}
-	if selection.WebSocket {
+	if tcp && target.Path == "" && !guestproxy.HasTCPGrant(targetCtx) {
+		reject(w, http.StatusForbidden, "sandbox TCP port is not exposed")
+		return
+	}
+	if selection.WebSocket || tcp {
 		w = guestproxy.BindUpgradeWriter(r.Context(), w)
 	}
 	state := &proxyState{
@@ -171,6 +210,13 @@ func rewriteProxyRequest(request *httputil.ProxyRequest) {
 	target, selection := state.target, state.binding.Request()
 	request.SetURL(&target)
 	out := request.Out
+	if selection.IsTCPTunnel() {
+		// Only the upgrade crosses the authenticated relay. The node transport
+		// adds its own owner pins and selectors, never application headers.
+		out.URL.Path, out.URL.RawPath, out.URL.RawQuery, out.URL.ForceQuery = target.Path+"/", "", "", false
+		out.Header = http.Header{"Connection": {"Upgrade"}, "Upgrade": {guestproxy.TCPTunnelUpgradeProtocol}}
+		return
+	}
 	if target.Path == "" {
 		out.URL.Path = selection.Path
 		out.URL.RawPath = selection.RawPath
@@ -209,8 +255,17 @@ func (proxyDispatchTransport) RoundTrip(r *http.Request) (*http.Response, error)
 
 func modifyProxyResponse(response *http.Response) error {
 	state := response.Request.Context().Value(proxyStateKey{}).(*proxyState)
-	if response.StatusCode == http.StatusSwitchingProtocols && (!state.binding.Request().WebSocket || !strings.EqualFold(response.Header.Get("Upgrade"), "websocket")) {
-		return errors.New("unexpected protocol upgrade")
+	if response.StatusCode == http.StatusSwitchingProtocols {
+		selection := state.binding.Request()
+		upgrade := response.Header.Get("Upgrade")
+		if selection.IsTCPTunnel() {
+			if !strings.EqualFold(upgrade, guestproxy.TCPTunnelUpgradeProtocol) || response.Header.Get(guestproxy.HeaderTCPTunnelVersion) != guestproxy.TCPTunnelProtocolVersion {
+				return errors.New("unexpected TCP upgrade")
+			}
+			state.w.Header().Del("Connection")
+		} else if !selection.WebSocket || !strings.EqualFold(upgrade, "websocket") {
+			return errors.New("unexpected protocol upgrade")
+		}
 	}
 	guestproxy.PrepareServiceUnavailableResponse(state.w, state.in, response)
 	guestproxy.PrepareStreamResponse(state.in.Context(), state.w, response)

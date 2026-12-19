@@ -31,6 +31,7 @@ type streamIO struct {
 	hijacked       bool
 	hijackedConn   net.Conn
 	upgradePeer    net.Conn
+	tcp            *tcpBinding
 	completions    []func()
 	stopCaller     func() bool
 	stopConnection func()
@@ -229,6 +230,9 @@ func BindStreamIO(w http.ResponseWriter, r *http.Request) (*http.Request, func()
 		controller: controller, original: r, body: r.Body, cancel: cancel,
 		callerDone: make(chan struct{}),
 	}
+	if IsTCPTunnelUpgrade(r) {
+		s.tcp = &tcpBinding{writer: w}
+	}
 	if r.Body != nil && r.Body != http.NoBody {
 		s.input = &streamInput{body: r.Body}
 		s.input.remaining.Store(r.ContentLength)
@@ -297,6 +301,10 @@ func (u *upgradeResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	s.hijacked, s.hijackedConn = true, conn
 	peer := s.upgradePeer
 	s.mu.Unlock()
+	if s.tcp != nil && s.tcp.target != nil {
+		// ServeTCPTunnel handles buffered input, FINs and interruption itself.
+		return conn, rw, nil
+	}
 
 	watched := watchUpgrade(conn, peer, u.done)
 	if rw == nil {
@@ -449,6 +457,12 @@ func AfterStreamIO(ctx context.Context, complete func()) bool {
 	if !s.finished {
 		s.completions = append(s.completions, complete)
 		s.mu.Unlock()
+		if s.tcp != nil && s.tcp.target != nil {
+			// The node has just registered the live execution lease. Hand off
+			// here, outside its lock, before any HTTP bytes can reach the guest.
+			s.tcp.serve(ctx, s.original)
+			panic(http.ErrAbortHandler) // terminal: never fall through to HTTP
+		}
 		return true
 	}
 	s.mu.Unlock()

@@ -17,11 +17,29 @@ import (
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
+func validateConfiguredLabels(cfg Config) error {
+	for id, labels := range cfg.NodeLabels {
+		if !identifier.MatchString(id) {
+			return errors.New("nodeLabels requires a valid node ID")
+		}
+		if err := ValidateNodeLabels(labels); err != nil {
+			return fmt.Errorf("nodeLabels[%s]: %w", id, err)
+		}
+	}
+	return nil
+}
+
 // NormalizeConfigFields applies controller defaults and validates configuration
 // fields without reading referenced files or constructing runtime resources.
 func NormalizeConfigFields(cfg Config) (Config, error) {
 	if _, err := managementjson.Allowance(cfg.ManagementBodyTimeoutSeconds); err != nil {
 		return cfg, err
+	}
+	if err := validateConfiguredLabels(cfg); err != nil {
+		return cfg, err
+	}
+	if cfg.NodeFailover != nil && cfg.CheckpointStore == nil && (cfg.NodeFailover.Observer == nil || cfg.NodeFailover.Relocator == nil) {
+		return cfg, errors.New("nodeFailover requires a shared checkpointStore")
 	}
 	if cfg.PlacementProfile != "" && cfg.PlacementProfile != "capacity-v1" {
 		return cfg, errors.New("placementProfile must be empty or capacity-v1")
@@ -34,6 +52,9 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	}
 	if len(cfg.Nodes) != 0 && cfg.AutoPauseRetentionSeconds != 0 {
 		return cfg, errors.New("configure autoPauseRetentionSeconds on each remote execution node")
+	}
+	if cfg.MaxConcurrentTCPTunnels < 0 {
+		return cfg, errors.New("maxConcurrentTCPTunnels must not be negative")
 	}
 	if cfg.MaxConcurrentGuestRequests < 0 {
 		return cfg, errors.New("maxConcurrentGuestRequests must not be negative")

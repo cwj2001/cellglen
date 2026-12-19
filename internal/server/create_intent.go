@@ -342,7 +342,7 @@ func (s *sandboxGateway) postCreateIntent(w http.ResponseWriter, r *http.Request
 	// original intent, independently of the generation chosen at admission.
 	submit := command
 	submit.TemplateManifestSHA256 = resolvedManifest
-	_, createErr := service.Create(r.Context(), submit)
+	_, createErr := s.router.createOnNode(r.Context(), locator.Owner.NodeID, service, submit)
 	if s.createIntentRejection(w, createErr) {
 		return
 	}

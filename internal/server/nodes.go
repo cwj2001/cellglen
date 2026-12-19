@@ -372,7 +372,7 @@ func (s *Server) adminNodeSandboxes(w http.ResponseWriter, r *http.Request) {
 			"diskSizeMB": inst.DiskSizeMB,
 		}
 		if len(inst.Metadata) > 0 {
-			row["metadata"] = inst.Metadata
+			row["metadata"] = publicMetadata(inst.Metadata)
 		}
 		items = append(items, row)
 	}

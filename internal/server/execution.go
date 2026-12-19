@@ -30,6 +30,7 @@ type executionRouter struct {
 	selectionIndex      map[uint64]int
 	nextSelection       uint64
 	placementProfile    string
+	burst               *BurstPressureTracker
 	defaultProfile      imagespec.Profile
 	placementDefault    placementView
 	placementRecovery   placementView
@@ -52,6 +53,8 @@ type executionNode struct {
 	config        core.NodeConfig
 	info          nodeagent.NodeInfo
 	service       nodeagent.Service
+	routeCtx      context.Context
+	revokeRoute   context.CancelFunc
 	heartbeat     core.NodeHeartbeat
 	seen          time.Time
 	draining      bool
@@ -114,6 +117,12 @@ func (d *executionRouter) install(n *executionNode) error {
 			d.placementOwnerCount++
 		}
 		d.placementOwners[n.placementOrdinal] = n
+	}
+	if old := d.byTag[n.info.RouteTag]; old != n {
+		if old != nil && old.revokeRoute != nil {
+			old.revokeRoute()
+		}
+		n.routeCtx, n.revokeRoute = context.WithCancel(context.Background())
 	}
 	n.slot = -1
 	n.catalogRefresh = make(chan struct{}, 1)
@@ -286,29 +295,27 @@ func (d *executionRouter) updateEligible(n *executionNode) {
 	}
 }
 func (d *executionRouter) candidate(ctx context.Context) (*executionNode, error) {
-	node, _, err := d.selectCandidate(ctx, "", false, nil)
+	node, _, err := d.selectCandidate(ctx, "", false, nil, nil)
 	return node, err
 }
 
 func (d *executionRouter) candidateFor(ctx context.Context, templateID string) (*executionNode, error) {
-	node, _, err := d.selectCandidate(ctx, templateID, false, nil)
+	node, _, err := d.selectCandidate(ctx, templateID, false, nil, nil)
 	return node, err
 }
 
 // automaticCandidate acquires advisory work before the caller allocates identity.
 // Excluded owners have already conclusively refused this ordinary create.
 func (d *executionRouter) automaticCandidate(ctx context.Context, excluded []*executionNode) (*executionNode, func(), error) {
-	return d.selectCandidate(ctx, "", true, excluded)
+	return d.selectCandidate(ctx, "", true, excluded, nil)
 }
 
-func (d *executionRouter) automaticCandidateFor(ctx context.Context, templateID string, excluded []*executionNode) (*executionNode, func(), error) {
-	return d.selectCandidate(ctx, templateID, true, excluded)
-}
-
-func (d *executionRouter) selectCandidate(ctx context.Context, templateID string, tracked bool, excluded []*executionNode) (*executionNode, func(), error) {
+func (d *executionRouter) selectCandidate(ctx context.Context, templateID string, tracked bool, excluded []*executionNode, labels labelScores) (*executionNode, func(), error) {
 	d.mu.Lock()
+	var now time.Time
 	if tracked {
-		d.expireSelections(time.Now())
+		now = time.Now()
+		d.expireSelections(now)
 	}
 	var negative [placementCandidates]*executionNode
 	count := 0
@@ -322,10 +329,10 @@ func (d *executionRouter) selectCandidate(ctx context.Context, templateID string
 		}
 		matched := 0
 		total := len(d.eligible)
-		for offset := 0; offset < total && matched < placementCandidates; offset++ {
+		for offset := 0; offset < total && (matched < placementCandidates || labels != nil); offset++ {
 			n := d.eligible[(start+uint64(offset))%uint64(total)]
 			d.next = start + uint64(offset) + 1
-			if slices.Contains(excluded, n) {
+			if !labels.allows(n) || slices.Contains(excluded, n) {
 				continue
 			}
 			if _, ok := n.templateFor(templateID); !ok {
@@ -337,7 +344,7 @@ func (d *executionRouter) selectCandidate(ctx context.Context, templateID string
 					d.mu.Unlock()
 					return n, nil, nil
 				}
-				if n.outstanding == 0 {
+				if n.outstanding == 0 && labels == nil && d.burst == nil {
 					complete, err := d.trackSelection(n)
 					d.mu.Unlock()
 					if err != nil {
@@ -345,13 +352,15 @@ func (d *executionRouter) selectCandidate(ctx context.Context, templateID string
 					}
 					return n, complete, nil
 				}
-				if best == nil || n.outstanding < best.outstanding {
+				if d.betterSelection(n, best, labels, now) {
 					best = n
 				}
 				continue
 			}
-			negative[count] = n
-			count++
+			if count < len(negative) {
+				negative[count] = n
+				count++
+			}
 		}
 	} else {
 		for attempt := 0; attempt < placementCandidates && len(d.eligible) > 0; attempt++ {
@@ -366,7 +375,7 @@ func (d *executionRouter) selectCandidate(ctx context.Context, templateID string
 					d.mu.Unlock()
 					return n, nil, nil
 				}
-				if n.outstanding == 0 {
+				if n.outstanding == 0 && labels == nil && d.burst == nil {
 					complete, err := d.trackSelection(n)
 					d.mu.Unlock()
 					if err != nil {
@@ -374,7 +383,7 @@ func (d *executionRouter) selectCandidate(ctx context.Context, templateID string
 					}
 					return n, complete, nil
 				}
-				if best == nil || n.outstanding < best.outstanding {
+				if d.betterSelection(n, best, labels, now) {
 					best = n
 				}
 				continue
@@ -401,10 +410,10 @@ func (d *executionRouter) selectCandidate(ctx context.Context, templateID string
 		return best, complete, nil
 	}
 	d.mu.Unlock()
-	return d.probeCandidates(ctx, templateID, negative[:count], tracked, excluded)
+	return d.probeCandidates(ctx, templateID, negative[:count], tracked, excluded, labels)
 }
 
-func (d *executionRouter) probeCandidates(ctx context.Context, templateID string, negative []*executionNode, tracked bool, excluded []*executionNode) (*executionNode, func(), error) {
+func (d *executionRouter) probeCandidates(ctx context.Context, templateID string, negative []*executionNode, tracked bool, excluded []*executionNode, labels labelScores) (*executionNode, func(), error) {
 	if len(negative) == 0 {
 		return nil, nil, errors.New("no accepting execution node")
 	}
@@ -444,7 +453,8 @@ func (d *executionRouter) probeCandidates(ctx context.Context, templateID string
 					return observed.node, nil, nil
 				}
 				d.mu.Lock()
-				d.expireSelections(time.Now())
+				now := time.Now()
+				d.expireSelections(now)
 				// Only compare this bounded sample, including any owner whose
 				// newer observation arrived while its original probe was held.
 				// Selection and hint acquisition share this lock; a fast
@@ -460,7 +470,7 @@ func (d *executionRouter) probeCandidates(ctx context.Context, templateID string
 							continue
 						}
 					}
-					if best == nil || n.outstanding < best.outstanding {
+					if d.betterSelection(n, best, labels, now) {
 						best = n
 					}
 				}
@@ -721,6 +731,9 @@ func (d *executionRouter) close() {
 	d.closeOnce.Do(func() {
 		d.mu.Lock()
 		d.closed = true
+		if d.burst != nil {
+			d.burst.RetainNodes(nil)
+		}
 		ch := d.closeCh
 		d.mu.Unlock()
 		if ch != nil {
@@ -728,6 +741,9 @@ func (d *executionRouter) close() {
 		}
 	})
 	for _, n := range d.nodes() {
+		if n.revokeRoute != nil {
+			n.revokeRoute()
+		}
 		n.service.Close()
 	}
 }

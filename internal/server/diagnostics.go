@@ -21,6 +21,15 @@ const diagnosticConcurrency = 16
 
 func (s *Server) registerDiagnosticRoutes(mux *http.ServeMux) {
 	s.diagnosticSlots = make(chan struct{}, diagnosticConcurrency)
+	if s.failover != nil {
+		mux.HandleFunc("GET /v1/diagnostics/failover/metrics", s.api(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			if err := s.failover.Metrics().WritePrometheus(w); err != nil {
+				panic(http.ErrAbortHandler)
+			}
+		}))
+	}
 	mux.HandleFunc("GET /v1/diagnostics/nodes/{nodeID}", s.api(s.diagnosticHandler("summary")))
 	mux.HandleFunc("GET /v1/diagnostics/nodes/{nodeID}/metrics", s.api(s.diagnosticHandler("metrics")))
 	mux.HandleFunc("GET /v1/diagnostics/nodes/{nodeID}/operations", s.api(s.diagnosticHandler("operations")))
