@@ -1,0 +1,16 @@
+CHANGELOG.md
+  h_ccf8ab871ccace 9-29,95-96
+ROADMAP.md
+  h_ccf8ab871ccace 20,22-28
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "795018b01d7ad44158bf62e65b1213a4e3b68056",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
