@@ -12,6 +12,15 @@ import (
 	"net/url"
 )
 
+// CheckpointAdmission restricts first admission, not the identity of a restore.
+// The zero value permits a normal restore with the supplied generation pin.
+type CheckpointAdmission string
+
+const (
+	CheckpointReplayOnly CheckpointAdmission = "replayOnly"
+	CheckpointStaticOnly CheckpointAdmission = "staticOnly"
+)
+
 type CreateRequest struct {
 	Egress                 egress.Request              `json:"egress"`
 	DynamicCredentials     []egressbroker.DynamicRoute `json:"dynamicCredentials,omitempty"`
@@ -21,6 +30,7 @@ type CreateRequest struct {
 	StorageMode            string                      `json:"storageMode,omitempty"`
 	TemplateID             string                      `json:"templateId"`
 	TemplateManifestSHA256 string                      `json:"templateManifestSHA256,omitempty"`
+	CheckpointAdmission    CheckpointAdmission         `json:"checkpointAdmission,omitempty"`
 	TimeoutSeconds         int                         `json:"timeoutSeconds"`
 	AutoPause              bool                        `json:"autoPause,omitempty"`
 	Metadata               map[string]string           `json:"metadata,omitempty"`

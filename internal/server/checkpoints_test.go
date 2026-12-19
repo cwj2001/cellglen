@@ -37,8 +37,9 @@ type checkpointHTTPAuthority struct {
 	owner                                       core.ExecutionOwner
 	accepted                                    map[string]checkpointHTTPAccepted
 	publications                                map[string]checkpointstore.Receipt
-	contacts, creates                           int
+	contacts, imports, creates                  int
 	lostRestoreACK, lostPublishACK, unavailable bool
+	dynamicTemplate                             bool
 	restoreErr                                  error
 	templateID                                  string
 	checkpoints                                 *checkpointstore.Store
@@ -54,6 +55,8 @@ func (a *checkpointHTTPAuthority) RestoreCheckpoint(_ context.Context, receipt c
 	if a.restoreErr != nil {
 		return core.Instance{}, a.restoreErr
 	}
+	admission := request.CheckpointAdmission
+	request.CheckpointAdmission = ""
 	accepted, exists := a.accepted[request.OperationID]
 	if exists {
 		x, _ := json.Marshal(accepted.request)
@@ -62,6 +65,13 @@ func (a *checkpointHTTPAuthority) RestoreCheckpoint(_ context.Context, receipt c
 			return core.Instance{}, &nodeagent.Error{Code: "operation_conflict", Cleaned: true}
 		}
 	} else {
+		if admission == nodeagent.CheckpointReplayOnly {
+			return core.Instance{}, &nodeagent.Error{Code: "not_accepted", Cleaned: true}
+		}
+		if admission == nodeagent.CheckpointStaticOnly && a.dynamicTemplate {
+			return core.Instance{}, &nodeagent.Error{Code: "template_manifest_mismatch", Cleaned: true}
+		}
+		a.imports++
 		a.creates++
 		ready := time.Now().UTC()
 		accepted = checkpointHTTPAccepted{request: request, receipt: receipt, instance: core.Instance{ID: request.ID, Owner: a.owner, TemplateID: request.TemplateID, AccessToken: strings.Repeat("t", 64), CreatedAt: ready, ExpiresAt: ready.Add(time.Duration(request.TimeoutSeconds) * time.Second), State: "running"}}
@@ -216,29 +226,64 @@ func TestCheckpointRestorePublicationAndPinnedReplay(t *testing.T) {
 		t.Fatal("unpublished generation reached restore admission")
 	}
 	node.info.TemplateCatalog[0] = tpl
+	receiver.dynamicTemplate = true
 	receiver.restoreErr = &nodeagent.Error{Code: "template_manifest_mismatch", Cleaned: true}
 	fresh("py", 409)
+	receiver.restoreErr = &nodeagent.Error{Code: "checkpoint_unavailable", Pending: true}
+	unaccepted := fresh("py", 202)
+	retry := fresh("", 202)
 	receiver.restoreErr = nil
-	fresh("", 201)
+	var absent checkpointRestoreRequest
+	if json.Unmarshal(unaccepted, &absent) != nil || absent.SandboxID == "" || absent.OperationID == "" || absent.TemplateManifestSHA256 != tpl.ManifestSHA256 {
+		t.Fatalf("missing pre-admission continuation: %s", unaccepted)
+	}
+	if _, exists := receiver.accepted[absent.OperationID]; exists || receiver.imports != 1 || receiver.creates != 1 {
+		t.Fatal("pending response was not before acceptance")
+	}
+	// A continuation may make its first admission while publication matches.
+	post(retry, 201)
 	receiver.lostRestoreACK = true
 	saved := fresh("py", 202)
 	var pending checkpointRestoreRequest
 	if json.Unmarshal(saved, &pending) != nil || pending.TemplateID != "template" || pending.TemplateManifestSHA256 != tpl.ManifestSHA256 {
 		t.Fatalf("missing canonical generation on pending restore: %s", saved)
 	}
-	if _, err := db.BeginTemplateDelete(ctx, "template"); err != nil {
+	checkReplay := func(want int) {
+		t.Helper()
+		post(unaccepted, want)
+		post(saved, 201)
+		if _, exists := receiver.accepted[absent.OperationID]; exists || receiver.imports != 3 || receiver.creates != 3 {
+			t.Fatalf("continuation admitted new work: imports=%d creates=%d", receiver.imports, receiver.creates)
+		}
+	}
+	previous, err := db.BeginTemplateDelete(ctx, "template")
+	if err != nil {
 		t.Fatal(err)
 	}
 	both(409)
-	post(saved, 201)
+	checkReplay(409)
+	if err := db.CompleteTemplateDelete(ctx, previous); err != nil {
+		t.Fatal(err)
+	}
+	// A stale dynamic catalog entry is not a static template after deletion.
+	checkReplay(409)
+	rec.BuildID = "build-2"
+	if err := db.ReserveTemplate(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	checkReplay(409)
+	rec.ManifestSHA256 = strings.Repeat("d", 64)
+	if err := db.UpdateTemplateBuild(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	checkReplay(409) // Published generation differs from the node.
+	node.info.TemplateCatalog[0].ManifestSHA256 = rec.ManifestSHA256
+	checkReplay(409) // Both differ from the saved generation.
 	if err := builder.app.policy.Close(); err != nil {
 		t.Fatal(err)
 	}
 	both(503)
-	post(saved, 201)
-	if receiver.creates != 3 {
-		t.Fatalf("replayed or rejected request launched a new sandbox: %d", receiver.creates)
-	}
+	checkReplay(503)
 	for _, result := range receiver.accepted {
 		if result.request.TemplateID != "template" || result.request.TemplateManifestSHA256 != tpl.ManifestSHA256 {
 			t.Fatalf("wrong receiver command: %+v", result.request)

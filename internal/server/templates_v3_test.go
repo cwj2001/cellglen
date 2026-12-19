@@ -73,7 +73,7 @@ func (e *onlineTemplateEngine) Provision(ctx context.Context, i core.Instance, s
 }
 
 func onlineTemplateNodeConfig(cluster string, node core.NodeConfig, profile worker.Config, store *templatebuild.StoreConfig) nodeagent.Config {
-	return nodeagent.Config{ID: node.ID, ClusterID: cluster, TemplateID: node.TemplateID, Worker: profile, StateDir: filepath.Join(profile.Home, "journal"), PortMin: node.PortMin, PortMax: node.PortMax, MaxInstances: node.MaxInstances, MaxSnapshots: 8, TemplateStore: store}
+	return nodeagent.Config{ID: node.ID, ClusterID: cluster, TemplateID: node.TemplateID, Worker: profile, StateDir: filepath.Join(filepath.Dir(profile.Home), "journal"), PortMin: node.PortMin, PortMax: node.PortMax, MaxInstances: node.MaxInstances, MaxSnapshots: 8, TemplateStore: store}
 }
 
 func newOnlineTemplateController(t *testing.T, cfg *templatebuild.Config, nodeCount int) *controllerHTTPFixture {
@@ -123,8 +123,8 @@ func onlineTemplateController(t *testing.T, cfg *templatebuild.Config, nodeCount
 		fixture.resources = resources
 		for index := range nodeCount {
 			id := "node-" + string(rune('a'+index))
-			profile := worker.Config{Home: t.TempDir(), CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256, OperationTimeoutSeconds: 5}
-			if err := os.Chmod(profile.Home, 0700); err != nil {
+			profile := worker.Config{Home: filepath.Join(t.TempDir(), "worker"), CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256, OperationTimeoutSeconds: 5}
+			if err := os.Mkdir(profile.Home, 0700); err != nil {
 				t.Fatal(err)
 			}
 			engine := &onlineTemplateEngine{controllerStateEngine: &controllerStateEngine{cfg: profile, version: "0.11.7-fixture.node", live: map[string]core.Instance{}, snapshots: map[string]core.Instance{}, allowEmptyEnv: true}, registered: make(map[string]worker.TemplateMetadata)}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -39,20 +40,95 @@ func builderSlots(cfg FirecrackerBuildConfig, slots int) (FirecrackerBuildConfig
 	return cfg, nil
 }
 
+// LoadBuilderJailConfig reads the operator-owned jail. Controller startup tests
+// can substitute an unprivileged fixture before constructing the manager.
+var LoadBuilderJailConfig = firecracker.LoadJailConfig
+
+type buildVMDriver interface {
+	ListEntries(context.Context) ([]firecracker.ListEntry, error)
+	KillSlot(context.Context, string, int) error
+}
+
 func newFirecrackerBuilder(cfg FirecrackerBuildConfig) (*FirecrackerBuilder, error) {
-	jail, err := firecracker.LoadJailConfig(firecracker.JailConfigPath)
+	jail, err := LoadBuilderJailConfig(firecracker.JailConfigPath)
 	if err != nil {
 		return nil, err
 	}
-	cfg, err = builderSlots(cfg, jail.Slots)
+	if jail.NodeUID != os.Getuid() {
+		return nil, errors.New("builder must run as configured nodeUID")
+	}
+	driver := &firecracker.Driver{Root: jail.Home, Helper: cfg.Helper}
+	return newFirecrackerBuilderInJail(cfg, jail, driver)
+}
+
+func newFirecrackerBuilderInJail(cfg FirecrackerBuildConfig, jail firecracker.JailConfig, driver buildVMDriver) (*FirecrackerBuilder, error) {
+	cfg, err := builderSlots(cfg, jail.Slots)
 	if err != nil {
 		return nil, err
+	}
+	// A controller may have no local execution node to recover its build
+	// slots. Finish recovery before making any slot available to Build.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	entries, err := driver.ListEntries(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list Firecracker builder VMs: %w", err)
+	}
+	for _, entry := range entries {
+		if entry.Slot < cfg.SlotMin || entry.Slot > cfg.SlotMax || !fctemplate.IsBuilderVMID(entry.ID) {
+			continue
+		}
+		if err := reapBuildVM(ctx, driver, jail.Home, cfg.Helper, entry); err != nil {
+			return nil, fmt.Errorf("reap Firecracker builder %s in slot %d: %w", entry.ID, entry.Slot, err)
+		}
 	}
 	b := &FirecrackerBuilder{config: cfg, slots: make(chan int, cfg.SlotMax-cfg.SlotMin+1)}
 	for slot := cfg.SlotMin; slot <= cfg.SlotMax; slot++ {
 		b.slots <- slot
 	}
 	return b, nil
+}
+
+func reapBuildVM(ctx context.Context, driver buildVMDriver, home, helper string, entry firecracker.ListEntry) error {
+	// Match ReserveBuildSlot in fctemplate.Build. A standalone builder may
+	// still own this byte; keep it leased through network and capture cleanup.
+	lease, err := os.OpenFile(filepath.Join(home, "networks.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer lease.Close()
+	if acquired, err := firecracker.TryNetworkSlot(lease, entry.Slot); err != nil || !acquired {
+		return err
+	}
+	if err := driver.KillSlot(ctx, entry.ID, entry.Slot); err != nil {
+		return err
+	}
+	if helper != "" {
+		if err := downBuildNetwork(ctx, helper, entry); err != nil {
+			return err
+		}
+	}
+	return os.RemoveAll(filepath.Join(home, "snapshots", entry.ID))
+}
+
+func downBuildNetwork(ctx context.Context, helper string, entry firecracker.ListEntry) error {
+	// A live builder may have finished between list and lease acquisition.
+	// Like the worker, don't request net-down after helper custody is gone.
+	args := []string{"--id", entry.ID, "--slot", strconv.Itoa(entry.Slot)}
+	var out bytes.Buffer
+	if err := firecracker.RunNetworkHelper(ctx, helper, "status", nil, &out, nil, args...); err != nil {
+		return fmt.Errorf("check network status: %w", err)
+	}
+	var status firecracker.Status
+	if json.Unmarshal(out.Bytes(), &status) != nil || status.Slot != 0 && status.Slot != entry.Slot {
+		return errors.New("invalid helper slot status")
+	}
+	if status.Slot != 0 {
+		if err := firecracker.RunNetworkHelper(ctx, helper, "net-down", nil, nil, nil, args...); err != nil {
+			return fmt.Errorf("tear down network: %w", err)
+		}
+	}
+	return nil
 }
 
 func (b *FirecrackerBuilder) Build(ctx context.Context, req BuildRequest, logf func(string)) (BuildArtifact, error) {

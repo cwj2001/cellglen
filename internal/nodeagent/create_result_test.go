@@ -104,6 +104,50 @@ func TestCreateResultAbsenceAndReadyAreReadOnly(t *testing.T) {
 	})
 }
 
+func TestCreateResultAuthenticatesPinBeforeComparingClientIntent(t *testing.T) {
+	ctx := t.Context()
+	f := newTemplateSyncFixture(t, true, nil)
+	tpl := f.publish(t, "runtime", "first")
+	_, err := f.service.(TemplateSyncService).SyncTemplate(ctx, tpl)
+	mustOK(t, err)
+	intent := createIntentRequest(f.harness)
+	intent.TemplateID = tpl.TemplateID
+	submit := intent
+	submit.TemplateManifestSHA256 = tpl.ManifestSHA256
+	_, err = f.service.Create(ctx, submit)
+	mustOK(t, err)
+	lookupCreateResult(t, f.service, intent, true, "accepted", "ready")
+	lookupCreateResult(t, f.service, submit, true, "accepted", "ready")
+	changed := submit
+	changed.TemplateManifestSHA256 = testTemplateDigest("replacement")
+	requireCreateResultConflict(t, f.service, changed)
+	for _, replay := range []CreateRequest{intent, changed} {
+		if _, err := f.service.Create(ctx, replay); !errors.Is(err, ErrConflict) {
+			t.Fatalf("direct Create replay changed its pin: %v", err)
+		}
+	}
+
+	// A canonical command with a substituted pin must still fail the stored
+	// digest check, even when the client has no pin of its own.
+	key := "create:" + intent.OperationID
+	var raw []byte
+	mustOK(t, f.agent.journal.db.QueryRow("SELECT payload FROM intents WHERE key=?", key).Scan(&raw))
+	var accepted command
+	mustOK(t, json.Unmarshal(raw, &accepted))
+	if accepted.Create.TemplateManifestSHA256 != tpl.ManifestSHA256 {
+		t.Fatal("journal did not retain the admitted generation")
+	}
+	accepted.Create.TemplateManifestSHA256 = changed.TemplateManifestSHA256
+	raw, err = json.Marshal(accepted)
+	mustOK(t, err)
+	_, err = f.agent.journal.db.Exec("UPDATE intents SET payload=? WHERE key=?", raw, key)
+	mustOK(t, err)
+	got := lookupCreateResult(t, f.service, intent, true, "accepted", "unknown")
+	if got.Code != "evidence_inconsistent" || f.engine.starts != 1 {
+		t.Fatalf("substituted pin was not fenced: %s, starts=%d", got.Code, f.engine.starts)
+	}
+}
+
 func TestCreateResultNormalizesEmptyMapsLikeOriginalCommand(t *testing.T) {
 	testServices(t, func(t *testing.T, h *harness, s Service) {
 		q := createIntentRequest(h)

@@ -328,7 +328,8 @@ func (s *sandboxGateway) postCreateIntent(w http.ResponseWriter, r *http.Request
 		s.writeCreateIntent(w, true, locator, before, false)
 		return
 	}
-	if status, code := s.createIntentAdmission(r.Context(), locator.Owner, command); status != 0 {
+	resolvedManifest, status, code := s.createIntentAdmission(r.Context(), locator.Owner, command)
+	if status != 0 {
 		result := nodeagent.CreateResult{Acceptance: "unaccepted", State: "not_accepted", Code: code}
 		if status == http.StatusServiceUnavailable {
 			result.Acceptance, result.State = "unknown", "unknown"
@@ -337,10 +338,11 @@ func (s *sandboxGateway) postCreateIntent(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Exactly one submission after an absence proof. The node serializes races
-	// and binds the original command digest; neither projection nor reentry calls
-	// the old Create replay path on accepted or uncertain evidence.
-	_, createErr := service.Create(r.Context(), command)
+	// Pin only the submission. Both result lookups compare the client's
+	// original intent, independently of the generation chosen at admission.
+	submit := command
+	submit.TemplateManifestSHA256 = resolvedManifest
+	_, createErr := service.Create(r.Context(), submit)
 	if s.createIntentRejection(w, createErr) {
 		return
 	}
@@ -382,43 +384,44 @@ func (s *sandboxGateway) postCreateIntent(w http.ResponseWriter, r *http.Request
 
 // Current controller policy applies only to a proven new admission. It must not
 // reinterpret accepted history or merge mutable template/environment defaults.
-func (s *sandboxGateway) createIntentAdmission(ctx context.Context, owner core.ExecutionOwner, command nodeagent.CreateRequest) (int, string) {
+func (s *sandboxGateway) createIntentAdmission(ctx context.Context, owner core.ExecutionOwner, command nodeagent.CreateRequest) (string, int, string) {
 	if _, exists := s.bindings[command.StorageBindingID]; !exists {
-		return http.StatusBadRequest, "storage_binding_missing"
+		return "", http.StatusBadRequest, "storage_binding_missing"
 	}
 	if command.TimeoutSeconds > s.cfg.MaxTimeoutSeconds {
-		return http.StatusBadRequest, "invalid_request"
+		return "", http.StatusBadRequest, "invalid_request"
 	}
 	id, manifest, err := s.resolveTemplate(ctx, command.TemplateID)
 	if errors.Is(err, templatebuild.ErrNotReady) || errors.Is(err, templatebuild.ErrDeleting) {
-		return http.StatusConflict, "template_not_ready"
+		return "", http.StatusConflict, "template_not_ready"
 	}
 	if err != nil {
-		return http.StatusServiceUnavailable, "template_unavailable"
+		return "", http.StatusServiceUnavailable, "template_unavailable"
 	}
 	// A stable intent binds the exact submitted command, not a mutable alias.
 	if id != command.TemplateID {
-		return http.StatusBadRequest, "invalid_request"
+		return "", http.StatusBadRequest, "invalid_request"
 	}
 	s.router.mu.RLock()
 	defer s.router.mu.RUnlock()
 	n := s.router.byID[owner.NodeID]
 	if n == nil || n.info.Owner != owner || n.policyUnknown {
-		return http.StatusServiceUnavailable, "owner_unavailable"
+		return "", http.StatusServiceUnavailable, "owner_unavailable"
 	}
 	if n.draining {
-		return http.StatusConflict, "node_draining"
+		return "", http.StatusConflict, "node_draining"
 	}
 	if n.info.PolicyVersion != n.policyVersion {
-		return http.StatusServiceUnavailable, "policy_unavailable"
+		return "", http.StatusServiceUnavailable, "policy_unavailable"
 	}
-	if tpl, ok := n.templateFor(command.TemplateID); !ok || manifest != "" && tpl.ManifestSHA256 != manifest {
+	tpl, ok := n.templateFor(command.TemplateID)
+	if !ok || manifest != "" && tpl.ManifestSHA256 != manifest {
 		if !n.capabilityObserved {
-			return http.StatusServiceUnavailable, "owner_unavailable"
+			return "", http.StatusServiceUnavailable, "owner_unavailable"
 		}
-		return http.StatusBadRequest, "invalid_request"
+		return "", http.StatusBadRequest, "invalid_request"
 	}
-	return 0, ""
+	return tpl.ManifestSHA256, 0, ""
 }
 
 func (s *sandboxGateway) createIntentLookupRejection(w http.ResponseWriter, err error) bool {
@@ -452,8 +455,10 @@ func createIntentRefusal(err error) (int, string) {
 		return 0, ""
 	}
 	switch execution.Code {
-	case "node_draining", "policy_version_conflict":
+	case "node_draining", "policy_version_conflict", "template_manifest_mismatch":
 		return http.StatusConflict, execution.Code
+	case "template_unavailable":
+		return http.StatusServiceUnavailable, execution.Code
 	case "node_capacity":
 		return http.StatusTooManyRequests, execution.Code
 	case "invalid_request", "storage_binding_missing":

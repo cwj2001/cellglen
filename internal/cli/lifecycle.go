@@ -547,24 +547,25 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 		r.effect = true
 		r.descriptor = true
 		var c struct {
-			Version          int      `json:"version,omitempty"`
-			State            string   `json:"state,omitempty"`
-			CheckpointID     string   `json:"checkpointID,omitempty"`
-			NodeIncarnation  string   `json:"nodeIncarnation,omitempty"`
-			Generation       uint64   `json:"generation,omitempty"`
-			TemplateID       string   `json:"templateID,omitempty"`
-			CPUCount         int      `json:"cpuCount,omitempty"`
-			MemoryMB         int      `json:"memoryMB,omitempty"`
-			DiskSizeMB       int      `json:"diskSizeMB,omitempty"`
-			ManifestSHA256   string   `json:"manifestSHA256"`
-			ManifestVersion  int      `json:"manifestVersion,omitempty"`
-			Timeout          *int     `json:"timeout,omitempty"`
-			NodeID           string   `json:"nodeID,omitempty"`
-			OperationID      string   `json:"operationID,omitempty"`
-			SandboxID        string   `json:"sandboxID,omitempty"`
-			StorageBindingID string   `json:"storageBindingID,omitempty"`
-			StorageMode      string   `json:"storageMode,omitempty"`
-			CredentialRoutes []string `json:"credentialRoutes,omitempty"`
+			Version                int      `json:"version,omitempty"`
+			State                  string   `json:"state,omitempty"`
+			CheckpointID           string   `json:"checkpointID,omitempty"`
+			NodeIncarnation        string   `json:"nodeIncarnation,omitempty"`
+			Generation             uint64   `json:"generation,omitempty"`
+			TemplateID             string   `json:"templateID,omitempty"`
+			TemplateManifestSHA256 string   `json:"templateManifestSHA256,omitempty"`
+			CPUCount               int      `json:"cpuCount,omitempty"`
+			MemoryMB               int      `json:"memoryMB,omitempty"`
+			DiskSizeMB             int      `json:"diskSizeMB,omitempty"`
+			ManifestSHA256         string   `json:"manifestSHA256"`
+			ManifestVersion        int      `json:"manifestVersion,omitempty"`
+			Timeout                *int     `json:"timeout,omitempty"`
+			NodeID                 string   `json:"nodeID,omitempty"`
+			OperationID            string   `json:"operationID,omitempty"`
+			SandboxID              string   `json:"sandboxID,omitempty"`
+			StorageBindingID       string   `json:"storageBindingID,omitempty"`
+			StorageMode            string   `json:"storageMode,omitempty"`
+			CredentialRoutes       []string `json:"credentialRoutes,omitempty"`
 		}
 		var original []byte
 		if *request != "" {
@@ -630,6 +631,7 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 			}
 		}
 		if !validSHA256Hex(c.ManifestSHA256) ||
+			(c.TemplateManifestSHA256 != "" && !validSHA256Hex(c.TemplateManifestSHA256)) ||
 			(c.Version != 0 && c.Version != 1) ||
 			(c.ManifestVersion < 0 || c.ManifestVersion > 2) ||
 			(c.CheckpointID != "" && c.CheckpointID != id) ||

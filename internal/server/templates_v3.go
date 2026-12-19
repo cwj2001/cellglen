@@ -224,12 +224,37 @@ func templateBuildError(w http.ResponseWriter, err error) {
 	}
 }
 
-// Only a definitive namespace miss permits the static node catalog fallback.
-func (s *sandboxGateway) resolveTemplate(ctx context.Context, name string) (id, manifest string, err error) {
-	if s.templateMetadata == nil {
-		return name, "", nil
+// Builders and replicas that have observed even one reservation fail closed.
+// The readers are immutable after startup; promotion is one-way.
+func (s *sandboxGateway) activeTemplateMetadata() templatebuild.MetadataReader {
+	if s.templateMetadata != nil {
+		return s.templateMetadata
 	}
-	rec, err := s.templateMetadata.LookupTemplate(ctx, name)
+	if s.managedMetadataActive.Load() {
+		return s.probeTemplateMetadata
+	}
+	return nil
+}
+
+func (s *sandboxGateway) lookupManagedTemplate(ctx context.Context, name string) (templatebuild.BuildRecord, error) {
+	if reader := s.activeTemplateMetadata(); reader != nil {
+		return reader.LookupTemplate(ctx, name)
+	}
+	if s.probeTemplateMetadata == nil {
+		return templatebuild.BuildRecord{}, templatebuild.ErrNotFound
+	}
+	rec, err := s.probeTemplateMetadata.LookupTemplate(ctx, name)
+	if err == nil {
+		s.managedMetadataActive.Store(true)
+	} else if !s.managedMetadataActive.Load() {
+		// A concurrent positive probe also makes this read strict.
+		return templatebuild.BuildRecord{}, templatebuild.ErrNotFound
+	}
+	return rec, err
+}
+
+func (s *sandboxGateway) resolveTemplate(ctx context.Context, name string) (id, manifest string, err error) {
+	rec, err := s.lookupManagedTemplate(ctx, name)
 	if errors.Is(err, templatebuild.ErrNotFound) {
 		return name, "", nil
 	}
@@ -246,12 +271,25 @@ func (s *sandboxGateway) resolveTemplate(ctx context.Context, name string) (id, 
 // node entry. The SDK also lists published templates without a ready host.
 func (s *sandboxGateway) visibleTemplates(ctx context.Context, includeUninstalled bool) (templateCatalogResponse, map[string]*templatebuild.BuildRecord, error) {
 	catalog := s.router.templateCatalog(s.cfg.TemplateID)
-	if s.templateMetadata == nil {
+	reader := s.activeTemplateMetadata()
+	if reader == nil {
+		reader = s.probeTemplateMetadata
+		if reader == nil {
+			return catalog, nil, nil
+		}
+	}
+	managed, err := reader.ListManagedTemplates(ctx)
+	if err != nil {
+		if s.activeTemplateMetadata() == nil {
+			return catalog, nil, nil
+		}
+		return templateCatalogResponse{}, nil, err
+	}
+	if len(managed) == 0 {
 		return catalog, nil, nil
 	}
-	managed, err := s.templateMetadata.ListManagedTemplates(ctx)
-	if err != nil {
-		return templateCatalogResponse{}, nil, err
+	if s.templateMetadata == nil {
+		s.managedMetadataActive.Store(true)
 	}
 	builds := make(map[string]*templatebuild.BuildRecord, len(managed))
 	for i := range managed {
@@ -407,8 +445,8 @@ func (s *sandboxGateway) deleteTemplateV3(w http.ResponseWriter, r *http.Request
 			templateBuildError(w, err)
 			return
 		}
-	} else if s.templateMetadata != nil {
-		_, err := s.templateMetadata.LookupTemplate(r.Context(), id)
+	} else {
+		_, err := s.lookupManagedTemplate(r.Context(), id)
 		if err == nil {
 			err = templatebuild.ErrDisabled
 		}

@@ -68,6 +68,7 @@ type Agent struct {
 	observationProofs      map[string][32]byte
 	infoEnvelope           placementEnvelope
 	templateStore          templatebuild.ArtifactStore
+	templateCacheID        string
 	templateCtx            context.Context
 	stopTemplates          context.CancelFunc
 	templateMu             sync.Mutex // Serializes cache publication/removal; acquired before mu.
@@ -124,6 +125,9 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (*
 	}
 	var templateStore templatebuild.ArtifactStore
 	if c.TemplateStore != nil {
+		if err = validateTemplateCacheDir(c, c.TemplateCacheDir, true); err != nil {
+			return nil, err
+		}
 		if err = protectedDir(c.TemplateCacheDir); err != nil {
 			return nil, errors.New("nodeagent templateCacheDir requires an owned private directory")
 		}
@@ -172,9 +176,7 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (*
 	for id := range templates {
 		a.staticTemplates[id] = true
 	}
-	if templateStore != nil {
-		a.dynamicTemplateDirs = make(map[string]templateRegistration)
-	}
+	a.dynamicTemplateDirs = make(map[string]templateRegistration)
 	a.guestTransport.DialContext = guestproxy.StreamDialContext(a.guestTransport.DialContext)
 	a.diagnosticCursorKey = randomID()
 	a.diagnosticSlots = make(chan struct{}, 16)
@@ -207,14 +209,12 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (*
 			}
 		}
 	}
-	if templateStore != nil {
-		if err = a.restoreTemplates(startup); err != nil {
-			j.close()
-			if t != nil {
-				t.CloseIdleConnections()
-			}
-			return nil, err
+	if err = a.restoreTemplates(startup); err != nil {
+		j.close()
+		if t != nil {
+			t.CloseIdleConnections()
 		}
+		return nil, err
 	}
 	a.publishTemplateCatalog()
 	ctx, cancel := context.WithCancel(context.Background())

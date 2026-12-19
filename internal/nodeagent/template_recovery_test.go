@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
@@ -40,6 +41,288 @@ func (f *templateSyncFixture) restart(t *testing.T, native *suspensionStateEngin
 	mustOK(t, err)
 	f.agent, f.service = service.(*Agent), service
 	return registry
+}
+
+func TestTemplateCacheConfigIsolation(t *testing.T) {
+	h := newHarnessConfig(t, nil, 21000, 21010)
+	base := t.TempDir()
+	c := h.cfg
+	c.StateDir = filepath.Join(base, "state", "agent")
+	c.Worker.Home = filepath.Join(base, "runtime", "home")
+	c.Worker.TemplateDir = filepath.Join(base, "static", "base")
+	c.TemplateStore = &templatebuild.StoreConfig{LocalDir: filepath.Join(base, "storage", "bundles")}
+	c.NodeResources.StateDir = filepath.Join(base, "quota", "pool")
+	normalized, err := NormalizeConfigFields(c, true)
+	mustOK(t, err)
+	if normalized.TemplateCacheDir != filepath.Join(c.StateDir, "template-cache") {
+		t.Fatalf("unexpected default cache: %s", normalized.TemplateCacheDir)
+	}
+	for _, allowed := range []string{filepath.Join(c.StateDir, "online"), c.Worker.Home + "-cache", c.TemplateStore.LocalDir + "-cache"} {
+		c.TemplateCacheDir = allowed
+		_, err = NormalizeConfigFields(c, true)
+		mustOK(t, err)
+	}
+	reject := func(cfg Config, dir string) {
+		t.Helper()
+		cfg.TemplateCacheDir = dir
+		if _, err := NormalizeConfigFields(cfg, true); err == nil {
+			t.Errorf("accepted overlapping template cache %q", dir)
+		}
+	}
+	for _, bad := range []string{c.StateDir, filepath.Dir(c.StateDir), "/", "relative", base + "/other/../cache",
+		filepath.Dir(c.StorageBindings[0].Storage.CredentialsFile)} {
+		reject(c, bad)
+	}
+	for _, name := range []string{"checkpoint-downloads", "checkpoint-exports", "outcomes", "agent.sqlite", "agent.sqlite-wal", "agent.lock", "egress-audit.sqlite"} {
+		reject(c, filepath.Join(c.StateDir, name))
+		reject(c, filepath.Join(c.StateDir, name, "cache"))
+	}
+	checkOverlap := func(cfg Config, dir string) {
+		t.Helper()
+		for _, bad := range []string{dir, filepath.Dir(dir), filepath.Join(dir, "nested")} {
+			reject(cfg, bad)
+		}
+	}
+	for _, dir := range []string{c.Worker.Home, c.Worker.TemplateDir, c.TemplateStore.LocalDir, c.NodeResources.StateDir} {
+		checkOverlap(c, dir)
+	}
+	c.Worker.TemplateDir, c.TemplateID = "", ""
+	c.Worker.Templates = []worker.TemplateConfig{{ID: "static", Dir: filepath.Join(base, "multi", "app"), CPUCount: 1, MemoryMB: 128, DiskSizeMB: 1}}
+	_, err = NormalizeConfigFields(c, true)
+	mustOK(t, err)
+	checkOverlap(c, c.Worker.Templates[0].Dir)
+	c.TemplateStore = nil
+	reject(c, c.Worker.Home)
+}
+
+func TestTemplateCacheRejectsAliasedAndForeignRoots(t *testing.T) {
+	f := newTemplateSyncFixture(t, false, nil)
+	f.stop()
+	alias := filepath.Join(t.TempDir(), "alias")
+	mustOK(t, os.Symlink(f.cfg.Worker.Home, alias))
+	refuse := func(cfg Config, engine worker.Engine) {
+		t.Helper()
+		if service, err := NewLocal(cfg, engine, f.resources); err == nil {
+			service.Close()
+			t.Fatalf("accepted unsafe cache %q", cfg.TemplateCacheDir)
+		}
+	}
+	cfg := f.cfg
+	cfg.TemplateCacheDir = filepath.Join(alias, "cache")
+	refuse(cfg, f.engine)
+	if _, err := os.Lstat(filepath.Join(f.cfg.Worker.Home, "cache")); !os.IsNotExist(err) {
+		t.Fatalf("cache created through symlink: %v", err)
+	}
+	cfg = f.cfg
+	cfg.StateDir = filepath.Join(t.TempDir(), "other-journal")
+	refuse(cfg, f.engine)
+	f.restart(t, nil)
+}
+
+func TestTemplateRecoveryPreservesUnrelatedEntries(t *testing.T) {
+	f := newTemplateSyncFixture(t, false, nil)
+	dir := f.cfg.TemplateCacheDir
+	files := []string{filepath.Join(dir, "operator.txt")}
+	for _, name := range []string{"unrelated-sentinel", ".template-123", "tplstage-" + randomID(), "app-0123456789abcdef"} {
+		mustOK(t, os.Mkdir(filepath.Join(dir, name), 0700))
+		files = append(files, filepath.Join(dir, name, "snapshot.mem"))
+	}
+	for _, path := range files {
+		mustOK(t, os.WriteFile(path, []byte("untouched"), 0600))
+	}
+	link := filepath.Join(dir, "operator-link")
+	mustOK(t, os.Symlink(files[0], link))
+	f.restart(t, nil)
+	for _, path := range files {
+		data, err := os.ReadFile(path)
+		if err != nil || string(data) != "untouched" {
+			t.Fatalf("recovery changed %q: %q, %v", path, data, err)
+		}
+	}
+	if target, err := os.Readlink(link); err != nil || target != files[0] {
+		t.Fatalf("recovery changed link: %q, %v", target, err)
+	}
+}
+
+func TestTemplateRecoveryRelocatedCacheRetainsQuota(t *testing.T) {
+	ctx := t.Context()
+	f := newQuotaTemplateFixture(t)
+	original := f.cfg.TemplateCacheDir
+	for _, id := range []string{"kept", "retired"} {
+		_, err := f.agent.SyncTemplate(ctx, f.publish(t, id, "first"))
+		mustOK(t, err)
+	}
+	kept, retired := f.agent.dynamicTemplateDirs["kept"], f.agent.dynamicTemplateDirs["retired"]
+	_, err := f.agent.journal.db.Exec("DELETE FROM authority WHERE key=?", templateKey+"retired")
+	mustOK(t, err)
+	// Neither namespace alone proves the location of a pre-upgrade claim.
+	for _, key := range []string{"tplstage-unlocated", "template-source:unlocated"} {
+		_, err := f.resources.ReserveCache(ctx, key, worker.DiskCacheTemplate, f.cfg.Worker.Home, 4096, 1)
+		mustOK(t, err)
+	}
+	before := f.resources.Status()
+	f.cfg.TemplateCacheDir = filepath.Join(t.TempDir(), "moved")
+	f.restart(t, nil)
+	if f.agent.templateReady("kept") {
+		t.Fatal("advertised a source outside the configured root")
+	}
+	for _, reg := range []templateRegistration{kept, retired} {
+		mustOK(t, validateCachedTemplate(ctx, reg.Dir, reg.Bundle))
+	}
+	if st := f.resources.Status(); st.CommittedCacheBytes != before.CommittedCacheBytes || st.CommittedCacheInodes != before.CommittedCacheInodes {
+		t.Fatalf("relocation credited unproven absence: %+v", st)
+	}
+	f.cfg.TemplateCacheDir = original
+	f.restart(t, nil)
+	if !f.agent.templateReady("kept") {
+		t.Fatal("registration lost custody after returning to original root")
+	}
+	if _, err := os.Lstat(retired.Dir); !os.IsNotExist(err) {
+		t.Fatalf("original root did not recover retired source: %v", err)
+	}
+	keys, err := f.resources.ListCacheKeys(f.cfg.Worker.Home, templateStageKeyPrefix, legacyTemplateSourcePrefix)
+	mustOK(t, err)
+	slices.Sort(keys)
+	want := []string{kept.CacheKey, "tplstage-unlocated", "template-source:unlocated"}
+	slices.Sort(want)
+	if !slices.Equal(keys, want) {
+		t.Fatalf("unexpected charges after recovery: %v", keys)
+	}
+}
+
+func TestTemplateRemovalWithStoreDisabled(t *testing.T) {
+	for _, mode := range []string{"configured-root", "omitted-root"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			f := newQuotaTemplateFixture(t)
+			req := f.publish(t, "offline", "first")
+			_, err := f.agent.SyncTemplate(ctx, req)
+			mustOK(t, err)
+			reg := f.agent.dynamicTemplateDirs[req.TemplateID]
+			store, cache := f.cfg.TemplateStore, f.cfg.TemplateCacheDir
+			f.cfg.TemplateStore = nil
+			if mode == "omitted-root" {
+				f.cfg.TemplateCacheDir = ""
+			}
+			registry := f.restart(t, nil)
+			if f.agent.templateReady(req.TemplateID) || len(registry.installed) != 0 {
+				t.Fatal("disabled store installed an online template")
+			}
+			_, err = f.agent.SyncTemplate(ctx, req)
+			requireTemplateCode(t, err, "template_sync_unsupported")
+			requireTemplateCode(t, f.agent.RemoveTemplate(ctx, f.cfg.TemplateID), "template_static_conflict")
+			if st := f.resources.Status(); st.CommittedCacheBytes == 0 || st.CommittedCacheInodes == 0 {
+				t.Fatal("disabling the store abandoned source custody")
+			}
+			mustOK(t, f.agent.RemoveTemplate(ctx, req.TemplateID))
+			if _, err := os.Stat(reg.Dir); !os.IsNotExist(err) {
+				t.Fatalf("retired extraction remains: %v", err)
+			}
+			if st := f.resources.Status(); st.CommittedCacheBytes != 0 || st.CommittedCacheInodes != 0 {
+				t.Fatalf("disabled removal leaked quota: %+v", st)
+			}
+			requireTemplateCode(t, f.agent.RemoveTemplate(ctx, req.TemplateID), "not_found")
+			f.cfg.TemplateStore, f.cfg.TemplateCacheDir = store, cache
+			registry = f.restart(t, nil)
+			if len(registry.installed) != 0 || f.agent.templateReady(req.TemplateID) {
+				t.Fatal("deleted template reappeared when the store returned")
+			}
+			requireTemplateCode(t, f.agent.RemoveTemplate(ctx, req.TemplateID), "not_found")
+		})
+	}
+}
+
+func TestTemplateRemovalWithStoreDisabledChecksDependencies(t *testing.T) {
+	for _, kind := range []string{"instance", "snapshot"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx := t.Context()
+			f := newTemplateSyncFixture(t, false, nil)
+			req := f.publish(t, "used", "first")
+			_, err := f.agent.SyncTemplate(ctx, req)
+			mustOK(t, err)
+			create := f.request()
+			create.TemplateID = req.TemplateID
+			i, err := f.agent.Create(ctx, create)
+			mustOK(t, err)
+			var snap core.Snapshot
+			if kind == "snapshot" {
+				snap, err = f.agent.Capture(ctx, i.ID, "retained")
+				mustOK(t, err)
+				mustOK(t, f.agent.Remove(ctx, i.ID))
+			}
+			store := f.cfg.TemplateStore
+			f.cfg.TemplateStore = nil
+			f.restart(t, nil)
+			requireTemplateCode(t, f.agent.RemoveTemplate(ctx, req.TemplateID), "template_in_use")
+			if kind == "snapshot" {
+				var saved []byte
+				mustOK(t, f.agent.journal.db.QueryRow("SELECT payload FROM forks WHERE id=?", snap.ID).Scan(&saved))
+				_, err = f.agent.journal.db.Exec("UPDATE forks SET payload='invalid' WHERE id=?", snap.ID)
+				mustOK(t, err)
+				requireTemplateCode(t, f.agent.RemoveTemplate(ctx, req.TemplateID), "template_use_unknown")
+				_, err = f.agent.journal.db.Exec("UPDATE forks SET payload=? WHERE id=?", saved, snap.ID)
+				mustOK(t, err)
+			}
+			f.cfg.TemplateStore = store
+			f.restart(t, nil)
+			if !f.agent.templateReady(req.TemplateID) {
+				t.Fatal("refused deletion lost the registration")
+			}
+		})
+	}
+}
+
+func TestTemplateRemovalWithStoreDisabledRequiresAuthority(t *testing.T) {
+	f := newTemplateSyncFixture(t, false, nil)
+	ctx := t.Context()
+	req := f.publish(t, "offline", "first")
+	_, err := f.agent.SyncTemplate(ctx, req)
+	mustOK(t, err)
+	reg := f.agent.dynamicTemplateDirs[req.TemplateID]
+	f.cfg.TemplateStore = nil
+	f.restart(t, nil)
+	// A read failure must not be reported to the controller as absence.
+	_, err = f.agent.journal.db.Exec("CREATE TEMP TABLE authority(key TEXT PRIMARY KEY)")
+	mustOK(t, err)
+	requireTemplateCode(t, f.agent.RemoveTemplate(ctx, req.TemplateID), "template_unregistration_failed")
+	_, err = f.agent.journal.db.Exec("DROP TABLE temp.authority")
+	mustOK(t, err)
+	_, err = f.agent.journal.db.Exec("UPDATE authority SET value='invalid' WHERE key=?", templateKey+req.TemplateID)
+	mustOK(t, err)
+	f.restart(t, nil)
+	requireTemplateCode(t, f.agent.RemoveTemplate(ctx, req.TemplateID), "template_unregistration_failed")
+	mustOK(t, validateCachedTemplate(ctx, reg.Dir, reg.Bundle))
+}
+
+func TestTemplateRemovalWithStoreDisabledRequiresOriginalRoot(t *testing.T) {
+	ctx := t.Context()
+	f := newQuotaTemplateFixture(t)
+	req := f.publish(t, "offline", "first")
+	_, err := f.agent.SyncTemplate(ctx, req)
+	mustOK(t, err)
+	reg := f.agent.dynamicTemplateDirs[req.TemplateID]
+	store, root := f.cfg.TemplateStore, f.cfg.TemplateCacheDir
+	f.cfg.TemplateStore, f.cfg.TemplateCacheDir = nil, ""
+	f.restart(t, nil)
+	before := f.resources.Status()
+	mustOK(t, os.Rename(root, root+"-original"))
+	mustOK(t, os.MkdirAll(reg.Dir, 0700))
+	sentinel := filepath.Join(reg.Dir, "snapshot.mem")
+	mustOK(t, os.WriteFile(sentinel, []byte("preserve"), 0600))
+	requireTemplateCode(t, f.agent.RemoveTemplate(ctx, req.TemplateID), "template_cache_cleanup_failed")
+	if data, err := os.ReadFile(sentinel); err != nil || string(data) != "preserve" {
+		t.Fatalf("removed an unowned replacement: %q, %v", data, err)
+	}
+	if st := f.resources.Status(); st.CommittedCacheBytes != before.CommittedCacheBytes || st.CommittedCacheInodes != before.CommittedCacheInodes {
+		t.Fatalf("lost charge despite missing custody: %+v", st)
+	}
+	mustOK(t, os.Rename(root, root+"-unrelated"))
+	mustOK(t, os.Rename(root+"-original", root))
+	f.cfg.TemplateStore, f.cfg.TemplateCacheDir = store, root
+	f.restart(t, nil)
+	if st := f.resources.Status(); st.CommittedCacheBytes != 0 || st.CommittedCacheInodes != 0 || f.agent.templateReady(req.TemplateID) {
+		t.Fatalf("retirement did not finish after custody returned: %+v", st)
+	}
 }
 
 func TestTemplateRecoveryRestoresRunningAndSuspendedBeforeProofs(t *testing.T) {

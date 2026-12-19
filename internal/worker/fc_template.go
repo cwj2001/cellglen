@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -125,6 +126,11 @@ func loadFCTemplatesWithQuota(c Config, resources *NodeResources) ([]fcValidated
 			return nil, err
 		}
 	}
+	// NewFirecracker runs before the agent can replay its dynamic catalog.
+	// Repair interrupted publications before even the first static reserve.
+	if err := reconcileFCTemplateCache(c.Home, specs, validated, resources); err != nil {
+		return nil, err
+	}
 	// Keep cache validation inside each ordered reserve/publish/commit sequence.
 	for idx := range validated {
 		if err := publishFCTemplateDirWithQuota(c.Home, specs[idx].Dir, &validated[idx], resources); err != nil {
@@ -213,9 +219,137 @@ func fcTemplateCacheBytes(m fctemplate.Manifest) (int64, error) {
 	return total, nil
 }
 
+const (
+	fcTemplateStagePrefix     = ".template-"
+	fcTemplateAllocatedInodes = 5 // directory, manifest and three restore artifacts
+)
+
+// Publishers may run concurrently, but a startup scan must never mistake a
+// live publisher's staging directory or reservation for a crash remnant.
+func lockFCTemplateParent(parent string, mode int) (*os.File, error) {
+	dir, err := os.OpenFile(parent, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(dir.Fd()), mode); err != nil {
+		dir.Close()
+		return nil, err
+	}
+	return dir, nil
+}
+
+func reconcileFCTemplateCache(home string, specs []TemplateConfig, static []fcValidatedTemplate, resources *NodeResources) error {
+	parent := filepath.Join(home, "snapshots")
+	dir, err := lockFCTemplateParent(parent, unix.LOCK_EX)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return err
+	}
+	protected := func(path string) bool {
+		for i, spec := range specs {
+			if static[i].cacheDir == path || spec.Dir == path || strings.HasPrefix(spec.Dir, path+"/") {
+				return true
+			}
+		}
+		return false
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), fcTemplateStagePrefix) {
+			continue
+		}
+		path := filepath.Join(parent, entry.Name())
+		if protected(path) {
+			continue
+		}
+		if err := existingPrivateDir(path); err != nil {
+			return err
+		}
+		if err := os.RemoveAll(path); err != nil {
+			return err
+		}
+	}
+	// The old staging names were not keyed. Prove all are gone before
+	// crediting any missing destination or adopting an interrupted rename.
+	if err := dir.Sync(); err != nil {
+		return err
+	}
+	claims, err := resources.pendingTemplateClaims(home)
+	if err != nil {
+		return err
+	}
+	// Only the immutable on-disk edges are available before worker construction.
+	backings := Firecracker{w: &Worker{config: Config{Home: home}}}
+	for i := range claims {
+		claim := &claims[i]
+		identity := strings.TrimPrefix(claim.key, "template:")
+		name := fcTemplateBasePrefix + identity
+		path := filepath.Join(parent, name)
+		if _, err := os.Lstat(path); os.IsNotExist(err) {
+			if err := claim.Release(); err != nil {
+				return err
+			}
+			continue
+		} else if err != nil {
+			return err
+		}
+		if err := existingPrivateDir(path); err != nil {
+			return err
+		}
+		manifest, err := fctemplate.Read(path)
+		if err == nil {
+			var actual string
+			actual, err = manifest.Identity()
+			if err == nil && actual != identity {
+				err = errors.New("Firecracker cached template identity mismatch")
+			}
+			if err == nil {
+				err = validateFCCache(path, manifest)
+			}
+		}
+		if err == nil {
+			bytes, err := fcTemplateCacheBytes(manifest)
+			if err != nil || bytes != claim.bytes || claim.inodes != DefaultTemplateCacheHostInodes {
+				return errors.New("interrupted Firecracker cache reservation does not match template")
+			}
+			if err := claim.Commit(0, fcTemplateAllocatedInodes); err != nil {
+				return err
+			}
+			continue
+		}
+		// Unreadable is not the same as corrupt. Nor may a broken cache
+		// invalidate a configured template, VM origin or retained diff.
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, unix.ELOOP) {
+			return err
+		}
+		if protected(path) || backings.templateBackingInUse(name) {
+			continue
+		}
+		if err := os.RemoveAll(path); err != nil {
+			return err
+		}
+		if err := dir.Sync(); err != nil {
+			return err
+		}
+		if err := claim.Release(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func publishFCTemplateDirWithQuota(home, sourceDir string, t *fcValidatedTemplate, resources *NodeResources) error {
 	m, dest := t.manifest, t.cacheDir
 	parent := filepath.Dir(dest)
+	dir, err := lockFCTemplateParent(parent, unix.LOCK_SH)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
 	var cacheClaim *DiskCacheClaim
 	if resources != nil && resources.DiskQuotaEnabled() {
 		cacheBytes, err := fcTemplateCacheBytes(m)
@@ -238,7 +372,7 @@ func publishFCTemplateDirWithQuota(home, sourceDir string, t *fcValidatedTemplat
 			// Only the winner owns this rename. Never unlink a pre-existing
 			// cache on a failed validation or a losing concurrent publish.
 			if os.RemoveAll(dest) == nil {
-				_ = syncFCPath(parent)
+				_ = dir.Sync()
 			}
 		}
 		if cacheClaim != nil && !published {
@@ -248,23 +382,23 @@ func publishFCTemplateDirWithQuota(home, sourceDir string, t *fcValidatedTemplat
 				stagingGone = stagingRmErr == nil && os.IsNotExist(statErr)
 			}
 			_, destErr := os.Lstat(dest)
-			if stagingGone && os.IsNotExist(destErr) {
+			if stagingGone && os.IsNotExist(destErr) && dir.Sync() == nil {
 				_ = cacheClaim.Release()
 			} else {
 				_ = cacheClaim.MarkUnknown("template-cache-publish-incomplete")
 			}
 		}
 	}()
-	_, err := os.Lstat(dest)
+	_, err = os.Lstat(dest)
 	if err == nil {
 		if err = validateFCCache(dest, m); err != nil {
 			return fmt.Errorf("refusing invalid Firecracker template cache: %w", err)
 		}
-		if err = syncFCPath(parent); err != nil {
+		if err = dir.Sync(); err != nil {
 			return err
 		}
 		if cacheClaim != nil {
-			if err = cacheClaim.Commit(0, 5); err != nil {
+			if err = cacheClaim.Commit(0, fcTemplateAllocatedInodes); err != nil {
 				return err
 			}
 		}
@@ -273,7 +407,7 @@ func publishFCTemplateDirWithQuota(home, sourceDir string, t *fcValidatedTemplat
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	staging, err = os.MkdirTemp(parent, ".template-")
+	staging, err = os.MkdirTemp(parent, fcTemplateStagePrefix)
 	if err != nil {
 		return err
 	}
@@ -319,11 +453,11 @@ func publishFCTemplateDirWithQuota(home, sourceDir string, t *fcValidatedTemplat
 	} else {
 		created = true
 	}
-	if err = syncFCPath(parent); err != nil {
+	if err = dir.Sync(); err != nil {
 		return err
 	}
 	if cacheClaim != nil {
-		if err = cacheClaim.Commit(0, 5); err != nil {
+		if err = cacheClaim.Commit(0, fcTemplateAllocatedInodes); err != nil {
 			return err
 		}
 	}
