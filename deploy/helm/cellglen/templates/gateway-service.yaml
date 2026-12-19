@@ -1,0 +1,29 @@
+{{- if .Values.gateway.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "cellglen.fullname" . }}-gateway
+  labels:
+    {{- include "cellglen.componentLabels" (dict "root" . "component" "gateway") | nindent 4 }}
+  {{- if or .Values.commonAnnotations .Values.gateway.service.annotations }}
+  annotations:
+    {{- with .Values.commonAnnotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- with .Values.gateway.service.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+spec:
+  type: {{ .Values.gateway.service.type }}
+  {{- if .Values.gateway.service.clusterIP }}
+  clusterIP: {{ .Values.gateway.service.clusterIP | quote }}
+  {{- end }}
+  ports:
+    - name: https
+      port: {{ .Values.gateway.service.port }}
+      targetPort: https
+      protocol: TCP
+  selector:
+    {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "gateway") | nindent 4 }}
+{{- end }}

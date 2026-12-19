@@ -1,0 +1,35 @@
+{{- if .Values.controller.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "cellglen.fullname" . }}-controller
+  labels:
+    {{- include "cellglen.componentLabels" (dict "root" . "component" "controller") | nindent 4 }}
+  {{- if or .Values.commonAnnotations .Values.controller.service.annotations .Values.monitoring.scrapeAnnotations.enabled }}
+  annotations:
+    {{- with .Values.commonAnnotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- if .Values.monitoring.scrapeAnnotations.enabled }}
+    prometheus.io/scrape: "true"
+    prometheus.io/scheme: "https"
+    prometheus.io/port: {{ .Values.controller.service.port | quote }}
+    prometheus.io/path: {{ .Values.monitoring.scrapeAnnotations.path | quote }}
+    {{- end }}
+    {{- with .Values.controller.service.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+spec:
+  type: {{ .Values.controller.service.type }}
+  {{- if .Values.controller.service.clusterIP }}
+  clusterIP: {{ .Values.controller.service.clusterIP | quote }}
+  {{- end }}
+  ports:
+    - name: https
+      port: {{ .Values.controller.service.port }}
+      targetPort: https
+      protocol: TCP
+  selector:
+    {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "controller") | nindent 4 }}
+{{- end }}

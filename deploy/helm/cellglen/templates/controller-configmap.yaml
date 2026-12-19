@@ -1,0 +1,15 @@
+{{- if .Values.controller.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "cellglen.fullname" . }}-controller-config
+  labels:
+    {{- include "cellglen.componentLabels" (dict "root" . "component" "controller") | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  controller.json: |
+    {{- include "cellglen.controller.configJson" . | nindent 4 }}
+{{- end }}

@@ -1,0 +1,22 @@
+{{- if and .Values.controller.enabled .Values.controller.pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "cellglen.fullname" . }}-controller
+  labels:
+    {{- include "cellglen.componentLabels" (dict "root" . "component" "controller") | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if not (kindIs "invalid" .Values.controller.pdb.minAvailable) }}
+  minAvailable: {{ .Values.controller.pdb.minAvailable }}
+  {{- end }}
+  {{- if not (kindIs "invalid" .Values.controller.pdb.maxUnavailable) }}
+  maxUnavailable: {{ .Values.controller.pdb.maxUnavailable }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "controller") | nindent 6 }}
+{{- end }}

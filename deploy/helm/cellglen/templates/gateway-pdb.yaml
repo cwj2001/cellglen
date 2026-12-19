@@ -1,0 +1,22 @@
+{{- if and .Values.gateway.enabled .Values.gateway.pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "cellglen.fullname" . }}-gateway
+  labels:
+    {{- include "cellglen.componentLabels" (dict "root" . "component" "gateway") | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if not (kindIs "invalid" .Values.gateway.pdb.minAvailable) }}
+  minAvailable: {{ .Values.gateway.pdb.minAvailable }}
+  {{- end }}
+  {{- if not (kindIs "invalid" .Values.gateway.pdb.maxUnavailable) }}
+  maxUnavailable: {{ .Values.gateway.pdb.maxUnavailable }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "gateway") | nindent 6 }}
+{{- end }}
