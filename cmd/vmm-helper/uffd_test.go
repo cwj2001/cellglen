@@ -142,6 +142,7 @@ func TestHelperRestorePinsOneRAMSource(t *testing.T) {
 func TestJailUFFDSocketMount(t *testing.T) {
 	const child = "VMM_HELPER_TEST_UFFD_MOUNT"
 	if os.Getenv(child) == "" {
+		requireUnprivilegedUserNS(t)
 		h, path := uffdFixture(t)
 		ln := listenUFFD(t, path)
 		cmd := exec.Command("unshare", "-Urnm", os.Args[0], "-test.run=^TestJailUFFDSocketMount$")

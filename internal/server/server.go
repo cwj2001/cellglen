@@ -42,7 +42,6 @@ type sandboxGateway struct {
 	cfg             Config
 	router          *executionRouter
 	dataHandler     atomic.Pointer[datagateway.Handler]
-	interpreter     codeInterpreterState
 	checkpoints     *checkpointstore.Store
 	templateBuilds  *templatebuild.Manager
 	templateDeletes sync.Map // templateID -> deletion in progress
@@ -160,7 +159,6 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/sandboxes/{id}/resume", s.api(s.resume))
 	s.registerCheckpointRoutes(mux)
 	s.registerDiagnosticRoutes(mux)
-	isCodeTokenRequest := s.registerCodeInterpreterRoutes(mux)
 	mux.HandleFunc("POST /v1/sandboxes/{id}/storage/refresh", s.api(s.refreshStorage))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	mux.HandleFunc("GET /readyz", s.readyz)
@@ -182,7 +180,7 @@ func (s *Server) routes() http.Handler {
 	}
 	mux.HandleFunc("/", s.unmatched)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.isDataRequest(r) && !isCodeTokenRequest(r) {
+		if s.isDataRequest(r) {
 			s.proxy(w, r)
 			return
 		}
@@ -202,7 +200,6 @@ func (s *Server) Close() error {
 		if s.policyDone != nil {
 			<-s.policyDone
 		}
-		s.closeCodeInterpreter()
 		s.closeExecution()
 		if s.secrets != nil {
 			_ = s.secrets.Close()
@@ -625,7 +622,6 @@ func (s *sandboxGateway) kill(w http.ResponseWriter, r *http.Request) {
 		s.instanceError(w, err)
 		return
 	}
-	s.cleanupCodeInterpreter(r.PathValue("id"))
 	w.WriteHeader(204)
 }
 

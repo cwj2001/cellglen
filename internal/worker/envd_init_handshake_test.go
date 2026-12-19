@@ -82,6 +82,26 @@ func TestWaitHealthAdaptiveBackoffFastWakeup(t *testing.T) {
 	})
 }
 
+func TestWaitHealthAllowsRestorePageFaults(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		probes := 0
+		w := &Worker{client: &http.Client{Transport: suspensionTransport(func(r *http.Request) (*http.Response, error) {
+			probes++
+			select {
+			case <-time.After(300 * time.Millisecond): // Connected guest paging in snapshot.mem.
+				return &http.Response{StatusCode: 204, Body: http.NoBody}, nil
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+		})}}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if _, err := waitHealthWith(ctx, w, handshakeInstance(12345)); err != nil || probes != 1 {
+			t.Fatalf("delayed health response: probes=%d err=%v", probes, err)
+		}
+	})
+}
+
 func TestWaitHealthBoundedPerAttemptTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		probes := 0
@@ -97,7 +117,7 @@ func TestWaitHealthBoundedPerAttemptTimeout(t *testing.T) {
 		defer cancel()
 		start := time.Now()
 		_, err := waitHealthWith(ctx, w, handshakeInstance(12345))
-		if elapsed := time.Since(start); err != nil || probes != 2 || elapsed >= 300*time.Millisecond {
+		if elapsed := time.Since(start); err != nil || probes != 2 || elapsed >= 500*time.Millisecond {
 			t.Fatalf("lost SYN: probes=%d elapsed=%v err=%v", probes, elapsed, err)
 		}
 	})

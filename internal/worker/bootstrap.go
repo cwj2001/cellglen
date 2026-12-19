@@ -59,8 +59,10 @@ var (
 	healthWaitBackoff = []time.Duration{
 		2 * time.Millisecond, 4 * time.Millisecond, 8 * time.Millisecond, 15 * time.Millisecond, 25 * time.Millisecond,
 	}
+	// The deadline includes the HTTP response. A connected file-backed
+	// guest may still be faulting in snapshot.mem pages on the first probe.
 	healthWaitAttemptTimeout = []time.Duration{
-		100 * time.Millisecond, 100 * time.Millisecond, 250 * time.Millisecond, 250 * time.Millisecond, 500 * time.Millisecond,
+		350 * time.Millisecond, 500 * time.Millisecond, time.Second, time.Second, 2 * time.Second,
 	}
 )
 

@@ -246,6 +246,24 @@ func TestNetlinkCounterScope(t *testing.T) {
 	}
 }
 
+// Probe only the prerequisite. Failures in the actual namespace test must
+// still surface even if they also report EPERM.
+func requireUnprivilegedUserNS(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("unshare"); err != nil {
+		t.Skipf("unshare not installed: %v", err)
+	}
+	probe := exec.Command("unshare", "-Urn", "true")
+	probe.Env = append(os.Environ(), "LC_ALL=C")
+	if out, err := probe.CombinedOutput(); err != nil {
+		msg := string(out)
+		if strings.Contains(msg, "Operation not permitted") || (strings.Contains(msg, "uid_map") && strings.Contains(msg, "EPERM")) {
+			t.Skipf("unprivileged userns unavailable: %s", out)
+		}
+		t.Fatalf("userns prerequisite probe failed: %v\n%s", err, out)
+	}
+}
+
 // Run in one disposable user, mount and network namespace. Do not skip
 // silently if this host cannot exercise the actual nf_tables ABI.
 func TestNFTNetlinkKernel(t *testing.T) {
@@ -253,6 +271,7 @@ func TestNFTNetlinkKernel(t *testing.T) {
 	ns, err := os.Readlink("/proc/self/ns/net")
 	nftRequire(t, err)
 	if parent := os.Getenv(marker); parent == "" {
+		requireUnprivilegedUserNS(t)
 		cmd := exec.Command("unshare", "-Urn", "-m", os.Args[0], "-test.run=^TestNFTNetlinkKernel$", "-test.v")
 		cmd.Env = append(os.Environ(), marker+"="+ns, "VMM_HELPER_TEST_MOUNT_NS=1")
 		out, err := cmd.CombinedOutput()
