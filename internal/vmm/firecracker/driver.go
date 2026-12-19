@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -72,6 +73,9 @@ const (
 type Driver struct {
 	Root, Helper string
 	DiskLimits   RootfsLimits
+
+	uffdMu       sync.Mutex
+	uffdHandlers map[string]*UFFDHandler
 
 	// Defaults to LoadJailConfig; tests can supply a non-root fixture.
 	loadAPIJailConfig func(string) (JailConfig, error)
@@ -395,10 +399,13 @@ func (d *Driver) KillSlot(ctx context.Context, id string, slot int) error {
 	}
 	return d.killWithSlot(ctx, id, slot)
 }
-func (d *Driver) killWithSlot(ctx context.Context, id string, slot int) error {
+func (d *Driver) killWithSlot(ctx context.Context, id string, slot int) (err error) {
 	v, err := d.vm(id)
 	if err != nil {
 		return err
+	}
+	if uffdErr := d.CloseUFFD(id); uffdErr != nil {
+		defer func() { err = errors.Join(err, uffdErr) }()
 	}
 	s, err := d.statusSlot(ctx, id, slot)
 	if err != nil {

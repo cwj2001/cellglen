@@ -1,0 +1,811 @@
+//go:build linux
+
+package firecracker
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
+)
+
+func uffdMust(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUFFDLinuxABI(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		got, want uintptr
+	}{
+		{"msg", unsafe.Sizeof(uffdMsg{}), 32}, {"msg.arg", unsafe.Offsetof(uffdMsg{}.arg), 8},
+		{"range", unsafe.Sizeof(uffdioRange{}), 16}, {"api", unsafe.Sizeof(uffdioAPI{}), 24},
+		{"register", unsafe.Sizeof(uffdioRegister{}), 32}, {"copy", unsafe.Sizeof(uffdioCopy{}), 40},
+		{"zeropage", unsafe.Sizeof(uffdioZeropage{}), 32}, {"copy.copy", unsafe.Offsetof(uffdioCopy{}.copy), 32},
+		{"zeropage.zeropage", unsafe.Offsetof(uffdioZeropage{}.zeropage), 24},
+		{"UFFD_API", UFFD_API, 0xaa}, {"MISSING", UFFDIO_REGISTER_MODE_MISSING, 1},
+		{"API", UFFDIO_API, 0xc018aa3f}, {"REGISTER", UFFDIO_REGISTER, 0xc020aa00},
+		{"UNREGISTER", UFFDIO_UNREGISTER, 0x8010aa01}, {"WAKE", UFFDIO_WAKE, 0x8010aa02},
+		{"COPY", UFFDIO_COPY, 0xc028aa03}, {"ZEROPAGE", UFFDIO_ZEROPAGE, 0xc020aa04},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s = %#x; linux/userfaultfd.h requires %#x", tc.name, tc.got, tc.want)
+		}
+	}
+	if [5]byte{UFFD_EVENT_PAGEFAULT, UFFD_EVENT_FORK, UFFD_EVENT_REMAP, UFFD_EVENT_REMOVE, UFFD_EVENT_UNMAP} != [5]byte{0x12, 0x13, 0x14, 0x15, 0x16} {
+		t.Fatal("wrong event numbers")
+	}
+	m := uffdMsg{arg: [3]uint64{1, 0x1234567812345678, 9}}
+	if start, end := m.removeRange(); m.pagefaultFlags() != 1 || m.pagefaultAddress() != 0x1234567812345678 || start != 1 || end != 0x1234567812345678 {
+		t.Fatal("incorrect event union layout")
+	}
+}
+
+func TestUFFDSnapshotLoadPayload(t *testing.T) {
+	for _, tc := range []struct {
+		backend          MemBackend
+		path, kind, want string
+	}{
+		{MemBackendFile, "/ignored", "File", "/restore/snapshot.mem"},
+		{MemBackendUffd, "", "Uffd", "/run/uffd.sock"},
+		{MemBackendUffd, "/jail/custom.sock", "Uffd", "/jail/custom.sock"},
+	} {
+		body, err := json.Marshal(SnapshotLoadPayload(tc.backend, tc.path))
+		uffdMust(t, err)
+		var got, want any
+		uffdMust(t, json.Unmarshal(body, &got))
+		uffdMust(t, json.Unmarshal([]byte(fmt.Sprintf(`{
+			"snapshot_path":"/restore/snapshot.state",
+			"mem_backend":{"backend_type":%q,"backend_path":%q},
+			"enable_diff_snapshots":true,"resume_vm":true,
+			"network_overrides":[{"iface_id":"eth0","host_dev_name":"tap0"}]}`, tc.kind, tc.want)), &want))
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("wrong load request: %s", body)
+		}
+	}
+}
+
+func TestUFFDResolveMemBackend(t *testing.T) {
+	for _, tc := range []struct {
+		raw   string
+		probe error
+		want  MemBackend
+		calls int
+	}{
+		{"", unix.EPERM, MemBackendFile, 0}, {"file", nil, MemBackendFile, 0}, {"FILE", nil, MemBackendFile, 0},
+		{"  AuTo\t", nil, MemBackendUffd, 1}, {"auto", unix.EPERM, MemBackendFile, 1},
+		{"auto", unix.EACCES, MemBackendFile, 1}, {"auto", fmt.Errorf("syscall: %w", unix.ENOSYS), MemBackendFile, 1},
+		{"auto", unix.EMFILE, "", 1}, {"uffd", nil, MemBackendUffd, 1}, {" UFFD ", unix.EPERM, "", 1},
+		{"uffd", unix.ENOSYS, "", 1}, {"uffd", unix.EACCES, "", 1}, {"invalid", nil, "", 0},
+	} {
+		calls := 0
+		got, reason, err := ResolveMemBackend(tc.raw, func() error { calls++; return tc.probe })
+		wantReason := ""
+		if tc.want == MemBackendFile && tc.calls > 0 {
+			wantReason = tc.probe.Error()
+		}
+		if got != tc.want || calls != tc.calls || reason != wantReason || (err != nil) != (tc.want == "") || err != nil && tc.probe != nil && !errors.Is(err, tc.probe) {
+			t.Errorf("%q probe %v: got (%q, %q, %v), calls=%d", tc.raw, tc.probe, got, reason, err, calls)
+		}
+	}
+	t.Setenv("CELLGLEN_FC_MEM_BACKEND", "bad")
+	if _, _, err := ResolveMemBackendFromEnv(); err == nil {
+		t.Fatal("invalid environment was accepted")
+	}
+}
+
+const uffdTestAddr = uint64(0x40000000)
+
+func uffdFile(t *testing.T, pages int, data map[int]byte) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "snapshot.mem")
+	file, err := os.Create(path)
+	uffdMust(t, err)
+	defer file.Close()
+	page := os.Getpagesize()
+	uffdMust(t, file.Truncate(int64(pages*page)))
+	for idx, value := range data {
+		_, err = file.WriteAt(bytes.Repeat([]byte{value}, page), int64(idx*page))
+		uffdMust(t, err)
+	}
+	uffdMust(t, file.Sync())
+	return path
+}
+
+func uffdOpen(t *testing.T, path string) *SparseFileUFFDBacking {
+	t.Helper()
+	b, err := OpenSparseFileUFFDBacking(path)
+	uffdMust(t, err)
+	return b
+}
+
+func uffdFDCount(t *testing.T) int {
+	t.Helper()
+	fds, err := os.ReadDir("/proc/self/fd")
+	uffdMust(t, err)
+	return len(fds)
+}
+
+func uffdConnect(t *testing.T, path string) int {
+	t.Helper()
+	dir, err := unix.Open(filepath.Dir(path), unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_PATH, 0)
+	uffdMust(t, err)
+	defer unix.Close(dir)
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	uffdMust(t, err)
+	if err := unix.Connect(fd, &unix.SockaddrUnix{Name: fmt.Sprintf("/proc/self/fd/%d/%s", dir, filepath.Base(path))}); err != nil {
+		unix.Close(fd)
+		t.Fatal(err)
+	}
+	return fd
+}
+
+func uffdSend(t *testing.T, path string, payload []byte, fds ...int) {
+	t.Helper()
+	conn := uffdConnect(t, path)
+	defer unix.Close(conn)
+	var control []byte
+	if len(fds) != 0 {
+		control = unix.UnixRights(fds...)
+	}
+	uffdMust(t, unix.Sendmsg(conn, payload, control, nil, unix.MSG_NOSIGNAL))
+}
+
+func uffdJSON(t *testing.T, mappings ...UFFDMemoryMapping) []byte {
+	t.Helper()
+	data, err := json.Marshal(mappings)
+	uffdMust(t, err)
+	return data
+}
+
+func uffdWait(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("UFFD handler did not make progress")
+	}
+}
+
+func uffdStartTest(t *testing.T, path string, b UFFDBacking, opts ...UFFDOption) *UFFDHandler {
+	t.Helper()
+	h, err := NewUFFDHandler(path, b, opts...)
+	if err != nil {
+		b.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	return h
+}
+
+func uffdSocketPair(t *testing.T) [2]int {
+	t.Helper()
+	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	uffdMust(t, err)
+	return pair
+}
+
+func uffdAttach(t *testing.T, h *UFFDHandler, mappings ...UFFDMemoryMapping) int {
+	t.Helper()
+	pair := uffdSocketPair(t)
+	uffdSend(t, h.SocketPath(), uffdJSON(t, mappings...), pair[0])
+	uffdMust(t, unix.Close(pair[0]))
+	uffdWait(t, h.Ready())
+	uffdMust(t, h.Err())
+	return pair[1]
+}
+
+func TestUFFDHandshakeRejectsInvalidInput(t *testing.T) {
+	page := uint64(os.Getpagesize())
+	one := UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: page}
+	valid := uffdJSON(t, one)
+	mapping := func(addr, n, off, kib uint64) []byte {
+		return uffdJSON(t, UFFDMemoryMapping{addr, n, off, kib})
+	}
+	mem := uffdFile(t, 8, nil)
+	for _, tc := range []struct {
+		name string
+		body []byte
+		fds  int
+	}{
+		{"missing-fd", valid, 0}, {"two-fds", valid, 2}, {"truncated-control", valid, 10},
+		{"empty", []byte(`[]`), 1}, {"null", []byte(`null`), 1}, {"malformed", []byte(`[!`), 1},
+		{"incomplete", []byte(`[{`), 1}, {"trailing", append(bytes.Clone(valid), '1'), 1},
+		{"oversized", append(bytes.Repeat([]byte(" "), 64<<10), valid...), 1},
+		{"base", mapping(uffdTestAddr+1, page, 0, 0), 1}, {"size", mapping(uffdTestAddr, page+1, 0, 0), 1},
+		{"zero-size", mapping(uffdTestAddr, 0, 0, 0), 1}, {"offset", mapping(uffdTestAddr, page, 1, 0), 1},
+		{"small-page", mapping(uffdTestAddr, page, 0, 1), 1}, {"non-power-of-two", mapping(0, page*3, 0, 3*page/1024), 1},
+		{"page-overflow", mapping(0, page, 0, math.MaxUint64/1024+1), 1}, {"page-limit", mapping(0, page, 0, 1<<21), 1},
+		{"address-overflow", mapping(math.MaxUint64-page+1, page, 0, 0), 1},
+		{"offset-overflow", mapping(0, page, math.MaxUint64-page+1, 0), 1},
+		{"out-of-bounds", mapping(0, 2*page, 7*page, 0), 1},
+		{"overlap", uffdJSON(t, one, UFFDMemoryMapping{uffdTestAddr - page, 2 * page, page, 0}), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := uffdFDCount(t)
+			path := filepath.Join(t.TempDir(), "uffd.sock")
+			h := uffdStartTest(t, path, uffdOpen(t, mem))
+			pair := uffdSocketPair(t)
+			fds := make([]int, tc.fds)
+			for i := range fds {
+				fds[i] = pair[0]
+			}
+			uffdSend(t, path, tc.body, fds...)
+			uffdMust(t, unix.Close(pair[0]))
+			uffdWait(t, h.Ready())
+			if h.Err() == nil || h.Close() == nil || h.Stats().Errors != 1 {
+				t.Fatalf("bad handshake succeeded: %v %+v", h.Err(), h.Stats())
+			}
+			// Any leaked duplicate of the sent descriptor keeps this peer alive.
+			p := []unix.PollFd{{Fd: int32(pair[1]), Events: unix.POLLIN}}
+			_, err := unix.Poll(p, 100)
+			uffdMust(t, err)
+			uffdMust(t, unix.Close(pair[1]))
+			if p[0].Revents&unix.POLLHUP == 0 || uffdFDCount(t) != before {
+				t.Fatalf("leaked descriptor after %s", tc.name)
+			}
+			if _, err := os.Lstat(path); !os.IsNotExist(err) {
+				t.Fatalf("socket retained: %v", err)
+			}
+		})
+	}
+}
+
+func TestUFFDSocketAndSplitHandshake(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), strings.Repeat("d", 120))
+	uffdMust(t, os.Mkdir(dir, 0700))
+	path := filepath.Join(dir, "uffd.sock")
+	mem := uffdFile(t, 1, nil)
+	uffdMust(t, os.WriteFile(path, []byte("owned"), 0600))
+	b := uffdOpen(t, mem)
+	defer b.Close()
+	if _, err := NewUFFDHandler(path, b); err == nil {
+		t.Fatal("preexisting file replaced")
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "owned" {
+		t.Fatal("preexisting path was altered")
+	}
+	uffdMust(t, os.Remove(path))
+	h := uffdStartTest(t, path, uffdOpen(t, mem))
+	st, err := os.Lstat(h.SocketPath())
+	uffdMust(t, err)
+	if st.Mode() != os.ModeSocket|0600 || len(path) <= 108 || h.SocketPath() != path {
+		t.Fatalf("socket mode %v, path %q", st.Mode(), h.SocketPath())
+	}
+	if _, err := NewUFFDHandler(path, b); err == nil {
+		t.Fatal("preexisting socket replaced")
+	}
+	pair := uffdSocketPair(t)
+	conn := uffdConnect(t, path)
+	payload := uffdJSON(t, UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: uint64(os.Getpagesize())})
+	uffdMust(t, unix.Sendmsg(conn, payload[:2], unix.UnixRights(pair[0]), nil, 0))
+	uffdMust(t, unix.Close(pair[0]))
+	uffdMust(t, unix.Sendmsg(conn, payload[2:], nil, nil, 0))
+	uffdMust(t, unix.Close(conn))
+	uffdWait(t, h.Ready())
+	uffdMust(t, h.Err())
+	uffdMust(t, unix.Close(pair[1]))
+	uffdWait(t, h.done)
+	uffdMust(t, h.Close())
+	uffdMust(t, h.Close())
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatalf("socket retained after HUP: %v", err)
+	}
+}
+
+func TestUFFDHandshakeTimeout(t *testing.T) {
+	for _, connect := range []bool{false, true} {
+		h := uffdStartTest(t, filepath.Join(t.TempDir(), "uffd.sock"), uffdOpen(t, uffdFile(t, 1, nil)), WithUFFDHandshakeTimeout(150*time.Millisecond))
+		if connect {
+			fd := uffdConnect(t, h.SocketPath())
+			defer unix.Close(fd)
+		}
+		uffdWait(t, h.Ready())
+		if !errors.Is(h.Close(), os.ErrDeadlineExceeded) {
+			t.Fatalf("connected=%t, timeout error: %v", connect, h.Err())
+		}
+	}
+}
+
+type uffdCall struct {
+	kind         string
+	addr, length uint64
+	data         []byte
+}
+
+type uffdResult struct {
+	count int64
+	err   error
+}
+
+type uffdRecorder struct {
+	calls     []uffdCall
+	results   []uffdResult
+	checkedFD bool
+}
+
+func (r *uffdRecorder) record(fd int, c uffdCall) (int64, error) {
+	if !r.checkedFD {
+		flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
+		if err != nil || flags&unix.O_NONBLOCK == 0 {
+			return 0, errors.New("received blocking fd")
+		}
+		flags, err = unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+		if err != nil || flags&unix.FD_CLOEXEC == 0 {
+			return 0, errors.New("received inheritable fd")
+		}
+		r.checkedFD = true
+	}
+	r.calls = append(r.calls, c)
+	if len(r.results) > 0 {
+		res := r.results[0]
+		r.results = r.results[1:]
+		return res.count, res.err
+	}
+	return int64(c.length), nil
+}
+
+func (r *uffdRecorder) copy(fd int, addr uint64, data []byte) (int64, error) {
+	if uintptr(unsafe.Pointer(&data[0]))%uintptr(os.Getpagesize()) != 0 {
+		return 0, errors.New("unaligned UFFD copy buffer")
+	}
+	return r.record(fd, uffdCall{"copy", addr, uint64(len(data)), bytes.Clone(data)})
+}
+func (r *uffdRecorder) zero(fd int, addr, length uint64) (int64, error) {
+	return r.record(fd, uffdCall{"zero", addr, length, nil})
+}
+func (r *uffdRecorder) wake(fd int, addr, length uint64) error {
+	_, err := r.record(fd, uffdCall{"wake", addr, length, nil})
+	return err
+}
+
+func uffdFault(page uint64) uffdMsg {
+	return uffdMsg{event: UFFD_EVENT_PAGEFAULT, arg: [3]uint64{1, uffdTestAddr + page*uint64(os.Getpagesize()) + 37}}
+}
+
+func uffdSendEvents(t *testing.T, fd int, events ...uffdMsg) {
+	t.Helper()
+	wire := make([]byte, len(events)*32)
+	for i, msg := range events {
+		wire[i*32] = msg.event
+		for j, v := range msg.arg {
+			binary.NativeEndian.PutUint64(wire[i*32+8+j*8:], v)
+		}
+	}
+	n, err := unix.Write(fd, wire)
+	uffdMust(t, err)
+	if n != len(wire) {
+		t.Fatalf("short event write %d/%d", n, len(wire))
+	}
+}
+
+// Wait for EOF after the last event before inspecting the recorder. This is
+// also a test that HUP does not discard data queued ahead of it.
+func uffdRun(t *testing.T, b UFFDBacking, mappings []UFFDMemoryMapping, events []uffdMsg, results []uffdResult, opts ...UFFDOption) ([]uffdCall, UFFDStats, error) {
+	t.Helper()
+	if mappings == nil {
+		mappings = []UFFDMemoryMapping{{BaseHostVirtAddr: uffdTestAddr, Size: uint64(b.Size())}}
+	}
+	ops := &uffdRecorder{results: results}
+	h := uffdStartTest(t, filepath.Join(t.TempDir(), "uffd.sock"), b, append(opts, withUFFDOps(ops))...)
+	peer := uffdAttach(t, h, mappings...)
+	uffdSendEvents(t, peer, events...)
+	uffdMust(t, unix.Close(peer))
+	uffdWait(t, h.done)
+	return ops.calls, h.Stats(), h.Close()
+}
+
+func uffdExpectCalls(t *testing.T, calls []uffdCall, want ...string) {
+	t.Helper()
+	page := uint64(os.Getpagesize())
+	got := make([]string, len(calls))
+	for i, c := range calls {
+		if c.addr%page != 0 || c.length%page != 0 {
+			t.Fatalf("unaligned %s: %#x+%d", c.kind, c.addr, c.length)
+		}
+		got[i] = fmt.Sprintf("%s:%d+%d", c.kind, (c.addr-uffdTestAddr)/page, c.length/page)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ioctls %v; want %v", got, want)
+	}
+}
+
+func TestUFFDSparsePageIn(t *testing.T) {
+	p := os.Getpagesize()
+	path := uffdFile(t, 9, map[int]byte{2: 0xa2, 3: 0xa3, 4: 0, 5: 0xa5, 8: 0xa8})
+	b := uffdOpen(t, path)
+	fd := int(b.file.Fd())
+	if first, err := unix.Seek(fd, 0, unix.SEEK_DATA); err == nil && first == int64(2*p) {
+		n, zero, err := b.PlanBatch(0, int64(9*p), int64(p))
+		if err != nil || !zero || n != first {
+			t.Fatalf("hole planned as %d zero=%v err=%v", n, zero, err)
+		}
+		if end, err := unix.Seek(fd, first, unix.SEEK_HOLE); err == nil && end == int64(6*p) {
+			n, zero, err = b.PlanBatch(first, int64(7*p), int64(p))
+			if err != nil || zero || n != end-first {
+				t.Fatalf("crossed data boundary: %d zero=%v err=%v", n, zero, err)
+			}
+		}
+	}
+	calls, stats, err := uffdRun(t, b, nil, []uffdMsg{uffdFault(0), uffdFault(2), uffdFault(4), uffdFault(5), uffdFault(6), uffdFault(8)}, nil)
+	uffdMust(t, err)
+	uffdExpectCalls(t, calls, "zero:0+2", "copy:2+2", "zero:4+1", "copy:5+1", "zero:6+2", "copy:8+1")
+	data, err := os.ReadFile(path)
+	uffdMust(t, err)
+	for _, c := range calls {
+		off := c.addr - uffdTestAddr
+		if c.kind == "copy" && !bytes.Equal(c.data, data[off:off+c.length]) {
+			t.Errorf("copy differs from backing at %d", off)
+		}
+	}
+	if stats != (UFFDStats{Faults: 6, PagesServed: 9, PagesCopied: 4, PagesZeroed: 5, CopyIoctls: 3, ZeroIoctls: 3, PrefetchPages: 3}) {
+		t.Fatalf("sparse stats: %+v", stats)
+	}
+	if _, err := b.file.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("backing not closed: %v", err)
+	}
+}
+
+func TestUFFDBackingValidation(t *testing.T) {
+	path := uffdFile(t, 3, nil)
+	dir := t.TempDir()
+	link, empty, fifo := filepath.Join(dir, "link"), filepath.Join(dir, "empty"), filepath.Join(dir, "fifo")
+	uffdMust(t, os.Symlink(path, link))
+	uffdMust(t, os.WriteFile(empty, nil, 0600))
+	uffdMust(t, unix.Mkfifo(fifo, 0600))
+	for _, name := range []string{dir, link, empty, fifo} {
+		if b, err := OpenSparseFileUFFDBacking(name); err == nil {
+			b.Close()
+			t.Errorf("accepted backing %s", name)
+		}
+	}
+	base := uffdOpen(t, path)
+	defer base.Close()
+	p := int64(os.Getpagesize())
+	data := make([]byte, p)
+	for _, bad := range [][]OverlayExtent{
+		{{-p, data}}, {{1, data}}, {{0, nil}}, {{0, data[:1]}}, {{3 * p, data}},
+		{{0, data}, {0, data}}, {{p, data}, {0, data}}, {{math.MaxInt64 - p + 1, data}},
+	} {
+		if _, err := NewOverlayUFFDBacking(base, bad, false); err == nil {
+			t.Error("accepted invalid overlay")
+		}
+	}
+	overlay, err := NewOverlayUFFDBacking(base, nil, false)
+	uffdMust(t, err)
+	for _, b := range []UFFDBacking{base, overlay} {
+		for _, args := range [][3]int64{{0, p, 0}, {-p, p, p}, {1, p, p}, {0, p + 1, p}, {2 * p, 2 * p, p}, {0, 0, p}} {
+			if _, _, err := b.PlanBatch(args[0], args[1], args[2]); err == nil {
+				t.Errorf("accepted invalid plan %v", args)
+			}
+		}
+		if b.ReadAt(data, 3*p) == nil || b.ReadAt(data, -1) == nil {
+			t.Error("accepted out-of-bounds read")
+		}
+	}
+	uffdMust(t, overlay.Close())
+	uffdMust(t, base.ReadAt(data, 0))
+}
+
+func TestUFFDOverlayPageIn(t *testing.T) {
+	p := os.Getpagesize()
+	original := bytes.Repeat([]byte{0x5a}, 8*p)
+	path := filepath.Join(t.TempDir(), "snapshot.mem")
+	uffdMust(t, os.WriteFile(path, original, 0400))
+	base := uffdOpen(t, path)
+	changed := append(bytes.Repeat([]byte{0x99}, p), make([]byte, p)...)
+	extents := []OverlayExtent{{int64(2 * p), changed}, {int64(6 * p), bytes.Repeat([]byte{0x71}, p)}}
+	b, err := NewOverlayUFFDBacking(base, extents, true)
+	uffdMust(t, err)
+	want := bytes.Clone(original)
+	copy(want[2*p:], changed)
+	copy(want[6*p:], extents[1].Data)
+	buf := make([]byte, len(want)-17)
+	uffdMust(t, b.ReadAt(buf, 17))
+	if !bytes.Equal(buf, want[17:]) {
+		t.Fatal("cross-extent read lost overlay bytes")
+	}
+	if n, zero, err := b.PlanBatch(0, int64(8*p), int64(4*p)); n != int64(4*p) || zero || err != nil {
+		t.Fatalf("huge page straddling overlay: %d, %t, %v", n, zero, err)
+	}
+	calls, stats, err := uffdRun(t, b, nil, []uffdMsg{uffdFault(0), uffdFault(2), uffdFault(3), uffdFault(4), uffdFault(6), uffdFault(7)}, nil)
+	uffdMust(t, err)
+	uffdExpectCalls(t, calls, "copy:0+2", "copy:2+1", "zero:3+1", "copy:4+2", "copy:6+1", "copy:7+1")
+	for _, c := range calls {
+		off := c.addr - uffdTestAddr
+		if c.kind == "copy" && !bytes.Equal(c.data, want[off:off+c.length]) {
+			t.Fatalf("wrong overlay data at %d", off)
+		}
+	}
+	if stats.PagesZeroed != 1 || stats.PagesCopied != 7 || stats.PrefetchPages != 2 {
+		t.Fatalf("overlay stats: %+v", stats)
+	}
+	unchanged, err := os.ReadFile(path)
+	uffdMust(t, err)
+	if !bytes.Equal(unchanged, original) {
+		t.Fatal("base modified")
+	}
+}
+
+func TestUFFDMultiRegionAndInvalidFault(t *testing.T) {
+	p := uint64(os.Getpagesize())
+	mem := uffdFile(t, 4, map[int]byte{1: 0x31, 2: 0x32})
+	mapping := []UFFDMemoryMapping{{uffdTestAddr + 5*p, 2 * p, 0, p / 1024}, {uffdTestAddr, 2 * p, 2 * p, 0}}
+	calls, stats, err := uffdRun(t, uffdOpen(t, mem), mapping, []uffdMsg{uffdFault(0), uffdFault(6), uffdFault(3)}, nil)
+	if err == nil || stats.Errors != 1 || stats.Faults != 3 {
+		t.Fatalf("gap accepted: %+v, %v", stats, err)
+	}
+	uffdExpectCalls(t, calls, "copy:0+1", "copy:6+1")
+	if calls[0].data[0] != 0x32 || calls[1].data[0] != 0x31 {
+		t.Fatal("mapping offset confused with virtual address")
+	}
+}
+
+func TestUFFDPrefetchAndInvalidation(t *testing.T) {
+	p := uint64(os.Getpagesize())
+	window := uint64(64<<10) / p
+	pages := 2*window + 4
+	mem := uffdFile(t, int(pages), nil)
+	remove := func(kind byte, start, end uint64) uffdMsg {
+		return uffdMsg{event: kind, arg: [3]uint64{uffdTestAddr + start*p, uffdTestAddr + end*p}}
+	}
+	one := window / 2
+	events := []uffdMsg{uffdFault(one), uffdFault(0), uffdFault(pages - 1), uffdFault(one),
+		remove(UFFD_EVENT_REMOVE, one, one+1), uffdFault(one), remove(UFFD_EVENT_UNMAP, 0, 1), uffdFault(0)}
+	calls, stats, err := uffdRun(t, uffdOpen(t, mem), nil, events, nil)
+	uffdMust(t, err)
+	uffdExpectCalls(t, calls, fmt.Sprintf("zero:%d+%d", one, window), fmt.Sprintf("zero:0+%d", one), fmt.Sprintf("zero:%d+1", pages-1),
+		fmt.Sprintf("wake:%d+1", one), fmt.Sprintf("zero:%d+1", one), "zero:0+1")
+	if stats.Faults != 6 || stats.PagesServed != window+one+3 || stats.PrefetchPages != window+one-2 {
+		t.Fatalf("prefetch stats: %+v", stats)
+	}
+	// A single read holds 16 events. Invalidate across a bitmap word boundary.
+	events = []uffdMsg{uffdFault(0)}
+	for range 10 {
+		events = append(events, remove(UFFD_EVENT_REMOVE, 63, 66), uffdFault(63))
+	}
+	calls, stats, err = uffdRun(t, uffdOpen(t, uffdFile(t, 128, nil)), nil, events, nil, WithUFFDPrefetchBytes(128*int(p)))
+	uffdMust(t, err)
+	if len(calls) != 11 || stats.PagesZeroed != 158 || stats.Faults != 11 {
+		t.Fatalf("multi-read invalidate: %d calls, %+v", len(calls), stats)
+	}
+}
+
+func TestUFFDPrefetchLimitsAndHugePage(t *testing.T) {
+	p := uint64(os.Getpagesize())
+	const huge = 2 << 20
+	mem := uffdFile(t, 2*huge/int(p), map[int]byte{1: 0xc4})
+	mappings := []UFFDMemoryMapping{{uffdTestAddr, 2 * huge, 0, huge / 1024}}
+	calls, stats, err := uffdRun(t, uffdOpen(t, mem), mappings, []uffdMsg{uffdFault(1), uffdFault(huge / p)}, nil)
+	uffdMust(t, err)
+	if len(calls) != 2 || calls[0].addr != uffdTestAddr || calls[0].length != huge || calls[0].data[p] != 0xc4 || calls[1].kind != "zero" || calls[1].length != huge || stats.PrefetchPages != 0 {
+		t.Fatalf("huge page not served atomically: %+v", stats)
+	}
+	for _, tc := range []struct {
+		n    int
+		want uint64
+	}{{-1, p}, {int(p) + 1, p}, {8 << 20, huge}} {
+		calls, _, err := uffdRun(t, uffdOpen(t, uffdFile(t, 2*huge/int(p), nil)), nil, []uffdMsg{uffdFault(0)}, nil, WithUFFDPrefetchBytes(tc.n))
+		uffdMust(t, err)
+		if len(calls) != 1 || calls[0].length != tc.want {
+			t.Errorf("prefetch %d bytes: want %d", tc.n, tc.want)
+		}
+	}
+}
+
+func TestUFFDIoctlProgressAndRaces(t *testing.T) {
+	p := int64(os.Getpagesize())
+	data := uffdFile(t, 4, map[int]byte{0: 1, 1: 2, 2: 3, 3: 4})
+	hole := uffdFile(t, 4, nil)
+	for _, tc := range []struct {
+		name, path                 string
+		events                     []uffdMsg
+		results                    []uffdResult
+		want                       []string
+		served, prefetched, exists uint64
+	}{
+		{"partial-copy", data, []uffdMsg{uffdFault(0), uffdFault(1), uffdFault(2)}, []uffdResult{{2 * p, unix.EEXIST}}, []string{"copy:0+4", "wake:1+1", "copy:2+2"}, 4, 2, 1},
+		{"partial-zeropage", hole, []uffdMsg{uffdFault(0), uffdFault(2)}, []uffdResult{{2 * p, unix.EEXIST}}, []string{"zero:0+4", "zero:2+2"}, 4, 2, 1},
+		{"later-conflict", data, []uffdMsg{uffdFault(0)}, []uffdResult{{0, unix.EEXIST}}, []string{"copy:0+4", "copy:0+1"}, 1, 0, 1},
+		{"present-fault", hole, []uffdMsg{uffdFault(0), uffdFault(0)}, []uffdResult{{0, unix.EEXIST}, {-int64(unix.EEXIST), unix.EEXIST}}, []string{"zero:0+4", "zero:0+1", "wake:0+1", "wake:0+1"}, 0, 0, 2},
+		{"retry", data, []uffdMsg{uffdFault(0)}, []uffdResult{{0, unix.EAGAIN}, {p, unix.EAGAIN}}, []string{"copy:0+4", "copy:0+4", "copy:1+3"}, 4, 3, 0},
+		{"retry-zero", hole, []uffdMsg{uffdFault(0)}, []uffdResult{{0, unix.EAGAIN}}, []string{"zero:0+4", "zero:0+4"}, 4, 3, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls, stats, err := uffdRun(t, uffdOpen(t, tc.path), nil, tc.events, tc.results, WithUFFDPrefetchBytes(int(4*p)))
+			uffdMust(t, err)
+			uffdExpectCalls(t, calls, tc.want...)
+			if stats.PagesServed != tc.served || stats.PrefetchPages != tc.prefetched || stats.EExistCount != tc.exists || stats.Errors != 0 {
+				t.Fatalf("wrong ioctl accounting: %+v", stats)
+			}
+			for _, c := range calls {
+				if c.kind == "copy" && c.data[0] != byte(1+(c.addr-uffdTestAddr)/uint64(p)) {
+					t.Fatal("partial retry used wrong source offset")
+				}
+			}
+		})
+	}
+	for _, errno := range []error{unix.ESRCH, unix.EBADF, unix.EIO} {
+		_, stats, err := uffdRun(t, uffdOpen(t, hole), nil, []uffdMsg{uffdFault(0)}, []uffdResult{{0, errno}})
+		if errno == unix.EIO {
+			if !errors.Is(err, errno) || stats.Errors != 1 {
+				t.Fatalf("lost ioctl failure: %+v %v", stats, err)
+			}
+		} else if err != nil || stats.Errors != 0 {
+			t.Fatalf("VM exit reported as failure: %+v %v", stats, err)
+		}
+	}
+}
+
+type uffdRetryOps struct {
+	linuxUFFDOps
+	once    sync.Once
+	started chan struct{}
+}
+
+func (o *uffdRetryOps) zero(int, uint64, uint64) (int64, error) {
+	o.once.Do(func() { close(o.started) })
+	return 0, unix.EAGAIN
+}
+
+func TestUFFDCloseLifecycle(t *testing.T) {
+	for _, state := range []string{"listening", "connected", "active", "retry"} {
+		t.Run(state, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "uffd.sock")
+			mem := uffdFile(t, 1, nil)
+			before, goroutines := uffdFDCount(t), runtime.NumGoroutine()
+			ops := &uffdRetryOps{started: make(chan struct{})}
+			h := uffdStartTest(t, path, uffdOpen(t, mem), withUFFDOps(ops))
+			peer := -1
+			switch state {
+			case "connected":
+				peer = uffdConnect(t, path)
+			case "active", "retry":
+				peer = uffdAttach(t, h, UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: uint64(os.Getpagesize())})
+				if state == "retry" {
+					uffdSendEvents(t, peer, uffdFault(0))
+					uffdWait(t, ops.started)
+				}
+			}
+			start := time.Now()
+			var wg sync.WaitGroup
+			for range 4 {
+				wg.Go(func() {
+					if err := h.Close(); err != nil {
+						t.Errorf("Close: %v", err)
+					}
+				})
+			}
+			wg.Wait()
+			if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+				t.Fatalf("slow Close: %s", elapsed)
+			}
+			if peer >= 0 {
+				uffdMust(t, unix.Close(peer))
+			}
+			uffdWait(t, h.Ready())
+			uffdMust(t, h.Close())
+			if _, err := os.Lstat(path); !os.IsNotExist(err) {
+				t.Fatalf("socket retained: %v", err)
+			}
+			if after := uffdFDCount(t); after != before {
+				t.Fatalf("fd count %d -> %d", before, after)
+			}
+			// Close publishes done as the last action of the handler goroutine.
+			for runtime.NumGoroutine() > goroutines && time.Since(start) < 500*time.Millisecond {
+				runtime.Gosched()
+			}
+			if runtime.NumGoroutine() > goroutines {
+				t.Fatal("goroutine leak after close")
+			}
+		})
+	}
+}
+
+func TestUFFDDriverKillAndCloseAll(t *testing.T) {
+	d := testDriver(t)
+	mem := uffdFile(t, 2, nil)
+	b := uffdOpen(t, mem)
+	defer b.Close()
+	if _, _, err := d.StartUFFD("../bad", b); err == nil {
+		t.Fatal("accepted invalid VM id")
+	}
+	h, path, err := d.StartUFFD("one", uffdOpen(t, mem))
+	uffdMust(t, err)
+	t.Cleanup(func() { _ = d.CloseAllUFFD() })
+	if path != filepath.Join(d.Root, "vms", "one", "uffd.sock") || h != d.UFFDHandler("one") {
+		t.Fatalf("wrong handler for %s", path)
+	}
+	if st, err := os.Stat(filepath.Dir(path)); err != nil || st.Mode().Perm() != 0700 {
+		t.Fatalf("VM directory not private: %v %v", st, err)
+	}
+	if _, _, err = d.StartUFFD("one", b); err == nil {
+		t.Fatal("duplicate handler accepted")
+	}
+	peer := uffdAttach(t, h, UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: uint64(os.Getpagesize())})
+	defer unix.Close(peer)
+	uffdMust(t, d.Kill(t.Context(), "one"))
+	uffdWait(t, h.done)
+	if _, err = os.Stat(filepath.Dir(path)); !os.IsNotExist(err) || d.UFFDHandler("one") != nil {
+		t.Fatalf("Kill retained UFFD: %v", err)
+	}
+	for _, id := range []string{"one", "two"} {
+		_, _, err = d.StartUFFD(id, uffdOpen(t, mem))
+		uffdMust(t, err)
+	}
+	uffdMust(t, d.CloseAllUFFD())
+	uffdMust(t, d.CloseUFFD("one"))
+	for _, id := range []string{"one", "two"} {
+		path, err := d.UFFDSocketPath(id)
+		uffdMust(t, err)
+		if _, err = os.Lstat(path); !os.IsNotExist(err) || d.UFFDHandler(id) != nil {
+			t.Fatalf("retained handler %s", id)
+		}
+	}
+}
+
+func TestUFFDRealKernelPageIn(t *testing.T) {
+	if err := ProbeUserfaultFD(); err != nil {
+		if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.ENOSYS) {
+			t.Skipf("kernel-mode userfaultfd unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	p := os.Getpagesize()
+	mem, err := unix.Mmap(-1, 0, 4*p, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_PRIVATE)
+	uffdMust(t, err)
+	defer unix.Munmap(mem)
+	fd, _, errno := unix.Syscall(unix.SYS_USERFAULTFD, unix.O_CLOEXEC|unix.O_NONBLOCK, 0, 0)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	defer unix.Close(int(fd))
+	api := uffdioAPI{api: UFFD_API}
+	uffdMust(t, uffdIoctl(int(fd), UFFDIO_API, unsafe.Pointer(&api)))
+	region := uffdioRange{uint64(uintptr(unsafe.Pointer(&mem[0]))), uint64(len(mem))}
+	reg := uffdioRegister{r: region, mode: UFFDIO_REGISTER_MODE_MISSING}
+	uffdMust(t, uffdIoctl(int(fd), UFFDIO_REGISTER, unsafe.Pointer(&reg)))
+	defer uffdIoctl(int(fd), UFFDIO_UNREGISTER, unsafe.Pointer(&region))
+	base := uffdOpen(t, uffdFile(t, 4, map[int]byte{0: 0x11, 2: 0x22, 3: 0x33}))
+	b, err := NewOverlayUFFDBacking(base, []OverlayExtent{{int64(2 * p), bytes.Repeat([]byte{0x77}, p)}, {int64(3 * p), make([]byte, p)}}, true)
+	uffdMust(t, err)
+	h := uffdStartTest(t, filepath.Join(t.TempDir(), "uffd.sock"), b, WithUFFDPrefetchBytes(p))
+	uffdSend(t, h.SocketPath(), uffdJSON(t, UFFDMemoryMapping{BaseHostVirtAddr: region.start, Size: region.len}), int(fd))
+	uffdWait(t, h.Ready())
+	uffdMust(t, h.Err())
+	result := make(chan []byte, 1)
+	go func() { result <- bytes.Clone(mem) }()
+	select {
+	case got := <-result:
+		want := make([]byte, 4*p)
+		copy(want, bytes.Repeat([]byte{0x11}, p))
+		copy(want[2*p:], bytes.Repeat([]byte{0x77}, p))
+		if !bytes.Equal(got, want) {
+			t.Fatal("kernel-backed restore differs from snapshot and overlay")
+		}
+	case <-time.After(5 * time.Second):
+		uffdMust(t, uffdIoctl(int(fd), UFFDIO_UNREGISTER, unsafe.Pointer(&region)))
+		<-result
+		t.Fatalf("page fault blocked: %v", h.Err())
+	}
+	uffdMust(t, h.Close())
+	if stats := h.Stats(); stats.PagesCopied != 2 || stats.PagesZeroed != 2 || stats.Faults != 4 || stats.Errors != 0 {
+		t.Fatalf("kernel fault stats: %+v", stats)
+	}
+}

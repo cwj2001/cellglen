@@ -65,6 +65,7 @@ type fcSlotKiller interface {
 type Firecracker struct {
 	w                 *Worker
 	driver            fcDriver
+	uffd              fcUFFDManager
 	auditAttach       func(context.Context, string, string, int, firecracker.NetworkReceipt) error
 	auditDetach       func(int, string)
 	broker            BrokerProvider
@@ -736,6 +737,10 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	if err = validateInstanceStorage(i, s); err != nil {
 		return
 	}
+	memBackend, err := f.resolveMemBackend()
+	if err != nil {
+		return
+	}
 	ctx, cancel := f.w.operation(ctx)
 	defer cancel()
 	matDir := f.materializedSnapshotDir(i.ID)
@@ -881,7 +886,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 			return
 		}
 		dest := fcMaterialization{memDir: matDir, rootfsDir: f.vmDir(i.ID), keepParent: true}
-		if err = compact.materialize(ctx, source, base, dest); err != nil {
+		if err = fcMaterializeRestore(ctx, source, compact, base, dest, memBackend); err != nil {
 			return
 		}
 		if f.w.resources.DiskQuotaEnabled() {
@@ -909,7 +914,11 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	if placement, err = claim.nativePlacement(); err != nil {
 		return
 	}
-	run, err = f.driver.Restore(ctx, i.ID, input, disk, n, placement)
+	if memBackend == firecracker.MemBackendUffd {
+		run, err = f.restoreWithUFFD(ctx, i.ID, input, disk, n, placement, source, compact, base)
+	} else {
+		run, err = f.driver.Restore(ctx, i.ID, input, disk, n, placement)
+	}
 	if err != nil {
 		return
 	}
@@ -1107,9 +1116,12 @@ func (f *Firecracker) RunningIDs(ctx context.Context) (map[string]bool, error) {
 	}
 	return out, e
 }
-func (f *Firecracker) Remove(ctx context.Context, i core.Instance) error {
+func (f *Firecracker) Remove(ctx context.Context, i core.Instance) (err error) {
 	if !identifier.MatchString(i.ID) {
 		return errors.New("invalid instance ID")
+	}
+	if uffdErr := f.closeUFFD(i.ID); uffdErr != nil {
+		defer func() { err = errors.Join(err, uffdErr) }()
 	}
 	b, e := os.ReadFile(f.netPath(i.ID))
 	var n fcNetwork
