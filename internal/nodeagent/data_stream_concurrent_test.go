@@ -84,7 +84,7 @@ func TestLocalDataStreamPreparedTimerRevalidation(t *testing.T) {
 			defer finishOld()
 
 			selected := guestproxy.Request{ID: i.ID, Token: i.AccessToken, GuestPort: core.EnvdPort}
-			_, finish, err := rt.(*localDataTransport).registerStream(t.Context(), selected, false)
+			_, _, finish, err := rt.(*localDataTransport).registerStream(t.Context(), selected, false)
 			if context.Cause(stale.ctx) != errDataStreamRevoked {
 				t.Error("superseded grant was not revoked")
 			}

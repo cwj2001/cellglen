@@ -54,9 +54,9 @@ func New(cfg Config) (_ *Gateway, err error) {
 		}
 		g.byTag[tag] = client
 	}
-	data := NewHandler(g.resolve)
+	data := NewHandlerWithOptions(g.resolve, HandlerOptions{SandboxDomain: cfg.SandboxDomain, PublicAppPorts: cfg.PublicAppPorts})
 	g.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if guestproxy.HasSelection(r) {
+		if guestproxy.HasSelection(r) || cfg.SandboxDomain != "" && guestproxy.HasHostSelection(r, cfg.SandboxDomain) {
 			data.ServeHTTP(w, r)
 			return
 		}

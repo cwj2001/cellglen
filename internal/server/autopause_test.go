@@ -23,6 +23,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/worker"
+	"golang.org/x/net/websocket"
 )
 
 type autoPauseHTTPEngine struct {
@@ -39,6 +40,11 @@ func (e *autoPauseHTTPEngine) RestoreSuspended(ctx context.Context, i core.Insta
 // controller's administrative PostgreSQL policy is not needed for these routes.
 func autoPauseHTTPFixture(t *testing.T, remote bool) (*controllerHTTPFixture, *autoPauseHTTPEngine) {
 	t.Helper()
+	return autoPauseHTTPFixtureWithApp(t, remote, nil)
+}
+
+func autoPauseHTTPFixtureWithApp(t *testing.T, remote bool, app http.Handler) (*controllerHTTPFixture, *autoPauseHTTPEngine) {
+	t.Helper()
 	ctx := t.Context()
 	profile := worker.Config{Home: t.TempDir(), CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256, OperationTimeoutSeconds: 5}
 	if err := os.Chmod(profile.Home, 0700); err != nil {
@@ -48,15 +54,24 @@ func autoPauseHTTPFixture(t *testing.T, remote bool) (*controllerHTTPFixture, *a
 		cfg: profile, version: "0.11.7-fixture.node", allowEmptyEnv: true,
 		live: make(map[string]core.Instance), snapshots: make(map[string]core.Instance), files: map[string]string{"seed": "retained"},
 	}}
-	guest := httptest.NewServer(http.HandlerFunc(engine.guest))
-	t.Cleanup(guest.Close)
-	port := guest.Listener.Addr().(*net.TCPAddr).Port
+	cfg := nodeagent.Config{ID: "node-a", ClusterID: "test", TemplateID: "base", StateDir: filepath.Join(t.TempDir(), "journal"), Worker: profile, MaxInstances: 1, MaxSnapshots: 4, ManagementBodyTimeoutSeconds: 2}
+	if app == nil {
+		guest := httptest.NewServer(http.HandlerFunc(engine.guest))
+		t.Cleanup(guest.Close)
+		cfg.PortMin = guest.Listener.Addr().(*net.TCPAddr).Port
+		cfg.PortMax = cfg.PortMin
+	} else {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/files", engine.guest)
+		mux.Handle("/", app)
+		cfg.PortMin, cfg.PortMax = listenApplicationPair(t, mux)
+		cfg.HTTPPorts, cfg.PublicAppPorts = []int{8080}, []int{8080}
+	}
 	resources, err := worker.NewNodeResourcesWithObservationSource(worker.NodeResourceConfig{StateDir: filepath.Join(t.TempDir(), "pool"), MemoryPoolBytes: 1 << 30}, newControllerResourceObservations())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { resources.Close() })
-	cfg := nodeagent.Config{ID: "node-a", ClusterID: "test", TemplateID: "base", StateDir: filepath.Join(t.TempDir(), "journal"), Worker: profile, PortMin: port, PortMax: port, MaxInstances: 1, MaxSnapshots: 4, ManagementBodyTimeoutSeconds: 2}
 	var svc nodeagent.Service
 	if remote {
 		ca := newControllerCA(t)
@@ -98,7 +113,11 @@ func autoPauseHTTPFixture(t *testing.T, remote bool) (*controllerHTTPFixture, *a
 		cfg:    Config{ClusterID: cfg.ClusterID, TemplateID: cfg.TemplateID, Worker: profile, DefaultStorageMode: "none", ManagementBodyTimeoutSeconds: 2, DefaultTimeoutSeconds: 300, MaxTimeoutSeconds: 600},
 		router: newExecutionRouter(time.Minute), apiKeyHash: sha256.Sum256([]byte(f.key)), wakeBaseCtx: ctx,
 	}}
-	nodeConfig := core.NodeConfig{ID: cfg.ID, TemplateID: cfg.TemplateID, CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256, PortMin: port, PortMax: port, MaxInstances: 1}
+	if app != nil {
+		f.app.cfg.SandboxDomain, f.app.cfg.PublicAppPorts = "apps.example", cfg.PublicAppPorts
+		f.app.initDataHandler()
+	}
+	nodeConfig := core.NodeConfig{ID: cfg.ID, TemplateID: cfg.TemplateID, CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256, PortMin: cfg.PortMin, PortMax: cfg.PortMax, MaxInstances: 1}
 	if err := f.app.router.install(&executionNode{config: nodeConfig, info: info, service: svc, heartbeat: info.Heartbeat, seen: time.Now(), policyVersion: 1, maxSnapshots: 4, capabilityObserved: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -200,6 +219,91 @@ func TestAutoPauseHTTPExpiryAndConcurrentTraffic(t *testing.T) {
 			e.mu.Unlock()
 			f.request(f.public, "DELETE", path, "", nil, 204)
 			f.request(f.public, "GET", path, "", nil, 404)
+		})
+	}
+}
+
+func TestAutoPauseGetHostWebSocketAndSignedFiles(t *testing.T) {
+	for _, remote := range []bool{false, true} {
+		t.Run(fmt.Sprintf("remote=%t", remote), func(t *testing.T) {
+			t.Parallel()
+			app := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("X-Access-Token") != "" || r.Header.Get(nodeagent.HeaderPublicApp) != "" {
+					t.Error("application received private credentials")
+				}
+				if r.URL.Path == "/echo" {
+					websocket.Handler(func(ws *websocket.Conn) { _, _ = io.Copy(ws, ws) }).ServeHTTP(w, r)
+					return
+				}
+				io.WriteString(w, "app: "+r.RequestURI)
+			})
+			f, engine := autoPauseHTTPFixtureWithApp(t, remote, app)
+			created := f.request(f.public, "POST", "/v2/sandboxes", `{"autoPause":true}`, nil, 201)
+			id, token := created["sandboxID"].(string), created["envdAccessToken"].(string)
+			domain := created["domain"].(string)
+			host, err := SandboxHost(8080, id, domain)
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts := SignedFileURLOptions{SandboxDomain: domain, SandboxID: id, AccessToken: token, Path: "seed", UseHMAC: true, ExpiresAt: time.Now().Add(time.Minute)}
+			upload, err := SignUploadURL(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts.UseHMAC = false
+			download, err := SignDownloadURL(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			suspend := func(op string) {
+				t.Helper()
+				paused := f.request(f.public, "POST", "/v1/sandboxes/"+id+"/suspend", `{"level":"hibernate","operationID":"`+op+`"}`, nil, 200)
+				if paused["state"] != "hibernated" || paused["domain"] != domain || paused["autoPause"] != true {
+					t.Fatal("hibernated descriptor lost routing or wake policy")
+				}
+			}
+			suspend("upload")
+			endpoint := "http://" + host + "/healthz"
+			hostRequest(t, f, "POST", download, "wrong-op", "", "", 401)
+			hostRequest(t, f, "GET", strings.Replace(download, "path=seed", "path=other", 1), "", "", "", 401)
+			hostRequest(t, f, "GET", endpoint, "", strings.Repeat("z", len(token)), "", 401)
+			hostRequest(t, f, "GET", "http://8081-"+id+"."+domain+"/", "", token, "", 403)
+			if engine.restores.Load() != 0 {
+				t.Fatal("invalid credentials or unexposed port woke the sandbox")
+			}
+			hostRequest(t, f, "POST", upload, "after wake", "", "", 204)
+			suspend("download")
+			if got := hostRequest(t, f, "GET", download, "", "", "", 200); got != "after wake" {
+				t.Fatalf("signed file body after wake = %q", got)
+			}
+			suspend("http")
+			if got := hostRequest(t, f, "GET", endpoint, "", "", "", 200); got != "app: /healthz" {
+				t.Fatalf("public getHost dispatched to %q", got)
+			}
+			suspend("websocket")
+			conn, err := net.DialTimeout("tcp", f.server.Listener.Addr().String(), 3*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			conn.SetDeadline(time.Now().Add(5 * time.Second))
+			cfg, err := websocket.NewConfig("ws://"+host+"/echo", "https://client.example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ws, err := websocket.NewClient(cfg, conn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ws.Close()
+			if err := websocket.Message.Send(ws, "awake"); err != nil {
+				t.Fatal(err)
+			}
+			var reply string
+			if err := websocket.Message.Receive(ws, &reply); err != nil || reply != "awake" || engine.restores.Load() != 4 {
+				t.Fatalf("echo=%q restores=%d err=%v", reply, engine.restores.Load(), err)
+			}
+			f.request(f.public, "DELETE", "/sandboxes/"+id, "", nil, 204)
 		})
 	}
 }
@@ -322,9 +426,10 @@ func (p *wakeProbeService) SetTimeout(_ context.Context, q nodeagent.TimeoutRequ
 func TestAutoPauseControllerSingleflightAndCredentialFence(t *testing.T) {
 	owner := core.ExecutionOwner{NodeID: "node", Incarnation: "birth", Generation: 1}
 	const id, token = "sandbox", "valid-private-traffic-token"
-	p := &wakeProbeService{instance: core.Instance{ID: id, Owner: owner, AccessToken: token, AutoPause: true, State: "remote-hibernated"}, status: 409, started: make(chan struct{}), release: make(chan struct{})}
+	ports := []core.PortMapping{{GuestPort: 8080}, {GuestPort: core.EnvdPort}}
+	p := &wakeProbeService{instance: core.Instance{ID: id, Owner: owner, AccessToken: token, Ports: ports, AutoPause: true, State: "remote-hibernated"}, status: 409, started: make(chan struct{}), release: make(chan struct{})}
 	node := &executionNode{service: p, info: nodeagent.NodeInfo{Owner: owner, RouteTag: core.ExecutionRouteTag(owner.NodeID, owner.Incarnation, "cluster")}}
-	gateway := &sandboxGateway{cfg: Config{DefaultTimeoutSeconds: 300}, wakeBaseCtx: t.Context()}
+	gateway := &sandboxGateway{cfg: Config{DefaultTimeoutSeconds: 300, PublicAppPorts: []int{8080}}, wakeBaseCtx: t.Context()}
 	w := gateway.wakeableDataTarget(node)
 	denied := func(token string, want int) {
 		t.Helper()
@@ -381,10 +486,18 @@ func TestAutoPauseControllerSingleflightAndCredentialFence(t *testing.T) {
 	p.mu.Lock()
 	p.waiters = waiters
 	p.mu.Unlock()
+	claim := guestproxy.SignedFileAuth{Path: "seed", Operation: "read", Signature: guestproxy.SignFileV1(token, "seed", "read", "", "")}
 	var wg sync.WaitGroup
-	for range 16 {
+	for n := range 16 {
 		wg.Go(func() {
-			target, transport, err := w.DataTarget(t.Context(), id, token, core.EnvdPort)
+			ctx, credential, port := t.Context(), token, core.EnvdPort
+			switch n % 3 {
+			case 1:
+				ctx, credential = guestproxy.WithSignedFileAuth(ctx, claim), ""
+			case 2:
+				ctx, credential, port = guestproxy.WithPublicAppAccess(ctx), "", 8080
+			}
+			target, transport, err := w.DataTarget(ctx, id, credential, port)
 			if err != nil || target.Host != "guest" || transport == nil {
 				t.Errorf("coalesced request did not reach the guest target: %v", err)
 			}
@@ -435,7 +548,7 @@ func (p *settlingWakeService) Instance(ctx context.Context, id string) (core.Ins
 
 func TestAutoPauseControllerWaitsForSuspension(t *testing.T) {
 	owner := core.ExecutionOwner{NodeID: "node", Incarnation: "birth", Generation: 1}
-	i := core.Instance{ID: "sandbox", Owner: owner, AccessToken: "valid", State: "paused", AutoPause: true, AutoPauseTimeoutSeconds: 30}
+	i := core.Instance{ID: "sandbox", Owner: owner, AccessToken: "valid", Ports: []core.PortMapping{{GuestPort: core.EnvdPort}}, State: "paused", AutoPause: true, AutoPauseTimeoutSeconds: 30}
 	p := &settlingWakeService{wakeProbeService: &wakeProbeService{instance: i, status: 409, started: make(chan struct{}), release: make(chan struct{})}}
 	close(p.release)
 	node := &executionNode{service: p, info: nodeagent.NodeInfo{Owner: owner, RouteTag: core.ExecutionRouteTag(owner.NodeID, owner.Incarnation, "cluster")}}

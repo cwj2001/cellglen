@@ -180,7 +180,7 @@ func (s *Server) routes() http.Handler {
 	}
 	mux.HandleFunc("/", s.unmatched)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if guestproxy.HasSelection(r) {
+		if s.isDataRequest(r) {
 			s.proxy(w, r)
 			return
 		}
@@ -329,6 +329,9 @@ func (s *sandboxGateway) descriptor(instance core.Instance, details bool) (map[s
 		return nil, false
 	}
 	result := map[string]any{"clientID": s.cfg.ClusterID, "sandboxID": instance.ID, "templateID": instance.TemplateID, "envdVersion": version}
+	if s.cfg.SandboxDomain != "" {
+		result["domain"] = s.cfg.SandboxDomain
+	}
 	result["egress"] = effectiveEgress(instance.Egress)
 	if !details {
 		result["envdAccessToken"] = instance.AccessToken
@@ -351,6 +354,9 @@ func (s *sandboxGateway) descriptor(instance core.Instance, details bool) (map[s
 // metadata is unavailable. Legacy SDK descriptors still require that metadata.
 func (s *sandboxGateway) details(instance core.Instance) map[string]any {
 	result := map[string]any{"clientID": s.cfg.ClusterID, "sandboxID": instance.ID, "templateID": instance.TemplateID, "cpuCount": instance.CPUCount, "memoryMB": instance.MemoryMB, "diskSizeMB": instance.DiskSizeMB, "startedAt": instance.CreatedAt, "endAt": instance.ExpiresAt, "state": instance.State, "metadata": instance.Metadata, "allowInternetAccess": false}
+	if s.cfg.SandboxDomain != "" {
+		result["domain"] = s.cfg.SandboxDomain
+	}
 	result["egress"] = effectiveEgress(instance.Egress)
 	result["autoPause"] = instance.AutoPause
 	result["network"] = e2bNetworkView(instance.Egress)

@@ -3,6 +3,7 @@ package datagateway
 import (
 	"errors"
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"net"
 	"net/url"
 	"strings"
@@ -16,6 +17,15 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	}
 	if _, _, err := net.SplitHostPort(cfg.Listen); err != nil {
 		return cfg, errors.New("gateway listen must be host:port")
+	}
+	var err error
+	cfg.SandboxDomain, err = guestproxy.NormalizeSandboxDomain(cfg.SandboxDomain)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.PublicAppPorts, err = guestproxy.NormalizePublicAppPorts(cfg.PublicAppPorts)
+	if err != nil {
+		return cfg, err
 	}
 	nodes := make(map[string]bool, len(cfg.Nodes))
 	identities := make(map[string]bool, len(cfg.Nodes))

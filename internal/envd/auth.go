@@ -5,11 +5,13 @@ package envd
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -56,7 +58,23 @@ func (t *tokenStore) Set(next []byte) {
 }
 
 func (t *tokenStore) VerifyFileSignature(path, operation, username, signature, expiration string, now time.Time) bool {
-	if signature == "" {
+	if strings.HasPrefix(signature, "v2_") {
+		expSec, err := strconv.ParseInt(expiration, 10, 64)
+		if err != nil || expSec <= 0 || expiration != strconv.FormatInt(expSec, 10) || now.Unix() >= expSec {
+			return false
+		}
+		t.mu.RLock()
+		if len(t.token) == 0 {
+			t.mu.RUnlock()
+			return false
+		}
+		mac := hmac.New(sha256.New, t.token)
+		t.mu.RUnlock()
+		mac.Write([]byte(path + ":" + operation + ":" + username + ":" + expiration))
+		expected := "v2_" + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+		return subtle.ConstantTimeCompare([]byte(signature), []byte(expected)) == 1
+	}
+	if !strings.HasPrefix(signature, "v1_") {
 		return false
 	}
 	if expiration != "" {

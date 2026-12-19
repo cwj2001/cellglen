@@ -28,6 +28,8 @@ type Config struct {
 	PortMin                      int                       `json:"portMin"`
 	PortMax                      int                       `json:"portMax"`
 	HTTPPorts                    []int                     `json:"httpPorts,omitempty"`
+	SandboxDomain                string                    `json:"sandboxDomain,omitempty"`
+	PublicAppPorts               []int                     `json:"publicAppPorts,omitempty"`
 	Worker                       worker.Config             `json:"worker"`
 	NodeResources                worker.NodeResourceConfig `json:"nodeResources"`
 	APIKeySHA256                 string                    `json:"apiKeySha256"`

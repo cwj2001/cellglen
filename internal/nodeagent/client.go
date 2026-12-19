@@ -21,10 +21,11 @@ import (
 
 type Client struct {
 	serviceMethods
-	cfg       ClientConfig
-	base      url.URL
-	http      *http.Client
-	transport *http.Transport
+	cfg              ClientConfig
+	base             url.URL
+	http             *http.Client
+	transport        *http.Transport
+	upgradeTransport *http.Transport
 }
 
 var _ Service = (*Client)(nil)
@@ -52,7 +53,7 @@ func NewClient(c ClientConfig) (*Client, error) {
 		return nil, e
 	}
 	t.DialContext = guestproxy.StreamDialContext(t.DialContext)
-	client := &Client{cfg: c, base: *u, transport: t, http: &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	client := &Client{cfg: c, base: *u, transport: t, upgradeTransport: newUpgradeTransport(t), http: &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	tag := core.ExecutionRouteTag(c.NodeID, c.Incarnation, c.ClusterID)
 	client.serviceMethods = serviceMethods{invoke: client.call, validatedInfo: true, generate: func(snapshot bool) (string, error) {
 		if c.Incarnation == "" {
@@ -62,7 +63,11 @@ func NewClient(c ClientConfig) (*Client, error) {
 	}}
 	return client, nil
 }
-func (c *Client) Close() error { c.transport.CloseIdleConnections(); return nil }
+func (c *Client) Close() error {
+	c.transport.CloseIdleConnections()
+	c.upgradeTransport.CloseIdleConnections()
+	return nil
+}
 func headers(r *http.Request, node, inc, cluster string, generation uint64) {
 	r.Header.Set(HeaderNodeID, node)
 	r.Header.Set(HeaderIncarnation, inc)
@@ -181,15 +186,15 @@ func (c *Client) call(ctx context.Context, q command) (response, error) {
 // DataTarget never authorizes from a controller cache. The node gates each
 // forwarded request against its current durable binding and expiry.
 func (c *Client) DataTarget(ctx context.Context, id, token string, guestPort int) (url.URL, http.RoundTripper, error) {
-	if c.cfg.Incarnation == "" || !identifier.MatchString(id) || len(token) < 32 {
-		return url.URL{}, nil, &Error{Code: "access_denied", Cleaned: true}
-	}
-	return dataTarget(c.base, c.transport, c.cfg.NodeID, c.cfg.Incarnation, c.cfg.ClusterID, c.cfg.Generation, id, token, guestPort)
+	return dataTarget(ctx, c.base, c.transport, c.upgradeTransport, c.cfg.NodeID, c.cfg.Incarnation, c.cfg.ClusterID, c.cfg.Generation, id, token, guestPort)
 }
 
 type dataTransport struct {
 	base               url.URL
 	transport          *http.Transport
+	upgradeTransport   *http.Transport
+	signedFile         *guestproxy.SignedFileAuth
+	publicApp          bool
 	node, inc, cluster string
 	generation         uint64
 	id, token, prefix  string
@@ -201,14 +206,30 @@ func (t *dataTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		return nil, errors.New("invalid execution relay target")
 	}
 	out := r.Clone(r.Context())
-	out.Header = r.Header.Clone()
+	if out.Header == nil {
+		out.Header = make(http.Header)
+	}
+	guestproxy.StripPrivateHeaders(out.Header, strippedLocalDataHeaders[:])
 	headers(out, t.node, t.inc, t.cluster, t.generation)
 	out.Header.Set("E2b-Sandbox-Id", t.id)
 	out.Header.Set("E2b-Sandbox-Port", strconv.Itoa(t.guestPort))
-	out.Header.Set("X-Access-Token", t.token)
-	out.Header.Del("X-API-KEY")
-	if _, problem := guestproxy.Inspect(out, strings.TrimPrefix(out.URL.EscapedPath(), t.prefix)); problem != nil {
+	if t.signedFile != nil || t.publicApp {
+		out.Header.Del("X-Access-Token")
+		if t.publicApp {
+			out.Header.Set(HeaderPublicApp, "1")
+		}
+	} else {
+		out.Header.Set("X-Access-Token", t.token)
+	}
+	selected, problem := guestproxy.InspectWithOptions(out, strings.TrimPrefix(out.URL.EscapedPath(), t.prefix), guestproxy.InspectOptions{AllowPublicAppHeader: t.publicApp})
+	if problem != nil {
 		return nil, problem
+	}
+	if t.signedFile != nil && (selected.SignedFile == nil || *selected.SignedFile != *t.signedFile) {
+		return nil, &guestproxy.Error{Status: 401, Message: "invalid sandbox credentials"}
+	}
+	if out.Header.Get("Upgrade") != "" {
+		return t.upgradeTransport.RoundTrip(out)
 	}
 	return t.transport.RoundTrip(out)
 }

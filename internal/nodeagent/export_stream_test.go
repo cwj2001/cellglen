@@ -4,6 +4,7 @@ import (
 	"context"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/worker"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
@@ -32,11 +33,39 @@ func NewStreamHTTPFixtureWithTimeoutTest(t *testing.T, guestURL, mode string, h2
 	mustOK(t, err)
 	port, err := strconv.Atoi(u.Port())
 	mustOK(t, err)
+	return newStreamFixture(t, mode, h2, timeoutSeconds, port, port, nil)
+}
+
+// NewAppStreamFixtureTest uses a real application socket independent of the
+// engine: removing the sandbox cannot itself shut the listener down.
+func NewAppStreamFixtureTest(t *testing.T, guest http.Handler, mode string, timeoutSeconds int) StreamHTTPFixtureTest {
+	t.Helper()
+	base, listeners := listenApplicationPorts(t)
+	f := newStreamFixture(t, mode, true, timeoutSeconds, base, base+2, func(c *Config) {
+		c.HTTPPorts, c.PublicAppPorts = []int{8080, 8081}, []int{8080}
+	})
+	port, ok := f.Instance.HostPort(8080)
+	if !ok || listeners[port] == nil {
+		t.Fatal("missing application mapping")
+	}
+	server := httptest.NewUnstartedServer(guest)
+	server.Listener.Close()
+	server.Listener = listeners[port]
+	server.Start()
+	t.Cleanup(server.Close)
+	return f
+}
+
+func newStreamFixture(t *testing.T, mode string, h2 bool, timeoutSeconds, minPort, maxPort int, configure func(*Config)) StreamHTTPFixtureTest {
+	t.Helper()
 	resources, err := worker.NewNodeResources(worker.NodeResourceConfig{StateDir: filepath.Join(t.TempDir(), "resources"), MemoryPoolBytes: 1 << 20})
 	mustOK(t, err)
 	t.Cleanup(func() { resources.Close() })
-	h := newHarnessConfig(t, resources, port, port)
+	h := newHarnessConfig(t, resources, minPort, maxPort)
 	h.cfg.DataGatewayIdentities = []string{"stream-gateway"}
+	if configure != nil {
+		configure(&h.cfg)
+	}
 	var service Service
 	if mode == "local" {
 		service, err = NewLocal(h.cfg, h.engine, resources)

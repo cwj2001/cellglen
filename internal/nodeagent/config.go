@@ -50,6 +50,7 @@ type Config struct {
 	PortMin                      int                        `json:"portMin"`
 	PortMax                      int                        `json:"portMax"`
 	HTTPPorts                    []int                      `json:"httpPorts,omitempty"`
+	PublicAppPorts               []int                      `json:"publicAppPorts,omitempty"`
 	MaxInstances                 int                        `json:"maxInstances"`
 	MaxSnapshots                 int                        `json:"maxSnapshots"`
 	AutoPauseRetentionSeconds    int                        `json:"autoPauseRetentionSeconds,omitempty"`

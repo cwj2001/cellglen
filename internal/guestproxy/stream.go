@@ -1,9 +1,11 @@
 package guestproxy
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -23,8 +25,10 @@ type streamIO struct {
 	cancel         context.CancelFunc
 	finished       bool
 	interrupted    bool
-	completions    []func()
 	preparedClose  bool
+	hijacked       bool
+	hijackedConn   net.Conn
+	completions    []func()
 	stopCaller     func() bool
 	stopConnection func()
 	callerDone     chan struct{}
@@ -239,6 +243,40 @@ func BindStreamIO(w http.ResponseWriter, r *http.Request) (*http.Request, func()
 	return bound, s.finish
 }
 
+// BindUpgradeWriter keeps a hijacked downstream socket within the original
+// stream's revocation scope. Only WebSocket requests need this wrapper.
+func BindUpgradeWriter(ctx context.Context, w http.ResponseWriter) http.ResponseWriter {
+	s, ok := ctx.Value(streamIOKey{}).(*streamIO)
+	if !ok {
+		return w
+	}
+	return &upgradeResponseWriter{ResponseWriter: w, stream: s}
+}
+
+type upgradeResponseWriter struct {
+	http.ResponseWriter
+	stream *streamIO
+}
+
+func (u *upgradeResponseWriter) Unwrap() http.ResponseWriter { return u.ResponseWriter }
+
+func (u *upgradeResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(u.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	s := u.stream
+	s.mu.Lock()
+	if s.interrupted || s.finished {
+		s.mu.Unlock()
+		_ = conn.Close()
+		return nil, nil, errors.New("sandbox stream revoked")
+	}
+	s.hijacked, s.hijackedConn = true, conn
+	s.mu.Unlock()
+	return conn, rw, nil
+}
+
 // PrepareStreamRequest observes transport Close outside ReverseProxy's
 // close-suppressing body wrapper. Call it on ProxyRequest.Out in Rewrite.
 // Close stops only the borrowed Read; native input/context settlement still
@@ -289,6 +327,14 @@ func PrepareStreamResponse(ctx context.Context, w http.ResponseWriter, response 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.finished {
+		return
+	}
+	if response != nil && response.StatusCode == http.StatusSwitchingProtocols {
+		// ReverseProxy needs the original io.ReadWriteCloser, not the
+		// one-way HTTP response wrapper or Connection: close framing.
+		if s.input != nil {
+			s.input.stop()
+		}
 		return
 	}
 	if response != nil && response.Body != nil {
@@ -342,8 +388,8 @@ func AfterStreamIO(ctx context.Context, complete func()) bool {
 
 func (s *streamIO) interrupt() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.finished || s.interrupted {
+		s.mu.Unlock()
 		return
 	}
 	s.interrupted = true
@@ -354,10 +400,18 @@ func (s *streamIO) interrupt() {
 	// Interrupt the original read before anyone closes a native HTTP/1 body:
 	// its Read and Close share a mutex, and Close can itself drain input.
 	now := time.Now()
+	if conn := s.hijackedConn; conn != nil {
+		s.hijackedConn = nil
+		s.mu.Unlock()
+		_ = conn.SetDeadline(now)
+		_ = conn.Close()
+		return
+	}
 	_ = s.controller.SetReadDeadline(now)
 	// A missing write control is not a successful interruption guarantee.
 	// finish will abort on the handler goroutine in either case.
 	_ = s.controller.SetWriteDeadline(now)
+	s.mu.Unlock()
 }
 
 func (s *streamIO) finish() {
@@ -400,9 +454,9 @@ func (s *streamIO) settleInput() {
 			s.interrupt()
 		}
 		s.mu.Lock()
-		interrupted := s.interrupted
+		interrupted, hijacked := s.interrupted, s.hijacked
 		s.mu.Unlock()
-		if interrupted {
+		if interrupted || hijacked {
 			return
 		}
 		// Keep interruption live during this possibly blocked downstream

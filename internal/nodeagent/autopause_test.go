@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
@@ -203,7 +204,7 @@ func TestAutoPauseBoundedRetentionAndLegacyExpiry(t *testing.T) {
 		t.Fatal("lost hibernation before the end of retention")
 	}
 	setAutoPauseClock(h.agent, hib.ExpiresAt)
-	if woke, _ := h.agent.maybeWakeForTraffic(ctx, i.ID, i.AccessToken, i.Owner); woke {
+	if woke, _ := h.agent.maybeWakeForTraffic(ctx, guestproxy.Request{ID: i.ID, Token: i.AccessToken, GuestPort: core.EnvdPort}, i.Owner); woke {
 		t.Fatal("traffic revived a sandbox after retention expired")
 	}
 	requireAutoPauseReclaimed(t, h, i.ID)
@@ -324,7 +325,7 @@ func TestAutoPauseTrafficAtExpirySurvivesCallerCancellation(t *testing.T) {
 	defer cancel()
 	first := make(chan bool, 1)
 	go func() {
-		woke, _ := h.agent.maybeWakeForTraffic(ctx, i.ID, i.AccessToken, i.Owner)
+		woke, _ := h.agent.maybeWakeForTraffic(ctx, guestproxy.Request{ID: i.ID, Token: i.AccessToken, GuestPort: core.EnvdPort}, i.Owner)
 		first <- woke
 	}()
 	select {
@@ -336,11 +337,11 @@ func TestAutoPauseTrafficAtExpirySurvivesCallerCancellation(t *testing.T) {
 	if <-first {
 		t.Fatal("cancelled request forwarded while suspension was pending")
 	}
-	if woke, problem := h.agent.maybeWakeForTraffic(t.Context(), i.ID, "wrong", i.Owner); woke || problem == nil || problem.Status != 401 {
+	if woke, problem := h.agent.maybeWakeForTraffic(t.Context(), guestproxy.Request{ID: i.ID, Token: "wrong", GuestPort: core.EnvdPort}, i.Owner); woke || problem == nil || problem.Status != 401 {
 		t.Fatal("invalid caller joined pending wake")
 	}
 	release()
-	if woke, problem := h.agent.maybeWakeForTraffic(t.Context(), i.ID, i.AccessToken, i.Owner); !woke || problem != nil {
+	if woke, problem := h.agent.maybeWakeForTraffic(t.Context(), guestproxy.Request{ID: i.ID, Token: i.AccessToken, GuestPort: core.EnvdPort}, i.Owner); !woke || problem != nil {
 		t.Fatalf("second caller did not obtain the detached wake: %v", problem)
 	}
 	current, err := s.Instance(t.Context(), i.ID)
@@ -380,7 +381,7 @@ func TestAutoPauseCloseCancelsAndJoinsDetachedWake(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		h.agent.maybeWakeForTraffic(ctx, i.ID, i.AccessToken, i.Owner)
+		h.agent.maybeWakeForTraffic(ctx, guestproxy.Request{ID: i.ID, Token: i.AccessToken, GuestPort: core.EnvdPort}, i.Owner)
 	}()
 	select {
 	case <-engine.entered:
