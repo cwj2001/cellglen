@@ -83,19 +83,6 @@ type netOps struct {
 	hostAddresses       func() ([]netip.Addr, error)
 }
 
-func (h *authority) hostNFT(native bool, scriptForCLI func() string, applyNetlink func() error) error {
-	return h.withHostNFTLock(unix.LOCK_EX, func() error {
-		if h.netOps != nil && h.netOps.runHostNFT != nil {
-			script := scriptForCLI()
-			return h.netOps.runHostNFT(script)
-		}
-		if native {
-			return applyNetlink()
-		}
-		return nft(scriptForCLI())
-	})
-}
-
 func (h *authority) listHostAddresses() ([]netip.Addr, error) {
 	if h.netOps != nil && h.netOps.hostAddresses != nil {
 		return h.netOps.hostAddresses()
@@ -108,11 +95,15 @@ func (h *authority) listHostAddresses() ([]netip.Addr, error) {
 // failed restore leaves the goroutine locked so Go destroys its thread instead
 // of returning it to the scheduler.
 func inNetworkNamespace(name string, setup func() error) error {
-	ns, err := absolute("/run/netns/"+name, unix.O_RDONLY)
+	ns, err := absolute(netnsDir+"/"+name, unix.O_RDONLY)
 	if err != nil {
 		return err
 	}
 	defer ns.Close()
+	return inPinnedNetworkNamespace(ns, setup)
+}
+
+func inPinnedNetworkNamespace(ns *os.File, setup func() error) error {
 	done := make(chan error, 1)
 	go func() {
 		runtime.LockOSThread()
@@ -166,17 +157,8 @@ func removeNetworkArtifact(exists func() (bool, error), remove func() error) err
 }
 
 func interfaceExists(name string) (bool, error) {
-	// A targeted ioctl cannot mistake an interrupted netlink dump for absence.
-	request, err := unix.NewIfreq(name)
-	if err != nil {
-		return false, err
-	}
-	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		return false, err
-	}
-	defer unix.Close(fd)
-	return interfaceProbeResult(unix.IoctlIfreq(fd, unix.SIOCGIFINDEX, request))
+	_, err := interfaceIndex(name)
+	return interfaceProbeResult(err)
 }
 
 func interfaceProbeResult(err error) (bool, error) {
@@ -190,11 +172,14 @@ func (h *authority) netnsExists(n int) (bool, error) {
 	if h.netOps != nil && h.netOps.netnsExists != nil {
 		return h.netOps.netnsExists(n)
 	}
-	_, err := os.Stat("/var/run/netns/" + namespace(n))
+	ns, err := absolute(netnsDir+"/"+namespace(n), unix.O_RDONLY|unix.O_NONBLOCK)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
-	return err == nil, err
+	if err != nil {
+		return false, err
+	}
+	return true, ns.Close()
 }
 
 func (h *authority) vethExists(n int) (bool, error) {
@@ -212,10 +197,17 @@ func (h *authority) netnsIdentity(n int) (uint64, uint64, error) {
 }
 
 func (h *authority) destroySlotNet(n int) error {
+	native, err := useNetlinkBackend(netBackendEnv)
+	if err != nil {
+		return err
+	}
 	// Namespace deletion may also asynchronously destroy the veth peer.
 	nsErr := removeNetworkArtifact(func() (bool, error) { return h.netnsExists(n) }, func() error {
 		if h.netOps != nil && h.netOps.deleteNetns != nil {
 			return h.netOps.deleteNetns(n)
+		}
+		if native {
+			return deleteNetNSNative(namespace(n))
 		}
 		return run("ip", "netns", "del", namespace(n))
 	})
@@ -224,6 +216,9 @@ func (h *authority) destroySlotNet(n int) error {
 			if h.netOps != nil && h.netOps.deleteVeth != nil {
 				return h.netOps.deleteVeth(n)
 			}
+			if native {
+				return deleteLinkNative(veth(n))
+			}
 			return run("ip", "link", "del", veth(n))
 		})
 	})
@@ -231,10 +226,17 @@ func (h *authority) destroySlotNet(n int) error {
 }
 
 func (h *authority) createHostVeth(n int, host string) error {
+	if h.netOps != nil && h.netOps.createHostVeth != nil {
+		return h.withHostIFLock(unix.LOCK_EX, func() error { return h.netOps.createHostVeth(n, host) })
+	}
+	native, err := useNetlinkBackend(netBackendEnv)
+	if err != nil {
+		return err
+	}
+	if native {
+		return h.createHostVethNative(n, host)
+	}
 	return h.withHostIFLock(unix.LOCK_EX, func() error {
-		if h.netOps != nil && h.netOps.createHostVeth != nil {
-			return h.netOps.createHostVeth(n, host)
-		}
 		ns, link := namespace(n), veth(n)
 		return ipBatch(fmt.Sprintf("netns add %s\nlink add %s type veth peer name uplink netns %s\naddr add %s/31 dev %s\nlink set %s up\n", ns, link, ns, host, link, link))
 	})
@@ -245,12 +247,23 @@ func (h *authority) configureHostIPv6(n int) error {
 		if h.netOps != nil && h.netOps.configureHostIPv6 != nil {
 			return h.netOps.configureHostIPv6(n)
 		}
+		native, err := useNetlinkBackend(netBackendEnv)
+		if err != nil {
+			return err
+		}
 		guest6, _, host6, peer6 := slotIPv6(h.config, n)
+		if native {
+			return configureHostIPv6Native(veth(n), guest6, host6, peer6)
+		}
 		return ipBatch(fmt.Sprintf("-6 addr add %s/127 dev %s\n-6 route add %s via %s dev %s\n", host6, veth(n), netip.PrefixFrom(guest6, 64).Masked(), peer6, veth(n)))
 	})
 }
 
 func writeBlankNetnsBaseline(host, peer string, vmUID int) error {
+	native, err := useNetlinkBackend(netBackendEnv)
+	if err != nil {
+		return err
+	}
 	// Keep IPv6 decoding for the mandatory inet deny/log stage, but don't
 	// accept router advertisements, redirects or forward IPv6 by default.
 	for _, scope := range []string{"all", "default"} {
@@ -260,7 +273,12 @@ func writeBlankNetnsBaseline(host, peer string, vmUID int) error {
 			}
 		}
 	}
-	if err := ipBatch(fmt.Sprintf("link set lo up\naddr add %s/31 dev uplink\nlink set uplink up\nroute add default via %s\ntuntap add dev tap0 mode tap user %d\naddr add 172.30.0.1/30 dev tap0\nlink set tap0 up\n", peer, host, vmUID)); err != nil {
+	if native {
+		err = configureBlankLinksNative(host, peer, vmUID)
+	} else {
+		err = ipBatch(fmt.Sprintf("link set lo up\naddr add %s/31 dev uplink\nlink set uplink up\nroute add default via %s\ntuntap add dev tap0 mode tap user %d\naddr add 172.30.0.1/30 dev tap0\nlink set tap0 up\n", peer, host, vmUID))
+	}
+	if err != nil {
 		return err
 	}
 	if err := os.WriteFile("/proc/sys/net/ipv6/conf/all/forwarding", []byte("0\n"), 0); err != nil {
@@ -287,7 +305,7 @@ func (h *authority) createBlankSlotNet(n int) (dev, ino uint64, err error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	// Even the first ip batch can fail partway through creating the pair.
+	// Link setup can fail partway through creating the pair.
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, h.destroySlotNet(n))
@@ -313,8 +331,17 @@ func (h *authority) configureSlotNS(n int, warm bool, host, peer string, vmUID i
 			}
 		}
 		if ipv6 {
+			native, err := useNetlinkBackend(netBackendEnv)
+			if err != nil {
+				return err
+			}
 			_, gateway6, host6, peer6 := slotIPv6(h.config, n)
-			if err := ipBatch(fmt.Sprintf("-6 addr add %s/127 dev uplink\n-6 route add default via %s dev uplink\n-6 addr add %s/64 dev tap0\n", peer6, host6, gateway6)); err != nil {
+			if native {
+				err = configureSlotIPv6Native(gateway6, host6, peer6)
+			} else {
+				err = ipBatch(fmt.Sprintf("-6 addr add %s/127 dev uplink\n-6 route add default via %s dev uplink\n-6 addr add %s/64 dev tap0\n", peer6, host6, gateway6))
+			}
+			if err != nil {
 				return err
 			}
 			if err := os.WriteFile("/proc/sys/net/ipv6/conf/all/forwarding", []byte("1\n"), 0); err != nil {
@@ -342,6 +369,10 @@ func (h *authority) enableRouteLocalnet(n int) error {
 }
 
 func (h *authority) down(id string, n int) error {
+	h.invalidateDigestCache(n)
+	if _, err := useNetlinkBackend(netBackendEnv); err != nil {
+		return err
+	}
 	native, err := useNFTNetlink()
 	if err != nil {
 		return err
@@ -379,10 +410,7 @@ func (h *authority) down(id string, n int) error {
 			return err
 		}
 	}
-	if err = h.hostNFT(native,
-		func() string { return hostDownNFTScript(n, veth(n)) },
-		func() error { return applyHostDownNetlink(n, veth(n)) },
-	); err != nil {
+	if err = h.downHostNAT(native, s); err != nil {
 		return err
 	}
 	if err = h.unlinkSlotState(n); err != nil || h.teardown == nil {
@@ -480,6 +508,9 @@ func (h *authority) claimWarmSlot(n int) (warmEntry, bool, error) {
 }
 
 func (h *authority) up(id string, n int, published []uint16, input firecracker.NetworkPlan, out io.Writer) (err error) {
+	if _, err := useNetlinkBackend(netBackendEnv); err != nil {
+		return err
+	}
 	native, err := useNFTNetlink()
 	if err != nil {
 		return err
@@ -572,19 +603,13 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 	if err = h.configureSlotNS(n, useWarm, host, peer, vmUID, input.Policy.IPv6, script); err != nil {
 		return err
 	}
-	// Serialize host-namespace table commits across concurrent slots.
-	// Masquerade uses a single shared O(1) ifname set + postrouting chain so
-	// host hook count stays constant at high sandbox density, and vm_<n>
-	// prerouting chains are created only when host-local storage ports exist.
+	// Shared masquerade is static; only local storage needs per-slot DNAT.
 	if len(locals) > 0 {
 		if err = h.enableRouteLocalnet(n); err != nil {
 			return err
 		}
 	}
-	if err = h.hostNFT(native,
-		func() string { return hostUpNFTScript(n, veth(n), host, locals) },
-		func() error { return applyHostUpNetlink(n, veth(n), host, locals) },
-	); err != nil {
+	if err = h.upHostNAT(native, s, host); err != nil {
 		return err
 	}
 	dev, ino, err := h.netnsIdentity(n)
@@ -646,6 +671,9 @@ func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, o
 	if err != nil {
 		return err
 	}
+	// Inspection can cache the old generation, even when the new receipt
+	// will use the uncached CLI projection.
+	h.invalidateDigestCache(n)
 	if err := h.updateSlotNS(n, script); err != nil {
 		return err
 	}

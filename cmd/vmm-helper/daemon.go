@@ -139,6 +139,24 @@ func newDaemonServer(socketPath, policyPath string, reaper *pidfdReaper) *daemon
 	}
 }
 
+func openAuthorityForDaemon(reaper *pidfdReaper) (*authority, error) {
+	native, err := useNFTNetlink()
+	if err != nil {
+		return nil, err
+	}
+	h, err := openAuthorityMode(false, reaper)
+	if err != nil {
+		return nil, err
+	}
+	if err := h.ensureHostNATInitialized(native); err != nil {
+		h.close()
+		return nil, err
+	}
+	h.hostIPCache = newHostIPCache(h.protectedHostPrefixes(), h.listHostInterfaceAddrs)
+	return h, nil
+}
+
+// Callers hold d.policyPath's shared lock through acquisition and dispatch.
 func (d *daemonServer) acquireAuthority() (*cachedAuthority, error) {
 	stamp, err := statPolicyFile(d.policyPath)
 	if err != nil {
@@ -250,6 +268,7 @@ func (d *daemonServer) acquireAuthority() (*cachedAuthority, error) {
 		}
 	}
 	old := d.cached
+	fresh.policyHeld = true
 	d.cached = entry
 	if d.sockGID > 0 && fresh.gid > 0 && d.sockGID != fresh.gid {
 		updateSocketGID = fresh.gid

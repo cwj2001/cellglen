@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/cwj2001/cellglen/internal/egress"
@@ -43,9 +44,22 @@ type authority struct {
 
 	// Daemon-only. Old authorities keep their slots FD until their last
 	// teardown finishes, even though the queue spans policy generations.
-	teardown   *asyncTeardown
-	teardownWG sync.WaitGroup
-	netnsPool  *netnsPool
+	teardown    *asyncTeardown
+	teardownWG  sync.WaitGroup
+	netnsPool   *netnsPool
+	hostIPCache *hostIPCache
+
+	// Immutable after publication. Daemon boot is dispatched only while the
+	// validated generation is pinned under the per-RPC shared policy lock.
+	policyHeld bool
+
+	hostNATReady    atomic.Bool
+	hostLocalMu     sync.Mutex
+	hostLocalChains map[int]bool
+
+	digestMu    sync.Mutex
+	digestCache map[int]verifiedDigestEntry
+	digestDumps atomic.Uint64
 
 	// slotFileCheck defaults to rootFile when nil. Overridden only in
 	// unprivileged unit tests of the daemon/slotIndex layer.
@@ -77,6 +91,8 @@ type authority struct {
 	idxInotifyFD   int
 	idxByID        map[string]int
 	idxBySlot      map[int]string
+	idxStamps      map[int]slotFileStamp
+	idxReloads     uint64
 }
 
 var current *authority
@@ -175,10 +191,6 @@ func requireProtectedHardlinks() error {
 
 func openAuthority() (*authority, error) {
 	return openAuthorityMode(true, nil)
-}
-
-func openAuthorityForDaemon(reaper *pidfdReaper) (*authority, error) {
-	return openAuthorityMode(false, reaper)
 }
 
 func openAuthorityMode(requireSudoEnv bool, reaper *pidfdReaper) (_ *authority, err error) {
@@ -309,11 +321,13 @@ func (h *authority) close() {
 	}
 	h.netnsPool.Close()
 	h.teardownWG.Wait()
+	h.hostIPCache.Close()
+	h.digestMu.Lock()
+	h.digestCache = nil
+	h.digestMu.Unlock()
 	h.idxMu.Lock()
 	h.closeInotifyLocked()
-	h.idxInit = false
-	h.idxByID = nil
-	h.idxBySlot = nil
+	h.resetSlotIndexLocked()
 	h.idxMu.Unlock()
 	for _, f := range []*os.File{h.home, h.state, h.slots, h.vms, h.cgroup, h.binary, h.kernel} {
 		if f != nil {
@@ -346,8 +360,8 @@ func (h *authority) getSlotMutex(n int) *sync.Mutex {
 // withHostNFTLock coordinates host-namespace cellglen_vmm table reads (LOCK_SH)
 // and mutations (LOCK_EX) so concurrent net-up/net-down/net-update helpers do
 // not hit nf_tables netlink generation mismatch / NLM_F_DUMP_INTR errors.
-// Strict leaf lock: acquired inside lockSlot(n) (or without holding other locks)
-// and never acquires another lock.
+// Acquired inside lockSlot(n) or during initialization. Writers update the
+// hostLocalMu-protected restart inventory before releasing the kernel lock.
 func (h *authority) withHostNFTLock(how int, fn func() error) error {
 	if h != nil && h.slots != nil {
 		if how == unix.LOCK_SH {
@@ -417,7 +431,22 @@ type state struct {
 
 func stateName(n int) string { return strconv.Itoa(n) + ".json" }
 
+type slotFileStamp struct {
+	absent     bool
+	dev, ino   uint64
+	size       int64
+	mtim, ctim unix.Timespec
+}
+
+func slotStamp(st unix.Stat_t) slotFileStamp {
+	return slotFileStamp{dev: uint64(st.Dev), ino: st.Ino, size: st.Size, mtim: st.Mtim, ctim: st.Ctim}
+}
+
 func (h *authority) load(n int) (state, error) {
+	return h.loadSlot(n, nil)
+}
+
+func (h *authority) loadSlot(n int, stamp *slotFileStamp) (state, error) {
 	var s state
 	f, err := beneath(h.slots, stateName(n), unix.O_RDONLY, 0)
 	if err != nil {
@@ -426,6 +455,13 @@ func (h *authority) load(n int) (state, error) {
 	defer f.Close()
 	if err = h.checkSlotFile(f); err != nil {
 		return s, err
+	}
+	if stamp != nil {
+		st, err := statFile(f)
+		if err != nil {
+			return s, err
+		}
+		*stamp = slotStamp(st)
 	}
 	err = json.NewDecoder(f).Decode(&s)
 	if err == nil && (!identifier.MatchString(s.ID) || s.Index != n || s.UFFD && !firecracker.ValidSnapshotID(s.SnapshotID)) {
@@ -441,71 +477,110 @@ func (h *authority) load(n int) (state, error) {
 }
 
 func (h *authority) save(s state) error {
+	return h.writeSlotState(s, false)
+}
+
+func (h *authority) reserveSlot(s state) error {
+	return h.writeSlotState(s, true)
+}
+
+// The caller holds the per-slot lock throughout. Only the uniqueness check
+// and publication of a reservation need the cross-slot ID locks.
+func (h *authority) writeSlotState(s state, reserve bool) (err error) {
 	b, err := json.Marshal(s)
 	if err != nil {
 		return err
 	}
-	name := stateName(s.Index) + ".tmp"
-	// slots is root-only and the slot lock excludes a second writer.
-	if err = unix.Unlinkat(int(h.slots.Fd()), name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+	dir := int(h.slots.Fd())
+	tmp := stateName(s.Index) + ".tmp"
+	if err = unix.Unlinkat(dir, tmp, 0); err != nil && err != unix.ENOENT {
 		return err
 	}
-	f, err := beneath(h.slots, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0600)
+	f, err := beneath(h.slots, tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	if _, err = f.Write(b); err != nil {
+	published := false
+	defer func() {
+		if !published {
+			if e := unix.Unlinkat(dir, tmp, 0); e != nil && e != unix.ENOENT {
+				err = errors.Join(err, e)
+			}
+		}
+	}()
+	var st unix.Stat_t
+	if _, err = f.Write(b); err == nil {
+		err = f.Sync()
+	}
+	if err == nil {
+		st, err = statFile(f)
+	}
+	// Close before rename so IN_CLOSE_WRITE belongs to the temporary file.
+	if err = errors.Join(err, f.Close()); err != nil {
 		return err
 	}
-	if err = f.Sync(); err != nil {
+	if reserve {
+		err = h.publishReservation(s, tmp, slotStamp(st))
+	} else {
+		err = h.publishSlot(s, tmp, slotStamp(st))
+	}
+	if err != nil {
 		return err
 	}
-	if err = unix.Renameat(int(h.slots.Fd()), name, int(h.slots.Fd()), stateName(s.Index)); err != nil {
+	published = true
+	return h.slots.Sync()
+}
+
+func (h *authority) publishSlot(s state, tmp string, stamp slotFileStamp) error {
+	// Don't let a concurrent lookup consume the event before its stamp.
+	h.idxMu.Lock()
+	defer h.idxMu.Unlock()
+	dir, name := int(h.slots.Fd()), stateName(s.Index)
+	if err := unix.Renameat(dir, tmp, dir, name); err != nil {
 		return err
 	}
-	if err = h.slots.Sync(); err != nil {
-		return err
+	if h.idxInit {
+		// Linux rename can advance ctime. Keep the written inode, size and
+		// mtime from the pinned file, updating only that publication time.
+		var st unix.Stat_t
+		if unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW) == nil {
+			stamp.ctim = st.Ctim
+		}
+		h.noteSlotSaved(s.Index, s.ID, stamp)
 	}
-	h.noteSlotSaved(s.Index, s.ID)
 	return nil
 }
 
 func (h *authority) unlinkSlotState(n int) error {
+	h.idxMu.Lock()
+	defer h.idxMu.Unlock()
 	if err := unix.Unlinkat(int(h.slots.Fd()), stateName(n), 0); err != nil {
 		return err
 	}
-	h.noteSlotRemoved(n)
+	if h.idxInit {
+		h.noteSlotRemoved(n)
+	}
 	return nil
 }
 
-func (h *authority) noteSlotSaved(slot int, id string) {
-	h.idxMu.Lock()
-	defer h.idxMu.Unlock()
-	if !h.idxInit {
-		return
-	}
-	if oldID, ok := h.idxBySlot[slot]; ok && oldID != id {
-		if h.idxByID[oldID] == slot {
-			delete(h.idxByID, oldID)
-		}
+// Both index updates run under idxMu, including during a rescan.
+func (h *authority) noteSlotSaved(slot int, id string, stamp slotFileStamp) {
+	if oldID, ok := h.idxBySlot[slot]; ok && oldID != id && h.idxByID[oldID] == slot {
+		delete(h.idxByID, oldID)
 	}
 	h.idxBySlot[slot] = id
 	h.idxByID[id] = slot
+	h.idxStamps[slot] = stamp
 }
 
 func (h *authority) noteSlotRemoved(slot int) {
-	h.idxMu.Lock()
-	defer h.idxMu.Unlock()
-	if !h.idxInit {
-		return
-	}
 	if oldID, ok := h.idxBySlot[slot]; ok {
 		if h.idxByID[oldID] == slot {
 			delete(h.idxByID, oldID)
 		}
 		delete(h.idxBySlot, slot)
 	}
+	h.idxStamps[slot] = slotFileStamp{absent: true}
 }
 
 func (h *authority) refreshSlotIndex(slot int) {
@@ -517,67 +592,70 @@ func (h *authority) refreshSlotIndex(slot int) {
 	_ = h.refreshSlotIndexEntryLocked(slot)
 }
 
-func (h *authority) rescanSlotIndexLocked() error {
+func (h *authority) resetSlotIndexLocked() {
 	h.idxInit = false
 	h.idxByID = nil
 	h.idxBySlot = nil
+	h.idxStamps = nil
+}
+
+func (h *authority) rescanSlotIndexLocked() error {
+	h.resetSlotIndexLocked()
 	entries, err := h.slotEntries()
 	if err != nil {
 		return err
 	}
-	byID := make(map[string]int, len(entries))
-	bySlot := make(map[int]string, len(entries))
+	h.idxByID = make(map[string]int, len(entries))
+	h.idxBySlot = make(map[int]string, len(entries))
+	h.idxStamps = make(map[int]slotFileStamp, len(entries))
 	for _, entry := range entries {
-		if !strings.HasSuffix(entry.Name(), ".json") {
+		name, ok := strings.CutSuffix(entry.Name(), ".json")
+		if !ok {
 			continue
 		}
-		n, e := strconv.Atoi(strings.TrimSuffix(entry.Name(), ".json"))
-		if e != nil {
-			return e
+		n, err := strconv.Atoi(name)
+		if err != nil {
+			h.resetSlotIndexLocked()
+			return err
 		}
-		s, e := h.load(n)
-		if errors.Is(e, os.ErrNotExist) {
-			continue
+		if err := h.refreshSlotIndexEntryLocked(n); err != nil {
+			return err
 		}
-		if e != nil {
-			return e
-		}
-		bySlot[n] = s.ID
-		byID[s.ID] = n
 	}
-	h.idxByID = byID
-	h.idxBySlot = bySlot
 	h.idxInit = true
 	return nil
 }
 
 func (h *authority) refreshSlotIndexEntryLocked(slot int) error {
-	if oldID, ok := h.idxBySlot[slot]; ok {
-		if h.idxByID[oldID] == slot {
-			delete(h.idxByID, oldID)
-		}
-		delete(h.idxBySlot, slot)
-	}
-	s, err := h.load(slot)
+	var stamp slotFileStamp
+	h.idxReloads++
+	s, err := h.loadSlot(slot, &stamp)
 	if errors.Is(err, os.ErrNotExist) {
+		h.noteSlotRemoved(slot)
 		return nil
 	}
 	if err != nil {
 		// Invalidate index so subsequent calls never mask a persistent error.
-		h.idxInit = false
-		h.idxByID = nil
-		h.idxBySlot = nil
+		h.resetSlotIndexLocked()
 		return err
 	}
-	h.idxBySlot[slot] = s.ID
-	h.idxByID[s.ID] = slot
+	h.noteSlotSaved(slot, s.ID, stamp)
 	return nil
 }
 
-// syncSlotIndexLocked keeps idxByID/idxBySlot synchronized with the slots/
-// directory in O(1) when no external modifications occurred (single non-blocking
-// read on the inotify FD returning EAGAIN), refreshing only changed slot files
-// when mutations occur, and falling back to a full rescan on queue overflow.
+func (h *authority) expectedSlotEventLocked(slot int, mask uint32) bool {
+	stamp, ok := h.idxStamps[slot]
+	if !ok || !(mask == unix.IN_MOVED_TO && !stamp.absent || mask == unix.IN_DELETE && stamp.absent) {
+		return false
+	}
+	var st unix.Stat_t
+	err := unix.Fstatat(int(h.slots.Fd()), stateName(slot), &st, unix.AT_SYMLINK_NOFOLLOW)
+	if stamp.absent {
+		return err == unix.ENOENT
+	}
+	return err == nil && stamp == slotStamp(st)
+}
+
 func (h *authority) drainInotifyLocked() {
 	if !h.idxInotifyOpen {
 		return
@@ -596,6 +674,8 @@ func (h *authority) drainInotifyLocked() {
 	}
 }
 
+// Refresh only changed files, using a full rescan on overflow or watch loss.
+// A mixed mask is never just our own atomic publication or deletion.
 func (h *authority) syncSlotIndexLocked() error {
 	if h.slots == nil {
 		return errors.New("slots authority unavailable")
@@ -609,7 +689,7 @@ func (h *authority) syncSlotIndexLocked() error {
 		return h.rescanSlotIndexLocked()
 	}
 	var buf [4096]byte
-	var changed map[int]struct{}
+	var changed map[int]uint32
 	needRescan := false
 	for {
 		n, err := unix.Read(h.idxInotifyFD, buf[:])
@@ -653,9 +733,9 @@ func (h *authority) syncSlotIndexLocked() error {
 						needRescan = true
 					} else {
 						if changed == nil {
-							changed = make(map[int]struct{}, 4)
+							changed = make(map[int]uint32, 4)
 						}
-						changed[slotNum] = struct{}{}
+						changed[slotNum] |= mask
 					}
 				}
 			}
@@ -668,7 +748,10 @@ func (h *authority) syncSlotIndexLocked() error {
 	if needRescan {
 		return h.rescanSlotIndexLocked()
 	}
-	for slotNum := range changed {
+	for slotNum, mask := range changed {
+		if h.expectedSlotEventLocked(slotNum, mask) {
+			continue
+		}
 		if err := h.refreshSlotIndexEntryLocked(slotNum); err != nil {
 			return err
 		}
@@ -688,7 +771,7 @@ func (h *authority) lookupSlotByID(id string) (int, bool, error) {
 
 // Slot locks isolate effects; this short reservation lock also makes the
 // identifier unique across slots so status-by-id cannot overlook a live run.
-func (h *authority) reserveSlot(s state) error {
+func (h *authority) publishReservation(s state, tmp string, stamp slotFileStamp) error {
 	h.idsMu.Lock()
 	defer h.idsMu.Unlock()
 	lock, err := beneath(h.slots, "ids.lock", unix.O_CREAT|unix.O_RDWR, 0600)
@@ -699,10 +782,10 @@ func (h *authority) reserveSlot(s state) error {
 	if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
 		return err
 	}
-	if _, err = h.load(s.Index); !errors.Is(err, os.ErrNotExist) {
-		if err == nil {
-			return errors.New("slot already reserved")
-		}
+	var st unix.Stat_t
+	if err = unix.Fstatat(int(h.slots.Fd()), stateName(s.Index), &st, unix.AT_SYMLINK_NOFOLLOW); err == nil {
+		return errors.New("slot already reserved")
+	} else if err != unix.ENOENT {
 		return err
 	}
 	// Check uniqueness across all slots in O(1) via the inotify-synchronized index,
@@ -722,7 +805,7 @@ func (h *authority) reserveSlot(s state) error {
 		// Stale index entry (slot raced with concurrent net-down/reassignment): refresh.
 		h.refreshSlotIndex(existingSlot)
 	}
-	return h.save(s)
+	return h.publishSlot(s, tmp, stamp)
 }
 
 func (h *authority) lockSlot(n int) (func(), error) {

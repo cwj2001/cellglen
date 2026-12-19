@@ -32,11 +32,16 @@ EXCLUDED = {
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestCaptureCopyBoundsMutationAndOwnership"),
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestNetworkSetupAndChildrenStayInPrivateNamespace"),
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestRootOnlyAPISocketBecomesNodeAccessibleOnlyAtHandoff"),
-    # Ubuntu 24.04 GitHub Actions AppArmor can deny the uid_map write for unshare -Urn.
-    ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestHostNATSetObservationIsolatedPerSlot"),
+    # Ubuntu 24.04 GitHub Actions AppArmor can deny the uid_map write for unshare -Ur or -Urn.
+    ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestHostNATPrefixObservationIsolatedPerSlot"),
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestPartitionNamespaceRulesetKernelParity"),
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestNFTNetlinkKernel"),
+    ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestNetlinkZeroSubprocessKernel"),
+    ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestHostIPCacheKernel"),
+    ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestHostIPCacheDirtyDuringFill"),
+    ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestCurrentBootPolicyUsesOnlyDaemonHeldGeneration"),
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestJailUFFDSocketMount"),
+    ("github.com/cwj2001/cellglen/internal/helperpolicy", "TestLockTightensModeOnlyWhenNeeded"),
     # Unprivileged Linux hosts default vm.unprivileged_userfaultfd=0; exercised in root/KVM runs.
     ("github.com/cwj2001/cellglen/internal/vmm/firecracker", "TestUFFDRealKernelPageIn"),
     ("github.com/cwj2001/cellglen/internal/worker", "TestFCUFFDZstdOverlay/kernel"),
