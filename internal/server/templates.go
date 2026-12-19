@@ -16,6 +16,7 @@ type templateCatalogEntry struct {
 	DiskSizeMB     int    `json:"diskSizeMB"`
 	ManifestSHA256 string `json:"manifestSHA256,omitempty"`
 	ReadyNodes     int    `json:"readyNodes"`
+	managed        bool
 }
 
 type templateCatalogResponse struct {
@@ -54,6 +55,7 @@ func (d *executionRouter) templateCatalog(defaultTemplateID string) templateCata
 				}
 				entries[k] = entry
 			}
+			entry.managed = entry.managed || t.Managed
 			if eligible {
 				entry.ReadyNodes++
 			}
@@ -91,7 +93,7 @@ func (s *sandboxGateway) templates(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	catalog, _, err := s.visibleTemplates(r.Context(), false)
-	if err != nil {
+	if err != nil && len(catalog.Templates) == 0 {
 		templateBuildError(w, err)
 		return
 	}

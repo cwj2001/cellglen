@@ -267,7 +267,7 @@ func (s *sandboxGateway) restoreCheckpoint(w http.ResponseWriter, r *http.Reques
 		}
 		// Resolve an implicit multi-template selection before first admission.
 		// Never inspect an archive just to replay a saved command.
-		if fresh && selectedTemplate == "" && (s.activeTemplateMetadata() != nil || s.probeTemplateMetadata != nil) {
+		if fresh && selectedTemplate == "" && s.templateMetadata != nil {
 			desc, err := node.service.CheckpointInfo(r.Context(), receipt)
 			if err != nil {
 				s.checkpointError(w, err)
@@ -285,7 +285,7 @@ func (s *sandboxGateway) restoreCheckpoint(w http.ResponseWriter, r *http.Reques
 		switch {
 		case err != nil:
 			publicationErr = err
-		case !fresh && resolved != selectedTemplate, selectedTemplate == "" && s.activeTemplateMetadata() != nil:
+		case !fresh && resolved != selectedTemplate, selectedTemplate == "" && s.templateMetadata != nil:
 			publicationErr = templatebuild.ErrNotReady
 		default:
 			selectedTemplate, manifest = resolved, pin
@@ -298,7 +298,7 @@ func (s *sandboxGateway) restoreCheckpoint(w http.ResponseWriter, r *http.Reques
 	var profileCPU, profileMem, profileDisk int
 	if selectedTemplate != "" {
 		tpl, ok := s.router.nodeTemplate(node, selectedTemplate)
-		if !ok || manifest != "" && tpl.ManifestSHA256 != manifest ||
+		if !ok || !matchesPublication(tpl, manifest) ||
 			(!fresh || request.TemplateManifestSHA256 != "") && request.TemplateManifestSHA256 != tpl.ManifestSHA256 {
 			if fresh {
 				reject(w, 409, "saved restore owner or profile changed")
@@ -344,7 +344,7 @@ func (s *sandboxGateway) restoreCheckpoint(w http.ResponseWriter, r *http.Reques
 	command.TemplateManifestSHA256 = request.TemplateManifestSHA256
 	if publicationErr != nil {
 		command.CheckpointAdmission = nodeagent.CheckpointReplayOnly
-	} else if manifest == "" && (s.activeTemplateMetadata() != nil || s.probeTemplateMetadata != nil) {
+	} else if manifest == "" && s.templateMetadata != nil {
 		// A namespace miss authorizes static templates, not a stale dynamic
 		// installation left in the receiver catalog after deletion.
 		command.CheckpointAdmission = nodeagent.CheckpointStaticOnly

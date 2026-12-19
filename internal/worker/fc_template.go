@@ -221,6 +221,7 @@ func fcTemplateCacheBytes(m fctemplate.Manifest) (int64, error) {
 
 const (
 	fcTemplateStagePrefix     = ".template-"
+	fcTemplateStageMarker     = ".cellglen-template-stage"
 	fcTemplateAllocatedInodes = 5 // directory, manifest and three restore artifacts
 )
 
@@ -265,6 +266,13 @@ func reconcileFCTemplateCache(home string, specs []TemplateConfig, static []fcVa
 		if protected(path) {
 			continue
 		}
+		marker, err := os.Lstat(filepath.Join(path, fcTemplateStageMarker))
+		if os.IsNotExist(err) || err == nil && !marker.Mode().IsRegular() {
+			continue
+		}
+		if err != nil {
+			return err
+		}
 		if err := existingPrivateDir(path); err != nil {
 			return err
 		}
@@ -272,8 +280,7 @@ func reconcileFCTemplateCache(home string, specs []TemplateConfig, static []fcVa
 			return err
 		}
 	}
-	// The old staging names were not keyed. Prove all are gone before
-	// crediting any missing destination or adopting an interrupted rename.
+	// Persist staging cleanup before settling interrupted cache claims.
 	if err := dir.Sync(); err != nil {
 		return err
 	}
@@ -411,6 +418,12 @@ func publishFCTemplateDirWithQuota(home, sourceDir string, t *fcValidatedTemplat
 	if err != nil {
 		return err
 	}
+	if err = os.WriteFile(filepath.Join(staging, fcTemplateStageMarker), nil, 0600); err != nil {
+		return err
+	}
+	if err = syncFCPath(staging); err != nil {
+		return err
+	}
 	for _, name := range []string{"rootfs.ext4", "snapshot.mem", "snapshot.state"} {
 		path := filepath.Join(staging, name)
 		if err = reflink(context.Background(), filepath.Join(sourceDir, name), path); err != nil {
@@ -452,6 +465,10 @@ func publishFCTemplateDirWithQuota(home, sourceDir string, t *fcValidatedTemplat
 		return err
 	} else {
 		created = true
+		// Keep the marker until the staging name is gone.
+		if err = os.Remove(filepath.Join(dest, fcTemplateStageMarker)); err != nil {
+			return err
+		}
 	}
 	if err = dir.Sync(); err != nil {
 		return err

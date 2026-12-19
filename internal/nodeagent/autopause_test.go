@@ -426,7 +426,7 @@ func TestAutoPauseResumeSettlement(t *testing.T) {
 
 func TestAutoPauseRemoteResumeSettlement(t *testing.T) {
 	t.Parallel()
-	remoteSuspensionServices(t, func(t *testing.T, h *harness, e *remoteSuspensionEngine, _ *remoteSuspensionStore, s Service, _ bool) {
+	remoteSuspensionServices(t, func(t *testing.T, h *harness, e *remoteSuspensionEngine, _ *remoteSuspensionStore, s Service, local bool) {
 		ctx := t.Context()
 		q := h.request()
 		q.AutoPause = true
@@ -437,10 +437,30 @@ func TestAutoPauseRemoteResumeSettlement(t *testing.T) {
 		ext := s.(SuspensionService)
 		_, err = ext.Suspend(ctx, i.ID, "remote", "publish")
 		mustOK(t, err)
-		setAutoPauseClock(h.agent, i.ExpiresAt.Add(time.Hour))
+		requireAutoPauseDeadline(t, h.agent, hib, i.ExpiresAt.Add(30*24*time.Hour))
+		resumeAt := i.ExpiresAt.Add(time.Hour)
+		setAutoPauseClock(h.agent, resumeAt)
 		e.mu.Lock()
 		e.failRestoreClean = true
 		e.mu.Unlock()
+		if local {
+			// Lose the final binding transaction after persisting the rollback.
+			faultCompletion(t, h)
+			_, err = ext.Resume(ctx, i.ID, "wake")
+			requirePending(t, err)
+			clearCompletionFault(t, h)
+			r, err := h.agent.suspension(i.ID)
+			mustOK(t, err)
+			if r.Stage != "remote-hibernated" || !r.RetainUntil.Equal(hib.ExpiresAt) {
+				t.Fatalf("rollback stage %q, retain until %s", r.Stage, r.RetainUntil)
+			}
+			requireAutoPauseDeadline(t, h.agent, waitAutoPausePhase(t, h.agent, i.ID, "suspension-pending"), resumeAt.Add(h.agent.autoPauseSettlementWindow()))
+			h.stop()
+			s = startRemoteSuspensionHarness(t, h, e, local)
+			ext = s.(SuspensionService)
+			setAutoPauseClock(h.agent, resumeAt)
+			requireAutoPauseDeadline(t, h.agent, waitAutoPausePhase(t, h.agent, i.ID, "remote-hibernated"), hib.ExpiresAt)
+		}
 		_, err = ext.Resume(ctx, i.ID, "wake")
 		var failure *Error
 		if !errors.As(err, &failure) || failure.Code != "execution_failed" || failure.Pending || !failure.CleanupComplete() {
@@ -452,6 +472,9 @@ func TestAutoPauseRemoteResumeSettlement(t *testing.T) {
 			t.Fatalf("remote rollback left state %s", current.State)
 		}
 		requireAutoPauseDeadline(t, h.agent, current, hib.ExpiresAt)
+		if e.restoreCalls != 1 {
+			t.Fatalf("remote restores = %d, want 1", e.restoreCalls)
+		}
 	})
 }
 

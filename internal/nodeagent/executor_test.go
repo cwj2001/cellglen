@@ -71,7 +71,9 @@ func TestLostTemplateCheckpointRetirementRequiresCaptureAuthority(t *testing.T) 
 		}
 	}
 	setCapture(capture)
+	requireTemplateCode(t, h.agent.RemoveTemplate(ctx, req.TemplateID), "template_in_use")
 	mustOK(t, h.agent.RemoveSnapshot(ctx, snap.ID))
+	mustOK(t, h.agent.RemoveTemplate(ctx, req.TemplateID))
 	if err := model.ProveSnapshot(ctx, snap); err == nil {
 		t.Fatal("intact lost-template capture was not retired")
 	}

@@ -38,8 +38,9 @@ func TestContainerExportBoundsBeforeExtraction(t *testing.T) {
 	if err := os.WriteFile(runtime, []byte("#!/bin/sh\ncat \"$EXPORT\"\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	var tiny []tar.Header
-	for i := range 257 {
+	// The archive root counts as a header but consumes no filesystem block.
+	tiny := []tar.Header{{Name: ".", Typeflag: tar.TypeDir}}
+	for i := 1; i <= 256; i++ {
 		tiny = append(tiny, tar.Header{Name: fmt.Sprintf("empty-%d", i), Typeflag: tar.TypeReg})
 	}
 	for _, tc := range []struct {
@@ -81,17 +82,17 @@ func TestContainerExportBoundsBeforeExtraction(t *testing.T) {
 }
 
 func TestCopyContainerTreeRejectsBeforeWritingHeader(t *testing.T) {
-	// Two filesystem blocks suffice to exercise both byte and entry limits.
-	const budget = 2 * 4096
+	const budget = 3 * 4096
 	for _, tc := range []struct {
 		name     string
 		accepted []tar.Header
 		rejected tar.Header
 	}{
 		{"one oversized file", nil, tar.Header{Name: "too-big", Size: budget + 1}},
-		{"aggregate bytes", []tar.Header{{Name: "large", Size: 4096}}, tar.Header{Name: "overflow", Size: 4097}},
-		{"entries", []tar.Header{{Name: "first"}, {Name: "second"}}, tar.Header{Name: "third"}},
-		{"implicit directories", nil, tar.Header{Name: "a/b/child"}},
+		{"aggregate bytes", []tar.Header{{Name: "large", Size: budget - 4096}}, tar.Header{Name: "overflow", Size: 4097}},
+		// All three files fit; only the extra root header exceeds the entry count.
+		{"entries", []tar.Header{{Name: ".", Typeflag: tar.TypeDir}, {Name: "first"}, {Name: "second"}}, tar.Header{Name: "third"}},
+		{"implicit directories", nil, tar.Header{Name: "a/b/c/child"}},
 		{"symlink traversal", []tar.Header{{Name: "link", Typeflag: tar.TypeSymlink, Linkname: ".."}}, tar.Header{Name: "link/escape", Size: 1}},
 		{"parent traversal", nil, tar.Header{Name: "../escape", Size: 1}},
 		{"device", nil, tar.Header{Name: "device", Typeflag: tar.TypeChar}},
@@ -107,6 +108,9 @@ func TestCopyContainerTreeRejectsBeforeWritingHeader(t *testing.T) {
 			}
 			tr := tar.NewReader(&out)
 			for _, want := range tc.accepted {
+				if want.Name == "." {
+					continue // The root header is stripped.
+				}
 				h, err := tr.Next()
 				if err != nil || h.Name != want.Name || h.Size != want.Size {
 					t.Fatalf("expected admitted entry %q, got %+v, %v", want.Name, h, err)

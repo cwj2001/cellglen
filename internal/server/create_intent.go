@@ -415,7 +415,7 @@ func (s *sandboxGateway) createIntentAdmission(ctx context.Context, owner core.E
 		return "", http.StatusServiceUnavailable, "policy_unavailable"
 	}
 	tpl, ok := n.templateFor(command.TemplateID)
-	if !ok || manifest != "" && tpl.ManifestSHA256 != manifest {
+	if !ok || !matchesPublication(tpl, manifest) {
 		if !n.capabilityObserved {
 			return "", http.StatusServiceUnavailable, "owner_unavailable"
 		}

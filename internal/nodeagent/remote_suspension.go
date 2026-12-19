@@ -535,6 +535,12 @@ func (a *Agent) advanceRemoteResume(ctx context.Context, q command, i core.Insta
 	bounded, cancel := a.suspensionBoundedContext(ctx, i)
 	defer cancel()
 	ctx = bounded
+	if r.Stage == "remote-hibernated" {
+		if !a.proveRemoteSuspension(ctx, i, r, backend) {
+			return unknown()
+		}
+		return a.finishSuspension(ctx, q, i, r, "remote-hibernated", true)
+	}
 	intent := primitiveSuspensionIntent(q, r)
 	var runningResult core.LifecycleResult
 	proveRunning := func() bool {

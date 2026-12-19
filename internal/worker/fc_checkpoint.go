@@ -254,7 +254,7 @@ func (f *Firecracker) fcCaptureEvidence(sourceID, snapshotID string) (Checkpoint
 }
 
 func (f *Firecracker) fcCaptureEvidenceFor(sourceID, templateID, snapshotID string, expectedRuntime *checkpointstore.RuntimeIdentity) (CheckpointCapture, []byte, error) {
-	local, err := f.fcReadLocalCapture(context.Background(), sourceID, templateID, snapshotID, expectedRuntime)
+	local, err := f.fcReadLocalCapture(context.Background(), sourceID, templateID, snapshotID, expectedRuntime, false)
 	return local.evidence, local.descriptor, err
 }
 
@@ -265,7 +265,7 @@ type fcLocalCapture struct {
 	compact    *fcHibernationMetadata
 }
 
-func (f *Firecracker) fcReadLocalCapture(ctx context.Context, sourceID, templateID, snapshotID string, expectedRuntime *checkpointstore.RuntimeIdentity) (fcLocalCapture, error) {
+func (f *Firecracker) fcReadLocalCapture(ctx context.Context, sourceID, templateID, snapshotID string, expectedRuntime *checkpointstore.RuntimeIdentity, proofOnly bool) (fcLocalCapture, error) {
 	var zero fcLocalCapture
 	dir := filepath.Join(f.Config().Home, "snapshots", snapshotID)
 	if info, err := os.Lstat(filepath.Join(dir, "complete")); err != nil || !info.Mode().IsRegular() {
@@ -304,15 +304,19 @@ func (f *Firecracker) fcReadLocalCapture(ctx context.Context, sourceID, template
 	}
 	var runtime checkpointstore.RuntimeIdentity
 	switch {
+	case proofOnly && d.TemplateID != "":
+		// A tagged capture can outlive its registration. Only custody
+		// proof may use the journaled runtime instead of a live template.
+		runtime = *expectedRuntime
+		if t, installed := f.registeredTemplate(d.TemplateID); installed {
+			runtime = runtimeIdentityForManifest(t.manifest)
+		}
 	case effectiveTemplate != "":
 		t, terr := f.templateIdentityFor(effectiveTemplate)
 		if terr != nil {
 			return zero, terr
 		}
 		runtime = runtimeIdentityForManifest(t)
-		if expectedRuntime != nil && runtime != *expectedRuntime {
-			return zero, errors.New("Firecracker capture runtime mismatch")
-		}
 	case expectedRuntime != nil:
 		if err = f.CheckpointCompatible(*expectedRuntime); err != nil {
 			return zero, err
@@ -324,6 +328,9 @@ func (f *Firecracker) fcReadLocalCapture(ctx context.Context, sourceID, template
 			return zero, rerr
 		}
 		runtime = resolved
+	}
+	if expectedRuntime != nil && runtime != *expectedRuntime {
+		return zero, errors.New("Firecracker capture runtime mismatch")
 	}
 	if !d.matchesDisk(runtime.DiskSizeMB) {
 		return zero, errors.New("Firecracker capture disk size mismatch")
@@ -391,7 +398,7 @@ func (f *Firecracker) fcExportCapture(ctx context.Context, snapshot core.Snapsho
 	if err != nil || captured.Reference != snapshot.EngineRef {
 		return fcLocalCapture{}, errors.New("invalid checkpoint export identity")
 	}
-	local, err := f.fcReadLocalCapture(ctx, snapshot.SourceID, "", id, &captured.Runtime)
+	local, err := f.fcReadLocalCapture(ctx, snapshot.SourceID, "", id, &captured.Runtime, false)
 	if err != nil || local.evidence != captured {
 		return fcLocalCapture{}, errors.New("captured artifact identity changed or unavailable")
 	}

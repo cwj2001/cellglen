@@ -325,9 +325,8 @@ func (f *Firecracker) ProveCheckpointCapture(ctx context.Context, snapshot core.
 	if err := f.ProveSnapshot(ctx, snapshot); err != nil {
 		return err
 	}
-	id, _ := fcSnapshotID(snapshot.EngineRef)
-	actual, _, err := f.fcCaptureEvidenceFor(snapshot.SourceID, "", id, &evidence.Runtime)
-	if err != nil || actual != evidence {
+	local, err := f.fcReadLocalCapture(ctx, snapshot.SourceID, "", snapshot.ID, &evidence.Runtime, true)
+	if err != nil || local.evidence != evidence {
 		return errors.New("captured artifact identity changed")
 	}
 	return nil
