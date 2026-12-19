@@ -34,9 +34,8 @@ func autoPauseHarness(t *testing.T, minPort, maxPort int) (*harness, *suspension
 // Move only the journal clock. The actual expiry loop still selects the due
 // rows, revokes active streams and dispatches the native lifecycle operations.
 func setAutoPauseClock(a *Agent, now time.Time) {
-	a.mu.Lock()
-	a.wallNow = func() time.Time { return now }
-	a.mu.Unlock()
+	fn := func() time.Time { return now }
+	a.wallClock.Store(&fn)
 }
 
 func waitAutoPausePhase(t *testing.T, a *Agent, id, want string) core.Instance {

@@ -51,6 +51,7 @@ type Agent struct {
 	policy                       NodePolicy
 	lifeCtx                      context.Context
 	wallNow                      func() time.Time
+	wallClock                    atomic.Pointer[func() time.Time]
 	nativeHomeIdentity           string
 	routeTag                     string
 	instanceCount, snapshotCount int
