@@ -6,13 +6,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httputil"
+	"net/textproto"
+	"net/url"
+	"sync"
+
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
-	"net/http"
-	"net/http/httputil"
-	"net/url"
-	"sync"
 )
 
 // DataTarget deliberately excludes node management and discovery capabilities.
@@ -39,6 +41,47 @@ func (p *proxyBufferPool) Put(value []byte) {
 
 var streamBuffers proxyBufferPool
 
+var strippedGatewayHeaders = [...]string{
+	textproto.CanonicalMIMEHeaderKey("X-API-KEY"),
+	textproto.CanonicalMIMEHeaderKey(nodeagent.HeaderNodeID),
+	textproto.CanonicalMIMEHeaderKey(nodeagent.HeaderIncarnation),
+	textproto.CanonicalMIMEHeaderKey(nodeagent.HeaderGeneration),
+	textproto.CanonicalMIMEHeaderKey(nodeagent.HeaderClusterID),
+}
+
+var sharedProxy = httputil.ReverseProxy{
+	Rewrite:        rewriteProxyRequest,
+	Transport:      proxyDispatchTransport{},
+	BufferPool:     &streamBuffers,
+	FlushInterval:  -1,
+	ModifyResponse: modifyProxyResponse,
+	ErrorHandler:   proxyErrorHandler,
+}
+
+type proxyStateKey struct{}
+
+// Transport goroutines can retain the outbound context after ServeHTTP returns.
+// Each request owns its state for that entire lifetime.
+type proxyState struct {
+	context.Context
+	w         http.ResponseWriter
+	in        *http.Request
+	target    url.URL
+	transport http.RoundTripper
+	selection guestproxy.Request
+	binding   guestproxy.OutboundBinding
+}
+
+func (s *proxyState) Value(key any) any {
+	if key == (proxyStateKey{}) {
+		return s
+	}
+	if value, ok := s.binding.ContextValue(key); ok {
+		return value
+	}
+	return s.Context.Value(key)
+}
+
 // NewHandler is shared by the standalone gateway and colocated controller.
 // It preserves guest response headers (including CORS) and streams directly;
 // there is no response buffering, lifecycle timeout, or management fallback.
@@ -47,11 +90,12 @@ func NewHandler(resolve Resolver) Handler { return Handler{resolve: resolve} }
 type Handler struct{ resolve Resolver }
 
 func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	selection, policyErr := guestproxy.Inspect(r, r.URL.EscapedPath())
+	validated, policyErr := guestproxy.InspectValidated(r, r.URL.EscapedPath())
 	if policyErr != nil {
 		reject(w, policyErr.Status, policyErr.Message)
 		return
 	}
+	selection := validated.Request()
 	node, err := h.resolve(selection.ID)
 	if err != nil {
 		reject(w, http.StatusUnauthorized, "invalid sandbox credentials")
@@ -73,40 +117,70 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		targetError(w, err)
 		return
 	}
-	prefix := target.Path
-	rawPrefix := target.EscapedPath()
-	proxy := httputil.ReverseProxy{
-		Rewrite: func(request *httputil.ProxyRequest) {
-			request.SetURL(&target)
-			request.Out.URL.Path = prefix + selection.Path
-			request.Out.URL.RawPath = ""
-			if selection.RawPath != "" {
-				request.Out.URL.RawPath = rawPrefix + selection.RawPath
-			}
-			request.Out.URL.RawQuery = request.In.URL.RawQuery
-			request.Out.URL.ForceQuery = request.In.URL.ForceQuery
-			request.Out.Host = target.Host
-			for _, header := range []string{"X-API-KEY", nodeagent.HeaderNodeID, nodeagent.HeaderIncarnation, nodeagent.HeaderGeneration, nodeagent.HeaderClusterID} {
-				request.Out.Header.Del(header)
-			}
-			request.Out.Header.Set("X-Access-Token", selection.Token)
-			guestproxy.PrepareStreamRequest(request.Out)
-		},
-		Transport: transport, BufferPool: &streamBuffers, FlushInterval: -1,
-		ModifyResponse: func(response *http.Response) error {
-			guestproxy.PrepareServiceUnavailableResponse(w, r, response)
-			guestproxy.PrepareStreamResponse(r.Context(), w, response)
-			return nil
-		},
-		ErrorHandler: func(w http.ResponseWriter, request *http.Request, _ error) {
-			if request.Context().Err() != nil {
-				panic(http.ErrAbortHandler)
-			}
-			guestproxy.PrepareStreamResponse(request.Context(), w, nil)
-			reject(w, http.StatusBadGateway, "sandbox transport unavailable; outcome unknown")
-		},
+	state := &proxyState{
+		Context: r.Context(), w: w, in: r,
+		target: target, transport: transport, selection: selection,
 	}
-	proxy.ServeHTTP(w, r)
+	if target.Path == "" {
+		state.binding = guestproxy.NewOutboundBinding(validated)
+	}
+	sharedProxy.ServeHTTP(w, r.WithContext(state))
+}
+
+func rewriteProxyRequest(request *httputil.ProxyRequest) {
+	state := request.In.Context().Value(proxyStateKey{}).(*proxyState)
+	target, selection := state.target, state.selection
+	request.SetURL(&target)
+	out := request.Out
+	if target.Path == "" {
+		out.URL.Path = selection.Path
+		out.URL.RawPath = selection.RawPath
+	} else {
+		out.URL.Path = target.Path + selection.Path
+		out.URL.RawPath = ""
+		if selection.RawPath != "" {
+			out.URL.RawPath = target.EscapedPath() + selection.RawPath
+		}
+	}
+	out.URL.RawQuery = request.In.URL.RawQuery
+	out.URL.ForceQuery = request.In.URL.ForceQuery
+	out.Host = target.Host
+	for _, key := range strippedGatewayHeaders[:] {
+		delete(out.Header, key)
+	}
+	if cur := out.Header["X-Access-Token"]; len(cur) != 1 || cur[0] != selection.Token {
+		out.Header["X-Access-Token"] = []string{selection.Token}
+	}
+	guestproxy.PrepareStreamRequest(out)
+	if target.Path == "" {
+		state.binding.Bind(out)
+	}
+}
+
+type proxyDispatchTransport struct{}
+
+func (proxyDispatchTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	state := r.Context().Value(proxyStateKey{}).(*proxyState)
+	resp, err := state.transport.RoundTrip(r)
+	if err == nil && resp != nil && resp.Request == nil {
+		resp.Request = r
+	}
+	return resp, err
+}
+
+func modifyProxyResponse(response *http.Response) error {
+	state := response.Request.Context().Value(proxyStateKey{}).(*proxyState)
+	guestproxy.PrepareServiceUnavailableResponse(state.w, state.in, response)
+	guestproxy.PrepareStreamResponse(state.in.Context(), state.w, response)
+	return nil
+}
+
+func proxyErrorHandler(w http.ResponseWriter, request *http.Request, _ error) {
+	if request.Context().Err() != nil {
+		panic(http.ErrAbortHandler)
+	}
+	guestproxy.PrepareStreamResponse(request.Context(), w, nil)
+	reject(w, http.StatusBadGateway, "sandbox transport unavailable; outcome unknown")
 }
 
 func reject(w http.ResponseWriter, status int, message string) {

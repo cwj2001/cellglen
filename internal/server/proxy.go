@@ -1,16 +1,31 @@
 package server
 
 import (
-	"github.com/cwj2001/cellglen/internal/datagateway"
 	"net/http"
+
+	"github.com/cwj2001/cellglen/internal/datagateway"
 )
 
+func (s *sandboxGateway) resolveDataTarget(id string) (datagateway.DataTarget, error) {
+	node, err := s.router.resolve(id)
+	if err != nil {
+		return nil, err
+	}
+	return node.service, nil
+}
+
+func (s *sandboxGateway) initDataHandler() *datagateway.Handler {
+	h := datagateway.NewHandler(s.resolveDataTarget)
+	if s.dataHandler.CompareAndSwap(nil, &h) {
+		return &h
+	}
+	return s.dataHandler.Load()
+}
+
 func (s *sandboxGateway) proxy(w http.ResponseWriter, r *http.Request) {
-	datagateway.NewHandler(func(id string) (datagateway.DataTarget, error) {
-		node, err := s.router.resolve(id)
-		if err != nil {
-			return nil, err
-		}
-		return node.service, nil
-	}).ServeHTTP(w, r)
+	h := s.dataHandler.Load()
+	if h == nil {
+		h = s.initDataHandler()
+	}
+	h.ServeHTTP(w, r)
 }
