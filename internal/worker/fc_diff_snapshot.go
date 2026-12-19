@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/klauspost/compress/zstd"
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/sys/unix"
 )
 
@@ -31,8 +34,117 @@ const (
 	fcDiffMaxStateBytes   = 64 << 20
 	fcDiffMaxLogicalBytes = 1 << 40
 	fcDiffMaxMetaBytes    = 64 << 10
+	fcDiffIOBufferSize    = 256 << 10
 	fcParentMemName       = "parent-mem.diff.zst"
 )
+
+func fcDiffZstdConcurrency() int { return min(4, max(1, runtime.GOMAXPROCS(0))) }
+
+func fcNewBufferPool(size int) sync.Pool {
+	return sync.Pool{New: func() any {
+		buf := make([]byte, size)
+		return &buf
+	}}
+}
+
+var (
+	fcDiffEncoderPool sync.Pool // *zstd.Encoder
+	fcDiffDecoderPool sync.Pool // *zstd.Decoder
+	fcDiffBufferPool  = fcNewBufferPool(fcArchiveBufferSize)
+	fcHashChunkPool   = fcNewBufferPool(fcDiffIOBufferSize)
+	fcDiffReaderPool  = sync.Pool{New: func() any { return bufio.NewReaderSize(nil, fcDiffIOBufferSize) }}
+	fcDiffWriterPool  = sync.Pool{New: func() any { return bufio.NewWriterSize(nil, fcDiffIOBufferSize) }}
+	fcZeroChunk       [fcArchiveBufferSize]byte // read-only
+)
+
+func fcDiffWriter(dst io.Writer) *bufio.Writer {
+	w := fcDiffWriterPool.Get().(*bufio.Writer)
+	w.Reset(dst)
+	return w
+}
+
+func fcFlushDiffWriter(w *bufio.Writer) error {
+	err := w.Flush()
+	w.Reset(nil)
+	fcDiffWriterPool.Put(w)
+	return err
+}
+
+// fcCopyN keeps io.CopyN's short-read check while borrowing a buffer separate
+// from any live extent data the caller still needs.
+func fcCopyN(dst io.Writer, src io.Reader, size int64) error {
+	copyBuf := fcDiffBufferPool.Get().(*[]byte)
+	defer fcDiffBufferPool.Put(copyBuf)
+	n, err := io.CopyBuffer(dst, io.LimitReader(src, size), *copyBuf)
+	if err == nil && n != size {
+		return io.EOF
+	}
+	return err
+}
+
+// fcAsyncHasher has one producer. Sending a chunk transfers exclusive
+// ownership to the hash goroutine, so the producer can reuse its input.
+type fcAsyncHasher struct {
+	chunks chan *[]byte
+	buf    *[]byte
+	used   int
+	done   chan struct{}
+	sum    string
+}
+
+func newFCAsyncHasher() *fcAsyncHasher {
+	h := &fcAsyncHasher{chunks: make(chan *[]byte, 8), done: make(chan struct{})}
+	go func() {
+		digest := sha256.New()
+		for chunk := range h.chunks {
+			digest.Write(*chunk)
+			*chunk = (*chunk)[:fcDiffIOBufferSize]
+			fcHashChunkPool.Put(chunk)
+		}
+		h.sum = hex.EncodeToString(digest.Sum(nil))
+		close(h.done)
+	}()
+	return h
+}
+
+func (h *fcAsyncHasher) Write(p []byte) (int, error) {
+	if h.chunks == nil {
+		return 0, io.ErrClosedPipe
+	}
+	total := len(p)
+	for len(p) > 0 {
+		if h.buf == nil {
+			h.buf = fcHashChunkPool.Get().(*[]byte)
+		}
+		n := copy((*h.buf)[h.used:], p)
+		p = p[n:]
+		h.used += n
+		if h.used == len(*h.buf) {
+			h.chunks <- h.buf
+			h.buf, h.used = nil, 0
+		}
+	}
+	return total, nil
+}
+
+func (h *fcAsyncHasher) Close() {
+	if h.chunks == nil {
+		return
+	}
+	if h.buf != nil {
+		*h.buf = (*h.buf)[:h.used]
+		h.chunks <- h.buf
+		h.buf = nil
+	}
+	close(h.chunks)
+	<-h.done
+	h.chunks = nil
+}
+
+func (h *fcAsyncHasher) SumHex() string {
+	h.Close()
+	return h.sum
+}
 
 type fcSnapshotBase struct {
 	BaseSnapshotID   string `json:"baseSnapshotID,omitempty"`
@@ -166,7 +278,7 @@ func fcVerifyFileSHA256(ctx context.Context, path string, expectedSize int64, ex
 		return errors.New("Firecracker image size mismatch")
 	}
 	h := sha256.New()
-	if _, err = io.CopyN(h, archiveContextReader{ctx, in}, expectedSize); err != nil {
+	if err = fcCopyN(h, archiveContextReader{ctx, in}, expectedSize); err != nil {
 		return err
 	}
 	if hex.EncodeToString(h.Sum(nil)) != expectedSHA256 {
@@ -190,26 +302,33 @@ func (m *fcHibernationMetadata) provePayloads(ctx context.Context, dir string) e
 	if err != nil || !m.matches(d) {
 		return errors.New("Firecracker hibernation descriptor mismatch")
 	}
+	g, ctx := errgroup.WithContext(ctx)
 	for _, p := range [...]fcHibernationPayload{m.MemPayload, m.RootfsPayload, m.StatePayload} {
-		if err := fcVerifyFileSHA256(ctx, filepath.Join(dir, p.File), p.CompressedBytes, p.CompressedSHA256); err != nil {
-			return errors.New("Firecracker hibernation payload unavailable or changed")
-		}
+		g.Go(func() error {
+			return fcVerifyFileSHA256(ctx, filepath.Join(dir, p.File), p.CompressedBytes, p.CompressedSHA256)
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return errors.New("Firecracker hibernation payload unavailable or changed")
 	}
 	return nil
 }
 
 func (m *fcHibernationMetadata) prove(ctx context.Context, dir string) error {
-	if err := m.provePayloads(ctx, dir); err != nil {
-		return err
+	if m.Mode != fcHibernationModeDiff {
+		return m.provePayloads(ctx, dir)
 	}
-	if m.Mode == fcHibernationModeDiff {
+	g, ctx := errgroup.WithContext(ctx)
+	g.Go(func() error { return m.provePayloads(ctx, dir) })
+	g.Go(func() error {
 		base, err := m.fcSnapshotBase.open(ctx, filepath.Join(filepath.Dir(dir), m.BaseSnapshotID))
 		if err != nil {
 			return errors.New("Firecracker hibernation base unavailable or changed")
 		}
 		base.close()
-	}
-	return nil
+		return nil
+	})
+	return g.Wait()
 }
 
 var fcSparse4KCache sync.Map // uint64(Stat_t.Dev) -> bool
@@ -412,7 +531,7 @@ func (b fcSnapshotBase) open(ctx context.Context, dir string) (*fcVerifiedBase, 
 		}
 		h := sha256.New()
 		fcBaseHashCalls.Add(1)
-		if _, err = io.CopyN(h, archiveContextReader{ctx, in}, size); err != nil {
+		if err = fcCopyN(h, archiveContextReader{ctx, in}, size); err != nil {
 			in.Close()
 			return nil, err
 		}
@@ -475,13 +594,24 @@ func encodeFCPayload(dir, name string, encode func(io.Writer, *fcHibernationPayl
 		return p, err
 	}
 	defer out.Close()
-	compressed, plain := sha256.New(), sha256.New()
-	enc, err := zstd.NewWriter(io.MultiWriter(out, compressed), zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1))
-	if err != nil {
-		return p, err
+	enc, _ := fcDiffEncoderPool.Get().(*zstd.Encoder)
+	if enc == nil {
+		enc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest),
+			zstd.WithEncoderConcurrency(fcDiffZstdConcurrency()), zstd.WithEncoderCRC(false))
+		if err != nil {
+			return p, err
+		}
 	}
+	compressed, plain := newFCAsyncHasher(), newFCAsyncHasher()
+	defer compressed.Close()
+	defer plain.Close()
+	bw := fcDiffWriter(out)
+	enc.Reset(io.MultiWriter(bw, compressed))
 	err = encode(io.MultiWriter(enc, plain), &p)
-	if err = errors.Join(err, enc.Close()); err != nil {
+	closeErr := enc.Close()
+	enc.Reset(nil)
+	fcDiffEncoderPool.Put(enc)
+	if err = errors.Join(err, closeErr, fcFlushDiffWriter(bw)); err != nil {
 		return p, err
 	}
 	if err = out.Sync(); err != nil {
@@ -492,8 +622,8 @@ func encodeFCPayload(dir, name string, encode func(io.Writer, *fcHibernationPayl
 		return p, err
 	}
 	p.CompressedBytes = stat.Size()
-	p.CompressedSHA256 = hex.EncodeToString(compressed.Sum(nil))
-	p.PayloadSHA256 = hex.EncodeToString(plain.Sum(nil))
+	p.CompressedSHA256 = compressed.SumHex()
+	p.PayloadSHA256 = plain.SumHex()
 	return p, nil
 }
 
@@ -520,6 +650,17 @@ func encodeDiffFileWithFiemap(ctx context.Context, w io.Writer, p *fcHibernation
 	if allowFiemap && base != nil && !dirtyRAM && current.before.Dev == base.before.Dev {
 		ranges, mapped = fcFiemapDiffRanges(ctx, current.File, base.File, size)
 	}
+	// Reuse the next base interval across scattered dirty pages. A coarse
+	// SEEK_DATA can cause extra reads, but only a known hole can skip one.
+	var baseData, baseHole int64
+	nextBase := func(pos int64) error {
+		if pos < baseHole {
+			return nil
+		}
+		var err error
+		baseData, baseHole, err = fcNextData(base.File, pos, size)
+		return err
+	}
 	var buf, ref []byte
 	// Keep just the offsets of a contiguous run. Most runs fit in the
 	// current buffer; only reread the prefix of a run spanning chunks.
@@ -538,7 +679,7 @@ func encodeDiffFileWithFiemap(ctx context.Context, w io.Writer, p *fcHibernation
 		p.ExtentCount++
 		if start < chunk {
 			n := min(chunk, end) - start
-			if _, err := io.CopyN(w, archiveContextReader{ctx, io.NewSectionReader(current, start, n)}, n); err != nil {
+			if err := fcCopyN(w, archiveContextReader{ctx, io.NewSectionReader(current, start, n)}, n); err != nil {
 				return err
 			}
 			start += n
@@ -566,12 +707,11 @@ func encodeDiffFileWithFiemap(ctx context.Context, w io.Writer, p *fcHibernation
 				return err
 			}
 			if base != nil && !dirtyRAM {
-				other, stop, err := fcNextData(base.File, pos, size)
-				if err != nil {
+				if err = nextBase(pos); err != nil {
 					return err
 				}
-				if other < data {
-					data, hole = other, stop
+				if other := max(pos, baseData); other < data {
+					data, hole = other, baseHole
 				}
 			}
 		}
@@ -585,22 +725,35 @@ func encodeDiffFileWithFiemap(ctx context.Context, w io.Writer, p *fcHibernation
 				return err
 			}
 			if buf == nil {
-				buf = make([]byte, min(size, fcArchiveBufferSize))
-				ref = make([]byte, len(buf))
+				b := fcDiffBufferPool.Get().(*[]byte)
+				defer fcDiffBufferPool.Put(b)
+				buf = *b
 			}
 			chunk = pos
 			n := min(int64(len(buf)), hole-pos)
 			if _, err = current.ReadAt(buf[:n], pos); err != nil {
 				return err
 			}
+			compare := fcZeroChunk[:n]
 			if base != nil {
-				if _, err = base.ReadAt(ref[:n], pos); err != nil {
+				if err = nextBase(pos); err != nil {
 					return err
+				}
+				if pos+n > baseData {
+					if ref == nil {
+						b := fcDiffBufferPool.Get().(*[]byte)
+						defer fcDiffBufferPool.Put(b)
+						ref = *b
+					}
+					if _, err = base.ReadAt(ref[:n], pos); err != nil {
+						return err
+					}
+					compare = ref[:n]
 				}
 			}
 			for j := int64(0); j < n; j += fcSparsePageSize {
 				next := min(j+fcSparsePageSize, n)
-				if bytes.Equal(buf[j:next], ref[j:next]) {
+				if bytes.Equal(buf[j:next], compare[j:next]) {
 					if err = flush(); err != nil {
 						return err
 					}
@@ -625,9 +778,6 @@ func encodeDiffFileWithFiemap(ctx context.Context, w io.Writer, p *fcHibernation
 // reported holes. Written zeroes in either generation must remain data.
 func mergeFCParent(ctx context.Context, path string, p fcHibernationPayload, mem *fcImage) error {
 	size := mem.before.Size
-	if !p.valid("mem.diff.zst", size) {
-		return errors.New("invalid Firecracker parent memory metadata")
-	}
 	err := decodeFCPayload(ctx, path, p, size, nil, func(pos int64, data []byte) error {
 		end := pos + int64(len(data))
 		for off := pos; off < end; {
@@ -694,28 +844,39 @@ func (s fcHibernationSource) encode(ctx context.Context, dir string) (*fcHiberna
 		if !s.dirtyRAM || s.parent == nil || m.MemLogicalBytes != m.BaseMemBytes {
 			return nil, errors.New("invalid Firecracker parent memory source")
 		}
-		if err = mergeFCParent(ctx, s.parentMemDiffPath, *s.parent, mem); err != nil {
-			return nil, err
+		if !s.parent.valid("mem.diff.zst", m.MemLogicalBytes) {
+			return nil, errors.New("invalid Firecracker parent memory metadata")
 		}
 	}
-	m.MemPayload, err = encodeFCPayload(dir, "mem."+m.Mode+".zst", func(w io.Writer, p *fcHibernationPayload) error {
-		return encodeDiffFile(ctx, w, p, mem, baseMem, s.dirtyRAM)
+	g, ctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		if s.parentMemDiffPath != "" {
+			if err := mergeFCParent(ctx, s.parentMemDiffPath, *s.parent, mem); err != nil {
+				return err
+			}
+		}
+		var err error
+		m.MemPayload, err = encodeFCPayload(dir, "mem."+m.Mode+".zst", func(w io.Writer, p *fcHibernationPayload) error {
+			return encodeDiffFile(ctx, w, p, mem, baseMem, s.dirtyRAM)
+		})
+		return err
 	})
-	if err != nil {
-		return nil, err
-	}
-	m.RootfsPayload, err = encodeFCPayload(dir, "rootfs."+m.Mode+".zst", func(w io.Writer, p *fcHibernationPayload) error {
-		return encodeDiffFile(ctx, w, p, root, baseRoot, false)
+	g.Go(func() error {
+		var err error
+		m.RootfsPayload, err = encodeFCPayload(dir, "rootfs."+m.Mode+".zst", func(w io.Writer, p *fcHibernationPayload) error {
+			return encodeDiffFile(ctx, w, p, root, baseRoot, false)
+		})
+		return err
 	})
-	if err != nil {
-		return nil, err
-	}
-	m.StatePayload, err = encodeFCPayload(dir, "snapshot.state.zst", func(w io.Writer, p *fcHibernationPayload) error {
-		p.DataBytes = m.StateLogicalBytes
-		_, err := io.CopyN(w, archiveContextReader{ctx, state}, p.DataBytes)
-		return errors.Join(err, state.unchanged())
+	g.Go(func() error {
+		var err error
+		m.StatePayload, err = encodeFCPayload(dir, "snapshot.state.zst", func(w io.Writer, p *fcHibernationPayload) error {
+			p.DataBytes = m.StateLogicalBytes
+			return errors.Join(fcCopyN(w, archiveContextReader{ctx, state}, p.DataBytes), state.unchanged())
+		})
+		return err
 	})
-	if err != nil {
+	if err = g.Wait(); err != nil {
 		return nil, err
 	}
 	if err = errors.Join(m.validate(), s.base.unchanged()); err != nil {
@@ -749,7 +910,12 @@ func readFCExtentStream(r io.Reader, p fcHibernationPayload, size int64, apply f
 	if err != nil || logical != uint64(size) {
 		return errors.New("invalid Firecracker sparse stream size")
 	}
-	buf := make([]byte, min(p.DataBytes, fcArchiveBufferSize))
+	var buf []byte
+	if p.DataBytes > 0 {
+		b := fcDiffBufferPool.Get().(*[]byte)
+		defer fcDiffBufferPool.Put(b)
+		buf = *b
+	}
 	var end uint64
 	var count, data int64
 	for {
@@ -790,7 +956,7 @@ func readFCExtentStream(r io.Reader, p fcHibernationPayload, size int64, apply f
 
 // All callers use validated metadata. When retaining a parent, tee the exact
 // verified compressed bytes into VM custody rather than reopening the path.
-func decodeFCPayload(ctx context.Context, path string, p fcHibernationPayload, size int64, retain *os.File, apply func(int64, []byte) error) error {
+func decodeFCPayload(ctx context.Context, path string, p fcHibernationPayload, size int64, retain *os.File, apply func(int64, []byte) error) (err error) {
 	in, err := openFCImage(path, os.O_RDONLY, p.CompressedBytes)
 	if err != nil {
 		return err
@@ -799,18 +965,45 @@ func decodeFCPayload(ctx context.Context, path string, p fcHibernationPayload, s
 	if in.before.Size != p.CompressedBytes {
 		return errors.New("Firecracker compressed payload size changed")
 	}
-	compressed, plain := sha256.New(), sha256.New()
-	limited := &io.LimitedReader{R: archiveContextReader{ctx, in}, N: p.CompressedBytes + 1}
+	compressed, plain := newFCAsyncHasher(), newFCAsyncHasher()
+	defer compressed.Close()
+	defer plain.Close()
+	// Bound disk read-ahead, but count only bytes consumed by the frame.
+	br := fcDiffReaderPool.Get().(*bufio.Reader)
+	br.Reset(io.LimitReader(archiveContextReader{ctx, in}, p.CompressedBytes+1))
+	defer func() {
+		br.Reset(nil)
+		fcDiffReaderPool.Put(br)
+	}()
+	limited := &io.LimitedReader{R: br, N: p.CompressedBytes + 1}
 	source := io.TeeReader(limited, compressed)
 	if retain != nil {
-		source = io.TeeReader(source, retain)
+		bw := fcDiffWriter(retain)
+		defer func() { err = errors.Join(err, fcFlushDiffWriter(bw)) }()
+		source = io.TeeReader(source, bw)
 	}
 	frame := &checkpointstore.SingleZstdFrameReader{Source: source}
-	dec, err := zstd.NewReader(frame, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20), zstd.WithDecoderMaxWindow(64<<20))
-	if err != nil {
+	dec, _ := fcDiffDecoderPool.Get().(*zstd.Decoder)
+	if dec == nil {
+		dec, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(fcDiffZstdConcurrency()),
+			zstd.WithDecoderMaxMemory(64<<20), zstd.WithDecoderMaxWindow(64<<20))
+		if err != nil {
+			return err
+		}
+	}
+	// Until Reset(nil) drains the decoder, its goroutines own the frame,
+	// compressed hasher and retain writer, including on early returns.
+	release := func() {
+		if dec != nil {
+			dec.Reset(nil)
+			fcDiffDecoderPool.Put(dec)
+			dec = nil
+		}
+	}
+	defer release()
+	if err = dec.Reset(frame); err != nil {
 		return err
 	}
-	defer dec.Close()
 	bound := fcStreamSize(p.DataBytes, p.ExtentCount)
 	state := p.File == "snapshot.state.zst"
 	if state {
@@ -818,7 +1011,9 @@ func decodeFCPayload(ctx context.Context, path string, p fcHibernationPayload, s
 	}
 	r := io.TeeReader(io.LimitReader(dec, bound+1), plain)
 	if state {
-		buf := make([]byte, min(size, fcArchiveBufferSize))
+		b := fcDiffBufferPool.Get().(*[]byte)
+		defer fcDiffBufferPool.Put(b)
+		buf := *b
 		for pos := int64(0); pos < size; {
 			chunk := buf[:min(int64(len(buf)), size-pos)]
 			if _, err = io.ReadFull(r, chunk); err != nil {
@@ -833,10 +1028,12 @@ func decodeFCPayload(ctx context.Context, path string, p fcHibernationPayload, s
 		return err
 	}
 	var extra [1]byte
-	if _, err = io.ReadFull(r, extra[:]); err != io.EOF || !frame.Done() || limited.N != 1 {
+	_, err = io.ReadFull(r, extra[:])
+	release()
+	if err != io.EOF || !frame.Done() || limited.N != 1 {
 		return errors.New("invalid Firecracker payload termination")
 	}
-	if hex.EncodeToString(compressed.Sum(nil)) != p.CompressedSHA256 || hex.EncodeToString(plain.Sum(nil)) != p.PayloadSHA256 {
+	if compressed.SumHex() != p.CompressedSHA256 || plain.SumHex() != p.PayloadSHA256 {
 		return errors.New("Firecracker hibernation checksum mismatch")
 	}
 	return in.unchanged()
@@ -871,7 +1068,8 @@ func (m *fcHibernationMetadata) materialize(ctx context.Context, dir string, bas
 	if err = base.unchanged(); err != nil {
 		return err
 	}
-	var created []string
+	var createdMu sync.Mutex
+	created := make([]string, 0, 4)
 	defer func() {
 		if err != nil {
 			for _, path := range created {
@@ -882,7 +1080,9 @@ func (m *fcHibernationMetadata) materialize(ctx context.Context, dir string, bas
 	create := func(path string) (*os.File, error) {
 		out, e := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|unix.O_NOFOLLOW, 0600)
 		if e == nil {
+			createdMu.Lock()
 			created = append(created, path)
+			createdMu.Unlock()
 		}
 		return out, e
 	}
@@ -890,6 +1090,7 @@ func (m *fcHibernationMetadata) materialize(ctx context.Context, dir string, bas
 	if base != nil {
 		mem, root = base.mem, base.rootfs
 	}
+	g, ctx := errgroup.WithContext(ctx)
 	for _, item := range []struct {
 		dir, name string
 		mode      os.FileMode
@@ -901,46 +1102,49 @@ func (m *fcHibernationMetadata) materialize(ctx context.Context, dir string, bas
 		{dest.rootfsDir, "rootfs.ext4", 0600, m.RootfsLogicalBytes, m.RootfsPayload, root},
 		{dest.memDir, "snapshot.state", firecracker.RestoreInputMode, m.StateLogicalBytes, m.StatePayload, nil},
 	} {
-		out, e := create(filepath.Join(item.dir, item.name))
-		if e != nil {
-			return e
-		}
-		defer out.Close()
-		if item.src != nil {
-			if err = checkpointstore.CloneFileCoW(ctx, item.src.File, out, item.size); err != nil {
+		g.Go(func() (err error) {
+			out, err := create(filepath.Join(item.dir, item.name))
+			if err != nil {
 				return err
 			}
-		} else if err = out.Truncate(item.size); err != nil {
-			// Pre-size before streaming sparse extents so filesystems like XFS
-			// do not speculatively preallocate blocks into subsequent holes.
-			return err
-		}
-		var parent *os.File
-		if dest.keepParent && base != nil && item.name == "snapshot.mem" {
-			parent, e = create(filepath.Join(dest.rootfsDir, fcParentMemName))
-			if e != nil {
-				return e
+			defer func() { err = errors.Join(err, out.Close()) }()
+			if item.src != nil {
+				if err = checkpointstore.CloneFileCoW(ctx, item.src.File, out, item.size); err != nil {
+					return err
+				}
+			} else if err = out.Truncate(item.size); err != nil {
+				// Pre-size before streaming sparse extents so filesystems like XFS
+				// do not speculatively preallocate blocks into subsequent holes.
+				return err
 			}
-			defer parent.Close()
-		}
-		err = decodeFCPayload(ctx, filepath.Join(dir, item.p.File), item.p, item.size, parent, func(off int64, data []byte) error {
-			_, err := out.WriteAt(data, off)
-			return err
+			var parent *os.File
+			if dest.keepParent && base != nil && item.name == "snapshot.mem" {
+				parent, err = create(filepath.Join(dest.rootfsDir, fcParentMemName))
+				if err != nil {
+					return err
+				}
+				defer func() { err = errors.Join(err, parent.Close()) }()
+			}
+			err = decodeFCPayload(ctx, filepath.Join(dir, item.p.File), item.p, item.size, parent, func(off int64, data []byte) error {
+				_, err := out.WriteAt(data, off)
+				return err
+			})
+			if err != nil {
+				return fmt.Errorf("decode %s: %w", item.name, err)
+			}
+			if parent != nil {
+				if err = finishFCOutput(parent, 0600, item.p.CompressedBytes); err != nil {
+					return err
+				}
+			}
+			if err = out.Truncate(item.size); err != nil {
+				return err
+			}
+			return finishFCOutput(out, item.mode, item.size)
 		})
-		if err != nil {
-			return fmt.Errorf("decode %s: %w", item.name, err)
-		}
-		if parent != nil {
-			if err = finishFCOutput(parent, 0600, item.p.CompressedBytes); err != nil {
-				return err
-			}
-		}
-		if err = out.Truncate(item.size); err != nil {
-			return err
-		}
-		if err = finishFCOutput(out, item.mode, item.size); err != nil {
-			return err
-		}
+	}
+	if err = g.Wait(); err != nil {
+		return err
 	}
 	return base.unchanged()
 }

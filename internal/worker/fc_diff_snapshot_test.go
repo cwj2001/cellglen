@@ -3,11 +3,13 @@ package worker
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -27,7 +29,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func fcMust(t *testing.T, err error) {
+func fcMust(t testing.TB, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
@@ -71,11 +73,20 @@ func fcAssertImage(t *testing.T, path string, want []byte, mode os.FileMode) {
 	}
 }
 
-func fcTestBase(t *testing.T, dir string) *fcVerifiedBase {
+func fcTestBase(t testing.TB, dir string) *fcVerifiedBase {
 	t.Helper()
-	mem := fcBytes(t, filepath.Join(dir, "snapshot.mem"))
-	disk := fcBytes(t, filepath.Join(dir, "rootfs.ext4"))
-	b := fcSnapshotBase{BaseSnapshotID: filepath.Base(dir), BaseMemBytes: int64(len(mem)), BaseMemSHA256: digestBytes(mem), BaseRootfsBytes: int64(len(disk)), BaseRootfsSHA256: digestBytes(disk)}
+	measure := func(name string) (int64, string) {
+		f, err := os.Open(filepath.Join(dir, name))
+		fcMust(t, err)
+		defer f.Close()
+		h := sha256.New()
+		size, err := io.Copy(h, f)
+		fcMust(t, err)
+		return size, fmt.Sprintf("%x", h.Sum(nil))
+	}
+	b := fcSnapshotBase{BaseSnapshotID: filepath.Base(dir)}
+	b.BaseMemBytes, b.BaseMemSHA256 = measure("snapshot.mem")
+	b.BaseRootfsBytes, b.BaseRootfsSHA256 = measure("rootfs.ext4")
 	base, err := b.open(t.Context(), dir)
 	fcMust(t, err)
 	t.Cleanup(base.close)
@@ -85,6 +96,11 @@ func fcTestBase(t *testing.T, dir string) *fcVerifiedBase {
 func fcTestEncode(t *testing.T, dir string, source fcHibernationSource) *fcHibernationMetadata {
 	t.Helper()
 	fcMust(t, os.WriteFile(filepath.Join(dir, "snapshot.state"), []byte("paused state"), 0600))
+	return fcTestEncodeStaged(t, dir, source)
+}
+
+func fcTestEncodeStaged(t testing.TB, dir string, source fcHibernationSource) *fcHibernationMetadata {
+	t.Helper()
 	_, err := source.encode(t.Context(), dir)
 	fcMust(t, err)
 	m, err := readFCHibernation(dir)
@@ -97,6 +113,160 @@ func fcTestEncode(t *testing.T, dir string, source fcHibernationSource) *fcHiber
 	fcMust(t, writeFCSizedDescriptor(dir, "guest", m.TemplateID, m.sizes()))
 	fcMust(t, writeSynced(filepath.Join(dir, "complete")))
 	return m
+}
+
+const (
+	fcBenchDirtyMemBytes  = 32 << 20
+	fcBenchDirtyDiskBytes = 8 << 20
+	fcBenchDirtyBytes     = fcBenchDirtyMemBytes + fcBenchDirtyDiskBytes
+)
+
+func fcBenchDirty32MFixture(b *testing.B) (source fcHibernationSource, stage func() string) {
+	b.Helper()
+	const (
+		memSize  = 128 << 20
+		diskSize = 64 << 20
+		stripes  = 16
+	)
+	ctx := b.Context()
+	root := b.TempDir()
+	baseDir := filepath.Join(root, "base")
+	fcMust(b, os.Mkdir(baseDir, 0700))
+	create := func(dir, name string) *os.File {
+		f, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+		fcMust(b, err)
+		return f
+	}
+	writeAt := func(f *os.File, off int64, data []byte) {
+		_, err := f.WriteAt(data, off)
+		fcMust(b, err)
+	}
+	rng := rand.NewChaCha8([32]byte{32, 8})
+	block := make([]byte, 1<<20)
+	// Populate the first MiB of each stripe, leaving the rest sparse.
+	populate := func(name string, size int64) {
+		f := create(baseDir, name)
+		fcMust(b, f.Truncate(size))
+		for i := range stripes {
+			rng.Read(block)
+			writeAt(f, int64(i)*(size/stripes), block)
+		}
+		fcMust(b, f.Close())
+	}
+	populate("snapshot.mem", memSize)
+	populate("rootfs.ext4", diskSize)
+	time.Sleep(fcDigestCacheMinAge)
+	base := fcTestBase(b, baseDir)
+
+	clone := func(src *os.File, dir, name string, size int64) *os.File {
+		dst := create(dir, name)
+		fcMust(b, checkpointstore.CloneFileCoW(ctx, src, dst, size))
+		return dst
+	}
+	// Fixed-size records with a sequence number, a 64-byte value and spare capacity.
+	var seq uint64
+	fillRecords := func() {
+		clear(block)
+		for i := 0; i < len(block); i += 256 {
+			seq++
+			binary.LittleEndian.PutUint64(block[i:], seq)
+			rng.Read(block[i+8 : i+72])
+		}
+	}
+	mem := create(root, "snapshot.mem")
+	b.Cleanup(func() { mem.Close() })
+	fcMust(b, mem.Truncate(memSize))
+	// Each 8 MiB stripe has a 1 MiB high-entropy run and another MiB
+	// scattered one page at a time across the last 4 MiB.
+	for i := range stripes {
+		start := int64(i) * (memSize / stripes)
+		rng.Read(block)
+		writeAt(mem, start, block)
+		fillRecords()
+		for j := 0; j < len(block); j += fcSparsePageSize {
+			writeAt(mem, start+4<<20+4*int64(j), block[j:j+fcSparsePageSize])
+		}
+	}
+	disk := clone(base.rootfs.File, root, "rootfs.ext4", diskSize)
+	// Overwrite alternate populated stripes, leaving the others shared.
+	for i := 0; i < stripes; i += 2 {
+		fillRecords()
+		writeAt(disk, int64(i)*(diskSize/stripes), block)
+	}
+	fcMust(b, disk.Close())
+	state := make([]byte, 256<<10)
+	rng.Read(state)
+
+	// prove resolves the base as a sibling of the published snapshot.
+	stage = func() string {
+		b.Helper()
+		dir, err := os.MkdirTemp(root, "snap-")
+		fcMust(b, err)
+		fcMust(b, clone(mem, dir, "snapshot.mem", memSize).Close())
+		fcMust(b, os.WriteFile(filepath.Join(dir, "snapshot.state"), state, 0600))
+		return dir
+	}
+	return fcHibernationSource{base: base, dirtyRAM: true, rootfs: disk.Name()}, stage
+}
+
+func fcBenchCompressedBytes(b *testing.B, m *fcHibernationMetadata) int64 {
+	b.Helper()
+	if m.MemPayload.DataBytes != fcBenchDirtyMemBytes || m.RootfsPayload.DataBytes != fcBenchDirtyDiskBytes {
+		b.Fatalf("unexpected dirty bytes: RAM=%d rootfs=%d", m.MemPayload.DataBytes, m.RootfsPayload.DataBytes)
+	}
+	return m.MemPayload.CompressedBytes + m.RootfsPayload.CompressedBytes + m.StatePayload.CompressedBytes
+}
+
+func BenchmarkLocalDiffHibernateDirty32M(b *testing.B) {
+	b.StopTimer()
+	ctx := b.Context()
+	source, stage := fcBenchDirty32MFixture(b)
+	b.SetBytes(fcBenchDirtyBytes)
+	var compressedBytes int64
+	b.ResetTimer()
+	for range b.N {
+		dir := stage()
+		b.StartTimer()
+		m, err := source.encode(ctx, dir)
+		b.StopTimer()
+		fcMust(b, err)
+		compressedBytes = fcBenchCompressedBytes(b, m)
+		fcMust(b, os.RemoveAll(dir))
+	}
+	b.ReportMetric(float64(compressedBytes), "compressed_B")
+	b.ReportMetric(float64(fcBenchDirtyBytes)/float64(compressedBytes), "ratio_x")
+}
+
+func BenchmarkLocalDiffRestoreDirty32M(b *testing.B) {
+	b.StopTimer()
+	ctx := b.Context()
+	source, stage := fcBenchDirty32MFixture(b)
+	snapDir := stage()
+	m := fcTestEncodeStaged(b, snapDir, source)
+	b.SetBytes(fcBenchDirtyBytes)
+	b.ResetTimer()
+	b.ReportMetric(float64(fcBenchCompressedBytes(b, m)), "compressed_B")
+	for range b.N {
+		outDir := b.TempDir()
+		b.StartTimer()
+		err := m.materialize(ctx, snapDir, source.base, fcMaterialization{memDir: outDir, rootfsDir: outDir, keepParent: true})
+		b.StopTimer()
+		fcMust(b, err)
+		fcMust(b, os.RemoveAll(outDir))
+	}
+}
+
+func BenchmarkLocalDiffProveDirty32M(b *testing.B) {
+	ctx := b.Context()
+	source, stage := fcBenchDirty32MFixture(b)
+	snapDir := stage()
+	m := fcTestEncodeStaged(b, snapDir, source)
+	b.SetBytes(fcBenchCompressedBytes(b, m))
+	for b.Loop() {
+		if err := m.prove(ctx, snapDir); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
 func TestFCBaseDigestCacheHitsAndRejectsTampering(t *testing.T) {
@@ -469,6 +639,73 @@ func fcTestDiffStream(size uint64, extents ...fcTestExtent) []byte {
 	}
 	b = binary.LittleEndian.AppendUint64(b, 0x31444e4546444346)
 	return binary.LittleEndian.AppendUint64(b, 0)
+}
+
+func TestFCPayloadWireCompatibility(t *testing.T) {
+	// Cross multiple zstd blocks, hash chunks and archive buffers, with a
+	// partial final page. Construct the expected FCSDF1 bytes independently.
+	const offset, size = fcSparsePageSize, 2<<20 + 37
+	image := make([]byte, size)
+	rand.NewChaCha8([32]byte{0xfc, 1}).Read(image[offset:])
+	stream := fcTestDiffStream(size, fcTestExtent{offset, size - offset, image[offset:]})
+
+	t.Run("stock single-threaded reader", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "snapshot.mem")
+		fcMust(t, os.WriteFile(path, image, 0600))
+		mem, err := openFCImage(path, os.O_RDONLY, size)
+		fcMust(t, err)
+		defer mem.Close()
+		p, err := encodeFCPayload(dir, "mem.full.zst", func(w io.Writer, p *fcHibernationPayload) error {
+			return encodeDiffFile(t.Context(), w, p, mem, nil, false)
+		})
+		fcMust(t, err)
+		encoded := fcBytes(t, filepath.Join(dir, p.File))
+		frame := &checkpointstore.SingleZstdFrameReader{Source: bytes.NewReader(encoded)}
+		dec, err := zstd.NewReader(frame, zstd.WithDecoderConcurrency(1))
+		fcMust(t, err)
+		defer dec.Close()
+		got, err := io.ReadAll(dec)
+		fcMust(t, err)
+		if !frame.Done() || !bytes.Equal(got, stream) {
+			t.Fatal("stock decoder did not recover one exact FCSDF1 stream")
+		}
+		if p.ExtentCount != 1 || p.DataBytes != size-offset || p.CompressedBytes != int64(len(encoded)) ||
+			p.CompressedSHA256 != digestBytes(encoded) || p.PayloadSHA256 != digestBytes(stream) {
+			t.Fatalf("payload metadata does not match wire bytes: %+v", p)
+		}
+	})
+
+	for _, tc := range []struct {
+		name        string
+		plain       []byte
+		count, data int64
+	}{
+		{"mem.diff.zst", stream, 1, size - offset},
+		{"snapshot.state.zst", image, 0, size},
+	} {
+		t.Run("legacy CRC writer/"+tc.name, func(t *testing.T) {
+			var encoded bytes.Buffer
+			enc, err := zstd.NewWriter(&encoded, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1), zstd.WithEncoderCRC(true))
+			fcMust(t, err)
+			_, err = enc.Write(tc.plain)
+			fcMust(t, errors.Join(err, enc.Close()))
+			p := fcHibernationPayload{
+				File: tc.name, DataBytes: tc.data, ExtentCount: tc.count, PayloadSHA256: digestBytes(tc.plain),
+				CompressedBytes: int64(encoded.Len()), CompressedSHA256: digestBytes(encoded.Bytes()),
+			}
+			path := filepath.Join(t.TempDir(), tc.name)
+			fcMust(t, os.WriteFile(path, encoded.Bytes(), 0600))
+			got := make([]byte, size)
+			fcMust(t, decodeFCPayload(t.Context(), path, p, size, nil, func(off int64, data []byte) error {
+				copy(got[off:], data)
+				return nil
+			}))
+			if !bytes.Equal(got, image) {
+				t.Fatal("legacy frame restored different bytes")
+			}
+		})
+	}
 }
 
 func TestFCHibernationRejectsMalformedStreamsAndCleansOutputs(t *testing.T) {
