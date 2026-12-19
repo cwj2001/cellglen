@@ -31,6 +31,7 @@ type suspensionRecord struct {
 	EnvdObservation core.EnvdObservation    `json:"envdObservation,omitzero"`
 	PreviousKey     string                  `json:"previousKey,omitempty"`
 	AutoPaused      bool                    `json:"autoPaused,omitempty"`
+	RetainUntil     time.Time               `json:"retainUntil,omitzero"`
 }
 
 func validSuspensionOperationID(id string) bool {
@@ -243,9 +244,11 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 		}
 		// A thaw may run the guest even if its ACK or running proof is lost.
 		// Bound only a new admission, never renew it on replay.
+		r.RetainUntil = time.Time{}
 		settling := autoPause
 		if q.Operation == "resume" && r.AutoPaused {
 			if settleBy := a.wallTime().Add(a.autoPauseSettlementWindow()).UTC(); settleBy.Before(i.ExpiresAt) {
+				r.RetainUntil = i.ExpiresAt.UTC()
 				i.ExpiresAt = settleBy
 				settling = true
 			}
@@ -493,6 +496,13 @@ func (a *Agent) finishSuspension(ctx context.Context, q command, i core.Instance
 				}
 			}
 		}
+	} else if q.Operation == "resume" && !r.RetainUntil.IsZero() {
+		// Only a proven rollback reaches a suspended completion. Restore the
+		// original lease, not a new retention window from the time of failure.
+		i.ExpiresAt = r.RetainUntil.UTC()
+		if err = putSuspensionDeadline(tx, i); err != nil {
+			return pending()
+		}
 	} else if r.autoPauseAdmission() && a.retainAutoPause(tx, &i) != nil {
 		return pending()
 	}
@@ -613,7 +623,7 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 	if r.Stage == "hibernated" {
 		s, ok := a.suspensionSnapshot(r, i)
 		if ok && a.proveCheckpointArtifact(ctx, s) && a.proveSuspensionAbsent(ctx, i) {
-			return a.finishSuspension(ctx, q, i, r, "hibernated", false)
+			return a.finishSuspension(ctx, q, i, r, "hibernated", q.Operation == "resume")
 		}
 		return unknown()
 	}

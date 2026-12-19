@@ -2,6 +2,7 @@ package nodeagent_test
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/base64"
 	"errors"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/datagateway"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"golang.org/x/net/websocket"
 )
@@ -128,14 +130,18 @@ func TestNodeWebSocketLifecycle(t *testing.T) {
 	}
 }
 
-// Only the handshake uses the buffered writer. Neither copier can make
-// progress on the pipe once the client stops reading after the 101.
+// The pipe blocks on exactly one write: either the 101 itself or the first
+// frame after the client has consumed the handshake.
 type stalledWebSocket struct {
 	net.Conn
+	stallHandshake               bool
 	writing, writeDone, readDone chan struct{}
 }
 
 func (c *stalledWebSocket) Write(p []byte) (int, error) {
+	if bytes.HasPrefix(p, []byte("HTTP/1.1 101 ")) != c.stallHandshake {
+		return c.Conn.Write(p)
+	}
 	close(c.writing)
 	defer close(c.writeDone)
 	return c.Conn.Write(p)
@@ -148,23 +154,89 @@ func (c *stalledWebSocket) Read(p []byte) (int, error) {
 
 type webSocketPipeWriter struct {
 	*httptest.ResponseRecorder
-	downstream *stalledWebSocket
+	downstream net.Conn
+	rw         *bufio.ReadWriter
 }
 
 func (*webSocketPipeWriter) EnableFullDuplex() error { return nil }
 
 func (w *webSocketPipeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	conn := w.downstream.Conn
-	return w.downstream, bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn)), nil
+	return w.downstream, w.rw, nil
+}
+
+func TestWebSocketHijackBuffers(t *testing.T) {
+	for _, mode := range []string{"nil", "buffered"} {
+		t.Run(mode, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			defer server.Close()
+			server.SetDeadline(time.Now().Add(2 * time.Second))
+			w := &webSocketPipeWriter{ResponseRecorder: httptest.NewRecorder(), downstream: server}
+			want := "handshake"
+			if mode == "buffered" {
+				w.rw = bufio.NewReadWriter(bufio.NewReader(io.MultiReader(strings.NewReader("input"), server)), bufio.NewWriterSize(server, 512))
+				if _, err := w.rw.Peek(5); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := w.rw.WriteString("prefix"); err != nil {
+					t.Fatal(err)
+				}
+				want = "prefix" + want
+			}
+			received := make(chan string, 1)
+			go func() {
+				data, _ := io.ReadAll(client)
+				received <- string(data)
+			}()
+			req := httptest.NewRequest("GET", "/", nil)
+			req.Header.Set("Upgrade", "websocket")
+			req, finish := guestproxy.BindStreamIO(w, req)
+			defer finish()
+			conn, rw, err := http.NewResponseController(guestproxy.BindUpgradeWriter(req.Context(), w)).Hijack()
+			if err != nil || rw == nil || rw.Reader == nil || rw.Writer == nil {
+				t.Fatalf("incomplete hijack: %v", err)
+			}
+			if mode == "buffered" {
+				if rw.Writer.Size() != 512 {
+					t.Fatalf("changed writer size: %d", rw.Writer.Size())
+				}
+				var input [5]byte
+				if _, err := io.ReadFull(conn, input[:]); err != nil || string(input[:]) != "input" {
+					t.Fatalf("lost buffered client input: %q, %v", input, err)
+				}
+			}
+			if _, err := rw.WriteString("handshake"); err != nil {
+				t.Fatal(err)
+			}
+			if err := rw.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			conn.Close()
+			if got := <-received; got != want {
+				t.Fatalf("hijacked output %q, want %q", got, want)
+			}
+		})
+	}
 }
 
 func TestWebSocketRevocationInterruptsStalledDownstream(t *testing.T) {
+	testWebSocketRevocationInterruptsWrite(t, false)
+}
+
+func TestWebSocketRevocationInterruptsStalledHandshake(t *testing.T) {
+	testWebSocketRevocationInterruptsWrite(t, true)
+}
+
+func testWebSocketRevocationInterruptsWrite(t *testing.T, stallHandshake bool) {
+	t.Helper()
 	guestDone := make(chan struct{})
 	f := nodeagent.NewAppStreamFixtureTest(t, websocket.Handler(func(ws *websocket.Conn) {
 		defer close(guestDone)
-		if err := websocket.Message.Send(ws, "unread"); err != nil {
-			t.Error(err)
-			return
+		if !stallHandshake {
+			if err := websocket.Message.Send(ws, "unread"); err != nil {
+				t.Error(err)
+				return
+			}
 		}
 		_, _ = io.Copy(io.Discard, ws)
 	}), "gateway", 60)
@@ -173,7 +245,11 @@ func TestWebSocketRevocationInterruptsStalledDownstream(t *testing.T) {
 	defer client.Close()
 	defer server.Close()
 	client.SetDeadline(time.Now().Add(5 * time.Second))
-	c := &stalledWebSocket{server, make(chan struct{}), make(chan struct{}), make(chan struct{})}
+	c := &stalledWebSocket{
+		Conn: server, stallHandshake: stallHandshake,
+		writing: make(chan struct{}), writeDone: make(chan struct{}), readDone: make(chan struct{}),
+	}
+	w := &webSocketPipeWriter{httptest.NewRecorder(), c, bufio.NewReadWriter(bufio.NewReader(c), bufio.NewWriter(c))}
 	r := httptest.NewRequest("GET", "http://8080-"+f.Instance.ID+".apps.test/stream", nil)
 	r.Header.Set("Connection", "Upgrade")
 	r.Header.Set("Upgrade", "websocket")
@@ -188,23 +264,34 @@ func TestWebSocketRevocationInterruptsStalledDownstream(t *testing.T) {
 				t.Errorf("gateway panic: %v", v)
 			}
 		}()
-		gateway.Config.Handler.ServeHTTP(&webSocketPipeWriter{httptest.NewRecorder(), c}, r)
+		gateway.Config.Handler.ServeHTTP(w, r)
 	}()
-	res, err := http.ReadResponse(bufio.NewReader(client), r)
-	if err != nil || res.StatusCode != http.StatusSwitchingProtocols {
-		t.Fatalf("websocket handshake: %v, %v", res, err)
+	if !stallHandshake {
+		res, err := http.ReadResponse(bufio.NewReader(client), r)
+		if err != nil || res.StatusCode != http.StatusSwitchingProtocols {
+			t.Fatalf("websocket handshake: %v, %v", res, err)
+		}
+		defer res.Body.Close()
 	}
-	defer res.Body.Close()
 	select {
 	case <-c.writing:
 	case <-time.After(2 * time.Second):
 		t.Fatal("gateway never reached the stalled downstream write")
 	}
+	select {
+	case <-c.writeDone:
+		t.Fatal("downstream write returned before revocation")
+	default:
+	}
 	if err := f.Service.Remove(t.Context(), f.Instance.ID); err != nil {
 		t.Fatal(err)
 	}
 	until := time.Now().Add(2 * time.Second)
-	for side, stopped := range map[string]<-chan struct{}{"gateway": done, "upload": c.readDone, "download": c.writeDone, "guest": guestDone} {
+	stops := map[string]<-chan struct{}{"gateway": done, "download": c.writeDone, "guest": guestDone}
+	if !stallHandshake {
+		stops["upload"] = c.readDone // The copiers start only after Flush returns.
+	}
+	for side, stopped := range stops {
 		select {
 		case <-stopped:
 		case <-time.After(time.Until(until)):

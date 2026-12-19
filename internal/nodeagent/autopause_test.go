@@ -168,6 +168,11 @@ func TestAutoPauseExpiryRevokesBusyStreamAndCyclesAcrossReopen(t *testing.T) {
 	if !second.ExpiresAt.Equal(resumed.ExpiresAt.Add(time.Minute)) || next.Key == r.Key || next.SnapshotID == r.SnapshotID {
 		t.Fatal("second expiry reused the first cycle or its retention policy")
 	}
+	raw, err = json.Marshal(next)
+	mustOK(t, err)
+	if bytes.Contains(raw, []byte(`"retainUntil"`)) {
+		t.Fatal("new suspension carried the previous resume's retention deadline")
+	}
 	mustOK(t, s.Remove(ctx, i.ID))
 	requireAutoPauseReclaimed(t, h, i.ID)
 }
@@ -281,6 +286,95 @@ func TestAutoPauseFailedFreezeExpiresPendingAdmission(t *testing.T) {
 }
 
 func TestAutoPauseResumeSettlement(t *testing.T) {
+	for _, scenario := range []string{"clean-failure", "clean-failure-recovery", "unknown-failure"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			h, e := autoPauseHarness(t, 12000, 12001)
+			s := startSuspensionHarness(t, h, e, true)
+			ctx := t.Context()
+			q := h.request()
+			q.AutoPause, q.TimeoutSeconds = true, 30
+			i, err := s.Create(ctx, q)
+			mustOK(t, err)
+			setAutoPauseClock(h.agent, i.ExpiresAt)
+			hib := waitAutoPausePhase(t, h.agent, i.ID, "hibernated")
+			retainedUntil := hib.ExpiresAt
+			requireAutoPauseDeadline(t, h.agent, hib, i.ExpiresAt.Add(30*24*time.Hour))
+
+			// A rollback must not start a new 30-day window either.
+			resumeAt := i.ExpiresAt.Add(time.Hour)
+			setAutoPauseClock(h.agent, resumeAt)
+			settleBy := resumeAt.Add(h.agent.autoPauseSettlementWindow())
+			if scenario == "unknown-failure" {
+				e.failRestoreUnknown = true
+				_, err = h.agent.Resume(ctx, i.ID, "wake")
+				requirePending(t, err)
+				requireAutoPauseDeadline(t, h.agent, waitAutoPausePhase(t, h.agent, i.ID, "suspension-pending"), settleBy)
+				setAutoPauseClock(h.agent, settleBy)
+				requireAutoPauseReclaimed(t, h, i.ID)
+				return
+			}
+
+			e.failRestoreClean = true
+			if scenario == "clean-failure-recovery" {
+				// Commit the hibernated stage, but roll back the final projection.
+				faultCompletion(t, h)
+				_, err = h.agent.Resume(ctx, i.ID, "wake")
+				requirePending(t, err)
+				clearCompletionFault(t, h)
+				requireAutoPauseDeadline(t, h.agent, waitAutoPausePhase(t, h.agent, i.ID, "suspension-pending"), settleBy)
+				h.stop()
+				s = startSuspensionHarness(t, h, e, true)
+				setAutoPauseClock(h.agent, resumeAt)
+				requireAutoPauseDeadline(t, h.agent, waitAutoPausePhase(t, h.agent, i.ID, "hibernated"), retainedUntil)
+			}
+			failed, err := h.agent.Resume(ctx, i.ID, "wake")
+			var failure *Error
+			if !errors.As(err, &failure) || failure.Code != "execution_failed" || failure.Pending || !failure.CleanupComplete() {
+				t.Fatalf("expected confirmed restore failure, got %v", err)
+			}
+			if failed.State != "hibernated" || !failed.ExpiresAt.Equal(retainedUntil) || e.restores != 1 {
+				t.Fatalf("rollback result: %s until %s, restores=%d", failed.State, failed.ExpiresAt, e.restores)
+			}
+			requireRetained := func() {
+				t.Helper()
+				current, err := s.Instance(ctx, i.ID)
+				mustOK(t, err)
+				if current.State != "hibernated" {
+					t.Fatalf("expected hibernated after rollback, got %s", current.State)
+				}
+				requireAutoPauseDeadline(t, h.agent, current, retainedUntil)
+			}
+			requireRetained()
+			r, err := h.agent.suspension(i.ID)
+			mustOK(t, err)
+			witness, err := h.agent.readSuspensionStage(r.Key, "hibernated")
+			mustOK(t, err)
+			if r.RetainUntil != retainedUntil.UTC() || !sameRecoveredSuspensionAuthority(r, witness, "hibernated") {
+				t.Fatal("rollback witness lost the original retention deadline")
+			}
+
+			now := settleBy.Add(time.Second)
+			setAutoPauseClock(h.agent, now)
+			h.stop()
+			s = startSuspensionHarness(t, h, e, true)
+			// Wait for a real expiry scan, not a sleep or an immediate read.
+			probe := h.request()
+			probe.TimeoutSeconds = 1
+			other, err := s.Create(ctx, probe)
+			mustOK(t, err)
+			setAutoPauseClock(h.agent, now)
+			waitAutoPausePhase(t, h.agent, other.ID, "removed")
+			requireRetained()
+
+			resumed, err := h.agent.Resume(ctx, i.ID, "retry")
+			mustOK(t, err)
+			if resumed.State != "running" || e.restores != 2 {
+				t.Fatalf("fresh resume: %s, restores=%d", resumed.State, e.restores)
+			}
+			requireAutoPauseDeadline(t, h.agent, resumed, now.Add(time.Duration(i.AutoPauseTimeoutSeconds)*time.Second))
+		})
+	}
 	for _, phase := range []string{"paused", "hibernated"} {
 		t.Run(phase, func(t *testing.T) {
 			t.Parallel()
@@ -328,6 +422,37 @@ func TestAutoPauseResumeSettlement(t *testing.T) {
 			requireAutoPauseDeadline(t, h.agent, resumed, now.Add(time.Duration(q.TimeoutSeconds)*time.Second))
 		})
 	}
+}
+
+func TestAutoPauseRemoteResumeSettlement(t *testing.T) {
+	t.Parallel()
+	remoteSuspensionServices(t, func(t *testing.T, h *harness, e *remoteSuspensionEngine, _ *remoteSuspensionStore, s Service, _ bool) {
+		ctx := t.Context()
+		q := h.request()
+		q.AutoPause = true
+		i, err := s.Create(ctx, q)
+		mustOK(t, err)
+		setAutoPauseClock(h.agent, i.ExpiresAt)
+		hib := waitAutoPausePhase(t, h.agent, i.ID, "hibernated")
+		ext := s.(SuspensionService)
+		_, err = ext.Suspend(ctx, i.ID, "remote", "publish")
+		mustOK(t, err)
+		setAutoPauseClock(h.agent, i.ExpiresAt.Add(time.Hour))
+		e.mu.Lock()
+		e.failRestoreClean = true
+		e.mu.Unlock()
+		_, err = ext.Resume(ctx, i.ID, "wake")
+		var failure *Error
+		if !errors.As(err, &failure) || failure.Code != "execution_failed" || failure.Pending || !failure.CleanupComplete() {
+			t.Fatalf("expected confirmed remote restore failure, got %v", err)
+		}
+		current, err := s.Instance(ctx, i.ID)
+		mustOK(t, err)
+		if current.State != "remote-hibernated" {
+			t.Fatalf("remote rollback left state %s", current.State)
+		}
+		requireAutoPauseDeadline(t, h.agent, current, hib.ExpiresAt)
+	})
 }
 
 func TestAutoPauseSnapshotCapacityAndPreCaptureRefusal(t *testing.T) {

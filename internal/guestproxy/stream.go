@@ -297,7 +297,52 @@ func (u *upgradeResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	s.hijacked, s.hijackedConn = true, conn
 	peer := s.upgradePeer
 	s.mu.Unlock()
-	return watchUpgrade(conn, peer, u.done), rw, nil
+
+	watched := watchUpgrade(conn, peer, u.done)
+	if rw == nil {
+		rw = &bufio.ReadWriter{}
+	}
+	// ReverseProxy writes and flushes the 101 through rw, before either
+	// tunnel copier starts. Reuse the hijacker's buffer, not its raw writer.
+	if rw.Writer == nil {
+		rw.Writer = bufio.NewWriter(watched)
+	} else {
+		if rw.Writer.Buffered() != 0 {
+			// Reset would discard pending output. Supervise the old writer's
+			// flush as well, since it still targets the unwrapped connection.
+			if c, ok := watched.(*upgradeConn); ok {
+				c.check.Reset(upgradeCheckInterval)
+				defer c.check.Stop()
+			}
+			if err := rw.Flush(); err != nil {
+				_ = watched.Close()
+				return nil, nil, err
+			}
+		}
+		rw.Writer.Reset(watched)
+	}
+	if rw.Reader == nil {
+		rw.Reader = bufio.NewReader(watched)
+	} else if rw.Reader.Buffered() != 0 {
+		// ReverseProxy reads the tunnel from conn, not rw.Reader.
+		watched = &bufferedUpgradeConn{Conn: watched, reader: rw.Reader}
+	}
+	return watched, rw, nil
+}
+
+type bufferedUpgradeConn struct {
+	net.Conn
+	mu     sync.Mutex
+	reader *bufio.Reader
+}
+
+func (c *bufferedUpgradeConn) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.reader.Buffered() != 0 {
+		return c.reader.Read(p)
+	}
+	return c.Conn.Read(p)
 }
 
 // PrepareStreamRequest observes transport Close outside ReverseProxy's

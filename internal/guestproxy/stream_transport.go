@@ -61,7 +61,9 @@ func (c *streamTransportConn) Close() error {
 // Arm the check only during writes, not for idle WebSockets or ordinary HTTP.
 type upgradeConn struct {
 	net.Conn
-	check *time.Ticker
+	check     *time.Ticker
+	closed    chan struct{}
+	closeOnce sync.Once
 }
 
 const upgradeCheckInterval = 25 * time.Millisecond
@@ -85,12 +87,15 @@ func watchUpgrade(client, peer net.Conn, done <-chan struct{}) net.Conn {
 		_ = client.Close()
 		return client
 	}
-	c := &upgradeConn{Conn: client, check: time.NewTicker(upgradeCheckInterval)}
+	c := &upgradeConn{Conn: client, check: time.NewTicker(upgradeCheckInterval), closed: make(chan struct{})}
 	c.check.Stop()
 	go func() {
+		defer c.check.Stop()
 		for {
 			select {
 			case <-done:
+				return
+			case <-c.closed:
 				return
 			case <-c.check.C:
 				var hungUp bool
@@ -116,6 +121,7 @@ func (c *upgradeConn) Write(p []byte) (int, error) {
 }
 
 func (c *upgradeConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
 	_ = c.SetDeadline(time.Now())
 	return c.Conn.Close()
 }

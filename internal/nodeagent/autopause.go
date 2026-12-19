@@ -33,7 +33,8 @@ func putSuspensionDeadline(tx *sql.Tx, i core.Instance) error {
 }
 
 // Auto-pause and its resume commit the pending binding and settlement
-// deadline together. Manual suspensions keep their active lease.
+// deadline together. Only the suspension record retains the longer deadline
+// while a resume is uncertain. Manual suspensions keep their active lease.
 func markSuspensionPending(tx *sql.Tx, i core.Instance, settling bool) error {
 	if !settling {
 		_, err := tx.Exec("UPDATE bindings SET phase='suspension-pending' WHERE id=?", i.ID)
