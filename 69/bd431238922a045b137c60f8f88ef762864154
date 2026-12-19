@@ -1,0 +1,19 @@
+internal/deploymentcheck/profile_test.go
+  s_3f39310e06be3c::t_63fa78dc7922ec 183-186
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "69bd431238922a045b137c60f8f88ef762864154",
+  "prompts": {},
+  "sessions": {
+    "s_3f39310e06be3c": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a12e0e-d277-7465-adb6-bd97e4bee675",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
