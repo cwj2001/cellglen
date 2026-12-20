@@ -318,7 +318,7 @@ func (s *sandboxGateway) e2bDeleteTemplateOrSnapshot(w http.ResponseWriter, r *h
 
 // restoreFromE2BCreate handles E2B Sandbox.create(snapshotId) on both create routes.
 func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Request, snapshotID string, request createRequest, trace *phasetrace.Recorder) {
-	if len(request.IAM) > 0 || len(request.MCP) > 0 || len(request.AutoPauseMemory) > 0 || autoResumeUnsupported(request.AutoResume) {
+	if request.unsupportedOverrides() {
 		reject(w, 400, "IAM, MCP and pause/resume overrides are not supported")
 		return
 	}

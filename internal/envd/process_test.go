@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/net/http2"
@@ -254,6 +255,57 @@ func TestWaitForPipeDrainOnePipeHupUnreadOtherPipeLeaked(t *testing.T) {
 	close(gate)
 	awaitTestPipeDrain(t, drained)
 	stdout.checkOutput(t, "buffered-stdout\n")
+}
+
+func TestProcessStartSubscriberBackpressure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sub := newEventSubscriber(true)
+		proc := &managedProcess{
+			doneCh:      make(chan struct{}),
+			subscribers: map[*eventSubscriber]struct{}{sub: {}},
+		}
+		observer, _ := proc.subscribe()
+		const count, size = 8192, 2048
+		const capacity = maxSubscriberQueueBytes / size
+		chunk := make([]byte, size)
+		go func() {
+			for range count {
+				proc.broadcast(ProcessEvent{Data: &ProcessDataEvent{Stdout: chunk}})
+			}
+			proc.finish(&ProcessEndEvent{Exited: true})
+		}()
+
+		// Stall Start at the byte limit and leave Connect unread throughout.
+		synctest.Wait()
+		if len(sub.queue) != capacity {
+			t.Fatalf("queued %d chunks, want %d", len(sub.queue), capacity)
+		}
+		total := 0
+		for i := 0; ; i++ {
+			if i == count-capacity {
+				synctest.Wait()
+				select {
+				case <-proc.doneCh:
+				default:
+					t.Fatal("End blocked on a full queue")
+				}
+			}
+			ev, ok, err := sub.Next(t.Context())
+			if err != nil || !ok {
+				t.Fatalf("missing process event: %v", err)
+			}
+			if ev.End != nil {
+				if total != count*size || !ev.End.Exited {
+					t.Fatalf("End=%+v after %d of %d bytes", ev.End, total, count*size)
+				}
+				break
+			}
+			total += len(ev.Data.Stdout)
+		}
+		if len(observer.queue) != capacity+1 || observer.queue[capacity].End == nil {
+			t.Fatal("slow Connect subscriber was not bounded or lost End")
+		}
+	})
 }
 
 func TestProcessLeakedGrandchildTerminatesWithinStallTimeout(t *testing.T) {
@@ -626,6 +678,62 @@ func TestProcessProtoCodecStdinConnectSignalAndTimeout(t *testing.T) {
 	missSig := doReq(t, h, http.MethodPost, "/process.Process/SendSignal", testTokenA, strings.NewReader(`{"process":{"pid":4294967295},"signal":"SIGNAL_SIGKILL"}`), map[string]string{"Content-Type": "application/json"})
 	if missSig.Code != http.StatusNotFound || !strings.Contains(missSig.Body.String(), `"not_found"`) {
 		t.Fatalf("missing PID signal status=%d body=%s", missSig.Code, missSig.Body.String())
+	}
+}
+
+func TestProcessPTYExitWithGrandchildHoldingSlave(t *testing.T) {
+	ptmx, err := os.OpenFile("/dev/ptmx", os.O_RDWR|unix.O_NOCTTY, 0)
+	if err != nil {
+		t.Skipf("PTY unavailable: %v", err)
+	}
+	ptmx.Close()
+	srv, _, curUser := newTestServer(t)
+	u, err := srv.users.lookupUser(curUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proc, sub, err := srv.procs.startProcess(startProcessOpts{
+		user:        u,
+		defaultDirs: t.TempDir(),
+		req: &StartRequest{
+			PTY: &PTY{},
+			Process: &ProcessConfig{
+				Cmd:  "/bin/sh",
+				Args: []string{"-c", `trap '' HUP; sleep 30 & read line; echo hi`},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proc.unsubscribe(sub)
+	defer unix.Kill(-int(proc.pid), unix.SIGKILL)
+	if err := proc.resize(100, 40); err != nil {
+		t.Fatal(err)
+	}
+	if err := proc.writeInput([]byte("\n")); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	var output bytes.Buffer
+	for {
+		ev, ok, err := sub.Next(ctx)
+		if err != nil || !ok {
+			t.Fatalf("missing PTY EndEvent: %v", err)
+		}
+		if ev.Data != nil {
+			output.Write(ev.Data.PTY)
+		}
+		if ev.End != nil {
+			if !ev.End.Exited || ev.End.ExitCode != 0 || !strings.Contains(output.String(), "hi") {
+				t.Fatalf("End=%+v, PTY output=%q", ev.End, output.String())
+			}
+			if err := unix.Kill(-int(proc.pid), 0); err != nil {
+				t.Fatalf("grandchild did not outlive End: %v", err)
+			}
+			return
+		}
 	}
 }
 

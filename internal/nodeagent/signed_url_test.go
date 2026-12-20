@@ -48,22 +48,32 @@ func fileClaim(i core.Instance, op string, v2 bool) guestproxy.SignedFileAuth {
 	return auth
 }
 
+func envdStatus(t *testing.T, res *http.Response, err error) int {
+	t.Helper()
+	if err != nil {
+		var problem *guestproxy.Error
+		if !errors.As(err, &problem) || problem.Status == 502 && problem.Message != "sandbox was not found" {
+			t.Fatalf("unexpected envd error: %v", err)
+		}
+		return problem.Status
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	mustOK(t, err)
+	if (res.StatusCode == 502 || res.StatusCode == 409) && string(body) != "sandbox was not found\n" {
+		t.Fatalf("unexpected envd refusal: HTTP %d %q", res.StatusCode, body)
+	}
+	return res.StatusCode
+}
+
 // Resolve and send separately so a change to live authority between those
 // operations cannot be hidden by a fresh lookup at the gateway.
 func resolveFile(t *testing.T, target fileTarget, id string, auth guestproxy.SignedFileAuth) func() int {
 	t.Helper()
 	ctx := guestproxy.WithSignedFileAuth(t.Context(), auth)
 	base, transport, err := target.DataTarget(ctx, id, "", core.EnvdPort)
-	status := func(err error) int {
-		t.Helper()
-		var problem *guestproxy.Error
-		if !errors.As(err, &problem) {
-			t.Fatal(err)
-		}
-		return problem.Status
-	}
 	if err != nil {
-		return func() int { return status(err) }
+		return func() int { return envdStatus(t, nil, err) }
 	}
 	base.Path += "/files"
 	q := url.Values{"signature": {auth.Signature}, "path": {auth.Path}, "username": {auth.Username}}
@@ -80,13 +90,7 @@ func resolveFile(t *testing.T, target fileTarget, id string, auth guestproxy.Sig
 		r, err := http.NewRequestWithContext(ctx, method, base.String(), nil)
 		mustOK(t, err)
 		res, err := transport.RoundTrip(r)
-		if err != nil {
-			return status(err)
-		}
-		defer res.Body.Close()
-		_, err = io.Copy(io.Discard, res.Body)
-		mustOK(t, err)
-		return res.StatusCode
+		return envdStatus(t, res, err)
 	}
 }
 
@@ -174,14 +178,14 @@ func TestSignedFilesRequireLiveNodeAuthority(t *testing.T) {
 	expired.ExpiresAt = time.Now().Add(-time.Second)
 	updateBinding(expired)
 	for _, target := range targets {
-		if got := resolveFile(t, target, i.ID, fresh)(); got != 410 {
+		if got := resolveFile(t, target, i.ID, fresh)(); got != 502 {
 			t.Fatalf("expired lease status %d", got)
 		}
 	}
 	updateBinding(i)
 	mustOK(t, h.agent.Remove(t.Context(), i.ID))
 	for _, target := range targets {
-		if got := resolveFile(t, target, i.ID, fresh)(); got != 401 {
+		if got := resolveFile(t, target, i.ID, fresh)(); got != 502 {
 			t.Fatalf("removed sandbox status %d", got)
 		}
 	}
@@ -199,9 +203,13 @@ func TestSuspendedSandboxRejectsSignedFile(t *testing.T) {
 	before := resolveFile(t, f.harness.agent, i.ID, auth)
 	_, err := f.service.(SuspensionService).Suspend(t.Context(), i.ID, "resident", "pause-signed-file")
 	mustOK(t, err)
-	if got := before(); got != 409 {
+	if got := before(); got != 502 {
 		t.Fatalf("pending transport status %d after suspension", got)
 	}
+	if got := resolveFile(t, f.harness.agent, i.ID, auth)(); got != 502 {
+		t.Fatalf("suspended sandbox status %d", got)
+	}
+	// The private relay signals suspension with 409 before gateway translation.
 	if got := resolveFile(t, f.service, i.ID, auth)(); got != 409 {
 		t.Fatalf("suspended sandbox status %d", got)
 	}

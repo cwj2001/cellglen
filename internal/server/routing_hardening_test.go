@@ -55,7 +55,7 @@ func TestInitializedControllerServesAllOrdinaryRoutesWithoutPolicyStore(t *testi
 	if restored["sandboxID"] == id || restored["envdAccessToken"] == token {
 		t.Fatal("restore reused source identity")
 	}
-	f.request(f.public, "GET", "/files?path=pg-cutoff", "", headers, 401)
+	f.request(f.public, "GET", "/files?path=pg-cutoff", "", headers, 502)
 	f.request(f.public, "DELETE", "/sandboxes/"+restored["sandboxID"].(string), "", nil, 204)
 	f.request(f.public, "DELETE", "/v1/snapshots/"+sid, "", nil, 204)
 }
@@ -168,7 +168,7 @@ func TestControllerDataAuthorizationDoesNotCachePositiveAccess(t *testing.T) {
 	wrong["X-Access-Token"] = "short"
 	f.request(f.public, "GET", "/files?path=auth-proof", "", wrong, 401)
 	f.request(f.public, "DELETE", "/sandboxes/"+id, "", nil, 204)
-	f.request(f.public, "GET", "/files?path=auth-proof", "", headers, 401)
+	f.request(f.public, "GET", "/files?path=auth-proof", "", headers, 502)
 }
 
 func TestNodeInfoRejectsProfileAndRouteMismatch(t *testing.T) {
@@ -557,7 +557,7 @@ func TestExpiredManagementLookupDoesNotWaitForPhysicalRemoval(t *testing.T) {
 	f.request(f.public, "GET", "/sandboxes/"+id, "", nil, 404)
 	f.request(f.public, "POST", "/v2/sandboxes/"+id+"/connect", `{}`, nil, 404)
 	headers := map[string]string{"E2b-Sandbox-Id": id, "E2b-Sandbox-Port": "49983", "X-Access-Token": created["envdAccessToken"].(string)}
-	f.request(f.public, "GET", "/files?path=expired-proof", "", headers, 410)
+	f.request(f.public, "GET", "/files?path=expired-proof", "", headers, 502)
 	if _, stillLive := engine.live[id]; !stillLive {
 		t.Fatal("expiry classification depended on completed physical cleanup")
 	}

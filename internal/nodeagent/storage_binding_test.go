@@ -73,7 +73,7 @@ func TestExplicitNoneLifecycleRetainsCapturedStorage(t *testing.T) {
 			t.Fatal("capture invented a business binding")
 		}
 		mustOK(t, s.Remove(ctx, i.ID))
-		requireDataUnauthorized(t, s, i.ID, i.AccessToken)
+		requireEnvdNotFound(t, s, i)
 		conflict := h.request()
 		conflict.StorageMode = "binding"
 		if _, err = s.RestoreSandbox(ctx, snapshot.ID, conflict); !NotAccepted(err) {
@@ -208,6 +208,14 @@ func TestNoneJournalCorruptStorageFailsClosed(t *testing.T) {
 				t.Fatal("failed startup rewrote corrupt authority or repeated native execution")
 			}
 		})
+	}
+}
+
+func requireEnvdNotFound(t *testing.T, service Service, i core.Instance) {
+	t.Helper()
+	res, err := budgetDataRequest(t, t.Context(), service, i, "/files")
+	if got := envdStatus(t, res, err); got != http.StatusBadGateway {
+		t.Fatalf("envd status %d, want 502", got)
 	}
 }
 

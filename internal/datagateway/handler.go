@@ -3,9 +3,11 @@
 package datagateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httputil"
 	"net/textproto"
@@ -188,7 +190,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	target, transport, err := node.DataTarget(targetCtx, selection.ID, selection.Token, selection.GuestPort)
 	if err != nil {
 		guestproxy.PrepareStreamResponse(r.Context(), w, nil)
-		targetError(w, err)
+		targetError(w, err, selection.GuestPort)
 		return
 	}
 	if tcp && target.Path == "" && !guestproxy.HasTCPGrant(targetCtx) {
@@ -255,6 +257,20 @@ func (proxyDispatchTransport) RoundTrip(r *http.Request) (*http.Response, error)
 
 func modifyProxyResponse(response *http.Response) error {
 	state := response.Request.Context().Value(proxyStateKey{}).(*proxyState)
+	// Translate only the relay's suspension refusal, not guest conflicts.
+	const suspended = nodeagent.EnvdNotFoundMessage + "\n"
+	if response.StatusCode == http.StatusConflict && state.target.Path != "" && state.binding.Request().GuestPort == core.EnvdPort && response.ContentLength == int64(len(suspended)) {
+		body, err := io.ReadAll(response.Body)
+		response.Body.Close()
+		if err != nil {
+			return err
+		}
+		response.Body = io.NopCloser(bytes.NewReader(body))
+		if string(body) == suspended {
+			response.StatusCode = http.StatusBadGateway
+			response.Status = "502 Bad Gateway"
+		}
+	}
 	if response.StatusCode == http.StatusSwitchingProtocols {
 		selection := state.binding.Request()
 		upgrade := response.Header.Get("Upgrade")
@@ -272,11 +288,16 @@ func modifyProxyResponse(response *http.Response) error {
 	return nil
 }
 
-func proxyErrorHandler(w http.ResponseWriter, request *http.Request, _ error) {
+func proxyErrorHandler(w http.ResponseWriter, request *http.Request, err error) {
 	if request.Context().Err() != nil {
 		panic(http.ErrAbortHandler)
 	}
 	guestproxy.PrepareStreamResponse(request.Context(), w, nil)
+	var policy *guestproxy.Error
+	if errors.As(err, &policy) {
+		reject(w, policy.Status, policy.Message)
+		return
+	}
 	reject(w, http.StatusBadGateway, "sandbox transport unavailable; outcome unknown")
 }
 
@@ -287,7 +308,7 @@ func reject(w http.ResponseWriter, status int, message string) {
 	json.NewEncoder(w).Encode(map[string]any{"code": status, "message": message})
 }
 
-func targetError(w http.ResponseWriter, err error) {
+func targetError(w http.ResponseWriter, err error, guestPort int) {
 	var policy *guestproxy.Error
 	var execution *nodeagent.Error
 	switch {
@@ -296,7 +317,11 @@ func targetError(w http.ResponseWriter, err error) {
 	case errors.Is(err, nodeagent.ErrDenied):
 		reject(w, 401, "invalid sandbox credentials")
 	case errors.Is(err, nodeagent.ErrNotFound) || errors.As(err, &execution) && execution.Code == "expired":
-		reject(w, 404, "sandbox not found")
+		if guestPort == core.EnvdPort {
+			reject(w, http.StatusBadGateway, nodeagent.EnvdNotFoundMessage)
+		} else {
+			reject(w, http.StatusGone, "sandbox not found")
+		}
 	case errors.Is(err, nodeagent.ErrConflict):
 		reject(w, 409, "sandbox operation in progress")
 	case errors.As(err, &execution) && execution.Code == "storage_busy":

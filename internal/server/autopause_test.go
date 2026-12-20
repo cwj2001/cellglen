@@ -525,18 +525,39 @@ func TestIdleRemoteWebSocketTermination(t *testing.T) {
 	}
 }
 
+func TestAutoPauseEnvdTraffic(t *testing.T) {
+	for _, remote := range []bool{false, true} {
+		t.Run(fmt.Sprintf("remote=%t", remote), func(t *testing.T) {
+			f, _ := autoPauseHTTPFixture(t, remote)
+			created := f.request(f.public, "POST", "/sandboxes", `{"autoPause":true}`, nil, 201)
+			id, token := created["sandboxID"].(string), created["envdAccessToken"].(string)
+			path := "/sandboxes/" + id
+			headers := map[string]string{"E2b-Sandbox-Id": id, "E2b-Sandbox-Port": strconv.Itoa(core.EnvdPort), "X-Access-Token": token}
+			f.request(f.public, "POST", "/v1"+path+"/suspend", `{"level":"resident","operationID":"files"}`, nil, 200)
+			f.request(f.public, "GET", "/files?path=seed", "", headers, 200)
+			f.request(f.public, "POST", "/v1"+path+"/suspend", `{"level":"resident","operationID":"commands"}`, nil, 200)
+			f.request(f.public, "POST", "/process.Process/Start", "run", headers, 204)
+			f.request(f.public, "DELETE", path, "", nil, 204)
+			status, body, err := autoPauseHTTPData(f, id, token, "GET", "seed", "")
+			if err != nil || status != 502 || !strings.Contains(body, "sandbox was not found") {
+				t.Fatalf("deleted sandbox: status=%d body=%q err=%v", status, body, err)
+			}
+		})
+	}
+}
+
 func TestAutoPauseHTTPDisabledExpiryAndManualPause(t *testing.T) {
 	for _, option := range []string{"", `,"autoPause":false`} {
 		t.Run(option, func(t *testing.T) {
 			t.Parallel()
-			f, e := autoPauseHTTPFixture(t, false)
+			f, e := autoPauseHTTPFixture(t, option != "")
 			created := f.request(f.public, "POST", "/sandboxes", `{"timeout":2`+option+`}`, nil, 201)
 			id := created["sandboxID"].(string)
 			path := "/sandboxes/" + id
 			paused := f.request(f.public, "POST", "/v1"+path+"/suspend", `{"level":"resident","operationID":"manual"}`, nil, 200)
-			status, _, err := autoPauseHTTPData(f, id, created["envdAccessToken"].(string), "GET", "seed", "")
+			status, body, err := autoPauseHTTPData(f, id, created["envdAccessToken"].(string), "GET", "seed", "")
 			info := f.request(f.public, "GET", path, "", nil, 200)
-			if err != nil || status != 409 || paused["autoPause"] != false || info["autoPause"] != false || info["state"] != "paused" {
+			if err != nil || status != 502 || !strings.Contains(body, "sandbox was not found") || paused["autoPause"] != false || info["autoPause"] != false || info["state"] != "paused" {
 				t.Fatalf("disabled sandbox woke on traffic: status=%d err=%v", status, err)
 			}
 			resumed := f.request(f.public, "POST", "/v1"+path+"/resume", `{"operationID":"explicit"}`, nil, 200)
@@ -562,8 +583,15 @@ func TestAutoPauseHTTPRestoreAndDeleteHibernation(t *testing.T) {
 	f.request(f.public, "DELETE", path, "", nil, 204)
 	id := snap["id"].(string)
 	for _, template := range []string{"base", id} {
-		for _, param := range []string{`"autoResume":true`, `"autoPauseMemory":true`, `"iam":{}`, `"mcp":{}`} {
-			f.request(f.public, "POST", "/v2/sandboxes", `{"templateID":"`+template+`","autoPause":true,`+param+`}`, nil, 400)
+		for _, route := range []string{"/sandboxes", "/v2/sandboxes"} {
+			for _, value := range []string{"true", "false", "null"} {
+				body := `{"templateID":"` + template + `","secure":true,"iam":null,"mcp":null,"autoPauseMemory":` + value + `}`
+				result := f.request(f.public, "POST", route, body, nil, 201)
+				f.request(f.public, "DELETE", "/sandboxes/"+result["sandboxID"].(string), "", nil, 204)
+			}
+			for _, param := range []string{`"autoResume":true`, `"autoPauseMemory":"true"`, `"autoPauseMemory":1`, `"iam":{}`, `"mcp":{}`} {
+				f.request(f.public, "POST", route, `{"templateID":"`+template+`","autoPause":true,`+param+`}`, nil, 400)
+			}
 		}
 	}
 	restored := f.request(f.public, "POST", "/v2/sandboxes", `{"templateID":"`+id+`","autoPause":true,"autoResume":{"enabled":false}}`, nil, 201)
@@ -658,9 +686,15 @@ func TestAutoPauseControllerSingleflightAndCredentialFence(t *testing.T) {
 			t.Fatalf("expected %d, got %v", want, err)
 		}
 	}
-	for _, status := range []int{401, 403, 502} {
+	for _, status := range []int{401, 403} {
 		p.status = status
 		denied(token, status)
+	}
+	p.status = 502
+	_, _, err := w.DataTarget(t.Context(), id, token, 8080)
+	var problem *guestproxy.Error
+	if !errors.As(err, &problem) || problem.Status != 502 {
+		t.Fatalf("application 502 initiated wake: %v", err)
 	}
 	if p.reads != 0 {
 		t.Fatal("attempted a management lookup for a non-wakeable refusal")
@@ -678,10 +712,10 @@ func TestAutoPauseControllerSingleflightAndCredentialFence(t *testing.T) {
 		t.Fatal("unauthorized or disabled request invoked Resume")
 	}
 	p.instance.AutoPause = true
-	// An envd health probe starts the flight, then disconnects while the
+	// An ordinary envd request starts the flight, then disconnects while the
 	// operation is blocked. Other requests must still share its outcome.
 	p.status = 502
-	ctx, cancel := context.WithCancel(guestproxy.WithEnvdHealthProbe(t.Context()))
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	first := make(chan error, 1)
 	go func() {
@@ -691,7 +725,7 @@ func TestAutoPauseControllerSingleflightAndCredentialFence(t *testing.T) {
 	select {
 	case <-p.started:
 	case <-time.After(3 * time.Second):
-		t.Fatal("health probe did not start a wake")
+		t.Fatal("envd request did not start a wake")
 	}
 	cancel()
 	if err := <-first; !errors.Is(err, context.Canceled) {

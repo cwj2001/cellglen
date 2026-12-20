@@ -635,7 +635,7 @@ func TestHibernationExpiresAtOriginalDeadlineAndCleansArtifact(t *testing.T) {
 		if _, err = s.(SuspensionService).Resume(ctx, i.ID, "too-late"); err == nil {
 			t.Fatal("expired suspension resumed")
 		}
-		assertSuspensionDataDenied(t, s, i)
+		requireEnvdNotFound(t, s, i)
 		cleanupDeadline := time.Now().Add(4 * time.Second)
 		for {
 			h.agent.mu.Lock()

@@ -349,11 +349,16 @@ type createRequest struct {
 	egress           egress.Request
 	networkRules     map[string][]e2bNetworkRule
 	nodeSelector     *LabelSelector
-	IAM              json.RawMessage `json:"iam"`
-	MCP              json.RawMessage `json:"mcp"`
-	AutoPause        *bool           `json:"autoPause"`
-	AutoPauseMemory  json.RawMessage `json:"autoPauseMemory"`
-	AutoResume       json.RawMessage `json:"autoResume"`
+	Secure           bool             `json:"secure"`
+	IAM              *json.RawMessage `json:"iam"`
+	MCP              *json.RawMessage `json:"mcp"`
+	AutoPause        *bool            `json:"autoPause"`
+	AutoPauseMemory  bool             `json:"autoPauseMemory"`
+	AutoResume       json.RawMessage  `json:"autoResume"`
+}
+
+func (r *createRequest) unsupportedOverrides() bool {
+	return r.IAM != nil || r.MCP != nil || autoResumeUnsupported(r.AutoResume)
 }
 
 func (s *sandboxGateway) timeout(value *int) (int, error) {
@@ -550,7 +555,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if len(request.IAM) > 0 || len(request.MCP) > 0 || len(request.AutoPauseMemory) > 0 || autoResumeUnsupported(request.AutoResume) {
+	if request.unsupportedOverrides() {
 		reject(w, 400, "IAM, MCP and pause/resume overrides are not supported")
 		return
 	}

@@ -20,6 +20,39 @@ func budgetRequest(t *testing.T, ctx context.Context, rawURL string) *http.Reque
 	return r
 }
 
+func TestGuestTransportPerSandboxBudget(t *testing.T) {
+	guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "ok")
+	}))
+	defer guest.Close()
+	transport := newGuestTransport(40)
+	defer transport.CloseIdleConnections()
+	request := func(id string, want int) io.ReadCloser {
+		t.Helper()
+		resp, err := transport.RoundTripFor(id, budgetRequest(t, t.Context(), guest.URL))
+		mustOK(t, err)
+		if resp.StatusCode != want {
+			resp.Body.Close()
+			t.Fatalf("sandbox %q: status=%d, want %d", id, resp.StatusCode, want)
+		}
+		return resp.Body
+	}
+	var held [20]io.ReadCloser
+	for i := range held {
+		held[i] = request("noisy", 200)
+	}
+	request("noisy", 503).Close()
+	request("neighbor", 200).Close()
+	held[0].Close()
+	held[0] = request("noisy", 200)
+	for _, body := range held {
+		body.Close()
+	}
+	if transport.active.Load() != 0 || len(transport.activeBySandbox) != 0 {
+		t.Fatal("closed responses retained forwarding permits")
+	}
+}
+
 func TestGuestForwardingBudgetHoldsStreamingBody(t *testing.T) {
 	release := make(chan struct{})
 	var calls atomic.Int32

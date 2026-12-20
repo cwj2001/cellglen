@@ -19,7 +19,7 @@ func openPTY(cols, rows uint32, u UserInfo) (master *os.File, slave *os.File, er
 	if rows == 0 {
 		rows = 24
 	}
-	ptmxFD, err := unix.Open("/dev/ptmx", unix.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+	ptmxFD, err := unix.Open("/dev/ptmx", unix.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open /dev/ptmx: %w", err)
 	}
@@ -62,5 +62,15 @@ func resizePTY(master *os.File, cols, rows uint32) error {
 		Row: uint16(rows),
 		Col: uint16(cols),
 	}
-	return unix.IoctlSetWinsize(int(master.Fd()), unix.TIOCSWINSZ, ws)
+	raw, err := master.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var resizeErr error
+	if err := raw.Control(func(fd uintptr) {
+		resizeErr = unix.IoctlSetWinsize(int(fd), unix.TIOCSWINSZ, ws)
+	}); err != nil {
+		return err
+	}
+	return resizeErr
 }

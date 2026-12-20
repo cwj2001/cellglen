@@ -138,7 +138,7 @@ func TestLocalDataStreamConcurrentRoundTrip(t *testing.T) {
 			}))
 			defer guest.Close()
 			defer guest.CloseClientConnections()
-			f := newStreamLifecycleFixture(t, guest.URL, streams)
+			f := newStreamLifecycleFixture(t, guest.URL, 2*streams)
 			a := f.harness.agent
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()

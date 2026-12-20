@@ -2,6 +2,7 @@ package nodeagent
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net"
 	"net/http"
@@ -55,8 +56,19 @@ func (a *Agent) invoke(ctx context.Context, q command) (response, error) {
 	return r, remoteError(r)
 }
 
+const EnvdNotFoundMessage = "sandbox was not found"
+
+var (
+	errEnvdNotFound = &guestproxy.Error{Status: http.StatusBadGateway, Message: EnvdNotFoundMessage}
+	// The private relay uses Conflict for a suspended execution.
+	errEnvdSuspended = &guestproxy.Error{Status: http.StatusConflict, Message: EnvdNotFoundMessage}
+)
+
 func (a *Agent) trafficInstanceLocked(selected guestproxy.Request, owner core.ExecutionOwner) (core.Instance, string, *guestproxy.Error) {
 	i, phase, err := a.journal.cachedInstance(selected.ID)
+	if errors.Is(err, sql.ErrNoRows) && selected.GuestPort == core.EnvdPort && a.acceptsID(selected.ID, false) {
+		return core.Instance{}, "", errEnvdNotFound
+	}
 	if err != nil || i.Owner.NodeID != owner.NodeID || i.Owner.Incarnation != owner.Incarnation || i.Owner.Generation == 0 || (owner.Generation != 0 && i.Owner.Generation != owner.Generation) {
 		return core.Instance{}, "", &guestproxy.Error{Status: 401, Message: "invalid sandbox credentials"}
 	}
@@ -75,22 +87,21 @@ func (a *Agent) gateLocked(selected guestproxy.Request, owner core.ExecutionOwne
 	if problem != nil {
 		return core.Instance{}, problem
 	}
-	if phase == "removed" || phase == "cancelled" {
-		if envdHealth {
-			return core.Instance{}, &guestproxy.Error{Status: 502, Message: "sandbox was not found"}
+	if bindingTerminal(phase) || !i.ExpiresAt.IsZero() && a.instanceExpired(i) {
+		if selected.GuestPort == core.EnvdPort {
+			return core.Instance{}, errEnvdNotFound
 		}
-		return core.Instance{}, &guestproxy.Error{Status: 401, Message: "invalid sandbox credentials"}
-	}
-
-	if !i.ExpiresAt.IsZero() && a.instanceExpired(i) {
-		if envdHealth {
-			return core.Instance{}, &guestproxy.Error{Status: 502, Message: "sandbox was not found"}
-		}
-		return core.Instance{}, &guestproxy.Error{Status: 410, Message: "sandbox expired"}
+		return core.Instance{}, errDataStreamExpired
 	}
 	if phase != "ready" || a.active[id] || i.ExpiresAt.IsZero() || a.egressIntegrityFencedLocked(id) {
 		if envdHealth {
-			return core.Instance{}, &guestproxy.Error{Status: 502, Message: "sandbox was not found"}
+			return core.Instance{}, errEnvdNotFound
+		}
+		if phase != "ready" && stableSuspensionPhase(phase) {
+			if selected.GuestPort != core.EnvdPort {
+				return core.Instance{}, &guestproxy.Error{Status: http.StatusGone, Message: "sandbox suspended"}
+			}
+			return core.Instance{}, errEnvdSuspended
 		}
 		return core.Instance{}, &guestproxy.Error{Status: 409, Message: "execution operation pending"}
 	}
@@ -135,6 +146,9 @@ func (a *Agent) guestTarget(selected guestproxy.Request, owner core.ExecutionOwn
 func (a *Agent) DataTarget(ctx context.Context, id, token string, guestPort int) (url.URL, http.RoundTripper, error) {
 	selected := guestproxy.TargetSelection(ctx, id, token, guestPort)
 	t, e := a.guestTarget(selected, a.owner(0), guestPort == core.EnvdPort && guestproxy.IsEnvdHealthProbe(ctx))
+	if e == errEnvdSuspended {
+		return url.URL{}, nil, errEnvdNotFound
+	}
 	if e != nil {
 		return url.URL{}, nil, e
 	}
@@ -255,6 +269,9 @@ func (t *localDataTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 	envdHealth := r.Method == http.MethodGet && selected.GuestPort == core.EnvdPort && selected.Path == "/health"
 	ctx, accessToken, finishStream, err := t.registerStream(r.Context(), selected, envdHealth)
 	if err != nil {
+		if err == errEnvdSuspended || err == errDataStreamExpired && selected.GuestPort == core.EnvdPort {
+			return nil, errEnvdNotFound
+		}
 		return nil, err
 	}
 	t.agent.recordActivity(t.id, 1)
