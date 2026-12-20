@@ -79,6 +79,11 @@ type FailoverLeaseStore interface {
 	ReleaseRelocationLease(ctx context.Context, lease RelocationLease) error
 }
 
+// HoldVerifier lets the built-in relocator recheck ownership at each effect.
+type HoldVerifier interface {
+	CheckLease(ctx context.Context, sandboxID, sourceNodeID, token string) (bool, error)
+}
+
 // InMemoryFailoverLeaseStore coordinates controllers sharing this instance in
 // one process. Its zero value is ready for use. Set Now before first use.
 type InMemoryFailoverLeaseStore struct {
@@ -86,6 +91,23 @@ type InMemoryFailoverLeaseStore struct {
 
 	mu     sync.Mutex
 	leases map[string]RelocationLease
+}
+
+func (s *InMemoryFailoverLeaseStore) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+func (s *InMemoryFailoverLeaseStore) CheckLease(ctx context.Context, sandboxID, sourceNodeID, token string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	l, ok := s.leases[sandboxID]
+	return ok && l.SourceNodeID == sourceNodeID && l.Token == token && s.now().Before(l.ExpiresAt), nil
 }
 
 func (s *InMemoryFailoverLeaseStore) TryAcquireRelocationLease(ctx context.Context, sandboxID, sourceNodeID, controllerID string, ttl time.Duration) (RelocationLease, bool, error) {
@@ -97,11 +119,7 @@ func (s *InMemoryFailoverLeaseStore) TryAcquireRelocationLease(ctx context.Conte
 	if err := ctx.Err(); err != nil {
 		return RelocationLease{}, false, err
 	}
-	clock := s.Now
-	if clock == nil {
-		clock = time.Now
-	}
-	now := clock()
+	now := s.now()
 	if current, ok := s.leases[sandboxID]; ok && now.Before(current.ExpiresAt) {
 		return RelocationLease{}, false, nil
 	}
@@ -423,7 +441,8 @@ func (c *NodeFailoverController) relocate(ctx context.Context, nodes []ObservedN
 	fence.mu.Lock()
 	retry := fence.retries[sb.SandboxID]
 	fence.mu.Unlock()
-	if c.cfg.Now().Before(retry.nextRetryAt) || ctx.Err() != nil {
+	started := c.cfg.Now()
+	if started.Before(retry.nextRetryAt) || ctx.Err() != nil {
 		return nil
 	}
 	lease, acquired, err := c.cfg.Leases.TryAcquireRelocationLease(ctx, sb.SandboxID, sb.SourceNodeID, c.cfg.ControllerID, c.cfg.LeaseTTL)
@@ -441,7 +460,7 @@ func (c *NodeFailoverController) relocate(ctx context.Context, nodes []ObservedN
 			}
 		}()
 		c.metrics.RelocationsAttempted.Add(1)
-		err = c.restore(ctx, nodes, sb, lease)
+		err = c.restore(ctx, nodes, sb, lease, started)
 	}
 	if err == nil {
 		fence.mu.Lock()
@@ -470,7 +489,7 @@ func (c *NodeFailoverController) relocate(ctx context.Context, nodes []ObservedN
 	return err
 }
 
-func (c *NodeFailoverController) restore(ctx context.Context, nodes []ObservedNodeHealth, sb FailoverSandbox, lease RelocationLease) error {
+func (c *NodeFailoverController) restore(ctx context.Context, nodes []ObservedNodeHealth, sb FailoverSandbox, lease RelocationLease, started time.Time) error {
 	if !sb.CheckpointPinned || strings.TrimSpace(sb.PinnedCheckpointID) == "" || strings.TrimSpace(sb.PinnedManifestSHA256) == "" {
 		return ErrUnpinnedCheckpoint
 	}
@@ -479,7 +498,13 @@ func (c *NodeFailoverController) restore(ctx context.Context, nodes []ObservedNo
 	}
 	remaining := c.cfg.LeaseTTL
 	if !lease.ExpiresAt.IsZero() {
-		remaining = min(remaining, lease.ExpiresAt.Sub(c.cfg.Now()))
+		// Compare durations, not a database timestamp against the pod's clock.
+		// Count the acquisition round trip against the lease conservatively.
+		if !lease.AcquiredAt.IsZero() {
+			remaining = min(remaining, lease.ExpiresAt.Sub(lease.AcquiredAt)) - c.cfg.Now().Sub(started)
+		} else {
+			remaining = min(remaining, lease.ExpiresAt.Sub(c.cfg.Now()))
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, remaining)
 	defer cancel()

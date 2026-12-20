@@ -1,8 +1,10 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"time"
@@ -29,25 +31,68 @@ func (s *sandboxGateway) wakeableDataTarget(node *executionNode) datagateway.Dat
 func (w wakeDataTarget) TCPRouteContext() context.Context { return w.node.routeCtx }
 
 func (w wakeDataTarget) DataTarget(ctx context.Context, id, token string, guestPort int) (url.URL, http.RoundTripper, error) {
-	// A remote client returns a relay transport immediately. Only the node
-	// admitting the stream can wake it; never replay an HTTP request or body.
 	target, transport, err := w.node.service.DataTarget(ctx, id, token, guestPort)
-	if err == nil {
+	if err == nil && target.Path == "" {
 		return target, transport, nil
 	}
-	var problem *guestproxy.Error
-	if !errors.As(err, &problem) || !(problem.Status == http.StatusConflict || problem.Status == http.StatusGone ||
-		problem.Status == http.StatusBadGateway && guestPort == core.EnvdPort) {
-		return target, transport, err
+	selected := guestproxy.TargetSelection(ctx, id, token, guestPort)
+	if err != nil {
+		var problem *guestproxy.Error
+		if !errors.As(err, &problem) || !(problem.Status == http.StatusConflict || problem.Status == http.StatusGone ||
+			problem.Status == http.StatusBadGateway && guestPort == core.EnvdPort) {
+			return target, transport, err
+		}
+		woke, wakeErr := w.maybeWake(ctx, selected, false)
+		if wakeErr != nil {
+			return url.URL{}, nil, wakeErr
+		}
+		if !woke {
+			return target, transport, err
+		}
+		target, transport, err = w.node.service.DataTarget(ctx, id, token, guestPort)
 	}
-	woke, wakeErr := w.maybeWake(ctx, guestproxy.TargetSelection(ctx, id, token, guestPort), false)
-	if wakeErr != nil {
-		return url.URL{}, nil, wakeErr
+	// A relay can refuse the upgrade only at RoundTrip. No tunnel bytes
+	// cross the relay until 101, so only the empty handshake is replayable.
+	if err == nil && target.Path != "" && selected.IsTCPTunnel() {
+		transport = &tcpWakeTransport{transport: transport, wake: w, selected: selected}
 	}
-	if !woke {
-		return target, transport, err
+	return target, transport, err
+}
+
+type tcpWakeTransport struct {
+	transport http.RoundTripper
+	wake      wakeDataTarget
+	selected  guestproxy.Request
+}
+
+func (t *tcpWakeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.transport.RoundTrip(req)
+	if err != nil || resp == nil || req.Body != nil && req.Body != http.NoBody ||
+		resp.StatusCode != http.StatusConflict && resp.StatusCode != http.StatusGone {
+		return resp, err
 	}
-	return w.node.service.DataTarget(ctx, id, token, guestPort)
+
+	// Release the relay connection before waiting, retaining the bounded
+	// refusal for callers whose sandbox has autoPause disabled.
+	var body bytes.Buffer
+	if resp.Body != nil {
+		io.Copy(&body, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+	}
+	woke, err := t.wake.maybeWake(req.Context(), t.selected, false)
+	if err != nil {
+		return nil, err
+	}
+	if woke {
+		return t.transport.RoundTrip(req.Clone(req.Context()))
+	}
+	refusal := *resp
+	refusal.Body = io.NopCloser(&body)
+	if refusal.ContentLength > int64(body.Len()) {
+		refusal.ContentLength = int64(body.Len())
+		refusal.Header.Del("Content-Length")
+	}
+	return &refusal, nil
 }
 
 func isSuspendedState(state string) bool {

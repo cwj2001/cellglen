@@ -58,6 +58,11 @@ type sandboxGateway struct {
 	wakeBaseCtx      context.Context
 	prewarms         prewarmTracker
 	writeGuard       *WriteGuard
+	idempotency      idempotencyStore
+
+	rewindTransportsMu     sync.Mutex
+	rewindTransports       map[string]*rewindNodeTransport
+	rewindTransportsClosed bool
 }
 type Server struct {
 	*sandboxGateway
@@ -69,14 +74,14 @@ type Server struct {
 	policyDone        chan struct{}
 	failover          *NodeFailoverController
 	failoverDone      chan struct{}
+	failoverLeases    io.Closer
 	handler           http.Handler
 	closeOnce         sync.Once
 	diagnosticSlots   chan struct{}
 	volumes           *volumeAPI
 }
 
-func New(ctx context.Context, cfg Config) (*Server, error) {
-	var err error
+func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	cfg, err = NormalizeConfigFields(cfg)
 	if err != nil {
 		return nil, err
@@ -94,12 +99,6 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		s.writeGuard, err = NewWriteGuard(*cfg.WriteGuard)
 		if err != nil {
 			return nil, fmt.Errorf("writeGuard: %w", err)
-		}
-	}
-	if cfg.NodeFailover != nil {
-		s.failover, err = s.newNodeFailover(*cfg.NodeFailover)
-		if err != nil {
-			return nil, err
 		}
 	}
 	s.initDataHandler()
@@ -122,16 +121,28 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if err != nil {
+			if s.failoverLeases != nil {
+				_ = s.failoverLeases.Close()
+			}
+			_ = s.policy.Close()
+		}
+	}()
+	if cfg.NodeFailover != nil {
+		s.failover, err = s.newNodeFailover(ctx, *cfg.NodeFailover)
+		if err != nil {
+			return nil, err
+		}
+	}
 	s.templateMetadata = s.policy.db
 	if cfg.TemplateBuild == nil || !cfg.TemplateBuild.Enabled {
 		if _, err := s.listManagedTemplates(ctx); err != nil {
-			s.policy.Close()
 			return nil, fmt.Errorf("read managed templates: %w", err)
 		}
 	}
 	s.secrets, err = openSecretVault(ctx, cfg)
 	if err != nil {
-		s.policy.Close()
 		return nil, err
 	}
 	if s.volumes, err = openVolumes(ctx, &cfg); err == nil {
@@ -146,7 +157,6 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 			_ = s.volumes.store.Close()
 		}
 		_ = s.secrets.Close()
-		s.policy.Close()
 		return nil, err
 	}
 	loopCtx, cancel := context.WithCancel(ctx)
@@ -161,7 +171,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
-	create := s.writeAPI(s.create)
+	create := s.writeAPI(s.withCreateIdempotency(s.create))
 	mux.HandleFunc("POST /v2/sandboxes", create)
 	mux.HandleFunc("POST /sandboxes", create)
 	mux.HandleFunc("POST /v1/create-intents", s.writeAPI(s.postCreateIntent))
@@ -235,9 +245,13 @@ func (s *Server) Close() error {
 		if s.failoverDone != nil {
 			<-s.failoverDone
 		}
+		if s.failoverLeases != nil {
+			err = s.failoverLeases.Close()
+		}
+		s.closeRewindTransports()
 		s.prewarms.close()
 		if s.templateBuilds != nil {
-			err = s.templateBuilds.Close()
+			err = errors.Join(err, s.templateBuilds.Close())
 		}
 		<-s.observeDone
 		if s.policyDone != nil {

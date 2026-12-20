@@ -1,13 +1,18 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,6 +66,9 @@ func TestRewindProxy(t *testing.T) {
 	ca := newControllerCA(t)
 	controller := ca.identity(t, "controller")
 	node := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Proto != "HTTP/2.0" {
+			t.Errorf("node request negotiated %s", r.Proto)
+		}
 		if !verifiedRole(r, "controller") || r.Header.Get(nodeagent.HeaderNodeID) != info.Owner.NodeID || r.Header.Get(nodeagent.HeaderIncarnation) != info.Owner.Incarnation || r.Header.Get(nodeagent.HeaderClusterID) != cluster || r.Header.Get(nodeagent.HeaderGeneration) != "1" {
 			t.Error("missing owner or controller identity")
 		}
@@ -97,6 +105,13 @@ func TestRewindProxy(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
+	var connections atomic.Int32
+	node.EnableHTTP2 = true
+	node.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
 	node.TLS, err = nodeagent.ServerTLS(ca.identity(t, info.Owner.NodeID))
 	if err != nil {
 		t.Fatal(err)
@@ -106,6 +121,7 @@ func TestRewindProxy(t *testing.T) {
 	cfg := Config{ClusterID: cluster, TLS: &controller, ControllerIdentity: "controller", ManagementBodyTimeoutSeconds: 2}
 	cfg.Worker.OperationTimeoutSeconds = 3
 	app := &Server{sandboxGateway: &sandboxGateway{cfg: cfg, router: newExecutionRouter(time.Minute), apiKeyHash: sha256.Sum256([]byte(key))}}
+	defer app.closeRewindTransports()
 	if err := app.router.install(&executionNode{config: core.NodeConfig{ID: info.Owner.NodeID, Address: node.URL}, info: info, service: svc}); err != nil {
 		t.Fatal(err)
 	}
@@ -129,5 +145,117 @@ func TestRewindProxy(t *testing.T) {
 	rewindAPITestJSON(t, got, fmt.Sprintf(`{"sandboxID":%q,"step":"build","generation":5,"previousGeneration":4,"restoredAt":"2026-01-02T03:04:05Z","identityPreserved":true,"templateID":"base","envdPort":49983,"leaseDeadline":%q}`, id, inst.ExpiresAt.Format(time.RFC3339Nano)))
 	for name, status := range map[string]int{"bad": 400, "missing": 404, "busy": 409, "outage": 503, "changed": 503} {
 		call(key, "POST", id+"/rewind", fmt.Sprintf(`{"step":%q}`, name), status)
+	}
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Go(func() {
+			r := httptest.NewRequest("GET", "/v2/sandboxes/"+id+"/checkpoints/steps", nil)
+			r.Header.Set("X-API-KEY", key)
+			w := httptest.NewRecorder()
+			srv.Config.Handler.ServeHTTP(w, r)
+			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "ref-3") {
+				t.Errorf("concurrent list: %d %s", w.Code, w.Body)
+			}
+		})
+	}
+	wg.Wait()
+	if got := connections.Load(); got != 1 {
+		t.Fatalf("sequential and concurrent rewind requests opened %d TLS connections", got)
+	}
+
+	// The replacement has a trusted issuer and valid IP SAN, but the wrong role.
+	wrong := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("request reached the wrong node")
+		io.WriteString(w, list)
+	}))
+	wrong.TLS, err = nodeagent.ServerTLS(ca.identity(t, "other-node"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong.StartTLS()
+	defer wrong.Close()
+	if err := app.router.install(&executionNode{config: core.NodeConfig{ID: info.Owner.NodeID, Address: wrong.URL}, info: info, service: svc}); err != nil {
+		t.Fatal(err)
+	}
+	call(key, "GET", id+"/checkpoints/steps", "", 503)
+}
+
+func TestRewindProxyRouteLifetime(t *testing.T) {
+	ca := newControllerCA(t)
+	controller := ca.identity(t, "controller")
+	var connections atomic.Int32
+	closed := make(chan struct{}, 10)
+	// HTTP/1.1 requires draining the error payload before it can reuse a socket.
+	node := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/rewind") {
+			http.Error(w, "step unavailable", http.StatusConflict)
+			return
+		}
+		io.WriteString(w, `{"sandboxID":"sb","generation":3,"steps":[]}`)
+	}))
+	node.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateNew:
+			connections.Add(1)
+		case http.StateClosed:
+			closed <- struct{}{}
+		}
+	}
+	var err error
+	node.TLS, err = nodeagent.ServerTLS(ca.identity(t, "node"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	node.StartTLS()
+	defer node.Close()
+	g := &sandboxGateway{cfg: Config{TLS: &controller, ControllerIdentity: "controller"}}
+	g.cfg.Worker.OperationTimeoutSeconds = 3
+	defer g.closeRewindTransports()
+	n := &executionNode{config: core.NodeConfig{Address: node.URL}}
+	n.info.Owner = core.ExecutionOwner{NodeID: "node", Incarnation: "one", Generation: 1}
+	n.routeCtx, n.revokeRoute = context.WithCancel(t.Context())
+	defer n.revokeRoute()
+	p := &rewindProxy{gateway: g, node: n, ctx: t.Context()}
+	list := func(want int32) {
+		t.Helper()
+		_, generation, err := p.ListStepsWithGeneration("sb")
+		if err != nil || generation != 3 || connections.Load() != want {
+			t.Fatalf("list: generation=%d connections=%d want=%d err=%v", generation, connections.Load(), want, err)
+		}
+	}
+	list(1)
+	for range 2 {
+		_, err := p.Rewind(t.Context(), nodeagent.RewindRequest{Identity: nodeagent.SandboxIdentity{SandboxID: "sb"}, Step: "busy"})
+		if !errors.Is(err, nodeagent.ErrStepExists) {
+			t.Fatal(err)
+		}
+	}
+	list(1)
+	n.info.Owner.Incarnation = "two"
+	list(2)
+	awaitObserverEvent(t, closed)
+	n.config.Address += "/"
+	list(3)
+	awaitObserverEvent(t, closed)
+	p.node = &executionNode{info: n.info, config: n.config, routeCtx: n.routeCtx}
+	list(4)
+	awaitObserverEvent(t, closed)
+	route, revoke := context.WithCancel(t.Context())
+	p.node.routeCtx = route
+	list(5)
+	awaitObserverEvent(t, closed)
+	n.revokeRoute() // An obsolete callback must not close the replacement.
+	list(5)
+	revoke()
+	awaitObserverEvent(t, closed)
+	if _, _, err := p.ListStepsWithGeneration("sb"); !errors.Is(err, nodeagent.ErrRewindBackendUnavailable) {
+		t.Fatalf("revoked route: %v", err)
+	}
+	p.node.routeCtx = nil
+	list(6)
+	g.closeRewindTransports()
+	awaitObserverEvent(t, closed)
+	if _, _, err := p.ListStepsWithGeneration("sb"); !errors.Is(err, nodeagent.ErrRewindBackendUnavailable) {
+		t.Fatalf("closed gateway: %v", err)
 	}
 }

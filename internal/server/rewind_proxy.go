@@ -76,24 +76,94 @@ func (p *rewindProxy) AuthorizeSandbox(r *http.Request, id string) (nodeagent.Sa
 	return nodeagent.SandboxIdentity{SandboxID: id, AccessToken: i.AccessToken, EnvdPort: core.EnvdPort, TemplateID: i.TemplateID, LeaseDeadline: i.ExpiresAt}, nil
 }
 
-// The command client exposes neither an arbitrary HTTP method nor its private
-// transport. Use the same pinned mTLS role and execution headers, no redirects.
-func (p *rewindProxy) call(ctx context.Context, id, action string, body any, want int, out any) error {
-	n, cfg := p.node, &p.gateway.cfg
-	if n.config.Address == "" || cfg.TLS == nil {
-		return nodeagent.ErrRewindBackendUnavailable
+// The pool, execution headers and TLS pin all belong to one route snapshot.
+type rewindNodeTransport struct {
+	node      *executionNode
+	address   string
+	owner     core.ExecutionOwner
+	routeCtx  context.Context
+	transport *http.Transport
+	stop      func() bool
+}
+
+func (e *rewindNodeTransport) close() {
+	if e.stop != nil {
+		e.stop()
 	}
-	tc, err := nodeagent.ClientTLS(*cfg.TLS, cfg.ControllerIdentity)
+	e.transport.CloseIdleConnections()
+}
+
+func (s *sandboxGateway) rewindTransport(n *executionNode) (*rewindNodeTransport, error) {
+	s.rewindTransportsMu.Lock()
+	defer s.rewindTransportsMu.Unlock()
+	owner, address, route := n.info.Owner, n.config.Address, n.routeCtx
+	if s.rewindTransportsClosed || route != nil && route.Err() != nil {
+		return nil, nodeagent.ErrRewindBackendUnavailable
+	}
+	if old := s.rewindTransports[owner.NodeID]; old != nil {
+		if old.node == n && old.address == address && old.owner == owner && old.routeCtx == route {
+			return old, nil
+		}
+		delete(s.rewindTransports, owner.NodeID)
+		old.close()
+	}
+	if address == "" || s.cfg.TLS == nil {
+		return nil, nodeagent.ErrRewindBackendUnavailable
+	}
+	tc, err := nodeagent.ClientTLS(*s.cfg.TLS, s.cfg.ControllerIdentity)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	owner := n.info.Owner
 	tc.VerifyConnection = func(state tls.ConnectionState) error {
-		if len(state.VerifiedChains) == 0 || state.PeerCertificates[0].Subject.CommonName != owner.NodeID {
+		if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 || state.PeerCertificates[0].Subject.CommonName != owner.NodeID {
 			return nodeagent.ErrRewindBackendUnavailable
 		}
 		return nil
 	}
+	e := &rewindNodeTransport{
+		node: n, address: address, owner: owner, routeCtx: route,
+		transport: &http.Transport{
+			TLSClientConfig: tc, ForceAttemptHTTP2: true,
+			MaxIdleConns: 16, MaxIdleConnsPerHost: 8,
+			IdleConnTimeout: 30 * time.Second, TLSHandshakeTimeout: 10 * time.Second,
+		},
+	}
+	if route != nil {
+		e.stop = context.AfterFunc(route, func() {
+			s.rewindTransportsMu.Lock()
+			defer s.rewindTransportsMu.Unlock()
+			if s.rewindTransports[owner.NodeID] == e {
+				delete(s.rewindTransports, owner.NodeID)
+				e.transport.CloseIdleConnections()
+			}
+		})
+	}
+	if s.rewindTransports == nil {
+		s.rewindTransports = make(map[string]*rewindNodeTransport)
+	}
+	s.rewindTransports[owner.NodeID] = e
+	return e, nil
+}
+
+func (s *sandboxGateway) closeRewindTransports() {
+	s.rewindTransportsMu.Lock()
+	s.rewindTransportsClosed = true
+	entries := s.rewindTransports
+	s.rewindTransports = nil
+	s.rewindTransportsMu.Unlock()
+	for _, e := range entries {
+		e.close()
+	}
+}
+
+// The command client exposes neither an arbitrary HTTP method nor its private
+// transport. Use the same pinned mTLS role and execution headers, no redirects.
+func (p *rewindProxy) call(ctx context.Context, id, action string, body any, want int, out any) error {
+	e, err := p.gateway.rewindTransport(p.node)
+	if err != nil {
+		return err
+	}
+	owner, cfg := e.owner, &p.gateway.cfg
 	method := http.MethodGet
 	var reader io.Reader
 	if body != nil {
@@ -106,7 +176,7 @@ func (p *rewindProxy) call(ctx context.Context, id, action string, body any, wan
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.Worker.OperationTimeoutSeconds)*time.Second)
 	defer cancel()
-	endpoint := strings.TrimSuffix(n.config.Address, "/") + "/v1/sandboxes/" + id + "/" + action
+	endpoint := strings.TrimSuffix(e.address, "/") + "/v1/sandboxes/" + id + "/" + action
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
 	if err != nil {
 		return err
@@ -118,12 +188,17 @@ func (p *rewindProxy) call(ctx context.Context, id, action string, body any, wan
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	transport := &http.Transport{TLSClientConfig: tc, DisableKeepAlives: true}
-	resp, err := transport.RoundTrip(req)
+	if e.routeCtx != nil && e.routeCtx.Err() != nil {
+		return nodeagent.ErrRewindBackendUnavailable
+	}
+	resp, err := e.transport.RoundTrip(req)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
+	}()
 	switch resp.StatusCode {
 	case 400:
 		return nodeagent.ErrInvalidStepName
