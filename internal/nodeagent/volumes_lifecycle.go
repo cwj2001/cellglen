@@ -4,17 +4,24 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"time"
 
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/volumes"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 type VolumeNodeConfig struct {
-	MaxTotalBytes int64 `json:"maxTotalBytes,omitempty"`
+	MaxTotalBytes int64  `json:"maxTotalBytes,omitempty"`
+	ObjectPrefix  string `json:"objectPrefix,omitempty"`
 	// Manager is a caller-owned catalog and driver for embedded operation.
 	Manager *volumes.Manager `json:"-"`
+	// Store and ObjectClient are caller-owned alternatives to node-local storage.
+	Store        volumes.Store        `json:"-"`
+	ObjectClient volumes.ObjectClient `json:"-"`
 }
 
 type volumeBinding struct {
@@ -33,15 +40,30 @@ func (a *Agent) openVolumeManager(ctx context.Context, cfg VolumeNodeConfig) err
 		return nil
 	}
 	root := filepath.Join(a.cfg.StateDir, "volume-data")
-	driver, err := volumes.NewLocalDriver(volumes.LocalDriverConfig{RootDir: root, MaxTotalBytes: cfg.MaxTotalBytes})
+	var driver volumes.Driver
+	var err error
+	if cfg.ObjectClient != nil {
+		if err := protectedDir(root); err != nil {
+			return err
+		}
+		driver, err = volumes.NewObjectStoreDriver(volumes.ObjectStoreDriverConfig{
+			Client: cfg.ObjectClient, Prefix: cfg.ObjectPrefix, ScratchDir: root,
+		})
+	} else {
+		driver, err = volumes.NewLocalDriver(volumes.LocalDriverConfig{RootDir: root, MaxTotalBytes: cfg.MaxTotalBytes})
+	}
 	if err != nil {
 		return err
 	}
-	a.volumeStore, err = volumes.OpenSQLiteStore(ctx, filepath.Join(root, "volumes.sqlite"))
-	if err != nil {
-		return err
+	store := cfg.Store
+	if store == nil {
+		a.volumeStore, err = volumes.OpenSQLiteStore(ctx, filepath.Join(root, "volumes.sqlite"))
+		if err != nil {
+			return err
+		}
+		store = a.volumeStore
 	}
-	a.volumeMgr, err = volumes.NewManager(volumes.ManagerConfig{Store: a.volumeStore, Driver: driver})
+	a.volumeMgr, err = volumes.NewManager(volumes.ManagerConfig{Store: store, Driver: driver})
 	return err
 }
 
@@ -67,8 +89,8 @@ func (a *Agent) volumeStageDir(id string) string {
 	return filepath.Join(a.cfg.StateDir, "staged-volumes", id)
 }
 
-// recoverVolumes runs before serving or reconciling operations. The SQLite
-// leases identify both the original drive order and the exact staged files.
+// recoverVolumes runs before serving or reconciling operations. The leases
+// identify both the original drive order and the exact staged files.
 func (a *Agent) recoverVolumes(ctx context.Context) error {
 	manager := a.volumeMgr
 	if manager == nil {
@@ -196,14 +218,51 @@ func (a *Agent) AttachSandboxVolumes(ctx context.Context, id string, specs []Vol
 }
 
 func (set *sandboxVolumes) drives() []worker.FCVolumeDrive {
-	drives := make([]worker.FCVolumeDrive, len(set.bindings))
-	for n, b := range set.bindings {
-		drives[n] = worker.FCVolumeDrive{
+	drives := make([]worker.FCVolumeDrive, 0, len(set.bindings))
+	for _, b := range set.bindings {
+		if b.staged == nil { // Hibernation retains the lease, not the working image.
+			continue
+		}
+		drives = append(drives, worker.FCVolumeDrive{
 			VolumeID: b.VolumeID, MountPath: b.MountPath, ReadOnly: b.ReadOnly,
 			HostPath: b.staged.HostPath, SizeBytes: b.staged.SizeBytes, FenceToken: b.FenceToken,
-		}
+		})
 	}
 	return drives
+}
+
+type guestVolumeQuiescer interface {
+	SyncGuestVolumeDrives(context.Context, core.Instance, []worker.FCVolumeDrive) error
+	UnmountGuestVolumeDrives(context.Context, core.Instance, []worker.FCVolumeDrive) error
+}
+
+// quiesceSandboxVolumes best-effort flushes (and, if unmount, unmounts) the
+// guest's attached volumes before the guest is stopped.
+func (a *Agent) quiesceSandboxVolumes(ctx context.Context, i core.Instance, unmount bool) {
+	q, ok := a.engine.(guestVolumeQuiescer)
+	if !ok {
+		return
+	}
+	var drives []worker.FCVolumeDrive
+	unlock := a.sandboxLocks.RLock(i.ID)
+	if set := a.shard(i.ID).volumes[i.ID]; set != nil {
+		drives = set.drives()
+	}
+	unlock()
+	if len(drives) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var err error
+	if unmount {
+		err = q.UnmountGuestVolumeDrives(ctx, i, drives)
+	} else {
+		err = q.SyncGuestVolumeDrives(ctx, i, drives)
+	}
+	if err != nil {
+		slog.WarnContext(ctx, "guest volume quiesce failed", "sandboxID", i.ID, "unmount", unmount, "error", err)
+	}
 }
 
 // release runs only after I/O has stopped. A partially completed metadata

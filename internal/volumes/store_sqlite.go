@@ -1,23 +1,18 @@
 package volumes
 
 import (
-	"cmp"
 	"context"
 	"database/sql"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
-	"time"
 
-	"github.com/mattn/go-sqlite3"
+	_ "github.com/mattn/go-sqlite3"
 )
 
-type SQLiteStore struct{ db *sql.DB }
+type SQLiteStore struct{ sqlStore }
 
 var _ Store = (*SQLiteStore)(nil)
 
@@ -78,7 +73,7 @@ func OpenSQLiteStore(ctx context.Context, path string) (*SQLiteStore, error) {
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	s := &SQLiteStore{db: db}
+	s := &SQLiteStore{sqlStore{db: db, catalog: "volumes"}}
 	if err := s.init(ctx); err != nil {
 		db.Close()
 		return nil, err
@@ -89,8 +84,6 @@ func OpenSQLiteStore(ctx context.Context, path string) (*SQLiteStore, error) {
 func NewSQLiteStore(path string) (*SQLiteStore, error) {
 	return OpenSQLiteStore(context.Background(), path)
 }
-
-func (s *SQLiteStore) Close() error { return s.db.Close() }
 
 func (s *SQLiteStore) init(ctx context.Context) error {
 	for pragma, want := range map[string]string{"foreign_keys": "1", "synchronous": "2", "journal_mode": "wal"} {
@@ -115,236 +108,4 @@ func (s *SQLiteStore) init(ctx context.Context) error {
 		}
 		return nil
 	})
-}
-
-// _txlock=immediate takes the write reservation before any reads, including
-// checks which depend on the absence of a row (writer exclusion and deletion).
-func (s *SQLiteStore) write(ctx context.Context, fn func(*sql.Tx) error) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := fn(tx); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-const volumeColumns = `id,name,state,size_mib,filesystem,mount_path,labels_json,created_at_ns,updated_at_ns,revision,fence_token`
-
-type scanner interface{ Scan(...any) error }
-
-func scanVolume(row scanner) (Volume, error) {
-	var v Volume
-	var labels []byte
-	var created, updated int64
-	err := row.Scan(&v.ID, &v.Name, &v.State, &v.SizeMiB, &v.Filesystem, &v.MountPath, &labels, &created, &updated, &v.Revision, &v.FenceToken)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Volume{}, ErrNotFound
-	}
-	if err != nil {
-		return Volume{}, err
-	}
-	if err := json.Unmarshal(labels, &v.Labels); err != nil {
-		return Volume{}, fmt.Errorf("%w: labels: %v", ErrCorrupt, err)
-	}
-	v.CreatedAt, v.UpdatedAt = fromNS(created), fromNS(updated)
-	return v, nil
-}
-
-func fromNS(ns int64) time.Time { return time.Unix(0, ns).UTC() }
-
-func (s *SQLiteStore) CreateVolume(ctx context.Context, v Volume) (Volume, error) {
-	if err := ValidateVolumeID(v.ID); err != nil {
-		return Volume{}, err
-	}
-	if err := ValidateVolumeSpec(VolumeSpec{ID: v.ID, Name: v.Name, SizeMiB: v.SizeMiB, Filesystem: v.Filesystem, MountPath: v.MountPath, Labels: v.Labels}); err != nil {
-		return Volume{}, err
-	}
-	v.Filesystem = cmp.Or(v.Filesystem, FilesystemExt4)
-	v.MountPath = cmp.Or(v.MountPath, DefaultMountPath)
-	v.State, v.Revision, v.FenceToken = VolumeStateAvailable, 1, 0
-	if v.CreatedAt.IsZero() {
-		v.CreatedAt = time.Now()
-	}
-	v.CreatedAt = v.CreatedAt.UTC()
-	v.UpdatedAt = v.CreatedAt
-	labels, err := json.Marshal(v.Labels)
-	if err != nil {
-		return Volume{}, err
-	}
-	err = s.write(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO volumes (`+volumeColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-			v.ID, v.Name, v.State, v.SizeMiB, v.Filesystem, v.MountPath, string(labels), v.CreatedAt.UnixNano(), v.UpdatedAt.UnixNano(), v.Revision, v.FenceToken)
-		var e sqlite3.Error
-		if errors.As(err, &e) && (e.ExtendedCode == sqlite3.ErrConstraintUnique || e.ExtendedCode == sqlite3.ErrConstraintPrimaryKey) {
-			return ErrAlreadyExists
-		}
-		if err != nil {
-			return err
-		}
-		for k, value := range v.Labels {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO volume_labels(volume_id,label_key,label_value) VALUES(?,?,?)`, v.ID, k, value); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return Volume{}, err
-	}
-	return v, nil
-}
-
-const selectVolume = `SELECT ` + volumeColumns + ` FROM volumes WHERE id=?`
-
-func (s *SQLiteStore) GetVolume(ctx context.Context, id string) (Volume, error) {
-	if err := ValidateVolumeID(id); err != nil {
-		return Volume{}, err
-	}
-	return scanVolume(s.db.QueryRowContext(ctx, selectVolume, id))
-}
-
-func (s *SQLiteStore) GetVolumeByName(ctx context.Context, name string) (Volume, error) {
-	if err := ValidateVolumeName(name); err != nil {
-		return Volume{}, err
-	}
-	return scanVolume(s.db.QueryRowContext(ctx, `SELECT `+volumeColumns+` FROM volumes WHERE name=?`, name))
-}
-
-type volumeCursor struct {
-	Created int64
-	ID      string
-}
-
-func (s *SQLiteStore) ListVolumes(ctx context.Context, opts ListOptions) (ListResult, error) {
-	if opts.Limit < 0 || opts.Limit > 500 || (opts.State != "" && !validState(opts.State)) {
-		return ListResult{}, invalid("list options")
-	}
-	if err := ValidateLabels(opts.Labels); err != nil {
-		return ListResult{}, err
-	}
-	limit := cmp.Or(opts.Limit, 50)
-	var q strings.Builder
-	q.WriteString(`SELECT ` + volumeColumns + ` FROM volumes WHERE 1`)
-	var args []any
-	if opts.Cursor != "" {
-		var c volumeCursor
-		if len(opts.Cursor) > 512 {
-			return ListResult{}, invalid("cursor")
-		}
-		data, err := base64.RawURLEncoding.Strict().DecodeString(opts.Cursor)
-		if err != nil || json.Unmarshal(data, &c) != nil || ValidateVolumeID(c.ID) != nil {
-			return ListResult{}, invalid("cursor")
-		}
-		q.WriteString(` AND (created_at_ns,id) > (?,?)`)
-		args = append(args, c.Created, c.ID)
-	}
-	if opts.State != "" {
-		q.WriteString(` AND state=?`)
-		args = append(args, opts.State)
-	}
-	for k, v := range opts.Labels {
-		q.WriteString(` AND id IN (SELECT volume_id FROM volume_labels WHERE label_key=? AND label_value=?)`)
-		args = append(args, k, v)
-	}
-	q.WriteString(` ORDER BY created_at_ns,id LIMIT ?`)
-	rows, err := s.db.QueryContext(ctx, q.String(), append(args, limit+1)...)
-	if err != nil {
-		return ListResult{}, err
-	}
-	defer rows.Close()
-	result := ListResult{Volumes: []Volume{}}
-	for rows.Next() {
-		if len(result.Volumes) == limit {
-			last := result.Volumes[limit-1]
-			data, _ := json.Marshal(volumeCursor{last.CreatedAt.UnixNano(), last.ID})
-			result.NextCursor = base64.RawURLEncoding.EncodeToString(data)
-			break
-		}
-		v, err := scanVolume(rows)
-		if err != nil {
-			return ListResult{}, err
-		}
-		result.Volumes = append(result.Volumes, v)
-	}
-	return result, rows.Err()
-}
-
-func loadVolume(ctx context.Context, tx *sql.Tx, id string, expected uint64) (Volume, error) {
-	v, err := scanVolume(tx.QueryRowContext(ctx, selectVolume, id))
-	if err == nil && expected != 0 && v.Revision != expected {
-		return Volume{}, ErrRevisionConflict
-	}
-	return v, err
-}
-
-func saveVolume(ctx context.Context, tx *sql.Tx, v *Volume, now time.Time) error {
-	res, err := tx.ExecContext(ctx, `UPDATE volumes SET state=?,fence_token=?,updated_at_ns=?,revision=? WHERE id=? AND revision=?`,
-		v.State, v.FenceToken, now.UnixNano(), v.Revision+1, v.ID, v.Revision)
-	if err != nil {
-		return err
-	}
-	if n, err := res.RowsAffected(); err != nil {
-		return err
-	} else if n != 1 {
-		return ErrRevisionConflict
-	}
-	v.Revision++
-	v.UpdatedAt = now.UTC()
-	return nil
-}
-
-func hasAttachments(ctx context.Context, tx *sql.Tx, id string) (bool, error) {
-	var exists bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM volume_attachments WHERE volume_id=?)`, id).Scan(&exists)
-	return exists, err
-}
-
-func (s *SQLiteStore) changeIdle(ctx context.Context, id string, expected uint64, fn func(*sql.Tx, *Volume) error) (Volume, error) {
-	if err := ValidateVolumeID(id); err != nil {
-		return Volume{}, err
-	}
-	var v Volume
-	err := s.write(ctx, func(tx *sql.Tx) error {
-		var err error
-		v, err = loadVolume(ctx, tx, id, expected)
-		if err != nil {
-			return err
-		}
-		used, err := hasAttachments(ctx, tx, id)
-		if err != nil {
-			return err
-		}
-		if used || v.State == VolumeStateAttached {
-			return ErrVolumeInUse
-		}
-		return fn(tx, &v)
-	})
-	if err != nil {
-		return Volume{}, err
-	}
-	return v, nil
-}
-
-func (s *SQLiteStore) UpdateVolumeState(ctx context.Context, id string, state VolumeState, expected uint64, now time.Time) (Volume, error) {
-	if !validState(state) || state == VolumeStateAttached {
-		return Volume{}, ErrUnsupportedState
-	}
-	return s.changeIdle(ctx, id, expected, func(tx *sql.Tx, v *Volume) error {
-		if v.State == VolumeStateDeleting && state != VolumeStateDeleting {
-			return ErrUnsupportedState
-		}
-		v.State = state
-		return saveVolume(ctx, tx, v, now)
-	})
-}
-
-func (s *SQLiteStore) DeleteVolume(ctx context.Context, id string, expected uint64) error {
-	_, err := s.changeIdle(ctx, id, expected, func(tx *sql.Tx, v *Volume) error {
-		_, err := tx.ExecContext(ctx, `DELETE FROM volumes WHERE id=? AND revision=?`, id, v.Revision)
-		return err
-	})
-	return err
 }

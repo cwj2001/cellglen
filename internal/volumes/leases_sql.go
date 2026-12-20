@@ -9,7 +9,7 @@ import (
 )
 
 const attachmentColumns = `volume_id,sandbox_id,node_id,mount_path,read_only,fence_token,state,lease_expires_at_ns,created_at_ns,updated_at_ns`
-const selectAttachment = `SELECT ` + attachmentColumns + ` FROM volume_attachments WHERE volume_id=? AND sandbox_id=?`
+const selectAttachment = `SELECT ` + attachmentColumns + ` FROM volume_attachments WHERE volume_id=$1 AND sandbox_id=$2`
 
 func scanAttachment(row scanner) (Attachment, error) {
 	var a Attachment
@@ -25,7 +25,7 @@ func scanAttachment(row scanner) (Attachment, error) {
 	return a, nil
 }
 
-func (s *SQLiteStore) GetAttachment(ctx context.Context, id, sandbox string) (Attachment, error) {
+func (s *sqlStore) GetAttachment(ctx context.Context, id, sandbox string) (Attachment, error) {
 	if err := validateBinding(id, sandbox); err != nil {
 		return Attachment{}, err
 	}
@@ -45,11 +45,11 @@ func collectAttachments(rows *sql.Rows) ([]Attachment, error) {
 	return result, rows.Err()
 }
 
-func (s *SQLiteStore) ListAttachments(ctx context.Context, id string) ([]Attachment, error) {
+func (s *sqlStore) ListAttachments(ctx context.Context, id string) ([]Attachment, error) {
 	if err := ValidateVolumeID(id); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+attachmentColumns+` FROM volume_attachments WHERE volume_id=? ORDER BY sandbox_id`, id)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+attachmentColumns+` FROM volume_attachments WHERE volume_id=$1 ORDER BY sandbox_id`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -58,18 +58,18 @@ func (s *SQLiteStore) ListAttachments(ctx context.Context, id string) ([]Attachm
 
 // ListNodeAttachments returns each sandbox's bindings in insertion order,
 // which is also its drive order. Lease changes update rows in place.
-func (s *SQLiteStore) ListNodeAttachments(ctx context.Context, nodeID string) ([]Attachment, error) {
+func (s *sqlStore) ListNodeAttachments(ctx context.Context, nodeID string) ([]Attachment, error) {
 	if err := ValidateNodeID(nodeID); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+attachmentColumns+` FROM volume_attachments WHERE node_id=? ORDER BY sandbox_id,rowid`, nodeID)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+attachmentColumns+` FROM volume_attachments WHERE node_id=$1 ORDER BY sandbox_id,rowid`, nodeID)
 	if err != nil {
 		return nil, err
 	}
 	return collectAttachments(rows)
 }
 
-func (s *SQLiteStore) AttachVolume(ctx context.Context, spec AttachSpec, now time.Time) (Volume, Attachment, error) {
+func (s *sqlStore) AttachVolume(ctx context.Context, spec AttachSpec, now time.Time) (Volume, Attachment, error) {
 	if err := ValidateAttachSpec(spec); err != nil {
 		return Volume{}, Attachment{}, err
 	}
@@ -78,7 +78,7 @@ func (s *SQLiteStore) AttachVolume(ctx context.Context, spec AttachSpec, now tim
 	now = now.UTC()
 	err := s.write(ctx, func(tx *sql.Tx) error {
 		var err error
-		v, err = loadVolume(ctx, tx, spec.VolumeID, spec.ExpectedRevision)
+		v, err = s.loadVolume(ctx, tx, spec.VolumeID, spec.ExpectedRevision)
 		if err != nil {
 			return err
 		}
@@ -87,12 +87,18 @@ func (s *SQLiteStore) AttachVolume(ctx context.Context, spec AttachSpec, now tim
 		}
 		var busy bool
 		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM volume_attachments
- WHERE volume_id=? AND (read_only=0 OR ?=0 OR sandbox_id=?))`, v.ID, spec.ReadOnly, spec.SandboxID).Scan(&busy)
+ WHERE volume_id=$1 AND (NOT read_only OR NOT $2 OR sandbox_id=$3))`, v.ID, spec.ReadOnly, spec.SandboxID).Scan(&busy)
 		if err != nil {
 			return err
 		}
 		if busy {
 			return ErrVolumeBusy
+		}
+		if s.postgres && v.FenceToken == 0 {
+			err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT fence_token FROM volume_fence WHERE volume_id=$1),0)`, v.ID).Scan(&v.FenceToken)
+			if err != nil {
+				return err
+			}
 		}
 		v.FenceToken++
 		v.State = VolumeStateAttached
@@ -101,12 +107,12 @@ func (s *SQLiteStore) AttachVolume(ctx context.Context, spec AttachSpec, now tim
 			ReadOnly: spec.ReadOnly, FenceToken: v.FenceToken, State: AttachmentStateAttaching,
 			LeaseExpiresAt: now.Add(cmp.Or(spec.LeaseTTL, DefaultLeaseTTL)), CreatedAt: now, UpdatedAt: now,
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO volume_attachments (`+attachmentColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		_, err = tx.ExecContext(ctx, `INSERT INTO volume_attachments (`+attachmentColumns+`) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
 			a.VolumeID, a.SandboxID, a.NodeID, a.MountPath, a.ReadOnly, a.FenceToken, a.State, a.LeaseExpiresAt.UnixNano(), now.UnixNano(), now.UnixNano())
 		if err != nil {
 			return err
 		}
-		return saveVolume(ctx, tx, &v, now)
+		return s.saveVolume(ctx, tx, &v, now)
 	})
 	if err != nil {
 		return Volume{}, Attachment{}, err
@@ -116,7 +122,7 @@ func (s *SQLiteStore) AttachVolume(ctx context.Context, spec AttachSpec, now tim
 
 // A missing binding with an older epoch represents a fenced caller, not a
 // failed lookup. Do not compare a live reader with the newest reader's epoch.
-func (s *SQLiteStore) withBinding(ctx context.Context, id, sandbox string, token uint64, fn func(*sql.Tx, *Volume, *Attachment) error) (Volume, Attachment, error) {
+func (s *sqlStore) withBinding(ctx context.Context, id, sandbox string, token uint64, fn func(*sql.Tx, *Volume, *Attachment) error) (Volume, Attachment, error) {
 	if err := validateBinding(id, sandbox); err != nil {
 		return Volume{}, Attachment{}, err
 	}
@@ -124,7 +130,7 @@ func (s *SQLiteStore) withBinding(ctx context.Context, id, sandbox string, token
 	var a Attachment
 	err := s.write(ctx, func(tx *sql.Tx) error {
 		var err error
-		v, err = loadVolume(ctx, tx, id, 0)
+		v, err = s.loadVolume(ctx, tx, id, 0)
 		if err != nil {
 			return err
 		}
@@ -148,20 +154,12 @@ func (s *SQLiteStore) withBinding(ctx context.Context, id, sandbox string, token
 
 func saveBinding(ctx context.Context, tx *sql.Tx, a *Attachment, previous uint64, now time.Time) error {
 	a.UpdatedAt = now.UTC()
-	res, err := tx.ExecContext(ctx, `UPDATE volume_attachments SET node_id=?,mount_path=?,fence_token=?,state=?,lease_expires_at_ns=?,updated_at_ns=?
- WHERE volume_id=? AND sandbox_id=? AND fence_token=?`, a.NodeID, a.MountPath, a.FenceToken, a.State, a.LeaseExpiresAt.UnixNano(), now.UnixNano(), a.VolumeID, a.SandboxID, previous)
-	if err != nil {
-		return err
-	}
-	if n, err := res.RowsAffected(); err != nil {
-		return err
-	} else if n != 1 {
-		return ErrStaleFenceToken
-	}
-	return nil
+	res, err := tx.ExecContext(ctx, `UPDATE volume_attachments SET node_id=$1,mount_path=$2,fence_token=$3,state=$4,lease_expires_at_ns=$5,updated_at_ns=$6
+ WHERE volume_id=$7 AND sandbox_id=$8 AND fence_token=$9`, a.NodeID, a.MountPath, a.FenceToken, a.State, a.LeaseExpiresAt.UnixNano(), now.UnixNano(), a.VolumeID, a.SandboxID, previous)
+	return checkOne(res, err, ErrStaleFenceToken)
 }
 
-func (s *SQLiteStore) ConfirmAttach(ctx context.Context, id, sandbox string, token uint64, now time.Time) (Attachment, error) {
+func (s *sqlStore) ConfirmAttach(ctx context.Context, id, sandbox string, token uint64, now time.Time) (Attachment, error) {
 	if token == 0 {
 		return Attachment{}, ErrStaleFenceToken
 	}
@@ -178,7 +176,7 @@ func (s *SQLiteStore) ConfirmAttach(ctx context.Context, id, sandbox string, tok
 	return a, err
 }
 
-func (s *SQLiteStore) RenewLease(ctx context.Context, id, sandbox string, token uint64, expiry, now time.Time) (Attachment, error) {
+func (s *sqlStore) RenewLease(ctx context.Context, id, sandbox string, token uint64, expiry, now time.Time) (Attachment, error) {
 	if token == 0 {
 		return Attachment{}, ErrStaleFenceToken
 	}
@@ -198,7 +196,7 @@ func (s *SQLiteStore) RenewLease(ctx context.Context, id, sandbox string, token 
 	return a, err
 }
 
-func (s *SQLiteStore) PrepareSuspend(ctx context.Context, id, sandbox string, token uint64, now time.Time) (Volume, Attachment, error) {
+func (s *sqlStore) PrepareSuspend(ctx context.Context, id, sandbox string, token uint64, now time.Time) (Volume, Attachment, error) {
 	if token == 0 {
 		return Volume{}, Attachment{}, ErrStaleFenceToken
 	}
@@ -213,11 +211,11 @@ func (s *SQLiteStore) PrepareSuspend(ctx context.Context, id, sandbox string, to
 		if err := saveBinding(ctx, tx, a, token, now); err != nil {
 			return err
 		}
-		return saveVolume(ctx, tx, v, now)
+		return s.saveVolume(ctx, tx, v, now)
 	})
 }
 
-func (s *SQLiteStore) ReattachOnResume(ctx context.Context, spec ReattachSpec, now time.Time) (Volume, Attachment, error) {
+func (s *sqlStore) ReattachOnResume(ctx context.Context, spec ReattachSpec, now time.Time) (Volume, Attachment, error) {
 	if err := ValidateReattachSpec(spec); err != nil {
 		return Volume{}, Attachment{}, err
 	}
@@ -236,11 +234,17 @@ func (s *SQLiteStore) ReattachOnResume(ctx context.Context, spec ReattachSpec, n
 		if err := saveBinding(ctx, tx, a, previous, now); err != nil {
 			return err
 		}
-		return saveVolume(ctx, tx, v, now)
+		return s.saveVolume(ctx, tx, v, now)
 	})
 }
 
-func updateAfterRemoval(ctx context.Context, tx *sql.Tx, v *Volume, now time.Time) error {
+func deleteBinding(ctx context.Context, tx *sql.Tx, a *Attachment) error {
+	res, err := tx.ExecContext(ctx, `DELETE FROM volume_attachments WHERE volume_id=$1 AND sandbox_id=$2 AND fence_token=$3`,
+		a.VolumeID, a.SandboxID, a.FenceToken)
+	return checkOne(res, err, ErrStaleFenceToken)
+}
+
+func (s *sqlStore) updateAfterRemoval(ctx context.Context, tx *sql.Tx, v *Volume, now time.Time) error {
 	used, err := hasAttachments(ctx, tx, v.ID)
 	if err != nil {
 		return err
@@ -248,52 +252,71 @@ func updateAfterRemoval(ctx context.Context, tx *sql.Tx, v *Volume, now time.Tim
 	if !used {
 		v.State = VolumeStateAvailable
 	}
-	return saveVolume(ctx, tx, v, now)
+	return s.saveVolume(ctx, tx, v, now)
 }
 
-func (s *SQLiteStore) DetachVolume(ctx context.Context, id, sandbox string, token uint64, now time.Time) (Volume, error) {
+func (s *sqlStore) DetachVolume(ctx context.Context, id, sandbox string, token uint64, now time.Time) (Volume, error) {
 	if token == 0 {
 		return Volume{}, ErrStaleFenceToken
 	}
-	v, _, err := s.withBinding(ctx, id, sandbox, token, func(tx *sql.Tx, v *Volume, _ *Attachment) error {
-		_, err := tx.ExecContext(ctx, `DELETE FROM volume_attachments WHERE volume_id=? AND sandbox_id=? AND fence_token=?`, id, sandbox, token)
-		if err != nil {
+	v, _, err := s.withBinding(ctx, id, sandbox, token, func(tx *sql.Tx, v *Volume, a *Attachment) error {
+		if err := deleteBinding(ctx, tx, a); err != nil {
 			return err
 		}
-		return updateAfterRemoval(ctx, tx, v, now)
+		return s.updateAfterRemoval(ctx, tx, v, now)
 	})
 	return v, err
 }
 
-func (s *SQLiteStore) ForceEvictExpired(ctx context.Context, now time.Time) ([]EvictedAttachment, error) {
+func (s *sqlStore) ForceEvictExpired(ctx context.Context, now time.Time) ([]EvictedAttachment, error) {
 	var evicted []EvictedAttachment
 	err := s.write(ctx, func(tx *sql.Tx) error {
-		const expired = `lease_expires_at_ns<=? AND state IN ('attaching','attached','detaching')`
-		rows, err := tx.QueryContext(ctx, `SELECT `+attachmentColumns+` FROM volume_attachments WHERE `+expired+` ORDER BY volume_id,sandbox_id`, now.UnixNano())
+		// Lock parents in a stable order, then recheck expiry: a renewal or
+		// suspension may have committed while we waited for the lock.
+		const expired = `lease_expires_at_ns<=$1 AND state IN ('attaching','attached','detaching')`
+		q := `SELECT ` + volumeColumns + ` FROM ` + s.catalog + ` WHERE id IN
+ (SELECT volume_id FROM volume_attachments WHERE ` + expired + `) ORDER BY id`
+		if s.postgres {
+			q += ` FOR UPDATE`
+		}
+		rows, err := tx.QueryContext(ctx, q, now.UnixNano())
 		if err != nil {
 			return err
 		}
-		leases, err := collectAttachments(rows)
-		if err != nil || len(leases) == 0 {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM volume_attachments WHERE `+expired, now.UnixNano()); err != nil {
-			return err
-		}
-		var v Volume
-		for _, a := range leases {
-			// One new epoch per affected volume, even if several readers expired.
-			if v.ID != a.VolumeID {
-				v, err = loadVolume(ctx, tx, a.VolumeID, 0)
-				if err != nil {
-					return err
-				}
-				v.FenceToken++
-				if err := updateAfterRemoval(ctx, tx, &v, now); err != nil {
-					return err
-				}
+		defer rows.Close()
+		var parents []Volume
+		for rows.Next() {
+			v, err := scanVolume(rows)
+			if err != nil {
+				return err
 			}
-			evicted = append(evicted, EvictedAttachment{Attachment: a, NewFenceToken: v.FenceToken})
+			parents = append(parents, v)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, v := range parents {
+			rows, err := tx.QueryContext(ctx, `SELECT `+attachmentColumns+` FROM volume_attachments WHERE `+expired+` AND volume_id=$2 ORDER BY sandbox_id`, now.UnixNano(), v.ID)
+			if err != nil {
+				return err
+			}
+			leases, err := collectAttachments(rows)
+			if err != nil {
+				return err
+			}
+			if len(leases) == 0 {
+				continue
+			}
+			v.FenceToken++
+			for i := range leases {
+				if err := deleteBinding(ctx, tx, &leases[i]); err != nil {
+					return err
+				}
+				evicted = append(evicted, EvictedAttachment{Attachment: leases[i], NewFenceToken: v.FenceToken})
+			}
+			if err := s.updateAfterRemoval(ctx, tx, &v, now); err != nil {
+				return err
+			}
 		}
 		return nil
 	})

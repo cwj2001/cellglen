@@ -1168,6 +1168,9 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 	case "refresh":
 		err = a.engine.SyncCredentials(run, i, storage)
 	case "remove":
+		if phase == "ready" {
+			a.quiesceSandboxVolumes(run, i, true)
+		}
 		err = a.engine.Remove(run, i)
 		if err == nil {
 			a.closeRemoteRangeReader(i.ID)

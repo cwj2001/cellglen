@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/volumes"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
@@ -277,6 +278,57 @@ func (e *nativeStepEngine) RestoreStepInPlace(ctx context.Context, i core.Instan
 	}
 	e.restored = snap.ID
 	return e.ProveSnapshot(ctx, snap)
+}
+
+func TestAgentStepRewindWritableVolumes(t *testing.T) {
+	h, _ := autoPauseHarness(t, 12000, 12003)
+	e := &nativeStepEngine{stateEngine: h.engine}
+	s := startRemoteSuspensionHarness(t, h, e, true)
+	ctx := t.Context()
+	i, err := s.Create(ctx, h.request())
+	mustOK(t, err)
+	a, id := h.agent, rewindIdentity(i)
+	attach := func(bindings ...volumeBinding) {
+		defer a.sandboxLocks.Lock(i.ID)()
+		a.shard(i.ID).volumes = map[string]*sandboxVolumes{i.ID: {bindings: bindings}}
+	}
+	noIntent := func(key string) {
+		t.Helper()
+		var exists bool
+		mustOK(t, a.journal.db.QueryRow("SELECT EXISTS(SELECT 1 FROM authority WHERE key GLOB ?)", key).Scan(&exists))
+		if exists {
+			t.Fatalf("rejected operation left journal entry %q", key)
+		}
+	}
+	ro := volumeBinding{Attachment: volumes.Attachment{ReadOnly: true}, staged: &volumes.StagedVolume{}}
+	rw := volumeBinding{staged: &volumes.StagedVolume{}}
+	req := CaptureStepRequest{Identity: id, Step: "one"}
+	attach(ro, rw)
+	if _, err := a.rewind.CaptureStep(ctx, req); !errors.Is(err, ErrRewindVolumesAttached) || e.captured != "" {
+		t.Fatalf("capture with writable volume: captured=%q err=%v", e.captured, err)
+	}
+	noIntent("step:" + i.ID + ":*")
+
+	attach(ro)
+	step, err := a.rewind.CaptureStep(ctx, req)
+	mustOK(t, err)
+	if e.captured == "" || e.captured != step.Artifact.Meta["snapshotID"] {
+		t.Fatal("read-only volume prevented native capture")
+	}
+	attach(ro, rw)
+	rewind := RewindRequest{Identity: id, Step: step.Name}
+	if _, err := a.rewind.Rewind(ctx, rewind); !errors.Is(err, ErrRewindVolumesAttached) || e.restored != "" {
+		t.Fatalf("rewind with writable volume: restored=%q err=%v", e.restored, err)
+	}
+	noIntent("rewind:" + i.ID)
+
+	attach(ro)
+	_, err = a.rewind.Rewind(ctx, rewind)
+	mustOK(t, err)
+	if e.restored != e.captured {
+		t.Fatal("read-only rewind did not restore the captured step")
+	}
+	mustOK(t, s.Remove(ctx, i.ID))
 }
 
 func TestAgentNativeStepRewindInvalidatesStreams(t *testing.T) {

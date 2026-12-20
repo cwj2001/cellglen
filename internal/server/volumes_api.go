@@ -5,19 +5,26 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
 
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/volumes"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
-// VolumesConfig enables the controller's local SQLite catalog and ext4 images.
+// VolumesConfig enables persistent workspace volumes.
 type VolumesConfig struct {
 	Enabled bool `json:"enabled"`
+	// Backend selects image storage: "local" (default) or "object" (uses cfg.CheckpointStore's S3/MinIO bucket).
+	Backend string `json:"backend,omitempty"`
 }
 
 type volumeAttachments []nodeagent.VolumeAttachmentRequest
@@ -38,27 +45,74 @@ func (v *volumeAttachments) UnmarshalJSON(data []byte) error {
 
 type volumeAPI struct {
 	manager *volumes.Manager
-	store   *volumes.SQLiteStore
+	store   volumes.Store
 }
 
 func openVolumes(ctx context.Context, cfg *Config) (*volumeAPI, error) {
 	if cfg.Volumes == nil || !cfg.Volumes.Enabled {
 		return nil, nil
 	}
-	driver, err := volumes.NewLocalDriver(volumes.LocalDriverConfig{RootDir: cfg.DataDir})
+	driver, err := openVolumeDriver(cfg)
 	if err != nil {
 		return nil, err
 	}
-	store, err := volumes.OpenSQLiteStore(ctx, filepath.Join(cfg.DataDir, "volumes.sqlite"))
+	catalog, err := openVolumeStore(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
-	manager, err := volumes.NewManager(volumes.ManagerConfig{Store: store, Driver: driver})
+	manager, err := volumes.NewManager(volumes.ManagerConfig{Store: catalog, Driver: driver})
 	if err != nil {
-		store.Close()
+		catalog.Close()
 		return nil, err
 	}
-	return &volumeAPI{manager: manager, store: store}, nil
+	return &volumeAPI{manager: manager, store: catalog}, nil
+}
+
+func openVolumeDriver(cfg *Config) (volumes.Driver, error) {
+	switch cfg.Volumes.Backend {
+	case "", "local":
+		return volumes.NewLocalDriver(volumes.LocalDriverConfig{RootDir: cfg.DataDir})
+	case "object":
+		if cfg.CheckpointStore == nil {
+			return nil, errors.New("object volume backend requires checkpointStore")
+		}
+		st, err := checkpointstore.Open(*cfg.CheckpointStore)
+		if err != nil {
+			return nil, err
+		}
+		rc, ok := st.RangeClient().(checkpointstore.MinIORangeObjectClient)
+		if !ok {
+			return nil, errors.New("checkpointStore does not provide a MinIO client")
+		}
+		client, err := volumes.NewMinIOObjectClient(rc.Client, rc.Bucket)
+		if err != nil {
+			return nil, err
+		}
+		return volumes.NewObjectStoreDriver(volumes.ObjectStoreDriverConfig{
+			Client: client, Prefix: path.Join(cfg.CheckpointStore.Prefix, "volume-store"), ScratchDir: cfg.DataDir,
+		})
+	default:
+		return nil, fmt.Errorf("unknown volume backend %q", cfg.Volumes.Backend)
+	}
+}
+
+func openVolumeStore(ctx context.Context, cfg *Config) (volumes.Store, error) {
+	if cfg.PostgresDSNFile == "" {
+		return volumes.OpenSQLiteStore(ctx, filepath.Join(cfg.DataDir, "volumes.sqlite"))
+	}
+	pg, err := store.ReadPostgresConfigWithPolicy(cfg.PostgresDSNFile, cfg.PostgresTLSPolicy)
+	if err != nil {
+		return nil, err
+	}
+	schema, err := store.NormalizeSchemaName(cfg.PostgresSchema)
+	if err != nil {
+		return nil, err
+	}
+	pg.RuntimeParams["search_path"] = `"` + schema + `"`
+	db := stdlib.OpenDB(*pg)
+	db.SetMaxOpenConns(8)
+	db.SetMaxIdleConns(2)
+	return volumes.OpenPostgresStore(ctx, db)
 }
 
 func (s *Server) registerVolumeRoutes(mux *http.ServeMux) {

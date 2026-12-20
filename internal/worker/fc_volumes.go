@@ -81,10 +81,20 @@ func quoteFCVolumePath(path string) string {
 	return "'" + strings.ReplaceAll(path, "'", "'\"'\"'") + "'"
 }
 
+// ValidateMountPath excludes whitespace and backslashes, so mountinfo's
+// fifth field can be compared literally without decoding octal escapes.
+const fcVolumeSetup = `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+cg_mounted() {
+    while read -r _ _ _ _ point _; do
+        [ "$point" = "$1" ] && return 0
+    done < /proc/self/mountinfo
+    return 1
+}
+`
+
 // Restore updates virtio capacity asynchronously. Once it settles, evict any
 // cached zeros from the template's one-sector placeholder before mounting.
-const fcVolumeMountSetup = `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-cg_prep_vol() {
+const fcVolumeMountSetup = fcVolumeSetup + `cg_prep_vol() {
     dev=$1 sys=$2 want=$3 retries=250
     while :; do
         if [ -b "$dev" ] && [ -r "$sys" ] && read -r cur < "$sys"; then
@@ -120,25 +130,52 @@ func (f *Firecracker) MountGuestVolumeDrives(ctx context.Context, i core.Instanc
 	script.WriteString(fcVolumeMountSetup)
 	for _, d := range drives {
 		dev, mount := quoteFCVolumePath(d.GuestDev), quoteFCVolumePath(d.MountPath)
-		fmt.Fprintf(&script, "cg_prep_vol %s '/sys/block/%s/size' %d\n", dev, filepath.Base(d.GuestDev), max(d.SizeBytes/512, 0))
-		fmt.Fprintf(&script, "mkdir -p -- %s\nmount", mount)
+		// A RAM snapshot can already have the live filesystem mounted.
+		fmt.Fprintf(&script, "if ! cg_mounted %s; then\n", mount)
+		fmt.Fprintf(&script, "    cg_prep_vol %s '/sys/block/%s/size' %d\n", dev, filepath.Base(d.GuestDev), max(d.SizeBytes/512, 0))
+		fmt.Fprintf(&script, "    mkdir -p -- %s\n    mount", mount)
 		if d.ReadOnly {
 			script.WriteString(" -o ro")
 		}
-		fmt.Fprintf(&script, " -- %s %s\n", dev, mount)
+		fmt.Fprintf(&script, " -- %s %s\nfi\n", dev, mount)
 	}
 	return f.shell(ctx, i, i.AccessToken, script.String())
 }
 
-// UnmountGuestVolumeDrives unmounts the disks in reverse order.
+// SyncGuestVolumeDrives flushes the disks without disturbing snapshot mounts.
+func (f *Firecracker) SyncGuestVolumeDrives(ctx context.Context, i core.Instance, drives []FCVolumeDrive) error {
+	return f.quiesceGuestVolumeDrives(ctx, i, drives, false)
+}
+
+// UnmountGuestVolumeDrives flushes and unmounts the disks in reverse order.
 func (f *Firecracker) UnmountGuestVolumeDrives(ctx context.Context, i core.Instance, drives []FCVolumeDrive) error {
+	return f.quiesceGuestVolumeDrives(ctx, i, drives, true)
+}
+
+func (f *Firecracker) quiesceGuestVolumeDrives(ctx context.Context, i core.Instance, drives []FCVolumeDrive, unmount bool) error {
+	if !f.mountGuestVolumes || len(drives) == 0 {
+		return nil
+	}
 	drives, err := ValidateFCVolumeDrives(drives)
-	if err != nil || len(drives) == 0 {
+	if err != nil {
 		return err
 	}
 	var script strings.Builder
+	script.WriteString(fcVolumeSetup + "status=0\nsync || status=1\n")
 	for _, d := range slices.Backward(drives) {
-		fmt.Fprintf(&script, "umount -- %s\n", quoteFCVolumePath(d.MountPath))
+		if d.ReadOnly && !unmount {
+			continue
+		}
+		mount := quoteFCVolumePath(d.MountPath)
+		fmt.Fprintf(&script, "if cg_mounted %s; then\n", mount)
+		if !d.ReadOnly {
+			fmt.Fprintf(&script, "    fstrim -- %s 2>/dev/null || true\n", mount)
+		}
+		if unmount {
+			fmt.Fprintf(&script, "    umount -- %s || status=1\n", mount)
+		}
+		script.WriteString("fi\n")
 	}
+	script.WriteString("exit \"$status\"\n")
 	return f.shell(ctx, i, i.AccessToken, script.String())
 }

@@ -11,6 +11,8 @@ import (
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
+var ErrRewindVolumesAttached = errors.New("step checkpoints and rewind are not supported while writable volumes are attached")
+
 type agentRewindBackend struct{ *Agent }
 
 func rewindIdentity(i core.Instance) SandboxIdentity {
@@ -89,9 +91,6 @@ func (b agentRewindBackend) begin(id SandboxIdentity, restore bool) (core.Instan
 		return i, ErrRewindIdentityMismatch
 	}
 	b.active[i.ID] = true
-	if restore {
-		b.invalidateDataStreamsLocked(i.ID)
-	}
 	return i, nil
 }
 
@@ -112,16 +111,35 @@ func (a *Agent) ownsStepSnapshot(ref string) bool {
 	return a.journal.db.QueryRow("SELECT EXISTS(SELECT 1 FROM authority WHERE key GLOB ? AND value IN ('',?))", "step:*:"+id, ref).Scan(&owned) == nil && owned
 }
 
-func (b agentRewindBackend) CaptureStep(ctx context.Context, id SandboxIdentity, step string) (StepArtifact, error) {
-	snapID, err := b.newID(true)
-	if err != nil {
-		return StepArtifact{}, err
+// A step restores the guest page cache, not the underlying volume images.
+func (b agentRewindBackend) rewindVolumes(id string, restore bool) ([]worker.FCVolumeDrive, error) {
+	defer b.sandboxLocks.RLock(id)()
+	if set := b.shard(id).volumes[id]; set != nil {
+		for n := range set.bindings {
+			if !set.bindings[n].ReadOnly {
+				return nil, ErrRewindVolumesAttached
+			}
+		}
+		if restore {
+			return set.drives(), nil
+		}
 	}
+	return nil, nil
+}
+
+func (b agentRewindBackend) CaptureStep(ctx context.Context, id SandboxIdentity, step string) (StepArtifact, error) {
 	i, err := b.begin(id, false)
 	if err != nil {
 		return StepArtifact{}, err
 	}
 	defer b.end(i.ID)
+	if _, err := b.rewindVolumes(i.ID, false); err != nil {
+		return StepArtifact{}, err
+	}
+	snapID, err := b.newID(true)
+	if err != nil {
+		return StepArtifact{}, err
+	}
 	// An empty value reserves the native name before any file can appear.
 	key := "step:" + i.ID + ":" + snapID
 	if _, err = b.journal.db.ExecContext(ctx, "INSERT INTO authority VALUES(?, '')", key); err != nil {
@@ -152,6 +170,13 @@ func (b agentRewindBackend) RestoreInPlace(ctx context.Context, id SandboxIdenti
 		return SandboxIdentity{}, err
 	}
 	defer b.end(i.ID)
+	drives, err := b.rewindVolumes(i.ID, true)
+	if err != nil {
+		return SandboxIdentity{}, err
+	}
+	b.mu.Lock()
+	b.invalidateDataStreamsLocked(i.ID)
+	b.mu.Unlock()
 	if i.State != "rewind-pending" {
 		running, err := b.engine.IsRunning(ctx, i)
 		if err != nil {
@@ -168,11 +193,9 @@ func (b agentRewindBackend) RestoreInPlace(ctx context.Context, id SandboxIdenti
 	snap := core.Snapshot{ID: artifact.Meta["snapshotID"], SourceID: i.ID, EngineRef: artifact.Meta["engineRef"],
 		AccessToken: i.AccessToken, StorageMode: i.StorageMode, StorageBindingID: i.StorageBindingID,
 		Endpoint: storage.Endpoint, Bucket: storage.Bucket, Owner: i.Owner, Egress: i.Egress, State: "ready"}
-	unlock := b.sandboxLocks.RLock(i.ID)
-	if set := b.shard(i.ID).volumes[i.ID]; set != nil {
-		ctx = worker.WithVolumeDrives(ctx, set.drives())
+	if drives != nil {
+		ctx = worker.WithVolumeDrives(ctx, drives)
 	}
-	unlock()
 	sr, native := b.engine.(worker.StepRewindEngine)
 	if !native && !b.proveCheckpointArtifact(ctx, snap) {
 		return SandboxIdentity{}, ErrStepNotFound

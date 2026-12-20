@@ -26,15 +26,12 @@ func requireError(t *testing.T, err, want error) {
 	}
 }
 
-func testManager(t *testing.T, driver Driver) (*Manager, *SQLiteStore, *time.Time) {
+func testManager(t *testing.T, s Store, driver Driver) (*Manager, *time.Time) {
 	t.Helper()
-	s, err := OpenSQLiteStore(t.Context(), filepath.Join(t.TempDir(), "volumes.db"))
-	requireOK(t, err)
-	t.Cleanup(func() { requireOK(t, s.Close()) })
 	now := time.Date(2026, 1, 1, 12, 0, 0, 123, time.UTC)
 	m, err := NewManager(ManagerConfig{Store: s, Driver: driver, Clock: func() time.Time { return now }})
 	requireOK(t, err)
-	return m, s, &now
+	return m, &now
 }
 
 func createTestVolume(t *testing.T, m *Manager) Volume {
@@ -44,9 +41,9 @@ func createTestVolume(t *testing.T, m *Manager) Volume {
 	return v
 }
 
-func TestConcurrentWritableAttach(t *testing.T) {
+func testConcurrentWritableAttach(t *testing.T, store Store) {
 	ctx := t.Context()
-	m, store, _ := testManager(t, nil)
+	m, now := testManager(t, store, nil)
 	v := createTestVolume(t, m)
 	type result struct {
 		a   Attachment
@@ -57,7 +54,7 @@ func TestConcurrentWritableAttach(t *testing.T) {
 	for i := range 16 {
 		go func() {
 			<-start
-			_, a, err := m.Attach(ctx, AttachSpec{VolumeID: v.ID, SandboxID: fmt.Sprintf("sb-%d", i), NodeID: "n"})
+			_, a, err := store.AttachVolume(ctx, AttachSpec{VolumeID: v.ID, SandboxID: fmt.Sprintf("sb-%d", i), NodeID: fmt.Sprintf("node-%d", i)}, *now)
 			results <- result{a, err}
 		}()
 	}
@@ -68,7 +65,7 @@ func TestConcurrentWritableAttach(t *testing.T) {
 		switch {
 		case r.err == nil:
 			wins++
-			if r.a.FenceToken != 1 || r.a.State != AttachmentStateAttached {
+			if r.a.FenceToken != 1 || r.a.State != AttachmentStateAttaching {
 				t.Errorf("unexpected winning attachment: %+v", r.a)
 			}
 		case errors.Is(r.err, ErrVolumeBusy):
@@ -84,10 +81,10 @@ func TestConcurrentWritableAttach(t *testing.T) {
 	}
 }
 
-func TestManagerSplitBrain(t *testing.T) {
+func testManagerSplitBrain(t *testing.T, open func(*testing.T) Store) {
 	forEachDriver(t, func(t *testing.T, d Driver) {
 		ctx := t.Context()
-		m, _, now := testManager(t, d)
+		m, now := testManager(t, open(t), d)
 		v := createTestVolume(t, m)
 		_, a, err := m.Attach(ctx, AttachSpec{VolumeID: v.ID, SandboxID: "sb-a", NodeID: "node-a", LeaseTTL: time.Minute})
 		requireOK(t, err)
@@ -130,7 +127,7 @@ func TestManagerSplitBrain(t *testing.T) {
 
 func TestManagerRetainsStageWhenLeaseLookupFails(t *testing.T) {
 	ctx := t.Context()
-	m, _, _ := testManager(t, localForTest(t, LocalDriverConfig{SkipFormat: true}))
+	m, _ := testManager(t, openTestSQLite(t), localForTest(t, LocalDriverConfig{SkipFormat: true}))
 	v := createTestVolume(t, m)
 	_, a, err := m.Attach(ctx, AttachSpec{VolumeID: v.ID, SandboxID: "sb-a", NodeID: "node-a"})
 	requireOK(t, err)
@@ -153,10 +150,10 @@ func TestManagerRetainsStageWhenLeaseLookupFails(t *testing.T) {
 	checkBlock(t, fresh, 0, "retained")
 }
 
-func TestManagerLifecycle(t *testing.T) {
+func testManagerLifecycle(t *testing.T, open func(*testing.T) Store) {
 	forEachDriver(t, func(t *testing.T, d Driver) {
 		ctx := t.Context()
-		m, _, now := testManager(t, d)
+		m, now := testManager(t, open(t), d)
 		v, err := m.Create(ctx, VolumeSpec{Name: "test-project", SizeMiB: 1, MountPath: "/mnt/work"})
 		requireOK(t, err)
 		if !regexp.MustCompile(`^vol_[0-9a-f]{24}$`).MatchString(v.ID) || v.State != VolumeStateAvailable || v.Revision != 1 || v.FenceToken != 0 || v.Filesystem != FilesystemExt4 {
@@ -222,7 +219,7 @@ func TestManagerLifecycle(t *testing.T) {
 func TestSplitAttachAndReadOnlyRelease(t *testing.T) {
 	forEachDriver(t, func(t *testing.T, d Driver) {
 		ctx := t.Context()
-		m, _, _ := testManager(t, d)
+		m, _ := testManager(t, openTestSQLite(t), d)
 		v := createTestVolume(t, m)
 		_, a, err := m.BeginAttach(ctx, AttachSpec{VolumeID: v.ID, SandboxID: "sb", NodeID: "n", ReadOnly: true})
 		requireOK(t, err)
@@ -253,7 +250,7 @@ func TestSplitAttachAndReadOnlyRelease(t *testing.T) {
 func TestProvisionRollback(t *testing.T) {
 	d, err := NewLocalDriver(LocalDriverConfig{RootDir: filepath.Join(t.TempDir(), "local"), MaxTotalBytes: mib, SkipFormat: true})
 	requireOK(t, err)
-	m, _, _ := testManager(t, d)
+	m, _ := testManager(t, openTestSQLite(t), d)
 	_, err = m.Create(t.Context(), VolumeSpec{Name: "project", SizeMiB: 2})
 	requireError(t, err, ErrQuotaExceeded)
 	_, err = m.GetByName(t.Context(), "project")

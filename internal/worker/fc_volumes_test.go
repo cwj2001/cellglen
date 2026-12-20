@@ -204,51 +204,13 @@ func TestFCGuestVolumeDriveCommands(t *testing.T) {
 	drives := []FCVolumeDrive{
 		{VolumeID: "one", HostPath: "/images/one", SizeBytes: 16 << 20},
 		{VolumeID: "two", HostPath: "/images/two", MountPath: "/data/a'$(touch${IFS}bad);*", ReadOnly: true},
+		{VolumeID: "three", HostPath: "/images/three", MountPath: "/mnt/absent"},
 	}
-	const quotedPath = `'/data/a'"'"'$(touch${IFS}bad);*'`
-	wantScripts := []string{
-		`PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-cg_prep_vol() {
-    dev=$1 sys=$2 want=$3 retries=250
-    while :; do
-        if [ -b "$dev" ] && [ -r "$sys" ] && read -r cur < "$sys"; then
-            case "$want" in
-                0) [ "$cur" -gt 1 ] && break ;;
-                *) [ "$cur" = "$want" ] && break ;;
-            esac
-        fi
-        if [ "$retries" -eq 0 ]; then
-            echo "$dev: timed out waiting for capacity to settle" >&2
-            return 1
-        fi
-        retries=$((retries - 1))
-        sleep 0.02 2>/dev/null || sleep 1
-    done
-    if command -v blockdev >/dev/null 2>&1; then
-        blockdev --flushbufs "$dev"
-    elif command -v busybox >/dev/null 2>&1 && busybox blockdev --flushbufs "$dev" 2>/dev/null; then
-        return 0
-    else
-        python3 -c '` + wantVolumeFlushPython + `' "$dev"
-    fi
-}
-cg_prep_vol '/dev/vdb' '/sys/block/vdb/size' 32768
-mkdir -p -- '/workspace'
-mount -- '/dev/vdb' '/workspace'
-cg_prep_vol '/dev/vdc' '/sys/block/vdc/size' 0
-mkdir -p -- ` + quotedPath + `
-mount -o ro -- '/dev/vdc' ` + quotedPath + "\n",
-		"umount -- " + quotedPath + "\numount -- '/workspace'\n",
-	}
-	calls := 0
-	f := &Firecracker{w: &Worker{client: &http.Client{Transport: suspensionTransport(func(r *http.Request) (*http.Response, error) {
+	var scripts []string
+	f := &Firecracker{mountGuestVolumes: true, w: &Worker{client: &http.Client{Transport: suspensionTransport(func(r *http.Request) (*http.Response, error) {
 		defer r.Body.Close()
 		if r.Method != http.MethodPost || r.URL.Path != "/process.Process/Start" || r.Header.Get("X-Access-Token") != i.AccessToken {
 			t.Errorf("unexpected guest request: %s %s headers=%v", r.Method, r.URL, r.Header)
-		}
-		if calls >= len(wantScripts) {
-			t.Error("unexpected extra shell call")
-			return guestProcessResponse(1), nil
 		}
 		var header [5]byte
 		if _, err := io.ReadFull(r.Body, header[:]); err != nil {
@@ -262,19 +224,64 @@ mount -o ro -- '/dev/vdc' ` + quotedPath + "\n",
 		if err := json.NewDecoder(io.LimitReader(r.Body, int64(binary.BigEndian.Uint32(header[1:])))).Decode(&request); err != nil {
 			return nil, err
 		}
-		if want := []string{"-eu", "-c", wantScripts[calls]}; !reflect.DeepEqual(request.Process.Args, want) {
-			t.Errorf("guest command %d: got %q, want %q", calls, request.Process.Args, want)
+		args := request.Process.Args
+		if len(args) != 3 || args[0] != "-eu" || args[1] != "-c" {
+			t.Fatalf("unexpected guest command: %q", args)
 		}
-		calls++
+		scripts = append(scripts, args[2])
 		return guestProcessResponse(0), nil
 	})}}}
-	for _, command := range []func(context.Context, core.Instance, []FCVolumeDrive) error{f.MountGuestVolumeDrives, f.UnmountGuestVolumeDrives} {
-		if err := command(t.Context(), i, drives); err != nil {
-			t.Fatal(err)
+	fcMust(t, f.MountGuestVolumeDrives(t.Context(), i, drives))
+	for _, command := range []func(context.Context, core.Instance, []FCVolumeDrive) error{f.UnmountGuestVolumeDrives, f.SyncGuestVolumeDrives} {
+		fcMust(t, command(t.Context(), i, drives))
+		fcMust(t, command(t.Context(), i, nil))
+		f.SetGuestVolumeMounts(false)
+		fcMust(t, command(t.Context(), i, drives))
+		f.SetGuestVolumeMounts(true)
+	}
+	if len(scripts) != 3 {
+		t.Fatalf("got %d guest calls, want 3", len(scripts))
+	}
+
+	const quotedPath = `'/data/a'"'"'$(touch${IFS}bad);*'`
+	rest := scripts[0]
+	for _, part := range []string{
+		"if ! cg_mounted '/workspace'", "cg_prep_vol '/dev/vdb' '/sys/block/vdb/size' 32768",
+		"mkdir -p -- '/workspace'", "mount -- '/dev/vdb' '/workspace'",
+		"if ! cg_mounted " + quotedPath, "cg_prep_vol '/dev/vdc' '/sys/block/vdc/size' 0",
+		"mkdir -p -- " + quotedPath, "mount -o ro -- '/dev/vdc' " + quotedPath,
+	} {
+		var ok bool
+		if _, rest, ok = strings.Cut(rest, part); !ok {
+			t.Fatalf("missing or out of order %q in:\n%s", part, scripts[0])
 		}
 	}
-	if calls != len(wantScripts) {
-		t.Fatalf("got %d guest calls, want %d", calls, len(wantScripts))
+
+	// The read-only disk is busy and trim is unavailable. Neither should
+	// prevent unmounting the writable disk. Only field five identifies a mount.
+	dir := t.TempDir()
+	info := "1 0 8:1 / /workspace rw - ext4 /dev/vdb rw\n" +
+		"2 0 8:2 / " + drives[1].MountPath + " ro - ext4 /dev/vdc ro\n" +
+		"3 0 8:3 /mnt/absent /mnt/absent\\040copy rw - ext4 /dev/vdd rw\n"
+	fcMust(t, os.WriteFile(dir+"/mountinfo", []byte(info), 0600))
+	const tools = `sync() { echo sync; }
+fstrim() { echo "fstrim $*"; echo unsupported >&2; return 1; }
+umount() { echo "umount $*"; [ "$2" = /workspace ]; }
+`
+	for _, tc := range []struct {
+		script, want string
+		fail         bool
+	}{
+		{scripts[1], "sync\numount -- " + drives[1].MountPath + "\nfstrim -- /workspace\numount -- /workspace\n", true},
+		{scripts[2], "sync\nfstrim -- /workspace\n", false},
+	} {
+		script := tools + strings.ReplaceAll(tc.script, "/proc/self/mountinfo", "mountinfo")
+		cmd := exec.CommandContext(t.Context(), "/bin/sh", "-eu", "-c", script)
+		cmd.Dir, cmd.Env = dir, []string{}
+		out, err := cmd.CombinedOutput()
+		if (err != nil) != tc.fail || string(out) != tc.want {
+			t.Fatalf("guest quiesce: %v, output %q, want %q\n%s", err, out, tc.want, tc.script)
+		}
 	}
 }
 
