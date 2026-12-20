@@ -1,6 +1,7 @@
 package nodeagent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,9 +13,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/nodeagent/checkpointtest"
+	"github.com/cwj2001/cellglen/internal/store"
+	"github.com/cwj2001/cellglen/internal/testpg"
 	"github.com/cwj2001/cellglen/internal/volumes"
 	"github.com/cwj2001/cellglen/internal/worker"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
 func openTestVolumeManager(t *testing.T, root string, clock func() time.Time) (*volumes.Manager, *volumes.SQLiteStore) {
@@ -196,6 +202,85 @@ func TestAgentSharedVolumeStore(t *testing.T) {
 	checkVolumeMarker(t, stage.HostPath, "shared data")
 }
 
+func TestAgentVolumeObjectPostgresRestart(t *testing.T) {
+	ctx := t.Context()
+	pg, bucket := testpg.New(t), checkpointtest.New(t)
+	raw, err := json.Marshal(map[string]any{
+		"checkpointStore": bucket.Config,
+		"volumes": map[string]string{
+			"backend": "object", "postgresDsnFile": pg.DSNFile,
+			"postgresSchema": pg.Schema, "postgresTlsPolicy": "strict",
+		},
+	})
+	mustOK(t, err)
+	cfg, err := decodeNodeConfig(bytes.NewReader(raw))
+	mustOK(t, err)
+	h, _ := autoPauseHarness(t, 13000, 13009)
+	h.cfg.CheckpointStore, h.cfg.Volumes = cfg.CheckpointStore, cfg.Volumes
+	h.start()
+
+	// Provision independently, using the controller's schema and object prefix.
+	conn, err := store.ReadPostgresConfig(pg.DSNFile)
+	mustOK(t, err)
+	conn.RuntimeParams["search_path"] = `"` + pg.Schema + `"`
+	catalog, err := volumes.OpenPostgresStore(ctx, stdlib.OpenDB(*conn))
+	mustOK(t, err)
+	defer catalog.Close()
+	rc := h.agent.checkpoints.RangeClient().(checkpointstore.MinIORangeObjectClient)
+	client, err := volumes.NewMinIOObjectClient(rc.Client, rc.Bucket)
+	mustOK(t, err)
+	driver, err := volumes.NewObjectStoreDriver(volumes.ObjectStoreDriverConfig{
+		Client: client, Prefix: bucket.Config.Prefix + "/volume-store", ScratchDir: t.TempDir(), SkipFormat: true,
+	})
+	mustOK(t, err)
+	manager, err := volumes.NewManager(volumes.ManagerConfig{Store: catalog, Driver: driver})
+	mustOK(t, err)
+	v, err := manager.Create(ctx, volumes.VolumeSpec{ID: "work", Name: "work", SizeMiB: 1})
+	mustOK(t, err)
+
+	drives, err := h.agent.AttachSandboxVolumes(ctx, "sandbox", []VolumeAttachmentRequest{{VolumeID: v.ID}})
+	mustOK(t, err)
+	drive := drives[0]
+	writeVolumeMarker(t, drive.HostPath, "dirty on restart")
+	mustOK(t, h.agent.Close())
+	h.stop()
+	h.start()
+	lease, err := catalog.GetAttachment(ctx, v.ID, "sandbox")
+	mustOK(t, err)
+	if lease.FenceToken != drive.FenceToken || lease.NodeID != h.cfg.ID {
+		t.Fatalf("restart changed volume custody: %+v", lease)
+	}
+	checkVolumeMarker(t, drive.HostPath, "dirty on restart")
+	mustOK(t, h.agent.DetachSandboxVolumes(ctx, "sandbox"))
+	v, err = manager.Get(ctx, v.ID)
+	mustOK(t, err)
+	if v.State != volumes.VolumeStateAvailable {
+		t.Fatalf("shared volume not detached: %+v", v)
+	}
+	stage, err := driver.Stage(ctx, v, drive.FenceToken, t.TempDir())
+	mustOK(t, err)
+	defer stage.Release()
+	checkVolumeMarker(t, stage.HostPath, "dirty on restart")
+}
+
+func TestAgentVolumeBackendErrors(t *testing.T) {
+	for _, tc := range []struct {
+		cfg  VolumeNodeConfig
+		want string
+	}{
+		{VolumeNodeConfig{Backend: "unknown"}, `unknown volume backend "unknown"`},
+		{VolumeNodeConfig{Backend: "object"}, "object volume backend requires checkpointStore"},
+		{VolumeNodeConfig{Backend: "local", PostgresDSNFile: "dsn"}, `postgres volume catalog requires backend "object"`},
+		{VolumeNodeConfig{PostgresDSNFile: "dsn"}, `postgres volume catalog requires backend "object"`},
+		{VolumeNodeConfig{Backend: "local", ObjectClient: volumes.NewMemoryObjectClient()}, "local volume backend"},
+	} {
+		a := &Agent{cfg: Config{StateDir: t.TempDir()}}
+		if err := a.openVolumeManager(t.Context(), tc.cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("backend %q: got %v, want %q", tc.cfg.Backend, err, tc.want)
+		}
+	}
+}
+
 type quiesceVolumeEngine struct {
 	*volumeEngine
 	calls    []string
@@ -298,7 +383,8 @@ func TestAgentVolumeCommitSuspendResumeAndRestore(t *testing.T) {
 	ctx := t.Context()
 	h, base := autoPauseHarness(t, 13000, 13009)
 	e := &volumeEngine{suspensionStateEngine: base}
-	s := startRemoteSuspensionHarness(t, h, e, true)
+	remote := startRemoteSuspensionHarness(t, h, e, false)
+	s := h.agent
 	store := installTestVolumes(t, h.agent, "alpha", "beta")
 	q := h.request()
 	q.Volumes = []VolumeAttachmentRequest{{VolumeID: "alpha"}, {VolumeID: "beta", MountPath: "/data", ReadOnly: true}}
@@ -338,8 +424,12 @@ func TestAgentVolumeCommitSuspendResumeAndRestore(t *testing.T) {
 	check(0, "persisted")
 	check(1, "\x00\x00\x00")
 	write(0, "new value")
-	snap, err := s.Capture(ctx, i.ID, "fork")
-	mustOK(t, err)
+	for _, service := range []Service{s, remote} {
+		_, err = service.Capture(ctx, i.ID, "fork")
+		if !errors.Is(err, ErrRewindVolumesAttached) || !errors.Is(err, ErrConflict) || !NotAccepted(err) {
+			t.Fatalf("%T capture with writable volume: %v", service, err)
+		}
+	}
 	e.removeErr = true
 	requirePending(t, s.Remove(ctx, i.ID))
 	check(0, "new value")
@@ -352,12 +442,20 @@ func TestAgentVolumeCommitSuspendResumeAndRestore(t *testing.T) {
 			t.Fatalf("volume %s not detached", v.ID)
 		}
 	}
+	// The refusal must not have reserved the operation key or snapshot slot.
+	reader := h.request()
+	reader.Volumes = q.Volumes[1:]
+	source, err := s.Create(ctx, reader)
+	mustOK(t, err)
+	snap, err := remote.Capture(ctx, source.ID, "fork")
+	mustOK(t, err)
+	mustOK(t, s.Remove(ctx, source.ID))
 	fork := h.request()
 	fork.Volumes = q.Volumes[:1]
 	restored, err := s.RestoreSandbox(ctx, snap.ID, fork)
 	mustOK(t, err)
-	if len(e.drives) != 1 || e.drives[0].FenceToken <= original[0].FenceToken {
-		t.Fatal("new sandbox reused old lease")
+	if len(e.drives) != 1 || e.drives[0].VolumeID != "alpha" || e.drives[0].FenceToken <= original[0].FenceToken {
+		t.Fatalf("expected a fresh alpha lease, got %+v", e.drives)
 	}
 	check(0, "new value")
 	mustOK(t, s.Remove(ctx, restored.ID))

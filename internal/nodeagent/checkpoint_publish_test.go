@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -117,6 +119,93 @@ func newRangePublishS3(t *testing.T, mode string) *rangePublishS3 {
 		checkpointtest.ServeObjects(w, r, s.objects)
 	}))
 	return s
+}
+
+func TestRangeCompanionUnlinkedAndBounded(t *testing.T) {
+	dir := t.TempDir()
+	var records [4]checkpointPublication
+	for i := range records {
+		file, err := os.CreateTemp(dir, "diff-*")
+		mustOK(t, err)
+		w, err := checkpointstore.NewDiffArchiveWriter(file, fmt.Appendf(nil, `{"id":%d}`, i), 1)
+		mustOK(t, err)
+		mustOK(t, w.BeginMember("snapshot.mem", 1<<20, checkpointstore.ArchiveMemberModeReplace))
+		mustOK(t, w.EndMember())
+		mustOK(t, w.Close())
+		mustOK(t, file.Close())
+		record := &records[i]
+		record.ArchivePath, record.Parent = file.Name(), &checkpointstore.ParentRef{}
+		record.Archive, err = hashCheckpointFile(t.Context(), file.Name(), nil)
+		mustOK(t, err)
+		record.Captured.Spec.Runtime.MemoryMB = 1
+	}
+
+	// Hold PUTs open so both scratch files are live and no slot can be reused.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	entered := make(chan struct{}, len(records))
+	release := make(chan struct{})
+	objects := make(map[string][]byte)
+	var mu sync.Mutex
+	cfg := checkpointtest.Start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			entered <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		checkpointtest.ServeObjects(w, r, objects)
+	}))
+	st, err := checkpointstore.Open(cfg)
+	mustOK(t, err)
+	a := &Agent{cfg: Config{EnableRangeUFFDRestore: true}, checkpoints: st}
+	var wg sync.WaitGroup
+	for _, record := range records {
+		wg.Go(func() { a.maybePublishRangeChunkCompanion(ctx, nil, record) })
+	}
+	for range 2 {
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal("two companion uploads did not start")
+		}
+	}
+	// A cancelled waiter must return without either upload releasing its slot.
+	waiter, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer stop()
+	done := make(chan struct{})
+	wg.Go(func() {
+		a.maybePublishRangeChunkCompanion(waiter, nil, records[0])
+		close(done)
+	})
+	select {
+	case <-entered:
+		t.Error("more than two concurrent companion uploads")
+	case <-done:
+		if !errors.Is(waiter.Err(), context.DeadlineExceeded) {
+			t.Error("waiter returned before cancellation")
+		}
+	case <-ctx.Done():
+		t.Fatal("cancelled companion remained blocked")
+	}
+	entries, err := os.ReadDir(dir)
+	mustOK(t, err)
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "range-mem-") || strings.HasPrefix(entry.Name(), "range-uffd-") {
+			t.Errorf("linked companion scratch file during PUT: %s", entry.Name())
+		}
+	}
+	close(release)
+	wg.Wait()
+	mu.Lock()
+	defer mu.Unlock()
+	if len(objects) != len(records) {
+		t.Fatalf("published %d of %d companions", len(objects), len(records))
+	}
 }
 
 func TestPublishIncrementalRangeChunkCompanion(t *testing.T) {

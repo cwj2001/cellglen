@@ -34,6 +34,8 @@ type GCReport struct {
 	DeletedArchives         int           `json:"deletedArchives"`
 	ReclaimableSpecs        int           `json:"reclaimableSpecs"`
 	DeletedSpecs            int           `json:"deletedSpecs"`
+	ReclaimableRangeChunks  int           `json:"reclaimableRangeChunks,omitempty"`
+	DeletedRangeChunks      int           `json:"deletedRangeChunks,omitempty"`
 	ProtectedYoungBlobs     int           `json:"protectedYoungBlobs"`
 	StaleMultipartUploads   int           `json:"staleMultipartUploads"`
 	AbortedMultipartUploads int           `json:"abortedMultipartUploads"`
@@ -56,6 +58,7 @@ type gcBlob struct {
 type gcSweep struct {
 	manifests, tombstones []string
 	archives, specs       []gcBlob
+	rangeChunks           []gcBlob
 	uploads               []minio.ObjectMultipartInfo
 }
 
@@ -255,6 +258,9 @@ func (s *Store) markGC(ctx context.Context, report *GCReport) (gcSweep, error) {
 	if plan.specs, err = s.findReclaimableBlobs(ctx, "specs", cutoff, specs, &report.ReclaimableSpecs, report); err != nil {
 		return plan, err
 	}
+	if plan.rangeChunks, err = s.findReclaimableBlobs(ctx, "uffd", cutoff, archives, &report.ReclaimableRangeChunks, report); err != nil {
+		return plan, err
+	}
 	plan.uploads, err = s.findStaleUploads(ctx, cutoff, report)
 	return plan, err
 }
@@ -350,7 +356,11 @@ func (s *Store) sweepGC(ctx context.Context, plan gcSweep, report *GCReport, che
 	for _, group := range []struct {
 		blobs []gcBlob
 		count *int
-	}{{plan.archives, &report.DeletedArchives}, {plan.specs, &report.DeletedSpecs}} {
+	}{
+		{plan.archives, &report.DeletedArchives},
+		{plan.specs, &report.DeletedSpecs},
+		{plan.rangeChunks, &report.DeletedRangeChunks},
+	} {
 		for _, blob := range group.blobs {
 			if err := checkLease(); err != nil {
 				return err

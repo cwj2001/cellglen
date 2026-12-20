@@ -199,14 +199,9 @@ func TestFCSupportsVolumeDrives(t *testing.T) {
 
 const wantVolumeFlushPython = `import fcntl,os,sys; fd=os.open(sys.argv[1],os.O_RDONLY); fcntl.ioctl(fd,0x1261,0); os.close(fd)`
 
-func TestFCGuestVolumeDriveCommands(t *testing.T) {
+func fcGuestVolumeFixture(t *testing.T, record func(string)) (*Firecracker, core.Instance) {
+	t.Helper()
 	i := core.Instance{AccessToken: "volume-access-token", Ports: []core.PortMapping{{GuestPort: core.EnvdPort, HostPort: 24983}}}
-	drives := []FCVolumeDrive{
-		{VolumeID: "one", HostPath: "/images/one", SizeBytes: 16 << 20},
-		{VolumeID: "two", HostPath: "/images/two", MountPath: "/data/a'$(touch${IFS}bad);*", ReadOnly: true},
-		{VolumeID: "three", HostPath: "/images/three", MountPath: "/mnt/absent"},
-	}
-	var scripts []string
 	f := &Firecracker{mountGuestVolumes: true, w: &Worker{client: &http.Client{Transport: suspensionTransport(func(r *http.Request) (*http.Response, error) {
 		defer r.Body.Close()
 		if r.Method != http.MethodPost || r.URL.Path != "/process.Process/Start" || r.Header.Get("X-Access-Token") != i.AccessToken {
@@ -228,10 +223,21 @@ func TestFCGuestVolumeDriveCommands(t *testing.T) {
 		if len(args) != 3 || args[0] != "-eu" || args[1] != "-c" {
 			t.Fatalf("unexpected guest command: %q", args)
 		}
-		scripts = append(scripts, args[2])
+		record(args[2])
 		return guestProcessResponse(0), nil
 	})}}}
-	fcMust(t, f.MountGuestVolumeDrives(t.Context(), i, drives))
+	return f, i
+}
+
+func TestFCGuestVolumeDriveCommands(t *testing.T) {
+	var scripts []string
+	f, i := fcGuestVolumeFixture(t, func(s string) { scripts = append(scripts, s) })
+	drives := []FCVolumeDrive{
+		{VolumeID: "one", HostPath: "/images/one", SizeBytes: 16 << 20},
+		{VolumeID: "two", HostPath: "/images/two", MountPath: "/data/a'$(touch${IFS}bad);*", ReadOnly: true},
+		{VolumeID: "three", HostPath: "/images/three", MountPath: "/mnt/absent"},
+	}
+	fcMust(t, f.MountGuestVolumeDrives(t.Context(), i, drives, false))
 	for _, command := range []func(context.Context, core.Instance, []FCVolumeDrive) error{f.UnmountGuestVolumeDrives, f.SyncGuestVolumeDrives} {
 		fcMust(t, command(t.Context(), i, drives))
 		fcMust(t, command(t.Context(), i, nil))
@@ -246,9 +252,9 @@ func TestFCGuestVolumeDriveCommands(t *testing.T) {
 	const quotedPath = `'/data/a'"'"'$(touch${IFS}bad);*'`
 	rest := scripts[0]
 	for _, part := range []string{
-		"if ! cg_mounted '/workspace'", "cg_prep_vol '/dev/vdb' '/sys/block/vdb/size' 32768",
+		"cg_prep_vol '/dev/vdb' '/sys/block/vdb/size' 32768",
 		"mkdir -p -- '/workspace'", "mount -- '/dev/vdb' '/workspace'",
-		"if ! cg_mounted " + quotedPath, "cg_prep_vol '/dev/vdc' '/sys/block/vdc/size' 0",
+		"cg_prep_vol '/dev/vdc' '/sys/block/vdc/size' 0",
 		"mkdir -p -- " + quotedPath, "mount -o ro -- '/dev/vdc' " + quotedPath,
 	} {
 		var ok bool
@@ -282,6 +288,53 @@ umount() { echo "umount $*"; [ "$2" = /workspace ]; }
 		if (err != nil) != tc.fail || string(out) != tc.want {
 			t.Fatalf("guest quiesce: %v, output %q, want %q\n%s", err, out, tc.want, tc.script)
 		}
+	}
+}
+
+func TestFCGuestVolumeMount(t *testing.T) {
+	const match = "1 0 8:1 / /workspace rw shared:1 master:2 - ext4 /dev/vdb rw\n"
+	const swapped = "2 0 8:2 / /workspace rw shared:3 - ext4 /dev/vdc rw\n"
+	const other = "3 0 8:3 /workspace /other rw - ext4 /dev/vdc rw\n"
+	const tmpfs = "4 1 0:4 / /workspace rw - tmpfs tmpfs rw\n"
+	const tools = `cg_prep_vol() { echo "prep $*"; }
+mkdir() { echo "mkdir $*"; }
+mount() { echo "mount $*"; }
+`
+	const mounted = "prep /dev/vdb /sys/block/vdb/size 32768\nmkdir -p -- /workspace\nmount -- /dev/vdb /workspace\n"
+	const wrongDev = "/workspace: mounted from /dev/vdc, expected /dev/vdb\n"
+	drives := []FCVolumeDrive{{VolumeID: "one", HostPath: "/images/one", SizeBytes: 16 << 20}}
+	for _, tc := range []struct {
+		name                string
+		resume              bool
+		info, want, wantErr string
+	}{
+		{"fresh ignores existing mount", false, match, mounted, ""},
+		{"resume matching", true, match, "", ""},
+		{"resume missing", true, other, mounted, ""},
+		{"resume swapped", true, swapped, "", wrongDev},
+		{"resume overmounted", true, match + swapped, "", wrongDev},
+		{"resume tmpfs", true, tmpfs, "", "/workspace: mounted from tmpfs, expected /dev/vdb\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var script string
+			f, i := fcGuestVolumeFixture(t, func(s string) { script = s })
+			fcMust(t, f.MountGuestVolumeDrives(t.Context(), i, drives, tc.resume))
+			dir := t.TempDir()
+			fcMust(t, os.WriteFile(dir+"/mountinfo", []byte(tc.info), 0600))
+			path := "mountinfo"
+			if !tc.resume {
+				path = `$(echo consulted-mountinfo >&2; echo mountinfo)`
+			}
+			script = strings.Replace(script, fcVolumeMountSetup, fcVolumeMountSetup+tools, 1)
+			script = strings.ReplaceAll(script, "/proc/self/mountinfo", path)
+			cmd := exec.CommandContext(t.Context(), "/bin/sh", "-eu", "-c", script)
+			var stderr strings.Builder
+			cmd.Dir, cmd.Env, cmd.Stderr = dir, []string{}, &stderr
+			out, err := cmd.Output()
+			if (err != nil) != (tc.wantErr != "") || string(out) != tc.want || stderr.String() != tc.wantErr {
+				t.Fatalf("mount: %v, stdout %q, stderr %q; want %q, %q", err, out, stderr.String(), tc.want, tc.wantErr)
+			}
+		})
 	}
 }
 

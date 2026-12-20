@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"io"
+	"log/slog"
 	"net/http"
 	"time"
 )
@@ -117,8 +118,11 @@ func (s *sandboxGateway) postgresKeyedCreate(w http.ResponseWriter, r *http.Requ
 		req.Body = io.NopCloser(bytes.NewReader(raw))
 		e.capture(req, next)
 		if err := s.idempotency.finishPostgres(ctx, e, token); err != nil {
-			reject(w, http.StatusServiceUnavailable, "creation result unavailable")
-			return
+			if e.status != http.StatusCreated {
+				reject(w, http.StatusServiceUnavailable, "creation result unavailable")
+				return
+			}
+			slog.ErrorContext(r.Context(), "failed to persist completed create idempotency record", "key", e.key, "error", err)
 		}
 	}
 	e.respond(w, r)

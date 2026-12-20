@@ -269,7 +269,12 @@ func (e *Error) NativeStarted() bool   { return e.Started }
 func (e *Error) AuthenticatedDisposition() bool { return e.authenticatedDisposition }
 
 func (e *Error) Is(target error) bool {
-	return (target == worker.ErrStorageNotApplicable && e.Code == "storage_not_applicable") || (target == worker.ErrStorageBusy && e.Code == "storage_busy") || (target == ErrNotFound && e.Code == "not_found") || (target == ErrDenied && e.Code == "access_denied") || (target == ErrConflict && (e.Code == "operation_conflict" || e.Code == "policy_version_conflict" || e.Code == "template_in_use" || e.Code == "template_static_conflict"))
+	return (target == worker.ErrStorageNotApplicable && e.Code == "storage_not_applicable") ||
+		(target == worker.ErrStorageBusy && e.Code == "storage_busy") ||
+		(target == ErrNotFound && e.Code == "not_found") ||
+		(target == ErrDenied && e.Code == "access_denied") ||
+		(target == ErrRewindVolumesAttached && e.Code == "writable_volumes_attached") ||
+		(target == ErrConflict && (e.Code == "operation_conflict" || e.Code == "policy_version_conflict" || e.Code == "template_in_use" || e.Code == "template_static_conflict" || e.Code == "writable_volumes_attached"))
 }
 
 var ErrClosed = errors.New("execution agent closed")

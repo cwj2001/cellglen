@@ -528,6 +528,106 @@ func TestObjectSparseDeltaAndDeletion(t *testing.T) {
 	checkBlock(t, stageImage(t, d, other, 1), 0, "\x00")
 }
 
+func TestObjectRecoverStage(t *testing.T) {
+	ctx := t.Context()
+	store, client := openTestSQLite(t), NewMemoryObjectClient()
+	m, _ := testManager(t, store, objectForTest(t, client))
+	v := createTestVolume(t, m)
+	_, a, err := m.BeginAttach(ctx, AttachSpec{VolumeID: v.ID, SandboxID: "sb", NodeID: "node"})
+	requireOK(t, err)
+	dir := t.TempDir()
+	staged, err := m.Stage(ctx, v.ID, a.FenceToken, dir)
+	requireOK(t, err)
+	a, err = m.ConfirmAttach(ctx, v.ID, a.SandboxID, a.FenceToken)
+	requireOK(t, err)
+
+	// Leave one clean chunk and dirty a previously published chunk.
+	writeBlock(t, staged, 0, "prior")
+	writeBlock(t, staged, 512*1024, "clean")
+	requireOK(t, m.SyncAndRelease(ctx, staged))
+	staged, err = m.Stage(ctx, v.ID, a.FenceToken, dir)
+	requireOK(t, err)
+	writeBlock(t, staged, 0, "dirty")
+	requireOK(t, staged.Close())
+
+	d := objectForTest(t, client)
+	restarted, _ := testManager(t, store, d)
+	recovered, err := restarted.RecoverStage(ctx, a, dir)
+	requireOK(t, err)
+	if recovered == nil || recovered.HostPath != staged.HostPath || recovered.Generation != staged.Generation ||
+		recovered.ImageSHA256 != staged.ImageSHA256 || recovered.ReadOnly != a.ReadOnly {
+		t.Fatalf("recovered %+v, want %+v", recovered, staged)
+	}
+	checkBlock(t, recovered, 0, "dirty")
+	requireOK(t, restarted.SyncAndRelease(ctx, recovered))
+	missing, err := restarted.RecoverStage(ctx, a, dir)
+	requireOK(t, err)
+	if missing != nil {
+		t.Fatalf("recovered an already released stage: %+v", missing)
+	}
+
+	fresh, err := restarted.Stage(ctx, v.ID, a.FenceToken, dir)
+	requireOK(t, err)
+	if fresh.Generation != staged.Generation+1 {
+		t.Fatalf("published generation %d, want %d", fresh.Generation, staged.Generation+1)
+	}
+	checkBlock(t, fresh, 0, "dirty")
+	checkBlock(t, fresh, 512*1024, "clean")
+	requireOK(t, fresh.Close())
+
+	winner := stageImage(t, d, v, a.FenceToken+1)
+	requireOK(t, d.SyncAndRelease(ctx, winner))
+	_, err = restarted.RecoverStage(ctx, a, dir)
+	requireError(t, err, ErrStaleFenceToken)
+	checkBlock(t, fresh, 0, "dirty")
+}
+
+func TestObjectRecoverAttachingStage(t *testing.T) {
+	ctx := t.Context()
+	m, _ := testManager(t, openTestSQLite(t), objectForTest(t, NewMemoryObjectClient()))
+	v := createTestVolume(t, m)
+	_, a, err := m.BeginAttach(ctx, AttachSpec{VolumeID: v.ID, SandboxID: "sb", NodeID: "node", ReadOnly: true})
+	requireOK(t, err)
+	dir := t.TempDir()
+	staged, err := m.Stage(ctx, v.ID, a.FenceToken, dir)
+	requireOK(t, err)
+	requireOK(t, staged.stage.file.Truncate(0)) // interrupted before sizing the image
+	requireOK(t, staged.Close())
+	recovered, err := m.RecoverStage(ctx, a, dir)
+	requireOK(t, err)
+	if recovered == nil || !recovered.ReadOnly {
+		t.Fatalf("recovered read-only reservation: %+v", recovered)
+	}
+	requireOK(t, m.AbortStage(ctx, recovered))
+	_, err = os.Stat(staged.HostPath)
+	requireError(t, err, os.ErrNotExist)
+}
+
+func TestObjectRecoverStageSize(t *testing.T) {
+	ctx := t.Context()
+	d := objectForTest(t, NewMemoryObjectClient())
+	v := testImage()
+	requireOK(t, d.Provision(ctx, v))
+	a := Attachment{VolumeID: v.ID, FenceToken: 1, State: AttachmentStateAttached}
+	staged := stageImage(t, d, v, a.FenceToken)
+	dir := filepath.Dir(staged.HostPath)
+	requireOK(t, staged.Close())
+
+	v.SizeMiB++
+	_, err := d.recoverStage(ctx, v, a, dir)
+	requireError(t, err, ErrCorrupt)
+	v.SizeMiB = 0
+	recovered, err := d.recoverStage(ctx, v, a, dir)
+	requireOK(t, err)
+	if recovered.SizeBytes != staged.SizeBytes {
+		t.Fatalf("recovered size %d, want %d", recovered.SizeBytes, staged.SizeBytes)
+	}
+	requireOK(t, recovered.stage.file.Truncate(0))
+	requireOK(t, recovered.Close())
+	_, err = d.recoverStage(ctx, v, a, dir)
+	requireError(t, err, ErrCorrupt)
+}
+
 func TestObjectSplitBrainCAS(t *testing.T) {
 	for _, race := range []string{"pre-upload", "mid-commit"} {
 		t.Run(race, func(t *testing.T) {
@@ -629,6 +729,8 @@ func TestObjectCorruption(t *testing.T) {
 			requireOK(t, d.SyncAndRelease(ctx, stage))
 			head := readJSON[VolumeHead](t, c, testPrefix+"head.json")
 			m := readJSON[VolumeManifest](t, c, head.ManifestKey)
+			working := stageImage(t, d, v, 2)
+			requireOK(t, working.Close())
 			put := func(key string, data []byte) ObjectInfo {
 				info, err := c.PutObject(ctx, key, bytes.NewReader(data), int64(len(data)), PutOptions{})
 				requireOK(t, err)
@@ -681,6 +783,12 @@ func TestObjectCorruption(t *testing.T) {
 			requireOK(t, err)
 			if len(files) != 0 {
 				t.Fatalf("failed stage left files: %v", files)
+			}
+			if kind != "blob" && kind != "image-hash" {
+				a := Attachment{VolumeID: v.ID, FenceToken: working.FenceToken, State: AttachmentStateAttached}
+				_, err := d.recoverStage(ctx, v, a, filepath.Dir(working.HostPath))
+				requireError(t, err, ErrCorrupt)
+				checkBlock(t, working, 0, "original")
 			}
 		})
 	}

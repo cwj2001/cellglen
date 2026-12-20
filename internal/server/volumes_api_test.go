@@ -3,12 +3,15 @@ package server
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/nodeagent/checkpointtest"
@@ -62,10 +65,23 @@ func TestVolumeObjectBackend(t *testing.T) {
 	}
 }
 
+func TestVolumePostgresRequiresObject(t *testing.T) {
+	for _, backend := range []string{"", "local"} {
+		cfg := Config{DataDir: filepath.Join(t.TempDir(), "data"), PostgresDSNFile: "unused", Volumes: &VolumesConfig{Enabled: true, Backend: backend}}
+		if _, err := openVolumes(t.Context(), &cfg); err == nil || !strings.Contains(err.Error(), `volumes.backend "object"`) {
+			t.Fatalf("backend %q: expected shared storage error, got %v", backend, err)
+		}
+		if _, err := os.Lstat(cfg.DataDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("backend %q touched dataDir: %v", backend, err)
+		}
+	}
+}
+
 func TestVolumePostgresStore(t *testing.T) {
 	ctx := t.Context()
 	pg := testpg.New(t)
-	cfg := Config{DataDir: pg.DataDir, PostgresDSNFile: pg.DSNFile, PostgresSchema: pg.Schema, Volumes: &VolumesConfig{Enabled: true, Backend: "local"}}
+	cfg := Config{DataDir: pg.DataDir, PostgresDSNFile: pg.DSNFile, PostgresSchema: pg.Schema,
+		Volumes: &VolumesConfig{Enabled: true, Backend: "object"}, CheckpointStore: &checkpointtest.New(t).Config}
 	open := func() *volumeAPI {
 		t.Helper()
 		api, err := openVolumes(ctx, &cfg)
@@ -79,6 +95,10 @@ func TestVolumePostgresStore(t *testing.T) {
 		return api
 	}
 	api := open()
+	sqlitePath := filepath.Join(cfg.DataDir, "volumes.sqlite")
+	if _, err := os.Lstat(sqlitePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("PostgreSQL startup created a local catalog: %v", err)
+	}
 	v, err := api.manager.Create(ctx, volumes.VolumeSpec{Name: "cache", SizeMiB: 8})
 	if err != nil {
 		t.Fatal(err)
@@ -86,10 +106,63 @@ func TestVolumePostgresStore(t *testing.T) {
 	if err := api.store.Close(); err != nil {
 		t.Fatal(err)
 	}
+	legacy, err := volumes.OpenSQLiteStore(ctx, sqlitePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
 	got, err := open().manager.Get(ctx, v.ID)
 	if err != nil || got.Name != v.Name || got.CreatedAt != v.CreatedAt || got.Revision != v.Revision {
 		t.Fatalf("reopened volume: %+v, %v", got, err)
 	}
+
+	if err := os.WriteFile(sqlitePath, []byte("not a SQLite database"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Neither a corrupt catalog nor a failed lookup (dataDir is a file) is absence.
+	for _, cfg.DataDir = range []string{pg.DataDir, sqlitePath} {
+		if api, err := openVolumes(ctx, &cfg); err == nil {
+			api.store.Close()
+			t.Fatalf("ignored invalid local catalog under %s", cfg.DataDir)
+		}
+	}
+}
+
+func TestVolumePostgresRejectsLegacyData(t *testing.T) {
+	ctx := t.Context()
+	cfg := Config{DataDir: t.TempDir(), PostgresDSNFile: "unused",
+		Volumes: &VolumesConfig{Enabled: true, Backend: "object"}, CheckpointStore: &checkpointtest.New(t).Config}
+	sqlitePath := filepath.Join(cfg.DataDir, "volumes.sqlite")
+	legacy, err := volumes.OpenSQLiteStore(ctx, sqlitePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+	check := func() {
+		t.Helper()
+		if _, err := openVolumes(ctx, &cfg); err == nil || !strings.Contains(err.Error(), "unmigrated local volumes.sqlite") {
+			t.Fatalf("expected migration error, got %v", err)
+		}
+	}
+	if _, err := legacy.CreateVolume(ctx, volumes.Volume{ID: "work", Name: "work", SizeMiB: 8}); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if _, _, err := legacy.AttachVolume(ctx, volumes.AttachSpec{VolumeID: "work", SandboxID: "box", NodeID: "node"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// Leave only the lease, so a check of the volumes table alone cannot pass.
+	db, err := sql.Open("sqlite3", sqlitePath+"?_foreign_keys=off")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, "DELETE FROM volumes"); err != nil {
+		t.Fatal(err)
+	}
+	check()
 }
 
 type volumeHTTPWorker struct{ *controllerStateEngine }
@@ -107,6 +180,7 @@ func TestVolumeAttachmentsCreateAndRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg, engine := newJournalHTTPNode(t, "base", 5)
+	cfg.MaxInstances = 2
 	cfg.PortMin, cfg.PortMax = 14000, 14003
 	cfg.Volumes = &nodeagent.VolumeNodeConfig{Manager: api.manager}
 	f := newJournalHTTPFixture(t, cfg, volumeHTTPWorker{engine}, false, httptest.NewServer)
@@ -129,7 +203,12 @@ func TestVolumeAttachmentsCreateAndRestore(t *testing.T) {
 		return id
 	}
 	id := create("/v2/sandboxes", `{`+field+`}`)
-	snap := f.request(f.public, "POST", "/v1/sandboxes/"+id+"/snapshots", `{}`, nil, 201)["id"].(string)
+	if msg := f.request(f.public, "POST", "/v1/sandboxes/"+id+"/snapshots", `{}`, nil, 409)["message"]; msg != "snapshot capture is not supported while writable volumes are attached" {
+		t.Fatalf("writable volume snapshot conflict: %v", msg)
+	}
+	source := f.request(f.public, "POST", "/v2/sandboxes", `{}`, nil, 201)["sandboxID"].(string)
+	snap := f.request(f.public, "POST", "/v1/sandboxes/"+source+"/snapshots", `{}`, nil, 201)["id"].(string)
+	f.request(f.public, "DELETE", "/sandboxes/"+source, "", nil, 204)
 	f.request(f.public, "DELETE", "/sandboxes/"+id, "", nil, 204)
 	id = create("/v1/snapshots/"+snap+"/restore", `{`+field+`}`)
 	f.request(f.public, "DELETE", "/sandboxes/"+id, "", nil, 204)

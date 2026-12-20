@@ -75,6 +75,22 @@ func EncodeMemoryToRangeChunkObject(ctx context.Context, mem *os.File, logicalSi
 		checkpointstore.EncodeRangeChunkOptions{Zstd: true, SparseZeros: true})
 }
 
+// EncodeMemoryToRangeChunkFile streams the encoded image to dst without moving mem's offset.
+func EncodeMemoryToRangeChunkFile(ctx context.Context, mem *os.File, dst *os.File, logicalSize int64, chunkSize uint32) (int64, string, error) {
+	if mem == nil || dst == nil || !fcLogicalSize(logicalSize) || chunkSize == 0 {
+		return 0, "", checkpointstore.ErrInvalid
+	}
+	st, err := mem.Stat()
+	if err != nil {
+		return 0, "", err
+	}
+	if !st.Mode().IsRegular() || st.Size() < logicalSize {
+		return 0, "", checkpointstore.ErrInvalid
+	}
+	return checkpointstore.EncodeRangeChunkedToFile(ctx, io.NewSectionReader(mem, 0, logicalSize), dst, logicalSize, chunkSize,
+		checkpointstore.EncodeRangeChunkOptions{Zstd: true, SparseZeros: true})
+}
+
 // A stalled object store must not pin the shared poller (including retries).
 const rangeChunkFaultTimeout = 5 * time.Second
 

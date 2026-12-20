@@ -239,6 +239,66 @@ func (d *ObjectStoreDriver) Stage(ctx context.Context, v Volume, token uint64, t
 	return staged, nil
 }
 
+func (d *ObjectStoreDriver) recoverStage(ctx context.Context, v Volume, a Attachment, targetDir string) (*StagedVolume, error) {
+	target, err := stageDir(v.ID, a.FenceToken, targetDir)
+	if err != nil {
+		return nil, err
+	}
+	staged, err := openStage(d, target, v.ID, a.FenceToken, v.SizeMiB*mib, 0)
+	if err != nil {
+		target.Close()
+		return nil, err
+	}
+	head, etag, err := d.readHead(ctx, v.ID)
+	if err != nil {
+		return nil, errors.Join(err, staged.Close())
+	}
+	if a.FenceToken < head.FenceToken {
+		return nil, errors.Join(ErrStaleFenceToken, staged.Close())
+	}
+	if v.SizeMiB != 0 && v.SizeMiB != head.SizeBytes/mib {
+		return nil, errors.Join(ErrCorrupt, staged.Close())
+	}
+	m, err := d.readManifest(ctx, head)
+	if err != nil {
+		return nil, errors.Join(err, staged.Close())
+	}
+	h := staged.stage
+	if h.size == 0 {
+		h.size, staged.SizeBytes = head.SizeBytes, head.SizeBytes
+	}
+	// A partially initialized attaching stage will only be aborted.
+	if a.State != AttachmentStateAttaching {
+		info, err := h.file.Stat()
+		if err != nil {
+			return nil, errors.Join(err, staged.Close())
+		}
+		if info.Size() != h.size || info.Size() != head.SizeBytes {
+			return nil, errors.Join(ErrCorrupt, staged.Close())
+		}
+	}
+
+	// Validate the base as in restore, but never overwrite dirty guest data.
+	prefix := d.prefix(m.VolumeID) + "chunks/"
+	h.chunks = make(map[string]ChunkDescriptor, len(m.Chunks))
+	previous := int64(-1)
+	for _, c := range m.Chunks {
+		if c.Index <= previous || c.Index > (m.SizeBytes-1)/m.ChunkSize || len(c.RawSHA256) != 64 ||
+			c.BlobKey != prefix+c.RawSHA256+".zst" || strings.ContainsAny(c.RawSHA256, "/\\") {
+			return nil, errors.Join(ErrCorrupt, staged.Close())
+		}
+		previous = c.Index
+		offset := c.Index * m.ChunkSize
+		if c.RawBytes != min(m.ChunkSize, m.SizeBytes-offset) || c.CompressedBytes <= 0 || c.CompressedBytes > c.RawBytes*2+1024 {
+			return nil, errors.Join(ErrCorrupt, staged.Close())
+		}
+		h.chunks[c.RawSHA256] = c
+	}
+	h.base, h.headETag = m, etag
+	staged.Generation, staged.ImageSHA256 = m.Generation, m.ImageSHA256
+	return staged, nil
+}
+
 func (d *ObjectStoreDriver) restore(ctx context.Context, h *workingImage) error {
 	m := h.base
 	if err := h.file.Truncate(m.SizeBytes); err != nil {

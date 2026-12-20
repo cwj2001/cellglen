@@ -606,6 +606,68 @@ func TestBalloonReclaimInstantDeflation(t *testing.T) {
 	}
 }
 
+// The VM applies the inflation, but the caller never gets its acknowledgement.
+type balloonLostAckDriver struct{ BalloonDriver }
+
+func (d balloonLostAckDriver) SetBalloonTarget(ctx context.Context, id string, amountMiB int64) error {
+	err := d.BalloonDriver.SetBalloonTarget(ctx, id, amountMiB)
+	if err == nil && amountMiB > 0 {
+		return context.DeadlineExceeded
+	}
+	return err
+}
+
+func TestBalloonReclaimLostPatchAck(t *testing.T) {
+	for _, tc := range []struct {
+		action string
+		start  int64
+	}{
+		{"wake", 0}, {"pressure-drop", 0}, {"reconcile", 0},
+		{"wake", 32}, {"reconcile", 32},
+	} {
+		t.Run(fmt.Sprintf("%s-from-%d", tc.action, tc.start), func(t *testing.T) {
+			ctx := t.Context()
+			l := newBalloonLab(t, BalloonReclaimConfig{}, "vm")
+			l.driver = balloonLostAckDriver{l.client}
+			vm, guest := l.vms["vm"], balloonCandidate("vm")
+			vm.sample(tc.start, tc.start, 768)
+			_, err := l.Reconcile(ctx, balloonDeficit(64), []SandboxBalloonCandidate{guest})
+			target := tc.start + 64
+			if !errors.Is(err, context.DeadlineExceeded) || vm.snapshot().stats.TargetMiB != target || l.Metrics().CurrentReclaimedBytes != tc.start<<20 {
+				t.Fatalf("unconfirmed inflation: %+v, %v", l.Metrics(), err)
+			}
+
+			switch tc.action {
+			case "wake":
+				mustOK(t, l.DeflateForWake(ctx, "vm"))
+			case "pressure-drop":
+				mustOK(t, l.DeflateOnPressureDrop(ctx))
+			case "reconcile":
+				low := HostMemoryPressure{TotalBytes: 1024 << 20, AvailableBytes: 900 << 20}
+				checkBalloonDecision(t, l.reconcile(t, low, guest).Decisions[0], "deflated", target, 0)
+			}
+			checkBalloonPatches(t, vm, target, 0)
+			stats, m := vm.snapshot().stats, l.Metrics()
+			if stats.TargetMiB != 0 || stats.ActualMiB != 0 || m.CurrentReclaimedBytes != 0 || m.Deflations != 1 || m.Errors != 1 {
+				t.Fatalf("guest still inflated or miscounted: %+v, %+v", stats, m)
+			}
+		})
+	}
+}
+
+func TestBalloonReclaimObservedTargetChange(t *testing.T) {
+	l := newBalloonLab(t, BalloonReclaimConfig{}, "vm")
+	_, err := l.ConfigureSandboxDefault(t.Context(), "vm", 1024)
+	mustOK(t, err)
+	l.vms["vm"].sample(64, 32, 768)
+	low := HostMemoryPressure{TotalBytes: 1024 << 20, AvailableBytes: 900 << 20}
+	checkBalloonDecision(t, l.reconcile(t, low, balloonCandidate("vm")).Decisions[0], "deflated", 64, 0)
+	checkBalloonPatches(t, l.vms["vm"], 0)
+	if m := l.Metrics(); m.CurrentReclaimedBytes != 0 || m.BytesReturned != 64<<20 {
+		t.Fatalf("resynced target miscounted: %+v", m)
+	}
+}
+
 func TestBalloonReclaimErrorIsolationAndForget(t *testing.T) {
 	l := newBalloonLab(t, BalloonReclaimConfig{}, "badstats", "badpatch", "healthy", "other")
 	l.vms["badstats"].fail("GET")

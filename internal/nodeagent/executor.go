@@ -821,6 +821,10 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 		}
 		storage = a.storageBindings[i.StorageBindingID]
 		if q.Operation == "capture" {
+			if a.hasWritableVolumesAttached(i.ID) {
+				a.mu.Unlock()
+				return refused("writable_volumes_attached")
+			}
 			// A supplied owner-addressed operation ID doubles as the stable artifact ID.
 			id := q.Key
 			id = strings.TrimPrefix(id, "capture:")
