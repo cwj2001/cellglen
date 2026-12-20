@@ -10,6 +10,7 @@ fi
 mkdir -p /run /tmp /dev/pts /sys/fs/cgroup
 mount -t tmpfs -o mode=755 tmpfs /run
 mount -t tmpfs -o mode=1777 tmpfs /tmp
+mkdir -p /dev/shm && mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /dev/shm
 # The envd storage transaction requires an empty root-only staging directory.
 mkdir -p /run/platform-storage /dataset
 chown 0:0 /run/platform-storage /dataset

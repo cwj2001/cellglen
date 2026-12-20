@@ -341,7 +341,7 @@ esac
 }
 
 func TestFirecrackerRestoreThawFailureRetainsExecution(t *testing.T) {
-	for _, failure := range []string{"fresh-network-bootstrap", "network-bootstrap", "before-thaw", "unfreeze-ack", "readiness"} {
+	for _, failure := range []string{"fresh-network-bootstrap", "network-bootstrap", "before-thaw", "runtime-sync", "unfreeze-ack", "readiness"} {
 		t.Run(failure, func(t *testing.T) {
 			home, bin := t.TempDir(), t.TempDir()
 			for _, dir := range []string{"vms", "networks", "snapshots/captured"} {
@@ -448,6 +448,12 @@ esac
 					} else {
 						currentToken = i.AccessToken
 					}
+				case "/bootstrap/runtime-sync-v1":
+					if r.Header.Get("X-Access-Token") != currentToken {
+						status = http.StatusUnauthorized
+					} else if failure == "runtime-sync" {
+						status = http.StatusServiceUnavailable
+					}
 				case "/files":
 					status = http.StatusUnauthorized
 					if r.Header.Get("X-Access-Token") == i.AccessToken {
@@ -492,7 +498,7 @@ esac
 				t.Fatalf("fresh/restore initialization replay: %d", initializations)
 			}
 			expectedThaws := 1
-			if fresh || failure == "network-bootstrap" || failure == "before-thaw" {
+			if fresh || failure == "network-bootstrap" || failure == "before-thaw" || failure == "runtime-sync" {
 				expectedThaws = 0
 			}
 			if startup.CleanupComplete() == retained || (driver.kills == 0) != retained || thaws != expectedThaws {

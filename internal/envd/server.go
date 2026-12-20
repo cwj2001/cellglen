@@ -8,6 +8,7 @@ package envd
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -28,8 +29,10 @@ const (
 	// JS/Python SDK semver capability gates (>= 0.5.7).
 	DefaultVersion = "0.10.0+cellglen.native1"
 
-	maxInitBodyBytes     = 2 << 20
-	maxRotationBodyBytes = 4096
+	maxInitBodyBytes        = 2 << 20
+	maxRotationBodyBytes    = 4096
+	maxRuntimeSyncBodyBytes = 4096
+	maxEntropySeedBytes     = 64
 )
 
 // Config configures a native cellglen-envd Server instance.
@@ -87,6 +90,13 @@ type Server struct {
 	networkRootDir       string
 	networkExpectedOwner func() (uint32, uint32)
 	networkIPRunner      func(context.Context, ...string) error
+
+	setWallClock      func(int64) error
+	injectEntropy     func([]byte) error
+	machineIDPath     string
+	bootIDPath        string
+	bootIDStagingPath string
+	bindBootID        func(source, target string) error
 
 	reapStop chan struct{}
 	reapOnce sync.Once
@@ -182,6 +192,12 @@ func NewServer(cfg Config) *Server {
 		networkRootDir:       cfg.NetworkRootDir,
 		networkExpectedOwner: cfg.NetworkExpectedOwner,
 		networkIPRunner:      cfg.NetworkIPRunner,
+		setWallClock:         setGuestWallClock,
+		injectEntropy:        injectGuestEntropy,
+		machineIDPath:        "/etc/machine-id",
+		bootIDPath:           "/proc/sys/kernel/random/boot_id",
+		bootIDStagingPath:    "/run/.cellglen-boot-id",
+		bindBootID:           bindGuestBootID,
 		reapStop:             make(chan struct{}),
 	}
 
@@ -260,6 +276,12 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleNetworkBootstrap(w, r)
+	case "/bootstrap/runtime-sync-v1":
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handleRuntimeSync(w, r)
 	case "/broker/ca":
 		if r.Method != http.MethodPost {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -396,17 +418,18 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 }
 
 type initRequest struct {
-	AccessToken    *string             `json:"accessToken"`
-	DefaultUser    *string             `json:"defaultUser"`
-	DefaultWorkdir *string             `json:"defaultWorkdir"`
-	EnvVars        map[string]string   `json:"envVars"`
-	Timestamp      *string             `json:"timestamp"`
-	HyperloopIP    *string             `json:"hyperloopIP"`
-	LifecycleID    *string             `json:"lifecycleID"`
-	CABundle       *string             `json:"caBundle"`
-	BrokerCA       string              `json:"brokerCA,omitempty"`
-	BrokerEnvVars  map[string]string   `json:"brokerEnvVars,omitempty"`
-	GuestNetwork   *guestNetworkConfig `json:"guestNetwork,omitempty"`
+	AccessToken       *string             `json:"accessToken"`
+	DefaultUser       *string             `json:"defaultUser"`
+	DefaultWorkdir    *string             `json:"defaultWorkdir"`
+	EnvVars           map[string]string   `json:"envVars"`
+	Timestamp         *string             `json:"timestamp"`
+	EntropySeedBase64 string              `json:"entropySeedBase64,omitempty"`
+	HyperloopIP       *string             `json:"hyperloopIP"`
+	LifecycleID       *string             `json:"lifecycleID"`
+	CABundle          *string             `json:"caBundle"`
+	BrokerCA          string              `json:"brokerCA,omitempty"`
+	BrokerEnvVars     map[string]string   `json:"brokerEnvVars,omitempty"`
+	GuestNetwork      *guestNetworkConfig `json:"guestNetwork,omitempty"`
 }
 
 func (s *Server) handleInit(w http.ResponseWriter, r *http.Request) {
@@ -444,12 +467,12 @@ func (s *Server) handleInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Unlike versioned bootstrap endpoints, /init must tolerate optional
+	// fields sent by newer workers during rolling upgrades.
 	var req initRequest
-	if len(bytes.TrimSpace(body)) > 0 {
-		if err := json.Unmarshal(body, &req); err != nil {
-			writeJSONError(w, http.StatusBadRequest, "malformed init JSON")
-			return
-		}
+	if len(bytes.TrimSpace(body)) > 0 && json.Unmarshal(body, &req) != nil {
+		writeJSONError(w, http.StatusBadRequest, "malformed init JSON")
+		return
 	}
 
 	var brokerCAPEM []byte
@@ -474,6 +497,23 @@ func (s *Server) handleInit(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+	}
+
+	seed, ok := decodeEntropySeed(req.EntropySeedBase64)
+	if !ok {
+		writeJSONError(w, http.StatusBadRequest, "invalid entropy seed")
+		return
+	}
+	if len(seed) > 0 {
+		err := s.injectEntropy(seed)
+		wipeBytes(seed)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "failed injecting guest entropy")
+			return
+		}
+	}
+
+	if req.GuestNetwork != nil {
 		if err := s.applyGuestNetwork(r.Context(), req.GuestNetwork); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "failed applying guest network")
 			return
@@ -482,8 +522,7 @@ func (s *Server) handleInit(w http.ResponseWriter, r *http.Request) {
 
 	if req.Timestamp != nil && *req.Timestamp != "" {
 		if ts, err := time.Parse(time.RFC3339Nano, *req.Timestamp); err == nil {
-			tv := unix.NsecToTimeval(ts.UnixNano())
-			_ = unix.Settimeofday(&tv) // Best-effort; non-fatal if EPERM outside guest root.
+			_ = s.setWallClock(ts.UnixNano()) // Preserve best-effort /init timestamp handling.
 		}
 	}
 
@@ -526,6 +565,103 @@ func (s *Server) handleInit(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.tokens.IsSet() {
 		w.Header().Set("X-Envd-Init-Ready", "ready-v1")
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type runtimeSyncRequest struct {
+	TimestampUnixNano int64  `json:"timestampUnixNano"`
+	EntropySeedBase64 string `json:"entropySeedBase64"`
+	RotateIdentity    bool   `json:"rotateIdentity"`
+}
+
+func decodeStrictJSON(body []byte, dst any) bool {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return false
+	}
+	_, err := dec.Token()
+	return err == io.EOF
+}
+
+func decodeEntropySeed(encoded string) ([]byte, bool) {
+	if encoded == "" {
+		return nil, true
+	}
+	seed, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || len(seed) > maxEntropySeedBytes {
+		wipeBytes(seed) // DecodeString may return partial data on failure.
+		return nil, false
+	}
+	return seed, true
+}
+
+func (s *Server) handleRuntimeSync(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
+	w.Header().Set("Cache-Control", "no-store")
+
+	authorized := func() bool {
+		return s.initialized.Load() && s.tokens.IsSet() && s.authorizeHTTP(r, "")
+	}
+	if !authorized() {
+		writeJSONError(w, http.StatusUnauthorized, "invalid access token")
+		return
+	}
+
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRuntimeSyncBodyBytes))
+	defer wipeBytes(body)
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "runtime sync request too large")
+		} else {
+			writeJSONError(w, http.StatusBadRequest, "invalid runtime sync request")
+		}
+		return
+	}
+
+	var req *runtimeSyncRequest
+	if !decodeStrictJSON(body, &req) || req == nil || req.TimestampUnixNano < 0 {
+		writeJSONError(w, http.StatusBadRequest, "invalid runtime sync request")
+		return
+	}
+	seed, ok := decodeEntropySeed(req.EntropySeedBase64)
+	if !ok {
+		writeJSONError(w, http.StatusBadRequest, "invalid entropy seed")
+		return
+	}
+	defer wipeBytes(seed)
+
+	// Serialize identity replacement and recheck credentials after reading the body:
+	// /identity/rotate may have invalidated the token in the meantime.
+	if err := s.initLock.Acquire(r.Context()); err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "runtime sync lock unavailable")
+		return
+	}
+	defer s.initLock.Release()
+	if !authorized() {
+		writeJSONError(w, http.StatusUnauthorized, "invalid access token")
+		return
+	}
+
+	if req.TimestampUnixNano > 0 {
+		if err := s.setWallClock(req.TimestampUnixNano); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "failed setting guest clock")
+			return
+		}
+	}
+	if len(seed) > 0 {
+		if err := s.injectEntropy(seed); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "failed injecting guest entropy")
+			return
+		}
+	}
+	if req.RotateIdentity {
+		if err := s.rotateGuestIdentity(); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "failed rotating guest identity")
+			return
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

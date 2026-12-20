@@ -95,6 +95,12 @@ type FCBalloonStats struct {
 	SwapOut         int64 `json:"swap_out"`
 	MajorFaults     int64 `json:"major_faults"`
 	MinorFaults     int64 `json:"minor_faults"`
+	OOMKill         int64 `json:"oom_kill"`
+	AllocStall      int64 `json:"alloc_stall"`
+	AsyncScan       int64 `json:"async_scan"`
+	DirectScan      int64 `json:"direct_scan"`
+	AsyncReclaim    int64 `json:"async_reclaim"`
+	DirectReclaim   int64 `json:"direct_reclaim"`
 }
 
 func (s FCBalloonStats) HasGuestMemoryStats() bool { return s.TotalMemory > 0 }
@@ -314,6 +320,12 @@ func (c *FCBalloonClient) GetBalloonStats(ctx context.Context, sandboxID string)
 	s.SwapOut = max(0, s.SwapOut)
 	s.MajorFaults = max(0, s.MajorFaults)
 	s.MinorFaults = max(0, s.MinorFaults)
+	s.OOMKill = max(0, s.OOMKill)
+	s.AllocStall = max(0, s.AllocStall)
+	s.AsyncScan = max(0, s.AsyncScan)
+	s.DirectScan = max(0, s.DirectScan)
+	s.AsyncReclaim = max(0, s.AsyncReclaim)
+	s.DirectReclaim = max(0, s.DirectReclaim)
 	return s, nil
 }
 

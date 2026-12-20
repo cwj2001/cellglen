@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"slices"
 	"sync"
 	"time"
 
@@ -18,10 +19,12 @@ import (
 )
 
 const (
-	ephemeralCAValidity    = 48 * time.Hour
-	ephemeralCAClockSkew   = 5 * time.Minute
-	maxEphemeralCASandboxL = 128
-	defaultMaxLeafCerts    = 128
+	ephemeralCAValidity        = 30 * 24 * time.Hour
+	ephemeralCAClockSkew       = 5 * time.Minute
+	ephemeralLeafValidity      = 48 * time.Hour
+	ephemeralLeafRenewalMargin = time.Hour
+	maxEphemeralCASandboxL     = 128
+	defaultMaxLeafCerts        = 128
 )
 
 var (
@@ -35,6 +38,7 @@ var (
 // and are zeroed when Close is called on teardown, capture, or restore.
 type EphemeralCA struct {
 	mu        sync.RWMutex
+	now       func() time.Time // Optional clock, configured before use.
 	sandboxID string
 	cert      *x509.Certificate
 	certPEM   []byte
@@ -43,6 +47,13 @@ type EphemeralCA struct {
 	leafOrder []string
 	maxLeaves int
 	closed    bool
+}
+
+func (c *EphemeralCA) nowUTC() time.Time {
+	if c.now != nil {
+		return c.now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 func randomSerialNumber() (*big.Int, error) {
@@ -77,25 +88,22 @@ func GenerateEphemeralCA(sandboxID string) (*EphemeralCA, error) {
 	if err != nil {
 		return nil, errors.New("failed generating ephemeral CA key")
 	}
-	serial, err := randomSerialNumber()
-	if err != nil {
-		wipeECDSAKey(key)
-		return nil, errors.New("failed generating ephemeral CA serial")
-	}
 	ski, err := subjectKeyID(&key.PublicKey)
 	if err != nil {
 		wipeECDSAKey(key)
 		return nil, errors.New("failed computing ephemeral CA key ID")
 	}
-	now := time.Now().UTC()
+	ca := &EphemeralCA{
+		sandboxID: sandboxID,
+		key:       key,
+		leaves:    make(map[string]*tls.Certificate),
+		maxLeaves: defaultMaxLeafCerts,
+	}
 	tmpl := &x509.Certificate{
-		SerialNumber: serial,
 		Subject: pkix.Name{
 			CommonName:   "CellGlen Ephemeral CA (" + sandboxID + ")",
 			Organization: []string{"CellGlen"},
 		},
-		NotBefore:             now.Add(-ephemeralCAClockSkew),
-		NotAfter:              now.Add(ephemeralCAValidity),
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 		BasicConstraintsValid: true,
 		IsCA:                  true,
@@ -103,28 +111,33 @@ func GenerateEphemeralCA(sandboxID string) (*EphemeralCA, error) {
 		MaxPathLenZero:        true,
 		SubjectKeyId:          ski,
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
+	if err := ca.signRoot(tmpl, ca.nowUTC()); err != nil {
 		wipeECDSAKey(key)
-		return nil, errors.New("failed signing ephemeral CA certificate")
+		return nil, err
+	}
+	return ca, nil
+}
+
+// signRoot publishes the new root only after signing and parsing succeed.
+func (c *EphemeralCA) signRoot(tmpl *x509.Certificate, now time.Time) error {
+	serial, err := randomSerialNumber()
+	if err != nil {
+		return errors.New("failed generating ephemeral CA serial")
+	}
+	tmpl.SerialNumber = serial
+	tmpl.NotBefore = now.Add(-ephemeralCAClockSkew)
+	tmpl.NotAfter = now.Add(ephemeralCAValidity)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &c.key.PublicKey, c.key)
+	if err != nil {
+		return errors.New("failed signing ephemeral CA certificate")
 	}
 	parsed, err := x509.ParseCertificate(der)
 	if err != nil {
-		wipeECDSAKey(key)
-		return nil, errors.New("failed parsing ephemeral CA certificate")
+		return errors.New("failed parsing ephemeral CA certificate")
 	}
-	pemBytes := pem.EncodeToMemory(&pem.Block{
-		Type:  "CERTIFICATE",
-		Bytes: der,
-	})
-	return &EphemeralCA{
-		sandboxID: sandboxID,
-		cert:      parsed,
-		certPEM:   pemBytes,
-		key:       key,
-		leaves:    make(map[string]*tls.Certificate),
-		maxLeaves: defaultMaxLeafCerts,
-	}, nil
+	c.cert = parsed
+	c.certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	return nil
 }
 
 // CertPEM returns a fresh copy of the public Root CA certificate PEM.
@@ -138,9 +151,7 @@ func (c *EphemeralCA) CertPEM() []byte {
 	if c.closed || len(c.certPEM) == 0 {
 		return nil
 	}
-	out := make([]byte, len(c.certPEM))
-	copy(out, c.certPEM)
-	return out
+	return slices.Clone(c.certPEM)
 }
 
 // CertPEMString returns the public Root CA certificate PEM as a string.
@@ -161,6 +172,40 @@ func (c *EphemeralCA) Certificate() *x509.Certificate {
 	return c.cert
 }
 
+// NeedsRenewal reports whether the root expires within margin or has expired.
+func (c *EphemeralCA) NeedsRenewal(margin time.Duration) bool {
+	cert := c.Certificate()
+	return cert != nil && !c.nowUTC().Add(max(margin, 0)).Before(cert.NotAfter)
+}
+
+// Renew reissues the root with the same key and identity, retires all cached
+// leaves and returns a copy of the new public PEM for the guest trust store.
+func (c *EphemeralCA) Renew() ([]byte, error) {
+	if c == nil {
+		return nil, ErrEphemeralCAClosed
+	}
+	now := c.nowUTC()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.key == nil || c.cert == nil {
+		return nil, ErrEphemeralCAClosed
+	}
+	if err := c.renewLocked(now); err != nil {
+		return nil, err
+	}
+	return slices.Clone(c.certPEM), nil
+}
+
+func (c *EphemeralCA) renewLocked(now time.Time) error {
+	// Certificate callers may still hold the previous root. Never mutate it.
+	tmpl := *c.cert
+	if err := c.signRoot(&tmpl, now); err != nil {
+		return err
+	}
+	c.clearLeavesLocked()
+	return nil
+}
+
 // MintLeafCert returns a cached or freshly minted in-memory ECDSA P-256 TLS
 // server certificate with DNSNames: [canonicalHost] signed by this sandbox's
 // ephemeral CA.
@@ -168,9 +213,19 @@ func (c *EphemeralCA) MintLeafCert(host string) (*tls.Certificate, error) {
 	if c == nil {
 		return nil, ErrEphemeralCAClosed
 	}
+	return c.mintLeafCertAt(host, c.nowUTC())
+}
+
+func (c *EphemeralCA) mintLeafCertAt(host string, now time.Time) (*tls.Certificate, error) {
 	canonical, err := egress.CanonicalDomainName(host)
 	if err != nil {
 		return nil, errors.New("invalid leaf certificate hostname")
+	}
+
+	renewBy := now.Add(ephemeralLeafRenewalMargin)
+	usable := func(cached *tls.Certificate) bool {
+		return cached != nil && cached.Leaf != nil &&
+			renewBy.Before(cached.Leaf.NotAfter) && !now.Before(cached.Leaf.NotBefore)
 	}
 
 	c.mu.RLock()
@@ -178,7 +233,8 @@ func (c *EphemeralCA) MintLeafCert(host string) (*tls.Certificate, error) {
 		c.mu.RUnlock()
 		return nil, ErrEphemeralCAClosed
 	}
-	if cached, ok := c.leaves[canonical]; ok {
+	// A usable leaf cannot outlive the root: issuance caps its NotAfter.
+	if cached := c.leaves[canonical]; usable(cached) {
 		c.mu.RUnlock()
 		return cached, nil
 	}
@@ -189,8 +245,18 @@ func (c *EphemeralCA) MintLeafCert(host string) (*tls.Certificate, error) {
 	if c.closed || c.key == nil || c.cert == nil {
 		return nil, ErrEphemeralCAClosed
 	}
-	if cached, ok := c.leaves[canonical]; ok {
-		return cached, nil
+	if !renewBy.Before(c.cert.NotAfter) {
+		if err := c.renewLocked(now); err != nil {
+			return nil, err
+		}
+	}
+	if cached := c.leaves[canonical]; cached != nil {
+		if usable(cached) {
+			return cached, nil
+		}
+		wipeLeafKey(cached)
+		delete(c.leaves, canonical)
+		c.leafOrder = slices.DeleteFunc(c.leafOrder, func(host string) bool { return host == canonical })
 	}
 	if c.maxLeaves <= 0 {
 		c.maxLeaves = defaultMaxLeafCerts
@@ -210,7 +276,10 @@ func (c *EphemeralCA) MintLeafCert(host string) (*tls.Certificate, error) {
 		wipeECDSAKey(leafKey)
 		return nil, errors.New("failed generating leaf serial")
 	}
-	now := time.Now().UTC()
+	leafNotAfter := now.Add(ephemeralLeafValidity)
+	if leafNotAfter.After(c.cert.NotAfter) {
+		leafNotAfter = c.cert.NotAfter
+	}
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject: pkix.Name{
@@ -218,7 +287,7 @@ func (c *EphemeralCA) MintLeafCert(host string) (*tls.Certificate, error) {
 		},
 		DNSNames:              []string{canonical},
 		NotBefore:             now.Add(-ephemeralCAClockSkew),
-		NotAfter:              now.Add(ephemeralCAValidity),
+		NotAfter:              leafNotAfter,
 		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
@@ -259,20 +328,26 @@ func (c *EphemeralCA) Close() {
 	c.closed = true
 	wipeECDSAKey(c.key)
 	c.key = nil
-	for host, leaf := range c.leaves {
-		if leaf != nil {
-			if ek, ok := leaf.PrivateKey.(*ecdsa.PrivateKey); ok {
-				wipeECDSAKey(ek)
-			}
-			leaf.PrivateKey = nil
-		}
-		delete(c.leaves, host)
-	}
+	c.clearLeavesLocked()
 	c.leaves = nil
-	c.leafOrder = nil
 	clear(c.certPEM)
 	c.certPEM = nil
 	c.cert = nil
+}
+
+func (c *EphemeralCA) clearLeavesLocked() {
+	for _, leaf := range c.leaves {
+		wipeLeafKey(leaf)
+	}
+	clear(c.leaves)
+	c.leafOrder = nil
+}
+
+func wipeLeafKey(leaf *tls.Certificate) {
+	if key, ok := leaf.PrivateKey.(*ecdsa.PrivateKey); ok {
+		wipeECDSAKey(key)
+	}
+	leaf.PrivateKey = nil
 }
 
 func wipeECDSAKey(k *ecdsa.PrivateKey) {

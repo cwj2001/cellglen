@@ -252,7 +252,7 @@ func (g *handshakeGuest) reset() {
 
 func (g *handshakeGuest) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
-	case "/health", "/init", "/envs", "/bootstrap/network-v1", "/bootstrap/storage-v1", "/identity/rotate", "/unfreeze":
+	case "/health", "/init", "/envs", "/bootstrap/network-v1", "/bootstrap/storage-v1", "/bootstrap/runtime-sync-v1", "/identity/rotate", "/unfreeze":
 	case "/files":
 		path := r.URL.Query().Get("path")
 		if r.Method != http.MethodGet || (path != "/etc/hostname" && path != core.ReadinessPath) {
@@ -378,6 +378,8 @@ func (g *handshakeGuest) legacy(tb testing.TB, policy egress.Captured, restored 
 			defer response.Body.Close()
 			w.Header().Set("Content-Type", response.Header.Get("Content-Type"))
 			_, _ = io.Copy(w, response.Body)
+		case "POST /bootstrap/runtime-sync-v1":
+			http.NotFound(w, r)
 		case "GET /files", "POST /identity/rotate", "POST /unfreeze":
 			g.ServeHTTP(w, r)
 		default:
@@ -411,13 +413,14 @@ func handshakeEngine(t *testing.T, w *Worker, i core.Instance) *Firecracker {
 
 func TestEnvdHandshakeFastPathVsLegacyFallback(t *testing.T) {
 	const (
-		health   = "GET /health"
-		init     = "POST /init"
-		hostname = "GET /files?path=%2Fetc%2Fhostname"
-		process  = "POST /process.Process/Start"
-		rotate   = "POST /identity/rotate"
-		thaw     = "POST /unfreeze"
-		network  = "POST /bootstrap/network-v1"
+		health      = "GET /health"
+		init        = "POST /init"
+		hostname    = "GET /files?path=%2Fetc%2Fhostname"
+		process     = "POST /process.Process/Start"
+		rotate      = "POST /identity/rotate"
+		runtimeSync = "POST /bootstrap/runtime-sync-v1"
+		thaw        = "POST /unfreeze"
+		network     = "POST /bootstrap/network-v1"
 
 		appliedHeader = "X-Envd-Guest-Network"
 		readyHeader   = "X-Envd-Init-Ready"
@@ -433,9 +436,9 @@ func TestEnvdHandshakeFastPathVsLegacyFallback(t *testing.T) {
 	}{
 		{name: "Fast", want: []string{health, init}},
 		{name: "Storage", storage: true, want: []string{health, init, "POST /bootstrap/storage-v1", "GET /files?path=" + url.QueryEscape(core.ReadinessPath)}},
-		{name: "Restore", restored: true, want: []string{health, network, rotate, hostname, rotate, thaw, hostname, health}},
+		{name: "Restore", restored: true, want: []string{health, network, rotate, hostname, rotate, runtimeSync, thaw, hostname, health}},
 		{name: "Legacy", legacy: true, want: []string{health, init, process, hostname, health}},
-		{name: "LegacyRestore", legacy: true, restored: true, want: []string{health, process, rotate, hostname, rotate, thaw, hostname, health}},
+		{name: "LegacyRestore", legacy: true, restored: true, want: []string{health, process, rotate, hostname, rotate, runtimeSync, thaw, hostname, health}},
 		{name: "MissingApplied", initHeader: appliedHeader, want: []string{health, init, network}},
 		{name: "AmbiguousApplied", initHeader: appliedHeader, duplicate: true, want: []string{health, init, network}},
 		{name: "MissingReady", initHeader: readyHeader, want: []string{health, init, hostname, health}},
@@ -492,6 +495,18 @@ func TestEnvdHandshakeFastPathVsLegacyFallback(t *testing.T) {
 				case tc.initHeader != "" && call == health && !first:
 					// Distinguish the readiness proof from both earlier replies.
 					w = handshakeWriter{w, func(h http.Header) { h.Set(versionHeader, proofVersion) }}
+				case call == runtimeSync && !tc.legacy:
+					// Check the clone request on the wire, then keep the real envd
+					// from changing the test host's clock and machine/boot IDs.
+					req := checkRuntimeSyncRequest(t, r, true)
+					req.TimestampUnixNano, req.RotateIdentity = 0, nil
+					body, err := json.Marshal(req)
+					if err != nil {
+						t.Error(err)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					r.Body = io.NopCloser(bytes.NewReader(body))
 				case tc.failBootstrap && call == network:
 					token := handshakeToken
 					if tc.restored {

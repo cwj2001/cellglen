@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/worker"
@@ -275,12 +276,16 @@ func TestBalloonReclaimConfigure(t *testing.T) {
 
 func TestBalloonReclaimValidation(t *testing.T) {
 	l := newBalloonLab(t, BalloonReclaimConfig{}, "vm")
+	if data, err := json.Marshal(BalloonReclaimConfig{}); err != nil || string(data) != "{}" {
+		t.Fatalf("unset options must be omitted for older readers: %s, %v", data, err)
+	}
 	if _, err := NewBalloonReclaimController(nil, BalloonReclaimConfig{}); err == nil {
 		t.Fatal("accepted nil driver")
 	}
 	for _, invalid := range []BalloonReclaimConfig{
 		{MinGuestHeadroomMiB: -1}, {MaxReclaimRatio: -0.1}, {MaxReclaimRatio: 1}, {MaxReclaimRatio: math.NaN()}, {MaxReclaimRatio: math.Inf(1)},
 		{MinStepMiB: -1}, {IdleDwellTime: -1}, {Cooldown: -1}, {StatsPollingIntervalS: -1},
+		{MaxConcurrency: -1}, {PerVMTimeout: -1},
 		{PressureHighWatermark: 1}, {PressureLowWatermark: -1}, {PressureLowWatermark: 0.8}, {PressureHighWatermark: 0.5},
 		{PressureHighWatermark: math.NaN()}, {PressureLowWatermark: math.Inf(1)},
 	} {
@@ -492,6 +497,73 @@ func TestBalloonReclaimCooldownAndHysteresis(t *testing.T) {
 	checkBalloonPatches(t, l.vms["residual"], 0)
 }
 
+func TestBalloonReclaimGuestPressure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		bump func(*worker.FCBalloonStats)
+	}{
+		{"oom_kill", func(s *worker.FCBalloonStats) { s.OOMKill++ }},
+		{"alloc_stall", func(s *worker.FCBalloonStats) { s.AllocStall++ }},
+		{"direct_reclaim", func(s *worker.FCBalloonStats) { s.DirectReclaim++ }},
+		{"major_faults", func(s *worker.FCBalloonStats) { s.MajorFaults++ }},
+		{"swap_in", func(s *worker.FCBalloonStats) { s.SwapIn++ }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newBalloonLab(t, BalloonReclaimConfig{}, "guest", "healthy")
+			guest, vm := balloonCandidate("guest"), l.vms["guest"]
+			bump := func() {
+				vm.mu.Lock()
+				tc.bump(&vm.stats)
+				vm.mu.Unlock()
+			}
+			// Nonzero historical counts are harmless. Only a new event blocks inflation.
+			bump()
+			neutral := HostMemoryPressure{TotalBytes: 1000 << 20, AvailableBytes: 300 << 20}
+			checkBalloonDecision(t, l.reconcile(t, neutral, guest).Decisions[0], "unchanged", 0, 0)
+			bump()
+			checkBalloonDecision(t, l.reconcile(t, balloonDeficit(128), guest).Decisions[0], "skipped_guest_pressure", 0, 0)
+			checkBalloonPatches(t, vm)
+			checkBalloonDecision(t, l.reconcile(t, balloonDeficit(128), guest).Decisions[0], "inflated", 0, 128)
+
+			// Back off immediately, even during cooldown. The sibling covers
+			// both the host's 64 MiB deficit and the guest's 32 MiB release.
+			bump()
+			r := l.reconcile(t, balloonDeficit(64), guest, balloonCandidate("healthy"))
+			checkBalloonDecision(t, r.Decisions[0], "deflated", 128, 96)
+			checkBalloonDecision(t, r.Decisions[1], "inflated", 0, 96)
+			checkBalloonPatches(t, l.vms["healthy"], 96)
+			l.advance(5 * time.Second)
+			checkBalloonDecision(t, l.reconcile(t, balloonDeficit(32), guest).Decisions[0], "inflated", 96, 128)
+			checkBalloonPatches(t, vm, 128, 96, 128)
+		})
+	}
+}
+
+func TestBalloonReclaimGuestPressureLimits(t *testing.T) {
+	l := newBalloonLab(t, BalloonReclaimConfig{}, "vm")
+	vm, guest := l.vms["vm"], balloonCandidate("vm")
+	l.reconcile(t, balloonDeficit(32), guest)
+	vm.mu.Lock()
+	vm.stats.OOMKill++
+	vm.mu.Unlock()
+	// MinStepMiB exceeds a quarter of this small balloon.
+	checkBalloonDecision(t, l.reconcile(t, balloonDeficit(64), guest).Decisions[0], "deflated", 32, 16)
+
+	if _, err := l.ConfigureSandboxDefault(t.Context(), "vm", 1024); err != nil {
+		t.Fatal(err)
+	}
+	vm.mu.Lock()
+	vm.stats.OOMKill++
+	vm.mu.Unlock()
+	// A new lifetime must not compare against the old guest's counters.
+	checkBalloonDecision(t, l.reconcile(t, balloonDeficit(128), guest).Decisions[0], "inflated", 0, 128)
+	vm.mu.Lock()
+	vm.stats.OOMKill++
+	vm.mu.Unlock()
+	low := HostMemoryPressure{TotalBytes: 1024 << 20, AvailableBytes: 900 << 20}
+	checkBalloonDecision(t, l.reconcile(t, low, guest).Decisions[0], "deflated", 128, 0)
+}
+
 func TestBalloonReclaimInstantDeflation(t *testing.T) {
 	l := newBalloonLab(t, BalloonReclaimConfig{}, "wake", "small", "untracked")
 	ctx := t.Context()
@@ -580,10 +652,105 @@ func TestBalloonReclaimErrorIsolationAndForget(t *testing.T) {
 	}
 }
 
+// Use synctest's clock so the number of concurrent GET and PATCH waves is
+// observable without depending on scheduler or socket latency under -race.
+const balloonRPCLatency = 100 * time.Millisecond
+
+type timedBalloonDriver struct {
+	BalloonDriver
+	stallMethod string
+}
+
+func (d timedBalloonDriver) wait(ctx context.Context, method, id string) error {
+	if id == "stalled" && method == d.stallMethod {
+		<-ctx.Done()
+	} else {
+		time.Sleep(balloonRPCLatency)
+	}
+	return ctx.Err()
+}
+
+func (d timedBalloonDriver) GetBalloonStats(ctx context.Context, id string) (worker.FCBalloonStats, error) {
+	return worker.FCBalloonStats{TotalMemory: 1024 << 20, AvailableMemory: 768 << 20}, d.wait(ctx, "GET", id)
+}
+
+func (d timedBalloonDriver) SetBalloonTarget(ctx context.Context, id string, _ int64) error {
+	return d.wait(ctx, "PATCH", id)
+}
+
+func TestBalloonReclaimParallel(t *testing.T) {
+	const count = 64
+	candidates := make([]SandboxBalloonCandidate, count)
+	for i := range candidates {
+		candidates[i] = balloonCandidate(fmt.Sprintf("vm-%02d", count-1-i))
+	}
+	for _, tc := range []struct{ limit, workers int }{{0, 16}, {8, 8}, {64, 16}} {
+		t.Run(fmt.Sprintf("limit-%d", tc.limit), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, err := NewBalloonReclaimController(timedBalloonDriver{}, BalloonReclaimConfig{MaxConcurrency: tc.limit})
+				if err != nil {
+					t.Fatal(err)
+				}
+				start := time.Now()
+				r, err := c.Reconcile(t.Context(), balloonDeficit(32*count+1), candidates)
+				if err != nil || r.Inflated != count || len(r.Decisions) != count {
+					t.Fatalf("parallel reconcile: %+v, %v", r, err)
+				}
+				want := 2 * time.Duration(count/tc.workers) * balloonRPCLatency
+				if elapsed := time.Since(start); elapsed != want {
+					t.Fatalf("GET and PATCH took %v, want %v with %d workers", elapsed, want, tc.workers)
+				}
+				for i, d := range r.Decisions {
+					if d.SandboxID != candidates[i].SandboxID {
+						t.Fatalf("decision %d for %s, want %s", i, d.SandboxID, candidates[i].SandboxID)
+					}
+					target := int64(32)
+					if d.SandboxID == "vm-00" {
+						target++ // The first ID is the last candidate.
+					}
+					checkBalloonDecision(t, d, "inflated", 0, target)
+				}
+			})
+		})
+	}
+}
+
+func TestBalloonReclaimPerVMTimeout(t *testing.T) {
+	for _, method := range []string{"GET", "PATCH"} {
+		t.Run(method, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, err := NewBalloonReclaimController(timedBalloonDriver{stallMethod: method}, BalloonReclaimConfig{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+				defer cancel()
+				start := time.Now()
+				r, err := c.Reconcile(ctx, balloonDeficit(128), []SandboxBalloonCandidate{balloonCandidate("stalled"), balloonCandidate("healthy")})
+				if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil || r.Errors != 1 || r.Inflated != 1 {
+					t.Fatalf("timeout not isolated: %+v, %v", r, err)
+				}
+				if elapsed := time.Since(start); elapsed != 250*time.Millisecond+balloonRPCLatency {
+					t.Fatalf("unexpected reconcile duration: %v", elapsed)
+				}
+				checkBalloonDecision(t, r.Decisions[0], "error", 0, 0)
+				if !errors.Is(r.Decisions[0].Err, context.DeadlineExceeded) {
+					t.Fatalf("stalled VM lost its timeout: %+v", r.Decisions[0])
+				}
+				target := int64(128)
+				if method == "PATCH" {
+					target = 64 // Both guests contributed to allocation before the PATCH timed out.
+				}
+				checkBalloonDecision(t, r.Decisions[1], "inflated", 0, target)
+			})
+		})
+	}
+}
+
 func TestBalloonReclaimConcurrentFences(t *testing.T) {
 	for _, action := range []string{"mark", "wake", "forget and reuse", "reconfigure", "mark during PATCH", "mark during sibling poll"} {
 		t.Run(action, func(t *testing.T) {
-			l := newBalloonLab(t, BalloonReclaimConfig{}, "vm", "sibling")
+			l := newBalloonLab(t, BalloonReclaimConfig{PerVMTimeout: 2 * time.Second}, "vm", "sibling")
 			vm := l.vms["vm"]
 			blocked, method := vm, "GET"
 			candidates := []SandboxBalloonCandidate{balloonCandidate("vm")}

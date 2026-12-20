@@ -295,7 +295,12 @@ func TestFCBalloonOperations(t *testing.T) {
 		fcBalloonExchange{"PATCH", "/balloon", `{"amount_mib":45}`, 204, ""},
 		fcBalloonExchange{"PATCH", "/balloon/statistics", `{"stats_polling_interval_s":2}`, 200, `{}`},
 		fcBalloonExchange{"GET", "/balloon", "", 200, `{"amount_mib":45,"deflate_on_oom":true,"stats_polling_interval_s":2,"free_page_reporting":true,"future_field":1}`},
-		fcBalloonExchange{"GET", "/balloon/statistics", "", 200, `{"target_pages":11520,"actual_pages":10240,"target_mib":45,"actual_mib":40,"free_memory":300,"available_memory":600,"total_memory":4096,"disk_caches":200,"swap_in":17,"swap_out":18,"major_faults":19,"minor_faults":20,"hugetlb_allocations":21,"oom_kill":1}`},
+		fcBalloonExchange{"GET", "/balloon/statistics", "", 200, `{
+			"target_pages":11520,"actual_pages":10240,"target_mib":45,"actual_mib":40,
+			"free_memory":300,"available_memory":600,"total_memory":4096,"disk_caches":200,
+			"swap_in":17,"swap_out":18,"major_faults":19,"minor_faults":20,"hugetlb_allocations":21,
+			"oom_kill":1,"alloc_stall":2,"async_scan":3,"direct_scan":4,"async_reclaim":5,"direct_reclaim":6
+		}`},
 		fcBalloonExchange{"PATCH", "/balloon", `{"amount_mib":0}`, 200, ""},
 		fcBalloonExchange{"PATCH", "/balloon/statistics", `{"stats_polling_interval_s":0}`, 204, ""},
 	))
@@ -315,6 +320,7 @@ func TestFCBalloonOperations(t *testing.T) {
 		TargetPages: 11520, ActualPages: 10240, TargetMiB: 45, ActualMiB: 40,
 		FreeMemory: 300, AvailableMemory: 600, TotalMemory: 4096, DiskCaches: 200,
 		SwapIn: 17, SwapOut: 18, MajorFaults: 19, MinorFaults: 20,
+		OOMKill: 1, AllocStall: 2, AsyncScan: 3, DirectScan: 4, AsyncReclaim: 5, DirectReclaim: 6,
 	}
 	if err != nil || stats != want || !stats.HasGuestMemoryStats() || stats.EffectiveAvailableBytes() != 600 {
 		t.Fatalf("stats = %+v, %v", stats, err)
@@ -329,7 +335,11 @@ func TestFCBalloonOperations(t *testing.T) {
 
 func TestFCBalloonOptionalGuestCounters(t *testing.T) {
 	client := testFCBalloonClient(t, fcBalloonSequence(t,
-		fcBalloonExchange{"GET", "/balloon/statistics", "", 200, `{"actual_mib":0,"free_memory":-1,"available_memory":-1,"total_memory":-1,"disk_caches":-1,"swap_in":-1,"swap_out":-1,"major_faults":-1,"minor_faults":-1}`},
+		fcBalloonExchange{"GET", "/balloon/statistics", "", 200, `{
+			"actual_mib":0,"free_memory":-1,"available_memory":-1,"total_memory":-1,"disk_caches":-1,
+			"swap_in":-1,"swap_out":-1,"major_faults":-1,"minor_faults":-1,
+			"oom_kill":-1,"alloc_stall":-1,"async_scan":-1,"direct_scan":-1,"async_reclaim":-1,"direct_reclaim":-1
+		}`},
 		fcBalloonExchange{"GET", "/balloon/statistics", "", 200, `{"actual_mib":1,"total_memory":1000,"free_memory":500,"disk_caches":100}`},
 	))
 	stats, err := client.GetBalloonStats(t.Context(), "vm")
