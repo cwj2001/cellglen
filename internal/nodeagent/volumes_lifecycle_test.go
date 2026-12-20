@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -154,6 +155,142 @@ func TestAgentConfiguredVolumeStore(t *testing.T) {
 	}
 	if _, err := h.agent.volumeStore.GetVolume(t.Context(), "large"); !errors.Is(err, volumes.ErrNotFound) {
 		t.Fatalf("failed provision retained metadata: %v", err)
+	}
+}
+
+func TestAgentSharedVolumeStore(t *testing.T) {
+	ctx := t.Context()
+	store, err := volumes.NewSQLiteStore(filepath.Join(t.TempDir(), "shared.sqlite"))
+	mustOK(t, err)
+	t.Cleanup(func() { store.Close() })
+	objects := volumes.NewMemoryObjectClient()
+	driver, err := volumes.NewObjectStoreDriver(volumes.ObjectStoreDriverConfig{
+		Client: objects, Prefix: "shared", ScratchDir: t.TempDir(), SkipFormat: true,
+	})
+	mustOK(t, err)
+	manager, err := volumes.NewManager(volumes.ManagerConfig{Store: store, Driver: driver})
+	mustOK(t, err)
+	v, err := manager.Create(ctx, volumes.VolumeSpec{ID: "work", Name: "work", SizeMiB: 1})
+	mustOK(t, err)
+
+	h, e := autoPauseHarness(t, 13000, 13009)
+	h.cfg.Volumes = &VolumeNodeConfig{Store: store, ObjectClient: objects, ObjectPrefix: "shared"}
+	startSuspensionHarness(t, h, e, true)
+	scratch, err := os.Stat(filepath.Join(h.cfg.StateDir, "volume-data"))
+	mustOK(t, err)
+	if !scratch.IsDir() || scratch.Mode().Perm() != 0700 {
+		t.Fatalf("bad volume scratch directory: %v", scratch.Mode())
+	}
+	drives, err := h.agent.AttachSandboxVolumes(ctx, "sandbox", []VolumeAttachmentRequest{{VolumeID: v.ID}})
+	mustOK(t, err)
+	writeVolumeMarker(t, drives[0].HostPath, "shared data")
+	mustOK(t, h.agent.DetachSandboxVolumes(ctx, "sandbox"))
+	mustOK(t, h.agent.Close())
+
+	// The caller still owns the store and can read the published image.
+	_, err = store.GetVolume(ctx, v.ID)
+	mustOK(t, err)
+	stage, err := driver.Stage(ctx, v, drives[0].FenceToken, t.TempDir())
+	mustOK(t, err)
+	defer stage.Release()
+	checkVolumeMarker(t, stage.HostPath, "shared data")
+}
+
+type quiesceVolumeEngine struct {
+	*volumeEngine
+	calls    []string
+	quiesced []worker.FCVolumeDrive
+	deadline time.Time
+}
+
+func (e *quiesceVolumeEngine) SyncGuestVolumeDrives(ctx context.Context, _ core.Instance, drives []worker.FCVolumeDrive) error {
+	e.calls = append(e.calls, "sync")
+	e.quiesced = drives
+	e.deadline, _ = ctx.Deadline()
+	return context.DeadlineExceeded
+}
+
+func (e *quiesceVolumeEngine) UnmountGuestVolumeDrives(ctx context.Context, _ core.Instance, drives []worker.FCVolumeDrive) error {
+	e.calls = append(e.calls, "unmount")
+	e.quiesced = drives
+	e.deadline, _ = ctx.Deadline()
+	return errors.New("busy")
+}
+
+func (e *quiesceVolumeEngine) PauseResident(ctx context.Context, i core.Instance, op worker.SuspensionIntent) error {
+	e.calls = append(e.calls, "pause")
+	return e.volumeEngine.PauseResident(ctx, i, op)
+}
+
+func (e *quiesceVolumeEngine) CaptureSuspended(ctx context.Context, i core.Instance, id string, op worker.SuspensionIntent) (string, error) {
+	e.calls = append(e.calls, "capture")
+	return e.volumeEngine.CaptureSuspended(ctx, i, id, op)
+}
+
+func (e *quiesceVolumeEngine) Remove(ctx context.Context, i core.Instance) error {
+	e.calls = append(e.calls, "remove")
+	return e.volumeEngine.Remove(ctx, i)
+}
+
+type quiesceVolumeBackend struct {
+	volumes.Driver
+	volumes.Store
+	engine *quiesceVolumeEngine
+}
+
+func (b *quiesceVolumeBackend) SyncAndRelease(ctx context.Context, stage *volumes.StagedVolume) error {
+	b.engine.calls = append(b.engine.calls, "release")
+	return b.Driver.SyncAndRelease(ctx, stage)
+}
+
+func (b *quiesceVolumeBackend) DetachVolume(ctx context.Context, id, sandbox string, token uint64, now time.Time) (volumes.Volume, error) {
+	b.engine.calls = append(b.engine.calls, "detach")
+	return b.Store.DetachVolume(ctx, id, sandbox, token, now)
+}
+
+func TestAgentVolumeQuiesce(t *testing.T) {
+	for _, tc := range []struct{ name, level, want string }{
+		{"running", "", "unmount remove release detach"},
+		{"paused", "resident", "pause remove release detach"},
+		{"hibernated", "hibernate", "sync pause capture remove release remove detach"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			h, base := autoPauseHarness(t, 13000, 13009)
+			h.cfg.Worker.OperationTimeoutSeconds, base.cfg.OperationTimeoutSeconds = 30, 30
+			e := &quiesceVolumeEngine{volumeEngine: &volumeEngine{suspensionStateEngine: base}}
+			store, err := volumes.NewSQLiteStore(filepath.Join(t.TempDir(), "metadata.sqlite"))
+			mustOK(t, err)
+			t.Cleanup(func() { store.Close() })
+			driver, err := volumes.NewLocalDriver(volumes.LocalDriverConfig{RootDir: t.TempDir(), SkipFormat: true})
+			mustOK(t, err)
+			b := &quiesceVolumeBackend{Driver: driver, Store: store, engine: e}
+			manager, err := volumes.NewManager(volumes.ManagerConfig{Driver: b, Store: b})
+			mustOK(t, err)
+			_, err = manager.Create(ctx, volumes.VolumeSpec{ID: "work", Name: "work", SizeMiB: 1})
+			mustOK(t, err)
+			h.cfg.Volumes = &VolumeNodeConfig{Manager: manager}
+			s := startRemoteSuspensionHarness(t, h, e, true)
+			q := h.request()
+			q.Volumes = []VolumeAttachmentRequest{{VolumeID: "work"}}
+			i, err := s.Create(ctx, q)
+			mustOK(t, err)
+			if tc.level != "" {
+				_, err = h.agent.Suspend(ctx, i.ID, tc.level, "sleep")
+				mustOK(t, err)
+			}
+			if tc.level == "hibernate" {
+				// Even a direct call must skip the retained, unstaged lease.
+				h.agent.quiesceSandboxVolumes(ctx, i, true)
+			}
+			mustOK(t, s.Remove(ctx, i.ID))
+			if got := strings.Join(e.calls, " "); got != tc.want {
+				t.Fatalf("calls: %s, want %s", got, tc.want)
+			}
+			if tc.level != "resident" && (!slices.Equal(e.quiesced, e.drives) || e.deadline.IsZero() || time.Until(e.deadline) > 5*time.Second) {
+				t.Fatalf("quiesced drives %+v, deadline %v", e.quiesced, e.deadline)
+			}
+		})
 	}
 }
 

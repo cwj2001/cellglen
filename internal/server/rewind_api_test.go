@@ -272,14 +272,21 @@ type rewindAPITestBackend struct {
 	captures int
 	deleted  []string
 	restored string
+	err      error
 }
 
 func (b *rewindAPITestBackend) CaptureStep(_ context.Context, id nodeagent.SandboxIdentity, step string) (nodeagent.StepArtifact, error) {
+	if b.err != nil {
+		return nodeagent.StepArtifact{}, b.err
+	}
 	b.captures++
 	return nodeagent.StepArtifact{Ref: fmt.Sprintf("%s-%d", step, b.captures), Meta: map[string]string{"key": id.AccessToken}}, nil
 }
 
 func (b *rewindAPITestBackend) RestoreInPlace(_ context.Context, id nodeagent.SandboxIdentity, a nodeagent.StepArtifact) (nodeagent.SandboxIdentity, error) {
+	if b.err != nil {
+		return nodeagent.SandboxIdentity{}, b.err
+	}
 	if a.Meta["key"] != id.AccessToken {
 		return nodeagent.SandboxIdentity{}, errors.New("wrong artifact owner")
 	}
@@ -297,6 +304,22 @@ func (b *rewindAPITestBackend) VerifySandboxState(_ context.Context, id nodeagen
 		return errors.New("wrong sandbox identity")
 	}
 	return nil
+}
+
+func TestRewindAPIWritableVolumes(t *testing.T) {
+	b := &rewindAPITestBackend{}
+	manager, err := nodeagent.NewRewindManager(b, nodeagent.RewindConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := rewindAPITestMux(manager, &rewindAPITestAuthorizer{id: rewindAPITestIdentity()})
+	rewindAPITestRequest(t, mux, "POST", rewindAPICreatePath, `{"step":"one"}`, "application/json", 201)
+	b.err = nodeagent.ErrRewindVolumesAttached
+	const want = `{"code":409,"message":"step checkpoints and rewind are not supported while writable volumes are attached"}`
+	got := rewindAPITestRequest(t, mux, "POST", rewindAPICreatePath, `{"step":"two"}`, "application/json", 409)
+	rewindAPITestJSON(t, got, want)
+	got = rewindAPITestRequest(t, mux, "POST", rewindAPIRestorePath, `{"step":"one"}`, "application/json", 409)
+	rewindAPITestJSON(t, got, want)
 }
 
 func TestRewindAPIManager(t *testing.T) {

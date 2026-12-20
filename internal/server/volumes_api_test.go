@@ -11,8 +11,86 @@ import (
 	"testing"
 
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/nodeagent/checkpointtest"
+	"github.com/cwj2001/cellglen/internal/testpg"
 	"github.com/cwj2001/cellglen/internal/volumes"
 )
+
+func TestVolumeInvalidBackend(t *testing.T) {
+	for _, backend := range []string{"object", "unknown"} {
+		t.Run(backend, func(t *testing.T) {
+			cfg := Config{DataDir: t.TempDir(), Volumes: &VolumesConfig{Enabled: true, Backend: backend}}
+			api, err := openVolumes(t.Context(), &cfg)
+			if err == nil {
+				api.store.Close()
+				t.Fatalf("accepted backend %q without a checkpoint store", backend)
+			}
+		})
+	}
+}
+
+func TestVolumeObjectBackend(t *testing.T) {
+	ctx := t.Context()
+	bucket := checkpointtest.New(t)
+	cfg := Config{DataDir: t.TempDir(), Volumes: &VolumesConfig{Enabled: true, Backend: "object"}, CheckpointStore: &bucket.Config}
+	api, err := openVolumes(ctx, &cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer api.store.Close()
+	v, err := api.manager.Create(ctx, volumes.VolumeSpec{ID: "work", Name: "work", SizeMiB: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bucket.Mu.Lock()
+	_, published := bucket.Objects[bucket.Config.Prefix+"/volume-store/volumes/work/head.json"]
+	bucket.Mu.Unlock()
+	if !published {
+		t.Fatal("missing volume head in checkpoint bucket")
+	}
+	_, a, err := api.manager.Attach(ctx, volumes.AttachSpec{VolumeID: v.ID, SandboxID: "box", NodeID: "node"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage, err := api.manager.Stage(ctx, v.ID, a.FenceToken, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stage.Release()
+	if file, err := os.Stat(stage.HostPath); err != nil || file.Size() != 8<<20 {
+		t.Fatalf("missing staged object image: %v", err)
+	}
+}
+
+func TestVolumePostgresStore(t *testing.T) {
+	ctx := t.Context()
+	pg := testpg.New(t)
+	cfg := Config{DataDir: pg.DataDir, PostgresDSNFile: pg.DSNFile, PostgresSchema: pg.Schema, Volumes: &VolumesConfig{Enabled: true, Backend: "local"}}
+	open := func() *volumeAPI {
+		t.Helper()
+		api, err := openVolumes(ctx, &cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { api.store.Close() })
+		if _, ok := api.store.(*volumes.PostgresStore); !ok {
+			t.Fatalf("unexpected catalog %T", api.store)
+		}
+		return api
+	}
+	api := open()
+	v, err := api.manager.Create(ctx, volumes.VolumeSpec{Name: "cache", SizeMiB: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := api.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := open().manager.Get(ctx, v.ID)
+	if err != nil || got.Name != v.Name || got.CreatedAt != v.CreatedAt || got.Revision != v.Revision {
+		t.Fatalf("reopened volume: %+v, %v", got, err)
+	}
+}
 
 type volumeHTTPWorker struct{ *controllerStateEngine }
 
@@ -103,6 +181,9 @@ func TestVolumesAPI(t *testing.T) {
 	}
 	cfg.Volumes = &VolumesConfig{Enabled: true}
 	app, srv = start()
+	if _, ok := app.volumes.store.(*volumes.SQLiteStore); !ok {
+		t.Fatalf("unexpected default catalog %T", app.volumes.store)
+	}
 	for _, tc := range []struct{ method, path string }{{"GET", ""}, {"POST", ""}, {"GET", "/one"}, {"DELETE", "/one"}} {
 		call("", tc.method, tc.path, "", 401)
 	}

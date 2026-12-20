@@ -114,6 +114,8 @@ func rewindReject(w http.ResponseWriter, err error) {
 		reject(w, http.StatusBadRequest, "invalid step or sandbox ID")
 	case errors.Is(err, nodeagent.ErrStepNotFound), errors.Is(err, nodeagent.ErrSandboxNotFound):
 		reject(w, http.StatusNotFound, "step or sandbox not found")
+	case errors.Is(err, nodeagent.ErrRewindVolumesAttached):
+		reject(w, http.StatusConflict, "step checkpoints and rewind are not supported while writable volumes are attached")
 	case errors.Is(err, nodeagent.ErrStepExists), errors.Is(err, nodeagent.ErrRewindInProgress):
 		reject(w, http.StatusConflict, "step already exists or sandbox is busy")
 	default:

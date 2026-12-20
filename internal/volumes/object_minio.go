@@ -52,7 +52,7 @@ func (c *MinIOObjectClient) PutObject(ctx context.Context, key string, r io.Read
 	if err != nil {
 		return ObjectInfo{}, minioError(err)
 	}
-	return ObjectInfo{Key: key, Size: info.Size, ETag: info.ETag}, nil
+	return ObjectInfo{Key: key, Size: info.Size, ETag: info.ETag, LastModified: info.LastModified}, nil
 }
 
 func (c *MinIOObjectClient) GetObject(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error) {
@@ -62,7 +62,7 @@ func (c *MinIOObjectClient) GetObject(ctx context.Context, key string) (io.ReadC
 	if err != nil {
 		return nil, ObjectInfo{}, minioError(err)
 	}
-	return body, ObjectInfo{Key: key, Size: info.Size, ETag: info.ETag}, nil
+	return body, ObjectInfo{Key: key, Size: info.Size, ETag: info.ETag, LastModified: info.LastModified}, nil
 }
 
 func (c *MinIOObjectClient) StatObject(ctx context.Context, key string) (ObjectInfo, error) {
@@ -70,7 +70,7 @@ func (c *MinIOObjectClient) StatObject(ctx context.Context, key string) (ObjectI
 	if err != nil {
 		return ObjectInfo{}, minioError(err)
 	}
-	return ObjectInfo{Key: key, Size: info.Size, ETag: info.ETag}, nil
+	return ObjectInfo{Key: key, Size: info.Size, ETag: info.ETag, LastModified: info.LastModified}, nil
 }
 
 func (c *MinIOObjectClient) DeleteObject(ctx context.Context, key string) error {
@@ -85,7 +85,7 @@ func (c *MinIOObjectClient) ListObjects(ctx context.Context, prefix string) ([]O
 		if info.Err != nil {
 			return nil, minioError(info.Err)
 		}
-		objects = append(objects, ObjectInfo{Key: info.Key, Size: info.Size, ETag: info.ETag})
+		objects = append(objects, ObjectInfo{Key: info.Key, Size: info.Size, ETag: info.ETag, LastModified: info.LastModified})
 	}
 	return objects, ctx.Err()
 }

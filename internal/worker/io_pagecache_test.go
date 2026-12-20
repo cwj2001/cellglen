@@ -90,6 +90,17 @@ func TestPageCacheWriter(t *testing.T) {
 	}
 }
 
+func TestPageCacheShortWriteback(t *testing.T) {
+	w, err := NewPageCacheDropWriter(pageCacheFile(t), PageCacheIsolatorOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pageCacheWrite(t, w, []byte("tail"))
+	if st := pageCacheClose(t, w); pageCacheSupported(t, st) && (st.FlushCalls != 1 || st.BytesFlushed != 4 || st.Errors != 0) {
+		t.Fatalf("short final range: %+v", st)
+	}
+}
+
 func TestPageCacheReader(t *testing.T) {
 	page := os.Getpagesize()
 	data := bytes.Repeat([]byte("dump"), page+16)

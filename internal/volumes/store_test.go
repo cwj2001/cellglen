@@ -7,7 +7,129 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/store"
+	"github.com/cwj2001/cellglen/internal/testpg"
+	"github.com/jackc/pgx/v5/stdlib"
 )
+
+func openTestSQLite(t *testing.T) Store {
+	t.Helper()
+	s, err := OpenSQLiteStore(t.Context(), filepath.Join(t.TempDir(), "volumes.db"))
+	requireOK(t, err)
+	t.Cleanup(func() { requireOK(t, s.Close()) })
+	return s
+}
+
+func openTestPostgres(t *testing.T) Store {
+	t.Helper()
+	pg := testpg.New(t)
+	cfg, err := store.ReadPostgresConfig(pg.DSNFile)
+	requireOK(t, err)
+	cfg.RuntimeParams["search_path"] = `"` + pg.Schema + `"`
+	db := stdlib.OpenDB(*cfg)
+	db.SetMaxOpenConns(8)
+	s, err := OpenPostgresStore(t.Context(), db)
+	requireOK(t, err)
+	t.Cleanup(func() { requireOK(t, s.Close()) })
+	return s
+}
+
+func TestSQLiteStore(t *testing.T)   { testStoreContract(t, openTestSQLite) }
+func TestPostgresStore(t *testing.T) { testStoreContract(t, openTestPostgres) }
+
+func testStoreContract(t *testing.T, open func(*testing.T) Store) {
+	for _, tc := range []struct {
+		name string
+		run  func(*testing.T, Store)
+	}{
+		{"ListCursorLabelsAndState", testListCursorLabelsAndState},
+		{"CASAndUnavailableStates", testCASAndUnavailableStates},
+		{"ReadOnlyExclusionAndFences", testReadOnlyExclusionAndFences},
+		{"EvictionBoundaryAndSuspend", testEvictionBoundaryAndSuspend},
+		{"ConcurrentWritableAttach", testConcurrentWritableAttach},
+		{"StaleFence", testStaleFence},
+		{"NodeDriveOrder", testNodeDriveOrder},
+	} {
+		t.Run(tc.name, func(t *testing.T) { tc.run(t, open(t)) })
+	}
+	t.Run("ManagerLifecycle", func(t *testing.T) { testManagerLifecycle(t, open) })
+	t.Run("ManagerSplitBrain", func(t *testing.T) { testManagerSplitBrain(t, open) })
+}
+
+func testStaleFence(t *testing.T, s Store) {
+	ctx := t.Context()
+	m, now := testManager(t, s, nil)
+	v := createTestVolume(t, m)
+	spec := AttachSpec{VolumeID: v.ID, SandboxID: "box", NodeID: "a"}
+	_, first, err := s.AttachVolume(ctx, spec, *now)
+	requireOK(t, err)
+	_, err = s.DetachVolume(ctx, v.ID, spec.SandboxID, first.FenceToken, *now)
+	requireOK(t, err)
+	spec.NodeID = "b"
+	_, next, err := s.AttachVolume(ctx, spec, *now)
+	requireOK(t, err)
+	if next.FenceToken <= first.FenceToken {
+		t.Fatalf("reattach reused token: %+v -> %+v", first, next)
+	}
+	_, err = s.RenewLease(ctx, v.ID, spec.SandboxID, first.FenceToken, now.Add(time.Hour), *now)
+	requireError(t, err, ErrStaleFenceToken)
+	_, err = s.DetachVolume(ctx, v.ID, spec.SandboxID, first.FenceToken, *now)
+	requireError(t, err, ErrStaleFenceToken)
+	got, err := s.GetAttachment(ctx, v.ID, spec.SandboxID)
+	requireOK(t, err)
+	if got != next {
+		t.Fatalf("stale caller changed replacement lease: %+v, want %+v", got, next)
+	}
+}
+
+func testNodeDriveOrder(t *testing.T, s Store) {
+	ctx := t.Context()
+	m, _ := testManager(t, s, nil)
+	attach := func(id, sandbox, node string) Attachment {
+		t.Helper()
+		_, err := m.Create(ctx, VolumeSpec{ID: id, Name: id, SizeMiB: 1})
+		requireOK(t, err)
+		_, a, err := m.Attach(ctx, AttachSpec{VolumeID: id, SandboxID: sandbox, NodeID: node})
+		requireOK(t, err)
+		return a
+	}
+	first := attach("z", "b", "node")
+	second := attach("a", "b", "node")
+	other := attach("c", "a", "node")
+	attach("d", "a", "elsewhere")
+	first, err := m.RenewLease(ctx, first.VolumeID, first.SandboxID, first.FenceToken, time.Hour)
+	requireOK(t, err)
+	got, err := s.ListNodeAttachments(ctx, "node")
+	requireOK(t, err)
+	if !slices.Equal(got, []Attachment{other, first, second}) {
+		t.Fatalf("wrong drive order: %+v", got)
+	}
+}
+
+func TestPostgresRecreatedVolumeFence(t *testing.T) {
+	ctx := t.Context()
+	s := openTestPostgres(t)
+	m, _ := testManager(t, s, nil)
+	spec := VolumeSpec{ID: "work", Name: "work", SizeMiB: 1}
+	req := AttachSpec{VolumeID: spec.ID, SandboxID: "box", NodeID: "node"}
+	_, err := m.Create(ctx, spec)
+	requireOK(t, err)
+	_, old, err := m.Attach(ctx, req)
+	requireOK(t, err)
+	_, err = m.Detach(ctx, spec.ID, req.SandboxID, old.FenceToken)
+	requireOK(t, err)
+	requireOK(t, m.Delete(ctx, spec.ID, 0))
+	_, err = m.Create(ctx, spec)
+	requireOK(t, err)
+	_, current, err := m.Attach(ctx, req)
+	requireOK(t, err)
+	if current.FenceToken <= old.FenceToken {
+		t.Fatalf("recreated volume reused fence: %+v -> %+v", old, current)
+	}
+	_, err = m.Detach(ctx, spec.ID, req.SandboxID, old.FenceToken)
+	requireError(t, err, ErrStaleFenceToken)
+}
 
 func TestSQLiteRestartAndPragmas(t *testing.T) {
 	ctx := t.Context()
@@ -67,9 +189,9 @@ func TestSQLiteRestartAndPragmas(t *testing.T) {
 	requireError(t, err, ErrVolumeBusy)
 }
 
-func TestSQLiteListCursorLabelsAndState(t *testing.T) {
+func testListCursorLabelsAndState(t *testing.T, s Store) {
 	ctx := t.Context()
-	m, _, now := testManager(t, nil)
+	m, now := testManager(t, s, nil)
 	// Equal timestamps force the ID tiebreaker, including across page boundaries.
 	for _, id := range []string{"d", "b", "c", "a", "e", "aa"} {
 		labels := map[string]string{"team": "ops", "env": "prod"}
@@ -123,9 +245,9 @@ func TestSQLiteListCursorLabelsAndState(t *testing.T) {
 	}
 }
 
-func TestSQLiteCASAndUnavailableStates(t *testing.T) {
+func testCASAndUnavailableStates(t *testing.T, store Store) {
 	ctx := t.Context()
-	m, store, now := testManager(t, nil)
+	m, now := testManager(t, store, nil)
 	v := createTestVolume(t, m)
 	_, err := m.Create(ctx, VolumeSpec{Name: v.Name, SizeMiB: 2})
 	requireError(t, err, ErrAlreadyExists)
@@ -154,9 +276,9 @@ func TestSQLiteCASAndUnavailableStates(t *testing.T) {
 	requireError(t, err, ErrNotFound)
 }
 
-func TestSQLiteReadOnlyExclusionAndFences(t *testing.T) {
+func testReadOnlyExclusionAndFences(t *testing.T, s Store) {
 	ctx := t.Context()
-	m, s, now := testManager(t, nil)
+	m, now := testManager(t, s, nil)
 	v := createTestVolume(t, m)
 	request := func(sb string, ro bool) AttachSpec {
 		return AttachSpec{VolumeID: v.ID, SandboxID: sb, NodeID: "node", ReadOnly: ro}
@@ -202,9 +324,9 @@ func TestSQLiteReadOnlyExclusionAndFences(t *testing.T) {
 	requireError(t, err, ErrAttachmentNotFound)
 }
 
-func TestSQLiteEvictionBoundaryAndSuspend(t *testing.T) {
+func testEvictionBoundaryAndSuspend(t *testing.T, s Store) {
 	ctx := t.Context()
-	m, s, now := testManager(t, nil)
+	m, now := testManager(t, s, nil)
 	v := createTestVolume(t, m)
 	attach := func(id string, ttl time.Duration) Attachment {
 		t.Helper()

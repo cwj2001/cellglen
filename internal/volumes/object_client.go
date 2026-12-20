@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 )
 
 type PutOptions struct {
@@ -16,9 +17,10 @@ type PutOptions struct {
 }
 
 type ObjectInfo struct {
-	Key  string
-	Size int64
-	ETag string
+	Key          string
+	Size         int64
+	ETag         string
+	LastModified time.Time
 }
 
 // ObjectClient returns the ETag belonging to the bytes read, not a later stat.
@@ -41,6 +43,7 @@ type memoryObject struct {
 type MemoryObjectClient struct {
 	mu      sync.RWMutex
 	objects map[string]memoryObject
+	clock   func() time.Time
 }
 
 var _ ObjectClient = (*MemoryObjectClient)(nil)
@@ -74,6 +77,11 @@ func (c *MemoryObjectClient) PutObject(ctx context.Context, key string, r io.Rea
 	if c.objects == nil {
 		c.objects = make(map[string]memoryObject)
 	}
+	now := c.clock
+	if now == nil {
+		now = time.Now
+	}
+	info.LastModified = now().UTC()
 	c.objects[key] = memoryObject{info: info, data: data}
 	return info, nil
 }

@@ -693,6 +693,9 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 				if !mutate {
 					return unknown()
 				}
+				if hibernateSuspensionOperation(q.Operation) {
+					a.quiesceSandboxVolumes(ctx, i, false)
+				}
 				if err := a.pauseWithPortableSource(ctx, i, pauseIntent, backend); err != nil {
 					logSuspensionFailure(ctx, i, q.Key, r.Stage, "worker-pause", err)
 					return unknown()

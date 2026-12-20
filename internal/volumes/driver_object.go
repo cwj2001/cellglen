@@ -520,6 +520,82 @@ func (d *ObjectStoreDriver) AbortStage(_ context.Context, staged *StagedVolume) 
 	return staged.Release()
 }
 
+// SweepOrphanedObjects removes old objects outside the active volumes' current
+// images. The grace period must cover an in-flight publication.
+func (d *ObjectStoreDriver) SweepOrphanedObjects(ctx context.Context, activeVolumeIDs []string, gracePeriod time.Duration) (int, error) {
+	if gracePeriod < 0 {
+		return 0, invalid("grace period")
+	}
+	active := make(map[string]bool, len(activeVolumeIDs))
+	for _, id := range activeVolumeIDs {
+		if err := ValidateVolumeID(id); err != nil {
+			return 0, err
+		}
+		active[id] = true
+	}
+	cutoff := time.Now().Add(-gracePeriod)
+	prefix := d.prefix("")
+	objects, err := d.cfg.Client.ListObjects(ctx, prefix)
+	if err != nil {
+		return 0, err
+	}
+	old := make(map[string]map[string]struct{})
+	youngManifest := make(map[string]string)
+	for _, obj := range objects {
+		relative, ok := strings.CutPrefix(obj.Key, prefix)
+		if !ok {
+			return 0, ErrCorrupt
+		}
+		id, name, ok := strings.Cut(relative, "/")
+		if !ok || name == "" || ValidateVolumeID(id) != nil {
+			continue
+		}
+		if obj.LastModified.IsZero() || !obj.LastModified.Before(cutoff) {
+			if strings.HasPrefix(name, "manifests/") {
+				youngManifest[id] = max(youngManifest[id], obj.Key)
+			}
+			continue
+		}
+		if old[id] == nil {
+			old[id] = make(map[string]struct{})
+		}
+		old[id][obj.Key] = struct{}{}
+	}
+
+	deleted := 0
+	for id, keys := range old {
+		head, _, err := d.readHead(ctx, id)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			continue
+		}
+		// Manifest keys sort by fence and generation. A pending head CAS
+		// may publish a young manifest that reuses older chunks.
+		if youngManifest[id] > head.ManifestKey {
+			continue
+		}
+		if active[id] && err == nil {
+			m, err := d.readManifest(ctx, head)
+			if err != nil {
+				continue
+			}
+			delete(keys, d.prefix(id)+"head.json")
+			delete(keys, head.ManifestKey)
+			for i := range m.Chunks {
+				delete(keys, m.Chunks[i].BlobKey)
+			}
+		}
+		for key := range keys {
+			if err := d.cfg.Client.DeleteObject(ctx, key); errors.Is(err, ErrNotFound) {
+				continue
+			} else if err != nil {
+				return deleted, err
+			}
+			deleted++
+		}
+	}
+	return deleted, ctx.Err()
+}
+
 func (d *ObjectStoreDriver) Delete(ctx context.Context, v Volume) error {
 	if err := ValidateVolumeID(v.ID); err != nil {
 		return err

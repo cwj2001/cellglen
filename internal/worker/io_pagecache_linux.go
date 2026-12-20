@@ -150,12 +150,20 @@ func (s *StreamPageCacheIsolator) drop(fd uintptr, start, end int64) int64 {
 	return end - start
 }
 
+func syncFileRange(fd int, off, n int64, flags int) (err error) {
+	for {
+		if err = unix.SyncFileRange(fd, off, n, flags); err != unix.EINTR {
+			return err
+		}
+	}
+}
+
 // Only a successful wait advances the completed prefix, never async submission.
 func (s *StreamPageCacheIsolator) waitThrough(fd uintptr, end int64) {
 	const flags = unix.SYNC_FILE_RANGE_WAIT_BEFORE | unix.SYNC_FILE_RANGE_WRITE | unix.SYNC_FILE_RANGE_WAIT_AFTER
 	start := s.start + s.stats.BytesFlushed
 	s.stats.FlushCalls++
-	if s.hintOK(unix.SyncFileRange(int(fd), start, end-start, flags)) {
+	if s.hintOK(syncFileRange(int(fd), start, end-start, flags)) {
 		s.stats.BytesFlushed = end - s.start
 	}
 }
@@ -164,7 +172,7 @@ func (s *StreamPageCacheIsolator) writeWindows(fd uintptr) {
 	for s.raw != nil && s.end-s.mark >= s.chunk {
 		// Submit the newest window before waiting on its predecessor.
 		s.stats.FlushCalls++
-		s.hintOK(unix.SyncFileRange(int(fd), s.mark, s.chunk, unix.SYNC_FILE_RANGE_WRITE))
+		s.hintOK(syncFileRange(int(fd), s.mark, s.chunk, unix.SYNC_FILE_RANGE_WRITE))
 		if s.raw != nil && s.mark > s.start {
 			s.waitThrough(fd, s.mark)
 			s.stats.BytesDropped += s.drop(fd, s.mark-s.chunk, s.mark)
