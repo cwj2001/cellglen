@@ -34,21 +34,23 @@ Stop-bleed hardening on top of `v0.4.0`, with no Firecracker or guest kernel upg
 - **Volumes**: Quiet guest unmount (`syncfs`/`umount`/`fstrim`), idempotent mount on restore, step/rewind refusal (`409`) while writable volumes are attached, and multi-node PostgreSQL + S3 `ObjectStoreDriver` volume metadata.
 - **Clone and resume identity**: Snapshot clone entropy reseed (`PUT /entropy`), clock + entropy + identity sync on resume/wake, and `egressbroker` CA/leaf renewal past 48 hours.
 - **Guest and memory**: `/dev/shm` tmpfs, Firecracker `v1.17.0` `virtio-blk` `discard: true`, and concurrent pressure-aware `virtio-balloon` reclaim.
-- **Cluster and data plane**: PostgreSQL HA failover leases, pooled mTLS connections in `rewind_proxy`, `Idempotency-Key` on `POST /sandboxes`, raw TCP auto-wake for `autoPause` sandboxes, and automatic `CGUFFD1` companion generation at checkpoint publish.
+- **Cluster and data plane**: PostgreSQL HA failover leases, pooled mTLS connections in `rewind_proxy`, `Idempotency-Key` on `POST /sandboxes` (in-memory single-host and PostgreSQL cross-controller HA), stateless `POST /v1/create-intents` (`storageMode: "none"`), raw TCP auto-wake for `autoPause` sandboxes, and streaming `CGUFFD1` companion generation with S3 GC.
 - **CLI**: `cellglen tcp forward` (local listener or `--stdio`, e.g. SSH `ProxyCommand`) and `cellglen sandbox step|steps|rewind`.
 
-## v0.5.0 (storage, air-gapped vsock, RL tree-search & broker v2)
+## v0.5.0 (storage, air-gapped vsock, dynamic fleet ops, RL tree-search & broker v2)
 
-- Dual `virtio-block` content-addressed shared read-only OS base + template delta disk (zero-`ublk` multi-template storage deduplication and cross-template host page-cache sharing on Linux 5.14+).
+- Dual `virtio-block` content-addressed shared read-only OS base + template delta disk (zero-`ublk` multi-template storage deduplication and cross-template host page-cache sharing on Linux 5.14+) plus runtime multi-spec selection (shared-base snapshot variants + cold-boot fallback).
 - Air-gapped (`egress: deny`) `virtio-vsock` no-netns fast path bypassing kernel `rtnl_lock` for offline workloads.
-- Firecracker `v1.19+` upgrade (resolving paused-restore `#6562`/`#6563` and vsock fixes) and zero-disk-write diff/step capture via `SharedMemfd` (note: cross-VM read-only page sharing remains `File` `MAP_PRIVATE` or Linux 6.4+ `PR_SET_MEMORY_MERGE`).
-- Linux PSI (`memory.pressure`/`io.pressure`) closed-loop reclaim & demotion, AIMD write-capacity control, template-affinity P2C scheduling, and parallel-frame `parZstd`.
+- Dynamic zero-restart cluster node management: PostgreSQL-backed operator-authenticated node registry (zero node self-registration), live `nodeLabels` / `Taints` (`NoSchedule`) updates, dynamic fencing API (`POST /internal/nodes/{id}/fence`), multi-dimensional `NodeConditions` (`MemoryPressure`/`DiskPressure`/`KVMUnavailable`), and automatic Controller/Gateway directory refresh.
+- Firecracker `v1.19+` upgrade (resolving paused-restore `#6562`/`#6563` and vsock fixes), zero-disk-write diff/step capture via `SharedMemfd` (note: cross-VM read-only page sharing remains `File` `MAP_PRIVATE` or Linux 6.4+ `PR_SET_MEMORY_MERGE`), and 3-tier snapshot fidelity fallback (`MEMORY`/`ROOTFS`/`VOLUMES`).
+- Linux PSI (`memory.pressure`/`io.pressure`) closed-loop reclaim & demotion, AIMD write-capacity control, template-affinity P2C scheduling, parallel-frame `parZstd`, and scan-resistant `S3-FIFO` chunk caching.
 - Agentic RL post-training primitives: `fork-from-step` (sharing `SharedChunkCache`), batch sandbox operations, deterministic rollouts, optional in-guest `reflink` workspace file checkpoints, plus out-of-repo Python adapters (`OpenEnv` / `verifiers`).
-- `egressbroker` v2 (`CredentialProvider` plugin hook, OIDC/STS short-lived token exchange, streaming secret redaction) and async metering/audit event sinks.
+- `egressbroker` v2 (`CredentialProvider` 1-RPC plugin hook, streaming secret redaction, envelope-encrypted dynamic `network.rules`), async metering/audit event sinks, and Prometheus RED latency histograms & subsystem metrics.
 
-## v0.6.0 (developer UX)
+## v0.6.0 (zero-downtime ops & developer UX)
 
-- Per-sandbox dynamic `httpPorts`, official `browser` preset, scoped port capability tokens, reconnectable PTY sessions, and `ExecuteWithLimits` / `?extract=tar`.
+- Zero-restart TLS/mTLS certificate and API-key hot reload, active `node drain --hibernate-remote` with cluster `maxUnavailable` guardrails, W3C `traceparent` / opt-in OTLP tracing, and `cluster events` / `node describe` views.
+- Per-sandbox dynamic `httpPorts`, official `browser` preset, scoped port capability tokens, CSWSH `Origin` checks, reconnectable PTY sessions, `ExecuteWithLimits` / `?extract=tar`, bounded `beforeSnapshot`/`afterRestore` hooks, and per-sandbox scoped S3 access grants.
 
 CellGlen stays a MicroVM infrastructure layer: tenant accounts, scoped tenant API keys, quotas, and billing remain in calling platforms, which consume CellGlen's factual metering/audit events and thin plugin hooks.
 
