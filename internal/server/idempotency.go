@@ -78,6 +78,7 @@ type createEntry struct {
 	done        chan struct{}
 	waiters     int
 	cancel      context.CancelFunc
+	canceled    bool
 	expires     time.Time
 	status      int
 	body        []byte
@@ -102,7 +103,6 @@ func (c *idempotencyStore) evictOldest() {
 // not join the flight, and a full store never evicts work still in progress.
 func (c *idempotencyStore) join(ctx context.Context, key string, fingerprint [sha256.Size]byte) (*createEntry, context.Context) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.entries == nil {
 		c.entries = make(map[string]*createEntry)
 		if c.now == nil {
@@ -112,16 +112,34 @@ func (c *idempotencyStore) join(ctx context.Context, key string, fingerprint [sh
 			c.maxEntries = 8192
 		}
 	}
-	now := c.now()
-	for front := c.completed.Front(); front != nil && !now.Before(front.Value.(*createEntry).expires); front = c.completed.Front() {
-		c.evictOldest()
-	}
-	if e := c.entries[key]; e != nil {
+	for {
+		now := c.now()
+		for front := c.completed.Front(); front != nil && !now.Before(front.Value.(*createEntry).expires); front = c.completed.Front() {
+			c.evictOldest()
+		}
+		e := c.entries[key]
+		if e == nil {
+			break
+		}
+		if e.cancel != nil && e.canceled {
+			// The abandoned worker may still publish a live sandbox.
+			done := e.done
+			c.mu.Unlock()
+			select {
+			case <-done:
+				c.mu.Lock()
+				continue
+			case <-ctx.Done():
+				return nil, nil
+			}
+		}
 		if e.cancel != nil && e.fingerprint == fingerprint {
 			e.waiters++
 		}
+		c.mu.Unlock()
 		return e, nil
 	}
+	defer c.mu.Unlock()
 	if len(c.entries) >= c.maxEntries {
 		if c.completed.Len() == 0 {
 			return nil, nil
@@ -166,15 +184,13 @@ func (s *sandboxGateway) runKeyedCreate(e *createEntry, r *http.Request, next ht
 	c := &s.idempotency
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	e.cancel = nil     // Do not retain the request context in the replay cache.
-	if e.waiters > 0 { // An abandoned flight may already have a successor.
-		if e.status == http.StatusCreated && r.Context().Err() == nil {
-			e.expires = c.now().Add(10 * time.Minute)
-			c.completed.PushBack(e)
-		} else {
-			delete(c.entries, e.key)
-		}
+	if e.status == http.StatusCreated && (s.wakeBaseCtx == nil || s.wakeBaseCtx.Err() == nil) {
+		e.expires = c.now().Add(10 * time.Minute)
+		c.completed.PushBack(e)
+	} else {
+		delete(c.entries, e.key)
 	}
+	e.cancel = nil // Do not retain the request context in the replay cache.
 	close(e.done)
 }
 
@@ -206,6 +222,9 @@ func (s *sandboxGateway) withCreateIdempotency(next http.HandlerFunc) http.Handl
 		}
 		e, work := c.join(r.Context(), values[0], fingerprint)
 		if e == nil {
+			if r.Context().Err() != nil {
+				return
+			}
 			reject(w, http.StatusServiceUnavailable, "too many in-flight creation requests")
 			return
 		}
@@ -224,7 +243,7 @@ func (s *sandboxGateway) withCreateIdempotency(next http.HandlerFunc) http.Handl
 			if e.cancel != nil {
 				e.waiters--
 				if e.waiters == 0 {
-					delete(c.entries, e.key)
+					e.canceled = true
 					e.cancel()
 				}
 			}

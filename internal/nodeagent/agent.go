@@ -40,7 +40,7 @@ type Agent struct {
 	sandboxShards                []sandboxShard
 	expiryWheel                  *TimerWheel
 	volumeMgr                    *volumes.Manager
-	volumeStore                  *volumes.SQLiteStore
+	volumeStore                  volumes.Store
 	demoter                      atomic.Pointer[TieredDemoter]
 	foregroundCreates            atomic.Int64
 	balloon                      *BalloonReclaimController

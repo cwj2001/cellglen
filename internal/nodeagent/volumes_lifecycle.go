@@ -6,17 +6,25 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/volumes"
 	"github.com/cwj2001/cellglen/internal/worker"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
 type VolumeNodeConfig struct {
-	MaxTotalBytes int64  `json:"maxTotalBytes,omitempty"`
-	ObjectPrefix  string `json:"objectPrefix,omitempty"`
+	Backend           string `json:"backend,omitempty"`
+	PostgresDSNFile   string `json:"postgresDsnFile,omitempty"`
+	PostgresSchema    string `json:"postgresSchema,omitempty"`
+	PostgresTLSPolicy string `json:"postgresTlsPolicy,omitempty"`
+	MaxTotalBytes     int64  `json:"maxTotalBytes,omitempty"`
+	ObjectPrefix      string `json:"objectPrefix,omitempty"`
 	// Manager is a caller-owned catalog and driver for embedded operation.
 	Manager *volumes.Manager `json:"-"`
 	// Store and ObjectClient are caller-owned alternatives to node-local storage.
@@ -39,31 +47,95 @@ func (a *Agent) openVolumeManager(ctx context.Context, cfg VolumeNodeConfig) err
 		a.volumeMgr = cfg.Manager
 		return nil
 	}
+	backend := cfg.Backend
+	if backend == "" {
+		backend = "local"
+		if cfg.ObjectClient != nil {
+			backend = "object"
+		}
+	}
 	root := filepath.Join(a.cfg.StateDir, "volume-data")
 	var driver volumes.Driver
 	var err error
-	if cfg.ObjectClient != nil {
+	switch backend {
+	case "local":
+		if cfg.ObjectClient != nil {
+			return errors.New("local volume backend cannot use an object client")
+		}
+		if cfg.PostgresDSNFile != "" {
+			return errors.New(`postgres volume catalog requires backend "object"`)
+		}
+		driver, err = volumes.NewLocalDriver(volumes.LocalDriverConfig{RootDir: root, MaxTotalBytes: cfg.MaxTotalBytes})
+	case "object":
 		if err := protectedDir(root); err != nil {
 			return err
 		}
+		client := cfg.ObjectClient
+		if client == nil {
+			st := a.checkpoints
+			if st == nil && a.cfg.CheckpointStore != nil {
+				st, err = checkpointstore.Open(*a.cfg.CheckpointStore)
+				if err != nil {
+					return err
+				}
+			}
+			if st == nil {
+				return errors.New("object volume backend requires checkpointStore")
+			}
+			rc, ok := st.RangeClient().(checkpointstore.MinIORangeObjectClient)
+			if !ok {
+				return errors.New("checkpointStore does not provide a MinIO client")
+			}
+			client, err = volumes.NewMinIOObjectClient(rc.Client, rc.Bucket)
+			if err != nil {
+				return err
+			}
+		}
+		prefix := cfg.ObjectPrefix
+		if prefix == "" && a.cfg.CheckpointStore != nil {
+			prefix = path.Join(a.cfg.CheckpointStore.Prefix, "volume-store")
+		}
 		driver, err = volumes.NewObjectStoreDriver(volumes.ObjectStoreDriverConfig{
-			Client: cfg.ObjectClient, Prefix: cfg.ObjectPrefix, ScratchDir: root,
+			Client: client, Prefix: prefix, ScratchDir: root,
 		})
-	} else {
-		driver, err = volumes.NewLocalDriver(volumes.LocalDriverConfig{RootDir: root, MaxTotalBytes: cfg.MaxTotalBytes})
+	default:
+		return fmt.Errorf("unknown volume backend %q", cfg.Backend)
 	}
 	if err != nil {
 		return err
 	}
-	store := cfg.Store
-	if store == nil {
-		a.volumeStore, err = volumes.OpenSQLiteStore(ctx, filepath.Join(root, "volumes.sqlite"))
-		if err != nil {
-			return err
+	catalog := cfg.Store
+	if catalog == nil {
+		if cfg.PostgresDSNFile != "" {
+			pg, err := store.ReadPostgresConfigWithPolicy(cfg.PostgresDSNFile, cfg.PostgresTLSPolicy)
+			if err != nil {
+				return err
+			}
+			schema, err := store.NormalizeSchemaName(cfg.PostgresSchema)
+			if err != nil {
+				return err
+			}
+			pg.RuntimeParams["search_path"] = `"` + schema + `"`
+			db := stdlib.OpenDB(*pg)
+			db.SetMaxOpenConns(8)
+			db.SetMaxIdleConns(2)
+			catalog, err = volumes.OpenPostgresStore(ctx, db)
+			if err != nil {
+				return err
+			}
+		} else {
+			catalog, err = volumes.OpenSQLiteStore(ctx, filepath.Join(root, "volumes.sqlite"))
+			if err != nil {
+				return err
+			}
 		}
-		store = a.volumeStore
+		a.volumeStore = catalog
 	}
-	a.volumeMgr, err = volumes.NewManager(volumes.ManagerConfig{Store: store, Driver: driver})
+	a.volumeMgr, err = volumes.NewManager(volumes.ManagerConfig{Store: catalog, Driver: driver})
+	if err != nil && a.volumeStore != nil {
+		a.volumeStore.Close()
+		a.volumeStore = nil
+	}
 	return err
 }
 
@@ -215,6 +287,18 @@ func (a *Agent) AttachSandboxVolumes(ctx context.Context, id string, specs []Vol
 	}
 	a.scheduleVolumeRenewal(id)
 	return set.drives(), nil
+}
+
+func (a *Agent) hasWritableVolumesAttached(id string) bool {
+	defer a.sandboxLocks.RLock(id)()
+	if set := a.shard(id).volumes[id]; set != nil {
+		for n := range set.bindings {
+			if !set.bindings[n].ReadOnly {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (set *sandboxVolumes) drives() []worker.FCVolumeDrive {

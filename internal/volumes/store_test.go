@@ -131,6 +131,30 @@ func TestPostgresRecreatedVolumeFence(t *testing.T) {
 	requireError(t, err, ErrStaleFenceToken)
 }
 
+func TestSQLiteHasData(t *testing.T) {
+	ctx := t.Context()
+	s := openTestSQLite(t).(*SQLiteStore)
+	check := func(want bool) {
+		t.Helper()
+		got, err := s.HasData(ctx)
+		requireOK(t, err)
+		if got != want {
+			t.Fatalf("HasData = %t, want %t", got, want)
+		}
+	}
+	check(false)
+	m, now := testManager(t, s, nil)
+	v := createTestVolume(t, m)
+	check(true)
+	_, a, err := s.AttachVolume(ctx, AttachSpec{VolumeID: v.ID, SandboxID: "sb", NodeID: "node"}, *now)
+	requireOK(t, err)
+	check(true)
+	_, err = s.DetachVolume(ctx, v.ID, a.SandboxID, a.FenceToken, *now)
+	requireOK(t, err)
+	requireOK(t, s.DeleteVolume(ctx, v.ID, 0))
+	check(false)
+}
+
 func TestSQLiteRestartAndPragmas(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "private", "volumes.db")

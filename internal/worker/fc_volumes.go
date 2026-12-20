@@ -81,10 +81,11 @@ func quoteFCVolumePath(path string) string {
 	return "'" + strings.ReplaceAll(path, "'", "'\"'\"'") + "'"
 }
 
+const fcVolumeToolPath = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
+
 // ValidateMountPath excludes whitespace and backslashes, so mountinfo's
 // fifth field can be compared literally without decoding octal escapes.
-const fcVolumeSetup = `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-cg_mounted() {
+const fcVolumeSetup = fcVolumeToolPath + `cg_mounted() {
     while read -r _ _ _ _ point _; do
         [ "$point" = "$1" ] && return 0
     done < /proc/self/mountinfo
@@ -92,9 +93,27 @@ cg_mounted() {
 }
 `
 
+// A matching mount can be hidden by another mount at the same path.
+const fcVolumeResumeSetup = `cg_resumed_mounted() {
+    mounted=false
+    while read -r _ _ _ _ point rest; do
+        [ "$point" = "$1" ] || continue
+        after=${rest#* - }
+        src=${after#* }
+        src=${src%% *}
+        if [ "$src" != "$2" ]; then
+            echo "$point: mounted from $src, expected $2" >&2
+            exit 1
+        fi
+        mounted=true
+    done < /proc/self/mountinfo || exit 1
+    [ "$mounted" = true ]
+}
+`
+
 // Restore updates virtio capacity asynchronously. Once it settles, evict any
 // cached zeros from the template's one-sector placeholder before mounting.
-const fcVolumeMountSetup = fcVolumeSetup + `cg_prep_vol() {
+const fcVolumeMountSetup = fcVolumeToolPath + `cg_prep_vol() {
     dev=$1 sys=$2 want=$3 retries=250
     while :; do
         if [ -b "$dev" ] && [ -r "$sys" ] && read -r cur < "$sys"; then
@@ -121,23 +140,30 @@ const fcVolumeMountSetup = fcVolumeSetup + `cg_prep_vol() {
 `
 
 // MountGuestVolumeDrives creates the guest mount points and mounts the disks.
-func (f *Firecracker) MountGuestVolumeDrives(ctx context.Context, i core.Instance, drives []FCVolumeDrive) error {
+func (f *Firecracker) MountGuestVolumeDrives(ctx context.Context, i core.Instance, drives []FCVolumeDrive, resumeExisting bool) error {
 	drives, err := ValidateFCVolumeDrives(drives)
 	if err != nil || len(drives) == 0 {
 		return err
 	}
 	var script strings.Builder
 	script.WriteString(fcVolumeMountSetup)
+	if resumeExisting {
+		script.WriteString(fcVolumeResumeSetup)
+	}
 	for _, d := range drives {
 		dev, mount := quoteFCVolumePath(d.GuestDev), quoteFCVolumePath(d.MountPath)
-		// A RAM snapshot can already have the live filesystem mounted.
-		fmt.Fprintf(&script, "if ! cg_mounted %s; then\n", mount)
+		if resumeExisting {
+			fmt.Fprintf(&script, "if ! cg_resumed_mounted %s %s; then\n", mount, dev)
+		}
 		fmt.Fprintf(&script, "    cg_prep_vol %s '/sys/block/%s/size' %d\n", dev, filepath.Base(d.GuestDev), max(d.SizeBytes/512, 0))
 		fmt.Fprintf(&script, "    mkdir -p -- %s\n    mount", mount)
 		if d.ReadOnly {
 			script.WriteString(" -o ro")
 		}
-		fmt.Fprintf(&script, " -- %s %s\nfi\n", dev, mount)
+		fmt.Fprintf(&script, " -- %s %s\n", dev, mount)
+		if resumeExisting {
+			script.WriteString("fi\n")
+		}
 	}
 	return f.shell(ctx, i, i.AccessToken, script.String())
 }

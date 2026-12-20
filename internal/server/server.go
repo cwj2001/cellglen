@@ -499,6 +499,8 @@ func (s *sandboxGateway) operationError(w http.ResponseWriter, err error, messag
 		reject(w, 404, "sandbox not found")
 	case errors.As(err, &execution) && execution.Code == "template_manifest_mismatch":
 		reject(w, http.StatusConflict, "template generation changed")
+	case errors.Is(err, nodeagent.ErrRewindVolumesAttached):
+		reject(w, http.StatusConflict, "snapshot capture is not supported while writable volumes are attached")
 	case errors.Is(err, nodeagent.ErrConflict):
 		reject(w, 409, "sandbox operation in progress")
 	case errors.As(err, &execution) && execution.Code == "lifetime_unsupported":

@@ -111,6 +111,7 @@ type balloonEntry struct {
 	opMu sync.Mutex // Serializes mutations, including retirement of this ID.
 
 	initialized    bool
+	patchUncertain bool
 	targetMiB      int64
 	lastActiveAt   time.Time
 	lastAdjustedAt time.Time
@@ -242,20 +243,26 @@ func (c *BalloonReclaimController) recordTargetLocked(e *balloonEntry, target in
 	}
 	c.currentReclaimedBytes.Add(delta << 20)
 	e.initialized = true
+	e.patchUncertain = false
 	e.targetMiB = target
 	e.revision++
 }
 
-// Caller holds e.opMu, but not c.mu. Failed PATCHes leave the confirmed
-// target and cooldown untouched, so the next pass can retry the adjustment.
+// Caller holds e.opMu, but not c.mu. A failed PATCH may have been applied;
+// keep accounting at the last confirmed target until a fresh poll or mutation.
 func (c *BalloonReclaimController) setTarget(ctx context.Context, e *balloonEntry, target int64) error {
 	if err := c.driver.SetBalloonTarget(ctx, e.id, target); err != nil {
+		c.mu.Lock()
+		e.initialized = false
+		e.patchUncertain = true
+		e.revision++ // A poll started before the PATCH cannot resolve it.
+		c.mu.Unlock()
 		c.errors.Add(1)
 		return fmt.Errorf("set balloon target for %s: %w", e.id, err)
 	}
 	now := c.cfg.Now()
 	c.mu.Lock()
-	if !e.initialized && target == 0 {
+	if !e.initialized && e.targetMiB == 0 && target == 0 {
 		c.deflations.Add(1) // An untracked wake confirmed zero, with unknown bytes returned.
 	}
 	c.recordTargetLocked(e, target)
@@ -309,7 +316,7 @@ func (c *BalloonReclaimController) DeflateOnPressureDrop(ctx context.Context) er
 	c.mu.Lock()
 	var inflated []*balloonEntry
 	for _, e := range c.entries {
-		if e.targetMiB > 0 {
+		if e.targetMiB > 0 || e.patchUncertain {
 			inflated = append(inflated, e)
 		}
 	}
@@ -423,9 +430,14 @@ func (c *BalloonReclaimController) observe(ctx context.Context, p *balloonPlan, 
 		return
 	}
 	if !e.initialized {
-		e.targetMiB = max(0, stats.TargetMiB, stats.ActualMiB)
+		observed := max(0, stats.TargetMiB, stats.ActualMiB)
+		c.currentReclaimedBytes.Add((observed - e.targetMiB) << 20)
+		e.targetMiB = observed
 		e.initialized = true
-		c.currentReclaimedBytes.Add(e.targetMiB << 20)
+		e.patchUncertain = false
+	} else if stats.TargetMiB >= 0 && e.targetMiB != stats.TargetMiB {
+		c.currentReclaimedBytes.Add((stats.TargetMiB - e.targetMiB) << 20)
+		e.targetMiB = stats.TargetMiB
 	}
 	current := e.targetMiB
 	d.PreviousTargetMiB, d.NewTargetMiB = current, current

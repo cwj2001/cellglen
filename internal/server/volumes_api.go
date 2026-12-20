@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -69,6 +70,9 @@ func openVolumes(ctx context.Context, cfg *Config) (*volumeAPI, error) {
 }
 
 func openVolumeDriver(cfg *Config) (volumes.Driver, error) {
+	if cfg.PostgresDSNFile != "" && cfg.Volumes.Backend != "object" {
+		return nil, errors.New(`postgres volume catalog requires volumes.backend "object" for shared volume image storage`)
+	}
 	switch cfg.Volumes.Backend {
 	case "", "local":
 		return volumes.NewLocalDriver(volumes.LocalDriverConfig{RootDir: cfg.DataDir})
@@ -97,8 +101,25 @@ func openVolumeDriver(cfg *Config) (volumes.Driver, error) {
 }
 
 func openVolumeStore(ctx context.Context, cfg *Config) (volumes.Store, error) {
+	sqlitePath := filepath.Join(cfg.DataDir, "volumes.sqlite")
 	if cfg.PostgresDSNFile == "" {
-		return volumes.OpenSQLiteStore(ctx, filepath.Join(cfg.DataDir, "volumes.sqlite"))
+		return volumes.OpenSQLiteStore(ctx, sqlitePath)
+	}
+	if _, err := os.Lstat(sqlitePath); err == nil {
+		legacy, err := volumes.OpenSQLiteStore(ctx, sqlitePath)
+		if err != nil {
+			return nil, err
+		}
+		hasData, err := legacy.HasData(ctx)
+		legacy.Close()
+		if err != nil {
+			return nil, err
+		}
+		if hasData {
+			return nil, errors.New("unmigrated local volumes.sqlite exists in dataDir with volumes or leases; migrate or remove local volumes before switching to PostgreSQL")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
 	pg, err := store.ReadPostgresConfigWithPolicy(cfg.PostgresDSNFile, cfg.PostgresTLSPolicy)
 	if err != nil {

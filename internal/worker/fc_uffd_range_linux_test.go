@@ -45,6 +45,69 @@ func fcRangeReader(t *testing.T, data []byte) *checkpointstore.RangeChunkReader 
 	return r
 }
 
+func TestEncodeMemoryToRangeChunkFile(t *testing.T) {
+	const chunk = fcSparsePageSize
+	const size = 2*chunk + 4
+	dir := t.TempDir()
+	mem, err := os.CreateTemp(dir, "mem")
+	fcMust(t, err)
+	defer mem.Close()
+	_, err = mem.Write(bytes.Repeat([]byte{0x5a}, chunk))
+	fcMust(t, err)
+	// Leave a sparse chunk before the short tail and a byte beyond logical size.
+	_, err = mem.WriteAt([]byte("tail!"), 2*chunk)
+	fcMust(t, err)
+	want, err := EncodeMemoryToRangeChunkObject(t.Context(), mem, size, chunk)
+	fcMust(t, err)
+	dst, err := os.CreateTemp(dir, "range")
+	fcMust(t, err)
+	defer dst.Close()
+	fcMust(t, os.Remove(dst.Name()))
+	n, sha, err := EncodeMemoryToRangeChunkFile(t.Context(), mem, dst, size, chunk)
+	fcMust(t, err)
+	_, err = dst.Seek(0, io.SeekStart)
+	fcMust(t, err)
+	got, err := io.ReadAll(dst)
+	fcMust(t, err)
+	if !bytes.Equal(got, want) || n != int64(len(want)) || sha != digestBytes(want) {
+		t.Fatalf("encoded %d bytes (file %d), sha=%s; want %d bytes, sha=%s", n, len(got), sha, len(want), digestBytes(want))
+	}
+	if off, err := mem.Seek(0, io.SeekCurrent); err != nil || off != chunk {
+		t.Fatalf("encoder moved the borrowed file offset: %d, %v", off, err)
+	}
+}
+
+func TestEncodeMemoryToRangeChunkFileInvalid(t *testing.T) {
+	dir := t.TempDir()
+	mem, err := os.CreateTemp(dir, "mem")
+	fcMust(t, err)
+	defer mem.Close()
+	fcMust(t, mem.Truncate(1))
+	dst, err := os.CreateTemp(dir, "range")
+	fcMust(t, err)
+	defer dst.Close()
+	folder, err := os.Open(dir)
+	fcMust(t, err)
+	defer folder.Close()
+	for _, tc := range []struct {
+		mem, dst *os.File
+		size     int64
+		chunk    uint32
+	}{
+		{nil, dst, 1, 1},
+		{mem, nil, 1, 1},
+		{mem, dst, 0, 1},
+		{mem, dst, fcDiffMaxLogicalBytes + 1, 1},
+		{mem, dst, 1, 0},
+		{folder, dst, 1, 1},
+		{mem, dst, 2, 1},
+	} {
+		if _, _, err := EncodeMemoryToRangeChunkFile(t.Context(), tc.mem, tc.dst, tc.size, tc.chunk); !errors.Is(err, checkpointstore.ErrInvalid) {
+			t.Errorf("%+v: got %v, want ErrInvalid", tc, err)
+		}
+	}
+}
+
 func TestRangeChunkUFFDBacking(t *testing.T) {
 	const page, chunk = fcSparsePageSize, 2 * fcSparsePageSize
 	want := make([]byte, 5*page)

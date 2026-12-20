@@ -31,6 +31,9 @@ var (
 	// ErrEphemeralCAClosed indicates the sandbox's ephemeral CA has been closed
 	// and its private key wiped from host RAM.
 	ErrEphemeralCAClosed = errors.New("ephemeral_ca_closed")
+
+	// ErrEphemeralCAExpired indicates the root must be renewed and pushed to the guest.
+	ErrEphemeralCAExpired = errors.New("ephemeral_ca_expired")
 )
 
 // EphemeralCA holds one sandbox's short-lived ECDSA P-256 Root CA strictly in
@@ -224,8 +227,10 @@ func (c *EphemeralCA) mintLeafCertAt(host string, now time.Time) (*tls.Certifica
 
 	renewBy := now.Add(ephemeralLeafRenewalMargin)
 	usable := func(cached *tls.Certificate) bool {
-		return cached != nil && cached.Leaf != nil &&
-			renewBy.Before(cached.Leaf.NotAfter) && !now.Before(cached.Leaf.NotBefore)
+		return c.cert != nil && now.Before(c.cert.NotAfter) &&
+			cached != nil && cached.Leaf != nil &&
+			now.Before(cached.Leaf.NotAfter) && !now.Before(cached.Leaf.NotBefore) &&
+			(renewBy.Before(cached.Leaf.NotAfter) || cached.Leaf.NotAfter.Equal(c.cert.NotAfter))
 	}
 
 	c.mu.RLock()
@@ -233,7 +238,7 @@ func (c *EphemeralCA) mintLeafCertAt(host string, now time.Time) (*tls.Certifica
 		c.mu.RUnlock()
 		return nil, ErrEphemeralCAClosed
 	}
-	// A usable leaf cannot outlive the root: issuance caps its NotAfter.
+	// A leaf capped at root expiry cannot be extended until explicit renewal.
 	if cached := c.leaves[canonical]; usable(cached) {
 		c.mu.RUnlock()
 		return cached, nil
@@ -245,10 +250,8 @@ func (c *EphemeralCA) mintLeafCertAt(host string, now time.Time) (*tls.Certifica
 	if c.closed || c.key == nil || c.cert == nil {
 		return nil, ErrEphemeralCAClosed
 	}
-	if !renewBy.Before(c.cert.NotAfter) {
-		if err := c.renewLocked(now); err != nil {
-			return nil, err
-		}
+	if !now.Before(c.cert.NotAfter) {
+		return nil, ErrEphemeralCAExpired
 	}
 	if cached := c.leaves[canonical]; cached != nil {
 		if usable(cached) {

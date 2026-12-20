@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"strings"
 	"time"
 
@@ -103,6 +104,41 @@ func (s *Store) PutRangeChunkObject(ctx context.Context, archiveSHA256 string, d
 		return err
 	}
 	if size != int64(len(data)) {
+		return ErrCorrupt
+	}
+	return nil
+}
+
+// PutRangeChunkFile conditionally uploads a held companion file without changing
+// its offset. The content digest covers the encoded file, not the archive key.
+func (s *Store) PutRangeChunkFile(ctx context.Context, archiveSHA256 string, file *os.File, size int64, contentSHA256 string) error {
+	key, err := s.RangeChunkKey(archiveSHA256)
+	if err != nil || file == nil || size < RangeChunkFooterSize || !sha256Hex.MatchString(contentSHA256) {
+		return ErrInvalid
+	}
+	st, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() || st.Size() != size {
+		return ErrInvalid
+	}
+	var putErr error
+	if s.client != nil {
+		ref := objectRef{Bytes: size, SHA256: contentSHA256}
+		putErr = s.putIfAbsent(ctx, key, io.NewSectionReader(file, 0, size), ref, false)
+		if putErr == ErrCorrupt {
+			return ErrCorrupt
+		}
+	}
+	storedSize, _, err := s.RangeClient().HeadObject(ctx, key)
+	if err != nil {
+		if putErr != nil && errors.Is(err, ErrNotFound) {
+			return safeError(ctx, putErr)
+		}
+		return err
+	}
+	if storedSize != size {
 		return ErrCorrupt
 	}
 	return nil

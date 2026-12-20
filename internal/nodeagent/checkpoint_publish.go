@@ -439,6 +439,20 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 	return a.projectCheckpointReceipt(context.Background(), q, record)
 }
 
+var rangeCompanionSem = make(chan struct{}, 2)
+
+func createUnlinkedTempFile(dir, pattern string) (*os.File, error) {
+	f, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Remove(f.Name()); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
 // Publish before the manifest becomes visible. The archive remains sufficient
 // for restore if any part of this optional RAM-only export fails.
 func (a *Agent) maybePublishRangeChunkCompanion(ctx context.Context, backend checkpointBackend, record checkpointPublication) {
@@ -454,6 +468,12 @@ func (a *Agent) maybePublishRangeChunkCompanion(ctx context.Context, backend che
 			return
 		}
 	}
+	select {
+	case rangeCompanionSem <- struct{}{}:
+		defer func() { <-rangeCompanionSem }()
+	case <-ctx.Done():
+		return
+	}
 
 	file, err := privateFile(record.ArchivePath)
 	if err != nil {
@@ -466,9 +486,10 @@ func (a *Agent) maybePublishRangeChunkCompanion(ctx context.Context, backend che
 	}
 	defer diff.Close()
 
+	dir := filepath.Dir(record.ArchivePath)
 	var memFile *os.File
 	err = streamCheckpointMemory(ctx, diff, checkpointstore.ArchiveMagicDiff, memBytes, func(mode uint8) (*os.File, error) {
-		mem, err := os.CreateTemp(filepath.Dir(record.ArchivePath), "range-mem-*")
+		mem, err := createUnlinkedTempFile(dir, "range-mem-*")
 		if err != nil {
 			return nil, err
 		}
@@ -482,14 +503,18 @@ func (a *Agent) maybePublishRangeChunkCompanion(ctx context.Context, backend che
 	if memFile == nil {
 		return
 	}
-	defer os.Remove(memFile.Name())
 	defer memFile.Close()
 	if err != nil {
 		return
 	}
-	data, err := worker.EncodeMemoryToRangeChunkObject(ctx, memFile, memBytes, 1<<20)
+	outFile, err := createUnlinkedTempFile(dir, "range-uffd-*")
+	if err != nil {
+		return
+	}
+	defer outFile.Close()
+	size, sha, err := worker.EncodeMemoryToRangeChunkFile(ctx, memFile, outFile, memBytes, 1<<20)
 	if err == nil {
-		_ = a.checkpoints.PutRangeChunkObject(ctx, record.Archive.SHA256, data)
+		_ = a.checkpoints.PutRangeChunkFile(ctx, record.Archive.SHA256, outFile, size, sha)
 	}
 }
 

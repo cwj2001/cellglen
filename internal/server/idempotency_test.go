@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -175,6 +176,50 @@ func TestIdempotencyPostgresPending(t *testing.T) {
 	claimed, err = c.claimPostgres(ctx, &e, "duplicate", time.Minute)
 	if finishErr := <-released; finishErr != nil || err != nil || claimed || e.status != 201 || string(e.body) != string(waiter.body) {
 		t.Fatalf("waiting replay: claimed=%v status=%d err=%v finish=%v", claimed, e.status, err, finishErr)
+	}
+}
+
+func TestIdempotencyPostgresFinishError(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		want       int
+	}{
+		{"created", `{"envVars":{"PRIVATE":"retained"}}`, 201},
+		{"rejected", `{"unknown":1}`, 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newControllerHTTPFixtureWithCapacity(t, nil, 1, 1).app
+			var logs strings.Builder
+			defer slog.SetDefault(slog.Default())
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+
+			r := httptest.NewRequestWithContext(t.Context(), "POST", "/sandboxes", strings.NewReader(tc.body))
+			r.Header.Set("Idempotency-Key", "finish")
+			w := httptest.NewRecorder()
+			s.managementInput(s.withCreateIdempotency(func(w http.ResponseWriter, r *http.Request) {
+				s.create(w, r)
+				if err := s.idempotency.pg.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}))(w, r)
+			if w.Code != tc.want {
+				t.Fatalf("finish failure: status=%d want=%d", w.Code, tc.want)
+			}
+			if tc.want == 503 {
+				if !strings.Contains(w.Body.String(), "creation result unavailable") {
+					t.Fatalf("unexpected error: %s", w.Body)
+				}
+				return
+			}
+			id := requireKeyedCreate(t, w)
+			if _, err := s.owned(t.Context(), id); err != nil {
+				t.Fatalf("returned sandbox is not live: %v", err)
+			}
+			if log := logs.String(); !strings.Contains(log, "failed to persist completed create idempotency record") ||
+				!strings.Contains(log, "level=ERROR") || !strings.Contains(log, "key=finish") || !strings.Contains(log, "error=") || strings.Contains(log, id) {
+				t.Fatal("expected a finalize error with the key but no sandbox descriptor")
+			}
+		})
 	}
 }
 
@@ -356,6 +401,46 @@ func TestCreateIdempotencyCallerCancellation(t *testing.T) {
 		requireKeyedCreate(t, replay)
 		if n.calls.Load() != 1 || replay.Body.String() != created.Body.String() {
 			t.Fatal("surviving caller's create was not replayed")
+		}
+	})
+}
+
+func TestCreateIdempotencyLastWaiterCancelsAfterCreate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, n := keyedCreateServer(t)
+		finish := make(chan struct{})
+		s.handler = s.writeAPI(s.withCreateIdempotency(func(w http.ResponseWriter, r *http.Request) {
+			s.create(w, r)
+			<-finish // The sandbox is live, but the worker has not published its result.
+		}))
+		done := make(chan *httptest.ResponseRecorder, 1)
+		cancelWaiter := func(body string) {
+			t.Helper()
+			ctx, cancel := context.WithCancel(t.Context())
+			go func() { done <- keyedCreate(ctx, s, "/sandboxes", "key", body) }()
+			synctest.Wait()
+			cancel()
+			if w := <-done; w.Body.Len() != 0 {
+				t.Fatalf("canceled waiter received a response: %d", w.Code)
+			}
+		}
+		cancelWaiter(`{}`)
+		cancelWaiter(`{ }`) // A retry can disconnect while waiting for the original outcome.
+		go func() { done <- keyedCreate(t.Context(), s, "/sandboxes", "key", `{}`) }()
+		synctest.Wait()
+		if n.calls.Load() != 1 || len(done) != 0 {
+			t.Fatalf("before completion: creates=%d replies=%d", n.calls.Load(), len(done))
+		}
+		close(finish)
+		created := <-done
+		id := requireKeyedCreate(t, created)
+		if _, err := n.Instance(t.Context(), id); err != nil {
+			t.Fatalf("retry did not receive the live sandbox: %v", err)
+		}
+		replay := keyedCreate(t.Context(), s, "/sandboxes", "key", `{}`)
+		requireKeyedCreate(t, replay)
+		if n.calls.Load() != 1 || replay.Body.String() != created.Body.String() {
+			t.Fatalf("expected exact replay of one create, got %d creates", n.calls.Load())
 		}
 	})
 }

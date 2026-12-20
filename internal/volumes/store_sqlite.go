@@ -85,6 +85,13 @@ func NewSQLiteStore(path string) (*SQLiteStore, error) {
 	return OpenSQLiteStore(context.Background(), path)
 }
 
+// HasData reports whether the local store contains any volumes or leases.
+func (s *SQLiteStore) HasData(ctx context.Context) (bool, error) {
+	var hasData bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM volumes) OR EXISTS(SELECT 1 FROM volume_attachments)`).Scan(&hasData)
+	return hasData, err
+}
+
 func (s *SQLiteStore) init(ctx context.Context) error {
 	for pragma, want := range map[string]string{"foreign_keys": "1", "synchronous": "2", "journal_mode": "wal"} {
 		var got string

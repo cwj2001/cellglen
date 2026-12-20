@@ -197,6 +197,90 @@ func TestRunGCMarksAndSweeps(t *testing.T) {
 	}
 }
 
+func TestRunGCMarksAndSweepsRangeChunks(t *testing.T) {
+	ctx := t.Context()
+	f := newS3Fixture(t)
+	s := f.open(t)
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	cutoff := now.Add(-DefaultGCGracePeriod)
+	old := cutoff.Add(-time.Second)
+	publish := func(id string, data []byte) Receipt {
+		t.Helper()
+		r, err := s.Publish(ctx, id, privateArchive(t, data), forkSpec())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	live, expired := []byte("live archive"), []byte("expired archive")
+	publish("live", live)
+	archives := newIncrementalArchives(t)
+	base := publish("base", archives.full)
+	if _, err := s.PublishIncremental(ctx, "child", privateArchive(t, archives.diff), forkSpec(), ParentRef{
+		CheckpointID: base.ID, BaseArchiveSHA256: digest(archives.full), BaseArchiveBytes: int64(len(archives.full)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seedGCTombstone(t, f, s, publish("expired", expired), old)
+
+	key := func(archive []byte) string { return s.key("uffd", digest(archive)) }
+	young := key([]byte("young"))
+	protected := []string{key(live), key(archives.full), key(archives.diff), young}
+	orphan, dead := key([]byte("orphan")), key(expired)
+	f.mu.Lock()
+	// The child's BaseArchive is the only remaining reference to its base.
+	delete(f.objects, s.key("manifests", base.ID))
+	for _, k := range protected {
+		f.objects[k] = []byte("protected companion")
+	}
+	f.objects[orphan], f.objects[dead] = []byte("orphan companion"), []byte("expired companion")
+	for k := range f.objects {
+		f.lastMod[k] = old
+	}
+	f.lastMod[young] = cutoff
+	wantBytes := int64(len(expired) + len(f.objects[orphan]) + len(f.objects[dead]))
+	f.mu.Unlock()
+
+	for _, dryRun := range []bool{true, false} {
+		want := GCReport{
+			DryRun: dryRun, ScannedAt: now, GracePeriod: DefaultGCGracePeriod,
+			LiveManifests: 2, ExpiredManifests: 1, ProtectedYoungBlobs: 1,
+			ReclaimableArchives: 1, ReclaimableRangeChunks: 2, ReclaimableBytes: wantBytes,
+		}
+		if !dryRun {
+			want.DeletedManifests, want.DeletedTombstones, want.DeletedArchives = 1, 1, 1
+			want.DeletedRangeChunks, want.ReclaimedBytes = 2, wantBytes
+		}
+		got, err := s.RunGC(ctx, GCOptions{DryRun: dryRun, Now: func() time.Time { return now }})
+		if err != nil || got != want {
+			t.Fatalf("dryRun=%t: got %+v (%v), want %+v", dryRun, got, err, want)
+		}
+		f.mu.Lock()
+		for _, k := range protected {
+			if _, ok := f.objects[k]; !ok {
+				t.Errorf("dryRun=%t: deleted protected companion %s", dryRun, k)
+			}
+		}
+		for _, k := range []string{orphan, dead} {
+			if _, ok := f.objects[k]; ok != dryRun {
+				t.Errorf("dryRun=%t: reclaimable companion %s present=%t", dryRun, k, ok)
+			}
+		}
+		f.mu.Unlock()
+	}
+}
+
+func TestRunGCRejectsInvalidRangeChunkKey(t *testing.T) {
+	f := newS3Fixture(t)
+	s := f.open(t)
+	f.mu.Lock()
+	f.putObject(s.key("uffd", "not-a-digest"), []byte("companion"))
+	f.mu.Unlock()
+	if _, err := s.RunGC(t.Context(), GCOptions{DryRun: true}); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("malformed range chunk key: %v", err)
+	}
+}
+
 func TestRunGCLeaseContentionAndTakeover(t *testing.T) {
 	f := newMultipartFixture(t, false).base
 	s := f.open(t)

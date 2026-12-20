@@ -315,30 +315,60 @@ func TestEphemeralCARenew(t *testing.T) {
 	}
 }
 
-func TestEphemeralCAMintRenewsRoot(t *testing.T) {
+func TestEphemeralCAMintRequiresExplicitRootRenewal(t *testing.T) {
 	ca := newRenewalTestCA(t)
-	var now time.Time
+	root := ca.Certificate()
+	originalPEM := ca.CertPEM()
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(originalPEM) {
+		t.Fatal("invalid initial CA PEM")
+	}
+	now := root.NotAfter.Add(-2 * time.Hour)
 	ca.now = func() time.Time { return now }
 	const host = "api.example.com"
-	for _, offset := range []time.Duration{-time.Hour, time.Hour} {
-		root := ca.Certificate()
-		now = root.NotAfter.Add(-2 * time.Hour)
-		capped := mintTestLeaf(t, ca, host)
-		if !capped.Leaf.NotAfter.Equal(root.NotAfter) {
-			t.Fatal("leaf expiry was not capped to root expiry")
-		}
+	capped := mintTestLeaf(t, ca, host)
+	if !capped.Leaf.NotAfter.Equal(root.NotAfter) {
+		t.Fatal("leaf expiry was not capped to root expiry")
+	}
+
+	now = root.NotAfter.Add(-30 * time.Minute)
+	if mintTestLeaf(t, ca, host) != capped {
+		t.Fatal("replaced the capped leaf during the root's final hour")
+	}
+	if ca.Certificate() != root || !bytes.Equal(ca.CertPEM(), originalPEM) {
+		t.Fatal("minting replaced the guest's trusted root")
+	}
+	if _, err := capped.Leaf.Verify(x509.VerifyOptions{DNSName: host, Roots: roots, CurrentTime: now}); err != nil {
+		t.Fatalf("capped leaf did not verify against the original root: %v", err)
+	}
+
+	for _, offset := range []time.Duration{0, time.Hour} {
 		now = root.NotAfter.Add(offset)
-		fresh := mintTestLeaf(t, ca, host)
-		current := ca.Certificate()
-		if current == root || !current.NotAfter.Equal(now.Add(ephemeralCAValidity)) ||
-			!root.PublicKey.(*ecdsa.PublicKey).Equal(current.PublicKey) || capped.PrivateKey != nil {
-			t.Fatalf("root not renewed in place at expiry offset %v", offset)
+		if leaf, err := ca.MintLeafCert(host); leaf != nil || !errors.Is(err, ErrEphemeralCAExpired) {
+			t.Fatalf("expected no leaf and ErrEphemeralCAExpired at expiry +%v, got leaf=%t err=%v", offset, leaf != nil, err)
 		}
-		roots := x509.NewCertPool()
-		roots.AddCert(current)
-		if _, err := fresh.Leaf.Verify(x509.VerifyOptions{DNSName: host, Roots: roots, CurrentTime: now}); err != nil {
-			t.Fatalf("invalid chain at expiry offset %v: %v", offset, err)
+		if ca.Certificate() != root || !bytes.Equal(ca.CertPEM(), originalPEM) {
+			t.Fatalf("minting replaced the expired root at expiry +%v", offset)
 		}
+	}
+
+	renewedPEM, err := ca.Renew()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(renewedPEM, originalPEM) || !ca.Certificate().NotAfter.Equal(now.Add(30*24*time.Hour)) {
+		t.Fatal("explicit renewal did not issue a new 30-day root")
+	}
+	roots = x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(renewedPEM) {
+		t.Fatal("invalid renewed CA PEM")
+	}
+	fresh := mintTestLeaf(t, ca, host)
+	if !fresh.Leaf.NotAfter.Equal(now.Add(48 * time.Hour)) {
+		t.Fatal("expected a fresh 48-hour leaf after renewal")
+	}
+	if _, err := fresh.Leaf.Verify(x509.VerifyOptions{DNSName: host, Roots: roots, CurrentTime: now}); err != nil {
+		t.Fatalf("fresh leaf did not verify against the renewed root: %v", err)
 	}
 }
 
@@ -367,14 +397,14 @@ func TestBrokerTLSConfigForSlotLeafRenewal(t *testing.T) {
 					Owner:         core.ExecutionOwner{Generation: 1},
 					DynamicRoutes: []DynamicRoute{{Host: host}},
 					CA:            ca,
-					ExpiresAt:     root.NotAfter,
+					ExpiresAt:     ca.Certificate().NotAfter,
 				}, nil
 			})
 			roots := x509.NewCertPool()
 			if !roots.AppendCertsFromPEM(ca.CertPEM()) {
 				t.Fatal("invalid guest trust bundle")
 			}
-			handshake := func() *x509.Certificate {
+			handshake := func(wantErr error) *x509.Certificate {
 				t.Helper()
 				server, client := net.Pipe()
 				defer server.Close()
@@ -385,20 +415,44 @@ func TestBrokerTLSConfigForSlotLeafRenewal(t *testing.T) {
 				go func() { serverDone <- tls.Server(server, slot).HandshakeContext(ctx) }()
 				guest := tls.Client(client, &tls.Config{ServerName: host, RootCAs: roots, Time: clock})
 				clientErr := guest.HandshakeContext(ctx)
-				if serverErr := <-serverDone; clientErr != nil || serverErr != nil {
+				serverErr := <-serverDone
+				if wantErr != nil {
+					if clientErr == nil || !errors.Is(serverErr, wantErr) {
+						t.Fatalf("expected handshake denial at +%v: client=%v server=%v", now.Sub(start), clientErr, serverErr)
+					}
+					return nil
+				}
+				if clientErr != nil || serverErr != nil {
 					t.Fatalf("handshake at +%v: client=%v server=%v", now.Sub(start), clientErr, serverErr)
 				}
 				return guest.ConnectionState().PeerCertificates[0]
 			}
 
-			first := handshake()
+			first := handshake(nil)
 			now = start.Add(50 * time.Hour)
-			if leaf := handshake(); leaf.Equal(first) || !leaf.NotAfter.Equal(now.Add(48*time.Hour)) {
+			if leaf := handshake(nil); leaf.Equal(first) || !leaf.NotAfter.Equal(now.Add(48*time.Hour)) {
 				t.Fatal("broker did not serve a fresh leaf at +50h")
 			}
-			now = root.NotAfter.Add(-time.Hour)
-			if leaf := handshake(); !leaf.NotAfter.Equal(now.Add(48 * time.Hour)) {
-				t.Fatal("broker did not renew the root at its renewal margin")
+			now = root.NotAfter.Add(-30 * time.Minute)
+			if leaf := handshake(nil); !leaf.NotAfter.Equal(root.NotAfter) || ca.Certificate() != root {
+				t.Fatal("broker did not serve a leaf capped at the original root's expiry")
+			}
+			now = root.NotAfter
+			handshake(ErrRouteDenied)
+
+			// Renew uses the CA clock even when handshakes use the broker clock.
+			previousClock := ca.now
+			ca.now = clock
+			renewedPEM, err := ca.Renew()
+			ca.now = previousClock
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !roots.AppendCertsFromPEM(renewedPEM) {
+				t.Fatal("invalid renewed guest trust bundle")
+			}
+			if leaf := handshake(nil); !leaf.NotAfter.Equal(now.Add(48 * time.Hour)) {
+				t.Fatal("broker did not serve a fresh 48-hour leaf after explicit renewal")
 			}
 		})
 	}

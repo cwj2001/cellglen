@@ -1267,7 +1267,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 		}
 	}
 	if len(drives) > 0 && f.mountGuestVolumes {
-		if err = f.MountGuestVolumeDrives(ctx, healthIdentity, drives); err != nil {
+		if err = f.MountGuestVolumeDrives(ctx, healthIdentity, drives, cont != nil); err != nil {
 			return
 		}
 	}
