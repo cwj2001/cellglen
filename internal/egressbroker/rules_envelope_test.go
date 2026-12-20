@@ -1,0 +1,137 @@
+package egressbroker
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/base64"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func TestRulesEnvelopeRoundTrip(t *testing.T) {
+	key := make([]byte, RulesEnvelopeKeySize)
+	secret := []byte("Bearer private-header-value")
+	routes := []DynamicRoute{{
+		Host:    "API.Example.COM",
+		Headers: map[string][]byte{"Authorization": secret, "X-Opaque": {0x80, 0xff}},
+	}}
+	first, err := SealDynamicRoutes(key, "cluster", "sandbox", routes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := SealDynamicRoutes(key, "cluster", "sandbox", routes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first[0] != 0x01 || bytes.Equal(first[1:13], second[1:13]) {
+		t.Fatal("unexpected envelope version or repeated nonce")
+	}
+	if bytes.Contains(first, secret) || bytes.Contains(first, base64.StdEncoding.AppendEncode(nil, secret)) {
+		t.Fatal("envelope exposes header value")
+	}
+	got, err := OpenDynamicRoutes(key, "cluster", "sandbox", first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ClearDynamicRoutes(got)
+	if len(got) != 1 || got[0].Host != "api.example.com" || got[0].Port != 443 || !reflect.DeepEqual(got[0].Headers, routes[0].Headers) {
+		t.Fatal("canonical route or header bytes did not round-trip")
+	}
+}
+
+func TestRulesEnvelopeEmpty(t *testing.T) {
+	key := make([]byte, RulesEnvelopeKeySize)
+	for _, routes := range [][]DynamicRoute{nil, {}} {
+		envelope, err := SealDynamicRoutes(key, "cluster", "sandbox", routes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := OpenDynamicRoutes(key, "cluster", "sandbox", envelope)
+		if err != nil || got != nil {
+			t.Fatalf("expected canonical nil routes, got %d routes, err=%v", len(got), err)
+		}
+	}
+}
+
+func TestRulesEnvelopeBinding(t *testing.T) {
+	key := make([]byte, RulesEnvelopeKeySize)
+	envelope, err := SealDynamicRoutes(key, "ab", "c", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reject := func(key []byte, cluster, sandbox string) {
+		t.Helper()
+		if _, err := OpenDynamicRoutes(key, cluster, sandbox, envelope); err == nil {
+			t.Error("accepted mismatched key or identity")
+		}
+	}
+	reject(bytes.Repeat([]byte{1}, RulesEnvelopeKeySize), "ab", "c")
+	reject(key, "other", "c")
+	reject(key, "ab", "other")
+	reject(key, "a", "bc")
+}
+
+func TestRulesEnvelopeInvalidParameters(t *testing.T) {
+	key := make([]byte, RulesEnvelopeKeySize)
+	envelope, err := SealDynamicRoutes(key, "cluster", "sandbox", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reject := func(key []byte, cluster, sandbox string) {
+		t.Helper()
+		if _, err := SealDynamicRoutes(key, cluster, sandbox, nil); err == nil {
+			t.Error("sealed with invalid key length or missing ID")
+		}
+		if _, err := OpenDynamicRoutes(key, cluster, sandbox, envelope); err == nil {
+			t.Error("opened with invalid key length or missing ID")
+		}
+	}
+	for _, size := range []int{0, 16, 24, 31, 33} {
+		reject(make([]byte, size), "cluster", "sandbox")
+	}
+	reject(key, "", "sandbox")
+	reject(key, "cluster", "")
+}
+
+func TestRulesEnvelopeTamperingAndTruncation(t *testing.T) {
+	key := make([]byte, RulesEnvelopeKeySize)
+	envelope, err := SealDynamicRoutes(key, "cluster", "sandbox", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range envelope {
+		envelope[i] ^= 1
+		if _, err := OpenDynamicRoutes(key, "cluster", "sandbox", envelope); err == nil {
+			t.Errorf("accepted modified byte %d", i)
+		}
+		envelope[i] ^= 1
+		if _, err := OpenDynamicRoutes(key, "cluster", "sandbox", envelope[:i]); err == nil {
+			t.Errorf("accepted truncation to %d bytes", i)
+		}
+	}
+}
+
+func TestRulesEnvelopeInvalidPayload(t *testing.T) {
+	key := make([]byte, RulesEnvelopeKeySize)
+	invalid := []DynamicRoute{{Host: "api.example.com", Port: 80, Headers: map[string][]byte{"X-Key": []byte("secret")}}}
+	if _, err := SealDynamicRoutes(key, "cluster", "sandbox", invalid); err == nil {
+		t.Fatal("sealed an invalid route")
+	}
+	gcm, aad, err := rulesEnvelopeParams(key, "cluster", "sandbox")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, payload := range []string{
+		`[{"host":"api.example.com","port":80,"headers":{"X-Key":"c2VjcmV0"}}]`,
+		`[{"port":1234567890}]`,
+	} {
+		header := make([]byte, 1+gcm.NonceSize())
+		header[0] = 1
+		rand.Read(header[1:])
+		envelope := gcm.Seal(header, header[1:], []byte(payload), aad)
+		if _, err := OpenDynamicRoutes(key, "cluster", "sandbox", envelope); err == nil || strings.Contains(err.Error(), "1234567890") {
+			t.Error("invalid authenticated payload accepted or disclosed in error")
+		}
+	}
+}
