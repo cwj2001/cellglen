@@ -29,9 +29,13 @@ See [project status and limits](docs/reference/limits.md) and the [CLI reference
 
 ## v0.4.1 (production hardening & zero-upgrade wins)
 
-- Guest volume quiet unmount (`syncfs`/`umount`/`fstrim`), skip redundant mount on snapshot restore, safe `Rewind` × attached-volume handling, and multi-node `ObjectStoreDriver` + PG metadata wiring.
-- Snapshot clone entropy (`PUT /entropy`), resume/wake clock sync (`clock_realtime` + `envd` sync), and `egressbroker` CA/leaf certificate renewal past 48 hours.
-- Zero-upgrade Firecracker `v1.17.0` `virtio-blk` `discard: true`, guest `/dev/shm` tmpfs mount, HA PG/S3 failover lease store, and mTLS HTTP/2 connection pooling in `rewind_proxy`.
+Stop-bleed hardening on top of `v0.4.0`, with no Firecracker or guest kernel upgrade:
+
+- **Volumes**: Quiet guest unmount (`syncfs`/`umount`/`fstrim`), idempotent mount on restore, step/rewind refusal (`409`) while writable volumes are attached, and multi-node PostgreSQL + S3 `ObjectStoreDriver` volume metadata.
+- **Clone and resume identity**: Snapshot clone entropy reseed (`PUT /entropy`), clock + entropy + identity sync on resume/wake, and `egressbroker` CA/leaf renewal past 48 hours.
+- **Guest and memory**: `/dev/shm` tmpfs, Firecracker `v1.17.0` `virtio-blk` `discard: true`, and concurrent pressure-aware `virtio-balloon` reclaim.
+- **Cluster and data plane**: PostgreSQL HA failover leases, pooled mTLS connections in `rewind_proxy`, `Idempotency-Key` on `POST /sandboxes`, raw TCP auto-wake for `autoPause` sandboxes, and automatic `CGUFFD1` companion generation at checkpoint publish.
+- **CLI**: `cellglen tcp forward` (local listener or `--stdio`, e.g. SSH `ProxyCommand`) and `cellglen sandbox step|steps|rewind`.
 
 ## v0.5.0 (storage, air-gapped vsock, RL tree-search & broker v2)
 
@@ -42,10 +46,11 @@ See [project status and limits](docs/reference/limits.md) and the [CLI reference
 - Agentic RL post-training primitives: `fork-from-step` (sharing `SharedChunkCache`), batch sandbox operations, deterministic rollouts, optional in-guest `reflink` workspace file checkpoints, plus out-of-repo Python adapters (`OpenEnv` / `verifiers`).
 - `egressbroker` v2 (`CredentialProvider` plugin hook, OIDC/STS short-lived token exchange, streaming secret redaction) and async metering/audit event sinks.
 
-## v0.6.0 (light multi-tenant governance & developer UX)
+## v0.6.0 (developer UX)
 
-- Cold-table multi-tenant scoped API keys and per-tenant quotas (keeping active sandboxes out of PostgreSQL).
 - Per-sandbox dynamic `httpPorts`, official `browser` preset, scoped port capability tokens, reconnectable PTY sessions, and `ExecuteWithLimits` / `?extract=tar`.
+
+CellGlen stays a MicroVM infrastructure layer: tenant accounts, scoped tenant API keys, quotas, and billing remain in calling platforms, which consume CellGlen's factual metering/audit events and thin plugin hooks.
 
 <a id="v10-production-scale"></a>
 

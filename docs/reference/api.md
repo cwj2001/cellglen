@@ -101,8 +101,9 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 - **`timeout`**: integer seconds (`1..maxTimeoutSeconds`, hard ceiling `86400`); omission uses `defaultTimeoutSeconds`.
 - **`metadata` / `envVars`**: up to `64` entries each; keys `1..128` bytes (`envVars` keys match `[A-Za-z_][A-Za-z0-9_]{0,127}`), values up to `4096` bytes without NUL.
 - **`autoPause`**: optional boolean (`false` by default). When `true`, lease expiry automatically hibernates the sandbox (falling back to resident `paused` if `maxSnapshots` is full) for `autoPauseRetentionSeconds` (default 30 days) instead of deleting it, and incoming authenticated data-plane traffic wakes it via a `singleflight`-coalesced same-identity resume.
-- **Rejected overrides**: `autoPauseMemory`, enabled or malformed `autoResume` (no-op `false`, `null`, and `{"enabled": false}` are accepted), `iam`, and `mcp` return `400`.
-- **Non-idempotent**: each `POST /v2/sandboxes` starts a separate sandbox. Set SDK `retries: 0` and do not replay on lost reply.
+- **`tcpPorts`**: optional array of distinct guest ports (`1..65535`, excluding `49983`) exposed through the authenticated [raw TCP tunnel](#raw-tcp-tunnels-tcpports). The grant is bound to the new sandbox ID: snapshots and forks do not inherit it, and snapshot restore cannot set it (`400`).
+- **E2B SDK fields**: `secure` and `autoPauseMemory` are accepted. Non-null `iam` or `mcp` and enabled or malformed `autoResume` (no-op `false`, `null`, and `{"enabled": false}` are accepted) return `400`.
+- **Retries and `Idempotency-Key`**: without an `Idempotency-Key` header, each `POST /sandboxes` or `POST /v2/sandboxes` starts a separate sandbox, so set SDK `retries: 0` and do not replay on a lost reply. With a caller-generated `Idempotency-Key` (`1..128` printable ASCII characters, else `400`), replaying the identical request returns the original sandbox instead of creating another; reusing the key with a different body returns `409`. Failed creates are not cached, and keys live in a bounded in-memory window on the handling controller (`10m`, up to `8,192` keys), so a retry after that window, a controller restart, or on another controller replica can still create a new sandbox.
 
 ### Node-bounded egress
 
@@ -166,6 +167,20 @@ Both routes require `X-API-KEY` and a caller-persisted `operationID` matching `^
 **`autoPause` wake-up:** Authenticated data-plane requests wake only sandboxes created with `autoPause: true`. After automatic pause, resume grants a fresh active lease of the sandbox's original creation `timeout`, which defaults to `defaultTimeoutSeconds` if omitted at creation. After manual suspension with `autoPause: true`, resume keeps the later of the existing `endAt` and `now + original timeout`.
 
 On legacy nodes without a recorded timeout, traffic wake falls back to `defaultTimeoutSeconds` if the resumed lease has expired or has at most one second left. Expired non-`autoPause` sandboxes and sandboxes past `autoPauseRetentionSeconds` cannot be revived.
+
+### Step checkpoints and rewind
+
+Named step checkpoints roll a running sandbox back in place. Rewind keeps the sandbox ID, `envdAccessToken`, and lease, so existing handles stay valid (CLI: `cellglen sandbox step|steps|rewind`).
+
+| Method & Path | Request | Success |
+| --- | --- | --- |
+| `POST /v2/sandboxes/{id}/checkpoints/step` | `{"step": "<name>", "overwrite": false}` | `201` `{name, sandboxID, createdAt, sequence, active, artifactRef, evictedSteps?}` |
+| `GET /v2/sandboxes/{id}/checkpoints/steps` | No body | `200` `{sandboxID, generation, steps: [...]}` |
+| `POST /v2/sandboxes/{id}/rewind` | `{"step": "<name>"}` | `200` `{sandboxID, step, generation, previousGeneration, restoredAt, identityPreserved: true, envdPort, templateID, leaseDeadline}` |
+
+- **Names and bounds**: step names match `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`. Each sandbox keeps up to `8` steps by default; capturing past the bound evicts the oldest step and lists it in `evictedSteps`. Bodies are strict JSON (unknown fields return `400`).
+- **Errors**: `400` invalid name or body, `404` unknown step or sandbox, and `409` when the step already exists (pass `"overwrite": true`), another capture or rewind is in progress, or writable volumes are attached (`step checkpoints and rewind are not supported while writable volumes are attached`, on both capture and rewind). Read-only volumes are allowed.
+- **Not a clone**: rewind restores live process memory, including userspace random-number generator state (see [limits](limits.md#live-process-entropy-after-fork-and-rewind)).
 
 ### Details and list
 
@@ -330,6 +345,24 @@ Allowed normalized paths (internal `/init`, `/bootstrap/network-v1`, `/broker`, 
 - **Public application ports**: ports additionally listed in `publicAppPorts` (excluding `49983`) allow unauthenticated access without `X-Access-Token`; all other declared ports require `X-Access-Token`.
 - **WebSockets**: validated RFC 6455 WebSocket upgrades (`GET`, `Upgrade: websocket`, `Connection: upgrade`, `Sec-WebSocket-Version: 13`, 16-byte base64 `Sec-WebSocket-Key`, no request body) are forwarded on declared `httpPorts`. HTTP `CONNECT` and invalid/non-WebSocket upgrades return `403`.
 - Active HTTP, Connect, and WebSocket streams on both `envd` and app targets follow committed `endAt` and close on expiry, delete, capture, suspension, storage refresh, ambiguous lease commits, or network integrity failures. Data requests wake suspended sandboxes only when created with `autoPause: true`.
+
+### Raw TCP tunnels (`tcpPorts`)
+
+Ports listed in the sandbox's `tcpPorts` accept an authenticated HTTP/1.1 upgrade to a raw byte stream (CLI: `cellglen tcp forward`):
+
+```http
+GET / HTTP/1.1
+Connection: Upgrade
+Upgrade: cellglen-tcp
+X-CellGlen-TCP-Version: 1
+E2b-Sandbox-Id: <sandboxID>
+E2b-Sandbox-Port: <tcpPort>
+X-Access-Token: <envdAccessToken>
+```
+
+- **Handshake**: success is `101 Switching Protocols` echoing `Upgrade: cellglen-tcp` and `X-CellGlen-TCP-Version: 1`; the guest then receives only the raw stream. `GET` or `POST` without a body is accepted, and `getHost` `Host` routing works as for HTTP.
+- **Auth and policy**: `X-Access-Token` is always required (`publicAppPorts` and `httpPorts` never grant TCP access). Missing or wrong tokens return `401`; ports outside `tcpPorts`, `49983`, and malformed upgrades return `403`.
+- **Lifetime**: half-close is preserved in both directions. Tunnels close on lease expiry, delete, suspension, or route changes, and an `autoPause` sandbox is woken by a tunnel request.
 
 ## Internal operator and transport routes
 

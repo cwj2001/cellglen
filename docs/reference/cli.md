@@ -5,7 +5,7 @@
 ## Grammar, output, and cached handles
 
 - **Global flags**: `--config FILE`, `--profile NAME`, and `-o table|json|raw|jsonl` can appear before or after ordinary subcommands; put guest command arguments after `--` (foreground `serve` roles take `-config FILE`). Output defaults to `table` (`raw` for `exec run`, `exec attach`, and `diagnostics metrics`).
-- **Cached handles**: `create`, `connect`, `resume`, `snapshot restore`, and `checkpoint restore` write `0600` handles into `$XDG_STATE_HOME/cellglen/handles/` (fallback `~/.local/state/cellglen/handles/`). `exec` and `file` use cached handles unless `--handle FILE` is passed; `sandbox delete` clears them.
+- **Cached handles**: `create`, `connect`, `resume`, `snapshot restore`, and `checkpoint restore` write `0600` handles into `$XDG_STATE_HOME/cellglen/handles/` (fallback `~/.local/state/cellglen/handles/`). `exec`, `file`, and `tcp forward` use cached handles unless `--handle FILE` is passed; `sandbox delete` clears them.
 
 ```sh
 cellglen sandbox list -o json
@@ -113,6 +113,7 @@ Role bundles are unsigned `0600` archives containing CA-signed leaf certs/keys (
 | `checkpoint publish\|get\|restore\|list\|delete\|gc` | Shared S3 checkpoints (`publish SNAPSHOT_ID`, `get ID --manifest-sha256 HEX [--node ID]`, `restore ID`, `list [--limit N] [--cursor ID]`, `delete ID`, and direct S3 `gc` — see full flags below and [checkpoint API](api.md#shared-full-checkpoints)). |
 | `secret create\|update\|list\|get\|delete` | Vault CRUD using `--value-file FILE` or `--value-stdin` (strips one trailing LF/CRLF; returns metadata only; never pass secrets as CLI arguments). |
 | `sandbox network set SID [OPTIONS]` | Replaces workload egress and dynamic rules (`--allow-internet`, `--allow-out`, `--deny-out`, `--rule HOST:HEADER=VALUE`, or `--clear` alone; single-quote `${e2b.secrets.<name>}`). |
+| `sandbox step SID STEP [--overwrite]` · `sandbox steps SID` · `sandbox rewind SID STEP` | Capture a named same-ID step checkpoint, list steps with the current generation, or rewind in place ([step checkpoints](api.md#step-checkpoints-and-rewind)). Rewind preserves sandbox ID, access token, and lease, so cached handles stay valid; `409` means the step exists (pass `--overwrite`), the sandbox is busy, or writable volumes are attached (refused on both step and rewind). |
 | `operation get\|recover --receipt FILE` | Inspect saved receipt (`$XDG_STATE_HOME/cellglen/operations/`) or replay saved `sandbox timeout`, `connect`, `suspend`, `pause`, `hibernate`, `resume` only (refuses create/capture/exec/upload). |
 
 <details>
@@ -145,6 +146,19 @@ fi
 - `exec attach SID --pid PID` · `exec stdin SID --pid PID --input FILE [--receipt NEW_FILE]` · `exec kill SID --pid PID [--receipt NEW_FILE]`
 - `file get SID REMOTE --out NEW_FILE` (new `0600` file, never overwrites) · `file put SID REMOTE --input FILE [--receipt NEW_FILE]` (in-place)
 - `file info|list SID REMOTE` · `file mkdir|remove SID REMOTE [--receipt NEW_FILE]`
+
+## Raw TCP forwarding
+
+`tcp forward SID PORT [--listen ADDR | --stdio] [--handle FILE]` bridges local bytes to a guest port that was opted in with `tcpPorts` at create time (never `49983`). It uses the cached handle (or `--handle FILE`) and the profile's `dataOrigin` (falling back to `managementOrigin`), and sends only the sandbox access token, never the management key.
+
+- **Listener (default `--listen 127.0.0.1:0`)**: prints the bound address to stderr (`-o json` prints it as one envelope on stdout) and opens one tunnel per accepted connection until interrupted.
+- **`--stdio`**: bridges stdin/stdout for a single connection; errors go to stderr only.
+- **Half-close**: EOF on either side is forwarded as a TCP half-close instead of tearing down the connection.
+
+```sh
+ssh -o ProxyCommand="cellglen tcp forward $SID 22 --stdio" user@sandbox
+cellglen tcp forward "$SID" 5432 --listen 127.0.0.1:15432
+```
 
 ## Connection profile, output modes, and exit codes
 

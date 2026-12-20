@@ -125,7 +125,7 @@ func TestCLIInvalidArgumentsReturnActionableHintsBeforeProfileLoad(t *testing.T)
 func TestCLIHelpListsSandboxNetworkAndAllGroupsRenderHelp(t *testing.T) {
 	groups := []string{
 		"up", "artifacts", "init", "cluster", "host", "service", "serve", "doctor",
-		"template", "sandbox", "exec", "file", "snapshot", "checkpoint",
+		"template", "sandbox", "exec", "file", "tcp", "snapshot", "checkpoint",
 		"node", "secret", "egress", "diagnostics", "config",
 	}
 	for _, g := range groups {
@@ -136,8 +136,15 @@ func TestCLIHelpListsSandboxNetworkAndAllGroupsRenderHelp(t *testing.T) {
 		if !strings.Contains(out.String(), "Usage:") {
 			t.Fatalf("%s --help missing Usage header: %q", g, out.String())
 		}
-		if g == "sandbox" && !strings.Contains(out.String(), "sandbox network set") {
-			t.Fatalf("sandbox --help must document 'sandbox network set': %q", out.String())
+		if g == "sandbox" {
+			for _, cmd := range []string{"sandbox network set", "sandbox step ", "sandbox steps ", "sandbox rewind "} {
+				if !strings.Contains(out.String(), cmd) {
+					t.Fatalf("sandbox --help must document %q: %q", cmd, out.String())
+				}
+			}
+		}
+		if g == "tcp" && !strings.Contains(out.String(), `ProxyCommand="cellglen tcp forward SID 22 --stdio"`) {
+			t.Fatalf("tcp --help missing SSH example: %q", out.String())
 		}
 	}
 
