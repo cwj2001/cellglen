@@ -59,6 +59,10 @@ type gcSweep struct {
 	uploads               []minio.ObjectMultipartInfo
 }
 
+func leaseSafetyMargin(lease time.Duration) time.Duration {
+	return min(max(15*time.Second, lease/5), lease/2)
+}
+
 // RunGC completes the entire mark phase before removing any checkpoint content.
 func (s *Store) RunGC(ctx context.Context, opts GCOptions) (GCReport, error) {
 	if opts.GracePeriod < 0 || opts.LeaseDuration < 0 {
@@ -69,6 +73,9 @@ func (s *Store) RunGC(ctx context.Context, opts GCOptions) (GCReport, error) {
 	}
 	if opts.LeaseDuration == 0 {
 		opts.LeaseDuration = defaultGCLeaseDuration
+	}
+	if !opts.DryRun && (opts.GracePeriod <= immutableRefreshAge || opts.LeaseDuration > opts.GracePeriod/5) {
+		return GCReport{}, ErrInvalid
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
@@ -87,16 +94,16 @@ func (s *Store) RunGC(ctx context.Context, opts GCOptions) (GCReport, error) {
 	if err != nil || opts.DryRun {
 		return report, err
 	}
-	remaining := lease.ExpiresAt.Sub(opts.Now())
+	deadline := lease.ExpiresAt.Add(-leaseSafetyMargin(opts.LeaseDuration))
+	remaining := deadline.Sub(opts.Now())
 	if remaining <= 0 {
 		return report, ErrGCLeaseHeld
 	}
-	// Do not start another request after expiration or let SDK retries run
-	// past it. The relative timeout also works with an injected clock.
+	// Bound SDK retries too, using a relative timeout for injected clocks.
 	ctx, cancel := context.WithTimeout(ctx, remaining)
 	defer cancel()
 	err = s.sweepGC(ctx, plan, &report, func() error {
-		if !opts.Now().Before(lease.ExpiresAt) {
+		if !opts.Now().Before(deadline) {
 			return ErrGCLeaseHeld
 		}
 		return ctx.Err()
@@ -121,12 +128,6 @@ func (s *Store) acquireGCLease(ctx context.Context, now func() time.Time, durati
 	if current.ExpiresAt.After(stamp) {
 		return gcLease{}, ErrGCLeaseHeld
 	}
-	// Use the ETag of the same GET that proved the lease stale, never a stat
-	// of a potentially newer owner. SetMatchETag adds its own quotes.
-	etag = strings.Trim(etag, `"`)
-	if etag == "" || etag == "*" || strings.ContainsAny(etag, "\"\r\n") {
-		return gcLease{}, ErrCorrupt
-	}
 	lease.ExpiresAt = stamp.Add(duration).UTC()
 	if err := s.putLifecycleJSON(ctx, key, lease, etag); err != nil {
 		if err == ErrConflict {
@@ -143,7 +144,9 @@ func (s *Store) readGCLease(ctx context.Context, key string) (gcLease, string, e
 	if err != nil {
 		return lease, "", err
 	}
-	if decodeStrict(data, &lease) != nil || lease.Holder == "" || lease.ExpiresAt.IsZero() {
+	// Takeover and release must match this GET, not a stat of a newer owner.
+	etag = strings.Trim(etag, `"`) // SetMatchETag adds its own quotes.
+	if !validETag(etag) || decodeStrict(data, &lease) != nil || lease.Holder == "" || lease.ExpiresAt.IsZero() {
 		return gcLease{}, "", ErrCorrupt
 	}
 	return lease, etag, nil
@@ -157,9 +160,13 @@ func (s *Store) releaseGCLease(ctx context.Context, now func() time.Time, lease 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(remaining, 15*time.Second))
 	defer cancel()
 	key := s.key("gc", gcLeaseName)
-	current, _, err := s.readGCLease(ctx, key)
-	if err == nil && current.Holder == lease.Holder && now().Before(lease.ExpiresAt) {
-		_, _ = s.removeLifecycleObject(ctx, key)
+	current, etag, err := s.readGCLease(ctx, key)
+	if err != nil || current.Holder != lease.Holder {
+		return
+	}
+	// DELETE cannot fence a successor. Expire our lease with If-Match instead.
+	if stamp := now().UTC(); stamp.Before(current.ExpiresAt) {
+		_ = s.putLifecycleJSON(ctx, key, gcLease{Holder: lease.Holder, ExpiresAt: stamp}, etag)
 	}
 }
 
@@ -339,11 +346,26 @@ func (s *Store) sweepGC(ctx context.Context, plan gcSweep, report *GCReport, che
 			return err
 		}
 	}
+	cutoff := report.ScannedAt.Add(-report.GracePeriod)
 	for _, group := range []struct {
 		blobs []gcBlob
 		count *int
 	}{{plan.archives, &report.DeletedArchives}, {plan.specs, &report.DeletedSpecs}} {
 		for _, blob := range group.blobs {
+			if err := checkLease(); err != nil {
+				return err
+			}
+			// A publisher may have refreshed a deduplicated blob since mark.
+			info, err := s.client.StatObject(ctx, s.config.Bucket, blob.key, minio.StatObjectOptions{})
+			if err != nil {
+				if err = safeError(ctx, err); err == ErrNotFound {
+					continue
+				}
+				return err
+			}
+			if !info.LastModified.Before(cutoff) {
+				continue
+			}
 			removed, err := remove(blob.key, group.count)
 			if err != nil {
 				return err

@@ -116,8 +116,14 @@ func TestCheckpointGCDryRunAndSweep(t *testing.T) {
 		delete(before, key)
 	}
 	s3.Mu.Lock()
+	defer s3.Mu.Unlock()
+	leaseKey := prefix + "gc/lease.json"
+	var lease struct{ ExpiresAt time.Time }
+	if data, ok := s3.Objects[leaseKey]; !ok || json.Unmarshal(data, &lease) != nil || lease.ExpiresAt.IsZero() || lease.ExpiresAt.After(time.Now()) {
+		t.Fatal("GC did not leave an expired lease")
+	}
+	delete(s3.Objects, leaseKey)
 	retained := maps.EqualFunc(before, s3.Objects, bytes.Equal)
-	s3.Mu.Unlock()
 	if !retained {
 		t.Fatal("GC did not remove exactly the expired checkpoint and reclaimable data")
 	}

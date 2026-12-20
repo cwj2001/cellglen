@@ -140,6 +140,20 @@ func (f *s3Fixture) serve(w http.ResponseWriter, r *http.Request) {
 			s3Error(w, 503, "ServiceUnavailable")
 			return
 		}
+		if src := r.Header.Get("X-Amz-Copy-Source"); src != "" {
+			if src != f.config.Bucket+"/"+key || r.Header.Get("X-Amz-Metadata-Directive") != "REPLACE" || r.Header.Get("Content-Type") != "application/octet-stream" {
+				s3Error(w, 400, "InvalidRequest")
+				return
+			}
+			if !exists || r.Header.Get("X-Amz-Copy-Source-If-Match") != f.quotedETag(key) {
+				s3Error(w, 412, "PreconditionFailed")
+				return
+			}
+			f.putObject(key, data)
+			w.Header().Set("Content-Type", "application/xml")
+			fmt.Fprintf(w, `<CopyObjectResult><ETag>%s</ETag><LastModified>%s</LastModified></CopyObjectResult>`, f.quotedETag(key), f.lastMod[key].Format(time.RFC3339))
+			return
+		}
 		if match == "" && r.Header.Get("If-None-Match") != "*" {
 			f.omitConditional = true
 			s3Error(w, 400, "InvalidRequest")
@@ -193,6 +207,7 @@ func (f *s3Fixture) serve(w http.ResponseWriter, r *http.Request) {
 			http.ServeContent(w, r, key, f.lastMod[key], bytes.NewReader(data))
 			return
 		}
+		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Last-Modified", f.lastMod[key].UTC().Format(http.TimeFormat))
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		w.WriteHeader(200)
@@ -508,6 +523,106 @@ func TestPublishVerifiesArchiveOnce(t *testing.T) {
 	f.mu.Unlock()
 	if gets != 2 || specGets != 2 {
 		t.Fatalf("Resolve made %d archive and %d spec GETs, want 1 of each", gets-1, specGets-1)
+	}
+}
+
+func TestPublishRefreshesBlobsMarkedForGC(t *testing.T) {
+	f := newS3Fixture(t)
+	s := f.open(t)
+	ctx := t.Context()
+	archive := []byte("orphaned checkpoint")
+	path := privateArchive(t, archive)
+	spec := forkSpec()
+	data, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := GCReport{ScannedAt: time.Now().UTC().Truncate(time.Second), GracePeriod: DefaultGCGracePeriod}
+	old := report.ScannedAt.Add(-2 * report.GracePeriod)
+	archiveKey, specKey := s.key("archives", digest(archive)), s.key("specs", digest(data))
+	gone := s.key("archives", digest([]byte("gone")))
+	f.mu.Lock()
+	f.objects[archiveKey], f.lastMod[archiveKey] = archive, old
+	f.objects[specKey], f.lastMod[specKey] = data, old
+	f.objects[gone], f.lastMod[gone] = []byte("gone"), old
+	f.mu.Unlock()
+	plan, err := s.markGC(ctx, &report)
+	if err != nil || report.ReclaimableArchives != 2 || report.ReclaimableSpecs != 1 {
+		t.Fatalf("mark: %+v (%v)", report, err)
+	}
+	f.mu.Lock()
+	delete(f.objects, gone)
+	f.mu.Unlock()
+	receipt, err := s.Publish(ctx, "reused", path, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.sweepGC(ctx, plan, &report, ctx.Err); err != nil || report.DeletedArchives != 0 || report.DeletedSpecs != 0 || report.ReclaimedBytes != 0 {
+		t.Fatalf("sweep: %+v (%v)", report, err)
+	}
+	if _, err := s.Resolve(ctx, receipt.ID, receipt.ManifestSHA256); err != nil {
+		t.Fatalf("sweep broke the new checkpoint: %v", err)
+	}
+	if _, err := s.Publish(ctx, "recent", path, spec); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, key := range []string{archiveKey, specKey} {
+		if f.lastMod[key].Before(report.ScannedAt) || f.puts[key] != 1 {
+			t.Errorf("%s: last modified %v, copies %d, want one refresh", key, f.lastMod[key], f.puts[key])
+		}
+	}
+}
+
+func TestPublishRefreshRequiresVerifiedETag(t *testing.T) {
+	f := newS3Fixture(t)
+	s := f.open(t)
+	data := []byte("old archive")
+	key := s.key("archives", digest(data))
+	f.mu.Lock()
+	f.objects[key], f.lastMod[key] = data, time.Now().Add(-2*time.Hour)
+	f.beforePut = func(_ context.Context, target string) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if target == key && f.archiveGets == 1 {
+			f.putObject(key, []byte("changed"))
+		}
+	}
+	f.mu.Unlock()
+	if _, err := s.Publish(t.Context(), "stale", privateArchive(t, data), forkSpec()); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("copy with a stale ETag: %v", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.objects[s.key("manifests", "stale")] != nil || string(f.objects[key]) != "changed" {
+		t.Fatal("committed a manifest or overwrote the changed source")
+	}
+}
+
+func TestRefreshImmutableMultipart(t *testing.T) {
+	m := newMultipartFixture(t, false)
+	f := m.base
+	s := f.open(t)
+	data := []byte("multipart source")
+	ref := objectRef{digest(data), int64(len(data))}
+	key := s.key("archives", ref.SHA256)
+	f.mu.Lock()
+	f.objects[key], f.lastMod[key] = data, time.Now().Add(-2*time.Hour)
+	f.mu.Unlock()
+	info, err := s.verifyObject(t.Context(), key, ref, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Select multipart copy; the SDK's HEAD still sizes parts from the small fixture.
+	info.Size = 5<<30 + 1
+	if err := s.refreshImmutable(t.Context(), key, info); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if m.completionAttempts != 1 || !bytes.Equal(f.objects[key], data) || !f.lastMod[key].After(info.LastModified) {
+		t.Fatal("multipart refresh did not preserve and refresh the archive")
 	}
 }
 

@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
@@ -15,11 +17,12 @@ import (
 )
 
 const (
-	manifestVersionV1       = 1
-	manifestVersionV2       = 2
-	manifestVersion         = manifestVersionV1
-	maxManifestBytes  int64 = 32 * 1024
-	maxSpecBytes      int64 = 1024 * 1024
+	manifestVersionV1         = 1
+	manifestVersionV2         = 2
+	manifestVersion           = manifestVersionV1
+	maxManifestBytes    int64 = 32 * 1024
+	maxSpecBytes        int64 = 1024 * 1024
+	immutableRefreshAge       = time.Hour
 )
 
 type objectRef struct {
@@ -286,11 +289,43 @@ func (s *Store) putImmutable(ctx context.Context, key string, reader io.Reader, 
 	}
 	// Never treat an ETag as a SHA256. Read the immutable object back on both
 	// success and failure, including precondition races and lost acknowledgments.
-	if err := s.verifyObject(ctx, key, ref, io.Discard); err != nil {
+	info, err := s.verifyObject(ctx, key, ref, io.Discard)
+	if err != nil {
 		if putErr != nil && err == ErrNotFound {
 			return safeError(ctx, putErr)
 		}
 		return err
+	}
+	if putErr != nil && time.Since(info.LastModified) >= immutableRefreshAge {
+		return s.refreshImmutable(ctx, key, info)
+	}
+	return nil
+}
+
+func validETag(etag string) bool {
+	return etag != "" && etag != "*" && !strings.ContainsAny(etag, "\"\r\n")
+}
+
+// Move a reused blob out of any pending sweep before committing the manifest.
+func (s *Store) refreshImmutable(ctx context.Context, key string, info minio.ObjectInfo) error {
+	if !validETag(info.ETag) {
+		return ErrCorrupt
+	}
+	// CopySrcOptions sends MatchETag verbatim, unlike SetMatchETag.
+	src := minio.CopySrcOptions{Bucket: s.config.Bucket, Object: key, MatchETag: `"` + info.ETag + `"`}
+	dst := minio.CopyDestOptions{Bucket: s.config.Bucket, Object: key, ReplaceMetadata: true, UserMetadata: map[string]string{"Content-Type": info.ContentType}}
+	var copied minio.UploadInfo
+	var err error
+	if info.Size > 5<<30 {
+		copied, err = s.client.ComposeObject(ctx, dst, src)
+	} else {
+		copied, err = s.client.CopyObject(ctx, dst, src)
+	}
+	if err != nil {
+		return safeError(ctx, err)
+	}
+	if copied.ETag == "" {
+		return ErrUnavailable // CopyObject can return an error body with HTTP 200.
 	}
 	return nil
 }
@@ -322,7 +357,7 @@ func (s *Store) resolve(ctx context.Context, id, expectedManifestSHA256 string, 
 		if ref == nil {
 			continue
 		}
-		if err := s.verifyObject(ctx, s.key("archives", ref.SHA256), *ref, io.Discard); err != nil {
+		if _, err := s.verifyObject(ctx, s.key("archives", ref.SHA256), *ref, io.Discard); err != nil {
 			return Receipt{}, referencedError(err)
 		}
 	}
@@ -524,7 +559,7 @@ func (s *Store) materialize(ctx context.Context, receipt Receipt, destinationPar
 			}
 		}
 	}
-	if err := s.verifyObject(ctx, s.key("archives", m.Archive.SHA256), m.Archive, bundle.archive); err != nil {
+	if _, err := s.verifyObject(ctx, s.key("archives", m.Archive.SHA256), m.Archive, bundle.archive); err != nil {
 		return nil, referencedError(err)
 	}
 	if bundle.incremental {
@@ -534,7 +569,7 @@ func (s *Store) materialize(ctx context.Context, receipt Receipt, destinationPar
 	}
 	if withBase {
 		base := *m.BaseArchive
-		if err := s.verifyObject(ctx, s.key("archives", base.SHA256), base, bundle.baseArchive); err != nil {
+		if _, err := s.verifyObject(ctx, s.key("archives", base.SHA256), base, bundle.baseArchive); err != nil {
 			return nil, referencedError(err)
 		}
 		if err := checkEnvelope(ctx, bundle.baseArchive, base.Bytes, ArchiveMagicFull); err != nil {
@@ -601,7 +636,7 @@ func (s *Store) loadFork(ctx context.Context, m manifest) (ForkSpec, error) {
 		return ForkSpec{}, err
 	}
 	var buf bytes.Buffer
-	if err := s.verifyObject(ctx, s.key("specs", m.Spec.SHA256), m.Spec, &buf); err != nil {
+	if _, err := s.verifyObject(ctx, s.key("specs", m.Spec.SHA256), m.Spec, &buf); err != nil {
 		return ForkSpec{}, referencedError(err)
 	}
 	var spec ForkSpec
@@ -639,30 +674,30 @@ func (s *Store) readObjectWithETag(ctx context.Context, key string, max int64) (
 	return data, info.ETag, nil
 }
 
-func (s *Store) verifyObject(ctx context.Context, key string, ref objectRef, writer io.Writer) error {
+func (s *Store) verifyObject(ctx context.Context, key string, ref objectRef, writer io.Writer) (minio.ObjectInfo, error) {
 	reader, info, _, err := (minio.Core{Client: s.client}).GetObject(ctx, s.config.Bucket, key, minio.GetObjectOptions{})
 	if err != nil {
-		return safeError(ctx, err)
+		return info, safeError(ctx, err)
 	}
 	defer reader.Close()
 	if info.Size != ref.Bytes {
-		return ErrCorrupt
+		return info, ErrCorrupt
 	}
 	hash := sha256.New()
 	n, err := io.Copy(io.MultiWriter(writer, hash), io.LimitReader(contextReader{ctx, reader}, ref.Bytes+1))
 	if err != nil {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return info, ctx.Err()
 		}
 		if err == io.ErrUnexpectedEOF || err == io.EOF {
-			return ErrCorrupt
+			return info, ErrCorrupt
 		}
-		return ErrUnavailable
+		return info, ErrUnavailable
 	}
 	if n != ref.Bytes || hex.EncodeToString(hash.Sum(nil)) != ref.SHA256 {
-		return ErrCorrupt
+		return info, ErrCorrupt
 	}
-	return nil
+	return info, nil
 }
 func safeError(ctx context.Context, err error) error {
 	if ctx.Err() != nil {

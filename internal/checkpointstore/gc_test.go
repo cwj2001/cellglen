@@ -10,6 +10,38 @@ import (
 	"time"
 )
 
+func TestLeaseSafetyMargin(t *testing.T) {
+	for lease, want := range map[time.Duration]time.Duration{
+		time.Minute:      15 * time.Second,
+		5 * time.Minute:  time.Minute,
+		10 * time.Second: 5 * time.Second,
+	} {
+		if got := leaseSafetyMargin(lease); got != want {
+			t.Errorf("margin for %v = %v, want %v", lease, got, want)
+		}
+	}
+}
+
+func TestRunGCGracePeriod(t *testing.T) {
+	s := newS3Fixture(t).open(t)
+	for _, opts := range []GCOptions{
+		{GracePeriod: 5*time.Hour - 1, LeaseDuration: time.Hour},
+		{GracePeriod: time.Hour},
+		{GracePeriod: time.Hour - 1},
+	} {
+		if _, err := s.RunGC(t.Context(), opts); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("unsafe sweep %+v: %v", opts, err)
+		}
+		opts.DryRun = true
+		if _, err := s.RunGC(t.Context(), opts); err != nil {
+			t.Fatalf("dry run %+v: %v", opts, err)
+		}
+	}
+	if _, err := s.RunGC(t.Context(), GCOptions{GracePeriod: 5 * time.Hour, LeaseDuration: time.Hour}); err != nil {
+		t.Fatalf("grace equal to five leases: %v", err)
+	}
+}
+
 func TestRunGCMarksAndSweeps(t *testing.T) {
 	fixture := newMultipartFixture(t, false)
 	f := fixture.base
@@ -141,7 +173,6 @@ func TestRunGCMarksAndSweeps(t *testing.T) {
 		{s.key("tombstones", aged.ID+".json"), s.key("tombstones", "orphan.json"), s.key("tombstones", parent.ID+".json")},
 		{agedArchive, orphanArchive},
 		{agedSpec, orphanSpec},
-		{s.key("gc", gcLeaseName)},
 	}
 	at := 0
 	for _, group := range wantedOrder {
@@ -211,24 +242,21 @@ func TestRunGCLeaseContentionAndTakeover(t *testing.T) {
 	if err := <-first; err != nil {
 		t.Fatal(err)
 	}
-	lease, err := json.Marshal(gcLease{Holder: "previous", ExpiresAt: now})
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.mu.Lock()
-	_, stillHeld := f.objects[key]
-	f.objects[key], f.etag[key], f.lastMod[key] = lease, `"stale-lease-etag"`, now
-	f.mu.Unlock()
-	if stillHeld {
-		t.Fatal("the first collector did not release its lease")
+	released, _, err := s.readGCLease(ctx, key)
+	if err != nil || !released.ExpiresAt.Equal(now) {
+		t.Fatalf("first release: %+v (%v)", released, err)
 	}
 	if _, err := s.RunGC(ctx, opts); err != nil {
-		t.Fatalf("stale lease was not replaced: %v", err)
+		t.Fatalf("released lease was not replaced immediately: %v", err)
+	}
+	next, _, err := s.readGCLease(ctx, key)
+	if err != nil || next.Holder == released.Holder || !next.ExpiresAt.Equal(now) {
+		t.Fatalf("second release: %+v (%v)", next, err)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if _, exists := f.objects[key]; exists || f.ifMatches[key] != 1 || f.puts[key] != 2 {
-		t.Fatalf("lease takeover did not use a single If-Match or was not released; attempts=%d, successful writes=%d, still held=%v", f.ifMatches[key], f.puts[key], exists)
+	if f.ifMatches[key] != 3 || f.puts[key] != 4 || len(f.deletes) != 0 {
+		t.Fatal("takeover and both releases must use If-Match")
 	}
 }
 
@@ -298,31 +326,70 @@ func TestRunGCReleaseRequiresSameHolder(t *testing.T) {
 	}
 }
 
-func TestRunGCStopsSweepingWhenLeaseExpires(t *testing.T) {
-	f := newMultipartFixture(t, false).base
+func TestRunGCReleaseDoesNotOverwriteSuccessor(t *testing.T) {
+	f := newS3Fixture(t)
 	s := f.open(t)
-	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	for _, data := range [][]byte{[]byte("first orphan"), []byte("second orphan")} {
-		key := s.key("archives", digest(data))
-		f.mu.Lock()
-		f.objects[key], f.lastMod[key] = data, now.Add(-2*DefaultGCGracePeriod)
-		f.mu.Unlock()
+	key := s.key("gc", gcLeaseName)
+	winner, err := json.Marshal(gcLease{Holder: "successor", ExpiresAt: time.Now().Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
 	}
-	r, err := s.RunGC(context.Background(), GCOptions{LeaseDuration: time.Minute, Now: func() time.Time {
+	f.mu.Lock()
+	f.beforePut = func(_ context.Context, target string) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if len(f.deletes) > 0 {
-			return now.Add(time.Minute)
+		if target == key && f.puts[key] == 1 {
+			f.putObject(key, winner) // Between the release GET and PUT.
 		}
-		return now
-	}})
-	if !errors.Is(err, ErrGCLeaseHeld) || r.ReclaimableArchives != 2 || r.DeletedArchives != 1 {
-		t.Fatalf("expired lease did not fence subsequent deletions: %+v (%v)", r, err)
+	}
+	f.mu.Unlock()
+	if _, err := s.RunGC(t.Context(), GCOptions{}); err != nil {
+		t.Fatal(err)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if len(f.deletes) != 1 || f.objects[s.key("gc", gcLeaseName)] == nil {
-		t.Fatal("an expired lease was released or more than one blob was removed")
+	if !bytes.Equal(f.objects[key], winner) || f.ifMatches[key] != 1 || len(f.deletes) != 0 {
+		t.Fatal("release clobbered the successor's lease")
+	}
+}
+
+func TestRunGCStopsSweepingWhenLeaseExpires(t *testing.T) {
+	for _, tc := range []struct {
+		elapsed time.Duration
+		deleted int
+	}{
+		{45 * time.Second, 0}, // Mark used the entire sweep window.
+		{46 * time.Second, 1},
+		{time.Minute, 1},
+	} {
+		t.Run(tc.elapsed.String(), func(t *testing.T) {
+			f := newS3Fixture(t)
+			s := f.open(t)
+			now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+			lease := s.key("gc", gcLeaseName)
+			f.mu.Lock()
+			for _, data := range [][]byte{[]byte("first orphan"), []byte("second orphan")} {
+				key := s.key("archives", digest(data))
+				f.objects[key], f.lastMod[key] = data, now.Add(-2*DefaultGCGracePeriod)
+			}
+			f.mu.Unlock()
+			r, err := s.RunGC(t.Context(), GCOptions{LeaseDuration: time.Minute, Now: func() time.Time {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				if f.puts[lease] > 0 && len(f.deletes) >= tc.deleted {
+					return now.Add(tc.elapsed)
+				}
+				return now
+			}})
+			if !errors.Is(err, ErrGCLeaseHeld) || r.ReclaimableArchives != 2 || r.DeletedArchives != tc.deleted {
+				t.Fatalf("lease did not fence subsequent deletions: %+v (%v)", r, err)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if len(f.deletes) != tc.deleted || tc.elapsed == time.Minute && f.puts[lease] != 1 {
+				t.Fatal("expired lease was released or sweep continued past its deadline")
+			}
+		})
 	}
 }
 

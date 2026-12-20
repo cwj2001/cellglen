@@ -12,6 +12,7 @@ import (
 	"io"
 	"math"
 	"math/bits"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -379,8 +380,15 @@ type cachedRangeChunk struct {
 	data  []byte
 }
 
+type rangeChunkCall struct {
+	index int
+	done  chan struct{}
+	data  []byte
+	err   error
+}
+
 // RangeChunkReader is pinned to one immutable object version. Its index is
-// read-only after open. The mutex protects only lifecycle, cache and stats.
+// read-only after open. The mutex protects lifecycle, cache, calls and stats.
 type RangeChunkReader struct {
 	client  RangeObjectClient
 	key     string
@@ -389,11 +397,12 @@ type RangeChunkReader struct {
 	footer  rangeChunkFooter
 	entries []RangeChunkIndexEntry
 
-	mu     sync.Mutex
-	closed bool
-	cache  map[int]*list.Element
-	lru    list.List
-	stats  RangeChunkReaderStats
+	mu       sync.Mutex
+	closed   bool
+	cache    map[int]*list.Element
+	inflight map[int]*rangeChunkCall // nil entry until a second reader joins
+	lru      list.List
+	stats    RangeChunkReaderStats
 }
 
 func (r *RangeChunkReader) ChunkCount() int     { return len(r.entries) }
@@ -439,6 +448,7 @@ func OpenRangeChunkReader(ctx context.Context, client RangeObjectClient, key str
 	if err := r.readIndex(ctx, size); err != nil {
 		return nil, err
 	}
+	r.inflight = make(map[int]*rangeChunkCall)
 	if !opts.DisableCache {
 		r.cache = make(map[int]*list.Element)
 	}
@@ -574,7 +584,7 @@ func (r *RangeChunkReader) request(ctx context.Context, rangeGET bool, do func()
 		if err == nil || attempt >= r.opts.MaxRetries || !IsRetryableRangeError(err) {
 			return err
 		}
-		if err := r.opts.Sleep(ctx, delay); err != nil {
+		if err := r.opts.Sleep(ctx, delay-rand.N(delay/2+1)); err != nil {
 			return err
 		}
 		// Saturate without overflowing time.Duration.
@@ -626,7 +636,7 @@ func (e RangeChunkIndexEntry) decode(data []byte) ([]byte, error) {
 
 // ReadChunks returns independent, caller-owned buffers in request order,
 // including duplicates. No cache lock is held during I/O or decoding.
-func (r *RangeChunkReader) ReadChunks(ctx context.Context, chunkIndices []int) ([][]byte, error) {
+func (r *RangeChunkReader) ReadChunks(ctx context.Context, chunkIndices []int) (out [][]byte, err error) {
 	r.mu.Lock()
 	closed := r.closed
 	r.mu.Unlock()
@@ -641,16 +651,19 @@ func (r *RangeChunkReader) ReadChunks(ctx context.Context, chunkIndices []int) (
 			return nil, ErrInvalid
 		}
 	}
-	out := make([][]byte, len(chunkIndices))
+	out = make([][]byte, len(chunkIndices))
 	first := make(map[int]int, len(chunkIndices))
 	var missing []int
+	var joined []*rangeChunkCall
 	for pos, idx := range chunkIndices {
 		if _, seen := first[idx]; seen {
 			continue
 		}
 		first[idx] = pos
-		if cached := r.lookup(idx); cached != nil {
+		if cached, call := r.lookup(idx); cached != nil {
 			out[pos] = bytes.Clone(cached)
+		} else if call != nil {
+			joined = append(joined, call)
 		} else if e := r.entries[idx]; e.Flags == RangeChunkFlagZero {
 			// Open already verified the checksum; zeros do not need caching.
 			out[pos] = make([]byte, e.LogicalLength)
@@ -659,6 +672,12 @@ func (r *RangeChunkReader) ReadChunks(ctx context.Context, chunkIndices []int) (
 		}
 	}
 
+	// A failed span must also wake waiters on later, unstarted spans.
+	defer func() {
+		for _, idx := range missing {
+			r.finish(idx, nil, err)
+		}
+	}()
 	// Open validated monotonic, non-overlapping offsets, so sorting the
 	// non-sparse indices is equivalent to sorting by physical offset.
 	slices.Sort(missing)
@@ -677,15 +696,33 @@ func (r *RangeChunkReader) ReadChunks(ctx context.Context, chunkIndices []int) (
 			if err != nil {
 				return nil, err
 			}
-			r.remember(idx, data)
-			out[first[idx]] = data
+			out[first[idx]] = r.finish(idx, data, nil)
+			missing = missing[1:]
 		}
 		if n > 1 {
 			r.mu.Lock()
 			r.stats.CoalescedChunks += int64(n - 1)
 			r.mu.Unlock()
 		}
-		missing = missing[n:]
+	}
+	// Finish all owned chunks before waiting, even for overlapping batches.
+	for _, call := range joined {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-call.done:
+		}
+		pos := first[call.index]
+		if call.err == nil {
+			out[pos] = bytes.Clone(call.data)
+		} else if errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded) {
+			out[pos], err = r.ReadChunk(ctx, call.index)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			return nil, call.err
+		}
 	}
 	for pos, idx := range chunkIndices {
 		if out[pos] == nil {
@@ -718,35 +755,56 @@ func (r *RangeChunkReader) ReadChunk(ctx context.Context, idx int) ([]byte, erro
 	return chunks[0], nil
 }
 
-// Cached buffers are immutable; a reader can clone a hit after unlocking,
-// even if another goroutine concurrently evicts the entry or closes r.
-func (r *RangeChunkReader) lookup(idx int) []byte {
+// Claim a miss under the same lock as the cache lookup.
+func (r *RangeChunkReader) lookup(idx int) ([]byte, *rangeChunkCall) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if elem := r.cache[idx]; elem != nil {
 		r.lru.MoveToFront(elem)
 		r.stats.CacheHits++
-		return elem.Value.(cachedRangeChunk).data
+		return elem.Value.(cachedRangeChunk).data, nil
+	}
+	if call, ok := r.inflight[idx]; ok {
+		if call == nil {
+			call = &rangeChunkCall{index: idx, done: make(chan struct{})}
+			r.inflight[idx] = call
+		}
+		return nil, call
 	}
 	r.stats.CacheMisses++
-	return nil
+	if r.entries[idx].Flags != RangeChunkFlagZero {
+		r.inflight[idx] = nil
+	}
+	return nil, nil
 }
 
-func (r *RangeChunkReader) remember(idx int, data []byte) {
-	if r.opts.DisableCache || int64(len(data)) > r.opts.CacheMaxBytes {
-		return
+func (r *RangeChunkReader) finish(idx int, data []byte, err error) []byte {
+	cache := err == nil && !r.opts.DisableCache && int64(len(data)) <= r.opts.CacheMaxBytes
+	shared := data
+	if cache {
+		// Never retain a whole coalesced span for one cache entry.
+		shared = bytes.Clone(data)
 	}
-	// Never retain an entire coalesced span (including gaps) for one entry.
-	entry := cachedRangeChunk{index: idx, data: bytes.Clone(data)}
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.closed {
-		return
+	if cache && !r.closed {
+		r.remember(idx, shared)
 	}
-	if elem := r.cache[idx]; elem != nil {
-		r.lru.MoveToFront(elem) // a concurrent miss already populated it
-		return
+	call := r.inflight[idx]
+	delete(r.inflight, idx)
+	if call != nil {
+		call.data, call.err = shared, err
+		close(call.done)
 	}
+	r.mu.Unlock()
+	if call != nil && !cache {
+		return bytes.Clone(data) // Waiters still read the original.
+	}
+	return data
+}
+
+// Called with mu held. Cached data is immutable, even after eviction.
+func (r *RangeChunkReader) remember(idx int, data []byte) {
+	entry := cachedRangeChunk{index: idx, data: data}
 	for r.stats.CacheBytes > r.opts.CacheMaxBytes-int64(len(data)) {
 		victim := r.lru.Remove(r.lru.Back()).(cachedRangeChunk)
 		delete(r.cache, victim.index)
