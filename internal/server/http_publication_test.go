@@ -66,7 +66,7 @@ func TestControllerApplicationPathsCannotEnterManagement(t *testing.T) {
 	}
 	fixture.request(fixture.public, http.MethodDelete, "/sandboxes/"+id, "", nil, http.StatusNoContent)
 	headers["E2b-Sandbox-Port"] = "8080"
-	fixture.request(fixture.public, http.MethodGet, "/healthz", "removed", headers, http.StatusUnauthorized)
+	fixture.request(fixture.public, http.MethodGet, "/healthz", "removed", headers, http.StatusGone)
 	if effects.Load() != 3 {
 		t.Fatal("removed sandbox retained positive application authorization")
 	}
