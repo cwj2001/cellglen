@@ -108,6 +108,41 @@ func intentSavedLocator(t *testing.T, body string) createIntentLocator {
 	return newCreateIntentLocator(request)
 }
 
+func TestCreateIntentStateless(t *testing.T) {
+	const prefix = `{"version":1,"clusterId":"test","owner":{"nodeId":"node","incarnation":"inc","generation":1},"key":"job","spec":{"templateID":"base","timeout":30,`
+	for _, storage := range []string{`"storageMode":"none"`, `"storageMode":"none","storageBindingID":""`} {
+		req, err := decodeCreateIntent([]byte(prefix + storage + `}}`))
+		if err != nil || req.Spec.StorageMode != "none" || req.Spec.StorageBindingID != "" {
+			t.Fatalf("stateless intent %s: mode=%q binding=%q err=%v", storage, req.Spec.StorageMode, req.Spec.StorageBindingID, err)
+		}
+	}
+	for _, storage := range []string{
+		`"storageMode":null`, `"storageMode":"other"`, `"storageBindingID":""`,
+		`"storageMode":"none","storageBindingID":null`, `"storageMode":"none","storageBindingID":"dataset-a"`,
+		`"storageMode":"none","volumes":[{"volumeID":"work","mountPath":"/mnt/work"}]`,
+	} {
+		if _, err := decodeCreateIntent([]byte(prefix + storage + `}}`)); err == nil {
+			t.Errorf("accepted invalid storage: %s", storage)
+		}
+	}
+}
+
+func TestCreateIntentHTTPStatelessReplay(t *testing.T) {
+	f := newControllerHTTPFixture(t)
+	bound := intentFixtureBody(t, f, "stateless")
+	body := strings.Replace(bound, `"storageBindingID":"dataset-a"`, `"storageMode":"none"`, 1)
+	created := f.request(f.public, "POST", "/v1/create-intents", body, nil, 201)
+	i, err := f.app.owned(t.Context(), created["sandboxID"].(string))
+	if err != nil || i.StorageMode != "none" || i.StorageBindingID != "" {
+		t.Fatalf("stateless intent inherited a binding or failed lookup: %v", err)
+	}
+	replay := strings.Replace(body, `"storageMode":"none"`, `"storageMode":"none","storageBindingID":""`, 1)
+	if got := f.request(f.public, "POST", "/v1/create-intents", replay, nil, 201); got["sandboxID"] != i.ID {
+		t.Fatal("empty binding changed the stateless intent")
+	}
+	f.request(f.public, "POST", "/v1/create-intents", bound, nil, 409)
+}
+
 func TestCreateIntentHTTPStrictShapeAndTrustedOwner(t *testing.T) {
 	f := newControllerHTTPFixture(t)
 	body := intentFixtureBody(t, f, "strict")

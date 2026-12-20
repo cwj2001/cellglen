@@ -5,6 +5,7 @@ import (
 	"container/list"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"io"
 	"net/http"
@@ -14,6 +15,8 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/managementjson"
 )
+
+var errIdempotencyConflict = errors.New("Idempotency-Key already used with a different request body")
 
 func validIdempotencyKey(values []string) bool {
 	if len(values) != 1 || len(values[0]) > 128 || strings.TrimSpace(values[0]) == "" {
@@ -82,6 +85,7 @@ type createEntry struct {
 }
 
 type idempotencyStore struct {
+	pg         *sql.DB // When set, PostgreSQL is authoritative; no local replay cache.
 	mu         sync.Mutex
 	entries    map[string]*createEntry
 	completed  list.List // FIFO by completion, never by last replay.
@@ -130,17 +134,35 @@ func (c *idempotencyStore) join(ctx context.Context, key string, fingerprint [sh
 	return e, work
 }
 
+func (e *createEntry) capture(r *http.Request, next http.HandlerFunc) {
+	w := &createCapture{header: make(http.Header)}
+	next(w, r)
+	e.status, e.body, e.trace = w.status, w.Bytes(), w.header.Get(phaseTraceHeader)
+}
+
+func (e *createEntry) respond(w http.ResponseWriter, r *http.Request) {
+	if e.status == 0 {
+		reject(w, http.StatusServiceUnavailable, "sandbox initialization failed")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	if e.trace != "" && r.Header.Get(phaseTraceHeader) == "1" {
+		w.Header().Set(phaseTraceHeader, e.trace)
+	}
+	w.WriteHeader(e.status)
+	_, _ = w.Write(e.body)
+}
+
 func (s *sandboxGateway) runKeyedCreate(e *createEntry, r *http.Request, next http.HandlerFunc) {
 	defer e.cancel()
 	if s.wakeBaseCtx != nil {
 		stop := context.AfterFunc(s.wakeBaseCtx, e.cancel)
 		defer stop()
 	}
-	w := &createCapture{header: make(http.Header)}
 	if r.Context().Err() == nil && (s.wakeBaseCtx == nil || s.wakeBaseCtx.Err() == nil) {
-		next(w, r)
+		e.capture(r, next)
 	}
-	e.status, e.body, e.trace = w.status, w.Bytes(), w.header.Get(phaseTraceHeader)
 	c := &s.idempotency
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -177,13 +199,18 @@ func (s *sandboxGateway) withCreateIdempotency(next http.HandlerFunc) http.Handl
 		}
 		fingerprint := sha256.Sum256(raw)
 		c := &s.idempotency
+		if c.pg != nil {
+			e := createEntry{key: values[0], fingerprint: fingerprint}
+			s.postgresKeyedCreate(w, r, &e, raw, next)
+			return
+		}
 		e, work := c.join(r.Context(), values[0], fingerprint)
 		if e == nil {
 			reject(w, http.StatusServiceUnavailable, "too many in-flight creation requests")
 			return
 		}
 		if e.fingerprint != fingerprint {
-			reject(w, http.StatusConflict, "Idempotency-Key already used with a different request body")
+			reject(w, http.StatusConflict, errIdempotencyConflict.Error())
 			return
 		}
 		if work != nil {
@@ -203,17 +230,7 @@ func (s *sandboxGateway) withCreateIdempotency(next http.HandlerFunc) http.Handl
 			}
 			c.mu.Unlock()
 		case <-e.done:
-			if e.status == 0 {
-				reject(w, http.StatusServiceUnavailable, "sandbox initialization failed")
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("Cache-Control", "no-store")
-			if e.trace != "" && r.Header.Get(phaseTraceHeader) == "1" {
-				w.Header().Set(phaseTraceHeader, e.trace)
-			}
-			w.WriteHeader(e.status)
-			_, _ = w.Write(e.body)
+			e.respond(w, r)
 		}
 	}
 }

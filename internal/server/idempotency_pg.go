@@ -1,0 +1,125 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"io"
+	"net/http"
+	"time"
+)
+
+// The schema-scoped pool is already open. Serialize first startup across replicas
+// in one PostgreSQL batch (one implicit transaction).
+func (c *idempotencyStore) initPostgres(ctx context.Context, db *sql.DB) error {
+	_, err := db.ExecContext(ctx, `
+		SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':create-idempotency', 0));
+		CREATE TABLE IF NOT EXISTS cellglen_create_idempotency (
+			key TEXT PRIMARY KEY, fingerprint BYTEA NOT NULL, state TEXT NOT NULL,
+			status INT NOT NULL, body BYTEA, trace TEXT NOT NULL DEFAULT '', expires_at TIMESTAMPTZ NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS cellglen_create_idempotency_expiry ON cellglen_create_idempotency (expires_at)`)
+	if err == nil {
+		c.pg = db
+	}
+	return err
+}
+
+// While pending, trace holds the unique claim token, never a response header.
+// Completion replaces it with the actual trace. Only the current owner can finish.
+func (c *idempotencyStore) claimPostgres(ctx context.Context, e *createEntry, token string, ttl time.Duration) (bool, error) {
+	var poll *time.Ticker
+	for {
+		var claimed bool
+		err := c.pg.QueryRowContext(ctx, `INSERT INTO cellglen_create_idempotency (key, fingerprint, state, status, trace, expires_at)
+			VALUES ($1, $2, 'pending', 0, $3, now() + $4 * interval '1 millisecond')
+			ON CONFLICT (key) DO UPDATE SET fingerprint = EXCLUDED.fingerprint, state = 'pending',
+				status = 0, body = NULL, trace = EXCLUDED.trace, expires_at = EXCLUDED.expires_at
+			WHERE cellglen_create_idempotency.expires_at <= now() RETURNING true`,
+			e.key, e.fingerprint[:], token, ttl.Milliseconds()).Scan(&claimed)
+		if err != sql.ErrNoRows {
+			return claimed, err
+		}
+		// Poll without taking a write lock or holding a connection between reads.
+		for {
+			var matches, completed bool
+			err = c.pg.QueryRowContext(ctx, `SELECT fingerprint = $2, state = 'completed', status, body, trace
+				FROM cellglen_create_idempotency WHERE key = $1 AND expires_at > now()`,
+				e.key, e.fingerprint[:]).Scan(&matches, &completed, &e.status, &e.body, &e.trace)
+			if err == sql.ErrNoRows {
+				break // Released or expired; compete for a fresh claim.
+			}
+			if err != nil {
+				return false, err
+			}
+			if !matches {
+				return false, errIdempotencyConflict
+			}
+			if completed {
+				return false, nil
+			}
+			if poll == nil {
+				poll = time.NewTicker(50 * time.Millisecond)
+				defer poll.Stop()
+			}
+			select {
+			case <-ctx.Done():
+				return false, ctx.Err()
+			case <-poll.C:
+			}
+		}
+	}
+}
+
+const createFinalizeTimeout = 5 * time.Second
+
+func (c *idempotencyStore) finishPostgres(ctx context.Context, e *createEntry, token string) error {
+	// A disconnect must not strand a failed request or lose an issued descriptor.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), createFinalizeTimeout)
+	defer cancel()
+	if e.status != http.StatusCreated {
+		_, err := c.pg.ExecContext(ctx, `DELETE FROM cellglen_create_idempotency
+			WHERE key = $1 AND state = 'pending' AND trace = $2`, e.key, token)
+		return err
+	}
+	// Reap a bounded batch so one-use keys don't retain access tokens forever.
+	var saved bool
+	return c.pg.QueryRowContext(ctx, `WITH expired AS (
+		DELETE FROM cellglen_create_idempotency WHERE key IN (
+			SELECT key FROM cellglen_create_idempotency WHERE expires_at <= now() AND key <> $1
+			ORDER BY expires_at LIMIT 16 FOR UPDATE SKIP LOCKED)
+		)
+		UPDATE cellglen_create_idempotency SET state = 'completed', status = $3, body = $4, trace = $5,
+			expires_at = now() + interval '10 minutes'
+		WHERE key = $1 AND state = 'pending' AND trace = $2 RETURNING true`,
+		e.key, token, e.status, e.body, e.trace).Scan(&saved)
+}
+
+func (s *sandboxGateway) postgresKeyedCreate(w http.ResponseWriter, r *http.Request, e *createEntry, raw []byte, next http.HandlerFunc) {
+	timeout := time.Duration(s.cfg.Worker.OperationTimeoutSeconds) * time.Second
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+	stop := context.AfterFunc(s.wakeBaseCtx, cancel)
+	defer stop()
+	token := rand.Text()
+	claimed, err := s.idempotency.claimPostgres(ctx, e, token, timeout+createFinalizeTimeout)
+	if err == errIdempotencyConflict {
+		reject(w, http.StatusConflict, err.Error())
+		return
+	}
+	if err != nil {
+		reject(w, http.StatusServiceUnavailable, "creation idempotency unavailable")
+		return
+	}
+	if claimed {
+		req := r.WithContext(ctx)
+		req.Body = io.NopCloser(bytes.NewReader(raw))
+		e.capture(req, next)
+		if err := s.idempotency.finishPostgres(ctx, e, token); err != nil {
+			reject(w, http.StatusServiceUnavailable, "creation result unavailable")
+			return
+		}
+	}
+	e.respond(w, r)
+}

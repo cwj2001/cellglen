@@ -280,6 +280,21 @@ func (e *nativeStepEngine) RestoreStepInPlace(ctx context.Context, i core.Instan
 	return e.ProveSnapshot(ctx, snap)
 }
 
+func TestRewindStepConflicts(t *testing.T) {
+	attached := errors.Join(ErrRewindVolumesAttached, errors.New("private"))
+	for err, want := range map[error]string{
+		attached:            "rewind_volumes_attached",
+		ErrStepExists:       "Conflict",
+		ErrRewindInProgress: "Conflict",
+	} {
+		w := httptest.NewRecorder()
+		writeStepError(w, err)
+		if w.Code != http.StatusConflict || strings.TrimSpace(w.Body.String()) != `{"error":"`+want+`"}` {
+			t.Errorf("%v: %d %s", err, w.Code, w.Body)
+		}
+	}
+}
+
 func TestAgentStepRewindWritableVolumes(t *testing.T) {
 	h, _ := autoPauseHarness(t, 12000, 12003)
 	e := &nativeStepEngine{stateEngine: h.engine}

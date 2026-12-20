@@ -95,6 +95,14 @@ func TestRewindProxy(t *testing.T) {
 				t.Errorf("rewind body: %s", b)
 			}
 			name := req["step"]
+			if name == "volumes" || name == "oversized" {
+				w.WriteHeader(http.StatusConflict)
+				io.WriteString(w, `{"error":"rewind_volumes_attached"}`)
+				if name == "oversized" {
+					io.WriteString(w, strings.Repeat(" ", rewindBodyLimit))
+				}
+				return
+			}
 			if status := map[string]int{"bad": 400, "missing": 404, "busy": 409, "outage": 500}[name]; status != 0 {
 				http.Error(w, "private", status)
 				return
@@ -143,7 +151,15 @@ func TestRewindProxy(t *testing.T) {
 	rewindAPITestJSON(t, call(key, "GET", id+"/checkpoints/steps", "", 200), list)
 	got := call(key, "POST", id+"/rewind", `{"step":"build"}`, 200)
 	rewindAPITestJSON(t, got, fmt.Sprintf(`{"sandboxID":%q,"step":"build","generation":5,"previousGeneration":4,"restoredAt":"2026-01-02T03:04:05Z","identityPreserved":true,"templateID":"base","envdPort":49983,"leaseDeadline":%q}`, id, inst.ExpiresAt.Format(time.RFC3339Nano)))
-	for name, status := range map[string]int{"bad": 400, "missing": 404, "busy": 409, "outage": 503, "changed": 503} {
+	for name, message := range map[string]string{
+		"volumes":   "step checkpoints and rewind are not supported while writable volumes are attached",
+		"busy":      "step already exists or sandbox is busy",
+		"oversized": "step already exists or sandbox is busy",
+	} {
+		got := call(key, "POST", id+"/rewind", fmt.Sprintf(`{"step":%q}`, name), 409)
+		rewindAPITestJSON(t, got, fmt.Sprintf(`{"code":409,"message":%q}`, message))
+	}
+	for name, status := range map[string]int{"bad": 400, "missing": 404, "outage": 503, "changed": 503} {
 		call(key, "POST", id+"/rewind", fmt.Sprintf(`{"step":%q}`, name), status)
 	}
 	var wg sync.WaitGroup

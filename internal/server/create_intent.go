@@ -114,18 +114,27 @@ func decodeCreateIntent(raw json.RawMessage) (createIntentRequest, error) {
 		!validCreateIntentScope(request.ClusterID, request.Owner) {
 		return request, errCreateIntentShape
 	}
-	spec, err := createIntentObject(values["spec"], "templateID", "storageBindingID", "timeout", "volumes", "metadata", "envVars", "allow_internet_access", "network", "egress")
+	spec, err := createIntentObject(values["spec"], "templateID", "storageBindingID", "storageMode", "timeout", "volumes", "metadata", "envVars", "allow_internet_access", "network", "egress")
 	if err != nil || !createIntentRequired(spec, "templateID", &request.Spec.TemplateID) ||
-		!createIntentRequired(spec, "storageBindingID", &request.Spec.StorageBindingID) ||
 		!createIntentRequired(spec, "timeout", &request.Spec.TimeoutSeconds) ||
-		!identifier.MatchString(request.Spec.TemplateID) || !identifier.MatchString(request.Spec.StorageBindingID) ||
-		request.Spec.TimeoutSeconds < 1 || request.Spec.TimeoutSeconds > 86400 {
+		!identifier.MatchString(request.Spec.TemplateID) || request.Spec.TimeoutSeconds < 1 || request.Spec.TimeoutSeconds > 86400 {
 		return request, errCreateIntentShape
 	}
 	if raw, ok := spec["volumes"]; ok {
 		if err := json.Unmarshal(raw, (*volumeAttachments)(&request.Spec.Volumes)); err != nil {
 			return request, errCreateIntentShape
 		}
+	}
+	if _, ok := spec["storageBindingID"]; ok && !createIntentRequired(spec, "storageBindingID", &request.Spec.StorageBindingID) {
+		return request, errCreateIntentShape
+	}
+	if _, ok := spec["storageMode"]; ok {
+		if !createIntentRequired(spec, "storageMode", &request.Spec.StorageMode) || request.Spec.StorageMode != "none" ||
+			request.Spec.StorageBindingID != "" || len(request.Spec.Volumes) != 0 {
+			return request, errCreateIntentShape
+		}
+	} else if !identifier.MatchString(request.Spec.StorageBindingID) {
+		return request, errCreateIntentShape
 	}
 	request.Spec.Egress, err = decodeEgressFields(spec)
 	if err != nil {
@@ -390,7 +399,7 @@ func (s *sandboxGateway) postCreateIntent(w http.ResponseWriter, r *http.Request
 // Current controller policy applies only to a proven new admission. It must not
 // reinterpret accepted history or merge mutable template/environment defaults.
 func (s *sandboxGateway) createIntentAdmission(ctx context.Context, owner core.ExecutionOwner, command nodeagent.CreateRequest) (string, int, string) {
-	if _, exists := s.bindings[command.StorageBindingID]; !exists {
+	if _, exists := s.bindings[command.StorageBindingID]; command.StorageMode != "none" && !exists {
 		return "", http.StatusBadRequest, "storage_binding_missing"
 	}
 	if command.TimeoutSeconds > s.cfg.MaxTimeoutSeconds {

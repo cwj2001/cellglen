@@ -103,7 +103,7 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 - **`autoPause`**: optional boolean (`false` by default). When `true`, lease expiry automatically hibernates the sandbox (falling back to resident `paused` if `maxSnapshots` is full) for `autoPauseRetentionSeconds` (default 30 days) instead of deleting it, and incoming authenticated data-plane traffic wakes it via a `singleflight`-coalesced same-identity resume.
 - **`tcpPorts`**: optional array of distinct guest ports (`1..65535`, excluding `49983`) exposed through the authenticated [raw TCP tunnel](#raw-tcp-tunnels-tcpports). The grant is bound to the new sandbox ID: snapshots and forks do not inherit it, and snapshot restore cannot set it (`400`).
 - **E2B SDK fields**: `secure` and `autoPauseMemory` are accepted. Non-null `iam` or `mcp` and enabled or malformed `autoResume` (no-op `false`, `null`, and `{"enabled": false}` are accepted) return `400`.
-- **Retries and `Idempotency-Key`**: without an `Idempotency-Key` header, each `POST /sandboxes` or `POST /v2/sandboxes` starts a separate sandbox, so set SDK `retries: 0` and do not replay on a lost reply. With a caller-generated `Idempotency-Key` (`1..128` printable ASCII characters, else `400`), replaying the identical request returns the original sandbox instead of creating another; reusing the key with a different body returns `409`. Failed creates are not cached, and keys live in a bounded in-memory window on the handling controller (`10m`, up to `8,192` keys), so a retry after that window, a controller restart, or on another controller replica can still create a new sandbox.
+- **Retries and `Idempotency-Key`**: without a key, each `POST /sandboxes` or `POST /v2/sandboxes` starts a separate sandbox, so set SDK `retries: 0` and do not retry after a lost reply. With a caller-generated key (`1..128` printable ASCII characters, else `400`), identical request bytes replay the original `201` response; a different body returns `409`. Failures are not cached. Controllers sharing a PostgreSQL schema (`postgresDsnFile`) share successful responses for `10m`, including across restarts. Without PostgreSQL, the cache is local to one controller process (`10m`, up to `8,192` keys). After expiry or eviction, the same key can create a new sandbox.
 
 ### Node-bounded egress
 
@@ -257,8 +257,8 @@ The vault never returns secret values after write. Each metadata record contains
 Constraints:
 - `owner`: `{nodeId, incarnation, generation: 1}`. Scope is `(version, clusterId, nodeId, incarnation, generation, key)`.
 - `key`: `1..128` chars from `[A-Za-z0-9._~-]`; `clusterId`: `1..256` bytes.
-- `spec` requires explicit `templateID`, `storageBindingID`, and `timeout` (`1..maxTimeoutSeconds`), plus optional `metadata`, `envVars`, and E2B (`allow_internet_access`, `network` without `rules`) or native `egress`.
-- Dynamic `network.rules`, `storageMode`, `volumeMounts`, and pause overrides are rejected; keys are case-sensitive with no duplicate/unknown fields or null `owner`/`spec`.
+- `spec` requires explicit `templateID`, `timeout` (`1..maxTimeoutSeconds`), and a `storageBindingID` or `"storageMode":"none"`. For a stateless sandbox, use `{"templateID":"base","timeout":300,"storageMode":"none"}` with no volumes and `storageBindingID` omitted or `""`. Controller storage defaults do not apply.
+- Optional fields include `metadata`, `envVars`, and E2B (`allow_internet_access`, `network` without `rules`) or native `egress`. Dynamic `network.rules`, `volumeMounts`, and pause overrides are rejected; keys are case-sensitive with no duplicate/unknown fields or null `owner`/`spec`.
 
 Envelope: `{version, descriptor, operationId, sandboxID, acceptance, state, code?, expiresAt?, sandbox?}`. See [create intents](../guides/create-intents.md#reading-acceptance-and-state-together) for the complete status table.
 

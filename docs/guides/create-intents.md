@@ -18,7 +18,7 @@ An already-uncertain ordinary `POST /v2/sandboxes` cannot be converted retroacti
 
 ## Prerequisites and exact request shape
 
-Obtain `clusterId` from your operator and target `nodeId` + `incarnation` from `cellglen node list` (operator mTLS profile). Use `generation: 1`, a template on that node (`base` below), and a configured [read-only dataset binding](storage.md) — create intents do not fail over to another node automatically:
+Obtain `clusterId` from your operator and target `nodeId` + `incarnation` from `cellglen node list` (operator mTLS profile). Use `generation: 1` and a template on that node (`base` below). Create intents do not fail over to another node automatically. This example uses a configured [read-only dataset binding](storage.md):
 
 ```json
 {
@@ -44,9 +44,9 @@ Obtain `clusterId` from your operator and target `nodeId` + `incarnation` from `
 | --- | --- | --- |
 | Request | `version` (`1`), `clusterId`, `owner`, `key`, `spec` | None |
 | `owner` | `nodeId`, `incarnation`, `generation` (`1`) | None |
-| `spec` | `templateID`, `storageBindingID`, `timeout` (seconds, `1..maxTimeoutSeconds`) | `metadata`, `envVars`, and the egress selectors below |
+| `spec` | `templateID`, `storageBindingID` or `"storageMode":"none"`, `timeout` (seconds, `1..maxTimeoutSeconds`) | `metadata`, `envVars`, and the egress selectors below |
 
-Names are case-sensitive. The decoder rejects unknown or duplicate fields and null `owner` or `spec` objects. `key` is `1..128` characters from `[A-Za-z0-9._~-]`; `clusterId` is `1..256` bytes. `storageMode`, `volumeMounts`, `autoPause`, `iam`, and `mcp` are not accepted.
+For a stateless sandbox, replace `storageBindingID` with `"storageMode":"none"` and omit volumes. Names are case-sensitive. The decoder rejects unknown or duplicate fields and null `owner` or `spec` objects. `key` is `1..128` characters from `[A-Za-z0-9._~-]`; `clusterId` is `1..256` bytes. `volumeMounts`, `autoPause`, `iam`, and `mcp` are not accepted.
 
 For optional [node-bounded egress](../reference/api.md#node-bounded-egress), choose one of these forms:
 

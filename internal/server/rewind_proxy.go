@@ -205,6 +205,13 @@ func (p *rewindProxy) call(ctx context.Context, id, action string, body any, wan
 	case 404:
 		return nodeagent.ErrStepNotFound
 	case 409:
+		var problem struct {
+			Error string `json:"error"`
+		}
+		data, err := io.ReadAll(io.LimitReader(resp.Body, rewindBodyLimit+1))
+		if err == nil && len(data) <= rewindBodyLimit && json.Unmarshal(data, &problem) == nil && problem.Error == "rewind_volumes_attached" {
+			return nodeagent.ErrRewindVolumesAttached
+		}
 		return nodeagent.ErrStepExists
 	case want:
 		limited := &io.LimitedReader{R: resp.Body, N: (2 << 20) + 1}
