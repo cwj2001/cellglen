@@ -1,8 +1,48 @@
 # Benchmarks and capacity sizing
 
-This page compares **`v0.3.1` vs. `v0.3.0` vs. `v0.2.0` vs. `v0.1.0`** on single-host nested KVM and preserves the full **`v0.1.0`** bare-metal, HA chaos, dual-worker, and 24-hour soak baselines. MiB totals and per-VM means are independently rounded, and percentiles are shown as recorded; benchmark on your own hardware to size production workloads.
+This page records the **`v0.4.0`** real-KVM single-host stress and 2-node cluster verification, compares **`v0.3.1` vs. `v0.3.0` vs. `v0.2.0` vs. `v0.1.0`** on single-host nested KVM, and preserves the full **`v0.1.0`** bare-metal, HA chaos, dual-worker, and 24-hour soak baselines. MiB totals and per-VM means are independently rounded, and percentiles are shown as recorded; benchmark on your own hardware to size production workloads.
 
 Benchmark harnesses live in [`validation/benchmarks/`](https://github.com/cwj2001/cellglen/blob/main/validation/benchmarks/README.md) — **destructive tests intended only for dedicated, disposable test deployments.**
+
+## v0.4.0 real-KVM single-host stress and 2-node cluster verification
+
+All seven `v0.4.0` tracks passed on Firecracker `v1.17.0` (Go `1.27.2`, stripped `19,576 B` C `vmm-jailer`, `uffd` memory backend, template `base`/`base-v040` `1 vCPU / 512 MiB RAM / 1,024 MiB rootfs.ext4`) with `0` OOM kills, `0` stale-snapshot corruptions, `0` split-brain processes, and byte-for-byte host restoration afterwards.
+
+| Host | CPU | vCPUs / RAM | Role |
+| --- | --- | ---: | --- |
+| `Node-HighMem` | Intel Xeon Gold 5120 @ 2.20 GHz (Skylake-SP) | `32` / `62.5 GiB` | Part A single host; `node-2` (`zone=b`) in Part B |
+| `Node-Compact` | Intel Xeon Gold 5218 @ 2.30 GHz (Cascade Lake) | `16` / `31 GiB` | `node-1` (`zone=a`) in Parts B1/B2 |
+| Homogeneous `Node-A` | Intel Xeon Gold 5120 @ 2.20 GHz (TSC-identical to `Node-HighMem`) | `32` / `62 GiB` | Controller + PostgreSQL `16` + MinIO; `node-1` in Part B3 |
+
+### Part A — single host (`Node-HighMem`)
+
+| Track | Workload | Result |
+| --- | --- | --- |
+| **A1** concurrency ladder vs. `v0.3.1` | Sequential `c=1` (`N=20`) | Create P50 **`152.6 ms`** (P99 **`176.8 ms`** vs `317.1 ms`, **`-44.2%`** tail); exec P50 **`31.7 ms`** (`-16.4%`); full lifecycle P50 **`233.2 ms`**; `strace -f`: `0` `cellglen` subprocesses, `0` `nft`/`ip`/`cp` forks |
+| | `c=32` (`128` VMs) | `128/128` `201`, **`30.93 creates/s`**, P50 `930.2 ms`; delete `294.18/s` |
+| | `c=64` (`128` VMs) | `128/128` `201`, **`29.43 creates/s`** (**`+10.8%`** vs `26.55/s`), P50 `1,843.6 ms` (`-16.9%`); delete `244.92/s` |
+| | `c=128` (`128` VMs) | `128/128` `201`, **`30.05 creates/s`** (**`+14.0%`** vs `26.37/s`), P50 `2,253.7 ms` (`-44.0%`); delete `223.21/s`; `0` `503`s on every rung |
+| **A2** `virtio-balloon` + UFFD | Boot `balloon.amount_mib=32`, `24` VMs @ `c=16` | `24/24` `201` at `27.59 creates/s` (P50 `520.0 ms`), `actual_mib=32` on all VMs, **`0` `UFFDIO_COPY` `EAGAIN` hangs** |
+| | Runtime `PATCH /balloon` `160 MiB` on `24` dirty VMs | PSS `145.02 → 48.24 MiB/VM`: **`96.78 MiB/VM` (`2,322.74 MiB` total, `-66.7%`) reclaimed**; `8/8` hibernated (`FCSDC1`) and resumed (`451.4 ms` wake P50); `24/24` SHA-256 intact |
+| **A3** volume auto-mount + E2B fixes | Two writable `32 MiB` volumes | Auto-mounted on boot (`/dev/vdb`, `/dev/vdc`, `0` manual `mount`), `100%` SHA-256 persistence across teardown and reattach (`BLKFLSBUF`) |
+| | E2B 5-fix suite (`15/15`) | `secure` + `autoPauseMemory` → `201` (`156.6 ms`); FIFO `GET /files` → `400` (`1.5 ms`); `6,000` stdout lines (`216,000 B`) with `0` dropped bytes; nonblocking PTY `120x40`; dead `envd` port → `502` / app port → `410`; hibernated `autoPause` woke on `GET /files` (`237.4 ms`) and `commands.run` (`259.7 ms`) |
+| **A4** `TieredDemoter` + `io.max` + Page Cache isolation | `10` × `512 MiB` VMs in a `4,096 MiB` `guaranteed` pool (**`125%` overcommit**) | `0` `503`s, `0` OOM kills (settled `hibernated=8, paused=2`); `io.max` active on `6/6` VMs; `6/6` dirty VMs woke with `100%` SHA-256 match; `56` `POSIX_FADV_DONTNEED` + `107` `sync_file_range` calls kept **`98.38%` of `12.0 GiB`** VM state out of host page cache |
+
+### Part B — 2-node cluster (PostgreSQL `16` + MinIO)
+
+| Track | Workload | Result |
+| --- | --- | --- |
+| **B1** label placement + combined burst | `nodeSelector` routing | `10/10` `zone=a` → `node-1`, `10/10` `zone=b` → `node-2`, `matchExpressions tier In [highmem]` → `node-2`, unmatched label → `503 no_matching_label_node` |
+| | `c=64` (`128` VMs) across `16c + 32c` | `128/128` `201` in `3.43 s` = **`37.33 creates/s`** (**`+26.8%`** vs single-node `c=64`), P50 `1,211.7 ms` (`-34.3%`); spread `41` / `87` VMs (`1 : 2.12`, matching `16c : 32c`); delete **`408.30/s`** |
+| **B2** cross-node control and data plane | Batch `GET /sandboxes/metrics` | Both nodes aggregated in `8.2 ms`; unauthenticated → `401` |
+| | mTLS `checkpoints/step` + `rewind` | `219.3–225.1 ms` (`zone=a`), `265.1–288.1 ms` (`zone=b`); generation `0 → 1 → 2` with identical `sandboxID` and `envdAccessToken` and exact RAM + disk state |
+| | Raw TCP tunnel (`tcpPorts`) | `101` upgrade `6.93–7.42 ms`; **`64 KiB`** binary echo `3.24–4.09 ms`; `CloseWrite` half-close FIN `0.65–0.83 ms` |
+| **B3** cross-node MinIO restore + failover | `manifest v2` remote hibernate (`32 MiB` RAM + `8 MiB` disk dirty) | `49.31 MiB` archive in `5,784.0 ms`; `CGUFFD1` companion: `414` zstd + `1,634` `SparseZero` chunks |
+| | `RangeChunkUFFDBacking` restore on `node-2` | **`2,230.6 ms`** (`1,380.9 ms` archive fallback); `179` S3 `Range` GETs to boot, `358` GETs / `54.59 MiB` of `512 MiB` after full verification; `100%` SHA-256 match |
+| | Dead-node failover | Fenced `node-1` relocated by `NodeFailoverController` in **`5,392.4 ms`**; `0` split-brain processes; atomic S3 pin swap; `409 → 204 → 200` pin lifecycle |
+
+> [!TIP]
+> **Heterogeneous nested-KVM pools**: Raw Firecracker snapshot load between `2.30 GHz` and `2.20 GHz` nested Intel KVM hosts failed with `Could not set TSC scaling within the snapshot` because the outer hypervisor did not expose `KVM_CAP_TSC_CONTROL`. Part B3 therefore used two TSC-identical hosts. On such hosts, group checkpoint/failover pools by CPU SKU and TSC frequency with `nodeLabels` / `nodeSelector` (see [limits](../reference/limits.md)).
 
 ## v0.3.1 vs. v0.3.0 comparison (nested KVM)
 

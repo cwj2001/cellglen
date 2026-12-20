@@ -285,6 +285,9 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 		}
 		return runData(ctx, a, p, mode, out, diag)
 	}
+	if a[0] == "tcp" {
+		return runTCP(ctx, a[1:], func() (profile, error) { return loadProfile(gf.config, gf.profile) }, input, mode, out, diag)
+	}
 	if mode == "jsonl" {
 		return emit(nil, 0, "unsupported_output", 2)
 	}
@@ -315,6 +318,9 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 	}
 	if len(a) >= 2 && a[0] == "sandbox" && a[1] == "network" {
 		return runSandboxNetwork(ctx, a[2:], func() (profile, error) { return loadProfile(gf.config, gf.profile) }, mode, out, diag)
+	}
+	if len(a) >= 2 && a[0] == "sandbox" && (a[1] == "step" || a[1] == "steps" || a[1] == "rewind") {
+		return runSandboxRewind(ctx, a[1:], func() (profile, error) { return loadProfile(gf.config, gf.profile) }, mode, out, diag)
 	}
 	if a[0] == "sandbox" || a[0] == "snapshot" || a[0] == "checkpoint" || a[0] == "operation" {
 		if mode != "table" && mode != "json" {

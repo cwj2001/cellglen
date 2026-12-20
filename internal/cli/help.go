@@ -21,9 +21,10 @@ Setup & Cluster:
 
 Sandboxes & Templates:
   template          Build and list Firecracker VM templates
-  sandbox           Create, list, inspect, pause, hibernate, resume, and delete sandboxes
+  sandbox           Create, inspect, suspend, step, rewind, and delete sandboxes
   exec              Run and manage commands inside a sandbox
   file              Read, write, list, and manage files inside a sandbox
+  tcp               Forward local TCP or stdio to a sandbox raw TCP port
   snapshot          Create, inspect, restore, and delete local snapshots
   checkpoint        Manage and restore shared checkpoints
   volumes           Create, list, inspect, and delete writable volumes
@@ -40,7 +41,6 @@ Global Flags:
   --config FILE     Client config.json path (env: CELLGLEN_CONFIG)
   --profile NAME    Named profile from config.json (env: CELLGLEN_PROFILE)
   -o FORMAT         Output format: table | json | raw | jsonl
-
 Run 'cellglen <command> --help' for command usage, or '--help-advanced' for low-level flags.
 `
 
@@ -495,7 +495,7 @@ Run 'cellglen template --help-advanced' for --helper, --envd, --source, --slot, 
 const sandboxPrimaryHelp = `Usage: cellglen sandbox SUBCOMMAND [OPTIONS]
 
 Create, inspect, and manage sandbox lifecycles. Access handles returned by
-create/connect/resume are cached privately (0600) for 'exec' and 'file'.
+create/connect/resume are cached privately (0600) for 'exec', 'file', and 'tcp'.
 
 Subcommands:
   sandbox create    [--template ID] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME] [--auto-pause]
@@ -508,6 +508,9 @@ Subcommands:
   sandbox resume    ID
   sandbox suspend     ID --level resident|hibernate|remote
   sandbox network set ID [--allow-internet] [--allow-out DEST]... [--deny-out CIDR]... [--rule HOST:HEADER=VALUE]... [--clear]
+  sandbox step        SID STEP [--overwrite]
+  sandbox steps       SID
+  sandbox rewind      SID STEP
   sandbox delete      ID
 
 Examples:
@@ -534,7 +537,24 @@ All sandbox subcommands (including protocol-level create-intent and receipts):
   sandbox resume ID [--receipt NEW_FILE]
   sandbox suspend ID --level resident|hibernate|remote [--receipt NEW_FILE]
   sandbox network set ID [--allow-internet] [--allow-out DEST]... [--deny-out CIDR]... [--rule HOST:HEADER=VALUE]... [--clear]
+  sandbox step SID STEP [--overwrite]
+  sandbox steps SID
+  sandbox rewind SID STEP
   sandbox delete ID [--receipt NEW_FILE]
+`
+
+const tcpHelp = `Usage: cellglen tcp forward SID PORT [--listen ADDR | --stdio] [--handle FILE]
+
+Forward local TCP connections to a sandbox port. Opt in to each port with
+tcpPorts when creating the sandbox. By default, the command uses the cached
+handle from 'sandbox create' or 'sandbox connect'. Use --handle FILE to override it.
+
+  --listen ADDR  Listen locally (default 127.0.0.1:0) and report the bound address.
+  --stdio        Forward stdin and stdout instead, without opening a listener.
+
+Examples:
+  cellglen tcp forward SID 8080 --listen 127.0.0.1:8080
+  ssh -o ProxyCommand="cellglen tcp forward SID 22 --stdio" user@SID
 `
 
 const execPrimaryHelp = `Usage: cellglen exec SUBCOMMAND [OPTIONS]
@@ -915,6 +935,8 @@ func helpTextForCommand(cmd []string, advanced bool) string {
 			return sandboxAdvancedHelp
 		}
 		return sandboxPrimaryHelp
+	case "tcp":
+		return tcpHelp
 	case "exec":
 		if advanced {
 			return execAdvancedHelp

@@ -8,6 +8,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Planned `v0.5.0` and `v1.0.0` work is tracked in [ROADMAP.md](ROADMAP.md).
 
+## [0.4.1] - Unreleased
+
+Production hardening release on top of `v0.4.0`. No Firecracker or guest kernel upgrade is required.
+
+### Added
+
+- **CLI**: `cellglen tcp forward SID PORT [--listen ADDR | --stdio]` bridges a local TCP listener or stdin/stdout (for example SSH `ProxyCommand`) to the authenticated `tcpPorts` raw TCP tunnel, preserving half-close. `cellglen sandbox step|steps|rewind` wraps the same-ID step checkpoint API.
+- **`Idempotency-Key` on `POST /sandboxes` and `POST /v2/sandboxes`**: An identical retry within a bounded `10m` in-memory window returns the original sandbox; reusing a key with a different body returns `409`.
+- **Snapshot clone entropy (`PUT /entropy`)**: Clones, forks, and resumed sandboxes reseed guest kernel entropy and resync clock and identity.
+- **Automatic `CGUFFD1` companion generation** at checkpoint publish, so `RangeChunkUFFDBacking` remote restore works without an external publisher.
+
+### Fixed
+
+- **Volumes**: Quiet guest unmount (`syncfs`/`umount`/`fstrim`), idempotent mount on restore, `409` on step capture and rewind while writable volumes are attached, and multi-node PostgreSQL + S3 `ObjectStoreDriver` volume metadata.
+- **Guest runtime**: `/dev/shm` is mounted as tmpfs; `egressbroker` renews its CA and leaf certificates past 48 hours.
+- **Data plane and HA**: Raw TCP tunnels wake `autoPause` sandboxes, PostgreSQL HA failover uses leases, and `rewind_proxy` pools mTLS connections.
+
+### Performance
+
+- Firecracker `v1.17.0` `virtio-blk` `discard: true` returns freed guest blocks to the host, and `virtio-balloon` reclaim runs concurrently and pressure-aware.
+- Published `v0.4.0` real-KVM single-host stress and 2-node cluster verification in [benchmarks](docs/operations/benchmarks.md).
+
 ## [0.4.0] - 2026-12-20
 
 Enterprise storage, fleet autonomy, dynamic memory management, in-place step rollback, and cloud-native packaging release on top of `v0.3.1`.
