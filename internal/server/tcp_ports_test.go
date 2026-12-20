@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,6 +27,16 @@ func TestCreateTCPPorts(t *testing.T) {
 		if resp, _ := doE2BReq(t, srv, key, "POST", "/v2/sandboxes", body); resp.StatusCode != 400 {
 			t.Errorf("%s: got %d", body, resp.StatusCode)
 		}
+	}
+}
+
+func TestTCPMetadataPlacementRetry(t *testing.T) {
+	metadata := map[string]string{"project": "demo"}
+	first := tcpMetadata(metadata, "first", []uint16{8080})
+	second := tcpMetadata(metadata, "second", []uint16{8080})
+	if _, ok := metadata[guestproxy.TCPPortsMetadata]; ok || first[guestproxy.TCPPortsMetadata] != "first:[8080]" ||
+		second[guestproxy.TCPPortsMetadata] != "second:[8080]" || second["project"] != "demo" {
+		t.Fatalf("TCP grants leaked across placement attempts: request=%v first=%v second=%v", metadata, first, second)
 	}
 }
 
@@ -75,6 +86,155 @@ func TestCreateTCPPortsWithNodeSelector(t *testing.T) {
 	}
 }
 
+func dialTCPTunnel(f *controllerHTTPFixture, remote bool, id string, port int, access string, want int) (*net.TCPConn, *bufio.Reader, error) {
+	conn, err := net.DialTimeout("tcp", f.server.Listener.Addr().String(), 2*time.Second)
+	if err != nil {
+		return nil, nil, err
+	}
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	fmt.Fprint(conn, "GET /healthz HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: cellglen-tcp\r\nX-CellGlen-TCP-Version: 1\r\nContent-Length: 0\r\n")
+	if remote {
+		fmt.Fprintf(conn, "Host: %d-%s.apps.example\r\n", port, id)
+	} else {
+		fmt.Fprintf(conn, "Host: localhost\r\nE2b-Sandbox-Id: %s\r\nE2b-Sandbox-Port: %d\r\n", id, port)
+	}
+	if access != "" {
+		fmt.Fprintf(conn, "X-Access-Token: %s\r\n", access)
+	}
+	fmt.Fprint(conn, "\r\n")
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err == nil {
+		if resp.StatusCode != want {
+			err = fmt.Errorf("port %d: %s, want %d", port, resp.Status, want)
+		} else if want == 101 {
+			if resp.Header.Get("Upgrade") == guestproxy.TCPTunnelUpgradeProtocol && resp.Header.Get(guestproxy.HeaderTCPTunnelVersion) == "1" {
+				return conn.(*net.TCPConn), br, nil
+			}
+			err = fmt.Errorf("port %d: invalid TCP handshake", port)
+		}
+		resp.Body.Close()
+	}
+	conn.Close()
+	return nil, nil, err
+}
+
+func TestTCPTunnelAutoPauseWake(t *testing.T) {
+	for _, remote := range []bool{false, true} {
+		t.Run(fmt.Sprintf("remote=%t", remote), func(t *testing.T) {
+			t.Parallel()
+			backend, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var guests sync.WaitGroup
+			guests.Go(func() {
+				for {
+					conn, err := backend.Accept()
+					if err != nil {
+						return
+					}
+					guests.Go(func() {
+						defer conn.Close()
+						conn.SetDeadline(time.Now().Add(5 * time.Second))
+						// Reply only after FIN: closing both directions would lose the echo.
+						if data, err := io.ReadAll(conn); err == nil {
+							conn.Write(data)
+						}
+					})
+				}
+			})
+			t.Cleanup(func() {
+				backend.Close()
+				guests.Wait()
+			})
+			cfg, state := newJournalHTTPNode(t, "base", 5)
+			engine := &autoPauseHTTPEngine{controllerStateEngine: state}
+			cfg.HTTPPorts, cfg.PublicAppPorts = []int{8080, 8081}, []int{8080, 8081}
+			cfg.PortMin = backend.Addr().(*net.TCPAddr).Port
+			cfg.PortMax = cfg.PortMin + 2
+			f := newJournalHTTPFixture(t, cfg, engine, remote, httptest.NewServer)
+
+			for _, tc := range []struct {
+				level, state string
+				autoPause    bool
+			}{
+				{"idle", "hibernated", true},
+				{"resident", "paused", true},
+				{"hibernate", "hibernated", true},
+				{"resident", "paused", false},
+				{"hibernate", "hibernated", false},
+			} {
+				body := fmt.Sprintf(`{"autoPause":%t,"timeout":2,"tcpPorts":[8080]}`, tc.autoPause)
+				created := f.request(f.public, "POST", "/v2/sandboxes", body, nil, 201)
+				id, token := created["sandboxID"].(string), created["envdAccessToken"].(string)
+				path := "/sandboxes/" + id
+				if tc.level == "idle" {
+					waitHTTPAutoPause(t, f, id, "hibernated")
+				} else {
+					f.request(f.public, "POST", "/v1"+path+"/suspend", `{"level":"`+tc.level+`","operationID":"manual"}`, nil, 200)
+				}
+				restores := engine.restores.Load()
+				refuse := func(port int, access string, status int) {
+					t.Helper()
+					if _, _, err := dialTCPTunnel(f, remote, id, port, access, status); err != nil {
+						t.Fatalf("%s: %v", tc.level, err)
+					}
+				}
+				refuse(8080, "", 401)
+				refuse(8080, strings.Repeat("x", len(token)), 401)
+				refuse(8081, token, 403) // mapped for HTTP, not granted for TCP
+				if !tc.autoPause {
+					refuse(8080, token, 410)
+				}
+				info := f.request(f.public, "GET", path, "", nil, 200)
+				if info["state"] != tc.state || engine.restores.Load() != restores {
+					t.Fatalf("%s: refused traffic changed state to %v, restores=%d", tc.level, info["state"], engine.restores.Load())
+				}
+				if tc.autoPause {
+					start := make(chan struct{})
+					var wg sync.WaitGroup
+					for n := range 8 {
+						wg.Go(func() {
+							<-start
+							conn, br, err := dialTCPTunnel(f, remote, id, 8080, token, 101)
+							if err != nil {
+								t.Errorf("%s dial %d: %v", tc.level, n, err)
+								return
+							}
+							defer conn.Close()
+							payload := fmt.Sprintf("\x00\xffraw TCP %d\r\n", n)
+							if _, err := io.WriteString(conn, payload); err != nil {
+								t.Error(err)
+								return
+							}
+							if err := conn.CloseWrite(); err != nil {
+								t.Error(err)
+								return
+							}
+							got, err := io.ReadAll(br)
+							if err != nil || string(got) != payload {
+								t.Errorf("%s echo %d after FIN: %q, %v", tc.level, n, got, err)
+							}
+						})
+					}
+					before := time.Now()
+					close(start)
+					wg.Wait()
+					requireHTTPWakeLease(t, f, id, before, 2*time.Second)
+					if tc.state == "hibernated" {
+						restores++
+					}
+					if got := engine.restores.Load(); got != restores {
+						t.Fatalf("%s: concurrent TCP wake caused %d total restores, want %d", tc.level, got, restores)
+					}
+				}
+				f.request(f.public, "DELETE", path, "", nil, 204)
+			}
+		})
+	}
+}
+
 func TestGatewayTCPTunnelLease(t *testing.T) {
 	for _, tc := range []struct {
 		action string
@@ -119,35 +279,9 @@ func TestGatewayTCPTunnelLease(t *testing.T) {
 			f.app.dataHandler.Store(&h)
 			open := func(port int, access string, want int) (net.Conn, *bufio.Reader) {
 				t.Helper()
-				conn, err := net.DialTimeout("tcp", f.server.Listener.Addr().String(), 2*time.Second)
+				conn, br, err := dialTCPTunnel(f, tc.remote, id, port, access, want)
 				if err != nil {
 					t.Fatal(err)
-				}
-				t.Cleanup(func() { conn.Close() })
-				conn.SetDeadline(time.Now().Add(4 * time.Second))
-				fmt.Fprint(conn, "GET /healthz HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: cellglen-tcp\r\nX-CellGlen-TCP-Version: 1\r\n")
-				if tc.remote {
-					fmt.Fprintf(conn, "Host: %d-%s.apps.example\r\n", port, id)
-				} else {
-					fmt.Fprintf(conn, "Host: localhost\r\nE2b-Sandbox-Id: %s\r\nE2b-Sandbox-Port: %d\r\n", id, port)
-				}
-				if access != "" {
-					fmt.Fprintf(conn, "X-Access-Token: %s\r\n", access)
-				}
-				fmt.Fprint(conn, "\r\n")
-				br := bufio.NewReader(conn)
-				resp, err := http.ReadResponse(br, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if resp.StatusCode != want {
-					t.Fatalf("port %d: %s, want %d", port, resp.Status, want)
-				}
-				if want != 101 {
-					resp.Body.Close()
-					conn.Close()
-				} else if resp.Header.Get(guestproxy.HeaderTCPTunnelVersion) != "1" {
-					t.Fatal("missing TCP handshake version")
 				}
 				return conn, br
 			}
@@ -159,6 +293,7 @@ func TestGatewayTCPTunnelLease(t *testing.T) {
 				open(49983, token, 403)
 			}
 			conn, br := open(8080, token, 101)
+			defer conn.Close()
 			const payload = "\x00\xffraw TCP\r\n"
 			if _, err := io.WriteString(conn, payload); err != nil {
 				t.Fatal(err)

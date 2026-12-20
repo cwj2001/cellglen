@@ -12,26 +12,33 @@ import (
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 )
 
-// The built-in lease store coordinates one controller process. Only one
-// controller should run this adapter against a given checkpoint namespace.
 type serverFailover struct {
 	*Server
-	leases *InMemoryFailoverLeaseStore
+	leases HoldVerifier
 }
 
-func (s *Server) newNodeFailover(cfg NodeFailoverConfig) (*NodeFailoverController, error) {
+func (s *Server) newNodeFailover(ctx context.Context, cfg NodeFailoverConfig) (*NodeFailoverController, error) {
 	cfg.ControllerID = cmp.Or(cfg.ControllerID, s.cfg.ControllerIdentity, "local")
 	if cfg.Leases == nil {
-		cfg.Leases = &InMemoryFailoverLeaseStore{Now: cfg.Now}
+		if s.cfg.PostgresDSNFile != "" {
+			pgLeases, err := OpenPostgresFailoverLeaseStore(ctx, s.cfg.PostgresDSNFile, s.cfg.PostgresSchema, s.cfg.PostgresTLSPolicy, cfg.Now)
+			if err != nil {
+				return nil, err
+			}
+			s.failoverLeases = pgLeases
+			cfg.Leases = pgLeases
+		} else {
+			cfg.Leases = &InMemoryFailoverLeaseStore{Now: cfg.Now}
+		}
 	}
 	a := &serverFailover{Server: s}
 	if cfg.Observer == nil {
 		cfg.Observer = a
 	}
 	if cfg.Relocator == nil {
-		a.leases, _ = cfg.Leases.(*InMemoryFailoverLeaseStore)
+		a.leases, _ = cfg.Leases.(HoldVerifier)
 		if a.leases == nil {
-			return nil, fmt.Errorf("%w: custom leases require a matching relocator", ErrInvalidFailoverConfig)
+			return nil, fmt.Errorf("%w: custom leases require HoldVerifier or a matching relocator", ErrInvalidFailoverConfig)
 		}
 		cfg.Relocator = a
 		if cfg.Selector == nil {
@@ -213,17 +220,6 @@ func (a *serverFailover) SelectTarget(ctx context.Context, sb FailoverSandbox, n
 	return ObservedNodeHealth{}, ErrNoHealthyTarget
 }
 
-func (s *InMemoryFailoverLeaseStore) holds(id, source, token string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	lease := s.leases[id]
-	now := s.Now
-	if now == nil {
-		now = time.Now
-	}
-	return lease.Token == token && lease.SourceNodeID == source && now().Before(lease.ExpiresAt)
-}
-
 func (a *serverFailover) RestoreSandbox(ctx context.Context, req RelocationRestoreRequest) (RelocationResult, error) {
 	sb := req.Sandbox
 	n, err := a.router.checkpointReceiver(req.TargetNodeID)
@@ -246,7 +242,11 @@ func (a *serverFailover) RestoreSandbox(ctx context.Context, req RelocationResto
 	if manifest == "" {
 		command.CheckpointAdmission = nodeagent.CheckpointStaticOnly
 	}
-	if !a.leases.holds(sb.SandboxID, sb.SourceNodeID, req.Lease.Token) {
+	held, err := a.leases.CheckLease(ctx, sb.SandboxID, sb.SourceNodeID, req.Lease.Token)
+	if err != nil {
+		return RelocationResult{}, err
+	}
+	if !held {
 		return RelocationResult{}, ErrRelocationLeaseHeld
 	}
 	if sb.PendingReplacementID == "" {
@@ -274,7 +274,11 @@ func (a *serverFailover) UpdateActivePin(ctx context.Context, update PinUpdate) 
 	if err := a.checkSource(ctx, sb); err != nil {
 		return err
 	}
-	if !a.leases.holds(sb.SandboxID, sb.SourceNodeID, update.LeaseToken) {
+	held, err := a.leases.CheckLease(ctx, sb.SandboxID, sb.SourceNodeID, update.LeaseToken)
+	if err != nil {
+		return err
+	}
+	if !held {
 		return ErrRelocationLeaseHeld
 	}
 	// Deleting the original is the commit point; the replacement already

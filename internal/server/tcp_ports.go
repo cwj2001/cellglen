@@ -12,6 +12,8 @@ import (
 func tcpMetadata(metadata map[string]string, id string, ports []uint16) map[string]string {
 	if metadata == nil {
 		metadata = make(map[string]string, 1)
+	} else {
+		metadata = maps.Clone(metadata)
 	}
 	encoded, _ := json.Marshal(ports)
 	metadata[guestproxy.TCPPortsMetadata] = id + ":" + string(encoded)

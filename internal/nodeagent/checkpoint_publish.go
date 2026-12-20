@@ -1,10 +1,13 @@
 package nodeagent
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +16,8 @@ import (
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/worker"
+	"github.com/klauspost/compress/zstd"
+	"golang.org/x/sys/unix"
 )
 
 type checkpointPublication struct {
@@ -410,6 +415,7 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 	// durable immutable archive+private spec before any conditional delivery.
 	var receipt checkpointstore.Receipt
 	if record.Parent != nil {
+		a.maybePublishRangeChunkCompanion(ctx, backend, record)
 		receipt, err = a.checkpoints.PublishIncremental(ctx, record.ID, record.ArchivePath, record.Captured.Spec, *record.Parent)
 	} else {
 		receipt, err = a.checkpoints.Publish(ctx, record.ID, record.ArchivePath, record.Captured.Spec)
@@ -431,4 +437,211 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 	// mechanism before attempting the fallible local projection.
 	_, _ = a.saveCompletion(q, record.SnapshotID, core.Instance{}, core.Snapshot{ID: record.SnapshotID, Owner: record.Owner}, response{Checkpoint: &receipt}, true)
 	return a.projectCheckpointReceipt(context.Background(), q, record)
+}
+
+// Publish before the manifest becomes visible. The archive remains sufficient
+// for restore if any part of this optional RAM-only export fails.
+func (a *Agent) maybePublishRangeChunkCompanion(ctx context.Context, backend checkpointBackend, record checkpointPublication) {
+	if !a.cfg.EnableRangeUFFDRestore || a.checkpoints == nil || record.Parent == nil || !validCheckpointDigest(record.Archive.SHA256) {
+		return
+	}
+	memBytes := int64(record.Captured.Spec.Runtime.MemoryMB) << 20
+	if memBytes <= 0 {
+		return
+	}
+	if key, err := a.checkpoints.RangeChunkKey(record.Archive.SHA256); err == nil {
+		if size, _, err := a.checkpoints.RangeClient().HeadObject(ctx, key); err == nil && size >= checkpointstore.RangeChunkFooterSize {
+			return
+		}
+	}
+
+	file, err := privateFile(record.ArchivePath)
+	if err != nil {
+		return
+	}
+	diff, err := checkpointstore.NewArchiveReader(file)
+	file.Close()
+	if err != nil {
+		return
+	}
+	defer diff.Close()
+
+	var memFile *os.File
+	err = streamCheckpointMemory(ctx, diff, checkpointstore.ArchiveMagicDiff, memBytes, func(mode uint8) (*os.File, error) {
+		mem, err := os.CreateTemp(filepath.Dir(record.ArchivePath), "range-mem-*")
+		if err != nil {
+			return nil, err
+		}
+		memFile = mem
+		if mode == checkpointstore.ArchiveMemberModeOverlay {
+			// UFFD has no base: only omitted extents inherit the base's bytes.
+			return mem, a.seedRangeMemory(ctx, backend, &record, mem, memBytes)
+		}
+		return mem, mem.Truncate(memBytes)
+	})
+	if memFile == nil {
+		return
+	}
+	defer os.Remove(memFile.Name())
+	defer memFile.Close()
+	if err != nil {
+		return
+	}
+	data, err := worker.EncodeMemoryToRangeChunkObject(ctx, memFile, memBytes, 1<<20)
+	if err == nil {
+		_ = a.checkpoints.PutRangeChunkObject(ctx, record.Archive.SHA256, data)
+	}
+}
+
+func (a *Agent) seedRangeMemory(ctx context.Context, backend checkpointBackend, record *checkpointPublication, mem *os.File, memBytes int64) error {
+	parent, spec := record.Parent, &record.Captured.Spec
+	if local, ok := backend.(localBaseIncrementalImportBackend); ok {
+		if dir, ok := local.LocalIncrementalBaseDir(ctx, parent.CheckpointID, spec.TemplateID, spec.Runtime); ok {
+			base, err := os.OpenFile(filepath.Join(dir, "snapshot.mem"), os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+			if err != nil {
+				return err
+			}
+			defer base.Close()
+			info, err := base.Stat()
+			if err != nil || !info.Mode().IsRegular() || info.Size() != memBytes {
+				return checkpointstore.ErrCorrupt
+			}
+			return checkpointstore.CloneFileCoW(ctx, base, mem, memBytes)
+		}
+	}
+
+	// Materialize requires the manifest digest, which ParentRef doesn't carry.
+	receipt, desc, err := a.checkpoints.LookupBase(ctx, parent.CheckpointID)
+	if err != nil {
+		return err
+	}
+	if desc.ArchiveSHA256 != parent.BaseArchiveSHA256 || desc.ArchiveBytes != parent.BaseArchiveBytes || desc.Runtime != spec.Runtime {
+		return checkpointstore.ErrConflict
+	}
+	bundle, err := a.checkpoints.Materialize(ctx, receipt, filepath.Dir(record.ArchivePath))
+	if err != nil {
+		return err
+	}
+	defer bundle.Close()
+	base, err := bundle.OpenReader(ctx)
+	if err != nil {
+		return err
+	}
+	defer base.Close()
+	return streamCheckpointMemory(ctx, base, checkpointstore.ArchiveMagicFull, memBytes, func(uint8) (*os.File, error) {
+		return mem, mem.Truncate(memBytes)
+	})
+}
+
+// Mirror checkpointstore's single-frame member bounds, but never create or
+// clone the disk and state members. Full archives have no member mode byte.
+func streamCheckpointMemory(ctx context.Context, src checkpointstore.ArchiveReader, wantMagic string, memBytes int64, prepare func(uint8) (*os.File, error)) error {
+	magic, _, offset, err := checkpointstore.ReadArchiveEnvelope(ctx, src)
+	if err != nil || magic != wantMagic {
+		return checkpointstore.ErrCorrupt
+	}
+	frame := &checkpointstore.SingleZstdFrameReader{Source: checkpointContextReader{ctx, io.NewSectionReader(src, offset, src.Size()-offset)}}
+	decoder, err := zstd.NewReader(frame, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20), zstd.WithDecoderMaxWindow(64<<20))
+	if err != nil {
+		return err
+	}
+	defer decoder.Close()
+	r := bufio.NewReaderSize(decoder, 128<<10)
+	var word [8]byte
+	readUint64 := func() (uint64, error) {
+		_, err := io.ReadFull(r, word[:])
+		return binary.LittleEndian.Uint64(word[:]), err
+	}
+	count, err := readUint64()
+	if err != nil || count < 1 || count > 16 {
+		return checkpointstore.ErrCorrupt
+	}
+	seen := make(map[string]bool, count)
+	var rawName [64]byte
+	for range count {
+		n, err := readUint64()
+		if err != nil || n < 1 || n > uint64(len(rawName)) {
+			return checkpointstore.ErrCorrupt
+		}
+		if _, err := io.ReadFull(r, rawName[:n]); err != nil {
+			return err
+		}
+		name := string(rawName[:n])
+		if seen[name] || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
+			return checkpointstore.ErrCorrupt
+		}
+		seen[name] = true
+		size, err := readUint64()
+		if err != nil || size < 1 || size > 1<<40 {
+			return checkpointstore.ErrCorrupt
+		}
+		mode := checkpointstore.ArchiveMemberModeReplace
+		if magic == checkpointstore.ArchiveMagicDiff {
+			mode, err = r.ReadByte()
+			if err != nil || mode > checkpointstore.ArchiveMemberModeOverlay {
+				return checkpointstore.ErrCorrupt
+			}
+		}
+		var out *os.File
+		if name == "snapshot.mem" {
+			if int64(size) != memBytes {
+				return checkpointstore.ErrCorrupt
+			}
+			out, err = prepare(mode)
+			if err != nil {
+				return err
+			}
+		}
+		if err := streamMemoryExtents(r, out, size); err != nil {
+			return err
+		}
+	}
+	end, err := readUint64()
+	if err != nil || end != checkpointstore.ArchiveEnd {
+		return checkpointstore.ErrCorrupt
+	}
+	if _, err := r.ReadByte(); err != io.EOF || !frame.Done() {
+		return checkpointstore.ErrCorrupt
+	}
+	if !seen["snapshot.mem"] {
+		return checkpointstore.ErrNotFound
+	}
+	return ctx.Err()
+}
+
+func streamMemoryExtents(r *bufio.Reader, out *os.File, size uint64) error {
+	const page = checkpointstore.SparsePageSize
+	var header [16]byte
+	var end uint64
+	for {
+		if _, err := io.ReadFull(r, header[:]); err != nil {
+			return err
+		}
+		offset, length := binary.LittleEndian.Uint64(header[:8]), binary.LittleEndian.Uint64(header[8:])
+		if offset == checkpointstore.ExtentEnd && length == 0 {
+			return nil
+		}
+		if length == 0 || offset < end || offset > size || length > size-offset ||
+			offset%page != 0 || length%page != 0 && offset+length != size {
+			return checkpointstore.ErrCorrupt
+		}
+		end = offset + length
+		if out == nil {
+			if _, err := io.CopyN(io.Discard, r, int64(length)); err != nil {
+				return err
+			}
+			continue
+		}
+		for offset < end {
+			data, err := r.Peek(int(min(end-offset, uint64(r.Size()))))
+			if err != nil {
+				return err
+			}
+			if _, err := out.WriteAt(data, int64(offset)); err != nil {
+				return err
+			}
+			_, _ = r.Discard(len(data))
+			offset += uint64(len(data))
+		}
+	}
 }

@@ -622,11 +622,19 @@ type wakeProbeService struct {
 	started, release           chan struct{}
 	waiters                    chan struct{}
 	status                     int
+	relay                      func(*http.Request) (*http.Response, error)
+}
+
+func (p *wakeProbeService) RoundTrip(r *http.Request) (*http.Response, error) {
+	return p.relay(r)
 }
 
 func (p *wakeProbeService) DataTarget(context.Context, string, string, int) (url.URL, http.RoundTripper, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.relay != nil {
+		return url.URL{Scheme: "https", Host: "node", Path: "/v1/executions/" + p.instance.ID}, p, nil
+	}
 	if p.instance.State == "running" {
 		return url.URL{Scheme: "http", Host: "guest"}, http.DefaultTransport, nil
 	}
@@ -670,11 +678,112 @@ func (p *wakeProbeService) SetTimeout(_ context.Context, q nodeagent.TimeoutRequ
 	return p.instance, nil
 }
 
+func boundTCPWakeRequest() (*http.Request, func()) {
+	r := httptest.NewRequest("GET", "/v1/executions/sandbox/", nil)
+	r.Header.Set("Connection", "Upgrade")
+	r.Header.Set("Upgrade", guestproxy.TCPTunnelUpgradeProtocol)
+	r.Header.Set(guestproxy.HeaderTCPTunnelVersion, guestproxy.TCPTunnelProtocolVersion)
+	return guestproxy.BindStreamIO(httptest.NewRecorder(), r)
+}
+
+func TestAutoPauseTCPRelay(t *testing.T) {
+	owner := core.ExecutionOwner{NodeID: "node", Incarnation: "birth", Generation: 1}
+	const id, token = "sandbox", "valid-private-traffic-token"
+	for _, tc := range []struct {
+		name                   string
+		status, retry, wantErr int
+	}{
+		{"gone", 410, 101, 0},
+		{"conflict", 409, 101, 0},
+		{"still suspended", 410, 409, 0},
+		{"disabled", 410, 0, 0},
+		{"wrong token", 409, 0, 401},
+		{"ungranted port", 410, 0, 403},
+		{"streaming body", 410, 0, 0},
+		{"ordinary HTTP", 409, 0, 0},
+		{"forbidden", 403, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, finish := boundTCPWakeRequest()
+			defer finish()
+			i := core.Instance{
+				ID: id, Owner: owner, AccessToken: token, State: "remote-hibernated", AutoPause: true, AutoPauseTimeoutSeconds: 30,
+				Ports: []core.PortMapping{{GuestPort: 8080}}, Metadata: tcpMetadata(nil, id, []uint16{8080}),
+			}
+			switch tc.name {
+			case "conflict":
+				req.Body = nil
+			case "disabled":
+				i.AutoPause = false
+			case "wrong token":
+				i.AccessToken = "different"
+			case "ungranted port":
+				i.Metadata = nil
+			case "streaming body":
+				req.Body = io.NopCloser(strings.NewReader("not replayable"))
+			case "ordinary HTTP":
+				req = httptest.NewRequest("GET", "/", nil)
+			}
+			p := &wakeProbeService{instance: i, started: make(chan struct{}), release: make(chan struct{})}
+			close(p.release)
+			const message = "sandbox suspended\n"
+			refusal := &http.Response{StatusCode: tc.status, Header: http.Header{"X-Relay": {"node"}}, Body: io.NopCloser(strings.NewReader(message))}
+			calls := 0
+			p.relay = func(r *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					return refusal, nil
+				}
+				if calls != 2 || r == req || r.Context() != req.Context() || !guestproxy.IsTCPTunnelUpgrade(r) {
+					return nil, errors.New("unexpected relay retry")
+				}
+				return &http.Response{StatusCode: tc.retry, Body: http.NoBody}, nil
+			}
+			node := &executionNode{service: p, info: nodeagent.NodeInfo{Owner: owner, RouteTag: core.ExecutionRouteTag(owner.NodeID, owner.Incarnation, "cluster")}}
+			w := (&sandboxGateway{wakeBaseCtx: t.Context()}).wakeableDataTarget(node)
+			_, transport, err := w.DataTarget(req.Context(), id, token, 8080)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := transport.RoundTrip(req)
+			if tc.wantErr != 0 {
+				var problem *guestproxy.Error
+				if resp != nil || !errors.As(err, &problem) || problem.Status != tc.wantErr || calls != 1 || p.resumes != 0 {
+					t.Fatalf("credential fence: err=%v calls=%d resumes=%d", err, calls, p.resumes)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if tc.retry != 0 {
+				if resp.StatusCode != tc.retry || calls != 2 || p.resumes != 1 || !guestproxy.HasTCPGrant(req.Context()) {
+					t.Fatalf("retry: status=%d calls=%d resumes=%d grant=%t", resp.StatusCode, calls, p.resumes, guestproxy.HasTCPGrant(req.Context()))
+				}
+				return
+			}
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != tc.status || resp.Header.Get("X-Relay") != "node" || string(body) != message || calls != 1 || p.resumes != 0 {
+				t.Fatalf("refusal: status=%d body=%q calls=%d resumes=%d err=%v", resp.StatusCode, body, calls, p.resumes, err)
+			}
+			if tc.name == "disabled" {
+				if resp == refusal || !guestproxy.HasTCPGrant(req.Context()) {
+					t.Fatal("disabled relay did not return the original refusal after authenticating")
+				}
+			} else if p.reads != 0 {
+				t.Fatal("non-retryable request contacted management")
+			}
+		})
+	}
+}
+
 func TestAutoPauseControllerSingleflightAndCredentialFence(t *testing.T) {
 	owner := core.ExecutionOwner{NodeID: "node", Incarnation: "birth", Generation: 1}
 	const id, token = "sandbox", "valid-private-traffic-token"
 	ports := []core.PortMapping{{GuestPort: 8080}, {GuestPort: core.EnvdPort}}
 	p := &wakeProbeService{instance: core.Instance{ID: id, Owner: owner, AccessToken: token, Ports: ports, AutoPause: true, State: "remote-hibernated"}, status: 409, started: make(chan struct{}), release: make(chan struct{})}
+	p.instance.Metadata = tcpMetadata(nil, id, []uint16{8080})
 	node := &executionNode{service: p, info: nodeagent.NodeInfo{Owner: owner, RouteTag: core.ExecutionRouteTag(owner.NodeID, owner.Incarnation, "cluster")}}
 	gateway := &sandboxGateway{cfg: Config{DefaultTimeoutSeconds: 300, PublicAppPorts: []int{8080}}, wakeBaseCtx: t.Context()}
 	w := gateway.wakeableDataTarget(node)
@@ -744,13 +853,20 @@ func TestAutoPauseControllerSingleflightAndCredentialFence(t *testing.T) {
 	for n := range 16 {
 		wg.Go(func() {
 			ctx, credential, port := t.Context(), token, core.EnvdPort
-			switch n % 3 {
+			switch n % 4 {
 			case 1:
 				ctx, credential = guestproxy.WithSignedFileAuth(ctx, claim), ""
 			case 2:
 				ctx, credential, port = guestproxy.WithPublicAppAccess(ctx), "", 8080
+			case 3:
+				req, finish := boundTCPWakeRequest()
+				defer finish()
+				ctx, port = req.Context(), 8080
 			}
 			target, transport, err := w.DataTarget(ctx, id, credential, port)
+			if n%4 == 3 && !guestproxy.HasTCPGrant(ctx) {
+				t.Error("TCP waiter joined without authorizing its own grant")
+			}
 			if err != nil || target.Host != "guest" || transport == nil {
 				t.Errorf("coalesced request did not reach the guest target: %v", err)
 			}

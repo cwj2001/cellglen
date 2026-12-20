@@ -2,14 +2,18 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"database/sql"
 	"errors"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/nodeagent/checkpointtest"
 )
 
@@ -81,7 +85,7 @@ func TestFailoverFencedCheckpointReplay(t *testing.T) {
 	now := time.Now()
 	cfg := &NodeFailoverConfig{Now: func() time.Time { return now }, DeadNodeGracePeriod: time.Second, FencedIncarnations: map[string]string{"source": "old-incarnation"}}
 	s := &Server{sandboxGateway: &sandboxGateway{cfg: Config{DefaultTimeoutSeconds: 60, NodeFailover: cfg}, router: d, checkpoints: store}}
-	s.failover, err = s.newNodeFailover(*cfg)
+	s.failover, err = s.newNodeFailover(ctx, *cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,5 +128,171 @@ func TestFailoverFencedCheckpointReplay(t *testing.T) {
 	stale := FailoverSandbox{SourceNodeID: "source", SandboxID: id, PinnedCheckpointID: receipt.ID, PinnedManifestSHA256: receipt.ManifestSHA256, PinnedManifestVersion: receipt.Version}
 	if err := c.cfg.Relocator.VerifyPinnedCheckpoint(ctx, stale); !errors.Is(err, ErrUnpinnedCheckpoint) {
 		t.Fatalf("stale listing authorized after pin transfer: %v", err)
+	}
+}
+
+func TestFailoverLeaseVerification(t *testing.T) {
+	now := time.Now()
+	store := &InMemoryFailoverLeaseStore{Now: func() time.Time { return now }}
+	lease, ok, err := store.TryAcquireRelocationLease(t.Context(), "sb", "source", "a", time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("acquire: %v, %v", ok, err)
+	}
+	check := func(ctx context.Context, source, token string, want bool, wantErr error) {
+		t.Helper()
+		if held, err := store.CheckLease(ctx, "sb", source, token); held != want || !errors.Is(err, wantErr) {
+			t.Fatalf("held=%v err=%v, want %v, %v", held, err, want, wantErr)
+		}
+	}
+	check(t.Context(), "source", lease.Token, true, nil)
+	check(t.Context(), "other", lease.Token, false, nil)
+	check(t.Context(), "source", "stale", false, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	check(ctx, "source", lease.Token, false, context.Canceled)
+	now = lease.ExpiresAt
+	check(t.Context(), "source", lease.Token, false, nil)
+
+	s := &Server{sandboxGateway: &sandboxGateway{}}
+	_, err = s.newNodeFailover(t.Context(), NodeFailoverConfig{Leases: &failoverLeaseProbe{FailoverLeaseStore: store}})
+	if !errors.Is(err, ErrInvalidFailoverConfig) {
+		t.Fatalf("unverifiable custom leases: %v", err)
+	}
+}
+
+// Exercise a third-party, disk-backed adapter even without a PostgreSQL fixture.
+type sqliteTestLeases struct{ *sql.DB }
+
+func (s sqliteTestLeases) TryAcquireRelocationLease(ctx context.Context, id, source, controller string, ttl time.Duration) (RelocationLease, bool, error) {
+	now := time.Now()
+	l := RelocationLease{SandboxID: id, SourceNodeID: source, ControllerID: controller, Token: rand.Text(), AcquiredAt: now, ExpiresAt: now.Add(ttl)}
+	res, err := s.ExecContext(ctx, `INSERT INTO leases VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+		source=excluded.source, controller=excluded.controller, token=excluded.token, expires=excluded.expires WHERE expires<=?`,
+		id, source, controller, l.Token, l.ExpiresAt.UnixNano(), now.UnixNano())
+	if err != nil {
+		return RelocationLease{}, false, err
+	}
+	n, err := res.RowsAffected()
+	return l, n == 1, err
+}
+
+func (s sqliteTestLeases) CheckLease(ctx context.Context, id, source, token string) (bool, error) {
+	var held bool
+	err := s.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM leases WHERE id=? AND source=? AND token=? AND expires>?)`,
+		id, source, token, time.Now().UnixNano()).Scan(&held)
+	return held, err
+}
+
+func (s sqliteTestLeases) ReleaseRelocationLease(ctx context.Context, l RelocationLease) error {
+	_, err := s.ExecContext(ctx, `DELETE FROM leases WHERE id=? AND source=? AND controller=? AND token=?`,
+		l.SandboxID, l.SourceNodeID, l.ControllerID, l.Token)
+	return err
+}
+
+func TestFailoverCustomPersistentLeases(t *testing.T) {
+	db, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "leases.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`CREATE TABLE leases(id TEXT PRIMARY KEY, source TEXT, controller TEXT, token TEXT, expires INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	leases := &sqliteTestLeases{db}
+	testConcurrentServerFailover(t, leases, leases)
+}
+
+type gatedFailoverReceiver struct {
+	nodeagent.Service
+	entered chan struct{}
+	proceed chan struct{}
+}
+
+func (g *gatedFailoverReceiver) RestoreCheckpoint(ctx context.Context, r checkpointstore.Receipt, req nodeagent.CreateRequest) (core.Instance, error) {
+	g.entered <- struct{}{}
+	select {
+	case <-ctx.Done():
+		return core.Instance{}, ctx.Err()
+	case <-g.proceed:
+		return g.Service.RestoreCheckpoint(ctx, r, req)
+	}
+}
+
+func testConcurrentServerFailover(t *testing.T, first, second FailoverLeaseStore) {
+	t.Helper()
+	const count = 3
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	store, err := checkpointstore.Open(checkpointtest.New(t).Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := checkpointtest.Publish(t, store, "shared", []byte("checkpoint"), nil)
+	target := &checkpointHTTPAuthority{accepted: make(map[string]checkpointHTTPAccepted)}
+	gate := &gatedFailoverReceiver{Service: target, entered: make(chan struct{}, count), proceed: make(chan struct{})}
+	now := time.Now().Add(time.Hour) // A controller clock ahead of the lease store.
+	server := func(id string, leases FailoverLeaseStore) *Server {
+		t.Helper()
+		source := checkpointHTTPNode("source", &checkpointHTTPAuthority{unavailable: true})
+		source.draining, source.seen = true, time.Time{}
+		receiver := checkpointHTTPNode("target", target)
+		if id == "ctrl-a" {
+			receiver.service = gate
+		}
+		router := newExecutionRouter(time.Minute)
+		for _, n := range []*executionNode{source, receiver} {
+			if err := router.install(n); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cfg := &NodeFailoverConfig{Leases: leases, Now: func() time.Time { return now }, DeadNodeGracePeriod: time.Second,
+			FencedIncarnations: map[string]string{"source": source.info.Owner.Incarnation}}
+		s := &Server{sandboxGateway: &sandboxGateway{router: router, checkpoints: store,
+			cfg: Config{ControllerIdentity: id, DefaultTimeoutSeconds: 60, NodeFailover: cfg}}}
+		s.failover, err = s.newNodeFailover(ctx, *cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reconcileFailover(t, s.failover) // Start the fence grace period.
+		return s
+	}
+	a, b := server("ctrl-a", first), server("ctrl-b", second)
+	for range count {
+		id, err := core.NewExecutionID(a.router.byID["source"].info.RouteTag, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.PutPin(ctx, checkpointstore.Pin{Version: 1, SandboxID: id, NodeID: "source",
+			CheckpointID: receipt.ID, ManifestSHA256: receipt.ManifestSHA256, PinnedAt: now.UTC()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now = now.Add(time.Second)
+	// Hold every restore before its ACK. The other controller sees both the
+	// source and pending pins, but must not contact the receiver even once.
+	done := make(chan error, 1)
+	go func() { done <- a.failover.ReconcileOnce(ctx) }()
+	for range count {
+		awaitObserverEvent(t, gate.entered)
+	}
+	err = b.failover.ReconcileOnce(ctx)
+	close(gate.proceed)
+	if err := errors.Join(err, <-done); err != nil {
+		t.Fatal(err)
+	}
+	reconcileFailover(t, b.failover)
+	x, y := a.failover.Metrics().Snapshot(), b.failover.Metrics().Snapshot()
+	if x.RelocationsSucceeded != count || y.RelocationsSkippedAlreadyLeased != count || target.contacts != count || target.creates != count {
+		t.Fatalf("a=%+v b=%+v contacts=%d creates=%d", x, y, target.contacts, target.creates)
+	}
+	pins, err := store.ListPins(ctx, receipt.ID)
+	if err != nil || len(pins) != count {
+		t.Fatalf("final pins: %+v, %v", pins, err)
+	}
+	for _, pin := range pins {
+		if accepted, ok := target.accepted[pin.SandboxID]; !ok || pin.NodeID != "target" || accepted.receipt != receipt {
+			t.Fatalf("pin does not match a unique restore: %+v", pin)
+		}
 	}
 }
