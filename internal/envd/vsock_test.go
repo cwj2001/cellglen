@@ -1,0 +1,264 @@
+// Copyright 2026 CellGlen contributors.
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build linux
+
+package envd
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
+	"golang.org/x/sys/unix"
+)
+
+func TestVsockFallback(t *testing.T) {
+	_, missing := ProbeVsockDevice(filepath.Join(t.TempDir(), "vsock"))
+	if !errors.Is(missing, os.ErrNotExist) || !errors.Is(missing, ErrVsockUnsupported) {
+		t.Fatalf("missing device: %v", missing)
+	}
+	if _, err := ProbeVsockDevice("/dev/null"); !errors.Is(err, unix.ENOTTY) || IsVsockUnsupported(err) {
+		t.Fatalf("unexpected ioctl failure: %v", err)
+	}
+	for _, tc := range []struct {
+		err         error
+		unsupported bool
+	}{
+		{unix.EAFNOSUPPORT, true}, {unix.EPROTONOSUPPORT, true}, {unix.ENOSYS, true},
+		{unix.ENODEV, true}, {unix.ENXIO, true}, {ErrVsockUnsupported, true}, {missing, true},
+		{unix.EADDRINUSE, false}, {unix.EACCES, false}, {unix.EPERM, false}, {unix.EMFILE, false},
+	} {
+		t.Run(tc.err.Error(), func(t *testing.T) {
+			listen := func(port uint32) (net.Listener, error) {
+				return listenVsockWith(VsockCIDAny, port, func(int, int, int) (int, error) { return -1, tc.err })
+			}
+			try := func(port uint32) (net.Listener, bool, error) {
+				return tryListenVsockWith(port, listen)
+			}
+			if _, err := listen(DefaultVsockPort); !errors.Is(err, tc.err) || errors.Is(err, ErrVsockUnsupported) != tc.unsupported || IsVsockUnsupported(tc.err) != tc.unsupported {
+				t.Fatalf("classification of %v: %v", tc.err, err)
+			}
+			ln, ok, err := try(DefaultVsockPort)
+			if ln != nil || ok || (err == nil) != tc.unsupported || (!tc.unsupported && !errors.Is(err, tc.err)) {
+				t.Fatalf("try: %v, %v, %v", ln, ok, err)
+			}
+			called := false
+			ln, used, err := listenVsockOrFallbackWith(DefaultVsockPort, try, func() (net.Listener, error) {
+				called = true
+				return net.Listen("tcp4", "127.0.0.1:0")
+			})
+			if ln != nil {
+				defer ln.Close()
+			}
+			if used || called != tc.unsupported {
+				t.Fatalf("usedVsock=%v, fallback called=%v", used, called)
+			}
+			if tc.unsupported {
+				if err != nil || ln == nil || ln.Addr().Network() != "tcp" {
+					t.Fatalf("TCP fallback: %v, %v", ln, err)
+				}
+			} else if ln != nil || !errors.Is(err, tc.err) {
+				t.Fatalf("lost real error: %v, %v", ln, err)
+			}
+		})
+	}
+	if ln, err := ListenVsockCID(1, 0); ln != nil || !errors.Is(err, ErrInvalidVsockPort) {
+		t.Fatalf("listen on zero: %v, %v", ln, err)
+	}
+	if ln, ok, err := TryListenVsock(0); ln != nil || ok || !errors.Is(err, ErrInvalidVsockPort) {
+		t.Fatalf("try zero: %v, %v, %v", ln, ok, err)
+	}
+	ln, used, err := ListenVsockOrFallback(0, func() (net.Listener, error) {
+		t.Fatal("fallback invoked for invalid port")
+		return nil, nil
+	})
+	if ln != nil || used || !errors.Is(err, ErrInvalidVsockPort) {
+		t.Fatalf("fallback on zero: %v, %v, %v", ln, used, err)
+	}
+}
+
+// Connect to the kernel's local transport, not a hypervisor or a TCP proxy.
+func dialLocalVsock(port uint32) (net.Conn, error) {
+	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	peer := &unix.SockaddrVM{CID: unix.VMADDR_CID_LOCAL, Port: port}
+	if err = unix.Connect(fd, peer); err == nil {
+		err = unix.SetNonblock(fd, true)
+	}
+	if err != nil {
+		unix.Close(fd)
+		return nil, err
+	}
+	local, err := localVsockAddr(fd)
+	if err != nil {
+		unix.Close(fd)
+		return nil, err
+	}
+	return &vsockConn{File: os.NewFile(uintptr(fd), "vsock-loopback"), local: local, remote: VsockAddr{peer.CID, port}}, nil
+}
+
+func TestVsockLinux(t *testing.T) {
+	ln, err := ListenVsock(VsockPortAny)
+	if err != nil {
+		if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) {
+			if IsVsockUnsupported(err) {
+				t.Fatalf("permission error treated as unsupported: %v", err)
+			}
+			t.Skipf("AF_VSOCK access denied by runner: %v", err)
+		}
+		if !IsVsockUnsupported(err) || !errors.Is(err, ErrVsockUnsupported) {
+			t.Fatalf("listen: %v", err)
+		}
+		if l, ok, err := TryListenVsock(VsockPortAny); l != nil || ok || err != nil {
+			t.Fatalf("unsupported try: %v, %v, %v", l, ok, err)
+		}
+		l, used, err := ListenVsockOrFallback(VsockPortAny, func() (net.Listener, error) {
+			return net.Listen("tcp4", "127.0.0.1:0")
+		})
+		if err != nil || used || l == nil || l.Addr().Network() != "tcp" {
+			t.Fatalf("unsupported fallback: %v, %v, %v", l, used, err)
+		}
+		l.Close()
+		t.Log("AF_VSOCK unsupported; verified TCP fallback")
+		return
+	}
+	addr := ln.Addr().(VsockAddr)
+	if addr.Network() != "vsock" || addr.Port == 0 || addr.Port == VsockPortAny || addr.String() != fmt.Sprintf("%d:%d", addr.CID, addr.Port) {
+		ln.Close()
+		t.Fatalf("kernel-assigned address: %v", addr)
+	}
+	t.Run("close wakes acceptors", func(t *testing.T) {
+		const n = 4
+		results := make(chan error, n)
+		var ready sync.WaitGroup
+		ready.Add(n)
+		for range n {
+			go func() {
+				ready.Done()
+				_, err := ln.Accept()
+				results <- err
+			}()
+		}
+		ready.Wait()
+		if err := ln.Close(); err != nil {
+			t.Fatal(err)
+		}
+		for range n {
+			select {
+			case err := <-results:
+				if !errors.Is(err, net.ErrClosed) {
+					t.Errorf("Accept after Close: %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("blocked Accept did not wake")
+			}
+		}
+	})
+
+	ln, used, err := ListenVsockOrFallback(VsockPortAny, func() (net.Listener, error) {
+		t.Fatal("fallback invoked on a vsock host")
+		return nil, nil
+	})
+	if err != nil || !used || ln == nil {
+		t.Fatalf("listen: %v, %v, %v", ln, used, err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(VsockAddr).Port
+	client, err := dialLocalVsock(port)
+	if err != nil {
+		if IsVsockUnsupported(err) {
+			t.Skipf("AF_VSOCK available without local transport: %v", err)
+		}
+		t.Fatal(err)
+	}
+	defer client.Close()
+	server, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	t.Run("half close", func(t *testing.T) {
+		c := server.(*vsockConn)
+		if c.LocalAddr().(VsockAddr).Port != port || c.RemoteAddr().(VsockAddr).Port != client.LocalAddr().(VsockAddr).Port {
+			t.Fatalf("accepted addresses: %v -> %v", c.RemoteAddr(), c.LocalAddr())
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		if err := client.SetDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("expected read timeout, got %v", err)
+		}
+		if err := c.SetDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(c, "message"); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := io.ReadAll(client); err != nil || string(b) != "message" {
+			t.Fatalf("read through EOF: %q, %v", b, err)
+		}
+		if _, err := io.WriteString(client, "ack"); err != nil {
+			t.Fatal(err)
+		}
+		var b [3]byte
+		if _, err := io.ReadFull(c, b[:]); err != nil || string(b[:]) != "ack" {
+			t.Fatalf("read after CloseWrite: %q, %v", b, err)
+		}
+		if err := c.CloseRead(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	envd := NewServer(Config{IsNotFC: true})
+	defer envd.Close()
+	srv := &http.Server{Handler: h2c.NewHandler(envd.Handler(), &http2.Server{})}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	defer func() {
+		srv.Close()
+		if err := <-done; !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("serve envd: %v", err)
+		}
+	}()
+	for _, major := range []int{1, 2} {
+		t.Run(fmt.Sprintf("HTTP%d", major), func(t *testing.T) {
+			tr := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return dialLocalVsock(port)
+			}}
+			if major == 2 {
+				tr.Protocols = new(http.Protocols)
+				tr.Protocols.SetUnencryptedHTTP2(true)
+			}
+			defer tr.CloseIdleConnections()
+			client := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+			resp, err := client.Get("http://vsock/health")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.ProtoMajor != major || resp.StatusCode != http.StatusNoContent || resp.Header.Get("X-Envd-Version") != DefaultVersion {
+				t.Fatalf("health: %s %s %v", resp.Proto, resp.Status, resp.Header)
+			}
+		})
+	}
+}
