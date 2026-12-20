@@ -1,0 +1,289 @@
+package server
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"math"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/store"
+	"github.com/jackc/pgx/v5/stdlib"
+)
+
+// PostgresNodeRegistry shares a directory across controllers using the same
+// schema. Configure ClusterID consistently on those controllers before use.
+type PostgresNodeRegistry struct {
+	Now       func() time.Time
+	ClusterID string
+
+	db                        *sql.DB
+	ownsDB                    bool
+	nodesTable, revisionTable string
+}
+
+func OpenPostgresNodeRegistry(ctx context.Context, dsnFile, schema, tlsPolicy string, now func() time.Time) (*PostgresNodeRegistry, error) {
+	cfg, err := store.ReadPostgresConfigWithPolicy(dsnFile, tlsPolicy)
+	if err != nil {
+		return nil, err
+	}
+	db := stdlib.OpenDB(*cfg)
+	db.SetMaxOpenConns(16)
+	db.SetMaxIdleConns(4)
+	s, err := NewPostgresNodeRegistry(ctx, db, schema, now)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	s.ownsDB = true
+	return s, nil
+}
+
+// NewPostgresNodeRegistry borrows db. The caller retains pool ownership and
+// need not set search_path on any connection.
+func NewPostgresNodeRegistry(ctx context.Context, db *sql.DB, schema string, now func() time.Time) (*PostgresNodeRegistry, error) {
+	if db == nil {
+		return nil, errors.New("PostgreSQL node registry requires a database")
+	}
+	schema, err := store.NormalizeSchemaName(schema)
+	if err != nil {
+		return nil, err
+	}
+	quoted := `"` + schema + `"`
+	s := &PostgresNodeRegistry{
+		db: db, Now: now,
+		nodesTable:    quoted + `.cellglen_cluster_nodes`,
+		revisionTable: quoted + `.cellglen_cluster_nodes_revision`,
+	}
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "cellglen-cluster-nodes:"+schema); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS `+quoted+`;
+		CREATE TABLE IF NOT EXISTS `+s.nodesTable+` (
+			node_id TEXT PRIMARY KEY,
+			identity TEXT NOT NULL UNIQUE,
+			address TEXT NOT NULL UNIQUE,
+			origin TEXT NOT NULL UNIQUE,
+			incarnation TEXT NOT NULL,
+			labels_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+			fenced_incarnation TEXT NOT NULL DEFAULT '',
+			revision BIGINT NOT NULL CHECK (revision > 0),
+			updated_at TIMESTAMPTZ NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS `+s.revisionTable+` (
+			singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+			revision BIGINT NOT NULL CHECK (revision >= 0)
+		);
+		INSERT INTO `+s.revisionTable+` (singleton, revision) VALUES (1, 0)
+		ON CONFLICT (singleton) DO NOTHING`); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *PostgresNodeRegistry) Close() error {
+	if s.ownsDB {
+		return s.db.Close()
+	}
+	return nil
+}
+
+func (s *PostgresNodeRegistry) RegisterNode(ctx context.Context, node RegisteredNode) (RegisteredNode, error) {
+	return s.write(ctx, registryRegister, node)
+}
+
+func (s *PostgresNodeRegistry) UpdateNodeLabels(ctx context.Context, nodeID string, expectedRevision uint64, labels map[string]string) (RegisteredNode, error) {
+	return s.write(ctx, registryRelabel, RegisteredNode{NodeID: nodeID, Revision: expectedRevision, Labels: labels})
+}
+
+func (s *PostgresNodeRegistry) FenceNodeIncarnation(ctx context.Context, nodeID, incarnation string) (RegisteredNode, error) {
+	return s.write(ctx, registryFence, RegisteredNode{NodeID: nodeID, Incarnation: incarnation})
+}
+
+func (s *PostgresNodeRegistry) RemoveNode(ctx context.Context, nodeID string, expectedRevision uint64) error {
+	_, err := s.write(ctx, registryRemove, RegisteredNode{NodeID: nodeID, Revision: expectedRevision})
+	return err
+}
+
+const registryNodeColumns = `n.node_id, n.identity, n.address, n.incarnation, n.labels_json, n.fenced_incarnation, n.revision, n.updated_at`
+
+// A LEFT JOIN against an empty directory still returns the singleton revision.
+// Only ListNodes includes that leading column; both queries use the same codec.
+func scanRegistryNode(row interface{ Scan(...any) error }, clusterRevision *uint64) (RegisteredNode, error) {
+	var id, identity, address, incarnation, fence sql.NullString
+	var labels []byte
+	var revision sql.NullInt64
+	var updated sql.NullTime
+	fields := []any{clusterRevision, &id, &identity, &address, &incarnation, &labels, &fence, &revision, &updated}
+	if clusterRevision == nil {
+		fields = fields[1:]
+	}
+	if err := row.Scan(fields...); err != nil {
+		return RegisteredNode{}, err
+	}
+	if !id.Valid {
+		return RegisteredNode{}, nil
+	}
+	n := RegisteredNode{
+		NodeID: id.String, Identity: identity.String, Address: address.String, Incarnation: incarnation.String,
+		FencedIncarnation: fence.String, Revision: uint64(revision.Int64), UpdatedAt: updated.Time.UTC(),
+	}
+	if err := json.Unmarshal(labels, &n.Labels); err != nil {
+		return RegisteredNode{}, err
+	}
+	if len(n.Labels) == 0 {
+		n.Labels = nil
+	}
+	return n, nil
+}
+
+func (s *PostgresNodeRegistry) ListNodes(ctx context.Context) ([]RegisteredNode, uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	// Use bytewise ordering to match Go even on a locale-aware database.
+	rows, err := s.db.QueryContext(ctx, `SELECT m.revision, `+registryNodeColumns+`
+		FROM `+s.revisionTable+` m LEFT JOIN `+s.nodesTable+` n ON TRUE
+		WHERE m.singleton = 1 ORDER BY n.node_id COLLATE "C" ASC`)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	nodes := make([]RegisteredNode, 0)
+	var rev uint64
+	for rows.Next() {
+		n, err := scanRegistryNode(rows, &rev)
+		if err != nil {
+			return nil, 0, err
+		}
+		if n.NodeID != "" {
+			nodes = append(nodes, n)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	return nodes, rev, nil
+}
+
+func (s *PostgresNodeRegistry) write(ctx context.Context, op registryMutation, request RegisteredNode) (RegisteredNode, error) {
+	n, origin, err := op.prepare(request)
+	if err != nil {
+		return RegisteredNode{}, err
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return RegisteredNode{}, err
+	}
+	defer tx.Rollback()
+	// Lock before reading any node. Unlike a sequence, this serializes commit
+	// visibility as well as allocation, and a rollback consumes no revision.
+	var rev uint64
+	if err := tx.QueryRowContext(ctx, `SELECT revision FROM `+s.revisionTable+` WHERE singleton = 1 FOR UPDATE`).Scan(&rev); err != nil {
+		return RegisteredNode{}, err
+	}
+	current, err := scanRegistryNode(tx.QueryRowContext(ctx, `SELECT `+registryNodeColumns+` FROM `+s.nodesTable+` n WHERE n.node_id = $1`, n.NodeID), nil)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return RegisteredNode{}, err
+	}
+	n, changed, err := op.apply(current, n)
+	if err != nil || !changed {
+		return n, err
+	}
+	if op == registryRegister && s.ClusterID != "" {
+		if err := s.checkRouteTag(ctx, tx, n); err != nil {
+			return RegisteredNode{}, err
+		}
+	}
+	if rev == math.MaxInt64 {
+		return RegisteredNode{}, errRegistryRevisionExhausted
+	}
+	rev++
+	if op == registryRemove {
+		_, err = tx.ExecContext(ctx, `DELETE FROM `+s.nodesTable+` WHERE node_id = $1`, n.NodeID)
+	} else {
+		n, err = s.saveNode(ctx, tx, op, n, origin, rev)
+	}
+	if err != nil {
+		if isUniqueConstraintErr(err) {
+			return RegisteredNode{}, ErrNodeRegistryConflict
+		}
+		return RegisteredNode{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE `+s.revisionTable+` SET revision = $1 WHERE singleton = 1`, rev); err != nil {
+		return RegisteredNode{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return RegisteredNode{}, err
+	}
+	return n, nil
+}
+
+func (s *PostgresNodeRegistry) checkRouteTag(ctx context.Context, tx *sql.Tx, n RegisteredNode) error {
+	rows, err := tx.QueryContext(ctx, `SELECT node_id, incarnation FROM `+s.nodesTable+` WHERE node_id <> $1`, n.NodeID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	tag := core.ExecutionRouteTag(n.NodeID, n.Incarnation, s.ClusterID)
+	for rows.Next() {
+		var id, incarnation string
+		if err := rows.Scan(&id, &incarnation); err != nil {
+			return err
+		}
+		if core.ExecutionRouteTag(id, incarnation, s.ClusterID) == tag {
+			return ErrNodeRegistryConflict
+		}
+	}
+	return rows.Err()
+}
+
+func (s *PostgresNodeRegistry) saveNode(ctx context.Context, tx *sql.Tx, op registryMutation, n RegisteredNode, origin string, rev uint64) (RegisteredNode, error) {
+	var now any
+	if s.Now != nil {
+		now = s.Now().UTC()
+	}
+	var labels any = "{}"
+	if op != registryFence && len(n.Labels) != 0 {
+		data, err := json.Marshal(n.Labels)
+		if err != nil {
+			return RegisteredNode{}, err
+		}
+		labels = data
+	}
+	var row *sql.Row
+	switch op {
+	case registryFence:
+		row = tx.QueryRowContext(ctx, `UPDATE `+s.nodesTable+` SET fenced_incarnation = $2, revision = $3,
+			updated_at = COALESCE($4::timestamptz, clock_timestamp()) WHERE node_id = $1 RETURNING updated_at`,
+			n.NodeID, n.FencedIncarnation, rev, now)
+	case registryRelabel:
+		row = tx.QueryRowContext(ctx, `UPDATE `+s.nodesTable+` SET labels_json = $2, revision = $3,
+			updated_at = COALESCE($4::timestamptz, clock_timestamp()) WHERE node_id = $1 RETURNING updated_at`,
+			n.NodeID, labels, rev, now)
+	case registryRegister:
+		query := `INSERT INTO ` + s.nodesTable + ` (node_id, identity, address, origin, incarnation, labels_json, fenced_incarnation, revision, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE($9::timestamptz, clock_timestamp())) RETURNING updated_at`
+		if n.Revision != 0 {
+			query = `UPDATE ` + s.nodesTable + ` SET identity = $2, address = $3, origin = $4, incarnation = $5, labels_json = $6,
+				fenced_incarnation = $7, revision = $8, updated_at = COALESCE($9::timestamptz, clock_timestamp())
+				WHERE node_id = $1 RETURNING updated_at`
+		}
+		row = tx.QueryRowContext(ctx, query, n.NodeID, n.Identity, n.Address, origin, n.Incarnation, labels, n.FencedIncarnation, rev, now)
+	}
+	if err := row.Scan(&n.UpdatedAt); err != nil {
+		return RegisteredNode{}, err
+	}
+	n.UpdatedAt, n.Revision = n.UpdatedAt.UTC(), rev
+	return n, nil
+}
