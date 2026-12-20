@@ -571,7 +571,7 @@ func TestControllerHTTPSOwnerLifecycle(t *testing.T) {
 	if ri.Owner != ia.Owner || ri.StorageBindingID != ia.StorageBindingID || rid == id || restored["envdAccessToken"] == token {
 		t.Fatal("retained artifact lost owner, mount binding or token rotation")
 	}
-	f.request(f.public, "GET", "/files?path=proof", "", headers, 401)
+	f.request(f.public, "GET", "/files?path=proof", "", headers, 502)
 	f.request(f.public, "DELETE", "/v1/snapshots/"+sid, "", nil, 204)
 	f.request(f.public, "DELETE", "/sandboxes/"+rid, "", nil, 204)
 	f.request(f.public, "DELETE", "/sandboxes/"+bid, "", nil, 204)

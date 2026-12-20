@@ -13,45 +13,49 @@ import (
 
 const defaultMaxConcurrentGuestRequests = 64
 
-// Admission is node-wide, but idle connections must not follow a reused slot
-// address from one sandbox to another.
+// Admission is bounded per node and per sandbox. Idle connections must not
+// follow a reused slot address from one sandbox to another.
 type guestTransport struct {
 	*http.Transport
-	limit  int64
-	active atomic.Int64
+	limit      int64
+	perSandbox int
+	active     atomic.Int64
 
-	mu        sync.RWMutex
-	sandboxes map[string]*http.Transport
+	mu              sync.RWMutex
+	activeBySandbox map[string]int
+	sandboxes       map[string]*http.Transport
 }
 
 func newGuestTransport(limit int) *guestTransport {
 	if limit == 0 {
 		limit = defaultMaxConcurrentGuestRequests
 	}
+	perSandbox := limit
+	if limit > 1 {
+		perSandbox = max(16, limit/2)
+	}
 	return &guestTransport{
-		Transport: firecracker.NewSlotPeerHTTPTransport(),
-		limit:     int64(limit),
-		sandboxes: make(map[string]*http.Transport),
+		Transport:       firecracker.NewSlotPeerHTTPTransport(),
+		limit:           int64(limit),
+		perSandbox:      perSandbox,
+		activeBySandbox: make(map[string]int),
+		sandboxes:       make(map[string]*http.Transport),
 	}
 }
 
-func (t *guestTransport) transportFor(sandboxID string) *http.Transport {
+func (t *guestTransport) acquire(sandboxID string) *http.Transport {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.active.Load() >= t.limit || sandboxID != "" && t.activeBySandbox[sandboxID] >= t.perSandbox {
+		return nil
+	}
+	t.active.Add(1)
 	if sandboxID == "" {
 		return t.Transport
 	}
-	t.mu.RLock()
+	t.activeBySandbox[sandboxID]++
 	tr := t.sandboxes[sandboxID]
-	t.mu.RUnlock()
-	if tr != nil {
-		return tr
-	}
-
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if tr = t.sandboxes[sandboxID]; tr == nil {
-		if t.sandboxes == nil {
-			t.sandboxes = make(map[string]*http.Transport)
-		}
+	if tr == nil {
 		tr = t.Transport.Clone()
 		if tr.MaxIdleConnsPerHost <= 0 {
 			tr.MaxIdleConnsPerHost = 64
@@ -60,6 +64,18 @@ func (t *guestTransport) transportFor(sandboxID string) *http.Transport {
 		t.sandboxes[sandboxID] = tr
 	}
 	return tr
+}
+
+func (t *guestTransport) release(sandboxID string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if sandboxID != "" {
+		t.activeBySandbox[sandboxID]--
+		if t.activeBySandbox[sandboxID] == 0 {
+			delete(t.activeBySandbox, sandboxID)
+		}
+	}
+	t.active.Add(-1)
 }
 
 func (t *guestTransport) Evict(sandboxID string) {
@@ -100,38 +116,33 @@ func (t *guestTransport) RoundTripFor(sandboxID string, r *http.Request) (*http.
 		closeRefusedRequest(r)
 		return nil, err
 	}
-	for {
-		active := t.active.Load()
-		if active >= t.limit {
-			// RoundTripper may close the request body asynchronously. The front
-			// proxy prepares a connection-closing response, then settles its
-			// original input under a read deadline after copying the response.
-			closeRefusedRequest(r)
-			const message = "sandbox guest request capacity exhausted\n"
-			return &http.Response{
-				StatusCode: http.StatusServiceUnavailable,
-				Status:     "503 Service Unavailable",
-				Header: http.Header{
-					"Content-Type":   {"text/plain; charset=utf-8"},
-					"Cache-Control":  {"no-store"},
-					"Content-Length": {strconv.Itoa(len(message))},
-				},
-				Body:          io.NopCloser(strings.NewReader(message)),
-				ContentLength: int64(len(message)),
-				Request:       r,
-			}, nil
-		}
-		if t.active.CompareAndSwap(active, active+1) {
-			break
-		}
+	transport := t.acquire(sandboxID)
+	if transport == nil {
+		// RoundTripper may close the request body asynchronously. The front
+		// proxy prepares a connection-closing response, then settles its
+		// original input under a read deadline after copying the response.
+		closeRefusedRequest(r)
+		const message = "sandbox guest request capacity exhausted\n"
+		return &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Status:     "503 Service Unavailable",
+			Header: http.Header{
+				"Content-Type":   {"text/plain; charset=utf-8"},
+				"Cache-Control":  {"no-store"},
+				"Content-Length": {strconv.Itoa(len(message))},
+			},
+			Body:          io.NopCloser(strings.NewReader(message)),
+			ContentLength: int64(len(message)),
+			Request:       r,
+		}, nil
 	}
-	release := func() { t.active.Add(-1) }
+	release := func() { t.release(sandboxID) }
 	if err := r.Context().Err(); err != nil {
 		release()
 		closeRefusedRequest(r)
 		return nil, err
 	}
-	response, err := t.transportFor(sandboxID).RoundTrip(r)
+	response, err := transport.RoundTrip(r)
 	if err != nil {
 		release()
 		return nil, err

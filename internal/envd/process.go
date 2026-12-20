@@ -29,33 +29,46 @@ const (
 	postExitPipePollInterval = 25 * time.Millisecond
 	postExitPipeHardCap      = 5 * time.Second
 	maxSubscriberQueueEvents = 4096
+	maxSubscriberQueueBytes  = 4 << 20
 )
 
 type eventSubscriber struct {
-	mu     sync.Mutex
-	cond   *sync.Cond
-	queue  []ProcessEvent
-	closed bool
+	mu          sync.Mutex
+	cond        *sync.Cond
+	queue       []ProcessEvent
+	queuedBytes int
+	primary     bool
+	closed      bool
 }
 
-func newEventSubscriber() *eventSubscriber {
-	sub := &eventSubscriber{}
+func newEventSubscriber(primary bool) *eventSubscriber {
+	sub := &eventSubscriber{primary: primary}
 	sub.cond = sync.NewCond(&sub.mu)
 	return sub
 }
 
-func (s *eventSubscriber) Push(ev ProcessEvent) {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return
+func eventBytes(ev ProcessEvent) int {
+	if ev.Data == nil {
+		return 0
 	}
-	// Always retain terminal End events even under extreme backpressure.
-	if len(s.queue) < maxSubscriberQueueEvents || ev.End != nil {
+	return len(ev.Data.Stdout) + len(ev.Data.Stderr) + len(ev.Data.PTY)
+}
+
+func (s *eventSubscriber) Push(ev ProcessEvent) {
+	n := eventBytes(ev)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for !s.closed && ev.End == nil && (len(s.queue) >= maxSubscriberQueueEvents || s.queuedBytes+n > maxSubscriberQueueBytes) {
+		if !s.primary {
+			return
+		}
+		s.cond.Wait()
+	}
+	if !s.closed {
 		s.queue = append(s.queue, ev)
+		s.queuedBytes += n
 		s.cond.Signal()
 	}
-	s.mu.Unlock()
 }
 
 func (s *eventSubscriber) Close() {
@@ -84,6 +97,10 @@ func (s *eventSubscriber) Next(ctx context.Context) (ProcessEvent, bool, error) 
 		ev := s.queue[0]
 		s.queue[0] = ProcessEvent{}
 		s.queue = s.queue[1:]
+		s.queuedBytes -= eventBytes(ev)
+		if s.primary {
+			s.cond.Broadcast()
+		}
 		return ev, true, nil
 	}
 	if ctx.Err() != nil {
@@ -119,7 +136,7 @@ func (p *managedProcess) subscribe() (*eventSubscriber, *ProcessEndEvent) {
 	if p.finished {
 		return nil, p.endEvent
 	}
-	sub := newEventSubscriber()
+	sub := newEventSubscriber(false)
 	p.subscribers[sub] = struct{}{}
 	return sub, nil
 }
@@ -877,7 +894,7 @@ func (pm *processManager) startProcess(opts startProcessOpts) (*managedProcess, 
 		}
 	}
 
-	initialSub := newEventSubscriber()
+	initialSub := newEventSubscriber(true)
 	proc := &managedProcess{
 		pid:         pid,
 		tag:         tagCopy,

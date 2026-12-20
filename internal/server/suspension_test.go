@@ -366,8 +366,7 @@ func TestSuspensionHTTPOriginalIdentityStatesAndNonwakingConnect(t *testing.T) {
 			if len(rows) != 1 || rows[0]["sandboxID"] != id || rows[0]["state"] != state || rows[0]["envdAccessToken"] != nil || len(suspensionList(t, f, "?state=running")) != 0 || len(suspensionList(t, f, "")) != 1 {
 				t.Fatal("suspension list projection or filter lost state")
 			}
-			// Data-plane access to suspended sandboxes remains blocked with 409 until resumed.
-			f.request(f.public, "GET", "/files?path=suspension-retained", "", data, 409)
+			f.request(f.public, "GET", "/files?path=suspension-retained", "", data, 502)
 		}
 		op := []string{"resume-first", "resume-second", "resume-third"}[cycle]
 		for range 2 {

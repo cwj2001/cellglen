@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -33,6 +34,58 @@ func countSelfInotifyFDs(t *testing.T) int {
 		}
 	}
 	return count
+}
+
+func TestGetFilesRejectsNonRegularFiles(t *testing.T) {
+	srv, h, user := newTestServer(t)
+	root := t.TempDir()
+	initTestServer(t, h, testTokenA, user, root, nil)
+	fifo := filepath.Join(root, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+	client := ts.Client()
+	client.Timeout = 2 * time.Second
+	for _, path := range []string{fifo, "/dev/zero"} {
+		entry, err := srv.statEntry(path)
+		if err != nil || entry.Type != FileTypeUnspecified {
+			t.Fatalf("stat %s: entry=%+v err=%v", path, entry, err)
+		}
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/files?path="+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set(accessTokenHeader, testTokenA)
+		resp, err := client.Do(req)
+		if err != nil {
+			// Release a stuck FIFO open so the server can shut down on failure.
+			if f, openErr := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0); openErr == nil {
+				f.Close()
+			}
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("GET %s: status=%d, want 400", path, resp.StatusCode)
+		}
+	}
+}
+
+func TestGetFilesPermissionDenied(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read mode-000 files")
+	}
+	_, h, user := newTestServer(t)
+	root := t.TempDir()
+	initTestServer(t, h, testTokenA, user, root, nil)
+	if err := os.WriteFile(filepath.Join(root, "private"), nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if r := doReq(t, h, http.MethodGet, "/files?path=private", testTokenA, nil, nil); r.Code != http.StatusForbidden {
+		t.Fatalf("GET unreadable file: status=%d, want 403", r.Code)
+	}
 }
 
 func TestFilesystemLifecycleAndStatContract(t *testing.T) {

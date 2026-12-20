@@ -175,6 +175,7 @@ func runMaybeSudo(ctx context.Context, stdout, stderr io.Writer, useSudo bool, n
 
 func runCommand(ctx context.Context, stdout, stderr io.Writer, name string, args ...string) error {
 	c := exec.CommandContext(ctx, name, args...)
+	c.WaitDelay = 5 * time.Second
 	c.Stdout = stdout
 	c.Stderr = stderr
 	return c.Run()

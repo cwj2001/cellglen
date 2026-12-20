@@ -3,12 +3,8 @@ package nodeagent
 import (
 	"context"
 	"errors"
-	"net/http"
 	"testing"
 	"time"
-
-	"github.com/cwj2001/cellglen/internal/core"
-	"github.com/cwj2001/cellglen/internal/guestproxy"
 )
 
 func TestPolicyShrinkDrainAndExpiryRemainNodeOwned(t *testing.T) {
@@ -34,18 +30,7 @@ func TestPolicyShrinkDrainAndExpiryRemainNodeOwned(t *testing.T) {
 			return errors.As(err, &refusal) && refusal.Code == "expired"
 		}
 		if s == h.agent {
-			_, _, err := s.DataTarget(ctx, i.ID, i.AccessToken, core.EnvdPort)
-			var gateErr *guestproxy.Error
-			// The data gate uses HTTP dispositions, unlike Instance's command
-			// errors. It conceals removed sandboxes as invalid credentials.
-			if !errors.As(err, &gateErr) || (gateErr.Status != http.StatusGone && gateErr.Status != http.StatusUnauthorized) {
-				t.Fatalf("local expiry gate returned %v, want expired or removed", err)
-			}
-			if gateErr.Status == http.StatusUnauthorized {
-				if _, err := s.Instance(ctx, i.ID); !errors.Is(err, ErrNotFound) {
-					t.Fatalf("local expiry gate denied credentials before catalog removal: %v", err)
-				}
-			}
+			requireEnvdNotFound(t, s, i)
 		}
 		// The reaper removes the native guest before it commits catalog removal.
 		deadline := time.Now().Add(5 * time.Second)

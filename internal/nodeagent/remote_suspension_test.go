@@ -840,7 +840,7 @@ func TestRemoteSuspensionNaturalExpiryNeverCapturesOrPublishesNewBackup(t *testi
 				if _, err = s.(SuspensionService).Resume(ctx, original.ID, "too-late"); err == nil {
 					t.Fatal("natural expiry granted a new execution lifetime")
 				}
-				assertSuspensionDataDenied(t, s, original)
+				requireEnvdNotFound(t, s, original)
 			})
 		})
 	}

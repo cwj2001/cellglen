@@ -37,7 +37,7 @@ func (w wakeDataTarget) DataTarget(ctx context.Context, id, token string, guestP
 	}
 	var problem *guestproxy.Error
 	if !errors.As(err, &problem) || !(problem.Status == http.StatusConflict || problem.Status == http.StatusGone ||
-		problem.Status == http.StatusBadGateway && guestPort == core.EnvdPort && guestproxy.IsEnvdHealthProbe(ctx)) {
+		problem.Status == http.StatusBadGateway && guestPort == core.EnvdPort) {
 		return target, transport, err
 	}
 	woke, wakeErr := w.maybeWake(ctx, guestproxy.TargetSelection(ctx, id, token, guestPort), false)

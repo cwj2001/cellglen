@@ -46,17 +46,13 @@ func (s *Server) statEntry(absPath string) (*EntryInfo, error) {
 		}
 		if targetInfo, err := os.Stat(clean); err == nil {
 			effectiveInfo = targetInfo
-			if targetInfo.IsDir() {
-				fileType = FileTypeDirectory
-			} else {
-				fileType = FileTypeFile
-			}
 		} else {
 			fileType = FileTypeSymlink
 		}
-	} else if linfo.IsDir() {
+	}
+	if effectiveInfo.IsDir() {
 		fileType = FileTypeDirectory
-	} else {
+	} else if effectiveInfo.Mode().IsRegular() {
 		fileType = FileTypeFile
 	}
 
@@ -670,13 +666,18 @@ func (s *Server) handleGetFiles(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid path")
 		return
 	}
-	f, err := os.Open(resolved)
+	f, err := os.OpenFile(resolved, os.O_RDONLY|unix.O_NONBLOCK, 0)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		switch {
+		case errors.Is(err, os.ErrNotExist):
 			writeJSONError(w, http.StatusNotFound, "file does not exist")
-			return
+		case errors.Is(err, os.ErrPermission):
+			writeJSONError(w, http.StatusForbidden, "permission denied")
+		case errors.Is(err, syscall.ENXIO):
+			writeJSONError(w, http.StatusBadRequest, "path is not a regular file")
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "cannot open file")
 		}
-		writeJSONError(w, http.StatusInternalServerError, "cannot open file")
 		return
 	}
 	defer f.Close()
@@ -686,8 +687,8 @@ func (s *Server) handleGetFiles(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "cannot stat file")
 		return
 	}
-	if info.IsDir() {
-		writeJSONError(w, http.StatusBadRequest, "path is a directory")
+	if !info.Mode().IsRegular() {
+		writeJSONError(w, http.StatusBadRequest, "path is not a regular file")
 		return
 	}
 

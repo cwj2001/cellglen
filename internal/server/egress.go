@@ -23,7 +23,7 @@ func decodeEgressFields(fields map[string]json.RawMessage) (egress.Request, erro
 }
 
 func (r *createRequest) UnmarshalJSON(data []byte) error {
-	fields, err := createIntentObject(data, "templateID", "storageBindingID", "storageMode", "volumeMounts", "volumes", "tcpPorts", "metadata", "envVars", "timeout", "allow_internet_access", "network", "egress", "iam", "mcp", "autoPause", "autoPauseMemory", "autoResume", "nodeSelector")
+	fields, err := createIntentObject(data, "templateID", "storageBindingID", "storageMode", "volumeMounts", "volumes", "tcpPorts", "metadata", "envVars", "timeout", "allow_internet_access", "network", "egress", "secure", "iam", "mcp", "autoPause", "autoPauseMemory", "autoResume", "nodeSelector")
 	if err != nil {
 		return err
 	}

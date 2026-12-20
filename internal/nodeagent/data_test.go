@@ -21,6 +21,44 @@ import (
 	"time"
 )
 
+func TestDataDeadSandboxPorts(t *testing.T) {
+	j := newCacheJournal(t)
+	const tag = "aaaaaaa"
+	id, err := core.NewExecutionID(tag, false)
+	mustOK(t, err)
+	i := insertCacheBinding(t, j, id)
+	i.Ports = []core.PortMapping{{GuestPort: 8080, HostPort: 20101}, i.Ports[0]}
+	a := &Agent{cfg: Config{ID: i.Owner.NodeID}, journal: j, routeTag: tag}
+	for _, phase := range []string{"paused", "hibernated", "remote-hibernated", "removed", "ready"} {
+		if phase == "ready" {
+			i.ExpiresAt = time.Now().Add(-time.Second)
+		}
+		_, err := j.db.Exec("UPDATE bindings SET phase=?,payload=? WHERE id=?", phase, fixtureJSON(t, instanceWire(i)), i.ID)
+		mustOK(t, err)
+		for _, port := range []int{core.EnvdPort, 8080} {
+			_, _, err := a.DataTarget(t.Context(), i.ID, i.AccessToken, port)
+			var problem *guestproxy.Error
+			if !errors.As(err, &problem) {
+				t.Fatalf("%s port %d: expected a refusal, got %v", phase, port, err)
+			}
+			if port == core.EnvdPort {
+				if problem.Status != 502 || problem.Message != "sandbox was not found" {
+					t.Fatalf("%s: envd refusal = %+v", phase, *problem)
+				}
+			} else if problem.Status != 410 {
+				t.Fatalf("%s: application refusal = %+v", phase, *problem)
+			}
+		}
+	}
+	_, err = j.db.Exec("DELETE FROM bindings WHERE id=?", id)
+	mustOK(t, err)
+	_, _, err = a.DataTarget(t.Context(), id, i.AccessToken, core.EnvdPort)
+	var problem *guestproxy.Error
+	if !errors.As(err, &problem) || problem.Status != 502 || problem.Message != "sandbox was not found" {
+		t.Fatalf("collected sandbox: %v", err)
+	}
+}
+
 func TestLocalAndRemoteShareCurrentTokenPathAndStreamingGate(t *testing.T) {
 	for _, mode := range []string{"local", "remote"} {
 		t.Run(mode, func(t *testing.T) {

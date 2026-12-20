@@ -348,7 +348,7 @@ func TestServerSignedFileRoundTrips(t *testing.T) {
 	opts.Username = ""
 	hostRequest(t, f, "GET", sign(opts, false)+"&username=other", "", "", "", 401)
 	f.request(f.public, "DELETE", "/sandboxes/"+id, "", nil, 204)
-	hostRequest(t, f, "GET", download, "", "", "", 401)
+	hostRequest(t, f, "GET", download, "", "", "", 502)
 	if before != 16 || calls.Load() != before {
 		t.Fatalf("guest calls before/after refusals: %d/%d", before, calls.Load())
 	}
