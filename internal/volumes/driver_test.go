@@ -13,7 +13,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/minio/minio-go/v7"
 	"golang.org/x/sys/unix"
@@ -148,6 +150,81 @@ func TestLocalQuotaRecoveryAndFailure(t *testing.T) {
 	requireOK(t, restarted.Provision(ctx, b))
 }
 
+func TestLocalConcurrentProvision(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want error
+	}{
+		{"success", nil},
+		{"duplicate", ErrAlreadyExists},
+		{"shared-quota", ErrQuotaExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Only the first invocation blocks, without changing the live driver's config.
+			mkfs := filepath.Join(t.TempDir(), "mkfs")
+			requireOK(t, os.WriteFile(mkfs, []byte(`#!/bin/sh
+if mkdir "$0.ready" 2>/dev/null; then
+    while [ ! -e "$0.release" ]; do sleep 0.01; done
+fi
+`), 0700))
+			cfg := LocalDriverConfig{RootDir: filepath.Join(t.TempDir(), "local"), MaxTotalBytes: 2 * mib, MkfsBinary: mkfs}
+			d := localForTest(t, cfg)
+			slow, fast, extra := testImage(), testImage(), testImage()
+			fast.ID, extra.ID = "fast", "extra"
+			if tc.want == ErrAlreadyExists {
+				fast.ID = slow.ID
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			done := make(chan struct{})
+			var slowErr error
+			go func() {
+				defer close(done)
+				slowErr = d.Provision(ctx, slow)
+			}()
+			defer func() { cancel(); <-done }()
+			for {
+				if _, err := os.Stat(mkfs + ".ready"); err == nil {
+					break
+				}
+				select {
+				case <-done:
+					t.Fatalf("mkfs exited before signaling readiness: %v", slowErr)
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+
+			requireOK(t, d.Provision(ctx, fast))
+			requireError(t, d.Provision(ctx, extra), ErrQuotaExceeded)
+			switch tc.want {
+			case nil:
+				requireOK(t, d.Delete(ctx, fast))
+			case ErrQuotaExceeded:
+				// A second driver sees published volumes, not the first driver's reservation.
+				requireOK(t, localForTest(t, cfg).Provision(ctx, extra))
+			}
+			select {
+			case <-done:
+				t.Fatalf("slow provision returned before release: %v", slowErr)
+			default:
+			}
+			requireOK(t, os.WriteFile(mkfs+".release", nil, 0600))
+			<-done
+			requireError(t, slowErr, tc.want)
+			entries, err := os.ReadDir(d.volumes)
+			requireOK(t, err)
+			for _, entry := range entries {
+				if strings.HasPrefix(entry.Name(), ".create-") {
+					t.Fatalf("left staging directory %s", entry.Name())
+				}
+			}
+			if d.pending != 0 || d.allocated != int64(len(entries))*mib {
+				t.Fatalf("pending=%d allocated=%d volumes=%d", d.pending, d.allocated, len(entries))
+			}
+		})
+	}
+}
+
 func TestLocalConcurrentStageContention(t *testing.T) {
 	ctx := t.Context()
 	cfg := LocalDriverConfig{RootDir: filepath.Join(t.TempDir(), "local"), SkipFormat: true}
@@ -251,9 +328,11 @@ func TestHostPathProtection(t *testing.T) {
 // writes). The hook runs outside the mutex so it can publish a competing head.
 type recordingClient struct {
 	*MemoryObjectClient
-	mu        sync.Mutex
-	puts      []string
-	beforeCAS func()
+	mu             sync.Mutex
+	puts           []string
+	beforeCAS      func()
+	beforeChunkPut func(context.Context, string) error
+	beforeChunkGet func(context.Context, string) error
 }
 
 func (c *recordingClient) PutObject(ctx context.Context, key string, r io.Reader, size int64, opts PutOptions) (ObjectInfo, error) {
@@ -267,7 +346,21 @@ func (c *recordingClient) PutObject(ctx context.Context, key string, r io.Reader
 	if hook != nil {
 		hook()
 	}
+	if c.beforeChunkPut != nil && strings.Contains(key, "/chunks/") {
+		if err := c.beforeChunkPut(ctx, key); err != nil {
+			return ObjectInfo{}, err
+		}
+	}
 	return c.MemoryObjectClient.PutObject(ctx, key, r, size, opts)
+}
+
+func (c *recordingClient) GetObject(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error) {
+	if c.beforeChunkGet != nil && strings.Contains(key, "/chunks/") {
+		if err := c.beforeChunkGet(ctx, key); err != nil {
+			return nil, ObjectInfo{}, err
+		}
+	}
+	return c.MemoryObjectClient.GetObject(ctx, key)
 }
 
 func (c *recordingClient) counts() (all, chunks int) {
@@ -292,6 +385,87 @@ func readJSON[T any](t *testing.T, c ObjectClient, key string) T {
 }
 
 const testPrefix = "test/volumes/vol_test/"
+
+func TestObjectParallelChunks(t *testing.T) {
+	// A serial implementation cannot finish its first request before the deadline.
+	overlap := func() func(context.Context, string) error {
+		var calls atomic.Int32
+		second := make(chan struct{})
+		return func(ctx context.Context, _ string) error {
+			switch calls.Add(1) {
+			case 1:
+				select {
+				case <-second:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			case 2:
+				close(second)
+			}
+			return nil
+		}
+	}
+	c := &recordingClient{MemoryObjectClient: NewMemoryObjectClient(), beforeChunkGet: overlap()}
+	d := objectForTest(t, c)
+	v := testImage()
+	v.SizeMiB = 5
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	requireOK(t, d.Provision(ctx, v))
+	seed := stageImage(t, d, v, 1)
+	const block = 256 * 1024
+	want := make([]byte, v.SizeMiB*mib)
+	for i := 1; i < 19; i++ {
+		if i != 9 { // leading, interior, and trailing holes
+			want[i*block] = byte(i)
+		}
+	}
+	want[4*block] = want[3*block] // one duplicate among 17 nonzero chunks
+	requireOK(t, os.WriteFile(seed.HostPath, want, 0600))
+
+	// Let a competing writer win one conditional PUT between stat and upload.
+	wait := overlap()
+	raw := want[block : 2*block]
+	key := testPrefix + "chunks/" + shaHex(raw) + ".zst"
+	c.beforeChunkPut = func(ctx context.Context, k string) error {
+		if err := wait(ctx, k); err != nil || k != key {
+			return err
+		}
+		data := d.encoder.EncodeAll(raw, nil)
+		_, err := c.MemoryObjectClient.PutObject(ctx, k, bytes.NewReader(data), int64(len(data)), PutOptions{IfNoneMatch: "*"})
+		return err
+	}
+	requireOK(t, d.SyncAndRelease(ctx, seed))
+	if _, puts := c.counts(); puts != 16 {
+		t.Fatalf("got %d chunk PUTs, want 16", puts)
+	}
+	fresh, err := d.Stage(ctx, v, 2, t.TempDir())
+	requireOK(t, err)
+	defer fresh.Release()
+	got, err := os.ReadFile(fresh.HostPath)
+	requireOK(t, err)
+	if !bytes.Equal(got, want) || fresh.ImageSHA256 != shaHex(want) {
+		t.Fatalf("restored image or digest differs: %s", fresh.ImageSHA256)
+	}
+
+	// Failure in a later slot must cancel an earlier, blocked download.
+	first := make(chan struct{})
+	c.beforeChunkGet = func(ctx context.Context, key string) error {
+		switch key {
+		case fresh.stage.base.Chunks[0].BlobKey:
+			close(first)
+			<-ctx.Done()
+			return ctx.Err()
+		case fresh.stage.base.Chunks[1].BlobKey:
+			<-first
+			return ErrNotFound
+		}
+		return nil
+	}
+	_, err = d.Stage(ctx, v, 3, t.TempDir())
+	requireError(t, err, ErrCorrupt)
+	requireOK(t, ctx.Err())
+}
 
 func TestObjectSparseDeltaAndDeletion(t *testing.T) {
 	ctx := t.Context()
@@ -443,10 +617,10 @@ func TestObjectSameFenceLostUpdate(t *testing.T) {
 }
 
 func TestObjectCorruption(t *testing.T) {
-	for _, kind := range []string{"blob", "manifest", "image-hash"} {
+	for _, kind := range []string{"blob", "manifest", "image-hash", "order", "bounds", "digest", "key", "raw-size", "compressed-size"} {
 		t.Run(kind, func(t *testing.T) {
 			ctx := t.Context()
-			c := NewMemoryObjectClient()
+			c := &recordingClient{MemoryObjectClient: NewMemoryObjectClient()}
 			d := objectForTest(t, c)
 			v := testImage()
 			requireOK(t, d.Provision(ctx, v))
@@ -465,9 +639,34 @@ func TestObjectCorruption(t *testing.T) {
 				put(m.Chunks[0].BlobKey, make([]byte, m.Chunks[0].CompressedBytes))
 			case "manifest":
 				put(head.ManifestKey, []byte(`{"version":1}`))
-			case "image-hash":
-				// Give the manifest a valid digest but omit nonzero data.
-				m.Chunks = nil
+			default:
+				// Give the malformed manifest a valid digest.
+				if kind == "image-hash" {
+					m.Chunks = nil
+				} else {
+					bad := m.Chunks[0]
+					bad.Index = 1
+					switch kind {
+					case "order":
+						bad.Index = 0
+					case "bounds":
+						bad.Index = m.SizeBytes / m.ChunkSize
+					case "digest":
+						bad.RawSHA256 = "short"
+						bad.BlobKey = testPrefix + "chunks/short.zst"
+					case "key":
+						bad.BlobKey = testPrefix + "head.json"
+					case "raw-size":
+						bad.RawBytes--
+					case "compressed-size":
+						bad.CompressedBytes = bad.RawBytes*2 + 1025
+					}
+					m.Chunks = append(m.Chunks, bad)
+					c.beforeChunkGet = func(context.Context, string) error {
+						t.Error("fetched a chunk before validating the entire manifest")
+						return ErrCorrupt
+					}
+				}
 				data, err := json.Marshal(m)
 				requireOK(t, err)
 				head.ManifestSHA256 = put(head.ManifestKey, data).ETag

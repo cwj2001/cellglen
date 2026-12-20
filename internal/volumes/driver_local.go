@@ -27,6 +27,7 @@ type LocalDriver struct {
 	volumes   string
 	mu        sync.Mutex
 	allocated int64
+	pending   int64
 }
 
 var _ Driver = (*LocalDriver)(nil)
@@ -82,6 +83,10 @@ func NewLocalDriver(cfg LocalDriverConfig) (*LocalDriver, error) {
 }
 
 func (d *LocalDriver) scanQuota(parent *os.File) error {
+	// Provision scans the same pinned directory at reservation and publication.
+	if _, err := parent.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
 	entries, err := parent.ReadDir(-1)
 	if err != nil {
 		return err
@@ -108,17 +113,14 @@ func (d *LocalDriver) scanQuota(parent *os.File) error {
 
 // The directory flock also serializes quota decisions by independent driver
 // instances. Refresh before a bounded reservation to account for their writes.
-func (d *LocalDriver) withQuota(ctx context.Context, fn func(parent *os.File) error) error {
+func (d *LocalDriver) withQuota(ctx context.Context, parent *os.File, fn func() error) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	parent, err := openHostDir(d.volumes, false)
-	if err != nil {
+	fd := int(parent.Fd())
+	if err := unix.Flock(fd, unix.LOCK_EX); err != nil {
 		return err
 	}
-	defer parent.Close()
-	if err := unix.Flock(int(parent.Fd()), unix.LOCK_EX); err != nil {
-		return err
-	}
+	defer unix.Flock(fd, unix.LOCK_UN)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -127,7 +129,7 @@ func (d *LocalDriver) withQuota(ctx context.Context, fn func(parent *os.File) er
 			return err
 		}
 	}
-	return fn(parent)
+	return fn()
 }
 
 func readMeta(dir *os.File, id string) (localMeta, error) {
@@ -211,68 +213,105 @@ func removeVolumeDir(parent, dir *os.File, name string) error {
 	return parent.Sync()
 }
 
-func (d *LocalDriver) Provision(ctx context.Context, v Volume) error {
+func (d *LocalDriver) Provision(ctx context.Context, v Volume) (err error) {
 	size, err := imageSize(v)
 	if err != nil {
 		return err
 	}
-	return d.withQuota(ctx, func(parent *os.File) (err error) {
-		fd := int(parent.Fd())
+	parent, err := openHostDir(d.volumes, false)
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	fd := int(parent.Fd())
+	check := func(used int64) error {
 		var st unix.Stat_t
 		if err := unix.Fstatat(fd, v.ID, &st, unix.AT_SYMLINK_NOFOLLOW); err == nil {
 			return ErrAlreadyExists
 		} else if !errors.Is(err, unix.ENOENT) {
 			return err
 		}
-		if limit := d.cfg.MaxTotalBytes; limit > 0 && size > limit-d.allocated {
+		if limit := d.cfg.MaxTotalBytes; limit > 0 && size > limit-used {
 			return ErrQuotaExceeded
 		}
-		name := ".create-" + rand.Text()
+		return nil
+	}
+
+	name := ".create-" + rand.Text()
+	var dir *os.File
+	err = d.withQuota(ctx, parent, func() error {
+		if err := check(d.allocated + d.pending); err != nil {
+			return err
+		}
 		if err := unix.Mkdirat(fd, name, 0700); err != nil {
 			return err
 		}
-		dir, err := openDirAt(parent, name, false)
+		dir, err = openDirAt(parent, name, false)
 		if err != nil {
-			unix.Unlinkat(fd, name, unix.AT_REMOVEDIR)
-			return err
+			return errors.Join(err, unix.Unlinkat(fd, name, unix.AT_REMOVEDIR))
 		}
-		defer dir.Close()
-		d.allocated += size
-		defer func() {
-			if err != nil {
-				d.allocated -= size
-				err = errors.Join(err, removeVolumeDir(parent, dir, name))
-			}
-		}()
-		lock, err := openRegular(dir, "volume.lock", os.O_RDWR|os.O_CREATE|os.O_EXCL)
-		if err != nil {
-			return err
+		d.pending += size
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	reserved := true
+	defer func() {
+		if reserved {
+			d.mu.Lock()
+			d.pending -= size
+			d.mu.Unlock()
 		}
-		lock.Close()
-		f, err := tempFile(dir)
-		if err != nil {
-			return err
+		if err != nil && name != "" {
+			err = errors.Join(err, removeVolumeDir(parent, dir, name))
 		}
-		defer f.Close()
-		if err := formatImage(ctx, f, size, d.cfg.SkipFormat, d.cfg.MkfsBinary); err != nil {
-			return err
-		}
-		hash, err := walkImage(ctx, f, size, mib, nil)
-		if err != nil {
-			return err
-		}
-		if err := publishFile(dir, f, "image.ext4"); err != nil {
-			return err
-		}
-		meta := localMeta{VolumeID: v.ID, SizeBytes: size, Filesystem: FilesystemExt4, Generation: 1, ImageSHA256: hash, UpdatedAt: time.Now().UTC()}
-		if err := writeMeta(dir, "meta.json", meta); err != nil {
+	}()
+
+	// Only this call can see the staged image. No quota locks during mkfs or sync.
+	lock, err := openRegular(dir, "volume.lock", os.O_RDWR|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		return err
+	}
+	lock.Close()
+	f, err := tempFile(dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := formatImage(ctx, f, size, d.cfg.SkipFormat, d.cfg.MkfsBinary); err != nil {
+		return err
+	}
+	hash, err := walkImage(ctx, f, size, mib, nil)
+	if err != nil {
+		return err
+	}
+	if err := publishFile(dir, f, "image.ext4"); err != nil {
+		return err
+	}
+	meta := localMeta{VolumeID: v.ID, SizeBytes: size, Filesystem: FilesystemExt4, Generation: 1, ImageSHA256: hash, UpdatedAt: time.Now().UTC()}
+	if err := writeMeta(dir, "meta.json", meta); err != nil {
+		return err
+	}
+
+	return d.withQuota(ctx, parent, func() error {
+		d.pending -= size
+		reserved = false
+		if err := check(d.allocated); err != nil {
 			return err
 		}
 		if err := unix.Renameat(fd, name, fd, v.ID); err != nil {
 			return err
 		}
-		name = v.ID
-		return parent.Sync()
+		name = ""
+		d.allocated += size
+		if err := parent.Sync(); err != nil {
+			// Roll back the visible name before unlocking, not in the staging cleanup.
+			d.allocated -= size
+			return errors.Join(err, removeVolumeDir(parent, dir, v.ID))
+		}
+		return nil
 	})
 }
 
@@ -466,7 +505,12 @@ func (d *LocalDriver) Delete(ctx context.Context, v Volume) error {
 	if err := ValidateVolumeID(v.ID); err != nil {
 		return err
 	}
-	return d.withQuota(ctx, func(parent *os.File) error {
+	parent, err := openHostDir(d.volumes, false)
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	return d.withQuota(ctx, parent, func() error {
 		err := d.locked(ctx, v.ID, func(dir *os.File, m localMeta) error {
 			if err := removeVolumeDir(parent, dir, v.ID); err != nil {
 				return err

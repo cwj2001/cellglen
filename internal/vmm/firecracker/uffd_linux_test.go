@@ -564,6 +564,18 @@ func TestUFFDOverlayPageIn(t *testing.T) {
 	if !bytes.Equal(buf, want[17:]) {
 		t.Fatal("cross-extent read lost overlay bytes")
 	}
+	clear(buf)
+	if ok, err := b.TryReadAt(buf, 17); !ok || err != nil || !bytes.Equal(buf, want[17:]) {
+		t.Fatalf("inline overlay read: ok=%t err=%v", ok, err)
+	}
+	slow, err := NewOverlayUFFDBacking(struct{ UFFDBacking }{base}, extents, false)
+	uffdMust(t, err)
+	if ok, err := slow.TryReadAt(buf[:p], int64(2*p)); !ok || err != nil || !bytes.Equal(buf[:p], changed[:p]) {
+		t.Fatalf("inline borrowed extent: ok=%t err=%v", ok, err)
+	}
+	if ok, err := slow.TryReadAt(buf[:3*p], int64(2*p)); ok || err != nil {
+		t.Fatalf("slow base served inline: ok=%t err=%v", ok, err)
+	}
 	if n, zero, err := b.PlanBatch(0, int64(8*p), int64(4*p)); n != int64(4*p) || zero || err != nil {
 		t.Fatalf("huge page straddling overlay: %d, %t, %v", n, zero, err)
 	}
@@ -627,6 +639,62 @@ func TestUFFDPrefetchAndInvalidation(t *testing.T) {
 	uffdMust(t, err)
 	if len(calls) != 11 || stats.PagesZeroed != 158 || stats.Faults != 11 {
 		t.Fatalf("multi-read invalidate: %d calls, %+v", len(calls), stats)
+	}
+}
+
+func TestUFFDRemovedPages(t *testing.T) {
+	p := uint64(os.Getpagesize())
+	mem := uffdFile(t, 3, map[int]byte{0: 1, 1: 2, 2: 3})
+	remove := uffdMsg{event: UFFD_EVENT_REMOVE, arg: [3]uint64{uffdTestAddr + p, uffdTestAddr + 3*p}}
+	unmap := uffdMsg{event: UFFD_EVENT_UNMAP, arg: [3]uint64{uffdTestAddr + 2*p, uffdTestAddr + 3*p}}
+	calls, _, err := uffdRun(t, uffdOpen(t, mem), nil, []uffdMsg{
+		uffdFault(1), remove, uffdFault(0), uffdFault(1), unmap, uffdFault(2),
+	}, nil)
+	uffdMust(t, err)
+	uffdExpectCalls(t, calls, "copy:1+2", "copy:0+1", "zero:1+2", "copy:2+1")
+	if calls[0].data[0] != 2 || calls[1].data[0] != 1 || calls[3].data[0] != 3 {
+		t.Fatal("wrong backing bytes before REMOVE or after UNMAP")
+	}
+
+	// A previously resident page disappeared while WAKE was stalled.
+	calls, _, err = uffdRun(t, uffdOpen(t, mem), nil, []uffdMsg{uffdFault(2), uffdFault(2), remove},
+		[]uffdResult{{int64(p), nil}, {0, unix.EAGAIN}})
+	uffdMust(t, err)
+	uffdExpectCalls(t, calls, "copy:2+1", "wake:2+1", "zero:2+1")
+
+	for _, errno := range []error{unix.EINVAL, unix.ENOTSUP} {
+		calls, _, err = uffdRun(t, uffdOpen(t, mem), nil, []uffdMsg{uffdFault(2), remove, uffdFault(2)},
+			[]uffdResult{{int64(p), nil}, {0, errno}})
+		uffdMust(t, err)
+		uffdExpectCalls(t, calls, "copy:2+1", "zero:2+1", "copy:2+1")
+		if !isAllZero(calls[2].data) {
+			t.Fatalf("ZEROPAGE %v fallback copied stale data", errno)
+		}
+	}
+	calls, _, err = uffdRun(t, uffdOpen(t, mem), nil, []uffdMsg{remove, uffdFault(2)},
+		[]uffdResult{{0, unix.EINVAL}, {0, unix.EINVAL}})
+	uffdExpectCalls(t, calls, "zero:2+1", "copy:2+1")
+	if !errors.Is(err, unix.EINVAL) {
+		t.Fatalf("lost COPY error: %v", err)
+	}
+}
+
+func TestUFFDRemovedRanges(t *testing.T) {
+	p := uint64(os.Getpagesize())
+	h := uffdStartTest(t, filepath.Join(t.TempDir(), "uffd.sock"), uffdOpen(t, uffdFile(t, 69, nil)))
+	// Guest offsets run in the opposite order to the host mappings.
+	peer := uffdAttach(t, h, UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: 3 * p, Offset: 66 * p},
+		UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr + 5*p, Size: 66 * p})
+	uffdSendEvents(t, peer,
+		uffdMsg{event: UFFD_EVENT_REMOVE, arg: [3]uint64{uffdTestAddr, uffdTestAddr + 71*p}},
+		uffdMsg{event: UFFD_EVENT_UNMAP, arg: [3]uint64{uffdTestAddr + 6*p, uffdTestAddr + 7*p}})
+	uffdMust(t, unix.Close(peer))
+	_ = h.RemovedRanges()
+	uffdWait(t, h.Done())
+	uffdMust(t, h.Err())
+	want := []OverlayRange{{0, int64(p)}, {int64(2 * p), int64(67 * p)}}
+	if got := h.RemovedRanges(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("removed ranges %v, want %v", got, want)
 	}
 }
 
@@ -1067,6 +1135,144 @@ func TestUFFDSharedPollers(t *testing.T) {
 	uffdCheckResources(t, 0, before, goroutines)
 }
 
+type uffdBlockingBacking struct {
+	UFFDBacking
+	started, canceled, release chan struct{}
+}
+
+func (b *uffdBlockingBacking) ReadAt(dst []byte, off int64) error {
+	close(b.started)
+	select {
+	case <-b.canceled:
+		<-b.release // cancellation need not finish the read synchronously
+		return os.ErrClosed
+	case <-b.release:
+		return b.UFFDBacking.ReadAt(dst, off)
+	}
+}
+
+func (b *uffdBlockingBacking) CancelReads() { close(b.canceled) }
+
+func TestUFFDSharedShardSlowRead(t *testing.T) {
+	mem := uffdFile(t, 1, map[int]byte{0: 0x5a})
+	before, goroutines := uffdFDCount(t), runtime.NumGoroutine()
+	start := func(b UFFDBacking, opts ...UFFDOption) *UFFDHandler {
+		return uffdStartTest(t, filepath.Join(t.TempDir(), "uffd.sock"), b, opts...)
+	}
+	base := uffdOpen(t, mem)
+	blocked := &uffdBlockingBacking{base, make(chan struct{}), make(chan struct{}), make(chan struct{}, 1)}
+	defer close(blocked.release)
+	a := start(blocked)
+	mapping := UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: uint64(base.Size())}
+	peer := uffdAttach(t, a, mapping)
+	uffdSendEvents(t, peer, uffdFault(0))
+	uffdWait(t, blocked.started)
+	sibling := func(b UFFDBacking, opts ...UFFDOption) *UFFDHandler {
+		uffdNextID.Add(uint64(len(uffdPollerPool) - 1))
+		h := start(b, opts...)
+		if h.poller != a.poller {
+			t.Fatal("sibling assigned to a different poller")
+		}
+		return h
+	}
+	for _, fast := range []bool{true, false} {
+		var b UFFDBacking = uffdOpen(t, mem)
+		if !fast {
+			b = struct{ UFFDBacking }{b}
+		}
+		ops := &uffdRecorder{}
+		h := sibling(b, withUFFDOps(ops))
+		fd := uffdAttach(t, h, mapping)
+		uffdSendEvents(t, fd, uffdFault(0))
+		uffdMust(t, unix.Close(fd))
+		uffdWait(t, h.Done())
+		uffdMust(t, h.Close())
+		uffdExpectCalls(t, ops.calls, "copy:0+1")
+		if ops.calls[0].data[0] != 0x5a {
+			t.Fatal("wrong sibling page")
+		}
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- a.Close() }()
+	uffdWait(t, blocked.canceled)
+	// Even after the last session detaches, a new generation must run
+	// before the old worker returns and closes its backing.
+	short := sibling(uffdOpen(t, mem), WithUFFDHandshakeTimeout(50*time.Millisecond))
+	uffdWait(t, short.Done())
+	if !errors.Is(short.Err(), os.ErrDeadlineExceeded) {
+		t.Fatalf("lost sibling deadline: %v", short.Err())
+	}
+	if _, err := os.Lstat(a.SocketPath()); !os.IsNotExist(err) {
+		t.Fatalf("blocked reader retained socket: %v", err)
+	}
+	if _, err := base.file.Stat(); err != nil {
+		t.Fatalf("backing closed during ReadAt: %v", err)
+	}
+	select {
+	case <-a.Done():
+		t.Fatal("published done before ReadAt returned")
+	default:
+	}
+	blocked.release <- struct{}{}
+	uffdWait(t, a.Done())
+	uffdMust(t, <-closed)
+	if _, err := base.file.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("backing not closed before Done: %v", err)
+	}
+	uffdMust(t, unix.Close(peer))
+	uffdCheckResources(t, 0, before, goroutines)
+}
+
+func TestUFFDAsyncInvalidationAndHUP(t *testing.T) {
+	p := uint64(os.Getpagesize())
+	mem := uffdFile(t, 4, map[int]byte{0: 1, 1: 2, 2: 3, 3: 4})
+	for _, tc := range []struct {
+		kind byte
+		page uint64
+		want []string
+	}{
+		{UFFD_EVENT_REMOVE, 0, []string{"zero:0+1", "copy:2+2"}},
+		{UFFD_EVENT_REMOVE, 1, []string{"copy:0+1", "copy:2+2"}},
+		{UFFD_EVENT_UNMAP, 0, []string{"copy:2+2"}},
+		{UFFD_EVENT_UNMAP, 1, []string{"copy:0+1", "copy:2+2"}},
+	} {
+		start := uffdTestAddr + tc.page*p
+		events := []uffdMsg{uffdFault(0), uffdFault(2), {event: tc.kind, arg: [3]uint64{start, start + p}}}
+		calls, _, err := uffdRun(t, struct{ UFFDBacking }{uffdOpen(t, mem)}, nil, events, nil)
+		uffdMust(t, err)
+		uffdExpectCalls(t, calls, tc.want...)
+	}
+	// Queue more than the pending limit, then close with the read still
+	// blocked. The poller must consume REMOVE before the worker returns.
+	blocked := &uffdBlockingBacking{uffdOpen(t, mem), make(chan struct{}), make(chan struct{}), make(chan struct{}, 1)}
+	defer close(blocked.release)
+	ops := &uffdRecorder{}
+	h := uffdStartTest(t, filepath.Join(t.TempDir(), "uffd.sock"), blocked, withUFFDOps(ops))
+	peer := uffdAttach(t, h, UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: 4 * p})
+	uffdSendEvents(t, peer, uffdFault(0))
+	uffdWait(t, blocked.started)
+	events := make([]uffdMsg, 300)
+	for i := range events {
+		events[i] = uffdFault(0)
+	}
+	events[240] = uffdMsg{event: UFFD_EVENT_REMOVE, arg: [3]uint64{uffdTestAddr, uffdTestAddr + p}}
+	uffdSendEvents(t, peer, events...)
+	uffdMust(t, unix.Close(peer))
+	deadline := time.Now().Add(3 * time.Second)
+	for len(h.RemovedRanges()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("did not drain REMOVE during ReadAt")
+		}
+		runtime.Gosched()
+	}
+	blocked.release <- struct{}{}
+	uffdWait(t, h.Done())
+	uffdMust(t, h.Err())
+	if len(ops.calls) != len(events) || h.Stats().PagesZeroed != 1 || ops.calls[0].kind != "zero" || ops.calls[len(events)-1].kind != "wake" {
+		t.Fatalf("faults lost before EOF: calls=%d stats=%+v", len(ops.calls), h.Stats())
+	}
+}
+
 func TestUFFDSharedShardRetryAndDeadline(t *testing.T) {
 	mem := uffdFile(t, 1, nil)
 	start := func(opts ...UFFDOption) *UFFDHandler {
@@ -1098,7 +1304,7 @@ func TestUFFDSharedShardRetryAndDeadline(t *testing.T) {
 }
 
 func TestUFFDPidFDExit(t *testing.T) {
-	mem := uffdFile(t, 1, nil)
+	mem := uffdFile(t, 1, map[int]byte{0: 1})
 	before, goroutines := uffdFDCount(t), runtime.NumGoroutine()
 	cmd := exec.Command("cat")
 	stdin, err := cmd.StdinPipe()
@@ -1112,10 +1318,16 @@ func TestUFFDPidFDExit(t *testing.T) {
 	}()
 	pidfd, err := unix.PidfdOpen(cmd.Process.Pid, 0)
 	uffdMust(t, err)
-	h := uffdStartTest(t, filepath.Join(t.TempDir(), "uffd.sock"), uffdOpen(t, mem), WithUFFDPidFD(pidfd))
+	blocked := &uffdBlockingBacking{uffdOpen(t, mem), make(chan struct{}), make(chan struct{}), make(chan struct{}, 1)}
+	defer close(blocked.release)
+	h := uffdStartTest(t, filepath.Join(t.TempDir(), "uffd.sock"), blocked, WithUFFDPidFD(pidfd))
 	peer := uffdAttach(t, h, UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: uint64(os.Getpagesize())})
+	uffdSendEvents(t, peer, uffdFault(0))
+	uffdWait(t, blocked.started)
 	uffdMust(t, stdin.Close())
-	uffdWait(t, h.done) // pidfd readable before wait; UFFD peer still open
+	uffdWait(t, blocked.canceled) // pidfd readable before wait; UFFD peer still open
+	blocked.release <- struct{}{}
+	uffdWait(t, h.done)
 	uffdMust(t, cmd.Wait())
 	uffdMust(t, h.Close())
 	uffdMust(t, unix.Close(pidfd)) // the original is still ours

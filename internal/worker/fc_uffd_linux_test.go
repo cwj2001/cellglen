@@ -492,6 +492,26 @@ func TestFCUFFDLegacyFCSDF1CustodyAndFileRestore(t *testing.T) {
 	fcAssertImage(t, filepath.Join(vm, fcParentMemName), wire, 0600)
 }
 
+func TestFCUFFDChunkTryReadAt(t *testing.T) {
+	base, path, p, want := fcTestChunkWire(t)
+	for _, shared := range []*SharedChunkCache{nil, NewSharedChunkCache(1 << 20)} {
+		b := fcOpenTestChunks(t, base, path, p, fcChunkTestSize, withChunkPrefetchBudget(0), withSharedChunkCache(shared))
+		buf := make([]byte, len(want))
+		if ok, err := b.TryReadAt(buf, 0); ok || err != nil || b.Stats().FaultCount != 0 {
+			t.Fatalf("cold read not deferred: ok=%t err=%v stats=%+v", ok, err, b.Stats())
+		}
+		const off = 2 * fcDiffChunkSize
+		if ok, err := b.TryReadAt(buf[off:3*fcDiffChunkSize], off); !ok || err != nil || !bytes.Equal(buf[off:3*fcDiffChunkSize], want[off:3*fcDiffChunkSize]) {
+			t.Fatalf("zero/base spans: ok=%t err=%v", ok, err)
+		}
+		fcMust(t, b.ReadAt(buf, 0))
+		clear(buf)
+		if ok, err := b.TryReadAt(buf, 0); !ok || err != nil || !bytes.Equal(buf, want) || b.Stats().FaultCount != 3 {
+			t.Fatalf("resident read: ok=%t err=%v stats=%+v", ok, err, b.Stats())
+		}
+	}
+}
+
 func TestFCUFFDChunkWindows(t *testing.T) {
 	const chunk, page = 64 << 10, fcSparsePageSize
 	base, path, p, want := fcTestChunkWire(t)
