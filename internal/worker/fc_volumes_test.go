@@ -8,13 +8,31 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/cwj2001/cellglen/internal/volumes"
 )
+
+func TestNewFirecrackerMountsGuestVolumesByDefault(t *testing.T) {
+	c, _ := fcTemplateFixture(t, 1)
+	c.Helper = "/opt/vmm-helper"
+	// The real helper config must be owned by root.
+	load := loadFCJailConfig
+	t.Cleanup(func() { loadFCJailConfig = load })
+	loadFCJailConfig = func(string) (firecracker.JailConfig, error) {
+		return firecracker.JailConfig{Home: c.Home, Firecracker: c.Firecracker, Kernel: c.Kernel, NodeUID: os.Getuid(), StateDir: c.Home, Slots: 1}, nil
+	}
+	f, err := NewFirecracker(c, &NodeResources{})
+	fcMust(t, err)
+	if !f.mountGuestVolumes {
+		t.Fatal("NewFirecracker left guest volume mounting disabled")
+	}
+}
 
 type fcVolumeRestoreDriver struct {
 	fcDriver

@@ -42,6 +42,8 @@ func (d fcDriverAdapter) KillSlot(ctx context.Context, id string, slot int) erro
 	return d.Driver.KillSlot(ctx, id, slot)
 }
 
+var loadFCJailConfig = firecracker.LoadJailConfig
+
 // NewFirecracker opens one or more operator-built pristine templates. The drive
 // path in each snapshot is the constant jail path, so templates are independent
 // of Home.
@@ -52,7 +54,7 @@ func NewFirecracker(c Config, resources *NodeResources) (*Firecracker, error) {
 	if resources == nil {
 		return nil, errors.New("worker requires the shared node resource authority")
 	}
-	jail, e := firecracker.LoadJailConfig(firecracker.JailConfigPath)
+	jail, e := loadFCJailConfig(firecracker.JailConfigPath)
 	if e != nil {
 		return nil, e
 	}
@@ -83,7 +85,8 @@ func NewFirecracker(c Config, resources *NodeResources) (*Firecracker, error) {
 	tr.DisableCompression = true
 	tr.DisableKeepAlives = true
 	w := &Worker{config: c, resources: resources, client: &http.Client{Transport: tr, Timeout: time.Duration(c.OperationTimeoutSeconds) * time.Second}}
-	f := &Firecracker{w: w, balloon: balloon, maxSlots: jail.Slots, driver: fcDriverAdapter{&firecracker.Driver{Root: c.Home, Helper: c.Helper, DiskLimits: limits}}}
+	f := &Firecracker{w: w, balloon: balloon, maxSlots: jail.Slots, mountGuestVolumes: true,
+		driver: fcDriverAdapter{&firecracker.Driver{Root: c.Home, Helper: c.Helper, DiskLimits: limits}}}
 	w.guestAddr = f.directPeerEndpoint
 	if len(c.Templates) == 0 {
 		f.template = loaded[0].cacheDir
