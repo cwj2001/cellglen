@@ -763,7 +763,7 @@ type uffdSession struct {
 	regions  []uffdRegion
 	scratch  []byte
 	messages [16]uffdMsg
-	pending  []uffdMsg
+	pending  []uffdPendingFault
 	retry    uffdRetry
 }
 
@@ -931,7 +931,7 @@ func (p *uffdPoller) run() {
 			continue
 		}
 		if len(p.retries) != 0 {
-			ms = 0 // service other VMs between attempts, even on persistent EAGAIN
+			ms = 1 // wake on new input, but don't spin on persistent EAGAIN
 		}
 		n, err := unix.EpollWait(p.epollFD, events[:], ms)
 		if err == unix.EINTR {
@@ -978,8 +978,8 @@ func (p *uffdPoller) run() {
 				err = errUFFDStopped
 			case l.phase != uffdPhaseServing && time.Until(l.deadline) <= 0:
 				err = l.stopReason()
-			case l.retry.length != 0:
-				continue // resume the pending batch below before reading more
+			case l.hasPending():
+				continue // drain input and retry once below
 			default:
 				err = l.handle(event.Events, mapping[:])
 			}
@@ -1117,8 +1117,12 @@ func (l *uffdSession) receiveMappings(buf []byte) error {
 	return nil
 }
 
-// Suspend an ioctl with no progress rather than spinning on one VM. Keep
-// its exact suffix and the rest of this read in order until it completes.
+type uffdPendingFault struct {
+	addr    uint64
+	removed bool
+}
+
+// Keep the exact unfilled suffix and its scratch buffer across poller turns.
 type uffdRetry struct {
 	region       *uffdRegion // nil for WAKE
 	idx, addr    uint64
@@ -1126,10 +1130,100 @@ type uffdRetry struct {
 	zero         bool
 }
 
+func (l *uffdSession) hasPending() bool { return l.retry.length != 0 || len(l.pending) != 0 }
+
 func (l *uffdSession) drain() error {
 	if l.closing.Load() {
 		return errUFFDStopped
 	}
+	// Balloon inflation can hold mmap_changing until we read REMOVE. Drain
+	// one batch per turn, deferring faults without overwriting a stalled COPY.
+	buf := unsafe.Slice((*byte)(unsafe.Pointer(&l.messages[0])), unsafe.Sizeof(l.messages))
+	n, err := unix.Read(l.fd, buf)
+	if err == unix.EINTR {
+		return errUFFDRetry
+	}
+	if err == unix.EAGAIN || err == nil && n == 0 && l.hasPending() {
+		return l.resumeFaults()
+	}
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return errUFFDStopped
+	}
+	const msgSize = int(unsafe.Sizeof(uffdMsg{}))
+	if n%msgSize != 0 {
+		return errors.New("short UFFD event")
+	}
+	for _, msg := range l.messages[:n/msgSize] {
+		if l.closing.Load() {
+			return errUFFDStopped
+		}
+		switch msg.event {
+		case UFFD_EVENT_PAGEFAULT:
+			l.stats.faults.Add(1)
+			addr := msg.pagefaultAddress()
+			if l.hasPending() {
+				l.pending = append(l.pending, uffdPendingFault{addr: addr})
+			} else if err := l.fault(addr, false); err != nil && err != errUFFDRetry {
+				if l.closing.Load() {
+					return errUFFDStopped
+				}
+				return err
+			}
+		case UFFD_EVENT_REMOVE, UFFD_EVENT_UNMAP:
+			l.invalidate(msg)
+		default:
+			return fmt.Errorf("unsupported UFFD event %#x", msg.event)
+		}
+	}
+	if l.hasPending() {
+		return errUFFDRetry
+	}
+	return nil
+}
+
+func (l *uffdSession) invalidate(msg uffdMsg) {
+	start, end := msg.removeRange()
+	for i := range l.regions {
+		l.regions[i].invalidate(start, end)
+	}
+	// UNMAP cancels faults; REMOVE keeps the mapping but discards its data.
+	unmap := msg.event == UFFD_EVENT_UNMAP
+	keep := l.pending[:0]
+	for _, f := range l.pending {
+		if start <= f.addr && f.addr < end {
+			if unmap {
+				continue
+			}
+			f.removed = true
+		}
+		keep = append(keep, f)
+	}
+	l.pending = keep
+	r := &l.retry
+	if r.length == 0 || end <= r.addr+uint64(r.done) || start >= r.addr+uint64(r.length) {
+		return
+	}
+	// Drop overlapping prefetch, retaining only an outstanding demand page.
+	if r.done != 0 {
+		*r = uffdRetry{}
+		return
+	}
+	if r.region != nil {
+		r.length = int64(r.region.pageSize)
+	}
+	if start < r.addr+uint64(r.length) {
+		if unmap {
+			*r = uffdRetry{}
+		} else {
+			r.zero = true
+		}
+	}
+}
+
+func (l *uffdSession) resumeFaults() error {
 	if r := l.retry; r.length != 0 {
 		var err error
 		if r.region == nil {
@@ -1141,44 +1235,20 @@ func (l *uffdSession) drain() error {
 			return err
 		}
 		l.retry = uffdRetry{}
-	} else {
-		buf := unsafe.Slice((*byte)(unsafe.Pointer(&l.messages[0])), unsafe.Sizeof(l.messages))
-		n, err := unix.Read(l.fd, buf)
-		if err == unix.EINTR || err == unix.EAGAIN {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if n == 0 {
+	}
+	for i, f := range l.pending {
+		if l.closing.Load() {
 			return errUFFDStopped
 		}
-		const msgSize = int(unsafe.Sizeof(uffdMsg{}))
-		if n%msgSize != 0 {
-			return errors.New("short UFFD event")
-		}
-		l.pending = l.messages[:n/msgSize]
-	}
-	for len(l.pending) > 0 && !l.closing.Load() {
-		msg := l.pending[0]
-		l.pending = l.pending[1:]
-		switch msg.event {
-		case UFFD_EVENT_PAGEFAULT:
-			l.stats.faults.Add(1)
-			if err := l.fault(msg.pagefaultAddress()); err != nil {
-				if l.closing.Load() {
-					return errUFFDStopped
-				}
-				return err
+		if err := l.fault(f.addr, f.removed); err != nil {
+			if l.closing.Load() {
+				return errUFFDStopped
 			}
-		case UFFD_EVENT_REMOVE, UFFD_EVENT_UNMAP:
-			for i := range l.regions {
-				l.regions[i].invalidate(msg.removeRange())
-			}
-		default:
-			return fmt.Errorf("unsupported UFFD event %#x", msg.event)
+			l.pending = l.pending[i+1:]
+			return err
 		}
 	}
+	l.pending = l.pending[:0]
 	return nil
 }
 
@@ -1193,7 +1263,7 @@ func (l *uffdSession) buffer(n int64) []byte {
 	return l.scratch[:n]
 }
 
-func (l *uffdSession) fault(addr uint64) error {
+func (l *uffdSession) fault(addr uint64, removed bool) error {
 	i := sort.Search(len(l.regions), func(i int) bool { return l.regions[i].end > addr })
 	if i == len(l.regions) || addr < l.regions[i].base {
 		return fmt.Errorf("UFFD fault outside mappings: %#x", addr)
@@ -1204,6 +1274,9 @@ func (l *uffdSession) fault(addr uint64) error {
 	idx := (addr - r.base) / page
 	if r.has(idx) {
 		return l.wake(addr, page)
+	}
+	if removed {
+		return l.populate(r, idx, addr, int64(page), true, 0)
 	}
 	limit := min(max(1, uint64(l.prefetch)/page), (r.end-addr)/page)
 	pages := uint64(1)
@@ -1280,8 +1353,8 @@ func (l *uffdSession) populate(r *uffdRegion, idx, addr uint64, length int64, ze
 				return errors.New("UFFD ioctl made no progress")
 			}
 		case unix.EINTR, unix.EAGAIN:
-			// Retry only the suffix; a short copy normally returns EAGAIN.
-			if count <= 0 {
+			// Retry only the suffix, after draining any queued invalidations.
+			if done < length {
 				l.retry = uffdRetry{r, idx, addr, length, done, zero}
 				return errUFFDRetry
 			}

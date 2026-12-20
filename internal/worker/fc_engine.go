@@ -144,7 +144,7 @@ func validateFCConfig(c Config) error {
 
 func (f *Firecracker) Config() Config { return f.w.config.normalized() }
 
-// SetGuestVolumeMounts opts into mounting attached block devices through envd
+// SetGuestVolumeMounts controls mounting attached block devices through envd
 // before the application starts or a restored workload thaws.
 func (f *Firecracker) SetGuestVolumeMounts(enabled bool) { f.mountGuestVolumes = enabled }
 

@@ -699,6 +699,64 @@ func TestUFFDIoctlProgressAndRaces(t *testing.T) {
 	}
 }
 
+type uffdBalloonOps struct {
+	uffdRecorder
+	once            sync.Once
+	started, resume chan struct{}
+	blocked         int
+}
+
+func (o *uffdBalloonOps) copy(fd int, addr uint64, data []byte) (int64, error) {
+	o.once.Do(func() { close(o.started); <-o.resume })
+	// Model mmap_changing: COPY cannot succeed until the pager reads the
+	// invalidation queued on this same descriptor.
+	n, err := unix.IoctlGetInt(fd, unix.TIOCINQ)
+	if err != nil {
+		return 0, err
+	}
+	if n != 0 {
+		o.blocked++
+		return 0, unix.EAGAIN
+	}
+	return o.uffdRecorder.copy(fd, addr, data)
+}
+
+func TestUFFDCopyDrainsBalloonEventsBeforeRetry(t *testing.T) {
+	p := uint64(os.Getpagesize())
+	mem := uffdFile(t, 4, map[int]byte{0: 1, 1: 2, 2: 3, 3: 4})
+	for _, tc := range []struct {
+		name  string
+		event byte
+		page  uint64
+		want  []string
+	}{
+		{"remove-prefetch", UFFD_EVENT_REMOVE, 1, []string{"copy:0+1", "copy:2+2", "wake:3+1"}},
+		{"remove-fault", UFFD_EVENT_REMOVE, 0, []string{"zero:0+1", "copy:2+2", "wake:3+1"}},
+		{"unmap-fault", UFFD_EVENT_UNMAP, 0, []string{"copy:2+2", "wake:3+1"}},
+		{"remove-queued", UFFD_EVENT_REMOVE, 2, []string{"copy:0+2", "zero:2+1", "copy:3+1"}},
+		{"unmap-queued", UFFD_EVENT_UNMAP, 2, []string{"copy:0+2", "copy:3+1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ops := &uffdBalloonOps{started: make(chan struct{}), resume: make(chan struct{}, 1)}
+			defer close(ops.resume)
+			h := uffdStartTest(t, filepath.Join(t.TempDir(), "uffd.sock"), uffdOpen(t, mem), withUFFDOps(ops), WithUFFDPrefetchBytes(int(2*p)))
+			peer := uffdAttach(t, h, UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: 4 * p})
+			uffdSendEvents(t, peer, uffdFault(0), uffdFault(2))
+			uffdWait(t, ops.started)
+			start := uffdTestAddr + tc.page*p
+			uffdSendEvents(t, peer, uffdFault(3), uffdMsg{event: tc.event, arg: [3]uint64{start, start + p}})
+			uffdMust(t, unix.Close(peer))
+			ops.resume <- struct{}{}
+			uffdWait(t, h.Done())
+			uffdMust(t, h.Close())
+			uffdExpectCalls(t, ops.calls, tc.want...)
+			if ops.blocked != 1 || h.Stats().Faults != 3 {
+				t.Fatalf("blocked copies = %d, stats = %+v", ops.blocked, h.Stats())
+			}
+		})
+	}
+}
+
 type uffdRetryOps struct {
 	linuxUFFDOps
 	once    sync.Once
