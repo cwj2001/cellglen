@@ -27,12 +27,25 @@ Building on `v0.3.1`, `v0.4.0` ships enterprise persistent storage, dynamic memo
 
 See [project status and limits](docs/reference/limits.md) and the [CLI reference](docs/reference/cli.md) for the complete shipped scope.
 
-## v0.5.0 (next storage, air-gapped fast path & memory sharing)
+## v0.4.1 (production hardening & zero-upgrade wins)
+
+- Guest volume quiet unmount (`syncfs`/`umount`/`fstrim`), skip redundant mount on snapshot restore, safe `Rewind` × attached-volume handling, and multi-node `ObjectStoreDriver` + PG metadata wiring.
+- Snapshot clone entropy (`PUT /entropy`), resume/wake clock sync (`clock_realtime` + `envd` sync), and `egressbroker` CA/leaf certificate renewal past 48 hours.
+- Zero-upgrade Firecracker `v1.17.0` `virtio-blk` `discard: true`, guest `/dev/shm` tmpfs mount, HA PG/S3 failover lease store, and mTLS HTTP/2 connection pooling in `rewind_proxy`.
+
+## v0.5.0 (storage, air-gapped vsock, RL tree-search & broker v2)
 
 - Dual `virtio-block` content-addressed shared read-only OS base + template delta disk (zero-`ublk` multi-template storage deduplication and cross-template host page-cache sharing on Linux 5.14+).
 - Air-gapped (`egress: deny`) `virtio-vsock` no-netns fast path bypassing kernel `rtnl_lock` for offline workloads.
-- Upstream Firecracker `SharedMemfd` + `UFFDIO_CONTINUE` zero-copy read-only page sharing (replacing KSM overhead once stable upstream).
-- Optional in-guest `reflink` lightweight workspace file checkpoints complementing host-level full-VM `rewind`.
+- Firecracker `v1.19+` upgrade (resolving paused-restore `#6562`/`#6563` and vsock fixes) and zero-disk-write diff/step capture via `SharedMemfd` (note: cross-VM read-only page sharing remains `File` `MAP_PRIVATE` or Linux 6.4+ `PR_SET_MEMORY_MERGE`).
+- Linux PSI (`memory.pressure`/`io.pressure`) closed-loop reclaim & demotion, AIMD write-capacity control, template-affinity P2C scheduling, and parallel-frame `parZstd`.
+- Agentic RL post-training primitives: `fork-from-step` (sharing `SharedChunkCache`), batch sandbox operations, deterministic rollouts, optional in-guest `reflink` workspace file checkpoints, plus out-of-repo Python adapters (`OpenEnv` / `verifiers`).
+- `egressbroker` v2 (`CredentialProvider` plugin hook, OIDC/STS short-lived token exchange, streaming secret redaction) and async metering/audit event sinks.
+
+## v0.6.0 (light multi-tenant governance & developer UX)
+
+- Cold-table multi-tenant scoped API keys and per-tenant quotas (keeping active sandboxes out of PostgreSQL).
+- Per-sandbox dynamic `httpPorts`, official `browser` preset, scoped port capability tokens, reconnectable PTY sessions, and `ExecuteWithLimits` / `?extract=tar`.
 
 <a id="v10-production-scale"></a>
 
