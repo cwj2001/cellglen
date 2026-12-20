@@ -2,6 +2,7 @@ package egressbroker
 
 import (
 	"context"
+	"crypto"
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
@@ -413,6 +414,32 @@ func (b *Broker) hasGrantedRouteForHost(sni string, allowedRoutes []string) bool
 	return false
 }
 
+func mintSlotLeafCert(ca *EphemeralCA, sni string, now time.Time) (*tls.Certificate, error) {
+	if ca.now != nil {
+		return ca.MintLeafCert(sni)
+	}
+	return ca.mintLeafCertAt(sni, now.UTC())
+}
+
+// TLS signs after GetConfigForClient returns. Synchronize signing with key
+// retirement instead of handing TLS a private key that renewal can wipe.
+type slotLeafSigner struct {
+	ca   *EphemeralCA
+	leaf *tls.Certificate
+}
+
+func (s *slotLeafSigner) Public() crypto.PublicKey { return s.leaf.Leaf.PublicKey }
+
+func (s *slotLeafSigner) Sign(random io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
+	s.ca.mu.RLock()
+	defer s.ca.mu.RUnlock()
+	key, ok := s.leaf.PrivateKey.(crypto.Signer)
+	if !ok || s.ca.closed {
+		return nil, errors.New("ephemeral leaf key retired")
+	}
+	return key.Sign(random, digest, opts)
+}
+
 // TLSConfigForSlot returns a selective-SNI *tls.Config for one sandbox slot.
 // During every TLS ClientHello, GetConfigForClient verifies live sandbox
 // authorization and ensures the requested SNI belongs to a route granted to
@@ -467,14 +494,18 @@ func (b *Broker) TLSConfigForSlot(handshakeAuth Authorizer) *tls.Config {
 			if grant.CA == nil {
 				return abortHandshake(grant, sni, "ca_unavailable")
 			}
-			leaf, err := grant.CA.MintLeafCert(sni)
+			leaf, err := mintSlotLeafCert(grant.CA, sni, now)
 			if err != nil {
 				return abortHandshake(grant, sni, "ca_unavailable")
 			}
 			return &tls.Config{
-				MinVersion:   tls.VersionTLS12,
-				Certificates: []tls.Certificate{*leaf},
-				NextProtos:   []string{"http/1.1"},
+				MinVersion: tls.VersionTLS12,
+				Certificates: []tls.Certificate{{
+					Certificate: leaf.Certificate,
+					Leaf:        leaf.Leaf,
+					PrivateKey:  &slotLeafSigner{ca: grant.CA, leaf: leaf},
+				}},
+				NextProtos: []string{"http/1.1"},
 			}, nil
 		},
 	}

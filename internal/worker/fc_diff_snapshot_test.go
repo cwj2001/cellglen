@@ -1228,12 +1228,26 @@ func fcCycleFixture(t *testing.T) (*Firecracker, *fcCycleDriver, core.Instance) 
 	t.Cleanup(func() { fcMust(t, d.Kill(context.Background(), i.ID)) })
 	w := &Worker{config: c, resources: resources}
 	token := i.AccessToken
+	var syncedRun fcRun
+	var syncedToken string
 	w.client = &http.Client{Transport: suspensionTransport(func(r *http.Request) (*http.Response, error) {
 		code, body, header := http.StatusNoContent, "", http.Header{}
 		switch r.URL.Path {
 		case "/init":
 			header.Set("X-Envd-Process-Env-Mode", "explicit-v1")
-		case "/health", "/unfreeze":
+			syncedRun, syncedToken = d.run, token
+		case "/health":
+		case "/bootstrap/runtime-sync-v1":
+			if r.Header.Get("X-Access-Token") != token {
+				code = http.StatusUnauthorized
+				break
+			}
+			checkRuntimeSyncRequest(t, r, token != syncedToken)
+			syncedRun, syncedToken = d.run, token
+		case "/unfreeze":
+			if syncedRun != d.run || syncedToken != token {
+				t.Fatal("workload thawed before syncing the active guest runtime")
+			}
 		case "/files":
 			code = 200
 			if r.Header.Get("X-Access-Token") != token {

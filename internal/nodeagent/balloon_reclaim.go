@@ -34,6 +34,8 @@ type BalloonReclaimConfig struct {
 	StatsPollingIntervalS   int              `json:"statsPollingIntervalS,omitempty"`
 	EnableFreePageReporting bool             `json:"enableFreePageReporting,omitempty"`
 	SweepIntervalSeconds    int              `json:"sweepIntervalSeconds,omitempty"`
+	MaxConcurrency          int              `json:"maxConcurrency,omitempty"`
+	PerVMTimeout            time.Duration    `json:"perVMTimeout,omitempty"`
 	Now                     func() time.Time `json:"-"`
 }
 
@@ -114,6 +116,13 @@ type balloonEntry struct {
 	lastAdjustedAt time.Time
 	wakeSeq        uint64 // Activity fences a poll even before a wake obtains opMu.
 	revision       uint64 // A completed PUT/PATCH invalidates older observations.
+
+	hasPressureSample bool
+	lastOOMKill       int64
+	lastAllocStall    int64
+	lastDirectReclaim int64
+	lastMajorFaults   int64
+	lastSwapIn        int64
 }
 
 func NewBalloonReclaimController(driver BalloonDriver, cfg BalloonReclaimConfig) (*BalloonReclaimController, error) {
@@ -128,10 +137,14 @@ func NewBalloonReclaimController(driver BalloonDriver, cfg BalloonReclaimConfig)
 	cfg.PressureHighWatermark = cmp.Or(cfg.PressureHighWatermark, 0.80)
 	cfg.PressureLowWatermark = cmp.Or(cfg.PressureLowWatermark, 0.60)
 	cfg.StatsPollingIntervalS = cmp.Or(cfg.StatsPollingIntervalS, 1)
+	const maxWorkers = 16
+	cfg.MaxConcurrency = min(cmp.Or(cfg.MaxConcurrency, maxWorkers), maxWorkers)
+	cfg.PerVMTimeout = cmp.Or(cfg.PerVMTimeout, 250*time.Millisecond)
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	if cfg.MinGuestHeadroomMiB < 0 || cfg.MinStepMiB < 0 || cfg.IdleDwellTime < 0 || cfg.Cooldown < 0 || cfg.StatsPollingIntervalS < 0 {
+	if cfg.MinGuestHeadroomMiB < 0 || cfg.MinStepMiB < 0 || cfg.IdleDwellTime < 0 || cfg.Cooldown < 0 ||
+		cfg.StatsPollingIntervalS < 0 || cfg.MaxConcurrency < 0 || cfg.PerVMTimeout < 0 {
 		return nil, errors.New("negative balloon reclaim limit or interval")
 	}
 	if !(0 < cfg.MaxReclaimRatio && cfg.MaxReclaimRatio < 1) {
@@ -211,6 +224,7 @@ func (c *BalloonReclaimController) ConfigureSandbox(ctx context.Context, sandbox
 	c.mu.Lock()
 	c.recordTargetLocked(e, cfg.AmountMiB)
 	e.lastAdjustedAt = time.Time{} // Initial configuration is not a reconcile step.
+	e.hasPressureSample = false
 	c.mu.Unlock()
 	return res, nil
 }
@@ -378,11 +392,24 @@ func (c *BalloonReclaimController) prepare(candidate SandboxBalloonCandidate, d 
 	return balloonPlan{entry: e, decision: d, wakeSeq: e.wakeSeq, revision: e.revision, safeMax: c.hardMaxMiB(candidate.AssignedMemoryMiB)}
 }
 
+// These counters are cumulative. The first sample of a guest lifetime only
+// establishes a baseline; a stable or reset counter is not fresh pressure.
+func (e *balloonEntry) recordPressureLocked(s *worker.FCBalloonStats) bool {
+	increased := e.hasPressureSample && (s.OOMKill > e.lastOOMKill || s.AllocStall > e.lastAllocStall ||
+		s.DirectReclaim > e.lastDirectReclaim || s.MajorFaults > e.lastMajorFaults || s.SwapIn > e.lastSwapIn)
+	e.lastOOMKill, e.lastAllocStall, e.lastDirectReclaim = s.OOMKill, s.AllocStall, s.DirectReclaim
+	e.lastMajorFaults, e.lastSwapIn = s.MajorFaults, s.SwapIn
+	e.hasPressureSample = true
+	return increased
+}
+
 func (c *BalloonReclaimController) observe(ctx context.Context, p *balloonPlan, now time.Time, low bool) {
 	e, d := p.entry, p.decision
 	// A slow read must not delay a wake or retirement. Accept its result only
 	// under opMu, after checking that no mutation overtook the read.
-	stats, err := c.driver.GetBalloonStats(ctx, e.id)
+	pollCtx, cancel := context.WithTimeout(ctx, c.cfg.PerVMTimeout)
+	stats, err := c.driver.GetBalloonStats(pollCtx, e.id)
+	cancel()
 	if err != nil {
 		c.errors.Add(1)
 		d.Action, d.Err = "error", fmt.Errorf("get balloon statistics for %s: %w", e.id, err)
@@ -402,6 +429,16 @@ func (c *BalloonReclaimController) observe(ctx context.Context, p *balloonPlan, 
 	}
 	current := e.targetMiB
 	d.PreviousTargetMiB, d.NewTargetMiB = current, current
+	if e.recordPressureLocked(&stats) {
+		if current == 0 {
+			d.Action = "skipped_guest_pressure"
+			return
+		}
+		// A safety ceiling bypasses cooldown and makes the allocator cover
+		// the returned memory with spare capacity on healthy siblings.
+		step := max(1, c.cfg.MinStepMiB, current/4)
+		p.safeMax = min(p.safeMax, max(0, current-step))
+	}
 	if stats.HasGuestMemoryStats() {
 		avail := stats.EffectiveAvailableBytes() >> 20
 		actual := min(max(0, stats.ActualMiB), math.MaxInt64-avail)
@@ -502,7 +539,14 @@ func (c *BalloonReclaimController) apply(ctx context.Context, p *balloonPlan) {
 	if stale {
 		return
 	}
-	if err := c.setTarget(ctx, e, p.desired); err != nil {
+	// A compensating wake PATCH needs its own deadline, even if the first
+	// PATCH consumed nearly all of its timeout.
+	setTarget := func(target int64) error {
+		patchCtx, cancel := context.WithTimeout(ctx, c.cfg.PerVMTimeout)
+		defer cancel()
+		return c.setTarget(patchCtx, e, target)
+	}
+	if err := setTarget(p.desired); err != nil {
 		d.Action, d.Err = "error", err
 		return
 	}
@@ -518,12 +562,38 @@ func (c *BalloonReclaimController) apply(ctx context.Context, p *balloonPlan) {
 	woken := e.wakeSeq != p.wakeSeq
 	c.mu.Unlock()
 	if woken {
-		if err := c.setTarget(ctx, e, 0); err != nil {
+		if err := setTarget(0); err != nil {
 			d.Action, d.Err = "error", err
 			return
 		}
 		d.NewTargetMiB, d.Action = 0, "skipped_active"
 	}
+}
+
+// Each worker owns one plan and its candidate's decision at a time. Join
+// before sorting plans for allocation or reading decisions for the report.
+func (c *BalloonReclaimController) runPlans(plans []balloonPlan, run func(*balloonPlan)) {
+	workers := min(c.cfg.MaxConcurrency, len(plans))
+	if workers < 2 {
+		for i := range plans {
+			run(&plans[i])
+		}
+		return
+	}
+	jobs := make(chan *balloonPlan)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for p := range jobs {
+				run(p)
+			}
+		})
+	}
+	for i := range plans {
+		jobs <- &plans[i]
+	}
+	close(jobs)
+	wg.Wait()
 }
 
 // Reconcile samples eligible guests, shares one host deficit, then applies
@@ -543,17 +613,17 @@ func (c *BalloonReclaimController) Reconcile(ctx context.Context, pressure HostM
 			plans = append(plans, p)
 		}
 	}
-	for i := range plans {
-		c.observe(ctx, &plans[i], now, low)
-	}
+	c.runPlans(plans, func(p *balloonPlan) {
+		c.observe(ctx, p, now, low)
+	})
 	if high {
 		distributeBalloonReclaim(plans, deficit)
 	}
-	for i := range plans {
-		if plans[i].decision.Action == "" {
-			c.apply(ctx, &plans[i])
+	c.runPlans(plans, func(p *balloonPlan) {
+		if p.decision.Action == "" {
+			c.apply(ctx, p)
 		}
-	}
+	})
 	var errs []error
 	for _, d := range report.Decisions {
 		switch d.Action {

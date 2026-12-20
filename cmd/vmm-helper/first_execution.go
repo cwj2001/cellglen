@@ -65,8 +65,13 @@ func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, m
 	}{
 		{"/machine-config", map[string]any{"vcpu_count": configuration.VCPUs, "mem_size_mib": configuration.MemoryMiB, "track_dirty_pages": true}},
 		{"/boot-source", map[string]any{"kernel_image_path": firecracker.JailKernel, "boot_args": configuration.BootArgs}},
-		{"/drives/rootfs", map[string]any{"drive_id": "rootfs", "path_on_host": firecracker.JailDisk, "is_root_device": true, "is_read_only": false}},
+		{"/drives/rootfs", map[string]any{"drive_id": "rootfs", "path_on_host": firecracker.JailDisk, "is_root_device": true, "is_read_only": false, "discard": true}},
 		{"/network-interfaces/eth0", map[string]any{"iface_id": "eth0", "host_dev_name": "tap0", "guest_mac": fmt.Sprintf("02:fc:00:00:%02x:%02x", s.Index>>8, s.Index&255)}},
+		{"/entropy", map[string]any{
+			"rate_limiter": map[string]any{
+				"bandwidth": map[string]any{"size": 65536, "refill_time": 1000},
+			},
+		}},
 	} {
 		if err := api(ctx, http.MethodPut, request.path, request.body); err != nil {
 			return err
@@ -75,7 +80,7 @@ func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, m
 	for i := range configuration.VolumeSlots {
 		id := firecracker.VolumeDriveID(i)
 		if err := api(ctx, http.MethodPut, "/drives/"+id, map[string]any{
-			"drive_id": id, "path_on_host": firecracker.JailVolumePlaceholder(i), "is_root_device": false, "is_read_only": false,
+			"drive_id": id, "path_on_host": firecracker.JailVolumePlaceholder(i), "is_root_device": false, "is_read_only": false, "discard": true,
 		}); err != nil {
 			return err
 		}

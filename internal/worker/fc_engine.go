@@ -1293,6 +1293,9 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 				return
 			}
 		}
+		if err = sw.syncGuestRuntime(ctx, i, cont == nil); err != nil {
+			return
+		}
 		// Synchronize or purge the guest's ephemeral broker CA before unfreezing
 		// workload processes so restored sandboxes never inherit stale CA trust.
 		if i.Egress.HasBroker() {

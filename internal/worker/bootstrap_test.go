@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net"
@@ -17,6 +18,106 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 )
+
+func checkEntropySeed(t *testing.T, encoded string) {
+	t.Helper()
+	seed, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || len(seed) != 32 {
+		t.Error("expected a base64-encoded 32-byte host entropy seed")
+	}
+}
+
+func TestInitializeFreshSendsEntropySeed(t *testing.T) {
+	w, i := loopbackEnvd(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/init" {
+			t.Errorf("unexpected fresh request: %s %s", r.Method, r.URL.Path)
+		}
+		var req struct {
+			EntropySeedBase64 string `json:"entropySeedBase64"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("invalid init payload: %v", err)
+		}
+		checkEntropySeed(t, req.EntropySeedBase64)
+		w.Header().Set("X-Envd-Process-Env-Mode", "explicit-v1")
+		w.WriteHeader(http.StatusNoContent)
+	}), nil)
+	fcMust(t, w.initializeFresh(t.Context(), i))
+}
+
+type runtimeSyncWire struct {
+	TimestampUnixNano int64  `json:"timestampUnixNano"`
+	EntropySeedBase64 string `json:"entropySeedBase64"`
+	RotateIdentity    *bool  `json:"rotateIdentity,omitempty"`
+}
+
+func checkRuntimeSyncRequest(t *testing.T, r *http.Request, wantRotate bool) runtimeSyncWire {
+	t.Helper()
+	var req runtimeSyncWire
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		t.Errorf("invalid runtime sync JSON: %v", err)
+		return req
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		t.Error("trailing runtime sync JSON")
+	}
+	if req.RotateIdentity == nil || *req.RotateIdentity != wantRotate {
+		t.Errorf("expected explicit rotateIdentity=%t", wantRotate)
+	}
+	checkEntropySeed(t, req.EntropySeedBase64)
+	return req
+}
+
+func TestSyncGuestRuntime(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		rotate  bool
+		status  int
+		wantErr bool
+	}{
+		{"wake", false, 204, false},
+		{"clone", true, 204, false},
+		{"legacy", true, 404, false},
+		{"unexpected success", false, 200, true},
+		{"redirect", true, 307, true},
+		{"bad request", false, 400, true},
+		{"unauthorized", true, 401, true},
+		{"server error", false, 500, true},
+		{"unavailable", true, 503, true},
+		{"transport failure", false, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			i := handshakeInstance(12345)
+			ack := strings.NewReader(strings.Repeat("x", 4097))
+			start := time.Now().UnixNano()
+			w := &Worker{client: &http.Client{Transport: suspensionTransport(func(r *http.Request) (*http.Response, error) {
+				if r.Method != http.MethodPost || r.URL.Path != "/bootstrap/runtime-sync-v1" || r.Header.Get("Content-Type") != "application/json" {
+					t.Fatalf("unexpected runtime sync request: %s %s", r.Method, r.URL.Path)
+				}
+				if user, pass, ok := r.BasicAuth(); !ok || user != "root" || pass != "" || r.Header.Get("X-Access-Token") != i.AccessToken {
+					t.Error("runtime sync did not use the active guest token and root Basic auth")
+				}
+				req := checkRuntimeSyncRequest(t, r, tc.rotate)
+				if req.TimestampUnixNano < start || req.TimestampUnixNano > time.Now().UnixNano() {
+					t.Errorf("runtime sync timestamp is not current Unix nanoseconds: %d", req.TimestampUnixNano)
+				}
+				if tc.status == 0 {
+					return nil, io.ErrUnexpectedEOF
+				}
+				return &http.Response{StatusCode: tc.status, Header: http.Header{"Location": {"/other"}}, Body: io.NopCloser(ack)}, nil
+			})}}
+			err := w.syncGuestRuntime(t.Context(), i, tc.rotate)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("syncGuestRuntime error = %v, wantErr = %t", err, tc.wantErr)
+			}
+			if !tc.wantErr && ack.Len() != 1 {
+				t.Errorf("expected a bounded 4096-byte drain, %d bytes left", ack.Len())
+			}
+		})
+	}
+}
 
 // The host's actual initialization interface must reject unknown/ambiguous
 // identity capabilities and require storage capability only when applicable.

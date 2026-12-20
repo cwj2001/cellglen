@@ -1,15 +1,22 @@
 package egressbroker
 
 import (
+	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
 )
 
 func TestGenerateEphemeralCAAndMintLeafCert(t *testing.T) {
@@ -146,5 +153,253 @@ func TestEphemeralCACloseWipesKeyAndEnforcesCacheBound(t *testing.T) {
 	}
 	if _, err := ca.MintLeafCert("svc0.example.com"); !errors.Is(err, ErrEphemeralCAClosed) {
 		t.Fatalf("expected ErrEphemeralCAClosed after Close, got %v", err)
+	}
+}
+
+func newRenewalTestCA(t *testing.T) *EphemeralCA {
+	t.Helper()
+	ca, err := GenerateEphemeralCA("sbx-renewal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ca.Close)
+	return ca
+}
+
+func mintTestLeaf(t *testing.T, ca *EphemeralCA, host string) *tls.Certificate {
+	t.Helper()
+	leaf, err := ca.MintLeafCert(host)
+	if err != nil {
+		t.Fatalf("minting %s: %v", host, err)
+	}
+	return leaf
+}
+
+func TestEphemeralCALeafRenewal(t *testing.T) {
+	ca := newRenewalTestCA(t)
+	start := ca.Certificate().NotBefore.Add(ephemeralCAClockSkew)
+	now := start
+	ca.now = func() time.Time { return now }
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(ca.CertPEM()) {
+		t.Fatal("invalid initial CA PEM")
+	}
+
+	const api, other = "api.example.com", "other.example.com"
+	first := mintTestLeaf(t, ca, api)
+	second := mintTestLeaf(t, ca, other)
+	firstKey := first.PrivateKey.(*ecdsa.PrivateKey)
+	secondKey := second.PrivateKey.(*ecdsa.PrivateKey)
+	if !first.Leaf.NotAfter.Equal(start.Add(48 * time.Hour)) {
+		t.Fatalf("unexpected initial leaf expiry: %v", first.Leaf.NotAfter)
+	}
+	now = start.Add(47*time.Hour - time.Nanosecond)
+	if mintTestLeaf(t, ca, api) != first {
+		t.Fatal("replaced leaf before its renewal window")
+	}
+
+	now = start.Add(47 * time.Hour)
+	refreshed := mintTestLeaf(t, ca, "API.Example.com.")
+	if refreshed == first || firstKey.D.Sign() != 0 || first.PrivateKey != nil {
+		t.Fatal("expected replacement and key wipe at the one-hour boundary")
+	}
+	if !slices.Equal(ca.leafOrder, []string{other, api}) {
+		t.Fatalf("unexpected cache order after replacement: %v", ca.leafOrder)
+	}
+
+	// The second host has not been requested since startup. Its leaf has expired.
+	now = start.Add(50 * time.Hour)
+	recovered := mintTestLeaf(t, ca, other)
+	if recovered == second || secondKey.D.Sign() != 0 || second.PrivateKey != nil {
+		t.Fatal("expired leaf was not replaced and wiped")
+	}
+	if mintTestLeaf(t, ca, api) != refreshed {
+		t.Fatal("lost the recently refreshed leaf")
+	}
+	for host, leaf := range map[string]*tls.Certificate{api: refreshed, other: recovered} {
+		if _, err := leaf.Leaf.Verify(x509.VerifyOptions{
+			DNSName: host, Roots: roots, CurrentTime: now,
+		}); err != nil {
+			t.Fatalf("%s did not verify against the original CA at +50h: %v", host, err)
+		}
+	}
+}
+
+func TestEphemeralCALeafCacheRejectsFutureOrMissingLeaf(t *testing.T) {
+	ca := newRenewalTestCA(t)
+	start := ca.Certificate().NotBefore.Add(ephemeralCAClockSkew)
+	now := start.Add(time.Hour)
+	ca.now = func() time.Time { return now }
+	const host = "api.example.com"
+	future := mintTestLeaf(t, ca, host)
+	now = start
+	current := mintTestLeaf(t, ca, host)
+	if current == future || now.Before(current.Leaf.NotBefore) {
+		t.Fatal("served a not-yet-valid leaf after clock rollback")
+	}
+	current.Leaf = nil
+	if replacement := mintTestLeaf(t, ca, host); replacement == current || replacement.Leaf == nil {
+		t.Fatal("served a cache entry without a parsed leaf")
+	}
+}
+
+func TestEphemeralCARenew(t *testing.T) {
+	ca := newRenewalTestCA(t)
+	original := ca.Certificate()
+	originalPEM := ca.CertPEM()
+	key := ca.key
+	now := original.NotAfter.Add(-time.Hour - time.Second)
+	ca.now = func() time.Time { return now }
+	const host = "api.example.com"
+	stale := mintTestLeaf(t, ca, host)
+	staleKey := stale.PrivateKey.(*ecdsa.PrivateKey)
+	if ca.NeedsRenewal(time.Hour) {
+		t.Fatal("CA needs renewal before the margin")
+	}
+	now = original.NotAfter.Add(-time.Hour)
+	if !ca.NeedsRenewal(time.Hour) || ca.NeedsRenewal(0) {
+		t.Fatal("incorrect renewal decision at the margin")
+	}
+	now = original.NotAfter
+	if !ca.NeedsRenewal(0) || !ca.NeedsRenewal(-time.Hour) {
+		t.Fatal("an expired CA must need renewal even with a negative margin")
+	}
+
+	renewedPEM, err := ca.Renew()
+	if err != nil {
+		t.Fatal(err)
+	}
+	renewed := ca.Certificate()
+	if ca.key != key || !original.PublicKey.(*ecdsa.PublicKey).Equal(renewed.PublicKey) ||
+		!bytes.Equal(original.SubjectKeyId, renewed.SubjectKeyId) || !bytes.Equal(original.RawSubject, renewed.RawSubject) {
+		t.Fatal("renewal changed CA identity")
+	}
+	if !renewed.IsCA || !renewed.BasicConstraintsValid || !renewed.MaxPathLenZero || renewed.KeyUsage != original.KeyUsage {
+		t.Fatal("renewal changed CA constraints or key usage")
+	}
+	if original.SerialNumber.Cmp(renewed.SerialNumber) == 0 || !renewed.NotBefore.Equal(now.Add(-ephemeralCAClockSkew)) ||
+		!renewed.NotAfter.Equal(now.Add(ephemeralCAValidity)) || ca.NeedsRenewal(time.Hour) {
+		t.Fatal("expected a new serial and renewed validity window")
+	}
+	if bytes.Equal(originalPEM, renewedPEM) || !bytes.Equal(renewedPEM, ca.CertPEM()) {
+		t.Fatal("Renew did not return the updated root PEM")
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(renewedPEM) {
+		t.Fatal("invalid renewed CA PEM")
+	}
+	renewedPEM[0] ^= 1
+	if bytes.Equal(renewedPEM, ca.CertPEM()) {
+		t.Fatal("Renew exposed the CA's internal PEM buffer")
+	}
+	if len(ca.leaves) != 0 || len(ca.leafOrder) != 0 || staleKey.D.Sign() != 0 || stale.PrivateKey != nil {
+		t.Fatal("renewal did not clear the leaf cache and wipe its keys")
+	}
+	now = now.Add(time.Hour)
+	fresh := mintTestLeaf(t, ca, host)
+	if _, err := fresh.Leaf.Verify(x509.VerifyOptions{DNSName: host, Roots: roots, CurrentTime: now}); err != nil {
+		t.Fatalf("new leaf did not verify against the renewed CA: %v", err)
+	}
+
+	ca.Close()
+	for _, closed := range []*EphemeralCA{nil, ca} {
+		if closed.NeedsRenewal(ephemeralCAValidity) {
+			t.Fatal("nil or closed CA reported needing renewal")
+		}
+		if pem, err := closed.Renew(); pem != nil || !errors.Is(err, ErrEphemeralCAClosed) {
+			t.Fatalf("renewing nil or closed CA: %v", err)
+		}
+		if _, err := closed.MintLeafCert(host); !errors.Is(err, ErrEphemeralCAClosed) {
+			t.Fatalf("minting with nil or closed CA: %v", err)
+		}
+	}
+}
+
+func TestEphemeralCAMintRenewsRoot(t *testing.T) {
+	ca := newRenewalTestCA(t)
+	var now time.Time
+	ca.now = func() time.Time { return now }
+	const host = "api.example.com"
+	for _, offset := range []time.Duration{-time.Hour, time.Hour} {
+		root := ca.Certificate()
+		now = root.NotAfter.Add(-2 * time.Hour)
+		capped := mintTestLeaf(t, ca, host)
+		if !capped.Leaf.NotAfter.Equal(root.NotAfter) {
+			t.Fatal("leaf expiry was not capped to root expiry")
+		}
+		now = root.NotAfter.Add(offset)
+		fresh := mintTestLeaf(t, ca, host)
+		current := ca.Certificate()
+		if current == root || !current.NotAfter.Equal(now.Add(ephemeralCAValidity)) ||
+			!root.PublicKey.(*ecdsa.PublicKey).Equal(current.PublicKey) || capped.PrivateKey != nil {
+			t.Fatalf("root not renewed in place at expiry offset %v", offset)
+		}
+		roots := x509.NewCertPool()
+		roots.AddCert(current)
+		if _, err := fresh.Leaf.Verify(x509.VerifyOptions{DNSName: host, Roots: roots, CurrentTime: now}); err != nil {
+			t.Fatalf("invalid chain at expiry offset %v: %v", offset, err)
+		}
+	}
+}
+
+func TestBrokerTLSConfigForSlotLeafRenewal(t *testing.T) {
+	for _, source := range []string{"broker", "ca"} {
+		t.Run(source, func(t *testing.T) {
+			ca := newRenewalTestCA(t)
+			root := ca.Certificate()
+			start := root.NotBefore.Add(ephemeralCAClockSkew)
+			now := start
+			clock := func() time.Time { return now }
+			opts := Options{AllowEmptyRoutes: true, Clock: clock}
+			if source == "ca" {
+				ca.now = clock
+				opts.Clock = func() time.Time { return start }
+			}
+			broker, err := NewBroker(Config{}, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer broker.Close()
+			const host = "api.example.com"
+			slot := broker.TLSConfigForSlot(func(context.Context) (AuthGrant, error) {
+				return AuthGrant{
+					SandboxID:     ca.sandboxID,
+					Owner:         core.ExecutionOwner{Generation: 1},
+					DynamicRoutes: []DynamicRoute{{Host: host}},
+					CA:            ca,
+					ExpiresAt:     root.NotAfter,
+				}, nil
+			})
+			roots := x509.NewCertPool()
+			if !roots.AppendCertsFromPEM(ca.CertPEM()) {
+				t.Fatal("invalid guest trust bundle")
+			}
+			handshake := func() *x509.Certificate {
+				t.Helper()
+				server, client := net.Pipe()
+				defer server.Close()
+				defer client.Close()
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				serverDone := make(chan error, 1)
+				go func() { serverDone <- tls.Server(server, slot).HandshakeContext(ctx) }()
+				guest := tls.Client(client, &tls.Config{ServerName: host, RootCAs: roots, Time: clock})
+				clientErr := guest.HandshakeContext(ctx)
+				if serverErr := <-serverDone; clientErr != nil || serverErr != nil {
+					t.Fatalf("handshake at +%v: client=%v server=%v", now.Sub(start), clientErr, serverErr)
+				}
+				return guest.ConnectionState().PeerCertificates[0]
+			}
+
+			first := handshake()
+			now = start.Add(50 * time.Hour)
+			if leaf := handshake(); leaf.Equal(first) || !leaf.NotAfter.Equal(now.Add(48*time.Hour)) {
+				t.Fatal("broker did not serve a fresh leaf at +50h")
+			}
+			now = root.NotAfter.Add(-time.Hour)
+			if leaf := handshake(); !leaf.NotAfter.Equal(now.Add(48 * time.Hour)) {
+				t.Fatal("broker did not renew the root at its renewal margin")
+			}
+		})
 	}
 }

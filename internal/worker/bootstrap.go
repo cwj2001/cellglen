@@ -3,6 +3,8 @@ package worker
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -96,6 +98,13 @@ type initFreshResult struct {
 	initReady           bool
 }
 
+func newEntropySeedBase64() string {
+	var seed [32]byte
+	defer clear(seed[:])
+	rand.Read(seed[:])
+	return base64.StdEncoding.EncodeToString(seed[:])
+}
+
 func (w *Worker) initializeFresh(ctx context.Context, i core.Instance) error {
 	return w.initializeFreshWithBroker(ctx, i, BrokerInitData{})
 }
@@ -113,11 +122,12 @@ func (w *Worker) initializeFreshWithOptions(ctx context.Context, i core.Instance
 		return initFreshResult{}, err
 	}
 	payload := map[string]any{
-		"accessToken":    i.AccessToken,
-		"defaultUser":    "user",
-		"defaultWorkdir": "/home/user",
-		"envVars":        i.EnvVars,
-		"timestamp":      time.Now().UTC().Format(time.RFC3339Nano),
+		"accessToken":       i.AccessToken,
+		"defaultUser":       "user",
+		"defaultWorkdir":    "/home/user",
+		"envVars":           i.EnvVars,
+		"timestamp":         time.Now().UTC().Format(time.RFC3339Nano),
+		"entropySeedBase64": newEntropySeedBase64(),
 	}
 	if broker.CAPEM != "" {
 		payload["brokerCA"] = broker.CAPEM
@@ -165,6 +175,27 @@ func drainEnvdAck(body io.Reader) {
 	}
 }
 
+// Restores use the active token after any credential rotation. Only guests
+// predating runtime-sync-v1 may acknowledge this update with a 404.
+func (w *Worker) syncGuestRuntime(ctx context.Context, i core.Instance, rotateIdentity bool) error {
+	baseURL, err := w.envdURL(i)
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(struct {
+		TimestampUnixNano int64  `json:"timestampUnixNano"`
+		EntropySeedBase64 string `json:"entropySeedBase64"`
+		RotateIdentity    bool   `json:"rotateIdentity"`
+	}{time.Now().UTC().UnixNano(), newEntropySeedBase64(), rotateIdentity})
+	if err != nil {
+		return errors.New("cannot encode guest runtime sync")
+	}
+	// Keep the startup transport, but never forward the token or seed to a redirect.
+	client := *w.client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return postHostUpdate(ctx, &client, baseURL+"/bootstrap/runtime-sync-v1", i.AccessToken, body, "guest runtime sync", http.StatusNoContent, http.StatusNotFound)
+}
+
 // syncBrokerCA installs, rotates, or removes (when caPEM is empty) the
 // sandbox's ephemeral broker CA in cellglen-envd via the authenticated
 // host-only POST /broker/ca endpoint.
@@ -186,10 +217,10 @@ func (w *Worker) syncBrokerCA(ctx context.Context, i core.Instance, token, caPEM
 	if err != nil || len(body) > 128<<10 {
 		return errors.New("cannot encode broker CA update")
 	}
-	return w.postHostUpdate(ctx, baseURL+"/broker/ca", token, body, "broker CA update")
+	return postHostUpdate(ctx, w.client, baseURL+"/broker/ca", token, body, "broker CA update", http.StatusNoContent)
 }
 
-func (w *Worker) postHostUpdate(ctx context.Context, url, token string, body []byte, operation string) error {
+func postHostUpdate(ctx context.Context, client *http.Client, url, token string, body []byte, operation string, accepted ...int) error {
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return errors.New("cannot construct " + operation)
@@ -197,12 +228,12 @@ func (w *Worker) postHostUpdate(ctx context.Context, url, token string, body []b
 	request.Header.Set("X-Access-Token", token)
 	request.SetBasicAuth("root", "")
 	request.Header.Set("Content-Type", "application/json")
-	response, err := w.client.Do(request)
+	response, err := client.Do(request)
 	if err != nil {
 		return errors.New(operation + " transport failed")
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusNoContent {
+	if !slices.Contains(accepted, response.StatusCode) {
 		return errors.New(operation + " refused")
 	}
 	drainEnvdAck(response.Body)
@@ -277,7 +308,7 @@ func (w *Worker) bootstrapGuestNetworkNative(ctx context.Context, i core.Instanc
 	if err != nil || len(body) > 16<<10 {
 		return errors.New("cannot encode guest network bootstrap")
 	}
-	return w.postHostUpdate(ctx, baseURL+"/bootstrap/network-v1", i.AccessToken, body, "guest network bootstrap")
+	return postHostUpdate(ctx, w.client, baseURL+"/bootstrap/network-v1", i.AccessToken, body, "guest network bootstrap", http.StatusNoContent)
 }
 
 func (f *Firecracker) bootstrapGuestNetwork(ctx context.Context, i core.Instance, n fcNetwork, restored bool) error {
