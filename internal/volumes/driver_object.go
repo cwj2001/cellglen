@@ -4,16 +4,23 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/singleflight"
 )
+
+const objectChunkConcurrency = 8
 
 type ObjectStoreDriverConfig struct {
 	Client     ObjectClient
@@ -85,11 +92,11 @@ func NewObjectStoreDriver(cfg ObjectStoreDriverConfig) (*ObjectStoreDriver, erro
 	if cfg.ScratchDir == "" {
 		cfg.ScratchDir = os.TempDir()
 	}
-	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(objectChunkConcurrency))
 	if err != nil {
 		return nil, err
 	}
-	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecodeAllCapLimit(true))
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(objectChunkConcurrency), zstd.WithDecodeAllCapLimit(true))
 	if err != nil {
 		enc.Close()
 		return nil, err
@@ -239,7 +246,6 @@ func (d *ObjectStoreDriver) restore(ctx context.Context, h *workingImage) error 
 	}
 	prefix := d.prefix(m.VolumeID) + "chunks/"
 	h.chunks = make(map[string]ChunkDescriptor, len(m.Chunks))
-	var raw []byte
 	previous := int64(-1)
 	for _, c := range m.Chunks {
 		// Check the index before multiplying, and never fetch an arbitrary key
@@ -253,36 +259,90 @@ func (d *ObjectStoreDriver) restore(ctx context.Context, h *workingImage) error 
 		if c.RawBytes != min(m.ChunkSize, m.SizeBytes-offset) || c.CompressedBytes <= 0 || c.CompressedBytes > c.RawBytes*2+1024 {
 			return ErrCorrupt
 		}
-		encoded, _, err := d.get(ctx, c.BlobKey, c.CompressedBytes)
-		if errors.Is(err, ErrNotFound) {
-			return fmt.Errorf("%w: missing chunk %d", ErrCorrupt, c.Index)
-		}
-		if err != nil {
-			return err
-		}
-		if int64(len(encoded)) != c.CompressedBytes {
-			return ErrCorrupt
-		}
-		if int64(cap(raw)) < c.RawBytes {
-			raw = make([]byte, 0, c.RawBytes)
-		}
-		raw, err = d.decoder.DecodeAll(encoded, raw[:0:c.RawBytes])
-		if err != nil || int64(len(raw)) != c.RawBytes || shaHex(raw) != c.RawSHA256 {
-			return fmt.Errorf("%w: invalid chunk %d", ErrCorrupt, c.Index)
-		}
-		if _, err := h.file.WriteAt(raw, offset); err != nil {
-			return err
-		}
 		h.chunks[c.RawSHA256] = c
 	}
-	hash, err := walkImage(ctx, h.file, m.SizeBytes, mib, nil)
+
+	// Each worker owns one slot. Hand its buffer to the ordered hasher and
+	// wait for it back before decoding the next chunk into the same storage.
+	g, ctx := errgroup.WithContext(ctx)
+	slots := make([]chan []byte, min(objectChunkConcurrency, len(m.Chunks)))
+	for i := range slots {
+		slot := make(chan []byte)
+		slots[i] = slot
+		g.Go(func() error {
+			var raw []byte
+			for j := i; j < len(m.Chunks); j += len(slots) {
+				c := m.Chunks[j]
+				var err error
+				raw, err = d.downloadChunk(ctx, c, raw)
+				if err != nil {
+					return err
+				}
+				if _, err := h.file.WriteAt(raw, c.Index*m.ChunkSize); err != nil {
+					return err
+				}
+				select {
+				case slot <- raw:
+					raw = <-slot
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		})
+	}
+	g.Go(func() error {
+		hash := sha256.New()
+		var zeros []byte
+		next := 0
+		for off := int64(0); off < m.SizeBytes; off += m.ChunkSize {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if next == len(m.Chunks) || off != m.Chunks[next].Index*m.ChunkSize {
+				if zeros == nil {
+					zeros = make([]byte, min(m.ChunkSize, m.SizeBytes))
+				}
+				hash.Write(zeros[:min(m.ChunkSize, m.SizeBytes-off)])
+				continue
+			}
+			slot := slots[next%len(slots)]
+			select {
+			case raw := <-slot:
+				hash.Write(raw)
+				slot <- raw
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			next++
+		}
+		if hex.EncodeToString(hash.Sum(nil)) != m.ImageSHA256 {
+			return fmt.Errorf("%w: reconstructed image digest", ErrCorrupt)
+		}
+		return nil
+	})
+	return g.Wait()
+}
+
+func (d *ObjectStoreDriver) downloadChunk(ctx context.Context, c ChunkDescriptor, raw []byte) ([]byte, error) {
+	encoded, _, err := d.get(ctx, c.BlobKey, c.CompressedBytes)
+	if errors.Is(err, ErrNotFound) {
+		return nil, fmt.Errorf("%w: missing chunk %d", ErrCorrupt, c.Index)
+	}
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if hash != m.ImageSHA256 {
-		return fmt.Errorf("%w: reconstructed image digest", ErrCorrupt)
+	if int64(len(encoded)) != c.CompressedBytes {
+		return nil, ErrCorrupt
 	}
-	return nil
+	if int64(cap(raw)) < c.RawBytes {
+		raw = make([]byte, 0, c.RawBytes)
+	}
+	raw, err = d.decoder.DecodeAll(encoded, raw[:0:c.RawBytes])
+	if err != nil || int64(len(raw)) != c.RawBytes || shaHex(raw) != c.RawSHA256 {
+		return nil, fmt.Errorf("%w: invalid chunk %d", ErrCorrupt, c.Index)
+	}
+	return raw, nil
 }
 
 func (d *ObjectStoreDriver) SyncAndRelease(ctx context.Context, staged *StagedVolume) error {
@@ -331,36 +391,87 @@ type objectPublication struct {
 	manifest []byte
 }
 
+type chunkUpload struct {
+	pos             int
+	raw, compressed []byte
+}
+
+func (d *ObjectStoreDriver) uploadChunk(ctx context.Context, prefix, digest string, u *chunkUpload) (ChunkDescriptor, error) {
+	key := prefix + "chunks/" + digest + ".zst"
+	info, err := d.cfg.Client.StatObject(ctx, key)
+	if errors.Is(err, ErrNotFound) {
+		u.compressed = d.encoder.EncodeAll(u.raw, u.compressed[:0])
+		info, err = d.cfg.Client.PutObject(ctx, key, bytes.NewReader(u.compressed), int64(len(u.compressed)), PutOptions{ContentType: "application/zstd", IfNoneMatch: "*"})
+		if errors.Is(err, ErrPreconditionFailed) {
+			info, err = d.cfg.Client.StatObject(ctx, key)
+		}
+	}
+	if err != nil {
+		return ChunkDescriptor{}, err
+	}
+	return ChunkDescriptor{RawSHA256: digest, RawBytes: int64(len(u.raw)), CompressedBytes: info.Size, BlobKey: key}, nil
+}
+
 // preparePublication uploads immutable chunks and builds one publication
 // attempt. Keep the exact manifest for retry if its PUT result is uncertain.
 func (d *ObjectStoreDriver) preparePublication(ctx context.Context, f *os.File, m VolumeManifest, known map[string]ChunkDescriptor) (*objectPublication, error) {
 	prefix := d.prefix(m.VolumeID)
-	var compressed []byte
 	m.Chunks = make([]ChunkDescriptor, 0, len(known))
-	hash, err := walkImage(ctx, f, m.SizeBytes, m.ChunkSize, func(index int64, raw []byte) error {
-		digest := shaHex(raw)
-		if c, ok := known[digest]; ok {
-			// Content can also move between offsets without a stat or upload.
-			c.Index = index
-			m.Chunks = append(m.Chunks, c)
-			return nil
-		}
-		key := prefix + "chunks/" + digest + ".zst"
-		info, err := d.cfg.Client.StatObject(ctx, key)
-		if errors.Is(err, ErrNotFound) {
-			compressed = d.encoder.EncodeAll(raw, compressed[:0])
-			info, err = d.cfg.Client.PutObject(ctx, key, bytes.NewReader(compressed), int64(len(compressed)), PutOptions{ContentType: "application/zstd", IfNoneMatch: "*"})
-			if errors.Is(err, ErrPreconditionFailed) {
-				info, err = d.cfg.Client.StatObject(ctx, key)
+	var mu sync.Mutex
+	var uploads singleflight.Group
+	g, ctx := errgroup.WithContext(ctx)
+	free := make(chan *chunkUpload, objectChunkConcurrency)
+	jobs := make(chan *chunkUpload, objectChunkConcurrency)
+	for range objectChunkConcurrency {
+		free <- new(chunkUpload)
+		g.Go(func() error {
+			for u := range jobs {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				digest := shaHex(u.raw)
+				c, ok := known[digest]
+				if !ok {
+					result, err, _ := uploads.Do(digest, func() (any, error) {
+						return d.uploadChunk(ctx, prefix, digest, u)
+					})
+					if err != nil {
+						return err
+					}
+					c = result.(ChunkDescriptor)
+				}
+				mu.Lock()
+				c.Index = m.Chunks[u.pos].Index
+				m.Chunks[u.pos] = c
+				mu.Unlock()
+				free <- u
 			}
-		}
-		if err != nil {
-			return err
-		}
-		m.Chunks = append(m.Chunks, ChunkDescriptor{Index: index, RawSHA256: digest, RawBytes: int64(len(raw)), CompressedBytes: info.Size, BlobKey: key})
-		return nil
+			return nil
+		})
+	}
+	var hash string
+	g.Go(func() error {
+		defer close(jobs)
+		var err error
+		hash, err = walkImage(ctx, f, m.SizeBytes, m.ChunkSize, func(index int64, raw []byte) error {
+			select {
+			case u := <-free:
+				// walkImage reuses raw. Reserve the manifest position in scan
+				// order so workers can finish in any order without a sort.
+				u.raw = append(u.raw[:0], raw...)
+				mu.Lock()
+				u.pos = len(m.Chunks)
+				m.Chunks = append(m.Chunks, ChunkDescriptor{Index: index})
+				mu.Unlock()
+				jobs <- u
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+		return err
 	})
-	if err != nil {
+	if err := g.Wait(); err != nil {
 		return nil, err
 	}
 	m.ImageSHA256, m.CreatedAt = hash, time.Now().UTC()

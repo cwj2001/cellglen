@@ -81,6 +81,35 @@ func quoteFCVolumePath(path string) string {
 	return "'" + strings.ReplaceAll(path, "'", "'\"'\"'") + "'"
 }
 
+// Restore updates virtio capacity asynchronously. Once it settles, evict any
+// cached zeros from the template's one-sector placeholder before mounting.
+const fcVolumeMountSetup = `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+cg_prep_vol() {
+    dev=$1 sys=$2 want=$3 retries=250
+    while :; do
+        if [ -b "$dev" ] && [ -r "$sys" ] && read -r cur < "$sys"; then
+            case "$want" in
+                0) [ "$cur" -gt 1 ] && break ;;
+                *) [ "$cur" = "$want" ] && break ;;
+            esac
+        fi
+        if [ "$retries" -eq 0 ]; then
+            echo "$dev: timed out waiting for capacity to settle" >&2
+            return 1
+        fi
+        retries=$((retries - 1))
+        sleep 0.02 2>/dev/null || sleep 1
+    done
+    if command -v blockdev >/dev/null 2>&1; then
+        blockdev --flushbufs "$dev"
+    elif command -v busybox >/dev/null 2>&1 && busybox blockdev --flushbufs "$dev" 2>/dev/null; then
+        return 0
+    else
+        python3 -c 'import fcntl,os,sys; fd=os.open(sys.argv[1],os.O_RDONLY); fcntl.ioctl(fd,0x1261,0); os.close(fd)' "$dev"
+    fi
+}
+`
+
 // MountGuestVolumeDrives creates the guest mount points and mounts the disks.
 func (f *Firecracker) MountGuestVolumeDrives(ctx context.Context, i core.Instance, drives []FCVolumeDrive) error {
 	drives, err := ValidateFCVolumeDrives(drives)
@@ -88,13 +117,15 @@ func (f *Firecracker) MountGuestVolumeDrives(ctx context.Context, i core.Instanc
 		return err
 	}
 	var script strings.Builder
+	script.WriteString(fcVolumeMountSetup)
 	for _, d := range drives {
-		mount := quoteFCVolumePath(d.MountPath)
+		dev, mount := quoteFCVolumePath(d.GuestDev), quoteFCVolumePath(d.MountPath)
+		fmt.Fprintf(&script, "cg_prep_vol %s '/sys/block/%s/size' %d\n", dev, filepath.Base(d.GuestDev), max(d.SizeBytes/512, 0))
 		fmt.Fprintf(&script, "mkdir -p -- %s\nmount", mount)
 		if d.ReadOnly {
 			script.WriteString(" -o ro")
 		}
-		fmt.Fprintf(&script, " -- %s %s\n", quoteFCVolumePath(d.GuestDev), mount)
+		fmt.Fprintf(&script, " -- %s %s\n", dev, mount)
 	}
 	return f.shell(ctx, i, i.AccessToken, script.String())
 }

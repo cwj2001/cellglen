@@ -629,6 +629,23 @@ func fcNextData(file *os.File, pos, size int64) (int64, int64, error) {
 	return data - data%fcSparsePageSize, min(size, fcMaxExtents(hole)*fcSparsePageSize), nil
 }
 
+// A discard masks the parent just like dirty data. Read the staging file
+// over both kinds of interval: holes yield zero, later guest writes win.
+func fcNextDirtyData(file *os.File, pos, size int64, removed []firecracker.OverlayRange) (int64, int64, error) {
+	data, hole, err := fcNextData(file, pos, size)
+	if err != nil || len(removed) == 0 {
+		return data, hole, err
+	}
+	i := sort.Search(len(removed), func(i int) bool {
+		return removed[i].Offset+removed[i].Length > pos
+	})
+	if i < len(removed) && removed[i].Offset < data {
+		r := removed[i]
+		return max(pos, r.Offset), min(size, r.Offset+r.Length), nil
+	}
+	return data, hole, nil
+}
+
 func cloneFileCoWWith(ctx context.Context, src, dst *os.File, size int64, clone func(int, *unix.FileCloneRange) error) error {
 	return checkpointstore.CloneFileCoWWith(ctx, src, dst, size, clone)
 }
@@ -677,9 +694,8 @@ func encodeFCPayload(dir, name string, encode func(io.Writer, *fcHibernationPayl
 	return p, nil
 }
 
-// Dirty RAM holes mean unchanged (not zero). For complete images, on the
-// other hand, a hole over data in the base is a change to zero. Visit the
-// union of the two sparse layouts in that case, never the shared holes.
+// Except for balloon discards, dirty RAM holes mean unchanged. For complete
+// images a hole over base data means zero, so visit both sparse layouts.
 func encodeDiffFile(ctx context.Context, w io.Writer, p *fcHibernationPayload, current, base *fcImage, dirtyRAM bool) error {
 	return encodeDiffFileWithFiemap(ctx, w, p, current, base, dirtyRAM, true)
 }
@@ -722,6 +738,7 @@ func encodeDiffFileWithFiemap(ctx context.Context, w io.Writer, p *fcHibernation
 
 type fcDiffScan struct {
 	dirtyRAM, allowFiemap, splitBlocks bool
+	removed                            []firecracker.OverlayRange
 	hotChunks                          []uint64
 	ranges                             []fcLogicalRange
 	mapped                             bool
@@ -769,6 +786,9 @@ func (s fcDiffScan) walk(ctx context.Context, current, base *fcImage, emit func(
 func (s fcDiffScan) walkRange(ctx context.Context, current, base *fcImage, pos, limit int64, emit func(int64, int64, []byte) error) error {
 	size := current.before.Size
 	ranges := s.ranges
+	if !s.dirtyRAM {
+		s.removed = nil
+	}
 	if s.mapped && pos != 0 {
 		ranges = ranges[sort.Search(len(ranges), func(i int) bool { return ranges[i].end > pos }):]
 	}
@@ -803,7 +823,7 @@ func (s fcDiffScan) walkRange(ctx context.Context, current, base *fcImage, pos, 
 			data, hole = max(pos, ranges[0].start), ranges[0].end
 			ranges = ranges[1:]
 		} else {
-			data, hole, err = fcNextData(current.File, pos, size)
+			data, hole, err = fcNextDirtyData(current.File, pos, size, s.removed)
 			if err != nil {
 				return err
 			}
@@ -1185,7 +1205,7 @@ func encodeChunkedDiffPayload(ctx context.Context, dir string, current, base *fc
 	return fcEncodeMemChunked(ctx, dir, current, base, dirtyRAM, nil)
 }
 
-func fcEncodeMemChunked(ctx context.Context, dir string, current, base *fcImage, dirtyRAM bool, hotChunks []uint64) (fcHibernationPayload, error) {
+func fcEncodeMemChunked(ctx context.Context, dir string, current, base *fcImage, dirtyRAM bool, hotChunks []uint64, removed ...firecracker.OverlayRange) (fcHibernationPayload, error) {
 	p := fcHibernationPayload{File: "mem.diff.zst"}
 	out, err := os.OpenFile(filepath.Join(dir, p.File), os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0600)
 	if err != nil {
@@ -1199,7 +1219,8 @@ func fcEncodeMemChunked(ctx context.Context, dir string, current, base *fcImage,
 	compressed := newFCAsyncHasher()
 	defer compressed.Close()
 	bw := fcDiffWriter(drop)
-	err = writeFCChunkStream(ctx, io.MultiWriter(bw, compressed), &p, current, base, dirtyRAM, hotChunks)
+	scan := fcDiffScan{dirtyRAM: dirtyRAM, allowFiemap: true, splitBlocks: true, hotChunks: hotChunks, removed: removed}
+	err = writeFCChunkStream(ctx, io.MultiWriter(bw, compressed), &p, current, base, scan)
 	if err = errors.Join(err, fcFlushDiffWriter(bw), drop.Finish()); err != nil {
 		return p, err
 	}
@@ -1210,7 +1231,7 @@ func fcEncodeMemChunked(ctx context.Context, dir string, current, base *fcImage,
 	return p, nil
 }
 
-func writeFCChunkStream(ctx context.Context, w io.Writer, p *fcHibernationPayload, current, base *fcImage, dirtyRAM bool, hotChunks []uint64) error {
+func writeFCChunkStream(ctx context.Context, w io.Writer, p *fcHibernationPayload, current, base *fcImage, scan fcDiffScan) error {
 	le := binary.LittleEndian
 	var header [fcChunkHeaderSize]byte
 	copy(header[:], fcChunkStreamMagic)
@@ -1220,7 +1241,6 @@ func writeFCChunkStream(ctx context.Context, w io.Writer, p *fcHibernationPayloa
 		return err
 	}
 	produce := func(submit fcSubmitChunk) error {
-		scan := fcDiffScan{dirtyRAM: dirtyRAM, allowFiemap: true, splitBlocks: true, hotChunks: hotChunks}
 		return scan.walk(ctx, current, base, func(off, _ int64, data []byte) error {
 			for len(data) != 0 {
 				n := min(fcSparsePageSize, len(data))
@@ -1271,7 +1291,7 @@ func writeFCChunkStream(ctx context.Context, w io.Writer, p *fcHibernationPayloa
 	if err := fcProcessChunks(ctx, produce, fcCompressChunk, consume); err != nil {
 		return err
 	}
-	if len(hotChunks) != 0 {
+	if len(scan.hotChunks) != 0 {
 		slices.SortFunc(entries, func(a, b fcChunkEntry) int { return cmp.Compare(a.guestOffset, b.guestOffset) })
 	}
 	h := sha256.New()
@@ -1460,13 +1480,13 @@ func (a *fcChunkReadAhead) close() {
 
 // A parent is a validated, independent copy of the previous memory stream.
 // Fold it into the disposable, node-owned staging inode, *only* where KVM
-// reported holes. Written zeroes in either generation must remain data.
-func mergeFCParent(ctx context.Context, path string, p fcHibernationPayload, mem *fcImage) error {
+// reported holes outside balloon discards. Written zeroes remain data.
+func mergeFCParent(ctx context.Context, path string, p fcHibernationPayload, mem *fcImage, removed []firecracker.OverlayRange) error {
 	size := mem.before.Size
 	err := decodeFCPayload(ctx, path, p, size, nil, func(pos int64, data []byte) error {
 		end := pos + int64(len(data))
 		for off := pos; off < end; {
-			start, hole, err := fcNextData(mem.File, off, size)
+			start, hole, err := fcNextDirtyData(mem.File, off, size, removed)
 			if err != nil {
 				return err
 			}
@@ -1490,6 +1510,7 @@ type fcHibernationSource struct {
 	inodes             uint32
 	base               *fcVerifiedBase
 	dirtyRAM           bool
+	removed            []firecracker.OverlayRange
 	hotChunks          []uint64
 	parentMemDiffPath  string
 	parent             *fcHibernationPayload
@@ -1537,13 +1558,13 @@ func (s fcHibernationSource) encode(ctx context.Context, dir string) (*fcHiberna
 	g, ctx := errgroup.WithContext(ctx)
 	g.Go(func() error {
 		if s.parentMemDiffPath != "" {
-			if err := mergeFCParent(ctx, s.parentMemDiffPath, *s.parent, mem); err != nil {
+			if err := mergeFCParent(ctx, s.parentMemDiffPath, *s.parent, mem, s.removed); err != nil {
 				return err
 			}
 		}
 		var err error
 		if m.Mode == fcHibernationModeDiff {
-			m.MemPayload, err = fcEncodeMemChunked(ctx, dir, mem, baseMem, s.dirtyRAM, s.hotChunks)
+			m.MemPayload, err = fcEncodeMemChunked(ctx, dir, mem, baseMem, s.dirtyRAM, s.hotChunks, s.removed...)
 		} else {
 			m.MemPayload, err = encodeFCPayload(dir, "mem.full.zst", func(w io.Writer, p *fcHibernationPayload) error {
 				return encodeDiffFile(ctx, w, p, mem, nil, false)

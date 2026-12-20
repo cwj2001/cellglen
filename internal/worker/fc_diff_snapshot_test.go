@@ -563,6 +563,64 @@ func TestFCDiffDirtyPagesRebaseAndClone(t *testing.T) {
 	fcAssertImage(t, filepath.Join(restored, "rootfs.ext4"), wantRoot, 0600)
 }
 
+func TestFCDiffBalloonRemovedHoles(t *testing.T) {
+	const page, size = fcSparsePageSize, 7 * fcSparsePageSize
+	baseDir := t.TempDir()
+	mem, root := filepath.Join(baseDir, "snapshot.mem"), filepath.Join(baseDir, "rootfs.ext4")
+	original := bytes.Repeat([]byte{0x31}, size)
+	clear(original[5*page : 6*page])
+	fcMust(t, os.WriteFile(mem, original, 0600))
+	fcSparseDisk(t, root, size)
+	base := fcTestBase(t, baseDir)
+	parentDir := t.TempDir()
+	parent := bytes.Repeat([]byte{0x42}, 6*page)
+	parentMem := filepath.Join(parentDir, "snapshot.mem")
+	fcSparseDisk(t, parentMem, size)
+	fcPut(t, parentMem, 0, parent)
+	first := fcTestEncode(t, parentDir, fcHibernationSource{base: base, rootfs: root, dirtyRAM: true})
+	for _, withParent := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parent=%t", withParent), func(t *testing.T) {
+			dir := t.TempDir()
+			dirty := filepath.Join(dir, "snapshot.mem")
+			fcSparseDisk(t, dirty, size)
+			redirtied := bytes.Repeat([]byte{0x53}, page)
+			fcPut(t, dirty, 2*page, redirtied)
+			src := fcHibernationSource{base: base, rootfs: root, dirtyRAM: true,
+				removed: []firecracker.OverlayRange{{Offset: page, Length: 3 * page}, {Offset: 5 * page, Length: page}}}
+			want := bytes.Clone(original)
+			changed := int64(3 * page)
+			if withParent {
+				src.parentMemDiffPath = filepath.Join(parentDir, first.MemPayload.File)
+				src.parent = &first.MemPayload
+				copy(want, parent)
+				changed += 2 * page // only pages 0 and 4 survive from the parent
+			}
+			clear(want[page : 4*page])
+			clear(want[5*page : 6*page])
+			copy(want[2*page:], redirtied)
+			m := fcTestEncode(t, dir, src)
+			if m.MemPayload.DataBytes != changed {
+				t.Fatalf("dirty bytes %d, want %d", m.MemPayload.DataBytes, changed)
+			}
+			path := filepath.Join(dir, m.MemPayload.File)
+			got := bytes.Clone(original)
+			fcMust(t, decodeFCPayload(t.Context(), path, m.MemPayload, size, nil, func(off int64, data []byte) error {
+				copy(got[off:], data)
+				return nil
+			}))
+			if !bytes.Equal(got, want) {
+				t.Fatal("decoded RAM lost a discard, redirty or inherited page")
+			}
+			b := fcOpenTestChunks(t, mem, path, m.MemPayload, size, withChunkPrefetchBudget(0))
+			clear(got)
+			fcMust(t, b.ReadAt(got, 0))
+			if !bytes.Equal(got, want) {
+				t.Fatal("paged RAM differs from the ballooned guest")
+			}
+		})
+	}
+}
+
 func TestFCStandaloneHibernationSparseTailAndLargeRun(t *testing.T) {
 	const size = 16<<20 + 33
 	dir, out := t.TempDir(), t.TempDir()

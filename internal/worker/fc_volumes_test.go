@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
@@ -196,16 +197,47 @@ func TestFCSupportsVolumeDrives(t *testing.T) {
 	}
 }
 
+const wantVolumeFlushPython = `import fcntl,os,sys; fd=os.open(sys.argv[1],os.O_RDONLY); fcntl.ioctl(fd,0x1261,0); os.close(fd)`
+
 func TestFCGuestVolumeDriveCommands(t *testing.T) {
 	i := core.Instance{AccessToken: "volume-access-token", Ports: []core.PortMapping{{GuestPort: core.EnvdPort, HostPort: 24983}}}
 	drives := []FCVolumeDrive{
-		{VolumeID: "one", HostPath: "/images/one"},
+		{VolumeID: "one", HostPath: "/images/one", SizeBytes: 16 << 20},
 		{VolumeID: "two", HostPath: "/images/two", MountPath: "/data/a'$(touch${IFS}bad);*", ReadOnly: true},
 	}
 	const quotedPath = `'/data/a'"'"'$(touch${IFS}bad);*'`
 	wantScripts := []string{
-		"mkdir -p -- '/workspace'\nmount -- '/dev/vdb' '/workspace'\n" +
-			"mkdir -p -- " + quotedPath + "\nmount -o ro -- '/dev/vdc' " + quotedPath + "\n",
+		`PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+cg_prep_vol() {
+    dev=$1 sys=$2 want=$3 retries=250
+    while :; do
+        if [ -b "$dev" ] && [ -r "$sys" ] && read -r cur < "$sys"; then
+            case "$want" in
+                0) [ "$cur" -gt 1 ] && break ;;
+                *) [ "$cur" = "$want" ] && break ;;
+            esac
+        fi
+        if [ "$retries" -eq 0 ]; then
+            echo "$dev: timed out waiting for capacity to settle" >&2
+            return 1
+        fi
+        retries=$((retries - 1))
+        sleep 0.02 2>/dev/null || sleep 1
+    done
+    if command -v blockdev >/dev/null 2>&1; then
+        blockdev --flushbufs "$dev"
+    elif command -v busybox >/dev/null 2>&1 && busybox blockdev --flushbufs "$dev" 2>/dev/null; then
+        return 0
+    else
+        python3 -c '` + wantVolumeFlushPython + `' "$dev"
+    fi
+}
+cg_prep_vol '/dev/vdb' '/sys/block/vdb/size' 32768
+mkdir -p -- '/workspace'
+mount -- '/dev/vdb' '/workspace'
+cg_prep_vol '/dev/vdc' '/sys/block/vdc/size' 0
+mkdir -p -- ` + quotedPath + `
+mount -o ro -- '/dev/vdc' ` + quotedPath + "\n",
 		"umount -- " + quotedPath + "\numount -- '/workspace'\n",
 	}
 	calls := 0
@@ -243,5 +275,41 @@ func TestFCGuestVolumeDriveCommands(t *testing.T) {
 	}
 	if calls != len(wantScripts) {
 		t.Fatalf("got %d guest calls, want %d", calls, len(wantScripts))
+	}
+}
+
+func TestFCGuestVolumePrep(t *testing.T) {
+	// Use a regular file as the device and shell functions as the only guest tools.
+	setup := strings.Replace(fcVolumeMountSetup, `[ -b "$dev" ]`, `[ -f "$dev" ]`, 1)
+	const blockdev = `blockdev() { echo "blockdev $*"; }`
+	const python = "python3\n-c\n" + wantVolumeFlushPython + "\ndisk\n"
+	for _, tc := range []struct {
+		name, tools, current, expected, output string
+		fail                                   bool
+	}{
+		{"settled", blockdev, "32768", "32768", "blockdev --flushbufs disk\n", false},
+		{"wrong capacity", blockdev, "2", "32768", "wait\nblockdev --flushbufs disk\n", false},
+		{"busybox", `busybox() { echo "busybox $*"; }`, "1", "0", "wait\nbusybox blockdev --flushbufs disk\n", false},
+		{"python3", "", "1", "0", "wait\n" + python, false},
+		{"missing applet", `busybox() { return 1; }`, "2", "0", python, false},
+		{"timeout", `sleep() { :; }`, "1", "0", "disk: timed out waiting for capacity to settle\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := setup + `
+PATH=.
+: > disk
+echo "$1" > size
+sleep() { echo wait; echo 32768 > size; }
+python3() { printf '%s\n' python3 "$@"; }
+` + tc.tools + `
+cg_prep_vol disk size "$2"
+`
+			cmd := exec.CommandContext(t.Context(), "/bin/sh", "-eu", "-c", script, "sh", tc.current, tc.expected)
+			cmd.Dir, cmd.Env = t.TempDir(), []string{}
+			out, err := cmd.CombinedOutput()
+			if (err != nil) != tc.fail || string(out) != tc.output {
+				t.Fatalf("guest volume prep: %v, output %q, want %q", err, out, tc.output)
+			}
+		})
 	}
 }

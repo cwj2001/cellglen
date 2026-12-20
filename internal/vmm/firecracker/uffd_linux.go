@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -149,7 +151,7 @@ type UFFDMemoryMapping struct {
 
 type uffdRegion struct {
 	base, end, offset, pageSize uint64
-	loaded                      []uint64
+	loaded, removed             []uint64
 }
 
 func uffdRegions(mappings []UFFDMemoryMapping, size int64) ([]uffdRegion, error) {
@@ -182,13 +184,16 @@ func uffdRegions(mappings []UFFDMemoryMapping, size int64) ([]uffdRegion, error)
 	for i := range regions {
 		r := &regions[i]
 		r.loaded = make([]uint64, ((r.end-r.base)/r.pageSize+63)/64)
+		r.removed = make([]uint64, len(r.loaded))
 	}
 	return regions, nil
 }
 
 func (r *uffdRegion) has(page uint64) bool { return r.loaded[page/64]&(1<<(page%64)) != 0 }
 
-func (r *uffdRegion) invalidate(start, end uint64) {
+func (r *uffdRegion) isRemoved(page uint64) bool { return r.removed[page/64]&(1<<(page%64)) != 0 }
+
+func (r *uffdRegion) invalidate(start, end uint64, removed bool) {
 	start, end = max(start, r.base), min(end, r.end)
 	if start >= end {
 		return
@@ -196,7 +201,13 @@ func (r *uffdRegion) invalidate(start, end uint64) {
 	first, last := (start-r.base)/r.pageSize, (end-1-r.base)/r.pageSize
 	for word := first / 64; word <= last/64; word++ {
 		lo, hi := max(first, word*64)%64, min(last, word*64+63)%64
-		r.loaded[word] &^= (math.MaxUint64 << lo) & (uint64(math.MaxUint64) >> (63 - hi))
+		mask := (math.MaxUint64 << lo) & (uint64(math.MaxUint64) >> (63 - hi))
+		r.loaded[word] &^= mask
+		if removed {
+			r.removed[word] |= mask
+		} else {
+			r.removed[word] &^= mask
+		}
 	}
 }
 
@@ -208,6 +219,12 @@ type UFFDBacking interface {
 	PlanBatch(offset, maxLen, pageSize int64) (batchLen int64, allZero bool, err error)
 	ReadAt(dst []byte, offset int64) error
 	Close() error
+}
+
+// UFFDFastBacking can serve a read on the poller. A miss returns false, nil
+// and the worker will overwrite the entire destination with ReadAt.
+type UFFDFastBacking interface {
+	TryReadAt(dst []byte, offset int64) (ok bool, err error)
 }
 
 type SparseFileUFFDBacking struct {
@@ -280,6 +297,10 @@ func (b *SparseFileUFFDBacking) ReadAt(dst []byte, off int64) error {
 	}
 	_, err := b.file.ReadAt(dst, off)
 	return err
+}
+
+func (b *SparseFileUFFDBacking) TryReadAt(dst []byte, off int64) (bool, error) {
+	return true, b.ReadAt(dst, off)
 }
 
 func isAllZero(buf []byte) bool {
@@ -414,19 +435,36 @@ func (b *OverlayUFFDBacking) PlanBatch(off, n, page int64) (int64, bool, error) 
 }
 
 func (b *OverlayUFFDBacking) ReadAt(dst []byte, off int64) error {
+	_, err := b.readAt(dst, off, false)
+	return err
+}
+
+func (b *OverlayUFFDBacking) TryReadAt(dst []byte, off int64) (bool, error) {
+	return b.readAt(dst, off, true)
+}
+
+func (b *OverlayUFFDBacking) readAt(dst []byte, off int64, inline bool) (bool, error) {
 	if off < 0 || int64(len(dst)) > b.Size()-off {
-		return io.ErrUnexpectedEOF
+		return true, io.ErrUnexpectedEOF
 	}
 	for len(dst) > 0 {
 		source, data, n := b.span(off, int64(len(dst)))
 		if data != nil {
 			copy(dst[:n], data)
+		} else if inline {
+			fast, ok := source.(UFFDFastBacking)
+			if !ok {
+				return false, nil
+			}
+			if ok, err := fast.TryReadAt(dst[:n], off); !ok || err != nil {
+				return ok, err
+			}
 		} else if err := source.ReadAt(dst[:n], off); err != nil {
-			return err
+			return true, err
 		}
 		off, dst = off+n, dst[n:]
 	}
-	return nil
+	return true, nil
 }
 
 // Only the ioctl boundary is replaceable. Tests exercise the real socket,
@@ -486,6 +524,10 @@ type UFFDHandler struct {
 	poller      *uffdPoller
 	err         error // published by closing done
 
+	// Only the poller writes these. Its fault lookups need no lock.
+	regionsMu sync.Mutex
+	regions   []uffdRegion
+
 	// Serialize post-spawn registration with teardown, without holding the
 	// shard lock while checking the process identity in /proc.
 	watchMu sync.Mutex
@@ -526,6 +568,43 @@ func (h *UFFDHandler) Stats() UFFDStats {
 		CopyIoctls: s.copyIoctls.Load(), ZeroIoctls: s.zeroIoctls.Load(), PrefetchPages: s.prefetchPages.Load(),
 		EExistCount: s.eexistCount.Load(), Errors: s.errors.Load(),
 	}
+}
+
+// RemovedRanges returns the balloon-discarded intervals in backing order.
+// Guest writes after a discard are accounted for by the dirty snapshot.
+func (h *UFFDHandler) RemovedRanges() []OverlayRange {
+	var ranges []OverlayRange
+	h.regionsMu.Lock()
+	for i := range h.regions {
+		r := &h.regions[i]
+		for j, word := range r.removed {
+			for word != 0 {
+				lo := bits.TrailingZeros64(word)
+				n := bits.TrailingZeros64(^(word >> lo))
+				off := int64(r.offset + uint64(j*64+lo)*r.pageSize)
+				length := int64(uint64(n) * r.pageSize)
+				if k := len(ranges); k > 0 && ranges[k-1].end() == off {
+					ranges[k-1].Length += length
+				} else {
+					ranges = append(ranges, OverlayRange{off, length})
+				}
+				word &^= (uint64(1)<<n - 1) << lo
+			}
+		}
+	}
+	h.regionsMu.Unlock()
+	// Host mappings need not follow backing order, or even be disjoint there.
+	sort.Slice(ranges, func(i, j int) bool { return ranges[i].Offset < ranges[j].Offset })
+	out := ranges[:0]
+	for _, r := range ranges {
+		if n := len(out); n > 0 && out[n-1].end() >= r.Offset {
+			last := &out[n-1]
+			last.Length = max(last.end(), r.end()) - last.Offset
+		} else {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 func (h *UFFDHandler) SocketPath() string     { return h.path }
@@ -610,13 +689,6 @@ func (h *UFFDHandler) stop() {
 			p.signal()
 		}
 		p.mu.Unlock()
-		if l != nil {
-			// The poller may be inside ReadAt and unable to finish teardown.
-			// Cancellation must be safe concurrently with I/O and Close.
-			if backing, ok := l.backing.(interface{ CancelReads() }); ok {
-				backing.CancelReads()
-			}
-		}
 	}
 }
 
@@ -641,6 +713,10 @@ type uffdPoller struct {
 	sessions        map[uint64]*uffdSession
 	waiting         map[*uffdSession]struct{} // handshakes and pending closes
 	retries         map[*uffdSession]struct{} // poller only
+
+	workers   int
+	queue     []*uffdSession
+	completed map[*uffdSession]error
 }
 
 func uffdActivePollerShards() int {
@@ -699,13 +775,15 @@ func (p *uffdPoller) start() error {
 	p.sessions = make(map[uint64]*uffdSession)
 	p.waiting = make(map[*uffdSession]struct{})
 	p.retries = make(map[*uffdSession]struct{})
+	p.completed = make(map[*uffdSession]error)
 	return nil
 }
 
 func (p *uffdPoller) stop() {
 	unix.Close(p.wakeFD)
 	unix.Close(p.epollFD)
-	p.sessions, p.waiting, p.retries = nil, nil, nil
+	p.sessions, p.waiting, p.retries, p.completed = nil, nil, nil, nil
+	p.queue = nil
 }
 
 func (p *uffdPoller) register(l *uffdSession) error {
@@ -749,22 +827,24 @@ const (
 	uffdPhaseClosed
 )
 
-// Only the poller touches a session after registration. The public handle
-// doesn't retain the backing, partial mapping or paging buffers after exit.
+// The poller owns fault state. A read worker borrows only the backing and
+// scratch buffer until it publishes completion under the shard lock.
 type uffdSession struct {
 	*UFFDHandler
-	backing  UFFDBacking
-	socket   os.FileInfo
-	phase    uffdPhase
-	fd       int // listener, then accepted connection, then userfaultfd
-	received int // SCM_RIGHTS pending a complete mapping
-	deadline time.Time
-	partial  []byte
-	regions  []uffdRegion
-	scratch  []byte
-	messages [16]uffdMsg
-	pending  []uffdPendingFault
-	retry    uffdRetry
+	backing        UFFDBacking
+	socket         os.FileInfo
+	phase          uffdPhase
+	fd             int // listener, then accepted connection, then userfaultfd
+	received       int // SCM_RIGHTS pending a complete mapping
+	deadline       time.Time
+	partial        []byte
+	scratch        []byte
+	messages       [16]uffdMsg
+	pending        []uffdPendingFault
+	retry          uffdRetry
+	reading        []byte // borrowed from scratch until the worker hands it back
+	readOff        int64
+	muted, peerEOF bool
 }
 
 // NewUFFDHandler takes ownership of backing on success. The caller must
@@ -872,25 +952,82 @@ func (p *uffdPoller) finish(l *uffdSession, err error) bool {
 	if err == errUFFDStopped {
 		err = nil
 	}
-	l.err = errors.Join(err, l.cleanup(), l.backing.Close())
-	if l.err != nil {
-		l.stats.errors.Add(1)
+	l.err = errors.Join(err, l.cleanup())
+	if l.reading != nil {
+		if b, ok := l.backing.(interface{ CancelReads() }); ok {
+			b.CancelReads()
+		}
 	}
-	ready := l.phase == uffdPhaseServing
-	l.phase = uffdPhaseClosed
 	p.mu.Lock()
 	delete(p.waiting, l)
 	delete(p.sessions, l.id)
+	_, completed := p.completed[l]
+	delete(p.completed, l)
+	running := l.reading != nil && !completed
+	if running {
+		if i := slices.Index(p.queue, l); i >= 0 {
+			p.queue = slices.Delete(p.queue, i, i+1)
+			running = false
+		}
+	}
 	last := len(p.sessions) == 0
 	if last {
 		p.stop()
 	}
 	p.mu.Unlock()
-	close(l.done)
-	if !ready {
-		close(l.ready)
+	if !running {
+		l.complete()
 	}
 	return last
+}
+
+func (l *uffdSession) complete() {
+	l.err = errors.Join(l.err, l.backing.Close())
+	if l.err != nil {
+		l.stats.errors.Add(1)
+	}
+	close(l.done)
+	if l.phase != uffdPhaseServing {
+		close(l.ready)
+	}
+	l.phase = uffdPhaseClosed
+}
+
+// Keep at most four reads in flight per shard. A queued session owns just
+// one request, and the last worker exits as soon as the FIFO is empty.
+func (p *uffdPoller) queueRead(l *uffdSession) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.workers < 4 {
+		p.workers++
+		go p.readWorker(l)
+	} else {
+		p.queue = append(p.queue, l)
+	}
+}
+
+func (p *uffdPoller) readWorker(l *uffdSession) {
+	for {
+		err := l.backing.ReadAt(l.reading, l.readOff)
+		p.mu.Lock()
+		if p.sessions[l.id] == l {
+			p.completed[l] = err
+			p.signal()
+		} else {
+			// Detached while reading. The shard may already have restarted.
+			p.mu.Unlock()
+			l.complete()
+			p.mu.Lock()
+		}
+		if len(p.queue) == 0 {
+			p.workers--
+			p.mu.Unlock()
+			return
+		}
+		l, p.queue[0] = p.queue[0], nil
+		p.queue = p.queue[1:]
+		p.mu.Unlock()
+	}
 }
 
 // Established VMs don't participate in deadline scans. The original
@@ -965,6 +1102,14 @@ func (p *uffdPoller) run() {
 			if token == 0 {
 				var buf [8]byte
 				_, _ = unix.Read(p.wakeFD, buf[:])
+				p.mu.Lock()
+				for l, err := range p.completed {
+					l.reading = nil
+					l.retry.fromRead, l.retry.readErr = true, err
+					p.retries[l] = struct{}{}
+					delete(p.completed, l)
+				}
+				p.mu.Unlock()
 				continue
 			}
 			p.mu.Lock()
@@ -973,12 +1118,13 @@ func (p *uffdPoller) run() {
 			if l == nil {
 				continue // stale event for a completed session
 			}
+			_, retrying := p.retries[l]
 			switch {
 			case token&1 != 0 || l.closing.Load():
 				err = errUFFDStopped
 			case l.phase != uffdPhaseServing && time.Until(l.deadline) <= 0:
 				err = l.stopReason()
-			case l.hasPending():
+			case retrying:
 				continue // drain input and retry once below
 			default:
 				err = l.handle(event.Events, mapping[:])
@@ -1027,12 +1173,11 @@ func (l *uffdSession) handle(events uint32, buf []byte) error {
 	case uffdPhaseHandshake:
 		return l.receiveMappings(buf)
 	case uffdPhaseServing:
-		// Level-triggered input is handled one batch at a time. In particular,
-		// don't discard unread messages when HUP arrives together with IN.
+		// Drain messages queued ahead of HUP, even during a slow read.
 		if events&unix.EPOLLIN != 0 {
 			return l.drain()
 		}
-		return errUFFDStopped
+		return l.endInput()
 	default:
 		panic("event for closed UFFD session")
 	}
@@ -1095,10 +1240,13 @@ func (l *uffdSession) receiveMappings(buf []byte) error {
 		return errors.New("invalid UFFD mapping JSON")
 	}
 	l.partial = nil
-	l.regions, err = uffdRegions(mappings, l.backing.Size())
+	regions, err := uffdRegions(mappings, l.backing.Size())
 	if err != nil {
 		return err
 	}
+	l.regionsMu.Lock()
+	l.regions = regions
+	l.regionsMu.Unlock()
 	if err := unix.SetNonblock(l.received, true); err != nil {
 		return err
 	}
@@ -1122,37 +1270,70 @@ type uffdPendingFault struct {
 	removed bool
 }
 
-// Keep the exact unfilled suffix and its scratch buffer across poller turns.
+// Keep the unfilled window across both async reads and ioctl retries.
+// Invalidation can shrink or cancel it without touching the worker's buffer.
 type uffdRetry struct {
-	region       *uffdRegion // nil for WAKE
-	idx, addr    uint64
-	length, done int64
-	zero         bool
+	region         *uffdRegion // nil for WAKE
+	idx, addr      uint64
+	length, done   int64
+	zero, fromRead bool
+	readErr        error
 }
 
-func (l *uffdSession) hasPending() bool { return l.retry.length != 0 || len(l.pending) != 0 }
+func (l *uffdSession) hasPending() bool {
+	return l.reading != nil || l.retry.length != 0 || len(l.pending) != 0
+}
+
+func (l *uffdSession) endInput() error {
+	l.peerEOF = true
+	l.poller.unwatch(l.fd)
+	return l.resumeFaults()
+}
 
 func (l *uffdSession) drain() error {
 	if l.closing.Load() {
 		return errUFFDStopped
 	}
+	if l.peerEOF {
+		return l.resumeFaults()
+	}
+	if l.muted {
+		if err := l.poller.watch(l.fd, l.id<<1); err != nil {
+			return err
+		}
+		l.muted = false
+		return l.resumeFaults()
+	}
 	// Balloon inflation can hold mmap_changing until we read REMOVE. Drain
 	// one batch per turn, deferring faults without overwriting a stalled COPY.
+	const msgSize = int(unsafe.Sizeof(uffdMsg{}))
 	buf := unsafe.Slice((*byte)(unsafe.Pointer(&l.messages[0])), unsafe.Sizeof(l.messages))
+	if l.reading != nil {
+		const maxPending = 256
+		if len(l.pending) >= maxPending {
+			// DEL also suppresses level-triggered HUP until the read returns.
+			l.poller.unwatch(l.fd)
+			l.muted = true
+			return nil
+		}
+		buf = buf[:min(len(buf), (maxPending-len(l.pending))*msgSize)]
+	}
 	n, err := unix.Read(l.fd, buf)
 	if err == unix.EINTR {
+		if l.reading != nil {
+			return nil
+		}
 		return errUFFDRetry
 	}
-	if err == unix.EAGAIN || err == nil && n == 0 && l.hasPending() {
+	if err == unix.EAGAIN {
 		return l.resumeFaults()
 	}
 	if err != nil {
 		return err
 	}
 	if n == 0 {
-		return errUFFDStopped
+		return l.endInput()
 	}
-	const msgSize = int(unsafe.Sizeof(uffdMsg{}))
 	if n%msgSize != 0 {
 		return errors.New("short UFFD event")
 	}
@@ -1178,7 +1359,7 @@ func (l *uffdSession) drain() error {
 			return fmt.Errorf("unsupported UFFD event %#x", msg.event)
 		}
 	}
-	if l.hasPending() {
+	if l.reading == nil && l.hasPending() {
 		return errUFFDRetry
 	}
 	return nil
@@ -1186,11 +1367,13 @@ func (l *uffdSession) drain() error {
 
 func (l *uffdSession) invalidate(msg uffdMsg) {
 	start, end := msg.removeRange()
-	for i := range l.regions {
-		l.regions[i].invalidate(start, end)
-	}
 	// UNMAP cancels faults; REMOVE keeps the mapping but discards its data.
 	unmap := msg.event == UFFD_EVENT_UNMAP
+	l.regionsMu.Lock()
+	for i := range l.regions {
+		l.regions[i].invalidate(start, end, !unmap)
+	}
+	l.regionsMu.Unlock()
 	keep := l.pending[:0]
 	for _, f := range l.pending {
 		if start <= f.addr && f.addr < end {
@@ -1224,11 +1407,21 @@ func (l *uffdSession) invalidate(msg uffdMsg) {
 }
 
 func (l *uffdSession) resumeFaults() error {
+	if l.reading != nil {
+		return nil
+	}
 	if r := l.retry; r.length != 0 {
 		var err error
 		if r.region == nil {
-			err = l.wake(r.addr, uint64(r.length))
+			// A REMOVE since WAKE failed makes this a missing page again.
+			err = l.fault(r.addr, r.zero)
 		} else {
+			if r.fromRead && !r.zero {
+				if r.readErr != nil {
+					return r.readErr
+				}
+				r.length, r.zero = uffdPageRun(l.scratch[:r.length], int64(r.region.pageSize))
+			}
 			err = l.populate(r.region, r.idx, r.addr, r.length, r.zero, r.done)
 		}
 		if err != nil {
@@ -1240,7 +1433,7 @@ func (l *uffdSession) resumeFaults() error {
 		if l.closing.Load() {
 			return errUFFDStopped
 		}
-		if err := l.fault(f.addr, f.removed); err != nil {
+		if err := l.fault(f.addr, f.removed); err != nil || l.reading != nil {
 			if l.closing.Load() {
 				return errUFFDStopped
 			}
@@ -1249,6 +1442,9 @@ func (l *uffdSession) resumeFaults() error {
 		}
 	}
 	l.pending = l.pending[:0]
+	if l.peerEOF {
+		return errUFFDStopped
+	}
 	return nil
 }
 
@@ -1275,15 +1471,17 @@ func (l *uffdSession) fault(addr uint64, removed bool) error {
 	if r.has(idx) {
 		return l.wake(addr, page)
 	}
-	if removed {
-		return l.populate(r, idx, addr, int64(page), true, 0)
-	}
+	removed = removed || r.isRemoved(idx)
 	limit := min(max(1, uint64(l.prefetch)/page), (r.end-addr)/page)
 	pages := uint64(1)
-	for pages < limit && !r.has(idx+pages) {
+	for pages < limit && !r.has(idx+pages) && r.isRemoved(idx+pages) == removed {
 		pages++
 	}
-	off, window := int64(r.offset+(addr-r.base)), int64(pages*page)
+	window := int64(pages * page)
+	if removed {
+		return l.populate(r, idx, addr, window, true, 0)
+	}
+	off := int64(r.offset + (addr - r.base))
 	n, zero, err := l.backing.PlanBatch(off, window, int64(page))
 	if err != nil {
 		return err
@@ -1293,8 +1491,18 @@ func (l *uffdSession) fault(addr uint64, removed bool) error {
 	}
 	if !zero {
 		buf := l.buffer(n)
-		if err := l.backing.ReadAt(buf, off); err != nil {
-			return err
+		fast, ok := l.backing.(UFFDFastBacking)
+		if ok {
+			ok, err = fast.TryReadAt(buf, off)
+			if err != nil {
+				return err
+			}
+		}
+		if !ok {
+			l.retry = uffdRetry{region: r, idx: idx, addr: addr, length: n}
+			l.reading, l.readOff = buf, off
+			l.poller.queueRead(l)
+			return nil
 		}
 		n, zero = uffdPageRun(buf, int64(page))
 	}
@@ -1316,6 +1524,9 @@ func (l *uffdSession) wake(addr, page uint64) error {
 
 func (l *uffdSession) populate(r *uffdRegion, idx, addr uint64, length int64, zero bool, done int64) error {
 	page := int64(r.pageSize)
+	if !zero && r.isRemoved(idx+uint64(done/page)) {
+		zero = true
+	}
 	for !l.closing.Load() {
 		var count int64
 		var err error
@@ -1355,7 +1566,7 @@ func (l *uffdSession) populate(r *uffdRegion, idx, addr uint64, length int64, ze
 		case unix.EINTR, unix.EAGAIN:
 			// Retry only the suffix, after draining any queued invalidations.
 			if done < length {
-				l.retry = uffdRetry{r, idx, addr, length, done, zero}
+				l.retry = uffdRetry{region: r, idx: idx, addr: addr, length: length, done: done, zero: zero}
 				return errUFFDRetry
 			}
 		case unix.EEXIST:
@@ -1372,8 +1583,8 @@ func (l *uffdSession) populate(r *uffdRegion, idx, addr uint64, length int64, ze
 		case unix.ESRCH, unix.EBADF:
 			return errUFFDStopped
 		case unix.EINVAL, unix.ENOTSUP:
-			// hugetlbfs may lack UFFDIO_ZEROPAGE. Copy actual zeroes instead.
-			if !zero || page <= int64(os.Getpagesize()) {
+			// Not every mapping supports ZEROPAGE. Copy actual zeroes instead.
+			if !zero {
 				return err
 			}
 			clear(l.buffer(length))

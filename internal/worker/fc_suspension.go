@@ -330,7 +330,7 @@ func (f *Firecracker) captureHibernation(ctx context.Context, i core.Instance, d
 	}
 	source := fcHibernationSource{rootfs: filepath.Join(vm, "rootfs.ext4"), templateID: i.TemplateID, inodes: uint32(geom.InodesCount)}
 	// Missing origins (old workers), evicted templates and mismatches require
-	// a self-contained Full. Never interpret a dirty-memory hole as zero.
+	// a self-contained Full. Only known balloon discards turn dirty holes into zeroes.
 	if o, e := f.readVMOrigin(i.ID); e == nil && o.BaseSnapshotID != "" && fcFileHasSize(source.rootfs, o.BaseRootfsBytes) {
 		defer f.releaseTemplate(f.pinTemplateBase(o.BaseSnapshotID))
 		source.base, _ = o.fcSnapshotBase.open(ctx, filepath.Join(f.Config().Home, "snapshots", o.BaseSnapshotID))
@@ -354,6 +354,11 @@ func (f *Firecracker) captureHibernation(ctx context.Context, i core.Instance, d
 	span.End()
 	if err != nil {
 		return err
+	}
+	if source.dirtyRAM {
+		if h := f.uffdHandler(i.ID); h != nil {
+			source.removed = h.RemovedRanges()
+		}
 	}
 	span = phasetrace.StartFromContext(ctx, phasetrace.CategoryHibernate, "encode_diff")
 	m, err := source.encode(ctx, dir)

@@ -146,6 +146,18 @@ func (c *SharedChunkCache) publish(s *fcSharedShard, entry *fcSharedChunk, prefe
 	s.mu.Unlock()
 }
 
+func (c *SharedChunkCache) shard(key SharedChunkKey) *fcSharedShard {
+	return &c.shards[(uint32(key.CompressedSHA256[0])^key.ChunkIdx)&(fcSharedChunkShards-1)]
+}
+
+func (c *SharedChunkCache) resident(key SharedChunkKey) bool {
+	s := c.shard(key)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry := s.items[key]
+	return entry != nil && entry.element != nil
+}
+
 // load borrows the same read-only slice for hits and coalesced waiters.
 // Never yield a flight after claiming it: a foreground fault might be
 // waiting on this very result. The preemption unit is one read + unpack.
@@ -153,7 +165,7 @@ func (c *SharedChunkCache) load(key SharedChunkKey, b *fcChunkPager, prefetch bo
 	if c.maxBytes == 0 {
 		return read()
 	}
-	s := &c.shards[(uint32(key.CompressedSHA256[0])^key.ChunkIdx)&(fcSharedChunkShards-1)]
+	s := c.shard(key)
 	var stop <-chan struct{}
 	if prefetch {
 		stop = b.stop

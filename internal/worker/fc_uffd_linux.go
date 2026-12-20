@@ -225,6 +225,46 @@ func (b *fcChunkPager) PlanBatch(off, maxLen, page int64) (n int64, zero bool, e
 	return n, zero, err
 }
 
+func (b *fcChunkPager) TryReadAt(dst []byte, off int64) (bool, error) {
+	if !b.canReadInline(off, int64(len(dst))) {
+		return false, nil
+	}
+	return true, b.ReadAt(dst, off)
+}
+
+// Probe without charging a fault, starting prefetch or joining a cache
+// flight. Release life before ReadAt takes its own read lock.
+func (b *fcChunkPager) canReadInline(off, length int64) bool {
+	b.life.RLock()
+	defer b.life.RUnlock()
+	if b.layers == nil || off < 0 || length > b.Size()-off {
+		return true // ReadAt reports the error without doing I/O.
+	}
+	for length > 0 {
+		ref, n := b.resolve(off, length)
+		if ref.layer < 0 {
+			if _, ok := b.base.(firecracker.UFFDFastBacking); !ok {
+				return false
+			}
+		} else if layer := &b.layers[ref.layer]; layer.entries[ref.index].kind != fcChunkKindZero {
+			if b.shared != nil {
+				if !b.shared.resident(SharedChunkKey{CompressedSHA256: layer.digest, ChunkIdx: uint32(ref.index)}) {
+					return false
+				}
+			} else {
+				b.mu.Lock()
+				hit := b.cache[ref] != nil
+				b.mu.Unlock()
+				if !hit {
+					return false
+				}
+			}
+		}
+		off, length = off+n, length-n
+	}
+	return true
+}
+
 func (b *fcChunkPager) ReadAt(dst []byte, off int64) error {
 	if b.trace != nil {
 		defer b.trace.Start(phasetrace.CategoryUFFD, "chunk_read").End()
