@@ -145,6 +145,13 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	if err != nil {
 		return nil, err
 	}
+	if cfg.PostgresDSNFile != "" {
+		// Borrow the schema-scoped pool already closed by the vault on shutdown.
+		if err = s.idempotency.initPostgres(ctx, s.secrets.db); err != nil {
+			_ = s.secrets.Close()
+			return nil, fmt.Errorf("initialize create idempotency: %w", err)
+		}
+	}
 	if s.volumes, err = openVolumes(ctx, &cfg); err == nil {
 		err = s.configureExecution(ctx)
 	}

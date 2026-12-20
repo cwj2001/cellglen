@@ -44,6 +44,9 @@ func writeStepError(w http.ResponseWriter, err error) {
 		status = http.StatusBadRequest
 	case errors.Is(err, ErrSandboxNotFound), errors.Is(err, ErrStepNotFound):
 		status = http.StatusNotFound
+	case errors.Is(err, ErrRewindVolumesAttached):
+		writeStepJSON(w, http.StatusConflict, map[string]string{"error": "rewind_volumes_attached"})
+		return
 	case errors.Is(err, ErrStepExists), errors.Is(err, ErrRewindInProgress):
 		status = http.StatusConflict
 	}

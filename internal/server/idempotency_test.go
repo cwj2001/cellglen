@@ -71,6 +71,113 @@ func requireKeyedCreate(t *testing.T, w *httptest.ResponseRecorder) string {
 	return result.SandboxID
 }
 
+func TestIdempotencyReplay(t *testing.T) {
+	check := func(t *testing.T, a, b *Server, apiKey string) {
+		post := func(s *Server, path, body string, trace bool) *httptest.ResponseRecorder {
+			r := httptest.NewRequestWithContext(t.Context(), "POST", path, strings.NewReader(body))
+			r.Header.Set("X-API-KEY", apiKey)
+			r.Header.Set("Idempotency-Key", "retry")
+			if trace {
+				r.Header.Set(phaseTraceHeader, "1")
+			}
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, r)
+			return w
+		}
+		if w := post(b, "/sandboxes", `{"unknown":1}`, false); w.Code != 400 {
+			t.Fatalf("invalid create: %d", w.Code)
+		}
+		const body = `{"envVars":{"PRIVATE":"retained"}}`
+		first := post(a, "/v2/sandboxes", body, true)
+		requireKeyedCreate(t, first)
+		if a != b {
+			if err := a.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if a.idempotency.pg.PingContext(t.Context()) == nil {
+				t.Fatal("controller left its PostgreSQL pool open")
+			}
+		}
+		for _, trace := range []bool{true, false} {
+			replay := post(b, "/sandboxes", body, trace)
+			requireKeyedCreate(t, replay)
+			want := first.Header().Get(phaseTraceHeader)
+			if want == "" || replay.Body.String() != first.Body.String() {
+				t.Fatal("missing original trace or changed creation response")
+			}
+			if !trace {
+				want = ""
+			}
+			if replay.Header().Get(phaseTraceHeader) != want {
+				t.Fatalf("incorrect replay trace (requested=%v)", trace)
+			}
+		}
+		if w := post(b, "/sandboxes", body+" ", false); w.Code != 409 {
+			t.Fatalf("different body: %d", w.Code)
+		}
+	}
+	t.Run("memory", func(t *testing.T) {
+		s, _ := keyedCreateServer(t)
+		s.cfg.PhaseTrace = true
+		check(t, s, s, "test-key")
+	})
+	t.Run("postgres", func(t *testing.T) {
+		f := newControllerHTTPFixtureConfigured(t, nil, 1, 1, func(c *Config) { c.PhaseTrace = true })
+		peer, err := New(t.Context(), privatePublicationConfig(t, f.app.cfg))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer peer.Close()
+		check(t, f.app, peer, f.key)
+	})
+}
+
+func TestIdempotencyPostgresPending(t *testing.T) {
+	f := newControllerHTTPFixture(t)
+	c := &f.app.idempotency
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	e := createEntry{key: "pending", fingerprint: sha256.Sum256([]byte(`{}`))}
+	claim := func(token string, ttl time.Duration) {
+		t.Helper()
+		if claimed, err := c.claimPostgres(ctx, &e, token, ttl); err != nil || !claimed {
+			t.Fatalf("claim %s: claimed=%v err=%v", token, claimed, err)
+		}
+	}
+	claim("expired", 75*time.Millisecond)
+	claim("current", time.Minute)
+	e.status = 201
+	if err := c.finishPostgres(ctx, &e, "expired"); err == nil {
+		t.Fatal("stale owner completed a replacement claim")
+	}
+	e.status = 400
+	if err := c.finishPostgres(ctx, &e, "expired"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.claimPostgres(ctx, &createEntry{key: e.key}, "different", time.Minute); err != errIdempotencyConflict {
+		t.Fatalf("pending fingerprint mismatch: %v", err)
+	}
+	waiter := createEntry{key: e.key, fingerprint: e.fingerprint}
+	wait, stop := context.WithTimeout(ctx, 75*time.Millisecond)
+	defer stop()
+	if _, err := c.claimPostgres(wait, &waiter, "waiter", time.Minute); err == nil || wait.Err() != context.DeadlineExceeded {
+		t.Fatalf("pending waiter did not honor deadline: %v", err)
+	}
+	// Even after the owner's request is canceled, a failure must release the key.
+	released := make(chan error, 1)
+	time.AfterFunc(75*time.Millisecond, func() { released <- c.finishPostgres(wait, &e, "current") })
+	claimed, err := c.claimPostgres(ctx, &waiter, "retry", time.Minute)
+	if releaseErr := <-released; releaseErr != nil || err != nil || !claimed {
+		t.Fatalf("waiting retry: claimed=%v err=%v release=%v", claimed, err, releaseErr)
+	}
+	waiter.status, waiter.body, waiter.trace = 201, []byte(`{"sandboxID":"new"}`), ""
+	time.AfterFunc(75*time.Millisecond, func() { released <- c.finishPostgres(ctx, &waiter, "retry") })
+	claimed, err = c.claimPostgres(ctx, &e, "duplicate", time.Minute)
+	if finishErr := <-released; finishErr != nil || err != nil || claimed || e.status != 201 || string(e.body) != string(waiter.body) {
+		t.Fatalf("waiting replay: claimed=%v status=%d err=%v finish=%v", claimed, e.status, err, finishErr)
+	}
+}
+
 func TestCreateIdempotencyHeaders(t *testing.T) {
 	s, n := keyedCreateServer(t)
 	for _, values := range [][]string{{""}, {"   "}, {strings.Repeat("a", 129)}, {"a\nb"}, {"a\x00"}, {"\x7f"}, {"café"}, {"same", "same"}} {
