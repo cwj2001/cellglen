@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -537,6 +538,9 @@ func TestRangeChunkReaderRetryTransient503(t *testing.T) {
 	pages := rangeTestPages(1)
 	busy := &RangeStatusError{StatusCode: 503, Message: "SlowDown", Err: ErrRangeTransient}
 	var delays []time.Duration
+	withinJitter := func(d, limit time.Duration) bool {
+		return d > 0 && d >= limit/2 && d <= limit
+	}
 	record := func(ctx context.Context, d time.Duration) error {
 		delays = append(delays, d)
 		return ctx.Err()
@@ -544,14 +548,14 @@ func TestRangeChunkReaderRetryTransient503(t *testing.T) {
 	t.Run("recover", func(t *testing.T) {
 		delays = nil
 		c := newRangeTestClient(t, pages, EncodeRangeChunkOptions{})
-		r := openRangeTestReader(t, c, RangeChunkReaderOptions{Sleep: record})
-		c.getErrors = []error{busy, busy}
+		r := openRangeTestReader(t, c, RangeChunkReaderOptions{Sleep: record, MaxRetries: 4, RetryMaxBackoff: 75 * time.Millisecond})
+		c.getErrors = []error{busy, busy, busy, busy}
 		got, err := r.ReadChunk(t.Context(), 0)
 		if err != nil || !bytes.Equal(got, pages[0]) {
 			t.Fatalf("retried read: %v", err)
 		}
-		want := []time.Duration{25 * time.Millisecond, 50 * time.Millisecond}
-		if !slices.Equal(delays, want) || r.Stats().Retries != 2 || len(c.calls) != 3 {
+		want := []time.Duration{25 * time.Millisecond, 50 * time.Millisecond, 75 * time.Millisecond, 75 * time.Millisecond}
+		if !slices.EqualFunc(delays, want, withinJitter) || r.Stats().Retries != 4 || len(c.calls) != 5 {
 			t.Fatalf("delays=%v GETs=%v stats=%+v", delays, c.calls, r.Stats())
 		}
 	})
@@ -563,7 +567,7 @@ func TestRangeChunkReaderRetryTransient503(t *testing.T) {
 		c.getErrors = []error{busy, busy, busy, busy, busy}
 		_, err := r.ReadChunk(t.Context(), 0)
 		want := []time.Duration{10 * time.Millisecond, 20 * time.Millisecond, 25 * time.Millisecond}
-		if !errors.Is(err, ErrRangeTransient) || !slices.Equal(delays, want) || len(c.calls) != opts.MaxRetries+1 || r.Stats().Retries != 3 {
+		if !errors.Is(err, ErrRangeTransient) || !slices.EqualFunc(delays, want, withinJitter) || len(c.calls) != opts.MaxRetries+1 || r.Stats().Retries != 3 {
 			t.Fatalf("error=%v delays=%v GETs=%v stats=%+v", err, delays, c.calls, r.Stats())
 		}
 	})
@@ -585,9 +589,9 @@ func TestRangeChunkReaderRetryTransient503(t *testing.T) {
 		c := newRangeTestClient(t, pages, EncodeRangeChunkOptions{})
 		c.headErrors = []error{busy}
 		c.getErrors = []error{busy, nil, busy}
-		opts := RangeChunkReaderOptions{Sleep: record, MaxRetries: 1, InitialTailReadBytes: RangeChunkFooterSize}
+		opts := RangeChunkReaderOptions{Sleep: record, MaxRetries: 1, RetryBaseBackoff: time.Nanosecond, InitialTailReadBytes: RangeChunkFooterSize}
 		r := openRangeTestReader(t, c, opts)
-		if s := r.Stats(); s.Retries != 3 || s.RangeRequests != 4 || c.heads != 2 || len(delays) != 3 {
+		if s := r.Stats(); s.Retries != 3 || s.RangeRequests != 4 || c.heads != 2 || !slices.EqualFunc(delays, []time.Duration{1, 1, 1}, withinJitter) {
 			t.Fatalf("HEADs=%d delays=%v stats=%+v", c.heads, delays, s)
 		}
 	})
@@ -786,16 +790,16 @@ func TestRangeChunkReaderZstdCorruption(t *testing.T) {
 	}
 }
 
-// Only the first payload GET blocks. Another fault and Close must both make
-// progress without waiting for the remote object store.
+// Block the first page without blocking unrelated requests or Close.
 type blockedRangeClient struct {
 	*rangeTestClient
 	started, release chan struct{}
+	once             sync.Once
 }
 
 func (c *blockedRangeClient) GetObjectRange(ctx context.Context, key string, off, n int64, etag string) ([]byte, error) {
 	if off == 0 && n == rangePage {
-		close(c.started)
+		c.once.Do(func() { close(c.started) })
 		select {
 		case <-c.release:
 		case <-ctx.Done():
@@ -805,15 +809,104 @@ func (c *blockedRangeClient) GetObjectRange(ctx context.Context, key string, off
 	return c.rangeTestClient.GetObjectRange(ctx, key, off, n, etag)
 }
 
-func TestRangeChunkReaderCloseDuringGET(t *testing.T) {
-	pages := rangeTestPages(2)
-	c := &blockedRangeClient{newRangeTestClient(t, pages, EncodeRangeChunkOptions{}), make(chan struct{}), make(chan struct{})}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	r, err := OpenRangeChunkReader(ctx, c, rangeTestKey, RangeChunkReaderOptions{})
+func openBlockedRangeReader(t *testing.T, pages [][]byte, opts RangeChunkReaderOptions) (*RangeChunkReader, *blockedRangeClient) {
+	t.Helper()
+	c := &blockedRangeClient{
+		rangeTestClient: newRangeTestClient(t, pages, EncodeRangeChunkOptions{}),
+		started:         make(chan struct{}),
+		release:         make(chan struct{}),
+	}
+	r, err := OpenRangeChunkReader(t.Context(), c, rangeTestKey, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { r.Close() })
+	c.takeCalls()
+	return r, c
+}
+
+func TestRangeChunkReaderSharedMiss(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pages := rangeTestPages(1)
+		r, c := openBlockedRangeReader(t, pages, RangeChunkReaderOptions{DisableCache: true})
+		before := r.Stats()
+		var got [16][]byte
+		var wg sync.WaitGroup
+		for i := range got {
+			wg.Go(func() {
+				data, err := r.ReadChunk(t.Context(), 0)
+				if err != nil {
+					t.Error(err)
+				}
+				got[i] = data
+			})
+		}
+		synctest.Wait() // All readers are blocked on the GET or its result.
+		close(c.release)
+		wg.Wait()
+		if calls, stats := c.takeCalls(), r.Stats(); len(calls) != 1 || stats.RangeRequests-before.RangeRequests != 1 || stats.CacheMisses != 1 {
+			t.Fatalf("GETs=%v stats=%+v", calls, stats)
+		}
+		for i, data := range got {
+			if !bytes.Equal(data, pages[0]) {
+				t.Fatalf("reader %d received incorrect or shared bytes", i)
+			}
+			data[0] ^= 1
+		}
+	})
+}
+
+func TestRangeChunkReaderFailedLeader(t *testing.T) {
+	for _, failure := range []error{ErrUnavailable, context.Canceled, context.DeadlineExceeded} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pages := rangeTestPages(2)
+				r, c := openBlockedRangeReader(t, pages, RangeChunkReaderOptions{MaxRangeBytes: rangePage})
+				c.getErrors = []error{failure}
+				leader := make(chan error, 1)
+				go func() {
+					_, err := r.ReadChunks(t.Context(), []int{0, 1})
+					leader <- err
+				}()
+				<-c.started
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				canceled := make(chan error, 1)
+				go func() {
+					_, err := r.ReadChunk(ctx, 0)
+					canceled <- err
+				}()
+				// The leader will fail before it can start the second span.
+				var got []byte
+				var err error
+				go func() { got, err = r.ReadChunk(t.Context(), 1) }()
+				synctest.Wait()
+				cancel()
+				if err := <-canceled; !errors.Is(err, context.Canceled) {
+					t.Fatalf("canceled waiter: %v", err)
+				}
+				close(c.release)
+				if err := <-leader; !errors.Is(err, failure) {
+					t.Fatalf("leader: %v", err)
+				}
+				synctest.Wait()
+				if failure == ErrUnavailable {
+					if !errors.Is(err, failure) || len(c.takeCalls()) != 1 {
+						t.Fatalf("waiter did not share failure: %v", err)
+					}
+				} else if err != nil || !bytes.Equal(got, pages[1]) || len(c.takeCalls()) != 2 {
+					t.Fatalf("waiter did not recover from leader cancellation: %v", err)
+				}
+			})
+		})
+	}
+}
+
+func TestRangeChunkReaderCloseDuringGET(t *testing.T) {
+	pages := rangeTestPages(2)
+	r, c := openBlockedRangeReader(t, pages, RangeChunkReaderOptions{})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	done := make(chan error, 1)
 	go func() {
 		_, err := r.ReadChunk(ctx, 0)

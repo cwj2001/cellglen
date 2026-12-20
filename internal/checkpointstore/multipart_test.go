@@ -108,6 +108,22 @@ func (m *multipartFixture) serve(w http.ResponseWriter, r *http.Request, query u
 			s3Error(w, 400, "InvalidPart")
 			return true
 		}
+		if src := r.Header.Get("X-Amz-Copy-Source"); src != "" {
+			if src != m.base.config.Bucket+"/"+key || r.Header.Get("X-Amz-Copy-Source-If-Match") != m.base.quotedETag(key) {
+				s3Error(w, 412, "PreconditionFailed")
+				return true
+			}
+			data := m.base.objects[key]
+			var start, end int
+			if _, err := fmt.Sscanf(r.Header.Get("X-Amz-Copy-Source-Range"), "bytes=%d-%d", &start, &end); err != nil || start < 0 || end < start || end >= len(data) {
+				s3Error(w, 416, "InvalidRange")
+				return true
+			}
+			session.parts[number] = data[start : end+1]
+			w.Header().Set("Content-Type", "application/xml")
+			fmt.Fprintf(w, `<CopyPartResult><ETag>"opaque-part-%d"</ETag></CopyPartResult>`, number)
+			return true
+		}
 		data, err := io.ReadAll(io.LimitReader(r.Body, 32*1024*1024+1))
 		if err != nil || int64(len(data)) != r.ContentLength || len(data) > 32*1024*1024 {
 			s3Error(w, 400, "IncompleteBody")

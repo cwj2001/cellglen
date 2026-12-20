@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -92,6 +93,20 @@ func ServeObjects(w http.ResponseWriter, r *http.Request, objects map[string][]b
 	w.Header().Set("Last-Modified", "Mon, 02 Jan 2006 15:04:05 GMT")
 	switch r.Method {
 	case http.MethodPut:
+		if src := r.Header.Get("X-Amz-Copy-Source"); src != "" {
+			source, err := url.PathUnescape(src)
+			if err != nil || strings.TrimPrefix(source, "/") != "private-checkpoints/"+key {
+				fail(400, "InvalidRequest")
+			} else if !exists {
+				fail(404, "NoSuchKey")
+			} else if tag := etag(body); r.Header.Get("X-Amz-Copy-Source-If-Match") != tag {
+				fail(412, "PreconditionFailed")
+			} else {
+				w.Header().Set("Content-Type", "application/xml")
+				fmt.Fprintf(w, `<CopyObjectResult><ETag>%s</ETag><LastModified>2006-01-02T15:04:05Z</LastModified></CopyObjectResult>`, tag)
+			}
+			return
+		}
 		if match := r.Header.Get("If-Match"); match != "" {
 			if !exists || match != "*" && match != etag(body) {
 				fail(412, "PreconditionFailed")
