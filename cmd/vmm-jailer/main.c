@@ -36,6 +36,10 @@
 #define SYS_pivot_root 155
 #endif
 #endif
+#ifndef SYS_landlock_create_ruleset
+#define SYS_landlock_create_ruleset 444
+#define SYS_landlock_restrict_self 446
+#endif
 #ifndef PR_SET_MEMORY_MERGE
 #define PR_SET_MEMORY_MERGE 67
 #endif
@@ -64,12 +68,16 @@ struct open_how { uint64_t flags, mode, resolve; };
 #define RESOLVE_NO_MAGICLINKS 0x02
 #endif
 
-// VMMJ v1: network byte order, id_len and path_len bytes, optional volume FDs, and EOF.
+// VMMJ v1: network byte order, ID and path bytes, optional volumes, optional RO drives, EOF.
 // Keep in sync with encodeJailSpecBinary in cmd/vmm-helper/lifecycle.go.
 #define JAIL_FLAG_UFFD (1U << 0)
 #define JAIL_FLAG_MEMORY_MERGE (1U << 1)
 #define JAIL_FLAG_VOLUMES (1U << 2)
+#define JAIL_FLAG_AIR_GAPPED (1U << 3)
+#define JAIL_FLAG_VSOCK (1U << 4)
+#define JAIL_FLAG_RO_DRIVES (1U << 5)
 #define MAX_VOLUME_SLOTS 8
+#define MAX_RO_DRIVES 2
 struct header {
     char magic[4];
     uint8_t version, flags;
@@ -83,6 +91,7 @@ struct jail_spec {
     uid_t uid;
     int uffd, memory_merge, root, out, disk, binary, kernel, backend, state, netns, devices[4];
     int placeholders[MAX_VOLUME_SLOTS], images[MAX_VOLUME_SLOTS];
+    int air_gapped, vsock, ro_drives[MAX_RO_DRIVES];
     char id[65], root_path[PATH_MAX];
 };
 
@@ -160,7 +169,8 @@ static void read_spec(struct jail_spec *s)
     struct header h;
     read_exact(&h, sizeof(h));
     if (memcmp(h.magic, "VMMJ", 4) || h.version != 1 ||
-        (h.flags & ~(JAIL_FLAG_UFFD | JAIL_FLAG_MEMORY_MERGE | JAIL_FLAG_VOLUMES)))
+        (h.flags & ~(JAIL_FLAG_UFFD | JAIL_FLAG_MEMORY_MERGE | JAIL_FLAG_VOLUMES |
+                     JAIL_FLAG_AIR_GAPPED | JAIL_FLAG_VSOCK | JAIL_FLAG_RO_DRIVES)))
         fail("invalid request header");
     size_t id_len = ntohs(h.id_len), path_len = ntohl(h.path_len);
     if (!id_len || id_len >= sizeof(s->id) || !path_len || path_len >= sizeof(s->root_path))
@@ -175,9 +185,14 @@ static void read_spec(struct jail_spec *s)
     s->disk = required_fd(h.disk);
     s->binary = required_fd(h.binary);
     s->kernel = required_fd(h.kernel);
-    s->netns = required_fd(h.netns);
+    s->air_gapped = !!(h.flags & JAIL_FLAG_AIR_GAPPED);
+    s->vsock = !!(h.flags & JAIL_FLAG_VSOCK);
+    if (s->air_gapped && (!s->vsock || h.devices[1]))
+        fail("invalid air-gapped network descriptors");
+    // Only a no-NIC child born with CLONE_NEWNET may omit setns.
+    s->netns = s->air_gapped && ntohl(h.netns) == UINT32_MAX ? -1 : required_fd(h.netns);
     for (int i = 0; i < 4; ++i)
-        s->devices[i] = required_fd(h.devices[i]);
+        s->devices[i] = s->air_gapped && i == 1 ? 0 : required_fd(h.devices[i]);
     if ((!h.state && (h.backend || s->uffd)) || (h.state && !h.backend))
         fail("invalid restore descriptors");
     s->state = h.state ? required_fd(h.state) : 0;
@@ -198,6 +213,12 @@ static void read_spec(struct jail_spec *s)
             s->placeholders[i] = placeholders[i] ? required_fd(placeholders[i]) : 0;
             s->images[i] = images[i] ? required_fd(images[i]) : 0;
         }
+    }
+    if (h.flags & JAIL_FLAG_RO_DRIVES) {
+        uint32_t drives[MAX_RO_DRIVES];
+        read_exact(drives, sizeof(drives));
+        s->ro_drives[0] = required_fd(drives[0]);
+        s->ro_drives[1] = drives[1] ? required_fd(drives[1]) : 0;
     }
     char extra;
     if (read_some(&extra, 1))
@@ -263,7 +284,8 @@ static void merge_memory(const struct jail_spec *s)
 
 static void enter_jail(const struct jail_spec *s)
 {
-    check(setns(s->netns, CLONE_NEWNET), "setns");
+    if (s->netns != -1)
+        check(setns(s->netns, CLONE_NEWNET), "setns");
     check(mount("", "/", "", MS_REC | MS_PRIVATE, ""), "private mounts");
     int dest = absolute(s->root_path);
     struct stat before, target;
@@ -274,12 +296,16 @@ static void enter_jail(const struct jail_spec *s)
     attach(s->root, dest, "attach jail root");
     int root = absolute(s->root_path);
     jail_dir(root, "dev", 0755, 0);
-    jail_dir(root, "dev/net", 0755, 0);
+    if (!s->air_gapped)
+        jail_dir(root, "dev/net", 0755, 0);
+    if (s->vsock)
+        jail_dir(root, "vsock", 0700, s->uid);
     jail_dir(root, "restore", 0755, 0);
     jail_dir(root, "run", 0711, s->uid);
     jail_dir(root, "proc", 0555, 0);
     jail_file(root, s->devices[0], "dev/kvm");
-    jail_file(root, s->devices[1], "dev/net/tun");
+    if (!s->air_gapped)
+        jail_file(root, s->devices[1], "dev/net/tun");
     jail_file(root, s->devices[2], "dev/null");
     jail_file(root, s->devices[3], "dev/urandom");
     jail_file(root, s->binary, "firecracker");
@@ -297,6 +323,12 @@ static void enter_jail(const struct jail_spec *s)
                 jail_file(root, s->images[i], name);
             }
         }
+    }
+    if (s->ro_drives[0]) {
+        jail_dir(root, "shared", 0755, 0);
+        jail_file(root, s->ro_drives[0], "shared/ro0");
+        if (s->ro_drives[1])
+            jail_file(root, s->ro_drives[1], "shared/ro1");
     }
     check(mkdirat(root, "out", 0700), "mkdir out");
     int out = beneath(root, "out", O_RDONLY | O_DIRECTORY, 0);
@@ -323,6 +355,14 @@ static void enter_jail(const struct jail_spec *s)
     check(setresgid(s->uid, s->uid, s->uid), "setresgid");
     check(setresuid(s->uid, s->uid, s->uid), "setresuid");
     check(prctl(PR_SET_NO_NEW_PRIVS, 1UL, 0UL, 0UL, 0UL), "no_new_privs");
+    if (s->air_gapped && s->netns != -1) {
+        // With a shared empty netns, isolate abstract AF_UNIX sockets too.
+        // Landlock ABI v6: handled_access_fs, handled_access_net, scoped.
+        const uint64_t scope[] = {0, 0, 1 /* LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET */};
+        int fd = check(syscall(SYS_landlock_create_ruleset, scope, sizeof(scope), 0), "socket scope");
+        check(syscall(SYS_landlock_restrict_self, fd, 0), "restrict socket scope");
+        check(close(fd), "close socket scope");
+    }
     char *args[] = {"/firecracker", "--api-sock", "/run/api.sock", "--id", (char *)s->id, NULL};
     char *env[] = {"PATH=/", NULL};
     merge_memory(s);

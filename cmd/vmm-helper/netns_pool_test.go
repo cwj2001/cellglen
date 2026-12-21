@@ -151,7 +151,8 @@ func TestWarmPoolWatermark(t *testing.T) {
 		slots int
 		env   string
 		want  int
-	}{{1, "", 0}, {3, "", 1}, {15, "", 7}, {512, "", 128}, {8, "-1", 4}, {8, "invalid", 4}, {8, "5", 5}, {8, "99", 8}, {8, "0", 0}} {
+	}{{1, "", 0}, {3, "", 1}, {15, "", 7}, {512, "", 256}, {1024, "", 256}, {1024, "400", 400},
+		{8, "-1", 4}, {8, "invalid", 4}, {8, "5", 4}, {8, "99", 4}, {8, "0", 0}} {
 		t.Setenv(warmPoolEnvVar, tc.env)
 		if got := warmPoolWatermark(firecracker.JailConfig{Slots: tc.slots}); got != tc.want {
 			t.Errorf("slots=%d env=%q: got %d, want %d", tc.slots, tc.env, got, tc.want)
@@ -169,6 +170,7 @@ func TestWarmPoolWatermark(t *testing.T) {
 func TestWarmPoolRefillAndDrain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, f := slotNetworkFixture(t)
+		h.config.Slots = 14
 		if err := h.save(state{ID: "occupied", Index: 1}); err != nil {
 			t.Fatal(err)
 		}
@@ -176,7 +178,7 @@ func TestWarmPoolRefillAndDrain(t *testing.T) {
 		defer h.teardown.Close(0)
 		block := make(chan struct{})
 		defer close(block)
-		if err := h.teardown.Enqueue(2, func() error { <-block; return nil }, nil); err != nil {
+		if err := h.teardown.Enqueue(2, func() error { <-block; return nil }, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		f.ns[3], f.links[4] = 99, true
@@ -202,35 +204,10 @@ func TestWarmPoolRefillAndDrain(t *testing.T) {
 	})
 }
 
-func TestWarmPoolRefillsDuringActiveUps(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, f := slotNetworkFixture(t)
-		p := testWarmPool(h, 2)
-		p.Start()
-		defer p.Close()
-		synctest.Wait()
-		f.checkEvents(t, "create:1", "baseline", "create:2", "baseline")
-
-		// Neither up completes between the claims and their replacements.
-		for n := 1; n <= 2; n++ {
-			defer p.BeginUp(n)()
-			if _, ok := p.Claim(n); !ok {
-				t.Fatalf("slot %d was not warm", n)
-			}
-			synctest.Wait()
-			if p.Len() != 2 || !p.hasWarm(n+2) {
-				t.Fatalf("refill stalled with %d active net-ups", n)
-			}
-		}
-		f.checkEvents(t, "create:3", "baseline", "create:4", "baseline")
-	})
-}
-
 func TestWarmPoolQuietWindowAndCursor(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, f := slotNetworkFixture(t)
 		p := testWarmPool(h, 2)
-		p.quietWindow = 150 * time.Millisecond
 		p.Start()
 		defer p.Close()
 		synctest.Wait()
@@ -253,10 +230,10 @@ func TestWarmPoolQuietWindowAndCursor(t *testing.T) {
 		endUp()
 		synctest.Wait()
 		f.checkEvents(t)
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(249 * time.Millisecond)
 		synctest.Wait()
 		f.checkEvents(t)
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(time.Millisecond)
 		synctest.Wait()
 		f.checkEvents(t, "create:4", "baseline")
 	})
@@ -363,6 +340,36 @@ func TestTryLockSlotSkipsBothKindsOfContention(t *testing.T) {
 	}
 }
 
+func TestTeardownDetachesBatchBeforeCheckingLinks(t *testing.T) {
+	q := newAsyncTeardown(1, 33)
+	release := make(chan struct{})
+	var detached, checked int
+	for n := 1; n <= 33; n++ {
+		err := q.Enqueue(n, func() error {
+			<-release
+			detached++
+			if n == 33 && checked != 32 {
+				t.Errorf("next batch began after only %d link checks", checked)
+			}
+			return nil
+		}, func() error {
+			if detached < 32 || !q.IsInFlight(n) {
+				t.Errorf("slot %d checked after %d detaches or released early", n, detached)
+			}
+			checked++
+			return nil
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(release)
+	q.Close(0)
+	if checked != 33 || q.IsInFlight(33) {
+		t.Fatalf("incomplete teardown: %d links checked", checked)
+	}
+}
+
 func TestTeardownBackpressureAndClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		q := newAsyncTeardown(1, 1)
@@ -372,7 +379,7 @@ func TestTeardownBackpressureAndClose(t *testing.T) {
 		defer release()
 		var finished []int
 		for _, n := range []int{1, 2} {
-			err := q.Enqueue(n, func() error { <-block; return nil }, func() {
+			err := q.Enqueue(n, func() error { <-block; return nil }, nil, func() {
 				if q.IsInFlight(n) {
 					t.Errorf("slot %d still in flight at completion", n)
 				}
@@ -389,11 +396,11 @@ func TestTeardownBackpressureAndClose(t *testing.T) {
 				t.Error("inline teardown not registered")
 			}
 			return inline
-		}, func() { finished = append(finished, 3) }); err != inline || q.IsInFlight(3) || !slices.Equal(finished, []int{3}) {
+		}, nil, func() { finished = append(finished, 3) }); err != inline || q.IsInFlight(3) || !slices.Equal(finished, []int{3}) {
 			t.Fatalf("backpressure: err=%v, finished=%v", err, finished)
 		}
 		next := make(chan error, 1)
-		go func() { next <- q.Enqueue(1, func() error { return inline }, nil) }()
+		go func() { next <- q.Enqueue(1, func() error { return inline }, nil, nil) }()
 		synctest.Wait()
 		if len(next) != 0 {
 			t.Fatal("second teardown bypassed a pending teardown for the same slot")
@@ -406,7 +413,7 @@ func TestTeardownBackpressureAndClose(t *testing.T) {
 		}
 		for _, closed := range []*asyncTeardown{q, nil} {
 			called := false
-			err := closed.Enqueue(1, func() error { return inline }, func() { called = true })
+			err := closed.Enqueue(1, func() error { return inline }, nil, func() { called = true })
 			if err != inline || !called || closed.IsInFlight(1) {
 				t.Fatalf("synchronous teardown: err=%v, onDone=%t", err, called)
 			}
@@ -445,7 +452,7 @@ func TestWarmUpAndFreshRefill(t *testing.T) {
 		t.Run(fmt.Sprintf("ipv6=%t", ipv6), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				h, f := slotNetworkFixture(t)
-				h.config.Slots = 1
+				h.config.Slots = 2
 				h.config.Egress.Infrastructure = []egress.Rule{endpointRule("172.30.0.1", 8443), endpointRule("127.0.0.1", 8443)}
 				if ipv6 {
 					h.config.Egress.IPv6.Enabled = true
@@ -477,8 +484,8 @@ func TestWarmUpAndFreshRefill(t *testing.T) {
 					want = append([]string{"host6"}, want...)
 				}
 				f.checkEvents(t, want...)
-				// Finish deletion after down releases the slot so the wakeup
-				// can refill immediately, without waiting for a ticker pass.
+				// Down must destroy the claimed network, even during the
+				// quiet window. Only a fresh namespace may replace it.
 				block := make(chan struct{})
 				remove := h.netOps.deleteNetns
 				h.netOps.deleteNetns = func(n int) error { <-block; return remove(n) }
@@ -488,7 +495,10 @@ func TestWarmUpAndFreshRefill(t *testing.T) {
 					t.Fatal(err)
 				}
 				synctest.Wait()
-				f.checkEvents(t, hostDownNFTScript(1), "delns:1", "dellink:1", "create:1", "baseline")
+				f.checkEvents(t, hostDownNFTScript(1), "delns:1", "dellink:1")
+				time.Sleep(p.quietWindow)
+				synctest.Wait()
+				f.checkEvents(t, "create:1", "baseline")
 				if !p.hasWarm(1) || f.ns[1] == 0 || f.ns[1] == s.Receipt.NamespaceInode {
 					t.Fatal("claimed network was reused or not replenished")
 				}
@@ -892,7 +902,7 @@ func TestDaemonWarmPoolReloadAndShutdown(t *testing.T) {
 	if len(f.ns)+len(f.links) != 0 || d.teardown.IsInFlight(3) {
 		t.Fatalf("shutdown left namespaces=%v links=%v", f.ns, f.links)
 	}
-	if err := d.teardown.Enqueue(3, func() error { return io.ErrClosedPipe }, nil); err != io.ErrClosedPipe {
+	if err := d.teardown.Enqueue(3, func() error { return io.ErrClosedPipe }, nil, nil); err != io.ErrClosedPipe {
 		t.Fatal("shutdown left the teardown queue open")
 	}
 }

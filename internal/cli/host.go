@@ -42,6 +42,8 @@ Security invariants:
     and is validated with visudo -cf BEFORE atomic installation (mode 0440).
   - /etc/cellglen/vmm-helper.json is validated locally with DecodeJailConfig and published
     atomically in-process via helperpolicy.Replace under root (UID 0 / EUID 0).
+  - KVM hosts install a udev rule for temporary cgv* and tap* interfaces and reload rules
+    without triggering events for existing devices.
   - Stateless controller/data-gateway directories skip KVM, cgroup, sudoers, and helper-policy
     steps and install only their hardened systemd unit when --install-systemd is passed.
 `
@@ -668,49 +670,87 @@ func resolveHostSystemdDst(env hostEnv, unitName string) string {
 	return filepath.Join("/etc/systemd/system", unitName)
 }
 
-func writeSystemdUnitFile(env hostEnv, unitDst string, unitBytes []byte) (bool, string, string, int) {
-	unitDir := filepath.Dir(unitDst)
-	if m, err := env.lstat(unitDir); err != nil {
-		return false, "lstat failed: " + unitDir, "systemd_install_failed", 1
-	} else if m.Exists && (m.IsLink || !m.IsDir) {
-		return false, "unsafe non-directory or symlink at " + unitDir, "systemd_install_failed", 1
-	}
-	unitMeta, unitStatErr := env.lstat(unitDst)
-	if unitStatErr != nil {
-		return false, "lstat failed: " + unitDst, "systemd_install_failed", 1
-	}
-	if unitMeta.Exists && (unitMeta.IsLink || !unitMeta.IsReg) {
-		return false, "unsafe non-regular file or symlink at " + unitDst, "systemd_install_failed", 1
-	}
-	if unitMeta.Exists && unitMeta.UID == 0 && unitMeta.Mode == 0644 {
-		if cur, err := env.readFile(unitDst); err == nil && bytes.Equal(cur, unitBytes) {
-			return false, unitDst + " already matches candidate unit", "", 0
+// Stage in the trusted destination directory; never truncate an existing
+// root configuration file in place or follow a link during installation.
+func writeHostFile(env hostEnv, dst string, data []byte, failure string) (bool, string, string, int) {
+	dir := filepath.Dir(dst)
+	for parent := dir; parent != "/"; parent = filepath.Dir(parent) {
+		m, err := env.lstat(parent)
+		if err != nil {
+			return false, "lstat failed: " + parent, failure, 1
+		}
+		if m.Exists && (m.IsLink || !m.IsDir || m.UID != 0 || m.Mode&0022 != 0) {
+			return false, "unsafe parent directory: " + parent, failure, 1
 		}
 	}
-	if err := env.mkdirAll(unitDir, 0755); err != nil {
-		return false, "mkdir " + unitDir + " failed", "systemd_install_failed", 1
-	}
-	tmpUnit, err := env.createTemp(unitDir, ".cellglen-unit-*")
+	m, err := env.lstat(dst)
 	if err != nil {
-		return false, "create temp unit failed", "systemd_install_failed", 1
+		return false, "lstat failed: " + dst, failure, 1
 	}
-	if err := env.writeFile(tmpUnit, unitBytes, 0644); err != nil {
-		_ = env.remove(tmpUnit)
-		return false, "write temp unit failed", "systemd_install_failed", 1
+	if m.Exists && (m.IsLink || !m.IsReg) {
+		return false, "unsafe non-regular file or symlink at " + dst, failure, 1
 	}
-	if err := env.chown(tmpUnit, 0, 0); err != nil {
-		_ = env.remove(tmpUnit)
-		return false, "chown temp unit failed", "systemd_install_failed", 1
+	if m.Exists && m.UID == 0 && m.Mode == 0644 {
+		if cur, err := env.readFile(dst); err == nil && bytes.Equal(cur, data) {
+			return false, dst + " already matches candidate", "", 0
+		}
 	}
-	if err := env.chmod(tmpUnit, 0644); err != nil {
-		_ = env.remove(tmpUnit)
-		return false, "chmod temp unit failed", "systemd_install_failed", 1
+	if err := env.mkdirAll(dir, 0755); err != nil {
+		return false, "mkdir " + dir + " failed", failure, 1
 	}
-	if err := env.rename(tmpUnit, unitDst); err != nil {
-		_ = env.remove(tmpUnit)
-		return false, "rename unit failed", "systemd_install_failed", 1
+	tmp, err := env.createTemp(dir, ".cellglen-*")
+	if err != nil {
+		return false, "create temp file for " + dst + " failed", failure, 1
 	}
-	return true, unitDst + " installed (0644)", "", 0
+	if err = env.writeFile(tmp, data, 0644); err == nil {
+		err = env.chown(tmp, 0, 0)
+	}
+	if err == nil {
+		err = env.chmod(tmp, 0644)
+	}
+	if err == nil {
+		err = env.rename(tmp, dst)
+	}
+	if err != nil {
+		_ = env.remove(tmp)
+		return false, "atomic installation failed: " + dst, failure, 1
+	}
+	return true, dst + " installed (0644)", "", 0
+}
+
+const udevNetRulesPath = "/etc/udev/rules.d/99-cellglen-net.rules"
+
+// systemd-udevd ignores the legacy ignore_device option. Finalize RUN with
+// an in-process builtin before 99-systemd.rules can enqueue systemd-sysctl.
+const udevNetRules = `SUBSYSTEM=="net", ACTION=="add|change|move|remove", KERNEL=="cgv*|tap*", ENV{NM_UNMANAGED}="1", ENV{SYSTEMD_READY}="0", OPTIONS+="ignore_device"
+SUBSYSTEM=="net", ACTION=="add", KERNEL=="cgv*|tap*", RUN{builtin}:="net_id"
+`
+
+func installUdevNetRules(ctx context.Context, env hostEnv, res *hostSetupResult) (string, int) {
+	changed, detail, code, exit := writeHostFile(env, udevNetRulesPath, []byte(udevNetRules), "udev_install_failed")
+	step := hostStepResult{Step: "udev_net_rules", Status: "skipped", Detail: detail}
+	if changed {
+		bin, err := env.lookTool("udevadm")
+		switch bin {
+		case "/usr/bin/udevadm", "/usr/sbin/udevadm", "/bin/udevadm", "/sbin/udevadm":
+			if err == nil {
+				_, _, err = env.runCmd(ctx, bin, []string{"control", "--reload-rules"}, nil)
+			}
+		default:
+			err = errors.New("udevadm not found in a system directory")
+		}
+		if err != nil {
+			step.Detail = detail + "; reload failed, run udevadm control --reload-rules"
+			code, exit = "udev_reload_failed", 1
+		} else {
+			step.Status, step.Detail = "applied", detail+" and udev rules reloaded"
+		}
+	}
+	if code != "" {
+		step.Status = "failed"
+	}
+	res.Steps = append(res.Steps, step)
+	return code, exit
 }
 
 func reloadSystemdDaemon(ctx context.Context, env hostEnv) (string, string, int) {
@@ -725,7 +765,7 @@ func reloadSystemdDaemon(ctx context.Context, env hostEnv) (string, string, int)
 }
 
 func installSystemdUnitStep(ctx context.Context, env hostEnv, unitDst string, unitBytes []byte, res *hostSetupResult) (string, int) {
-	changed, detail, code, exit := writeSystemdUnitFile(env, unitDst, unitBytes)
+	changed, detail, code, exit := writeHostFile(env, unitDst, unitBytes, "systemd_install_failed")
 	if code != "" {
 		res.Steps = append(res.Steps, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: detail})
 		return code, exit
@@ -748,7 +788,7 @@ func installKVMSystemdUnitsSteps(ctx context.Context, env hostEnv, helperBinPath
 		return "unsafe_helper_binary", 2
 	}
 	helperUnitBytes := renderVMMHelperSystemdUnit(helperBinPath)
-	helperChanged, helperDetail, code, exit := writeSystemdUnitFile(env, helperUnitDst, helperUnitBytes)
+	helperChanged, helperDetail, code, exit := writeHostFile(env, helperUnitDst, helperUnitBytes, "systemd_install_failed")
 	if code != "" {
 		res.Steps = append(res.Steps, hostStepResult{Step: "helper_systemd_unit", Status: "failed", Detail: helperDetail})
 		return code, exit
@@ -758,7 +798,7 @@ func installKVMSystemdUnitsSteps(ctx context.Context, env hostEnv, helperBinPath
 		helperStep.Status = "applied"
 	}
 
-	roleChanged, roleDetail, code, exit := writeSystemdUnitFile(env, unitDst, unitBytes)
+	roleChanged, roleDetail, code, exit := writeHostFile(env, unitDst, unitBytes, "systemd_install_failed")
 	if code != "" {
 		res.Steps = append(res.Steps, helperStep, hostStepResult{Step: "systemd_unit", Status: "failed", Detail: roleDetail})
 		return code, exit
@@ -1003,6 +1043,11 @@ func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (
 			Status:  "planned",
 			Detail:  policyActionDesc,
 			Command: policyCmd,
+		}, hostStepResult{
+			Step:    "udev_net_rules",
+			Status:  "planned",
+			Detail:  "install " + udevNetRulesPath + " (0644) for cgv* and tap* interfaces and reload udev rules",
+			Command: "install -o root -g root -m 0644 <rendered> " + udevNetRulesPath + " && udevadm control --reload-rules",
 		})
 		if opts.installSystemd {
 			helperUnitDst := resolveHostSystemdDst(env, vmmHelperSystemdUnitName)
@@ -1384,7 +1429,11 @@ func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (
 		res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "applied", Detail: env.jailConfigPath + " published atomically"})
 	}
 
-	// Step 6: Optional systemd unit installation (idempotent; installs vmm-helper daemon + role unit)
+	if code, exit := installUdevNetRules(ctx, env, &res); code != "" {
+		return res, code, exit
+	}
+
+	// Optional systemd unit installation (idempotent; installs vmm-helper daemon + role unit)
 	if opts.installSystemd {
 		helperUnitDst := resolveHostSystemdDst(env, vmmHelperSystemdUnitName)
 		if code, exit := installKVMSystemdUnitsSteps(ctx, env, helperBinPath, helperUnitDst, unitDst, unitBytes, &res); code != "" {

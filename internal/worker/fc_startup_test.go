@@ -675,7 +675,7 @@ func TestReserveNetworkCachesAndReleasesSlotsAndRemovePassesSlot(t *testing.T) {
 	for _, tc := range []struct {
 		id   string
 		want int
-	}{{"sb-reuse", 4}, {"sb-wrap", 2}, {"sb-rescan", 1}} {
+	}{{"sb-reuse", 2}, {"sb-overflow", 4}, {"sb-rescan", 1}} {
 		if n, err := f.reserveNetwork(tc.id); err != nil || n.Index != tc.want {
 			t.Fatalf("reserve %s: %+v %v (want index %d)", tc.id, n, err, tc.want)
 		}
@@ -685,21 +685,45 @@ func TestReserveNetworkCachesAndReleasesSlotsAndRemovePassesSlot(t *testing.T) {
 	}
 }
 
-func TestReserveNetworkRotatesSlots(t *testing.T) {
+func TestReserveSlotProtectsWarmNetworkIndices(t *testing.T) {
 	home := t.TempDir()
-	if err := os.Mkdir(filepath.Join(home, "networks"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	f := &Firecracker{w: &Worker{config: Config{Home: home}}, maxSlots: 3}
-	for k, want := range []int{1, 2, 3, 1, 2, 3, 1} {
-		id := fmt.Sprintf("sb-%d", k)
-		n, err := f.reserveNetwork(id)
+	fcMust(t, os.Mkdir(filepath.Join(home, "networks"), 0700))
+	f := &Firecracker{w: &Worker{config: Config{Home: home}}, maxSlots: 9}
+	fcMust(t, f.ReserveBuildSlots(8, 9))
+	reserve := func(id string, vsock bool, want int) {
+		t.Helper()
+		n, err := f.reserveSlot(id, fcNetwork{Vsock: vsock})
 		if err != nil || n.Index != want {
 			t.Fatalf("reserve %s: %+v %v (want index %d)", id, n, err, want)
 		}
-		if err := os.Remove(f.netPath(id)); err != nil {
-			t.Fatal(err)
-		}
-		f.releaseNetworkIndex(id, n.Index)
+	}
+	reserve("air-a", true, 7)
+	reserve("net-a", false, 1)
+	reserve("air-b", true, 6)
+	reserve("net-b", false, 2)
+	reserve("air-c", true, 5)
+	if _, err := f.reserveSlot("air-full", fcNetwork{Vsock: true}); err == nil {
+		t.Fatal("air-gapped allocation stole a warm slot on exhaustion")
+	}
+	reserve("net-c", false, 3)
+	reserve("net-d", false, 4)
+	fcMust(t, os.Remove(f.netPath("air-b")))
+	f.releaseNetworkIndex("air-b", 6)
+	reserve("air-reuse", true, 6)
+}
+
+func TestReserveSlotAirGapSkipsBuilderLease(t *testing.T) {
+	home := t.TempDir()
+	fcMust(t, os.Mkdir(filepath.Join(home, "networks"), 0700))
+	f := &Firecracker{w: &Worker{config: Config{Home: home}}, maxSlots: 3}
+	lease, err := firecracker.ReserveBuildSlot(home, 3)
+	fcMust(t, err)
+	defer lease.Close()
+	n, err := f.reserveSlot("air", fcNetwork{Vsock: true})
+	if err != nil || n.Index != 2 {
+		t.Fatalf("leased tail: %+v, %v", n, err)
+	}
+	if _, err := f.reserveSlot("excess", fcNetwork{Vsock: true}); err == nil {
+		t.Fatal("used the leased or warm slot")
 	}
 }

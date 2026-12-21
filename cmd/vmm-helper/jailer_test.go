@@ -108,6 +108,12 @@ func TestEncodeJailSpecRejectsInvalidInput(t *testing.T) {
 		"overflow-uid":    func(s *jailSpec) { s.UID = math.MaxUint32 + 1 },
 		"control-fd":      func(s *jailSpec) { s.Root = 3 },
 		"negative-fd":     func(s *jailSpec) { s.NetNS = -1 },
+		"airgap-tun":      func(s *jailSpec) { s.AirGapped, s.Vsock = true, true },
+		"airgap-no-vsock": func(s *jailSpec) { s.AirGapped, s.Devices[1] = true, 0 },
+		"airgap-stdin":    func(s *jailSpec) { s.AirGapped, s.Vsock, s.Devices[1], s.NetNS = true, true, 0, 0 },
+		"ro-gap":          func(s *jailSpec) { s.ReadOnlyDrives[1] = 16 },
+		"ro-control":      func(s *jailSpec) { s.ReadOnlyDrives[0] = 3 },
+		"ro-negative":     func(s *jailSpec) { s.ReadOnlyDrives = [2]int{16, -1} },
 		"overflow-fd":     func(s *jailSpec) { s.Kernel = math.MaxInt32 + 1 },
 		"device":          func(s *jailSpec) { s.Devices[3] = 0 },
 		"missing-backend": func(s *jailSpec) { s.Backend = 0 },
@@ -153,15 +159,34 @@ func TestJailerProtocolRoundTrip(t *testing.T) {
 #include "main.c"
 #undef main
 int main(void) {
-    struct jail_spec s;
+    struct jail_spec s = {0};
     read_spec(&s);
-    printf("%s %s %u %d %d %d %d %d %d %d %d %d %d %d %d %d %d",
+    printf("%s %s %u %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d",
            s.id, s.root_path, s.uid, s.uffd, s.memory_merge, s.root, s.out, s.disk, s.binary,
-           s.kernel, s.backend, s.state, s.netns, s.devices[0], s.devices[1], s.devices[2], s.devices[3]);
+           s.kernel, s.backend, s.state, s.netns, s.devices[0], s.devices[1], s.devices[2], s.devices[3],
+           s.air_gapped, s.vsock, s.ro_drives[0], s.ro_drives[1]);
     return 0;
 }`)
-	for _, mode := range []string{"boot", "file", "uffd", "merge-boot", "merge-uffd"} {
+	for _, mode := range []string{"boot", "file", "uffd", "merge-boot", "merge-uffd", "vsock", "airgap", "shared-uffd"} {
 		s := testJailSpec()
+		switch mode {
+		case "vsock":
+			s.Vsock, s.ReadOnlyDrives[0] = true, 16
+		case "airgap", "shared-uffd":
+			s.AirGapped, s.Vsock, s.Devices[1] = true, true, 0
+			s.Placeholders[0], s.VolumeImages[0] = 16, 17
+			s.ReadOnlyDrives = [2]int{18, 19}
+			if mode == "airgap" {
+				s.NetNS = -1
+			}
+		}
+		flags := uintptr(unix.CLONE_NEWNS | unix.CLONE_NEWPID)
+		if mode == "airgap" {
+			flags |= unix.CLONE_NEWNET
+		}
+		if s.cloneFlags() != flags {
+			t.Fatalf("%s: clone flags %#x, want %#x", mode, s.cloneFlags(), flags)
+		}
 		s.UFFD = strings.HasSuffix(mode, "uffd")
 		merge := strings.HasPrefix(mode, "merge")
 		if strings.HasSuffix(mode, "boot") {
@@ -173,7 +198,8 @@ int main(void) {
 		cmd := exec.Command(decoder)
 		cmd.ExtraFiles = []*os.File{jailerRequest(t, data)}
 		out, err := cmd.CombinedOutput()
-		want := fmt.Sprintf("%s %s %d %d %d 4 5 6 7 8 %d %d 9 10 11 12 13", s.ID, s.RootPath, s.UID, btoi(s.UFFD), btoi(merge), s.Backend, s.State)
+		want := fmt.Sprintf("%s %s %d %d %d 4 5 6 7 8 %d %d %d 10 %d 12 13 %d %d %d %d", s.ID, s.RootPath, s.UID, btoi(s.UFFD), btoi(merge), s.Backend, s.State,
+			s.NetNS, s.Devices[1], btoi(s.AirGapped), btoi(s.Vsock), s.ReadOnlyDrives[0], s.ReadOnlyDrives[1])
 		if err != nil || string(out) != want {
 			t.Fatalf("%s round trip: %v: got %q want %q", mode, err, out, want)
 		}
@@ -386,7 +412,8 @@ func TestJailerProcess(t *testing.T) {
 			value  byte
 			reason string
 		}{
-			{0, 'X', "invalid request header"}, {4, 2, "invalid request header"}, {5, 8, "invalid request header"},
+			{0, 'X', "invalid request header"}, {4, 2, "invalid request header"}, {5, 128, "invalid request header"},
+			{5, jailFlagAirGapped | jailFlagVsock, "invalid air-gapped network descriptors"},
 			{7, 0, "invalid request lengths"}, {7, 65, "invalid request lengths"}, {8, 1, "invalid request lengths"},
 			{64, '/', "invalid jail id"}, {65, 0, "invalid jail id"}, {64 + len(testJailSpec().ID), 'x', "invalid jail path"},
 			{len(valid) - 1, 0, "invalid jail path"}, {39, 0, "invalid restore descriptors"}, {43, 0, "invalid restore descriptors"},
@@ -426,10 +453,10 @@ func TestJailerExecve(t *testing.T) {
 		t.Fatalf("build execve probe: %v\n%s", err, out)
 	}
 
-	for _, mode := range []string{"cold", "file", "uffd", "volumes", "airgap"} {
+	for _, mode := range []string{"cold", "file", "uffd", "volumes", "airgap", "airgap-shared", "airgap-go"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := shortSocketDir(t)
-			airGapped := mode == "airgap"
+			airGapped := strings.HasPrefix(mode, "airgap")
 			s := jailSpec{ID: mode, UID: 12345, RootPath: filepath.Join(dir, "root"), UFFD: mode == "uffd", Vsock: airGapped, AirGapped: airGapped}
 			out := filepath.Join(dir, "out")
 			uffdMust(t, os.Mkdir(s.RootPath, 0755))
@@ -494,27 +521,39 @@ func TestJailerExecve(t *testing.T) {
 				}
 				uffdMust(t, h.stageVolumeMounts(vm, spawn, s.UID, &s, mountFile))
 			}
-			selectedJailer := jailer
 			if airGapped {
-				selectedJailer = nil
-				parent, child, err := requestSocket()
-				uffdMust(t, err)
-				defer child.Close()
-				uffdMust(t, json.NewEncoder(parent).Encode(s))
-				uffdMust(t, parent.Close())
-				files[0] = child
-			} else {
-				netns, err := os.Open("/proc/self/ns/net")
-				uffdMust(t, err)
-				defer netns.Close()
-				s.NetNS = 3 + len(files)
-				files = append(files, netns, netns) // Include an unreferenced extra fd.
-				data, err := encodeJailSpecBinary(s, false)
-				uffdMust(t, err)
-				files[0] = jailerRequest(t, data)
+				s.NetNS = -1
+				s.ReadOnlyDrives = [2]int{mount(marker("ro0"), true), mount(marker("ro1"), true)}
 			}
+			if !airGapped || mode == "airgap-shared" {
+				var ns *os.File
+				var err error
+				if airGapped {
+					if !canShareEmptyNet() {
+						t.Skip("shared netns requires Landlock ABI v6")
+					}
+					ns, err = newEmptyNetNS()
+				} else {
+					ns, err = os.Open("/proc/self/ns/net")
+				}
+				uffdMust(t, err)
+				defer ns.Close()
+				s.NetNS = 3 + len(files)
+				files = append(files, ns, ns) // Include an unreferenced extra fd.
+			}
+			selectedJailer := jailer
+			var data []byte
+			var err error
+			if mode == "airgap-go" {
+				selectedJailer = nil
+				data, err = json.Marshal(s)
+			} else {
+				data, err = encodeJailSpecBinary(s, false)
+			}
+			uffdMust(t, err)
+			files[0] = jailerRequest(t, data)
 			cmd := jailCommand(os.Args[0], selectedJailer, files)
-			cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: jailCloneFlags(airGapped)}
+			cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: s.cloneFlags()}
 			got, err := cmd.CombinedOutput()
 			if want := fmt.Sprintf("%s %d %d", mode, s.UID, s.UID); err != nil || string(got) != want {
 				t.Fatalf("jailer execve: %v: got %q, want %q", err, got, want)

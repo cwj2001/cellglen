@@ -682,6 +682,106 @@ func newFakeHostEnv(t *testing.T, initDir string, uid int) (hostEnv, *fakeHostFS
 	return env, fs
 }
 
+func hostStep(t *testing.T, res hostSetupResult, name, status string) hostStepResult {
+	t.Helper()
+	for _, step := range res.Steps {
+		if step.Step == name && step.Status == status {
+			return step
+		}
+	}
+	t.Fatalf("missing %s %s: %+v", name, status, res.Steps)
+	return hostStepResult{}
+}
+
+func TestHostSetupUdevNetRules(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "deploy")
+	var diag bytes.Buffer
+	if Run(t.Context(), []string{"init", "--dir", dir}, nil, io.Discard, &diag) != 0 {
+		t.Fatal(diag.String())
+	}
+	const path = "/etc/udev/rules.d/99-cellglen-net.rules"
+	const reload = "udevadm control --reload-rules"
+	const rule = `SUBSYSTEM=="net", ACTION=="add|change|move|remove", KERNEL=="cgv*|tap*", ENV{NM_UNMANAGED}="1", ENV{SYSTEMD_READY}="0", OPTIONS+="ignore_device"`
+	opts := hostSetupOptions{dir: dir, skipSudoers: true}
+	env, fs := newFakeHostEnv(t, dir, 0)
+	apply := func() {
+		t.Helper()
+		res, code, exit := executeHostSetup(t.Context(), opts, env)
+		if code != "" || exit != 0 {
+			t.Fatalf("setup: %s (%d): %+v", code, exit, res)
+		}
+		hostStep(t, res, "udev_net_rules", "applied")
+		if m := fs.metas[path]; !m.IsReg || m.UID != 0 || m.Mode != 0644 {
+			t.Fatalf("unsafe udev rules: %+v", m)
+		}
+		if got := string(fs.files[path]); !strings.HasPrefix(got, rule+"\n") || !strings.Contains(got, `SUBSYSTEM=="net", ACTION=="add", KERNEL=="cgv*|tap*", RUN{builtin}:="net_id"`) {
+			t.Fatalf("unexpected udev rules: %q", got)
+		}
+		var cmds []string
+		for _, cmd := range fs.cmds {
+			if strings.HasPrefix(cmd, "udevadm ") {
+				cmds = append(cmds, cmd)
+			}
+		}
+		if !reflect.DeepEqual(cmds, []string{reload}) {
+			t.Fatalf("expected a single reload without re-trigger: %v", cmds)
+		}
+		fs.cmds = nil
+	}
+	apply()
+	fs.files[path] = []byte("# stale\n")
+	apply()
+	fs.metas[path] = fileMeta{Exists: true, IsReg: true, Mode: 0666, UID: 42}
+	apply()
+
+	for _, failure := range []string{"symlink", "directory", "parent-link", "writable-parent", "stat", "write", "rename", "missing-tool", "unsafe-tool", "reload"} {
+		t.Run(failure, func(t *testing.T) {
+			env, fs := newFakeHostEnv(t, dir, 0)
+			want := "udev_install_failed"
+			switch failure {
+			case "symlink":
+				fs.metas[path] = fileMeta{Exists: true, IsLink: true}
+			case "directory":
+				fs.metas[path] = fileMeta{Exists: true, IsDir: true}
+			case "parent-link":
+				fs.metas["/etc/udev"] = fileMeta{Exists: true, IsLink: true}
+			case "writable-parent":
+				fs.metas[filepath.Dir(path)] = fileMeta{Exists: true, IsDir: true, Mode: 0777}
+			case "stat":
+				env.lstat = func(string) (fileMeta, error) { return fileMeta{}, os.ErrPermission }
+			case "write":
+				env.writeFile = func(string, []byte, os.FileMode) error { return os.ErrPermission }
+			case "rename":
+				env.rename = func(string, string) error { return os.ErrPermission }
+			case "missing-tool":
+				want = "udev_reload_failed"
+				env.lookTool = func(string) (string, error) { return "", os.ErrNotExist }
+			case "unsafe-tool":
+				want = "udev_reload_failed"
+				env.lookTool = func(string) (string, error) { return "/tmp/udevadm", nil }
+			case "reload":
+				want = "udev_reload_failed"
+				env.runCmd = func(context.Context, string, []string, []byte) ([]byte, []byte, error) {
+					return nil, nil, os.ErrPermission
+				}
+			}
+			var res hostSetupResult
+			if code, exit := installUdevNetRules(t.Context(), env, &res); code != want || exit != 1 {
+				t.Fatalf("got %q (%d), want %s", code, exit, want)
+			}
+			hostStep(t, res, "udev_net_rules", "failed")
+			for name := range fs.files {
+				if filepath.Dir(name) == filepath.Dir(path) && (name != path || want == "udev_install_failed") {
+					t.Fatalf("unexpected file after failure: %s", name)
+				}
+			}
+			if len(fs.cmds) != 0 {
+				t.Fatalf("ran unsafe command: %v", fs.cmds)
+			}
+		})
+	}
+}
+
 func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 	parent := t.TempDir()
 	_ = os.Chmod(parent, 0700)
@@ -691,7 +791,7 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 		t.Fatalf("init failed: %s %s", out.String(), diag.String())
 	}
 
-	// 1. --dry-run works as non-root and produces complete 8-step plan without mutating anything.
+	// 1. --dry-run works as non-root without mutating anything.
 	nonRootEnv, nonRootFS := newFakeHostEnv(t, initDir, 1000)
 	dryRes, code, exit := executeHostSetup(context.Background(), hostSetupOptions{
 		dir:            initDir,
@@ -699,11 +799,13 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 		installSystemd: true,
 		sudoersFile:    "/etc/sudoers.d/cellglen",
 	}, nonRootEnv)
-	if exit != 0 || code != "" || len(dryRes.Steps) != 8 || len(nonRootFS.cmds) != 0 {
+	if exit != 0 || code != "" || len(nonRootFS.cmds) != 0 || nonRootFS.metas[udevNetRulesPath].Exists {
 		t.Fatalf("dry-run unexpected: exit=%d code=%s steps=%d cmds=%v", exit, code, len(dryRes.Steps), nonRootFS.cmds)
 	}
-	if dryRes.Steps[6].Step != "helper_systemd_unit" || dryRes.Steps[6].Status != "planned" || dryRes.Steps[7].Step != "systemd_unit" || dryRes.Steps[7].Status != "planned" {
-		t.Fatalf("dry-run missing planned helper_systemd_unit/systemd_unit steps: %+v", dryRes.Steps)
+	hostStep(t, dryRes, "helper_systemd_unit", "planned")
+	hostStep(t, dryRes, "systemd_unit", "planned")
+	if step := hostStep(t, dryRes, "udev_net_rules", "planned"); !strings.Contains(step.Command, udevNetRulesPath) || !strings.Contains(step.Command, "udevadm control --reload-rules") {
+		t.Fatalf("incomplete udev plan: %+v", step)
 	}
 
 	// 2. Without --dry-run, non-root is immediately refused with root_required exit 3.
@@ -715,7 +817,7 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 		t.Fatalf("non-root host setup not refused: exit=%d code=%s", exit, code)
 	}
 
-	// 3. Full root execution runs all 8 steps cleanly and validates sudoers NEVER includes cellglen or vmm-helper-admin!
+	// 3. Full root execution validates sudoers NEVER includes cellglen or vmm-helper-admin!
 	rootEnv, rootFS := newFakeHostEnv(t, initDir, 0)
 	rootFS.files["/etc/sudo.conf"] = []byte("# default ubuntu sudo.conf\n#Set probe_interfaces false\nPath askpass /usr/bin/ssh-askpass\n")
 	rootFS.metas["/etc/sudo.conf"] = fileMeta{Exists: true, IsReg: true, Mode: 0644, UID: 0}
@@ -724,7 +826,7 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 		installSystemd: true,
 		sudoersFile:    "/etc/sudoers.d/cellglen",
 	}, rootEnv)
-	if exit != 0 || code != "" || len(res.Steps) != 8 {
+	if exit != 0 || code != "" || len(res.Steps) != len(dryRes.Steps) {
 		t.Fatalf("root host setup failed: exit=%d code=%s res=%+v", exit, code, res)
 	}
 	sudoersContent := string(rootFS.files["/etc/sudoers.d/cellglen"])
@@ -814,14 +916,14 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 		t.Fatalf("expected exactly 1 systemctl daemon-reload on initial install, got %d (%v)", reloadCount, rootFS.cmds)
 	}
 
-	// 4. Re-running host setup (including --install-systemd) is idempotent: all 8 steps skipped, zero commands executed.
+	// 4. Re-running host setup is idempotent: all steps skipped, zero commands executed.
 	rootFS.cmds = nil
 	res2, code, exit := executeHostSetup(context.Background(), hostSetupOptions{
 		dir:            initDir,
 		installSystemd: true,
 		sudoersFile:    "/etc/sudoers.d/cellglen",
 	}, rootEnv)
-	if exit != 0 || code != "" || len(res2.Steps) != 8 {
+	if exit != 0 || code != "" || len(res2.Steps) != len(res.Steps) {
 		t.Fatalf("idempotent re-run failed: exit=%d code=%s res=%+v", exit, code, res2)
 	}
 	if len(rootFS.cmds) != 0 {
@@ -829,7 +931,7 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 	}
 	for _, s := range res2.Steps {
 		if s.Status != "skipped" {
-			t.Fatalf("idempotent re-run expected all 8 steps skipped, got %+v", s)
+			t.Fatalf("idempotent re-run expected all steps skipped, got %+v", s)
 		}
 	}
 
@@ -841,13 +943,12 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 		installSystemd: true,
 		sudoersFile:    "/etc/sudoers.d/cellglen",
 	}, rootEnv)
-	if exit != 0 || code != "" || len(resDrift.Steps) != 8 {
+	if exit != 0 || code != "" || len(resDrift.Steps) != len(res.Steps) {
 		t.Fatalf("helper unit drift re-run failed: exit=%d code=%s res=%+v", exit, code, resDrift)
 	}
-	if resDrift.Steps[6].Step != "helper_systemd_unit" || resDrift.Steps[6].Status != "applied" ||
-		resDrift.Steps[7].Step != "systemd_unit" || resDrift.Steps[7].Status != "skipped" {
-		t.Fatalf("expected helper_systemd_unit applied and systemd_unit skipped, got %+v", resDrift.Steps[6:])
-	}
+	hostStep(t, resDrift, "helper_systemd_unit", "applied")
+	hostStep(t, resDrift, "systemd_unit", "skipped")
+	hostStep(t, resDrift, "udev_net_rules", "skipped")
 	if len(rootFS.cmds) != 1 || rootFS.cmds[0] != "systemctl daemon-reload" {
 		t.Fatalf("expected single systemctl daemon-reload on helper unit drift, got %v", rootFS.cmds)
 	}
@@ -1260,14 +1361,14 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 		return env, fs
 	}
 
-	// 1. host setup on node-agent dir runs all 8 KVM steps and installs cellglen-vmm-helper.service + cellglen-node-agent.service!
+	// 1. The node-agent needs all KVM steps, including udev and both services.
 	nodeHostEnv, nodeFS := loadRoleFakeHost(nodeDir, []string{"config/node-agent.json", "config/vmm-helper.json", "config/cellglen-node-agent.service"}, 0)
 	nodeRes, code, exit := executeHostSetup(context.Background(), hostSetupOptions{
 		dir:            nodeDir,
 		installSystemd: true,
 		sudoersFile:    "/etc/sudoers.d/cellglen",
 	}, nodeHostEnv)
-	if exit != 0 || code != "" || nodeRes.Role != "node-agent" || len(nodeRes.Steps) != 8 {
+	if exit != 0 || code != "" || nodeRes.Role != "node-agent" || !nodeFS.metas[udevNetRulesPath].Exists {
 		t.Fatalf("node-agent host setup failed: exit=%d code=%s res=%+v", exit, code, nodeRes)
 	}
 	if !nodeFS.metas["/etc/systemd/system/cellglen-vmm-helper.service"].Exists {
@@ -1296,7 +1397,7 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 	if exit != 0 || code != "" || ctrlRes.Role != "controller" || len(ctrlRes.Steps) != 1 || ctrlRes.Steps[0].Step != "systemd_unit" || ctrlRes.Steps[0].Status != "applied" {
 		t.Fatalf("controller host setup failed: exit=%d code=%s res=%+v", exit, code, ctrlRes)
 	}
-	if !ctrlFS.metas["/etc/systemd/system/cellglen-controller.service"].Exists || ctrlFS.metas["/etc/sudoers.d/cellglen"].Exists || ctrlFS.metas["/etc/systemd/system/cellglen-vmm-helper.service"].Exists {
+	if ctrlFS.metas[udevNetRulesPath].Exists || !ctrlFS.metas["/etc/systemd/system/cellglen-controller.service"].Exists || ctrlFS.metas["/etc/sudoers.d/cellglen"].Exists || ctrlFS.metas["/etc/systemd/system/cellglen-vmm-helper.service"].Exists {
 		t.Fatal("controller host setup should install controller unit and skip sudoers/KVM/helper-daemon unit")
 	}
 	if strings.Contains(string(ctrlFS.files["/etc/systemd/system/cellglen-controller.service"]), "cellglen-vmm-helper.service") {
@@ -1313,7 +1414,7 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 	if exit != 0 || code != "" || gwRes.Role != "data-gateway" || len(gwRes.Steps) != 1 || gwRes.Steps[0].Step != "systemd_unit" || gwRes.Steps[0].Status != "applied" {
 		t.Fatalf("gateway host setup failed: exit=%d code=%s res=%+v", exit, code, gwRes)
 	}
-	if !gwFS.metas["/etc/systemd/system/cellglen-data-gateway.service"].Exists || gwFS.metas["/etc/sudoers.d/cellglen"].Exists || gwFS.metas["/etc/systemd/system/cellglen-vmm-helper.service"].Exists {
+	if gwFS.metas[udevNetRulesPath].Exists || !gwFS.metas["/etc/systemd/system/cellglen-data-gateway.service"].Exists || gwFS.metas["/etc/sudoers.d/cellglen"].Exists || gwFS.metas["/etc/systemd/system/cellglen-vmm-helper.service"].Exists {
 		t.Fatal("gateway host setup should install data-gateway unit and skip sudoers/KVM/helper-daemon unit")
 	}
 	if strings.Contains(string(gwFS.files["/etc/systemd/system/cellglen-data-gateway.service"]), "cellglen-vmm-helper.service") {

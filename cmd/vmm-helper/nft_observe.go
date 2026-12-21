@@ -107,37 +107,50 @@ func (h *authority) enforcementDigestNetlink(s state) (string, error) {
 		}
 	}
 
-	sum := sha256.New()
-	var nsGen uint32
+	p := namespaceProjection{dev: uint64(st.Dev), ino: st.Ino}
 	if err := inPinnedNetworkNamespace(ns, func() error {
-		conn, err := newNFTReader()
-		if err != nil {
-			return err
-		}
-		defer conn.CloseLasting()
-		h.digestDumps.Add(1)
-		digest, gen, err := observeNamespaceRulesetNetlink(conn, s, egressdns.ReadSetElementsNetlink, time.Now)
-		if err != nil {
-			return err
-		}
-		nsGen = gen
-		sum.Write(digest)
-		return nil
+		return h.readNamespaceProjection(s, &p)
 	}); err != nil {
 		return "", err
 	}
+	return h.finishNetlinkDigest(s, p)
+}
+
+// Only the namespace half can be read during net-up. The host projection
+// must still be taken after DNAT publication, under the host NFT lock.
+type namespaceProjection struct {
+	dev, ino uint64
+	gen      uint32
+	digest   []byte
+}
+
+func (h *authority) readNamespaceProjection(s state, p *namespaceProjection) error {
+	conn, err := newNFTReader()
+	if err != nil {
+		return err
+	}
+	defer conn.CloseLasting()
+	h.digestDumps.Add(1)
+	p.digest, p.gen, err = observeNamespaceRulesetNetlink(conn, s, egressdns.ReadSetElementsNetlink, time.Now)
+	return err
+}
+
+func (h *authority) finishNetlinkDigest(s state, p namespaceProjection) (string, error) {
+	r := &s.Receipt
+	if r.NamespaceInode != 0 && (r.NamespaceDevice != p.dev || r.NamespaceInode != p.ino) {
+		return "", errors.New("network namespace identity mismatch")
+	}
+	sum := sha256.New()
+	sum.Write(p.digest)
 	hostGen, err := h.observeHostNAT(sum, s, true)
 	if err != nil {
 		return "", err
 	}
-	if !sameNS {
-		return "", errors.New("network namespace identity mismatch")
-	}
 	digest := hex.EncodeToString(sum.Sum(nil))
-	if cacheable {
+	if r.Birth != "" && s.DomainLeases == nil {
 		entry := verifiedDigestEntry{
 			birth: r.Birth, generation: r.Generation, policyDigest: r.PolicyDigest, planDigest: r.PlanDigest,
-			nsDev: uint64(st.Dev), nsIno: st.Ino, nsNFTGen: nsGen, hostNFTGen: hostGen,
+			nsDev: p.dev, nsIno: p.ino, nsNFTGen: p.gen, hostNFTGen: hostGen,
 			hasLocals: len(s.HostStoragePorts) > 0, digestFormat: s.EnforcementDigestFormat, enforcementDigest: digest,
 		}
 		h.digestMu.Lock()

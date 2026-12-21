@@ -7,6 +7,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -148,6 +149,39 @@ func (n *NodeResources) runtimeCPUAuthorityReceipt() (string, error) {
 	}{n.cfg.StateDir, uint64(database.Dev), database.Ino, uint64(lock.Dev), lock.Ino}
 	encoded, err := json.Marshal(receipt)
 	return string(encoded), err
+}
+
+// Only the sampler may reuse a successful proof. A registration is immutable
+// and unique even if a later claim reuses the SID, PID, or cgroup name.
+type sampledMembership struct {
+	registration *startingRun
+	identity     RunIdentity
+	owner        *RuntimeCPURun
+	child        RuntimeCPUDirectoryIdentity
+	operation    string
+	expires      time.Time
+}
+
+func (m sampledMembership) valid(run *startingRun, now time.Time) bool {
+	if m.registration != run || m.identity != run.identity || m.owner != run.runtimeCPU || !now.Before(m.expires) {
+		return false
+	}
+	owner := m.owner
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	return !owner.draining && owner.child != nil && owner.receipt.Configured && !owner.receipt.Retired &&
+		owner.receipt.Child == m.child && owner.receipt.Spec.OperationID == m.operation
+}
+
+func (r *linuxResourceReader) rememberMembership(sid string, run *startingRun, now time.Time) {
+	if r.memberships == nil {
+		r.memberships = make(map[string]sampledMembership)
+	}
+	receipt := run.runtimeCPU.Receipt()
+	r.memberships[sid] = sampledMembership{
+		registration: run, identity: run.identity, owner: run.runtimeCPU,
+		child: receipt.Child, operation: receipt.Spec.OperationID, expires: now.Add(2 * time.Second),
+	}
 }
 
 // A matching SID, path prefix, descendant or newly observed inode is never owned
