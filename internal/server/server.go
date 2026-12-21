@@ -417,7 +417,7 @@ func (s *sandboxGateway) createAPI() http.HandlerFunc {
 	return s.api(s.measure(observability.OpCreate, func(w http.ResponseWriter, r *http.Request) {
 		if _, keyed := r.Header["Idempotency-Key"]; keyed {
 			w = keyedCreateWriter{w}
-			if s.idempotency.pg != nil && !asyncRequested(r) {
+			if s.idempotency.pg != nil {
 				write(w, r)
 				return
 			}
@@ -426,17 +426,24 @@ func (s *sandboxGateway) createAPI() http.HandlerFunc {
 	}))
 }
 
-func (s *sandboxGateway) createGuard(w http.ResponseWriter, r *http.Request) {
+func (s *sandboxGateway) acquireCreateSlot(w http.ResponseWriter) bool {
 	limit := s.cfg.MaxConcurrentCreates
 	if limit == 0 {
 		limit = s.router.createLimit()
 	}
-	active := s.creating.Add(1)
-	defer s.creating.Add(-1)
-	if active > int64(limit) {
+	if s.creating.Add(1) > int64(limit) {
+		s.creating.Add(-1)
 		s.rejectCapacity(w, "too many in-flight creation requests")
+		return false
+	}
+	return true
+}
+
+func (s *sandboxGateway) createGuard(w http.ResponseWriter, r *http.Request) {
+	if !s.acquireCreateSlot(w) {
 		return
 	}
+	defer s.creating.Add(-1)
 	s.create(w, r)
 }
 
@@ -818,7 +825,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		command.DynamicCredentials = nil
 		complete()
 		if err == nil {
-			if r.Context().Err() != nil {
+			if needsOrphanReclaim(r.Context(), nil) {
 				s.reclaimOrphanedExecution(node, command.ID)
 				return
 			}
@@ -1032,7 +1039,15 @@ func (s *sandboxGateway) restore(w http.ResponseWriter, r *http.Request) {
 }
 
 func needsOrphanReclaim(reqCtx context.Context, err error) bool {
-	if err == nil || nodeagent.NotAccepted(err) {
+	// A deterministic submission may be replaying an existing binding. Only
+	// anonymous creates prove ownership of a fresh ID for disconnect cleanup.
+	if reqCtx.Value(asyncIdentityKey{}) != nil {
+		return false
+	}
+	if err == nil {
+		return reqCtx.Err() != nil
+	}
+	if nodeagent.NotAccepted(err) {
 		return false
 	}
 	var execution *nodeagent.Error

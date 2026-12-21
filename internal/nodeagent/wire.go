@@ -134,6 +134,7 @@ type command struct {
 	TemplateSync   *TemplateSyncRequest     `json:"templateSync,omitempty"`
 	Audit          *EgressAuditQuery        `json:"egressAudit,omitempty"`
 	expiry         bool
+	startupCleanup bool // Local only; the startup worker must not join its own teardown.
 	demotion       bool // Local only; reject a stale tier observation before admission.
 
 	RequiredDrainPolicyVersion uint64 `json:"requiredDrainPolicyVersion,omitempty"`

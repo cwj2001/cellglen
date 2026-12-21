@@ -521,7 +521,7 @@ func (a *Agent) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		a.mu.Lock()
 		if a.closed {
 			a.mu.Unlock()
-			http.Error(w, "execution agent unavailable", http.StatusServiceUnavailable)
+			refuseRelay(w, r, "execution agent unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		a.wg.Add(1)
@@ -637,54 +637,69 @@ func (a *Agent) dispatch(ctx context.Context, q command, o *core.ExecutionOwner)
 	}
 	return out
 }
+
+// Before forwarding, the whole upload is still unread. Prevent reuse and
+// bound net/http's final Body.Close without forcing an early response flush:
+// the gateway uses the exact length of the relay's suspension refusal.
+func refuseRelay(w http.ResponseWriter, r *http.Request, message string, status int) {
+	if r.ProtoMajor == 1 && r.Body != nil && r.Body != http.NoBody {
+		w.Header().Set("Connection", "close")
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+	}
+	http.Error(w, message, status)
+}
+
 func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 	if g == 0 {
-		http.Error(w, "execution relay denied", http.StatusForbidden)
+		refuseRelay(w, r, "execution relay denied", http.StatusForbidden)
 		return
 	}
 	raw := strings.TrimPrefix(r.URL.EscapedPath(), "/v1/executions/")
 	id, suffix, ok := strings.Cut(raw, "/")
 	if !ok || !identifier.MatchString(id) {
-		http.Error(w, "execution relay denied", 403)
+		refuseRelay(w, r, "execution relay denied", http.StatusForbidden)
 		return
 	}
 	// serveHTTP has already verified the mTLS role and execution owner.
 	selection, problem := guestproxy.InspectWithOptions(r, "/"+suffix, guestproxy.InspectOptions{AllowPublicAppHeader: true})
 	if problem != nil {
-		http.Error(w, problem.Message, problem.Status)
+		refuseRelay(w, r, problem.Message, problem.Status)
 		return
 	}
 	if selection.ID != id {
-		http.Error(w, "execution relay denied", 403)
+		refuseRelay(w, r, "execution relay denied", http.StatusForbidden)
 		return
 	}
 	if selection.WebSocket && r.ProtoMajor != 1 {
 		http.Error(w, "websocket upgrade requires HTTP/1.1", http.StatusUpgradeRequired)
 		return
 	}
+	if err := guestproxy.EnableFullDuplex(w, r); err != nil {
+		refuseRelay(w, r, "execution relay unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	envdHealth := r.Method == http.MethodGet && selection.GuestPort == core.EnvdPort && selection.Path == "/health"
 	owner := a.owner(g)
-	transport, problem := a.guestTarget(r.Context(), selection, owner, envdHealth)
+	waitCtx := r.Context()
+	if r.ProtoMajor == 1 && r.Body != nil && r.Body != http.NoBody {
+		if conn := waitCtx.Value(relayConnKey{}); conn != nil {
+			waitCtx = context.WithValue(waitCtx, uploadConnKey{}, conn)
+		}
+	}
+	transport, problem := a.guestTarget(waitCtx, selection, owner, envdHealth)
 	if problem != nil && problem.Status != http.StatusUnauthorized && problem.Status != http.StatusForbidden && problem.Status != http.StatusServiceUnavailable {
 		if woke, wakeErr := a.MaybeWakeForTraffic(r.Context(), selection, owner); wakeErr != nil {
 			problem = wakeErr
 		} else if woke {
 			// Resolve again before touching the upload or upgrading the socket.
-			transport, problem = a.guestTarget(r.Context(), selection, owner, envdHealth)
+			transport, problem = a.guestTarget(waitCtx, selection, owner, envdHealth)
 		}
 	}
 	if problem != nil {
 		if problem.Status == http.StatusServiceUnavailable {
 			w.Header().Set("Retry-After", "1")
-			if r.ProtoMajor == 1 && r.Body != http.NoBody {
-				w.Header().Set("Connection", "close")
-			}
 		}
-		http.Error(w, problem.Message, problem.Status)
-		return
-	}
-	if err := guestproxy.EnableFullDuplex(w, r); err != nil {
-		http.Error(w, "execution relay unavailable", http.StatusServiceUnavailable)
+		refuseRelay(w, r, problem.Message, problem.Status)
 		return
 	}
 	r, finishStreamIO := guestproxy.BindStreamIO(w, r)
@@ -749,7 +764,7 @@ func (a *Agent) newHTTPServer() (*http.Server, error) {
 		return nil, err
 	}
 	return &http.Server{
-		Addr: a.cfg.Listen, Handler: a.Handler(), TLSConfig: tc,
+		Addr: a.cfg.Listen, Handler: a.Handler(), TLSConfig: tc, ConnContext: relayConnContext,
 		HTTP2:             &http.HTTP2Config{MaxConcurrentStreams: 2048},
 		ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 32 << 10,
 	}, nil

@@ -39,7 +39,7 @@ func (s *batchSandboxService) AuthorizeSandbox(r *http.Request, id string) (node
 	return s.authorizeSandbox(r, id, s.op)
 }
 
-func (s *batchSandboxService) CreateSandbox(r *http.Request, spec BatchCreateSpec) (nodeagent.SandboxIdentity, error) {
+func (s *batchSandboxService) CreateSandbox(r *http.Request, spec BatchCreateSpec) (nodeagent.SandboxIdentity, string, error) {
 	var id nodeagent.SandboxIdentity
 	body, err := json.Marshal(struct {
 		TemplateID    string                              `json:"templateID,omitempty"`
@@ -48,11 +48,11 @@ func (s *batchSandboxService) CreateSandbox(r *http.Request, spec BatchCreateSpe
 		Deterministic *nodeagent.DeterministicRolloutSpec `json:"deterministic,omitempty"`
 	}{spec.TemplateID, spec.TimeoutSeconds, spec.Metadata, spec.Deterministic})
 	if err != nil {
-		return id, err
+		return id, "", err
 	}
 	req, err := http.NewRequestWithContext(WithWritePriority(r.Context(), PriorityBatch), http.MethodPost, "/v2/sandboxes", bytes.NewReader(body))
 	if err != nil {
-		return id, err
+		return id, "", err
 	}
 	req.Header = r.Header
 	want := http.StatusCreated
@@ -68,16 +68,16 @@ func (s *batchSandboxService) CreateSandbox(r *http.Request, spec BatchCreateSpe
 	}
 	data, err := batchOperation(s.create, req, want)
 	if err != nil {
-		return id, err
+		return id, "", err
 	}
-	var descriptor struct{ SandboxID, TemplateID, EnvdAccessToken string }
+	var descriptor struct{ SandboxID, TemplateID, EnvdAccessToken, State string }
 	if err := json.Unmarshal(data, &descriptor); err != nil {
-		return id, err
+		return id, "", err
 	}
 	return nodeagent.SandboxIdentity{
 		SandboxID: descriptor.SandboxID, TemplateID: descriptor.TemplateID,
 		AccessToken: descriptor.EnvdAccessToken, EnvdPort: core.EnvdPort,
-	}, nil
+	}, descriptor.State, nil
 }
 
 func (s *batchSandboxService) DeleteSandbox(r *http.Request, id nodeagent.SandboxIdentity) error {

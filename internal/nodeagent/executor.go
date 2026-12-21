@@ -13,6 +13,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/phasetrace"
 	"github.com/cwj2001/cellglen/internal/worker"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -381,6 +382,12 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		a.mu.Unlock()
 		return refused("policy_version_conflict")
 	}
+	if q.Operation == "remove" && !q.startupCleanup {
+		if start := a.starts.byID[q.ID]; start != nil && start.cancelled {
+			a.mu.Unlock()
+			return start.waitRemoval(ctx)
+		}
+	}
 	dg := digestPayload(encodedCommand)
 	var oldDigest, oldPhase string
 	var oldResult []byte
@@ -636,6 +643,10 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			}
 		}
 		if len(req.Volumes) > 0 {
+			if a.starts.volumesReserved(req.Volumes) {
+				a.mu.Unlock()
+				return refused("volumes_unavailable")
+			}
 			driver, ok := a.engine.(interface {
 				SupportsVolumeDrives(templateID string, count int, readOnly bool) bool
 			})
@@ -805,11 +816,11 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			a.mu.Unlock()
 			return pending()
 		}
-		if a.instanceCount >= a.policy.MaxInstances || !a.canAllocatePortsLocked(count) || async && !a.asyncCapacityLocked(tpl) {
+		if a.instanceCount >= a.policy.MaxInstances || !a.canAllocatePortsLocked(count) || async && !a.asyncCapacityLocked(ctx, tpl) {
 			a.mu.Unlock()
 			return refused("node_capacity")
 		}
-		if async && len(req.Volumes) > 0 && (volumeMgr != a.volumeMgr || a.starts.volumesReserved(req.Volumes)) {
+		if len(req.Volumes) > 0 && (volumeMgr != a.volumeMgr || a.starts.volumesReserved(req.Volumes)) {
 			a.mu.Unlock()
 			return refused("volumes_unavailable")
 		}
@@ -939,10 +950,15 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 
 		if a.active[i.ID] {
 			if q.Operation == "remove" && !q.expiry {
-				if a.queueCancellation(i.ID, "instance") && a.cancelStartingLocked(i.ID) {
+				if start := a.starts.byID[i.ID]; start != nil && start.cancel != nil && start.job == nil && (phase == "starting" || phase == "ready") {
+					cancelled := a.cancelStartingLocked(i, start)
 					a.mu.Unlock()
-					return response{}
+					if !cancelled {
+						return pending()
+					}
+					return start.waitRemoval(ctx)
 				}
+				a.queueCancellation(i.ID, "instance")
 			}
 			a.mu.Unlock()
 			return pending()
@@ -1153,10 +1169,8 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		return err
 	}
 	reserve := func() {
-		if async {
-			a.starts.reserve(q.Create)
-		}
 		if starting {
+			a.starts.reserve(q.Create)
 			a.instanceCount++
 			a.reservedPorts[i.ID] = i.Ports
 			if a.directPeer == nil {
@@ -1220,7 +1234,10 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	}
 	if commitErr != nil {
 		if async {
-			a.starts.unreserve(q.Create.Volumes)
+			a.starts.queued--
+		}
+		if starting {
+			a.starts.releaseVolumes(q.Create.Volumes)
 		}
 		a.clearActiveLocked(sid, related, q.Operation == "restore")
 		if !stmtsOK {
@@ -1241,7 +1258,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		return accepted
 	}
 	if starting {
-		start := &sandboxStartup{readyCh: make(chan struct{}), expiresAt: i.ExpiresAt}
+		start := &sandboxStartup{readyCh: make(chan struct{}), expiresAt: i.ExpiresAt, volumes: slices.Clone(q.Create.Volumes)}
 		a.starts.byID[sid] = start
 		if async {
 			job := &asyncCreate{
@@ -1250,7 +1267,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 				credentials: validatedDynamicCreds, releaseSlot: releaseStartupSlot,
 			}
 			validatedDynamicCreds, releaseStartupSlot = nil, nil
-			a.enqueueLocked(start, job, q.Create.Volumes)
+			a.enqueueLocked(start, job)
 			a.mu.Unlock()
 			return response{Instance: accepted.Instance}
 		}
@@ -1527,6 +1544,15 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		cancelled := currentPhase == "cancelling"
 		switch q.Operation {
 		case "create", "restore":
+			if cancelled && q.Create.Async {
+				userCancelled, readErr := startupCancelled(tx, i.ID)
+				if readErr != nil {
+					return readErr
+				}
+				if userCancelled {
+					out.Code = "instance_cancelled"
+				}
+			}
 			if err == nil {
 				phase = "ready"
 				if cancelled {
@@ -1541,7 +1567,11 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 				d := instanceWire(i)
 				out.Instance = &d
 			} else if out.CleanupConfirmed {
-				dbErr = terminalBinding(tx, i.ID, "removed")
+				terminal := "removed"
+				if out.Code == "instance_cancelled" {
+					terminal = "cancelled"
+				}
+				dbErr = terminalBinding(tx, i.ID, terminal)
 				if dbErr == nil && q.Operation == "restore" && imported != nil && a.ownsCheckpointImport(*imported, s.ID) &&
 					imported.TargetSID == i.ID && q.Key == "restore:"+imported.RestoreRequest.OperationID {
 					if _, dbErr = tx.Exec("UPDATE bindings SET phase='cancelling' WHERE id=? AND phase NOT IN ('removed','cancelled')", s.ID); dbErr == nil {
@@ -1603,10 +1633,21 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 			}
 		case "remove", "removeSnapshot":
 			if err == nil {
-				dbErr = terminalBinding(tx, sid, "removed")
-				if dbErr == nil && i.State == "queued" {
-					dbErr = settleStart(tx, i, "execution_failed", true)
+				terminal := "removed"
+				if i.State == "queued" {
+					userCancelled, readErr := startupCancelled(tx, sid)
+					if readErr != nil {
+						return readErr
+					}
+					code := "execution_failed"
+					if userCancelled {
+						terminal, code = "cancelled", "instance_cancelled"
+					}
+					if dbErr = settleStart(tx, i, code, true); dbErr != nil {
+						return dbErr
+					}
 				}
+				dbErr = terminalBinding(tx, sid, terminal)
 				if dbErr == nil {
 					_, dbErr = tx.Exec("DELETE FROM deadlines WHERE id=?", sid)
 				}
@@ -1651,7 +1692,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		a.scheduleExpiry(i.ID, i.ExpiresAt)
 	}
 	a.clearActiveLocked(sid, op.related, q.Operation == "restore")
-	if starting {
+	if starting && !q.Create.Async {
 		a.finishStartupLocked(sid)
 	}
 	if removing {

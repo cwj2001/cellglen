@@ -2,6 +2,7 @@ package nodeagent
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"errors"
 	"net"
@@ -11,10 +12,12 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"golang.org/x/sys/unix"
 )
 
 func NotAccepted(err error) bool {
@@ -125,6 +128,29 @@ func (a *Agent) guestTargetHostLocked(i core.Instance, guestPort int) (string, *
 	return "", &guestproxy.Error{Status: http.StatusForbidden, Message: "sandbox port is not exposed"}
 }
 
+type relayConnKey struct{}
+type uploadConnKey struct{}
+
+func relayConnContext(ctx context.Context, conn net.Conn) context.Context {
+	if tc, ok := conn.(*tls.Conn); ok {
+		conn = tc.NetConn()
+	}
+	return context.WithValue(ctx, relayConnKey{}, conn)
+}
+
+// net/http starts its HTTP/1 disconnect read only after body EOF. While a
+// streaming upload is parked, observe FIN/reset without reading any bytes,
+// including when there is already unread data in the socket receive queue.
+func uploadDisconnected(conn syscall.RawConn) bool {
+	var closed bool
+	err := conn.Control(func(fd uintptr) {
+		poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLRDHUP}}
+		n, _ := unix.Poll(poll, 0) // HUP and ERR are reported implicitly.
+		closed = n > 0
+	})
+	return err != nil || closed
+}
+
 // The caller authenticates first and holds mu on entry and return. A broadcast
 // is a reason to repeat the gate, never a grant. No goroutine is created per wait.
 func (a *Agent) waitStartupLocked(ctx context.Context, start *sandboxStartup) *guestproxy.Error {
@@ -140,17 +166,36 @@ func (a *Agent) waitStartupLocked(ctx context.Context, start *sandboxStartup) *g
 	timeout := s.waitTimeout
 	timer := time.NewTimer(min(timeout, remaining))
 	a.mu.Unlock()
-	var problem *guestproxy.Error
-	select {
-	case <-start.readyCh:
-	case <-ctx.Done():
-		problem = &guestproxy.Error{Status: http.StatusServiceUnavailable, Message: "sandbox readiness wait cancelled"}
-	case <-timer.C:
-		if remaining <= timeout {
-			problem = errDataStreamExpired
-		} else {
-			problem = &guestproxy.Error{Status: http.StatusServiceUnavailable, Message: "sandbox readiness wait timed out"}
+	var probe <-chan time.Time
+	var socket syscall.RawConn
+	if conn, ok := ctx.Value(uploadConnKey{}).(syscall.Conn); ok {
+		if raw, err := conn.SyscallConn(); err == nil {
+			socket = raw
+			tick := time.NewTicker(25 * time.Millisecond)
+			defer tick.Stop()
+			probe = tick.C
 		}
+	}
+	var problem *guestproxy.Error
+	for {
+		select {
+		case <-start.readyCh:
+		case <-a.lifeCtx.Done():
+		case <-ctx.Done():
+			problem = &guestproxy.Error{Status: http.StatusServiceUnavailable, Message: "sandbox readiness wait cancelled"}
+		case <-probe:
+			if !uploadDisconnected(socket) {
+				continue
+			}
+			problem = &guestproxy.Error{Status: http.StatusServiceUnavailable, Message: "sandbox readiness wait cancelled"}
+		case <-timer.C:
+			if remaining <= timeout {
+				problem = errDataStreamExpired
+			} else {
+				problem = &guestproxy.Error{Status: http.StatusServiceUnavailable, Message: "sandbox readiness wait timed out"}
+			}
+		}
+		break
 	}
 	timer.Stop()
 	a.mu.Lock()

@@ -398,7 +398,7 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 		s.creationError(w, err)
 		return
 	}
-	if r.Context().Err() != nil {
+	if needsOrphanReclaim(r.Context(), nil) {
 		s.reclaimOrphanedExecution(node, command.ID)
 		return
 	}

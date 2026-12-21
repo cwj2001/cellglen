@@ -1,14 +1,18 @@
 package nodeagent
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -119,6 +123,89 @@ func expectAsyncData(t *testing.T, done <-chan asyncDataResult, status int) asyn
 	}
 }
 
+func partialRelayUpload(t *testing.T, h *harness, i core.Instance, port int) *tls.Conn {
+	t.Helper()
+	tc := h.client.transport.TLSClientConfig.Clone()
+	tc.NextProtos = []string{"http/1.1"}
+	conn, err := tls.Dial("tcp", h.server.Listener.Addr().String(), tc)
+	mustOK(t, err)
+	t.Cleanup(func() { conn.Close() })
+	mustOK(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
+	_, err = fmt.Fprintf(conn, "POST /v1/executions/%s/files HTTP/1.1\r\nHost: test\r\nContent-Length: 64\r\n%s: %s\r\n%s: %s\r\n%s: %s\r\n%s: 1\r\nE2b-Sandbox-Id: %s\r\nE2b-Sandbox-Port: %d\r\nX-Access-Token: %s\r\n\r\nprefix",
+		i.ID, HeaderNodeID, h.cfg.ID, HeaderIncarnation, h.agent.Incarnation(), HeaderClusterID, h.cfg.ClusterID, HeaderGeneration, i.ID, port, i.AccessToken)
+	mustOK(t, err)
+	return conn
+}
+
+func readRelayUploadResponse(t *testing.T, conn *tls.Conn, status int) string {
+	t.Helper()
+	r, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodPost})
+	mustOK(t, err)
+	defer r.Body.Close()
+	data, err := io.ReadAll(r.Body)
+	mustOK(t, err)
+	if r.StatusCode != status || status != 200 && !r.Close || status == 503 && r.Header.Get("Retry-After") != "1" {
+		t.Fatalf("upload response: status=%d close=%v headers=%v body=%s", r.StatusCode, r.Close, r.Header, data)
+	}
+	return string(data)
+}
+
+func TestAsyncHTTP1UploadDisconnectAndRefusals(t *testing.T) {
+	h := asyncHarness(t, 41170, 41171, 8080)
+	release, err := h.resources.AcquireStartupSlot(t.Context(), 100000)
+	mustOK(t, err)
+	defer release()
+	h.agent.mu.Lock()
+	h.agent.starts.maxWaiters = 2
+	h.agent.engine = &startupProbe{Engine: h.engine, err: startupDisposition{clean: true, started: true}}
+	h.agent.mu.Unlock()
+	q := h.request()
+	q.Async = true
+	i, err := h.client.Create(t.Context(), q)
+	mustOK(t, err)
+	dropped := partialRelayUpload(t, h, i, core.EnvdPort)
+	waitAsyncParked(t, h.agent, 1)
+	mustOK(t, dropped.NetConn().Close()) // No TLS close_notify or request EOF.
+	waitAsyncParked(t, h.agent, 0)
+
+	envd := partialRelayUpload(t, h, i, core.EnvdPort)
+	app := partialRelayUpload(t, h, i, 8080)
+	waitAsyncParked(t, h.agent, 2)
+	readRelayUploadResponse(t, partialRelayUpload(t, h, i, core.EnvdPort), 503)
+	release()
+	readRelayUploadResponse(t, envd, 502)
+	readRelayUploadResponse(t, app, 410)
+	waitAsyncParked(t, h.agent, 0)
+}
+
+func TestAsyncHTTP1QueuedUploadPreservesPayload(t *testing.T) {
+	guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(w, r.Body)
+	}))
+	defer guest.Close()
+	port := guest.Listener.Addr().(*net.TCPAddr).Port
+	h := asyncHarness(t, port, port)
+	release, err := h.resources.AcquireStartupSlot(t.Context(), 100000)
+	mustOK(t, err)
+	defer release()
+	q := h.request()
+	q.Async = true
+	i, err := h.client.Create(t.Context(), q)
+	mustOK(t, err)
+	conn := partialRelayUpload(t, h, i, core.EnvdPort)
+	waitAsyncParked(t, h.agent, 1)
+	release()
+	awaitAsyncStart(t, h)
+	close(h.engine.release)
+	waitAsyncParked(t, h.agent, 0)
+	tail := strings.Repeat("z", 64-len("prefix"))
+	_, err = io.WriteString(conn, tail)
+	mustOK(t, err)
+	if got := readRelayUploadResponse(t, conn, 200); got != "prefix"+tail {
+		t.Fatalf("queued upload corrupted: %q", got)
+	}
+}
+
 func TestAsyncLocalAndRelayWaitForReady(t *testing.T) {
 	guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/files" || r.Header.Get("X-Access-Token") == "" || r.Header.Get(HeaderNodeID) != "" {
@@ -209,11 +296,185 @@ func TestAsyncQueuedDeleteReleasesCapacityAndWaiters(t *testing.T) {
 	waitAsyncParked(t, h.agent, 1)
 	mustOK(t, h.client.Remove(ctx, busy.ID))
 	expectAsyncData(t, starting, 502)
-	waitIdlePhase(t, h.agent, busy.ID, "removed", time.Now().Add(3*time.Second))
+	if _, err := h.client.Instance(ctx, busy.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted startup is still visible: %v", err)
+	}
 	h.engine.mu.Lock()
 	defer h.engine.mu.Unlock()
 	if h.engine.starts != 1 || len(h.engine.live) != 0 {
 		t.Fatalf("cancelled work started or survived: starts=%d live=%d", h.engine.starts, len(h.engine.live))
+	}
+}
+
+type cancellingVolumeEngine struct {
+	*stateEngine
+	cancelled chan struct{}
+	teardown  chan struct{}
+	clean     bool
+}
+
+func (*cancellingVolumeEngine) SupportsVolumeDrives(string, int, bool) bool { return true }
+
+func (e *cancellingVolumeEngine) Provision(ctx context.Context, i core.Instance, storage core.Storage) (core.LifecycleResult, error) {
+	if len(worker.VolumeDrivesFromContext(ctx)) != 1 {
+		return core.LifecycleResult{}, errors.New("missing volume")
+	}
+	if e.cancelled != nil {
+		e.entered <- struct{}{}
+		<-ctx.Done()
+		close(e.cancelled)
+		<-e.teardown
+		return core.LifecycleResult{}, startupDisposition{clean: e.clean, started: true}
+	}
+	return e.stateEngine.Provision(ctx, i, storage)
+}
+
+func TestAsyncStartingDeleteWaitsForTeardown(t *testing.T) {
+	for _, clean := range []bool{false, true} {
+		name := "native-remove"
+		if clean {
+			name = "engine-cleaned"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := asyncHarness(t, 41140, 41140)
+			e := &cancellingVolumeEngine{stateEngine: h.engine, cancelled: make(chan struct{}), teardown: make(chan struct{}), clean: clean}
+			unblock := sync.OnceFunc(func() { close(e.teardown) })
+			defer unblock()
+			h.agent.mu.Lock()
+			h.agent.engine = e
+			h.agent.mu.Unlock()
+			store := installTestVolumes(t, h.agent, "work")
+			ctx := t.Context()
+			q := createIntentRequest(h)
+			q.Async, q.Volumes = true, []VolumeAttachmentRequest{{VolumeID: "work"}}
+			i, err := h.client.Create(ctx, q)
+			mustOK(t, err)
+			awaitAsyncStart(t, h)
+			removing := make(chan error, 1)
+			go func() { removing <- h.client.Remove(ctx, i.ID) }()
+			select {
+			case <-e.cancelled:
+			case <-time.After(2 * time.Second):
+				t.Fatal("DELETE did not cancel provision")
+			}
+			// A second caller may give up without acknowledging, interrupting,
+			// or releasing resources from the first caller's teardown.
+			short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+			defer cancel()
+			if err := h.agent.Remove(short, i.ID); err == nil || short.Err() != context.DeadlineExceeded {
+				t.Fatalf("DELETE acknowledged unsettled work: %v (%v)", err, short.Err())
+			}
+			select {
+			case err := <-removing:
+				t.Fatalf("DELETE returned before cleanup: %v", err)
+			default:
+			}
+			h.agent.mu.Lock()
+			reserved := h.agent.starts.volumesReserved(q.Volumes)
+			h.agent.mu.Unlock()
+			if !reserved {
+				t.Fatal("volume reservation released during native teardown")
+			}
+			unblock()
+			mustOK(t, <-removing)
+			if _, err := h.agent.WaitReady(ctx, i.ID); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("deleted startup still connectable: %v", err)
+			}
+			if got := lookupCreateResult(t, h.client, q, true, "accepted", "gone"); got.Code != "instance_cancelled" {
+				t.Fatalf("cancellation reported as %q", got.Code)
+			}
+			leases, err := store.ListAttachments(ctx, "work")
+			mustOK(t, err)
+			if len(leases) != 0 {
+				t.Fatal("DELETE returned with volume lease held")
+			}
+			e.cancelled = nil
+			close(h.engine.release)
+			replacement := h.request()
+			replacement.Volumes = q.Volumes
+			next, err := h.agent.Create(ctx, replacement)
+			mustOK(t, err)
+			if testEnvdPort(next) != testEnvdPort(i) {
+				t.Fatal("replacement did not reuse the released port")
+			}
+			mustOK(t, h.agent.Remove(ctx, next.ID))
+		})
+	}
+}
+
+func TestQueuedVolumeReservationRejectsSyncCreate(t *testing.T) {
+	h := asyncHarness(t, 41150, 41152)
+	h.agent.mu.Lock()
+	h.agent.engine = &cancellingVolumeEngine{stateEngine: h.engine}
+	h.agent.mu.Unlock()
+	installTestVolumes(t, h.agent, "work")
+	ctx := t.Context()
+	release, err := h.resources.AcquireStartupSlot(ctx, 100000)
+	mustOK(t, err)
+	defer release()
+	queued := h.request()
+	queued.Async, queued.Volumes = true, []VolumeAttachmentRequest{{VolumeID: "work"}}
+	i, err := h.client.Create(ctx, queued)
+	mustOK(t, err)
+	other := h.request()
+	other.Volumes = queued.Volumes
+	short, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	_, err = h.agent.Create(short, other)
+	var nodeErr *Error
+	if !NotAccepted(err) || !errors.As(err, &nodeErr) || nodeErr.Code != "volumes_unavailable" {
+		t.Fatalf("sync create competed for reserved volume: %v", err)
+	}
+	close(h.engine.release)
+	release()
+	if got, err := h.agent.WaitReady(ctx, i.ID); err != nil || got.State != "running" {
+		t.Fatalf("reservation owner could not boot: %q %v", got.State, err)
+	}
+	mustOK(t, h.agent.Remove(ctx, i.ID))
+}
+
+func TestAsyncFullPlanningFIFORefusesBeforeAdmission(t *testing.T) {
+	h := asyncHarness(t, 41160, 41160)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	release, err := h.resources.AcquireStartupSlot(ctx, 100000)
+	mustOK(t, err)
+	defer release()
+	depth := h.resources.StartupOverflow().MaxQueued
+	done := make(chan error, depth)
+	for range depth {
+		go func() {
+			release, err := h.resources.AcquireStartupSlot(ctx, 100000)
+			if release != nil {
+				release()
+			}
+			done <- err
+		}()
+	}
+	for h.resources.ObservePlacementCapacity(ctx).Capacity.Waiting != depth {
+		select {
+		case <-ctx.Done():
+			t.Fatal("planning FIFO did not fill")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	q := createIntentRequest(h)
+	q.Async = true
+	_, err = h.client.Create(ctx, q)
+	var nodeErr *Error
+	if !NotAccepted(err) || !errors.As(err, &nodeErr) || nodeErr.Code != "node_capacity" {
+		t.Fatalf("accepted work into a full planning FIFO: %v", err)
+	}
+	lookupCreateResult(t, h.agent, q, true, "unaccepted", "not_accepted")
+	release()
+	for range depth {
+		mustOK(t, <-done)
+	}
+	close(h.engine.release)
+	_, err = h.client.Create(ctx, q)
+	mustOK(t, err)
+	if got, err := h.agent.WaitReady(ctx, q.ID); err != nil || got.State != "running" {
+		t.Fatalf("retry after pressure: %q %v", got.State, err)
 	}
 }
 
