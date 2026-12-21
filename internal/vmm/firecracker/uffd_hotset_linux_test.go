@@ -25,7 +25,7 @@ func uffdHotBacking(t *testing.T, data []byte, hot int) *HotSetUFFDBacking {
 	return b
 }
 
-func TestUFFDHotAdaptiveCopy(t *testing.T) {
+func TestUFFDHotBoundedCopy(t *testing.T) {
 	const chunk = 64 << 10
 	data := bytes.Repeat([]byte{0x63}, 6*chunk)
 	for i := range 6 {
@@ -33,13 +33,13 @@ func TestUFFDHotAdaptiveCopy(t *testing.T) {
 	}
 	p := uint64(os.Getpagesize())
 	b := uffdHotBacking(t, data, 4)
-	if n, zero, err := b.PlanBatch(int64(p), 4*chunk, int64(p)); err != nil || zero || n != 4*chunk-int64(p) {
+	if n, zero, err := b.PlanBatch(int64(p), 4*chunk, int64(p)); err != nil || zero || n != chunk {
 		t.Fatalf("unaligned hot prefix: %d zero=%t err=%v", n, zero, err)
 	}
 	calls, stats, err := uffdRun(t, b, nil, []uffdMsg{uffdFault(0), uffdFault(4 * chunk / p)}, nil)
 	uffdMust(t, err)
-	if len(calls) != 2 || stats.CopyIoctls != 2 || !bytes.Equal(calls[0].data, data[:4*chunk]) || !bytes.Equal(calls[1].data, data[4*chunk:5*chunk]) {
-		t.Fatalf("want one 256 KiB hot copy then one 64 KiB cold copy: %+v", stats)
+	if len(calls) != 2 || stats.CopyIoctls != 2 || !bytes.Equal(calls[0].data, data[:chunk]) || !bytes.Equal(calls[1].data, data[4*chunk:5*chunk]) {
+		t.Fatalf("want one 64 KiB copy per hot or cold fault: %+v", stats)
 	}
 }
 
@@ -52,12 +52,13 @@ func TestUFFDHotZeroAndRemoved(t *testing.T) {
 	addr := uffdTestAddr + 3*chunk
 	calls, stats, err := uffdRun(t, uffdHotBacking(t, data, 4), nil, []uffdMsg{
 		{event: UFFD_EVENT_REMOVE, arg: [3]uint64{addr, addr + p}},
-		uffdFault(0), uffdFault(zero), uffdFault(zero + 1), uffdFault(removed),
+		uffdFault(0), uffdFault(zero), uffdFault(zero + 1), uffdFault(2*zero + 1), uffdFault(removed),
 	}, nil)
 	uffdMust(t, err)
 	uffdExpectCalls(t, calls, fmt.Sprintf("copy:0+%d", zero), fmt.Sprintf("zero:%d+1", zero),
-		fmt.Sprintf("copy:%d+%d", zero+1, removed-zero-1), fmt.Sprintf("zero:%d+1", removed))
-	if stats.PagesZeroed != 2 || !bytes.Equal(calls[2].data, data[chunk+p:3*chunk]) {
+		fmt.Sprintf("copy:%d+%d", zero+1, zero), fmt.Sprintf("copy:%d+%d", 2*zero+1, zero-1),
+		fmt.Sprintf("zero:%d+1", removed))
+	if stats.PagesZeroed != 2 || !bytes.Equal(calls[2].data, data[chunk+p:2*chunk+p]) || !bytes.Equal(calls[3].data, data[2*chunk+p:3*chunk]) {
 		t.Fatalf("hot batch lost zero or discard boundary: %+v", stats)
 	}
 }

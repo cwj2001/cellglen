@@ -10,7 +10,7 @@ import (
 const (
 	UFFDHotChunkSize    = 64 << 10
 	uffdDefaultPrefetch = 64 << 10
-	uffdHotPrefetch     = 256 << 10
+	uffdHotPrefetch     = uffdDefaultPrefetch
 )
 
 // TemplateHotSet shares one immutable table across restores. Eviction drops
@@ -30,7 +30,7 @@ func (s *TemplateHotSet) Publish(chunks map[uint64][]byte) {
 }
 
 // HotSetUFFDBacking borrows the hot set and owns the pinned sparse backing.
-// A miss always goes to a read worker, never to pread on the epoll thread.
+// Both RAM hits and local file reads run inline on the poller.
 type HotSetUFFDBacking struct {
 	*SparseFileUFFDBacking
 	Hot *TemplateHotSet
@@ -41,50 +41,34 @@ func (b *HotSetUFFDBacking) PlanBatch(off, n, page int64) (int64, bool, error) {
 	if err != nil {
 		return 0, false, err
 	}
-	cold := min(n, max(page, uffdDefaultPrefetch/page*page))
-	chunks := b.Hot.chunks.Load()
-	if zero || chunks == nil || page > uffdHotPrefetch {
-		return cold, zero, nil
-	}
-	end := off + min(n, uffdHotPrefetch)
-	pos := off
-	for pos < end {
-		chunk := (*chunks)[uint64(pos/UFFDHotChunkSize)]
-		left := int64(len(chunk)) - pos%UFFDHotChunkSize
-		if left <= 0 {
-			break
-		}
-		pos += min(left, end-pos)
-	}
-	if pos-off < page {
-		return cold, false, nil
-	}
-	return (pos - off) / page * page, false, nil
+	// Hot and cold faults have the same window. Look up chunks only at copy time.
+	return min(n, max(page, uffdHotPrefetch/page*page)), zero, nil
 }
 
 func (b *HotSetUFFDBacking) TryReadAt(dst []byte, off int64) (bool, error) {
 	if off < 0 || int64(len(dst)) > b.Size()-off {
 		return false, io.ErrUnexpectedEOF
 	}
-	chunks := b.Hot.chunks.Load()
-	if chunks == nil {
-		return false, nil
+	if b.Hot == nil {
+		return b.SparseFileUFFDBacking.TryReadAt(dst, off)
 	}
-	for len(dst) != 0 {
+	chunks := b.Hot.chunks.Load()
+	for chunks != nil && len(dst) != 0 {
 		chunk := (*chunks)[uint64(off/UFFDHotChunkSize)]
 		start := off % UFFDHotChunkSize
 		if start >= int64(len(chunk)) {
-			return false, nil
+			break
 		}
 		n := copy(dst, chunk[start:])
 		off, dst = off+int64(n), dst[n:]
 	}
-	return true, nil
+	if len(dst) == 0 {
+		return true, nil
+	}
+	return b.SparseFileUFFDBacking.TryReadAt(dst, off)
 }
 
 func (b *HotSetUFFDBacking) ReadAt(dst []byte, off int64) error {
-	if ok, err := b.TryReadAt(dst, off); ok || err != nil {
-		return err
-	}
-	return b.SparseFileUFFDBacking.ReadAt(dst, off)
+	_, err := b.TryReadAt(dst, off)
+	return err
 }

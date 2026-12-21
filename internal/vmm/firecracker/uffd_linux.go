@@ -263,8 +263,17 @@ func NewSparseFileUFFDBacking(f *os.File, size int64, closeFile bool) (*SparseFi
 	if err != nil {
 		return nil, err
 	}
-	return &SparseFileUFFDBacking{file: f, size: size, closeFile: closeFile, boundaries: boundaries}, nil
+	return NewSparseFileUFFDBackingWithBoundaries(f, size, closeFile, boundaries), nil
 }
+
+// NewSparseFileUFFDBackingWithBoundaries borrows an index from Boundaries
+// for the same immutable file. A nil index describes an entirely sparse file.
+func NewSparseFileUFFDBackingWithBoundaries(f *os.File, size int64, closeFile bool, boundaries []int64) *SparseFileUFFDBacking {
+	return &SparseFileUFFDBacking{file: f, size: size, closeFile: closeFile, boundaries: boundaries}
+}
+
+// Boundaries returns the shared sparse index. Callers must not modify it.
+func (b *SparseFileUFFDBacking) Boundaries() []int64 { return b.boundaries }
 
 func uffdSparseBoundaries(size int64, seek func(int64, int) (int64, error)) ([]int64, error) {
 	var boundaries []int64
@@ -890,9 +899,6 @@ func NewUFFDHandler(sockPath string, backing UFFDBacking, opts ...UFFDOption) (*
 	}
 	h := &UFFDHandler{path: sockPath, prefetch: uffdDefaultPrefetch, timeout: 15 * time.Second, ops: linuxUFFDOps{},
 		ready: make(chan struct{}), done: make(chan struct{}), pidFD: -1}
-	if _, hot := backing.(*HotSetUFFDBacking); hot {
-		h.prefetch = uffdHotPrefetch // PlanBatch narrows cold and partly resident spans.
-	}
 	for _, opt := range opts {
 		opt(h)
 	}
@@ -1537,12 +1543,8 @@ func (l *uffdSession) fault(addr uint64, removed bool) error {
 			}
 		}
 		if !ok {
-			// A template may have been evicted between planning and copying.
-			if _, hot := l.backing.(*HotSetUFFDBacking); hot {
-				n = min(n, max(int64(page), uffdDefaultPrefetch))
-			}
 			l.retry = uffdRetry{region: r, idx: idx, addr: addr, length: n}
-			l.reading, l.readOff = buf[:n], off
+			l.reading, l.readOff = buf, off
 			l.poller.queueRead(l)
 			return nil
 		}
