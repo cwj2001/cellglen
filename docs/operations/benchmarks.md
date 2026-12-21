@@ -1,8 +1,24 @@
 # Benchmarks and capacity sizing
 
-This page records the **`v0.4.0`** real-KVM single-host stress and 2-node cluster verification, compares **`v0.3.1` vs. `v0.3.0` vs. `v0.2.0` vs. `v0.1.0`** on single-host nested KVM, and preserves the full **`v0.1.0`** bare-metal, HA chaos, dual-worker, and 24-hour soak baselines. MiB totals and per-VM means are independently rounded, and percentiles are shown as recorded; benchmark on your own hardware to size production workloads.
+This page records the **`v0.4.1`** heavy benchmark matrix (high concurrency, `c=1000` burst, end-to-end physical reclaim, `500`-VM density + balloon reclaim, `2c4G` heavy coding-agent `/dev/shm` workload, and 2-node cluster + active-active PG idempotency), the **`v0.4.0`** single-host & 2-node verification, **`v0.3.1` vs. `v0.3.0` vs. `v0.2.0` vs. `v0.1.0`** comparisons, and the full **`v0.1.0`** bare-metal, HA chaos, dual-worker, and 24-hour soak baselines. MiB totals and per-VM means are independently rounded, and percentiles are shown as recorded; benchmark on your own hardware to size production workloads.
 
 Benchmark harnesses live in [`validation/benchmarks/`](https://github.com/cwj2001/cellglen/blob/main/validation/benchmarks/README.md) — **destructive tests intended only for dedicated, disposable test deployments.**
+
+## v0.4.1 real-KVM heavy benchmark matrix (`main @ 9f0e1bd9`)
+
+Measured on Firecracker `v1.17.0` (`vmlinux-6.18.56+`, Go `1.27.2`, stripped `19,576 B` C `vmm-jailer`, `uffd` backend, all `v0.4.1` features active including `5` `discard:true` drives, `virtio-balloon`, `PUT /entropy`, `/dev/shm`, and `/bootstrap/runtime-sync-v1`), `0` `500`/`502` errors, `0` OOM kills, `0` duplicate/orphan VMs:
+
+| Track | Workload | Key Results |
+| --- | --- | --- |
+| **H1** high-concurrency, `c=1000` burst & true physical reclaim (`32c/62.5G`) | `c=256` (`256` `base-v041` VMs) | `256/0/0` (`0` `503`s), **`25.80 creates/s`**, P50 `4,612.3 ms`, P95 `9,557.2 ms`; delete **`257.89/s`** |
+| | `c=1000` single-wave burst (`1,000` VMs) | **`519` `201` / `481` `503` (`48.1%` clean backpressure) / `0` errors**, `14.88 creates/s`, **`201` P50 `10,310.6 ms`** (`-5.5%` lower P50 vs `v0.3.1`) |
+| | True end-to-end physical reclaim (`64` VMs @ `c=16`, `0.5 ms` sampling) | API `DELETE` P50 `68.9 ms` / P95 `137.8 ms`; **full physical reclaim (FC PID + cgroup + XFS clone + async `cgvm-*` netns gone & reusable): P50 `317.0 ms` / P95 `391.3 ms`** |
+| **H2** `500`-VM density + `16`-worker parallel `virtio-balloon` | `500` live `base-v041` VMs (`c=32`) | `500/500` in `29.84 s` (`16.76/s`), idle FC PSS **`29.66 MiB/VM`** (`43.55 GiB` host RAM free) |
+| | `16`-worker `PATCH /balloon` `128 MiB` across `100` dirty VMs | Dispatch **`44.3 ms`**, physical settle `2.22 s`, **`6,546.3 MiB` (`65.46 MiB/VM`, `+6.51 GiB` host `MemAvailable`) reclaimed**; `0` OOMs, `100/100` SHA-256 intact; `500`-VM delete `124.79/s` |
+| **H3** `2c4G` heavy coding-agent + `/dev/shm` multi-process (`coding-v041`, `2 vCPU / 4 GiB RAM / 4 GiB ext4`) | Cold `c=1` (`N=10`) & `c=32` (`64` VMs = `128 vCPU / 256 GiB`) | Cold create **P50 `184.8 ms` / P95 `200.4 ms`**, idle `4 GiB` VM FC PSS **`30.91 MiB` (`0.75%`)**; `c=32` `64/0/0` (`73.60 MiB/VM` active PSS, `54.47 GiB` host RAM free) |
+| | Dirty `2c4G` (`128M` server + `64M` `/dev/shm` + `32M` ext4) hibernate & wake | Host incremental PSS **released `92.27%`** (`100%` FC PSS); `292.57 MiB` dirty → **`9.41 MiB` `FCSDC1` (`31.09×`)**; **cold auto-wake TTFT P50 `831.9 ms` / P95 `859.3 ms`**; **`/prewarm` wake TTFT P50 `293.2 ms` / P95 `357.4 ms`** (`14/14` SHA-256 intact, live PID preserved) |
+| **H4** 2-node cluster (`16c + 32c`) `c=128` + active-active PG16 `Idempotency-Key` | `c=128` (`256` VMs) striped across 2 controllers & 2 nodes | **`256/0/0`** in `5.25 s` = **`48.75 creates/s`** (**`+89.0%`** vs single-host), P50 `1,975.0 ms` / P95 `2,791.7 ms`; spread `109` (`42.6%`) / `147` (`57.4%`); delete **`454.08/s`** |
+| | `32` keys × `4` concurrent retries (`128` reqs split 50/50 across Ctrl A & B) | **`128/128` `201`** in `0.58 s` (`220.7 req/s`), **exact `32` live VMs (`0` duplicates, `0` orphans, `32/32` 4-way ID/token match)** |
 
 ## v0.4.0 real-KVM single-host stress and 2-node cluster verification
 
