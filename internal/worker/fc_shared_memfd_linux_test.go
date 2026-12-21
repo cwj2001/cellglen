@@ -1,0 +1,255 @@
+//go:build linux
+
+package worker
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+)
+
+type sharedMemfdDriver struct {
+	*fcCycleDriver
+	version string
+	fail    error
+	calls   int
+}
+
+func (d *sharedMemfdDriver) FirecrackerVersion(context.Context) (string, error) {
+	return "Firecracker " + d.version + "\n", nil
+}
+
+func (d *sharedMemfdDriver) CreateSharedMemfdSnapshot(_ context.Context, _, dir string) ([]byte, error) {
+	d.calls++
+	if d.state != "Paused" {
+		return nil, errors.New("captured a running VM")
+	}
+	if d.fail != nil {
+		return nil, d.fail
+	}
+	bitmap := make([]byte, (len(d.ram)/fcSparsePageSize+7)/8)
+	for page := range d.dirty {
+		bitmap[page/8] |= 1 << (page % 8)
+	}
+	return bitmap, os.WriteFile(filepath.Join(dir, "snapshot.state"), []byte("captured state"), 0600)
+}
+
+func TestFCSharedMemfdDiffMatchesStagedCapture(t *testing.T) {
+	const page, size = fcSparsePageSize, 3*fcDiffChunkSize + 5*fcSparsePageSize
+	ctx := t.Context()
+	baseDir, parentDir := t.TempDir(), t.TempDir()
+	basePath, root := filepath.Join(baseDir, "snapshot.mem"), filepath.Join(baseDir, "rootfs.ext4")
+	original := bytes.Repeat([]byte{0x31}, size)
+	fcMust(t, os.WriteFile(basePath, original, 0600))
+	fcMust(t, os.WriteFile(root, original[:page], 0600))
+	base := fcTestBase(t, baseDir)
+	parent := bytes.Clone(original)
+	for _, p := range []int{0, 1, 2, 3, 15, 16, 33, 51} {
+		parent[p*page] = 0x42
+	}
+	fcMust(t, os.WriteFile(filepath.Join(parentDir, "snapshot.mem"), parent, 0600))
+	first := fcTestEncode(t, parentDir, fcHibernationSource{base: base, rootfs: root})
+	var hints HotChunkHint
+	hints.Record(32 * page)
+	hints.Record(51 * page)
+	for _, tc := range []struct {
+		name   string
+		parent bool
+		hot    []uint64
+	}{{"base", false, nil}, {"parent", true, nil}, {"hot-parent", true, hints.Seal()}} {
+		t.Run(tc.name, func(t *testing.T) {
+			legacy, dir := t.TempDir(), t.TempDir()
+			s := fcHibernationSource{base: base, rootfs: root, dirtyRAM: true, hotChunks: tc.hot,
+				removed: []firecracker.OverlayRange{{Offset: page, Length: 3 * page}, {Offset: 15 * page, Length: 2 * page}}}
+			want := bytes.Clone(original)
+			if tc.parent {
+				s.parentMemDiffPath, s.parent = filepath.Join(parentDir, first.MemPayload.File), &first.MemPayload
+				copy(want, parent)
+			}
+			clear(want[page : 4*page])
+			clear(want[15*page : 17*page])
+			// Poison every clean page: a present page in a UFFD memfd isn't
+			// necessarily dirty. Page 2 was rewritten after balloon discard.
+			d := &sharedMemfdDriver{fcCycleDriver: &fcCycleDriver{state: "Paused", ram: bytes.Repeat([]byte{0xcd}, size), dirty: make(map[int]bool)}}
+			d.setPage(2, 0x77)
+			d.setPage(7, 0)
+			d.setPage(8, 0x31)
+			d.setPage(19, 0x57)
+			d.setPage(20, 0x57)
+			d.setPage(32, 0x81)
+			d.setPage(52, 0x19)
+			rand.NewChaCha8([32]byte{91}).Read(d.ram[32*page : 33*page])
+			for p := range d.dirty {
+				copy(want[p*page:], d.ram[p*page:(p+1)*page])
+			}
+			mem, err := firecracker.CreateSealedMemfd("live", size)
+			fcMust(t, err)
+			defer mem.Close()
+			_, err = mem.WriteAt(d.ram, 0)
+			fcMust(t, err)
+			created := fcWatchCreations(t, dir)
+			bitmap, err := d.CreateSharedMemfdSnapshot(ctx, "vm", dir)
+			fcMust(t, err)
+			m, err := s.encodeSharedMemfd(ctx, dir, mem, bitmap)
+			fcMust(t, err)
+			if names := created(); slices.Contains(names, "snapshot.mem") {
+				t.Fatalf("created intermediate RAM file: %v", names)
+			}
+			fcMust(t, d.CreateDiffSnapshot(ctx, "vm", legacy))
+			staged := fcTestEncodeStaged(t, legacy, s)
+			path := filepath.Join(dir, m.MemPayload.File)
+			wire := fcBytes(t, path)
+			if *m != *staged || !bytes.Equal(wire, fcBytes(t, filepath.Join(legacy, staged.MemPayload.File))) ||
+				!bytes.HasPrefix(wire, []byte(fcChunkStreamMagic)) || digestBytes(wire) != m.MemPayload.CompressedSHA256 {
+				t.Fatalf("memfd and sparse diff differ: %+v vs %+v", m, staged)
+			}
+			out := t.TempDir()
+			fcMust(t, fcMaterializeRestore(ctx, dir, m, base, fcMaterialization{memDir: out, rootfsDir: out}, firecracker.MemBackendFile))
+			fcAssertImage(t, filepath.Join(out, "snapshot.mem"), want, firecracker.RestoreInputMode)
+			fcAssertImage(t, filepath.Join(out, "rootfs.ext4"), original[:page], 0600)
+			fcAssertImage(t, filepath.Join(out, "snapshot.state"), []byte("captured state"), firecracker.RestoreInputMode)
+			pager := fcOpenTestChunks(t, basePath, path, m.MemPayload, size)
+			fcCheckChunkBatches(t, pager, want)
+			if tc.hot != nil {
+				entries := pager.layers[0].entries
+				idx := slices.IndexFunc(entries, func(e fcChunkEntry) bool { return e.fileOffset == fcChunkHeaderSize })
+				if idx < 0 || entries[idx].guestOffset != 32*page {
+					t.Fatal("first fault was not at the physical front")
+				}
+			}
+		})
+	}
+}
+
+func TestFCSharedMemfdCaptureGate(t *testing.T) {
+	for _, tc := range []struct {
+		mode, version, want string
+		noDriver, noFD      bool
+	}{
+		{"", "v1.19.0", "Diff", false, false},
+		{"auto", "v1.17.0", "Diff", false, false},
+		{"on", "v1.17.0", "unsupported", false, false},
+		{"auto", "v1.19.0", "shared", false, false},
+		{"on", "v1.19.0", "failed", false, false},
+		{"auto", "v1.19.0", "Diff", true, false},
+		{"auto", "v1.19.0", "Diff", false, true},
+	} {
+		t.Run(tc.mode+"/"+tc.version+"/"+tc.want, func(t *testing.T) {
+			t.Setenv(firecracker.SharedMemfdEnv, tc.mode)
+			f, cycle, i := fcCycleFixture(t)
+			d := &sharedMemfdDriver{fcCycleDriver: cycle, version: tc.version}
+			if !tc.noDriver {
+				f.driver = d
+			}
+			if tc.want == "failed" {
+				d.fail = errors.New("lost bitmap")
+			}
+			cycle.setPage(4, 0x76)
+			if !tc.noFD {
+				mem, err := firecracker.CreateSealedMemfd("guest", int64(len(d.ram)))
+				fcMust(t, err)
+				_, err = mem.WriteAt(d.ram, 0)
+				fcMust(t, err)
+				fcMust(t, f.registerSharedMemfd(i.ID, mem, int64(len(d.ram)), nil))
+				defer f.closeSharedMemfd(i.ID)
+			}
+			fcMust(t, d.Pause(t.Context(), i.ID))
+			dir := t.TempDir()
+			created := fcWatchCreations(t, dir)
+			err := f.captureHibernation(t.Context(), i, dir, nil)
+			hasMem := slices.Contains(created(), "snapshot.mem")
+			switch tc.want {
+			case "unsupported":
+				if err == nil || !strings.Contains(err.Error(), "1.19.0") || d.calls != 0 || hasMem {
+					t.Fatalf("unsupported capture dispatched: %v", err)
+				}
+			case "failed":
+				if !errors.Is(err, d.fail) || d.calls != 1 || hasMem || d.lastType != "" {
+					t.Fatalf("failed capture retried or ignored: %v", err)
+				}
+			case "shared":
+				fcMust(t, err)
+				if d.calls != 1 || hasMem || d.lastType != "" {
+					t.Fatalf("captured via %q, shared=%d, staged=%v", d.lastType, d.calls, hasMem)
+				}
+				m, err := readFCHibernation(dir)
+				fcMust(t, err)
+				fcMust(t, m.provePayloads(t.Context(), dir))
+			default:
+				fcMust(t, err)
+				if !hasMem || d.calls != 0 || d.lastType != tc.want {
+					t.Fatalf("expected legacy Diff, got %q, shared=%d", d.lastType, d.calls)
+				}
+			}
+		})
+	}
+}
+
+func TestFCSharedMemfdStepsPreservePriorChanges(t *testing.T) {
+	t.Setenv(firecracker.SharedMemfdEnv, "on")
+	f, cycle, i := fcCycleFixture(t)
+	d := &sharedMemfdDriver{fcCycleDriver: cycle, version: "v1.19.0"}
+	f.driver = d
+	mem, err := firecracker.CreateSealedMemfd("steps", int64(len(d.ram)))
+	fcMust(t, err)
+	var hot HotChunkHint
+	hot.Record(fcSparsePageSize)
+	fcMust(t, f.registerSharedMemfd(i.ID, mem, int64(len(d.ram)), &hot))
+	defer f.closeSharedMemfd(i.ID)
+	for idx, name := range []string{"step-a", "step-b"} {
+		d.setPage(idx+1, byte(50+idx))
+		_, err := mem.WriteAt(d.ram, 0)
+		fcMust(t, err)
+		_, _, err = f.CaptureStepInPlace(t.Context(), i, name)
+		fcMust(t, err)
+	}
+	if d.calls != 2 || d.lastType != "" {
+		t.Fatalf("steps did not retain active memfd: shared=%d legacy=%q", d.calls, d.lastType)
+	}
+	dir := filepath.Join(f.Config().Home, "snapshots", "step-b")
+	m, err := readFCHibernation(dir)
+	fcMust(t, err)
+	fcCheckChunkBatches(t, fcOpenTestChunks(t, filepath.Join(f.template, "snapshot.mem"), filepath.Join(dir, m.MemPayload.File), m.MemPayload, m.MemLogicalBytes), d.ram)
+}
+
+func TestFCSharedMemfdOwnershipAndInvalidInputs(t *testing.T) {
+	const size = 5 * fcSparsePageSize
+	f, other := new(Firecracker), new(Firecracker)
+	file, err := firecracker.CreateSealedMemfd("owned", size)
+	fcMust(t, err)
+	defer file.Close()
+	unsealed, err := os.CreateTemp(t.TempDir(), "regular")
+	fcMust(t, err)
+	defer unsealed.Close()
+	fcMust(t, unsealed.Truncate(size))
+	if f.registerSharedMemfd("guest", unsealed, size, nil) == nil || f.registerSharedMemfd("guest", file, size+fcSparsePageSize, nil) == nil {
+		t.Fatal("accepted unsealed or wrong-size memory")
+	}
+	fcMust(t, f.registerSharedMemfd("guest", file, size, nil))
+	if other.takeSharedMemfd("guest") != nil || f.registerSharedMemfd("guest", file, size, nil) == nil {
+		t.Fatal("cross-engine ownership or replacement")
+	}
+	fcMust(t, f.closeSharedMemfd("guest"))
+	fcMust(t, f.closeSharedMemfd("guest"))
+	if _, err := file.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("descriptor still open: %v", err)
+	}
+	baseDir := t.TempDir()
+	for _, name := range []string{"snapshot.mem", "rootfs.ext4"} {
+		fcSparseDisk(t, filepath.Join(baseDir, name), size)
+	}
+	s := fcHibernationSource{base: fcTestBase(t, baseDir)}
+	for _, bitmap := range [][]byte{nil, {0, 0}, {0x80}, {1}} {
+		if _, err := s.encodeSharedMemfdDiff(t.Context(), t.TempDir(), bytes.NewReader(nil), bitmap); err == nil {
+			t.Fatalf("accepted invalid bitmap or short read: %x", bitmap)
+		}
+	}
+}

@@ -9,9 +9,68 @@ import (
 	"math"
 	"math/bits"
 	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
 
 	"golang.org/x/sys/unix"
 )
+
+const SharedMemfdEnv = "CELLGLEN_FC_SHARED_MEMFD"
+
+// Only the banner identifies the VMM. Later lines list snapshot versions.
+var firecrackerBanner = regexp.MustCompile(`^(?:Firecracker\s+)?v?([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
+
+// ResolveSharedMemfd probes only when requested. The probe returns the output
+// of the configured binary's --version, or the running driver's equivalent.
+func ResolveSharedMemfd(raw string, probe func() (string, error)) (bool, error) {
+	mode := strings.ToLower(strings.TrimSpace(raw))
+	switch mode {
+	case "", "off":
+		return false, nil
+	case "auto", "on":
+	default:
+		return false, fmt.Errorf("invalid %s %q (want off, auto or on)", SharedMemfdEnv, raw)
+	}
+	var banner string
+	err := errors.New("version probe unavailable")
+	if probe != nil {
+		banner, err = probe()
+	}
+	if err == nil {
+		line, _, _ := strings.Cut(strings.TrimSpace(banner), "\n")
+		if m := firecrackerBanner.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+			major, e1 := strconv.ParseUint(m[1], 10, 32)
+			minor, e2 := strconv.ParseUint(m[2], 10, 32)
+			patch, e3 := strconv.ParseUint(m[3], 10, 32)
+			if e1 == nil && e2 == nil && e3 == nil && (major > 1 ||
+				major == 1 && (minor > 19 || minor == 19 && (patch > 0 || m[4] == ""))) {
+				return true, nil
+			}
+		}
+		err = fmt.Errorf("unsupported version %q", line)
+	}
+	if mode == "auto" {
+		return false, nil
+	}
+	return false, fmt.Errorf("%s=on requires Firecracker >= 1.19.0: %w", SharedMemfdEnv, err)
+}
+
+// ValidateSharedMemfd checks the received descriptor, not a path in the jail.
+// Size seals must be in place before checking the immutable logical length.
+func ValidateSharedMemfd(file *os.File, size int64) error {
+	const required = unix.F_SEAL_GROW | unix.F_SEAL_SHRINK
+	seals, err := unix.FcntlInt(file.Fd(), unix.F_GET_SEALS, 0)
+	if err != nil || seals&required != required {
+		return errors.New("Firecracker SharedMemfd requires a size-sealed descriptor")
+	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || size <= 0 || info.Size() != size {
+		return errors.New("invalid Firecracker SharedMemfd logical size")
+	}
+	return nil
+}
 
 // CreateSealedMemfd creates a writable memfd with a permanently fixed size.
 func CreateSealedMemfd(name string, sizeBytes int64) (*os.File, error) {
@@ -43,6 +102,9 @@ func SnapshotLoadSharedMemfdPayload(uffdPath string) map[string]any {
 	return payload
 }
 
+// The FCSDC1 writer repeatedly streams one window in physical priority order.
+var dirtyWindowBuffers = sync.Pool{New: func() any { return new([64 << 10]byte) }}
+
 // StreamDirtyRangesFromMemfd emits dirty pages in offset order from an LSB-first bitmap.
 // Each page is valid only during its callback.
 func StreamDirtyRangesFromMemfd(memfd io.ReaderAt, dirtyBitmap []byte, pageSize int, emit func(offset int64, page []byte) error) error {
@@ -72,7 +134,14 @@ func StreamDirtyRangesFromMemfd(memfd io.ReaderAt, dirtyBitmap []byte, pageSize 
 			end++
 		}
 		if buf == nil {
-			buf = make([]byte, min(pages-page, maxPages)*size)
+			n := min(pages-page, maxPages) * size
+			if n <= 64<<10 {
+				window := dirtyWindowBuffers.Get().(*[64 << 10]byte)
+				defer dirtyWindowBuffers.Put(window)
+				buf = window[:n]
+			} else {
+				buf = make([]byte, n)
+			}
 		}
 		off := page * size
 		chunk := buf[:(end-page)*size]

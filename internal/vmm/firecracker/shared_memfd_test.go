@@ -7,12 +7,57 @@ import (
 	"errors"
 	"io"
 	"math/bits"
+	"os"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
 )
+
+func TestResolveSharedMemfd(t *testing.T) {
+	for _, tc := range []struct {
+		mode, version string
+		enabled, fail bool
+	}{
+		{"", "v1.19.0", false, false},
+		{"off", "v1.19.0", false, false},
+		{"invalid", "v1.19.0", false, true},
+		{"auto", "Firecracker v1.17.0\nSupported snapshot data versions: v1.19.0", false, false},
+		{"on", "Firecracker v1.17.0", false, true},
+		{"auto", "Firecracker v1.19.0\nSupported snapshot data versions: v1.17.0", true, false},
+		{" ON ", "v1.19.0", true, false},
+		{"auto", "v1.19.0-rc.1", false, false},
+		{"auto", "v1.9.20", false, false},
+		{"auto", "1.100.0", true, false},
+		{"on", "Firecracker v2.0.0+local", true, false},
+		{"auto", "unsupported v1.20.0", false, false},
+		{"on", "v1.19.0oops", false, true},
+		{"auto", "", false, false},
+		{"on", "", false, true},
+	} {
+		t.Run(tc.mode+"/"+strings.Split(tc.version, "\n")[0], func(t *testing.T) {
+			calls := 0
+			got, err := ResolveSharedMemfd(tc.mode, func() (string, error) {
+				calls++
+				if tc.version == "" {
+					return "", os.ErrNotExist
+				}
+				return tc.version, nil
+			})
+			if got != tc.enabled || (err != nil) != tc.fail {
+				t.Fatalf("enabled=%v error=%v", got, err)
+			}
+			if (tc.mode == "" || tc.mode == "off" || tc.mode == "invalid") && calls != 0 {
+				t.Fatal("probed for a disabled or invalid mode")
+			}
+			if tc.mode == "on" && tc.fail && !strings.Contains(err.Error(), "1.19.0") {
+				t.Fatalf("missing version requirement: %v", err)
+			}
+		})
+	}
+}
 
 func TestSharedMemfdSealsAndRoundTrip(t *testing.T) {
 	const pageSize = 4096
