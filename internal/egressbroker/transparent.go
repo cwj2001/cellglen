@@ -139,7 +139,7 @@ func NewBroker(cfg Config, opts Options) (*Broker, error) {
 		return nil, err
 	}
 	if !opts.SkipFileCheck {
-		if err := validateConfigFiles(norm); err != nil {
+		if err := validateRouteFiles(norm); err != nil {
 			return nil, err
 		}
 	}
@@ -279,7 +279,7 @@ func NewBroker(cfg Config, opts Options) (*Broker, error) {
 		if pCfg.Now == nil {
 			pCfg.Now = clock
 		}
-		ownedProvider, err = NewRemoteCredentialProvider(pCfg)
+		ownedProvider, err = newRemoteCredentialProvider(pCfg, hardDeny, opts.Resolver)
 		if err != nil {
 			return nil, err
 		}
@@ -1108,6 +1108,8 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 		}
 		client = b.dynamicClient
 	}
+	// DisableCompression prevents the transport adding gzip, not a guest requesting it.
+	outReq.Header.Del("Accept-Encoding")
 	defer clear(redactSecrets)
 
 	resp, err := client.Do(outReq)
@@ -1140,11 +1142,32 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 	})
 	defer stopBodyClose()
 
+	redactBody := len(redactSecrets) > 0 && r.Method != http.MethodHead && resp.StatusCode >= 200 &&
+		resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotModified
+	if redactBody {
+		// An upstream can still send an unsolicited encoding. Never relay opaque
+		// bytes that the plaintext redactor cannot inspect.
+		for _, encoding := range resp.Header.Values("Content-Encoding") {
+			if encoding != "" && !strings.EqualFold(encoding, "identity") {
+				deny(http.StatusBadGateway, "upstream_error", "egress broker unsupported upstream encoding")
+				return
+			}
+		}
+	}
 	copyFilteredHeaders(w.Header(), resp.Header, "")
-	// Replacing an echoed credential can change the length of a streamed body.
-	if len(redactSecrets) > 0 && r.Method != http.MethodHead && resp.StatusCode >= 200 &&
-		resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotModified {
+	if redactBody {
+		// Replacing an echoed credential can change the length of a streamed body.
 		w.Header().Del("Content-Length")
+	}
+	for _, secret := range redactSecrets {
+		if secret == "" {
+			continue
+		}
+		for _, values := range w.Header() {
+			for i, value := range values {
+				values[i] = strings.ReplaceAll(value, secret, "[REDACTED]")
+			}
+		}
 	}
 	w.WriteHeader(resp.StatusCode)
 	allowEv := audit
@@ -1203,6 +1226,9 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 			}
 			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
 				checkStreamAbort()
+				if redactBody {
+					abortStream("downstream_error")
+				}
 				return
 			}
 			if canFlush {
@@ -1211,6 +1237,10 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 		}
 		if readErr != nil {
 			checkStreamAbort()
+			if redactBody && readErr != io.EOF {
+				// A normal return would terminate the chunked response as a success.
+				abortStream("upstream_error")
+			}
 			return
 		}
 	}

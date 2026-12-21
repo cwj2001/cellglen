@@ -991,14 +991,15 @@ func (s *Server) handleWorkspaceCheckpoints(w http.ResponseWriter, r *http.Reque
 		root = r.URL.Query().Get("rootPath")
 		name, _ = url.PathUnescape(name) // EscapedPath always supplies valid escapes.
 	}
-	if root == "" {
-		root = s.cfg.WorkspaceCheckpointRoot
-	}
-	if root != "" && (!path.IsAbs(root) || path.Clean(root) != root) {
+	c, err := s.workspaceCheckpointer(root)
+	if errors.Is(err, errInvalidCheckpointRoot) {
 		writeJSONError(w, http.StatusBadRequest, "invalid rootPath")
 		return
 	}
-	c, err := s.workspaceCheckpointer(root)
+	if errors.Is(err, errCheckpointRootLimit) {
+		writeJSONError(w, http.StatusTooManyRequests, "too many checkpoint roots")
+		return
+	}
 	if err != nil {
 		checkpointResponse(w, http.StatusInternalServerError, nil, err)
 		return

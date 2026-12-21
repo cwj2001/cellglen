@@ -182,8 +182,17 @@ func TestBrokerUnixProvider(t *testing.T) {
 		if v := r.Header.Values("Authorization"); len(v) != 1 || v[0] != want {
 			t.Error("unexpected upstream credential")
 		}
+		if r.Header.Get("Accept-Encoding") != "" {
+			t.Error("guest compression preferences reached the credentialed upstream")
+		}
 		auth := r.Header.Get("Authorization")
-		io.WriteString(w, auth+"/"+auth[strings.LastIndexByte(auth, ' ')+1:])
+		token := auth[strings.LastIndexByte(auth, ' ')+1:]
+		w.Header().Add("X-Echo", auth)
+		w.Header().Add("X-Echo", token+"/"+token)
+		if r.TLS.ServerName == dynamicHost {
+			w.Header().Set("X-Tenant", r.Header.Get("X-Tenant")+"/tenant-secret")
+		}
+		io.WriteString(w, auth+"/"+token)
 		if r.TLS.ServerName == dynamicHost {
 			io.WriteString(w, "/"+r.Header.Get("X-Tenant")+"/tenant-secret")
 		}
@@ -219,6 +228,7 @@ func TestBrokerUnixProvider(t *testing.T) {
 		}
 		req.Header["Authorization"] = []string{"guest", "duplicate"}
 		req.Header.Set("X-Tenant", "guest")
+		req.Header.Set("Accept-Encoding", "gzip, br")
 		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -227,6 +237,18 @@ func TestBrokerUnixProvider(t *testing.T) {
 		body, err := io.ReadAll(resp.Body)
 		if err != nil || resp.StatusCode != status || strings.TrimSpace(string(body)) != want {
 			t.Fatalf("%s: status=%d, unexpected body or read error: %v", url, resp.StatusCode, err)
+		}
+		if status == 200 {
+			first := "Prefix [REDACTED]"
+			if url != origin {
+				first = "[REDACTED]"
+				if resp.Header.Get("X-Tenant") != "[REDACTED]/[REDACTED]" {
+					t.Error("dynamic credential echoed in response header")
+				}
+			}
+			if !reflect.DeepEqual(resp.Header.Values("X-Echo"), []string{first, "[REDACTED]/[REDACTED]"}) {
+				t.Error("provider credential not redacted from every header value")
+			}
 		}
 	}
 	for range 2 {
@@ -306,6 +328,14 @@ func TestBrokerSplitResponseRedaction(t *testing.T) {
 					w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
 				}
 				switch r.URL.Path {
+				case "/encoded":
+					w.Header().Set("Content-Encoding", "gzip")
+					w.Header().Set("X-Echo", secret)
+					return
+				case "/cut":
+					io.WriteString(w, "prefix:"+secret)
+					w.(http.Flusher).Flush()
+					panic(http.ErrAbortHandler)
 				case "/empty":
 					w.WriteHeader(http.StatusNoContent)
 					return
@@ -371,6 +401,25 @@ func TestBrokerSplitResponseRedaction(t *testing.T) {
 			rest, err := io.ReadAll(resp.Body)
 			if err != nil || string(rest) != "[REDACTED]:suffix" {
 				t.Fatalf("split secret was not redacted cleanly: %v", err)
+			}
+
+			encoded, err := client.Get(origin + "/encoded")
+			if err != nil {
+				t.Fatal(err)
+			}
+			encoded.Body.Close()
+			if encoded.StatusCode != http.StatusBadGateway || encoded.Header.Get("X-Echo") != "" {
+				t.Fatal("relayed an unsolicited encoded response")
+			}
+
+			cut, err := client.Get(origin + "/cut")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cut.Body.Close()
+			partial, err := io.ReadAll(cut.Body)
+			if !errors.Is(err, io.ErrUnexpectedEOF) || string(partial) != "prefix:[REDACTED]" {
+				t.Fatalf("upstream disconnect did not abort the redacted stream: %v", err)
 			}
 		})
 	}

@@ -9,13 +9,17 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -164,6 +168,73 @@ func TestRemoteCredentialProviderMTLS(t *testing.T) {
 	checkRPCSuccess(t, p, rpcTestRequest)
 	if tc.MinVersion != 0 {
 		t.Error("provider modified the caller's TLS configuration")
+	}
+
+	dir := t.TempDir()
+	raw := fmt.Sprintf(`{"credentialProvider":{"endpoint":%q,"certFile":%q,"keyFile":%q,"caFile":%q,
+		"timeoutSeconds":3,"refreshMarginSeconds":7}}`, srv.URL+"/base/", dir+"/client.pem", dir+"/client.key", dir+"/ca.pem")
+	var cfg Config
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	norm, err := NormalizeConfig(cfg)
+	if err != nil {
+		t.Fatalf("offline validation required files: %v", err)
+	}
+	if err := ValidateConfigFiles(norm); err == nil || strings.Contains(err.Error(), dir) {
+		t.Fatal("missing provider files were accepted or disclosed")
+	}
+	key, err := x509.MarshalPKCS8PrivateKey(clientCert.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, block := range map[string]pem.Block{
+		cfg.CredentialProvider.CertFile: {Type: "CERTIFICATE", Bytes: clientCert.Leaf.Raw},
+		cfg.CredentialProvider.KeyFile:  {Type: "PRIVATE KEY", Bytes: key},
+		cfg.CredentialProvider.CAFile:   {Type: "CERTIFICATE", Bytes: srv.Certificate().Raw},
+	} {
+		if err := os.WriteFile(path, pem.EncodeToMemory(&block), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ValidateConfigFiles(norm); err != nil {
+		t.Fatal(err)
+	}
+	b, err := NewBroker(norm, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	checkRPCSuccess(t, b.provider, rpcTestRequest)
+	if b.ownedProvider.timeout != 3*time.Second || b.ownedProvider.refreshMargin != 7*time.Second {
+		t.Fatal("provider timing fields were not interpreted as seconds")
+	}
+
+	cfg.ProtectedPrefixes = []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}
+	blocked, err := NewBroker(cfg, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocked.Close()
+	_, err = blocked.provider.Resolve(t.Context(), rpcTestRequest)
+	checkRPCError(t, err, ErrCredentialProviderUnavailable)
+}
+
+func TestProviderFileConfigValidation(t *testing.T) {
+	for _, p := range []RemoteCredentialProviderConfig{
+		{SocketPath: "/rpc", CertFile: "/client.pem"},
+		{Endpoint: "https://provider.test", CertFile: "/client.pem", CAFile: "/ca.pem"},
+		{Endpoint: "https://provider.test", CertFile: "relative", KeyFile: "/key", CAFile: "/ca"},
+		{Endpoint: "https://provider.test", CertFile: "/cert", KeyFile: "/a/../key", CAFile: "/ca"},
+		{Endpoint: "https://provider.test", CertFile: "/cert", KeyFile: "/key", CAFile: "/ca\n"},
+		{SocketPath: "/rpc", TimeoutSeconds: 31},
+		{SocketPath: "/rpc", RefreshMarginSeconds: -1},
+	} {
+		if _, err := NormalizeConfig(Config{CredentialProvider: &p}); !errors.Is(err, ErrCredentialProviderConfigInvalid) {
+			t.Fatalf("invalid provider configuration: %v", err)
+		}
 	}
 }
 

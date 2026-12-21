@@ -22,12 +22,17 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-const defaultWorkspaceCheckpointRoot = "/workspace"
+const (
+	defaultWorkspaceCheckpointRoot = "/workspace"
+	maxWorkspaceCheckpointers      = 16
+)
 
 var (
 	ErrInvalidCheckpointName   = errors.New("invalid workspace checkpoint name")
 	ErrCheckpointNotFound      = errors.New("workspace checkpoint not found")
 	ErrCheckpointSymlinkEscape = errors.New("symlink escapes workspace")
+	errInvalidCheckpointRoot   = errors.New("invalid workspace checkpoint root")
+	errCheckpointRootLimit     = errors.New("too many workspace checkpoint roots")
 	checkpointName             = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 )
 
@@ -67,10 +72,18 @@ func NewWorkspaceCheckpointer(cfg WorkspaceCheckpointConfig) (*WorkspaceCheckpoi
 	if err != nil {
 		return nil, err
 	}
-	if info, err := os.Stat(root); err != nil || !info.IsDir() {
+	cfg.Root = root
+	return newWorkspaceCheckpointer(cfg)
+}
+
+// Use the already authorized, canonical root without following a replacement link.
+func newWorkspaceCheckpointer(cfg WorkspaceCheckpointConfig) (*WorkspaceCheckpointer, error) {
+	root := cfg.Root
+	if info, err := os.Lstat(root); err != nil || !info.IsDir() {
 		return nil, &os.PathError{Op: "open workspace directory", Path: root, Err: cmp.Or(err, fs.ErrInvalid)}
 	}
-	if cfg.StateDir == "" {
+	defaultState := cfg.StateDir == ""
+	if defaultState {
 		cfg.StateDir = filepath.Join(filepath.Dir(root), "."+filepath.Base(root)+"-checkpoints")
 	}
 	if err := os.MkdirAll(filepath.Clean(cfg.StateDir), 0o700); err != nil {
@@ -79,6 +92,9 @@ func NewWorkspaceCheckpointer(cfg WorkspaceCheckpointConfig) (*WorkspaceCheckpoi
 	state, err := checkpointDir(cfg.StateDir)
 	if err != nil {
 		return nil, err
+	}
+	if defaultState && state != cfg.StateDir {
+		return nil, ErrCheckpointSymlinkEscape
 	}
 	if checkpointContains(state, root) {
 		return nil, errors.New("checkpoint state directory must not contain the workspace")
@@ -285,13 +301,14 @@ func (c *WorkspaceCheckpointer) Restore(name string) error {
 	if err != nil {
 		return err
 	}
+	parent := c.stateDir
 	if !c.canRename {
-		if err := c.moveEntries(c.root, ""); err != nil {
-			return err
+		parent = filepath.Dir(c.root)
+		if same, err := sameDevice(c.root, parent); err != nil || !same {
+			return cmp.Or(err, errors.New("workspace mount point cannot be swapped"))
 		}
-		return c.copyTree(path, c.root)
 	}
-	stage, err := os.MkdirTemp(c.stateDir, ".tmp-*")
+	stage, err := os.MkdirTemp(parent, ".tmp-*")
 	if err != nil {
 		return err
 	}
@@ -299,24 +316,31 @@ func (c *WorkspaceCheckpointer) Restore(name string) error {
 	if err := c.copyTree(path, stage); err != nil {
 		return err
 	}
-	trash, err := os.MkdirTemp(c.stateDir, ".tmp-*")
+	if !c.canRename && !checkpointContains(c.root, c.stateDir) {
+		// On success the old workspace is now at stage, ready for cleanup.
+		return exchangeCheckpointDirs(stage, c.root)
+	}
+
+	// Nested state must stay in place. A failed rollback must survive startup
+	// cleanup, which removes abandoned .tmp-* directories.
+	backup, err := os.MkdirTemp(parent, ".backup-*")
 	if err != nil {
 		return err
 	}
-	defer removeCheckpointTree(trash)
-	if err = c.moveEntries(c.root, trash); err == nil {
-		err = c.moveEntries(stage, c.root)
-		if err != nil {
-			_ = c.moveEntries(c.root, stage)
+	if err = c.moveEntries(c.root, backup); err == nil {
+		if err = c.moveEntries(stage, c.root); err != nil {
+			err = errors.Join(err, c.moveEntries(c.root, stage))
 		}
 	}
 	if err != nil {
-		_ = c.moveEntries(trash, c.root)
+		if rollback := c.moveEntries(backup, c.root); rollback != nil {
+			return errors.Join(err, fmt.Errorf("rollback failed; backup retained at %s: %w", backup, rollback))
+		}
 	}
-	return err
+	return errors.Join(err, removeCheckpointTree(backup))
 }
 
-// Move whole entries except along the path to nested state. An empty dst deletes.
+// Move whole entries except along the path to nested state.
 func (c *WorkspaceCheckpointer) moveEntries(src, dst string) error {
 	entries, err := os.ReadDir(src)
 	if err != nil {
@@ -331,23 +355,16 @@ func (c *WorkspaceCheckpointer) moveEntries(src, dst string) error {
 			if !e.IsDir() {
 				return fs.ErrInvalid
 			}
-			if dst == "" {
-				to = ""
-			} else if err := os.MkdirAll(to, 0o700); err != nil {
+			if err := os.MkdirAll(to, 0o700); err != nil {
 				return err
 			}
 			err = c.moveEntries(from, to)
-		case dst == "":
-			err = removeCheckpointTree(from)
 		default:
 			err = renameCheckpointEntry(from, to)
 		}
 		if err != nil {
 			return err
 		}
-	}
-	if dst == "" {
-		return nil
 	}
 	info, err := os.Stat(src)
 	if err != nil {
@@ -363,20 +380,43 @@ func checkpointAttrs(path string, info fs.FileInfo) error {
 	return os.Chmod(path, info.Mode()) // chown can clear setuid/setgid
 }
 
-// Use workspace coordinates even when the link is being read from a snapshot.
-func (c *WorkspaceCheckpointer) copyLink(path, rel, out string) error {
-	target, err := os.Readlink(path)
-	if err != nil {
+type checkpointLink struct {
+	target string
+	info   fs.FileInfo
+}
+
+// Resolve the captured links, not the live workspace, in workspace coordinates.
+// Never clean a suffix before expanding the links preceding its ".." components.
+func (c *WorkspaceCheckpointer) copyLink(links map[string]checkpointLink, rel, out string) error {
+	link := links[rel]
+	dir, pending := filepath.Dir(rel), link.target
+	for hops := 1; pending != ""; {
+		if hops > 40 {
+			return ErrCheckpointSymlinkEscape
+		}
+		if filepath.IsAbs(pending) {
+			tail, ok := strings.CutPrefix(pending, c.root)
+			if !ok || tail != "" && tail[0] != '/' {
+				return ErrCheckpointSymlinkEscape
+			}
+			dir, pending = ".", strings.TrimLeft(tail, "/")
+		}
+		part, rest, _ := strings.Cut(pending, "/")
+		if part == ".." && dir == "." {
+			return ErrCheckpointSymlinkEscape
+		}
+		next := filepath.Join(dir, part)
+		if via, ok := links[next]; ok {
+			hops++
+			pending = via.target + "/" + rest
+			continue
+		}
+		dir, pending = next, strings.TrimLeft(rest, "/")
+	}
+	if err := os.Symlink(link.target, out); err != nil {
 		return err
 	}
-	resolved := target
-	if !filepath.IsAbs(target) {
-		resolved = filepath.Join(c.root, filepath.Dir(rel), target)
-	}
-	if !checkpointContains(c.root, resolved) {
-		return fmt.Errorf("%w: %s -> %s", ErrCheckpointSymlinkEscape, rel, target)
-	}
-	return os.Symlink(target, out)
+	return chownLike(out, link.info)
 }
 
 func (c *WorkspaceCheckpointer) copyTree(src, dst string) error {
@@ -386,7 +426,13 @@ func (c *WorkspaceCheckpointer) copyTree(src, dst string) error {
 	}
 	var dirs []directory
 	var files []string
-	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+	links := make(map[string]checkpointLink)
+	input, err := os.OpenRoot(src)
+	if err != nil {
+		return err
+	}
+	defer input.Close()
+	err = filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -407,13 +453,15 @@ func (c *WorkspaceCheckpointer) copyTree(src, dst string) error {
 			return err
 		}
 		if d.Type()&fs.ModeSymlink != 0 {
-			if err := c.copyLink(path, rel, out); err != nil {
+			target, err := input.Readlink(rel)
+			if err != nil {
 				return err
 			}
-			return chownLike(out, info)
+			links[rel] = checkpointLink{target, info}
+			return nil
 		}
 		dirs = append(dirs, directory{out, info})
-		if path == src || dst == c.root && checkpointContains(out, c.stateDir) {
+		if path == src {
 			return nil
 		}
 		return os.Mkdir(out, 0o700)
@@ -421,11 +469,11 @@ func (c *WorkspaceCheckpointer) copyTree(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	input, err := os.OpenRoot(src)
-	if err != nil {
-		return err
+	for rel := range links {
+		if err := c.copyLink(links, rel, filepath.Join(dst, rel)); err != nil {
+			return err
+		}
 	}
-	defer input.Close()
 	if err := checkpointFiles(files, func(rel string) error {
 		return copyCheckpointFile(input, rel, filepath.Join(dst, rel))
 	}); err != nil {
@@ -463,13 +511,41 @@ func copyCheckpointFile(src *os.Root, rel, dst string) error {
 }
 
 func (s *Server) workspaceCheckpointer(root string) (*WorkspaceCheckpointer, error) {
-	root = cmp.Or(root, defaultWorkspaceCheckpointRoot)
+	base := cmp.Or(s.cfg.WorkspaceCheckpointRoot, defaultWorkspaceCheckpointRoot)
+	root = cmp.Or(root, base)
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root || !checkpointContains(base, root) {
+		return nil, errInvalidCheckpointRoot
+	}
+	allowed, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		return nil, err
+	}
+	top, _, _ := strings.Cut(strings.TrimPrefix(allowed, "/"), "/")
+	switch top {
+	case "", "bin", "boot", "dev", "etc", "lib", "lib64", "proc", "sbin", "sys", "usr":
+		return nil, errInvalidCheckpointRoot
+	}
+	if root == base {
+		root = allowed
+	} else {
+		root, err = filepath.EvalSymlinks(root)
+		if err != nil {
+			return nil, err
+		}
+		if !checkpointContains(allowed, root) {
+			return nil, errInvalidCheckpointRoot
+		}
+	}
+
 	s.checkpointsMu.Lock()
 	defer s.checkpointsMu.Unlock()
 	if c := s.checkpointers[root]; c != nil {
 		return c, nil
 	}
-	c, err := NewWorkspaceCheckpointer(WorkspaceCheckpointConfig{Root: root})
+	if len(s.checkpointers) >= maxWorkspaceCheckpointers {
+		return nil, errCheckpointRootLimit
+	}
+	c, err := newWorkspaceCheckpointer(WorkspaceCheckpointConfig{Root: root})
 	if err != nil {
 		return nil, err
 	}

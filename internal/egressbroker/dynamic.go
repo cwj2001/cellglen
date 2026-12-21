@@ -31,11 +31,21 @@ func ValidateDynamicRoutes(routes []DynamicRoute) ([]DynamicRoute, error) {
 	if len(routes) == 0 {
 		return nil, nil
 	}
+	canonical, plaintext, err := prepareDynamicRoutes(routes)
+	clear(plaintext)
+	return canonical, err
+}
+
+func normalizeDynamicRoutes(routes []DynamicRoute) ([]DynamicRoute, error) {
+	if len(routes) == 0 {
+		return nil, nil
+	}
 	if len(routes) > MaxDynamicRoutes {
 		return nil, errors.New("too many dynamic network rules")
 	}
 	seenHostPort := make(map[hostPortKey]struct{}, len(routes))
 	out := make([]DynamicRoute, 0, len(routes))
+	remaining := maxRulesPlaintextBytes
 	for _, r := range routes {
 		host, err := egress.CanonicalDomainPattern(r.Host)
 		if err != nil {
@@ -80,6 +90,11 @@ func ValidateDynamicRoutes(routes []DynamicRoute) ([]DynamicRoute, error) {
 			seenHeader[lowerName] = struct{}{}
 			if len(rawVal) == 0 || len(rawVal) > MaxDynamicHeaderValBytes {
 				return nil, errors.New("invalid header value length in dynamic network rule")
+			}
+			// Bound copying even before accounting for JSON and base64 expansion.
+			remaining -= len(rawVal)
+			if remaining < 0 {
+				return nil, errRulesTooLarge
 			}
 			for _, b := range rawVal {
 				if b < 0x20 || b == 0x7f {

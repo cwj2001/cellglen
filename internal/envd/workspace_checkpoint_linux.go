@@ -27,6 +27,10 @@ func chownLike(path string, info fs.FileInfo) error {
 	return os.Lchown(path, int(st.Uid), int(st.Gid))
 }
 
+func exchangeCheckpointDirs(a, b string) error {
+	return unix.Renameat2(unix.AT_FDCWD, a, unix.AT_FDCWD, b, unix.RENAME_EXCHANGE)
+}
+
 func sameDevice(a, b string) (bool, error) {
 	x, err := os.Stat(a)
 	if err != nil {

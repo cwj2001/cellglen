@@ -19,3 +19,4 @@ func cloneFile(dst, src *os.File) error {
 
 func chownLike(path string, info fs.FileInfo) error { return nil }
 func sameDevice(a, b string) (bool, error)          { return true, nil }
+func exchangeCheckpointDirs(a, b string) error      { return errors.ErrUnsupported }

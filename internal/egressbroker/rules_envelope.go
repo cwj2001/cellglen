@@ -12,7 +12,30 @@ import (
 // RulesEnvelopeKeySize is the required AES-256 key length in bytes.
 const RulesEnvelopeKeySize = 32
 
-const rulesEnvelopeVersion byte = 0x01
+const (
+	rulesEnvelopeVersion byte = 0x01
+	// The suspension journal bounds the entire v1 envelope, including version,
+	// standard GCM nonce and authentication tag.
+	maxRulesEnvelopeBytes  = 64 << 10
+	maxRulesPlaintextBytes = maxRulesEnvelopeBytes - 1 - 12 - 16
+)
+
+var errRulesTooLarge = errors.New("dynamic network rules exceed the sealed envelope limit")
+
+// Admission and sealing must measure the same canonical JSON, including base64 values.
+func prepareDynamicRoutes(routes []DynamicRoute) ([]DynamicRoute, []byte, error) {
+	canonical, err := normalizeDynamicRoutes(routes)
+	if err != nil {
+		return nil, nil, err
+	}
+	plaintext, err := json.Marshal(canonical)
+	if err != nil || len(plaintext) > maxRulesPlaintextBytes {
+		clear(plaintext)
+		ClearDynamicRoutes(canonical)
+		return nil, nil, errRulesTooLarge
+	}
+	return canonical, plaintext, nil
+}
 
 func rulesEnvelopeParams(key []byte, clusterID, sandboxID string) (cipher.AEAD, []byte, error) {
 	if len(key) != RulesEnvelopeKeySize {
@@ -47,15 +70,11 @@ func SealDynamicRoutes(key []byte, clusterID, sandboxID string, routes []Dynamic
 	if err != nil {
 		return nil, err
 	}
-	canonical, err := ValidateDynamicRoutes(routes)
+	canonical, plaintext, err := prepareDynamicRoutes(routes)
 	if err != nil {
 		return nil, errors.New("dynamic rules envelope: invalid routes")
 	}
-	plaintext, err := json.Marshal(canonical)
 	ClearDynamicRoutes(canonical)
-	if err != nil {
-		return nil, errors.New("dynamic rules envelope: encoding failed")
-	}
 	defer clear(plaintext)
 
 	headerSize := 1 + gcm.NonceSize()
@@ -73,7 +92,7 @@ func OpenDynamicRoutes(key []byte, clusterID, sandboxID string, envelope []byte)
 		return nil, err
 	}
 	headerSize := 1 + gcm.NonceSize()
-	if len(envelope) < headerSize+gcm.Overhead() || envelope[0] != rulesEnvelopeVersion {
+	if len(envelope) < headerSize+gcm.Overhead() || len(envelope) > maxRulesEnvelopeBytes || envelope[0] != rulesEnvelopeVersion {
 		return nil, errors.New("dynamic rules envelope: invalid format")
 	}
 	plaintext, err := gcm.Open(nil, envelope[1:headerSize], envelope[headerSize:], aad)
