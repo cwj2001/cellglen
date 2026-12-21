@@ -69,16 +69,45 @@ var (
 	}
 )
 
+// Keep the generic lifecycle response intact while retaining the additional
+// handshake-only capability from the very same readiness probe.
+type envdHealthResponse struct {
+	envdResponse
+	restoreBootstrapCap string
+}
+
+type healthProbeTransport struct {
+	http.RoundTripper
+	restoreBootstrapCap string
+}
+
+func (p *healthProbeTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	res, err := p.RoundTripper.RoundTrip(r)
+	p.restoreBootstrapCap = ""
+	if err == nil && res.StatusCode == http.StatusNoContent && hasEnvdCapability(res.Header, restoreBootstrapHeader, "restore-v1") {
+		p.restoreBootstrapCap = "restore-v1"
+	}
+	return res, err
+}
+
 // Bound each probe separately: a SYN lost during virtio-net wakeup shouldn't
 // consume the whole operation deadline before we get another chance to dial.
-func waitHealthWith(ctx context.Context, w *Worker, i core.Instance) (envdResponse, error) {
+func waitHealthWith(ctx context.Context, w *Worker, i core.Instance) (envdHealthResponse, error) {
+	scoped, client := *w, *w.client
+	probe := &healthProbeTransport{RoundTripper: client.Transport}
+	if probe.RoundTripper == nil {
+		probe.RoundTripper = http.DefaultTransport
+	}
+	client.Transport = probe
+	client.CheckRedirect = stopEnvdRedirect
+	scoped.client = &client
 	for attempt := 0; ctx.Err() == nil; attempt++ {
 		timeout := healthWaitAttemptTimeout[min(attempt, len(healthWaitAttemptTimeout)-1)]
 		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
-		res, err := w.expectResponse(attemptCtx, i, http.MethodGet, "/health", i.AccessToken, nil, http.StatusNoContent)
+		res, err := scoped.expectResponse(attemptCtx, i, http.MethodGet, "/health", i.AccessToken, nil, http.StatusNoContent)
 		cancel()
 		if err == nil {
-			return res, nil
+			return envdHealthResponse{envdResponse: res, restoreBootstrapCap: probe.restoreBootstrapCap}, nil
 		}
 		if ctx.Err() != nil {
 			break
@@ -90,7 +119,7 @@ func waitHealthWith(ctx context.Context, w *Worker, i core.Instance) (envdRespon
 		case <-timer.C:
 		}
 	}
-	return envdResponse{}, errors.New("Firecracker envd health deadline expired")
+	return envdHealthResponse{}, errors.New("Firecracker envd health deadline expired")
 }
 
 type initFreshResult struct {
@@ -241,24 +270,36 @@ func (w *Worker) syncFreshGuestClock(ctx context.Context, i core.Instance) error
 	return w.postGuestRuntimeSync(ctx, i, guestRuntimeSync{TimestampUnixNano: timestamp}, http.StatusNoContent)
 }
 
-// Restores use the active token after any credential rotation. Old guests
-// need not implement runtime sync unless a clock was explicitly requested.
-func (w *Worker) syncGuestRuntime(ctx context.Context, i core.Instance, rotateIdentity bool) error {
+func restoredRuntimeSync(i core.Instance, rotateIdentity bool) (guestRuntimeSync, bool, error) {
 	timestamp, err := rolloutClockTimestamp(i)
 	if err != nil {
-		return err
+		return guestRuntimeSync{}, false, err
 	}
-	req := guestRuntimeSync{
+	fixed := timestamp != 0
+	if !fixed {
+		timestamp = time.Now().UnixNano()
+	}
+	return guestRuntimeSync{
 		TimestampUnixNano: timestamp,
 		EntropySeedBase64: newEntropySeedBase64(),
 		RotateIdentity:    rotateIdentity,
+	}, fixed, nil
+}
+
+// Restores use the active token after any credential rotation. Old guests
+// need not implement runtime sync unless a clock was explicitly requested.
+func (w *Worker) syncGuestRuntime(ctx context.Context, i core.Instance, rotateIdentity bool) error {
+	req, fixed, err := restoredRuntimeSync(i, rotateIdentity)
+	if err != nil {
+		return err
 	}
-	if timestamp != 0 {
+	if fixed {
 		return w.postGuestRuntimeSync(ctx, i, req, http.StatusNoContent)
 	}
-	req.TimestampUnixNano = time.Now().UnixNano()
 	return w.postGuestRuntimeSync(ctx, i, req, http.StatusNoContent, http.StatusNotFound)
 }
+
+func stopEnvdRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 func (w *Worker) postGuestRuntimeSync(ctx context.Context, i core.Instance, req guestRuntimeSync, accepted ...int) error {
 	baseURL, err := w.envdURL(i)
@@ -271,7 +312,7 @@ func (w *Worker) postGuestRuntimeSync(ctx context.Context, i core.Instance, req 
 	}
 	// Keep the startup transport, but never forward the token or seed to a redirect.
 	client := *w.client
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client.CheckRedirect = stopEnvdRedirect
 	return postHostUpdate(ctx, &client, baseURL+"/bootstrap/runtime-sync-v1", i.AccessToken, body, "guest runtime sync", accepted...)
 }
 

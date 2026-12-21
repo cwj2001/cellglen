@@ -63,6 +63,9 @@ type Config struct {
 	NetworkRootDir       string
 	NetworkExpectedOwner func() (uint32, uint32)
 	NetworkIPRunner      func(context.Context, ...string) error
+	// RuntimeSync lets embedded guests supply their own clock, entropy and
+	// identity operations. The seed is borrowed only for the call.
+	RuntimeSync func(timestampUnixNano int64, seed []byte, rotateIdentity bool) error
 
 	WorkspaceCheckpointRoot string // Defaults to /workspace.
 	TarExtractLimits        TarExtractLimits
@@ -378,6 +381,12 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleNetworkBootstrap(w, r)
+	case "/bootstrap/restore-v1":
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handleRestoreBootstrap(w, r)
 	case "/bootstrap/after-restore-v1":
 		s.stageRestoreHook(w, r)
 	case "/bootstrap/runtime-sync-v1":
@@ -522,6 +531,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "")
 	w.Header().Set("X-Envd-Version", s.cfg.Version)
 	w.Header().Set("X-Envd-Guest-Network", "native-v1")
+	w.Header().Set(restoreBootstrapHeader, "restore-v1")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -753,22 +763,34 @@ func (s *Server) handleRuntimeSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.TimestampUnixNano > 0 {
-		if err := s.setWallClock(req.TimestampUnixNano); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "failed setting guest clock")
-			return
-		}
+	if err := s.applyRuntimeSync(req, seed); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
-	if len(seed) > 0 {
-		if err := s.injectEntropy(seed); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "failed injecting guest entropy")
-			return
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// Both bootstrap endpoints call this under initLock with a validated seed.
+func (s *Server) applyRuntimeSync(req *runtimeSyncRequest, seed []byte) error {
+	if syncRuntime := s.cfg.RuntimeSync; syncRuntime != nil {
+		if err := syncRuntime(req.TimestampUnixNano, seed, req.RotateIdentity); err != nil {
+			return errors.New("failed syncing guest runtime")
 		}
-	}
-	if req.RotateIdentity {
-		if err := s.rotateGuestIdentity(); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "failed rotating guest identity")
-			return
+	} else {
+		if req.TimestampUnixNano > 0 {
+			if err := s.setWallClock(req.TimestampUnixNano); err != nil {
+				return errors.New("failed setting guest clock")
+			}
+		}
+		if len(seed) > 0 {
+			if err := s.injectEntropy(seed); err != nil {
+				return errors.New("failed injecting guest entropy")
+			}
+		}
+		if req.RotateIdentity {
+			if err := s.rotateGuestIdentity(); err != nil {
+				return errors.New("failed rotating guest identity")
+			}
 		}
 	}
 	// Only restores reseed the frozen guest. The original VM thaws without
@@ -776,7 +798,7 @@ func (s *Server) handleRuntimeSync(w http.ResponseWriter, r *http.Request) {
 	if hook := s.restoreHook.Load(); hook != nil && len(seed) != 0 {
 		hook.synced.Store(true)
 	}
-	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 func (s *Server) handleIdentityRotate(w http.ResponseWriter, r *http.Request) {
@@ -894,25 +916,38 @@ func (s *Server) handleFreeze(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUnfreeze(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	// Serialize a separate thaw with inline bootstrap and authenticate only
+	// after acquiring the lock: a queued request can carry the old token.
+	if err := s.initLock.Acquire(r.Context()); err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "unfreeze lock unavailable")
+		return
+	}
+	defer s.initLock.Release()
 	if !s.authorizeHTTP(r, "") {
 		writeJSONError(w, http.StatusUnauthorized, "invalid access token")
 		return
 	}
+	if s.unfreezeGuest(w, r) {
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func (s *Server) unfreezeGuest(w http.ResponseWriter, r *http.Request) bool {
 	if err := s.cgroups.Unfreeze(r.Context()); err != nil {
 		if errors.Is(err, errFreezeLockHeld) {
 			writeJSONError(w, http.StatusServiceUnavailable, "freeze lock is held by another operation")
-			return
+			return false
 		}
 		writeJSONError(w, http.StatusInternalServerError, "unfreeze failed")
-		return
+		return false
 	}
 	if hook := s.restoreHook.Swap(nil); hook != nil && hook.synced.Load() {
 		if err := s.runRestoreHook(r.Context(), hook); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "afterRestore hook failed")
-			return
+			return false
 		}
 	}
-	w.WriteHeader(http.StatusNoContent)
+	return true
 }
 
 func (s *Server) handleFSFreeze(w http.ResponseWriter, r *http.Request, freeze bool) {

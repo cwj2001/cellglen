@@ -332,38 +332,43 @@ func (f *Firecracker) captureHibernation(ctx context.Context, i core.Instance, d
 	source := fcHibernationSource{rootfs: filepath.Join(vm, "rootfs.ext4"), templateID: i.TemplateID, inodes: uint32(geom.InodesCount)}
 	// Missing origins (old workers), evicted templates and mismatches require
 	// a self-contained Full. Only known balloon discards turn dirty holes into zeroes.
-	if o, e := f.readVMOrigin(i.ID); e == nil && o.BaseSnapshotID != "" && fcFileHasSize(source.rootfs, o.BaseRootfsBytes) {
+	o, originErr := f.readVMOrigin(i.ID)
+	if originErr == nil && o.BaseSnapshotID != "" && fcFileHasSize(source.rootfs, o.BaseRootfsBytes) {
 		defer f.releaseTemplate(f.pinTemplateBase(o.BaseSnapshotID))
 		source.base, _ = o.fcSnapshotBase.open(ctx, filepath.Join(f.Config().Home, "snapshots", o.BaseSnapshotID))
 		defer source.base.close()
-		source.dirtyRAM = source.base != nil && !o.DirtyBitmapReset && o.ParentFullMemPath == "" &&
-			f.supportsExact4KSparse(vm) && f.supportsExact4KSparse(filepath.Dir(dir))
-		if source.dirtyRAM && o.ParentMemDiffFile != "" {
-			source.parentMemDiffPath = filepath.Join(vm, o.ParentMemDiffFile)
-			source.parent = o.ParentMemPayload
-		}
 	}
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	capture := f.driver.CreateSnapshot
-	if source.dirtyRAM {
-		capture = f.driver.CreateDiffSnapshot
-	}
-	span := phasetrace.StartFromContext(ctx, phasetrace.CategoryHibernate, "snapshot_create")
-	err = capture(ctx, i.ID, dir)
-	span.End()
-	if err != nil {
-		return err
-	}
-	if source.dirtyRAM {
-		if h := f.uffdHandler(i.ID); h != nil {
-			source.removed = h.RemovedRanges()
+	m, err := f.captureSharedMemfdHibernation(ctx, i.ID, dir, source, o)
+	if err == nil && m == nil {
+		// Only staging files depend on exact SEEK_DATA/SEEK_HOLE semantics.
+		source.dirtyRAM = source.base != nil && !o.DirtyBitmapReset && o.ParentFullMemPath == "" &&
+			f.supportsExact4KSparse(vm) && f.supportsExact4KSparse(filepath.Dir(dir))
+		capture := f.driver.CreateSnapshot
+		if source.dirtyRAM {
+			capture = f.driver.CreateDiffSnapshot
+			if o.ParentMemDiffFile != "" {
+				source.parentMemDiffPath = filepath.Join(vm, o.ParentMemDiffFile)
+				source.parent = o.ParentMemPayload
+			}
 		}
+		span := phasetrace.StartFromContext(ctx, phasetrace.CategoryHibernate, "snapshot_create")
+		err = capture(ctx, i.ID, dir)
+		span.End()
+		if err != nil {
+			return err
+		}
+		if source.dirtyRAM {
+			if h := f.uffdHandler(i.ID); h != nil {
+				source.removed = h.RemovedRanges()
+			}
+		}
+		span = phasetrace.StartFromContext(ctx, phasetrace.CategoryHibernate, "encode_diff")
+		m, err = source.encode(ctx, dir)
+		span.End()
 	}
-	span = phasetrace.StartFromContext(ctx, phasetrace.CategoryHibernate, "encode_diff")
-	m, err := source.encode(ctx, dir)
-	span.End()
 	if err != nil {
 		return err
 	}

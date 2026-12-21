@@ -4,8 +4,27 @@ package firecracker
 
 import (
 	"errors"
+	"io"
 	"os"
+	"strings"
 )
+
+const SharedMemfdEnv = "CELLGLEN_FC_SHARED_MEMFD"
+
+func ResolveSharedMemfd(raw string, _ func() (string, error)) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "off", "auto":
+		return false, nil
+	default:
+		return false, errors.ErrUnsupported
+	}
+}
+
+func ValidateSharedMemfd(*os.File, int64) error { return errors.ErrUnsupported }
+
+func StreamDirtyRangesFromMemfd(io.ReaderAt, []byte, int, func(int64, []byte) error) error {
+	return errors.ErrUnsupported
+}
 
 // CreateSealedMemfd is unsupported outside Linux.
 func CreateSealedMemfd(name string, sizeBytes int64) (*os.File, error) {
