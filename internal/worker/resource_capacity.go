@@ -83,6 +83,23 @@ func (n *NodeResources) publishCapacityLocked() {
 	}
 }
 
+// The planning FIFO has its own lock. Publish its three counters together so
+// neither completion nor a placement read ever joins the ledger mutex queue.
+type startupPressure struct {
+	cpu, active int64
+	waiting     int
+}
+
+func (n *NodeResources) publishStartupLocked() {
+	s := startupPressure{n.startupActiveCPU, n.startupActive, len(n.startupQueue)}
+	if s == (startupPressure{}) {
+		n.startupSnapshot.Store(nil)
+	} else if previous := n.startupSnapshot.Load(); previous == nil || *previous != s {
+		next := s
+		n.startupSnapshot.Store(&next)
+	}
+}
+
 // PlacementCapacityObservation adds source-relative age and per-open ordering to
 // the same cached accounting used by admission diagnostics. Metadata is present
 // only when Capacity is available; it is not an admission grant.
@@ -240,6 +257,17 @@ func (n *NodeResources) cachedCapacity(parent context.Context, placement bool) (
 	if maxAge > 24*time.Hour {
 		s.Availability, s.ReasonCode = "unavailable", "resource_unavailable"
 		return observation, n.db
+	}
+	// A start keeps its planning slot through reservation and native startup.
+	// These are overlapping views, not additive charges. Neither changes the
+	// actual reservation FIFO's signed budgets, even while that FIFO is full.
+	if starts := n.startupSnapshot.Load(); starts != nil {
+		s.Waiting += starts.waiting
+		claims = max(claims, starts.active)
+		if starts.cpu > cached.cpu {
+			s.ClaimedCPUMilli = starts.cpu
+			s.AvailableCPUMilli = max(0, s.AvailableCPUMilli-(starts.cpu-cached.cpu))
+		}
 	}
 	// Ordering belongs to observations, not accounting. Saturate rather than
 	// wrap on exhaustion; concurrent readers must never reuse an epoch/sequence.

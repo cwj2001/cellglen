@@ -10,6 +10,53 @@ import (
 	"github.com/cwj2001/cellglen/internal/diagnostics"
 )
 
+func TestPlacementTracksStartupPipelineWithoutDoubleChargingClaims(t *testing.T) {
+	n, _ := diagnosticResourcePool(t)
+	check := func(active, cpu int64, waiting int) {
+		t.Helper()
+		p := n.ObservePlacementCapacity(t.Context())
+		if p.Capacity.Availability != "available" || p.ActiveStartupClaims != active ||
+			p.Capacity.ClaimedCPUMilli != cpu || p.Capacity.AvailableCPUMilli != 4000-cpu || p.Capacity.Waiting != waiting {
+			t.Fatalf("want %d starts, %dm CPU, %d waiting: %+v", active, cpu, waiting, p)
+		}
+	}
+	release, err := n.AcquireStartupSlot(t.Context(), 3000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	check(1, 3000, 0)
+	claim := acquireResource(t, n, "overlap", 3000, 1<<20)
+	check(1, 3000, 0)
+	other, err := n.AcquireStartupSlot(t.Context(), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other()
+	check(2, 4000, 0)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := n.AcquireStartupSlot(ctx, 1000)
+		done <- err
+	}()
+	waitBatchCondition(t, func() bool { return n.ObservePlacementCapacity(ctx).Capacity.Waiting == 1 })
+	check(2, 4000, 1)
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	check(2, 4000, 0)
+	finishResource(t, claim, false, false)
+	check(2, 4000, 0)
+	release()
+	check(1, 1000, 0)
+	other()
+	check(0, 0, 0)
+}
+
 func TestOvercommittedMemoryBudgetDoesNotOverflow(t *testing.T) {
 	n, _ := diagnosticResourcePool(t)
 	n.mu.Lock()

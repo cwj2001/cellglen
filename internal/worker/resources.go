@@ -24,12 +24,11 @@ import (
 type MemoryPolicy string
 
 const (
-	Guaranteed         MemoryPolicy = "guaranteed"
-	MeasuredHeadroom   MemoryPolicy = "measured-headroom"
-	systemReserveBytes int64        = 4 << 30
-	// defaultStartupQueueWaves sizes the default startup queue as this many
-	// waves of the node's concurrent one-vCPU startup capacity.
-	defaultStartupQueueWaves int64 = 8
+	Guaranteed                  MemoryPolicy = "guaranteed"
+	MeasuredHeadroom            MemoryPolicy = "measured-headroom"
+	systemReserveBytes          int64        = 4 << 30
+	defaultStartupTargetSojourn              = 200 * time.Millisecond
+	defaultStartupMaxSojourn                 = 500 * time.Millisecond
 )
 
 const (
@@ -66,6 +65,19 @@ type StartupOverflowConfig struct {
 	Mode           string `json:"mode"`
 	MaxQueued      int    `json:"maxQueued"`
 	MaxWaitSeconds int    `json:"maxWaitSeconds"`
+}
+
+// MaxSojourn is the wait limit after normalization. Explicit policies always
+// normalize to whole seconds; only the automatic queue has a subsecond limit.
+func (p StartupOverflowConfig) MaxSojourn() time.Duration {
+	if p.MaxWaitSeconds == 0 && p.Mode == "queue" {
+		return defaultStartupMaxSojourn
+	}
+	return time.Duration(p.MaxWaitSeconds) * time.Second
+}
+
+func (p StartupOverflowConfig) overTarget(oldestDeadline time.Time) bool {
+	return p.MaxWaitSeconds == 0 && time.Until(oldestDeadline) <= defaultStartupMaxSojourn-defaultStartupTargetSojourn
 }
 
 var ErrResourceUnavailable = errors.New("node resources unavailable")
@@ -149,6 +161,8 @@ type NodeResources struct {
 	registering             map[RunIdentity]bool
 	committed, pending, cpu int64
 	startupMu               sync.Mutex
+	startupSnapshot         atomic.Pointer[startupPressure]
+	startupActive           int64
 	startupActiveCPU        int64
 	startupCapacity         int64
 	startupQueue            []*startupWaiter
@@ -240,13 +254,11 @@ func (n *NodeResources) AcquireStartupSlot(ctx context.Context, cpuMilli int64) 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	n.mu.Lock()
 	perCPU := max(1, n.cfg.StartupCPUMilliPerVCPU)
 	policy := *n.cfg.StartupOverflow
 	n.startupMu.Lock()
-	n.startupCapacity = n.frame.capacity
-	n.mu.Unlock()
 	defer n.startupMu.Unlock()
+	n.startupCapacity = n.capacitySnapshot.Load().capacity
 	select {
 	case <-n.stop:
 		return nil, errResourcesClosed
@@ -257,14 +269,18 @@ func (n *NodeResources) AcquireStartupSlot(ctx context.Context, cpuMilli int64) 
 	}
 	demand := min(max(cpuMilli, perCPU), n.startupCapacity)
 	if len(n.startupQueue) == 0 && demand <= n.startupCapacity-n.startupActiveCPU {
+		n.startupActive++
 		n.startupActiveCPU += demand
+		n.publishStartupLocked()
 		return n.startupRelease(demand), nil
 	}
-	if policy.Mode != "queue" || len(n.startupQueue) >= policy.MaxQueued {
+	if policy.Mode != "queue" || len(n.startupQueue) >= policy.MaxQueued ||
+		len(n.startupQueue) > 0 && policy.overTarget(n.startupQueue[0].deadline) {
 		return nil, ErrResourceUnavailable
 	}
-	w := &startupWaiter{ctx: ctx, cpu: demand, deadline: time.Now().Add(time.Duration(policy.MaxWaitSeconds) * time.Second), done: make(chan struct{})}
+	w := &startupWaiter{ctx: ctx, cpu: demand, deadline: time.Now().Add(policy.MaxSojourn()), done: make(chan struct{})}
 	n.startupQueue = append(n.startupQueue, w)
+	n.publishStartupLocked()
 	n.startupMu.Unlock()
 	timer := time.NewTimer(time.Until(w.deadline))
 	defer timer.Stop()
@@ -294,6 +310,7 @@ func (n *NodeResources) AcquireStartupSlot(ctx context.Context, cpuMilli int64) 
 		return nil, w.err
 	}
 	if err := ctx.Err(); err != nil {
+		n.startupActive--
 		n.startupActiveCPU -= w.cpu
 		n.drainStartupLocked()
 		return nil, err
@@ -304,6 +321,7 @@ func (n *NodeResources) AcquireStartupSlot(ctx context.Context, cpuMilli int64) 
 func (n *NodeResources) startupRelease(cpu int64) func() {
 	return sync.OnceFunc(func() {
 		n.startupMu.Lock()
+		n.startupActive--
 		n.startupActiveCPU -= cpu
 		n.drainStartupLocked()
 		n.startupMu.Unlock()
@@ -311,6 +329,7 @@ func (n *NodeResources) startupRelease(cpu int64) func() {
 }
 
 func (n *NodeResources) drainStartupLocked() {
+	defer n.publishStartupLocked()
 	for len(n.startupQueue) != 0 {
 		w := n.startupQueue[0]
 		select {
@@ -328,6 +347,7 @@ func (n *NodeResources) drainStartupLocked() {
 				return
 			}
 			w.cpu = cpu
+			n.startupActive++
 			n.startupActiveCPU += cpu
 		}
 		n.startupQueue[0] = nil
@@ -580,7 +600,7 @@ func openNodeResources(c NodeResourceConfig, reader resourceReader, cadence time
 		}
 	}
 	if n.cfg.StartupOverflow == nil {
-		n.cfg.StartupOverflow = &StartupOverflowConfig{Mode: "queue", MaxQueued: int(max(int64(1), min(int64(10000), defaultStartupQueueWaves*(n.frame.capacity/n.cfg.StartupCPUMilliPerVCPU)))), MaxWaitSeconds: 30}
+		n.cfg.StartupOverflow = &StartupOverflowConfig{Mode: "queue", MaxQueued: min(10000, n.MaxConcurrentStarts())}
 	}
 	n.readDB, err = OpenSQLiteWALReader(u)
 	if err != nil {
@@ -787,7 +807,8 @@ func (n *NodeResources) acquireWithDisk(ctx context.Context, sid, owner string, 
 			return nil, fmt.Errorf("%w: demand exceeds assigned node disk or inode pool", ErrResourceUnavailable)
 		}
 	}
-	if n.cfg.StartupOverflow.Mode == "queue" && len(n.queue) >= n.cfg.StartupOverflow.MaxQueued {
+	policy := n.cfg.StartupOverflow
+	if policy.Mode == "queue" && (len(n.queue) >= policy.MaxQueued || len(n.queue) > 0 && policy.overTarget(n.queue[0].deadline)) {
 		n.mu.Unlock()
 		return nil, fmt.Errorf("%w: startup queue full", ErrResourceUnavailable)
 	}
@@ -797,8 +818,8 @@ func (n *NodeResources) acquireWithDisk(ctx context.Context, sid, owner string, 
 		externalPersist: true, waitWriter: waitWriter, probe: make(chan struct{}),
 		admitted: make(chan struct{}), done: make(chan struct{}),
 	}
-	if n.cfg.StartupOverflow.Mode == "queue" {
-		w.deadline = time.Now().Add(time.Duration(n.cfg.StartupOverflow.MaxWaitSeconds) * time.Second)
+	if policy.Mode == "queue" {
+		w.deadline = time.Now().Add(policy.MaxSojourn())
 	}
 	n.queue = append(n.queue, w)
 	n.publishCapacityLocked()

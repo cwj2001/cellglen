@@ -17,6 +17,75 @@ import (
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
+func TestCommandPlacementHints(t *testing.T) {
+	h := batchHarness(t, 2, 1)
+	ctx := t.Context()
+	// Wait for a valid counter delta before exercising the real command wire.
+	claim, err := h.resources.Acquire(ctx, "prime", "/owned/home", 1000, 1<<20)
+	mustOK(t, err)
+	mustOK(t, claim.Finish(false, false))
+	mustOK(t, h.client.ApplyPolicy(ctx, NodePolicy{Version: 1, MaxInstances: 1, MaxSnapshots: 1}))
+	info, err := h.client.Info(ctx)
+	mustOK(t, err)
+	seq := info.Placement.ResourceSequence
+	var got *PlacementCapacityHint
+	h.client.SetPlacementHintObserver(func(hint *PlacementCapacityHint, rtt time.Duration) {
+		if rtt < 0 || got != nil {
+			t.Fatalf("unexpected command feedback: %v %+v", rtt, got)
+		}
+		got = hint
+	})
+	check := func(version uint64, slots int) {
+		t.Helper()
+		if got == nil || got.ResourceEpoch != info.Placement.ResourceEpoch || got.ResourceSequence <= seq ||
+			got.PolicyVersion != version || got.CreateGateOpen != (slots > 0) || got.AvailableSlots != slots ||
+			got.ActiveStartupClaims != 0 || got.Waiting != 0 || got.AvailableCPUMilli != 2000 || got.AvailableMemoryBytes != 8<<30 {
+			t.Fatalf("incorrect post-command placement: %+v", got)
+		}
+		seq, got = got.ResourceSequence, nil
+	}
+	refusedCreate := func(code string, version uint64) {
+		t.Helper()
+		_, err := h.client.Create(ctx, h.request())
+		var e *Error
+		if !errors.As(err, &e) || !e.AuthenticatedDisposition() || !NotAccepted(err) || e.Code != code || e.PlacementHint != got {
+			t.Fatalf("missing authenticated %s feedback: %v", code, err)
+		}
+		check(version, 0)
+	}
+	instance, err := h.client.Create(ctx, h.request())
+	mustOK(t, err)
+	check(1, 0)
+	refusedCreate("node_capacity", 1)
+	snap, err := h.client.Capture(ctx, instance.ID, "hint-source")
+	mustOK(t, err)
+	mustOK(t, h.client.Remove(ctx, instance.ID))
+	check(1, 1)
+	restored, err := h.client.RestoreSandbox(ctx, snap.ID, h.request())
+	mustOK(t, err)
+	check(1, 0)
+	mustOK(t, h.client.Remove(ctx, restored.ID))
+	check(1, 1)
+	mustOK(t, h.client.ApplyPolicy(ctx, NodePolicy{Version: 2, Draining: true, MaxInstances: 1, MaxSnapshots: 1}))
+	refusedCreate("node_draining", 2)
+
+	fenced := placementCorruptingClient(t, h, func(raw []byte) []byte {
+		var out response
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Error(err)
+		}
+		out.Owner.Generation++
+		body, _ := json.Marshal(out)
+		return body
+	})
+	fenced.SetPlacementHintObserver(func(*PlacementCapacityHint, time.Duration) { t.Error("unfenced hint") })
+	_, err = fenced.Create(ctx, h.request())
+	var e *Error
+	if !errors.As(err, &e) || e.AuthenticatedDisposition() || NotAccepted(err) || e.PlacementHint != nil {
+		t.Fatalf("owner mismatch supplied a disposition or hint: %v", err)
+	}
+}
+
 func TestRoutineInfoReportsCachedGateWithoutWaitingForAgentMutex(t *testing.T) {
 	testServices(t, func(t *testing.T, h *harness, service Service) {
 		baseline, err := service.Info(context.Background())

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"sort"
 	"sync/atomic"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/worker"
@@ -30,6 +31,54 @@ type PlacementInfo struct {
 	Catalog          *PlacementCatalog    `json:"catalog,omitempty"`
 	Storage          *PlacementStorage    `json:"storage"`
 }
+
+// PlacementCapacityHint updates only the fast-changing part of a validated
+// Info observation. It cannot establish custody, policy, or a resource epoch.
+type PlacementCapacityHint struct {
+	ResourceEpoch        string `json:"resourceEpoch"`
+	ResourceSequence     uint64 `json:"resourceSequence"`
+	PolicyVersion        uint64 `json:"policyVersion"`
+	CreateGateOpen       bool   `json:"createGateOpen"`
+	AvailableSlots       int    `json:"availableSlots"`
+	AvailableCPUMilli    int64  `json:"availableCPUMilli"`
+	AvailableMemoryBytes int64  `json:"availableMemoryBytes"`
+	ActiveStartupClaims  int64  `json:"activeStartupClaims"`
+	Waiting              int64  `json:"waiting"`
+}
+
+type placementHints struct {
+	observer atomic.Pointer[func(*PlacementCapacityHint, time.Duration)]
+}
+
+// SetPlacementHintObserver receives local or owner-authenticated command
+// feedback synchronously. The observer must not modify the hint.
+func (p *placementHints) SetPlacementHintObserver(f func(*PlacementCapacityHint, time.Duration)) {
+	p.observer.Store(&f)
+}
+
+func (p *placementHints) reportHint(h *PlacementCapacityHint, started time.Time) {
+	if f := p.observer.Load(); f != nil && *f != nil && h != nil {
+		(*f)(h, time.Since(started))
+	}
+}
+
+func (a *Agent) placementHint() *PlacementCapacityHint {
+	s := a.infoEnvelope.current.Load()
+	if s == nil || s.closed || s.info.Placement == nil {
+		return nil
+	}
+	obs := a.resources.ObservePlacementCapacity(context.Background())
+	if obs.ResourceSequence == 0 {
+		return nil
+	}
+	return &PlacementCapacityHint{
+		ResourceEpoch: obs.ResourceEpoch, ResourceSequence: obs.ResourceSequence,
+		PolicyVersion: s.info.PolicyVersion, CreateGateOpen: s.slots > 0, AvailableSlots: s.slots,
+		AvailableCPUMilli: obs.Capacity.AvailableCPUMilli, AvailableMemoryBytes: obs.Capacity.AvailableMemoryBytes,
+		ActiveStartupClaims: obs.ActiveStartupClaims, Waiting: int64(obs.Capacity.Waiting),
+	}
+}
+
 type PlacementCapacity struct {
 	Availability string                   `json:"availability"`
 	ReasonCode   string                   `json:"reasonCode,omitempty"`

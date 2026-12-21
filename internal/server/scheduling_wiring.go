@@ -195,42 +195,32 @@ func (n *executionNode) hasCachedTemplate(id string) bool {
 }
 
 func (d *executionRouter) chooseCapacityP2C(r *capacityRequest, now time.Time) capacityRank {
-	var ranks [placementCandidates]capacityRank
-	tied := ranks[:0]
+	var best capacityRank
 	for _, n := range r.nodes[:r.count] {
 		rank, ok := d.rankCapacity(n, r, now)
 		if !ok {
 			continue
 		}
-		if len(tied) != 0 {
-			better, equal := compareCapacity(rank, tied[0])
-			if !better && !equal {
-				continue
-			}
+		if best.node == nil {
+			best = rank
+			continue
+		}
+		if better, tied := compareCapacityFit(rank, best); !tied {
 			if better {
-				tied = tied[:0]
-			}
-		}
-		tied = append(tied, rank)
-	}
-	if len(tied) < 2 {
-		return ranks[0] // Zero rank if none fit.
-	}
-	var choices [placementCandidates]P2CCandidate
-	for i, rank := range tied {
-		n := rank.node
-		choices[i] = P2CCandidate{
-			NodeID: n.config.ID, LoadBps: rank.pressure, InFlight: n.outstanding, HasTemplate: n.hasCachedTemplate,
-		}
-	}
-	// SelectP2C uses concurrency-safe rand/v2 draws when no test source is set.
-	chosen, ok := SelectP2C(choices[:len(tied)], r.templateID, d.p2cDraw)
-	if ok {
-		for _, rank := range tied {
-			if rank.node.config.ID == chosen.NodeID {
 				return rank
 			}
+			return best
+		}
+		// Projected pressure already includes burst and local starts.
+		cost := func(ranked capacityRank) int64 {
+			c := P2CCandidate{LoadBps: ranked.rankPressure(), HasTemplate: ranked.node.hasCachedTemplate}
+			return c.cost(r.templateID)
+		}
+		a, b := cost(rank), cost(best)
+		if a < b || a == b && (rank.softTaints < best.softTaints ||
+			rank.softTaints == best.softTaints && p2cDraw(d.p2cDraw, 2) == 1) {
+			return rank
 		}
 	}
-	return capacityRank{}
+	return best
 }

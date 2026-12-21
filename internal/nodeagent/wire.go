@@ -22,6 +22,8 @@ const (
 	HeaderGeneration  = "X-CellGlen-Generation"
 	HeaderClusterID   = "X-CellGlen-Cluster-ID"
 	HeaderPublicApp   = "X-CellGlen-Public-App"
+	// Older command clients reject unknown response fields.
+	headerPlacementHint = "X-CellGlen-Placement-Hint"
 )
 
 type instanceDTO struct {
@@ -224,6 +226,7 @@ type response struct {
 	NativeStarted          bool                        `json:"nativeStarted,omitempty"`
 	CleanupConfirmed       bool                        `json:"cleanupComplete,omitempty"`
 	Info                   *NodeInfo                   `json:"info,omitempty"`
+	PlacementHint          *PlacementCapacityHint      `json:"placementHint,omitempty"`
 	Instance               *instanceDTO                `json:"instance,omitempty"`
 	Snapshot               *snapshotDTO                `json:"snapshot,omitempty"`
 	Instances              []instanceDTO               `json:"instances,omitempty"`
@@ -248,7 +251,8 @@ type Error struct {
 	Pending                  bool
 	Started                  bool
 	Cleaned                  bool
-	StartupStage             string `json:"startupStage,omitempty"`
+	StartupStage             string                 `json:"startupStage,omitempty"`
+	PlacementHint            *PlacementCapacityHint `json:"-"`
 	authenticatedDisposition bool
 }
 
@@ -285,7 +289,7 @@ func remoteError(r response) error {
 	if r.Code == "" {
 		return nil
 	}
-	return &Error{Code: r.Code, Pending: r.Pending, Started: r.NativeStarted, Cleaned: r.CleanupConfirmed, StartupStage: safeStartupStage(r.StartupStage)}
+	return &Error{Code: r.Code, Pending: r.Pending, Started: r.NativeStarted, Cleaned: r.CleanupConfirmed, StartupStage: safeStartupStage(r.StartupStage), PlacementHint: r.PlacementHint}
 }
 func pending() response {
 	return response{Code: "operation_pending", Pending: true, NativeStarted: true}

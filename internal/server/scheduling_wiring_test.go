@@ -61,6 +61,7 @@ func TestSchedulingConfig(t *testing.T) {
 		{`{"writeGuard":{"mode":"aimd","minLimit":8,"maxLimit":4}}`, "writeGuard"},
 		{`{"writeGuard":{"mode":"aimd","targetRTT":-1}}`, "RTT"},
 		{`{"placementP2C":true}`, "capacity-v1"},
+		{`{"maxConcurrentCreates":-1}`, "maxConcurrentCreates"},
 		{`{"nodeTaints":{"absent":[]}}`, "nodeTaints"},
 		{`{"nodeRegistry":{"enabled":true},"nodeTaints":{"local":[]}}`, "nodeTaints[local]"},
 		{`{"nodeTaints":{"local":[{"key":"pool","effect":"bogus"}]}}`, "nodeTaints[local]"},
@@ -355,6 +356,7 @@ func TestSchedulingP2CTieBreak(t *testing.T) {
 		{"default retains node ID order", false, false, 7000, "node-00"},
 		{"equal candidates follow first draw", true, false, 7000, "node-01"},
 		{"ready template beats first draw", true, true, 7000, "node-00"},
+		{"affinity beats a small pressure difference", true, true, 6500, "node-00"},
 		{"pressure precedes affinity", true, true, 5000, "node-01"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

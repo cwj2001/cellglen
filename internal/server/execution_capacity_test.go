@@ -613,7 +613,7 @@ func TestCapacityOrdinaryHTTPUsesBudgetsAndStorageBeforeIdentity(t *testing.T) {
 	}
 }
 
-func TestCapacityOrdinaryHTTPNotAcceptedUsesOnlyFourDistinctOwners(t *testing.T) {
+func TestCapacityOrdinaryHTTPRefusalUsesOnlyTwoDistinctOwners(t *testing.T) {
 	var sequences [6]atomic.Uint64
 	var creates [6]atomic.Int32
 	f := newControllerHTTPFixtureConfigured(t, func(index int, next http.Handler) http.Handler {
@@ -654,8 +654,8 @@ func TestCapacityOrdinaryHTTPNotAcceptedUsesOnlyFourDistinctOwners(t *testing.T)
 			distinct++
 		}
 	}
-	if total != placementCandidates || distinct != placementCandidates {
-		t.Fatalf("ordinary retry escaped shared sample: total=%d distinct=%d", total, distinct)
+	if total != 2 || distinct != 2 {
+		t.Fatalf("ordinary retry did not use exactly one alternate: total=%d distinct=%d", total, distinct)
 	}
 	f.app.router.mu.RLock()
 	hints := len(f.app.router.selections)

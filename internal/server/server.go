@@ -61,6 +61,8 @@ type sandboxGateway struct {
 	prewarms         prewarmTracker
 	writeGuard       controllerWriteGuard
 	metadataGuard    controllerWriteGuard
+	retryBudget      RetryBudget
+	creating         atomic.Int64
 	idempotency      idempotencyStore
 	eventSink        *observability.AsyncEventSink
 	red              observability.REDMetrics
@@ -205,7 +207,7 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
-	create := s.sandboxWriteAPI(observability.OpCreate, s.withCreateIdempotency(s.create))
+	create := s.createAPI()
 	mux.HandleFunc("POST /v2/sandboxes", create)
 	mux.HandleFunc("POST /sandboxes", create)
 	s.registerBatchRoute(mux, create)
@@ -318,7 +320,14 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(value)
 }
+func retryAfterUnavailable(w http.ResponseWriter, status int) {
+	if status == http.StatusServiceUnavailable && w.Header().Get("Retry-After") == "" {
+		w.Header().Set("Retry-After", "1")
+	}
+}
+
 func reject(w http.ResponseWriter, status int, message string) {
+	retryAfterUnavailable(w, status)
 	writeJSON(w, status, map[string]any{"code": status, "message": message})
 }
 func decode(w http.ResponseWriter, r *http.Request, value any) error {
@@ -366,6 +375,45 @@ func (s *sandboxGateway) api(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *sandboxGateway) writeAPI(next http.HandlerFunc) http.HandlerFunc {
 	return s.api(s.guardWrite(s.metadataGuard, next))
+}
+
+// Idempotent creates replay the captured status and body, not transient headers.
+type keyedCreateWriter struct{ http.ResponseWriter }
+
+func (w keyedCreateWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w keyedCreateWriter) WriteHeader(status int) {
+	retryAfterUnavailable(w, status)
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (s *sandboxGateway) createAPI() http.HandlerFunc {
+	next := s.withCreateIdempotency(s.create)
+	write := s.guardWrite(s.writeGuard, next)
+	g := s.cfg.WriteGuard
+	// Preserve explicitly fixed windows and static rate/burst policies. A DB
+	// latency controller, however, is not a VM startup concurrency estimate.
+	independent := s.cfg.MaxConcurrentCreates > 0 || g != nil && g.Mode == "aimd" && (g.MaxLimit == 0 || g.MinLimit != g.MaxLimit)
+	return s.api(s.measure(observability.OpCreate, func(w http.ResponseWriter, r *http.Request) {
+		_, keyed := r.Header["Idempotency-Key"]
+		if keyed {
+			w = keyedCreateWriter{w}
+		}
+		if !independent || keyed && s.idempotency.pg != nil {
+			write(w, r)
+			return
+		}
+		limit := s.cfg.MaxConcurrentCreates
+		if limit == 0 {
+			limit = s.router.createLimit()
+		}
+		active := s.creating.Add(1)
+		defer s.creating.Add(-1)
+		if active > int64(limit) {
+			s.rejectCapacity(w, "too many in-flight creation requests")
+			return
+		}
+		next(w, r)
+	}))
 }
 
 func (s *sandboxGateway) sandboxWriteAPI(op observability.Operation, next http.HandlerFunc) http.HandlerFunc {
@@ -657,7 +705,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		defer egressbroker.ClearDynamicRoutes(dynCreds)
 	}
 	var lastErr error
-	var tried [placementCandidates]*executionNode
+	var tried [maxCreateAttempts]*executionNode
 	labels, err := s.placementLabels(templateID, request.NodeSelector)
 	if err != nil {
 		s.creationError(w, err)
@@ -667,7 +715,10 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		templateID: templateID, labels: labels, tolerations: request.Tolerations, p2c: s.cfg.PlacementP2C,
 		storage: placementStorage{Mode: storageMode, BindingID: bindingID},
 	}
-	for attempt := range placementCandidates {
+	for attempt := range maxCreateAttempts {
+		if r.Context().Err() != nil {
+			return
+		}
 		var node *executionNode
 		var complete func()
 		selection := trace.Start(phasetrace.CategoryCreate, "placement")
@@ -692,6 +743,12 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 			complete()
 			reject(w, 503, "sandbox identity unavailable")
 			return
+		}
+		if lastErr == nil {
+			s.retryBudget.Deposit()
+		} else if !s.retryBudget.TryRetry() {
+			complete()
+			break
 		}
 		command.TemplateManifestSHA256 = observed.ManifestSHA256
 		command.StorageBindingID = bindingID
@@ -723,12 +780,16 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		if !nodeagent.NotAccepted(err) {
+		if !node.isSpilloverRefusal(err) {
 			if needsOrphanReclaim(r.Context(), err) {
 				s.reclaimOrphanedExecution(node, command.ID)
 			}
 			s.creationError(w, err)
 			return
+		}
+		var refusal *nodeagent.Error
+		if errors.As(err, &refusal) && refusal.Code == "node_capacity" {
+			s.router.coolDown(node, refusal.PlacementHint)
 		}
 		lastErr = err
 	}
