@@ -121,6 +121,28 @@ func TestSignedFileQueryStrictParsing(t *testing.T) {
 	}
 }
 
+func TestSignedFileInspectionRejectsArchiveExtraction(t *testing.T) {
+	r := request(http.MethodPost, "/files")
+	key := r.Header.Get("X-Access-Token")
+	r.Header.Del("X-Access-Token")
+	q := url.Values{"path": {"/tmp/files"}, "signature": {SignFileV1(key, "/tmp/files", "write", "", "")}}.Encode()
+	r.URL.RawQuery = q
+	if selected, problem := Inspect(r, "/files"); problem != nil || selected.SignedFile == nil {
+		t.Fatalf("ordinary signed write denied: %+v, %v", selected, problem)
+	}
+	for _, extract := range []string{"extract=tar", "%65xtract=tar", "extract=", "extract", "extract=tar&extract="} {
+		r.URL.RawQuery = q + "&" + extract
+		if _, problem := Inspect(r, "/files"); problem == nil || problem.Status != http.StatusUnauthorized {
+			t.Errorf("signed write authorized extraction query %q: %v", extract, problem)
+		}
+	}
+	r.Header.Set("X-Access-Token", key)
+	r.URL.RawQuery = "path=%2Ftmp%2Ffiles&extract=tar"
+	if selected, problem := Inspect(r, "/files"); problem != nil || selected.SignedFile != nil {
+		t.Fatalf("full token did not preserve authenticated extraction: %+v, %v", selected, problem)
+	}
+}
+
 func TestSignedFileInspectionIsRestrictedToFiles(t *testing.T) {
 	r := request(http.MethodGet, "/files")
 	r.Header.Del("X-Access-Token")

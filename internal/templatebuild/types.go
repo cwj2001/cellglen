@@ -90,18 +90,21 @@ type Config struct {
 }
 
 type BuildSpec struct {
-	TemplateID string            `json:"templateID"`
-	Alias      string            `json:"alias,omitempty"`
-	BaseImage  string            `json:"baseImage,omitempty"`
-	Dockerfile string            `json:"dockerfile,omitempty"`
-	BuildArgs  map[string]string `json:"buildArgs,omitempty"`
-	CPUCount   int               `json:"cpuCount,omitempty"`
-	MemoryMB   int               `json:"memoryMB,omitempty"`
-	DiskSizeMB int               `json:"diskSizeMB,omitempty"`
-	StartCmd   string            `json:"startCmd,omitempty"`
-	ReadyCmd   string            `json:"readyCmd,omitempty"`
-	WithS3FS   bool              `json:"withS3FS,omitempty"`
-	Tags       []string          `json:"tags,omitempty"`
+	TemplateID    string            `json:"templateID"`
+	Alias         string            `json:"alias,omitempty"`
+	Preset        string            `json:"preset,omitempty"`
+	BaseImage     string            `json:"baseImage,omitempty"`
+	Dockerfile    string            `json:"dockerfile,omitempty"`
+	BuildArgs     map[string]string `json:"buildArgs,omitempty"`
+	CPUCount      int               `json:"cpuCount,omitempty"`
+	MemoryMB      int               `json:"memoryMB,omitempty"`
+	DiskSizeMB    int               `json:"diskSizeMB,omitempty"`
+	ShmMiB        int               `json:"shmMiB,omitempty"`
+	ChromiumFlags []string          `json:"chromiumFlags,omitempty"`
+	StartCmd      string            `json:"startCmd,omitempty"`
+	ReadyCmd      string            `json:"readyCmd,omitempty"`
+	WithS3FS      bool              `json:"withS3FS,omitempty"`
+	Tags          []string          `json:"tags,omitempty"`
 }
 
 type BuildRequest struct {

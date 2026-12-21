@@ -94,14 +94,37 @@ type OutputLimits struct {
 }
 
 type CommandOutputResult struct {
-	Stdout             []byte
-	Stderr             []byte
-	StdoutTruncated    bool
-	StderrTruncated    bool
-	StdoutDroppedBytes int64
-	StderrDroppedBytes int64
-	ExitCode           int
-	TimedOut           bool
+	Stdout             []byte `json:"stdout"`
+	Stderr             []byte `json:"stderr"`
+	StdoutTruncated    bool   `json:"stdoutTruncated"`
+	StderrTruncated    bool   `json:"stderrTruncated"`
+	StdoutDroppedBytes int64  `json:"stdoutDroppedBytes"`
+	StderrDroppedBytes int64  `json:"stderrDroppedBytes"`
+	ExitCode           int    `json:"exitCode"`
+	TimedOut           bool   `json:"timedOut"`
+}
+
+type commandCapture struct {
+	stdout, stderr *LimitedOutputBuffer
+}
+
+func newCommandCapture(limits OutputLimits) *commandCapture {
+	if limits.MaxStdoutBytes == 0 {
+		limits.MaxStdoutBytes = DefaultMaxCommandOutputBytes
+	}
+	if limits.MaxStderrBytes == 0 {
+		limits.MaxStderrBytes = DefaultMaxCommandOutputBytes
+	}
+	return &commandCapture{NewLimitedOutputBuffer(limits.MaxStdoutBytes), NewLimitedOutputBuffer(limits.MaxStderrBytes)}
+}
+
+// Only after joining both readers: transfer the prefixes without another copy.
+func (c *commandCapture) result(exitCode int, timedOut bool) *CommandOutputResult {
+	return &CommandOutputResult{
+		Stdout: c.stdout.buf, StdoutTruncated: c.stdout.Truncated, StdoutDroppedBytes: c.stdout.DroppedBytes,
+		Stderr: c.stderr.buf, StderrTruncated: c.stderr.Truncated, StderrDroppedBytes: c.stderr.DroppedBytes,
+		ExitCode: exitCode, TimedOut: timedOut,
+	}
 }
 
 // RunCommandWithLimits runs an unstarted command and returns any output even on
@@ -118,12 +141,6 @@ func RunCommandWithLimits(ctx context.Context, cmd *exec.Cmd, limits OutputLimit
 	case limits.MaxStdoutBytes < 0 || limits.MaxStderrBytes < 0 || limits.Timeout < 0:
 		return result, errors.New("negative command limit")
 	}
-	if limits.MaxStdoutBytes == 0 {
-		limits.MaxStdoutBytes = DefaultMaxCommandOutputBytes
-	}
-	if limits.MaxStderrBytes == 0 {
-		limits.MaxStderrBytes = DefaultMaxCommandOutputBytes
-	}
 	if limits.Timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, limits.Timeout)
@@ -138,26 +155,17 @@ func RunCommandWithLimits(ctx context.Context, cmd *exec.Cmd, limits OutputLimit
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	}
 	cmd.WaitDelay = 200 * time.Millisecond
-	stdout := NewLimitedOutputBuffer(limits.MaxStdoutBytes)
-	stderr := NewLimitedOutputBuffer(limits.MaxStderrBytes)
-	cmd.Stdout, cmd.Stderr = stdout, stderr
+	capture := newCommandCapture(limits)
+	cmd.Stdout, cmd.Stderr = capture.stdout, capture.stderr
 	if err := cmd.Start(); err != nil {
 		result.TimedOut = errors.Is(err, context.DeadlineExceeded)
 		return result, err
 	}
 	err := waitLimitedCommand(ctx, cmd)
-	// Wait has joined both copy goroutines. Transfer the prefixes without
-	// allocating a second pair of potentially large buffers.
-	result.Stdout, result.StdoutTruncated, result.StdoutDroppedBytes = stdout.buf, stdout.Truncated, stdout.DroppedBytes
-	result.Stderr, result.StderrTruncated, result.StderrDroppedBytes = stderr.buf, stderr.Truncated, stderr.DroppedBytes
-	if cmd.ProcessState != nil {
-		result.ExitCode = cmd.ProcessState.ExitCode()
-	}
 	if err != nil && ctx.Err() != nil {
 		err = ctx.Err()
 	}
-	result.TimedOut = errors.Is(err, context.DeadlineExceeded)
-	return result, err
+	return capture.result(cmd.ProcessState.ExitCode(), errors.Is(err, context.DeadlineExceeded)), err
 }
 
 func waitLimitedCommand(ctx context.Context, cmd *exec.Cmd) error {
@@ -168,7 +176,7 @@ func waitLimitedCommand(ctx context.Context, cmd *exec.Cmd) error {
 	// cancellation callback can no longer signal its process group.
 	pid := cmd.Process.Pid
 	kill := func() {
-		if !cmd.SysProcAttr.Setpgid || unix.Kill(-pid, unix.SIGKILL) != nil {
+		if !(cmd.SysProcAttr.Setpgid || cmd.SysProcAttr.Setsid) || unix.Kill(-pid, unix.SIGKILL) != nil {
 			_ = cmd.Process.Kill()
 		}
 	}
@@ -210,14 +218,14 @@ type TarExtractLimits struct {
 
 const tarDirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
 
-// ExtractTarArchive extracts regular files, directories and confined relative
-// symlinks. Completed files are retained if a subsequent entry fails.
-func ExtractTarArchive(r io.Reader, destDir string, limits TarExtractLimits) error {
-	if r == nil || destDir == "" {
-		return errors.New("missing tar reader or destination")
-	}
+var (
+	errTarLimit       = errors.New("tar extraction limit exceeded")
+	errTarStreamLimit = fmt.Errorf("%w: stream exceeds byte limit", errTarLimit)
+)
+
+func (limits TarExtractLimits) withDefaults() (TarExtractLimits, error) {
 	if limits.MaxFiles < 0 || limits.MaxTotalBytes < 0 || limits.MaxFileBytes < 0 || limits.MaxPathDepth < 0 {
-		return errors.New("negative tar limit")
+		return TarExtractLimits{}, errors.New("negative tar limit")
 	}
 	if limits.MaxFiles == 0 {
 		limits.MaxFiles = 4096
@@ -231,46 +239,59 @@ func ExtractTarArchive(r io.Reader, destDir string, limits TarExtractLimits) err
 	if limits.MaxPathDepth == 0 {
 		limits.MaxPathDepth = 32
 	}
+	return limits, nil
+}
 
-	destDir = filepath.Clean(destDir)
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
-		return err
+func (limits TarExtractLimits) streamByteLimit() int64 {
+	// Next consumes PAX and GNU metadata before returning a header. Bound
+	// that work independently of the logical file sizes, without overflow.
+	const perEntry, fixed = 64 << 10, 2 << 20
+	if int64(limits.MaxFiles) > (math.MaxInt64-limits.MaxTotalBytes-fixed)/perEntry {
+		return math.MaxInt64
 	}
-	info, err := os.Lstat(destDir)
+	return limits.MaxTotalBytes + int64(limits.MaxFiles)*perEntry + fixed
+}
+
+// ExtractTarArchive extracts regular files, directories and confined relative
+// symlinks. Completed files are retained if a subsequent entry fails.
+func ExtractTarArchive(r io.Reader, destDir string, limits TarExtractLimits) error {
+	if r == nil || destDir == "" {
+		return errors.New("missing tar reader or destination")
+	}
+	limits, err := limits.withDefaults()
 	if err != nil {
 		return err
 	}
-	if !info.IsDir() {
-		return fmt.Errorf("tar destination %q is not a directory", destDir)
+	return extractTarArchive(r, destDir, limits, nil)
+}
+
+func extractTarArchive(r io.Reader, destDir string, limits TarExtractLimits, owner *UserInfo) error {
+	if owner != nil && os.Geteuid() != 0 {
+		owner = nil
 	}
-	rootFD, err := unix.Open(destDir, tarDirFlags, 0)
+	rootFD, err := openTarDestination(destDir, owner)
 	if err != nil {
 		return err
 	}
 	defer unix.Close(rootFD)
 
-	// Next consumes PAX and GNU metadata before returning a header. Bound
-	// that work independently of the logical file sizes, without overflow.
-	raw := &io.LimitedReader{R: r, N: math.MaxInt64}
-	if int64(limits.MaxFiles) <= (math.MaxInt64-limits.MaxTotalBytes-(2<<20))/(64<<10) {
-		raw.N = limits.MaxTotalBytes + int64(limits.MaxFiles)*(64<<10) + (2 << 20)
-	}
-	tr := tar.NewReader(raw)
+	raw := &io.LimitedReader{R: r, N: limits.streamByteLimit()}
+	tr := tar.NewReader(tarRecords{raw})
 	remaining := limits.MaxTotalBytes
 	links := make(map[string]string)
 	for count := 0; ; count++ {
 		hdr, err := tr.Next()
+		if raw.N == 0 {
+			return errTarStreamLimit
+		}
 		if err == io.EOF {
-			if raw.N == 0 {
-				return errors.New("tar stream exceeds byte limit")
-			}
 			break
 		}
 		if err != nil {
 			return err
 		}
 		if count >= limits.MaxFiles {
-			return errors.New("too many tar entries")
+			return fmt.Errorf("%w: too many tar entries", errTarLimit)
 		}
 		switch hdr.Typeflag {
 		case tar.TypeReg, tar.TypeRegA, tar.TypeDir, tar.TypeSymlink:
@@ -284,7 +305,7 @@ func ExtractTarArchive(r io.Reader, destDir string, limits TarExtractLimits) err
 		}
 		maxAllowed := min(limits.MaxFileBytes, remaining)
 		if hdr.Size < 0 || hdr.Size > maxAllowed {
-			return fmt.Errorf("tar entry %q exceeds byte limit", hdr.Name)
+			return fmt.Errorf("%w: tar entry %q exceeds byte limit", errTarLimit, hdr.Name)
 		}
 		remaining -= hdr.Size
 		name, err := tarEntryName(hdr, limits.MaxPathDepth)
@@ -294,9 +315,18 @@ func ExtractTarArchive(r io.Reader, destDir string, limits TarExtractLimits) err
 		if name == "." {
 			continue
 		}
-		if err := extractTarEntry(rootFD, name, hdr, tr, maxAllowed, links); err != nil {
+		if err := extractTarEntry(rootFD, name, hdr, tr, links, owner); err != nil {
+			if raw.N == 0 {
+				return errTarStreamLimit
+			}
 			return fmt.Errorf("extract %q: %w", name, err)
 		}
+	}
+	// Tar readers stop at the end marker, before optional padding and
+	// possibly before the gzip checksum. Consume the rest within the same
+	// decompressed budget and reject anything but zero padding.
+	if err := checkTarPadding(raw); err != nil {
+		return err
 	}
 
 	// A later link can change the meaning of an earlier link's '..'. Check
@@ -307,11 +337,14 @@ func ExtractTarArchive(r io.Reader, destDir string, limits TarExtractLimits) err
 		}
 	}
 	for name, target := range links {
-		parent, leaf, err := openTarParent(rootFD, name)
+		parent, leaf, err := openTarParent(rootFD, name, owner)
 		if err != nil {
 			return err
 		}
 		err = unix.Symlinkat(target, parent, leaf)
+		if err == nil && owner != nil {
+			err = chownTarSymlink(parent, leaf, owner)
+		}
 		if parent != rootFD {
 			_ = unix.Close(parent)
 		}
@@ -320,6 +353,39 @@ func ExtractTarArchive(r io.Reader, destDir string, limits TarExtractLimits) err
 		}
 	}
 	return nil
+}
+
+// tarRecords distinguishes a complete tar end marker from a request body
+// that stops early, both of which archive/tar.Reader otherwise reports as EOF.
+type tarRecords struct{ io.Reader }
+
+func (r tarRecords) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
+func checkTarPadding(raw *io.LimitedReader) error {
+	var buf [32 << 10]byte
+	for {
+		n, err := raw.Read(buf[:])
+		if raw.N == 0 {
+			return errTarStreamLimit
+		}
+		for _, b := range buf[:n] {
+			if b != 0 {
+				return errors.New("unexpected data after tar archive")
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 func tarEntryName(hdr *tar.Header, maxDepth int) (string, error) {
@@ -364,21 +430,54 @@ func tarEntryName(hdr *tar.Header, maxDepth int) (string, error) {
 	return path.Clean(hdr.Name), nil
 }
 
+func openTarDestination(dest string, owner *UserInfo) (int, error) {
+	dest, err := filepath.Abs(dest)
+	if err != nil {
+		return -1, err
+	}
+	rootFD, err := unix.Open("/", tarDirFlags, 0)
+	if err != nil || dest == "/" {
+		return rootFD, err
+	}
+	defer unix.Close(rootFD)
+	parent, leaf, err := openTarParent(rootFD, strings.TrimPrefix(dest, "/"), owner)
+	if err != nil {
+		return -1, err
+	}
+	if parent != rootFD {
+		defer unix.Close(parent)
+	}
+	return openTarDirectory(parent, leaf, owner)
+}
+
+func openTarDirectory(parent int, name string, owner *UserInfo) (int, error) {
+	fd, err := unix.Openat(parent, name, tarDirFlags, 0)
+	if err != unix.ENOENT {
+		return fd, err
+	}
+	mkdirErr := unix.Mkdirat(parent, name, 0o755)
+	if mkdirErr != nil && mkdirErr != unix.EEXIST {
+		return -1, mkdirErr
+	}
+	fd, err = unix.Openat(parent, name, tarDirFlags, 0)
+	if err == nil && mkdirErr == nil && owner != nil {
+		if err = unix.Fchown(fd, int(owner.UID), int(owner.GID)); err != nil {
+			_ = unix.Close(fd)
+			return -1, err
+		}
+	}
+	return fd, err
+}
+
 // openTarParent returns either the borrowed rootFD or an owned directory FD.
-func openTarParent(rootFD int, name string) (int, string, error) {
+func openTarParent(rootFD int, name string, owner *UserInfo) (int, string, error) {
 	fd := rootFD
 	for {
 		part, rest, more := strings.Cut(name, "/")
 		if !more {
 			return fd, part, nil
 		}
-		next, err := unix.Openat(fd, part, tarDirFlags, 0)
-		if err == unix.ENOENT {
-			err = unix.Mkdirat(fd, part, 0o755)
-			if err == nil || err == unix.EEXIST {
-				next, err = unix.Openat(fd, part, tarDirFlags, 0)
-			}
-		}
+		next, err := openTarDirectory(fd, part, owner)
 		if fd != rootFD {
 			_ = unix.Close(fd)
 		}
@@ -389,7 +488,7 @@ func openTarParent(rootFD int, name string) (int, string, error) {
 	}
 }
 
-func extractTarEntry(rootFD int, name string, hdr *tar.Header, tr *tar.Reader, maxAllowed int64, links map[string]string) error {
+func extractTarEntry(rootFD int, name string, hdr *tar.Header, tr *tar.Reader, links map[string]string, owner *UserInfo) error {
 	// Pending symlinks reserve their names just like on-disk symlinks.
 	if len(links) != 0 {
 		for p := name; p != "."; p = path.Dir(p) {
@@ -398,7 +497,7 @@ func extractTarEntry(rootFD int, name string, hdr *tar.Header, tr *tar.Reader, m
 			}
 		}
 	}
-	parent, leaf, err := openTarParent(rootFD, name)
+	parent, leaf, err := openTarParent(rootFD, name, owner)
 	if err != nil {
 		return err
 	}
@@ -410,10 +509,7 @@ func extractTarEntry(rootFD int, name string, hdr *tar.Header, tr *tar.Reader, m
 		if perm == 0 {
 			perm = 0o755
 		}
-		if err := unix.Mkdirat(parent, leaf, perm); err != nil && err != unix.EEXIST {
-			return err
-		}
-		fd, err := unix.Openat(parent, leaf, tarDirFlags, 0)
+		fd, err := openTarDirectory(parent, leaf, owner)
 		if err != nil {
 			return err
 		}
@@ -421,43 +517,81 @@ func extractTarEntry(rootFD int, name string, hdr *tar.Header, tr *tar.Reader, m
 		return unix.Fchmod(fd, perm)
 	}
 
-	var st unix.Stat_t
-	err = unix.Fstatat(parent, leaf, &st, unix.AT_SYMLINK_NOFOLLOW)
-	if err != nil && err != unix.ENOENT {
-		return err
-	}
 	if hdr.Typeflag == tar.TypeSymlink {
-		if err == nil {
+		var st unix.Stat_t
+		err := unix.Fstatat(parent, leaf, &st, unix.AT_SYMLINK_NOFOLLOW)
+		switch err {
+		case nil:
 			return unix.EEXIST
+		case unix.ENOENT:
+			links[name] = hdr.Linkname
+			return nil
+		default:
+			return err
 		}
-		links[name] = hdr.Linkname
-		return nil
-	}
-	// Leave symlinks to O_NOFOLLOW. Do not truncate an existing hardlink
-	// or open a device or FIFO.
-	if kind := st.Mode & unix.S_IFMT; err == nil && kind != unix.S_IFLNK && (kind != unix.S_IFREG || st.Nlink != 1) {
-		return errors.New("refusing to overwrite a special or multiply linked file")
 	}
 	if perm == 0 {
 		perm = 0o644
 	}
-	fd, err := unix.Openat(parent, leaf, unix.O_WRONLY|unix.O_CREAT|unix.O_TRUNC|unix.O_CLOEXEC|unix.O_NOFOLLOW, perm)
+	fd, created, err := openTarFile(parent, leaf)
 	if err != nil {
 		return err
 	}
 	f := os.NewFile(uintptr(fd), name)
-	payload := io.LimitReader(tr, min(maxAllowed, math.MaxInt64-1)+1)
-	_, err = io.CopyN(f, payload, hdr.Size)
+	_, err = io.CopyN(f, tr, hdr.Size)
+	if err == nil && owner != nil {
+		err = f.Chown(int(owner.UID), int(owner.GID))
+	}
 	if err == nil {
 		err = f.Chmod(os.FileMode(perm))
 	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
-	if err != nil {
+	if err != nil && created {
 		_ = unix.Unlinkat(parent, leaf, 0)
 	}
 	return err
+}
+
+func openTarFile(parent int, leaf string) (int, bool, error) {
+	const writeFlags = unix.O_WRONLY | unix.O_CLOEXEC
+	fd, err := unix.Openat(parent, leaf, writeFlags|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW, 0o600)
+	if err != unix.EEXIST {
+		return fd, err == nil, err
+	}
+	// Inspect the inode without opening a device or FIFO. Reopen this exact
+	// inode for truncation, not a name that may now refer to a different file.
+	fd, err = unix.Openat(parent, leaf, unix.O_PATH|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return -1, false, err
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return -1, false, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 {
+		return -1, false, errors.New("refusing to overwrite a special or multiply linked file")
+	}
+	writeFD, err := unix.Open(fmt.Sprintf("/proc/self/fd/%d", fd), writeFlags|unix.O_TRUNC, 0)
+	return writeFD, false, err
+}
+
+func chownTarSymlink(parent int, leaf string, owner *UserInfo) error {
+	fd, err := unix.Openat(parent, leaf, unix.O_PATH|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFLNK || st.Nlink != 1 {
+		return errors.New("tar symlink was replaced")
+	}
+	return unix.Fchownat(fd, "", int(owner.UID), int(owner.GID), unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW)
 }
 
 func checkTarLinkChain(rootFD int, name, target string, links map[string]string) error {

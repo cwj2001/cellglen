@@ -63,6 +63,7 @@ type BuildOptions struct {
 
 	ContainerRuntime  string
 	DockerfileContent string
+	Browser           *BrowserPresetSpec
 	BuildArgs         map[string]string
 	StartCmd          string
 	ReadyCmd          string
@@ -96,6 +97,17 @@ func ValidateBuildOptions(o BuildOptions) error {
 	}
 	if !ValidBaseImageRef(o.BaseImage) {
 		return errors.New("invalid base-image container reference")
+	}
+	if p := o.Browser; p != nil {
+		if o.BaseImage != "" || o.Rootfs != "" || o.DockerfileContent != "" || len(o.BuildArgs) != 0 || o.WithCodeInterpreter || o.WithS3FS {
+			return errors.New("browser preset conflicts with a custom image, rootfs, Dockerfile, build arguments, code interpreter or s3fs")
+		}
+		if p.VCPUs != o.VCPUs || p.MemoryMiB != o.Memory || p.DiskMiB != o.DiskMiB {
+			return errors.New("browser preset and build geometry must match")
+		}
+		if err := p.Validate(); err != nil {
+			return err
+		}
 	}
 	if o.Rootfs != "" && (!filepath.IsAbs(o.Rootfs) || filepath.Clean(o.Rootfs) != o.Rootfs) {
 		return errors.New("rootfs must be a canonical absolute path")

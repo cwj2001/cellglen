@@ -64,6 +64,10 @@ func Presets() []PresetSpec {
 			PythonPackages:       []string{"numpy", "pandas", "matplotlib", "pillow"},
 			RecommendedMemoryMiB: 1024, RecommendedDiskMiB: 2048,
 		},
+		{
+			Name: BrowserPresetName, DefaultID: BrowserPresetName, BaseImage: browserBaseImage, Description: browserDescription,
+			RecommendedMemoryMiB: browserMemoryMiB, RecommendedDiskMiB: browserDiskMiB,
+		},
 	}
 }
 

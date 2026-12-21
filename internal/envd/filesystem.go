@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -777,8 +779,24 @@ func extractRawMultipartFilename(part *multipart.Part) string {
 func (s *Server) handlePostFiles(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 	w.Header().Set("Cache-Control", "no-store")
-	if !s.authorizeHTTP(r, "write") {
+	query, queryErr := url.ParseQuery(r.URL.RawQuery)
+	extract, extracting := query["extract"]
+	allowSignature := "write"
+	if extracting || queryErr != nil {
+		allowSignature = ""
+	}
+	if !s.authorizeHTTP(r, allowSignature) {
 		writeJSONError(w, http.StatusUnauthorized, "invalid access token")
+		return
+	}
+	if queryErr != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid upload query")
+		return
+	}
+	queryPath := query.Get("path")
+	if extracting && (len(extract) != 1 || extract[0] != "tar" ||
+		len(query["path"]) > 1 || (query.Has("path") && queryPath == "") || len(query["username"]) > 1) {
+		writeJSONError(w, http.StatusBadRequest, "invalid tar upload options")
 		return
 	}
 	u, err := s.resolveHTTPUser(r, "")
@@ -786,13 +804,15 @@ func (s *Server) handlePostFiles(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusUnauthorized, "unknown user")
 		return
 	}
+	if extracting {
+		s.handleTarUpload(w, r, u, queryPath)
+		return
+	}
 	meta, err := parseUploadMetadataHeaders(r.Header)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-
-	queryPath := r.URL.Query().Get("path")
 	ct := r.Header.Get("Content-Type")
 	mediaType, params, _ := mime.ParseMediaType(ct)
 
@@ -870,6 +890,84 @@ func (s *Server) handlePostFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, []restFileEntry{entry})
+}
+
+func (s *Server) handleTarUpload(w http.ResponseWriter, r *http.Request, u UserInfo, queryPath string) {
+	if types := r.Header.Values("Content-Type"); len(types) != 0 {
+		mediaType, _, err := mime.ParseMediaType(types[0])
+		if len(types) != 1 || err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid tar upload content type")
+			return
+		}
+		if strings.HasPrefix(mediaType, "multipart/") {
+			writeJSONError(w, http.StatusUnsupportedMediaType, "tar uploads require a raw request body")
+			return
+		}
+	}
+	for name := range r.Header {
+		if len(name) >= len("X-Metadata-") && strings.EqualFold(name[:len("X-Metadata-")], "X-Metadata-") {
+			writeJSONError(w, http.StatusBadRequest, "file metadata is not supported for tar uploads")
+			return
+		}
+	}
+	gzipped := false
+	if encodings := r.Header.Values("Content-Encoding"); len(encodings) != 0 {
+		encoding := strings.TrimSpace(encodings[0])
+		switch {
+		case len(encodings) == 1 && strings.EqualFold(encoding, "gzip"):
+			gzipped = true
+		case len(encodings) == 1 && strings.EqualFold(encoding, "identity"):
+		default:
+			writeJSONError(w, http.StatusUnsupportedMediaType, "unsupported tar upload content encoding")
+			return
+		}
+	}
+	dest, err := resolvePath(queryPath, s.resolveBaseDir(u), u.HomeDir)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid path")
+		return
+	}
+	limits, err := s.cfg.TarExtractLimits.withDefaults()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "invalid tar extraction limits")
+		return
+	}
+	bodyLimit := limits.streamByteLimit()
+	if gzipped {
+		// Incompressible data can grow slightly under gzip framing.
+		bodyLimit += min(math.MaxInt64-bodyLimit, bodyLimit/100+(64<<10))
+	}
+	if r.ContentLength > bodyLimit {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "tar upload exceeds byte limit")
+		return
+	}
+	var src io.Reader = http.MaxBytesReader(w, r.Body, bodyLimit)
+	if gzipped {
+		gz, err := gzip.NewReader(src)
+		if err != nil {
+			writeTarUploadError(w, err)
+			return
+		}
+		defer gz.Close()
+		src = gz
+	}
+	if err := extractTarArchive(src, dest, limits, &u); err != nil {
+		writeTarUploadError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, []restFileEntry{{Path: dest, Name: filepath.Base(dest), Type: "directory"}})
+}
+
+func writeTarUploadError(w http.ResponseWriter, err error) {
+	var bodyTooLarge *http.MaxBytesError
+	switch {
+	case isDiskFullErr(err):
+		writeJSONError(w, http.StatusInsufficientStorage, "not enough disk space available")
+	case errors.Is(err, errTarLimit), errors.As(err, &bodyTooLarge):
+		writeJSONError(w, http.StatusRequestEntityTooLarge, err.Error())
+	default:
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+	}
 }
 
 type composeRequest struct {

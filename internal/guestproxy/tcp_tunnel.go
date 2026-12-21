@@ -65,24 +65,12 @@ type TCPTunnelRequest struct {
 
 var tcpTunnelVersionKey = http.CanonicalHeaderKey(HeaderTCPTunnelVersion)
 
-// A noncanonical map key cannot come from net/http. Treat it as present
-// but invalid, even alongside a valid key or a matching Host selector.
-func tcpTunnelHeader(h http.Header, canonical string) (string, bool) {
-	for key := range h {
-		if key != canonical && strings.EqualFold(key, canonical) {
-			return "", true
-		}
-	}
-	values, present := h[canonical]
-	return singleHeader(values), present
-}
-
 // IsTCPTunnelUpgrade identifies the protocol for dispatch, not authorization.
 func IsTCPTunnelUpgrade(r *http.Request) bool {
 	if r == nil || !connectionUpgrade(r.Header) {
 		return false
 	}
-	upgrade, _ := tcpTunnelHeader(r.Header, "Upgrade")
+	upgrade, _ := strictHeader(r.Header, "Upgrade")
 	return strings.EqualFold(upgrade, TCPTunnelUpgradeProtocol)
 }
 
@@ -106,15 +94,15 @@ func selectTCPTunnel(r *http.Request, policy TCPTunnelPolicy) (TCPTunnelRequest,
 	if r.ProtoMajor != 1 || r.ProtoMinor != 1 {
 		return TCPTunnelRequest{}, &Error{http.StatusUpgradeRequired, "sandbox TCP tunnels require HTTP/1.1"}
 	}
-	version, _ := tcpTunnelHeader(r.Header, tcpTunnelVersionKey)
+	version, _ := strictHeader(r.Header, tcpTunnelVersionKey)
 	if r.Method != http.MethodGet && r.Method != http.MethodPost || !IsTCPTunnelUpgrade(r) ||
 		version != TCPTunnelProtocolVersion || r.ContentLength > 0 || len(r.TransferEncoding) != 0 ||
 		r.ContentLength < 0 && r.Body != nil && r.Body != http.NoBody {
 		return TCPTunnelRequest{}, &Error{http.StatusForbidden, "invalid sandbox TCP upgrade"}
 	}
 
-	id, hasID := tcpTunnelHeader(r.Header, "E2b-Sandbox-Id")
-	portText, hasPort := tcpTunnelHeader(r.Header, "E2b-Sandbox-Port")
+	id, hasID := strictHeader(r.Header, "E2b-Sandbox-Id")
+	portText, hasPort := strictHeader(r.Header, "E2b-Sandbox-Port")
 	port := parseStrictPort(portText)
 	if hostPort, hostID, ok := ParseSandboxHost(r.Host, policy.SandboxDomain); ok {
 		if hasID && id != hostID {
@@ -127,7 +115,7 @@ func selectTCPTunnel(r *http.Request, policy TCPTunnelPolicy) (TCPTunnelRequest,
 			port = 0
 		}
 	}
-	token, _ := tcpTunnelHeader(r.Header, "X-Access-Token")
+	token, _ := strictHeader(r.Header, "X-Access-Token")
 	if !isValidIdentifier(id) || strings.TrimSpace(token) == "" ||
 		policy.SandboxID != "" && policy.SandboxID != id ||
 		policy.AccessToken != "" && !MatchToken(policy.AccessToken, token) {

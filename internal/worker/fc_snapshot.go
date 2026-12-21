@@ -263,6 +263,10 @@ func (f *Firecracker) Capture(ctx context.Context, i core.Instance, id string) (
 	if !identifier.MatchString(id) {
 		return "", &StartupError{cause: errors.New("invalid snapshot ID"), stage: "validation", cleanupComplete: true}
 	}
+	rawHooks, hooks, err := snapshotLifecycleHooks(i, tpl.manifest.LifecycleHooks)
+	if err != nil {
+		return "", &StartupError{cause: err, stage: "validation", cleanupComplete: true}
+	}
 	ctx, cancel := f.w.operation(ctx)
 	defer cancel()
 	var cacheClaim *DiskCacheClaim
@@ -298,6 +302,11 @@ func (f *Firecracker) Capture(ctx context.Context, i core.Instance, id string) (
 			}
 		}
 	}()
+	if len(hooks.BeforeSnapshot) != 0 {
+		if err = f.w.beforeSnapshot(ctx, i, hooks); err != nil {
+			return
+		}
+	}
 	// A dispatched freeze can take effect even if its acknowledgement is lost.
 	thawed := false
 	defer func() {
@@ -313,6 +322,11 @@ func (f *Firecracker) Capture(ctx context.Context, i core.Instance, id string) (
 	}()
 	if err = f.w.freeze(ctx, i); err != nil {
 		return
+	}
+	if len(hooks.AfterRestore) != 0 {
+		if err = f.w.stageRestoreHook(ctx, i, hooks); err != nil {
+			return
+		}
 	}
 	paused := false
 	defer func() {
@@ -344,7 +358,7 @@ func (f *Firecracker) Capture(ctx context.Context, i core.Instance, id string) (
 		return
 	}
 	thawed = true
-	if err = f.writeCaptureDescriptor(dir, i, nil); err != nil {
+	if err = f.publishCaptureDescriptor(dir, i, fcCheckpointDescriptor{LifecycleHooks: rawHooks}); err != nil {
 		return
 	}
 	if err = os.WriteFile(filepath.Join(dir, "complete"), []byte("1\n"), 0600); err != nil {

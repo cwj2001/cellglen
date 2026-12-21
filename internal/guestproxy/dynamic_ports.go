@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -18,6 +19,10 @@ import (
 
 const DefaultMaxSandboxHTTPPorts = 16
 
+// HTTPPortsMetadata optionally narrows a live execution's HTTP exposure. Its
+// value is a JSON array of guest ports; it never adds an execution mapping.
+const HTTPPortsMetadata = "cellglen.httpPorts"
+
 func validSandboxHTTPPort(port int) bool {
 	return port >= 1 && port <= 65535 && port != core.EnvdPort
 }
@@ -30,6 +35,10 @@ func NormalizeSandboxHTTPPorts(ports []int, maxPorts int) ([]int, error) {
 	if maxPorts == 0 {
 		maxPorts = DefaultMaxSandboxHTTPPorts
 	}
+	return normalizeSandboxHTTPPorts(slices.Clone(ports), maxPorts)
+}
+
+func normalizeSandboxHTTPPorts(ports []int, maxPorts int) ([]int, error) {
 	if len(ports) == 0 {
 		return nil, nil
 	}
@@ -38,13 +47,35 @@ func NormalizeSandboxHTTPPorts(ports []int, maxPorts int) ([]int, error) {
 			return nil, fmt.Errorf("invalid httpPorts entry %d: expected 1..65535 excluding envd (%d)", port, core.EnvdPort)
 		}
 	}
-	ports = slices.Clone(ports)
 	slices.Sort(ports)
 	ports = slices.Compact(ports)
 	if len(ports) > maxPorts {
 		return nil, fmt.Errorf("httpPorts exceeds the limit of %d distinct ports", maxPorts)
 	}
 	return ports, nil
+}
+
+func allowsSandboxHTTPPort(i *core.Instance, port int) bool {
+	raw, declared := i.Metadata[HTTPPortsMetadata]
+	if !declared {
+		return true
+	}
+	var ports []int
+	if json.Unmarshal([]byte(raw), &ports) != nil || ports == nil {
+		return false
+	}
+	ports, err := normalizeSandboxHTTPPorts(ports, DefaultMaxSandboxHTTPPorts)
+	if err != nil {
+		return false
+	}
+	allowed := false
+	for _, p := range ports {
+		if !i.HasGuestPort(p) {
+			return false
+		}
+		allowed = allowed || p == port
+	}
+	return allowed
 }
 
 var (

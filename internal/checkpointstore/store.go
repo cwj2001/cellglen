@@ -45,13 +45,19 @@ type manifest struct {
 	Runtime            RuntimeIdentity `json:"runtime"`
 }
 
+const objectKeyVersion = "v1/"
+
+func objectKeyPrefix(prefix string) (string, string) {
+	if prefix != "" {
+		return prefix, "/" + objectKeyVersion
+	}
+	return "", objectKeyVersion
+}
+
 func digest(data []byte) string { h := sha256.Sum256(data); return hex.EncodeToString(h[:]) }
 func (s *Store) key(kind, identity string) string {
-	key := "v1/" + kind + "/" + identity
-	if s.config.Prefix != "" {
-		return s.config.Prefix + "/" + key
-	}
-	return key
+	prefix, version := objectKeyPrefix(s.config.Prefix)
+	return prefix + version + kind + "/" + identity
 }
 
 // RangeClient returns the range client configured for this store.

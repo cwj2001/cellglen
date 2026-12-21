@@ -30,16 +30,18 @@ Build options:
   --out ABS_DIR          New template output directory; must not already contain template.json (required)
   --preset NAME          Built-in recipe preset: ` + templatePresetHelp + `
   --image IMAGE          Optional base Docker/OCI container image (passed as BASE_IMAGE build-arg; conflicts with --preset)
-  --with-s3fs            Compile and install s3fs-fuse inside the guest for S3 /dataset bindings (default: off)
+  --with-s3fs            Compile and install s3fs-fuse inside the guest (default: off; incompatible with browser)
   --helper ABS_FILE      Path to root-owned vmm-helper (default: /usr/local/bin/vmm-helper)
   --envd ABS_FILE        Path to native guest envd binary (auto-detected from bundled share/cellglen/envd or /opt/cellglen/envd if omitted)
-  --source ABS_DIR       Guest recipe directory containing Dockerfile and init.sh (auto-detected if omitted)
+  --source ABS_DIR       Guest recipe directory containing Dockerfile and init.sh (browser uses only init.sh; auto-detected if omitted)
   --rootfs ABS_FILE      Optional prebuilt ext4 rootfs image (skips container/mkfs build; captures VM snapshot only)
   --slot N               Unused temporary helper network slot 1..32767 (default: 1)
   --port N               Legacy option (0 or 1024..65535); no host port is used
-  --vcpus N              Template vCPUs 1..32 (default: 1)
-  --memory N             Template memory MiB 128..1048576 (default: 512; code-interpreter: 1024)
-  --disk-size-mib N      Raw rootfs device size MiB (default: 1024; code-interpreter: 2048)
+  --vcpus N              Template vCPUs 1..32 (default: 1; browser: 2)
+  --memory N             Template memory MiB 128..1048576 (default: 512; code-interpreter: 1024; browser: 4096)
+  --disk-size-mib N      Raw rootfs device size MiB (default: 1024; code-interpreter: 2048; browser: 4096)
+  --shm-mib N            Browser /dev/shm size MiB (default: 1024; 256 to half of memory)
+  --chromium-flag FLAG   Override browser's Chromium flags; repeat for each flag
   --volume-slots N       Writable persistent volume slots captured in the snapshot (default: 0; max: 8)
   --balloon              Capture a balloon device with OOM deflation and statistics enabled
   --group PATH           Optional leaf cgroup beneath helper cgroupRoot
@@ -54,6 +56,10 @@ type templatePreset struct {
 }
 
 func lookupTemplatePreset(name string) (templatePreset, error) {
+	// up builds the rootfs separately and then captures it with --rootfs.
+	if name == fctemplate.BrowserPresetName {
+		return templatePreset{}, hintErr("--preset browser requires cellglen template build")
+	}
 	p, ok := fctemplate.LookupPreset(name)
 	if !ok {
 		return templatePreset{}, hintErr("unknown --preset (supported: " + strings.Join(fctemplate.PresetNames(), ", ") + ")")
@@ -71,6 +77,7 @@ type templateBuildOptions struct {
 	out                 string
 	preset              string
 	image               string
+	browser             *fctemplate.BrowserPresetSpec
 	withS3FS            bool
 	withCodeInterpreter bool
 	helper              string
@@ -95,6 +102,8 @@ type templateBuildResult struct {
 	BaseImage        string                `json:"baseImage,omitempty"`
 	WithS3FS         bool                  `json:"withS3FS"`
 	CodeInterpreter  bool                  `json:"codeInterpreter,omitempty"`
+	ShmMiB           int                   `json:"shmMiB,omitempty"`
+	ChromiumFlags    []string              `json:"chromiumFlags,omitempty"`
 	VolumeSlots      int                   `json:"volumeSlots,omitempty"`
 	Balloon          bool                  `json:"balloon,omitempty"`
 	DryRun           bool                  `json:"dryRun"`
@@ -129,6 +138,16 @@ func parseTemplateBuildArgs(args []string) (templateBuildOptions, helpKind, erro
 	f.IntVar(&o.vcpus, "vcpus", 1, "")
 	f.IntVar(&o.memory, "memory", 512, "")
 	f.IntVar(&o.diskSizeMiB, "disk-size-mib", 1024, "")
+	var shmMiB int
+	var chromiumFlags []string
+	f.IntVar(&shmMiB, "shm-mib", 0, "")
+	f.Func("chromium-flag", "", func(value string) error {
+		if len(chromiumFlags) == 32 {
+			return errors.New("too many Chromium flags")
+		}
+		chromiumFlags = append(chromiumFlags, value)
+		return nil
+	})
 	f.IntVar(&o.volumeSlots, "volume-slots", 0, "")
 	f.BoolVar(&o.balloon, "balloon", false, "")
 	f.StringVar(&o.group, "group", "", "")
@@ -140,7 +159,7 @@ func parseTemplateBuildArgs(args []string) (templateBuildOptions, helpKind, erro
 	if f.NArg() != 0 {
 		return o, helpNone, hintErr("unexpected positional argument")
 	}
-	var idSet, presetSet, imageSet, memorySet, diskSet bool
+	var idSet, presetSet, imageSet, cpuSet, memorySet, diskSet, shmSet bool
 	f.Visit(func(fl *flag.Flag) {
 		switch fl.Name {
 		case "id":
@@ -149,16 +168,51 @@ func parseTemplateBuildArgs(args []string) (templateBuildOptions, helpKind, erro
 			presetSet = true
 		case "image":
 			imageSet = true
+		case "vcpus":
+			cpuSet = true
 		case "memory":
 			memorySet = true
 		case "disk-size-mib":
 			diskSet = true
+		case "shm-mib":
+			shmSet = true
 		}
 	})
 	if presetSet && imageSet {
 		return o, helpNone, hintErr("--preset and --image cannot be used together")
 	}
-	if presetSet {
+	if o.preset != fctemplate.BrowserPresetName && (shmSet || len(chromiumFlags) != 0) {
+		return o, helpNone, hintErr("--shm-mib and --chromium-flag require --preset browser")
+	}
+	if o.preset == fctemplate.BrowserPresetName {
+		if o.rootfs != "" || o.withS3FS {
+			return o, helpNone, hintErr("--preset browser cannot be used with --rootfs or --with-s3fs")
+		}
+		p := fctemplate.DefaultBrowserPreset()
+		if cpuSet {
+			p.VCPUs = o.vcpus
+		}
+		if memorySet {
+			p.MemoryMiB = o.memory
+		}
+		if diskSet {
+			p.DiskMiB = o.diskSizeMiB
+		}
+		if shmSet {
+			p.ShmMiB = shmMiB
+		}
+		if len(chromiumFlags) != 0 {
+			p.ChromiumFlags = chromiumFlags
+		}
+		if err := p.Validate(); err != nil {
+			return o, helpNone, hintErr(err.Error())
+		}
+		o.vcpus, o.memory, o.diskSizeMiB = p.VCPUs, p.MemoryMiB, p.DiskMiB
+		o.browser = &p
+		if !idSet {
+			o.id = p.DefaultID
+		}
+	} else if presetSet {
 		p, err := lookupTemplatePreset(o.preset)
 		if err != nil {
 			return o, helpNone, err
@@ -279,6 +333,10 @@ func writeTemplateBuildTable(out io.Writer, res templateBuildResult) error {
 	if res.CodeInterpreter {
 		fmt.Fprintln(&b, "  code-interpreter:  true")
 	}
+	if res.ShmMiB != 0 {
+		fmt.Fprintf(&b, "  /dev/shm:          %d MiB\n", res.ShmMiB)
+		fmt.Fprintf(&b, "  Chromium flags:    %s\n", strings.Join(res.ChromiumFlags, " "))
+	}
 	snippet, _ := json.MarshalIndent(res.WorkerTemplate, "  ", "  ")
 	fmt.Fprintf(&b, "\nAdd to worker.templates in sandboxd.json:\n  %s\n", string(snippet))
 	_, err := io.WriteString(out, b.String())
@@ -290,8 +348,8 @@ func isRegularExecutable(path string) bool {
 	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0
 }
 
-func hasRecipeFiles(dir string) bool {
-	for _, name := range []string{"Dockerfile", "init.sh"} {
+func hasRecipeFiles(dir string, names []string) bool {
+	for _, name := range names {
 		info, err := os.Stat(filepath.Join(dir, name))
 		if err != nil || !info.Mode().IsRegular() {
 			return false
@@ -300,14 +358,18 @@ func hasRecipeFiles(dir string) bool {
 	return true
 }
 
-func locateTemplateSource(explicit string) (string, error) {
-	return locateTemplateSourceForExe(explicit, "")
+func locateTemplateSourceForExe(explicit, exe string) (string, error) {
+	return locateTemplateRecipe(explicit, exe, false)
 }
 
-func locateTemplateSourceForExe(explicit, exe string) (string, error) {
+func locateTemplateRecipe(explicit, exe string, browser bool) (string, error) {
+	names := []string{"Dockerfile", "init.sh"}
+	if browser {
+		names = names[1:]
+	}
 	if explicit != "" {
-		if !hasRecipeFiles(explicit) {
-			return "", errors.New("template recipe directory missing Dockerfile or init.sh")
+		if !hasRecipeFiles(explicit, names) {
+			return "", errors.New("template recipe directory missing " + strings.Join(names, " or "))
 		}
 		return explicit, nil
 	}
@@ -324,7 +386,7 @@ func locateTemplateSourceForExe(explicit, exe string) (string, error) {
 	}
 	for _, c := range candidates {
 		clean := filepath.Clean(c)
-		if isCanonicalAbs(clean) && hasRecipeFiles(clean) {
+		if isCanonicalAbs(clean) && hasRecipeFiles(clean, names) {
 			return clean, nil
 		}
 	}
@@ -365,7 +427,7 @@ func executeTemplateBuild(ctx context.Context, opts templateBuildOptions, mode s
 	var sourceDir string
 	if opts.rootfs == "" {
 		var err error
-		sourceDir, err = locateTemplateSource(opts.source)
+		sourceDir, err = locateTemplateRecipe(opts.source, "", opts.browser != nil)
 		if err != nil {
 			return res, "template_source_not_found", 2
 		}
@@ -381,6 +443,7 @@ func executeTemplateBuild(ctx context.Context, opts templateBuildOptions, mode s
 		Source:              sourceDir,
 		Rootfs:              opts.rootfs,
 		BaseImage:           opts.image,
+		Browser:             opts.browser,
 		WithS3FS:            opts.withS3FS,
 		WithCodeInterpreter: opts.withCodeInterpreter,
 		Slot:                opts.slot,
@@ -417,6 +480,9 @@ func executeTemplateBuild(ctx context.Context, opts templateBuildOptions, mode s
 		SourceDir:       sourceDir,
 		EnvdBinary:      envdPath,
 		WorkerTemplate:  workerEntry,
+	}
+	if p := opts.browser; p != nil {
+		res.BaseImage, res.ShmMiB, res.ChromiumFlags = p.BaseImage, p.ShmMiB, p.ChromiumFlags
 	}
 	if opts.dryRun {
 		return res, "", 0

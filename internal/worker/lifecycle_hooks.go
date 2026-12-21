@@ -2,15 +2,20 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/fctemplate"
 )
 
 // LifecycleStage identifies when a guest hook runs.
@@ -98,6 +103,68 @@ func validateLifecycleHookArgv(argv []string) error {
 		}
 	}
 	return nil
+}
+
+// The instance may provide snapshot-specific policy, but may not silently
+// replace a template's commands. No parsing or guest call on the normal path.
+func snapshotLifecycleHooks(i core.Instance, raw fctemplate.LifecycleHooksJSON) (fctemplate.LifecycleHooksJSON, TemplateLifecycleHooks, error) {
+	if value, ok := i.Metadata["cellglen.lifecycleHooks"]; ok {
+		if raw != "" || len(value) > 60<<10 || json.Unmarshal([]byte(value), &raw) != nil {
+			return "", TemplateLifecycleHooks{}, errors.New("invalid or conflicting snapshot lifecycle hooks")
+		}
+	}
+	hooks, err := parseLifecycleHooks(raw)
+	return raw, hooks, err
+}
+
+func parseLifecycleHooks(raw fctemplate.LifecycleHooksJSON) (TemplateLifecycleHooks, error) {
+	if raw == "" {
+		return TemplateLifecycleHooks{}, nil
+	}
+	var wire struct {
+		BeforeSnapshot []string `json:"beforeSnapshot"`
+		AfterRestore   []string `json:"afterRestore"`
+		TimeoutMs      int64    `json:"timeoutMs"`
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if len(raw) > 60<<10 || dec.Decode(&wire) != nil || wire.TimeoutMs < 0 || wire.TimeoutMs > MaxLifecycleHookTimeout.Milliseconds() {
+		return TemplateLifecycleHooks{}, errors.New("invalid snapshot lifecycle hooks")
+	}
+	h := TemplateLifecycleHooks{BeforeSnapshot: wire.BeforeSnapshot, AfterRestore: wire.AfterRestore, Timeout: time.Duration(wire.TimeoutMs) * time.Millisecond}
+	return h, h.Validate()
+}
+
+// Run via the authenticated guest, never the worker host or a shell string.
+// Keep the wire response bounded independently of the guest's output limits.
+func (w *Worker) beforeSnapshot(ctx context.Context, i core.Instance, hooks TemplateLifecycleHooks) error {
+	exec := func(ctx context.Context, argv []string, stdout, stderr io.Writer) (int, error) {
+		body := map[string]any{
+			"process":        map[string]any{"cmd": argv[0], "args": argv[1:]},
+			"timeoutMs":      hooks.EffectiveTimeout().Milliseconds(),
+			"maxStdoutBytes": MaxLifecycleHookOutput, "maxStderrBytes": MaxLifecycleHookOutput,
+		}
+		resp, err := w.expectResponse(ctx, i, http.MethodPost, "/exec", i.AccessToken, body, http.StatusOK)
+		if err != nil {
+			return -1, err
+		}
+		var result struct {
+			ExitCode       *int `json:"exitCode"`
+			TimedOut       bool `json:"timedOut"`
+			Stdout, Stderr []byte
+		}
+		if json.Unmarshal(resp.body, &result) != nil || result.ExitCode == nil {
+			return -1, errors.New("invalid guest hook result")
+		}
+		_, _ = stdout.Write(result.Stdout)
+		_, _ = stderr.Write(result.Stderr)
+		if result.TimedOut {
+			return -1, context.DeadlineExceeded
+		}
+		return *result.ExitCode, nil
+	}
+	_, err := RunLifecycleHook(ctx, exec, LifecycleStageBeforeSnapshot, hooks)
+	return err
 }
 
 // LifecycleExecFunc executes argv directly, honoring cancellation and finishing all writes before return.

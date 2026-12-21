@@ -229,6 +229,55 @@ func TestFirecrackerBuilderPinsSharedBase(t *testing.T) {
 	}
 }
 
+func TestBrowserBuildRecipeFromOnlineSpec(t *testing.T) {
+	spec, err := ValidateSpec(BuildSpec{
+		TemplateID: "web", Preset: "browser", CPUCount: 3, MemoryMB: 2048, DiskSizeMB: 3072,
+		ShmMiB: 512, ChromiumFlags: []string{"--headless=new", "--window-size=1280,720"},
+		StartCmd: "/app", ReadyCmd: "/health",
+	}, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := buildOptions(BuildRequest{Spec: spec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fctemplate.ValidateBuildOptions(o); err != nil {
+		t.Fatal(err)
+	}
+	if o.Browser == nil || o.VCPUs != 3 || o.Memory != 2048 || o.DiskMiB != 3072 ||
+		o.StartCmd != "/app" || o.ReadyCmd != "/health" {
+		t.Fatalf("browser profile or application command lost: %+v", o)
+	}
+	recipe, err := fctemplate.BrowserPresetDockerfile(*o.Browser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"FROM debian:bookworm-slim\n", "chromium chromium-sandbox", "CELLGLEN_SHM_MIB=512",
+		`CELLGLEN_CHROMIUM_FLAGS="--headless=new --window-size=1280,720"`,
+	} {
+		if !strings.Contains(recipe, want) {
+			t.Errorf("online browser recipe missing %q:\n%s", want, recipe)
+		}
+	}
+}
+
+func TestOnlineStockPresetBuildOptions(t *testing.T) {
+	spec, err := ValidateSpec(BuildSpec{TemplateID: "notebook", Preset: "code-interpreter", WithS3FS: true}, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := buildOptions(BuildRequest{Spec: spec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.Browser != nil || o.DockerfileContent != "" || o.BaseImage != "python:3.12-slim" ||
+		!o.WithCodeInterpreter || !o.WithS3FS || o.VCPUs != 1 || o.Memory != 1024 || o.DiskMiB != 2048 {
+		t.Fatalf("stock recipe options = %+v", o)
+	}
+}
+
 func TestFakeBuilderDeterministicArtifactsAndLaunchManifest(t *testing.T) {
 	builder := FakeBuilder{
 		FirecrackerSHA256: strings.Repeat("a", 64),
