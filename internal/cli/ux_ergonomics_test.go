@@ -103,7 +103,7 @@ func TestKubectlStyleHelpAndAdvancedHelp(t *testing.T) {
 		{[]string{"host", "--help-advanced"}, "--sudoers-file"},
 		{[]string{"node", "--help-advanced"}, "--incarnation"},
 		{[]string{"node", "register", "--help-advanced"}, "--address HTTPS_ORIGIN --identity CN"},
-		{[]string{"node", "label", "--help-advanced"}, "--revision N --label KEY=VALUE"},
+		{[]string{"node", "label", "--help-advanced"}, "--revision N (--label KEY=VALUE ... | --clear)"},
 		{[]string{"sandbox", "--help-advanced"}, "create-intent"},
 		{[]string{"sandbox", "batch", "--help-advanced"}, "--file FILE|-"},
 		{[]string{"sandbox", "fork-step", "--help-advanced"}, "--seed S --fixed-clock UNIX"},

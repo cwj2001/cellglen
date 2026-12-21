@@ -1136,6 +1136,29 @@ func executeGatewayDoctor(dir, cfgPath, unitName string, env doctorEnv) doctorRe
 	}
 	add(tlsChk)
 
+	if cfg.NodeRegistry != nil && cfg.NodeRegistry.Enabled {
+		readPG := env.readPostgresConfig
+		if readPG == nil {
+			readPG = func(path, policy string) error {
+				_, err := store.ReadPostgresConfigWithPolicy(path, policy)
+				return err
+			}
+		}
+		check := doctorCheck{Name: "postgres_dsn_file", Status: "pass", Required: true, Detail: "node registry DSN file valid (URI/TLS policy checked offline)"}
+		if err := readPG(cfg.PostgresDSNFile, cfg.PostgresTLSPolicy); err != nil {
+			check.Status, check.Detail = "fail", err.Error()
+			check.Fix = "Store a valid PostgreSQL URI matching postgresTlsPolicy=" + cfg.PostgresTLSPolicy + " in the private postgresDsnFile"
+		}
+		add(check)
+		if cfg.PostgresTLSPolicy == store.PostgresTLSInsecure {
+			add(doctorCheck{
+				Name:   "postgres_tls_policy",
+				Status: "warn",
+				Detail: "postgresTlsPolicy is set to insecure (for temporary LAN testing only)",
+				Fix:    "Use strict (default) or verify-ca with PostgreSQL TLS certificates",
+			})
+		}
+	}
 	var pending []string
 	for _, n := range cfg.Nodes {
 		if strings.HasPrefix(n.Incarnation, "pending-") {
@@ -1151,7 +1174,11 @@ func executeGatewayDoctor(dir, cfgPath, unitName string, env doctorEnv) doctorRe
 			Fix:      "After worker nodes are registered, get incarnations via 'cellglen node list' and regenerate gateway-bundle with --node-incarnation <id>=<incarnation>",
 		})
 	} else {
-		add(doctorCheck{Name: "gateway_nodes", Status: "pass", Required: true, Detail: fmt.Sprintf("%d pinned node incarnation(s) configured", len(cfg.Nodes))})
+		detail := fmt.Sprintf("%d pinned node incarnation(s) configured", len(cfg.Nodes))
+		if cfg.NodeRegistry != nil && cfg.NodeRegistry.Enabled {
+			detail += "; dynamic registry entries are not checked offline"
+		}
+		add(doctorCheck{Name: "gateway_nodes", Status: "pass", Required: true, Detail: detail})
 	}
 
 	add(checkDoctorRoleBinary("gateway_binary", "cellglen", "/usr/local/bin/cellglen", env))

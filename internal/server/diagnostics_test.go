@@ -95,6 +95,26 @@ func diagnosticHTTP(t *testing.T, f *controllerHTTPFixture, path, key string, wa
 	return raw, response.Header
 }
 
+func TestREDUsesEmbeddedNodeObservations(t *testing.T) {
+	f, _ := autoPauseHTTPFixture(t, false)
+	const path = "/v1/diagnostics/red/metrics"
+	before, _ := diagnosticHTTP(t, f, path, f.key, 200)
+	if strings.Contains(string(before), "sandbox_shared_chunk_cache_hit_ratio") {
+		t.Fatal("an empty cache has no observed hit ratio")
+	}
+	agent := f.app.router.nodes()[0].service.(*nodeagent.Agent)
+	m := agent.REDMetrics()
+	m.SetSharedChunkCacheHitRatio(0.75)
+	m.AddTieredDemotions(3)
+	after, _ := diagnosticHTTP(t, f, path, f.key, 200)
+	text := string(after)
+	if !strings.Contains(text, "sandbox_shared_chunk_cache_hit_ratio 0.75\n") ||
+		!strings.Contains(text, "sandbox_tiered_demotions_total 3\n") ||
+		strings.Count(text, `sandbox_operation_duration_seconds_count{operation="create"}`) != 1 {
+		t.Fatal("scrape lost node observations or duplicated controller operations")
+	}
+}
+
 func TestDiagnosticHTTPRealNodePaginationOwnerAndSecretRedaction(t *testing.T) {
 	f := newControllerHTTPFixtureWithCapacity(t, nil, 2, 3)
 	const canary = "PRIVATE_HTTP_DIAGNOSTIC_CANARY"

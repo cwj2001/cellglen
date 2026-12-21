@@ -6,8 +6,6 @@ import (
 	"errors"
 	"math"
 	"net/http"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 )
@@ -182,9 +180,9 @@ func (g *AIMDWriteGuard) AcquirePriority(ctx context.Context, priority WritePrio
 }
 
 func (g *AIMDWriteGuard) finishWrite(batch bool, admittedEpoch uint64, rtt time.Duration, err error) {
-	canceled := errors.Is(err, context.Canceled)
+	neutral := err == errWriteRefused || errors.Is(err, context.Canceled)
 	congested := rtt > g.cfg.TargetRTT
-	if !congested && err != nil && !canceled {
+	if !congested && err != nil && !neutral {
 		congested = g.cfg.IsCongestionError == nil || g.cfg.IsCongestionError(err)
 	}
 
@@ -198,7 +196,7 @@ func (g *AIMDWriteGuard) finishWrite(batch bool, admittedEpoch uint64, rtt time.
 		m.InFlightInteractive--
 	}
 	m.LastRTT = rtt
-	if canceled {
+	if neutral {
 		return
 	}
 	if congested {
@@ -242,37 +240,7 @@ func (g *AIMDWriteGuard) ExecutePriority(ctx context.Context, priority WritePrio
 }
 
 func (g *AIMDWriteGuard) WrapWriteHandler(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
-		default:
-			next(w, r)
-			return
-		}
-		priority := WritePriorityFromContext(r.Context())
-		if strings.EqualFold(r.Header.Get("X-Write-Priority"), "batch") {
-			priority = PriorityBatch
-		}
-		release, err := g.AcquirePriority(r.Context(), priority)
-		if err != nil {
-			var shed *WriteCapacityExceededError
-			if !errors.As(err, &shed) {
-				reject(w, http.StatusRequestTimeout, err.Error())
-				return
-			}
-			seconds := shed.RetryAfterSeconds()
-			w.Header().Set("Retry-After", strconv.Itoa(seconds))
-			writeJSON(w, shed.HTTPStatus(), map[string]any{
-				"code":              shed.HTTPStatus(),
-				"message":           shed.Message,
-				"reason":            string(shed.Reason),
-				"retryAfterSeconds": seconds,
-			})
-			return
-		}
-		defer func() { release(-1, r.Context().Err()) }()
-		next(w, r)
-	}
+	return g.wrapWriteHandler(next, nil)
 }
 
 func (g *AIMDWriteGuard) Middleware(next http.Handler) http.Handler {

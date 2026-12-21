@@ -15,6 +15,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/observability"
 )
 
 // Each request (or batch item) owns its proxy. Operations must use the exact
@@ -50,7 +51,7 @@ func (s *sandboxGateway) registerRewindRoutes(mux *http.ServeMux) {
 		})
 	}
 	registerRewindHandlers(mux, wrap((*RewindAPI).CreateStepCheckpoint), wrap((*RewindAPI).ListStepCheckpoints), wrap((*RewindAPI).RewindSandbox))
-	mux.HandleFunc("POST /v2/sandboxes/{id}/checkpoints/step/fork", s.api(s.forkStep))
+	mux.HandleFunc("POST /v2/sandboxes/{id}/checkpoints/step/fork", s.sandboxWriteAPI(observability.OpCreate, s.forkStep))
 }
 
 func (p *rewindProxy) AuthorizeSandbox(r *http.Request, id string) (nodeagent.SandboxIdentity, error) {
@@ -180,10 +181,10 @@ func (s *sandboxGateway) closeRewindTransports() {
 
 // The command client exposes neither an arbitrary HTTP method nor its private
 // transport. Use the same pinned mTLS role and execution headers, no redirects.
-func (p *rewindProxy) call(ctx context.Context, id, action string, body any, want int, out any) error {
+func (p *rewindProxy) call(ctx context.Context, id, action string, body any, want int, out any) (int, error) {
 	e, err := p.gateway.rewindTransport(p.node)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	owner, cfg := e.owner, &p.gateway.cfg
 	method := http.MethodGet
@@ -192,7 +193,7 @@ func (p *rewindProxy) call(ctx context.Context, id, action string, body any, wan
 		method = http.MethodPost
 		data, err := json.Marshal(body)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		reader = bytes.NewReader(data)
 	}
@@ -201,7 +202,7 @@ func (p *rewindProxy) call(ctx context.Context, id, action string, body any, wan
 	endpoint := strings.TrimSuffix(e.address, "/") + "/v1/sandboxes/" + id + "/" + action
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	req.Header.Set(nodeagent.HeaderClusterID, cfg.ClusterID)
 	req.Header.Set(nodeagent.HeaderNodeID, owner.NodeID)
@@ -211,11 +212,11 @@ func (p *rewindProxy) call(ctx context.Context, id, action string, body any, wan
 		req.Header.Set("Content-Type", "application/json")
 	}
 	if e.routeCtx != nil && e.routeCtx.Err() != nil {
-		return nodeagent.ErrRewindBackendUnavailable
+		return 0, nodeagent.ErrRewindBackendUnavailable
 	}
 	resp, err := e.transport.RoundTrip(req)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
@@ -223,9 +224,9 @@ func (p *rewindProxy) call(ctx context.Context, id, action string, body any, wan
 	}()
 	switch resp.StatusCode {
 	case 400:
-		return nodeagent.ErrInvalidStepName
+		return 0, nodeagent.ErrInvalidStepName
 	case 404:
-		return nodeagent.ErrStepNotFound
+		return 0, nodeagent.ErrStepNotFound
 	case 409:
 		var problem struct {
 			Error string `json:"error"`
@@ -234,20 +235,24 @@ func (p *rewindProxy) call(ctx context.Context, id, action string, body any, wan
 		if err == nil && len(data) <= rewindBodyLimit && json.Unmarshal(data, &problem) == nil {
 			switch problem.Error {
 			case "rewind_volumes_attached":
-				return nodeagent.ErrRewindVolumesAttached
+				return 0, nodeagent.ErrRewindVolumesAttached
 			case "fork_rolled_back":
-				return nodeagent.ErrForkRolledBack
+				return 0, nodeagent.ErrForkRolledBack
 			}
 		}
-		return nodeagent.ErrStepExists
-	case want:
+		return 0, nodeagent.ErrStepExists
+	case want, http.StatusInternalServerError:
+		// A failed step rollback can still return live sandbox identities.
+		if resp.StatusCode != want && action != "checkpoints/step/fork" {
+			break
+		}
 		limited := &io.LimitedReader{R: resp.Body, N: (2 << 20) + 1}
 		dec := json.NewDecoder(limited)
 		if dec.Decode(out) == nil && dec.Decode(new(any)) == io.EOF && limited.N > 0 {
-			return nil
+			return resp.StatusCode, nil
 		}
 	}
-	return nodeagent.ErrRewindBackendUnavailable
+	return 0, nodeagent.ErrRewindBackendUnavailable
 }
 
 func (step rewindCheckpointResponse) checkpoint() nodeagent.StepCheckpoint {
@@ -264,7 +269,7 @@ func (p *rewindProxy) CaptureStep(ctx context.Context, req nodeagent.CaptureStep
 	}
 	var step rewindCheckpointResponse
 	body := map[string]any{"step": req.Step, "overwrite": req.Overwrite}
-	if err := p.call(ctx, req.Identity.SandboxID, "checkpoints/step", body, 201, &step); err != nil {
+	if _, err := p.call(ctx, req.Identity.SandboxID, "checkpoints/step", body, 201, &step); err != nil {
 		return nodeagent.StepCheckpoint{}, err
 	}
 	if step.SandboxID != req.Identity.SandboxID || step.Name != req.Step {
@@ -282,7 +287,7 @@ func (p *rewindProxy) ListStepsWithGeneration(id string) ([]nodeagent.StepCheckp
 		Generation uint64
 		Steps      []rewindCheckpointResponse
 	}
-	if err := p.call(p.ctx, id, "checkpoints/steps", nil, 200, &result); err != nil {
+	if _, err := p.call(p.ctx, id, "checkpoints/steps", nil, 200, &result); err != nil {
 		return nil, 0, err
 	}
 	if result.SandboxID != id {
@@ -309,7 +314,7 @@ func (p *rewindProxy) Rewind(ctx context.Context, req nodeagent.RewindRequest) (
 		SandboxID string
 		nodeagent.RewindResult
 	}
-	if err := p.call(ctx, req.Identity.SandboxID, "rewind", map[string]string{"step": req.Step}, 200, &result); err != nil {
+	if _, err := p.call(ctx, req.Identity.SandboxID, "rewind", map[string]string{"step": req.Step}, 200, &result); err != nil {
 		return nodeagent.RewindResult{}, err
 	}
 	if result.SandboxID != req.Identity.SandboxID || result.Step != req.Step || !result.IdentityPreserved {

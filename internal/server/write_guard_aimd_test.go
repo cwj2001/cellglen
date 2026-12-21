@@ -238,6 +238,26 @@ func TestAIMDWriteGuardHTTPAndExecute(t *testing.T) {
 	}
 }
 
+func TestAIMDHTTPFailureFeedback(t *testing.T) {
+	now := time.Unix(100, 0)
+	g := newTestAIMDWriteGuard(t, AIMDWriteGuardConfig{Now: func() time.Time { return now }})
+	for _, status := range []int{503, 501, 500, 504} {
+		before := g.Snapshot()
+		h := g.WrapWriteHandler(func(w http.ResponseWriter, _ *http.Request) {
+			if status == 503 || status == 501 {
+				now = now.Add(time.Second) // Even a slow placement refusal is not a store write.
+			}
+			w.WriteHeader(status)
+		})
+		w := httptest.NewRecorder()
+		h(w, httptest.NewRequest("POST", "/", nil))
+		after := g.Snapshot()
+		if w.Code != status || (after.CWND < before.CWND) != (status == 500 || status == 504) || after.InFlight != 0 {
+			t.Fatalf("HTTP %d: before=%+v after=%+v", status, before, after)
+		}
+	}
+}
+
 func TestAIMDWriteGuardConcurrent(t *testing.T) {
 	const workers = 64
 	g := newTestAIMDWriteGuard(t, AIMDWriteGuardConfig{InitialLimit: 8, Beta: 0.5})

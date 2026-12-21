@@ -196,12 +196,17 @@ func TestIdempotencyPostgresFinishError(t *testing.T) {
 			r := httptest.NewRequestWithContext(t.Context(), "POST", "/sandboxes", strings.NewReader(tc.body))
 			r.Header.Set("Idempotency-Key", "finish")
 			w := httptest.NewRecorder()
-			s.managementInput(s.withCreateIdempotency(func(w http.ResponseWriter, r *http.Request) {
+			g := newTestAIMDWriteGuard(t, AIMDWriteGuardConfig{TargetRTT: time.Hour})
+			handler := s.withCreateIdempotency(func(w http.ResponseWriter, r *http.Request) {
 				s.create(w, r)
 				if err := s.idempotency.pg.Close(); err != nil {
 					t.Fatal(err)
 				}
-			}))(w, r)
+			})
+			s.managementInput(g.WrapWriteHandler(handler))(w, r)
+			if g.Snapshot().Decreases != 1 {
+				t.Fatal("store failure hidden by the public create status")
+			}
 			if w.Code != tc.want {
 				t.Fatalf("finish failure: status=%d want=%d", w.Code, tc.want)
 			}

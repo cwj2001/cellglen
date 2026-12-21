@@ -31,7 +31,7 @@ func TestServerLifecycleEventsAndRED(t *testing.T) {
 	n := nodes[0]
 	n.service = &e2bCompatMockService{owner: n.info.Owner, instances: make(map[string]core.Instance)}
 	backend := &sandboxEventBackend{}
-	guard, err := newControllerWriteGuard(WriteGuardConfig{Burst: 3, Now: func() time.Time { return time.Unix(1, 0) }})
+	guard, err := newControllerWriteGuard(WriteGuardConfig{Burst: 4, Now: func() time.Time { return time.Unix(1, 0) }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,6 +79,11 @@ func TestServerLifecycleEventsAndRED(t *testing.T) {
 	if got := header.Get("Content-Type"); got != "text/plain; version=0.0.4; charset=utf-8" {
 		t.Fatalf("content type: %s", got)
 	}
+	for _, name := range []string{"sandbox_shared_chunk_cache_hit_ratio", "sandbox_balloon_", "sandbox_tiered_demotions_total", "sandbox_psi_memory_some_avg10"} {
+		if strings.Contains(string(body), name) {
+			t.Errorf("reported %s without a node observation", name)
+		}
+	}
 	for _, line := range []string{
 		`sandbox_operation_duration_seconds_count{operation="create"} 4`,
 		`sandbox_operation_errors_total{operation="create"} 3`,
@@ -104,6 +109,55 @@ func TestServerLifecycleEventsAndRED(t *testing.T) {
 	for _, event := range backend.events {
 		if event.SandboxID != result.SandboxID || event.NodeID != n.config.ID || event.Time.IsZero() {
 			t.Fatalf("wrong lifecycle identity: %+v", event)
+		}
+	}
+}
+
+func TestForkAndRestoreWriteAdmission(t *testing.T) {
+	s, svc := keyedCreateServer(t)
+	svc.snapshots = make(map[string]core.Snapshot)
+	id := requireKeyedCreate(t, keyedCreate(t.Context(), s, "/sandboxes", "source", `{}`))
+	g := newTestAIMDWriteGuard(t, AIMDWriteGuardConfig{MinLimit: 1, MaxLimit: 1})
+	s.writeGuard = aimdAdmission{g}
+	backend := &sandboxEventBackend{}
+	s.eventSink = observability.NewAsyncEventSink(backend, observability.AsyncSinkOptions{})
+	t.Cleanup(func() { s.closeEventSink() })
+	srv := httptest.NewServer(s.routes())
+	defer srv.Close()
+	fork := "/sandboxes/" + id + "/fork"
+	release := acquireAIMDWrite(t, g)
+	for _, path := range []string{fork, "/v2/sandboxes/" + id + "/checkpoints/step/fork", "/v1/snapshots/snap/restore", "/v1/checkpoints/cp/restore"} {
+		resp, data := doE2BReq(t, srv, "test-key", "POST", path, `{}`)
+		if resp.StatusCode != 503 || !strings.Contains(string(data), `"reason":"concurrency"`) {
+			t.Fatalf("unguarded %s: %d %s", path, resp.StatusCode, data)
+		}
+	}
+	release(0, nil)
+	resp, data := doE2BReq(t, srv, "test-key", "POST", fork, `{"count":2}`)
+	var results []struct{ Sandbox struct{ SandboxID string } }
+	if resp.StatusCode != 201 || json.Unmarshal(data, &results) != nil || len(results) != 2 {
+		t.Fatalf("fork failed: %d", resp.StatusCode)
+	}
+	if err := s.closeEventSink(); err != nil {
+		t.Fatal(err)
+	}
+	if len(backend.events) != 2 {
+		t.Fatalf("got %d fork events", len(backend.events))
+	}
+	for i, event := range backend.events {
+		if event.Type != observability.EventSandboxCreated || event.SandboxID == "" || event.SandboxID != results[i].Sandbox.SandboxID || event.NodeID != svc.owner.NodeID || event.TemplateID != "base" {
+			t.Fatalf("wrong fork event: %+v", event)
+		}
+	}
+	_, data = doE2BReq(t, srv, "test-key", "GET", "/v1/diagnostics/red/metrics", "")
+	for _, line := range []string{
+		`sandbox_operation_duration_seconds_count{operation="create"} 4`,
+		`sandbox_operation_errors_total{operation="create"} 2`,
+		`sandbox_operation_errors_total{operation="restore"} 2`,
+		`sandbox_admission_rejections_total{reason="write_guard"} 4`,
+	} {
+		if !strings.Contains(string(data), line+"\n") {
+			t.Errorf("missing metric: %s", line)
 		}
 	}
 }

@@ -3,16 +3,29 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/buildinfo"
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/datagateway"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/server"
+	"github.com/cwj2001/cellglen/internal/store"
+	"github.com/cwj2001/cellglen/internal/testpg"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
@@ -150,6 +163,246 @@ func TestServeNodeAgentPreservesWrappedStartupCauses(t *testing.T) {
 	err = serveNodeAgentConfig(context.Background(), writePrivateNodeServeConfig(t, dir, "broker-node.json", brokerCfg))
 	if err == nil || !strings.HasPrefix(err.Error(), "cannot initialize native execution engine: ") {
 		t.Fatalf("expected broker node config to pass nodeagent.Load and reach engine init, got: %v", err)
+	}
+}
+
+func gatewayServeFixture(t *testing.T) (datagateway.Config, *x509.CertPool, func(string, x509.ExtKeyUsage) nodeagent.TLSFiles) {
+	t.Helper()
+	dir := t.TempDir()
+	ca, key, caPEM, _, err := generateCA("gateway-test-ca", "cellglen", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPath := filepath.Join(dir, "ca.crt")
+	if err := os.WriteFile(caPath, caPEM, 0600); err != nil {
+		t.Fatal(err)
+	}
+	issue := func(id string, usage x509.ExtKeyUsage) nodeagent.TLSFiles {
+		t.Helper()
+		certPEM, keyPEM, err := issueCert(ca, key, id, "cellglen", []x509.ExtKeyUsage{usage}, nil, []net.IP{net.IPv4(127, 0, 0, 1)}, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := nodeagent.TLSFiles{CAFile: caPath, CertFile: filepath.Join(dir, id+".crt"), KeyFile: filepath.Join(dir, id+".key")}
+		if err := os.WriteFile(f.CertFile, certPEM, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f.KeyFile, keyPEM, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	public := issue("public", x509.ExtKeyUsageServerAuth)
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	return datagateway.Config{
+		Listen: "127.0.0.1:0", ClusterID: "cluster", GatewayIdentity: "gateway",
+		TLS:          issue("gateway", x509.ExtKeyUsageClientAuth),
+		PublicTLS:    datagateway.PublicTLS{CertFile: public.CertFile, KeyFile: public.KeyFile},
+		NodeRegistry: &datagateway.NodeRegistryConfig{Enabled: true, PollIntervalSeconds: 1},
+	}, roots, issue
+}
+
+func writeGatewayServeConfig(t *testing.T, dir string, cfg datagateway.Config) string {
+	t.Helper()
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "gateway.json")
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+type gatewayLogWriter func([]byte) (int, error)
+
+func (f gatewayLogWriter) Write(p []byte) (int, error) { return f(p) }
+
+func TestServeGatewayPostgresRegistryHotRefresh(t *testing.T) {
+	pg := testpg.New(t)
+	cfg, roots, issue := gatewayServeFixture(t)
+	cfg.PostgresDSNFile, cfg.PostgresSchema = pg.DSNFile, pg.Schema
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	registry, err := server.OpenPostgresNodeRegistry(ctx, pg.DSNFile, pg.Schema, store.PostgresTLSStrict, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer registry.Close()
+	registry.ClusterID = cfg.ClusterID
+	gatewayIdentity := cfg.GatewayIdentity
+	makeNode := func(id string) (server.RegisteredNode, string) {
+		t.Helper()
+		const incarnation = "persisted-incarnation"
+		row := server.RegisteredNode{NodeID: id, Identity: id, Incarnation: incarnation}
+		sandboxID, err := core.ExecutionIDForOperation(core.ExecutionRouteTag(id, incarnation, cfg.ClusterID), false, "gateway-test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		relay := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if len(r.TLS.VerifiedChains) == 0 || r.TLS.PeerCertificates[0].Subject.CommonName != gatewayIdentity ||
+				r.URL.Path != "/v1/executions/"+sandboxID+"/health" || r.Header.Get(nodeagent.HeaderNodeID) != id ||
+				r.Header.Get(nodeagent.HeaderIncarnation) != incarnation {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		relay.TLS, err = nodeagent.ServerTLS(issue(row.Identity, x509.ExtKeyUsageServerAuth))
+		if err != nil {
+			t.Fatal(err)
+		}
+		relay.TLS.ClientAuth = tls.RequireAndVerifyClientCert
+		relay.StartTLS()
+		t.Cleanup(relay.Close)
+		row.Address = relay.URL
+		return row, sandboxID
+	}
+
+	static, staticID := makeNode("static")
+	dynamic, dynamicID := makeNode("dynamic")
+	registered, err := registry.RegisterNode(ctx, dynamic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conflicting := cfg
+	conflicting.Nodes = []datagateway.Node{dynamic.GatewayNode()}
+	conflictingPath := writeGatewayServeConfig(t, t.TempDir(), conflicting)
+	if err := serveGateway(ctx, []string{"--config", conflictingPath}, io.Discard, slog.New(slog.DiscardHandler)); err == nil || !strings.Contains(err.Error(), "initial node directory") {
+		t.Fatalf("startup did not reject a static/registry collision: %v", err)
+	}
+	cfg.Nodes = []datagateway.Node{static.GatewayNode()}
+	path := writeGatewayServeConfig(t, t.TempDir(), cfg)
+	ready := make(chan string, 1)
+	logger := slog.New(slog.NewJSONHandler(gatewayLogWriter(func(p []byte) (int, error) {
+		var event struct {
+			Msg     string `json:"msg"`
+			Address string `json:"address"`
+		}
+		if err := json.Unmarshal(p, &event); err == nil && event.Msg == "gateway listening" {
+			ready <- event.Address
+		}
+		return len(p), nil
+	}), nil))
+	done := make(chan struct{})
+	var serveErr error
+	go func() {
+		defer close(done)
+		serveErr = serveGateway(ctx, []string{"--config", path}, io.Discard, logger)
+	}()
+	// Join before registered t.Cleanup calls close the relays or drop the schema.
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+			if serveErr != nil {
+				t.Errorf("gateway shutdown: %v", serveErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("gateway did not stop")
+		}
+	}()
+	var address string
+	select {
+	case address = <-ready:
+	case <-done:
+		t.Fatalf("gateway stopped before listening: %v", serveErr)
+	case <-ctx.Done():
+		t.Fatal("gateway did not start")
+	}
+
+	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 2 * time.Second}
+	get := func(id string) int {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+address+"/health", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("E2b-Sandbox-Id", id)
+		req.Header.Set("E2b-Sandbox-Port", "49983")
+		req.Header.Set("X-Access-Token", strings.Repeat("t", 48))
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	for _, id := range []string{staticID, dynamicID} {
+		if got := get(id); got != http.StatusNoContent {
+			t.Fatalf("initial route %s was unavailable: status %d", id, got)
+		}
+	}
+	waitForRoute := func(id string, want int) {
+		t.Helper()
+		deadline := time.NewTimer(4 * time.Second)
+		defer deadline.Stop()
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if got := get(id); got == want {
+				return
+			}
+			select {
+			case <-deadline.C:
+				t.Fatalf("route %s did not reach HTTP %d after registry update", id, want)
+			case <-ticker.C:
+			}
+		}
+	}
+	if err := registry.RemoveNode(ctx, registered.NodeID, registered.Revision); err != nil {
+		t.Fatal(err)
+	}
+	waitForRoute(dynamicID, http.StatusUnauthorized)
+	if got := get(staticID); got != http.StatusNoContent {
+		t.Fatalf("empty registry displaced the static route: status %d", got)
+	}
+	if _, err := registry.RegisterNode(ctx, dynamic); err != nil {
+		t.Fatal(err)
+	}
+	waitForRoute(dynamicID, http.StatusNoContent)
+}
+
+func TestGatewayDoctorRegistryOnlyChecksDSNOffline(t *testing.T) {
+	cfg, _, _ := gatewayServeFixture(t)
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg.PostgresDSNFile = filepath.Join(dir, "pg.dsn")
+	path := writeGatewayServeConfig(t, dir, cfg)
+	for _, tc := range []struct {
+		mode   string
+		status string
+	}{{"disable", "pass"}, {"require", "fail"}} {
+		t.Run(tc.mode, func(t *testing.T) {
+			if err := os.WriteFile(cfg.PostgresDSNFile, []byte("postgres://gateway:private-value@127.0.0.1:1/cluster?sslmode="+tc.mode), 0600); err != nil {
+				t.Fatal(err)
+			}
+			env := defaultDoctorEnv()
+			stat := env.lstat
+			env.lstat = func(path string) (fileMeta, error) {
+				if path == "/usr/local/bin/cellglen" {
+					return fileMeta{}, os.ErrNotExist
+				}
+				return stat(path)
+			}
+			env.lookTool = func(string) (string, error) { return "", os.ErrNotExist }
+			result := executeGatewayDoctor(dir, path, "cellglen-data-gateway.service", env)
+			if result.OK != (tc.status == "pass") {
+				t.Fatalf("offline registry-only gateway validation: %+v", result)
+			}
+			for _, check := range result.Checks {
+				if check.Name == "postgres_dsn_file" && check.Status == tc.status && !strings.Contains(check.Detail, "private-value") {
+					return
+				}
+			}
+			t.Fatalf("missing redacted DSN check: %+v", result.Checks)
+		})
 	}
 }
 

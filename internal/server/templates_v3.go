@@ -280,6 +280,12 @@ func (s *sandboxGateway) refreshManagedTemplates(ctx context.Context) {
 
 func (s *sandboxGateway) rememberTemplateLocked(rec *templatebuild.BuildRecord) {
 	s.managedNamesSeq++
+	if rec.Status == "" {
+		if current := s.managedNames[rec.Spec.TemplateID]; current != nil && sameManagedBuild(current, rec) {
+			s.forgetTemplateLocked(current)
+		}
+		return
+	}
 	if s.managedNames == nil {
 		s.managedNames = make(map[string]*templatebuild.BuildRecord)
 	}
@@ -287,12 +293,50 @@ func (s *sandboxGateway) rememberTemplateLocked(rec *templatebuild.BuildRecord) 
 		if name == "" {
 			continue
 		}
-		if rec.Status == "" {
+		if current := s.managedNames[name]; current != nil && !sameManagedBuild(current, rec) {
+			s.forgetTemplateLocked(current)
+		}
+		s.managedNames[name] = rec
+	}
+}
+
+func sameManagedBuild(a, b *templatebuild.BuildRecord) bool {
+	return a.Spec.TemplateID == b.Spec.TemplateID && a.BuildID == b.BuildID
+}
+
+func (s *sandboxGateway) forgetTemplateLocked(rec *templatebuild.BuildRecord) {
+	for _, name := range [...]string{rec.Spec.TemplateID, rec.Spec.Alias} {
+		if s.managedNames[name] == rec {
 			delete(s.managedNames, name)
-		} else {
-			s.managedNames[name] = rec
 		}
 	}
+}
+
+// Drop only the ready publication the create request resolved. Its ID and
+// alias must both be looked up again; a stale observation cannot evict a replacement.
+func (s *sandboxGateway) invalidateManagedTemplate(templateID, manifest string) {
+	if manifest == "" {
+		return
+	}
+	s.managedNamesMu.Lock()
+	defer s.managedNamesMu.Unlock()
+	rec := s.managedNames[templateID]
+	if rec != nil && rec.Spec.TemplateID == templateID && rec.Status == templatebuild.StatusReady && rec.ManifestSHA256 == manifest {
+		s.forgetTemplateLocked(rec)
+		s.managedNamesSeq++
+	}
+}
+
+func newerManagedTemplateRead(read, current *templatebuild.BuildRecord) bool {
+	if !sameManagedBuild(read, current) {
+		return false
+	}
+	// A build never returns to building. The transition is authoritative even
+	// when both snapshots have the same timestamp.
+	if readBuilding, currentBuilding := read.Status == templatebuild.StatusBuilding, current.Status == templatebuild.StatusBuilding; readBuilding != currentBuilding {
+		return currentBuilding
+	}
+	return read.UpdatedAt.After(current.UpdatedAt)
 }
 
 func (s *sandboxGateway) listManagedTemplates(ctx context.Context) ([]templatebuild.BuildRecord, error) {
@@ -321,7 +365,7 @@ func (s *sandboxGateway) lookupManagedTemplate(ctx context.Context, name string)
 		return templatebuild.BuildRecord{}, templatebuild.ErrNotFound
 	}
 	s.managedNamesMu.RLock()
-	known := s.managedNames[name]
+	start, known := s.managedNamesSeq, s.managedNames[name]
 	s.managedNamesMu.RUnlock()
 	if s.cacheTemplates {
 		if known != nil && known.Status == templatebuild.StatusReady {
@@ -342,16 +386,21 @@ func (s *sandboxGateway) lookupManagedTemplate(ctx context.Context, name string)
 	s.managedNamesMu.Lock()
 	defer s.managedNamesMu.Unlock()
 	current := s.managedNames[name]
-	switch {
-	case current != known:
-		if current != nil {
+	if s.managedNamesSeq != start {
+		// A refreshed snapshot can replace the cache entry with an older
+		// view of the same build. Only accept proven progress across a change.
+		if current == nil {
+			return templatebuild.BuildRecord{}, templatebuild.ErrNotFound
+		}
+		if err != nil || !newerManagedTemplateRead(&rec, current) {
 			return *current, nil
 		}
-		return templatebuild.BuildRecord{}, templatebuild.ErrNotFound
+	}
+	switch {
 	case err == nil:
 		s.rememberTemplateLocked(&rec)
-	case missing && known != nil:
-		delete(s.managedNames, name)
+	case missing && current != nil:
+		s.forgetTemplateLocked(current)
 		s.managedNamesSeq++
 	case current == nil:
 		err = templatebuild.ErrNotFound

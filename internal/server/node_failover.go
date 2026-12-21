@@ -390,7 +390,9 @@ func (c *NodeFailoverController) ReconcileOnce(ctx context.Context) error {
 	}
 	dead := 0
 	for i := range nodes {
-		if !nodes[i].Healthy || nodes[i].Fenced {
+		// A registry fence counts immediately, even while a live lease or
+		// unknown policy prevents authorizing relocation.
+		if !nodes[i].Healthy || nodes[i].Fenced || !nodes[i].FencedAt.IsZero() {
 			dead++
 		}
 	}

@@ -4,25 +4,35 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
-	"github.com/cwj2001/cellglen/internal/nodeagent"
-	"golang.org/x/sys/unix"
 	"io"
 	"os"
 	"regexp"
+
+	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"golang.org/x/sys/unix"
 )
 
-// Config is a trusted, immutable owner directory. It contains no management,
-// database, placement, worker, or guest storage configuration.
+// Config configures the gateway's public listener, TLS identity, and owner
+// directory. Registry-backed deployments can supplement or replace static pins.
 type Config struct {
-	Listen                  string             `json:"listen"`
-	SandboxDomain           string             `json:"sandboxDomain,omitempty"`
-	PublicAppPorts          []int              `json:"publicAppPorts,omitempty"`
-	MaxConcurrentTCPTunnels int                `json:"maxConcurrentTCPTunnels,omitempty"`
-	PublicTLS               PublicTLS          `json:"publicTls"`
-	ClusterID               string             `json:"clusterId"`
-	GatewayIdentity         string             `json:"gatewayIdentity"`
-	TLS                     nodeagent.TLSFiles `json:"tls"`
-	Nodes                   []Node             `json:"nodes"`
+	Listen                  string              `json:"listen"`
+	SandboxDomain           string              `json:"sandboxDomain,omitempty"`
+	PublicAppPorts          []int               `json:"publicAppPorts,omitempty"`
+	MaxConcurrentTCPTunnels int                 `json:"maxConcurrentTCPTunnels,omitempty"`
+	PublicTLS               PublicTLS           `json:"publicTls"`
+	ClusterID               string              `json:"clusterId"`
+	GatewayIdentity         string              `json:"gatewayIdentity"`
+	TLS                     nodeagent.TLSFiles  `json:"tls"`
+	Nodes                   []Node              `json:"nodes"`
+	PostgresDSNFile         string              `json:"postgresDsnFile,omitempty"`
+	PostgresSchema          string              `json:"postgresSchema,omitempty"`
+	PostgresTLSPolicy       string              `json:"postgresTlsPolicy,omitempty"`
+	NodeRegistry            *NodeRegistryConfig `json:"nodeRegistry,omitempty"`
+}
+
+type NodeRegistryConfig struct {
+	Enabled             bool `json:"enabled,omitempty"`
+	PollIntervalSeconds int  `json:"pollIntervalSeconds,omitempty"`
 }
 
 type PublicTLS struct {
@@ -30,8 +40,8 @@ type PublicTLS struct {
 	KeyFile  string `json:"keyFile"`
 }
 
-// Node pins an operator-provided HTTPS origin and persisted incarnation. Neither
-// is learned from a sandbox ID, controller, database, or a live discovery RPC.
+// Node pins an operator-provided HTTPS origin and persisted incarnation, either
+// from static configuration or from the operator-managed registry.
 type Node struct {
 	ID          string `json:"id"`
 	Incarnation string `json:"incarnation"`

@@ -280,6 +280,188 @@ func TestOnlineTemplateLateMissPreservesReservation(t *testing.T) {
 	f.request(f.public, "POST", "/sandboxes", `{"templateID":"base"}`, nil, 503)
 }
 
+type pausedTemplateReads struct {
+	templatebuild.MetadataReader
+	afterLookup, afterList func()
+}
+
+func (r pausedTemplateReads) LookupTemplate(ctx context.Context, name string) (templatebuild.BuildRecord, error) {
+	rec, err := r.MetadataReader.LookupTemplate(ctx, name)
+	r.afterLookup()
+	return rec, err
+}
+
+func (r pausedTemplateReads) ListManagedTemplates(ctx context.Context) ([]templatebuild.BuildRecord, error) {
+	list, err := r.MetadataReader.ListManagedTemplates(ctx)
+	r.afterList()
+	return list, err
+}
+
+// Pause only after the DB read has finished, without holding any database lock.
+func pauseTemplateRead(t *testing.T) (hold, await, resume func()) {
+	started, released := make(chan struct{}), make(chan struct{})
+	hold = func() {
+		close(started)
+		<-released
+	}
+	await = func() {
+		t.Helper()
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("template metadata read did not finish")
+		}
+	}
+	return hold, await, sync.OnceFunc(func() { close(released) })
+}
+
+func TestOnlineTemplateLookupRacesCacheRefresh(t *testing.T) {
+	for _, change := range []string{"building snapshot", "deletion", "replacement"} {
+		t.Run(change, func(t *testing.T) {
+			ctx := t.Context()
+			builder := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 0)
+			peer := readOnlyTemplatePeer(t, builder)
+			db := builder.app.policy.db
+			now := time.Unix(100, 0)
+			rec := templatebuild.BuildRecord{
+				BuildID: "build-original", Spec: templatebuild.BuildSpec{TemplateID: "runtime", Alias: "py"},
+				CreatedAt: now, UpdatedAt: now,
+			}
+			if err := db.ReserveTemplate(ctx, rec); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := peer.app.listManagedTemplates(ctx); err != nil {
+				t.Fatal(err)
+			}
+			peer.app.cacheTemplates = true
+			holdLookup, awaitLookup, resumeLookup := pauseTemplateRead(t)
+			holdList, awaitList, resumeList := pauseTemplateRead(t)
+			peer.app.templateMetadata = pausedTemplateReads{db, holdLookup, holdList}
+			var reads sync.WaitGroup
+			defer func() {
+				resumeList()
+				resumeLookup()
+				reads.Wait()
+			}()
+			var listErr error
+			listDone := make(chan struct{})
+			refresh := func() {
+				reads.Go(func() {
+					_, listErr = peer.app.listManagedTemplates(ctx)
+					close(listDone)
+				})
+				awaitList()
+			}
+			if change == "building snapshot" {
+				refresh()
+			}
+			// The same timestamp still represents a forward status transition.
+			rec.Status, rec.ManifestSHA256 = templatebuild.StatusReady, strings.Repeat("a", 64)
+			if err := db.UpdateTemplateBuild(ctx, rec); err != nil {
+				t.Fatal(err)
+			}
+			var got templatebuild.BuildRecord
+			var lookupErr error
+			lookupDone := make(chan struct{})
+			reads.Go(func() {
+				got, lookupErr = peer.app.lookupManagedTemplate(ctx, "py")
+				close(lookupDone)
+			})
+			awaitLookup()
+			want := rec
+			if change != "building snapshot" {
+				previous, err := db.BeginTemplateDelete(ctx, "runtime")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.CompleteTemplateDelete(ctx, previous); err != nil {
+					t.Fatal(err)
+				}
+				if change == "replacement" {
+					want.BuildID, want.ManifestSHA256 = "build-replacement", strings.Repeat("b", 64)
+					want.UpdatedAt = now.Add(time.Second)
+					if err := db.ReserveTemplate(ctx, want); err != nil {
+						t.Fatal(err)
+					}
+					if err := db.UpdateTemplateBuild(ctx, want); err != nil {
+						t.Fatal(err)
+					}
+				}
+				refresh()
+			}
+			resumeList()
+			<-listDone
+			if listErr != nil {
+				t.Fatal(listErr)
+			}
+			resumeLookup()
+			<-lookupDone
+
+			if change == "deletion" {
+				if !errors.Is(lookupErr, templatebuild.ErrNotFound) {
+					t.Fatalf("late lookup resurrected a deleted publication: %+v, %v", got, lookupErr)
+				}
+			} else if lookupErr != nil || got.Status != templatebuild.StatusReady || got.BuildID != want.BuildID || got.ManifestSHA256 != want.ManifestSHA256 {
+				t.Fatalf("lookup resolved %s/%s (%s), want ready %s/%s: %v", got.BuildID, got.ManifestSHA256, got.Status, want.BuildID, want.ManifestSHA256, lookupErr)
+			}
+			peer.app.templateMetadata = stalledTemplateReader{}
+			ctx, cancel := context.WithCancel(ctx)
+			cancel()
+			for _, name := range []string{"runtime", "py"} {
+				id, manifest, err := peer.app.resolveTemplate(ctx, name)
+				if change == "deletion" {
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("deleted name %q remained cached: %q/%q, %v", name, id, manifest, err)
+					}
+				} else if err != nil || id != "runtime" || manifest != want.ManifestSHA256 {
+					t.Fatalf("cached resolution for %q: %q/%q, %v", name, id, manifest, err)
+				}
+			}
+		})
+	}
+}
+
+func TestOnlineTemplateCreateInvalidatesRemotelyReplacedPublication(t *testing.T) {
+	builder := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1)
+	build := builder.request(builder.public, "POST", "/v3/templates", `{"templateID":"runtime","alias":"py","image":"python"}`, nil, 202)
+	_, status := awaitOnlineTemplate(t, builder, build, "ready")
+	staleManifest := status["manifestSHA256"].(string)
+	peer := readOnlyTemplatePeer(t, builder)
+	if _, err := peer.app.listManagedTemplates(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	peer.app.cacheTemplates = true
+
+	builder.request(builder.public, "DELETE", "/v3/templates/runtime", "", nil, 204)
+	next := builder.request(builder.public, "POST", "/v3/templates", `{"templateID":"runtime","alias":"next-py","image":"python","cpuCount":2}`, nil, 202)
+	_, status = awaitOnlineTemplate(t, builder, next, "ready")
+	if status["manifestSHA256"] == staleManifest {
+		t.Fatal("replacement did not change the node's publication")
+	}
+
+	// The peer observed the new node catalog, but still resolves the old alias
+	// to the deleted publication. Placement must refuse that first create.
+	peer.request(peer.public, "POST", "/v2/sandboxes", `{"templateID":"py"}`, nil, 503)
+	peer.request(peer.public, "POST", "/v2/sandboxes", `{"templateID":"py"}`, nil, 404)
+	create := func(name string) {
+		t.Helper()
+		got := peer.request(peer.public, "POST", "/v2/sandboxes", `{"templateID":"`+name+`"}`, nil, 201)
+		path := "/sandboxes/" + got["sandboxID"].(string)
+		info := peer.request(peer.public, "GET", path, "", nil, 200)
+		if info["templateID"] != "runtime" || info["cpuCount"] != float64(2) {
+			t.Fatalf("create through %q did not use the replacement: %v", name, info)
+		}
+		peer.request(peer.public, "DELETE", path, "", nil, 204)
+	}
+	create("runtime")
+
+	// A second stale request can learn about the mismatch after the cache has
+	// already been repopulated. The replacement must survive its invalidation.
+	peer.app.invalidateManagedTemplate("runtime", staleManifest)
+	peer.app.templateMetadata = stalledTemplateReader{}
+	create("next-py")
+}
+
 func TestOnlineTemplateStalledMetadataAllowsStaticRequests(t *testing.T) {
 	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1)
 	f.app.templateMetadata = stalledTemplateReader{}

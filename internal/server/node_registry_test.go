@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -26,7 +27,7 @@ import (
 
 func registryTestNode(id string) RegisteredNode {
 	return RegisteredNode{
-		NodeID: id, Identity: "cert-" + id, Address: "https://" + id + ".example",
+		NodeID: id, Identity: id, Address: "https://" + id + ".example",
 		Incarnation: "boot-1", Labels: map[string]string{"region": "north"},
 	}
 }
@@ -54,6 +55,9 @@ func TestNodeRegistryValidationAndSSRF(t *testing.T) {
 	invalid(n)
 	n = registryTestNode("node")
 	n.Identity = strings.Repeat("b", 65)
+	invalid(n)
+	n = registryTestNode("node")
+	n.Identity = "Node"
 	invalid(n)
 	n = registryTestNode("node")
 	n.FencedIncarnation = "boot-2"
@@ -96,7 +100,7 @@ func TestNodeRegistryValidationAndSSRF(t *testing.T) {
 		"https://node:1": "https://node:1", "https://node:65535": "https://node:65535",
 	} {
 		n := registryTestNode(strings.Repeat("X", 64))
-		n.Identity, n.Incarnation = strings.Repeat("y", 64), "Z"+strings.Repeat("._-a", 25)
+		n.Incarnation = "Z" + strings.Repeat("._-a", 25)
 		n.Address, n.FencedIncarnation, n.Revision = raw, n.Incarnation, math.MaxInt64
 		got, err := ValidateRegisteredNode(n)
 		if err != nil || got.Address != want {
@@ -163,6 +167,11 @@ func exerciseRegistryCRUD(t *testing.T, a, b NodeRegistryStore) {
 	n.Address = "https://NODE.Example/"
 	taint := NodeTaint{Key: "pool", Value: "gpu", Effect: TaintEffectNoSchedule}
 	n.Taints = []NodeTaint{taint}
+	wrongIdentity := n
+	wrongIdentity.Identity = "other-cert"
+	_, err = b.RegisterNode(ctx, wrongIdentity)
+	checkErr(err, ErrInvalidNodeRegistration)
+	view(a, 0)
 	n.Revision = 1
 	_, err = a.RegisterNode(ctx, n)
 	checkErr(err, ErrNodeRegistryConflict)
@@ -203,7 +212,7 @@ func exerciseRegistryCRUD(t *testing.T, a, b NodeRegistryStore) {
 	other := registryTestNode("other")
 	other.Identity = n.Identity
 	_, err = b.RegisterNode(ctx, other)
-	checkErr(err, ErrNodeRegistryConflict)
+	checkErr(err, ErrInvalidNodeRegistration)
 	other = registryTestNode("other")
 	other.Address = "https://NODE.example:443"
 	_, err = a.RegisterNode(ctx, other)
@@ -211,7 +220,16 @@ func exerciseRegistryCRUD(t *testing.T, a, b NodeRegistryStore) {
 	other.Address = "https://169.254.169.254"
 	_, err = b.RegisterNode(ctx, other)
 	checkErr(err, ErrInvalidNodeRegistration)
-	view(b, 1, "node")
+	before := view(b, 1, "node")[0]
+	wrongIdentity.Address, wrongIdentity.Incarnation = "https://new.example", "boot-2"
+	for _, rev := range []uint64{1, 2} {
+		wrongIdentity.Revision = rev
+		_, err = b.RegisterNode(ctx, wrongIdentity)
+		checkErr(err, ErrInvalidNodeRegistration)
+	}
+	if after := view(a, 1, "node")[0]; !reflect.DeepEqual(before, after) {
+		t.Fatalf("rejected registration changed row: before=%+v, after=%+v", before, after)
+	}
 	n.Revision = 1
 	taint.Value = "cpu"
 	n.Taints[0] = taint
@@ -263,7 +281,7 @@ func exerciseRegistryCRUD(t *testing.T, a, b NodeRegistryStore) {
 	if row.FencedIncarnation != "boot-1" {
 		t.Fatal("blind replay lost fence")
 	}
-	row.FencedIncarnation, row.Identity = "", "new-cert"
+	row.FencedIncarnation = ""
 	row, err = a.RegisterNode(ctx, row)
 	checkRow(row, err, 5)
 	if row.FencedIncarnation != "boot-1" {
@@ -275,16 +293,16 @@ func exerciseRegistryCRUD(t *testing.T, a, b NodeRegistryStore) {
 	if row.FencedIncarnation != "" {
 		t.Fatal("replacement inherited fence")
 	}
-	// Both the old identity and origin are available after the CAS replacement.
+	// The old origin is available after the CAS replacement.
 	other = registryTestNode("alpha")
-	other.Identity, other.Address = "cert-node", "https://node.example:443"
+	other.Address = "https://node.example:443"
 	other.FencedIncarnation = other.Incarnation
 	second, err := a.RegisterNode(ctx, other)
 	checkRow(second, err, 7)
 	if got := view(b, 7, "alpha", "node"); got[0].FencedIncarnation != "boot-1" || got[1].Revision != 6 {
 		t.Fatalf("unexpected directory %+v", got)
 	}
-	row.Identity = other.Identity
+	row.Address = other.Address
 	_, err = b.RegisterNode(ctx, row)
 	checkErr(err, ErrNodeRegistryConflict)
 	checkErr(a.RemoveNode(ctx, "!", 7), ErrInvalidNodeRegistration)
@@ -525,8 +543,9 @@ func TestNodeRegistryAPIMTLSZeroTrustAndStrictJSON(t *testing.T) {
 		f.request(t, client, "POST", "register", registryTestBody, 403)
 	}
 	for _, r := range []request{
-		{"POST", "register", strings.Replace(registryTestBody, `"nodeId":"node-1"`, `"nodeId":"controller-1"`, 1)},
-		{"POST", "register", strings.Replace(registryTestBody, `"identity":"node-1"`, `"identity":"controller-1"`, 1)},
+		{"POST", "register", strings.ReplaceAll(registryTestBody, `"node-1"`, `"controller-1"`)},
+		{"POST", "register", strings.Replace(registryTestBody, `"identity":"node-1"`, `"identity":"other-cert"`, 1)},
+		{"POST", "register", strings.Replace(registryTestBody, `"identity":"node-1",`, "", 1)},
 		{"POST", "register", strings.Replace(registryTestBody, "https:", "http:", 1)}, endpoints[1],
 		{"POST", "register", registryTestBody + `{}`}, {"POST", "register", `{}{}`},
 		{"POST", "register", registryTestBody + strings.Repeat(" ", 64<<10)},
@@ -582,13 +601,26 @@ func TestNodeRegistryAPICRUDAndErrorCodes(t *testing.T) {
 	row("POST", "register", registryTestBody, 201, 1)
 	call("POST", "register", strings.Replace(registryTestBody, "boot-1", "boot-2", 1), 409)
 	base := strings.TrimSuffix(registryTestBody, "}")
+	before := call("GET", "registry", "", 200)
+	wrongIdentity := strings.Replace(base, `"identity":"node-1"`, `"identity":"other-cert"`, 1)
+	call("POST", "register", wrongIdentity+`,"expectedRevision":1,"labels":{"region":"east"}}`, 400)
+	if after := call("GET", "registry", "", 200); string(after) != string(before) {
+		t.Fatalf("identity mismatch changed directory: before=%s, after=%s", before, after)
+	}
 	row("POST", "register", base+`,"expectedRevision":1}`, 200, 2)
 	call("POST", "register", base+`,"revision":1}`, 409)
-	row("POST", "register", base+`,"revision":2}`, 200, 3)
+	taints := []NodeTaint{
+		{Key: "pool", Value: "gpu", Effect: TaintEffectNoSchedule},
+		{Key: "pool", Effect: TaintEffectPreferNoSchedule},
+	}
+	n := row("POST", "register", base+`,"revision":2,"taints":[{"key":"pool","value":"gpu","effect":"NoSchedule"},{"key":"pool","effect":"PreferNoSchedule"}]}`, 200, 3)
+	if !slices.Equal(n.Taints, taints) {
+		t.Fatalf("registration lost taints: %+v", n)
+	}
 	call("PUT", "node-1/labels", `{"expectedRevision":0,"labels":{}}`, 400)
 	call("PUT", "missing/labels", `{"expectedRevision":3,"labels":{}}`, 404)
 	call("PUT", "node-1/labels", `{"expectedRevision":2,"labels":{}}`, 409)
-	n := row("PUT", "node-1/labels", `{"expectedRevision":3,"labels":{"region":"west"}}`, 200, 4)
+	n = row("PUT", "node-1/labels", `{"expectedRevision":3,"labels":{"region":"west"}}`, 200, 4)
 	if n.Labels["region"] != "west" {
 		t.Fatalf("labels response: %+v", n)
 	}
@@ -598,14 +630,19 @@ func TestNodeRegistryAPICRUDAndErrorCodes(t *testing.T) {
 	if n.FencedIncarnation != "boot-1" || n.Labels["region"] != "west" {
 		t.Fatalf("fence response: %+v", n)
 	}
-	list(5, 1)
-	call("DELETE", "node-1?expectedRevision=4", "", 409)
-	call("DELETE", "node-1?expectedRevision=5", "", 204)
-	call("DELETE", "node-1?expectedRevision=5", "", 404)
-	list(6, 0)
-	row("POST", "register", registryTestBody, 201, 7)
-	call("DELETE", "node-1", `{"expectedRevision":7}`, 204)
-	list(8, 0)
+	call("PUT", "node-1/labels", `{"expectedRevision":4,"labels":{}}`, 409)
+	n = row("PUT", "node-1/labels", `{"expectedRevision":5,"labels":{}}`, 200, 6)
+	if len(n.Labels) != 0 || !slices.Equal(n.Taints, taints) || n.FencedIncarnation != "boot-1" {
+		t.Fatalf("clear did not replace only labels: %+v", n)
+	}
+	list(6, 1)
+	call("DELETE", "node-1?expectedRevision=5", "", 409)
+	call("DELETE", "node-1?expectedRevision=6", "", 204)
+	call("DELETE", "node-1?expectedRevision=6", "", 404)
+	list(7, 0)
+	row("POST", "register", registryTestBody, 201, 8)
+	call("DELETE", "node-1", `{"expectedRevision":8}`, 204)
+	list(9, 0)
 
 	api, err := NewNodeRegistryAPI(NodeRegistryAPIConfig{Store: NewInMemoryNodeRegistry(), MaxBodyBytes: 16, Authorize: func(*http.Request) bool { return true }})
 	if err != nil {
@@ -636,7 +673,7 @@ func checkRegistrySnapshot(t *testing.T, snap NodeDirectorySnapshot, rev uint64,
 		}
 		return
 	}
-	wantRoute := datagateway.Node{ID: "node", Identity: "cert-node", Incarnation: "boot-1", URL: "https://node.example"}
+	wantRoute := datagateway.Node{ID: "node", Identity: "node", Incarnation: "boot-1", URL: "https://node.example"}
 	fences := map[string]string{}
 	if fence != "" {
 		fences["node"] = fence

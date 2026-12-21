@@ -115,8 +115,9 @@ func (s *Server) applyNodeDirectory(ctx context.Context, snapshot NodeDirectoryS
 		}
 		delete(snapshot.ByID, id)
 		fenced := snapshot.FencedIncarnations[id] == n.info.Owner.Incarnation
-		if fenced != n.draining {
-			n.draining, n.registryFencedAt = fenced, time.Time{}
+		wasFenced := !n.registryFencedAt.IsZero()
+		if fenced != wasFenced {
+			n.registryFencedAt = time.Time{}
 			if fenced {
 				n.registryFencedAt = row.UpdatedAt
 			}
@@ -160,7 +161,7 @@ func (s *Server) applyNodeDirectory(ctx context.Context, snapshot NodeDirectoryS
 			Owner: owner, RouteTag: core.ExecutionRouteTag(row.NodeID, row.Incarnation, s.cfg.ClusterID),
 		}}
 		if snapshot.FencedIncarnations[row.NodeID] == row.Incarnation {
-			n.draining, n.registryFencedAt = true, row.UpdatedAt
+			n.registryFencedAt = row.UpdatedAt
 		}
 		if err := d.install(n); err != nil {
 			_ = client.Close()

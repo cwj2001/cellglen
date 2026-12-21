@@ -23,7 +23,7 @@ func (s *sandboxGateway) registerCheckpointRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/checkpoints", s.api(s.listCheckpoints))
 	mux.HandleFunc("GET /v1/checkpoints/{id}", s.api(s.checkpointInfo))
 	mux.HandleFunc("DELETE /v1/checkpoints/{id}", s.api(s.deleteCheckpoint))
-	mux.HandleFunc("POST /v1/checkpoints/{id}/restore", s.api(s.measure(observability.OpRestore, s.restoreCheckpoint)))
+	mux.HandleFunc("POST /v1/checkpoints/{id}/restore", s.sandboxWriteAPI(observability.OpRestore, s.restoreCheckpoint))
 }
 
 func checkpointQuery(raw string) (url.Values, bool) {
@@ -344,7 +344,14 @@ func (s *sandboxGateway) restoreCheckpoint(w http.ResponseWriter, r *http.Reques
 	}
 	// Replay the original command digest, including legacy unpinned restores.
 	command.TemplateManifestSHA256 = request.TemplateManifestSHA256
-	if publicationErr != nil {
+	allowed := s.router.admits(node)
+	if !allowed && fresh && request.OperationID == "" {
+		s.rejectCapacity(w, "no accepting execution node")
+		return
+	}
+	if !allowed || publicationErr != nil {
+		// A stable operation may already be accepted. Only its journal can
+		// distinguish a replay from an attempt to bypass current admission.
 		command.CheckpointAdmission = nodeagent.CheckpointReplayOnly
 	} else if manifest == "" && s.templateMetadata != nil {
 		// A namespace miss authorizes static templates, not a stale dynamic
@@ -360,8 +367,12 @@ func (s *sandboxGateway) restoreCheckpoint(w http.ResponseWriter, r *http.Reques
 	instance, err := node.service.RestoreCheckpoint(r.Context(), receipt, command)
 	if err != nil {
 		var execution *nodeagent.Error
-		if publicationErr != nil && nodeagent.NotAccepted(err) && errors.As(err, &execution) && execution.Code == "not_accepted" {
-			templateBuildError(w, publicationErr)
+		if command.CheckpointAdmission == nodeagent.CheckpointReplayOnly && nodeagent.NotAccepted(err) && errors.As(err, &execution) && execution.Code == "not_accepted" {
+			if publicationErr != nil {
+				templateBuildError(w, publicationErr)
+			} else {
+				s.rejectCapacity(w, "no accepting execution node")
+			}
 			return
 		}
 		if errors.As(err, &execution) && execution.Pending {

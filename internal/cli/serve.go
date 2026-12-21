@@ -16,6 +16,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/datagateway"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/server"
+	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
@@ -221,11 +222,49 @@ func serveGateway(ctx context.Context, args []string, out io.Writer, logger *slo
 	if err != nil {
 		return err
 	}
-	slog.SetDefault(logger)
 	app, err := datagateway.New(cfg)
 	if err != nil {
 		return err
 	}
 	defer app.Close()
-	return app.Serve(ctx)
+
+	registry := cfg.NodeRegistry
+	if registry == nil || !registry.Enabled {
+		return app.Serve(ctx)
+	}
+
+	if cfg.PostgresTLSPolicy == store.PostgresTLSInsecure {
+		logger.Warn("connecting to PostgreSQL with insecure TLS policy; not recommended for production", "postgresTlsPolicy", cfg.PostgresTLSPolicy)
+	}
+	registryStore, err := server.OpenPostgresNodeRegistry(ctx, cfg.PostgresDSNFile, cfg.PostgresSchema, cfg.PostgresTLSPolicy, nil)
+	if err != nil {
+		return fmt.Errorf("gateway nodeRegistry: %w", err)
+	}
+	defer registryStore.Close()
+	registryStore.ClusterID = cfg.ClusterID
+	watcher, err := server.NewNodeDirectoryWatcher(server.NodeDirectoryWatcherConfig{
+		Store:        registryStore,
+		PollInterval: time.Duration(registry.PollIntervalSeconds) * time.Second,
+		OnUpdate:     server.GatewayDirectoryUpdater(app),
+		OnError: func(err error) {
+			if !errors.Is(err, context.Canceled) {
+				logger.Warn("gateway node directory refresh failed", "error", err)
+			}
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := watcher.PollOnce(ctx); err != nil {
+		return fmt.Errorf("gateway initial node directory: %w", err)
+	}
+
+	listener, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return errors.New("cannot bind gateway listener")
+	}
+	watcher.Start(ctx)
+	defer watcher.Stop()
+	logger.Info("gateway listening", "address", listener.Addr().String())
+	return app.ServeListener(ctx, listener)
 }

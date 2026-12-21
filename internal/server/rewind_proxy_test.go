@@ -18,6 +18,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/observability"
 )
 
 func TestRewindEmbedded(t *testing.T) {
@@ -72,6 +73,7 @@ func TestRewindProxy(t *testing.T) {
 	list := fmt.Sprintf(`{"sandboxID":%q,"generation":4,"steps":[%s]}`, id, step)
 	ca := newControllerCA(t)
 	controller := ca.identity(t, "controller")
+	var forkCalls atomic.Int32
 	node := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Proto != "HTTP/2.0" {
 			t.Errorf("node request negotiated %s", r.Proto)
@@ -92,10 +94,11 @@ func TestRewindProxy(t *testing.T) {
 			w.WriteHeader(201)
 			io.WriteString(w, step)
 		case "POST /checkpoints/step/fork":
+			forkCalls.Add(1)
 			if r.Header.Get("Content-Type") != "application/json" {
 				t.Error("missing fork content type")
 			}
-			serveTestStepFork(t, w, id, b)
+			serveTestStepFork(t, w, id, inst.AccessToken, b)
 		case "GET /checkpoints/steps":
 			if len(b) != 0 {
 				t.Error("unexpected list body")
@@ -140,11 +143,25 @@ func TestRewindProxy(t *testing.T) {
 	defer node.Close()
 	cfg := Config{ClusterID: cluster, TLS: &controller, ControllerIdentity: "controller", ManagementBodyTimeoutSeconds: 2}
 	cfg.Worker.OperationTimeoutSeconds = 3
-	app := &Server{sandboxGateway: &sandboxGateway{cfg: cfg, router: newExecutionRouter(time.Minute), apiKeyHash: sha256.Sum256([]byte(key))}}
+	backend := &sandboxEventBackend{}
+	app := &Server{sandboxGateway: &sandboxGateway{
+		cfg: cfg, router: newExecutionRouter(time.Minute), apiKeyHash: sha256.Sum256([]byte(key)),
+		eventSink: observability.NewAsyncEventSink(backend, observability.AsyncSinkOptions{}),
+	}}
+	t.Cleanup(func() { _ = app.closeEventSink() })
 	defer app.closeRewindTransports()
-	if err := app.router.install(&executionNode{config: core.NodeConfig{ID: info.Owner.NodeID, Address: node.URL}, info: info, service: svc}); err != nil {
-		t.Fatal(err)
+	install := func(address string) {
+		t.Helper()
+		h := info.Heartbeat
+		config := core.NodeConfig{ID: h.ID, Address: address, TemplateID: h.TemplateID, CPUCount: h.CPUCount, MemoryMB: h.MemoryMB, DiskSizeMB: h.DiskSizeMB}
+		if err := app.router.install(&executionNode{config: config, info: info, service: svc, policyVersion: info.PolicyVersion}); err != nil {
+			t.Fatal(err)
+		}
+		if err := app.router.observe(h); err != nil {
+			t.Fatal(err)
+		}
 	}
+	install(node.URL)
 	srv := httptest.NewServer(app.routes())
 	defer srv.Close()
 	call := func(auth, method, path, body string, want int) string {
@@ -187,6 +204,16 @@ func TestRewindProxy(t *testing.T) {
 	}
 	call(key, "POST", foreign.ID+"/checkpoints/step/fork", `{"step":"build","count":1}`, 404)
 	checkStepForkProxy(t, id, key, call)
+	before := forkCalls.Load()
+	if err := app.router.observe(info.Heartbeat, NodeCondition{Type: NodeConditionMemoryPressure, Status: ConditionTrue}); err != nil {
+		t.Fatal(err)
+	}
+	rewindAPITestJSON(t, call(key, "POST", id+"/checkpoints/step/fork", `{"step":"build","count":1}`, 503), `{"code":503,"message":"no accepting execution node"}`)
+	if forkCalls.Load() != before {
+		t.Fatal("step fork reached node blocked by a pressure condition")
+	}
+	rewindAPITestJSON(t, call(key, "GET", id+"/checkpoints/steps", "", 200), list)
+	rewindAPITestJSON(t, call(key, "POST", id+"/rewind", `{"step":"build"}`, 200), got)
 	var wg sync.WaitGroup
 	for range 12 {
 		wg.Go(func() {
@@ -215,11 +242,10 @@ func TestRewindProxy(t *testing.T) {
 	}
 	wrong.StartTLS()
 	defer wrong.Close()
-	if err := app.router.install(&executionNode{config: core.NodeConfig{ID: info.Owner.NodeID, Address: wrong.URL}, info: info, service: svc}); err != nil {
-		t.Fatal(err)
-	}
+	install(wrong.URL)
 	call(key, "GET", id+"/checkpoints/steps", "", 503)
 	call(key, "POST", id+"/checkpoints/step/fork", `{"step":"build","count":1}`, 503)
+	checkStepForkEvents(t, app, backend, inst, "fork-a", "fork-survivor")
 }
 
 func TestRewindProxyRouteLifetime(t *testing.T) {

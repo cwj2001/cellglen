@@ -40,7 +40,7 @@ func (d *executionRouter) templateCatalog(defaultTemplateID string) templateCata
 		if !n.capabilityObserved {
 			complete = false
 		}
-		eligible := n.capabilityObserved && !n.draining && !n.policyUnknown && n.policyCustodyMatches(&n.info) && !n.seen.IsZero() && now.Sub(n.seen) < d.lease && n.info.PolicyVersion == n.policyVersion && n.heartbeat.Accepting
+		eligible := n.capabilityObserved && n.schedulingReady() && !n.seen.IsZero() && now.Sub(n.seen) < d.lease && n.heartbeat.Accepting
 		for _, t := range n.templates() {
 			k := key{templateID: t.TemplateID, manifestSHA256: t.ManifestSHA256, profile: t.Profile}
 			entry := entries[k]

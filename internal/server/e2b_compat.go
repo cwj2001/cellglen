@@ -346,7 +346,7 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 	// A snapshot has exactly one possible owner. Never move it to satisfy
 	// a selector, or silently ignore a hard constraint.
 	s.router.mu.RLock()
-	matches := request.nodeSelector == nil || request.nodeSelector.Matches(s.cfg.NodeLabels[node.config.ID])
+	matches := request.NodeSelector == nil || request.NodeSelector.Matches(s.cfg.NodeLabels[node.config.ID])
 	allowed := s.router.byID[node.config.ID] == node && s.router.allowsScheduling(node, request.Tolerations)
 	s.router.mu.RUnlock()
 	if !matches {
@@ -363,6 +363,7 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 		return
 	}
 	command.AutoPause = request.AutoPause != nil && *request.AutoPause
+	command.Deterministic = request.Deterministic
 	command.TemplateID = ""
 	command.StorageMode = storageMode
 	command.StorageBindingID = bindingID
@@ -438,6 +439,10 @@ func (s *sandboxGateway) e2bFork(w http.ResponseWriter, r *http.Request) {
 		s.instanceError(w, err)
 		return
 	}
+	if !s.router.admits(node) {
+		s.rejectCapacity(w, "no accepting execution node")
+		return
+	}
 	snapOp, err := core.NewExecutionID(node.info.RouteTag, true)
 	if err != nil {
 		reject(w, 503, "snapshot identity unavailable")
@@ -463,10 +468,7 @@ func (s *sandboxGateway) e2bFork(w http.ResponseWriter, r *http.Request) {
 
 	const maxForkConcurrency = 2
 	results := make([]map[string]any, count)
-	var (
-		createdMu  sync.Mutex
-		createdIDs []string
-	)
+	created := make([]struct{ id, templateID string }, count)
 	sem := make(chan struct{}, min(count, maxForkConcurrency))
 	var wg sync.WaitGroup
 	for idx := range count {
@@ -509,20 +511,25 @@ func (s *sandboxGateway) e2bFork(w http.ResponseWriter, r *http.Request) {
 				results[idx] = map[string]any{"error": map[string]any{"code": 502, "message": "sandbox runtime metadata unavailable"}}
 				return
 			}
-			createdMu.Lock()
-			createdIDs = append(createdIDs, inst.ID)
-			createdMu.Unlock()
+			created[idx].id, created[idx].templateID = inst.ID, inst.TemplateID
 			results[idx] = map[string]any{"sandbox": desc}
 		}(idx)
 	}
 	wg.Wait()
-	if r.Context().Err() != nil {
-		for _, childID := range createdIDs {
-			s.reclaimOrphanedExecution(node, childID)
+	canceled := r.Context().Err() != nil
+	for _, child := range created {
+		if child.id == "" {
+			continue
 		}
-		return
+		if canceled {
+			s.reclaimOrphanedExecution(node, child.id)
+		} else if s.eventSink != nil {
+			s.sandboxCreated(&core.Instance{ID: child.id, Owner: node.info.Owner, TemplateID: child.templateID})
+		}
 	}
-	writeJSON(w, http.StatusCreated, results)
+	if !canceled {
+		writeJSON(w, http.StatusCreated, results)
+	}
 }
 
 func classifyForkError(err error) (int, string) {
