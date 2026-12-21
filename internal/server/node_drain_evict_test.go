@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http/httptest"
 	"regexp"
 	"slices"
 	"sync/atomic"
@@ -353,8 +354,53 @@ func (a *drainTestAgent) Remove(_ context.Context, id string) error {
 	return nil
 }
 
-func TestNodeDrainEvictorGuardrailsAndNodeAgentAdapter(t *testing.T) {
+func TestNodeDrainPeerReadyStopsQueuedEvictions(t *testing.T) {
+	cfg, engine := newJournalHTTPNode(t, "test", 5)
+	cfg.MaxInstances, cfg.PortMin, cfg.PortMax = 3, 42000, 42002
+	f := newJournalHTTPFixture(t, cfg, engine, true, httptest.NewServer)
+	n := f.app.router.nodes()[0]
 	ctx := t.Context()
+	var work []DrainSandbox
+	for range 3 {
+		i, err := n.service.Create(ctx, nodeagent.CreateRequest{TemplateID: "test", StorageMode: "none", TimeoutSeconds: 60})
+		if err != nil {
+			t.Fatal(err)
+		}
+		work = append(work, DrainSandbox{SandboxID: i.ID, State: "running"})
+	}
+	policy := nodeagent.NodePolicy{Version: 2, Draining: true, MaxInstances: 3, MaxSnapshots: cfg.MaxSnapshots}
+	if err := n.service.ApplyPolicy(ctx, policy); err != nil {
+		t.Fatal(err)
+	}
+	// The draining controller still sees the old ACK after a peer uncordons.
+	e := newTestDrainEvictor(t, NodeDrainEvictorConfig{
+		MaxConcurrent: 1,
+		Backend: NodeAgentDrainBackend{ResolveNode: func(string) (nodeagent.Service, core.ExecutionOwner, error) {
+			return n.service, n.info.Owner, nil
+		}},
+		OnProgress: func(ev DrainProgressEvent) {
+			if ev.SandboxID == work[0].SandboxID {
+				policy.Version, policy.Draining = 3, false
+				if err := n.service.ApplyPolicy(ctx, policy); err != nil {
+					t.Error(err)
+				}
+			}
+		},
+	})
+	report, err := e.Evict(nodeagent.WithDrainPolicyVersion(ctx, 2), cfg.ID, work)
+	var conflict *nodeagent.Error
+	if !errors.As(err, &conflict) || conflict.Code != "policy_version_conflict" || report != (DrainEvictionReport{Terminated: 1, Failed: 1, Remaining: 2}) {
+		t.Fatalf("peer uncordon: report=%+v err=%v", report, err)
+	}
+	for _, sb := range work[1:] {
+		if i, err := n.service.Instance(ctx, sb.SandboxID); err != nil || i.State != "running" {
+			t.Fatalf("evicted after ready: state=%s err=%v", i.State, err)
+		}
+	}
+}
+
+func TestNodeDrainEvictorGuardrailsAndNodeAgentAdapter(t *testing.T) {
+	ctx := nodeagent.WithDrainPolicyVersion(t.Context(), 1)
 	agent := &drainTestAgent{owner: core.ExecutionOwner{NodeID: "node", Incarnation: "boot", Generation: 1}}
 	backend := NodeAgentDrainBackend{ResolveNode: func(node string) (nodeagent.Service, core.ExecutionOwner, error) {
 		if node != "node" {

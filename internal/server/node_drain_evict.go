@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
@@ -103,7 +104,10 @@ type NodeAgentDrainBackend struct {
 	NewOperationID func(nodeID, sandboxID string) string
 }
 
-func (b NodeAgentDrainBackend) resolve(nodeID string) (nodeagent.Service, core.ExecutionOwner, error) {
+func (b NodeAgentDrainBackend) resolve(ctx context.Context, nodeID string) (nodeagent.Service, core.ExecutionOwner, error) {
+	if nodeagent.RequiredDrainPolicyVersion(ctx) == 0 {
+		return nil, core.ExecutionOwner{}, ErrNodeNotDraining
+	}
 	if b.ResolveNode == nil {
 		return nil, core.ExecutionOwner{}, fmt.Errorf("%w: node resolver is required", ErrInvalidDrainConfig)
 	}
@@ -111,7 +115,7 @@ func (b NodeAgentDrainBackend) resolve(nodeID string) (nodeagent.Service, core.E
 }
 
 func (b NodeAgentDrainBackend) HibernateRemote(ctx context.Context, nodeID, sandboxID string) error {
-	svc, owner, err := b.resolve(nodeID)
+	svc, owner, err := b.resolve(ctx, nodeID)
 	if err != nil {
 		return err
 	}
@@ -139,7 +143,7 @@ func (b NodeAgentDrainBackend) HibernateRemote(ctx context.Context, nodeID, sand
 }
 
 func (b NodeAgentDrainBackend) Terminate(ctx context.Context, nodeID, sandboxID string) error {
-	svc, _, err := b.resolve(nodeID)
+	svc, _, err := b.resolve(ctx, nodeID)
 	if err != nil {
 		return err
 	}
@@ -262,10 +266,11 @@ func (e *NodeDrainEvictor) EvictWithProgress(ctx context.Context, nodeID string,
 	}
 
 	var workers sync.WaitGroup
+	var revoked atomic.Bool
 	slots := make(chan struct{}, e.cfg.MaxConcurrent)
 loop:
 	for _, sb := range sandboxes {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || revoked.Load() {
 			break
 		}
 		id := sb.SandboxID
@@ -288,8 +293,8 @@ loop:
 		}
 		workers.Go(func() {
 			defer func() { <-slots }()
-			// Cancellation and a free slot can become ready together.
-			if ctx.Err() != nil {
+			// Cancellation or revocation and a free slot can coincide.
+			if ctx.Err() != nil || revoked.Load() {
 				return
 			}
 			stepCtx, cancel := context.WithTimeout(ctx, e.cfg.GracePeriod)
@@ -303,6 +308,10 @@ loop:
 			}
 			if cause := ctx.Err(); cause != nil && errors.Is(err, cause) {
 				return // Parent cancellation aborts the drain, not a sandbox failure.
+			}
+			var refusal *nodeagent.Error
+			if errors.Is(err, ErrNodeNotDraining) || errors.As(err, &refusal) && refusal.Code == "policy_version_conflict" {
+				revoked.Store(true)
 			}
 			record(id, action, err, time.Since(start))
 		})

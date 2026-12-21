@@ -408,6 +408,10 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 				return emit(nil, 0, "encode_failed", 1)
 			}
 			path := "/v2/nodes/" + url.PathEscape(opts.nodeID) + "/drain"
+			if !opts.drain.DryRun {
+				// Grace is per sandbox; the number of waves is unknown.
+				p.Timeout = 0
+			}
 			data, _, status, code, hint, exit := doProfileJSON(ctx, p, "management", http.MethodPost, path, body)
 			if report, ok := data.(map[string]any); ok && (report["status"] == "partial" || report["status"] == "failed") {
 				code, hint, exit = "drain_incomplete", "inspect remaining sandboxes with 'cellglen cluster events'", 8

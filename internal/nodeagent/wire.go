@@ -134,9 +134,18 @@ type command struct {
 	Audit          *EgressAuditQuery        `json:"egressAudit,omitempty"`
 	expiry         bool
 	demotion       bool // Local only; reject a stale tier observation before admission.
+
+	RequiredDrainPolicyVersion uint64 `json:"requiredDrainPolicyVersion,omitempty"`
+}
+
+func (q command) eviction() bool {
+	return q.Operation == "remove" || q.Operation == "pause" || hibernateSuspensionOperation(q.Operation)
 }
 
 func validCommand(q command) bool {
+	if q.RequiredDrainPolicyVersion != 0 && !q.eviction() {
+		return false
+	}
 	if q.Create != nil && q.Create.TemplateManifestSHA256 != "" && !validCheckpointDigest(q.Create.TemplateManifestSHA256) {
 		return false
 	}

@@ -47,7 +47,10 @@ type RegisteredNode struct {
 	Revision          uint64            `json:"revision"`
 	UpdatedAt         time.Time         `json:"updatedAt"`
 
-	drainVersion uint64 // Desired node policy, not a failover fence.
+	// Desired execution policy is independent of the failover fence and
+	// directory revision. Zero means no policy has been published yet.
+	policyVersion uint64
+	draining      bool
 }
 
 func (n RegisteredNode) GatewayNode() datagateway.Node {
@@ -137,7 +140,7 @@ func validateRegisteredNode(n RegisteredNode) (RegisteredNode, string, error) {
 	if !registryIncarnationPattern.MatchString(n.Incarnation) || (n.FencedIncarnation != "" && n.FencedIncarnation != n.Incarnation) {
 		return RegisteredNode{}, "", fmt.Errorf("%w: invalid incarnation or fence", ErrInvalidNodeRegistration)
 	}
-	if n.Revision > math.MaxInt64 {
+	if n.Revision > math.MaxInt64 || n.policyVersion > math.MaxInt64 || n.draining && n.policyVersion == 0 {
 		return RegisteredNode{}, "", fmt.Errorf("%w: revision out of range", ErrInvalidNodeRegistration)
 	}
 	address, origin, ok := registryAddress(n.Address)
@@ -237,7 +240,9 @@ func (op registryMutation) apply(current, n RegisteredNode) (RegisteredNode, boo
 	switch op {
 	case registryRegister:
 		if n.Incarnation == current.Incarnation {
-			n.drainVersion = max(n.drainVersion, current.drainVersion)
+			if n.policyVersion <= current.policyVersion {
+				n.policyVersion, n.draining = current.policyVersion, current.draining
+			}
 			if n.FencedIncarnation == "" {
 				n.FencedIncarnation = current.FencedIncarnation
 			}

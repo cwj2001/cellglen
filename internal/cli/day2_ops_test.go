@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNodeActiveDrainCLI(t *testing.T) {
@@ -72,6 +74,31 @@ func TestNodeActiveDrainCLI(t *testing.T) {
 	exit, env, _ = h.runJSON("node", "drain", "node-1")
 	if got := request(); got != (activeDrainRequest{Count: 1}) || exit != 0 || env["status"] != "succeeded" {
 		t.Fatalf("default active drain: %+v, exit=%d env=%v", got, exit, env)
+	}
+}
+
+func TestNodeDrainOutlivesProfileTimeout(t *testing.T) {
+	h := newOpsHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(1100 * time.Millisecond):
+			_, _ = io.WriteString(w, `{"status":"completed"}`)
+		}
+	})
+	data, err := os.ReadFile(h.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = bytes.Replace(data, []byte(`"clusterId":`), []byte(`"requestTimeoutSeconds":1,"clusterId":`), 1)
+	if err := os.WriteFile(h.config, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if exit, env, _ := h.runJSON("node", "drain", "node-1", "--max-unavailable", "1"); exit != 0 || env["data"].(map[string]any)["status"] != "completed" {
+		t.Fatalf("long drain: exit=%d env=%v", exit, env)
+	}
+	if exit, env, _ := h.runJSON("node", "drain", "node-1", "--dry-run"); exit != 8 || env["error"].(map[string]any)["code"] != "request_failed" {
+		t.Fatalf("preview lost profile timeout: exit=%d env=%v", exit, env)
 	}
 }
 

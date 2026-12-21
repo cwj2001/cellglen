@@ -121,7 +121,12 @@ func New(c Config, e worker.Engine, r *worker.NodeResources) (*Agent, error) {
 }
 
 func NewLocal(c Config, e worker.Engine, r *worker.NodeResources) (Service, error) {
-	return newAgent(c, e, r, true)
+	a, err := newAgent(c, e, r, true)
+	if err != nil {
+		return nil, err
+	}
+	a.InitHardware()
+	return a, nil
 }
 
 func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (*Agent, error) {
@@ -616,6 +621,9 @@ func (a *Agent) dispatch(ctx context.Context, q command, o *core.ExecutionOwner)
 	defer stop()
 	defer cancel()
 	started := time.Now()
+	if o == nil && q.eviction() {
+		q.RequiredDrainPolicyVersion = RequiredDrainPolicyVersion(ctx)
+	}
 	out = a.execute(run, q)
 	// Only the delivery copy carries feedback, never a journaled result.
 	if q.Operation == "create" || q.Operation == "restore" || q.Operation == "remove" ||

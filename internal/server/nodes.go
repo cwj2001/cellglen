@@ -212,7 +212,8 @@ func (s *Server) configureExecution(ctx context.Context) error {
 		}
 		*n = executionNode{config: cfg, info: info, service: service, draining: policy.Draining, policyVersion: policy.Version, maxSnapshots: policy.MaxSnapshots, policyPoolIdentity: view.PoolIdentity, policyNativeHomeIdentity: view.NativeHomeIdentity, slot: -1, capabilityObserved: available, observationGeneration: observationStart.generation}
 		if available {
-			n.heartbeat = info.Heartbeat
+			n.info.Heartbeat = observedHeartbeat(info.Heartbeat)
+			n.heartbeat = n.info.Heartbeat
 			n.seen = time.Now()
 		}
 		if applied {
@@ -340,7 +341,11 @@ func (s *Server) nodeView(n *executionNode) core.Node {
 	if n.draining {
 		state = core.NodeDraining
 	}
-	return core.Node{NodeConfig: n.config, Incarnation: n.info.Owner.Incarnation, State: state, LastHeartbeat: n.seen, LeaseUntil: n.seen.Add(s.router.lease), LeaseFresh: !n.seen.IsZero() && time.Since(n.seen) < s.router.lease, Accepting: n.heartbeat.Accepting, CPUCapacityMilli: n.heartbeat.CPUCapacityMilli, MemoryPoolBytes: n.heartbeat.MemoryPoolBytes, ActiveInstances: n.heartbeat.ActiveInstances, ReadyTemplates: n.readyTemplateIDs()}
+	view := core.Node{NodeConfig: n.config, Incarnation: n.info.Owner.Incarnation, State: state, LastHeartbeat: n.seen, LeaseUntil: n.seen.Add(s.router.lease), LeaseFresh: !n.seen.IsZero() && time.Since(n.seen) < s.router.lease, Accepting: n.heartbeat.Accepting, CPUCapacityMilli: n.heartbeat.CPUCapacityMilli, MemoryPoolBytes: n.heartbeat.MemoryPoolBytes, ActiveInstances: n.heartbeat.ActiveInstances, ReadyTemplates: n.readyTemplateIDs()}
+	if hw := n.heartbeat.Hardware; hw != nil {
+		view.Hardware = new(*hw)
+	}
+	return view
 }
 func (s *Server) adminNodes(w http.ResponseWriter, r *http.Request) {
 	if !verifiedRole(r, s.cfg.ControllerIdentity) {
@@ -405,13 +410,28 @@ func (s *Server) adminNodePolicy(w http.ResponseWriter, r *http.Request) {
 		reject(w, 404, "node not found")
 		return
 	}
-	owner := n.info.Owner
+	owner, registered := n.info.Owner, n.registered
 	s.router.mu.RUnlock()
 	if owner.NodeID != id || owner.Incarnation == "" {
 		reject(w, 409, "node owner unavailable")
 		return
 	}
-	view, err := s.policy.db.ReadNodePolicy(r.Context(), id)
+	var view store.NodePolicyView
+	var err error
+	if registered {
+		var snap drainSnapshot
+		snap, err = s.readDrainSnapshot(r.Context(), id)
+		if err == nil && snap.target.node != n {
+			err = store.ErrOwnerMismatch
+		}
+		view.NodeID, view.Incarnation, view.State = id, owner.Incarnation, core.NodeReady
+		if snap.Draining {
+			view.State = core.NodeDraining
+		}
+		view.Policy = store.Policy{Version: snap.version, MaxInstances: snap.target.config.MaxInstances, MaxSnapshots: snap.maxSnapshots}
+	} else {
+		view, err = s.policy.db.ReadNodePolicy(r.Context(), id)
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		reject(w, 404, "node not found")
 		return
@@ -457,6 +477,29 @@ func (s *Server) adminNodeState(w http.ResponseWriter, r *http.Request) {
 	if err != nil || !store.ValidNodePolicyActionRequest(request) {
 		reject(w, http.StatusBadRequest, "actionId, incarnation, positive signed-BIGINT expectedRevision and positive signed-INT limits required")
 		return
+	}
+	if request.State == core.NodeReady {
+		s.router.mu.RLock()
+		n := s.router.byID[request.NodeID]
+		registered := n != nil && n.registered
+		uncordon := n != nil && n.draining && n.policyVersion == request.ExpectedRevision
+		s.router.mu.RUnlock()
+		if registered {
+			if _, err := s.readyNode(r.Context(), request); err != nil {
+				rejectNodeReady(w, err)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if uncordon && s.day2 != nil {
+			out := operationWriter{ResponseWriter: w}
+			s.decideAndApplyNodePolicy(&out, r, request)
+			if out.ok {
+				s.day2.recordUncordon(request.NodeID)
+			}
+			return
+		}
 	}
 	s.decideAndApplyNodePolicy(w, r, request)
 }

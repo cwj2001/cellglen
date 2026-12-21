@@ -90,6 +90,9 @@ func (c *Client) call(ctx context.Context, q command) (response, error) {
 		r := refused("owner_unpinned")
 		return r, remoteError(r)
 	}
+	if q.eviction() {
+		q.RequiredDrainPolicyVersion = RequiredDrainPolicyVersion(ctx)
+	}
 	data, e := json.Marshal(q)
 	if e != nil {
 		r := refused("invalid_request")

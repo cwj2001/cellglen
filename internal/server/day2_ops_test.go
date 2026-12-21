@@ -15,6 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/observability"
 )
@@ -87,21 +88,21 @@ func (c *day2TestCluster) lookup(_ context.Context, id string) (Day2DrainState, 
 	return c.snapshot(id)
 }
 
-func (c *day2TestCluster) begin(_ context.Context, id string, admit func(Day2DrainState) error) (bool, error) {
+func (c *day2TestCluster) begin(_ context.Context, id string, admit func(Day2DrainState) error) (bool, uint64, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	state, err := c.snapshot(id)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	if err := admit(state); err != nil || state.Draining {
-		return false, err
+		return false, 1, err
 	}
 	state = c.nodes[id]
 	state.Draining = true
 	c.nodes[id] = state
 	c.cordons++
-	return true, nil
+	return true, 1, nil
 }
 
 func (c *day2TestCluster) config(t *testing.T, sandboxes []DrainSandbox, backend drainTestBackend) Day2OpsConfig {
@@ -132,6 +133,13 @@ func TestDay2DrainSuccessAndEvents(t *testing.T) {
 			actions[sandboxID] = action
 			return nil
 		})
+	list := cfg.ListSandboxes
+	cfg.ListSandboxes = func(ctx context.Context, id string) ([]DrainSandbox, error) {
+		if len(actions) == 0 {
+			return list(ctx, id)
+		}
+		return []DrainSandbox{{SandboxID: "pause", State: "remote-hibernated"}}, nil
+	}
 	w := day2Post(day2Mount(t, cfg), "node-a", `{"maxUnavailable":1,"maxUnavailablePercent":50}`)
 	want := day2DrainResult{NodeID: "node-a", Status: "completed", Hibernated: 1, Terminated: 1, Skipped: 1,
 		Progress: day2DrainProgress{Processed: 3, Evicted: 2}}
@@ -156,13 +164,38 @@ func TestDay2DrainSuccessAndEvents(t *testing.T) {
 	}
 }
 
+func TestDay2DrainFinalInventory(t *testing.T) {
+	for _, unavailable := range []bool{false, true} {
+		c := day2TestCluster{nodes: map[string]Day2DrainState{"a": {}, "b": {}}}
+		evicted := false
+		cfg := c.config(t, nil, func(context.Context, string, string, DrainAction) error {
+			evicted = true
+			return nil
+		})
+		cfg.ListSandboxes = func(context.Context, string) ([]DrainSandbox, error) {
+			if !evicted {
+				return []DrainSandbox{{SandboxID: "old", State: "running"}}, nil
+			}
+			if unavailable {
+				return nil, errors.New("inventory lost")
+			}
+			return []DrainSandbox{{SandboxID: "starting", State: "starting", Skip: true},
+				{SandboxID: "admitted", State: "running"}, {SandboxID: "saved", State: "remote-hibernated"}}, nil
+		}
+		got := day2Result(t, day2Post(day2Mount(t, cfg), "a", `{"maxUnavailable":1}`), 200)
+		if got.Status != "partial" || got.Terminated != 1 || !unavailable && got.Remaining != 2 || unavailable && got.Message == "" {
+			t.Fatalf("final inventory unavailable=%v: %+v", unavailable, got)
+		}
+	}
+}
+
 func TestDay2DrainDryRunDoesNotMutate(t *testing.T) {
 	c := day2TestCluster{nodes: map[string]Day2DrainState{"node-a": {}, "node-b": {}}}
 	cfg := c.config(t, []DrainSandbox{{SandboxID: "pause", Pausable: true}, {SandboxID: "plain"},
 		{SandboxID: "held", Skip: true}, {SandboxID: "stopped", State: "stopped"}, {SandboxID: "plain", Pausable: true}}, nil)
-	cfg.BeginDrain = func(context.Context, string, func(Day2DrainState) error) (bool, error) {
+	cfg.BeginDrain = func(context.Context, string, func(Day2DrainState) error) (bool, uint64, error) {
 		t.Fatal("dry run attempted drain admission")
-		return false, nil
+		return false, 0, nil
 	}
 	w := day2Post(day2Mount(t, cfg), "node-a", `{"dryRun":true,"maxUnavailable":1,"gracePeriodSeconds":9223372036}`)
 	want := day2DrainResult{NodeID: "node-a", DryRun: true, Status: "planned", Hibernated: 1, Terminated: 1, Skipped: 2, Remaining: 1,
@@ -256,7 +289,7 @@ func TestDay2DrainBudget(t *testing.T) {
 func TestDay2DrainConcurrentAdmission(t *testing.T) {
 	c := day2TestCluster{nodes: map[string]Day2DrainState{"a": {}, "b": {}, "c": {}}}
 	entered, unblock := make(chan struct{}), make(chan struct{})
-	cfg := c.config(t, []DrainSandbox{{SandboxID: "sb-a"}}, func(_ context.Context, id, _ string, _ DrainAction) error {
+	cfg := c.config(t, nil, func(_ context.Context, id, _ string, _ DrainAction) error {
 		if id != "a" {
 			t.Errorf("second drain reached backend for %q", id)
 			return nil
@@ -272,6 +305,14 @@ func TestDay2DrainConcurrentAdmission(t *testing.T) {
 		}
 		return nil
 	})
+	cfg.ListSandboxes = func(context.Context, string) ([]DrainSandbox, error) {
+		select {
+		case <-unblock:
+			return nil, nil
+		default:
+			return []DrainSandbox{{SandboxID: "sb-a"}}, nil
+		}
+	}
 	mux := day2Mount(t, cfg)
 	first := make(chan *httptest.ResponseRecorder, 1)
 	const body = `{"maxUnavailable":1}`
@@ -299,12 +340,14 @@ func TestDay2DrainPartialResumeAndSafeErrors(t *testing.T) {
 	list := []DrainSandbox{{SandboxID: "retry", Pausable: true}, {SandboxID: "disappeared"}}
 	cfg := c.config(t, nil, func(_ context.Context, _, id string, _ DrainAction) error {
 		if id == "disappeared" {
+			list = list[:1]
 			return ErrDrainSandboxGone
 		}
 		attempts++
 		if attempts == 1 {
 			return errors.New(secret)
 		}
+		list = nil
 		return nil
 	})
 	cfg.ListSandboxes = func(context.Context, string) ([]DrainSandbox, error) { return list, nil }
@@ -314,7 +357,6 @@ func TestDay2DrainPartialResumeAndSafeErrors(t *testing.T) {
 	if got := day2Result(t, w, http.StatusOK); got.Status != "partial" || got.Failed != 1 || got.Skipped != 1 || got.Remaining != 1 || strings.Contains(w.Body.String(), secret) {
 		t.Fatalf("partial drain: %s", w.Body)
 	}
-	list = list[:1]
 	if got := day2Result(t, day2Post(mux, "a", body), http.StatusOK); got.Status != "completed" || got.Hibernated != 1 || got.Remaining != 0 || attempts != 2 || c.cordons != 0 {
 		t.Fatalf("resume drain: %+v attempts=%d cordons=%d", got, attempts, c.cordons)
 	}
@@ -335,8 +377,8 @@ func TestDay2DrainPartialResumeAndSafeErrors(t *testing.T) {
 		}
 	}
 	cfg.LookupNode = func(context.Context, string) (Day2DrainState, error) { return Day2DrainState{}, errors.New(secret) }
-	cfg.BeginDrain = func(context.Context, string, func(Day2DrainState) error) (bool, error) {
-		return false, errors.New(secret)
+	cfg.BeginDrain = func(context.Context, string, func(Day2DrainState) error) (bool, uint64, error) {
+		return false, 0, errors.New(secret)
 	}
 	mux = day2Mount(t, cfg)
 	for _, pathBody := range []string{body, `{"dryRun":true,"maxUnavailable":1}`} {
@@ -462,6 +504,51 @@ func TestControllerActiveDrain(t *testing.T) {
 	page := f.request(f.public, "GET", events+"?node=node-a", "", nil, 200)
 	if readDesiredNodePolicy(t, f) != after || page["events"].([]any)[0].(map[string]any)["kind"] != observability.EventNodeCordoned {
 		t.Fatalf("resumed drain changed policy or lost events: %v", page)
+	}
+	f.request(f.public, "POST", "/v2/nodes/node-a/ready", `{}`, nil, 200)
+	if ready := readDesiredNodePolicy(t, f); ready.State != "ready" || ready.Revision != after.Revision+1 {
+		t.Fatalf("static ready policy: %+v", ready)
+	}
+}
+
+func TestNodeHardwareAdminView(t *testing.T) {
+	f := newControllerHTTPFixtureConfigured(t, nil, 1, 1, func(c *Config) { c.NodeLeaseSeconds = 300 })
+	f.heartbeats[0].Hardware = &core.NodeHardwareFingerprint{Architecture: "amd64", VCPUs: 8, CPUModel: "CPU 192.0.2.2", StateFilesystem: "xfs"}
+	f.heartbeat(0)
+	if hw := observerAdminNode(t, f).Hardware; hw == nil || hw.Architecture != "amd64" || hw.VCPUs != 8 || hw.StateFilesystem != "xfs" || hw.CPUModel != "" {
+		t.Fatalf("admin hardware projection: %+v", hw)
+	}
+}
+
+func TestDay2NodeHardwareObservations(t *testing.T) {
+	d, nodes := capacityTestRouter(t, 1)
+	n := nodes[0]
+	s := &Server{sandboxGateway: &sandboxGateway{router: d}}
+	h := n.heartbeat
+	h.Hardware = &core.NodeHardwareFingerprint{Architecture: "amd64", VCPUs: 4, CPUModel: "Intel(R) Xeon @ 2.50GHz", KernelRelease: "6.8.0-test", StateFilesystem: "ext4"}
+	want := *h.Hardware
+	if err := d.observe(h); err != nil {
+		t.Fatal(err)
+	}
+	h.Hardware.CPUModel = "mutated"
+	view := s.nodeView(n)
+	if view.Hardware == nil || *view.Hardware != want {
+		t.Fatalf("heartbeat hardware: %+v", view.Hardware)
+	}
+	view.Hardware.KernelRelease = "mutated"
+	if *n.heartbeat.Hardware != want {
+		t.Fatal("node view aliases the stored heartbeat")
+	}
+	capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) {
+		info.Heartbeat.Hardware = &core.NodeHardwareFingerprint{Architecture: "arm64", VCPUs: 8,
+			CPUModel: strings.Repeat("x", 129), KernelRelease: "6.8.0\nprivate", StateFilesystem: "/private"}
+	})
+	if got := s.nodeView(n).Hardware; got == nil || *got != (core.NodeHardwareFingerprint{Architecture: "arm64", VCPUs: 8}) {
+		t.Fatalf("unsafe Info projection: %+v", got)
+	}
+	h.Hardware.Architecture = "bad\narch"
+	if err := d.observe(h); err != nil || s.nodeView(n).Hardware != nil {
+		t.Fatalf("unsafe heartbeat hardware retained or heartbeat rejected: %v", err)
 	}
 }
 

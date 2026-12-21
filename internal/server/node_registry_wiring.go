@@ -114,7 +114,7 @@ func (s *Server) applyNodeDirectory(ctx context.Context, snapshot NodeDirectoryS
 			continue
 		}
 		delete(snapshot.ByID, id)
-		d.projectRegistryDrain(n, row.drainVersion)
+		d.projectRegistryPolicy(n, row)
 		fenced := snapshot.FencedIncarnations[id] == n.info.Owner.Incarnation
 		wasFenced := !n.registryFencedAt.IsZero()
 		if fenced != wasFenced {
@@ -161,7 +161,7 @@ func (s *Server) applyNodeDirectory(ctx context.Context, snapshot NodeDirectoryS
 		n := &executionNode{config: cfg, service: client, registered: true, info: nodeagent.NodeInfo{
 			Owner: owner, RouteTag: core.ExecutionRouteTag(row.NodeID, row.Incarnation, s.cfg.ClusterID),
 		}}
-		n.draining, n.policyVersion = row.drainVersion != 0, row.drainVersion
+		n.draining, n.policyVersion = row.draining, row.policyVersion
 		if snapshot.FencedIncarnations[row.NodeID] == row.Incarnation {
 			n.registryFencedAt = row.UpdatedAt
 		}
@@ -175,10 +175,11 @@ func (s *Server) applyNodeDirectory(ctx context.Context, snapshot NodeDirectoryS
 }
 
 // Caller holds d.mu. Info may have observed the new revision before the
-// directory poll, but only an exact ApplyPolicy ACK proves the cordon.
-func (d *executionRouter) projectRegistryDrain(n *executionNode, version uint64) {
-	if version != 0 && (!n.draining || version > n.policyVersion) {
-		n.draining, n.policyVersion, n.info.PolicyVersion = true, version, 0
+// directory poll, but only an exact ApplyPolicy ACK proves the desired state.
+func (d *executionRouter) projectRegistryPolicy(n *executionNode, row RegisteredNode) {
+	if row.policyVersion != 0 && (row.policyVersion > n.policyVersion || row.policyVersion == n.policyVersion && row.draining != n.draining) {
+		n.draining, n.policyVersion, n.info.PolicyVersion = row.draining, row.policyVersion, 0
+		n.placement.info = nil
 		d.updateEligible(n)
 	}
 }
@@ -223,7 +224,7 @@ func (d *executionRouter) acceptObservedProfile(n *executionNode, info nodeagent
 	n.policyPoolIdentity, n.policyNativeHomeIdentity = info.PoolIdentity, info.NativeHomeIdentity
 	n.maxSnapshots = info.MaxSnapshots
 	n.info.MaxInstances, n.info.MaxSnapshots = info.MaxInstances, info.MaxSnapshots
-	if !n.draining {
+	if n.policyVersion == 0 {
 		n.policyVersion, n.info.PolicyVersion = info.PolicyVersion, info.PolicyVersion
 	}
 	return true

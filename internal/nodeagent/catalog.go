@@ -211,6 +211,9 @@ func (a *Agent) readLocked(ctx context.Context, q command) response {
 		return out
 	}
 
+	if req.Drain {
+		return a.drainInventoryLocked(ctx, req)
+	}
 	entries, err := a.journal.cachedCatalogInstances(ctx)
 	if err != nil {
 		return pending()
@@ -282,6 +285,44 @@ func (a *Agent) readLocked(ctx context.Context, q command) response {
 		dto.Metadata = maps.Clone(dto.Metadata)
 		detachCatalogEgress(&dto.Egress)
 		out.Instances = append(out.Instances, dto)
+	}
+	return out
+}
+
+// A drain accounts for physical custody, not just listable, unexpired leases.
+// Wait for pre-cordon reservations that have not reached SQLite yet.
+func (a *Agent) drainInventoryLocked(ctx context.Context, req CatalogRequest) response {
+	for id := range a.journal.admittingIDs {
+		if code := a.waitAdmissionLocked(ctx, command{ID: id}); code != "" {
+			return refused(code)
+		}
+	}
+	rows, err := a.journal.reader().QueryContext(ctx, `SELECT id, phase, json_extract(CAST(payload AS TEXT), '$.owner')
+		FROM bindings WHERE kind='instance' AND phase NOT IN ('removed','cancelled') AND id>? ORDER BY id LIMIT ?`, req.Cursor, req.Limit+1)
+	if err != nil {
+		return pending()
+	}
+	defer rows.Close()
+	out := response{Complete: true}
+	for rows.Next() {
+		if len(out.Instances) == req.Limit {
+			out.NextCursor, out.Complete = out.Instances[req.Limit-1].ID, false
+			break
+		}
+		var i instanceDTO
+		var owner []byte
+		if rows.Scan(&i.ID, &i.State, &owner) != nil || json.Unmarshal(owner, &i.Owner) != nil {
+			return pending()
+		}
+		if a.egressIntegrityFencedLocked(i.ID) {
+			i.State = "unknown"
+		} else if i.State == "ready" {
+			i.State = "running"
+		}
+		out.Instances = append(out.Instances, i)
+	}
+	if rows.Err() != nil {
+		return pending()
 	}
 	return out
 }
