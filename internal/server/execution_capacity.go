@@ -15,6 +15,7 @@ import (
 
 type placementObservation struct {
 	info             *nodeagent.PlacementInfo
+	hint             nodeagent.PlacementCapacityHint
 	epoch            string
 	sequence         uint64
 	resourceDeadline time.Time
@@ -89,6 +90,7 @@ func (d *executionRouter) acceptPlacement(n *executionNode, info nodeagent.NodeI
 	n.placement.epoch = p.ResourceEpoch
 	n.placement.sequence = p.ResourceSequence
 	n.placement.info = p
+	n.placement.hint = nodeagent.PlacementCapacityHint{}
 	values := p.Capacity.Values
 	remaining := lifetime - time.Duration(*values.SampleAgeMillis)*time.Millisecond
 	rtt := finished.Sub(start.started)
@@ -98,6 +100,54 @@ func (d *executionRouter) acceptPlacement(n *executionNode, info nodeagent.NodeI
 		remaining -= rtt
 	}
 	n.placement.resourceDeadline = finished.Add(remaining)
+	if remaining > 0 {
+		n.clearCooldownOnCapacity()
+	}
+}
+
+// A command can supersede volatile headroom, never renew the owner lease,
+// catalog, storage, disk or policy envelope, or revive invalidated evidence.
+func (d *executionRouter) acceptPlacementHint(n *executionNode, h *nodeagent.PlacementCapacityHint, rtt time.Duration) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	p := &n.placement
+	lifetime := min(10*time.Second, d.lease)
+	if h == nil || d.byID[n.config.ID] != n || p.info == nil || n.policyUnknown ||
+		h.PolicyVersion != n.policyVersion || h.PolicyVersion != n.info.PolicyVersion ||
+		h.ResourceEpoch != p.epoch || h.ResourceSequence <= p.sequence || rtt < 0 || rtt >= lifetime {
+		return
+	}
+	v := p.info.Capacity.Values
+	if h.AvailableSlots < 0 || h.AvailableSlots > n.config.MaxInstances || h.CreateGateOpen != (h.AvailableSlots > 0) ||
+		h.AvailableCPUMilli < 0 || h.AvailableCPUMilli > *v.CapacityCPUMilli ||
+		h.AvailableMemoryBytes < 0 || h.AvailableMemoryBytes > *v.MemoryPoolBytes ||
+		h.ActiveStartupClaims < 0 || h.Waiting < 0 {
+		return
+	}
+	p.sequence, p.hint = h.ResourceSequence, *h
+	p.resourceDeadline = time.Now().Add(lifetime - rtt)
+	n.clearCooldownOnCapacity()
+}
+
+// Keep the full Info immutable. Local outstanding demand is a ranking signal,
+// not a second reservation against these node-authoritative values.
+func (p *placementObservation) headroom() (open bool, cpu, ram, waiting int64) {
+	if h := &p.hint; h.ResourceSequence != 0 {
+		return h.CreateGateOpen, h.AvailableCPUMilli, h.AvailableMemoryBytes, h.Waiting
+	}
+	g, v := p.info.CreateGate, p.info.Capacity.Values
+	return g.State == "open" && g.AvailableSlots != nil && *g.AvailableSlots > 0, *v.AvailableCPUMilli, *v.AvailableMemoryBytes, *v.Waiting
+}
+
+func (n *executionNode) clearCooldownOnCapacity() {
+	if n.cooldownUntil.IsZero() {
+		return
+	}
+	open, cpu, ram, waiting := n.placement.headroom()
+	v := n.placement.info.Capacity.Values
+	if open && cpu >= v.StartupCPUMilliPerVCPU && ram > 0 && (v.StartupOverflowMode != "queue" || waiting < int64(*v.StartupOverflowMaxQueued)) {
+		n.cooldownUntil = time.Time{}
+	}
 }
 
 // Bound scoring and retries, not the search for a fit. Only when no fresh
@@ -109,8 +159,14 @@ func (d *executionRouter) sampleCapacity(r *capacityRequest) {
 	r.sampled = true
 	now := time.Now()
 	for pass := 0; pass < 2 && r.count == 0; pass++ {
+		onlyCooled := true
+		eligible := 0
 		for i := range d.placementOwners {
 			n := d.placementOwners[(d.placementNext+i)%len(d.placementOwners)]
+			cooled := now.Before(n.cooldownUntil)
+			if cooled && !onlyCooled {
+				continue
+			}
 			if pass == 0 {
 				if _, ok := d.capacityDemand(n, r, now); !ok {
 					continue
@@ -125,6 +181,22 @@ func (d *executionRouter) sampleCapacity(r *capacityRequest) {
 					}
 				}
 			}
+			if onlyCooled && !cooled {
+				onlyCooled = false
+				r.count, eligible = 0, 0
+			}
+			if r.p2c {
+				// Reservoir sampling without replacement over every eligible
+				// owner. Only the two draws need ranking or affinity lookups.
+				eligible++
+				if r.count < 2 {
+					r.nodes[r.count] = n
+					r.count++
+				} else if j := p2cDraw(d.p2cDraw, eligible); j < 2 {
+					r.nodes[j] = n
+				}
+				continue
+			}
 			// Keep the top four label preferences, rotating equal scores.
 			pos := r.count
 			if r.labels != nil {
@@ -138,12 +210,12 @@ func (d *executionRouter) sampleCapacity(r *capacityRequest) {
 			r.count = min(r.count+1, placementCandidates)
 			copy(r.nodes[pos+1:r.count], r.nodes[pos:r.count-1])
 			r.nodes[pos] = n
-			if r.count == placementCandidates && r.labels == nil {
+			if !onlyCooled && r.count == placementCandidates && r.labels == nil {
 				break
 			}
 		}
 	}
-	if r.count > 0 {
+	if r.count > 0 && !r.p2c {
 		d.placementNext = r.nodes[r.count-1].placementOrdinal + 1
 	}
 }
@@ -186,6 +258,7 @@ func saturatingAddInt64(a, b int64) int64 {
 
 type capacityRank struct {
 	node                  *executionNode
+	cooled                bool
 	labelPreference       int
 	softTaints            int
 	demand                selectionDemand
@@ -210,7 +283,11 @@ func (d *executionRouter) capacityDemand(n *executionNode, r *capacityRequest, n
 		return selectionDemand{}, false
 	}
 	p := n.placement.info
-	if p == nil || !now.Before(n.placement.resourceDeadline) || !now.Before(n.placement.envelopeDeadline) || p.CreateGate == nil || p.CreateGate.State != "open" || p.CreateGate.AvailableSlots == nil || *p.CreateGate.AvailableSlots <= 0 || p.CreateGate.PolicyVersion == nil || *p.CreateGate.PolicyVersion != n.policyVersion {
+	if p == nil || !now.Before(n.placement.resourceDeadline) || !now.Before(n.placement.envelopeDeadline) || p.CreateGate == nil || p.CreateGate.PolicyVersion == nil || *p.CreateGate.PolicyVersion != n.policyVersion {
+		return selectionDemand{}, false
+	}
+	open, availableCPU, availableRAM, waiting := n.placement.headroom()
+	if !open {
 		return selectionDemand{}, false
 	}
 	profile := r.profile
@@ -232,11 +309,11 @@ func (d *executionRouter) capacityDemand(n *executionNode, r *capacityRequest, n
 	v := p.Capacity.Values
 	cpu := int64(profile.CPUCount) * v.StartupCPUMilliPerVCPU
 	ram := worker.StartupMemoryDemand(int64(profile.MemoryMB)<<20, v.StartupMemoryPercent)
-	cpuAccepting := cpu <= *v.AvailableCPUMilli
+	cpuAccepting := cpu <= availableCPU
 	if v.StartupOverflowMode == "queue" {
-		cpuAccepting = cpu <= *v.CapacityCPUMilli && *v.Waiting < int64(*v.StartupOverflowMaxQueued)
+		cpuAccepting = cpu <= *v.CapacityCPUMilli && waiting < int64(*v.StartupOverflowMaxQueued)
 	}
-	if !cpuAccepting || ram > *v.AvailableMemoryBytes {
+	if !cpuAccepting || ram > availableRAM {
 		return selectionDemand{}, false
 	}
 	var diskBytes, inodes int64
@@ -261,7 +338,8 @@ func (d *executionRouter) rankCapacity(n *executionNode, r *capacityRequest, now
 	}
 	v := n.placement.info.Capacity.Values
 	cpu, ram, diskBytes, inodes := demand.cpuMilli, demand.memoryBytes, demand.diskBytes, demand.inodes
-	pressure := max(pressureBasisPoints(*v.CapacityCPUMilli-*v.AvailableCPUMilli, *v.CapacityCPUMilli), pressureBasisPoints(*v.MemoryPoolBytes-*v.AvailableMemoryBytes, *v.MemoryPoolBytes))
+	_, availableCPU, availableRAM, waiting := n.placement.headroom()
+	pressure := max(pressureBasisPoints(*v.CapacityCPUMilli-availableCPU, *v.CapacityCPUMilli), pressureBasisPoints(*v.MemoryPoolBytes-availableRAM, *v.MemoryPoolBytes))
 	if dk := v.Disk; dk != nil {
 		pressure = max(pressure,
 			pressureBasisPoints(*dk.PoolBytes-*dk.AvailableBytes, *dk.PoolBytes),
@@ -284,8 +362,8 @@ func (d *executionRouter) rankCapacity(n *executionNode, r *capacityRequest, now
 				inodes:      saturatingMulInt64(count, inodes),
 			}
 		}
-		cpuUsed := saturatingAddInt64(*v.CapacityCPUMilli-*v.AvailableCPUMilli, inFlight.cpuMilli)
-		ramUsed := saturatingAddInt64(*v.MemoryPoolBytes-*v.AvailableMemoryBytes, inFlight.memoryBytes)
+		cpuUsed := saturatingAddInt64(*v.CapacityCPUMilli-availableCPU, inFlight.cpuMilli)
+		ramUsed := saturatingAddInt64(*v.MemoryPoolBytes-availableRAM, inFlight.memoryBytes)
 		effectivePressure = max(pressure, pressureBasisPoints(cpuUsed, *v.CapacityCPUMilli), pressureBasisPoints(ramUsed, *v.MemoryPoolBytes))
 		if dk := v.Disk; dk != nil {
 			diskUsed := saturatingAddInt64(*dk.PoolBytes-*dk.AvailableBytes, inFlight.diskBytes)
@@ -293,8 +371,8 @@ func (d *executionRouter) rankCapacity(n *executionNode, r *capacityRequest, now
 			effectivePressure = max(effectivePressure, pressureBasisPoints(diskUsed, *dk.PoolBytes), pressureBasisPoints(inodesUsed, *dk.InodePool))
 		}
 	}
-	immediateCPU := cpu <= *v.AvailableCPUMilli
-	projectedCapacityFit := inFlight.memoryBytes <= *v.AvailableMemoryBytes-ram
+	immediateCPU := cpu <= availableCPU
+	projectedCapacityFit := inFlight.memoryBytes <= availableRAM-ram
 	if dk := v.Disk; dk != nil {
 		projectedCapacityFit = projectedCapacityFit &&
 			inFlight.diskBytes <= *dk.AvailableBytes-diskBytes &&
@@ -302,16 +380,17 @@ func (d *executionRouter) rankCapacity(n *executionNode, r *capacityRequest, now
 	}
 	return capacityRank{
 		node:                  n,
+		cooled:                now.Before(n.cooldownUntil),
 		demand:                demand,
 		pressure:              pressure,
 		effectivePressure:     d.nodePressure(n, effectivePressure, now),
 		labelPreference:       r.labels[n],
 		softTaints:            d.softTaints(n, r.tolerations),
 		startupSlots:          uint64(max(1, *v.CapacityCPUMilli/max(1, cpu))),
-		preferred:             pressure <= 8000 && *v.Waiting == 0 && n.outstanding < preferredLocalOutstanding,
+		preferred:             pressure <= 8000 && waiting == 0 && n.outstanding < preferredLocalOutstanding,
 		immediateCPU:          immediateCPU,
 		projectedCapacityFit:  projectedCapacityFit,
-		projectedImmediateCPU: immediateCPU && inFlight.cpuMilli <= *v.AvailableCPUMilli-cpu,
+		projectedImmediateCPU: immediateCPU && inFlight.cpuMilli <= availableCPU-cpu,
 	}, true
 }
 
@@ -320,8 +399,10 @@ func betterCapacity(a, b capacityRank) bool {
 	return better || tied && a.node.config.ID < b.node.config.ID
 }
 
-// Compare all placement criteria before the final node-ID or P2C tie-break.
-func compareCapacity(a, b capacityRank) (better, tied bool) {
+func compareCapacityFit(a, b capacityRank) (better, tied bool) {
+	if a.cooled != b.cooled {
+		return !a.cooled, false
+	}
 	if a.labelPreference != b.labelPreference {
 		return a.labelPreference > b.labelPreference, false
 	}
@@ -341,6 +422,13 @@ func compareCapacity(a, b capacityRank) (better, tied bool) {
 	// Prefer a whole remaining startup slot over lower fractional pressure.
 	if a.projectedImmediateCPU != b.projectedImmediateCPU {
 		return a.projectedImmediateCPU, false
+	}
+	return false, true
+}
+
+func compareCapacity(a, b capacityRank) (better, tied bool) {
+	if better, tied := compareCapacityFit(a, b); !tied {
+		return better, false
 	}
 	if ap, bp := a.rankPressure(), b.rankPressure(); ap != bp {
 		return ap < bp, false
@@ -486,7 +574,7 @@ func (d *executionRouter) capacityCandidate(ctx context.Context, r *capacityRequ
 		return nil, nil, err
 	}
 	r.refreshed = true
-	// Refresh only the existing four-owner sample, never select a new owner. Each
+	// Refresh only the existing bounded sample, never select a new owner. Each
 	// owner has at most one coalesced in-flight observation so concurrent creates
 	// share the fresh snapshot instead of invalidating each other's generations.
 	probeCtx, cancel := context.WithTimeout(ctx, observationTimeout)

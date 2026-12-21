@@ -53,6 +53,7 @@ type Config struct {
 	NodeTaints                   map[string][]NodeTaint       `json:"nodeTaints,omitempty"`
 	BurstPressure                *BurstPressureConfig         `json:"burstPressure,omitempty"`
 	WriteGuard                   *WriteGuardConfig            `json:"writeGuard,omitempty"`
+	MaxConcurrentCreates         int                          `json:"maxConcurrentCreates,omitempty"`
 	NodeFailover                 *NodeFailoverConfig          `json:"nodeFailover,omitempty"`
 	PhaseTrace                   bool                         `json:"phaseTrace,omitempty"`
 	NodeRegistry                 *NodeRegistryConfig          `json:"nodeRegistry,omitempty"`

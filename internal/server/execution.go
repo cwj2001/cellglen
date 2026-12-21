@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"slices"
 	"sort"
 	"sync"
@@ -16,6 +17,7 @@ import (
 const observationTimeout = 2 * time.Second
 const offlineCatalogProbeTimeout = 200 * time.Millisecond
 const placementCandidates = 4
+const maxCreateAttempts = 2
 
 // executionRouter has no policy-store dependency. Its pinned owner directory
 // is a locator, never an authorization or lifecycle cache.
@@ -81,6 +83,7 @@ type executionNode struct {
 	catalogRefresh         chan struct{}
 	placement              placementObservation
 	placementOrdinal       int
+	cooldownUntil          time.Time
 }
 
 type nodeObservationState struct {
@@ -126,6 +129,13 @@ func (d *executionRouter) install(n *executionNode) error {
 	n.slot = -1
 	n.catalogRefresh = make(chan struct{}, 1)
 	d.byID[n.config.ID], d.byTag[n.info.RouteTag] = n, n
+	if source, ok := n.service.(interface {
+		SetPlacementHintObserver(func(*nodeagent.PlacementCapacityHint, time.Duration))
+	}); ok {
+		source.SetPlacementHintObserver(func(h *nodeagent.PlacementCapacityHint, rtt time.Duration) {
+			d.acceptPlacementHint(n, h, rtt)
+		})
+	}
 	// This envelope changes with policy application; it is not an original wire
 	// reply. Keep versioned placement only in its separately validated authority.
 	n.info.Placement = nil
@@ -300,6 +310,22 @@ func (d *executionRouter) updateEligible(n *executionNode) {
 		n.slot = -1
 	}
 }
+
+// Size DB-free admission from the current directory, including registry
+// arrivals. Selection and the node remain authoritative for individual fits.
+func (d *executionRouter) createLimit() int {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	limit := 0
+	for _, n := range d.eligible {
+		if n.config.MaxInstances >= maxSelectionHints-limit {
+			return maxSelectionHints
+		}
+		limit += n.config.MaxInstances
+	}
+	return max(16, limit)
+}
+
 func (d *executionRouter) candidate(ctx context.Context) (*executionNode, error) {
 	node, _, err := d.selectCandidate(ctx, "", false, nil, nil, nil)
 	return node, err
@@ -318,16 +344,15 @@ func (d *executionRouter) automaticCandidate(ctx context.Context, excluded []*ex
 
 func (d *executionRouter) selectCandidate(ctx context.Context, templateID string, tracked bool, excluded []*executionNode, labels labelScores, tolerations []Toleration) (*executionNode, func(), error) {
 	d.mu.Lock()
-	var now time.Time
+	now := time.Now()
 	if tracked {
-		now = time.Now()
 		d.expireSelections(now)
 	}
 	var negative [placementCandidates]*executionNode
 	count := 0
-	var best *executionNode
+	var best, cooled *executionNode
 	start := d.next
-	if templateID != "" || len(d.nodeTaints) != 0 {
+	if tracked || templateID != "" || len(d.nodeTaints) != 0 {
 		// Refresh lease eligibility before scanning so swap-removals cannot
 		// perturb the rotated pass over template-capable owners.
 		for index := len(d.eligible) - 1; index >= 0; index-- {
@@ -345,6 +370,12 @@ func (d *executionRouter) selectCandidate(ctx context.Context, templateID string
 				if _, ok := n.templateFor(templateID); !ok {
 					continue
 				}
+			}
+			if now.Before(n.cooldownUntil) {
+				if cooled == nil || n.heartbeat.Accepting && !cooled.heartbeat.Accepting {
+					cooled = n
+				}
+				continue
 			}
 			matched++
 			if n.heartbeat.Accepting {
@@ -379,22 +410,8 @@ func (d *executionRouter) selectCandidate(ctx context.Context, templateID string
 				continue
 			}
 			if n.heartbeat.Accepting {
-				if !tracked {
-					d.mu.Unlock()
-					return n, nil, nil
-				}
-				if n.outstanding == 0 && labels == nil && d.burst == nil {
-					complete, err := d.trackSelection(n)
-					d.mu.Unlock()
-					if err != nil {
-						return nil, nil, err
-					}
-					return n, complete, nil
-				}
-				if d.betterSelection(n, best, labels, tolerations, now) {
-					best = n
-				}
-				continue
+				d.mu.Unlock()
+				return n, nil, nil
 			}
 			duplicate := false
 			for _, previous := range negative[:count] {
@@ -408,6 +425,13 @@ func (d *executionRouter) selectCandidate(ctx context.Context, templateID string
 	}
 	if tracked {
 		d.next = start + 1
+	}
+	if best == nil && cooled != nil {
+		if cooled.heartbeat.Accepting {
+			best = cooled
+		} else if count == 0 {
+			negative[0], count = cooled, 1
+		}
 	}
 	if best != nil {
 		if !tracked {
@@ -423,6 +447,36 @@ func (d *executionRouter) selectCandidate(ctx context.Context, templateID string
 	}
 	d.mu.Unlock()
 	return d.probeCandidates(ctx, templateID, negative[:count], tracked, excluded, labels, tolerations)
+}
+
+// A new owner means a new anonymous execution ID. Only an authoritative
+// refusal before admission makes that safe, never a missing or late reply.
+func (n *executionNode) isSpilloverRefusal(err error) bool {
+	var e *nodeagent.Error
+	if !nodeagent.NotAccepted(err) || !errors.As(err, &e) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if n.config.Address != "" && !e.AuthenticatedDisposition() {
+		return false
+	}
+	switch e.Code {
+	case "node_capacity", "node_draining", "policy_version_conflict", "template_unavailable", "template_manifest_mismatch", "closed":
+		return true
+	}
+	return false
+}
+
+func (d *executionRouter) coolDown(n *executionNode, h *nodeagent.PlacementCapacityHint) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	until := time.Now().Add(250*time.Millisecond + rand.N(250*time.Millisecond))
+	if until.After(n.cooldownUntil) {
+		n.cooldownUntil = until
+	}
+	// A newer successful completion may have overtaken the refusal in transit.
+	if h != nil && n.placement.info != nil && h.ResourceEpoch == n.placement.epoch && h.ResourceSequence < n.placement.sequence {
+		n.clearCooldownOnCapacity()
+	}
 }
 
 func (d *executionRouter) probeCandidates(ctx context.Context, templateID string, negative []*executionNode, tracked bool, excluded []*executionNode, labels labelScores, tolerations []Toleration) (*executionNode, func(), error) {

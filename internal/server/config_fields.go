@@ -42,6 +42,9 @@ func validateSchedulingConfig(cfg Config) error {
 	if cfg.PlacementP2C && cfg.PlacementProfile != "capacity-v1" {
 		return errors.New("placementP2C requires placementProfile capacity-v1")
 	}
+	if cfg.MaxConcurrentCreates < 0 || cfg.MaxConcurrentCreates > maxSelectionHints {
+		return fmt.Errorf("maxConcurrentCreates must be between 0 and %d", maxSelectionHints)
+	}
 	if cfg.WriteGuard != nil {
 		if err := cfg.WriteGuard.validate(); err != nil {
 			return fmt.Errorf("writeGuard: %w", err)

@@ -62,6 +62,9 @@ func (d *executionRouter) betterSelection(n, best *executionNode, labels labelSc
 	if best == nil {
 		return true
 	}
+	if now.Before(n.cooldownUntil) != now.Before(best.cooldownUntil) {
+		return !now.Before(n.cooldownUntil)
+	}
 	if labels[n] != labels[best] {
 		return labels[n] > labels[best]
 	}

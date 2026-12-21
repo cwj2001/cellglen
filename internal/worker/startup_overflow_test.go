@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -86,9 +87,56 @@ func TestStartupOverflowConfigValidation(t *testing.T) {
 	}
 	n := openNumeric(t, filepath.Join(t.TempDir(), "node"), Guaranteed, 8<<30, numericReader())
 	p := n.StartupOverflow()
-	// 4000m capacity / 1000m per vCPU = 4 concurrent starts; eight waves queue.
-	if p.Mode != "queue" || p.MaxWaitSeconds != 30 || p.MaxQueued != 32 {
+	if p.Mode != "queue" || p.MaxSojourn() != 500*time.Millisecond || p.MaxQueued != n.MaxConcurrentStarts() {
 		t.Fatalf("defaults: %+v", p)
+	}
+}
+
+func TestStartupSlotSojournAndOperatorOverride(t *testing.T) {
+	for _, custom := range []bool{false, true} {
+		n, _ := diagnosticResourcePool(t)
+		if custom {
+			n.cfg.StartupOverflow = &StartupOverflowConfig{Mode: "queue", MaxQueued: 2, MaxWaitSeconds: 3}
+		}
+		synctest.Test(t, func(t *testing.T) {
+			release, err := n.AcquireStartupSlot(t.Context(), 4000)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			done := make(chan error, 2)
+			wait := func() {
+				_, err := n.AcquireStartupSlot(t.Context(), 1000)
+				done <- err
+			}
+			go wait()
+			synctest.Wait()
+			time.Sleep(200 * time.Millisecond)
+			go wait()
+			synctest.Wait()
+			if custom {
+				if len(done) != 0 {
+					t.Fatal("automatic sojourn target applied to explicit queue")
+				}
+				full := time.Now()
+				if _, err := n.AcquireStartupSlot(t.Context(), 1000); !errors.Is(err, ErrResourceUnavailable) || time.Now() != full {
+					t.Fatalf("custom queue bound: %v", err)
+				}
+				time.Sleep(2800 * time.Millisecond)
+			} else {
+				if len(done) != 1 {
+					t.Fatal("backlogged queue did not shed a new arrival at 200ms")
+				}
+				time.Sleep(300 * time.Millisecond)
+			}
+			synctest.Wait()
+			if len(done) != 2 && !custom || len(done) != 1 && custom {
+				t.Fatalf("unexpected completions at first deadline: %d", len(done))
+			}
+			if !errors.Is(<-done, ErrResourceUnavailable) || !errors.Is(<-done, ErrResourceUnavailable) {
+				t.Fatal("waiter did not expire with a capacity refusal")
+			}
+		})
 	}
 }
 

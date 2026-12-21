@@ -28,6 +28,7 @@ import (
 
 type Agent struct {
 	serviceMethods
+	placementHints
 	cfg                          Config
 	engine                       worker.Engine
 	directPeer                   worker.DirectPeerEngine
@@ -572,6 +573,9 @@ func (a *Agent) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	defer a.wg.Done()
 	out := a.dispatch(r.Context(), q, &owner)
 	out.Owner = owner
+	if one(r, headerPlacementHint) != "1" {
+		out.PlacementHint = nil
+	}
 	answer(w, out)
 }
 
@@ -611,7 +615,17 @@ func (a *Agent) dispatch(ctx context.Context, q command, o *core.ExecutionOwner)
 	stop := context.AfterFunc(lifetime, cancel)
 	defer stop()
 	defer cancel()
-	return a.execute(run, q)
+	started := time.Now()
+	out = a.execute(run, q)
+	// Only the delivery copy carries feedback, never a journaled result.
+	if q.Operation == "create" || q.Operation == "restore" || q.Operation == "remove" ||
+		out.Code == "node_capacity" || out.Code == "node_draining" {
+		out.PlacementHint = a.placementHint()
+		if o == nil {
+			a.reportHint(out.PlacementHint, started)
+		}
+	}
+	return out
 }
 func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 	if g == 0 {

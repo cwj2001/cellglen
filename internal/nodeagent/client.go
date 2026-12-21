@@ -21,6 +21,7 @@ import (
 
 type Client struct {
 	serviceMethods
+	placementHints
 	cfg              ClientConfig
 	base             url.URL
 	http             *http.Client
@@ -105,6 +106,8 @@ func (c *Client) call(ctx context.Context, q command) (response, error) {
 	}
 	headers(r, c.cfg.NodeID, c.cfg.Incarnation, c.cfg.ClusterID, generation)
 	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set(headerPlacementHint, "1")
+	started := time.Now()
 	res, e := c.http.Do(r)
 	if e != nil {
 		var certVerify *tls.CertificateVerificationError
@@ -179,6 +182,9 @@ func (c *Client) call(ctx context.Context, q command) (response, error) {
 	err := remoteError(out)
 	if remote, ok := err.(*Error); ok {
 		remote.authenticatedDisposition = true
+	}
+	if out.PlacementHint != nil {
+		c.reportHint(out.PlacementHint, started)
 	}
 	return out, err
 }
