@@ -399,9 +399,21 @@ func TestFCUFFDLayeredOverlayRestore(t *testing.T) {
 		b, err := f.pinMemOverlay(ctx, t.TempDir(), o)
 		o.close()
 		fcMust(t, err)
+		_, _, err = f.startUFFD(id, b)
+		fcMust(t, err)
 		data := make([]byte, page)
 		fcMust(t, b.ReadAt(data, 2*page))
-		fcMust(t, b.Close())
+		if got := f.sealHotChunkHint(id); !slices.Equal(got, []uint64{0}) {
+			t.Fatalf("%s: missing inherited demand: %v", id, got)
+		}
+		if id == "parent" {
+			fcMust(t, f.closeUFFD(id))
+		} else {
+			fcMust(t, f.CloseUFFD())
+		}
+		if f.sealHotChunkHint(id) != nil {
+			t.Fatalf("%s: closed handler retained hints", id)
+		}
 		if !bytes.Equal(data, want[2*page:3*page]) {
 			t.Fatalf("%s: wrong inherited page", id)
 		}

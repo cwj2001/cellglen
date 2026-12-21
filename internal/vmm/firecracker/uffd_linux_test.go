@@ -467,6 +467,89 @@ func TestUFFDSparsePageIn(t *testing.T) {
 	}
 }
 
+func TestUFFDIndexedSparsePlans(t *testing.T) {
+	p := int64(os.Getpagesize())
+	for _, pages := range []map[int]byte{nil, {1: 1, 2: 2, 5: 5, 8: 8, 12: 12, 15: 15}} {
+		path := uffdFile(t, 16, pages)
+		b := uffdOpen(t, path)
+		defer b.Close()
+		live, err := os.Open(path)
+		uffdMust(t, err)
+		defer live.Close()
+		fd := int(live.Fd())
+		_, err = b.file.Seek(17, 0)
+		uffdMust(t, err)
+		for _, page := range []int64{p, 2 * p, 4 * p, 8 * p} {
+			for off := int64(0); off < b.Size(); off += page {
+				boundary, err := unix.Seek(fd, off, unix.SEEK_DATA)
+				hole := boundary > off
+				if err == nil && !hole {
+					boundary, err = unix.Seek(fd, off, unix.SEEK_HOLE)
+				}
+				switch err {
+				case unix.ENXIO:
+					boundary, hole = b.Size(), true
+				case unix.EINVAL, unix.ENOTSUP:
+					boundary, hole = b.Size(), false
+				default:
+					uffdMust(t, err)
+				}
+				span := (boundary - off) / page * page
+				if span == 0 {
+					span, hole = page, false // the first page straddles an extent
+				}
+				for n := page; n <= b.Size()-off; n += page {
+					got, zero, err := b.PlanBatch(off, n, page)
+					if err != nil || got != min(n, span) || zero != hole {
+						t.Fatalf("plan %d+%d page=%d: %d zero=%t err=%v, live %d zero=%t", off, n, page, got, zero, err, min(n, span), hole)
+					}
+				}
+			}
+		}
+		if _, _, err := b.PlanBatch(b.Size(), p, p); err == nil {
+			t.Fatal("accepted a fault at EOF")
+		}
+		if pos, err := b.file.Seek(0, 1); err != nil || pos != 17 {
+			t.Fatalf("planning sought on the backing: %d, %v", pos, err)
+		}
+	}
+}
+
+func TestUFFDIndexedSparseUnalignedAndUnsupported(t *testing.T) {
+	const page = 4096
+	// Neither boundary is page-aligned. Both mixed pages must be read.
+	b := SparseFileUFFDBacking{size: 4 * page, boundaries: []int64{page + 1, 3*page - 1}}
+	for i, wantZero := range []bool{true, false, false, true} {
+		off := int64(i * page)
+		if n, zero, err := b.PlanBatch(off, b.Size()-off, page); err != nil || n != page || zero != wantZero {
+			t.Fatalf("page %d: %d zero=%t err=%v", i, n, zero, err)
+		}
+	}
+	for _, errno := range []error{unix.EINVAL, unix.ENOTSUP, unix.EIO} {
+		for _, failAt := range []int{1, 4} {
+			calls := 0
+			index, err := uffdSparseBoundaries(b.Size(), func(off int64, whence int) (int64, error) {
+				calls++
+				if calls == failAt {
+					return -1, errno
+				}
+				return off + page, nil
+			})
+			if errno == unix.EIO {
+				if !errors.Is(err, errno) {
+					t.Fatalf("lost scan error: %v", err)
+				}
+				continue
+			}
+			uffdMust(t, err)
+			b.boundaries = index
+			if n, zero, err := b.PlanBatch(0, b.Size(), page); err != nil || n != b.Size() || zero {
+				t.Fatalf("unsupported seek %v left a hole: %d zero=%t err=%v", errno, n, zero, err)
+			}
+		}
+	}
+}
+
 func TestUFFDBackingValidation(t *testing.T) {
 	path := uffdFile(t, 3, nil)
 	dir := t.TempDir()
@@ -1082,6 +1165,9 @@ func TestUFFDSharedPollers(t *testing.T) {
 		vm := &vms[i]
 		path := filepath.Join(dir, fmt.Sprintf("%d.sock", i))
 		vm.h = uffdStartTest(t, path, uffdOpen(t, mem), withUFFDOps(&vm.ops))
+		if i == 0 && uffdActivePollerShards() != 1 {
+			t.Fatal("first registration started more than one shard")
+		}
 		vm.payload = uffdJSON(t, UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: page, Offset: uint64(i) * page})
 		pair := uffdSocketPair(t)
 		vm.conn, vm.peer = uffdConnect(t, path), pair[1]
@@ -1113,12 +1199,23 @@ func TestUFFDSharedPollers(t *testing.T) {
 		uffdWait(t, vms[i].h.Ready())
 		uffdMust(t, vms[i].h.Err())
 	}
-	shards := min(max(runtime.NumCPU(), 2), 8)
+	shards := min(max(runtime.NumCPU(), 2), 32)
 	// Per VM: backing, received fd and test peer. Only the pollers own
 	// epoll/eventfd pairs, and all client goroutines have returned.
 	uffdCheckResources(t, shards, before+3*count+2*shards, goroutines+shards)
-	for i := range vms {
+	// Drain just one round-robin slot. Its goroutine and both descriptors
+	// must disappear even though all the other slots are still busy.
+	left := count
+	for i := 0; i < count; i += shards {
 		uffdMust(t, unix.Close(vms[i].peer))
+		uffdWait(t, vms[i].h.Done())
+		left--
+	}
+	uffdCheckResources(t, shards-1, before+3*left+2*(shards-1), goroutines+shards-1)
+	for i := range vms {
+		if i%shards != 0 {
+			uffdMust(t, unix.Close(vms[i].peer))
+		}
 	}
 	for i := range vms {
 		vm := &vms[i]

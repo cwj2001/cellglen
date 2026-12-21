@@ -231,6 +231,8 @@ type SparseFileUFFDBacking struct {
 	file      *os.File
 	size      int64
 	closeFile bool
+	// Alternating data starts and ends, in bytes (not guest pages).
+	boundaries []int64
 }
 
 func OpenSparseFileUFFDBacking(path string) (*SparseFileUFFDBacking, error) {
@@ -243,13 +245,52 @@ func OpenSparseFileUFFDBacking(path string) (*SparseFileUFFDBacking, error) {
 		f.Close()
 		return nil, errors.Join(errors.New("UFFD backing must be a nonempty regular file"), err)
 	}
-	return NewSparseFileUFFDBacking(f, st.Size(), true), nil
+	b, err := NewSparseFileUFFDBacking(f, st.Size(), true)
+	if err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	return b, nil
 }
 
-// NewSparseFileUFFDBacking wraps an already verified, pinned file. SEEK_DATA
-// and SEEK_HOLE change its seek position; all data reads use pread.
-func NewSparseFileUFFDBacking(f *os.File, size int64, closeFile bool) *SparseFileUFFDBacking {
-	return &SparseFileUFFDBacking{file: f, size: size, closeFile: closeFile}
+// NewSparseFileUFFDBacking indexes an immutable, pinned file before handing
+// it to the poller. Only this scan moves the file position. The caller keeps
+// ownership on error; on success closeFile determines who closes the file.
+func NewSparseFileUFFDBacking(f *os.File, size int64, closeFile bool) (*SparseFileUFFDBacking, error) {
+	fd := int(f.Fd())
+	boundaries, err := uffdSparseBoundaries(size, func(off int64, whence int) (int64, error) {
+		return unix.Seek(fd, off, whence)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &SparseFileUFFDBacking{file: f, size: size, closeFile: closeFile, boundaries: boundaries}, nil
+}
+
+func uffdSparseBoundaries(size int64, seek func(int64, int) (int64, error)) ([]int64, error) {
+	var boundaries []int64
+	for pos := int64(0); pos < size; {
+		start, err := seek(pos, unix.SEEK_DATA)
+		if err == unix.ENXIO {
+			break // trailing hole, possibly the entire file
+		}
+		var end int64
+		if err == nil {
+			end, err = seek(start, unix.SEEK_HOLE)
+		}
+		if err == unix.EINVAL || err == unix.ENOTSUP {
+			// Discard even a partial index. Unsupported seeks prove no holes.
+			return []int64{0, size}, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if start < pos || end <= start || end > size {
+			return nil, errors.New("invalid sparse UFFD extent")
+		}
+		boundaries = append(boundaries, start, end)
+		pos = end
+	}
+	return boundaries, nil
 }
 
 func (b *SparseFileUFFDBacking) Size() int64 { return b.size }
@@ -268,21 +309,11 @@ func (b *SparseFileUFFDBacking) PlanBatch(off, n, page int64) (int64, bool, erro
 	if !validUFFDWindow(b.size, off, n, page) {
 		return 0, false, errors.New("invalid sparse UFFD window")
 	}
-	fd := int(b.file.Fd())
-	boundary, err := unix.Seek(fd, off, unix.SEEK_DATA)
-	if err == unix.ENXIO {
-		return n, true, nil // no more data through EOF
+	i := sort.Search(len(b.boundaries), func(i int) bool { return b.boundaries[i] > off })
+	if i == len(b.boundaries) {
+		return n, true, nil
 	}
-	hole := boundary > off
-	if err == nil && !hole {
-		boundary, err = unix.Seek(fd, off, unix.SEEK_HOLE)
-	}
-	if err == unix.EINVAL || err == unix.ENOTSUP {
-		return n, false, nil // lack of sparse-seek support is never evidence of a hole
-	}
-	if err != nil {
-		return 0, false, err
-	}
+	boundary, hole := b.boundaries[i], i%2 == 0
 	// A filesystem block boundary can fall inside a (huge) page. Read that
 	// page rather than rounding a hole up and silently losing its data.
 	if boundary-off < page {
@@ -371,7 +402,11 @@ func NewFileOverlayUFFDBacking(base UFFDBacking, file *os.File, ranges []Overlay
 	if !st.Mode().IsRegular() || base == nil || st.Size() != base.Size() {
 		return nil, errors.New("invalid UFFD overlay file")
 	}
-	b := &OverlayUFFDBacking{base: base, ranges: ranges, file: NewSparseFileUFFDBacking(file, st.Size(), true), closeBase: true}
+	indexed, err := NewSparseFileUFFDBacking(file, st.Size(), true)
+	if err != nil {
+		return nil, err
+	}
+	b := &OverlayUFFDBacking{base: base, ranges: ranges, file: indexed, closeBase: true}
 	return b.validate()
 }
 
@@ -699,7 +734,7 @@ func (h *UFFDHandler) Close() error {
 }
 
 var (
-	uffdPollerPool = make([]uffdPoller, min(max(runtime.NumCPU(), 2), 8))
+	uffdPollerPool = make([]uffdPoller, min(max(runtime.NumCPU(), 2), 32))
 	uffdNextID     atomic.Uint64
 	errUFFDStopped = errors.New("UFFD stopped")
 	errUFFDRetry   = errors.New("retry UFFD ioctl")
@@ -853,8 +888,11 @@ func NewUFFDHandler(sockPath string, backing UFFDBacking, opts ...UFFDOption) (*
 	if backing == nil || backing.Size() <= 0 || sockPath == "" || sockPath[0] == '@' || strings.IndexByte(sockPath, 0) >= 0 {
 		return nil, errors.New("invalid UFFD socket path or backing")
 	}
-	h := &UFFDHandler{path: sockPath, prefetch: 64 << 10, timeout: 15 * time.Second, ops: linuxUFFDOps{},
+	h := &UFFDHandler{path: sockPath, prefetch: uffdDefaultPrefetch, timeout: 15 * time.Second, ops: linuxUFFDOps{},
 		ready: make(chan struct{}), done: make(chan struct{}), pidFD: -1}
+	if _, hot := backing.(*HotSetUFFDBacking); hot {
+		h.prefetch = uffdHotPrefetch // PlanBatch narrows cold and partly resident spans.
+	}
 	for _, opt := range opts {
 		opt(h)
 	}
@@ -1452,7 +1490,7 @@ func (l *uffdSession) buffer(n int64) []byte {
 	if int64(len(l.scratch)) < n {
 		// UFFDIO_COPY needs a host-page aligned source, even for huge guests.
 		align := os.Getpagesize()
-		buf := make([]byte, max(int(n), l.prefetch)+align-1)
+		buf := make([]byte, max(int(n), min(l.prefetch, uffdDefaultPrefetch))+align-1)
 		start := -uintptr(unsafe.Pointer(&buf[0])) & uintptr(align-1)
 		l.scratch = buf[start:]
 	}
@@ -1499,8 +1537,12 @@ func (l *uffdSession) fault(addr uint64, removed bool) error {
 			}
 		}
 		if !ok {
+			// A template may have been evicted between planning and copying.
+			if _, hot := l.backing.(*HotSetUFFDBacking); hot {
+				n = min(n, max(int64(page), uffdDefaultPrefetch))
+			}
 			l.retry = uffdRetry{region: r, idx: idx, addr: addr, length: n}
-			l.reading, l.readOff = buf, off
+			l.reading, l.readOff = buf[:n], off
 			l.poller.queueRead(l)
 			return nil
 		}

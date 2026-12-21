@@ -129,7 +129,8 @@ func TestRangeChunkUFFDBacking(t *testing.T) {
 	if entry, ok := reader.ChunkEntry(0); !ok || entry.Flags != checkpointstore.RangeChunkFlagZstd {
 		t.Fatalf("expected compressed first chunk: %+v", entry)
 	}
-	base := firecracker.NewSparseFileUFFDBacking(file, int64(len(want)), true)
+	base, err := firecracker.NewSparseFileUFFDBacking(file, int64(len(want)), true)
+	fcMust(t, err)
 	b, err := NewRangeChunkUFFDBacking(ctx, reader, base, true)
 	cancel() // A page fault is independent of the short-lived startup request.
 	fcMust(t, err)
@@ -252,7 +253,11 @@ func TestRangeChunkUFFDShortInteriorChunks(t *testing.T) {
 	want := append(make([]byte, page/2), bytes.Repeat([]byte{17}, page+page/2)...)
 	data, err := checkpointstore.EncodeRangeChunkedObject([][]byte{want[:page/2], want[page/2 : page+1], want[page+1:]}, page, checkpointstore.EncodeRangeChunkOptions{SparseZeros: true})
 	fcMust(t, err)
-	wrong := firecracker.NewSparseFileUFFDBacking(nil, page, false)
+	path := filepath.Join(t.TempDir(), "snapshot.mem")
+	fcSparseDisk(t, path, page)
+	wrong, err := firecracker.OpenSparseFileUFFDBacking(path)
+	fcMust(t, err)
+	defer wrong.Close()
 	if _, err = NewRangeChunkUFFDBacking(t.Context(), fcRangeReader(t, data), wrong, true); err == nil {
 		t.Fatal("accepted mismatched base")
 	}
