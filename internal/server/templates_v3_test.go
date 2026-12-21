@@ -209,6 +209,16 @@ func TestOnlineTemplateRequestsRejectInvalidInput(t *testing.T) {
 	f.request(f.public, "GET", "/v3/templates/nope/builds/nope/status", "", nil, 404)
 }
 
+func TestOnlineTemplateBrowserPreset(t *testing.T) {
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{Delay: time.Hour}}, 0)
+	f.request(f.public, "POST", "/v3/templates", `{"templateID":"web","preset":"browser","chromiumFlags":["--ignore-certificate-errors"]}`, nil, http.StatusBadRequest)
+	f.request(f.public, "POST", "/v3/templates", `{"templateID":"web","preset":"browser","shmMiB":512,"chromiumFlags":["--headless=new","--lang=en-GB"]}`, nil, http.StatusAccepted)
+	rec, err := f.app.templateBuilds.GetTemplate(t.Context(), "web")
+	if err != nil || rec.Spec.Preset != "browser" || rec.Spec.ShmMiB != 512 || !slices.Equal(rec.Spec.ChromiumFlags, []string{"--headless=new", "--lang=en-GB"}) {
+		t.Fatalf("reserved browser spec: %+v, %v", rec.Spec, err)
+	}
+}
+
 func awaitOnlineTemplate(t *testing.T, f *controllerHTTPFixture, build map[string]any, want string) (string, map[string]any) {
 	t.Helper()
 	path := "/v3/templates/" + build["templateID"].(string) + "/builds/" + build["buildID"].(string) + "/status"

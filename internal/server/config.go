@@ -32,6 +32,7 @@ type Config struct {
 	HTTPPorts                    []int                        `json:"httpPorts,omitempty"`
 	SandboxDomain                string                       `json:"sandboxDomain,omitempty"`
 	PublicAppPorts               []int                        `json:"publicAppPorts,omitempty"`
+	AllowedWebSocketOrigins      []string                     `json:"allowedWebSocketOrigins,omitempty"`
 	Worker                       worker.Config                `json:"worker"`
 	NodeResources                worker.NodeResourceConfig    `json:"nodeResources"`
 	APIKeySHA256                 string                       `json:"apiKeySha256"`

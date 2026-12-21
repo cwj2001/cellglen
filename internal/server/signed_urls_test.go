@@ -112,10 +112,18 @@ func TestSandboxHostAndSignedFileHelpers(t *testing.T) {
 
 func TestLocalPublicPortConfig(t *testing.T) {
 	base := Config{Listen: "127.0.0.1:0", ManagementBodyTimeoutSeconds: 2, TemplateID: "test", DefaultTimeoutSeconds: 30, MaxTimeoutSeconds: 60, MaxInstances: 1, PortMin: 40000, PortMax: 40099, Worker: worker.Config{CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256, OperationTimeoutSeconds: 2}, APIKeySHA256: strings.Repeat("a", 64), SandboxDomain: "Apps.Example", HTTPPorts: []int{8081, 8080}, PublicAppPorts: []int{8081, 8080}}
+	base.AllowedWebSocketOrigins = []string{"http://localhost:3000", "https://client.example"}
 	got, err := NormalizeConfigFields(base)
 	if err != nil || got.SandboxDomain != "apps.example" || !slices.Equal(got.PublicAppPorts, []int{8080, 8081}) {
 		t.Fatalf("normalized: %q %v %v", got.SandboxDomain, got.PublicAppPorts, err)
 	}
+	for _, origin := range []string{"", "ws://client.example", "https://client.example/path", "https://client.example?", "https://client.example#"} {
+		base.AllowedWebSocketOrigins = []string{origin}
+		if _, err := NormalizeConfigFields(base); err == nil {
+			t.Errorf("accepted WebSocket origin %q", origin)
+		}
+	}
+	base.AllowedWebSocketOrigins = nil
 	for _, bad := range [][]int{{8082}, {8080, 8080}, {core.EnvdPort}} {
 		base.PublicAppPorts = bad
 		if _, err := NormalizeConfigFields(base); err == nil {

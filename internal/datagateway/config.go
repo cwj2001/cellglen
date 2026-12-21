@@ -19,6 +19,7 @@ type Config struct {
 	Listen                  string              `json:"listen"`
 	SandboxDomain           string              `json:"sandboxDomain,omitempty"`
 	PublicAppPorts          []int               `json:"publicAppPorts,omitempty"`
+	AllowedWebSocketOrigins []string            `json:"allowedWebSocketOrigins,omitempty"`
 	MaxConcurrentTCPTunnels int                 `json:"maxConcurrentTCPTunnels,omitempty"`
 	PublicTLS               PublicTLS           `json:"publicTls"`
 	ClusterID               string              `json:"clusterId"`

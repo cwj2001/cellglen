@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/datagateway"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/imagespec"
@@ -186,6 +187,9 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	}
 	cfg.PublicAppPorts, err = guestproxy.NormalizePublicAppPorts(cfg.PublicAppPorts)
 	if err != nil {
+		return cfg, err
+	}
+	if err := datagateway.ValidateWebSocketOrigins(cfg.AllowedWebSocketOrigins); err != nil {
 		return cfg, err
 	}
 	if !remote {
