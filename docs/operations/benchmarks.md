@@ -1,8 +1,57 @@
 # Benchmarks and capacity sizing
 
-This page records the **`v0.5.0`** 2-node verification & air-gapped `virtio-vsock` throughput results, the **`v0.4.1`** heavy benchmark matrix (high concurrency, `c=1000` burst, end-to-end physical reclaim, `500`-VM density + balloon reclaim, `2c4G` heavy coding-agent `/dev/shm` workload, and 2-node cluster + active-active PG idempotency), the **`v0.4.0`** single-host & 2-node verification, **`v0.3.1` vs. `v0.3.0` vs. `v0.2.0` vs. `v0.1.0`** comparisons, and the full **`v0.1.0`** bare-metal, HA chaos, dual-worker, and 24-hour soak baselines. MiB totals and per-VM means are independently rounded, and percentiles are shown as recorded; benchmark on your own hardware to size production workloads.
+This page records the **`v0.6.0`** live KVM single-host release comparison and two-node burst and spillover results, followed by earlier release measurements and the `v0.1.0` bare-metal, HA, and soak baselines. MiB totals and per-VM means are independently rounded, and percentiles are shown as recorded. Benchmark on your own hardware to size production workloads.
 
 Benchmark harnesses live in [`validation/benchmarks/`](https://github.com/cwj2001/cellglen/blob/main/validation/benchmarks/README.md) — **destructive tests intended only for dedicated, disposable test deployments.**
+
+<a id="v060-live-kvm"></a>
+
+## v0.6.0 live KVM verification and burst performance
+
+| Execution host | vCPUs / RAM | CPU family |
+| --- | ---: | --- |
+| `Node-HighMem` | 32 vCPU / 62.5 GiB | Skylake-SP |
+| `Node-Compute` | 16 vCPU / 31.0 GiB | Cascade Lake-SP |
+
+### Single node: `v0.5.0` vs. `v0.6.0`
+
+The same `Node-HighMem` host ran both versions in comparable queue mode, with XFS reflink, UFFD, and default HTTP/1.1 keep-alive. `c` is concurrent create requests; throughput counts admitted creates.
+
+**Feature verification: 21/21 PASS.** Checks covered `/livez`, `/readyz?verbose`, `/v2/cluster/events`, dynamic `httpPorts` and `traceparent`, reconnectable PTY with 256 KiB replay, archive bomb rejection and atomicity on interrupted tar uploads, `ScopedPortToken` and browser WebSocket origin enforcement (`403` for blocked origins, `101` for allowed upgrades), SIGHUP API-key hot reload, and the redacted `cellglen debug bundle`.
+
+**AIMD write guard enabled (`c=128`):**
+
+| Template | `v0.5.0` admitted / shed | `v0.6.0` admitted / shed | Creates/s (`v0.5.0` → `v0.6.0`) | CPU/VM (`v0.5.0` → `v0.6.0`) |
+| --- | ---: | ---: | ---: | ---: |
+| `base-vsock` | `17/111` (`86.7%` shed) | **`128/0` (`0.0%` shed)** | `48.47` → **`57.99` (`+19.6%`)** | — |
+| `base-v050` (`netns`) | `35/93` (`72.7%` shed) | **`128/0` (`0.0%` shed)** | `31.72` → **`42.57` (`+34.2%`)** | `508.9` → **`337.4 core-ms/VM` (`-33.7%`)** |
+
+**Pure burst throughput (write guard off):** Values are `v0.5.0` → `v0.6.0`; a dash indicates no figure reported.
+
+| Template | Concurrency | Creates/s | P50 | P95 | CPU/VM |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `base-v050` (`netns`) | `1` | `5.36` → `6.30` (`+17.5%`) | — | `380` → `169.4 ms` | `-44.5%` |
+| `base-v050` (`netns`) | `64` | `36.28` → `42.24` (`+16.4%`) | — | — | `-27.2%` |
+| `base-v050` (`netns`) | `128` | `33.83` → **`43.89` (`+29.7%`)** | `1,898` → `1,537 ms` | `3,709` → `2,841 ms` | `504.4` → `335.4 core-ms/VM` (`-33.5%`) |
+| `base-vsock` | `64` | `56.80` → `60.40` (`+6.3%`) | — | — | — |
+| `base-vsock` | `128` | `56.07` → **`60.62` (`+8.1%`)** | `1,241` → `1,095 ms` | `2,225` → `2,059 ms` | `291.5` → `249.8 core-ms/VM` (`-14.3%`) |
+
+### Two-node dynamic-registry cluster
+
+The execution pool combined `Node-HighMem` and `Node-Compute` (48 vCPU total) with `nodes: []`, `capacity-v1`, `placementP2C: true`, `writeGuard.mode: aimd`, and the default CoDel-style one-wave micro-buffer (`200 ms` target / `500 ms` maximum sojourn).
+
+**Day-2 cluster smoke: 8/8 PASS.** Checks covered `/readyz?verbose` and `/readyz?exclude=pg`, hardware fingerprints on both nodes (32 and 16 vCPUs), and active `POST /v2/nodes/{id}/drain` on `Node-Compute`, which evicted `6/6` live Firecracker VMs with `remaining: 0`. The `ClusterEventLog` recorded the audit trail, new creates spilled over to `Node-HighMem` during drain, and `POST /v2/nodes/{id}/ready` dynamically uncordoned `Node-Compute` so creates succeeded on both nodes again.
+
+**Burst and spillover:** `0` transport/timeout errors, `0` orphan VMs, and `100%` of capacity `503`s returned `Retry-After: 1`. Latency percentiles are for admitted creates.
+
+| Template | Concurrency | Admitted | Wall time | Creates/s | P50 / P95 / P99 | Placement (`Node-HighMem` / `Node-Compute`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `base-vsock` | `64` | `54/64` (`84.4%`) | — | `53.31` | `458 ms` / `967 ms` / — | `38 / 16` |
+| `base-vsock` | `128` | `48/128` | `0.62 s` | **`77.65`** | `381 ms` / `532 ms` / — | `32 / 16` (exact `2:1`) |
+| `base-vsock` | `1000` | **`140/1000`** (`860` fast-shed) | `1.58 s` | **`88.48`** | **`555 ms`** / **`889 ms`** / `1,140 ms` | `95 / 45` (near `2:1`) |
+| `base-v050` (`netns`) | `128` | `63/128` | `1.37 s` | `45.89` | `786 ms` / `1,098 ms` / — | `34 / 29` |
+
+All `140` VMs from the `c=1000` run were cleaned up in `0.34 s`.
 
 ## v0.5.0 real-KVM 2-node verification and `virtio-vsock` throughput (`main @ ab1579c8`)
 
@@ -43,8 +92,8 @@ All seven `v0.4.0` tracks passed on Firecracker `v1.17.0` (Go `1.27.2`, stripped
 | Host | CPU | vCPUs / RAM | Role |
 | --- | --- | ---: | --- |
 | `Node-HighMem` | Intel Xeon Gold 5120 @ 2.20 GHz (Skylake-SP) | `32` / `62.5 GiB` | Part A single host; `node-2` (`zone=b`) in Part B |
-| `Node-Compact` | Intel Xeon Gold 5218 @ 2.30 GHz (Cascade Lake) | `16` / `31 GiB` | `node-1` (`zone=a`) in Parts B1/B2 |
-| Homogeneous `Node-A` | Intel Xeon Gold 5120 @ 2.20 GHz (TSC-identical to `Node-HighMem`) | `32` / `62 GiB` | Controller + PostgreSQL `16` + MinIO; `node-1` in Part B3 |
+| `Node-Compute` | Intel Xeon Gold 5218 @ 2.30 GHz (Cascade Lake-SP) | `16` / `31 GiB` | `node-1` (`zone=a`) in Parts B1/B2 |
+| `Host-Control` | Intel Xeon Gold 5120 @ 2.20 GHz (TSC-identical to `Node-HighMem`) | `32` / `62 GiB` | Controller + PostgreSQL `16` + MinIO; `node-1` in Part B3 |
 
 ### Part A — single host (`Node-HighMem`)
 
@@ -106,7 +155,7 @@ All `v0.2.0` comparisons ran apples-to-apples against `v0.1.0` (`c7518f21`) usin
 
 ### Lifecycle, bursts, and 250-VM steady state
 
-Measured on `kvm-test-node-2` (32 vCPU Xeon Gold 5120 @ 2.20 GHz, 62 GiB RAM, Rocky Linux 9.4; `v0.2.0 @ 263ea59e`, `WARM_POOL=32`):
+Measured on `Node-HighMem` (32 vCPU Xeon Gold 5120 @ 2.20 GHz, 62 GiB RAM, Rocky Linux 9.4; `v0.2.0 @ 263ea59e`, `WARM_POOL=32`):
 
 | Workload | Metric | `v0.1.0` | `v0.2.0` | Delta |
 | --- | --- | ---: | ---: | --- |
@@ -149,7 +198,7 @@ Measured from a separate LAN Go load generator (`v0.2.0 @ 86e6c0a2`, `LimitNOFIL
 
 ### Local diff hibernation (`FCSDF1`) and incremental S3 checkpoints (`manifest v2`)
 
-Measured on `kvm-test-node-2` against local MinIO + counting proxy (`v0.2.0 @ 263ea59e`, confirmed on `86e6c0a2`):
+Measured on `Node-HighMem` against local MinIO and a counting proxy (`v0.2.0 @ 263ea59e`, confirmed on `86e6c0a2`):
 
 | Workload | Metric | `v0.1.0` | `v0.2.0` | Delta |
 | --- | --- | ---: | ---: | --- |
@@ -164,7 +213,7 @@ Measured on `kvm-test-node-2` against local MinIO + counting proxy (`v0.2.0 @ 26
 
 ### Sustained data-plane throughput (`500` live VMs, 32 vCPU nested KVM)
 
-Measured on `kvm-test-node-2` (32 vCPU / 62.5 GiB, `500` live `base` VMs, `maxConcurrentGuestRequests: 4096`, LAN Go driver `throughputbench`; `v0.1.0 @ c7518f21` vs. `v0.2.0 @ 6f389281`):
+Measured on `Node-HighMem` (32 vCPU / 62.5 GiB, `500` live `base` VMs, `maxConcurrentGuestRequests: 4096`, LAN Go driver `throughputbench`; `v0.1.0 @ c7518f21` vs. `v0.2.0 @ 6f389281`):
 
 | Workload | Metric | `v0.1.0` | `v0.2.0` (`6f389281`) | Delta |
 | --- | --- | ---: | ---: | --- |
@@ -216,7 +265,7 @@ Measured on `kvm-test-node-2` (32 vCPU / 62.5 GiB, `500` live `base` VMs, `maxCo
 ## Capacity sizing and host tuning
 
 - **Memory & helper budget**: With `v0.2.0`'s resident `vmm-helper daemon`, combined `cellglen` + `vmm-helper` overhead stays at **`~150–267 MiB` total** across `250–1,000` live VMs (`0` per-VM helpers, replacing `v0.1.0`'s `7.1–13.7 MiB/VM` helper cost). Size RAM for guest working sets plus at least the default `4 GiB` system reserve.
-- **Warm netns pool & teardown**: `vmm-helper daemon` pre-warms up to `min(32, slots/4)` fresh blank namespaces (`CELLGLEN_VMM_HELPER_WARM_POOL`) and runs 4-worker async teardown (`42–53 deletes/s` API rate on nested KVM). Sustained create waves above the warm pool remain bounded by kernel `rtnl_lock` / `nf_tables` setup.
+- **Warm netns pool & teardown**: In `v0.6.0`, `vmm-helper daemon` pre-warms up to `min(256, slots/2)` fresh blank namespaces (`CELLGLEN_VMM_HELPER_WARM_POOL`) with a `250 ms` refill quiet window. Teardown batches up to 32 slots before rechecking straggler `veth` interfaces; dirty namespaces do not return to the pool. Sustained create waves above the warm pool remain bounded by kernel `rtnl_lock` / `nf_tables` setup.
 - **Hibernate disk & S3 sizing**: Local `FCSDF1` diff hibernation stores only dirty RAM pages and changed rootfs extents compressed with zstd (`0.52 MiB` idle, `25.26 MiB` with `32 MiB` RAM + `8 MiB` ext4 dirty vs. `~580 MiB` uncompressed in `v0.1.0`), and R1 disk quotas shrink immediately to actual compressed bytes. Remote hibernation (`manifest v2`) uploads the template base once per template and only the diff thereafter.
 - **File descriptors (`LimitNOFILE`)**: `cellglen` uses `~3.1 FDs/VM` plus active data-plane connections, and `vmm-helper daemon` uses `1.0 FD/VM`. `cellglen-vmm-helper.service` sets `LimitNOFILE=1048576`; keep `LimitNOFILE >= 65536` on `cellglen-local.service` / `cellglen-node-agent.service` for dense hosts (`>300` VMs).
 - **Listing & restart sizing**: Pass `limit=1000` to `GET /v2/sandboxes` on dense fleets (`306–358 ms` at `950–1,000` VMs). Parallel startup checks keep 300-VM restarts at `21.2–24.5 s`.
@@ -238,7 +287,7 @@ Default `maxConcurrentGuestRequests` is `64` per node. On high-core hosts servin
 - **Resident helper daemon & `/dev/kvm`**: Enable `cellglen-vmm-helper.service` (`cellglen doctor` checks `vmm_helper_daemon`) for `0` hot-path `sudo` calls and `0` per-VM helpers; keep `Set probe_interfaces false` for legacy `sudo` fallback and configure `/dev/kvm` jail access — see [Host jail invariants](../getting-started/installation.md#host-jail-invariants).
 - **IPv4 neighbor table**: Start with `net.ipv4.neigh.default.gc_thresh1=2048`, `gc_thresh2=4096`, `gc_thresh3=8192` (`16384 / 32768 / 65536` for 4,000–16,000 bare-metal slots). `cellglen doctor` checks `gc_thresh3 >= 3 × maxInstances + 128`.
 - **Port reservation**: Keep legacy `portMin..portMax` outside `net.ipv4.ip_local_port_range` and add slot DNS/broker ports `15353` / `18080` to `net.ipv4.ip_local_reserved_ports` if they overlap (`port_range_overlap` in `doctor`).
-- **Unmanaged `cgv*` veths**: Apply the [NetworkManager / `systemd-networkd` exclusion](day-two.md#high-density-host-and-certificate-checks) so host network daemons ignore sandbox veth churn.
+- **Unmanaged `cgv*` veths**: `cellglen host setup` installs `/etc/udev/rules.d/99-cellglen-net.rules` to suppress udev/systemd work on sandbox interfaces. Also apply the [NetworkManager / `systemd-networkd` exclusion](day-two.md#high-density-host-and-certificate-checks) so those daemons ignore sandbox veth churn.
 
 ## Test environment (nested KVM baseline)
 
