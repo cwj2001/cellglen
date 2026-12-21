@@ -8,6 +8,7 @@ package envd
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"sync/atomic"
@@ -193,6 +194,30 @@ func (l *vsockListener) Accept() (net.Conn, error) {
 type vsockConn struct {
 	*os.File
 	local, remote VsockAddr
+}
+
+func unwrapPathErr(err error) error {
+	var pe *os.PathError
+	if errors.As(err, &pe) && pe.Err != nil {
+		return pe.Err
+	}
+	return err
+}
+
+func (c *vsockConn) Read(p []byte) (int, error) {
+	n, err := c.File.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return n, &net.OpError{Op: "read", Net: "vsock", Source: c.local, Addr: c.remote, Err: unwrapPathErr(err)}
+	}
+	return n, err
+}
+
+func (c *vsockConn) Write(p []byte) (int, error) {
+	n, err := c.File.Write(p)
+	if err != nil {
+		return n, &net.OpError{Op: "write", Net: "vsock", Source: c.local, Addr: c.remote, Err: unwrapPathErr(err)}
+	}
+	return n, err
 }
 
 func (c *vsockConn) LocalAddr() net.Addr  { return c.local }
