@@ -60,6 +60,62 @@ func TestFCChunkReversePhysicalPartition(t *testing.T) {
 	}
 }
 
+func TestFCPinnedOverlayHotCapture(t *testing.T) {
+	const chunk, page = fcDiffChunkSize, fcSparsePageSize
+	ctx := t.Context()
+	mem, path, payload, want := fcTestChunkWire(t)
+	dir := filepath.Dir(mem)
+	fcMust(t, os.Rename(mem, filepath.Join(dir, "snapshot.mem")))
+	root := filepath.Join(dir, "rootfs.ext4")
+	fcSparseDisk(t, root, page)
+	base := fcTestBase(t, dir)
+	m := &fcHibernationMetadata{MemPayload: payload, MemLogicalBytes: fcChunkTestSize}
+	overlay, err := fcOpenUFFDOverlay(ctx, filepath.Dir(path), m, base)
+	fcMust(t, err)
+	defer overlay.close()
+	f := &Firecracker{w: &Worker{config: Config{Home: t.TempDir()}}}
+	defer f.CloseUFFD()
+	vm := f.vmDir("guest")
+	fcMust(t, os.MkdirAll(vm, 0700))
+	b, err := f.pinMemOverlay(ctx, vm, overlay)
+	fcMust(t, err)
+	h, _, err := f.startUFFD("guest", b)
+	fcMust(t, err)
+	defer h.Close()
+	// The zero-only plan is a demand too; speculative prefetch is not.
+	buf := make([]byte, page)
+	fcMust(t, b.ReadAt(buf, 3*chunk))
+	if !bytes.Equal(buf, want[3*chunk:3*chunk+page]) {
+		t.Fatal("wrong pinned overlay data")
+	}
+	if _, zero, err := b.PlanBatch(2*chunk, page, page); !zero || err != nil {
+		t.Fatalf("expected dirty zero: %t, %v", zero, err)
+	}
+	hot := f.sealHotChunkHint("guest")
+	fcMust(t, b.ReadAt(buf, 0))
+	if !slices.Equal(hot, []uint64{3, 2}) || !slices.Equal(f.sealHotChunkHint("guest"), hot) || f.sealHotChunkHint("other") != nil {
+		t.Fatalf("lost or contaminated wake order: %v", hot)
+	}
+	// Exercise the capture hook with newly dirty bytes in every window.
+	stage := t.TempDir()
+	fcMust(t, os.WriteFile(filepath.Join(stage, "snapshot.mem"), bytes.Repeat([]byte{0x72}, fcChunkTestSize), 0600))
+	source := fcHibernationSource{base: base, rootfs: root, dirtyRAM: true, hotChunks: f.sealHotChunkHint("guest")}
+	captured := fcTestEncode(t, stage, source)
+	p := captured.MemPayload
+	file, err := os.Open(filepath.Join(stage, p.File))
+	fcMust(t, err)
+	defer file.Close()
+	var physical []uint32
+	entries, err := fcReadChunkIndex(ctx, file, p.CompressedBytes, p, fcChunkTestSize, &physical)
+	fcMust(t, err)
+	if !slices.Equal(physical, []uint32{3, 2, 0, 1}) || entries[3].fileOffset != fcChunkHeaderSize {
+		t.Fatalf("wrong physical FCSDC1 order: %v, %+v", physical, entries)
+	}
+	if !f.forgetUFFD("guest", h) || f.sealHotChunkHint("guest") != nil {
+		t.Fatal("forgotten handler retained its wake order")
+	}
+}
+
 func TestFCChunkHotFrontAndRestore(t *testing.T) {
 	const chunk, page, size = fcDiffChunkSize, fcSparsePageSize, 9 * fcDiffChunkSize
 	baseDir, dir := t.TempDir(), t.TempDir()

@@ -41,7 +41,7 @@ const (
 	fcChunkHeaderSize     = 32
 	fcChunkEntrySize      = 32
 	fcChunkFooterSize     = 88
-	fcDiffChunkSize       = 64 << 10
+	fcDiffChunkSize       = firecracker.UFFDHotChunkSize
 	fcMaxChunkSize        = 256 << 10
 	fcMaxZeroRun          = 1 << 30
 	fcDiffMaxStateBytes   = 64 << 20
@@ -1584,7 +1584,7 @@ type fcHibernationSource struct {
 	base               *fcVerifiedBase
 	dirtyRAM           bool
 	removed            []firecracker.OverlayRange
-	hotChunks          []uint64
+	hotChunks          []uint64 // sealed wake order; affects physical FCSDC1 layout only
 	parentMemDiffPath  string
 	parent             *fcHibernationPayload
 }

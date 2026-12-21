@@ -24,9 +24,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+type fcUFFDRegistration struct {
+	handler *firecracker.UFFDHandler
+	hint    *HotChunkHint
+}
+
 type fcUFFDManager struct {
 	mu             sync.Mutex
-	handlers       map[string]*firecracker.UFFDHandler
+	handlers       map[string]fcUFFDRegistration
 	fallbackLogged atomic.Bool
 
 	envLookup func() string
@@ -161,7 +166,8 @@ func NewChunkIndexedUFFDBacking(base firecracker.UFFDBacking, diffFile *os.File,
 	return b, nil
 }
 
-func (b *fcChunkPager) Size() int64 { return b.base.Size() }
+func (b *fcChunkPager) Size() int64                 { return b.base.Size() }
+func (b *fcChunkPager) hotChunkHint() *HotChunkHint { return b.recorder }
 
 // Adjacent zero entries are one I/O-free span, but a nonzero span never
 // requires decoding a second chunk.
@@ -492,7 +498,7 @@ func fcBuildLayeredOverlayMemBacking(ctx context.Context, baseMemPath string, di
 	if err != nil {
 		return nil, err
 	}
-	return fcLayeredMemBacking(ctx, base, logicalSize, fcNodeSharedChunks, len(diffs), func(i int) (LayeredDiffLayer, error) {
+	return fcLayeredMemBacking(ctx, base, logicalSize, fcNodeSharedChunks, nil, len(diffs), func(i int) (LayeredDiffLayer, error) {
 		src, err := diffs[i].open(ctx, logicalSize)
 		if err != nil {
 			return LayeredDiffLayer{}, err
@@ -503,7 +509,7 @@ func fcBuildLayeredOverlayMemBacking(ctx context.Context, baseMemPath string, di
 
 // Both path-based and pinned restores transfer ownership to the pager only
 // after opening every layer. The constructor consumes all files even on error.
-func fcLayeredMemBacking(ctx context.Context, base firecracker.UFFDBacking, size int64, cache *SharedChunkCache, count int, open func(int) (LayeredDiffLayer, error)) (firecracker.UFFDBacking, error) {
+func fcLayeredMemBacking(ctx context.Context, base firecracker.UFFDBacking, size int64, cache *SharedChunkCache, hint *HotChunkHint, count int, open func(int) (LayeredDiffLayer, error)) (firecracker.UFFDBacking, error) {
 	layers := make([]LayeredDiffLayer, count)
 	for i := range layers {
 		layer, err := open(i)
@@ -515,7 +521,7 @@ func fcLayeredMemBacking(ctx context.Context, base firecracker.UFFDBacking, size
 		}
 		layers[i] = layer
 	}
-	b, err := NewLayeredChunkUFFDBacking(base, layers, size, withSharedChunkCache(cache))
+	b, err := NewLayeredChunkUFFDBacking(base, layers, size, withSharedChunkCache(cache), withHotChunkRecorder(hint))
 	if err != nil {
 		return nil, err
 	}
@@ -659,7 +665,12 @@ func (base *fcVerifiedBase) pinMem() (firecracker.UFFDBacking, error) {
 	if err != nil {
 		return nil, err
 	}
-	return firecracker.NewSparseFileUFFDBacking(os.NewFile(uintptr(fd), base.mem.Name()), base.mem.before.Size, true), nil
+	file := os.NewFile(uintptr(fd), base.mem.Name())
+	b, err := firecracker.NewSparseFileUFFDBacking(file, base.mem.before.Size, true)
+	if err != nil {
+		return nil, errors.Join(err, file.Close())
+	}
+	return b, nil
 }
 
 func (o *fcUFFDOverlay) pinLayers(ctx context.Context, vmDir string, cache *SharedChunkCache) (_ firecracker.UFFDBacking, err error) {
@@ -676,7 +687,7 @@ func (o *fcUFFDOverlay) pinLayers(ctx context.Context, vmDir string, cache *Shar
 			}
 		}
 	}()
-	return fcLayeredMemBacking(ctx, pinned, o.meta.MemLogicalBytes, cache, count, func(i int) (LayeredDiffLayer, error) {
+	return fcLayeredMemBacking(ctx, pinned, o.meta.MemLogicalBytes, cache, new(HotChunkHint), count, func(i int) (LayeredDiffLayer, error) {
 		name, src, p := fcParentMemName, o.chunks, o.meta.MemPayload
 		if i > 0 {
 			ancestor := o.ancestors[i-1]
@@ -754,7 +765,7 @@ func (f *Firecracker) pinMemOverlay(ctx context.Context, vmDir string, overlay *
 		b := new(ChunkIndexedUFFDBacking)
 		// All VMs in this worker can share decompressed bytes from the
 		// verified fork point, even though each owns a different clone.
-		b.configure(pinned, []fcChunkOption{withSharedChunkCache(cache)})
+		b.configure(pinned, []fcChunkOption{withSharedChunkCache(cache), withHotChunkRecorder(new(HotChunkHint))})
 		b.trace = phasetrace.FromContext(ctx)
 		b.layers = []fcChunkLayer{layer}
 		b.start()
@@ -789,7 +800,7 @@ func (f *Firecracker) restoreWithUFFD(ctx context.Context, id string, input fcSn
 		backing, err = f.pinMemOverlay(ctx, f.vmDir(id), overlay)
 		input.Mem = "" // Only snapshot.state exists in the materialized directory.
 	default:
-		backing, err = fcBuildSparseMemBacking(input.Mem)
+		backing, err = fcNodeTemplateHotSets.open(input.Mem)
 	}
 	if err != nil {
 		return fcRun{}, err
@@ -855,7 +866,7 @@ func (f *Firecracker) forgetUFFD(id string, h *firecracker.UFFDHandler) bool {
 	m := &f.uffd
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.handlers[id] != h {
+	if m.handlers[id].handler != h {
 		return false
 	}
 	delete(m.handlers, id)
@@ -882,7 +893,7 @@ func (f *Firecracker) startUFFD(id string, backing firecracker.UFFDBacking) (*fi
 	m := &f.uffd
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.handlers[id] != nil {
+	if m.handlers[id].handler != nil {
 		return nil, "", errors.New("Firecracker UFFD handler already registered")
 	}
 	dir := f.vmDir(id)
@@ -895,22 +906,38 @@ func (f *Firecracker) startUFFD(id string, backing firecracker.UFFDBacking) (*fi
 		return nil, "", err
 	}
 	if m.handlers == nil {
-		m.handlers = make(map[string]*firecracker.UFFDHandler)
+		m.handlers = make(map[string]fcUFFDRegistration)
 	}
-	m.handlers[id] = h
+	reg := fcUFFDRegistration{handler: h}
+	if b, ok := backing.(interface{ hotChunkHint() *HotChunkHint }); ok {
+		reg.hint = b.hotChunkHint()
+	}
+	m.handlers[id] = reg
 	return h, path, nil
 }
 
 func (f *Firecracker) uffdHandler(id string) *firecracker.UFFDHandler {
 	f.uffd.mu.Lock()
 	defer f.uffd.mu.Unlock()
-	return f.uffd.handlers[id]
+	return f.uffd.handlers[id].handler
+}
+
+// sealHotChunkHint snapshots the current VM's wake order for FCSDC1 capture.
+// Keep the sealed recorder with its handler so a failed capture can retry.
+func (f *Firecracker) sealHotChunkHint(id string) []uint64 {
+	f.uffd.mu.Lock()
+	hint := f.uffd.handlers[id].hint
+	f.uffd.mu.Unlock()
+	if hint == nil {
+		return nil
+	}
+	return hint.Seal()
 }
 
 func (f *Firecracker) closeUFFD(id string) error {
 	m := &f.uffd
 	m.mu.Lock()
-	h := m.handlers[id]
+	h := m.handlers[id].handler
 	delete(m.handlers, id)
 	m.mu.Unlock()
 	if h != nil {
@@ -926,8 +953,8 @@ func (f *Firecracker) CloseUFFD() error {
 	m.handlers = nil
 	m.mu.Unlock()
 	var err error
-	for _, h := range handlers {
-		err = errors.Join(err, h.Close())
+	for _, reg := range handlers {
+		err = errors.Join(err, reg.handler.Close())
 	}
 	return err
 }
