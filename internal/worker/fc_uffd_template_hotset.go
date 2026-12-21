@@ -14,6 +14,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const fcMaxTemplateHotChunks = 384 // 24 MiB, independent of the diff hint budget.
+
 var fcNodeTemplateHotSets = fcTemplateHotCache{maxBytes: 256 << 20}
 
 // One entry per pinned file identity, never per pathname. The LRU tracks
@@ -29,10 +31,14 @@ type fcTemplateHotCache struct {
 }
 
 type fcTemplateHotEntry struct {
-	stamp fcFileStamp
-	set   firecracker.TemplateHotSet
-	bytes int
-	elem  *list.Element // nil until the fill completes
+	stamp      fcFileStamp
+	indexOnce  sync.Once
+	boundaries []int64
+	indexErr   error
+	learners   int
+	set        firecracker.TemplateHotSet
+	bytes      int
+	elem       *list.Element // nil until the fill completes
 }
 
 func (c *fcTemplateHotCache) open(path string) (firecracker.UFFDBacking, error) {
@@ -48,36 +54,81 @@ func (c *fcTemplateHotCache) openAt(path string, now time.Time) (firecracker.UFF
 	if err != nil {
 		return nil, err
 	}
-	base, err := firecracker.NewSparseFileUFFDBacking(image.File, image.before.Size, true)
+	stamp, ok := fcStampFromStat(&image.before)
+	var e *fcTemplateHotEntry
+	var learn bool
+	var base *firecracker.SparseFileUFFDBacking
+	if ok && fcStampSettled(stamp, now) {
+		e, learn = c.acquire(stamp)
+		// Concurrent first restores share the scan without blocking other stamps.
+		e.indexOnce.Do(func() {
+			base, e.indexErr = firecracker.NewSparseFileUFFDBacking(image.File, stamp.size, true)
+			if e.indexErr == nil {
+				e.boundaries = base.Boundaries()
+			}
+		})
+		err = e.indexErr
+		if base == nil && err == nil {
+			base = firecracker.NewSparseFileUFFDBackingWithBoundaries(image.File, stamp.size, true, e.boundaries)
+		}
+	} else {
+		base, err = firecracker.NewSparseFileUFFDBacking(image.File, image.before.Size, true)
+	}
 	if err == nil {
 		err = image.unchanged()
 	}
 	if err != nil {
+		if learn {
+			c.mu.Lock()
+			c.releaseLearner(e)
+			c.mu.Unlock()
+		}
 		return nil, errors.Join(err, image.Close())
 	}
-	stamp, ok := fcStampFromStat(&image.before)
-	if !ok || !fcStampSettled(stamp, now) {
+	if e == nil {
 		return base, nil
 	}
-	c.mu.Lock()
-	e := c.entries[stamp]
-	if e != nil && e.elem != nil {
-		c.lru.MoveToFront(e.elem)
+	if learn {
+		return &fcTemplateLearner{SparseFileUFFDBacking: base, image: image, cache: c, entry: e}, nil
 	}
-	c.mu.Unlock()
-	if e != nil {
-		return &firecracker.HotSetUFFDBacking{SparseFileUFFDBacking: base, Hot: &e.set}, nil
-	}
-	return &fcTemplateLearner{SparseFileUFFDBacking: base, image: image, cache: c, stamp: stamp}, nil
+	return &firecracker.HotSetUFFDBacking{SparseFileUFFDBacking: base, Hot: &e.set}, nil
 }
 
-// The poller only plans sparse spans. Record the demand address on the
-// read worker: proven holes need neither a pread nor a slot in the hot set.
+func (c *fcTemplateHotCache) acquire(stamp fcFileStamp) (*fcTemplateHotEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[fcFileStamp]*fcTemplateHotEntry)
+	}
+	e := c.entries[stamp]
+	if e == nil {
+		e = &fcTemplateHotEntry{stamp: stamp}
+		c.entries[stamp] = e
+	}
+	if e.bytes == 0 {
+		e.learners++
+		return e, true
+	}
+	if e.elem != nil {
+		c.lru.MoveToFront(e.elem)
+	}
+	return e, false
+}
+
+// Called with c.mu held. Don't retain uncharged indexes after failed or empty wakes.
+func (c *fcTemplateHotCache) releaseLearner(e *fcTemplateHotEntry) {
+	e.learners--
+	if e.learners == 0 && e.bytes == 0 && c.entries[e.stamp] == e {
+		delete(c.entries, e.stamp)
+	}
+}
+
+// Record only inline data reads: proven holes need neither a pread nor a hot slot.
 type fcTemplateLearner struct {
 	*firecracker.SparseFileUFFDBacking
 	image *fcImage
 	cache *fcTemplateHotCache
-	stamp fcFileStamp
+	entry *fcTemplateHotEntry
 	hint  HotChunkHint
 	once  sync.Once
 }
@@ -85,14 +136,16 @@ type fcTemplateLearner struct {
 func (b *fcTemplateLearner) hotChunkHint() *HotChunkHint { return &b.hint }
 func (b *fcTemplateLearner) sealStartup()                { b.once.Do(b.seal) }
 
-func (*fcTemplateLearner) TryReadAt([]byte, int64) (bool, error) { return false, nil }
+func (b *fcTemplateLearner) TryReadAt(dst []byte, off int64) (bool, error) {
+	return true, b.ReadAt(dst, off)
+}
 
 func (b *fcTemplateLearner) ReadAt(dst []byte, off int64) error {
 	if err := b.SparseFileUFFDBacking.ReadAt(dst, off); err != nil {
 		return err
 	}
 	if len(dst) != 0 && !b.hint.sealed.Load() {
-		b.hint.Record(off)
+		b.hint.record(off, fcMaxTemplateHotChunks)
 		if b.hint.sealed.Load() {
 			b.sealStartup()
 		}
@@ -105,18 +158,14 @@ func (b *fcTemplateLearner) Close() error {
 	return b.SparseFileUFFDBacking.Close()
 }
 
-// HotChunkHint bounds a wake to 256 x 64 KiB (16 MiB). Do not queue
-// speculative I/O behind other fills or keep a worker alive when idle.
+// Do not queue speculative I/O behind other fills or keep a worker alive when idle.
 func (b *fcTemplateLearner) seal() {
-	c := b.cache
-	hot := b.hint.Seal()
-	hot = hot[:min(len(hot), c.maxBytes/fcDiffChunkSize)]
-	if len(hot) == 0 {
-		return
-	}
+	c, e := b.cache, b.entry
+	hot := b.hint.seal(c.maxBytes / fcDiffChunkSize)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.entries[b.stamp] != nil || c.loading >= 4 {
+	defer c.releaseLearner(e)
+	if len(hot) == 0 || e.bytes != 0 || c.entries[e.stamp] != e || c.loading >= 4 {
 		return
 	}
 	cost := len(hot) * fcDiffChunkSize
@@ -137,11 +186,7 @@ func (b *fcTemplateLearner) seal() {
 		return
 	}
 	image := fcImage{File: os.NewFile(uintptr(fd), b.image.Name()), before: b.image.before}
-	e := &fcTemplateHotEntry{stamp: b.stamp, bytes: cost}
-	if c.entries == nil {
-		c.entries = make(map[fcFileStamp]*fcTemplateHotEntry)
-	}
-	c.entries[e.stamp] = e
+	e.bytes = cost
 	c.bytes += cost
 	c.loading++
 	c.wg.Go(func() {

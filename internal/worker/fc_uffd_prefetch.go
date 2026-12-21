@@ -30,8 +30,8 @@ type fcHotOrder struct {
 	seen   map[uint64]struct{}
 }
 
-func (o *fcHotOrder) add(idx uint64) {
-	if len(o.chunks) == fcMaxHotChunkHints {
+func (o *fcHotOrder) add(idx uint64, limit int) {
+	if len(o.chunks) >= limit {
 		return
 	}
 	if o.seen == nil {
@@ -44,13 +44,17 @@ func (o *fcHotOrder) add(idx uint64) {
 }
 
 func (h *HotChunkHint) Record(guestOffset int64) {
+	h.record(guestOffset, fcMaxHotChunkHints)
+}
+
+func (h *HotChunkHint) record(guestOffset int64, limit int) {
 	if guestOffset < 0 || h.sealed.Load() {
 		return
 	}
 	h.mu.Lock()
 	if !h.sealed.Load() {
-		h.order.add(uint64(guestOffset / fcDiffChunkSize))
-		if len(h.order.chunks) == fcMaxHotChunkHints {
+		h.order.add(uint64(guestOffset/fcDiffChunkSize), limit)
+		if len(h.order.chunks) == limit {
 			h.sealed.Store(true)
 		}
 	}
@@ -59,11 +63,15 @@ func (h *HotChunkHint) Record(guestOffset int64) {
 
 // Seal ends capture at first exec and returns an independent priority list.
 func (h *HotChunkHint) Seal() []uint64 {
+	return h.seal(fcMaxHotChunkHints)
+}
+
+func (h *HotChunkHint) seal(limit int) []uint64 {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.sealed.Store(true)
 	h.order.seen = nil
-	return slices.Clone(h.order.chunks)
+	return slices.Clone(h.order.chunks[:min(limit, len(h.order.chunks))])
 }
 
 // MergeHotChunkHints takes sealed rounds oldest first. A chunk's most recent
@@ -73,11 +81,11 @@ func MergeHotChunkHints(template []uint64, rounds ...[]uint64) []uint64 {
 	var order fcHotOrder
 	for i := len(rounds) - 1; i >= max(0, len(rounds)-fcHotChunkRounds); i-- {
 		for _, idx := range rounds[i] {
-			order.add(idx)
+			order.add(idx, fcMaxHotChunkHints)
 		}
 	}
 	for _, idx := range template {
-		order.add(idx)
+		order.add(idx, fcMaxHotChunkHints)
 	}
 	return order.chunks
 }
@@ -87,7 +95,7 @@ func fcHotChunks(hints []uint64, size int64) []uint64 {
 	limit := uint64((size + fcDiffChunkSize - 1) / fcDiffChunkSize)
 	for _, idx := range hints {
 		if idx < limit {
-			order.add(idx)
+			order.add(idx, fcMaxHotChunkHints)
 		}
 		if len(order.chunks) == fcMaxHotChunkHints {
 			break
