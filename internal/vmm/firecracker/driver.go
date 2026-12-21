@@ -32,11 +32,15 @@ type Machine struct {
 	VCPUs          int
 	MemoryMiB      int
 	VolumeSlots    int
+	VolumePaths    []string
 	Balloon        *BalloonConfig
 	ReadOnlyDrives []string
 	Vsock          *VsockConfig
 }
 type Network struct {
+	// Slot with no Namespace and a Vsock device requests an air-gapped VM.
+	// Legacy networked VMs derive their slot from Namespace.
+	Slot      int
 	Namespace string
 	TapName   string
 	GuestMAC  string
@@ -407,9 +411,20 @@ func (d *Driver) start(ctx context.Context, id, rootfs string, n Network, p Plac
 			return RunIdentity{}, err
 		}
 	}
-	index, err := strconv.Atoi(strings.TrimPrefix(n.Namespace, "cgvm-"))
-	if err != nil || n.Namespace != fmt.Sprintf("cgvm-%d", index) || index < 1 || index > 32767 {
-		return RunIdentity{}, errors.New("invalid network namespace")
+	airGapped := n.Slot != 0 && n.Namespace == "" && opts.configuration.Vsock != nil
+	index := n.Slot
+	if airGapped {
+		if index < 1 || index > 32767 {
+			return RunIdentity{}, errors.New("invalid air-gapped network slot")
+		}
+		if opts.configuration.Vsock.GuestCID != VsockMinGuestCID || opts.configuration.Vsock.UDSPath != JailVsockSock {
+			return RunIdentity{}, errors.New("air-gapped VMs require guest CID 3 and the standard jailed vsock socket")
+		}
+	} else {
+		index, err = strconv.Atoi(strings.TrimPrefix(n.Namespace, "cgvm-"))
+		if err != nil || n.Namespace != fmt.Sprintf("cgvm-%d", index) || index < 1 || index > 32767 {
+			return RunIdentity{}, errors.New("invalid network namespace")
+		}
 	}
 	if err = os.MkdirAll(filepath.Dir(v.Dir), 0700); err != nil {
 		return RunIdentity{}, err
@@ -429,6 +444,9 @@ func (d *Driver) start(ctx context.Context, id, rootfs string, n Network, p Plac
 		}
 	}
 	args := []string{"spawn", "--id", id, "--slot", strconv.Itoa(index)}
+	if airGapped {
+		args = append(args, "--no-nic")
+	}
 	mode := "cold"
 	if opts.snapshotID != "" {
 		mode = "load"
@@ -467,7 +485,7 @@ func stderr(err error) string {
 func (d *Driver) Boot(ctx context.Context, id string, m Machine, rootfs string, n Network, p Placement, args string) (r RunIdentity, err error) {
 	return d.start(ctx, id, rootfs, n, p, startOptions{configuration: SpawnConfiguration{
 		VCPUs: m.VCPUs, MemoryMiB: m.MemoryMiB, BootArgs: args, VolumeSlots: m.VolumeSlots, Balloon: m.Balloon,
-		ReadOnlyDrives: m.ReadOnlyDrives, Vsock: m.Vsock,
+		VolumePaths: m.VolumePaths, ReadOnlyDrives: m.ReadOnlyDrives, Vsock: m.Vsock,
 	}})
 }
 func (d *Driver) Restore(ctx context.Context, id string, s Snapshot, rootfs string, n Network, p Placement) (RunIdentity, error) {
@@ -508,10 +526,11 @@ func (d *Driver) Pause(ctx context.Context, id string) error {
 	return d.api(ctx, id, "PATCH", "/vm", map[string]string{"state": "Paused"})
 }
 func (d *Driver) Resume(ctx context.Context, id string) error {
-	if _, err := InspectNetwork(ctx, d.Helper, id, 0); err != nil {
+	if _, err := d.vm(id); err != nil {
 		return err
 	}
-	return d.api(ctx, id, "PATCH", "/vm", map[string]string{"state": "Resumed"})
+	_, err := d.helper(ctx, "resume", "--id", id)
+	return err
 }
 
 // CreateSnapshot has the jailed VMM write a Full snapshot into its private
@@ -747,13 +766,15 @@ func (d *Driver) killWithSlot(ctx context.Context, id string, slot int) (err err
 	if uffdErr := d.CloseUFFD(id); uffdErr != nil {
 		defer func() { err = errors.Join(err, uffdErr) }()
 	}
-	if s.Slot != 0 {
-		if _, err = d.helper(ctx, "clean", "--id", id, "--slot", strconv.Itoa(s.Slot)); err != nil {
-			return err
-		}
+	// The node owns the disk directory. Remove it while the root slot
+	// still reserves this VM ID; air-gapped clean releases both.
+	if err = os.RemoveAll(v.Dir); err != nil {
+		return err
 	}
-	// This is node authority, not root authority: it owns its disk directory.
-	return os.RemoveAll(v.Dir)
+	if s.Slot != 0 {
+		_, err = d.helper(ctx, "clean", "--id", id, "--slot", strconv.Itoa(s.Slot))
+	}
+	return err
 }
 
 // ListEntries retains slot and process identities for recovery decisions.

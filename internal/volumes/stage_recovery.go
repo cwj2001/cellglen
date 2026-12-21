@@ -1,0 +1,127 @@
+package volumes
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+
+	"golang.org/x/sys/unix"
+)
+
+type stageIdentity struct {
+	sandbox, volume string
+	token           uint64
+}
+
+func parseStagedImage(name string) (string, uint64, bool) {
+	stem, ok := strings.CutSuffix(name, stageSuffix)
+	sep := strings.LastIndex(stem, stageFenceMarker)
+	if !ok || sep < 0 || ValidateVolumeID(stem[:sep]) != nil {
+		return "", 0, false
+	}
+	tokenText := stem[sep+len(stageFenceMarker):]
+	token, err := strconv.ParseUint(tokenText, 10, 64)
+	return stem[:sep], token, err == nil && token != 0 && tokenText[0] != '0'
+}
+
+// DiscardOrphanStages reconciles a node's private stage directory against its
+// successful catalog inventory. The caller must hold exclusive local startup
+// ownership (no concurrent launches or staging). Every exact lease, including
+// expired and suspended bindings, retains custody until the catalog removes it.
+func DiscardOrphanStages(ctx context.Context, root string, leases []Attachment, proveStopped func(context.Context, string) error) error {
+	dir, err := openHostDir(root, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open staged volumes: %w", err)
+	}
+	defer dir.Close()
+	private, err := privateStageDir(dir)
+	if err != nil {
+		return err
+	}
+	if !private {
+		return invalid("staged volume root is not private")
+	}
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return err
+	}
+	owned := make(map[stageIdentity]struct{}, len(leases))
+	for _, a := range leases {
+		owned[stageIdentity{a.SandboxID, a.VolumeID, a.FenceToken}] = struct{}{}
+	}
+	for _, entry := range entries {
+		id := entry.Name()
+		if !entry.IsDir() || ValidateSandboxID(id) != nil {
+			continue
+		}
+		if err := discardSandboxOrphans(ctx, dir, id, owned, proveStopped); err != nil {
+			return fmt.Errorf("reconcile staged volumes for sandbox %s: %w", id, err)
+		}
+	}
+	return nil
+}
+
+func privateStageDir(dir *os.File) (bool, error) {
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(dir.Fd()), &stat); err != nil {
+		return false, err
+	}
+	return stat.Uid == uint32(os.Geteuid()) && stat.Mode&0077 == 0, nil
+}
+
+func discardSandboxOrphans(ctx context.Context, root *os.File, id string, owned map[stageIdentity]struct{}, proveStopped func(context.Context, string) error) error {
+	dir, err := openDirAt(root, id, false)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	private, err := privateStageDir(dir)
+	if err != nil || !private {
+		return err
+	}
+	files, err := dir.ReadDir(-1)
+	if err != nil {
+		return err
+	}
+	fd := int(dir.Fd())
+	stopped := false
+	for _, file := range files {
+		name := file.Name()
+		volume, token, ok := parseStagedImage(name)
+		if !ok || !file.Type().IsRegular() {
+			continue
+		}
+		if _, ok := owned[stageIdentity{id, volume, token}]; ok {
+			continue
+		}
+		var stat unix.Stat_t
+		if err := unix.Fstatat(fd, name, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return fmt.Errorf("stat stage %s: %w", name, err)
+		}
+		if stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Nlink != 1 || stat.Uid != uint32(os.Geteuid()) {
+			continue
+		}
+		if !stopped {
+			if err := proveStopped(ctx, id); err != nil {
+				return fmt.Errorf("prove native VM stopped: %w", err)
+			}
+			stopped = true
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := unix.Unlinkat(fd, name, 0); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("discard orphan stage %s: %w", name, err)
+		}
+	}
+	return nil
+}

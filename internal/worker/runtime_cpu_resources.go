@@ -203,8 +203,21 @@ func (n *NodeResources) validateRuntimeCPUPolicy() error {
 	if root == expected {
 		return nil
 	}
-	// A reboot can change both boot ID and cgroup inode. Check custody and
-	// replace only the policy we just validated, in one SQLite transaction.
+	var original RuntimeCPUReceipt
+	if err := json.Unmarshal([]byte(root), &original); err != nil {
+		return errRuntimeCPUPolicyMismatch
+	}
+	canonical, err := runtimeCPUEncodeReceipt(original)
+	if err != nil || canonical != root || original.BootID == "" || original.BootID == n.runtimeCPU.receipt.BootID || original.Root.Inode == 0 {
+		return errRuntimeCPUPolicyMismatch
+	}
+	// A reboot may change the boot ID, device and inode, but must not
+	// reinterpret the original path, parent limit or any other receipt field.
+	original.BootID, original.Root = n.runtimeCPU.receipt.BootID, n.runtimeCPU.receipt.Root
+	if original != n.runtimeCPU.receipt {
+		return errRuntimeCPUPolicyMismatch
+	}
+	// Check custody and replace the exact policy we just validated atomically.
 	result, err := n.db.Exec(`UPDATE policy SET cpu_root_receipt=?
 		WHERE id=1 AND version=2 AND cpu_root_receipt=? AND cpu_authority_receipt=?
 		AND cpu_quota_us=? AND cpu_period_us=? AND cpu_weight=?

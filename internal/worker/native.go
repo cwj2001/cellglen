@@ -27,6 +27,7 @@ type Worker struct {
 	config           Config
 	client           *http.Client
 	guestAddr        func(core.Instance, int) (netip.AddrPort, error)
+	usesVsock        func(string) bool
 	resources        *NodeResources
 	templateManifest imagespec.Manifest
 }
@@ -54,6 +55,9 @@ func (w *Worker) envdURL(i core.Instance) (string, error) {
 	addr, _, err := w.guestDialTarget(i, core.EnvdPort)
 	if err != nil {
 		return "", err
+	}
+	if w != nil && w.usesVsock != nil && w.usesVsock(i.ID) {
+		return "http://" + i.ID + ".vsock:49983", nil
 	}
 	return "http://" + addr.String(), nil
 }

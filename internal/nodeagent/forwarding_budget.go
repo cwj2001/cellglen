@@ -2,6 +2,7 @@ package nodeagent
 
 import (
 	"context"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"io"
 	"net/http"
@@ -17,6 +18,10 @@ const defaultMaxConcurrentGuestRequests = 64
 // follow a reused slot address from one sandbox to another.
 type guestTransport struct {
 	*http.Transport
+	vsock interface {
+		VsockTransport(string) (*http.Transport, error)
+		EvictVsock(string)
+	}
 	limit      int64
 	perSandbox int
 	active     atomic.Int64
@@ -33,24 +38,35 @@ func newGuestTransport(limit int) *guestTransport {
 	return &guestTransport{
 		Transport:       firecracker.NewSlotPeerHTTPTransport(),
 		limit:           int64(limit),
-		perSandbox:      min(limit, 16, max(4, limit/8)),
+		perSandbox:      min(limit, max(4, limit/4)),
 		activeBySandbox: make(map[string]int),
 		sandboxes:       make(map[string]*http.Transport),
 	}
 }
 
-func (t *guestTransport) acquire(sandboxID string) *http.Transport {
+func (t *guestTransport) acquire(sandboxID string) (*http.Transport, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.active.Load() >= t.limit || sandboxID != "" && t.activeBySandbox[sandboxID] >= t.perSandbox {
-		return nil
+		return nil, nil
+	}
+	if sandboxID == "" {
+		t.active.Add(1)
+		return t.Transport, nil
+	}
+	tr := t.sandboxes[sandboxID]
+	if t.vsock != nil {
+		guest, err := t.vsock.VsockTransport(sandboxID)
+		if err != nil {
+			return nil, err
+		}
+		if guest != nil {
+			tr = guest
+			t.sandboxes[sandboxID] = guest
+		}
 	}
 	t.active.Add(1)
-	if sandboxID == "" {
-		return t.Transport
-	}
 	t.activeBySandbox[sandboxID]++
-	tr := t.sandboxes[sandboxID]
 	if tr == nil {
 		tr = t.Transport.Clone()
 		if tr.MaxIdleConnsPerHost <= 0 {
@@ -59,7 +75,7 @@ func (t *guestTransport) acquire(sandboxID string) *http.Transport {
 		tr.MaxIdleConns = max(tr.MaxIdleConns, tr.MaxIdleConnsPerHost)
 		t.sandboxes[sandboxID] = tr
 	}
-	return tr
+	return tr, nil
 }
 
 func (t *guestTransport) release(sandboxID string) {
@@ -82,6 +98,9 @@ func (t *guestTransport) Evict(sandboxID string) {
 	tr := t.sandboxes[sandboxID]
 	delete(t.sandboxes, sandboxID)
 	t.mu.Unlock()
+	if t.vsock != nil {
+		t.vsock.EvictVsock(sandboxID)
+	}
 	if tr != nil {
 		tr.CloseIdleConnections()
 	}
@@ -98,7 +117,10 @@ func (t *guestTransport) CloseIdleConnections() {
 	sandboxes := t.sandboxes
 	t.sandboxes = make(map[string]*http.Transport)
 	t.mu.Unlock()
-	for _, tr := range sandboxes {
+	for id, tr := range sandboxes {
+		if t.vsock != nil {
+			t.vsock.EvictVsock(id)
+		}
 		tr.CloseIdleConnections()
 	}
 }
@@ -108,11 +130,19 @@ func (t *guestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func (t *guestTransport) RoundTripFor(sandboxID string, r *http.Request) (*http.Response, error) {
+	return t.roundTripFor(sandboxID, r, nil)
+}
+
+func (t *guestTransport) roundTripFor(sandboxID string, r *http.Request, rollout map[string]string) (*http.Response, error) {
 	if err := r.Context().Err(); err != nil {
 		closeRefusedRequest(r)
 		return nil, err
 	}
-	transport := t.acquire(sandboxID)
+	transport, err := t.acquire(sandboxID)
+	if err != nil {
+		closeRefusedRequest(r)
+		return nil, err
+	}
 	if transport == nil {
 		// RoundTripper may close the request body asynchronously. The front
 		// proxy prepares a connection-closing response, then settles its
@@ -137,6 +167,12 @@ func (t *guestTransport) RoundTripFor(sandboxID string, r *http.Request) (*http.
 		release()
 		closeRefusedRequest(r)
 		return nil, err
+	}
+	if rollout != nil && r.URL.Path == "/process.Process/Start" {
+		if err := applyRolloutDefaults(r, rollout); err != nil {
+			release()
+			return nil, &guestproxy.Error{Status: http.StatusBadRequest, Message: "invalid guest process start"}
+		}
 	}
 	response, err := transport.RoundTrip(r)
 	if err != nil {

@@ -398,6 +398,217 @@ func TestManagerStorageErrorsKeepNamespaceSafe(t *testing.T) {
 	}
 }
 
+func sharedBaseLifecycleConfig(t *testing.T, breakPack bool) (Config, *BaseStore, string) {
+	t.Helper()
+	cfg := lifecycleConfig(t, nil)
+	dir := filepath.Dir(cfg.WorkDir)
+	cfg.Firecracker = &FirecrackerBuildConfig{
+		Helper: "/helper", Envd: "/envd", Source: "/source",
+		BaseStoreDir: filepath.Join(dir, "bases"), BaseImageDiskPath: filepath.Join(dir, "source.ext4"),
+	}
+	base := []byte("shared root filesystem")
+	if err := os.WriteFile(cfg.Firecracker.BaseImageDiskPath, base, 0600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenBaseStore(cfg.Firecracker.BaseStoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := fixtureBundleDigest(base)
+	builder := &FirecrackerBuilder{config: *cfg.Firecracker, baseStore: store}
+	cfg.Builder = lifecycleBuilderFunc(func(ctx context.Context, req BuildRequest, logf func(string)) (BuildArtifact, error) {
+		return builder.withBaseImage(ctx, req, func(string) (BuildArtifact, error) {
+			a, err := (FakeBuilder{}).Build(ctx, req, logf)
+			if err != nil {
+				return BuildArtifact{}, err
+			}
+			a.Manifest.BaseImageSHA256 = digest
+			if err := writeFixtureTemplateManifest(a.Dir, a.Manifest); err != nil {
+				return BuildArtifact{}, err
+			}
+			if breakPack {
+				if err := os.Remove(filepath.Join(a.Dir, "snapshot.state")); err != nil {
+					return BuildArtifact{}, err
+				}
+			}
+			return a, nil
+		})
+	})
+	return cfg, store, digest
+}
+
+func requireBaseGC(t *testing.T, store *BaseStore, want ...string) {
+	t.Helper()
+	slices.Sort(want)
+	if got, err := store.GCUnreferencedBases(t.Context()); err != nil || !slices.Equal(got, want) {
+		t.Fatalf("base GC = %v, %v; want %v", got, err, want)
+	}
+}
+
+func TestManagerReleasesBaseOnFailedPublication(t *testing.T) {
+	for _, step := range []string{"pack", "publish"} {
+		t.Run(step, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg, bases, digest := sharedBaseLifecycleConfig(t, step == "pack")
+				m := newLifecycleManager(t, cfg, nil)
+				if step == "publish" {
+					if err := os.Remove(cfg.Store.LocalDir); err != nil {
+						t.Fatal(err)
+					}
+				}
+				rec := startLifecycleBuild(t, t.Context(), m, "failed")
+				synctest.Wait()
+				got := lifecycleStatus(t, m, rec, 0)
+				if got.Status != StatusError || !strings.Contains(got.Error, step+" template bundle") || got.ManifestSHA256 != "" {
+					t.Fatalf("expected failed %s before publication: %+v", step, got)
+				}
+				requireBaseGC(t, bases, digest)
+			})
+		})
+	}
+}
+
+type baseLifecycleMetadata struct {
+	*memoryMetadata
+	completeErr error
+}
+
+func (s *baseLifecycleMetadata) CompleteTemplateDelete(ctx context.Context, rec BuildRecord) error {
+	if s.completeErr != nil {
+		return s.completeErr
+	}
+	return s.memoryMetadata.CompleteTemplateDelete(ctx, rec)
+}
+
+func TestPublishedBaseSurvivesDeletionRetryAndRestart(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				cfg, bases, digest := sharedBaseLifecycleConfig(t, false)
+				metadata := &baseLifecycleMetadata{memoryMetadata: &memoryMetadata{
+					names: make(map[string]*BuildRecord), deletingActive: make(map[string]bool),
+				}}
+				m, err := NewManager(cfg, metadata, nil, func(context.Context, BuildRecord) error {
+					return MarkDeleteNoEffect(ErrTemplateInUse)
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = m.Close() })
+				rec := startLifecycleBuild(t, ctx, m, "published")
+				synctest.Wait()
+				got := lifecycleStatus(t, m, rec, 0)
+				manifest, err := m.store.GetManifest(ctx, rec.Spec.TemplateID, rec.BuildID)
+				if got.Status != StatusReady || err != nil || manifest.TemplateManifest.BaseImageSHA256 != digest {
+					t.Fatalf("shared base publication: status %q (%s), manifest %+v, %v", got.Status, got.Error, manifest, err)
+				}
+				if legacy {
+					// Model an existing installation with the old pin naming.
+					if err := bases.PinTemplate(digest, rec.Spec.TemplateID); err != nil {
+						t.Fatal(err)
+					}
+					if err := bases.setPin(digest, templateBuildPinKind, buildBaseHolder(rec.Spec.TemplateID, rec.BuildID), false); err != nil {
+						t.Fatal(err)
+					}
+				}
+				requireBaseGC(t, bases)
+				if err := m.DeleteTemplate(ctx, rec.Spec.TemplateID); !errors.Is(err, ErrTemplateInUse) {
+					t.Fatalf("expected node to refuse deletion: %v", err)
+				}
+				requireBaseGC(t, bases)
+				m.onDelete = nil
+				failure := errors.New("metadata unavailable")
+				metadata.completeErr = failure
+				if err := m.DeleteTemplate(ctx, rec.Spec.TemplateID); !errors.Is(err, failure) {
+					t.Fatalf("expected metadata deletion failure: %v", err)
+				}
+				if _, err := m.store.GetManifest(ctx, rec.Spec.TemplateID, rec.BuildID); !errors.Is(err, ErrNotFound) {
+					t.Fatalf("bundle should already be gone: %v", err)
+				}
+				requireBaseGC(t, bases)
+				_ = m.Close()
+
+				// Recovery must not read the old bundle or reimport the current
+				// configured source to discover the base of this deletion.
+				if err := os.Remove(cfg.Firecracker.BaseImageDiskPath); err != nil {
+					t.Fatal(err)
+				}
+				metadata.completeErr = nil
+				restarted, err := NewManager(cfg, metadata, nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = restarted.Close() })
+				requireBaseGC(t, bases)
+				if err := restarted.DeleteTemplate(ctx, rec.Spec.TemplateID); err != nil {
+					t.Fatal(err)
+				}
+				requireBaseGC(t, bases, digest)
+			})
+		})
+	}
+}
+
+func TestManagerRecoversOnlyAbandonedBuildBasePins(t *testing.T) {
+	ctx := t.Context()
+	cfg, bases, _ := sharedBaseLifecycleConfig(t, false)
+	metadata := &memoryMetadata{names: make(map[string]*BuildRecord), deletingActive: make(map[string]bool)}
+	var abandoned []string
+	for _, tc := range []struct {
+		id, build, status string
+		committed         bool
+		collect           bool
+	}{
+		{"deleted", "gone", "", false, true},
+		{"shared", "previous", "", false, true},
+		{"shared", "replacement", StatusError, true, false},
+		{"interrupted", "before-publication", StatusError, false, true},
+		{"active", "other-controller", StatusBuilding, false, false},
+	} {
+		source := filepath.Join(filepath.Dir(cfg.WorkDir), tc.build+".ext4")
+		data := []byte(tc.build)
+		digest := fixtureBundleDigest(data)
+		if err := os.WriteFile(source, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		spec := BuildSpec{TemplateID: tc.id, Alias: tc.id, BaseImage: "alpine"}
+		if tc.status != "" {
+			rec := BuildRecord{Spec: spec, BuildID: tc.build, Status: StatusBuilding}
+			if err := metadata.ReserveTemplate(ctx, rec); err != nil {
+				t.Fatal(err)
+			}
+			if tc.status != StatusBuilding {
+				rec.Status = tc.status
+				if tc.committed {
+					rec.ManifestSHA256 = digest
+				}
+				if err := metadata.UpdateTemplateBuild(ctx, rec); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		b := &FirecrackerBuilder{config: FirecrackerBuildConfig{BaseImageDiskPath: source}, baseStore: bases}
+		if _, err := b.withBaseImage(ctx, BuildRequest{Spec: spec, BuildID: tc.build}, func(string) (BuildArtifact, error) {
+			a := BuildArtifact{}
+			a.Manifest.BaseImageSHA256 = digest
+			return a, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if tc.collect {
+			abandoned = append(abandoned, digest)
+		}
+	}
+	requireBaseGC(t, bases)
+	m, err := NewManager(cfg, metadata, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	requireBaseGC(t, bases, abandoned...)
+}
+
 func TestManagerDeleteRequiresProofToRepublish(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := t.Context()

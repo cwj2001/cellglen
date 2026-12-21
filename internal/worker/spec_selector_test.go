@@ -1,9 +1,51 @@
 package worker
 
 import (
+	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
+
+type fcSpecDriver struct {
+	*fcCycleDriver
+	machine firecracker.Machine
+	disk    string
+}
+
+func (d *fcSpecDriver) Boot(_ context.Context, _ string, m firecracker.Machine, disk string, _ fcNetwork, _ RuntimeCPUPlacement) (fcRun, error) {
+	d.machine, d.disk = m, disk
+	return d.start()
+}
+
+func TestFirecrackerProvisionCustomGeometryColdBoots(t *testing.T) {
+	f, cycle, i := fcCycleFixture(t)
+	ctx := t.Context()
+	fcMust(t, f.Remove(ctx, i))
+	driver := &fcSpecDriver{fcCycleDriver: cycle}
+	f.driver = driver
+	i.CPUCount, i.MemoryMB = 3, 256
+	if _, err := f.Provision(ctx, i, core.Storage{}); !errors.Is(err, ErrUnsupportedSpec) || driver.disk != "" {
+		t.Fatalf("odd vCPU count reached boot: %v", err)
+	}
+	i.CPUCount = 2
+	// A cold boot must not open or attach template RAM, even in UFFD mode.
+	t.Setenv(firecracker.MemBackendEnv, "Uffd")
+	fcMust(t, os.Remove(filepath.Join(f.template, "snapshot.mem")))
+	_, err := f.Provision(ctx, i, core.Storage{})
+	fcMust(t, err)
+	if driver.machine.VCPUs != 2 || driver.machine.MemoryMiB != 256 || driver.disk != filepath.Join(f.vmDir(i.ID), "rootfs.ext4") || cycle.process == nil {
+		t.Fatalf("wrong machine: %+v, disk=%q", driver.machine, driver.disk)
+	}
+	if _, err := f.readVMOrigin(i.ID); !os.IsNotExist(err) {
+		t.Fatal("cold boot retained template memory as its origin")
+	}
+	fcMust(t, f.Remove(ctx, i))
+}
 
 func TestFirecrackerResolveBootSpec(t *testing.T) {
 	_, m := fcTemplateFixture(t, 2)

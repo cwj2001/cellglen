@@ -145,7 +145,10 @@ func (s *Store) PutRangeChunkFile(ctx context.Context, archiveSHA256 string, fil
 }
 
 func validRuntime(r RuntimeIdentity) bool {
-	return (r.Architecture == "amd64" || r.Architecture == "arm64" || r.Architecture == "x86_64" || r.Architecture == "aarch64") && r.Format != "" && len(r.Format) <= 128 && sha256Hex.MatchString(r.EngineSHA256) && sha256Hex.MatchString(r.FirmwareSHA256) && sha256Hex.MatchString(r.EnvdSHA256) && r.CPUCount > 0 && r.MemoryMB > 0 && r.DiskSizeMB > 0 && r.RAMBytes > 0
+	return (r.Architecture == "amd64" || r.Architecture == "arm64" || r.Architecture == "x86_64" || r.Architecture == "aarch64") &&
+		r.Format != "" && len(r.Format) <= 128 && sha256Hex.MatchString(r.EngineSHA256) && sha256Hex.MatchString(r.FirmwareSHA256) &&
+		sha256Hex.MatchString(r.EnvdSHA256) && (r.BaseImageSHA256 == "" || sha256Hex.MatchString(r.BaseImageSHA256)) &&
+		r.CPUCount > 0 && r.MemoryMB > 0 && r.DiskSizeMB > 0 && r.RAMBytes > 0
 }
 func validSpec(spec ForkSpec) bool {
 	if spec.Version == 0 {
@@ -447,11 +450,17 @@ func (s *Store) checkParent(ctx context.Context, m manifest, publishing bool) er
 // without downloading the large archive. It is not a runtime compatibility grant
 // or a substitute for Materialize's full stream hash verification.
 func (s *Store) Inspect(ctx context.Context, receipt Receipt) (Descriptor, error) {
+	d, _, err := s.InspectFork(ctx, receipt)
+	return d, err
+}
+
+// InspectFork returns verified restore bindings without downloading native state.
+func (s *Store) InspectFork(ctx context.Context, receipt Receipt) (Descriptor, ForkSpec, error) {
 	m, spec, err := s.inspectReceipt(ctx, receipt)
 	if err != nil {
-		return Descriptor{}, err
+		return Descriptor{}, ForkSpec{}, err
 	}
-	return m.descriptor(spec), nil
+	return m.descriptor(spec), spec, nil
 }
 
 func (s *Store) inspectReceipt(ctx context.Context, receipt Receipt) (manifest, ForkSpec, error) {

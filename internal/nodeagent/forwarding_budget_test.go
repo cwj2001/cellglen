@@ -21,14 +21,18 @@ func budgetRequest(t *testing.T, ctx context.Context, rawURL string) *http.Reque
 }
 
 func TestForwardingPerSandboxCap(t *testing.T) {
-	for limit, want := range map[int]int{0: 8, 1: 1, 2: 2, 3: 3, 4: 4, 5: 4, 64: 8, 128: 16, 256: 16} {
+	for limit, want := range map[int]int{0: 16, 1: 1, 2: 2, 3: 3, 4: 4, 5: 4, 64: 16, 128: 32, 256: 64, 4096: 1024} {
 		tr := newGuestTransport(limit)
 		for i := range want {
-			if tr.acquire("noisy") == nil {
+			if got, err := tr.acquire("noisy"); err != nil || got == nil {
 				t.Fatalf("limit %d refused permit %d", limit, i+1)
 			}
 		}
-		if tr.acquire("noisy") != nil || int(tr.limit) > want && tr.acquire("neighbor") == nil {
+		noisy, err := tr.acquire("noisy")
+		mustOK(t, err)
+		neighbor, err := tr.acquire("neighbor")
+		mustOK(t, err)
+		if noisy != nil || int(tr.limit) > want && neighbor == nil {
 			t.Fatalf("limit %d did not isolate the sandbox at %d requests", limit, want)
 		}
 	}
@@ -51,7 +55,7 @@ func TestGuestTransportPerSandboxBudget(t *testing.T) {
 		}
 		return resp.Body
 	}
-	var held [5]io.ReadCloser
+	var held [10]io.ReadCloser
 	for i := range held {
 		held[i] = request("noisy", 200)
 	}

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -53,6 +54,13 @@ type runtimeSyncWire struct {
 
 func checkRuntimeSyncRequest(t *testing.T, r *http.Request, wantRotate bool) runtimeSyncWire {
 	t.Helper()
+	req := decodeRuntimeSyncRequest(t, r, wantRotate)
+	checkEntropySeed(t, req.EntropySeedBase64)
+	return req
+}
+
+func decodeRuntimeSyncRequest(t *testing.T, r *http.Request, wantRotate bool) runtimeSyncWire {
+	t.Helper()
 	var req runtimeSyncWire
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
@@ -66,7 +74,6 @@ func checkRuntimeSyncRequest(t *testing.T, r *http.Request, wantRotate bool) run
 	if req.RotateIdentity == nil || *req.RotateIdentity != wantRotate {
 		t.Errorf("expected explicit rotateIdentity=%t", wantRotate)
 	}
-	checkEntropySeed(t, req.EntropySeedBase64)
 	return req
 }
 
@@ -114,6 +121,49 @@ func TestSyncGuestRuntime(t *testing.T) {
 			}
 			if !tc.wantErr && ack.Len() != 1 {
 				t.Errorf("expected a bounded 4096-byte drain, %d bytes left", ack.Len())
+			}
+		})
+	}
+}
+
+func TestRestoredRolloutShellEnvironment(t *testing.T) {
+	i := core.Instance{
+		Metadata: map[string]string{"cellglen.io/rollout-seed": "17"},
+		EnvVars:  map[string]string{"CELLGLEN_ROLLOUT_SEED": "17", "CELLGLEN_FIXED_CLOCK_UNIX": "0", "CELLGLEN_ROLLOUT_BRANCH": "2"},
+	}
+	for _, want := range []string{"17:0:2", "17:0:"} {
+		exports, err := rolloutExports(i)
+		fcMust(t, err)
+		path := filepath.Join(t.TempDir(), "rollout.sh")
+		fcMust(t, os.WriteFile(path, []byte(exports), 0600))
+		cmd := exec.CommandContext(t.Context(), "bash", "-c", `printf '%s:%s:%s' "$CELLGLEN_ROLLOUT_SEED" "$CELLGLEN_FIXED_CLOCK_UNIX" "$CELLGLEN_ROLLOUT_BRANCH"`)
+		cmd.Env = []string{"BASH_ENV=" + path, "CELLGLEN_ROLLOUT_BRANCH=99"}
+		out, err := cmd.Output()
+		fcMust(t, err)
+		if string(out) != want {
+			t.Fatalf("guest saw %q, want %q", out, want)
+		}
+		delete(i.EnvVars, "CELLGLEN_ROLLOUT_BRANCH")
+	}
+	i.EnvVars["CELLGLEN_ROLLOUT_SEED"] = "17; exit 1"
+	if _, err := rolloutExports(i); err == nil {
+		t.Fatal("accepted non-numeric guest exports")
+	}
+}
+
+func TestFixedRolloutClockRange(t *testing.T) {
+	for _, clock := range []string{"-1", "9223372037"} {
+		t.Run(clock, func(t *testing.T) {
+			w, i := loopbackEnvd(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				t.Error("an unrepresentable Unix timestamp reached the guest")
+				w.WriteHeader(http.StatusNoContent)
+			}), nil)
+			i.Metadata = map[string]string{"cellglen.io/fixed-clock-unix": clock}
+			if err := w.syncFreshGuestClock(t.Context(), i); err == nil {
+				t.Error("fresh startup accepted an unrepresentable fixed clock")
+			}
+			if err := w.syncGuestRuntime(t.Context(), i, true); err == nil {
+				t.Error("restore accepted an unrepresentable fixed clock")
 			}
 		})
 	}

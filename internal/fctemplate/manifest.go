@@ -32,6 +32,7 @@ type Manifest struct {
 	DiskSizeMB          int    `json:"diskSizeMB"`
 	DrivePath           string `json:"drivePath"`
 	VolumeSlots         int    `json:"volumeSlots,omitempty"`
+	Vsock               bool   `json:"vsock,omitempty"` // CID 3, no network interface in the snapshot.
 	FirecrackerSHA256   string `json:"firecrackerSHA256"`
 	KernelSHA256        string `json:"kernelSHA256"`
 	EnvdSHA256          string `json:"envdSHA256"`

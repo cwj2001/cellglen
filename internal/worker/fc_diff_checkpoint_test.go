@@ -10,11 +10,13 @@ import (
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"github.com/klauspost/compress/zstd"
 )
 
 func TestFirecrackerDiffCheckpointRoundTrip(t *testing.T) {
 	ctx := t.Context()
 	f, baseSnapshot := fcCheckpointFixture(t)
+	f.ParallelZstdWorkers = 1
 	snapshots := filepath.Join(f.Config().Home, "snapshots")
 	baseDir := filepath.Join(snapshots, baseSnapshot.ID)
 	const page = fcSparsePageSize
@@ -50,7 +52,8 @@ func TestFirecrackerDiffCheckpointRoundTrip(t *testing.T) {
 	fcPut(t, dirty, 0, dirtyPage) // a dirty zero page, not an unchanged RAM hole
 	copy(dirtyPage, "new memory data")
 	fcPut(t, dirty, 2*page, dirtyPage)
-	state := []byte("new state")
+	// Cross the parallel frame boundary in both archive formats.
+	state := bytes.Repeat([]byte{0x71}, checkpointstore.DefaultParZstdFrameSize+page)
 	fcMust(t, os.WriteFile(filepath.Join(dir, "snapshot.state"), state, 0600))
 	meta, err := (fcHibernationSource{rootfs: targetDisk, base: base, dirtyRAM: true}).encode(ctx, dir)
 	fcMust(t, err)
@@ -70,6 +73,19 @@ func TestFirecrackerDiffCheckpointRoundTrip(t *testing.T) {
 	diffArchive := filepath.Join(t.TempDir(), "incremental")
 	fcMust(t, os.Chmod(filepath.Dir(diffArchive), 0700))
 	fcMust(t, f.ExportDiffCheckpoint(ctx, snapshot, evidence, diffArchive))
+	for _, path := range []string{fullArchive, diffArchive} {
+		reader := openArchive(t, path)
+		_, _, offset, err := checkpointstore.ReadArchiveEnvelope(ctx, reader)
+		fcMust(t, err)
+		var header [zstd.HeaderMaxSize]byte
+		_, err = reader.ReadAt(header[:], offset)
+		fcMust(t, err)
+		var h zstd.Header
+		fcMust(t, h.Decode(header[:]))
+		if h.HasFCS && h.FrameContentSize <= checkpointstore.DefaultParZstdFrameSize {
+			t.Fatalf("one worker split %s into multiple zstd frames", path)
+		}
+	}
 	fullInfo, err := os.Stat(fullArchive)
 	fcMust(t, err)
 	diffInfo, err := os.Stat(diffArchive)

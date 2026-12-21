@@ -7,6 +7,8 @@ import (
 	"os"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/fctemplate"
+	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
@@ -16,7 +18,15 @@ var _ fcUFFDRestoreDriver = fcDriverAdapter{}
 var _ fcCustodyDriver = fcDriverAdapter{}
 
 func (n fcNetwork) driverNetwork() firecracker.Network {
+	if n.Vsock {
+		return firecracker.Network{Slot: n.Index}
+	}
 	return firecracker.Network{Namespace: n.Namespace, TapName: n.TapName, GuestMAC: n.GuestMAC}
+}
+
+func (d fcDriverAdapter) Boot(ctx context.Context, id string, m firecracker.Machine, disk string, n fcNetwork, p RuntimeCPUPlacement) (fcRun, error) {
+	r, err := d.Driver.Boot(ctx, id, m, disk, n.driverNetwork(), firecracker.Placement{Name: p.Name}, fctemplate.BootArgs)
+	return fcRun(r), err
 }
 
 func (d fcDriverAdapter) Restore(ctx context.Context, id string, s fcSnapshot, disk string, n fcNetwork, p RuntimeCPUPlacement) (fcRun, error) {
@@ -87,7 +97,19 @@ func NewFirecracker(c Config, resources *NodeResources) (*Firecracker, error) {
 	w := &Worker{config: c, resources: resources, client: &http.Client{Transport: tr, Timeout: time.Duration(c.OperationTimeoutSeconds) * time.Second}}
 	f := &Firecracker{w: w, balloon: balloon, maxSlots: jail.Slots, mountGuestVolumes: true,
 		driver: fcDriverAdapter{&firecracker.Driver{Root: c.Home, Helper: c.Helper, DiskLimits: limits}}}
-	w.guestAddr = f.directPeerEndpoint
+	f.jailStateDir = jail.StateDir
+	f.configureGuestTransport(tr)
+	if c.BaseStoreDir != "" {
+		f.BaseStore, e = templatebuild.OpenBaseStore(c.BaseStoreDir)
+		if e != nil {
+			return nil, e
+		}
+	}
+	for _, entry := range loaded {
+		if _, err := f.sharedDrive(context.Background(), entry.manifest.BaseImageSHA256); err != nil {
+			return nil, err
+		}
+	}
 	if len(c.Templates) == 0 {
 		f.template = loaded[0].cacheDir
 		f.validatedTemplate = loaded[0].manifest

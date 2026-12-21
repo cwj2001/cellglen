@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/cwj2001/cellglen/internal/testuserns"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
 )
 
@@ -412,7 +413,7 @@ func TestJailerExecve(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("jailer mounts and credential drop require root")
 	}
-	testuserns.Require(t, "-mpf") // unshare also makes the new mounts private.
+	testuserns.Require(t, "-mnpf") // unshare also makes the new mounts private.
 	jailer, err := os.Open(compileJailer(t, `#include "main.c"`))
 	uffdMust(t, err)
 	defer jailer.Close()
@@ -425,10 +426,11 @@ func TestJailerExecve(t *testing.T) {
 		t.Fatalf("build execve probe: %v\n%s", err, out)
 	}
 
-	for _, mode := range []string{"cold", "file", "uffd", "volumes"} {
+	for _, mode := range []string{"cold", "file", "uffd", "volumes", "airgap"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := shortSocketDir(t)
-			s := jailSpec{ID: mode, UID: 12345, RootPath: filepath.Join(dir, "root"), UFFD: mode == "uffd"}
+			airGapped := mode == "airgap"
+			s := jailSpec{ID: mode, UID: 12345, RootPath: filepath.Join(dir, "root"), UFFD: mode == "uffd", Vsock: airGapped, AirGapped: airGapped}
 			out := filepath.Join(dir, "out")
 			uffdMust(t, os.Mkdir(s.RootPath, 0755))
 			uffdMust(t, os.Mkdir(out, 0755))
@@ -441,24 +443,33 @@ func TestJailerExecve(t *testing.T) {
 			marker("out/output")
 
 			files := []*os.File{nil} // fd 3 is filled once the mount numbers are known.
+			mountFile := func(src *os.File, readOnly bool) (int, error) {
+				m, err := cloneMount(src, readOnly)
+				if err != nil {
+					return 0, err
+				}
+				t.Cleanup(func() { m.Close() })
+				files = append(files, m)
+				return len(files) + 2, nil
+			}
 			mount := func(path string, readOnly bool) int {
 				t.Helper()
 				src, err := absolute(path, unix.O_PATH)
 				uffdMust(t, err)
 				defer src.Close()
-				m, err := cloneMount(src, readOnly)
+				fd, err := mountFile(src, readOnly)
 				uffdMust(t, err)
-				t.Cleanup(func() { m.Close() })
-				files = append(files, m)
-				return len(files) + 2
+				return fd
 			}
 			s.Root, s.Out = mount(s.RootPath, false), mount(out, false)
 			s.Disk = mount(marker("disk"), false)
 			s.Binary, s.Kernel = mount(probe, true), mount(marker("kernel"), true)
-			for i := range s.Devices {
-				s.Devices[i] = mount("/dev/null", false)
+			for i, path := range jailDevices {
+				if !airGapped || path != "/dev/net/tun" {
+					s.Devices[i] = mount("/dev/null", false)
+				}
 			}
-			if mode != "cold" {
+			if mode != "cold" && !airGapped {
 				s.State = mount(marker("state"), true)
 				if s.UFFD {
 					path := filepath.Join(dir, "uffd.sock")
@@ -468,21 +479,42 @@ func TestJailerExecve(t *testing.T) {
 					s.Backend = mount(marker("memory"), true)
 				}
 			}
-			if mode == "volumes" {
-				s.Placeholders[0] = mount(marker("placeholder0"), false)
-				s.Placeholders[1] = mount(marker("placeholder1"), false)
-				s.VolumeImages[0] = mount(marker("attached"), false)
+			if mode == "volumes" || airGapped {
+				vm, err := os.Open(dir)
+				uffdMust(t, err)
+				defer vm.Close()
+				image := filepath.Join(dir, "attached")
+				data := make([]byte, 512)
+				copy(data, "attached")
+				uffdMust(t, os.WriteFile(image, data, 0600))
+				h := authority{config: firecracker.JailConfig{NodeUID: os.Geteuid()}}
+				spawn := spawnSpec{Configuration: firecracker.SpawnConfiguration{VolumeSlots: 2, VolumePaths: []string{image}}}
+				if mode == "volumes" {
+					spawn.Snapshot = "captured"
+				}
+				uffdMust(t, h.stageVolumeMounts(vm, spawn, s.UID, &s, mountFile))
 			}
-			netns, err := os.Open("/proc/self/ns/net")
-			uffdMust(t, err)
-			defer netns.Close()
-			s.NetNS = 3 + len(files)
-			files = append(files, netns, netns) // Include an unreferenced extra fd.
-			data, err := encodeJailSpecBinary(s, false)
-			uffdMust(t, err)
-			files[0] = jailerRequest(t, data)
-			cmd := jailCommand("", jailer, files)
-			cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS | unix.CLONE_NEWPID}
+			selectedJailer := jailer
+			if airGapped {
+				selectedJailer = nil
+				parent, child, err := requestSocket()
+				uffdMust(t, err)
+				defer child.Close()
+				uffdMust(t, json.NewEncoder(parent).Encode(s))
+				uffdMust(t, parent.Close())
+				files[0] = child
+			} else {
+				netns, err := os.Open("/proc/self/ns/net")
+				uffdMust(t, err)
+				defer netns.Close()
+				s.NetNS = 3 + len(files)
+				files = append(files, netns, netns) // Include an unreferenced extra fd.
+				data, err := encodeJailSpecBinary(s, false)
+				uffdMust(t, err)
+				files[0] = jailerRequest(t, data)
+			}
+			cmd := jailCommand(os.Args[0], selectedJailer, files)
+			cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: jailCloneFlags(airGapped)}
 			got, err := cmd.CombinedOutput()
 			if want := fmt.Sprintf("%s %d %d", mode, s.UID, s.UID); err != nil || string(got) != want {
 				t.Fatalf("jailer execve: %v: got %q, want %q", err, got, want)

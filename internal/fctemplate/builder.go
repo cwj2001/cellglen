@@ -28,6 +28,8 @@ import (
 
 const BuilderVMIDPrefix = "template-builder-"
 
+const BootArgs = "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/init.sh quiet"
+
 var builderVMID = regexp.MustCompile(`^` + BuilderVMIDPrefix + `[a-z0-9]+$`)
 
 // IsBuilderVMID recognizes temporary VMMs created by Build.
@@ -53,6 +55,7 @@ type BuildOptions struct {
 	VCPUs               int
 	DiskMiB             int
 	VolumeSlots         int
+	Vsock               bool
 	Balloon             *firecracker.BalloonConfig
 	Group               string
 	Stdout              io.Writer
@@ -479,10 +482,6 @@ func Build(ctx context.Context, o BuildOptions) (err error) {
 	if o.Slot > jail.Slots {
 		return errors.New("template build slot outside configured Firecracker jail")
 	}
-	peer, e := firecracker.SlotPeerAddr(o.Slot)
-	if e != nil {
-		return e
-	}
 	if _, e := os.Stat(filepath.Join(o.Out, "template.json")); e == nil {
 		return errors.New("template already exists")
 	}
@@ -523,20 +522,48 @@ func Build(ctx context.Context, o BuildOptions) (err error) {
 		return e
 	}
 	defer lease.Close()
-	networkPlan, e := firecracker.PrepareNetwork(ctx, o.Helper, id, o.Slot, firecracker.NetworkRequest{})
-	if e != nil {
-		return e
+	machine := firecracker.Machine{VCPUs: o.VCPUs, MemoryMiB: o.Memory, VolumeSlots: o.VolumeSlots, Balloon: o.Balloon}
+	if o.BaseImageDiskPath != "" {
+		machine.ReadOnlyDrives = []string{o.BaseImageDiskPath}
 	}
-	applied, e := firecracker.ApplyNetwork(ctx, o.Helper, id, o.Slot, networkPlan, []uint16{core.EnvdPort})
-	if !errors.Is(e, firecracker.ErrNetworkHelperNotDispatched) {
-		defer func() {
-			cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			err = errors.Join(err, firecracker.RunNetworkHelper(cleanupCtx, o.Helper, "net-down", nil, stdout, stderr, "--id", id, "--slot", fmt.Sprint(o.Slot)))
-		}()
-	}
-	if e != nil {
-		return e
+	var n firecracker.Network
+	var tr *http.Transport
+	var healthURL string
+	if o.Vsock {
+		n.Slot = o.Slot
+		machine.Vsock = &firecracker.VsockConfig{GuestCID: firecracker.VsockMinGuestCID, UDSPath: firecracker.JailVsockSock}
+		path, err := firecracker.HostVsockUDSPath(jail.StateDir, id)
+		if err != nil {
+			return err
+		}
+		mux, err := firecracker.NewVsockMux(path, machine.Vsock.GuestCID)
+		if err != nil {
+			return err
+		}
+		defer mux.Close()
+		tr, healthURL = mux.NewHTTPTransport(), firecracker.VsockEnvdURL(0)+"/health"
+	} else {
+		peer, e := firecracker.SlotPeerAddr(o.Slot)
+		if e != nil {
+			return e
+		}
+		networkPlan, e := firecracker.PrepareNetwork(ctx, o.Helper, id, o.Slot, firecracker.NetworkRequest{})
+		if e != nil {
+			return e
+		}
+		applied, e := firecracker.ApplyNetwork(ctx, o.Helper, id, o.Slot, networkPlan, []uint16{core.EnvdPort})
+		if !errors.Is(e, firecracker.ErrNetworkHelperNotDispatched) {
+			defer func() {
+				cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				err = errors.Join(err, firecracker.RunNetworkHelper(cleanupCtx, o.Helper, "net-down", nil, stdout, stderr, "--id", id, "--slot", fmt.Sprint(o.Slot)))
+			}()
+		}
+		if e != nil {
+			return e
+		}
+		n = firecracker.Network{Namespace: applied.Namespace, TapName: applied.Tap, GuestMAC: applied.GuestMAC}
+		tr, healthURL = firecracker.NewSlotPeerHTTPTransport(), fmt.Sprintf("http://%s/health", netip.AddrPortFrom(peer, core.EnvdPort))
 	}
 	defer func() {
 		if err != nil {
@@ -548,18 +575,11 @@ func Build(ctx context.Context, o BuildOptions) (err error) {
 		defer cancel()
 		err = errors.Join(err, d.KillSlot(cleanupCtx, id, o.Slot))
 	}()
-	n := struct{ Namespace, Tap, MAC string }{applied.Namespace, applied.Tap, applied.GuestMAC}
-	machine := firecracker.Machine{VCPUs: o.VCPUs, MemoryMiB: o.Memory, VolumeSlots: o.VolumeSlots, Balloon: o.Balloon}
-	if o.BaseImageDiskPath != "" {
-		machine.ReadOnlyDrives = []string{o.BaseImageDiskPath}
-	}
-	if _, e = d.Boot(ctx, id, machine, disk, firecracker.Network{Namespace: n.Namespace, TapName: n.Tap, GuestMAC: n.MAC}, firecracker.Placement{Name: o.Group}, "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/init.sh quiet"); e != nil {
+	if _, e = d.Boot(ctx, id, machine, disk, n, firecracker.Placement{Name: o.Group}, BootArgs); e != nil {
 		return e
 	}
-	tr := firecracker.NewSlotPeerHTTPTransport()
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr, Timeout: time.Second}
-	healthURL := fmt.Sprintf("http://%s/health", netip.AddrPortFrom(peer, core.EnvdPort))
 	if e = waitBuildHealth(ctx, client, healthURL); e != nil {
 		return e
 	}
@@ -590,7 +610,7 @@ func Build(ctx context.Context, o BuildOptions) (err error) {
 	if e = os.Chmod(filepath.Join(o.Out, "rootfs.ext4"), 0444); e != nil {
 		return e
 	}
-	meta := Manifest{Schema: Schema, VCPUs: o.VCPUs, MemMiB: o.Memory, DiskSizeMB: o.DiskMiB, DrivePath: firecracker.JailDisk, VolumeSlots: o.VolumeSlots}
+	meta := Manifest{Schema: Schema, VCPUs: o.VCPUs, MemMiB: o.Memory, DiskSizeMB: o.DiskMiB, DrivePath: firecracker.JailDisk, VolumeSlots: o.VolumeSlots, Vsock: o.Vsock}
 	for _, asset := range []struct {
 		path   string
 		digest *string

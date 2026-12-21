@@ -40,15 +40,16 @@ type Config struct {
 }
 
 type RuntimeIdentity struct {
-	Architecture   string `json:"architecture"`
-	Format         string `json:"format"`
-	EngineSHA256   string `json:"engineSHA256"`
-	FirmwareSHA256 string `json:"firmwareSHA256"`
-	EnvdSHA256     string `json:"envdSHA256"`
-	CPUCount       int    `json:"cpuCount"`
-	MemoryMB       int    `json:"memoryMB"`
-	DiskSizeMB     int    `json:"diskSizeMB"`
-	RAMBytes       int64  `json:"ramBytes"`
+	Architecture    string `json:"architecture"`
+	Format          string `json:"format"`
+	EngineSHA256    string `json:"engineSHA256"`
+	FirmwareSHA256  string `json:"firmwareSHA256"`
+	EnvdSHA256      string `json:"envdSHA256"`
+	CPUCount        int    `json:"cpuCount"`
+	MemoryMB        int    `json:"memoryMB"`
+	DiskSizeMB      int    `json:"diskSizeMB"`
+	RAMBytes        int64  `json:"ramBytes"`
+	BaseImageSHA256 string `json:"baseImageSHA256,omitempty"`
 }
 
 // ForkSpec serializes captured secrets. Origin is audit identity, not execution

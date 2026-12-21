@@ -18,7 +18,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	if len(os.Args) > 1 && os.Args[1] == "capture-copy" {
+	if len(os.Args) > 1 && (os.Args[1] == "capture-copy" || os.Args[1] == "jail") {
 		if err := mainErr(); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)

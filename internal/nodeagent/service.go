@@ -2,16 +2,17 @@ package nodeagent
 
 import (
 	"context"
+	"maps"
+	"net/http"
+	"net/url"
+	"strconv"
+
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/diagnostics"
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/imagespec"
-	"maps"
-	"net/http"
-	"net/url"
-	"strconv"
 )
 
 // CheckpointAdmission restricts first admission, not the identity of a restore.
@@ -30,50 +31,52 @@ type VolumeAttachmentRequest struct {
 }
 
 type CreateRequest struct {
-	Egress                 egress.Request              `json:"egress"`
-	DynamicCredentials     []egressbroker.DynamicRoute `json:"dynamicCredentials,omitempty"`
-	ID                     string                      `json:"id,omitempty"`
-	OperationID            string                      `json:"operationId,omitempty"`
-	StorageBindingID       string                      `json:"storageBindingId"`
-	StorageMode            string                      `json:"storageMode,omitempty"`
-	TemplateID             string                      `json:"templateId"`
-	TemplateManifestSHA256 string                      `json:"templateManifestSHA256,omitempty"`
-	CheckpointAdmission    CheckpointAdmission         `json:"checkpointAdmission,omitempty"`
-	AdoptCheckpointPin     bool                        `json:"adoptCheckpointPin,omitempty"`
-	TimeoutSeconds         int                         `json:"timeoutSeconds"`
-	AutoPause              bool                        `json:"autoPause,omitempty"`
-	Metadata               map[string]string           `json:"metadata,omitempty"`
-	EnvVars                map[string]string           `json:"envVars,omitempty"`
-	Deterministic          *DeterministicRolloutSpec   `json:"deterministic,omitempty"`
-	Volumes                []VolumeAttachmentRequest   `json:"volumes,omitempty"`
+	Egress                 egress.Request                  `json:"egress"`
+	DynamicCredentials     []egressbroker.DynamicRoute     `json:"dynamicCredentials,omitempty"`
+	ID                     string                          `json:"id,omitempty"`
+	OperationID            string                          `json:"operationId,omitempty"`
+	StorageBindingID       string                          `json:"storageBindingId"`
+	StorageMode            string                          `json:"storageMode,omitempty"`
+	TemplateID             string                          `json:"templateId"`
+	TemplateManifestSHA256 string                          `json:"templateManifestSHA256,omitempty"`
+	CheckpointAdmission    CheckpointAdmission             `json:"checkpointAdmission,omitempty"`
+	RestoreFidelity        checkpointstore.RestoreFidelity `json:"restoreFidelity,omitempty"`
+	AdoptCheckpointPin     bool                            `json:"adoptCheckpointPin,omitempty"`
+	TimeoutSeconds         int                             `json:"timeoutSeconds"`
+	AutoPause              bool                            `json:"autoPause,omitempty"`
+	Metadata               map[string]string               `json:"metadata,omitempty"`
+	EnvVars                map[string]string               `json:"envVars,omitempty"`
+	Deterministic          *DeterministicRolloutSpec       `json:"deterministic,omitempty"`
+	Volumes                []VolumeAttachmentRequest       `json:"volumes,omitempty"`
 }
 
 // withRollout never writes through a caller's or a checkpoint's maps.
 func (r *CreateRequest) withRollout(branch *int) *CreateRequest {
-	if r == nil || r.Deterministic == nil && branch == nil {
+	if r == nil || r.Deterministic == nil {
 		return r
 	}
 	out := *r
 	out.EnvVars = maps.Clone(r.EnvVars)
+	if out.EnvVars == nil {
+		out.EnvVars = make(map[string]string, 3)
+	}
 	out.Metadata = maps.Clone(r.Metadata)
-	if d := r.Deterministic; d != nil {
-		if out.EnvVars == nil {
-			out.EnvVars = make(map[string]string)
-		}
-		if out.Metadata == nil {
-			out.Metadata = make(map[string]string)
-		}
-		seed := strconv.FormatUint(d.Seed, 10)
-		clock := strconv.FormatInt(d.FixedClockUnix, 10)
-		out.EnvVars["CELLGLEN_ROLLOUT_SEED"] = seed
-		out.EnvVars["CELLGLEN_FIXED_CLOCK_UNIX"] = clock
-		out.Metadata["cellglen.io/rollout-seed"] = seed
-		out.Metadata["cellglen.io/fixed-clock-unix"] = clock
-		if branch != nil {
-			index := strconv.Itoa(*branch)
-			out.EnvVars["CELLGLEN_ROLLOUT_BRANCH"] = index
-			out.Metadata["cellglen.io/rollout-branch"] = index
-		}
+	if out.Metadata == nil {
+		out.Metadata = make(map[string]string, 3)
+	}
+	seed := strconv.FormatUint(r.Deterministic.Seed, 10)
+	clock := strconv.FormatInt(r.Deterministic.FixedClockUnix, 10)
+	out.EnvVars["CELLGLEN_ROLLOUT_SEED"] = seed
+	out.EnvVars["CELLGLEN_FIXED_CLOCK_UNIX"] = clock
+	out.Metadata["cellglen.io/rollout-seed"] = seed
+	out.Metadata["cellglen.io/fixed-clock-unix"] = clock
+	if branch != nil {
+		index := strconv.Itoa(*branch)
+		out.EnvVars["CELLGLEN_ROLLOUT_BRANCH"] = index
+		out.Metadata["cellglen.io/rollout-branch"] = index
+	} else {
+		delete(out.EnvVars, "CELLGLEN_ROLLOUT_BRANCH")
+		delete(out.Metadata, "cellglen.io/rollout-branch")
 	}
 	return &out
 }

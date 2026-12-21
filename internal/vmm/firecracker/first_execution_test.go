@@ -18,6 +18,8 @@ func TestSpawnConfigurationOptionalDevices(t *testing.T) {
 		load, valid bool
 	}{
 		{"cold", cold + `"readOnlyDrives":["/a","/b"],` + vsock + `}`, false, true},
+		{"cold with volume", cold + `"volumeSlots":2,"volumePaths":["/a"]}`, false, true},
+		{"cold with extra volume", cold + `"volumeSlots":1,"volumePaths":["/a","/b"]}`, false, false},
 		{"load", `{"readOnlyDrives":["/a","/b"],"volumeSlots":1,"volumePaths":["/c"]}`, true, true},
 		{"three drives", cold + `"readOnlyDrives":["/a","/b","/c"]}`, false, false},
 		{"duplicate", `{"readOnlyDrives":["/a","/a"]}`, true, false},
@@ -51,6 +53,59 @@ func TestSpawnConfigurationOptionalDevices(t *testing.T) {
 	raw, err := json.Marshal(SpawnConfiguration{VCPUs: 1, MemoryMiB: 64})
 	if err != nil || string(raw) != `{"vcpus":1,"memoryMiB":64}` {
 		t.Fatalf("legacy spawn changed: %s (%v)", raw, err)
+	}
+}
+
+func TestDriverPassesExplicitAirGappedSlotForColdAndFileRestore(t *testing.T) {
+	setDaemonExpectedUIDForTest(t, uint32(os.Geteuid()))
+	for _, mode := range []string{"cold", "load"} {
+		t.Run(mode, func(t *testing.T) {
+			d, snapshot, disk, _ := uffdRestoreFixture(t)
+			snapshot.Mem = filepath.Join(filepath.Dir(snapshot.State), "snapshot.mem")
+			vsock := VsockConfig{GuestCID: 3, UDSPath: "/vsock/vsock.sock"}
+			paths := []string{"/staging/volume.ext4"}
+			machine := Machine{VCPUs: 1, MemoryMiB: 64, Vsock: &vsock, VolumeSlots: 2, VolumePaths: paths}
+			snapshot.Vsock, snapshot.VolumeSlots, snapshot.VolumePaths = &vsock, 2, paths
+			daemon, calls := startMockHelperDaemon(t, func(req HelperRPCRequest, input []byte) mockRPCResult {
+				want := []string{"--id", "vm", "--slot", "9"}
+				switch req.Verb {
+				case "spawn":
+					want = append(want, "--no-nic")
+					if mode == "load" {
+						want = append(want, "--snapshot", "snap")
+					}
+					cfg, err := DecodeSpawnConfiguration(input)
+					if !slices.Equal(req.Args, want) || err != nil || cfg.Vsock == nil || *cfg.Vsock != vsock || cfg.VolumeSlots != 2 || !slices.Equal(cfg.VolumePaths, paths) {
+						t.Errorf("unexpected spawn authority: %v, %+v: %v", req.Args, cfg, err)
+					}
+					return mockRPCResult{resp: HelperRPCResponse{OK: true}, output: []byte(`{"PID":123,"StartTicks":456}`)}
+				case "boot":
+					want = append(want, "--mode", mode)
+					if !slices.Equal(req.Args, want) || len(input) != 0 {
+						t.Errorf("unexpected boot authority: %v %q", req.Args, input)
+					}
+					return mockRPCResult{resp: HelperRPCResponse{OK: true}}
+				default:
+					t.Errorf("unexpected helper operation %q", req.Verb)
+					return mockRPCResult{}
+				}
+			})
+			t.Setenv(HelperDaemonSocketEnv, daemon)
+			var run RunIdentity
+			var err error
+			if mode == "cold" {
+				_, err = d.Boot(t.Context(), "vm", machine, disk, Network{}, Placement{}, "")
+				if err == nil || calls.Load() != 0 {
+					t.Fatalf("implicit air-gapped slot dispatched: %v", err)
+				}
+				run, err = d.Boot(t.Context(), "vm", machine, disk, Network{Slot: 9}, Placement{}, "")
+			} else {
+				run, err = d.Restore(t.Context(), "vm", snapshot, disk, Network{Slot: 9}, Placement{})
+			}
+			if err != nil || calls.Load() != 2 || run != (RunIdentity{PID: 123, StartTicks: 456}) {
+				t.Fatalf("air-gapped %s: run=%+v calls=%d err=%v", mode, run, calls.Load(), err)
+			}
+		})
 	}
 }
 

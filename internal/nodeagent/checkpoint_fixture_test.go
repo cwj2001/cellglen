@@ -386,7 +386,7 @@ func checkpointHarnessPorts(t *testing.T, s3 *nodeCheckpointS3, id string, apps 
 	restartCheckpointHarness(t, h, model)
 	return h, model
 }
-func restartCheckpointHarness(t *testing.T, h *harness, model *checkpointModel) {
+func restartCheckpointHarness(t *testing.T, h *harness, model worker.Engine) {
 	t.Helper()
 	h.stop()
 	agent, err := New(h.cfg, model, h.resources)

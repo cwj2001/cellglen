@@ -156,10 +156,10 @@ func (b *FirecrackerBuilder) Build(ctx context.Context, req BuildRequest, logf f
 	o := buildOptions(req)
 	o.Helper, o.Envd, o.Source = cfg.Helper, cfg.Envd, cfg.Source
 	o.ContainerRuntime, o.Slot, o.Group = cfg.ContainerRuntime, slot, cfg.Group
-	o.VolumeSlots, o.Balloon = cfg.VolumeSlots, cfg.Balloon
+	o.VolumeSlots, o.Balloon, o.Vsock = cfg.VolumeSlots, cfg.Balloon, cfg.Vsock
 	o.BaseRootfsDir = cfg.BaseRootfsDir
 	o.Stdout, o.Stderr = &stdout, &stderr
-	return b.withBaseImage(ctx, req.Spec.TemplateID, func(path string) (BuildArtifact, error) {
+	return b.withBaseImage(ctx, req, func(path string) (BuildArtifact, error) {
 		o.BaseImageDiskPath = path
 		if err := fctemplate.Build(ctx, o); err != nil {
 			return BuildArtifact{}, err
@@ -175,24 +175,24 @@ func (b *FirecrackerBuilder) Build(ctx context.Context, req BuildRequest, logf f
 	})
 }
 
-// Pin before the VM uses the image. A successful template keeps its pin.
-func (b *FirecrackerBuilder) withBaseImage(ctx context.Context, templateID string, build func(string) (BuildArtifact, error)) (BuildArtifact, error) {
+// Pin before the VM uses the image. After a successful build, Manager owns
+// this pin until publication fails or the published template is deleted.
+func (b *FirecrackerBuilder) withBaseImage(ctx context.Context, req BuildRequest, build func(string) (BuildArtifact, error)) (artifact BuildArtifact, err error) {
 	if b.config.BaseImageDiskPath == "" {
 		return build("")
 	}
 	store := b.baseStore
-	rec, err := store.AcquireBase(ctx, b.config.BaseImageDiskPath)
+	holder := buildBaseHolder(req.Spec.TemplateID, req.BuildID)
+	rec, err := store.acquireBase(ctx, b.config.BaseImageDiskPath, templateBuildPinPrefix+holder)
+	defer func() {
+		if err != nil && rec.ID != "" {
+			err = errors.Join(err, store.setPin(rec.ID, templateBuildPinKind, holder, false))
+		}
+	}()
 	if err != nil {
 		return BuildArtifact{}, err
 	}
-	path, err := store.Path(rec.ID)
-	if err != nil {
-		return BuildArtifact{}, err
-	}
-	if err := store.PinTemplate(rec.ID, templateID); err != nil {
-		return BuildArtifact{}, err
-	}
-	artifact, err := build(path)
+	artifact, err = build(store.imagePath(rec.ID))
 	if err == nil && artifact.Manifest.BaseImageSHA256 != rec.SHA256 {
 		err = errors.New("built template base image SHA256 does not match the shared base")
 	}
@@ -204,7 +204,6 @@ func (b *FirecrackerBuilder) withBaseImage(ctx context.Context, templateID strin
 		}
 	}
 	if err != nil {
-		_ = store.UnpinTemplate(rec.ID, templateID)
 		return BuildArtifact{}, err
 	}
 	return artifact, nil

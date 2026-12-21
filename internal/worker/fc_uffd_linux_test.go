@@ -88,7 +88,7 @@ func fcTestPinnedMemOverlay(t *testing.T, source, vmDir string, m *fcHibernation
 	overlay, err := fcOpenUFFDOverlay(t.Context(), source, m, base)
 	fcMust(t, err)
 	defer overlay.close()
-	return fcPinnedMemOverlay(t.Context(), vmDir, overlay)
+	return new(Firecracker).pinMemOverlay(t.Context(), vmDir, overlay)
 }
 
 // A socketpair isn't a kernel UFFD: the real ioctl must fail with ENOTTY.
@@ -299,7 +299,7 @@ func TestFCUFFDChunkAdmissionCannotFallBackToDecodedOverlay(t *testing.T) {
 	fcPut(t, path, 0, []byte{0x28, 0xb5, 0x2f, 0xfd})
 	vmDir := t.TempDir()
 	created := fcWatchCreations(t, vmDir)
-	if b, err := fcPinnedMemOverlay(t.Context(), vmDir, overlay); err == nil || b != nil {
+	if b, err := new(Firecracker).pinMemOverlay(t.Context(), vmDir, overlay); err == nil || b != nil {
 		t.Fatalf("accepted changed chunk stream: %v", err)
 	}
 	if names := created(); len(names) != 0 {
@@ -385,6 +385,29 @@ func TestFCUFFDLayeredOverlayRestore(t *testing.T) {
 			fcAssertImage(t, filepath.Join(vm, "parent-mem-1.diff.zst"), fcBytes(t, diffs[1].Path), 0600)
 		}
 		return b
+	}
+	// A configured worker must share across single- and multi-layer pagers,
+	// independently of other workers using the process default.
+	f.SharedChunkCache = NewSharedChunkCache(1 << 20)
+	for _, id := range []string{"parent", "child"} {
+		m := parent
+		if id == "child" {
+			m = child
+		}
+		o, err := fcOpenUFFDOverlay(ctx, dir(id), m, base)
+		fcMust(t, err)
+		b, err := f.pinMemOverlay(ctx, t.TempDir(), o)
+		o.close()
+		fcMust(t, err)
+		data := make([]byte, page)
+		fcMust(t, b.ReadAt(data, 2*page))
+		fcMust(t, b.Close())
+		if !bytes.Equal(data, want[2*page:3*page]) {
+			t.Fatalf("%s: wrong inherited page", id)
+		}
+	}
+	if c := f.SharedChunkCache; c.Misses() == 0 || c.Hits() == 0 || c.Bytes() > 1<<20 {
+		t.Fatalf("configured cache: %d misses, %d hits, %d bytes", c.Misses(), c.Hits(), c.Bytes())
 	}
 	first := pin("child", child)
 	if _, ok := first.(*LayeredChunkUFFDBacking); !ok {

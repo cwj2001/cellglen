@@ -17,6 +17,18 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 )
 
+func writeFCDescriptor(dir, sourceID string) error {
+	return writeFCTemplateDescriptor(dir, sourceID, "")
+}
+
+func writeFCTemplateDescriptor(dir, sourceID, templateID string) error {
+	return writeFCSizedDescriptor(dir, sourceID, templateID, nil)
+}
+
+func writeFCSizedDescriptor(dir, sourceID, templateID string, sizes map[string]int64) error {
+	return (fcCheckpointDescriptor{SourceID: sourceID, TemplateID: templateID, Sizes: sizes}).write(dir)
+}
+
 // fcCheckpointFixture builds a Firecracker worker with pinned VMM/kernel files
 // and one published capture; it returns the worker and the capture snapshot.
 func fcCheckpointFixture(t *testing.T) (*Firecracker, core.Snapshot) {

@@ -432,11 +432,16 @@ func TestEnvdHandshakeFastPathVsLegacyFallback(t *testing.T) {
 		legacy, restored, storage bool
 		initHeader                string
 		duplicate, failBootstrap  bool
+		rollout, fixed, noClock   bool
 		want                      []string
 	}{
 		{name: "Fast", want: []string{health, init}},
 		{name: "Storage", storage: true, want: []string{health, init, "POST /bootstrap/storage-v1", "GET /files?path=" + url.QueryEscape(core.ReadinessPath)}},
 		{name: "Restore", restored: true, want: []string{health, network, rotate, hostname, rotate, runtimeSync, thaw, hostname, health}},
+		{name: "FreshRolloutWithoutClock", rollout: true, want: []string{health, init}},
+		{name: "FreshRolloutWithClock", rollout: true, fixed: true, storage: true, want: []string{health, init, "POST /bootstrap/storage-v1", "GET /files?path=" + url.QueryEscape(core.ReadinessPath), runtimeSync}},
+		{name: "RestoreRolloutWithClock", restored: true, rollout: true, fixed: true, want: []string{health, network, rotate, hostname, rotate, runtimeSync, process, thaw, hostname, health}},
+		{name: "RestoreRolloutWithoutClockSupport", restored: true, rollout: true, fixed: true, noClock: true, want: []string{health, network, rotate, hostname, rotate, runtimeSync}},
 		{name: "Legacy", legacy: true, want: []string{health, init, process, hostname, health}},
 		{name: "LegacyRestore", legacy: true, restored: true, want: []string{health, process, rotate, hostname, rotate, runtimeSync, thaw, hostname, health}},
 		{name: "MissingApplied", initHeader: appliedHeader, want: []string{health, init, network}},
@@ -495,10 +500,36 @@ func TestEnvdHandshakeFastPathVsLegacyFallback(t *testing.T) {
 				case tc.initHeader != "" && call == health && !first:
 					// Distinguish the readiness proof from both earlier replies.
 					w = handshakeWriter{w, func(h http.Header) { h.Set(versionHeader, proofVersion) }}
+				case tc.rollout && tc.restored && call == process:
+					var request envd.StartRequest
+					if _, err := io.CopyN(io.Discard, r.Body, 5); err != nil || json.NewDecoder(r.Body).Decode(&request) != nil ||
+						request.Tag == nil || *request.Tag != "_system" || request.Process == nil || len(request.Process.Args) != 3 ||
+						!strings.Contains(request.Process.Args[2], "export CELLGLEN_ROLLOUT_SEED=42\n") ||
+						!strings.Contains(request.Process.Args[2], "export CELLGLEN_ROLLOUT_BRANCH=7\n") ||
+						r.Header.Get("X-Access-Token") != handshakeToken {
+						t.Error("pre-thaw process did not install the branch environment with the new identity")
+					}
+					resp := guestProcessResponse(0)
+					defer resp.Body.Close()
+					w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
+					io.Copy(w, resp.Body)
+					return
 				case call == runtimeSync && !tc.legacy:
-					// Check the clone request on the wire, then keep the real envd
-					// from changing the test host's clock and machine/boot IDs.
-					req := checkRuntimeSyncRequest(t, r, true)
+					// Verify the request, then keep real envd from changing the
+					// test host's clock and machine/boot IDs.
+					req := decodeRuntimeSyncRequest(t, r, tc.restored)
+					if tc.restored {
+						checkEntropySeed(t, req.EntropySeedBase64)
+					} else if req.EntropySeedBase64 != "" {
+						t.Error("fresh clock-only sync reseeded the guest")
+					}
+					if tc.fixed && req.TimestampUnixNano != 1700000000000000000 {
+						t.Error("guest did not receive the requested fixed clock")
+					}
+					if tc.noClock {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
 					req.TimestampUnixNano, req.RotateIdentity = 0, nil
 					body, err := json.Marshal(req)
 					if err != nil {
@@ -521,6 +552,14 @@ func TestEnvdHandshakeFastPathVsLegacyFallback(t *testing.T) {
 				handler.ServeHTTP(w, r)
 			}), nil)
 			i.Egress = policy
+			if tc.rollout {
+				clock := "0"
+				if tc.fixed {
+					clock = "1700000000"
+				}
+				i.Metadata = map[string]string{"cellglen.io/rollout-seed": "42", "cellglen.io/fixed-clock-unix": clock}
+				i.EnvVars = map[string]string{"CELLGLEN_ROLLOUT_SEED": "42", "CELLGLEN_FIXED_CLOCK_UNIX": clock, "CELLGLEN_ROLLOUT_BRANCH": "7"}
+			}
 			var storage core.Storage
 			if tc.storage {
 				i.StorageMode, i.StorageBindingID = "binding", "dataset"
@@ -567,6 +606,12 @@ func TestEnvdHandshakeFastPathVsLegacyFallback(t *testing.T) {
 				}
 				return
 			}
+			if tc.noClock {
+				if err == nil || !slices.Equal(calls, tc.want) {
+					t.Fatalf("restore without fixed-clock support: err=%v requests=%v, want %v", err, calls, tc.want)
+				}
+				return
+			}
 			if err != nil || result.EnvdVersion != version || !slices.Equal(calls, tc.want) {
 				t.Fatalf("version=%q err=%v requests=%v, want %v", result.EnvdVersion, err, calls, tc.want)
 			}
@@ -589,6 +634,15 @@ func TestEnvdHandshakeFastPathVsLegacyFallback(t *testing.T) {
 				guest.ServeHTTP(rec, r)
 				if rec.Code != want {
 					t.Fatalf("post-start token authorization: got %d want %d", rec.Code, want)
+				}
+				if tc.rollout && !tc.restored && want == http.StatusOK {
+					var env map[string]string
+					fcMust(t, json.Unmarshal(rec.Body.Bytes(), &env))
+					for k, v := range i.EnvVars {
+						if env[k] != v {
+							t.Errorf("fresh envd default %s = %q, want %q", k, env[k], v)
+						}
+					}
 				}
 			}
 		})

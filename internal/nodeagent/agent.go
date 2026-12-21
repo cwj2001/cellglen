@@ -207,6 +207,14 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (*
 		cacheBytes = 64 << 20
 	}
 	a.chunkCache = worker.NewSharedChunkCache(cacheBytes)
+	if fc, ok := e.(*worker.Firecracker); ok {
+		fc.SharedChunkCache = a.chunkCache
+		fc.ParallelZstdWorkers = 0
+		if c.CheckpointStore != nil {
+			fc.ParallelZstdWorkers = c.CheckpointStore.ParallelZstdWorkers
+		}
+		a.guestTransport.vsock = fc
+	}
 	a.stepForker, err = NewStepForker(a.rewind, agentRewindBackend{a}, a.chunkCache)
 	if err != nil {
 		j.close()

@@ -174,8 +174,9 @@ func TestFirecrackerBuilderPinsSharedBase(t *testing.T) {
 			t.Fatalf("GC removed %v, want %v: %v", removed, want, err)
 		}
 	}
+	req := BuildRequest{Spec: BuildSpec{TemplateID: "app"}, BuildID: "build-1"}
 	build := func(manifestDigest string, buildErr error) error {
-		_, err := b.withBaseImage(ctx, "app", func(path string) (BuildArtifact, error) {
+		_, err := b.withBaseImage(ctx, req, func(path string) (BuildArtifact, error) {
 			gc()
 			if filepath.Dir(path) != cfg.BaseStoreDir {
 				t.Fatalf("build received non-store path %q", path)
@@ -199,7 +200,7 @@ func TestFirecrackerBuilderPinsSharedBase(t *testing.T) {
 		t.Fatal(err)
 	}
 	gc()
-	if err := b.baseStore.UnpinTemplate(digest, "app"); err != nil {
+	if err := b.baseStore.clearPins(map[string]struct{}{templateBuildPinPrefix + buildBaseHolder("app", req.BuildID): {}}); err != nil {
 		t.Fatal(err)
 	}
 	gc(digest)

@@ -66,6 +66,7 @@ type FirecrackerBuildConfig struct {
 	Group             string                     `json:"group,omitempty"`
 	VolumeSlots       int                        `json:"volumeSlots,omitempty"`
 	Balloon           *firecracker.BalloonConfig `json:"balloon,omitempty"`
+	Vsock             bool                       `json:"vsock,omitempty"`
 	autoSlots         bool                       // resolve the high end against the actual jail at startup
 }
 

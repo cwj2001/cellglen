@@ -19,9 +19,11 @@ chmod 755 /dataset
 mount -t devpts devpts /dev/pts
 mount -t cgroup2 none /sys/fs/cgroup
 ip link set lo up
-ip addr add 172.30.0.2/30 dev eth0
-ip link set eth0 up
-ip route add default via 172.30.0.1
+if [ -e /sys/class/net/eth0 ]; then
+    ip addr add 172.30.0.2/30 dev eth0
+    ip link set eth0 up
+    ip route add default via 172.30.0.1
+fi
 # A pristine template has no slot-bound IPv6 or public DNS. Fresh provisioning
 # atomically installs the captured resolver set before launching user workloads;
 # deny/no-DNS keeps this fail-fast loopback sink. Restores retain the captured
@@ -44,4 +46,12 @@ if [ -x /usr/local/bin/cellglen-codeinterp-kernel ]; then
     /usr/local/bin/cellglen-codeinterp-kernel --warmup >/dev/null 2>&1 || true
 fi
 cat /proc/filesystems > /dev/ttyS0
-exec /usr/local/bin/envd -isnotfc -port 49983 -cgroup-root /sys/fs/cgroup
+# A fork can replace these exports on tmpfs while the workload is frozen.
+# Non-interactive Bash (including SDK commands) does not read /etc/profile.
+export BASH_ENV=/run/cellglen-rollout.sh
+set -- /usr/local/bin/envd -isnotfc -port 49983 -cgroup-root /sys/fs/cgroup
+if [ -e /dev/vsock ]; then
+    # Some kernels expose the device without a usable AF_VSOCK transport.
+    "$@" -vsock-port 49983 && exit 0
+fi
+exec "$@"

@@ -25,6 +25,7 @@ type jailSpec struct {
 	UFFD                                                        bool
 	ReadOnlyDrives                                              [firecracker.MaxReadOnlyDrives]int `json:",omitzero"`
 	Vsock                                                       bool                               `json:",omitempty"`
+	AirGapped                                                   bool                               `json:",omitempty"`
 }
 
 func fdPath(fd int) string { return fmt.Sprintf("/proc/self/fd/%d", fd) }
@@ -76,9 +77,25 @@ func (s jailSpec) mountRestore(root *os.File) error {
 	return mountJailFile(root, s.Backend, target)
 }
 
+// Keep this order compatible with the native jailer's descriptor header.
+var jailDevices = [...]string{"/dev/kvm", "/dev/net/tun", "/dev/null", "/dev/urandom"}
+
+func jailCloneFlags(airGapped bool) uintptr {
+	flags := uintptr(unix.CLONE_NEWNS | unix.CLONE_NEWPID)
+	if airGapped {
+		// The empty network namespace exists only for this process tree.
+		flags |= unix.CLONE_NEWNET
+	}
+	return flags
+}
+
 func enterJail(s jailSpec) error {
 	runtime.LockOSThread()
-	if err := unix.Setns(s.NetNS, unix.CLONE_NEWNET); err != nil {
+	if s.AirGapped {
+		if !s.Vsock || s.NetNS != 0 || s.Devices[1] != 0 {
+			return errors.New("invalid air-gapped jail network descriptors")
+		}
+	} else if err := unix.Setns(s.NetNS, unix.CLONE_NEWNET); err != nil {
 		return err
 	}
 	if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
@@ -116,7 +133,7 @@ func enterJail(s jailSpec) error {
 		name string
 		mode uint32
 		uid  int
-	}{{"dev", 0755, 0}, {"dev/net", 0755, 0}, {"restore", 0755, 0}, {"run", 0711, s.UID}, {"proc", 0555, 0}} {
+	}{{"dev", 0755, 0}, {"restore", 0755, 0}, {"run", 0711, s.UID}, {"proc", 0555, 0}} {
 		if err = unix.Mkdirat(rootFD, d.name, d.mode); err != nil {
 			return err
 		}
@@ -132,10 +149,23 @@ func enterJail(s jailSpec) error {
 			return e
 		}
 	}
+	if !s.AirGapped {
+		if err := unix.Mkdirat(rootFD, "dev/net", 0755); err != nil {
+			return err
+		}
+	}
+	for i, path := range jailDevices {
+		if s.AirGapped && path == "/dev/net/tun" {
+			continue
+		}
+		if err := mountJailFile(root, s.Devices[i], path[1:]); err != nil {
+			return err
+		}
+	}
 	for _, e := range []struct {
 		source int
 		name   string
-	}{{s.Devices[0], "dev/kvm"}, {s.Devices[1], "dev/net/tun"}, {s.Devices[2], "dev/null"}, {s.Devices[3], "dev/urandom"}, {s.Binary, "firecracker"}, {s.Kernel, "kernel"}, {s.Disk, "rootfs.ext4"}} {
+	}{{s.Binary, "firecracker"}, {s.Kernel, "kernel"}, {s.Disk, "rootfs.ext4"}} {
 		if err := mountJailFile(root, e.source, e.name); err != nil {
 			return err
 		}

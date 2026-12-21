@@ -33,17 +33,27 @@ var fcCheckpointFiles = []string{"rootfs.ext4", "snapshot.mem", "snapshot.state"
 // (restore reflinks the rootfs and maps memory privately), so proofs compare
 // the descriptor and member sizes instead of rehashing gigabytes per call.
 type fcCheckpointDescriptor struct {
-	Schema     string           `json:"schema"`
-	SourceID   string           `json:"sourceID"`
-	CaptureID  string           `json:"captureID"`
-	TemplateID string           `json:"templateID,omitempty"`
-	Sizes      map[string]int64 `json:"sizes"`
+	Schema          string           `json:"schema"`
+	SourceID        string           `json:"sourceID"`
+	CaptureID       string           `json:"captureID"`
+	TemplateID      string           `json:"templateID,omitempty"`
+	BaseImageSHA256 string           `json:"baseImageSHA256,omitempty"`
+	Vsock           bool             `json:"vsock,omitempty"`
+	VCPUs           int              `json:"vcpus,omitempty"`
+	MemMiB          int              `json:"memMiB,omitempty"`
+	Sizes           map[string]int64 `json:"sizes"`
 }
 
 const fcDescriptorName = "descriptor.json"
 
 func (d fcCheckpointDescriptor) valid() bool {
 	if d.Schema != fcCheckpointFormat || !identifier.MatchString(d.SourceID) || len(d.CaptureID) != 32 || (d.TemplateID != "" && !identifier.MatchString(d.TemplateID)) || len(d.Sizes) != len(fcCheckpointFiles) {
+		return false
+	}
+	if d.BaseImageSHA256 != "" && !validSHA256(d.BaseImageSHA256) {
+		return false
+	}
+	if (d.VCPUs != 0 || d.MemMiB != 0) && (d.VCPUs < 1 || d.VCPUs > 32 || d.MemMiB < 128 || d.MemMiB > 1048576) {
 		return false
 	}
 	if _, err := hex.DecodeString(d.CaptureID); err != nil {
@@ -61,34 +71,42 @@ func (d fcCheckpointDescriptor) matchesDisk(diskMiB int) bool {
 	return diskMiB > 0 && int64(diskMiB) <= (1<<63-1)/fctemplate.MiB && d.Sizes["rootfs.ext4"] == int64(diskMiB)*fctemplate.MiB
 }
 
-// writeFCDescriptor records the identity of a fully written capture directory.
-// It must run before "complete" is published.
-func writeFCDescriptor(dir, sourceID string) error {
-	return writeFCTemplateDescriptor(dir, sourceID, "")
-}
-
-func writeFCTemplateDescriptor(dir, sourceID, templateID string) error {
-	sizes := make(map[string]int64, len(fcCheckpointFiles))
-	for _, name := range fcCheckpointFiles {
-		info, err := os.Lstat(filepath.Join(dir, name))
-		if err != nil || !info.Mode().IsRegular() || info.Size() < 1 {
-			return errors.New("Firecracker capture member unavailable")
+func (d fcCheckpointDescriptor) write(dir string) error {
+	if d.Sizes == nil {
+		d.Sizes = make(map[string]int64, len(fcCheckpointFiles))
+		for _, name := range fcCheckpointFiles {
+			info, err := os.Lstat(filepath.Join(dir, name))
+			if err != nil || !info.Mode().IsRegular() || info.Size() < 1 {
+				return errors.New("Firecracker capture member unavailable")
+			}
+			d.Sizes[name] = info.Size()
 		}
-		sizes[name] = info.Size()
-	}
-	return writeFCSizedDescriptor(dir, sourceID, templateID, sizes)
-}
-
-func writeFCSizedDescriptor(dir, sourceID, templateID string, sizes map[string]int64) error {
-	if templateID != "" && !identifier.MatchString(templateID) {
-		return errors.New("invalid Firecracker capture template identifier")
 	}
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return err
 	}
-	d := fcCheckpointDescriptor{Schema: fcCheckpointFormat, SourceID: sourceID, CaptureID: hex.EncodeToString(nonce[:]), TemplateID: templateID, Sizes: sizes}
+	d.Schema, d.CaptureID = fcCheckpointFormat, hex.EncodeToString(nonce[:])
+	if !d.valid() {
+		return errors.New("invalid Firecracker capture descriptor")
+	}
 	return writeFCJSON(filepath.Join(dir, fcDescriptorName), d)
+}
+
+func (f *Firecracker) writeCaptureDescriptor(dir string, i core.Instance, sizes map[string]int64) error {
+	// The installed template may have changed or been retired since boot.
+	// Preserve the actual devices, including after a paused-agent restart.
+	var slot fcNetwork
+	if err := readFCJSON(f.netPath(i.ID), &slot); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	d := fcCheckpointDescriptor{SourceID: i.ID, TemplateID: i.TemplateID, Sizes: sizes,
+		BaseImageSHA256: slot.BaseImageSHA256, Vsock: slot.Vsock, VCPUs: i.CPUCount, MemMiB: i.MemoryMB}
+	if err := d.write(dir); err != nil {
+		return err
+	}
+	// The descriptor is also the durable rollback record for the pin.
+	return f.pinSnapshotBase(d.BaseImageSHA256, filepath.Base(dir))
 }
 
 func (m *fcHibernationMetadata) matches(d fcCheckpointDescriptor) bool {
@@ -155,7 +173,9 @@ func (f *Firecracker) templateIdentityFor(templateID string) (fctemplate.Manifes
 }
 
 func runtimeIdentityForManifest(t fctemplate.Manifest) checkpointstore.RuntimeIdentity {
-	return checkpointstore.RuntimeIdentity{Architecture: hostCheckpointArchitecture(), Format: fcCheckpointFormat, EngineSHA256: t.FirecrackerSHA256, FirmwareSHA256: t.KernelSHA256, EnvdSHA256: t.EnvdSHA256, CPUCount: t.VCPUs, MemoryMB: t.MemMiB, DiskSizeMB: t.DiskSizeMB, RAMBytes: int64(t.MemMiB) << 20}
+	return checkpointstore.RuntimeIdentity{Architecture: hostCheckpointArchitecture(), Format: fcCheckpointFormat,
+		EngineSHA256: t.FirecrackerSHA256, FirmwareSHA256: t.KernelSHA256, EnvdSHA256: t.EnvdSHA256,
+		BaseImageSHA256: t.BaseImageSHA256, CPUCount: t.VCPUs, MemoryMB: t.MemMiB, DiskSizeMB: t.DiskSizeMB, RAMBytes: int64(t.MemMiB) << 20}
 }
 
 const fcTemplateBasePrefix = "template-"
@@ -329,6 +349,9 @@ func (f *Firecracker) fcReadLocalCapture(ctx context.Context, sourceID, template
 		}
 		runtime = resolved
 	}
+	if d.VCPUs != 0 {
+		runtime.CPUCount, runtime.MemoryMB, runtime.RAMBytes = d.VCPUs, d.MemMiB, int64(d.MemMiB)<<20
+	}
 	if expectedRuntime != nil && runtime != *expectedRuntime {
 		return zero, errors.New("Firecracker capture runtime mismatch")
 	}
@@ -458,6 +481,7 @@ func (f *Firecracker) ExportTemplateBaseCheckpoint(ctx context.Context, baseSnap
 	}
 	d := fcCheckpointDescriptor{
 		Schema: fcCheckpointFormat, SourceID: baseSnapshotID, TemplateID: templateID,
+		BaseImageSHA256: t.BaseImageSHA256, Vsock: t.Vsock,
 		CaptureID: baseSnapshotID[len(fcTemplateBasePrefix) : len(fcTemplateBasePrefix)+32],
 		Sizes: map[string]int64{
 			"rootfs.ext4": t.RootfsBytes, "snapshot.mem": t.SnapshotMemBytes, "snapshot.state": t.SnapshotStateBytes,
@@ -471,7 +495,7 @@ func (f *Firecracker) ExportTemplateBaseCheckpoint(ctx context.Context, baseSnap
 		return err
 	}
 	return publishFCCheckpointArchive(destination, func(out io.Writer) error {
-		return writeFCFullArchive(ctx, out, dir, encoded)
+		return writeFCFullArchive(ctx, out, dir, encoded, f.ParallelZstdWorkers)
 	}, func() error {
 		if err := verified.unchanged(); err != nil {
 			return err
@@ -496,9 +520,9 @@ func (f *Firecracker) exportCheckpoint(ctx context.Context, snapshot core.Snapsh
 	}
 	return publishFCCheckpointArchive(destination, func(out io.Writer) error {
 		if incremental {
-			return local.writeDiffArchive(ctx, out)
+			return local.writeDiffArchive(ctx, out, f.ParallelZstdWorkers)
 		}
-		return local.writeFullArchive(ctx, out, filepath.Dir(destination))
+		return local.writeFullArchive(ctx, out, filepath.Dir(destination), f.ParallelZstdWorkers)
 	}, func() error {
 		again, err := f.fcExportCapture(ctx, snapshot, captured)
 		if err != nil || (local.compact == nil) != (again.compact == nil) ||
@@ -549,7 +573,7 @@ func publishFCCheckpointArchive(destination string, write func(io.Writer) error,
 	return parent.Sync()
 }
 
-func (local fcLocalCapture) writeFullArchive(ctx context.Context, out io.Writer, parentDir string) error {
+func (local fcLocalCapture) writeFullArchive(ctx context.Context, out io.Writer, parentDir string, workers int) error {
 	dir := local.dir
 	if compact := local.compact; compact != nil {
 		base, err := compact.fcSnapshotBase.open(ctx, filepath.Join(filepath.Dir(dir), compact.BaseSnapshotID))
@@ -567,18 +591,18 @@ func (local fcLocalCapture) writeFullArchive(ctx context.Context, out io.Writer,
 		}
 		dir = tmp
 	}
-	return writeFCFullArchive(ctx, out, dir, local.descriptor)
+	return writeFCFullArchive(ctx, out, dir, local.descriptor, workers)
 }
 
-func writeFCFullArchive(ctx context.Context, out io.Writer, dir string, descriptor []byte) error {
+func writeFCFullArchive(ctx context.Context, out io.Writer, dir string, descriptor []byte, workers int) error {
 	members := make([]checkpointstore.ArchiveSourceMember, 0, len(fcCheckpointFiles))
 	for _, name := range fcCheckpointFiles {
 		members = append(members, checkpointstore.ArchiveSourceMember{Name: name, Path: filepath.Join(dir, name)})
 	}
-	return checkpointstore.WriteFullArchive(ctx, out, descriptor, members)
+	return checkpointstore.WriteFullArchiveWithWorkers(ctx, out, descriptor, members, workers)
 }
 
-func (local fcLocalCapture) writeDiffArchive(ctx context.Context, out io.Writer) (err error) {
+func (local fcLocalCapture) writeDiffArchive(ctx context.Context, out io.Writer, workers int) (err error) {
 	compact := local.compact
 	members := [...]struct {
 		name    string
@@ -590,7 +614,7 @@ func (local fcLocalCapture) writeDiffArchive(ctx context.Context, out io.Writer)
 		{"snapshot.mem", compact.MemLogicalBytes, compact.MemPayload, checkpointstore.ArchiveMemberModeOverlay},
 		{"snapshot.state", compact.StateLogicalBytes, compact.StatePayload, checkpointstore.ArchiveMemberModeReplace},
 	}
-	w, err := checkpointstore.NewDiffArchiveWriter(out, local.descriptor, len(members))
+	w, err := checkpointstore.NewDiffArchiveWriterWithWorkers(out, local.descriptor, len(members), workers)
 	if err != nil {
 		return err
 	}
@@ -683,6 +707,9 @@ func (f *Firecracker) InspectTemplateCheckpointArchive(ctx context.Context, temp
 	}
 	if err != nil {
 		return graph, err
+	}
+	if d.BaseImageSHA256 != identity.BaseImageSHA256 || d.VCPUs != 0 && (d.VCPUs != identity.CPUCount || d.MemMiB != identity.MemoryMB) {
+		return graph, errors.New("checkpoint device or machine configuration mismatch")
 	}
 	if !d.matchesDisk(identity.DiskSizeMB) {
 		return graph, errors.New("checkpoint rootfs raw device length does not match runtime geometry")

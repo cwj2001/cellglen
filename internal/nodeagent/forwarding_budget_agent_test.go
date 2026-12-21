@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/cwj2001/cellglen/internal/worker"
 	"io"
 	"net"
@@ -154,6 +155,99 @@ func TestAgentForwardingBudgetMixedLocalRemote(t *testing.T) {
 	budgetIdle(t, h.agent)
 	if calls.Load() != 3 {
 		t.Fatal("rejected request contacted guest after capacity became free")
+	}
+}
+
+type budgetVsock struct {
+	tr  *http.Transport
+	mux *firecracker.VsockMux
+}
+
+func (v budgetVsock) VsockTransport(id string) (*http.Transport, error) {
+	if id != "isolated" {
+		return nil, nil
+	}
+	return v.tr, nil
+}
+
+func (v budgetVsock) EvictVsock(id string) {
+	if id == "isolated" {
+		v.mux.Close()
+	}
+}
+
+func TestGuestVsockBudgetEviction(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "vsock.sock")
+	ln, err := net.Listen("unix", path)
+	mustOK(t, err)
+	defer ln.Close()
+	tr, mux, err := worker.NewVsockHTTPTransport(path, 3)
+	mustOK(t, err)
+	defer mux.Close()
+	transport := newGuestTransport(1)
+	transport.vsock = budgetVsock{tr, mux}
+	done := make(chan error, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			done <- err
+			return
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(3 * time.Second))
+		r := bufio.NewReader(c)
+		if line, err := r.ReadString('\n'); err != nil || line != "CONNECT 49983\n" {
+			done <- fmt.Errorf("invalid handshake: %q, %v", line, err)
+			return
+		}
+		io.WriteString(c, "OK 1234\n")
+		if _, err := http.ReadRequest(r); err != nil {
+			done <- err
+			return
+		}
+		io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\npending")
+		_, err = r.ReadByte()
+		done <- err
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	resp, err := transport.RoundTripFor("isolated", budgetRequest(t, ctx, "http://10.200.0.3:49983/files"))
+	mustOK(t, err)
+	defer resp.Body.Close()
+	refused, err := transport.RoundTripFor("other", budgetRequest(t, ctx, "http://127.0.0.1:1/"))
+	mustOK(t, err)
+	refused.Body.Close()
+	if resp.StatusCode != 200 || refused.StatusCode != 503 {
+		t.Fatal("vsock stream did not consume the node budget")
+	}
+	transport.Evict("isolated")
+	if _, err := io.ReadAll(resp.Body); err == nil || transport.active.Load() != 0 {
+		t.Fatal("eviction did not interrupt and release the live vsock stream")
+	}
+	if err := <-done; !errors.Is(err, io.EOF) {
+		t.Fatalf("guest did not observe vsock disconnect: %v", err)
+	}
+}
+
+func TestAgentDefaultBudgetAdmitsConcurrentWakeTraffic(t *testing.T) {
+	guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer guest.Close()
+	h, i, _ := newBudgetAgent(t, guest.URL, 0, false)
+	for n := range 17 {
+		resp, err := budgetDataRequest(t, t.Context(), h.agent, i, "/files")
+		mustOK(t, err)
+		defer resp.Body.Close()
+		want := http.StatusOK
+		if n == 16 {
+			want = http.StatusServiceUnavailable
+		}
+		if resp.StatusCode != want {
+			t.Fatalf("request %d: status %d, want %d", n+1, resp.StatusCode, want)
+		}
 	}
 }
 

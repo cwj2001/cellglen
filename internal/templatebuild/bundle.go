@@ -337,8 +337,9 @@ func UnpackBundle(ctx context.Context, src io.Reader, expected BundleManifest, d
 	if err != nil {
 		return fctemplate.Manifest{}, err
 	}
-	identity, err := m.Identity()
-	if err != nil || identity != expected.ManifestSHA256 {
+	// Validate already bound the full published manifest to its identity.
+	// Compare that manifest, including optional shared drive and vsock fields.
+	if m != expected.TemplateManifest {
 		return fctemplate.Manifest{}, errors.New("unpacked Firecracker manifest identity mismatch")
 	}
 	if err := m.ValidateArtifactsContext(ctx, path); err != nil {

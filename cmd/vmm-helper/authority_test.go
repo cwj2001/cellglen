@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -67,6 +71,133 @@ func TestHelperRetainsCustodyWithExitedLeader(t *testing.T) {
 	}
 	if err := requireDead(s); err != nil {
 		t.Fatal("whole-group exit did not authorize teardown:", err)
+	}
+}
+
+func TestAirGappedHelperCustodyThroughKillAndClean(t *testing.T) {
+	dir := shortSocketDir(t)
+	vms, err := os.Open(dir)
+	uffdMust(t, err)
+	defer vms.Close()
+	slotDir := filepath.Join(dir, "slots")
+	uffdMust(t, os.Mkdir(slotDir, 0700))
+	slots, err := os.Open(slotDir)
+	uffdMust(t, err)
+	defer slots.Close()
+	h := authority{config: testDaemonConfig(os.Geteuid()), slots: slots, vms: vms, slotFileCheck: allowSlotFile}
+	t.Cleanup(h.closeInotifyLocked)
+	dispatch := func(verb string, out io.Writer, data string, args ...string) error {
+		return h.dispatchVerb(context.Background(), os.Getegid(), verb, args, func() ([]byte, error) { return []byte(data), nil }, out)
+	}
+	const config = `{"vcpus":1,"memoryMiB":64,"vsock":{"guest_cid":3,"uds_path":"/vsock/vsock.sock"}}`
+	if err := dispatch("spawn", io.Discard, config, "--id", "owned", "--no-nic"); err == nil {
+		t.Fatal("spawn without exact slot was authorized")
+	}
+	for _, bad := range []string{
+		`{"vcpus":1,"memoryMiB":64}`,
+		strings.Replace(config, `"guest_cid":3`, `"guest_cid":4`, 1),
+		strings.Replace(config, `vsock.sock`, `other.sock`, 1),
+	} {
+		if err := dispatch("spawn", io.Discard, bad, "--id", "owned", "--slot", "1", "--no-nic"); err == nil || !strings.Contains(err.Error(), "guest CID 3") {
+			t.Fatalf("invalid air-gapped configuration dispatched: %v", err)
+		}
+	}
+	cmd := exec.Command("/bin/sleep", "10")
+	uffdMust(t, cmd.Start())
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	run, alive, err := firecracker.ProcessIdentity(cmd.Process.Pid)
+	if err != nil || !alive {
+		t.Fatalf("fixture process unavailable: %v", err)
+	}
+	cfg, err := firecracker.DecodeSpawnConfiguration([]byte(config))
+	uffdMust(t, err)
+	unlock, err := h.lockSlot(1)
+	uffdMust(t, err)
+	err = h.reserveSlot(state{ID: "owned", Index: 1, AirGapped: true, SpawnConfiguration: cfg, VMM: run, ExecutionStarted: true})
+	unlock()
+	uffdMust(t, err)
+	runPath := filepath.Join(dir, "owned/root/run")
+	uffdMust(t, os.MkdirAll(runPath, 0700))
+	listener, err := net.Listen("unix", filepath.Join(runPath, "api.sock"))
+	uffdMust(t, err)
+	resumed := make(chan string, 1)
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || r.Method != "PATCH" || r.URL.Path != "/vm" || string(body) != `{"state":"Resumed"}` {
+			t.Errorf("unexpected air-gapped resume: %s %s %s (%v)", r.Method, r.URL.Path, body, err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		select {
+		case resumed <- r.URL.Path:
+		default:
+			t.Error("guest was resumed twice")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})}
+	defer server.Close()
+	go func() { _ = server.Serve(listener) }()
+	owned := []string{"--id", "owned", "--slot", "1"}
+	legacy := state{ID: "owned", Index: 1, VMM: run, ExecutionStarted: true}
+	if err := h.resume(t.Context(), legacy); err == nil || !strings.Contains(err.Error(), "network policy receipt missing") {
+		t.Fatalf("legacy resume bypassed installed network receipt: %v", err)
+	}
+	uffdMust(t, dispatch("resume", io.Discard, "", owned...))
+	select {
+	case <-resumed:
+	default:
+		t.Fatal("resume did not reach the jailed monitor")
+	}
+	if err := dispatch("spawn", io.Discard, config, "--id", "foreign", "--slot", "1", "--no-nic"); err == nil || !strings.Contains(err.Error(), "already reserved") {
+		t.Fatalf("air-gapped spawn took occupied slot: %v", err)
+	}
+	unlock, err = h.lockSlot(2)
+	uffdMust(t, err)
+	err = h.reserveSlot(state{ID: "owned", Index: 2})
+	unlock()
+	if err == nil || !strings.Contains(err.Error(), "already owns a slot") {
+		t.Fatalf("same VM ID acquired a second slot: %v", err)
+	}
+	for _, verb := range []string{"clean", "net-down", "net-inspect"} {
+		if err := dispatch(verb, io.Discard, "", owned...); err == nil {
+			t.Fatalf("%s unexpectedly succeeded for running air-gapped VM", verb)
+		}
+	}
+
+	var out bytes.Buffer
+	uffdMust(t, dispatch("list", &out, ""))
+	var entries []firecracker.ListEntry
+	uffdMust(t, json.Unmarshal(out.Bytes(), &entries))
+	if len(entries) != 1 || entries[0].Run != run || !entries[0].Alive || entries[0].Slot != 1 || entries[0].Namespace != "" {
+		t.Fatalf("unexpected air-gapped custody: %+v", entries)
+	}
+	uffdMust(t, dispatch("kill", io.Discard, "", owned...))
+	out.Reset()
+	uffdMust(t, dispatch("status", &out, "", "--id", "owned"))
+	var status firecracker.Status
+	uffdMust(t, json.Unmarshal(out.Bytes(), &status))
+	if status.Alive || status.Slot != 1 || status.Run != run {
+		t.Fatalf("kill discarded custody before clean: %+v", status)
+	}
+	uffdMust(t, dispatch("clean", io.Discard, "", owned...))
+	out.Reset()
+	uffdMust(t, dispatch("status", &out, "", "--id", "owned"))
+	status = firecracker.Status{}
+	uffdMust(t, json.Unmarshal(out.Bytes(), &status))
+	if status.Slot != 0 {
+		t.Fatalf("clean retained air-gapped root reservation: %+v", status)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "owned")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("clean did not remove jail: %v", err)
+	}
+	unlock, err = h.lockSlot(1)
+	uffdMust(t, err)
+	err = h.reserveSlot(state{ID: "replacement", Index: 1})
+	unlock()
+	uffdMust(t, err)
+	uffdMust(t, dispatch("clean", io.Discard, "", "--id", "replacement", "--slot", "1"))
+	if _, err := h.recordFor("replacement", 1); err != nil {
+		t.Fatalf("legacy clean released custody owned by net-down: %v", err)
 	}
 }
 

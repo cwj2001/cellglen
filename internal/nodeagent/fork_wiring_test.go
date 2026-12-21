@@ -4,6 +4,7 @@ package nodeagent
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -110,7 +111,10 @@ func TestForkLocalStepForker(t *testing.T) {
 	}
 	f, done, err := a.LocalStepForker(ctx, src)
 	mustOK(t, err)
-	result, err := f.ForkFromStep(ctx, ForkFromStepRequest{SourceSandboxID: src.ID, StepName: step.Name, Count: 2, Concurrency: 2})
+	result, err := f.ForkFromStep(ctx, ForkFromStepRequest{
+		SourceSandboxID: src.ID, StepName: step.Name, Count: 2, Concurrency: 2,
+		Deterministic: &DeterministicRolloutSpec{Seed: ^uint64(0), FixedClockUnix: 1700000000},
+	})
 	done()
 	mustOK(t, err)
 	if f != a.StepForker() || f.cache == nil || f.cache != a.SharedChunkCache() || result.Created != 2 || result.Failed != 0 {
@@ -120,10 +124,17 @@ func TestForkLocalStepForker(t *testing.T) {
 		child, err := s.Instance(ctx, branch.Identity.SandboxID)
 		mustOK(t, err)
 		if !rewindIdentity(child).Equal(branch.Identity) || !child.AutoPause || child.AutoPauseTimeoutSeconds != q.TimeoutSeconds ||
-			child.ExpiresAt.Sub(child.CreatedAt) != time.Hour || child.Metadata["source"] != "captured" || len(child.EnvVars) != len(src.EnvVars) {
-			t.Fatal("local branch lost its identity, lease or inherited settings")
+			child.ExpiresAt.Sub(child.CreatedAt) != time.Hour {
+			t.Fatal("local branch lost its identity or lease")
 		}
+		seed := ^uint64(0) + uint64(branch.Branch)
+		checkForkRollout(t, child, strconv.FormatUint(seed, 10), "1700000000", strconv.Itoa(branch.Branch))
 		mustOK(t, s.Remove(ctx, child.ID))
+	}
+	parent, err := s.Instance(ctx, src.ID)
+	mustOK(t, err)
+	if len(parent.EnvVars) != len(q.EnvVars) || len(parent.Metadata) != len(q.Metadata) {
+		t.Fatal("local rollout mutated the source")
 	}
 	mustOK(t, s.Remove(ctx, src.ID))
 	if _, _, err := a.LocalStepForker(ctx, src); !errors.Is(err, ErrSandboxNotFound) {
@@ -153,7 +164,7 @@ func postStepFork(t *testing.T, h *harness, sid, body string, status int, code s
 		t.Fatalf("fork status %d, want %d with private JSON", res.StatusCode, status)
 	}
 	var result stepForkResponse
-	if status != http.StatusOK {
+	if code != "" {
 		if strings.TrimSpace(string(raw)) != `{"error":"`+code+`"}` {
 			t.Fatalf("expected only fork error code %q", code)
 		}
@@ -165,7 +176,13 @@ func postStepFork(t *testing.T, h *harness, sid, body string, status int, code s
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
 	mustOK(t, d.Decode(&result))
-	if result.SourceSandboxID != sid || result.Step != "base" || result.Created+result.Failed != len(result.Branches) {
+	rolledBack := 0
+	for _, b := range result.Branches {
+		if b.RolledBack {
+			rolledBack++
+		}
+	}
+	if result.SourceSandboxID != sid || result.Step != "base" || result.Created+result.Failed+rolledBack != len(result.Branches) {
 		t.Fatal("inconsistent fork response")
 	}
 	return result
@@ -293,6 +310,61 @@ func TestForkMTLSCapacityRollbackAndPartialFailure(t *testing.T) {
 	}
 	mustOK(t, h.client.Remove(ctx, child))
 	mustOK(t, h.client.Remove(ctx, src.ID))
+}
+
+type forkRollbackEngine struct{ *stateEngine }
+
+func (e forkRollbackEngine) Remove(ctx context.Context, i core.Instance) error {
+	if i.EnvVars["CELLGLEN_ROLLOUT_BRANCH"] == "1" {
+		return errors.New("private native removal failed")
+	}
+	return e.stateEngine.Remove(ctx, i)
+}
+
+func TestForkMTLSPartialRollbackReportsLiveBranches(t *testing.T) {
+	h, _ := autoPauseHarness(t, 12000, 12009)
+	h.cfg.MaxInstances = 3
+	s := startRemoteSuspensionHarness(t, h, forkRollbackEngine{h.engine}, false)
+	ctx := t.Context()
+	src, err := s.Create(ctx, h.request())
+	mustOK(t, err)
+	step := captureForkStep(t, h.agent, src)
+
+	result := postStepFork(t, h, src.ID, `{"step":"base","count":4,"concurrency":1,"rollbackOnError":true,"deterministic":{"seed":42}}`, http.StatusInternalServerError, "")
+	if result.Created != 1 || result.Failed != 2 || result.ArtifactRef != step.Artifact.Ref || len(result.Branches) != 4 {
+		t.Fatalf("wrong partial rollback totals: created=%d failed=%d branches=%d", result.Created, result.Failed, len(result.Branches))
+	}
+	survivor := result.Branches[1]
+	wantErrors := [...]string{"", "rollback_failed", "spawn_failed", "cancelled"}
+	for n, b := range result.Branches {
+		if b.Branch != n {
+			t.Fatalf("branch %d out of order: %d", n, b.Branch)
+		}
+		if n == 1 {
+			if b.RolledBack || b.Error != "rollback_failed" || b.SandboxID == "" || b.AccessToken == "" {
+				t.Fatal("survivor did not retain its identity and rollback error")
+			}
+			continue
+		}
+		if b.SandboxID != "" || b.AccessToken != "" {
+			t.Fatalf("branch %d exposed a non-live identity", n)
+		}
+		if b.RolledBack != (n == 0) || b.Error != wantErrors[n] {
+			t.Fatalf("branch %d reported incorrect rollback outcome", n)
+		}
+	}
+	live, err := h.engine.RunningIDs(ctx)
+	mustOK(t, err)
+	if len(live) != 2 || !live[src.ID] || !live[survivor.SandboxID] {
+		t.Fatal("HTTP result disagrees with native deletion")
+	}
+	h.engine.mu.Lock()
+	child := h.engine.live[survivor.SandboxID]
+	h.engine.mu.Unlock()
+	if child.AccessToken != survivor.AccessToken {
+		t.Fatal("survivor credentials differ from the running child")
+	}
+	checkForkRollout(t, child, "43", "0", "1")
 }
 
 func TestForkMTLSValidationAndVolumes(t *testing.T) {

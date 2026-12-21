@@ -4,13 +4,112 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
+	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
+
+func TestAirGappedFirecrackerFirstExecution(t *testing.T) {
+	c := networkConfig()
+	vsock := firecracker.VsockConfig{GuestCID: 3, UDSPath: "/vsock/vsock.sock"}
+	for _, tc := range []struct {
+		mode, backend, path string
+		uffd                bool
+		want                []string
+	}{
+		{"cold", "", "", false, []string{"PUT /machine-config", "PUT /boot-source", "PUT /drives/rootfs", "PUT /entropy", "PUT /drives/vol0", "PUT /drives/vol1", "PUT /vsock", "PUT /actions"}},
+		{"load", "File", "/restore/snapshot.mem", false, []string{"PUT /snapshot/load", "PATCH /drives/vol0"}},
+		{"load", "Uffd", "/run/uffd.sock", true, []string{"PUT /snapshot/load", "PATCH /drives/vol0"}},
+	} {
+		t.Run(tc.mode+tc.backend, func(t *testing.T) {
+			slot := state{ID: "owned", Index: 1, AirGapped: true, UFFD: tc.uffd, SpawnConfiguration: firecracker.SpawnConfiguration{
+				VolumeSlots: 2, VolumePaths: []string{"/staged/data.ext4"}, Vsock: &vsock,
+			}}
+			if tc.mode == "cold" {
+				slot.SpawnConfiguration.VCPUs, slot.SpawnConfiguration.MemoryMiB = 1, 64
+			} else {
+				slot.SnapshotID = "captured"
+			}
+			var requests []string
+			err := executeFirstGuest(t.Context(), c, slot, tc.mode, nil, func(_ context.Context, method, path string, body any) error {
+				requests = append(requests, method+" "+path)
+				switch {
+				case path == "/snapshot/load":
+					want := map[string]any{
+						"snapshot_path":     "/restore/snapshot.state",
+						"mem_backend":       map[string]string{"backend_type": tc.backend, "backend_path": tc.path},
+						"track_dirty_pages": true,
+						"resume_vm":         false,
+					}
+					if !reflect.DeepEqual(body, want) {
+						t.Errorf("snapshot load: got %v, want %v", body, want)
+					}
+				case path == "/vsock":
+					payload, err := json.Marshal(body)
+					if err != nil || string(payload) != `{"guest_cid":3,"uds_path":"/vsock/vsock.sock"}` {
+						t.Errorf("cold vsock: %s (%v)", payload, err)
+					}
+				case path == "/drives/vol0" && method == "PATCH":
+					if !reflect.DeepEqual(body, map[string]string{"drive_id": "vol0", "path_on_host": "/attachments/vol0"}) {
+						t.Errorf("unexpected restored volume: %v", body)
+					}
+				case path == "/drives/vol0" || path == "/drives/vol1":
+					if body.(map[string]any)["path_on_host"] != "/volumes/"+filepath.Base(path) {
+						t.Errorf("cold drive uses an unstable captured path: %v", body)
+					}
+				}
+				return nil
+			})
+			if err != nil || !reflect.DeepEqual(requests, tc.want) {
+				t.Fatalf("requests=%v; expected %v: %v", requests, tc.want, err)
+			}
+		})
+	}
+}
+
+func TestAirGappedLoadRequiresCapturedNICFreeVsockConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		name, config string
+		valid        bool
+	}{
+		{"matching", `{"network-interfaces":[],"vsock":{"guest_cid":3,"uds_path":"/vsock/vsock.sock"}}`, true},
+		{"missing", `{"network-interfaces":[]}`, false},
+		{"wrong path", `{"vsock":{"guest_cid":3,"uds_path":"/vsock/other"}}`, false},
+		{"wrong CID", `{"vsock":{"guest_cid":7,"uds_path":"/vsock/vsock.sock"}}`, false},
+		{"has NIC", `{"network-interfaces":[{"iface_id":"eth0","host_dev_name":"tap0"}],"vsock":{"guest_cid":3,"uds_path":"/vsock/vsock.sock"}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run, err := os.Open(shortSocketDir(t))
+			uffdMust(t, err)
+			defer run.Close()
+			listener, err := net.Listen("unix", filepath.Join(run.Name(), "api.sock"))
+			uffdMust(t, err)
+			server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "GET" || r.URL.Path != "/vm/config" {
+					t.Errorf("unexpected monitor request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				_, _ = io.WriteString(w, tc.config)
+			})}
+			defer server.Close()
+			go func() { _ = server.Serve(listener) }()
+			client := monitorClient(run)
+			defer client.CloseIdleConnections()
+			if err := verifyAirGappedRestore(t.Context(), client); (err == nil) != tc.valid {
+				t.Fatalf("monitor configuration accepted=%t, want=%t (%v)", err == nil, tc.valid, err)
+			}
+		})
+	}
+}
 
 func TestRootColdBootWritableDrivesAndEntropy(t *testing.T) {
 	c := networkConfig()

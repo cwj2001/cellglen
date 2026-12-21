@@ -3,13 +3,16 @@ package worker
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -44,6 +47,106 @@ func fcServeVsockHTTP(ln net.Listener) error {
 	}
 	_, err = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nready")
 	return err
+}
+
+type fcVsockListener struct{ net.Listener }
+
+func (ln fcVsockListener) Accept() (net.Conn, error) {
+	conn, err := ln.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	var hello [len("CONNECT 49983\n")]byte
+	if _, err = io.ReadFull(conn, hello[:]); err == nil && string(hello[:]) == "CONNECT 49983\n" {
+		if _, err = io.WriteString(conn, "OK 1234\n"); err == nil {
+			return conn, nil
+		}
+	}
+	conn.Close()
+	return nil, fmt.Errorf("unexpected vsock handshake %q: %v", hello, err)
+}
+
+func TestFCVsockProvisionPauseAndRemove(t *testing.T) {
+	ctx := t.Context()
+	f, d, i := fcCycleFixture(t)
+	fcMust(t, f.Remove(ctx, i))
+	fcMust(t, os.Remove(os.Getenv("N1_CALLS")))
+	f.validatedTemplate.Vsock = true
+	f.jailStateDir = t.TempDir()
+	path, err := firecracker.HostVsockUDSPath(f.jailStateDir, i.ID)
+	fcMust(t, err)
+	fcMust(t, os.MkdirAll(filepath.Dir(path), 0700))
+	dir, err := os.Open(filepath.Dir(path))
+	fcMust(t, err)
+	defer dir.Close()
+	ln, err := net.Listen("unix", fmt.Sprintf("/proc/self/fd/%d/%s", dir.Fd(), filepath.Base(path)))
+	fcMust(t, err)
+	var initialized, synced atomic.Bool
+	i.EnvVars = map[string]string{"CELLGLEN_ROLLOUT_SEED": "3", "CELLGLEN_FIXED_CLOCK_UNIX": "1700000000"}
+	i.Metadata = map[string]string{"cellglen.io/fixed-clock-unix": "1700000000"}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			w.Header().Set("X-Envd-Guest-Network", "native-v1")
+		case "/init":
+			var req struct {
+				EnvVars      map[string]string
+				GuestNetwork json.RawMessage
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.GuestNetwork != nil || req.EnvVars["CELLGLEN_ROLLOUT_SEED"] != "3" {
+				t.Error("incorrect no-NIC guest initialization")
+			}
+			initialized.Store(true)
+			w.Header().Set("X-Envd-Process-Env-Mode", "explicit-v1")
+		case "/bootstrap/runtime-sync-v1":
+			var req guestRuntimeSync
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !initialized.Load() || req.TimestampUnixNano != 1700000000000000000 {
+				t.Error("fixed guest clock was not synchronized after init")
+			}
+			synced.Store(true)
+		case "/files":
+			w.WriteHeader(http.StatusOK)
+			return
+		case "/freeze":
+			io.WriteString(w, `{"frozen":2,"failed":0,"notFrozen":0,"unobservable":0,"requested":2,"mode":"legacy"}`)
+			return
+		case "/unfreeze":
+		default:
+			t.Errorf("unexpected guest operation %s", r.URL)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})}
+	go srv.Serve(fcVsockListener{ln})
+	defer srv.Close()
+	tr := firecracker.NewSlotPeerHTTPTransport()
+	tr.DisableKeepAlives = true
+	f.configureGuestTransport(tr)
+	f.w.client = &http.Client{Transport: tr, Timeout: 2 * time.Second}
+	_, err = f.Provision(ctx, i, core.Storage{})
+	fcMust(t, err)
+	if !synced.Load() || d.input.Vsock == nil || d.input.Vsock.GuestCID != 3 || d.input.Vsock.UDSPath != firecracker.JailVsockSock {
+		t.Fatalf("vsock startup: %+v", d.input.Vsock)
+	}
+	first, err := f.VsockTransport(i.ID)
+	fcMust(t, err)
+	pause := SuspensionIntent{OperationKey: "pause", FreezeKey: "pause", Origin: "ready"}
+	fcMust(t, f.PauseResident(ctx, i, pause))
+	if _, err := first.DialContext(ctx, "tcp", "vsock:49983"); err == nil {
+		t.Fatal("suspension retained the old vsock pool")
+	}
+	fcMust(t, f.ResumeResident(ctx, i, core.Storage{}, SuspensionIntent{OperationKey: "wake", FreezeKey: "pause", Origin: "paused"}))
+	next, err := f.VsockTransport(i.ID)
+	fcMust(t, err)
+	if next == nil || next == first {
+		t.Fatal("wake did not create an independent vsock pool")
+	}
+	fcMust(t, f.Remove(ctx, i))
+	if _, err := next.DialContext(ctx, "tcp", "vsock:49983"); err == nil {
+		t.Fatal("removal retained a dialable mux")
+	}
+	if _, err := os.Stat(os.Getenv("N1_CALLS")); !os.IsNotExist(err) {
+		t.Fatal("vsock-only lifecycle invoked the network helper")
+	}
 }
 
 func TestFirecrackerAirGappedVsock(t *testing.T) {

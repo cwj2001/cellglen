@@ -32,12 +32,12 @@ func (f *Firecracker) validateImportFence(fence CheckpointImportFence, graph Che
 }
 
 func (f *Firecracker) ImportCheckpoint(ctx context.Context, file *os.File, snapshotID string, graph CheckpointGraph, fence CheckpointImportFence) error {
-	return f.importCheckpoint(ctx, nil, "", file, snapshotID, graph, fence, checkpointstore.ArchiveMagicFull)
+	return f.importCheckpoint(ctx, nil, "", file, snapshotID, graph, fence, checkpointstore.ArchiveMagicFull, nil)
 }
 
 // ImportIncrementalCheckpoint publishes the coalesced Full graph of the diff.
 func (f *Firecracker) ImportIncrementalCheckpoint(ctx context.Context, baseFile, diffFile *os.File, snapshotID string, graph CheckpointGraph, fence CheckpointImportFence) error {
-	return f.importCheckpoint(ctx, baseFile, "", diffFile, snapshotID, graph, fence, checkpointstore.ArchiveMagicDiff)
+	return f.importCheckpoint(ctx, baseFile, "", diffFile, snapshotID, graph, fence, checkpointstore.ArchiveMagicDiff, nil)
 }
 
 // LocalIncrementalBaseDir returns the compatible local template only if its
@@ -59,10 +59,20 @@ func (f *Firecracker) LocalIncrementalBaseDir(ctx context.Context, parentCheckpo
 // ImportIncrementalCheckpointFromBaseDir coalesces a diff over the exact
 // validated local template instead of unpacking a Full base archive.
 func (f *Firecracker) ImportIncrementalCheckpointFromBaseDir(ctx context.Context, baseDir string, diffFile *os.File, snapshotID string, graph CheckpointGraph, fence CheckpointImportFence) error {
-	return f.importCheckpoint(ctx, nil, baseDir, diffFile, snapshotID, graph, fence, checkpointstore.ArchiveMagicDiff)
+	return f.importCheckpoint(ctx, nil, baseDir, diffFile, snapshotID, graph, fence, checkpointstore.ArchiveMagicDiff, nil)
 }
 
-func (f *Firecracker) importCheckpoint(ctx context.Context, baseFile *os.File, baseDir string, file *os.File, snapshotID string, graph CheckpointGraph, fence CheckpointImportFence, expectedMagic string) error {
+// ImportRootfsCheckpoint extracts the saved rootfs without retaining memory or
+// device state. An incremental archive needs its verified full base.
+func (f *Firecracker) ImportRootfsCheckpoint(ctx context.Context, baseFile, file *os.File, snapshotID string, graph CheckpointGraph, fence CheckpointImportFence, source checkpointstore.RuntimeIdentity) error {
+	magic := checkpointstore.ArchiveMagicFull
+	if baseFile != nil {
+		magic = checkpointstore.ArchiveMagicDiff
+	}
+	return f.importCheckpoint(ctx, baseFile, "", file, snapshotID, graph, fence, magic, &source)
+}
+
+func (f *Firecracker) importCheckpoint(ctx context.Context, baseFile *os.File, baseDir string, file *os.File, snapshotID string, graph CheckpointGraph, fence CheckpointImportFence, expectedMagic string, rootfsSource *checkpointstore.RuntimeIdentity) error {
 	if !identifier.MatchString(snapshotID) || fence.ArtifactID != snapshotID || len(graph.Members) != 1 {
 		return errors.New("invalid checkpoint import identity")
 	}
@@ -85,7 +95,12 @@ func (f *Firecracker) importCheckpoint(ctx context.Context, baseFile *os.File, b
 		return errors.New("checkpoint archive format does not match import")
 	}
 	var runtime checkpointstore.RuntimeIdentity
-	if d.TemplateID != "" {
+	if rootfsSource != nil {
+		runtime = *rootfsSource
+		if err = validateFCRootfsArchive(d, runtime); err != nil {
+			return err
+		}
+	} else if d.TemplateID != "" {
 		entry, _ := f.pinTemplate(d.TemplateID)
 		defer f.releaseTemplate(entry.cache)
 		if err = entry.manifest.Validate(); err == nil {
@@ -154,9 +169,13 @@ func (f *Firecracker) importCheckpoint(ctx context.Context, baseFile *os.File, b
 	}
 	var cacheClaim *DiskCacheClaim
 	if f.w.resources != nil && f.w.resources.DiskQuotaEnabled() {
-		importBytes, sizeErr := fcSnapshotCacheBytes(runtime.DiskSizeMB, runtime.MemoryMB, stateBytes)
-		if sizeErr != nil {
-			return sizeErr
+		importBytes := saturatingAdd(d.Sizes["rootfs.ext4"], 64<<10+4<<10) // descriptor and complete
+		if rootfsSource == nil {
+			var sizeErr error
+			importBytes, sizeErr = fcSnapshotCacheBytes(runtime.DiskSizeMB, runtime.MemoryMB, stateBytes)
+			if sizeErr != nil {
+				return sizeErr
+			}
 		}
 		cacheClaim, err = f.w.resources.ReserveCache(ctx, "snapshot:"+snapshotID, DiskCacheSnapshot, f.Config().Home, importBytes, DefaultSnapshotHostInodes)
 		if err != nil {
@@ -171,7 +190,28 @@ func (f *Firecracker) importCheckpoint(ctx context.Context, baseFile *os.File, b
 		return errors.New("checkpoint import staging already exists or unavailable")
 	}
 	var actual CheckpointGraph
-	if magic == checkpointstore.ArchiveMagicFull {
+	if rootfsSource != nil {
+		var encoded []byte
+		if magic == checkpointstore.ArchiveMagicFull {
+			opts = checkpointstore.CoalesceOptions{
+				MaxMemberBytes:  max(d.Sizes["rootfs.ext4"], runtime.RAMBytes, stateBytes),
+				ExpectedMembers: fcCheckpointFiles,
+				ExpectedSizes:   d.Sizes,
+				FileMode:        firecracker.RestoreInputMode,
+				WriteDescriptor: true,
+			}
+		}
+		opts.OutputMember = "rootfs.ext4"
+		if magic == checkpointstore.ArchiveMagicFull {
+			encoded, err = checkpointstore.UnpackFullArchiveToDir(ctx, reader, staging, opts)
+		} else {
+			encoded, err = checkpointstore.CoalesceArchivesToDir(ctx, base, reader, staging, opts)
+		}
+		if err == nil {
+			actual = fcRootfsCheckpointGraph(encoded)
+			err = validateFCRootfs(staging, runtime.DiskSizeMB)
+		}
+	} else if magic == checkpointstore.ArchiveMagicFull {
 		_, actual, err = fcReadArchive(ctx, reader, runtime, staging)
 	} else {
 		var encoded []byte
@@ -201,7 +241,7 @@ func (f *Firecracker) importCheckpoint(ctx context.Context, baseFile *os.File, b
 			return err
 		}
 	}
-	if head, _ := actual.Head(); head.ID != graph.HeadID || head.Digest != graph.Members[0].Digest {
+	if head, _ := actual.Head(); head.ID != graph.HeadID || head != graph.Members[0] {
 		if cacheClaim != nil {
 			_ = cacheClaim.MarkUnknown("checkpoint-import-head-mismatch")
 		}
@@ -214,11 +254,17 @@ func (f *Firecracker) importCheckpoint(ctx context.Context, baseFile *os.File, b
 		return err
 	}
 	final := filepath.Join(f.Config().Home, "snapshots", snapshotID)
+	if err = f.pinSnapshotBase(d.BaseImageSHA256, snapshotID); err != nil {
+		if cacheClaim != nil {
+			_ = cacheClaim.MarkUnknown("checkpoint-import-base-pin-failed")
+		}
+		return err
+	}
 	if err = os.Rename(staging, final); err != nil {
 		if cacheClaim != nil {
 			_ = cacheClaim.MarkUnknown("checkpoint-import-rename-failed")
 		}
-		return err
+		return errors.Join(err, f.unpinSnapshotBase(d.BaseImageSHA256, snapshotID))
 	}
 	parent, err := os.Open(filepath.Dir(final))
 	if err != nil {
@@ -241,7 +287,12 @@ func (f *Firecracker) importCheckpoint(ctx context.Context, baseFile *os.File, b
 		return err
 	}
 	if cacheClaim != nil {
-		_ = cacheClaim.Commit(fcNonSharedSnapshotBytes(final), 6)
+		bytes, inodes := fcNonSharedSnapshotBytes(final), int64(6)
+		if rootfsSource != nil {
+			bytes = saturatingAdd(bytes, AllocatedFileBytes(filepath.Join(final, "rootfs.ext4")))
+			inodes = 4 // directory, rootfs, descriptor, complete
+		}
+		_ = cacheClaim.Commit(bytes, inodes)
 	}
 	return nil
 }
@@ -275,6 +326,10 @@ func (f *Firecracker) fcGraphMember(ctx context.Context, snapshotID string) (Che
 }
 
 func (f *Firecracker) ProveCheckpointGraph(ctx context.Context, snapshotID string, graph CheckpointGraph) error {
+	if head, ok := graph.Head(); ok && head.Scope == string(checkpointstore.FidelityRootfs) {
+		_, err := f.proveRootfsCheckpoint(snapshotID, graph)
+		return err
+	}
 	evidence, absent, err := f.fcGraphMember(ctx, snapshotID)
 	if err != nil || absent {
 		return errors.New("checkpoint graph partial or missing")
@@ -286,16 +341,59 @@ func (f *Firecracker) ProveCheckpointGraph(ctx context.Context, snapshotID strin
 	return nil
 }
 func (f *Firecracker) ProveCheckpointGraphSubset(ctx context.Context, snapshotID string, graph CheckpointGraph) error {
-	if _, absent, err := f.fcGraphMember(ctx, snapshotID); err == nil && absent {
+	if !identifier.MatchString(snapshotID) {
+		return errors.New("invalid checkpoint graph identity")
+	}
+	dir := filepath.Join(f.Config().Home, "snapshots", snapshotID)
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
 		return nil
 	}
-	return f.ProveCheckpointGraph(ctx, snapshotID, graph)
+	if err != nil || !info.IsDir() {
+		return errors.New("checkpoint graph custody unavailable")
+	}
+	if err = f.ProveCheckpointGraph(ctx, snapshotID, graph); err == nil {
+		return nil
+	}
+	// removeSnapshotDir withdraws publication before releasing a shared-base
+	// pin. Permit retry only for a remaining subset of the exact owned import.
+	if _, completeErr := os.Lstat(filepath.Join(dir, "complete")); !os.IsNotExist(completeErr) {
+		return err
+	}
+	d, encoded, descErr := readFCDescriptor(dir)
+	head, ok := graph.Head()
+	if descErr != nil || d.BaseImageSHA256 == "" || !ok || len(graph.Members) != 1 {
+		return err
+	}
+	rootfsOnly := head.Scope == string(checkpointstore.FidelityRootfs)
+	actual := fcCheckpointGraph(fcEvidence(encoded, "", checkpointstore.RuntimeIdentity{}), time.Time{})
+	if rootfsOnly {
+		actual.Members[0].Scope = head.Scope
+	}
+	if head != actual.Members[0] {
+		return err
+	}
+	entries, listErr := os.ReadDir(dir)
+	if listErr != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == fcDescriptorName {
+			continue
+		}
+		size, ok := d.Sizes[name]
+		if !ok || rootfsOnly && name != "rootfs.ext4" || !fcFileHasSize(filepath.Join(dir, name), size) {
+			return err
+		}
+	}
+	return nil
 }
 func (f *Firecracker) RemoveCheckpointGraph(ctx context.Context, snapshotID string, graph CheckpointGraph) error {
 	if err := f.ProveCheckpointGraphSubset(ctx, snapshotID, graph); err != nil {
 		return err
 	}
-	if err := os.RemoveAll(filepath.Join(f.Config().Home, "snapshots", snapshotID)); err != nil {
+	if err := f.removeSnapshotDir(snapshotID); err != nil {
 		return err
 	}
 	if err := f.ProveCheckpointGraphAbsent(ctx, snapshotID); err != nil {
@@ -339,6 +437,125 @@ func (f *Firecracker) CaptureCheckpoint(ctx context.Context, i core.Instance, sn
 	}
 	evidence, _, err := f.fcCaptureEvidenceFor(i.ID, i.TemplateID, snapshotID, nil)
 	return evidence, err
+}
+
+type fcColdBootDriver interface {
+	Boot(context.Context, string, firecracker.Machine, string, fcNetwork, RuntimeCPUPlacement) (fcRun, error)
+}
+
+type checkpointColdBootKey struct{}
+
+func checkpointColdBoot(ctx context.Context) checkpointstore.RestoreFidelity {
+	tier, _ := ctx.Value(checkpointColdBootKey{}).(checkpointstore.RestoreFidelity)
+	return tier
+}
+
+// CheckpointRestoreABI describes the selected template and the cold boot
+// format this worker can actually execute.
+func (f *Firecracker) CheckpointRestoreABI(templateID string) (checkpointstore.RuntimeABI, error) {
+	if _, ok := f.driver.(fcColdBootDriver); !ok {
+		return checkpointstore.RuntimeABI{}, errors.ErrUnsupported
+	}
+	t, err := f.templateIdentityFor(templateID)
+	if err != nil {
+		return checkpointstore.RuntimeABI{}, err
+	}
+	r := runtimeIdentityForManifest(t)
+	if err = f.verifyPinnedRuntime(r); err != nil {
+		return checkpointstore.RuntimeABI{}, err
+	}
+	return checkpointstore.RuntimeABI{
+		Architecture: r.Architecture, EngineSHA256: r.EngineSHA256, FirmwareSHA256: r.FirmwareSHA256,
+		TemplateID: templateID, TemplateABI: r.EnvdSHA256, SupportedSnapshotFormats: []string{r.Format},
+		SupportedRootfsFormats: []string{fcCheckpointFormat}, AvailableRootfsBases: []string{t.RootfsSHA256},
+		BaseImageSHA256: t.BaseImageSHA256,
+		CPUCount:        r.CPUCount, MemoryMB: r.MemoryMB, DiskSizeMB: r.DiskSizeMB, RAMBytes: r.RAMBytes,
+	}, nil
+}
+
+func validateFCRootfsArchive(d fcCheckpointDescriptor, source checkpointstore.RuntimeIdentity) error {
+	if source.Architecture != hostCheckpointArchitecture() || source.Format != fcCheckpointFormat || d.BaseImageSHA256 != source.BaseImageSHA256 ||
+		!d.matchesDisk(source.DiskSizeMB) || d.Sizes["snapshot.mem"] > source.RAMBytes || d.Sizes["snapshot.state"] > fcDiffMaxStateBytes {
+		return errors.New("checkpoint archive does not match Firecracker rootfs restore format or geometry")
+	}
+	return nil
+}
+
+func fcRootfsCheckpointGraph(encoded []byte) CheckpointGraph {
+	graph := fcCheckpointGraph(fcEvidence(encoded, "", checkpointstore.RuntimeIdentity{}), time.Unix(0, 0))
+	graph.Members[0].Scope = string(checkpointstore.FidelityRootfs)
+	return graph
+}
+
+// InspectRootfsCheckpointArchive binds a cold rootfs import to its original
+// capture, without requiring the receiver to be able to resume its memory.
+func (f *Firecracker) InspectRootfsCheckpointArchive(ctx context.Context, sourceID, sourceTemplate string, reader checkpointstore.ArchiveReader, source checkpointstore.RuntimeIdentity) (CheckpointGraph, error) {
+	d, encoded, _, err := fcReadArchiveDescriptor(ctx, reader)
+	if err != nil {
+		return CheckpointGraph{}, err
+	}
+	if d.SourceID != sourceID || (d.TemplateID != "" && d.TemplateID != sourceTemplate) {
+		return CheckpointGraph{}, errors.New("checkpoint descriptor does not match the committed source")
+	}
+	if err = validateFCRootfsArchive(d, source); err != nil {
+		return CheckpointGraph{}, err
+	}
+	return fcRootfsCheckpointGraph(encoded), nil
+}
+
+// Rootfs-only graphs have no resumable RAM or device state, and never pass the
+// normal full graph proof. Their descriptor uses the archived sizes unchanged.
+func (f *Firecracker) proveRootfsCheckpoint(id string, graph CheckpointGraph) (fcCheckpointDescriptor, error) {
+	var zero fcCheckpointDescriptor
+	if !identifier.MatchString(id) || len(graph.Members) != 1 {
+		return zero, errors.New("invalid rootfs checkpoint identity")
+	}
+	dir := filepath.Join(f.Config().Home, "snapshots", id)
+	if info, err := os.Lstat(filepath.Join(dir, "complete")); err != nil || !info.Mode().IsRegular() {
+		return zero, errors.New("rootfs checkpoint not published")
+	}
+	d, encoded, err := readFCDescriptor(dir)
+	if err != nil {
+		return zero, err
+	}
+	actual := fcRootfsCheckpointGraph(encoded)
+	if graph.HeadID != actual.HeadID || graph.Members[0] != actual.Members[0] ||
+		!fcFileHasSize(filepath.Join(dir, "rootfs.ext4"), d.Sizes["rootfs.ext4"]) {
+		return zero, errors.New("rootfs checkpoint descriptor or member changed")
+	}
+	for _, member := range []string{"snapshot.mem", "snapshot.state"} {
+		if _, err := os.Lstat(filepath.Join(dir, member)); !os.IsNotExist(err) {
+			return zero, errors.New("rootfs checkpoint unexpectedly contains memory or device state")
+		}
+	}
+	return d, nil
+}
+
+// RestoreCheckpointCold starts a fresh guest boot from exactly the approved
+// disk source. There is no retry with another disk source or a memory restore.
+func (f *Firecracker) RestoreCheckpointCold(ctx context.Context, i core.Instance, storage core.Storage, snap core.Snapshot, graph CheckpointGraph, tier checkpointstore.RestoreFidelity) (core.LifecycleResult, error) {
+	if _, err := f.CheckpointRestoreABI(i.TemplateID); err != nil {
+		return core.LifecycleResult{}, err
+	}
+	var rootfs *core.Snapshot
+	switch tier {
+	case checkpointstore.FidelityRootfs:
+		d, err := f.proveRootfsCheckpoint(snap.ID, graph)
+		if err != nil {
+			return core.LifecycleResult{}, err
+		}
+		if d.SourceID != snap.SourceID || !d.matchesDisk(i.DiskSizeMB) {
+			return core.LifecycleResult{}, errors.New("saved rootfs does not match restore source or target geometry")
+		}
+		rootfs = &snap
+	case checkpointstore.FidelityVolumesOnly:
+		if len(graph.Members) != 0 || f.ProveCheckpointGraphAbsent(ctx, snap.ID) != nil {
+			return core.LifecycleResult{}, errors.New("volumes-only restore must not have a native checkpoint graph")
+		}
+	default:
+		return core.LifecycleResult{}, errors.New("unknown checkpoint cold boot fidelity")
+	}
+	return f.start(context.WithValue(ctx, checkpointColdBootKey{}, tier), i, storage, rootfs, nil)
 }
 
 // RestoreCheckpoint starts a new sandbox (fork) from an imported capture.

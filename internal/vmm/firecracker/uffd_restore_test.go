@@ -103,7 +103,7 @@ func TestDriverRestoreWithUFFDRejectsUnsafeInputs(t *testing.T) {
 
 func TestDriverRestoreWithUFFDDaemon(t *testing.T) {
 	setDaemonExpectedUIDForTest(t, uint32(os.Geteuid()))
-	for _, tc := range []string{"base", "diff"} {
+	for _, tc := range []string{"base", "diff", "air-gapped"} {
 		t.Run(tc, func(t *testing.T) {
 			d, snap, disk, sock := uffdRestoreFixture(t)
 			uffdListener(t, sock)
@@ -115,13 +115,21 @@ func TestDriverRestoreWithUFFDDaemon(t *testing.T) {
 				wantInput = `{"readOnlyDrives":["/images/base"],"vsock":{"guest_cid":3,"uds_path":"/vsock/vsock.sock"}}`
 				snap.Mem = filepath.Join(filepath.Dir(snap.State), "snapshot.mem")
 				uffdMust(t, os.WriteFile(snap.Mem, []byte("RAM"), 0600))
+			} else if tc == "air-gapped" {
+				network = Network{Slot: 7}
+				snap.Vsock = &VsockConfig{GuestCID: 3, UDSPath: JailVsockSock}
+				wantInput = `{"vsock":{"guest_cid":3,"uds_path":"/vsock/vsock.sock"}}`
 			} else if _, err := d.Restore(t.Context(), "vm", snap, disk, network, Placement{}); err == nil {
 				t.Fatal("ordinary file restore accepted a state-only snapshot")
 			}
 			daemon, calls := startMockHelperDaemon(t, func(req HelperRPCRequest, input []byte) mockRPCResult {
 				switch req.Verb {
 				case "spawn":
-					want := []string{"--id", "vm", "--slot", "7", "--snapshot", "snap", "--uffd", "--group", "placement"}
+					want := []string{"--id", "vm", "--slot", "7"}
+					if tc == "air-gapped" {
+						want = append(want, "--no-nic")
+					}
+					want = append(want, "--snapshot", "snap", "--uffd", "--group", "placement")
 					if !slices.Equal(req.Args, want) || string(input) != wantInput {
 						t.Errorf("unexpected spawn authority: %v %q", req.Args, input)
 					}

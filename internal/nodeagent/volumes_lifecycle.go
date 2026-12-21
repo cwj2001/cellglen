@@ -158,8 +158,10 @@ func ValidateVolumeMounts(specs []VolumeAttachmentRequest) ([]volumes.VolumeMoun
 	return volumes.ValidateVolumeMounts(mounts[:len(specs)])
 }
 
+const volumeStageDirectory = "staged-volumes"
+
 func (a *Agent) volumeStageDir(id string) string {
-	return filepath.Join(a.cfg.StateDir, "staged-volumes", id)
+	return filepath.Join(a.cfg.StateDir, volumeStageDirectory, id)
 }
 
 // recoverVolumes runs before serving or reconciling operations. The leases
@@ -208,7 +210,23 @@ func (a *Agent) recoverVolumes(ctx context.Context) error {
 			}
 		}
 	}
-	return nil
+	return volumes.DiscardOrphanStages(ctx, filepath.Join(a.cfg.StateDir, volumeStageDirectory), leases, a.proveVolumeSandboxStopped)
+}
+
+// Use the native liveness check rather than journal phase or absence of a
+// resource charge. Old VM directories and network records may survive a reboot
+// even though the VMM no longer has the staged image open.
+func (a *Agent) proveVolumeSandboxStopped(ctx context.Context, id string) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
+	defer cancel()
+	alive, err := a.engine.IsRunning(ctx, core.Instance{ID: id})
+	if err != nil {
+		return err
+	}
+	if alive {
+		return errors.New("native VM still running")
+	}
+	return ctx.Err()
 }
 
 // closeVolumeStages runs after all volume operations stop, or on startup
