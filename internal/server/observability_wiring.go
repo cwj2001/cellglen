@@ -1,0 +1,135 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/observability"
+)
+
+// EventSinkConfig selects exactly one asynchronous event destination.
+type EventSinkConfig struct {
+	JSONLPath    string `json:"jsonlPath,omitempty"`
+	MaxBytes     int64  `json:"maxBytes,omitempty"`
+	MaxBackups   int    `json:"maxBackups,omitempty"`
+	HTTPEndpoint string `json:"httpEndpoint,omitempty"`
+}
+
+func (c *EventSinkConfig) validate() error {
+	if c == nil {
+		return nil
+	}
+	if (c.JSONLPath == "") == (c.HTTPEndpoint == "") {
+		return errors.New("eventSink requires exactly one of jsonlPath or httpEndpoint")
+	}
+	if c.MaxBytes < 0 || c.MaxBackups < 0 {
+		return errors.New("eventSink maxBytes and maxBackups must be non-negative")
+	}
+	if c.JSONLPath != "" {
+		if strings.TrimSpace(c.JSONLPath) == "" || strings.ContainsRune(c.JSONLPath, 0) {
+			return errors.New("eventSink.jsonlPath must be a valid file path")
+		}
+		return nil
+	}
+	if c.MaxBytes != 0 || c.MaxBackups != 0 {
+		return errors.New("eventSink rotation requires jsonlPath")
+	}
+	u, err := url.Parse(c.HTTPEndpoint)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+		return errors.New("eventSink.httpEndpoint requires an HTTP(S) URL without credentials or fragment")
+	}
+	return nil
+}
+
+func (c *EventSinkConfig) open() (*observability.AsyncEventSink, error) {
+	if c == nil {
+		return nil, nil
+	}
+	var backend observability.Backend
+	if c.JSONLPath != "" {
+		file, err := observability.NewJSONLFileBackend(c.JSONLPath, c.MaxBytes, c.MaxBackups)
+		if err != nil {
+			return nil, fmt.Errorf("eventSink: %w", err)
+		}
+		backend = file
+	} else {
+		backend = observability.NewHTTPBatchBackend(c.HTTPEndpoint, nil, nil)
+	}
+	return observability.NewAsyncEventSink(backend, observability.AsyncSinkOptions{OnError: func(err error) {
+		slog.Warn("sandbox event delivery failed", "error", err)
+	}}), nil
+}
+
+func (s *sandboxGateway) closeEventSink() error {
+	if s.eventSink == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return s.eventSink.Close(ctx)
+}
+
+func (s *sandboxGateway) sandboxCreated(instance *core.Instance) {
+	if s.eventSink != nil {
+		s.eventSink.Emit(observability.RuntimeEvent{Type: observability.EventSandboxCreated,
+			SandboxID: instance.ID, NodeID: instance.Owner.NodeID, TemplateID: instance.TemplateID})
+	}
+}
+
+// EventSandboxRelocated records a committed pin transfer. RuntimeEvent has
+// one ID per dimension, so each transition is encoded as source->destination.
+const EventSandboxRelocated observability.EventType = "sandbox.relocated"
+
+type eventRelocator struct {
+	CheckpointRelocator
+	sink *observability.AsyncEventSink
+}
+
+func (a eventRelocator) UpdateActivePin(ctx context.Context, update PinUpdate) error {
+	if err := a.CheckpointRelocator.UpdateActivePin(ctx, update); err != nil {
+		return err
+	}
+	a.sink.Emit(observability.RuntimeEvent{Type: EventSandboxRelocated,
+		SandboxID: update.SandboxID + "->" + update.ReplacementSandboxID,
+		NodeID:    update.OldNodeID + "->" + update.NewNodeID})
+	return nil
+}
+
+// Management handlers explicitly commit status. Preserve ResponseController
+// access to the underlying writer for management input deadlines.
+type operationWriter struct {
+	http.ResponseWriter
+	ok bool
+}
+
+func (w *operationWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *operationWriter) WriteHeader(status int) {
+	w.ok = status >= 200 && status < 300
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (s *sandboxGateway) measure(op observability.Operation, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		out := operationWriter{ResponseWriter: w}
+		next(&out, r)
+		s.red.ObserveOperation(op, time.Since(start), out.ok)
+	}
+}
+
+func (s *sandboxGateway) recordCapacityRejection() {
+	s.red.IncRejection(string(observability.RejectCapacity))
+}
+
+func (s *sandboxGateway) rejectCapacity(w http.ResponseWriter, message string) {
+	s.recordCapacityRejection()
+	reject(w, http.StatusServiceUnavailable, message)
+}

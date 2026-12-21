@@ -42,6 +42,7 @@ type RegisteredNode struct {
 	Address           string            `json:"address"`
 	Incarnation       string            `json:"incarnation"`
 	Labels            map[string]string `json:"labels,omitempty"`
+	Taints            []NodeTaint       `json:"taints,omitempty"`
 	FencedIncarnation string            `json:"fencedIncarnation,omitempty"`
 	Revision          uint64            `json:"revision"`
 	UpdatedAt         time.Time         `json:"updatedAt"`
@@ -53,6 +54,7 @@ func (n RegisteredNode) GatewayNode() datagateway.Node {
 
 func (n RegisteredNode) Clone() RegisteredNode {
 	n.Labels = maps.Clone(n.Labels)
+	n.Taints = slices.Clone(n.Taints)
 	return n
 }
 
@@ -141,6 +143,10 @@ func validateRegisteredNode(n RegisteredNode) (RegisteredNode, string, error) {
 	if err != nil {
 		return RegisteredNode{}, "", err
 	}
+	if err := ValidateNodeTaints(n.Taints); err != nil {
+		return RegisteredNode{}, "", fmt.Errorf("%w: %v", ErrInvalidNodeRegistration, err)
+	}
+	n.Taints = slices.Clone(n.Taints)
 	n.Address, n.Labels = address, labels
 	return n, origin, nil
 }
@@ -214,7 +220,8 @@ func (op registryMutation) apply(current, n RegisteredNode) (RegisteredNode, boo
 	}
 	if op == registryRegister && n.Revision == 0 {
 		if n.Identity == current.Identity && n.Address == current.Address && n.Incarnation == current.Incarnation &&
-			maps.Equal(n.Labels, current.Labels) && (n.FencedIncarnation == "" || n.FencedIncarnation == current.FencedIncarnation) {
+			maps.Equal(n.Labels, current.Labels) && slices.Equal(n.Taints, current.Taints) &&
+			(n.FencedIncarnation == "" || n.FencedIncarnation == current.FencedIncarnation) {
 			return current, false, nil
 		}
 		return RegisteredNode{}, false, ErrNodeRegistryConflict
@@ -433,6 +440,7 @@ type registerNodeRequest struct {
 	Address          string            `json:"address"`
 	Incarnation      string            `json:"incarnation"`
 	Labels           map[string]string `json:"labels,omitempty"`
+	Taints           []NodeTaint       `json:"taints,omitempty"`
 	Revision         uint64            `json:"revision,omitempty"`
 	ExpectedRevision uint64            `json:"expectedRevision,omitempty"`
 }
@@ -452,7 +460,7 @@ func (a *NodeRegistryAPI) register(w http.ResponseWriter, r *http.Request) {
 	}
 	node, err := a.cfg.Store.RegisterNode(r.Context(), RegisteredNode{
 		NodeID: req.NodeID, Identity: req.Identity, Address: req.Address,
-		Incarnation: req.Incarnation, Labels: req.Labels, Revision: revision,
+		Incarnation: req.Incarnation, Labels: req.Labels, Taints: req.Taints, Revision: revision,
 	})
 	registryReply(w, status, node, err)
 }
@@ -514,6 +522,7 @@ type NodeDirectorySnapshot struct {
 	Nodes              []RegisteredNode
 	ByID               map[string]RegisteredNode
 	NodeLabels         map[string]map[string]string
+	NodeTaints         map[string][]NodeTaint `json:"nodeTaints,omitempty"`
 	FencedIncarnations map[string]string
 	GatewayNodes       []datagateway.Node
 }
@@ -522,12 +531,16 @@ func buildNodeDirectory(nodes []RegisteredNode, rev uint64) NodeDirectorySnapsho
 	s := NodeDirectorySnapshot{
 		Revision: rev, Nodes: make([]RegisteredNode, len(nodes)),
 		ByID: make(map[string]RegisteredNode, len(nodes)), NodeLabels: make(map[string]map[string]string, len(nodes)),
-		FencedIncarnations: make(map[string]string), GatewayNodes: make([]datagateway.Node, len(nodes)),
+		NodeTaints: make(map[string][]NodeTaint), FencedIncarnations: make(map[string]string),
+		GatewayNodes: make([]datagateway.Node, len(nodes)),
 	}
 	for i, n := range nodes {
 		s.Nodes[i] = n.Clone()
 		s.ByID[n.NodeID] = n.Clone()
 		s.NodeLabels[n.NodeID] = maps.Clone(n.Labels)
+		if len(n.Taints) != 0 {
+			s.NodeTaints[n.NodeID] = slices.Clone(n.Taints)
+		}
 		if n.FencedIncarnation != "" {
 			s.FencedIncarnations[n.NodeID] = n.FencedIncarnation
 		}

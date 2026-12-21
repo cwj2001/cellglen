@@ -356,7 +356,10 @@ func (s *sandboxGateway) postCreateIntent(w http.ResponseWriter, r *http.Request
 	// original intent, independently of the generation chosen at admission.
 	submit := command
 	submit.TemplateManifestSHA256 = resolvedManifest
-	_, createErr := s.router.createOnNode(r.Context(), locator.Owner.NodeID, service, submit)
+	instance, createErr := s.router.createOnNode(r.Context(), locator.Owner.NodeID, service, submit)
+	if createErr == nil {
+		s.sandboxCreated(&instance)
+	}
 	if s.createIntentRejection(w, createErr) {
 		return
 	}
@@ -387,6 +390,9 @@ func (s *sandboxGateway) postCreateIntent(w http.ResponseWriter, r *http.Request
 		current = nodeagent.CreateResult{Acceptance: "accepted", State: "unknown", Code: current.Code}
 	} else if current.Acceptance == "unaccepted" && current.State == "not_accepted" {
 		if status, code := createIntentRefusal(createErr); status != 0 {
+			if status == http.StatusTooManyRequests {
+				s.recordCapacityRejection()
+			}
 			s.writeCreateIntentStatus(w, locator, nodeagent.CreateResult{Acceptance: "unaccepted", State: "not_accepted", Code: code}, status)
 			return
 		}

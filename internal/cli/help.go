@@ -511,6 +511,7 @@ Subcommands:
   sandbox step        SID STEP [--overwrite]
   sandbox steps       SID
   sandbox rewind      SID STEP
+` + rolloutHelp + `
   sandbox delete      ID
 
 Examples:
@@ -540,6 +541,7 @@ All sandbox subcommands (including protocol-level create-intent and receipts):
   sandbox step SID STEP [--overwrite]
   sandbox steps SID
   sandbox rewind SID STEP
+` + rolloutHelp + `
   sandbox delete ID [--receipt NEW_FILE]
 `
 
@@ -728,9 +730,14 @@ Subcommands:
   node drain ID [--reason TEXT] [--wait] [--wait-timeout DURATION]
   node ready ID [--reason TEXT]
   node action ACTION_ID
+` + nodeRegistryHelp + `
+
+Use each node's registry revision for label (replaces all labels) and remove.
 
 Examples:
   cellglen node list
+  cellglen node registry
+  cellglen node label worker-1 --revision 7 --label zone=west
   cellglen node sandboxes worker-1
   cellglen node drain worker-1 --reason "kernel upgrade"
   cellglen node drain worker-1 --wait --wait-timeout 5m

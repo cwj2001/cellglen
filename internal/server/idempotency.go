@@ -225,7 +225,7 @@ func (s *sandboxGateway) withCreateIdempotency(next http.HandlerFunc) http.Handl
 			if r.Context().Err() != nil {
 				return
 			}
-			reject(w, http.StatusServiceUnavailable, "too many in-flight creation requests")
+			s.rejectCapacity(w, "too many in-flight creation requests")
 			return
 		}
 		if e.fingerprint != fingerprint {

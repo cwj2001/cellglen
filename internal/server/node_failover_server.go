@@ -45,6 +45,9 @@ func (s *Server) newNodeFailover(ctx context.Context, cfg NodeFailoverConfig) (*
 			cfg.Selector = a
 		}
 	}
+	if s.eventSink != nil {
+		cfg.Relocator = eventRelocator{CheckpointRelocator: cfg.Relocator, sink: s.eventSink}
+	}
 	return NewNodeFailoverController(cfg)
 }
 
@@ -63,7 +66,7 @@ func (s *Server) startNodeFailover(ctx context.Context) {
 // fence an old execution. Require an operator-confirmed, exact incarnation.
 func (a *serverFailover) fenced(n *executionNode) bool {
 	return n.draining && !n.policyUnknown && n.info.Owner.Incarnation != "" &&
-		a.cfg.NodeFailover.FencedIncarnations[n.config.ID] == n.info.Owner.Incarnation &&
+		(!n.registryFencedAt.IsZero() || a.cfg.NodeFailover.FencedIncarnations[n.config.ID] == n.info.Owner.Incarnation) &&
 		(n.seen.IsZero() || time.Since(n.seen) >= a.router.lease)
 }
 
@@ -74,7 +77,7 @@ func (a *serverFailover) ObserveNodes(ctx context.Context) ([]ObservedNodeHealth
 	for _, n := range a.router.byID {
 		v := a.nodeView(n)
 		h := ObservedNodeHealth{NodeID: v.ID, Incarnation: v.Incarnation, Healthy: v.LeaseFresh,
-			Draining: n.draining, Fenced: a.fenced(n), Templates: v.ReadyTemplates, Labels: a.cfg.NodeLabels[v.ID]}
+			Draining: n.draining, Fenced: a.fenced(n), FencedAt: n.registryFencedAt, Templates: v.ReadyTemplates, Labels: a.cfg.NodeLabels[v.ID]}
 		if v.LeaseFresh && v.Accepting && !n.policyUnknown && n.info.PolicyVersion == n.policyVersion && n.policyCustodyMatches(&n.info) {
 			h.AvailableSlots = max(0, v.MaxInstances-v.ActiveInstances)
 		}

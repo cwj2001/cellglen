@@ -10,6 +10,8 @@ For SDK method parity, see [compatibility](compatibility.md); for CLI equivalent
 - **Network and credentials**: [network updates](#update-a-running-sandbox) and [secrets](#secrets).
 - **Recoverable creation**: [create-intent protocol](#create-intent-protocol) (opt in before submitting).
 - **Snapshots and checkpoints**: [local snapshots](#local-snapshots) and [shared checkpoints](#shared-full-checkpoints).
+- **Rollouts**: [batch operations](#batch-sandbox-operations) and [fork from a step](#fork-from-a-step).
+- **Fleet administration**: [dynamic node registry](#dynamic-node-registry) (controller-role mTLS).
 - **Read-only inspection & egress audit**: [diagnostics](#diagnostics).
 - **Commands, files, PTY, watch, `getHost` & declared apps**: [fixed sandbox data plane](#fixed-sandbox-data-plane).
 
@@ -26,8 +28,8 @@ X-API-KEY: <raw management API key>
 ```
 
 - **Key verification**: matches `apiKeySha256` or optional `previousApiKeySha256` during rotation (previous key stays valid until removed and every controller reloads). Missing, duplicate, or invalid keys return `401` (`{"code":401,"message":"invalid API key"}`); cookies and Bearer tokens are not used.
-- **Bodies & responses**: send `Content-Type: application/json` with a single strict JSON object (`<= 64 KiB`, bounded by `managementBodyTimeoutSeconds`; empty body allowed on routes like pause/connect). JSON replies include `Cache-Control: no-store`; `204` has no body.
-- **Handle tokens as secrets**: create, connect, restore, and resume replies include `envdAccessToken`.
+- **Bodies & responses**: send `Content-Type: application/json` with a single strict JSON object (`<= 64 KiB` unless noted, bounded by `managementBodyTimeoutSeconds`; empty body allowed on routes like pause/connect). JSON replies include `Cache-Control: no-store`; `204` has no body.
+- **Handle tokens as secrets**: create, connect, restore, and resume replies include `envdAccessToken`. Batch creates and step forks use `accessToken` in individual results.
 
 ### Standard errors vs. protocol envelopes
 
@@ -66,6 +68,8 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 | Method & Path | Request | Success |
 | --- | --- | --- |
 | `POST /v2/sandboxes` | [Create request](#create-request); a snapshot ID in `templateID` restores that snapshot | `201` descriptor (includes `envdAccessToken`) |
+| `POST /v2/sandboxes/batch` | [Batch](#batch-sandbox-operations) of `1..64` items | `200` with per-item results, including failures |
+| `POST /v2/sandboxes/{id}/checkpoints/step/fork` | [Named step and branch count](#fork-from-a-step) | New sandbox IDs and per-branch outcomes |
 | `POST /v2/sandboxes/{id}/connect` | Optional `timeout` in seconds and `memory`; `memory: false` returns `400` | `200` if already running, `201` after resuming a paused, hibernated, or remote-hibernated sandbox. Both return a descriptor for the same ID. |
 | `POST /sandboxes/{id}/pause` | Empty or optional `memory`; `memory: false` returns `400`. Optional `X-CellGlen-Suspend-Level`: `resident` (default), `hibernate`, or `remote`. | `204`; `409` if already suspended |
 | `POST /sandboxes/{id}/fork` | Optional `count` (`1..20`, default `1`) and `timeout` in seconds | `201` array with one `{sandbox: <descriptor>}` or `{error: {code, message}}` per requested fork; inspect every item |
@@ -79,7 +83,7 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 | `POST /v1/sandboxes/{id}/storage/refresh` | Empty or `{}` | `204` (`409` if mount busy or `storageMode: "none"`) |
 | `PUT /sandboxes/{id}/network` | [Replacement network policy](#update-a-running-sandbox) | `204` for a running sandbox |
 
-- Details, timeout, and delete use unversioned `/sandboxes/{id}` paths; forks capture a temporary full snapshot and create new IDs on the source node.
+- Details, timeout, and delete use unversioned `/sandboxes/{id}` paths. The unversioned `/fork` captures a temporary full snapshot and creates new IDs on the source node; the step fork uses an existing named checkpoint.
 - Metrics samples return `timestamp` (RFC3339), `timestampUnix`, `cpuCount`, `cpuUsedPct`, `memTotal`, `memUsed`, `memCache`, `diskTotal`, and `diskUsed`. Fleet-wide `GET /sandboxes/metrics` returns `501`.
 
 ### Create request
@@ -99,6 +103,7 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 - **`storageMode` / `storageBindingID`**: `"none"` (no binding ID), `"binding"` + `storageBindingID`, or omit both to select `defaultStorageBindingID` if configured, else `"none"` if `defaultStorageMode: "none"` (emitted by `cellglen init` and `cellglen cluster init`), else `400`.
 - **`volumeMounts`**: alternative to `storageMode` and `storageBindingID`. A nonempty array must contain one `{"name":"<binding ID>","path":"/dataset"}` entry selecting a configured read-only dataset binding.
 - **`timeout`**: integer seconds (`1..maxTimeoutSeconds`, hard ceiling `86400`); omission uses `defaultTimeoutSeconds`.
+- **`tolerations`**: optional array of up to 32 rules, for example `[{"key":"pool","value":"gpu","effect":"NoSchedule"}]`. A node must match a toleration for every `NoSchedule` taint. `PreferNoSchedule` lowers preference instead. The default operator is `Equal`; `Exists` matches any value and requires the value to be omitted or empty. Tolerations do not override unhealthy node conditions.
 - **`metadata` / `envVars`**: up to `64` entries each; keys `1..128` bytes (`envVars` keys match `[A-Za-z_][A-Za-z0-9_]{0,127}`), values up to `4096` bytes without NUL.
 - **`autoPause`**: optional boolean (`false` by default). When `true`, lease expiry automatically hibernates the sandbox (falling back to resident `paused` if `maxSnapshots` is full) for `autoPauseRetentionSeconds` (default 30 days) instead of deleting it, and incoming authenticated data-plane traffic wakes it via a `singleflight`-coalesced same-identity resume.
 - **`tcpPorts`**: optional array of distinct guest ports (`1..65535`, excluding `49983`) exposed through the authenticated [raw TCP tunnel](#raw-tcp-tunnels-tcpports). The grant is bound to the new sandbox ID: snapshots and forks do not inherit it, and snapshot restore cannot set it (`400`).
@@ -181,6 +186,43 @@ Named step checkpoints roll a running sandbox back in place. Rewind keeps the sa
 - **Names and bounds**: step names match `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`. Each sandbox keeps up to `8` steps by default; capturing past the bound evicts the oldest step and lists it in `evictedSteps`. Bodies are strict JSON (unknown fields return `400`).
 - **Errors**: `400` invalid name or body, `404` unknown step or sandbox, and `409` when the step already exists (pass `"overwrite": true`), another capture or rewind is in progress, or writable volumes are attached (`step checkpoints and rewind are not supported while writable volumes are attached`, on both capture and rewind). Read-only volumes are allowed.
 - **Not a clone**: rewind restores live process memory, including userspace random-number generator state (see [limits](limits.md#live-process-entropy-after-fork-and-rewind)).
+
+### Fork from a step
+
+`POST /v2/sandboxes/{id}/checkpoints/step/fork` (`X-API-KEY`) creates independent sandbox identities from an existing [step checkpoint](#step-checkpoints-and-rewind) without rewinding the source.
+
+```json
+{
+  "step": "s1",
+  "count": 4,
+  "concurrency": 0,
+  "rollbackOnError": false,
+  "deterministic": { "seed": 1, "fixedClockUnix": 0 }
+}
+```
+
+- `step` and `count` (`1..64`) are required. Omit `concurrency` or use `0` for the default of `8`, capped at `count`. Negative concurrency returns `400`. Omit `deterministic` for ordinary rollouts; when supplied, branch `i` uses `seed + i` and the shared Unix clock value in seconds.
+- The result is `{sourceSandboxID, step, artifactRef, created, failed, branches}`. Entries are ordered by zero-based `branch` and can include `sandboxID`, `accessToken`, `error`, and `rolledBack`.
+- By default, successful branches survive another branch's failure. `rollbackOnError: true` requests cleanup after a failure. A reported rollback returns `409` (`step fork rolled back`). In a `200` result, `rolledBack: true` means the branch was destroyed, and `created` counts branches still live. An embedded node without step-fork support returns `503`.
+
+### Batch sandbox operations
+
+`POST /v2/sandboxes/batch` (`X-API-KEY`) accepts one JSON object up to `256 KiB`. Supply `1..64` independent items. The optional top-level `deterministic` settings apply only to creates.
+
+```json
+{
+  "deterministic": { "seed": 1, "fixedClockUnix": 0 },
+  "items": [
+    { "op": "create", "templateID": "base", "timeoutSeconds": 300, "metadata": { "run": "a" } },
+    { "op": "rewind", "sandboxID": "sb1", "step": "s1" },
+    { "op": "delete", "sandboxID": "sb2" }
+  ]
+}
+```
+
+- `create` requires `templateID`; `timeoutSeconds` (nonnegative) and string-valued `metadata` are optional. `rewind` requires `sandboxID` and `step`. `delete` requires `sandboxID`. Do not target the same sandbox twice.
+- Invalid input returns `400` before any item runs. Valid items run concurrently (up to `16` at a time), **not** as a transaction. A `200` response contains `{results, succeeded, failed}` in input order even if some operations failed.
+- Each result has `index` (zero-based), `op`, and HTTP `status`. A successful create (`201`) returns `sandboxID`, `templateID`, `envdPort`, and `accessToken`; rewind (`200`) returns `sandboxID`, `step`, and `generation`; delete (`204`) returns `sandboxID`. Failed items carry `error`. Check per-item outcomes before retrying.
 
 ### Details and list
 
@@ -304,6 +346,7 @@ All diagnostic routes require `X-API-KEY` and are strictly read-only (never reco
 
 | GET Path | Query | Response |
 | --- | --- | --- |
+| `/v1/diagnostics/red/metrics` | None | Prometheus text (`0.0.4`): operation rate, errors, and duration (RED), admission rejections, and resource metrics |
 | `/v1/diagnostics/nodes/{nodeID}` | None | Node summary, availability, `admissionReasonCode`, capacity |
 | `/v1/diagnostics/nodes/{nodeID}/metrics` | None (body rejected `400`) | Bounded Prometheus text gauges (`text/plain; version=0.0.4`, `<=64 KiB`) |
 | `/v1/diagnostics/nodes/{nodeID}/operations` | `limit` (`1..100`, default `25`), `cursor` | Paginated node operation records |
@@ -313,7 +356,9 @@ All diagnostic routes require `X-API-KEY` and are strictly read-only (never reco
 | `/v1/diagnostics/sandboxes/{sandboxID}/egress` | `limit` (`0..100`; omitted or `0` uses `25`), `cursor` | Bounded NFLOG and non-secret `broker_request` (`broker:<route>`) egress audit records, drop/gap/suppression counters, `persistenceAvailable` |
 | `/v1/diagnostics/sandboxes/{sandboxID}/egress/metrics` | Same query parser as audit: `limit` (`0..100`; omitted or `0` uses `25`), `cursor` | Node-wide egress audit Prometheus gauges, not paginated event records (no sandbox/destination labels) |
 
-Controller diagnostics enforce a 5-second RPC budget, 16 concurrent slots, and a 64 KiB response cap. Missing optional numeric fields mean **unknown**, never zero.
+Scrape `GET /v1/diagnostics/red/metrics` with `X-API-KEY`, not a node certificate. Use `sandbox_operation_duration_seconds_count` for operation rates, `sandbox_operation_errors_total` for failures, and `sandbox_operation_duration_seconds_bucket` for latency distributions by `operation`.
+
+Node diagnostic RPCs enforce a 5-second budget, 16 concurrent slots, and a 64 KiB response cap. Missing optional numeric fields mean **unknown**, never zero.
 
 ## Fixed sandbox data plane
 
@@ -381,6 +426,26 @@ Internal routes require verified TLS 1.3 role-mTLS certificates (never `X-API-KE
 | Node `/v1/executions/{id}/...` | Controller or authorized data-gateway role: private sandbox data relay over mTLS |
 
 Node sandbox items include `sandboxID`, `templateID`, `state`, `startedAt`, `endAt`, `cpuCount`, `memoryMB`, `diskSizeMB`, and optional `metadata`. Only running or suspended sandboxes are listed; access tokens are not returned.
+
+Node heartbeats can include `conditions`, for example `[{"type":"MemoryPressure","status":"True","reason":"LowMemory","message":"Low memory","lastTransitionTime":"2026-01-01T00:00:00Z"}]`. An active blocking condition stops new placements, not access to existing sandboxes. Each accepted heartbeat replaces the entire report; omitting `conditions` clears it. Invalid reports return `400`.
+
+### Dynamic node registry
+
+These routes require **controller-role mTLS**. Workers cannot register themselves. With the dynamic directory enabled, controllers and data gateways refresh after changes without a restart. Registration describes an endpoint, not a heartbeat or proof of readiness.
+
+| Method & Path | Request | Success |
+| --- | --- | --- |
+| `GET /internal/nodes/registry` | No body | `200` `{revision, nodes}` |
+| `POST /internal/nodes/register` | `{"nodeId":"worker-1","identity":"worker-1","address":"https://worker-1.example:9443","incarnation":"boot-1","labels":{"zone":"west"}}` | `201` node record for a new or identical registration; `200` for a revision-checked update |
+| `PUT /internal/nodes/{id}/labels` | `{"expectedRevision":7,"labels":{"zone":"east"}}` replaces the entire label map; `{}` as the `labels` value clears it | `200` updated node record |
+| `POST /internal/nodes/{id}/fence` | `{"incarnation":"boot-1"}` must match the current incarnation | `200` node record with `fencedIncarnation`; repeating the same fence is safe |
+| `DELETE /internal/nodes/{id}` | `{"expectedRevision":8}` or `?expectedRevision=8` with no body | `204` |
+
+A record contains `nodeId`, `identity` (certificate CN), `address` (fixed HTTPS origin), `incarnation`, `revision`, `updatedAt`, and optional `labels`, `taints`, and `fencedIncarnation`. Use the **record's** revision, not the top-level directory revision or policy revision, as `expectedRevision` for label changes, removal, or replacement registration. Registration also accepts `revision`; if both nonzero values are supplied they must agree.
+
+To restrict new placements, include `"taints":[{"key":"pool","value":"gpu","effect":"NoSchedule"}]` in registration. A revision-checked registration replaces taints; omitting them clears them. Relabeling and fencing preserve them. For statically configured nodes, use the controller's `nodeTaints` map keyed by node ID. See [create tolerations](#create-request).
+
+Unknown fields or invalid inputs return `400`, a missing node returns `404`, and a stale revision, conflicting registration, or mismatched incarnation returns `409`. Re-read the registry before retrying a conflict.
 
 ## Health and readiness
 

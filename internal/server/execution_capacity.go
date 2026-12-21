@@ -42,17 +42,19 @@ type placementStorage struct {
 }
 
 type capacityRequest struct {
-	templateID string
-	labels     labelScores
-	profile    imagespec.Profile
-	storage    placementStorage
-	sampled    bool
-	refreshed  bool
-	ownerMask  uint64
-	nodes      [placementCandidates]*executionNode
-	count      int
-	tried      [placementCandidates]*executionNode
-	triedCount int
+	templateID  string
+	labels      labelScores
+	tolerations []Toleration
+	p2c         bool
+	profile     imagespec.Profile
+	storage     placementStorage
+	sampled     bool
+	refreshed   bool
+	ownerMask   uint64
+	nodes       [placementCandidates]*executionNode
+	count       int
+	tried       [placementCandidates]*executionNode
+	triedCount  int
 }
 
 func (d *executionRouter) removePlacementIndexes(n *executionNode) {
@@ -70,8 +72,9 @@ func (d *executionRouter) updatePlacementIndexes(n *executionNode) {
 	if d.placementProfile != "capacity-v1" {
 		return
 	}
-	policyEligible := !n.draining && !n.policyUnknown && n.policyCustodyMatches(&n.info) && n.info.PolicyVersion == n.policyVersion
-	d.placementRecovery.set(n, true)
+	healthy := conditionsAllowScheduling(n)
+	policyEligible := healthy && !n.draining && !n.policyUnknown && n.policyCustodyMatches(&n.info) && n.info.PolicyVersion == n.policyVersion
+	d.placementRecovery.set(n, healthy)
 	d.placementDefault.set(n, n.config.TemplateID != "" && policyEligible)
 	for id, view := range d.placementTemplates {
 		view.set(n, false)
@@ -186,10 +189,14 @@ func (d *executionRouter) drawCapacity(r *capacityRequest, view *placementView, 
 		ordinal := (bits.TrailingZeros64(bits.RotateLeft64(draw, -offset)) + offset) & 63
 		bit := uint64(1) << ordinal
 		view.next = uint64((ordinal + 1) & 63)
-		r.nodes[r.count] = d.placementOwners[ordinal]
+		mask &^= bit
+		n := d.placementOwners[ordinal]
+		if !d.allowsScheduling(n, r.tolerations) {
+			continue
+		}
+		r.nodes[r.count] = n
 		r.count++
 		r.ownerMask |= bit
-		mask &^= bit
 		limit--
 	}
 }
@@ -264,6 +271,7 @@ func saturatingAddInt64(a, b int64) int64 {
 type capacityRank struct {
 	node                  *executionNode
 	labelPreference       int
+	softTaints            int
 	demand                selectionDemand
 	pressure              uint64
 	effectivePressure     uint64
@@ -280,6 +288,10 @@ func (r capacityRank) rankPressure() uint64 {
 
 func (d *executionRouter) rankCapacity(n *executionNode, r *capacityRequest, now time.Time) (capacityRank, bool) {
 	if d.byID[n.config.ID] != n || n.draining || n.policyUnknown || !n.policyCustodyMatches(&n.info) || n.info.PolicyVersion != n.policyVersion || n.seen.IsZero() || now.Sub(n.seen) >= d.lease || slices.Contains(r.tried[:r.triedCount], n) {
+		return capacityRank{}, false
+	}
+	// A refresh can change the owner's conditions or taints after sampling.
+	if !d.allowsScheduling(n, r.tolerations) {
 		return capacityRank{}, false
 	}
 	p := n.placement.info
@@ -368,6 +380,7 @@ func (d *executionRouter) rankCapacity(n *executionNode, r *capacityRequest, now
 		pressure:              pressure,
 		effectivePressure:     d.nodePressure(n, effectivePressure, now),
 		labelPreference:       r.labels[n],
+		softTaints:            d.softTaints(n, r.tolerations),
 		startupSlots:          uint64(max(1, *v.CapacityCPUMilli/max(1, cpu))),
 		preferred:             pressure <= 8000 && *v.Waiting == 0 && n.outstanding < preferredLocalOutstanding,
 		immediateCPU:          immediateCPU,
@@ -375,54 +388,66 @@ func (d *executionRouter) rankCapacity(n *executionNode, r *capacityRequest, now
 		projectedImmediateCPU: immediateCPU && inFlight.cpuMilli <= *v.AvailableCPUMilli-cpu,
 	}, true
 }
+
 func betterCapacity(a, b capacityRank) bool {
+	better, tied := compareCapacity(a, b)
+	return better || tied && a.node.config.ID < b.node.config.ID
+}
+
+// Compare all placement criteria before the final node-ID or P2C tie-break.
+func compareCapacity(a, b capacityRank) (better, tied bool) {
 	if a.labelPreference != b.labelPreference {
-		return a.labelPreference > b.labelPreference
+		return a.labelPreference > b.labelPreference, false
 	}
 	// Avoid queue latency first: a node that can start now beats any node that
 	// would only queue, regardless of its pressure tier.
 	if a.immediateCPU != b.immediateCPU {
-		return a.immediateCPU
+		return a.immediateCPU, false
 	}
 	if a.preferred != b.preferred {
-		return a.preferred
+		return a.preferred, false
 	}
 	// Prefer nodes with projected room for non-queueable RAM/disk/inodes before
 	// comparing projected CPU slots.
 	if a.projectedCapacityFit != b.projectedCapacityFit {
-		return a.projectedCapacityFit
+		return a.projectedCapacityFit, false
 	}
 	// Prefer a whole remaining startup slot over lower fractional pressure.
 	if a.projectedImmediateCPU != b.projectedImmediateCPU {
-		return a.projectedImmediateCPU
+		return a.projectedImmediateCPU, false
 	}
 	if ap, bp := a.rankPressure(), b.rankPressure(); ap != bp {
-		return ap < bp
+		return ap < bp, false
 	}
 	// Compare outstanding starts per slot without rounding or overflowing.
 	if a.startupSlots != b.startupSlots {
 		aHi, aLo := bits.Mul64(uint64(a.node.outstanding), b.startupSlots)
 		bHi, bLo := bits.Mul64(uint64(b.node.outstanding), a.startupSlots)
 		if aHi != bHi {
-			return aHi < bHi
+			return aHi < bHi, false
 		}
 		if aLo != bLo {
-			return aLo < bLo
+			return aLo < bLo, false
 		}
 	}
 	if a.node.outstanding != b.node.outstanding {
-		return a.node.outstanding < b.node.outstanding
+		return a.node.outstanding < b.node.outstanding, false
 	}
-	return a.node.config.ID < b.node.config.ID
+	return a.softTaints < b.softTaints, a.softTaints == b.softTaints
 }
+
 func (d *executionRouter) chooseCapacity(r *capacityRequest) (*executionNode, func(), error) {
 	now := time.Now()
 	d.expireSelections(now)
 	var best capacityRank
-	for _, n := range r.nodes[:r.count] {
-		rank, ok := d.rankCapacity(n, r, now)
-		if ok && (best.node == nil || betterCapacity(rank, best)) {
-			best = rank
+	if r.p2c {
+		best = d.chooseCapacityP2C(r, now)
+	} else {
+		for _, n := range r.nodes[:r.count] {
+			rank, ok := d.rankCapacity(n, r, now)
+			if ok && (best.node == nil || betterCapacity(rank, best)) {
+				best = rank
+			}
 		}
 	}
 	if best.node == nil {

@@ -10,7 +10,7 @@ import (
 )
 
 // Config describes one controller and its operator-configured execution nodes.
-// An empty Nodes list selects the local engine; endpoints remain operator-owned.
+// An empty Nodes list selects the local engine unless the registry is enabled.
 type Config struct {
 	Listen                       string                       `json:"listen"`
 	DataDir                      string                       `json:"dataDir"`
@@ -48,9 +48,13 @@ type Config struct {
 	Nodes                        []core.NodeConfig            `json:"nodes,omitempty"`
 	NodeLeaseSeconds             int                          `json:"nodeLeaseSeconds,omitempty"`
 	PlacementProfile             string                       `json:"placementProfile,omitempty"`
+	PlacementP2C                 bool                         `json:"placementP2C,omitempty"`
 	NodeLabels                   map[string]map[string]string `json:"nodeLabels,omitempty"`
+	NodeTaints                   map[string][]NodeTaint       `json:"nodeTaints,omitempty"`
 	BurstPressure                *BurstPressureConfig         `json:"burstPressure,omitempty"`
 	WriteGuard                   *WriteGuardConfig            `json:"writeGuard,omitempty"`
 	NodeFailover                 *NodeFailoverConfig          `json:"nodeFailover,omitempty"`
 	PhaseTrace                   bool                         `json:"phaseTrace,omitempty"`
+	NodeRegistry                 *NodeRegistryConfig          `json:"nodeRegistry,omitempty"`
+	EventSink                    *EventSinkConfig             `json:"eventSink,omitempty"`
 }

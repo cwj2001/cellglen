@@ -12,6 +12,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 )
 
@@ -22,7 +23,7 @@ func (s *sandboxGateway) registerCheckpointRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/checkpoints", s.api(s.listCheckpoints))
 	mux.HandleFunc("GET /v1/checkpoints/{id}", s.api(s.checkpointInfo))
 	mux.HandleFunc("DELETE /v1/checkpoints/{id}", s.api(s.deleteCheckpoint))
-	mux.HandleFunc("POST /v1/checkpoints/{id}/restore", s.api(s.restoreCheckpoint))
+	mux.HandleFunc("POST /v1/checkpoints/{id}/restore", s.api(s.measure(observability.OpRestore, s.restoreCheckpoint)))
 }
 
 func checkpointQuery(raw string) (url.Values, bool) {

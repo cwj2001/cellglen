@@ -63,6 +63,30 @@ func TestCLIInvalidArgumentsReturnActionableHintsBeforeProfileLoad(t *testing.T)
 		{"node-policy-get-missing-id", []string{"node", "policy", "get"}, 2, "usage: cellglen node policy get NODE_ID"},
 		{"node-drain-leading-flag", []string{"node", "drain", "--wait", "worker-1"}, 2, "usage: cellglen node drain NODE_ID"},
 		{"node-action-missing-id", []string{"node", "action"}, 2, "usage: cellglen node action ACTION_ID"},
+		{"registry-extra-arg", []string{"node", "registry", "extra"}, 2, "usage: cellglen node registry"},
+		{"register-missing-fields", []string{"node", "register", "n1"}, 2, "--address"},
+		{"register-http", []string{"node", "register", "n1", "--identity", "w1", "--address", "http://n1", "--incarnation", "i1"}, 2, "HTTPS"},
+		{"register-invalid-id", []string{"node", "register", "../bad"}, 2, "usage: cellglen node register"},
+		{"remove-missing-revision", []string{"node", "remove", "n1"}, 2, "--revision"},
+		{"remove-revision-overflow", []string{"node", "remove", "n1", "--revision", "9223372036854775808"}, 2, "--revision"},
+		{"label-zero-revision", []string{"node", "label", "n1", "--revision", "0", "--label", "zone=a"}, 2, "--revision"},
+		{"label-empty", []string{"node", "label", "n1", "--revision", "1"}, 2, "--label"},
+		{"label-duplicate", []string{"node", "label", "n1", "--revision", "1", "--label", "a=b", "--label", "a=c"}, 2, "--label"},
+		{"label-invalid", []string{"node", "label", "n1", "--revision", "1", "--label", "bad key=x"}, 2, "--label"},
+		{"label-missing-value", []string{"node", "label", "n1", "--revision", "1", "--label", "bad"}, 2, "KEY=VALUE"},
+		{"fence-missing-incarnation", []string{"node", "fence", "n1"}, 2, "--incarnation"},
+		{"fence-invalid-incarnation", []string{"node", "fence", "n1", "--incarnation", "i/1"}, 2, "--incarnation"},
+		{"fence-wrong-flag", []string{"node", "fence", "n1", "--revision", "1"}, 2, "not defined"},
+		{"batch-no-file", []string{"sandbox", "batch"}, 2, "--file"},
+		{"batch-extra-arg", []string{"sandbox", "batch", "--file", "-", "extra"}, 2, "usage: cellglen sandbox batch"},
+		{"fork-id", []string{"sandbox", "fork-step", "../bad", "s1", "--count", "1"}, 2, "usage: cellglen sandbox fork-step"},
+		{"fork-step", []string{"sandbox", "fork-step", "sb1", "_bad", "--count", "1"}, 2, "usage: cellglen sandbox fork-step"},
+		{"fork-count-required", []string{"sandbox", "fork-step", "sb1", "s1"}, 2, "--count"},
+		{"fork-count-low", []string{"sandbox", "fork-step", "sb1", "s1", "--count", "0"}, 2, "1..64"},
+		{"fork-count-high", []string{"sandbox", "fork-step", "sb1", "s1", "--count", "65"}, 2, "1..64"},
+		{"fork-missing-clock", []string{"sandbox", "fork-step", "sb1", "s1", "--count", "1", "--seed", "0"}, 2, "--fixed-clock"},
+		{"fork-missing-seed", []string{"sandbox", "fork-step", "sb1", "s1", "--count", "1", "--fixed-clock", "0"}, 2, "--seed"},
+		{"fork-invalid-seed", []string{"sandbox", "fork-step", "sb1", "s1", "--count", "1", "--seed", "-1"}, 2, "invalid value"},
 
 		// Secret & sandbox network validate arguments BEFORE loading profile
 		{"secret-missing-sub", []string{"secret"}, 2, "usage: cellglen secret"},
@@ -137,9 +161,16 @@ func TestCLIHelpListsSandboxNetworkAndAllGroupsRenderHelp(t *testing.T) {
 			t.Fatalf("%s --help missing Usage header: %q", g, out.String())
 		}
 		if g == "sandbox" {
-			for _, cmd := range []string{"sandbox network set", "sandbox step ", "sandbox steps ", "sandbox rewind "} {
+			for _, cmd := range []string{"sandbox network set", "sandbox step ", "sandbox steps ", "sandbox rewind ", "sandbox batch ", "sandbox fork-step "} {
 				if !strings.Contains(out.String(), cmd) {
 					t.Fatalf("sandbox --help must document %q: %q", cmd, out.String())
+				}
+			}
+		}
+		if g == "node" {
+			for _, cmd := range []string{"node registry", "node register ID", "node label ID", "node fence ID", "node remove ID"} {
+				if !strings.Contains(out.String(), cmd) {
+					t.Fatalf("node --help must document %q: %q", cmd, out.String())
 				}
 			}
 		}

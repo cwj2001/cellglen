@@ -89,6 +89,53 @@ func refusal(status int) int {
 		return 5
 	}
 }
+
+func doProfileJSON(ctx context.Context, p profile, authority, method, path string, body []byte) (data any, headers http.Header, status int, code, hint string, exit int) {
+	client, key, e := newClient(p, authority)
+	if e != nil {
+		return nil, nil, 0, "invalid_credentials_or_trust", errorHint(e), 2
+	}
+	defer closeClient(client)
+	var r io.Reader
+	if body != nil {
+		r = bytes.NewReader(body)
+	}
+	req, e := http.NewRequestWithContext(ctx, method, strings.TrimRight(p.ManagementOrigin, "/")+path, r)
+	if e != nil {
+		return nil, nil, 0, "invalid_request", "", 2
+	}
+	if authority == "management" {
+		req.Header.Set("X-API-KEY", key)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, e := client.Do(req)
+	if e != nil {
+		return nil, nil, 0, "request_failed", "", 8
+	}
+	defer resp.Body.Close()
+	status = resp.StatusCode
+	if status < 200 || status >= 300 {
+		return nil, resp.Header, status, "remote_refusal", "", refusal(status)
+	}
+	if status == http.StatusNoContent {
+		return map[string]any{"status": "ok"}, resp.Header, status, "", "", 0
+	}
+	b, e := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	if e != nil || len(b) > maxResponse {
+		return nil, resp.Header, status, "invalid_response", "", 8
+	}
+	if len(bytes.TrimSpace(b)) == 0 {
+		return map[string]any{"status": "ok"}, resp.Header, status, "", "", 0
+	}
+	decoded, e := decodeResponse(b)
+	if e != nil {
+		return nil, resp.Header, status, "invalid_response", "", 8
+	}
+	return decoded, resp.Header, status, "", "", 0
+}
+
 func readRemote(ctx context.Context, p profile, path string, role, raw bool) (any, int, string, string, int) {
 	authority := "management"
 	if role {

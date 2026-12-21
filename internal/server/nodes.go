@@ -56,6 +56,10 @@ func (s *Server) configureExecution(ctx context.Context) error {
 		if err := s.joinDirectory(ctx); err != nil {
 			return err
 		}
+	} else if s.cfg.NodeRegistry.enabled() {
+		// A registry-only controller has no implicit local execution owner.
+		s.router = configurationRouter(s.cfg)
+		return s.policy.db.ConfigureClusterID(ctx, s.cfg.ClusterID)
 	} else if err := s.configureLocalDirectory(ctx); err != nil {
 		return err
 	}
@@ -280,12 +284,15 @@ func verifiedRole(r *http.Request, identity string) bool {
 	return identity != "" && r.TLS != nil && len(r.TLS.VerifiedChains) > 0 && len(r.TLS.PeerCertificates) > 0 && r.TLS.PeerCertificates[0].Subject.CommonName == identity
 }
 func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
-	var h core.NodeHeartbeat
-	if decode(w, r, &h) != nil {
+	var h struct {
+		core.NodeHeartbeat
+		Conditions []NodeCondition `json:"conditions,omitempty"`
+	}
+	if decode(w, r, &h) != nil || len(h.Conditions) > 0 && ValidateNodeConditions(h.Conditions) != nil {
 		reject(w, 400, "invalid node heartbeat")
 		return
 	}
-	if len(s.cfg.Nodes) == 0 || !verifiedRole(r, h.ID) || h.ID == s.cfg.ControllerIdentity {
+	if (len(s.cfg.Nodes) == 0 && s.directory == nil) || !verifiedRole(r, h.ID) || h.ID == s.cfg.ControllerIdentity {
 		reject(w, 403, "node certificate required")
 		return
 	}
@@ -311,7 +318,7 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.router.observe(h); err != nil {
+	if err := s.router.observe(h.NodeHeartbeat, h.Conditions...); err != nil {
 		reject(w, 409, "node heartbeat rejected")
 		return
 	}
@@ -320,6 +327,11 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 	// storage configuration. Stable heartbeats have no PostgreSQL dependency.
 	s.router.mu.RLock()
 	n := s.router.byID[h.ID]
+	if n == nil || n != node {
+		s.router.mu.RUnlock()
+		reject(w, 409, "node ownership changed")
+		return
+	}
 	out := s.nodeView(n)
 	s.router.mu.RUnlock()
 	writeJSON(w, 200, out)

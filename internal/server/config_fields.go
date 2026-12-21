@@ -10,6 +10,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"github.com/cwj2001/cellglen/internal/imagespec"
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/store"
@@ -17,7 +18,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
-func validateConfiguredLabels(cfg Config) error {
+func validateSchedulingConfig(cfg Config) error {
 	for id, labels := range cfg.NodeLabels {
 		if !identifier.MatchString(id) {
 			return errors.New("nodeLabels requires a valid node ID")
@@ -26,7 +27,35 @@ func validateConfiguredLabels(cfg Config) error {
 			return fmt.Errorf("nodeLabels[%s]: %w", id, err)
 		}
 	}
+	for id, taints := range cfg.NodeTaints {
+		if !identifier.MatchString(id) {
+			return errors.New("nodeTaints requires a valid node ID")
+		}
+		local := len(cfg.Nodes) == 0 && !cfg.NodeRegistry.enabled() && id == "local"
+		if !local && !slices.ContainsFunc(cfg.Nodes, func(n core.NodeConfig) bool { return n.ID == id }) {
+			return fmt.Errorf("nodeTaints[%s]: unknown execution node", id)
+		}
+		if err := ValidateNodeTaints(taints); err != nil {
+			return fmt.Errorf("nodeTaints[%s]: %w", id, err)
+		}
+	}
+	if cfg.PlacementP2C && cfg.PlacementProfile != "capacity-v1" {
+		return errors.New("placementP2C requires placementProfile capacity-v1")
+	}
+	if cfg.WriteGuard != nil {
+		if err := cfg.WriteGuard.validate(); err != nil {
+			return fmt.Errorf("writeGuard: %w", err)
+		}
+	}
 	return nil
+}
+
+func validRemoteProfile(node core.NodeConfig, template string, profile imagespec.Profile) bool {
+	return (node.TemplateID == "" || identifier.MatchString(node.TemplateID)) &&
+		(template == "" || node.TemplateID == "" || node.TemplateID == template) &&
+		node.CPUCount >= 1 && node.CPUCount <= 255 && node.MemoryMB >= 128 && node.MemoryMB < 1<<43 && node.DiskSizeMB >= 1 &&
+		(template == "" || node.TemplateID != template || (node.CPUCount == profile.CPUCount && node.MemoryMB == profile.MemoryMB && node.DiskSizeMB == profile.DiskSizeMB)) &&
+		node.MaxInstances >= 1 && node.PortMin >= 1024 && node.PortMax <= 65535 && node.PortMax >= node.PortMin
 }
 
 // NormalizeConfigFields applies controller defaults and validates configuration
@@ -35,9 +64,16 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	if _, err := managementjson.Allowance(cfg.ManagementBodyTimeoutSeconds); err != nil {
 		return cfg, err
 	}
-	if err := validateConfiguredLabels(cfg); err != nil {
+	if err := validateSchedulingConfig(cfg); err != nil {
 		return cfg, err
 	}
+	if err := cfg.NodeRegistry.validate(&cfg); err != nil {
+		return cfg, err
+	}
+	if err := cfg.EventSink.validate(); err != nil {
+		return cfg, err
+	}
+	remote := len(cfg.Nodes) != 0 || cfg.NodeRegistry.enabled()
 	if cfg.NodeFailover != nil && cfg.CheckpointStore == nil && (cfg.NodeFailover.Observer == nil || cfg.NodeFailover.Relocator == nil) {
 		return cfg, errors.New("nodeFailover requires a shared checkpointStore")
 	}
@@ -50,7 +86,7 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	if cfg.AutoPauseRetentionSeconds < 0 {
 		return cfg, errors.New("autoPauseRetentionSeconds must not be negative")
 	}
-	if len(cfg.Nodes) != 0 && cfg.AutoPauseRetentionSeconds != 0 {
+	if remote && cfg.AutoPauseRetentionSeconds != 0 {
 		return cfg, errors.New("configure autoPauseRetentionSeconds on each remote execution node")
 	}
 	if cfg.MaxConcurrentTCPTunnels < 0 {
@@ -59,10 +95,10 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	if cfg.MaxConcurrentGuestRequests < 0 {
 		return cfg, errors.New("maxConcurrentGuestRequests must not be negative")
 	}
-	if len(cfg.Nodes) != 0 && cfg.MaxConcurrentGuestRequests != 0 {
+	if remote && cfg.MaxConcurrentGuestRequests != 0 {
 		return cfg, errors.New("configure maxConcurrentGuestRequests on each remote execution node")
 	}
-	if len(cfg.Nodes) != 0 && cfg.EgressBroker != nil {
+	if remote && cfg.EgressBroker != nil {
 		return cfg, errors.New("configure egressBroker on each remote execution node")
 	}
 	if cfg.EgressBroker != nil {
@@ -72,7 +108,7 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	}
 	if cfg.TemplateBuild != nil {
 		liveSlots := 0
-		if len(cfg.Nodes) == 0 {
+		if !remote {
 			liveSlots = cfg.MaxInstances
 		}
 		build, err := templatebuild.NormalizeConfigFieldsForWorker(*cfg.TemplateBuild, liveSlots)
@@ -95,7 +131,7 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	if cfg.TLS == nil && (ip == nil || !ip.IsLoopback()) {
 		return cfg, errors.New("plaintext listener must bind loopback")
 	}
-	if len(cfg.Nodes) != 0 && len(cfg.Worker.Templates) != 0 {
+	if remote && len(cfg.Worker.Templates) != 0 {
 		return cfg, errors.New("configure worker.templates on each remote execution node")
 	}
 	if err := worker.ValidateTemplatesFields(cfg.Worker, false); err != nil {
@@ -121,13 +157,13 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 				return cfg, errors.New("default templateId must appear in worker.templates")
 			}
 		}
-	} else if len(cfg.Nodes) == 0 && len(cfg.Worker.Templates) == 0 {
+	} else if !remote && len(cfg.Worker.Templates) == 0 {
 		return cfg, errors.New("invalid configured templateId")
 	}
 	if cfg.DefaultTimeoutSeconds < 1 || cfg.MaxTimeoutSeconds < cfg.DefaultTimeoutSeconds || cfg.MaxTimeoutSeconds > 86400 {
 		return cfg, errors.New("invalid timeout limits")
 	}
-	if len(cfg.Nodes) != 0 && len(cfg.HTTPPorts) != 0 {
+	if remote && len(cfg.HTTPPorts) != 0 {
 		return cfg, errors.New("HTTP port declarations belong to each remote node configuration")
 	}
 	if len(cfg.HTTPPorts) != 0 {
@@ -152,7 +188,7 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	if err != nil {
 		return cfg, err
 	}
-	if len(cfg.Nodes) == 0 {
+	if !remote {
 		for _, port := range cfg.PublicAppPorts {
 			if _, ok := slices.BinarySearch(cfg.HTTPPorts, port); !ok {
 				return cfg, errors.New("publicAppPorts must be declared in httpPorts")
@@ -162,7 +198,7 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	if cfg.PlacementProfile == "capacity-v1" && (len(cfg.HTTPPorts) > nodeagent.PlacementMaxHTTPPorts || len(cfg.StorageBindings) > nodeagent.PlacementMaxStorageBindings) {
 		return cfg, errors.New("capacity-v1 exceeds supported HTTP declaration or storage binding bounds")
 	}
-	if cfg.MaxInstances < 1 || (len(cfg.Nodes) == 0 && (cfg.PortMin < 1024 || cfg.PortMax > 65535 || cfg.PortMax < cfg.PortMin)) {
+	if cfg.MaxInstances < 1 || (!remote && (cfg.PortMin < 1024 || cfg.PortMax > 65535 || cfg.PortMax < cfg.PortMin)) {
 		return cfg, errors.New("invalid instance or port limits")
 	}
 	if cfg.Worker.CPUCount < 1 || cfg.Worker.CPUCount > 255 || cfg.Worker.MemoryMB < 128 || cfg.Worker.MemoryMB >= 1<<43 || cfg.Worker.DiskSizeMB < 1 || cfg.Worker.OperationTimeoutSeconds < 1 || cfg.Worker.OperationTimeoutSeconds > 3600 {
@@ -189,13 +225,9 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	if cfg.TLS != nil && cfg.ControllerIdentity == "" {
 		return cfg, errors.New("TLS requires controllerIdentity")
 	}
+	profile := imagespec.Profile{CPUCount: cfg.Worker.CPUCount, MemoryMB: cfg.Worker.MemoryMB, DiskSizeMB: cfg.Worker.DiskSizeMB}
 	for _, node := range cfg.Nodes {
-		if !identifier.MatchString(node.ID) || node.ID == cfg.ControllerIdentity || node.Address == "" ||
-			(node.TemplateID != "" && !identifier.MatchString(node.TemplateID)) ||
-			(cfg.TemplateID != "" && node.TemplateID != "" && node.TemplateID != cfg.TemplateID) ||
-			node.CPUCount < 1 || node.CPUCount > 255 || node.MemoryMB < 128 || node.MemoryMB >= 1<<43 || node.DiskSizeMB < 1 ||
-			(cfg.TemplateID != "" && node.TemplateID == cfg.TemplateID && (node.CPUCount != cfg.Worker.CPUCount || node.MemoryMB != cfg.Worker.MemoryMB || node.DiskSizeMB != cfg.Worker.DiskSizeMB)) ||
-			node.MaxInstances < 1 || node.PortMin < 1024 || node.PortMax > 65535 || node.PortMax < node.PortMin {
+		if !identifier.MatchString(node.ID) || node.ID == cfg.ControllerIdentity || node.Address == "" || !validRemoteProfile(node, cfg.TemplateID, profile) {
 			return cfg, errors.New("configured nodes must have distinct identities, HTTPS endpoints and the configured template geometry")
 		}
 	}
@@ -222,7 +254,7 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 		if bindings[binding.ID] {
 			return cfg, errors.New("duplicate storage binding ID")
 		}
-		if len(cfg.Nodes) == 0 {
+		if !remote {
 			if err := worker.ValidateStorage(binding.Storage); err != nil {
 				return cfg, fmt.Errorf("storage binding: %w", err)
 			}

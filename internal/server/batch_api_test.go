@@ -15,7 +15,9 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 )
 
@@ -324,6 +326,123 @@ func TestBatchConcurrency(t *testing.T) {
 				t.Fatalf("unexpected result at index %d: %+v", i, result)
 			}
 		}
+	})
+}
+
+func TestBatchRoute(t *testing.T) {
+	cfg, engine := newJournalHTTPNode(t, "base", 5)
+	cfg.MaxInstances, cfg.PortMin, cfg.PortMax = 3, 14000, 14003
+	f := newJournalHTTPFixture(t, cfg, engine, false, httptest.NewServer)
+	post := func(key, body string, want int) string {
+		t.Helper()
+		resp, data := doE2BReq(t, f.server, key, "POST", batchTestPath, body)
+		if resp.StatusCode != want || resp.Header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("batch: %d, want %d and no-store: %s", resp.StatusCode, want, data)
+		}
+		return string(data)
+	}
+	post("", batchCreates(1), 401)
+	post("wrong", batchCreates(1), 401)
+	post(f.key, batchCreates(65), 400)
+	post(f.key, `{"items":[{"op":"create","templateID":"base","unknown":true}]}`, 400)
+
+	create := func() string {
+		return f.request(f.public, "POST", "/v2/sandboxes", `{}`, nil, 201)["sandboxID"].(string)
+	}
+	source, remove := create(), create()
+	path := "/v2/sandboxes/" + source + "/checkpoints/"
+	f.request(f.public, "POST", path+"step", `{"step":"s1"}`, nil, 201)
+	got := post(f.key, fmt.Sprintf(`{"items":[
+		{"op":"create","templateID":"base","timeoutSeconds":47,"metadata":{"run":"a"}},
+		{"op":"rewind","sandboxID":%q,"step":"s1"},
+		{"op":"delete","sandboxID":%q}
+	]}`, source, remove), 200)
+	var response batchResponse
+	if json.Unmarshal([]byte(got), &response) != nil || response.Succeeded != 3 || len(response.Results) != 3 {
+		t.Fatalf("batch failed: %s", got)
+	}
+	created, err := f.app.owned(t.Context(), response.Results[0].SandboxID)
+	if err != nil || created.Metadata["run"] != "a" || created.ExpiresAt.Sub(created.CreatedAt) != 47*time.Second || created.AccessToken == "" {
+		t.Fatalf("batch creation lost its options or identity: %v", err)
+	}
+	rewindAPITestJSON(t, got, fmt.Sprintf(`{"results":[
+		{"index":0,"op":"create","status":201,"sandboxID":%q,"envdPort":%d,"templateID":"base","accessToken":%q},
+		{"index":1,"op":"rewind","status":200,"sandboxID":%q,"step":"s1","generation":1},
+		{"index":2,"op":"delete","status":204,"sandboxID":%q}
+	],"succeeded":3,"failed":0}`, created.ID, core.EnvdPort, created.AccessToken, source, remove))
+	f.request(f.public, "GET", "/sandboxes/"+remove, "", nil, 404)
+	if list := f.request(f.public, "GET", path+"steps", "", nil, 200); list["generation"] != float64(1) {
+		t.Fatalf("batch rewind not reflected in single-item API: %v", list)
+	}
+
+	got = post(f.key, fmt.Sprintf(`{"items":[
+		{"op":"create","templateID":"base","timeoutSeconds":601},
+		{"op":"rewind","sandboxID":%q,"step":"missing"},
+		{"op":"delete","sandboxID":%q},
+		{"op":"delete","sandboxID":%q}
+	]}`, source, remove, created.ID), 200)
+	rewindAPITestJSON(t, got, fmt.Sprintf(`{"results":[
+		{"index":0,"op":"create","status":400,"error":"timeout outside configured limits"},
+		{"index":1,"op":"rewind","status":404,"error":"step or sandbox not found"},
+		{"index":2,"op":"delete","status":404,"error":"step or sandbox not found"},
+		{"index":3,"op":"delete","status":204,"sandboxID":%q}
+	],"succeeded":1,"failed":3}`, created.ID))
+}
+
+func TestBatchRouteCreatePolicy(t *testing.T) {
+	check := func(t *testing.T, s *Server, apiKey string) {
+		post := func(key, body string) batchResponse {
+			t.Helper()
+			r := batchPost(body)
+			r.Header.Set("X-API-KEY", apiKey)
+			r.Header.Set("Idempotency-Key", key)
+			w := &createDeadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+			s.ServeHTTP(w, r)
+			var response batchResponse
+			if err := json.Unmarshal([]byte(batchBody(t, w.ResponseRecorder, 200)), &response); err != nil || len(response.Results) != 2 {
+				t.Fatalf("batch: %v %s", err, w.Body)
+			}
+			return response
+		}
+		const two = `{"items":[{"op":"create","templateID":"test"},{"op":"create","templateID":"test"}]}`
+		if bad := post(strings.Repeat("a", 129), two); bad.Results[0].Status != 400 || bad.Results[1].Status != 400 {
+			t.Fatal("invalid idempotency key accepted")
+		}
+		key := strings.Repeat("k", 128)
+		first := post(key, two)
+		if first.Succeeded != 2 || first.Results[0].SandboxID == first.Results[1].SandboxID || !reflect.DeepEqual(first, post(key, two)) {
+			t.Fatal("identical items must create separately and replay by index")
+		}
+		changed := post(key, strings.Replace(two, `"test"`, `"test","timeoutSeconds":45`, 1))
+		if changed.Results[0].Status != 409 || changed.Results[1] != first.Results[1] {
+			t.Fatal("a changed create must conflict without affecting the other replay")
+		}
+
+		for range 2 {
+			release, err := s.writeGuard.Acquire(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release(-1, nil)
+		}
+		blocked := post("limited", fmt.Sprintf(`{"items":[{"op":"create","templateID":"test"},{"op":"delete","sandboxID":%q}]}`, first.Results[0].SandboxID))
+		if blocked.Results[0].Status != 503 || blocked.Results[0].Error != "controller write concurrency limit reached" || blocked.Results[1].Status != 204 {
+			t.Fatal("batch did not apply single-item write admission")
+		}
+	}
+	guard := WriteGuardConfig{MaxConcurrentWrites: 2}
+	t.Run("memory", func(t *testing.T) {
+		s, _ := keyedCreateServer(t)
+		s.writeGuard = staticAdmission{newTestWriteGuard(t, guard)}
+		s.handler = s.routes()
+		check(t, s, "test-key")
+	})
+	t.Run("postgres", func(t *testing.T) {
+		f := newControllerHTTPFixtureConfigured(t, nil, 1, 3, func(c *Config) { c.WriteGuard = &guard })
+		f.engines[0].mu.Lock()
+		f.engines[0].allowEmptyEnv = true
+		f.engines[0].mu.Unlock()
+		check(t, f.app, f.key)
 	})
 }
 
