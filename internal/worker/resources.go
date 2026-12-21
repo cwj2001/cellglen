@@ -24,11 +24,15 @@ import (
 type MemoryPolicy string
 
 const (
-	Guaranteed                  MemoryPolicy = "guaranteed"
-	MeasuredHeadroom            MemoryPolicy = "measured-headroom"
-	systemReserveBytes          int64        = 4 << 30
-	defaultStartupTargetSojourn              = 200 * time.Millisecond
-	defaultStartupMaxSojourn                 = 500 * time.Millisecond
+	Guaranteed         MemoryPolicy = "guaranteed"
+	MeasuredHeadroom   MemoryPolicy = "measured-headroom"
+	systemReserveBytes int64        = 4 << 30
+
+	// A Firecracker wave takes about 450–550 ms under load. Buffer bursts
+	// across several waves, but shed new arrivals once the oldest wait hits the target.
+	defaultStartupTargetSojourn = 2 * time.Second
+	defaultStartupMaxSojourn    = 6 * time.Second
+	defaultStartupQueueWaves    = 8
 )
 
 const (
@@ -67,8 +71,8 @@ type StartupOverflowConfig struct {
 	MaxWaitSeconds int    `json:"maxWaitSeconds"`
 }
 
-// MaxSojourn is the wait limit after normalization. Explicit policies always
-// normalize to whole seconds; only the automatic queue has a subsecond limit.
+// MaxSojourn is the wait limit after normalization. Only the automatic queue
+// keeps MaxWaitSeconds at zero to select the default limit and sojourn target.
 func (p StartupOverflowConfig) MaxSojourn() time.Duration {
 	if p.MaxWaitSeconds == 0 && p.Mode == "queue" {
 		return defaultStartupMaxSojourn
@@ -600,7 +604,10 @@ func openNodeResources(c NodeResourceConfig, reader resourceReader, cadence time
 		}
 	}
 	if n.cfg.StartupOverflow == nil {
-		n.cfg.StartupOverflow = &StartupOverflowConfig{Mode: "queue", MaxQueued: min(10000, n.MaxConcurrentStarts())}
+		n.cfg.StartupOverflow = &StartupOverflowConfig{
+			Mode:      "queue",
+			MaxQueued: min(10000, defaultStartupQueueWaves*n.MaxConcurrentStarts()),
+		}
 	}
 	n.readDB, err = OpenSQLiteWALReader(u)
 	if err != nil {
