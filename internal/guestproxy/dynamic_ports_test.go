@@ -4,7 +4,10 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -143,6 +146,145 @@ func TestScopedPortTokenFileSeparation(t *testing.T) {
 		if VerifySignedFile("key", auth, now) {
 			t.Errorf("port token authorized a file %s", op)
 		}
+	}
+}
+
+func TestDynamicApplicationPortSelectionAndLiveAccess(t *testing.T) {
+	const id, key, port = "Sb-1", "current-sandbox-token", 49100
+	portText := strconv.Itoa(port)
+	i := core.Instance{
+		ID: id, AccessToken: key,
+		Ports:    []core.PortMapping{{GuestPort: port}, {GuestPort: port + 1}, {GuestPort: core.EnvdPort}},
+		Metadata: map[string]string{HTTPPortsMetadata: `[49100,49100]`},
+	}
+	expires := time.Now().Add(time.Hour)
+	mint := func(id string, port int, at time.Time) string {
+		t.Helper()
+		token, err := MintScopedPortToken(key, id, port, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token
+	}
+	scoped := mint(id, port, expires)
+	for _, mode := range []string{"http headers", "https host", "websocket host"} {
+		t.Run(mode, func(t *testing.T) {
+			for _, token := range []string{key, scoped} {
+				host := portText + "-" + id + ".apps.example"
+				var r *http.Request
+				switch mode {
+				case "http headers":
+					r = httptest.NewRequest(http.MethodGet, "http://gateway.example/app", nil)
+					r.Header.Set("E2b-Sandbox-Id", id)
+					r.Header.Set("E2b-Sandbox-Port", portText)
+				case "https host":
+					r = httptest.NewRequest(http.MethodGet, "https://"+host+"/app", nil)
+				case "websocket host":
+					r = handshakeRequest()
+					r.Host = host
+					r.Header.Del("E2b-Sandbox-Id")
+					r.Header.Del("E2b-Sandbox-Port")
+					r.Header.Set("Origin", "https://"+host)
+				}
+				r.Header.Set("X-Access-Token", token)
+				v, problem := InspectValidatedWithOptions(r, "/app", InspectOptions{SandboxDomain: "apps.example"})
+				selected := v.Request()
+				if problem != nil || selected.ID != id || selected.GuestPort != port || selected.Token != token || selected.PublicApp ||
+					selected.WebSocket != (mode == "websocket host") {
+					t.Fatalf("wrong app selection: %+v, %v", selected, problem)
+				}
+				if problem := selected.CheckAccess(&i, nil); problem != nil {
+					t.Fatalf("live mapped app rejected: %v", problem)
+				}
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name, id, token string
+		port, status    int
+	}{
+		{"wrong execution", "Sb-2", scoped, port, 401},
+		{"wrong token claim ID", id, mint("sb-1", port, expires), port, 401},
+		{"wrong token claim port", id, scoped, port + 1, 401},
+		{"expired", id, mint(id, port, time.Unix(1, 0)), port, 401},
+		{"reserved envd", id, scoped, core.EnvdPort, 401},
+		{"mapped but undeclared", id, key, port + 1, 403},
+		{"unmapped token grant", id, mint(id, port+2, expires), port + 2, 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := request(http.MethodGet, "/health")
+			r.Header.Set("E2b-Sandbox-Id", tc.id)
+			r.Header.Set("E2b-Sandbox-Port", strconv.Itoa(tc.port))
+			r.Header.Set("X-Access-Token", tc.token)
+			selected, problem := Inspect(r, "/health")
+			if problem != nil {
+				t.Fatalf("authentication attempted before live inspection: %v", problem)
+			}
+			if problem := selected.CheckAccess(&i, nil); problem == nil || problem.Status != tc.status {
+				t.Fatalf("wanted %d, got %v", tc.status, problem)
+			}
+		})
+	}
+
+	tcp := tcpTestRequest()
+	tcp.Header.Set("E2b-Sandbox-Id", id)
+	tcp.Header.Set("E2b-Sandbox-Port", portText)
+	i.Metadata[TCPPortsMetadata] = id + ":[" + portText + "]"
+	for _, tc := range []struct {
+		token  string
+		status int
+	}{{key, 0}, {scoped, 401}} {
+		tcp.Header.Set("X-Access-Token", tc.token)
+		v, problem := InspectTCPTunnel(tcp, "")
+		if problem != nil {
+			t.Fatal(problem)
+		}
+		selected := v.Request()
+		if problem := selected.CheckAccess(&i, nil); tc.status == 0 && problem != nil || tc.status != 0 && (problem == nil || problem.Status != tc.status) {
+			t.Fatalf("TCP grant ignored credential scope: %v", problem)
+		}
+	}
+	i.AccessToken = "replacement"
+	selected := TargetSelection(t.Context(), id, scoped, port)
+	if problem := selected.CheckAccess(&i, nil); problem == nil || problem.Status != 401 {
+		t.Fatalf("old scoped credential survived rotation: %v", problem)
+	}
+}
+
+func TestDynamicPortDeclarationsCannotWidenLiveAccess(t *testing.T) {
+	i := core.Instance{
+		ID: "sbx-owned", AccessToken: "current-token",
+		Ports:    []core.PortMapping{{GuestPort: 8080, HostPort: 59000}, {GuestPort: core.EnvdPort, HostPort: 59001}},
+		Metadata: make(map[string]string),
+	}
+	r := request(http.MethodGet, "/")
+	r.Header.Set("E2b-Sandbox-Port", "8080")
+	r.Header.Del("X-Access-Token")
+	public := []int{8080}
+	selected, problem := InspectWithOptions(r, "/", InspectOptions{PublicAppPorts: public})
+	if problem != nil || !selected.PublicApp || selected.CheckAccess(&i, public) != nil {
+		t.Fatalf("legacy public app denied without declaration: %+v, %v", selected, problem)
+	}
+	if problem := selected.CheckAccess(&i, nil); problem == nil || problem.Status != 401 {
+		t.Fatalf("ingress public policy replaced the node's public opt-in: %v", problem)
+	}
+	for _, raw := range []string{"", "null", `{"8080":true}`, "[]", "[8081]", "[8080,8081]", "[8080,49983]", "[8080,0]", "[8080,65536]", "[8080,null]"} {
+		i.Metadata[HTTPPortsMetadata] = raw
+		if problem := selected.CheckAccess(&i, public); problem == nil || problem.Status != 403 {
+			t.Errorf("declaration %q granted app access: %v", raw, problem)
+		}
+	}
+	i.Metadata[HTTPPortsMetadata] = "[8080]"
+	if problem := selected.CheckAccess(&i, public); problem != nil {
+		t.Fatalf("valid mapped public declaration denied: %v", problem)
+	}
+	r.Header.Set("X-Access-Token", "v2_bad")
+	selected, problem = InspectWithOptions(r, "/", InspectOptions{PublicAppPorts: public})
+	if problem != nil || selected.PublicApp {
+		t.Fatalf("supplied token fell back to public access: %+v, %v", selected, problem)
+	}
+	if problem := selected.CheckAccess(&i, public); problem == nil || problem.Status != 401 {
+		t.Fatalf("bogus scoped token granted public access: %v", problem)
 	}
 }
 

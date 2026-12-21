@@ -26,23 +26,45 @@ const MiB = int64(1 << 20)
 // Manifest is the complete supported restore artifact and machine identity.
 // Missing fields (including pre-v2 manifests) are refused, never inferred.
 type Manifest struct {
-	Schema              string `json:"schema"`
-	VCPUs               int    `json:"vcpus"`
-	MemMiB              int    `json:"memMiB"`
-	DiskSizeMB          int    `json:"diskSizeMB"`
-	DrivePath           string `json:"drivePath"`
-	VolumeSlots         int    `json:"volumeSlots,omitempty"`
-	Vsock               bool   `json:"vsock,omitempty"` // CID 3, no network interface in the snapshot.
-	FirecrackerSHA256   string `json:"firecrackerSHA256"`
-	KernelSHA256        string `json:"kernelSHA256"`
-	EnvdSHA256          string `json:"envdSHA256"`
-	RootfsSHA256        string `json:"rootfsSHA256"`
-	RootfsBytes         int64  `json:"rootfsBytes"`
-	BaseImageSHA256     string `json:"baseImageSHA256,omitempty"`
-	SnapshotMemSHA256   string `json:"snapshotMemSHA256"`
-	SnapshotMemBytes    int64  `json:"snapshotMemBytes"`
-	SnapshotStateSHA256 string `json:"snapshotStateSHA256"`
-	SnapshotStateBytes  int64  `json:"snapshotStateBytes"`
+	Schema              string             `json:"schema"`
+	VCPUs               int                `json:"vcpus"`
+	MemMiB              int                `json:"memMiB"`
+	DiskSizeMB          int                `json:"diskSizeMB"`
+	DrivePath           string             `json:"drivePath"`
+	VolumeSlots         int                `json:"volumeSlots,omitempty"`
+	Vsock               bool               `json:"vsock,omitempty"` // CID 3, no network interface in the snapshot.
+	FirecrackerSHA256   string             `json:"firecrackerSHA256"`
+	KernelSHA256        string             `json:"kernelSHA256"`
+	EnvdSHA256          string             `json:"envdSHA256"`
+	RootfsSHA256        string             `json:"rootfsSHA256"`
+	RootfsBytes         int64              `json:"rootfsBytes"`
+	BaseImageSHA256     string             `json:"baseImageSHA256,omitempty"`
+	SnapshotMemSHA256   string             `json:"snapshotMemSHA256"`
+	SnapshotMemBytes    int64              `json:"snapshotMemBytes"`
+	SnapshotStateSHA256 string             `json:"snapshotStateSHA256"`
+	SnapshotStateBytes  int64              `json:"snapshotStateBytes"`
+	LifecycleHooks      LifecycleHooksJSON `json:"lifecycleHooks,omitempty"`
+}
+
+// LifecycleHooksJSON preserves the optional guest policy as part of the pinned
+// template identity. Unlike json.RawMessage it keeps Manifest comparable for
+// cache verification. The worker validates both commands before capture.
+type LifecycleHooksJSON string
+
+func (h *LifecycleHooksJSON) UnmarshalJSON(b []byte) error {
+	if len(b) == 0 || b[0] != '{' {
+		return errors.New("lifecycleHooks must be an object")
+	}
+	// Use the same compact, escaped representation as Manifest.Identity.
+	data, err := json.Marshal(json.RawMessage(b))
+	if err == nil {
+		*h = LifecycleHooksJSON(data)
+	}
+	return err
+}
+
+func (h LifecycleHooksJSON) MarshalJSON() ([]byte, error) {
+	return []byte(h), nil
 }
 
 func (m Manifest) Validate() error {

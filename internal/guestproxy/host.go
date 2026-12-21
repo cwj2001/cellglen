@@ -4,10 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/netip"
-	"slices"
 	"strings"
-
-	"github.com/cwj2001/cellglen/internal/core"
 )
 
 // NormalizeSandboxDomain accepts a DNS suffix, never a URL or an IP address.
@@ -66,15 +63,9 @@ func HasHostSelection(r *http.Request, domain string) bool {
 
 // NormalizePublicAppPorts takes an immutable copy of the operator opt-in.
 func NormalizePublicAppPorts(ports []int) ([]int, error) {
-	if len(ports) == 0 {
-		return nil, nil
+	normalized, err := NormalizeSandboxHTTPPorts(ports, len(ports))
+	if err != nil || len(normalized) != len(ports) {
+		return nil, errors.New("publicAppPorts must contain distinct application ports in 1..65535, excluding envd")
 	}
-	ports = slices.Clone(ports)
-	slices.Sort(ports)
-	for i, port := range ports {
-		if port < 1 || port > 65535 || port == core.EnvdPort || i > 0 && port == ports[i-1] {
-			return nil, errors.New("publicAppPorts must contain distinct application ports in 1..65535, excluding envd")
-		}
-	}
-	return ports, nil
+	return normalized, nil
 }

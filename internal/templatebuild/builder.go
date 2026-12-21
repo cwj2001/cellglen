@@ -139,6 +139,10 @@ func downBuildNetwork(ctx context.Context, helper string, entry firecracker.List
 }
 
 func (b *FirecrackerBuilder) Build(ctx context.Context, req BuildRequest, logf func(string)) (BuildArtifact, error) {
+	o, err := buildOptions(req)
+	if err != nil {
+		return BuildArtifact{}, err
+	}
 	var slot int
 	select {
 	case slot = <-b.slots:
@@ -153,7 +157,6 @@ func (b *FirecrackerBuilder) Build(ctx context.Context, req BuildRequest, logf f
 	stdout, stderr := lineWriter{logf: logf}, lineWriter{logf: logf}
 	defer stdout.flush()
 	defer stderr.flush()
-	o := buildOptions(req)
 	o.Helper, o.Envd, o.Source = cfg.Helper, cfg.Envd, cfg.Source
 	o.ContainerRuntime, o.Slot, o.Group = cfg.ContainerRuntime, slot, cfg.Group
 	o.VolumeSlots, o.Balloon, o.Vsock = cfg.VolumeSlots, cfg.Balloon, cfg.Vsock
@@ -209,13 +212,44 @@ func (b *FirecrackerBuilder) withBaseImage(ctx context.Context, req BuildRequest
 	return artifact, nil
 }
 
-func buildOptions(req BuildRequest) fctemplate.BuildOptions {
+func buildOptions(req BuildRequest) (fctemplate.BuildOptions, error) {
 	spec := req.Spec
-	return fctemplate.BuildOptions{
+	o := fctemplate.BuildOptions{
 		Out: req.OutDir, BaseImage: spec.BaseImage, DockerfileContent: spec.Dockerfile,
 		BuildArgs: spec.BuildArgs, StartCmd: spec.StartCmd, ReadyCmd: spec.ReadyCmd,
 		WithS3FS: spec.WithS3FS, VCPUs: spec.CPUCount, Memory: spec.MemoryMB, DiskMiB: spec.DiskSizeMB,
 	}
+	if spec.Preset != fctemplate.BrowserPresetName && (spec.ShmMiB != 0 || len(spec.ChromiumFlags) != 0) {
+		return o, errors.New("shmMiB and chromiumFlags require the browser preset")
+	}
+	if spec.Preset == "" {
+		return o, nil
+	}
+	if o.BaseImage != "" || o.DockerfileContent != "" {
+		return o, errors.New("preset conflicts with baseImage or Dockerfile")
+	}
+	if spec.Preset == fctemplate.BrowserPresetName {
+		p := fctemplate.DefaultBrowserPreset()
+		p.VCPUs = defaultInt(o.VCPUs, p.VCPUs)
+		p.MemoryMiB = defaultInt(o.Memory, p.MemoryMiB)
+		p.DiskMiB = defaultInt(o.DiskMiB, p.DiskMiB)
+		p.ShmMiB = defaultInt(spec.ShmMiB, p.ShmMiB)
+		if len(spec.ChromiumFlags) != 0 {
+			p.ChromiumFlags = spec.ChromiumFlags
+		}
+		o.Browser = &p
+		o.VCPUs, o.Memory, o.DiskMiB = p.VCPUs, p.MemoryMiB, p.DiskMiB
+		return o, nil
+	}
+	p, ok := fctemplate.LookupPreset(spec.Preset)
+	if !ok {
+		return o, errors.New("unknown template preset")
+	}
+	o.BaseImage, o.WithCodeInterpreter = p.BaseImage, p.IncludeCodeInterpreter
+	o.VCPUs = defaultInt(o.VCPUs, 1)
+	o.Memory = defaultInt(o.Memory, p.RecommendedMemoryMiB)
+	o.DiskMiB = defaultInt(o.DiskMiB, p.RecommendedDiskMiB)
+	return o, nil
 }
 
 // lineWriter retains only the first maxBuildLogBytes bytes of a pending line,
@@ -275,7 +309,10 @@ func (b FakeBuilder) Build(ctx context.Context, req BuildRequest, logf func(stri
 	if err := ctx.Err(); err != nil {
 		return BuildArtifact{}, err
 	}
-	o := buildOptions(req)
+	o, err := buildOptions(req)
+	if err != nil {
+		return BuildArtifact{}, err
+	}
 	if err := fctemplate.ValidateBuildOptions(o); err != nil {
 		return BuildArtifact{}, err
 	}
@@ -312,7 +349,7 @@ func (b FakeBuilder) Build(ctx context.Context, req BuildRequest, logf func(stri
 		return BuildArtifact{}, err
 	}
 	_, writeErr := f.WriteString("cellglen fake rootfs\n")
-	err = f.Truncate(int64(req.Spec.DiskSizeMB) * fctemplate.MiB)
+	err = f.Truncate(int64(o.DiskMiB) * fctemplate.MiB)
 	if err := errors.Join(writeErr, err, f.Close()); err != nil {
 		return BuildArtifact{}, err
 	}
@@ -328,8 +365,8 @@ func (b FakeBuilder) Build(ctx context.Context, req BuildRequest, logf func(stri
 		return BuildArtifact{}, err
 	}
 	m := fctemplate.Manifest{
-		Schema: fctemplate.Schema, VCPUs: req.Spec.CPUCount, MemMiB: req.Spec.MemoryMB,
-		DiskSizeMB: req.Spec.DiskSizeMB, DrivePath: firecracker.JailDisk,
+		Schema: fctemplate.Schema, VCPUs: o.VCPUs, MemMiB: o.Memory,
+		DiskSizeMB: o.DiskMiB, DrivePath: firecracker.JailDisk,
 		FirecrackerSHA256: fakePin(b.FirecrackerSHA256, "1"),
 		KernelSHA256:      fakePin(b.KernelSHA256, "2"),
 		EnvdSHA256:        fakePin(b.EnvdSHA256, "3"),
@@ -348,7 +385,7 @@ func (b FakeBuilder) Build(ctx context.Context, req BuildRequest, logf func(stri
 	if err := os.WriteFile(filepath.Join(req.OutDir, "template.json"), data, 0600); err != nil {
 		return BuildArtifact{}, err
 	}
-	logf(fmt.Sprintf("fake: template artifacts ready (%d MiB disk)", req.Spec.DiskSizeMB))
+	logf(fmt.Sprintf("fake: template artifacts ready (%d MiB disk)", o.DiskMiB))
 	return BuildArtifact{Dir: req.OutDir, Manifest: m}, nil
 }
 

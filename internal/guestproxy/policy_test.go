@@ -397,6 +397,44 @@ func TestValidatedOutboundRejectsUnboundOrForgedRequests(t *testing.T) {
 	reject(&b)
 }
 
+func TestInspectEnvdExecAndReconnectablePTYRoutes(t *testing.T) {
+	for pathname, allowed := range map[string]string{
+		"/exec":       "POST",
+		"/pty":        "GET POST DELETE",
+		"/pty/attach": "GET",
+		"/pty/input":  "POST",
+		"/pty/resize": "POST",
+		"/pty/close":  "",
+		"/exec/raw":   "",
+		"/freeze":     "",
+		"/init":       "",
+	} {
+		for _, method := range []string{"GET", "POST", "DELETE", "PUT", "HEAD", "PATCH", "OPTIONS"} {
+			t.Run(method+pathname, func(t *testing.T) {
+				r := request(method, pathname)
+				r.URL.RawQuery = "shell_id=shell-123"
+				req, problem := InspectWithOptions(r, pathname, InspectOptions{AllowPublicAppHeader: true})
+				if !strings.Contains(allowed, method) {
+					if problem == nil || problem.Status != http.StatusForbidden {
+						t.Fatalf("unauthorized route: %+v, %v", req, problem)
+					}
+					return
+				}
+				if problem != nil || req.Path != pathname || r.URL.RawQuery != "shell_id=shell-123" {
+					t.Fatalf("authenticated request not preserved: %+v, %v", req, problem)
+				}
+				r.Header.Del("X-Access-Token")
+				r.Header.Set("X-CellGlen-Public-App", "1")
+				r.URL.RawQuery += "&path=f&signature=v1_example"
+				if _, problem := InspectWithOptions(r, pathname, InspectOptions{AllowPublicAppHeader: true}); problem == nil ||
+					problem.Status != http.StatusUnauthorized {
+					t.Fatalf("public relay marker or file signature exposed a control route: %v", problem)
+				}
+			})
+		}
+	}
+}
+
 func TestInspectWorkspaceCheckpointRoutes(t *testing.T) {
 	allow := []struct {
 		method string

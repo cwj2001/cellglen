@@ -99,7 +99,8 @@ func ParseSignedFileQuery(method, rawQuery string, now time.Time) (SignedFileAut
 		return SignedFileAuth{}, invalidCredentials()
 	}
 	q, err := url.ParseQuery(rawQuery)
-	if err != nil || len(q["path"]) != 1 || len(q["signature"]) != 1 || len(q["username"]) > 1 || len(q["signature_expiration"]) > 1 {
+	// A file signature grants one file, never an archive's directory tree.
+	if err != nil || q.Has("extract") || len(q["path"]) != 1 || len(q["signature"]) != 1 || len(q["username"]) > 1 || len(q["signature_expiration"]) > 1 {
 		return SignedFileAuth{}, invalidCredentials()
 	}
 	auth.Path, auth.Username = q.Get("path"), q.Get("username")

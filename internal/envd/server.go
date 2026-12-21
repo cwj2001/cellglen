@@ -65,6 +65,7 @@ type Config struct {
 	NetworkIPRunner      func(context.Context, ...string) error
 
 	WorkspaceCheckpointRoot string // Defaults to /workspace.
+	TarExtractLimits        TarExtractLimits
 }
 
 // Server serves all guest REST and ConnectRPC endpoints.
@@ -78,6 +79,7 @@ type Server struct {
 	storageClaimed atomic.Bool
 	initLock       *ctxLock
 	tokens         tokenStore
+	restoreHook    atomic.Pointer[restoreHook]
 
 	defaultsMu    sync.RWMutex
 	defUser       string
@@ -90,6 +92,7 @@ type Server struct {
 	cgroups  *cgroupManager
 	metrics  *metricsCollector
 	procs    *processManager
+	shells   *PTYSessionStore
 	watchers *watcherRegistry
 
 	checkpointsMu sync.Mutex
@@ -196,6 +199,7 @@ func NewServer(cfg Config) *Server {
 		cgroups:              cg,
 		metrics:              mc,
 		procs:                newProcessManager(cg),
+		shells:               NewPTYSessionStore(PTYSessionStoreConfig{}),
 		watchers:             newWatcherRegistry(),
 		storageDir:           storageDir,
 		hostsPath:            hostsPath,
@@ -240,6 +244,7 @@ func (s *Server) Close() {
 	s.shutdownCancel()
 	s.watchers.closeAll()
 	s.procs.shutdownAll()
+	_ = s.shells.Close()
 }
 
 var errNoListeners = errors.New("at least one listener is required")
@@ -373,6 +378,8 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleNetworkBootstrap(w, r)
+	case "/bootstrap/after-restore-v1":
+		s.stageRestoreHook(w, r)
 	case "/bootstrap/runtime-sync-v1":
 		if r.Method != http.MethodPost {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -427,6 +434,10 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleGetMetrics(w, r)
+	case "/pty", "/pty/attach", "/pty/input", "/pty/resize":
+		s.handlePTY(w, r, p)
+	case "/exec":
+		s.handleExec(w, r)
 	case "/files":
 		switch r.Method {
 		case http.MethodGet:
@@ -760,6 +771,11 @@ func (s *Server) handleRuntimeSync(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Only restores reseed the frozen guest. The original VM thaws without
+	// this step, so it must never run the clone's hook.
+	if hook := s.restoreHook.Load(); hook != nil && len(seed) != 0 {
+		hook.synced.Store(true)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -889,6 +905,12 @@ func (s *Server) handleUnfreeze(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSONError(w, http.StatusInternalServerError, "unfreeze failed")
 		return
+	}
+	if hook := s.restoreHook.Swap(nil); hook != nil && hook.synced.Load() {
+		if err := s.runRestoreHook(r.Context(), hook); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "afterRestore hook failed")
+			return
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

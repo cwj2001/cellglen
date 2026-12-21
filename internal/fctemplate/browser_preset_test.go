@@ -2,6 +2,8 @@ package fctemplate
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -40,7 +42,7 @@ func TestBrowserPresetDockerfile(t *testing.T) {
 	for len(large.Packages) < 512 {
 		large.Packages = append(large.Packages, fmt.Sprintf("p%0127d", len(large.Packages)))
 	}
-	large.ChromiumFlags = slices.Repeat([]string{"--x=" + strings.Repeat("a", 252)}, 32)
+	large.ChromiumFlags = slices.Repeat([]string{"--window-size=8192,8192"}, 32)
 
 	for _, tc := range []struct {
 		name string
@@ -94,6 +96,105 @@ func TestBrowserPresetDockerfile(t *testing.T) {
 	}
 }
 
+func TestPrepareBrowserBuildContext(t *testing.T) {
+	source := "../../scripts/fc-template"
+	stockInit, err := os.ReadFile(filepath.Join(source, "init.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, after, ok := strings.Cut(string(stockInit), "\n"+browserShmMount+"\n")
+	if !ok {
+		t.Fatal("stock recipe no longer has the browser mount point")
+	}
+	p := DefaultBrowserPreset()
+	p.VCPUs, p.MemoryMiB, p.DiskMiB, p.ShmMiB = 3, 3072, 2560, 512
+	p.ChromiumFlags = []string{"--headless=new", "--window-size=1280,720"}
+	work := t.TempDir()
+	envd := filepath.Join(t.TempDir(), "envd")
+	if err := os.WriteFile(envd, []byte("guest envd"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	o := BuildOptions{
+		Source: source, Envd: envd, Browser: &p,
+		VCPUs: 3, Memory: 3072, DiskMiB: 2560, StartCmd: "exec /usr/bin/chromium",
+	}
+	if err := ValidateBuildOptions(o); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareBuildContext(o, work); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(work, "init.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	init := string(data)
+	if !strings.HasPrefix(init, before+"\n") || !strings.HasSuffix(init, "\n"+after) ||
+		strings.Contains(init, "\n"+browserShmMount+"\n") || strings.Count(init, " tmpfs /dev/shm") != 1 {
+		t.Fatalf("browser init did not replace only the stock shm setup:\n%s", init)
+	}
+	for _, want := range []string{
+		"export CELLGLEN_CHROMIUM_FLAGS='--headless=new --window-size=1280,720'",
+		"export CELLGLEN_SHM_MIB=512",
+		"mode=1777,nosuid,nodev,size=${CELLGLEN_SHM_MIB}m tmpfs /dev/shm",
+		`"$CELLGLEN_CHROMIUM_FLAGS" > /etc/chromium.d/zz-cellglen`,
+	} {
+		if !strings.Contains(init, want) {
+			t.Errorf("browser VM init missing %q", want)
+		}
+	}
+	data, err = os.ReadFile(filepath.Join(work, "Dockerfile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"FROM debian:bookworm-slim\n", "chromium chromium-sandbox",
+		"COPY init.sh /init.sh", "chmod 755 /init.sh /usr/local/bin/envd",
+		"COPY platform-application /usr/local/bin/platform-application",
+	} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("browser recipe missing %q", want)
+		}
+	}
+}
+
+func TestBrowserBuildOptionsRejectConflictingInputs(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*BuildOptions)
+	}{
+		{"rootfs", func(o *BuildOptions) { o.Rootfs = "/rootfs.ext4" }},
+		{"image", func(o *BuildOptions) { o.BaseImage = "debian:bookworm-slim" }},
+		{"inline recipe", func(o *BuildOptions) { o.DockerfileContent = "FROM debian:bookworm-slim" }},
+		{"build args", func(o *BuildOptions) { o.BuildArgs = map[string]string{"BASE_IMAGE": "alpine"} }},
+		{"s3fs", func(o *BuildOptions) { o.WithS3FS = true }},
+		{"code interpreter", func(o *BuildOptions) { o.WithCodeInterpreter = true }},
+		{"geometry", func(o *BuildOptions) { o.Memory++ }},
+		{"unsafe flags", func(o *BuildOptions) { o.Browser.ChromiumFlags = []string{"--no-sandbox"} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := DefaultBrowserPreset()
+			o := BuildOptions{Browser: &p, VCPUs: p.VCPUs, Memory: p.MemoryMiB, DiskMiB: p.DiskMiB}
+			tc.mutate(&o)
+			if err := ValidateBuildOptions(o); err == nil {
+				t.Fatal("accepted conflicting browser build options")
+			}
+		})
+	}
+}
+
+func TestPrepareBrowserBuildContextRejectsIncompatibleInit(t *testing.T) {
+	source := t.TempDir()
+	if err := os.WriteFile(filepath.Join(source, "init.sh"), []byte("#!/bin/bash\nexec envd\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := DefaultBrowserPreset()
+	o := BuildOptions{Browser: &p, Source: source}
+	if err := prepareBuildContext(o, t.TempDir()); err == nil || !strings.Contains(err.Error(), "/dev/shm") {
+		t.Fatalf("prepared an init without browser shm sizing: %v", err)
+	}
+}
+
 func TestBrowserPresetReject(t *testing.T) {
 	reject := func(t *testing.T, p BrowserPresetSpec) {
 		t.Helper()
@@ -118,6 +219,7 @@ func TestBrowserPresetReject(t *testing.T) {
 		{"high CPU", func(p *BrowserPresetSpec) { p.VCPUs = 33 }},
 		{"low RAM", func(p *BrowserPresetSpec) { p.MemoryMiB, p.ShmMiB = 2047, 256 }},
 		{"low disk", func(p *BrowserPresetSpec) { p.DiskMiB = 2047 }},
+		{"high disk", func(p *BrowserPresetSpec) { p.DiskMiB = 1<<20 + 1 }},
 		{"low shm", func(p *BrowserPresetSpec) { p.ShmMiB = 255 }},
 		{"high shm", func(p *BrowserPresetSpec) { p.ShmMiB = p.MemoryMiB/2 + 1 }},
 		{"package count", func(p *BrowserPresetSpec) {
@@ -146,7 +248,7 @@ func TestBrowserPresetReject(t *testing.T) {
 		})
 	}
 	for _, pkg := range []string{
-		"", "-option", "Bad", "a_b", "x; rm -rf /", "$(id)", "`id`", "two words", "x\nRUN id", "x\x00", strings.Repeat("a", 129),
+		"", "-option", "chromium-", "Bad", "a_b", "x; rm -rf /", "$(id)", "`id`", "two words", "x\nRUN id", "x\x00", strings.Repeat("a", 129),
 	} {
 		t.Run("package/"+pkg, func(t *testing.T) {
 			p := DefaultBrowserPreset()
@@ -169,6 +271,7 @@ func TestBrowserPresetReject(t *testing.T) {
 		"--remote-allow-origins", "--disable-web-security", "--allow-running-insecure-content", "--user-data-dir",
 		"--load-extension", "--disable-extensions-except", "--gpu-launcher", "--renderer-cmd-prefix",
 		"--utility-cmd-prefix", "--browser-subprocess-path", "--js-flags",
+		"--ignore-certificate-errors", "--disable-seccomp-filter-sandbox", "--disable-features", "--no-zygote",
 	} {
 		for _, flag := range []string{name, name + "=value"} {
 			t.Run("unsafe/"+flag, func(t *testing.T) {

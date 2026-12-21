@@ -67,6 +67,123 @@ func TestWebSocketHandshakePolicy(t *testing.T) {
 	}
 }
 
+func TestWebSocketUpgradeOriginPolicy(t *testing.T) {
+	const host = "8080-sbx-owned.apps.example"
+	const same = "https://" + host
+	for _, tc := range []struct {
+		name              string
+		h                 http.Header
+		allow             []string
+		defaultOK, wantOK bool
+	}{
+		{name: "absent", defaultOK: true, wantOK: true},
+		{name: "same", h: http.Header{"Origin": {same}}, defaultOK: true, wantOK: true},
+		{name: "same default listener", h: http.Header{"Origin": {same + ":443"}}, defaultOK: true, wantOK: true},
+		{name: "mismatched", h: http.Header{"Origin": {"https://evil.example"}}},
+		{name: "wrong listener", h: http.Header{"Origin": {same + ":8443"}}},
+		{name: "duplicate", h: http.Header{"Origin": {same, same}}},
+		{name: "combined", h: http.Header{"Origin": {same + ", " + same}}},
+		{name: "noncanonical duplicate", h: http.Header{"Origin": {same}, "origin": {"https://evil.example"}}},
+		{name: "empty", h: http.Header{"Origin": {""}}},
+		{name: "nil", h: http.Header{"Origin": nil}},
+		{name: "explicit allowlist", h: http.Header{"Origin": {"https://ui.example"}}, allow: []string{"https://ui.example:443"}, wantOK: true},
+		{name: "malformed even in allowlist", h: http.Header{"Origin": {same + "/path"}}, allow: []string{same + "/path"}},
+		{name: "connection removes origin", h: http.Header{"Origin": {same}, "Connection": {"Upgrade, origin"}}},
+		{name: "client relay proof", h: http.Header{"Origin": {"https://evil.example"}, relayWebSocketOriginHeader: {"https://evil.example"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, hostSelection := range []bool{false, true} {
+				r := handshakeRequest()
+				r.Host = host
+				opts := InspectOptions{AllowedWebSocketOrigins: tc.allow}
+				if hostSelection {
+					opts.SandboxDomain = "apps.example"
+					r.Header.Del("E2b-Sandbox-Id")
+					r.Header.Del("E2b-Sandbox-Port")
+				}
+				for k, v := range tc.h {
+					r.Header[k] = v
+				}
+				if got := IsValidWebSocketUpgrade(r); got != tc.defaultOK {
+					t.Errorf("default upgrade allowed=%t, want %t", got, tc.defaultOK)
+				}
+				v, problem := InspectValidatedWithOptions(r, "/echo", opts)
+				if tc.wantOK {
+					selected := v.Request()
+					if problem != nil || !selected.WebSocket || selected.ID != "sbx-owned" || r.Header.Get("Origin") != tc.h.Get("Origin") {
+						t.Errorf("valid Origin or selection lost: %+v, %v", selected, problem)
+					}
+				} else if problem == nil || problem.Status != 403 {
+					t.Errorf("invalid Origin allowed: %v", problem)
+				}
+			}
+		})
+	}
+}
+
+func TestWebSocketOriginSurvivesVerifiedRelayRewrites(t *testing.T) {
+	r := handshakeRequest()
+	const origin = "https://sandbox.example"
+	r.Header.Set("Origin", origin)
+	v, problem := InspectValidated(r, "/echo")
+	if problem != nil {
+		t.Fatal(problem)
+	}
+	b := NewOutboundBinding(v)
+	value, ok := b.ContextValue(outboundBindingKey{})
+	if !ok {
+		t.Fatal("missing verified gateway binding")
+	}
+	rewritten := r.Clone(context.WithValue(r.Context(), outboundBindingKey{}, value))
+	rewritten.Host = "127.0.0.1:59000"
+	selected := v.Request()
+	routed, problem := InspectWithTarget(rewritten, selected.ID, selected.Token, selected.GuestPort, "/echo")
+	if problem != nil || !routed.WebSocket || rewritten.Header.Get("Origin") != origin {
+		t.Fatalf("local Host rewrite lost verified Origin: %+v, %v", routed, problem)
+	}
+	changed := rewritten.Clone(rewritten.Context())
+	changed.Header.Del("Origin")
+	if _, problem := InspectWithTarget(changed, selected.ID, selected.Token, selected.GuestPort, "/echo"); problem == nil || problem.Status != 403 {
+		t.Fatalf("gateway proof allowed a stripped Origin: %v", problem)
+	}
+
+	// The pinned gateway transport re-inspects after stripping private headers
+	// and adding its execution selectors; the HTTP hop does not carry context.
+	StripPrivateHeaders(rewritten.Header, nil)
+	rewritten.Header.Set("E2b-Sandbox-Id", selected.ID)
+	rewritten.Header.Set("E2b-Sandbox-Port", "8080")
+	if _, problem := InspectWithOptions(rewritten, "/echo", InspectOptions{}); problem != nil {
+		t.Fatalf("outgoing relay rejected verified ingress Origin: %v", problem)
+	}
+	incoming := rewritten.Clone(context.Background())
+	if _, problem := InspectWithOptions(incoming, "/echo", InspectOptions{}); problem == nil || problem.Status != 403 {
+		t.Fatalf("untrusted request accepted a relay proof: %v", problem)
+	}
+	for _, raw := range []string{"", "https://evil.example", "https://sandbox.example/path"} {
+		changed := incoming.Clone(incoming.Context())
+		changed.Header.Set("Origin", raw)
+		if _, problem := InspectWithOptions(changed, "/echo", InspectOptions{AllowPublicAppHeader: true}); problem == nil || problem.Status != 403 {
+			t.Errorf("relay accepted changed Origin %q: %v", raw, problem)
+		}
+	}
+	duplicate := incoming.Clone(incoming.Context())
+	duplicate.Header.Add(relayWebSocketOriginHeader, origin)
+	if _, problem := InspectWithOptions(duplicate, "/echo", InspectOptions{AllowPublicAppHeader: true}); problem == nil || problem.Status != 403 {
+		t.Fatalf("relay accepted an ambiguous Origin proof: %v", problem)
+	}
+	relayed, problem := InspectWithOptions(incoming, "/echo", InspectOptions{AllowPublicAppHeader: true})
+	if problem != nil || !relayed.WebSocket {
+		t.Fatalf("authenticated relay rejected original Origin: %+v, %v", relayed, problem)
+	}
+	out := incoming.Clone(incoming.Context())
+	out.Host = "127.0.0.1:59001"
+	StripPrivateHeaders(out.Header, nil)
+	if routed, problem := InspectWithTarget(out, selected.ID, selected.Token, selected.GuestPort, "/echo"); problem != nil ||
+		!routed.WebSocket || out.Header.Get("Origin") != origin || out.Header.Get(relayWebSocketOriginHeader) != "" {
+		t.Fatalf("final Host rewrite changed verified Origin or leaked proof: %+v, %v", routed, problem)
+	}
+}
+
 type hijackWriter struct {
 	*httptest.ResponseRecorder
 	conn     net.Conn

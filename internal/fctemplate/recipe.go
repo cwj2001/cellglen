@@ -70,14 +70,25 @@ os.execv(argv[0], argv)
 `
 
 func prepareBuildContext(o BuildOptions, work string) (err error) {
-	if err = copyFile(filepath.Join(o.Source, "init.sh"), filepath.Join(work, "init.sh")); err != nil {
+	srcInit, dstInit := filepath.Join(o.Source, "init.sh"), filepath.Join(work, "init.sh")
+	dockerfile := o.DockerfileContent
+	if o.Browser != nil {
+		dockerfile, err = BrowserPresetDockerfile(*o.Browser)
+		if err != nil {
+			return err
+		}
+		err = writeBrowserGuestInit(*o.Browser, srcInit, dstInit)
+	} else {
+		err = copyFile(srcInit, dstInit)
+	}
+	if err != nil {
 		return err
 	}
 	if err = copyFile(o.Envd, filepath.Join(work, "envd")); err != nil {
 		return err
 	}
 	file := filepath.Join(work, "Dockerfile")
-	inline := o.DockerfileContent != ""
+	inline := dockerfile != ""
 	if !inline {
 		// The stock recipe can select the kernel stage via a preset or an online build arg.
 		if err = os.WriteFile(filepath.Join(work, "codeinterp-kernel.py"), codeInterpreterKernel, 0644); err != nil {
@@ -93,7 +104,7 @@ func prepareBuildContext(o BuildOptions, work string) (err error) {
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
 	if inline {
-		if _, err = f.WriteString(o.DockerfileContent); err != nil {
+		if _, err = f.WriteString(dockerfile); err != nil {
 			return err
 		}
 	}

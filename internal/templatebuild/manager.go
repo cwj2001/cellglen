@@ -325,6 +325,7 @@ func (m *Manager) logBuild(b *buildLogs, msg string) {
 
 func cloneBuildSpec(spec BuildSpec) BuildSpec {
 	spec.BuildArgs = maps.Clone(spec.BuildArgs)
+	spec.ChromiumFlags = slices.Clone(spec.ChromiumFlags)
 	spec.Tags = slices.Clone(spec.Tags)
 	return spec
 }

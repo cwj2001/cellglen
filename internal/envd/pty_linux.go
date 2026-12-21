@@ -7,10 +7,26 @@ package envd
 
 import (
 	"fmt"
+	"io"
 	"os"
 
 	"golang.org/x/sys/unix"
 )
+
+// One reader owns the master. HTTP shells use the store's pump, while a
+// regular E2B PTY is drained directly. Both remain observable via Connect.
+type processPTY struct {
+	io.ReadWriteCloser
+	proc *managedProcess
+}
+
+func (p processPTY) Read(buf []byte) (int, error) {
+	n, err := p.ReadWriteCloser.Read(buf)
+	if n > 0 {
+		p.proc.broadcast(ProcessEvent{Data: &ProcessDataEvent{PTY: buf[:n]}})
+	}
+	return n, err
+}
 
 func openPTY(cols, rows uint32, u UserInfo) (master *os.File, slave *os.File, err error) {
 	if cols == 0 {

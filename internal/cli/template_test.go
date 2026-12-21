@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -338,6 +339,100 @@ func TestUpCodeInterpreterProfile(t *testing.T) {
 	}
 }
 
+func TestTemplateBuildBrowserPlanAndOptions(t *testing.T) {
+	dir, recipeDir, _, helperFile, envdFile := setupTemplateStubFixture(t, "")
+	if err := os.Remove(filepath.Join(recipeDir, "Dockerfile")); err != nil {
+		t.Fatal(err)
+	}
+	init, err := os.ReadFile("../../scripts/fc-template/init.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(recipeDir, "init.sh"), init, 0755); err != nil {
+		t.Fatal(err)
+	}
+	var captured fctemplate.BuildOptions
+	origBuild := templateBuildFunc
+	templateBuildFunc = func(_ context.Context, o fctemplate.BuildOptions) error {
+		captured = o
+		return errors.New("stop before snapshot capture")
+	}
+	t.Cleanup(func() { templateBuildFunc = origBuild })
+
+	args := []string{"-o", "json", "template", "build", "--preset", "browser",
+		"--out", filepath.Join(dir, "tpl-browser"), "--source", recipeDir, "--helper", helperFile, "--envd", envdFile}
+	var out, diag bytes.Buffer
+	if code := Run(t.Context(), append(slices.Clone(args), "--dry-run"), bytes.NewReader(nil), &out, &diag); code != 0 {
+		t.Fatalf("browser dry run exited %d: %s %s", code, &out, &diag)
+	}
+	var env struct {
+		Data templateBuildResult `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &env); err != nil {
+		t.Fatal(err)
+	}
+	plan, worker := env.Data, env.Data.WorkerTemplate
+	if !plan.DryRun || plan.ID != "browser" || plan.Preset != "browser" || plan.BaseImage != "debian:bookworm-slim" ||
+		plan.ShmMiB != 1024 || !slices.Equal(plan.ChromiumFlags, []string{"--headless=new", "--disable-gpu", "--no-first-run"}) ||
+		worker.ID != "browser" || worker.CPUCount != 2 || worker.MemoryMB != 4096 || worker.DiskSizeMB != 4096 ||
+		captured.Out != "" {
+		t.Fatalf("unexpected browser plan: %+v", plan)
+	}
+	out.Reset()
+	args = append(args, "--id", "qa-browser", "--vcpus", "3", "--memory", "3072", "--disk-size-mib", "2048",
+		"--shm-mib", "512", "--chromium-flag=--headless=new", "--chromium-flag=--lang=en-GB")
+	table := append(slices.Clone(args[2:]), "--dry-run")
+	if code := Run(t.Context(), table, bytes.NewReader(nil), &out, &diag); code != 0 {
+		t.Fatalf("browser table dry run exited %d: %s %s", code, &out, &diag)
+	}
+	for _, want := range []string{`"qa-browser"`, "/dev/shm:          512 MiB", "Chromium flags:    --headless=new --lang=en-GB"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("overridden browser plan missing %q: %s", want, &out)
+		}
+	}
+	out.Reset()
+	if code := Run(t.Context(), args, bytes.NewReader(nil), &out, &diag); code != 1 || !strings.Contains(out.String(), `"template_build_failed"`) {
+		t.Fatalf("did not reach browser build: exit=%d: %s %s", code, &out, &diag)
+	}
+	p := captured.Browser
+	if p == nil || captured.BaseImage != "" || captured.VCPUs != 3 || captured.Memory != 3072 || captured.DiskMiB != 2048 ||
+		p.ShmMiB != 512 || !slices.Equal(p.ChromiumFlags, []string{"--headless=new", "--lang=en-GB"}) {
+		t.Fatalf("browser overrides lost: %+v, browser=%+v", captured, p)
+	}
+}
+
+func TestTemplateBuildRejectsInvalidBrowserOptions(t *testing.T) {
+	for _, args := range [][]string{
+		{"--preset", "browser", "--image", "debian:bookworm-slim"},
+		{"--preset", "browser", "--rootfs", "/rootfs.ext4"},
+		{"--preset", "browser", "--with-s3fs"},
+		{"--preset", "browser", "--vcpus", "1"},
+		{"--preset", "browser", "--memory", "2047"},
+		{"--preset", "browser", "--disk-size-mib", "2047"},
+		{"--preset", "browser", "--shm-mib", "0"},
+		{"--preset", "browser", "--memory", "2048", "--shm-mib", "1025"},
+		{"--preset", "browser", "--chromium-flag=--no-sandbox"},
+		{"--preset", "browser", "--chromium-flag=--ignore-certificate-errors"},
+		{"--preset", "base", "--shm-mib", "512"},
+		{"--chromium-flag=--headless"},
+	} {
+		var out, diag bytes.Buffer
+		cmd := append([]string{"-o", "json", "template", "build", "--out", filepath.Join(t.TempDir(), "out"), "--dry-run"}, args...)
+		if code := Run(t.Context(), cmd, bytes.NewReader(nil), &out, &diag); code != 2 || !strings.Contains(out.String(), `"invalid_arguments"`) {
+			t.Fatalf("%v: exit=%d: %s %s", args, code, &out, &diag)
+		}
+	}
+}
+
+func TestUpRejectsBrowserPreset(t *testing.T) {
+	env, _ := newFakeUpEnv(0, "alice")
+	var out, diag bytes.Buffer
+	if code := runUpWithEnv(t.Context(), []string{"--preset", "browser", "--dry-run"}, "table", &out, &diag, env); code != 2 ||
+		!strings.Contains(diag.String(), "--preset browser requires cellglen template build") {
+		t.Fatalf("up did not reject unsupported browser bootstrap: exit=%d %s %s", code, &out, &diag)
+	}
+}
+
 func TestTemplateBuildPresetsAndWithS3FS(t *testing.T) {
 	var captured fctemplate.BuildOptions
 	origBuild := templateBuildFunc
@@ -548,7 +643,7 @@ func TestTemplateBuildPresetsAndWithS3FS(t *testing.T) {
 		if code := Run(context.Background(), args, bytes.NewReader(nil), &out, &diag); code != 0 {
 			t.Fatalf("%v exited %d", args, code)
 		}
-		for _, want := range []string{"--preset", "--with-s3fs", "code-interpreter"} {
+		for _, want := range []string{"--preset", "--with-s3fs", "code-interpreter", "browser (debian:bookworm-slim)"} {
 			if !strings.Contains(out.String(), want) {
 				t.Fatalf("%v output missing %q:\n%s", args, want, out.String())
 			}

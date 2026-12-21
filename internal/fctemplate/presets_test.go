@@ -6,8 +6,8 @@ import (
 )
 
 func TestPresetCatalog(t *testing.T) {
-	names := []string{"base", "python", "node", "code-interpreter"}
-	images := []string{"alpine:3.23", "python:3.12-alpine", "node:22-alpine", "python:3.12-slim"}
+	names := []string{"base", "python", "node", "code-interpreter", "browser"}
+	images := []string{"alpine:3.23", "python:3.12-alpine", "node:22-alpine", "python:3.12-slim", "debian:bookworm-slim"}
 	if !slices.Equal(PresetNames(), names) || len(Presets()) != len(names) {
 		t.Fatalf("presets: %v", Presets())
 	}

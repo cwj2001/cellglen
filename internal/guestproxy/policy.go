@@ -17,15 +17,16 @@ import (
 )
 
 type Request struct {
-	ID         string
-	Token      string
-	GuestPort  int
-	Path       string
-	RawPath    string
-	SignedFile *SignedFileAuth
-	WebSocket  bool
-	PublicApp  bool
-	tcp        *tcpBinding
+	ID              string
+	Token           string
+	GuestPort       int
+	Path            string
+	RawPath         string
+	SignedFile      *SignedFileAuth
+	WebSocket       bool
+	PublicApp       bool
+	webSocketOrigin string
+	tcp             *tcpBinding
 }
 
 // TargetSelection recovers the authentication mode pinned by the gateway.
@@ -56,9 +57,12 @@ func (r *Request) CheckAccess(i *core.Instance, publicAppPorts []int) *Error {
 	switch {
 	case r.Token != "":
 		authorized = MatchToken(i.AccessToken, r.Token)
+		if !authorized && r.tcp == nil && validSandboxHTTPPort(r.GuestPort) && strings.HasPrefix(r.Token, "v2_") {
+			authorized = VerifyScopedPortToken(i.AccessToken, r.Token, r.ID, r.GuestPort, time.Now()) == nil
+		}
 	case r.SignedFile != nil:
 		authorized = r.GuestPort == core.EnvdPort && VerifySignedFile(i.AccessToken, *r.SignedFile, time.Now())
-	case r.PublicApp && r.GuestPort != core.EnvdPort:
+	case r.PublicApp && validSandboxHTTPPort(r.GuestPort):
 		_, authorized = slices.BinarySearch(publicAppPorts, r.GuestPort)
 	}
 	if !authorized || r.tcp != nil && r.Token == "" {
@@ -71,14 +75,18 @@ func (r *Request) CheckAccess(i *core.Instance, publicAppPorts []int) *Error {
 		// The execution mapping establishes a route, not a TCP grant.
 		return r.tcp.authorize(i, r.GuestPort)
 	}
+	if validSandboxHTTPPort(r.GuestPort) && !allowsSandboxHTTPPort(i, r.GuestPort) {
+		return &Error{http.StatusForbidden, "sandbox port is not exposed"}
+	}
 	return nil
 }
 
 type InspectOptions struct {
-	SandboxDomain        string
-	PublicAppPorts       []int // Sorted, excluding envd.
-	AllowPublicAppHeader bool  // Only for the authenticated node relay protocol.
-	Now                  func() time.Time
+	SandboxDomain           string
+	PublicAppPorts          []int // Sorted, excluding envd.
+	AllowedWebSocketOrigins []string
+	AllowPublicAppHeader    bool // Only for the authenticated node relay protocol and its pinned client.
+	Now                     func() time.Time
 }
 
 func invalidCredentials() *Error {
@@ -171,11 +179,18 @@ func InspectWithOptions(r *http.Request, escapedPath string, opts InspectOptions
 		v, err := InspectTCPTunnel(r, opts.SandboxDomain)
 		return v.Request(), err
 	}
-	v, err := InspectValidatedWithOptions(r, escapedPath, opts)
+	v, err := inspectValidated(r, escapedPath, opts, opts.AllowPublicAppHeader)
+	if err == nil && v.req.WebSocket && v.req.webSocketOrigin != "" {
+		bindRelayWebSocketOrigin(r, &v.req, opts.AllowPublicAppHeader)
+	}
 	return v.Request(), err
 }
 
 func InspectValidatedWithOptions(r *http.Request, escapedPath string, opts InspectOptions) (ValidatedRequest, *Error) {
+	return inspectValidated(r, escapedPath, opts, false)
+}
+
+func inspectValidated(r *http.Request, escapedPath string, opts InspectOptions, relay bool) (ValidatedRequest, *Error) {
 	ids, hasID := r.Header["E2b-Sandbox-Id"]
 	ports, hasPort := r.Header["E2b-Sandbox-Port"]
 	tokens, hasToken := r.Header["X-Access-Token"]
@@ -194,7 +209,7 @@ func InspectValidatedWithOptions(r *http.Request, escapedPath string, opts Inspe
 			}
 		}
 	}
-	req, err := inspect(r, req, escapedPath, opts, hasToken)
+	req, err := inspect(r, req, escapedPath, opts, hasToken, relay)
 	return ValidatedRequest{req: req, verified: err == nil}, err
 }
 
@@ -211,18 +226,18 @@ func InspectWithTargetOptions(r *http.Request, id, token string, guestPort int, 
 		return Request{ID: id, Token: token, GuestPort: guestPort, tcp: s.tcp}, nil
 	}
 	_, hasToken := r.Header["X-Access-Token"]
-	return inspect(r, Request{ID: id, Token: token, GuestPort: guestPort}, escapedPath, opts, hasToken)
+	return inspect(r, Request{ID: id, Token: token, GuestPort: guestPort}, escapedPath, opts, hasToken, false)
 }
 
-func inspect(r *http.Request, req Request, escapedPath string, opts InspectOptions, hasToken bool) (Request, *Error) {
+func inspect(r *http.Request, req Request, escapedPath string, opts InspectOptions, hasToken, relay bool) (Request, *Error) {
 	req.WebSocket = HasUpgradeIntent(r)
-	if r.Method == http.MethodConnect || req.WebSocket && (req.GuestPort == core.EnvdPort || !IsValidWebSocketUpgrade(r)) {
+	if r.Method == http.MethodConnect || req.WebSocket && (req.GuestPort == core.EnvdPort || !inspectWebSocketUpgrade(r, &req, opts.AllowedWebSocketOrigins, relay)) {
 		return Request{}, &Error{http.StatusForbidden, "sandbox tunnels and upgrades are not exposed"}
 	}
 	if !isValidIdentifier(req.ID) {
 		return Request{}, invalidCredentials()
 	}
-	if req.GuestPort < 1 || req.GuestPort > 65535 {
+	if req.GuestPort != core.EnvdPort && !validSandboxHTTPPort(req.GuestPort) {
 		return Request{}, &Error{http.StatusForbidden, "sandbox port is not exposed"}
 	}
 	if req.Token == "" {
@@ -231,10 +246,8 @@ func inspect(r *http.Request, req Request, escapedPath string, opts InspectOptio
 		if hasToken {
 			return Request{}, invalidCredentials()
 		}
-		for key := range r.Header {
-			if strings.EqualFold(key, "X-Access-Token") {
-				return Request{}, invalidCredentials()
-			}
+		if _, present := strictHeader(r.Header, "X-Access-Token"); present {
+			return Request{}, invalidCredentials()
 		}
 		if req.GuestPort != core.EnvdPort {
 			_, optedIn := slices.BinarySearch(opts.PublicAppPorts, req.GuestPort)
@@ -367,8 +380,12 @@ func dataRoute(method, pathname string) bool {
 		return method == http.MethodGet
 	case "/files":
 		return method == http.MethodGet || method == http.MethodPost
-	case "/files/compose":
+	case "/files/compose", "/exec", "/pty/input", "/pty/resize":
 		return method == http.MethodPost
+	case "/pty":
+		return method == http.MethodGet || method == http.MethodPost || method == http.MethodDelete
+	case "/pty/attach":
+		return method == http.MethodGet
 	case "/workspace/checkpoints":
 		return method == http.MethodGet || method == http.MethodPost
 	}
@@ -386,6 +403,18 @@ func dataRoute(method, pathname string) bool {
 		methodName, ok = strings.CutPrefix(pathname, "/filesystem.Filesystem/")
 	}
 	return ok && methodName != "" && !strings.ContainsAny(methodName, "/%")
+}
+
+// A noncanonical map key cannot come from net/http. Reject it rather than
+// silently ignoring a present or ambiguous security-sensitive header.
+func strictHeader(h http.Header, canonical string) (string, bool) {
+	for key := range h {
+		if key != canonical && strings.EqualFold(key, canonical) {
+			return "", true
+		}
+	}
+	values, present := h[canonical]
+	return singleHeader(values), present
 }
 
 func singleHeader(values []string) string {

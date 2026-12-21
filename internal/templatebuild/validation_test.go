@@ -57,6 +57,56 @@ func TestBuildSpecValidation(t *testing.T) {
 	}
 }
 
+func TestValidateBrowserBuildSpec(t *testing.T) {
+	base := BuildSpec{TemplateID: "browser-workload", Preset: "browser"}
+	cfg := Config{DefaultCPUCount: 4, DefaultMemoryMB: 768, DefaultDiskSizeMB: 512}
+	got, err := ValidateSpec(base, cfg)
+	if err != nil || got.CPUCount != 2 || got.MemoryMB != 4096 || got.DiskSizeMB != 4096 ||
+		got.ShmMiB != 1024 || got.Preset != "browser" || got.Alias != base.TemplateID ||
+		got.BaseImage != "" || got.Dockerfile != "" {
+		t.Fatalf("browser defaults = %+v, %v", got, err)
+	}
+
+	override := base
+	override.CPUCount, override.MemoryMB, override.DiskSizeMB, override.ShmMiB = 3, 2048, 3072, 512
+	override.ChromiumFlags = []string{"--headless=new", "--lang=en-GB"}
+	got, err = ValidateSpec(override, cfg)
+	if err != nil || got.CPUCount != 3 || got.MemoryMB != 2048 || got.DiskSizeMB != 3072 || got.ShmMiB != 512 {
+		t.Fatalf("browser overrides = %+v, %v", got, err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*BuildSpec)
+	}{
+		{"unknown preset", func(s *BuildSpec) { s.Preset = "not-a-preset" }},
+		{"image", func(s *BuildSpec) { s.BaseImage = "debian:bookworm-slim" }},
+		{"Dockerfile", func(s *BuildSpec) { s.Dockerfile = "FROM debian:bookworm-slim" }},
+		{"build args", func(s *BuildSpec) { s.BuildArgs = map[string]string{"BASE_IMAGE": "alpine"} }},
+		{"s3fs", func(s *BuildSpec) { s.WithS3FS = true }},
+		{"low CPU", func(s *BuildSpec) { s.CPUCount = 1 }},
+		{"low RAM", func(s *BuildSpec) { s.MemoryMB = 2047 }},
+		{"low disk", func(s *BuildSpec) { s.DiskSizeMB = 2047 }},
+		{"low shm", func(s *BuildSpec) { s.ShmMiB = 255 }},
+		{"high shm", func(s *BuildSpec) { s.MemoryMB, s.ShmMiB = 2048, 1025 }},
+		{"unsafe flags", func(s *BuildSpec) { s.ChromiumFlags = []string{"--ignore-certificate-errors"} }},
+		{"no preset", func(s *BuildSpec) { s.Preset, s.BaseImage, s.ShmMiB = "", "alpine", 512 }},
+		{"non-browser flags", func(s *BuildSpec) { s.Preset, s.ChromiumFlags = "base", []string{"--headless"} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := base
+			tc.change(&spec)
+			if _, err := ValidateSpec(spec, cfg); !errors.Is(err, ErrInvalidSpec) {
+				t.Fatalf("accepted build spec %+v: %v", spec, err)
+			}
+		})
+	}
+	for _, limits := range []Config{{MaxCPUCount: 1}, {MaxMemoryMB: 4095}, {MaxDiskSizeMB: 4095}} {
+		if _, err := ValidateSpec(base, limits); !errors.Is(err, ErrInvalidSpec) {
+			t.Errorf("browser defaults exceeded configured limits %+v: %v", limits, err)
+		}
+	}
+}
+
 func TestOnlineDockerfileValidation(t *testing.T) {
 	for _, recipe := range []string{
 		"# FROM ignored\nfRoM alpine:3.20\nRUN echo test\n",

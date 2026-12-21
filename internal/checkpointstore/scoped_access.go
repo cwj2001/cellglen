@@ -1,12 +1,17 @@
 package checkpointstore
 
 import (
+	"context"
 	"errors"
+	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/minio/minio-go/v7"
 )
 
 const (
@@ -75,11 +80,8 @@ func (p ScopedPrefix) validNames() bool {
 
 // Follow Store.key's versioned layout without cleaning any path components.
 func (p ScopedPrefix) rootParts() []string {
-	sep := ""
-	if p.Prefix != "" {
-		sep = "/"
-	}
-	return []string{p.Prefix, sep, "v1/nodes/", p.NodeID, "/sandboxes/", p.SandboxID, "/"}
+	prefix, version := objectKeyPrefix(p.Prefix)
+	return []string{prefix, version, "nodes/", p.NodeID, "/sandboxes/", p.SandboxID, "/"}
 }
 
 func (p ScopedPrefix) valid() bool {
@@ -168,7 +170,7 @@ func validScopedPath(path string, limit int) bool {
 		return false
 	}
 	for _, r := range path {
-		if r == '\\' || r == '%' || unicode.IsControl(r) {
+		if r == '\\' || r == '%' || r == '?' || r == '#' || unicode.IsControl(r) {
 			return false
 		}
 	}
@@ -178,4 +180,94 @@ func validScopedPath(path string, limit int) bool {
 		}
 	}
 	return true
+}
+
+// ScopedObjectAccess constructs keys and signs object operations for one sandbox.
+// Its store, scope, allowed methods, and deadline are fixed at creation.
+type ScopedObjectAccess struct {
+	client *minio.Client
+	bucket string
+	grant  PresignedObjectGrant
+}
+
+// ScopedAccess grants object access below the configured prefix for one node
+// and sandbox. The caller must be authorized to grant access to that sandbox.
+func (s *Store) ScopedAccess(nodeID, sandboxID string, ttl time.Duration, methods ...GrantMethod) (*ScopedObjectAccess, error) {
+	if s.client == nil {
+		return nil, ErrInvalid
+	}
+	scope, err := ScopedPrefixPolicy(s.config.Prefix, nodeID, sandboxID, ttl)
+	if err != nil {
+		return nil, err
+	}
+	grant, err := NewPresignedObjectGrant(scope, methods...)
+	if err != nil {
+		return nil, err
+	}
+	return &ScopedObjectAccess{client: s.client, bucket: s.config.Bucket, grant: grant}, nil
+}
+
+// Grant returns a detached description, not signing authority.
+func (a *ScopedObjectAccess) Grant() PresignedObjectGrant {
+	grant := a.grant
+	grant.Methods = slices.Clone(grant.Methods)
+	return grant
+}
+
+// ObjectKey constructs a key under the sandbox root from a raw relative path.
+func (a *ScopedObjectAccess) ObjectKey(rel string) (string, error) {
+	if !time.Now().Before(a.grant.ExpiresAt) {
+		return "", ErrScopedGrantExpired
+	}
+	return a.grant.Scope.ObjectKey(rel)
+}
+
+// Presign issues a bearer URL for an allowed operation on a raw S3 key.
+// The URL may expire sooner than the grant because S3 uses whole seconds.
+func (a *ScopedObjectAccess) Presign(ctx context.Context, method GrantMethod, key string) (*url.URL, error) {
+	now := time.Now()
+	if err := ValidateScopedKey(a.grant, method, key, now); err != nil {
+		return nil, err
+	}
+	deadline := a.grant.ExpiresAt
+	expires := deadline.Sub(now).Truncate(time.Second)
+	if expires < time.Second {
+		return nil, ErrScopedGrantExpired
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var signed *url.URL
+	var err error
+	switch method {
+	case GrantMethodGET:
+		signed, err = a.client.PresignedGetObject(ctx, a.bucket, key, expires, nil)
+	case GrantMethodPUT:
+		signed, err = a.client.PresignedPutObject(ctx, a.bucket, key, expires)
+	default:
+		return nil, ErrScopedMethodDenied
+	}
+	if err != nil {
+		return nil, safeError(ctx, err)
+	}
+	if err := checkScopedPresignExpiry(signed, time.Now(), deadline); err != nil {
+		return nil, err
+	}
+	return signed, nil
+}
+
+func checkScopedPresignExpiry(signed *url.URL, now, deadline time.Time) error {
+	// MinIO takes its own clock reading. Even a rounded-down duration can
+	// overrun the grant if signing crosses a second boundary.
+	query := signed.Query()
+	signedAt, dateErr := time.Parse("20060102T150405Z", query.Get("X-Amz-Date"))
+	seconds, expiresErr := strconv.ParseInt(query.Get("X-Amz-Expires"), 10, 64)
+	if dateErr != nil || expiresErr != nil || seconds < 1 || seconds > int64(MaxScopedGrantTTL/time.Second) {
+		return ErrUnavailable
+	}
+	expiresAt := signedAt.Add(time.Duration(seconds) * time.Second)
+	if expiresAt.After(deadline) || !now.Before(expiresAt) {
+		return ErrScopedGrantExpired
+	}
+	return nil
 }

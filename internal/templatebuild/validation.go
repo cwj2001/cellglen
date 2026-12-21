@@ -151,20 +151,27 @@ func ValidateSpec(spec BuildSpec, cfg Config) (BuildSpec, error) {
 	if !ValidTemplateID(spec.TemplateID) || !ValidTemplateID(spec.Alias) {
 		return BuildSpec{}, fmt.Errorf("%w: invalid template ID or alias", ErrInvalidSpec)
 	}
-	if spec.BaseImage == "" && spec.Dockerfile == "" {
-		return BuildSpec{}, fmt.Errorf("%w: an image or Dockerfile is required", ErrInvalidSpec)
+	if spec.Preset == "" {
+		if spec.BaseImage == "" && spec.Dockerfile == "" {
+			return BuildSpec{}, fmt.Errorf("%w: an image, Dockerfile or preset is required", ErrInvalidSpec)
+		}
+		spec.CPUCount = defaultInt(spec.CPUCount, cfg.DefaultCPUCount)
+		spec.MemoryMB = defaultInt(spec.MemoryMB, cfg.DefaultMemoryMB)
+		spec.DiskSizeMB = defaultInt(spec.DiskSizeMB, cfg.DefaultDiskSizeMB)
 	}
-	spec.CPUCount = defaultInt(spec.CPUCount, cfg.DefaultCPUCount)
-	spec.MemoryMB = defaultInt(spec.MemoryMB, cfg.DefaultMemoryMB)
-	spec.DiskSizeMB = defaultInt(spec.DiskSizeMB, cfg.DefaultDiskSizeMB)
-	if spec.CPUCount > cfg.MaxCPUCount || spec.MemoryMB > cfg.MaxMemoryMB || spec.DiskSizeMB > cfg.MaxDiskSizeMB || len(spec.Dockerfile) > cfg.MaxDockerfileBytes {
+	o, err := buildOptions(BuildRequest{Spec: spec})
+	if err != nil {
+		return BuildSpec{}, fmt.Errorf("%w: %v", ErrInvalidSpec, err)
+	}
+	if o.VCPUs > cfg.MaxCPUCount || o.Memory > cfg.MaxMemoryMB || o.DiskMiB > cfg.MaxDiskSizeMB || len(spec.Dockerfile) > cfg.MaxDockerfileBytes {
 		return BuildSpec{}, fmt.Errorf("%w: build exceeds configured limits", ErrInvalidSpec)
 	}
-	if err := fctemplate.ValidateBuildOptions(fctemplate.BuildOptions{
-		BaseImage: spec.BaseImage, DockerfileContent: spec.Dockerfile, BuildArgs: spec.BuildArgs, WithS3FS: spec.WithS3FS,
-		VCPUs: spec.CPUCount, Memory: spec.MemoryMB, DiskMiB: spec.DiskSizeMB, StartCmd: spec.StartCmd, ReadyCmd: spec.ReadyCmd,
-	}); err != nil {
+	if err := fctemplate.ValidateBuildOptions(o); err != nil {
 		return BuildSpec{}, fmt.Errorf("%w: %v", ErrInvalidSpec, err)
+	}
+	spec.CPUCount, spec.MemoryMB, spec.DiskSizeMB = o.VCPUs, o.Memory, o.DiskMiB
+	if o.Browser != nil {
+		spec.ShmMiB = o.Browser.ShmMiB
 	}
 	if spec.Dockerfile != "" && !validDockerfile(spec.Dockerfile) {
 		return BuildSpec{}, fmt.Errorf("%w: unsafe or invalid Dockerfile", ErrInvalidSpec)

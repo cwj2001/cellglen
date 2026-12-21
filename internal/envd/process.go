@@ -4,6 +4,7 @@
 package envd
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -153,7 +154,7 @@ func (p *managedProcess) unsubscribe(sub *eventSubscriber) {
 
 func (p *managedProcess) broadcast(ev ProcessEvent) {
 	p.subMu.Lock()
-	if p.finished {
+	if p.finished || len(p.subscribers) == 0 {
 		p.subMu.Unlock()
 		return
 	}
@@ -162,6 +163,11 @@ func (p *managedProcess) broadcast(ev ProcessEvent) {
 		subs = append(subs, sub)
 	}
 	p.subMu.Unlock()
+	// Pumps reuse their read buffers. Only retain a copy for Connect
+	// streams, not for detached shells or bounded command captures.
+	if d := ev.Data; d != nil {
+		ev.Data = &ProcessDataEvent{Stdout: bytes.Clone(d.Stdout), Stderr: bytes.Clone(d.Stderr), PTY: bytes.Clone(d.PTY)}
+	}
 	for _, sub := range subs {
 		sub.Push(ev)
 	}
@@ -646,6 +652,9 @@ func waitForPipeDrain(ioDone <-chan struct{}, progress *pipeProgressTracker, cfg
 }
 
 type startProcessOpts struct {
+	shells        *PTYSessionStore // Only HTTP shells opt in to replay.
+	shellID       string
+	capture       *commandCapture
 	user          UserInfo
 	defaultDirs   string
 	defaultEnvs   map[string]string
@@ -894,7 +903,6 @@ func (pm *processManager) startProcess(opts startProcessOpts) (*managedProcess, 
 		}
 	}
 
-	initialSub := newEventSubscriber(true)
 	proc := &managedProcess{
 		pid:         pid,
 		tag:         tagCopy,
@@ -906,7 +914,24 @@ func (pm *processManager) startProcess(opts startProcessOpts) (*managedProcess, 
 		cancel:      opts.procCancel,
 		ownPgrp:     true,
 		doneCh:      make(chan struct{}),
-		subscribers: map[*eventSubscriber]struct{}{initialSub: {}},
+		subscribers: make(map[*eventSubscriber]struct{}),
+	}
+	var initialSub *eventSubscriber
+	var session *PTYSession
+	if opts.shells != nil {
+		// Transfer the only PTY reader to the store. Closing the shell also
+		// cancels the process group, even if the shell ignores SIGHUP.
+		session, err = opts.shells.Create(opts.shellID, processPTY{ptyMaster, proc},
+			WithPTYResize(proc.resize), WithPTYOnClose(func() error { opts.procCancel(); return nil }))
+		if err != nil {
+			opts.procCancel()
+			_ = waitLimitedCommand(opts.procCtx, cmd)
+			cleanupFDs()
+			return nil, nil, err
+		}
+	} else if opts.capture == nil {
+		initialSub = newEventSubscriber(true)
+		proc.subscribers[initialSub] = struct{}{}
 	}
 
 	pm.mu.Lock()
@@ -919,7 +944,7 @@ func (pm *processManager) startProcess(opts startProcessOpts) (*managedProcess, 
 
 	// Enforce process-level execution deadline or explicit cancellation.
 	var stopCtxCancel func() bool
-	if opts.procCtx != nil {
+	if opts.procCtx != nil && opts.capture == nil && session == nil {
 		stopCtxCancel = context.AfterFunc(opts.procCtx, func() {
 			if proc.ownPgrp {
 				if err := unix.Kill(-int(pid), syscall.SIGKILL); err != nil && !errors.Is(err, unix.ESRCH) {
@@ -933,64 +958,51 @@ func (pm *processManager) startProcess(opts startProcessOpts) (*managedProcess, 
 
 	var ioWG sync.WaitGroup
 	var pipeProgress *pipeProgressTracker
-	if isPTY {
-		ioWG.Add(1)
-		go func() {
-			defer ioWG.Done()
-			buf := make([]byte, 32*1024)
-			for {
-				n, rErr := ptyMaster.Read(buf)
-				if n > 0 {
-					chunk := make([]byte, n)
-					copy(chunk, buf[:n])
-					proc.broadcast(ProcessEvent{Data: &ProcessDataEvent{PTY: chunk}})
-				}
-				if rErr != nil {
-					return
-				}
-			}
-		}()
-	} else {
+	switch {
+	case session != nil:
+		// The store pump drains the master even with no HTTP reader.
+	case isPTY:
+		ioWG.Go(func() {
+			_, _ = io.Copy(io.Discard, processPTY{ptyMaster, proc})
+		})
+	default:
 		pipeProgress = newPipeProgressTracker()
-		ioWG.Add(2)
-		go func() {
-			defer ioWG.Done()
-			defer stdoutR.Close()
+		drain := func(pipe *os.File, stdout bool) {
+			defer pipe.Close()
 			buf := make([]byte, 32*1024)
 			for {
-				n, rErr := stdoutR.Read(buf)
+				n, rErr := pipe.Read(buf)
 				if n > 0 {
 					pipeProgress.record(n)
-					chunk := make([]byte, n)
-					copy(chunk, buf[:n])
-					proc.broadcast(ProcessEvent{Data: &ProcessDataEvent{Stdout: chunk}})
+					if opts.capture != nil {
+						stream := opts.capture.stderr
+						if stdout {
+							stream = opts.capture.stdout
+						}
+						_, _ = stream.Write(buf[:n])
+					}
+					if stdout {
+						proc.broadcast(ProcessEvent{Data: &ProcessDataEvent{Stdout: buf[:n]}})
+					} else {
+						proc.broadcast(ProcessEvent{Data: &ProcessDataEvent{Stderr: buf[:n]}})
+					}
 				}
 				if rErr != nil {
 					return
 				}
 			}
-		}()
-		go func() {
-			defer ioWG.Done()
-			defer stderrR.Close()
-			buf := make([]byte, 32*1024)
-			for {
-				n, rErr := stderrR.Read(buf)
-				if n > 0 {
-					pipeProgress.record(n)
-					chunk := make([]byte, n)
-					copy(chunk, buf[:n])
-					proc.broadcast(ProcessEvent{Data: &ProcessDataEvent{Stderr: chunk}})
-				}
-				if rErr != nil {
-					return
-				}
-			}
-		}()
+		}
+		ioWG.Go(func() { drain(stdoutR, true) })
+		ioWG.Go(func() { drain(stderrR, false) })
 	}
 
 	go func() {
-		waitErr := cmd.Wait()
+		var waitErr error
+		if opts.capture != nil || session != nil {
+			waitErr = waitLimitedCommand(opts.procCtx, cmd)
+		} else {
+			waitErr = cmd.Wait()
+		}
 		if stdinW != nil {
 			// A descendant can retain the read end and leave a Write
 			// blocked under stdinMu. Close the pipe before taking the lock.
@@ -1007,18 +1019,29 @@ func (pm *processManager) startProcess(opts startProcessOpts) (*managedProcess, 
 		}
 
 		// Allow pipe/PTY readers to drain remaining buffered kernel bytes before EndEvent.
-		ioDone := make(chan struct{})
-		go func() {
-			ioWG.Wait()
-			close(ioDone)
-		}()
+		var ioDone <-chan struct{}
+		if session != nil {
+			ioDone = session.Done()
+		} else {
+			done := make(chan struct{})
+			ioDone = done
+			go func() {
+				ioWG.Wait()
+				close(done)
+			}()
+		}
 		if isPTY {
 			select {
 			case <-ioDone:
 			case <-time.After(150 * time.Millisecond):
 			}
+			// A blocked input writer may hold stdinMu until the master closes.
+			if session != nil {
+				_ = opts.shells.Remove(session.ID())
+			} else {
+				_ = ptyMaster.Close()
+			}
 			proc.stdinMu.Lock()
-			_ = proc.ptyFile.Close()
 			proc.ptyFile = nil
 			proc.stdinMu.Unlock()
 			<-ioDone
@@ -1053,6 +1076,84 @@ func buildEndEvent(ps *os.ProcessState, waitErr error) *ProcessEndEvent {
 		end.Error = &msg
 	}
 	return end
+}
+
+// ExecuteWithLimits runs a synchronous command with the same user, environment,
+// cgroup and PID-1 accounting as Start. Only this API ties lifetime to the
+// request. Exit failures and timeouts still return the captured stream heads.
+func (s *Server) ExecuteWithLimits(ctx context.Context, user UserInfo, cfg *ProcessConfig, limits OutputLimits) (*CommandOutputResult, error) {
+	if limits.Timeout < 0 || limits.MaxStdoutBytes < 0 || limits.MaxStderrBytes < 0 ||
+		limits.MaxStdoutBytes > DefaultMaxCommandOutputBytes || limits.MaxStderrBytes > DefaultMaxCommandOutputBytes {
+		return nil, newConnectError(connectInvalidArgument, "invalid command limits")
+	}
+	var cancel context.CancelFunc
+	if limits.Timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, limits.Timeout)
+	} else {
+		ctx, cancel = context.WithCancel(ctx)
+	}
+	defer cancel()
+	stop := context.AfterFunc(s.shutdownCtx, cancel)
+	defer stop()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	capture := newCommandCapture(limits)
+	proc, _, err := s.procs.startProcess(startProcessOpts{
+		user: user, defaultDirs: s.resolveBaseDir(user), defaultEnvs: s.copyDefaultEnvs(),
+		req: &StartRequest{Process: cfg, Stdin: new(false)}, capture: capture, procCtx: ctx, procCancel: cancel,
+	})
+	if err != nil {
+		return nil, err
+	}
+	<-proc.doneCh
+	return capture.result(int(proc.endEvent.ExitCode), errors.Is(ctx.Err(), context.DeadlineExceeded)), nil
+}
+
+type execRequest struct {
+	Process        *ProcessConfig `json:"process"`
+	MaxStdoutBytes int64          `json:"maxStdoutBytes"`
+	MaxStderrBytes int64          `json:"maxStderrBytes"`
+	TimeoutMs      int64          `json:"timeoutMs"`
+}
+
+func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	if !s.authorizeHTTP(r, "") {
+		writeJSONError(w, http.StatusUnauthorized, "invalid access token")
+		return
+	}
+	u, err := s.resolveHTTPUser(r, "")
+	if err != nil {
+		writeJSONError(w, http.StatusUnauthorized, "unknown user")
+		return
+	}
+	var req execRequest
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil || !decodeStrictJSON(body, &req) || req.TimeoutMs < 0 || req.TimeoutMs > int64((1<<63-1)/time.Millisecond) {
+		writeJSONError(w, http.StatusBadRequest, "invalid exec request")
+		return
+	}
+	result, err := s.ExecuteWithLimits(r.Context(), u, req.Process, OutputLimits{
+		MaxStdoutBytes: req.MaxStdoutBytes, MaxStderrBytes: req.MaxStderrBytes, Timeout: time.Duration(req.TimeoutMs) * time.Millisecond,
+	})
+	if err != nil {
+		writeProcessError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+func writeProcessError(w http.ResponseWriter, err error) {
+	var e *connectError
+	if errors.As(err, &e) {
+		writeJSONError(w, connectHTTPStatus(e.Code), e.Message)
+		return
+	}
+	writeJSONError(w, http.StatusInternalServerError, "process unavailable")
 }
 
 // ---- ConnectRPC process.Process HTTP handlers ----
