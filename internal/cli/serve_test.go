@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -403,6 +404,47 @@ func TestGatewayDoctorRegistryOnlyChecksDSNOffline(t *testing.T) {
 			}
 			t.Fatalf("missing redacted DSN check: %+v", result.Checks)
 		})
+	}
+}
+
+func TestServeSIGHUPReload(t *testing.T) {
+	cfg, _, issue := gatewayServeFixture(t)
+	cert, err := nodeagent.NewReloaderTLS(&cfg.TLS, cfg.GatewayIdentity, x509.ExtKeyUsageClientAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := nodeagent.ClientTLS(cfg.TLS, cfg.GatewayIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := client.GetClientCertificate(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan error, 1)
+	stop := watchCredentials(t.Context(), slog.New(slog.DiscardHandler), func(ctx context.Context, interval time.Duration, hup <-chan os.Signal, onError func(error)) {
+		core.WatchReload(ctx, interval, hup, func() error {
+			err := cert.Reload()
+			ready <- err
+			return err
+		}, onError)
+	})
+	defer stop()
+	issue(cfg.GatewayIdentity, x509.ExtKeyUsageClientAuth)
+	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-ready:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("SIGHUP did not trigger reload")
+	}
+	next, err := client.GetClientCertificate(nil)
+	if err != nil || first.Leaf.Equal(next.Leaf) {
+		t.Fatalf("mTLS client did not present renewed leaf: %v", err)
 	}
 }
 

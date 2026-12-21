@@ -108,6 +108,40 @@ func TestCertReloaderLoadAndRotate(t *testing.T) {
 	}
 }
 
+func TestServiceTLSReloadValidatesBeforePublishing(t *testing.T) {
+	files := testCertReloader(t, makeReloadPair(t, 1))
+	r, err := NewServiceCertReloader(files.certFile, files.keyFile, func(cert *tls.Certificate) error {
+		if cert.Leaf.SerialNumber.Int64() == 2 {
+			return os.ErrPermission
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := activeCertificate(t, r)
+	makeReloadPair(t, 2).write(t, r.certFile, r.keyFile)
+	if r.Reload() == nil || activeCertificate(t, r) != first {
+		t.Fatal("published rejected identity")
+	}
+	makeReloadPair(t, 3).write(t, r.certFile, r.keyFile)
+	if err := os.Chmod(r.keyFile, 0400); err != nil {
+		t.Fatal(err)
+	}
+	if r.Reload() == nil || activeCertificate(t, r) != first {
+		t.Fatal("service accepted a non-0600 private key")
+	}
+	if err := os.Chmod(r.keyFile, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(r.keyFile, r.keyFile+".other"); err != nil {
+		t.Fatal(err)
+	}
+	if r.Reload() == nil || activeCertificate(t, r) != first {
+		t.Fatal("service accepted a linked private key")
+	}
+}
+
 func TestCertReloaderInvalidFiles(t *testing.T) {
 	pair, other := makeReloadPair(t, 1), makeReloadPair(t, 2)
 	const label = "SENSITIVE PEM LABEL"

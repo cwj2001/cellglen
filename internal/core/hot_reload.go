@@ -21,6 +21,8 @@ import (
 type CertReloader struct {
 	certFile string
 	keyFile  string
+	service  bool
+	verify   func(*tls.Certificate) error
 	now      func() time.Time
 	mu       sync.Mutex
 	cert     atomic.Pointer[tls.Certificate]
@@ -28,7 +30,16 @@ type CertReloader struct {
 
 // NewCertReloader loads and validates the initial certificate and private key.
 func NewCertReloader(certFile, keyFile string) (*CertReloader, error) {
-	r := &CertReloader{certFile: certFile, keyFile: keyFile}
+	return (&CertReloader{certFile: certFile, keyFile: keyFile}).init()
+}
+
+// NewServiceCertReloader requires an owned 0600 key and runs verify, if set,
+// before publishing the initial identity or any replacement.
+func NewServiceCertReloader(certFile, keyFile string, verify func(*tls.Certificate) error) (*CertReloader, error) {
+	return (&CertReloader{certFile: certFile, keyFile: keyFile, service: true, verify: verify}).init()
+}
+
+func (r *CertReloader) init() (*CertReloader, error) {
 	if err := r.Reload(); err != nil {
 		return nil, err
 	}
@@ -49,11 +60,12 @@ func (r *CertReloader) Reload() error {
 }
 
 func (r *CertReloader) load() (*tls.Certificate, error) {
-	keyPEM, err := readTLSFile(r.keyFile, true)
+	keyPEM, err := readReloadFile(r.keyFile, true, r.service)
 	if err != nil {
 		return nil, fmt.Errorf("read private key: %w", err)
 	}
-	certPEM, err := readTLSFile(r.certFile, false)
+	defer clear(keyPEM)
+	certPEM, err := readReloadFile(r.certFile, false, false)
 	if err != nil {
 		return nil, fmt.Errorf("read certificate: %w", err)
 	}
@@ -79,13 +91,24 @@ func (r *CertReloader) load() (*tls.Certificate, error) {
 	if at.After(cert.Leaf.NotAfter) {
 		return nil, errors.New("certificate has expired")
 	}
+	if r.verify != nil {
+		if err := r.verify(&cert); err != nil {
+			return nil, err
+		}
+	}
 	return &cert, nil
 }
 
-func readTLSFile(path string, privateKey bool) ([]byte, error) {
+// ReadPrivateReloadFile reads an owned, single-link regular 0600 file of at
+// most 1 MiB. Check the descriptor we read, not a path a rename can replace.
+func ReadPrivateReloadFile(path string) ([]byte, error) {
+	return readReloadFile(path, true, true)
+}
+
+func readReloadFile(path string, private, service bool) ([]byte, error) {
 	// A FIFO must not block open before we can check the descriptor's type.
 	flags := syscall.O_RDONLY | syscall.O_CLOEXEC | syscall.O_NONBLOCK
-	if privateKey {
+	if private {
 		flags |= syscall.O_NOFOLLOW
 	}
 	f, err := os.OpenFile(path, flags, 0)
@@ -100,12 +123,13 @@ func readTLSFile(path string, privateKey bool) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, errors.New("not a regular file")
 	}
-	if privateKey {
-		if info.Mode().Perm()&^0o600 != 0 {
-			return nil, errors.New("unsafe private key permissions")
+	if private {
+		st := info.Sys().(*syscall.Stat_t)
+		if info.Mode().Perm()&^0o600 != 0 || service && (info.Mode().Perm() != 0o600 || st.Uid != uint32(os.Geteuid())) {
+			return nil, errors.New("unsafe private file permissions or owner")
 		}
-		if info.Sys().(*syscall.Stat_t).Nlink != 1 {
-			return nil, errors.New("private key must have exactly one link")
+		if st.Nlink != 1 {
+			return nil, errors.New("private file must have exactly one link")
 		}
 	}
 	if info.Size() > 1<<20 {
@@ -145,6 +169,12 @@ func (r *CertReloader) LeafNotAfter() time.Time {
 
 // Watch reloads on hup signals and positive-interval ticks until ctx is canceled.
 func (r *CertReloader) Watch(ctx context.Context, interval time.Duration, hup <-chan os.Signal, onError func(error)) {
+	WatchReload(ctx, interval, hup, r.Reload, onError)
+}
+
+// WatchReload serializes reloads so a single signal refreshes all identities
+// of a service, without competing readers on the signal channel.
+func WatchReload(ctx context.Context, interval time.Duration, hup <-chan os.Signal, reload func() error, onError func(error)) {
 	var ticks <-chan time.Time
 	if interval > 0 {
 		ticker := time.NewTicker(interval)
@@ -162,7 +192,7 @@ func (r *CertReloader) Watch(ctx context.Context, interval time.Duration, hup <-
 			}
 		case <-ticks:
 		}
-		if err := r.Reload(); err != nil && onError != nil {
+		if err := reload(); err != nil && onError != nil {
 			onError(err)
 		}
 	}

@@ -7,6 +7,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"time"
+
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
@@ -15,13 +23,6 @@ import (
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/worker"
 	"golang.org/x/sys/unix"
-	"io"
-	"net/http"
-	"net/url"
-	"os"
-	"path/filepath"
-	"regexp"
-	"time"
 )
 
 var identifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,100}$`)
@@ -30,6 +31,12 @@ type TLSFiles struct {
 	CertFile string `json:"certFile"`
 	KeyFile  string `json:"keyFile"`
 	CAFile   string `json:"caFile"`
+	live     *tlsIdentity
+}
+
+type tlsIdentity struct {
+	cert  *core.CertReloader
+	roots *x509.CertPool
 }
 
 type PSIConfig struct {
@@ -207,29 +214,87 @@ func endpoint(raw string) (*url.URL, error) {
 	u.Path = ""
 	return u, nil
 }
-func tlsMaterial(c TLSFiles, own string) (*tls.Config, error) {
-	f, e := privateFile(c.KeyFile)
-	if e != nil {
-		return nil, e
+
+// NewReloaderTLS binds one identity to all copies of files before constructing
+// listeners or transports. Trust roots and the exact role are pinned at startup.
+func NewReloaderTLS(files *TLSFiles, own string, usages ...x509.ExtKeyUsage) (*core.CertReloader, error) {
+	if own == "" {
+		return nil, errors.New("TLS identity required")
 	}
-	f.Close()
-	cert, e := tls.LoadX509KeyPair(c.CertFile, c.KeyFile)
-	if e != nil {
-		return nil, errors.New("cannot load node TLS identity")
+	if len(usages) == 0 {
+		usages = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}
 	}
-	leaf, e := x509.ParseCertificate(cert.Certificate[0])
-	if e != nil || leaf.Subject.CommonName == "" || (own != "" && leaf.Subject.CommonName != own) {
-		return nil, errors.New("TLS certificate role identity mismatch")
+	id, err := loadTLSIdentity(*files, own, usages)
+	if err != nil {
+		return nil, err
 	}
-	data, e := os.ReadFile(c.CAFile)
-	if e != nil {
+	files.live = id
+	return id.cert, nil
+}
+
+func loadTLSIdentity(c TLSFiles, own string, usages []x509.ExtKeyUsage) (*tlsIdentity, error) {
+	data, err := os.ReadFile(c.CAFile)
+	if err != nil {
 		return nil, errors.New("cannot load node TLS trust")
 	}
 	roots := x509.NewCertPool()
 	if !roots.AppendCertsFromPEM(data) {
 		return nil, errors.New("invalid node TLS trust")
 	}
-	return &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, RootCAs: roots, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert}, nil
+	cert, err := core.NewServiceCertReloader(c.CertFile, c.KeyFile, func(pair *tls.Certificate) error {
+		if cn := pair.Leaf.Subject.CommonName; cn == "" || own != "" && cn != own {
+			return errors.New("TLS certificate role identity mismatch")
+		}
+		opts := x509.VerifyOptions{Roots: roots}
+		if len(pair.Certificate) > 1 {
+			opts.Intermediates = x509.NewCertPool()
+			for _, der := range pair.Certificate[1:] {
+				issuer, err := x509.ParseCertificate(der)
+				if err != nil {
+					return errors.New("invalid TLS certificate chain")
+				}
+				opts.Intermediates.AddCert(issuer)
+			}
+		}
+		// Verify accepts any listed usage; a dual-role leaf must support both.
+		for _, usage := range usages {
+			opts.KeyUsages = []x509.ExtKeyUsage{usage}
+			if _, err := pair.Leaf.Verify(opts); err != nil {
+				return errors.New("untrusted TLS certificate or incorrect role usage")
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &tlsIdentity{cert: cert, roots: roots}, nil
+}
+
+func tlsMaterial(c TLSFiles, own string) (*tls.Config, error) {
+	id := c.live
+	if id == nil {
+		var err error
+		id, err = loadTLSIdentity(c, own, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+	cert, err := id.cert.GetCertificate(nil)
+	if err != nil || own != "" && cert.Leaf.Subject.CommonName != own {
+		return nil, errors.New("TLS certificate role identity mismatch")
+	}
+	tc := &tls.Config{
+		MinVersion: tls.VersionTLS13, RootCAs: id.roots, ClientCAs: id.roots,
+		ClientAuth:     tls.RequireAndVerifyClientCert,
+		GetCertificate: id.cert.GetCertificate, GetClientCertificate: id.cert.GetClientCertificate,
+	}
+	// Offline callers inspect the leaf. Live listeners must leave Certificates
+	// empty so that even IP clients without SNI consult GetCertificate.
+	if c.live == nil {
+		tc.Certificates = []tls.Certificate{*cert}
+	}
+	return tc, nil
 }
 
 // ServerTLS permits public clients without certificates; private handlers must
@@ -238,6 +303,7 @@ func ServerTLS(c TLSFiles) (*tls.Config, error) {
 	tc, e := tlsMaterial(c, "")
 	if e == nil {
 		tc.ClientAuth = tls.VerifyClientCertIfGiven
+		tc.GetClientCertificate = nil
 	}
 	return tc, e
 }
@@ -250,8 +316,25 @@ func ClientTLS(c TLSFiles, ownIdentity string) (*tls.Config, error) {
 
 var errTLSPeerRoleMismatch = errors.New("TLS peer role mismatch")
 
+// InjectTraceparent propagates the current server span to a node request.
+func InjectTraceparent(r *http.Request) {
+	if tc, ok := observability.TraceContextFromContext(r.Context()); ok {
+		if r.Header == nil {
+			r.Header = make(http.Header)
+		}
+		_ = observability.InjectTraceparent(r.Header, tc)
+	}
+}
+
 func transport(c TLSFiles, own, peer string) (*http.Transport, error) {
-	tc, e := tlsMaterial(c, own)
+	// A new directory pin still requires valid files. Existing transports keep
+	// their last good identity even if this check rejects the new peer.
+	if c.live != nil {
+		if err := c.live.cert.Reload(); err != nil {
+			return nil, err
+		}
+	}
+	tc, e := ClientTLS(c, own)
 	if e != nil {
 		return nil, e
 	}
