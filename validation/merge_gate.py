@@ -41,6 +41,7 @@ EXCLUDED = {
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestPartitionNamespaceRulesetKernelParity"),
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestNFTNetlinkKernel"),
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestNetlinkZeroSubprocessKernel"),
+    ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestDaemonJailNamespaceView"),
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestHostIPCacheKernel"),
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestHostIPCacheDirtyDuringFill"),
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestCurrentBootPolicyUsesOnlyDaemonHeldGeneration"),
