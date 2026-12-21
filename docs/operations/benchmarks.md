@@ -1,8 +1,24 @@
 # Benchmarks and capacity sizing
 
-This page records the **`v0.4.1`** heavy benchmark matrix (high concurrency, `c=1000` burst, end-to-end physical reclaim, `500`-VM density + balloon reclaim, `2c4G` heavy coding-agent `/dev/shm` workload, and 2-node cluster + active-active PG idempotency), the **`v0.4.0`** single-host & 2-node verification, **`v0.3.1` vs. `v0.3.0` vs. `v0.2.0` vs. `v0.1.0`** comparisons, and the full **`v0.1.0`** bare-metal, HA chaos, dual-worker, and 24-hour soak baselines. MiB totals and per-VM means are independently rounded, and percentiles are shown as recorded; benchmark on your own hardware to size production workloads.
+This page records the **`v0.5.0`** 2-node verification & air-gapped `virtio-vsock` throughput results, the **`v0.4.1`** heavy benchmark matrix (high concurrency, `c=1000` burst, end-to-end physical reclaim, `500`-VM density + balloon reclaim, `2c4G` heavy coding-agent `/dev/shm` workload, and 2-node cluster + active-active PG idempotency), the **`v0.4.0`** single-host & 2-node verification, **`v0.3.1` vs. `v0.3.0` vs. `v0.2.0` vs. `v0.1.0`** comparisons, and the full **`v0.1.0`** bare-metal, HA chaos, dual-worker, and 24-hour soak baselines. MiB totals and per-VM means are independently rounded, and percentiles are shown as recorded; benchmark on your own hardware to size production workloads.
 
 Benchmark harnesses live in [`validation/benchmarks/`](https://github.com/cwj2001/cellglen/blob/main/validation/benchmarks/README.md) — **destructive tests intended only for dedicated, disposable test deployments.**
+
+## v0.5.0 real-KVM 2-node verification and `virtio-vsock` throughput (`main @ ab1579c8`)
+
+Measured on real Firecracker `v1.17.0` nested-KVM hosts (`32c / 62.5 GiB` + `16c / 31.1 GiB` + PostgreSQL `16` + MinIO, default `sandboxd` HTTP/1.1 keep-alives ON, `7/7` tracks / `42/42` assertions PASS, `0` residue):
+
+| Track | Workload | Key Results |
+| --- | --- | --- |
+| **S1** Air-gapped `virtio-vsock` vs. `netns` (`base-vsock` vs `base-v050`, UFFD) | Single create & pooled keep-alive reuse | Single create `142.69 ms` (`0` netns/veth/tap/nftables, guest `ifaces=lo`, `guest_cid: 3`); sequential `guestproxy` keep-alive `/workspace/checkpoints` -> `process.Process/Start` `0` stream truncation |
+| | `c=32` (`64` VMs, default keep-alive ON) | **`64/64`** (`0` `502`/`503`), **`54.41 creates/s` (`+50.9%` vs. `netns` `36.06/s`)**, P50 **`521.57 ms` (`-33.6%`)**, P95 **`605.85 ms` (`-34.3%`)**, P99 **`931.84 ms` (`-27.4%`)**, `0` netns/CID collisions |
+| | `c=64` (`64` VMs, default keep-alive ON) | **`64/64`** (`0` `502`/`503`), **`46.84 creates/s` (`+37.0%` vs. `netns` `34.19/s`)**, P50 **`888.14 ms` (`-23.8%`)**, P95 **`1,248.30 ms` (`-32.1%`)**, P99 **`1,364.96 ms` (`-27.0%`)**, `0` netns/CID collisions |
+| **S2** Dual RO `virtio-blk` & custom boot spec | `ro0` + `ro1` (`is_read_only: true, discard: false`) & `(2c, 1024 MiB)` | `base-ro0` (`197.28 ms`) & dual `ro0+ro1` verified RO in `GET /vm/config` and guest (`ro=1`, writes refused, host SHA-256 unchanged); custom `(2 vCPU, 1024 MiB)` cold boot `1,121.37 ms` |
+| **S3** In-guest `FICLONE` `/workspace/checkpoints` | Public HTTPS (`guestproxy`, 10-op loop + `1 MiB` rollback) | Unauth `401`, `100%` SHA-256 rollback & rogue file purge; create **P50 `1.87 ms`** (P95 `7.17 ms`), restore **P50 `2.02 ms`** (P95 `10.66 ms`), delete **`1.28 ms`** |
+| **S4** RL `fork-from-step` + `batch` + `S3-FIFO` | `1 -> 8` dirty (`16 MiB`) fork + batch create/rewind/delete | **`1 -> 8` in `511.97 ms` (`64.0 ms/branch`)**, `8/8` isolated SHA-256 verified, **`88%` `S3FIFOCache` hit ratio** (`1,792` hits / `256` misses); batch `4/4` create (`268.09 ms`) + `13/13` mixed ops (`404.61 ms`) |
+| **S5** Zero-restart PG `NodeRegistry` + Gateway | Dynamic `register/label/fence/remove`, `Taints`, `NodeConditions` | Standalone `serve gateway` (`nodes: []`) hot-refreshed routing (`200 OK`); tainted nodes shed `503` unless tolerated; `HelperDegraded=True` shifted `4/4` new creates cleanly; `REDMetrics` & `AsyncEventSink` (`48` JSONL events) verified |
+| **S6** `egressbroker` v2 + `parZstd` S3 | Streaming header/split-chunk redaction, `autoPause` & `parZstd` (`4` workers) | Single-chunk, `X-Echo-Auth` header & split-chunk scrubbed, `Accept-Encoding` stripped, unsolicited gzip failed closed (`502`); sealed dynamic rules survived `autoPause` wake (`548.20 ms`); `parZstd` S3 publish (`2,426.05 ms`) + restore (`1,718.61 ms`) `100%` SHA-256 verified |
+| **S7** Ops hardening | `forwarding_budget 16/64`, `runtimeCPU` reboot unlock, `55%` breaker | `17th` stream shed `503` while quiet neighbor succeeded; empty-custody reboot unlock verified; `66.7%` fenced held `0` relocations, `25.0%` dead relocated remote VM in `4,212.57 ms` intact |
 
 ## v0.4.1 real-KVM heavy benchmark matrix (`main @ 9f0e1bd9`)
 
