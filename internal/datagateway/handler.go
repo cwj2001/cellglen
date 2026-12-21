@@ -223,6 +223,7 @@ func rewriteProxyRequest(request *httputil.ProxyRequest) {
 		out.URL.Path = selection.Path
 		out.URL.RawPath = selection.RawPath
 	} else {
+		nodeagent.InjectTraceparent(out)
 		out.URL.Path = target.Path + selection.Path
 		out.URL.RawPath = ""
 		if selection.RawPath != "" {

@@ -135,18 +135,32 @@ type NodeConfig struct {
 	DiskSizeMB   int    `json:"diskSizeMB"`
 }
 
+// NodeHardwareFingerprint describes host capabilities, not node identity or
+// allocatable capacity. Unknown observations are omitted where applicable.
+type NodeHardwareFingerprint struct {
+	Architecture        string `json:"architecture"`
+	CPUModel            string `json:"cpuModel,omitempty"`
+	VCPUs               int    `json:"vcpus"`
+	TotalRAMBytes       uint64 `json:"totalRAMBytes,omitempty"`
+	KernelRelease       string `json:"kernelRelease,omitempty"`
+	KVMAvailable        bool   `json:"kvmAvailable"`
+	VhostVSockAvailable bool   `json:"vhostVSockAvailable"`
+	StateFilesystem     string `json:"stateFilesystem,omitempty"`
+}
+
 type NodeHeartbeat struct {
-	ID               string   `json:"id"`
-	Incarnation      string   `json:"incarnation"`
-	TemplateID       string   `json:"templateId"`
-	CPUCount         int      `json:"cpuCount"`
-	MemoryMB         int      `json:"memoryMB"`
-	DiskSizeMB       int      `json:"diskSizeMB"`
-	Accepting        bool     `json:"accepting"`
-	CPUCapacityMilli int64    `json:"cpuCapacityMilli"`
-	MemoryPoolBytes  uint64   `json:"memoryPoolBytes"`
-	ActiveInstances  int      `json:"activeInstances"`
-	ReadyTemplates   []string `json:"readyTemplates,omitempty"`
+	ID               string                   `json:"id"`
+	Incarnation      string                   `json:"incarnation"`
+	TemplateID       string                   `json:"templateId"`
+	CPUCount         int                      `json:"cpuCount"`
+	MemoryMB         int                      `json:"memoryMB"`
+	DiskSizeMB       int                      `json:"diskSizeMB"`
+	Accepting        bool                     `json:"accepting"`
+	CPUCapacityMilli int64                    `json:"cpuCapacityMilli"`
+	MemoryPoolBytes  uint64                   `json:"memoryPoolBytes"`
+	ActiveInstances  int                      `json:"activeInstances"`
+	ReadyTemplates   []string                 `json:"readyTemplates,omitempty"`
+	Hardware         *NodeHardwareFingerprint `json:"hardware,omitempty"`
 }
 
 const (

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -29,6 +30,7 @@ Subcommands:
   node list
   node sandboxes ID
   node policy get ID
+  node drain ID [--grace-period DURATION] [--max-unavailable N] [--max-unavailable-percent N] [--dry-run] [--json]
   node drain ID [--reason TEXT] [--wait] [--wait-timeout DURATION] [--action-id ID] [--incarnation STR --expected-revision N --max-instances N --max-snapshots N] [--receipt NEW_FILE]
   node ready ID [--reason TEXT] [--action-id ID] [--incarnation STR --expected-revision N --max-instances N --max-snapshots N] [--receipt NEW_FILE]
   node action ACTION_ID
@@ -37,6 +39,8 @@ Subcommands:
 Notes:
   - Use the node's revision from 'node registry' for label (replaces all
     labels) and remove, not the directory revision or policy revision.
+  - Active drain uses the management API. Operator profiles keep bare drain
+    policy-only; use --dry-run to preview or --max-unavailable N to evict.
   - When --incarnation/--expected-revision/--max-instances/--max-snapshots are
     omitted, drain/ready first reads GET /internal/nodes/ID/policy to obtain
     the current CAS tuple before submitting the 5-field policy action.
@@ -62,6 +66,56 @@ type nodeStateOptions struct {
 	receipt          string
 	wait             bool
 	waitTimeout      time.Duration
+	drain            *activeDrainRequest
+	bare             bool
+	json             bool
+}
+
+type activeDrainRequest struct {
+	GraceSeconds int64 `json:"gracePeriodSeconds"`
+	Count        int   `json:"maxUnavailable"`
+	Percent      int   `json:"maxUnavailablePercent"`
+	DryRun       bool  `json:"dryRun"`
+}
+
+func (d *activeDrainRequest) setGrace(value string) error {
+	if _, err := strconv.ParseUint(value, 10, 64); err == nil {
+		value += "s"
+	}
+	grace, err := time.ParseDuration(value)
+	if err != nil || grace < 0 || grace%time.Second != 0 {
+		return errInput
+	}
+	d.GraceSeconds = int64(grace / time.Second)
+	return nil
+}
+
+func clusterEventsPath(args []string) (string, bool, error) {
+	f := flags("cluster events")
+	node := f.String("node", "", "")
+	limit := f.Int("limit", 100, "")
+	f.Uint64("after", 0, "")
+	asJSON := f.Bool("json", false, "")
+	if err := f.Parse(args); err != nil {
+		return "", *asJSON, flagParseHint(err)
+	}
+	if f.NArg() != 0 || *limit < 1 || *limit > 1000 || *node != "" && !registryName(*node, 64) {
+		return "", *asJSON, hintErr("usage: cellglen cluster events [--node ID] [--limit 1..1000] [--after SEQUENCE]")
+	}
+	q := url.Values{}
+	f.Visit(func(v *flag.Flag) {
+		if v.Name != "json" {
+			q.Set(v.Name, v.Value.String())
+		}
+	})
+	if q.Has("node") && *node == "" {
+		return "", *asJSON, hintErr("--node requires a node ID")
+	}
+	path := "/v2/cluster/events"
+	if len(q) > 0 {
+		path += "?" + q.Encode()
+	}
+	return path, *asJSON, nil
 }
 
 type nodePolicySnapshot struct {
@@ -115,6 +169,14 @@ func parseNodeStateArgs(verb string, args []string) (nodeStateOptions, helpKind,
 	receipt := f.String("receipt", "", "")
 	wait := f.Bool("wait", false, "")
 	waitTimeout := f.Duration("wait-timeout", 5*time.Minute, "")
+	var drain activeDrainRequest
+	if verb == "drain" {
+		f.Func("grace-period", "", drain.setGrace)
+		f.IntVar(&drain.Count, "max-unavailable", 0, "")
+		f.IntVar(&drain.Percent, "max-unavailable-percent", 0, "")
+		f.BoolVar(&drain.DryRun, "dry-run", false, "")
+		f.BoolVar(&o.json, "json", false, "")
+	}
 
 	if err := f.Parse(args[1:]); err != nil {
 		return o, helpNone, flagParseHint(err)
@@ -124,6 +186,34 @@ func parseNodeStateArgs(verb string, args []string) (nodeStateOptions, helpKind,
 	}
 	supplied := map[string]bool{}
 	f.Visit(func(v *flag.Flag) { supplied[v.Name] = true })
+	if verb == "drain" {
+		var active, policy bool
+		for name := range supplied {
+			switch name {
+			case "grace-period", "max-unavailable", "max-unavailable-percent", "dry-run":
+				active = true
+			case "json":
+			default:
+				policy = true
+			}
+		}
+		if active && policy {
+			return o, helpNone, hintErr("active eviction and policy-only drain flags cannot be combined")
+		}
+		if !policy {
+			if !registryName(o.nodeID, 64) {
+				return o, helpNone, hintErr("invalid node ID")
+			}
+			if !supplied["max-unavailable"] && !supplied["max-unavailable-percent"] {
+				drain.Count = 1
+			}
+			if drain.Count < 0 || drain.Percent < 0 || drain.Percent > 100 {
+				return o, helpNone, hintErr("--max-unavailable must be non-negative and --max-unavailable-percent must be 0..100")
+			}
+			o.drain, o.bare = &drain, !active
+			return o, helpNone, nil
+		}
+	}
 
 	if (supplied["wait"] || supplied["wait-timeout"]) && verb != "drain" {
 		return o, helpNone, hintErr("--wait and --wait-timeout are only supported for 'node drain'")

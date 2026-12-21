@@ -10,6 +10,9 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/buildinfo"
@@ -19,6 +22,26 @@ import (
 	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
+
+// Each serving role has one signal subscription and one reload loop. Stop
+// both on every exit path, including startup or listener failures.
+func watchCredentials(ctx context.Context, log *slog.Logger, watch func(context.Context, time.Duration, <-chan os.Signal, func(error))) func() {
+	ctx, cancel := context.WithCancel(ctx)
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		watch(ctx, time.Minute, hup, func(error) {
+			log.Warn("credential reload failed; retaining last valid credentials")
+		})
+	}()
+	return func() {
+		signal.Stop(hup)
+		cancel()
+		<-done
+	}
+}
 
 func runServe(ctx context.Context, args []string, out, diag io.Writer) int {
 	if len(args) == 0 || isHelpToken(args[0]) {
@@ -111,11 +134,16 @@ func serveController(ctx context.Context, args []string, out io.Writer, logger *
 		}
 		return publishErr
 	}
+	hot, err := server.NewServerHotReloader(*configPath, &cfg)
+	if err != nil {
+		return err
+	}
 	app, err := server.New(ctx, cfg)
 	if err != nil {
 		return err
 	}
 	defer app.Close()
+	defer watchCredentials(ctx, logger, hot.Watch)()
 	listener, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return err
@@ -126,7 +154,7 @@ func serveController(ctx context.Context, args []string, out io.Writer, logger *
 		return err
 	}
 	httpServer := &http.Server{
-		Handler:           app,
+		Handler:           server.WrapTraceparent(app.WithHealthProbes(app)),
 		TLSConfig:         tlsConfig,
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       90 * time.Second,
@@ -193,11 +221,17 @@ func serveNodeAgentConfig(ctx context.Context, path string) error {
 	if err != nil {
 		return fmt.Errorf("cannot initialize native execution engine: %w", err)
 	}
+	cert, err := nodeagent.NewReloaderTLS(&c.TLS, c.ID)
+	if err != nil {
+		return err
+	}
 	agent, err := nodeagent.New(c, engine, resources)
 	if err != nil {
 		return err
 	}
 	defer agent.Close()
+	agent.InitHardware()
+	defer watchCredentials(ctx, slog.Default(), cert.Watch)()
 	return agent.Run(ctx)
 }
 
@@ -227,6 +261,7 @@ func serveGateway(ctx context.Context, args []string, out io.Writer, logger *slo
 		return err
 	}
 	defer app.Close()
+	defer watchCredentials(ctx, logger, app.WatchTLS)()
 
 	registry := cfg.NodeRegistry
 	if registry == nil || !registry.Enabled {

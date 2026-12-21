@@ -3,9 +3,11 @@ package datagateway
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net"
 	"net/http"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -14,6 +16,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/observability"
 )
 
 // Gateway owns only data transports and a snapshot of the node directory. New
@@ -21,6 +24,8 @@ import (
 type Gateway struct {
 	listen        string
 	tls           *tls.Config
+	publicCert    *core.CertReloader
+	clientCert    *core.CertReloader
 	handler       http.Handler
 	clientConfig  nodeagent.DataClientConfig
 	staticPins    []Node
@@ -34,24 +39,22 @@ func New(cfg Config) (*Gateway, error) {
 	if err != nil {
 		return nil, err
 	}
-	tc, err := publicTLS(cfg)
+	tc, public, err := publicTLS(cfg.PublicTLS)
+	if err != nil {
+		return nil, err
+	}
+	client, err := nodeagent.NewReloaderTLS(&cfg.TLS, cfg.GatewayIdentity, x509.ExtKeyUsageClientAuth)
 	if err != nil {
 		return nil, err
 	}
 	g := &Gateway{
-		listen: cfg.Listen, tls: tc,
+		listen: cfg.Listen, tls: tc, publicCert: public, clientCert: client,
 		clientConfig: nodeagent.DataClientConfig{
 			ClusterID: cfg.ClusterID, GatewayIdentity: cfg.GatewayIdentity, Generation: 1, TLS: cfg.TLS,
 		},
 	}
 	if cfg.NodeRegistry != nil && cfg.NodeRegistry.Enabled {
 		g.staticPins = slices.Clone(cfg.Nodes)
-		if len(initial) == 0 {
-			// An empty directory must not bypass startup validation of mTLS.
-			if _, err := nodeagent.ClientTLS(cfg.TLS, cfg.GatewayIdentity); err != nil {
-				return nil, err
-			}
-		}
 	}
 	if err := g.installNodes(nil, initial); err != nil {
 		return nil, err
@@ -61,18 +64,37 @@ func New(cfg Config) (*Gateway, error) {
 		MaxConcurrentTCPTunnels: cfg.MaxConcurrentTCPTunnels,
 	})
 	data.tunnelCtx, g.revokeTunnels = context.WithCancel(context.Background())
-	g.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	g.handler = observability.TraceparentMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if guestproxy.HasSelection(r) || guestproxy.HasHostSelection(r, data.sandboxDomain) || guestproxy.IsTCPTunnelUpgrade(r) {
 			data.ServeHTTP(w, r)
 			return
 		}
-		if r.Method == http.MethodGet && r.URL.EscapedPath() == "/healthz" {
-			w.WriteHeader(http.StatusNoContent)
-			return
+		if r.Method == http.MethodGet {
+			switch r.URL.EscapedPath() {
+			case "/healthz":
+				w.WriteHeader(http.StatusNoContent)
+				return
+			case "/livez":
+				nodeagent.WriteProbe(w, r, map[string]bool{"process": true})
+				return
+			case "/readyz":
+				nodeagent.WriteProbe(w, r, map[string]bool{"nodes": len(g.currentNodes()) > 0})
+				return
+			}
 		}
 		data.ServeHTTP(w, r)
-	})
+	}), false)
 	return g, nil
+}
+
+// WatchTLS refreshes the listener and all current and future node transports.
+// One invalid pair does not prevent renewal of the other identity.
+func (g *Gateway) WatchTLS(ctx context.Context, interval time.Duration, hup <-chan os.Signal, onError func(error)) {
+	core.WatchReload(ctx, interval, hup, g.reloadTLS, onError)
+}
+
+func (g *Gateway) reloadTLS() error {
+	return errors.Join(g.publicCert.Reload(), g.clientCert.Reload())
 }
 
 func (g *Gateway) resolve(id string) (DataTarget, error) {

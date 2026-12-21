@@ -47,6 +47,19 @@ type HeartbeatPayload struct {
 	Conditions []NodeConditionReport `json:"conditions,omitempty"`
 }
 
+// InitHardware publishes the startup hardware fingerprint for Info and
+// heartbeats. Call it once after New and before Run.
+func (a *Agent) InitHardware() {
+	hardware := CaptureHardwareFingerprint(a.cfg.StateDir)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	snapshot := *a.infoEnvelope.current.Load()
+	info := *snapshot.info
+	info.Heartbeat.Hardware = &hardware
+	snapshot.info = &info
+	a.infoEnvelope.current.Store(&snapshot)
+}
+
 var nodeConditionTypes = [...]string{NodeConditionKVMUnavailable, NodeConditionStorageUnreachable, NodeConditionMemoryPressure, NodeConditionDiskPressure, NodeConditionHelperDegraded}
 var nodeConditionReason = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`)
 

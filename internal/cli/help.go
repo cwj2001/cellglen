@@ -34,6 +34,7 @@ Operations & Diagnostics:
   secret            Manage write-only encrypted secrets for E2B network.rules
   egress            Inspect kernel-enforced sandbox egress audit records
   diagnostics       Inspect node, sandbox, backlog, operation, and metrics diagnostics
+  debug bundle      Write a redacted diagnostic archive
   config            Validate client profiles and deployment configurations
   version           Print compiled build identity
 
@@ -100,7 +101,8 @@ Examples:
 const servePrimaryHelp = `Usage: cellglen serve ROLE -config FILE [OPTIONS]
 
 Run a foreground CellGlen daemon role (used by systemd units and direct foreground
-supervision). Handles SIGINT and SIGTERM cleanly.
+supervision). Handles SIGINT and SIGTERM cleanly. Leaf certificates and
+controller key hashes reload on SIGHUP and every minute.
 
 Roles:
   serve controller -config FILE [--version] [--publish-config --expected-revision N]
@@ -153,6 +155,7 @@ Subcommands:
   cluster gateway-bundle     Sign a standalone data-gateway bundle (auto-fills incarnations from PG)
   cluster join               Verify and extract a controller, node, or gateway bundle on a target host
   cluster status             Inspect published PG revision, cluster nodes, and config drift
+  cluster events             Read a page of recent cluster operations
   cluster publish            Publish controller.json topology to PostgreSQL
   cluster node-remove        Safely remove a worker node from controller.json (and publish)
   cluster renew-certs        Renew primary controller or local leaf TLS certs from existing CA
@@ -161,9 +164,24 @@ Subcommands:
 Examples:
   cellglen cluster init --dir /srv/cellglen-controller --advertise 10.0.0.10:8443 --postgres-dsn-file /srv/secrets/pg.dsn --set-default-profile
   cellglen cluster status --dir /srv/cellglen-controller
+  cellglen cluster events --node worker-1 --limit 50 --after 42
   cellglen cluster publish --dir /srv/cellglen-controller --dry-run
 
 Run 'cellglen cluster <subcommand> --help' for options, or '--help-advanced' for low-level flags.
+`
+
+const clusterEventsHelp = `Usage: cellglen cluster events [--node ID] [--limit N] [--after SEQUENCE] [--json]
+
+Read recent cluster events (limit 1..1000, default 100). Use nextSinceId as
+--after to continue. A truncated page means older events have expired.
+`
+
+const debugHelp = `Usage: cellglen debug bundle [--out PATH] [--url ORIGIN]
+
+Create a private redacted .tar.gz with build, hardware, kernel, and cgroup
+details. Include readiness and recent cluster events when reachable through
+--url or the selected profile. Only the configured origin receives its API key.
+The output path must not exist. Defaults to cellglen-debug-TIMESTAMP.tar.gz.
 `
 
 const clusterInitPrimaryHelp = `Usage: cellglen cluster init [OPTIONS]
@@ -720,17 +738,23 @@ Examples:
 
 const nodePrimaryHelp = `Usage: cellglen node SUBCOMMAND [OPTIONS]
 
-Inspect cluster worker nodes, read desired node policy, and perform audited
-drain/ready maintenance actions using controller-role mTLS credentials.
+Inspect worker nodes, drain sandboxes, or change the desired node policy.
 
 Subcommands:
   node list
   node sandboxes ID
   node policy get ID
+  node drain ID [--grace-period DURATION] [--max-unavailable N] [--max-unavailable-percent N] [--dry-run] [--json]
   node drain ID [--reason TEXT] [--wait] [--wait-timeout DURATION]
   node ready ID [--reason TEXT]
   node action ACTION_ID
 ` + nodeRegistryHelp + `
+
+Active drain uses the management API to cordon and evict. The per-sandbox
+grace period is in whole seconds (e.g. 30s). Without an explicit budget,
+at most one node may be unavailable. Use --dry-run to preview the plan.
+With operator mTLS configured, bare drain and the --reason/--wait form keep
+the policy-only workflow. Use --max-unavailable 1 to request eviction.
 
 Use each node's registry revision for label (replaces all labels) and remove.
 
@@ -739,6 +763,8 @@ Examples:
   cellglen node registry
   cellglen node label worker-1 --revision 7 --label zone=west
   cellglen node sandboxes worker-1
+  cellglen node drain worker-1 --dry-run --json
+  cellglen node drain worker-1 --grace-period 1m --max-unavailable 1
   cellglen node drain worker-1 --reason "kernel upgrade"
   cellglen node drain worker-1 --wait --wait-timeout 5m
   cellglen node ready worker-1 --reason "maintenance complete"
@@ -898,6 +924,8 @@ func helpTextForCommand(cmd []string, advanced bool) string {
 			return clusterJoinHelp
 		case "status":
 			return clusterStatusHelp
+		case "events":
+			return clusterEventsHelp
 		case "publish":
 			if advanced {
 				return clusterPublishAdvancedHelp
@@ -978,6 +1006,8 @@ func helpTextForCommand(cmd []string, advanced bool) string {
 		return secretPrimaryHelp
 	case "egress":
 		return egressPrimaryHelp
+	case "debug":
+		return debugHelp
 	case "diagnostics":
 		return diagnosticsPrimaryHelp
 	case "config":

@@ -259,7 +259,13 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 	if a[0] == "service" {
 		return runService(ctx, a[1:], mode, out, diag)
 	}
-	if a[0] == "cluster" {
+	if a[0] == "debug" {
+		if len(a) < 2 || a[1] != "bundle" {
+			return emitHint(nil, 0, "invalid_arguments", "usage: cellglen debug bundle [--out PATH] [--url ORIGIN]", 2)
+		}
+		return runDebugBundle(ctx, a[2:], gf, out, diag)
+	}
+	if a[0] == "cluster" && (len(a) < 2 || a[1] != "events") {
 		return runCluster(ctx, a[1:], mode, out, diag)
 	}
 	if a[0] == "template" {
@@ -374,6 +380,10 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 	}
 	if len(a) >= 2 && a[0] == "node" && (a[1] == "drain" || a[1] == "ready") {
 		opts, hk, err := parseNodeStateArgs(a[1], a[2:])
+		command = opts.command
+		if opts.json {
+			mode = "json"
+		}
 		if hk == helpAdv {
 			return writeHelp(out, nodeHelp)
 		}
@@ -389,6 +399,20 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 		p, e := loadProfile(gf.config, gf.profile)
 		if e != nil {
 			return emitHint(nil, 0, "invalid_profile", errorHint(e), 2)
+		}
+		// A bare drain on an existing operator profile must not silently
+		// change from a policy transition to eviction of live sandboxes.
+		if opts.drain != nil && (!opts.bare || p.OperatorTLS.CertFile == "") {
+			body, err := json.Marshal(opts.drain)
+			if err != nil {
+				return emit(nil, 0, "encode_failed", 1)
+			}
+			path := "/v2/nodes/" + url.PathEscape(opts.nodeID) + "/drain"
+			data, _, status, code, hint, exit := doProfileJSON(ctx, p, "management", http.MethodPost, path, body)
+			if report, ok := data.(map[string]any); ok && (report["status"] == "partial" || report["status"] == "failed") {
+				code, hint, exit = "drain_incomplete", "inspect remaining sandboxes with 'cellglen cluster events'", 8
+			}
+			return emitHint(data, status, code, hint, exit)
 		}
 		r, hint, exit := runNodeStateAction(ctx, opts, p, diag)
 		return renderEnvelopeHint(out, diag, mode, r, hint, exit)
@@ -427,6 +451,17 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 	role := false
 	raw := false
 	switch {
+	case a[0] == "cluster":
+		command = "cluster events"
+		var asJSON bool
+		var err error
+		path, asJSON, err = clusterEventsPath(a[2:])
+		if asJSON {
+			mode = "json"
+		}
+		if err != nil {
+			return emitHint(nil, 0, "invalid_arguments", errorHint(err), 2)
+		}
 	case len(a) == 2 && a[0] == "template" && a[1] == "list":
 		command = "template list"
 		path = "/v1/templates"

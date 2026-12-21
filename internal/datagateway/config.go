@@ -8,6 +8,7 @@ import (
 	"os"
 	"regexp"
 
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"golang.org/x/sys/unix"
 )
@@ -82,24 +83,10 @@ func Load(path string) (Config, error) {
 	return cfg, nil
 }
 
-func publicTLS(cfg Config) (*tls.Config, error) {
-	key, err := privateFile(cfg.PublicTLS.KeyFile, 2<<20)
+func publicTLS(files PublicTLS) (*tls.Config, *core.CertReloader, error) {
+	cert, err := core.NewServiceCertReloader(files.CertFile, files.KeyFile, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, errors.New("invalid gateway public TLS identity")
 	}
-	defer key.Close()
-	// Keep the checked key descriptor through parsing: do not reopen its path.
-	keyPEM, err := io.ReadAll(io.LimitReader(key, (2<<20)+1))
-	if err != nil || len(keyPEM) > 2<<20 {
-		return nil, errors.New("cannot load gateway public TLS key")
-	}
-	certPEM, err := os.ReadFile(cfg.PublicTLS.CertFile)
-	if err != nil {
-		return nil, errors.New("cannot load gateway public TLS certificate")
-	}
-	cert, err := tls.X509KeyPair(certPEM, keyPEM)
-	if err != nil {
-		return nil, errors.New("invalid gateway public TLS identity")
-	}
-	return &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, ClientAuth: tls.NoClientCert}, nil
+	return &tls.Config{MinVersion: tls.VersionTLS13, GetCertificate: cert.GetCertificate}, cert, nil
 }
