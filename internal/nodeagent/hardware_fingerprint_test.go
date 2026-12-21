@@ -139,4 +139,8 @@ func TestHardwareFingerprintStartupInfoAndHeartbeat(t *testing.T) {
 		t.Fatalf("local startup Info did not publish hardware: %+v", fingerprint)
 	}
 	check(fingerprint)
+	want := *fingerprint
+	fingerprint.Architecture = "changed by caller"
+	mustOK(t, h.client.ApplyPolicy(ctx, NodePolicy{Version: info.PolicyVersion + 1, Draining: true, MaxInstances: info.MaxInstances, MaxSnapshots: info.MaxSnapshots}))
+	check(&want)
 }

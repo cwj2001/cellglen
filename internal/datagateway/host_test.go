@@ -177,7 +177,7 @@ func TestHandlerWebSocketRFC6455(t *testing.T) {
 	defer conn.Close()
 	must(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
 	_, err = io.WriteString(conn, "GET /echo%2Ftest?x=a%2Fb HTTP/1.1\r\nHost: 8080-Sb-X.apps.example\r\n"+
-		"Connection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: "+base64.StdEncoding.EncodeToString([]byte("the sample nonce"))+"\r\nOrigin: https://client.example\r\n"+
+		"Connection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: "+base64.StdEncoding.EncodeToString([]byte("the sample nonce"))+"\r\nOrigin: http://8080-sb-x.apps.example\r\n"+
 		"E2b-Sandbox-Id: Sb-X\r\nE2b-Sandbox-Port: 8080\r\nX-Access-Token: private\r\nX-API-KEY: private\r\nX-CellGlen-Node-ID: forged\r\nX-CellGlen-Public-App: 1\r\nX-CellGlen-Other: private\r\nAuthorization: Bearer app\r\n\r\n")
 	must(t, err)
 	reader := bufio.NewReader(conn)
@@ -233,6 +233,15 @@ func TestHandlerRejectsUnexpectedUpgrade(t *testing.T) {
 				t.Fatalf("HTTP/2 upgrade status %d", w.Code)
 			}
 			r.ProtoMajor = 1
+			cross := r.Clone(t.Context())
+			cross.Header.Set("Origin", "https://client.example")
+			cross.Header.Set("X-Cellglen-Websocket-Origin", "https://client.example")
+			res, err := s.Client().Do(cross)
+			must(t, err)
+			res.Body.Close()
+			if res.StatusCode != http.StatusForbidden {
+				t.Fatalf("cross-origin upgrade status %d", res.StatusCode)
+			}
 		}
 		res, err := s.Client().Do(r)
 		must(t, err)

@@ -8,7 +8,6 @@ import (
 )
 
 const help = `Usage: cellglen <command> [flags]
-
 Setup & Cluster:
   up                Guided single-host bootstrap (artifacts -> init -> host -> doctor -> template -> start)
   artifacts fetch   Download and verify pinned Firecracker and guest kernel

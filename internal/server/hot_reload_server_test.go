@@ -109,6 +109,48 @@ func TestHotReloadServerTLSAndKeys(t *testing.T) {
 	check(ca.serial, false, true)
 }
 
+func TestControllerLiveKeysAndProbes(t *testing.T) {
+	cfg := registryControllerConfig(t, newControllerCA(t))
+	path := filepath.Join(t.TempDir(), "controller.json")
+	writeReloadConfig(t, path, cfg)
+	hot, err := NewServerHotReloader(path, &cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := New(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	check := func(key string, want int) {
+		t.Helper()
+		w := day2Request(app, "GET", "/v2/cluster/events", "", key)
+		if w.Code != want || w.Header().Get("traceparent") == "" {
+			t.Fatalf("events status=%d, want %d and a server span", w.Code, want)
+		}
+	}
+	check("test-key", 200)
+	cfg.PreviousAPIKeySHA256, cfg.APIKeySHA256 = cfg.APIKeySHA256, fmtHash("rotated")
+	writeReloadConfig(t, path, cfg)
+	if err := hot.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	check("test-key", 200)
+	check("rotated", 200)
+	cfg.PreviousAPIKeySHA256 = ""
+	writeReloadConfig(t, path, cfg)
+	if err := hot.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	check("test-key", 401)
+	check("rotated", 200)
+	for path, want := range map[string]string{"/livez?verbose": `"process":true`, "/readyz?verbose&exclude=pg": `"nodes":false`} {
+		if w := day2Request(app, "GET", path, "", ""); !strings.Contains(w.Body.String(), want) {
+			t.Fatalf("%s: %s", path, w.Body)
+		}
+	}
+}
+
 func TestHotReloadRejectsInvalidConfiguration(t *testing.T) {
 	cfg, path := reloadConfig(t, nil)
 	h, err := NewServerHotReloader(path, &cfg)

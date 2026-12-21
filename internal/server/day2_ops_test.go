@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -414,6 +415,53 @@ func TestDay2ClusterEventPagination(t *testing.T) {
 		if w.Code != http.StatusBadRequest || strings.Contains(w.Body.String(), "never-echo") {
 			t.Errorf("invalid query %q: %d %s", invalid, w.Code, w.Body)
 		}
+	}
+}
+
+func TestControllerActiveDrain(t *testing.T) {
+	const parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	var commandTrace atomic.Value
+	f := newControllerHTTPFixtureConfigured(t, func(_ int, next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if trace := r.Header.Get("traceparent"); strings.HasPrefix(trace, parent[:36]) {
+				commandTrace.Store(trace)
+			}
+			next.ServeHTTP(w, r)
+		})
+	}, 2, 1, func(c *Config) {
+		c.NodeLeaseSeconds = 300
+		c.NodeLabels = map[string]map[string]string{"node-a": {"pool": "a"}}
+	})
+	peer := policyReconcilerPeer(t, f, 300)
+	const drain, events = "/v2/nodes/node-a/drain", "/v2/cluster/events"
+	const body = `{"maxUnavailable":1}`
+	for path, method := range map[string]string{drain: "POST", events: "GET"} {
+		f.request(f.public, method, path, "", map[string]string{"X-API-KEY": "wrong"}, 401)
+	}
+	f.request(f.public, "POST", "/v2/nodes/absent/drain", body, nil, 404)
+	f.request(f.public, "POST", drain, `{}`, nil, 409)
+	created := f.request(f.public, "POST", "/v2/sandboxes", `{"nodeSelector":{"matchLabels":{"pool":"a"}},"envVars":{"PRIVATE":"retained"}}`, nil, 201)
+	initial := readDesiredNodePolicy(t, f)
+	plan := f.request(f.public, "POST", drain, `{"maxUnavailable":1,"dryRun":true}`, map[string]string{"traceparent": parent}, 200)
+	trace, _ := commandTrace.Load().(string)
+	if plan["terminated"] != float64(1) || trace == "" || trace == parent || readDesiredNodePolicy(t, f) != initial {
+		t.Fatalf("incorrect preview or missing child span: %v %q", plan, trace)
+	}
+	if page := f.request(f.public, "GET", events, "", nil, 200); len(page["events"].([]any)) != 0 {
+		t.Fatal("preview emitted drain events")
+	}
+	result := f.request(f.public, "POST", drain, body, nil, 200)
+	after := readDesiredNodePolicy(t, f)
+	if result["status"] != "completed" || result["terminated"] != float64(1) || after.State != "draining" || after.Revision != initial.Revision+1 {
+		t.Fatalf("drain did not commit and evict: %v %+v", result, after)
+	}
+	f.request(f.public, "GET", "/sandboxes/"+created["sandboxID"].(string), "", nil, 404)
+	// The peer has not reconciled its cached directory since the decision.
+	peer.request(peer.public, "POST", "/v2/nodes/node-b/drain", body, nil, 409)
+	f.request(f.public, "POST", drain, body, nil, 200)
+	page := f.request(f.public, "GET", events+"?node=node-a", "", nil, 200)
+	if readDesiredNodePolicy(t, f) != after || page["events"].([]any)[0].(map[string]any)["kind"] != observability.EventNodeCordoned {
+		t.Fatalf("resumed drain changed policy or lost events: %v", page)
 	}
 }
 

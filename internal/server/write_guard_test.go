@@ -280,7 +280,7 @@ func TestWriteGuardIsolatesCreatesFromMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	row, resources := registryAgent(t, ca)
+	row, resources := registryAgent(t, ca, "node-a")
 	f := serveRegistryController(t, s, resources)
 	registerExecutionNode(t, f, row)
 	pollDirectory(t, s, 1)
@@ -299,7 +299,8 @@ func TestWriteGuardIsolatesCreatesFromMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release(0, nil)
-	for _, path := range []string{"/secrets", "/v3/templates", "/v2/volumes"} {
+	f.request(f.public, "GET", "/v2/cluster/events", "", nil, 200)
+	for _, path := range []string{"/secrets", "/v3/templates", "/v2/volumes", "/v2/nodes/node-a/drain"} {
 		if got := f.request(f.public, "POST", path, `{}`, nil, 503); got["reason"] != "concurrency" {
 			t.Fatalf("%s not protected by metadata guard: %v", path, got)
 		}

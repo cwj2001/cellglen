@@ -390,6 +390,12 @@ func (a *Agent) cacheInfoEnvelope() {
 	p := a.cfg.Worker
 	info := NodeInfo{Owner: a.owner(1), Heartbeat: core.NodeHeartbeat{ID: a.cfg.ID, Incarnation: a.Incarnation(), TemplateID: a.cfg.TemplateID, CPUCount: p.CPUCount, MemoryMB: p.MemoryMB, DiskSizeMB: p.DiskSizeMB}, RouteTag: a.routeTag, PoolIdentity: a.resources.Identity(), NativeHomeIdentity: a.nativeHomeIdentity, PortMin: a.cfg.PortMin, PortMax: a.cfg.PortMax, HTTPPorts: append([]int(nil), a.cfg.HTTPPorts...), MaxInstances: a.policy.MaxInstances, MaxSnapshots: a.policy.MaxSnapshots, PolicyVersion: a.policy.Version, Diagnostics: true}
 
+	if prev := a.infoEnvelope.current.Load(); prev != nil {
+		info.Heartbeat.Hardware = prev.info.Heartbeat.Hardware
+	}
+	if a.checkpoints != nil {
+		_, info.RemoteHibernate = a.engine.(worker.RemoteSuspensionEngine)
+	}
 	templates := a.catalogSnap.Load()
 	hasCatalog := a.hasCatalog
 	if templates != nil {
@@ -415,6 +421,10 @@ func (a *Agent) cacheInfoEnvelope() {
 
 func (a *Agent) copyInfoEnvelope(snapshot *placementSnapshot) NodeInfo {
 	info := *snapshot.info
+	if info.Heartbeat.Hardware != nil {
+		hardware := *info.Heartbeat.Hardware
+		info.Heartbeat.Hardware = &hardware
+	}
 	info.HTTPPorts = append([]int(nil), info.HTTPPorts...)
 	info.Heartbeat.ReadyTemplates = append([]string(nil), info.Heartbeat.ReadyTemplates...)
 	info.Conditions = append([]NodeConditionReport(nil), info.Conditions...)

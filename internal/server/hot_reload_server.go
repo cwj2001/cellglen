@@ -41,6 +41,7 @@ func NewServerHotReloader(path string, cfg *Config) (*ServerHotReloader, error) 
 		}
 		cfg.TLS = &files
 	}
+	cfg.hot = h
 	return h, nil
 }
 

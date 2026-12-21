@@ -32,9 +32,10 @@ func registryControllerConfig(t *testing.T, ca *controllerCA) Config {
 }
 
 // Use a real pinned client and node journal, substituting only the VM engine.
-func registryAgent(t *testing.T, ca *controllerCA) (registerNodeRequest, *worker.NodeResources) {
+func registryAgent(t *testing.T, ca *controllerCA, id string) (registerNodeRequest, *worker.NodeResources) {
 	t.Helper()
 	cfg, engine := newJournalHTTPNode(t, "test", 5)
+	cfg.ID = id
 	cfg.PortMin, cfg.PortMax = 42000, 42000
 	cfg.Listen, cfg.ControlPlaneURL, cfg.ControllerIdentity = "127.0.0.1:0", "https://127.0.0.1:1", "controller"
 	cfg.TLS = ca.identity(t, cfg.ID)
@@ -115,8 +116,8 @@ func TestRegistryRefreshExecution(t *testing.T) {
 	cfg.PlacementProfile = "capacity-v1"
 	path := filepath.Join(t.TempDir(), "events.jsonl")
 	cfg.EventSink = &EventSinkConfig{JSONLPath: path, MaxBytes: 1, MaxBackups: 1}
-	row, resources := registryAgent(t, ca)
-	replacement, _ := registryAgent(t, ca)
+	row, resources := registryAgent(t, ca, "node-a")
+	replacement, _ := registryAgent(t, ca, "node-a")
 	app, err := New(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -198,6 +199,38 @@ func TestRegistryRefreshExecution(t *testing.T) {
 	}
 }
 
+func TestRegistryActiveDrain(t *testing.T) {
+	ca := newControllerCA(t)
+	cfg := registryControllerConfig(t, ca)
+	cfg.NodeRegistry.PollIntervalSeconds = 3600
+	row, resources := registryAgent(t, ca, "node-a")
+	peer, _ := registryAgent(t, ca, "node-b")
+	app, err := New(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { app.Close() })
+	f := serveRegistryController(t, app, resources)
+	registerExecutionNode(t, f, row)
+	registerExecutionNode(t, f, peer)
+	pollDirectory(t, app, 2)
+	awaitRegisteredLease(t, f, row.NodeID)
+	awaitRegisteredLease(t, f, peer.NodeID)
+	f.request(f.public, "POST", "/v2/nodes/node-a/drain", `{"maxUnavailable":1}`, nil, 200)
+	pollDirectory(t, app, 3)
+	nodes := observerAdminNodes(t, f)
+	if !slices.ContainsFunc(nodes, func(n core.Node) bool { return n.ID == row.NodeID && n.State == core.NodeDraining }) {
+		t.Fatal("registry refresh lost the drain")
+	}
+	f.request(f.public, "POST", "/v2/nodes/node-b/drain", `{"maxUnavailable":1}`, nil, 409)
+	f.request(f.public, "POST", "/v2/nodes/node-a/drain", `{"maxUnavailable":1}`, nil, 200)
+	snapshot, ok := app.directory.Snapshot()
+	if !ok || len(snapshot.FencedIncarnations) != 0 {
+		t.Fatal("active drain incorrectly granted failover authority")
+	}
+	pollDirectory(t, app, 3)
+}
+
 func TestRegistryRefreshPreservesDrainAndFence(t *testing.T) {
 	d, nodes := capacityTestRouter(t, 1)
 	n := nodes[0]
@@ -247,7 +280,7 @@ func TestRegistryRefreshPreservesDrainAndFence(t *testing.T) {
 func TestRegistryTaintsRefresh(t *testing.T) {
 	ca := newControllerCA(t)
 	cfg := registryControllerConfig(t, ca)
-	row, resources := registryAgent(t, ca)
+	row, resources := registryAgent(t, ca, "node-a")
 	app, err := New(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)

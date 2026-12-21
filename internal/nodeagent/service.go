@@ -147,6 +147,7 @@ type NodeInfo struct {
 	PolicyVersion              uint64
 	Quiescent                  bool
 	Diagnostics                bool           `json:"diagnostics"`
+	RemoteHibernate            bool           `json:"remoteHibernate,omitempty"`
 	TemplateCatalog            []TemplateInfo `json:"templateCatalog"`
 	Placement                  *PlacementInfo `json:"placement,omitempty"`
 	AdmissionReasonCode        string         `json:"admissionReasonCode,omitempty"`

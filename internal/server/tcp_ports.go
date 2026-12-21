@@ -21,9 +21,12 @@ func tcpMetadata(metadata map[string]string, id string, ports []uint16) map[stri
 }
 
 func publicMetadata(metadata map[string]string) map[string]string {
-	if _, ok := metadata[guestproxy.TCPPortsMetadata]; ok {
+	_, tcp := metadata[guestproxy.TCPPortsMetadata]
+	_, http := metadata[guestproxy.HTTPPortsMetadata]
+	if tcp || http {
 		metadata = maps.Clone(metadata)
 		delete(metadata, guestproxy.TCPPortsMetadata)
+		delete(metadata, guestproxy.HTTPPortsMetadata)
 	}
 	return metadata
 }

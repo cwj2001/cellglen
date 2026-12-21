@@ -603,6 +603,7 @@ func (d *executionRouter) refreshAdmissionObserved(n *executionNode, info nodeag
 	}
 	d.acceptPlacement(n, info, start, time.Now())
 	n.info.Diagnostics = info.Diagnostics
+	n.info.RemoteHibernate = info.RemoteHibernate
 	n.capabilityObserved = true
 	h.ReadyTemplates = slices.Clone(h.ReadyTemplates)
 	n.heartbeat = h
@@ -664,6 +665,7 @@ func (d *executionRouter) recordObservation(n *executionNode, info nodeagent.Nod
 	// Static capabilities belong to the validated owner, not its applied policy.
 	// An owner unavailable at startup must relearn them before policy convergence.
 	n.info.Diagnostics = info.Diagnostics
+	n.info.RemoteHibernate = info.RemoteHibernate
 	n.capabilityObserved = true
 	// Info cannot prove the Draining payload or resolve unknown policy. Only
 	// policy application updates applied evidence; delayed Info cannot roll it

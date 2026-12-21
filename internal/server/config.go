@@ -58,4 +58,6 @@ type Config struct {
 	PhaseTrace                   bool                         `json:"phaseTrace,omitempty"`
 	NodeRegistry                 *NodeRegistryConfig          `json:"nodeRegistry,omitempty"`
 	EventSink                    *EventSinkConfig             `json:"eventSink,omitempty"`
+
+	hot *ServerHotReloader
 }

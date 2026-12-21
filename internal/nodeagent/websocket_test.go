@@ -72,7 +72,8 @@ func TestNodeWebSocketLifecycle(t *testing.T) {
 			}
 			defer conn.Close()
 			conn.SetDeadline(time.Now().Add(5 * time.Second))
-			cfg, err := websocket.NewConfig("ws://8080-"+f.Instance.ID+".apps.test/echo", "https://client.example")
+			host := "8080-" + f.Instance.ID + ".apps.test"
+			cfg, err := websocket.NewConfig("ws://"+host+"/echo", "http://"+host)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -255,7 +256,7 @@ func testWebSocketRevocationInterruptsWrite(t *testing.T, stallHandshake bool) {
 	r.Header.Set("Upgrade", "websocket")
 	r.Header.Set("Sec-WebSocket-Version", "13")
 	r.Header.Set("Sec-WebSocket-Key", base64.StdEncoding.EncodeToString([]byte("the sample nonce")))
-	r.Header.Set("Origin", "https://client.example")
+	r.Header.Set("Origin", "http://"+r.Host)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

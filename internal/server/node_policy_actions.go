@@ -203,6 +203,17 @@ func (s *Server) decideAndApplyNodePolicy(w http.ResponseWriter, r *http.Request
 		reject(w, status, action.Reason)
 		return
 	}
+	applied := s.applyCommittedPolicy(r.Context(), target, action)
+	if !action.Policy.Draining && !applied {
+		reject(w, http.StatusServiceUnavailable, "node policy not yet applied")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// applyCommittedPolicy releases policy.mu after projecting the decision and
+// before contacting the pinned owner.
+func (s *Server) applyCommittedPolicy(ctx context.Context, target nodePolicyTarget, action store.NodePolicyAction) bool {
 	policy := nodeagent.NodePolicy{Version: action.Policy.Version, Draining: action.Policy.Draining, MaxInstances: action.Policy.MaxInstances, MaxSnapshots: action.Policy.MaxSnapshots}
 	apply := false
 	recordApplied := false
@@ -215,7 +226,7 @@ func (s *Server) decideAndApplyNodePolicy(w http.ResponseWriter, r *http.Request
 		// its old ready payload for the first returning Info to reapply.
 		observed := action.PoolIdentity != "" && action.NativeHomeIdentity != "" &&
 			n.info.PoolIdentity == action.PoolIdentity && n.info.NativeHomeIdentity == action.NativeHomeIdentity &&
-			validateNodeInfo(target.config, n.info, request.ClusterID) == nil
+			validateNodeInfo(target.config, n.info, action.Request.ClusterID) == nil
 		// Only this exact current payload's prior ACK can avoid redelivery.
 		// Expected PG pins or newer NodeInfo are not application evidence.
 		if observed && !action.Applied && !n.policyUnknown && n.policyVersion == policy.Version && n.draining == policy.Draining &&
@@ -243,8 +254,8 @@ func (s *Server) decideAndApplyNodePolicy(w http.ResponseWriter, r *http.Request
 	s.router.mu.Unlock()
 	s.policy.mu.Unlock()
 	if apply {
-		ctx, cancel := context.WithTimeout(r.Context(), observationTimeout)
-		err = target.service.ApplyPolicy(ctx, policy)
+		ctx, cancel := context.WithTimeout(ctx, observationTimeout)
+		err := target.service.ApplyPolicy(ctx, policy)
 		cancel()
 		if err == nil {
 			// A fresh exact pinned ACK remains authoritative if superseded
@@ -254,16 +265,12 @@ func (s *Server) decideAndApplyNodePolicy(w http.ResponseWriter, r *http.Request
 		s.router.finishPolicy(target, policy, err)
 	}
 	if recordApplied {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), observationTimeout)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), observationTimeout)
 		_ = s.policy.db.MarkNodePolicyActionApplied(ctx, action)
 		cancel()
 		// A failed write loses durable application evidence, not the commit
 		// or the fresh ACK. After restart/supersession lookup may be unknown;
 		// exact current-payload redelivery is safe, never a new decision.
 	}
-	if !action.Policy.Draining && !action.Applied {
-		reject(w, http.StatusServiceUnavailable, "node policy not yet applied")
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+	return action.Applied
 }
