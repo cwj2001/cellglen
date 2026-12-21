@@ -436,6 +436,65 @@ func TestResumeUsesHelperCustody(t *testing.T) {
 	}
 }
 
+func TestRewindKeepsExactHelperSlotUntilReplacement(t *testing.T) {
+	setDaemonExpectedUIDForTest(t, uint32(os.Geteuid()))
+	for _, mode := range []string{"network", "vsock-uffd"} {
+		t.Run(mode, func(t *testing.T) {
+			d, snap, disk, socket := uffdRestoreFixture(t)
+			snap.Rewind = true
+			network := Network{Namespace: "cgvm-7"}
+			if mode == "vsock-uffd" {
+				uffdListener(t, socket)
+				network = Network{Slot: 7}
+				snap.Vsock = &VsockConfig{GuestCID: VsockMinGuestCID, UDSPath: JailVsockSock}
+			} else {
+				snap.Mem = filepath.Join(filepath.Dir(snap.State), "snapshot.mem")
+			}
+			daemon, calls := startMockHelperDaemon(t, func(req HelperRPCRequest, _ []byte) mockRPCResult {
+				want := []string{"--id", "vm", "--slot", "7"}
+				var out []byte
+				switch req.Verb {
+				case "kill":
+				case "spawn":
+					if mode == "vsock-uffd" {
+						want = append(want, "--no-nic")
+					}
+					want = append(want, "--snapshot", "snap", "--rewind")
+					if mode == "vsock-uffd" {
+						want = append(want, "--uffd")
+					}
+					want = append(want, "--group", "placement")
+					out = []byte(`{"PID":123,"StartTicks":456}`)
+				case "boot":
+					want = append(want, "--mode", "load")
+				default:
+					t.Errorf("unexpected operation during replacement: %s", req.Verb)
+				}
+				if !reflect.DeepEqual(req.Args, want) {
+					t.Errorf("%s: got %v, want %v", req.Verb, req.Args, want)
+				}
+				return mockRPCResult{resp: HelperRPCResponse{OK: true}, output: out}
+			})
+			t.Setenv(HelperDaemonSocketEnv, daemon)
+			uffdMust(t, d.StopForRewind(t.Context(), "vm", 7))
+			if calls.Load() != 1 {
+				t.Fatal("stop released helper custody before replacement")
+			}
+			var run RunIdentity
+			var err error
+			p := Placement{Name: "placement"}
+			if mode == "vsock-uffd" {
+				run, err = d.RestoreWithUFFD(t.Context(), "vm", snap, disk, network, p, socket)
+			} else {
+				run, err = d.Restore(t.Context(), "vm", snap, disk, network, p)
+			}
+			if err != nil || run != (RunIdentity{PID: 123, StartTicks: 456}) || calls.Load() != 3 {
+				t.Fatalf("replacement run=%+v calls=%d err=%v", run, calls.Load(), err)
+			}
+		})
+	}
+}
+
 func TestKillAndKillSlotPassExactSlotToHelper(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "helper.log")

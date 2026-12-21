@@ -76,6 +76,7 @@ type Snapshot struct {
 	VolumePaths    []string
 	ReadOnlyDrives []string
 	Vsock          *VsockConfig // Stage the socket for handoff; snapshot/load restores the device.
+	Rewind         bool         // Replace the dead monitor without relinquishing its helper slot.
 }
 
 func (s Snapshot) spawnConfiguration() SpawnConfiguration {
@@ -129,7 +130,7 @@ func (d *Driver) vm(id string) (VM, error) {
 type startOptions struct {
 	configuration SpawnConfiguration
 	snapshotID    string
-	uffd          bool
+	uffd, rewind  bool
 }
 
 // A path is not an image identity. Include ctime even when the caller restores
@@ -451,6 +452,9 @@ func (d *Driver) start(ctx context.Context, id, rootfs string, n Network, p Plac
 	if opts.snapshotID != "" {
 		mode = "load"
 		args = append(args, "--snapshot", opts.snapshotID)
+		if opts.rewind {
+			args = append(args, "--rewind")
+		}
 		if opts.uffd {
 			args = append(args, "--uffd")
 		}
@@ -497,7 +501,7 @@ func (d *Driver) Restore(ctx context.Context, id string, s Snapshot, rootfs stri
 		return RunIdentity{}, err
 	}
 	return d.start(ctx, id, rootfs, n, p, startOptions{
-		snapshotID: snapshot, configuration: s.spawnConfiguration(),
+		snapshotID: snapshot, rewind: s.Rewind, configuration: s.spawnConfiguration(),
 	})
 }
 
@@ -519,7 +523,7 @@ func (d *Driver) RestoreWithUFFD(ctx context.Context, id string, s Snapshot, roo
 		return RunIdentity{}, fmt.Errorf("check UFFD socket: %w", err)
 	}
 	return d.start(ctx, id, rootfs, n, p, startOptions{
-		snapshotID: snapshot, uffd: true, configuration: s.spawnConfiguration(),
+		snapshotID: snapshot, uffd: true, rewind: s.Rewind, configuration: s.spawnConfiguration(),
 	})
 }
 func (d *Driver) Pause(ctx context.Context, id string) error {
@@ -738,6 +742,20 @@ func (d *Driver) KillUFFDRun(ctx context.Context, id string, slot int, run RunId
 		"--pid", strconv.Itoa(run.PID), "--start-ticks", strconv.FormatUint(run.StartTicks, 10))
 	return err
 }
+
+// StopForRewind waits for the exact slot's VMM to exit but leaves its root
+// jail and slot in custody. The replacement spawn removes the dead jail under
+// the slot lock; normal KillSlot remains the rollback path.
+func (d *Driver) StopForRewind(ctx context.Context, id string, slot int) error {
+	if !validID.MatchString(id) || slot < 1 || slot > 32767 {
+		return errors.New("invalid rewind slot")
+	}
+	if _, err := d.helper(ctx, "kill", "--id", id, "--slot", strconv.Itoa(slot)); err != nil {
+		return err
+	}
+	return d.CloseUFFD(id)
+}
+
 func (d *Driver) Kill(ctx context.Context, id string) error {
 	return d.killWithSlot(ctx, id, 0)
 }

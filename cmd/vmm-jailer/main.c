@@ -76,6 +76,7 @@ struct open_how { uint64_t flags, mode, resolve; };
 #define JAIL_FLAG_AIR_GAPPED (1U << 3)
 #define JAIL_FLAG_VSOCK (1U << 4)
 #define JAIL_FLAG_RO_DRIVES (1U << 5)
+#define JAIL_FLAG_DEV_DIR (1U << 6)
 #define MAX_VOLUME_SLOTS 8
 #define MAX_RO_DRIVES 2
 struct header {
@@ -91,7 +92,7 @@ struct jail_spec {
     uid_t uid;
     int uffd, memory_merge, root, out, disk, binary, kernel, backend, state, netns, devices[4];
     int placeholders[MAX_VOLUME_SLOTS], images[MAX_VOLUME_SLOTS];
-    int air_gapped, vsock, ro_drives[MAX_RO_DRIVES];
+    int air_gapped, vsock, dev_dir, ro_drives[MAX_RO_DRIVES];
     char id[65], root_path[PATH_MAX];
 };
 
@@ -170,7 +171,7 @@ static void read_spec(struct jail_spec *s)
     read_exact(&h, sizeof(h));
     if (memcmp(h.magic, "VMMJ", 4) || h.version != 1 ||
         (h.flags & ~(JAIL_FLAG_UFFD | JAIL_FLAG_MEMORY_MERGE | JAIL_FLAG_VOLUMES |
-                     JAIL_FLAG_AIR_GAPPED | JAIL_FLAG_VSOCK | JAIL_FLAG_RO_DRIVES)))
+                     JAIL_FLAG_AIR_GAPPED | JAIL_FLAG_VSOCK | JAIL_FLAG_RO_DRIVES | JAIL_FLAG_DEV_DIR)))
         fail("invalid request header");
     size_t id_len = ntohs(h.id_len), path_len = ntohl(h.path_len);
     if (!id_len || id_len >= sizeof(s->id) || !path_len || path_len >= sizeof(s->root_path))
@@ -184,15 +185,23 @@ static void read_spec(struct jail_spec *s)
     s->out = required_fd(h.out);
     s->disk = required_fd(h.disk);
     s->binary = required_fd(h.binary);
-    s->kernel = required_fd(h.kernel);
+    s->kernel = h.state && !h.kernel ? 0 : required_fd(h.kernel);
+    s->dev_dir = !!(h.flags & JAIL_FLAG_DEV_DIR);
     s->air_gapped = !!(h.flags & JAIL_FLAG_AIR_GAPPED);
     s->vsock = !!(h.flags & JAIL_FLAG_VSOCK);
     if (s->air_gapped && (!s->vsock || h.devices[1]))
         fail("invalid air-gapped network descriptors");
     // Only a no-NIC child born with CLONE_NEWNET may omit setns.
     s->netns = s->air_gapped && ntohl(h.netns) == UINT32_MAX ? -1 : required_fd(h.netns);
-    for (int i = 0; i < 4; ++i)
-        s->devices[i] = s->air_gapped && i == 1 ? 0 : required_fd(h.devices[i]);
+    for (int i = 0; i < 4; ++i) {
+        if ((s->dev_dir && i != 0) || (s->air_gapped && i == 1)) {
+            if (h.devices[i])
+                fail("unexpected inherited device fd");
+            s->devices[i] = 0;
+        } else {
+            s->devices[i] = required_fd(h.devices[i]);
+        }
+    }
     if ((!h.state && (h.backend || s->uffd)) || (h.state && !h.backend))
         fail("invalid restore descriptors");
     s->state = h.state ? required_fd(h.state) : 0;
@@ -273,6 +282,26 @@ static void jail_file(int root, int source, const char *name)
     attach(source, fd, name);
 }
 
+static void jail_devices(int root, const struct jail_spec *s)
+{
+    check(mkdirat(root, "dev", 0755), "mkdir dev");
+    if (s->dev_dir) {
+        struct stat st;
+        if (s->air_gapped && (fstatat(s->devices[0], "net", &st, AT_SYMLINK_NOFOLLOW) == 0 ||
+                              errno != ENOENT))
+            fail("unexpected network devices in air-gapped jail");
+        attach(s->devices[0], beneath(root, "dev", O_PATH | O_DIRECTORY, 0), "attach dev");
+        return;
+    }
+    jail_file(root, s->devices[0], "dev/kvm");
+    if (!s->air_gapped) {
+        jail_dir(root, "dev/net", 0755, 0);
+        jail_file(root, s->devices[1], "dev/net/tun");
+    }
+    jail_file(root, s->devices[2], "dev/null");
+    jail_file(root, s->devices[3], "dev/urandom");
+}
+
 // Linux 6.4+ makes every anonymous mapping a KSM candidate; 6.7+ keeps the
 // setting across execve. Kernels without it (or CONFIG_KSM) still boot the VM.
 static void merge_memory(const struct jail_spec *s)
@@ -295,21 +324,14 @@ static void enter_jail(const struct jail_spec *s)
         fail("jail root identity changed");
     attach(s->root, dest, "attach jail root");
     int root = absolute(s->root_path);
-    jail_dir(root, "dev", 0755, 0);
-    if (!s->air_gapped)
-        jail_dir(root, "dev/net", 0755, 0);
+    jail_devices(root, s);
     if (s->vsock)
         jail_dir(root, "vsock", 0700, s->uid);
-    jail_dir(root, "restore", 0755, 0);
     jail_dir(root, "run", 0711, s->uid);
     jail_dir(root, "proc", 0555, 0);
-    jail_file(root, s->devices[0], "dev/kvm");
-    if (!s->air_gapped)
-        jail_file(root, s->devices[1], "dev/net/tun");
-    jail_file(root, s->devices[2], "dev/null");
-    jail_file(root, s->devices[3], "dev/urandom");
     jail_file(root, s->binary, "firecracker");
-    jail_file(root, s->kernel, "kernel");
+    if (!s->state)
+        jail_file(root, s->kernel, "kernel");
     jail_file(root, s->disk, "rootfs.ext4");
     if (s->placeholders[0]) {
         jail_dir(root, "volumes", 0755, 0);
@@ -335,6 +357,7 @@ static void enter_jail(const struct jail_spec *s)
     check(fchmod(out, 0700), "chmod out");
     attach(s->out, out, "attach out");
     if (s->state) {
+        jail_dir(root, "restore", 0755, 0);
         jail_file(root, s->state, "restore/snapshot.state");
         jail_file(root, s->backend, s->uffd ? "run/uffd.sock" : "restore/snapshot.mem");
     }

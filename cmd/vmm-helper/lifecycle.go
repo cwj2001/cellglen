@@ -27,12 +27,12 @@ import (
 type spawnPeerPIDKey struct{}
 
 type spawnSpec struct {
-	ID               string
-	Index            int
-	Snapshot, Cgroup string
-	UFFD, AirGapped  bool
-	Pager            firecracker.RunIdentity
-	Configuration    firecracker.SpawnConfiguration
+	ID                      string
+	Index                   int
+	Snapshot, Cgroup        string
+	UFFD, AirGapped, Rewind bool
+	Pager                   firecracker.RunIdentity
+	Configuration           firecracker.SpawnConfiguration
 }
 
 func (s *state) recordSpawn(spec spawnSpec, run firecracker.RunIdentity) {
@@ -226,6 +226,7 @@ const (
 	jailFlagAirGapped   = 1 << 3
 	jailFlagVsock       = 1 << 4
 	jailFlagRODrives    = 1 << 5
+	jailFlagDevDir      = 1 << 6
 )
 
 // jailerMemoryMerge reports the CELLGLEN_VMM_JAILER_MEMORY_MERGE opt-in to
@@ -243,10 +244,7 @@ func encodeJailSpecBinary(s jailSpec, memoryMerge bool) ([]byte, error) {
 	if s.UID <= 0 || uint64(s.UID) >= math.MaxUint32 {
 		return nil, errors.New("invalid jail uid")
 	}
-	if (s.State == 0) != (s.Backend == 0) || (s.UFFD && s.State == 0) {
-		return nil, errors.New("invalid jail restore descriptors")
-	}
-	if err := s.validateNetwork(); err != nil {
+	if err := s.validateDescriptors(); err != nil {
 		return nil, err
 	}
 	size := 64 + len(s.ID) + len(s.RootPath)
@@ -273,18 +271,15 @@ func encodeJailSpecBinary(s jailSpec, memoryMerge bool) ([]byte, error) {
 	if s.Vsock {
 		buf[5] |= jailFlagVsock
 	}
+	if s.DevDir {
+		buf[5] |= jailFlagDevDir
+	}
 	binary.BigEndian.PutUint16(buf[6:], uint16(len(s.ID)))
 	binary.BigEndian.PutUint32(buf[8:], uint32(len(s.RootPath)))
 	binary.BigEndian.PutUint32(buf[12:], uint32(s.UID))
 	fds := [...]int{s.Root, s.Out, s.Disk, s.Binary, s.Kernel, s.Backend, s.State, s.NetNS,
 		s.Devices[0], s.Devices[1], s.Devices[2], s.Devices[3]}
 	for i, fd := range fds {
-		if (i == 5 || i == 6) && fd == 0 || s.AirGapped && i == 9 {
-			continue // absent restore descriptors or TUN
-		}
-		if (fd < 4 || fd > math.MaxInt32) && !(i == 7 && fd == -1) {
-			return nil, errors.New("invalid inherited jail fd")
-		}
 		binary.BigEndian.PutUint32(buf[16+4*i:], uint32(fd))
 	}
 	buf = append(buf, s.ID...)
@@ -312,8 +307,8 @@ func encodeJailSpecBinary(s jailSpec, memoryMerge bool) ([]byte, error) {
 	return buf, nil
 }
 
-// spawn runs under the slot lock. Networked callers already hold custody
-// through net-up; no-NIC callers must acquire an entirely unowned slot.
+// spawn runs under the slot lock. Only an explicit snapshot replacement
+// may reuse the same sandbox's dead no-NIC reservation.
 func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error) {
 	if !identifier.MatchString(s.ID) || (s.Snapshot != "" && !firecracker.ValidSnapshotID(s.Snapshot)) {
 		return errors.New("invalid id or snapshot")
@@ -321,34 +316,46 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 	if s.UFFD && s.Snapshot == "" {
 		return errors.New("--uffd requires --snapshot")
 	}
-	var record state
-	var err error
+	if s.Rewind && (s.Snapshot == "" || s.Index < 1) {
+		return errors.New("rewind requires snapshot and exact slot")
+	}
+	record := state{ID: s.ID, Index: s.Index, AirGapped: s.AirGapped, SpawnConfiguration: s.Configuration}
 	if s.AirGapped {
-		record = state{ID: s.ID, Index: s.Index, AirGapped: true, SpawnConfiguration: s.Configuration}
-		if err = authorizeAirGappedSlot(h.config, record); err != nil {
+		if err := authorizeAirGappedSlot(h.config, record); err != nil {
 			return err
 		}
-		if _, err = h.load(s.Index); err == nil {
+	}
+	newSlot := s.AirGapped && !s.Rewind
+	if newSlot {
+		if _, err := h.load(s.Index); err == nil {
 			return errors.New("slot already reserved")
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	} else {
-		record, err = h.recordFor(s.ID, s.Index)
+		previous, err := h.recordFor(s.ID, s.Index)
 		if err != nil {
 			return err
 		}
-		if err = requireDead(record); err != nil {
+		record = previous
+		if record.AirGapped != s.AirGapped || s.Rewind && (!record.ExecutionStarted || record.VMM.PID == 0) {
+			return errors.New("spawn does not match prior slot custody")
+		}
+		if err := requireDead(record); err != nil {
 			return err
 		}
-		if err = h.inspectNetworkBeforeBoot(record); err != nil {
+		if s.AirGapped {
+			if err := authorizeAirGappedSlot(h.config, record); err != nil {
+				return err
+			}
+		} else if err := h.inspectNetworkBeforeBoot(record); err != nil {
 			return err
 		}
 		if record.Restore && s.Snapshot == "" {
 			return errors.New("restore spawn requires its captured snapshot")
 		}
 	}
-	if err = s.Configuration.Validate(s.Snapshot != "", h.config.MaxCaptureMiB); err != nil {
+	if err := s.Configuration.Validate(s.Snapshot != "", h.config.MaxCaptureMiB); err != nil {
 		return err
 	}
 	uid, err := h.config.VMMUID(s.Index)
@@ -369,14 +376,20 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 		return err
 	}
 	defer cg.Close()
-	if s.AirGapped {
+	if s.Rewind {
+		// Never unlink slot state between the old run and recordSpawn. Even
+		// a failed replacement remains discoverable by ordinary kill/clean.
+		if err = h.removeDeadJail(record); err != nil {
+			return err
+		}
+	} else if newSlot {
 		if err = h.reserveSlot(record); err != nil {
 			return err
 		}
 	}
 	createdJail := false
 	defer func() {
-		if result == nil || !s.AirGapped || record.VMM.PID != 0 {
+		if result == nil || !newSlot || record.VMM.PID != 0 {
 			return
 		}
 		// Before process custody exists, undo only this request's reservation
@@ -443,14 +456,17 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 			f.Close()
 		}
 	}()
+	inheritMount := func(mount *os.File) int {
+		mounts = append(mounts, mount)
+		files = append(files, mount)
+		return len(files) + 2
+	}
 	addMount := func(source *os.File, readOnly bool) (int, error) {
 		mount, e := cloneMount(source, readOnly)
 		if e != nil {
 			return 0, e
 		}
-		mounts = append(mounts, mount)
-		files = append(files, mount)
-		return len(files) + 2, nil
+		return inheritMount(mount), nil
 	}
 	spec := jailSpec{
 		ID: s.ID, RootPath: filepath.Join(h.config.StateDir, "vms", s.ID, "root"), UID: uid,
@@ -460,8 +476,13 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 		f  *os.File
 		ro bool
 		fd *int
-	}{{root, false, &spec.Root}, {outDir, false, &spec.Out}, {disk, false, &spec.Disk}, {h.binary, true, &spec.Binary}, {h.kernel, true, &spec.Kernel}} {
+	}{{root, false, &spec.Root}, {outDir, false, &spec.Out}, {disk, false, &spec.Disk}, {h.binary, true, &spec.Binary}} {
 		if *source.fd, err = addMount(source.f, source.ro); err != nil {
+			return err
+		}
+	}
+	if snapState == nil {
+		if spec.Kernel, err = addMount(h.kernel, true); err != nil {
 			return err
 		}
 	}
@@ -483,19 +504,8 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 		files = append(files, netns)
 		spec.NetNS = len(files) + 2
 	}
-	for i, path := range jailDevices {
-		if s.AirGapped && path == "/dev/net/tun" {
-			continue
-		}
-		device, e := absolute(path, unix.O_PATH)
-		if e != nil {
-			return e
-		}
-		spec.Devices[i], e = addMount(device, false)
-		device.Close()
-		if e != nil {
-			return e
-		}
+	if err = h.jailNS.stageDevices(&spec, jailDevices, inheritMount); err != nil {
+		return err
 	}
 	if snapState != nil {
 		if err = ensureFileMode(snapState, firecracker.RestoreInputMode); err != nil {
@@ -965,6 +975,7 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 	snapshot := f.String("snapshot", "", "")
 	uffd := f.Bool("uffd", false, "")
 	noNIC := f.Bool("no-nic", false, "")
+	rewind := f.Bool("rewind", false, "")
 	pid := f.Int("pid", 0, "")
 	startTicks := f.Uint64("start-ticks", 0, "")
 	group := f.String("group", "", "")
@@ -1115,7 +1126,10 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 		if err != nil {
 			return err
 		}
-		spec := spawnSpec{ID: *id, Snapshot: *snapshot, UFFD: *uffd, AirGapped: *noNIC, Cgroup: *group, Configuration: configuration}
+		if *rewind && *slot < 1 {
+			return errors.New("rewind requires exact slot")
+		}
+		spec := spawnSpec{ID: *id, Snapshot: *snapshot, UFFD: *uffd, AirGapped: *noNIC, Rewind: *rewind, Cgroup: *group, Configuration: configuration}
 		if peerPID, ok := ctx.Value(spawnPeerPIDKey{}).(int); ok && spec.UFFD {
 			var alive bool
 			spec.Pager, alive, err = firecracker.ProcessIdentity(peerPID)

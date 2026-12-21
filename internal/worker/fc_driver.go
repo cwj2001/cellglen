@@ -16,6 +16,7 @@ type fcDriverAdapter struct{ *firecracker.Driver }
 
 var _ fcUFFDRestoreDriver = fcDriverAdapter{}
 var _ fcCustodyDriver = fcDriverAdapter{}
+var _ fcRewindStopper = fcDriverAdapter{}
 
 func (n fcNetwork) driverNetwork() firecracker.Network {
 	if n.Vsock {

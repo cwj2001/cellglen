@@ -1102,13 +1102,17 @@ func (h *authority) newVM(id string) (*os.File, error) {
 	}
 	return f, err
 }
-func (h *authority) clean(s state) error {
+func (h *authority) removeDeadJail(s state) error {
 	if err := requireDead(s); err != nil {
 		return err
 	}
 	// Go's RemoveAll uses openat(O_NOFOLLOW|O_DIRECTORY), readdir and unlinkat
 	// recursively (src/os/removeall_at.go); the only ancestor is our pinned FD.
-	if err := os.RemoveAll(fmt.Sprintf("/proc/self/fd/%d/%s", h.vms.Fd(), s.ID)); err != nil {
+	return os.RemoveAll(fmt.Sprintf("/proc/self/fd/%d/%s", h.vms.Fd(), s.ID))
+}
+
+func (h *authority) clean(s state) error {
+	if err := h.removeDeadJail(s); err != nil {
 		return err
 	}
 	if !s.AirGapped {

@@ -81,6 +81,10 @@ type fcSlotKiller interface {
 	KillSlot(context.Context, string, int) error
 }
 
+type fcRewindStopper interface {
+	StopForRewind(context.Context, string, int) error
+}
+
 // Firecracker shares only the envd protocol helpers with the native backend.
 // No operation on this backend invokes the msb executable.
 type Firecracker struct {
@@ -673,6 +677,17 @@ func (f *Firecracker) SetEgressAuditObserver(attach func(context.Context, string
 	return attachErr
 }
 
+func (f *Firecracker) readNetwork(id string) (fcNetwork, error) {
+	var n fcNetwork
+	if err := readFCJSON(f.netPath(id), &n); err != nil {
+		return fcNetwork{}, err
+	}
+	if n.Index < 1 || n.Index > 32767 {
+		return fcNetwork{}, errors.New("invalid network ownership record")
+	}
+	return n, nil
+}
+
 // writeNetwork publishes whole records so reservation scans cannot see a
 // partially written helper receipt.
 func (f *Firecracker) writeNetwork(id string, n fcNetwork) error {
@@ -933,7 +948,13 @@ func (f *Firecracker) Restore(ctx context.Context, i core.Instance, s core.Stora
 // cont, when set, restores the same instance from its own hibernation capture:
 // the original token stays, no identity rotation happens, and the witness is
 // advanced to running only after a confirmed workload thaw.
-func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage, snap *core.Snapshot, cont *suspensionWitness) (result core.LifecycleResult, err error) {
+func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage, snap *core.Snapshot, cont *suspensionWitness) (core.LifecycleResult, error) {
+	return f.startVM(ctx, i, s, snap, cont, nil)
+}
+
+// A rewind owns the existing network from the first teardown attempt, even
+// before the new resource claim exists. All other starts acquire it below.
+func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Storage, snap *core.Snapshot, cont *suspensionWitness, retained *fcNetwork) (result core.LifecycleResult, err error) {
 	tpl, registered := f.pinTemplate(i.TemplateID)
 	defer f.releaseTemplate(tpl.cache)
 	stage := "validation"
@@ -967,7 +988,7 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 		if claim != nil {
 			err = errors.Join(err, claim.Finish(owned, err == nil || retain))
 		}
-		if err != nil && owned && !retain {
+		if err != nil && (owned || retained != nil) && !retain {
 			c, stop := f.w.operation(context.Background())
 			e := f.Remove(c, i)
 			stop()
@@ -998,6 +1019,15 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 			err = &StartupError{cause: err, stage: stage, cleanupComplete: cleanup, nativeStarted: owned}
 		}
 	}()
+	if retained != nil {
+		if err = f.removeVM(ctx, i, retained); err != nil {
+			return
+		}
+		// Don't start payload verification or admission on an expired request.
+		if err = ctx.Err(); err != nil {
+			return
+		}
+	}
 	mode, err := f.instanceBootMode(i, tpl, registered)
 	if err != nil {
 		return
@@ -1223,7 +1253,12 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 		err = errors.New("Firecracker VM directory already exists")
 		return
 	}
-	if !os.IsNotExist(netErr) {
+	if retained != nil {
+		if netErr != nil || retained.Vsock != airGapped || cold {
+			err = errors.New("Firecracker rewind network custody mismatch")
+			return
+		}
+	} else if !os.IsNotExist(netErr) {
 		err = errors.New("Firecracker network record already exists")
 		return
 	}
@@ -1234,7 +1269,9 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	var n fcNetwork
 	mark("network")
 	phase("network")
-	if airGapped {
+	if retained != nil {
+		n = *retained
+	} else if airGapped {
 		n, err = f.reserveSlot(i.ID, fcNetwork{Vsock: true})
 	} else {
 		n, err = f.network(ctx, i, s, snap != nil && !cold)
@@ -1242,11 +1279,16 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 	if err != nil {
 		return
 	}
-	input := fcSnapshot{VolumeSlots: tpl.manifest.VolumeSlots, VolumePaths: volumePaths}
+	input := fcSnapshot{VolumeSlots: tpl.manifest.VolumeSlots, VolumePaths: volumePaths, Rewind: retained != nil}
 	if airGapped {
 		input.Vsock = &firecracker.VsockConfig{GuestCID: firecracker.VsockMinGuestCID, UDSPath: firecracker.JailVsockSock}
 	}
-	if baseID := tpl.manifest.BaseImageSHA256; baseID != "" {
+	// A same-base replacement inherits the existing pin without a GC window.
+	baseID := tpl.manifest.BaseImageSHA256
+	if baseID != n.BaseImageSHA256 {
+		if err = f.unpinSnapshotBase(n.BaseImageSHA256, "vm:"+i.ID); err != nil {
+			return
+		}
 		n.BaseImageSHA256 = baseID
 		if err = f.writeNetwork(i.ID, n); err != nil {
 			return
@@ -1255,6 +1297,8 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 		if err = f.pinSnapshotBase(baseID, "vm:"+i.ID); err != nil {
 			return
 		}
+	}
+	if baseID != "" {
 		var path string
 		path, err = f.sharedDrive(ctx, baseID)
 		if err != nil {
@@ -1590,30 +1634,37 @@ func (f *Firecracker) RunningIDs(ctx context.Context) (map[string]bool, error) {
 	}
 	return out, e
 }
-func (f *Firecracker) Remove(ctx context.Context, i core.Instance) (err error) {
+func (f *Firecracker) Remove(ctx context.Context, i core.Instance) error {
+	return f.removeVM(ctx, i, nil)
+}
+
+// A replacement retires the old process and resident ledger entry, not the
+// sandbox's slot, audit reader, network receipt or shared drive pin.
+func (f *Firecracker) removeVM(ctx context.Context, i core.Instance, retained *fcNetwork) (err error) {
 	if !identifier.MatchString(i.ID) {
 		return errors.New("invalid instance ID")
 	}
 	f.takeNetworkPlan(i.ID)
-	b, e := os.ReadFile(f.netPath(i.ID))
 	var n fcNetwork
-	validNetwork := e == nil && json.Unmarshal(b, &n) == nil && n.Index >= 1 && n.Index <= 32767
-	if validNetwork && n.Receipt.Birth != "" && f.auditDetach != nil {
-		// Root kill can terminate the reader before net-down runs.
-		f.auditDetach(n.Index, n.Receipt.Birth)
-	}
-	var killErr error
-	if validNetwork {
-		if sk, ok := f.driver.(fcSlotKiller); ok {
-			killErr = sk.KillSlot(ctx, i.ID, n.Index)
-		} else {
-			killErr = f.driver.Kill(ctx, i.ID)
-		}
+	var networkErr error
+	if retained != nil {
+		n = *retained
 	} else {
-		killErr = f.driver.Kill(ctx, i.ID)
+		n, networkErr = f.readNetwork(i.ID)
+		if networkErr == nil && n.Receipt.Birth != "" && f.auditDetach != nil {
+			// Root kill can terminate the reader before net-down runs.
+			f.auditDetach(n.Index, n.Receipt.Birth)
+		}
 	}
-	if killErr != nil {
-		return killErr
+	if d, ok := f.driver.(fcRewindStopper); retained != nil && ok {
+		err = d.StopForRewind(ctx, i.ID, n.Index)
+	} else if sk, ok := f.driver.(fcSlotKiller); networkErr == nil && ok {
+		err = sk.KillSlot(ctx, i.ID, n.Index)
+	} else {
+		err = f.driver.Kill(ctx, i.ID)
+	}
+	if err != nil {
+		return err
 	}
 	f.EvictVsock(i.ID)
 	if uffdErr := f.closeUFFD(i.ID); uffdErr != nil {
@@ -1622,25 +1673,24 @@ func (f *Firecracker) Remove(ctx context.Context, i core.Instance) (err error) {
 	if err := os.RemoveAll(f.materializedSnapshotDir(i.ID)); err != nil {
 		return err
 	}
-	if e == nil {
-		if !validNetwork {
-			return errors.New("invalid network ownership record")
-		}
-		if !n.Vsock {
-			if e = f.downNetwork(ctx, i.ID, n.Index); e != nil {
-				return e
+	if retained == nil {
+		if networkErr == nil {
+			if !n.Vsock {
+				if err := f.downNetwork(ctx, i.ID, n.Index); err != nil {
+					return err
+				}
 			}
+			if err := f.unpinSnapshotBase(n.BaseImageSHA256, "vm:"+i.ID); err != nil {
+				return err
+			}
+			if err := os.Remove(f.netPath(i.ID)); err != nil {
+				return err
+			}
+		} else if !os.IsNotExist(networkErr) {
+			return networkErr
 		}
-		if e = f.unpinSnapshotBase(n.BaseImageSHA256, "vm:"+i.ID); e != nil {
-			return e
-		}
-		if e = os.Remove(f.netPath(i.ID)); e != nil {
-			return e
-		}
-	} else if !os.IsNotExist(e) {
-		return e
+		f.releaseNetworkIndex(i.ID, n.Index)
 	}
-	f.releaseNetworkIndex(i.ID, n.Index)
 	if err := os.RemoveAll(f.vmDir(i.ID)); err != nil {
 		return err
 	}
