@@ -8,7 +8,7 @@ For SDK method parity, see [compatibility](compatibility.md); for CLI equivalent
 
 - **Templates and lifecycle**: [sandbox management](#sandbox-management-routes), [template discovery](#template-discovery), and [online template builds](#online-template-builds).
 - **Network and credentials**: [network updates](#update-a-running-sandbox) and [secrets](#secrets).
-- **Recoverable creation**: [create-intent protocol](#create-intent-protocol) (opt in before submitting).
+- **Recoverable creation**: [asynchronous create and readiness](#asynchronous-create-and-readiness) and the [create-intent protocol](#create-intent-protocol) (opt in before submitting).
 - **Snapshots and checkpoints**: [local snapshots](#local-snapshots) and [shared checkpoints](#shared-full-checkpoints).
 - **Rollouts**: [batch operations](#batch-sandbox-operations) and [fork from a step](#fork-from-a-step).
 - **Fleet administration**: [dynamic node registry](#dynamic-node-registry) (controller-role mTLS).
@@ -27,8 +27,7 @@ Public management routes require **exactly one** nonempty header:
 X-API-KEY: <raw management API key>
 ```
 
-- **Key verification**: matches `apiKeySha256` or optional `previousApiKeySha256` during rotation (the previous key stays valid until its digest is removed and each controller restarts). Missing, duplicate, or invalid keys return `401` (`{"code":401,"message":"invalid API key"}`); cookies and Bearer tokens are not used.
-- **v0.5.0 scope**: `CertReloader` and `APIKeySet` are staged helpers, not automatic daemon certificate or key reload. The Firecracker `v1.19+` `SharedMemfd` helper is also staged; no API option enables that backend.
+- **Key verification**: matches `apiKeySha256` or optional `previousApiKeySha256` during rotation. Missing, duplicate, or invalid keys return `401` (`{"code":401,"message":"invalid API key"}`); cookies and Bearer tokens are not used.
 - **Bodies & responses**: send `Content-Type: application/json` with a single strict JSON object (`<= 64 KiB` unless noted, bounded by `managementBodyTimeoutSeconds`; empty body allowed on routes like pause/connect). JSON replies include `Cache-Control: no-store`; `204` has no body.
 - **Handle tokens as secrets**: create, connect, restore, and resume replies include `envdAccessToken`. Batch creates and step forks use `accessToken` in individual results.
 
@@ -46,7 +45,7 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 | --- | --- |
 | `200` | Read/connect/suspend/resume result (for create intents, check `acceptance` and `state`—`200` can mean `failed` or `unknown`) |
 | `201` | Created sandbox, resumed sandbox from `connect`, snapshot, fork result array, secret metadata, checkpoint receipt, or ready create-intent POST |
-| `202` | Accepted/unknown continuation descriptor (not yet `ready`) |
+| `202` | Async create or batch admission, or a route-specific continuation descriptor; not proof of sandbox readiness |
 | `204` | Completed deletion, pause, network replacement, storage refresh, lease extension, or `/healthz` liveness |
 | `400` | Invalid JSON, unsupported option/egress selector, or missing required digest |
 | `401` | Invalid or missing management key or sandbox access token |
@@ -68,10 +67,10 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 
 | Method & Path | Request | Success |
 | --- | --- | --- |
-| `POST /v2/sandboxes` | [Create request](#create-request); a snapshot ID in `templateID` restores that snapshot | `201` descriptor (includes `envdAccessToken`) |
-| `POST /v2/sandboxes/batch` | [Batch](#batch-sandbox-operations) of `1..64` items | `200` with per-item results, including failures |
+| `POST /v2/sandboxes` or `POST /sandboxes` | [Create request](#create-request); a snapshot ID in `templateID` restores that snapshot | `201` ready descriptor by default; `202` on [async admission](#asynchronous-create-and-readiness) |
+| `POST /v2/sandboxes/batch` | [Batch](#batch-sandbox-operations) of `1..64` items | `200` with per-item results; `202` if at least one item was accepted asynchronously |
 | `POST /v2/sandboxes/{id}/checkpoints/step/fork` | [Named step and branch count](#fork-from-a-step) | New sandbox IDs and per-branch outcomes |
-| `POST /v2/sandboxes/{id}/connect` | Optional `timeout` in seconds and `memory`; `memory: false` returns `400` | `200` if already running, `201` after resuming a paused, hibernated, or remote-hibernated sandbox. Both return a descriptor for the same ID. |
+| `POST /v2/sandboxes/{id}/connect` | Optional `timeout` in seconds and `memory`; `memory: false` returns `400` | `200` for running sandboxes (waits during startup); `201` after resuming a paused, hibernated, or remote-hibernated sandbox. Both return a descriptor for the same ID. |
 | `POST /sandboxes/{id}/pause` | Empty or optional `memory`; `memory: false` returns `400`. Optional `X-CellGlen-Suspend-Level`: `resident` (default), `hibernate`, or `remote`. | `204`; `409` if already suspended |
 | `POST /sandboxes/{id}/fork` | Optional `count` (`1..20`, default `1`) and `timeout` in seconds | `201` array with one `{sandbox: <descriptor>}` or `{error: {code, message}}` per requested fork; inspect every item |
 | `GET /sandboxes/{id}/metrics` | No body or query parameters | `200` array with one current sample, or `[]` for a suspended sandbox; `502` if guest metrics cannot be read or decoded |
@@ -110,7 +109,16 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 - **`autoPause`**: optional boolean (`false` by default). When `true`, lease expiry automatically hibernates the sandbox (falling back to resident `paused` if `maxSnapshots` is full) for `autoPauseRetentionSeconds` (default 30 days) instead of deleting it, and incoming authenticated data-plane traffic wakes it via a `singleflight`-coalesced same-identity resume.
 - **`tcpPorts`**: optional array of distinct guest ports (`1..65535`, excluding `49983`) exposed through the authenticated [raw TCP tunnel](#raw-tcp-tunnels-tcpports). The grant is bound to the new sandbox ID: snapshots and forks do not inherit it, and snapshot restore cannot set it (`400`).
 - **E2B SDK fields**: `secure` and `autoPauseMemory` are accepted. Non-null `iam` or `mcp` and enabled or malformed `autoResume` (no-op `false`, `null`, and `{"enabled": false}` are accepted) return `400`.
-- **Retries and `Idempotency-Key`**: without a key, each `POST /sandboxes` or `POST /v2/sandboxes` starts a separate sandbox, so set SDK `retries: 0` and do not retry after a lost reply. With a caller-generated key (`1..128` printable ASCII characters, else `400`), identical request bytes replay the original `201` response; a different body returns `409`. Failures are not cached. Controllers sharing a PostgreSQL schema (`postgresDsnFile`) share successful responses for `10m`, including across restarts. Without PostgreSQL, the cache is local to one controller process (`10m`, up to `8,192` keys). After expiry or eviction, the same key can create a new sandbox.
+- **Retries and `Idempotency-Key`**: without a key, each `POST /sandboxes` or `POST /v2/sandboxes` is independent, so set SDK `retries: 0` and do not retry after a lost reply. With a caller-generated key (`1..128` printable ASCII characters, else `400`), identical request bytes and create mode replay the original `201` or `202` response; a different body or mode returns `409`. Failures are not cached as successful admissions. Controllers sharing a PostgreSQL schema (`postgresDsnFile`) share the replay for `10m`, including across restarts. Without PostgreSQL, the cache is local to one controller process (`10m`, up to `8,192` keys). Do not rely on deduplication after expiry or eviction.
+
+### Asynchronous create and readiness
+
+Send `Prefer: respond-async` or append `?async=true` to `POST /v2/sandboxes`, `POST /sandboxes`, `POST /v2/sandboxes/batch`, or `POST /v1/create-intents`. Without opt-in, the E2B create routes wait for startup and return `201 Created` on success.
+
+- **Sandbox create:** `202 Accepted` means the owning execution node committed admission to its SQLite journal, not that the guest is ready. The response includes `sandboxID`, `envdAccessToken`, `state`, provisional timestamps, and `Location: /v2/sandboxes/{id}`. It can omit `envdVersion` before readiness. Accepted responses carry `Retry-After: 1`; the header form also returns `Preference-Applied: respond-async`.
+- **Wait or poll:** Call `POST /v2/sandboxes/{id}/connect` with the management key, or send the first exec request with the sandbox access token. The owner waits on startup in `queued` or `starting` and rechecks readiness before serving the request. The same behavior applies through the local data path, controller relay, and standalone data gateway. Waiters are limited per node and time out after at most `30 s`; disconnecting releases the waiter, not the create. Guest `GET /health` bypasses the wait. To poll without waiting, use `GET /sandboxes/{id}` or `GET /v2/sandboxes/{id}`.
+- **Cancel:** `DELETE /sandboxes/{id}` can cancel a queued or starting sandbox. A `204` confirms removal; a subsequent details request returns `404`, not `state: failed`. Interrupted queued work is retired on node recovery rather than restarted.
+- **Batch and create intents:** Batch returns per-item admission results (see [batch operations](#batch-sandbox-operations)). Async create intents return the existing intent envelope with `acceptance: "accepted"` and `state: "pending"` on initial admission, with no provisional access token. Follow the intent `Location` to read the outcome and obtain the ready descriptor.
 
 ### Node-bounded egress
 
@@ -177,7 +185,7 @@ On legacy nodes without a recorded timeout, traffic wake falls back to `defaultT
 
 ### Step checkpoints and rewind
 
-Named step checkpoints roll a running sandbox back in place. Rewind keeps the sandbox ID, `envdAccessToken`, and lease, so existing handles stay valid (CLI: `cellglen sandbox step|steps|rewind`).
+Named step checkpoints roll a running sandbox back in place. Rewind keeps the sandbox ID, `envdAccessToken`, lease, and existing Firecracker slot and network namespace, so existing handles stay valid (CLI: `cellglen sandbox step|steps|rewind`). The captured egress digest and network mode must match the live sandbox.
 
 | Method & Path | Request | Success |
 | --- | --- | --- |
@@ -223,8 +231,9 @@ Named step checkpoints roll a running sandbox back in place. Rewind keeps the sa
 ```
 
 - `create` requires `templateID`; `timeoutSeconds` (nonnegative) and string-valued `metadata` are optional. `rewind` requires `sandboxID` and `step`. `delete` requires `sandboxID`. Do not target the same sandbox twice.
-- Invalid input returns `400` before any item runs. Valid items run concurrently (up to `16` at a time), **not** as a transaction. A `200` response contains `{results, succeeded, failed}` in input order even if some operations failed.
-- Each result has `index` (zero-based), `op`, and HTTP `status`. A successful create (`201`) returns `sandboxID`, `templateID`, `envdPort`, and `accessToken`; rewind (`200`) returns `sandboxID`, `step`, and `generation`; delete (`204`) returns `sandboxID`. Failed items carry `error`. Check per-item outcomes before retrying.
+- Invalid input returns `400` before any item runs. Valid items run concurrently (up to `16` at a time), **not** as a transaction. The response contains `{results, succeeded, failed}` in input order. It returns `202` if at least one create item was accepted asynchronously; otherwise it returns `200`, even if some items failed.
+- Each result has `index` (zero-based), `op`, and HTTP `status`. A successful create (`201` synchronous or `202` asynchronous) returns `sandboxID`, `templateID`, `envdPort`, and `accessToken`. An async result also returns the state supplied by the create response, including on replay; it does not imply readiness. Rewind (`200`) returns `sandboxID`, `step`, and `generation`; delete (`204`) returns `sandboxID`. Failed items carry `error`. Check per-item outcomes before retrying.
+- A batch `Idempotency-Key` scopes replay by create-item index, not to the entire batch. Keep create items in the same positions on replay; rewind and delete are not covered by the key.
 
 ### Details and list
 
@@ -238,6 +247,8 @@ autoPause, metadata, allowInternetAccess, egress, network, volumeMounts
 ```
 
 `network` is the E2B view of the effective policy, not a copy of the request. It has `allowPublicTraffic: false`, may include `allowOut` or `denyOut`, and shows only broker rule hosts with empty header maps. `volumeMounts` is `[]` or one `{name, path}` entry for a `/dataset` binding. Suspended details can omit `envdVersion` when it is unavailable.
+
+Direct details can also return `queued`, `starting`, or `failed` for asynchronous creates. These states are not included in the list.
 
 List query parameters (`GET /v2/sandboxes`):
 
@@ -376,7 +387,7 @@ Or via `Host` authority `<port>-<sandboxID>.<sandboxDomain>` (returned as `domai
 
 ### `envd` target (port `49983`)
 
-Allowed normalized paths (internal `/init`, `/bootstrap/network-v1`, `/broker`, `/broker/*` such as `/broker/ca`, `/identity/rotate`, `/upgrade`, `/freeze`, and `/unfreeze` are always blocked):
+Allowed normalized paths (internal `/init`, `/bootstrap/network-v1`, `/bootstrap/restore-v1`, `/broker`, `/broker/*` such as `/broker/ca`, `/identity/rotate`, `/upgrade`, `/freeze`, and `/unfreeze` are always blocked):
 
 | Method | Allowed Paths |
 | --- | --- |

@@ -8,6 +8,38 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Further release plans are tracked in [ROADMAP.md](ROADMAP.md).
 
+## [0.6.1] - 2026-12-22
+
+CellGlen `v0.6.1` adds durable opt-in asynchronous sandbox creation, optimizes Firecracker UFFD restores, and keeps the existing network namespace during step rewind. Synchronous E2B creation remains the default.
+
+### Added
+
+- **Declarative asynchronous creates (L5-Async):**
+  - Send `Prefer: respond-async` or `?async=true` to `POST /v2/sandboxes`, `POST /sandboxes`, `POST /v2/sandboxes/batch`, or `POST /v1/create-intents` to opt in to `202 Accepted`. Ordinary E2B creates still return `201 Created` after startup by default.
+  - The execution node commits `queued` to its SQLite journal before acknowledging admission. This phase is distinct from the operation's `pending` and the binding's `starting` phases. Recovery retires interrupted queued work instead of replaying VM starts; PostgreSQL holds no live sandbox or queue rows. The per-node `maxAsyncQueued` caps queued work, and the worker pool is sized from node startup concurrency.
+  - `DELETE` cancels queued or starting work and waits for owned teardown before returning `204`; cancellation settles as `cancelled` internally and subsequent sandbox details return `404`, not `state: failed`. Pending volume reservations apply to synchronous and asynchronous admission, and new create-intent submissions use `MaxConcurrentCreates`.
+  - Shared PostgreSQL `Idempotency-Key` records replay `202` as well as `201`, including after a caller disconnects during submission. Changing the request body or async mode under the same key returns `409`. Batch create replay preserves the state returned by the underlying create rather than assuming `queued`.
+- **Wait-on-connect/exec:** Management connect waits on the owner for `queued` or `starting` sandboxes. Authenticated guest requests do the same through both the local `DataTarget` and the remote cluster relay. A per-node waiter limit and timeout bound the wait; fast guest `/health` probes bypass it. HTTP/1 supports full-duplex forwarding and releases waiter capacity on disconnect.
+- **Single-RPC restore bootstrap:** `cellglen-envd` advertises `X-Envd-Restore-Bootstrap: restore-v1` on `GET /health`. Authenticated `POST /bootstrap/restore-v1` applies guest network setup, atomic token rotation, clock/entropy/identity `runtimeSync`, validated `/run/cellglen-rollout.sh` exports, broker CA installation or purge, and optional thaw in that order when applicable. Older guest images automatically use the legacy bootstrap; ambiguous RPC failures do not trigger a retry via the legacy path.
+- **Firecracker `v1.19+` `SharedMemfd` capture plumbing:** `CELLGLEN_FC_SHARED_MEMFD=off|auto|on` gates use by driver support and Firecracker version. Per-VM sealed memfds are released on removal or rewind. `StreamDirtyRangesFromMemfd` streams dirty guest memory into `FCSDC1` with parent merge, discard masking, and hot-chunk ordering, without writing a raw RAM file to disk. `auto` falls back to legacy pause/resume on `v1.17.0`; `on` rejects unsupported drivers. The live Firecracker `v1.19+` driver handoff remains pending.
+
+### Changed
+
+- **UFFD fault handling (L3-Core):** The lazy `uffdPollerPool` scales from the previous eight-shard ceiling to `min(max(NumCPU, 2), 32)`. The `uffdSparseBoundaries` index is cached by settled immutable file stamp (`fcStampSettled`), eliminating per-VM `SEEK_DATA`/`SEEK_HOLE` calls after indexing. The shared read-only `TemplateHotSet` learns startup faults and seals on startup completion (`sealTemplateHotSet`): up to 384 × 64 KiB (`24 MiB`) per template within a `256 MiB` node-wide LRU budget. Hot faults read lock-free from host RAM with no `pread`; cold misses read inline from page cache in 64 KiB windows without over-copying. Set `CELLGLEN_UFFD_HOTSET=off` to disable the cache. `HotChunkHint` recording feeds `FCSDC1` hot-front ordering from template learners and single-layer and layered `ChunkIndexedUFFDBacking` overlays.
+- **Thin jail mounts (L2-Diet):** Go `vmm-helper` and C `vmm-jailer` (`VMMJ` v1) omit `/kernel` on snapshot restore and require it on cold boot; cold boots omit `/restore`. `JAIL_FLAG_DEV_DIR` uses one prebuilt private read-only `/dev` mount for `kvm`, `null`, `urandom`, and (networked VMs only) `net/tun`, with automatic per-device fallback.
+- **Same-slot rewind (L2-Diet):** `RestoreStepInPlace` retains the existing slot, `netns`, `veth`/`tap0`, `nf_tables` rules, guest IP, and `vsock` allocation without `net-down` or `net-up`. It validates the capture-time egress digest and network mode, keeps rollback available until the thaw boundary, and purges stale guest broker CA and environment variables when broker routes are absent.
+
+### Performance and live verification
+
+- **Single-node KVM: `13/13` feature checks passed.** Live `TemplateHotSet` sealed after a `121.7 ms` first create; warm P50/P95 were `115.9`/`125.8 ms`. Same-slot rewind retained the exact network namespace inode in all five rounds (P50 **`196.9 ms`**, P95 **`214.2 ms`**, `100%` rollback and rogue-file purge). Fork verified old/new token responses of `401`/`200`, and Firecracker `v1.17.0` verified `SharedMemfd=auto` fallback.
+- **Single-node async:** `202` in `7.78 ms`, immediate exec converged in `126.78 ms`, identical keyed submissions replayed and mismatches returned `409`. Batch admitted `8/8` in `15.29 ms` and all eight converged. `DELETE` during startup returned `204`; subsequent `GET` returned `404`.
+- **Single-node A/B on `Node-HighMem`:** At `c=1`, `base-vsock` host CPU fell from `165.0` to `148.0 core-ms/VM` (`-10.3%`). At `c=128`, it reached **`62.27 creates/s` (`+2.7%`)** with P95 `1,988.0 ms` (`-3.5%`). `base-v050` (`netns`) improved at `c=32` to **`37.13 creates/s` (`+35.5%`)** with P95 `1,000.5 ms` (`-34.7%`), but declined at `c=64` (`42.24` → `42.01 creates/s`) and at `c=128` (`43.89` → `39.73 creates/s`, P95 `2,840.6` → `3,057.8 ms`).
+- **Two-node synchronous `201` bursts:** Both templates admitted `100%` at `c=64`, `c=128`, and `c=256`. At `c=64`, `base-vsock` reached **`93.08 creates/s` (`+14.3%`)**, P99 `631 ms`; `base-v050` reached **`62.61 creates/s` (`+15.5%`)**, P99 `966 ms`. At `c=1000`, `base-vsock` admitted `522/1000` at `69.46 creates/s`, P99 `6,736 ms`; `base-v050` admitted `476/1000` at `57.68 creates/s`, P99 `7,657 ms`.
+- **Two-node asynchronous `202` bursts:** At `c=256`, both templates admitted and readied `256/256`, at `90.05 creates/s` for `base-vsock` and `67.14 creates/s` for `base-v050`. At `c=1000`, `base-vsock` admitted **`990/1000`** (submit P99 **`299 ms`**), all ready in `15.98 s` (end-to-end P99 `15,788 ms`). `base-v050` admitted **`992/1000`** (submit P99 **`235 ms`**), all ready in `22.77 s` (end-to-end P99 `22,449 ms`). Admission latency is not readiness latency.
+- The two-node runs on Firecracker `v1.17.0` (48 vCPU across `Node-HighMem` and `Node-Compute`) recorded `0` transport/timeout errors, `0` orphan VMs, and `Retry-After: 1` on `100%` of capacity `503`s.
+
+See the [v0.6.1 live KVM benchmark tables](docs/operations/benchmarks.md#v061-live-kvm) for the complete setups, latency, CPU, admission, and placement results, and [project status and limits](docs/reference/limits.md) for operational boundaries.
+
 ## [0.6.0] - 2026-12-21
 
 CellGlen `v0.6.0` improves Firecracker startup throughput, puts a tight bound on burst queueing, and makes routine fleet maintenance possible without daemon restarts. It also adds reconnectable guest sessions, the official browser template, and narrower grants for sandbox ports and objects.
@@ -276,7 +308,8 @@ Initial open-source release of CellGlen: self-hosted, E2B-compatible Firecracker
 - **Documentation & repeatable verification suites**:
   - Full operator and integration documentation under [`docs/`](docs/index.md), benchmark baselines in [`docs/operations/benchmarks.md`](docs/operations/benchmarks.md), repeatable harnesses in [`validation/benchmarks/`](validation/benchmarks/README.md), and the zero-trust demo in [`examples/zero-trust-demo/`](examples/zero-trust-demo/README.md).
 
-[Unreleased]: https://github.com/cwj2001/cellglen/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/cwj2001/cellglen/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/cwj2001/cellglen/releases/tag/v0.6.1
 [0.6.0]: https://github.com/cwj2001/cellglen/releases/tag/v0.6.0
 [0.5.0]: https://github.com/cwj2001/cellglen/releases/tag/v0.5.0
 [0.4.1]: https://github.com/cwj2001/cellglen/releases/tag/v0.4.1

@@ -88,6 +88,7 @@ cellglen config check \
 | `maxTimeoutSeconds` | Required, at most `86400` | Maximum **per-request** timeout in seconds, not a command deadline or a total age limit. Repeated lease extensions can keep a sandbox running longer than this interval from creation. Must be positive and at least `defaultTimeoutSeconds`. |
 | `maxInstances` | Required, positive | Instance ceiling. RAM, CPU, slots, and optional disk quotas remain separate admission limits. |
 | `maxSnapshots` | `32` when zero | Positive snapshot limit used by the local execution authority and administrative snapshot policy. |
+| `maxAsyncQueued` | Local mode: `max(64, 4 * min(1024, maxInstances))` when omitted or zero | `0..4096`. Bounds queued async creates on the embedded execution node. For remote workers, configure the node field instead. |
 | `maxConcurrentGuestRequests` | Local mode: `64` when omitted or zero | Shared live node-to-guest HTTP request limit passed to the embedded Agent. Negative values are invalid; any positive integer is accepted. Remote mode rejects any nonzero value: configure the actual node instead. |
 | `autoPauseRetentionSeconds` | Local mode: `2592000` (30 days) when zero | Retention window in seconds for `autoPause` sandboxes after automatic hibernation/pause at lease expiry (`>= 0`). Remote mode rejects a nonzero value: configure on each execution node. |
 | `portMin`, `portMax` | Required in local mode | Ordered legacy host-port range (`1024..65535`). Preserve the range on existing nodes. It does not limit Firecracker capacity. Unused in remote mode. |
@@ -166,6 +167,7 @@ The controller learns and pins the incarnation of an initialized node; you do no
 | `portMin`, `portMax` | Required | Ordered inclusive range within `1024..65535`. Coordinate it with port ownership and the controller's node directory. |
 | `maxInstances` | `floor((portMax-portMin+1)/(1+len(httpPorts)))` when zero | The automatic limit must allow at least one sandbox. An explicit positive limit overrides this legacy default and can exceed the port range. Size it for the available VM slots and physical resources. |
 | `maxSnapshots` | Effective `maxInstances` when zero | Positive snapshot count limit; budget disk space separately. |
+| `maxAsyncQueued` | `max(64, 4 * min(1024, maxInstances))` when omitted or zero | `0..4096`. Caps queued async creates per node, including those waiting for admission commit or a physical startup slot. Startup overflow and resource admission limits still apply. |
 | `autoPauseRetentionSeconds` | `2592000` (30 days) when zero | Retention window in seconds for `autoPause` sandboxes after automatic hibernation/pause at lease expiry (`>= 0`). |
 | `maxConcurrentGuestRequests` | `64` when omitted or zero | Shared node-to-guest HTTP request allowance across all sandboxes, gateways and HTTP/2 streams. The v0.5.0 forwarding budget per sandbox is `limit/4` rounded down, minimum `4`, never above the node limit. The default allows `16` per sandbox; `128` allows `32`. There is no fixed `16` cap. Negative values are invalid. |
 
@@ -219,6 +221,15 @@ Schema: [`internal/worker/config.go`](https://github.com/cwj2001/cellglen/blob/m
 | `operationTimeoutSeconds` | Required | `1..3600`. Bounds one engine operation (not sandbox lifetime); must match between controller and worker in coordinated `config check`. A timeout leaves the operation outcome uncertain rather than rolling it back. |
 
 Keep runtime paths in operator configuration, not create requests. Configure the complete `worker.templates` catalog before the node's first start. The execution journal refuses to reopen with a changed catalog; see [how to provision a replacement](../guides/templates.md#multiple-templates-on-one-node).
+
+### Firecracker runtime environment
+
+Set these variables on the execution process (`node-agent`, or the controller in embedded mode):
+
+| Variable | Default | Behavior |
+| --- | --- | --- |
+| `CELLGLEN_UFFD_HOTSET` | Enabled when unset | Set to `off` to disable template startup hot sets. Sealed sets hold up to `24 MiB` per template under a `256 MiB` node-wide LRU budget; cold faults still use the file-backed UFFD path. |
+| `CELLGLEN_FC_SHARED_MEMFD` | `off` when unset | `off` uses legacy capture. `auto` uses the shared-memfd path only with Firecracker `v1.19.0` or later and a supporting driver, otherwise falls back. `on` requires both and rejects unsupported configurations. Live `v1.19+` driver handoff is pending; `auto` fallback was verified on `v1.17.0`. |
 
 ## Node resource pools: `nodeResources`
 
