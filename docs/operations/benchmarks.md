@@ -1,8 +1,78 @@
 # Benchmarks and capacity sizing
 
-This page records the **`v0.6.0`** live KVM single-host release comparison and two-node burst and spillover results, followed by earlier release measurements and the `v0.1.0` bare-metal, HA, and soak baselines. MiB totals and per-VM means are independently rounded, and percentiles are shown as recorded. Benchmark on your own hardware to size production workloads.
+This page records the **`v0.6.1`** live KVM feature checks, single-node release comparison, and two-node synchronous and asynchronous bursts, followed by **`v0.6.0`** and earlier results, including the `v0.1.0` bare-metal, HA, and soak baselines. MiB totals and per-VM means are independently rounded, and percentiles are shown as recorded. Benchmark on your own hardware to size production workloads.
 
 Benchmark harnesses live in [`validation/benchmarks/`](https://github.com/cwj2001/cellglen/blob/main/validation/benchmarks/README.md) — **destructive tests intended only for dedicated, disposable test deployments.**
+
+<a id="v061-live-kvm"></a>
+
+## v0.6.1 live KVM verification, UFFD hot-set, rewind, and async 202 bursts
+
+Live KVM runs used Firecracker `v1.17.0` on the following hosts:
+
+| Execution host | vCPUs / RAM | CPU family |
+| --- | ---: | --- |
+| `Node-HighMem` | 32 vCPU / 62.5 GiB | Skylake-SP |
+| `Node-Compute` | 16 vCPU / 31.0 GiB | Cascade Lake-SP |
+
+### Single-node feature verification: 13/13 PASS
+
+| Feature | Verified result |
+| --- | --- |
+| L2-Diet jail mounts | Consolidated `/dev` and no `/kernel` mount on restore for `base-v050` and `base-vsock`; `0` netns delta. |
+| UFFD `TemplateHotSet` | Live startup learning and sealing; first create `121.7 ms`, warm P50 `115.9 ms` / P95 `125.8 ms`. |
+| Same-slot `rewind` | Exact `cgvm-*` netns inode retained (`same_netns=True`); **P50 `196.9 ms` / P95 `214.2 ms`** over five rounds, `100%` rollback and rogue-file purge. |
+| Fork restore bootstrap | Single authenticated `POST /bootstrap/restore-v1`; `old_token=401`, `new_token=200`. |
+| `SharedMemfd=auto` | Legacy pause/resume fallback worked on Firecracker `v1.17.0`; the live `v1.19+` driver handoff was not exercised. |
+| Async create and exec | `Prefer: respond-async` returned `202` in `7.78 ms`; immediate wait-on-exec converged in `126.78 ms`. `Idempotency-Key` replay succeeded; a mismatch returned `409`. |
+| Async batch and cancellation | `8/8` batch items returned `202` in `15.29 ms`; `8/8` converged. `DELETE` during `starting` returned `204`, then `GET` returned `404`. |
+
+### Single-node A/B: `v0.6.0` vs. `v0.6.1`
+
+Both versions ran on `Node-HighMem` (32 vCPU). `c` is create-request concurrency, values are `v0.6.0` → `v0.6.1`, and a dash indicates no reported figure.
+
+| Template | c | Creates/s | P50 (ms) | P95 (ms) | Host CPU (core-ms/VM) | `sandboxd` CPU (ms/VM) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `base-vsock` | `1` | `8.65 → 8.77` | — | `127.2 → 124.5` | `165.0 → 148.0` (`-10.3%`) | `47.0 → 43.0` |
+| `base-vsock` | `32` | `58.38 → 59.36` | `504.1 → 438.6` (`-13.0%`) | — | `254.4 → 240.8` (`-5.3%`) | — |
+| `base-vsock` | `64` | `60.40 → 62.14` (`+2.9%`) | — | `1,052.7 → 991.9` (`-5.8%`) | — | — |
+| `base-vsock` | `128` | `60.62 → 62.27` (`+2.7%`) | `1,095.5 → 1,032.1` (`-5.8%`) | `2,059.4 → 1,988.0` (`-3.5%`) | — | `58.4 → 56.1` |
+| `base-v050` (`netns`) | `1` | `6.30 → 6.48` (`+2.9%`) | — | `169.4 → 164.6` | `234.0 → 218.0` (`-6.8%`) | `62.0 → 52.0` (`-16.1%`) |
+| `base-v050` (`netns`) | `32` | `27.41 → 37.13` (`+35.5%`) | `837.0 → 688.7` | `1,531.3 → 1,000.5` (`-34.7%`) | — | — |
+| `base-v050` (`netns`) | `64` | `42.24 → 42.01` | `982.4 → 999.5` | `1,492.3 → 1,503.2` | — | — |
+| `base-v050` (`netns`) | `128` | `43.89 → 39.73` | `1,537.1 → 1,791.9` | `2,840.6 → 3,057.8` | — | — |
+
+`base-v050` throughput and latency improved at `c=32` but regressed at `c=64` and `c=128`.
+
+### Two-node dynamic-registry cluster
+
+The execution pool combined `Node-HighMem` (`maxInstances: 700`) and `Node-Compute` (`maxInstances: 350`) for 48 vCPU total. The controller used `nodes: []`, `capacity-v1`, `placementP2C: true`, and `writeGuard.mode: aimd`. Both matrices recorded `0` transport/timeout errors, `0` orphan VMs, and `Retry-After: 1` on `100%` of capacity `503`s.
+
+#### Synchronous `201` creates
+
+Throughput and percentiles count admitted creates. Throughput deltas, where shown, are relative to `v0.6.0`.
+
+| Template | c | Admitted (shed) | Wall | Creates/s | P50 / P95 / P99 (max), ms | Placement (`Node-HighMem` / `Node-Compute`) | Cleanup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `base-vsock` | `64` | `64/64` (`0.0%`) | `0.69 s` | **`93.08`** (`+14.3%`) | `407 / 617 / 631 (631)` | `42 / 22` | `0.17 s` |
+| `base-vsock` | `128` | `128/128` (`0.0%`) | `1.39 s` | **`92.35`** | `655 / 1,167 / 1,211 (1,251)` | `85 / 43` | `0.34 s` |
+| `base-vsock` | `256` | `256/256` (`0.0%`) | `3.17 s` | **`80.72`** (`+3.8%`) | `1,243 / 2,795 / 2,907 (2,913)` | `192 / 64` | `0.67 s` |
+| `base-vsock` | `1000` | **`522/1000`** (`478` fast-shed, `47.8%`) | `7.52 s` | **`69.46`** (`+12.1%`) | `2,551 / 6,322 / 6,736 (6,782)` | `335 / 187` | `1.19 s` |
+| `base-v050` (`netns`) | `64` | `64/64` (`0.0%`) | `1.02 s` | **`62.61`** (`+15.5%`) | `578 / 955 / 966 (966)` | `42 / 22` | `0.23 s` |
+| `base-v050` (`netns`) | `128` | `128/128` (`0.0%`) | `2.21 s` | **`57.90`** (`+5.8%`) | `1,017 / 2,021 / 2,079 (2,087)` | `85 / 43` | `0.49 s` |
+| `base-v050` (`netns`) | `256` | `256/256` (`0.0%`) | `4.40 s` | **`58.17`** (`+17.7%`) | `1,814 / 3,946 / 4,107 (4,130)` | `170 / 86` | `0.87 s` |
+| `base-v050` (`netns`) | `1000` | **`476/1000`** (`524` fast-shed, `52.4%`) | `8.25 s` | **`57.68`** (`+3.5%`) | `3,221 / 6,928 / 7,657 (7,682)` | `278 / 198` | `2.07 s` |
+
+#### Asynchronous `202` creates with wait-on-exec
+
+Requests used `Prefer: respond-async`. Submit latency measures admission only; end-to-end latency and creates/s measure readiness through the first exec.
+
+| Template | c | Accepted (shed) | Submit P50 / P99 (wall) | Ready (failed) | Ready wall | Creates/s | End-to-end P50 / P99 | Placement (`Node-HighMem` / `Node-Compute`) | Cleanup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `base-vsock` | `256` | `256/256` (`0.0%`) | `63 ms` / **`130 ms`** (`0.34 s`) | `256/256` (`0`) | `2.84 s` | **`90.05`** | `1,581 ms` / `2,796 ms` | `134 / 122` | `0.53 s` |
+| `base-vsock` | `1000` | **`990/1000`** (`1.0%`) | `104 ms` / **`299 ms`** (`1.36 s`) | `990/990` (`0`) | `15.98 s` | **`61.95`** | `6,709 ms` / `15,788 ms` | `640 / 350` | `2.69 s` |
+| `base-v050` (`netns`) | `256` | `256/256` (`0.0%`) | `63 ms` / **`142 ms`** (`0.36 s`) | `256/256` (`0`) | `3.81 s` | **`67.14`** | `1,923 ms` / `3,758 ms` | `138 / 118` | `0.75 s` |
+| `base-v050` (`netns`) | `1000` | **`992/1000`** (`0.8%`) | `110 ms` / **`235 ms`** (`1.24 s`) | `992/992` (`0`) | `22.77 s` | **`43.57`** | `9,268 ms` / `22,449 ms` | `642 / 350` | `5.34 s` |
 
 <a id="v060-live-kvm"></a>
 

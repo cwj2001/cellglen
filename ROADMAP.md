@@ -8,19 +8,24 @@
 <a id="v010-current-release"></a>
 <a id="v020-next"></a>
 
+<a id="v061-next"></a>
+<a id="v061-current-release"></a>
+
+## v0.6.1 (current release)
+
+- **L5-Async — declarative creates:** Opt-in `202 Accepted` with a durable node-local queue, bounded admission, cancellation, keyed replay, and authenticated wait-on-connect/exec. The default E2B create path remains synchronous.
+- **L3-Core — UFFD hot path:** Up to 32 poller shards, cached sparse extents, sealed template hot sets, and live hot-chunk recording for diff captures.
+- **L2-Diet — jail and rewind:** Thin jail mounts and same-slot `rewind` retain the existing sandbox network namespace and device allocation.
+- **Snapshot and restore:** Single-RPC fork/restore guest bootstrap with legacy fallback, and gated `SharedMemfd` streaming diff capture plumbing for supported drivers. The live Firecracker `v1.19+` driver handoff is still pending.
+
+See the [release notes](CHANGELOG.md#061---2026-12-22), [project status and limits](docs/reference/limits.md), and [live KVM benchmark results](docs/operations/benchmarks.md#v061-live-kvm).
+
 <a id="v060-current-release"></a>
-
-## v0.6.0 (current release)
-
-- **High-concurrency burst and backpressure (L1 + L2 + L5-Core):** Sojourn-bounded startup micro-buffer, in-band capacity feedback, cluster-wide randomized P2C, and budgeted spillover only after a confirmed pre-admission refusal. Create concurrency is independent of database write admission. C jailer coverage, private launcher mounts, fresh namespace prewarming, and batched teardown reduce startup contention.
-- **Zero-downtime fleet operations and observability:** SIGHUP and periodic TLS/API-key reload, disruption-budgeted active drain and registry-aware uncordon, cluster events, separate liveness and readiness probes, W3C trace propagation, node hardware fingerprints, and redacted debug bundles.
-- **Developer UX and guest isolation:** Per-sandbox `httpPorts`, scoped port tokens and browser WebSocket origin checks, reconnectable PTY, bounded command output, safe atomic tar uploads, official `browser` preset, guest snapshot/restore hooks, and prefix-locked S3 presigned grants.
-
-See the [release notes](CHANGELOG.md#060---2026-12-21), [project status and limits](docs/reference/limits.md), and [live KVM benchmark results](docs/operations/benchmarks.md#v060-live-kvm).
-
 <a id="v050-current-release"></a>
 
-## Previous releases (`v0.1.0` – `v0.5.0`)
+## Previous releases (v0.1.0 – v0.6.0)
+
+- **`v0.6.0`**: Sojourn-bounded startup buffering, in-band capacity feedback, randomized P2C placement and budgeted spillover, thinner startup and teardown paths, TLS/API-key hot reload, budgeted active drain and uncordon, tracing and diagnostics, reconnectable guest PTY, safe tar uploads, per-sandbox HTTP port and S3 grants, snapshot/restore hooks, and the official `browser` preset. See the [release notes](CHANGELOG.md#060---2026-12-21) and [live KVM results](docs/operations/benchmarks.md#v060-live-kvm).
 
 - **`v0.5.0`**: Air-gapped `virtio-vsock` fast path, dual shared read-only base drives, `<10 ms` in-guest `FICLONE` checkpoints, stepped RL forks with `S3-FIFO`, batch operations and deterministic rollouts, a zero-restart PostgreSQL node registry, `egressbroker` v2, parallel zstd checkpoints, and PSI-driven reclaim and demotion.
 
@@ -34,14 +39,9 @@ See the [release notes](CHANGELOG.md#060---2026-12-21), [project status and limi
 
 See [project status and limits](docs/reference/limits.md) and the [CLI reference](docs/reference/cli.md) for the complete shipped scope.
 
-<a id="v061-next"></a>
+## Planned runtime work
 
-## v0.6.1 (planned: P1 concurrency and runtime)
-
-- **L3-Core — UFFD hot path:** Pin the template hot set, expand the UFFD poller to 32 shards, and wire `HotChunkHint` into the template restore path.
-- **L5-Async — declarative creates:** Add durable `202 Accepted` create requests for bulk and RL clients, with wait-on-connect/exec semantics while a sandbox starts.
-- **L2-Diet — jail and rewind:** Thin jail mounts and implement same-slot `rewind` that retains the sandbox's `netns`.
-- **Snapshot and restore:** Activate Firecracker `v1.19+` `SharedMemfd` diff capture and merge Fork/Restore guest bootstrap into a single RPC.
+- Complete and verify the live Firecracker `v1.19+` `SharedMemfd` driver handoff. The `v0.6.1` KVM runs verified legacy fallback on Firecracker `v1.17.0`.
 
 CellGlen stays a MicroVM infrastructure layer: tenant accounts, scoped tenant API keys, quotas, and billing remain in calling platforms, which consume CellGlen's factual metering/audit events and thin plugin hooks.
 

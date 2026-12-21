@@ -19,7 +19,7 @@
   <a href="ROADMAP.md"><strong>Roadmap</strong></a>
 </p>
 
-**CellGlen `v0.6.0`** ships bounded burst admission and spillover, zero-downtime credential rotation and active node drain, reconnectable guest PTY sessions, and an official `browser` template.
+**CellGlen `v0.6.1`** adds durable opt-in `202 Accepted` creates with wait-on-connect/exec, shared UFFD template hot sets, same-slot rewind that retains the network namespace, and single-RPC guest restore bootstrap.
 
 ## Why CellGlen
 
@@ -30,7 +30,7 @@
 
 ## Benchmark highlights
 
-In the live KVM comparison at `c=128`, with AIMD write admission enabled, both `base-vsock` and `base-v050` (`netns`) admitted **128/128** on one node. With the write guard off, `base-v050` reached **43.89 creates/s** (`+29.7%`, `−33.5%` CPU per VM) and `base-vsock` reached **60.62 creates/s** (`+8.1%`). On a two-node cluster (48 vCPUs total), both templates admitted **100%** across `c=64`, `c=128`, and `c=256` (peaking at **92.67 creates/s** on `base-vsock` and **54.73 creates/s** on `netns`); at `c=1000`, `base-vsock` admitted **501/1000** at **61.97 creates/s** (P99 **7,070 ms**) and `netns` admitted **465/1000** at **55.71 creates/s** (P99 **7,106 ms**), fast-shedding excess requests with `Retry-After: 1` and zero errors or orphan VMs. See the [v0.6.0 live KVM results](docs/operations/benchmarks.md#v060-live-kvm) for setups and full tables.
+On live KVM, **13/13** feature checks passed. Warm template creates measured P50 **115.9 ms**, and same-slot rewind retained the network namespace at P50 **196.9 ms**. On two nodes (48 vCPU total), synchronous `base-vsock` reached **93.08 creates/s** at `c=64`; both templates admitted every synchronous create through `c=256`. At `c=1000`, async accepted **990/1000** `base-vsock` and **992/1000** `base-v050` (`netns`) requests, with submit P99 **299 ms** and **235 ms**, respectively. Every accepted sandbox became ready in **15.98 s** and **22.77 s**, respectively, with no transport/timeout errors or orphan VMs. See the [v0.6.1 live KVM results](docs/operations/benchmarks.md#v061-live-kvm) for the full matrices and the single-node `netns` regressions at `c=64` and `c=128`.
 
 <details>
 <summary>Historical v0.1.0 benchmark baselines</summary>
@@ -50,7 +50,7 @@ In the live KVM comparison at `c=128`, with AIMD write admission enabled, both `
 
 | Step | Guide |
 | --- | --- |
-| **1. Single-host install** | [Install v0.6.0 & bootstrap with `cellglen up`](docs/getting-started/installation.md) (Linux `/dev/kvm`) |
+| **1. Single-host install** | [Install v0.6.1 & bootstrap with `cellglen up`](docs/getting-started/installation.md) (Linux `/dev/kvm`) |
 | **2. First sandbox** | [Run your first sandbox](docs/getting-started/quickstart.md) — CLI · [Python](docs/examples/first-sandbox.py) · [Async](docs/examples/first-sandbox-async.py) · [JavaScript](docs/examples/first-sandbox.mjs) |
 | **3. Multi-node HA cluster** | [Deploy controllers, PostgreSQL, KVM nodes & data gateway](docs/getting-started/cluster.md) |
 | **4. Zero-trust egress** | [Run the isolation & credential-brokering demo](examples/zero-trust-demo/README.md) |
