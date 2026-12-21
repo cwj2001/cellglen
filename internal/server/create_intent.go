@@ -327,6 +327,7 @@ func (s *sandboxGateway) postCreateIntent(w http.ResponseWriter, r *http.Request
 		return
 	}
 	command := request.Spec
+	command.Async = asyncRequested(r)
 	command.ID, command.OperationID = locator.SandboxID, locator.OperationID
 	query := nodeagent.CreateResultRequest{ID: command.ID, OperationID: command.OperationID, Expected: &command}
 	before, err := service.CreateResult(r.Context(), query)
@@ -339,6 +340,11 @@ func (s *sandboxGateway) postCreateIntent(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if before.Acceptance != "unaccepted" || before.State != "not_accepted" || before.Code == "journal_unavailable" {
+		if command.Async && before.Acceptance == "accepted" && (before.State == "pending" || before.State == "ready") {
+			acceptedHeaders(w, r, "/v1/create-intents/"+locator.Descriptor)
+			s.writeCreateIntentStatus(w, locator, before, http.StatusAccepted)
+			return
+		}
 		s.writeCreateIntent(w, true, locator, before, false)
 		return
 	}
@@ -347,6 +353,10 @@ func (s *sandboxGateway) postCreateIntent(w http.ResponseWriter, r *http.Request
 		result := nodeagent.CreateResult{Acceptance: "unaccepted", State: "not_accepted", Code: code}
 		if status == http.StatusServiceUnavailable {
 			result.Acceptance, result.State = "unknown", "unknown"
+		}
+		if command.Async && code == "node_capacity" {
+			status = http.StatusServiceUnavailable
+			retryAfterUnavailable(w, status)
 		}
 		s.writeCreateIntentStatus(w, locator, result, status)
 		return
@@ -357,6 +367,13 @@ func (s *sandboxGateway) postCreateIntent(w http.ResponseWriter, r *http.Request
 	submit := command
 	submit.TemplateManifestSHA256 = resolvedManifest
 	instance, createErr := s.router.createOnNode(r.Context(), locator.Owner.NodeID, service, submit)
+	if createErr == nil && submit.Async {
+		// The node already committed acceptance. Do not race a fast boot
+		// with another observation or disclose a provisional credential.
+		acceptedHeaders(w, r, "/v1/create-intents/"+locator.Descriptor)
+		s.writeCreateIntentStatus(w, locator, nodeagent.CreateResult{Acceptance: "accepted", State: "pending"}, http.StatusAccepted)
+		return
+	}
 	if createErr == nil {
 		s.sandboxCreated(&instance)
 	}
@@ -389,9 +406,17 @@ func (s *sandboxGateway) postCreateIntent(w http.ResponseWriter, r *http.Request
 		// Never expose the raw historical Create instance.
 		current = nodeagent.CreateResult{Acceptance: "accepted", State: "unknown", Code: current.Code}
 	} else if current.Acceptance == "unaccepted" && current.State == "not_accepted" {
-		if status, code := createIntentRefusal(createErr); status != 0 {
+		status, code := createIntentRefusal(createErr)
+		if status == 0 && command.Async && nodeagent.NotAccepted(createErr) && errors.As(createErr, &execution) {
+			status, code = http.StatusBadRequest, execution.Code
+		}
+		if status != 0 {
 			if status == http.StatusTooManyRequests {
 				s.recordCapacityRejection()
+				if command.Async {
+					status = http.StatusServiceUnavailable
+					retryAfterUnavailable(w, status)
+				}
 			}
 			s.writeCreateIntentStatus(w, locator, nodeagent.CreateResult{Acceptance: "unaccepted", State: "not_accepted", Code: code}, status)
 			return

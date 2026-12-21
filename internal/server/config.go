@@ -22,6 +22,7 @@ type Config struct {
 	DefaultTimeoutSeconds        int                          `json:"defaultTimeoutSeconds"`
 	MaxTimeoutSeconds            int                          `json:"maxTimeoutSeconds"`
 	MaxInstances                 int                          `json:"maxInstances"`
+	MaxAsyncQueued               int                          `json:"maxAsyncQueued,omitempty"`
 	MaxSnapshots                 int                          `json:"maxSnapshots"`
 	MaxConcurrentGuestRequests   int                          `json:"maxConcurrentGuestRequests,omitempty"`
 	MaxConcurrentTCPTunnels      int                          `json:"maxConcurrentTCPTunnels,omitempty"`

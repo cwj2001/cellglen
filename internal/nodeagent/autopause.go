@@ -108,12 +108,12 @@ func (a *Agent) MaybeWakeForTraffic(ctx context.Context, selected guestproxy.Req
 		a.mu.Unlock()
 		return false, nil
 	}
-	i, _, problem := a.trafficInstanceLocked(selected, owner)
+	i, phase, problem := a.trafficInstanceLocked(selected, owner)
 	a.mu.Unlock()
 	if problem != nil {
 		return false, problem
 	}
-	if !i.AutoPause || ctx.Err() != nil {
+	if !i.AutoPause || ctx.Err() != nil || phase == "queued" || phase == "starting" || phase == "cancelling" || bindingTerminal(phase) {
 		return false, nil
 	}
 	ch := a.wakeGroup.DoChan(selected.ID, func() (any, error) {

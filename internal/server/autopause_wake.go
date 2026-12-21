@@ -38,7 +38,13 @@ func (w wakeDataTarget) DataTarget(ctx context.Context, id, token string, guestP
 	selected := guestproxy.TargetSelection(ctx, id, token, guestPort)
 	if err != nil {
 		var problem *guestproxy.Error
-		if !errors.As(err, &problem) || !(problem.Status == http.StatusConflict || problem.Status == http.StatusGone ||
+		if errors.As(err, &problem) && problem.Status == http.StatusServiceUnavailable {
+			if writer, ok := ctx.Value(targetResponseKey{}).(http.ResponseWriter); ok {
+				retryAfterUnavailable(writer, problem.Status)
+			}
+			return target, transport, err
+		}
+		if problem == nil || !(problem.Status == http.StatusConflict || problem.Status == http.StatusGone ||
 			problem.Status == http.StatusBadGateway && guestPort == core.EnvdPort) {
 			return target, transport, err
 		}

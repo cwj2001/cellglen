@@ -63,6 +63,7 @@ type Agent struct {
 	stepForker                   *StepForker
 	mu                           sync.Mutex
 	active                       map[string]bool
+	starts                       startupQueue            // Admissions, native handoff and readiness are serialized by mu.
 	removals                     map[string]*removalWait // Under mu; nil entry until the first exact replay.
 	restoreRefs                  map[string]int
 	dataStreams                  map[string]*dataStreamGroup
@@ -199,6 +200,7 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (*
 	}
 	a := &Agent{cfg: c, engine: e, resources: r, journal: j, storageBindings: bindings, active: make(map[string]bool), restoreRefs: make(map[string]int), heartbeatTransport: t, guestTransport: newGuestTransport(c.MaxConcurrentGuestRequests), templates: templates, templateList: templateList, hasCatalog: hasCatalog}
 	a.cfg.DynamicRulesKey = nil // The agent retains only its private, wipeable copy.
+	a.starts.init(c)
 	a.redMetrics.Store(&observability.REDMetrics{})
 	a.sandboxLocks = NewShardedSandboxLocks(DefaultSandboxLockShards)
 	a.sandboxShards = make([]sandboxShard, a.sandboxLocks.Shards())
@@ -662,16 +664,22 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 	}
 	envdHealth := r.Method == http.MethodGet && selection.GuestPort == core.EnvdPort && selection.Path == "/health"
 	owner := a.owner(g)
-	transport, problem := a.guestTarget(selection, owner, envdHealth)
-	if problem != nil && problem.Status != http.StatusUnauthorized && problem.Status != http.StatusForbidden {
+	transport, problem := a.guestTarget(r.Context(), selection, owner, envdHealth)
+	if problem != nil && problem.Status != http.StatusUnauthorized && problem.Status != http.StatusForbidden && problem.Status != http.StatusServiceUnavailable {
 		if woke, wakeErr := a.MaybeWakeForTraffic(r.Context(), selection, owner); wakeErr != nil {
 			problem = wakeErr
 		} else if woke {
 			// Resolve again before touching the upload or upgrading the socket.
-			transport, problem = a.guestTarget(selection, owner, envdHealth)
+			transport, problem = a.guestTarget(r.Context(), selection, owner, envdHealth)
 		}
 	}
 	if problem != nil {
+		if problem.Status == http.StatusServiceUnavailable {
+			w.Header().Set("Retry-After", "1")
+			if r.ProtoMajor == 1 && r.Body != http.NoBody {
+				w.Header().Set("Connection", "close")
+			}
+		}
 		http.Error(w, problem.Message, problem.Status)
 		return
 	}
@@ -819,6 +827,7 @@ func (a *Agent) Close() error {
 		if a.expiryCancel != nil {
 			a.expiryCancel()
 		}
+		a.closeStartupsLocked()
 		if a.cancel != nil {
 			a.cancel()
 		}

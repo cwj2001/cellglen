@@ -47,10 +47,13 @@ func (a *Agent) loadAuthority(ctx context.Context) error {
 	if err = a.loadAdmission(); err != nil {
 		return err
 	}
-	if err = a.loadEgressCustody(ctx); err != nil {
+	if err = a.validateStartupOwnership(ctx); err != nil {
 		return err
 	}
-	return a.validateStartupOwnership(ctx)
+	if err = a.recoverQueued(ctx); err != nil {
+		return err
+	}
+	return a.loadEgressCustody(ctx)
 }
 func (a *Agent) validateStartupOwnership(parent context.Context) error {
 	if err := parent.Err(); err != nil {
@@ -78,7 +81,7 @@ func (a *Agent) validateStartupOwnership(parent context.Context) error {
 	}
 	for id := range ids {
 		_, phase, e := a.journal.instance(id)
-		if e != nil || phase == "removed" || phase == "cancelled" {
+		if e != nil || phase == "queued" || phase == "removed" || phase == "cancelled" {
 			return errors.New("untracked native execution requires controlled import")
 		}
 	}
@@ -244,6 +247,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	if !validCommand(q) {
 		return refused("invalid_request")
 	}
+	async := q.Create != nil && q.Create.Async
 	if out, fenced := a.integrityExecutionFence(q); fenced {
 		return out
 	}
@@ -394,6 +398,13 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			a.mu.Unlock()
 			return refused("operation_conflict")
 		}
+		if async && q.Create.Async && (oldPhase == "done" || a.starts.byID[q.Create.ID] != nil) {
+			// Replay current authority, not a historical post-boot token or
+			// a post-admission failure that could be mistaken for spillover.
+			out := a.readLocked(ctx, command{Operation: "instance", ID: q.Create.ID})
+			a.mu.Unlock()
+			return out
+		}
 		if oldPhase == "done" {
 			var out response
 			if json.Unmarshal(oldResult, &out) != nil {
@@ -461,7 +472,13 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	var phase string
 	var storage core.Storage
 	var validatedDynamicCreds []egressbroker.DynamicRoute
-	defer func() { egressbroker.ClearDynamicRoutes(validatedDynamicCreds) }()
+	var releaseStartupSlot func()
+	defer func() {
+		egressbroker.ClearDynamicRoutes(validatedDynamicCreds)
+		if releaseStartupSlot != nil {
+			releaseStartupSlot()
+		}
+	}()
 	related := ""
 	switch q.Operation {
 	case "create", "restore":
@@ -544,7 +561,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			a.mu.Unlock()
 			return pending()
 		}
-		if a.instanceCount >= a.policy.MaxInstances || !a.canAllocatePortsLocked(1) {
+		if a.instanceCount >= a.policy.MaxInstances || !a.canAllocatePortsLocked(1) || async && a.starts.queued >= a.cfg.MaxAsyncQueued {
 			a.mu.Unlock()
 			return refused("node_capacity")
 		}
@@ -661,19 +678,32 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		a.foregroundCreates.Add(1)
 		defer a.foregroundCreates.Add(-1)
 		cpu := a.resources.StartupCPUDemand(tpl.Profile.CPUCount)
+		volumeMgr := a.volumeMgr
 		a.mu.Unlock()
 
-		releaseStartupSlot, slotErr := a.resources.AcquireStartupSlot(ctx, cpu)
-		if slotErr != nil {
-			if ctx.Err() != nil {
-				return refused("request_cancelled")
+		// The durable queue absorbs pipeline waits, not a reject policy or a
+		// physical refusal. Only a bounded worker may wait for a startup slot.
+		if !async || a.resources.StartupOverflow().Mode == "reject" {
+			var slotErr error
+			releaseStartupSlot, slotErr = a.resources.AcquireStartupSlot(ctx, cpu)
+			if slotErr != nil {
+				if ctx.Err() != nil {
+					return refused("request_cancelled")
+				}
+				if errors.Is(slotErr, worker.ErrResourceUnavailable) {
+					return refused("node_capacity")
+				}
+				return refused("closed")
 			}
-			if errors.Is(slotErr, worker.ErrResourceUnavailable) {
-				return refused("node_capacity")
-			}
-			return refused("closed")
 		}
-		defer releaseStartupSlot()
+		if async {
+			if q.Operation == "create" && !a.validAsyncPorts(req) {
+				return refused("invalid_request")
+			}
+			if !availableVolumes(ctx, volumeMgr, req.Volumes) {
+				return refused("volumes_unavailable")
+			}
+		}
 		if code := checkTemplate("template_unavailable"); code != "" {
 			return refused(code)
 		}
@@ -708,6 +738,9 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			}
 		}
 		if len(createDynamicCreds) > 0 {
+			if async && (a.egressBroker == nil || a.egressBroker.broker == nil) {
+				return refused("egress_not_permitted")
+			}
 			var dynErr error
 			validatedDynamicCreds, dynErr = egressbroker.ValidateDynamicRoutes(createDynamicCreds)
 			if dynErr != nil {
@@ -730,7 +763,10 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		var racedPhase string
 		if raceErr := a.journal.reader().QueryRow("SELECT phase FROM operations WHERE key=?", q.Key).Scan(&racedPhase); raceErr == nil {
 			a.mu.Unlock()
-			releaseStartupSlot()
+			if releaseStartupSlot != nil {
+				releaseStartupSlot()
+				releaseStartupSlot = nil
+			}
 			return a.executeWithStep(ctx, q, step)
 		} else if !errors.Is(raceErr, sql.ErrNoRows) {
 			a.mu.Unlock()
@@ -769,9 +805,13 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			a.mu.Unlock()
 			return pending()
 		}
-		if a.instanceCount >= a.policy.MaxInstances || !a.canAllocatePortsLocked(count) {
+		if a.instanceCount >= a.policy.MaxInstances || !a.canAllocatePortsLocked(count) || async && !a.asyncCapacityLocked(tpl) {
 			a.mu.Unlock()
 			return refused("node_capacity")
+		}
+		if async && len(req.Volumes) > 0 && (volumeMgr != a.volumeMgr || a.starts.volumesReserved(req.Volumes)) {
+			a.mu.Unlock()
+			return refused("volumes_unavailable")
 		}
 		if step != nil {
 			current, err := a.rewindInstanceLocked(source.ID, false)
@@ -839,6 +879,9 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			return refused("snapshot_binding_mismatch")
 		}
 		i = core.Instance{ID: req.ID, StorageBindingID: req.StorageBindingID, StorageMode: req.StorageMode, TemplateID: req.TemplateID, Ports: ports, CPUCount: tpl.Profile.CPUCount, MemoryMB: tpl.Profile.MemoryMB, DiskSizeMB: tpl.Profile.DiskSizeMB, Metadata: req.Metadata, EnvVars: req.EnvVars, Owner: a.owner(1), State: "starting"}
+		if async {
+			i.State = "queued"
+		}
 		if step != nil {
 			i.AccessToken = step.accessToken
 		} else {
@@ -883,6 +926,11 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			}
 			defer a.observeOperation(observability.OpDelete, time.Now(), &result)
 		}
+		if q.Operation == "remove" && phase == "queued" {
+			out := a.cancelQueuedLocked(i, "instance_cancelled")
+			a.mu.Unlock()
+			return out
+		}
 		if q.Operation == "remove" && a.ambiguousAdmissions[i.ID] && !a.active[i.ID] {
 			out := a.cancelNoEffect(i.ID, "instance", q.Key, dg, false)
 			a.mu.Unlock()
@@ -891,7 +939,10 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 
 		if a.active[i.ID] {
 			if q.Operation == "remove" && !q.expiry {
-				a.queueCancellation(i.ID, "instance")
+				if a.queueCancellation(i.ID, "instance") && a.cancelStartingLocked(i.ID) {
+					a.mu.Unlock()
+					return response{}
+				}
 			}
 			a.mu.Unlock()
 			return pending()
@@ -1054,6 +1105,11 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	}
 	starting := q.Operation == "create" || q.Operation == "restore"
 	accepted := pending()
+	operationPhase := "pending"
+	if async {
+		operationPhase = "queued"
+		accepted.NativeStarted = false
+	}
 	if starting {
 		d := instanceWire(i)
 		accepted.Instance = &d
@@ -1066,7 +1122,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		var err error
 		switch q.Operation {
 		case "create", "restore":
-			err = putBinding(tx, i.ID, "instance", *accepted.Instance, i.Ports, "starting")
+			err = putBinding(tx, i.ID, "instance", *accepted.Instance, i.Ports, i.State)
 		case "capture":
 			if err = putBinding(tx, s.ID, "snapshot", *accepted.Snapshot, nil, "starting"); err != nil {
 				return err
@@ -1089,7 +1145,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			return err
 		}
 		raw, _ := json.Marshal(accepted)
-		if _, err = tx.Exec("INSERT INTO operations(key,sid,digest,phase,result) VALUES(?,?,?,'pending',?) ON CONFLICT(key) DO NOTHING", q.Key, sid, dg, raw); err != nil {
+		if _, err = tx.Exec("INSERT INTO operations(key,sid,digest,phase,result) VALUES(?,?,?,?,?) ON CONFLICT(key) DO NOTHING", q.Key, sid, dg, operationPhase, raw); err != nil {
 			return err
 		}
 		_, err = tx.Exec("INSERT INTO intents VALUES(?,?) ON CONFLICT(key) DO NOTHING", q.Key, encodedCommand)
@@ -1097,6 +1153,9 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		return err
 	}
 	reserve := func() {
+		if async {
+			a.starts.reserve(q.Create)
+		}
 		if starting {
 			a.instanceCount++
 			a.reservedPorts[i.ID] = i.Ports
@@ -1160,6 +1219,9 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		close(admitCh)
 	}
 	if commitErr != nil {
+		if async {
+			a.starts.unreserve(q.Create.Volumes)
+		}
 		a.clearActiveLocked(sid, related, q.Operation == "restore")
 		if !stmtsOK {
 			if starting {
@@ -1178,6 +1240,21 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		a.mu.Unlock()
 		return accepted
 	}
+	if starting {
+		start := &sandboxStartup{readyCh: make(chan struct{}), expiresAt: i.ExpiresAt}
+		a.starts.byID[sid] = start
+		if async {
+			job := &asyncCreate{
+				id: sid, key: q.Key, digest: dg, cpu: a.resources.StartupCPUDemand(i.CPUCount),
+				snapshot: s, imported: imported, storage: storage,
+				credentials: validatedDynamicCreds, releaseSlot: releaseStartupSlot,
+			}
+			validatedDynamicCreds, releaseStartupSlot = nil, nil
+			a.enqueueLocked(start, job, q.Create.Volumes)
+			a.mu.Unlock()
+			return response{Instance: accepted.Instance}
+		}
+	}
 	removing := q.Operation == "remove" || q.Operation == "removeSnapshot"
 	if removing {
 		if a.removals == nil {
@@ -1186,6 +1263,34 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		a.removals[q.Key] = nil
 	}
 	a.mu.Unlock()
+	return a.runAdmitted(ctx, q, i, s, admittedOperation{
+		storage: storage, imported: imported, importedPhase: importedPhase, credentials: validatedDynamicCreds,
+		related: related, phase: phase, accepted: accepted,
+	})
+}
+
+type admittedOperation struct {
+	storage        core.Storage
+	imported       *checkpointImport
+	importedPhase  string
+	credentials    []egressbroker.DynamicRoute
+	related, phase string
+	accepted       response
+}
+
+// Both synchronous admission and the durable queued -> starting handoff own
+// exactly one invocation of this native execution and settlement path.
+func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s core.Snapshot, op admittedOperation) response {
+	storage, imported, validatedDynamicCreds := op.storage, op.imported, op.credentials
+	phase, accepted := op.phase, op.accepted
+	j := a.journal
+	sid := i.ID
+	if q.Operation == "removeSnapshot" {
+		sid = s.ID
+	}
+	starting := q.Operation == "create" || q.Operation == "restore"
+	removing := q.Operation == "remove" || q.Operation == "removeSnapshot"
+	var err error
 	run, cancel := context.WithTimeout(ctx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
 	defer cancel()
 	out := response{}
@@ -1216,6 +1321,10 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 				err = errors.New("volume startup cancelled")
 				break
 			}
+		}
+		if q.Create.Async && run.Err() != nil {
+			err = run.Err()
+			break
 		}
 		if q.Operation == "create" {
 			dispatched = true
@@ -1284,7 +1393,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	case "removeSnapshot":
 		if imported != nil {
 			if backend, ok := a.engine.(checkpointBackend); ok {
-				err = a.proveCheckpointImportCleanup(run, backend, *imported, importedPhase)
+				err = a.proveCheckpointImportCleanup(run, backend, *imported, op.importedPhase)
 				if err == nil {
 					err = a.removeImportedCheckpointGraph(run, backend, *imported)
 				}
@@ -1324,7 +1433,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			}
 		}
 	}
-	if starting && err != nil && (len(q.Create.Volumes) != 0 || imported != nil && a.cfg.EnableRangeUFFDRestore) {
+	if starting && err != nil && (q.Create.Async || len(q.Create.Volumes) != 0 || imported != nil && a.cfg.EnableRangeUFFDRestore) {
 		if !dispatched {
 			out = refused("execution_failed")
 		}
@@ -1439,6 +1548,10 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 						_, dbErr = tx.Exec("INSERT INTO cancellations VALUES(?,'snapshot') ON CONFLICT(id) DO NOTHING", s.ID)
 					}
 				}
+			} else if q.Create.Async {
+				// Unknown native effects retain custody until ordinary removal
+				// proves cleanup. Never leave a failed boot parked as starting.
+				dbErr = markCancelling(tx, i.ID, "instance")
 			}
 		case "capture":
 			if ref == "platform-"+s.ID+":capture" {
@@ -1491,6 +1604,9 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		case "remove", "removeSnapshot":
 			if err == nil {
 				dbErr = terminalBinding(tx, sid, "removed")
+				if dbErr == nil && i.State == "queued" {
+					dbErr = settleStart(tx, i, "execution_failed", true)
+				}
 				if dbErr == nil {
 					_, dbErr = tx.Exec("DELETE FROM deadlines WHERE id=?", sid)
 				}
@@ -1534,7 +1650,10 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	if ready {
 		a.scheduleExpiry(i.ID, i.ExpiresAt)
 	}
-	a.clearActiveLocked(sid, related, q.Operation == "restore")
+	a.clearActiveLocked(sid, op.related, q.Operation == "restore")
+	if starting {
+		a.finishStartupLocked(sid)
+	}
 	if removing {
 		if wait := a.removals[q.Key]; wait != nil {
 			wait.result = out
@@ -1756,31 +1875,34 @@ func (a *Agent) expiry(ctx context.Context) {
 	}
 }
 
-func (a *Agent) queueCancellation(id, kind string) {
-	tx, err := a.journal.db.Begin()
-	if err != nil {
-		return
-	}
-	defer tx.Rollback()
+func markCancelling(tx *sql.Tx, id, kind string) error {
 	// A concurrent finalize can retire the binding while we wait for the
-	// writer. Never resurrect a terminal binding from an earlier WAL read.
-	result, err := tx.Exec("UPDATE bindings SET phase='cancelling' WHERE id=? AND phase NOT IN ('removed','cancelled')", id)
+	// writer. Never resurrect terminal bindings or bypass queued cancellation.
+	result, err := tx.Exec("UPDATE bindings SET phase='cancelling' WHERE id=? AND phase NOT IN ('queued','removed','cancelled')", id)
 	if err != nil {
-		return
+		return err
 	}
 	if changed, err := result.RowsAffected(); err != nil || changed != 1 {
-		return
+		return errors.New("binding no longer cancellable")
 	}
-	if kind == "snapshot" {
-		if err = a.fencePendingCheckpointTarget(tx, id); err != nil {
-			return
-		}
+	_, err = tx.Exec("INSERT INTO cancellations VALUES(?,?) ON CONFLICT(id) DO NOTHING", id, kind)
+	return err
+}
+
+func (a *Agent) queueCancellation(id, kind string) bool {
+	tx, err := a.journal.db.Begin()
+	if err != nil {
+		return false
 	}
-	if _, err = tx.Exec("INSERT INTO cancellations VALUES(?,?) ON CONFLICT(id) DO NOTHING", id, kind); err != nil {
-		return
+	defer tx.Rollback()
+	if markCancelling(tx, id, kind) != nil {
+		return false
+	}
+	if kind == "snapshot" && a.fencePendingCheckpointTarget(tx, id) != nil {
+		return false
 	}
 	if kind == "instance" {
 		a.invalidateDataStreamsLocked(id)
 	}
-	tx.Commit()
+	return tx.Commit() == nil
 }

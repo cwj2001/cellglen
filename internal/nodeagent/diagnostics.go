@@ -307,7 +307,7 @@ func diagnosticOperation(key, sid string, sidBytes int, phase string, result sql
 	} else if sid != "" || sidBytes != 0 {
 		valid = false
 	}
-	if phase == "pending" || phase == "done" {
+	if phase == "queued" || phase == "pending" || phase == "done" {
 		op.Phase = phase
 	} else {
 		valid = false
@@ -360,8 +360,8 @@ func diagnosticBindingPhase(phase string) (string, string) {
 	switch phase {
 	case "ready":
 		return phase, "running"
-	case "starting":
-		return phase, "starting"
+	case "queued", "starting":
+		return phase, phase
 	case "removed", "cancelled", "paused", "hibernated", "remote-hibernated":
 		return phase, phase
 	case "removing", "cancelling":

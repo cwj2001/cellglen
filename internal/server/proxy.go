@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/cwj2001/cellglen/internal/datagateway"
@@ -31,10 +32,14 @@ func (s *sandboxGateway) initDataHandler() *datagateway.Handler {
 	return s.dataHandler.Load()
 }
 
+// Only pre-forwarding readiness refusals are retryable. Never add a retry
+// recommendation to an application-generated 503 after possible effects.
+type targetResponseKey struct{}
+
 func (s *sandboxGateway) proxy(w http.ResponseWriter, r *http.Request) {
 	h := s.dataHandler.Load()
 	if h == nil {
 		h = s.initDataHandler()
 	}
-	h.ServeHTTP(w, r)
+	h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), targetResponseKey{}, w)))
 }

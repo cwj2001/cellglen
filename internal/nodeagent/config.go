@@ -109,6 +109,7 @@ type Config struct {
 	HTTPPorts                    []int                      `json:"httpPorts,omitempty"`
 	PublicAppPorts               []int                      `json:"publicAppPorts,omitempty"`
 	MaxInstances                 int                        `json:"maxInstances"`
+	MaxAsyncQueued               int                        `json:"maxAsyncQueued,omitempty"`
 	MaxSnapshots                 int                        `json:"maxSnapshots"`
 	AutoPauseRetentionSeconds    int                        `json:"autoPauseRetentionSeconds,omitempty"`
 

@@ -55,13 +55,18 @@ func (s *batchSandboxService) CreateSandbox(r *http.Request, spec BatchCreateSpe
 		return id, err
 	}
 	req.Header = r.Header
+	want := http.StatusCreated
+	if asyncRequested(r) {
+		req.URL.RawQuery = "async=true"
+		want = http.StatusAccepted
+	}
 	if keys := r.Header.Values("Idempotency-Key"); validIdempotencyKey(keys) {
 		// Distinct, bounded keys even for identical creates in the same batch.
 		// Leave invalid headers for the single-create handler to reject.
 		req.Header = r.Header.Clone()
 		req.Header.Set("Idempotency-Key", fmt.Sprintf("batch:%x:%d", sha256.Sum256([]byte(keys[0])), s.index))
 	}
-	data, err := batchOperation(s.create, req, http.StatusCreated)
+	data, err := batchOperation(s.create, req, want)
 	if err != nil {
 		return id, err
 	}
