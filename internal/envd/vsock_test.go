@@ -6,6 +6,7 @@
 package envd
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -247,6 +248,8 @@ func TestVsockLinux(t *testing.T) {
 		}
 		if _, err := c.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
 			t.Fatalf("expected read timeout, got %v", err)
+		} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+			t.Fatalf("expected net.Error timeout, got %T (%v)", err, err)
 		}
 		if err := c.SetDeadline(deadline); err != nil {
 			t.Fatal(err)
@@ -303,5 +306,119 @@ func TestVsockLinux(t *testing.T) {
 				t.Fatalf("health: %s %s %v", resp.Proto, resp.Status, resp.Header)
 			}
 		})
+	}
+}
+
+type singleConnListener struct {
+	ch     chan net.Conn
+	addr   net.Addr
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (l *singleConnListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.ch:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *singleConnListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *singleConnListener) Addr() net.Addr { return l.addr }
+
+// Regression test for net/http connReader.abortPendingRead(): *os.File returns
+// *fs.PathError (missing Temporary()), which fails err.(net.Error) and cancels
+// the pooled HTTP/1.1 keep-alive connection unless vsockConn wraps errors in
+// *net.OpError.
+func TestVsockConnHTTP1KeepAliveReuse(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConn := &vsockConn{
+		File:   os.NewFile(uintptr(fds[0]), "vsock-srv"),
+		local:  VsockAddr{CID: 3, Port: DefaultVsockPort},
+		remote: VsockAddr{CID: 2, Port: 40001},
+	}
+	clientConn := &vsockConn{
+		File:   os.NewFile(uintptr(fds[1]), "vsock-cli"),
+		local:  VsockAddr{CID: 2, Port: 40001},
+		remote: VsockAddr{CID: 3, Port: DefaultVsockPort},
+	}
+	defer clientConn.Close()
+
+	// Verify deadline timeout implements net.Error directly.
+	if err := serverConn.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := serverConn.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected deadline exceeded, got %v", err)
+	} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		t.Fatalf("expected net.Error timeout, got %T (%v)", err, err)
+	}
+	if err := serverConn.SetReadDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+
+	ln := &singleConnListener{
+		ch:     make(chan net.Conn, 1),
+		addr:   serverConn.local,
+		closed: make(chan struct{}),
+	}
+	ln.ch <- serverConn
+
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if r.Context().Err() != nil {
+			http.Error(w, "context canceled", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write(body)
+	})}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	defer func() {
+		_ = srv.Close()
+		<-done
+	}()
+
+	var dials int
+	tr := &http.Transport{
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			dials++
+			if dials > 1 {
+				return nil, errors.New("keep-alive connection was unexpectedly dropped")
+			}
+			return clientConn, nil
+		},
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+
+	for i := range 10 {
+		payload := fmt.Sprintf("keepalive-req-%d", i)
+		resp, err := client.Post("http://vsock/echo", "text/plain", bytes.NewBufferString(payload))
+		if err != nil {
+			t.Fatalf("request %d failed: %v", i, err)
+		}
+		got, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK || string(got) != payload {
+			t.Fatalf("request %d: status=%d got=%q want=%q err=%v", i, resp.StatusCode, got, payload, err)
+		}
+	}
+	if dials != 1 {
+		t.Fatalf("expected 1 pooled keep-alive dial, got %d", dials)
 	}
 }
