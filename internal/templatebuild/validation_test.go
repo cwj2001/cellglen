@@ -86,6 +86,38 @@ COPY ["\u002e\u002e/host", "/app"]`, "FROM alpine\nCOPY \"/root/file\" /app", "F
 	}
 }
 
+func TestFirecrackerBaseImageConfig(t *testing.T) {
+	fc := FirecrackerBuildConfig{Helper: "/helper", Envd: "/envd", Source: "/recipe"}
+	cfg := Config{Enabled: true, Backend: "firecracker", Firecracker: &fc, WorkDir: "/work", Store: StoreConfig{LocalDir: "/bundles"}}
+	for _, tc := range []struct {
+		disk, store, rootfs string
+		valid               bool
+	}{
+		{"", "", "", true},
+		{"", "/bases", "", true},
+		{"/image.ext4", "/bases", "", true},
+		{"/image.ext4", "", "", false},
+		{"image.ext4", "/bases", "", false},
+		{"/tmp/../image.ext4", "/bases", "", false},
+		{"/image.ext4", "bases", "", false},
+		{"", "/tmp/../bases", "", false},
+		{"/image.ext4", "/bases", "/rootfs", true},
+		{"", "/bases", "/rootfs", false},
+		{"/image.ext4", "/bases", "rootfs", false},
+		{"/image.ext4", "/bases", "/", false},
+		{"/image.ext4", "/bases", "/tmp/../rootfs", false},
+		{"/image.ext4", "/bases", "/rootfs\x00", false},
+	} {
+		fc.BaseImageDiskPath, fc.BaseStoreDir, fc.BaseRootfsDir = tc.disk, tc.store, tc.rootfs
+		got, err := NormalizeConfigFields(cfg)
+		if (err == nil) != tc.valid {
+			t.Errorf("disk %q, store %q, rootfs %q: %v", tc.disk, tc.store, tc.rootfs, err)
+		} else if tc.valid && (got.Firecracker.BaseImageDiskPath != tc.disk || got.Firecracker.BaseStoreDir != tc.store || got.Firecracker.BaseRootfsDir != tc.rootfs) {
+			t.Errorf("normalization changed base paths: %+v", got.Firecracker)
+		}
+	}
+}
+
 func TestBuildConfigurationBounds(t *testing.T) {
 	base := Config{Enabled: true, Backend: "fake", WorkDir: "/work", Store: StoreConfig{LocalDir: "/bundles"}}
 	cfg, err := NormalizeConfigFields(base)

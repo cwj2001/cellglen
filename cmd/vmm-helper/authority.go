@@ -967,6 +967,24 @@ func (h *authority) openVolumeImage(path string, slotUID int) (*os.File, error) 
 	return f, nil
 }
 
+// Shared images may have multiple links. Never change their owner or mode.
+func (h *authority) openReadOnlyImage(path string) (*os.File, error) {
+	pin, err := absolute(path, unix.O_PATH)
+	if err != nil {
+		return nil, err
+	}
+	defer pin.Close()
+	st, err := statFile(pin)
+	if err != nil {
+		return nil, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || (st.Uid != 0 && int(st.Uid) != h.config.NodeUID) ||
+		st.Mode&0222 != 0 || st.Mode&0004 == 0 || st.Size < 512 || st.Size%512 != 0 {
+		return nil, errors.New("shared image must be a root- or node-owned, read-only, world-readable regular file of whole sectors")
+	}
+	return os.Open(fdPath(int(pin.Fd())))
+}
+
 // Resolve the disk and optional listener relative to the same VM inode,
 // even if the node renames the directory during spawn.
 func (h *authority) spawnInputs(s spawnSpec) (disk, snapState, backend *os.File, err error) {

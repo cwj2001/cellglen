@@ -74,12 +74,12 @@ func TestVsockConfigAndPaths(t *testing.T) {
 			t.Errorf("accepted jail traversal or unclean path %q", path)
 		}
 	}
-	for _, path := range []string{JailVsockSock, "run/vsock.sock"} {
-		if got, err := ResolveJailVsockPath("/jail", path); err != nil || got != "/jail/run/vsock.sock" {
+	for _, path := range []string{JailVsockSock, "vsock/vsock.sock"} {
+		if got, err := ResolveJailVsockPath("/jail", path); err != nil || got != "/jail/vsock/vsock.sock" {
 			t.Errorf("resolve %q: %q, %v", path, got, err)
 		}
 	}
-	if got, err := HostVsockUDSPath("/state", "vm-1"); err != nil || got != "/state/vms/vm-1/root/run/vsock.sock" {
+	if got, err := HostVsockUDSPath("/state", "vm-1"); err != nil || got != "/state/vms/vm-1/root/vsock/vsock.sock" {
 		t.Fatalf("host socket: %q, %v", got, err)
 	}
 	for _, id := range []string{"", "../vm", "a/b", "-vm", strings.Repeat("a", 65)} {
@@ -145,7 +145,7 @@ func TestVsockPut(t *testing.T) {
 			t.Errorf("unexpected request: %s %s%s %v", r.Method, r.Host, r.URL, r.Header)
 		}
 		var body map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["uds_path"] != "/run/vsock.sock" {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["uds_path"] != "/vsock/vsock.sock" {
 			t.Errorf("bad request body: %v, %v", body, err)
 		}
 		switch body["guest_cid"] {

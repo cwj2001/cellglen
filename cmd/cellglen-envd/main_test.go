@@ -35,7 +35,7 @@ func TestParseArgsCompatibilityWithInitSh(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseArgs failed on init.sh flags: %v", err)
 	}
-	if !opts.isNotFC || opts.port != 49983 || opts.cgroupRoot != "/sys/fs/cgroup" {
+	if !opts.isNotFC || opts.port != 49983 || opts.cgroupRoot != "/sys/fs/cgroup" || opts.vsockPort != 0 || opts.vsockOnly {
 		t.Fatalf("unexpected parsed opts: %+v", opts)
 	}
 	if _, err := parseArgs([]string{"-port", "70000"}); err == nil {
@@ -43,6 +43,32 @@ func TestParseArgsCompatibilityWithInitSh(t *testing.T) {
 	}
 	if _, err := parseArgs([]string{"extra-positional"}); err == nil {
 		t.Fatal("expected error for positional argument")
+	}
+}
+
+func TestParseArgsVsock(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		port uint
+		only bool
+	}{
+		{nil, 0, false},
+		{[]string{"-vsock-port", "1"}, 1, false},
+		{[]string{"-vsock-port=49983", "-vsock-only"}, 49983, true},
+		{[]string{"-vsock-port", "0xfffffffe"}, 0xfffffffe, false},
+	} {
+		opts, err := parseArgs(tc.args)
+		if err != nil || opts.vsockPort != tc.port || opts.vsockOnly != tc.only {
+			t.Errorf("parseArgs(%v) = %+v, %v", tc.args, opts, err)
+		}
+	}
+	for _, args := range [][]string{
+		{"-vsock-only"}, {"-vsock-only", "-vsock-port=0"}, {"-vsock-port=0"},
+		{"-vsock-port=-1"}, {"-vsock-port=0xffffffff"}, {"-vsock-port=4294967296"},
+	} {
+		if _, err := parseArgs(args); err == nil {
+			t.Errorf("parseArgs(%v) succeeded", args)
+		}
 	}
 }
 

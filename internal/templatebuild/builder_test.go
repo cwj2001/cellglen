@@ -152,6 +152,82 @@ esac
 	}
 }
 
+func TestFirecrackerBuilderPinsSharedBase(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	cfg := FirecrackerBuildConfig{
+		SlotMin: 1, SlotMax: 1, BaseStoreDir: filepath.Join(dir, "bases"),
+		BaseImageDiskPath: filepath.Join(dir, "source.ext4"),
+	}
+	content := strings.Repeat("base", 128)
+	digest := fixtureBundleDigest([]byte(content))
+	if err := os.WriteFile(cfg.BaseImageDiskPath, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	b, err := newFirecrackerBuilderInJail(cfg, firecracker.JailConfig{Home: dir, Slots: 1}, buildVMInventory{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gc := func(want ...string) {
+		t.Helper()
+		if removed, err := b.baseStore.GCUnreferencedBases(ctx); err != nil || !slices.Equal(removed, want) {
+			t.Fatalf("GC removed %v, want %v: %v", removed, want, err)
+		}
+	}
+	build := func(manifestDigest string, buildErr error) error {
+		_, err := b.withBaseImage(ctx, "app", func(path string) (BuildArtifact, error) {
+			gc()
+			if filepath.Dir(path) != cfg.BaseStoreDir {
+				t.Fatalf("build received non-store path %q", path)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != content {
+				t.Fatalf("unexpected shared base contents: %q, %v", data, err)
+			}
+			return BuildArtifact{Dir: dir, Manifest: fctemplate.Manifest{BaseImageSHA256: manifestDigest}}, buildErr
+		})
+		return err
+	}
+	if err := build("", context.Canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("lost build failure: %v", err)
+	}
+	gc(digest)
+	if err := build(strings.Repeat("0", 64), nil); err == nil {
+		t.Fatal("accepted a different base image digest")
+	}
+	gc(digest)
+	if err := build(digest, nil); err != nil {
+		t.Fatal(err)
+	}
+	gc()
+	if err := b.baseStore.UnpinTemplate(digest, "app"); err != nil {
+		t.Fatal(err)
+	}
+	gc(digest)
+
+	b.config.BaseRootfsDir = t.TempDir()
+	if err := build(digest, nil); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing layered manifest: %v", err)
+	}
+	gc(digest)
+	for _, id := range []string{strings.Repeat("0", 64), digest} {
+		m := fctemplate.LayeredRootfsManifest{
+			BaseID: id, BaseSHA256: id, DeltaSHA256: strings.Repeat("b", 64),
+			DeltaBytes: 2048, OverlayLayout: fctemplate.OverlayLayout,
+		}
+		if err := fctemplate.WriteLayeredRootfsManifest(dir, m); err != nil {
+			t.Fatal(err)
+		}
+		if err := build(digest, nil); (err == nil) != (id == digest) {
+			t.Fatalf("layered manifest base %s, pinned %s: %v", id, digest, err)
+		}
+		if id != digest {
+			gc(digest)
+		} else {
+			gc()
+		}
+	}
+}
+
 func TestFakeBuilderDeterministicArtifactsAndLaunchManifest(t *testing.T) {
 	builder := FakeBuilder{
 		FirecrackerSHA256: strings.Repeat("a", 64),

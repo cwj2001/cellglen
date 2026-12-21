@@ -12,15 +12,10 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
-	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
-	"time"
-
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
 
 	"github.com/cwj2001/cellglen/internal/envd"
 )
@@ -30,6 +25,8 @@ var version = envd.DefaultVersion
 
 type cliOptions struct {
 	port        int
+	vsockPort   uint
+	vsockOnly   bool
 	isNotFC     bool
 	cgroupRoot  string
 	showVersion bool
@@ -41,6 +38,15 @@ func parseArgs(args []string) (cliOptions, error) {
 	fs := flag.NewFlagSet("cellglen-envd", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.IntVar(&opts.port, "port", 49983, "TCP port to listen on")
+	fs.Func("vsock-port", "AF_VSOCK port to listen on (disabled by default)", func(value string) error {
+		port, err := strconv.ParseUint(value, 0, 32)
+		if err != nil || port == 0 || port == uint64(envd.VsockPortAny) {
+			return envd.ErrInvalidVsockPort
+		}
+		opts.vsockPort = uint(port)
+		return nil
+	})
+	fs.BoolVar(&opts.vsockOnly, "vsock-only", false, "Listen only on AF_VSOCK, without TCP")
 	fs.BoolVar(&opts.isNotFC, "isnotfc", false, "Run in standalone/native mode without cloud MMDS")
 	fs.StringVar(&opts.cgroupRoot, "cgroup-root", "/sys/fs/cgroup", "Cgroup v2 mount root")
 	fs.BoolVar(&opts.showVersion, "version", false, "Print version and exit")
@@ -53,6 +59,9 @@ func parseArgs(args []string) (cliOptions, error) {
 	}
 	if opts.port < 0 || opts.port > 65535 {
 		return opts, fmt.Errorf("invalid port: %d", opts.port)
+	}
+	if opts.vsockOnly && opts.vsockPort == 0 {
+		return opts, errors.New("-vsock-only requires -vsock-port")
 	}
 	return opts, nil
 }
@@ -67,51 +76,29 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	// Listen-first: bind the TCP socket before starting any background work so
-	// /health answers immediately on microVM boot with zero startup race.
-	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", opts.port))
+	// Bind every requested socket before starting any background work.
+	listeners, err := envd.OpenListeners(fmt.Sprintf(":%d", opts.port), uint32(opts.vsockPort), opts.vsockOnly)
 	if err != nil {
-		return fmt.Errorf("listen on :%d: %w", opts.port, err)
+		return err
 	}
-	defer ln.Close()
 
 	srv := envd.NewServer(envd.Config{
 		Version:    version,
+		VsockPort:  uint32(opts.vsockPort),
+		VsockOnly:  opts.vsockOnly,
 		IsNotFC:    opts.isNotFC,
 		CgroupRoot: opts.cgroupRoot,
 		Debug:      opts.debug,
 	})
 	defer srv.Close()
 
-	h2s := &http2.Server{}
-	httpServer := &http.Server{
-		Handler:           h2c.NewHandler(srv.Handler(), h2s),
-		ReadHeaderTimeout: 30 * time.Second,
-	}
-
-	errCh := make(chan error, 1)
-	go func() {
-		if err := httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
-			return
-		}
-		errCh <- nil
-	}()
-
 	if opts.debug {
-		log.New(stderr, "cellglen-envd: ", log.LstdFlags).Printf("listening on %s (version=%s, isnotfc=%t)", ln.Addr().String(), version, opts.isNotFC)
+		logger := log.New(stderr, "cellglen-envd: ", log.LstdFlags)
+		for _, ln := range listeners {
+			logger.Printf("listening on %s (version=%s, isnotfc=%t)", ln.Addr().String(), version, opts.isNotFC)
+		}
 	}
-
-	select {
-	case <-ctx.Done():
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = httpServer.Shutdown(shutCtx)
-		srv.Close()
-		return <-errCh
-	case err := <-errCh:
-		return err
-	}
+	return srv.Serve(ctx, listeners...)
 }
 
 func main() {

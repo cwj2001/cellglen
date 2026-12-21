@@ -332,6 +332,39 @@ func TestLayeredDeltaCancellationAndExistingOutput(t *testing.T) {
 	requireDeltaFile(t, delta, "file", "original")
 }
 
+func TestPublishLayeredRootfs(t *testing.T) {
+	base, template, out := t.TempDir(), t.TempDir(), t.TempDir()
+	writeLayeredFile(t, base, "unchanged", "keep")
+	writeLayeredFile(t, template, "unchanged", "keep")
+	writeLayeredFile(t, template, "added", "new")
+	digest := strings.Repeat("a", 64)
+	m, err := PublishLayeredRootfs(t.Context(), base, template, digest, out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(out, "delta.tar"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := LayeredRootfsManifest{
+		BaseID: digest, BaseSHA256: digest, DeltaSHA256: fmt.Sprintf("%x", sha256.Sum256(data)),
+		DeltaBytes: int64(len(data)), OverlayLayout: OverlayLayout,
+	}
+	if got, err := ReadLayeredRootfsManifest(out); err != nil || got != want || m != want {
+		t.Fatalf("published %+v, read %+v, want %+v: %v", m, got, want, err)
+	}
+	tr := tar.NewReader(bytes.NewReader(data))
+	if h, err := tr.Next(); err != nil || h.Name != "added" {
+		t.Fatalf("delta entry: %+v, %v", h, err)
+	}
+	if body, err := io.ReadAll(tr); err != nil || string(body) != "new" {
+		t.Fatalf("delta payload: %q, %v", body, err)
+	}
+	if h, err := tr.Next(); err != io.EOF {
+		t.Fatalf("unexpected delta entry: %+v, %v", h, err)
+	}
+}
+
 func TestLayeredRootfsManifest(t *testing.T) {
 	dir := t.TempDir()
 	base := strings.Repeat("a", 64)

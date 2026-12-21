@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/netip"
 	"reflect"
@@ -54,14 +55,77 @@ func TestRootColdBootWritableDrivesAndEntropy(t *testing.T) {
 	}
 }
 
+func TestRootFirstExecutionOptionalDevices(t *testing.T) {
+	c := networkConfig()
+	inventory := []netip.Addr{netip.MustParseAddr("192.0.2.10")}
+	input, err := prepareNetwork(c, 1, firecracker.NetworkRequest{}, inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drives := []string{"/host/base", "/host/tools"}
+	vsock := &firecracker.VsockConfig{GuestCID: 3, UDSPath: "/vsock/custom.sock", VsockID: "envd"}
+	cold := []string{"/machine-config", "/boot-source", "/drives/rootfs", "/network-interfaces/eth0", "/entropy", "/drives/vol0"}
+	for _, tc := range []struct {
+		name   string
+		load   bool
+		drives []string
+		vsock  *firecracker.VsockConfig
+		want   []string
+	}{
+		{"legacy", false, nil, nil, append(cold, "/balloon", "/actions")},
+		{"cold", false, drives, vsock, append(cold, "/drives/ro0", "/drives/ro1", "/balloon", "/vsock", "/actions")},
+		{"load", true, drives, nil, []string{"/snapshot/load"}},
+		{"load with vsock", true, drives, vsock, []string{"/snapshot/load"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slot := state{ID: "owned", Index: 1, Policy: &input.Policy, Restore: tc.load}
+			cfg := firecracker.SpawnConfiguration{ReadOnlyDrives: tc.drives, Vsock: tc.vsock}
+			mode := "cold"
+			if tc.load {
+				mode, slot.SnapshotID = "load", "captured"
+			} else {
+				cfg.VCPUs, cfg.MemoryMiB, cfg.VolumeSlots = 1, 64, 1
+				cfg.Balloon = &firecracker.BalloonConfig{DeflateOnOOM: true}
+			}
+			slot.SpawnConfiguration = cfg
+			var paths []string
+			err := executeFirstGuest(t.Context(), c, slot, mode, inventory, func(_ context.Context, method, path string, body any) error {
+				if method != "PUT" {
+					t.Fatalf("unexpected request: %s %s", method, path)
+				}
+				paths = append(paths, path)
+				switch path {
+				case "/drives/ro0", "/drives/ro1":
+					id := path[len("/drives/"):]
+					want := map[string]any{"drive_id": id, "path_on_host": "/shared/" + id, "is_root_device": false, "is_read_only": true}
+					if !reflect.DeepEqual(body, want) {
+						t.Errorf("%s = %v, want %v", path, body, want)
+					}
+				case "/vsock":
+					raw, err := json.Marshal(body)
+					if err != nil || string(raw) != `{"guest_cid":3,"uds_path":"/vsock/custom.sock","vsock_id":"envd"}` {
+						t.Errorf("PUT /vsock = %s: %v", raw, err)
+					}
+				case "/snapshot/load":
+					assertSnapshotLoad(t, body, "File", "/restore/snapshot.mem", true)
+				}
+				return nil
+			})
+			if err != nil || !reflect.DeepEqual(paths, tc.want) {
+				t.Fatalf("requests = %v (%v), want %v", paths, err, tc.want)
+			}
+		})
+	}
+}
+
 func assertSnapshotLoad(t *testing.T, body any, backend, path string, resume bool) {
 	t.Helper()
 	want := map[string]any{
-		"snapshot_path":         "/restore/snapshot.state",
-		"mem_backend":           map[string]string{"backend_type": backend, "backend_path": path},
-		"enable_diff_snapshots": true,
-		"resume_vm":             resume,
-		"network_overrides":     []map[string]string{{"iface_id": "eth0", "host_dev_name": "tap0"}},
+		"snapshot_path":     "/restore/snapshot.state",
+		"mem_backend":       map[string]string{"backend_type": backend, "backend_path": path},
+		"track_dirty_pages": true,
+		"resume_vm":         resume,
+		"network_overrides": []map[string]string{{"iface_id": "eth0", "host_dev_name": "tap0"}},
 	}
 	if !reflect.DeepEqual(body, want) {
 		t.Errorf("PUT /snapshot/load = %v, want %v", body, want)

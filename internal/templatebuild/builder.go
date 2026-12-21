@@ -26,8 +26,9 @@ type Builder interface {
 // FirecrackerBuilder runs fctemplate builds with exclusive use of a configured
 // Firecracker slot per build. Configure it through NewManager.
 type FirecrackerBuilder struct {
-	config FirecrackerBuildConfig
-	slots  chan int
+	config    FirecrackerBuildConfig
+	slots     chan int
+	baseStore *BaseStore
 }
 
 func builderSlots(cfg FirecrackerBuildConfig, slots int) (FirecrackerBuildConfig, error) {
@@ -83,6 +84,12 @@ func newFirecrackerBuilderInJail(cfg FirecrackerBuildConfig, jail firecracker.Ja
 		}
 	}
 	b := &FirecrackerBuilder{config: cfg, slots: make(chan int, cfg.SlotMax-cfg.SlotMin+1)}
+	if cfg.BaseStoreDir != "" {
+		b.baseStore, err = OpenBaseStore(cfg.BaseStoreDir)
+		if err != nil {
+			return nil, fmt.Errorf("open Firecracker base store: %w", err)
+		}
+	}
 	for slot := cfg.SlotMin; slot <= cfg.SlotMax; slot++ {
 		b.slots <- slot
 	}
@@ -150,18 +157,57 @@ func (b *FirecrackerBuilder) Build(ctx context.Context, req BuildRequest, logf f
 	o.Helper, o.Envd, o.Source = cfg.Helper, cfg.Envd, cfg.Source
 	o.ContainerRuntime, o.Slot, o.Group = cfg.ContainerRuntime, slot, cfg.Group
 	o.VolumeSlots, o.Balloon = cfg.VolumeSlots, cfg.Balloon
+	o.BaseRootfsDir = cfg.BaseRootfsDir
 	o.Stdout, o.Stderr = &stdout, &stderr
-	if err := fctemplate.Build(ctx, o); err != nil {
-		return BuildArtifact{}, err
+	return b.withBaseImage(ctx, req.Spec.TemplateID, func(path string) (BuildArtifact, error) {
+		o.BaseImageDiskPath = path
+		if err := fctemplate.Build(ctx, o); err != nil {
+			return BuildArtifact{}, err
+		}
+		m, err := fctemplate.Read(req.OutDir)
+		if err != nil {
+			return BuildArtifact{}, err
+		}
+		if err := m.ValidateArtifactsContext(ctx, req.OutDir); err != nil {
+			return BuildArtifact{}, err
+		}
+		return BuildArtifact{Dir: req.OutDir, Manifest: m}, nil
+	})
+}
+
+// Pin before the VM uses the image. A successful template keeps its pin.
+func (b *FirecrackerBuilder) withBaseImage(ctx context.Context, templateID string, build func(string) (BuildArtifact, error)) (BuildArtifact, error) {
+	if b.config.BaseImageDiskPath == "" {
+		return build("")
 	}
-	m, err := fctemplate.Read(req.OutDir)
+	store := b.baseStore
+	rec, err := store.AcquireBase(ctx, b.config.BaseImageDiskPath)
 	if err != nil {
 		return BuildArtifact{}, err
 	}
-	if err := m.ValidateArtifactsContext(ctx, req.OutDir); err != nil {
+	path, err := store.Path(rec.ID)
+	if err != nil {
 		return BuildArtifact{}, err
 	}
-	return BuildArtifact{Dir: req.OutDir, Manifest: m}, nil
+	if err := store.PinTemplate(rec.ID, templateID); err != nil {
+		return BuildArtifact{}, err
+	}
+	artifact, err := build(path)
+	if err == nil && artifact.Manifest.BaseImageSHA256 != rec.SHA256 {
+		err = errors.New("built template base image SHA256 does not match the shared base")
+	}
+	if err == nil && b.config.BaseRootfsDir != "" {
+		var lm fctemplate.LayeredRootfsManifest
+		lm, err = fctemplate.ReadLayeredRootfsManifest(artifact.Dir)
+		if err == nil && (lm.BaseID != rec.ID || lm.BaseSHA256 != rec.SHA256) {
+			err = errors.New("layered rootfs manifest does not match the shared base")
+		}
+	}
+	if err != nil {
+		_ = store.UnpinTemplate(rec.ID, templateID)
+		return BuildArtifact{}, err
+	}
+	return artifact, nil
 }
 
 func buildOptions(req BuildRequest) fctemplate.BuildOptions {

@@ -40,7 +40,7 @@ const (
 	MemBackendEnv             = "CELLGLEN_FC_MEM_BACKEND"
 )
 
-// SnapshotLoadPayload builds the Firecracker v1.17.0 request for a resolved backend.
+// SnapshotLoadPayload builds the Firecracker v1.17+ (including v1.19) request for a resolved backend.
 func SnapshotLoadPayload(backend MemBackend, uffdPath string) map[string]any {
 	kind, path := "File", jailMem
 	if backend == MemBackendUffd {
@@ -50,11 +50,11 @@ func SnapshotLoadPayload(backend MemBackend, uffdPath string) map[string]any {
 		}
 	}
 	return map[string]any{
-		"snapshot_path":         jailState,
-		"mem_backend":           map[string]string{"backend_type": kind, "backend_path": path},
-		"enable_diff_snapshots": true,
-		"resume_vm":             true,
-		"network_overrides":     []map[string]string{{"iface_id": "eth0", "host_dev_name": "tap0"}},
+		"snapshot_path":     jailState,
+		"mem_backend":       map[string]string{"backend_type": kind, "backend_path": path},
+		"track_dirty_pages": true,
+		"resume_vm":         true,
+		"network_overrides": []map[string]string{{"iface_id": "eth0", "host_dev_name": "tap0"}},
 	}
 }
 

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"math"
 	"net"
@@ -175,6 +176,34 @@ int main(void) {
 		if err != nil || string(out) != want {
 			t.Fatalf("%s round trip: %v: got %q want %q", mode, err, out, want)
 		}
+	}
+}
+
+func TestJailSpecLegacyBinaryVolumes(t *testing.T) {
+	s := testJailSpec()
+	s.Placeholders[0], s.VolumeImages[0] = 16, 17
+	data, err := encodeJailSpecBinary(s, false)
+	uffdMust(t, err)
+	volumes := data[64+len(s.ID)+len(s.RootPath):]
+	if data[5] != 1|4 || len(volumes) != 64 || binary.BigEndian.Uint32(volumes) != 16 || binary.BigEndian.Uint32(volumes[32:]) != 17 {
+		t.Fatalf("legacy jail flags=%#x volumes=%x", data[5], volumes)
+	}
+}
+
+func TestJailSpecJSON(t *testing.T) {
+	s := testJailSpec()
+	legacy, err := json.Marshal(s)
+	uffdMust(t, err)
+	if bytes.Contains(legacy, []byte("ReadOnlyDrives")) || bytes.Contains(legacy, []byte("Vsock")) {
+		t.Fatalf("legacy jail request includes optional devices: %s", legacy)
+	}
+	s.ReadOnlyDrives[0], s.ReadOnlyDrives[1], s.Vsock = 16, 17, true
+	data, err := json.Marshal(s)
+	uffdMust(t, err)
+	var got jailSpec
+	uffdMust(t, json.Unmarshal(data, &got))
+	if got != s {
+		t.Fatalf("jail request: got %+v, want %+v", got, s)
 	}
 }
 

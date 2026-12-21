@@ -29,10 +29,12 @@ type VM struct {
 	Dir string
 }
 type Machine struct {
-	VCPUs       int
-	MemoryMiB   int
-	VolumeSlots int
-	Balloon     *BalloonConfig
+	VCPUs          int
+	MemoryMiB      int
+	VolumeSlots    int
+	Balloon        *BalloonConfig
+	ReadOnlyDrives []string
+	Vsock          *VsockConfig
 }
 type Network struct {
 	Namespace string
@@ -65,9 +67,18 @@ type ListEntry struct {
 	Namespace string      `json:"namespace"`
 }
 type Snapshot struct {
-	Mem, State  string
-	VolumeSlots int
-	VolumePaths []string
+	Mem, State     string
+	VolumeSlots    int
+	VolumePaths    []string
+	ReadOnlyDrives []string
+	Vsock          *VsockConfig // Stage the socket for handoff; snapshot/load restores the device.
+}
+
+func (s Snapshot) spawnConfiguration() SpawnConfiguration {
+	return SpawnConfiguration{
+		VolumeSlots: s.VolumeSlots, VolumePaths: s.VolumePaths,
+		ReadOnlyDrives: s.ReadOnlyDrives, Vsock: s.Vsock,
+	}
 }
 
 // Paths as seen by the jailed VMM. Host paths never reach the Firecracker API.
@@ -456,6 +467,7 @@ func stderr(err error) string {
 func (d *Driver) Boot(ctx context.Context, id string, m Machine, rootfs string, n Network, p Placement, args string) (r RunIdentity, err error) {
 	return d.start(ctx, id, rootfs, n, p, startOptions{configuration: SpawnConfiguration{
 		VCPUs: m.VCPUs, MemoryMiB: m.MemoryMiB, BootArgs: args, VolumeSlots: m.VolumeSlots, Balloon: m.Balloon,
+		ReadOnlyDrives: m.ReadOnlyDrives, Vsock: m.Vsock,
 	}})
 }
 func (d *Driver) Restore(ctx context.Context, id string, s Snapshot, rootfs string, n Network, p Placement) (RunIdentity, error) {
@@ -467,7 +479,7 @@ func (d *Driver) Restore(ctx context.Context, id string, s Snapshot, rootfs stri
 		return RunIdentity{}, err
 	}
 	return d.start(ctx, id, rootfs, n, p, startOptions{
-		snapshotID: snapshot, configuration: SpawnConfiguration{VolumeSlots: s.VolumeSlots, VolumePaths: s.VolumePaths},
+		snapshotID: snapshot, configuration: s.spawnConfiguration(),
 	})
 }
 
@@ -489,7 +501,7 @@ func (d *Driver) RestoreWithUFFD(ctx context.Context, id string, s Snapshot, roo
 		return RunIdentity{}, fmt.Errorf("check UFFD socket: %w", err)
 	}
 	return d.start(ctx, id, rootfs, n, p, startOptions{
-		snapshotID: snapshot, uffd: true, configuration: SpawnConfiguration{VolumeSlots: s.VolumeSlots, VolumePaths: s.VolumePaths},
+		snapshotID: snapshot, uffd: true, configuration: s.spawnConfiguration(),
 	})
 }
 func (d *Driver) Pause(ctx context.Context, id string) error {

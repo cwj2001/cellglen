@@ -108,7 +108,11 @@ func TestDriverRestoreWithUFFDDaemon(t *testing.T) {
 			d, snap, disk, sock := uffdRestoreFixture(t)
 			uffdListener(t, sock)
 			network := Network{Namespace: "cgvm-7"}
+			wantInput := "{}"
 			if tc == "base" {
+				snap.ReadOnlyDrives = []string{"/images/base"}
+				snap.Vsock = &VsockConfig{GuestCID: 3, UDSPath: JailVsockSock}
+				wantInput = `{"readOnlyDrives":["/images/base"],"vsock":{"guest_cid":3,"uds_path":"/vsock/vsock.sock"}}`
 				snap.Mem = filepath.Join(filepath.Dir(snap.State), "snapshot.mem")
 				uffdMust(t, os.WriteFile(snap.Mem, []byte("RAM"), 0600))
 			} else if _, err := d.Restore(t.Context(), "vm", snap, disk, network, Placement{}); err == nil {
@@ -118,7 +122,7 @@ func TestDriverRestoreWithUFFDDaemon(t *testing.T) {
 				switch req.Verb {
 				case "spawn":
 					want := []string{"--id", "vm", "--slot", "7", "--snapshot", "snap", "--uffd", "--group", "placement"}
-					if !slices.Equal(req.Args, want) || string(input) != "{}" {
+					if !slices.Equal(req.Args, want) || string(input) != wantInput {
 						t.Errorf("unexpected spawn authority: %v %q", req.Args, input)
 					}
 					return mockRPCResult{resp: HelperRPCResponse{OK: true}, output: []byte(`{"PID":123,"StartTicks":456}`)}

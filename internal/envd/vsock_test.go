@@ -18,10 +18,53 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
 	"golang.org/x/sys/unix"
 )
+
+func TestOpenListeners(t *testing.T) {
+	const tcp = "127.0.0.1:0"
+	if _, err := OpenListeners(tcp, 0, true); err == nil || err.Error() != "-vsock-only requires vsock port" {
+		t.Fatalf("vsock-only without port: %v", err)
+	}
+	if _, err := OpenListeners(tcp, VsockPortAny, false); !errors.Is(err, ErrInvalidVsockPort) {
+		t.Fatalf("wildcard vsock port: %v", err)
+	}
+	if _, err := OpenListeners("", 0, false); !errors.Is(err, errNoListeners) {
+		t.Fatalf("no transports: %v", err)
+	}
+	listeners, err := OpenListeners(tcp, 0, false)
+	if err != nil || len(listeners) != 1 || listeners[0].Addr().Network() != "tcp" {
+		t.Fatalf("TCP only: %v, %v", listeners, err)
+	}
+	addr := listeners[0].Addr().String()
+	port := uint32(listeners[0].Addr().(*net.TCPAddr).Port) + 1<<16
+	listeners[0].Close()
+
+	listeners, err = OpenListeners(addr, port, false)
+	if err == nil {
+		if len(listeners) != 2 || listeners[0].Addr().String() != addr || listeners[1].Addr().(VsockAddr).Port != port {
+			t.Fatalf("TCP + vsock: %v", listeners)
+		}
+		listeners[0].Close()
+		listeners[1].Close()
+		only, err := OpenListeners("not a TCP address", port, true)
+		if err != nil || len(only) != 1 || only[0].Addr().Network() != "vsock" {
+			t.Fatalf("vsock only: %v, %v", only, err)
+		}
+		defer only[0].Close()
+		if _, err := OpenListeners(addr, port, false); !errors.Is(err, unix.EADDRINUSE) {
+			t.Fatalf("occupied vsock port: %v", err)
+		}
+	} else if !IsVsockUnsupported(err) && !errors.Is(err, os.ErrPermission) {
+		t.Fatal(err)
+	}
+	// A failed second bind must release the first socket.
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("TCP listener leaked after vsock failure: %v", err)
+	}
+	ln.Close()
+}
 
 func TestVsockFallback(t *testing.T) {
 	_, missing := ProbeVsockDevice(filepath.Join(t.TempDir(), "vsock"))
@@ -231,12 +274,12 @@ func TestVsockLinux(t *testing.T) {
 
 	envd := NewServer(Config{IsNotFC: true})
 	defer envd.Close()
-	srv := &http.Server{Handler: h2c.NewHandler(envd.Handler(), &http2.Server{})}
+	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- srv.Serve(ln) }()
+	go func() { done <- envd.Serve(ctx, ln) }()
 	defer func() {
-		srv.Close()
-		if err := <-done; !errors.Is(err, http.ErrServerClosed) {
+		cancel()
+		if err := <-done; err != nil {
 			t.Errorf("serve envd: %v", err)
 		}
 	}()

@@ -168,11 +168,11 @@ func TestSharedMemfdShortRead(t *testing.T) {
 func TestSharedMemfdSnapshotLoadPayload(t *testing.T) {
 	for _, tc := range []struct{ path, want string }{{"", JailUFFDSock}, {"/run/custom.sock", "/run/custom.sock"}} {
 		want := map[string]any{
-			"snapshot_path":         jailState,
-			"mem_backend":           map[string]string{"backend_type": "SharedMemfd", "backend_path": tc.want},
-			"enable_diff_snapshots": true,
-			"resume_vm":             true,
-			"network_overrides":     []map[string]string{{"iface_id": "eth0", "host_dev_name": "tap0"}},
+			"snapshot_path":     jailState,
+			"mem_backend":       map[string]string{"backend_type": "SharedMemfd", "backend_path": tc.want},
+			"track_dirty_pages": true,
+			"resume_vm":         true,
+			"network_overrides": []map[string]string{{"iface_id": "eth0", "host_dev_name": "tap0"}},
 		}
 		if got := SnapshotLoadSharedMemfdPayload(tc.path); !reflect.DeepEqual(got, want) {
 			t.Errorf("path %q: got %#v, want %#v", tc.path, got, want)

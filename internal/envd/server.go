@@ -11,8 +11,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"strconv"
@@ -21,6 +24,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
 	"golang.org/x/sys/unix"
 )
 
@@ -33,11 +38,15 @@ const (
 	maxRotationBodyBytes    = 4096
 	maxRuntimeSyncBodyBytes = 4096
 	maxEntropySeedBytes     = 64
+
+	workspaceCheckpointsPath = "/workspace/checkpoints"
 )
 
 // Config configures a native cellglen-envd Server instance.
 type Config struct {
 	Version              string
+	VsockPort            uint32 `json:"vsockPort,omitempty"`
+	VsockOnly            bool   `json:"vsockOnly,omitempty"`
 	IsNotFC              bool
 	CgroupRoot           string
 	Debug                bool
@@ -54,6 +63,8 @@ type Config struct {
 	NetworkRootDir       string
 	NetworkExpectedOwner func() (uint32, uint32)
 	NetworkIPRunner      func(context.Context, ...string) error
+
+	WorkspaceCheckpointRoot string // Defaults to /workspace.
 }
 
 // Server serves all guest REST and ConnectRPC endpoints.
@@ -80,6 +91,9 @@ type Server struct {
 	metrics  *metricsCollector
 	procs    *processManager
 	watchers *watcherRegistry
+
+	checkpointsMu sync.Mutex
+	checkpointers map[string]*WorkspaceCheckpointer
 
 	storageDir           string
 	hostsPath            string
@@ -228,12 +242,95 @@ func (s *Server) Close() {
 	s.procs.shutdownAll()
 }
 
+var errNoListeners = errors.New("at least one listener is required")
+
+// OpenListeners binds TCP first, then the optional AF_VSOCK port.
+func OpenListeners(tcpAddr string, vsockPort uint32, vsockOnly bool) ([]net.Listener, error) {
+	if vsockOnly && vsockPort == 0 {
+		return nil, errors.New("-vsock-only requires vsock port")
+	}
+	if vsockPort == VsockPortAny {
+		return nil, ErrInvalidVsockPort
+	}
+	if tcpAddr == "" && vsockPort == 0 {
+		return nil, errNoListeners
+	}
+
+	listeners := make([]net.Listener, 0, 2)
+	if !vsockOnly && tcpAddr != "" {
+		ln, err := net.Listen("tcp", tcpAddr)
+		if err != nil {
+			return nil, fmt.Errorf("listen on %s: %w", tcpAddr, err)
+		}
+		listeners = append(listeners, ln)
+	}
+	if vsockPort != 0 {
+		ln, err := ListenVsock(vsockPort)
+		if err != nil {
+			for _, bound := range listeners {
+				_ = bound.Close()
+			}
+			return nil, fmt.Errorf("listen on vsock port %d: %w", vsockPort, err)
+		}
+		listeners = append(listeners, ln)
+	}
+	return listeners, nil
+}
+
+// Serve runs HTTP and h2c on all listeners until cancellation or a serve error.
+// With no listeners, it binds the configured AF_VSOCK port.
+func (s *Server) Serve(ctx context.Context, listeners ...net.Listener) error {
+	if len(listeners) == 0 {
+		if s.cfg.VsockPort == 0 {
+			return errNoListeners
+		}
+		var err error
+		listeners, err = OpenListeners("", s.cfg.VsockPort, s.cfg.VsockOnly)
+		if err != nil {
+			return err
+		}
+	}
+
+	httpServer := &http.Server{
+		Handler:           h2c.NewHandler(s.Handler(), &http2.Server{}),
+		ReadHeaderTimeout: 30 * time.Second,
+	}
+	errCh := make(chan error, len(listeners))
+	for _, ln := range listeners {
+		go func() { errCh <- httpServer.Serve(ln) }()
+	}
+
+	done := ctx.Done()
+	var firstErr error
+	for remaining := len(listeners); remaining > 0; {
+		select {
+		case <-done:
+			done = nil
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = httpServer.Shutdown(shutCtx)
+			cancel()
+		case err := <-errCh:
+			remaining--
+			if firstErr == nil && !errors.Is(err, http.ErrServerClosed) {
+				firstErr = err
+				_ = httpServer.Close()
+			}
+		}
+	}
+	return firstErr
+}
+
 // Handler returns the root http.Handler routing REST and ConnectRPC requests.
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(s.serveHTTP)
 }
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	// Match before cleaning so an invalid checkpoint name cannot change the route.
+	if r.URL.Path == workspaceCheckpointsPath || strings.HasPrefix(r.URL.Path, workspaceCheckpointsPath+"/") {
+		s.handleWorkspaceCheckpoints(w, r)
+		return
+	}
 	p := path.Clean("/" + r.URL.Path)
 
 	if strings.HasPrefix(p, "/process.Process/") {
@@ -849,6 +946,74 @@ func (s *Server) handleCollapse(w http.ResponseWriter, r *http.Request) {
 		"skipped":     0,
 		"elapsedMs":   0,
 	})
+}
+
+func (s *Server) handleWorkspaceCheckpoints(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !s.authorizeHTTP(r, "") {
+		writeJSONError(w, http.StatusUnauthorized, "invalid access token")
+		return
+	}
+
+	suffix := strings.TrimPrefix(r.URL.EscapedPath(), workspaceCheckpointsPath)
+	name, restore := strings.CutSuffix(strings.TrimPrefix(suffix, "/"), "/restore")
+	var allow string
+	switch {
+	case suffix == "":
+		if r.Method != http.MethodGet && r.Method != http.MethodPost {
+			allow = "GET, POST"
+		}
+	case strings.Contains(name, "/"):
+		writeJSONError(w, http.StatusNotFound, "not found")
+		return
+	case restore:
+		if r.Method != http.MethodPost {
+			allow = http.MethodPost
+		}
+	case r.Method != http.MethodDelete:
+		allow = http.MethodDelete
+	}
+	if allow != "" {
+		w.Header().Set("Allow", allow)
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	var root string
+	create := suffix == "" && r.Method == http.MethodPost
+	if create {
+		var ok bool
+		name, root, ok = readCheckpointRequest(w, r)
+		if !ok {
+			return
+		}
+	} else {
+		root = r.URL.Query().Get("rootPath")
+		name, _ = url.PathUnescape(name) // EscapedPath always supplies valid escapes.
+	}
+	if root == "" {
+		root = s.cfg.WorkspaceCheckpointRoot
+	}
+	if root != "" && (!path.IsAbs(root) || path.Clean(root) != root) {
+		writeJSONError(w, http.StatusBadRequest, "invalid rootPath")
+		return
+	}
+	c, err := s.workspaceCheckpointer(root)
+	if err != nil {
+		checkpointResponse(w, http.StatusInternalServerError, nil, err)
+		return
+	}
+	switch {
+	case create:
+		snapshot, err := c.Create(name)
+		checkpointResponse(w, http.StatusCreated, snapshot, err)
+	case suffix == "":
+		c.ListWorkspaceCheckpoints(w, r)
+	case restore:
+		checkpointResponse(w, http.StatusNoContent, nil, c.Restore(name))
+	default:
+		checkpointResponse(w, http.StatusNoContent, nil, c.Delete(name))
+	}
 }
 
 func (s *Server) handleGetEnvs(w http.ResponseWriter, r *http.Request) {

@@ -23,6 +23,8 @@ type jailSpec struct {
 	Devices                                                     [4]int
 	Placeholders, VolumeImages                                  [firecracker.MaxVolumeSlots]int
 	UFFD                                                        bool
+	ReadOnlyDrives                                              [firecracker.MaxReadOnlyDrives]int `json:",omitzero"`
+	Vsock                                                       bool                               `json:",omitempty"`
 }
 
 func fdPath(fd int) string { return fmt.Sprintf("/proc/self/fd/%d", fd) }
@@ -157,6 +159,26 @@ func enterJail(s jailSpec) error {
 				}
 			}
 		}
+	}
+	if s.ReadOnlyDrives[0] != 0 {
+		if err := unix.Mkdirat(rootFD, "shared", 0755); err != nil {
+			return err
+		}
+		for i, source := range s.ReadOnlyDrives {
+			if source == 0 {
+				break
+			}
+			if err := mountJailFile(root, source, firecracker.JailReadOnlyDrive(i)[1:]); err != nil {
+				return err
+			}
+		}
+	}
+	if s.Vsock {
+		dir, err := mkdir(root, firecracker.JailVsockDir[1:], 0700, s.UID, s.UID)
+		if err != nil {
+			return err
+		}
+		dir.Close()
 	}
 	out, err := mkdir(root, "out", 0700, 0, 0)
 	if err != nil {
