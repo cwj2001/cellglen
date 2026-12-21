@@ -61,6 +61,7 @@ type sandboxGateway struct {
 	prewarms         prewarmTracker
 	writeGuard       controllerWriteGuard
 	metadataGuard    controllerWriteGuard
+	day2             *Day2OpsHandler
 	retryBudget      RetryBudget
 	creating         atomic.Int64
 	idempotency      idempotencyStore
@@ -126,11 +127,13 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 			return nil, fmt.Errorf("checkpoint store configuration: %w", err)
 		}
 	}
-	// Field normalization has already validated the complete digest.
-	_, _ = hex.Decode(s.apiKeyHash[:], []byte(cfg.APIKeySHA256))
-	if cfg.PreviousAPIKeySHA256 != "" {
-		_, _ = hex.Decode(s.prevAPIKeyHash[:], []byte(cfg.PreviousAPIKeySHA256))
-		s.hasPrevAPIKey = true
+	if cfg.hot == nil {
+		// Field normalization has already validated the complete digests.
+		_, _ = hex.Decode(s.apiKeyHash[:], []byte(cfg.APIKeySHA256))
+		if cfg.PreviousAPIKeySHA256 != "" {
+			_, _ = hex.Decode(s.prevAPIKeyHash[:], []byte(cfg.PreviousAPIKeySHA256))
+			s.hasPrevAPIKey = true
+		}
 	}
 	for _, binding := range cfg.StorageBindings {
 		s.bindings[binding.ID] = binding.Storage
@@ -177,6 +180,9 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	if err == nil {
 		err = s.configureNodeRegistry(ctx)
 	}
+	if err == nil {
+		s.day2, err = s.newDay2Ops()
+	}
 	if err == nil && cfg.TemplateBuild != nil && cfg.TemplateBuild.Enabled {
 		s.templateBuilds, err = templatebuild.NewManager(*cfg.TemplateBuild, s.policy.db, s.syncTemplateToCluster, s.removeTemplateFromCluster)
 	}
@@ -191,7 +197,7 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	loopCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
 	s.wakeBaseCtx = loopCtx
-	s.handler = s.routes()
+	s.handler = WrapTraceparent(s.WithHealthProbes(s.routes()))
 	go s.observeNodes(loopCtx)
 	s.background.Go(func() { s.refreshManagedTemplates(loopCtx) })
 	if s.volumes != nil {
@@ -246,6 +252,9 @@ func (s *Server) routes() http.Handler {
 	s.registerRewindRoutes(mux)
 	s.registerVolumeRoutes(mux)
 	s.registerDiagnosticRoutes(mux)
+	if s.day2 != nil {
+		s.day2.RegisterRoutes(mux, s.api, s.writeAPI)
+	}
 	mux.HandleFunc("POST /v1/sandboxes/{id}/storage/refresh", s.api(s.refreshStorage))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	mux.HandleFunc("GET /readyz", s.readyz)
@@ -355,6 +364,9 @@ func (s *Server) readyz(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *sandboxGateway) validAPIKey(values []string) bool {
+	if s.cfg.hot != nil {
+		return s.cfg.hot.ValidAPIKey(values)
+	}
 	if len(values) != 1 || values[0] == "" {
 		return false
 	}
@@ -452,6 +464,7 @@ type createRequest struct {
 	StorageMode      string            `json:"storageMode,omitempty"`
 	VolumeMounts     []volumeMount     `json:"volumeMounts,omitempty"`
 	Volumes          volumeAttachments `json:"volumes,omitempty"`
+	HTTPPorts        []int             `json:"httpPorts,omitempty"`
 	TCPPorts         []uint16          `json:"tcpPorts,omitempty"`
 	Tolerations      []Toleration      `json:"tolerations,omitempty"`
 	Metadata         map[string]string `json:"metadata"`
@@ -654,6 +667,10 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if core.IsSnapshotID(templateID) {
+		if request.HTTPPorts != nil {
+			reject(w, 400, "snapshot restore cannot override httpPorts")
+			return
+		}
 		if len(request.TCPPorts) != 0 {
 			reject(w, 400, "snapshot restore cannot override tcpPorts")
 			return
@@ -706,10 +723,17 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 	}
 	var lastErr error
 	var tried [maxCreateAttempts]*executionNode
-	labels, err := s.placementLabels(templateID, request.NodeSelector)
+	labels, err := s.placementLabels(templateID, request.NodeSelector, request.HTTPPorts...)
 	if err != nil {
 		s.creationError(w, err)
 		return
+	}
+	if request.HTTPPorts != nil {
+		if request.Metadata == nil {
+			request.Metadata = make(map[string]string, 1)
+		}
+		encoded, _ := json.Marshal(request.HTTPPorts)
+		request.Metadata[guestproxy.HTTPPortsMetadata] = string(encoded)
 	}
 	placement := capacityRequest{
 		templateID: templateID, labels: labels, tolerations: request.Tolerations, p2c: s.cfg.PlacementP2C,

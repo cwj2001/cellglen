@@ -34,7 +34,7 @@ func TestNodeAgentReadinessProbe(t *testing.T) {
 	mustOK(t, err)
 	a := svc.(*Agent)
 	t.Cleanup(func() { _ = a.Close() })
-	handler := a.WithProbes(a.Handler())
+	handler := a.Handler()
 	waitBalloonCapacity(t, a)
 
 	check := func(ready, workerOK, admission, kvm, helper bool) {

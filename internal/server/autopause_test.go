@@ -438,7 +438,7 @@ func TestAutoPauseGetHostWebSocketAndSignedFiles(t *testing.T) {
 			}
 			defer conn.Close()
 			conn.SetDeadline(time.Now().Add(5 * time.Second))
-			cfg, err := websocket.NewConfig("ws://"+host+"/echo", "https://client.example")
+			cfg, err := websocket.NewConfig("ws://"+host+"/echo", "http://"+host)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -486,7 +486,8 @@ func TestIdleRemoteWebSocketTermination(t *testing.T) {
 			}
 			defer conn.Close()
 			conn.SetDeadline(time.Now().Add(5 * time.Second))
-			cfg, err := websocket.NewConfig("ws://8080-"+id+".apps.example/echo", "https://client.example")
+			host := "8080-" + id + ".apps.example"
+			cfg, err := websocket.NewConfig("ws://"+host+"/echo", "http://"+host)
 			if err != nil {
 				t.Fatal(err)
 			}

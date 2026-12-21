@@ -59,7 +59,10 @@ func (s *Store) Node(ctx context.Context, id string) (core.Node, error) {
 	return scanNode(s.db.QueryRowContext(ctx, "SELECT "+policyNodeColumns+" FROM cluster_nodes WHERE id=$1", id))
 }
 func (s *Store) Nodes(ctx context.Context) ([]core.Node, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT "+policyNodeColumns+" FROM cluster_nodes ORDER BY id")
+	return scanNodes(s.db.QueryContext(ctx, "SELECT "+policyNodeColumns+" FROM cluster_nodes ORDER BY id"))
+}
+
+func scanNodes(rows *sql.Rows, err error) ([]core.Node, error) {
 	if err != nil {
 		return nil, databaseError(err)
 	}

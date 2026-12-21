@@ -91,7 +91,39 @@ func (s *Store) DecideNodePolicyAction(ctx context.Context, r NodePolicyActionRe
 		return NodePolicyAction{}, databaseError(err)
 	}
 	defer tx.Rollback()
+	return s.decideNodePolicyActionTx(ctx, tx, r, precondition)
+}
+
+// DecideNodeDrain serializes disruption budgets across controllers, not just
+// actions on one owner. The plan may instead cordon a registry owner or resume
+// an existing drain, in which case there is no static policy action to write.
+func (s *Store) DecideNodeDrain(ctx context.Context, plan func([]core.Node) (NodePolicyActionRequest, error)) (NodePolicyAction, error) {
+	defer s.lockLocalWrite()()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return NodePolicyAction{}, databaseError(err)
+	}
+	defer tx.Rollback()
+	if err := s.lockConfig(ctx, tx); err != nil {
+		return NodePolicyAction{}, err
+	}
+	nodes, err := scanNodes(tx.QueryContext(ctx, "SELECT "+policyNodeColumns+" FROM cluster_nodes"))
+	if err != nil {
+		return NodePolicyAction{}, err
+	}
+	r, err := plan(nodes)
+	if err != nil || r == (NodePolicyActionRequest{}) {
+		return NodePolicyAction{}, err
+	}
+	if r.State != core.NodeDraining || !ValidNodePolicyActionRequest(r) {
+		return NodePolicyAction{}, ErrConflict
+	}
+	return s.decideNodePolicyActionTx(ctx, tx, r, "")
+}
+
+func (s *Store) decideNodePolicyActionTx(ctx context.Context, tx *sql.Tx, r NodePolicyActionRequest, precondition string) (NodePolicyAction, error) {
 	var cluster string
+	var err error
 	if err = tx.QueryRowContext(ctx, "SELECT value FROM cluster_policy_metadata WHERE key='cluster_id'").Scan(&cluster); errors.Is(err, sql.ErrNoRows) {
 		return NodePolicyAction{}, ErrOwnerMismatch
 	} else if err != nil {

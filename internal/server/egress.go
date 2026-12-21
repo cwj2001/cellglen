@@ -23,7 +23,7 @@ func decodeEgressFields(fields map[string]json.RawMessage) (egress.Request, erro
 }
 
 func (r *createRequest) UnmarshalJSON(data []byte) error {
-	fields, err := createIntentObject(data, "templateID", "storageBindingID", "storageMode", "volumeMounts", "volumes", "tcpPorts", "metadata", "envVars", "timeout", "allow_internet_access", "network", "egress", "secure", "iam", "mcp", "autoPause", "autoPauseMemory", "autoResume", "nodeSelector", "tolerations", "deterministic")
+	fields, err := createIntentObject(data, "templateID", "storageBindingID", "storageMode", "volumeMounts", "volumes", "httpPorts", "tcpPorts", "metadata", "envVars", "timeout", "allow_internet_access", "network", "egress", "secure", "iam", "mcp", "autoPause", "autoPauseMemory", "autoResume", "nodeSelector", "tolerations", "deterministic")
 	if err != nil {
 		return err
 	}
@@ -44,6 +44,18 @@ func (r *createRequest) UnmarshalJSON(data []byte) error {
 		}
 		if decoded.NodeSelector.IsEmpty() {
 			decoded.NodeSelector = nil
+		}
+	}
+	if _, present := fields["httpPorts"]; present {
+		if _, conflict := decoded.Metadata[guestproxy.HTTPPortsMetadata]; conflict || decoded.HTTPPorts == nil {
+			return errCreateIntentShape
+		}
+		// An explicit [] closes every application port; omission keeps the node defaults.
+		if len(decoded.HTTPPorts) != 0 {
+			decoded.HTTPPorts, err = guestproxy.NormalizeSandboxHTTPPorts(decoded.HTTPPorts, 0)
+			if err != nil {
+				return err
+			}
 		}
 	}
 	decoded.TCPPorts, err = guestproxy.NormalizeTCPPorts(decoded.TCPPorts)

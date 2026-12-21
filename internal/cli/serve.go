@@ -154,7 +154,7 @@ func serveController(ctx context.Context, args []string, out io.Writer, logger *
 		return err
 	}
 	httpServer := &http.Server{
-		Handler:           server.WrapTraceparent(app.WithHealthProbes(app)),
+		Handler:           app,
 		TLSConfig:         tlsConfig,
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       90 * time.Second,

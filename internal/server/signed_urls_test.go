@@ -226,7 +226,7 @@ func TestServerGetHostHTTPAndWebSocket(t *testing.T) {
 			}
 			defer conn.Close()
 			conn.SetDeadline(time.Now().Add(5 * time.Second))
-			cfg, err := websocket.NewConfig("wss://"+host+"/echo", "https://client.example")
+			cfg, err := websocket.NewConfig("wss://"+host+"/echo", "https://"+host)
 			if err != nil {
 				t.Fatal(err)
 			}

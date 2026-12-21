@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"math/bits"
+	"slices"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
@@ -22,25 +23,33 @@ const (
 // before either placement profile samples owners or retries a refusal.
 type labelScores map[*executionNode]int
 
-func (s *sandboxGateway) placementLabels(templateID string, selector *LabelSelector) (labelScores, error) {
-	if selector == nil {
+func (s *sandboxGateway) placementLabels(templateID string, selector *LabelSelector, ports ...int) (labelScores, error) {
+	if selector == nil && len(ports) == 0 {
 		return nil, nil
 	}
 	s.router.mu.RLock()
 	defer s.router.mu.RUnlock()
 	scores := make(labelScores)
 	candidates := 0
+nodes:
 	for _, n := range s.router.byID {
 		if _, ok := n.templateFor(templateID); !ok && n.capabilityObserved {
 			continue
 		}
+		for _, port := range ports {
+			if _, ok := slices.BinarySearch(n.info.HTTPPorts, port); !ok {
+				continue nodes
+			}
+		}
 		candidates++
 		labels := s.cfg.NodeLabels[n.config.ID]
-		if selector.Matches(labels) {
+		if selector == nil {
+			scores[n] = 0
+		} else if selector.Matches(labels) {
 			scores[n] = selector.PreferenceScore(labels)
 		}
 	}
-	if len(scores) == 0 {
+	if len(scores) == 0 && selector != nil {
 		return nil, &PlacementLabelRefusalError{Reason: LabelPlacementRefusalReason, CandidateCount: candidates, Selector: *selector}
 	}
 	return scores, nil

@@ -46,6 +46,8 @@ type RegisteredNode struct {
 	FencedIncarnation string            `json:"fencedIncarnation,omitempty"`
 	Revision          uint64            `json:"revision"`
 	UpdatedAt         time.Time         `json:"updatedAt"`
+
+	drainVersion uint64 // Desired node policy, not a failover fence.
 }
 
 func (n RegisteredNode) GatewayNode() datagateway.Node {
@@ -234,8 +236,11 @@ func (op registryMutation) apply(current, n RegisteredNode) (RegisteredNode, boo
 	}
 	switch op {
 	case registryRegister:
-		if n.Incarnation == current.Incarnation && n.FencedIncarnation == "" {
-			n.FencedIncarnation = current.FencedIncarnation
+		if n.Incarnation == current.Incarnation {
+			n.drainVersion = max(n.drainVersion, current.drainVersion)
+			if n.FencedIncarnation == "" {
+				n.FencedIncarnation = current.FencedIncarnation
+			}
 		}
 		return n, true, nil
 	case registryRelabel:

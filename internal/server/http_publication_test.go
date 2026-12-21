@@ -4,10 +4,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 )
 
@@ -45,7 +48,12 @@ func TestControllerApplicationPathsCannotEnterManagement(t *testing.T) {
 	created := fixture.create(http.StatusCreated)
 	id, token := created["sandboxID"].(string), created["envdAccessToken"].(string)
 	headers := map[string]string{"E2b-Sandbox-Id": id, "E2b-Sandbox-Port": "8080", "X-Access-Token": token, "Authorization": "Bearer application-owned"}
-	for _, route := range []struct{ method, path string }{{http.MethodGet, "/healthz"}, {http.MethodPost, "/v2/sandboxes"}, {http.MethodGet, "/internal/nodes"}} {
+	routes := []struct{ method, path string }{
+		{http.MethodGet, "/healthz"}, {http.MethodGet, "/livez"}, {http.MethodGet, "/readyz"},
+		{http.MethodPost, "/v2/sandboxes"}, {http.MethodGet, "/internal/nodes"},
+		{http.MethodGet, "/v2/cluster/events"}, {http.MethodPost, "/v2/nodes/node-a/drain"},
+	}
+	for _, route := range routes {
 		body := "application-computation"
 		result := fixture.request(fixture.public, route.method, route.path+"?encoded=%2F&space=one+two", body, headers, http.StatusOK)
 		want := fmtHash(route.method + "|" + route.path + "|encoded=%2F&space=one+two|" + body)
@@ -53,7 +61,7 @@ func TestControllerApplicationPathsCannotEnterManagement(t *testing.T) {
 			t.Fatal("application path/query/body was changed or entered management")
 		}
 	}
-	if effects.Load() != 3 {
+	if effects.Load() != int64(len(routes)) {
 		t.Fatal("application requests were lost or repeated")
 	}
 	headers["X-Access-Token"] = "wrong-token"
@@ -61,14 +69,48 @@ func TestControllerApplicationPathsCannotEnterManagement(t *testing.T) {
 	headers["X-Access-Token"] = token
 	headers["E2b-Sandbox-Port"] = "8081"
 	fixture.request(fixture.public, http.MethodPost, "/v2/sandboxes", "undeclared", headers, http.StatusForbidden)
-	if effects.Load() != 3 {
+	if effects.Load() != int64(len(routes)) {
 		t.Fatal("rejected application request reached a backend")
 	}
 	fixture.request(fixture.public, http.MethodDelete, "/sandboxes/"+id, "", nil, http.StatusNoContent)
 	headers["E2b-Sandbox-Port"] = "8080"
 	fixture.request(fixture.public, http.MethodGet, "/healthz", "removed", headers, http.StatusGone)
-	if effects.Load() != 3 {
+	if effects.Load() != int64(len(routes)) {
 		t.Fatal("removed sandbox retained positive application authorization")
+	}
+}
+
+func TestSandboxHTTPPortsAndScopedToken(t *testing.T) {
+	for _, remote := range []bool{false, true} {
+		t.Run(map[bool]string{false: "local", true: "relay"}[remote], func(t *testing.T) {
+			cfg, engine := newJournalHTTPNode(t, "base", 5)
+			cfg.HTTPPorts = []int{8080, 8081}
+			cfg.PortMin, cfg.PortMax = listenApplicationPair(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("X-Access-Token") != "" {
+					t.Error("scoped credential reached application")
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			cfg.PortMax++ // Reserve the third mapping for envd.
+			f := newJournalHTTPFixture(t, cfg, engine, remote, httptest.NewServer)
+			for _, body := range []string{`{"httpPorts":[49983]}`, `{"httpPorts":null}`, `{"httpPorts":[8080],"metadata":{"cellglen.httpPorts":"[]"}}`} {
+				f.request(f.public, "POST", "/sandboxes", body, nil, 400)
+			}
+			created := f.request(f.public, "POST", "/v2/sandboxes", `{"httpPorts":[8080,8080],"metadata":{"project":"demo"}}`, nil, 201)
+			id, token := created["sandboxID"].(string), created["envdAccessToken"].(string)
+			scoped, err := guestproxy.MintScopedPortToken(token, id, 8080, time.Now().Add(time.Minute))
+			if err != nil {
+				t.Fatal(err)
+			}
+			hostRequest(t, f, "GET", "http://8080-"+id+".apps.example/livez", "", scoped, "", 204)
+			hostRequest(t, f, "GET", "http://8081-"+id+".apps.example/", "", scoped, "", 401)
+			hostRequest(t, f, "GET", "http://8081-"+id+".apps.example/", "", token, "", 403)
+			f.request(f.public, "DELETE", "/sandboxes/"+id, "", nil, 204)
+			created = f.request(f.public, "POST", "/sandboxes", `{"httpPorts":[]}`, nil, 201)
+			id, token = created["sandboxID"].(string), created["envdAccessToken"].(string)
+			hostRequest(t, f, "GET", "http://8080-"+id+".apps.example/", "", token, "", 403)
+			f.request(f.public, "DELETE", "/sandboxes/"+id, "", nil, 204)
+		})
 	}
 }
 

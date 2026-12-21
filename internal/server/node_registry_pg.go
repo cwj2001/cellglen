@@ -79,6 +79,7 @@ func NewPostgresNodeRegistry(ctx context.Context, db *sql.DB, schema string, now
 			updated_at TIMESTAMPTZ NOT NULL
 		);
 		ALTER TABLE `+s.nodesTable+` ADD COLUMN IF NOT EXISTS taints_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+		ALTER TABLE `+s.nodesTable+` ADD COLUMN IF NOT EXISTS drain_version BIGINT NOT NULL DEFAULT 0;
 		CREATE TABLE IF NOT EXISTS `+s.revisionTable+` (
 			singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
 			revision BIGINT NOT NULL CHECK (revision >= 0)
@@ -117,16 +118,16 @@ func (s *PostgresNodeRegistry) RemoveNode(ctx context.Context, nodeID string, ex
 	return err
 }
 
-const registryNodeColumns = `n.node_id, n.identity, n.address, n.incarnation, n.labels_json, n.taints_json, n.fenced_incarnation, n.revision, n.updated_at`
+const registryNodeColumns = `n.node_id, n.identity, n.address, n.incarnation, n.labels_json, n.taints_json, n.fenced_incarnation, n.drain_version, n.revision, n.updated_at`
 
 // A LEFT JOIN against an empty directory still returns the singleton revision.
 // Only ListNodes includes that leading column; both queries use the same codec.
 func scanRegistryNode(row interface{ Scan(...any) error }, clusterRevision *uint64) (RegisteredNode, error) {
 	var id, identity, address, incarnation, fence sql.NullString
 	var labels, taints []byte
-	var revision sql.NullInt64
+	var revision, drain sql.NullInt64
 	var updated sql.NullTime
-	fields := []any{clusterRevision, &id, &identity, &address, &incarnation, &labels, &taints, &fence, &revision, &updated}
+	fields := []any{clusterRevision, &id, &identity, &address, &incarnation, &labels, &taints, &fence, &drain, &revision, &updated}
 	if clusterRevision == nil {
 		fields = fields[1:]
 	}
@@ -138,7 +139,7 @@ func scanRegistryNode(row interface{ Scan(...any) error }, clusterRevision *uint
 	}
 	n := RegisteredNode{
 		NodeID: id.String, Identity: identity.String, Address: address.String, Incarnation: incarnation.String,
-		FencedIncarnation: fence.String, Revision: uint64(revision.Int64), UpdatedAt: updated.Time.UTC(),
+		FencedIncarnation: fence.String, drainVersion: uint64(drain.Int64), Revision: uint64(revision.Int64), UpdatedAt: updated.Time.UTC(),
 	}
 	if err := json.Unmarshal(labels, &n.Labels); err != nil {
 		return RegisteredNode{}, err
@@ -288,14 +289,14 @@ func (s *PostgresNodeRegistry) saveNode(ctx context.Context, tx *sql.Tx, op regi
 			}
 			taints = data
 		}
-		query := `INSERT INTO ` + s.nodesTable + ` (node_id, identity, address, origin, incarnation, labels_json, taints_json, fenced_incarnation, revision, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10::timestamptz, clock_timestamp())) RETURNING updated_at`
+		query := `INSERT INTO ` + s.nodesTable + ` (node_id, identity, address, origin, incarnation, labels_json, taints_json, fenced_incarnation, revision, updated_at, drain_version)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10::timestamptz, clock_timestamp()), $11) RETURNING updated_at`
 		if n.Revision != 0 {
 			query = `UPDATE ` + s.nodesTable + ` SET identity = $2, address = $3, origin = $4, incarnation = $5, labels_json = $6,
-				taints_json = $7, fenced_incarnation = $8, revision = $9, updated_at = COALESCE($10::timestamptz, clock_timestamp())
+				taints_json = $7, fenced_incarnation = $8, revision = $9, updated_at = COALESCE($10::timestamptz, clock_timestamp()), drain_version = $11
 				WHERE node_id = $1 RETURNING updated_at`
 		}
-		row = tx.QueryRowContext(ctx, query, n.NodeID, n.Identity, n.Address, origin, n.Incarnation, labels, taints, n.FencedIncarnation, rev, now)
+		row = tx.QueryRowContext(ctx, query, n.NodeID, n.Identity, n.Address, origin, n.Incarnation, labels, taints, n.FencedIncarnation, rev, now, n.drainVersion)
 	}
 	if err := row.Scan(&n.UpdatedAt); err != nil {
 		return RegisteredNode{}, err

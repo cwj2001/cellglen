@@ -435,7 +435,7 @@ func (a *Agent) syncREDMetrics() *observability.REDMetrics {
 }
 
 func (a *Agent) Incarnation() string   { return a.journal.incarnation }
-func (a *Agent) Handler() http.Handler { return http.HandlerFunc(a.serveHTTP) }
+func (a *Agent) Handler() http.Handler { return a.WithProbes(http.HandlerFunc(a.serveHTTP)) }
 
 func scrubCommandSecrets(q *command) {
 	if q == nil {

@@ -70,6 +70,7 @@ func (c *Client) Close() error {
 	return nil
 }
 func headers(r *http.Request, node, inc, cluster string, generation uint64) {
+	InjectTraceparent(r)
 	r.Header.Set(HeaderNodeID, node)
 	r.Header.Set(HeaderIncarnation, inc)
 	r.Header.Set(HeaderClusterID, cluster)
