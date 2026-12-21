@@ -38,20 +38,22 @@ The same `Node-HighMem` host ran both versions in comparable queue mode, with XF
 
 ### Two-node dynamic-registry cluster
 
-The execution pool combined `Node-HighMem` and `Node-Compute` (48 vCPU total) with `nodes: []`, `capacity-v1`, `placementP2C: true`, `writeGuard.mode: aimd`, and the default CoDel-style one-wave micro-buffer (`200 ms` target / `500 ms` maximum sojourn).
+The execution pool combined `Node-HighMem` (32 vCPU, `maxInstances: 512`) and `Node-Compute` (16 vCPU, `maxInstances: 256`) — 48 vCPU total — with `nodes: []`, `capacity-v1`, `placementP2C: true`, `writeGuard.mode: aimd`, and the default CoDel-style eight-wave startup buffer (`2 s` target / `6 s` maximum sojourn).
 
-**Day-2 cluster smoke: 8/8 PASS.** Checks covered `/readyz?verbose` and `/readyz?exclude=pg`, hardware fingerprints on both nodes (32 and 16 vCPUs), and active `POST /v2/nodes/{id}/drain` on `Node-Compute`, which evicted `6/6` live Firecracker VMs with `remaining: 0`. The `ClusterEventLog` recorded the audit trail, new creates spilled over to `Node-HighMem` during drain, and `POST /v2/nodes/{id}/ready` dynamically uncordoned `Node-Compute` so creates succeeded on both nodes again.
+**Day-2 cluster smoke: 8/8 PASS.** Checks covered `/readyz?verbose` and `/readyz?exclude=pg`, hardware fingerprints on both nodes (32 and 16 vCPUs), and active `POST /v2/nodes/{id}/drain` on `Node-HighMem`, which evicted all `4/4` live Firecracker VMs resident on that node with `remaining: 0`. The `ClusterEventLog` recorded the audit trail, new creates spilled over to `Node-Compute` during drain, and `POST /v2/nodes/{id}/ready` dynamically uncordoned `Node-HighMem` so creates succeeded on both nodes again.
 
 **Burst and spillover:** `0` transport/timeout errors, `0` orphan VMs, and `100%` of capacity `503`s returned `Retry-After: 1`. Latency percentiles are for admitted creates.
 
-| Template | Concurrency | Admitted | Wall time | Creates/s | P50 / P95 / P99 | Placement (`Node-HighMem` / `Node-Compute`) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `base-vsock` | `64` | `54/64` (`84.4%`) | — | `53.31` | `458 ms` / `967 ms` / — | `38 / 16` |
-| `base-vsock` | `128` | `48/128` | `0.62 s` | **`77.65`** | `381 ms` / `532 ms` / — | `32 / 16` (exact `2:1`) |
-| `base-vsock` | `1000` | **`140/1000`** (`860` fast-shed) | `1.58 s` | **`88.48`** | **`555 ms`** / **`889 ms`** / `1,140 ms` | `95 / 45` (near `2:1`) |
-| `base-v050` (`netns`) | `128` | `63/128` | `1.37 s` | `45.89` | `786 ms` / `1,098 ms` / — | `34 / 29` |
-
-All `140` VMs from the `c=1000` run were cleaned up in `0.34 s`.
+| Template | Concurrency | Admitted | Wall time | Creates/s | P50 / P95 / P99 (Max) | Placement (`Node-HighMem` / `Node-Compute`) | Cleanup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `base-vsock` | `64` | **`64/64` (`0.0%` shed)** | `0.79 s` | **`81.40`** | `488 ms` / `695 ms` / **`714 ms`** (`714 ms`) | `42 / 22` | `0.18 s` |
+| `base-vsock` | `128` | **`128/128` (`0.0%` shed)** | `1.38 s` | **`92.67`** | `705 ms` / `1,240 ms` / **`1,251 ms`** (`1,255 ms`) | `83 / 45` | `0.36 s` |
+| `base-vsock` | `256` | **`256/256` (`0.0%` shed)** | `3.29 s` | **`77.77`** | `1,247 ms` / `2,856 ms` / **`2,934 ms`** (`3,000 ms`) | `187 / 69` | `0.78 s` |
+| `base-vsock` | `1000` | **`501/1000`** (`499` fast-shed) | `8.08 s` | **`61.97`** | `2,674 ms` / `6,378 ms` / **`7,070 ms`** (`7,249 ms`) | `341 / 160` (`2.13:1`) | `1.42 s` |
+| `base-v050` (`netns`) | `64` | **`64/64` (`0.0%` shed)** | `1.18 s` | **`54.21`** | `705 ms` / `1,107 ms` / **`1,116 ms`** (`1,116 ms`) | `42 / 22` | `0.26 s` |
+| `base-v050` (`netns`) | `128` | **`128/128` (`0.0%` shed)** | `2.34 s` | **`54.73`** | `1,017 ms` / `2,051 ms` / **`2,187 ms`** (`2,198 ms`) | `85 / 43` | `0.52 s` |
+| `base-v050` (`netns`) | `256` | **`256/256` (`0.0%` shed)** | `5.18 s` | **`49.42`** | `1,818 ms` / `4,724 ms` / **`4,890 ms`** (`4,900 ms`) | `170 / 86` (`1.98:1`) | `1.00 s` |
+| `base-v050` (`netns`) | `1000` | **`465/1000`** (`535` fast-shed) | `8.35 s` | **`55.71`** | `3,454 ms` / `6,906 ms` / **`7,106 ms`** (`7,816 ms`) | `296 / 169` (`1.75:1`) | `1.89 s` |
 
 ## v0.5.0 real-KVM 2-node verification and `virtio-vsock` throughput (`main @ ab1579c8`)
 

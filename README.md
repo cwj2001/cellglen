@@ -30,7 +30,7 @@
 
 ## Benchmark highlights
 
-In the live KVM comparison at `c=128`, with AIMD write admission enabled, both `base-vsock` and `base-v050` (`netns`) admitted **128/128** on one node. With the write guard off, `base-v050` reached **43.89 creates/s** (`+29.7%`, `−33.5%` CPU per VM) and `base-vsock` reached **60.62 creates/s** (`+8.1%`). In a two-node `c=1000` burst, `base-vsock` admitted **140** at **88.48 creates/s** (P95 **889 ms**) and fast-shed **860** with `Retry-After: 1`, with no transport/timeout errors or orphan VMs. See the [v0.6.0 live KVM results](docs/operations/benchmarks.md#v060-live-kvm) for setups and full tables.
+In the live KVM comparison at `c=128`, with AIMD write admission enabled, both `base-vsock` and `base-v050` (`netns`) admitted **128/128** on one node. With the write guard off, `base-v050` reached **43.89 creates/s** (`+29.7%`, `−33.5%` CPU per VM) and `base-vsock` reached **60.62 creates/s** (`+8.1%`). On a two-node cluster (48 vCPUs total), both templates admitted **100%** across `c=64`, `c=128`, and `c=256` (peaking at **92.67 creates/s** on `base-vsock` and **54.73 creates/s** on `netns`); at `c=1000`, `base-vsock` admitted **501/1000** at **61.97 creates/s** (P99 **7,070 ms**) and `netns` admitted **465/1000** at **55.71 creates/s** (P99 **7,106 ms**), fast-shedding excess requests with `Retry-After: 1` and zero errors or orphan VMs. See the [v0.6.0 live KVM results](docs/operations/benchmarks.md#v060-live-kvm) for setups and full tables.
 
 <details>
 <summary>Historical v0.1.0 benchmark baselines</summary>

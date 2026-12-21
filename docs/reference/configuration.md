@@ -245,7 +245,7 @@ See the source for [pool rules](https://github.com/cwj2001/cellglen/blob/main/in
 | --- | --- | --- |
 | `mode` | `queue` (default) or `reject` | `queue` holds bounded FIFO starts when startup CPU headroom is temporarily full; `reject` closes advertised admission immediately with fast `503`. |
 | `maxQueued` | Auto `max(1, min(10000, 8 * floor(capacityCPUMilli / startupCPUMilliPerVCPU)))` when object omitted; explicit `0..10000` (`> 0` for `queue`) | Computed once when the pool opens; excess requests return clean pre-native `503` (`NotAccepted`) so controllers can try another node. |
-| `maxWaitSeconds` | `30` (`1..300`) | Maximum queue wait before clean `503` refusal (caller/operation deadlines may end earlier). |
+| `maxWaitSeconds` | Auto `6 s` max wait (`2 s` sojourn shedding target) when object omitted; explicit `1..300` (defaults to `30` when `mode: "queue"` is explicitly set) | Maximum queue wait before clean `503` refusal (caller/operation deadlines may end earlier). |
 
 <details>
 <summary>Queue admission, reject mode, and capacity-v1 placement ranking</summary>
