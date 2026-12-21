@@ -195,14 +195,22 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
+          REPO_NAME: ${{ github.repository }}
         run: |
           set -euo pipefail
           out_dir="$RUNNER_TEMP/cellglen-release-publish"
           archive="$out_dir/cellglen-${TAG_NAME}-linux-amd64.tar.gz"
           checksums="$out_dir/SHA256SUMS"
+          notes_file="$out_dir/release-notes.md"
+          python3 -I -B scripts/extract-release-notes.py \
+            --tag "$TAG_NAME" \
+            --changelog CHANGELOG.md \
+            --checksums "$checksums" \
+            --repo "$REPO_NAME" \
+            --out "$notes_file"
           gh release create "$TAG_NAME" \
             "$archive" \
             "$checksums" \
             THIRD_PARTY_NOTICES.txt \
             --title "CellGlen $TAG_NAME" \
-            --generate-notes
+            --notes-file "$notes_file"

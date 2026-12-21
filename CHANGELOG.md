@@ -8,41 +8,71 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Further release plans are tracked in [ROADMAP.md](ROADMAP.md).
 
-## [0.5.0] - Unreleased
+## [0.5.0] - 2026-12-21
+
+Air-gapped `virtio-vsock` zero-`netns` fast path, dual `virtio-blk` shared read-only base drives, in-guest `<10 ms` `FICLONE` workspace checkpoints, RL `fork-from-step` + `batch` + `S3-FIFO`, zero-restart PostgreSQL dynamic node registry, `egressbroker` v2 streaming redaction, and cluster-ops P0/P1 hardening release on top of `v0.4.1`.
 
 ### Added
 
-- **Dynamic node registry**: Operators can register, relabel, fence a specific incarnation, and remove nodes over controller-role mTLS. Controllers and standalone gateways can watch the same PostgreSQL registry without restarting. Static JSON remains the default.
-- **Admission and placement**: Adaptive AIMD write limits (`writeGuard.mode: "aimd"`), an opt-in power-of-two-choices (P2C) placement tie-break, node taints and tolerations, and admission checks for node conditions such as memory pressure or unavailable KVM.
-- **RL rollouts**: Pass deterministic settings to individual or batch creates. Batch up to 64 create, rewind, or delete operations with `POST /v2/sandboxes/batch`, or fork independent sandboxes from a named step. A partial rollback returns the surviving branches when reported by the node.
-- **Observability**: An asynchronous event sink (`eventSink`) and Prometheus rate, error, and duration (RED) metrics at `GET /v1/diagnostics/red/metrics`.
-- **CLI**: `cellglen node registry|register|label|fence|remove`, `cellglen sandbox batch`, and `cellglen sandbox fork-step`.
+- **Air-gapped `virtio-vsock` fast path (`PUT /vsock` + `envd AF_VSOCK`)**:
+  - Pure-deny sandboxes (no internet, credential broker, host storage ports, or published ports) automatically bypass Linux `netns`/`veth`/`tap`/`nf_tables` (`0` netns delta, eliminating kernel `rtnl_lock` contention) and route `envd` over Firecracker's per-VM jailed userspace UDS `virtio-vsock` (`guest_cid: 3` isolated per jail).
+  - Hardened `vsockConn` with `*net.OpError` error wrapping so `net/http` HTTP/1.1 keep-alive connection pooling operates cleanly under concurrent bursts.
+- **Dual `virtio-blk` shared read-only base drives & custom boot spec**:
+  - Supports read-only shared base drive slots (`ro0`/`ro1`, `is_read_only: true`, no `discard`, `MOUNT_ATTR_RDONLY|NOSUID|NODEV`) backed by `templatebuild.BaseStore` with reference-counted pin lifecycles across template builds, snapshots, and deletions.
+  - Added `ResolveBootSpec` cold-boot fallback for custom `(vcpu, memMiB)` overrides that differ from a template's captured snapshot geometry.
+- **In-guest `<10 ms` `FICLONE` workspace file checkpoints (`/workspace/checkpoints`)**:
+  - Authenticated `GET`/`POST /workspace/checkpoints`, `POST /workspace/checkpoints/{name}/restore`, and `DELETE /workspace/checkpoints/{name}` exposed through both `envd` and `guestproxy` (controller and `data-gateway`), hardened against 2-symlink chain escapes, arbitrary `rootPath` (rejecting `"/"` and system paths, canonicalizing via `EvalSymlinks`), and cross-device partial-restore data loss.
+- **RL & tree-search rollouts (`fork-from-step`, `batch`, `deterministic`, `S3-FIFO`)**:
+  - `POST /v2/sandboxes/{id}/checkpoints/step/fork` (and `cellglen sandbox fork-step`) fans out `1..64` isolated branches from a named step checkpoint sharing a scan-resistant `S3FIFOCache` wired directly into Firecracker UFFD paging; partial rollback failures return HTTP `500` with surviving branch identities intact.
+  - `POST /v2/sandboxes/batch` (and `cellglen sandbox batch`) runs up to `64` create, rewind, or delete operations in one request with `PriorityBatch` admission, plus end-to-end `deterministic` rollout settings (`seed`, `fixedClockUnix`).
+- **Zero-restart PostgreSQL dynamic node registry & fleet scheduling**:
+  - Operators can register, relabel, taint, fence a specific incarnation, and remove nodes over controller-role mTLS (`cellglen node registry|register|label|fence|remove`). Both controllers and standalone `cellglen serve gateway` (including empty bootstrap `nodes: []`) watch the PostgreSQL registry without restarting. Static JSON remains the default.
+  - Added multi-dimensional `NodeConditions` (merged across pushed heartbeats and polled `Info`), `Taints`/`Tolerations`, opt-in `AIMDWriteGuard` (`writeGuard.mode: "aimd"`), and power-of-two-choices (P2C) placement tie-breaking.
+- **Egress broker v2, `parZstd` & 3-tier restore fidelity**:
+  - Streaming O(1)-memory `RedactingReader` strips `Accept-Encoding` on credentialed upstream requests, scrubs echoed secrets across response headers and arbitrary chunk boundaries, and aborts truncated upstream streams cleanly.
+  - AES-256-GCM envelope-sealed dynamic `network.rules` survive `autoPause` hibernate/wake cycles with upfront serialized envelope-size admission checks; 1-RPC `RemoteCredentialProvider` supports JSON mTLS `certFile`/`keyFile`/`caFile` and SSRF-filtered dialing.
+  - Added configurable `parZstd` multi-frame archive workers (`checkpointStore.parallelZstdWorkers`) and 3-tier `PlanRestoreFidelity` (`memory -> rootfs -> volumes_only`).
+- **Observability & Linux PSI closed-loop**:
+  - Zero-dependency Prometheus RED metrics endpoint (`GET /v1/diagnostics/red/metrics`), bounded JSONL `AsyncEventSink` (`eventSink`, including `sandbox.relocated`), and Linux PSI closed-loop (`memory.pressure` / `io.pressure`) feeding `BalloonReclaimController` and `TieredDemoter`.
+
+### Fixed & Hardened
+
+- **Reboot-safe `runtimeCPU` ledger**: Atomic `cpu_root_receipt` rebinding on routine host kernel reboots when both `resident` and `runtime_cpu_run` custody tables are empty (`0` rows), after validating immutable `RootPath` and `ParentLimit` policy fields against the persisted receipt.
+- **Per-node jittered observers & static stability**: Replaced the shared 8-worker `sweep.Wait()` head-of-line barrier with independent per-node jittered observer loops cleaned up immediately on registry removal; added a background-refreshed in-memory managed-template cache and split `WriteGuard` into independent PG-metadata and sandbox-create guards.
+- **Scheduler, failover & resource guards**: Switched `capacity-v1` to filter-before-score over dynamic node directories (lifting the `[64]` static array cap), added a `>= 55%` network-partition failover circuit breaker (counting freshly fenced nodes immediately), tuned proportional per-sandbox `forwarding_budget` (`limit/4`, min `4`, default `16/64`), added graceful 5 s `node-agent` HTTP shutdown, and reconciled orphaned staged volume images after offline PG lease eviction.
+
+### Performance
+
+- **Verified 2-node real-KVM smoke & `virtio-vsock` throughput (`7/7` tracks / `42/42` PASS, default HTTP/1.1 keep-alives ON)**:
+  - **Air-gapped `virtio-vsock` vs `netns` (`64`-VM UFFD bursts)**: `c=32` **`54.41 creates/s` (`+50.9%` vs `36.06/s`)**, P50 **`521.57 ms` (`-33.6%`)**, P95 **`605.85 ms` (`-34.3%`)**; `c=64` **`46.84 creates/s` (`+37.0%` vs `34.19/s`)**, P95 **`1,248.30 ms` (`-32.1%`)**; `0` netns/veth/tap/nftables and `0` CID collisions.
+  - **In-guest `FICLONE` `/workspace/checkpoints` (public HTTPS)**: create P50 **`1.87 ms`**, restore P50 **`2.02 ms`**, delete **`1.28 ms`**.
+  - **RL `fork-from-step` (`1 -> 8`, `16 MiB` dirty)**: **`511.97 ms` (`64.0 ms/branch`)**, **`88%`** `S3FIFOCache` hit ratio.
 
 ### Staged helpers
 
-- `CertReloader` and `APIKeySet` are not wired into daemon hot reload. Firecracker `v1.19+` `SharedMemfd` support is a helper only, not an active restore backend or a new runtime requirement.
+- `CertReloader` and `APIKeySet` (`internal/core/hot_reload.go`) are not yet wired into daemon hot reload (planned for `v0.6.0`). Firecracker `v1.19+` `SharedMemfd` support (`internal/vmm/firecracker/shared_memfd_linux.go`) is a staged helper only, not an active restore backend or a new runtime requirement.
 
-## [0.4.1] - Unreleased
+## [0.4.1] - 2026-12-21
 
 Production hardening release on top of `v0.4.0`. No Firecracker or guest kernel upgrade is required.
 
 ### Added
 
 - **CLI**: `cellglen tcp forward SID PORT [--listen ADDR | --stdio]` bridges a local TCP listener or stdin/stdout (for example SSH `ProxyCommand`) to the authenticated `tcpPorts` raw TCP tunnel, preserving half-close. `cellglen sandbox step|steps|rewind` wraps the same-ID step checkpoint API.
-- **`Idempotency-Key` on `POST /sandboxes` and `POST /v2/sandboxes`**: An identical retry within a bounded `10m` in-memory window returns the original sandbox; reusing a key with a different body returns `409`.
-- **Snapshot clone entropy (`PUT /entropy`)**: Clones, forks, and resumed sandboxes reseed guest kernel entropy and resync clock and identity.
-- **Automatic `CGUFFD1` companion generation** at checkpoint publish, so `RangeChunkUFFDBacking` remote restore works without an external publisher.
+- **`Idempotency-Key` on `POST /sandboxes` and `POST /v2/sandboxes` & stateless `create-intents`**: Identical retries return the original sandbox across both bounded single-node in-memory and PostgreSQL cross-controller HA stores; body mismatches return `409`. `POST /v1/create-intents` supports `storageMode: "none"`.
+- **Snapshot clone entropy (`PUT /entropy`) & `runtime-sync-v1`**: Clones, forks, and resumed sandboxes reseed guest kernel entropy and resync wall clock; forks rotate `boot_id` and `/etc/machine-id` while hibernate/resume preserves identity.
+- **Automatic `CGUFFD1` companion generation** at checkpoint publish (with S3 GC cleanup), so `RangeChunkUFFDBacking` remote restore works without an external publisher.
 
 ### Fixed
 
-- **Volumes**: Quiet guest unmount (`syncfs`/`umount`/`fstrim`), idempotent mount on restore, `409` on step capture and rewind while writable volumes are attached, and multi-node PostgreSQL + S3 `ObjectStoreDriver` volume metadata.
-- **Guest runtime**: `/dev/shm` is mounted as tmpfs; `egressbroker` renews its CA and leaf certificates past 48 hours.
-- **Data plane and HA**: Raw TCP tunnels wake `autoPause` sandboxes, PostgreSQL HA failover uses leases, and `rewind_proxy` pools mTLS connections.
+- **Volumes**: Quiet guest unmount (`syncfs`/`umount`/`fstrim`), idempotent mount on restore, `409` on step capture and rewind while writable volumes are attached (local and remote mTLS), and multi-node PostgreSQL + S3 `ObjectStoreDriver` volume metadata.
+- **Guest runtime**: `/dev/shm` is mounted as `tmpfs` (`mode=1777`); `egressbroker` uses a 30-day CA and auto-renews 48-hour leaf certificates past 48 hours.
+- **Data plane and HA**: Raw TCP tunnels wake `autoPause` sandboxes, PostgreSQL HA failover uses leases (`PostgresFailoverLeaseStore`), and `rewind_proxy` pools HTTP/2 mTLS connections.
 
 ### Performance
 
-- Firecracker `v1.17.0` `virtio-blk` `discard: true` returns freed guest blocks to the host, and `virtio-balloon` reclaim runs concurrently and pressure-aware.
-- Published `v0.4.0` real-KVM single-host stress and 2-node cluster verification in [benchmarks](docs/operations/benchmarks.md).
+- Firecracker `v1.17.0` `virtio-blk` `discard: true` returns freed guest blocks to the host (`98.8%` reclaimed on `32 MiB` sparse ext4 test: `33.50 -> 0.40 MiB`), and 16-worker pressure-aware `virtio-balloon` reclaim recovered `6,546.3 MiB` (`+6.51 GiB` host `MemAvailable`) across `100` dirty VMs inside a `500`-VM host (`0` OOMs).
+- Published `v0.4.0` and `v0.4.1` real-KVM single-host stress (`H1–H3`, `2c4G` cold create P50 `184.8 ms`, `92.27%` dirty hibernate PSS release) and 2-node HA cluster verification (`H4`, `48.75 creates/s` `+89.0%` vs single-host, `128/128` cross-controller `Idempotency-Key` storm -> `32` exact VMs) in [benchmarks](docs/operations/benchmarks.md).
 
 ## [0.4.0] - 2026-12-20
 
@@ -212,7 +242,11 @@ Initial open-source release of CellGlen: self-hosted, E2B-compatible Firecracker
 - **Documentation & repeatable verification suites**:
   - Full operator and integration documentation under [`docs/`](docs/index.md), benchmark baselines in [`docs/operations/benchmarks.md`](docs/operations/benchmarks.md), repeatable harnesses in [`validation/benchmarks/`](validation/benchmarks/README.md), and the zero-trust demo in [`examples/zero-trust-demo/`](examples/zero-trust-demo/README.md).
 
-[Unreleased]: https://github.com/cwj2001/cellglen/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/cwj2001/cellglen/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/cwj2001/cellglen/releases/tag/v0.5.0
+[0.4.1]: https://github.com/cwj2001/cellglen/releases/tag/v0.4.1
+[0.4.0]: https://github.com/cwj2001/cellglen/releases/tag/v0.4.0
+[0.3.1]: https://github.com/cwj2001/cellglen/releases/tag/v0.3.1
 [0.3.0]: https://github.com/cwj2001/cellglen/releases/tag/v0.3.0
 [0.2.1]: https://github.com/cwj2001/cellglen/releases/tag/v0.2.1
 [0.2.0]: https://github.com/cwj2001/cellglen/releases/tag/v0.2.0
