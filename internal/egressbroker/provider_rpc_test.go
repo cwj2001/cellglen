@@ -39,7 +39,15 @@ var (
 
 func rpcTestSocket(t *testing.T, handler http.HandlerFunc) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "rpc.sock")
+	// Keep sun_path well under Linux's 108-byte AF_UNIX limit even when TMPDIR
+	// and subtest names are long (e.g. CI reflink temp directories).
+	dir, err := os.MkdirTemp("/tmp", "cg-rpc-")
+	if err != nil {
+		dir = t.TempDir()
+	} else {
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	}
+	path := filepath.Join(dir, "r.sock")
 	ln, err := net.Listen("unix", path)
 	if err != nil {
 		t.Fatal(err)
