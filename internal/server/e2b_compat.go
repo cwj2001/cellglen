@@ -357,14 +357,13 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 		s.rejectCapacity(w, "no accepting execution node")
 		return
 	}
-	command, err := s.requestFor(node, seconds)
+	command, err := s.createRequestFor(r, node, "", seconds)
 	if err != nil {
 		reject(w, 503, "sandbox identity unavailable")
 		return
 	}
 	command.AutoPause = request.AutoPause != nil && *request.AutoPause
 	command.Deterministic = request.Deterministic
-	command.TemplateID = ""
 	command.StorageMode = storageMode
 	command.StorageBindingID = bindingID
 	command.Volumes = request.Volumes
@@ -403,9 +402,7 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 		s.reclaimOrphanedExecution(node, command.ID)
 		return
 	}
-	if s.writeDescriptor(w, http.StatusCreated, instance, false, "restore:"+command.OperationID) {
-		s.sandboxCreated(&instance)
-	}
+	s.writeCreateResponse(w, r, instance, "restore:"+command.OperationID)
 }
 
 // e2bFork implements E2B v2.55.0 POST /sandboxes/{id}/fork -> 201 SandboxForkResult[].

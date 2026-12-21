@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
@@ -13,7 +14,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/managementjson"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
 )
 
 var errIdempotencyConflict = errors.New("Idempotency-Key already used with a different request body")
@@ -83,10 +86,11 @@ type createEntry struct {
 	status      int
 	body        []byte
 	trace       string
+	location    string
 }
 
 type idempotencyStore struct {
-	pg         *sql.DB // When set, PostgreSQL is authoritative; no local replay cache.
+	pg         *sql.DB // Synchronous claims only. Async execution belongs to the node journal.
 	mu         sync.Mutex
 	entries    map[string]*createEntry
 	completed  list.List // FIFO by completion, never by last replay.
@@ -156,6 +160,7 @@ func (e *createEntry) capture(r *http.Request, next http.HandlerFunc) {
 	w := &createCapture{header: make(http.Header)}
 	next(w, r)
 	e.status, e.body, e.trace = w.status, w.Bytes(), w.header.Get(phaseTraceHeader)
+	e.location = w.header.Get("Location")
 }
 
 func (e *createEntry) respond(w http.ResponseWriter, r *http.Request) {
@@ -167,6 +172,9 @@ func (e *createEntry) respond(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if e.trace != "" && r.Header.Get(phaseTraceHeader) == "1" {
 		w.Header().Set(phaseTraceHeader, e.trace)
+	}
+	if e.status == http.StatusAccepted {
+		acceptedHeaders(w, r, e.location)
 	}
 	w.WriteHeader(e.status)
 	_, _ = w.Write(e.body)
@@ -184,7 +192,7 @@ func (s *sandboxGateway) runKeyedCreate(e *createEntry, r *http.Request, next ht
 	c := &s.idempotency
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if e.status == http.StatusCreated && (s.wakeBaseCtx == nil || s.wakeBaseCtx.Err() == nil) {
+	if (e.status == http.StatusCreated || e.status == http.StatusAccepted) && (s.wakeBaseCtx == nil || s.wakeBaseCtx.Err() == nil) {
 		e.expires = c.now().Add(10 * time.Minute)
 		c.completed.PushBack(e)
 	} else {
@@ -192,6 +200,23 @@ func (s *sandboxGateway) runKeyedCreate(e *createEntry, r *http.Request, next ht
 	}
 	e.cancel = nil // Do not retain the request context in the replay cache.
 	close(e.done)
+}
+
+type asyncIdentityKey struct{}
+
+// An empty controller cache must not mint a second subject at the same
+// authority. Bind the key to the operation and the exact body to its subject;
+// the node authenticates both against its original accepted command.
+func (s *sandboxGateway) createRequestFor(r *http.Request, node *executionNode, templateID string, seconds int) (nodeagent.CreateRequest, error) {
+	if entry, ok := r.Context().Value(asyncIdentityKey{}).(*createEntry); ok {
+		key := sha256.Sum256([]byte(entry.key))
+		op := "async-" + hex.EncodeToString(key[:])
+		id, err := core.ExecutionIDForOperation(node.info.RouteTag, false, op+":"+hex.EncodeToString(entry.fingerprint[:]))
+		return nodeagent.CreateRequest{ID: id, OperationID: op, TemplateID: templateID, TimeoutSeconds: seconds, Async: true}, err
+	}
+	q, err := s.requestForTemplate(node, templateID, seconds)
+	q.Async = asyncRequested(r)
+	return q, err
 }
 
 func (s *sandboxGateway) withCreateIdempotency(next http.HandlerFunc) http.HandlerFunc {
@@ -213,9 +238,15 @@ func (s *sandboxGateway) withCreateIdempotency(next http.HandlerFunc) http.Handl
 		if r.Context().Err() != nil {
 			return
 		}
-		fingerprint := sha256.Sum256(raw)
+		async := asyncRequested(r)
+		fingerprintBody := raw
+		if async {
+			// A synchronous request cannot join a flight returning 202.
+			fingerprintBody = append(raw, 0)
+		}
+		fingerprint := sha256.Sum256(fingerprintBody)
 		c := &s.idempotency
-		if c.pg != nil {
+		if c.pg != nil && !async {
 			e := createEntry{key: values[0], fingerprint: fingerprint}
 			s.postgresKeyedCreate(w, r, &e, raw, next)
 			return
@@ -233,6 +264,9 @@ func (s *sandboxGateway) withCreateIdempotency(next http.HandlerFunc) http.Handl
 			return
 		}
 		if work != nil {
+			if async {
+				work = context.WithValue(work, asyncIdentityKey{}, e)
+			}
 			req := r.WithContext(work)
 			req.Body = io.NopCloser(bytes.NewReader(raw))
 			go s.runKeyedCreate(e, req, next)

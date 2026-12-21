@@ -32,6 +32,7 @@ type VolumeAttachmentRequest struct {
 }
 
 type CreateRequest struct {
+	Async                  bool                            `json:"async,omitempty"`
 	Egress                 egress.Request                  `json:"egress"`
 	DynamicCredentials     []egressbroker.DynamicRoute     `json:"dynamicCredentials,omitempty"`
 	ID                     string                          `json:"id,omitempty"`

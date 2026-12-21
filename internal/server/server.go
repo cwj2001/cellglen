@@ -224,6 +224,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /v2/sandboxes/{id}/prewarm", s.managementInput(s.prewarm))
 	mux.HandleFunc("POST /sandboxes/{id}/timeout", s.api(s.setTimeout))
 	mux.HandleFunc("GET /sandboxes/{id}", s.api(s.info))
+	mux.HandleFunc("GET /v2/sandboxes/{id}", s.api(s.info))
 	mux.HandleFunc("GET /sandboxes/metrics", s.api(s.e2bBatchMetrics))
 	mux.HandleFunc("GET /sandboxes/{id}/metrics", s.api(s.e2bMetrics))
 	mux.HandleFunc("POST /sandboxes/{id}/pause", s.api(s.measure(observability.OpHibernate, s.e2bPause)))
@@ -241,6 +242,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /secrets/{secretID}", s.writeAPI(s.e2bUpdateSecret))
 	mux.HandleFunc("DELETE /secrets/{secretID}", s.writeAPI(s.e2bDeleteSecret))
 	mux.HandleFunc("DELETE /sandboxes/{id}", s.api(s.measure(observability.OpDelete, s.kill)))
+	mux.HandleFunc("DELETE /v2/sandboxes/{id}", s.api(s.measure(observability.OpDelete, s.kill)))
 	mux.HandleFunc("GET /v2/sandboxes", s.api(s.list))
 	mux.HandleFunc("GET /v1/templates", s.api(s.templates))
 	mux.HandleFunc("POST /v1/sandboxes/{id}/snapshots", s.api(s.capture))
@@ -415,7 +417,7 @@ func (s *sandboxGateway) createAPI() http.HandlerFunc {
 	return s.api(s.measure(observability.OpCreate, func(w http.ResponseWriter, r *http.Request) {
 		if _, keyed := r.Header["Idempotency-Key"]; keyed {
 			w = keyedCreateWriter{w}
-			if s.idempotency.pg != nil {
+			if s.idempotency.pg != nil && !asyncRequested(r) {
 				write(w, r)
 				return
 			}
@@ -733,7 +735,16 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 	}
 	var lastErr error
 	var tried [maxCreateAttempts]*executionNode
-	labels, err := s.placementLabels(templateID, request.NodeSelector, request.HTTPPorts...)
+	async := asyncRequested(r)
+	requiredPorts := request.HTTPPorts
+	if async && len(request.TCPPorts) != 0 {
+		requiredPorts = make([]int, len(request.HTTPPorts), len(request.HTTPPorts)+len(request.TCPPorts))
+		copy(requiredPorts, request.HTTPPorts)
+		for _, port := range request.TCPPorts {
+			requiredPorts = append(requiredPorts, int(port))
+		}
+	}
+	labels, err := s.placementLabels(templateID, request.NodeSelector, requiredPorts...)
 	if err != nil {
 		s.creationError(w, err)
 		return
@@ -774,7 +785,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 			complete()
 			continue
 		}
-		command, err := s.requestForTemplate(node, templateID, seconds)
+		command, err := s.createRequestFor(r, node, templateID, seconds)
 		if err != nil {
 			complete()
 			reject(w, 503, "sandbox identity unavailable")
@@ -811,9 +822,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 				s.reclaimOrphanedExecution(node, command.ID)
 				return
 			}
-			if s.writeDescriptor(w, 201, instance, false, "create:"+command.OperationID) {
-				s.sandboxCreated(&instance)
-			}
+			s.writeCreateResponse(w, r, instance, "create:"+command.OperationID)
 			return
 		}
 		if !node.isSpilloverRefusal(err) {
@@ -830,6 +839,11 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		lastErr = err
 	}
 	if lastErr != nil {
+		var refusal *nodeagent.Error
+		if async && errors.As(lastErr, &refusal) && refusal.Code == "node_capacity" {
+			s.rejectCapacity(w, refusal.Code)
+			return
+		}
 		s.creationError(w, lastErr)
 	} else {
 		s.rejectCapacity(w, "no accepting execution node")
@@ -868,8 +882,19 @@ func (s *sandboxGateway) instanceError(w http.ResponseWriter, err error) {
 }
 func (s *sandboxGateway) info(w http.ResponseWriter, r *http.Request) {
 	instance, err := s.owned(r.Context(), r.PathValue("id"))
+	var failure *nodeagent.Error
+	if instance.State == "failed" && errors.As(err, &failure) {
+		result := s.details(instance)
+		result["errorCode"] = failure.Code
+		writeJSON(w, http.StatusOK, result)
+		return
+	}
 	if err != nil {
 		s.instanceError(w, err)
+		return
+	}
+	if instance.State == "queued" || instance.State == "starting" || strings.HasPrefix(r.URL.Path, "/v2/") && instance.State == "running" {
+		writeJSON(w, http.StatusOK, s.details(instance))
 		return
 	}
 	if instance.State != "running" && instance.State != "paused" && instance.State != "hibernated" && instance.State != "remote-hibernated" {

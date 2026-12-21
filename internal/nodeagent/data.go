@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
@@ -58,6 +59,8 @@ func (a *Agent) invoke(ctx context.Context, q command) (response, error) {
 
 const EnvdNotFoundMessage = "sandbox was not found"
 
+const asyncReadyWaitTimeout = 30 * time.Second
+
 var (
 	errEnvdNotFound = &guestproxy.Error{Status: http.StatusBadGateway, Message: EnvdNotFoundMessage}
 	// The private relay uses Conflict for a suspended execution.
@@ -87,7 +90,7 @@ func (a *Agent) gateLocked(selected guestproxy.Request, owner core.ExecutionOwne
 	if problem != nil {
 		return core.Instance{}, problem
 	}
-	if bindingTerminal(phase) || !i.ExpiresAt.IsZero() && a.instanceExpired(i) {
+	if bindingTerminal(phase) || i.State == "queued" && (phase == "cancelling" || phase == "removing") || !i.ExpiresAt.IsZero() && a.instanceExpired(i) {
 		if selected.GuestPort == core.EnvdPort {
 			return core.Instance{}, errEnvdNotFound
 		}
@@ -122,9 +125,59 @@ func (a *Agent) guestTargetHostLocked(i core.Instance, guestPort int) (string, *
 	return "", &guestproxy.Error{Status: http.StatusForbidden, Message: "sandbox port is not exposed"}
 }
 
-func (a *Agent) guestTarget(selected guestproxy.Request, owner core.ExecutionOwner, envdHealth bool) (*localDataTransport, *guestproxy.Error) {
+// The caller authenticates first and holds mu on entry and return. A broadcast
+// is a reason to repeat the gate, never a grant. No goroutine is created per wait.
+func (a *Agent) waitStartupLocked(ctx context.Context, start *sandboxStartup) *guestproxy.Error {
+	s := &a.starts
+	if a.closed || s.waiters >= s.maxWaiters {
+		return &guestproxy.Error{Status: http.StatusServiceUnavailable, Message: "sandbox readiness wait capacity exhausted"}
+	}
+	remaining := start.expiresAt.Sub(a.wallTime())
+	if remaining <= 0 {
+		return errDataStreamExpired
+	}
+	s.waiters++
+	timeout := s.waitTimeout
+	timer := time.NewTimer(min(timeout, remaining))
+	a.mu.Unlock()
+	var problem *guestproxy.Error
+	select {
+	case <-start.readyCh:
+	case <-ctx.Done():
+		problem = &guestproxy.Error{Status: http.StatusServiceUnavailable, Message: "sandbox readiness wait cancelled"}
+	case <-timer.C:
+		if remaining <= timeout {
+			problem = errDataStreamExpired
+		} else {
+			problem = &guestproxy.Error{Status: http.StatusServiceUnavailable, Message: "sandbox readiness wait timed out"}
+		}
+	}
+	timer.Stop()
+	a.mu.Lock()
+	s.waiters--
+	if a.closed {
+		return &guestproxy.Error{Status: http.StatusServiceUnavailable, Message: "execution node unavailable"}
+	}
+	return problem
+}
+
+func (a *Agent) guestTarget(ctx context.Context, selected guestproxy.Request, owner core.ExecutionOwner, envdHealth bool) (*localDataTransport, *guestproxy.Error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if start := a.starts.byID[selected.ID]; start != nil && !envdHealth && !a.closed {
+		_, phase, problem := a.trafficInstanceLocked(selected, owner)
+		if problem != nil {
+			return nil, problem
+		}
+		if phase == "queued" || phase == "starting" || phase == "ready" {
+			if problem := a.waitStartupLocked(ctx, start); problem != nil {
+				if problem == errDataStreamExpired && selected.GuestPort == core.EnvdPort {
+					return nil, errEnvdNotFound
+				}
+				return nil, problem
+			}
+		}
+	}
 	i, e := a.gateLocked(selected, owner, envdHealth)
 	if e != nil {
 		return nil, e
@@ -155,7 +208,7 @@ func (a *Agent) guestTarget(selected guestproxy.Request, owner core.ExecutionOwn
 
 func (a *Agent) DataTarget(ctx context.Context, id, token string, guestPort int) (url.URL, http.RoundTripper, error) {
 	selected := guestproxy.TargetSelection(ctx, id, token, guestPort)
-	t, e := a.guestTarget(selected, a.owner(0), guestPort == core.EnvdPort && guestproxy.IsEnvdHealthProbe(ctx))
+	t, e := a.guestTarget(ctx, selected, a.owner(0), guestPort == core.EnvdPort && guestproxy.IsEnvdHealthProbe(ctx))
 	if e == errEnvdSuspended {
 		return url.URL{}, nil, errEnvdNotFound
 	}

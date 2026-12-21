@@ -99,6 +99,12 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 	if c.MaxInstances < 1 || c.MaxSnapshots < 1 {
 		return c, errors.New("invalid node limits")
 	}
+	if c.MaxAsyncQueued < 0 || c.MaxAsyncQueued > 4096 {
+		return c, errors.New("maxAsyncQueued must be between 0 and 4096")
+	}
+	if c.MaxAsyncQueued == 0 {
+		c.MaxAsyncQueued = max(64, 4*min(1024, c.MaxInstances))
+	}
 	if c.AutoPauseRetentionSeconds < 0 {
 		return c, errors.New("autoPauseRetentionSeconds must not be negative")
 	}

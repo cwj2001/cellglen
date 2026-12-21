@@ -101,6 +101,7 @@ func (s *Server) configureExecution(ctx context.Context) error {
 				HTTPPorts:                  s.cfg.HTTPPorts,
 				PublicAppPorts:             s.cfg.PublicAppPorts,
 				MaxInstances:               cfg.MaxInstances,
+				MaxAsyncQueued:             s.cfg.MaxAsyncQueued,
 				MaxSnapshots:               s.cfg.MaxSnapshots,
 				MaxConcurrentGuestRequests: s.cfg.MaxConcurrentGuestRequests,
 				AutoPauseRetentionSeconds:  s.cfg.AutoPauseRetentionSeconds,

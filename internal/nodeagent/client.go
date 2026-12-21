@@ -99,7 +99,11 @@ func (c *Client) call(ctx context.Context, q command) (response, error) {
 		return r, remoteError(r)
 	}
 	defer clear(data)
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(c.cfg.Worker.OperationTimeoutSeconds)*time.Second)
+	timeout := time.Duration(c.cfg.Worker.OperationTimeoutSeconds) * time.Second
+	if q.WaitReady {
+		timeout = asyncReadyWaitTimeout + time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	u := c.base
 	u.Path = "/v1/commands"

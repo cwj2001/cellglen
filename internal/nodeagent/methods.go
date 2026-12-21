@@ -110,6 +110,13 @@ func (s *serviceMethods) Instance(ctx context.Context, id string) (core.Instance
 	r, e := s.invoke(ctx, command{Operation: "instance", ID: id})
 	return instanceResult(r, e)
 }
+
+// WaitReady is an opt-in instance read for connect, not a polling loop or a
+// lease renewal. It follows the same owner fence as an ordinary Instance read.
+func (s *serviceMethods) WaitReady(ctx context.Context, id string) (core.Instance, error) {
+	r, e := s.invoke(ctx, command{Operation: "instance", ID: id, WaitReady: true})
+	return instanceResult(r, e)
+}
 func instanceResult(r response, e error) (core.Instance, error) {
 	if r.Instance != nil {
 		if e != nil || r.Pending || r.Code != "" {

@@ -119,7 +119,7 @@ func ValidateDiagnosticResult(q diagnostics.Query, n diagnostics.Node) bool {
 			return false
 		}
 		switch op.Phase {
-		case "pending":
+		case "queued", "pending":
 			if op.State != "unknown" {
 				return false
 			}
@@ -268,7 +268,7 @@ func validDiagnosticBacklog(n diagnostics.Node, start diagnosticCursor) bool {
 		switch item.Source {
 		case "operations":
 			kind, _, _ := strings.Cut(item.Key, ":")
-			if item.State != "unknown" || (item.Kind != "unknown" && (!diagnosticOperationKind(item.Kind) || kind != item.Kind)) || (item.Phase != "pending" && (item.Phase != "unknown" || n.Availability == "available")) {
+			if item.State != "unknown" || (item.Kind != "unknown" && (!diagnosticOperationKind(item.Kind) || kind != item.Kind)) || (item.Phase != "queued" && item.Phase != "pending" && (item.Phase != "unknown" || n.Availability == "available")) {
 				return false
 			}
 		case "bindings":

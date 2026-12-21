@@ -222,7 +222,7 @@ func (a *Agent) reconcileWitness(ctx context.Context, q command, w completionWit
 	if err == nil {
 		err = a.journal.db.QueryRow("SELECT EXISTS(SELECT 1 FROM cancellations WHERE id IN (?,?))", w.Entity, bindingID).Scan(&cancelled)
 	}
-	if err != nil || a.active[w.Entity] || a.active[bindingID] || phase == "removed" || phase == "cancelled" || phase == "cancelling" || cancelled {
+	if err != nil || a.active[w.Entity] || a.active[bindingID] || phase == "queued" || phase == "removed" || phase == "cancelled" || phase == "cancelling" || cancelled {
 		a.mu.Unlock()
 		return "cancelled_terminal_or_active"
 	}

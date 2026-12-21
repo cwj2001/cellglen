@@ -122,6 +122,7 @@ type command struct {
 	Operation      string                   `json:"operation"`
 	ID             string                   `json:"id,omitempty"`
 	Create         *CreateRequest           `json:"create,omitempty"`
+	WaitReady      bool                     `json:"waitReady,omitempty"`
 	AcceptedEgress *egress.Captured         `json:"acceptedEgress,omitempty"`
 	Catalog        *CatalogRequest          `json:"catalog,omitempty"`
 	Policy         *NodePolicy              `json:"policy,omitempty"`
@@ -143,6 +144,9 @@ func (q command) eviction() bool {
 }
 
 func validCommand(q command) bool {
+	if q.WaitReady && q.Operation != "instance" || q.Create != nil && q.Create.Async && q.Operation != "create" && q.Operation != "restore" {
+		return false
+	}
 	if q.RequiredDrainPolicyVersion != 0 && !q.eviction() {
 		return false
 	}

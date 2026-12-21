@@ -59,7 +59,7 @@ func (a *Agent) validateCompletionLifetimeInTx(tx *sql.Tx, q command, w completi
 	if tx.QueryRow("SELECT payload,phase FROM bindings WHERE id=? AND kind='instance'", w.Entity).Scan(&raw, &phase) != nil || tx.QueryRow("SELECT digest,phase FROM operations WHERE key=? AND sid=?", w.Key, w.Entity).Scan(&digest, &operationPhase) != nil || tx.QueryRow("SELECT EXISTS(SELECT 1 FROM cancellations WHERE id=?)", w.Entity).Scan(&cancelled) != nil {
 		return errors.New("canonical lease journal unavailable")
 	}
-	if cancelled || bindingTerminal(phase) || phase == "cancelling" || digest != w.CommandSHA256 || operationPhase != "pending" {
+	if cancelled || bindingTerminal(phase) || phase == "queued" || phase == "cancelling" || digest != w.CommandSHA256 || operationPhase != "pending" {
 		return errors.New("canonical lease cancelled, terminal or conflicting")
 	}
 	var accepted instanceDTO
@@ -85,7 +85,7 @@ func (a *Agent) validateCompletionLifetimeInTx(tx *sql.Tx, q command, w completi
 }
 
 func (a *Agent) hasOnlyProvisionalLifetime(record bindingRecord) (bool, error) {
-	if record.phase == "starting" {
+	if record.phase == "queued" || record.phase == "starting" {
 		return true, nil
 	}
 	if record.phase != "unknown" {

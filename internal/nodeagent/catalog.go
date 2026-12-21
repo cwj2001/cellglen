@@ -105,7 +105,27 @@ func (a *Agent) describe(ctx context.Context, prove bool) response {
 func (a *Agent) readLocked(ctx context.Context, q command) response {
 	switch q.Operation {
 	case "instance":
+		if start := a.starts.byID[q.ID]; q.WaitReady && start != nil {
+			if problem := a.waitStartupLocked(ctx, start); problem != nil {
+				if problem == errDataStreamExpired {
+					return refused("expired")
+				}
+				return refused("startup_wait_unavailable")
+			}
+		}
 		i, p, e := a.journal.instanceContext(ctx, q.ID)
+		if e == nil && i.State == "queued" && !a.egressIntegrityFencedLocked(q.ID) {
+			// The admission payload is provisional until the ready publication.
+			// The binding phase, not the original response, tracks the handoff.
+			if (p == "queued" || p == "starting") && a.starts.byID[q.ID] != nil {
+				i.State = p
+				d := instanceWire(i)
+				return response{Instance: &d}
+			}
+			if p == "removed" || p == "cancelling" || p == "removing" {
+				return a.asyncFailureLocked(ctx, i)
+			}
+		}
 		if errors.Is(e, sql.ErrNoRows) || p == "removed" || p == "cancelled" {
 			return refused("not_found")
 		}

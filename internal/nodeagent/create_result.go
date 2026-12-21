@@ -121,11 +121,12 @@ func (a *Agent) createResultLocked(q CreateResultRequest) response {
 			comparable.AcceptedEgress = nil
 			// An unpinned client intent did not choose the generation. Keep
 			// explicit pins binding, including on direct Create replays.
-			if q.Expected.TemplateManifestSHA256 == "" && comparable.Create.TemplateManifestSHA256 != "" {
-				client := *comparable.Create
+			client := *comparable.Create
+			client.Async = q.Expected.Async
+			if q.Expected.TemplateManifestSHA256 == "" {
 				client.TemplateManifestSHA256 = ""
-				comparable.Create = &client
 			}
+			comparable.Create = &client
 			if digest(comparable) != expectedDigest {
 				return refused("operation_conflict")
 			}
@@ -223,7 +224,9 @@ func (a *Agent) createResultLocked(q CreateResultRequest) response {
 		return unknown()
 	}
 	if operationPhase != "done" {
-		if operationPhase == "pending" && a.active[q.ID] && !a.ambiguousAdmissions[q.ID] && !pendingMutation && bindingPhase == "starting" && historical.Pending && historical.Code == "operation_pending" {
+		starting := operationPhase == "pending" && bindingPhase == "starting"
+		queued := operationPhase == "queued" && bindingPhase == "queued" && originalCommand.Create.Async && !historical.NativeStarted
+		if (starting || queued) && a.active[q.ID] && !a.ambiguousAdmissions[q.ID] && !pendingMutation && historical.Pending && historical.Code == "operation_pending" {
 			return createResultResponse("accepted", "pending", "")
 		}
 		return createResultResponse("accepted", "unknown", "operation_pending")

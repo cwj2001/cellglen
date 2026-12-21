@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"regexp"
 
@@ -126,7 +127,25 @@ func (s *sandboxGateway) connect(w http.ResponseWriter, r *http.Request) {
 	// (returning 201 Created), while running sandboxes retain the exact 200 OK path.
 	lookup := trace.Start("connect", "instance")
 	instance, err := node.service.Instance(r.Context(), id)
+	waiting := err == nil && (instance.State == "queued" || instance.State == "starting")
+	if waiting {
+		if waiter, ok := node.service.(interface {
+			WaitReady(context.Context, string) (core.Instance, error)
+		}); ok {
+			instance, err = waiter.WaitReady(r.Context(), id)
+		} else {
+			err = nodeagent.ErrConflict
+		}
+	}
 	lookup.End()
+	if instance.State == "failed" {
+		reject(w, http.StatusBadGateway, "sandbox startup failed")
+		return
+	}
+	if waiting && err != nil {
+		s.instanceError(w, err)
+		return
+	}
 	if err == nil && (instance.State == "paused" || instance.State == "hibernated" || instance.State == "remote-hibernated") {
 		s.autoResumeConnect(w, r, node, id, request.Timeout, trace)
 		return

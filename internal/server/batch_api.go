@@ -122,6 +122,7 @@ type batchResult struct {
 	Index       int    `json:"index"`
 	Op          string `json:"op"`
 	Status      int    `json:"status"`
+	State       string `json:"state,omitempty"`
 	SandboxID   string `json:"sandboxID,omitempty"`
 	EnvdPort    int    `json:"envdPort,omitempty"`
 	TemplateID  string `json:"templateID,omitempty"`
@@ -176,13 +177,18 @@ func serveBatch(w http.ResponseWriter, r *http.Request, management bool, execute
 	close(jobs)
 	wg.Wait()
 
-	failed := 0
+	failed, status := 0, http.StatusOK
 	for i := range results {
 		if results[i].Error != "" {
 			failed++
+		} else if results[i].Status == http.StatusAccepted {
+			status = http.StatusAccepted
 		}
 	}
-	writeJSON(w, http.StatusOK, batchResponse{
+	if status == http.StatusAccepted {
+		acceptedHeaders(w, r, "")
+	}
+	writeJSON(w, status, batchResponse{
 		Results: results, Succeeded: len(results) - failed, Failed: failed,
 	})
 }
@@ -204,6 +210,9 @@ func (h *BatchHandler) execute(r *http.Request, item *batchItem, deterministic *
 			return err
 		}
 		result.Status, result.SandboxID = http.StatusCreated, id.SandboxID
+		if asyncRequested(r) {
+			result.Status, result.State = http.StatusAccepted, "queued"
+		}
 		result.EnvdPort, result.TemplateID, result.AccessToken = id.EnvdPort, id.TemplateID, id.AccessToken
 		return nil
 	}

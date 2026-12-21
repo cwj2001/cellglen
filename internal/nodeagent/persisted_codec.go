@@ -164,6 +164,12 @@ func acceptedCommand(data []byte, expected string, requested command) (command, 
 	comparable := original
 	comparable.AcceptedEgress = nil
 	requested.AcceptedEgress = nil
+	// Response preference is not a change of execution identity.
+	if comparable.Create != nil && requested.Create != nil && comparable.Create.Async != requested.Create.Async {
+		c := *comparable.Create
+		c.Async = requested.Create.Async
+		comparable.Create = &c
+	}
 	return original, digest(comparable) == digest(requested)
 }
 
