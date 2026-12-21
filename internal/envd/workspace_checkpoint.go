@@ -22,6 +22,8 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+const defaultWorkspaceCheckpointRoot = "/workspace"
+
 var (
 	ErrInvalidCheckpointName   = errors.New("invalid workspace checkpoint name")
 	ErrCheckpointNotFound      = errors.New("workspace checkpoint not found")
@@ -61,7 +63,7 @@ func checkpointContains(dir, path string) bool {
 }
 
 func NewWorkspaceCheckpointer(cfg WorkspaceCheckpointConfig) (*WorkspaceCheckpointer, error) {
-	root, err := checkpointDir(cmp.Or(cfg.Root, "/workspace"))
+	root, err := checkpointDir(cmp.Or(cfg.Root, defaultWorkspaceCheckpointRoot))
 	if err != nil {
 		return nil, err
 	}
@@ -460,6 +462,24 @@ func copyCheckpointFile(src *os.Root, rel, dst string) error {
 	return checkpointAttrs(dst, info)
 }
 
+func (s *Server) workspaceCheckpointer(root string) (*WorkspaceCheckpointer, error) {
+	root = cmp.Or(root, defaultWorkspaceCheckpointRoot)
+	s.checkpointsMu.Lock()
+	defer s.checkpointsMu.Unlock()
+	if c := s.checkpointers[root]; c != nil {
+		return c, nil
+	}
+	c, err := NewWorkspaceCheckpointer(WorkspaceCheckpointConfig{Root: root})
+	if err != nil {
+		return nil, err
+	}
+	if s.checkpointers == nil {
+		s.checkpointers = make(map[string]*WorkspaceCheckpointer)
+	}
+	s.checkpointers[root] = c
+	return c, nil
+}
+
 func checkpointResponse(w http.ResponseWriter, status int, body any, err error) {
 	switch {
 	case err == nil:
@@ -481,17 +501,26 @@ func checkpointResponse(w http.ResponseWriter, status int, body any, err error) 
 	writeJSONError(w, status, http.StatusText(status))
 }
 
-// CreateWorkspaceCheckpoint handles POST /workspace/checkpoints.
-func (c *WorkspaceCheckpointer) CreateWorkspaceCheckpoint(w http.ResponseWriter, r *http.Request) {
+func readCheckpointRequest(w http.ResponseWriter, r *http.Request) (name, root string, ok bool) {
 	var req struct {
-		Name string `json:"name"`
+		Name     string `json:"name"`
+		RootPath string `json:"rootPath,omitempty"`
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<10))
 	if err != nil || json.Unmarshal(body, &req) != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON")
+		return "", "", false
+	}
+	return req.Name, req.RootPath, true
+}
+
+// CreateWorkspaceCheckpoint handles POST /workspace/checkpoints.
+func (c *WorkspaceCheckpointer) CreateWorkspaceCheckpoint(w http.ResponseWriter, r *http.Request) {
+	name, _, ok := readCheckpointRequest(w, r)
+	if !ok {
 		return
 	}
-	snapshot, err := c.Create(req.Name)
+	snapshot, err := c.Create(name)
 	checkpointResponse(w, http.StatusCreated, snapshot, err)
 }
 

@@ -37,6 +37,7 @@ type Manifest struct {
 	EnvdSHA256          string `json:"envdSHA256"`
 	RootfsSHA256        string `json:"rootfsSHA256"`
 	RootfsBytes         int64  `json:"rootfsBytes"`
+	BaseImageSHA256     string `json:"baseImageSHA256,omitempty"`
 	SnapshotMemSHA256   string `json:"snapshotMemSHA256"`
 	SnapshotMemBytes    int64  `json:"snapshotMemBytes"`
 	SnapshotStateSHA256 string `json:"snapshotStateSHA256"`
@@ -50,7 +51,11 @@ func (m Manifest) Validate() error {
 	if m.VolumeSlots < 0 || m.VolumeSlots > firecracker.MaxVolumeSlots {
 		return errors.New("invalid Firecracker template volume slot count")
 	}
-	for _, digest := range []string{m.FirecrackerSHA256, m.KernelSHA256, m.EnvdSHA256, m.RootfsSHA256, m.SnapshotMemSHA256, m.SnapshotStateSHA256} {
+	digests := []string{m.FirecrackerSHA256, m.KernelSHA256, m.EnvdSHA256, m.RootfsSHA256, m.SnapshotMemSHA256, m.SnapshotStateSHA256}
+	if m.BaseImageSHA256 != "" {
+		digests = append(digests, m.BaseImageSHA256)
+	}
+	for _, digest := range digests {
 		b, err := hex.DecodeString(digest)
 		if err != nil || len(b) != sha256.Size || hex.EncodeToString(b) != digest {
 			return errors.New("invalid Firecracker template SHA256")

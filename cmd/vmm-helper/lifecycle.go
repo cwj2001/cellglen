@@ -381,6 +381,7 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 		return len(files) + 2, nil
 	}
 	spec := jailSpec{ID: s.ID, RootPath: filepath.Join(h.config.StateDir, "vms", s.ID, "root"), UID: uid}
+	spec.Vsock = s.Configuration.Vsock != nil
 	for _, source := range []struct {
 		f  *os.File
 		ro bool
@@ -414,6 +415,17 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 			return err
 		}
 		spec.VolumeImages[i], err = addMount(f, false)
+		f.Close()
+		if err != nil {
+			return err
+		}
+	}
+	for i, path := range s.Configuration.ReadOnlyDrives {
+		f, err := h.openReadOnlyImage(path)
+		if err != nil {
+			return err
+		}
+		spec.ReadOnlyDrives[i], err = addMount(f, true)
 		f.Close()
 		if err != nil {
 			return err
@@ -458,7 +470,11 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	jailer := resolveJailerBinary(exe, 0)
+	var jailer *os.File
+	// The native jailer does not know about the shared-drive and vsock mounts.
+	if !spec.Vsock && spec.ReadOnlyDrives[0] == 0 {
+		jailer = resolveJailerBinary(exe, 0)
+	}
 	var payload []byte
 	if jailer != nil {
 		defer jailer.Close()

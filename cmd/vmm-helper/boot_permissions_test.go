@@ -104,6 +104,52 @@ func TestRootOnlyAPISocketBecomesNodeAccessibleOnlyAtHandoff(t *testing.T) {
 	}
 }
 
+func TestVsockHandoff(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("socket ownership changes require root")
+	}
+	for _, kind := range []string{"socket", "regular", "symlink"} {
+		t.Run(kind, func(t *testing.T) {
+			root, err := os.Open(shortSocketDir(t))
+			uffdMust(t, err)
+			defer root.Close()
+			dir, err := mkdir(root, "vsock", 0700, 12345, 12345)
+			uffdMust(t, err)
+			defer dir.Close()
+			path := filepath.Join(root.Name(), "vsock", "custom.sock")
+			switch kind {
+			case "socket":
+				listenUFFD(t, path)
+				uffdMust(t, os.Chown(path, 12345, 12345))
+				uffdMust(t, os.Chmod(path, 0666))
+			case "regular":
+				uffdMust(t, os.WriteFile(path, nil, 0600))
+			case "symlink":
+				listenUFFD(t, path+"-target")
+				uffdMust(t, os.Symlink("custom.sock-target", path))
+			}
+			err = handoffVsock(root, "/vsock/custom.sock", 1004, 1005)
+			if kind != "socket" {
+				if err == nil {
+					t.Fatalf("accepted %s", kind)
+				}
+				return
+			}
+			uffdMust(t, err)
+			var st unix.Stat_t
+			uffdMust(t, unix.Stat(path, &st))
+			if st.Uid != 1004 || st.Gid != 1005 || st.Mode&0777 != 0600 {
+				t.Fatalf("unexpected socket uid:gid/mode %d:%d/%o", st.Uid, st.Gid, st.Mode)
+			}
+			st, err = statFile(dir)
+			uffdMust(t, err)
+			if st.Uid != 0 || st.Gid != 0 || st.Mode&0777 != 0755 {
+				t.Fatalf("unexpected directory uid:gid/mode %d:%d/%o", st.Uid, st.Gid, st.Mode)
+			}
+		})
+	}
+}
+
 func TestNodeHelperRefusesAdministrativePolicyVerb(t *testing.T) {
 	previous := os.Args
 	defer func() { os.Args = previous }()

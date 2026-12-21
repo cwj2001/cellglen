@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
@@ -85,8 +86,21 @@ func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, m
 			return err
 		}
 	}
+	for i := range configuration.ReadOnlyDrives {
+		id := firecracker.ReadOnlyDriveID(i)
+		if err := api(ctx, http.MethodPut, "/drives/"+id, map[string]any{
+			"drive_id": id, "path_on_host": firecracker.JailReadOnlyDrive(i), "is_root_device": false, "is_read_only": true,
+		}); err != nil {
+			return err
+		}
+	}
 	if configuration.Balloon != nil {
 		if err := api(ctx, http.MethodPut, "/balloon", configuration.Balloon); err != nil {
+			return err
+		}
+	}
+	if configuration.Vsock != nil {
+		if err := api(ctx, http.MethodPut, "/vsock", configuration.Vsock); err != nil {
 			return err
 		}
 	}
@@ -109,6 +123,38 @@ func prebootAPISocket(run *os.File) (*os.File, error) {
 		return nil, errors.New("preboot API socket is not root-only")
 	}
 	return socket, nil
+}
+
+func handoffBootSocket(socket *os.File, uid, gid int) error {
+	if err := os.Chmod(fdPath(int(socket.Fd())), 0600); err != nil {
+		return err
+	}
+	return unix.Fchownat(int(socket.Fd()), "", uid, gid, unix.AT_EMPTY_PATH)
+}
+
+func handoffVsock(root *os.File, path string, uid, gid int) error {
+	dir, err := beneath(root, firecracker.JailVsockDir[1:], unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	// Stop replacements before pinning the socket; publish the directory last.
+	if err := setOwnerMode(dir, 0, 0, 0700); err != nil {
+		return err
+	}
+	socket, err := beneath(dir, filepath.Base(path), unix.O_PATH, 0)
+	if err != nil {
+		return err
+	}
+	defer socket.Close()
+	st, err := statFile(socket)
+	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFSOCK {
+		return errors.New("invalid vsock socket")
+	}
+	if err := handoffBootSocket(socket, uid, gid); err != nil {
+		return err
+	}
+	return dir.Chmod(0755)
 }
 
 func (h *authority) boot(peerGID int, s state, mode string) (result error) {
@@ -180,13 +226,12 @@ func (h *authority) boot(peerGID int, s state, mode string) (result error) {
 		if err := h.save(s); err != nil {
 			return err
 		}
-		if err := os.Chmod(fmt.Sprintf("/proc/self/fd/%d", socket.Fd()), 0600); err != nil {
-			return err
+		if vsock := s.SpawnConfiguration.Vsock; vsock != nil {
+			if err := handoffVsock(root, vsock.UDSPath, configuration.NodeUID, peerGID); err != nil {
+				return err
+			}
 		}
-		if err := unix.Fchownat(int(socket.Fd()), "", configuration.NodeUID, peerGID, unix.AT_EMPTY_PATH); err != nil {
-			return err
-		}
-		return nil
+		return handoffBootSocket(socket, configuration.NodeUID, peerGID)
 	})
 }
 

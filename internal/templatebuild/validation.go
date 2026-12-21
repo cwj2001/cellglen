@@ -118,6 +118,18 @@ func NormalizeConfigFieldsForWorker(c Config, liveSlots int) (Config, error) {
 			fc.Group != "" && (!filepath.IsLocal(fc.Group) || filepath.Clean(fc.Group) != fc.Group || strings.ContainsRune(fc.Group, 0)) {
 			return c, errors.New("invalid Firecracker builder paths, group or slot range")
 		}
+		if fc.BaseRootfsDir != "" && fc.BaseImageDiskPath == "" {
+			return c, errors.New("Firecracker baseRootfsDir requires baseImageDiskPath")
+		}
+		if fc.BaseRootfsDir != "" && !canonicalPath(fc.BaseRootfsDir) {
+			return c, errors.New("Firecracker baseRootfsDir must be an absolute canonical non-root path")
+		}
+		if fc.BaseImageDiskPath != "" && fc.BaseStoreDir == "" {
+			return c, errors.New("Firecracker baseImageDiskPath requires baseStoreDir")
+		}
+		if fc.BaseImageDiskPath != "" && !canonicalPath(fc.BaseImageDiskPath) || fc.BaseStoreDir != "" && !canonicalPath(fc.BaseStoreDir) {
+			return c, errors.New("Firecracker baseImageDiskPath and baseStoreDir must be absolute canonical non-root paths")
+		}
 		if err := fctemplate.ValidateBuildOptions(fctemplate.BuildOptions{
 			ContainerRuntime: fc.ContainerRuntime, VCPUs: c.DefaultCPUCount, Memory: c.DefaultMemoryMB, DiskMiB: c.DefaultDiskSizeMB,
 			VolumeSlots: fc.VolumeSlots, Balloon: fc.Balloon,

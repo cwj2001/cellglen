@@ -28,6 +28,10 @@ func TestValidateArtifactsParallelAndOrdered(t *testing.T) {
 	if err := m.ValidateArtifacts(dir); err != nil {
 		t.Fatal(err)
 	}
+	m.BaseImageSHA256 = pin
+	if err := m.ValidateArtifacts(dir); err != nil {
+		t.Fatalf("shared base must not be required in the template directory: %v", err)
+	}
 	m.RootfsSHA256, m.SnapshotMemSHA256, m.SnapshotStateSHA256 = pin, pin, pin
 	synctest.Test(t, func(t *testing.T) {
 		// Hold all three reads, then let the last two mismatches finish first.
@@ -71,6 +75,14 @@ func TestManifestCanonicalIdentityAndStrictGeometry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if strings.Contains(string(encoded), "baseImageSHA256") {
+		t.Fatal("single-disk manifest serialized a base image digest")
+	}
+	withBase := m
+	withBase.BaseImageSHA256 = pin
+	if got, err := withBase.Identity(); err != nil || got == identity {
+		t.Fatalf("shared base did not produce a distinct valid identity: %s, %v", got, err)
+	}
 	// Metadata order/whitespace are not identity: decode a differently ordered
 	// object with an optional historical annotation before hashing the typed value.
 	encoded = append([]byte(`{"image":"alpine:3.23",`), encoded[1:]...)
@@ -95,6 +107,10 @@ func TestManifestCanonicalIdentityAndStrictGeometry(t *testing.T) {
 		{"missing-state-length", func(m *Manifest) { m.SnapshotStateBytes = 0 }},
 		{"capacity-not-device-size", func(m *Manifest) { m.RootfsBytes = 768 * MiB }},
 		{"uppercase-pin", func(m *Manifest) { m.KernelSHA256 = strings.Repeat("A", 64) }},
+		{"short-base-pin", func(m *Manifest) { m.BaseImageSHA256 = pin[:63] }},
+		{"long-base-pin", func(m *Manifest) { m.BaseImageSHA256 = pin + "a" }},
+		{"uppercase-base-pin", func(m *Manifest) { m.BaseImageSHA256 = strings.ToUpper(pin) }},
+		{"non-hex-base-pin", func(m *Manifest) { m.BaseImageSHA256 = "g" + pin[1:] }},
 		{"overflow", func(m *Manifest) { m.DiskSizeMB = int(^uint(0) >> 1) }},
 	} {
 		t.Run(change.name, func(t *testing.T) {

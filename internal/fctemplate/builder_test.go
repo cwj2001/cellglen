@@ -136,6 +136,52 @@ func TestValidateBuildOptionsAndContainerBuildArgs(t *testing.T) {
 	}
 }
 
+func TestValidateBuildOptionsBaseImageDisk(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	disk := filepath.Join(dir, "base.ext4")
+	opts := BuildOptions{VCPUs: 1, Memory: 128, DiskMiB: 1, BaseImageDiskPath: disk}
+	for _, size := range []int{0, 511, 513, 512, 1024} {
+		if err := os.WriteFile(disk, make([]byte, size), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateBuildOptions(opts); (err == nil) != (size == 512 || size == 1024) {
+			t.Errorf("base image size %d: %v", size, err)
+		}
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(disk, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"base.ext4", dir + "/./base.ext4", dir, link, disk + ".missing"} {
+		opts.BaseImageDiskPath = path
+		if err := ValidateBuildOptions(opts); err == nil {
+			t.Errorf("accepted base image disk %q", path)
+		}
+	}
+}
+
+func TestValidateBuildOptionsBaseRootfsDir(t *testing.T) {
+	dir := t.TempDir()
+	o := BuildOptions{VCPUs: 1, Memory: 128, DiskMiB: 1, BaseRootfsDir: dir}
+	if err := ValidateBuildOptions(o); err == nil {
+		t.Fatal("accepted base rootfs without a base image disk")
+	}
+	o.BaseImageDiskPath = filepath.Join(t.TempDir(), "base.ext4")
+	if err := os.WriteFile(o.BaseImageDiskPath, make([]byte, 512), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateBuildOptions(o); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{".", "/", dir + "/.", o.BaseImageDiskPath, filepath.Join(dir, "missing")} {
+		o.BaseRootfsDir = path
+		if err := ValidateBuildOptions(o); err == nil {
+			t.Errorf("accepted base rootfs directory %q", path)
+		}
+	}
+}
+
 func TestValidateBuildOptionsRejections(t *testing.T) {
 	base := BuildOptions{
 		VCPUs:   1,
@@ -405,8 +451,13 @@ cat "$4/guest-file" >"$5"
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("BUILD_TREE", tree)
 	t.Setenv("BUILD_LOG", log)
-	o := BuildOptions{ContainerRuntime: "buildah", DiskMiB: 1}
-	for _, name := range []string{"disk-a.ext4", "disk-b.ext4"} {
+	o := BuildOptions{ContainerRuntime: "buildah", DiskMiB: 1, Out: t.TempDir()}
+	for i, name := range []string{"disk-a.ext4", "disk-b.ext4"} {
+		if i == 1 {
+			o.BaseRootfsDir = t.TempDir()
+			o.BaseImageDiskPath = filepath.Join(work, "base.ext4")
+			writeLayeredFile(t, work, "base.ext4", strings.Repeat("base", 128))
+		}
 		disk := filepath.Join(work, name)
 		if err := buildContainerDisk(context.Background(), io.Discard, io.Discard, false, o, work, disk); err != nil {
 			t.Fatal(err)
@@ -415,6 +466,16 @@ cat "$4/guest-file" >"$5"
 		if err != nil || string(payload) != "mounted root" {
 			t.Fatalf("disk payload = %q, %v", payload, err)
 		}
+		if i == 0 {
+			requireNoDelta(t, o.Out, "delta.tar", layeredRootfsName)
+		}
+	}
+	baseSHA, err := hashFile(t.Context(), o.BaseImageDiskPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, err := ReadLayeredRootfsManifest(o.Out); err != nil || m.BaseID != baseSHA {
+		t.Fatalf("layered build manifest = %+v, %v", m, err)
 	}
 	commands, err := os.ReadFile(log)
 	if err != nil {

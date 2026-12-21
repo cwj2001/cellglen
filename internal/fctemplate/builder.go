@@ -43,6 +43,8 @@ type BuildOptions struct {
 	Source              string
 	Rootfs              string // optional prebuilt ext4 rootfs file; when set, skips container/mkfs build
 	BaseImage           string
+	BaseImageDiskPath   string `json:"baseImageDiskPath,omitempty"` // optional shared read-only drive, separate from the container image
+	BaseRootfsDir       string `json:"baseRootfsDir,omitempty"`     // extracted tree corresponding to BaseImageDiskPath
 	WithS3FS            bool
 	WithCodeInterpreter bool
 	Slot                int
@@ -94,6 +96,33 @@ func ValidateBuildOptions(o BuildOptions) error {
 	}
 	if o.Rootfs != "" && (!filepath.IsAbs(o.Rootfs) || filepath.Clean(o.Rootfs) != o.Rootfs) {
 		return errors.New("rootfs must be a canonical absolute path")
+	}
+	if path := o.BaseImageDiskPath; path != "" {
+		if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+			return errors.New("base image disk must be a canonical absolute path")
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return fmt.Errorf("stat base image disk: %w", err)
+		}
+		if !info.Mode().IsRegular() || info.Size() < 512 || info.Size()%512 != 0 {
+			return errors.New("base image disk must be a regular file of one or more whole 512-byte sectors")
+		}
+	}
+	if dir := o.BaseRootfsDir; dir != "" {
+		if o.BaseImageDiskPath == "" {
+			return errors.New("base rootfs directory requires a base image disk")
+		}
+		if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || dir == "/" {
+			return errors.New("base rootfs directory must be a canonical absolute non-root path")
+		}
+		info, err := os.Stat(dir)
+		if err != nil {
+			return fmt.Errorf("stat base rootfs directory: %w", err)
+		}
+		if !info.IsDir() {
+			return errors.New("base rootfs must be a directory")
+		}
 	}
 	switch o.ContainerRuntime {
 	case "", "docker", "podman", "buildah":
@@ -253,6 +282,46 @@ func BuildRootfs(ctx context.Context, o BuildOptions, diskPath string) error {
 	return buildContainerDisk(ctx, stdout, stderr, useSudo, o, work, diskPath)
 }
 
+// PublishLayeredRootfs writes the canonical delta tar before publishing its manifest.
+func PublishLayeredRootfs(ctx context.Context, baseDir, templateDir, baseSHA256, outDir string) (LayeredRootfsManifest, error) {
+	var m LayeredRootfsManifest
+	if !layeredDigest.MatchString(baseSHA256) {
+		return m, errors.New("invalid base image SHA256")
+	}
+	if err := os.MkdirAll(outDir, 0755); err != nil {
+		return m, err
+	}
+	deltaDir, err := os.MkdirTemp(outDir, ".delta-*")
+	if err != nil {
+		return m, err
+	}
+	defer os.RemoveAll(deltaDir)
+	if _, err := BuildLayeredDelta(ctx, baseDir, templateDir, deltaDir); err != nil {
+		return m, err
+	}
+
+	f, err := os.CreateTemp(outDir, ".delta-*.tar")
+	if err != nil {
+		return m, err
+	}
+	defer os.Remove(f.Name())
+	deltaSHA, deltaBytes, err := WriteDeltaTar(ctx, deltaDir, f)
+	if err == nil {
+		err = f.Sync()
+	}
+	if err := errors.Join(err, f.Close(), ctx.Err()); err != nil {
+		return m, err
+	}
+	if err := os.Rename(f.Name(), filepath.Join(outDir, "delta.tar")); err != nil {
+		return m, err
+	}
+	m = LayeredRootfsManifest{
+		BaseID: baseSHA256, BaseSHA256: baseSHA256, DeltaSHA256: deltaSHA,
+		DeltaBytes: deltaBytes, OverlayLayout: OverlayLayout,
+	}
+	return m, WriteLayeredRootfsManifest(outDir, m)
+}
+
 func buildContainerDisk(ctx context.Context, stdout, stderr io.Writer, useSudo bool, o BuildOptions, work, diskPath string) error {
 	runtime := o.ContainerRuntime
 	unique := strings.ToLower(rand.Text())
@@ -306,11 +375,18 @@ func buildContainerDisk(ctx context.Context, stdout, stderr io.Writer, useSudo b
 		_ = os.Remove(diskPath)
 		return e
 	}
-	if e = runMaybeSudo(ctx, stdout, stderr, useSudo, "mkfs.ext4", "-q", "-F", "-d", tree, diskPath); e != nil {
-		_ = os.Remove(diskPath)
-		return e
+	e = runMaybeSudo(ctx, stdout, stderr, useSudo, "mkfs.ext4", "-q", "-F", "-d", tree, diskPath)
+	if e == nil && o.BaseRootfsDir != "" && o.Out != "" {
+		var baseSHA string
+		baseSHA, e = hashFile(ctx, o.BaseImageDiskPath)
+		if e == nil {
+			_, e = PublishLayeredRootfs(ctx, o.BaseRootfsDir, tree, baseSHA, o.Out)
+		}
 	}
-	return nil
+	if e != nil {
+		_ = os.Remove(diskPath)
+	}
+	return e
 }
 
 func cleanupContainerCommand(useSudo bool, name string, args ...string) {
@@ -474,6 +550,9 @@ func Build(ctx context.Context, o BuildOptions) (err error) {
 	}()
 	n := struct{ Namespace, Tap, MAC string }{applied.Namespace, applied.Tap, applied.GuestMAC}
 	machine := firecracker.Machine{VCPUs: o.VCPUs, MemoryMiB: o.Memory, VolumeSlots: o.VolumeSlots, Balloon: o.Balloon}
+	if o.BaseImageDiskPath != "" {
+		machine.ReadOnlyDrives = []string{o.BaseImageDiskPath}
+	}
 	if _, e = d.Boot(ctx, id, machine, disk, firecracker.Network{Namespace: n.Namespace, TapName: n.Tap, GuestMAC: n.MAC}, firecracker.Placement{Name: o.Group}, "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/init.sh quiet"); e != nil {
 		return e
 	}
@@ -515,7 +594,13 @@ func Build(ctx context.Context, o BuildOptions) (err error) {
 	for _, asset := range []struct {
 		path   string
 		digest *string
-	}{{binary, &meta.FirecrackerSHA256}, {kernel, &meta.KernelSHA256}, {o.Envd, &meta.EnvdSHA256}} {
+	}{
+		{binary, &meta.FirecrackerSHA256}, {kernel, &meta.KernelSHA256},
+		{o.Envd, &meta.EnvdSHA256}, {o.BaseImageDiskPath, &meta.BaseImageSHA256},
+	} {
+		if asset.path == "" {
+			continue
+		}
 		*asset.digest, e = hashFile(ctx, asset.path)
 		if e != nil {
 			return e

@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -87,6 +88,84 @@ func initTestServer(t *testing.T, h http.Handler, token, defaultUser, defaultWor
 		t.Fatalf("init failed: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	return rec
+}
+
+func TestServeWithoutListeners(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	if err := srv.Serve(t.Context()); !errors.Is(err, errNoListeners) {
+		t.Fatalf("serve without a listener or port: %v", err)
+	}
+	srv, _, _ = newTestServer(t, func(cfg *Config) { cfg.VsockPort = VsockPortAny })
+	if err := srv.Serve(t.Context()); !errors.Is(err, ErrInvalidVsockPort) {
+		t.Fatalf("serve with invalid configured port: %v", err)
+	}
+}
+
+func TestServeMultipleListeners(t *testing.T) {
+	for _, mode := range []string{"shutdown", "serve error"} {
+		t.Run(mode, func(t *testing.T) {
+			// Exercise both transports' lifecycle without requiring AF_VSOCK.
+			listeners := make([]net.Listener, 2)
+			for i := range listeners {
+				ln, err := net.Listen("tcp4", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer ln.Close()
+				listeners[i] = ln
+			}
+			srv, _, _ := newTestServer(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- srv.Serve(ctx, listeners...) }()
+
+			var wg sync.WaitGroup
+			for i, ln := range listeners {
+				wg.Go(func() {
+					tr := new(http.Transport)
+					if i == 1 {
+						tr.Protocols = new(http.Protocols)
+						tr.Protocols.SetUnencryptedHTTP2(true)
+					}
+					defer tr.CloseIdleConnections()
+					client := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+					resp, err := client.Get("http://" + ln.Addr().String() + "/health")
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					resp.Body.Close()
+					if resp.ProtoMajor != i+1 || resp.StatusCode != http.StatusNoContent || resp.Header.Get("X-Envd-Version") != DefaultVersion {
+						t.Errorf("%s: %s %s %v", ln.Addr(), resp.Proto, resp.Status, resp.Header)
+					}
+				})
+			}
+			wg.Wait()
+			var want error
+			if mode == "shutdown" {
+				cancel()
+			} else {
+				want = net.ErrClosed
+				if err := listeners[0].Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, want) {
+					t.Fatalf("serve returned %v, want %v", err, want)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("serve did not stop")
+			}
+			for _, ln := range listeners {
+				if err := ln.Close(); !errors.Is(err, net.ErrClosed) {
+					t.Errorf("%s not closed by serve: %v", ln.Addr(), err)
+				}
+			}
+		})
+	}
 }
 
 func TestHealthAndPreInitGuards(t *testing.T) {

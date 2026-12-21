@@ -54,16 +54,19 @@ type StoreConfig struct {
 }
 
 type FirecrackerBuildConfig struct {
-	Helper           string                     `json:"helper"`
-	Envd             string                     `json:"envd"`
-	Source           string                     `json:"source"`
-	ContainerRuntime string                     `json:"containerRuntime,omitempty"`
-	SlotMin          int                        `json:"slotMin,omitempty"`
-	SlotMax          int                        `json:"slotMax,omitempty"`
-	Group            string                     `json:"group,omitempty"`
-	VolumeSlots      int                        `json:"volumeSlots,omitempty"`
-	Balloon          *firecracker.BalloonConfig `json:"balloon,omitempty"`
-	autoSlots        bool                       // resolve the high end against the actual jail at startup
+	Helper            string                     `json:"helper"`
+	Envd              string                     `json:"envd"`
+	Source            string                     `json:"source"`
+	BaseImageDiskPath string                     `json:"baseImageDiskPath,omitempty"`
+	BaseRootfsDir     string                     `json:"baseRootfsDir,omitempty"`
+	BaseStoreDir      string                     `json:"baseStoreDir,omitempty"`
+	ContainerRuntime  string                     `json:"containerRuntime,omitempty"`
+	SlotMin           int                        `json:"slotMin,omitempty"`
+	SlotMax           int                        `json:"slotMax,omitempty"`
+	Group             string                     `json:"group,omitempty"`
+	VolumeSlots       int                        `json:"volumeSlots,omitempty"`
+	Balloon           *firecracker.BalloonConfig `json:"balloon,omitempty"`
+	autoSlots         bool                       // resolve the high end against the actual jail at startup
 }
 
 type Config struct {

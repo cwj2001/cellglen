@@ -29,7 +29,8 @@ const (
 	DefaultEnvdVsockPort uint32 = 49983
 
 	VsockSocketName              = "vsock.sock"
-	JailVsockSock                = "/run/" + VsockSocketName
+	JailVsockDir                 = "/vsock"
+	JailVsockSock                = JailVsockDir + "/" + VsockSocketName
 	DefaultVsockHandshakeTimeout = 5 * time.Second
 )
 

@@ -75,7 +75,7 @@ func TestUFFDSnapshotLoadPayload(t *testing.T) {
 		uffdMust(t, json.Unmarshal([]byte(fmt.Sprintf(`{
 			"snapshot_path":"/restore/snapshot.state",
 			"mem_backend":{"backend_type":%q,"backend_path":%q},
-			"enable_diff_snapshots":true,"resume_vm":true,
+			"track_dirty_pages":true,"resume_vm":true,
 			"network_overrides":[{"iface_id":"eth0","host_dev_name":"tap0"}]}`, tc.kind, tc.want)), &want))
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("wrong load request: %s", body)
