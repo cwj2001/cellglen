@@ -2,11 +2,17 @@ package datagateway
 
 import (
 	"errors"
+	"net"
+	"net/netip"
+	"net/url"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
-	"net"
-	"net/url"
-	"strings"
+	"github.com/cwj2001/cellglen/internal/store"
 )
 
 // NormalizeConfigFields validates the listener and initial node directory
@@ -17,8 +23,14 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 }
 
 func normalizeGatewayConfig(cfg *Config) (nodeDirectory, error) {
-	if !identifier.MatchString(cfg.ClusterID) || !identifier.MatchString(cfg.GatewayIdentity) || len(cfg.Nodes) == 0 {
-		return nil, errors.New("gateway requires cluster, gateway identity and pinned nodes")
+	if !identifier.MatchString(cfg.ClusterID) || !identifier.MatchString(cfg.GatewayIdentity) {
+		return nil, errors.New("gateway requires clusterId and gatewayIdentity")
+	}
+	if err := normalizeRegistryFields(cfg); err != nil {
+		return nil, err
+	}
+	if len(cfg.Nodes) == 0 && (cfg.NodeRegistry == nil || !cfg.NodeRegistry.Enabled) {
+		return nil, errors.New("gateway requires pinned nodes or an enabled nodeRegistry")
 	}
 	if _, _, err := net.SplitHostPort(cfg.Listen); err != nil {
 		return nil, errors.New("gateway listen must be host:port")
@@ -35,36 +47,83 @@ func normalizeGatewayConfig(cfg *Config) (nodeDirectory, error) {
 	if err != nil {
 		return nil, err
 	}
-	return validateNodes(cfg.Nodes, cfg.ClusterID, cfg.GatewayIdentity)
+	return validateNodes(cfg.Nodes, nil, cfg.ClusterID, cfg.GatewayIdentity)
 }
 
-func validateNodes(nodes []Node, clusterID, gatewayIdentity string) (nodeDirectory, error) {
-	ids := make(map[string]bool, len(nodes))
-	identities := make(map[string]bool, len(nodes))
-	origins := make(map[string]bool, len(nodes))
-	byTag := make(nodeDirectory, len(nodes))
-	for _, n := range nodes {
-		if !identifier.MatchString(n.ID) || !identifier.MatchString(n.Identity) || n.Identity == gatewayIdentity || !identifier.MatchString(n.Incarnation) || ids[n.ID] || identities[n.Identity] {
-			return nil, errors.New("conflicting or incomplete gateway node identity")
+func normalizeRegistryFields(cfg *Config) error {
+	if r := cfg.NodeRegistry; r != nil {
+		if r.PollIntervalSeconds < 0 || uint64(r.PollIntervalSeconds) > uint64((1<<63-1)/time.Second) {
+			return errors.New("nodeRegistry.pollIntervalSeconds must be non-negative and representable as a duration")
 		}
-		u, err := url.Parse(n.URL)
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") || u.Opaque != "" || u.ForceQuery {
-			return nil, errors.New("gateway node requires fixed HTTPS origin")
+		if r.Enabled && cfg.PostgresDSNFile == "" {
+			return errors.New("nodeRegistry requires postgresDsnFile")
 		}
-		port := u.Port()
-		if port == "" {
-			port = "443"
+	}
+	if cfg.PostgresDSNFile == "" {
+		if cfg.PostgresSchema != "" || cfg.PostgresTLSPolicy != "" {
+			return errors.New("postgresSchema and postgresTlsPolicy require postgresDsnFile")
 		}
-		origin := net.JoinHostPort(strings.ToLower(u.Hostname()), port)
-		if origins[origin] {
-			return nil, errors.New("conflicting gateway node origin")
+		return nil
+	}
+	if !filepath.IsAbs(cfg.PostgresDSNFile) || filepath.Clean(cfg.PostgresDSNFile) != cfg.PostgresDSNFile {
+		return errors.New("postgresDsnFile must be a canonical absolute path")
+	}
+	var err error
+	cfg.PostgresSchema, err = store.NormalizeSchemaName(cfg.PostgresSchema)
+	if err != nil {
+		return err
+	}
+	cfg.PostgresTLSPolicy, err = store.NormalizeTLSPolicy(cfg.PostgresTLSPolicy)
+	return err
+}
+
+func validateNodes(static, dynamic []Node, clusterID, gatewayIdentity string) (nodeDirectory, error) {
+	count := len(static) + len(dynamic)
+	ids := make(map[string]bool, count)
+	identities := make(map[string]bool, count)
+	origins := make(map[string]bool, count)
+	byTag := make(nodeDirectory, count)
+	for _, nodes := range [2][]Node{static, dynamic} {
+		for _, n := range nodes {
+			if !identifier.MatchString(n.ID) || !identifier.MatchString(n.Identity) || n.Identity == gatewayIdentity || !identifier.MatchString(n.Incarnation) || ids[n.ID] || identities[n.Identity] {
+				return nil, errors.New("conflicting or incomplete gateway node identity")
+			}
+			origin, err := nodeOrigin(n.URL)
+			if err != nil {
+				return nil, err
+			}
+			if origins[origin] {
+				return nil, errors.New("conflicting gateway node origin")
+			}
+			tag := core.ExecutionRouteTag(n.ID, n.Incarnation, clusterID)
+			if _, exists := byTag[tag]; exists {
+				return nil, errors.New("gateway execution route collision")
+			}
+			ids[n.ID], identities[n.Identity], origins[origin] = true, true, true
+			byTag[tag] = nodeEntry{node: n}
 		}
-		tag := core.ExecutionRouteTag(n.ID, n.Incarnation, clusterID)
-		if _, exists := byTag[tag]; exists {
-			return nil, errors.New("gateway execution route collision")
-		}
-		ids[n.ID], identities[n.Identity], origins[origin] = true, true, true
-		byTag[tag] = nodeEntry{node: n}
 	}
 	return byTag, nil
+}
+
+func nodeOrigin(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") || u.Opaque != "" || u.ForceQuery {
+		return "", errors.New("gateway node requires fixed HTTPS origin")
+	}
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	} else {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return "", errors.New("gateway node requires a valid HTTPS origin port")
+		}
+		port = strconv.FormatUint(n, 10)
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if addr, err := netip.ParseAddr(host); err == nil {
+		host = addr.Unmap().String()
+	}
+	return net.JoinHostPort(host, port), nil
 }

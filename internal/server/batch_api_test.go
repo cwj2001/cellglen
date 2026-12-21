@@ -389,6 +389,45 @@ func TestBatchRoute(t *testing.T) {
 	],"succeeded":1,"failed":3}`, created.ID))
 }
 
+func TestDeterministicCreateAndBatch(t *testing.T) {
+	cfg, engine := newJournalHTTPNode(t, "base", 5)
+	cfg.MaxInstances, cfg.PortMin, cfg.PortMax = 2, 14000, 14003
+	f := newJournalHTTPFixture(t, cfg, engine, false, httptest.NewServer)
+	const options = `"deterministic":{"seed":18446744073709551615,"fixedClockUnix":-1}`
+	const create = "/v2/sandboxes"
+	f.request(f.public, "POST", create, `{"deterministic":{"sead":1}}`, nil, 400)
+	f.request(f.public, "POST", create, `{"deterministic":{"seed":-1}}`, nil, 400)
+	single := f.request(f.public, "POST", create, `{`+options+`}`, nil, 201)
+	batch := f.request(f.public, "POST", batchTestPath, `{`+options+`,"items":[{"op":"create","templateID":"base"}]}`, map[string]string{"Content-Type": "application/json"}, 200)
+	if batch["succeeded"] != float64(1) {
+		t.Fatalf("batch create failed: %v", batch["results"])
+	}
+	for _, result := range []map[string]any{single, batch["results"].([]any)[0].(map[string]any)} {
+		i, err := f.app.owned(t.Context(), result["sandboxID"].(string))
+		if err != nil || i.Metadata["cellglen.io/rollout-seed"] != "18446744073709551615" || i.Metadata["cellglen.io/fixed-clock-unix"] != "-1" {
+			t.Fatalf("rollout settings did not reach the journal: %v", err)
+		}
+	}
+}
+
+func TestBatchCreateReservesInteractiveSlot(t *testing.T) {
+	s, _ := keyedCreateServer(t)
+	g := newTestAIMDWriteGuard(t, AIMDWriteGuardConfig{MinLimit: 2, MaxLimit: 2})
+	s.writeGuard = aimdAdmission{g}
+	s.handler = s.routes()
+	release := acquireAIMDWrite(t, g)
+	defer release(0, nil)
+	req := batchPost(`{"items":[{"op":"create","templateID":"test"}]}`)
+	req.Header.Set("X-API-KEY", "test-key")
+	w := &createDeadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+	s.ServeHTTP(w, req)
+	var batch batchResponse
+	if json.Unmarshal([]byte(batchBody(t, w.ResponseRecorder, 200)), &batch) != nil || len(batch.Results) != 1 || batch.Results[0].Status != 503 || g.Snapshot().ShedBatch != 1 {
+		t.Fatalf("batch consumed interactive reserve: %s", w.Body)
+	}
+	requireKeyedCreate(t, keyedCreate(t.Context(), s, "/sandboxes", "interactive", `{}`))
+}
+
 func TestBatchRouteCreatePolicy(t *testing.T) {
 	check := func(t *testing.T, s *Server, apiKey string) {
 		post := func(key, body string) batchResponse {

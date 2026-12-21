@@ -11,19 +11,22 @@ import (
 )
 
 func TestNodeRegistryCLI(t *testing.T) {
-	const fields = `"nodeId":"n.1","identity":"worker-1","address":"https://n1:9443","incarnation":"boot.2"`
+	const fields = `"nodeId":"n.1","identity":"n.1","address":"https://n1:9443","incarnation":"boot.2"`
 	const labels = `,"labels":{"rack":"r1","zone":"west"}`
+	const taints = `,"taints":[{"key":"pool","value":"gpu","effect":"NoSchedule"},{"key":"pool","effect":"PreferNoSchedule"}]`
 	const node = `{` + fields + labels + `,"revision":7,"updatedAt":"2026-12-21T00:00:00Z"}`
-	const register = "register n.1 --address https://n1:9443 --identity worker-1 --incarnation boot.2"
+	const register = "register n.1 --address https://n1:9443 --identity n.1 --incarnation boot.2"
 	for _, tc := range []struct {
 		args, request, body string
 		status              int
 		response, table     string
 	}{
 		{"registry", "GET /internal/nodes/registry", "", 200, `{"revision":10,"nodes":[` + node + `]}`, "Registry revision: 10"},
-		{register, "POST /internal/nodes/register", `{` + fields + `}`, 201, `{` + fields + `,"revision":6}`, "worker-1"},
+		{register, "POST /internal/nodes/register", `{` + fields + `}`, 201, `{` + fields + `,"revision":6}`, "https://n1:9443"},
 		{register + " --label zone=west --label rack=r1", "POST /internal/nodes/register", `{` + fields + labels + `}`, 201, node, "west"},
+		{register + " --revision 7 --label zone=west --label rack=r1 --taint pool=gpu:NoSchedule --taint pool:PreferNoSchedule", "POST /internal/nodes/register", `{` + fields + labels + taints + `,"expectedRevision":7}`, 200, `{` + fields + labels + taints + `,"revision":8}`, "rack=r1,zone=west"},
 		{"label n.1 --revision 6 --label rack=r1 --label zone=west", "PUT /internal/nodes/n.1/labels", `{"expectedRevision":6` + labels + `}`, 200, node, "rack=r1,zone=west"},
+		{"label n.1 --revision 7 --clear", "PUT /internal/nodes/n.1/labels", `{"expectedRevision":7,"labels":{}}`, 200, `{` + fields + taints + `,"revision":8}`, "boot.2 - -"},
 		{"fence n.1 --incarnation boot.2", "POST /internal/nodes/n.1/fence", `{"incarnation":"boot.2"}`, 200, `{` + fields + `,"fencedIncarnation":"boot.2","revision":8}`, "boot.2 boot.2"},
 		{"remove n.1 --revision 9223372036854775807", "DELETE /internal/nodes/n.1", `{"expectedRevision":9223372036854775807}`, 204, "", "Removed node n.1"},
 	} {
@@ -72,6 +75,59 @@ func TestNodeRegistryCLI(t *testing.T) {
 	}
 }
 
+func TestNodeRegistryCLIRejectsInvalidArgumentsBeforeRequest(t *testing.T) {
+	h := newOpsHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("invalid arguments reached the registry: %s %s", r.Method, r.URL)
+		w.WriteHeader(http.StatusBadRequest)
+	})
+	const register = "register n1 --address https://n1 --identity n1 --incarnation i1"
+	for _, tc := range []struct{ args, hint string }{
+		{strings.Replace(register, "--identity n1", "--identity other-cert", 1), "certificate identity must match node ID"},
+		{register + " --revision 0", "--revision must be a positive node revision"},
+		{register + " --revision 9223372036854775808", "--revision must be a positive node revision"},
+		{register + " --revision -1", "invalid value for flag -revision"},
+		{register + " --revision invalid", "invalid value for flag -revision"},
+		{register + " --taint pool=gpu", "KEY[=VALUE]:EFFECT"},
+		{register + " --taint pool=gpu:", "missing or unknown effect"},
+		{register + " --taint pool=gpu:NoExecute", "missing or unknown effect"},
+		{register + " --taint =gpu:NoSchedule", "invalid label key"},
+		{register + " --taint pool=gpu=extra:NoSchedule", "invalid label value"},
+		{register + " --taint pool=gpu:NoSchedule --taint pool=cpu:NoSchedule", "duplicate key and effect"},
+		{register + " --clear", "flag provided but not defined"},
+		{"label n1 --revision 1 --clear --label pool=gpu", "either --clear or --label"},
+		{"label n1 --revision 1 --label pool=gpu --clear", "either --clear or --label"},
+		{"label n1 --clear", "--revision must be a positive node revision"},
+		{"label n1 --revision 1 --taint pool:NoSchedule", "flag provided but not defined"},
+	} {
+		t.Run(tc.args, func(t *testing.T) {
+			var diag bytes.Buffer
+			args := append([]string{"--config", h.config, "node"}, strings.Fields(tc.args)...)
+			exit := Run(t.Context(), args, nil, io.Discard, &diag)
+			if exit != 2 || !strings.Contains(diag.String(), tc.hint) {
+				t.Fatalf("exit=%d diag=%s, want exit 2 mentioning %q", exit, &diag, tc.hint)
+			}
+		})
+	}
+}
+
+func TestNodeRegistryCLIHelp(t *testing.T) {
+	for _, tc := range []struct {
+		args, want string
+	}{
+		{"node register --help", "[--revision N] [--label KEY=VALUE]... [--taint KEY[=VALUE]:EFFECT]..."},
+		{"node register --help-advanced", "NoSchedule and PreferNoSchedule"},
+		{"node label --help", "--revision N (--label KEY=VALUE ... | --clear)"},
+	} {
+		t.Run(tc.args, func(t *testing.T) {
+			var out, diag bytes.Buffer
+			exit := Run(t.Context(), strings.Fields(tc.args), nil, &out, &diag)
+			if exit != 0 || !strings.Contains(out.String(), tc.want) {
+				t.Fatalf("exit=%d out=%s diag=%s, want help mentioning %q", exit, &out, &diag, tc.want)
+			}
+		})
+	}
+}
+
 func TestInvalidRegistryAndRolloutReplies(t *testing.T) {
 	for _, tc := range []struct{ args, reply string }{
 		{"node registry", `{"nodes":"wrong"}`},
@@ -101,8 +157,9 @@ func TestRegistryAndRolloutRefusals(t *testing.T) {
 		status, exit int
 	}{
 		{"node registry", 403, 3},
-		{"node register n --address https://n --identity worker --incarnation i", 400, 5},
-		{"node label n --revision 3 --label zone=east", 409, 5},
+		{"node register n --address https://n --identity n --incarnation i", 400, 5},
+		{"node register n --address https://n --identity n --incarnation i --revision 3", 409, 5},
+		{"node label n --revision 3 --clear", 409, 5},
 		{"node fence n --incarnation i", 404, 4},
 		{"node remove n --revision 3", 503, 8},
 		{"sandbox batch --file -", 401, 3},

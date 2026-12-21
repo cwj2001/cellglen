@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,35 @@ import (
 const diagnosticTimeout = 5 * time.Second
 const diagnosticConcurrency = 16
 
+// REDMetrics emits a complete scrape in one write. Keep operation and
+// rejection series from the controller, resource series from the node only.
+type redWriter struct {
+	io.Writer
+	node bool
+}
+
+func (w redWriter) Write(p []byte) (int, error) {
+	for rest := p; len(rest) > 0; {
+		end := bytes.Index(rest, []byte("\n# HELP "))
+		if end < 0 {
+			end = len(rest) - 1
+		}
+		family := rest[:end+1]
+		rest = rest[end+1:]
+		resource := bytes.HasPrefix(family, []byte("# HELP sandbox_shared_chunk_")) ||
+			bytes.HasPrefix(family, []byte("# HELP sandbox_balloon_")) ||
+			bytes.HasPrefix(family, []byte("# HELP sandbox_psi_")) ||
+			bytes.HasPrefix(family, []byte("# HELP sandbox_tiered_"))
+		if resource != w.node || resource && bytes.HasSuffix(family, []byte(" 0\n")) {
+			continue
+		}
+		if _, err := w.Writer.Write(family); err != nil {
+			return 0, err
+		}
+	}
+	return len(p), nil
+}
+
 func (s *Server) registerDiagnosticRoutes(mux *http.ServeMux) {
 	s.diagnosticSlots = make(chan struct{}, diagnosticConcurrency)
 	metrics := func(pattern string, write func(io.Writer) error) {
@@ -30,7 +60,23 @@ func (s *Server) registerDiagnosticRoutes(mux *http.ServeMux) {
 			}
 		}))
 	}
-	metrics("GET /v1/diagnostics/red/metrics", s.red.WritePrometheus)
+	// Remote Info does not carry node RED samples. Never synthesize a
+	// fleet-wide gauge from the controller's uninitialized counters.
+	var local *nodeagent.Agent
+	if s.router != nil && len(s.cfg.Nodes) == 0 && !s.cfg.NodeRegistry.enabled() {
+		for _, n := range s.router.nodes() {
+			local, _ = n.service.(*nodeagent.Agent)
+		}
+	}
+	metrics("GET /v1/diagnostics/red/metrics", func(w io.Writer) error {
+		if err := s.red.WritePrometheus(redWriter{Writer: w}); err != nil || local == nil {
+			return err
+		}
+		if m := local.REDMetrics(); m != nil {
+			return m.WritePrometheus(redWriter{Writer: w, node: true})
+		}
+		return nil
+	})
 	if s.failover != nil {
 		metrics("GET /v1/diagnostics/failover/metrics", s.failover.Metrics().WritePrometheus)
 	}

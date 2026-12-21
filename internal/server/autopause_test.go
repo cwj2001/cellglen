@@ -59,6 +59,8 @@ func newJournalHTTPNode(t *testing.T, templateID string, operationTimeoutSeconds
 func autoPauseHTTPFixtureWithApp(t *testing.T, remote bool, app http.Handler) (*controllerHTTPFixture, *autoPauseHTTPEngine) {
 	t.Helper()
 	cfg, state := newJournalHTTPNode(t, "base", 5)
+	// Admit all 16 concurrent wake requests even on nodes with a 1/8 sandbox share.
+	cfg.MaxConcurrentGuestRequests = 128
 	engine := &autoPauseHTTPEngine{controllerStateEngine: state}
 	if app == nil {
 		guest := httptest.NewServer(http.HandlerFunc(engine.guest))

@@ -22,8 +22,9 @@ func (g *Gateway) currentNodes() nodeDirectory {
 	return nil
 }
 
-// SetNodes atomically replaces the pinned nodes. An empty update removes all
-// routes; a failed update leaves the current directory in service.
+// SetNodes atomically replaces the node directory. When the registry is enabled,
+// it replaces only the registry entries, retaining the configured static pins.
+// A failed update leaves the current directory in service.
 func (g *Gateway) SetNodes(nodes []Node) error {
 	g.directoryMu.Lock()
 	defer g.directoryMu.Unlock()
@@ -31,7 +32,7 @@ func (g *Gateway) SetNodes(nodes []Node) error {
 	if old == nil {
 		return errors.New("gateway is closed")
 	}
-	next, err := validateNodes(nodes, g.clientConfig.ClusterID, g.clientConfig.GatewayIdentity)
+	next, err := validateNodes(g.staticPins, nodes, g.clientConfig.ClusterID, g.clientConfig.GatewayIdentity)
 	if err != nil {
 		return err
 	}

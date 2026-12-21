@@ -167,20 +167,17 @@ func TestRegistryRefreshExecution(t *testing.T) {
 		t.Fatalf("replacement did not authenticate: %+v", current)
 	}
 	replacement.Identity, replacement.ExpectedRevision = "wrong-role", 3
-	registerExecutionNode(t, f, replacement)
-	pollDirectory(t, app, 4)
-	if len(observerAdminNodes(t, f)) != 0 {
-		t.Fatal("stale client survived an incompatible certificate identity")
+	invalid, err := json.Marshal(replacement)
+	if err != nil {
+		t.Fatal(err)
 	}
-	replacement.Identity, replacement.ExpectedRevision = replacement.NodeID, 4
-	registerExecutionNode(t, f, replacement)
-	pollDirectory(t, app, 5)
-	awaitRegisteredLease(t, f, replacement.NodeID)
+	f.request(f.admin, "POST", "/internal/nodes/register", string(invalid), nil, 400)
+	pollDirectory(t, app, 3)
 	if _, err := app.router.candidateFor(t.Context(), "test"); err != nil {
 		t.Fatal(err)
 	}
-	f.request(f.admin, "DELETE", "/internal/nodes/node-a?expectedRevision=5", "", nil, 204)
-	pollDirectory(t, app, 6)
+	f.request(f.admin, "DELETE", "/internal/nodes/node-a?expectedRevision=3", "", nil, 204)
+	pollDirectory(t, app, 4)
 	if _, err := app.router.candidateFor(t.Context(), "test"); err == nil || len(observerAdminNodes(t, f)) != 0 {
 		t.Fatal("removed node remained selectable")
 	}
@@ -198,6 +195,52 @@ func TestRegistryRefreshExecution(t *testing.T) {
 		if err != nil || json.Unmarshal(data, &event) != nil || event.Type != kind || event.SandboxID != id || event.NodeID != row.NodeID {
 			t.Fatalf("missing rotated %s event: %s, %v", kind, data, err)
 		}
+	}
+}
+
+func TestRegistryRefreshPreservesDrainAndFence(t *testing.T) {
+	d, nodes := capacityTestRouter(t, 1)
+	n := nodes[0]
+	n.registered, n.draining = true, true
+	d.updateEligible(n)
+	s := &Server{sandboxGateway: &sandboxGateway{router: d}}
+	row := RegisteredNode{NodeID: n.config.ID, Identity: n.config.ID, Incarnation: n.info.Owner.Incarnation}
+	poll := func(rev uint64) {
+		t.Helper()
+		row.UpdatedAt = time.Now().Add(time.Duration(rev) * time.Second)
+		if err := s.applyNodeDirectory(t.Context(), buildNodeDirectory([]RegisteredNode{row}, rev)); err != nil {
+			t.Fatal(err)
+		}
+		if ready := d.readiness(); !ready.Ready || ready.Admitting || ready.EligibleNodes != 0 {
+			t.Fatalf("blocked owner counted as admitting: %+v", ready)
+		}
+		if _, err := d.candidate(t.Context()); err == nil {
+			t.Fatal("blocked owner accepted placement")
+		}
+		if _, _, err := d.capacityCandidate(t.Context(), &capacityRequest{templateID: "test", storage: placementStorage{Mode: "none"}}); err == nil {
+			t.Fatal("blocked owner accepted capacity placement")
+		}
+	}
+	poll(1)
+	if !n.draining || !n.registryFencedAt.IsZero() {
+		t.Fatal("directory refresh changed an operator drain")
+	}
+	row.FencedIncarnation = row.Incarnation
+	poll(2)
+	fenceTime := row.UpdatedAt
+	n.draining = false // A subsequent policy ready must not undo the fence.
+	d.updateEligible(n)
+	row.Labels = map[string]string{"zone": "east"}
+	poll(3)
+	if n.draining || !n.registryFencedAt.Equal(fenceTime) {
+		t.Fatal("relabel changed the original fence time or recreated a drain")
+	}
+	id, err := core.NewExecutionID(n.info.RouteTag, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owner, err := d.resolve(id); err != nil || owner != n {
+		t.Fatal("fencing removed the existing sandbox route")
 	}
 }
 

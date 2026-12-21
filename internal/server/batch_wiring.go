@@ -50,7 +50,7 @@ func (s *batchSandboxService) CreateSandbox(r *http.Request, spec BatchCreateSpe
 	if err != nil {
 		return id, err
 	}
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, "/v2/sandboxes", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(WithWritePriority(r.Context(), PriorityBatch), http.MethodPost, "/v2/sandboxes", bytes.NewReader(body))
 	if err != nil {
 		return id, err
 	}

@@ -133,6 +133,8 @@ func TestControllerWriteGuard(t *testing.T) {
 	})
 	f.request(f.public, "POST", "/sandboxes", `{}`, map[string]string{"X-API-KEY": "bad"}, 401)
 	id := f.create(201)["sandboxID"].(string)
+	// Metadata has its own burst; consume it before checking both gates.
+	f.request(f.public, "POST", "/secrets", `{"name":"test-key","value":"fixture-value"}`, nil, 201)
 	for _, path := range []string{"/sandboxes", "/v2/sandboxes", "/v1/create-intents", "/secrets"} {
 		r := httptest.NewRequest("POST", path, nil)
 		r.Header.Set("X-API-KEY", f.key)

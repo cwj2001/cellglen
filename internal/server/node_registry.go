@@ -129,6 +129,9 @@ func validateRegisteredNode(n RegisteredNode) (RegisteredNode, string, error) {
 	if !validNodeRegistryID(n.NodeID) || !validNodeRegistryID(n.Identity) {
 		return RegisteredNode{}, "", fmt.Errorf("%w: invalid node ID or identity", ErrInvalidNodeRegistration)
 	}
+	if n.Identity != n.NodeID {
+		return RegisteredNode{}, "", fmt.Errorf("%w: execution certificate identity must match node ID", ErrInvalidNodeRegistration)
+	}
 	if !registryIncarnationPattern.MatchString(n.Incarnation) || (n.FencedIncarnation != "" && n.FencedIncarnation != n.Incarnation) {
 		return RegisteredNode{}, "", fmt.Errorf("%w: invalid incarnation or fence", ErrInvalidNodeRegistration)
 	}

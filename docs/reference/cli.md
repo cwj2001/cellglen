@@ -96,8 +96,8 @@ Role bundles are unsigned `0600` archives containing CA-signed leaf certs/keys (
 | `template list` | Read observed template catalog (`GET /v1/templates`). |
 | `node list` · `node sandboxes ID` · `node policy get ID` · `node action ACTION_ID` | Inspect nodes, per-node sandboxes, desired policy, or durable CAS policy action (controller-role mTLS). |
 | `node registry` | List [dynamic registry](api.md#dynamic-node-registry) records, including each node's revision, incarnation, labels, and fence. Unlike `node list`, this is not a lease or health report. |
-| `node register ID --address HTTPS_ORIGIN --identity CN --incarnation INC [--label KEY=VALUE]...` | Register the worker's HTTPS origin, certificate common name, and incarnation. Repeat `--label` for additional labels. |
-| `node label ID --revision N --label KEY=VALUE [--label KEY=VALUE]...` | Replace **all** labels. Include any labels you want to keep. |
+| `node register ID --address HTTPS_ORIGIN --identity CN --incarnation INC [--revision N] [--label KEY=VALUE]... [--taint KEY[=VALUE]:EFFECT]...` | The certificate CN must equal `ID`. Use the record revision for replacement. Effects: `NoSchedule`, `PreferNoSchedule`. |
+| `node label ID --revision N (--label KEY=VALUE ... \| --clear)` | Replace **all** labels. Repeat `--label` for each label to keep, or use `--clear` to remove all labels. |
 | `node fence ID --incarnation INC` | Fence only the specified current incarnation. This is not a drain. |
 | `node remove ID --revision N` | Remove the registry entry, not the worker's files or the static `controller.json` configuration. |
 | `node drain ID [--wait [--wait-timeout DURATION]] [--reason TEXT] [--action-id ID] [--incarnation STR --expected-revision N --max-instances N --max-snapshots N] [--receipt NEW_FILE]` | CAS drain (omit all 4 CAS flags to auto-read current revision; `--wait-timeout` requires `--wait`, default `5m`, `50ms`–`24h`; wait failure never undoes drain). |

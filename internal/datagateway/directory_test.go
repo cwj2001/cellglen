@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -178,6 +180,104 @@ func TestSetNodesClientPinsAndEmptyDirectory(t *testing.T) {
 	must(t, g.Close())
 	if err := g.SetNodes(cfg.Nodes); err == nil {
 		t.Fatal("refresh reopened a closed gateway")
+	}
+}
+
+func TestRegistrySetNodesRetainsStaticPinsOnRefreshAndRejection(t *testing.T) {
+	cfg, _, _ := gatewayConfig(t)
+	cfg.NodeRegistry = &NodeRegistryConfig{Enabled: true}
+	cfg.PostgresDSNFile = filepath.Join(t.TempDir(), "not-read-by-gateway.dsn")
+	static := cfg.Nodes[0]
+	g, err := New(cfg)
+	must(t, err)
+	defer g.Close()
+	staticID := nodeSandboxID(t, cfg.ClusterID, static)
+	staticTarget, err := g.resolve(staticID)
+	must(t, err)
+
+	// The gateway owns its pins, even if the caller reuses the input slice.
+	cfg.Nodes[0] = Node{}
+	dynamic := Node{ID: "worker", Incarnation: "worker-inc", Identity: "worker-cert", URL: "https://worker.example"}
+	dynamicID := nodeSandboxID(t, cfg.ClusterID, dynamic)
+	must(t, g.SetNodes([]Node{dynamic}))
+	dynamicTarget, err := g.resolve(dynamicID)
+	must(t, err)
+
+	candidate := Node{ID: "new-worker", Incarnation: "new-inc", Identity: "new-cert", URL: "https://new.example"}
+	candidateID := nodeSandboxID(t, cfg.ClusterID, candidate)
+	for name, change := range map[string]func(*Node){
+		"static ID":       func(n *Node) { n.ID = static.ID },
+		"static identity": func(n *Node) { n.Identity = static.Identity },
+		"static origin":   func(n *Node) { n.URL = "https://127.0.0.1:0001/" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := Node{ID: "conflict", Incarnation: "another-inc", Identity: "another-cert", URL: "https://another.example"}
+			change(&bad)
+			if err := g.SetNodes([]Node{candidate, bad}); err == nil {
+				t.Fatal("accepted a registry snapshot that conflicts with a static pin")
+			}
+			if got, err := g.resolve(dynamicID); err != nil || got != dynamicTarget {
+				t.Fatalf("rejected snapshot displaced the previous dynamic route: %v", err)
+			}
+			if _, err := g.resolve(candidateID); err != nodeagent.ErrNotFound {
+				t.Fatalf("rejected snapshot published a new route: %v", err)
+			}
+		})
+	}
+	must(t, g.SetNodes(nil))
+	if got, err := g.resolve(staticID); err != nil || got != staticTarget {
+		t.Fatalf("empty registry snapshot displaced the static route: %v", err)
+	}
+	if _, err := g.resolve(dynamicID); err != nodeagent.ErrNotFound {
+		t.Fatalf("empty registry snapshot retained a removed route: %v", err)
+	}
+}
+
+func TestRegistryGatewayConfigFieldsAreOffline(t *testing.T) {
+	cfg := Config{
+		Listen: "127.0.0.1:8444", ClusterID: "cluster", GatewayIdentity: "gateway",
+		PostgresDSNFile: filepath.Join(t.TempDir(), "missing.dsn"),
+		NodeRegistry:    &NodeRegistryConfig{Enabled: true},
+	}
+	got, err := NormalizeConfigFields(cfg)
+	if err != nil || got.PostgresSchema != "cellglen" || got.PostgresTLSPolicy != "strict" {
+		t.Fatalf("registry-only config did not normalize without a DSN file: %+v, %v", got, err)
+	}
+	for _, tc := range []struct {
+		want   string
+		change func(*Config)
+	}{
+		{"pinned nodes", func(c *Config) { c.NodeRegistry.Enabled = false }},
+		{"requires postgresDsnFile", func(c *Config) { c.PostgresDSNFile = "" }},
+		{"canonical absolute", func(c *Config) { c.PostgresDSNFile = "relative.dsn" }},
+		{"schema identifier", func(c *Config) { c.PostgresSchema = "Not-A-Schema" }},
+		{"postgresTlsPolicy", func(c *Config) { c.PostgresTLSPolicy = "unknown" }},
+		{"pollIntervalSeconds", func(c *Config) { c.NodeRegistry.PollIntervalSeconds = -1 }},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			bad := cfg
+			registry := *cfg.NodeRegistry
+			bad.NodeRegistry = &registry
+			tc.change(&bad)
+			if _, err := NormalizeConfigFields(bad); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want %q validation error, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestRegistryGatewayWithoutNodesStillValidatesMTLS(t *testing.T) {
+	cfg, _, _ := gatewayConfig(t)
+	cfg.NodeRegistry = &NodeRegistryConfig{Enabled: true}
+	cfg.PostgresDSNFile = filepath.Join(t.TempDir(), "missing.dsn")
+	cfg.Nodes = nil
+	g, err := New(cfg)
+	must(t, err)
+	must(t, g.Close())
+	must(t, os.Remove(cfg.TLS.KeyFile))
+	if g, err := New(cfg); err == nil {
+		g.Close()
+		t.Fatal("registry-only gateway accepted missing mTLS key")
 	}
 }
 

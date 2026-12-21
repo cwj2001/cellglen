@@ -4,14 +4,16 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"github.com/cwj2001/cellglen/internal/core"
-	"github.com/cwj2001/cellglen/internal/guestproxy"
-	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"net"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
 )
 
 // Gateway owns only data transports and a snapshot of the node directory. New
@@ -21,6 +23,7 @@ type Gateway struct {
 	tls           *tls.Config
 	handler       http.Handler
 	clientConfig  nodeagent.DataClientConfig
+	staticPins    []Node
 	directoryMu   sync.Mutex
 	directory     atomic.Pointer[nodeDirectory]
 	revokeTunnels context.CancelFunc
@@ -40,6 +43,15 @@ func New(cfg Config) (*Gateway, error) {
 		clientConfig: nodeagent.DataClientConfig{
 			ClusterID: cfg.ClusterID, GatewayIdentity: cfg.GatewayIdentity, Generation: 1, TLS: cfg.TLS,
 		},
+	}
+	if cfg.NodeRegistry != nil && cfg.NodeRegistry.Enabled {
+		g.staticPins = slices.Clone(cfg.Nodes)
+		if len(initial) == 0 {
+			// An empty directory must not bypass startup validation of mTLS.
+			if _, err := nodeagent.ClientTLS(cfg.TLS, cfg.GatewayIdentity); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if err := g.installNodes(nil, initial); err != nil {
 		return nil, err

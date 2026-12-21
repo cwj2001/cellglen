@@ -4,6 +4,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net/http"
 
 	"github.com/cwj2001/cellglen/internal/core"
@@ -54,22 +55,63 @@ func (s *sandboxGateway) forkStep(w http.ResponseWriter, r *http.Request) {
 		reject(w, http.StatusBadRequest, "invalid step fork request")
 		return
 	}
+	if !s.router.admits(proxy.node) {
+		s.rejectCapacity(w, "no accepting execution node")
+		return
+	}
+
 	var result forkStepResponse
 	var err error
+	status := http.StatusOK
 	if proxy.forkSource != nil {
 		result, err = proxy.forkLocal(r.Context(), body)
+		if err != nil && result.Created > 0 {
+			status, err = http.StatusInternalServerError, nil
+		}
 	} else {
-		err = proxy.call(r.Context(), id.SandboxID, "checkpoints/step/fork", &body, http.StatusOK, &result)
+		status, err = proxy.call(r.Context(), id.SandboxID, "checkpoints/step/fork", &body, http.StatusOK, &result)
 	}
 	if err != nil {
 		rewindReject(w, err)
 		return
 	}
-	if result.SourceSandboxID != id.SandboxID || result.Step != body.Step || len(result.Branches) != body.Count || result.Created < 0 || result.Failed < 0 {
+	partial := status == http.StatusInternalServerError
+	if result.SourceSandboxID != id.SandboxID || len(result.Branches) != body.Count || result.Created < 0 || result.Failed < 0 ||
+		result.Step != body.Step && (!partial || result.Step != "") {
 		rewindReject(w, nodeagent.ErrRewindIdentityMismatch)
 		return
 	}
-	writeJSON(w, http.StatusOK, result)
+
+	// A surviving branch can report a rollback error, but a successfully
+	// rolled-back branch must never expose credentials.
+	live := 0
+	for i := range result.Branches {
+		b := &result.Branches[i]
+		if b.RolledBack || (!partial && b.Error != "") {
+			b.SandboxID, b.AccessToken = "", ""
+			continue
+		}
+		if b.SandboxID == "" && b.AccessToken == "" {
+			continue
+		}
+		if b.SandboxID == "" || b.SandboxID == id.SandboxID || (id.AccessToken != "" && b.AccessToken == id.AccessToken) {
+			rewindReject(w, nodeagent.ErrRewindIdentityMismatch)
+			return
+		}
+		live++
+	}
+	if partial && (live == 0 || live != result.Created) {
+		rewindReject(w, nodeagent.ErrRewindBackendUnavailable)
+		return
+	}
+	if s.eventSink != nil {
+		for _, branch := range result.Branches {
+			if branch.SandboxID != "" {
+				s.sandboxCreated(&core.Instance{ID: branch.SandboxID, Owner: proxy.node.info.Owner, TemplateID: id.TemplateID})
+			}
+		}
+	}
+	writeJSON(w, status, result)
 }
 
 func (p *rewindProxy) forkLocal(ctx context.Context, body forkStepRequest) (forkStepResponse, error) {
@@ -86,7 +128,7 @@ func (p *rewindProxy) forkLocal(ctx context.Context, body forkStepRequest) (fork
 		SourceSandboxID: p.forkSource.ID, StepName: body.Step, Count: body.Count,
 		Concurrency: body.Concurrency, RollbackOnError: body.RollbackOnError, Deterministic: body.Deterministic,
 	})
-	if err != nil {
+	if err != nil && result.Created == 0 {
 		return forkStepResponse{}, err
 	}
 	out := forkStepResponse{
@@ -96,11 +138,22 @@ func (p *rewindProxy) forkLocal(ctx context.Context, body forkStepRequest) (fork
 	for i, br := range result.Branches {
 		b := &out.Branches[i]
 		b.Branch, b.RolledBack = br.Branch, br.RolledBack
-		if br.Err != nil {
-			b.Error = br.Err.Error()
-		} else if !br.RolledBack {
+		if !br.RolledBack {
 			b.SandboxID, b.AccessToken = br.Identity.SandboxID, br.Identity.AccessToken
 		}
+		switch {
+		case br.Err == nil:
+		case b.SandboxID != "":
+			b.Error = "rollback_failed"
+		case errors.Is(br.Err, context.Canceled), errors.Is(br.Err, context.DeadlineExceeded):
+			b.Error = "cancelled"
+		case errors.Is(br.Err, nodeagent.ErrRewindVolumesAttached):
+			b.Error = "rewind_volumes_attached"
+		case errors.Is(br.Err, nodeagent.ErrRewindIdentityMismatch):
+			b.Error = "identity_mismatch"
+		default:
+			b.Error = "spawn_failed"
+		}
 	}
-	return out, nil
+	return out, err
 }

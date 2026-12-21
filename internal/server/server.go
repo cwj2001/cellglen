@@ -104,7 +104,12 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	}
 	s := &Server{sandboxGateway: &sandboxGateway{cfg: cfg, bindings: make(map[string]core.Storage, len(cfg.StorageBindings))}, observeDone: make(chan struct{})}
 	if cfg.WriteGuard != nil {
-		s.writeGuard, err = newControllerWriteGuard(*cfg.WriteGuard)
+		sandboxWrites := *cfg.WriteGuard
+		if sandboxWrites.Mode == "aimd" && sandboxWrites.TargetRTT == 0 {
+			// This slot spans VM startup, not just a metadata transaction.
+			sandboxWrites.TargetRTT = 1500 * time.Millisecond
+		}
+		s.writeGuard, err = newControllerWriteGuard(sandboxWrites)
 		if err == nil {
 			s.metadataGuard, err = newControllerWriteGuard(*cfg.WriteGuard)
 		}
@@ -200,11 +205,11 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
-	create := s.api(s.measure(observability.OpCreate, s.guardWrite(s.writeGuard, s.withCreateIdempotency(s.create))))
+	create := s.sandboxWriteAPI(observability.OpCreate, s.withCreateIdempotency(s.create))
 	mux.HandleFunc("POST /v2/sandboxes", create)
 	mux.HandleFunc("POST /sandboxes", create)
 	s.registerBatchRoute(mux, create)
-	mux.HandleFunc("POST /v1/create-intents", s.api(s.measure(observability.OpCreate, s.guardWrite(s.writeGuard, s.postCreateIntent))))
+	mux.HandleFunc("POST /v1/create-intents", s.sandboxWriteAPI(observability.OpCreate, s.postCreateIntent))
 	mux.HandleFunc("GET /v1/create-intents/{descriptor}", s.api(s.getCreateIntent))
 	mux.HandleFunc("POST /v2/sandboxes/{id}/connect", s.api(s.connect))
 	mux.HandleFunc("POST /v2/sandboxes/{id}/prewarm", s.managementInput(s.prewarm))
@@ -214,7 +219,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /sandboxes/{id}/metrics", s.api(s.e2bMetrics))
 	mux.HandleFunc("POST /sandboxes/{id}/pause", s.api(s.measure(observability.OpHibernate, s.e2bPause)))
 	mux.HandleFunc("POST /sandboxes/{id}/snapshots", s.api(s.e2bCreateSnapshot))
-	mux.HandleFunc("POST /sandboxes/{id}/fork", s.api(s.e2bFork))
+	mux.HandleFunc("POST /sandboxes/{id}/fork", s.sandboxWriteAPI(observability.OpCreate, s.e2bFork))
 	mux.HandleFunc("GET /snapshots", s.api(s.e2bListSnapshots))
 	mux.HandleFunc("GET /v2/templates", s.api(s.e2bTemplates))
 	s.registerTemplateV3Routes(mux)
@@ -232,7 +237,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/sandboxes/{id}/snapshots", s.api(s.capture))
 	mux.HandleFunc("GET /v1/snapshots/{id}", s.api(s.snapshotInfo))
 	mux.HandleFunc("DELETE /v1/snapshots/{id}", s.api(s.deleteSnapshot))
-	mux.HandleFunc("POST /v1/snapshots/{id}/restore", s.api(s.measure(observability.OpRestore, s.restore)))
+	mux.HandleFunc("POST /v1/snapshots/{id}/restore", s.sandboxWriteAPI(observability.OpRestore, s.restore))
 	mux.HandleFunc("POST /v1/sandboxes/{id}/suspend", s.api(s.measure(observability.OpHibernate, s.suspend)))
 	mux.HandleFunc("POST /v1/sandboxes/{id}/resume", s.api(s.measure(observability.OpRestore, s.resume)))
 	s.registerCheckpointRoutes(mux)
@@ -363,6 +368,10 @@ func (s *sandboxGateway) writeAPI(next http.HandlerFunc) http.HandlerFunc {
 	return s.api(s.guardWrite(s.metadataGuard, next))
 }
 
+func (s *sandboxGateway) sandboxWriteAPI(op observability.Operation, next http.HandlerFunc) http.HandlerFunc {
+	return s.api(s.measure(op, s.guardWrite(s.writeGuard, next)))
+}
+
 func (s *sandboxGateway) guardWrite(guard controllerWriteGuard, next http.HandlerFunc) http.HandlerFunc {
 	if guard == nil {
 		return next
@@ -405,13 +414,14 @@ type createRequest struct {
 	Egress           json.RawMessage   `json:"egress"`
 	egress           egress.Request
 	networkRules     map[string][]e2bNetworkRule
-	nodeSelector     *LabelSelector
-	Secure           bool             `json:"secure"`
-	IAM              *json.RawMessage `json:"iam"`
-	MCP              *json.RawMessage `json:"mcp"`
-	AutoPause        *bool            `json:"autoPause"`
-	AutoPauseMemory  bool             `json:"autoPauseMemory"`
-	AutoResume       json.RawMessage  `json:"autoResume"`
+	NodeSelector     *LabelSelector                      `json:"nodeSelector,omitempty"`
+	Deterministic    *nodeagent.DeterministicRolloutSpec `json:"deterministic,omitempty"`
+	Secure           bool                                `json:"secure"`
+	IAM              *json.RawMessage                    `json:"iam"`
+	MCP              *json.RawMessage                    `json:"mcp"`
+	AutoPause        *bool                               `json:"autoPause"`
+	AutoPauseMemory  bool                                `json:"autoPauseMemory"`
+	AutoResume       json.RawMessage                     `json:"autoResume"`
 }
 
 func (r *createRequest) unsupportedOverrides() bool {
@@ -648,7 +658,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 	}
 	var lastErr error
 	var tried [placementCandidates]*executionNode
-	labels, err := s.placementLabels(templateID, request.nodeSelector)
+	labels, err := s.placementLabels(templateID, request.NodeSelector)
 	if err != nil {
 		s.creationError(w, err)
 		return
@@ -673,6 +683,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		tried[attempt] = node
 		observed, ok := s.router.nodeTemplate(node, templateID)
 		if !ok || !matchesPublication(observed, manifest) {
+			s.invalidateManagedTemplate(templateID, manifest)
 			complete()
 			continue
 		}
@@ -686,6 +697,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		command.StorageBindingID = bindingID
 		command.StorageMode = storageMode
 		command.Volumes = request.Volumes
+		command.Deterministic = request.Deterministic
 		command.Metadata, command.EnvVars = request.Metadata, request.EnvVars
 		if len(request.TCPPorts) != 0 {
 			command.Metadata = tcpMetadata(request.Metadata, command.ID, request.TCPPorts)
@@ -862,6 +874,10 @@ func (s *sandboxGateway) restore(w http.ResponseWriter, r *http.Request) {
 	node, err := s.router.resolve(r.PathValue("id"))
 	if err != nil {
 		s.instanceError(w, err)
+		return
+	}
+	if !s.router.admits(node) {
+		s.rejectCapacity(w, "no accepting execution node")
 		return
 	}
 	command, err := s.requestFor(node, seconds)

@@ -144,6 +144,44 @@ func TestSchedulingAIMDWriteFeedback(t *testing.T) {
 	}
 }
 
+func TestAIMDPlacementRefusals(t *testing.T) {
+	s, _ := keyedCreateServer(t)
+	g := newTestAIMDWriteGuard(t, AIMDWriteGuardConfig{})
+	before := g.Snapshot().CWND
+	for _, err := range []error{ErrNoMatchingLabelNode, &nodeagent.Error{Code: "node_capacity", Cleaned: true}} {
+		w := httptest.NewRecorder()
+		g.WrapWriteHandler(func(w http.ResponseWriter, _ *http.Request) {
+			s.creationError(w, err)
+		})(w, httptest.NewRequest("POST", "/sandboxes", nil))
+		if w.Code != 503 || g.Snapshot().CWND != before {
+			t.Fatalf("placement error %v affected write admission: status=%d window=%v", err, w.Code, g.Snapshot().CWND)
+		}
+	}
+}
+
+func TestControllerAIMDLatencyBudgets(t *testing.T) {
+	cfg := registryControllerConfig(t, newControllerCA(t))
+	cfg.WriteGuard = &WriteGuardConfig{Mode: "aimd"}
+	s, err := New(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	creates := s.writeGuard.(aimdAdmission).AIMDWriteGuard
+	metadata := s.metadataGuard.(aimdAdmission).AIMDWriteGuard
+	for _, rtt := range []time.Duration{150, 300} {
+		acquireAIMDWrite(t, creates)(rtt*time.Millisecond, nil)
+	}
+	acquireAIMDWrite(t, metadata)(30*time.Millisecond, nil)
+	if creates.Snapshot().Decreases != 0 || metadata.Snapshot().Decreases != 1 {
+		t.Fatal("VM restores and PG writes should not share the same latency objective")
+	}
+	acquireAIMDWrite(t, creates)(2*time.Second, nil)
+	if creates.Snapshot().Decreases != 1 {
+		t.Fatal("slow sandbox restore did not back off")
+	}
+}
+
 func TestConfiguredAIMDAndNodeTaints(t *testing.T) {
 	f := newControllerHTTPFixtureConfigured(t, nil, 1, 1, func(cfg *Config) {
 		cfg.WriteGuard = &WriteGuardConfig{Mode: "aimd", MinLimit: 2, MaxLimit: 2}
@@ -231,6 +269,78 @@ func TestHeartbeatConditionPlacement(t *testing.T) {
 			heartbeat(pressure, 200)
 			heartbeat(`[{"type":"MemoryPressure","status":"False"}]`, 200)
 			f.create(201)
+		})
+	}
+}
+
+func TestPolledConditionsRespectObservationOrder(t *testing.T) {
+	d, nodes := capacityTestRouter(t, 1)
+	n := nodes[0]
+	info := n.service.(*capacityTestService).info
+	pressure := nodeagent.NodeConditionReport{Type: "MemoryPressure", Status: "True"}
+	info.Conditions = []nodeagent.NodeConditionReport{pressure}
+	if d.refreshAdmission(n, info) || d.readiness().Admitting {
+		t.Fatal("admission probe ignored memory pressure")
+	}
+	info.Conditions[0].Status = "False"
+	if d.admits(n) {
+		t.Fatal("router retained caller-owned condition storage")
+	}
+	start, _ := d.beginObservation(n)
+	if !d.recordObservation(n, info, d.cluster, start) || !d.readiness().Admitting {
+		t.Fatal("recovery did not reopen admission")
+	}
+	start, _ = d.beginObservation(n)
+	if err := d.observe(info.Heartbeat, NodeCondition{Type: NodeConditionKVMUnavailable, Status: ConditionTrue}); err != nil {
+		t.Fatal(err)
+	}
+	if !d.recordObservation(n, info, d.cluster, start) || d.admits(n) {
+		t.Fatal("late poll erased a newer heartbeat")
+	}
+	info.Conditions = nil
+	start, _ = d.beginObservation(n)
+	if !d.recordObservation(n, info, d.cluster, start) || !d.admits(n) {
+		t.Fatal("empty condition report did not clear pressure")
+	}
+	info.Conditions = []nodeagent.NodeConditionReport{pressure, pressure}
+	start, _ = d.beginObservation(n)
+	if d.recordObservation(n, info, d.cluster, start) || !d.admits(n) {
+		t.Fatal("invalid condition report changed admission")
+	}
+	info.Conditions = info.Conditions[:1]
+	start, _ = d.beginObservation(n)
+	if !d.recordObservation(n, info, d.cluster, start) || d.admits(n) {
+		t.Fatal("accepted poll did not apply memory pressure")
+	}
+}
+
+func TestTargetedAdmissionBlockers(t *testing.T) {
+	for _, block := range []string{"condition", "taint", "fence", "drain"} {
+		t.Run(block, func(t *testing.T) {
+			d, nodes := capacityTestRouter(t, 1)
+			n := nodes[0]
+			switch block {
+			case "condition":
+				capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) {
+					info.Conditions = []nodeagent.NodeConditionReport{{Type: "KVMUnavailable", Status: "Unknown"}}
+				})
+			case "taint":
+				d.setNodeTaints(map[string][]NodeTaint{n.config.ID: {{Key: "pool", Effect: TaintEffectNoSchedule}}})
+			case "fence":
+				n.registryFencedAt = time.Now()
+			case "drain":
+				n.draining = true
+			}
+			s := &Server{sandboxGateway: &sandboxGateway{router: d, cfg: Config{NodeFailover: &NodeFailoverConfig{}, MaxTimeoutSeconds: 60}}}
+			cmd := nodeagent.CreateRequest{TemplateID: "test", StorageMode: "none", TimeoutSeconds: 30}
+			if _, status, _ := s.createIntentAdmission(t.Context(), n.info.Owner, cmd); status == 0 {
+				t.Fatal("fresh create intent bypassed admission")
+			}
+			a := &serverFailover{Server: s}
+			health, err := a.ObserveNodes(t.Context())
+			if err != nil || len(health) != 1 || health[0].AvailableSlots != 0 {
+				t.Fatalf("blocked owner offered failover capacity: %+v, %v", health, err)
+			}
 		})
 	}
 }

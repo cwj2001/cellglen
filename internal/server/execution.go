@@ -129,6 +129,10 @@ func (d *executionRouter) install(n *executionNode) error {
 	// This envelope changes with policy application; it is not an original wire
 	// reply. Keep versioned placement only in its separately validated authority.
 	n.info.Placement = nil
+	if n.capabilityObserved {
+		n.setInfoConditions(n.info.Conditions)
+		n.info.Conditions = nil
+	}
 	d.updateEligible(n)
 	if old != n && d.onInstall != nil {
 		d.onInstall(n)
@@ -282,8 +286,7 @@ func (d *executionRouter) nodeDefaultCheckpointTemplate(n *executionNode) (strin
 func (d *executionRouter) updateEligible(n *executionNode) {
 	// Capacity is an advisory observation, not durable policy. Keep a fresh,
 	// non-cordoned owner selectable after its last advertised slot was full.
-	eligible := !n.draining && !n.policyUnknown && n.policyCustodyMatches(&n.info) && !n.seen.IsZero() && time.Since(n.seen) < d.lease &&
-		n.info.PolicyVersion == n.policyVersion && n.hasAnyTemplate() && conditionsAllowScheduling(n)
+	eligible := n.schedulingReady() && !n.seen.IsZero() && time.Since(n.seen) < d.lease && n.hasAnyTemplate()
 	if eligible && n.slot < 0 {
 		n.slot = len(d.eligible)
 		d.eligible = append(d.eligible, n)
@@ -513,7 +516,8 @@ func (d *executionRouter) refreshAdmission(n *executionNode, info nodeagent.Node
 func (d *executionRouter) refreshAdmissionObserved(n *executionNode, info nodeagent.NodeInfo, start nodeObservationState) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if start.generation != n.observationGeneration || d.byID[n.config.ID] != n {
+	if start.generation != n.observationGeneration || d.byID[n.config.ID] != n ||
+		n.seen != start.seen || n.capabilityObserved != start.capabilityObserved {
 		return false
 	}
 	d.updateEligible(n)
@@ -548,6 +552,7 @@ func (d *executionRouter) refreshAdmissionObserved(n *executionNode, info nodeag
 	n.capabilityObserved = true
 	h.ReadyTemplates = slices.Clone(h.ReadyTemplates)
 	n.heartbeat = h
+	n.setInfoConditions(info.Conditions)
 	n.seen = time.Now()
 	d.updateEligible(n)
 	return n.slot >= 0 && h.Accepting
@@ -594,6 +599,7 @@ func (d *executionRouter) recordObservation(n *executionNode, info nodeagent.Nod
 			h := info.Heartbeat
 			h.ReadyTemplates = slices.Clone(h.ReadyTemplates)
 			n.heartbeat = h
+			n.setInfoConditions(info.Conditions)
 			n.seen = time.Now()
 		} else if catalogChanged {
 			// Preserve newer coarse admission evidence while replacing the ID
@@ -638,6 +644,19 @@ func (d *executionRouter) snapshotNodes(staticOnly bool) []*executionNode {
 	sort.Slice(out, func(i, j int) bool { return out[i].config.ID < out[j].config.ID })
 	return out
 }
+
+// ValidatePlacementInfo checked the complete report. Like a pushed heartbeat,
+// a newer Info replaces the previous report, including when all signals clear.
+func (n *executionNode) setInfoConditions(reports []nodeagent.NodeConditionReport) {
+	n.conditions = slices.Grow(n.conditions[:0], len(reports))
+	for _, c := range reports {
+		n.conditions = append(n.conditions, NodeCondition{
+			Type: NodeConditionType(c.Type), Status: ConditionStatus(c.Status),
+			Reason: c.Reason, Message: c.Message, LastTransitionTime: c.LastTransitionTime,
+		})
+	}
+}
+
 func (d *executionRouter) observe(h core.NodeHeartbeat, conditions ...NodeCondition) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -950,9 +969,7 @@ func (d *executionRouter) readiness() readinessStatus {
 		}
 		if !n.policyDirectoryInvalid && !n.seen.IsZero() && now.Sub(n.seen) < d.lease {
 			fresh++
-			if !n.draining && !n.policyUnknown &&
-				n.policyCustodyMatches(&n.info) &&
-				n.info.PolicyVersion == n.policyVersion && n.hasAnyTemplate() && conditionsAllowScheduling(n) {
+			if n.schedulingReady() && n.hasAnyTemplate() {
 				eligible++
 			}
 		}

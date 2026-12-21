@@ -110,6 +110,7 @@ func (s *sandboxGateway) postgresKeyedCreate(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if err != nil {
+		recordWriteError(w, err)
 		reject(w, http.StatusServiceUnavailable, "creation idempotency unavailable")
 		return
 	}
@@ -118,6 +119,7 @@ func (s *sandboxGateway) postgresKeyedCreate(w http.ResponseWriter, r *http.Requ
 		req.Body = io.NopCloser(bytes.NewReader(raw))
 		e.capture(req, next)
 		if err := s.idempotency.finishPostgres(ctx, e, token); err != nil {
+			recordWriteError(w, err)
 			if e.status != http.StatusCreated {
 				reject(w, http.StatusServiceUnavailable, "creation result unavailable")
 				return

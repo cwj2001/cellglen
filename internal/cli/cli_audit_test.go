@@ -65,7 +65,7 @@ func TestCLIInvalidArgumentsReturnActionableHintsBeforeProfileLoad(t *testing.T)
 		{"node-action-missing-id", []string{"node", "action"}, 2, "usage: cellglen node action ACTION_ID"},
 		{"registry-extra-arg", []string{"node", "registry", "extra"}, 2, "usage: cellglen node registry"},
 		{"register-missing-fields", []string{"node", "register", "n1"}, 2, "--address"},
-		{"register-http", []string{"node", "register", "n1", "--identity", "w1", "--address", "http://n1", "--incarnation", "i1"}, 2, "HTTPS"},
+		{"register-http", []string{"node", "register", "n1", "--identity", "n1", "--address", "http://n1", "--incarnation", "i1"}, 2, "HTTPS"},
 		{"register-invalid-id", []string{"node", "register", "../bad"}, 2, "usage: cellglen node register"},
 		{"remove-missing-revision", []string{"node", "remove", "n1"}, 2, "--revision"},
 		{"remove-revision-overflow", []string{"node", "remove", "n1", "--revision", "9223372036854775808"}, 2, "--revision"},

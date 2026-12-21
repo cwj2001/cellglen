@@ -97,7 +97,7 @@ cellglen config check \
 | `worker` | Required | Worker profile described below. CPU/RAM/disk and operation-timeout metadata are checked in both modes; local mode also opens the native files and runtime home. |
 | `nodeResources` | Required for local execution | Local resource pool. Remote execution nodes manage their own pools. |
 | `apiKeySha256` | Required | SHA-256 hex digest that decodes to 32 bytes. Clients send the original key in a single `X-API-KEY` header, never the digest. |
-| `previousApiKeySha256` | Omitted | Optional SHA-256 hex digest of the previous management key during rotation. Both keys are accepted while this field is set. Remove the digest and reload every controller after clients switch keys. |
+| `previousApiKeySha256` | Omitted | Optional SHA-256 hex digest of the previous management key during rotation. Both keys are accepted while this field is set. Remove the digest and restart each controller after clients switch keys. |
 | `storageBindings` | May be empty | Catalog of unique logical IDs and trusted storage definitions. |
 | `defaultStorageBindingID` | Empty allowed | Default binding for ordinary SDK create. Mutually exclusive with `defaultStorageMode: "none"`. If nonempty, it must identify a configured binding. |
 | `defaultStorageMode` | Omitted (`""`) or `"none"` | Used when create omits both storage selectors. Mutually exclusive with `defaultStorageBindingID`. `cellglen init` and `cellglen cluster init` emit `"none"`. If neither default is configured, requests must select a binding or explicitly set `storageMode: "none"`. |
@@ -107,7 +107,9 @@ cellglen config check \
 | `clusterId` | Required for remote mode | Stable cluster identity. Local mode reuses the stored ID or creates and persists one when omitted. Do not change it to bypass ownership checks. |
 | `controllerIdentity` | Required with TLS / remote nodes | Controller identity matching its certificate common name, distinct from node identities. |
 | `tls` | Required for remote mode and HTTPS serving | `certFile`, `keyFile`, `caFile`; see the shared role TLS rules below. |
-| `nodes` | Empty selects local mode | Configured remote workers. Each worker owns its template catalog and advertises ready templates in heartbeats; placement selects eligible workers holding the requested template (`404` if none holds it, `503` if unobserved or full). Replacing an existing node requires proof from the old owner. |
+| `nodes` | Empty selects local mode unless the registry is enabled | Configured remote workers. Each worker owns its template catalog and advertises ready templates in heartbeats; placement selects eligible workers holding the requested template (`404` if none holds it, `503` if unobserved or full). Replacing an existing node requires proof from the old owner. |
+| `nodeRegistry` | Disabled | Set `{"enabled":true,"pollIntervalSeconds":2}` to add [registered endpoints](api.md#dynamic-node-registry) alongside static workers. Requires TLS, `controllerIdentity` and `clusterId`. Without PostgreSQL, a registry-only controller uses an in-memory directory that other processes cannot share. |
+| `writeGuard` | Disabled | `{"mode":"aimd"}` adapts separate limits for sandbox creation (including forks and restores) and metadata writes. Default latency targets are `1500ms` and `25ms` respectively. A positive `targetRTT` in nanoseconds overrides both. Batch creates leave capacity for interactive requests. |
 | `nodeLeaseSeconds` | `15` when zero | `3..300`. Freshness window for placement observations (separate from sandbox expiry and execution ownership). |
 | `placementProfile` | Omitted or empty | Optional `capacity-v1` filters execution nodes for fit before ranking up to four candidates. Supports up to `64` storage bindings and `16` declared `httpPorts` per node (fails closed on stale/unsupported evidence; upgrade controllers before enabling across nodes). |
 
@@ -165,7 +167,7 @@ The controller learns and pins the incarnation of an initialized node; you do no
 | `maxInstances` | `floor((portMax-portMin+1)/(1+len(httpPorts)))` when zero | The automatic limit must allow at least one sandbox. An explicit positive limit overrides this legacy default and can exceed the port range. Size it for the available VM slots and physical resources. |
 | `maxSnapshots` | Effective `maxInstances` when zero | Positive snapshot count limit; budget disk space separately. |
 | `autoPauseRetentionSeconds` | `2592000` (30 days) when zero | Retention window in seconds for `autoPause` sandboxes after automatic hibernation/pause at lease expiry (`>= 0`). |
-| `maxConcurrentGuestRequests` | `64` when omitted or zero | Shared node-to-guest HTTP request allowance across all sandboxes, gateways and HTTP/2 streams. Each sandbox gets one eighth of the limit (rounded down, minimum `4`, maximum `16`, never above the node limit). The default allows `8` per sandbox. Negative values are invalid. |
+| `maxConcurrentGuestRequests` | `64` when omitted or zero | Shared node-to-guest HTTP request allowance across all sandboxes, gateways and HTTP/2 streams. The v0.5.0 forwarding budget per sandbox is `limit/4` rounded down, minimum `4`, never above the node limit. The default allows `16` per sandbox; `128` allows `32`. There is no fixed `16` cap. Negative values are invalid. |
 
 - **Guest ports**: Firecracker nodes reach `envd` and declared application ports through each sandbox's private network peer. New sandboxes need no host port reservations. Pre-upgrade reservations remain assigned until cleanup. Restore uses the captured guest port set (legacy captures remain `envd`-only; see [application HTTP](../guides/application-http.md) and [checkpoints](../guides/checkpoints.md)).
 - **Forwarding cap**: excess calls receive `503` before guest contact (no queueing or implicit replay); note that the guest application itself can return `503` after handling a request. Slots stay held until the upstream response body closes (including duplex streams); restarting the node resets the transient count without altering VM lifetimes ([forwarding budget](../guides/application-http.md#error-codes-forwarding-budget-and-stream-revocation)).
@@ -410,13 +412,16 @@ Firecracker checkpoints store either self-contained `manifest v1` (`FCSPRS2`) sp
 | `clusterId` | Required bounded cluster identifier matching the nodes and controller. |
 | `gatewayIdentity` | Required distinct bounded data-role identity. Must match the private client certificate and appear in node `dataGatewayIdentities`. |
 | `tls.certFile`, `tls.keyFile`, `tls.caFile` | Private upstream role mTLS, configured separately from `publicTls`. A public listener certificate does not grant a control role. |
-| `nodes` | Required nonempty fixed owner directory. Node IDs, node role identities and normalized origins must not be duplicated. |
+| `nodes` | Static owner pins. At least one is required unless `nodeRegistry.enabled` is true. Node IDs, role identities, normalized origins and route tags must be unique across both directories. |
+| `nodeRegistry` | Disabled by default. Set `{"enabled":true,"pollIntervalSeconds":2}` to watch the controller's PostgreSQL registry. Omitted or zero interval means `2` seconds. |
+| `postgresDsnFile` | Required with the registry. Absolute path to a private DSN file for the same database as the controller. Static-only gateways need no database access. |
+| `postgresSchema`, `postgresTlsPolicy` | Schema (default `cellglen`) and TLS policy (default `strict`), as for the controller. Set only with `postgresDsnFile`. |
 | `nodes[].id` | Stable node ID. |
 | `nodes[].incarnation` | Actual persisted node incarnation. Do not copy an example value or infer it from sandbox metadata. |
 | `nodes[].identity` | Expected common name of the node's role certificate, distinct from the gateway role. |
 | `nodes[].url` | Pinned HTTPS node origin without credentials, query, fragment or non-root path. SDK requests cannot supply this address. |
 
-The gateway configuration has no management API key, PostgreSQL, worker or dataset fields. Startup validates local inputs, TLS and directory consistency without probing upstream nodes. Public `GET /healthz` returns `204` when the listener answers; it does not check guest access, authorization or capacity.
+The gateway has no management API key, worker or dataset fields. Startup validates TLS and the directory without probing upstream nodes. Registry mode requires a successful initial read. Later refreshes preserve static pins and replace the dynamic set atomically; a conflict or failed read leaves the last valid directory in service. The coordinated `config check --gateway` still checks the static worker inventory. Public `GET /healthz` returns `204` when the listener answers; it does not check guest access, authorization or capacity.
 
 ## Request options vs. server configuration
 

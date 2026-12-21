@@ -55,6 +55,29 @@ func TestControllerFailoverLifecycle(t *testing.T) {
 	cluster.requireLeasesFree(t)
 }
 
+func TestFailoverFreshRegistryFenceTripsPartitionBreaker(t *testing.T) {
+	d, nodes := capacityTestRouter(t, 1)
+	n := nodes[0]
+	n.registryFencedAt = time.Now().Add(-time.Hour)
+	a := &serverFailover{Server: &Server{sandboxGateway: &sandboxGateway{router: d, cfg: Config{NodeFailover: &NodeFailoverConfig{}}}}}
+	health, err := a.ObserveNodes(t.Context())
+	if err != nil || len(health) != 1 || !health[0].Healthy || !health[0].Fenced || health[0].Draining || health[0].AvailableSlots != 0 {
+		t.Fatalf("fresh fence: %+v, %v", health, err)
+	}
+	f := newFailoverTestCluster(1)
+	f.nodes = append(f.nodes, health[0])
+	c := newTestFailoverController(t, f.config("ctrl"))
+	reconcileFailover(t, c)
+	if f.listings != 0 || c.Metrics().Snapshot().NodesDetectedDead != 1 {
+		t.Fatal("fresh fence did not trip breaker or became a relocation source before lease expiry")
+	}
+	f.nodes[2].Fenced, f.nodes[2].FencedAt = false, time.Time{}
+	reconcileFailover(t, c)
+	if len(f.restores) != 1 {
+		t.Fatal("relocation stayed blocked after partition cleared")
+	}
+}
+
 func TestFailoverFencedCheckpointReplay(t *testing.T) {
 	ctx := t.Context()
 	store, err := checkpointstore.Open(checkpointtest.New(t).Config)

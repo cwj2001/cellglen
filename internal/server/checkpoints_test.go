@@ -291,6 +291,38 @@ func TestCheckpointRestorePublicationAndPinnedReplay(t *testing.T) {
 	}
 }
 
+func TestExplicitCheckpointAdmissionAndReplay(t *testing.T) {
+	d := newExecutionRouter(time.Minute)
+	target := &checkpointHTTPAuthority{accepted: make(map[string]checkpointHTTPAccepted), lostRestoreACK: true}
+	n := checkpointHTTPNode("receiver", target)
+	if err := d.install(n); err != nil {
+		t.Fatal(err)
+	}
+	srv := checkpointHTTPServer(t, d, 90)
+	const path = "/v1/checkpoints/cp/restore"
+	body := []byte(`{"manifestSHA256":"` + strings.Repeat("b", 64) + `","nodeID":"receiver"}`)
+	status, saved := checkpointHTTPRequest(t, srv, "POST", path, body)
+	if status != 202 {
+		t.Fatalf("expected lost ACK: %d %s", status, saved)
+	}
+	setSchedulingTestTaints(d, map[string][]NodeTaint{"receiver": {{Key: "pool", Effect: TaintEffectNoSchedule}}})
+	if status, _ := checkpointHTTPRequest(t, srv, "POST", path, body); status != 503 {
+		t.Fatalf("new explicit restore bypassed taint: %d", status)
+	}
+	if status, data := checkpointHTTPRequest(t, srv, "POST", path, saved); status != 201 {
+		t.Fatalf("accepted restore did not replay: %d %s", status, data)
+	}
+	var unaccepted checkpointRestoreRequest
+	if err := json.Unmarshal(saved, &unaccepted); err != nil {
+		t.Fatal(err)
+	}
+	unaccepted.OperationID = "different"
+	other, _ := json.Marshal(unaccepted)
+	if status, _ := checkpointHTTPRequest(t, srv, "POST", path, other); status != 503 || target.creates != 1 {
+		t.Fatalf("saved route authorized new work: status=%d creates=%d", status, target.creates)
+	}
+}
+
 func TestSharedRestoreHTTPUnknownDescriptorReplaysSameReceiverSIDAfterControllerRestart(t *testing.T) {
 	for _, tc := range []struct {
 		name            string

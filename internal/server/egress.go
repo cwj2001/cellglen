@@ -23,39 +23,27 @@ func decodeEgressFields(fields map[string]json.RawMessage) (egress.Request, erro
 }
 
 func (r *createRequest) UnmarshalJSON(data []byte) error {
-	fields, err := createIntentObject(data, "templateID", "storageBindingID", "storageMode", "volumeMounts", "volumes", "tcpPorts", "metadata", "envVars", "timeout", "allow_internet_access", "network", "egress", "secure", "iam", "mcp", "autoPause", "autoPauseMemory", "autoResume", "nodeSelector", "tolerations")
+	fields, err := createIntentObject(data, "templateID", "storageBindingID", "storageMode", "volumeMounts", "volumes", "tcpPorts", "metadata", "envVars", "timeout", "allow_internet_access", "network", "egress", "secure", "iam", "mcp", "autoPause", "autoPauseMemory", "autoResume", "nodeSelector", "tolerations", "deterministic")
 	if err != nil {
 		return err
 	}
 	type value createRequest
 	var decoded value
-	if err := json.Unmarshal(data, &decoded); err != nil {
+	// Never turn a misspelled constraint or rollout option into a default.
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&decoded); err != nil {
 		return err
 	}
-	if raw, ok := fields["tolerations"]; ok {
-		decoder := json.NewDecoder(bytes.NewReader(raw))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&decoded.Tolerations); err != nil {
-			return err
-		}
-		if err := ValidateTolerations(decoded.Tolerations); err != nil {
-			return err
-		}
+	if err := ValidateTolerations(decoded.Tolerations); err != nil {
+		return err
 	}
-	if raw, ok := fields["nodeSelector"]; ok {
-		// Never turn a misspelled hard constraint into unrestricted placement.
-		decoder := json.NewDecoder(bytes.NewReader(raw))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&decoded.nodeSelector); err != nil {
+	if decoded.NodeSelector != nil {
+		if err := ValidateLabelSelector(*decoded.NodeSelector); err != nil {
 			return err
 		}
-		if decoded.nodeSelector != nil {
-			if err := ValidateLabelSelector(*decoded.nodeSelector); err != nil {
-				return err
-			}
-			if decoded.nodeSelector.IsEmpty() {
-				decoded.nodeSelector = nil
-			}
+		if decoded.NodeSelector.IsEmpty() {
+			decoded.NodeSelector = nil
 		}
 	}
 	decoded.TCPPorts, err = guestproxy.NormalizeTCPPorts(decoded.TCPPorts)

@@ -434,6 +434,10 @@ func (s *sandboxGateway) createIntentAdmission(ctx context.Context, owner core.E
 	if n.info.PolicyVersion != n.policyVersion {
 		return "", http.StatusServiceUnavailable, "policy_unavailable"
 	}
+	if !s.router.allowsScheduling(n, nil) {
+		s.recordCapacityRejection()
+		return "", http.StatusTooManyRequests, "node_capacity"
+	}
 	tpl, ok := n.templateFor(command.TemplateID)
 	if !ok || !matchesPublication(tpl, manifest) {
 		if !n.capabilityObserved {

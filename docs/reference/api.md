@@ -27,7 +27,8 @@ Public management routes require **exactly one** nonempty header:
 X-API-KEY: <raw management API key>
 ```
 
-- **Key verification**: matches `apiKeySha256` or optional `previousApiKeySha256` during rotation (previous key stays valid until removed and every controller reloads). Missing, duplicate, or invalid keys return `401` (`{"code":401,"message":"invalid API key"}`); cookies and Bearer tokens are not used.
+- **Key verification**: matches `apiKeySha256` or optional `previousApiKeySha256` during rotation (the previous key stays valid until its digest is removed and each controller restarts). Missing, duplicate, or invalid keys return `401` (`{"code":401,"message":"invalid API key"}`); cookies and Bearer tokens are not used.
+- **v0.5.0 scope**: `CertReloader` and `APIKeySet` are staged helpers, not automatic daemon certificate or key reload. The Firecracker `v1.19+` `SharedMemfd` helper is also staged; no API option enables that backend.
 - **Bodies & responses**: send `Content-Type: application/json` with a single strict JSON object (`<= 64 KiB` unless noted, bounded by `managementBodyTimeoutSeconds`; empty body allowed on routes like pause/connect). JSON replies include `Cache-Control: no-store`; `204` has no body.
 - **Handle tokens as secrets**: create, connect, restore, and resume replies include `envdAccessToken`. Batch creates and step forks use `accessToken` in individual results.
 
@@ -103,6 +104,7 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 - **`storageMode` / `storageBindingID`**: `"none"` (no binding ID), `"binding"` + `storageBindingID`, or omit both to select `defaultStorageBindingID` if configured, else `"none"` if `defaultStorageMode: "none"` (emitted by `cellglen init` and `cellglen cluster init`), else `400`.
 - **`volumeMounts`**: alternative to `storageMode` and `storageBindingID`. A nonempty array must contain one `{"name":"<binding ID>","path":"/dataset"}` entry selecting a configured read-only dataset binding.
 - **`timeout`**: integer seconds (`1..maxTimeoutSeconds`, hard ceiling `86400`); omission uses `defaultTimeoutSeconds`.
+- **`deterministic`**: optional `{"seed":1,"fixedClockUnix":0}`. The node supplies `CELLGLEN_ROLLOUT_SEED` and `CELLGLEN_FIXED_CLOCK_UNIX` to the workload and records both values in sandbox metadata. Unknown options return `400`.
 - **`tolerations`**: optional array of up to 32 rules, for example `[{"key":"pool","value":"gpu","effect":"NoSchedule"}]`. A node must match a toleration for every `NoSchedule` taint. `PreferNoSchedule` lowers preference instead. The default operator is `Equal`; `Exists` matches any value and requires the value to be omitted or empty. Tolerations do not override unhealthy node conditions.
 - **`metadata` / `envVars`**: up to `64` entries each; keys `1..128` bytes (`envVars` keys match `[A-Za-z_][A-Za-z0-9_]{0,127}`), values up to `4096` bytes without NUL.
 - **`autoPause`**: optional boolean (`false` by default). When `true`, lease expiry automatically hibernates the sandbox (falling back to resident `paused` if `maxSnapshots` is full) for `autoPauseRetentionSeconds` (default 30 days) instead of deleting it, and incoming authenticated data-plane traffic wakes it via a `singleflight`-coalesced same-identity resume.
@@ -203,7 +205,7 @@ Named step checkpoints roll a running sandbox back in place. Rewind keeps the sa
 
 - `step` and `count` (`1..64`) are required. Omit `concurrency` or use `0` for the default of `8`, capped at `count`. Negative concurrency returns `400`. Omit `deterministic` for ordinary rollouts; when supplied, branch `i` uses `seed + i` and the shared Unix clock value in seconds.
 - The result is `{sourceSandboxID, step, artifactRef, created, failed, branches}`. Entries are ordered by zero-based `branch` and can include `sandboxID`, `accessToken`, `error`, and `rolledBack`.
-- By default, successful branches survive another branch's failure. `rollbackOnError: true` requests cleanup after a failure. A reported rollback returns `409` (`step fork rolled back`). In a `200` result, `rolledBack: true` means the branch was destroyed, and `created` counts branches still live. An embedded node without step-fork support returns `503`.
+- By default, successful branches survive another branch's failure. With `rollbackOnError: true`, complete rollback returns `409` (`step fork rolled back`). If cleanup leaves live branches, the controller returns `500` with the result above when the node reports survivors. Check `branches` and retain the surviving IDs and credentials before retrying. `rolledBack: true` means the branch was destroyed; `created` counts only live branches. An embedded node without step-fork support returns `503`.
 
 ### Batch sandbox operations
 
@@ -346,7 +348,7 @@ All diagnostic routes require `X-API-KEY` and are strictly read-only (never reco
 
 | GET Path | Query | Response |
 | --- | --- | --- |
-| `/v1/diagnostics/red/metrics` | None | Prometheus text (`0.0.4`): operation rate, errors, and duration (RED), admission rejections, and resource metrics |
+| `/v1/diagnostics/red/metrics` | None | Prometheus text (`0.0.4`): controller operation rate, errors, duration and admission rejections. Resource and cache series come only from the embedded node; missing data is not a zero measurement. |
 | `/v1/diagnostics/nodes/{nodeID}` | None | Node summary, availability, `admissionReasonCode`, capacity |
 | `/v1/diagnostics/nodes/{nodeID}/metrics` | None (body rejected `400`) | Bounded Prometheus text gauges (`text/plain; version=0.0.4`, `<=64 KiB`) |
 | `/v1/diagnostics/nodes/{nodeID}/operations` | `limit` (`1..100`, default `25`), `cursor` | Paginated node operation records |
@@ -431,7 +433,7 @@ Node heartbeats can include `conditions`, for example `[{"type":"MemoryPressure"
 
 ### Dynamic node registry
 
-These routes require **controller-role mTLS**. Workers cannot register themselves. With the dynamic directory enabled, controllers and data gateways refresh after changes without a restart. Registration describes an endpoint, not a heartbeat or proof of readiness.
+These routes require **controller-role mTLS**. Workers cannot register themselves. Controllers and [standalone gateways](configuration.md#standalone-data-gateway-datagateway-config) watching the same PostgreSQL registry refresh without a restart. Registration describes an endpoint, not a heartbeat or proof of readiness. `identity` must match `nodeId`. Fencing an incarnation blocks new placement independently of operator drain state; neither action removes the route to existing sandboxes.
 
 | Method & Path | Request | Success |
 | --- | --- | --- |

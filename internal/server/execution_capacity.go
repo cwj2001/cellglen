@@ -116,7 +116,7 @@ func (d *executionRouter) sampleCapacity(r *capacityRequest) {
 					continue
 				}
 			} else {
-				if n.draining || n.policyUnknown || !r.labels.allows(n) || !d.allowsScheduling(n, r.tolerations) {
+				if !r.labels.allows(n) || !d.allowsScheduling(n, r.tolerations) {
 					continue
 				}
 				if r.templateID != "" && n.capabilityObserved {
@@ -203,7 +203,7 @@ func (r capacityRank) rankPressure() uint64 {
 }
 
 func (d *executionRouter) capacityDemand(n *executionNode, r *capacityRequest, now time.Time) (selectionDemand, bool) {
-	if d.byID[n.config.ID] != n || n.draining || n.policyUnknown || !n.policyCustodyMatches(&n.info) || n.info.PolicyVersion != n.policyVersion || n.seen.IsZero() || now.Sub(n.seen) >= d.lease || slices.Contains(r.tried[:r.triedCount], n) {
+	if d.byID[n.config.ID] != n || n.seen.IsZero() || now.Sub(n.seen) >= d.lease || slices.Contains(r.tried[:r.triedCount], n) {
 		return selectionDemand{}, false
 	}
 	if !r.labels.allows(n) || !d.allowsScheduling(n, r.tolerations) {

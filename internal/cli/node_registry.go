@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"math"
@@ -14,11 +15,17 @@ import (
 	"github.com/cwj2001/cellglen/internal/server"
 )
 
+const nodeRegisterUsage = "node register ID --address HTTPS_ORIGIN --identity CN --incarnation INC [--revision N] [--label KEY=VALUE]... [--taint KEY[=VALUE]:EFFECT]..."
+
 const nodeRegistryHelp = `  node registry
-  node register ID --address HTTPS_ORIGIN --identity CN --incarnation INC [--label KEY=VALUE]...
-  node label ID --revision N --label KEY=VALUE [--label KEY=VALUE]...
+  ` + nodeRegisterUsage + `
+  node label ID --revision N (--label KEY=VALUE ... | --clear)
   node fence ID --incarnation INC
-  node remove ID --revision N`
+  node remove ID --revision N
+
+Register requires the certificate common name to match ID. Use --revision
+with the node's current revision to update its registration. Taint effects are
+NoSchedule and PreferNoSchedule. Use --clear to remove all labels.`
 
 func registryName(s string, limit int) bool {
 	return len(s) <= limit && identifier(s) && s[0] != '.' && s[0] != '_'
@@ -37,21 +44,24 @@ func nodeRegistryRequest(args []string) (method, path string, body []byte, err e
 		return "", "", nil, hintErr("usage: cellglen node " + verb + " NODE_ID [OPTIONS]")
 	}
 	var req struct {
-		NodeID           string            `json:"nodeId,omitempty"`
-		Identity         string            `json:"identity,omitempty"`
-		Address          string            `json:"address,omitempty"`
-		Incarnation      string            `json:"incarnation,omitempty"`
-		Labels           map[string]string `json:"labels,omitempty"`
-		ExpectedRevision uint64            `json:"expectedRevision,omitempty"`
+		NodeID           string             `json:"nodeId,omitempty"`
+		Identity         string             `json:"identity,omitempty"`
+		Address          string             `json:"address,omitempty"`
+		Incarnation      string             `json:"incarnation,omitempty"`
+		Labels           *map[string]string `json:"labels,omitempty"`
+		Taints           []server.NodeTaint `json:"taints,omitempty"`
+		ExpectedRevision uint64             `json:"expectedRevision,omitempty"`
 	}
 	fs := flags("node " + verb)
-	var labels stringListFlag
+	var labels, taints stringListFlag
+	var clearLabels bool
 	if verb == "register" || verb == "label" {
 		fs.Var(&labels, "label", "")
 	}
 	if verb == "register" || verb == "fence" {
 		fs.StringVar(&req.Incarnation, "incarnation", "", "")
-	} else {
+	}
+	if verb != "fence" {
 		fs.Uint64Var(&req.ExpectedRevision, "revision", 0, "")
 	}
 	path = base + url.PathEscape(args[1])
@@ -61,8 +71,10 @@ func nodeRegistryRequest(args []string) (method, path string, body []byte, err e
 		req.NodeID = args[1]
 		fs.StringVar(&req.Address, "address", "", "")
 		fs.StringVar(&req.Identity, "identity", "", "")
+		fs.Var(&taints, "taint", "")
 	case "label":
 		method, path = http.MethodPut, path+"/labels"
+		fs.BoolVar(&clearLabels, "clear", false, "")
 	case "fence":
 		method, path = http.MethodPost, path+"/fence"
 	case "remove":
@@ -74,23 +86,50 @@ func nodeRegistryRequest(args []string) (method, path string, body []byte, err e
 	if fs.NArg() != 0 {
 		return "", "", nil, hintErr("unexpected positional argument for node " + verb)
 	}
-	if (verb == "label" || verb == "remove") && (req.ExpectedRevision == 0 || req.ExpectedRevision > math.MaxInt64) {
+	revisionRequired := verb == "label" || verb == "remove"
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "revision" {
+			revisionRequired = true
+		}
+	})
+	if req.ExpectedRevision > math.MaxInt64 || (revisionRequired && req.ExpectedRevision == 0) {
 		return "", "", nil, hintErr("--revision must be a positive node revision from 'cellglen node registry'")
 	}
-	req.Labels, err = parseKVList(labels)
-	if err != nil || len(req.Labels) != len(labels) || verb == "label" && len(labels) == 0 {
+	if verb == "label" && (clearLabels == (len(labels) != 0)) {
+		return "", "", nil, hintErr("use either --clear or --label KEY=VALUE, not both")
+	}
+	parsedLabels, err := parseKVList(labels)
+	if err != nil || len(parsedLabels) != len(labels) {
 		return "", "", nil, hintErr("use --label KEY=VALUE with a distinct key for each label")
+	}
+	if clearLabels {
+		parsedLabels = map[string]string{}
+	}
+	if parsedLabels != nil {
+		req.Labels = &parsedLabels
 	}
 	switch verb {
 	case "register":
+		if len(taints) != 0 {
+			req.Taints = make([]server.NodeTaint, 0, len(taints))
+			for _, raw := range taints {
+				pair, effect, ok := strings.Cut(raw, ":")
+				if !ok {
+					return "", "", nil, hintErr("use --taint KEY[=VALUE]:EFFECT")
+				}
+				key, value, _ := strings.Cut(pair, "=")
+				req.Taints = append(req.Taints, server.NodeTaint{Key: key, Value: value, Effect: server.TaintEffect(effect)})
+			}
+		}
 		_, err = server.ValidateRegisteredNode(server.RegisteredNode{
-			NodeID: req.NodeID, Identity: req.Identity, Address: req.Address, Incarnation: req.Incarnation, Labels: req.Labels,
+			NodeID: req.NodeID, Identity: req.Identity, Address: req.Address, Incarnation: req.Incarnation,
+			Labels: parsedLabels, Taints: req.Taints,
 		})
 		if err != nil {
-			return "", "", nil, hintErr("usage: cellglen node register NODE_ID --address HTTPS_ORIGIN --identity CN --incarnation INC [--label KEY=VALUE]...: " + err.Error())
+			return "", "", nil, hintErr("usage: cellglen " + nodeRegisterUsage + ": " + err.Error())
 		}
 	case "label":
-		if err := server.ValidateNodeLabels(req.Labels); err != nil {
+		if err := server.ValidateNodeLabels(parsedLabels); err != nil {
 			return "", "", nil, hintErr("invalid --label: " + err.Error())
 		}
 	case "fence":

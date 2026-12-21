@@ -65,9 +65,8 @@ func (s *Server) startNodeFailover(ctx context.Context) {
 // The caller holds router.mu. Draining blocks new admissions; it does not
 // fence an old execution. Require an operator-confirmed, exact incarnation.
 func (a *serverFailover) fenced(n *executionNode) bool {
-	return n.draining && !n.policyUnknown && n.info.Owner.Incarnation != "" &&
-		(!n.registryFencedAt.IsZero() || a.cfg.NodeFailover.FencedIncarnations[n.config.ID] == n.info.Owner.Incarnation) &&
-		(n.seen.IsZero() || time.Since(n.seen) >= a.router.lease)
+	return !n.policyUnknown && n.info.Owner.Incarnation != "" &&
+		(!n.registryFencedAt.IsZero() || n.draining && a.cfg.NodeFailover.FencedIncarnations[n.config.ID] == n.info.Owner.Incarnation)
 }
 
 func (a *serverFailover) ObserveNodes(ctx context.Context) ([]ObservedNodeHealth, error) {
@@ -78,7 +77,7 @@ func (a *serverFailover) ObserveNodes(ctx context.Context) ([]ObservedNodeHealth
 		v := a.nodeView(n)
 		h := ObservedNodeHealth{NodeID: v.ID, Incarnation: v.Incarnation, Healthy: v.LeaseFresh,
 			Draining: n.draining, Fenced: a.fenced(n), FencedAt: n.registryFencedAt, Templates: v.ReadyTemplates, Labels: a.cfg.NodeLabels[v.ID]}
-		if v.LeaseFresh && v.Accepting && !n.policyUnknown && n.info.PolicyVersion == n.policyVersion && n.policyCustodyMatches(&n.info) {
+		if v.LeaseFresh && v.Accepting && a.router.allowsScheduling(n, nil) {
 			h.AvailableSlots = max(0, v.MaxInstances-v.ActiveInstances)
 		}
 		nodes = append(nodes, h)
@@ -182,7 +181,7 @@ func (a *serverFailover) checkSource(ctx context.Context, sb FailoverSandbox) er
 			}
 			a.router.mu.RLock()
 			n := a.router.byID[p.NodeID]
-			fenced := n != nil && a.fenced(n)
+			fenced := n != nil && a.fenced(n) && (n.seen.IsZero() || time.Since(n.seen) >= a.router.lease)
 			a.router.mu.RUnlock()
 			if fenced {
 				return nil
@@ -251,6 +250,12 @@ func (a *serverFailover) RestoreSandbox(ctx context.Context, req RelocationResto
 	}
 	if !held {
 		return RelocationResult{}, ErrRelocationLeaseHeld
+	}
+	if !a.router.admits(n) {
+		if sb.PendingReplacementID == "" {
+			return RelocationResult{}, ErrNoHealthyTarget
+		}
+		command.CheckpointAdmission = nodeagent.CheckpointReplayOnly
 	}
 	if sb.PendingReplacementID == "" {
 		pin := checkpointstore.Pin{Version: 1, CheckpointID: sb.PinnedCheckpointID, ManifestSHA256: sb.PinnedManifestSHA256, SandboxID: id, NodeID: req.TargetNodeID, PinnedAt: time.Now().UTC()}

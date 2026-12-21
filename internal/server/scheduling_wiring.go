@@ -79,6 +79,7 @@ func (g aimdAdmission) Snapshot() WriteGuardMetrics {
 }
 
 var errGuardedWrite = errors.New("controller write failed")
+var errWriteRefused = errors.New("write not attempted")
 
 // HTTP handlers report store failures through their response, not a Go return
 // value. Keep request body deadline control available through the wrapper.
@@ -89,18 +90,35 @@ type writeOutcome struct {
 
 func (w *writeOutcome) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
+// A failed store write can still return a live sandbox or a retryable 503.
+func recordWriteError(w http.ResponseWriter, err error) {
+	if outcome, ok := w.(*writeOutcome); ok {
+		outcome.err = err
+	}
+}
+
 func (w *writeOutcome) WriteHeader(status int) {
-	if status >= http.StatusInternalServerError {
+	switch status {
+	case http.StatusInternalServerError, http.StatusGatewayTimeout:
 		w.err = errGuardedWrite
+	case http.StatusNotImplemented, http.StatusServiceUnavailable:
+		// Placement and capacity refusals say nothing about store latency.
+		if w.err == nil {
+			w.err = errWriteRefused
+		}
 	}
 	w.ResponseWriter.WriteHeader(status)
 }
 
-func (g aimdAdmission) WrapWriteHandler(next http.HandlerFunc) http.HandlerFunc {
-	return g.wrapWriteHandler(next, nil)
+func (w *writeOutcome) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	if err != nil {
+		w.err = err
+	}
+	return n, err
 }
 
-func (g aimdAdmission) wrapWriteHandler(next http.HandlerFunc, onShed func()) http.HandlerFunc {
+func (g *AIMDWriteGuard) wrapWriteHandler(next http.HandlerFunc, onShed func()) http.HandlerFunc {
 	return wrapWriteHandler(next, onShed, func(w http.ResponseWriter, r *http.Request) error {
 		priority := WritePriorityFromContext(r.Context())
 		if strings.EqualFold(r.Header.Get("X-Write-Priority"), "batch") {
@@ -117,10 +135,6 @@ func (g aimdAdmission) wrapWriteHandler(next http.HandlerFunc, onShed func()) ht
 	})
 }
 
-func (g aimdAdmission) Middleware(next http.Handler) http.Handler {
-	return g.WrapWriteHandler(next.ServeHTTP)
-}
-
 // The caller holds d.mu or is initializing the router. Publish an owned
 // snapshot together with the directory's label and fence changes.
 func (d *executionRouter) setNodeTaints(taints map[string][]NodeTaint) {
@@ -134,21 +148,29 @@ func (d *executionRouter) setNodeTaints(taints map[string][]NodeTaint) {
 	d.nodeTaints = snapshot
 }
 
-// Only a heartbeat from the pinned owner can replace its condition report.
-func nodeConditionsFor(n *executionNode) []NodeCondition { return n.conditions }
-
-func conditionsAllowScheduling(n *executionNode) bool {
-	conditions := nodeConditionsFor(n)
-	if len(conditions) == 0 {
+// Keep taints out of the shared eligible set: tolerations are request-specific.
+func (n *executionNode) schedulingReady() bool {
+	if n.draining || !n.registryFencedAt.IsZero() || n.policyUnknown || n.policyDirectoryInvalid ||
+		n.info.PolicyVersion != n.policyVersion || !n.policyCustodyMatches(&n.info) {
+		return false
+	}
+	if len(n.conditions) == 0 {
 		return true
 	}
-	ok, _ := NodeConditionsAllowScheduling(conditions)
+	ok, _ := NodeConditionsAllowScheduling(n.conditions)
 	return ok
+}
+
+// A pinned route identifies an existing owner, not permission to create on it.
+func (d *executionRouter) admits(n *executionNode) bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.byID[n.config.ID] == n && d.allowsScheduling(n, nil)
 }
 
 // The caller holds router.mu, including when rechecking after a probe.
 func (d *executionRouter) allowsScheduling(n *executionNode, tolerations []Toleration) bool {
-	if !conditionsAllowScheduling(n) {
+	if !n.schedulingReady() {
 		return false
 	}
 	taints := d.nodeTaints[n.config.ID]
