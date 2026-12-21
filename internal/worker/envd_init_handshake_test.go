@@ -323,6 +323,7 @@ func (g *handshakeGuest) legacy(tb testing.TB, policy egress.Captured, restored 
 	legacyHeaders := func(h http.Header) {
 		h.Del("X-Envd-Guest-Network")
 		h.Del("X-Envd-Init-Ready")
+		h.Del(restoreBootstrapHeader)
 		h.Set("X-Envd-Version", "0.2.0")
 	}
 	root := g.cfg.NetworkRootDir
@@ -421,6 +422,7 @@ func TestEnvdHandshakeFastPathVsLegacyFallback(t *testing.T) {
 		runtimeSync = "POST /bootstrap/runtime-sync-v1"
 		thaw        = "POST /unfreeze"
 		network     = "POST /bootstrap/network-v1"
+		restore     = "POST /bootstrap/restore-v1"
 
 		appliedHeader = "X-Envd-Guest-Network"
 		readyHeader   = "X-Envd-Init-Ready"
@@ -430,14 +432,18 @@ func TestEnvdHandshakeFastPathVsLegacyFallback(t *testing.T) {
 	for _, tc := range []struct {
 		name                      string
 		legacy, restored, storage bool
-		initHeader                string
+		initHeader, restoreReply  string
 		duplicate, failBootstrap  bool
 		rollout, fixed, noClock   bool
 		want                      []string
 	}{
 		{name: "Fast", want: []string{health, init}},
 		{name: "Storage", storage: true, want: []string{health, init, "POST /bootstrap/storage-v1", "GET /files?path=" + url.QueryEscape(core.ReadinessPath)}},
-		{name: "Restore", restored: true, want: []string{health, network, rotate, hostname, rotate, runtimeSync, thaw, hostname, health}},
+		{name: "Restore", restored: true, restoreReply: "applied", want: []string{health, restore}},
+		{name: "RestoreMissingVersion", restored: true, restoreReply: "no-version", want: []string{health, restore, hostname, health}},
+		{name: "RestoreMissingCapability", restored: true, want: []string{health, network, rotate, hostname, rotate, runtimeSync, thaw, hostname, health}},
+		{name: "RestoreNotFound", restored: true, restoreReply: "404", want: []string{health, restore, network, rotate, hostname, rotate, runtimeSync, thaw, hostname, health}},
+		{name: "RestoreMissingAck", restored: true, restoreReply: "no-ack", want: []string{health, restore, network, rotate, hostname, rotate, runtimeSync, thaw, hostname, health}},
 		{name: "FreshRolloutWithoutClock", rollout: true, want: []string{health, init}},
 		{name: "FreshRolloutWithClock", rollout: true, fixed: true, storage: true, want: []string{health, init, "POST /bootstrap/storage-v1", "GET /files?path=" + url.QueryEscape(core.ReadinessPath), runtimeSync}},
 		{name: "RestoreRolloutWithClock", restored: true, rollout: true, fixed: true, want: []string{health, network, rotate, hostname, rotate, runtimeSync, process, thaw, hostname, health}},
@@ -454,9 +460,14 @@ func TestEnvdHandshakeFastPathVsLegacyFallback(t *testing.T) {
 		{name: "FailedRestoreBootstrap", restored: true, failBootstrap: true, want: []string{health, network}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			guest := newHandshakeGuest(t)
 			policy := guestCapture(t, false, false, 1)
 			oldToken := strings.Repeat("b", 64)
+			var guest *handshakeGuest
+			if tc.restored {
+				guest = frozenRestoreGuest(t, oldToken, true)
+			} else {
+				guest = newHandshakeGuest(t)
+			}
 			var handler http.Handler = guest
 			version := envd.DefaultVersion
 			if tc.initHeader == readyHeader || tc.initHeader == versionHeader {
@@ -486,6 +497,21 @@ func TestEnvdHandshakeFastPathVsLegacyFallback(t *testing.T) {
 				}
 				mu.Unlock()
 				switch {
+				case tc.restored && call == health && tc.restoreReply == "":
+					w = handshakeWriter{w, func(h http.Header) { h.Del(restoreBootstrapHeader) }}
+				case call == restore:
+					switch tc.restoreReply {
+					case "404":
+						w.WriteHeader(http.StatusNotFound)
+					case "no-ack":
+						w.WriteHeader(http.StatusNoContent)
+					default:
+						if tc.restoreReply == "no-version" {
+							w = handshakeWriter{w, func(h http.Header) { h.Del(versionHeader) }}
+						}
+						guest.active.Load().Handler().ServeHTTP(w, r)
+					}
+					return
 				case tc.initHeader != "" && call == init:
 					w = handshakeWriter{w, func(h http.Header) {
 						if h.Get(appliedHeader) != "applied-v1" || h.Get(readyHeader) != "ready-v1" || h.Get(versionHeader) != envd.DefaultVersion {
@@ -530,7 +556,9 @@ func TestEnvdHandshakeFastPathVsLegacyFallback(t *testing.T) {
 						w.WriteHeader(http.StatusNotFound)
 						return
 					}
-					req.TimestampUnixNano, req.RotateIdentity = 0, nil
+					if !tc.restored {
+						req.TimestampUnixNano, req.RotateIdentity = 0, nil
+					}
 					body, err := json.Marshal(req)
 					if err != nil {
 						t.Error(err)
@@ -581,12 +609,6 @@ func TestEnvdHandshakeFastPathVsLegacyFallback(t *testing.T) {
 				fcMust(t, err)
 			}
 			if tc.restored {
-				// The snapshot already has an identity. A restore must not replay /init.
-				rec := httptest.NewRecorder()
-				guest.ServeHTTP(rec, httptest.NewRequest("POST", "/init", strings.NewReader(`{"accessToken":"`+oldToken+`"}`)))
-				if rec.Code != 204 {
-					t.Fatalf("snapshot init: %d", rec.Code)
-				}
 				snap := core.Snapshot{ID: "captured", EngineRef: "platform-captured:capture", AccessToken: oldToken, Egress: policy, StorageMode: "none"}
 				result, err = f.Restore(t.Context(), i, storage, snap)
 			} else {
@@ -619,6 +641,9 @@ func TestEnvdHandshakeFastPathVsLegacyFallback(t *testing.T) {
 				if trace := string(fcBytes(t, os.Getenv("N1_CALLS"))); trace != "net-plan\nnet-up\n" {
 					t.Fatalf("network helper calls for a preplanned create: %q", trace)
 				}
+			}
+			if tc.restored && string(fcBytes(t, filepath.Join(guest.cfg.CgroupRoot, "user/cgroup.freeze"))) != "0" {
+				t.Fatal("restore acknowledged but guest still frozen")
 			}
 			root := guest.cfg.NetworkRootDir
 			if got := string(fcBytes(t, filepath.Join(root, "etc/resolv.conf"))); got != "options timeout:1 attempts:1 ndots:1\nnameserver 192.0.2.1\n" {

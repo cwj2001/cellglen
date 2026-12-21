@@ -341,6 +341,9 @@ func (f *Firecracker) captureHibernation(ctx context.Context, i core.Instance, d
 	if err = ctx.Err(); err != nil {
 		return err
 	}
+	if source.base != nil {
+		source.hotChunks = f.sealHotChunkHint(i.ID)
+	}
 	m, err := f.captureSharedMemfdHibernation(ctx, i.ID, dir, source, o)
 	if err == nil && m == nil {
 		// Only staging files depend on exact SEEK_DATA/SEEK_HOLE semantics.

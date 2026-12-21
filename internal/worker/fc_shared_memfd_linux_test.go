@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
@@ -218,6 +219,75 @@ func TestFCSharedMemfdStepsPreservePriorChanges(t *testing.T) {
 	m, err := readFCHibernation(dir)
 	fcMust(t, err)
 	fcCheckChunkBatches(t, fcOpenTestChunks(t, filepath.Join(f.template, "snapshot.mem"), filepath.Join(dir, m.MemPayload.File), m.MemPayload, m.MemLogicalBytes), d.ram)
+}
+
+func TestFCCaptureHibernationWakeOrder(t *testing.T) {
+	for _, mode := range []string{"staged", "shared"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			f, cycle, i := fcCycleFixtureWithRAM(t, fcChunkTestSize)
+			base, path, payload, _ := fcTestChunkWire(t)
+			pager := fcOpenTestChunks(t, base, path, payload, fcChunkTestSize, withHotChunkRecorder(new(HotChunkHint)))
+			_, _, err := f.startUFFD(i.ID, pager)
+			fcMust(t, err)
+			defer f.closeUFFD(i.ID)
+			buf := make([]byte, fcSparsePageSize)
+			fcMust(t, pager.ReadAt(buf, 3*fcDiffChunkSize))
+			fcMust(t, pager.ReadAt(buf, fcDiffChunkSize))
+			for chunk := range 4 {
+				cycle.setPage(chunk*fcDiffChunkSize/fcSparsePageSize, byte(chunk+1))
+			}
+			t.Setenv(firecracker.SharedMemfdEnv, "")
+			if mode == "shared" {
+				t.Setenv(firecracker.SharedMemfdEnv, "on")
+				f.driver = &sharedMemfdDriver{fcCycleDriver: cycle, version: "v1.19.0"}
+				mem, err := firecracker.CreateSealedMemfd("wake", fcChunkTestSize)
+				fcMust(t, err)
+				_, err = mem.WriteAt(cycle.ram, 0)
+				fcMust(t, err)
+				var local HotChunkHint
+				local.Record(2 * fcDiffChunkSize)
+				fcMust(t, f.registerSharedMemfd(i.ID, mem, fcChunkTestSize, &local))
+				defer f.closeSharedMemfd(i.ID)
+			}
+			fcMust(t, cycle.Pause(ctx, i.ID))
+			dir := t.TempDir()
+			fcMust(t, f.captureHibernation(ctx, i, dir, nil))
+			m, err := readFCHibernation(dir)
+			fcMust(t, err)
+			out := fcOpenTestChunks(t, filepath.Join(f.template, "snapshot.mem"), filepath.Join(dir, m.MemPayload.File), m.MemPayload, fcChunkTestSize)
+			want := []uint32{3, 1, 0, 2}
+			if mode == "shared" {
+				want = []uint32{3, 1, 2, 0}
+			}
+			if got := out.layers[0].physical; !slices.Equal(got, want) {
+				t.Fatalf("FCSDC1 physical order %v, want %v", got, want)
+			}
+			fcCheckChunkBatches(t, out, cycle.ram)
+		})
+	}
+}
+
+func TestFCSharedMemfdRetiredWithRun(t *testing.T) {
+	f, d, i, snap, slot := fcRewindFixture(t, false)
+	register := func() *os.File {
+		t.Helper()
+		mem, err := firecracker.CreateSealedMemfd("run", int64(len(d.ram)))
+		fcMust(t, err)
+		fcMust(t, f.registerSharedMemfd(i.ID, mem, int64(len(d.ram)), nil))
+		return mem
+	}
+	defer f.closeSharedMemfd(i.ID)
+	old := register()
+	fcMust(t, f.RestoreStepInPlace(t.Context(), i, core.Storage{}, snap))
+	if _, err := old.Stat(); !errors.Is(err, os.ErrClosed) || d.stopped != slot.Index {
+		t.Fatalf("same-slot rewind: old descriptor error=%v stopped slot=%d", err, d.stopped)
+	}
+	replacement := register()
+	fcMust(t, f.Remove(t.Context(), i))
+	if _, err := replacement.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("Remove left replacement descriptor open: %v", err)
+	}
 }
 
 func TestFCSharedMemfdOwnershipAndInvalidInputs(t *testing.T) {

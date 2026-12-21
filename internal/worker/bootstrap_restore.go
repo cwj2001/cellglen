@@ -111,3 +111,43 @@ func (f *Firecracker) bootstrapRestoredGuest(ctx context.Context, sw *Worker, i 
 	drainEnvdAck(res.Body)
 	return true, envdVersionHeader(res.Header), nil
 }
+
+// The network and frozen mounts are already in place. Older guests require
+// separate acknowledgements for each update before the workload can thaw.
+func (f *Firecracker) bootstrapRestoredGuestLegacy(ctx context.Context, sw *Worker, i core.Instance, snap *core.Snapshot, fork bool) error {
+	if fork {
+		if err := sw.expect(ctx, i, http.MethodPost, "/identity/rotate", snap.AccessToken, map[string]string{"accessToken": i.AccessToken}, 204); err != nil {
+			return err
+		}
+		if err := sw.expect(ctx, i, http.MethodGet, "/files?path=%2Fetc%2Fhostname", snap.AccessToken, nil, 401); err != nil {
+			return err
+		}
+		if err := sw.expect(ctx, i, http.MethodPost, "/identity/rotate", snap.AccessToken, map[string]string{"accessToken": snap.AccessToken}, 401); err != nil {
+			return err
+		}
+	}
+	if err := sw.syncGuestRuntime(ctx, i, fork); err != nil {
+		return err
+	}
+	if err := f.syncRolloutEnvironment(ctx, sw, i); err != nil {
+		return err
+	}
+	// Never thaw a fork with stale broker trust from the captured guest.
+	if i.Egress.HasBroker() {
+		if f.broker == nil {
+			return errors.New("credential broker provider unavailable")
+		}
+		broker, err := f.broker.BrokerRestoreFor(i.ID, i.Egress.CredentialRoutes)
+		if err != nil {
+			return err
+		}
+		if err := sw.syncBrokerCA(ctx, i, i.AccessToken, broker.CAPEM, broker.EnvVars); err != nil {
+			return err
+		}
+	} else if fork && (f.broker != nil || snap.Egress.HasBroker()) {
+		if err := sw.syncBrokerCA(ctx, i, i.AccessToken, "", nil); err != nil {
+			return err
+		}
+	}
+	return sw.Unfreeze(ctx, i)
+}

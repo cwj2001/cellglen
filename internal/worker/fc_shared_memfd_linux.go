@@ -128,8 +128,9 @@ func (f *Firecracker) captureSharedMemfdHibernation(ctx context.Context, id, dir
 	if h := f.uffdHandler(id); h != nil {
 		source.removed = h.RemovedRanges()
 	}
+	// Prefer this wake's UFFD order, retaining any additional memfd hints.
 	if live.hot != nil {
-		source.hotChunks = live.hot.Seal()
+		source.hotChunks = MergeHotChunkHints(live.hot.Seal(), source.hotChunks)
 	}
 	defer phasetrace.StartFromContext(ctx, phasetrace.CategoryHibernate, "encode_diff").End()
 	return source.encodeSharedMemfd(ctx, dir, live.file, bitmap)
