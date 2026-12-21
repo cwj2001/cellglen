@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -152,9 +153,11 @@ func TestTransparentEgressBrokerLifecycleSyntheticDNSAuditAndFence(t *testing.T)
 	githubSecretPath := writeBrokerTestSecret(t, dir, "github.secret", githubSecret)
 
 	upstreamCancelled := make(chan struct{}, 8)
+	var upstreamAuth atomic.Value
 	upstream, caPath, upPort := newBrokerTestHTTPSUpstream(t, dir, []string{"api.openai.test", "api.github.test"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/echo":
+			upstreamAuth.Store(r.Header.Get("Authorization"))
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(map[string]string{
@@ -367,11 +370,19 @@ func TestTransparentEgressBrokerLifecycleSyntheticDNSAuditAndFence(t *testing.T)
 		return resp.StatusCode, payload, nil
 	}
 
-	status, payload, err := callEcho(openaiOrigin, "Authorization", "Bearer "+openaiPlaceholder)
-	mustOK(t, err)
-	if status != http.StatusOK || payload["auth"] != "Bearer "+openaiSecret {
-		t.Fatalf("transparent allowed broker route failed: status=%d payload=%+v", status, payload)
+	checkEcho := func() {
+		t.Helper()
+		upstreamAuth.Store("")
+		status, payload, err := callEcho(openaiOrigin, "Authorization", "Bearer "+openaiPlaceholder)
+		mustOK(t, err)
+		if status != http.StatusOK || upstreamAuth.Load() != "Bearer "+openaiSecret {
+			t.Fatalf("transparent broker failed to inject upstream authorization: status=%d", status)
+		}
+		if auth := payload["auth"]; auth != "Bearer "+openaiSecret && auth != "Bearer [REDACTED]" {
+			t.Fatal("unexpected guest authorization echo")
+		}
 	}
+	checkEcho()
 	// Wrong placeholder rejected with 403.
 	if status, _, err := callEcho(openaiOrigin, "Authorization", "Bearer wrong-guest-token"); err != nil || status != http.StatusForbidden {
 		t.Fatalf("wrong placeholder expected 403, got status=%d err=%v", status, err)
@@ -437,9 +448,7 @@ func TestTransparentEgressBrokerLifecycleSyntheticDNSAuditAndFence(t *testing.T)
 	}
 	_, err = h.agent.Resume(ctx, inst.ID, "broker-resume-1")
 	mustOK(t, err)
-	if status, payload, err := callEcho(openaiOrigin, "Authorization", "Bearer "+openaiPlaceholder); err != nil || status != http.StatusOK || payload["auth"] != "Bearer "+openaiSecret {
-		t.Fatalf("resumed sandbox broker failed: status=%d payload=%+v err=%v", status, payload, err)
-	}
+	checkEcho()
 
 	// 6. Execution generation change in journal immediately cuts off broker access!
 	h.agent.mu.Lock()

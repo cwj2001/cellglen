@@ -591,11 +591,19 @@ func (a *Agent) advanceRemoteResume(ctx context.Context, q command, i core.Insta
 			a.finishRangeRestore(i.ID, reader, err)
 			return a.finishSuspension(ctx, q, i, r, "remote-hibernated", true)
 		}
+		if err = a.restoreSealedDynamicRoutes(i.ID, i.Egress.CredentialRoutes, r.SealedDynamicRoutes); err != nil {
+			a.finishRangeRestore(i.ID, reader, err)
+			if a.releaseSandboxVolumes(ctx, i.ID, true, true) != nil {
+				return unknown()
+			}
+			return a.finishSuspension(ctx, q, i, r, "remote-hibernated", true)
+		}
 		err = portable.RestoreSuspendedCheckpoint(restore, i, storage, snapshot, captured.Spec.Runtime, intent)
 		a.finishRangeRestore(i.ID, reader, err)
 		if err != nil {
 			var cleanup interface{ CleanupComplete() bool }
 			if errors.As(err, &cleanup) && cleanup.CleanupComplete() && a.proveSuspensionAbsent(ctx, i) && a.releaseSandboxVolumes(ctx, i.ID, true, true) == nil {
+				a.retireSandboxBrokerSession(i.ID)
 				return a.finishSuspension(ctx, q, i, r, "remote-hibernated", true)
 			}
 			return unknown()

@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
@@ -39,6 +41,21 @@ func (a *Agent) LocalRewind(ctx context.Context, i core.Instance, list bool) (*R
 		}
 	}
 	return a.rewind, a.wg.Done, nil
+}
+
+func (a *Agent) SharedChunkCache() *worker.SharedChunkCache { return a.chunkCache }
+func (a *Agent) StepForker() *StepForker                    { return a.stepForker }
+
+// LocalStepForker holds the same verified lifetime guard as LocalRewind.
+func (a *Agent) LocalStepForker(ctx context.Context, i core.Instance) (*StepForker, func(), error) {
+	if a.stepForker == nil {
+		return nil, nil, ErrRewindBackendUnavailable
+	}
+	_, done, err := a.LocalRewind(ctx, i, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	return a.stepForker, done, nil
 }
 
 func (a *Agent) rewindInstanceLocked(id string, restore bool) (core.Instance, error) {
@@ -162,6 +179,63 @@ func (b agentRewindBackend) CaptureStep(ctx context.Context, id SandboxIdentity,
 		return StepArtifact{}, errors.Join(err, b.removeStep(context.WithoutCancel(ctx), i.ID, snapID))
 	}
 	return StepArtifact{Ref: "step-" + snapID, SizeBytes: size, Meta: map[string]string{"snapshotID": snapID, "engineRef": ref}}, nil
+}
+
+// Only the in-process forker can supply a pinned step instead of a catalog
+// snapshot. Neither the native reference nor the child's token is an RPC input.
+type stepRestore struct {
+	source      core.Instance
+	engineRef   string
+	accessToken string
+}
+
+func (b agentRewindBackend) SpawnFromStep(ctx context.Context, spec ForkSpawnSpec) (SandboxIdentity, error) {
+	start := time.Now()
+	if b.hasWritableVolumesAttached(spec.Source.SandboxID) {
+		return SandboxIdentity{}, ErrRewindVolumesAttached
+	}
+	// The manager pins the step across all siblings. Do not take the source's
+	// exclusive active bit: each restore reserves only its own child.
+	b.mu.Lock()
+	src, err := b.rewindInstanceLocked(spec.Source.SandboxID, false)
+	b.mu.Unlock()
+	if err != nil {
+		return SandboxIdentity{}, err
+	}
+	if !rewindIdentity(src).rewindSameSandbox(spec.Source) {
+		return SandboxIdentity{}, ErrRewindIdentityMismatch
+	}
+	snapID, ref := spec.Artifact.Meta["snapshotID"], spec.Artifact.Meta["engineRef"]
+	if ref != "platform-"+snapID+":capture" || !b.ownsStepSnapshot(ref) {
+		return SandboxIdentity{}, ErrStepNotFound
+	}
+
+	ttl := int(time.Until(src.ExpiresAt).Round(time.Second) / time.Second)
+	req := CreateRequest{
+		ID: spec.SandboxID, OperationID: "stepfork:" + spec.SandboxID, TemplateID: src.TemplateID,
+		StorageMode: src.StorageMode, StorageBindingID: src.StorageBindingID,
+		TimeoutSeconds: min(86400, max(1, ttl, src.AutoPauseTimeoutSeconds)), AutoPause: src.AutoPause,
+		EnvVars: src.EnvVars, Metadata: src.Metadata, Deterministic: spec.Deterministic,
+	}
+	q := command{Operation: "restore", Key: "restore:" + req.OperationID, ID: snapID, Create: req.withRollout(&spec.Branch)}
+	out := b.executeWithStep(ctx, q, &stepRestore{source: src, engineRef: ref, accessToken: spec.AccessToken})
+	b.observeOperation(observability.OpCreate, start, &out)
+	if err := remoteError(out); err != nil {
+		// A failed branch has no caller-visible ID to retry. Retain custody
+		// until the ordinary cancellation worker can confirm native cleanup.
+		if out.Pending && out.Instance != nil && out.Instance.AccessToken == spec.AccessToken {
+			b.mu.Lock()
+			b.queueCancellation(spec.SandboxID, "instance")
+			b.mu.Unlock()
+		}
+		return SandboxIdentity{}, err
+	}
+	return rewindIdentity(out.Instance.core()), nil
+}
+
+func (b agentRewindBackend) DestroyFork(ctx context.Context, id SandboxIdentity) error {
+	out := b.execute(ctx, command{Operation: "remove", ID: id.SandboxID, Key: "remove:" + id.SandboxID})
+	return remoteError(out)
 }
 
 func (b agentRewindBackend) RestoreInPlace(ctx context.Context, id SandboxIdentity, artifact StepArtifact) (SandboxIdentity, error) {

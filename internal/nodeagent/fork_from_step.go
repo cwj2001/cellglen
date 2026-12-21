@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
@@ -85,17 +86,25 @@ func NewStepForker(steps *RewindManager, backend ForkBackend, cache *worker.Shar
 	return &StepForker{steps: steps, backend: backend, cache: cache}, nil
 }
 
-func (spec ForkSpawnSpec) forBranch(i int) ForkSpawnSpec {
+func (spec ForkSpawnSpec) forBranch(i int) (ForkSpawnSpec, error) {
 	spec.Branch = i
-	spec.SandboxID = "fork-" + rand.Text()
-	spec.AccessToken = rand.Text()
+	if tag, ok := core.ExecutionIDTag(spec.Source.SandboxID); ok {
+		id, err := core.NewExecutionID(tag, false)
+		if err != nil {
+			return ForkSpawnSpec{}, err
+		}
+		spec.SandboxID = id
+	} else {
+		spec.SandboxID = "fork-" + rand.Text()
+	}
+	spec.AccessToken = randomID()
 	spec.Artifact = spec.Artifact.rewindClone()
 	if spec.Deterministic != nil {
 		d := *spec.Deterministic
 		d.Seed += uint64(i)
 		spec.Deterministic = &d
 	}
-	return spec
+	return spec, nil
 }
 
 // ForkFromStep pins the checkpoint through all spawns and cleanup. Capture,
@@ -172,7 +181,11 @@ func (f *StepForker) ForkFromStep(ctx context.Context, req ForkFromStepRequest) 
 					fail(b, err)
 					continue
 				}
-				spec := base.forBranch(i)
+				spec, err := base.forBranch(i)
+				if err != nil {
+					fail(b, err)
+					continue
+				}
 				id, err := f.backend.SpawnFromStep(ctx, spec)
 				switch {
 				case err != nil:

@@ -8,8 +8,10 @@ import (
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/imagespec"
+	"maps"
 	"net/http"
 	"net/url"
+	"strconv"
 )
 
 // CheckpointAdmission restricts first admission, not the identity of a restore.
@@ -42,7 +44,38 @@ type CreateRequest struct {
 	AutoPause              bool                        `json:"autoPause,omitempty"`
 	Metadata               map[string]string           `json:"metadata,omitempty"`
 	EnvVars                map[string]string           `json:"envVars,omitempty"`
+	Deterministic          *DeterministicRolloutSpec   `json:"deterministic,omitempty"`
 	Volumes                []VolumeAttachmentRequest   `json:"volumes,omitempty"`
+}
+
+// withRollout never writes through a caller's or a checkpoint's maps.
+func (r *CreateRequest) withRollout(branch *int) *CreateRequest {
+	if r == nil || r.Deterministic == nil && branch == nil {
+		return r
+	}
+	out := *r
+	out.EnvVars = maps.Clone(r.EnvVars)
+	out.Metadata = maps.Clone(r.Metadata)
+	if d := r.Deterministic; d != nil {
+		if out.EnvVars == nil {
+			out.EnvVars = make(map[string]string)
+		}
+		if out.Metadata == nil {
+			out.Metadata = make(map[string]string)
+		}
+		seed := strconv.FormatUint(d.Seed, 10)
+		clock := strconv.FormatInt(d.FixedClockUnix, 10)
+		out.EnvVars["CELLGLEN_ROLLOUT_SEED"] = seed
+		out.EnvVars["CELLGLEN_FIXED_CLOCK_UNIX"] = clock
+		out.Metadata["cellglen.io/rollout-seed"] = seed
+		out.Metadata["cellglen.io/fixed-clock-unix"] = clock
+		if branch != nil {
+			index := strconv.Itoa(*branch)
+			out.EnvVars["CELLGLEN_ROLLOUT_BRANCH"] = index
+			out.Metadata["cellglen.io/rollout-branch"] = index
+		}
+	}
+	return &out
 }
 
 // UpdateNetworkRequest atomically replaces a running sandbox's egress policy
@@ -99,11 +132,12 @@ func (t TemplateInfo) Equal(other TemplateInfo) bool {
 }
 
 type NodeInfo struct {
-	Owner                      core.ExecutionOwner `json:"owner"`
-	Heartbeat                  core.NodeHeartbeat  `json:"heartbeat"`
-	RouteTag                   string              `json:"routeTag"`
-	PoolIdentity               string              `json:"poolIdentity"`
-	NativeHomeIdentity         string              `json:"nativeHomeIdentity"`
+	Owner                      core.ExecutionOwner   `json:"owner"`
+	Heartbeat                  core.NodeHeartbeat    `json:"heartbeat"`
+	Conditions                 []NodeConditionReport `json:"conditions,omitempty"`
+	RouteTag                   string                `json:"routeTag"`
+	PoolIdentity               string                `json:"poolIdentity"`
+	NativeHomeIdentity         string                `json:"nativeHomeIdentity"`
 	PortMin, PortMax           int
 	HTTPPorts                  []int `json:"httpPorts,omitempty"`
 	MaxInstances, MaxSnapshots int

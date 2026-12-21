@@ -172,6 +172,9 @@ func ValidateTemplateCatalog(info NodeInfo) error {
 // ValidatePlacementInfo validates the typed projection, not its freshness at a
 // particular controller. Legacy peers remain identifiable by a nil projection.
 func ValidatePlacementInfo(info NodeInfo) error {
+	if !validNodeConditions(info.Conditions) {
+		return errors.New("invalid node conditions")
+	}
 	if !validEgressAdmissionReason(info.AdmissionReasonCode) || info.AdmissionReasonCode != "" && info.Heartbeat.Accepting {
 		return errors.New("invalid private admission reason")
 	}
@@ -366,6 +369,7 @@ func (a *Agent) copyInfoEnvelope(snapshot *placementSnapshot) NodeInfo {
 	info := *snapshot.info
 	info.HTTPPorts = append([]int(nil), info.HTTPPorts...)
 	info.Heartbeat.ReadyTemplates = append([]string(nil), info.Heartbeat.ReadyTemplates...)
+	info.Conditions = append([]NodeConditionReport(nil), info.Conditions...)
 	if info.TemplateCatalog != nil {
 		info.TemplateCatalog = cloneTemplateCatalog(info.TemplateCatalog)
 	}
@@ -396,6 +400,7 @@ func (a *Agent) routineInfo(ctx context.Context) response {
 	slots := snapshot.slots
 	obs := a.resources.ObservePlacementCapacity(ctx)
 	c := obs.Capacity
+	info.Conditions = a.observeNodeConditions(c, snapshot.admissionReason)
 	info.Heartbeat.CPUCapacityMilli = c.CapacityCPUMilli
 	info.Heartbeat.MemoryPoolBytes = uint64(max(int64(0), c.MemoryPoolBytes))
 	info.Heartbeat.ActiveInstances = snapshot.activeInstances

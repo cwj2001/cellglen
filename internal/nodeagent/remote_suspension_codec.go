@@ -64,8 +64,9 @@ var suspensionCapturedNativeID = regexp.MustCompile(`^snap_[0-9a-f]{32}$`)
 func decodeSuspensionAuthority(raw []byte) (suspensionRecord, error) {
 	var encoded struct {
 		suspensionRecord
-		Format      json.RawMessage `json:"format"`
-		PreviousKey json.RawMessage `json:"previousKey"`
+		Format              json.RawMessage `json:"format"`
+		PreviousKey         json.RawMessage `json:"previousKey"`
+		SealedDynamicRoutes json.RawMessage `json:"sealedDynamicRoutes"`
 	}
 	bad := func() (suspensionRecord, error) {
 		return suspensionRecord{}, errors.New("invalid suspension authority")
@@ -76,6 +77,11 @@ func decodeSuspensionAuthority(raw []byte) (suspensionRecord, error) {
 	r := encoded.suspensionRecord
 	if len(encoded.Format) != 0 && (bytes.Equal(bytes.TrimSpace(encoded.Format), []byte("null")) || json.Unmarshal(encoded.Format, &r.Format) != nil) {
 		return bad()
+	}
+	if b := encoded.SealedDynamicRoutes; len(b) != 0 {
+		if bytes.Equal(bytes.TrimSpace(b), []byte("null")) || json.Unmarshal(b, &r.SealedDynamicRoutes) != nil || len(r.SealedDynamicRoutes) > maxSealedDynamicRoutes {
+			return bad()
+		}
 	}
 	if len(encoded.PreviousKey) != 0 {
 		if bytes.Equal(bytes.TrimSpace(encoded.PreviousKey), []byte("null")) || json.Unmarshal(encoded.PreviousKey, &r.PreviousKey) != nil {

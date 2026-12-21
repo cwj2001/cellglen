@@ -1,14 +1,17 @@
 package nodeagent
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/managementjson"
+	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/worker"
 	"golang.org/x/sys/unix"
@@ -28,6 +31,42 @@ type TLSFiles struct {
 	KeyFile  string `json:"keyFile"`
 	CAFile   string `json:"caFile"`
 }
+
+type PSIConfig struct {
+	Enabled    bool   `json:"enabled,omitempty"`
+	CgroupRoot string `json:"cgroupRoot,omitempty"`
+	PSIPressureConfig
+}
+
+type EventSinkConfig struct {
+	JSONLPath       string `json:"jsonlPath,omitempty"`
+	MaxBytes        int64  `json:"maxBytes,omitempty"`
+	MaxBackups      int    `json:"maxBackups,omitempty"`
+	HTTPEndpoint    string `json:"httpEndpoint,omitempty"`
+	QueueSize       int    `json:"queueSize,omitempty"`
+	BatchSize       int    `json:"batchSize,omitempty"`
+	FlushIntervalMs int    `json:"flushIntervalMs,omitempty"`
+}
+
+func (c *EventSinkConfig) open() (*observability.AsyncEventSink, error) {
+	if c == nil || c.JSONLPath == "" && c.HTTPEndpoint == "" {
+		return nil, nil
+	}
+	var backend observability.Backend
+	if c.JSONLPath != "" {
+		file, err := observability.NewJSONLFileBackend(c.JSONLPath, c.MaxBytes, c.MaxBackups)
+		if err != nil {
+			return nil, err
+		}
+		backend = file
+	} else {
+		backend = observability.NewHTTPBatchBackend(c.HTTPEndpoint, nil, nil)
+	}
+	return observability.NewAsyncEventSink(backend, observability.AsyncSinkOptions{
+		QueueSize: c.QueueSize, BatchSize: c.BatchSize, FlushInterval: time.Duration(c.FlushIntervalMs) * time.Millisecond,
+	}), nil
+}
+
 type Config struct {
 	ID                           string                     `json:"id"`
 	StateDir                     string                     `json:"stateDir"`
@@ -43,12 +82,18 @@ type Config struct {
 	StorageBindings              []core.StorageBinding      `json:"storageBindings"`
 	CheckpointStore              *checkpointstore.Config    `json:"checkpointStore,omitempty"`
 	EnableRangeUFFDRestore       bool                       `json:"enableRangeUffdRestore,omitempty"`
+	SharedChunkCacheBytes        int64                      `json:"sharedChunkCacheBytes,omitempty"`
 	Volumes                      *VolumeNodeConfig          `json:"volumes,omitempty"`
 	TieredDemotion               *TieredDemoterConfig       `json:"tieredDemotion,omitempty"`
 	BalloonReclaim               *BalloonReclaimConfig      `json:"balloonReclaim,omitempty"`
+	PSI                          *PSIConfig                 `json:"psi,omitempty"`
+	Conditions                   *NodeConditionConfig       `json:"conditions,omitempty"`
+	EventSink                    *EventSinkConfig           `json:"eventSink,omitempty"`
 	TemplateStore                *templatebuild.StoreConfig `json:"templateStore,omitempty"`
 	TemplateCacheDir             string                     `json:"templateCacheDir,omitempty"`
 	EgressBroker                 *egressbroker.Config       `json:"egressBroker,omitempty"`
+	DynamicRulesKeyFile          string                     `json:"dynamicRulesKeyFile,omitempty"`
+	DynamicRulesKey              []byte                     `json:"-"`
 	HeartbeatIntervalSeconds     int                        `json:"heartbeatIntervalSeconds"`
 	ManagementBodyTimeoutSeconds int                        `json:"managementBodyTimeoutSeconds"`
 	PortMin                      int                        `json:"portMin"`
@@ -89,6 +134,35 @@ func privateFile(name string) (*os.File, error) {
 	return f, nil
 }
 
+func loadDynamicRulesKey(c Config) ([]byte, error) {
+	if c.DynamicRulesKeyFile == "" {
+		return bytes.Clone(c.DynamicRulesKey), nil
+	}
+	f, err := privateFile(c.DynamicRulesKeyFile)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	const size = egressbroker.RulesEnvelopeKeySize
+	// Leave room for CRLF and one byte to detect oversized inputs.
+	raw, err := io.ReadAll(io.LimitReader(f, 2*size+3))
+	defer clear(raw)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) == size { // Raw keys may themselves end in a newline.
+		return bytes.Clone(raw), nil
+	}
+	if text := bytes.TrimRight(raw, "\r\n"); len(raw) <= 2*size+2 && len(text) == 2*size {
+		key := make([]byte, size)
+		if _, err := hex.Decode(key, text); err == nil {
+			return key, nil
+		}
+		clear(key)
+	}
+	return nil, errors.New("dynamic rules key must be 32 raw bytes or 64 hexadecimal characters")
+}
+
 func Load(path string) (Config, error) {
 	f, e := privateFile(path)
 	if e != nil {
@@ -111,6 +185,9 @@ func decodeNodeConfig(source io.Reader) (Config, error) {
 	}
 	if c.AutoPauseRetentionSeconds < 0 {
 		return c, errors.New("autoPauseRetentionSeconds must not be negative")
+	}
+	if c.SharedChunkCacheBytes < 0 {
+		return c, errors.New("sharedChunkCacheBytes must not be negative")
 	}
 	if c.MaxConcurrentGuestRequests < 0 {
 		return c, errors.New("invalid maximum concurrent guest requests")

@@ -53,6 +53,7 @@ func (a *Agent) describe(ctx context.Context, prove bool) response {
 	h := core.NodeHeartbeat{ID: a.cfg.ID, Incarnation: a.Incarnation(), TemplateID: a.cfg.TemplateID, CPUCount: p.CPUCount, MemoryMB: p.MemoryMB, DiskSizeMB: p.DiskSizeMB, Accepting: profileAccepting && accepting, CPUCapacityMilli: ad.CapacityCPU, MemoryPoolBytes: uint64(pool), ActiveInstances: activeInstances}
 	info := NodeInfo{Owner: a.owner(1), Heartbeat: h, RouteTag: a.routeTag, PoolIdentity: a.resources.Identity(), NativeHomeIdentity: a.nativeHomeIdentity, PortMin: a.cfg.PortMin, PortMax: a.cfg.PortMax, MaxInstances: policy.MaxInstances, MaxSnapshots: policy.MaxSnapshots, PolicyVersion: policy.Version, Diagnostics: true}
 	info.AdmissionReasonCode = admissionReason
+	info.Conditions = a.observeNodeConditions(a.resources.ObserveCapacity(ctx), admissionReason)
 	catalog := a.templateCatalog()
 	if a.hasCatalog {
 		info.TemplateCatalog = catalog

@@ -9,6 +9,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/phasetrace"
 	"github.com/cwj2001/cellglen/internal/worker"
 	"sort"
@@ -186,7 +187,43 @@ type removalWait struct {
 	result response
 }
 
-func (a *Agent) execute(ctx context.Context, q command) response {
+func (a *Agent) observeOperation(op observability.Operation, start time.Time, out *response) {
+	if m := a.redMetrics.Load(); m != nil {
+		m.ObserveOperation(op, time.Since(start), out.Code == "" && !out.Pending)
+		if (op == observability.OpCreate || op == observability.OpRestore) && out.Code == "node_capacity" {
+			m.IncRejection("capacity")
+		}
+	}
+}
+
+// The checkpoint command owns the entire import and its nested restore.
+type checkpointRestoreMetricKey struct{}
+
+func (a *Agent) execute(ctx context.Context, q command) (out response) {
+	// Expiry work starts its timer only after rechecking the deadline.
+	if !q.expiry {
+		switch q.Operation {
+		case "create":
+			defer a.observeOperation(observability.OpCreate, time.Now(), &out)
+		case "checkpointRestore":
+			ctx = context.WithValue(ctx, checkpointRestoreMetricKey{}, true)
+			defer a.observeOperation(observability.OpRestore, time.Now(), &out)
+		case "restore", "resume":
+			if ctx.Value(checkpointRestoreMetricKey{}) == nil {
+				defer a.observeOperation(observability.OpRestore, time.Now(), &out)
+			}
+		case "hibernate", "remoteHibernate":
+			defer a.observeOperation(observability.OpHibernate, time.Now(), &out)
+		case "remove":
+			defer a.observeOperation(observability.OpDelete, time.Now(), &out)
+		}
+	}
+	return a.executeWithStep(ctx, q, nil)
+}
+
+// Step forks use normal restore admission, execution and durable completion.
+// Only their source is supplied by the pinned in-memory step catalog.
+func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestore) (result response) {
 	defer scrubCommandSecrets(&q)
 	switch q.Operation {
 	case "create":
@@ -255,6 +292,9 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 		scrubbed.DynamicCredentials = nil
 		q.Create = &scrubbed
 	}
+	if q.Operation == "create" {
+		q.Create = q.Create.withRollout(nil)
+	}
 	encodedCommand, err := json.Marshal(q)
 	if err != nil || len(encodedCommand) > 1<<20 {
 		return refused("invalid_request")
@@ -276,7 +316,9 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 	}
 	switch q.Operation {
 	case "createResult":
-		out := a.createResultLocked(*q.CreateResult)
+		lookup := *q.CreateResult
+		lookup.Expected = lookup.Expected.withRollout(nil)
+		out := a.createResultLocked(lookup)
 		a.mu.Unlock()
 		return out
 	case "checkpointPublish", "checkpointInfo", "checkpointRestore":
@@ -442,7 +484,7 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			a.mu.Unlock()
 			return refused("invalid_request")
 		}
-		if q.Operation == "create" {
+		if q.Operation == "create" && req.Deterministic == nil {
 			req.EnvVars = a.effectiveEnvironment(req.TemplateID, req.EnvVars)
 		}
 		if a.active[req.ID] {
@@ -488,7 +530,10 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			a.mu.Unlock()
 			return refused("node_capacity")
 		}
-		if q.Operation == "restore" {
+		if step != nil {
+			source = step.source
+			restoreGuests = source.GuestPorts()
+		} else if q.Operation == "restore" {
 			if checks.suspensionReferences(q.ID) {
 				a.mu.Unlock()
 				return refused("snapshot_in_use")
@@ -548,6 +593,7 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			req.StorageMode = source.StorageMode
 			req.EnvVars = source.EnvVars
 			req.Metadata = source.Metadata
+			req = *req.withRollout(nil)
 			related = s.ID
 			if a.active[s.ID] {
 				a.mu.Unlock()
@@ -667,7 +713,7 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 		if raceErr := a.journal.reader().QueryRow("SELECT phase FROM operations WHERE key=?", q.Key).Scan(&racedPhase); raceErr == nil {
 			a.mu.Unlock()
 			releaseStartupSlot()
-			return a.execute(ctx, q)
+			return a.executeWithStep(ctx, q, step)
 		} else if !errors.Is(raceErr, sql.ErrNoRows) {
 			a.mu.Unlock()
 			return pending()
@@ -709,7 +755,20 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			a.mu.Unlock()
 			return refused("node_capacity")
 		}
-		if q.Operation == "restore" {
+		if step != nil {
+			current, err := a.rewindInstanceLocked(source.ID, false)
+			if err != nil || !sameInstanceIdentity(current, source) {
+				a.mu.Unlock()
+				return refused("snapshot_binding_mismatch")
+			}
+			if a.hasWritableVolumesAttached(source.ID) {
+				a.mu.Unlock()
+				return refused("writable_volumes_attached")
+			}
+			s = core.Snapshot{ID: q.ID, SourceID: source.ID, EngineRef: step.engineRef,
+				AccessToken: source.AccessToken, StorageMode: source.StorageMode, StorageBindingID: source.StorageBindingID,
+				Endpoint: storage.Endpoint, Bucket: storage.Bucket, Owner: source.Owner, Egress: captured, State: "ready"}
+		} else if q.Operation == "restore" {
 			if checks.suspensionReferences(q.ID) {
 				a.mu.Unlock()
 				return refused("snapshot_in_use")
@@ -761,7 +820,12 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			a.mu.Unlock()
 			return refused("snapshot_binding_mismatch")
 		}
-		i = core.Instance{ID: req.ID, StorageBindingID: req.StorageBindingID, StorageMode: req.StorageMode, TemplateID: req.TemplateID, Ports: ports, AccessToken: randomID(), CPUCount: tpl.Profile.CPUCount, MemoryMB: tpl.Profile.MemoryMB, DiskSizeMB: tpl.Profile.DiskSizeMB, Metadata: req.Metadata, EnvVars: req.EnvVars, Owner: a.owner(1), State: "starting"}
+		i = core.Instance{ID: req.ID, StorageBindingID: req.StorageBindingID, StorageMode: req.StorageMode, TemplateID: req.TemplateID, Ports: ports, CPUCount: tpl.Profile.CPUCount, MemoryMB: tpl.Profile.MemoryMB, DiskSizeMB: tpl.Profile.DiskSizeMB, Metadata: req.Metadata, EnvVars: req.EnvVars, Owner: a.owner(1), State: "starting"}
+		if step != nil {
+			i.AccessToken = step.accessToken
+		} else {
+			i.AccessToken = randomID()
+		}
 		if req.AutoPause {
 			i.AutoPause = true
 			i.AutoPauseTimeoutSeconds = req.TimeoutSeconds
@@ -794,9 +858,12 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 			a.mu.Unlock()
 			return response{}
 		}
-		if q.Operation == "remove" && q.expiry && (!a.instanceExpired(i) || i.AutoPause && phase == "ready") {
-			a.mu.Unlock()
-			return response{}
+		if q.Operation == "remove" && q.expiry {
+			if !a.instanceExpired(i) || i.AutoPause && phase == "ready" {
+				a.mu.Unlock()
+				return response{}
+			}
+			defer a.observeOperation(observability.OpDelete, time.Now(), &result)
 		}
 		if q.Operation == "remove" && a.ambiguousAdmissions[i.ID] && !a.active[i.ID] {
 			out := a.cancelNoEffect(i.ID, "instance", q.Key, dg, false)
@@ -1179,6 +1246,7 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 		if err == nil {
 			a.closeRemoteRangeReader(i.ID)
 			a.forgetBalloon(i.ID)
+			a.retireSandboxBrokerSession(i.ID)
 			err = errors.Join(a.DetachSandboxVolumes(run, i.ID), a.purgeSteps(run, i.ID))
 		}
 		if err == nil {
@@ -1437,6 +1505,7 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 	}
 	ready := starting && finalErr == nil && err == nil && phase == "ready"
 	if ready {
+		a.emitSandboxEvent(observability.EventSandboxCreated, i)
 		a.configureBalloon(run, i)
 	}
 	a.mu.Lock()
@@ -1462,8 +1531,8 @@ func (a *Agent) execute(ctx context.Context, q command) response {
 		a.releaseAdmission(i.ID, "instance")
 	}
 	if q.Operation == "remove" && err == nil {
+		a.emitSandboxEvent(observability.EventSandboxDeleted, i)
 		a.releaseAdmission(i.ID, "instance")
-
 	}
 	if q.Operation == "removeSnapshot" && err == nil {
 		a.releaseAdmission(s.ID, "snapshot")

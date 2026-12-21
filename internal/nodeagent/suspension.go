@@ -7,11 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/worker"
 	"log"
 	"path/filepath"
 	"time"
 )
+
+const maxSealedDynamicRoutes = 64 << 10
 
 // A current-cycle record is kept in the existing authority journal so stopped
 // SQLite backups carry it with operations, bindings, deadlines and custody.
@@ -19,19 +23,20 @@ import (
 // restore. Only an explicit same-operation command can redeliver desired-state
 // pause/resume; Reconcile remains read-only at the native seam.
 type suspensionRecord struct {
-	Format          int                     `json:"format,omitempty"`
-	Remote          *remoteSuspensionSource `json:"remote,omitempty"`
-	Backings        []suspensionBacking     `json:"backings,omitempty"`
-	Key             string                  `json:"key"`
-	Digest          string                  `json:"digest"`
-	Stage           string                  `json:"stage"`
-	Origin          string                  `json:"origin"`
-	FreezeKey       string                  `json:"freezeKey"`
-	SnapshotID      string                  `json:"snapshotID,omitempty"`
-	EnvdObservation core.EnvdObservation    `json:"envdObservation,omitzero"`
-	PreviousKey     string                  `json:"previousKey,omitempty"`
-	AutoPaused      bool                    `json:"autoPaused,omitempty"`
-	RetainUntil     time.Time               `json:"retainUntil,omitzero"`
+	Format              int                     `json:"format,omitempty"`
+	Remote              *remoteSuspensionSource `json:"remote,omitempty"`
+	Backings            []suspensionBacking     `json:"backings,omitempty"`
+	Key                 string                  `json:"key"`
+	Digest              string                  `json:"digest"`
+	Stage               string                  `json:"stage"`
+	Origin              string                  `json:"origin"`
+	FreezeKey           string                  `json:"freezeKey"`
+	SnapshotID          string                  `json:"snapshotID,omitempty"`
+	EnvdObservation     core.EnvdObservation    `json:"envdObservation,omitzero"`
+	PreviousKey         string                  `json:"previousKey,omitempty"`
+	AutoPaused          bool                    `json:"autoPaused,omitempty"`
+	RetainUntil         time.Time               `json:"retainUntil,omitzero"`
+	SealedDynamicRoutes []byte                  `json:"sealedDynamicRoutes,omitempty"`
 }
 
 func validSuspensionOperationID(id string) bool {
@@ -89,6 +94,28 @@ func (a *Agent) suspensionBackend(_ core.Instance) (worker.SuspensionEngine, boo
 	return backend, ok
 }
 
+// A new freeze replaces the prior cycle. Demotion without a live session
+// (including after a restart) must instead carry the frozen envelope forward.
+func (a *Agent) sealSuspensionRoutes(id string, r *suspensionRecord) error {
+	if r.Origin == "ready" {
+		r.SealedDynamicRoutes = nil
+	}
+	if len(a.dynamicRulesKey) != egressbroker.RulesEnvelopeKeySize {
+		return nil
+	}
+	_, _, dyn := a.sandboxBrokerSessionFor(id)
+	if len(dyn) == 0 {
+		return nil
+	}
+	defer egressbroker.ClearDynamicRoutes(dyn)
+	sealed, err := egressbroker.SealDynamicRoutes(a.dynamicRulesKey, a.cfg.ClusterID, id, dyn)
+	if err != nil || len(sealed) > maxSealedDynamicRoutes {
+		return errors.New("cannot seal dynamic routes")
+	}
+	r.SealedDynamicRoutes = sealed
+	return nil
+}
+
 func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response) {
 	a.mu.Lock()
 	if a.closed {
@@ -124,6 +151,9 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 		if !i.AutoPause || phase != "ready" || !a.instanceExpired(i) {
 			a.mu.Unlock()
 			return response{}
+		}
+		if q.Operation == "hibernate" {
+			defer a.observeOperation(observability.OpHibernate, time.Now(), &resp)
 		}
 		settleBy := a.wallTime().Add(a.autoPauseSettlementWindow()).UTC()
 		if !settleBy.After(i.ExpiresAt) {
@@ -240,6 +270,10 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 			}
 		}
 		r.Key, r.Digest, r.Origin = q.Key, digest(q), phase
+		if q.Operation != "resume" && a.sealSuspensionRoutes(i.ID, &r) != nil {
+			a.mu.Unlock()
+			return refused("egress_not_permitted")
+		}
 		if phase == "ready" {
 			r.FreezeKey = q.Key
 			r.AutoPaused = autoPause
@@ -544,6 +578,16 @@ func (a *Agent) finishSuspension(ctx context.Context, q command, i core.Instance
 		return pending()
 	}
 	a.scheduleExpiry(i.ID, i.ExpiresAt)
+	if !failure {
+		switch phase {
+		case "paused", "hibernated", "remote-hibernated":
+			a.emitSandboxEvent(observability.EventSandboxSuspended, i)
+		case "running":
+			if q.Operation == "resume" {
+				a.emitSandboxEvent(observability.EventSandboxResumed, i)
+			}
+		}
+	}
 	if out.Instance != nil {
 		d := a.descriptorInstance(out.Instance.core())
 		out.Instance = &d
@@ -774,6 +818,7 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 			}
 			a.closeRemoteRangeReader(i.ID)
 			a.forgetBalloon(i.ID)
+			a.retireSandboxBrokerSession(i.ID)
 			if a.releaseSandboxVolumes(ctx, i.ID, true, false) != nil {
 				return unknown()
 			}
@@ -802,6 +847,9 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 				return unknown()
 			}
 			if r.Origin == "paused" {
+				if err := a.restoreSealedDynamicRoutes(i.ID, i.Egress.CredentialRoutes, r.SealedDynamicRoutes); err != nil {
+					return a.finishSuspension(ctx, q, i, r, "paused", true)
+				}
 				if !stage("resume-intent") {
 					return unknown()
 				}
@@ -813,13 +861,18 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 				if !ok || !a.proveCheckpointArtifact(ctx, s) {
 					return unknown()
 				}
+				if err := a.restoreSealedDynamicRoutes(i.ID, i.Egress.CredentialRoutes, r.SealedDynamicRoutes); err != nil {
+					return a.finishSuspension(ctx, q, i, r, "hibernated", true)
+				}
 				restore, err := a.resumeVolumes(ctx, i.ID)
 				if err != nil {
+					a.retireSandboxBrokerSession(i.ID)
 					return a.finishSuspension(ctx, q, i, r, "hibernated", true)
 				}
 				if err = backend.RestoreSuspended(restore, i, storage, s, intent); err != nil {
 					var cleanup interface{ CleanupComplete() bool }
 					if errors.As(err, &cleanup) && cleanup.CleanupComplete() && a.proveSuspensionAbsent(ctx, i) && a.releaseSandboxVolumes(ctx, i.ID, true, true) == nil {
+						a.retireSandboxBrokerSession(i.ID)
 						return a.finishSuspension(ctx, q, i, r, "hibernated", true)
 					}
 					return unknown()

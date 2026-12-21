@@ -141,6 +141,7 @@ func (a *Agent) diagnosticCommand(parent context.Context, command command, fence
 	}
 	n := diagnostics.Node{Version: diagnostics.Version, ObservedAt: time.Now().UTC(), Owner: owner, Availability: "available", Operations: []diagnostics.Operation{}}
 	if q.Kind == "summary" {
+		a.syncREDMetrics()
 		if snapshot := a.infoEnvelope.current.Load(); snapshot != nil {
 			n.AdmissionReasonCode = snapshot.admissionReason
 		}
