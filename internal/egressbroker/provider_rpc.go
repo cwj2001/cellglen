@@ -2,13 +2,16 @@ package egressbroker
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -61,13 +64,18 @@ type CredentialProvider interface {
 
 // RemoteCredentialProviderConfig selects exactly one local socket or mTLS endpoint.
 type RemoteCredentialProviderConfig struct {
-	SocketPath      string           `json:"socketPath,omitempty"`      // Canonical absolute Unix socket path.
-	Endpoint        string           `json:"endpoint,omitempty"`        // HTTPS base URL, optionally including a path prefix.
-	TLSConfig       *tls.Config      `json:"-"`                         // Required for HTTPS; must supply a client certificate.
-	Timeout         time.Duration    `json:"timeout,omitempty"`         // Per RPC; defaults to 5s, maximum 30s.
-	RefreshMargin   time.Duration    `json:"refreshMargin,omitempty"`   // Stop reusing credentials this early; defaults to 30s.
-	MaxCacheEntries int              `json:"maxCacheEntries,omitempty"` // Defaults to 4096.
-	Now             func() time.Time `json:"-"`
+	SocketPath           string           `json:"socketPath,omitempty"` // Canonical absolute Unix socket path.
+	Endpoint             string           `json:"endpoint,omitempty"`   // HTTPS base URL, optionally including a path prefix.
+	CertFile             string           `json:"certFile,omitempty"`
+	KeyFile              string           `json:"keyFile,omitempty"`
+	CAFile               string           `json:"caFile,omitempty"`
+	TLSConfig            *tls.Config      `json:"-"` // In-memory alternative to the three mTLS files.
+	TimeoutSeconds       int              `json:"timeoutSeconds,omitempty"`
+	RefreshMarginSeconds int              `json:"refreshMarginSeconds,omitempty"`
+	Timeout              time.Duration    `json:"timeout,omitempty"`         // Per RPC; defaults to 5s, maximum 30s.
+	RefreshMargin        time.Duration    `json:"refreshMargin,omitempty"`   // Stop reusing credentials this early; defaults to 30s.
+	MaxCacheEntries      int              `json:"maxCacheEntries,omitempty"` // Defaults to 4096.
+	Now                  func() time.Time `json:"-"`
 
 	transport http.RoundTripper `json:"-"` // Test-only transport override.
 }
@@ -89,48 +97,35 @@ type RemoteCredentialProvider struct {
 	flights singleflight.Group
 }
 
-// NewRemoteCredentialProvider validates cfg without dialing the provider.
-func NewRemoteCredentialProvider(cfg RemoteCredentialProviderConfig) (*RemoteCredentialProvider, error) {
+// validate checks only fields; offline configuration checks must not open files.
+func (cfg RemoteCredentialProviderConfig) validate() (*url.URL, error) {
 	if (cfg.SocketPath == "") == (cfg.Endpoint == "") || cfg.Timeout < 0 || cfg.Timeout > 30*time.Second ||
-		cfg.RefreshMargin < 0 || cfg.MaxCacheEntries < 0 {
+		cfg.RefreshMargin < 0 || cfg.MaxCacheEntries < 0 || cfg.TimeoutSeconds < 0 || cfg.TimeoutSeconds > 30 ||
+		cfg.RefreshMarginSeconds < 0 || time.Duration(cfg.RefreshMarginSeconds) > math.MaxInt64/time.Second ||
+		cfg.Timeout != 0 && cfg.TimeoutSeconds != 0 || cfg.RefreshMargin != 0 && cfg.RefreshMarginSeconds != 0 {
 		return nil, ErrCredentialProviderConfigInvalid
 	}
-	if cfg.Timeout == 0 {
-		cfg.Timeout = 5 * time.Second
-	}
-	if cfg.RefreshMargin == 0 {
-		cfg.RefreshMargin = 30 * time.Second
-	}
-	if cfg.MaxCacheEntries == 0 {
-		cfg.MaxCacheEntries = 4096
-	}
-	if cfg.Now == nil {
-		cfg.Now = time.Now
-	}
-
-	dialer := &net.Dialer{Timeout: cfg.Timeout}
-	tr := &http.Transport{DialContext: dialer.DialContext, TLSHandshakeTimeout: cfg.Timeout}
-	endpoint := "http://unix" + credentialResolvePath
+	hasFiles := cfg.CertFile != "" || cfg.KeyFile != "" || cfg.CAFile != ""
 	if path := cfg.SocketPath; path != "" {
-		if !isCanonicalAbsPath(path) || hasASCIIControl(path) || cfg.TLSConfig != nil {
+		if !isCanonicalAbsPath(path) || hasASCIIControl(path) || cfg.TLSConfig != nil || hasFiles {
 			return nil, ErrCredentialProviderConfigInvalid
 		}
-		tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "unix", path)
-		}
-	} else {
-		u, err := url.Parse(cfg.Endpoint)
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
-			strings.ContainsAny(cfg.Endpoint, "?#") || strings.HasSuffix(u.Host, ":") {
+		return nil, nil
+	}
+	u, err := url.Parse(cfg.Endpoint)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
+		strings.ContainsAny(cfg.Endpoint, "?#") || strings.HasSuffix(u.Host, ":") {
+		return nil, ErrCredentialProviderConfigInvalid
+	}
+	if port := u.Port(); port != "" {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
 			return nil, ErrCredentialProviderConfigInvalid
 		}
-		if port := u.Port(); port != "" {
-			if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
-				return nil, ErrCredentialProviderConfigInvalid
-			}
-		}
-		tc := cfg.TLSConfig.Clone()
-		if tc == nil || tc.InsecureSkipVerify || (len(tc.Certificates) == 0 && tc.GetClientCertificate == nil) {
+	}
+	if tc := cfg.TLSConfig; tc != nil {
+		minVersion := cmp.Or(tc.MinVersion, tls.VersionTLS12)
+		if hasFiles || tc.InsecureSkipVerify || (len(tc.Certificates) == 0 && tc.GetClientCertificate == nil) ||
+			minVersion < tls.VersionTLS12 || tc.MaxVersion != 0 && tc.MaxVersion < minVersion {
 			return nil, ErrCredentialProviderConfigInvalid
 		}
 		for _, cert := range tc.Certificates {
@@ -138,13 +133,80 @@ func NewRemoteCredentialProvider(cfg RemoteCredentialProviderConfig) (*RemoteCre
 				return nil, ErrCredentialProviderConfigInvalid
 			}
 		}
-		if tc.MinVersion == 0 {
-			tc.MinVersion = tls.VersionTLS12
+	} else {
+		for _, path := range [...]string{cfg.CertFile, cfg.KeyFile, cfg.CAFile} {
+			if !isCanonicalAbsPath(path) || hasASCIIControl(path) {
+				return nil, ErrCredentialProviderConfigInvalid
+			}
 		}
-		if tc.MinVersion < tls.VersionTLS12 || (tc.MaxVersion != 0 && tc.MaxVersion < tc.MinVersion) {
-			return nil, ErrCredentialProviderConfigInvalid
+	}
+	return u, nil
+}
+
+func (cfg RemoteCredentialProviderConfig) loadTLSConfig() (*tls.Config, error) {
+	if cfg.TLSConfig != nil {
+		tc := cfg.TLSConfig.Clone()
+		tc.MinVersion = cmp.Or(tc.MinVersion, tls.VersionTLS12)
+		return tc, nil
+	}
+	cert, err := readCABundlePEM(cfg.CertFile)
+	if err != nil {
+		return nil, ErrCredentialProviderConfigInvalid
+	}
+	key, err := readPrivateFile(cfg.KeyFile)
+	if err != nil {
+		return nil, ErrCredentialProviderConfigInvalid
+	}
+	pair, err := tls.X509KeyPair(cert, key)
+	clear(key)
+	if err != nil {
+		return nil, ErrCredentialProviderConfigInvalid
+	}
+	roots, err := loadCABundle(cfg.CAFile)
+	if err != nil {
+		return nil, ErrCredentialProviderConfigInvalid
+	}
+	return &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair}, RootCAs: roots}, nil
+}
+
+// NewRemoteCredentialProvider validates cfg without dialing the provider.
+func NewRemoteCredentialProvider(cfg RemoteCredentialProviderConfig) (*RemoteCredentialProvider, error) {
+	return newRemoteCredentialProvider(cfg, nil, nil)
+}
+
+func newRemoteCredentialProvider(cfg RemoteCredentialProviderConfig, protected []netip.Prefix, resolver IPResolver) (*RemoteCredentialProvider, error) {
+	u, err := cfg.validate()
+	if err != nil {
+		return nil, err
+	}
+	cfg.Timeout = cmp.Or(cfg.Timeout, time.Duration(cfg.TimeoutSeconds)*time.Second, 5*time.Second)
+	cfg.RefreshMargin = cmp.Or(cfg.RefreshMargin, time.Duration(cfg.RefreshMarginSeconds)*time.Second, 30*time.Second)
+	if cfg.MaxCacheEntries == 0 {
+		cfg.MaxCacheEntries = 4096
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+
+	tr := &http.Transport{TLSHandshakeTimeout: cfg.Timeout}
+	endpoint := "http://unix" + credentialResolvePath
+	if path := cfg.SocketPath; path != "" {
+		dialer := &net.Dialer{Timeout: cfg.Timeout}
+		tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "unix", path)
 		}
-		tr.TLSClientConfig = tc
+	} else {
+		tr.TLSClientConfig, err = cfg.loadTLSConfig()
+		if err != nil {
+			return nil, err
+		}
+		// An explicit private IP can identify a local provider, but DNS cannot
+		// redirect to one and operator-protected prefixes always take precedence.
+		var pinned []netip.Prefix
+		if ip, err := netip.ParseAddr(u.Hostname()); err == nil && (ip.IsPrivate() || ip.IsLoopback()) {
+			pinned = []netip.Prefix{netip.PrefixFrom(ip, ip.BitLen())}
+		}
+		tr.DialContext = newRouteDialer(u.Hostname(), cmp.Or(u.Port(), "443"), protected, nil, len(pinned) != 0, pinned, resolver, cfg.Timeout)
 		endpoint = u.JoinPath(credentialResolvePath).String()
 	}
 	if cfg.transport == nil {

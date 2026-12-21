@@ -216,6 +216,72 @@ func TestWorkspaceCheckpointSymlinkEscape(t *testing.T) {
 	}
 }
 
+func TestWorkspaceCheckpointLinkChains(t *testing.T) {
+	c := checkpointFixture(t, 0)
+	dir := filepath.Join(c.root, "d1", "d2")
+	checkpointOK(t, os.MkdirAll(dir, 0o700))
+	checkpointOK(t, os.Symlink("../..", filepath.Join(dir, "shallow")))
+	link := filepath.Join(dir, "escape")
+	for _, target := range []string{"shallow/../../etc/shadow", "escape", c.root + "/../" + filepath.Base(c.root)} {
+		checkpointOK(t, os.Symlink(target, link))
+		if _, err := c.Create("bad"); !errors.Is(err, ErrCheckpointSymlinkEscape) {
+			t.Fatalf("accepted link %q: %v", target, err)
+		}
+		checkpointOK(t, os.Remove(link))
+	}
+	for i := range 40 {
+		checkpointOK(t, os.Symlink(fmt.Sprint(i+1), filepath.Join(dir, fmt.Sprint(i))))
+	}
+	_, err := c.Create("limit")
+	checkpointOK(t, err)
+	checkpointOK(t, os.Symlink("0", link))
+	if _, err := c.Create("too-deep"); !errors.Is(err, ErrCheckpointSymlinkEscape) {
+		t.Fatalf("41-link chain: %v", err)
+	}
+}
+
+func TestWorkspaceCheckpointCrossDeviceRestore(t *testing.T) {
+	state, err := os.MkdirTemp("/dev/shm", "checkpoints-")
+	if err != nil {
+		t.Skipf("no temporary filesystem: %v", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(state) })
+	c, err := NewWorkspaceCheckpointer(WorkspaceCheckpointConfig{Root: t.TempDir(), StateDir: state})
+	checkpointOK(t, err)
+	if c.canRename {
+		t.Skip("test directories share a filesystem")
+	}
+	dir := filepath.Join(c.root, "d1", "d2")
+	checkpointOK(t, os.MkdirAll(dir, 0o700))
+	checkpointOK(t, os.Symlink("../..", filepath.Join(dir, "shallow")))
+	_, err = c.Create("saved")
+	checkpointOK(t, err)
+	checkpointOK(t, os.RemoveAll(dir))
+	live := filepath.Join(c.root, "live")
+	checkpointOK(t, os.WriteFile(live, []byte("keep"), 0o600))
+	before, err := os.Stat(c.root)
+	checkpointOK(t, err)
+	// Only the snapshot contains the intermediate link.
+	bad := filepath.Join(c.snapshots, "saved", "d1", "d2", "escape")
+	checkpointOK(t, os.Symlink("shallow/../../etc/shadow", bad))
+	if err := c.Restore("saved"); !errors.Is(err, ErrCheckpointSymlinkEscape) {
+		t.Fatalf("restore unsafe snapshot: %v", err)
+	}
+	if data, err := os.ReadFile(live); err != nil || string(data) != "keep" {
+		t.Fatalf("failed staging lost the live workspace: %v", err)
+	}
+	checkpointOK(t, os.Remove(bad))
+	checkpointOK(t, c.Restore("saved"))
+	after, err := os.Stat(c.root)
+	checkpointOK(t, err)
+	if os.SameFile(before, after) {
+		t.Fatal("restore did not swap in the staged directory")
+	}
+	if target, err := os.Readlink(filepath.Join(dir, "shallow")); err != nil || target != "../.." {
+		t.Fatalf("restored link: %q, %v", target, err)
+	}
+}
+
 func TestWorkspaceCheckpointStageFailure(t *testing.T) {
 	c := checkpointFixture(t, 0)
 	file := filepath.Join(c.root, "live")
@@ -326,6 +392,42 @@ func TestWorkspaceCheckpointSwapFailure(t *testing.T) {
 		t.Fatalf("failed swap changed workspace: %v", got)
 	}
 	checkNoCheckpointTemps(t, state)
+}
+
+func TestWorkspaceCheckpointRollbackRetainsBackup(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires enforcement of directory write permissions")
+	}
+	root := t.TempDir()
+	dir := filepath.Join(root, "a")
+	cfg := WorkspaceCheckpointConfig{Root: root, StateDir: filepath.Join(dir, ".state")}
+	c, err := NewWorkspaceCheckpointer(cfg)
+	checkpointOK(t, err)
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	checkpointOK(t, os.WriteFile(filepath.Join(root, "z"), nil, 0o600))
+	_, err = c.Create("saved")
+	checkpointOK(t, err)
+	checkpointOK(t, os.WriteFile(filepath.Join(dir, "live"), []byte("keep"), 0o600))
+	// Installing "a" makes it read-only; moving "z" out of the read-only stage
+	// then fails, and rollback cannot put the live file back into "a".
+	saved := filepath.Join(c.snapshots, "saved")
+	checkpointOK(t, os.Chmod(filepath.Join(saved, "a"), 0o555))
+	checkpointOK(t, os.Chmod(saved, 0o555))
+	t.Cleanup(func() { os.Chmod(saved, 0o700) })
+	if err := c.Restore("saved"); err == nil || !strings.Contains(err.Error(), "rollback") {
+		t.Fatalf("missing rollback failure: %v", err)
+	}
+	checkpointOK(t, os.Chmod(dir, 0o700))
+	_, err = NewWorkspaceCheckpointer(cfg) // Startup cleanup must not sweep the backup.
+	checkpointOK(t, err)
+	backups, err := filepath.Glob(filepath.Join(c.stateDir, "*", "a", "live"))
+	checkpointOK(t, err)
+	if len(backups) != 1 {
+		t.Fatalf("expected one recoverable live file, got %v", backups)
+	}
+	if data, err := os.ReadFile(backups[0]); err != nil || string(data) != "keep" {
+		t.Fatalf("lost live file: %v", err)
+	}
 }
 
 func TestWorkspaceCheckpointRedirectedState(t *testing.T) {

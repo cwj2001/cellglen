@@ -357,11 +357,9 @@ func normalizeConfig(cfg Config, opts Options) (Config, error) {
 	cfg.ProtectedPrefixes = prot
 	if cfg.CredentialProvider != nil {
 		pCfg := *cfg.CredentialProvider
-		p, err := NewRemoteCredentialProvider(pCfg)
-		if err != nil {
+		if _, err := pCfg.validate(); err != nil {
 			return Config{}, err
 		}
-		_ = p.Close()
 		cfg.CredentialProvider = &pCfg
 	}
 	if cfg.DynamicCAFile != "" && !isCanonicalAbsPath(cfg.DynamicCAFile) {
@@ -467,7 +465,7 @@ func normalizeConfig(cfg Config, opts Options) (Config, error) {
 	return cfg, nil
 }
 
-// ValidateConfigFiles verifies static config fields AND opens every configured
+// ValidateConfigFiles verifies static config fields, provider mTLS files, every
 // secretFile (mode 0600, owned, regular, single-link, nonsymlink, valid value)
 // and optional caFile (regular, nonsymlink, non-group/world-writable PEM).
 // Errors never include secret values or file paths.
@@ -476,10 +474,15 @@ func ValidateConfigFiles(cfg Config) error {
 	if err != nil {
 		return err
 	}
-	return validateConfigFiles(norm)
+	if p := norm.CredentialProvider; p != nil && p.CertFile != "" {
+		if _, err := p.loadTLSConfig(); err != nil {
+			return err
+		}
+	}
+	return validateRouteFiles(norm)
 }
 
-func validateConfigFiles(norm Config) error {
+func validateRouteFiles(norm Config) error {
 	if norm.DynamicCAFile != "" {
 		if _, err := loadCABundle(norm.DynamicCAFile); err != nil {
 			return err

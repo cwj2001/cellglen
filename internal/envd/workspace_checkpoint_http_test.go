@@ -56,7 +56,10 @@ func TestServerWorkspaceCheckpoints(t *testing.T) {
 	request("POST", "/a%2Fb/restore", "", 400)
 	request("DELETE", "/.bad", "", 400)
 	request("POST", "/save/unknown", "", 404)
-	for _, bad := range []string{"relative", root + "/./dir"} {
+	outside := t.TempDir()
+	escape := filepath.Join(root, "escape")
+	checkpointOK(t, os.Symlink(outside, escape))
+	for _, bad := range []string{"relative", root + "/./dir", "/", "/etc", outside, escape} {
 		request("POST", "", fmt.Sprintf(`{"name":"save","rootPath":%q}`, bad), 400)
 		query := "?rootPath=" + url.QueryEscape(bad)
 		request("GET", query, "", 400)
@@ -64,7 +67,8 @@ func TestServerWorkspaceCheckpoints(t *testing.T) {
 		request("DELETE", "/save"+query, "", 400)
 	}
 
-	other := filepath.Join(t.TempDir(), "second workspace")
+	checkpointOK(t, os.Remove(escape))
+	other := filepath.Join(root, "second workspace")
 	query := "?rootPath=" + url.QueryEscape(other)
 	request("GET", query, "", 500)
 	checkpointOK(t, os.Mkdir(other, 0o700))
@@ -94,6 +98,40 @@ func TestServerWorkspaceCheckpoints(t *testing.T) {
 		request("DELETE", "/save"+tc.query, "", 204)
 		request("POST", "/save/restore"+tc.query, "", 404)
 		request("DELETE", "/save"+tc.query, "", 404)
+	}
+}
+
+func TestWorkspaceCheckpointRootLimit(t *testing.T) {
+	for _, base := range []string{"/", "/etc", "/proc"} {
+		s := &Server{cfg: Config{WorkspaceCheckpointRoot: base}}
+		if _, err := s.workspaceCheckpointer(""); err != errInvalidCheckpointRoot {
+			t.Fatalf("unsafe configured root %q: %v", base, err)
+		}
+	}
+	root := t.TempDir()
+	s, h, user := newTestServer(t, func(cfg *Config) { cfg.WorkspaceCheckpointRoot = root })
+	initTestServer(t, h, testTokenA, user, root, nil)
+	list := func(dir string, want int) {
+		t.Helper()
+		r := doReq(t, h, "GET", checkpointRoute+"?rootPath="+url.QueryEscape(dir), testTokenA, nil, nil)
+		if r.Code != want {
+			t.Fatalf("list %q: got %d, want %d", dir, r.Code, want)
+		}
+	}
+	list("", 200)
+	for i := range 15 {
+		dir := filepath.Join(root, fmt.Sprint(i))
+		checkpointOK(t, os.Mkdir(dir, 0o700))
+		list(dir, 200)
+	}
+	alias, extra := filepath.Join(root, "alias"), filepath.Join(root, "extra")
+	checkpointOK(t, os.Symlink("0", alias))
+	checkpointOK(t, os.Mkdir(extra, 0o700))
+	list(alias, 200)
+	list(extra, 429)
+	list(root, 200)
+	if len(s.checkpointers) != 16 {
+		t.Fatalf("cached %d roots", len(s.checkpointers))
 	}
 }
 

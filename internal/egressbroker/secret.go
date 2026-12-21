@@ -20,12 +20,9 @@ var (
 	ErrCAInvalid         = errors.New("credential_ca_invalid")
 )
 
-// readSecretFile opens a host-side secret file without following symlinks,
-// verifies regular single-link 0600 ownership by the effective UID, reads up
-// to MaxSecretBytes, trims at most one trailing LF/CRLF, and rejects empty or
-// control-character values (preventing HTTP header injection).
-// Callers MUST clear() the returned byte slice as soon as possible.
-func readSecretFile(path string) ([]byte, error) {
+// readPrivateFile reads a bounded, single-link 0600 file owned by the effective
+// UID without following symlinks. The caller must clear the returned bytes.
+func readPrivateFile(path string) ([]byte, error) {
 	if !isCanonicalAbsPath(path) {
 		return nil, ErrSecretInvalid
 	}
@@ -53,6 +50,14 @@ func readSecretFile(path string) ([]byte, error) {
 	if len(raw) == 0 || len(raw) > MaxSecretBytes {
 		clear(raw)
 		return nil, ErrSecretInvalid
+	}
+	return raw, nil
+}
+
+func readSecretFile(path string) ([]byte, error) {
+	raw, err := readPrivateFile(path)
+	if err != nil {
+		return nil, err
 	}
 	// Strip at most one trailing newline (\r\n or \n) for standard secret files.
 	trimmed := raw

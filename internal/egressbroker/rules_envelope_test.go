@@ -40,6 +40,32 @@ func TestRulesEnvelopeRoundTrip(t *testing.T) {
 	}
 }
 
+func TestDynamicRoutesEnvelopeLimit(t *testing.T) {
+	// 3 * 21808 base64 bytes + 83 bytes of canonical JSON + 29 bytes of framing.
+	value := bytes.Repeat([]byte("a"), 16356)
+	routes := []DynamicRoute{{
+		Host:    "upstream.example.com",
+		Headers: map[string][]byte{"X-A": value, "X-B": value, "X-C": value},
+	}}
+	key := make([]byte, RulesEnvelopeKeySize)
+	accepted, err := ValidateDynamicRoutes(routes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ClearDynamicRoutes(accepted)
+	envelope, err := SealDynamicRoutes(key, "cluster", "sandbox", accepted)
+	if err != nil || len(envelope) != 64<<10 {
+		t.Fatalf("at limit: sealed size %d, err %v", len(envelope), err)
+	}
+	routes[0].Host = "x" + routes[0].Host
+	if _, err := ValidateDynamicRoutes(routes); err == nil {
+		t.Fatal("accepted rules one byte over the sealed limit")
+	}
+	if _, err := SealDynamicRoutes(key, "cluster", "sandbox", routes); err == nil {
+		t.Fatal("sealed oversized rules")
+	}
+}
+
 func TestRulesEnvelopeEmpty(t *testing.T) {
 	key := make([]byte, RulesEnvelopeKeySize)
 	for _, routes := range [][]DynamicRoute{nil, {}} {
