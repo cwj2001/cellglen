@@ -62,13 +62,24 @@ func (p *placementHints) reportHint(h *PlacementCapacityHint, started time.Time)
 	}
 }
 
-func (a *Agent) placementHint() *PlacementCapacityHint {
-	s := a.infoEnvelope.current.Load()
-	if s == nil || s.closed || s.info.Placement == nil {
-		return nil
+// Each gate publication has a new pointer. It must span the capacity
+// observation's sequence allocation, not just the start of the read.
+func (a *Agent) observePlacement(ctx context.Context) (*placementSnapshot, worker.PlacementCapacityObservation) {
+	for {
+		s := a.infoEnvelope.current.Load()
+		if s == nil || s.closed {
+			return s, worker.PlacementCapacityObservation{}
+		}
+		obs := a.resources.ObservePlacementCapacity(ctx)
+		if obs.ResourceSequence == 0 || s == a.infoEnvelope.current.Load() {
+			return s, obs
+		}
 	}
-	obs := a.resources.ObservePlacementCapacity(context.Background())
-	if obs.ResourceSequence == 0 {
+}
+
+func (a *Agent) placementHint() *PlacementCapacityHint {
+	s, obs := a.observePlacement(context.Background())
+	if obs.ResourceSequence == 0 || s.info.Placement == nil {
 		return nil
 	}
 	return &PlacementCapacityHint{
@@ -449,14 +460,13 @@ func (a *Agent) routineInfo(ctx context.Context) response {
 	if ctx.Err() != nil {
 		return refused("request_cancelled")
 	}
-	snapshot := a.infoEnvelope.current.Load()
-	if snapshot.closed {
+	snapshot, obs := a.observePlacement(ctx)
+	if snapshot == nil || snapshot.closed {
 		return refused("closed")
 	}
 	info := a.copyInfoEnvelope(snapshot)
 	info.AdmissionReasonCode = snapshot.admissionReason
 	slots := snapshot.slots
-	obs := a.resources.ObservePlacementCapacity(ctx)
 	c := obs.Capacity
 	info.Conditions = a.observeNodeConditions(c, snapshot.admissionReason)
 	info.Heartbeat.CPUCapacityMilli = c.CapacityCPUMilli

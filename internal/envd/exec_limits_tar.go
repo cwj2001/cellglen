@@ -6,6 +6,7 @@ package envd
 import (
 	"archive/tar"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -533,7 +534,8 @@ func extractTarEntry(rootFD int, name string, hdr *tar.Header, tr *tar.Reader, l
 	if perm == 0 {
 		perm = 0o644
 	}
-	fd, created, err := openTarFile(parent, leaf)
+	temp := ".cellglen-tar-" + rand.Text()
+	fd, err := unix.Openat(parent, temp, unix.O_WRONLY|unix.O_CLOEXEC|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return err
 	}
@@ -545,37 +547,49 @@ func extractTarEntry(rootFD int, name string, hdr *tar.Header, tr *tar.Reader, l
 	if err == nil {
 		err = f.Chmod(os.FileMode(perm))
 	}
+	if err == nil {
+		err = setTarFileTimes(fd, hdr)
+	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
-	if err != nil && created {
-		_ = unix.Unlinkat(parent, leaf, 0)
+	if err == nil {
+		err = publishTarFile(parent, temp, leaf)
+	}
+	if err != nil {
+		_ = unix.Unlinkat(parent, temp, 0)
 	}
 	return err
 }
 
-func openTarFile(parent int, leaf string) (int, bool, error) {
-	const writeFlags = unix.O_WRONLY | unix.O_CLOEXEC
-	fd, err := unix.Openat(parent, leaf, writeFlags|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW, 0o600)
-	if err != unix.EEXIST {
-		return fd, err == nil, err
+func setTarFileTimes(fd int, hdr *tar.Header) error {
+	var times [2]unix.Timespec
+	for i, t := range [2]time.Time{hdr.AccessTime, hdr.ModTime} {
+		if t.IsZero() {
+			times[i].Nsec = unix.UTIME_OMIT
+			continue
+		}
+		ts, err := unix.TimeToTimespec(t)
+		if err != nil {
+			return err
+		}
+		times[i] = ts
 	}
-	// Inspect the inode without opening a device or FIFO. Reopen this exact
-	// inode for truncation, not a name that may now refer to a different file.
-	fd, err = unix.Openat(parent, leaf, unix.O_PATH|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
-	if err != nil {
-		return -1, false, err
-	}
-	defer unix.Close(fd)
+	return unix.UtimesNanoAt(fd, "", times[:], unix.AT_EMPTY_PATH)
+}
+
+func publishTarFile(parent int, temp, leaf string) error {
+	// Check the destination without opening a device or following a symlink.
+	// Rename replaces the directory entry, never the inode behind a link.
 	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		return -1, false, err
+	if err := unix.Fstatat(parent, leaf, &st, unix.AT_SYMLINK_NOFOLLOW); err == nil {
+		if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 {
+			return errors.New("refusing to overwrite a special or multiply linked file")
+		}
+	} else if err != unix.ENOENT {
+		return err
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 {
-		return -1, false, errors.New("refusing to overwrite a special or multiply linked file")
-	}
-	writeFD, err := unix.Open(fmt.Sprintf("/proc/self/fd/%d", fd), writeFlags|unix.O_TRUNC, 0)
-	return writeFD, false, err
+	return unix.Renameat(parent, temp, parent, leaf)
 }
 
 func chownTarSymlink(parent int, leaf string, owner *UserInfo) error {

@@ -7,6 +7,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/guestproxy"
@@ -176,6 +178,37 @@ func TestPostFilesExtractTarRejectsUnsafePaths(t *testing.T) {
 			}
 			requireTarAbsent(t, filepath.Join(outside, "written"), filepath.Join(outside, "new"), filepath.Join(root, "bad"))
 		})
+	}
+}
+
+func TestPostFilesExtractTarInterruptedOverwrite(t *testing.T) {
+	_, h, user := newTestServer(t)
+	dir := t.TempDir()
+	initTestServer(t, h, testTokenA, user, dir, nil)
+	path := filepath.Join(dir, "file")
+	if err := os.WriteFile(path, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	archive := limitsTar(t, tar.Header{Name: "file", Size: 4})
+	for _, tc := range []struct {
+		err    error
+		status int
+	}{
+		{io.EOF, http.StatusBadRequest},
+		{context.Canceled, http.StatusBadRequest},
+		{syscall.ENOSPC, http.StatusInsufficientStorage},
+	} {
+		body := io.MultiReader(bytes.NewReader(archive[:512+2]), iotest.ErrReader(tc.err))
+		res := doReq(t, h, http.MethodPost, "/files?extract=tar", testTokenA, body, nil)
+		if res.Code != tc.status {
+			t.Fatalf("%v: status=%d, body=%s", tc.err, res.Code, res.Body)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != "original" {
+			t.Fatalf("%v: original changed: %q, %v", tc.err, got, err)
+		}
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+			t.Fatalf("%v: partial file left behind: %v, %v", tc.err, entries, err)
+		}
 	}
 }
 

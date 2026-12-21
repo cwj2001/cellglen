@@ -282,6 +282,33 @@ func TestExtractTarValidArchive(t *testing.T) {
 	}
 }
 
+func TestExtractTarPublishesCompleteReplacement(t *testing.T) {
+	dir := t.TempDir()
+	name := filepath.Join(dir, "file")
+	if err := os.WriteFile(name, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old, err := os.Open(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	mod := time.Unix(1700000000, 123456789)
+	data := limitsTar(t, tar.Header{Name: "file", Size: 3, Mode: 0o750, ModTime: mod, Format: tar.FormatPAX})
+	if err := ExtractTarArchive(bytes.NewReader(data), dir, TarExtractLimits{}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(old); err != nil || string(got) != "original" {
+		t.Fatalf("open destination changed: %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(name); err != nil || string(got) != "xxx" {
+		t.Fatalf("replacement: %q, %v", got, err)
+	}
+	if st, err := os.Stat(name); err != nil || st.Mode().Perm() != 0o750 || !st.ModTime().Equal(mod) {
+		t.Fatalf("replacement metadata: %v, %v", st, err)
+	}
+}
+
 func TestExtractTarBombLimits(t *testing.T) {
 	first := tar.Header{Name: "first", Size: 4}
 	extra := tar.Header{Name: "extra", Size: 4}

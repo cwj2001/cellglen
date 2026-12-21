@@ -35,8 +35,9 @@ type TLSFiles struct {
 }
 
 type tlsIdentity struct {
-	cert  *core.CertReloader
-	roots *x509.CertPool
+	cert   *core.CertReloader
+	roots  *x509.CertPool
+	verify func(*tls.Certificate) error
 }
 
 type PSIConfig struct {
@@ -241,7 +242,7 @@ func loadTLSIdentity(c TLSFiles, own string, usages []x509.ExtKeyUsage) (*tlsIde
 	if !roots.AppendCertsFromPEM(data) {
 		return nil, errors.New("invalid node TLS trust")
 	}
-	cert, err := core.NewServiceCertReloader(c.CertFile, c.KeyFile, func(pair *tls.Certificate) error {
+	verify := func(pair *tls.Certificate) error {
 		if cn := pair.Leaf.Subject.CommonName; cn == "" || own != "" && cn != own {
 			return errors.New("TLS certificate role identity mismatch")
 		}
@@ -264,11 +265,12 @@ func loadTLSIdentity(c TLSFiles, own string, usages []x509.ExtKeyUsage) (*tlsIde
 			}
 		}
 		return nil
-	})
+	}
+	cert, err := core.NewServiceCertReloader(c.CertFile, c.KeyFile, verify)
 	if err != nil {
 		return nil, err
 	}
-	return &tlsIdentity{cert: cert, roots: roots}, nil
+	return &tlsIdentity{cert: cert, roots: roots, verify: verify}, nil
 }
 
 func tlsMaterial(c TLSFiles, own string) (*tls.Config, error) {
@@ -327,10 +329,10 @@ func InjectTraceparent(r *http.Request) {
 }
 
 func transport(c TLSFiles, own, peer string) (*http.Transport, error) {
-	// A new directory pin still requires valid files. Existing transports keep
-	// their last good identity even if this check rejects the new peer.
+	// Validate against the pinned roots and roles without publishing a
+	// rotation outside the service's reload transaction.
 	if c.live != nil {
-		if err := c.live.cert.Reload(); err != nil {
+		if _, err := core.NewServiceCertReloader(c.CertFile, c.KeyFile, c.live.verify); err != nil {
 			return nil, err
 		}
 	}

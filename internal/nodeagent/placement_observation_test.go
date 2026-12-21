@@ -17,7 +17,8 @@ import (
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
-func TestCommandPlacementHints(t *testing.T) {
+func placementHintHarness(t *testing.T) *harness {
+	t.Helper()
 	h := batchHarness(t, 2, 1)
 	ctx := t.Context()
 	// Wait for a valid counter delta before exercising the real command wire.
@@ -25,6 +26,12 @@ func TestCommandPlacementHints(t *testing.T) {
 	mustOK(t, err)
 	mustOK(t, claim.Finish(false, false))
 	mustOK(t, h.client.ApplyPolicy(ctx, NodePolicy{Version: 1, MaxInstances: 1, MaxSnapshots: 1}))
+	return h
+}
+
+func TestCommandPlacementHints(t *testing.T) {
+	h := placementHintHarness(t)
+	ctx := t.Context()
 	info, err := h.client.Info(ctx)
 	mustOK(t, err)
 	seq := info.Placement.ResourceSequence
@@ -83,6 +90,39 @@ func TestCommandPlacementHints(t *testing.T) {
 	var e *Error
 	if !errors.As(err, &e) || e.AuthenticatedDisposition() || NotAccepted(err) || e.PlacementHint != nil {
 		t.Fatalf("owner mismatch supplied a disposition or hint: %v", err)
+	}
+}
+
+type delayedPlacementRead struct {
+	context.Context
+	checks int
+	delay  func()
+}
+
+func (c *delayedPlacementRead) Err() error {
+	c.checks++
+	if c.checks == 2 { // Capacity checks cancellation after Info has loaded the gate.
+		c.delay()
+	}
+	return c.Context.Err()
+}
+
+func TestPlacementDelayedInfoCannotReopenGateAfterCreate(t *testing.T) {
+	h := placementHintHarness(t)
+	ctx := t.Context()
+	var hint *PlacementCapacityHint
+	h.client.SetPlacementHintObserver(func(got *PlacementCapacityHint, _ time.Duration) { hint = got })
+	delayed := &delayedPlacementRead{Context: ctx, delay: func() {
+		_, err := h.client.Create(ctx, h.request())
+		mustOK(t, err)
+	}}
+	info := h.agent.routineInfo(delayed).Info
+	if hint == nil || hint.CreateGateOpen || hint.ResourceSequence == 0 {
+		t.Fatalf("create did not publish a closed gate: %+v", hint)
+	}
+	p := info.Placement
+	if p.ResourceSequence <= hint.ResourceSequence || p.CreateGate.State != "closed" || info.Heartbeat.Accepting {
+		t.Fatalf("delayed Info after hint %d: sequence=%d gate=%s", hint.ResourceSequence, p.ResourceSequence, p.CreateGate.State)
 	}
 }
 

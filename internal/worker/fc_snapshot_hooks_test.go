@@ -3,6 +3,7 @@ package worker
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http/httptest"
 	"os"
@@ -59,12 +60,30 @@ func TestSnapshotHooksCaptureAndAbort(t *testing.T) {
 	}
 	f.validatedTemplate.LifecycleHooks = ""
 	i.Metadata = map[string]string{"cellglen.lifecycleHooks": `{"beforeSnapshot":["/bin/false"]}`}
-	if _, err := f.Capture(t.Context(), i, "failed"); !errors.Is(err, ErrLifecycleHookFailed) || driver.pauses != 1 {
-		t.Fatalf("failed hook did not abort before pause: pauses=%d err=%v", driver.pauses, err)
+	checkAbort := func(id string, clean bool) error {
+		t.Helper()
+		ref, err := f.Capture(t.Context(), i, id)
+		var startup *StartupError
+		if ref != "" || !errors.As(err, &startup) || startup.NativeStarted() || startup.CleanupComplete() != clean || driver.pauses != 1 {
+			t.Fatalf("%s: wrong pre-freeze disposition: ref=%q pauses=%d err=%+v", id, ref, driver.pauses, err)
+		}
+		if _, statErr := os.Stat(filepath.Join(c.Home, "snapshots", id)); os.IsNotExist(statErr) != clean {
+			t.Fatalf("%s: cleanup disagrees with directory: %v", id, statErr)
+		}
+		return err
+	}
+	if err := checkAbort("failed", true); !errors.Is(err, ErrLifecycleHookFailed) {
+		t.Fatal(err)
 	}
 	i.Metadata["cellglen.lifecycleHooks"] = `{"beforeSnapshot":["/bin/sleep","5"],"timeoutMs":100}`
-	if _, err := f.Capture(t.Context(), i, "timeout"); err == nil || !strings.Contains(err.Error(), "timeout") || driver.pauses != 1 {
-		t.Fatalf("hook timeout not enforced before pause: pauses=%d err=%v", driver.pauses, err)
+	if err := checkAbort("timeout", true); !strings.Contains(err.Error(), "timeout") {
+		t.Fatal(err)
+	}
+	// An unreadable capture descriptor prevents safe directory cleanup.
+	desc := filepath.Join(c.Home, "snapshots", "pending", fcDescriptorName)
+	i.Metadata["cellglen.lifecycleHooks"] = fmt.Sprintf(`{"beforeSnapshot":["/usr/bin/touch",%q,"missing/file"]}`, desc)
+	if err := checkAbort("pending", false); !errors.Is(err, ErrLifecycleHookFailed) {
+		t.Fatal(err)
 	}
 }
 
