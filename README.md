@@ -19,6 +19,8 @@
   <a href="ROADMAP.md"><strong>Roadmap</strong></a>
 </p>
 
+**CellGlen `v0.6.0`** ships bounded burst admission and spillover, zero-downtime credential rotation and active node drain, reconnectable guest PTY sessions, and an official `browser` template.
+
 ## Why CellGlen
 
 - **Self-hosted without Kubernetes:** Start on one Linux host with SQLite, or scale across KVM nodes with PostgreSQL (cold policy, node registry, and encrypted vault only—live sandbox state stays on execution nodes so database outages don't disrupt running VMs) and an optional standalone `data-gateway` that hot-refreshes from the PostgreSQL node registry without restarting.
@@ -27,6 +29,11 @@
 - **Auto-pause, chunked UFFD hibernation & live templates:** Enable `autoPause` for automatic hibernation on lease expiry with singleflight traffic wake-up and speculative `/prewarm`, `FCSDC1` zero-disk-write chunk-indexed UFFD paging, `virtio-balloon` + Linux PSI tiered demotion, `parZstd` incremental S3 checkpoints with HTTP Range GET restore, online OCI/Dockerfile template builds (`POST /v3/templates`), `getHost` subdomain + RFC 6455 WebSocket routing, signed URLs, and authenticated `tcpPorts` raw TCP tunnels.
 
 ## Benchmark highlights
+
+In the live KVM comparison at `c=128`, with AIMD write admission enabled, both `base-vsock` and `base-v050` (`netns`) admitted **128/128** on one node. With the write guard off, `base-v050` reached **43.89 creates/s** (`+29.7%`, `−33.5%` CPU per VM) and `base-vsock` reached **60.62 creates/s** (`+8.1%`). In a two-node `c=1000` burst, `base-vsock` admitted **140** at **88.48 creates/s** (P95 **889 ms**) and fast-shed **860** with `Retry-After: 1`, with no transport/timeout errors or orphan VMs. See the [v0.6.0 live KVM results](docs/operations/benchmarks.md#v060-live-kvm) for setups and full tables.
+
+<details>
+<summary>Historical v0.1.0 benchmark baselines</summary>
 
 <p align="center">
   <a href="docs/operations/benchmarks.md">
@@ -37,13 +44,13 @@
   </a>
 </p>
 
-Through **`v0.5.0`** (real Firecracker `v1.17.0` KVM baselines): air-gapped `virtio-vsock` bursts reach **`54.41 creates/s` (`+50.9%` vs. `netns`, P50 `-33.6%`)** at `c=32` and **`46.84 creates/s` (`+37.0%`)** at `c=64` with `0` netns/CID collisions; in-guest `FICLONE` `/workspace/checkpoints` hit **`1.87 ms`** create / **`2.02 ms`** restore P50 over public HTTPS; `1 -> 8` dirty `fork-from-step` completes in **`511.97 ms` (`64.0 ms/branch`, `88%` `S3-FIFO` hit ratio)**; 2-node `c=128` scales `+89.0%` (`48.75/s`), `16`-worker `virtio-balloon` reclaims **`6.51 GiB`** across `100` dirty VMs inside a `500`-VM host (`0` OOMs), and `virtio-blk discard` reclaims **`98.8%`** of freed ext4 space; plus `v0.2.0` (`4,493.1 ops/s` `exec`, `220.6 MiB/s` file RT) and `v0.1.0` (`4,989` active VMs on bare metal) baselines. Full setups and tables: [benchmarks and sizing](docs/operations/benchmarks.md) · [`validation/benchmarks/`](validation/benchmarks/README.md).
+</details>
 
 ## Quick start
 
 | Step | Guide |
 | --- | --- |
-| **1. Single-host install** | [Install v0.5.0 & bootstrap with `cellglen up`](docs/getting-started/installation.md) (Linux `/dev/kvm`) |
+| **1. Single-host install** | [Install v0.6.0 & bootstrap with `cellglen up`](docs/getting-started/installation.md) (Linux `/dev/kvm`) |
 | **2. First sandbox** | [Run your first sandbox](docs/getting-started/quickstart.md) — CLI · [Python](docs/examples/first-sandbox.py) · [Async](docs/examples/first-sandbox-async.py) · [JavaScript](docs/examples/first-sandbox.mjs) |
 | **3. Multi-node HA cluster** | [Deploy controllers, PostgreSQL, KVM nodes & data gateway](docs/getting-started/cluster.md) |
 | **4. Zero-trust egress** | [Run the isolation & credential-brokering demo](examples/zero-trust-demo/README.md) |

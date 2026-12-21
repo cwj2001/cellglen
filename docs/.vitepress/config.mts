@@ -74,7 +74,7 @@ export default defineConfig({
       pattern: 'https://github.com/cwj2001/cellglen/edit/main/docs/:path',
       text: 'Edit this page on GitHub'
     },
-    footer: { message: 'CellGlen v0.5.0 documentation · Apache-2.0' },
+    footer: { message: 'CellGlen v0.6.0 documentation · Apache-2.0' },
     docFooter: { prev: 'Previous', next: 'Next' }
   }
 })

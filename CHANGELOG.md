@@ -8,6 +8,40 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Further release plans are tracked in [ROADMAP.md](ROADMAP.md).
 
+## [0.6.0] - 2026-12-21
+
+CellGlen `v0.6.0` improves Firecracker startup throughput, puts a tight bound on burst queueing, and makes routine fleet maintenance possible without daemon restarts. It also adds reconnectable guest sessions, the official browser template, and narrower grants for sandbox ports and objects.
+
+### Added
+
+- **Zero-downtime credential rotation**: `core.CertReloader` reloads TLS 1.3 credentials for `controller`, `node-agent`, and `data-gateway`; the controller's `ServerHotReloader` also rotates API keys through `core.APIKeySet`. SIGHUP and periodic reloads retain the last-known-good credentials on invalid input and leave live streams open.
+- **Active drain, uncordon, and cluster events**: `POST /v2/nodes/{id}/drain` and `cellglen node drain` actively evict sandboxes through `NodeDrainEvictor` under the `CheckMaxUnavailable` disruption budget. The report includes transitional `starting` executions; on nodes without S3, locally paused and hibernated sandboxes are terminated rather than left behind. Each eviction pins the exact draining `policyVersion`, so a peer uncordon aborts stale queued evictions. The CLI has no overall active-drain timeout. `POST /v2/nodes/{id}/ready` and registry-aware `POST /internal/nodes/{id}/ready` uncordon dynamic `NodeRegistry` entries; `GET /v2/cluster/events` and `cellglen cluster events` expose the bounded `ClusterEventLog`.
+- **Health and diagnostics**: Kubernetes-style `/livez` and `/readyz?verbose` on controller, `data-gateway`, and `node-agent`, plus the controller's `/readyz?exclude=pg` static-stability probe. Strict W3C Trace Context Level 1 `traceparent` validation propagates trace context on outbound `nodeagent` requests. `GET /internal/nodes` exposes a read-only `NodeHardwareFingerprint` (architecture, CPU model, vCPUs, RAM, kernel, KVM, `vhost-vsock`, and state filesystem); `cellglen debug bundle` collects redacted diagnostics into a `.tar.gz`.
+- **Sandbox application access**: Each sandbox can request `httpPorts` within the selected node's operator-defined port ceiling. Direct writes to `metadata["cellglen.httpPorts"]` are rejected. Domain-separated HMAC-SHA256 `ScopedPortToken` capabilities (`v2_`) authorize individual ports. Configurable `AllowedWebSocketOrigins` pins the browser `Origin` across proxy hops to block cross-site WebSocket hijacking without breaking non-browser E2B SDK clients.
+- **Reconnectable PTY, bounded exec, and safe tar uploads**: `POST /pty` creates a shell independent of its HTTP attachment; `GET /pty/attach?replay=true` replays up to 256 KiB of scrollback per session. `POST /pty/input` uses cancellation-aware PTY writes; `POST /pty/resize` and `DELETE /pty` resize or close the shell. `ExecuteWithLimits` bounds captured command output. `POST /files?extract=tar` rejects sparse PAX entries, symlinks, traversal, and oversized archives, uses `O_NOFOLLOW`, and publishes files by atomic sibling rename so interrupted uploads preserve pre-existing files.
+- **Browser templates, guest hooks, and scoped S3 grants**: Build the official `browser` preset using `--preset browser` or online `/v3/templates` with `preset`, `shmMiB`, and allowlisted `chromiumFlags` (unsafe flags are rejected). Bounded `beforeSnapshot` and `afterRestore` hooks run direct argv in the guest. `ScopedObjectAccess` locks S3 presigned grants to a per-sandbox object prefix.
+
+### Changed
+
+- **Cluster admission and spillover (L5-Core)**:
+  - `PlacementCapacityValues` includes `startupQueue` pressure (the waiting count) and active startup CPU pressure. The default `StartupOverflow` is a CoDel-style, one-wave micro-buffer with a `200 ms` target and `500 ms` maximum sojourn. Explicit operator queue settings are unchanged.
+  - `/v1/commands` responses piggyback lock-free ORCA-style `PlacementCapacityHint` feedback with a snapshot-version-coupled, monotonic `ResourceSequence`. Hints do not extend `diskDeadline`; disk freshness still requires a full observation.
+  - `chooseCapacityP2C` now reservoir-samples two eligible candidates across the cluster (`d=2`). Cross-node spillover is limited to authenticated, transient `NotAccepted` refusals: at most two total attempts, a `250–500 ms` jittered per-node cooldown, and an O(1) atomic `RetryBudget` that earns retry credit at `15%` of primary attempts, advances four bootstrap retries against future credit, and caps credit at 32 retries. Ambiguous execution outcomes are not retried on another node.
+  - `MaxConcurrentCreates` is DB-free and independent of the AIMD database `WriteGuard`; PostgreSQL-backed idempotency and static create rate/burst guards still apply independently. Capacity `503` responses carry RFC 9110 `Retry-After: 1`.
+- **Jail and kernel contention (L1 + L2)**:
+  - The ~20 KiB C `vmm-jailer` (`cmd/vmm-jailer/main.c`) handles `AirGapped`, `Vsock`, and `ReadOnlyDrives` without a Go `vmm-helper jail` fork/exec fallback for those configurations. A private launcher mount namespace keeps per-VM `CLONE_NEWNS` from cloning host `/run/netns/cgvm-*` mounts; Landlock ABI v6 gates shared empty `netns` reuse for air-gapped VMs.
+  - The fresh warm pool defaults to `min(256, Slots/2)` with a `250 ms` quiet window (`defaultWarmQuietWindow`); dirty `netns` slots are never recycled into it. `net-up` fuses `setns` operations, async teardown batches up to 32 slots before straggler `veth` checks, and state/slot directories on verified `tmpfs` skip redundant `fsync`.
+  - `fc_engine.reserveSlot` allocates `vsock` slots top-down without taking warm slots first, preserving full capacity and excluding the exact builder slot intervals. The resource sampler caches successful `runtimeCPUValidateMembership` checks with a non-sliding `2 s` TTL and automatic invalidation.
+  - `cellglen host setup` installs `/etc/udev/rules.d/99-cellglen-net.rules` for `cgv*` interfaces to suppress `systemd-udevd` and `systemd-sysctl` work during interface churn.
+
+### Performance and live verification
+
+- **Single-node real KVM — `21/21` feature checks passed.** On `Node-HighMem` (32 vCPU, 62.5 GiB, Skylake-SP), both templates admitted **`128/128`** at `c=128` with `AIMDWriteGuard` enabled. `base-vsock` went from `17/111` admitted/shed to `128/0` and **`57.99 creates/s` (`+19.6%`)**; `base-v050` (`netns`) went from `35/93` to `128/0` and **`42.57 creates/s` (`+34.2%`)**, using **`33.7%` less CPU per VM**.
+- **Single-node pure bursts at `c=128`**: `base-v050` reached **`43.89 creates/s` (`+29.7%`)**, P95 `2,841 ms` (down from `3,709 ms`), and `335.4 core-ms/VM` (`-33.5%`). `base-vsock` reached **`60.62 creates/s` (`+8.1%`)**, P95 `2,059 ms` (down from `2,225 ms`), and `249.8 core-ms/VM` (`-14.3%`).
+- **Two-node dynamic-registry cluster — `8/8` Day-2 checks passed**, including eviction of all six live VMs on `Node-Compute` with `remaining: 0`, spillover to `Node-HighMem`, and creation on both nodes after uncordon. The `base-vsock` `c=128` burst reached **`77.65 creates/s`** with an exact `32:16` placement split. At `c=1000`, **140 admitted / 860 fast-shed** in `1.58 s` at **`88.48 creates/s`** (P50 **`555 ms`**, P95 **`889 ms`**, P99 `1,140 ms`), with `0` transport/timeout errors or orphan VMs and `Retry-After: 1` on every capacity `503`.
+
+See the [v0.6.0 live KVM benchmark tables](docs/operations/benchmarks.md#v060-live-kvm) for the complete setups, latency, CPU, admission, and placement results, and [project status and limits](docs/reference/limits.md) for operational boundaries.
+
 ## [0.5.0] - 2026-12-21
 
 Air-gapped `virtio-vsock` zero-`netns` fast path, dual `virtio-blk` shared read-only base drives, in-guest `<10 ms` `FICLONE` workspace checkpoints, RL `fork-from-step` + `batch` + `S3-FIFO`, zero-restart PostgreSQL dynamic node registry, `egressbroker` v2 streaming redaction, and cluster-ops P0/P1 hardening release on top of `v0.4.1`.
@@ -242,7 +276,8 @@ Initial open-source release of CellGlen: self-hosted, E2B-compatible Firecracker
 - **Documentation & repeatable verification suites**:
   - Full operator and integration documentation under [`docs/`](docs/index.md), benchmark baselines in [`docs/operations/benchmarks.md`](docs/operations/benchmarks.md), repeatable harnesses in [`validation/benchmarks/`](validation/benchmarks/README.md), and the zero-trust demo in [`examples/zero-trust-demo/`](examples/zero-trust-demo/README.md).
 
-[Unreleased]: https://github.com/cwj2001/cellglen/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/cwj2001/cellglen/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/cwj2001/cellglen/releases/tag/v0.6.0
 [0.5.0]: https://github.com/cwj2001/cellglen/releases/tag/v0.5.0
 [0.4.1]: https://github.com/cwj2001/cellglen/releases/tag/v0.4.1
 [0.4.0]: https://github.com/cwj2001/cellglen/releases/tag/v0.4.0
