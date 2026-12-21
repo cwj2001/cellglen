@@ -20,6 +20,7 @@ var (
 	ErrInvalidSandboxID         = errors.New("invalid sandbox ID")
 	ErrRewindIdentityMismatch   = errors.New("sandbox identity mismatch")
 	ErrRewindBackendUnavailable = errors.New("rewind backend unavailable")
+	errRewindNetworkMismatch    = fmt.Errorf("%w: step network policy mismatch", ErrRewindIdentityMismatch)
 )
 
 var rewindStepName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)

@@ -8,6 +8,7 @@ import (
 	"strconv"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
@@ -97,8 +98,13 @@ func (f *Firecracker) RestoreStepInPlace(ctx context.Context, i core.Instance, s
 	if err := validateInstanceStorage(i, s); err != nil {
 		return err
 	}
-	if snap.SourceID != i.ID || snap.AccessToken != i.AccessToken || snap.StorageMode != i.StorageMode || snap.StorageBindingID != i.StorageBindingID || snap.Endpoint != s.Endpoint || snap.Bucket != s.Bucket || snap.Egress.Digest != i.Egress.Digest {
-		return errors.New("step snapshot identity, storage or egress mismatch")
+	if snap.SourceID != i.ID || snap.AccessToken != i.AccessToken || snap.StorageMode != i.StorageMode || snap.StorageBindingID != i.StorageBindingID || snap.Endpoint != s.Endpoint || snap.Bucket != s.Bucket {
+		return errors.New("step snapshot identity or storage mismatch")
+	}
+	// Same-ID restores inherit a live ruleset, unlike forks which may strip
+	// broker grants. The validated digest covers static routes and broker hosts.
+	if snap.Egress.Digest != i.Egress.Digest || egress.ValidateCaptured(snap.Egress) != nil {
+		return errors.New("step snapshot egress mismatch")
 	}
 	if err := f.ProveSnapshot(ctx, snap); err != nil {
 		return err
@@ -110,6 +116,8 @@ func (f *Firecracker) RestoreStepInPlace(ctx context.Context, i core.Instance, s
 	if d.SourceID != i.ID || d.TemplateID != i.TemplateID || !d.matchesDisk(i.DiskSizeMB) {
 		return errors.New("step snapshot does not belong to this sandbox and template")
 	}
+	// The capture descriptor records the actual NIC layout, not merely
+	// whether the instance would have been eligible for a no-NIC template.
 	retained, err := f.rewindNetwork(ctx, i, d.Vsock)
 	if err != nil {
 		return err
