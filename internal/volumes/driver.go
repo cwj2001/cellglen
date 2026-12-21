@@ -3,8 +3,8 @@ package volumes
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
+	"strconv"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -76,9 +76,18 @@ func stageDir(id string, token uint64, target string) (*os.File, error) {
 	return openHostDir(target, false)
 }
 
+const (
+	stageFenceMarker = "-fence-"
+	stageSuffix      = ".ext4"
+)
+
+func stagedImageName(id string, token uint64) string {
+	return id + stageFenceMarker + strconv.FormatUint(token, 10) + stageSuffix
+}
+
 // openStage takes ownership of the directory on success.
 func openStage(owner Driver, dir *os.File, id string, token uint64, size int64, flags int) (*StagedVolume, error) {
-	name := fmt.Sprintf("%s-fence-%d.ext4", id, token)
+	name := stagedImageName(id, token)
 	f, err := openRegular(dir, name, os.O_RDWR|flags)
 	if errors.Is(err, os.ErrExist) {
 		return nil, ErrVolumeBusy

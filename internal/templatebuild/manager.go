@@ -29,16 +29,17 @@ type OnReadyFunc func(context.Context, BuildRecord) (syncedNodes []string, syncE
 // Manager owns running jobs and their bounded logs. Only MetadataStore can
 // authorize a build, resolve a template or grant deletion authority.
 type Manager struct {
-	cfg      Config
-	builder  Builder
-	store    ArtifactStore
-	metadata MetadataStore
-	onReady  OnReadyFunc
-	onDelete func(context.Context, BuildRecord) error
-	slots    chan struct{}
-	ctx      context.Context
-	cancel   context.CancelFunc
-	jobs     sync.WaitGroup
+	cfg       Config
+	builder   Builder
+	baseStore *BaseStore
+	store     ArtifactStore
+	metadata  MetadataStore
+	onReady   OnReadyFunc
+	onDelete  func(context.Context, BuildRecord) error
+	slots     chan struct{}
+	ctx       context.Context
+	cancel    context.CancelFunc
+	jobs      sync.WaitGroup
 
 	mu   sync.Mutex
 	logs map[string]*buildLogs // local diagnostics only; fenced by build ID
@@ -78,6 +79,16 @@ func NewManager(cfg Config, metadata MetadataStore, onReady OnReadyFunc, onDelet
 			builder = FakeBuilder{}
 		}
 	}
+	var baseStore *BaseStore
+	if fc, ok := builder.(*FirecrackerBuilder); ok {
+		baseStore = fc.baseStore
+	}
+	if baseStore == nil && cfg.Firecracker != nil && cfg.Firecracker.BaseStoreDir != "" {
+		baseStore, err = OpenBaseStore(cfg.Firecracker.BaseStoreDir)
+		if err != nil {
+			return nil, fmt.Errorf("open Firecracker base store: %w", err)
+		}
+	}
 	store, err := OpenStore(cfg.Store)
 	if err != nil {
 		return nil, fmt.Errorf("open template artifact store: %w", err)
@@ -88,12 +99,46 @@ func NewManager(cfg Config, metadata MetadataStore, onReady OnReadyFunc, onDelet
 	if metadata == nil {
 		metadata = &memoryMetadata{names: make(map[string]*BuildRecord), deletingActive: make(map[string]bool)}
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	return &Manager{
-		cfg: cfg, builder: builder, store: store, metadata: metadata, onReady: onReady, onDelete: onDelete,
-		slots: make(chan struct{}, cfg.MaxConcurrentBuilds), ctx: ctx, cancel: cancel,
-		logs: make(map[string]*buildLogs),
-	}, nil
+	m := &Manager{
+		cfg: cfg, builder: builder, baseStore: baseStore, store: store, metadata: metadata, onReady: onReady, onDelete: onDelete,
+		slots: make(chan struct{}, cfg.MaxConcurrentBuilds), logs: make(map[string]*buildLogs),
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), metadataTimeout)
+	defer cancel()
+	if err := m.recoverBasePins(ctx, ""); err != nil {
+		return nil, fmt.Errorf("recover Firecracker base pins: %w", err)
+	}
+	m.ctx, m.cancel = context.WithCancel(context.Background())
+	return m, nil
+}
+
+// The holder includes the build ID so recovery cannot clear a replacement
+// build's pin, even if the name is reused while this controller is starting.
+func (m *Manager) recoverBasePins(ctx context.Context, templateID string) error {
+	if m.baseStore == nil {
+		return nil
+	}
+	pins, err := m.baseStore.buildPins(templateID)
+	if err != nil {
+		return err
+	}
+	for key := range pins {
+		id, buildID, _ := strings.Cut(strings.TrimPrefix(key, templateBuildPinPrefix), ":")
+		rec, err := m.metadata.LookupTemplate(ctx, id)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		// An error without a publication marker could not have reached node
+		// sync. The metadata store recovers interrupted builds before startup.
+		if rec.Spec.TemplateID == id && rec.BuildID == buildID &&
+			(rec.Status != StatusError || rec.ManifestSHA256 != "") {
+			delete(pins, key)
+		}
+	}
+	return m.baseStore.clearPins(pins)
 }
 
 func (m *Manager) beginJob() error {
@@ -179,10 +224,26 @@ func (m *Manager) build(ctx context.Context, rec *BuildRecord, logs *buildLogs) 
 	if err != nil {
 		return fmt.Errorf("build template: %w", err)
 	}
+	actual := artifact.Manifest
+	if baseID := actual.BaseImageSHA256; baseID != "" {
+		if m.baseStore == nil {
+			return errors.New("built template needs a shared base but no base store is configured")
+		}
+		holder := buildBaseHolder(spec.TemplateID, id)
+		defer func() {
+			if rec.ManifestSHA256 == "" {
+				if releaseErr := m.baseStore.setPin(baseID, templateBuildPinKind, holder, false); releaseErr != nil {
+					err = errors.Join(err, fmt.Errorf("release unpublished template base: %w", releaseErr))
+				}
+			}
+		}()
+		if err := m.baseStore.requireBuildPin(baseID, holder); err != nil {
+			return fmt.Errorf("check template base pin: %w", err)
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	actual := artifact.Manifest
 	if actual.VCPUs != spec.CPUCount || actual.MemMiB != spec.MemoryMB || actual.DiskSizeMB != spec.DiskSizeMB {
 		return errors.New("built artifact geometry does not match the build specification")
 	}
@@ -384,10 +445,20 @@ func (m *Manager) DeleteTemplate(ctx context.Context, templateID string) error {
 
 	rec, err := m.metadata.BeginTemplateDelete(ctx, templateID)
 	if err != nil {
+		if m.baseStore != nil && ValidTemplateID(templateID) && errors.Is(err, ErrNotFound) {
+			if recoverErr := m.recoverBasePins(ctx, templateID); recoverErr != nil {
+				return errors.Join(err, recoverErr)
+			}
+		}
 		return err
 	}
 	restorePrevious := false
-	if rec.ManifestSHA256 != "" && m.onDelete != nil {
+	holder := buildBaseHolder(templateID, rec.BuildID)
+	if m.baseStore != nil {
+		err = m.baseStore.adoptLegacyTemplatePin(templateID, holder)
+		restorePrevious = err != nil
+	}
+	if err == nil && rec.ManifestSHA256 != "" && m.onDelete != nil {
 		err = m.onDelete(ctx, rec)
 		var noEffect deleteNoEffect
 		restorePrevious = errors.As(err, &noEffect)
@@ -419,6 +490,14 @@ func (m *Manager) DeleteTemplate(ctx context.Context, templateID string) error {
 		delete(m.logs, templateID)
 	}
 	m.mu.Unlock()
+	if m.baseStore != nil {
+		// CompleteTemplateDelete releases the name, so only this build's
+		// holder is safe to clear. Startup or a retry can recover an orphan
+		// if we crash or the base store fails after metadata commits.
+		if err := m.baseStore.clearPins(map[string]struct{}{templateBuildPinPrefix + holder: {}}); err != nil {
+			return fmt.Errorf("release deleted template base: %w", err)
+		}
+	}
 	return nil
 }
 

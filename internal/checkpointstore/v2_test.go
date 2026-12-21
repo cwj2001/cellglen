@@ -62,6 +62,30 @@ func newIncrementalArchives(t *testing.T) incrementalArchives {
 	}
 }
 
+func TestCoalesceSingleMemberRetainsItsFullBaseAndOverlay(t *testing.T) {
+	archives := newIncrementalArchives(t)
+	dest := privateDestination(t)
+	opts := CoalesceOptions{
+		ExpectedMembers: []string{"memory", "state"},
+		OutputMember:    "memory",
+		WriteDescriptor: true,
+	}
+	descriptor, err := CoalesceArchivesToDir(t.Context(), codecArchiveReader{bytes.NewReader(archives.full)}, codecArchiveReader{bytes.NewReader(archives.diff)}, dest, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(dest, "memory"))
+	if err != nil || !bytes.Equal(got, archives.want) {
+		t.Fatalf("selected member lost unchanged base bytes or changed overlay bytes: %v", err)
+	}
+	if !bytes.Equal(descriptor, archives.descriptor) {
+		t.Fatalf("coalesced descriptor = %q, want %q", descriptor, archives.descriptor)
+	}
+	if _, err := os.Lstat(filepath.Join(dest, "state")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unselected member was retained: %v", err)
+	}
+}
+
 func TestIncrementalPublicationAndRestore(t *testing.T) {
 	ctx := t.Context()
 	f, wire := newExpectedReceiptFixture(t)

@@ -24,7 +24,8 @@ var (
 	ErrForkRolledBack   = errors.New("fork rolled back")
 )
 
-// DeterministicRolloutSpec pins guest-visible entropy and wall clock. Shared with internal/server.
+// DeterministicRolloutSpec provides a workload seed and an optional guest
+// startup wall clock. It does not replace the guest's kernel entropy.
 type DeterministicRolloutSpec struct {
 	Seed           uint64 `json:"seed"`
 	FixedClockUnix int64  `json:"fixedClockUnix"`

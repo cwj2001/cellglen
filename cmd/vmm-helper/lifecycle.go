@@ -30,7 +30,7 @@ type spawnSpec struct {
 	ID               string
 	Index            int
 	Snapshot, Cgroup string
-	UFFD             bool
+	UFFD, AirGapped  bool
 	Pager            firecracker.RunIdentity
 	Configuration    firecracker.SpawnConfiguration
 }
@@ -282,25 +282,41 @@ func encodeJailSpecBinary(s jailSpec, memoryMerge bool) ([]byte, error) {
 	return buf, nil
 }
 
-func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
+// spawn runs under the slot lock. Networked callers already hold custody
+// through net-up; no-NIC callers must acquire an entirely unowned slot.
+func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error) {
 	if !identifier.MatchString(s.ID) || (s.Snapshot != "" && !firecracker.ValidSnapshotID(s.Snapshot)) {
 		return errors.New("invalid id or snapshot")
 	}
 	if s.UFFD && s.Snapshot == "" {
 		return errors.New("--uffd requires --snapshot")
 	}
-	record, err := h.recordFor(s.ID, s.Index)
-	if err != nil {
-		return err
-	}
-	if err = requireDead(record); err != nil {
-		return err
-	}
-	if err = h.inspectNetworkBeforeBoot(record); err != nil {
-		return err
-	}
-	if record.Restore && s.Snapshot == "" {
-		return errors.New("restore spawn requires its captured snapshot")
+	var record state
+	var err error
+	if s.AirGapped {
+		record = state{ID: s.ID, Index: s.Index, AirGapped: true, SpawnConfiguration: s.Configuration}
+		if err = authorizeAirGappedSlot(h.config, record); err != nil {
+			return err
+		}
+		if _, err = h.load(s.Index); err == nil {
+			return errors.New("slot already reserved")
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	} else {
+		record, err = h.recordFor(s.ID, s.Index)
+		if err != nil {
+			return err
+		}
+		if err = requireDead(record); err != nil {
+			return err
+		}
+		if err = h.inspectNetworkBeforeBoot(record); err != nil {
+			return err
+		}
+		if record.Restore && s.Snapshot == "" {
+			return errors.New("restore spawn requires its captured snapshot")
+		}
 	}
 	if err = s.Configuration.Validate(s.Snapshot != "", h.config.MaxCaptureMiB); err != nil {
 		return err
@@ -323,10 +339,33 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 		return err
 	}
 	defer cg.Close()
+	if s.AirGapped {
+		if err = h.reserveSlot(record); err != nil {
+			return err
+		}
+	}
+	createdJail := false
+	defer func() {
+		if result == nil || !s.AirGapped || record.VMM.PID != 0 {
+			return
+		}
+		// Before process custody exists, undo only this request's reservation
+		// and jail. A preexisting tree was not created by this request.
+		if createdJail {
+			result = errors.Join(result, h.clean(record))
+			return
+		}
+		if err := h.unlinkSlotState(s.Index); err != nil {
+			result = errors.Join(result, err)
+		} else {
+			result = errors.Join(result, h.slots.Sync())
+		}
+	}()
 	vm, err := h.newVM(s.ID)
 	if err != nil {
 		return err
 	}
+	createdJail = true
 	defer vm.Close()
 	// The root itself stays root-owned: the node can traverse root/run, while
 	// neither the node nor VMM can replace the tree used for future helper work.
@@ -353,11 +392,14 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 	if err = setOwnerMode(disk, h.config.NodeUID, uid, 0660); err != nil {
 		return err
 	}
-	netns, err := absolute("/run/netns/"+namespace(s.Index), unix.O_RDONLY)
-	if err != nil {
-		return err
+	var netns *os.File
+	if !s.AirGapped {
+		netns, err = absolute("/run/netns/"+namespace(s.Index), unix.O_RDONLY)
+		if err != nil {
+			return err
+		}
+		defer netns.Close()
 	}
-	defer netns.Close()
 	parent, child, err := requestSocket()
 	if err != nil {
 		return err
@@ -380,8 +422,10 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 		files = append(files, mount)
 		return len(files) + 2, nil
 	}
-	spec := jailSpec{ID: s.ID, RootPath: filepath.Join(h.config.StateDir, "vms", s.ID, "root"), UID: uid}
-	spec.Vsock = s.Configuration.Vsock != nil
+	spec := jailSpec{
+		ID: s.ID, RootPath: filepath.Join(h.config.StateDir, "vms", s.ID, "root"), UID: uid,
+		AirGapped: s.AirGapped, Vsock: s.Configuration.Vsock != nil,
+	}
 	for _, source := range []struct {
 		f  *os.File
 		ro bool
@@ -391,34 +435,8 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 			return err
 		}
 	}
-	for i := range s.Configuration.VolumeSlots {
-		f, err := beneath(vm, "placeholder-"+firecracker.VolumeDriveID(i), unix.O_RDWR|unix.O_CREAT|unix.O_EXCL, 0600)
-		if err != nil {
-			return err
-		}
-		// A writable, unformatted sector per unused device; no shared inode and
-		// no path at all to an attachment unless it is staged for this run.
-		if err = f.Truncate(512); err == nil {
-			err = setOwnerMode(f, 0, uid, 0660)
-		}
-		if err == nil {
-			spec.Placeholders[i], err = addMount(f, false)
-		}
-		f.Close()
-		if err != nil {
-			return err
-		}
-	}
-	for i, path := range s.Configuration.VolumePaths {
-		f, err := h.openVolumeImage(path, uid)
-		if err != nil {
-			return err
-		}
-		spec.VolumeImages[i], err = addMount(f, false)
-		f.Close()
-		if err != nil {
-			return err
-		}
+	if err := h.stageVolumeMounts(vm, s, uid, &spec, addMount); err != nil {
+		return err
 	}
 	for i, path := range s.Configuration.ReadOnlyDrives {
 		f, err := h.openReadOnlyImage(path)
@@ -431,9 +449,14 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 			return err
 		}
 	}
-	files = append(files, netns)
-	spec.NetNS = len(files) + 2
-	for i, path := range []string{"/dev/kvm", "/dev/net/tun", "/dev/null", "/dev/urandom"} {
+	if netns != nil {
+		files = append(files, netns)
+		spec.NetNS = len(files) + 2
+	}
+	for i, path := range jailDevices {
+		if s.AirGapped && path == "/dev/net/tun" {
+			continue
+		}
 		device, e := absolute(path, unix.O_PATH)
 		if e != nil {
 			return e
@@ -472,7 +495,7 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 	}
 	var jailer *os.File
 	// The native jailer does not know about the shared-drive and vsock mounts.
-	if !spec.Vsock && spec.ReadOnlyDrives[0] == 0 {
+	if !spec.AirGapped && !spec.Vsock && spec.ReadOnlyDrives[0] == 0 {
 		jailer = resolveJailerBinary(exe, 0)
 	}
 	var payload []byte
@@ -486,7 +509,7 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 	c.Dir = "/"
 	c.Stdout = log
 	c.Stderr = log
-	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Cloneflags: unix.CLONE_NEWNS | unix.CLONE_NEWPID, UseCgroupFD: true, CgroupFD: int(cg.Fd())}
+	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Cloneflags: jailCloneFlags(s.AirGapped), UseCgroupFD: true, CgroupFD: int(cg.Fd())}
 	if err = c.Start(); err != nil {
 		return err
 	}
@@ -520,6 +543,12 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 		h.reaper.Watch(childPID)
 	}
 	_ = c.Process.Release()
+	ready := false
+	defer func() {
+		if !ready {
+			result = errors.Join(result, firecracker.KillIdentity(r))
+		}
+	}()
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
 		sock, e := beneath(root, "run/api.sock", unix.O_PATH, 0)
 		if e == nil {
@@ -530,6 +559,7 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 				if e != nil {
 					return e
 				}
+				ready = true
 				return json.NewEncoder(out).Encode(r)
 			}
 			sock.Close()
@@ -544,6 +574,54 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) error {
 		}
 	}
 	return errors.New("VMM control socket timeout")
+}
+
+func (h *authority) stageVolumeMounts(vm *os.File, s spawnSpec, uid int, spec *jailSpec, mount func(*os.File, bool) (int, error)) error {
+	paths, load := s.Configuration.VolumePaths, s.Snapshot != ""
+	for i := range s.Configuration.VolumeSlots {
+		if i < len(paths) {
+			f, err := h.openVolumeImage(paths[i], uid)
+			if err != nil {
+				return err
+			}
+			// Cold boots use the actual image at the same /volumes/volN
+			// path that restores initially open against a placeholder.
+			target := &spec.Placeholders[i]
+			if load {
+				target = &spec.VolumeImages[i]
+			}
+			*target, err = mount(f, false)
+			f.Close()
+			if err != nil {
+				return err
+			}
+			if !load {
+				continue
+			}
+		}
+		f, err := beneath(vm, "placeholder-"+firecracker.VolumeDriveID(i), unix.O_RDWR|unix.O_CREAT|unix.O_EXCL, 0600)
+		if err != nil {
+			return err
+		}
+		// A private writable sector for every unprovisioned slot.
+		if err = f.Truncate(512); err == nil {
+			err = setOwnerMode(f, 0, uid, 0660)
+		}
+		if err == nil {
+			spec.Placeholders[i], err = mount(f, false)
+		}
+		if err == nil && load && i >= len(paths) {
+			// A previously restored guest can snapshot a drive after PATCH
+			// changed its path to /attachments/volN. Keep that path mapped
+			// even if this restore does not attach a volume to that slot.
+			spec.VolumeImages[i], err = mount(f, false)
+		}
+		f.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ensureFileMode skips Chmod when the file already has mode so concurrent
@@ -860,6 +938,7 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 	slot := f.Int("slot", 0, "")
 	snapshot := f.String("snapshot", "", "")
 	uffd := f.Bool("uffd", false, "")
+	noNIC := f.Bool("no-nic", false, "")
 	pid := f.Int("pid", 0, "")
 	startTicks := f.Uint64("start-ticks", 0, "")
 	group := f.String("group", "", "")
@@ -1010,13 +1089,22 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 		if err != nil {
 			return err
 		}
-		spec := spawnSpec{ID: *id, Snapshot: *snapshot, UFFD: *uffd, Cgroup: *group, Configuration: configuration}
+		spec := spawnSpec{ID: *id, Snapshot: *snapshot, UFFD: *uffd, AirGapped: *noNIC, Cgroup: *group, Configuration: configuration}
 		if peerPID, ok := ctx.Value(spawnPeerPIDKey{}).(int); ok && spec.UFFD {
 			var alive bool
 			spec.Pager, alive, err = firecracker.ProcessIdentity(peerPID)
 			if err != nil || !alive {
 				return errors.Join(errors.New("UFFD pager process unavailable"), err)
 			}
+		}
+		if spec.AirGapped {
+			unlock, err := h.lockSlot(*slot)
+			if err != nil {
+				return err
+			}
+			defer unlock()
+			spec.Index = *slot
+			return h.spawn(peerGID, spec, out)
 		}
 		return h.withID(*id, *slot, func(s state) error {
 			spec.Index = s.Index
@@ -1027,6 +1115,8 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 			return errors.New("boot mode must be cold or load")
 		}
 		return h.withID(*id, *slot, func(s state) error { return h.boot(peerGID, s, *mode) })
+	case "resume":
+		return h.withID(*id, *slot, func(s state) error { return h.resume(ctx, s) })
 	case "kill":
 		if guardedKill && (*slot <= 0 || *pid <= 0 || *startTicks == 0) {
 			return errors.New("incomplete UFFD kill identity")
@@ -1090,7 +1180,11 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 			if e != nil {
 				return e
 			}
-			records = append(records, firecracker.ListEntry{ID: s.ID, Slot: n, Run: s.VMM, Alive: alive, UFFD: s.UFFD, Pager: s.Pager, Namespace: namespace(n)})
+			entry := firecracker.ListEntry{ID: s.ID, Slot: n, Run: s.VMM, Alive: alive, UFFD: s.UFFD, Pager: s.Pager}
+			if !s.AirGapped {
+				entry.Namespace = namespace(n)
+			}
+			records = append(records, entry)
 		}
 		return json.NewEncoder(out).Encode(records)
 	}

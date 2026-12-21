@@ -179,7 +179,8 @@ func TestDaemonServerRejectsUnauthorizedPeer(t *testing.T) {
 
 	// First request (cold cache): acquires authority under policyLock, then fails
 	// authoritative SO_PEERCRED check before dispatching verb.
-	resp, _, err := rawDaemonRPC(sockPath, "list", nil, nil)
+	resp, _, err := rawDaemonRPC(sockPath, "spawn", []string{"--id", "sbx-1", "--slot", "1", "--no-nic"},
+		[]byte(`{"vcpus":1,"memoryMiB":64,"vsock":{"guest_cid":3,"uds_path":"/vsock/vsock.sock"}}`))
 	if err != nil {
 		t.Fatalf("cold unauthorized RPC transport error: %v", err)
 	}

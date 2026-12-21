@@ -111,8 +111,7 @@ func (a *Agent) checkpointOriginFork(snapshot core.Snapshot, source core.Instanc
 	}
 	// Foreign Origin is audit data in this exact authenticated graph custody,
 	// never a grant to execute the original SID or another node's generation.
-	expected := instanceWire(forkFromCheckpoint(imported.Spec))
-	expected.Egress = imported.Snapshot.Egress
+	expected := instanceWire(imported.forkSource())
 	actual := instanceWire(source)
 	x, _ := json.Marshal(expected)
 	y, _ := json.Marshal(actual)

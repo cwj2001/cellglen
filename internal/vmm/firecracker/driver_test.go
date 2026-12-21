@@ -415,10 +415,24 @@ func TestIdentityAndKillWithExitedLeader(t *testing.T) {
 	}
 }
 
-func TestResumeRequiresInstalledNetworkReceipt(t *testing.T) {
-	d := testDriver(t)
-	if err := d.Resume(context.Background(), "one"); err == nil || !strings.Contains(err.Error(), "net-inspect") {
-		t.Fatalf("resume skipped enforcement proof: %v", err)
+func TestResumeUsesHelperCustody(t *testing.T) {
+	setDaemonExpectedUIDForTest(t, uint32(os.Geteuid()))
+	for _, allowed := range []bool{false, true} {
+		daemon, calls := startMockHelperDaemon(t, func(req HelperRPCRequest, _ []byte) mockRPCResult {
+			if req.Verb != "resume" || !reflect.DeepEqual(req.Args, []string{"--id", "one"}) {
+				t.Errorf("unexpected resume authorization: %+v", req)
+			}
+			if !allowed {
+				return mockRPCResult{resp: HelperRPCResponse{Error: "installed network receipt mismatch"}}
+			}
+			return mockRPCResult{resp: HelperRPCResponse{OK: true}}
+		})
+		t.Setenv(HelperDaemonSocketEnv, daemon)
+		d := Driver{Root: t.TempDir(), Helper: "/test/helper"}
+		err := d.Resume(t.Context(), "one")
+		if (allowed && err != nil) || (!allowed && (err == nil || !strings.Contains(err.Error(), "installed network receipt mismatch"))) || calls.Load() != 1 {
+			t.Fatalf("resume allowed=%t calls=%d: %v", allowed, calls.Load(), err)
+		}
 	}
 }
 

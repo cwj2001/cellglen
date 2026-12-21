@@ -145,6 +145,7 @@ func (f *Firecracker) pauseResident(ctx context.Context, i core.Instance, intent
 	if err = f.pauseVM(ctx, i.ID); err != nil {
 		return err
 	}
+	f.EvictVsock(i.ID)
 	record.Phase = "paused"
 	if err = f.w.writeSuspension(i, record); err != nil {
 		return err
@@ -366,7 +367,7 @@ func (f *Firecracker) captureHibernation(ctx context.Context, i core.Instance, d
 	if err != nil {
 		return err
 	}
-	if err = writeFCSizedDescriptor(dir, i.ID, i.TemplateID, m.sizes()); err != nil {
+	if err = f.writeCaptureDescriptor(dir, i, m.sizes()); err != nil {
 		return err
 	}
 	for _, name := range fcCheckpointFiles {

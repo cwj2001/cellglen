@@ -46,6 +46,9 @@ func (f *Firecracker) RegisterTemplate(ctx context.Context, spec TemplateConfig)
 	if err = pinnedFile(c.Kernel, manifest.KernelSHA256); err != nil {
 		return TemplateMetadata{}, err
 	}
+	if _, err = f.sharedDrive(ctx, manifest.BaseImageSHA256); err != nil {
+		return TemplateMetadata{}, err
+	}
 	if err = manifest.ValidateArtifactsContext(ctx, spec.Dir); err != nil {
 		return TemplateMetadata{}, err
 	}

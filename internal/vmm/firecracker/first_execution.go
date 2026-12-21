@@ -100,7 +100,7 @@ func (c SpawnConfiguration) Validate(load bool, maximumMemoryMiB int64) error {
 		if c.VCPUs != 0 || c.MemoryMiB != 0 || c.BootArgs != "" || c.Balloon != nil {
 			return errors.New("snapshot spawn cannot override captured machine configuration")
 		}
-	} else if len(c.VolumePaths) != 0 || c.VCPUs < 1 || c.VCPUs > 512 || c.MemoryMiB < 1 || int64(c.MemoryMiB) > maximumMemoryMiB || len(c.BootArgs) > 4096 || strings.ContainsRune(c.BootArgs, 0) {
+	} else if c.VCPUs < 1 || c.VCPUs > 512 || c.MemoryMiB < 1 || int64(c.MemoryMiB) > maximumMemoryMiB || len(c.BootArgs) > 4096 || strings.ContainsRune(c.BootArgs, 0) {
 		return errors.New("invalid cold machine configuration")
 	}
 	if c.Vsock != nil {

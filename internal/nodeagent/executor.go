@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
@@ -1203,7 +1204,10 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			dispatched = true
 			lifecycle, err = a.engine.Provision(run, i, storage)
 		} else if imported != nil {
-			if backend, ok := a.engine.(checkpointBackend); ok {
+			if tier := imported.RestoreRequest.RestoreFidelity; tier == checkpointstore.FidelityRootfs || tier == checkpointstore.FidelityVolumesOnly {
+				dispatched = true
+				lifecycle, err = a.restoreColdCheckpoint(run, i, storage, s, *imported)
+			} else if backend, ok := a.engine.(checkpointBackend); ok {
 				restore, reader, openErr := a.tryOpenRemoteRangeReader(run, imported.Receipt)
 				if openErr != nil {
 					err = openErr
@@ -1265,7 +1269,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			if backend, ok := a.engine.(checkpointBackend); ok {
 				err = a.proveCheckpointImportCleanup(run, backend, *imported, importedPhase)
 				if err == nil {
-					err = backend.RemoveCheckpointGraph(run, s.ID, imported.Graph)
+					err = a.removeImportedCheckpointGraph(run, backend, *imported)
 				}
 			} else {
 				err = errors.New("checkpoint graph cleanup unsupported")

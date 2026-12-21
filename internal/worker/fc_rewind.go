@@ -37,7 +37,7 @@ func (f *Firecracker) CaptureStepInPlace(ctx context.Context, i core.Instance, s
 	}
 	defer func() {
 		if err != nil {
-			if e := os.RemoveAll(dir); e != nil {
+			if e := f.removeSnapshotDir(snapshotID); e != nil {
 				err = errors.Join(err, e, claim.MarkUnknown("step-capture-cleanup-pending"))
 			} else {
 				err = errors.Join(err, claim.Release())

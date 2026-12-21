@@ -14,7 +14,11 @@ func (a *Agent) checkpointTargetAllows(q command) (bool, error) {
 		return false, errors.New("checkpoint target request missing")
 	}
 	var encoded []byte
-	err := a.journal.db.QueryRow("SELECT payload FROM checkpoint_imports WHERE target_sid=?", q.Create.ID).Scan(&encoded)
+	var artifactID string
+	if q.Operation == "restore" {
+		artifactID = q.ID
+	}
+	err := a.journal.db.QueryRow("SELECT payload FROM checkpoint_imports WHERE target_sid=? OR id=? ORDER BY target_sid=? DESC LIMIT 1", q.Create.ID, artifactID, q.Create.ID).Scan(&encoded)
 	if errors.Is(err, sql.ErrNoRows) {
 		return true, nil
 	}
@@ -24,6 +28,11 @@ func (a *Agent) checkpointTargetAllows(q command) (bool, error) {
 	var record checkpointImport
 	if json.Unmarshal(encoded, &record) != nil {
 		return false, errors.New("checkpoint target authority invalid")
+	}
+	if record.TargetSID != q.Create.ID {
+		// Reusing a full imported capture preserves ordinary local restore.
+		// A cold artifact is only authorized for its exact original target.
+		return record.RestoreRequest.RestoreFidelity == "", nil
 	}
 	if q.Operation != "restore" || q.ID != record.ID {
 		return false, nil

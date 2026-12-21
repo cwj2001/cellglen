@@ -415,6 +415,7 @@ type state struct {
 	VMM                     firecracker.RunIdentity        `json:"vmm"`
 	Policy                  *egress.Captured               `json:"policy,omitempty"`
 	Restore                 bool                           `json:"restore,omitempty"`
+	AirGapped               bool                           `json:"airGapped,omitempty"`
 	Receipt                 firecracker.NetworkReceipt     `json:"receipt"`
 	EnforcementDigestFormat string                         `json:"enforcementDigestFormat,omitempty"`
 	HostStoragePorts        []uint16                       `json:"hostStoragePorts,omitempty"`
@@ -1079,7 +1080,11 @@ func (h *authority) newVM(id string) (*os.File, error) {
 	if err := unix.Mkdirat(int(h.vms.Fd()), id, 0711); err != nil {
 		return nil, err
 	}
-	return beneath(h.vms, id, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	f, err := beneath(h.vms, id, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		err = errors.Join(err, unix.Unlinkat(int(h.vms.Fd()), id, unix.AT_REMOVEDIR))
+	}
+	return f, err
 }
 func (h *authority) clean(s state) error {
 	if err := requireDead(s); err != nil {
@@ -1087,7 +1092,16 @@ func (h *authority) clean(s state) error {
 	}
 	// Go's RemoveAll uses openat(O_NOFOLLOW|O_DIRECTORY), readdir and unlinkat
 	// recursively (src/os/removeall_at.go); the only ancestor is our pinned FD.
-	return os.RemoveAll(fmt.Sprintf("/proc/self/fd/%d/%s", h.vms.Fd(), s.ID))
+	if err := os.RemoveAll(fmt.Sprintf("/proc/self/fd/%d/%s", h.vms.Fd(), s.ID)); err != nil {
+		return err
+	}
+	if !s.AirGapped {
+		return nil // net-down still owns the networked slot.
+	}
+	if err := h.unlinkSlotState(s.Index); err != nil {
+		return err
+	}
+	return h.slots.Sync()
 }
 
 func (h *authority) slotEntries() ([]os.DirEntry, error) {

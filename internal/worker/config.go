@@ -38,6 +38,7 @@ type Config struct {
 	Kernel                  string           `json:"kernel"`
 	Helper                  string           `json:"helper"`
 	TemplateDir             string           `json:"templateDir,omitempty"`
+	BaseStoreDir            string           `json:"baseStoreDir,omitempty"`
 	Templates               []TemplateConfig `json:"templates,omitempty"`
 	Home                    string           `json:"home"`
 	CPUCount                int              `json:"cpuCount"`
@@ -83,6 +84,7 @@ func (c Config) Equal(other Config) bool {
 		c.Kernel == other.Kernel &&
 		c.Helper == other.Helper &&
 		c.TemplateDir == other.TemplateDir &&
+		c.BaseStoreDir == other.BaseStoreDir &&
 		c.Home == other.Home &&
 		c.CPUCount == other.CPUCount &&
 		c.MemoryMB == other.MemoryMB &&

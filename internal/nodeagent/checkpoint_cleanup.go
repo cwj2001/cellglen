@@ -59,12 +59,22 @@ func (a *Agent) fencePendingCheckpointTarget(tx *sql.Tx, artifactID string) erro
 	return err
 }
 
+func (a *Agent) removeImportedCheckpointGraph(ctx context.Context, backend checkpointBackend, record checkpointImport) error {
+	if record.volumesOnly() {
+		return backend.ProveCheckpointGraphAbsent(ctx, record.ID)
+	}
+	return backend.RemoveCheckpointGraph(ctx, record.ID, record.Graph)
+}
+
 func (a *Agent) proveCheckpointImportCleanup(ctx context.Context, backend checkpointBackend, record checkpointImport, phase string) error {
 	if !a.ownsCheckpointImport(record, record.ID) {
 		return errors.New("checkpoint cleanup owner changed")
 	}
 	if err := a.proveCheckpointDownloadsAbsent(ctx); err != nil {
 		return err
+	}
+	if record.volumesOnly() && (phase == "accepted" || phase == "verified" || phase == "cancelled") {
+		return backend.ProveCheckpointGraphAbsent(ctx, record.ID)
 	}
 	switch phase {
 	case "verified":

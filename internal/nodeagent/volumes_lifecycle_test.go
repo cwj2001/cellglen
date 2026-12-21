@@ -284,6 +284,22 @@ func TestAgentVolumeObjectPostgresRestart(t *testing.T) {
 	if v.State != volumes.VolumeStateAvailable {
 		t.Fatalf("shared volume not detached: %+v", v)
 	}
+
+	drives, err = h.agent.AttachSandboxVolumes(ctx, "sandbox", []VolumeAttachmentRequest{{VolumeID: v.ID}})
+	mustOK(t, err)
+	orphan := drives[0]
+	writeVolumeMarker(t, orphan.HostPath, "fenced offline")
+	h.stop()
+	evictions, err := manager.ForceEvictExpiredAt(ctx, time.Now().Add(volumes.MaxLeaseTTL+time.Minute))
+	mustOK(t, err)
+	if len(evictions) != 1 || evictions[0].FenceToken != orphan.FenceToken {
+		t.Fatalf("controller did not evict the offline binding: %+v", evictions)
+	}
+	h.start()
+	if _, err := os.Lstat(orphan.HostPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("startup left the PostgreSQL-evicted stage: %v", err)
+	}
+
 	stage, err := driver.Stage(ctx, v, drive.FenceToken, t.TempDir())
 	mustOK(t, err)
 	defer stage.Release()
@@ -547,6 +563,133 @@ func TestVolumeRemoveRetriesFailedPublication(t *testing.T) {
 	if _, err := store.GetAttachment(ctx, drive.VolumeID, i.ID); !errors.Is(err, volumes.ErrAttachmentNotFound) {
 		t.Fatalf("committed lease was not detached: %v", err)
 	}
+}
+
+type volumeRecoveryEngine struct {
+	*volumeEngine
+	probeErr error
+}
+
+func (e *volumeRecoveryEngine) IsRunning(ctx context.Context, i core.Instance) (bool, error) {
+	if e.probeErr != nil {
+		return false, e.probeErr
+	}
+	return e.volumeEngine.IsRunning(ctx, i)
+}
+
+func TestVolumeStartupDiscardsOnlyEvictedStagesAfterNativeShutdown(t *testing.T) {
+	ctx := t.Context()
+	h, base := autoPauseHarness(t, 13000, 13009)
+	e := &volumeRecoveryEngine{volumeEngine: &volumeEngine{suspensionStateEngine: base}}
+	root := t.TempDir()
+	now := time.Now().UTC()
+	manager, catalog := openTestVolumeManager(t, root, func() time.Time { return now })
+	h.cfg.Volumes = &VolumeNodeConfig{Manager: manager}
+	svc := startRemoteSuspensionHarness(t, h, e, true)
+
+	// IDs containing the delimiter still use the final fence suffix.
+	const evictedID = "work-fence-23"
+	for _, id := range []string{evictedID, "kept"} {
+		_, err := manager.Create(ctx, volumes.VolumeSpec{ID: id, Name: id, SizeMiB: 1})
+		mustOK(t, err)
+	}
+	q := h.request()
+	q.Volumes = []VolumeAttachmentRequest{{VolumeID: evictedID}, {VolumeID: "kept", MountPath: "/data"}}
+	i, err := svc.Create(ctx, q)
+	mustOK(t, err)
+	evicted, kept := e.drives[0], e.drives[1]
+	const dirtyData = "must not be published"
+	writeVolumeMarker(t, evicted.HostPath, dirtyData)
+	writeVolumeMarker(t, kept.HostPath, "retained dirty data")
+	h.stop()
+
+	now = now.Add(time.Hour)
+	_, err = manager.RenewLease(ctx, kept.VolumeID, i.ID, kept.FenceToken, volumes.MaxLeaseTTL)
+	mustOK(t, err)
+	now = now.Add(volumes.MaxLeaseTTL - time.Hour + time.Second)
+	stale, err := manager.ForceEvictExpired(ctx)
+	mustOK(t, err)
+	if len(stale) != 1 || stale[0].VolumeID != evicted.VolumeID || stale[0].FenceToken != evicted.FenceToken {
+		t.Fatalf("external sweeper did not evict just the expected lease: %+v", stale)
+	}
+	_, replacement, err := manager.Attach(ctx, volumes.AttachSpec{VolumeID: evictedID, SandboxID: i.ID, NodeID: "another-node"})
+	mustOK(t, err)
+
+	stageDir := filepath.Dir(evicted.HostPath)
+	unrelated := []string{"other.ext4", "data-fence-01.ext4", "data-fence-0.ext4", "data-fence-2.ext4.bak"}
+	for _, name := range unrelated {
+		mustOK(t, os.WriteFile(filepath.Join(stageDir, name), []byte(name), 0600))
+	}
+	outside := filepath.Join(t.TempDir(), "other-fence-1.ext4")
+	mustOK(t, os.WriteFile(outside, []byte("outside"), 0600))
+	link := filepath.Join(stageDir, "symlink-fence-1.ext4")
+	mustOK(t, os.Symlink(outside, link))
+	hardlink := filepath.Join(stageDir, "hardlink-fence-1.ext4")
+	mustOK(t, os.Link(outside, hardlink))
+	nested := filepath.Join(stageDir, "directory-fence-1.ext4", "nested-fence-1.ext4")
+	mustOK(t, os.Mkdir(filepath.Dir(nested), 0700))
+	mustOK(t, os.WriteFile(nested, []byte("nested"), 0600))
+	mirror := filepath.Join(filepath.Dir(stageDir), "directory-link")
+	mustOK(t, os.Symlink(filepath.Dir(outside), mirror))
+
+	start := func() error {
+		s, err := NewLocal(h.cfg, e, h.resources)
+		if err == nil {
+			h.agent = s.(*Agent)
+		}
+		return err
+	}
+	if err := start(); err == nil || !strings.Contains(err.Error(), "native VM still running") {
+		t.Fatalf("startup did not fence the live VM with an orphaned drive: %v", err)
+	}
+	checkVolumeMarker(t, evicted.HostPath, dirtyData)
+
+	// The native VM died while the agent was down. An unavailable native
+	// probe still cannot authorize unlinking.
+	mustOK(t, e.Remove(ctx, i))
+	probeErr := errors.New("native status unavailable")
+	e.probeErr = probeErr
+	if err := start(); !errors.Is(err, probeErr) {
+		t.Fatalf("startup did not retain unproven native custody: %v", err)
+	}
+	checkVolumeMarker(t, evicted.HostPath, dirtyData)
+	e.probeErr = nil
+
+	// A broken catalog is not an authoritative empty inventory.
+	mustOK(t, catalog.Close())
+	if err := start(); err == nil {
+		t.Fatal("startup accepted an unavailable volume catalog")
+	}
+	checkVolumeMarker(t, evicted.HostPath, dirtyData)
+
+	manager, catalog = openTestVolumeManager(t, root, func() time.Time { return now })
+	h.cfg.Volumes.Manager = manager
+	mustOK(t, start())
+	if _, err := os.Lstat(evicted.HostPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("offline-evicted stage survived safe startup: %v", err)
+	}
+	checkVolumeMarker(t, kept.HostPath, "retained dirty data")
+	current, err := catalog.GetAttachment(ctx, evictedID, i.ID)
+	mustOK(t, err)
+	if current.FenceToken != replacement.FenceToken || current.NodeID != replacement.NodeID {
+		t.Fatalf("orphan cleanup changed the new lease: %+v", current)
+	}
+	for _, file := range []string{outside, hardlink, nested, link, mirror} {
+		if _, err := os.Lstat(file); err != nil {
+			t.Fatalf("unrelated path was removed: %s: %v", file, err)
+		}
+	}
+	for _, name := range unrelated {
+		b, err := os.ReadFile(filepath.Join(stageDir, name))
+		mustOK(t, err)
+		if string(b) != name {
+			t.Fatalf("unrelated file %s was modified: %q", name, b)
+		}
+	}
+
+	// The orphan was discarded, not published as the committed generation.
+	backing := filepath.Join(root, "images", "volumes", evictedID, "image.ext4")
+	checkVolumeMarker(t, backing, strings.Repeat("\x00", len(dirtyData)))
 }
 
 func TestVolumeCustodyAcrossRestart(t *testing.T) {

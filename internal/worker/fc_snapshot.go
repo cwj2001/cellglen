@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"golang.org/x/sys/unix"
@@ -184,10 +185,79 @@ func fcNonSharedSnapshotBytes(dir string) int64 {
 	return total
 }
 
+func (f *Firecracker) pinSnapshotBase(base, id string) error {
+	if base == "" {
+		return nil
+	}
+	if f.BaseStore == nil {
+		return errors.New("Firecracker shared drive requires worker.baseStoreDir")
+	}
+	return f.BaseStore.PinSnapshot(base, filepath.Join(f.w.config.Home, "snapshots", id))
+}
+
+func (f *Firecracker) unpinSnapshotBase(base, id string) error {
+	if base == "" {
+		return nil
+	}
+	if f.BaseStore == nil {
+		return errors.New("Firecracker shared drive requires worker.baseStoreDir")
+	}
+	return f.BaseStore.UnpinSnapshot(base, filepath.Join(f.w.config.Home, "snapshots", id))
+}
+
+func (f *Firecracker) sharedDrive(ctx context.Context, base string) (string, error) {
+	if base == "" {
+		return "", nil
+	}
+	if f.BaseStore == nil {
+		return "", errors.New("Firecracker shared drive requires worker.baseStoreDir")
+	}
+	path, err := f.BaseStore.Path(base)
+	if err != nil {
+		return "", err
+	}
+	var st unix.Stat_t
+	if err := unix.Lstat(path, &st); err != nil {
+		return "", err
+	}
+	stamp, cacheable := fcStampFromStat(&st)
+	if cacheable {
+		if digest, ok := fcVerifiedDigestCache.load(stamp); ok && digest == base {
+			return path, nil
+		}
+	}
+	if err := f.BaseStore.VerifyBaseIntegrity(ctx, base); err != nil {
+		return "", err
+	}
+	if cacheable && fcStampSettled(stamp, time.Now()) {
+		fcVerifiedDigestCache.store(stamp, base)
+	}
+	return path, nil
+}
+
+func (f *Firecracker) removeSnapshotDir(id string) error {
+	dir := filepath.Join(f.w.config.Home, "snapshots", id)
+	d, _, err := readFCDescriptor(dir)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if d.BaseImageSHA256 != "" {
+		// Withdraw publication first. Keep the descriptor for a retry if
+		// releasing the pin fails, even after the template was deleted.
+		if err := os.Remove(filepath.Join(dir, "complete")); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if err := f.unpinSnapshotBase(d.BaseImageSHA256, id); err != nil {
+			return err
+		}
+	}
+	return os.RemoveAll(dir)
+}
+
 func (f *Firecracker) Capture(ctx context.Context, i core.Instance, id string) (ref string, err error) {
 	tpl, registered := f.pinTemplate(i.TemplateID)
 	defer f.releaseTemplate(tpl.cache)
-	if err = f.validateTemplateInstance(i, tpl, registered); err != nil {
+	if _, err = f.instanceBootMode(i, tpl, registered); err != nil {
 		return "", &StartupError{cause: err, stage: "validation", cleanupComplete: true}
 	}
 	if !identifier.MatchString(id) {
@@ -217,7 +287,7 @@ func (f *Firecracker) Capture(ctx context.Context, i core.Instance, id string) (
 	published := false
 	defer func() {
 		if !published {
-			rmErr := os.RemoveAll(dir)
+			rmErr := f.removeSnapshotDir(id)
 			err = errors.Join(err, rmErr)
 			if cacheClaim != nil {
 				if _, statErr := os.Lstat(dir); rmErr == nil && os.IsNotExist(statErr) {
@@ -274,7 +344,7 @@ func (f *Firecracker) Capture(ctx context.Context, i core.Instance, id string) (
 		return
 	}
 	thawed = true
-	if err = writeFCTemplateDescriptor(dir, i.ID, i.TemplateID); err != nil {
+	if err = f.writeCaptureDescriptor(dir, i, nil); err != nil {
 		return
 	}
 	if err = os.WriteFile(filepath.Join(dir, "complete"), []byte("1\n"), 0600); err != nil {
@@ -297,7 +367,7 @@ func (f *Firecracker) RemoveSnapshot(ctx context.Context, s core.Snapshot) error
 		return errors.New("snapshot ID mismatch")
 	}
 	dir := filepath.Join(f.Config().Home, "snapshots", id)
-	if err := os.RemoveAll(dir); err != nil {
+	if err := f.removeSnapshotDir(id); err != nil {
 		return err
 	}
 	if _, statErr := os.Lstat(dir); !os.IsNotExist(statErr) {

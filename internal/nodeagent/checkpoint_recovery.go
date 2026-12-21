@@ -5,8 +5,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"github.com/cwj2001/cellglen/internal/core"
 	"strings"
+
+	"github.com/cwj2001/cellglen/internal/core"
 )
 
 func (a *Agent) checkpointImports() ([]checkpointImport, map[string]string, error) {
@@ -51,7 +52,7 @@ func (a *Agent) validateCheckpointImportOwnership(ctx context.Context) error {
 		if !a.allowsGuestPorts(checkpointGuestPorts(record.Spec.Version, record.Spec.GuestPorts)) {
 			return errors.New("checkpoint declarations differ from node policy")
 		}
-		if phases[record.ID] == "accepted" {
+		if phases[record.ID] == "accepted" || record.volumesOnly() {
 			if backend.ProveCheckpointGraphAbsent(ctx, record.ID) != nil {
 				return errors.New("unexpected native artifact before import effect fence")
 			}
@@ -76,6 +77,9 @@ func (a *Agent) prepareCheckpointProof(snapshot core.Snapshot) func(context.Cont
 			return nil
 		}
 		id, graph := snapshot.ID, record.Graph
+		if record.volumesOnly() {
+			return func(ctx context.Context) bool { return backend.ProveCheckpointGraphAbsent(ctx, id) == nil }
+		}
 		return func(ctx context.Context) bool { return backend.ProveCheckpointGraph(ctx, id, graph) == nil }
 	}
 	if !errors.Is(err, sql.ErrNoRows) {

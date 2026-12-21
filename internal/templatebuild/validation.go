@@ -132,7 +132,7 @@ func NormalizeConfigFieldsForWorker(c Config, liveSlots int) (Config, error) {
 		}
 		if err := fctemplate.ValidateBuildOptions(fctemplate.BuildOptions{
 			ContainerRuntime: fc.ContainerRuntime, VCPUs: c.DefaultCPUCount, Memory: c.DefaultMemoryMB, DiskMiB: c.DefaultDiskSizeMB,
-			VolumeSlots: fc.VolumeSlots, Balloon: fc.Balloon,
+			VolumeSlots: fc.VolumeSlots, Balloon: fc.Balloon, Vsock: fc.Vsock,
 		}); err != nil {
 			return c, err
 		}

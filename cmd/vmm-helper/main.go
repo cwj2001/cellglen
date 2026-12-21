@@ -369,15 +369,18 @@ func (h *authority) enableRouteLocalnet(n int) error {
 }
 
 func (h *authority) down(id string, n int) error {
+	s, err := h.recordFor(id, n)
+	if err != nil {
+		return err
+	}
+	if s.AirGapped {
+		return errors.New("air-gapped slot has no network to tear down")
+	}
 	h.invalidateDigestCache(n)
 	if _, err := useNetlinkBackend(netBackendEnv); err != nil {
 		return err
 	}
 	native, err := useNFTNetlink()
-	if err != nil {
-		return err
-	}
-	s, err := h.recordFor(id, n)
 	if err != nil {
 		return err
 	}

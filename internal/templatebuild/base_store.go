@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"unicode/utf8"
@@ -39,6 +40,13 @@ type storedBase struct {
 }
 
 type baseIndex map[string]*storedBase
+
+const (
+	templateBuildPinKind   = "template-build"
+	templateBuildPinPrefix = templateBuildPinKind + ":"
+)
+
+func buildBaseHolder(templateID, buildID string) string { return templateID + ":" + buildID }
 
 // OpenBaseStore opens or creates the shared image directory.
 func OpenBaseStore(dir string) (*BaseStore, error) {
@@ -185,6 +193,16 @@ func (rec *BaseRecord) importFrom(ctx context.Context, src *os.File, path string
 // AcquireBase imports srcPath or verifies an existing copy. Pin it before use;
 // acquisition alone does not retain the image against garbage collection.
 func (s *BaseStore) AcquireBase(ctx context.Context, srcPath string) (BaseRecord, error) {
+	rec, err := s.acquireBase(ctx, srcPath, "")
+	if err != nil {
+		return BaseRecord{}, err
+	}
+	return rec, nil
+}
+
+// With a pin, register the base and retain it in the same transaction so GC
+// cannot collect it between import and the first use.
+func (s *BaseStore) acquireBase(ctx context.Context, srcPath, pin string) (BaseRecord, error) {
 	if err := ctx.Err(); err != nil {
 		return BaseRecord{}, err
 	}
@@ -209,7 +227,11 @@ func (s *BaseStore) AcquireBase(ctx context.Context, srcPath string) (BaseRecord
 		path := s.imagePath(id)
 		if b := bases[id]; b != nil {
 			rec = b.BaseRecord
-			return false, verifyBaseFile(ctx, path, rec)
+			if err := verifyBaseFile(ctx, path, rec); err != nil || pin == "" || b.Holders[pin] {
+				return false, err
+			}
+			b.Holders[pin] = true
+			return true, nil
 		}
 		info, err := os.Lstat(path)
 		switch {
@@ -222,13 +244,14 @@ func (s *BaseStore) AcquireBase(ctx context.Context, srcPath string) (BaseRecord
 		if err != nil {
 			return false, err
 		}
-		bases[id] = &storedBase{BaseRecord: rec, Holders: make(map[string]bool)}
+		b := &storedBase{BaseRecord: rec, Holders: make(map[string]bool)}
+		if pin != "" {
+			b.Holders[pin] = true
+		}
+		bases[id] = b
 		return true, nil
 	})
-	if err != nil {
-		return BaseRecord{}, err
-	}
-	return rec, nil
+	return rec, err
 }
 
 func verifyBaseFile(ctx context.Context, path string, rec BaseRecord) error {
@@ -299,6 +322,75 @@ func (s *BaseStore) PinTemplate(baseID, templateID string) error {
 // UnpinTemplate releases the named template's pin, if present.
 func (s *BaseStore) UnpinTemplate(baseID, templateID string) error {
 	return s.setPin(baseID, "template", templateID, false)
+}
+
+func (s *BaseStore) requireBuildPin(baseID, holder string) error {
+	return s.withIndex(func(bases baseIndex) (bool, error) {
+		b, err := bases.lookup(baseID)
+		if err == nil && !b.Holders[templateBuildPinPrefix+holder] {
+			err = errors.New("shared base is not pinned by this template build")
+		}
+		return false, err
+	})
+}
+
+// Older builders used the canonical template ID alone. Move that pin while
+// deletion holds the namespace lease, before the ID can be reused.
+func (s *BaseStore) adoptLegacyTemplatePin(templateID, holder string) error {
+	from, to := "template:"+templateID, templateBuildPinPrefix+holder
+	return s.withIndex(func(bases baseIndex) (bool, error) {
+		changed := false
+		for _, b := range bases {
+			if b.Holders[from] {
+				delete(b.Holders, from)
+				b.Holders[to] = true
+				changed = true
+			}
+		}
+		return changed, nil
+	})
+}
+
+func (s *BaseStore) buildPins(templateID string) (map[string]struct{}, error) {
+	var pins map[string]struct{}
+	err := s.withIndex(func(bases baseIndex) (bool, error) {
+		for _, b := range bases {
+			for key := range b.Holders {
+				holder, managed := strings.CutPrefix(key, templateBuildPinPrefix)
+				if !managed {
+					continue
+				}
+				id, build, ok := strings.Cut(holder, ":")
+				if !ok || !ValidTemplateID(id) || !ValidBuildID(build) || templateID != "" && id != templateID {
+					continue
+				}
+				if pins == nil {
+					pins = make(map[string]struct{})
+				}
+				pins[key] = struct{}{}
+			}
+		}
+		return false, nil
+	})
+	return pins, err
+}
+
+func (s *BaseStore) clearPins(pins map[string]struct{}) error {
+	if len(pins) == 0 {
+		return nil
+	}
+	return s.withIndex(func(bases baseIndex) (bool, error) {
+		changed := false
+		for _, b := range bases {
+			for key := range pins {
+				if b.Holders[key] {
+					delete(b.Holders, key)
+					changed = true
+				}
+			}
+		}
+		return changed, nil
+	})
 }
 
 // PinSnapshot retains a base independently of its originating template.

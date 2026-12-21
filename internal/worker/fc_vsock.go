@@ -1,9 +1,12 @@
 package worker
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"strings"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
@@ -17,6 +20,94 @@ func NewVsockHTTPTransport(udsPath string, guestCID uint32, opts ...firecracker.
 		return nil, nil, err
 	}
 	return mux.NewHTTPTransport(), mux, nil
+}
+
+type fcGuestVsock struct {
+	tr  *http.Transport
+	mux *firecracker.VsockMux
+}
+
+// Only a durable no-NIC reservation may create a mux. Evicting connections
+// leaves that fact intact so a paused guest never falls back to TCP on wake.
+func (f *Firecracker) markVsockLocked(id string) {
+	if f.vsocks == nil {
+		f.vsocks = make(map[string]*fcGuestVsock)
+	}
+	if _, ok := f.vsocks[id]; !ok {
+		f.vsocks[id] = nil
+	}
+}
+
+func (f *Firecracker) usesVsock(id string) bool {
+	f.netMu.RLock()
+	defer f.netMu.RUnlock()
+	_, ok := f.vsocks[id]
+	return ok
+}
+
+// VsockTransport returns the current sandbox's pool, or nil for a TCP guest.
+func (f *Firecracker) VsockTransport(id string) (*http.Transport, error) {
+	f.netMu.RLock()
+	v, ok := f.vsocks[id]
+	f.netMu.RUnlock()
+	if !ok {
+		return nil, nil
+	}
+	if v != nil {
+		return v.tr, nil
+	}
+	f.netMu.Lock()
+	defer f.netMu.Unlock()
+	if v, ok = f.vsocks[id]; !ok {
+		return nil, net.ErrClosed
+	}
+	if v == nil {
+		path, err := firecracker.HostVsockUDSPath(f.jailStateDir, id)
+		if err != nil {
+			return nil, err
+		}
+		tr, mux, err := NewVsockHTTPTransport(path, firecracker.VsockMinGuestCID)
+		if err != nil {
+			return nil, err
+		}
+		v = &fcGuestVsock{tr, mux}
+		f.vsocks[id] = v
+	}
+	return v.tr, nil
+}
+
+func (f *Firecracker) EvictVsock(id string) {
+	f.netMu.Lock()
+	v := f.vsocks[id]
+	if v != nil {
+		f.vsocks[id] = nil
+	}
+	f.netMu.Unlock()
+	if v != nil {
+		_ = v.mux.Close()
+	}
+}
+
+// Startup clones the worker transport. Keep the dial decision on the clone
+// and never send a guest token to DNS or TCP after an eviction.
+func (f *Firecracker) configureGuestTransport(tr *http.Transport) {
+	f.w.guestAddr = f.directPeerEndpoint
+	f.w.usesVsock = f.usesVsock
+	tcp := tr.DialContext
+	tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		id, vsock := strings.CutSuffix(address, ".vsock:49983")
+		if !vsock {
+			return tcp(ctx, network, address)
+		}
+		guest, err := f.VsockTransport(id)
+		if err != nil {
+			return nil, err
+		}
+		if guest == nil {
+			return nil, net.ErrClosed
+		}
+		return guest.DialContext(ctx, network, address)
+	}
 }
 
 // AirGappedSpec describes which instance features require a network device.

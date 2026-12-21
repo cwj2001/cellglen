@@ -20,6 +20,17 @@ import (
 
 type firstExecutionAPI func(context.Context, string, string, any) error
 
+func authorizeAirGappedSlot(c firecracker.JailConfig, s state) error {
+	if _, err := c.VMMUID(s.Index); err != nil {
+		return err
+	}
+	vsock := s.SpawnConfiguration.Vsock
+	if s.Policy != nil || s.Receipt.Version != 0 || vsock == nil || vsock.GuestCID != firecracker.VsockMinGuestCID || vsock.UDSPath != firecracker.JailVsockSock {
+		return errors.New("air-gapped slots require guest CID 3, the standard jailed vsock socket, and no network receipt")
+	}
+	return nil
+}
+
 func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, mode string, inventory []netip.Addr, api firstExecutionAPI) error {
 	if s.ExecutionStarted {
 		return errors.New("guest execution already started")
@@ -40,12 +51,12 @@ func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, m
 		}
 		load := firecracker.SnapshotLoadPayload(backend, firecracker.JailUFFDSock)
 		count := len(s.SpawnConfiguration.VolumePaths)
-		load["resume_vm"] = count == 0
+		load["resume_vm"] = count == 0 && !s.AirGapped
+		if s.AirGapped {
+			delete(load, "network_overrides")
+		}
 		if err := api(ctx, http.MethodPut, "/snapshot/load", load); err != nil {
 			return err
-		}
-		if count == 0 {
-			return nil
 		}
 		// Restore the captured topology, switch only the provisioned slots,
 		// and then resume. No guest I/O can race against the drive switches.
@@ -57,7 +68,12 @@ func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, m
 				return err
 			}
 		}
-		return api(ctx, http.MethodPatch, "/vm", map[string]string{"state": "Resumed"})
+		if count == 0 || s.AirGapped {
+			// The air-gapped restore remains paused until boot verifies
+			// the captured device configuration.
+			return nil
+		}
+		return resumeMonitor(ctx, api)
 	}
 	configuration := s.SpawnConfiguration
 	for _, request := range []struct {
@@ -67,16 +83,22 @@ func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, m
 		{"/machine-config", map[string]any{"vcpu_count": configuration.VCPUs, "mem_size_mib": configuration.MemoryMiB, "track_dirty_pages": true}},
 		{"/boot-source", map[string]any{"kernel_image_path": firecracker.JailKernel, "boot_args": configuration.BootArgs}},
 		{"/drives/rootfs", map[string]any{"drive_id": "rootfs", "path_on_host": firecracker.JailDisk, "is_root_device": true, "is_read_only": false, "discard": true}},
-		{"/network-interfaces/eth0", map[string]any{"iface_id": "eth0", "host_dev_name": "tap0", "guest_mac": fmt.Sprintf("02:fc:00:00:%02x:%02x", s.Index>>8, s.Index&255)}},
-		{"/entropy", map[string]any{
-			"rate_limiter": map[string]any{
-				"bandwidth": map[string]any{"size": 65536, "refill_time": 1000},
-			},
-		}},
 	} {
 		if err := api(ctx, http.MethodPut, request.path, request.body); err != nil {
 			return err
 		}
+	}
+	if !s.AirGapped {
+		if err := api(ctx, http.MethodPut, "/network-interfaces/eth0", map[string]any{
+			"iface_id": "eth0", "host_dev_name": "tap0", "guest_mac": fmt.Sprintf("02:fc:00:00:%02x:%02x", s.Index>>8, s.Index&255),
+		}); err != nil {
+			return err
+		}
+	}
+	if err := api(ctx, http.MethodPut, "/entropy", map[string]any{
+		"rate_limiter": map[string]any{"bandwidth": map[string]any{"size": 65536, "refill_time": 1000}},
+	}); err != nil {
+		return err
 	}
 	for i := range configuration.VolumeSlots {
 		id := firecracker.VolumeDriveID(i)
@@ -171,9 +193,13 @@ func (h *authority) boot(peerGID int, s state, mode string) (result error) {
 	if alive, err := live(s.VMM); err != nil || !alive {
 		return errors.New("recorded VMM unavailable before first execution")
 	}
-	inventory, _, err := h.inspectNetworkWithInventory(s)
-	if err != nil {
-		return err
+	var inventory []netip.Addr
+	if !s.AirGapped {
+		var err error
+		inventory, _, err = h.inspectNetworkWithInventory(s)
+		if err != nil {
+			return err
+		}
 	}
 	root, err := beneath(h.vms, s.ID+"/root", unix.O_PATH|unix.O_DIRECTORY, 0)
 	if err != nil {
@@ -192,35 +218,20 @@ func (h *authority) boot(peerGID int, s state, mode string) (result error) {
 	defer socket.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", fmt.Sprintf("/proc/self/fd/%d/api.sock", run.Fd()))
-	}}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	api := func(ctx context.Context, method, path string, body any) error {
-		raw, err := json.Marshal(body)
-		if err != nil {
-			return err
-		}
-		request, err := http.NewRequestWithContext(ctx, method, "http://firecracker"+path, bytes.NewReader(raw))
-		if err != nil {
-			return err
-		}
-		request.Header.Set("Content-Type", "application/json")
-		response, err := client.Do(request)
-		if err != nil {
-			return errors.New("first-execution API unavailable")
-		}
-		defer response.Body.Close()
-		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
-		if response.StatusCode != 204 {
-			return fmt.Errorf("first-execution API refused %s %s: HTTP %d", method, path, response.StatusCode)
-		}
-		return nil
-	}
+	client := monitorClient(run)
+	defer client.CloseIdleConnections()
+	api := monitorMutation(client)
 	return h.currentBootPolicy(func(configuration firecracker.JailConfig) error {
 		if err := executeFirstGuest(ctx, configuration, s, mode, inventory, api); err != nil {
 			return err
+		}
+		if s.AirGapped && mode == "load" {
+			if err := verifyAirGappedRestore(ctx, client); err != nil {
+				return err
+			}
+			if err := resumeMonitor(ctx, api); err != nil {
+				return err
+			}
 		}
 		s.ExecutionStarted = true
 		if err := h.save(s); err != nil {
@@ -233,6 +244,90 @@ func (h *authority) boot(peerGID int, s state, mode string) (result error) {
 		}
 		return handoffBootSocket(socket, configuration.NodeUID, peerGID)
 	})
+}
+
+func monitorClient(run *os.File) *http.Client {
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", fmt.Sprintf("/proc/self/fd/%d/api.sock", run.Fd()))
+	}}
+	return &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+func monitorMutation(client *http.Client) firstExecutionAPI {
+	return func(ctx context.Context, method, path string, body any) error {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		request, err := http.NewRequestWithContext(ctx, method, "http://firecracker"+path, bytes.NewReader(raw))
+		if err != nil {
+			return err
+		}
+		request.Header.Set("Content-Type", "application/json")
+		response, err := client.Do(request)
+		if err != nil {
+			return errors.New("VMM monitor API unavailable")
+		}
+		defer response.Body.Close()
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+		if response.StatusCode != http.StatusNoContent {
+			return fmt.Errorf("VMM monitor API refused %s %s: HTTP %d", method, path, response.StatusCode)
+		}
+		return nil
+	}
+}
+
+func verifyAirGappedRestore(ctx context.Context, client *http.Client) error {
+	// Firecracker v1.17 restores the vsock device, CID and jailed UDS
+	// from the snapshot; do not PUT a second vsock device.
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://firecracker/vm/config", nil)
+	if err != nil {
+		return err
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return errors.New("restored VMM configuration unavailable")
+	}
+	defer response.Body.Close()
+	var configuration struct {
+		Interfaces []json.RawMessage        `json:"network-interfaces"`
+		Vsock      *firecracker.VsockConfig `json:"vsock"`
+	}
+	if response.StatusCode != http.StatusOK ||
+		json.NewDecoder(io.LimitReader(response.Body, 65536)).Decode(&configuration) != nil ||
+		len(configuration.Interfaces) != 0 || configuration.Vsock == nil ||
+		configuration.Vsock.GuestCID != firecracker.VsockMinGuestCID || configuration.Vsock.UDSPath != firecracker.JailVsockSock {
+		return errors.New("snapshot is not a standard air-gapped vsock VM")
+	}
+	return nil
+}
+
+func resumeMonitor(ctx context.Context, api firstExecutionAPI) error {
+	return api(ctx, http.MethodPatch, "/vm", map[string]string{"state": "Resumed"})
+}
+
+func (h *authority) resume(ctx context.Context, s state) error {
+	if !s.ExecutionStarted {
+		return errors.New("guest has not started")
+	}
+	if alive, err := live(s.VMM); err != nil || !alive {
+		return errors.Join(errors.New("recorded VMM unavailable for resume"), err)
+	}
+	if s.AirGapped {
+		if err := authorizeAirGappedSlot(h.config, s); err != nil {
+			return err
+		}
+	} else if err := h.inspectNetwork(s); err != nil {
+		return err
+	}
+	run, err := beneath(h.vms, s.ID+"/root/run", unix.O_PATH|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	defer run.Close()
+	client := monitorClient(run)
+	defer client.CloseIdleConnections()
+	return resumeMonitor(ctx, monitorMutation(client))
 }
 
 func boot(s state, mode string) error {

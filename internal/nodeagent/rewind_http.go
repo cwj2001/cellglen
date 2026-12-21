@@ -57,9 +57,15 @@ func publicStepFork(result ForkFromStepResult) stepForkResponse {
 	for n, b := range result.Branches {
 		branch := &out.Branches[n]
 		branch.Branch, branch.RolledBack = b.Branch, b.RolledBack
-		switch {
-		case b.Err == nil:
+		if !b.RolledBack {
 			branch.SandboxID, branch.AccessToken = b.Identity.SandboxID, b.Identity.AccessToken
+		}
+		if b.Err == nil {
+			continue
+		}
+		switch {
+		case branch.SandboxID != "":
+			branch.Error = "rollback_failed"
 		case errors.Is(b.Err, context.Canceled), errors.Is(b.Err, context.DeadlineExceeded):
 			branch.Error = "cancelled"
 		case errors.Is(b.Err, ErrRewindVolumesAttached):
@@ -213,7 +219,11 @@ func (a *Agent) serveRewind(w http.ResponseWriter, r *http.Request) {
 			RollbackOnError: fork.RollbackOnError, Deterministic: fork.Deterministic,
 		})
 		if err != nil {
-			writeStepError(w, err)
+			if result.Created > 0 {
+				writeStepJSON(w, http.StatusInternalServerError, publicStepFork(result))
+			} else {
+				writeStepError(w, err)
+			}
 			return
 		}
 		writeStepJSON(w, http.StatusOK, publicStepFork(result))

@@ -137,10 +137,20 @@ func (a *Agent) guestTarget(selected guestproxy.Request, owner core.ExecutionOwn
 	if a.balloon != nil {
 		a.balloon.MarkSandboxActive(i.ID, a.wallTime())
 	}
-	return &localDataTransport{
+	t := &localDataTransport{
 		agent: a, id: selected.ID, token: selected.Token, guestPort: selected.GuestPort, signedFile: selected.SignedFile,
 		owner: i.Owner, target: url.URL{Scheme: "http", Host: host},
-	}, nil
+	}
+	if selected.GuestPort == core.EnvdPort && i.Metadata["cellglen.io/rollout-seed"] != "" {
+		t.rollout = map[string]string{
+			"CELLGLEN_ROLLOUT_SEED":     i.EnvVars["CELLGLEN_ROLLOUT_SEED"],
+			"CELLGLEN_FIXED_CLOCK_UNIX": i.EnvVars["CELLGLEN_FIXED_CLOCK_UNIX"],
+		}
+		if v, ok := i.EnvVars["CELLGLEN_ROLLOUT_BRANCH"]; ok {
+			t.rollout["CELLGLEN_ROLLOUT_BRANCH"] = v
+		}
+	}
+	return t, nil
 }
 
 func (a *Agent) DataTarget(ctx context.Context, id, token string, guestPort int) (url.URL, http.RoundTripper, error) {
@@ -163,6 +173,7 @@ type localDataTransport struct {
 	signedFile *guestproxy.SignedFileAuth
 	owner      core.ExecutionOwner
 	target     url.URL
+	rollout    map[string]string
 }
 
 func (t *localDataTransport) validateTargetLocked(selected guestproxy.Request, envdHealth bool) (core.Instance, error) {
@@ -327,7 +338,7 @@ func (t *localDataTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 	} else {
 		delete(out.Header, "X-Access-Token")
 	}
-	response, err := t.agent.guestTransport.RoundTripFor(t.id, out)
+	response, err := t.agent.guestTransport.roundTripFor(t.id, out, t.rollout)
 	if err != nil {
 		return nil, err
 	}

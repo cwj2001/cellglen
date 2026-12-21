@@ -1138,7 +1138,12 @@ func (d *fcCycleDriver) Restore(_ context.Context, _ string, s fcSnapshot, _ str
 		return fcRun{}, err
 	}
 	d.input, d.ram, d.dirty = s, mem, map[int]bool{}
+	return d.start()
+}
+
+func (d *fcCycleDriver) start() (fcRun, error) {
 	cmd := exec.Command("cat")
+	var err error
 	d.stdin, err = cmd.StdinPipe()
 	if err != nil {
 		return fcRun{}, err

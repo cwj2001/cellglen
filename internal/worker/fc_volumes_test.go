@@ -10,11 +10,13 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/cwj2001/cellglen/internal/volumes"
 )
@@ -99,6 +101,57 @@ func TestFCStartupVolumeDrives(t *testing.T) {
 	fcMust(t, err)
 	if mounts != 1 {
 		t.Fatalf("guest mount ran while disabled: %d", mounts)
+	}
+}
+
+func TestFCSharedDriveSurvivesTemplateAndSnapshotRemoval(t *testing.T) {
+	ctx := t.Context()
+	f, cycle, i := fcCycleFixture(t)
+	fcMust(t, f.Remove(ctx, i))
+	store, err := templatebuild.OpenBaseStore(t.TempDir())
+	fcMust(t, err)
+	source := filepath.Join(t.TempDir(), "base.ext4")
+	fcMust(t, os.WriteFile(source, make([]byte, 4096), 0600))
+	rec, err := store.AcquireBase(ctx, source)
+	fcMust(t, err)
+	path, err := store.Path(rec.ID)
+	fcMust(t, err)
+	f.BaseStore, f.validatedTemplate.BaseImageSHA256 = store, rec.ID
+	fcMust(t, store.PinTemplate(rec.ID, i.TemplateID))
+	_, err = f.Provision(ctx, i, core.Storage{})
+	fcMust(t, err)
+	checkDrive := func() {
+		t.Helper()
+		if !reflect.DeepEqual(cycle.input.ReadOnlyDrives, []string{path}) || len(cycle.input.VolumePaths) != 0 {
+			t.Fatal("shared base was not restored as ro0")
+		}
+	}
+	checkDrive()
+	s := fcCycleSnapshot(i, "with-base")
+	_, err = f.Capture(ctx, i, s.ID)
+	fcMust(t, err)
+	fcMust(t, f.Remove(ctx, i))
+	fcMust(t, store.UnpinTemplate(rec.ID, i.TemplateID))
+	checkGC := func(want int) {
+		t.Helper()
+		removed, err := store.GCUnreferencedBases(ctx)
+		fcMust(t, err)
+		if len(removed) != want {
+			t.Fatalf("GC removed %v; want %d images", removed, want)
+		}
+	}
+	checkGC(0)
+	i.ID, i.AccessToken = "from-base", strings.Repeat("b", 64)
+	_, err = f.Restore(ctx, i, core.Storage{}, s)
+	fcMust(t, err)
+	checkDrive()
+	fcMust(t, f.RemoveSnapshot(ctx, s))
+	checkGC(0)
+	fcMust(t, f.Remove(ctx, i))
+	checkGC(1)
+	_, err = f.Provision(ctx, i, core.Storage{})
+	if err == nil || cycle.process != nil {
+		t.Fatal("missing ro0 was silently dropped")
 	}
 }
 

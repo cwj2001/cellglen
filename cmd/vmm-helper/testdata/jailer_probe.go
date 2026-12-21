@@ -2,8 +2,10 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"log"
+	"net"
 	"os"
 
 	"golang.org/x/sys/unix"
@@ -43,18 +45,39 @@ func main() {
 	checkFile("/rootfs.ext4", "disk")
 	checkFile("/kernel", "kernel")
 	var state, mem string
-	if mode != "cold" {
+	if mode != "cold" && mode != "airgap" {
 		state = "state"
 	}
 	if mode == "file" || mode == "volumes" {
 		mem = "memory"
 	}
+	attached := make([]byte, 512)
+	copy(attached, "attached")
+	placeholder := string(bytes.Repeat([]byte{0}, 512))
 	if mode == "volumes" {
-		checkFile("/volumes/vol0", "placeholder0")
-		checkFile("/volumes/vol1", "placeholder1")
-		checkFile("/attachments/vol0", "attached")
+		checkFile("/volumes/vol0", placeholder)
+		checkFile("/volumes/vol1", placeholder)
+		checkFile("/attachments/vol0", string(attached))
+		checkFile("/attachments/vol1", placeholder)
+	} else {
+		checkFile("/attachments/vol1", "")
 	}
-	checkFile("/attachments/vol1", "")
+	if mode == "airgap" {
+		interfaces, err := net.Interfaces()
+		if err != nil || len(interfaces) != 1 || interfaces[0].Name != "lo" || interfaces[0].Flags&net.FlagUp != 0 {
+			log.Fatalf("unexpected air-gapped network interfaces: %v, %v", interfaces, err)
+		}
+		if _, err := os.Stat("/dev/net"); !os.IsNotExist(err) {
+			log.Fatalf("unexpected network devices in jail: %v", err)
+		}
+		vsock, err := os.Stat("/vsock")
+		if err != nil || !vsock.IsDir() || vsock.Mode().Perm() != 0700 {
+			log.Fatalf("missing private vsock directory: %v", err)
+		}
+		checkFile("/volumes/vol0", string(attached))
+		checkFile("/volumes/vol1", placeholder)
+		checkFile("/attachments/vol0", "")
+	}
 	checkFile("/restore/snapshot.state", state)
 	checkFile("/restore/snapshot.mem", mem)
 	sock, err := os.Stat("/run/uffd.sock")

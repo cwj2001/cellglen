@@ -210,7 +210,7 @@ func validateTemplateCacheDir(c Config, cache string, localPaths bool) error {
 		return parent == path || parent == "/" || strings.HasPrefix(path, parent+"/")
 	}
 	// StateDir itself may contain a dedicated cache, but never the reverse.
-	paths := []string{c.StateDir, c.Worker.Home, c.Worker.TemplateDir, c.NodeResources.StateDir,
+	paths := []string{c.StateDir, c.Worker.Home, c.Worker.TemplateDir, c.Worker.BaseStoreDir, c.NodeResources.StateDir,
 		c.Worker.Firecracker, c.Worker.Kernel, c.Worker.Helper, c.TLS.KeyFile, c.TLS.CertFile, c.TLS.CAFile, c.DynamicRulesKeyFile}
 	if c.EventSink != nil {
 		paths = append(paths, c.EventSink.JSONLPath)

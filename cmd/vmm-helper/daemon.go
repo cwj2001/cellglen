@@ -35,7 +35,7 @@ func daemonVerbAllowed(verb string) bool {
 	switch verb {
 	case "net-plan", "net-up", "net-update", "net-inspect", "net-down",
 		"net-dns", "net-audit-open", "net-audit-rules", "audit-counters",
-		"spawn", "boot", "kill", "clean", "adopt",
+		"spawn", "boot", "resume", "kill", "clean", "adopt",
 		"status", "list":
 		return true
 	default:

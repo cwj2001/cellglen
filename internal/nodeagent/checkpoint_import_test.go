@@ -1,13 +1,18 @@
 package nodeagent
 
 import (
+	"context"
 	"errors"
 	"net/http"
+	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent/checkpointtest"
+	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 func TestCheckpointReplayOnlyRequiresAcceptedImport(t *testing.T) {
@@ -90,4 +95,163 @@ func TestCheckpointReplayOnlyRequiresAcceptedImport(t *testing.T) {
 		t.Fatalf("changed replay did not conflict: %v", err)
 	}
 	mustOK(t, target.client.Remove(ctx, ready.ID))
+}
+
+type fidelityCheckpointModel struct {
+	*checkpointModel
+	runtime checkpointstore.RuntimeIdentity
+	boots   []checkpointstore.RestoreFidelity // guarded by graphMu
+}
+
+func (e *fidelityCheckpointModel) CheckpointCompatible(runtime checkpointstore.RuntimeIdentity) error {
+	if runtime != e.runtime {
+		return errors.New("checkpoint runtime differs from receiver")
+	}
+	return nil
+}
+
+func (e *fidelityCheckpointModel) CheckpointRestoreABI(template string) (checkpointstore.RuntimeABI, error) {
+	r := e.runtime
+	return checkpointstore.RuntimeABI{
+		TemplateID: template, TemplateABI: r.EnvdSHA256, Architecture: r.Architecture, EngineSHA256: r.EngineSHA256,
+		FirmwareSHA256: r.FirmwareSHA256, SupportedSnapshotFormats: []string{r.Format}, SupportedRootfsFormats: []string{r.Format},
+		CPUCount: r.CPUCount, MemoryMB: r.MemoryMB, RAMBytes: r.RAMBytes, DiskSizeMB: r.DiskSizeMB,
+	}, nil
+}
+
+func (e *fidelityCheckpointModel) InspectRootfsCheckpointArchive(ctx context.Context, _, _ string, reader checkpointstore.ArchiveReader, source checkpointstore.RuntimeIdentity) (worker.CheckpointGraph, error) {
+	return e.checkpointModel.InspectCheckpointArchive(ctx, reader, source)
+}
+
+func (e *fidelityCheckpointModel) ImportRootfsCheckpoint(ctx context.Context, _, archive *os.File, artifactID string, graph worker.CheckpointGraph, fence worker.CheckpointImportFence, _ checkpointstore.RuntimeIdentity) error {
+	return e.checkpointModel.ImportCheckpoint(ctx, archive, artifactID, graph, fence)
+}
+
+func (e *fidelityCheckpointModel) RestoreCheckpointCold(ctx context.Context, instance core.Instance, storage core.Storage, snap core.Snapshot, graph worker.CheckpointGraph, fidelity checkpointstore.RestoreFidelity) (core.LifecycleResult, error) {
+	switch fidelity {
+	case checkpointstore.FidelityRootfs:
+		if err := e.ProveCheckpointGraph(ctx, snap.ID, graph); err != nil {
+			return core.LifecycleResult{}, err
+		}
+	case checkpointstore.FidelityVolumesOnly:
+		if len(graph.Members) != 0 {
+			return core.LifecycleResult{}, errors.New("unexpected saved graph for fresh boot")
+		}
+		if err := e.ProveCheckpointGraphAbsent(ctx, snap.ID); err != nil {
+			return core.LifecycleResult{}, err
+		}
+	default:
+		return core.LifecycleResult{}, errors.New("unexpected cold boot fidelity")
+	}
+	e.graphMu.Lock()
+	e.boots = append(e.boots, fidelity)
+	e.graphMu.Unlock()
+	return e.stateEngine.Provision(ctx, instance, storage)
+}
+
+func TestCheckpointRestoreFidelityRequiresExactDowngradePermission(t *testing.T) {
+	ctx := t.Context()
+	store := checkpointS3(t)
+	source, _ := checkpointHarness(t, store, "fidelity-source")
+	original, snapshot, receipt := capturePublished(t, source)
+	descriptor, err := source.client.CheckpointInfo(ctx, receipt)
+	mustOK(t, err)
+	mustOK(t, source.client.Remove(ctx, original.ID))
+	mustOK(t, source.client.RemoveSnapshot(ctx, snapshot.ID))
+	source.stop()
+
+	for _, tc := range []struct {
+		name    string
+		change  func(*checkpointstore.RuntimeIdentity)
+		want    checkpointstore.RestoreFidelity
+		wrong   checkpointstore.RestoreFidelity
+		archive bool
+	}{
+		{"rootfs", func(r *checkpointstore.RuntimeIdentity) { r.EngineSHA256 = strings.Repeat("9", 64) }, checkpointstore.FidelityRootfs, checkpointstore.FidelityVolumesOnly, true},
+		{"volumes-only", func(r *checkpointstore.RuntimeIdentity) { r.Architecture = "aarch64" }, checkpointstore.FidelityVolumesOnly, checkpointstore.FidelityRootfs, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target, model := checkpointHarness(t, store, "fidelity-target")
+			engine := &fidelityCheckpointModel{checkpointModel: model, runtime: descriptor.Runtime}
+			tc.change(&engine.runtime)
+			restartCheckpointHarness(t, target, engine)
+			downloads := func() int {
+				store.mu.Lock()
+				defer store.mu.Unlock()
+				return store.archiveGets
+			}
+			request := target.request()
+			request.OperationID = "choose-fidelity"
+			before := downloads()
+			for _, tier := range []checkpointstore.RestoreFidelity{"", checkpointstore.FidelityMemory, tc.wrong} {
+				request.RestoreFidelity = tier
+				_, err := target.client.RestoreCheckpoint(ctx, receipt, request)
+				requireTemplateCode(t, err, "checkpoint_incompatible")
+				if !NotAccepted(err) || downloads() != before {
+					t.Fatalf("unauthorized fidelity %q consumed an archive or was accepted: %v", tier, err)
+				}
+			}
+			request.RestoreFidelity = tc.want
+			restored, err := target.client.RestoreCheckpoint(ctx, receipt, request)
+			mustOK(t, err)
+			if restored.ID != request.ID || restored.AccessToken == original.AccessToken || restored.Owner == original.Owner ||
+				restored.StorageBindingID != original.StorageBindingID || restored.Egress.Digest != original.Egress.Digest {
+				t.Fatal("downgrade changed storage/egress bindings or retained source identity")
+			}
+			if (downloads() > before) != tc.archive {
+				t.Fatalf("%s downloaded the wrong artifacts", tc.want)
+			}
+			artifactID, err := core.ExecutionIDForOperation(target.agent.routeTag, true, "checkpoint-import:"+request.OperationID)
+			mustOK(t, err)
+
+			restartCheckpointHarness(t, target, engine)
+			replay := request
+			replay.CheckpointAdmission = CheckpointReplayOnly
+			before = downloads()
+			again, err := target.client.RestoreCheckpoint(ctx, receipt, replay)
+			mustOK(t, err)
+			if again.AccessToken != restored.AccessToken || downloads() != before {
+				t.Fatal("exact replay changed target identity or reread the archive")
+			}
+			replay.RestoreFidelity = tc.wrong
+			if _, err := target.client.RestoreCheckpoint(ctx, receipt, replay); !errors.Is(err, ErrConflict) {
+				t.Fatalf("changed downgrade replay did not conflict: %v", err)
+			}
+			_, err = target.client.RestoreSandbox(ctx, artifactID, target.request())
+			if !errors.Is(err, ErrConflict) {
+				t.Fatalf("local restore reused a cold artifact without authorization: %v", err)
+			}
+
+			model.graphMu.Lock()
+			boots := append([]checkpointstore.RestoreFidelity(nil), engine.boots...)
+			memoryRestores, imports := model.restores, model.imports
+			model.graphMu.Unlock()
+			if len(boots) != 1 || boots[0] != tc.want || memoryRestores != 0 || (imports == 1) != tc.archive {
+				t.Fatalf("wrong or duplicate effects: cold=%v memory=%d imported=%d", boots, memoryRestores, imports)
+			}
+			mustOK(t, target.client.Remove(ctx, restored.ID))
+			mustOK(t, target.client.RemoveSnapshot(ctx, artifactID))
+		})
+	}
+}
+
+func TestCheckpointRestoreFidelityKeepsCompatibleMemory(t *testing.T) {
+	ctx := t.Context()
+	store := checkpointS3(t)
+	source, _ := checkpointHarness(t, store, "memory-source")
+	target, model := checkpointHarness(t, store, "memory-target")
+	_, _, receipt := capturePublished(t, source)
+
+	request := target.request()
+	request.RestoreFidelity = checkpointstore.FidelityVolumesOnly
+	restored, err := target.client.RestoreCheckpoint(ctx, receipt, request)
+	mustOK(t, err)
+	again, err := target.client.RestoreCheckpoint(ctx, receipt, request)
+	mustOK(t, err)
+	model.graphMu.Lock()
+	restores := model.restores
+	model.graphMu.Unlock()
+	if again.AccessToken != restored.AccessToken || restores != 1 {
+		t.Fatalf("compatible checkpoint did not restore memory exactly once: restored=%d", restores)
+	}
 }

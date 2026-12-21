@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/netip"
 	"os"
@@ -175,25 +176,103 @@ func drainEnvdAck(body io.Reader) {
 	}
 }
 
-// Restores use the active token after any credential rotation. Only guests
-// predating runtime-sync-v1 may acknowledge this update with a 404.
+type guestRuntimeSync struct {
+	TimestampUnixNano int64  `json:"timestampUnixNano"`
+	EntropySeedBase64 string `json:"entropySeedBase64,omitempty"`
+	RotateIdentity    bool   `json:"rotateIdentity"`
+}
+
+func rolloutClockTimestamp(i core.Instance) (int64, error) {
+	raw := i.Metadata["cellglen.io/fixed-clock-unix"]
+	if raw == "" {
+		return 0, nil
+	}
+	seconds, err := strconv.ParseInt(raw, 10, 64)
+	// runtime-sync-v1 accepts only nonnegative Unix nanoseconds.
+	if err != nil || seconds < 0 || seconds > math.MaxInt64/int64(time.Second) {
+		return 0, errors.New("fixed rollout clock is outside the guest runtime range")
+	}
+	return seconds * int64(time.Second), nil
+}
+
+// A restored envd has already consumed its one-shot /init. Publish the new
+// branch's exports under /run before thaw, not on the captured root disk.
+// Only canonical integers enter the shell, never user-provided shell text.
+func rolloutExports(i core.Instance) (string, error) {
+	if i.Metadata["cellglen.io/rollout-seed"] == "" {
+		return "", nil
+	}
+	var exports string
+	for _, key := range []string{"CELLGLEN_ROLLOUT_SEED", "CELLGLEN_FIXED_CLOCK_UNIX", "CELLGLEN_ROLLOUT_BRANCH"} {
+		value, ok := i.EnvVars[key]
+		if !ok && key == "CELLGLEN_ROLLOUT_BRANCH" {
+			exports += "unset CELLGLEN_ROLLOUT_BRANCH\n"
+			continue
+		}
+		n, err := strconv.ParseUint(value, 10, 64)
+		if err != nil || strconv.FormatUint(n, 10) != value {
+			return "", errors.New("invalid deterministic guest environment")
+		}
+		exports += "export " + key + "=" + value + "\n"
+	}
+	return exports, nil
+}
+
+func (f *Firecracker) syncRolloutEnvironment(ctx context.Context, w *Worker, i core.Instance) error {
+	exports, err := rolloutExports(i)
+	if err != nil || exports == "" {
+		return err
+	}
+	return f.shellWith(ctx, w, i, i.AccessToken, `PATH=/usr/bin:/bin
+tmp=$(mktemp /run/.rollout.XXXXXX)
+trap 'rm -f "$tmp"' EXIT
+printf '%s' '`+exports+`' > "$tmp"
+chmod 644 "$tmp"
+mv -fT "$tmp" /run/cellglen-rollout.sh`)
+}
+
+// Fresh guests receive the rollout environment in /init. Apply the clock
+// after bootstrapping storage and before the application can run.
+func (w *Worker) syncFreshGuestClock(ctx context.Context, i core.Instance) error {
+	timestamp, err := rolloutClockTimestamp(i)
+	if err != nil || timestamp == 0 {
+		return err
+	}
+	return w.postGuestRuntimeSync(ctx, i, guestRuntimeSync{TimestampUnixNano: timestamp}, http.StatusNoContent)
+}
+
+// Restores use the active token after any credential rotation. Old guests
+// need not implement runtime sync unless a clock was explicitly requested.
 func (w *Worker) syncGuestRuntime(ctx context.Context, i core.Instance, rotateIdentity bool) error {
+	timestamp, err := rolloutClockTimestamp(i)
+	if err != nil {
+		return err
+	}
+	req := guestRuntimeSync{
+		TimestampUnixNano: timestamp,
+		EntropySeedBase64: newEntropySeedBase64(),
+		RotateIdentity:    rotateIdentity,
+	}
+	if timestamp != 0 {
+		return w.postGuestRuntimeSync(ctx, i, req, http.StatusNoContent)
+	}
+	req.TimestampUnixNano = time.Now().UnixNano()
+	return w.postGuestRuntimeSync(ctx, i, req, http.StatusNoContent, http.StatusNotFound)
+}
+
+func (w *Worker) postGuestRuntimeSync(ctx context.Context, i core.Instance, req guestRuntimeSync, accepted ...int) error {
 	baseURL, err := w.envdURL(i)
 	if err != nil {
 		return err
 	}
-	body, err := json.Marshal(struct {
-		TimestampUnixNano int64  `json:"timestampUnixNano"`
-		EntropySeedBase64 string `json:"entropySeedBase64"`
-		RotateIdentity    bool   `json:"rotateIdentity"`
-	}{time.Now().UTC().UnixNano(), newEntropySeedBase64(), rotateIdentity})
+	body, err := json.Marshal(req)
 	if err != nil {
 		return errors.New("cannot encode guest runtime sync")
 	}
 	// Keep the startup transport, but never forward the token or seed to a redirect.
 	client := *w.client
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return postHostUpdate(ctx, &client, baseURL+"/bootstrap/runtime-sync-v1", i.AccessToken, body, "guest runtime sync", http.StatusNoContent, http.StatusNotFound)
+	return postHostUpdate(ctx, &client, baseURL+"/bootstrap/runtime-sync-v1", i.AccessToken, body, "guest runtime sync", accepted...)
 }
 
 // syncBrokerCA installs, rotates, or removes (when caPEM is empty) the

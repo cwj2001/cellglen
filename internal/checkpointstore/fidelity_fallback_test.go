@@ -99,6 +99,24 @@ func TestResolveRestoreFidelity(t *testing.T) {
 			reasons: []DowngradeReason{ReasonSnapshotMissing, ReasonRootfsBaseMismatch},
 		},
 		{
+			name:    "different guest CPU geometry permits saved rootfs boot",
+			change:  func(m *ManifestV2, h *RuntimeABI) { m.CPUCount, h.CPUCount = 1, 2 },
+			want:    FidelityRootfs,
+			reasons: []DowngradeReason{ReasonRuntimeGeometryMismatch},
+		},
+		{
+			name:    "different disk geometry requires fresh template",
+			change:  func(m *ManifestV2, h *RuntimeABI) { m.DiskSizeMB, h.DiskSizeMB = 8, 16 },
+			want:    FidelityVolumesOnly,
+			reasons: []DowngradeReason{ReasonRuntimeGeometryMismatch, ReasonRootfsGeometryMismatch},
+		},
+		{
+			name:    "different shared drive requires fresh template",
+			change:  func(m *ManifestV2, h *RuntimeABI) { m.BaseImageSHA256, h.BaseImageSHA256 = "saved", "fresh" },
+			want:    FidelityVolumesOnly,
+			reasons: []DowngradeReason{ReasonTemplateABIMismatch, ReasonRootfsBaseMismatch},
+		},
+		{
 			name:   "all incompatibilities in priority order",
 			change: func(_ *ManifestV2, h *RuntimeABI) { *h = RuntimeABI{} },
 			want:   FidelityVolumesOnly,

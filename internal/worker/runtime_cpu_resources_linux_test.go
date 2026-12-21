@@ -246,6 +246,72 @@ func TestRuntimeCPUImmutablePolicyRejectsMismatchWithoutRewriting(t *testing.T) 
 	}
 }
 
+func TestRuntimeCPUEmptyCustodyRebindRequiresOriginalPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		change     func(*NodeResources)
+		corrupt    string
+		wantRebind bool
+	}{
+		{name: "same-policy-after-reboot", wantRebind: true},
+		{name: "root-path", change: func(n *NodeResources) {
+			n.cfg.RuntimeCPU.Root = "/different/workloads"
+			n.runtimeCPU.receipt.RootPath = n.cfg.RuntimeCPU.Root
+		}},
+		{name: "parent-quota", change: func(n *NodeResources) { n.runtimeCPU.receipt.ParentLimit.QuotaUS++ }},
+		{name: "parent-period", change: func(n *NodeResources) { n.runtimeCPU.receipt.ParentLimit.PeriodUS++ }},
+		{name: "malformed", corrupt: "{"},
+		{name: "missing-policy-fields", corrupt: `{"BootID":"12345678-1234-4234-8234-123456789abc","Root":{"Device":20,"Inode":30}}`},
+		{name: "same-boot", change: func(n *NodeResources) { n.runtimeCPU.receipt.BootID = "12345678-1234-4234-8234-123456789abc" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "node")
+			first := runtimeCPUSQLAuthority(t, dir)
+			runtimeCPUEnrollSQL(t, first)
+			var before string
+			if tc.corrupt != "" {
+				if _, err := first.db.Exec("UPDATE policy SET cpu_root_receipt=? WHERE id=1", tc.corrupt); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := first.db.QueryRow("SELECT cpu_root_receipt FROM policy WHERE id=1").Scan(&before); err != nil {
+				t.Fatal(err)
+			}
+			if err := first.db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			n := runtimeCPUSQLAuthority(t, dir)
+			n.runtimeCPU.receipt.BootID = "87654321-1234-4234-8234-123456789abc"
+			n.runtimeCPU.receipt.Root = RuntimeCPUDirectoryIdentity{Device: 21, Inode: 31}
+			if tc.change != nil {
+				tc.change(n)
+			}
+			err := n.prepareRuntimeCPUPolicy()
+			if tc.wantRebind {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if !errors.Is(err, errRuntimeCPUPolicyMismatch) {
+				t.Fatalf("reopened invalid immutable CPU policy: %v", err)
+			}
+			var after string
+			if err := n.db.QueryRow("SELECT cpu_root_receipt FROM policy WHERE id=1").Scan(&after); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.wantRebind {
+				if after != before {
+					t.Fatal("rejected restart rewrote the original receipt")
+				}
+				return
+			}
+			var rebound RuntimeCPUReceipt
+			if err := json.Unmarshal([]byte(after), &rebound); err != nil || rebound != n.runtimeCPU.receipt {
+				t.Fatalf("SQLite did not persist the new boot and root identity: %+v, %v", rebound, err)
+			}
+		})
+	}
+}
+
 func TestRuntimeCPUOriginalPendingIntentSurvivesRestartWithoutAdoption(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "node")
 	first := runtimeCPUSQLAuthority(t, dir)

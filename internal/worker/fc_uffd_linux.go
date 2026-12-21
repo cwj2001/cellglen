@@ -492,7 +492,7 @@ func fcBuildLayeredOverlayMemBacking(ctx context.Context, baseMemPath string, di
 	if err != nil {
 		return nil, err
 	}
-	return fcLayeredMemBacking(ctx, base, logicalSize, len(diffs), func(i int) (LayeredDiffLayer, error) {
+	return fcLayeredMemBacking(ctx, base, logicalSize, fcNodeSharedChunks, len(diffs), func(i int) (LayeredDiffLayer, error) {
 		src, err := diffs[i].open(ctx, logicalSize)
 		if err != nil {
 			return LayeredDiffLayer{}, err
@@ -503,7 +503,7 @@ func fcBuildLayeredOverlayMemBacking(ctx context.Context, baseMemPath string, di
 
 // Both path-based and pinned restores transfer ownership to the pager only
 // after opening every layer. The constructor consumes all files even on error.
-func fcLayeredMemBacking(ctx context.Context, base firecracker.UFFDBacking, size int64, count int, open func(int) (LayeredDiffLayer, error)) (firecracker.UFFDBacking, error) {
+func fcLayeredMemBacking(ctx context.Context, base firecracker.UFFDBacking, size int64, cache *SharedChunkCache, count int, open func(int) (LayeredDiffLayer, error)) (firecracker.UFFDBacking, error) {
 	layers := make([]LayeredDiffLayer, count)
 	for i := range layers {
 		layer, err := open(i)
@@ -515,7 +515,7 @@ func fcLayeredMemBacking(ctx context.Context, base firecracker.UFFDBacking, size
 		}
 		layers[i] = layer
 	}
-	b, err := NewLayeredChunkUFFDBacking(base, layers, size, withSharedChunkCache(fcNodeSharedChunks))
+	b, err := NewLayeredChunkUFFDBacking(base, layers, size, withSharedChunkCache(cache))
 	if err != nil {
 		return nil, err
 	}
@@ -662,7 +662,7 @@ func (base *fcVerifiedBase) pinMem() (firecracker.UFFDBacking, error) {
 	return firecracker.NewSparseFileUFFDBacking(os.NewFile(uintptr(fd), base.mem.Name()), base.mem.before.Size, true), nil
 }
 
-func (o *fcUFFDOverlay) pinLayers(ctx context.Context, vmDir string) (_ firecracker.UFFDBacking, err error) {
+func (o *fcUFFDOverlay) pinLayers(ctx context.Context, vmDir string, cache *SharedChunkCache) (_ firecracker.UFFDBacking, err error) {
 	pinned, err := o.base.pinMem()
 	if err != nil {
 		return nil, err
@@ -676,7 +676,7 @@ func (o *fcUFFDOverlay) pinLayers(ctx context.Context, vmDir string) (_ firecrac
 			}
 		}
 	}()
-	return fcLayeredMemBacking(ctx, pinned, o.meta.MemLogicalBytes, count, func(i int) (LayeredDiffLayer, error) {
+	return fcLayeredMemBacking(ctx, pinned, o.meta.MemLogicalBytes, cache, count, func(i int) (LayeredDiffLayer, error) {
 		name, src, p := fcParentMemName, o.chunks, o.meta.MemPayload
 		if i > 0 {
 			ancestor := o.ancestors[i-1]
@@ -697,9 +697,13 @@ func (o *fcUFFDOverlay) pinLayers(ctx context.Context, vmDir string) (_ firecrac
 	})
 }
 
-func fcPinnedMemOverlay(ctx context.Context, vmDir string, overlay *fcUFFDOverlay) (backing firecracker.UFFDBacking, err error) {
+func (f *Firecracker) pinMemOverlay(ctx context.Context, vmDir string, overlay *fcUFFDOverlay) (backing firecracker.UFFDBacking, err error) {
+	cache := f.SharedChunkCache
+	if cache == nil {
+		cache = fcNodeSharedChunks
+	}
 	if len(overlay.ancestors) != 0 {
-		return overlay.pinLayers(ctx, vmDir)
+		return overlay.pinLayers(ctx, vmDir, cache)
 	}
 	p, size := overlay.meta.MemPayload, overlay.meta.MemLogicalBytes
 	base, src := overlay.base, overlay.chunks
@@ -750,7 +754,7 @@ func fcPinnedMemOverlay(ctx context.Context, vmDir string, overlay *fcUFFDOverla
 		b := new(ChunkIndexedUFFDBacking)
 		// All VMs in this worker can share decompressed bytes from the
 		// verified fork point, even though each owns a different clone.
-		b.configure(pinned, []fcChunkOption{withSharedChunkCache(fcNodeSharedChunks)})
+		b.configure(pinned, []fcChunkOption{withSharedChunkCache(cache)})
 		b.trace = phasetrace.FromContext(ctx)
 		b.layers = []fcChunkLayer{layer}
 		b.start()
@@ -782,7 +786,7 @@ func (f *Firecracker) restoreWithUFFD(ctx context.Context, id string, input fcSn
 	case remote != nil:
 		backing = remote
 	case overlay != nil:
-		backing, err = fcPinnedMemOverlay(ctx, f.vmDir(id), overlay)
+		backing, err = f.pinMemOverlay(ctx, f.vmDir(id), overlay)
 		input.Mem = "" // Only snapshot.state exists in the materialized directory.
 	default:
 		backing, err = fcBuildSparseMemBacking(input.Mem)

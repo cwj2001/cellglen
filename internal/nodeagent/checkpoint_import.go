@@ -1,6 +1,7 @@
 package nodeagent
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
@@ -87,6 +89,65 @@ func prepareNativeImport(ctx context.Context, backend checkpointBackend, bundle 
 	return func() error { return inc.ImportIncrementalCheckpoint(ctx, base, archive, id, graph, fence) }, nil
 }
 
+type coldCheckpointBackend interface {
+	CheckpointRestoreABI(templateID string) (checkpointstore.RuntimeABI, error)
+	InspectRootfsCheckpointArchive(context.Context, string, string, checkpointstore.ArchiveReader, checkpointstore.RuntimeIdentity) (worker.CheckpointGraph, error)
+	ImportRootfsCheckpoint(context.Context, *os.File, *os.File, string, worker.CheckpointGraph, worker.CheckpointImportFence, checkpointstore.RuntimeIdentity) error
+	RestoreCheckpointCold(context.Context, core.Instance, core.Storage, core.Snapshot, worker.CheckpointGraph, checkpointstore.RestoreFidelity) (core.LifecycleResult, error)
+}
+
+func (record checkpointImport) targetTemplate() string {
+	return cmp.Or(record.RestoreRequest.TemplateID, record.Spec.TemplateID)
+}
+
+func (record checkpointImport) forkSource() core.Instance {
+	source := forkFromCheckpoint(record.Spec)
+	source.TemplateID = record.targetTemplate()
+	source.Egress = record.Snapshot.Egress
+	return source
+}
+
+func (record checkpointImport) volumesOnly() bool {
+	return record.RestoreRequest.RestoreFidelity == checkpointstore.FidelityVolumesOnly
+}
+
+func (a *Agent) restoreColdCheckpoint(ctx context.Context, i core.Instance, storage core.Storage, snapshot core.Snapshot, record checkpointImport) (core.LifecycleResult, error) {
+	backend, ok := a.engine.(coldCheckpointBackend)
+	if !ok {
+		return core.LifecycleResult{}, errors.ErrUnsupported
+	}
+	return backend.RestoreCheckpointCold(ctx, i, storage, snapshot, record.Graph, record.RestoreRequest.RestoreFidelity)
+}
+
+func (a *Agent) planCheckpointRestore(ctx context.Context, backend checkpointBackend, receipt checkpointstore.Receipt, descriptor checkpointstore.Descriptor, tpl TemplateInfo, permission checkpointstore.RestoreFidelity) (checkpointstore.RestoreFidelity, response) {
+	r := descriptor.Runtime
+	if tpl.TemplateID == descriptor.TemplateID && tpl.Profile.CPUCount == r.CPUCount && tpl.Profile.MemoryMB == r.MemoryMB &&
+		tpl.Profile.DiskSizeMB == r.DiskSizeMB && a.checkpointCompatibleForTemplate(backend, tpl.TemplateID, r) == nil {
+		return "", response{} // Memory is always preferred, including when a lower tier is authorized.
+	}
+	cold, ok := backend.(coldCheckpointBackend)
+	if !ok {
+		return "", refused("checkpoint_incompatible")
+	}
+	abi, err := cold.CheckpointRestoreABI(tpl.TemplateID)
+	if err != nil {
+		return "", refused("checkpoint_incompatible")
+	}
+	if descriptor.BaseArchiveSHA256 != "" {
+		// Inspect verified the receipt's base object; rootfs import downloads
+		// it independently of any template or memory compatibility.
+		abi.AvailableRootfsBases = append(abi.AvailableRootfsBases, descriptor.BaseArchiveSHA256)
+	}
+	plan, err := a.checkpoints.PlanRestoreFidelity(ctx, receipt, abi)
+	if err != nil {
+		return "", checkpointFailure(err)
+	}
+	if !plan.Downgraded() || plan.Fidelity != permission {
+		return "", refused("checkpoint_incompatible")
+	}
+	return plan.Fidelity, response{}
+}
+
 func (a *Agent) checkpointImport(id string) (checkpointImport, string, error) {
 	var record checkpointImport
 	var phase string
@@ -117,6 +178,11 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		request = &original
 		q.Create = request
 	}
+	switch request.RestoreFidelity {
+	case "", checkpointstore.FidelityMemory, checkpointstore.FidelityRootfs, checkpointstore.FidelityVolumesOnly:
+	default:
+		return refused("invalid_request")
+	}
 	if request.StorageMode != "" && core.ValidateStorageMode(request.StorageMode, request.StorageBindingID) != nil {
 		return refused("invalid_request")
 	}
@@ -131,8 +197,8 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 	if err != nil {
 		return refused("invalid_request")
 	}
-	runImportedRestore := func() response {
-		res := a.execute(ctx, command{Operation: "restore", ID: artifactID, Key: "restore:" + request.OperationID, Create: request})
+	runImportedRestore := func(record checkpointImport) response {
+		res := a.execute(ctx, command{Operation: "restore", ID: artifactID, Key: "restore:" + request.OperationID, Create: &record.RestoreRequest})
 		if res.Code != "" && !res.Pending && res.CleanupConfirmed {
 			var queued bool
 			a.mu.Lock()
@@ -224,7 +290,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		}
 		if phase == "verified" {
 			a.mu.Unlock()
-			return runImportedRestore()
+			return runImportedRestore(record)
 		}
 	}
 	if request.TemplateID != "" && !a.templateReady(request.TemplateID) {
@@ -265,9 +331,9 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 			return pendingCheckpointTarget(a, request.ID)
 		}
 		releaseImport()
-		return runImportedRestore()
+		return runImportedRestore(record)
 	}
-	descriptor, err := a.checkpoints.Inspect(ctx, *q.Checkpoint)
+	descriptor, spec, err := a.checkpoints.InspectFork(ctx, *q.Checkpoint)
 	if err != nil {
 		return checkpointFailure(err)
 	}
@@ -281,74 +347,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 			return refused("template_manifest_mismatch")
 		}
 	}
-	if a.checkpointCompatibleForTemplate(backend, selectedTemplate, descriptor.Runtime) != nil {
-		return refused("checkpoint_incompatible")
-	}
-	localBaseDir := resolveLocalIncrementalBase(ctx, backend, descriptor, selectedTemplate)
-	parent := filepath.Join(a.cfg.StateDir, "checkpoint-downloads")
-	if protectedDir(parent) != nil {
-		return pendingCheckpointTarget(a, request.ID)
-	}
-	downloadDir := filepath.Join(parent, "dl-"+artifactID)
-	if protectedDir(downloadDir) != nil {
-		return pendingCheckpointTarget(a, request.ID)
-	}
-	var downloadClaim *worker.DiskCacheClaim
-	reserveBytes, downloadInodes := checkpointDownloadSizeFor(descriptor, localBaseDir != "")
-	if reserveBytes < 1 {
-		reserveBytes = a.cfg.CheckpointStore.MaxArchiveBytes
-	}
-	if a.resources.DiskQuotaEnabled() {
-		var reserveErr error
-		downloadClaim, reserveErr = a.resources.ReserveCache(ctx, "staging-download:"+artifactID, worker.DiskCacheStaging, a.cfg.Worker.Home, reserveBytes, worker.DefaultStagingHostInodes)
-		if reserveErr != nil {
-			_ = os.Remove(downloadDir)
-			if errors.Is(reserveErr, worker.ErrResourceUnavailable) {
-				return refused("node_capacity")
-			}
-			return pendingCheckpointTarget(a, request.ID)
-		}
-	}
-	materialize := a.checkpoints.Materialize
-	if localBaseDir != "" {
-		materialize = a.checkpoints.MaterializeDiff
-	}
-	bundle, err := materialize(ctx, *q.Checkpoint, downloadDir)
-	if err != nil {
-		_ = os.Remove(downloadDir)
-		if downloadClaim != nil {
-			if _, statErr := os.Lstat(downloadDir); os.IsNotExist(statErr) {
-				_ = downloadClaim.Release()
-			} else {
-				_ = downloadClaim.MarkUnknown("checkpoint-download-cleanup-pending")
-			}
-		}
-		return checkpointFailure(err)
-	}
-	if downloadClaim != nil {
-		_ = downloadClaim.Commit(reserveBytes, downloadInodes)
-	}
-	downloadReleased := false
-	releaseDownload := func() {
-		if downloadReleased {
-			return
-		}
-		downloadReleased = true
-		closeErr := bundle.Close()
-		_ = os.Remove(downloadDir)
-		if downloadClaim != nil {
-			if _, statErr := os.Lstat(downloadDir); closeErr == nil && os.IsNotExist(statErr) {
-				_ = downloadClaim.Release()
-			} else {
-				_ = downloadClaim.MarkUnknown("checkpoint-download-close-failed")
-			}
-		}
-	}
-	defer releaseDownload()
-	if !a.allowsGuestPorts(checkpointGuestPorts(bundle.Spec.Version, bundle.Spec.GuestPorts)) {
-		return refused("checkpoint_incompatible")
-	}
-	binding, ok := a.selectedStorage(bundle.Spec.StorageMode, bundle.Spec.StorageBindingID)
+	binding, ok := a.selectedStorage(spec.StorageMode, spec.StorageBindingID)
 	tpl, ready := a.templateInfo(selectedTemplate)
 	if request.TemplateManifestSHA256 != "" && tpl.ManifestSHA256 != request.TemplateManifestSHA256 {
 		return refused("template_manifest_mismatch")
@@ -356,23 +355,30 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 	if !ready || !tpl.Ready {
 		return refused("template_unavailable")
 	}
-	if tpl.Profile.CPUCount != bundle.Spec.Runtime.CPUCount || tpl.Profile.MemoryMB != bundle.Spec.Runtime.MemoryMB || tpl.Profile.DiskSizeMB != bundle.Spec.Runtime.DiskSizeMB || a.checkpointCompatibleForTemplate(backend, selectedTemplate, bundle.Spec.Runtime) != nil {
-		return refused("checkpoint_incompatible")
+	fidelity, failure := a.planCheckpointRestore(ctx, backend, *q.Checkpoint, descriptor, tpl, request.RestoreFidelity)
+	if failure.Code != "" || failure.Pending {
+		return failure
 	}
-	if !ok || binding.Endpoint != bundle.Spec.Endpoint || binding.Bucket != bundle.Spec.Bucket || bundle.Spec.Runtime != descriptor.Runtime || bundle.Spec.TemplateID != selectedTemplate || (request.StorageMode != "" && request.StorageMode != bundle.Spec.StorageMode) || (request.StorageBindingID != "" && request.StorageBindingID != bundle.Spec.StorageBindingID) {
+	if lookupErr == nil {
+		if record.RestoreRequest.RestoreFidelity != fidelity {
+			return refused("checkpoint_conflict")
+		}
+		if pinned := record.RestoreRequest.TemplateManifestSHA256; pinned != "" && pinned != tpl.ManifestSHA256 {
+			return refused("template_manifest_mismatch")
+		}
+	}
+	if !ok || binding.Endpoint != spec.Endpoint || binding.Bucket != spec.Bucket || (request.StorageMode != "" && request.StorageMode != spec.StorageMode) || (request.StorageBindingID != "" && request.StorageBindingID != spec.StorageBindingID) {
 		return refused("snapshot_binding_mismatch")
 	}
 	var captured egress.Captured
-	if bundle.Spec.Version < 4 {
-		// Interpretation v1: historical archives carry trusted storage only,
-		// never an implicit Internet grant. The original specification bytes stay
-		// unchanged; the destination binding records this explicit deny capture.
-		captured, err = a.resolveEgress(ctx, request.ID, egress.Request{}, bundle.Spec.StorageMode, binding)
+	if spec.Version < 4 {
+		// Historical archives never carry an implicit Internet grant.
+		captured, err = a.resolveEgress(ctx, request.ID, egress.Request{}, spec.StorageMode, binding)
 	} else {
 		// Fork/restore NEVER implicitly inherits parent credential route grants.
-		captured, err = egress.StripCredentialRoutes(*bundle.Spec.Egress)
+		captured, err = egress.StripCredentialRoutes(*spec.Egress)
 		if err == nil {
-			err = a.checkEgressRestore(ctx, request.ID, captured, bundle.Spec.StorageMode, binding)
+			err = a.checkEgressRestore(ctx, request.ID, captured, spec.StorageMode, binding)
 		}
 	}
 	if err != nil {
@@ -383,7 +389,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		if grantErr != nil {
 			return refused("invalid_request")
 		}
-		if a.checkEgressRestore(ctx, request.ID, candidate, bundle.Spec.StorageMode, binding) != nil {
+		if a.checkEgressRestore(ctx, request.ID, candidate, spec.StorageMode, binding) != nil {
 			return refused("egress_not_permitted")
 		}
 	}
@@ -399,33 +405,15 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 			return refused(reason)
 		}
 	}
-	reader, err := bundle.OpenReader(ctx)
-	if err != nil {
-		out := checkpointFailure(err)
-		return out
+	var prepared preparedCheckpointImport
+	if fidelity != checkpointstore.FidelityVolumesOnly {
+		prepared, failure = a.stageCheckpointImport(ctx, backend, descriptor, spec, *q.Checkpoint, selectedTemplate, artifactID, request.ID, fidelity)
+		if failure.Code != "" || failure.Pending {
+			return failure
+		}
+		defer prepared.release()
 	}
-	// The verified store digest binds the bytes. Inspect reads only the
-	// descriptor; ImportCheckpoint validates sparse members in its one decode.
-	graph, inspectErr := a.inspectCheckpointArchiveForTemplate(ctx, backend, selectedTemplate, reader, bundle.Spec.Runtime)
-	readerCloseErr := reader.Close()
-	if readerCloseErr != nil {
-		out := pendingCheckpointTarget(a, request.ID)
-		return out
-	}
-	if inspectErr != nil {
-		return refused("checkpoint_incompatible")
-	}
-	fence, fenceErr := worker.NewCheckpointImportFence(artifactID, a.resources.Identity(), a.templateHome(selectedTemplate), descriptor.ArchiveSHA256, graph)
-	if fenceErr != nil {
-		return refused("checkpoint_incompatible")
-	}
-	importArchive, err := prepareNativeImport(ctx, backend, bundle, localBaseDir, artifactID, graph, fence)
-	if errors.Is(err, errors.ErrUnsupported) {
-		return refused("checkpoint_incompatible")
-	}
-	if err != nil {
-		return checkpointFailure(err)
-	}
+	graph, fence := prepared.graph, prepared.fence
 	if lookupErr == nil && record.Fence.Version != 0 && record.Fence != fence {
 		return refused("checkpoint_conflict")
 	}
@@ -433,27 +421,35 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		x, _ := json.Marshal(record.Graph)
 		y, _ := json.Marshal(graph)
 		sx, _ := json.Marshal(record.Spec)
-		sy, _ := json.Marshal(bundle.Spec)
+		sy, _ := json.Marshal(spec)
 		if string(x) != string(y) || string(sx) != string(sy) {
 			return refused("checkpoint_conflict")
 		}
 	} else {
-		record = checkpointImport{ID: artifactID, TargetSID: request.ID, Receipt: *q.Checkpoint, Spec: bundle.Spec, Graph: graph, Snapshot: snapshotWire(core.Snapshot{ID: artifactID, SourceID: bundle.Spec.SourceID, EngineRef: "platform-" + artifactID + ":capture", AccessToken: bundle.Spec.AccessToken, StorageBindingID: bundle.Spec.StorageBindingID, StorageMode: bundle.Spec.StorageMode, Endpoint: bundle.Spec.Endpoint, Bucket: bundle.Spec.Bucket, Owner: a.owner(1), CreatedAt: graph.CapturedAt, State: "starting"})}
-		record.Snapshot.Egress = captured
-		record.Fence = fence
-		record.OperationKey = q.Key
-		record.RestoreRequest = *request
-		if record.Snapshot.CreatedAt.IsZero() {
+		created := graph.CapturedAt
+		if fidelity == checkpointstore.FidelityVolumesOnly {
+			created = time.Now().UTC()
+		}
+		if created.IsZero() {
 			return refused("checkpoint_corrupt")
 		}
+		snapshot := snapshotWire(core.Snapshot{ID: artifactID, SourceID: spec.SourceID, EngineRef: "platform-" + artifactID + ":capture", AccessToken: spec.AccessToken, StorageBindingID: spec.StorageBindingID, StorageMode: spec.StorageMode, Endpoint: spec.Endpoint, Bucket: spec.Bucket, Owner: a.owner(1), CreatedAt: created, State: "starting"})
+		snapshot.Egress = captured
+		inner := *request
+		inner.RestoreFidelity = fidelity
+		if fidelity != "" {
+			inner.TemplateManifestSHA256 = tpl.ManifestSHA256
+		}
+		record = checkpointImport{ID: artifactID, TargetSID: request.ID, Receipt: *q.Checkpoint, Spec: spec, Graph: graph, Snapshot: snapshot, Fence: fence, OperationKey: q.Key, RestoreRequest: inner}
 		if a.acceptCheckpointImport(record, operationDigest, tpl, adoptPin) != nil {
 			return pendingCheckpointTarget(a, request.ID)
 		}
 	}
-	if record.Fence.Version == 0 {
-		// An accepted record has not crossed its native effect fence. Bind
-		// the current invocation protocol before allowing its first dispatch;
-		// an already-effectful legacy record never takes this path.
+	if ctx.Err() != nil || backend.ProveCheckpointGraphAbsent(ctx, artifactID) != nil {
+		return pendingCheckpointTarget(a, request.ID)
+	}
+	if !record.volumesOnly() && record.Fence.Version == 0 {
+		// Only an accepted (not yet effectful) legacy import may bind a fence.
 		record.Fence = fence
 		encoded, encodeErr := json.Marshal(record)
 		if encodeErr != nil {
@@ -466,12 +462,6 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		if changed, _ := updated.RowsAffected(); changed != 1 {
 			return pendingCheckpointTarget(a, request.ID)
 		}
-	}
-	if ctx.Err() != nil {
-		return pendingCheckpointTarget(a, request.ID)
-	}
-	if backend.ProveCheckpointGraphAbsent(ctx, artifactID) != nil {
-		return pendingCheckpointTarget(a, request.ID)
 	}
 	a.mu.Lock()
 	var currentTargetPhase string
@@ -492,6 +482,16 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		a.queueCheckpointImportCleanup(record)
 		return refused("instance_cancelled")
 	}
+	if record.volumesOnly() {
+		a.mu.Unlock()
+		// No native mutation is dispatched. The verified fork remains in the
+		// normal restore/cleanup journal until explicitly retired.
+		if a.finishCheckpointImport(ctx, record) != nil {
+			return pendingCheckpointTarget(a, request.ID)
+		}
+		releaseImport()
+		return runImportedRestore(record)
+	}
 	result, e := a.journal.db.Exec("UPDATE checkpoint_imports SET phase='effect' WHERE id=? AND digest=? AND phase='accepted'", artifactID, operationDigest)
 	if e != nil {
 		a.mu.Unlock()
@@ -503,20 +503,150 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		return pendingCheckpointTarget(a, request.ID)
 	}
 	// This durable effect fence is BEFORE the first native artifact mutation.
-	if importArchive() != nil {
+	if prepared.apply() != nil {
 		return pendingCheckpointTarget(a, request.ID)
 	}
 	if a.finishCheckpointImport(ctx, record) != nil {
 		return pendingCheckpointTarget(a, request.ID)
 	}
-	releaseDownload()
+	prepared.release()
 	releaseImport()
-	return runImportedRestore()
+	return runImportedRestore(record)
+}
+
+type preparedCheckpointImport struct {
+	graph   worker.CheckpointGraph
+	fence   worker.CheckpointImportFence
+	apply   func() error
+	release func()
+}
+
+func (a *Agent) stageCheckpointImport(ctx context.Context, backend checkpointBackend, descriptor checkpointstore.Descriptor, spec checkpointstore.ForkSpec, receipt checkpointstore.Receipt, selectedTemplate, artifactID, targetID string, fidelity checkpointstore.RestoreFidelity) (prepared preparedCheckpointImport, out response) {
+	var localBaseDir string
+	if fidelity == "" {
+		localBaseDir = resolveLocalIncrementalBase(ctx, backend, descriptor, selectedTemplate)
+	}
+	parent := filepath.Join(a.cfg.StateDir, "checkpoint-downloads")
+	if protectedDir(parent) != nil {
+		return prepared, pendingCheckpointTarget(a, targetID)
+	}
+	downloadDir := filepath.Join(parent, "dl-"+artifactID)
+	if protectedDir(downloadDir) != nil {
+		return prepared, pendingCheckpointTarget(a, targetID)
+	}
+	var downloadClaim *worker.DiskCacheClaim
+	reserveBytes, downloadInodes := checkpointDownloadSizeFor(descriptor, localBaseDir != "")
+	if reserveBytes < 1 {
+		reserveBytes = a.cfg.CheckpointStore.MaxArchiveBytes
+	}
+	if a.resources.DiskQuotaEnabled() {
+		var reserveErr error
+		downloadClaim, reserveErr = a.resources.ReserveCache(ctx, "staging-download:"+artifactID, worker.DiskCacheStaging, a.cfg.Worker.Home, reserveBytes, worker.DefaultStagingHostInodes)
+		if reserveErr != nil {
+			_ = os.Remove(downloadDir)
+			if errors.Is(reserveErr, worker.ErrResourceUnavailable) {
+				return prepared, refused("node_capacity")
+			}
+			return prepared, pendingCheckpointTarget(a, targetID)
+		}
+	}
+	materialize := a.checkpoints.Materialize
+	if localBaseDir != "" {
+		materialize = a.checkpoints.MaterializeDiff
+	}
+	bundle, err := materialize(ctx, receipt, downloadDir)
+	if err != nil {
+		_ = os.Remove(downloadDir)
+		if downloadClaim != nil {
+			if _, statErr := os.Lstat(downloadDir); os.IsNotExist(statErr) {
+				_ = downloadClaim.Release()
+			} else {
+				_ = downloadClaim.MarkUnknown("checkpoint-download-cleanup-pending")
+			}
+		}
+		return prepared, checkpointFailure(err)
+	}
+	if downloadClaim != nil {
+		_ = downloadClaim.Commit(reserveBytes, downloadInodes)
+	}
+	downloadReleased := false
+	releaseDownload := func() {
+		if downloadReleased {
+			return
+		}
+		downloadReleased = true
+		closeErr := bundle.Close()
+		_ = os.Remove(downloadDir)
+		if downloadClaim != nil {
+			if _, statErr := os.Lstat(downloadDir); closeErr == nil && os.IsNotExist(statErr) {
+				_ = downloadClaim.Release()
+			} else {
+				_ = downloadClaim.MarkUnknown("checkpoint-download-close-failed")
+			}
+		}
+	}
+	defer func() {
+		if prepared.release == nil {
+			releaseDownload()
+		}
+	}()
+	if !a.allowsGuestPorts(checkpointGuestPorts(bundle.Spec.Version, bundle.Spec.GuestPorts)) {
+		return prepared, refused("checkpoint_incompatible")
+	}
+	reader, err := bundle.OpenReader(ctx)
+	if err != nil {
+		return prepared, checkpointFailure(err)
+	}
+	// Inspect the descriptor only; native import validates all sparse members.
+	var graph worker.CheckpointGraph
+	var inspectErr error
+	cold, _ := backend.(coldCheckpointBackend)
+	if fidelity == checkpointstore.FidelityRootfs {
+		graph, inspectErr = cold.InspectRootfsCheckpointArchive(ctx, spec.SourceID, spec.TemplateID, reader, spec.Runtime)
+	} else {
+		graph, inspectErr = a.inspectCheckpointArchiveForTemplate(ctx, backend, selectedTemplate, reader, spec.Runtime)
+	}
+	if reader.Close() != nil {
+		return prepared, pendingCheckpointTarget(a, targetID)
+	}
+	if inspectErr != nil {
+		return prepared, refused("checkpoint_incompatible")
+	}
+	fence, err := worker.NewCheckpointImportFence(artifactID, a.resources.Identity(), a.templateHome(selectedTemplate), descriptor.ArchiveSHA256, graph)
+	if err != nil {
+		return prepared, refused("checkpoint_incompatible")
+	}
+	var apply func() error
+	if fidelity == checkpointstore.FidelityRootfs {
+		archive, err := bundle.NativeArchive()
+		if err != nil {
+			return prepared, checkpointFailure(err)
+		}
+		var base *os.File
+		if bundle.IsIncremental() {
+			base, err = bundle.BaseArchive()
+			if err != nil {
+				return prepared, checkpointFailure(err)
+			}
+		}
+		apply = func() error {
+			return cold.ImportRootfsCheckpoint(ctx, base, archive, artifactID, graph, fence, spec.Runtime)
+		}
+	} else {
+		apply, err = prepareNativeImport(ctx, backend, bundle, localBaseDir, artifactID, graph, fence)
+		if errors.Is(err, errors.ErrUnsupported) {
+			return prepared, refused("checkpoint_incompatible")
+		}
+		if err != nil {
+			return prepared, checkpointFailure(err)
+		}
+	}
+	return preparedCheckpointImport{graph, fence, apply, releaseDownload}, response{}
 }
 func (a *Agent) acceptCheckpointImport(record checkpointImport, digest string, selected TemplateInfo, adoptPin bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if current, ok := a.templateInfo(record.Spec.TemplateID); !ok || !current.Equal(selected) {
+	if current, ok := a.templateInfo(record.targetTemplate()); !ok || !current.Equal(selected) {
 		return errors.New("checkpoint template changed during download")
 	}
 	if a.closed || a.egressAdmissionFence != "" || a.snapshotCount >= a.policy.MaxSnapshots {
@@ -535,8 +665,7 @@ func (a *Agent) acceptCheckpointImport(record checkpointImport, digest string, s
 	if err = putBinding(tx, record.ID, "snapshot", record.Snapshot, nil, "starting"); err != nil {
 		return err
 	}
-	source := forkFromCheckpoint(record.Spec)
-	source.Egress = record.Snapshot.Egress
+	source := record.forkSource()
 	fork, _ := json.Marshal(forkWire(source, checkpointGuestPorts(record.Spec.Version, record.Spec.GuestPorts)))
 	if _, err = tx.Exec("INSERT INTO forks VALUES(?,?)", record.ID, fork); err != nil {
 		return err
@@ -571,6 +700,13 @@ func (a *Agent) finishCheckpointImport(ctx context.Context, record checkpointImp
 	if tx.QueryRow("SELECT phase FROM bindings WHERE id=?", record.ID).Scan(&phase) != nil || bindingTerminal(phase) {
 		return errors.New("import artifact cancelled or terminal")
 	}
+	if record.volumesOnly() {
+		var targetPhase string
+		targetErr := tx.QueryRow("SELECT phase FROM bindings WHERE id=?", record.TargetSID).Scan(&targetPhase)
+		if phase != "starting" || !errors.Is(targetErr, sql.ErrNoRows) {
+			return errors.New("volumes-only import or target no longer awaiting admission")
+		}
+	}
 	record.Snapshot.State = "ready"
 	encoded, _ := json.Marshal(record.Snapshot)
 	publishPhase := "ready"
@@ -580,13 +716,20 @@ func (a *Agent) finishCheckpointImport(ctx context.Context, record checkpointImp
 	if _, err = tx.Exec("UPDATE bindings SET payload=?,phase=? WHERE id=?", encoded, publishPhase, record.ID); err != nil {
 		return err
 	}
-	changed, updateErr := tx.Exec("UPDATE checkpoint_imports SET phase='verified' WHERE id=? AND phase IN ('effect','verified')", record.ID)
+	prior := "effect"
+	if record.volumesOnly() {
+		prior = "accepted"
+	}
+	changed, updateErr := tx.Exec("UPDATE checkpoint_imports SET phase='verified' WHERE id=? AND phase IN (?,'verified')", record.ID, prior)
 	if updateErr != nil {
 		return updateErr
 	}
 	rows, _ := changed.RowsAffected()
 	if rows != 1 {
 		return errors.New("checkpoint import effect fence missing")
+	}
+	if record.RestoreRequest.RestoreFidelity != "" {
+		return tx.Commit() // Lower tiers are not publishable full captures.
 	}
 	head, ok := record.Graph.Head()
 	if !ok {

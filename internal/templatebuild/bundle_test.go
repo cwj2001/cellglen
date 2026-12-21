@@ -56,11 +56,7 @@ func fixtureTemplateBundle(t *testing.T, app bool) (string, fctemplate.Manifest,
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "template.json"), manifest, 0600); err != nil {
+	if err := writeFixtureTemplateManifest(dir, m); err != nil {
 		t.Fatal(err)
 	}
 	var dst bytes.Buffer
@@ -69,6 +65,14 @@ func fixtureTemplateBundle(t *testing.T, app bool) (string, fctemplate.Manifest,
 		t.Fatal(err)
 	}
 	return dir, m, b, dst.Bytes()
+}
+
+func writeFixtureTemplateManifest(dir string, m fctemplate.Manifest) error {
+	manifest, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "template.json"), manifest, 0600)
 }
 
 func TestTemplateBundleRoundTrip(t *testing.T) {
@@ -115,6 +119,66 @@ func TestTemplateBundleRoundTrip(t *testing.T) {
 					t.Fatalf("extracted file %q mode differs: %v", want[i], err)
 				}
 			}
+		})
+	}
+}
+
+func TestTemplateBundleBindsExternalBaseAndVsock(t *testing.T) {
+	ctx := t.Context()
+	dir, template, legacy, _ := fixtureTemplateBundle(t, false)
+	template.BaseImageSHA256, template.Vsock = fixtureBundleDigest([]byte("external base")), true
+	if err := writeFixtureTemplateManifest(dir, template); err != nil {
+		t.Fatal(err)
+	}
+	// The drive is an external restore dependency, not an archive member.
+	var dst bytes.Buffer
+	m, err := PackBundle(ctx, artifactTestTemplate, artifactTestBuild, dir, &dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.ManifestSHA256 == legacy.ManifestSHA256 || len(m.Files) != len(legacy.Files) {
+		t.Fatalf("unexpected shared-base bundle identity or file list: %+v", m)
+	}
+	store, err := OpenStore(StoreConfig{LocalDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "bundle.tar.zst")
+	if err := os.WriteFile(path, dst.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Publish(ctx, artifactTestTemplate, artifactTestBuild, m, path); err != nil {
+		t.Fatal(err)
+	}
+	bundle, stored, err := store.OpenBundle(ctx, artifactTestTemplate, artifactTestBuild)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bundle.Close()
+	decoded, err := UnpackBundle(ctx, bundle, stored, t.TempDir())
+	if err != nil || decoded.BaseImageSHA256 != template.BaseImageSHA256 || !decoded.Vsock {
+		t.Fatalf("unpacked manifest lost shared base or vsock: %+v, %v", decoded, err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		edit func(*fctemplate.Manifest)
+	}{
+		{"change-base", func(m *fctemplate.Manifest) { m.BaseImageSHA256 = strings.Repeat("b", 64) }},
+		{"drop-base", func(m *fctemplate.Manifest) { m.BaseImageSHA256 = "" }},
+		{"disable-vsock", func(m *fctemplate.Manifest) { m.Vsock = false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := stored
+			tc.edit(&bad.TemplateManifest)
+			if err := bad.Validate(); err == nil {
+				t.Fatal("bundle identity accepted a changed restore dependency")
+			}
+			bad.ManifestSHA256, err = bad.TemplateManifest.Identity()
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertBundleUnpackRejected(t, bad, bytes.NewReader(dst.Bytes()))
 		})
 	}
 }

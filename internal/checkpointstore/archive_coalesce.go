@@ -17,8 +17,10 @@ const archiveDescriptorName = "descriptor.json"
 
 // CoalesceOptions controls the bounds, member order, and permissions of a
 // coalesced archive. MemberLimits further caps named members in both archives;
-// ExpectedSizes only constrains diff sizes. A zero MaxMemberBytes uses 1 TiB,
+// ExpectedSizes constrains the diff for coalescing or the full archive for
+// unpacking. A zero MaxMemberBytes uses 1 TiB,
 // a zero FileMode uses 0600, and any written descriptor has mode 0600.
+// OutputMember limits which member is written; the other members are still validated.
 type CoalesceOptions struct {
 	MaxMemberBytes  int64
 	ExpectedMembers []string
@@ -26,20 +28,32 @@ type CoalesceOptions struct {
 	ExpectedSizes   map[string]int64
 	FileMode        os.FileMode
 	WriteDescriptor bool
+	OutputMember    string
 }
 
 // CoalesceArchivesToDir unpacks a full base and applies a diff in an existing
 // destination directory. It does not overwrite caller files or close readers.
 func CoalesceArchivesToDir(ctx context.Context, base, diff ArchiveReader, destDir string, opts CoalesceOptions) ([]byte, error) {
-	if base == nil {
-		return nil, archiveReadError("base archive missing", nil)
+	if base == nil || diff == nil {
+		return nil, archiveReadError("base or diff archive missing", nil)
 	}
 	return coalesceArchives(ctx, base, nil, diff, destDir, opts)
+}
+
+// UnpackFullArchiveToDir validates and unpacks a full archive in destDir.
+func UnpackFullArchiveToDir(ctx context.Context, archive ArchiveReader, destDir string, opts CoalesceOptions) ([]byte, error) {
+	if archive == nil {
+		return nil, archiveReadError("full archive missing", nil)
+	}
+	return coalesceArchives(ctx, archive, nil, nil, destDir, opts)
 }
 
 // CoalesceFromBaseDir creates members in an existing destination directory,
 // cloning overlay members from baseDir and leaving the base untouched.
 func CoalesceFromBaseDir(ctx context.Context, baseDir string, diff ArchiveReader, destDir string, opts CoalesceOptions) ([]byte, error) {
+	if diff == nil {
+		return nil, archiveReadError("diff archive missing", nil)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -108,10 +122,27 @@ func coalesceArchives(ctx context.Context, base ArchiveReader, baseDir *os.File,
 		return out, nil
 	}
 	buffer := make([]byte, 128<<10)
+	var descriptor []byte
+	var skippedBaseSizes map[string]int64
 	if base != nil {
 		var order []string
-		_, err = readArchiveMembers(ctx, base, ArchiveMagicFull, opts, buffer, func(name string, size int64, _ uint8) (*os.File, error) {
-			order = append(order, name)
+		baseOpts := opts
+		if diff != nil {
+			baseOpts.ExpectedSizes = nil
+			if opts.OutputMember != "" {
+				skippedBaseSizes = make(map[string]int64, len(opts.ExpectedMembers))
+			}
+		}
+		descriptor, err = readArchiveMembers(ctx, base, ArchiveMagicFull, baseOpts, buffer, func(name string, size int64, _ uint8) (*os.File, error) {
+			if diff != nil {
+				order = append(order, name)
+			}
+			if opts.OutputMember != "" && name != opts.OutputMember {
+				if skippedBaseSizes != nil {
+					skippedBaseSizes[name] = size
+				}
+				return nil, nil
+			}
 			out, err := create(name, size, opts.FileMode)
 			if err != nil {
 				return nil, err
@@ -123,43 +154,58 @@ func coalesceArchives(ctx context.Context, base ArchiveReader, baseDir *os.File,
 		}
 		opts.ExpectedMembers = order
 	}
-	descriptor, err := readArchiveMembers(ctx, diff, ArchiveMagicDiff, opts, buffer, func(name string, size int64, mode uint8) (*os.File, error) {
-		if base != nil {
-			out := outputs[name] // the diff must have exactly the base member order
-			if mode == ArchiveMemberModeOverlay {
-				if out.size != size {
-					return nil, archiveReadError("overlay member size differs from base", nil)
+	if diff != nil {
+		descriptor, err = readArchiveMembers(ctx, diff, ArchiveMagicDiff, opts, buffer, func(name string, size int64, mode uint8) (*os.File, error) {
+			skip := opts.OutputMember != "" && name != opts.OutputMember
+			if base != nil {
+				if skip {
+					if mode == ArchiveMemberModeOverlay && skippedBaseSizes[name] != size {
+						return nil, archiveReadError("overlay member size differs from base", nil)
+					}
+					return nil, nil
 				}
-				return out.File, nil
+				out := outputs[name] // the diff must have exactly the base member order
+				if mode == ArchiveMemberModeOverlay {
+					if out.size != size {
+						return nil, archiveReadError("overlay member size differs from base", nil)
+					}
+					return out.File, nil
+				}
+				if err := out.Truncate(0); err != nil {
+					return nil, err
+				}
+				return out.File, out.Truncate(size)
 			}
-			if err := out.Truncate(0); err != nil {
+			if skip {
+				return nil, nil
+			}
+			if mode == ArchiveMemberModeReplace {
+				out, err := create(name, size, opts.FileMode)
+				if err != nil {
+					return nil, err
+				}
+				return out, out.Truncate(size)
+			}
+			src, srcSize, err := openArchiveMemberAt(baseDir, name)
+			if err != nil {
 				return nil, err
 			}
-			return out.File, out.Truncate(size)
-		}
-		if mode == ArchiveMemberModeReplace {
+			defer src.Close()
+			if srcSize != size {
+				return nil, archiveReadError("overlay member size differs from base", nil)
+			}
 			out, err := create(name, size, opts.FileMode)
 			if err != nil {
 				return nil, err
 			}
-			return out, out.Truncate(size)
-		}
-		src, srcSize, err := openArchiveMemberAt(baseDir, name)
+			return out, CloneFileCoW(ctx, src, out, size)
+		})
 		if err != nil {
 			return nil, err
 		}
-		defer src.Close()
-		if srcSize != size {
-			return nil, archiveReadError("overlay member size differs from base", nil)
-		}
-		out, err := create(name, size, opts.FileMode)
-		if err != nil {
-			return nil, err
-		}
-		return out, CloneFileCoW(ctx, src, out, size)
-	})
-	if err != nil {
-		return nil, err
+	}
+	if _, ok := outputs[opts.OutputMember]; opts.OutputMember != "" && !ok {
+		return nil, archiveReadError("requested archive member missing", nil)
 	}
 	if opts.WriteDescriptor {
 		out, err := create(archiveDescriptorName, int64(len(descriptor)), 0600)
@@ -239,11 +285,11 @@ func readArchiveMembers(ctx context.Context, file ArchiveReader, expectedMagic s
 		if err != nil || limit < 1 || size < 1 || size > uint64(limit) {
 			return nil, archiveReadError("invalid archive member size", err)
 		}
+		if exact, ok := opts.ExpectedSizes[name]; ok && int64(size) != exact {
+			return nil, archiveReadError("unexpected archive member size", nil)
+		}
 		mode := ArchiveMemberModeReplace
 		if isDiff {
-			if exact, ok := opts.ExpectedSizes[name]; ok && int64(size) != exact {
-				return nil, archiveReadError("unexpected diff member size", nil)
-			}
 			mode, err = r.ReadByte()
 			if err != nil || mode > ArchiveMemberModeOverlay {
 				return nil, archiveReadError("invalid diff member mode", err)
@@ -299,8 +345,10 @@ func readArchiveExtents(ctx context.Context, r io.Reader, out *os.File, size uin
 			if _, err := io.ReadFull(r, buffer[:n]); err != nil {
 				return archiveReadError("archive extent payload", err)
 			}
-			if _, err := out.WriteAt(buffer[:n], int64(offset)); err != nil {
-				return err
+			if out != nil {
+				if _, err := out.WriteAt(buffer[:n], int64(offset)); err != nil {
+					return err
+				}
 			}
 			length -= n
 			offset += n
