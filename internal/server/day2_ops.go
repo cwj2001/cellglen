@@ -15,6 +15,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/observability"
+	"github.com/cwj2001/cellglen/internal/store"
 )
 
 // Day2DrainState is a consistent view of the target and its cluster.
@@ -36,8 +37,9 @@ type Day2OpsConfig struct {
 	// BeginDrain must check the authoritative state and commit any cordon
 	// under the same cluster lock or transaction. If admit rejects, it must
 	// not cordon. If already draining, it must call admit but leave the node
-	// unchanged and return cordoned=false.
-	BeginDrain    func(ctx context.Context, nodeID string, admit func(Day2DrainState) error) (cordoned bool, err error)
+	// unchanged and return cordoned=false. Both paths return the exact revision.
+	BeginDrain    func(ctx context.Context, nodeID string, admit func(Day2DrainState) error) (cordoned bool, version uint64, err error)
+	ReadyNode     func(ctx context.Context, nodeID string, expectedRevision uint64) (uint64, error)
 	ListSandboxes func(ctx context.Context, nodeID string) ([]DrainSandbox, error)
 }
 
@@ -58,6 +60,9 @@ func NewDay2OpsHandler(cfg Day2OpsConfig) (*Day2OpsHandler, error) {
 // install the management input allowance, as sandboxGateway.writeAPI does.
 func (h *Day2OpsHandler) RegisterRoutes(mux *http.ServeMux, readAPI, writeAPI func(http.HandlerFunc) http.HandlerFunc) {
 	mux.HandleFunc("POST /v2/nodes/{id}/drain", writeAPI(h.drain))
+	if h.cfg.ReadyNode != nil {
+		mux.HandleFunc("POST /v2/nodes/{id}/ready", writeAPI(h.ready))
+	}
 	mux.HandleFunc("GET /v2/cluster/events", readAPI(h.events))
 }
 
@@ -195,6 +200,42 @@ func (h *Day2OpsHandler) unclaim(nodeID string) {
 	h.mu.Unlock()
 }
 
+func (h *Day2OpsHandler) ready(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var expected uint64
+	raw := json.RawMessage(`{}`)
+	if !validNodeRegistryID(id) || r.URL.RawQuery != "" || r.Body != http.NoBody && managementjson.Decode(w, r, &raw, 4<<10) != nil {
+		reject(w, http.StatusBadRequest, "invalid node ready request")
+		return
+	}
+	fields, err := createIntentObject(raw, "expectedRevision")
+	if err != nil || len(fields) != 0 && (!createIntentRequired(fields, "expectedRevision", &expected) || expected == 0 || expected > 1<<63-1) {
+		reject(w, http.StatusBadRequest, "invalid node ready request")
+		return
+	}
+	version, err := h.cfg.ReadyNode(r.Context(), id, expected)
+	if err != nil {
+		rejectNodeReady(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"nodeId": id, "status": "ready", "revision": version})
+}
+
+func rejectNodeReady(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, nodeagent.ErrNotFound), errors.Is(err, ErrRegisteredNodeNotFound):
+		reject(w, http.StatusNotFound, "node not found")
+	case errors.Is(err, ErrNodeRegistryConflict), errors.Is(err, store.ErrConflict), errors.Is(err, store.ErrOwnerMismatch):
+		reject(w, http.StatusConflict, "node policy conflict")
+	default:
+		reject(w, http.StatusServiceUnavailable, "node policy unavailable")
+	}
+}
+
+func (h *Day2OpsHandler) recordUncordon(id string) {
+	h.cfg.Events.Append(observability.ClusterOpEvent{Kind: observability.EventNodeUncordoned, NodeID: id, Reason: "ready"})
+}
+
 func (h *Day2OpsHandler) drain(w http.ResponseWriter, r *http.Request) {
 	nodeID := r.PathValue("id")
 	if !validNodeRegistryID(nodeID) {
@@ -223,11 +264,12 @@ func (h *Day2OpsHandler) drain(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer h.unclaim(nodeID)
-		cordoned, err := h.cfg.BeginDrain(ctx, nodeID, req.checkBudget)
+		cordoned, version, err := h.cfg.BeginDrain(ctx, nodeID, req.checkBudget)
 		if err != nil {
 			rejectDay2Drain(w, err)
 			return
 		}
+		ctx = nodeagent.WithDrainPolicyVersion(ctx, version)
 		reason := "resumed"
 		if cordoned {
 			reason = "cordoned"
@@ -252,6 +294,15 @@ func (h *Day2OpsHandler) drain(w http.ResponseWriter, r *http.Request) {
 		result.Skipped, result.Remaining = report.Skipped, report.Remaining
 		result.Progress.Evicted = report.Hibernated + report.Terminated
 		result.Progress.Processed = result.Progress.Evicted + report.Failed + report.Skipped
+		if !req.dryRun {
+			// The plan cannot prove that previously admitted work is gone.
+			after, listErr := h.cfg.ListSandboxes(ctx, nodeID)
+			if listErr == nil {
+				_, result.Remaining = h.cfg.Evictor.plan(after)
+			} else if err == nil {
+				err = listErr
+			}
+		}
 		switch {
 		case err != nil && result.Progress.Processed == 0:
 			code, result.Status, result.Message = http.StatusServiceUnavailable, "failed", "node drain unavailable"
@@ -259,7 +310,7 @@ func (h *Day2OpsHandler) drain(w http.ResponseWriter, r *http.Request) {
 			result.Status, result.Message = "partial", "node drain did not complete"
 		case req.dryRun:
 			result.Status = "planned"
-		case report.Remaining > 0:
+		case result.Remaining > 0:
 			result.Status = "partial"
 		default:
 			result.Status = "completed"

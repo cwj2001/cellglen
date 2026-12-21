@@ -75,6 +75,21 @@ func TestHardwareFingerprintRequiresCharacterDevices(t *testing.T) {
 	}
 }
 
+func TestHardwareFingerprintLocalStartup(t *testing.T) {
+	resources, err := worker.NewNodeResources(worker.NodeResourceConfig{StateDir: filepath.Join(t.TempDir(), "resources"), MemoryPoolBytes: 1 << 30})
+	mustOK(t, err)
+	defer resources.Close()
+	h := newHarnessConfig(t, resources, 12000, 12003)
+	svc, err := NewLocal(h.cfg, h.engine, resources)
+	mustOK(t, err)
+	defer svc.Close()
+	info, err := svc.Info(t.Context())
+	mustOK(t, err)
+	if hw := info.Heartbeat.Hardware; hw == nil || hw.Architecture != runtime.GOARCH || hw.VCPUs != runtime.NumCPU() {
+		t.Fatalf("local hardware: %+v", hw)
+	}
+}
+
 func TestHardwareFingerprintStartupInfoAndHeartbeat(t *testing.T) {
 	resources, err := worker.NewNodeResources(worker.NodeResourceConfig{
 		StateDir: filepath.Join(t.TempDir(), "resources"), MemoryPoolBytes: 1 << 30,

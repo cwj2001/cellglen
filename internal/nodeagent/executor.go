@@ -277,7 +277,19 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		return out
 	}
 
+	// The pin gates admission only. It must not change the durable intent
+	// digest, notably for Remove replays shared with expiry and user kills.
+	required := q.RequiredDrainPolicyVersion
+	q.RequiredDrainPolicyVersion = 0
 	if q.Operation == "pause" || hibernateSuspensionOperation(q.Operation) || q.Operation == "resume" {
+		if required != 0 {
+			a.mu.Lock()
+			allowed := a.policy.Draining && a.policy.Version == required
+			a.mu.Unlock()
+			if !allowed {
+				return refused("policy_version_conflict")
+			}
+		}
 		return a.suspensionCommand(ctx, q)
 	}
 	if q.Operation == "updateNetwork" {
@@ -359,6 +371,11 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	if code := a.waitAdmissionLocked(ctx, q); code != "" {
 		a.mu.Unlock()
 		return refused(code)
+	}
+	// Waiting for a batched admission may have released a.mu.
+	if required != 0 && (!a.policy.Draining || a.policy.Version != required) {
+		a.mu.Unlock()
+		return refused("policy_version_conflict")
 	}
 	dg := digestPayload(encodedCommand)
 	var oldDigest, oldPhase string

@@ -356,14 +356,22 @@ func TestNodeRegistryPostgresCRUDAndCAS(t *testing.T) {
 	}
 	a.ClusterID = "cluster"
 	exerciseRegistryCRUD(t, a, openRegistryController(t, cfg, registryTestTime))
-	// Simulate a pre-taints table in this test's private schema. Upgrading
-	// must retain existing nodes and the directory revision.
-	if _, err := db.ExecContext(t.Context(), `ALTER TABLE `+a.nodesTable+` DROP COLUMN taints_json`); err != nil {
+	// Simulate a legacy directory. Preserve both its revision and cordon.
+	if _, err := db.ExecContext(t.Context(), `ALTER TABLE `+a.nodesTable+` DROP COLUMN taints_json,
+		DROP COLUMN policy_version, DROP COLUMN draining, ADD COLUMN drain_version BIGINT NOT NULL DEFAULT 7`); err != nil {
 		t.Fatal(err)
 	}
 	c := openRegistryController(t, cfg, nil)
-	if nodes, rev, err := c.ListNodes(t.Context()); err != nil || rev != 11 || len(nodes) != 1 || nodes[0].Revision != 11 || len(nodes[0].Taints) != 0 {
+	nodes, rev, err := c.ListNodes(t.Context())
+	if err != nil || rev != 11 || len(nodes) != 1 || nodes[0].Revision != 11 || len(nodes[0].Taints) != 0 || !nodes[0].draining || nodes[0].policyVersion != 7 {
 		t.Fatalf("reopened directory = %+v, %d, %v", nodes, rev, err)
+	}
+	nodes[0].policyVersion, nodes[0].draining = 8, false
+	if _, err := c.RegisterNode(t.Context(), nodes[0]); err != nil {
+		t.Fatal(err)
+	}
+	if nodes, _, err := openRegistryController(t, cfg, nil).ListNodes(t.Context()); err != nil || len(nodes) != 1 || nodes[0].draining || nodes[0].policyVersion != 8 {
+		t.Fatalf("ready policy lost on reopen: %+v, %v", nodes, err)
 	}
 }
 

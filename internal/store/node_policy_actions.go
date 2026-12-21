@@ -94,9 +94,8 @@ func (s *Store) DecideNodePolicyAction(ctx context.Context, r NodePolicyActionRe
 	return s.decideNodePolicyActionTx(ctx, tx, r, precondition)
 }
 
-// DecideNodeDrain serializes disruption budgets across controllers, not just
-// actions on one owner. The plan may instead cordon a registry owner or resume
-// an existing drain, in which case there is no static policy action to write.
+// DecideNodeDrain serializes cordons and uncordons across controllers. A
+// registry transition or resumed drain has no static policy action to write.
 func (s *Store) DecideNodeDrain(ctx context.Context, plan func([]core.Node) (NodePolicyActionRequest, error)) (NodePolicyAction, error) {
 	defer s.lockLocalWrite()()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -115,7 +114,7 @@ func (s *Store) DecideNodeDrain(ctx context.Context, plan func([]core.Node) (Nod
 	if err != nil || r == (NodePolicyActionRequest{}) {
 		return NodePolicyAction{}, err
 	}
-	if r.State != core.NodeDraining || !ValidNodePolicyActionRequest(r) {
+	if !ValidNodePolicyActionRequest(r) {
 		return NodePolicyAction{}, ErrConflict
 	}
 	return s.decideNodePolicyActionTx(ctx, tx, r, "")

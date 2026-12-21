@@ -559,6 +559,12 @@ func (d *executionRouter) probeCandidates(ctx context.Context, templateID string
 	return nil, nil, errors.New("no accepting execution node")
 }
 
+func observedHeartbeat(h core.NodeHeartbeat) core.NodeHeartbeat {
+	h.ReadyTemplates = slices.Clone(h.ReadyTemplates)
+	h.Hardware = nodeagent.SanitizeHardware(h.Hardware)
+	return h
+}
+
 func (d *executionRouter) refreshAdmission(n *executionNode, info nodeagent.NodeInfo) bool {
 	start, ok := d.beginObservation(n)
 	if !ok {
@@ -605,8 +611,7 @@ func (d *executionRouter) refreshAdmissionObserved(n *executionNode, info nodeag
 	n.info.Diagnostics = info.Diagnostics
 	n.info.RemoteHibernate = info.RemoteHibernate
 	n.capabilityObserved = true
-	h.ReadyTemplates = slices.Clone(h.ReadyTemplates)
-	n.heartbeat = h
+	n.heartbeat = observedHeartbeat(h)
 	n.setInfoConditions(info.Conditions)
 	n.seen = time.Now()
 	d.updateEligible(n)
@@ -651,9 +656,7 @@ func (d *executionRouter) recordObservation(n *executionNode, info nodeagent.Nod
 	if info.PolicyVersion == n.info.PolicyVersion && info.PolicyVersion == n.policyVersion &&
 		info.MaxInstances == n.config.MaxInstances && info.MaxSnapshots == n.maxSnapshots {
 		if n.seen == start.seen && n.capabilityObserved == start.capabilityObserved {
-			h := info.Heartbeat
-			h.ReadyTemplates = slices.Clone(h.ReadyTemplates)
-			n.heartbeat = h
+			n.heartbeat = observedHeartbeat(info.Heartbeat)
 			n.setInfoConditions(info.Conditions)
 			n.seen = time.Now()
 		} else if catalogChanged {
@@ -742,8 +745,7 @@ func (d *executionRouter) observe(h core.NodeHeartbeat, conditions ...NodeCondit
 			return errors.New("node heartbeat advertises unknown template")
 		}
 	}
-	h.ReadyTemplates = slices.Clone(h.ReadyTemplates)
-	n.heartbeat = h
+	n.heartbeat = observedHeartbeat(h)
 	n.conditions = slices.Clone(conditions)
 	n.seen = time.Now()
 	d.updateEligible(n)
@@ -966,12 +968,15 @@ func (d *executionRouter) nodeCatalog(ctx context.Context, id string) ([]core.In
 	if n == nil {
 		return nil, nodeagent.ErrNotFound
 	}
+	return n.instanceCatalog(ctx, nodeagent.CatalogRequest{Limit: 1000})
+}
+
+func (n *executionNode) instanceCatalog(ctx context.Context, req nodeagent.CatalogRequest) ([]core.Instance, error) {
 	ctx, cancel := context.WithTimeout(ctx, observationTimeout)
 	defer cancel()
 	var items []core.Instance
-	cursor := ""
 	for {
-		page, err := n.service.Instances(ctx, nodeagent.CatalogRequest{Cursor: cursor, Limit: 1000})
+		page, err := n.service.Instances(ctx, req)
 		if err != nil {
 			return nil, err
 		}
@@ -982,13 +987,16 @@ func (d *executionRouter) nodeCatalog(ctx context.Context, id string) ([]core.In
 			}
 			break
 		}
-		if page.NextCursor <= cursor {
+		if page.NextCursor <= req.Cursor {
 			return nil, errors.New("non-advancing node catalog")
 		}
-		cursor = page.NextCursor
+		req.Cursor = page.NextCursor
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+	}
+	if req.Drain {
+		return items, nil
 	}
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].CreatedAt.Equal(items[j].CreatedAt) {

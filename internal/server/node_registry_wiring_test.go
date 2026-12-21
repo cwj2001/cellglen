@@ -205,6 +205,7 @@ func TestRegistryActiveDrain(t *testing.T) {
 	cfg.NodeRegistry.PollIntervalSeconds = 3600
 	row, resources := registryAgent(t, ca, "node-a")
 	peer, _ := registryAgent(t, ca, "node-b")
+	peer.Labels["zone"] = "east"
 	app, err := New(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -229,6 +230,44 @@ func TestRegistryActiveDrain(t *testing.T) {
 		t.Fatal("active drain incorrectly granted failover authority")
 	}
 	pollDirectory(t, app, 3)
+
+	f.heartbeats = []core.NodeHeartbeat{{ID: row.NodeID, Incarnation: row.Incarnation}}
+	const ready = "/v2/nodes/node-a/ready"
+	const create = `{"nodeSelector":{"matchLabels":{"zone":"west"}}}`
+	f.request(f.public, "POST", ready, `{}`, map[string]string{"X-API-KEY": "wrong"}, 401)
+	f.request(f.public, "POST", ready, `{"expectedRevision":0}`, nil, 400)
+	f.request(f.public, "POST", ready, `{"expectedRevision":99}`, nil, 409)
+	f.request(f.public, "POST", "/v2/sandboxes", create, nil, 503)
+	for index, level := range []string{"resident", "hibernate"} {
+		before := readDesiredNodePolicy(t, f)
+		if index == 0 {
+			f.request(f.public, "POST", ready, `{}`, nil, 200)
+		} else {
+			f.state(0, "ready")
+		}
+		pollDirectory(t, app, uint64(4+2*index))
+		after := readDesiredNodePolicy(t, f)
+		if before.State != "draining" || after.State != "ready" || after.Revision != before.Revision+1 {
+			t.Fatalf("registry ready: before=%+v after=%+v", before, after)
+		}
+		f.request(f.admin, "POST", "/internal/nodes/node-a/ready", nodePolicyRequestBody(before), nil, 409)
+		id := f.request(f.public, "POST", "/v2/sandboxes", create, nil, 201)["sandboxID"].(string)
+		f.request(f.public, "POST", "/v1/sandboxes/"+id+"/suspend", `{"level":"`+level+`","operationID":"before-drain"}`, nil, 200)
+		result := f.request(f.public, "POST", "/v2/nodes/node-a/drain", `{"maxUnavailable":1}`, nil, 200)
+		if result["status"] != "completed" || result["terminated"] != float64(1) || result["remaining"] != float64(0) {
+			t.Fatalf("non-portable %s drain: %v", level, result)
+		}
+		f.request(f.public, "GET", "/sandboxes/"+id, "", nil, 404)
+	}
+	var uncordoned int
+	for _, ev := range app.day2.cfg.Events.List(0, 0, row.NodeID) {
+		if ev.Kind == observability.EventNodeUncordoned {
+			uncordoned++
+		}
+	}
+	if uncordoned != 2 {
+		t.Fatalf("got %d uncordon events, want one per ready transition", uncordoned)
+	}
 }
 
 func TestRegistryRefreshPreservesDrainAndFence(t *testing.T) {

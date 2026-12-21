@@ -5,6 +5,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
@@ -152,9 +153,30 @@ type NodeInfo struct {
 	Placement                  *PlacementInfo `json:"placement,omitempty"`
 	AdmissionReasonCode        string         `json:"admissionReasonCode,omitempty"`
 }
+
+var hardwareToken = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+
+// SanitizeHardware applies the same label limits to remote observations as
+// local capture, without retaining a pointer owned by the sender.
+func SanitizeHardware(h *core.NodeHardwareFingerprint) *core.NodeHardwareFingerprint {
+	if h == nil || !hardwareToken.MatchString(h.Architecture) || h.VCPUs < 0 {
+		return nil
+	}
+	out := *h
+	if !cpuModelLabel.MatchString(out.CPUModel) || hardwareIPv4.MatchString(out.CPUModel) {
+		out.CPUModel = ""
+	}
+	out.KernelRelease = hardwareKernelRelease(out.KernelRelease)
+	if !hardwareToken.MatchString(out.StateFilesystem) {
+		out.StateFilesystem = ""
+	}
+	return &out
+}
+
 type CatalogRequest struct {
 	Cursor string
 	Limit  int
+	Drain  bool `json:"drain,omitempty"` // Include transitional bindings, even without a live lease.
 }
 
 // InstancePage reports node-authoritative live instances and running count.
@@ -175,6 +197,19 @@ type NodePolicy struct {
 	Draining                   bool
 	MaxInstances, MaxSnapshots int
 	TieredDemotion             *TieredDemoterConfig `json:"tieredDemotion,omitempty"`
+}
+
+type drainPolicyKey struct{}
+
+// WithDrainPolicyVersion pins eviction commands to one cordon, not a later
+// drain of the same owner. Ordinary suspension and deletion carry no pin.
+func WithDrainPolicyVersion(ctx context.Context, version uint64) context.Context {
+	return context.WithValue(ctx, drainPolicyKey{}, version)
+}
+
+func RequiredDrainPolicyVersion(ctx context.Context) uint64 {
+	version, _ := ctx.Value(drainPolicyKey{}).(uint64)
+	return version
 }
 
 // SuspensionService is an optional explicit lifecycle extension. Operation IDs
