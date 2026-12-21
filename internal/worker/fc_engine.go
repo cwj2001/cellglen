@@ -1556,6 +1556,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		err = f.w.provePortListeners(ctx, i, snap == nil)
 	}
 	if err == nil {
+		f.sealTemplateHotSet(i.ID)
 		mark("done")
 	}
 	return
