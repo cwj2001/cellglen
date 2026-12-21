@@ -3,6 +3,7 @@ package worker
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
@@ -98,10 +100,15 @@ func TestFCStepRewindRefusesInvalidCaptureBeforeRemoval(t *testing.T) {
 	_, _, err := f.CaptureStepInPlace(ctx, i, snap.ID)
 	fcMust(t, err)
 	before := d.run
+	broker, err := egress.WithCredentialRoutes(i.Egress, []string{"saved-route"})
+	fcMust(t, err)
 	for _, change := range []func(*core.Snapshot){
 		func(s *core.Snapshot) { s.SourceID = "other" },
 		func(s *core.Snapshot) { s.AccessToken = strings.Repeat("x", 64) },
 		func(s *core.Snapshot) { s.Bucket = "other" },
+		func(s *core.Snapshot) { s.Egress = broker },
+		func(s *core.Snapshot) { s.Egress.CredentialRoutes = broker.CredentialRoutes }, // unchanged digest
+		func(s *core.Snapshot) { s.Egress.IPv6 = !s.Egress.IPv6 },
 		func(s *core.Snapshot) {
 			fcMust(t, os.Remove(filepath.Join(f.w.config.Home, "snapshots", s.ID, "snapshot.state.zst")))
 		},
@@ -271,47 +278,137 @@ func TestFCStepRewindRollsBackRetainedSlot(t *testing.T) {
 				d.restoreErr = want
 			}
 			err := f.RestoreStepInPlace(ctx, i, core.Storage{}, snap)
-			var startup *StartupError
-			if !errors.Is(err, want) || !errors.As(err, &startup) || !startup.CleanupComplete() || d.removed != n.Index {
-				t.Fatalf("rewind error=%v removed=%d", err, d.removed)
+			if !errors.Is(err, want) {
+				t.Fatalf("rewind error=%v, want %v", err, want)
 			}
-			if n.Vsock {
-				d.checkNetworkCalls(t, 0) // No netns exists; root clean releases this slot.
-			} else {
-				d.checkNetworkCalls(t, 1)
+			d.checkRollback(t, f, i, n, err)
+		})
+	}
+}
+
+func (d *fcRewindDriver) checkRollback(t *testing.T, f *Firecracker, i core.Instance, n fcNetwork, err error) {
+	t.Helper()
+	var startup *StartupError
+	if !errors.As(err, &startup) || !startup.CleanupComplete() || d.removed != n.Index || d.process != nil {
+		t.Fatalf("rewind error=%v removed=%d process=%v", err, d.removed, d.process != nil)
+	}
+	if n.Vsock {
+		d.checkNetworkCalls(t, 0) // No netns exists; root clean releases this slot.
+	} else {
+		d.checkNetworkCalls(t, 1)
+	}
+	fcMust(t, f.ProveInstanceAbsent(t.Context(), i.ID))
+	if f.netUsed[n.Index] != "" || f.netByID[i.ID] != 0 || f.usesVsock(i.ID) {
+		t.Fatal("rollback leaked the slot index or vsock reservation")
+	}
+	if st := f.w.resources.Status(); st.ClaimedCPU != 0 || st.CommittedMemoryBytes != 0 || st.CommittedDiskBytes != 0 || st.CommittedDiskInodes != 0 {
+		t.Fatalf("rollback leaked resident resources: %+v", st)
+	}
+}
+
+func TestFCStepRewindRollsBackLaunchedReplacementBeforeThaw(t *testing.T) {
+	for _, tc := range []struct{ failure, lastRequest string }{
+		{"registration", ""},
+		{"health", "/health"},
+		{"mount", "/process.Process/Start"},
+		{"storage", "/files"},
+		{"inline-preparation", "/health"},
+		{"legacy-fallback", "/bootstrap/runtime-sync-v1"},
+	} {
+		t.Run(tc.failure, func(t *testing.T) {
+			f, d, i, snap, n := fcRewindFixture(t, false)
+			oldRun := d.run
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var storage core.Storage
+			switch tc.failure {
+			case "registration":
+				f.w.config.Firecracker = "/not-the-pinned-executable"
+			case "mount":
+				f.validatedTemplate.VolumeSlots = 1
+				f.SetGuestVolumeMounts(true)
+				ctx = WithVolumeDrives(ctx, []FCVolumeDrive{{VolumeID: "disk", HostPath: "/images/disk"}})
+			case "storage":
+				storage = core.Storage{Endpoint: "https://storage.example", Bucket: "dataset", Region: "us-east-1", Addresses: []string{"192.0.2.10"},
+					CredentialsFile: filepath.Join(t.TempDir(), "credentials"), ReadinessSHA256: digestBytes([]byte(handshakeMarker))}
+				fcMust(t, os.WriteFile(storage.CredentialsFile, []byte(`{"accessKey":"fixture","secretKey":"fixture"}`), 0600))
+				i.StorageMode, i.StorageBindingID = "binding", "dataset"
+				snap.StorageMode, snap.StorageBindingID, snap.Endpoint, snap.Bucket = i.StorageMode, i.StorageBindingID, storage.Endpoint, storage.Bucket
+			case "inline-preparation":
+				i.Metadata = map[string]string{"cellglen.io/fixed-clock-unix": "invalid"}
 			}
-			fcMust(t, f.ProveInstanceAbsent(t.Context(), i.ID))
-			if f.netUsed[n.Index] != "" || f.netByID[i.ID] != 0 || f.usesVsock(i.ID) {
-				t.Fatal("rollback leaked the slot index or vsock reservation")
+			var lastRequest string
+			f.w.client.Transport = suspensionTransport(func(r *http.Request) (*http.Response, error) {
+				lastRequest = r.URL.Path
+				res := &http.Response{StatusCode: http.StatusNoContent, Header: http.Header{}, Body: http.NoBody}
+				switch r.URL.Path {
+				case "/health":
+					if tc.failure == "health" {
+						cancel() // Stop the retry loop at the first failed probe.
+						return nil, errors.New("health probe failed")
+					}
+					res.Header.Set(restoreBootstrapHeader, "restore-v1")
+					res.Header.Set("X-Envd-Guest-Network", "native-v1")
+				case "/bootstrap/network-v1":
+				case "/bootstrap/restore-v1":
+					if tc.failure != "legacy-fallback" {
+						t.Fatal("inline thaw dispatched despite failed preparation")
+					}
+					res.StatusCode = http.StatusNotFound
+				case "/unfreeze":
+					t.Fatal("legacy thaw dispatched despite failed preparation")
+				default:
+					res.StatusCode = http.StatusForbidden
+				}
+				return res, nil
+			})
+			err := f.RestoreStepInPlace(ctx, i, storage, snap)
+			if d.run == oldRun || !d.input.Rewind || lastRequest != tc.lastRequest {
+				t.Fatalf("did not reach %s after launch: last request=%q err=%v", tc.failure, lastRequest, err)
 			}
-			if st := f.w.resources.Status(); st.ClaimedCPU != 0 || st.CommittedMemoryBytes != 0 || st.CommittedDiskBytes != 0 || st.CommittedDiskInodes != 0 {
-				t.Fatalf("rollback leaked resident resources: %+v", st)
-			}
+			d.checkRollback(t, f, i, n, err)
 		})
 	}
 }
 
 func TestFCStepRewindRetainsReplacementAfterLostThawAck(t *testing.T) {
-	f, d, i, snap, n := fcRewindFixture(t, false)
-	next := f.w.client.Transport
-	f.w.client.Transport = suspensionTransport(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Path == "/unfreeze" {
-			return nil, errors.New("lost thaw acknowledgement")
-		}
-		return next.RoundTrip(r)
-	})
-	err := f.RestoreStepInPlace(t.Context(), i, core.Storage{}, snap)
-	var startup *StartupError
-	if !errors.As(err, &startup) || startup.CleanupComplete() || d.process == nil || d.removed != 0 {
-		t.Fatalf("lost custody after boot: %v", err)
+	for _, thaw := range []string{"/unfreeze", "/bootstrap/restore-v1"} {
+		t.Run(strings.TrimPrefix(thaw, "/"), func(t *testing.T) {
+			f, d, i, snap, n := fcRewindFixture(t, false)
+			next := f.w.client.Transport
+			dispatched := false
+			f.w.client.Transport = suspensionTransport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == thaw {
+					if thaw != "/unfreeze" {
+						var payload restoreBootstrapPayload
+						fcMust(t, json.NewDecoder(r.Body).Decode(&payload))
+						if !payload.Unfreeze {
+							t.Fatal("inline request could not thaw")
+						}
+					}
+					dispatched = true
+					return nil, errors.New("lost thaw acknowledgement")
+				}
+				res, err := next.RoundTrip(r)
+				if r.URL.Path == "/health" && thaw != "/unfreeze" {
+					res.Header.Set(restoreBootstrapHeader, "restore-v1")
+				}
+				return res, err
+			})
+			err := f.RestoreStepInPlace(t.Context(), i, core.Storage{}, snap)
+			var startup *StartupError
+			if !dispatched || !errors.As(err, &startup) || startup.CleanupComplete() || d.process == nil || d.removed != 0 {
+				t.Fatalf("lost custody after boot: %v", err)
+			}
+			d.checkNetworkCalls(t, 0)
+			got, err := f.readNetwork(i.ID)
+			fcMust(t, err)
+			if got != n || f.w.resources.Status().CommittedMemoryBytes == 0 {
+				t.Fatal("ack loss discarded live network or memory custody")
+			}
+			fcMust(t, f.Remove(t.Context(), i))
+		})
 	}
-	d.checkNetworkCalls(t, 0)
-	got, err := f.readNetwork(i.ID)
-	fcMust(t, err)
-	if got != n || f.w.resources.Status().CommittedMemoryBytes == 0 {
-		t.Fatal("ack loss discarded live network or memory custody")
-	}
-	fcMust(t, f.Remove(t.Context(), i))
 }
 
 func TestFCStepRewindRefusesMissingOrMismatchedNetwork(t *testing.T) {

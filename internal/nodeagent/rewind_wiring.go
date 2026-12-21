@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
@@ -153,6 +154,15 @@ func (b agentRewindBackend) CaptureStep(ctx context.Context, id SandboxIdentity,
 	if _, err := b.rewindVolumes(i.ID, false); err != nil {
 		return StepArtifact{}, err
 	}
+	// The active reservation excludes UpdateNetwork for this capture. Store
+	// the immutable, non-secret projection, never the dynamic credentials.
+	if err := egress.ValidateCaptured(i.Egress); err != nil {
+		return StepArtifact{}, err
+	}
+	policy, err := json.Marshal(i.Egress)
+	if err != nil {
+		return StepArtifact{}, err
+	}
 	snapID, err := b.newID(true)
 	if err != nil {
 		return StepArtifact{}, err
@@ -178,7 +188,9 @@ func (b agentRewindBackend) CaptureStep(ctx context.Context, id SandboxIdentity,
 	if err != nil {
 		return StepArtifact{}, errors.Join(err, b.removeStep(context.WithoutCancel(ctx), i.ID, snapID))
 	}
-	return StepArtifact{Ref: "step-" + snapID, SizeBytes: size, Meta: map[string]string{"snapshotID": snapID, "engineRef": ref}}, nil
+	return StepArtifact{Ref: "step-" + snapID, SizeBytes: size, Meta: map[string]string{
+		"snapshotID": snapID, "engineRef": ref, "egress": string(policy),
+	}}, nil
 }
 
 // Only the in-process forker can supply a pinned step instead of a catalog
@@ -248,6 +260,16 @@ func (b agentRewindBackend) RestoreInPlace(ctx context.Context, id SandboxIdenti
 	if err != nil {
 		return SandboxIdentity{}, err
 	}
+	// Older pending targets have no policy. For recorded steps require the
+	// exact validated grant, including broker hosts, before revoking streams
+	// or writing rewind-pending. SameBasePolicy is only sufficient for forks.
+	captured := i.Egress
+	if raw, recorded := artifact.Meta["egress"]; recorded {
+		captured, err = egress.DecodeCaptured([]byte(raw))
+		if err != nil || captured.Digest != i.Egress.Digest || egress.ValidateCaptured(i.Egress) != nil {
+			return SandboxIdentity{}, errRewindNetworkMismatch
+		}
+	}
 	b.mu.Lock()
 	b.invalidateDataStreamsLocked(i.ID)
 	b.mu.Unlock()
@@ -266,7 +288,7 @@ func (b agentRewindBackend) RestoreInPlace(ctx context.Context, id SandboxIdenti
 	}
 	snap := core.Snapshot{ID: artifact.Meta["snapshotID"], SourceID: i.ID, EngineRef: artifact.Meta["engineRef"],
 		AccessToken: i.AccessToken, StorageMode: i.StorageMode, StorageBindingID: i.StorageBindingID,
-		Endpoint: storage.Endpoint, Bucket: storage.Bucket, Owner: i.Owner, Egress: i.Egress, State: "ready"}
+		Endpoint: storage.Endpoint, Bucket: storage.Bucket, Owner: i.Owner, Egress: captured, State: "ready"}
 	if drives != nil {
 		ctx = worker.WithVolumeDrives(ctx, drives)
 	}

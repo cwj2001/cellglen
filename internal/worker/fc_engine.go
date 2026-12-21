@@ -1376,9 +1376,9 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 	if err != nil {
 		return
 	}
-	// Retain native/resource custody before either restore-v1 or /unfreeze
-	// can resume work, even if the bootstrap acknowledgement is lost.
-	retain = true
+	// A same-slot replacement is still frozen. Until thaw dispatch, failure
+	// must retire both the new run and the slot inherited from the old one.
+	retain = retained == nil
 	uid, e := processUID(run.PID)
 	if e != nil {
 		err = e
@@ -1472,10 +1472,14 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		}
 		// All frozen prerequisites are complete. Only an acknowledged inline
 		// thaw may replace the legacy sequence and its final readiness probes.
+		opts := restoreBootstrapOptions{
+			fork: cont == nil, rewind: retained != nil,
+			inlineNetwork: inlineRestoreNet, retainOnThaw: &retain,
+		}
 		applied := false
 		if restoreV1 {
 			var version string
-			applied, version, err = f.bootstrapRestoredGuest(ctx, sw, i, n, *snap, cont, airGapped, inlineRestoreNet, true)
+			applied, version, err = f.bootstrapRestoredGuest(ctx, sw, i, n, snap, opts)
 			if err != nil {
 				return
 			}
@@ -1489,7 +1493,11 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 					return
 				}
 			}
-			if err = f.bootstrapRestoredGuestLegacy(ctx, sw, i, snap, cont == nil); err != nil {
+			if err = f.bootstrapRestoredGuestLegacy(ctx, sw, i, snap, opts); err != nil {
+				return
+			}
+			retain = true
+			if err = sw.Unfreeze(ctx, i); err != nil {
 				return
 			}
 		}

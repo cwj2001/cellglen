@@ -28,17 +28,29 @@ type restoreBootstrapPayload struct {
 	Unfreeze          bool                 `json:"unfreeze"`
 }
 
+type restoreBootstrapOptions struct {
+	fork, rewind  bool
+	inlineNetwork bool
+	// A non-nil pointer requests inline thaw. Take custody at dispatch,
+	// not while preparing a request that might never reach the guest.
+	retainOnThaw *bool
+}
+
+func (f *Firecracker) clearRestoredBroker(snap *core.Snapshot, opts restoreBootstrapOptions) bool {
+	return (opts.fork || opts.rewind) && (f.broker != nil || snap.Egress.HasBroker())
+}
+
 // The caller uses the startup health capability to select this path. Never
 // retry an uncertain mutation: losing the response can mean a running VM with
 // a new token. Only an absent endpoint or missing capability selects legacy.
-func (f *Firecracker) bootstrapRestoredGuest(ctx context.Context, sw *Worker, i core.Instance, n fcNetwork, snap core.Snapshot, cont *suspensionWitness, airGapped, nativeGuestNet, allowInlineUnfreeze bool) (applied bool, envdVersion string, err error) {
+func (f *Firecracker) bootstrapRestoredGuest(ctx context.Context, sw *Worker, i core.Instance, n fcNetwork, snap *core.Snapshot, opts restoreBootstrapOptions) (applied bool, envdVersion string, err error) {
 	baseURL, err := sw.envdURL(i)
 	if err != nil {
 		return false, "", err
 	}
-	payload := restoreBootstrapPayload{Unfreeze: allowInlineUnfreeze}
+	payload := restoreBootstrapPayload{Unfreeze: opts.retainOnThaw != nil}
 	token := i.AccessToken
-	if cont == nil {
+	if opts.fork {
 		token = snap.AccessToken
 		if len(i.AccessToken) < 32 || i.AccessToken == token {
 			return false, "", errors.New("invalid restored guest replacement token")
@@ -48,7 +60,7 @@ func (f *Firecracker) bootstrapRestoredGuest(ctx context.Context, sw *Worker, i 
 	if token == "" {
 		return false, "", errors.New("missing pre-restore guest token")
 	}
-	if !airGapped && nativeGuestNet {
+	if opts.inlineNetwork {
 		if err := validateGuestNetworkInputs(i, n); err != nil {
 			return false, "", err
 		}
@@ -58,7 +70,7 @@ func (f *Firecracker) bootstrapRestoredGuest(ctx context.Context, sw *Worker, i 
 		}
 		payload.GuestNetwork = &network
 	}
-	payload.RuntimeSync, _, err = restoredRuntimeSync(i, cont == nil)
+	payload.RuntimeSync, _, err = restoredRuntimeSync(i, opts.fork)
 	if err != nil {
 		return false, "", err
 	}
@@ -78,7 +90,7 @@ func (f *Firecracker) bootstrapRestoredGuest(ctx context.Context, sw *Worker, i 
 			return false, "", errors.New("credential broker CA unavailable")
 		}
 		payload.BrokerCA = &restoreBrokerCA{CAPem: broker.CAPEM, EnvVars: broker.EnvVars}
-	} else if cont == nil && (f.broker != nil || snap.Egress.HasBroker()) {
+	} else if f.clearRestoredBroker(snap, opts) {
 		payload.BrokerCA = &restoreBrokerCA{Clear: true}
 	}
 	body, err := json.Marshal(payload)
@@ -94,6 +106,9 @@ func (f *Firecracker) bootstrapRestoredGuest(ctx context.Context, sw *Worker, i 
 	req.SetBasicAuth("root", "")
 	client := *sw.client
 	client.CheckRedirect = stopEnvdRedirect
+	if payload.Unfreeze {
+		*opts.retainOnThaw = true
+	}
 	res, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -103,6 +118,10 @@ func (f *Firecracker) bootstrapRestoredGuest(ctx context.Context, sw *Worker, i 
 	}
 	defer res.Body.Close()
 	if res.StatusCode == http.StatusNotFound || res.StatusCode == http.StatusNoContent && len(res.Header.Values(restoreBootstrapHeader)) == 0 {
+		// Only a definite downgrade leaves the legacy prerequisites frozen.
+		if payload.Unfreeze && opts.rewind {
+			*opts.retainOnThaw = false
+		}
 		return false, "", nil
 	}
 	if res.StatusCode != http.StatusNoContent || !hasEnvdCapability(res.Header, restoreBootstrapHeader, "applied-v1") {
@@ -114,8 +133,8 @@ func (f *Firecracker) bootstrapRestoredGuest(ctx context.Context, sw *Worker, i 
 
 // The network and frozen mounts are already in place. Older guests require
 // separate acknowledgements for each update before the workload can thaw.
-func (f *Firecracker) bootstrapRestoredGuestLegacy(ctx context.Context, sw *Worker, i core.Instance, snap *core.Snapshot, fork bool) error {
-	if fork {
+func (f *Firecracker) bootstrapRestoredGuestLegacy(ctx context.Context, sw *Worker, i core.Instance, snap *core.Snapshot, opts restoreBootstrapOptions) error {
+	if opts.fork {
 		if err := sw.expect(ctx, i, http.MethodPost, "/identity/rotate", snap.AccessToken, map[string]string{"accessToken": i.AccessToken}, 204); err != nil {
 			return err
 		}
@@ -126,13 +145,13 @@ func (f *Firecracker) bootstrapRestoredGuestLegacy(ctx context.Context, sw *Work
 			return err
 		}
 	}
-	if err := sw.syncGuestRuntime(ctx, i, fork); err != nil {
+	if err := sw.syncGuestRuntime(ctx, i, opts.fork); err != nil {
 		return err
 	}
 	if err := f.syncRolloutEnvironment(ctx, sw, i); err != nil {
 		return err
 	}
-	// Never thaw a fork with stale broker trust from the captured guest.
+	// Never thaw a fork or a rewind with stale broker trust.
 	if i.Egress.HasBroker() {
 		if f.broker == nil {
 			return errors.New("credential broker provider unavailable")
@@ -144,10 +163,10 @@ func (f *Firecracker) bootstrapRestoredGuestLegacy(ctx context.Context, sw *Work
 		if err := sw.syncBrokerCA(ctx, i, i.AccessToken, broker.CAPEM, broker.EnvVars); err != nil {
 			return err
 		}
-	} else if fork && (f.broker != nil || snap.Egress.HasBroker()) {
+	} else if f.clearRestoredBroker(snap, opts) {
 		if err := sw.syncBrokerCA(ctx, i, i.AccessToken, "", nil); err != nil {
 			return err
 		}
 	}
-	return sw.Unfreeze(ctx, i)
+	return nil
 }

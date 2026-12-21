@@ -105,7 +105,7 @@ func writeStepError(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrRewindVolumesAttached):
 		writeStepJSON(w, http.StatusConflict, map[string]string{"error": "rewind_volumes_attached"})
 		return
-	case errors.Is(err, ErrStepExists), errors.Is(err, ErrRewindInProgress):
+	case errors.Is(err, ErrStepExists), errors.Is(err, ErrRewindInProgress), errors.Is(err, errRewindNetworkMismatch):
 		status = http.StatusConflict
 	}
 	// Never send a native error, private artifact metadata or credentials.

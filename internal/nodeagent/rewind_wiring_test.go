@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/volumes"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
@@ -278,6 +280,105 @@ func (e *nativeStepEngine) RestoreStepInPlace(ctx context.Context, i core.Instan
 	}
 	e.restored = snap.ID
 	return e.ProveSnapshot(ctx, snap)
+}
+
+func TestAgentRewindRejectsChangedNetworkBeforeReplacement(t *testing.T) {
+	ctx := t.Context()
+	h, _ := autoPauseHarness(t, 12000, 12003)
+	e := &struct {
+		*nativeStepEngine
+		rulesPolicy
+		networkUpdateEngine
+	}{&nativeStepEngine{stateEngine: h.engine}, rulesPolicy{}, &updateNetworkTestEngine{domainLifecycleEngine: &domainLifecycleEngine{}, genByID: make(map[string]uint32)}}
+	s := startRemoteSuspensionHarness(t, h, e, true)
+	a := h.agent
+	a.egressDNS.listen = loopbackDNSListen
+	a.egressBroker.listen = loopbackBrokerListen
+	q := rulesRequest(h)
+	q.AutoPause = false
+	i, err := s.Create(ctx, q)
+	mustOK(t, err)
+	id := rewindIdentity(i)
+	withBroker := rewindTestCapture(t, a.rewind, id, "broker")
+	encoded, err := json.Marshal(withBroker.Artifact)
+	mustOK(t, err)
+	if strings.Contains(string(encoded), rulesSecret) {
+		t.Fatal("step persisted a dynamic credential")
+	}
+
+	reject := func(step string, current core.Instance) {
+		t.Helper()
+		a.mu.Lock()
+		stream, finish, err := a.registerDataStreamLocked(ctx, current)
+		a.mu.Unlock()
+		mustOK(t, err)
+		defer finish()
+		r := httptest.NewRequest(http.MethodPost, "/v1/sandboxes/"+i.ID+"/rewind", strings.NewReader(`{"step":"`+step+`"}`))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		a.Handler().ServeHTTP(w, r)
+		live, phase, err := a.journal.instance(i.ID)
+		mustOK(t, err)
+		generation, err := a.rewind.Generation(i.ID)
+		mustOK(t, err)
+		if w.Code != http.StatusConflict || phase != "ready" || live.Egress.Digest != current.Egress.Digest ||
+			e.restored != "" || generation != 0 || stream.Err() != nil {
+			t.Fatalf("rejected rewind: HTTP %d, phase=%s restored=%q generation=%d stream=%v", w.Code, phase, e.restored, generation, stream.Err())
+		}
+	}
+
+	// Removing only the dynamic hosts keeps the base policy, but changes
+	// the broker grant that a same-ID rewind must match exactly.
+	plain, err := a.UpdateNetwork(ctx, UpdateNetworkRequest{ID: i.ID, OperationID: "clear", Egress: q.Egress})
+	mustOK(t, err)
+	if !i.Egress.HasBroker() || plain.Egress.HasBroker() || !egress.SameBasePolicy(i.Egress, plain.Egress) || i.Egress.Digest == plain.Egress.Digest {
+		t.Fatal("expected only the broker projection to change")
+	}
+	reject(withBroker.Name, plain)
+	withoutBroker := rewindTestCapture(t, a.rewind, id, "plain")
+	denied, err := a.UpdateNetwork(ctx, UpdateNetworkRequest{ID: i.ID, OperationID: "deny"})
+	mustOK(t, err)
+	if egress.SameBasePolicy(plain.Egress, denied.Egress) {
+		t.Fatal("expected a different base policy")
+	}
+	reject(withoutBroker.Name, denied)
+
+	// Rotated secret bytes are not part of the policy. Reinstating the exact
+	// host grant permits the original step with the current broker session.
+	rotated, err := a.UpdateNetwork(ctx, UpdateNetworkRequest{ID: i.ID, OperationID: "rotate", Egress: q.Egress,
+		DynamicCredentials: []egressbroker.DynamicRoute{{Host: "api.example.com", Headers: map[string][]byte{"X-Api-Key": []byte("rotated-fixture")}}}})
+	mustOK(t, err)
+	result, err := a.rewind.Rewind(ctx, RewindRequest{Identity: id, Step: withBroker.Name})
+	mustOK(t, err)
+	if rotated.Egress.Digest != i.Egress.Digest || result.Generation != 1 || e.restored != withBroker.Artifact.Meta["snapshotID"] {
+		t.Fatal("matching captured policy did not restore the original step")
+	}
+	checkRulesSession(t, a, i.ID, "rotated-fixture")
+	mustOK(t, s.Remove(ctx, i.ID))
+}
+
+func TestAgentRewindOnlyFallsBackForMissingEgressMetadata(t *testing.T) {
+	ctx := t.Context()
+	h, _ := autoPauseHarness(t, 12000, 12003)
+	e := &nativeStepEngine{stateEngine: h.engine}
+	s := startRemoteSuspensionHarness(t, h, e, true)
+	i, err := s.Create(ctx, h.request())
+	mustOK(t, err)
+	id := rewindIdentity(i)
+	step := rewindTestCapture(t, h.agent.rewind, id, "old")
+	backend := agentRewindBackend{h.agent}
+	// A malformed recorded policy must never select the legacy fallback.
+	step.Artifact.Meta["egress"] = `{}`
+	if _, err = backend.RestoreInPlace(ctx, id, step.Artifact); !errors.Is(err, ErrRewindIdentityMismatch) || e.restored != "" {
+		t.Fatalf("invalid recorded policy: restored=%q err=%v", e.restored, err)
+	}
+	delete(step.Artifact.Meta, "egress")
+	_, err = backend.RestoreInPlace(ctx, id, step.Artifact)
+	mustOK(t, err)
+	if e.restored != e.captured {
+		t.Fatal("legacy step without recorded egress was not restored")
+	}
+	mustOK(t, s.Remove(ctx, i.ID))
 }
 
 func TestRewindStepConflicts(t *testing.T) {

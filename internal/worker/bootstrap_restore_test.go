@@ -17,6 +17,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/envd"
 )
 
@@ -24,6 +25,8 @@ func frozenRestoreGuest(t *testing.T, token string, fork bool) *handshakeGuest {
 	t.Helper()
 	g := newHandshakeGuest(t)
 	g.cfg.CgroupRoot = filepath.Join(g.cfg.NetworkRootDir, "cgroups")
+	g.cfg.BrokerCADir = filepath.Join(g.cfg.NetworkRootDir, "run/broker")
+	g.cfg.SystemCABundlePath = filepath.Join(g.cfg.NetworkRootDir, "etc/system-ca.pem")
 	g.cfg.RuntimeSync = func(timestamp int64, seed []byte, rotate bool) error {
 		frozen, err := os.ReadFile(filepath.Join(g.cfg.CgroupRoot, "user/cgroup.freeze"))
 		if err != nil || string(frozen) != "1" || timestamp <= 0 || len(seed) != 32 || rotate != fork {
@@ -181,6 +184,71 @@ func TestFCRestoreContinuationThawBoundary(t *testing.T) {
 	}
 }
 
+func TestFCStepRewindClearsStaleBrokerBeforeThaw(t *testing.T) {
+	for _, protocol := range []string{"restore-v1", "legacy"} {
+		t.Run(protocol, func(t *testing.T) {
+			f, _, i, snap, _ := fcRewindFixture(t, false)
+			f.SetBrokerProvider(restoreTestBroker{t: t})
+			g := frozenRestoreGuest(t, i.AccessToken, false)
+			ca := filepath.Join(g.cfg.BrokerCADir, "ca.pem")
+			var calls []string
+			f.w.client.Transport = suspensionTransport(func(r *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				switch r.URL.Path {
+				case "/bootstrap/restore-v1", "/broker/ca":
+					calls = append(calls, r.URL.Path)
+					if protocol == "legacy" && r.URL.Path == "/bootstrap/restore-v1" {
+						rec.WriteHeader(http.StatusNotFound)
+						break
+					}
+					if got := string(fcBytes(t, filepath.Join(g.cfg.CgroupRoot, "user/cgroup.freeze"))); got != "1" {
+						t.Fatal("broker cleanup attempted after thaw")
+					}
+					g.active.Load().Handler().ServeHTTP(rec, r)
+				case "/unfreeze":
+					calls = append(calls, r.URL.Path)
+					if _, err := os.Stat(ca); !os.IsNotExist(err) {
+						t.Fatal("legacy thaw dispatched with stale broker CA")
+					}
+					g.ServeHTTP(rec, r)
+				default:
+					g.ServeHTTP(rec, r)
+				}
+				return rec.Result(), nil
+			})
+			stale, err := egressbroker.GenerateEphemeralCA(i.ID)
+			fcMust(t, err)
+			defer stale.Close()
+			fcMust(t, os.WriteFile(g.cfg.SystemCABundlePath, stale.CertPEM(), 0644))
+			placeholder := "cg_ph_" + strings.Repeat("a", 24)
+			fcMust(t, f.w.syncBrokerCA(t.Context(), i, i.AccessToken, stale.CertPEMString(), map[string]string{"API_KEY": placeholder}))
+			checkEnv := func(want bool) {
+				t.Helper()
+				res, err := f.w.expectResponse(t.Context(), i, http.MethodGet, "/envs", i.AccessToken, nil, http.StatusOK)
+				fcMust(t, err)
+				if strings.Contains(string(res.body), placeholder) != want {
+					t.Fatalf("expected broker placeholder present=%t", want)
+				}
+			}
+			checkEnv(true)
+			calls = nil
+			fcMust(t, f.RestoreStepInPlace(t.Context(), i, core.Storage{}, snap))
+			checkEnv(false)
+			want := []string{"/bootstrap/restore-v1"}
+			if protocol == "legacy" {
+				want = append(want, "/broker/ca", "/unfreeze")
+			}
+			if _, err := os.Stat(ca); !os.IsNotExist(err) || !slices.Equal(calls, want) {
+				t.Fatalf("stale broker CA after rewind: stat=%v calls=%v", err, calls)
+			}
+			if got := string(fcBytes(t, filepath.Join(g.cfg.CgroupRoot, "user/cgroup.freeze"))); got != "0" {
+				t.Fatal("rewound guest did not thaw")
+			}
+			fcMust(t, f.Remove(t.Context(), i))
+		})
+	}
+}
+
 func TestBootstrapRestoredGuestLiveEnvd(t *testing.T) {
 	for _, tc := range []struct {
 		name                 string
@@ -246,18 +314,20 @@ func TestBootstrapRestoredGuestLiveEnvd(t *testing.T) {
 			i.EnvVars = map[string]string{"CELLGLEN_ROLLOUT_SEED": "51", "CELLGLEN_FIXED_CLOCK_UNIX": "1725000000"}
 			i.Egress = guestCapture(t, false, false, 1)
 			snap := core.Snapshot{AccessToken: handshakeToken}
-			var cont *suspensionWitness
 			if tc.fork {
 				i.AccessToken = strings.Repeat("b", 64)
 				snap.Egress.CredentialRoutes = []string{"stale"}
 				fcMust(t, os.Mkdir(g.cfg.BrokerCADir, 0700))
 				fcMust(t, os.WriteFile(filepath.Join(g.cfg.BrokerCADir, "ca.pem"), []byte("stale"), 0600))
 			} else {
-				cont = &suspensionWitness{}
 				snap.AccessToken = strings.Repeat("c", 64)
 			}
 			f := &Firecracker{w: w}
-			applied, version, err := f.bootstrapRestoredGuest(t.Context(), w, i, guestSlot(i.Egress, 2), snap, cont, false, true, tc.inline)
+			opts := restoreBootstrapOptions{fork: tc.fork, inlineNetwork: true}
+			if tc.inline {
+				opts.retainOnThaw = new(bool)
+			}
+			applied, version, err := f.bootstrapRestoredGuest(t.Context(), w, i, guestSlot(i.Egress, 2), &snap, opts)
 			fcMust(t, err)
 			if probes.Load() != 1 || posts.Load() != 1 {
 				t.Fatalf("probes=%d posts=%d", probes.Load(), posts.Load())
@@ -322,8 +392,9 @@ func TestRestoreBootstrapAcknowledgementAndRedirects(t *testing.T) {
 				w.Header().Set("Location", "/redirected")
 				w.WriteHeader(tc.status)
 			})
-			applied, version, err := new(Firecracker).bootstrapRestoredGuest(t.Context(), w, i, fcNetwork{}, core.Snapshot{}, &suspensionWitness{}, true, true, true)
-			if calls.Load() != 1 || applied || version != "" || (err != nil) != tc.fail {
+			retain := false
+			applied, version, err := new(Firecracker).bootstrapRestoredGuest(t.Context(), w, i, fcNetwork{}, &core.Snapshot{}, restoreBootstrapOptions{rewind: true, retainOnThaw: &retain})
+			if calls.Load() != 1 || applied || version != "" || (err != nil) != tc.fail || retain != tc.fail {
 				t.Fatalf("requests=%d applied=%t version=%q err=%v", calls.Load(), applied, version, err)
 			}
 		})
@@ -365,7 +436,7 @@ func TestRestoreBootstrapBrokerAndHealthDowngrade(t *testing.T) {
 	}
 	i.Egress = egress.Captured{CredentialRoutes: []string{"openai"}}
 	f := &Firecracker{broker: restoreTestBroker{t: t}}
-	applied, _, err := f.bootstrapRestoredGuest(t.Context(), w, i, fcNetwork{}, core.Snapshot{}, &suspensionWitness{}, true, true, false)
+	applied, _, err := f.bootstrapRestoredGuest(t.Context(), w, i, fcNetwork{}, &core.Snapshot{}, restoreBootstrapOptions{})
 	if !applied || err != nil {
 		t.Fatalf("broker bootstrap: applied=%v error=%v", applied, err)
 	}
