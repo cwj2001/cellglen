@@ -30,14 +30,10 @@ func newGuestTransport(limit int) *guestTransport {
 	if limit == 0 {
 		limit = defaultMaxConcurrentGuestRequests
 	}
-	perSandbox := limit
-	if limit > 1 {
-		perSandbox = max(16, limit/2)
-	}
 	return &guestTransport{
 		Transport:       firecracker.NewSlotPeerHTTPTransport(),
 		limit:           int64(limit),
-		perSandbox:      perSandbox,
+		perSandbox:      min(limit, 16, max(4, limit/8)),
 		activeBySandbox: make(map[string]int),
 		sandboxes:       make(map[string]*http.Transport),
 	}

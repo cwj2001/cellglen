@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
@@ -311,6 +312,57 @@ func TestControllerDelayedRemoteInfoCannotUndoDrainOrUnknownPolicy(t *testing.T)
 	}
 }
 
+func TestObserveNodesSlowSiblingAndDirectoryChanges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d, nodes := capacityTestRouter(t, 2)
+		s := &Server{sandboxGateway: &sandboxGateway{router: d, cfg: Config{ClusterID: d.cluster, NodeLeaseSeconds: 3}}, observeDone: make(chan struct{})}
+		healthy := nodes[1].service.(*capacityTestService)
+		healthy.err = nil
+		started, stopped := make(chan struct{}), make(chan struct{})
+		nodes[0].service = &catalogInfoService{info: func(ctx context.Context) (nodeagent.NodeInfo, error) {
+			close(started)
+			<-ctx.Done()
+			close(stopped)
+			return nodeagent.NodeInfo{}, ctx.Err()
+		}}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go s.observeNodes(ctx)
+		<-started
+		time.Sleep(1400 * time.Millisecond)
+		synctest.Wait()
+		if healthy.calls.Load() < 2 {
+			t.Fatal("healthy owner waited for the hung owner's first Info")
+		}
+		d.mu.Lock()
+		d.removeRegisteredNode(nodes[0])
+		d.mu.Unlock()
+		synctest.Wait()
+		select {
+		case <-stopped:
+		default:
+			t.Fatal("removal did not cancel in-flight Info")
+		}
+		replacement := &capacityTestService{info: healthy.info}
+		n := &executionNode{config: nodes[1].config, info: healthy.info, service: replacement, registered: true}
+		if err := d.install(n); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if replacement.calls.Load() != 1 {
+			t.Fatal("new owner did not receive an immediate observation")
+		}
+		before := healthy.calls.Load()
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if healthy.calls.Load() != before || replacement.calls.Load() < 2 {
+			t.Fatal("observer did not follow the replacement owner")
+		}
+		cancel()
+		<-s.observeDone
+	})
+}
+
 func TestControllerRemoteObservationBoundsSlowOwnersWithoutOverlapOrRoutingLock(t *testing.T) {
 	const owners = 10
 	var armed atomic.Bool
@@ -352,10 +404,10 @@ func TestControllerRemoteObservationBoundsSlowOwnersWithoutOverlapOrRoutingLock(
 	}, owners, 1, func(cfg *Config) { cfg.NodeLeaseSeconds = 3 })
 	id := f.create(http.StatusCreated)["sandboxID"].(string)
 	armed.Store(true)
-	for range 8 {
+	for range owners {
 		awaitObserverEvent(t, entered)
 	}
-	// Existing ownership routing must remain usable while a full worker set is
+	// Existing ownership routing must remain usable while every owner is
 	// blocked on Info. The management request has its own short deadline.
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
@@ -372,9 +424,9 @@ func TestControllerRemoteObservationBoundsSlowOwnersWithoutOverlapOrRoutingLock(
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("existing route status=%d", response.StatusCode)
 	}
-	// Exercise multiple lease ticks and complete sweeps, not just startup fanout.
+	// Exercise multiple lease ticks, not just startup fanout.
 	time.Sleep(6 * time.Second)
-	if maximum.Load() > 8 || overlap.Load() {
+	if maximum.Load() > owners || overlap.Load() {
 		t.Fatalf("unbounded or overlapping Info: maximum=%d overlap=%v", maximum.Load(), overlap.Load())
 	}
 	for index := range owners {

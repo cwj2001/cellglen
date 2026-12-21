@@ -180,7 +180,6 @@ func (s *Server) decideAndApplyNodePolicy(w http.ResponseWriter, r *http.Request
 				target.node.placement.info = nil
 				target.node.policyUnknown = true
 				target.node.draining = true
-				s.router.updatePlacementIndexes(target.node)
 				s.router.updateEligible(target.node)
 			}
 			s.router.mu.Unlock()
@@ -231,7 +230,6 @@ func (s *Server) decideAndApplyNodePolicy(w http.ResponseWriter, r *http.Request
 		n.policyPoolIdentity, n.policyNativeHomeIdentity = action.PoolIdentity, action.NativeHomeIdentity
 		n.policyUnknown = false
 		n.policyVersion, n.draining, n.maxSnapshots = policy.Version, policy.Draining, policy.MaxSnapshots
-		s.router.updatePlacementIndexes(n)
 		s.router.updateEligible(n)
 		// Delivery still requires actual observed owner/custody/profile proof.
 		// Never populate observed NodeInfo from the expected PG pins.

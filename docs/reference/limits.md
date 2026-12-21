@@ -23,7 +23,7 @@ CellGlen targets Linux `x86_64` execution nodes with `/dev/kvm`. See [SDK compat
 ## Not in v0.4
 
 - **Platforms:** Linux `x86_64` with `/dev/kvm` only. macOS, Windows, and ARM64 execution nodes are not supported.
-- **Host reboots (`runtimeCPU`):** Default provisioning (`cellglen init` and `cellglen cluster node-bundle`) enables `runtimeCPU`. Its persisted boot identity supports automatic state recovery across same-boot daemon restarts, not across host reboots — publish checkpoints before planned reboots (see [restore limits](../operations/backup-and-recovery.md#restore-node-metadata)).
+- **Host reboots (`runtimeCPU`):** Default provisioning (`cellglen init` and `cellglen cluster node-bundle`) enables `runtimeCPU`. Only fully drained nodes can reopen their CPU ledger across boots. Publish checkpoints before planned reboots (see [restore limits](../operations/backup-and-recovery.md#restore-node-metadata)).
 - **Filesystems:** Disk quota enrollment (`nodeResources.disk`) supports XFS, ext4, and tmpfs, not btrfs. Reflink support speeds up template copies independently of disk quotas.
 - **Storage:** Live volume attach/detach is planned; volumes attach at create time, and step capture and rewind are refused (`409`) while writable volumes are attached.
 - **Failover and fleet operations:** Dead-node relocation is opt-in (`NodeFailoverController`) and requires published checkpoints. Mixed-version rolling upgrades are not supported (see [rolling upgrades](#rolling-upgrades-and-strict-json)).

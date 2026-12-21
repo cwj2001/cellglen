@@ -76,6 +76,40 @@ func (ca *testCA) identity(t *testing.T, cn string, hosts ...string) TLSFiles {
 	return files
 }
 
+func TestAgentHTTPShutdownDrainsActiveRequest(t *testing.T) {
+	started, draining := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		select {
+		case <-draining:
+			io.WriteString(w, "finished")
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+	server.Config.RegisterOnShutdown(func() { close(draining) })
+	done := make(chan string, 1)
+	go func() {
+		resp, err := server.Client().Get(server.URL)
+		if err != nil {
+			done <- err.Error()
+			return
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		done <- string(body)
+	}()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatal(err)
+	}
+	shutdownAgentHTTP(server.Config)
+	if got := <-done; got != "finished" {
+		t.Fatalf("in-flight request interrupted: %q", got)
+	}
+}
+
 func TestInternalHTTPIdlePools(t *testing.T) {
 	identity := newCA(t).identity(t, "node-a")
 	a := &Agent{cfg: Config{ID: "node-a", TLS: identity}}

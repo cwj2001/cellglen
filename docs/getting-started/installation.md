@@ -51,7 +51,7 @@ sudo bash cellglen-v0.3.0-linux-amd64/scripts/install.sh --prefix /usr/local
 
 > [!IMPORTANT]
 > - **`/etc/sudo.conf`**: `cellglen up` sets `Set probe_interfaces false` in `/etc/sudo.conf`. If your host relies on IP-based sudoers rules, use the manual setup below with `host setup --skip-sudoers`.
-> - **Same-boot recovery**: Default setup enables `runtimeCPU` (automatic ledger reopening works across same-boot restarts, not host reboots — see [restore limits](../operations/backup-and-recovery.md#restore-node-metadata)).
+> - **Host reboots**: Default setup enables `runtimeCPU`. Fully drain the node before rebooting — see [restore limits](../operations/backup-and-recovery.md#restore-node-metadata).
 
 Create the dedicated service account and allow jailed Firecracker UIDs to open `/dev/kvm` (required on default `0660 root:kvm` hosts):
 

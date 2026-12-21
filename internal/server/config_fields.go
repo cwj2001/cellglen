@@ -80,9 +80,6 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	if cfg.PlacementProfile != "" && cfg.PlacementProfile != "capacity-v1" {
 		return cfg, errors.New("placementProfile must be empty or capacity-v1")
 	}
-	if cfg.PlacementProfile == "capacity-v1" && len(cfg.Nodes) > nodeagent.PlacementMaxNodes {
-		return cfg, errors.New("capacity-v1 supports at most 64 execution nodes")
-	}
 	if cfg.AutoPauseRetentionSeconds < 0 {
 		return cfg, errors.New("autoPauseRetentionSeconds must not be negative")
 	}

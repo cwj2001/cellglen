@@ -15,7 +15,6 @@ import (
 
 const (
 	PlacementVersion            = 1
-	PlacementMaxNodes           = 64
 	PlacementMaxCatalogEntries  = 32
 	PlacementMaxStorageBindings = 64
 	PlacementMaxHTTPPorts       = 16

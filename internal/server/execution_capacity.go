@@ -13,22 +13,6 @@ import (
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
-// These are derived, bounded views of the configured owner directory, not a new
-// authority. Removal from a fit view never removes an owner from recovery.
-type placementView struct {
-	next uint64
-	mask uint64
-}
-
-func (v *placementView) set(n *executionNode, present bool) {
-	bit := uint64(1) << n.placementOrdinal
-	if present {
-		v.mask |= bit
-	} else {
-		v.mask &^= bit
-	}
-}
-
 type placementObservation struct {
 	info             *nodeagent.PlacementInfo
 	epoch            string
@@ -50,53 +34,12 @@ type capacityRequest struct {
 	storage     placementStorage
 	sampled     bool
 	refreshed   bool
-	ownerMask   uint64
 	nodes       [placementCandidates]*executionNode
 	count       int
 	tried       [placementCandidates]*executionNode
 	triedCount  int
 }
 
-func (d *executionRouter) removePlacementIndexes(n *executionNode) {
-	d.placementDefault.set(n, false)
-	d.placementRecovery.set(n, false)
-	for id, view := range d.placementTemplates {
-		view.set(n, false)
-		if view.mask == 0 {
-			delete(d.placementTemplates, id)
-		}
-	}
-}
-
-func (d *executionRouter) updatePlacementIndexes(n *executionNode) {
-	if d.placementProfile != "capacity-v1" {
-		return
-	}
-	healthy := conditionsAllowScheduling(n)
-	policyEligible := healthy && !n.draining && !n.policyUnknown && n.policyCustodyMatches(&n.info) && n.info.PolicyVersion == n.policyVersion
-	d.placementRecovery.set(n, healthy)
-	d.placementDefault.set(n, n.config.TemplateID != "" && policyEligible)
-	for id, view := range d.placementTemplates {
-		view.set(n, false)
-		if view.mask == 0 {
-			delete(d.placementTemplates, id)
-		}
-	}
-	if !policyEligible {
-		return
-	}
-	if d.placementTemplates == nil {
-		d.placementTemplates = make(map[string]*placementView)
-	}
-	for _, entry := range n.templates() {
-		view := d.placementTemplates[entry.TemplateID]
-		if view == nil {
-			view = &placementView{}
-			d.placementTemplates[entry.TemplateID] = view
-		}
-		view.set(n, true)
-	}
-}
 func (d *executionRouter) beginObservation(n *executionNode) (nodeObservationState, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -111,7 +54,6 @@ func (d *executionRouter) observationFailed(n *executionNode, start nodeObservat
 	defer d.mu.Unlock()
 	if d.byID[n.config.ID] == n && n.observationGeneration == start.generation {
 		n.placement.info = nil
-		d.updatePlacementIndexes(n)
 	}
 }
 
@@ -158,80 +100,54 @@ func (d *executionRouter) acceptPlacement(n *executionNode, info nodeagent.NodeI
 	n.placement.resourceDeadline = finished.Add(remaining)
 }
 
-// The finite profile assigns one stable bit to each configured owner. Draws
-// operate on set differences so repeated directory entries never consume
-// another opportunity in the bounded configured-owner sample.
-func (d *executionRouter) drawCapacity(r *capacityRequest, view *placementView, mask uint64, limit int) {
-	mask &^= r.ownerMask
-	for mask != 0 && limit > 0 && r.count < placementCandidates {
-		draw := mask
-		if r.labels != nil {
-			// Filter before the four-owner bound. Rotate ties within the
-			// highest remaining preference tier, including during recovery.
-			draw = 0
-			best := -1
-			for left := mask; left != 0; left &= left - 1 {
-				i := bits.TrailingZeros64(left)
-				score, ok := r.labels[d.placementOwners[i]]
-				if !ok || score < best {
-					continue
-				}
-				if score > best {
-					best, draw = score, 0
-				}
-				draw |= 1 << i
-			}
-			if draw == 0 {
-				return
-			}
-		}
-		offset := int(view.next & 63)
-		ordinal := (bits.TrailingZeros64(bits.RotateLeft64(draw, -offset)) + offset) & 63
-		bit := uint64(1) << ordinal
-		view.next = uint64((ordinal + 1) & 63)
-		mask &^= bit
-		n := d.placementOwners[ordinal]
-		if !d.allowsScheduling(n, r.tolerations) {
-			continue
-		}
-		r.nodes[r.count] = n
-		r.count++
-		r.ownerMask |= bit
-		limit--
-	}
-}
+// Bound scoring and retries, not the search for a fit. Only when no fresh
+// owner fits do we draw a separate, bounded sample for a demand refresh.
 func (d *executionRouter) sampleCapacity(r *capacityRequest) {
 	if r.sampled {
 		return
 	}
 	r.sampled = true
-	if r.templateID != "" {
-		if view := d.placementTemplates[r.templateID]; view != nil && view.mask != 0 {
-			d.drawCapacity(r, view, view.mask, placementCandidates)
-		}
-		if r.count < placementCandidates {
-			recoveryMask := uint64(0)
-			for mask := d.placementRecovery.mask; mask != 0; {
-				ordinal := bits.TrailingZeros64(mask)
-				bit := uint64(1) << ordinal
-				mask &^= bit
-				n := d.placementOwners[ordinal]
-				if n == nil {
+	now := time.Now()
+	for pass := 0; pass < 2 && r.count == 0; pass++ {
+		for i := range d.placementOwners {
+			n := d.placementOwners[(d.placementNext+i)%len(d.placementOwners)]
+			if pass == 0 {
+				if _, ok := d.capacityDemand(n, r, now); !ok {
 					continue
 				}
-				if !n.capabilityObserved {
-					recoveryMask |= bit
-				} else if _, ok := n.templateFor(r.templateID); ok {
-					recoveryMask |= bit
+			} else {
+				if n.draining || n.policyUnknown || !r.labels.allows(n) || !d.allowsScheduling(n, r.tolerations) {
+					continue
+				}
+				if r.templateID != "" && n.capabilityObserved {
+					if _, ok := n.templateFor(r.templateID); !ok {
+						continue
+					}
 				}
 			}
-			d.drawCapacity(r, &d.placementRecovery, recoveryMask, placementCandidates-r.count)
+			// Keep the top four label preferences, rotating equal scores.
+			pos := r.count
+			if r.labels != nil {
+				for pos > 0 && r.labels[n] > r.labels[r.nodes[pos-1]] {
+					pos--
+				}
+			}
+			if pos == placementCandidates {
+				continue
+			}
+			r.count = min(r.count+1, placementCandidates)
+			copy(r.nodes[pos+1:r.count], r.nodes[pos:r.count-1])
+			r.nodes[pos] = n
+			if r.count == placementCandidates && r.labels == nil {
+				break
+			}
 		}
-		return
 	}
-	d.drawCapacity(r, &d.placementDefault, d.placementDefault.mask, placementCandidates)
-	d.drawCapacity(r, &d.placementRecovery, d.placementRecovery.mask, placementCandidates-r.count)
+	if r.count > 0 {
+		d.placementNext = r.nodes[r.count-1].placementOrdinal + 1
+	}
 }
+
 func pressureBasisPoints(used, total int64) uint64 {
 	if total <= 0 || used < 0 {
 		return ^uint64(0)
@@ -286,33 +202,32 @@ func (r capacityRank) rankPressure() uint64 {
 	return max(r.pressure, r.effectivePressure)
 }
 
-func (d *executionRouter) rankCapacity(n *executionNode, r *capacityRequest, now time.Time) (capacityRank, bool) {
+func (d *executionRouter) capacityDemand(n *executionNode, r *capacityRequest, now time.Time) (selectionDemand, bool) {
 	if d.byID[n.config.ID] != n || n.draining || n.policyUnknown || !n.policyCustodyMatches(&n.info) || n.info.PolicyVersion != n.policyVersion || n.seen.IsZero() || now.Sub(n.seen) >= d.lease || slices.Contains(r.tried[:r.triedCount], n) {
-		return capacityRank{}, false
+		return selectionDemand{}, false
 	}
-	// A refresh can change the owner's conditions or taints after sampling.
-	if !d.allowsScheduling(n, r.tolerations) {
-		return capacityRank{}, false
+	if !r.labels.allows(n) || !d.allowsScheduling(n, r.tolerations) {
+		return selectionDemand{}, false
 	}
 	p := n.placement.info
 	if p == nil || !now.Before(n.placement.resourceDeadline) || !now.Before(n.placement.envelopeDeadline) || p.CreateGate == nil || p.CreateGate.State != "open" || p.CreateGate.AvailableSlots == nil || *p.CreateGate.AvailableSlots <= 0 || p.CreateGate.PolicyVersion == nil || *p.CreateGate.PolicyVersion != n.policyVersion {
-		return capacityRank{}, false
+		return selectionDemand{}, false
 	}
 	profile := r.profile
 	if r.templateID != "" {
 		if n.info.TemplateCatalog != nil && (p.Catalog == nil || p.Catalog.Availability != "available") {
-			return capacityRank{}, false
+			return selectionDemand{}, false
 		}
 		tpl, ok := n.templateFor(r.templateID)
 		if !ok || !tpl.Ready {
-			return capacityRank{}, false
+			return selectionDemand{}, false
 		}
 		profile = tpl.Profile
 	} else if n.config.TemplateID == "" || profile != d.defaultProfile {
-		return capacityRank{}, false
+		return selectionDemand{}, false
 	}
 	if profile.CPUCount < 1 || profile.CPUCount > 255 || profile.MemoryMB < 128 || int64(profile.MemoryMB) > ((1<<63-1)>>20) || profile.DiskSizeMB < 1 {
-		return capacityRank{}, false
+		return selectionDemand{}, false
 	}
 	v := p.Capacity.Values
 	cpu := int64(profile.CPUCount) * v.StartupCPUMilliPerVCPU
@@ -322,19 +237,30 @@ func (d *executionRouter) rankCapacity(n *executionNode, r *capacityRequest, now
 		cpuAccepting = cpu <= *v.CapacityCPUMilli && *v.Waiting < int64(*v.StartupOverflowMaxQueued)
 	}
 	if !cpuAccepting || ram > *v.AvailableMemoryBytes {
-		return capacityRank{}, false
+		return selectionDemand{}, false
 	}
 	var diskBytes, inodes int64
 	if dk := v.Disk; dk != nil {
 		diskBytes = worker.SandboxDiskDemand(profile.DiskSizeMB)
 		inodes = *dk.PerSandboxHostInodes
 		if diskBytes <= 0 || diskBytes > *dk.MaxSandboxDiskBytes || diskBytes > *dk.AvailableBytes || inodes > *dk.AvailableInodes {
-			return capacityRank{}, false
+			return selectionDemand{}, false
 		}
 	}
 	if p.Storage == nil || (r.storage.Mode == "none" && !p.Storage.None) || (r.storage.Mode != "none" && (!p.Storage.Complete || !slices.Contains(p.Storage.Bindings, r.storage.BindingID))) {
+		return selectionDemand{}, false
+	}
+	return selectionDemand{cpuMilli: cpu, memoryBytes: ram, diskBytes: diskBytes, inodes: inodes}, true
+}
+
+func (d *executionRouter) rankCapacity(n *executionNode, r *capacityRequest, now time.Time) (capacityRank, bool) {
+	// Recheck the sampled owner after a refresh or a previous attempt.
+	demand, ok := d.capacityDemand(n, r, now)
+	if !ok {
 		return capacityRank{}, false
 	}
+	v := n.placement.info.Capacity.Values
+	cpu, ram, diskBytes, inodes := demand.cpuMilli, demand.memoryBytes, demand.diskBytes, demand.inodes
 	pressure := max(pressureBasisPoints(*v.CapacityCPUMilli-*v.AvailableCPUMilli, *v.CapacityCPUMilli), pressureBasisPoints(*v.MemoryPoolBytes-*v.AvailableMemoryBytes, *v.MemoryPoolBytes))
 	if dk := v.Disk; dk != nil {
 		pressure = max(pressure,
@@ -376,7 +302,7 @@ func (d *executionRouter) rankCapacity(n *executionNode, r *capacityRequest, now
 	}
 	return capacityRank{
 		node:                  n,
-		demand:                selectionDemand{cpuMilli: cpu, memoryBytes: ram, diskBytes: diskBytes, inodes: inodes},
+		demand:                demand,
 		pressure:              pressure,
 		effectivePressure:     d.nodePressure(n, effectivePressure, now),
 		labelPreference:       r.labels[n],

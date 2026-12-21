@@ -119,7 +119,7 @@ func TestWriteAPISheddingRED(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			s.writeGuard = guard
+			s.metadataGuard = guard
 			release, err := guard.Acquire(t.Context())
 			if err != nil {
 				t.Fatal(err)

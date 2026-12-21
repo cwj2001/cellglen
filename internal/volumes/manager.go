@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"log/slog"
 	"os"
 	"time"
 )
@@ -155,6 +156,23 @@ func (m *Manager) ReattachOnResume(ctx context.Context, spec ReattachSpec) (Volu
 
 func (m *Manager) Detach(ctx context.Context, id, sandbox string, token uint64) (Volume, error) {
 	return m.store.DetachVolume(ctx, id, sandbox, token, m.now())
+}
+
+// RunLeaseCleanup sweeps an owned catalog until shutdown. The store rechecks
+// expiry under the same locks used by renewals and suspend transitions.
+func (m *Manager) RunLeaseCleanup(ctx context.Context) {
+	tick := time.NewTicker(time.Minute)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			if _, err := m.ForceEvictExpired(ctx); err != nil && ctx.Err() == nil {
+				slog.Warn("volume lease cleanup failed", "error", err)
+			}
+		}
+	}
 }
 
 func (m *Manager) ForceEvictExpired(ctx context.Context) ([]EvictedAttachment, error) {

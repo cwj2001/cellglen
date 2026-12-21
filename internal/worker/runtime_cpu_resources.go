@@ -18,8 +18,8 @@ import (
 
 // RuntimeCPUConfig is an explicit per-run ceiling under a preexisting exclusively
 // delegated cgroup-v2 domain. No quota, period, weight or controller is defaulted.
-// Enrollment is permanent: changing these fields or the original root receipt
-// requires a different drained authority, not reinterpretation of existing runs.
+// Enrollment is permanent. Only a fully drained authority may rebind its
+// kernel root receipt after a reboot.
 type RuntimeCPUConfig struct {
 	Root     string `json:"root"`
 	QuotaUS  uint64 `json:"quotaUS"`
@@ -172,6 +172,8 @@ func (n *NodeResources) assignRuntimeCPUPool(pool int64) error {
 	return nil
 }
 
+var errRuntimeCPUPolicyMismatch = errors.New("runtimeCPU immutable policy, boot, root identity or parent limit differs; original custody retained")
+
 func (n *NodeResources) validateRuntimeCPUPolicy() error {
 	current, err := n.runtimeCPUAuthorityReceipt()
 	if err != nil || current != n.runtimeCPU.authority {
@@ -195,8 +197,24 @@ func (n *NodeResources) validateRuntimeCPUPolicy() error {
 		return err
 	}
 	p := n.cfg.RuntimeCPU
-	if version != 2 || root != expected || authority != n.runtimeCPU.authority || n.runtimeCPU.receipt.RootPath != p.Root || quota != p.QuotaUS || period != p.PeriodUS || weight != p.Weight {
-		return errors.New("runtimeCPU immutable policy, boot, root identity or parent limit differs; original custody retained")
+	if version != 2 || authority != n.runtimeCPU.authority || n.runtimeCPU.receipt.RootPath != p.Root || quota != p.QuotaUS || period != p.PeriodUS || weight != p.Weight {
+		return errRuntimeCPUPolicyMismatch
+	}
+	if root == expected {
+		return nil
+	}
+	// A reboot can change both boot ID and cgroup inode. Check custody and
+	// replace only the policy we just validated, in one SQLite transaction.
+	result, err := n.db.Exec(`UPDATE policy SET cpu_root_receipt=?
+		WHERE id=1 AND version=2 AND cpu_root_receipt=? AND cpu_authority_receipt=?
+		AND cpu_quota_us=? AND cpu_period_us=? AND cpu_weight=?
+		AND (SELECT COUNT(*) FROM resident)=0 AND (SELECT COUNT(*) FROM runtime_cpu_run)=0`,
+		expected, root, authority, quota, period, weight)
+	if err != nil {
+		return err
+	}
+	if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+		return errRuntimeCPUPolicyMismatch
 	}
 	return nil
 }

@@ -591,7 +591,6 @@ func TestGatewayMultiNodeTemplateAwarePlacementLocal(t *testing.T) {
 			router.mu.Lock()
 			nodeB.draining = true
 			router.updateEligible(nodeB)
-			router.updatePlacementIndexes(nodeB)
 			router.mu.Unlock()
 			gatewayRequestJSON(t, mux, http.MethodPost, "/v2/sandboxes", `{"templateID":"beta","storageMode":"none","envVars":{"PRIVATE":"retained"}}`, http.StatusServiceUnavailable)
 		})

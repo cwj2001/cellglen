@@ -224,7 +224,7 @@ func TestAgentForwardingCancellationAndCloseOutsideRun(t *testing.T) {
 				if termination == "cancel" {
 					cancel()
 				} else {
-					if h.agent.server != nil {
+					if h.agent.cancel != nil {
 						t.Fatal("fixture accidentally exercised Run shutdown")
 					}
 					done := make(chan error, 1)

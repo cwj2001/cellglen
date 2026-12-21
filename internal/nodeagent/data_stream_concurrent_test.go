@@ -140,6 +140,8 @@ func TestLocalDataStreamConcurrentRoundTrip(t *testing.T) {
 			defer guest.CloseClientConnections()
 			f := newStreamLifecycleFixture(t, guest.URL, 2*streams)
 			a := f.harness.agent
+			// Stress one timer group above the production per-sandbox cap.
+			a.guestTransport.perSandbox = streams
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			i := f.create(t, tc.seconds)

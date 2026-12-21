@@ -270,6 +270,43 @@ func TestWriteGuardExecuteAndElapsedLatency(t *testing.T) {
 	}
 }
 
+func TestWriteGuardIsolatesCreatesFromMetadata(t *testing.T) {
+	ca := newControllerCA(t)
+	cfg := registryControllerConfig(t, ca)
+	cfg.WriteGuard = &WriteGuardConfig{MaxConcurrentWrites: 1}
+	cfg.Volumes = &VolumesConfig{Enabled: true}
+	s, err := New(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	row, resources := registryAgent(t, ca)
+	f := serveRegistryController(t, s, resources)
+	registerExecutionNode(t, f, row)
+	pollDirectory(t, s, 1)
+	awaitRegisteredLease(t, f, row.NodeID)
+
+	release, err := s.writeGuard.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.request(f.public, "POST", "/v2/sandboxes", `{}`, nil, 503)
+	f.request(f.public, "POST", "/secrets", `{"name":"test-key","value":"fixture-value"}`, nil, 201)
+	release(0, nil)
+
+	release, err = s.metadataGuard.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release(0, nil)
+	for _, path := range []string{"/secrets", "/v3/templates", "/v2/volumes"} {
+		if got := f.request(f.public, "POST", path, `{}`, nil, 503); got["reason"] != "concurrency" {
+			t.Fatalf("%s not protected by metadata guard: %v", path, got)
+		}
+	}
+	f.create(201)
+}
+
 func TestWriteGuardHTTP(t *testing.T) {
 	for _, tc := range []struct {
 		reason WriteGuardShedReason

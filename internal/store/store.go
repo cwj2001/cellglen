@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/mattn/go-sqlite3"
 	"os"
@@ -21,6 +22,10 @@ var (
 )
 
 type Store struct {
+	// OnTemplateChange observes committed local transitions. Set before use.
+	// An empty status means the reservation was removed.
+	OnTemplateChange func(templatebuild.BuildRecord)
+
 	db         *sql.DB
 	owner      *os.File
 	controller string // stable identity of this exclusively locked data directory

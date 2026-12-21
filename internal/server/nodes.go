@@ -228,7 +228,6 @@ func (s *Server) configureExecution(ctx context.Context) error {
 		if available {
 			s.router.mu.Lock()
 			s.router.acceptPlacement(n, info, observationStart, observationFinished)
-			s.router.updatePlacementIndexes(n)
 			s.router.mu.Unlock()
 		}
 	}

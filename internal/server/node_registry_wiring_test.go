@@ -93,6 +93,22 @@ func pollDirectory(t *testing.T, s *Server, revision uint64) {
 	}
 }
 
+// A directory revision installs routes without waiting on any node's Info.
+func awaitRegisteredLease(t *testing.T, f *controllerHTTPFixture, id string) core.Node {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, n := range observerAdminNodes(t, f) {
+			if n.ID == id && n.LeaseFresh {
+				return n
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("registered owner %s did not authenticate", id)
+	return core.Node{}
+}
+
 func TestRegistryRefreshExecution(t *testing.T) {
 	ca := newControllerCA(t)
 	cfg := registryControllerConfig(t, ca)
@@ -146,7 +162,7 @@ func TestRegistryRefreshExecution(t *testing.T) {
 	if _, err := app.router.resolve(id); !errors.Is(err, nodeagent.ErrNotFound) || node.routeCtx.Err() == nil {
 		t.Fatal("replacement retained the old incarnation's route")
 	}
-	current := observerAdminNode(t, f)
+	current := awaitRegisteredLease(t, f, replacement.NodeID)
 	if current.Incarnation != replacement.Incarnation || current.Address != replacement.Address || !current.LeaseFresh {
 		t.Fatalf("replacement did not authenticate: %+v", current)
 	}
@@ -159,6 +175,7 @@ func TestRegistryRefreshExecution(t *testing.T) {
 	replacement.Identity, replacement.ExpectedRevision = replacement.NodeID, 4
 	registerExecutionNode(t, f, replacement)
 	pollDirectory(t, app, 5)
+	awaitRegisteredLease(t, f, replacement.NodeID)
 	if _, err := app.router.candidateFor(t.Context(), "test"); err != nil {
 		t.Fatal(err)
 	}
@@ -197,6 +214,7 @@ func TestRegistryTaintsRefresh(t *testing.T) {
 	row.Taints = []NodeTaint{{Key: "pool", Value: "gpu", Effect: TaintEffectNoSchedule}}
 	registerExecutionNode(t, f, row)
 	pollDirectory(t, app, 1)
+	awaitRegisteredLease(t, f, row.NodeID)
 	snapshot, ok := app.directory.Snapshot()
 	if !ok || !slices.Equal(snapshot.NodeTaints[row.NodeID], row.Taints) {
 		t.Fatalf("missing directory taints: %+v", snapshot.NodeTaints)
@@ -239,6 +257,7 @@ func TestRegistryPostgresServerRefreshAndStaticPrecedence(t *testing.T) {
 	f.request(base.nodeClients[0], "POST", "/internal/nodes/register", registryTestBody, nil, 403)
 	registerExecutionNode(t, f, registerNodeRequest{NodeID: "node-b", Identity: "node-b", Address: base.nodes[1].URL, Incarnation: base.heartbeats[1].Incarnation, Labels: map[string]string{"zone": "dynamic"}})
 	pollDirectory(t, b, 1)
+	awaitRegisteredLease(t, peer, "node-b")
 	if err := b.reconcilePoliciesOnce(t.Context()); err != nil {
 		t.Fatal(err)
 	}
