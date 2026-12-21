@@ -28,6 +28,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/phasetrace"
 	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
@@ -57,8 +58,10 @@ type sandboxGateway struct {
 	wakeGroup        singleflight.Group
 	wakeBaseCtx      context.Context
 	prewarms         prewarmTracker
-	writeGuard       *WriteGuard
+	writeGuard       controllerWriteGuard
 	idempotency      idempotencyStore
+	eventSink        *observability.AsyncEventSink
+	red              observability.REDMetrics
 
 	rewindTransportsMu     sync.Mutex
 	rewindTransports       map[string]*rewindNodeTransport
@@ -75,6 +78,8 @@ type Server struct {
 	failover          *NodeFailoverController
 	failoverDone      chan struct{}
 	failoverLeases    io.Closer
+	registryAPI       *NodeRegistryAPI
+	directory         *NodeDirectoryWatcher
 	handler           http.Handler
 	closeOnce         sync.Once
 	diagnosticSlots   chan struct{}
@@ -96,7 +101,7 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	}
 	s := &Server{sandboxGateway: &sandboxGateway{cfg: cfg, bindings: make(map[string]core.Storage, len(cfg.StorageBindings))}, observeDone: make(chan struct{})}
 	if cfg.WriteGuard != nil {
-		s.writeGuard, err = NewWriteGuard(*cfg.WriteGuard)
+		s.writeGuard, err = newControllerWriteGuard(*cfg.WriteGuard)
 		if err != nil {
 			return nil, fmt.Errorf("writeGuard: %w", err)
 		}
@@ -126,9 +131,13 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 			if s.failoverLeases != nil {
 				_ = s.failoverLeases.Close()
 			}
+			_ = s.closeEventSink()
 			_ = s.policy.Close()
 		}
 	}()
+	if s.eventSink, err = cfg.EventSink.open(); err != nil {
+		return nil, err
+	}
 	if cfg.NodeFailover != nil {
 		s.failover, err = s.newNodeFailover(ctx, *cfg.NodeFailover)
 		if err != nil {
@@ -155,6 +164,9 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	if s.volumes, err = openVolumes(ctx, &cfg); err == nil {
 		err = s.configureExecution(ctx)
 	}
+	if err == nil {
+		err = s.configureNodeRegistry(ctx)
+	}
 	if err == nil && cfg.TemplateBuild != nil && cfg.TemplateBuild.Enabled {
 		s.templateBuilds, err = templatebuild.NewManager(*cfg.TemplateBuild, s.policy.db, s.syncTemplateToCluster, s.removeTemplateFromCluster)
 	}
@@ -172,16 +184,20 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	s.handler = s.routes()
 	go s.observeNodes(loopCtx)
 	s.startPolicyReconciliation(loopCtx)
+	if s.directory != nil {
+		s.directory.Start(loopCtx)
+	}
 	s.startNodeFailover(loopCtx)
 	return s, nil
 }
 
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
-	create := s.writeAPI(s.withCreateIdempotency(s.create))
+	create := s.api(s.measure(observability.OpCreate, s.guardWrite(s.withCreateIdempotency(s.create))))
 	mux.HandleFunc("POST /v2/sandboxes", create)
 	mux.HandleFunc("POST /sandboxes", create)
-	mux.HandleFunc("POST /v1/create-intents", s.writeAPI(s.postCreateIntent))
+	s.registerBatchRoute(mux, create)
+	mux.HandleFunc("POST /v1/create-intents", s.api(s.measure(observability.OpCreate, s.guardWrite(s.postCreateIntent))))
 	mux.HandleFunc("GET /v1/create-intents/{descriptor}", s.api(s.getCreateIntent))
 	mux.HandleFunc("POST /v2/sandboxes/{id}/connect", s.api(s.connect))
 	mux.HandleFunc("POST /v2/sandboxes/{id}/prewarm", s.managementInput(s.prewarm))
@@ -189,7 +205,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /sandboxes/{id}", s.api(s.info))
 	mux.HandleFunc("GET /sandboxes/metrics", s.api(s.e2bBatchMetrics))
 	mux.HandleFunc("GET /sandboxes/{id}/metrics", s.api(s.e2bMetrics))
-	mux.HandleFunc("POST /sandboxes/{id}/pause", s.api(s.e2bPause))
+	mux.HandleFunc("POST /sandboxes/{id}/pause", s.api(s.measure(observability.OpHibernate, s.e2bPause)))
 	mux.HandleFunc("POST /sandboxes/{id}/snapshots", s.api(s.e2bCreateSnapshot))
 	mux.HandleFunc("POST /sandboxes/{id}/fork", s.api(s.e2bFork))
 	mux.HandleFunc("GET /snapshots", s.api(s.e2bListSnapshots))
@@ -203,15 +219,15 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /secrets/{secretID}", s.api(s.e2bGetSecret))
 	mux.HandleFunc("POST /secrets/{secretID}", s.writeAPI(s.e2bUpdateSecret))
 	mux.HandleFunc("DELETE /secrets/{secretID}", s.writeAPI(s.e2bDeleteSecret))
-	mux.HandleFunc("DELETE /sandboxes/{id}", s.api(s.kill))
+	mux.HandleFunc("DELETE /sandboxes/{id}", s.api(s.measure(observability.OpDelete, s.kill)))
 	mux.HandleFunc("GET /v2/sandboxes", s.api(s.list))
 	mux.HandleFunc("GET /v1/templates", s.api(s.templates))
 	mux.HandleFunc("POST /v1/sandboxes/{id}/snapshots", s.api(s.capture))
 	mux.HandleFunc("GET /v1/snapshots/{id}", s.api(s.snapshotInfo))
 	mux.HandleFunc("DELETE /v1/snapshots/{id}", s.api(s.deleteSnapshot))
-	mux.HandleFunc("POST /v1/snapshots/{id}/restore", s.api(s.restore))
-	mux.HandleFunc("POST /v1/sandboxes/{id}/suspend", s.api(s.suspend))
-	mux.HandleFunc("POST /v1/sandboxes/{id}/resume", s.api(s.resume))
+	mux.HandleFunc("POST /v1/snapshots/{id}/restore", s.api(s.measure(observability.OpRestore, s.restore)))
+	mux.HandleFunc("POST /v1/sandboxes/{id}/suspend", s.api(s.measure(observability.OpHibernate, s.suspend)))
+	mux.HandleFunc("POST /v1/sandboxes/{id}/resume", s.api(s.measure(observability.OpRestore, s.resume)))
 	s.registerCheckpointRoutes(mux)
 	s.registerRewindRoutes(mux)
 	s.registerVolumeRoutes(mux)
@@ -221,6 +237,9 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /readyz", s.readyz)
 	mux.HandleFunc("POST /internal/nodes/heartbeat", s.managementInput(s.heartbeat))
 	mux.HandleFunc("GET /internal/nodes", s.adminNodes)
+	if s.registryAPI != nil {
+		s.registryAPI.RegisterRoutes(mux)
+	}
 	mux.HandleFunc("GET /internal/nodes/{id}/sandboxes", s.adminNodeSandboxes)
 	mux.HandleFunc("GET /internal/nodes/{id}/policy", s.adminNodePolicy)
 	mux.HandleFunc("POST /internal/nodes/{id}/drain", s.managementInput(s.adminNodeState))
@@ -255,6 +274,10 @@ func (s *Server) Close() error {
 		if s.failoverLeases != nil {
 			err = s.failoverLeases.Close()
 		}
+		if s.directory != nil {
+			s.directory.Stop()
+		}
+		err = errors.Join(err, s.closeEventSink())
 		s.closeRewindTransports()
 		s.prewarms.close()
 		if s.templateBuilds != nil {
@@ -329,10 +352,14 @@ func (s *sandboxGateway) api(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *sandboxGateway) writeAPI(next http.HandlerFunc) http.HandlerFunc {
-	if s.writeGuard != nil {
-		next = s.writeGuard.WrapWriteHandler(next)
+	return s.api(s.guardWrite(next))
+}
+
+func (s *sandboxGateway) guardWrite(next http.HandlerFunc) http.HandlerFunc {
+	if s.writeGuard == nil {
+		return next
 	}
-	return s.api(next)
+	return s.writeGuard.wrapWriteHandler(next, func() { s.red.IncRejection(string(observability.RejectWriteGuard)) })
 }
 
 func newSecret(prefix string, n int) (string, error) {
@@ -361,6 +388,7 @@ type createRequest struct {
 	VolumeMounts     []volumeMount     `json:"volumeMounts,omitempty"`
 	Volumes          volumeAttachments `json:"volumes,omitempty"`
 	TCPPorts         []uint16          `json:"tcpPorts,omitempty"`
+	Tolerations      []Toleration      `json:"tolerations,omitempty"`
 	Metadata         map[string]string `json:"metadata"`
 	EnvVars          map[string]string `json:"envVars"`
 	Timeout          *int              `json:"timeout"`
@@ -473,13 +501,14 @@ func versionUnavailableMessage(instance core.Instance, operationKey string) stri
 	return message
 }
 
-func (s *sandboxGateway) writeDescriptor(w http.ResponseWriter, status int, instance core.Instance, details bool, operationKey string) {
+func (s *sandboxGateway) writeDescriptor(w http.ResponseWriter, status int, instance core.Instance, details bool, operationKey string) bool {
 	result, ok := s.descriptor(instance, details)
 	if !ok {
 		reject(w, http.StatusConflict, versionUnavailableMessage(instance, operationKey))
-		return
+		return false
 	}
 	writeJSON(w, status, result)
+	return true
 }
 func (s *sandboxGateway) creationError(w http.ResponseWriter, err error) {
 	s.operationError(w, err, "sandbox initialization failed")
@@ -490,6 +519,7 @@ func (s *sandboxGateway) operationError(w http.ResponseWriter, err error, messag
 	var execution *nodeagent.Error
 	switch {
 	case errors.Is(err, ErrNoMatchingLabelNode):
+		s.red.IncRejection(string(observability.RejectLabelMismatch))
 		reject(w, http.StatusServiceUnavailable, LabelPlacementRefusalReason)
 	case errors.As(err, &policy):
 		reject(w, policy.Status, policy.Message)
@@ -514,6 +544,9 @@ func (s *sandboxGateway) operationError(w http.ResponseWriter, err error, messag
 	case errors.As(err, &execution) && execution.Code == "remote_suspension_unsupported" && execution.AuthenticatedDisposition() && nodeagent.NotAccepted(err):
 		reject(w, http.StatusNotImplemented, "remote suspension is not supported")
 	case nodeagent.NotAccepted(err):
+		if errors.As(err, &execution) && (execution.Code == "node_capacity" || execution.Code == "snapshot_capacity") {
+			s.recordCapacityRejection()
+		}
 		reject(w, 503, message)
 	default:
 		// Replayable SDK POSTs can retry 502 too. Lifetime callers must use a
@@ -574,7 +607,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		if complete {
 			reject(w, 404, "template not found")
 		} else {
-			reject(w, 503, "no accepting execution node")
+			s.rejectCapacity(w, "no accepting execution node")
 		}
 		return
 	}
@@ -612,7 +645,10 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		s.creationError(w, err)
 		return
 	}
-	placement := capacityRequest{templateID: templateID, labels: labels, storage: placementStorage{Mode: storageMode, BindingID: bindingID}}
+	placement := capacityRequest{
+		templateID: templateID, labels: labels, tolerations: request.Tolerations, p2c: s.cfg.PlacementP2C,
+		storage: placementStorage{Mode: storageMode, BindingID: bindingID},
+	}
 	for attempt := range placementCandidates {
 		var node *executionNode
 		var complete func()
@@ -620,7 +656,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		if s.cfg.PlacementProfile == "capacity-v1" {
 			node, complete, err = s.router.capacityCandidate(r.Context(), &placement)
 		} else {
-			node, complete, err = s.router.selectCandidate(r.Context(), templateID, true, tried[:attempt], labels)
+			node, complete, err = s.router.selectCandidate(r.Context(), templateID, true, tried[:attempt], labels, request.Tolerations)
 		}
 		selection.End()
 		if err != nil {
@@ -662,7 +698,9 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 				s.reclaimOrphanedExecution(node, command.ID)
 				return
 			}
-			s.writeDescriptor(w, 201, instance, false, "create:"+command.OperationID)
+			if s.writeDescriptor(w, 201, instance, false, "create:"+command.OperationID) {
+				s.sandboxCreated(&instance)
+			}
 			return
 		}
 		if !nodeagent.NotAccepted(err) {
@@ -677,7 +715,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 	if lastErr != nil {
 		s.creationError(w, lastErr)
 	} else {
-		reject(w, 503, "no accepting execution node")
+		s.rejectCapacity(w, "no accepting execution node")
 	}
 }
 
@@ -731,6 +769,9 @@ func (s *sandboxGateway) kill(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.instanceError(w, err)
 		return
+	}
+	if s.eventSink != nil {
+		s.eventSink.Emit(observability.RuntimeEvent{Type: observability.EventSandboxDeleted, SandboxID: r.PathValue("id"), NodeID: node.config.ID})
 	}
 	w.WriteHeader(204)
 }
@@ -933,5 +974,5 @@ func Load(path string) (Config, error) {
 	if _, err = managementjson.Allowance(cfg.ManagementBodyTimeoutSeconds); err != nil {
 		return cfg, err
 	}
-	return cfg, validateConfiguredLabels(cfg)
+	return cfg, validateSchedulingConfig(cfg)
 }

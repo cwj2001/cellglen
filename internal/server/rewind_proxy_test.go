@@ -61,6 +61,13 @@ func TestRewindProxy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	foreign := inst
+	foreign.ID, err = core.NewExecutionID(info.RouteTag, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign.Owner.Incarnation = "previous"
+	svc.instances[foreign.ID] = foreign
 	step := fmt.Sprintf(`{"sandboxID":%q,"name":"build","sequence":3,"active":true,"createdAt":"2026-01-02T03:04:05Z","artifactRef":"ref-3","evictedSteps":["old"]}`, id)
 	list := fmt.Sprintf(`{"sandboxID":%q,"generation":4,"steps":[%s]}`, id, step)
 	ca := newControllerCA(t)
@@ -84,6 +91,11 @@ func TestRewindProxy(t *testing.T) {
 			}
 			w.WriteHeader(201)
 			io.WriteString(w, step)
+		case "POST /checkpoints/step/fork":
+			if r.Header.Get("Content-Type") != "application/json" {
+				t.Error("missing fork content type")
+			}
+			serveTestStepFork(t, w, id, b)
 		case "GET /checkpoints/steps":
 			if len(b) != 0 {
 				t.Error("unexpected list body")
@@ -143,7 +155,7 @@ func TestRewindProxy(t *testing.T) {
 		}
 		return string(data)
 	}
-	for _, route := range []struct{ method, suffix string }{{"POST", "/checkpoints/step"}, {"GET", "/checkpoints/steps"}, {"POST", "/rewind"}} {
+	for _, route := range []struct{ method, suffix string }{{"POST", "/checkpoints/step"}, {"GET", "/checkpoints/steps"}, {"POST", "/rewind"}, {"POST", "/checkpoints/step/fork"}} {
 		call("", route.method, id+route.suffix, "", 401)
 		call(key, route.method, "unknown"+route.suffix, "", 404)
 	}
@@ -162,6 +174,19 @@ func TestRewindProxy(t *testing.T) {
 	for name, status := range map[string]int{"bad": 400, "missing": 404, "outage": 503, "changed": 503} {
 		call(key, "POST", id+"/rewind", fmt.Sprintf(`{"step":%q}`, name), status)
 	}
+	// A valid route tag alone cannot authorize another incarnation's sandbox.
+	for op, extra := range map[string]string{"delete": "", "rewind": `,"step":"build"`} {
+		body := fmt.Sprintf(`{"items":[{"op":"rewind","sandboxID":%q,"step":"build"},{"op":%q,"sandboxID":%q%s}]}`, id, op, foreign.ID, extra)
+		rewindAPITestJSON(t, call(key, "POST", "batch", body, 200), fmt.Sprintf(`{"results":[
+			{"index":0,"op":"rewind","status":200,"sandboxID":%q,"step":"build","generation":5},
+			{"index":1,"op":%q,"status":404,"error":"step or sandbox not found"}
+		],"succeeded":1,"failed":1}`, id, op))
+	}
+	if _, err := svc.Instance(t.Context(), foreign.ID); err != nil {
+		t.Fatal("unauthorized delete reached the node")
+	}
+	call(key, "POST", foreign.ID+"/checkpoints/step/fork", `{"step":"build","count":1}`, 404)
+	checkStepForkProxy(t, id, key, call)
 	var wg sync.WaitGroup
 	for range 12 {
 		wg.Go(func() {
@@ -194,6 +219,7 @@ func TestRewindProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	call(key, "GET", id+"/checkpoints/steps", "", 503)
+	call(key, "POST", id+"/checkpoints/step/fork", `{"step":"build","count":1}`, 503)
 }
 
 func TestRewindProxyRouteLifetime(t *testing.T) {

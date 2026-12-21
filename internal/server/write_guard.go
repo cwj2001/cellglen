@@ -38,9 +38,10 @@ func (e *WriteCapacityExceededError) RetryAfterSeconds() int {
 	return 1 + int((e.RetryAfter-1)/time.Second)
 }
 
-// WriteGuardConfig uses defaults for zero fields, except MaxStoreWriteLatency:
-// zero disables latency shedding while retaining latency measurements.
+// WriteGuardConfig defaults to static admission. In static mode a zero
+// MaxStoreWriteLatency disables latency shedding but not measurements.
 type WriteGuardConfig struct {
+	Mode                 string           `json:"mode,omitempty"`
 	MaxConcurrentWrites  int              `json:"maxConcurrentWrites,omitempty"`
 	WritesPerSecond      float64          `json:"writesPerSecond,omitempty"`
 	Burst                int              `json:"burst,omitempty"`
@@ -49,6 +50,12 @@ type WriteGuardConfig struct {
 	MinLatencySamples    int              `json:"minLatencySamples,omitempty"`
 	LatencyOpenDuration  time.Duration    `json:"latencyOpenDuration,omitempty"`
 	Now                  func() time.Time `json:"-"`
+
+	// AIMD-only window bounds, starting concurrency and latency objective.
+	MinLimit     int           `json:"minLimit,omitempty"`
+	InitialLimit int           `json:"initialLimit,omitempty"`
+	MaxLimit     int           `json:"maxLimit,omitempty"`
+	TargetRTT    time.Duration `json:"targetRTT,omitempty"`
 }
 
 type WriteGuardMetrics struct {
@@ -77,18 +84,24 @@ type WriteGuard struct {
 	next          int
 }
 
-func NewWriteGuard(cfg WriteGuardConfig) (*WriteGuard, error) {
+func (cfg *WriteGuardConfig) normalizeStatic() error {
+	if cfg.Mode != "" && cfg.Mode != "static" {
+		return errors.New("static write guard requires an empty or static mode")
+	}
+	if cfg.MinLimit != 0 || cfg.InitialLimit != 0 || cfg.MaxLimit != 0 || cfg.TargetRTT != 0 {
+		return errors.New("minLimit, initialLimit, maxLimit and targetRTT require mode aimd")
+	}
 	if cfg.MaxConcurrentWrites < 0 || cfg.Burst < 0 {
-		return nil, errors.New("write concurrency and burst must be non-negative")
+		return errors.New("write concurrency and burst must be non-negative")
 	}
 	if cfg.WritesPerSecond < 0 || math.IsNaN(cfg.WritesPerSecond) || math.IsInf(cfg.WritesPerSecond, 0) {
-		return nil, errors.New("write rate must be finite and non-negative")
+		return errors.New("write rate must be finite and non-negative")
 	}
 	if cfg.MaxStoreWriteLatency < 0 || cfg.LatencyOpenDuration < 0 {
-		return nil, errors.New("write latency and cooldown must be non-negative")
+		return errors.New("write latency and cooldown must be non-negative")
 	}
 	if cfg.LatencyWindowSize < 0 || cfg.MinLatencySamples < 0 {
-		return nil, errors.New("latency window and minimum samples must be non-negative")
+		return errors.New("latency window and minimum samples must be non-negative")
 	}
 	if cfg.MaxConcurrentWrites == 0 {
 		cfg.MaxConcurrentWrites = 16
@@ -106,13 +119,20 @@ func NewWriteGuard(cfg WriteGuardConfig) (*WriteGuard, error) {
 		cfg.MinLatencySamples = min(8, cfg.LatencyWindowSize)
 	}
 	if cfg.MinLatencySamples > cfg.LatencyWindowSize {
-		return nil, errors.New("minimum latency samples exceed the window size")
+		return errors.New("minimum latency samples exceed the window size")
 	}
 	if cfg.LatencyOpenDuration == 0 {
 		cfg.LatencyOpenDuration = 5 * time.Second
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
+	}
+	return nil
+}
+
+func NewWriteGuard(cfg WriteGuardConfig) (*WriteGuard, error) {
+	if err := cfg.normalizeStatic(); err != nil {
+		return nil, err
 	}
 	return &WriteGuard{cfg: cfg, tokens: float64(cfg.Burst), lastRefill: cfg.Now()}, nil
 }
@@ -230,6 +250,23 @@ func (g *WriteGuard) Execute(ctx context.Context, fn func(context.Context) error
 
 // WrapWriteHandler is for controller store routes, not the execution data plane.
 func (g *WriteGuard) WrapWriteHandler(next http.HandlerFunc) http.HandlerFunc {
+	return g.wrapWriteHandler(next, nil)
+}
+
+func (g *WriteGuard) wrapWriteHandler(next http.HandlerFunc, onShed func()) http.HandlerFunc {
+	return wrapWriteHandler(next, onShed, func(w http.ResponseWriter, r *http.Request) error {
+		release, err := g.Acquire(r.Context())
+		if err != nil {
+			return err
+		}
+		defer release(-1)
+		next(w, r)
+		return nil
+	})
+}
+
+// Only admission failures are returned. An admitted handler owns its response.
+func wrapWriteHandler(next http.HandlerFunc, onShed func(), guarded func(http.ResponseWriter, *http.Request) error) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
@@ -237,12 +274,14 @@ func (g *WriteGuard) WrapWriteHandler(next http.HandlerFunc) http.HandlerFunc {
 			next(w, r)
 			return
 		}
-		release, err := g.Acquire(r.Context())
-		if err != nil {
+		if err := guarded(w, r); err != nil {
 			var shed *WriteCapacityExceededError
 			if !errors.As(err, &shed) {
 				reject(w, http.StatusRequestTimeout, err.Error())
 				return
+			}
+			if onShed != nil {
+				onShed()
 			}
 			seconds := shed.RetryAfterSeconds()
 			w.Header().Set("Retry-After", strconv.Itoa(seconds))
@@ -252,10 +291,7 @@ func (g *WriteGuard) WrapWriteHandler(next http.HandlerFunc) http.HandlerFunc {
 				"reason":            string(shed.Reason),
 				"retryAfterSeconds": seconds,
 			})
-			return
 		}
-		defer release(-1)
-		next(w, r)
 	}
 }
 

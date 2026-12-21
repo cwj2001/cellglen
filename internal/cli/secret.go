@@ -96,50 +96,6 @@ func parseKVList(items []string) (map[string]string, error) {
 	return out, nil
 }
 
-func doManagementJSON(ctx context.Context, p profile, method, path string, body []byte) (data any, headers http.Header, status int, code, hint string, exit int) {
-	client, key, e := newClient(p, "management")
-	if e != nil {
-		return nil, nil, 0, "invalid_credentials_or_trust", errorHint(e), 2
-	}
-	defer closeClient(client)
-	var r io.Reader
-	if body != nil {
-		r = bytes.NewReader(body)
-	}
-	req, e := http.NewRequestWithContext(ctx, method, strings.TrimRight(p.ManagementOrigin, "/")+path, r)
-	if e != nil {
-		return nil, nil, 0, "invalid_request", "", 2
-	}
-	req.Header.Set("X-API-KEY", key)
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	resp, e := client.Do(req)
-	if e != nil {
-		return nil, nil, 0, "request_failed", "", 8
-	}
-	defer resp.Body.Close()
-	status = resp.StatusCode
-	if status < 200 || status >= 300 {
-		return nil, resp.Header, status, "remote_refusal", "", refusal(status)
-	}
-	if status == http.StatusNoContent {
-		return map[string]any{"status": "ok"}, resp.Header, status, "", "", 0
-	}
-	b, e := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
-	if e != nil || len(b) > maxResponse {
-		return nil, resp.Header, status, "invalid_response", "", 8
-	}
-	if len(bytes.TrimSpace(b)) == 0 {
-		return map[string]any{"status": "ok"}, resp.Header, status, "", "", 0
-	}
-	decoded, e := decodeResponse(b)
-	if e != nil {
-		return nil, resp.Header, status, "invalid_response", "", 8
-	}
-	return decoded, resp.Header, status, "", "", 0
-}
-
 func runSecret(ctx context.Context, a []string, input io.Reader, getProfile func() (profile, error), mode string, out, diag io.Writer) int {
 	emit := func(cmd string, data any, status int, code, hint string, exit int) int {
 		r := envelope{SchemaVersion: 1, Command: cmd, Status: "succeeded", HTTPStatus: status, Data: data}
@@ -193,7 +149,7 @@ func runSecret(ctx context.Context, a []string, input io.Reader, getProfile func
 		}
 		body, _ := json.Marshal(payload)
 		defer clear(body)
-		data, _, status, code, hint, exit := doManagementJSON(ctx, p, http.MethodPost, "/secrets", body)
+		data, _, status, code, hint, exit := doProfileJSON(ctx, p, "management", http.MethodPost, "/secrets", body)
 		return emit(cmd, data, status, code, hint, exit)
 
 	case "update":
@@ -231,7 +187,7 @@ func runSecret(ctx context.Context, a []string, input io.Reader, getProfile func
 		}
 		body, _ := json.Marshal(payload)
 		defer clear(body)
-		data, _, status, code, hint, exit := doManagementJSON(ctx, p, http.MethodPost, "/secrets/"+url.PathEscape(selector), body)
+		data, _, status, code, hint, exit := doProfileJSON(ctx, p, "management", http.MethodPost, "/secrets/"+url.PathEscape(selector), body)
 		return emit(cmd, data, status, code, hint, exit)
 
 	case "list":
@@ -253,7 +209,7 @@ func runSecret(ctx context.Context, a []string, input io.Reader, getProfile func
 		if *nextToken != "" {
 			q.Set("nextToken", *nextToken)
 		}
-		data, hdrs, status, code, hint, exit := doManagementJSON(ctx, p, http.MethodGet, "/secrets?"+q.Encode(), nil)
+		data, hdrs, status, code, hint, exit := doProfileJSON(ctx, p, "management", http.MethodGet, "/secrets?"+q.Encode(), nil)
 		if code == "" && mode == "table" {
 			if rows, ok := data.([]any); ok {
 				var b strings.Builder
@@ -292,7 +248,7 @@ func runSecret(ctx context.Context, a []string, input io.Reader, getProfile func
 		if e != nil {
 			return emit(cmd, nil, 0, "invalid_profile", errorHint(e), 2)
 		}
-		data, _, status, code, hint, exit := doManagementJSON(ctx, p, http.MethodGet, "/secrets/"+url.PathEscape(a[1]), nil)
+		data, _, status, code, hint, exit := doProfileJSON(ctx, p, "management", http.MethodGet, "/secrets/"+url.PathEscape(a[1]), nil)
 		return emit(cmd, data, status, code, hint, exit)
 
 	case "delete":
@@ -303,7 +259,7 @@ func runSecret(ctx context.Context, a []string, input io.Reader, getProfile func
 		if e != nil {
 			return emit(cmd, nil, 0, "invalid_profile", errorHint(e), 2)
 		}
-		data, _, status, code, hint, exit := doManagementJSON(ctx, p, http.MethodDelete, "/secrets/"+url.PathEscape(a[1]), nil)
+		data, _, status, code, hint, exit := doProfileJSON(ctx, p, "management", http.MethodDelete, "/secrets/"+url.PathEscape(a[1]), nil)
 		return emit(cmd, data, status, code, hint, exit)
 
 	default:
@@ -381,7 +337,7 @@ func runSandboxNetwork(ctx context.Context, a []string, getProfile func() (profi
 	}
 	body, _ := json.Marshal(payload)
 	defer clear(body)
-	data, _, status, code, hint, exit := doManagementJSON(ctx, p, http.MethodPut, "/sandboxes/"+url.PathEscape(sid)+"/network", body)
+	data, _, status, code, hint, exit := doProfileJSON(ctx, p, "management", http.MethodPut, "/sandboxes/"+url.PathEscape(sid)+"/network", body)
 	if code == "" {
 		data = map[string]any{"sandboxID": sid, "updated": true}
 	}

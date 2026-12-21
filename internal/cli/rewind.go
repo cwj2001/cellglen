@@ -68,7 +68,7 @@ func runSandboxRewind(ctx context.Context, a []string, getProfile func() (profil
 		path += "/rewind"
 		body, _ = json.Marshal(map[string]string{"step": a[2]})
 	}
-	data, _, status, code, hint, exit := doManagementJSON(ctx, p, method, path, body)
+	data, _, status, code, hint, exit := doProfileJSON(ctx, p, "management", method, path, body)
 	if status == http.StatusConflict {
 		switch verb {
 		case "step":

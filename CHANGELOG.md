@@ -6,7 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Planned `v0.5.0` and `v1.0.0` work is tracked in [ROADMAP.md](ROADMAP.md).
+- Further release plans are tracked in [ROADMAP.md](ROADMAP.md).
+
+## [0.5.0] - Unreleased
+
+### Added
+
+- **Dynamic node registry**: Operators can register, relabel, fence a specific incarnation, and remove nodes over controller-role mTLS. Controllers and data gateways refresh their directories without a restart. Static JSON remains the default.
+- **Admission and placement**: Adaptive AIMD write limits (`writeGuard.mode: "aimd"`), an opt-in power-of-two-choices (P2C) placement tie-break, node taints and tolerations, and admission checks for node conditions such as memory pressure or unavailable KVM.
+- **RL rollouts**: Batch up to 64 create, rewind, or delete operations with `POST /v2/sandboxes/batch`, or fork independent sandboxes from a named step with optional deterministic settings and rollback on error.
+- **Observability**: An asynchronous event sink (`eventSink`) and Prometheus rate, error, and duration (RED) metrics at `GET /v1/diagnostics/red/metrics`.
+- **CLI**: `cellglen node registry|register|label|fence|remove`, `cellglen sandbox batch`, and `cellglen sandbox fork-step`.
 
 ## [0.4.1] - Unreleased
 

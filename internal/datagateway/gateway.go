@@ -10,23 +10,24 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-// Gateway owns only data transports and an immutable directory. New does not
-// contact any node, controller or database; node authorization is always live.
+// Gateway owns only data transports and a snapshot of the node directory. New
+// does not contact any node, controller or database; authorization is always live.
 type Gateway struct {
 	listen        string
 	tls           *tls.Config
 	handler       http.Handler
-	byTag         map[string]*nodeagent.DataClient
-	clients       []*nodeagent.DataClient
-	closeOnce     sync.Once
+	clientConfig  nodeagent.DataClientConfig
+	directoryMu   sync.Mutex
+	directory     atomic.Pointer[nodeDirectory]
 	revokeTunnels context.CancelFunc
 }
 
-func New(cfg Config) (_ *Gateway, err error) {
-	cfg, err = NormalizeConfigFields(cfg)
+func New(cfg Config) (*Gateway, error) {
+	initial, err := normalizeGatewayConfig(&cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -34,26 +35,14 @@ func New(cfg Config) (_ *Gateway, err error) {
 	if err != nil {
 		return nil, err
 	}
-	g := &Gateway{listen: cfg.Listen, tls: tc, byTag: make(map[string]*nodeagent.DataClient, len(cfg.Nodes))}
-	defer func() {
-		if err != nil {
-			g.Close()
-		}
-	}()
-	newClient := func(n Node, generation uint64) (*nodeagent.DataClient, error) {
-		client, e := nodeagent.NewDataClient(nodeagent.DataClientConfig{NodeID: n.ID, Incarnation: n.Incarnation, ClusterID: cfg.ClusterID, NodeIdentity: n.Identity, GatewayIdentity: cfg.GatewayIdentity, URL: n.URL, Generation: generation, TLS: cfg.TLS})
-		if e == nil {
-			g.clients = append(g.clients, client)
-		}
-		return client, e
+	g := &Gateway{
+		listen: cfg.Listen, tls: tc,
+		clientConfig: nodeagent.DataClientConfig{
+			ClusterID: cfg.ClusterID, GatewayIdentity: cfg.GatewayIdentity, Generation: 1, TLS: cfg.TLS,
+		},
 	}
-	for _, n := range cfg.Nodes {
-		tag := core.ExecutionRouteTag(n.ID, n.Incarnation, cfg.ClusterID)
-		client, e := newClient(n, 1)
-		if e != nil {
-			return nil, e
-		}
-		g.byTag[tag] = client
+	if err := g.installNodes(nil, initial); err != nil {
+		return nil, err
 	}
 	data := NewHandlerWithOptions(g.resolve, HandlerOptions{
 		SandboxDomain: cfg.SandboxDomain, PublicAppPorts: cfg.PublicAppPorts,
@@ -61,7 +50,7 @@ func New(cfg Config) (_ *Gateway, err error) {
 	})
 	data.tunnelCtx, g.revokeTunnels = context.WithCancel(context.Background())
 	g.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if guestproxy.HasSelection(r) || guestproxy.HasHostSelection(r, cfg.SandboxDomain) || guestproxy.IsTCPTunnelUpgrade(r) {
+		if guestproxy.HasSelection(r) || guestproxy.HasHostSelection(r, data.sandboxDomain) || guestproxy.IsTCPTunnelUpgrade(r) {
 			data.ServeHTTP(w, r)
 			return
 		}
@@ -76,7 +65,7 @@ func New(cfg Config) (_ *Gateway, err error) {
 
 func (g *Gateway) resolve(id string) (DataTarget, error) {
 	if tag, managed := core.ExecutionIDTag(id); managed {
-		if client := g.byTag[tag]; client != nil {
+		if client := g.currentNodes()[tag].client; client != nil {
 			return client, nil
 		}
 	}
@@ -88,14 +77,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) { g.handler.
 // Close releases outbound idle connections; the caller closes the public HTTP
 // server first so active streams receive normal shutdown/cancellation semantics.
 func (g *Gateway) Close() error {
-	g.closeOnce.Do(func() {
-		if g.revokeTunnels != nil {
-			g.revokeTunnels()
-		}
-		for _, client := range g.clients {
-			client.Close()
-		}
-	})
+	g.directoryMu.Lock()
+	defer g.directoryMu.Unlock()
+	if current := g.directory.Swap(nil); current != nil {
+		g.revokeTunnels()
+		current.closeExcept(nil)
+	}
 	return nil
 }
 

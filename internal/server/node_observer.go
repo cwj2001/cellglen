@@ -10,12 +10,17 @@ const nodeObservationWorkers = 8
 
 func (s *Server) observeNodes(ctx context.Context) {
 	defer close(s.observeDone)
-	// Installed owners are immutable for this server lifetime. Reuse the sorted
-	// directory and bounded workers rather than allocating them on every tick.
-	nodes := s.router.nodes()
+	// Reuse the sorted directory for static deployments. A registry can
+	// start empty and grow, so keep the bounded worker pool ready for it.
+	var nodes []*executionNode
+	count := nodeObservationWorkers
+	if s.directory == nil {
+		nodes = s.router.nodes()
+		count = min(count, len(nodes))
+	}
 	jobs := make(chan *executionNode)
 	var workers, sweep sync.WaitGroup
-	for range min(nodeObservationWorkers, len(nodes)) {
+	for range count {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
@@ -39,6 +44,9 @@ func (s *Server) observeNodes(ctx context.Context) {
 			// Join every sweep before the next tick: no owner overlaps itself.
 			// The bound limits fanout, not latency; enough slow owners can
 			// outlast a lease, and missed ticks do not spawn extra work.
+			if s.directory != nil {
+				nodes = s.router.nodes()
+			}
 			for _, n := range nodes {
 				sweep.Add(1)
 				select {

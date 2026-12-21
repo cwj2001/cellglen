@@ -26,7 +26,8 @@ type policySweep struct {
 }
 
 func newPolicySweep(ctx context.Context, s *Server) *policySweep {
-	nodes := s.router.nodes()
+	// Only static owners belong to the joined configuration publication.
+	nodes := s.router.snapshotNodes(true)
 	p := &policySweep{server: s, nodes: nodes, targets: make([]nodePolicyTarget, len(nodes)), jobs: make(chan *executionNode)}
 	for range min(policyReconciliationWorkers, len(nodes)) {
 		p.workers.Add(1)

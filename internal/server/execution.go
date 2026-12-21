@@ -17,7 +17,7 @@ const observationTimeout = 2 * time.Second
 const offlineCatalogProbeTimeout = 200 * time.Millisecond
 const placementCandidates = 4
 
-// executionRouter has no policy-store dependency. Its immutable owner directory
+// executionRouter has no policy-store dependency. Its pinned owner directory
 // is a locator, never an authorization or lifecycle cache.
 type executionRouter struct {
 	mu                  sync.RWMutex
@@ -30,7 +30,10 @@ type executionRouter struct {
 	selectionIndex      map[uint64]int
 	nextSelection       uint64
 	placementProfile    string
+	p2cDraw             func(int) int
+	nodeTaints          map[string][]NodeTaint
 	burst               *BurstPressureTracker
+	defaultTemplate     string
 	defaultProfile      imagespec.Profile
 	placementDefault    placementView
 	placementRecovery   placementView
@@ -50,16 +53,19 @@ type nodeRefreshFlight struct {
 	err       error
 }
 type executionNode struct {
-	config        core.NodeConfig
-	info          nodeagent.NodeInfo
-	service       nodeagent.Service
-	routeCtx      context.Context
-	revokeRoute   context.CancelFunc
-	heartbeat     core.NodeHeartbeat
-	seen          time.Time
-	draining      bool
-	policyVersion uint64
-	maxSnapshots  int
+	config           core.NodeConfig
+	info             nodeagent.NodeInfo
+	service          nodeagent.Service
+	routeCtx         context.Context
+	revokeRoute      context.CancelFunc
+	heartbeat        core.NodeHeartbeat
+	conditions       []NodeCondition
+	seen             time.Time
+	draining         bool
+	registered       bool
+	registryFencedAt time.Time
+	policyVersion    uint64
+	maxSnapshots     int
 	// Expected PG custody is authorization, never a substitute for observed Info.
 	policyPoolIdentity       string
 	policyNativeHomeIdentity string
@@ -113,7 +119,7 @@ func (d *executionRouter) install(n *executionNode) error {
 			if d.placementOwnerCount == len(d.placementOwners) {
 				return errors.New("capacity-v1 execution owner directory is full")
 			}
-			n.placementOrdinal = uint8(d.placementOwnerCount)
+			n.placementOrdinal = uint8(slices.Index(d.placementOwners[:], nil))
 			d.placementOwnerCount++
 		}
 		d.placementOwners[n.placementOrdinal] = n
@@ -281,7 +287,8 @@ func (d *executionRouter) nodeDefaultCheckpointTemplate(n *executionNode) (strin
 func (d *executionRouter) updateEligible(n *executionNode) {
 	// Capacity is an advisory observation, not durable policy. Keep a fresh,
 	// non-cordoned owner selectable after its last advertised slot was full.
-	eligible := !n.draining && !n.policyUnknown && n.policyCustodyMatches(&n.info) && !n.seen.IsZero() && time.Since(n.seen) < d.lease && n.info.PolicyVersion == n.policyVersion && n.hasAnyTemplate()
+	eligible := !n.draining && !n.policyUnknown && n.policyCustodyMatches(&n.info) && !n.seen.IsZero() && time.Since(n.seen) < d.lease &&
+		n.info.PolicyVersion == n.policyVersion && n.hasAnyTemplate() && conditionsAllowScheduling(n)
 	if eligible && n.slot < 0 {
 		n.slot = len(d.eligible)
 		d.eligible = append(d.eligible, n)
@@ -290,27 +297,28 @@ func (d *executionRouter) updateEligible(n *executionNode) {
 		last := len(d.eligible) - 1
 		d.eligible[n.slot] = d.eligible[last]
 		d.eligible[n.slot].slot = n.slot
+		d.eligible[last] = nil
 		d.eligible = d.eligible[:last]
 		n.slot = -1
 	}
 }
 func (d *executionRouter) candidate(ctx context.Context) (*executionNode, error) {
-	node, _, err := d.selectCandidate(ctx, "", false, nil, nil)
+	node, _, err := d.selectCandidate(ctx, "", false, nil, nil, nil)
 	return node, err
 }
 
 func (d *executionRouter) candidateFor(ctx context.Context, templateID string) (*executionNode, error) {
-	node, _, err := d.selectCandidate(ctx, templateID, false, nil, nil)
+	node, _, err := d.selectCandidate(ctx, templateID, false, nil, nil, nil)
 	return node, err
 }
 
 // automaticCandidate acquires advisory work before the caller allocates identity.
 // Excluded owners have already conclusively refused this ordinary create.
 func (d *executionRouter) automaticCandidate(ctx context.Context, excluded []*executionNode) (*executionNode, func(), error) {
-	return d.selectCandidate(ctx, "", true, excluded, nil)
+	return d.selectCandidate(ctx, "", true, excluded, nil, nil)
 }
 
-func (d *executionRouter) selectCandidate(ctx context.Context, templateID string, tracked bool, excluded []*executionNode, labels labelScores) (*executionNode, func(), error) {
+func (d *executionRouter) selectCandidate(ctx context.Context, templateID string, tracked bool, excluded []*executionNode, labels labelScores, tolerations []Toleration) (*executionNode, func(), error) {
 	d.mu.Lock()
 	var now time.Time
 	if tracked {
@@ -321,7 +329,7 @@ func (d *executionRouter) selectCandidate(ctx context.Context, templateID string
 	count := 0
 	var best *executionNode
 	start := d.next
-	if templateID != "" {
+	if templateID != "" || len(d.nodeTaints) != 0 {
 		// Refresh lease eligibility before scanning so swap-removals cannot
 		// perturb the rotated pass over template-capable owners.
 		for index := len(d.eligible) - 1; index >= 0; index-- {
@@ -332,19 +340,21 @@ func (d *executionRouter) selectCandidate(ctx context.Context, templateID string
 		for offset := 0; offset < total && (matched < placementCandidates || labels != nil); offset++ {
 			n := d.eligible[(start+uint64(offset))%uint64(total)]
 			d.next = start + uint64(offset) + 1
-			if !labels.allows(n) || slices.Contains(excluded, n) {
+			if !labels.allows(n) || slices.Contains(excluded, n) || !d.allowsScheduling(n, tolerations) {
 				continue
 			}
-			if _, ok := n.templateFor(templateID); !ok {
-				continue
+			if templateID != "" {
+				if _, ok := n.templateFor(templateID); !ok {
+					continue
+				}
 			}
 			matched++
 			if n.heartbeat.Accepting {
-				if !tracked {
+				if !tracked && d.softTaints(n, tolerations) == 0 {
 					d.mu.Unlock()
 					return n, nil, nil
 				}
-				if n.outstanding == 0 && labels == nil && d.burst == nil {
+				if tracked && n.outstanding == 0 && labels == nil && d.burst == nil && d.softTaints(n, tolerations) == 0 {
 					complete, err := d.trackSelection(n)
 					d.mu.Unlock()
 					if err != nil {
@@ -352,7 +362,7 @@ func (d *executionRouter) selectCandidate(ctx context.Context, templateID string
 					}
 					return n, complete, nil
 				}
-				if d.betterSelection(n, best, labels, now) {
+				if d.betterSelection(n, best, labels, tolerations, now) {
 					best = n
 				}
 				continue
@@ -367,7 +377,7 @@ func (d *executionRouter) selectCandidate(ctx context.Context, templateID string
 			n := d.eligible[d.next%uint64(len(d.eligible))]
 			d.next++
 			d.updateEligible(n)
-			if n.slot < 0 || slices.Contains(excluded, n) {
+			if n.slot < 0 || slices.Contains(excluded, n) || !d.allowsScheduling(n, tolerations) {
 				continue
 			}
 			if n.heartbeat.Accepting {
@@ -383,7 +393,7 @@ func (d *executionRouter) selectCandidate(ctx context.Context, templateID string
 					}
 					return n, complete, nil
 				}
-				if d.betterSelection(n, best, labels, now) {
+				if d.betterSelection(n, best, labels, tolerations, now) {
 					best = n
 				}
 				continue
@@ -402,6 +412,10 @@ func (d *executionRouter) selectCandidate(ctx context.Context, templateID string
 		d.next = start + 1
 	}
 	if best != nil {
+		if !tracked {
+			d.mu.Unlock()
+			return best, nil, nil
+		}
 		complete, err := d.trackSelection(best)
 		d.mu.Unlock()
 		if err != nil {
@@ -410,10 +424,10 @@ func (d *executionRouter) selectCandidate(ctx context.Context, templateID string
 		return best, complete, nil
 	}
 	d.mu.Unlock()
-	return d.probeCandidates(ctx, templateID, negative[:count], tracked, excluded, labels)
+	return d.probeCandidates(ctx, templateID, negative[:count], tracked, excluded, labels, tolerations)
 }
 
-func (d *executionRouter) probeCandidates(ctx context.Context, templateID string, negative []*executionNode, tracked bool, excluded []*executionNode, labels labelScores) (*executionNode, func(), error) {
+func (d *executionRouter) probeCandidates(ctx context.Context, templateID string, negative []*executionNode, tracked bool, excluded []*executionNode, labels labelScores, tolerations []Toleration) (*executionNode, func(), error) {
 	if len(negative) == 0 {
 		return nil, nil, errors.New("no accepting execution node")
 	}
@@ -442,13 +456,14 @@ func (d *executionRouter) probeCandidates(ctx context.Context, templateID string
 		case observed := <-results:
 			if observed.err == nil {
 				if !tracked {
-					if templateID != "" {
-						d.mu.RLock()
-						_, has := observed.node.templateFor(templateID)
-						d.mu.RUnlock()
-						if !has {
-							continue
-						}
+					d.mu.RLock()
+					allowed := d.allowsScheduling(observed.node, tolerations)
+					if allowed && templateID != "" {
+						_, allowed = observed.node.templateFor(templateID)
+					}
+					d.mu.RUnlock()
+					if !allowed {
+						continue
 					}
 					return observed.node, nil, nil
 				}
@@ -462,7 +477,7 @@ func (d *executionRouter) probeCandidates(ctx context.Context, templateID string
 				var best *executionNode
 				for _, n := range negative {
 					d.updateEligible(n)
-					if n.slot < 0 || d.byID[n.config.ID] != n || !n.heartbeat.Accepting || slices.Contains(excluded, n) {
+					if n.slot < 0 || d.byID[n.config.ID] != n || !n.heartbeat.Accepting || slices.Contains(excluded, n) || !d.allowsScheduling(n, tolerations) {
 						continue
 					}
 					if templateID != "" {
@@ -470,7 +485,7 @@ func (d *executionRouter) probeCandidates(ctx context.Context, templateID string
 							continue
 						}
 					}
-					if d.betterSelection(n, best, labels, now) {
+					if d.betterSelection(n, best, labels, tolerations, now) {
 						best = n
 					}
 				}
@@ -503,11 +518,11 @@ func (d *executionRouter) refreshAdmission(n *executionNode, info nodeagent.Node
 func (d *executionRouter) refreshAdmissionObserved(n *executionNode, info nodeagent.NodeInfo, start nodeObservationState) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if start.generation != n.observationGeneration {
+	if start.generation != n.observationGeneration || d.byID[n.config.ID] != n {
 		return false
 	}
 	d.updateEligible(n)
-	if nodeagent.ValidatePlacementInfo(info) != nil || nodeagent.ValidateTemplateCatalog(info) != nil || n.slot < 0 || d.byID[n.config.ID] != n ||
+	if nodeagent.ValidatePlacementInfo(info) != nil || nodeagent.ValidateTemplateCatalog(info) != nil || n.slot < 0 ||
 		info.Owner != n.info.Owner || info.RouteTag != n.info.RouteTag ||
 		!n.policyCustodyMatches(&info) ||
 		info.PoolIdentity == "" || (n.info.PoolIdentity != "" && info.PoolIdentity != n.info.PoolIdentity) ||
@@ -554,12 +569,12 @@ func (d *executionRouter) recordObservation(n *executionNode, info nodeagent.Nod
 	if start.generation != n.observationGeneration {
 		return false
 	}
-	if d.byID[n.config.ID] != n || validateNodeInfo(n.config, info, cluster) != nil ||
-		info.Owner != n.info.Owner || info.RouteTag != n.info.RouteTag ||
+	if d.byID[n.config.ID] != n || info.Owner != n.info.Owner || info.RouteTag != n.info.RouteTag ||
 		!n.policyCustodyMatches(&info) ||
 		(n.info.PoolIdentity != "" && info.PoolIdentity != n.info.PoolIdentity) ||
 		(n.capabilityObserved && !slices.Equal(info.HTTPPorts, n.info.HTTPPorts)) ||
-		(n.info.NativeHomeIdentity != "" && info.NativeHomeIdentity != n.info.NativeHomeIdentity) {
+		(n.info.NativeHomeIdentity != "" && info.NativeHomeIdentity != n.info.NativeHomeIdentity) ||
+		!d.acceptObservedProfile(n, info, cluster) {
 		if d.byID[n.config.ID] == n {
 			n.placement.info = nil
 			d.updatePlacementIndexes(n)
@@ -617,16 +632,22 @@ func (d *executionRouter) resolve(id string) (*executionNode, error) {
 	return nil, nodeagent.ErrNotFound
 }
 func (d *executionRouter) nodes() []*executionNode {
+	return d.snapshotNodes(false)
+}
+
+func (d *executionRouter) snapshotNodes(staticOnly bool) []*executionNode {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	out := make([]*executionNode, 0, len(d.byID))
 	for _, n := range d.byID {
-		out = append(out, n)
+		if !staticOnly || !n.registered {
+			out = append(out, n)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].config.ID < out[j].config.ID })
 	return out
 }
-func (d *executionRouter) observe(h core.NodeHeartbeat) error {
+func (d *executionRouter) observe(h core.NodeHeartbeat, conditions ...NodeCondition) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	n := d.byID[h.ID]
@@ -657,6 +678,7 @@ func (d *executionRouter) observe(h core.NodeHeartbeat) error {
 	}
 	h.ReadyTemplates = slices.Clone(h.ReadyTemplates)
 	n.heartbeat = h
+	n.conditions = slices.Clone(conditions)
 	n.seen = time.Now()
 	d.updatePlacementIndexes(n)
 	d.updateEligible(n)
@@ -941,7 +963,7 @@ func (d *executionRouter) readiness() readinessStatus {
 			fresh++
 			if !n.draining && !n.policyUnknown &&
 				n.policyCustodyMatches(&n.info) &&
-				n.info.PolicyVersion == n.policyVersion && n.hasAnyTemplate() {
+				n.info.PolicyVersion == n.policyVersion && n.hasAnyTemplate() && conditionsAllowScheduling(n) {
 				eligible++
 			}
 		}

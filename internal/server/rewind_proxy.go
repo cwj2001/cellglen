@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -16,38 +17,50 @@ import (
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 )
 
-// A request owns its proxy: the list interface has no context parameter, and
-// all three operations must use the exact node authorized for this request.
+// Each request (or batch item) owns its proxy. Operations must use the exact
+// node authorized for that request, even when the route changes concurrently.
 type rewindProxy struct {
-	gateway *sandboxGateway
-	node    *executionNode
-	ctx     context.Context
-	local   *nodeagent.RewindManager
-	port    int
-	release func()
+	gateway    *sandboxGateway
+	node       *executionNode
+	ctx        context.Context
+	local      *nodeagent.RewindManager
+	forkSource *core.Instance
+	port       int
+	release    func()
+}
+
+func (p *rewindProxy) close() {
+	if p.release != nil {
+		p.release()
+	}
+}
+
+func (p *rewindProxy) api() *RewindAPI {
+	api := NewRewindAPI(p, p, WithRewindOptionalContentType())
+	api.management = true
+	return api
 }
 
 func (s *sandboxGateway) registerRewindRoutes(mux *http.ServeMux) {
 	wrap := func(handler func(*RewindAPI, http.ResponseWriter, *http.Request)) http.HandlerFunc {
 		return s.api(func(w http.ResponseWriter, r *http.Request) {
 			proxy := &rewindProxy{gateway: s, ctx: r.Context()}
-			defer func() {
-				if proxy.release != nil {
-					proxy.release()
-				}
-			}()
-			api := NewRewindAPI(proxy, proxy, WithRewindOptionalContentType())
-			api.management = true
-			handler(api, w, r)
+			defer proxy.close()
+			handler(proxy.api(), w, r)
 		})
 	}
 	registerRewindHandlers(mux, wrap((*RewindAPI).CreateStepCheckpoint), wrap((*RewindAPI).ListStepCheckpoints), wrap((*RewindAPI).RewindSandbox))
+	mux.HandleFunc("POST /v2/sandboxes/{id}/checkpoints/step/fork", s.api(s.forkStep))
 }
 
 func (p *rewindProxy) AuthorizeSandbox(r *http.Request, id string) (nodeagent.SandboxIdentity, error) {
+	return p.authorizeSandbox(r, id, path.Base(r.URL.Path))
+}
+
+func (p *rewindProxy) authorizeSandbox(r *http.Request, id, op string) (nodeagent.SandboxIdentity, error) {
 	i, err := p.gateway.owned(r.Context(), id)
 	var execution *nodeagent.Error
-	retry := i.State == "rewind-pending" && strings.HasSuffix(r.URL.Path, "/rewind") && errors.As(err, &execution) && execution.Pending
+	retry := i.State == "rewind-pending" && op == "rewind" && errors.As(err, &execution) && execution.Pending
 	if err != nil && !retry {
 		if errors.Is(err, nodeagent.ErrNotFound) || errors.Is(err, nodeagent.ErrDenied) || errors.As(err, &execution) && execution.Code == "expired" {
 			err = ErrRewindSandboxNotFound
@@ -55,11 +68,20 @@ func (p *rewindProxy) AuthorizeSandbox(r *http.Request, id string) (nodeagent.Sa
 		return nodeagent.SandboxIdentity{}, err
 	}
 	n, err := p.gateway.router.resolve(id)
-	if err != nil || i.ID != id || i.Owner != n.info.Owner || i.State != "running" && !retry || !i.ExpiresAt.After(time.Now()) {
+	if err != nil || i.ID != id || i.Owner != n.info.Owner || !i.ExpiresAt.After(time.Now()) {
+		return nodeagent.SandboxIdentity{}, ErrRewindSandboxNotFound
+	}
+	// Deletion also applies to suspended sandboxes and needs no rewind manager.
+	if op == "delete" {
+		return nodeagent.SandboxIdentity{SandboxID: id}, nil
+	}
+	if i.State != "running" && !retry {
 		return nodeagent.SandboxIdentity{}, ErrRewindSandboxNotFound
 	}
 	p.node = n
-	if n.config.Address == "" {
+	if n.config.Address == "" && op == "fork" {
+		p.forkSource = new(i)
+	} else if n.config.Address == "" {
 		a, ok := n.service.(*nodeagent.Agent)
 		if !ok {
 			return nodeagent.SandboxIdentity{}, nodeagent.ErrRewindBackendUnavailable
@@ -209,8 +231,13 @@ func (p *rewindProxy) call(ctx context.Context, id, action string, body any, wan
 			Error string `json:"error"`
 		}
 		data, err := io.ReadAll(io.LimitReader(resp.Body, rewindBodyLimit+1))
-		if err == nil && len(data) <= rewindBodyLimit && json.Unmarshal(data, &problem) == nil && problem.Error == "rewind_volumes_attached" {
-			return nodeagent.ErrRewindVolumesAttached
+		if err == nil && len(data) <= rewindBodyLimit && json.Unmarshal(data, &problem) == nil {
+			switch problem.Error {
+			case "rewind_volumes_attached":
+				return nodeagent.ErrRewindVolumesAttached
+			case "fork_rolled_back":
+				return nodeagent.ErrForkRolledBack
+			}
 		}
 		return nodeagent.ErrStepExists
 	case want:

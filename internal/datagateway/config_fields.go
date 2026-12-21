@@ -9,38 +9,47 @@ import (
 	"strings"
 )
 
-// NormalizeConfigFields validates the configured listener and immutable node
-// directory without reading TLS material or making clients.
+// NormalizeConfigFields validates the listener and initial node directory
+// without reading TLS material or making clients.
 func NormalizeConfigFields(cfg Config) (Config, error) {
+	_, err := normalizeGatewayConfig(&cfg)
+	return cfg, err
+}
+
+func normalizeGatewayConfig(cfg *Config) (nodeDirectory, error) {
 	if !identifier.MatchString(cfg.ClusterID) || !identifier.MatchString(cfg.GatewayIdentity) || len(cfg.Nodes) == 0 {
-		return cfg, errors.New("gateway requires cluster, gateway identity and pinned nodes")
+		return nil, errors.New("gateway requires cluster, gateway identity and pinned nodes")
 	}
 	if _, _, err := net.SplitHostPort(cfg.Listen); err != nil {
-		return cfg, errors.New("gateway listen must be host:port")
+		return nil, errors.New("gateway listen must be host:port")
 	}
 	if cfg.MaxConcurrentTCPTunnels < 0 {
-		return cfg, errors.New("maxConcurrentTCPTunnels must not be negative")
+		return nil, errors.New("maxConcurrentTCPTunnels must not be negative")
 	}
 	var err error
 	cfg.SandboxDomain, err = guestproxy.NormalizeSandboxDomain(cfg.SandboxDomain)
 	if err != nil {
-		return cfg, err
+		return nil, err
 	}
 	cfg.PublicAppPorts, err = guestproxy.NormalizePublicAppPorts(cfg.PublicAppPorts)
 	if err != nil {
-		return cfg, err
+		return nil, err
 	}
-	nodes := make(map[string]bool, len(cfg.Nodes))
-	identities := make(map[string]bool, len(cfg.Nodes))
-	origins := make(map[string]bool, len(cfg.Nodes))
-	tags := make(map[string]bool, len(cfg.Nodes))
-	for _, n := range cfg.Nodes {
-		if !identifier.MatchString(n.ID) || !identifier.MatchString(n.Identity) || n.Identity == cfg.GatewayIdentity || !identifier.MatchString(n.Incarnation) || nodes[n.ID] || identities[n.Identity] {
-			return cfg, errors.New("conflicting or incomplete gateway node identity")
+	return validateNodes(cfg.Nodes, cfg.ClusterID, cfg.GatewayIdentity)
+}
+
+func validateNodes(nodes []Node, clusterID, gatewayIdentity string) (nodeDirectory, error) {
+	ids := make(map[string]bool, len(nodes))
+	identities := make(map[string]bool, len(nodes))
+	origins := make(map[string]bool, len(nodes))
+	byTag := make(nodeDirectory, len(nodes))
+	for _, n := range nodes {
+		if !identifier.MatchString(n.ID) || !identifier.MatchString(n.Identity) || n.Identity == gatewayIdentity || !identifier.MatchString(n.Incarnation) || ids[n.ID] || identities[n.Identity] {
+			return nil, errors.New("conflicting or incomplete gateway node identity")
 		}
 		u, err := url.Parse(n.URL)
 		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") || u.Opaque != "" || u.ForceQuery {
-			return cfg, errors.New("gateway node requires fixed HTTPS origin")
+			return nil, errors.New("gateway node requires fixed HTTPS origin")
 		}
 		port := u.Port()
 		if port == "" {
@@ -48,13 +57,14 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 		}
 		origin := net.JoinHostPort(strings.ToLower(u.Hostname()), port)
 		if origins[origin] {
-			return cfg, errors.New("conflicting gateway node origin")
+			return nil, errors.New("conflicting gateway node origin")
 		}
-		tag := core.ExecutionRouteTag(n.ID, n.Incarnation, cfg.ClusterID)
-		if tags[tag] {
-			return cfg, errors.New("gateway execution route collision")
+		tag := core.ExecutionRouteTag(n.ID, n.Incarnation, clusterID)
+		if _, exists := byTag[tag]; exists {
+			return nil, errors.New("gateway execution route collision")
 		}
-		nodes[n.ID], identities[n.Identity], origins[origin], tags[tag] = true, true, true, true
+		ids[n.ID], identities[n.Identity], origins[origin] = true, true, true
+		byTag[tag] = nodeEntry{node: n}
 	}
-	return cfg, nil
+	return byTag, nil
 }

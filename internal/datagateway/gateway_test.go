@@ -90,7 +90,12 @@ func startGateway(t *testing.T, cfg Config, ca *certificateAuthority) (*http.Cli
 	t.Helper()
 	gateway, err := New(cfg)
 	must(t, err)
-	listener, err := net.Listen("tcp", cfg.Listen)
+	return serveGateway(t, gateway, ca)
+}
+
+func serveGateway(t *testing.T, gateway *Gateway, ca *certificateAuthority) (*http.Client, string) {
+	t.Helper()
+	listener, err := net.Listen("tcp", gateway.listen)
 	must(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -211,6 +216,7 @@ func TestImmutableDirectoryStartupGuards(t *testing.T) {
 	must(t, err)
 	must(t, gateway.Close())
 	for _, change := range []func(*Config){
+		func(c *Config) { c.Nodes = nil },
 		func(c *Config) { c.Nodes[0].Incarnation = "" },
 		func(c *Config) { c.Nodes = append(c.Nodes, c.Nodes[0]) },
 		func(c *Config) { c.Nodes[0].Identity = c.GatewayIdentity },

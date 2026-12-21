@@ -110,6 +110,10 @@ func (api *RewindAPI) rewindDecode(w http.ResponseWriter, r *http.Request, body 
 
 func rewindReject(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, nodeagent.ErrForkRolledBack):
+		reject(w, http.StatusConflict, "step fork rolled back")
+	case errors.Is(err, nodeagent.ErrInvalidForkCount):
+		reject(w, http.StatusBadRequest, "invalid step fork count")
 	case errors.Is(err, nodeagent.ErrInvalidStepName), errors.Is(err, nodeagent.ErrInvalidSandboxID):
 		reject(w, http.StatusBadRequest, "invalid step or sandbox ID")
 	case errors.Is(err, nodeagent.ErrStepNotFound), errors.Is(err, nodeagent.ErrSandboxNotFound):

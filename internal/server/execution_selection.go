@@ -58,7 +58,7 @@ func (d *executionRouter) nodePressure(n *executionNode, base uint64, now time.T
 	return base
 }
 
-func (d *executionRouter) betterSelection(n, best *executionNode, labels labelScores, now time.Time) bool {
+func (d *executionRouter) betterSelection(n, best *executionNode, labels labelScores, tolerations []Toleration, now time.Time) bool {
 	if best == nil {
 		return true
 	}
@@ -74,7 +74,10 @@ func (d *executionRouter) betterSelection(n, best *executionNode, labels labelSc
 			return a < b
 		}
 	}
-	return n.outstanding < best.outstanding
+	if n.outstanding != best.outstanding {
+		return n.outstanding < best.outstanding
+	}
+	return len(d.nodeTaints) != 0 && d.softTaints(n, tolerations) < d.softTaints(best, tolerations)
 }
 
 func (d *executionRouter) createOnNode(ctx context.Context, id string, service nodeagent.Service, command nodeagent.CreateRequest) (core.Instance, error) {

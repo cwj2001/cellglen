@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"sync"
 
+	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 )
 
@@ -17,6 +18,7 @@ const (
 	MaxBatchItems    = 64
 	BatchConcurrency = 16
 	batchBodyLimit   = 256 << 10
+	batchPattern     = "POST /v2/sandboxes/batch"
 )
 
 // BatchSandboxService delegates create and delete to the control plane.
@@ -46,7 +48,7 @@ func NewBatchHandler(sandboxes BatchSandboxService, auth RewindAuthorizer, rewin
 }
 
 func (h *BatchHandler) Register(mux *http.ServeMux) {
-	mux.Handle("POST /v2/sandboxes/batch", h)
+	mux.Handle(batchPattern, h)
 }
 
 type batchRequest struct {
@@ -130,15 +132,25 @@ type batchResult struct {
 }
 
 func (h *BatchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	serveBatch(w, r, false, h.execute)
+}
+
+func (b *batchRequest) decode(w http.ResponseWriter, r *http.Request, management bool) bool {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
-		reject(w, http.StatusBadRequest, "invalid batch request")
-		return
+		return false
 	}
-	var body batchRequest
+	if management {
+		return managementjson.Decode(w, r, b, batchBodyLimit) == nil
+	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, batchBodyLimit))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&body) != nil || decoder.Decode(&struct{}{}) != io.EOF || !body.valid() {
+	return decoder.Decode(b) == nil && decoder.Decode(&struct{}{}) == io.EOF
+}
+
+func serveBatch(w http.ResponseWriter, r *http.Request, management bool, execute func(*http.Request, *batchItem, *nodeagent.DeterministicRolloutSpec, *batchResult) error) {
+	var body batchRequest
+	if !body.decode(w, r, management) || !body.valid() {
 		reject(w, http.StatusBadRequest, "invalid batch request")
 		return
 	}
@@ -152,7 +164,7 @@ func (h *BatchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				item := &body.Items[i]
 				result := &results[i]
 				result.Index, result.Op = i, item.Op
-				if err := h.execute(r, item, body.Deterministic, result); err != nil {
+				if err := execute(r, item, body.Deterministic, result); err != nil {
 					result.Status, result.Error = batchStatus(err)
 				}
 			}
@@ -226,13 +238,18 @@ func (h *BatchHandler) execute(r *http.Request, item *batchItem, deterministic *
 }
 
 func batchStatus(err error) (int, string) {
+	var failure *batchOperationError
 	switch {
+	case errors.As(err, &failure):
+		return failure.status, failure.Message
 	case errors.Is(err, ErrRewindUnauthorized):
 		return http.StatusUnauthorized, "authorization required"
 	case errors.Is(err, nodeagent.ErrInvalidStepName), errors.Is(err, nodeagent.ErrInvalidSandboxID):
 		return http.StatusBadRequest, "invalid step or sandbox ID"
 	case errors.Is(err, ErrRewindSandboxNotFound), errors.Is(err, nodeagent.ErrStepNotFound), errors.Is(err, nodeagent.ErrSandboxNotFound):
 		return http.StatusNotFound, "step or sandbox not found"
+	case errors.Is(err, nodeagent.ErrRewindVolumesAttached):
+		return http.StatusConflict, nodeagent.ErrRewindVolumesAttached.Error()
 	case errors.Is(err, nodeagent.ErrStepExists), errors.Is(err, nodeagent.ErrRewindInProgress):
 		return http.StatusConflict, "step already exists or sandbox is busy"
 	default:

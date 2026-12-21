@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -160,6 +161,8 @@ func exerciseRegistryCRUD(t *testing.T, a, b NodeRegistryStore) {
 	checkErr(err, context.Canceled)
 	n := registryTestNode("node")
 	n.Address = "https://NODE.Example/"
+	taint := NodeTaint{Key: "pool", Value: "gpu", Effect: TaintEffectNoSchedule}
+	n.Taints = []NodeTaint{taint}
 	n.Revision = 1
 	_, err = a.RegisterNode(ctx, n)
 	checkErr(err, ErrNodeRegistryConflict)
@@ -169,14 +172,25 @@ func exerciseRegistryCRUD(t *testing.T, a, b NodeRegistryStore) {
 	if row.Address != "https://node.example" {
 		t.Fatalf("stored address %q", row.Address)
 	}
+	if !slices.Equal(row.Taints, []NodeTaint{taint}) {
+		t.Fatalf("registration lost taints: %+v", row)
+	}
 	n.Labels["region"] = "input"
 	row.Labels["region"] = "result"
+	n.Taints[0].Value, row.Taints[0].Value = "input", "result"
 	listed := view(b, 1, "node")
+	if !slices.Equal(listed[0].Taints, []NodeTaint{taint}) {
+		t.Fatalf("stored taints: %+v", listed)
+	}
+	listed[0].Taints[0].Value = "list"
 	if listed[0].Labels["region"] != "north" {
 		t.Fatal("registration aliases caller labels")
 	}
 	listed[0].Labels["region"] = "list"
 	n = registryTestNode("node")
+	_, err = b.RegisterNode(ctx, n)
+	checkErr(err, ErrNodeRegistryConflict)
+	n.Taints = []NodeTaint{taint}
 	row, err = b.RegisterNode(ctx, n)
 	checkRow(row, err, 1)
 	row.Labels["region"] = "replay"
@@ -199,6 +213,8 @@ func exerciseRegistryCRUD(t *testing.T, a, b NodeRegistryStore) {
 	checkErr(err, ErrInvalidNodeRegistration)
 	view(b, 1, "node")
 	n.Revision = 1
+	taint.Value = "cpu"
+	n.Taints[0] = taint
 	row, err = b.RegisterNode(ctx, n)
 	checkRow(row, err, 2)
 	if row.Address != n.Address {
@@ -238,7 +254,7 @@ func exerciseRegistryCRUD(t *testing.T, a, b NodeRegistryStore) {
 	checkRow(row, err, 4)
 	row, err = a.FenceNodeIncarnation(ctx, "node", "boot-1")
 	checkRow(row, err, 4)
-	if row.FencedIncarnation != "boot-1" || row.Labels["region"] != "south" {
+	if row.FencedIncarnation != "boot-1" || row.Labels["region"] != "south" || !slices.Equal(row.Taints, []NodeTaint{taint}) {
 		t.Fatalf("fenced row = %+v", row)
 	}
 	row.FencedIncarnation, row.Revision = "", 0
@@ -322,9 +338,13 @@ func TestNodeRegistryPostgresCRUDAndCAS(t *testing.T) {
 	}
 	a.ClusterID = "cluster"
 	exerciseRegistryCRUD(t, a, openRegistryController(t, cfg, registryTestTime))
-	// Reopening an existing schema must not reset the singleton.
+	// Simulate a pre-taints table in this test's private schema. Upgrading
+	// must retain existing nodes and the directory revision.
+	if _, err := db.ExecContext(t.Context(), `ALTER TABLE `+a.nodesTable+` DROP COLUMN taints_json`); err != nil {
+		t.Fatal(err)
+	}
 	c := openRegistryController(t, cfg, nil)
-	if nodes, rev, err := c.ListNodes(t.Context()); err != nil || rev != 11 || len(nodes) != 1 || nodes[0].Revision != 11 {
+	if nodes, rev, err := c.ListNodes(t.Context()); err != nil || rev != 11 || len(nodes) != 1 || nodes[0].Revision != 11 || len(nodes[0].Taints) != 0 {
 		t.Fatalf("reopened directory = %+v, %d, %v", nodes, rev, err)
 	}
 }
@@ -512,6 +532,8 @@ func TestNodeRegistryAPIMTLSZeroTrustAndStrictJSON(t *testing.T) {
 		{"POST", "register", registryTestBody + strings.Repeat(" ", 64<<10)},
 		{"POST", "register", strings.TrimSuffix(registryTestBody, "}") + `,"fencedIncarnation":"boot-1"}`},
 		{"POST", "register", strings.TrimSuffix(registryTestBody, "}") + `,"labels":{"Bad Key":"x"}}`},
+		{"POST", "register", strings.TrimSuffix(registryTestBody, "}") + `,"taints":[{"key":"pool","effect":"unknown"}]}`},
+		{"POST", "register", strings.TrimSuffix(registryTestBody, "}") + `,"taints":[{"key":"pool","effect":"NoSchedule","typo":true}]}`},
 		{"POST", "register", strings.TrimSuffix(registryTestBody, "}") + `,"revision":1,"expectedRevision":2}`},
 		{"GET", "registry?x=1", ""}, {"GET", "registry", " "}, {"POST", "register?x=1", registryTestBody},
 		{"PUT", "node-1/labels?x=1", endpoints[2].body}, {"POST", "node-1/fence?x=1", endpoints[3].body},

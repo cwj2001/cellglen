@@ -23,7 +23,7 @@ func decodeEgressFields(fields map[string]json.RawMessage) (egress.Request, erro
 }
 
 func (r *createRequest) UnmarshalJSON(data []byte) error {
-	fields, err := createIntentObject(data, "templateID", "storageBindingID", "storageMode", "volumeMounts", "volumes", "tcpPorts", "metadata", "envVars", "timeout", "allow_internet_access", "network", "egress", "secure", "iam", "mcp", "autoPause", "autoPauseMemory", "autoResume", "nodeSelector")
+	fields, err := createIntentObject(data, "templateID", "storageBindingID", "storageMode", "volumeMounts", "volumes", "tcpPorts", "metadata", "envVars", "timeout", "allow_internet_access", "network", "egress", "secure", "iam", "mcp", "autoPause", "autoPauseMemory", "autoResume", "nodeSelector", "tolerations")
 	if err != nil {
 		return err
 	}
@@ -31,6 +31,16 @@ func (r *createRequest) UnmarshalJSON(data []byte) error {
 	var decoded value
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		return err
+	}
+	if raw, ok := fields["tolerations"]; ok {
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&decoded.Tolerations); err != nil {
+			return err
+		}
+		if err := ValidateTolerations(decoded.Tolerations); err != nil {
+			return err
+		}
 	}
 	if raw, ok := fields["nodeSelector"]; ok {
 		// Never turn a misspelled hard constraint into unrestricted placement.

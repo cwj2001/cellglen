@@ -7,8 +7,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -291,15 +293,30 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 	if mode == "jsonl" {
 		return emit(nil, 0, "unsupported_output", 2)
 	}
-	if a[0] == "volumes" {
-		command = "volumes"
+	registry := len(a) >= 2 && a[0] == "node" && slices.Contains([]string{"registry", "register", "label", "fence", "remove"}, a[1])
+	rollout := len(a) >= 2 && a[0] == "sandbox" && (a[1] == "batch" || a[1] == "fork-step")
+	if a[0] == "volumes" || registry || rollout {
+		command = a[0]
 		if len(a) > 1 {
 			command += " " + a[1]
 		}
 		if mode == "raw" {
-			return emitHint(nil, 0, "unsupported_output", "volumes supports -o table or -o json", 2)
+			return emitHint(nil, 0, "unsupported_output", a[0]+" supports -o table or -o json", 2)
 		}
-		method, path, body, err := volumeRequest(a[1:])
+		authority := "management"
+		var method, path string
+		var body []byte
+		var err error
+		switch {
+		case registry:
+			authority = "role"
+			method, path, body, err = nodeRegistryRequest(a[1:])
+		case rollout:
+			method = http.MethodPost
+			path, body, err = rolloutRequest(a[1:], input)
+		default:
+			method, path, body, err = volumeRequest(a[1:])
+		}
 		if err == errUnsupported {
 			return emit(nil, 0, "unsupported_command", 7)
 		}
@@ -310,7 +327,23 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 		if err != nil {
 			return emitHint(nil, 0, "invalid_profile", errorHint(err), 2)
 		}
-		data, _, status, code, hint, exit := doManagementJSON(ctx, p, method, path, body)
+		data, _, status, code, hint, exit := doProfileJSON(ctx, p, authority, method, path, body)
+		if registry && status == http.StatusConflict {
+			hint = "check the current node revision and incarnation with 'cellglen node registry'"
+		}
+		if registry && code == "" {
+			data = registryResult(a[1:], status, data)
+			if data == nil {
+				return emitHint(nil, status, "invalid_response", "", 8)
+			}
+		}
+		if rollout && code == "" {
+			if err := updateRolloutHandles(p, command, data); err == errInput {
+				return emitHint(nil, status, "invalid_response", "", 8)
+			} else if err != nil {
+				return emitHint(data, status, "handle_persistence_failed", errorHint(err), 1)
+			}
+		}
 		return emitHint(data, status, code, hint, exit)
 	}
 	if a[0] == "secret" {

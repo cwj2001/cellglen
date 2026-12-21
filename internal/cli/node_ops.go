@@ -32,8 +32,11 @@ Subcommands:
   node drain ID [--reason TEXT] [--wait] [--wait-timeout DURATION] [--action-id ID] [--incarnation STR --expected-revision N --max-instances N --max-snapshots N] [--receipt NEW_FILE]
   node ready ID [--reason TEXT] [--action-id ID] [--incarnation STR --expected-revision N --max-instances N --max-snapshots N] [--receipt NEW_FILE]
   node action ACTION_ID
+` + nodeRegistryHelp + `
 
 Notes:
+  - Use the node's revision from 'node registry' for label (replaces all
+    labels) and remove, not the directory revision or policy revision.
   - When --incarnation/--expected-revision/--max-instances/--max-snapshots are
     omitted, drain/ready first reads GET /internal/nodes/ID/policy to obtain
     the current CAS tuple before submitting the 5-field policy action.

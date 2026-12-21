@@ -1,11 +1,11 @@
 # CellGlen CLI
 
-`cellglen` provisions hosts, runs controller/worker/gateway daemons, and manages sandboxes. Install from a verified v0.3.0 release archive or build locally (`go build -o ./bin/ ./cmd/cellglen ./cmd/cellglen-envd ./cmd/vmm-helper`). Run `cellglen <group> --help` (or `--help-advanced`) for exact flags.
+`cellglen` provisions hosts, runs controller/worker/gateway daemons, and manages sandboxes. Install from a verified release archive or build locally (`go build -o ./bin/ ./cmd/cellglen ./cmd/cellglen-envd ./cmd/vmm-helper`). Run `cellglen <group> --help` (or `--help-advanced`) for exact flags.
 
 ## Grammar, output, and cached handles
 
 - **Global flags**: `--config FILE`, `--profile NAME`, and `-o table|json|raw|jsonl` can appear before or after ordinary subcommands; put guest command arguments after `--` (foreground `serve` roles take `-config FILE`). Output defaults to `table` (`raw` for `exec run`, `exec attach`, and `diagnostics metrics`).
-- **Cached handles**: `create`, `connect`, `resume`, `snapshot restore`, and `checkpoint restore` write `0600` handles into `$XDG_STATE_HOME/cellglen/handles/` (fallback `~/.local/state/cellglen/handles/`). `exec`, `file`, and `tcp forward` use cached handles unless `--handle FILE` is passed; `sandbox delete` clears them.
+- **Cached handles**: `create`, `connect`, `resume`, `snapshot restore`, `checkpoint restore`, successful batch creates, and live `fork-step` branches write `0600` handles into `$XDG_STATE_HOME/cellglen/handles/` (fallback `~/.local/state/cellglen/handles/`). `exec`, `file`, and `tcp forward` use cached handles unless `--handle FILE` is passed; successful deletes clear them.
 
 ```sh
 cellglen sandbox list -o json
@@ -95,10 +95,22 @@ Role bundles are unsigned `0600` archives containing CA-signed leaf certs/keys (
 | `config check` | Validate selected client profile offline. Add `--local --controller FILE`, or `--controller FILE --node FILE [--node FILE ...] [--gateway FILE] [--allow-example-placeholders]` for [deployment JSON checks](configuration.md#offline-json-and-consistency-checks). |
 | `template list` | Read observed template catalog (`GET /v1/templates`). |
 | `node list` · `node sandboxes ID` · `node policy get ID` · `node action ACTION_ID` | Inspect nodes, per-node sandboxes, desired policy, or durable CAS policy action (controller-role mTLS). |
+| `node registry` | List [dynamic registry](api.md#dynamic-node-registry) records, including each node's revision, incarnation, labels, and fence. Unlike `node list`, this is not a lease or health report. |
+| `node register ID --address HTTPS_ORIGIN --identity CN --incarnation INC [--label KEY=VALUE]...` | Register the worker's HTTPS origin, certificate common name, and incarnation. Repeat `--label` for additional labels. |
+| `node label ID --revision N --label KEY=VALUE [--label KEY=VALUE]...` | Replace **all** labels. Include any labels you want to keep. |
+| `node fence ID --incarnation INC` | Fence only the specified current incarnation. This is not a drain. |
+| `node remove ID --revision N` | Remove the registry entry, not the worker's files or the static `controller.json` configuration. |
 | `node drain ID [--wait [--wait-timeout DURATION]] [--reason TEXT] [--action-id ID] [--incarnation STR --expected-revision N --max-instances N --max-snapshots N] [--receipt NEW_FILE]` | CAS drain (omit all 4 CAS flags to auto-read current revision; `--wait-timeout` requires `--wait`, default `5m`, `50ms`–`24h`; wait failure never undoes drain). |
 | `node ready ID [--reason TEXT] [--action-id ID] [--incarnation STR --expected-revision N --max-instances N --max-snapshots N] [--receipt NEW_FILE]` | CAS re-enable (`--reason` recorded locally; inspect uncertain exit `6` via `node action`). |
 | `diagnostics node ID` · `diagnostics sandbox ID [--limit N --cursor C]` · `diagnostics operations\|backlog --node ID [--limit N --cursor C]` · `diagnostics operation --node ID --key KEY` · `diagnostics metrics --node ID` | Read-only diagnostics (`X-API-KEY`; see [HTTP diagnostics limits](api.md#diagnostics)). |
 | `egress audit SID [--limit N --cursor C]` | Inspect one page of NFLOG + broker audit events (`-o json` for counters; bounded 24 h / 48 MiB retention). |
+
+Registry commands use the same profile `operatorTLS` controller certificate and key as `node drain`. For `--revision`, use the **node's** revision from `node registry`, not the directory revision or `node policy get`. On `409`, refresh the registry and review the current record before changing it.
+
+```sh
+cellglen node register worker-1 --address https://worker-1.example:9443 --identity worker-1 --incarnation boot-1 --label zone=west
+cellglen node registry -o json
+```
 
 ## Sandbox, snapshot, checkpoint, and secret commands
 
@@ -114,7 +126,17 @@ Role bundles are unsigned `0600` archives containing CA-signed leaf certs/keys (
 | `secret create\|update\|list\|get\|delete` | Vault CRUD using `--value-file FILE` or `--value-stdin` (strips one trailing LF/CRLF; returns metadata only; never pass secrets as CLI arguments). |
 | `sandbox network set SID [OPTIONS]` | Replaces workload egress and dynamic rules (`--allow-internet`, `--allow-out`, `--deny-out`, `--rule HOST:HEADER=VALUE`, or `--clear` alone; single-quote `${e2b.secrets.<name>}`). |
 | `sandbox step SID STEP [--overwrite]` · `sandbox steps SID` · `sandbox rewind SID STEP` | Capture a named same-ID step checkpoint, list steps with the current generation, or rewind in place ([step checkpoints](api.md#step-checkpoints-and-rewind)). Rewind preserves sandbox ID, access token, and lease, so cached handles stay valid; `409` means the step exists (pass `--overwrite`), the sandbox is busy, or writable volumes are attached (refused on both step and rewind). |
+| `sandbox batch --file FILE` | Submit one [JSON batch](api.md#batch-sandbox-operations) of `1..64` independent create, rewind, or delete operations (up to `256 KiB`). Use `--file -` for stdin. |
+| `sandbox fork-step SID STEP --count N [--rollback-on-error] [--seed S --fixed-clock UNIX]` | Fork `1..64` new sandboxes from a [named step](api.md#fork-from-a-step). Pass both deterministic flags or neither. On failure, `--rollback-on-error` requests cleanup of branches already created. |
 | `operation get\|recover --receipt FILE` | Inspect saved receipt (`$XDG_STATE_HOME/cellglen/operations/`) or replay saved `sandbox timeout`, `connect`, `suspend`, `pause`, `hibernate`, `resume` only (refuses create/capture/exec/upload). |
+
+`batch` and `fork-step` use the management API key. Exit `0` means the controller returned a result, **not** that every item succeeded. Inspect `failed` and the individual `results` or `branches` (under `.data` with `-o json`). The CLI caches access tokens privately rather than printing them. Do not resubmit an entire batch to retry one failed item.
+
+```sh
+cellglen sandbox batch --file batch.json
+printf '%s\n' '{"items":[{"op":"create","templateID":"base"}]}' | cellglen sandbox batch --file - -o json
+cellglen sandbox fork-step "$SID" s1 --count 4 --rollback-on-error --seed 1 --fixed-clock 0
+```
 
 <details>
 <summary>Checkpoint subcommand options and receipt coverage</summary>
@@ -125,7 +147,7 @@ Role bundles are unsigned `0600` archives containing CA-signed leaf certs/keys (
 - **`checkpoint list`**: `[--limit N] [--cursor CHECKPOINT_ID | --next-token CHECKPOINT_ID]` (`limit` `1..200`, default `50`; requires `checkpointStore` on the controller).
 - **`checkpoint delete`**: `CHECKPOINT_ID [--receipt NEW_FILE]` (tombstones an unpinned checkpoint; returns `409` if pinned by an active remote-hibernated sandbox; requires `checkpointStore` on the controller).
 - **`checkpoint gc`**: `[--config FILE] [--dry-run] [--grace DURATION] [--output table|json] [--endpoint URL] [--bucket NAME] [--region NAME] [--prefix PREFIX] [--credentials-file FILE] [--ca-file FILE] [--allow-insecure-http] [--max-archive-bytes N]` — runs mark-and-sweep directly against S3 without a controller profile or PostgreSQL rows (`--config` reads a controller/node config with `checkpointStore` or a direct checkpoint-store JSON file; default `--grace 24h`, conditional 5-minute lease `v1/gc/lease.json`, exits `4` on `gc_lease_held`).
-- **Receipts (`--receipt NEW_FILE`)**: supported on mutating `sandbox`, `snapshot`, `checkpoint` (`publish`/`restore`/`delete`), `exec`, `file`, and `node drain`/`ready` commands — not `secret`, `sandbox network set`, `checkpoint gc`, or local cluster/host commands.
+- **Receipts (`--receipt NEW_FILE`)**: supported on mutating `sandbox`, `snapshot`, `checkpoint` (`publish`/`restore`/`delete`), `exec`, `file`, and `node drain`/`ready` commands — not `secret`, `sandbox network set`, step, rewind, batch, fork-step, registry commands, `checkpoint gc`, or local cluster/host commands.
 
 </details>
 

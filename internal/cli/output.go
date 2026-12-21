@@ -65,6 +65,8 @@ func renderTableData(out io.Writer, command string, data any) (bool, error) {
 	switch command {
 	case "sandbox list", "node sandboxes":
 		return renderSandboxListTable(out, data)
+	case "sandbox batch", "sandbox fork-step":
+		return true, renderRolloutTable(out, command, data)
 	case "snapshot list":
 		return renderSnapshotListTable(out, data)
 	case "volumes create", "volumes list", "volumes get":
@@ -83,6 +85,12 @@ func renderTableData(out io.Writer, command string, data any) (bool, error) {
 		return renderTemplateListTable(out, data)
 	case "node list":
 		return renderNodeListTable(out, data)
+	case "node registry", "node register", "node label", "node fence":
+		return renderRegistryTable(out, data)
+	case "node remove":
+		row, _ := data.(map[string]any)
+		_, err := fmt.Fprintln(out, "Removed node", mapStr(row, "nodeId"))
+		return true, err
 	case "egress audit":
 		return renderEgressAuditTable(out, data)
 	default:

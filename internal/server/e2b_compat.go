@@ -345,8 +345,16 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 	}
 	// A snapshot has exactly one possible owner. Never move it to satisfy
 	// a selector, or silently ignore a hard constraint.
-	if request.nodeSelector != nil && !request.nodeSelector.Matches(s.cfg.NodeLabels[node.config.ID]) {
+	s.router.mu.RLock()
+	matches := request.nodeSelector == nil || request.nodeSelector.Matches(s.cfg.NodeLabels[node.config.ID])
+	allowed := s.router.byID[node.config.ID] == node && s.router.allowsScheduling(node, request.Tolerations)
+	s.router.mu.RUnlock()
+	if !matches {
 		s.creationError(w, ErrNoMatchingLabelNode)
+		return
+	}
+	if !allowed {
+		s.rejectCapacity(w, "no accepting execution node")
 		return
 	}
 	command, err := s.requestFor(node, seconds)
@@ -394,7 +402,9 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 		s.reclaimOrphanedExecution(node, command.ID)
 		return
 	}
-	s.writeDescriptor(w, http.StatusCreated, instance, false, "restore:"+command.OperationID)
+	if s.writeDescriptor(w, http.StatusCreated, instance, false, "restore:"+command.OperationID) {
+		s.sandboxCreated(&instance)
+	}
 }
 
 // e2bFork implements E2B v2.55.0 POST /sandboxes/{id}/fork -> 201 SandboxForkResult[].
@@ -482,6 +492,9 @@ func (s *sandboxGateway) e2bFork(w http.ResponseWriter, r *http.Request) {
 					s.reclaimOrphanedExecution(node, cmd.ID)
 				}
 				status, msg := classifyForkError(rErr)
+				if nodeagent.NotAccepted(rErr) {
+					s.recordCapacityRejection()
+				}
 				results[idx] = map[string]any{"error": map[string]any{"code": status, "message": msg}}
 				return
 			}
