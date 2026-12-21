@@ -388,12 +388,13 @@ func (h *harness) start() {
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	tc, err := tlsMaterial(h.cfg.TLS, h.cfg.ID)
+	server, err := h.agent.newHTTPServer()
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	h.server = httptest.NewUnstartedServer(h.agent.Handler())
-	h.server.TLS = tc
+	h.server = httptest.NewUnstartedServer(server.Handler)
+	h.server.Config.ConnContext = server.ConnContext
+	h.server.TLS = server.TLSConfig
 	h.server.StartTLS()
 	h.client, err = NewClient(ClientConfig{Address: h.server.URL, TLS: h.controller, NodeID: h.cfg.ID, Incarnation: h.agent.Incarnation(), ControllerIdentity: h.cfg.ControllerIdentity, ClusterID: h.cfg.ClusterID, Worker: h.cfg.Worker})
 	if err != nil {

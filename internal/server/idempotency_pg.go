@@ -20,6 +20,7 @@ func (c *idempotencyStore) initPostgres(ctx context.Context, db *sql.DB) error {
 			key TEXT PRIMARY KEY, fingerprint BYTEA NOT NULL, state TEXT NOT NULL,
 			status INT NOT NULL, body BYTEA, trace TEXT NOT NULL DEFAULT '', expires_at TIMESTAMPTZ NOT NULL
 		);
+		ALTER TABLE cellglen_create_idempotency ADD COLUMN IF NOT EXISTS location TEXT NOT NULL DEFAULT '';
 		CREATE INDEX IF NOT EXISTS cellglen_create_idempotency_expiry ON cellglen_create_idempotency (expires_at)`)
 	if err == nil {
 		c.pg = db
@@ -45,9 +46,9 @@ func (c *idempotencyStore) claimPostgres(ctx context.Context, e *createEntry, to
 		// Poll without taking a write lock or holding a connection between reads.
 		for {
 			var matches, completed bool
-			err = c.pg.QueryRowContext(ctx, `SELECT fingerprint = $2, state = 'completed', status, body, trace
+			err = c.pg.QueryRowContext(ctx, `SELECT fingerprint = $2, state = 'completed', status, body, trace, location
 				FROM cellglen_create_idempotency WHERE key = $1 AND expires_at > now()`,
-				e.key, e.fingerprint[:]).Scan(&matches, &completed, &e.status, &e.body, &e.trace)
+				e.key, e.fingerprint[:]).Scan(&matches, &completed, &e.status, &e.body, &e.trace, &e.location)
 			if err == sql.ErrNoRows {
 				break // Released or expired; compete for a fresh claim.
 			}
@@ -79,7 +80,7 @@ func (c *idempotencyStore) finishPostgres(ctx context.Context, e *createEntry, t
 	// A disconnect must not strand a failed request or lose an issued descriptor.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), createFinalizeTimeout)
 	defer cancel()
-	if e.status != http.StatusCreated {
+	if !e.completed() {
 		_, err := c.pg.ExecContext(ctx, `DELETE FROM cellglen_create_idempotency
 			WHERE key = $1 AND state = 'pending' AND trace = $2`, e.key, token)
 		return err
@@ -92,15 +93,25 @@ func (c *idempotencyStore) finishPostgres(ctx context.Context, e *createEntry, t
 			ORDER BY expires_at LIMIT 16 FOR UPDATE SKIP LOCKED)
 		)
 		UPDATE cellglen_create_idempotency SET state = 'completed', status = $3, body = $4, trace = $5,
-			expires_at = now() + interval '10 minutes'
+			location = $6, expires_at = now() + interval '10 minutes'
 		WHERE key = $1 AND state = 'pending' AND trace = $2 RETURNING true`,
-		e.key, token, e.status, e.body, e.trace).Scan(&saved)
+		e.key, token, e.status, e.body, e.trace, e.location).Scan(&saved)
 }
 
 func (s *sandboxGateway) postgresKeyedCreate(w http.ResponseWriter, r *http.Request, e *createEntry, raw []byte, next http.HandlerFunc) {
 	timeout := time.Duration(s.cfg.Worker.OperationTimeoutSeconds) * time.Second
-	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	parent := r.Context()
+	async := asyncRequested(r)
+	if async {
+		parent = context.WithoutCancel(parent)
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
+	var stopCaller func() bool
+	if async {
+		stopCaller = context.AfterFunc(r.Context(), cancel)
+		defer stopCaller()
+	}
 	stop := context.AfterFunc(s.wakeBaseCtx, cancel)
 	defer stop()
 	token := rand.Text()
@@ -115,12 +126,18 @@ func (s *sandboxGateway) postgresKeyedCreate(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if claimed {
+		// Once placement starts, finish the bounded async submission even if
+		// its caller leaves. Losing an acceptance would free the key for a
+		// different node; the node's deterministic identity is owner-local.
+		if async && !stopCaller() {
+			cancel()
+		}
 		req := r.WithContext(ctx)
 		req.Body = io.NopCloser(bytes.NewReader(raw))
 		e.capture(req, next)
 		if err := s.idempotency.finishPostgres(ctx, e, token); err != nil {
 			recordWriteError(w, err)
-			if e.status != http.StatusCreated {
+			if !e.completed() {
 				reject(w, http.StatusServiceUnavailable, "creation result unavailable")
 				return
 			}

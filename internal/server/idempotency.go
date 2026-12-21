@@ -90,7 +90,7 @@ type createEntry struct {
 }
 
 type idempotencyStore struct {
-	pg         *sql.DB // Synchronous claims only. Async execution belongs to the node journal.
+	pg         *sql.DB
 	mu         sync.Mutex
 	entries    map[string]*createEntry
 	completed  list.List // FIFO by completion, never by last replay.
@@ -156,7 +156,14 @@ func (c *idempotencyStore) join(ctx context.Context, key string, fingerprint [sh
 	return e, work
 }
 
+func (e *createEntry) completed() bool {
+	return e.status == http.StatusCreated || e.status == http.StatusAccepted
+}
+
 func (e *createEntry) capture(r *http.Request, next http.HandlerFunc) {
+	if asyncRequested(r) {
+		r = r.WithContext(context.WithValue(r.Context(), asyncIdentityKey{}, e))
+	}
 	w := &createCapture{header: make(http.Header)}
 	next(w, r)
 	e.status, e.body, e.trace = w.status, w.Bytes(), w.header.Get(phaseTraceHeader)
@@ -192,7 +199,7 @@ func (s *sandboxGateway) runKeyedCreate(e *createEntry, r *http.Request, next ht
 	c := &s.idempotency
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if (e.status == http.StatusCreated || e.status == http.StatusAccepted) && (s.wakeBaseCtx == nil || s.wakeBaseCtx.Err() == nil) {
+	if e.completed() && (s.wakeBaseCtx == nil || s.wakeBaseCtx.Err() == nil) {
 		e.expires = c.now().Add(10 * time.Minute)
 		c.completed.PushBack(e)
 	} else {
@@ -246,7 +253,7 @@ func (s *sandboxGateway) withCreateIdempotency(next http.HandlerFunc) http.Handl
 		}
 		fingerprint := sha256.Sum256(fingerprintBody)
 		c := &s.idempotency
-		if c.pg != nil && !async {
+		if c.pg != nil {
 			e := createEntry{key: values[0], fingerprint: fingerprint}
 			s.postgresKeyedCreate(w, r, &e, raw, next)
 			return
@@ -264,9 +271,6 @@ func (s *sandboxGateway) withCreateIdempotency(next http.HandlerFunc) http.Handl
 			return
 		}
 		if work != nil {
-			if async {
-				work = context.WithValue(work, asyncIdentityKey{}, e)
-			}
 			req := r.WithContext(work)
 			req.Body = io.NopCloser(bytes.NewReader(raw))
 			go s.runKeyedCreate(e, req, next)

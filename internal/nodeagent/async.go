@@ -35,6 +35,8 @@ type sandboxStartup struct {
 	readyCh   chan struct{}
 	expiresAt time.Time
 	cancel    context.CancelFunc
+	cancelled bool         // DELETE, not a boot failure or agent shutdown
+	cleaned   bool         // published to DELETE waiters by closing readyCh
 	job       *asyncCreate // nil once native execution owns the binding
 	volumes   []VolumeAttachmentRequest
 }
@@ -112,7 +114,9 @@ func (s *startupQueue) volumesReserved(mounts []VolumeAttachmentRequest) bool {
 }
 
 func (s *startupQueue) reserve(req *CreateRequest) {
-	s.queued++
+	if req.Async {
+		s.queued++
+	}
 	if len(req.Volumes) != 0 && s.volumes == nil {
 		s.volumes = make(map[string]bool)
 	}
@@ -127,13 +131,13 @@ func (s *startupQueue) releaseVolumes(mounts []VolumeAttachmentRequest) {
 	}
 }
 
-func (s *startupQueue) unreserve(mounts []VolumeAttachmentRequest) {
-	s.queued--
-	s.releaseVolumes(mounts)
-}
-
-func (a *Agent) asyncCapacityLocked(t TemplateInfo) bool {
+func (a *Agent) asyncCapacityLocked(ctx context.Context, t TemplateInfo) bool {
 	if a.starts.queued >= a.cfg.MaxAsyncQueued {
+		return false
+	}
+	// AdmissionWithDisk sees the reservation FIFO, not the earlier planning
+	// queue. The placement snapshot includes both kinds of waiting work.
+	if p := a.resources.StartupOverflow(); p.Mode == "queue" && a.resources.ObservePlacementCapacity(ctx).Capacity.Waiting >= p.MaxQueued {
 		return false
 	}
 	var disk int64
@@ -143,9 +147,9 @@ func (a *Agent) asyncCapacityLocked(t TemplateInfo) bool {
 	return a.resources.AdmissionWithDisk(a.resources.StartupCPUDemand(t.Profile.CPUCount), int64(t.Profile.MemoryMB)<<20, disk, a.resources.SandboxHostInodeDemand()).Accepting
 }
 
-func (a *Agent) enqueueLocked(start *sandboxStartup, job *asyncCreate, mounts []VolumeAttachmentRequest) {
+func (a *Agent) enqueueLocked(start *sandboxStartup, job *asyncCreate) {
 	s := &a.starts
-	start.job, start.volumes = job, slices.Clone(mounts)
+	start.job = job
 	if a.closed {
 		// Close raced the admission COMMIT. No execution is authorized;
 		// startup recovery retires this durable queued row.
@@ -175,26 +179,53 @@ func (a *Agent) drainAsync() {
 		job := a.starts.fifo.Remove(front).(*asyncCreate)
 		job.element = nil
 		ctx, cancel := context.WithCancel(a.lifeCtx)
-		a.starts.byID[job.id].cancel = cancel
+		start := a.starts.byID[job.id]
+		start.cancel = cancel
 		release := job.releaseSlot
 		job.releaseSlot = nil
 		a.mu.Unlock()
-		a.runAsync(ctx, job, release)
+		a.runAsync(ctx, job, start, release)
 		cancel()
 	}
 }
 
-func (a *Agent) runAsync(ctx context.Context, job *asyncCreate, release func()) {
+// A competing planner can fill the FIFO between admission and handoff. Only
+// the bounded workers wait for room, within one original queue wait budget.
+func (a *Agent) asyncStartupSlot(ctx context.Context, cpu int64, expires time.Time) (func(), error) {
+	budget := min(a.resources.StartupOverflow().MaxSojourn(), expires.Sub(a.wallTime()))
+	wait, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	for delay := time.Millisecond; ; delay = min(2*delay, 50*time.Millisecond) {
+		release, err := a.resources.AcquireStartupSlot(wait, cpu)
+		if !errors.Is(err, worker.ErrResourceUnavailable) {
+			return release, err
+		}
+		select {
+		case <-wait.Done():
+			return nil, wait.Err()
+		case <-time.After(delay):
+		}
+	}
+}
+
+func (a *Agent) runAsync(ctx context.Context, job *asyncCreate, start *sandboxStartup, release func()) {
 	var slotErr error
 	if release == nil {
-		release, slotErr = a.resources.AcquireStartupSlot(ctx, job.cpu)
+		release, slotErr = a.asyncStartupSlot(ctx, job.cpu, start.expiresAt)
 	}
-	if release != nil {
-		defer release()
-	}
+	started := false
+	defer func() {
+		if release != nil {
+			release()
+		}
+		if started {
+			a.mu.Lock()
+			a.finishStartupLocked(job.id)
+			a.mu.Unlock()
+		}
+	}()
 	a.mu.Lock()
-	start := a.starts.byID[job.id]
-	if start == nil || start.job != job {
+	if a.starts.byID[job.id] != start || start.job != job {
 		a.mu.Unlock() // DELETE or Close won while acquiring the slot.
 		return
 	}
@@ -204,10 +235,10 @@ func (a *Agent) runAsync(ctx context.Context, job *asyncCreate, release func()) 
 	switch {
 	case err != nil || phase != "queued" || i.Owner != a.owner(1) || i.ID != job.id:
 		code = "execution_failed"
+	case a.instanceExpired(i):
+		code = "instance_cancelled"
 	case slotErr != nil:
 		code = "node_capacity"
-	case a.instanceExpired(i):
-		code = "expired"
 	case a.egressIntegrityFencedLocked(i.ID) || !a.claimQueuedLocked(job, &q):
 		code = "execution_failed"
 	}
@@ -220,6 +251,7 @@ func (a *Agent) runAsync(ctx context.Context, job *asyncCreate, release func()) 
 		a.mu.Unlock()
 		return
 	}
+	started = true
 	start.job = nil
 	a.starts.queued--
 	a.mu.Unlock()
@@ -232,16 +264,17 @@ func (a *Agent) runAsync(ctx context.Context, job *asyncCreate, release func()) 
 		storage: job.storage, imported: job.imported, credentials: job.credentials,
 		related: job.snapshot.ID, accepted: pending(),
 	})
-	if out.Pending {
-		// Only a committed cancellation permits rollback of uncertain effects.
-		// The durable cancellation reaper also owns this work across crashes.
-		a.mu.Lock()
+	// Only a committed cancellation permits rollback of uncertain effects.
+	// The durable cancellation reaper also owns this work across crashes.
+	a.mu.Lock()
+	remove := false
+	if !a.closed && (out.Pending || start.cancelled) {
 		_, phase, err := a.journal.instance(job.id)
-		remove := !a.closed && err == nil && phase == "cancelling"
-		a.mu.Unlock()
-		if remove {
-			a.execute(a.lifeCtx, command{Operation: "remove", ID: job.id, Key: "remove:" + job.id})
-		}
+		remove = err == nil && phase == "cancelling"
+	}
+	a.mu.Unlock()
+	if remove {
+		a.execute(a.lifeCtx, command{Operation: "remove", ID: job.id, Key: "remove:" + job.id, startupCleanup: true})
 	}
 }
 
@@ -269,6 +302,10 @@ func (a *Agent) finishStartupLocked(id string) {
 	if start := a.starts.byID[id]; start != nil {
 		delete(a.starts.byID, id)
 		a.starts.releaseVolumes(start.volumes)
+		if start.cancelled {
+			_, held := a.reservedPorts[id]
+			start.cleaned = !held
+		}
 		close(start.readyCh)
 	}
 }
@@ -289,22 +326,39 @@ func (a *Agent) dropQueuedLocked(job *asyncCreate) {
 	a.finishStartupLocked(job.id)
 }
 
-func (a *Agent) cancelStartingLocked(id string) bool {
-	start := a.starts.byID[id]
-	if start == nil || start.cancel == nil || start.job != nil {
+func (a *Agent) cancelStartingLocked(i core.Instance, start *sandboxStartup) bool {
+	tx, err := a.journal.db.Begin()
+	if err != nil {
 		return false
 	}
+	defer tx.Rollback()
+	// Preserve the cause even if native cleanup needs a later remove or the
+	// process exits. A failed boot also uses the cancelling phase.
+	out := response{Code: "instance_cancelled", NativeStarted: true, Pending: true}
+	if markCancelling(tx, i.ID, "instance") != nil || writeStartResult(tx, i, out) != nil || tx.Commit() != nil {
+		return false
+	}
+	a.invalidateDataStreamsLocked(i.ID)
+	start.cancelled = true
 	start.cancel()
-	a.finishStartupLocked(id)
 	return true
 }
 
+func (start *sandboxStartup) waitRemoval(ctx context.Context) response {
+	select {
+	case <-start.readyCh:
+		if start.cleaned {
+			return response{}
+		}
+	case <-ctx.Done():
+	}
+	return pending()
+}
+
 func (a *Agent) closeStartupsLocked() {
-	for id, start := range a.starts.byID {
+	for _, start := range a.starts.byID {
 		if start.job != nil {
 			a.dropQueuedLocked(start.job)
-		} else {
-			a.finishStartupLocked(id)
 		}
 	}
 }
@@ -364,11 +418,28 @@ func (a *Agent) asyncFailureLocked(ctx context.Context, i core.Instance) respons
 }
 
 func settleStart(tx *sql.Tx, i core.Instance, code string, started bool) error {
+	return writeStartResult(tx, i, response{Code: code, CleanupConfirmed: true, NativeStarted: started})
+}
+
+func writeStartResult(tx *sql.Tx, i core.Instance, out response) error {
 	d := instanceWire(i)
-	raw, err := json.Marshal(response{Code: code, Instance: &d, CleanupConfirmed: true, NativeStarted: started})
+	out.Instance = &d
+	raw, err := json.Marshal(out)
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(`UPDATE operations SET result=?,phase='done' WHERE sid=? AND phase IN ('queued','pending') AND (key GLOB 'create:*' OR key GLOB 'restore:*')`, raw, i.ID)
+	phase := "done"
+	if out.Pending {
+		phase = "pending"
+	}
+	_, err = tx.Exec(`UPDATE operations SET result=?,phase=? WHERE sid=? AND phase IN ('queued','pending') AND (key GLOB 'create:*' OR key GLOB 'restore:*')`, raw, phase, i.ID)
 	return err
+}
+
+func startupCancelled(tx *sql.Tx, id string) (bool, error) {
+	var cancelled bool
+	err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM operations WHERE sid=? AND phase='pending'
+		AND (key GLOB 'create:*' OR key GLOB 'restore:*')
+		AND json_extract(CAST(result AS TEXT),'$.code')='instance_cancelled')`, id).Scan(&cancelled)
+	return cancelled, err
 }

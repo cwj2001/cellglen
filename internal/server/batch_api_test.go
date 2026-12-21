@@ -43,7 +43,7 @@ type batchFake struct {
 	createErr, deleteErr, rewindErr error
 }
 
-func (f *batchFake) CreateSandbox(_ *http.Request, spec BatchCreateSpec) (nodeagent.SandboxIdentity, error) {
+func (f *batchFake) CreateSandbox(_ *http.Request, spec BatchCreateSpec) (nodeagent.SandboxIdentity, string, error) {
 	f.mu.Lock()
 	f.creates = append(f.creates, spec)
 	n := len(f.creates)
@@ -58,7 +58,7 @@ func (f *batchFake) CreateSandbox(_ *http.Request, spec BatchCreateSpec) (nodeag
 	f.mu.Unlock()
 	return nodeagent.SandboxIdentity{
 		SandboxID: fmt.Sprintf("new-%d", n), AccessToken: "new-token", EnvdPort: 49983, TemplateID: spec.TemplateID,
-	}, f.createErr
+	}, "running", f.createErr
 }
 
 func (f *batchFake) AuthorizeSandbox(_ *http.Request, id string) (nodeagent.SandboxIdentity, error) {

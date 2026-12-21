@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
@@ -159,6 +160,263 @@ func TestAsyncCreateHTTPProgressAndConnect(t *testing.T) {
 	}
 }
 
+func TestAsyncPostgresCrossControllerReplay(t *testing.T) {
+	var submissions atomic.Int32
+	f := newControllerHTTPFixtureWithCapacity(t, func(_ int, next http.Handler) http.Handler {
+		return interceptObserverOperation(next, "create", func(w http.ResponseWriter, r *http.Request) {
+			submissions.Add(1)
+			next.ServeHTTP(w, r)
+		})
+	}, 2, 1)
+	peer, err := New(t.Context(), privatePublicationConfig(t, f.app.cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	other := &controllerHTTPFixture{app: peer, key: f.key}
+	const body = `{"envVars":{"PRIVATE":"retained"}}`
+	first := submitAsync(f, "/sandboxes?async=true", "", "shared", body)
+	var accepted struct{ SandboxID string }
+	if first.Code != 202 || json.Unmarshal(first.Body.Bytes(), &accepted) != nil || accepted.SandboxID == "" {
+		t.Fatalf("first acceptance: %d %s", first.Code, first.Body)
+	}
+	waitHTTPAutoPause(t, f, accepted.SandboxID, "running")
+	// The first node has no free ports. Even a controller which would place
+	// new work elsewhere must replay without submitting to either journal.
+	for _, tc := range []struct{ path, prefer string }{
+		{"/v2/sandboxes", "respond-async"}, {"/sandboxes?async=true", ""},
+	} {
+		replay := submitAsync(other, tc.path, tc.prefer, "shared", body)
+		if replay.Code != 202 || replay.Body.String() != first.Body.String() ||
+			replay.Header().Get("Location") != "/v2/sandboxes/"+accepted.SandboxID ||
+			replay.Header().Get("Preference-Applied") != tc.prefer || replay.Header().Get("Retry-After") != "1" {
+			t.Fatalf("changed acceptance on peer: %d %v", replay.Code, replay.Header())
+		}
+	}
+	for _, tc := range []struct{ prefer, body string }{{"", body}, {"", `{}`}, {"respond-async", body + " "}} {
+		if w := submitAsync(other, "/sandboxes", tc.prefer, "shared", tc.body); w.Code != 409 {
+			t.Fatalf("accepted changed preference or body: %d", w.Code)
+		}
+	}
+	if n := submissions.Load(); n != 1 {
+		t.Fatalf("retry submitted %d additional creates", n-1)
+	}
+	requireKeyedCreate(t, submitAsync(f, "/sandboxes", "", "sync", body))
+	if w := submitAsync(other, "/sandboxes", "respond-async", "sync", body); w.Code != 409 {
+		t.Fatalf("async request reused a synchronous key: %d", w.Code)
+	}
+}
+
+func coldAsyncController(f *controllerHTTPFixture) *controllerHTTPFixture {
+	peer := &Server{sandboxGateway: &sandboxGateway{
+		cfg: f.app.cfg, router: f.app.router, apiKeyHash: f.app.apiKeyHash, wakeBaseCtx: f.app.wakeBaseCtx,
+	}}
+	peer.handler = peer.routes()
+	return &controllerHTTPFixture{app: peer, key: f.key}
+}
+
+type disconnectReplayNode struct {
+	nodeagent.Service
+	disconnect context.CancelFunc
+	lostReply  bool
+}
+
+func (n *disconnectReplayNode) reply(ctx context.Context, i core.Instance, err error) (core.Instance, error) {
+	if err == nil && i.State == "running" && n.disconnect != nil {
+		cancel := n.disconnect
+		n.disconnect = nil
+		cancel()
+		<-ctx.Done() // Last waiter has left the in-memory flight.
+		if n.lostReply {
+			return core.Instance{}, ctx.Err()
+		}
+	}
+	return i, err
+}
+
+func (n *disconnectReplayNode) Create(ctx context.Context, q nodeagent.CreateRequest) (core.Instance, error) {
+	i, err := n.Service.Create(ctx, q)
+	return n.reply(ctx, i, err)
+}
+
+func (n *disconnectReplayNode) RestoreSandbox(ctx context.Context, id string, q nodeagent.CreateRequest) (core.Instance, error) {
+	i, err := n.Service.RestoreSandbox(ctx, id, q)
+	return n.reply(ctx, i, err)
+}
+
+func TestDisconnectedKeyedReplayPreservesRunningSandbox(t *testing.T) {
+	for _, restore := range []bool{false, true} {
+		for _, lost := range []bool{false, true} {
+			t.Run(fmt.Sprintf("restore=%t/lost=%t", restore, lost), func(t *testing.T) {
+				f, _, boot := asyncHTTPFixture(t, "node-a", 3, 0, false, false)
+				boot()
+				node := f.app.router.nodes()[0]
+				body := `{}`
+				if restore {
+					source := requireKeyedCreate(t, submitAsync(f, "/sandboxes", "", "", body))
+					snap, err := node.service.Capture(t.Context(), source, "")
+					if err != nil {
+						t.Fatal(err)
+					}
+					body = fmt.Sprintf(`{"templateID":%q}`, snap.ID)
+				}
+				const path = "/sandboxes?async=true"
+				id := acceptedSandbox(t, submitAsync(f, path, "", "retry", body))
+				waitHTTPAutoPause(t, f, id, "running")
+				cold := coldAsyncController(f)
+				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+				defer cancel()
+				node.service = &disconnectReplayNode{Service: node.service, disconnect: cancel, lostReply: lost}
+				r := httptest.NewRequestWithContext(ctx, "POST", path, strings.NewReader(body))
+				r.Header.Set("X-API-KEY", f.key)
+				r.Header.Set("Idempotency-Key", "retry")
+				cold.app.ServeHTTP(httptest.NewRecorder(), r)
+				if ctx.Err() != context.Canceled {
+					t.Fatal("node did not replay the running sandbox")
+				}
+				// A second retry joins any remaining work before we inspect custody.
+				w := submitAsync(cold, path, "", "retry", body)
+				var result struct{ SandboxID, State string }
+				if w.Code != 202 || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.SandboxID != id || result.State != "running" {
+					t.Fatalf("replay lost sandbox: %d %s", w.Code, w.Body)
+				}
+				if got := f.request(f.public, "GET", "/v2/sandboxes/"+id, "", nil, 200); got["state"] != "running" {
+					t.Fatalf("disconnect retired running sandbox: %v", got)
+				}
+			})
+		}
+	}
+}
+
+func asyncIntentBody(f *controllerHTTPFixture, key string) string {
+	owner := f.app.router.nodes()[0].info.Owner
+	return fmt.Sprintf(`{"version":1,"clusterId":"test","owner":{"nodeId":%q,"incarnation":%q,"generation":1},"key":%q,"spec":{"templateID":"test","storageMode":"none","timeout":300}}`, owner.NodeID, owner.Incarnation, key)
+}
+
+func TestDeleteStartingIntentRetiresSandbox(t *testing.T) {
+	f, engine, boot := asyncHTTPFixture(t, "node-a", 1, 0, true, false)
+	accepted := f.request(f.public, "POST", "/v1/create-intents?async=true", asyncIntentBody(f, "cancel"), nil, 202)
+	id := accepted["sandboxID"].(string)
+	select {
+	case <-engine.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("startup did not reach provision")
+	}
+	f.request(f.public, "DELETE", "/v2/sandboxes/"+id, "", nil, 204)
+	for _, path := range []string{"/sandboxes/", "/v2/sandboxes/"} {
+		f.request(f.public, "GET", path+id, "", nil, 404)
+	}
+	for _, body := range []string{`{}`, `{"timeout":400}`} {
+		f.request(f.public, "POST", "/v2/sandboxes/"+id+"/connect", body, nil, 404)
+	}
+	gone := f.request(f.public, "GET", "/v1/create-intents/"+accepted["descriptor"].(string), "", nil, 410)
+	if gone["state"] != "gone" || gone["code"] != "instance_cancelled" || gone["sandbox"] != nil {
+		t.Fatalf("cancelled intent: %v", gone)
+	}
+	boot()
+	f.request(f.public, "POST", "/sandboxes", `{}`, nil, 201)
+}
+
+func TestCreateIntentSharesCreateLimitAfterReplay(t *testing.T) {
+	f, engine, boot := asyncHTTPFixture(t, "node-a", 3, 0, false, false)
+	f.app.cfg.MaxConcurrentCreates = 1
+	f.app.handler = f.app.routes()
+	const path = "/v1/create-intents"
+	first, second := asyncIntentBody(f, "first"), asyncIntentBody(f, "second")
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- submitAsync(f, path, "", "", first) }()
+	select {
+	case <-engine.entered:
+	case w := <-done:
+		t.Fatalf("first intent did not start: %d %s", w.Code, w.Body)
+	case <-time.After(3 * time.Second):
+		t.Fatal("first intent stalled")
+	}
+	replay := submitAsync(f, path, "respond-async", "", first)
+	var envelope createIntentEnvelope
+	if replay.Code != 202 || json.Unmarshal(replay.Body.Bytes(), &envelope) != nil || envelope.State != "pending" || envelope.Acceptance != "accepted" {
+		t.Fatalf("in-flight replay consumed a slot: %d %s", replay.Code, replay.Body)
+	}
+	for _, w := range []*httptest.ResponseRecorder{
+		submitAsync(f, path, "respond-async", "", second),
+		submitAsync(f, "/sandboxes?async=true", "", "", `{}`),
+	} {
+		if w.Code != 503 || w.Header().Get("Retry-After") != "1" || !strings.Contains(w.Body.String(), "too many in-flight") {
+			t.Fatalf("new work bypassed limit: %d %s", w.Code, w.Body)
+		}
+	}
+	boot()
+	if w := <-done; w.Code != 201 {
+		t.Fatalf("first intent: %d %s", w.Code, w.Body)
+	}
+	if w := submitAsync(f, path, "", "", second); w.Code != 201 {
+		t.Fatalf("released slot not reusable: %d %s", w.Code, w.Body)
+	}
+}
+
+type publishingNode struct {
+	nodeagent.Service
+	published chan struct{}
+}
+
+func (n *publishingNode) WaitReady(ctx context.Context, id string) (core.Instance, error) {
+	select {
+	case <-n.published:
+		return n.Instance(ctx, id)
+	case <-ctx.Done():
+		return core.Instance{}, ctx.Err()
+	}
+}
+
+func TestConnectWaitsThroughReadyPublication(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, service := keyedCreateServer(t)
+		f := &controllerHTTPFixture{app: s, key: "test-key"}
+		id := requireKeyedCreate(t, submitAsync(f, "/sandboxes", "", "", `{}`))
+		// Instance already reads running, but startup still owns the binding.
+		node := &publishingNode{Service: service, published: make(chan struct{})}
+		s.router.nodes()[0].service = node
+		done := make(chan *httptest.ResponseRecorder, 2)
+		for _, body := range []string{`{}`, `{"timeout":60}`} {
+			go func() { done <- submitAsync(f, "/v2/sandboxes/"+id+"/connect", "", "", body) }()
+		}
+		synctest.Wait()
+		if len(done) != 0 {
+			t.Fatal("connect raced the still-active startup")
+		}
+		close(node.published)
+		for range 2 {
+			if w := <-done; w.Code != 200 || !strings.Contains(w.Body.String(), id) {
+				t.Fatalf("connect after settlement: %d %s", w.Code, w.Body)
+			}
+		}
+		instance, err := service.Instance(t.Context(), id)
+		if err != nil || instance.ExpiresAt.Sub(instance.CreatedAt) != time.Minute {
+			t.Fatalf("connect missed extension: %v %v", instance.ExpiresAt, err)
+		}
+	})
+}
+
+func TestAsyncBatchReplayPreservesRunningState(t *testing.T) {
+	f, _, boot := asyncHTTPFixture(t, "node-a", 2, 0, false, false)
+	boot()
+	post := func(controller *controllerHTTPFixture) batchResult {
+		t.Helper()
+		w := submitAsync(controller, batchTestPath, "respond-async", "batch-retry", `{"items":[{"op":"create","templateID":"test"}]}`)
+		var batch batchResponse
+		if w.Code != 202 || json.Unmarshal(w.Body.Bytes(), &batch) != nil || len(batch.Results) != 1 || batch.Results[0].Status != 202 {
+			t.Fatalf("batch acceptance: %d %s", w.Code, w.Body)
+		}
+		return batch.Results[0]
+	}
+	first := post(f)
+	waitHTTPAutoPause(t, f, first.SandboxID, "running")
+	replay := post(coldAsyncController(f))
+	if replay.State != "running" || replay.SandboxID != first.SandboxID || replay.AccessToken != first.AccessToken {
+		t.Fatalf("batch retry changed identity or lost running state: %q %q", replay.SandboxID, replay.State)
+	}
+}
+
 func TestAsyncIdempotencyAndIntent(t *testing.T) {
 	f, engine, boot := asyncHTTPFixture(t, "node-a", 2, 0, true, false)
 	release := holdAsyncSlot(t, f)
@@ -169,17 +427,14 @@ func TestAsyncIdempotencyAndIntent(t *testing.T) {
 		t.Fatal("key replay changed acceptance or replayed a request-specific preference")
 	}
 	// Another gateway with an empty replay cache reaches the same journal.
-	peer := &Server{sandboxGateway: &sandboxGateway{cfg: f.app.cfg, router: f.app.router, apiKeyHash: f.app.apiKeyHash, wakeBaseCtx: t.Context()}}
-	peer.handler = peer.routes()
-	cold := &controllerHTTPFixture{app: peer, key: f.key}
+	cold := coldAsyncController(f)
 	if got := acceptedSandbox(t, submitAsync(cold, "/sandboxes?async=true", "", "repeat", `{}`)); got != id {
 		t.Fatalf("new controller reminted %s as %s", id, got)
 	}
 	if conflict := submitAsync(f, "/sandboxes?async=true", "", "repeat", `{"timeout":2}`); conflict.Code != 409 {
 		t.Fatalf("changed keyed request: %d", conflict.Code)
 	}
-	owner := f.app.router.nodes()[0].info.Owner
-	body := fmt.Sprintf(`{"version":1,"clusterId":"test","owner":{"nodeId":%q,"incarnation":%q,"generation":1},"key":"train","spec":{"templateID":"test","storageMode":"none","timeout":300}}`, owner.NodeID, owner.Incarnation)
+	body := asyncIntentBody(f, "train")
 	intent := submitAsync(f, "/v1/create-intents?async=true", "", "", body)
 	var envelope createIntentEnvelope
 	if intent.Code != 202 || json.Unmarshal(intent.Body.Bytes(), &envelope) != nil || envelope.Descriptor == "" || envelope.Acceptance != "accepted" || envelope.State != "pending" || envelope.Sandbox != nil {

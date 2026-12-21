@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"regexp"
 
@@ -126,24 +127,28 @@ func (s *sandboxGateway) connect(w http.ResponseWriter, r *http.Request) {
 	// Check current state first so suspended sandboxes auto-resume per E2B v2.55.0
 	// (returning 201 Created), while running sandboxes retain the exact 200 OK path.
 	lookup := trace.Start("connect", "instance")
-	instance, err := node.service.Instance(r.Context(), id)
-	waiting := err == nil && (instance.State == "queued" || instance.State == "starting")
-	if waiting {
-		if waiter, ok := node.service.(interface {
-			WaitReady(context.Context, string) (core.Instance, error)
-		}); ok {
-			instance, err = waiter.WaitReady(r.Context(), id)
-		} else {
-			err = nodeagent.ErrConflict
-		}
+	// A ready journal row can precede the release of the startup's mutation
+	// fence. WaitReady also covers that window and is an instant read otherwise.
+	var instance core.Instance
+	if waiter, ok := node.service.(interface {
+		WaitReady(context.Context, string) (core.Instance, error)
+	}); ok {
+		instance, err = waiter.WaitReady(r.Context(), id)
+	} else {
+		instance, err = node.service.Instance(r.Context(), id)
 	}
 	lookup.End()
 	if instance.State == "failed" {
 		reject(w, http.StatusBadGateway, "sandbox startup failed")
 		return
 	}
-	if waiting && err != nil {
+	var execution *nodeagent.Error
+	if errors.As(err, &execution) && execution.Code == "startup_wait_unavailable" {
 		s.instanceError(w, err)
+		return
+	}
+	if err == nil && (instance.State == "queued" || instance.State == "starting") {
+		s.instanceError(w, nodeagent.ErrConflict)
 		return
 	}
 	if err == nil && (instance.State == "paused" || instance.State == "hibernated" || instance.State == "remote-hibernated") {

@@ -211,6 +211,9 @@ func (a *Agent) createResultLocked(q CreateResultRequest) response {
 	if hasDeadline && deadline > 0 {
 		expired = !a.wallTime().Before(time.Unix(0, deadline))
 	}
+	if bindingPhase == "cancelled" && historical.Code == "instance_cancelled" {
+		return createResultResponse("accepted", "gone", historical.Code)
+	}
 	if cancelled || bindingPhase == "cancelled" || bindingPhase == "cancelling" || expired {
 		return createResultResponse("accepted", "gone", "")
 	}

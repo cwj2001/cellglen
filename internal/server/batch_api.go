@@ -24,7 +24,7 @@ const (
 // BatchSandboxService delegates create and delete to the control plane.
 // Implementations authenticate the caller from the shared, read-only request.
 type BatchSandboxService interface {
-	CreateSandbox(r *http.Request, req BatchCreateSpec) (nodeagent.SandboxIdentity, error)
+	CreateSandbox(r *http.Request, req BatchCreateSpec) (nodeagent.SandboxIdentity, string, error)
 	DeleteSandbox(r *http.Request, id nodeagent.SandboxIdentity) error
 }
 
@@ -202,7 +202,7 @@ func (h *BatchHandler) execute(r *http.Request, item *batchItem, deterministic *
 		if h.sandboxes == nil {
 			return nodeagent.ErrRewindBackendUnavailable
 		}
-		id, err := h.sandboxes.CreateSandbox(r, BatchCreateSpec{
+		id, state, err := h.sandboxes.CreateSandbox(r, BatchCreateSpec{
 			TemplateID: item.TemplateID.value, TimeoutSeconds: item.TimeoutSeconds,
 			Metadata: item.Metadata.value, Deterministic: deterministic,
 		})
@@ -211,7 +211,7 @@ func (h *BatchHandler) execute(r *http.Request, item *batchItem, deterministic *
 		}
 		result.Status, result.SandboxID = http.StatusCreated, id.SandboxID
 		if asyncRequested(r) {
-			result.Status, result.State = http.StatusAccepted, "queued"
+			result.Status, result.State = http.StatusAccepted, state
 		}
 		result.EnvdPort, result.TemplateID, result.AccessToken = id.EnvdPort, id.TemplateID, id.AccessToken
 		return nil

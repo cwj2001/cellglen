@@ -348,6 +348,12 @@ func (s *sandboxGateway) postCreateIntent(w http.ResponseWriter, r *http.Request
 		s.writeCreateIntent(w, true, locator, before, false)
 		return
 	}
+	if s.cfg.MaxConcurrentCreates > 0 {
+		if !s.acquireCreateSlot(w) {
+			return
+		}
+		defer s.creating.Add(-1)
+	}
 	resolvedManifest, status, code := s.createIntentAdmission(r.Context(), locator.Owner, command)
 	if status != 0 {
 		result := nodeagent.CreateResult{Acceptance: "unaccepted", State: "not_accepted", Code: code}
