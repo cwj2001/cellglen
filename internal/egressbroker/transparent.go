@@ -77,6 +77,12 @@ type Options struct {
 	HardProtected     []netip.Prefix
 	TopologyProtected []netip.Prefix
 	NodeID            string
+	// CredentialProvider overrides the configured remote provider and remains caller-owned.
+	CredentialProvider CredentialProvider
+	// EnvelopeKey is an optional AES-256 key for sandbox dynamic rules.
+	EnvelopeKey []byte
+	// ClusterID binds rules envelopes to a cluster; defaults to NodeID.
+	ClusterID string
 	// SkipFileCheck skips startup secretFile/caFile probing when tests exercise
 	// dynamic file faults. Production callers leave this false.
 	SkipFileCheck bool
@@ -110,6 +116,11 @@ type Broker struct {
 	routeList        []string
 	dynamicTransport *http.Transport
 	dynamicClient    *http.Client
+	provider         CredentialProvider
+	ownedProvider    *RemoteCredentialProvider
+	envelopeMu       sync.RWMutex
+	envelopeKey      []byte
+	clusterID        string
 	clock            func() time.Time
 	auditSink        func(AuditEvent)
 	nodeID           string
@@ -120,12 +131,15 @@ type Broker struct {
 // caFile PEM bundles unless opts.SkipFileCheck is set) and initializes
 // per-route TLS-pinned, SSRF-protected, no-redirect HTTP transports.
 func NewBroker(cfg Config, opts Options) (*Broker, error) {
-	norm, err := normalizeConfig(cfg, opts.AllowEmptyRoutes)
+	if len(opts.EnvelopeKey) != 0 && len(opts.EnvelopeKey) != RulesEnvelopeKeySize {
+		return nil, errors.New("dynamic rules envelope: invalid key length")
+	}
+	norm, err := normalizeConfig(cfg, opts)
 	if err != nil {
 		return nil, err
 	}
-	if !opts.SkipFileCheck && (len(norm.Routes) > 0 || norm.DynamicCAFile != "") {
-		if err := ValidateConfigFiles(norm); err != nil {
+	if !opts.SkipFileCheck {
+		if err := validateConfigFiles(norm); err != nil {
 			return nil, err
 		}
 	}
@@ -258,6 +272,23 @@ func NewBroker(cfg Config, opts Options) (*Broker, error) {
 			return http.ErrUseLastResponse
 		},
 	}
+	provider := opts.CredentialProvider
+	var ownedProvider *RemoteCredentialProvider
+	if provider == nil && norm.CredentialProvider != nil {
+		pCfg := *norm.CredentialProvider
+		if pCfg.Now == nil {
+			pCfg.Now = clock
+		}
+		ownedProvider, err = NewRemoteCredentialProvider(pCfg)
+		if err != nil {
+			return nil, err
+		}
+		provider = ownedProvider
+	}
+	clusterID := opts.ClusterID
+	if clusterID == "" {
+		clusterID = opts.NodeID
+	}
 	return &Broker{
 		cfg:              norm,
 		routes:           routes,
@@ -266,6 +297,10 @@ func NewBroker(cfg Config, opts Options) (*Broker, error) {
 		routeList:        routeList,
 		dynamicTransport: dynamicTransport,
 		dynamicClient:    dynamicClient,
+		provider:         provider,
+		ownedProvider:    ownedProvider,
+		envelopeKey:      slices.Clone(opts.EnvelopeKey),
+		clusterID:        clusterID,
 		clock:            clock,
 		auditSink:        opts.AuditSink,
 		nodeID:           opts.NodeID,
@@ -371,9 +406,37 @@ func (b *Broker) GenerateSandboxPlaceholders(names []string) (placeholders map[s
 	return placeholders, envVars, nil
 }
 
-// Close closes all idle upstream connections owned by this broker.
+// HasEnvelopeKey reports whether the broker can use a configured rules key.
+func (b *Broker) HasEnvelopeKey() bool {
+	b.envelopeMu.RLock()
+	defer b.envelopeMu.RUnlock()
+	return len(b.envelopeKey) == RulesEnvelopeKeySize
+}
+
+// SealDynamicRoutes encrypts routes for this broker's cluster and sandbox.
+func (b *Broker) SealDynamicRoutes(sandboxID string, routes []DynamicRoute) ([]byte, error) {
+	b.envelopeMu.RLock()
+	defer b.envelopeMu.RUnlock()
+	return SealDynamicRoutes(b.envelopeKey, b.clusterID, sandboxID, routes)
+}
+
+// OpenDynamicRoutes authenticates and opens this sandbox's rules envelope.
+func (b *Broker) OpenDynamicRoutes(sandboxID string, envelope []byte) ([]DynamicRoute, error) {
+	b.envelopeMu.RLock()
+	defer b.envelopeMu.RUnlock()
+	return OpenDynamicRoutes(b.envelopeKey, b.clusterID, sandboxID, envelope)
+}
+
+// Close wipes the rules key and closes the broker's provider and idle connections.
 func (b *Broker) Close() {
 	b.closeOnce.Do(func() {
+		b.envelopeMu.Lock()
+		clear(b.envelopeKey)
+		b.envelopeKey = nil
+		b.envelopeMu.Unlock()
+		if b.ownedProvider != nil {
+			_ = b.ownedProvider.Close()
+		}
 		for _, r := range b.routes {
 			r.transport.CloseIdleConnections()
 		}
@@ -918,29 +981,18 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 		}
 	}
 
-	// 8. Check declared request body size early before reading secret file.
+	// 8. Check declared request body size before resolving any credentials.
 	if r.ContentLength > b.cfg.MaxRequestBodyBytes {
 		deny(http.StatusRequestEntityTooLarge, "body_too_large", "egress broker request body too large")
 		return
 	}
 
-	// 9. Load host-only secret strictly from 0600 file (static) or RAM-only dynamic headers.
-	var secret []byte
-	if staticGranted {
-		secret, err = readSecretFile(route.secretFile)
-		if err != nil {
-			deny(http.StatusServiceUnavailable, "secret_unavailable", "egress broker credential unavailable")
-			return
-		}
-	}
-
-	// 10. Bind outbound request lifecycle to request context, lease expiry, and A1 StreamCtx.
+	// 9. Bind credential resolution and upstream I/O to the request, lease and A1 stream.
 	reqCtx, cancelReq := context.WithDeadline(r.Context(), grant.ExpiresAt)
 	defer cancelReq()
 	var revoked atomic.Bool
 	if grant.StreamCtx != nil {
 		if grant.StreamCtx.Err() != nil {
-			clear(secret)
 			deny(http.StatusForbidden, "revoked", "egress broker authorization revoked")
 			return
 		}
@@ -984,7 +1036,6 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 	}
 	outReq, err := http.NewRequestWithContext(reqCtx, r.Method, targetURL.String(), body)
 	if err != nil {
-		clear(secret)
 		deny(http.StatusBadRequest, "invalid_path", "egress broker invalid upstream request")
 		return
 	}
@@ -992,25 +1043,72 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 	outReq.Host = reqHostHeader
 	outReq.ContentLength = r.ContentLength
 
+	// 10. Resolve only the winning route's credential, never a guest-selected header.
+	redactSecrets := make([]string, 0, 2*(len(dynRoute.Headers)+1))
+	recordHeader := func(val string) {
+		redactSecrets = append(redactSecrets, val)
+		if _, tok, ok := strings.Cut(val, " "); ok && len(tok) >= 8 {
+			redactSecrets = append(redactSecrets, tok)
+		}
+	}
+	var injectName, injectValue string
+	if staticGranted && route.secretFile != "" {
+		secret, err := readSecretFile(route.secretFile)
+		if err != nil {
+			deny(http.StatusServiceUnavailable, "secret_unavailable", "egress broker credential unavailable")
+			return
+		}
+		injectName, injectValue = route.headerName, string(secret)
+		clear(secret)
+		redactSecrets = append(redactSecrets, injectValue)
+	} else if staticGranted || dynRoute.ProviderRoute != "" {
+		if b.provider == nil {
+			deny(http.StatusServiceUnavailable, "secret_unavailable", "egress broker credential unavailable")
+			return
+		}
+		providerRoute := dynRoute.ProviderRoute
+		if staticGranted {
+			providerRoute = route.name
+		}
+		cred, err := b.provider.Resolve(reqCtx, CredentialRequest{
+			SandboxID: grant.SandboxID, Route: providerRoute, Host: sni, Method: r.Method,
+		})
+		if err != nil || !validHeaderToken(cred.HeaderName) || len(cred.HeaderValue) == 0 ||
+			(staticGranted && route.headerName != "" && !strings.EqualFold(route.headerName, cred.HeaderName)) {
+			clear(cred.HeaderValue)
+			deny(http.StatusServiceUnavailable, "secret_unavailable", "egress broker credential unavailable")
+			return
+		}
+		injectName, injectValue = cred.HeaderName, string(cred.HeaderValue)
+		clear(cred.HeaderValue)
+		recordHeader(injectValue)
+	}
+
 	var client *http.Client
 	if staticGranted {
-		// Strip all guest instances of route.headerName, Proxy-Authorization, and hop-by-hop headers.
-		copyFilteredHeaders(outReq.Header, r.Header, route.headerName)
-		// Inject real host credential strictly on the outbound host->upstream request.
-		outReq.Header.Set(route.headerName, route.headerPrefix+string(secret))
-		clear(secret)
+		copyFilteredHeaders(outReq.Header, r.Header, injectName)
+		outReq.Header.Set(injectName, route.headerPrefix+injectValue)
 		client = route.client
 	} else {
-		stripSet := make(map[string]struct{}, len(dynRoute.Headers))
+		stripSet := make(map[string]struct{}, len(dynRoute.Headers)+1)
+		if injectName != "" {
+			stripSet[strings.ToLower(injectName)] = struct{}{}
+		}
 		for k := range dynRoute.Headers {
 			stripSet[strings.ToLower(k)] = struct{}{}
 		}
 		copyFilteredHeadersStripSet(outReq.Header, r.Header, stripSet)
 		for k, v := range dynRoute.Headers {
-			outReq.Header.Set(k, string(v))
+			val := string(v)
+			outReq.Header.Set(k, val)
+			recordHeader(val)
+		}
+		if injectName != "" {
+			outReq.Header.Set(injectName, injectValue)
 		}
 		client = b.dynamicClient
 	}
+	defer clear(redactSecrets)
 
 	resp, err := client.Do(outReq)
 	if err != nil {
@@ -1043,6 +1141,11 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 	defer stopBodyClose()
 
 	copyFilteredHeaders(w.Header(), resp.Header, "")
+	// Replacing an echoed credential can change the length of a streamed body.
+	if len(redactSecrets) > 0 && r.Method != http.MethodHead && resp.StatusCode >= 200 &&
+		resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotModified {
+		w.Header().Del("Content-Length")
+	}
 	w.WriteHeader(resp.StatusCode)
 	allowEv := audit
 	allowEv.Status = resp.StatusCode
@@ -1074,13 +1177,25 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 		flusher.Flush()
 	}
 
+	if resp.Body == http.NoBody {
+		return
+	}
+	streamReader := RedactingReader(resp.Body, redactSecrets, "[REDACTED]")
+	if rr, ok := streamReader.(*redactingReader); ok {
+		// A revoked or disconnected stream may never reach the reader's EOF cleanup.
+		defer func() {
+			clear(rr.buf)
+			clear(rr.secrets)
+		}()
+	}
 	buf := make([]byte, 32<<10)
+	defer clear(buf)
 	for {
 		checkStreamAbort()
 		if reqCtx.Err() != nil {
 			return
 		}
-		n, readErr := resp.Body.Read(buf)
+		n, readErr := streamReader.Read(buf)
 		if n > 0 {
 			checkStreamAbort()
 			if reqCtx.Err() != nil {

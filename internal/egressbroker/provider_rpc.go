@@ -61,15 +61,15 @@ type CredentialProvider interface {
 
 // RemoteCredentialProviderConfig selects exactly one local socket or mTLS endpoint.
 type RemoteCredentialProviderConfig struct {
-	SocketPath      string        // Canonical absolute Unix socket path.
-	Endpoint        string        // HTTPS base URL, optionally including a path prefix.
-	TLSConfig       *tls.Config   // Required for HTTPS; must supply a client certificate.
-	Timeout         time.Duration // Per RPC; defaults to 5s, maximum 30s.
-	RefreshMargin   time.Duration // Stop reusing credentials this early; defaults to 30s.
-	MaxCacheEntries int           // Defaults to 4096.
-	Now             func() time.Time
+	SocketPath      string           `json:"socketPath,omitempty"`      // Canonical absolute Unix socket path.
+	Endpoint        string           `json:"endpoint,omitempty"`        // HTTPS base URL, optionally including a path prefix.
+	TLSConfig       *tls.Config      `json:"-"`                         // Required for HTTPS; must supply a client certificate.
+	Timeout         time.Duration    `json:"timeout,omitempty"`         // Per RPC; defaults to 5s, maximum 30s.
+	RefreshMargin   time.Duration    `json:"refreshMargin,omitempty"`   // Stop reusing credentials this early; defaults to 30s.
+	MaxCacheEntries int              `json:"maxCacheEntries,omitempty"` // Defaults to 4096.
+	Now             func() time.Time `json:"-"`
 
-	transport http.RoundTripper // Test-only transport override.
+	transport http.RoundTripper `json:"-"` // Test-only transport override.
 }
 
 // RemoteCredentialProvider resolves and caches credentials concurrently. Close

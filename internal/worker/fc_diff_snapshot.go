@@ -49,6 +49,7 @@ const (
 	fcDiffMaxMetaBytes    = 64 << 10
 	fcDiffIOBufferSize    = 256 << 10
 	fcParentMemName       = "parent-mem.diff.zst"
+	fcMaxUFFDDiffLayers   = 4
 )
 
 const (
@@ -178,9 +179,10 @@ type fcSnapshotBase struct {
 }
 
 type fcHibernationMetadata struct {
-	Schema     string `json:"schema"`
-	Mode       string `json:"mode"`
-	TemplateID string `json:"templateID,omitempty"`
+	Schema           string `json:"schema"`
+	Mode             string `json:"mode"`
+	TemplateID       string `json:"templateID,omitempty"`
+	ParentSnapshotID string `json:"parentSnapshotID,omitempty"`
 	fcSnapshotBase
 	MemLogicalBytes    int64                `json:"memLogicalBytes"`
 	RootfsLogicalBytes int64                `json:"rootfsLogicalBytes"`
@@ -198,6 +200,12 @@ type fcHibernationPayload struct {
 	DataBytes        int64  `json:"dataBytes"`
 	ExtentCount      int64  `json:"extentCount"`
 	PayloadSHA256    string `json:"payloadSHA256"` // FCSDC1 header + index, or entire uncompressed legacy stream
+}
+
+// LayeredDiffSource names one memory diff and its integrity evidence.
+type LayeredDiffSource struct {
+	Path    string
+	Payload fcHibernationPayload
 }
 
 func fcLogicalSize(size int64) bool { return size > 0 && size <= fcDiffMaxLogicalBytes }
@@ -231,6 +239,9 @@ func (p fcHibernationPayload) valid(name string, size int64) bool {
 func (m *fcHibernationMetadata) validate() error {
 	if m.Schema != fcHibernationSchema || m.TemplateID != "" && !identifier.MatchString(m.TemplateID) {
 		return errors.New("invalid Firecracker hibernation identity")
+	}
+	if m.ParentSnapshotID != "" && (m.Mode != fcHibernationModeDiff || !identifier.MatchString(m.ParentSnapshotID) || m.ParentSnapshotID == m.BaseSnapshotID) {
+		return errors.New("invalid Firecracker hibernation parent")
 	}
 	switch m.Mode {
 	case fcHibernationModeDiff:
@@ -297,11 +308,16 @@ func fcVerifyFileSHA256(ctx context.Context, path string, expectedSize int64, ex
 		return err
 	}
 	defer in.Close()
+	return in.verifySHA256(ctx, expectedSize, expectedSHA256)
+}
+
+// Verify the opened inode, so a pager can retain it without a second lookup.
+func (in *fcImage) verifySHA256(ctx context.Context, expectedSize int64, expectedSHA256 string) error {
 	if in.before.Size != expectedSize {
 		return errors.New("Firecracker image size mismatch")
 	}
 	h := sha256.New()
-	if err = fcCopyN(h, archiveContextReader{ctx, in}, expectedSize); err != nil {
+	if err := fcCopyN(h, archiveContextReader{ctx, in}, expectedSize); err != nil {
 		return err
 	}
 	if hex.EncodeToString(h.Sum(nil)) != expectedSHA256 {
@@ -314,9 +330,7 @@ func (m *fcHibernationMetadata) provePayloads(ctx context.Context, dir string) e
 	return m.proveLocalPayloads(ctx, dir, true)
 }
 
-// A pinned remote RAM image replaces only the memory member. The publication
-// marker, descriptor, disk and state must still be proven locally.
-func (m *fcHibernationMetadata) proveLocalPayloads(ctx context.Context, dir string, includeMem bool) error {
+func fcCheckHibernationMarker(dir string) error {
 	marker, err := openFCImage(filepath.Join(dir, "complete"), os.O_RDONLY, 2)
 	if err != nil {
 		return err
@@ -326,6 +340,51 @@ func (m *fcHibernationMetadata) proveLocalPayloads(ctx context.Context, dir stri
 	marker.Close()
 	if err != nil || string(contents[:]) != "1\n" {
 		return errors.New("Firecracker hibernation publication incomplete")
+	}
+	return nil
+}
+
+// Only memory is incremental across captures. Disk and state come from the
+// head. Resolve published siblings newest first, counting the head as layer 1.
+func (m *fcHibernationMetadata) memoryAncestors(ctx context.Context, dir string) ([]LayeredDiffSource, error) {
+	if err := m.validate(); err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{filepath.Base(dir): true}
+	ancestors := make([]LayeredDiffSource, 0, fcMaxUFFDDiffLayers-1)
+	for id := m.ParentSnapshotID; id != ""; {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if seen[id] || len(seen) >= fcMaxUFFDDiffLayers {
+			return nil, errors.New("cyclic or too deep Firecracker memory diff chain")
+		}
+		seen[id] = true
+		parentDir := filepath.Join(filepath.Dir(dir), id)
+		if info, err := os.Lstat(parentDir); err != nil || !info.IsDir() {
+			return nil, fmt.Errorf("invalid Firecracker memory parent directory %q", id)
+		}
+		if err := fcCheckHibernationMarker(parentDir); err != nil {
+			return nil, err
+		}
+		parent, err := readFCHibernation(parentDir)
+		if err != nil {
+			return nil, err
+		}
+		if parent == nil || parent.Mode != fcHibernationModeDiff || parent.fcSnapshotBase != m.fcSnapshotBase || parent.MemLogicalBytes != m.MemLogicalBytes {
+			return nil, fmt.Errorf("incompatible Firecracker memory parent %q", id)
+		}
+		ancestors = append(ancestors, LayeredDiffSource{Path: filepath.Join(parentDir, parent.MemPayload.File), Payload: parent.MemPayload})
+		id = parent.ParentSnapshotID
+	}
+	return ancestors, nil
+}
+
+// Remote RAM replaces the memory member; layered UFFD verifies it on its
+// pinned descriptor. Both still require the marker, descriptor, disk and state.
+func (m *fcHibernationMetadata) proveLocalPayloads(ctx context.Context, dir string, includeMem bool) error {
+	if err := fcCheckHibernationMarker(dir); err != nil {
+		return err
 	}
 	d, _, err := readFCDescriptor(dir)
 	if err != nil || !m.matches(d) {
@@ -352,6 +411,20 @@ func (m *fcHibernationMetadata) prove(ctx context.Context, dir string) error {
 	}
 	g, ctx := errgroup.WithContext(ctx)
 	g.Go(func() error { return m.provePayloads(ctx, dir) })
+	if m.ParentSnapshotID != "" {
+		g.Go(func() error {
+			ancestors, err := m.memoryAncestors(ctx, dir)
+			if err != nil {
+				return err
+			}
+			for _, src := range ancestors {
+				if err := fcVerifyFileSHA256(ctx, src.Path, src.Payload.CompressedBytes, src.Payload.CompressedSHA256); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
 	g.Go(func() error {
 		base, err := m.fcSnapshotBase.open(ctx, filepath.Join(filepath.Dir(dir), m.BaseSnapshotID))
 		if err != nil {
@@ -1901,10 +1974,22 @@ func (m *fcHibernationMetadata) materialize(ctx context.Context, dir string, bas
 				}
 				defer func() { err = errors.Join(err, parent.Close()) }()
 			}
-			err = decodeFCPayload(ctx, filepath.Join(dir, item.p.File), item.p, item.size, parent, func(off int64, data []byte) error {
+			apply := func(off int64, data []byte) error {
 				_, err := out.WriteAt(data, off)
 				return err
-			})
+			}
+			if item.name == "snapshot.mem" && m.ParentSnapshotID != "" {
+				ancestors, err := m.memoryAncestors(ctx, dir)
+				if err != nil {
+					return err
+				}
+				for _, src := range slices.Backward(ancestors) {
+					if err := decodeFCPayload(ctx, src.Path, src.Payload, item.size, nil, apply); err != nil {
+						return fmt.Errorf("decode parent memory: %w", err)
+					}
+				}
+			}
+			err = decodeFCPayload(ctx, filepath.Join(dir, item.p.File), item.p, item.size, parent, apply)
 			if err != nil {
 				return fmt.Errorf("decode %s: %w", item.name, err)
 			}

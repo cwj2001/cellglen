@@ -22,7 +22,7 @@ func TestS3FIFOBasic(t *testing.T) {
 	}
 	c.Remove("a")
 	c.Remove("a")
-	if _, ok := c.Get("a"); ok || c.Len() != 1 || c.Bytes() != 3 {
+	if _, ok := c.Get("a"); ok || c.Has("a") || c.Len() != 1 || c.Bytes() != 3 || c.Evictions() != 0 {
 		t.Fatalf("after removal: hit = %v, %d entries, %d bytes", ok, c.Len(), c.Bytes())
 	}
 	c.Add("empty", nil)

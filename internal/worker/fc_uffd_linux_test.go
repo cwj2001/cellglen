@@ -325,6 +325,200 @@ func fcCheckChunkBatches(t *testing.T, b firecracker.UFFDBacking, want []byte) {
 	}
 }
 
+func fcReplaceHibernation(t *testing.T, dir string, m *fcHibernationMetadata) {
+	t.Helper()
+	path := filepath.Join(dir, fcHibernationMetaName)
+	fcMust(t, os.Remove(path))
+	fcMust(t, writeFCJSON(path, m))
+}
+
+func TestFCUFFDLayeredOverlayRestore(t *testing.T) {
+	const page, size = fcSparsePageSize, 5 * fcSparsePageSize
+	ctx := t.Context()
+	f := &Firecracker{w: &Worker{config: Config{Home: t.TempDir()}}, driver: &fcAbsentDriver{}}
+	dir := func(id string) string { return filepath.Join(f.Config().Home, "snapshots", id) }
+	fcMust(t, os.MkdirAll(dir("base"), 0700))
+	mem, root := filepath.Join(dir("base"), "snapshot.mem"), filepath.Join(dir("base"), "rootfs.ext4")
+	raw := bytes.Repeat([]byte{0xba}, size)
+	fcMust(t, os.WriteFile(mem, raw, 0600))
+	fcSparseDisk(t, root, page)
+	base := fcTestBase(t, dir("base"))
+	// Encode only the specified changes relative to the common template.
+	layer := func(id, parent string, first int, values ...byte) *fcHibernationMetadata {
+		t.Helper()
+		image := bytes.Clone(raw)
+		for i, value := range values {
+			copy(image[(first+i)*page:], bytes.Repeat([]byte{value}, page))
+		}
+		fcMust(t, os.Mkdir(dir(id), 0700))
+		fcMust(t, os.WriteFile(filepath.Join(dir(id), "snapshot.mem"), image, 0600))
+		m := fcTestEncode(t, dir(id), fcHibernationSource{rootfs: root, base: base})
+		if parent != "" {
+			m.ParentSnapshotID = parent
+			fcReplaceHibernation(t, dir(id), m)
+		}
+		return m
+	}
+	parent := layer("parent", "", 0, 0x51, 0x52, 0x53)
+	child := layer("child", "parent", 0, 0x63, 0)
+	want := bytes.Clone(raw)
+	copy(want, bytes.Repeat([]byte{0x63}, page))
+	clear(want[page : 2*page])
+	copy(want[2*page:], bytes.Repeat([]byte{0x53}, page))
+	diffs := []LayeredDiffSource{
+		{Path: filepath.Join(dir("child"), child.MemPayload.File), Payload: child.MemPayload},
+		{Path: filepath.Join(dir("parent"), parent.MemPayload.File), Payload: parent.MemPayload},
+	}
+	fcMust(t, child.prove(ctx, dir("child")))
+	out := t.TempDir()
+	fcMust(t, child.materialize(ctx, dir("child"), base, fcMaterialization{memDir: out, rootfsDir: out}))
+	fcAssertImage(t, filepath.Join(out, "snapshot.mem"), want, firecracker.RestoreInputMode)
+
+	pin := func(id string, m *fcHibernationMetadata) firecracker.UFFDBacking {
+		t.Helper()
+		vm := t.TempDir()
+		b, err := fcTestPinnedMemOverlay(t, dir(id), vm, m, base)
+		fcMust(t, err)
+		t.Cleanup(func() { fcMust(t, b.Close()) })
+		if id == "child" {
+			fcAssertImage(t, filepath.Join(vm, fcParentMemName), fcBytes(t, diffs[0].Path), 0600)
+			fcAssertImage(t, filepath.Join(vm, "parent-mem-1.diff.zst"), fcBytes(t, diffs[1].Path), 0600)
+		}
+		return b
+	}
+	first := pin("child", child)
+	if _, ok := first.(*LayeredChunkUFFDBacking); !ok {
+		t.Fatalf("layered pin returned %T", first)
+	}
+	fcCheckChunkBatches(t, first, want)
+	fcMust(t, first.Close())
+	// A second branch and the direct builder must not read compressed data
+	// again, even though the two VM directories own distinct cloned files.
+	direct, err := fcBuildLayeredOverlayMemBacking(ctx, mem, diffs, size)
+	fcMust(t, err)
+	defer direct.Close()
+	for _, backing := range []firecracker.UFFDBacking{pin("child", child), direct} {
+		b, ok := backing.(*LayeredChunkUFFDBacking)
+		if !ok {
+			t.Fatalf("layered restore returned %T", backing)
+		}
+		fcCheckChunkBatches(t, b, want)
+		if s := b.Stats(); s.SharedCacheHits < 2 || s.CompressedBytesRead != 0 || s.SharedCacheMisses != 0 {
+			t.Fatalf("branch did not reuse both verified layers: %+v", s)
+		}
+		fcMust(t, b.Close())
+	}
+	single, err := fcBuildLayeredOverlayMemBacking(ctx, mem, diffs[1:], size)
+	fcMust(t, err)
+	defer single.Close()
+	for _, b := range []firecracker.UFFDBacking{pin("parent", parent), single} {
+		if _, ok := b.(*ChunkIndexedUFFDBacking); !ok {
+			t.Fatalf("single-layer fast path returned %T", b)
+		}
+		fcMust(t, b.Close())
+	}
+
+	t.Run("rollback", func(t *testing.T) {
+		vm := t.TempDir()
+		existing := filepath.Join(vm, "parent-mem-1.diff.zst")
+		fcMust(t, os.WriteFile(existing, []byte("unrelated"), 0600))
+		before := fcUFFDFDCount(t)
+		if b, err := fcTestPinnedMemOverlay(t, dir("child"), vm, child, base); b != nil || !errors.Is(err, os.ErrExist) {
+			t.Fatalf("pinned over existing ancestor: %T, %v", b, err)
+		}
+		if _, err := os.Stat(filepath.Join(vm, fcParentMemName)); !os.IsNotExist(err) || fcUFFDFDCount(t) != before {
+			t.Fatal("partial pin leaked a file or descriptor")
+		}
+		fcAssertImage(t, existing, []byte("unrelated"), 0600)
+	})
+
+	t.Run("depth and retention", func(t *testing.T) {
+		layer("third", "child", 3, 0x73)
+		fourth := layer("fourth", "third", 3, 0x84)
+		want := bytes.Clone(want)
+		copy(want[3*page:], bytes.Repeat([]byte{0x84}, page))
+		fcMust(t, fourth.prove(ctx, dir("fourth")))
+		fcCheckChunkBatches(t, pin("fourth", fourth), want)
+		out := t.TempDir()
+		fcMust(t, fourth.materialize(ctx, dir("fourth"), base, fcMaterialization{memDir: out, rootfsDir: out}))
+		fcAssertImage(t, filepath.Join(out, "snapshot.mem"), want, firecracker.RestoreInputMode)
+		for _, id := range []string{"base", "parent", "child", "third", "other"} {
+			fcAssertBacking(t, f, core.Instance{ID: "guest"}, "fourth", id, id != "other")
+		}
+		fifth := layer("fifth", "fourth", 4, 0x95)
+		if o, err := fcOpenUFFDOverlay(ctx, dir("fifth"), fifth, base); err == nil || o != nil || fifth.prove(ctx, dir("fifth")) == nil {
+			t.Fatal("accepted five memory diffs")
+		}
+	})
+
+	for _, id := range []string{"../other", child.BaseSnapshotID} {
+		bad := *child
+		bad.ParentSnapshotID = id
+		if bad.validate() == nil {
+			t.Fatalf("accepted invalid parent %q", id)
+		}
+	}
+	asFull := func(p *fcHibernationMetadata) {
+		p.Mode, p.fcSnapshotBase = fcHibernationModeFull, fcSnapshotBase{}
+		p.MemPayload.File, p.RootfsPayload.File = "mem.full.zst", "rootfs.full.zst"
+	}
+	full := *child
+	asFull(&full)
+	if full.validate() == nil {
+		t.Fatal("standalone hibernation accepted a parent")
+	}
+	for name, mutate := range map[string]func(*fcHibernationMetadata){
+		"cycle":  func(p *fcHibernationMetadata) { p.ParentSnapshotID = "child" },
+		"base":   func(p *fcHibernationMetadata) { p.BaseRootfsSHA256 = strings.Repeat("a", 64) },
+		"size":   func(p *fcHibernationMetadata) { p.BaseMemBytes += page; p.MemLogicalBytes += page },
+		"digest": func(p *fcHibernationMetadata) { p.MemPayload.CompressedSHA256 = strings.Repeat("b", 64) },
+		"full":   asFull,
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := *parent
+			mutate(&p)
+			fcReplaceHibernation(t, dir("parent"), &p)
+			defer fcReplaceHibernation(t, dir("parent"), parent)
+			if o, err := fcOpenUFFDOverlay(ctx, dir("child"), child, base); err == nil || o != nil || child.prove(ctx, dir("child")) == nil {
+				t.Fatal("accepted invalid ancestor")
+			}
+		})
+	}
+
+	t.Run("incomplete", func(t *testing.T) {
+		path := filepath.Join(dir("parent"), "complete")
+		fcMust(t, os.Remove(path))
+		defer func() { fcMust(t, writeSynced(path)) }()
+		if o, err := fcOpenUFFDOverlay(ctx, dir("child"), child, base); err == nil || o != nil || child.prove(ctx, dir("child")) == nil {
+			t.Fatal("accepted unpublished parent")
+		}
+	})
+	t.Run("legacy layer", func(t *testing.T) {
+		fcMust(t, os.Mkdir(dir("legacy"), 0700))
+		path := filepath.Join(dir("legacy"), "dirty")
+		fcMust(t, os.WriteFile(path, want, 0600))
+		legacy := *parent
+		legacy.MemPayload = fcUFFDEncodeDiff(t, mem, path, size)
+		fcMust(t, writeFCJSON(filepath.Join(dir("legacy"), fcHibernationMetaName), legacy))
+		fcMust(t, writeSynced(filepath.Join(dir("legacy"), "complete")))
+		head := *child
+		head.ParentSnapshotID = "legacy"
+		if o, err := fcOpenUFFDOverlay(ctx, dir("child"), &head, base); err == nil || o != nil {
+			t.Fatal("accepted legacy ancestor")
+		}
+		legacy.ParentSnapshotID = "parent"
+		if o, err := fcOpenUFFDOverlay(ctx, dir("legacy"), &legacy, base); err == nil || o != nil {
+			t.Fatal("accepted legacy head")
+		}
+		mixed := []LayeredDiffSource{diffs[0], {Path: filepath.Join(dir("legacy"), legacy.MemPayload.File), Payload: legacy.MemPayload}}
+		for _, sources := range [][]LayeredDiffSource{nil, mixed, make([]LayeredDiffSource, fcMaxUFFDDiffLayers+1)} {
+			if b, err := fcBuildLayeredOverlayMemBacking(ctx, mem, sources, size); err == nil || b != nil {
+				t.Fatalf("accepted invalid stack of %d layers", len(sources))
+			}
+		}
+	})
+}
+
 func TestFCUFFDChunkParityAndRebase(t *testing.T) {
 	for _, size := range []int64{32 << 20, 256 << 20} {
 		t.Run(fmt.Sprintf("%dMiB", size>>20), func(t *testing.T) {
@@ -1366,15 +1560,16 @@ func TestFCUFFDCompactRestoreDoesNotMaterializeRAM(t *testing.T) {
 
 func TestFCCompactRestoreDiskQuota(t *testing.T) {
 	for _, tc := range []struct {
-		name, mode   string
-		uffd, legacy bool
-		inodes       int64
+		name, mode            string
+		uffd, legacy, layered bool
+		inodes                int64
 	}{
-		{"file/diff", fcHibernationModeDiff, false, false, 4},
-		{"file/full", fcHibernationModeFull, false, false, 3},
-		{"uffd/diff/FCSDC1", fcHibernationModeDiff, true, false, 3},
-		{"uffd/diff/FCSDF1", fcHibernationModeDiff, true, true, 4},
-		{"uffd/full", fcHibernationModeFull, true, false, 3},
+		{"file/diff", fcHibernationModeDiff, false, false, false, 4},
+		{"file/full", fcHibernationModeFull, false, false, false, 3},
+		{"uffd/diff/FCSDC1", fcHibernationModeDiff, true, false, false, 3},
+		{"uffd/diff/layered", fcHibernationModeDiff, true, false, true, 4},
+		{"uffd/diff/FCSDF1", fcHibernationModeDiff, true, true, false, 4},
+		{"uffd/full", fcHibernationModeFull, true, false, false, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(firecracker.MemBackendEnv, "file")
@@ -1398,9 +1593,26 @@ func TestFCCompactRestoreDiskQuota(t *testing.T) {
 				fcMust(t, os.Remove(filepath.Join(source, m.MemPayload.File)))
 				m.MemPayload = fcUFFDEncodeDiff(t, filepath.Join(f.template, "snapshot.mem"), raw, m.MemLogicalBytes)
 				fcMust(t, os.Remove(raw))
-				meta := filepath.Join(source, fcHibernationMetaName)
-				fcMust(t, os.Remove(meta))
-				fcMust(t, writeFCJSON(meta, m))
+				fcReplaceHibernation(t, source, m)
+			}
+			var ancestorBytes int64
+			if tc.layered {
+				m.ParentSnapshotID = "quota-parent"
+				dir := filepath.Join(filepath.Dir(source), m.ParentSnapshotID)
+				fcMust(t, os.Mkdir(dir, 0700))
+				raw := filepath.Join(dir, "snapshot.mem")
+				fcSparseDisk(t, raw, m.MemLogicalBytes)
+				fcPut(t, raw, fcSparsePageSize, []byte("inherited"))
+				p := fcTestEncode(t, dir, fcHibernationSource{base: fcTestBase(t, f.template), rootfs: filepath.Join(f.template, "rootfs.ext4"), dirtyRAM: true})
+				ancestorBytes = p.MemPayload.CompressedBytes
+				fcReplaceHibernation(t, source, m)
+				evidence, archive := fcExport(t, f, snap)
+				if _, ok, err := f.DiffBaseSnapshotID(t.Context(), snap, evidence); err != nil || ok {
+					t.Fatalf("layered head offered as a standalone diff: %t, %v", ok, err)
+				}
+				if err := f.ExportDiffCheckpoint(t.Context(), snap, evidence, archive+"-diff"); err == nil {
+					t.Fatal("exported a layered head without its parent")
+				}
 			}
 			if tc.mode == fcHibernationModeDiff && (m.MemPayload.DataBytes == 0 || m.MemPayload.DataBytes >= m.MemLogicalBytes) {
 				t.Fatalf("expected a partial memory diff, got %+v", m.MemPayload)
@@ -1423,7 +1635,7 @@ func TestFCCompactRestoreDiskQuota(t *testing.T) {
 				cfg.PoolBytes += m.MemPayload.DataBytes
 			}
 			if tc.mode == fcHibernationModeDiff {
-				cfg.PoolBytes += m.MemPayload.CompressedBytes
+				cfg.PoolBytes += m.MemPayload.CompressedBytes + ancestorBytes
 			}
 			// A persisted pool cannot shrink. Give each admission boundary its
 			// own ledger, then reopen the exact-fit ledger to exercise recovery.
@@ -1498,6 +1710,13 @@ func TestFCCompactRestoreDiskQuota(t *testing.T) {
 				parent := filepath.Join(f.vmDir(i.ID), fcParentMemName)
 				if tc.mode == fcHibernationModeDiff {
 					fcMust(t, fcVerifyFileSHA256(t.Context(), parent, m.MemPayload.CompressedBytes, m.MemPayload.CompressedSHA256))
+					if tc.layered {
+						origin, err := f.readVMOrigin(i.ID)
+						fcMust(t, err)
+						if !origin.DirtyBitmapReset {
+							t.Fatal("next capture would omit inherited pages")
+						}
+					}
 				} else if _, err := os.Lstat(parent); !os.IsNotExist(err) {
 					t.Fatalf("unexpected retained parent in %s custody: %v", phase, err)
 				}

@@ -3,9 +3,9 @@
 // broker that authenticates live sandbox custody, mints leaf certs from an
 // in-RAM per-sandbox ephemeral CA strictly for granted SNI hostnames, validates
 // anti-exfiltration invariants (SNI==Host, cross-route placeholder isolation,
-// target placeholder verification), injects operator-configured host secrets from
-// private 0600 files, enforces mandatory upstream TLS and SSRF/redirect defense,
-// and emits bounded non-secret audit events.
+// target placeholder verification), injects credentials from private 0600 files,
+// providers or RAM-only rules, redacts echoed secrets, enforces upstream TLS and
+// SSRF/redirect defense, and emits bounded non-secret audit events.
 package egressbroker
 
 import (
@@ -48,13 +48,14 @@ const (
 // Route definitions and secret paths remain strictly host-side configuration and
 // are never serialized into public API responses, journals, or snapshot specs.
 type Config struct {
-	Routes                     []CredentialRouteConfig `json:"routes,omitempty"`
-	MaxInFlightPerSlot         int                     `json:"maxInFlightPerSlot,omitempty"`
-	MaxRequestBodyBytes        int64                   `json:"maxRequestBodyBytes,omitempty"`
-	UpstreamTimeoutSeconds     int                     `json:"upstreamTimeoutSeconds,omitempty"`
-	ProtectedPrefixes          []netip.Prefix          `json:"protectedPrefixes,omitempty"`
-	DynamicCAFile              string                  `json:"dynamicCAFile,omitempty"`
-	DynamicAllowedPrivateCIDRs []netip.Prefix          `json:"dynamicAllowedPrivateCIDRs,omitempty"`
+	Routes                     []CredentialRouteConfig         `json:"routes,omitempty"`
+	CredentialProvider         *RemoteCredentialProviderConfig `json:"credentialProvider,omitempty"`
+	MaxInFlightPerSlot         int                             `json:"maxInFlightPerSlot,omitempty"`
+	MaxRequestBodyBytes        int64                           `json:"maxRequestBodyBytes,omitempty"`
+	UpstreamTimeoutSeconds     int                             `json:"upstreamTimeoutSeconds,omitempty"`
+	ProtectedPrefixes          []netip.Prefix                  `json:"protectedPrefixes,omitempty"`
+	DynamicCAFile              string                          `json:"dynamicCAFile,omitempty"`
+	DynamicAllowedPrivateCIDRs []netip.Prefix                  `json:"dynamicAllowedPrivateCIDRs,omitempty"`
 }
 
 // CredentialRouteConfig declares one named transparent HTTPS upstream
@@ -62,9 +63,9 @@ type Config struct {
 type CredentialRouteConfig struct {
 	Name                 string         `json:"name"`
 	Origin               string         `json:"origin"`
-	HeaderName           string         `json:"headerName"`
+	HeaderName           string         `json:"headerName,omitempty"`
 	HeaderPrefix         string         `json:"headerPrefix,omitempty"`
-	SecretFile           string         `json:"secretFile"`
+	SecretFile           string         `json:"secretFile,omitempty"`
 	EnvVar               string         `json:"envVar,omitempty"`
 	RequirePlaceholder   string         `json:"requirePlaceholder,omitempty"`
 	AllowedMethods       []string       `json:"allowedMethods,omitempty"`
@@ -319,12 +320,13 @@ func ValidateConfigFields(cfg Config) error {
 // NormalizeConfig validates static fields and returns a canonical copy with
 // defaults applied. It performs no filesystem or network I/O.
 func NormalizeConfig(cfg Config) (Config, error) {
-	return normalizeConfig(cfg, false)
+	return normalizeConfig(cfg, Options{})
 }
 
-func normalizeConfig(cfg Config, allowEmptyRoutes bool) (Config, error) {
-	hasDynamicOpts := cfg.DynamicCAFile != "" || len(cfg.DynamicAllowedPrivateCIDRs) > 0
-	if !allowEmptyRoutes && !hasDynamicOpts && len(cfg.Routes) == 0 {
+func normalizeConfig(cfg Config, opts Options) (Config, error) {
+	hasProvider := cfg.CredentialProvider != nil || opts.CredentialProvider != nil
+	hasDynamicOpts := cfg.DynamicCAFile != "" || len(cfg.DynamicAllowedPrivateCIDRs) > 0 || hasProvider
+	if !opts.AllowEmptyRoutes && !hasDynamicOpts && len(cfg.Routes) == 0 {
 		return Config{}, errors.New("egressBroker requires at least one credential route")
 	}
 	if len(cfg.Routes) > egress.MaxCredentialRoutes {
@@ -353,6 +355,15 @@ func normalizeConfig(cfg Config, allowEmptyRoutes bool) (Config, error) {
 		return Config{}, fmt.Errorf("protectedPrefixes: %w", err)
 	}
 	cfg.ProtectedPrefixes = prot
+	if cfg.CredentialProvider != nil {
+		pCfg := *cfg.CredentialProvider
+		p, err := NewRemoteCredentialProvider(pCfg)
+		if err != nil {
+			return Config{}, err
+		}
+		_ = p.Close()
+		cfg.CredentialProvider = &pCfg
+	}
 	if cfg.DynamicCAFile != "" && !isCanonicalAbsPath(cfg.DynamicCAFile) {
 		return Config{}, errors.New("dynamicCAFile must be a canonical absolute host path")
 	}
@@ -393,14 +404,15 @@ func normalizeConfig(cfg Config, allowEmptyRoutes bool) (Config, error) {
 		}
 		seenOrigin[key] = struct{}{}
 
-		if !validHeaderToken(r.HeaderName) {
+		if (r.SecretFile != "" || !hasProvider) && !isCanonicalAbsPath(r.SecretFile) {
+			return Config{}, errors.New("credential route secretFile must be a canonical absolute host path")
+		}
+		needsHeader := r.SecretFile != "" || r.RequirePlaceholder != "" || r.EnvVar != ""
+		if (needsHeader || r.HeaderName != "") && !validHeaderToken(r.HeaderName) {
 			return Config{}, errors.New("invalid or forbidden credential route headerName")
 		}
 		if len(r.HeaderPrefix) > MaxHeaderPrefixLength || hasASCIIControl(r.HeaderPrefix) {
 			return Config{}, errors.New("invalid credential route headerPrefix")
-		}
-		if !isCanonicalAbsPath(r.SecretFile) {
-			return Config{}, errors.New("credential route secretFile must be a canonical absolute host path")
 		}
 		if r.CAFile != "" && !isCanonicalAbsPath(r.CAFile) {
 			return Config{}, errors.New("credential route caFile must be a canonical absolute host path")
@@ -464,17 +476,23 @@ func ValidateConfigFiles(cfg Config) error {
 	if err != nil {
 		return err
 	}
+	return validateConfigFiles(norm)
+}
+
+func validateConfigFiles(norm Config) error {
 	if norm.DynamicCAFile != "" {
 		if _, err := loadCABundle(norm.DynamicCAFile); err != nil {
 			return err
 		}
 	}
 	for _, r := range norm.Routes {
-		secret, err := readSecretFile(r.SecretFile)
-		if err != nil {
-			return err
+		if r.SecretFile != "" {
+			secret, err := readSecretFile(r.SecretFile)
+			if err != nil {
+				return err
+			}
+			clear(secret)
 		}
-		clear(secret)
 		if r.CAFile != "" {
 			if _, err := loadCABundle(r.CAFile); err != nil {
 				return err

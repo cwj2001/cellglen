@@ -3,11 +3,14 @@ package checkpointstore
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
@@ -104,6 +107,110 @@ func TestArchiveCodecSparseRoundTrip(t *testing.T) {
 	codecCheckOnly(t, out, "")
 }
 
+func TestArchiveZstdWorkers(t *testing.T) {
+	cfg := Config{Endpoint: "https://s3.example", Bucket: "checkpoints", Region: "test", CredentialsFile: "/operator.json", MaxArchiveBytes: 1}
+	for _, n := range []int{-1, 65} {
+		cfg.ParallelZstdWorkers = n
+		if err := ValidateConfigFields(cfg); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("config with %d workers: %v", n, err)
+		}
+		var out bytes.Buffer
+		if _, err := NewDiffArchiveWriterWithWorkers(&out, []byte(`{}`), 1, n); !errors.Is(err, ErrInvalid) || out.Len() != 0 {
+			t.Fatalf("%d workers: wrote %d bytes, err = %v", n, out.Len(), err)
+		}
+	}
+	for _, n := range []int{0, 1, 2, 64} {
+		cfg.ParallelZstdWorkers = n
+		codecMust(t, ValidateConfigFields(cfg))
+		data, err := json.Marshal(cfg)
+		codecMust(t, err)
+		var decoded Config
+		codecMust(t, decodeStrict(data, &decoded))
+		if bytes.Contains(data, []byte(`"parallelZstdWorkers":`)) != (n != 0) || decoded.ParallelZstdWorkers != n {
+			t.Fatalf("unexpected config encoding for %d workers: %s", n, data)
+		}
+		want := n
+		if n == 0 {
+			want = 1
+			if runtime.NumCPU() >= 2 {
+				want = min(runtime.GOMAXPROCS(0), 8)
+			}
+		}
+		if got, err := resolveArchiveZstdWorkers(n); err != nil || got != want {
+			t.Fatalf("workers %d: got %d, %v; want %d", n, got, err, want)
+		}
+	}
+}
+
+func TestMultiFrameArchiveRoundTrip(t *testing.T) {
+	ctx := t.Context()
+	const size = DefaultParZstdFrameSize + 2*SparsePageSize
+	base := bytes.Repeat([]byte{0x51}, size)
+	target := bytes.Repeat([]byte{0x72}, size)
+	// Leave a page in the second frame for the overlay to inherit from the base.
+	copy(target[size-SparsePageSize:], base[size-SparsePageSize:])
+	baseDir := t.TempDir()
+	path := filepath.Join(baseDir, "disk")
+	codecMust(t, os.WriteFile(path, base, 0600))
+	members := []ArchiveSourceMember{{Name: "disk", Path: path}}
+	changes := []DiffSourceMember{{Name: "disk", BasePath: path, TargetPath: privateArchive(t, target), Mode: ArchiveMemberModeOverlay}}
+	desc := []byte(`{"id":"multi"}`)
+
+	// Compare the entire wire payload with the single-stream encoding, using
+	// the stock decoder without the archive framing reader.
+	plainDigest := func(t *testing.T, archive []byte, parallel bool) []byte {
+		t.Helper()
+		stream := archive[archiveEnvelopeBytes+len(desc):]
+		var h zstd.Header
+		codecMust(t, h.Decode(stream))
+		dec, err := zstd.NewReader(bytes.NewReader(stream), zstd.WithDecoderConcurrency(1))
+		codecMust(t, err)
+		defer dec.Close()
+		hash := sha256.New()
+		n, err := io.Copy(hash, dec)
+		codecMust(t, err)
+		if n <= DefaultParZstdFrameSize || (h.HasFCS && h.FrameContentSize == DefaultParZstdFrameSize) != parallel {
+			t.Fatalf("parallel=%t: first frame size %d, total decoded %d", parallel, h.FrameContentSize, n)
+		}
+		return hash.Sum(nil)
+	}
+	var full, diff bytes.Buffer
+	s := Store{config: Config{ParallelZstdWorkers: 1}}
+	codecMust(t, s.WriteFullArchive(ctx, &full, desc, members))
+	codecMust(t, s.WriteDiffArchive(ctx, &diff, desc, changes))
+	wantFull, wantDiff := plainDigest(t, full.Bytes(), false), plainDigest(t, diff.Bytes(), false)
+	for _, source := range []string{"explicit", "store", "automatic"} {
+		t.Run(source, func(t *testing.T) {
+			var full, diff bytes.Buffer
+			parallel := true
+			switch source {
+			case "store":
+				s := Store{config: Config{ParallelZstdWorkers: 2}}
+				codecMust(t, s.WriteFullArchive(ctx, &full, desc, members))
+				codecMust(t, s.WriteDiffArchive(ctx, &diff, desc, changes))
+			case "explicit":
+				codecMust(t, WriteFullArchiveWithWorkers(ctx, &full, desc, members, 2))
+				codecMust(t, WriteDiffArchiveFromFilesWithWorkers(ctx, &diff, desc, changes, 2))
+			case "automatic":
+				parallel = min(runtime.NumCPU(), runtime.GOMAXPROCS(0)) >= 2
+				codecMust(t, WriteFullArchive(ctx, &full, desc, members))
+				codecMust(t, WriteDiffArchiveFromFiles(ctx, &diff, desc, changes))
+			}
+			if !bytes.Equal(plainDigest(t, full.Bytes(), parallel), wantFull) || !bytes.Equal(plainDigest(t, diff.Bytes(), parallel), wantDiff) {
+				t.Fatal("compression changed the decoded archive")
+			}
+			out := t.TempDir()
+			_, err := CoalesceArchivesToDir(ctx, codecReader(full.Bytes()), codecReader(diff.Bytes()), out, CoalesceOptions{})
+			codecMust(t, err)
+			codecCheckFile(t, filepath.Join(out, "disk"), target, 0600)
+			out = t.TempDir()
+			_, err = CoalesceFromBaseDir(ctx, baseDir, codecReader(diff.Bytes()), out, CoalesceOptions{})
+			codecMust(t, err)
+			codecCheckFile(t, filepath.Join(out, "disk"), target, 0600)
+		})
+	}
+}
+
 func TestReadArchiveEnvelopeBounds(t *testing.T) {
 	for _, magic := range []string{ArchiveMagicFull, ArchiveMagicDiff} {
 		desc := append([]byte(`{}`), bytes.Repeat([]byte{' '}, archiveMaxDescriptor-2)...)
@@ -182,16 +289,41 @@ func TestCoalesceRejectsMalformedDiff(t *testing.T) {
 	}
 }
 
+func TestCoalesceStreamingZstdContinuations(t *testing.T) {
+	plain := codecPlain(1, codecRawMember("one", 4, ArchiveMemberModeReplace, nil))
+	archive := codecDiff(t, plain[:len(plain)-2])
+	// Finish ArchiveEnd in two frames without content sizes: a one-byte RLE
+	// block, then a compressed block with one raw literal and no sequences.
+	archive = append(archive, 0x28, 0xb5, 0x2f, 0xfd, 0, 0, 11, 0, 0, plain[len(plain)-2])
+	archive = append(archive, 0x28, 0xb5, 0x2f, 0xfd, 0, 0, 29, 0, 0, 8, plain[len(plain)-1], 0)
+	out := t.TempDir()
+	_, err := CoalesceFromBaseDir(t.Context(), t.TempDir(), codecReader(archive), out, CoalesceOptions{})
+	codecMust(t, err)
+	codecCheckFile(t, filepath.Join(out, "one"), make([]byte, 4), 0600)
+}
+
 func TestCoalesceRejectsExtraOrTruncatedZstdFrames(t *testing.T) {
 	archive := codecDiff(t, codecPlain(1, codecRawMember("one", 4, ArchiveMemberModeReplace, nil)))
 	frame := archive[archiveEnvelopeBytes+2:]
 	skippable := []byte{0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0}
+	enc, err := zstd.NewWriter(nil, zstd.WithZeroFrames(true), zstd.WithEncoderConcurrency(1))
+	codecMust(t, err)
+	defer enc.Close()
+	// Frames without content sizes: a zero-size RLE block and a compressed
+	// block containing no literals or sequences.
+	emptyRLE := []byte{0x28, 0xb5, 0x2f, 0xfd, 0, 0, 3, 0, 0, 0}
+	emptyCompressed := []byte{0x28, 0xb5, 0x2f, 0xfd, 0, 0, 21, 0, 0, 0, 0}
 	for name, data := range map[string][]byte{
-		"concatenated":    append(bytes.Clone(archive), frame...),
-		"skippable after": append(bytes.Clone(archive), skippable...),
-		"skippable first": append(append(bytes.Clone(archive[:archiveEnvelopeBytes+2]), skippable...), frame...),
-		"trailing byte":   append(bytes.Clone(archive), 0),
-		"short checksum":  archive[:len(archive)-1],
+		"concatenated":     append(bytes.Clone(archive), frame...),
+		"empty frame":      append(bytes.Clone(archive), enc.EncodeAll(nil, nil)...),
+		"empty RLE":        append(bytes.Clone(archive), emptyRLE...),
+		"empty compressed": append(bytes.Clone(archive), emptyCompressed...),
+		"bad magic":        append(bytes.Clone(archive), "garbage"...),
+		"short header":     append(bytes.Clone(archive), frame[:5]...),
+		"skippable after":  append(bytes.Clone(archive), skippable...),
+		"skippable first":  append(append(bytes.Clone(archive[:archiveEnvelopeBytes+2]), skippable...), frame...),
+		"trailing byte":    append(bytes.Clone(archive), 0),
+		"short checksum":   archive[:len(archive)-1],
 	} {
 		t.Run(name, func(t *testing.T) {
 			out := t.TempDir()

@@ -2,6 +2,7 @@ package checkpointstore
 
 import (
 	"encoding/json"
+	"errors"
 	"slices"
 	"testing"
 )
@@ -153,6 +154,130 @@ func TestResolveRestoreFidelity(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestStorePlanRestoreFidelity(t *testing.T) {
+	ctx := t.Context()
+	f := newS3Fixture(t)
+	s := f.open(t)
+	archives := newIncrementalArchives(t)
+	spec := forkSpec()
+	spec.StorageMode = "binding"
+	spec.Metadata["cpuTemplate"] = "T2"
+	spec.Metadata["volumes"] = "  "
+	fullPath := privateArchive(t, archives.full)
+	full, err := s.Publish(ctx, "full", fullPath, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := ParentRef{CheckpointID: full.ID, BaseArchiveSHA256: digest(archives.full), BaseArchiveBytes: int64(len(archives.full))}
+	spec.Metadata["volumes"] = " data, , logs ,"
+	spec.Metadata["templateABI"] = "guest-v2"
+	spec.Metadata["rootfsFormatVersion"] = "diff-v2"
+	child, err := s.PublishIncremental(ctx, "child", privateArchive(t, archives.diff), spec, parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := digest([]byte("external base"))
+	pinnedSpec := forkSpec()
+	pinnedSpec.Metadata["hasMemorySnapshot"] = "false"
+	pinnedSpec.Metadata["rootfsBaseSHA256"] = pin
+	pinned, err := s.Publish(ctx, "pinned", fullPath, pinnedSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinnedSpec.Metadata["hasRootfsDiff"] = "false"
+	volumesOnly, err := s.Publish(ctx, "volumes-only", fullPath, pinnedSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.archiveGets = 0
+	f.mu.Unlock()
+	check := func(receipt Receipt, host RuntimeABI, want RestoreFidelity, volumes []string, reasons ...DowngradeReason) {
+		t.Helper()
+		got, err := s.PlanRestoreFidelity(ctx, receipt, host)
+		if err != nil || got.Fidelity != want || !slices.Equal(got.Reasons, reasons) || !slices.Equal(got.Volumes, volumes) {
+			t.Fatalf("%s: got %+v, %v; want %s, reasons %v, volumes %v", receipt.ID, got, err, want, reasons, volumes)
+		}
+	}
+
+	r := spec.Runtime
+	bases := []string{"unrelated", "sentinel"}
+	abi := RuntimeABI{
+		Architecture: r.Architecture, CPUTemplate: "T2", SupportedSnapshotFormats: []string{r.Format},
+		EngineSHA256: r.EngineSHA256, FirmwareSHA256: r.FirmwareSHA256, TemplateABI: r.EnvdSHA256,
+		SupportedRootfsFormats: []string{r.Format}, AvailableRootfsBases: bases[:1],
+	}
+	binding := []string{spec.StorageBindingID}
+	check(full, abi, FidelityMemory, binding)
+	host := abi
+	host.EngineSHA256 = "other"
+	check(full, host, FidelityRootfs, binding, ReasonVMMEngineMismatch)
+	host = abi
+	host.FirmwareSHA256 = "other"
+	check(full, host, FidelityRootfs, binding, ReasonFirmwareMismatch)
+	host = abi
+	host.TemplateABI = "other"
+	check(full, host, FidelityRootfs, binding, ReasonTemplateABIMismatch)
+	host = abi
+	host.Architecture = "arm64"
+	check(full, host, FidelityVolumesOnly, binding, ReasonCPUArchMismatch)
+	if bases[1] != "sentinel" {
+		t.Fatal("planning a self-contained archive modified the caller's base list")
+	}
+
+	volumes := []string{"data", "logs"}
+	host = abi
+	host.SupportedRootfsFormats = []string{"diff-v2"}
+	check(child, host, FidelityVolumesOnly, volumes, ReasonTemplateABIMismatch, ReasonRootfsBaseMismatch)
+	host.AvailableRootfsBases = []string{parent.BaseArchiveSHA256}
+	check(child, host, FidelityRootfs, volumes, ReasonTemplateABIMismatch)
+	host.TemplateABI = "guest-v2"
+	check(child, host, FidelityMemory, volumes)
+	host.Architecture = "arm64"
+	check(child, host, FidelityVolumesOnly, volumes, ReasonCPUArchMismatch)
+
+	check(pinned, abi, FidelityVolumesOnly, nil, ReasonSnapshotMissing, ReasonRootfsBaseMismatch)
+	host = abi
+	host.AvailableRootfsBases = []string{pin}
+	check(pinned, host, FidelityRootfs, nil, ReasonSnapshotMissing)
+	check(volumesOnly, abi, FidelityVolumesOnly, nil, ReasonSnapshotMissing, ReasonRootfsMissing)
+
+	f.mu.Lock()
+	gets := f.archiveGets
+	delete(f.objects, s.key("archives", parent.BaseArchiveSHA256))
+	f.mu.Unlock()
+	if gets != 0 {
+		t.Fatalf("planning downloaded %d archives", gets)
+	}
+	for _, receipt := range []Receipt{full, child} {
+		if _, err := s.PlanRestoreFidelity(ctx, receipt, abi); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("%s with missing archive: %v", receipt.ID, err)
+		}
+	}
+}
+
+func TestStorePlanRestoreFidelityReceiptErrors(t *testing.T) {
+	ctx := t.Context()
+	s := newS3Fixture(t).open(t)
+	receipt, err := s.Publish(ctx, "retired", privateArchive(t, []byte("archive")), forkSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Delete(ctx, receipt.ID); err != nil {
+		t.Fatal(err)
+	}
+	missing := receipt
+	missing.ID = "unpublished"
+	for _, tc := range []struct {
+		receipt Receipt
+		want    error
+	}{{Receipt{}, ErrInvalid}, {missing, ErrNotFound}, {receipt, ErrNotFound}} {
+		if _, err := s.PlanRestoreFidelity(ctx, tc.receipt, RuntimeABI{}); !errors.Is(err, tc.want) {
+			t.Errorf("receipt %q: got %v, want %v", tc.receipt.ID, err, tc.want)
+		}
 	}
 }
 

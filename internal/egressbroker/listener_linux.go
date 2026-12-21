@@ -217,7 +217,7 @@ func ListenSlot(cfg SlotBrokerListenerConfig) (*SlotBrokerListener, error) {
 			l.connMu.Unlock()
 			return cctx
 		},
-		ErrorLog:          log.New(io.Discard, "", 0),
+		ErrorLog: log.New(io.Discard, "", 0),
 		// Serve strict HTTP/1.1 over TLS so each request maps cleanly to its
 		// verified SNI and avoids HTTP/2 connection multiplexing edge cases.
 		TLSNextProto: make(map[string]func(*http.Server, *tls.Conn, http.Handler)),

@@ -1,6 +1,11 @@
 package checkpointstore
 
-import "slices"
+import (
+	"cmp"
+	"context"
+	"slices"
+	"strings"
+)
 
 // RestoreFidelity describes how much checkpoint state a host can restore.
 type RestoreFidelity string
@@ -89,6 +94,48 @@ func (p RestorePlan) PrimaryReason() DowngradeReason {
 		return ReasonNone
 	}
 	return p.Reasons[0]
+}
+
+// PlanRestoreFidelity checks an active checkpoint and selects a restore tier
+// without downloading its archives or probing the target host.
+func (s *Store) PlanRestoreFidelity(ctx context.Context, receipt Receipt, abi RuntimeABI) (RestorePlan, error) {
+	m, spec, err := s.inspectReceipt(ctx, receipt)
+	if err != nil {
+		return RestorePlan{}, err
+	}
+	meta := spec.Metadata
+	mv2 := ManifestV2{
+		Architecture:          m.Runtime.Architecture,
+		SnapshotFormatVersion: m.Runtime.Format,
+		CPUTemplate:           meta["cpuTemplate"],
+		EngineSHA256:          m.Runtime.EngineSHA256,
+		FirmwareSHA256:        m.Runtime.FirmwareSHA256,
+		TemplateID:            spec.TemplateID,
+		TemplateABI:           cmp.Or(meta["templateABI"], m.Runtime.EnvdSHA256),
+		HasMemorySnapshot:     m.Runtime.RAMBytes > 0 && meta["hasMemorySnapshot"] != "false",
+		HasRootfsDiff:         m.Runtime.DiskSizeMB > 0 && meta["hasRootfsDiff"] != "false",
+		RootfsFormatVersion:   cmp.Or(meta["rootfsFormatVersion"], m.Runtime.Format),
+		RootfsBaseSHA256:      meta["rootfsBaseSHA256"],
+	}
+	effectiveABI := abi
+	if mv2.RootfsBaseSHA256 == "" {
+		if m.BaseArchive != nil {
+			mv2.RootfsBaseSHA256 = m.BaseArchive.SHA256
+		} else {
+			// A self-contained full archive has no external base dependency.
+			effectiveABI.AvailableRootfsBases = slices.Concat(abi.AvailableRootfsBases, []string{""})
+		}
+	}
+	if raw := strings.TrimSpace(meta["volumes"]); raw != "" {
+		for item := range strings.SplitSeq(raw, ",") {
+			if id := strings.TrimSpace(item); id != "" {
+				mv2.Volumes = append(mv2.Volumes, id)
+			}
+		}
+	} else if spec.StorageMode != "" && spec.StorageMode != "none" && spec.StorageBindingID != "" {
+		mv2.Volumes = []string{spec.StorageBindingID}
+	}
+	return ResolveRestoreFidelity(mv2, effectiveABI), nil
 }
 
 // ResolveRestoreFidelity selects the highest usable tier without probing the host.

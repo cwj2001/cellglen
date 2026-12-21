@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -28,7 +29,7 @@ type DiffSourceMember struct {
 // each member before starting another, and Close completes the archive without
 // closing the underlying writer. An error leaves the archive incomplete.
 type DiffArchiveWriter struct {
-	encoder   *zstd.Encoder
+	encoder   io.WriteCloser
 	stream    *bufio.Writer
 	diff      bool
 	remaining int
@@ -39,10 +40,33 @@ type DiffArchiveWriter struct {
 }
 
 func NewDiffArchiveWriter(out io.Writer, descriptor []byte, memberCount int) (*DiffArchiveWriter, error) {
-	return newArchiveWriter(out, descriptor, memberCount, ArchiveMagicDiff)
+	return NewDiffArchiveWriterWithWorkers(out, descriptor, memberCount, 0)
 }
 
-func newArchiveWriter(out io.Writer, descriptor []byte, count int, magic string) (*DiffArchiveWriter, error) {
+// NewDiffArchiveWriterWithWorkers selects compression as in Config.ParallelZstdWorkers.
+func NewDiffArchiveWriterWithWorkers(out io.Writer, descriptor []byte, memberCount, workers int) (*DiffArchiveWriter, error) {
+	return newArchiveWriter(out, descriptor, memberCount, ArchiveMagicDiff, workers)
+}
+
+func resolveArchiveZstdWorkers(configured int) (int, error) {
+	if configured < 0 || configured > 64 {
+		return 0, ErrInvalid
+	}
+	if configured != 0 {
+		return configured, nil
+	}
+	procs := runtime.GOMAXPROCS(0)
+	if min(runtime.NumCPU(), procs) < 2 {
+		return 1, nil
+	}
+	return min(procs, 8), nil
+}
+
+func newArchiveWriter(out io.Writer, descriptor []byte, count int, magic string, configured int) (*DiffArchiveWriter, error) {
+	workers, err := resolveArchiveZstdWorkers(configured)
+	if err != nil {
+		return nil, err
+	}
 	if count < 1 || count > archiveMaxMembers {
 		return nil, fmt.Errorf("%w: invalid archive member count", ErrInvalid)
 	}
@@ -61,7 +85,12 @@ func newArchiveWriter(out io.Writer, descriptor []byte, count int, magic string)
 			return nil, io.ErrShortWrite
 		}
 	}
-	encoder, err := zstd.NewWriter(out, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1))
+	var encoder io.WriteCloser
+	if workers >= 2 {
+		encoder, err = NewParZstdWriter(out, ParZstdOptions{Workers: workers, Level: zstd.SpeedFastest})
+	} else {
+		encoder, err = zstd.NewWriter(out, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +206,17 @@ func (w *DiffArchiveWriter) writePair(offset, length uint64) {
 
 // WriteFullArchive writes a sparse full archive, omitting holes and zero pages.
 func WriteFullArchive(ctx context.Context, out io.Writer, descriptor []byte, members []ArchiveSourceMember) error {
-	w, err := newArchiveWriter(out, descriptor, len(members), ArchiveMagicFull)
+	return WriteFullArchiveWithWorkers(ctx, out, descriptor, members, 0)
+}
+
+// WriteFullArchive packs a full archive with the store's compression settings.
+func (s *Store) WriteFullArchive(ctx context.Context, out io.Writer, descriptor []byte, members []ArchiveSourceMember) error {
+	return WriteFullArchiveWithWorkers(ctx, out, descriptor, members, s.config.ParallelZstdWorkers)
+}
+
+// WriteFullArchiveWithWorkers selects compression as in Config.ParallelZstdWorkers.
+func WriteFullArchiveWithWorkers(ctx context.Context, out io.Writer, descriptor []byte, members []ArchiveSourceMember, workers int) error {
+	w, err := newArchiveWriter(out, descriptor, len(members), ArchiveMagicFull, workers)
 	if err != nil {
 		return err
 	}
@@ -194,7 +233,17 @@ func WriteFullArchive(ctx context.Context, out io.Writer, descriptor []byte, mem
 // WriteDiffArchiveFromFiles writes changed pages for overlays and nonzero pages
 // for replace members. Overlay target and base files must have the same size.
 func WriteDiffArchiveFromFiles(ctx context.Context, out io.Writer, descriptor []byte, members []DiffSourceMember) error {
-	w, err := NewDiffArchiveWriter(out, descriptor, len(members))
+	return WriteDiffArchiveFromFilesWithWorkers(ctx, out, descriptor, members, 0)
+}
+
+// WriteDiffArchive packs a diff archive with the store's compression settings.
+func (s *Store) WriteDiffArchive(ctx context.Context, out io.Writer, descriptor []byte, members []DiffSourceMember) error {
+	return WriteDiffArchiveFromFilesWithWorkers(ctx, out, descriptor, members, s.config.ParallelZstdWorkers)
+}
+
+// WriteDiffArchiveFromFilesWithWorkers selects compression as in Config.ParallelZstdWorkers.
+func WriteDiffArchiveFromFilesWithWorkers(ctx context.Context, out io.Writer, descriptor []byte, members []DiffSourceMember, workers int) error {
+	w, err := NewDiffArchiveWriterWithWorkers(out, descriptor, len(members), workers)
 	if err != nil {
 		return err
 	}

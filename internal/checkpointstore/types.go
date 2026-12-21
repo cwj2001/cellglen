@@ -34,6 +34,9 @@ type Config struct {
 	// AllowInsecureHTTP explicitly opts in to plaintext http:// S3/MinIO endpoints
 	// (default false: HTTPS required). Emits a startup warning and forbids CAFile.
 	AllowInsecureHTTP bool `json:"allowInsecureHttp,omitempty"`
+	// ParallelZstdWorkers selects automatic archive compression (0), a single
+	// stream (1), or independent frames compressed by 2–64 workers.
+	ParallelZstdWorkers int `json:"parallelZstdWorkers,omitempty"`
 }
 
 type RuntimeIdentity struct {
