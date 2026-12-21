@@ -24,6 +24,55 @@ type stepResponse struct {
 	EvictedSteps []string  `json:"evictedSteps,omitempty"`
 }
 
+type stepForkRequest struct {
+	Step            string                    `json:"step"`
+	Count           int                       `json:"count"`
+	Concurrency     int                       `json:"concurrency,omitempty"`
+	RollbackOnError bool                      `json:"rollbackOnError,omitempty"`
+	Deterministic   *DeterministicRolloutSpec `json:"deterministic,omitempty"`
+}
+
+type stepForkBranchResponse struct {
+	Branch      int    `json:"branch"`
+	SandboxID   string `json:"sandboxID,omitempty"`
+	AccessToken string `json:"accessToken,omitempty"`
+	Error       string `json:"error,omitempty"`
+	RolledBack  bool   `json:"rolledBack,omitempty"`
+}
+
+type stepForkResponse struct {
+	SourceSandboxID string                   `json:"sourceSandboxID"`
+	Step            string                   `json:"step"`
+	ArtifactRef     string                   `json:"artifactRef"`
+	Created         int                      `json:"created"`
+	Failed          int                      `json:"failed"`
+	Branches        []stepForkBranchResponse `json:"branches"`
+}
+
+func publicStepFork(result ForkFromStepResult) stepForkResponse {
+	out := stepForkResponse{
+		SourceSandboxID: result.SourceSandboxID, Step: result.Step, ArtifactRef: result.Artifact.Ref,
+		Created: result.Created, Failed: result.Failed, Branches: make([]stepForkBranchResponse, len(result.Branches)),
+	}
+	for n, b := range result.Branches {
+		branch := &out.Branches[n]
+		branch.Branch, branch.RolledBack = b.Branch, b.RolledBack
+		switch {
+		case b.Err == nil:
+			branch.SandboxID, branch.AccessToken = b.Identity.SandboxID, b.Identity.AccessToken
+		case errors.Is(b.Err, context.Canceled), errors.Is(b.Err, context.DeadlineExceeded):
+			branch.Error = "cancelled"
+		case errors.Is(b.Err, ErrRewindVolumesAttached):
+			branch.Error = "rewind_volumes_attached"
+		case errors.Is(b.Err, ErrRewindIdentityMismatch):
+			branch.Error = "identity_mismatch"
+		default:
+			branch.Error = "spawn_failed"
+		}
+	}
+	return out
+}
+
 func publicStep(s StepCheckpoint) stepResponse {
 	return stepResponse{s.Name, s.SandboxID, s.CreatedAt, s.Sequence, s.Active, s.Artifact.Ref, s.EvictedSteps}
 }
@@ -38,9 +87,12 @@ func writeStepJSON(w http.ResponseWriter, status int, v any) {
 func writeStepError(w http.ResponseWriter, err error) {
 	status := http.StatusServiceUnavailable
 	switch {
+	case errors.Is(err, ErrForkRolledBack):
+		writeStepJSON(w, http.StatusConflict, map[string]string{"error": "fork_rolled_back"})
+		return
 	case errors.Is(err, ErrDenied):
 		status = http.StatusForbidden
-	case errors.Is(err, ErrInvalidSandboxID), errors.Is(err, ErrInvalidStepName):
+	case errors.Is(err, ErrInvalidSandboxID), errors.Is(err, ErrInvalidStepName), errors.Is(err, ErrInvalidForkCount):
 		status = http.StatusBadRequest
 	case errors.Is(err, ErrSandboxNotFound), errors.Is(err, ErrStepNotFound):
 		status = http.StatusNotFound
@@ -76,6 +128,8 @@ func (a *Agent) serveRewind(w http.ResponseWriter, r *http.Request) {
 	switch r.Method + " " + path {
 	case "POST checkpoints/step":
 		op = "step"
+	case "POST checkpoints/step/fork":
+		op = "fork"
 	case "GET checkpoints/steps":
 		op = "steps"
 	case "POST rewind":
@@ -106,20 +160,31 @@ func (a *Agent) serveRewind(w http.ResponseWriter, r *http.Request) {
 		Step      string `json:"step"`
 		Overwrite bool   `json:"overwrite"`
 	}
+	var fork stepForkRequest
 	if op != "steps" {
 		var rewind struct {
 			Step string `json:"step"`
 		}
 		var body any = &input
-		if op == "rewind" {
+		switch op {
+		case "rewind":
 			body = &rewind
+		case "fork":
+			body = &fork
 		}
 		if !a.decodeStep(w, r, body) {
 			writeStepError(w, ErrInvalidStepName)
 			return
 		}
-		if op == "rewind" {
+		switch op {
+		case "rewind":
 			input.Step = rewind.Step
+		case "fork":
+			input.Step = fork.Step
+			if fork.Count < 1 || fork.Count > MaxForkCount || fork.Concurrency < 0 {
+				writeStepError(w, ErrInvalidForkCount)
+				return
+			}
 		}
 		if !ValidRewindStepName(input.Step) {
 			writeStepError(w, ErrInvalidStepName)
@@ -131,13 +196,27 @@ func (a *Agent) serveRewind(w http.ResponseWriter, r *http.Request) {
 	stop := context.AfterFunc(a.lifeCtx, cancel)
 	defer stop()
 	identity := rewindIdentity(i)
-	if op == "steps" {
+	if op == "steps" || op == "fork" {
 		if err := a.rewind.backend.VerifySandboxState(ctx, identity); err != nil {
 			writeStepError(w, err)
 			return
 		}
 	}
 	switch op {
+	case "fork":
+		if a.hasWritableVolumesAttached(sid) {
+			writeStepError(w, ErrRewindVolumesAttached)
+			return
+		}
+		result, err := a.stepForker.ForkFromStep(ctx, ForkFromStepRequest{
+			SourceSandboxID: sid, StepName: fork.Step, Count: fork.Count, Concurrency: fork.Concurrency,
+			RollbackOnError: fork.RollbackOnError, Deterministic: fork.Deterministic,
+		})
+		if err != nil {
+			writeStepError(w, err)
+			return
+		}
+		writeStepJSON(w, http.StatusOK, publicStepFork(result))
 	case "step":
 		s, err := a.rewind.CaptureStep(ctx, CaptureStepRequest{Identity: identity, Step: input.Step, Overwrite: input.Overwrite})
 		if err != nil {

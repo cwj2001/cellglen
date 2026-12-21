@@ -7,6 +7,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/worker"
+	"net/url"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -101,6 +102,45 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 	if c.AutoPauseRetentionSeconds < 0 {
 		return c, errors.New("autoPauseRetentionSeconds must not be negative")
 	}
+	if c.SharedChunkCacheBytes < 0 {
+		return c, errors.New("sharedChunkCacheBytes must not be negative")
+	}
+	if c.DynamicRulesKeyFile != "" && (strings.TrimSpace(c.DynamicRulesKeyFile) == "" || strings.ContainsRune(c.DynamicRulesKeyFile, 0)) {
+		return c, errors.New("invalid dynamicRulesKeyFile")
+	}
+	if len(c.DynamicRulesKey) != 0 && len(c.DynamicRulesKey) != egressbroker.RulesEnvelopeKeySize {
+		return c, errors.New("invalid dynamic rules key size")
+	}
+	if p := c.Conditions; p != nil {
+		if !(0 <= p.MemoryPressurePercent && p.MemoryPressurePercent <= 100 && 0 <= p.DiskPressurePercent && p.DiskPressurePercent <= 100) || strings.ContainsRune(p.KVMDevicePath, 0) {
+			return c, errors.New("invalid node conditions configuration")
+		}
+	}
+	if s := c.EventSink; s != nil {
+		if s.JSONLPath != "" && s.HTTPEndpoint != "" {
+			return c, errors.New("event sink requires at most one destination")
+		}
+		if s.MaxBytes < 0 || s.MaxBackups < 0 || s.QueueSize < 0 || s.BatchSize < 0 || s.FlushIntervalMs < 0 || int64(s.FlushIntervalMs) > (1<<63-1)/1_000_000 {
+			return c, errors.New("invalid event sink limits")
+		}
+		if path := s.JSONLPath; path != "" && (!filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" || strings.ContainsRune(path, 0)) {
+			return c, errors.New("event sink jsonlPath must be a canonical absolute file path")
+		}
+		if s.HTTPEndpoint != "" {
+			u, err := url.Parse(s.HTTPEndpoint)
+			if err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+				return c, errors.New("invalid event sink HTTP endpoint")
+			}
+		}
+	}
+	if c.PSI != nil {
+		if _, err := NewPSIPressureController(c.PSI.PSIPressureConfig); err != nil {
+			return c, err
+		}
+		if root := c.PSI.CgroupRoot; root != "" && (!filepath.IsAbs(root) || filepath.Clean(root) != root || strings.ContainsRune(root, 0)) {
+			return c, errors.New("PSI cgroupRoot must be a canonical absolute path")
+		}
+	}
 	if c.TieredDemotion != nil {
 		if _, err := NewTieredDemoter(*c.TieredDemotion, &Agent{}); err != nil {
 			return c, err
@@ -171,7 +211,10 @@ func validateTemplateCacheDir(c Config, cache string, localPaths bool) error {
 	}
 	// StateDir itself may contain a dedicated cache, but never the reverse.
 	paths := []string{c.StateDir, c.Worker.Home, c.Worker.TemplateDir, c.NodeResources.StateDir,
-		c.Worker.Firecracker, c.Worker.Kernel, c.Worker.Helper, c.TLS.KeyFile, c.TLS.CertFile, c.TLS.CAFile}
+		c.Worker.Firecracker, c.Worker.Kernel, c.Worker.Helper, c.TLS.KeyFile, c.TLS.CertFile, c.TLS.CAFile, c.DynamicRulesKeyFile}
+	if c.EventSink != nil {
+		paths = append(paths, c.EventSink.JSONLPath)
+	}
 	for _, name := range []string{"agent.lock", "agent.sqlite", "agent.sqlite-wal", "agent.sqlite-shm", "agent.sqlite-journal",
 		"egress-audit.sqlite", "egress-audit.sqlite-journal", "outcomes", "checkpoint-downloads", "checkpoint-exports",
 		"volume-data", "staged-volumes"} {

@@ -7,11 +7,65 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/observability"
 )
+
+type psiObservation struct {
+	decision PSIDecision
+	snapshot PSISnapshot
+}
+
+func (a *Agent) SetPSIController(ctrl *PSIPressureController, cgroupRoot string) {
+	a.psiMu.Lock()
+	defer a.psiMu.Unlock()
+	a.psi, a.psiRoot = ctrl, cgroupRoot
+	a.psiObservation.Store(nil)
+	if m := a.redMetrics.Load(); m != nil {
+		m.SetPSIMemoryAvg10(0)
+	}
+}
+
+func (a *Agent) PSIController() *PSIPressureController {
+	a.psiMu.Lock()
+	defer a.psiMu.Unlock()
+	return a.psi
+}
+
+func (a *Agent) samplePSI() (PSIDecision, PSISnapshot) {
+	a.psiMu.Lock()
+	defer a.psiMu.Unlock()
+	if a.psi == nil {
+		return PSIDecision{}, PSISnapshot{}
+	}
+	snap, err := ReadCgroupPSI(a.psiRoot)
+	if err != nil && !errors.Is(err, ErrPSIUnsupported) {
+		// A failed read is not evidence that pressure has subsided.
+		return a.psi.Snapshot(), PSISnapshot{}
+	}
+	// Unsupported readers return a zero sample, clearing both latches.
+	dec := a.psi.Evaluate(snap)
+	a.psiObservation.Store(&psiObservation{decision: dec, snapshot: snap})
+	if m := a.redMetrics.Load(); m != nil {
+		m.SetPSIMemoryAvg10(snap.Memory.Some.Avg10)
+	}
+	return dec, snap
+}
+
+func syncBalloonGauge(m *observability.REDMetrics, b *BalloonReclaimController) {
+	if m == nil {
+		return
+	}
+	var reclaimed int64
+	if b != nil {
+		reclaimed = b.Metrics().CurrentReclaimedBytes
+	}
+	m.SetBalloonReclaimedBytes(uint64(max(0, reclaimed)))
+}
 
 func (a *Agent) SetBalloonController(controller *BalloonReclaimController) {
 	a.mu.Lock()
 	a.balloon = controller
+	syncBalloonGauge(a.redMetrics.Load(), controller)
 	a.mu.Unlock()
 }
 
@@ -44,6 +98,7 @@ func (a *Agent) ReconcileBalloon(ctx context.Context) (BalloonReconcileReport, e
 	if !ok {
 		return BalloonReconcileReport{}, errors.New("host memory pressure unavailable")
 	}
+	pressure.PSI, _ = a.samplePSI()
 	var candidates []SandboxBalloonCandidate
 	err := a.visitResourceCandidates(ctx, true, func(i instanceDTO, _ string, activity sandboxActivity) {
 		candidates = append(candidates, SandboxBalloonCandidate{
@@ -54,13 +109,16 @@ func (a *Agent) ReconcileBalloon(ctx context.Context) (BalloonReconcileReport, e
 	if err != nil {
 		return BalloonReconcileReport{}, err
 	}
-	return controller.Reconcile(ctx, pressure, candidates)
+	report, err := controller.Reconcile(ctx, pressure, candidates)
+	syncBalloonGauge(a.redMetrics.Load(), controller)
+	return report, err
 }
 
 func (a *Agent) configureBalloon(ctx context.Context, i core.Instance) {
 	if b := a.balloonController(); b != nil {
 		_, _ = b.ConfigureSandboxDefault(ctx, i.ID, int64(i.MemoryMB))
 		b.MarkSandboxActive(i.ID, a.wallTime())
+		syncBalloonGauge(a.redMetrics.Load(), b)
 	}
 }
 
@@ -68,11 +126,13 @@ func (a *Agent) deflateForWake(ctx context.Context, id string) {
 	a.recordActivity(id, 0)
 	if b := a.balloonController(); b != nil {
 		_ = b.DeflateForWake(ctx, id)
+		syncBalloonGauge(a.redMetrics.Load(), b)
 	}
 }
 
 func (a *Agent) forgetBalloon(id string) {
 	if b := a.balloonController(); b != nil {
 		b.ForgetSandbox(id)
+		syncBalloonGauge(a.redMetrics.Load(), b)
 	}
 }

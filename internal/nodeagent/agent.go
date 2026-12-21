@@ -10,6 +10,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/managementjson"
+	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/volumes"
 	"github.com/cwj2001/cellglen/internal/worker"
@@ -33,6 +34,13 @@ type Agent struct {
 	resources                    *worker.NodeResources
 	journal                      *journal
 	egressAdmissionFence         string
+	dynamicRulesKey              []byte
+	conditionMu                  sync.Mutex
+	kvmProbe, helperProbe        func() error
+	conditionSince               map[string]time.Time
+	eventSink                    atomic.Pointer[observability.AsyncEventSink]
+	ownsEventSink                bool // Guarded by mu.
+	redMetrics                   atomic.Pointer[observability.REDMetrics]
 	storageBindings              map[string]core.Storage
 	checkpoints                  *checkpointstore.Store
 	rangeReaders                 sync.Map // sandbox ID -> *checkpointstore.RangeChunkReader
@@ -44,7 +52,13 @@ type Agent struct {
 	demoter                      atomic.Pointer[TieredDemoter]
 	foregroundCreates            atomic.Int64
 	balloon                      *BalloonReclaimController
+	psiMu                        sync.Mutex // Serialize sampling and replacement without blocking admission.
+	psi                          *PSIPressureController
+	psiRoot                      string
+	psiObservation               atomic.Pointer[psiObservation]
 	rewind                       *RewindManager
+	chunkCache                   *worker.SharedChunkCache
+	stepForker                   *StepForker
 	mu                           sync.Mutex
 	active                       map[string]bool
 	removals                     map[string]*removalWait // Under mu; nil entry until the first exact replay.
@@ -178,6 +192,8 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (*
 		return nil, err
 	}
 	a := &Agent{cfg: c, engine: e, resources: r, journal: j, storageBindings: bindings, active: make(map[string]bool), restoreRefs: make(map[string]int), heartbeatTransport: t, guestTransport: newGuestTransport(c.MaxConcurrentGuestRequests), templates: templates, templateList: templateList, hasCatalog: hasCatalog}
+	a.cfg.DynamicRulesKey = nil // The agent retains only its private, wipeable copy.
+	a.redMetrics.Store(&observability.REDMetrics{})
 	a.sandboxLocks = NewShardedSandboxLocks(DefaultSandboxLockShards)
 	a.sandboxShards = make([]sandboxShard, a.sandboxLocks.Shards())
 	a.expiryWheel = NewTimerWheel(TimerWheelConfig{TickInterval: 100 * time.Millisecond, Now: a.wallTime})
@@ -185,6 +201,24 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (*
 	if err != nil {
 		j.close()
 		return nil, err
+	}
+	cacheBytes := c.SharedChunkCacheBytes
+	if cacheBytes <= 0 {
+		cacheBytes = 64 << 20
+	}
+	a.chunkCache = worker.NewSharedChunkCache(cacheBytes)
+	a.stepForker, err = NewStepForker(a.rewind, agentRewindBackend{a}, a.chunkCache)
+	if err != nil {
+		j.close()
+		return nil, err
+	}
+	if c.PSI != nil && c.PSI.Enabled {
+		ctrl, err := NewPSIPressureController(c.PSI.PSIPressureConfig)
+		if err != nil {
+			j.close()
+			return nil, err
+		}
+		a.SetPSIController(ctrl, c.PSI.CgroupRoot)
 	}
 	if driver, ok := e.(BalloonDriver); ok && c.BalloonReclaim != nil {
 		cfg := *c.BalloonReclaim
@@ -280,7 +314,14 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (*
 		}
 		return nil, err
 	}
-	if c.Volumes != nil {
+	a.dynamicRulesKey, err = loadDynamicRulesKey(c)
+	if err == nil {
+		var sink *observability.AsyncEventSink
+		sink, err = c.EventSink.open()
+		a.eventSink.Store(sink)
+		a.ownsEventSink = sink != nil
+	}
+	if err == nil && c.Volumes != nil {
 		err = a.openVolumeManager(startup, *c.Volumes)
 		if err == nil {
 			err = a.recoverVolumes(startup)
@@ -290,6 +331,8 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (*
 		err = a.recoverAuthority(startup)
 	}
 	if err != nil {
+		clear(a.dynamicRulesKey)
+		_ = a.replaceEventSink(nil)
 		_ = a.closeVolumeStages()
 		if a.volumeStore != nil {
 			a.volumeStore.Close()
@@ -316,6 +359,67 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (*
 	go a.expiry(ctx)
 	return a, nil
 }
+
+// SetEventSink swaps the destination before draining a config-owned sink.
+// Injected sinks remain the caller's responsibility.
+func (a *Agent) SetEventSink(sink *observability.AsyncEventSink) {
+	_ = a.replaceEventSink(sink)
+}
+
+func (a *Agent) replaceEventSink(sink *observability.AsyncEventSink) error {
+	a.mu.Lock()
+	old := a.eventSink.Swap(sink)
+	owned := a.ownsEventSink && old != sink
+	if owned {
+		a.ownsEventSink = false
+	}
+	a.mu.Unlock()
+	if !owned {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return old.Close(ctx)
+}
+
+func (a *Agent) EventSink() *observability.AsyncEventSink { return a.eventSink.Load() }
+
+func (a *Agent) emitSandboxEvent(kind observability.EventType, i core.Instance) {
+	if sink := a.EventSink(); sink != nil {
+		sink.Emit(observability.RuntimeEvent{
+			Type: kind, Time: a.wallTime().UTC(), SandboxID: i.ID, NodeID: a.cfg.ID, TemplateID: i.TemplateID,
+			Resources: observability.ResourceCounters{VCPUs: i.CPUCount, MemoryMB: i.MemoryMB, DiskMB: i.DiskSizeMB},
+		})
+	}
+}
+
+func (a *Agent) SetREDMetrics(m *observability.REDMetrics) {
+	a.redMetrics.Store(m)
+	a.syncREDMetrics()
+}
+
+func (a *Agent) REDMetrics() *observability.REDMetrics { return a.syncREDMetrics() }
+
+func (a *Agent) syncREDMetrics() *observability.REDMetrics {
+	m := a.redMetrics.Load()
+	if m == nil {
+		return nil
+	}
+	syncBalloonGauge(m, a.balloonController())
+	var avg10 float64
+	if psi := a.psiObservation.Load(); psi != nil && psi.snapshot.Supported {
+		avg10 = psi.snapshot.Memory.Some.Avg10
+	}
+	m.SetPSIMemoryAvg10(avg10)
+	if c := a.chunkCache; c != nil {
+		hits, misses := c.Hits(), c.Misses()
+		if hits+misses > 0 {
+			m.SetSharedChunkCacheHitRatio(float64(hits) / float64(hits+misses))
+		}
+	}
+	return m
+}
+
 func (a *Agent) Incarnation() string   { return a.journal.incarnation }
 func (a *Agent) Handler() http.Handler { return http.HandlerFunc(a.serveHTTP) }
 
@@ -574,8 +678,7 @@ func (a *Agent) heartbeat(ctx context.Context) {
 	if info.Info == nil {
 		return
 	}
-	h := info.Info.Heartbeat
-	b, err := json.Marshal(h)
+	b, err := json.Marshal(HeartbeatPayload{NodeHeartbeat: info.Info.Heartbeat, Conditions: info.Info.Conditions})
 	if err != nil || len(b) > 64<<10 {
 		return
 	}
@@ -686,6 +789,7 @@ func (a *Agent) Close() error {
 			server.Close()
 		}
 		a.wg.Wait()
+		clear(a.dynamicRulesKey)
 		a.rangeReaders.Range(func(id, _ any) bool {
 			a.closeRemoteRangeReader(id.(string))
 			return true
@@ -695,7 +799,7 @@ func (a *Agent) Close() error {
 			a.heartbeatTransport.CloseIdleConnections()
 		}
 		a.guestTransport.CloseIdleConnections()
-		a.closeErr = a.closeVolumeStages()
+		a.closeErr = errors.Join(a.replaceEventSink(nil), a.closeVolumeStages())
 		if a.volumeStore != nil {
 			a.closeErr = errors.Join(a.closeErr, a.volumeStore.Close())
 		}

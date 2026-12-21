@@ -352,6 +352,22 @@ func (a *Agent) brokerSyntheticHostsFor(routes, brokerHosts []string) map[string
 	return out
 }
 
+func (a *Agent) restoreSealedDynamicRoutes(sandboxID string, staticRoutes []string, sealed []byte) error {
+	if len(sealed) == 0 {
+		return nil
+	}
+	if len(a.dynamicRulesKey) != egressbroker.RulesEnvelopeKeySize {
+		return errors.New("dynamic rules key unavailable")
+	}
+	dyn, err := egressbroker.OpenDynamicRoutes(a.dynamicRulesKey, a.cfg.ClusterID, sandboxID, sealed)
+	if err != nil {
+		return err
+	}
+	defer egressbroker.ClearDynamicRoutes(dyn)
+	_, err = a.ensureSandboxBrokerSessionState(sandboxID, staticRoutes, dyn, false, true)
+	return err
+}
+
 func (a *Agent) ensureSandboxBrokerSession(sandboxID string, routes []string) (*sandboxBrokerSession, error) {
 	return a.ensureSandboxBrokerSessionState(sandboxID, routes, nil, true, false)
 }

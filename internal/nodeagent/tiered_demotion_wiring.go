@@ -44,6 +44,7 @@ func (a *Agent) PressureSnapshot(ctx context.Context) (NodePressureSnapshot, err
 		RemoteStoreAvailable:      a.checkpoints != nil,
 		ForegroundCreatesInFlight: int(a.foregroundCreates.Load()),
 	}
+	s.PSI, _ = a.samplePSI()
 	if disk := capacity.Disk; disk != nil {
 		s.LocalCacheUtilization = utilization(disk.CacheBudgetBytes-disk.CacheAvailableBytes, disk.CacheBudgetBytes)
 	}
@@ -86,5 +87,9 @@ func (a *Agent) demote(ctx context.Context, id, operation string) error {
 		return err
 	}
 	out := a.execute(ctx, command{Operation: operation, ID: id, Key: operation + ":" + id + ":" + op, demotion: true})
-	return remoteError(out)
+	err = remoteError(out)
+	if m := a.redMetrics.Load(); err == nil && m != nil {
+		m.AddTieredDemotions(1)
+	}
+	return err
 }

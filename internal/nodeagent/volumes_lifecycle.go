@@ -12,6 +12,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/volumes"
 	"github.com/cwj2001/cellglen/internal/worker"
@@ -277,7 +278,7 @@ func (a *Agent) AttachSandboxVolumes(ctx context.Context, id string, specs []Vol
 			}
 		}
 		if err != nil {
-			cleanup := set.release(context.WithoutCancel(ctx), false, true)
+			cleanup := set.release(context.WithoutCancel(ctx), false, true, nil)
 			if cleanup == nil {
 				delete(shard.volumes, id)
 				_ = os.Remove(dir)
@@ -286,7 +287,16 @@ func (a *Agent) AttachSandboxVolumes(ctx context.Context, id string, specs []Vol
 		}
 	}
 	a.scheduleVolumeRenewal(id)
+	for _, b := range set.bindings {
+		a.emitVolumeEvent(observability.EventVolumeAttached, id, b.VolumeID)
+	}
 	return set.drives(), nil
+}
+
+func (a *Agent) emitVolumeEvent(kind observability.EventType, id, volumeID string) {
+	if sink := a.EventSink(); sink != nil {
+		sink.Emit(observability.RuntimeEvent{Type: kind, Time: a.wallTime().UTC(), SandboxID: id, NodeID: a.cfg.ID, VolumeID: volumeID})
+	}
 }
 
 func (a *Agent) hasWritableVolumesAttached(id string) bool {
@@ -351,7 +361,7 @@ func (a *Agent) quiesceSandboxVolumes(ctx context.Context, i core.Instance, unmo
 
 // release runs only after I/O has stopped. A partially completed metadata
 // transition is retryable without publishing a working copy twice.
-func (set *sandboxVolumes) release(ctx context.Context, suspend, abort bool) error {
+func (set *sandboxVolumes) release(ctx context.Context, suspend, abort bool, detached func(string)) error {
 	var result error
 	for n := range set.bindings {
 		b := &set.bindings[n]
@@ -385,6 +395,9 @@ func (set *sandboxVolumes) release(ctx context.Context, suspend, abort bool) err
 			_, err = set.manager.Detach(ctx, b.VolumeID, b.SandboxID, b.FenceToken)
 			if err == nil || errors.Is(err, volumes.ErrStaleFenceToken) || errors.Is(err, volumes.ErrAttachmentNotFound) || errors.Is(err, volumes.ErrNotFound) {
 				b.FenceToken = 0
+				if detached != nil {
+					detached(b.VolumeID)
+				}
 				err = nil
 			}
 		}
@@ -400,7 +413,8 @@ func (a *Agent) releaseSandboxVolumes(ctx context.Context, id string, suspend, a
 	if set == nil {
 		return nil
 	}
-	if err := set.release(context.WithoutCancel(ctx), suspend, abort); err != nil {
+	detached := func(volumeID string) { a.emitVolumeEvent(observability.EventVolumeDetached, id, volumeID) }
+	if err := set.release(context.WithoutCancel(ctx), suspend, abort, detached); err != nil {
 		return err
 	}
 	a.expiryWheel.Cancel("volumes:" + id)
@@ -438,7 +452,7 @@ func (a *Agent) resumeVolumes(ctx context.Context, id string) (context.Context, 
 			b.staged, err = set.manager.Stage(ctx, b.VolumeID, b.FenceToken, dir)
 		}
 		if err != nil {
-			return ctx, errors.Join(err, set.release(context.WithoutCancel(ctx), true, true))
+			return ctx, errors.Join(err, set.release(context.WithoutCancel(ctx), true, true, nil))
 		}
 	}
 	a.scheduleVolumeRenewal(id)

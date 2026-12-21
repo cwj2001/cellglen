@@ -109,6 +109,7 @@ type NodePressureSnapshot struct {
 	LocalCacheUtilization     float64
 	RemoteStoreAvailable      bool
 	ForegroundCreatesInFlight int
+	PSI                       PSIDecision
 }
 
 // DemotionCandidate describes a paused or locally hibernated sandbox. A zero
@@ -301,7 +302,7 @@ func (d *TieredDemoter) Sweep(ctx context.Context) error {
 		return err
 	}
 	p := &d.pressure
-	if !p.tier1Active && d.cfg.Tier1MaxIdleDuration == 0 &&
+	if (p.ioGated || !p.tier1Active && d.cfg.Tier1MaxIdleDuration == 0) &&
 		!p.tier2Active && (!p.remote || d.cfg.Tier2MaxIdleDuration == 0) {
 		return nil
 	}
@@ -321,7 +322,7 @@ func (d *TieredDemoter) Sweep(ctx context.Context) error {
 type demotionPressure struct {
 	tier1Active, tier2Active       bool
 	tier1Emergency, tier2Emergency bool
-	remote, foreground             bool
+	remote, foreground, ioGated    bool
 }
 
 func (d *TieredDemoter) sample(ctx context.Context, m *DemoterMetrics) error {
@@ -335,8 +336,9 @@ func (d *TieredDemoter) sample(ctx context.Context, m *DemoterMetrics) error {
 	p, c := &d.pressure, &d.cfg
 	p.remote = s.RemoteStoreAvailable
 	p.foreground = s.ForegroundCreatesInFlight > 0
-	// RAM and VM slots share a latch: either can enter, both must clear.
-	if s.RAMUtilization >= c.Tier1HighRAMPercent || s.ActiveVMSlotsUtilization >= c.Tier1HighSlotPercent {
+	p.ioGated = s.PSI.Supported && s.PSI.IOLevel == PressureLevelHigh
+	// PSI can enter the same latch before the static thresholds are crossed.
+	if s.PSI.Supported && s.PSI.HibernateTier2 || s.RAMUtilization >= c.Tier1HighRAMPercent || s.ActiveVMSlotsUtilization >= c.Tier1HighSlotPercent {
 		p.tier1Active = true
 	} else if s.RAMUtilization <= c.Tier1LowRAMPercent && s.ActiveVMSlotsUtilization <= c.Tier1LowSlotPercent {
 		p.tier1Active = false
@@ -394,6 +396,9 @@ func (d *TieredDemoter) rank(candidates []DemotionCandidate, now time.Time, m *D
 		var active bool
 		switch c.Tier {
 		case DemotionTierPaused:
+			if d.pressure.ioGated {
+				continue
+			}
 			weight, limit, active = max(c.RSSMiB, 16), d.cfg.Tier1MaxIdleDuration, d.pressure.tier1Active
 		case DemotionTierHibernated:
 			if !d.pressure.remote {
@@ -459,6 +464,9 @@ func (d *TieredDemoter) dispatch(ctx context.Context, queue []scoredDemotion, m 
 			resample = false
 		}
 		p := &d.pressure
+		if job.tier == DemotionTierPaused && p.ioGated {
+			continue
+		}
 		active, emergency := p.tier1Active, p.tier1Emergency
 		if job.tier == DemotionTierHibernated {
 			if !p.remote {
