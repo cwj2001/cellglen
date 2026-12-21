@@ -76,6 +76,9 @@ func (f *Firecracker) recordVMOrigin(i core.Instance, snap *core.Snapshot, mem s
 			o.ParentFullMemPath = mem // v0.1: retained by the file mount or UFFD backing
 		} else if compact.Mode == fcHibernationModeDiff {
 			o.fcSnapshotBase = compact.fcSnapshotBase
+			// A layered head alone cannot rebase the next dirty bitmap.
+			// Compare the complete guest image against the template instead.
+			o.DirtyBitmapReset = compact.ParentSnapshotID != ""
 			o.ParentMemDiffFile, o.ParentMemPayload = fcParentMemName, &compact.MemPayload
 			return f.writeVMOrigin(i.ID, o)
 		}

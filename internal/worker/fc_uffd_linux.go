@@ -464,6 +464,65 @@ func fcBuildOverlayMemBacking(ctx context.Context, baseMemPath, diffMemPath stri
 	return fcDecodeMemOverlay(ctx, base, diffMemPath, filepath.Dir(diffMemPath), payload, logicalSize, nil)
 }
 
+// A shared cache key authenticates the entire stream, not just its index.
+// Verify the same descriptor that will supply faults or be cloned into VM custody.
+func (src LayeredDiffSource) open(ctx context.Context, size int64) (*fcImage, error) {
+	in, err := fcOpenChunkDiff(ctx, src.Path, src.Payload, size)
+	if err != nil {
+		return nil, err
+	}
+	if in == nil {
+		return nil, errors.New("layered Firecracker memory requires FCSDC1 diffs")
+	}
+	if err := in.verifySHA256(ctx, src.Payload.CompressedBytes, src.Payload.CompressedSHA256); err != nil {
+		return nil, errors.Join(err, in.Close())
+	}
+	return in, nil
+}
+
+// fcBuildLayeredOverlayMemBacking takes diffs newest first.
+func fcBuildLayeredOverlayMemBacking(ctx context.Context, baseMemPath string, diffs []LayeredDiffSource, logicalSize int64) (firecracker.UFFDBacking, error) {
+	if len(diffs) == 1 {
+		return fcBuildOverlayMemBacking(ctx, baseMemPath, diffs[0].Path, diffs[0].Payload, logicalSize)
+	}
+	if len(diffs) < 2 || len(diffs) > fcMaxUFFDDiffLayers {
+		return nil, fmt.Errorf("invalid Firecracker memory diff layer count %d", len(diffs))
+	}
+	base, err := fcBuildSparseMemBacking(baseMemPath)
+	if err != nil {
+		return nil, err
+	}
+	return fcLayeredMemBacking(ctx, base, logicalSize, len(diffs), func(i int) (LayeredDiffLayer, error) {
+		src, err := diffs[i].open(ctx, logicalSize)
+		if err != nil {
+			return LayeredDiffLayer{}, err
+		}
+		return LayeredDiffLayer{File: src.File, Payload: diffs[i].Payload}, nil
+	})
+}
+
+// Both path-based and pinned restores transfer ownership to the pager only
+// after opening every layer. The constructor consumes all files even on error.
+func fcLayeredMemBacking(ctx context.Context, base firecracker.UFFDBacking, size int64, count int, open func(int) (LayeredDiffLayer, error)) (firecracker.UFFDBacking, error) {
+	layers := make([]LayeredDiffLayer, count)
+	for i := range layers {
+		layer, err := open(i)
+		if err != nil {
+			for _, l := range layers[:i] {
+				err = errors.Join(err, l.File.Close())
+			}
+			return nil, errors.Join(err, base.Close())
+		}
+		layers[i] = layer
+	}
+	b, err := NewLayeredChunkUFFDBacking(base, layers, size, withSharedChunkCache(fcNodeSharedChunks))
+	if err != nil {
+		return nil, err
+	}
+	b.trace = phasetrace.FromContext(ctx)
+	return b, nil
+}
+
 // fcDecodeMemOverlay consumes base. Unlink the private overlay immediately:
 // its lifetime is exactly that of the pager, even across a worker crash.
 func fcDecodeMemOverlay(ctx context.Context, base firecracker.UFFDBacking, path, vmDir string, payload fcHibernationPayload, size int64, retain *os.File) (backing firecracker.UFFDBacking, err error) {
@@ -540,31 +599,108 @@ func fcDecodeMemOverlay(ctx context.Context, base firecracker.UFFDBacking, path,
 // Pin FCSDC1 at admission. Only a legacy diff admitted with decoded-overlay
 // quota may take the pathname-based decoder; never reselect it at dispatch.
 type fcUFFDOverlay struct {
-	meta   *fcHibernationMetadata
-	base   *fcVerifiedBase
-	path   string
-	chunks *fcImage
+	meta      *fcHibernationMetadata
+	base      *fcVerifiedBase
+	path      string
+	chunks    *fcImage
+	ancestors []fcUFFDAncestor
+}
+
+type fcUFFDAncestor struct {
+	chunks  *fcImage
+	payload fcHibernationPayload
 }
 
 func fcOpenUFFDOverlay(ctx context.Context, source string, m *fcHibernationMetadata, base *fcVerifiedBase) (*fcUFFDOverlay, error) {
 	path := filepath.Join(source, m.MemPayload.File)
-	chunks, err := fcOpenChunkDiff(ctx, path, m.MemPayload, m.MemLogicalBytes)
+	if m.ParentSnapshotID == "" {
+		chunks, err := fcOpenChunkDiff(ctx, path, m.MemPayload, m.MemLogicalBytes)
+		if err != nil {
+			return nil, err
+		}
+		return &fcUFFDOverlay{meta: m, base: base, path: path, chunks: chunks}, nil
+	}
+	ancestors, err := m.memoryAncestors(ctx, source)
 	if err != nil {
 		return nil, err
 	}
-	return &fcUFFDOverlay{meta: m, base: base, path: path, chunks: chunks}, nil
+	head := LayeredDiffSource{Path: path, Payload: m.MemPayload}
+	chunks, err := head.open(ctx, m.MemLogicalBytes)
+	if err != nil {
+		return nil, err
+	}
+	o := &fcUFFDOverlay{meta: m, base: base, path: path, chunks: chunks}
+	o.ancestors = make([]fcUFFDAncestor, 0, len(ancestors))
+	for _, src := range ancestors {
+		in, err := src.open(ctx, m.MemLogicalBytes)
+		if err != nil {
+			o.close()
+			return nil, err
+		}
+		o.ancestors = append(o.ancestors, fcUFFDAncestor{chunks: in, payload: src.Payload})
+	}
+	return o, nil
 }
 
 func (o *fcUFFDOverlay) close() {
 	if o.chunks != nil {
 		o.chunks.Close()
 	}
+	for _, ancestor := range o.ancestors {
+		ancestor.chunks.Close()
+	}
 }
 
 // Admission already opened and verified <snapshots>/<BaseSnapshotID>/snapshot.mem.
 // Duplicate that exact inode, not a fresh pathname lookup. The startup scope
 // closes its copy while the handler keeps its own until the VM goes away.
+func (base *fcVerifiedBase) pinMem() (firecracker.UFFDBacking, error) {
+	fd, err := unix.FcntlInt(base.mem.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	return firecracker.NewSparseFileUFFDBacking(os.NewFile(uintptr(fd), base.mem.Name()), base.mem.before.Size, true), nil
+}
+
+func (o *fcUFFDOverlay) pinLayers(ctx context.Context, vmDir string) (_ firecracker.UFFDBacking, err error) {
+	pinned, err := o.base.pinMem()
+	if err != nil {
+		return nil, err
+	}
+	count := 1 + len(o.ancestors)
+	created := make([]string, 0, count)
+	defer func() {
+		if err != nil {
+			for _, path := range created {
+				err = errors.Join(err, os.Remove(path))
+			}
+		}
+	}()
+	return fcLayeredMemBacking(ctx, pinned, o.meta.MemLogicalBytes, count, func(i int) (LayeredDiffLayer, error) {
+		name, src, p := fcParentMemName, o.chunks, o.meta.MemPayload
+		if i > 0 {
+			ancestor := o.ancestors[i-1]
+			name, src, p = fmt.Sprintf("parent-mem-%d.diff.zst", i), ancestor.chunks, ancestor.payload
+		}
+		file, err := os.OpenFile(filepath.Join(vmDir, name), os.O_RDWR|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
+		if err != nil {
+			return LayeredDiffLayer{}, err
+		}
+		created = append(created, file.Name())
+		if err = checkpointstore.CloneFileCoW(ctx, src.File, file, p.CompressedBytes); err == nil {
+			err = errors.Join(finishFCOutput(file, 0600, p.CompressedBytes), src.unchanged(), o.base.unchanged(), ctx.Err())
+		}
+		if err != nil {
+			return LayeredDiffLayer{}, errors.Join(err, file.Close())
+		}
+		return LayeredDiffLayer{File: file, Payload: p}, nil
+	})
+}
+
 func fcPinnedMemOverlay(ctx context.Context, vmDir string, overlay *fcUFFDOverlay) (backing firecracker.UFFDBacking, err error) {
+	if len(overlay.ancestors) != 0 {
+		return overlay.pinLayers(ctx, vmDir)
+	}
 	p, size := overlay.meta.MemPayload, overlay.meta.MemLogicalBytes
 	base, src := overlay.base, overlay.chunks
 	var layer fcChunkLayer
@@ -599,11 +735,10 @@ func fcPinnedMemOverlay(ctx context.Context, vmDir string, overlay *fcUFFDOverla
 			err = errors.Join(err, os.Remove(parent.Name()))
 		}
 	}()
-	fd, err := unix.FcntlInt(base.mem.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	pinned, err := base.pinMem()
 	if err != nil {
 		return nil, err
 	}
-	pinned := firecracker.NewSparseFileUFFDBacking(os.NewFile(uintptr(fd), base.mem.Name()), base.mem.before.Size, true)
 	if src != nil {
 		if err = checkpointstore.CloneFileCoW(ctx, src.File, parent, p.CompressedBytes); err == nil {
 			err = errors.Join(finishFCOutput(parent, 0600, p.CompressedBytes), src.unchanged(), base.unchanged(), ctx.Err())

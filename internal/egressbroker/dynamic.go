@@ -20,9 +20,10 @@ const (
 // DynamicRoute must NEVER be persisted to worker disk, SQLite journals,
 // snapshots, checkpoints, or audit logs.
 type DynamicRoute struct {
-	Host    string            `json:"host"`
-	Port    uint16            `json:"port,omitempty"`
-	Headers map[string][]byte `json:"headers"`
+	Host          string            `json:"host"`
+	Port          uint16            `json:"port,omitempty"`
+	ProviderRoute string            `json:"providerRoute,omitempty"`
+	Headers       map[string][]byte `json:"headers,omitempty"`
 }
 
 // ValidateDynamicRoutes validates and returns a canonical deep copy of routes.
@@ -52,11 +53,22 @@ func ValidateDynamicRoutes(routes []DynamicRoute) ([]DynamicRoute, error) {
 			return nil, errors.New("duplicate dynamic network rule host")
 		}
 		seenHostPort[key] = struct{}{}
-		if len(r.Headers) == 0 || len(r.Headers) > MaxDynamicHeadersPerHost {
+		if r.ProviderRoute != "" {
+			r.ProviderRoute, err = egress.CanonicalCredentialRouteName(r.ProviderRoute)
+			if err != nil {
+				return nil, err
+			}
+			if len(r.Headers) > MaxDynamicHeadersPerHost {
+				return nil, errors.New("too many headers in dynamic network rule")
+			}
+		} else if len(r.Headers) == 0 || len(r.Headers) > MaxDynamicHeadersPerHost {
 			return nil, errors.New("dynamic network rule requires between 1 and 16 headers")
 		}
 		seenHeader := make(map[string]struct{}, len(r.Headers))
-		headers := make(map[string][]byte, len(r.Headers))
+		var headers map[string][]byte
+		if len(r.Headers) > 0 {
+			headers = make(map[string][]byte, len(r.Headers))
+		}
 		for rawName, rawVal := range r.Headers {
 			if !validHeaderToken(rawName) {
 				return nil, errors.New("invalid or forbidden header name in dynamic network rule")
@@ -74,15 +86,10 @@ func ValidateDynamicRoutes(routes []DynamicRoute) ([]DynamicRoute, error) {
 					return nil, errors.New("control character forbidden in dynamic network rule header value")
 				}
 			}
-			valCopy := make([]byte, len(rawVal))
-			copy(valCopy, rawVal)
-			headers[rawName] = valCopy
+			headers[rawName] = slices.Clone(rawVal)
 		}
-		out = append(out, DynamicRoute{
-			Host:    host,
-			Port:    port,
-			Headers: headers,
-		})
+		r.Host, r.Port, r.Headers = host, port, headers
+		out = append(out, r)
 	}
 	slices.SortFunc(out, func(a, b DynamicRoute) int {
 		if c := strings.Compare(a.Host, b.Host); c != 0 {
@@ -104,18 +111,14 @@ func CloneDynamicRoutes(routes []DynamicRoute) []DynamicRoute {
 	if len(routes) == 0 {
 		return nil
 	}
-	out := make([]DynamicRoute, len(routes))
+	out := slices.Clone(routes)
 	for i, r := range routes {
-		headers := make(map[string][]byte, len(r.Headers))
-		for k, v := range r.Headers {
-			cp := make([]byte, len(v))
-			copy(cp, v)
-			headers[k] = cp
+		if r.Headers == nil {
+			continue
 		}
-		out[i] = DynamicRoute{
-			Host:    r.Host,
-			Port:    r.Port,
-			Headers: headers,
+		out[i].Headers = make(map[string][]byte, len(r.Headers))
+		for k, v := range r.Headers {
+			out[i].Headers[k] = slices.Clone(v)
 		}
 	}
 	return out

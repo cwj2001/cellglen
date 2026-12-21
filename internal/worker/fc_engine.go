@@ -1038,7 +1038,9 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 				err = errors.New("hibernated rootfs exceeds guest inode limit")
 				return
 			}
-			if err = compact.proveLocalPayloads(ctx, source, remote == nil); err != nil {
+			// A layered pager verifies memory on the exact inodes it pins.
+			layered := compact.ParentSnapshotID != "" && compact.usesUFFDOverlay(memBackend)
+			if err = compact.proveLocalPayloads(ctx, source, remote == nil && !layered); err != nil {
 				return
 			}
 			defer f.releaseTemplate(f.pinTemplateBase(compact.BaseSnapshotID))
@@ -1095,6 +1097,12 @@ func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage
 				// Both local backends retain the compressed parent for the next capture.
 				extraBytes = saturatingAdd(extraBytes, compact.MemPayload.CompressedBytes)
 				diskInodes = saturatingAdd(diskInodes, 1)
+			}
+			if overlay != nil {
+				for _, ancestor := range overlay.ancestors {
+					extraBytes = saturatingAdd(extraBytes, ancestor.payload.CompressedBytes)
+					diskInodes = saturatingAdd(diskInodes, 1)
+				}
 			}
 		}
 	}

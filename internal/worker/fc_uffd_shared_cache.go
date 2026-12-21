@@ -3,7 +3,6 @@
 package worker
 
 import (
-	"container/list"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -19,7 +18,6 @@ import (
 const (
 	fcDefaultSharedChunkCacheBytes = 64 << 20
 	fcSharedChunkShards            = 64
-	fcMaxUFFDDiffLayers            = 4
 )
 
 var fcNodeSharedChunks = NewSharedChunkCache(fcDefaultSharedChunkCacheBytes)
@@ -31,131 +29,47 @@ type SharedChunkKey struct {
 	ChunkIdx         uint32
 }
 
-// SharedChunkCache is a node-wide LRU of immutable, verified chunks. Lookups
-// and in-flight loads are sharded. Only admission serializes across shards,
-// so a small or skewed workload can use the entire byte budget.
+// SharedChunkCache shares immutable, verified chunks across the node.
+// Shards coalesce loads; only the S3-FIFO owns resident entries. Always
+// acquire a shard before the cache, never the other way around.
 type SharedChunkCache struct {
-	maxBytes                int64
-	shards                  [fcSharedChunkShards]fcSharedShard
-	clock                   atomic.Uint64
-	admit                   sync.Mutex
-	bytes                   int64
-	entries                 int
-	hits, misses, evictions atomic.Uint64
+	maxBytes     int64
+	s3           *S3FIFOCache[SharedChunkKey]
+	shards       [fcSharedChunkShards]fcSharedShard
+	hits, misses atomic.Uint64
 }
 
 type fcSharedShard struct {
-	mu     sync.Mutex
-	items  map[SharedChunkKey]*fcSharedChunk
-	lru    list.List
-	oldest atomic.Uint64 // zero when empty
+	mu       sync.Mutex
+	inflight map[SharedChunkKey]*fcSharedFlight
 }
 
-type fcSharedChunk struct {
-	key SharedChunkKey
-	// Closing ready publishes data and err to waiters even if the entry
-	// is evicted before they run. Neither field is ever changed again.
+type fcSharedFlight struct {
+	// Closing ready publishes the result even if evicted before waiters run.
 	ready      chan struct{}
 	data       []byte
 	err        error
 	prefetched atomic.Bool
-	element    *list.Element
-	age        uint64
 }
 
 // NewSharedChunkCache returns an empty cache. Nonpositive limits bypass
 // caching entirely, including speculative loads.
 func NewSharedChunkCache(maxBytes int64) *SharedChunkCache {
-	return &SharedChunkCache{maxBytes: max(0, maxBytes)}
+	return &SharedChunkCache{maxBytes: max(0, maxBytes), s3: NewS3FIFOCache[SharedChunkKey](maxBytes)}
 }
 
-func (c *SharedChunkCache) Bytes() int64 {
-	c.admit.Lock()
-	defer c.admit.Unlock()
-	return c.bytes
-}
-
-func (c *SharedChunkCache) Entries() int {
-	c.admit.Lock()
-	defer c.admit.Unlock()
-	return c.entries
-}
-
+func (c *SharedChunkCache) Bytes() int64      { return c.s3.Bytes() }
+func (c *SharedChunkCache) Entries() int      { return c.s3.Len() }
 func (c *SharedChunkCache) Hits() uint64      { return c.hits.Load() }
 func (c *SharedChunkCache) Misses() uint64    { return c.misses.Load() }
-func (c *SharedChunkCache) Evictions() uint64 { return c.evictions.Load() }
-
-func (s *fcSharedShard) publishOldest() {
-	var age uint64
-	if tail := s.lru.Back(); tail != nil {
-		age = tail.Value.(*fcSharedChunk).age
-	}
-	s.oldest.Store(age)
-}
-
-// Called with admit held. A concurrent hit may promote the chosen tail;
-// recheck it under its shard lock rather than locking all shards on eviction.
-func (c *SharedChunkCache) evictOldest() {
-	for {
-		var victim *fcSharedShard
-		var oldest uint64
-		for i := range c.shards {
-			s := &c.shards[i]
-			if age := s.oldest.Load(); age != 0 && (victim == nil || age < oldest) {
-				victim, oldest = s, age
-			}
-		}
-		victim.mu.Lock()
-		if victim.oldest.Load() != oldest {
-			victim.mu.Unlock()
-			continue
-		}
-		entry := victim.lru.Remove(victim.lru.Back()).(*fcSharedChunk)
-		delete(victim.items, entry.key)
-		victim.publishOldest()
-		victim.mu.Unlock()
-		c.bytes -= int64(len(entry.data))
-		c.entries--
-		c.evictions.Add(1)
-		return
-	}
-}
-
-func (c *SharedChunkCache) publish(s *fcSharedShard, entry *fcSharedChunk, prefetch bool) {
-	n := int64(len(entry.data))
-	keep := entry.err == nil && n <= c.maxBytes
-	if keep {
-		c.admit.Lock()
-		defer c.admit.Unlock()
-		for c.bytes > c.maxBytes-n {
-			c.evictOldest()
-		}
-	}
-	s.mu.Lock()
-	if keep {
-		c.bytes += n
-		c.entries++
-		entry.prefetched.Store(prefetch)
-		entry.age = c.clock.Add(1)
-		entry.element = s.lru.PushFront(entry)
-		s.publishOldest()
-	} else {
-		delete(s.items, entry.key)
-	}
-	close(entry.ready)
-	s.mu.Unlock()
-}
+func (c *SharedChunkCache) Evictions() uint64 { return c.s3.Evictions() }
 
 func (c *SharedChunkCache) shard(key SharedChunkKey) *fcSharedShard {
 	return &c.shards[(uint32(key.CompressedSHA256[0])^key.ChunkIdx)&(fcSharedChunkShards-1)]
 }
 
 func (c *SharedChunkCache) resident(key SharedChunkKey) bool {
-	s := c.shard(key)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	entry := s.items[key]
-	return entry != nil && entry.element != nil
+	return c.s3.Has(key)
 }
 
 // load borrows the same read-only slice for hits and coalesced waiters.
@@ -175,52 +89,59 @@ func (c *SharedChunkCache) load(key SharedChunkKey, b *fcChunkPager, prefetch bo
 			return nil, os.ErrClosed
 		}
 		s.mu.Lock()
-		entry := s.items[key]
-		if entry == nil {
-			if prefetch && b.demandInFlight.Load() > 0 {
-				s.mu.Unlock()
-				continue
-			}
-			if s.items == nil {
-				s.items = make(map[SharedChunkKey]*fcSharedChunk)
-			}
-			entry = &fcSharedChunk{key: key, ready: make(chan struct{})}
-			s.items[key] = entry
+		data, prefetched, ok := c.s3.getWithPrefetch(key)
+		if ok {
 			s.mu.Unlock()
-			c.misses.Add(1)
-			b.stats.sharedMisses.Add(1)
-			entry.data, entry.err = read()
-			c.publish(s, entry, prefetch)
-			if prefetch && entry.err == nil && int64(len(entry.data)) <= c.maxBytes {
-				b.stats.prefetched.Add(1)
-			}
-			return entry.data, entry.err
-		}
-		if entry.element != nil {
-			entry.age = c.clock.Add(1)
-			s.lru.MoveToFront(entry.element)
-			s.publishOldest()
-			s.mu.Unlock()
-		} else {
+		} else if flight := s.inflight[key]; flight != nil {
 			s.mu.Unlock()
 			select {
 			case <-stop:
 				return nil, os.ErrClosed
-			case <-entry.ready:
+			case <-flight.ready:
 			}
-			if errors.Is(entry.err, os.ErrClosed) {
+			if errors.Is(flight.err, os.ErrClosed) {
 				continue // retry with our descriptor, not the leader's
 			}
-			if entry.err != nil {
-				return nil, entry.err
+			if flight.err != nil {
+				return nil, flight.err
 			}
+			data, prefetched = flight.data, &flight.prefetched
+		} else {
+			if prefetch && b.demandInFlight.Load() > 0 {
+				s.mu.Unlock()
+				continue
+			}
+			if s.inflight == nil {
+				s.inflight = make(map[SharedChunkKey]*fcSharedFlight)
+			}
+			flight := &fcSharedFlight{ready: make(chan struct{})}
+			s.inflight[key] = flight
+			s.mu.Unlock()
+
+			c.misses.Add(1)
+			b.stats.sharedMisses.Add(1)
+			data, err := read()
+			keep := err == nil && int64(len(data)) <= c.maxBytes
+			s.mu.Lock()
+			flight.data, flight.err = data, err
+			if keep {
+				flight.prefetched.Store(prefetch)
+				c.s3.addWithPrefetch(key, data, &flight.prefetched)
+			}
+			delete(s.inflight, key)
+			close(flight.ready)
+			s.mu.Unlock()
+			if prefetch && keep {
+				b.stats.prefetched.Add(1)
+			}
+			return data, err
 		}
 		c.hits.Add(1)
 		b.stats.sharedHits.Add(1)
-		if !prefetch && entry.prefetched.CompareAndSwap(true, false) {
+		if !prefetch && prefetched.CompareAndSwap(true, false) {
 			b.stats.prefetchHits.Add(1)
 		}
-		return entry.data, nil
+		return data, nil
 	}
 }
 

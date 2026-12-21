@@ -405,13 +405,19 @@ func (f *Firecracker) fcExportCapture(ctx context.Context, snapshot core.Snapsho
 	return local, nil
 }
 
+// A portable incremental archive has exactly one overlay over its raw base.
+// Layered captures must use the full export, which composes all memory diffs.
+func (m *fcHibernationMetadata) canExportDiff() bool {
+	return m != nil && m.Mode == fcHibernationModeDiff && m.ParentSnapshotID == ""
+}
+
 // DiffBaseSnapshotID identifies the raw base named by a verified A2.1 diff.
 func (f *Firecracker) DiffBaseSnapshotID(ctx context.Context, snapshot core.Snapshot, captured CheckpointCapture) (string, bool, error) {
 	local, err := f.fcExportCapture(ctx, snapshot, captured)
 	if err != nil {
 		return "", false, err
 	}
-	if local.compact == nil || local.compact.Mode != fcHibernationModeDiff {
+	if !local.compact.canExportDiff() {
 		return "", false, nil
 	}
 	return local.compact.BaseSnapshotID, true, nil
@@ -485,7 +491,7 @@ func (f *Firecracker) exportCheckpoint(ctx context.Context, snapshot core.Snapsh
 	if local.compact != nil {
 		defer f.releaseTemplate(f.pinTemplateBase(local.compact.BaseSnapshotID))
 	}
-	if incremental && (local.compact == nil || local.compact.Mode != fcHibernationModeDiff) {
+	if incremental && !local.compact.canExportDiff() {
 		return errors.New("Firecracker capture is not incremental")
 	}
 	return publishFCCheckpointArchive(destination, func(out io.Writer) error {

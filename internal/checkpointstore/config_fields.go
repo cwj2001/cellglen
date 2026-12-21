@@ -24,6 +24,9 @@ func configFieldsEndpoint(config Config) (*url.URL, error) {
 	if u.Scheme == "http" && config.CAFile != "" {
 		return nil, ErrInvalid
 	}
+	if _, err := resolveArchiveZstdWorkers(config.ParallelZstdWorkers); err != nil {
+		return nil, err
+	}
 	// These are lexical checks only. The opening path still revalidates every
 	// held inode and parent at use time; no configured material is opened here.
 	for index, path := range []string{config.CredentialsFile, config.CAFile} {

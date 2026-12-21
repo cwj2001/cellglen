@@ -451,14 +451,24 @@ func (f *Firecracker) BackingStillReferenced(ctx context.Context, instanceID, ac
 		return true, errors.New("invalid Firecracker backing identity")
 	}
 	snapshots := filepath.Join(f.Config().Home, "snapshots")
-	if activeSnapshotID != "" {
-		m, err := readFCHibernation(filepath.Join(snapshots, activeSnapshotID))
+	for depth, id := 0, activeSnapshotID; id != ""; depth++ {
+		if depth >= fcMaxUFFDDiffLayers {
+			return true, errors.New("cyclic or too deep Firecracker memory diff chain")
+		}
+		m, err := readFCHibernation(filepath.Join(snapshots, id))
 		if err != nil {
 			return true, err
 		}
-		if m != nil && m.Mode == fcHibernationModeDiff && m.BaseSnapshotID == backingSnapshotID {
+		if m == nil || m.Mode != fcHibernationModeDiff {
+			if depth != 0 {
+				return true, errors.New("invalid Firecracker memory parent")
+			}
+			break
+		}
+		if m.BaseSnapshotID == backingSnapshotID || m.ParentSnapshotID == backingSnapshotID {
 			return true, nil
 		}
+		id = m.ParentSnapshotID
 	}
 	alive, err := f.IsRunning(ctx, core.Instance{ID: instanceID})
 	if err != nil {

@@ -3,6 +3,7 @@ package worker
 import (
 	"container/list"
 	"sync"
+	"sync/atomic"
 )
 
 // S3FIFOCache is a concurrent, byte-bounded cache. Callers must treat stored
@@ -11,15 +12,17 @@ type S3FIFOCache[K comparable] struct {
 	mu                    sync.Mutex
 	maxBytes, smallTarget int64
 	bytes, smallBytes     int64
+	evictions             uint64
 	small, main, ghost    list.List
 	items, ghosts         map[K]*list.Element
 }
 
 type s3fifoEntry[K comparable] struct {
-	key   K
-	value []byte
-	freq  uint8
-	main  bool
+	key        K
+	value      []byte
+	prefetched *atomic.Bool
+	freq       uint8
+	main       bool
 }
 
 // NewS3FIFOCache creates an empty cache. A nonpositive budget disables storage.
@@ -35,21 +38,37 @@ func NewS3FIFOCache[K comparable](maxBytes int64) *S3FIFOCache[K] {
 	}
 }
 
+// Has probes residency without increasing the entry's frequency.
+func (c *S3FIFOCache[K]) Has(key K) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.items[key] != nil
+}
+
 // Get returns the resident slice without copying or changing FIFO order.
 func (c *S3FIFOCache[K]) Get(key K) ([]byte, bool) {
+	data, _, ok := c.getWithPrefetch(key)
+	return data, ok
+}
+
+func (c *S3FIFOCache[K]) getWithPrefetch(key K) ([]byte, *atomic.Bool, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	el := c.items[key]
 	if el == nil {
-		return nil, false
+		return nil, nil, false
 	}
 	e := el.Value.(*s3fifoEntry[K])
 	e.freq = min(e.freq+1, 3)
-	return e.value, true
+	return e.value, e.prefetched, true
 }
 
 // Add stores value without copying, ignoring values larger than the budget.
 func (c *S3FIFOCache[K]) Add(key K, value []byte) {
+	c.addWithPrefetch(key, value, nil)
+}
+
+func (c *S3FIFOCache[K]) addWithPrefetch(key K, value []byte, prefetched *atomic.Bool) {
 	delta := int64(len(value))
 	if c.maxBytes == 0 || delta > c.maxBytes {
 		return
@@ -68,7 +87,7 @@ func (c *S3FIFOCache[K]) Add(key K, value []byte) {
 			c.items[key] = c.small.PushBack(e)
 		}
 	}
-	e.value = value
+	e.value, e.prefetched = value, prefetched
 	c.bytes += delta
 	if !e.main {
 		c.smallBytes += delta
@@ -103,6 +122,13 @@ func (c *S3FIFOCache[K]) Bytes() int64 {
 	return c.bytes
 }
 
+// Evictions counts entries discarded for capacity, excluding explicit removals.
+func (c *S3FIFOCache[K]) Evictions() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.evictions
+}
+
 func (c *S3FIFOCache[K]) evict() {
 	el := c.main.Front()
 	if c.smallBytes > c.smallTarget || el == nil {
@@ -114,6 +140,7 @@ func (c *S3FIFOCache[K]) evict() {
 		if !e.main {
 			c.ghosts[e.key] = c.ghost.PushBack(e.key)
 		}
+		c.evictions++
 		c.drop(el)
 	case e.main:
 		e.freq--

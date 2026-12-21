@@ -447,14 +447,23 @@ func (s *Store) checkParent(ctx context.Context, m manifest, publishing bool) er
 // without downloading the large archive. It is not a runtime compatibility grant
 // or a substitute for Materialize's full stream hash verification.
 func (s *Store) Inspect(ctx context.Context, receipt Receipt) (Descriptor, error) {
-	if !validReceipt(receipt) {
-		return Descriptor{}, ErrInvalid
-	}
-	m, _, err := s.loadManifest(ctx, receipt, true)
+	m, spec, err := s.inspectReceipt(ctx, receipt)
 	if err != nil {
 		return Descriptor{}, err
 	}
-	return s.inspectManifest(ctx, m)
+	return m.descriptor(spec), nil
+}
+
+func (s *Store) inspectReceipt(ctx context.Context, receipt Receipt) (manifest, ForkSpec, error) {
+	if !validReceipt(receipt) {
+		return manifest{}, ForkSpec{}, ErrInvalid
+	}
+	m, _, err := s.loadManifest(ctx, receipt, true)
+	if err != nil {
+		return manifest{}, ForkSpec{}, err
+	}
+	spec, err := s.inspectManifest(ctx, m)
+	return m, spec, err
 }
 
 // OpenRangeChunkForReceipt verifies the active checkpoint metadata and opens
@@ -500,27 +509,27 @@ func (s *Store) LookupBase(ctx context.Context, id string) (Receipt, Descriptor,
 	} else if deleted || m.Version != manifestVersionV1 {
 		return Receipt{}, Descriptor{}, ErrConflict
 	}
-	d, err := s.inspectManifest(ctx, m)
+	spec, err := s.inspectManifest(ctx, m)
 	if err != nil {
 		return Receipt{}, Descriptor{}, err
 	}
-	return Receipt{Version: m.Version, ID: m.ID, ManifestSHA256: sha}, d, nil
+	return Receipt{Version: m.Version, ID: m.ID, ManifestSHA256: sha}, m.descriptor(spec), nil
 }
 
-func (s *Store) inspectManifest(ctx context.Context, m manifest) (Descriptor, error) {
+func (s *Store) inspectManifest(ctx context.Context, m manifest) (ForkSpec, error) {
 	spec, err := s.loadFork(ctx, m)
 	if err != nil {
-		return Descriptor{}, err
+		return ForkSpec{}, err
 	}
 	if err := s.statArchive(ctx, m.Archive); err != nil {
-		return Descriptor{}, err
+		return ForkSpec{}, err
 	}
 	if m.BaseArchive != nil {
 		if err := s.statArchive(ctx, *m.BaseArchive); err != nil {
-			return Descriptor{}, err
+			return ForkSpec{}, err
 		}
 	}
-	return m.descriptor(spec), nil
+	return spec, nil
 }
 
 func (m manifest) descriptor(spec ForkSpec) Descriptor {

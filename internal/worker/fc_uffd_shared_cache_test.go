@@ -71,6 +71,57 @@ func TestFCSharedChunkCacheLRU(t *testing.T) {
 	}
 }
 
+func TestFCSharedChunkCacheScanResistance(t *testing.T) {
+	const capacity, hot = 24, 20
+	const scan = 10 * capacity
+	c := NewSharedChunkCache(capacity * fcSparsePageSize)
+	parent := func(i int) SharedChunkKey {
+		return SharedChunkKey{CompressedSHA256: [32]byte{1}, ChunkIdx: uint32(i)}
+	}
+	fault := func(b *fcChunkPager, key SharedChunkKey) {
+		tag := byte(key.ChunkIdx)
+		data, err := c.load(key, b, false, func() ([]byte, error) {
+			return bytes.Repeat([]byte{tag}, fcSparsePageSize), nil
+		})
+		if err != nil || len(data) != fcSparsePageSize || data[0] != tag {
+			t.Errorf("fault %v returned invalid data: %v", key, err)
+		}
+	}
+	var pager fcChunkPager
+	for range 3 {
+		for i := range hot {
+			fault(&pager, parent(i))
+		}
+	}
+	// Readers keep faulting a subset. The other hot chunks must survive
+	// even without a single refresh throughout the entire sequential scan.
+	var readers sync.WaitGroup
+	for i := range 4 {
+		readers.Go(func() {
+			var branch fcChunkPager
+			for range scan {
+				fault(&branch, parent(i))
+			}
+		})
+	}
+	for i := range scan {
+		key := SharedChunkKey{CompressedSHA256: [32]byte{2}, ChunkIdx: uint32(i)}
+		fault(&pager, key)
+		if !c.resident(key) { // inline-read probes must not promote scan entries
+			t.Fatalf("just-loaded scan chunk %d missing", i)
+		}
+	}
+	readers.Wait()
+	for i := range hot {
+		if !c.resident(parent(i)) {
+			t.Fatalf("scan displaced hot parent chunk %d", i)
+		}
+	}
+	if c.Misses() != hot+scan || c.Evictions() != hot+scan-capacity || c.Bytes() != capacity*fcSparsePageSize {
+		t.Fatalf("scan: %d misses, %d evictions, %d bytes", c.Misses(), c.Evictions(), c.Bytes())
+	}
+}
+
 func TestFCSharedChunkCacheSeparatesIdenticalIndexes(t *testing.T) {
 	const size = fcSparsePageSize
 	base := filepath.Join(t.TempDir(), "base")
@@ -155,6 +206,42 @@ func TestFCSharedChunkCacheFlights(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestFCSharedChunkCachePrefetchWaiters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := NewSharedChunkCache(64)
+		var key SharedChunkKey
+		var leader, demand fcChunkPager
+		release := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			_, err := c.load(key, &leader, true, func() ([]byte, error) {
+				<-release
+				return []byte("parent"), nil
+			})
+			if err != nil {
+				t.Error(err)
+			}
+		})
+		synctest.Wait()
+		fault := func() {
+			got, err := c.load(key, &demand, false, func() ([]byte, error) { return nil, os.ErrInvalid })
+			if err != nil || string(got) != "parent" {
+				t.Errorf("joined prefetch: %q, %v", got, err)
+			}
+		}
+		for range 4 {
+			wg.Go(fault)
+		}
+		synctest.Wait()
+		close(release)
+		wg.Wait()
+		fault() // A later resident hit cannot claim the same prefetch again.
+		if s := demand.Stats(); s.PrefetchHits != 1 || s.SharedCacheHits != 5 || leader.Stats().PrefetchedChunks != 1 {
+			t.Fatalf("prefetch accounting: leader %+v, demand %+v", leader.Stats(), s)
+		}
+	})
 }
 
 func fcOpenLayer(t testing.TB, path string, p fcHibernationPayload) LayeredDiffLayer {

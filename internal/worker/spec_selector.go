@@ -3,6 +3,8 @@ package worker
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
+	"slices"
 )
 
 // BootMode identifies how to start a VM on the template's shared rootfs.
@@ -39,6 +41,44 @@ type BootStrategy struct {
 	Mode                   BootMode
 	Variant                TemplateVariant
 	VCPUs, MemMiB, DiskMiB int
+}
+
+// ResolveBootSpec selects a boot strategy without changing the provisioning
+// path. Named catalog entries take precedence over the legacy template.
+func (f *Firecracker) ResolveBootSpec(templateID string, req RuntimeSpecRequest, extraVariants ...TemplateVariant) (BootStrategy, error) {
+	variants := make([]TemplateVariant, 0, 1+len(extraVariants))
+	var unnamed TemplateVariant
+	for entry := range f.checkpointTemplates {
+		if entry.id != templateID && !(entry.id == "" && len(f.templates) == 0) {
+			continue
+		}
+		m := entry.manifest
+		v := TemplateVariant{
+			TemplateID: templateID, BaseID: m.RootfsSHA256,
+			VCPUs: m.VCPUs, MemMiB: m.MemMiB, DiskMiB: m.DiskSizeMB,
+		}
+		if entry.cacheDir != "" {
+			v.SnapshotRef = filepath.Base(entry.cacheDir)
+		} else if m.SnapshotMemBytes > 0 {
+			v.SnapshotRef = fcTemplateBasePrefix + entry.identity
+		}
+		if entry.id == "" {
+			unnamed = v
+		} else {
+			variants = append(variants, v)
+		}
+	}
+	if len(variants) == 0 && unnamed.TemplateID != "" {
+		variants = append(variants, unnamed)
+	}
+	useDefault := req.DiskMiB == 0 && len(variants) != 0
+	variants = append(variants, extraVariants...)
+	if useDefault && !slices.ContainsFunc(variants, func(v TemplateVariant) bool {
+		return v.TemplateID == templateID && v.DiskMiB == 0
+	}) {
+		req.DiskMiB = variants[0].DiskMiB
+	}
+	return ResolveBootStrategy(templateID, req, variants)
 }
 
 // ResolveBootStrategy prefers the first exact snapshot, falling back to a cold

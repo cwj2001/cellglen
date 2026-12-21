@@ -5,6 +5,49 @@ import (
 	"testing"
 )
 
+func TestFirecrackerResolveBootSpec(t *testing.T) {
+	_, m := fcTemplateFixture(t, 2)
+	f := &Firecracker{validatedTemplate: m, validatedIdentity: "legacy"}
+	req := RuntimeSpecRequest{VCPUs: m.VCPUs, MemMiB: m.MemMiB}
+	exact := TemplateVariant{TemplateID: "linux", BaseID: m.RootfsSHA256, VCPUs: m.VCPUs, MemMiB: m.MemMiB, DiskMiB: m.DiskSizeMB, SnapshotRef: "template-legacy"}
+	check := func(req RuntimeSpecRequest, mode BootMode, want TemplateVariant, extra ...TemplateVariant) {
+		t.Helper()
+		got, err := f.ResolveBootSpec("linux", req, extra...)
+		fcMust(t, err)
+		if got.Mode != mode || got.Variant != want || got.VCPUs != want.VCPUs || got.MemMiB != want.MemMiB || got.DiskMiB != want.DiskMiB {
+			t.Fatalf("got %+v, want %s on %+v", got, mode, want)
+		}
+	}
+	check(req, BootModeSnapshotRestore, exact)
+	// A named online variant must replace, not conflict with, the fallback.
+	f.validatedTemplate.RootfsSHA256 = digestBytes([]byte("other base"))
+	f.dynamicTemplates = map[string]fcValidatedTemplate{"linux": {id: "linux", manifest: m, cacheDir: "/cache/template-linux"}}
+	exact.SnapshotRef = "template-linux"
+	check(req, BootModeSnapshotRestore, exact, TemplateVariant{TemplateID: "other"})
+	f.templates, f.dynamicTemplates = f.dynamicTemplates, nil
+	tier := TemplateVariant{TemplateID: "linux", BaseID: m.RootfsSHA256, VCPUs: 2, MemMiB: 1024, DiskMiB: m.DiskSizeMB, SnapshotRef: "tier"}
+	req.VCPUs, req.MemMiB = tier.VCPUs, tier.MemMiB
+	check(req, BootModeSnapshotRestore, tier, tier)
+	tier.DiskMiB = 0
+	check(req, BootModeSnapshotRestore, tier, tier)
+	if _, err := f.ResolveBootSpec("linux", req); !errors.Is(err, ErrUnsupportedSpec) {
+		t.Fatalf("uncaptured spec: %v", err)
+	}
+	req.AllowColdBoot, req.MaxVCPUs, req.MaxMemMiB = true, 4, 2048
+	cold := tier
+	cold.DiskMiB, cold.SnapshotRef = m.DiskSizeMB, ""
+	check(req, BootModeCold, cold)
+	req.DiskMiB, cold.DiskMiB = 8, 8
+	check(req, BootModeCold, cold, tier)
+	if _, err := f.ResolveBootSpec("unknown", req); !errors.Is(err, ErrUnsupportedSpec) {
+		t.Fatalf("multi-template catalog used legacy fallback: %v", err)
+	}
+	tier.BaseID = "other"
+	if _, err := f.ResolveBootSpec("linux", RuntimeSpecRequest{VCPUs: m.VCPUs, MemMiB: m.MemMiB, DiskMiB: m.DiskSizeMB}, tier); !errors.Is(err, ErrUnsupportedSpec) {
+		t.Fatalf("conflicting base after an exact match: %v", err)
+	}
+}
+
 func TestSpecSelectorSnapshot(t *testing.T) {
 	tiers := []TemplateVariant{
 		{TemplateID: "linux", BaseID: "rootfs", VCPUs: 2, MemMiB: 4096, SnapshotRef: "2c4G"},
