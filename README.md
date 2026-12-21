@@ -21,10 +21,10 @@
 
 ## Why CellGlen
 
-- **Self-hosted without Kubernetes:** Start on one Linux host with SQLite, or scale across KVM nodes with PostgreSQL (policy and vault only—live sandbox state stays on execution nodes so database outages don't disrupt running VMs) and an optional standalone data gateway.
-- **Default-deny egress & host-side secrets:** Outbound traffic is blocked in kernel `nftables` (configured via native Netlink) by default. Allow destinations and inject HTTPS credentials on the host via [egress policy](docs/guides/egress.md) and [credential brokering](docs/guides/credentials.md)—no sidecars, and brokered API keys stay on the host.
-- **Auto-pause, hibernate, and restore:** Enable `autoPause` for automatic hibernation on lease expiry with singleflight traffic wake-up, pause or hibernate manually (with local sparse compressed diff hibernation and optional Firecracker UFFD lazy page-in restore), or publish/manage incremental S3 checkpoints (`cellglen checkpoint list|delete|gc`).
-- **Online templates, `getHost` & signed URLs:** Build OCI/Dockerfile templates online (`POST /v3/templates`, opt-in) with live mTLS cluster sync, start from built-in presets (`base`, `python`, `node`, `code-interpreter`), and expose declared guest apps over `<port>-<sandboxID>.<sandboxDomain>` with RFC 6455 WebSocket upgrades and signed `downloadUrl`/`uploadUrl`.
+- **Self-hosted without Kubernetes:** Start on one Linux host with SQLite, or scale across KVM nodes with PostgreSQL (cold policy, node registry, and encrypted vault only—live sandbox state stays on execution nodes so database outages don't disrupt running VMs) and an optional standalone `data-gateway` that hot-refreshes from the PostgreSQL node registry without restarting.
+- **Default-deny egress, air-gapped `virtio-vsock` & host-side secrets:** Pure-deny sandboxes bypass Linux `netns`/`veth`/`tap`/`nf_tables` via Firecracker's jailed userspace `virtio-vsock` (`+50.9%` burst create throughput at `c=32`, `0` netns delta). Networked sandboxes enforce default-deny kernel `nftables` (native Netlink) with host-side [egress policy](docs/guides/egress.md) and [credential brokering](docs/guides/credentials.md) (`egressbroker` v2 streaming response/header secret redaction, envelope-sealed dynamic rules surviving `autoPause`, and 1-RPC `RemoteCredentialProvider` hooks).
+- **Persistent volumes, `<10 ms` checkpoints, rewind & RL tree-search:** Attach up to 8 writable `virtio-blk` workspace volumes (`/v2/volumes`, `discard: true`) and shared read-only base drives (`ro0`/`ro1`), run `<10 ms` in-guest `FICLONE` `/workspace/checkpoints`, rewind a live sandbox in place (`POST .../rewind`), or fan out `1..64` isolated RL branches via `POST /v2/sandboxes/{id}/checkpoints/step/fork` sharing an `S3-FIFO` chunk cache plus `POST /v2/sandboxes/batch` and deterministic rollouts.
+- **Auto-pause, chunked UFFD hibernation & live templates:** Enable `autoPause` for automatic hibernation on lease expiry with singleflight traffic wake-up and speculative `/prewarm`, `FCSDC1` zero-disk-write chunk-indexed UFFD paging, `virtio-balloon` + Linux PSI tiered demotion, `parZstd` incremental S3 checkpoints with HTTP Range GET restore, online OCI/Dockerfile template builds (`POST /v3/templates`), `getHost` subdomain + RFC 6455 WebSocket routing, signed URLs, and authenticated `tcpPorts` raw TCP tunnels.
 
 ## Benchmark highlights
 
@@ -37,13 +37,13 @@
   </a>
 </p>
 
-In **`v0.2.0`** (single-host nested KVM vs. `v0.1.0`): resident `vmm-helper daemon` (`0` per-VM helpers, `0` hot-path `sudo`), **`29.5×` lower helper PSS** at `1,000` idle VMs (`241.6 MiB` vs. `7,122 MiB`), **`+24%` active `32 MiB` density** (`532` vs. `429` VMs on 31.1 GiB; `950/950` on 62.5 GiB), **`15.5×` faster `1,000`-VM teardown** (`21.57 s`), and **`3.84×` sustained data-plane `exec`** (`4,493.1 ops/s`, `220.6 MiB/s` 64 KiB file RT at `c=1000`). Full setups, tables, and `v0.1.0` bare-metal / HA / soak baselines: [benchmarks and sizing](docs/operations/benchmarks.md) · [`validation/benchmarks/`](validation/benchmarks/README.md).
+Through **`v0.5.0`** (real Firecracker `v1.17.0` KVM baselines): air-gapped `virtio-vsock` bursts reach **`54.41 creates/s` (`+50.9%` vs. `netns`, P50 `-33.6%`)** at `c=32` and **`46.84 creates/s` (`+37.0%`)** at `c=64` with `0` netns/CID collisions; in-guest `FICLONE` `/workspace/checkpoints` hit **`1.87 ms`** create / **`2.02 ms`** restore P50 over public HTTPS; `1 -> 8` dirty `fork-from-step` completes in **`511.97 ms` (`64.0 ms/branch`, `88%` `S3-FIFO` hit ratio)**; 2-node `c=128` scales `+89.0%` (`48.75/s`), `16`-worker `virtio-balloon` reclaims **`6.51 GiB`** across `100` dirty VMs inside a `500`-VM host (`0` OOMs), and `virtio-blk discard` reclaims **`98.8%`** of freed ext4 space; plus `v0.2.0` (`4,493.1 ops/s` `exec`, `220.6 MiB/s` file RT) and `v0.1.0` (`4,989` active VMs on bare metal) baselines. Full setups and tables: [benchmarks and sizing](docs/operations/benchmarks.md) · [`validation/benchmarks/`](validation/benchmarks/README.md).
 
 ## Quick start
 
 | Step | Guide |
 | --- | --- |
-| **1. Single-host install** | [Install v0.3.0 & bootstrap with `cellglen up`](docs/getting-started/installation.md) (Linux `/dev/kvm`) |
+| **1. Single-host install** | [Install v0.5.0 & bootstrap with `cellglen up`](docs/getting-started/installation.md) (Linux `/dev/kvm`) |
 | **2. First sandbox** | [Run your first sandbox](docs/getting-started/quickstart.md) — CLI · [Python](docs/examples/first-sandbox.py) · [Async](docs/examples/first-sandbox-async.py) · [JavaScript](docs/examples/first-sandbox.mjs) |
 | **3. Multi-node HA cluster** | [Deploy controllers, PostgreSQL, KVM nodes & data gateway](docs/getting-started/cluster.md) |
 | **4. Zero-trust egress** | [Run the isolation & credential-brokering demo](examples/zero-trust-demo/README.md) |
