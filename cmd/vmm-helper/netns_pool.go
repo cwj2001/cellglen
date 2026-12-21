@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"maps"
 	"os"
@@ -19,13 +20,14 @@ const (
 	defaultTeardownWorkers    = 4
 	defaultTeardownQueue      = 256
 	defaultWarmRefillInterval = time.Second
-	defaultWarmQuietWindow    = 0
+	defaultWarmQuietWindow    = 250 * time.Millisecond
 	warmPoolEnvVar            = "CELLGLEN_VMM_HELPER_WARM_POOL"
 )
 
 type teardownJob struct {
 	slot   int
-	fn     func() error
+	detach func() error
+	link   func() error
 	onDone func()
 	done   chan struct{}
 }
@@ -51,16 +53,37 @@ func newAsyncTeardown(workers, queueSize int) *asyncTeardown {
 	}
 	for range workers {
 		t.wg.Go(func() {
-			for job := range t.queue {
-				_ = t.run(job)
+			for first := range t.queue {
+				// Drop the namespace pins together so cleanup_net can reap
+				// peer veths in bulk before we check for stragglers.
+				batch := [32]teardownJob{first}
+				_ = first.detach()
+				n := 1
+			drain:
+				for n < len(batch) {
+					select {
+					case job, ok := <-t.queue:
+						if !ok {
+							break drain
+						}
+						_ = job.detach()
+						batch[n] = job
+						n++
+					default:
+						break drain
+					}
+				}
+				for _, job := range batch[:n] {
+					_ = t.finish(job)
+				}
 			}
 		})
 	}
 	return t
 }
 
-func (t *asyncTeardown) Enqueue(slot int, fn func() error, onDone func()) error {
-	job := teardownJob{slot: slot, fn: fn, onDone: onDone}
+func (t *asyncTeardown) Enqueue(slot int, detach, link func() error, onDone func()) error {
+	job := teardownJob{slot: slot, detach: detach, link: link, onDone: onDone}
 	if t == nil {
 		return t.run(job)
 	}
@@ -90,7 +113,18 @@ func (t *asyncTeardown) Enqueue(slot int, fn func() error, onDone func()) error 
 }
 
 func (t *asyncTeardown) run(job teardownJob) error {
-	err := job.fn()
+	err := job.detach()
+	if linkErr := t.finish(job); linkErr != nil {
+		return errors.Join(err, linkErr)
+	}
+	return err
+}
+
+func (t *asyncTeardown) finish(job teardownJob) error {
+	var err error
+	if job.link != nil {
+		err = job.link()
+	}
 	if job.done != nil {
 		t.finishSlot(job.slot, job.done)
 	}
@@ -160,9 +194,9 @@ func warmPoolWatermark(cfg firecracker.JailConfig) int {
 		return 0
 	}
 	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv(warmPoolEnvVar))); err == nil && v >= 0 {
-		return min(v, cfg.Slots)
+		return min(v, cfg.Slots/2)
 	}
-	return min(128, cfg.Slots/2)
+	return min(256, cfg.Slots/2)
 }
 
 type warmEntry struct {
@@ -281,7 +315,7 @@ func (p *netnsPool) Claim(slot int) (warmEntry, bool) {
 	}
 	wake := ok && !p.closed
 	p.mu.Unlock()
-	if wake {
+	if wake && p.activeUp.Load() == 0 {
 		p.Notify()
 	}
 	return entry, ok
@@ -373,7 +407,9 @@ func (p *netnsPool) refillOnce() time.Duration {
 	if wait, busy := p.quietRemaining(); busy {
 		return wait
 	}
-	total := p.h.config.Slots
+	// The upper half is available to no-NIC runs. Never stage a TAP
+	// there for a UID that could be assigned without claiming this pool.
+	total := p.h.config.Slots / 2
 	if total <= 0 {
 		return 0
 	}

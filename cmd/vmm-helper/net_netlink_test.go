@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"strings"
 	"syscall"
 	"testing"
@@ -30,6 +31,55 @@ func TestNetBackend(t *testing.T) {
 	t.Setenv(netBackendEnv, "invalid")
 	if _, err := useNetlinkBackend(netBackendEnv); err == nil || !strings.Contains(err.Error(), netBackendEnv) {
 		t.Fatalf("bad network backend: %v", err)
+	}
+}
+
+func TestDaemonJailNamespaceView(t *testing.T) {
+	if !privateTestNetNS(t) {
+		return
+	}
+	nftRequire(t, unix.Mount("tmpfs", "/run", "tmpfs", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, "size=1m"))
+	defer unix.Unmount("/run", unix.MNT_DETACH)
+	nftRequire(t, createNetNSNative(namespace(1)))
+	for _, mounted := range []bool{false, true} {
+		if mounted {
+			nftRequire(t, unix.Mount(netnsDir, netnsDir, "", unix.MS_BIND|unix.MS_REC, ""))
+		}
+		var ns jailNamespaces
+		nftRequire(t, ns.init())
+		defer ns.close()
+		nftRequire(t, createNetNSNative(namespace(2)))
+		var mounts strings.Builder
+		cmd := exec.Command("cat", "/proc/self/mountinfo")
+		cmd.Stdout = &mounts
+		cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: unix.CLONE_NEWNS}
+		nftRequire(t, ns.start(cmd))
+		nftRequire(t, cmd.Wait())
+		unbindable := false
+		for line := range strings.SplitSeq(mounts.String(), "\n") {
+			if strings.Contains(line, netnsDir+"/cgvm-") {
+				t.Fatal("jail clone inherited a slot mount")
+			}
+			if strings.Contains(line, " "+netnsDir+" ") && strings.Contains(line, " unbindable ") {
+				unbindable = true
+			}
+		}
+		if !unbindable {
+			t.Fatal("jail clone lacks unbindable netns parent")
+		}
+		for _, n := range []int{1, 2} {
+			nftRequire(t, inNetworkNamespace(namespace(n), func() error { return nil }))
+		}
+		nftRequire(t, deleteNetNSNative(namespace(2)))
+		if ns.emptyNet != nil {
+			nftRequire(t, inPinnedNetworkNamespace(ns.emptyNet, func() error {
+				links, err := net.Interfaces()
+				if err != nil || len(links) != 1 || links[0].Name != "lo" || links[0].Flags&net.FlagUp != 0 {
+					return errors.New("nonempty daemon air gap")
+				}
+				return nil
+			}))
+		}
 	}
 }
 
@@ -109,19 +159,22 @@ func testNetlinkSlot(t *testing.T, warm, ipv6 bool) {
 		s.Receipt.NamespaceDevice, s.Receipt.NamespaceInode = dev, ino
 	} else {
 		nftRequire(t, h.createHostVeth(n, host))
+		s.Receipt.NamespaceDevice, s.Receipt.NamespaceInode, err = namespaceIdentity(n)
+		nftRequire(t, err)
 	}
 	guest6, gateway6, host6, peer6 := slotIPv6(cfg, n)
 	if ipv6 {
 		nftRequire(t, h.configureHostIPv6(n))
 	}
-	nftRequire(t, h.configureSlotNS(n, warm, host, peer, vmUID, ipv6, scenario.script))
-	native, err := useNFTNetlink()
+	projection, err := h.configureSlotNS(s, warm, host, peer, vmUID, scenario.script, true)
 	nftRequire(t, err)
-	nftRequire(t, h.upHostNAT(native, s, host))
+	nftRequire(t, h.upHostNAT(true, s, host))
+	fused, err := h.finishNetlinkDigest(s, projection)
+	nftRequire(t, err)
 	digest, err := h.enforcementDigest(s)
 	nftRequire(t, err)
-	if len(digest) != sha256.Size*2 {
-		t.Fatalf("invalid enforcement digest %q", digest)
+	if len(digest) != sha256.Size*2 || fused != digest {
+		t.Fatalf("fused digest %q, independent inspection %q", fused, digest)
 	}
 	nftRequire(t, checkKernelLink(veth(n), host+"/31"))
 	if ipv6 {
@@ -165,7 +218,7 @@ func testNetlinkSlot(t *testing.T, warm, ipv6 bool) {
 		}
 		return nil
 	}))
-	nftRequire(t, h.downHostNAT(native, s))
+	nftRequire(t, h.downHostNAT(true, s))
 	// Keep the peer alive through unmount, forcing an explicit RTM_DELLINK.
 	ns, err := absolute(netnsDir+"/"+namespace(n), unix.O_RDONLY)
 	nftRequire(t, err)

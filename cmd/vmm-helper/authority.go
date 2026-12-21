@@ -37,6 +37,8 @@ type authority struct {
 	home, state, slots, vms, cgroup, binary, kernel *os.File
 	gid                                             int
 	bootID                                          string
+	jailNS                                          jailNamespaces // borrowed from the daemon, including across policy reloads
+	slotsTmpfs                                      bool
 
 	// reaper is non-nil only in resident daemon mode; CLI invocations exit
 	// promptly so detached VMM/proxy children reparent to PID 1 automatically.
@@ -288,6 +290,11 @@ func openAuthorityMode(requireSudoEnv bool, reaper *pidfdReaper) (_ *authority, 
 			return nil, errors.New("helper state directory permissions are too broad")
 		}
 	}
+	// A separate mount at slots/ can have different durability from StateDir.
+	if stateFS.Type == unix.TMPFS_MAGIC {
+		var fs unix.Statfs_t
+		h.slotsTmpfs = unix.Fstatfs(int(h.slots.Fd()), &fs) == nil && fs.Type == unix.TMPFS_MAGIC
+	}
 	return h, nil
 }
 func (h *authority) closeInotifyLocked() {
@@ -477,6 +484,15 @@ func (h *authority) loadSlot(n int, stamp *slotFileStamp) (state, error) {
 	return s, err
 }
 
+// Boot-fenced tmpfs state cannot survive a reboot. Keep publication atomic
+// there, but only wait for stable storage on persistent filesystems.
+func (h *authority) syncSlot(f *os.File) error {
+	if h.slotsTmpfs {
+		return nil
+	}
+	return f.Sync()
+}
+
 func (h *authority) save(s state) error {
 	return h.writeSlotState(s, false)
 }
@@ -511,7 +527,7 @@ func (h *authority) writeSlotState(s state, reserve bool) (err error) {
 	}()
 	var st unix.Stat_t
 	if _, err = f.Write(b); err == nil {
-		err = f.Sync()
+		err = h.syncSlot(f)
 	}
 	if err == nil {
 		st, err = statFile(f)
@@ -529,7 +545,7 @@ func (h *authority) writeSlotState(s state, reserve bool) (err error) {
 		return err
 	}
 	published = true
-	return h.slots.Sync()
+	return h.syncSlot(h.slots)
 }
 
 func (h *authority) publishSlot(s state, tmp string, stamp slotFileStamp) error {
@@ -1101,7 +1117,7 @@ func (h *authority) clean(s state) error {
 	if err := h.unlinkSlotState(s.Index); err != nil {
 		return err
 	}
-	return h.slots.Sync()
+	return h.syncSlot(h.slots)
 }
 
 func (h *authority) slotEntries() ([]os.DirEntry, error) {

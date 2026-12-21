@@ -96,6 +96,7 @@ type daemonServer struct {
 	policyPath string
 	reaper     *pidfdReaper
 
+	jailNS           jailNamespaces
 	teardown         *asyncTeardown
 	warmPoolEnabled  bool
 	warmPoolInterval time.Duration
@@ -205,6 +206,7 @@ func (d *daemonServer) acquireAuthority() (*cachedAuthority, error) {
 	if err != nil {
 		return nil, err
 	}
+	fresh.jailNS = d.jailNS
 	if d.teardown != nil && fresh.teardown == nil {
 		fresh.teardown = d.teardown
 	}
@@ -501,6 +503,7 @@ func (d *daemonServer) serve(ctx context.Context, ln *net.UnixListener) error {
 	done := make(chan struct{})
 	go func() {
 		d.wg.Wait()
+		d.jailNS.close()
 		close(done)
 	}()
 	select {
@@ -624,6 +627,15 @@ func runDaemon(args []string) error {
 	defer reaper.Close()
 
 	srv := newDaemonServer(*socketPath, jailConfigPath, reaper)
+	if err := srv.jailNS.init(); err != nil {
+		return fmt.Errorf("prepare jail namespaces: %w", err)
+	}
+	// After bind, serve owns the descriptors through the last in-flight RPC.
+	defer func() {
+		if srv.sockIno == 0 {
+			srv.jailNS.close()
+		}
+	}()
 	srv.teardown = newAsyncTeardown(defaultTeardownWorkers, defaultTeardownQueue)
 	defer srv.teardown.Close(daemonShutdownTimeout)
 	srv.warmPoolEnabled = true

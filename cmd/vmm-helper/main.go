@@ -1,6 +1,6 @@
 // vmm-helper owns privileged namespaces, TAPs, nft rules and VMM jails. Each
-// VMM runs as a dedicated per-slot UID in its own mount, PID and network
-// namespaces with a pivot_root'd root holding only its own inputs.
+// VMM runs as a dedicated per-slot UID in private mount and PID namespaces
+// with a pivot_root'd root holding only its own inputs.
 package main
 
 import (
@@ -201,8 +201,11 @@ func (h *authority) destroySlotNet(n int) error {
 	if err != nil {
 		return err
 	}
-	// Namespace deletion may also asynchronously destroy the veth peer.
-	nsErr := removeNetworkArtifact(func() (bool, error) { return h.netnsExists(n) }, func() error {
+	return errors.Join(h.detachSlotNS(n, native), h.deleteSlotVeth(n, native))
+}
+
+func (h *authority) detachSlotNS(n int, native bool) error {
+	return removeNetworkArtifact(func() (bool, error) { return h.netnsExists(n) }, func() error {
 		if h.netOps != nil && h.netOps.deleteNetns != nil {
 			return h.netOps.deleteNetns(n)
 		}
@@ -211,7 +214,11 @@ func (h *authority) destroySlotNet(n int) error {
 		}
 		return run("ip", "netns", "del", namespace(n))
 	})
-	linkErr := removeNetworkArtifact(func() (bool, error) { return h.vethExists(n) }, func() error {
+}
+
+// Namespace deletion may already have destroyed the veth peer.
+func (h *authority) deleteSlotVeth(n int, native bool) error {
+	return removeNetworkArtifact(func() (bool, error) { return h.vethExists(n) }, func() error {
 		return h.withHostIFLock(unix.LOCK_EX, func() error {
 			if h.netOps != nil && h.netOps.deleteVeth != nil {
 				return h.netOps.deleteVeth(n)
@@ -222,7 +229,6 @@ func (h *authority) destroySlotNet(n int) error {
 			return run("ip", "link", "del", veth(n))
 		})
 	})
-	return errors.Join(nsErr, linkErr)
 }
 
 func (h *authority) createHostVeth(n int, host string) error {
@@ -320,11 +326,21 @@ func (h *authority) createBlankSlotNet(n int) (dev, ino uint64, err error) {
 	return h.netnsIdentity(n)
 }
 
-func (h *authority) configureSlotNS(n int, warm bool, host, peer string, vmUID int, ipv6 bool, script string) error {
+func (h *authority) configureSlotNS(s state, warm bool, host, peer string, vmUID int, script string, nativeNFT bool) (namespaceProjection, error) {
+	n, ipv6 := s.Index, s.Policy.IPv6
+	var p namespaceProjection
 	if h.netOps != nil && h.netOps.configureSlotNS != nil {
-		return h.netOps.configureSlotNS(n, warm, host, peer, vmUID, ipv6, script)
+		return p, h.netOps.configureSlotNS(n, warm, host, peer, vmUID, ipv6, script)
 	}
-	return inNetworkNamespace(namespace(n), func() error {
+	err := inNetworkNamespace(namespace(n), func() error {
+		var st unix.Stat_t
+		if err := unix.Stat("/proc/thread-self/ns/net", &st); err != nil {
+			return err
+		}
+		p.dev, p.ino = uint64(st.Dev), st.Ino
+		if p.dev != s.Receipt.NamespaceDevice || p.ino != s.Receipt.NamespaceInode {
+			return errors.New("network namespace identity mismatch")
+		}
 		if !warm {
 			if err := writeBlankNetnsBaseline(host, peer, vmUID); err != nil {
 				return err
@@ -348,8 +364,15 @@ func (h *authority) configureSlotNS(n int, warm bool, host, peer string, vmUID i
 				return err
 			}
 		}
-		return applyNamespaceScript(script)
+		if !nativeNFT {
+			return nft(script)
+		}
+		if err := applyNamespaceScriptNetlink(script); err != nil {
+			return err
+		}
+		return h.readNamespaceProjection(s, &p)
 	})
+	return p, err
 }
 
 func (h *authority) updateSlotNS(n int, script string) error {
@@ -377,7 +400,8 @@ func (h *authority) down(id string, n int) error {
 		return errors.New("air-gapped slot has no network to tear down")
 	}
 	h.invalidateDigestCache(n)
-	if _, err := useNetlinkBackend(netBackendEnv); err != nil {
+	nativeNet, err := useNetlinkBackend(netBackendEnv)
+	if err != nil {
 		return err
 	}
 	native, err := useNFTNetlink()
@@ -420,10 +444,13 @@ func (h *authority) down(id string, n int) error {
 		return err
 	}
 	h.teardownWG.Add(1)
-	return h.teardown.Enqueue(n, func() error {
-		defer h.teardownWG.Done()
-		return h.destroySlotNet(n)
-	}, h.netnsPool.Notify)
+	return h.teardown.Enqueue(n,
+		func() error { return h.detachSlotNS(n, nativeNet) },
+		func() error { return h.deleteSlotVeth(n, nativeNet) },
+		func() {
+			h.netnsPool.Notify()
+			h.teardownWG.Done()
+		})
 }
 
 func down(id string, n int) error { return current.down(id, n) }
@@ -603,7 +630,8 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 			return err
 		}
 	}
-	if err = h.configureSlotNS(n, useWarm, host, peer, vmUID, input.Policy.IPv6, script); err != nil {
+	projection, err := h.configureSlotNS(s, useWarm, host, peer, vmUID, script, native)
+	if err != nil {
 		return err
 	}
 	// Shared masquerade is static; only local storage needs per-slot DNAT.
@@ -619,11 +647,10 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 	if err != nil {
 		return err
 	}
-	if useWarm && (dev != warm.nsDev || ino != warm.nsIno) {
+	if dev != s.Receipt.NamespaceDevice || ino != s.Receipt.NamespaceInode {
 		return errors.New("network namespace identity mismatch")
 	}
-	s.Receipt.NamespaceDevice, s.Receipt.NamespaceInode = dev, ino
-	return h.issueNetworkReceipt(&s, out)
+	return h.issueNetworkReceipt(&s, out, projection)
 }
 
 // updateNet atomically replaces an existing live slot's egress ruleset and NAT
@@ -688,12 +715,12 @@ func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, o
 	s.Receipt.Generation = nextGen
 	s.Receipt.PolicyDigest = input.Policy.Digest
 	s.Receipt.PlanDigest = plan.Digest
-	return h.issueNetworkReceipt(&s, out)
+	return h.issueNetworkReceipt(&s, out, namespaceProjection{})
 }
 
 // Only issuance selects the configured backend. Persist the projection format
 // alongside the digest without changing the public network receipt.
-func (h *authority) issueNetworkReceipt(s *state, out io.Writer) error {
+func (h *authority) issueNetworkReceipt(s *state, out io.Writer, p namespaceProjection) error {
 	native, err := useNFTNetlink()
 	if err != nil {
 		return err
@@ -702,7 +729,11 @@ func (h *authority) issueNetworkReceipt(s *state, out io.Writer) error {
 	if native {
 		s.EnforcementDigestFormat = digestFormatNetlink
 	}
-	s.Receipt.EnforcementDigest, err = h.enforcementDigest(*s)
+	if native && p.digest != nil {
+		s.Receipt.EnforcementDigest, err = h.finishNetlinkDigest(*s, p)
+	} else {
+		s.Receipt.EnforcementDigest, err = h.enforcementDigest(*s)
+	}
 	if err != nil {
 		return err
 	}

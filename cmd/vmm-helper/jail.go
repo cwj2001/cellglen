@@ -6,6 +6,7 @@ import (
 	"os"
 	"runtime"
 	"syscall"
+	"unsafe"
 
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
@@ -80,23 +81,38 @@ func (s jailSpec) mountRestore(root *os.File) error {
 // Keep this order compatible with the native jailer's descriptor header.
 var jailDevices = [...]string{"/dev/kvm", "/dev/net/tun", "/dev/null", "/dev/urandom"}
 
-func jailCloneFlags(airGapped bool) uintptr {
+func (s jailSpec) cloneFlags() uintptr {
 	flags := uintptr(unix.CLONE_NEWNS | unix.CLONE_NEWPID)
-	if airGapped {
-		// The empty network namespace exists only for this process tree.
+	if s.AirGapped && s.NetNS == -1 {
 		flags |= unix.CLONE_NEWNET
 	}
 	return flags
 }
 
-func enterJail(s jailSpec) error {
-	runtime.LockOSThread()
+func (s jailSpec) validateNetwork() error {
 	if s.AirGapped {
-		if !s.Vsock || s.NetNS != 0 || s.Devices[1] != 0 {
+		if !s.Vsock || s.Devices[1] != 0 {
 			return errors.New("invalid air-gapped jail network descriptors")
 		}
-	} else if err := unix.Setns(s.NetNS, unix.CLONE_NEWNET); err != nil {
+		if s.NetNS == -1 {
+			return nil
+		}
+	}
+	if s.NetNS < 4 {
+		return errors.New("invalid inherited network namespace fd")
+	}
+	return nil
+}
+
+func enterJail(s jailSpec) error {
+	runtime.LockOSThread()
+	if err := s.validateNetwork(); err != nil {
 		return err
+	}
+	if s.NetNS != -1 {
+		if err := unix.Setns(s.NetNS, unix.CLONE_NEWNET); err != nil {
+			return err
+		}
 	}
 	if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
 		return err
@@ -267,6 +283,19 @@ func enterJail(s jailSpec) error {
 	}
 	if err = unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 		return err
+	}
+	if s.AirGapped && s.NetNS != -1 {
+		attr := unix.LandlockRulesetAttr{Scoped: unix.LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET}
+		fd, _, errno := unix.Syscall(unix.SYS_LANDLOCK_CREATE_RULESET, uintptr(unsafe.Pointer(&attr)), unsafe.Sizeof(attr), 0)
+		if errno != 0 {
+			return errno
+		}
+		if _, _, errno = unix.Syscall(unix.SYS_LANDLOCK_RESTRICT_SELF, fd, 0, 0); errno != 0 {
+			return errno
+		}
+		if err := unix.Close(int(fd)); err != nil {
+			return err
+		}
 	}
 	return syscall.Exec(jailBinary, []string{jailBinary, "--api-sock", "/run/api.sock", "--id", s.ID}, []string{"PATH=/"})
 }

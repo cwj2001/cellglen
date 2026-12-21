@@ -32,19 +32,42 @@ func useNetlinkBackend(env string) (bool, error) {
 	}
 }
 
+func openNetnsDir() (*os.File, error) {
+	run, err := absolute("/run", unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return nil, err
+	}
+	defer run.Close()
+	if err := unix.Mkdirat(int(run.Fd()), "netns", 0755); err != nil && err != unix.EEXIST {
+		return nil, err
+	}
+	dir, err := beneath(run, "netns", unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, err
+	}
+	if err := rootFile(dir, true); err != nil {
+		dir.Close()
+		return nil, err
+	}
+	return dir, nil
+}
+
+// Exit locked: a changed namespace or security domain must never leak to
+// another goroutine through the runtime's thread pool.
+func onDisposableThread(fn func() error) error {
+	done := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		done <- fn()
+	}()
+	return <-done
+}
+
 func createNetNSNative(name string) error {
 	if !identifier.MatchString(name) {
 		return errors.New("invalid network namespace name")
 	}
-	run, err := absolute("/run", unix.O_RDONLY|unix.O_DIRECTORY)
-	if err != nil {
-		return err
-	}
-	defer run.Close()
-	if err := unix.Mkdirat(int(run.Fd()), "netns", 0755); err != nil && err != unix.EEXIST {
-		return err
-	}
-	dir, err := beneath(run, "netns", unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	dir, err := openNetnsDir()
 	if err != nil {
 		return err
 	}
@@ -56,18 +79,13 @@ func createNetNSNative(name string) error {
 	defer target.Close()
 	// Bind to the exact file we created, never a fresh pathname lookup.
 	path := "/proc/self/fd/" + strconv.Itoa(int(target.Fd()))
-	done := make(chan error, 1)
-	go func() {
-		// Exit locked: the runtime must discard this thread, not schedule
-		// another goroutine in the newly created network namespace.
-		runtime.LockOSThread()
+	err = onDisposableThread(func() error {
 		if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-			done <- err
-			return
+			return err
 		}
-		done <- unix.Mount("/proc/thread-self/ns/net", path, "", unix.MS_BIND, "")
-	}()
-	if err := <-done; err != nil {
+		return unix.Mount("/proc/thread-self/ns/net", path, "", unix.MS_BIND, "")
+	})
+	if err != nil {
 		return errors.Join(err, unix.Unlinkat(int(dir.Fd()), name, 0))
 	}
 	return nil

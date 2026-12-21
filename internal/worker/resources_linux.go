@@ -40,6 +40,7 @@ type linuxResourceReader struct {
 	previous        *linuxSnapshot
 	runtimeCPU      *RuntimeCPURoot
 	runtimeCPUPaths []runtimeCPUAccountingPath
+	memberships     map[string]sampledMembership // sampler-owned, like previous
 	disk            *diskDomainMonitor
 }
 
@@ -419,6 +420,10 @@ func (r *linuxResourceReader) validate(id RunIdentity, executable string) (execu
 // validateRuntimeCPU changes only membership proof for an original owned child;
 // all native identity and affinity checks remain identical to the legacy path.
 func (r *linuxResourceReader) validateRuntimeCPU(id RunIdentity, executable string, owned *RuntimeCPURun) (executableIdentity, error) {
+	return r.validateRun(id, executable, owned, false)
+}
+
+func (r *linuxResourceReader) validateRun(id RunIdentity, executable string, owned *RuntimeCPURun, membershipCached bool) (executableIdentity, error) {
 	var proof executableIdentity
 	accepted, jailed := runUID(id.UID)
 	if id.PID <= 1 || id.StartTicks == 0 || !accepted {
@@ -446,8 +451,10 @@ func (r *linuxResourceReader) validateRuntimeCPU(id RunIdentity, executable stri
 		if err != nil || !member {
 			return proof, errors.New("native accepted run outside assigned node cgroup")
 		}
-	} else if err := runtimeCPUValidateMembership(owned, id.PID); err != nil {
-		return proof, err
+	} else if !membershipCached {
+		if err := runtimeCPUValidateMembership(owned, id.PID); err != nil {
+			return proof, err
+		}
 	}
 	var affinity unix.CPUSet
 	if unix.SchedGetaffinity(int(id.PID), &affinity) != nil || affinity != r.affinity {
@@ -457,7 +464,7 @@ func (r *linuxResourceReader) validateRuntimeCPU(id RunIdentity, executable stri
 	if err != nil || afterStart != beforeStart {
 		return proof, errors.New("native accepted run changed during identity validation")
 	}
-	if owned != nil {
+	if owned != nil && !membershipCached {
 		if err := runtimeCPUValidateMembership(owned, id.PID); err != nil {
 			return proof, err
 		}
@@ -481,16 +488,34 @@ func (r *linuxResourceReader) validateSelfScope() error {
 }
 
 func (r *linuxResourceReader) readStartingCounters(frame *resourceFrame, runs map[string]*startingRun) map[string]processCounters {
+	for sid, proof := range r.memberships {
+		if runs[sid] != proof.registration {
+			delete(r.memberships, sid)
+		}
+	}
 	counters := make(map[string]processCounters, len(runs))
 	for sid, run := range runs {
-		if _, err := r.validateRuntimeCPU(run.identity, run.executable, run.runtimeCPU); err != nil {
+		// Use the monotonic clock, not the provider's CPU counter timestamp.
+		// Never cache PID liveness, start ticks, UID, executable or affinity.
+		var now time.Time
+		cached := false
+		if run.runtimeCPU != nil {
+			now = time.Now()
+			cached = r.memberships[sid].valid(run, now)
+		}
+		if _, err := r.validateRun(run.identity, run.executable, run.runtimeCPU, cached); err != nil {
+			delete(r.memberships, sid)
 			frame.reason = "starting native identity/scope unavailable; no guest credit"
 			continue
 		}
 		c, err := readProcessCounters(run.identity.PID)
 		if err != nil || c.start != run.identity.StartTicks {
+			delete(r.memberships, sid)
 			frame.reason = "starting native counters unavailable or replaced; no guest credit"
 			continue
+		}
+		if run.runtimeCPU != nil && !cached {
+			r.rememberMembership(sid, run, now)
 		}
 		counters[sid] = c
 	}

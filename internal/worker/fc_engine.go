@@ -754,7 +754,7 @@ func (f *Firecracker) releaseNetworkIndex(id string, index int) {
 func (f *Firecracker) ReserveBuildSlots(first, last int) error {
 	f.netMu.Lock()
 	defer f.netMu.Unlock()
-	if first <= 1 || last < first || last > f.maxSlots {
+	if first <= 1 || last < first || last > f.maxSlots || f.buildSlotMin != 0 {
 		return errors.New("template build slots exceed Firecracker jail capacity")
 	}
 	if err := f.scanNetworksLocked(filepath.Dir(f.netPath(""))); err != nil {
@@ -765,7 +765,6 @@ func (f *Firecracker) ReserveBuildSlots(first, last int) error {
 			return errors.New("template build slots overlap an existing sandbox")
 		}
 	}
-	f.maxSlots = first - 1
 	f.buildSlotMin, f.buildSlotMax = first, last
 	return nil
 }
@@ -846,13 +845,26 @@ func (f *Firecracker) reserveSlot(id string, n fcNetwork) (fcNetwork, error) {
 	if maxSlots <= 0 || maxSlots > 32767 {
 		maxSlots = 32767
 	}
-	start := f.nextSlot
-	if start < 1 || start > maxSlots {
-		start = 1
+	// The helper warms only the lower half of the full jail, even if a
+	// local builder reserves the tail. Never spend a warm UID on vsock.
+	warm := maxSlots / 2
+	if f.buildSlotMin != 0 {
+		maxSlots = f.buildSlotMin - 1
+		warm = min(warm, maxSlots)
+	}
+	count := maxSlots
+	if n.Vsock {
+		count -= warm
 	}
 	findFree := func() (int, error) {
-		for offset := range maxSlots {
-			idx := ((start - 1 + offset) % maxSlots) + 1
+		for offset := range count {
+			idx := offset + 1
+			if n.Vsock {
+				idx = maxSlots - offset
+			} else if offset < warm {
+				// Rotate within the warm range before spilling upwards.
+				idx = (f.nextSlot+offset)%warm + 1
+			}
 			if _, taken := f.netUsed[idx]; taken {
 				continue
 			}
@@ -893,8 +905,9 @@ func (f *Firecracker) reserveSlot(id string, n fcNetwork) (fcNetwork, error) {
 	f.netByID[id] = n.Index
 	if n.Vsock {
 		f.markVsockLocked(id)
+	} else if n.Index <= warm {
+		f.nextSlot = n.Index % warm
 	}
-	f.nextSlot = (n.Index % maxSlots) + 1
 	return n, nil
 }
 func reflink(ctx context.Context, src, dst string) error {

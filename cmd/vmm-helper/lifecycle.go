@@ -217,12 +217,15 @@ func jailCommand(exe string, jailer *os.File, files []*os.File) *exec.Cmd {
 }
 
 // VMMJ v1: 64-byte big-endian header (magic, version, flags, ID length,
-// path length, UID, 12 descriptors), then raw ID and root path bytes. With
-// jailFlagVolumes, two arrays of eight descriptors follow before EOF.
+// path length, UID, 12 descriptors), then raw ID and root path bytes.
+// Optional arrays follow in order: placeholders, volume images, RO drives.
 const (
 	jailFlagUFFD        = 1 << 0
 	jailFlagMemoryMerge = 1 << 1
 	jailFlagVolumes     = 1 << 2
+	jailFlagAirGapped   = 1 << 3
+	jailFlagVsock       = 1 << 4
+	jailFlagRODrives    = 1 << 5
 )
 
 // jailerMemoryMerge reports the CELLGLEN_VMM_JAILER_MEMORY_MERGE opt-in to
@@ -243,9 +246,19 @@ func encodeJailSpecBinary(s jailSpec, memoryMerge bool) ([]byte, error) {
 	if (s.State == 0) != (s.Backend == 0) || (s.UFFD && s.State == 0) {
 		return nil, errors.New("invalid jail restore descriptors")
 	}
-	fds := [...]int{s.Root, s.Out, s.Disk, s.Binary, s.Kernel, s.Backend, s.State, s.NetNS,
-		s.Devices[0], s.Devices[1], s.Devices[2], s.Devices[3]}
-	buf := make([]byte, 64, 64+len(s.ID)+len(s.RootPath))
+	if err := s.validateNetwork(); err != nil {
+		return nil, err
+	}
+	size := 64 + len(s.ID) + len(s.RootPath)
+	if s.Placeholders[0] != 0 {
+		size += 8 * len(s.Placeholders)
+	}
+	if s.ReadOnlyDrives[0] != 0 {
+		size += 4 * len(s.ReadOnlyDrives)
+	} else if s.ReadOnlyDrives[1] != 0 {
+		return nil, errors.New("missing first read-only drive")
+	}
+	buf := make([]byte, 64, size)
 	copy(buf, "VMMJ")
 	buf[4] = 1
 	if s.UFFD {
@@ -254,14 +267,22 @@ func encodeJailSpecBinary(s jailSpec, memoryMerge bool) ([]byte, error) {
 	if memoryMerge {
 		buf[5] |= jailFlagMemoryMerge
 	}
+	if s.AirGapped {
+		buf[5] |= jailFlagAirGapped
+	}
+	if s.Vsock {
+		buf[5] |= jailFlagVsock
+	}
 	binary.BigEndian.PutUint16(buf[6:], uint16(len(s.ID)))
 	binary.BigEndian.PutUint32(buf[8:], uint32(len(s.RootPath)))
 	binary.BigEndian.PutUint32(buf[12:], uint32(s.UID))
+	fds := [...]int{s.Root, s.Out, s.Disk, s.Binary, s.Kernel, s.Backend, s.State, s.NetNS,
+		s.Devices[0], s.Devices[1], s.Devices[2], s.Devices[3]}
 	for i, fd := range fds {
-		if (i == 5 || i == 6) && fd == 0 { // absent backend and state
-			continue
+		if (i == 5 || i == 6) && fd == 0 || s.AirGapped && i == 9 {
+			continue // absent restore descriptors or TUN
 		}
-		if fd < 4 || fd > math.MaxInt32 {
+		if (fd < 4 || fd > math.MaxInt32) && !(i == 7 && fd == -1) {
 			return nil, errors.New("invalid inherited jail fd")
 		}
 		binary.BigEndian.PutUint32(buf[16+4*i:], uint32(fd))
@@ -277,6 +298,15 @@ func encodeJailSpecBinary(s jailSpec, memoryMerge bool) ([]byte, error) {
 				}
 				buf = binary.BigEndian.AppendUint32(buf, uint32(fd))
 			}
+		}
+	}
+	if s.ReadOnlyDrives[0] != 0 {
+		buf[5] |= jailFlagRODrives
+		for _, fd := range s.ReadOnlyDrives {
+			if fd != 0 && (fd < 4 || fd > math.MaxInt32) {
+				return nil, errors.New("invalid inherited read-only drive fd")
+			}
+			buf = binary.BigEndian.AppendUint32(buf, uint32(fd))
 		}
 	}
 	return buf, nil
@@ -358,7 +388,7 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 		if err := h.unlinkSlotState(s.Index); err != nil {
 			result = errors.Join(result, err)
 		} else {
-			result = errors.Join(result, h.slots.Sync())
+			result = errors.Join(result, h.syncSlot(h.slots))
 		}
 	}()
 	vm, err := h.newVM(s.ID)
@@ -392,9 +422,9 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 	if err = setOwnerMode(disk, h.config.NodeUID, uid, 0660); err != nil {
 		return err
 	}
-	var netns *os.File
+	netns := h.jailNS.emptyNet
 	if !s.AirGapped {
-		netns, err = absolute("/run/netns/"+namespace(s.Index), unix.O_RDONLY)
+		netns, err = absolute(netnsDir+"/"+namespace(s.Index), unix.O_RDONLY)
 		if err != nil {
 			return err
 		}
@@ -424,7 +454,7 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 	}
 	spec := jailSpec{
 		ID: s.ID, RootPath: filepath.Join(h.config.StateDir, "vms", s.ID, "root"), UID: uid,
-		AirGapped: s.AirGapped, Vsock: s.Configuration.Vsock != nil,
+		AirGapped: s.AirGapped, Vsock: s.Configuration.Vsock != nil, NetNS: -1,
 	}
 	for _, source := range []struct {
 		f  *os.File
@@ -493,11 +523,7 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 	if err != nil {
 		return err
 	}
-	var jailer *os.File
-	// The native jailer does not know about the shared-drive and vsock mounts.
-	if !spec.AirGapped && !spec.Vsock && spec.ReadOnlyDrives[0] == 0 {
-		jailer = resolveJailerBinary(exe, 0)
-	}
+	jailer := resolveJailerBinary(exe, 0)
 	var payload []byte
 	if jailer != nil {
 		defer jailer.Close()
@@ -509,8 +535,8 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 	c.Dir = "/"
 	c.Stdout = log
 	c.Stderr = log
-	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Cloneflags: jailCloneFlags(s.AirGapped), UseCgroupFD: true, CgroupFD: int(cg.Fd())}
-	if err = c.Start(); err != nil {
+	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Cloneflags: spec.cloneFlags(), UseCgroupFD: true, CgroupFD: int(cg.Fd())}
+	if err = h.jailNS.start(c); err != nil {
 		return err
 	}
 	childPID := c.Process.Pid

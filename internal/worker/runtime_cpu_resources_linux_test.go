@@ -13,8 +13,98 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
+
+func TestRuntimeCPUSampledMembership(t *testing.T) {
+	// Seed a prior successful sample. The live process is real but the
+	// retained directory is not a cgroup, so any fresh proof must fail.
+	dir, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	id := RunIdentity{PID: uint32(os.Getpid()), UID: uint32(os.Getuid())}
+	id.StartTicks, err = readProcessStartTicks(id.PID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reader linuxResourceReader
+	if err := unix.SchedGetaffinity(int(id.PID), &reader.affinity); err != nil {
+		t.Fatal(err)
+	}
+	owner := &RuntimeCPURun{root: dir, child: dir, receipt: RuntimeCPUReceipt{
+		Created: true, Configured: true, Child: RuntimeCPUDirectoryIdentity{Inode: 1},
+		Spec: RuntimeCPURunSpec{OperationID: "original"},
+	}}
+	run := &startingRun{identity: id, executable: "/proc/self/exe", runtimeCPU: owner}
+	runs := map[string]*startingRun{"vm": run}
+	check := func(t *testing.T, want bool) {
+		t.Helper()
+		frame := resourceFrame{}
+		_, credited := reader.readStartingCounters(&frame, runs)["vm"]
+		if credited != want || !want && frame.reason == "" {
+			t.Fatalf("guest credit=%t, want %t; reason=%q", credited, want, frame.reason)
+		}
+	}
+	synctest.Test(t, func(t *testing.T) {
+		check(t, false)
+		reader.rememberMembership("vm", run, time.Now())
+		check(t, true)
+		if _, err := reader.validateRuntimeCPU(id, run.executable, owner); err == nil {
+			t.Fatal("registration used a cached sample")
+		}
+		time.Sleep(1500 * time.Millisecond)
+		check(t, true)
+		time.Sleep(500 * time.Millisecond)
+		check(t, false) // a cache hit must not slide the deadline
+	})
+	for name, change := range map[string]func(){
+		"removed":      func() { reader.readStartingCounters(&resourceFrame{}, nil) },
+		"new-claim":    func() { copy := *run; runs["vm"] = &copy },
+		"new-group":    func() { owner.receipt.Child.Inode++ },
+		"new-run":      func() { owner.receipt.Spec.OperationID = "replacement" },
+		"retired":      func() { owner.receipt.Retired = true },
+		"wrong-birth":  func() { run.identity.StartTicks++ },
+		"replaced-exe": func() { run.executable = dir.Name() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			before, receipt := *run, owner.receipt
+			defer func() { *run, runs["vm"], owner.receipt = before, run, receipt }()
+			reader.rememberMembership("vm", run, time.Now())
+			change()
+			check(t, false)
+		})
+	}
+
+	cmd := exec.Command("cat")
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	reader.rememberMembership("vm", run, time.Now())
+	run.identity.PID = uint32(cmd.Process.Pid)
+	run.identity.StartTicks, err = readProcessStartTicks(run.identity.PID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.executable = cmd.Path
+	check(t, false) // a different, live PID needs its own proof
+	reader.rememberMembership("vm", run, time.Now())
+	check(t, true)
+	in.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	check(t, false) // death cannot wait for the TTL
+}
 
 // This fixture exercises production SQLite policy/receipt code, NOT a kernel
 // capability seam. Its root is deliberately closed: it cannot create, recover or
