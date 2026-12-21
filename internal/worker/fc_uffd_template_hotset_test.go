@@ -8,16 +8,31 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"golang.org/x/sys/unix"
 )
+
+// Chtimes sets mtime but also advances ctime. Use the actual inode's cutoff.
+func fcTemplateSettledAt(t *testing.T, path string) time.Time {
+	t.Helper()
+	var st unix.Stat_t
+	fcMust(t, unix.Stat(path, &st))
+	mtime := time.Unix(st.Mtim.Sec, st.Mtim.Nsec)
+	ctime := time.Unix(st.Ctim.Sec, st.Ctim.Nsec)
+	if mtime.After(ctime) {
+		return mtime.Add(fcDigestCacheMinAge)
+	}
+	return ctime.Add(fcDigestCacheMinAge)
+}
 
 func fcLearnTemplate(t *testing.T, c *fcTemplateHotCache, path string, offsets ...int64) {
 	t.Helper()
-	b, err := c.open(path)
+	b, err := c.openAt(path, fcTemplateSettledAt(t, path))
 	fcMust(t, err)
 	defer c.wg.Wait()
 	defer func() { fcMust(t, b.Close()) }()
@@ -32,7 +47,7 @@ func fcLearnTemplate(t *testing.T, c *fcTemplateHotCache, path string, offsets .
 
 func fcOpenHotTemplate(t *testing.T, c *fcTemplateHotCache, path string) *firecracker.HotSetUFFDBacking {
 	t.Helper()
-	b, err := c.open(path)
+	b, err := c.openAt(path, fcTemplateSettledAt(t, path))
 	fcMust(t, err)
 	hot, ok := b.(*firecracker.HotSetUFFDBacking)
 	if !ok {
@@ -50,6 +65,7 @@ func TestFCTemplateHotSetRestore(t *testing.T) {
 	input := fcSnapshot{Mem: filepath.Join(t.TempDir(), "snapshot.mem"), State: filepath.Join(t.TempDir(), "snapshot.state")}
 	fcMust(t, os.WriteFile(input.Mem, bytes.Repeat([]byte{0x4b}, fcDiffChunkSize), 0600))
 	fcMust(t, os.WriteFile(input.State, []byte("state"), 0600))
+	time.Sleep(time.Until(fcTemplateSettledAt(t, input.Mem)))
 	disk := filepath.Join(f.vmDir("guest"), "rootfs.ext4")
 	_, err := f.restoreWithUFFD(t.Context(), "guest", input, disk, fcNetwork{TapName: "tap0"}, RuntimeCPUPlacement{}, nil, nil)
 	fcMust(t, err)
@@ -109,6 +125,41 @@ func TestFCTemplateHotSetShared(t *testing.T) {
 	}
 }
 
+func TestFCTemplateHotSetStampSettlement(t *testing.T) {
+	t.Setenv("CELLGLEN_UFFD_HOTSET", "")
+	for _, last := range []string{"mtime", "ctime"} {
+		t.Run(last, func(t *testing.T) {
+			c := fcTemplateHotCache{maxBytes: fcDiffChunkSize}
+			path := filepath.Join(t.TempDir(), "snapshot.mem")
+			fcMust(t, os.WriteFile(path, bytes.Repeat([]byte{0x72}, fcDiffChunkSize), 0600))
+			mtime := time.Now().Add(-time.Hour)
+			if last == "mtime" {
+				mtime = time.Now().Add(time.Hour)
+			}
+			fcMust(t, os.Chtimes(path, mtime, mtime))
+			settled := fcTemplateSettledAt(t, path)
+			checkBypass := func() {
+				t.Helper()
+				b, err := c.openAt(path, settled.Add(-time.Nanosecond))
+				fcMust(t, err)
+				defer b.Close()
+				if _, ok := b.(*firecracker.SparseFileUFFDBacking); !ok {
+					t.Fatalf("unsettled %s allowed cache participation: %T", last, b)
+				}
+			}
+			checkBypass() // no learning
+			fcLearnTemplate(t, &c, path, 0)
+			hot := fcOpenHotTemplate(t, &c, path)
+			defer hot.Close()
+			var buf [1]byte
+			if ok, err := hot.TryReadAt(buf[:], 0); !ok || err != nil || buf[0] != 0x72 {
+				t.Fatalf("settled template miss: %t, %v, %x", ok, err, buf)
+			}
+			checkBypass() // no reuse, even with an exact stamp match
+		})
+	}
+}
+
 func TestFCTemplateHotSetIdentity(t *testing.T) {
 	t.Setenv("CELLGLEN_UFFD_HOTSET", "")
 	const chunk = fcDiffChunkSize
@@ -139,7 +190,7 @@ func TestFCTemplateHotSetIdentity(t *testing.T) {
 	}
 	// A mutation between learning and sealing must not publish mixed bytes.
 	write(path, 4, stamp.Add(time.Second))
-	learner, err := c.open(path)
+	learner, err := c.openAt(path, fcTemplateSettledAt(t, path))
 	fcMust(t, err)
 	fcMust(t, learner.ReadAt(make([]byte, 1), 0))
 	write(path, 5, stamp.Add(2*time.Second))
@@ -204,6 +255,51 @@ func TestFCTemplateHotSetLRU(t *testing.T) {
 	}
 }
 
+func TestFCTemplateHotSetLiveWake(t *testing.T) {
+	t.Setenv("CELLGLEN_UFFD_HOTSET", "")
+	const chunk = fcDiffChunkSize
+	c := fcTemplateHotCache{maxBytes: 5 * chunk}
+	path := filepath.Join(t.TempDir(), "snapshot.mem")
+	data := make([]byte, 5*chunk)
+	for i := range 5 {
+		data[i*chunk] = byte(i + 1)
+	}
+	fcMust(t, os.WriteFile(path, data, 0600))
+	b, err := c.openAt(path, fcTemplateSettledAt(t, path))
+	fcMust(t, err)
+	f := &Firecracker{w: &Worker{config: Config{Home: t.TempDir()}}}
+	h, _, err := f.startUFFD("guest", b)
+	fcMust(t, err)
+	peer := fcUFFDPair(t, h, b.Size())
+	defer unix.Close(peer)
+	defer f.closeUFFD("guest")
+
+	want := []uint64{3, 0, 2, 1}
+	var buf [1]byte
+	for _, idx := range want {
+		fcMust(t, b.ReadAt(buf[:], int64(idx)*chunk))
+	}
+	f.sealTemplateHotSet("guest")
+	c.wg.Wait()
+	if f.uffdHandler("guest") != h || !h.ActiveFor(firecracker.RunIdentity{}) {
+		t.Fatal("sealing retired the live handler")
+	}
+	hot := fcOpenHotTemplate(t, &c, path)
+	defer hot.Close()
+	for _, idx := range want {
+		off := int64(idx) * chunk
+		if ok, err := hot.TryReadAt(buf[:], off); !ok || err != nil || buf[0] != data[off] {
+			t.Fatalf("live wake chunk %d: %t, %v, %x", idx, ok, err, buf)
+		}
+	}
+	// Later faults still work but must not change first-hibernation priority.
+	fcMust(t, b.ReadAt(buf[:], 4*chunk))
+	f.sealTemplateHotSet("guest")
+	if got := f.sealHotChunkHint("guest"); !slices.Equal(got, want) {
+		t.Fatalf("first hibernation order %v, want %v", got, want)
+	}
+}
+
 func TestFCTemplateHotSetFullWake(t *testing.T) {
 	t.Setenv("CELLGLEN_UFFD_HOTSET", "")
 	const chunk = fcDiffChunkSize
@@ -216,7 +312,7 @@ func TestFCTemplateHotSetFullWake(t *testing.T) {
 		fcMust(t, err)
 	}
 	fcMust(t, file.Close())
-	b, err := c.open(path)
+	b, err := c.openAt(path, fcTemplateSettledAt(t, path))
 	fcMust(t, err)
 	defer b.Close()
 	var buf [1]byte

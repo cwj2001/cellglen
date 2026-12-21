@@ -5,9 +5,11 @@ package worker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/cwj2001/cellglen/internal/phasetrace"
@@ -19,6 +21,10 @@ import (
 // earlier steps, not just writes since the last KVM_GET_DIRTY_LOG.
 type fcSharedMemfdCaptureDriver interface {
 	CreateSharedMemfdSnapshot(ctx context.Context, id, dest string) (dirtyBitmap []byte, err error)
+}
+
+type fcVersionDriver interface {
+	FirecrackerVersion(context.Context) (string, error)
 }
 
 type fcSharedMemfd struct {
@@ -80,21 +86,27 @@ func (f *Firecracker) closeSharedMemfd(id string) error {
 	return nil
 }
 
-func (f *Firecracker) resolveSharedMemfd(ctx context.Context, id string) (*fcSharedMemfd, error) {
-	enabled, err := firecracker.ResolveSharedMemfd(os.Getenv(firecracker.SharedMemfdEnv), func() (string, error) {
-		if probe, ok := f.driver.(interface {
-			FirecrackerVersion(context.Context) (string, error)
-		}); ok {
+func (f *Firecracker) resolveSharedMemfdMode(ctx context.Context) (bool, error) {
+	raw := os.Getenv(firecracker.SharedMemfdEnv)
+	if _, ok := f.driver.(fcSharedMemfdCaptureDriver); !ok {
+		if strings.EqualFold(strings.TrimSpace(raw), "on") {
+			return false, fmt.Errorf("%s=on requires a driver with SharedMemfd capture support: %w", firecracker.SharedMemfdEnv, errors.ErrUnsupported)
+		}
+		return firecracker.ResolveSharedMemfd(raw, nil)
+	}
+	return firecracker.ResolveSharedMemfd(raw, func() (string, error) {
+		if probe, ok := f.driver.(fcVersionDriver); ok {
 			return probe.FirecrackerVersion(ctx)
 		}
 		out, err := exec.CommandContext(ctx, f.Config().Firecracker, "--version").Output()
 		return string(out), err
 	})
+}
+
+func (f *Firecracker) resolveSharedMemfd(ctx context.Context, id string) (*fcSharedMemfd, error) {
+	enabled, err := f.resolveSharedMemfdMode(ctx)
 	if !enabled || err != nil {
 		return nil, err
-	}
-	if _, ok := f.driver.(fcSharedMemfdCaptureDriver); !ok {
-		return nil, nil
 	}
 	v, _ := fcSharedMemfds.Load(fcSharedMemfdKey{f, id})
 	live, _ := v.(*fcSharedMemfd)
