@@ -87,8 +87,24 @@ func TestStartupOverflowConfigValidation(t *testing.T) {
 	}
 	n := openNumeric(t, filepath.Join(t.TempDir(), "node"), Guaranteed, 8<<30, numericReader())
 	p := n.StartupOverflow()
-	if p.Mode != "queue" || p.MaxSojourn() != 500*time.Millisecond || p.MaxQueued != n.MaxConcurrentStarts() {
+	if p.Mode != "queue" || p.MaxWaitSeconds != 0 || p.MaxSojourn() != 6*time.Second || p.MaxQueued != 8*n.MaxConcurrentStarts() {
 		t.Fatalf("defaults: %+v", p)
+	}
+}
+
+func TestStartupOverflowAutomaticQueueCap(t *testing.T) {
+	// At 1 milliCPU per start the 4000 milliCPU fixture exceeds the cap in eight waves.
+	n, err := openNodeResources(NodeResourceConfig{
+		StateDir:               filepath.Join(t.TempDir(), "node"),
+		MemoryPoolBytes:        8 << 30,
+		StartupCPUMilliPerVCPU: 1,
+	}, numericReader(), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	if got := n.StartupOverflow().MaxQueued; got != 10000 {
+		t.Fatalf("automatic queue capacity = %d, want 10000", got)
 	}
 }
 
@@ -111,26 +127,32 @@ func TestStartupSlotSojournAndOperatorOverride(t *testing.T) {
 			}
 			go wait()
 			synctest.Wait()
-			time.Sleep(200 * time.Millisecond)
+			// The automatic queue admits until the target; an explicit queue
+			// still admits at the target and rejects only when full.
+			const target = 2 * time.Second
+			secondArrival, deadline := target-time.Nanosecond, 6*time.Second
+			if custom {
+				secondArrival, deadline = target, 3*time.Second
+			}
+			time.Sleep(secondArrival)
 			go wait()
 			synctest.Wait()
-			if custom {
-				if len(done) != 0 {
-					t.Fatal("automatic sojourn target applied to explicit queue")
-				}
-				full := time.Now()
-				if _, err := n.AcquireStartupSlot(t.Context(), 1000); !errors.Is(err, ErrResourceUnavailable) || time.Now() != full {
-					t.Fatalf("custom queue bound: %v", err)
-				}
-				time.Sleep(2800 * time.Millisecond)
-			} else {
-				if len(done) != 1 {
-					t.Fatal("backlogged queue did not shed a new arrival at 200ms")
-				}
-				time.Sleep(300 * time.Millisecond)
+			if len(done) != 0 {
+				t.Fatalf("second arrival refused early (custom=%t)", custom)
 			}
+			time.Sleep(target - secondArrival)
+			now := time.Now()
+			if _, err := n.AcquireStartupSlot(t.Context(), 1000); !errors.Is(err, ErrResourceUnavailable) || time.Now() != now {
+				t.Fatalf("expected immediate refusal at 2s (custom=%t): %v", custom, err)
+			}
+			time.Sleep(deadline - target - time.Nanosecond)
 			synctest.Wait()
-			if len(done) != 2 && !custom || len(done) != 1 && custom {
+			if len(done) != 0 {
+				t.Fatalf("waiter expired before %v", deadline)
+			}
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			if len(done) != 1 {
 				t.Fatalf("unexpected completions at first deadline: %d", len(done))
 			}
 			if !errors.Is(<-done, ErrResourceUnavailable) || !errors.Is(<-done, ErrResourceUnavailable) {
