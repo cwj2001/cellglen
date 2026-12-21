@@ -9,7 +9,10 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -190,6 +193,64 @@ func TestPTYSessionSingleReaderAndHandoff(t *testing.T) {
 		if _, err := store.Attach("shell"); err != ErrPTYSessionClosed {
 			t.Fatalf("attach to closed session: %v", err)
 		}
+	})
+}
+
+func TestPTYInputCancellationReleasesBlockedAndQueuedHandlers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, h, user := newTestServer(t)
+		initTestServer(t, h, testTokenA, user, t.TempDir(), nil)
+		master, shell := net.Pipe()
+		defer shell.Close()
+		_, err := s.shells.Create("shell", processPTY{master, &managedProcess{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		input := func(ctx context.Context, text string) <-chan int {
+			req := httptest.NewRequestWithContext(ctx, "POST", "/pty/input?shell_id=shell", strings.NewReader(text))
+			req.Header.Set(accessTokenHeader, testTokenA)
+			done := make(chan int, 1)
+			go func() {
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				done <- rec.Code
+			}()
+			synctest.Wait()
+			select {
+			case code := <-done:
+				t.Fatalf("input returned before cancellation or drain: %d", code)
+			default:
+			}
+			return done
+		}
+		check := func(done <-chan int, want int) {
+			t.Helper()
+			select {
+			case code := <-done:
+				if code != want {
+					t.Fatalf("input status %d, want %d", code, want)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("input handler stuck")
+			}
+		}
+		// No reader: the first write holds input ownership, the next waits.
+		ctx, cancel := context.WithCancel(t.Context())
+		active := input(ctx, "blocked")
+		queuedCtx, cancelQueued := context.WithCancel(t.Context())
+		queued := input(queuedCtx, "queued")
+		cancelQueued()
+		check(queued, http.StatusConflict)
+		cancel()
+		check(active, http.StatusConflict)
+
+		res := doReq(t, h, "POST", "/pty/resize?shell_id=shell", testTokenA, strings.NewReader(`{"cols":80,"rows":24}`), nil)
+		if res.Code != http.StatusNoContent {
+			t.Fatalf("resize after cancellation: %d", res.Code)
+		}
+		next := input(t.Context(), "next")
+		readTestPTY(t, shell, "next")
+		check(next, http.StatusNoContent)
 	})
 }
 

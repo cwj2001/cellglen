@@ -701,7 +701,9 @@ func TestHostSetupUdevNetRules(t *testing.T) {
 	}
 	const path = "/etc/udev/rules.d/99-cellglen-net.rules"
 	const reload = "udevadm control --reload-rules"
-	const rule = `SUBSYSTEM=="net", ACTION=="add|change|move|remove", KERNEL=="cgv*|tap*", ENV{NM_UNMANAGED}="1", ENV{SYSTEMD_READY}="0", OPTIONS+="ignore_device"`
+	const rules = `SUBSYSTEM=="net", ACTION=="add|change|move|remove", KERNEL=="cgv*", ENV{NM_UNMANAGED}="1", ENV{SYSTEMD_READY}="0", OPTIONS+="ignore_device"
+SUBSYSTEM=="net", ACTION=="add", KERNEL=="cgv*", RUN{builtin}:="net_id"
+`
 	opts := hostSetupOptions{dir: dir, skipSudoers: true}
 	env, fs := newFakeHostEnv(t, dir, 0)
 	apply := func() {
@@ -714,7 +716,7 @@ func TestHostSetupUdevNetRules(t *testing.T) {
 		if m := fs.metas[path]; !m.IsReg || m.UID != 0 || m.Mode != 0644 {
 			t.Fatalf("unsafe udev rules: %+v", m)
 		}
-		if got := string(fs.files[path]); !strings.HasPrefix(got, rule+"\n") || !strings.Contains(got, `SUBSYSTEM=="net", ACTION=="add", KERNEL=="cgv*|tap*", RUN{builtin}:="net_id"`) {
+		if got := string(fs.files[path]); got != rules {
 			t.Fatalf("unexpected udev rules: %q", got)
 		}
 		var cmds []string

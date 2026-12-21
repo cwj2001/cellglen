@@ -76,6 +76,37 @@ func (ca *testCA) identity(t *testing.T, cn string, hosts ...string) TLSFiles {
 	return files
 }
 
+func TestTransportTLSRotationRequiresExplicitReload(t *testing.T) {
+	ca := newCA(t)
+	files := ca.identity(t, "controller")
+	live, err := NewReloaderTLS(&files, "controller")
+	mustOK(t, err)
+	first, err := live.GetCertificate(nil)
+	mustOK(t, err)
+	next := ca.identity(t, "controller")
+	mustOK(t, os.Rename(next.CertFile, files.CertFile))
+	if _, err := transport(files, "controller", "node"); err == nil {
+		t.Fatal("accepted mismatched on-disk key")
+	}
+	mustOK(t, os.Rename(next.KeyFile, files.KeyFile))
+	tr, err := transport(files, "controller", "node")
+	mustOK(t, err)
+	defer tr.CloseIdleConnections()
+	check := func(serial int64) {
+		t.Helper()
+		server, err := live.GetCertificate(nil)
+		mustOK(t, err)
+		client, err := tr.TLSClientConfig.GetClientCertificate(nil)
+		mustOK(t, err)
+		if server != client || server.Leaf.SerialNumber.Int64() != serial {
+			t.Fatalf("server/client serials %v/%v, want %d", server.Leaf.SerialNumber, client.Leaf.SerialNumber, serial)
+		}
+	}
+	check(first.Leaf.SerialNumber.Int64())
+	mustOK(t, live.Reload())
+	check(ca.serial)
+}
+
 func TestAgentHTTPShutdownDrainsActiveRequest(t *testing.T) {
 	started, draining := make(chan struct{}), make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

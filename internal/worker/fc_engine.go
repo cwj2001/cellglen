@@ -845,25 +845,20 @@ func (f *Firecracker) reserveSlot(id string, n fcNetwork) (fcNetwork, error) {
 	if maxSlots <= 0 || maxSlots > 32767 {
 		maxSlots = 32767
 	}
-	// The helper warms only the lower half of the full jail, even if a
-	// local builder reserves the tail. Never spend a warm UID on vsock.
+	// The helper warms the lower half of the full jail. Descending vsock
+	// allocation reaches those slots only after exhausting the upper half.
 	warm := maxSlots / 2
-	if f.buildSlotMin != 0 {
-		maxSlots = f.buildSlotMin - 1
-		warm = min(warm, maxSlots)
-	}
-	count := maxSlots
-	if n.Vsock {
-		count -= warm
-	}
 	findFree := func() (int, error) {
-		for offset := range count {
+		for offset := range maxSlots {
 			idx := offset + 1
 			if n.Vsock {
 				idx = maxSlots - offset
 			} else if offset < warm {
 				// Rotate within the warm range before spilling upwards.
 				idx = (f.nextSlot+offset)%warm + 1
+			}
+			if f.buildSlotMin != 0 && idx >= f.buildSlotMin && idx <= f.buildSlotMax {
+				continue
 			}
 			if _, taken := f.netUsed[idx]; taken {
 				continue

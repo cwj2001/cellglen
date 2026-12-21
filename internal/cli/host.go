@@ -722,8 +722,8 @@ const udevNetRulesPath = "/etc/udev/rules.d/99-cellglen-net.rules"
 
 // systemd-udevd ignores the legacy ignore_device option. Finalize RUN with
 // an in-process builtin before 99-systemd.rules can enqueue systemd-sysctl.
-const udevNetRules = `SUBSYSTEM=="net", ACTION=="add|change|move|remove", KERNEL=="cgv*|tap*", ENV{NM_UNMANAGED}="1", ENV{SYSTEMD_READY}="0", OPTIONS+="ignore_device"
-SUBSYSTEM=="net", ACTION=="add", KERNEL=="cgv*|tap*", RUN{builtin}:="net_id"
+const udevNetRules = `SUBSYSTEM=="net", ACTION=="add|change|move|remove", KERNEL=="cgv*", ENV{NM_UNMANAGED}="1", ENV{SYSTEMD_READY}="0", OPTIONS+="ignore_device"
+SUBSYSTEM=="net", ACTION=="add", KERNEL=="cgv*", RUN{builtin}:="net_id"
 `
 
 func installUdevNetRules(ctx context.Context, env hostEnv, res *hostSetupResult) (string, int) {

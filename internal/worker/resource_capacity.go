@@ -92,9 +92,8 @@ type startupPressure struct {
 
 func (n *NodeResources) publishStartupLocked() {
 	s := startupPressure{n.startupActiveCPU, n.startupActive, len(n.startupQueue)}
-	if s == (startupPressure{}) {
-		n.startupSnapshot.Store(nil)
-	} else if previous := n.startupSnapshot.Load(); previous == nil || *previous != s {
+	// Returning to idle must also publish a distinct version (no nil ABA).
+	if previous := n.startupSnapshot.Load(); previous == nil || *previous != s {
 		next := s
 		n.startupSnapshot.Store(&next)
 	}
@@ -137,6 +136,7 @@ func (n *NodeResources) observeCapacity(parent context.Context) (diagnostics.Cap
 // cachedCapacity owns the single cached-copy, arithmetic and availability path.
 // Placement's extra metadata checks do not change legacy diagnostic results.
 func (n *NodeResources) cachedCapacity(parent context.Context, placement bool) (PlacementCapacityObservation, *sql.DB) {
+retry:
 	observation := PlacementCapacityObservation{Capacity: diagnostics.Capacity{Availability: "unavailable", ReasonCode: "resource_missing", Unsupported: []string{"disk", "io", "processes", "file_descriptors", "network"}}}
 	s := &observation.Capacity
 	if n == nil {
@@ -261,7 +261,8 @@ func (n *NodeResources) cachedCapacity(parent context.Context, placement bool) (
 	// A start keeps its planning slot through reservation and native startup.
 	// These are overlapping views, not additive charges. Neither changes the
 	// actual reservation FIFO's signed budgets, even while that FIFO is full.
-	if starts := n.startupSnapshot.Load(); starts != nil {
+	starts := n.startupSnapshot.Load()
+	if starts != nil {
 		s.Waiting += starts.waiting
 		claims = max(claims, starts.active)
 		if starts.cpu > cached.cpu {
@@ -281,6 +282,11 @@ func (n *NodeResources) cachedCapacity(parent context.Context, placement bool) (
 			observation.ResourceSequence = sequence + 1
 			break
 		}
+	}
+	// Both immutable publications must still be current at the sequence
+	// allocation. Discard a raced sequence rather than stamp older evidence.
+	if cached != n.capacitySnapshot.Load() || starts != n.startupSnapshot.Load() {
+		goto retry
 	}
 	observation.ResourceEpoch = cached.epoch
 	observation.SampleAgeMillis = ceilCapacityMillis(age)

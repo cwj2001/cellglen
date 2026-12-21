@@ -288,18 +288,22 @@ func (f *Firecracker) Capture(ctx context.Context, i core.Instance, id string) (
 		}
 		return "", &StartupError{cause: errors.Join(err, releaseErr), stage: "node resources", cleanupComplete: releaseErr == nil}
 	}
-	published := false
+	published, freezeStarted := false, false
 	defer func() {
-		if !published {
-			rmErr := f.removeSnapshotDir(id)
-			err = errors.Join(err, rmErr)
-			if cacheClaim != nil {
-				if _, statErr := os.Lstat(dir); rmErr == nil && os.IsNotExist(statErr) {
-					_ = cacheClaim.Release()
-				} else {
-					_ = cacheClaim.MarkUnknown("snapshot-capture-cleanup-pending")
-				}
+		if published {
+			return
+		}
+		cleanupErr := f.removeSnapshotDir(id)
+		if cacheClaim != nil {
+			if _, statErr := os.Lstat(dir); cleanupErr == nil && os.IsNotExist(statErr) {
+				cleanupErr = cacheClaim.Release()
+			} else {
+				cleanupErr = errors.Join(cleanupErr, errors.New("snapshot capture cleanup pending"), cacheClaim.MarkUnknown("snapshot-capture-cleanup-pending"))
 			}
+		}
+		err = errors.Join(err, cleanupErr)
+		if !freezeStarted {
+			err = &StartupError{cause: err, stage: "validation", cleanupComplete: cleanupErr == nil}
 		}
 	}()
 	if len(hooks.BeforeSnapshot) != 0 {
@@ -320,6 +324,7 @@ func (f *Firecracker) Capture(ctx context.Context, i core.Instance, id string) (
 			ref = ""
 		}
 	}()
+	freezeStarted = true
 	if err = f.w.freeze(ctx, i); err != nil {
 		return
 	}

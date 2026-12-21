@@ -79,7 +79,7 @@ func (s *Server) handlePTY(w http.ResponseWriter, r *http.Request, path string) 
 			writeJSONError(w, http.StatusBadRequest, "invalid PTY input")
 			return
 		}
-		_, err = session.Write(data)
+		_, err = session.write(r.Context(), data, nil)
 	case path == "/pty/resize" && r.Method == http.MethodPost:
 		var size PTYSize
 		data, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, 1024))
@@ -87,7 +87,7 @@ func (s *Server) handlePTY(w http.ResponseWriter, r *http.Request, path string) 
 			writeJSONError(w, http.StatusBadRequest, "invalid PTY size")
 			return
 		}
-		err = session.Resize(size.Cols, size.Rows)
+		err = session.resize(r.Context(), size.Cols, size.Rows)
 	case path == "/pty" && r.Method == http.MethodDelete:
 		err = s.shells.Remove(id)
 	default:

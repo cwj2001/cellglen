@@ -130,8 +130,9 @@ func (s *PTYSessionStore) Create(shellID string, pty io.ReadWriteCloser, opts ..
 	}
 	p := &PTYSession{
 		id: shellID, opts: options, now: s.cfg.Now, lastActiveAt: s.cfg.Now(),
-		ring: ptyRingBuffer{buf: make([]byte, s.cfg.RingBufferSize)},
-		done: make(chan struct{}),
+		ring:    ptyRingBuffer{buf: make([]byte, s.cfg.RingBufferSize)},
+		done:    make(chan struct{}),
+		inputMu: newCtxLock(),
 	}
 	p.cond = sync.NewCond(&p.mu)
 	s.sessions[shellID] = p
@@ -269,7 +270,7 @@ type PTYSession struct {
 	readErr        error // pump stopped; retained output can still be attached and read
 	closed         bool  // explicit close prohibits new attachments
 
-	inputMu   sync.Mutex
+	inputMu   *ctxLock
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -317,9 +318,12 @@ func (s *PTYSession) Scrollback() []byte {
 }
 
 // Check the generation after acquiring inputMu, without holding mu over PTY I/O.
-func (s *PTYSession) beginInput(a *PTYAttachment) error {
+func (s *PTYSession) beginInput(ctx context.Context, a *PTYAttachment) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if a != nil && !a.current() {
 		return ErrPTYDetached
 	}
@@ -331,22 +335,55 @@ func (s *PTYSession) beginInput(a *PTYAttachment) error {
 }
 
 func (s *PTYSession) Write(p []byte) (int, error) {
-	return s.write(p, nil)
+	return s.write(context.Background(), p, nil)
 }
 
-func (s *PTYSession) write(p []byte, a *PTYAttachment) (int, error) {
-	s.inputMu.Lock()
-	defer s.inputMu.Unlock()
-	if err := s.beginInput(a); err != nil {
+func (s *PTYSession) write(ctx context.Context, p []byte, a *PTYAttachment) (int, error) {
+	if err := s.inputMu.Acquire(ctx); err != nil {
 		return 0, err
 	}
-	return s.opts.PTY.Write(p)
+	defer s.inputMu.Release()
+	if err := s.beginInput(ctx, a); err != nil {
+		return 0, err
+	}
+	if ctx.Done() == nil {
+		return s.opts.PTY.Write(p)
+	}
+
+	// processPTY wraps reads for broadcast but embeds only io.ReadWriteCloser.
+	master := s.opts.PTY
+	if wrapped, ok := master.(processPTY); ok {
+		master = wrapped.ReadWriteCloser
+	}
+	d, ok := master.(interface{ SetWriteDeadline(time.Time) error })
+	if !ok {
+		return 0, os.ErrNoDeadline
+	}
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = d.SetWriteDeadline(time.Now())
+		close(interrupted)
+	})
+	n, err := master.Write(p)
+	if !stop() {
+		// Join the callback before clearing the deadline and handing off input.
+		<-interrupted
+		_ = d.SetWriteDeadline(time.Time{})
+		return n, ctx.Err()
+	}
+	return n, err
 }
 
 func (s *PTYSession) Resize(cols, rows uint32) error {
-	s.inputMu.Lock()
-	defer s.inputMu.Unlock()
-	if err := s.beginInput(nil); err != nil {
+	return s.resize(context.Background(), cols, rows)
+}
+
+func (s *PTYSession) resize(ctx context.Context, cols, rows uint32) error {
+	if err := s.inputMu.Acquire(ctx); err != nil {
+		return err
+	}
+	defer s.inputMu.Release()
+	if err := s.beginInput(ctx, nil); err != nil {
 		return err
 	}
 	if s.opts.Resize == nil {
@@ -441,7 +478,7 @@ func (a *PTYAttachment) ReadContext(ctx context.Context, p []byte) (int, error) 
 }
 
 func (a *PTYAttachment) Write(p []byte) (int, error) {
-	return a.session.write(p, a)
+	return a.session.write(context.Background(), p, a)
 }
 
 func (a *PTYAttachment) Detach() {

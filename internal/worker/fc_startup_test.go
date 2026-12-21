@@ -702,14 +702,40 @@ func TestReserveSlotProtectsWarmNetworkIndices(t *testing.T) {
 	reserve("air-b", true, 6)
 	reserve("net-b", false, 2)
 	reserve("air-c", true, 5)
-	if _, err := f.reserveSlot("air-full", fcNetwork{Vsock: true}); err == nil {
-		t.Fatal("air-gapped allocation stole a warm slot on exhaustion")
-	}
+	reserve("air-fallback", true, 4)
 	reserve("net-c", false, 3)
-	reserve("net-d", false, 4)
+	if _, err := f.reserveSlot("air-full", fcNetwork{Vsock: true}); err == nil {
+		t.Fatal("air-gapped allocation used a reserved builder slot")
+	}
 	fcMust(t, os.Remove(f.netPath("air-b")))
 	f.releaseNetworkIndex("air-b", 6)
 	reserve("air-reuse", true, 6)
+}
+
+func TestReserveSlotVsockCapacity(t *testing.T) {
+	const maxInstances = 8
+	for _, slots := range []int{maxInstances, 64} {
+		t.Run(fmt.Sprintf("slots-%d", slots), func(t *testing.T) {
+			home := t.TempDir()
+			fcMust(t, os.Mkdir(filepath.Join(home, "networks"), 0700))
+			f := &Firecracker{w: &Worker{config: Config{Home: home}}, maxSlots: slots}
+			if slots > maxInstances {
+				fcMust(t, f.ReserveBuildSlots(maxInstances+1, maxInstances+2))
+			}
+			for want := slots; want > 0; want-- {
+				if want == maxInstances+1 || want == maxInstances+2 {
+					continue
+				}
+				n, err := f.reserveSlot(fmt.Sprintf("air-%d", want), fcNetwork{Vsock: true})
+				if err != nil || n.Index != want {
+					t.Fatalf("want slot %d, got %d: %v", want, n.Index, err)
+				}
+			}
+			if _, err := f.reserveSlot("excess", fcNetwork{Vsock: true}); err == nil {
+				t.Fatal("reserved beyond available slots")
+			}
+		})
+	}
 }
 
 func TestReserveSlotAirGapSkipsBuilderLease(t *testing.T) {
@@ -723,7 +749,10 @@ func TestReserveSlotAirGapSkipsBuilderLease(t *testing.T) {
 	if err != nil || n.Index != 2 {
 		t.Fatalf("leased tail: %+v, %v", n, err)
 	}
+	if n, err := f.reserveSlot("fallback", fcNetwork{Vsock: true}); err != nil || n.Index != 1 {
+		t.Fatalf("warm fallback: %+v, %v", n, err)
+	}
 	if _, err := f.reserveSlot("excess", fcNetwork{Vsock: true}); err == nil {
-		t.Fatal("used the leased or warm slot")
+		t.Fatal("used the leased slot")
 	}
 }

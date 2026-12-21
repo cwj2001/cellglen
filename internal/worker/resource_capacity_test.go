@@ -57,6 +57,40 @@ func TestPlacementTracksStartupPipelineWithoutDoubleChargingClaims(t *testing.T)
 	check(0, 0, 0)
 }
 
+func TestPlacementSequenceOrdersConcurrentCapacityChanges(t *testing.T) {
+	n, _ := diagnosticResourcePool(t)
+	ctx := t.Context()
+	const steps = 128
+	// Each publication consumes more of both budgets. Any observation
+	// ordered after its hint must report at least those charges.
+	reads := make(chan PlacementCapacityObservation, steps)
+	go func() {
+		defer close(reads)
+		for range steps {
+			reads <- n.ObservePlacementCapacity(ctx)
+		}
+	}()
+	var hints [steps + 1]uint64
+	for i := 1; i <= steps; i++ {
+		n.mu.Lock()
+		n.committed = int64(i)
+		n.publishCapacityLocked()
+		n.mu.Unlock()
+		n.startupMu.Lock()
+		n.startupActive, n.startupActiveCPU = 1, int64(i)
+		n.publishStartupLocked()
+		n.startupMu.Unlock()
+		hints[i] = n.ObservePlacementCapacity(ctx).ResourceSequence
+	}
+	for obs := range reads {
+		c := obs.Capacity
+		charge := min(c.CommittedMemoryBytes, c.ClaimedCPUMilli)
+		if obs.ResourceSequence == 0 || charge < steps && obs.ResourceSequence >= hints[charge+1] {
+			t.Fatalf("out-of-order observation: sequence=%d memory=%d cpu=%d", obs.ResourceSequence, c.CommittedMemoryBytes, c.ClaimedCPUMilli)
+		}
+	}
+}
+
 func TestOvercommittedMemoryBudgetDoesNotOverflow(t *testing.T) {
 	n, _ := diagnosticResourcePool(t)
 	n.mu.Lock()
