@@ -24,9 +24,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+type fcUFFDStartupSealer interface{ sealStartup() }
+
 type fcUFFDRegistration struct {
 	handler *firecracker.UFFDHandler
 	hint    *HotChunkHint
+	startup fcUFFDStartupSealer
 }
 
 type fcUFFDManager struct {
@@ -912,6 +915,7 @@ func (f *Firecracker) startUFFD(id string, backing firecracker.UFFDBacking) (*fi
 	if b, ok := backing.(interface{ hotChunkHint() *HotChunkHint }); ok {
 		reg.hint = b.hotChunkHint()
 	}
+	reg.startup, _ = backing.(fcUFFDStartupSealer)
 	m.handlers[id] = reg
 	return h, path, nil
 }
@@ -920,6 +924,16 @@ func (f *Firecracker) uffdHandler(id string) *firecracker.UFFDHandler {
 	f.uffd.mu.Lock()
 	defer f.uffd.mu.Unlock()
 	return f.uffd.handlers[id].handler
+}
+
+// End template learning without retiring the pager or consuming its wake order.
+func (f *Firecracker) sealTemplateHotSet(id string) {
+	f.uffd.mu.Lock()
+	startup := f.uffd.handlers[id].startup
+	f.uffd.mu.Unlock()
+	if startup != nil {
+		startup.sealStartup()
+	}
 }
 
 // sealHotChunkHint snapshots the current VM's wake order for FCSDC1 capture.

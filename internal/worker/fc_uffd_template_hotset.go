@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
@@ -38,6 +39,11 @@ func (c *fcTemplateHotCache) open(path string) (firecracker.UFFDBacking, error) 
 	if c.maxBytes < fcDiffChunkSize || strings.EqualFold(strings.TrimSpace(os.Getenv("CELLGLEN_UFFD_HOTSET")), "off") {
 		return fcBuildSparseMemBacking(path)
 	}
+	// A slow sparse scan must not age an ambiguous stamp into eligibility.
+	return c.openAt(path, time.Now())
+}
+
+func (c *fcTemplateHotCache) openAt(path string, now time.Time) (firecracker.UFFDBacking, error) {
 	image, err := openFCImage(path, os.O_RDONLY, fcDiffMaxLogicalBytes)
 	if err != nil {
 		return nil, err
@@ -50,7 +56,7 @@ func (c *fcTemplateHotCache) open(path string) (firecracker.UFFDBacking, error) 
 		return nil, errors.Join(err, image.Close())
 	}
 	stamp, ok := fcStampFromStat(&image.before)
-	if !ok {
+	if !ok || !fcStampSettled(stamp, now) {
 		return base, nil
 	}
 	c.mu.Lock()
@@ -76,6 +82,9 @@ type fcTemplateLearner struct {
 	once  sync.Once
 }
 
+func (b *fcTemplateLearner) hotChunkHint() *HotChunkHint { return &b.hint }
+func (b *fcTemplateLearner) sealStartup()                { b.once.Do(b.seal) }
+
 func (*fcTemplateLearner) TryReadAt([]byte, int64) (bool, error) { return false, nil }
 
 func (b *fcTemplateLearner) ReadAt(dst []byte, off int64) error {
@@ -85,14 +94,14 @@ func (b *fcTemplateLearner) ReadAt(dst []byte, off int64) error {
 	if len(dst) != 0 && !b.hint.sealed.Load() {
 		b.hint.Record(off)
 		if b.hint.sealed.Load() {
-			b.once.Do(b.seal)
+			b.sealStartup()
 		}
 	}
 	return nil
 }
 
 func (b *fcTemplateLearner) Close() error {
-	b.once.Do(b.seal)
+	b.sealStartup()
 	return b.SparseFileUFFDBacking.Close()
 }
 

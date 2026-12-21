@@ -141,13 +141,20 @@ func TestFCSharedMemfdCaptureGate(t *testing.T) {
 		{"auto", "v1.19.0", "shared", false, false},
 		{"on", "v1.19.0", "failed", false, false},
 		{"auto", "v1.19.0", "Diff", true, false},
+		{"on", "v1.19.0", "unsupported-driver", true, false},
 		{"auto", "v1.19.0", "Diff", false, true},
 	} {
 		t.Run(tc.mode+"/"+tc.version+"/"+tc.want, func(t *testing.T) {
 			t.Setenv(firecracker.SharedMemfdEnv, tc.mode)
 			f, cycle, i := fcCycleFixture(t)
 			d := &sharedMemfdDriver{fcCycleDriver: cycle, version: tc.version}
-			if !tc.noDriver {
+			if tc.noDriver {
+				// A current VMM without the driver's capture extension.
+				f.driver = struct {
+					fcDriver
+					fcVersionDriver
+				}{cycle, d}
+			} else {
 				f.driver = d
 			}
 			if tc.want == "failed" {
@@ -171,6 +178,11 @@ func TestFCSharedMemfdCaptureGate(t *testing.T) {
 			case "unsupported":
 				if err == nil || !strings.Contains(err.Error(), "1.19.0") || d.calls != 0 || hasMem {
 					t.Fatalf("unsupported capture dispatched: %v", err)
+				}
+			case "unsupported-driver":
+				if !errors.Is(err, errors.ErrUnsupported) || !strings.Contains(err.Error(), "driver") ||
+					!strings.Contains(err.Error(), "SharedMemfd") || d.calls != 0 || hasMem || d.lastType != "" {
+					t.Fatalf("missing capture support: err=%v, shared=%d, staged=%q", err, d.calls, d.lastType)
 				}
 			case "failed":
 				if !errors.Is(err, d.fail) || d.calls != 1 || hasMem || d.lastType != "" {

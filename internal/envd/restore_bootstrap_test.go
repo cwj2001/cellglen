@@ -64,6 +64,9 @@ func TestRestoreBootstrapFork(t *testing.T) {
 	sync.setWallClock = func(ns int64) error {
 		g.checkThaw("1")
 		g.checkFile(networkDNS, "options timeout:1 attempts:1 ndots:1\nnameserver 172.30.0.1\n", 0644)
+		if !sync.tokens.Equals(testTokenB) {
+			t.Fatal("runtime sync started before token rotation")
+		}
 		return clock(ns)
 	}
 	ca, _ := generateTestCAPEM(t, "fork")
@@ -155,20 +158,50 @@ func TestRestoreBootstrapRejectsInvalidRequestsBeforeExecution(t *testing.T) {
 }
 
 func TestRestoreBootstrapFailureKeepsWorkloadsFrozen(t *testing.T) {
-	g, sync := frozenRestoreGuest(t)
-	sync.injectEntropy = func([]byte) error { return errors.New("entropy unavailable") }
-	g.request("POST", restoreEndpoint, `{"guestNetwork":{"resolvMode":"replace"},"runtimeSync":{"entropySeedBase64":"AQID"},"unfreeze":true}`, testTokenA, "root", "", 500)
-	g.checkFile(networkDNS, networkFallbackDNS, 0644)
-	g.checkThaw("1")
-	// A late, post-sync filesystem failure must not thaw either cgroup.
-	g.mkdir("run/cellglen-rollout.sh", 0700)
-	body, err := json.Marshal(map[string]any{"runtimeSync": map[string]int{"timestampUnixNano": 17}, "rolloutExports": restoreExports, "unfreeze": true})
+	ca, _ := generateTestCAPEM(t, "restore")
+	body, err := json.Marshal(map[string]any{
+		"guestNetwork":      map[string]string{"resolvMode": "replace"},
+		"rotateAccessToken": testTokenB,
+		"runtimeSync":       map[string]any{"timestampUnixNano": 17, "entropySeedBase64": "AQID"},
+		"rolloutExports":    restoreExports,
+		"brokerCA":          map[string]string{"caPem": ca},
+		"unfreeze":          true,
+	})
 	requireNetworkOK(t, err)
-	g.request("POST", restoreEndpoint, string(body), testTokenA, "root", "", 500)
-	if sync.clock != 17 {
-		t.Fatal("test did not reach the post-sync failure")
+	for _, step := range []string{"guestNetwork", "runtimeSync", "rolloutExports", "brokerCA"} {
+		t.Run(step, func(t *testing.T) {
+			g, sync := frozenRestoreGuest(t)
+			switch step {
+			case "guestNetwork":
+				g.mkdir(networkDNS, 0700)
+			case "runtimeSync":
+				sync.injectEntropy = func([]byte) error { return errors.New("entropy unavailable") }
+			case "rolloutExports":
+				g.mkdir("run/cellglen-rollout.sh", 0700)
+			case "brokerCA":
+				g.file("run/broker", "not a directory", 0600)
+			}
+			g.request("POST", restoreEndpoint, string(body), testTokenA, "root", "", 500)
+			g.checkThaw("1")
+			if step == "guestNetwork" {
+				g.request("GET", "/envs", "", testTokenA, "", "", 200)
+				g.request("GET", "/envs", "", testTokenB, "", "", 401)
+				if len(sync.calls) != 0 {
+					t.Fatal("runtime sync ran after network failure")
+				}
+				return
+			}
+			g.checkFile(networkDNS, networkFallbackDNS, 0644)
+			g.request("GET", "/envs", "", testTokenA, "", "", 401)
+			g.request("GET", "/envs", "", testTokenB, "", "", 200)
+			if sync.clock != 17 {
+				t.Fatal("restore did not reach runtime sync")
+			}
+			if step == "brokerCA" {
+				g.checkFile("run/cellglen-rollout.sh", restoreExports, 0644)
+			}
+		})
 	}
-	g.checkThaw("1")
 }
 
 func TestRestoreBootstrapRechecksTokenAfterBody(t *testing.T) {

@@ -140,6 +140,11 @@ func (s *Server) handleRestoreBootstrap(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
+	// Match the legacy sequence: after networking, even a failed sync must
+	// leave the new token in force. Set swaps the secret under the store lock.
+	if req.RotateAccessToken != nil {
+		s.tokens.Set([]byte(*req.RotateAccessToken))
+	}
 	if req.RuntimeSync != nil {
 		if err := s.applyRuntimeSync(req.RuntimeSync, seed); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -167,11 +172,6 @@ func (s *Server) handleRestoreBootstrap(w http.ResponseWriter, r *http.Request) 
 	if r.Context().Err() != nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "restore bootstrap canceled")
 		return
-	}
-	// Commit under the same lock as /identity/rotate. Set swaps the secret
-	// under the token store mutex without entering its tokenless mode.
-	if req.RotateAccessToken != nil {
-		s.tokens.Set([]byte(*req.RotateAccessToken))
 	}
 	if req.Unfreeze && !s.unfreezeGuest(w, r) {
 		return
