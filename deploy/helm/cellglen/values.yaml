@@ -191,7 +191,7 @@ controller:
     portMin: 24000
     portMax: 24999
     nodeLeaseSeconds: 15
-    # Optional: "" (default) or "capacity-v1" (CPU/RAM/disk-aware placement, <= 64 nodes).
+    # Optional: "" (default) or "capacity-v1" (CPU/RAM/disk-aware placement).
     placementProfile: ""
     # Node ID -> labels for sandbox nodeSelector matching.
     nodeLabels: {}

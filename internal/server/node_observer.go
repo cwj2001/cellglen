@@ -2,64 +2,66 @@ package server
 
 import (
 	"context"
+	"math/rand/v2"
 	"sync"
 	"time"
 )
 
-const nodeObservationWorkers = 8
-
 func (s *Server) observeNodes(ctx context.Context) {
 	defer close(s.observeDone)
-	// Reuse the sorted directory for static deployments. A registry can
-	// start empty and grow, so keep the bounded worker pool ready for it.
-	var nodes []*executionNode
-	count := nodeObservationWorkers
-	if s.directory == nil {
-		nodes = s.router.nodes()
-		count = min(count, len(nodes))
-	}
-	jobs := make(chan *executionNode)
-	var workers, sweep sync.WaitGroup
-	for range count {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			for n := range jobs {
-				s.observeNode(ctx, n)
-				sweep.Done()
+	d := s.router
+	interval := time.Duration(s.cfg.NodeLeaseSeconds) * time.Second / 3
+	delay := func() time.Duration { return interval - interval/10 + rand.N(interval/5+1) }
+	var workers sync.WaitGroup
+	// Installation and route revocation are serialized by d.mu. Tie each
+	// observer to that exact owner so replacement also cancels in-flight RPCs.
+	start := func(n *executionNode, first time.Duration) {
+		nodeCtx, cancel := context.WithCancel(ctx)
+		stop := context.AfterFunc(n.routeCtx, cancel)
+		workers.Go(func() {
+			defer cancel()
+			defer stop()
+			timer := time.NewTimer(first)
+			defer timer.Stop()
+			for {
+				select {
+				case <-nodeCtx.Done():
+					return
+				case <-timer.C:
+					timer.Reset(delay())
+					s.observeNode(nodeCtx, n)
+				}
 			}
-		}()
+		})
 	}
+	d.mu.Lock()
+	d.onInstall = func(n *executionNode) { start(n, 0) }
+	for _, n := range d.byID {
+		if n.registered {
+			start(n, 0)
+		} else {
+			start(n, delay()) // Static owners were probed during startup.
+		}
+	}
+	d.mu.Unlock()
 	defer func() {
-		close(jobs)
+		d.mu.Lock()
+		d.onInstall = nil
+		d.mu.Unlock()
 		workers.Wait()
 	}()
-	tick := time.NewTicker(time.Duration(s.cfg.NodeLeaseSeconds) * time.Second / 3)
+	if d.burst == nil {
+		<-ctx.Done()
+		return
+	}
+	tick := time.NewTicker(interval)
 	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-tick.C:
-			// Join every sweep before the next tick: no owner overlaps itself.
-			// The bound limits fanout, not latency; enough slow owners can
-			// outlast a lease, and missed ticks do not spawn extra work.
-			if s.directory != nil {
-				nodes = s.router.nodes()
-			}
-			for _, n := range nodes {
-				sweep.Add(1)
-				select {
-				case jobs <- n:
-				case <-ctx.Done():
-					sweep.Done()
-					return
-				}
-			}
-			sweep.Wait()
-			if s.router.burst != nil {
-				s.router.burst.EvictIdle(time.Now())
-			}
+		case now := <-tick.C:
+			d.burst.EvictIdle(now)
 		}
 	}
 }

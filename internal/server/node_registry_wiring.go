@@ -121,7 +121,6 @@ func (s *Server) applyNodeDirectory(ctx context.Context, snapshot NodeDirectoryS
 				n.registryFencedAt = row.UpdatedAt
 			}
 			d.updateEligible(n)
-			d.updatePlacementIndexes(n)
 		}
 	}
 	s.cfg.NodeLabels = snapshot.NodeLabels
@@ -168,15 +167,12 @@ func (s *Server) applyNodeDirectory(ctx context.Context, snapshot NodeDirectoryS
 			failures = append(failures, fmt.Errorf("node %s: %w", row.NodeID, err))
 			continue
 		}
-		// An offline owner remains a locator, never admission evidence. The
-		// ordinary observation sweep retries the same pinned client.
-		s.observeNode(ctx, n)
 	}
 	return errors.Join(failures...)
 }
 
 // Caller holds d.mu. Late observations and selection completions retain the old
-// pointer, never the replacement's slot, placement bit or route context.
+// pointer, never the replacement's slot or route context.
 func (d *executionRouter) removeRegisteredNode(n *executionNode) {
 	delete(d.byID, n.config.ID)
 	delete(d.byTag, n.info.RouteTag)
@@ -184,9 +180,11 @@ func (d *executionRouter) removeRegisteredNode(n *executionNode) {
 	n.draining = true // A late selection probe must not reinsert this owner.
 	d.updateEligible(n)
 	if d.placementProfile == "capacity-v1" {
-		d.removePlacementIndexes(n)
-		d.placementOwners[n.placementOrdinal] = nil
-		d.placementOwnerCount--
+		last := len(d.placementOwners) - 1
+		d.placementOwners[n.placementOrdinal] = d.placementOwners[last]
+		d.placementOwners[n.placementOrdinal].placementOrdinal = n.placementOrdinal
+		d.placementOwners[last] = nil
+		d.placementOwners = d.placementOwners[:last]
 	}
 	if d.burst != nil {
 		d.burst.Remove(n.config.ID)

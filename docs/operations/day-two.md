@@ -99,7 +99,7 @@ cellglen diagnostics backlog --node node-a -o json
 ```
 
 - **Wait semantics**: draining stops new placements without terminating or migrating sandboxes. `--wait` polls until a fresh observation reports zero active instances (`--wait-timeout` defaults to `5m`, accepts `50ms`–`24h`; timeout or expired lease exits `8` without undoing the drain). Stopping the node service does **not** stop running Firecracker VMs.
-- **Snapshots & reboots**: list snapshots with `cellglen snapshot list --sandbox "$SID" --limit 25` (`--next-token` to paginate). With standard `runtimeCPU`, automatic recovery applies only to same-boot daemon restarts — publish checkpoints before planned host reboots ([restore limits](backup-and-recovery.md#restore-node-metadata)).
+- **Snapshots & reboots**: list snapshots with `cellglen snapshot list --sandbox "$SID" --limit 25` (`--next-token` to paginate). With standard `runtimeCPU`, publish checkpoints and fully drain the node before planned host reboots ([restore limits](backup-and-recovery.md#restore-node-metadata)).
 - **Re-open admission**: after maintenance and [post-restart checks](#restart-certificate-renewal-and-directory-refresh) pass (original incarnation, fresh lease, external LB still closed until canary passes):
 
 ```sh

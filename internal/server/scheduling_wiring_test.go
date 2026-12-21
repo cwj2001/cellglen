@@ -255,7 +255,7 @@ func TestSchedulingP2CTieBreak(t *testing.T) {
 					info.Heartbeat.ReadyTemplates = []string{"test"}
 				}
 			})
-			d.placementTemplates["test"].next = 1
+			d.placementNext = 1
 			d.p2cDraw = func(int) int { return 0 }
 			srv := schedulingHTTP(t, d, nodes, Config{PlacementProfile: "capacity-v1", PlacementP2C: tc.enabled})
 			checkSchedulingCreate(t, srv, d, `{}`, tc.want)

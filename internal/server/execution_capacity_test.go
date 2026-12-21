@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"math/bits"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -499,6 +498,27 @@ func TestCapacityMissingUnknownPolicyAndMalformedRefuseWithoutAcceptingFallback(
 		})
 	}
 }
+func TestCapacityFiltersBeforeSampling(t *testing.T) {
+	for _, size := range []int{10, 300} {
+		d, nodes := capacityTestRouter(t, size)
+		for _, n := range nodes[:size-2] {
+			capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) {
+				info.Heartbeat.Accepting = false
+				info.Placement.CreateGate.State = "closed"
+				*info.Placement.CreateGate.AvailableSlots = 0
+			})
+		}
+		for i := range size {
+			r := capacityRequest{templateID: "test", storage: placementStorage{Mode: "none"}, p2c: i%2 == 0}
+			n, complete, err := d.capacityCandidate(t.Context(), &r)
+			if err != nil || !slices.Contains(nodes[size-2:], n) {
+				t.Fatalf("%d owners, start %d: missed both free nodes: %v", size, i, err)
+			}
+			complete()
+		}
+	}
+}
+
 func TestCapacitySharedFourOwnerBudget(t *testing.T) {
 	d, _ := capacityTestRouter(t, 8)
 	request := capacityRequest{profile: d.defaultProfile, storage: placementStorage{Mode: "none"}}
@@ -532,7 +552,7 @@ func TestCapacitySharedFourOwnerBudget(t *testing.T) {
 		}
 		probes += count
 	}
-	if probes != placementCandidates || bits.OnesCount64(negative.placementRecovery.mask) != len(owners) {
+	if probes != placementCandidates || !slices.Equal(negative.placementOwners, owners) {
 		t.Fatal("negative refresh escaped shared owner budget or discarded recovery owners")
 	}
 }
@@ -798,11 +818,16 @@ func TestCapacityProfileActivationAndFiniteConfiguration(t *testing.T) {
 	if _, err := NormalizeConfigFields(unsupported); err == nil {
 		t.Fatal("unsupported profile was silently enabled")
 	}
-	tooMany := base
-	tooMany.PlacementProfile = "capacity-v1"
-	tooMany.Nodes = make([]core.NodeConfig, nodeagent.PlacementMaxNodes+1)
-	if _, err := NormalizeConfigFields(tooMany); err == nil {
-		t.Fatal("capacity-v1 accepted an unbounded owner directory")
+	large := base
+	large.PlacementProfile = "capacity-v1"
+	large.TLS, large.ControllerIdentity, large.ClusterID = &nodeagent.TLSFiles{}, "controller", "cluster"
+	for i := range 65 {
+		id := fmt.Sprintf("node-%d", i)
+		large.Nodes = append(large.Nodes, core.NodeConfig{ID: id, Address: "https://" + id, TemplateID: "test",
+			CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256, MaxInstances: 1, PortMin: 40000, PortMax: 40001})
+	}
+	if _, err := NormalizeConfigFields(large); err != nil {
+		t.Fatalf("capacity-v1 rejected a large directory: %v", err)
 	}
 	ports := base
 	ports.PlacementProfile = "capacity-v1"
@@ -893,7 +918,6 @@ func TestCapacityRankingLifetimeIsIndependentOfProducerSourceValidity(t *testing
 			d.mu.Lock()
 			n.seen = finished
 			d.acceptPlacement(n, info, start, finished)
-			d.updatePlacementIndexes(n)
 			d.mu.Unlock()
 			request := capacityRequest{profile: d.defaultProfile, storage: placementStorage{Mode: "none"}}
 			selected, complete, err := d.capacityCandidate(context.Background(), &request)
@@ -988,7 +1012,7 @@ func TestCapacityRegisteredOwnerRecoveryPinsNonemptyHTTPDeclarations(t *testing.
 }
 
 func TestCapacitySameIDReplacementRetiresOldSampleAndUsesFreshOwner(t *testing.T) {
-	d, nodes := capacityTestRouter(t, nodeagent.PlacementMaxNodes)
+	d, nodes := capacityTestRouter(t, 65)
 	old := nodes[0]
 	oldService := old.service.(*capacityTestService)
 	for _, n := range nodes {
@@ -1011,8 +1035,7 @@ func TestCapacitySameIDReplacementRetiresOldSampleAndUsesFreshOwner(t *testing.T
 	info.Placement.ResourceEpoch = strings.Repeat("c", 32)
 	service := &capacityTestService{info: info, err: errors.New("replacement must not need a demand refresh")}
 	replacement := &executionNode{config: old.config, info: info, service: service, heartbeat: info.Heartbeat, seen: time.Now(), policyVersion: old.policyVersion, maxSnapshots: old.maxSnapshots, capabilityObserved: true}
-	// The directory is already full: replacement must reuse the configured
-	// owner's slot rather than consuming a sixty-fifth membership.
+	// Replacement must reuse the configured owner's slot.
 	if err := d.install(replacement); err != nil {
 		t.Fatal(err)
 	}
@@ -1038,12 +1061,12 @@ func TestCapacitySameIDReplacementRetiresOldSampleAndUsesFreshOwner(t *testing.T
 		}
 		probes += count
 	}
-	if probes > placementCandidates || replacement.placementOrdinal != old.placementOrdinal || d.placementOwnerCount != nodeagent.PlacementMaxNodes || bits.OnesCount64(d.placementRecovery.mask) != nodeagent.PlacementMaxNodes {
+	if probes > placementCandidates || len(d.placementOwners) != len(nodes) || d.placementOwners[old.placementOrdinal] != replacement {
 		t.Fatal("replacement expanded configured-owner membership or the original bounded request")
 	}
 
 	// Start this independent sample at the replaced configured owner.
-	d.placementDefault.next = uint64(replacement.placementOrdinal)
+	d.placementNext = replacement.placementOrdinal
 	fresh := capacityRequest{profile: d.defaultProfile, storage: placementStorage{Mode: "none"}}
 	selected, complete, err = d.capacityCandidate(context.Background(), &fresh)
 	if err != nil || selected != replacement {

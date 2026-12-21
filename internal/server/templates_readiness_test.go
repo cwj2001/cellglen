@@ -172,6 +172,45 @@ func (g *installedTemplateGate) Info(ctx context.Context) (nodeagent.NodeInfo, e
 	return info, err
 }
 
+func TestTemplatePublishedCacheSurvivesOutageAndTracksDeletion(t *testing.T) {
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1)
+	if err := f.app.initTemplateCache(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.request(f.public, "POST", "/v2/sandboxes", `{"templateID":"missing"}`, nil, 404)
+	build := f.request(f.public, "POST", "/v3/templates", `{"templateID":"runtime","alias":"py","image":"python"}`, nil, 202)
+	awaitOnlineTemplate(t, f, build, "ready")
+	f.app.templateMetadata = stalledTemplateReader{}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := f.app.listManagedTemplates(ctx); err == nil {
+		t.Fatal("expected failed metadata refresh")
+	}
+	for _, name := range []string{"runtime", "py", "base"} {
+		got := f.request(f.public, "POST", "/v2/sandboxes", `{"templateID":"`+name+`"}`, nil, 201)
+		f.request(f.public, "DELETE", "/sandboxes/"+got["sandboxID"].(string), "", nil, 204)
+	}
+	f.app.templateMetadata = f.app.policy.db
+	previous, err := f.app.policy.db.BeginTemplateDelete(t.Context(), "runtime")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.request(f.public, "POST", "/v2/sandboxes", `{"templateID":"py"}`, nil, 409)
+	if err := f.app.policy.db.AbortTemplateDelete(t.Context(), previous); err != nil {
+		t.Fatal(err)
+	}
+	f.app.templateMetadata = stalledTemplateReader{}
+	if id, _, err := f.app.resolveTemplate(ctx, "py"); err != nil || id != "runtime" {
+		t.Fatalf("rollback lost cached publication: %q %v", id, err)
+	}
+	f.request(f.public, "DELETE", "/v3/templates/runtime", "", nil, 204)
+	for _, name := range []string{"runtime", "py"} {
+		if _, _, err := f.app.resolveTemplate(ctx, name); !errors.Is(err, context.Canceled) {
+			t.Fatalf("deleted name %q still resolved during outage: %v", name, err)
+		}
+	}
+}
+
 type stalledTemplateReader struct{}
 
 func (stalledTemplateReader) LookupTemplate(ctx context.Context, _ string) (templatebuild.BuildRecord, error) {

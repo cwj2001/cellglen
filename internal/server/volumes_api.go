@@ -140,10 +140,10 @@ func (s *Server) registerVolumeRoutes(mux *http.ServeMux) {
 	if s.volumes == nil {
 		return
 	}
-	mux.HandleFunc("POST /v2/volumes", s.api(s.volumes.create))
+	mux.HandleFunc("POST /v2/volumes", s.writeAPI(s.volumes.create))
 	mux.HandleFunc("GET /v2/volumes", s.api(s.volumes.list))
 	mux.HandleFunc("GET /v2/volumes/{id}", s.api(s.volumes.get))
-	mux.HandleFunc("DELETE /v2/volumes/{id}", s.api(s.volumes.delete))
+	mux.HandleFunc("DELETE /v2/volumes/{id}", s.writeAPI(s.volumes.delete))
 }
 
 func volumeError(w http.ResponseWriter, err error) {

@@ -54,6 +54,14 @@ func (s *Store) recoverInterruptedTemplates(ctx context.Context) error {
 	return databaseError(err)
 }
 
+func (s *Store) templateChanged(rec templatebuild.BuildRecord, status string, err error) error {
+	if err == nil && s.OnTemplateChange != nil {
+		rec.Status = status
+		s.OnTemplateChange(rec)
+	}
+	return err
+}
+
 func (s *Store) ReserveTemplate(ctx context.Context, rec templatebuild.BuildRecord) error {
 	spec, err := json.Marshal(rec.Spec)
 	if err != nil {
@@ -80,7 +88,7 @@ func (s *Store) ReserveTemplate(ctx context.Context, rec templatebuild.BuildReco
 			break
 		}
 	}
-	return databaseError(tx.Commit())
+	return s.templateChanged(rec, templatebuild.StatusBuilding, databaseError(tx.Commit()))
 }
 
 func reservationError(err error) error {
@@ -108,11 +116,12 @@ func (s *Store) UpdateTemplateBuild(ctx context.Context, rec templatebuild.Build
 	}
 	// Builder diagnostics can contain arbitrary bytes; PostgreSQL TEXT cannot.
 	message := strings.ToValidUTF8(strings.ReplaceAll(rec.Error, "\x00", ""), "�")
-	return templateMutation(s.db.ExecContext(ctx, `UPDATE managed_templates SET status=$1,manifest_sha256=$2,bundle_sha256=$3,bundle_bytes=$4,
+	err = templateMutation(s.db.ExecContext(ctx, `UPDATE managed_templates SET status=$1,manifest_sha256=$2,bundle_sha256=$3,bundle_bytes=$4,
  synced_nodes_json=$5,sync_errors_json=$6,error_message=$7,updated_at=$8,finished_at=$9
  WHERE template_id=$10 AND build_id=$11 AND status='building' AND owner_controller=$12`,
 		rec.Status, rec.ManifestSHA256, rec.BundleSHA256, rec.BundleBytes, string(nodes), string(failures), message,
 		rec.UpdatedAt.UnixNano(), finished, rec.Spec.TemplateID, rec.BuildID, s.controller))
+	return s.templateChanged(rec, rec.Status, err)
 }
 
 func templateMutation(result sql.Result, err error) error {
@@ -198,7 +207,7 @@ func (s *Store) BeginTemplateDelete(ctx context.Context, id string) (templatebui
 	if _, err := tx.ExecContext(ctx, `UPDATE managed_templates SET status='deleting',updated_at=$1,owner_controller=$2 WHERE template_id=$3`, time.Now().UnixNano(), s.controller, id); err != nil {
 		return templatebuild.BuildRecord{}, databaseError(err)
 	}
-	return rec, databaseError(tx.Commit())
+	return rec, s.templateChanged(rec, templatebuild.StatusDeleting, databaseError(tx.Commit()))
 }
 
 func (s *Store) AbortTemplateDelete(ctx context.Context, rec templatebuild.BuildRecord) error {
@@ -206,11 +215,13 @@ func (s *Store) AbortTemplateDelete(ctx context.Context, rec templatebuild.Build
 	if rec.Status == templatebuild.StatusDeleting {
 		owner = ""
 	}
-	return templateMutation(s.db.ExecContext(ctx, `UPDATE managed_templates SET status=$1,updated_at=$2,owner_controller=$3
+	err := templateMutation(s.db.ExecContext(ctx, `UPDATE managed_templates SET status=$1,updated_at=$2,owner_controller=$3
  WHERE template_id=$4 AND build_id=$5 AND status='deleting' AND owner_controller=$6`, rec.Status, time.Now().UnixNano(), owner, rec.Spec.TemplateID, rec.BuildID, s.controller))
+	return s.templateChanged(rec, rec.Status, err)
 }
 
 func (s *Store) CompleteTemplateDelete(ctx context.Context, rec templatebuild.BuildRecord) error {
-	return templateMutation(s.db.ExecContext(ctx, `DELETE FROM managed_templates
+	err := templateMutation(s.db.ExecContext(ctx, `DELETE FROM managed_templates
  WHERE template_id=$1 AND build_id=$2 AND status='deleting' AND owner_controller=$3`, rec.Spec.TemplateID, rec.BuildID, s.controller))
+	return s.templateChanged(rec, "", err)
 }

@@ -338,6 +338,49 @@ func TestNodeFailoverFirstObservedFenceIncarnationAndRecovery(t *testing.T) {
 	})
 }
 
+func TestFailoverPartitionBreaker(t *testing.T) {
+	f := newFailoverTestCluster(1)
+	for i := range 18 {
+		f.nodes = append(f.nodes, ObservedNodeHealth{NodeID: fmt.Sprintf("peer-%d", i), Healthy: i >= 9, Fenced: i == 9})
+	}
+	c := newTestFailoverController(t, f.config("ctrl"))
+	// One failed source, nine unreachable peers and one fenced peer: 11/20.
+	reconcileFailover(t, c)
+	if f.listings != 0 || len(f.restores) != 0 {
+		t.Fatal("failover ran during a 55% partition")
+	}
+	f.nodes[11].Fenced = false
+	reconcileFailover(t, c)
+	if len(f.pins) != 1 {
+		t.Fatal("failover did not resume below 55%")
+	}
+}
+
+func TestFailoverReservesTargetSlots(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFailoverTestCluster(3)
+		f.nodes[1].AvailableSlots = 1
+		other := f.nodes[1]
+		other.NodeID = "other"
+		f.nodes = append(f.nodes, other)
+		f.restore = func(ctx context.Context, req RelocationRestoreRequest) (RelocationResult, error) {
+			time.Sleep(time.Second) // All three selections precede either completion.
+			return failoverRestored(req), ctx.Err()
+		}
+		c := newTestFailoverController(t, f.config("ctrl"))
+		if err := c.ReconcileOnce(t.Context()); !errors.Is(err, ErrNoHealthyTarget) || len(f.restores) != 2 || f.restores[0].TargetNodeID == f.restores[1].TargetNodeID {
+			t.Fatalf("overbooked targets: restores=%v err=%v", f.restores, err)
+		}
+		if f.nodes[1].AvailableSlots != 1 || f.nodes[2].AvailableSlots != 1 {
+			t.Fatal("selection mutated the observer snapshot")
+		}
+		reconcileFailover(t, c)
+		if len(f.pins) != 3 {
+			t.Fatal("next observation did not replenish target slots")
+		}
+	})
+}
+
 func TestNodeFailoverBoundedConcurrency(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFailoverTestCluster(16)
@@ -713,7 +756,8 @@ func TestNodeFailoverListingFailureAndWrongSource(t *testing.T) {
 	f := newFailoverTestCluster(2)
 	other := f.nodes[0]
 	other.NodeID = "other"
-	f.nodes = append(f.nodes, other)
+	// Two fenced sources must stay below the partition threshold.
+	f.nodes = append(f.nodes, other, ObservedNodeHealth{NodeID: "peer", Healthy: true})
 	listErr := errors.New("source listing unavailable")
 	f.sandboxes[0].SourceNodeID = "target"
 	f.sandboxes[1].SourceNodeID = "other"

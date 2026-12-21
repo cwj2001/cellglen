@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
@@ -148,6 +149,32 @@ func TestAgentVolumeValidationAndAdmissionRollback(t *testing.T) {
 		t.Fatalf("pre-start refusal lost: %v", err)
 	}
 	assertFree(q.ID)
+}
+
+func TestVolumeLeaseCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, store := openTestVolumeManager(t, t.TempDir(), nil)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		_, err := m.Create(ctx, volumes.VolumeSpec{ID: "work", Name: "work", SizeMiB: 1})
+		mustOK(t, err)
+		_, lease, err := m.Attach(ctx, volumes.AttachSpec{VolumeID: "work", SandboxID: "old", NodeID: "node", LeaseTTL: time.Second})
+		mustOK(t, err)
+		done := make(chan struct{})
+		go func() { m.RunLeaseCleanup(ctx); close(done) }()
+		time.Sleep(time.Minute + time.Second)
+		synctest.Wait()
+		if _, err := store.GetAttachment(ctx, "work", "old"); !errors.Is(err, volumes.ErrAttachmentNotFound) {
+			t.Fatalf("expired attachment retained: %v", err)
+		}
+		_, next, err := m.Attach(ctx, volumes.AttachSpec{VolumeID: "work", SandboxID: "new", NodeID: "node"})
+		mustOK(t, err)
+		if next.FenceToken <= lease.FenceToken {
+			t.Fatal("reclaimed volume reused an expired fence")
+		}
+		cancel()
+		<-done
+	})
 }
 
 func TestAgentConfiguredVolumeStore(t *testing.T) {

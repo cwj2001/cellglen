@@ -23,7 +23,7 @@ func (s *sandboxGateway) registerTemplateV3Routes(mux *http.ServeMux) {
 		if s.templateBuilds == nil {
 			handler = s.notImplemented
 		}
-		mux.HandleFunc(pattern, s.api(handler))
+		mux.HandleFunc(pattern, s.writeAPI(handler))
 	}
 	register("GET /v3/templates", s.e2bTemplates)
 	register("POST /v3/templates", s.createTemplateV3)
@@ -247,40 +247,70 @@ func matchesPublication(t nodeagent.TemplateInfo, manifest string) bool {
 	return t.ManifestSHA256 == manifest
 }
 
-// A negative read can only retire reservations observed before it started.
-func (s *sandboxGateway) beginTemplateRead() uint64 {
-	s.managedNamesMu.Lock()
-	defer s.managedNamesMu.Unlock()
-	s.managedNamesSeq++
-	return s.managedNamesSeq
+// Only a gateway with a complete initial snapshot and mutation notifications
+// may authorize from memory. A failed refresh leaves its last good view intact.
+func (s *Server) initTemplateCache(ctx context.Context) error {
+	s.templateMetadata = s.policy.db
+	if _, err := s.listManagedTemplates(ctx); err != nil {
+		return err
+	}
+	s.policy.db.OnTemplateChange = func(rec templatebuild.BuildRecord) {
+		s.managedNamesMu.Lock()
+		s.rememberTemplateLocked(&rec)
+		s.managedNamesMu.Unlock()
+	}
+	s.cacheTemplates = true
+	return nil
 }
 
-func (s *sandboxGateway) rememberManagedNamesLocked(query string, spec *templatebuild.BuildSpec) {
-	if s.managedNames == nil {
-		s.managedNames = make(map[string]uint64)
+func (s *sandboxGateway) refreshManagedTemplates(ctx context.Context) {
+	tick := time.NewTicker(5 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			_, _ = s.listManagedTemplates(readCtx)
+			cancel()
+		}
 	}
+}
+
+func (s *sandboxGateway) rememberTemplateLocked(rec *templatebuild.BuildRecord) {
 	s.managedNamesSeq++
-	for _, name := range [...]string{query, spec.TemplateID, spec.Alias} {
-		if name != "" {
-			s.managedNames[name] = s.managedNamesSeq
+	if s.managedNames == nil {
+		s.managedNames = make(map[string]*templatebuild.BuildRecord)
+	}
+	for _, name := range [...]string{rec.Spec.TemplateID, rec.Spec.Alias} {
+		if name == "" {
+			continue
+		}
+		if rec.Status == "" {
+			delete(s.managedNames, name)
+		} else {
+			s.managedNames[name] = rec
 		}
 	}
 }
 
 func (s *sandboxGateway) listManagedTemplates(ctx context.Context) ([]templatebuild.BuildRecord, error) {
-	start := s.beginTemplateRead()
+	s.managedNamesMu.RLock()
+	start := s.managedNamesSeq
+	s.managedNamesMu.RUnlock()
 	records, err := s.templateMetadata.ListManagedTemplates(ctx)
 	if err != nil {
 		return nil, err
 	}
 	s.managedNamesMu.Lock()
 	defer s.managedNamesMu.Unlock()
-	for i := range records {
-		s.rememberManagedNamesLocked("", &records[i].Spec)
-	}
-	for name, seq := range s.managedNames {
-		if seq < start {
-			delete(s.managedNames, name)
+	// A late snapshot must not resurrect a deletion or mask a newer publish.
+	if s.managedNamesSeq == start {
+		clear(s.managedNames)
+		s.managedNamesSeq++
+		for i := range records {
+			s.rememberTemplateLocked(&records[i])
 		}
 	}
 	return records, nil
@@ -290,9 +320,20 @@ func (s *sandboxGateway) lookupManagedTemplate(ctx context.Context, name string)
 	if s.templateMetadata == nil {
 		return templatebuild.BuildRecord{}, templatebuild.ErrNotFound
 	}
+	s.managedNamesMu.RLock()
+	known := s.managedNames[name]
+	s.managedNamesMu.RUnlock()
+	if s.cacheTemplates {
+		if known != nil && known.Status == templatebuild.StatusReady {
+			return *known, nil
+		}
+		if known == nil && s.staticTemplate(name) {
+			return templatebuild.BuildRecord{}, templatebuild.ErrNotFound
+		}
+	}
+	// Misses and unfinished builds may have changed on a different controller.
 	ctx, cancel := context.WithTimeout(ctx, templateReadTimeout)
 	defer cancel()
-	start := s.beginTemplateRead()
 	rec, err := s.templateMetadata.LookupTemplate(ctx, name)
 	missing := errors.Is(err, templatebuild.ErrNotFound)
 	if err != nil && !missing && !s.staticTemplate(name) {
@@ -300,16 +341,19 @@ func (s *sandboxGateway) lookupManagedTemplate(ctx context.Context, name string)
 	}
 	s.managedNamesMu.Lock()
 	defer s.managedNamesMu.Unlock()
+	current := s.managedNames[name]
 	switch {
-	case err == nil:
-		s.rememberManagedNamesLocked(name, &rec.Spec)
-	case missing:
-		if s.managedNames[name] < start {
-			delete(s.managedNames, name)
-		} else {
-			err = templatebuild.ErrNotReady
+	case current != known:
+		if current != nil {
+			return *current, nil
 		}
-	case s.managedNames[name] == 0:
+		return templatebuild.BuildRecord{}, templatebuild.ErrNotFound
+	case err == nil:
+		s.rememberTemplateLocked(&rec)
+	case missing && known != nil:
+		delete(s.managedNames, name)
+		s.managedNamesSeq++
+	case current == nil:
 		err = templatebuild.ErrNotFound
 	}
 	return rec, err
@@ -351,15 +395,15 @@ func (s *sandboxGateway) visibleTemplates(ctx context.Context, includeUninstalle
 			builds[rec.Spec.TemplateID], builds[rec.Spec.Alias] = rec, rec
 		}
 	}
-	s.managedNamesMu.Lock()
+	s.managedNamesMu.RLock()
 	catalog.Templates = slices.DeleteFunc(catalog.Templates, func(entry templateCatalogEntry) bool {
 		rec := builds[entry.TemplateID]
 		if rec != nil {
 			return rec.Status != templatebuild.StatusReady || rec.Spec.TemplateID != entry.TemplateID || rec.ManifestSHA256 != entry.ManifestSHA256
 		}
-		return entry.managed || s.managedNames[entry.TemplateID] != 0
+		return entry.managed || s.managedNames[entry.TemplateID] != nil
 	})
-	s.managedNamesMu.Unlock()
+	s.managedNamesMu.RUnlock()
 	if catalog.DefaultTemplateID != "" && !slices.ContainsFunc(catalog.Templates, func(entry templateCatalogEntry) bool { return entry.Default }) {
 		catalog.DefaultTemplateID = ""
 	}

@@ -16,6 +16,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/worker"
 	"golang.org/x/sync/singleflight"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httputil"
 	"strconv"
@@ -67,7 +68,6 @@ type Agent struct {
 	wakeGroup                    singleflight.Group
 	closed                       bool
 	wg                           sync.WaitGroup
-	server                       *http.Server
 	cancel                       context.CancelFunc
 	closeOnce                    sync.Once
 	closeErr                     error
@@ -353,6 +353,11 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (*
 	}
 	if a.balloon != nil {
 		a.wg.Go(a.balloonLoop)
+	}
+	// The controller sweeps shared PostgreSQL and embedded catalogs once,
+	// not on every execution node. Standalone local catalogs belong here.
+	if m := a.volumeMgr; m != nil && c.Volumes.Manager == nil && c.Volumes.PostgresDSNFile == "" {
+		a.wg.Go(func() { m.RunLeaseCleanup(ctx) })
 	}
 	a.expiryWheel.Start(a.lifeCtx)
 	a.wg.Add(1)
@@ -721,26 +726,27 @@ func (a *Agent) Run(ctx context.Context) error {
 		return err
 	}
 	a.mu.Lock()
-	if a.closed || a.server != nil {
+	if a.closed || a.cancel != nil {
 		a.mu.Unlock()
 		return ErrClosed
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	a.cancel = cancel
-	a.server = server
-	a.wg.Add(1)
+	a.wg.Add(2) // Close cancels Run and joins both the HTTP drain and heartbeats.
 	a.mu.Unlock()
+	defer a.wg.Done()
 	defer cancel()
 	go func() {
 		defer a.wg.Done()
-		a.heartbeat(ctx)
-		ticker := time.NewTicker(time.Duration(a.cfg.HeartbeatIntervalSeconds) * time.Second)
-		defer ticker.Stop()
+		interval := time.Duration(a.cfg.HeartbeatIntervalSeconds) * time.Second
+		timer := time.NewTimer(0)
+		defer timer.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-timer.C:
+				timer.Reset(interval - interval/10 + rand.N(interval/5+1))
 				a.heartbeat(ctx)
 			}
 		}
@@ -754,11 +760,20 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 		return errors.New("node HTTPS listener stopped")
 	case <-ctx.Done():
-		server.Close()
+		shutdownAgentHTTP(server)
 		<-done
 		return nil
 	}
 }
+
+func shutdownAgentHTTP(server *http.Server) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := server.Shutdown(ctx); err != nil {
+		_ = server.Close()
+	}
+}
+
 func (a *Agent) Close() error {
 	a.closeOnce.Do(func() {
 		// A replacement may be waiting on the worker while holding mu. Stop
@@ -777,16 +792,12 @@ func (a *Agent) Close() error {
 		if a.cancel != nil {
 			a.cancel()
 		}
-		server := a.server
 		a.mu.Unlock()
 		if a.expiryWheel != nil {
 			a.expiryWheel.Stop()
 		}
 		if d := a.tieredDemoter(); d != nil {
 			d.Stop()
-		}
-		if server != nil {
-			server.Close()
 		}
 		a.wg.Wait()
 		clear(a.dynamicRulesKey)

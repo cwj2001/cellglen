@@ -20,30 +20,28 @@ const placementCandidates = 4
 // executionRouter has no policy-store dependency. Its pinned owner directory
 // is a locator, never an authorization or lifecycle cache.
 type executionRouter struct {
-	mu                  sync.RWMutex
-	byID                map[string]*executionNode
-	byTag               map[string]*executionNode
-	eligible            []*executionNode
-	next                uint64
-	lease               time.Duration
-	selections          []selectionHint
-	selectionIndex      map[uint64]int
-	nextSelection       uint64
-	placementProfile    string
-	p2cDraw             func(int) int
-	nodeTaints          map[string][]NodeTaint
-	burst               *BurstPressureTracker
-	defaultTemplate     string
-	defaultProfile      imagespec.Profile
-	placementDefault    placementView
-	placementRecovery   placementView
-	placementTemplates  map[string]*placementView
-	placementOwners     [nodeagent.PlacementMaxNodes]*executionNode
-	placementOwnerCount int
-	cluster             string
-	closeOnce           sync.Once
-	closeCh             chan struct{}
-	closed              bool
+	mu               sync.RWMutex
+	byID             map[string]*executionNode
+	byTag            map[string]*executionNode
+	onInstall        func(*executionNode)
+	eligible         []*executionNode
+	next             uint64
+	lease            time.Duration
+	selections       []selectionHint
+	selectionIndex   map[uint64]int
+	nextSelection    uint64
+	placementProfile string
+	p2cDraw          func(int) int
+	nodeTaints       map[string][]NodeTaint
+	burst            *BurstPressureTracker
+	defaultTemplate  string
+	defaultProfile   imagespec.Profile
+	placementOwners  []*executionNode
+	placementNext    int
+	cluster          string
+	closeOnce        sync.Once
+	closeCh          chan struct{}
+	closed           bool
 }
 type nodeRefreshFlight struct {
 	done      chan struct{}
@@ -82,7 +80,7 @@ type executionNode struct {
 	refreshFlight          *nodeRefreshFlight
 	catalogRefresh         chan struct{}
 	placement              placementObservation
-	placementOrdinal       uint8
+	placementOrdinal       int
 }
 
 type nodeObservationState struct {
@@ -106,23 +104,18 @@ func (d *executionRouter) install(n *executionNode) error {
 	if old := d.byTag[n.info.RouteTag]; old != nil && old.info.Owner != n.info.Owner {
 		return errors.New("execution route collision")
 	}
-	if old := d.byID[n.config.ID]; old != nil && old.info.Owner != n.info.Owner {
+	old := d.byID[n.config.ID]
+	if old != nil && old.info.Owner != n.info.Owner {
 		return errors.New("execution owner changed; restart with trusted policy")
 	}
 	if d.placementProfile == "capacity-v1" {
-		if old := d.byID[n.config.ID]; old != nil {
+		if old != nil {
 			n.placementOrdinal = old.placementOrdinal
-			if old != n {
-				d.removePlacementIndexes(old)
-			}
+			d.placementOwners[n.placementOrdinal] = n
 		} else {
-			if d.placementOwnerCount == len(d.placementOwners) {
-				return errors.New("capacity-v1 execution owner directory is full")
-			}
-			n.placementOrdinal = uint8(slices.Index(d.placementOwners[:], nil))
-			d.placementOwnerCount++
+			n.placementOrdinal = len(d.placementOwners)
+			d.placementOwners = append(d.placementOwners, n)
 		}
-		d.placementOwners[n.placementOrdinal] = n
 	}
 	if old := d.byTag[n.info.RouteTag]; old != n {
 		if old != nil && old.revokeRoute != nil {
@@ -137,7 +130,9 @@ func (d *executionRouter) install(n *executionNode) error {
 	// reply. Keep versioned placement only in its separately validated authority.
 	n.info.Placement = nil
 	d.updateEligible(n)
-	d.updatePlacementIndexes(n)
+	if old != n && d.onInstall != nil {
+		d.onInstall(n)
+	}
 	return nil
 }
 
@@ -531,7 +526,6 @@ func (d *executionRouter) refreshAdmissionObserved(n *executionNode, info nodeag
 		!slices.Equal(info.HTTPPorts, n.info.HTTPPorts) ||
 		info.PolicyVersion != n.policyVersion || info.MaxInstances != n.config.MaxInstances || info.MaxSnapshots != n.maxSnapshots {
 		n.placement.info = nil
-		d.updatePlacementIndexes(n)
 		return false
 	}
 	if n.config.TemplateID == "" && len(info.TemplateCatalog) == 0 {
@@ -555,7 +549,6 @@ func (d *executionRouter) refreshAdmissionObserved(n *executionNode, info nodeag
 	h.ReadyTemplates = slices.Clone(h.ReadyTemplates)
 	n.heartbeat = h
 	n.seen = time.Now()
-	d.updatePlacementIndexes(n)
 	d.updateEligible(n)
 	return n.slot >= 0 && h.Accepting
 }
@@ -577,7 +570,6 @@ func (d *executionRouter) recordObservation(n *executionNode, info nodeagent.Nod
 		!d.acceptObservedProfile(n, info, cluster) {
 		if d.byID[n.config.ID] == n {
 			n.placement.info = nil
-			d.updatePlacementIndexes(n)
 		}
 		return false
 	}
@@ -613,7 +605,6 @@ func (d *executionRouter) recordObservation(n *executionNode, info nodeagent.Nod
 	// An owner unavailable at startup must relearn them before policy convergence.
 	n.info.Diagnostics = info.Diagnostics
 	n.capabilityObserved = true
-	d.updatePlacementIndexes(n)
 	// Info cannot prove the Draining payload or resolve unknown policy. Only
 	// policy application updates applied evidence; delayed Info cannot roll it
 	// back, clear guards, or overwrite observations that
@@ -680,7 +671,6 @@ func (d *executionRouter) observe(h core.NodeHeartbeat, conditions ...NodeCondit
 	n.heartbeat = h
 	n.conditions = slices.Clone(conditions)
 	n.seen = time.Now()
-	d.updatePlacementIndexes(n)
 	d.updateEligible(n)
 	return nil
 }
@@ -746,7 +736,6 @@ func (d *executionRouter) finishPolicy(target nodePolicyTarget, p nodeagent.Node
 	n.info.PolicyVersion = p.Version
 	n.info.MaxInstances, n.info.MaxSnapshots = p.MaxInstances, p.MaxSnapshots
 	// Application never renews seen or invents a fresh capacity observation.
-	d.updatePlacementIndexes(n)
 	d.updateEligible(n)
 }
 func (d *executionRouter) close() {

@@ -47,9 +47,10 @@ type sandboxGateway struct {
 	checkpoints      *checkpointstore.Store
 	templateBuilds   *templatebuild.Manager
 	templateMetadata templatebuild.MetadataReader
-	managedNamesMu   sync.Mutex
+	managedNamesMu   sync.RWMutex
 	managedNamesSeq  uint64
-	managedNames     map[string]uint64 // Last positive observation; can veto, never grant, admission.
+	managedNames     map[string]*templatebuild.BuildRecord
+	cacheTemplates   bool
 	bindings         map[string]core.Storage
 	secrets          *secretVault
 	apiKeyHash       [32]byte
@@ -59,6 +60,7 @@ type sandboxGateway struct {
 	wakeBaseCtx      context.Context
 	prewarms         prewarmTracker
 	writeGuard       controllerWriteGuard
+	metadataGuard    controllerWriteGuard
 	idempotency      idempotencyStore
 	eventSink        *observability.AsyncEventSink
 	red              observability.REDMetrics
@@ -73,6 +75,7 @@ type Server struct {
 	localResources    io.Closer
 	cancel            context.CancelFunc
 	observeDone       chan struct{}
+	background        sync.WaitGroup
 	policyPublication *store.ConfigurationPublication
 	policyDone        chan struct{}
 	failover          *NodeFailoverController
@@ -102,6 +105,9 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	s := &Server{sandboxGateway: &sandboxGateway{cfg: cfg, bindings: make(map[string]core.Storage, len(cfg.StorageBindings))}, observeDone: make(chan struct{})}
 	if cfg.WriteGuard != nil {
 		s.writeGuard, err = newControllerWriteGuard(*cfg.WriteGuard)
+		if err == nil {
+			s.metadataGuard, err = newControllerWriteGuard(*cfg.WriteGuard)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("writeGuard: %w", err)
 		}
@@ -144,11 +150,8 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 			return nil, err
 		}
 	}
-	s.templateMetadata = s.policy.db
-	if cfg.TemplateBuild == nil || !cfg.TemplateBuild.Enabled {
-		if _, err := s.listManagedTemplates(ctx); err != nil {
-			return nil, fmt.Errorf("read managed templates: %w", err)
-		}
+	if err := s.initTemplateCache(ctx); err != nil {
+		return nil, fmt.Errorf("read managed templates: %w", err)
 	}
 	s.secrets, err = openSecretVault(ctx, cfg)
 	if err != nil {
@@ -183,6 +186,10 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	s.wakeBaseCtx = loopCtx
 	s.handler = s.routes()
 	go s.observeNodes(loopCtx)
+	s.background.Go(func() { s.refreshManagedTemplates(loopCtx) })
+	if s.volumes != nil {
+		s.background.Go(func() { s.volumes.manager.RunLeaseCleanup(loopCtx) })
+	}
 	s.startPolicyReconciliation(loopCtx)
 	if s.directory != nil {
 		s.directory.Start(loopCtx)
@@ -193,11 +200,11 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
-	create := s.api(s.measure(observability.OpCreate, s.guardWrite(s.withCreateIdempotency(s.create))))
+	create := s.api(s.measure(observability.OpCreate, s.guardWrite(s.writeGuard, s.withCreateIdempotency(s.create))))
 	mux.HandleFunc("POST /v2/sandboxes", create)
 	mux.HandleFunc("POST /sandboxes", create)
 	s.registerBatchRoute(mux, create)
-	mux.HandleFunc("POST /v1/create-intents", s.api(s.measure(observability.OpCreate, s.guardWrite(s.postCreateIntent))))
+	mux.HandleFunc("POST /v1/create-intents", s.api(s.measure(observability.OpCreate, s.guardWrite(s.writeGuard, s.postCreateIntent))))
 	mux.HandleFunc("GET /v1/create-intents/{descriptor}", s.api(s.getCreateIntent))
 	mux.HandleFunc("POST /v2/sandboxes/{id}/connect", s.api(s.connect))
 	mux.HandleFunc("POST /v2/sandboxes/{id}/prewarm", s.managementInput(s.prewarm))
@@ -284,6 +291,7 @@ func (s *Server) Close() error {
 			err = errors.Join(err, s.templateBuilds.Close())
 		}
 		<-s.observeDone
+		s.background.Wait()
 		if s.policyDone != nil {
 			<-s.policyDone
 		}
@@ -352,14 +360,14 @@ func (s *sandboxGateway) api(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *sandboxGateway) writeAPI(next http.HandlerFunc) http.HandlerFunc {
-	return s.api(s.guardWrite(next))
+	return s.api(s.guardWrite(s.metadataGuard, next))
 }
 
-func (s *sandboxGateway) guardWrite(next http.HandlerFunc) http.HandlerFunc {
-	if s.writeGuard == nil {
+func (s *sandboxGateway) guardWrite(guard controllerWriteGuard, next http.HandlerFunc) http.HandlerFunc {
+	if guard == nil {
 		return next
 	}
-	return s.writeGuard.wrapWriteHandler(next, func() { s.red.IncRejection(string(observability.RejectWriteGuard)) })
+	return guard.wrapWriteHandler(next, func() { s.red.IncRejection(string(observability.RejectWriteGuard)) })
 }
 
 func newSecret(prefix string, n int) (string, error) {

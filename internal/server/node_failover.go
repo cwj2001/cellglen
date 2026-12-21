@@ -311,8 +311,9 @@ type NodeFailoverController struct {
 	metrics FailoverMetrics
 	// Serialize observations and join all workers before accepting another
 	// sweep, including when Run and a manual reconcile overlap.
-	sweep  chan struct{}
-	fences map[string]*failoverFence
+	sweep    chan struct{}
+	fences   map[string]*failoverFence
+	targetMu sync.Mutex // Serialize selection and reservation, never restore RPCs.
 }
 
 func NewNodeFailoverController(cfg NodeFailoverConfig) (*NodeFailoverController, error) {
@@ -387,7 +388,15 @@ func (c *NodeFailoverController) ReconcileOnce(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("observe execution nodes: %w", err)
 	}
+	dead := 0
+	for i := range nodes {
+		if !nodes[i].Healthy || nodes[i].Fenced {
+			dead++
+		}
+	}
+	partition := len(nodes) >= 3 && dead*100 >= len(nodes)*55
 	now := c.cfg.Now()
+	var targets []ObservedNodeHealth
 	var workers sync.WaitGroup
 	var mu sync.Mutex
 	var failures []error
@@ -404,13 +413,16 @@ nodesLoop:
 			break
 		}
 		fence := c.confirmedFence(n, now)
-		if fence == nil {
+		if fence == nil || partition {
 			continue
 		}
 		sandboxes, err := c.cfg.Observer.ListNodeSandboxes(ctx, n.NodeID)
 		if err != nil {
 			report(fmt.Errorf("list sandboxes on %s: %w", n.NodeID, err))
 			continue
+		}
+		if targets == nil && len(sandboxes) != 0 {
+			targets = slices.Clone(nodes)
 		}
 		for _, sb := range sandboxes {
 			if sb.SourceNodeID != n.NodeID || sb.SourceNodeID == "" || sb.SandboxID == "" {
@@ -424,7 +436,7 @@ nodesLoop:
 			}
 			workers.Go(func() {
 				defer func() { <-slots }()
-				if err := c.relocate(ctx, nodes, fence, sb); err != nil {
+				if err := c.relocate(ctx, targets, fence, sb); err != nil {
 					report(fmt.Errorf("relocate sandbox %s from %s: %w", sb.SandboxID, sb.SourceNodeID, err))
 				}
 			})
@@ -489,6 +501,30 @@ func (c *NodeFailoverController) relocate(ctx context.Context, nodes []ObservedN
 	return err
 }
 
+// Debit the sweep's private snapshot until the next observation. Even an
+// unacknowledged restore may already have consumed its receiver's last slot.
+func (c *NodeFailoverController) reserveTarget(ctx context.Context, sb FailoverSandbox, nodes []ObservedNodeHealth) (ObservedNodeHealth, error) {
+	c.targetMu.Lock()
+	defer c.targetMu.Unlock()
+	target, err := c.cfg.Selector.SelectTarget(ctx, sb, nodes)
+	if err != nil {
+		return ObservedNodeHealth{}, err
+	}
+	for i := range nodes {
+		n := &nodes[i]
+		if n.NodeID != target.NodeID || n.NodeID == "" || n.NodeID == sb.SourceNodeID {
+			continue
+		}
+		if n.AvailableSlots > 0 {
+			n.AvailableSlots--
+		} else if sb.PendingReplacementID == "" {
+			return ObservedNodeHealth{}, ErrNoHealthyTarget
+		}
+		return target, nil
+	}
+	return ObservedNodeHealth{}, ErrNoHealthyTarget
+}
+
 func (c *NodeFailoverController) restore(ctx context.Context, nodes []ObservedNodeHealth, sb FailoverSandbox, lease RelocationLease, started time.Time) error {
 	if !sb.CheckpointPinned || strings.TrimSpace(sb.PinnedCheckpointID) == "" || strings.TrimSpace(sb.PinnedManifestSHA256) == "" {
 		return ErrUnpinnedCheckpoint
@@ -511,12 +547,9 @@ func (c *NodeFailoverController) restore(ctx context.Context, nodes []ObservedNo
 	if err := c.cfg.Relocator.VerifyPinnedCheckpoint(ctx, sb); err != nil {
 		return fmt.Errorf("verify pinned checkpoint: %w", err)
 	}
-	target, err := c.cfg.Selector.SelectTarget(ctx, sb, nodes)
+	target, err := c.reserveTarget(ctx, sb, nodes)
 	if err != nil {
 		return err
-	}
-	if target.NodeID == "" || target.NodeID == sb.SourceNodeID {
-		return ErrNoHealthyTarget
 	}
 	if err := ctx.Err(); err != nil {
 		return err

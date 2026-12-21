@@ -109,7 +109,7 @@ cellglen config check \
 | `tls` | Required for remote mode and HTTPS serving | `certFile`, `keyFile`, `caFile`; see the shared role TLS rules below. |
 | `nodes` | Empty selects local mode | Configured remote workers. Each worker owns its template catalog and advertises ready templates in heartbeats; placement selects eligible workers holding the requested template (`404` if none holds it, `503` if unobserved or full). Replacing an existing node requires proof from the old owner. |
 | `nodeLeaseSeconds` | `15` when zero | `3..300`. Freshness window for placement observations (separate from sandbox expiry and execution ownership). |
-| `placementProfile` | Omitted or empty | Optional `capacity-v1` enables CPU/RAM-aware placement for up to `64` execution nodes, `64` storage bindings, and `16` declared `httpPorts` per node (fails closed on stale/unsupported evidence; upgrade controllers before enabling across nodes). |
+| `placementProfile` | Omitted or empty | Optional `capacity-v1` filters execution nodes for fit before ranking up to four candidates. Supports up to `64` storage bindings and `16` declared `httpPorts` per node (fails closed on stale/unsupported evidence; upgrade controllers before enabling across nodes). |
 
 ### Secret vault key
 
@@ -159,13 +159,13 @@ The controller learns and pins the incarnation of an initialized node; you do no
 | `checkpointStore` | Omitted | Optional private host-side artifact backend. |
 | `templateStore`, `templateCacheDir` | Omitted | Optional shared bundle store (`{localDir\|s3, prefix?}`) and local cache directory used by live controller-to-node mTLS template sync (`POST /v3/templates`). |
 | `egressBroker` | Omitted | Optional [broker configuration](#egress-credential-broker). |
-| `heartbeatIntervalSeconds` | `5` when zero | `1..300`. Choose an interval that fits the controller's freshness window and actual service conditions. |
+| `heartbeatIntervalSeconds` | `5` when zero | `1..300`. Allow for ±10% jitter when sizing the controller's freshness window. |
 | `managementBodyTimeoutSeconds` | Required for HTTP serving, no default | Pre-dispatch management JSON body read timeout (independent of operation timeouts and sandbox lifetime). |
 | `portMin`, `portMax` | Required | Ordered inclusive range within `1024..65535`. Coordinate it with port ownership and the controller's node directory. |
 | `maxInstances` | `floor((portMax-portMin+1)/(1+len(httpPorts)))` when zero | The automatic limit must allow at least one sandbox. An explicit positive limit overrides this legacy default and can exceed the port range. Size it for the available VM slots and physical resources. |
 | `maxSnapshots` | Effective `maxInstances` when zero | Positive snapshot count limit; budget disk space separately. |
 | `autoPauseRetentionSeconds` | `2592000` (30 days) when zero | Retention window in seconds for `autoPause` sandboxes after automatic hibernation/pause at lease expiry (`>= 0`). |
-| `maxConcurrentGuestRequests` | `64` when omitted or zero | One live Agent's shared authenticated node-to-guest HTTP request allowance across all sandboxes, local/remote forwarding, gateways and HTTP/2 requests. Negative values are invalid; any positive integer is accepted. Choose for actual node capacity, not business quotas. |
+| `maxConcurrentGuestRequests` | `64` when omitted or zero | Shared node-to-guest HTTP request allowance across all sandboxes, gateways and HTTP/2 streams. Each sandbox gets one eighth of the limit (rounded down, minimum `4`, maximum `16`, never above the node limit). The default allows `8` per sandbox. Negative values are invalid. |
 
 - **Guest ports**: Firecracker nodes reach `envd` and declared application ports through each sandbox's private network peer. New sandboxes need no host port reservations. Pre-upgrade reservations remain assigned until cleanup. Restore uses the captured guest port set (legacy captures remain `envd`-only; see [application HTTP](../guides/application-http.md) and [checkpoints](../guides/checkpoints.md)).
 - **Forwarding cap**: excess calls receive `503` before guest contact (no queueing or implicit replay); note that the guest application itself can return `503` after handling a request. Slots stay held until the upstream response body closes (including duplex streams); restarting the node resets the transient count without altering VM lifetimes ([forwarding budget](../guides/application-http.md#error-codes-forwarding-budget-and-stream-revocation)).
@@ -265,7 +265,7 @@ Enforces per-sandbox running CPU limits inside an operator-delegated cgroup-v2 w
 | `periodUS` | Period in microseconds (`1000..1000000`, no default). |
 | `weight` | Relative CPU share (`1..10000`); sets share only, not an absolute floor. |
 
-- **Immutable enrollment & same-boot recovery**: enroll only on a fresh or drained pool; policy and root identity are immutable once written. Automatic reopening works **only** across same-boot daemon restarts while the delegated root persists — host reboots or root recreation refuse startup (restore workloads on a fresh node from committed checkpoints instead of wiping state dirs).
+- **Enrollment & recovery**: enroll only on a fresh or drained pool. A fully drained node can reopen after a host reboot or cgroup recreation with the same authority and CPU policy. Any remaining reservation or CPU run requires the original boot and delegated root. Never wipe state directories to bypass this check.
 - **Release & helper delegation**: uncertain launches hold resources until the VMM exits and its cgroup is removed. `vmm-helper` places Firecracker VMMs into per-sandbox workload cgroups while keeping network helpers in the management cgroup.
 
 ### Optional `nodeResources.disk`

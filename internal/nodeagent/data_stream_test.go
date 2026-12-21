@@ -348,6 +348,8 @@ func TestLocalDataStreamRevocationBodyCloseRaceInterruptsOriginalWrite(t *testin
 	defer guest.Close()
 	const streamCount = 64
 	h, instance, _ := newBudgetAgent(t, guest.URL, 2*streamCount, false)
+	// Keep the revocation race at 64 streams on a single grant.
+	h.agent.guestTransport.perSandbox = streamCount
 	watchdog, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	type cleanupResult struct {
