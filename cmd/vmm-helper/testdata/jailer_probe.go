@@ -44,13 +44,39 @@ func main() {
 	checkFile("/jail-root", "jail-root")
 	checkFile("/out/output", "output")
 	checkFile("/rootfs.ext4", "disk")
-	checkFile("/kernel", "kernel")
 	var state, mem string
 	airGapped := strings.HasPrefix(mode, "airgap")
-	if mode != "cold" && !airGapped {
+	if strings.HasPrefix(mode, "cold") || airGapped {
+		checkFile("/kernel", "kernel")
+		if _, err := os.Stat("/restore"); !os.IsNotExist(err) {
+			log.Fatalf("unexpected cold boot restore directory: %v", err)
+		}
+	} else {
+		checkFile("/kernel", "")
 		state = "state"
 	}
-	if mode == "file" || mode == "volumes" {
+	for _, path := range []string{"/dev/kvm", "/dev/null", "/dev/urandom", "/dev/net/tun"} {
+		if airGapped && path == "/dev/net/tun" {
+			continue
+		}
+		f, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			log.Fatal(err)
+		}
+		info, err := f.Stat()
+		f.Close()
+		if err != nil || info.Mode()&os.ModeCharDevice == 0 {
+			log.Fatalf("%s is not a character device: %v", path, err)
+		}
+	}
+	if strings.Contains(mode, "-dev") {
+		var fs unix.Statfs_t
+		const want = unix.ST_RDONLY | unix.ST_NOSUID
+		if err := unix.Statfs("/dev", &fs); err != nil || fs.Flags&(want|unix.ST_NODEV) != want {
+			log.Fatalf("unexpected /dev flags %#x: %v", fs.Flags, err)
+		}
+	}
+	if strings.HasPrefix(mode, "file") || mode == "volumes" {
 		mem = "memory"
 	}
 	attached := make([]byte, 512)

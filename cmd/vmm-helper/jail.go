@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"runtime"
 	"syscall"
@@ -27,6 +28,7 @@ type jailSpec struct {
 	ReadOnlyDrives                                              [firecracker.MaxReadOnlyDrives]int `json:",omitzero"`
 	Vsock                                                       bool                               `json:",omitempty"`
 	AirGapped                                                   bool                               `json:",omitempty"`
+	DevDir                                                      bool                               `json:",omitempty"` // Devices[0] is the entire private tree.
 }
 
 func fdPath(fd int) string { return fmt.Sprintf("/proc/self/fd/%d", fd) }
@@ -89,24 +91,77 @@ func (s jailSpec) cloneFlags() uintptr {
 	return flags
 }
 
-func (s jailSpec) validateNetwork() error {
-	if s.AirGapped {
-		if !s.Vsock || s.Devices[1] != 0 {
-			return errors.New("invalid air-gapped jail network descriptors")
+// Both the JSON child and the VMMJ encoder enforce the same fd contract.
+func (s jailSpec) validateDescriptors() error {
+	valid := func(fd int) bool { return fd >= 4 && fd <= math.MaxInt32 }
+	if !valid(s.Root) || !valid(s.Out) || !valid(s.Binary) || !valid(s.Disk) {
+		return errors.New("invalid inherited jail fd")
+	}
+	if !valid(s.Kernel) && (s.State == 0 || s.Kernel != 0) {
+		return errors.New("invalid inherited kernel fd")
+	}
+	if s.State == 0 {
+		if s.Backend != 0 || s.UFFD {
+			return errors.New("invalid cold boot descriptors")
 		}
-		if s.NetNS == -1 {
-			return nil
+	} else if !valid(s.State) || !valid(s.Backend) {
+		return errors.New("invalid jail restore descriptors")
+	}
+	if s.AirGapped && (!s.Vsock || s.Devices[1] != 0) {
+		return errors.New("invalid air-gapped jail network descriptors")
+	}
+	if !valid(s.NetNS) && !(s.AirGapped && s.NetNS == -1) {
+		return errors.New("invalid inherited network namespace fd")
+	}
+	for i, fd := range s.Devices {
+		if s.DevDir && i != 0 || s.AirGapped && i == 1 {
+			if fd != 0 {
+				return errors.New("unexpected inherited device fd")
+			}
+		} else if !valid(fd) {
+			return errors.New("invalid inherited device fd")
 		}
 	}
-	if s.NetNS < 4 {
-		return errors.New("invalid inherited network namespace fd")
+	return nil
+}
+
+func (s jailSpec) mountDevices(root *os.File) error {
+	if err := unix.Mkdirat(int(root.Fd()), "dev", 0755); err != nil {
+		return err
+	}
+	if s.DevDir {
+		if s.AirGapped {
+			// Reject a swapped template, even if the header omits the TUN fd.
+			var st unix.Stat_t
+			if unix.Fstatat(s.Devices[0], "net", &st, unix.AT_SYMLINK_NOFOLLOW) != unix.ENOENT {
+				return errors.New("unexpected network devices in air-gapped jail")
+			}
+		}
+		target, err := beneath(root, "dev", unix.O_PATH|unix.O_DIRECTORY, 0)
+		if err != nil {
+			return err
+		}
+		defer target.Close()
+		return attachMount(s.Devices[0], int(target.Fd()))
+	}
+	if !s.AirGapped {
+		if err := unix.Mkdirat(int(root.Fd()), "dev/net", 0755); err != nil {
+			return err
+		}
+	}
+	for i, path := range jailDevices {
+		if s.Devices[i] != 0 {
+			if err := mountJailFile(root, s.Devices[i], path[1:]); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
 
 func enterJail(s jailSpec) error {
 	runtime.LockOSThread()
-	if err := s.validateNetwork(); err != nil {
+	if err := s.validateDescriptors(); err != nil {
 		return err
 	}
 	if s.NetNS != -1 {
@@ -145,11 +200,14 @@ func enterJail(s jailSpec) error {
 	}
 	defer root.Close()
 	rootFD := int(root.Fd())
+	if err := s.mountDevices(root); err != nil {
+		return err
+	}
 	for _, d := range []struct {
 		name string
 		mode uint32
 		uid  int
-	}{{"dev", 0755, 0}, {"restore", 0755, 0}, {"run", 0711, s.UID}, {"proc", 0555, 0}} {
+	}{{"run", 0711, s.UID}, {"proc", 0555, 0}} {
 		if err = unix.Mkdirat(rootFD, d.name, d.mode); err != nil {
 			return err
 		}
@@ -165,26 +223,16 @@ func enterJail(s jailSpec) error {
 			return e
 		}
 	}
-	if !s.AirGapped {
-		if err := unix.Mkdirat(rootFD, "dev/net", 0755); err != nil {
+	if err := mountJailFile(root, s.Binary, "firecracker"); err != nil {
+		return err
+	}
+	if s.State == 0 {
+		if err := mountJailFile(root, s.Kernel, "kernel"); err != nil {
 			return err
 		}
 	}
-	for i, path := range jailDevices {
-		if s.AirGapped && path == "/dev/net/tun" {
-			continue
-		}
-		if err := mountJailFile(root, s.Devices[i], path[1:]); err != nil {
-			return err
-		}
-	}
-	for _, e := range []struct {
-		source int
-		name   string
-	}{{s.Binary, "firecracker"}, {s.Kernel, "kernel"}, {s.Disk, "rootfs.ext4"}} {
-		if err := mountJailFile(root, e.source, e.name); err != nil {
-			return err
-		}
+	if err := mountJailFile(root, s.Disk, "rootfs.ext4"); err != nil {
+		return err
 	}
 	if s.Placeholders[0] != 0 {
 		for _, dir := range []string{"volumes", "attachments"} {
@@ -236,6 +284,9 @@ func enterJail(s jailSpec) error {
 		return fmt.Errorf("attach out: %w", err)
 	}
 	if s.State != 0 {
+		if err := unix.Mkdirat(rootFD, "restore", 0755); err != nil {
+			return err
+		}
 		if err := s.mountRestore(root); err != nil {
 			return err
 		}

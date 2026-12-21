@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
 func TestFCStepRewindPreservesIdentityAndEarlierDirtyPages(t *testing.T) {
@@ -111,6 +112,233 @@ func TestFCStepRewindRefusesInvalidCaptureBeforeRemoval(t *testing.T) {
 			t.Fatalf("invalid restore affected original run: %v", err)
 		}
 	}
+}
+
+type fcRewindDriver struct {
+	*fcCycleDriver
+	stopped, removed int
+	network          fcNetwork
+	stopErr          error
+	afterStop        func()
+}
+
+func (d *fcRewindDriver) StopForRewind(ctx context.Context, id string, slot int) error {
+	d.stopped = slot
+	if d.stopErr != nil {
+		return d.stopErr
+	}
+	if err := d.Kill(ctx, id); err != nil {
+		return err
+	}
+	if d.afterStop != nil {
+		d.afterStop()
+	}
+	return nil
+}
+
+func (d *fcRewindDriver) KillSlot(ctx context.Context, id string, slot int) error {
+	d.removed = slot
+	return d.Kill(ctx, id)
+}
+
+func (d *fcRewindDriver) Restore(ctx context.Context, id string, s fcSnapshot, disk string, n fcNetwork, p RuntimeCPUPlacement) (fcRun, error) {
+	d.network = n
+	return d.fcCycleDriver.Restore(ctx, id, s, disk, n, p)
+}
+
+// Count actual helper mutations rather than inferring reuse from an equal
+// final slot: a fresh vsock allocation would often choose the same index.
+func (d *fcRewindDriver) checkNetworkCalls(t *testing.T, wantDown int) {
+	t.Helper()
+	calls, err := os.ReadFile(os.Getenv("N1_CALLS"))
+	fcMust(t, err)
+	if up, down := bytes.Count(calls, []byte("net-up\n")), bytes.Count(calls, []byte("net-down\n")); up != 0 || down != wantDown {
+		t.Fatalf("net-up=%d net-down=%d, want 0/%d: %s", up, down, wantDown, calls)
+	}
+}
+
+func fcRewindFixture(t *testing.T, vsock bool) (*Firecracker, *fcRewindDriver, core.Instance, core.Snapshot, fcNetwork) {
+	t.Helper()
+	f, cycle, i := fcCycleFixture(t)
+	if vsock {
+		fcMust(t, f.Remove(t.Context(), i))
+		f.validatedTemplate.Vsock = true
+		f.jailStateDir = t.TempDir()
+		f.maxSlots = 11
+		_, err := f.Provision(t.Context(), i, core.Storage{})
+		fcMust(t, err)
+	}
+	n, err := f.readNetwork(i.ID)
+	fcMust(t, err)
+	if n.Vsock != vsock {
+		t.Fatalf("wrong starting transport: %+v", n)
+	}
+	snap := fcCycleSnapshot(i, "step")
+	cycle.setPage(1, 0x35)
+	_, _, err = f.CaptureStepInPlace(t.Context(), i, snap.ID)
+	fcMust(t, err)
+	d := &fcRewindDriver{fcCycleDriver: cycle}
+	f.driver = d
+	fcMust(t, os.Truncate(os.Getenv("N1_CALLS"), 0))
+	return f, d, i, snap, n
+}
+
+func TestFCStepRewindKeepsNetworkCustody(t *testing.T) {
+	for _, transport := range []string{"network", "vsock"} {
+		t.Run(transport, func(t *testing.T) {
+			f, d, i, snap, n := fcRewindFixture(t, transport == "vsock")
+			oldRun := d.run
+			peer, err := f.DirectPeerAddr(i.ID)
+			fcMust(t, err)
+			record, err := os.Stat(f.netPath(i.ID))
+			fcMust(t, err)
+			oldMux, err := f.VsockTransport(i.ID)
+			fcMust(t, err)
+			f.auditDetach = func(int, string) { t.Fatal("detached retained audit reader") }
+			d.afterStop = func() {
+				if f.netUsed[n.Index] != i.ID || f.netByID[i.ID] != n.Index {
+					t.Fatal("slot released between VMM runs")
+				}
+			}
+			for step := range 2 {
+				d.setPage(1, 0xff)
+				fcMust(t, f.RestoreStepInPlace(t.Context(), i, core.Storage{}, snap))
+				if d.run == oldRun || d.process == nil || d.stopped != n.Index || d.removed != 0 || d.network != n || !d.input.Rewind {
+					t.Fatalf("replacement lost slot custody: stop=%d remove=%d network=%+v run=%+v", d.stopped, d.removed, d.network, d.run)
+				}
+				if got, err := os.Stat(f.netPath(i.ID)); err != nil || !os.SameFile(record, got) {
+					t.Fatalf("rewind replaced network record: %v", err)
+				}
+				if got, err := f.DirectPeerAddr(i.ID); err != nil || got != peer || f.netUsed[n.Index] != i.ID || f.netByID[i.ID] != n.Index {
+					t.Fatalf("slot or peer changed: %s -> %s, %v", peer, got, err)
+				}
+				if f.usesVsock(i.ID) != n.Vsock || (d.input.Vsock != nil) != n.Vsock {
+					t.Fatalf("transport changed: %+v", d.input)
+				}
+				if n.Vsock {
+					next, err := f.VsockTransport(i.ID)
+					fcMust(t, err)
+					if next == nil || next == oldMux || d.input.Vsock.GuestCID != firecracker.VsockMinGuestCID {
+						t.Fatal("vsock did not replace the old mux on the original slot")
+					}
+					oldMux = next
+				}
+				d.checkNetworkCalls(t, 0)
+				run, err := f.fcSuspensionRun(i)
+				fcMust(t, err)
+				witness, err := f.w.readSuspension(i)
+				fcMust(t, err)
+				if witness == nil || witness.Phase != "running" || witness.Run != run || run.PID != uint32(d.run.PID) || run.StartTicks != d.run.StartTicks {
+					t.Fatalf("replacement ledger/witness mismatch: %+v %+v", run, witness)
+				}
+				if d.ram[fcSparsePageSize] != 0x35 || step == 1 && d.ram[3*fcSparsePageSize] != 0x49 {
+					t.Fatal("rewind lost changes from an earlier dirty epoch")
+				}
+				if step == 0 {
+					oldRun = d.run
+					d.setPage(3, 0x49)
+					snap = fcCycleSnapshot(i, "next-step")
+					_, _, err = f.CaptureStepInPlace(t.Context(), i, snap.ID)
+					fcMust(t, err)
+				}
+			}
+			meta, err := readFCHibernation(filepath.Join(f.Config().Home, "snapshots", snap.ID))
+			fcMust(t, err)
+			wantBytes := SandboxDiskDemand(i.DiskSizeMB) + meta.MemLogicalBytes + meta.StateLogicalBytes + meta.MemPayload.CompressedBytes
+			if st := f.w.resources.Status(); st.ClaimedCPU != 0 || st.CommittedMemoryBytes != int64(i.MemoryMB)<<20 || st.CommittedDiskBytes != wantBytes || st.CommittedDiskInodes != f.w.resources.SandboxHostInodeDemand()+4 {
+				t.Fatalf("replacement resource accounting: %+v", st)
+			}
+			f.auditDetach = nil
+			fcMust(t, f.Remove(t.Context(), i))
+		})
+	}
+}
+
+func TestFCStepRewindRollsBackRetainedSlot(t *testing.T) {
+	for _, failure := range []string{"teardown", "cancel-before-claim", "restore", "restore-vsock"} {
+		t.Run(failure, func(t *testing.T) {
+			f, d, i, snap, n := fcRewindFixture(t, failure == "restore-vsock")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			want := errors.New("injected rewind failure")
+			switch failure {
+			case "teardown":
+				d.stopErr = want
+			case "cancel-before-claim":
+				d.afterStop = cancel
+				want = context.Canceled
+			default:
+				d.restoreErr = want
+			}
+			err := f.RestoreStepInPlace(ctx, i, core.Storage{}, snap)
+			var startup *StartupError
+			if !errors.Is(err, want) || !errors.As(err, &startup) || !startup.CleanupComplete() || d.removed != n.Index {
+				t.Fatalf("rewind error=%v removed=%d", err, d.removed)
+			}
+			if n.Vsock {
+				d.checkNetworkCalls(t, 0) // No netns exists; root clean releases this slot.
+			} else {
+				d.checkNetworkCalls(t, 1)
+			}
+			fcMust(t, f.ProveInstanceAbsent(t.Context(), i.ID))
+			if f.netUsed[n.Index] != "" || f.netByID[i.ID] != 0 || f.usesVsock(i.ID) {
+				t.Fatal("rollback leaked the slot index or vsock reservation")
+			}
+			if st := f.w.resources.Status(); st.ClaimedCPU != 0 || st.CommittedMemoryBytes != 0 || st.CommittedDiskBytes != 0 || st.CommittedDiskInodes != 0 {
+				t.Fatalf("rollback leaked resident resources: %+v", st)
+			}
+		})
+	}
+}
+
+func TestFCStepRewindRetainsReplacementAfterLostThawAck(t *testing.T) {
+	f, d, i, snap, n := fcRewindFixture(t, false)
+	next := f.w.client.Transport
+	f.w.client.Transport = suspensionTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/unfreeze" {
+			return nil, errors.New("lost thaw acknowledgement")
+		}
+		return next.RoundTrip(r)
+	})
+	err := f.RestoreStepInPlace(t.Context(), i, core.Storage{}, snap)
+	var startup *StartupError
+	if !errors.As(err, &startup) || startup.CleanupComplete() || d.process == nil || d.removed != 0 {
+		t.Fatalf("lost custody after boot: %v", err)
+	}
+	d.checkNetworkCalls(t, 0)
+	got, err := f.readNetwork(i.ID)
+	fcMust(t, err)
+	if got != n || f.w.resources.Status().CommittedMemoryBytes == 0 {
+		t.Fatal("ack loss discarded live network or memory custody")
+	}
+	fcMust(t, f.Remove(t.Context(), i))
+}
+
+func TestFCStepRewindRefusesMissingOrMismatchedNetwork(t *testing.T) {
+	f, d, i, snap, n := fcRewindFixture(t, false)
+	before := d.run
+	for _, change := range []func(*fcNetwork){
+		func(n *fcNetwork) { n.Vsock = true },
+		func(n *fcNetwork) { n.Index++ },
+		func(n *fcNetwork) { n.Guest.PolicyDigest = strings.Repeat("0", 64) },
+		func(n *fcNetwork) { n.Receipt.PolicyDigest = strings.Repeat("0", 64) },
+		func(n *fcNetwork) { n.Namespace = "cgvm-99" },
+		nil,
+	} {
+		bad := n
+		if change == nil {
+			fcMust(t, os.Remove(f.netPath(i.ID)))
+		} else {
+			change(&bad)
+			fcMust(t, f.writeNetwork(i.ID, bad))
+		}
+		if err := f.RestoreStepInPlace(t.Context(), i, core.Storage{}, snap); err == nil || d.stopped != 0 || d.removed != 0 || d.run != before || d.process == nil {
+			t.Fatalf("bad network affected original run: %v", err)
+		}
+	}
+	d.checkNetworkCalls(t, 0)
+	fcMust(t, f.writeNetwork(i.ID, n))
+	fcMust(t, f.Remove(t.Context(), i))
 }
 
 type fcStepCaptureFailure struct {

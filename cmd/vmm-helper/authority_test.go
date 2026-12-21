@@ -201,6 +201,81 @@ func TestAirGappedHelperCustodyThroughKillAndClean(t *testing.T) {
 	}
 }
 
+func TestRewindRequiresDeadMatchingSlotAndPreservesRootCustody(t *testing.T) {
+	for _, mode := range []string{"network", "vsock"} {
+		t.Run(mode, func(t *testing.T) {
+			h, _ := slotNetworkFixture(t)
+			var err error
+			h.vms, err = os.Open(t.TempDir())
+			uffdMust(t, err)
+			h.home, err = os.Open(t.TempDir())
+			uffdMust(t, err)
+			id := "rewinding"
+			vm, err := h.newVM(id)
+			uffdMust(t, err)
+			vm.Close()
+			s := state{ID: id, Index: 1, AirGapped: mode == "vsock"}
+			if s.AirGapped {
+				s.SpawnConfiguration.Vsock = &firecracker.VsockConfig{GuestCID: 3, UDSPath: firecracker.JailVsockSock}
+				uffdMust(t, h.reserveSlot(s))
+			} else {
+				uffdMust(t, upSlot(h, id, slotPlan(t, h), io.Discard))
+				s, err = h.recordFor(id, 1)
+				uffdMust(t, err)
+			}
+			s.ExecutionStarted = true
+			s.VMM, _, err = firecracker.ProcessIdentity(os.Getpid())
+			uffdMust(t, err)
+			uffdMust(t, h.save(s))
+			rewind := spawnSpec{ID: id, Index: 1, AirGapped: s.AirGapped, Rewind: true, Snapshot: "step", Configuration: s.SpawnConfiguration}
+			unlock, err := h.lockSlot(1)
+			uffdMust(t, err)
+			defer unlock()
+			if err := h.spawn(h.gid, rewind, io.Discard); err == nil || !strings.Contains(err.Error(), "still live") {
+				t.Fatalf("live replacement was not fenced: %v", err)
+			}
+			if err := h.removeDeadJail(s); err == nil {
+				t.Fatal("removed live jail")
+			}
+			// A stale start time proves the original run ended, without
+			// signaling any process or depending on PID allocation.
+			s.VMM.StartTicks++
+			uffdMust(t, h.save(s))
+			for _, change := range []func(*spawnSpec){
+				func(r *spawnSpec) { r.ID = "foreign" },
+				func(r *spawnSpec) { r.Snapshot = "" },
+				func(r *spawnSpec) { r.Index = 0 },
+				func(r *spawnSpec) { r.AirGapped = !r.AirGapped },
+			} {
+				bad := rewind
+				change(&bad)
+				if err := h.spawn(h.gid, bad, io.Discard); err == nil || errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("wrong replacement reached input lookup: %+v: %v", bad, err)
+				}
+			}
+			// A matching request reaches the intentionally absent node disk.
+			if err := h.spawn(h.gid, rewind, io.Discard); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("matching replacement rejected before input lookup: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(h.vms.Name(), id)); err != nil {
+				t.Fatal("preflight removed the original jail:", err)
+			}
+			uffdMust(t, h.removeDeadJail(s))
+			vm, err = h.newVM(id)
+			uffdMust(t, err)
+			vm.Close()
+			owned, err := h.recordFor(id, 1)
+			uffdMust(t, err)
+			if owned.VMM != s.VMM || owned.AirGapped != s.AirGapped || owned.Receipt != s.Receipt {
+				t.Fatalf("dead jail cleanup changed custody: %+v", owned)
+			}
+			if err := h.reserveSlot(state{ID: "foreign", Index: 1}); err == nil {
+				t.Fatal("replacement opened a slot reassignment window")
+			}
+		})
+	}
+}
+
 func TestHelperRejectsForeignSudoUID(t *testing.T) {
 	t.Setenv("SUDO_UID", "1005")
 	t.Setenv("SUDO_GID", "1004")

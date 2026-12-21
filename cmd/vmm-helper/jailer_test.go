@@ -206,6 +206,119 @@ int main(void) {
 	}
 }
 
+func TestThinJailDescriptors(t *testing.T) {
+	decoder := compileJailer(t, `
+#define main jailer_main
+#include "main.c"
+#undef main
+int main(void) {
+    struct jail_spec s = {0};
+    read_spec(&s);
+    printf("%d %d %d %d %d %d %d %d", s.state, s.kernel, s.dev_dir, s.air_gapped,
+           s.devices[0], s.devices[1], s.devices[2], s.devices[3]);
+    return 0;
+}`)
+	decode := func(data []byte) (string, error) {
+		cmd := exec.Command(decoder)
+		cmd.ExtraFiles = []*os.File{jailerRequest(t, data)}
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	for _, restore := range []bool{false, true} {
+		for _, airGap := range []bool{false, true} {
+			for _, tree := range []bool{false, true} {
+				s := testJailSpec()
+				if restore {
+					s.Kernel = 0
+				} else {
+					s.State, s.Backend, s.UFFD = 0, 0, false
+				}
+				if airGap {
+					s.Vsock, s.AirGapped, s.Devices[1], s.NetNS = true, true, 0, -1
+				}
+				if tree {
+					s.DevDir, s.Devices = true, [4]int{10}
+				}
+				raw, err := json.Marshal(s)
+				uffdMust(t, err)
+				var child jailSpec
+				uffdMust(t, json.Unmarshal(raw, &child))
+				uffdMust(t, child.validateDescriptors())
+				if child != s {
+					t.Fatalf("JSON changed jail spec: %+v", child)
+				}
+				data, err := encodeJailSpecBinary(s, false)
+				uffdMust(t, err)
+				want := fmt.Sprint(s.State, s.Kernel, btoi(tree), btoi(airGap), s.Devices[0], s.Devices[1], s.Devices[2], s.Devices[3])
+				if out, err := decode(data); err != nil || out != want {
+					t.Fatalf("native jail spec: %v: got %q, want %q", err, out, want)
+				}
+				reject := func(bad jailSpec, offset, fd int) {
+					t.Helper()
+					if bad.validateDescriptors() == nil {
+						t.Fatalf("Go jail accepted %+v", bad)
+					}
+					if _, err := encodeJailSpecBinary(bad, false); err == nil {
+						t.Fatalf("encoder accepted %+v", bad)
+					}
+					wire := bytes.Clone(data)
+					binary.BigEndian.PutUint32(wire[offset:], uint32(fd))
+					if out, err := decode(wire); err == nil || !strings.Contains(out, "vmm-jailer:") {
+						t.Fatalf("native jail accepted invalid fd %d at %d: %v %q", fd, offset, err, out)
+					}
+				}
+				for fd := range 4 {
+					if restore && fd == 0 {
+						continue
+					}
+					bad := s
+					bad.Kernel = fd
+					reject(bad, 32, fd)
+				}
+				bad := s
+				bad.Devices[0] = 0
+				reject(bad, 48, 0)
+				if tree {
+					for i := 1; i < 4; i++ {
+						bad := s
+						bad.Devices[i] = 12
+						reject(bad, 48+4*i, 12)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestAirGapRejectsNetworkedDevTree(t *testing.T) {
+	dev, err := os.Open(t.TempDir())
+	uffdMust(t, err)
+	defer dev.Close()
+	uffdMust(t, os.Mkdir(filepath.Join(dev.Name(), "net"), 0755))
+	uffdMust(t, os.WriteFile(filepath.Join(dev.Name(), "net/tun"), nil, 0600))
+	root, err := os.Open(t.TempDir())
+	uffdMust(t, err)
+	defer root.Close()
+	s := jailSpec{DevDir: true, AirGapped: true, Devices: [4]int{int(dev.Fd())}}
+	if err := s.mountDevices(root); err == nil || !strings.Contains(err.Error(), "unexpected network devices") {
+		t.Fatalf("Go jail did not reject a swapped dev tree: %v", err)
+	}
+	probe := compileJailer(t, `
+#define main jailer_main
+#include "main.c"
+#undef main
+int main(void) {
+    struct jail_spec s = {.air_gapped = 1, .dev_dir = 1, .devices = {3}};
+    jail_devices(AT_FDCWD, &s);
+    return 0;
+}`)
+	cmd := exec.Command(probe)
+	cmd.Dir, cmd.ExtraFiles = t.TempDir(), []*os.File{dev}
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "unexpected network devices") {
+		t.Fatalf("native jail did not reject a swapped dev tree: %v %s", err, out)
+	}
+}
+
 func TestJailSpecLegacyBinaryVolumes(t *testing.T) {
 	s := testJailSpec()
 	s.Placeholders[0], s.VolumeImages[0] = 16, 17
@@ -436,6 +549,98 @@ func TestJailerProcess(t *testing.T) {
 	})
 }
 
+func TestJailDevTemplateClonesAndFallback(t *testing.T) {
+	if !privateTestNetNS(t) {
+		return
+	}
+	uffdMust(t, unix.Mount("tmpfs", "/run", "tmpfs", unix.MS_NOSUID|unix.MS_NOEXEC, "size=1m"))
+	defer unix.Unmount("/run", unix.MNT_DETACH)
+	sources := [4]string{"/dev/null", "/dev/null", "/dev/null", "/dev/urandom"}
+	ns := jailNamespaces{dev: startDevTemplates(sources)}
+	defer ns.close()
+	native := compileJailer(t, `
+#define main jailer_main
+#include "main.c"
+#undef main
+int main(void) {
+    struct jail_spec s = {0};
+    read_spec(&s);
+    jail_devices(s.root, &s);
+    return 0;
+}`)
+	for _, mode := range []string{"tree", "fallback", "tree-native", "fallback-native"} {
+		for _, airGap := range []bool{true, false} {
+			tree := strings.HasPrefix(mode, "tree")
+			useNative := strings.HasSuffix(mode, "-native")
+			launcher := ns
+			if !tree {
+				launcher = jailNamespaces{}
+			}
+			dir, err := os.Open(t.TempDir())
+			uffdMust(t, err)
+			defer dir.Close()
+			var mounts []*os.File
+			s := testJailSpec()
+			s.AirGapped, s.Vsock, s.Devices, s.Kernel = airGap, airGap, [4]int{}, 0
+			uffdMust(t, launcher.stageDevices(&s, sources, func(m *os.File) int {
+				mounts = append(mounts, m)
+				if useNative {
+					return 4 + len(mounts) // Request and root occupy 3 and 4.
+				}
+				return int(m.Fd())
+			}))
+			want := 1
+			if !tree {
+				want = 4 - btoi(airGap)
+			}
+			if len(mounts) != want || s.DevDir != tree {
+				t.Fatalf("%s airgap=%t: got %d mounts, want %d", mode, airGap, len(mounts), want)
+			}
+			if useNative {
+				data, err := encodeJailSpecBinary(s, false)
+				uffdMust(t, err)
+				cmd := exec.Command(native)
+				cmd.ExtraFiles = append([]*os.File{jailerRequest(t, data), dir}, mounts...)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("native device mounts: %v: %s", err, out)
+				}
+			} else {
+				uffdMust(t, s.mountDevices(dir))
+			}
+			for _, m := range mounts {
+				uffdMust(t, m.Close())
+			}
+			for _, name := range jailDevices {
+				dev, err := beneath(dir, name[1:], unix.O_RDWR, 0)
+				if airGap && name == "/dev/net/tun" {
+					if !os.IsNotExist(err) {
+						t.Fatalf("air gap has tun: %v", err)
+					}
+					continue
+				}
+				uffdMust(t, err)
+				st, err := statFile(dev)
+				dev.Close()
+				if err != nil || st.Mode&unix.S_IFMT != unix.S_IFCHR {
+					t.Fatalf("unusable device %s: %v", name, err)
+				}
+			}
+			if tree {
+				if err := unix.Mkdirat(int(dir.Fd()), "dev/extra", 0755); err != unix.EROFS {
+					t.Fatalf("template is not read-only: %v", err)
+				}
+				uffdMust(t, unix.Unmount(filepath.Join(dir.Name(), "dev"), unix.MNT_DETACH))
+			} else {
+				for _, path := range jailDevices {
+					if !airGap || path != "/dev/net/tun" {
+						uffdMust(t, unix.Unmount(filepath.Join(dir.Name(), path), unix.MNT_DETACH))
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestJailerExecve(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("jailer mounts and credential drop require root")
@@ -453,7 +658,11 @@ func TestJailerExecve(t *testing.T) {
 		t.Fatalf("build execve probe: %v\n%s", err, out)
 	}
 
-	for _, mode := range []string{"cold", "file", "uffd", "volumes", "airgap", "airgap-shared", "airgap-go"} {
+	devices := [4]string{"/dev/null", "/dev/null", "/dev/null", "/dev/null"}
+	ns := jailNamespaces{dev: startDevTemplates(devices)}
+	defer ns.close()
+	for _, mode := range []string{"cold", "file", "file-go", "uffd", "volumes", "airgap", "airgap-shared", "airgap-go",
+		"cold-dev", "cold-dev-go", "file-dev", "file-dev-go", "airgap-dev", "airgap-dev-go"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := shortSocketDir(t)
 			airGapped := strings.HasPrefix(mode, "airgap")
@@ -490,13 +699,23 @@ func TestJailerExecve(t *testing.T) {
 			}
 			s.Root, s.Out = mount(s.RootPath, false), mount(out, false)
 			s.Disk = mount(marker("disk"), false)
-			s.Binary, s.Kernel = mount(probe, true), mount(marker("kernel"), true)
-			for i, path := range jailDevices {
-				if !airGapped || path != "/dev/net/tun" {
-					s.Devices[i] = mount("/dev/null", false)
-				}
+			s.Binary = mount(probe, true)
+			var launcher jailNamespaces
+			wantTree := strings.Contains(mode, "-dev")
+			if wantTree {
+				launcher = ns
 			}
-			if mode != "cold" && !airGapped {
+			uffdMust(t, launcher.stageDevices(&s, devices, func(m *os.File) int {
+				t.Cleanup(func() { m.Close() })
+				files = append(files, m)
+				return len(files) + 2
+			}))
+			if s.DevDir != wantTree {
+				t.Fatalf("consolidated dev mount = %t, want %t", s.DevDir, wantTree)
+			}
+			if strings.HasPrefix(mode, "cold") || airGapped {
+				s.Kernel = mount(marker("kernel"), true)
+			} else {
 				s.State = mount(marker("state"), true)
 				if s.UFFD {
 					path := filepath.Join(dir, "uffd.sock")
@@ -544,7 +763,7 @@ func TestJailerExecve(t *testing.T) {
 			selectedJailer := jailer
 			var data []byte
 			var err error
-			if mode == "airgap-go" {
+			if strings.HasSuffix(mode, "-go") {
 				selectedJailer = nil
 				data, err = json.Marshal(s)
 			} else {

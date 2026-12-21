@@ -5,8 +5,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
 // StepRewindEngine captures a running sandbox and restores it without forking
@@ -108,13 +110,53 @@ func (f *Firecracker) RestoreStepInPlace(ctx context.Context, i core.Instance, s
 	if d.SourceID != i.ID || d.TemplateID != i.TemplateID || !d.matchesDisk(i.DiskSizeMB) {
 		return errors.New("step snapshot does not belong to this sandbox and template")
 	}
-	if err := f.Remove(ctx, i); err != nil {
+	retained, err := f.rewindNetwork(ctx, i, d.Vsock)
+	if err != nil {
 		return err
 	}
 	// start persists a running witness after thaw. Populate its cycle and
 	// operation keys so a subsequent ordinary pause can read that witness.
 	key := "step:" + snap.ID
 	witness := &suspensionWitness{Version: 2, Identity: suspensionIdentity(i), Phase: "restore-intent", Cycle: 1, FreezeKey: key, OperationKey: key, SnapshotID: snap.ID}
-	_, err = f.start(ctx, i, s, &snap, witness)
+	_, err = f.startVM(ctx, i, s, &snap, witness, retained)
 	return err
+}
+
+func (f *Firecracker) rewindNetwork(ctx context.Context, i core.Instance, airGapped bool) (*fcNetwork, error) {
+	n, err := f.readNetwork(i.ID)
+	if errors.Is(err, os.ErrNotExist) {
+		// A retry after completed rollback has no slot left to inherit. A
+		// missing record alone never authorizes replacing a live sandbox.
+		if absent := f.ProveInstanceAbsent(ctx, i.ID); absent != nil {
+			return nil, errors.Join(err, absent)
+		}
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if n.Vsock != airGapped || f.maxSlots > 0 && n.Index > f.maxSlots {
+		return nil, errors.New("step snapshot network mode or slot mismatch")
+	}
+	if airGapped {
+		if !f.AirGappedEligible(i) || n.Namespace != "" || n.TapName != "" || n.GuestMAC != "" ||
+			n.Receipt != (firecracker.NetworkReceipt{}) || n.Guest != (firecracker.GuestNetwork{}) {
+			return nil, errors.New("invalid air-gapped rewind reservation")
+		}
+	} else if n.Namespace != "cgvm-"+strconv.Itoa(n.Index) || n.TapName != "tap0" || n.GuestMAC != "06:00:ac:1e:00:02" ||
+		n.Receipt.Validate() != nil || validateGuestNetworkInputs(i, n) != nil {
+		return nil, errors.New("invalid rewind network receipt")
+	}
+	f.netMu.Lock()
+	defer f.netMu.Unlock()
+	if slot := f.netByID[i.ID]; slot != 0 && slot != n.Index {
+		return nil, errors.New("rewind slot changed")
+	}
+	if owner := f.netUsed[n.Index]; owner != "" && owner != i.ID {
+		return nil, errors.New("rewind slot belongs to another sandbox")
+	}
+	if n.Vsock {
+		f.markVsockLocked(i.ID)
+	}
+	return &n, nil
 }

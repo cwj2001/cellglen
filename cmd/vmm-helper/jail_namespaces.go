@@ -16,11 +16,15 @@ import (
 type jailNamespaces struct {
 	emptyNet *os.File
 	launch   chan func()
+	dev      chan devClone
 }
 
 func (ns *jailNamespaces) close() {
 	if ns.launch != nil {
 		close(ns.launch)
+	}
+	if ns.dev != nil {
+		close(ns.dev)
 	}
 	if ns.emptyNet != nil {
 		ns.emptyNet.Close()
@@ -81,7 +85,160 @@ func (ns *jailNamespaces) init() error {
 			return err
 		}
 	}
+	ns.dev = startDevTemplates(jailDevices)
 	return nil
+}
+
+type devClone struct {
+	airGapped bool
+	reply     chan *os.File
+}
+
+// OPEN_TREE_CLONE requires the source mount to belong to the calling
+// thread's namespace. Keep the templates in one private launcher thread,
+// separate from cmd.Start so CLONE_NEWNS never copies either template.
+func startDevTemplates(sources [4]string) chan devClone {
+	ready := make(chan chan devClone)
+	go func() {
+		runtime.LockOSThread()
+		root, err := privateDevRoot()
+		if err != nil {
+			ready <- nil
+			return
+		}
+		defer root.Close()
+		networked := buildDevTemplate(root, "networked", false, sources)
+		isolated := buildDevTemplate(root, "isolated", true, sources)
+		if networked == nil && isolated == nil {
+			ready <- nil
+			return
+		}
+		if networked != nil {
+			defer networked.Close()
+		}
+		if isolated != nil {
+			defer isolated.Close()
+		}
+		// Read-only does not prevent O_RDWR on character devices. NODEV would.
+		attr := unix.MountAttr{Propagation: unix.MS_PRIVATE, Attr_set: unix.MOUNT_ATTR_RDONLY | unix.MOUNT_ATTR_NOSUID}
+		if unix.MountSetattr(int(root.Fd()), "", unix.AT_EMPTY_PATH|unix.AT_RECURSIVE, &attr) != nil {
+			ready <- nil
+			return
+		}
+		requests := make(chan devClone)
+		ready <- requests
+		for req := range requests {
+			dir := networked
+			if req.airGapped {
+				dir = isolated
+			}
+			var tree *os.File
+			if dir != nil {
+				fd, err := unix.OpenTree(int(dir.Fd()), "", unix.AT_EMPTY_PATH|unix.AT_RECURSIVE|unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC)
+				if err == nil {
+					tree = os.NewFile(uintptr(fd), "jail-dev")
+				}
+			}
+			req.reply <- tree
+		}
+	}()
+	return <-ready
+}
+
+// Cover only the private launcher's already hidden netns directory. No
+// template names or mounts are ever created on a host filesystem.
+func privateDevRoot() (*os.File, error) {
+	if err := prepareJailMounts(); err != nil {
+		return nil, err
+	}
+	target, err := openNetnsDir()
+	if err != nil {
+		return nil, err
+	}
+	defer target.Close()
+	fs, err := unix.Fsopen("tmpfs", unix.FSOPEN_CLOEXEC)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(fs)
+	if err := unix.FsconfigSetString(fs, "mode", "0700"); err != nil {
+		return nil, err
+	}
+	if err := unix.FsconfigCreate(fs); err != nil {
+		return nil, err
+	}
+	fd, err := unix.Fsmount(fs, unix.FSMOUNT_CLOEXEC, unix.MOUNT_ATTR_NOSUID|unix.MOUNT_ATTR_NOEXEC)
+	if err != nil {
+		return nil, err
+	}
+	if err := attachMount(fd, int(target.Fd())); err != nil {
+		unix.Close(fd)
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), "jail-dev-templates"), nil
+}
+
+func buildDevTemplate(root *os.File, name string, airGapped bool, sources [4]string) *os.File {
+	dir, err := mkdir(root, name, 0755, 0, 0)
+	if err != nil {
+		return nil
+	}
+	if !airGapped {
+		err = unix.Mkdirat(int(dir.Fd()), "net", 0755)
+	}
+	if err == nil {
+		err = cloneJailDevices(airGapped, sources, func(i int, mount *os.File) error {
+			defer mount.Close()
+			return mountJailFile(dir, int(mount.Fd()), jailDevices[i][len("/dev/"):])
+		})
+	}
+	if err != nil {
+		dir.Close()
+		return nil // Never publish an incomplete subtree.
+	}
+	return dir
+}
+
+func cloneJailDevices(airGapped bool, sources [4]string, take func(int, *os.File) error) error {
+	for i, path := range sources {
+		if airGapped && jailDevices[i] == "/dev/net/tun" {
+			continue
+		}
+		device, err := absolute(path, unix.O_PATH)
+		if err != nil {
+			return err
+		}
+		st, err := statFile(device)
+		if err != nil || st.Mode&unix.S_IFMT != unix.S_IFCHR {
+			device.Close()
+			return errors.New("invalid jail character device")
+		}
+		mount, err := cloneMount(device, false)
+		device.Close()
+		if err != nil {
+			return err
+		}
+		if err := take(i, mount); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (ns jailNamespaces) stageDevices(s *jailSpec, sources [4]string, inherit func(*os.File) int) error {
+	if ns.dev != nil {
+		reply := make(chan *os.File)
+		ns.dev <- devClone{s.AirGapped, reply}
+		if tree := <-reply; tree != nil {
+			s.DevDir, s.Devices[0] = true, inherit(tree)
+			return nil
+		}
+	}
+	// One-shot helper, unavailable template or unsupported recursive clone.
+	return cloneJailDevices(s.AirGapped, sources, func(i int, mount *os.File) error {
+		s.Devices[i] = inherit(mount)
+		return nil
+	})
 }
 
 // Linux copies even unbindable mounts on CLONE_NEWNS. Seed a private launch
