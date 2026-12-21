@@ -22,6 +22,7 @@ func (s *sandboxGateway) isDataRequest(r *http.Request) bool {
 func (s *sandboxGateway) initDataHandler() *datagateway.Handler {
 	h := datagateway.NewHandlerWithOptions(s.resolveDataTarget, datagateway.HandlerOptions{
 		SandboxDomain: s.cfg.SandboxDomain, PublicAppPorts: s.cfg.PublicAppPorts,
+		AllowedWebSocketOrigins: s.cfg.AllowedWebSocketOrigins,
 		MaxConcurrentTCPTunnels: s.cfg.MaxConcurrentTCPTunnels,
 	})
 	if s.dataHandler.CompareAndSwap(nil, &h) {

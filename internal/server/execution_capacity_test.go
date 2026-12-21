@@ -400,6 +400,36 @@ func TestCapacityRankingUsesAdvertisedStartupMemoryForecast(t *testing.T) {
 	}
 }
 
+func TestPlacementHintsCannotRenewDisk(t *testing.T) {
+	d, nodes := capacityTestRouter(t, 1)
+	n := nodes[0]
+	capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) {
+		v := info.Placement.Capacity.Values
+		*v.SampleAgeMillis = 5000
+		v.Disk = testPlacementDisk(4<<30, 4<<30, 256, 256, 1<<30)
+	})
+	expires := n.placement.resourceDeadline
+	h := nodeagent.PlacementCapacityHint{
+		ResourceEpoch: n.placement.epoch, ResourceSequence: n.placement.sequence, PolicyVersion: n.policyVersion,
+		CreateGateOpen: true, AvailableSlots: 1, AvailableCPUMilli: 1000, AvailableMemoryBytes: 128 << 20,
+	}
+	for range 2 {
+		h.ResourceSequence++
+		d.acceptPlacementHint(n, &h, time.Millisecond)
+	}
+	// An Info overtaken by the latest hint refreshes the envelope, not the disk sample.
+	capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) {
+		info.Placement.ResourceSequence = h.ResourceSequence - 1
+	})
+	r := capacityRequest{profile: d.defaultProfile, storage: placementStorage{Mode: "none"}}
+	if _, ok := d.rankCapacity(n, &r, expires.Add(-time.Nanosecond)); !ok {
+		t.Fatal("fresh disk sample was discarded")
+	}
+	if _, ok := d.rankCapacity(n, &r, expires); ok {
+		t.Fatal("volatile hints kept expired disk headroom selectable")
+	}
+}
+
 func TestCapacityObservationOrderingAgeAndHeartbeatInvalidation(t *testing.T) {
 	d, nodes := capacityTestRouter(t, 1)
 	n := nodes[0]

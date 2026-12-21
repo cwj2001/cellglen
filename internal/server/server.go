@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"regexp"
@@ -399,33 +400,42 @@ func (w keyedCreateWriter) WriteHeader(status int) {
 }
 
 func (s *sandboxGateway) createAPI() http.HandlerFunc {
-	next := s.withCreateIdempotency(s.create)
-	write := s.guardWrite(s.writeGuard, next)
-	g := s.cfg.WriteGuard
-	// Preserve explicitly fixed windows and static rate/burst policies. A DB
-	// latency controller, however, is not a VM startup concurrency estimate.
-	independent := s.cfg.MaxConcurrentCreates > 0 || g != nil && g.Mode == "aimd" && (g.MaxLimit == 0 || g.MinLimit != g.MaxLimit)
+	// Only the idempotency owner starts a sandbox. PostgreSQL claims and
+	// replays still need write admission, but never consume a create slot.
+	create := s.create
+	if s.cfg.MaxConcurrentCreates > 0 {
+		create = s.createGuard
+	}
+	write := s.guardWrite(s.writeGuard, s.withCreateIdempotency(create))
+	dbFree := write
+	// Keep static policies and explicitly fixed windows, not DB latency feedback.
+	if g := s.cfg.WriteGuard; g != nil && g.Mode == "aimd" && (g.MaxLimit == 0 || g.MinLimit != g.MaxLimit) {
+		dbFree = s.withCreateIdempotency(s.createGuard)
+	}
 	return s.api(s.measure(observability.OpCreate, func(w http.ResponseWriter, r *http.Request) {
-		_, keyed := r.Header["Idempotency-Key"]
-		if keyed {
+		if _, keyed := r.Header["Idempotency-Key"]; keyed {
 			w = keyedCreateWriter{w}
+			if s.idempotency.pg != nil {
+				write(w, r)
+				return
+			}
 		}
-		if !independent || keyed && s.idempotency.pg != nil {
-			write(w, r)
-			return
-		}
-		limit := s.cfg.MaxConcurrentCreates
-		if limit == 0 {
-			limit = s.router.createLimit()
-		}
-		active := s.creating.Add(1)
-		defer s.creating.Add(-1)
-		if active > int64(limit) {
-			s.rejectCapacity(w, "too many in-flight creation requests")
-			return
-		}
-		next(w, r)
+		dbFree(w, r)
 	}))
+}
+
+func (s *sandboxGateway) createGuard(w http.ResponseWriter, r *http.Request) {
+	limit := s.cfg.MaxConcurrentCreates
+	if limit == 0 {
+		limit = s.router.createLimit()
+	}
+	active := s.creating.Add(1)
+	defer s.creating.Add(-1)
+	if active > int64(limit) {
+		s.rejectCapacity(w, "too many in-flight creation requests")
+		return
+	}
+	s.create(w, r)
 }
 
 func (s *sandboxGateway) sandboxWriteAPI(op observability.Operation, next http.HandlerFunc) http.HandlerFunc {
@@ -451,7 +461,7 @@ func mapsValid(values map[string]string, env bool) bool {
 		return false
 	}
 	for key, value := range values {
-		if key == "" || key == guestproxy.TCPPortsMetadata || len(key) > 128 || len(value) > 4096 || strings.ContainsRune(value, 0) || (env && !environmentKey.MatchString(key)) {
+		if key == "" || key == guestproxy.TCPPortsMetadata || key == guestproxy.HTTPPortsMetadata || len(key) > 128 || len(value) > 4096 || strings.ContainsRune(value, 0) || (env && !environmentKey.MatchString(key)) {
 			return false
 		}
 	}
@@ -731,6 +741,8 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 	if request.HTTPPorts != nil {
 		if request.Metadata == nil {
 			request.Metadata = make(map[string]string, 1)
+		} else {
+			request.Metadata = maps.Clone(request.Metadata)
 		}
 		encoded, _ := json.Marshal(request.HTTPPorts)
 		request.Metadata[guestproxy.HTTPPortsMetadata] = string(encoded)

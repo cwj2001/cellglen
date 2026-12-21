@@ -410,6 +410,14 @@ func doE2BReq(t *testing.T, srv *httptest.Server, apiKey, method, path, body str
 	return resp, data
 }
 
+func TestCreateRejectsHTTPPortsMetadata(t *testing.T) {
+	srv, _, key := newE2BCompatServer(t)
+	resp, body := doE2BReq(t, srv, key, "POST", "/v2/sandboxes", `{"metadata":{"cellglen.httpPorts":"[8080]"}}`)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("direct HTTP port metadata: %d %s", resp.StatusCode, body)
+	}
+}
+
 func TestE2BCompatCoreRoutes(t *testing.T) {
 	srv, _, apiKey := newE2BCompatServer(t)
 

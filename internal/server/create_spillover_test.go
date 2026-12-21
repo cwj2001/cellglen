@@ -200,6 +200,70 @@ func TestCommandPlacementFeedbackReopensFreedSlot(t *testing.T) {
 	}
 }
 
+func TestPostgresCreateLimitAndReplay(t *testing.T) {
+	started, gate := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	defer release()
+	var calls atomic.Int32
+	f := newControllerHTTPFixtureConfigured(t, func(_ int, next http.Handler) http.Handler {
+		return interceptObserverOperation(next, "create", func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 2 {
+				close(started)
+				<-gate
+			}
+			next.ServeHTTP(w, r)
+		})
+	}, 1, 3, func(cfg *Config) {
+		cfg.MaxConcurrentCreates = 1
+		cfg.WriteGuard = &WriteGuardConfig{Mode: "aimd"}
+	})
+	post := func(key string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/sandboxes", strings.NewReader(`{"envVars":{"PRIVATE":"retained"}}`))
+		r.Header.Set("X-API-KEY", f.key)
+		if key != "" {
+			r.Header.Set("Idempotency-Key", key)
+		}
+		w := &createDeadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+		f.app.ServeHTTP(w, r)
+		return w.ResponseRecorder
+	}
+	first := requireKeyedCreate(t, post("completed"))
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- post("busy") }()
+	select {
+	case <-started:
+	case w := <-done:
+		t.Fatalf("second create did not reach node: %d %s", w.Code, w.Body)
+	}
+	if replay := requireKeyedCreate(t, post("completed")); replay != first {
+		t.Fatal("replay did not return the original sandbox")
+	}
+	for _, key := range []string{"new", ""} {
+		if w := post(key); w.Code != 503 || w.Header().Get("Retry-After") != "1" || !strings.Contains(w.Body.String(), "too many in-flight creation requests") {
+			t.Fatalf("key %q: %d %v %s", key, w.Code, w.Header(), w.Body)
+		}
+	}
+	release()
+	requireKeyedCreate(t, <-done)
+	requireKeyedCreate(t, post("new"))
+}
+
+func TestCreateLimitPreservesStaticWriteRate(t *testing.T) {
+	s, _ := keyedCreateServer(t)
+	s.cfg.MaxConcurrentCreates = 1
+	s.cfg.WriteGuard = &WriteGuardConfig{WritesPerSecond: 1, Burst: 1, Now: func() time.Time { return time.Unix(1, 0) }}
+	s.writeGuard = staticAdmission{newTestWriteGuard(t, *s.cfg.WriteGuard)}
+	srv := httptest.NewServer(s.routes())
+	defer srv.Close()
+	if resp, body := doE2BReq(t, srv, "test-key", "POST", "/sandboxes", `{}`); resp.StatusCode != 201 {
+		t.Fatalf("first create: %d %s", resp.StatusCode, body)
+	}
+	resp, body := doE2BReq(t, srv, "test-key", "POST", "/v2/sandboxes", `{}`)
+	if resp.StatusCode != 503 || resp.Header.Get("Retry-After") != "1" || !strings.Contains(string(body), `"reason":"rate"`) {
+		t.Fatalf("burst exhausted: %d %v %s", resp.StatusCode, resp.Header, body)
+	}
+}
+
 func TestCreateAdmissionSeparateFromAIMD(t *testing.T) {
 	for _, limit := range []int{0, 2} {
 		synctest.Test(t, func(t *testing.T) {

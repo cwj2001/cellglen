@@ -25,6 +25,7 @@ func TestHostRoutingGatewayConfig(t *testing.T) {
 	cfg, _, _ := gatewayConfig(t)
 	cfg.SandboxDomain = "Apps.Example"
 	cfg.PublicAppPorts = []int{8443, 8080}
+	cfg.AllowedWebSocketOrigins = []string{"http://localhost:3000", "https://client.example"}
 	normalized, err := NormalizeConfigFields(cfg)
 	if err != nil || normalized.SandboxDomain != "apps.example" || !slices.Equal(normalized.PublicAppPorts, []int{8080, 8443}) {
 		t.Fatalf("bad policy: %v %v", normalized.PublicAppPorts, err)
@@ -36,6 +37,13 @@ func TestHostRoutingGatewayConfig(t *testing.T) {
 		}
 	}
 	cfg.PublicAppPorts = nil
+	for _, origin := range []string{"", "*", "wss://app.example", "https://", "https://user@app.example", "http://app.example:65536", "https://app.example/", "https://app.example/path", "https://app.example?q", "https://app.example#fragment"} {
+		cfg.AllowedWebSocketOrigins = []string{"https://client.example", origin}
+		if _, err := NormalizeConfigFields(cfg); err == nil {
+			t.Errorf("accepted WebSocket origin %q", origin)
+		}
+	}
+	cfg.AllowedWebSocketOrigins = nil
 	cfg.SandboxDomain = "https://apps.example"
 	if _, err := NormalizeConfigFields(cfg); err == nil {
 		t.Fatal("accepted URL as domain")
@@ -78,6 +86,42 @@ func TestStandaloneHostHealthDispatch(t *testing.T) {
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("relay calls = %d", calls.Load())
+	}
+}
+
+func TestStandaloneWebSocketOrigins(t *testing.T) {
+	cfg, ca, nodeFiles := gatewayConfig(t)
+	const allowed = "https://client.example"
+	cfg.AllowedWebSocketOrigins = []string{allowed}
+	id, err := core.NewExecutionID(core.ExecutionRouteTag(cfg.Nodes[0].ID, cfg.Nodes[0].Incarnation, cfg.ClusterID), false)
+	must(t, err)
+	relay := httptest.NewUnstartedServer(websocket.Handler(func(ws *websocket.Conn) {
+		if got := ws.Request().Header.Get("Origin"); got != allowed {
+			t.Errorf("forwarded Origin = %q", got)
+		}
+	}))
+	relay.TLS, err = nodeagent.ServerTLS(nodeFiles)
+	must(t, err)
+	relay.TLS.ClientAuth = tls.RequireAndVerifyClientCert
+	relay.StartTLS()
+	defer relay.Close()
+	cfg.Nodes[0].URL = relay.URL
+	client, base := startGateway(t, cfg, ca)
+	cfg.AllowedWebSocketOrigins[0] = "https://other.example"
+	for origin, want := range map[string]int{allowed: 101, "https://other.example": 403, "http://client.example": 403} {
+		r := dataRequest(t, t.Context(), "GET", base+"/echo", id)
+		r.Header.Set("E2b-Sandbox-Port", "8080")
+		r.Header.Set("Connection", "Upgrade")
+		r.Header.Set("Upgrade", "websocket")
+		r.Header.Set("Sec-WebSocket-Version", "13")
+		r.Header.Set("Sec-WebSocket-Key", base64.StdEncoding.EncodeToString([]byte("the sample nonce")))
+		r.Header.Set("Origin", origin)
+		res, err := client.Do(r)
+		must(t, err)
+		res.Body.Close()
+		if res.StatusCode != want {
+			t.Errorf("Origin %q: got %d, want %d", origin, res.StatusCode, want)
+		}
 	}
 }
 

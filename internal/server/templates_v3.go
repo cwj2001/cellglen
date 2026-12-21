@@ -37,13 +37,15 @@ func (s *sandboxGateway) registerTemplateV3Routes(mux *http.ServeMux) {
 func decodeTemplateBuild(raw json.RawMessage) (templatebuild.BuildSpec, error) {
 	var spec templatebuild.BuildSpec
 	var name, from, image string
-	fields, err := createIntentObject(raw, "templateID", "alias", "name", "baseImage", "fromImage", "image", "dockerfile", "buildArgs", "cpuCount", "memoryMB", "diskSizeMB", "startCmd", "readyCmd", "withS3FS", "tags")
+	fields, err := createIntentObject(raw, "templateID", "alias", "name", "baseImage", "fromImage", "image", "dockerfile", "buildArgs",
+		"preset", "shmMiB", "chromiumFlags", "cpuCount", "memoryMB", "diskSizeMB", "startCmd", "readyCmd", "withS3FS", "tags")
 	if err != nil {
 		return spec, templatebuild.ErrInvalidSpec
 	}
 	for key, dst := range map[string]any{
 		"templateID": &spec.TemplateID, "alias": &spec.Alias, "name": &name,
 		"baseImage": &spec.BaseImage, "fromImage": &from, "image": &image, "dockerfile": &spec.Dockerfile,
+		"preset": &spec.Preset, "shmMiB": &spec.ShmMiB, "chromiumFlags": &spec.ChromiumFlags,
 		"cpuCount": &spec.CPUCount, "memoryMB": &spec.MemoryMB, "diskSizeMB": &spec.DiskSizeMB,
 		"startCmd": &spec.StartCmd, "readyCmd": &spec.ReadyCmd, "withS3FS": &spec.WithS3FS, "tags": &spec.Tags,
 	} {

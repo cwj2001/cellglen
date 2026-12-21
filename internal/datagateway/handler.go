@@ -12,6 +12,7 @@ import (
 	"net/http/httputil"
 	"net/textproto"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -94,16 +95,16 @@ func NewHandler(resolve Resolver) Handler { return NewHandlerWithOptions(resolve
 type HandlerOptions struct {
 	SandboxDomain           string
 	PublicAppPorts          []int
+	AllowedWebSocketOrigins []string `json:"allowedWebSocketOrigins,omitempty"`
 	MaxConcurrentTCPTunnels int
 }
 
 type Handler struct {
-	resolve        Resolver
-	sandboxDomain  string
-	publicAppPorts []int
-	tunnels        *guestproxy.TCPTunnelLimiter
-	tunnelCtx      context.Context
-	invalid        bool
+	resolve   Resolver
+	policy    guestproxy.InspectOptions
+	tunnels   *guestproxy.TCPTunnelLimiter
+	tunnelCtx context.Context
+	invalid   bool
 }
 
 // NewHandlerWithOptions snapshots the routing policy. Config loaders report
@@ -115,8 +116,15 @@ func NewHandlerWithOptions(resolve Resolver, opts HandlerOptions) Handler {
 	if limit == 0 {
 		limit = 64
 	}
-	return Handler{resolve: resolve, sandboxDomain: domain, publicAppPorts: ports,
-		tunnels: guestproxy.NewTCPTunnelLimiter(limit), invalid: domainErr != nil || portsErr != nil || limit < 0}
+	return Handler{
+		resolve: resolve,
+		policy: guestproxy.InspectOptions{
+			SandboxDomain: domain, PublicAppPorts: ports,
+			AllowedWebSocketOrigins: slices.Clone(opts.AllowedWebSocketOrigins),
+		},
+		tunnels: guestproxy.NewTCPTunnelLimiter(limit),
+		invalid: domainErr != nil || portsErr != nil || limit < 0 || ValidateWebSocketOrigins(opts.AllowedWebSocketOrigins) != nil,
+	}
 }
 
 func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -130,13 +138,9 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if tcp {
 		// Never parse pipelined tunnel bytes as another HTTP request on refusal.
 		w.Header().Set("Connection", "close")
-		validated, policyErr = guestproxy.InspectTCPTunnel(r, h.sandboxDomain)
-	} else if h.sandboxDomain == "" && len(h.publicAppPorts) == 0 {
-		validated, policyErr = guestproxy.InspectValidated(r, r.URL.EscapedPath())
+		validated, policyErr = guestproxy.InspectTCPTunnel(r, h.policy.SandboxDomain)
 	} else {
-		validated, policyErr = guestproxy.InspectValidatedWithOptions(r, r.URL.EscapedPath(), guestproxy.InspectOptions{
-			SandboxDomain: h.sandboxDomain, PublicAppPorts: h.publicAppPorts,
-		})
+		validated, policyErr = guestproxy.InspectValidatedWithOptions(r, r.URL.EscapedPath(), h.policy)
 	}
 	if policyErr != nil {
 		reject(w, policyErr.Status, policyErr.Message)

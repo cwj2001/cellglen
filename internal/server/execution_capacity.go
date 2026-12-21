@@ -19,6 +19,7 @@ type placementObservation struct {
 	epoch            string
 	sequence         uint64
 	resourceDeadline time.Time
+	diskDeadline     time.Time
 	envelopeDeadline time.Time
 }
 type placementStorage struct {
@@ -100,6 +101,7 @@ func (d *executionRouter) acceptPlacement(n *executionNode, info nodeagent.NodeI
 		remaining -= rtt
 	}
 	n.placement.resourceDeadline = finished.Add(remaining)
+	n.placement.diskDeadline = n.placement.resourceDeadline
 	if remaining > 0 {
 		n.clearCooldownOnCapacity()
 	}
@@ -307,6 +309,10 @@ func (d *executionRouter) capacityDemand(n *executionNode, r *capacityRequest, n
 		return selectionDemand{}, false
 	}
 	v := p.Capacity.Values
+	// Until a hint arrives, resourceDeadline already bounds the full sample.
+	if n.placement.hint.ResourceSequence != 0 && (v.Disk != nil || r.storage.Mode != "none") && !now.Before(n.placement.diskDeadline) {
+		return selectionDemand{}, false
+	}
 	cpu := int64(profile.CPUCount) * v.StartupCPUMilliPerVCPU
 	ram := worker.StartupMemoryDemand(int64(profile.MemoryMB)<<20, v.StartupMemoryPercent)
 	cpuAccepting := cpu <= availableCPU

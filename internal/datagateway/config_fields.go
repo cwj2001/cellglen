@@ -47,7 +47,21 @@ func normalizeGatewayConfig(cfg *Config) (nodeDirectory, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := ValidateWebSocketOrigins(cfg.AllowedWebSocketOrigins); err != nil {
+		return nil, err
+	}
 	return validateNodes(cfg.Nodes, nil, cfg.ClusterID, cfg.GatewayIdentity)
+}
+
+// ValidateWebSocketOrigins applies the ingress grammar to each explicit grant.
+// An absent Origin is valid on a request, never as an allowlist entry.
+func ValidateWebSocketOrigins(origins []string) error {
+	for _, origin := range origins {
+		if origin == "" || guestproxy.ValidateWebSocketOrigin(origin, []string{origin}, "") != nil {
+			return errors.New("allowedWebSocketOrigins must contain only bare HTTP or HTTPS origins")
+		}
+	}
+	return nil
 }
 
 func normalizeRegistryFields(cfg *Config) error {

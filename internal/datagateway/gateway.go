@@ -61,11 +61,12 @@ func New(cfg Config) (*Gateway, error) {
 	}
 	data := NewHandlerWithOptions(g.resolve, HandlerOptions{
 		SandboxDomain: cfg.SandboxDomain, PublicAppPorts: cfg.PublicAppPorts,
+		AllowedWebSocketOrigins: cfg.AllowedWebSocketOrigins,
 		MaxConcurrentTCPTunnels: cfg.MaxConcurrentTCPTunnels,
 	})
 	data.tunnelCtx, g.revokeTunnels = context.WithCancel(context.Background())
 	g.handler = observability.TraceparentMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if guestproxy.HasSelection(r) || guestproxy.HasHostSelection(r, data.sandboxDomain) || guestproxy.IsTCPTunnelUpgrade(r) {
+		if guestproxy.HasSelection(r) || guestproxy.HasHostSelection(r, data.policy.SandboxDomain) || guestproxy.IsTCPTunnelUpgrade(r) {
 			data.ServeHTTP(w, r)
 			return
 		}
