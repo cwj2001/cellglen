@@ -1210,9 +1210,14 @@ func (d *fcCycleDriver) snapshot(dir, kind string) error {
 
 func fcCycleFixture(t *testing.T) (*Firecracker, *fcCycleDriver, core.Instance) {
 	t.Helper()
+	return fcCycleFixtureWithRAM(t, 16*fcSparsePageSize)
+}
+
+func fcCycleFixtureWithRAM(t *testing.T, size int64) (*Firecracker, *fcCycleDriver, core.Instance) {
+	t.Helper()
 	c, m := fcTemplateFixture(t, 4)
 	makeExt4File(t, filepath.Join(c.TemplateDir, "rootfs.ext4"), 4<<20, 512)
-	fcSparseDisk(t, filepath.Join(c.TemplateDir, "snapshot.mem"), 16*fcSparsePageSize)
+	fcSparseDisk(t, filepath.Join(c.TemplateDir, "snapshot.mem"), size)
 	m, err := m.Measure(c.TemplateDir)
 	fcMust(t, err)
 	writeFCTemplateManifest(t, c.TemplateDir, m)

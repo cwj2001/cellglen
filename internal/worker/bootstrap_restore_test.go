@@ -1,13 +1,17 @@
 package worker
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -15,6 +19,167 @@ import (
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/envd"
 )
+
+func frozenRestoreGuest(t *testing.T, token string, fork bool) *handshakeGuest {
+	t.Helper()
+	g := newHandshakeGuest(t)
+	g.cfg.CgroupRoot = filepath.Join(g.cfg.NetworkRootDir, "cgroups")
+	g.cfg.RuntimeSync = func(timestamp int64, seed []byte, rotate bool) error {
+		frozen, err := os.ReadFile(filepath.Join(g.cfg.CgroupRoot, "user/cgroup.freeze"))
+		if err != nil || string(frozen) != "1" || timestamp <= 0 || len(seed) != 32 || rotate != fork {
+			return errors.New("unexpected restore runtime sync or premature thaw")
+		}
+		return nil
+	}
+	g.reset()
+	init := httptest.NewRequest("POST", "/init", strings.NewReader(`{"accessToken":"`+token+`"}`))
+	freeze := httptest.NewRequest("POST", "/freeze", nil)
+	freeze.Header.Set("X-Access-Token", token)
+	for _, r := range []*http.Request{init, freeze} {
+		rec := httptest.NewRecorder()
+		g.active.Load().Handler().ServeHTTP(rec, r)
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("snapshot %s: %d", r.URL.Path, rec.Code)
+		}
+	}
+	return g
+}
+
+func TestFCRestoreFrozenStorageAndVolumes(t *testing.T) {
+	oldToken := strings.Repeat("b", 64)
+	g := frozenRestoreGuest(t, oldToken, true)
+	root := g.cfg.NetworkRootDir
+	fcMust(t, os.WriteFile(filepath.Join(root, core.ReadinessPath), []byte(handshakeMarker), 0644))
+	var mu sync.Mutex
+	var calls []string
+	w, i := loopbackEnvd(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		frozen, err := os.ReadFile(filepath.Join(g.cfg.CgroupRoot, "user/cgroup.freeze"))
+		if err != nil || string(frozen) != "1" && string(frozen) != "0" {
+			t.Errorf("cannot observe guest freezer: %v", err)
+		}
+		token := oldToken
+		if string(frozen) == "0" {
+			token = handshakeToken
+		}
+		if r.Header.Get("X-Access-Token") != token {
+			t.Errorf("%s used wrong identity for freezer state %s", r.URL.Path, frozen)
+		}
+		path := r.URL.Path
+		if path == "/files" {
+			path = r.URL.Query().Get("path")
+		}
+		calls = append(calls, path+":"+string(frozen))
+		switch path {
+		case "/process.Process/Start":
+			// Only the privileged block mount and s3fs check are simulated.
+			var req envd.StartRequest
+			if _, err := io.CopyN(io.Discard, r.Body, 5); err != nil || json.NewDecoder(r.Body).Decode(&req) != nil ||
+				req.Tag == nil || *req.Tag != "_system" || req.Process == nil || len(req.Process.Args) != 3 {
+				t.Error("invalid frozen system command")
+				w.WriteHeader(400)
+				return
+			}
+			script := req.Process.Args[2]
+			if strings.Contains(script, "mount -- '/dev/vdb' '/workspace'") {
+				calls[len(calls)-1] = "mount:" + string(frozen)
+			} else if script == storageReady {
+				calls[len(calls)-1] = "storage:" + string(frozen)
+			}
+			resp := guestProcessResponse(0)
+			defer resp.Body.Close()
+			w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
+			_, _ = io.Copy(w, resp.Body)
+		case "/run/platform-storage/passwd":
+			_, _ = io.WriteString(w, "fixture:fixture\n")
+		case "/bootstrap/restore-v1":
+			g.active.Load().Handler().ServeHTTP(w, r)
+		default:
+			g.ServeHTTP(w, r)
+		}
+	}), nil)
+	i.Egress = guestCapture(t, false, false, 1)
+	i.StorageMode, i.StorageBindingID = "binding", "dataset"
+	storage := core.Storage{Endpoint: "https://storage.example", Bucket: "dataset", Region: "us-east-1", Addresses: []string{"192.0.2.10"},
+		CredentialsFile: filepath.Join(t.TempDir(), "credentials"), ReadinessSHA256: digestBytes([]byte(handshakeMarker))}
+	fcMust(t, os.WriteFile(storage.CredentialsFile, []byte(`{"accessKey":"fixture","secretKey":"fixture"}`), 0600))
+	f := handshakeEngine(t, w, i)
+	f.validatedTemplate.VolumeSlots = 1
+	f.SetGuestVolumeMounts(true)
+	ctx := WithVolumeDrives(t.Context(), []FCVolumeDrive{{VolumeID: "disk", HostPath: "/images/disk"}})
+	snap := core.Snapshot{ID: "captured", EngineRef: "platform-captured:capture", AccessToken: oldToken, Egress: i.Egress,
+		StorageMode: i.StorageMode, StorageBindingID: i.StorageBindingID, Endpoint: storage.Endpoint, Bucket: storage.Bucket}
+	result, err := f.Restore(ctx, i, storage, snap)
+	fcMust(t, err)
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"/health:1", "/bootstrap/network-v1:1", "mount:1", "/run/platform-storage/passwd:1", "storage:1",
+		core.ReadinessPath + ":1", "/bootstrap/restore-v1:1", core.ReadinessPath + ":0", "/health:0"}
+	if !slices.Equal(calls, want) || result.EnvdVersion != envd.DefaultVersion {
+		t.Fatalf("storage restore version=%q, requests=%v, want %v", result.EnvdVersion, calls, want)
+	}
+}
+
+type restoreStateDriver struct {
+	*fcCycleDriver
+	reported string
+}
+
+func (d *restoreStateDriver) State(context.Context, string) (string, error) {
+	return d.reported, nil
+}
+
+func TestFCRestoreContinuationThawBoundary(t *testing.T) {
+	for _, mode := range []string{"running", "paused", "uncertain-ack"} {
+		t.Run(mode, func(t *testing.T) {
+			f, cycle, i := fcCycleFixture(t)
+			g := frozenRestoreGuest(t, i.AccessToken, false)
+			var posts atomic.Int32
+			w, peer := loopbackEnvd(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/health":
+				case "/bootstrap/restore-v1":
+					posts.Add(1)
+					if mode == "uncertain-ack" {
+						w = handshakeWriter{w, func(h http.Header) { h.Add(restoreBootstrapHeader, "ambiguous") }}
+					}
+				default:
+					t.Errorf("unexpected continuation RPC: %s", r.URL.Path)
+				}
+				g.active.Load().Handler().ServeHTTP(w, r)
+			}), nil)
+			i.Ports = peer.Ports
+			snap, intent := fcHibernate(t, f, i, "suspended")
+			f.w.client = w.client
+			driver := &restoreStateDriver{fcCycleDriver: cycle, reported: "Running"}
+			if mode == "paused" {
+				driver.reported = "Paused"
+			}
+			f.driver = driver
+			err := f.RestoreSuspended(t.Context(), i, core.Storage{}, snap, intent)
+			record, readErr := f.w.readSuspension(i)
+			fcMust(t, readErr)
+			frozen := string(fcBytes(t, filepath.Join(g.cfg.CgroupRoot, "user/cgroup.freeze")))
+			if mode == "running" {
+				fcMust(t, err)
+				run, err := f.fcSuspensionRun(i)
+				fcMust(t, err)
+				if posts.Load() != 1 || frozen != "0" || record.Phase != "running" || record.Run != run {
+					t.Fatalf("continuation posts=%d frozen=%s witness=%+v", posts.Load(), frozen, record)
+				}
+				return
+			}
+			var startup *StartupError
+			if !errors.As(err, &startup) || startup.CleanupComplete() || cycle.process == nil || record.Phase != "restore-intent" {
+				t.Fatalf("unconfirmed thaw lost custody or advanced witness: err=%v witness=%+v", err, record)
+			}
+			if mode == "paused" && (posts.Load() != 0 || frozen != "1") || mode == "uncertain-ack" && (posts.Load() != 1 || frozen != "0") {
+				t.Fatalf("unexpected thaw boundary: posts=%d frozen=%s", posts.Load(), frozen)
+			}
+		})
+	}
+}
 
 func TestBootstrapRestoredGuestLiveEnvd(t *testing.T) {
 	for _, tc := range []struct {

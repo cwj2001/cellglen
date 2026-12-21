@@ -1376,8 +1376,8 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 	if err != nil {
 		return
 	}
-	// A successful boot can leave a live guest even when any subsequent
-	// bootstrap acknowledgement is lost. Retain native/resource custody.
+	// Retain native/resource custody before either restore-v1 or /unfreeze
+	// can resume work, even if the bootstrap acknowledgement is lost.
 	retain = true
 	uid, e := processUID(run.PID)
 	if e != nil {
@@ -1409,6 +1409,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 	}
 	nativeGuestNet := !airGapped && healthWait.guestNetworkCap == "native-v1"
 	mark("envd initialization")
+	var inlineVersion string
 	var initRes initFreshResult
 	if snap == nil {
 		var brokerInit BrokerInitData
@@ -1438,13 +1439,21 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		if err != nil {
 			return
 		}
+		if initRes.initReady {
+			inlineVersion = initRes.envdVersion
+		}
 	}
-	if !airGapped && (snap != nil || !nativeGuestNet || !initRes.guestNetworkApplied) {
+	// Mounts and storage refresh use the captured token while frozen. S3
+	// refresh can remount the dataset, so establish networking first.
+	mountVolumes := len(drives) > 0 && f.mountGuestVolumes
+	restoreV1 := snap != nil && healthWait.restoreBootstrapCap == "restore-v1"
+	inlineRestoreNet := restoreV1 && nativeGuestNet && !mountVolumes && i.StorageMode == "none"
+	if !airGapped && !inlineRestoreNet && (!nativeGuestNet || !initRes.guestNetworkApplied) {
 		if err = f.bootstrapGuestNetworkWith(ctx, sw, healthIdentity, n, snap != nil, nativeGuestNet); err != nil {
 			return
 		}
 	}
-	if len(drives) > 0 && f.mountGuestVolumes {
+	if mountVolumes {
 		if err = f.MountGuestVolumeDrives(ctx, healthIdentity, drives, cont != nil); err != nil {
 			return
 		}
@@ -1456,53 +1465,33 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 				return
 			}
 		}
-		if cont == nil {
-			if err = sw.expect(ctx, i, http.MethodPost, "/identity/rotate", snap.AccessToken, map[string]string{"accessToken": i.AccessToken}, 204); err != nil {
-				return
-			}
-			if err = sw.expect(ctx, i, http.MethodGet, "/files?path=%2Fetc%2Fhostname", snap.AccessToken, nil, 401); err != nil {
-				return
-			}
-			if err = sw.expect(ctx, i, http.MethodPost, "/identity/rotate", snap.AccessToken, map[string]string{"accessToken": snap.AccessToken}, 401); err != nil {
-				return
-			}
-		} else {
+		if cont != nil {
 			if err = f.fcVMState(ctx, i, "Running"); err != nil {
 				return
 			}
 		}
-		if err = sw.syncGuestRuntime(ctx, i, cont == nil); err != nil {
-			return
-		}
-		if err = f.syncRolloutEnvironment(ctx, sw, i); err != nil {
-			return
-		}
-		// Synchronize or purge the guest's ephemeral broker CA before unfreezing
-		// workload processes so restored sandboxes never inherit stale CA trust.
-		if i.Egress.HasBroker() {
-			if f.broker == nil {
-				err = errors.New("credential broker provider unavailable")
-				return
-			}
-			var brokerRestore BrokerInitData
-			brokerRestore, err = f.broker.BrokerRestoreFor(i.ID, i.Egress.CredentialRoutes)
+		// All frozen prerequisites are complete. Only an acknowledged inline
+		// thaw may replace the legacy sequence and its final readiness probes.
+		applied := false
+		if restoreV1 {
+			var version string
+			applied, version, err = f.bootstrapRestoredGuest(ctx, sw, i, n, *snap, cont, airGapped, inlineRestoreNet, true)
 			if err != nil {
 				return
 			}
-			if err = sw.syncBrokerCA(ctx, i, i.AccessToken, brokerRestore.CAPEM, brokerRestore.EnvVars); err != nil {
-				return
-			}
-		} else if cont == nil && (f.broker != nil || snap.Egress.HasBroker()) {
-			if err = sw.syncBrokerCA(ctx, i, i.AccessToken, "", nil); err != nil {
-				return
+			if applied && i.StorageMode == "none" {
+				inlineVersion = version
 			}
 		}
-		// Every restored guest may resume work even if the thaw ACK is lost.
-		// Beyond dispatch, retain execution and custody for reconciliation or
-		// an explicit delete, including ordinary new-identity Full restores.
-		retain = true
-		if err = sw.Unfreeze(ctx, i); err != nil {
-			return
+		if !applied {
+			if inlineRestoreNet {
+				if err = f.bootstrapGuestNetworkWith(ctx, sw, healthIdentity, n, true, true); err != nil {
+					return
+				}
+			}
+			if err = f.bootstrapRestoredGuestLegacy(ctx, sw, i, snap, cont == nil); err != nil {
+				return
+			}
 		}
 		if cont != nil {
 			run, e := f.fcSuspensionRun(i)
@@ -1522,17 +1511,16 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		}
 	}
 	mark("envd health")
-	inlineReady := snap == nil && initRes.initReady && initRes.envdVersion != ""
 	if i.StorageMode != "none" {
 		err = sw.readStorageMarker(ctx, i, s, i.AccessToken)
-	} else if !inlineReady {
+	} else if inlineVersion == "" {
 		err = sw.expect(ctx, i, http.MethodGet, "/files?path=%2Fetc%2Fhostname", i.AccessToken, nil, 200)
 	}
 	if err != nil {
 		return
 	}
-	if inlineReady {
-		result.EnvdVersion = initRes.envdVersion
+	if inlineVersion != "" {
+		result.EnvdVersion = inlineVersion
 	} else {
 		var health envdResponse
 		health, err = sw.expectResponse(ctx, i, http.MethodGet, "/health", i.AccessToken, nil, 204)
@@ -1667,8 +1655,9 @@ func (f *Firecracker) removeVM(ctx context.Context, i core.Instance, retained *f
 		return err
 	}
 	f.EvictVsock(i.ID)
-	if uffdErr := f.closeUFFD(i.ID); uffdErr != nil {
-		defer func() { err = errors.Join(err, uffdErr) }()
+	// Retire the stopped run's memory even when rewind keeps its slot.
+	if memErr := errors.Join(f.closeSharedMemfd(i.ID), f.closeUFFD(i.ID)); memErr != nil {
+		defer func() { err = errors.Join(err, memErr) }()
 	}
 	if err := os.RemoveAll(f.materializedSnapshotDir(i.ID)); err != nil {
 		return err
