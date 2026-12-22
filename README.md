@@ -1,76 +1,69 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/public/readme/hero-dark.svg">
-    <img src="docs/public/readme/hero-light.svg" width="100%" alt="CellGlen: Self-hosted E2B-compatible Firecracker sandboxes on Linux">
-  </picture>
-</p>
+# CellGlen
 
-<p align="center">
-  Firecracker microVM sandboxes on Linux hosts with <code>/dev/kvm</code>.<br>
-  Use the <code>cellglen</code> CLI, HTTP API, or official E2B JavaScript and Python SDKs (<code>2.55.0</code>).
-</p>
+Self-hosted sandboxes for AI coding agents and reinforcement learning, on Linux.
 
-<p align="center">
-  <a href="docs/getting-started/installation.md"><strong>Install</strong></a> &nbsp;·&nbsp;
-  <a href="docs/getting-started/quickstart.md"><strong>Quickstart</strong></a> &nbsp;·&nbsp;
-  <a href="docs/getting-started/cluster.md"><strong>Cluster setup</strong></a> &nbsp;·&nbsp;
-  <a href="docs/operations/benchmarks.md"><strong>Benchmarks</strong></a> &nbsp;·&nbsp;
-  <a href="docs/index.md"><strong>Documentation</strong></a> &nbsp;·&nbsp;
-  <a href="ROADMAP.md"><strong>Roadmap</strong></a>
-</p>
-
-**CellGlen `v0.6.1`** adds durable opt-in `202 Accepted` creates with wait-on-connect/exec, shared UFFD template hot sets, same-slot rewind that retains the network namespace, and single-RPC guest restore bootstrap.
-
-## Why CellGlen
-
-- **Self-hosted without Kubernetes:** Start on one Linux host with SQLite, or scale across KVM nodes with PostgreSQL (cold policy, node registry, and encrypted vault only—live sandbox state stays on execution nodes so database outages don't disrupt running VMs) and an optional standalone `data-gateway` that hot-refreshes from the PostgreSQL node registry without restarting.
-- **Default-deny egress, air-gapped `virtio-vsock` & host-side secrets:** Pure-deny sandboxes bypass Linux `netns`/`veth`/`tap`/`nf_tables` via Firecracker's jailed userspace `virtio-vsock` (`+50.9%` burst create throughput at `c=32`, `0` netns delta). Networked sandboxes enforce default-deny kernel `nftables` (native Netlink) with host-side [egress policy](docs/guides/egress.md) and [credential brokering](docs/guides/credentials.md) (`egressbroker` v2 streaming response/header secret redaction, envelope-sealed dynamic rules surviving `autoPause`, and 1-RPC `RemoteCredentialProvider` hooks).
-- **Persistent volumes, `<10 ms` checkpoints, rewind & RL tree-search:** Attach up to 8 writable `virtio-blk` workspace volumes (`/v2/volumes`, `discard: true`) and shared read-only base drives (`ro0`/`ro1`), run `<10 ms` in-guest `FICLONE` `/workspace/checkpoints`, rewind a live sandbox in place (`POST .../rewind`), or fan out `1..64` isolated RL branches via `POST /v2/sandboxes/{id}/checkpoints/step/fork` sharing an `S3-FIFO` chunk cache plus `POST /v2/sandboxes/batch` and deterministic rollouts.
-- **Auto-pause, chunked UFFD hibernation & live templates:** Enable `autoPause` for automatic hibernation on lease expiry with singleflight traffic wake-up and speculative `/prewarm`, `FCSDC1` zero-disk-write chunk-indexed UFFD paging, `virtio-balloon` + Linux PSI tiered demotion, `parZstd` incremental S3 checkpoints with HTTP Range GET restore, online OCI/Dockerfile template builds (`POST /v3/templates`), `getHost` subdomain + RFC 6455 WebSocket routing, signed URLs, and authenticated `tcpPorts` raw TCP tunnels.
-
-## Benchmark highlights
-
-On live KVM, **13/13** feature checks passed. Warm template creates measured P50 **115.9 ms**, and same-slot rewind retained the network namespace at P50 **196.9 ms**. On two nodes (48 vCPU total), synchronous `base-vsock` reached **93.08 creates/s** at `c=64`; both templates admitted every synchronous create through `c=256`. At `c=1000`, async accepted **990/1000** `base-vsock` and **992/1000** `base-v050` (`netns`) requests, with submit P99 **299 ms** and **235 ms**, respectively. Every accepted sandbox became ready in **15.98 s** and **22.77 s**, respectively, with no transport/timeout errors or orphan VMs. See the [v0.6.1 live KVM results](docs/operations/benchmarks.md#v061-live-kvm) for the full matrices and the single-node `netns` regressions at `c=64` and `c=128`.
-
-<details>
-<summary>Historical v0.1.0 benchmark baselines</summary>
-
-<p align="center">
-  <a href="docs/operations/benchmarks.md">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/public/readme/benchmarks-dark.svg">
-      <img src="docs/public/readme/benchmarks-light.svg" width="100%" alt="CellGlen v0.1.0 development benchmarks: 4,989 active microVMs with 32 MiB dirty RAM each on 104 vCPU 376 GiB bare metal, 206 ms sequential median template create with 28.1 creates/s at 64 concurrency, 2,592 ops/s direct exec peak across 500 VMs with zero errors up to 2,048 concurrency when maxConcurrentGuestRequests is 4096, and 461,892 creates over 24 hours with zero HTTP 500s plus 30.1 s 406-VM node-agent restart recovery">
-    </picture>
-  </a>
-</p>
-
-</details>
+- **Hardware isolation.** Each sandbox runs in its own Firecracker microVM with a separate Linux kernel, isolated by KVM.
+- **Fast starts and resets.** Start from a template and rewind to a checkpoint in under a second in [warm KVM measurements](docs/operations/benchmarks.md#v061-live-kvm). Attach persistent workspaces without restarting the VM.
+- **Keep your E2B SDK.** Point the official JavaScript or Python SDK at CellGlen. Run on one host with SQLite or scale with PostgreSQL—no Kubernetes, etcd, or containerd required at runtime.
 
 ## Quick start
 
-| Step | Guide |
-| --- | --- |
-| **1. Single-host install** | [Install v0.6.1 & bootstrap with `cellglen up`](docs/getting-started/installation.md) (Linux `/dev/kvm`) |
-| **2. First sandbox** | [Run your first sandbox](docs/getting-started/quickstart.md) — CLI · [Python](docs/examples/first-sandbox.py) · [Async](docs/examples/first-sandbox-async.py) · [JavaScript](docs/examples/first-sandbox.mjs) |
-| **3. Multi-node HA cluster** | [Deploy controllers, PostgreSQL, KVM nodes & data gateway](docs/getting-started/cluster.md) |
-| **4. Zero-trust egress** | [Run the isolation & credential-brokering demo](examples/zero-trust-demo/README.md) |
+[Install v0.7.0 and prepare a Linux KVM host](docs/getting-started/installation.md), then bootstrap the Python template using your dedicated non-root service account:
 
-## How it works
+```sh
+sudo cellglen up --user "$SERVICE_USER" --preset python
+```
 
-<p align="center">
-  <a href="docs/concepts/architecture.md">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/public/readme/architecture-dark.svg">
-      <img src="docs/public/readme/architecture-light.svg" width="100%" alt="CellGlen architecture: applications send management requests to apiUrl on the controller (backed by SQLite or PostgreSQL for policy and encrypted secrets vault only, with zero live sandbox rows) and sandbox I/O to sandboxUrl via the controller proxy or standalone data-gateway. Both paths reach the owning Linux KVM execution node, which runs jailed Firecracker microVMs through vmm-helper and enforces default-deny nftables egress and host-side HTTPS credential brokering.">
-    </picture>
-  </a>
-</p>
+With `e2b@2.55.0`, set your CellGlen URLs, raw API key, and deployment CA trust as described in the [SDK quickstart](docs/getting-started/quickstart.md#3-run-with-official-e2b-javascript-sdk-v2). Existing E2B sandbox calls stay the same:
 
-See [Architecture](docs/concepts/architecture.md) for single-host vs. cluster topologies, state ownership, and [project status and limits](docs/reference/limits.md).
+```js
+import { E2B } from 'e2b'
+
+const apiUrl = process.env.CELLGLEN_API_URL
+const apiKey = process.env.CELLGLEN_API_KEY
+if (!apiUrl || !apiKey) throw new Error('Set CELLGLEN_API_URL and CELLGLEN_API_KEY')
+
+const client = new E2B({
+  apiUrl,
+  sandboxUrl: process.env.CELLGLEN_SANDBOX_URL || apiUrl,
+  apiKey,
+  retries: 0,
+})
+const sandbox = await client.Sandbox.create('python', { retries: 0 })
+try {
+  process.stdout.write((await sandbox.commands.run('echo ready')).stdout)
+} finally {
+  await client.Sandbox.kill(sandbox.sandboxId)
+}
+```
+
+[CLI and Python examples](docs/getting-started/quickstart.md) · [Multi-node setup](docs/getting-started/cluster.md) · [SDK compatibility](docs/reference/compatibility.md)
+
+## Where CellGlen fits
+
+| Model | Architecture | Isolation boundary | Operational footprint | Native capabilities |
+| --- | --- | --- | --- | --- |
+| **CellGlen** | Managed Firecracker microVMs | KVM, separate guest kernel per sandbox | Linux KVM host and SQLite; PostgreSQL for a multi-node cluster | E2B-compatible sandbox API, checkpoint/rewind/fork, live volumes |
+| **Firecracker alone** | Virtual machine monitor with a local API | KVM, separate guest kernel per VM | Linux KVM host; you assemble guest images, lifecycle management, and placement | VM boot, virtio devices, VM snapshots |
+| **Plain Linux containers** | Namespaced processes with cgroup limits | Shared host kernel | Linux container runtime; orchestration is separate | Container images, process lifecycle, mounted storage |
+
+## What's new in v0.7.0
+
+- **Live workspace volumes:** Attach or detach persistent read-write or read-only volumes without restarting the sandbox.
+- **Opt-in shared directories:** Mount named host directories over `virtio-vsock` in multiple sandboxes, including guests with no NIC.
+- **Dynamic gateway access:** Update `HTTPPortPolicy` for running sandboxes on direct-peer nodes. TLS-capable TCP clients can connect using a short-lived SNI hostname, without a local forwarder.
+- **Firecracker `v1.19+` readiness:** `SharedMemfd` restore and diff capture are covered by tests. Live KVM verified legacy UFFD fallback on Firecracker `v1.17.0`; live `v1.19.x` qualification is still planned.
+
+The [v0.7.0 live KVM run](docs/operations/benchmarks.md#v070-live-kvm) passed **22/22** feature checks. Live read-write attach took **315.6 ms** and detach **337.4 ms**, with the same Firecracker process. Both templates completed **64/64** creates at `c=64` with no errors.
+
+## Choose a memory backend
+
+On Rocky Linux 9 / Linux `< 6.4`, use `file` for idle density (about **10 MiB/VM** of Firecracker PSS in the [500-VM measurement](docs/operations/benchmarks.md#v031-memory-baseline)). Choose `uffd` for create bursts, lazy diff-hibernation restores, or S3 range restore. Linux `>= 6.4` adds KSM `PR_SET_MEMORY_MERGE`; the jailer's setting persists across `execve` from Linux `6.7`. See [configuration and trade-offs](docs/reference/configuration.md#firecracker-memory-backend-selection).
 
 ## Documentation
 
-- **Reference:** [CLI reference](docs/reference/cli.md) · [HTTP API](docs/reference/api.md) · [SDK compatibility](docs/reference/compatibility.md) · [Project status & limits](docs/reference/limits.md)
+- **Design:** [Architecture](docs/concepts/architecture.md) · [Firecracker runtime internals](docs/architecture/firecracker-runtime.md)
+- **Reference:** [Documentation index](docs/index.md) · [CLI reference](docs/reference/cli.md) · [HTTP API](docs/reference/api.md) · [Project status & limits](docs/reference/limits.md)
 - **Operations:** [Security boundaries](docs/operations/security.md) · [Day-two operations](docs/operations/day-two.md) · [Backup & recovery](docs/operations/backup-and-recovery.md)
 - **Project:** [Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
 

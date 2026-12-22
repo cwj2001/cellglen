@@ -8,7 +8,7 @@ const path = (value) => withBase(value)
   <div class="cg-home">
     <div class="cg-status">
       <span class="cg-status-dot" aria-hidden="true"></span>
-      <p>v0.6.0 documentation · <a :href="path('/reference/limits')">Project status</a></p>
+      <p>v0.7.0 documentation · <a :href="path('/reference/limits')">Project status</a></p>
     </div>
 
     <section class="cg-hero" aria-labelledby="cg-title">
@@ -54,8 +54,8 @@ const path = (value) => withBase(value)
 
     <section class="cg-scope" aria-labelledby="cg-scope-title">
       <h2 id="cg-scope-title">Check what CellGlen supports</h2>
-      <p>Review shipped v0.6.0 capabilities, current constraints, and out-of-scope application-layer surfaces before deploying.</p>
-      <a :href="path('/reference/limits')">Review v0.6.0 scope and limits</a>
+      <p>Review shipped capabilities, current constraints, and what remains outside the sandbox runtime before deploying.</p>
+      <a :href="path('/reference/limits')">Review scope and limits</a>
     </section>
   </div>
 </template>

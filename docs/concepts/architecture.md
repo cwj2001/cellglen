@@ -80,7 +80,7 @@ Run daemons as the dedicated non-root service user. On KVM hosts, `cellglen-vmm-
 ## Feature boundaries
 
 - **Default-deny egress & host broker**: operators set a node ceiling and optional [credential brokering](../guides/credentials.md) (host-side key injection; captures can still hold secrets echoed by upstreams).
-- **Explicit non-goals in v0.3.0**: non-`autoPause` sandboxes are never woken by data traffic; writable remote volumes, general raw TCP forwarding, HTTP `CONNECT`, and tenant billing/IAM remain out of scope ([limits](../reference/limits.md)).
+- **Feature boundaries:** Data traffic wakes only `autoPause` sandboxes. [Live workspace volumes](../reference/api.md#live-workspace-volumes) require prepared template slots. [Raw TCP routing](../reference/api.md#raw-tcp-tunnels-tcpports) requires explicit sandbox port grants; HTTP `CONNECT` and tenant billing/IAM remain out of scope ([limits](../reference/limits.md)).
 
 ## SDK language support
 
@@ -93,5 +93,6 @@ The SDKs cover core lifecycle, commands, and guest files. Create intents and sha
 
 ## Next steps
 
+- [Firecracker runtime internals](../architecture/firecracker-runtime.md): restore paging, diff capture, vsock, and live volume isolation.
 - [Lifecycle and outcomes](lifecycle.md): timeouts, suspension, and recovery after a lost reply.
 - [Configuration walkthrough](../getting-started/configuration.md): addresses, credentials, and state directories.

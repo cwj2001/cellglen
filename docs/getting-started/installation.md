@@ -30,19 +30,21 @@ sudo dnf install -y ca-certificates curl e2fsprogs iproute jq nftables podman
 
 ## 1. Install the release archive
 
-Download, verify, preview, and install `v0.6.1` from a fresh directory:
+Download, verify, preview, and install `v0.7.0` from a fresh directory:
 
 ```sh
-RELEASE=https://github.com/cwj2001/cellglen/releases/download/v0.6.1
-curl -fsSLO "$RELEASE/cellglen-v0.6.1-linux-amd64.tar.gz" &&
+VERSION=v0.7.0
+RELEASE="https://github.com/cwj2001/cellglen/releases/download/$VERSION"
+PACKAGE="cellglen-$VERSION-linux-amd64"
+curl -fsSLO "$RELEASE/$PACKAGE.tar.gz" &&
 curl -fsSLO "$RELEASE/SHA256SUMS" &&
 sha256sum -c SHA256SUMS &&
-tar -xzf cellglen-v0.6.1-linux-amd64.tar.gz &&
-bash cellglen-v0.6.1-linux-amd64/scripts/install.sh --dry-run --prefix /usr/local &&
-sudo bash cellglen-v0.6.1-linux-amd64/scripts/install.sh --prefix /usr/local
+tar -xzf "$PACKAGE.tar.gz" &&
+bash "$PACKAGE/scripts/install.sh" --dry-run --prefix /usr/local &&
+sudo bash "$PACKAGE/scripts/install.sh" --prefix /usr/local
 ```
 
-- Installs `cellglen` and `vmm-helper` to `/usr/local/bin`, and the guest daemon (`envd`), licenses (`LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.txt`), and build assets to `/usr/local/share/cellglen`.
+- Installs `cellglen` and the root-owned `vmm-helper` and `vmm-jailer` to `/usr/local/bin`. It installs the guest daemon (`envd`), licenses (`LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.txt`), and build assets to `/usr/local/share/cellglen`.
 - Release binaries link at most against `GLIBC_2.34` (`vmm-helper` and `cellglen-envd` are static; verified in CI on Rocky Linux 9). On older `glibc`, use [Build from source](#build-from-source). Single-host prerequisite warnings from `install.sh` are advisory.
 
 <a id="guided-bootstrap"></a>
@@ -137,7 +139,7 @@ Requires `x86_64` Linux, **Go 1.26+**, and a C compiler (CGO-enabled SQLite). Ho
 <summary>Clone, build release archive, install, and inspect version metadata</summary>
 
 ```sh
-git clone --branch v0.6.1 --depth 1 https://github.com/cwj2001/cellglen.git &&
+git clone --branch v0.7.0 --depth 1 https://github.com/cwj2001/cellglen.git &&
 cd cellglen &&
 OUT_DIR="$(mktemp -d)" &&
 bash scripts/build-release.sh --version local --out-dir "$OUT_DIR/release" &&
