@@ -1,0 +1,460 @@
+//go:build linux
+
+package sharedfs
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"golang.org/x/sys/unix"
+)
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func wantErr(t *testing.T, got, want error) {
+	t.Helper()
+	if !errors.Is(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func manager(t *testing.T, exports ...ExportConfig) *Manager {
+	t.Helper()
+	m, err := NewManager(Config{Enabled: true, Exports: exports})
+	must(t, err)
+	t.Cleanup(func() { must(t, m.Close()) })
+	return m
+}
+
+func grantFor(name string, ro bool) []firecracker.SharedDirMountSpec {
+	return []firecracker.SharedDirMountSpec{{Name: name, GuestPath: "/mnt/data", ReadOnly: ro}}
+}
+
+func pipeClient(t *testing.T, s *Server) *Client {
+	t.Helper()
+	host, guest := net.Pipe()
+	go s.ServeConn(host)
+	c := NewClient(guest)
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+func mount(t *testing.T, m *Manager, id string, ro bool) *Client {
+	t.Helper()
+	s, err := m.NewServer(id, grantFor("data", ro))
+	must(t, err)
+	c := pipeClient(t, s)
+	_, err = c.Hello("data")
+	must(t, err)
+	return c
+}
+
+func TestDisabledAndConfig(t *testing.T) {
+	m, err := NewManager(Config{Exports: []ExportConfig{{Name: "data", HostPath: "/does-not-exist"}}})
+	must(t, err)
+	defer m.Close()
+	_, err = m.NewServer("vm", grantFor("data", false))
+	wantErr(t, err, ErrDisabled)
+	socket := filepath.Join(t.TempDir(), "test.sock")
+	_, err = m.ServeSandbox(t.Context(), "vm", socket, grantFor("data", false))
+	wantErr(t, err, ErrDisabled)
+	_, err = os.Stat(socket)
+	wantErr(t, err, os.ErrNotExist)
+	var cfg ExportConfig
+	must(t, json.Unmarshal([]byte(`{"name":"data","hostPath":"/data"}`), &cfg))
+	if !cfg.ReadOnly || cfg.MaxBytes <= 0 || cfg.MaxInodes <= 0 || cfg.MaxOpenFiles <= 0 {
+		t.Fatalf("unsafe defaults: %+v", cfg)
+	}
+	if json.Unmarshal([]byte(`{"readOnly":false,"maxByets":2}`), &cfg) == nil {
+		t.Fatal("accepted misspelled limit")
+	}
+	root := t.TempDir()
+	must(t, os.Mkdir(root+"/child", 0700))
+	must(t, os.WriteFile(root+"/file", []byte("full"), 0600))
+	alias := t.TempDir() + "/alias"
+	must(t, os.Symlink(root, alias))
+	for _, p := range []string{"", "/", "relative", root + "/", root + "/../child", root + "/file", alias, alias + "/child"} {
+		bad, err := NewManager(Config{Enabled: true, Exports: []ExportConfig{{Name: "data", HostPath: p}}})
+		if err == nil {
+			bad.Close()
+			t.Fatalf("accepted %q", p)
+		}
+	}
+	for _, cfg := range []ExportConfig{{Name: "data", HostPath: root, MaxBytes: -1}, {Name: "data", HostPath: root, MaxInodes: -1}, {Name: "data", HostPath: root, MaxOpenFiles: -1}, {Name: "Bad", HostPath: root}, {Name: "data", HostPath: root, MaxBytes: 3}, {Name: "data", HostPath: root, MaxInodes: 1}} {
+		bad, err := NewManager(Config{Enabled: true, Exports: []ExportConfig{cfg}})
+		if err == nil {
+			bad.Close()
+			t.Fatalf("accepted %+v", cfg)
+		}
+	}
+	for _, other := range []ExportConfig{{Name: "data", HostPath: t.TempDir()}, {Name: "alias", HostPath: root}, {Name: "other", HostPath: root + "/child"}} {
+		bad, err := NewManager(Config{Enabled: true, Exports: []ExportConfig{{Name: "data", HostPath: root}, other}})
+		if err == nil {
+			bad.Close()
+			t.Fatalf("accepted overlapping exports: %+v", other)
+		}
+	}
+}
+
+func TestConfinedOperationsAndPinnedRoot(t *testing.T) {
+	parent, outside := t.TempDir(), t.TempDir()
+	root := parent + "/export"
+	must(t, os.Mkdir(root, 0700))
+	must(t, os.WriteFile(outside+"/secret", []byte("outside"), 0600))
+	must(t, os.WriteFile(root+"/safe", []byte("inside"), 0600))
+	must(t, os.Link(outside+"/secret", root+"/hard"))
+	must(t, os.Symlink(outside, root+"/escape"))
+	must(t, os.Symlink("safe", root+"/link"))
+	must(t, unix.Mkfifo(root+"/pipe", 0600))
+	ln, err := net.Listen("unix", root+"/socket")
+	must(t, err)
+	defer ln.Close()
+	m := manager(t, ExportConfig{Name: "data", HostPath: root})
+	c := mount(t, m, "vm", false)
+	must(t, os.Rename(root, parent+"/pinned"))
+	must(t, os.Symlink(outside, root))
+	for _, p := range []string{"", "..", "../secret", "/secret", "a/../../secret", "a/../safe", "./safe", "a//file", "a\\b", "safe\x00", "link", "escape/secret", "hard", "pipe", "socket", strings.Repeat("x", MaxPathSize+1)} {
+		if _, err := c.Lookup(p); err == nil {
+			t.Errorf("lookup %q", p)
+		}
+		if _, err := c.Open(p, unix.O_RDWR|unix.O_TRUNC); err == nil {
+			t.Errorf("opened %q", p)
+		}
+		if _, err := c.Setattr(p, 0, Changes{Valid: SetSize}); err == nil {
+			t.Errorf("truncated %q", p)
+		}
+		if err := c.Rename(p, "pwn", 0); err == nil {
+			t.Errorf("renamed %q", p)
+		}
+		if err := c.Rename("safe", p, 0); err == nil {
+			t.Errorf("overwrote %q", p)
+		}
+		if err := c.Unlink(p); err == nil {
+			t.Errorf("unlinked %q", p)
+		}
+	}
+	for _, p := range []string{"escape/new", "../new", "/new", "escape/../new", "link"} {
+		if _, _, err := c.Create(p, unix.O_RDWR, 0600); err == nil {
+			t.Errorf("created %q", p)
+		}
+		if _, err := c.Mkdir(p, 0700); err == nil {
+			t.Errorf("mkdir %q", p)
+		}
+		if err := c.Rmdir(p); err == nil {
+			t.Errorf("rmdir %q", p)
+		}
+	}
+	for _, typ := range []uint32{unix.S_IFLNK, unix.S_IFSOCK, unix.S_IFIFO, unix.S_IFBLK, unix.S_IFCHR, unix.S_IFDIR} {
+		_, _, err := c.Create("special", unix.O_RDWR, typ|0777)
+		wantErr(t, err, unix.EPERM)
+	}
+	h, a, err := c.Create("new", unix.O_RDWR, 07777)
+	must(t, err)
+	if a.Mode&07000 != 0 {
+		t.Fatal("privileged create")
+	}
+	_, err = c.Setattr("", h, Changes{Valid: SetMode | SetMtime, Mode: 07777, Mtime: 123456789})
+	must(t, err)
+	must(t, c.Release(h))
+	_, err = c.Mkdir("dir", 07777)
+	must(t, err)
+	for _, name := range []string{"new", "dir"} {
+		st, err := os.Stat(parent + "/pinned/" + name)
+		must(t, err)
+		if st.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+			t.Fatal("host privilege bits set")
+		}
+		if name == "new" && st.ModTime().UnixNano() != 123456789 {
+			t.Error("mtime not set")
+		}
+	}
+	secret, err := os.ReadFile(outside + "/secret")
+	must(t, err)
+	if string(secret) != "outside" {
+		t.Fatal("outside data changed")
+	}
+	_, err = os.Stat(outside + "/new")
+	wantErr(t, err, os.ErrNotExist)
+}
+
+func TestReadOnlyPolicies(t *testing.T) {
+	for _, exportRO := range []bool{true, false} {
+		root := t.TempDir()
+		must(t, os.WriteFile(root+"/file", []byte("abc"), 0600))
+		m := manager(t, ExportConfig{Name: "data", HostPath: root, ReadOnly: exportRO})
+		s, err := m.NewServer("vm", grantFor("data", !exportRO))
+		must(t, err)
+		c := pipeClient(t, s)
+		ro, err := c.Hello("data")
+		must(t, err)
+		if !ro {
+			t.Fatal("host failed to communicate read-only grant")
+		}
+		h, err := c.Open("file", unix.O_RDONLY)
+		must(t, err)
+		for _, flags := range []uint32{unix.O_WRONLY, unix.O_RDWR, unix.O_TRUNC, unix.O_APPEND, unix.O_CREAT} {
+			_, err := c.Open("file", flags)
+			wantErr(t, err, unix.EROFS)
+		}
+		_, err = c.Write(h, 0, []byte("x"))
+		wantErr(t, err, unix.EROFS)
+		_, _, err = c.Create("new", unix.O_RDONLY, 0600)
+		wantErr(t, err, unix.EROFS)
+		_, err = c.Mkdir("dir", 0700)
+		wantErr(t, err, unix.EROFS)
+		wantErr(t, c.Unlink("file"), unix.EROFS)
+		wantErr(t, c.Rmdir("dir"), unix.EROFS)
+		wantErr(t, c.Rename("file", "else", 0), unix.EROFS)
+		for _, valid := range []uint32{SetSize, SetMode, SetAtime, SetMtime, SetAtimeNow, SetMtimeNow} {
+			_, err = c.Setattr("file", 0, Changes{Valid: valid})
+			wantErr(t, err, unix.EROFS)
+		}
+		buf, err := c.Read(h, 0, 10)
+		must(t, err)
+		if string(buf) != "abc" {
+			t.Fatal("read-only file changed")
+		}
+	}
+}
+
+func TestSharedQuotaTransactions(t *testing.T) {
+	root := t.TempDir()
+	must(t, os.Mkdir(root+"/dir", 0700))
+	must(t, os.WriteFile(root+"/dir/seed", []byte("seed"), 0600))
+	m := manager(t, ExportConfig{Name: "data", HostPath: root, MaxBytes: 12, MaxInodes: 4})
+	a, b := mount(t, m, "a", false), mount(t, m, "b", false)
+	check := func(bytes, inodes int64) {
+		t.Helper()
+		st, err := b.Statfs()
+		must(t, err)
+		if st.FreeBytes != bytes || st.FreeInodes != inodes {
+			t.Fatalf("statfs %+v, want free %d/%d", st, bytes, inodes)
+		}
+	}
+	check(8, 2)
+	ha, _, err := a.Create("a", unix.O_RDWR, 0600)
+	must(t, err)
+	hb, _, err := b.Create("b", unix.O_RDWR, 0600)
+	must(t, err)
+	_, _, err = a.Create("c", unix.O_RDWR, 0600)
+	wantErr(t, err, unix.ENOSPC)
+	_, err = b.Mkdir("newdir", 0700)
+	wantErr(t, err, unix.ENOSPC)
+	start, result := make(chan struct{}), make(chan error, 2)
+	for client, h := range map[*Client]uint64{a: ha, b: hb} {
+		go func() { <-start; _, err := client.Write(h, 7, []byte("x")); result <- err }()
+	}
+	close(start)
+	x, y := <-result, <-result
+	if x != nil {
+		x, y = y, x
+	}
+	must(t, x)
+	wantErr(t, y, unix.ENOSPC)
+	check(0, 0)
+	_, err = b.Setattr("dir/seed", 0, Changes{Valid: SetSize, Size: 5})
+	wantErr(t, err, unix.ENOSPC)
+	_, err = a.Setattr("dir/seed", 0, Changes{Valid: SetSize, Size: 2})
+	must(t, err)
+	check(2, 0)
+	must(t, b.Unlink("dir/seed"))
+	must(t, a.Rmdir("dir"))
+	check(4, 2)
+	must(t, a.Unlink("a"))
+	must(t, b.Unlink("b"))
+	check(4, 2) // unlinked but still open: no quota bypass
+	must(t, a.Release(ha))
+	must(t, b.Release(hb))
+	check(12, 4)
+	for _, p := range []string{"a", "b"} {
+		h, _, err := a.Create(p, unix.O_RDWR|unix.O_APPEND, 0600)
+		must(t, err)
+		_, err = a.Write(h, 1000, []byte("abcd"))
+		must(t, err)
+		must(t, a.Release(h))
+	}
+	wantErr(t, b.Rename("a", "b", unix.RENAME_NOREPLACE), unix.EEXIST)
+	must(t, b.Rename("a", "b", 0))
+	check(8, 3)
+	_, err = a.Open("b", unix.O_WRONLY|unix.O_TRUNC)
+	must(t, err)
+	check(12, 3)
+}
+
+func TestSessionIsolationLimitsAndDisconnect(t *testing.T) {
+	m := manager(t, ExportConfig{Name: "data", HostPath: t.TempDir(), MaxOpenFiles: 1}, ExportConfig{Name: "private", HostPath: t.TempDir()})
+	_, err := m.NewServer("../vm", grantFor("data", false))
+	wantErr(t, err, unix.EINVAL)
+	_, err = m.NewServer("vm", grantFor("unknown", false))
+	wantErr(t, err, unix.EACCES)
+	s, err := m.NewServer("vm", grantFor("data", false))
+	must(t, err)
+	_, err = m.NewServer("vm", grantFor("private", false))
+	wantErr(t, err, unix.EBUSY)
+	_, err = pipeClient(t, s).Hello("private")
+	wantErr(t, err, unix.EACCES)
+	_, err = pipeClient(t, s).Lookup(".")
+	wantErr(t, err, unix.EACCES)
+	a, b := pipeClient(t, s), pipeClient(t, s)
+	_, err = a.Hello("data")
+	must(t, err)
+	_, err = a.Hello("private")
+	wantErr(t, err, unix.EALREADY)
+	_, err = b.Hello("data")
+	must(t, err)
+	h, _, err := a.Create("file", unix.O_RDWR, 0600)
+	must(t, err)
+	_, err = b.Read(h, 0, 1)
+	wantErr(t, err, unix.EBADF)
+	_, err = b.Open("file", unix.O_RDONLY)
+	wantErr(t, err, unix.EMFILE)
+	_, _, err = b.Create("extra", unix.O_RDWR, 0600)
+	wantErr(t, err, unix.EMFILE)
+	_, err = a.Lookup("extra")
+	wantErr(t, err, unix.ENOENT)
+	must(t, a.Release(h))
+	_, err = b.Open("file", unix.O_RDONLY)
+	must(t, err)
+	must(t, s.Close())
+	_, err = b.Statfs()
+	wantErr(t, err, unix.EIO)
+	if s.files.Load() != 0 {
+		t.Fatal("session retained handles")
+	}
+	s, err = m.NewServer("vm", grantFor("private", false))
+	must(t, err)
+	for range MaxConnections {
+		_, err = pipeClient(t, s).Hello("private")
+		must(t, err)
+	}
+	host, guest := net.Pipe()
+	defer guest.Close()
+	wantErr(t, s.ServeConn(host), unix.EMFILE)
+}
+
+func TestRawSocketLifetime(t *testing.T) {
+	m := manager(t, ExportConfig{Name: "data", HostPath: t.TempDir()})
+	dir := filepath.Join(t.TempDir(), strings.Repeat("d", 128))
+	must(t, os.Mkdir(dir, 0700))
+	path := dir + "/vsock.sock_49984"
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s, err := m.ServeSandbox(ctx, "vm", path, grantFor("data", false))
+	must(t, err)
+	st, err := os.Stat(path)
+	must(t, err)
+	if st.Mode().Perm() != 0600 {
+		t.Fatal(st.Mode())
+	}
+	f, err := os.Open(dir)
+	must(t, err)
+	defer f.Close()
+	conn, err := net.Dial("unix", fmt.Sprintf("/proc/self/fd/%d/vsock.sock_49984", f.Fd()))
+	must(t, err)
+	defer conn.Close()
+	must(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
+	// Independent CSFS v1 frame, with no CONNECT or OK line.
+	_, err = conn.Write([]byte("\x16\x00\x00\x00CSFS\x01\x00\x01\x00\x00\x00\x00\x00\x04\x00data"))
+	must(t, err)
+	var reply [20]byte
+	_, err = io.ReadFull(conn, reply[:])
+	must(t, err)
+	if string(reply[4:8]) != "CSFS" || order.Uint32(reply[12:]) != 0 {
+		t.Fatalf("reply %x", reply)
+	}
+	cancel()
+	_, err = conn.Read(reply[:])
+	wantErr(t, err, io.EOF)
+	must(t, s.Close())
+	_, err = os.Lstat(path)
+	wantErr(t, err, os.ErrNotExist)
+	s, err = m.ServeSandbox(t.Context(), "vm", path, grantFor("data", false))
+	must(t, err)
+	must(t, os.Remove(path))
+	must(t, os.WriteFile(path, []byte("replacement"), 0600))
+	must(t, s.Close())
+	content, err := os.ReadFile(path)
+	must(t, err)
+	if string(content) != "replacement" {
+		t.Fatal("replacement removed")
+	}
+	_, err = m.ServeSandbox(t.Context(), "vm", path, grantFor("data", false))
+	if err == nil {
+		t.Fatal("clobbered existing file")
+	}
+	alias := t.TempDir() + "/alias"
+	must(t, os.Symlink(dir, alias))
+	if _, err := m.ServeSandbox(t.Context(), "vm", alias+"/sock", grantFor("data", false)); err == nil {
+		t.Fatal("followed socket parent symlink")
+	}
+}
+
+func TestFrameBoundsAndValidation(t *testing.T) {
+	for _, corrupt := range []func(message){
+		func(b message) { order.PutUint32(b, headerSize-1) },
+		func(b message) { order.PutUint32(b, MaxFrameSize+1) },
+		func(b message) { b[4] = 'X' }, func(b message) { b[8]++ },
+		func(b message) { order.PutUint32(b[12:], 4096) },
+	} {
+		b := frame(opHello)
+		order.PutUint32(b, headerSize)
+		corrupt(b)
+		_, _, err := readFrame(bytes.NewReader(b))
+		wantErr(t, err, unix.EPROTO)
+	}
+	m := manager(t, ExportConfig{Name: "data", HostPath: t.TempDir()})
+	c := mount(t, m, "vm", false)
+	d := c.call(frame(999))
+	wantErr(t, d.finish(), unix.ENOSYS)
+	b := frame(opMkdir)
+	b.text("test")
+	b.u32(0700)
+	d = c.call(append(b, 42))
+	wantErr(t, d.finish(), unix.EPROTO)
+	_, err := c.Lookup("test")
+	wantErr(t, err, unix.ENOENT)
+	d = c.call(frame(opUnlink))
+	wantErr(t, d.finish(), unix.EPROTO)
+	h, _, err := c.Create("file", unix.O_RDWR, 0600)
+	must(t, err)
+	buf := bytes.Repeat([]byte{42}, MaxIOSize)
+	_, err = c.Write(h, 0, buf)
+	must(t, err)
+	got, err := c.Read(h, 0, MaxIOSize)
+	must(t, err)
+	if !bytes.Equal(got, buf) {
+		t.Fatal("max-size chunk mismatch")
+	}
+	for _, op := range []opcode{opRead, opWrite} {
+		b := ioFrame(op, h, 0)
+		if op == opRead {
+			b.u32(MaxIOSize + 1)
+		} else {
+			b = append(b, make([]byte, MaxIOSize+1)...)
+		}
+		d = c.call(b)
+		wantErr(t, d.finish(), unix.EINVAL)
+	}
+	_, err = c.Write(h, -1, buf)
+	wantErr(t, err, unix.EINVAL)
+	_, err = c.Write(h, 1<<63-2, buf)
+	wantErr(t, err, unix.EINVAL)
+	_, err = c.Lookup(strings.Repeat("x", MaxPathSize+1))
+	wantErr(t, err, unix.ENAMETOOLONG)
+}

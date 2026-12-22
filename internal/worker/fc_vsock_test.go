@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/sharedfs"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
@@ -226,5 +228,77 @@ func TestFirecrackerAirGappedVsock(t *testing.T) {
 	}
 	if tr, mux, err := NewVsockHTTPTransport("/vsock.sock", firecracker.VsockHostCID); err == nil || tr != nil || mux != nil {
 		t.Fatal("accepted host CID as a guest")
+	}
+}
+
+func TestFCSharedFSBothNetworkModes(t *testing.T) {
+	f := &Firecracker{jailStateDir: t.TempDir()}
+	ctx := t.Context()
+	specs := []firecracker.SharedDirMountSpec{{Name: "data", GuestPath: "/workspace/shared"}}
+	fcMust(t, f.startSharedFSForVM(ctx, "networked", nil))
+	if err := f.startSharedFSForVM(ctx, "networked", specs); !errors.Is(err, sharedfs.ErrDisabled) {
+		t.Fatalf("implicit grant: %v", err)
+	}
+	manager, err := sharedfs.NewManager(sharedfs.Config{Enabled: true, Exports: []sharedfs.ExportConfig{{
+		Name: "data", HostPath: t.TempDir(), MaxBytes: 1024,
+	}}})
+	fcMust(t, err)
+	fcMust(t, f.SetSharedFSManager(manager))
+	defer f.SetSharedFSManager(nil)
+	if err := f.startSharedFSForVM(ctx, "../other", specs); err == nil {
+		t.Fatal("accepted VM path traversal")
+	}
+	f.markVsockLocked("offline")
+	connect := func(id string, ro bool) *sharedfs.Client {
+		t.Helper()
+		path, err := f.SharedFSUDSPath(id)
+		fcMust(t, err)
+		fcMust(t, os.MkdirAll(filepath.Dir(path), 0700))
+		specs[0].ReadOnly = ro
+		fcMust(t, f.startSharedFSForVM(ctx, id, specs))
+		dir, err := os.Open(filepath.Dir(path))
+		fcMust(t, err)
+		defer dir.Close()
+		conn, err := net.Dial("unix", fmt.Sprintf("/proc/self/fd/%d/vsock.sock_49984", dir.Fd()))
+		fcMust(t, err)
+		c := sharedfs.NewClient(conn)
+		t.Cleanup(func() { c.Close() })
+		got, err := c.Hello("data")
+		fcMust(t, err)
+		if got != ro {
+			t.Fatalf("read-only = %v for %s", got, id)
+		}
+		return c
+	}
+	a, b := connect("offline", false), connect("networked", true)
+	if !f.usesVsock("offline") || f.usesVsock("networked") {
+		t.Fatal("sharedfs changed the envd transport")
+	}
+	h, _, err := a.Create("shared", uint32(os.O_RDWR), 0600)
+	fcMust(t, err)
+	_, err = a.Write(h, 0, []byte("same export"))
+	fcMust(t, err)
+	fcMust(t, f.stopSharedFSForVM("offline"))
+	fcMust(t, f.stopSharedFSForVM("offline"))
+	if _, err := a.Statfs(); err == nil {
+		t.Fatal("stopped VM retained a live session")
+	}
+	h, err = b.Open("shared", uint32(os.O_RDONLY))
+	fcMust(t, err)
+	data, err := b.Read(h, 0, 32)
+	fcMust(t, err)
+	if string(data) != "same export" {
+		t.Fatalf("networked VM read %q", data)
+	}
+	fcMust(t, f.SetSharedFSManager(nil))
+	if _, err := b.Statfs(); err == nil {
+		t.Fatal("detached manager left a live session")
+	}
+	for _, id := range []string{"offline", "networked"} {
+		path, err := f.SharedFSUDSPath(id)
+		fcMust(t, err)
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("socket cleanup for %s: %v", id, err)
+		}
 	}
 }
