@@ -5,6 +5,8 @@ import (
 	"math/rand/v2"
 	"sync"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/observability"
 )
 
 func (s *Server) observeNodes(ctx context.Context) {
@@ -75,6 +77,7 @@ func (s *Server) observeNode(ctx context.Context, n *executionNode) {
 	if !installed {
 		return
 	}
+	ctx = observability.WithUnsampledTrace(ctx)
 	readCtx, cancel := context.WithTimeout(ctx, observationTimeout)
 	info, err := service.Info(readCtx)
 	cancel()

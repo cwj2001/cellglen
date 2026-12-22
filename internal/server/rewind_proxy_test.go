@@ -248,6 +248,50 @@ func TestRewindProxy(t *testing.T) {
 	checkStepForkEvents(t, app, backend, inst, "fork-a", "fork-survivor")
 }
 
+func TestRewindProxyPropagatesTraceparent(t *testing.T) {
+	ca := newControllerCA(t)
+	controller := ca.identity(t, "controller")
+	g := &sandboxGateway{cfg: Config{TLS: &controller, ControllerIdentity: "controller", ClusterID: "test"}}
+	g.cfg.Worker.OperationTimeoutSeconds = 3
+	defer g.closeRewindTransports()
+
+	seen := make(chan http.Header, 1)
+	node := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Header.Clone()
+		io.WriteString(w, `{}`)
+	}))
+	var err error
+	node.TLS, err = nodeagent.ServerTLS(ca.identity(t, "node"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	node.StartTLS()
+	defer node.Close()
+	n := &executionNode{config: core.NodeConfig{Address: node.URL}}
+	n.info.Owner = core.ExecutionOwner{NodeID: "node", Incarnation: "one", Generation: 1}
+	proxy := &rewindProxy{gateway: g, node: n}
+	for _, action := range []string{"checkpoints/step", "checkpoints/steps", "rewind", "checkpoints/step/fork"} {
+		t.Run(action, func(t *testing.T) {
+			parent, err := observability.NewTraceContext(action != "checkpoints/steps")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var body any
+			if action != "checkpoints/steps" {
+				body = map[string]string{"step": "save"}
+			}
+			ctx := observability.WithTraceContext(t.Context(), parent)
+			if _, err := proxy.call(ctx, "sb", action, body, http.StatusOK, &struct{}{}); err != nil {
+				t.Fatal(err)
+			}
+			got, ok, err := observability.ExtractTraceparent(<-seen)
+			if err != nil || !ok || got != parent {
+				t.Fatalf("node received traceparent %v, want %v (err=%v)", got, parent, err)
+			}
+		})
+	}
+}
+
 func TestRewindProxyRouteLifetime(t *testing.T) {
 	ca := newControllerCA(t)
 	controller := ca.identity(t, "controller")

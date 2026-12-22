@@ -23,6 +23,7 @@ type sandboxMetricsJSONL struct {
 	maxBytes   int64
 	maxBackups int
 	line       bytes.Buffer
+	closed     bool
 }
 
 func openSandboxMetricsJSONL(path string, maxBytes int64, maxBackups int) (_ *sandboxMetricsJSONL, resultErr error) {
@@ -32,8 +33,14 @@ func openSandboxMetricsJSONL(path string, maxBytes int64, maxBackups int) (_ *sa
 		return nil, err
 	}
 	parent, name := filepath.Split(path)
+	var st unix.Stat_t
+	uid := uint32(os.Geteuid())
 	if parent != "/" {
 		for _, component := range strings.Split(strings.Trim(parent, "/"), "/") {
+			if unix.Fstat(fd, &st) != nil || st.Uid != 0 && st.Uid != uid || st.Mode&0022 != 0 && st.Mode&unix.S_ISVTX == 0 {
+				unix.Close(fd)
+				return nil, errors.New("sandbox metrics requires trusted ancestor directory ownership and permissions")
+			}
 			next, openErr := unix.Openat(fd, component, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 			unix.Close(fd)
 			if openErr != nil {
@@ -48,8 +55,7 @@ func openSandboxMetricsJSONL(path string, maxBytes int64, maxBackups int) (_ *sa
 			_ = b.close()
 		}
 	}()
-	var st unix.Stat_t
-	if unix.Fstat(fd, &st) != nil || st.Mode&0777 != 0700 || st.Uid != uint32(os.Geteuid()) {
+	if unix.Fstat(fd, &st) != nil || st.Mode&0777 != 0700 || st.Uid != uid {
 		return nil, errors.New("sandbox metrics requires an owned private directory with mode 0700")
 	}
 	// Rotation spans multiple entries. Lock the directory for the sink's whole
@@ -134,6 +140,9 @@ func (b *sandboxMetricsJSONL) open(exclusive bool) error {
 }
 
 func (b *sandboxMetricsJSONL) write(ctx context.Context, batch []SandboxMetricsSample) error {
+	if b.closed {
+		return os.ErrClosed
+	}
 	enc := json.NewEncoder(&b.line)
 	for i := range batch {
 		if err := ctx.Err(); err != nil {
@@ -148,7 +157,10 @@ func (b *sandboxMetricsJSONL) write(ctx context.Context, batch []SandboxMetricsS
 			return errors.New("sandbox metrics record exceeds configured maxBytes")
 		}
 		if b.file == nil {
-			return os.ErrClosed
+			// Rotation moved the active file aside but failed to create its replacement.
+			if err := b.open(true); err != nil {
+				return err
+			}
 		}
 		named, err := b.stat(b.name)
 		if err != nil {
@@ -204,9 +216,14 @@ func (b *sandboxMetricsJSONL) rotate() error {
 }
 
 func (b *sandboxMetricsJSONL) close() error {
+	if b.closed {
+		return os.ErrClosed
+	}
+	b.closed = true
 	var err error
 	if b.file != nil {
 		err = b.file.Close()
+		b.file = nil
 	}
 	return errors.Join(err, b.dir.Close())
 }

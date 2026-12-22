@@ -820,14 +820,15 @@ func executeClusterNodeRemove(ctx context.Context, opts clusterNodeRemoveOptions
 	updatedCfg := cfg
 	updatedCfg.Nodes = remaining
 	updatedCfg.MaxInstances = max(1, totalInstances)
-	if _, err := server.NormalizeConfigFields(updatedCfg); err != nil {
-		return res, "self_check_failed", "updated controller.json failed validation", 1
-	}
 	updatedBytes, err := json.MarshalIndent(updatedCfg, "", "  ")
 	if err != nil {
 		return res, "encode_failed", "failed to encode updated controller.json", 1
 	}
 	updatedBytes = append(updatedBytes, '\n')
+	candidate, err := validateControllerConfigBytes(updatedBytes)
+	if err != nil {
+		return res, "self_check_failed", "updated controller.json failed validation", 1
+	}
 
 	res = clusterNodeRemoveResult{
 		ClusterDir:       opts.clusterDir,
@@ -866,7 +867,7 @@ func executeClusterNodeRemove(ctx context.Context, opts clusterNodeRemoveOptions
 		if opts.forceOffline {
 			pubOpts.ForceOfflineNodes = []string{opts.nodeID}
 		}
-		receipt, pubErr := env.publish(ctx, updatedCfg, expectedRev, pubOpts)
+		receipt, pubErr := env.publish(ctx, candidate, expectedRev, pubOpts)
 		if receipt.Revision != 0 {
 			res.PublishedRevision = receipt.Revision
 			res.PublicationID = receipt.ID
@@ -884,13 +885,6 @@ func executeClusterNodeRemove(ctx context.Context, opts clusterNodeRemoveOptions
 			hint = fmt.Sprintf("PostgreSQL revision %d was already published, but writing %s failed; inspect with 'cellglen cluster status --dir %s'", res.PublishedRevision, cfgPath, opts.clusterDir)
 		}
 		return res, "write_failed", hint, 1
-	}
-	if _, err := server.Load(cfgPath); err != nil {
-		hint := "reloading updated controller.json failed"
-		if res.Published {
-			hint = fmt.Sprintf("PostgreSQL revision %d was already published, but reloading %s failed", res.PublishedRevision, cfgPath)
-		}
-		return res, "self_check_failed", hint, 1
 	}
 
 	var nextSteps []string
@@ -1298,7 +1292,17 @@ func executeClusterRotateAPIKey(opts clusterRotateAPIKeyOptions) (clusterRotateA
 		hadPrev := cfg.PreviousAPIKeySHA256 != ""
 		updated := cfg
 		updated.PreviousAPIKeySHA256 = ""
-		if _, err := server.NormalizeConfigFields(updated); err != nil {
+		var raw []byte
+		if hadPrev {
+			raw, err = json.MarshalIndent(updated, "", "  ")
+			if err != nil {
+				return res, "encode_failed", "failed to encode config", 1
+			}
+			raw = append(raw, '\n')
+			if _, err := validateControllerConfigBytes(raw); err != nil {
+				return res, "self_check_failed", "updated config failed validation", 1
+			}
+		} else if _, err := server.NormalizeConfigFields(updated); err != nil {
 			return res, "self_check_failed", "updated config failed validation", 1
 		}
 		var nextSteps []string
@@ -1321,15 +1325,8 @@ func executeClusterRotateAPIKey(opts clusterRotateAPIKeyOptions) (clusterRotateA
 		if opts.dryRun || !hadPrev {
 			return res, "", "", 0
 		}
-		raw, err := json.MarshalIndent(updated, "", "  ")
-		if err != nil {
-			return res, "encode_failed", "failed to encode config", 1
-		}
-		if err := writeAtomicFile(cfgPath, append(raw, '\n'), 0600); err != nil {
+		if err := writeAtomicFile(cfgPath, raw, 0600); err != nil {
 			return res, "write_failed", "failed writing " + cfgPath, 1
-		}
-		if _, err := server.Load(cfgPath); err != nil {
-			return res, "self_check_failed", "reloading updated config failed", 1
 		}
 		return res, "", "", 0
 	}
@@ -1346,7 +1343,12 @@ func executeClusterRotateAPIKey(opts clusterRotateAPIKeyOptions) (clusterRotateA
 	updated := cfg
 	updated.PreviousAPIKeySHA256 = cfg.APIKeySHA256
 	updated.APIKeySHA256 = newHash
-	if _, err := server.NormalizeConfigFields(updated); err != nil {
+	raw, err := json.MarshalIndent(updated, "", "  ")
+	if err != nil {
+		return res, "encode_failed", "failed to encode config", 1
+	}
+	raw = append(raw, '\n')
+	if _, err := validateControllerConfigBytes(raw); err != nil {
 		return res, "self_check_failed", "updated config failed validation", 1
 	}
 
@@ -1378,19 +1380,11 @@ func executeClusterRotateAPIKey(opts clusterRotateAPIKeyOptions) (clusterRotateA
 	if err != nil {
 		return res, "read_failed", "failed reading existing " + cfgPath, 1
 	}
-	raw, err := json.MarshalIndent(updated, "", "  ")
-	if err != nil {
-		return res, "encode_failed", "failed to encode config", 1
-	}
 	if err := os.MkdirAll(filepath.Dir(apiKeyFile), 0700); err != nil {
 		return res, "write_failed", "failed creating client directory", 1
 	}
-	if err := writeAtomicFile(cfgPath, append(raw, '\n'), 0600); err != nil {
+	if err := writeAtomicFile(cfgPath, raw, 0600); err != nil {
 		return res, "write_failed", "failed writing " + cfgPath, 1
-	}
-	if _, err := server.Load(cfgPath); err != nil {
-		_ = writeAtomicFile(cfgPath, oldCfgBytes, 0600)
-		return res, "self_check_failed", "reloading updated config failed", 1
 	}
 	if err := writeAtomicFile(apiKeyFile, []byte(newKey+"\n"), 0600); err != nil {
 		_ = writeAtomicFile(cfgPath, oldCfgBytes, 0600)

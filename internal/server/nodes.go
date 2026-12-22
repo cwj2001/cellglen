@@ -12,6 +12,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
@@ -144,7 +145,7 @@ func (s *Server) configureExecution(ctx context.Context) error {
 			return errors.New("node observation generation unavailable")
 		}
 		probeCtx, cancel := context.WithTimeout(ctx, observationTimeout)
-		info, e := service.Info(probeCtx)
+		info, e := service.Info(observability.WithUnsampledTrace(probeCtx))
 		cancel()
 		observationFinished := time.Now()
 		available := e == nil
@@ -346,6 +347,15 @@ func (s *Server) applyPendingPolicy(ctx context.Context, id string) {
 func verifiedRole(r *http.Request, identity string) bool {
 	return identity != "" && r.TLS != nil && len(r.TLS.VerifiedChains) > 0 && len(r.TLS.PeerCertificates) > 0 && r.TLS.PeerCertificates[0].Subject.CommonName == identity
 }
+
+func (s *Server) controllerAuthorized(r *http.Request) bool {
+	if !verifiedRole(r, s.cfg.ControllerIdentity) {
+		return false
+	}
+	observability.MarkTraceAuthorized(r.Context())
+	return true
+}
+
 func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 	var h struct {
 		core.NodeHeartbeat
@@ -365,6 +375,7 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	observability.MarkTraceAuthorized(r.Context())
 	// A heartbeat may announce a newly pulled template, but only Info on the
 	// pinned transport can establish its manifest identity and geometry.
 	s.router.mu.RLock()
@@ -411,7 +422,7 @@ func (s *Server) nodeView(n *executionNode) core.Node {
 	return view
 }
 func (s *Server) adminNodes(w http.ResponseWriter, r *http.Request) {
-	if !verifiedRole(r, s.cfg.ControllerIdentity) {
+	if !s.controllerAuthorized(r) {
 		reject(w, 403, "controller certificate required")
 		return
 	}
@@ -424,7 +435,7 @@ func (s *Server) adminNodes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, nodes)
 }
 func (s *Server) adminNodeSandboxes(w http.ResponseWriter, r *http.Request) {
-	if !verifiedRole(r, s.cfg.ControllerIdentity) {
+	if !s.controllerAuthorized(r) {
 		reject(w, 403, "controller certificate required")
 		return
 	}
@@ -461,7 +472,7 @@ func (s *Server) adminNodeSandboxes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"nodeId": id, "items": items})
 }
 func (s *Server) adminNodePolicy(w http.ResponseWriter, r *http.Request) {
-	if !verifiedRole(r, s.cfg.ControllerIdentity) {
+	if !s.controllerAuthorized(r) {
 		reject(w, 403, "controller certificate required")
 		return
 	}
@@ -523,7 +534,7 @@ func (s *Server) adminNodePolicy(w http.ResponseWriter, r *http.Request) {
 	}{view.NodeID, view.Incarnation, view.Policy.Version, view.State, view.Policy.MaxInstances, view.Policy.MaxSnapshots, json.RawMessage(view.Policy.HTTPPortPolicy)})
 }
 func (s *Server) adminNodeState(w http.ResponseWriter, r *http.Request) {
-	if !verifiedRole(r, s.cfg.ControllerIdentity) {
+	if !s.controllerAuthorized(r) {
 		reject(w, http.StatusForbidden, "controller certificate required")
 		return
 	}

@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -354,6 +355,33 @@ func TestOTLPExporterCollectorResponses(t *testing.T) {
 	}
 }
 
+func TestOTLPExporterReusesConnectionAfterCollectorError(t *testing.T) {
+	var connections, requests atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if requests.Add(1) == 1 {
+			http.Error(w, "try again later", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	server.Start()
+	t.Cleanup(server.Close)
+	e := otlpTestOpen(t, OTLPConfig{Endpoint: server.URL, BatchSize: 1}, "controller")
+	ctx, _ := otlpTestContext(t)
+	otlpTestRecord(t, e, ctx, "unavailable")
+	otlpTestRecord(t, e, ctx, "delivered")
+	otlpTestClose(t, e)
+	if got, dropped, conns := requests.Load(), e.DroppedCount(), connections.Load(); got != 2 || dropped != 1 || conns != 1 {
+		t.Fatalf("requests=%d dropped=%d connections=%d, want 2/1/1", got, dropped, conns)
+	}
+}
+
 func TestOTLPExporterCancelsCollectorOnCloseAndRequestTimeout(t *testing.T) {
 	for _, cancelClose := range []bool{true, false} {
 		name := "request deadline"
@@ -482,7 +510,12 @@ func TestOTLPConfigValidationAndRedaction(t *testing.T) {
 		}
 	}
 	var logs bytes.Buffer
-	slog.New(slog.NewJSONHandler(&logs, nil)).Info("trace config", "headers", cfg.Headers, "config", cfg, "nested", struct{ OTLP *OTLPConfig }{&cfg})
+	for _, h := range []slog.Handler{slog.NewTextHandler(&logs, nil), slog.NewJSONHandler(&logs, nil)} {
+		// A slog Group resolves each member's LogValue; arbitrary JSON objects
+		// passed as one slog attribute are instead encoded by encoding/json.
+		slog.New(h).Info("trace config", "headers", cfg.Headers, "header_pointer", &cfg.Headers,
+			"config", cfg, slog.Group("telemetry", slog.Any("otlp", &cfg)))
+	}
 	if strings.Contains(logs.String(), marker) || strings.Contains(logs.String(), "Authorization") {
 		t.Error("structured log exposed credentials")
 	}

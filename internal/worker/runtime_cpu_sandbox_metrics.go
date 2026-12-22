@@ -39,8 +39,13 @@ func (n *NodeResources) SampleSandboxCgroup(ctx context.Context, sid, home strin
 	if !n.mu.TryLock() {
 		return SandboxCgroupMetrics{}, false, errSandboxCgroupSamplerBusy
 	}
+	if err := n.beginWorkLocked(); err != nil {
+		n.mu.Unlock()
+		return SandboxCgroupMetrics{}, false, err
+	}
 	run := n.runtimeCPU.runs[sid]
 	n.mu.Unlock()
+	defer n.inflight.Done()
 	if run == nil {
 		return SandboxCgroupMetrics{}, false, nil
 	}

@@ -11,6 +11,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/observability"
 )
 
 // maxConcurrentPrewarms bounds the distinct sandboxes this controller wakes
@@ -104,6 +105,9 @@ func prewarmReply(w http.ResponseWriter, status int, id, state string) {
 // instance before any wake is admitted.
 func (s *sandboxGateway) prewarm(w http.ResponseWriter, r *http.Request) {
 	apiKey := s.validAPIKey(r.Header.Values("X-API-KEY"))
+	if apiKey {
+		observability.MarkTraceAuthorized(r.Context())
+	}
 	tokens := r.Header.Values("X-Access-Token")
 	if !apiKey && (len(tokens) != 1 || tokens[0] == "") {
 		reject(w, http.StatusUnauthorized, "invalid API key or sandbox credentials")
@@ -119,7 +123,12 @@ func (s *sandboxGateway) prewarm(w http.ResponseWriter, r *http.Request) {
 		s.instanceError(w, err)
 		return
 	}
-	i, err := node.service.Instance(r.Context(), id)
+	lookupCtx := r.Context()
+	if !apiKey {
+		// A token cannot be trusted before the live binding is checked.
+		lookupCtx = observability.WithUnsampledTrace(lookupCtx)
+	}
+	i, err := node.service.Instance(lookupCtx, id)
 	if err != nil {
 		// An autoPause lease past its deadline, or a settling suspension,
 		// is reported with an authenticated observation. Anything else is
@@ -149,6 +158,9 @@ func (s *sandboxGateway) prewarm(w http.ResponseWriter, r *http.Request) {
 	if problem := selected.CheckAccess(&i, s.cfg.PublicAppPorts); problem != nil {
 		reject(w, problem.Status, problem.Message)
 		return
+	}
+	if !apiKey {
+		observability.MarkTraceAuthorized(r.Context())
 	}
 	switch {
 	case i.State == "running":

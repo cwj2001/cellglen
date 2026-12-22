@@ -1,6 +1,10 @@
 package server
 
 import (
+	"fmt"
+	"io"
+	"log/slog"
+
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/datagateway"
@@ -70,3 +74,7 @@ type Config struct {
 
 	hot *ServerHotReloader
 }
+
+func (Config) String() string               { return "server.Config{[REDACTED]}" }
+func (c Config) Format(w fmt.State, _ rune) { _, _ = io.WriteString(w, c.String()) }
+func (c Config) LogValue() slog.Value       { return slog.StringValue(c.String()) }

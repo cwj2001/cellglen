@@ -156,6 +156,13 @@ func NewTraceContext(sampled bool) (TraceContext, error) {
 	return tc, nil
 }
 
+// WithUnsampledTrace starts an independent, explicitly unsampled trace for
+// background RPCs. An absent header could be sampled as a new root by the peer.
+func WithUnsampledTrace(ctx context.Context) context.Context {
+	tc, _ := NewTraceContext(false)
+	return WithTraceContext(ctx, tc)
+}
+
 // ChildSpan preserves all flags, including bits unknown to Level 1.
 func ChildSpan(parent TraceContext) (TraceContext, error) {
 	if !parent.IsValid() {
@@ -255,7 +262,14 @@ func TraceparentMiddleware(next http.Handler, sampledDefault bool) http.Handler 
 func traceparentMiddleware(next http.Handler, sampledDefault, respond bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		inbound, ok, _ := ExtractTraceparent(r.Header)
-		span, err := startTraceSpan(inbound, ok, sampledDefault)
+		sample := sampledDefault
+		if !ok && sample {
+			switch r.URL.Path {
+			case "/livez", "/readyz", "/healthz", "/metrics", "/v1/diagnostics/red/metrics", "/v1/diagnostics/failover/metrics":
+				sample = false
+			}
+		}
+		span, err := startTraceSpan(inbound, ok, sample)
 		if err != nil || respond && InjectTraceparent(w.Header(), span) != nil {
 			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 			return

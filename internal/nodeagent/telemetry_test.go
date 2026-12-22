@@ -111,6 +111,19 @@ func TestNodeCommandSpansAndDetachedStartup(t *testing.T) {
 	startRemoteSuspensionHarness(t, h, engine, false)
 	waitBalloonCapacity(t, h.agent)
 	installTestVolumes(t, h.agent, "work")
+	// A routine scrape must not introduce an unrelated sampled root in the
+	// command trace checked below.
+	scrape, err := http.NewRequestWithContext(t.Context(), http.MethodGet, h.server.URL+"/metrics", nil)
+	mustOK(t, err)
+	headers(scrape, h.cfg.ID, "", h.cfg.ClusterID, 0)
+	resp, err := h.client.http.Do(scrape)
+	mustOK(t, err)
+	_, err = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	mustOK(t, err)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("authenticated scrape failed: %d", resp.StatusCode)
+	}
 	parent, err := observability.NewTraceContext(true)
 	mustOK(t, err)
 	ctx := observability.WithTraceContext(t.Context(), parent)

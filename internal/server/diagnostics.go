@@ -39,7 +39,7 @@ func (w redWriter) Write(p []byte) (int, error) {
 			bytes.HasPrefix(family, []byte("# HELP sandbox_balloon_")) ||
 			bytes.HasPrefix(family, []byte("# HELP sandbox_psi_")) ||
 			bytes.HasPrefix(family, []byte("# HELP sandbox_tiered_"))
-		if resource != w.node || resource && bytes.HasSuffix(family, []byte(" 0\n")) {
+		if resource != w.node {
 			continue
 		}
 		if _, err := w.Writer.Write(family); err != nil {
@@ -51,13 +51,33 @@ func (w redWriter) Write(p []byte) (int, error) {
 
 func (s *Server) registerDiagnosticRoutes(mux *http.ServeMux) {
 	s.diagnosticSlots = make(chan struct{}, diagnosticConcurrency)
-	metrics := func(pattern string, write func(context.Context, io.Writer) error) {
+	metrics := func(pattern string, render func(context.Context, io.Writer) error) {
 		mux.HandleFunc(pattern, s.api(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-			w.Header().Set("Cache-Control", "no-store")
-			if err := write(r.Context(), w); err != nil {
-				panic(http.ErrAbortHandler)
+			if rejectDiagnosticMetricsBody(w, r, true) {
+				return
 			}
+			ctx, cancel := context.WithTimeout(r.Context(), diagnosticTimeout)
+			defer cancel()
+			select {
+			case s.diagnosticSlots <- struct{}{}:
+			default:
+				reject(w, 503, "diagnostics busy")
+				return
+			}
+			var body bytes.Buffer
+			err := func() error {
+				defer func() { <-s.diagnosticSlots }()
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				return render(ctx, &body)
+			}()
+			if err != nil {
+				reject(w, 503, "diagnostics response unavailable")
+				return
+			}
+			// A slow reader must not hold admission for collector work.
+			writeDiagnosticMetrics(w, r, ctx, &body, body.Len(), true)
 		}))
 	}
 	// Remote Info does not carry node RED samples. Never synthesize a
@@ -161,35 +181,76 @@ func diagnosticQuery(r *http.Request, kind string) (diagnostics.Query, error) {
 	return query, nil
 }
 
-func (s *Server) diagnosticHandler(kind string) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if kind == "metrics" && (r.ContentLength != 0 || len(r.TransferEncoding) != 0) {
-			// Metrics accepts no request body. On HTTP/1, net/http may drain
-			// the original body during response or request finalization.
-			// Close that body under an immediate read deadline before any
-			// slot/backend work; even a drain error marks the body closed.
-			if r.ProtoMajor == 1 {
-				r.Close = true
-				w.Header().Set("Connection", "close")
-				controller := http.NewResponseController(w)
-				if err := controller.SetReadDeadline(time.Now()); err != nil {
-					// Supported deployments expose native response controls or
-					// an Unwrap chain. Abort before diagnostic work; an opaque
-					// embedding server owns its original-body cleanup.
-					panic(http.ErrAbortHandler)
-				}
-				if r.Body != nil {
-					_ = r.Body.Close()
-				}
-				if err := controller.SetReadDeadline(time.Time{}); err != nil {
-					panic(http.ErrAbortHandler)
-				}
-			} else if r.Body != nil {
-				// HTTP/2 closes the request stream body without HTTP/1's
-				// connection-level unread-body drain.
+// In-process callers can use a recorder with no underlying net/http transport.
+func inProcessDiagnosticWriter(r *http.Request, err error) bool {
+	return errors.Is(err, http.ErrNotSupported) && r.Context().Value(http.ServerContextKey) == nil
+}
+
+func rejectDiagnosticMetricsBody(w http.ResponseWriter, r *http.Request, allowInProcess bool) bool {
+	if r.ContentLength == 0 && len(r.TransferEncoding) == 0 {
+		return false
+	}
+	if r.ProtoMajor == 1 {
+		// net/http may drain the original body while responding or finalizing
+		// the request. Close it under an immediate deadline before any work.
+		r.Close = true
+		w.Header().Set("Connection", "close")
+		controller := http.NewResponseController(w)
+		if err := controller.SetReadDeadline(time.Now()); err == nil {
+			if r.Body != nil {
 				_ = r.Body.Close()
 			}
-			reject(w, 400, "invalid diagnostic query")
+			if controller.SetReadDeadline(time.Time{}) != nil {
+				panic(http.ErrAbortHandler)
+			}
+		} else if !allowInProcess || !inProcessDiagnosticWriter(r, err) {
+			// An opaque real server owns the original-body cleanup.
+			panic(http.ErrAbortHandler)
+		}
+	} else if r.Body != nil {
+		// HTTP/2 closes the request stream body without HTTP/1's unread-body drain.
+		_ = r.Body.Close()
+	}
+	reject(w, 400, "invalid diagnostic query")
+	return true
+}
+
+func writeDiagnosticMetrics(w http.ResponseWriter, r *http.Request, ctx context.Context, body io.WriterTo, size int, allowInProcess bool) {
+	deadline, ok := ctx.Deadline()
+	if !ok || ctx.Err() != nil {
+		reject(w, 503, "diagnostics response unavailable")
+		return
+	}
+	controller := http.NewResponseController(w)
+	if err := controller.SetWriteDeadline(deadline); err == nil {
+		if r.ProtoMajor == 1 {
+			defer controller.SetWriteDeadline(time.Time{})
+		}
+		// Leave HTTP/2's stream deadline active through END_STREAM.
+	} else if !allowInProcess || !inProcessDiagnosticWriter(r, err) {
+		reject(w, 503, "diagnostics response unavailable")
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	// A fixed length avoids an unbounded chunked trailer after deadline reset.
+	w.Header().Set("Content-Length", strconv.Itoa(size))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		if _, err := body.WriteTo(w); err != nil {
+			panic(http.ErrAbortHandler)
+		}
+	}
+	// Flush buffered data before clearing the HTTP/1 deadline. Abort on failure
+	// rather than letting net/http finalize the write after the deadline reset.
+	if controller.Flush() != nil {
+		panic(http.ErrAbortHandler)
+	}
+}
+
+func (s *Server) diagnosticHandler(kind string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if kind == "metrics" && rejectDiagnosticMetricsBody(w, r, false) {
 			return
 		}
 		query, err := diagnosticQuery(r, kind)
@@ -260,37 +321,7 @@ func (s *Server) diagnosticHandler(kind string) http.HandlerFunc {
 				reject(w, 503, "diagnostics response unavailable")
 				return
 			}
-			// Keep the inherited processing budget on response writes without
-			// changing the server's physical connection transport policy.
-			// Unsupported writers fail before any successful scrape headers.
-			controller := http.NewResponseController(w)
-			deadline, ok := ctx.Deadline()
-			if !ok || ctx.Err() != nil || controller.SetWriteDeadline(deadline) != nil {
-				reject(w, 503, "diagnostics response unavailable")
-				return
-			}
-			if r.ProtoMajor == 1 {
-				defer controller.SetWriteDeadline(time.Time{})
-			}
-			// HTTP/2's deadline belongs to this stream, not the connection.
-			// Leave it active through net/http's handlerDone/END_STREAM
-			// finalization; net/http stops the timer when the stream closes.
-			w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-			w.Header().Set("Cache-Control", "no-store")
-			// A fixed length also avoids a chunked trailer being written by
-			// net/http after the bounded body flush and deadline reset.
-			w.Header().Set("Content-Length", strconv.Itoa(len(text)))
-			w.WriteHeader(http.StatusOK)
-			if _, err := io.WriteString(w, text); err != nil {
-				panic(http.ErrAbortHandler)
-			}
-			// Flush while the deadline is still active: small responses can
-			// otherwise remain in net/http's buffer until after it is reset.
-			// Abort on write failure, rather than letting finishRequest flush
-			// buffered bytes after a failed deadline has been cleared.
-			if err := controller.Flush(); err != nil {
-				panic(http.ErrAbortHandler)
-			}
+			writeDiagnosticMetrics(w, r, ctx, strings.NewReader(text), len(text), false)
 			return
 		}
 		writeDiagnosticJSON(w, result)

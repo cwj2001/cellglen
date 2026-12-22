@@ -222,7 +222,7 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	if tcpListener != nil {
 		s.background.Go(func() { s.runTCPTLSListener(loopCtx, tcpListener, tcpConfig) })
 	}
-	s.handler = s.otlp.HTTPHandler(s.WithHealthProbes(s.routes()), true)
+	s.handler = s.WithHealthProbes(s.otlp.HTTPHandler(s.routes(), true))
 	go s.observeNodes(loopCtx)
 	s.background.Go(func() { s.refreshManagedTemplates(loopCtx) })
 	if s.volumes != nil {
@@ -414,6 +414,7 @@ func (s *sandboxGateway) api(next http.HandlerFunc) http.HandlerFunc {
 			reject(w, 401, "invalid API key")
 			return
 		}
+		observability.MarkTraceAuthorized(r.Context())
 		s.managementInput(next)(w, r)
 	}
 }
@@ -1172,22 +1173,8 @@ func Load(path string) (Config, error) {
 	if err != nil {
 		return cfg, err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > 1<<20 {
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > maxControllerConfigBytes {
 		return cfg, errors.New("configuration must be a private regular file (0600), at most 1 MiB")
 	}
-	decoder := json.NewDecoder(io.LimitReader(file, 1<<20))
-	decoder.DisallowUnknownFields()
-	if err = decoder.Decode(&cfg); err != nil {
-		return cfg, err
-	}
-	if err = decoder.Decode(&struct{}{}); err != io.EOF {
-		return cfg, errors.New("configuration must contain one JSON object")
-	}
-	if _, err = managementjson.Allowance(cfg.ManagementBodyTimeoutSeconds); err != nil {
-		return cfg, err
-	}
-	if err := cfg.validateTelemetry(); err != nil {
-		return cfg, err
-	}
-	return cfg, validateSchedulingConfig(cfg)
+	return decodeConfig(io.LimitReader(file, maxControllerConfigBytes))
 }

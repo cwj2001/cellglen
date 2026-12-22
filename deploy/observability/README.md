@@ -95,7 +95,7 @@ Set `otlp` on both the controller and remote node agents. Each uses its own defa
 }
 ```
 
-For a remote collector use HTTPS. `caFile` pins a PEM trust bundle instead of system roots. `headersFile` is an absolute path to a private, single-link file owned by the service user (0400 or 0600), containing a JSON object of string headers such as `{"Authorization":"Bearer …"}`. Do not put credentials in URLs. Alternatively `headers` accepts the map inline; do not specify both. Use only trusted, non-symlink paths. Header values are redacted on output, not encrypted on disk. Headers require HTTPS except on loopback. The exporter does not follow redirects or use proxy environment variables.
+For a remote collector use HTTPS. `caFile` pins a PEM trust bundle instead of system roots. `headersFile` is an absolute path to a private, single-link file owned by the service user (0400 or 0600), containing a JSON object of string headers such as `{"Authorization":"Bearer …"}`. Do not put credentials in URLs. Alternatively `headers` accepts the map inline; do not specify both. Use only trusted, non-symlink paths. Logs redact headers, but configuration files and bundles preserve inline values in plaintext. Headers require HTTPS except on loopback. The exporter does not follow redirects or use proxy environment variables.
 
 For Tempo or Jaeger, run an OpenTelemetry Collector alongside each process. This example converts the local OTLP/HTTP JSON input to authenticated-server TLS OTLP/gRPC; select **one** backend in the pipeline and replace the endpoint and CA. Bind the receiver only on the trusted loopback interface. For a local backend with a direct OTLP/HTTP JSON receiver, point CellGlen straight at its HTTP port instead.
 
@@ -121,7 +121,9 @@ service:
       exporters: [otlp/tempo]
 ```
 
-Search for the trace ID from the controller's W3C `traceparent` response in Grafana Explore (Tempo) or Jaeger. Sampled requests connect HTTP, lifecycle, node RPC and cold-start phase spans. Valid upstream sampling decisions are preserved; enabled services sample new roots. The legacy phase breakdown response header still requires its own opt-in. Raw request paths, commands, environment, tokens and bodies are not span attributes.
+Search for the trace ID from the controller's W3C `traceparent` response in Grafana Explore (Tempo) or Jaeger. Sampled requests connect HTTP, lifecycle, node RPC and cold-start phase spans. Valid upstream sampling decisions are preserved. Probes, scrapes and periodic cluster checks do not start sampled traces. The legacy phase breakdown response header still requires its own opt-in. Raw request paths, commands, environment, tokens and bodies are not span attributes.
+
+For requests through standalone `data-gateway`, the caller must supply a valid sampled W3C `traceparent` (ending in `-01`) to produce `exec` spans on an OTLP-enabled `node-agent`. The gateway propagates the sampling decision but does not sample new roots.
 
 Batches POST to `<endpoint>/v1/traces` with a five-second request timeout. The queue drops the newest span rather than waiting. Delivery is best effort, including a bounded shutdown drain, without retries or disk spooling. Watch `cellglen_otlp_spans_dropped_total` for admission loss, export failures and collector rejections. If loss rises, check connectivity and receiver capacity before increasing the queue (maximum 16,384; batch maximum 512; flush interval maximum 60,000 ms).
 

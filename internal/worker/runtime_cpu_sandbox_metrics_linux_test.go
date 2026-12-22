@@ -3,10 +3,12 @@
 package worker
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 )
 
 func writeSandboxCgroupCPU(t *testing.T, child string, usage, periods, throttled uint64) {
@@ -150,6 +152,58 @@ func TestSandboxCgroupMetricsRequireResidentLedgerAndNativeHome(t *testing.T) {
 	if err != nil || !live || got.CPUUsageUS != 42 {
 		t.Fatalf("failed to observe authenticated original receipt: %+v, %v %v", got, live, err)
 	}
+}
+
+func TestSandboxCgroupMetricsFencesResourceClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "node"))
+		runtimeCPUEnrollSQL(t, n)
+		const sid = "sandbox-close-test"
+		runtimeCPUSQLReservation(t, n, sid)
+		intent := runtimeCPUSQLIntent(t, n, sid)
+		n.runtimeCPU.runs[sid] = &RuntimeCPURun{receipt: intent}
+		close(n.stopped) // The fixture does not run the observer.
+
+		// Keep the sampler waiting for its real ledger read while Close starts.
+		db := n.readHandle()
+		conn, err := db.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		waits := db.Stats().WaitCount
+		sampled := make(chan error, 1)
+		go func() {
+			_, _, err := n.SampleSandboxCgroup(t.Context(), sid, intent.Spec.Home)
+			sampled <- err
+		}()
+		synctest.Wait()
+		if db.Stats().WaitCount == waits {
+			t.Fatal("sampler did not reach the ledger read")
+		}
+
+		closed := make(chan error, 1)
+		go func() { closed <- n.Close() }()
+		<-n.stop
+		synctest.Wait()
+		select {
+		case err := <-closed:
+			t.Fatalf("authority closed before the admitted sampler finished: %v", err)
+		default:
+		}
+		if _, live, err := n.SampleSandboxCgroup(t.Context(), sid, intent.Spec.Home); live || !errors.Is(err, errResourcesClosed) {
+			t.Fatalf("closing authority admitted another sample: live=%v, err=%v", live, err)
+		}
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-sampled; err != nil {
+			t.Fatalf("shutdown interrupted the admitted sample's ledger read: %v", err)
+		}
+		if err := <-closed; err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestSandboxCgroupMetricsRejectMalformedAndAliasedControls(t *testing.T) {

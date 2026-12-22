@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -96,23 +97,78 @@ func diagnosticHTTP(t *testing.T, f *controllerHTTPFixture, path, key string, wa
 }
 
 func TestREDUsesEmbeddedNodeObservations(t *testing.T) {
-	f, _ := autoPauseHTTPFixture(t, false)
-	const path = "/v1/diagnostics/red/metrics"
-	before, _ := diagnosticHTTP(t, f, path, f.key, 200)
-	if strings.Contains(string(before), "sandbox_shared_chunk_cache_hit_ratio") {
-		t.Fatal("an empty cache has no observed hit ratio")
+	names := []string{
+		"sandbox_shared_chunk_cache_hit_ratio",
+		"sandbox_balloon_reclaimed_bytes",
+		"sandbox_balloon_pressure_backoffs_total",
+		"sandbox_tiered_demotions_total",
+		"sandbox_psi_memory_some_avg10",
 	}
-	agent := f.app.router.nodes()[0].service.(*nodeagent.Agent)
-	m := agent.REDMetrics()
-	m.SetSharedChunkCacheHitRatio(0.75)
-	m.AddTieredDemotions(3)
-	after, _ := diagnosticHTTP(t, f, path, f.key, 200)
-	text := string(after)
-	if !strings.Contains(text, "sandbox_shared_chunk_cache_hit_ratio 0.75\n") ||
-		!strings.Contains(text, "sandbox_tiered_demotions_total 3\n") ||
-		strings.Count(text, `sandbox_operation_duration_seconds_count{operation="create"}`) != 1 {
-		t.Fatal("scrape lost node observations or duplicated controller operations")
-	}
+	t.Run("embedded", func(t *testing.T) {
+		f, _ := autoPauseHTTPFixture(t, false)
+		scrape := func(t *testing.T, samples ...string) {
+			t.Helper()
+			raw, _ := diagnosticHTTP(t, f, controllerREDMetrics, f.key, 200)
+			text := string(raw)
+			for _, sample := range samples {
+				if !strings.Contains(text, "\n"+sample+"\n") {
+					t.Errorf("missing RED sample: %s", sample)
+				}
+			}
+			if strings.Count(text, `sandbox_operation_duration_seconds_count{operation="create"}`) != 1 {
+				t.Fatal("scrape duplicated or omitted controller operations")
+			}
+		}
+		baseline := make([]string, 0, len(names))
+		for _, name := range names {
+			baseline = append(baseline, name+" 0")
+		}
+		scrape(t, baseline...)
+
+		agent := f.app.router.nodes()[0].service.(*nodeagent.Agent)
+		m := agent.REDMetrics()
+		m.SetSharedChunkCacheHitRatio(0.75)
+		m.AddTieredDemotions(3)
+		scrape(t, "sandbox_shared_chunk_cache_hit_ratio 0.75", "sandbox_tiered_demotions_total 3")
+		m.SetSharedChunkCacheHitRatio(0)
+		scrape(t, "sandbox_shared_chunk_cache_hit_ratio 0", "sandbox_tiered_demotions_total 3")
+
+		t.Run("psi_recovery", func(t *testing.T) {
+			if runtime.GOOS != "linux" {
+				t.Skip("cgroup PSI is Linux-specific")
+			}
+			root := t.TempDir()
+			pressure, err := nodeagent.NewPSIPressureController(nodeagent.PSIPressureConfig{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			agent.SetPSIController(pressure, root)
+			const full = "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+			const suffix = " avg60=0.00 avg300=0.00 total=0\n" + full
+			if err := os.WriteFile(filepath.Join(root, "io.pressure"), []byte("some avg10=0.00"+suffix), 0600); err != nil {
+				t.Fatal(err)
+			}
+			for _, avg := range []string{"8", "0"} {
+				if err := os.WriteFile(filepath.Join(root, "memory.pressure"), []byte("some avg10="+avg+suffix), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := agent.PressureSnapshot(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				scrape(t, "sandbox_psi_memory_some_avg10 "+avg)
+			}
+		})
+	})
+	t.Run("remote", func(t *testing.T) {
+		f, _ := autoPauseHTTPFixture(t, true)
+		raw, _ := diagnosticHTTP(t, f, controllerREDMetrics, f.key, 200)
+		text := string(raw)
+		for _, name := range names {
+			if strings.Contains(text, name) {
+				t.Errorf("remote controller synthesized an unobserved metric: %s", name)
+			}
+		}
+	})
 }
 
 func TestDiagnosticHTTPRealNodePaginationOwnerAndSecretRedaction(t *testing.T) {

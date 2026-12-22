@@ -17,6 +17,7 @@ const (
 // Only authenticated management requests opt in. Unwrap preserves the
 // response controller's read-deadline support during bounded JSON ingestion.
 func (a *Agent) traceManagement(w http.ResponseWriter, r *http.Request, op string) (http.ResponseWriter, *http.Request) {
+	observability.MarkTraceAuthorized(r.Context())
 	if one(r, phaseTraceHeader) != "1" {
 		return w, r
 	}

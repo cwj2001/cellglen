@@ -48,6 +48,9 @@ func TestNodeConditionsInfoAndHeartbeat(t *testing.T) {
 		if r.Method != http.MethodPost || r.URL.Path != "/internal/nodes/heartbeat" {
 			t.Errorf("unexpected heartbeat target: %s %s", r.Method, r.URL.Path)
 		}
+		if tc, ok, err := observability.ExtractTraceparent(r.Header); err != nil || !ok || tc.IsSampled() {
+			t.Error("heartbeat did not propagate an explicit unsampled traceparent")
+		}
 		b, err := io.ReadAll(r.Body)
 		if err != nil {
 			t.Error(err)
