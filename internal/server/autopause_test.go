@@ -689,6 +689,44 @@ func boundTCPWakeRequest() (*http.Request, func()) {
 	return guestproxy.BindStreamIO(httptest.NewRecorder(), r)
 }
 
+func TestRemoteAutoPauseUsesObservedPortPolicy(t *testing.T) {
+	owner := core.ExecutionOwner{NodeID: "node", Incarnation: "birth", Generation: 1}
+	const id, token = "sandbox", "valid-private-traffic-token"
+	for _, tc := range []struct {
+		name   string
+		policy nodeagent.HTTPPortPolicy
+		tcp    bool
+	}{
+		{"dynamic HTTP", nodeagent.HTTPPortPolicy{Mode: "any_app"}, false},
+		{"allowed range", nodeagent.HTTPPortPolicy{Mode: "allowlist", Ranges: []nodeagent.PortRange{{Min: 2999, Max: 3000}}}, false},
+		{"revoked TCP", nodeagent.HTTPPortPolicy{Mode: "allowlist", Ports: []int{3000}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			i := core.Instance{ID: id, Owner: owner, AccessToken: token, AutoPause: true, AutoPauseTimeoutSeconds: 30, State: "remote-hibernated",
+				Ports: []core.PortMapping{{GuestPort: 8080}, {GuestPort: core.EnvdPort}}, Metadata: tcpMetadata(nil, id, []uint16{8080})}
+			p := &wakeProbeService{instance: i, status: http.StatusGone, started: make(chan struct{}), release: make(chan struct{})}
+			close(p.release)
+			n := &executionNode{service: p, info: nodeagent.NodeInfo{Owner: owner, RouteTag: core.ExecutionRouteTag(owner.NodeID, owner.Incarnation, "cluster"),
+				HTTPPorts: []int{8080}, DynamicHTTPPorts: true, HTTPPortPolicy: &tc.policy}}
+			w := (&sandboxGateway{router: newExecutionRouter(time.Minute), wakeBaseCtx: t.Context()}).wakeableDataTarget(n)
+			if tc.tcp {
+				req, finish := boundTCPWakeRequest()
+				defer finish()
+				_, _, err := w.DataTarget(req.Context(), id, token, 8080)
+				var problem *guestproxy.Error
+				if !errors.As(err, &problem) || problem.Status != http.StatusForbidden || p.resumes != 0 || guestproxy.HasTCPGrant(req.Context()) {
+					t.Fatalf("revoked TCP grant initiated wake: %v, resumes=%d", err, p.resumes)
+				}
+				return
+			}
+			target, _, err := w.DataTarget(t.Context(), id, token, 3000)
+			if err != nil || target.Host != "guest" || p.resumes != 1 {
+				t.Fatalf("dynamic port did not wake guest: %v, resumes=%d", err, p.resumes)
+			}
+		})
+	}
+}
+
 func TestAutoPauseTCPRelay(t *testing.T) {
 	owner := core.ExecutionOwner{NodeID: "node", Incarnation: "birth", Generation: 1}
 	const id, token = "sandbox", "valid-private-traffic-token"
@@ -742,8 +780,8 @@ func TestAutoPauseTCPRelay(t *testing.T) {
 				}
 				return &http.Response{StatusCode: tc.retry, Body: http.NoBody}, nil
 			}
-			node := &executionNode{service: p, info: nodeagent.NodeInfo{Owner: owner, RouteTag: core.ExecutionRouteTag(owner.NodeID, owner.Incarnation, "cluster")}}
-			w := (&sandboxGateway{wakeBaseCtx: t.Context()}).wakeableDataTarget(node)
+			node := &executionNode{service: p, info: nodeagent.NodeInfo{Owner: owner, HTTPPorts: []int{8080}, RouteTag: core.ExecutionRouteTag(owner.NodeID, owner.Incarnation, "cluster")}}
+			w := (&sandboxGateway{router: newExecutionRouter(time.Minute), wakeBaseCtx: t.Context()}).wakeableDataTarget(node)
 			_, transport, err := w.DataTarget(req.Context(), id, token, 8080)
 			if err != nil {
 				t.Fatal(err)
@@ -787,8 +825,8 @@ func TestAutoPauseControllerSingleflightAndCredentialFence(t *testing.T) {
 	ports := []core.PortMapping{{GuestPort: 8080}, {GuestPort: core.EnvdPort}}
 	p := &wakeProbeService{instance: core.Instance{ID: id, Owner: owner, AccessToken: token, Ports: ports, AutoPause: true, State: "remote-hibernated"}, status: 409, started: make(chan struct{}), release: make(chan struct{})}
 	p.instance.Metadata = tcpMetadata(nil, id, []uint16{8080})
-	node := &executionNode{service: p, info: nodeagent.NodeInfo{Owner: owner, RouteTag: core.ExecutionRouteTag(owner.NodeID, owner.Incarnation, "cluster")}}
-	gateway := &sandboxGateway{cfg: Config{DefaultTimeoutSeconds: 300, PublicAppPorts: []int{8080}}, wakeBaseCtx: t.Context()}
+	node := &executionNode{service: p, info: nodeagent.NodeInfo{Owner: owner, HTTPPorts: []int{8080}, RouteTag: core.ExecutionRouteTag(owner.NodeID, owner.Incarnation, "cluster")}}
+	gateway := &sandboxGateway{router: newExecutionRouter(time.Minute), cfg: Config{DefaultTimeoutSeconds: 300, PublicAppPorts: []int{8080}}, wakeBaseCtx: t.Context()}
 	w := gateway.wakeableDataTarget(node)
 	denied := func(token string, want int) {
 		t.Helper()

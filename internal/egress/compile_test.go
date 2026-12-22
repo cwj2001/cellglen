@@ -101,6 +101,41 @@ func TestCompileAuthorizationBeforeDNATAndAudit(t *testing.T) {
 	}
 }
 
+func TestPublishedTCPRangesAreCompactAndInboundOnly(t *testing.T) {
+	c := ceiling(Deny)
+	captured := resolved(t, c, Request{})
+	top := topology()
+	top.PreservePublished = true
+	without := compiled(t, c, captured, top)
+	top.PublishedTCP = []uint16{49983, 3000, 3000}
+	top.PublishedTCPRanges = []PortRange{{65535, 65535}, {3001, 3010}, {2990, 3005}, {65534, 65535}}
+	plan := compiled(t, c, captured, top)
+	if !strings.Contains(plan.NamespaceNFT, `iifname "uplink" oifname "tap0" ip daddr 172.30.0.2 ct direction original ct state new tcp dport { 2990-3010, 49983, 65534-65535 } ct mark set 0x0007ffff accept`) {
+		t.Fatalf("incorrect mixed publication: %s", plan.NamespaceNFT)
+	}
+	slices.Reverse(top.PublishedTCPRanges)
+	again, err := Reconstruct(captured, top)
+	if err != nil || again.Digest != plan.Digest {
+		t.Fatalf("publication reconstruction changed: %v", err)
+	}
+	top.PublishedTCPRanges = []PortRange{{1, 65535}}
+	all := compiled(t, c, captured, top)
+	if strings.Count(all.NamespaceNFT, "ct state new tcp dport") != 1 || !strings.Contains(all.NamespaceNFT, "tcp dport 1-65535 ct mark set 0x0007ffff accept") {
+		t.Fatal("any_app must use one range, including envd")
+	}
+	before, _, _ := strings.Cut(without.NamespaceNFT, " chain forward {")
+	after, _, _ := strings.Cut(all.NamespaceNFT, " chain forward {")
+	if before != after || !strings.Contains(after, "ct direction reply ct mark & 0x0000ffff == 0x0000ffff accept") {
+		t.Fatal("publication changed guest-originated traffic classification")
+	}
+	for _, ranges := range [][]PortRange{{{0, 1}}, {{20, 19}}, slices.Repeat([]PortRange{{1, 65535}}, MaxRules+1)} {
+		top.PublishedTCPRanges = ranges
+		if _, err := Compile(c, captured, top); err == nil {
+			t.Fatalf("accepted invalid publication %v", ranges)
+		}
+	}
+}
+
 func TestCompileRefusesMissingOrChangedTopology(t *testing.T) {
 	c := ceiling(Allow)
 	top := topology()

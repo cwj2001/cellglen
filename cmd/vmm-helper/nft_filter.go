@@ -64,6 +64,7 @@ func (p *namespaceParser) allow(number uint32) {
 }
 
 func (p *namespaceParser) ports(r nftExprs, text string) nftExprs {
+	text = strings.TrimSuffix(strings.TrimPrefix(text, "{ "), " }")
 	var ports []egress.PortRange
 	interval := false
 	for item := range strings.SplitSeq(text, ", ") {
@@ -157,17 +158,18 @@ func (p *namespaceParser) filterHooks() {
 		if m == nil {
 			return
 		}
-		port := uint16(p.positive(m[2], 65535))
+		p.published = append(p.published, m[2])
 		if m[1] != p.guest4.String() || m[3] != fmt.Sprintf("0x%08x", mark|65535) {
 			p.fail("inconsistent published address or mark")
 			return
 		}
 		publish := func(r nftExprs) nftExprs {
-			return r.original().state(expr.CtStateBitNEW).l4proto(unix.IPPROTO_TCP).transport(2, 2).eq(be16(port)).setMark(mark | 65535).accept()
+			r = r.original().state(expr.CtStateBitNEW).l4proto(unix.IPPROTO_TCP).transport(2, 2)
+			return p.ports(r, m[2]).setMark(mark | 65535).accept()
 		}
 		p.emit(publish(in().nfproto(unix.NFPROTO_IPV4).network(16, 4).eq(p.guest4.AsSlice())))
 		if p.guest6.IsValid() {
-			p.rule(fmt.Sprintf(inbound+"ip6 saddr %s ip6 daddr %s ct direction original ct state new tcp dport %d ct mark set %s accept", p.uplink6, p.guest6, port, m[3]),
+			p.rule(fmt.Sprintf(inbound+"ip6 saddr %s ip6 daddr %s ct direction original ct state new tcp dport %s ct mark set %s accept", p.uplink6, p.guest6, m[2], m[3]),
 				publish(in().nfproto(unix.NFPROTO_IPV6).network(8, 16).eq(p.uplink6.AsSlice()).network(24, 16).eq(p.guest6.AsSlice())))
 		}
 	}
@@ -207,6 +209,25 @@ func (p *namespaceParser) nat() {
 			return
 		}
 		dest := p.addr(m[2], false)
+		if m[1] == "uplink" {
+			if m[3] != "tcp" || len(p.published) == 0 || p.published[0] != m[4] {
+				p.fail("DNAT publication does not match forward rule")
+				return
+			}
+			p.published = p.published[1:]
+			if m[5] == p.guest4.String() {
+				r := nftExprs{}.iif("uplink").nfproto(unix.NFPROTO_IPV4).network(16, 4).eq(dest.AsSlice()).
+					l4proto(unix.IPPROTO_TCP).transport(2, 2)
+				r = p.ports(r, m[4])
+				p.emit(append(r, &expr.Immediate{Register: 1, Data: p.guest4.AsSlice()},
+					&expr.NAT{Type: expr.NATTypeDestNAT, Family: unix.NFPROTO_IPV4, RegAddrMin: 1}))
+				continue
+			}
+			if m[5] != p.guest4.String()+":"+m[4] {
+				p.fail("invalid published DNAT target")
+				return
+			}
+		}
 		port := uint16(p.positive(m[4], 65535))
 		target, err := netip.ParseAddrPort(m[5])
 		if err != nil || !target.Addr().Is4() || target.Port() == 0 {
@@ -214,6 +235,9 @@ func (p *namespaceParser) nat() {
 			return
 		}
 		p.emit(dnatExprs(m[1], dest, transportProtocol(m[3]), port, target))
+	}
+	if len(p.published) != 0 {
+		p.fail("missing published DNAT")
 	}
 	p.expect("}")
 	p.expect(`chain postrouting { type nat hook postrouting priority srcnat; policy accept; meta nfproto ipv4 oifname "uplink" masquerade; }`)

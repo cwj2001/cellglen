@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -150,6 +151,32 @@ func TestTypedNetworkRequestAndPlanCodecs(t *testing.T) {
 		}
 		if _, err := DecodeNetworkPlan(data); err == nil {
 			t.Fatal("invalid restore declaration accepted")
+		}
+	}
+}
+
+func TestNetworkPlanPublicationReplacement(t *testing.T) {
+	p := NetworkPlan{Policy: policyCapture(t), PublishedTCP: []uint16{49983, 80, 80},
+		PublishedTCPRanges: []egress.PortRange{{65535, 65535}, {1, 3000}, {3000, 65534}}}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeNetworkPlan(raw)
+	if err != nil || !slices.Equal(got.PublishedTCP, []uint16{80, 49983}) || !slices.Equal(got.PublishedTCPRanges, []egress.PortRange{{1, 65535}}) {
+		t.Fatalf("noncanonical publication %v %v: %v", got.PublishedTCP, got.PublishedTCPRanges, err)
+	}
+	for _, ports := range [][]uint16{nil, {}} {
+		raw, _ := json.Marshal(NetworkPlan{Policy: p.Policy, PublishedTCP: ports})
+		got, err := DecodeNetworkPlan(raw)
+		if err != nil || (got.PublishedTCP == nil) != (ports == nil) {
+			t.Fatalf("lost distinction between preserve and clear: %s: %v", raw, err)
+		}
+	}
+	base, _ := json.Marshal(NetworkPlan{Policy: p.Policy})
+	for _, invalid := range []string{`"publishedTCP":[0]`, `"publishedTCP":[65536]`, `"publishedTCPRanges":null`, `"publishedTCPRanges":[[2,1]]`, `"publishedTCPRanges":[[0,80]]`, `"publishedTCPRanges":[[80]]`, `"publishedTCPRanges":[[1,2,3]]`, `"publishedTCPRanges":[[1,65536]]`, `"publishedTCP":[],"publishedTCP":[]`} {
+		if _, err := DecodeNetworkPlan([]byte(strings.TrimSuffix(string(base), "}") + "," + invalid + "}")); err == nil {
+			t.Fatalf("accepted malformed publication: %s", invalid)
 		}
 	}
 }

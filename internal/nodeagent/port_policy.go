@@ -1,13 +1,18 @@
 package nodeagent
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 const (
@@ -102,6 +107,109 @@ func (info *NodeInfo) AllowsHTTPPort(port int) bool {
 
 func (a *Agent) allowsAppPortLocked(port int) bool {
 	return allowsAppPort(a.policy.HTTPPortPolicy, a.cfg.HTTPPorts, port)
+}
+
+// Singletons share the same bounded interval projection as ranges. Envd is
+// independently published by the worker, never authorized here as an app.
+func (a *Agent) publishedTCPRangesLocked() []egress.PortRange {
+	p := a.policy.HTTPPortPolicy
+	ports := a.cfg.HTTPPorts
+	var ranges []PortRange
+	if p != nil {
+		switch p.Mode {
+		case "any_app":
+			return []egress.PortRange{{1, 65535}}
+		case "allowlist":
+			ports, ranges = p.Ports, p.Ranges
+		}
+	}
+	out := make([]egress.PortRange, 0, len(ports)+len(ranges))
+	for _, port := range ports {
+		out = append(out, egress.PortRange{uint16(port), uint16(port)})
+	}
+	for _, r := range ranges {
+		out = append(out, egress.PortRange{uint16(r.Min), uint16(r.Max)})
+	}
+	return out
+}
+
+func (a *Agent) withPublishedTCPRanges(ctx context.Context) context.Context {
+	if a.directPeer == nil {
+		return ctx
+	}
+	a.mu.Lock()
+	ranges := a.publishedTCPRangesLocked()
+	a.mu.Unlock()
+	return worker.WithPublishedTCPRanges(ctx, ranges)
+}
+
+type publishedPortEngine interface {
+	UpdatePublishedPorts(context.Context, core.Instance, []uint16, []egress.PortRange) error
+}
+
+// Pending targets are committed with the policy. A lost reply or failed
+// helper call can be retried at the same revision, without repeatedly
+// advancing generations on slots that already completed.
+func (a *Agent) reconcilePublishedPortsLocked(ctx context.Context) response {
+	engine, ok := a.directPeer.(publishedPortEngine)
+	if !ok {
+		return response{}
+	}
+	version := a.policy.Version
+	var ranges []egress.PortRange
+	var cursor string
+	var result response
+	for {
+		var key string
+		err := a.journal.db.QueryRowContext(ctx, "SELECT key FROM authority WHERE key GLOB 'publishTCP:*' AND key>? ORDER BY key LIMIT 1", cursor).Scan(&key)
+		if errors.Is(err, sql.ErrNoRows) {
+			return result
+		}
+		if err != nil || a.closed {
+			return pending()
+		}
+		cursor = key
+		id := strings.TrimPrefix(key, "publishTCP:")
+		if a.active[id] {
+			// A busy or failing VM must not prevent updating unrelated slots.
+			result = pending()
+			continue
+		}
+		i, phase, err := a.journal.cachedInstance(id)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return pending()
+		}
+		if phase == "ready" || phase == "paused" {
+			if i.ID != id || i.Owner.Generation == 0 || i.Owner != a.owner(i.Owner.Generation) || a.egressIntegrityFencedLocked(id) {
+				result = pending()
+				continue
+			}
+			if ranges == nil {
+				ranges = a.publishedTCPRangesLocked()
+				ctx = worker.WithPublishedReceiptObserver(ctx, a.reattachEgressAudit)
+			}
+			// Reserve just this binding. The helper and its receipt observers
+			// must run outside mu; unrelated sandboxes remain accessible.
+			a.active[id] = true
+			a.mu.Unlock()
+			err = engine.UpdatePublishedPorts(ctx, i, []uint16{core.EnvdPort}, ranges)
+			a.mu.Lock()
+			delete(a.active, id)
+			if errors.Is(err, firecracker.ErrNetworkIntegrity) {
+				_ = a.fenceEgressIntegrityLocked(id)
+			}
+			if a.policy.Version != version || a.closed {
+				return pending()
+			}
+			if err != nil {
+				result = pending()
+				continue
+			}
+		}
+		if _, err := a.journal.db.Exec("DELETE FROM authority WHERE key=?", key); err != nil {
+			return pending()
+		}
+	}
 }
 
 // requestedAppPorts checks the complete sandbox declaration. A TCP grant is

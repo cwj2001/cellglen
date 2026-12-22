@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 func portPolicy(version uint64, p *HTTPPortPolicy) NodePolicy {
@@ -47,6 +49,68 @@ func TestHTTPPortPolicyValidation(t *testing.T) {
 	for port := 0; port <= 65536; port++ {
 		if anyApp.Allows(port) != (port > 0 && port <= 65535 && port != core.EnvdPort) {
 			t.Fatalf("any_app(%d)", port)
+		}
+	}
+}
+
+type publishingPeerEngine struct {
+	admissionPeerEngine
+	created []egress.PortRange
+	updated map[string][]egress.PortRange
+	fail    bool
+}
+
+func (e *publishingPeerEngine) Provision(ctx context.Context, i core.Instance, s core.Storage) (core.LifecycleResult, error) {
+	e.created = worker.PublishedTCPRangesFromContext(ctx)
+	return e.admissionPeerEngine.Provision(ctx, i, s)
+}
+
+func (e *publishingPeerEngine) UpdatePublishedPorts(_ context.Context, i core.Instance, ports []uint16, ranges []egress.PortRange) error {
+	if e.fail || !slices.Contains(ports, core.EnvdPort) {
+		return errors.New("publication failed")
+	}
+	e.updated[i.ID] = slices.Clone(ranges)
+	return nil
+}
+
+func TestDirectPeerPublishesLivePolicyAndRetriesUnfinishedSlots(t *testing.T) {
+	h := peerAdmissionHarness(t)
+	h.cfg.HTTPPorts = []int{8080}
+	e := &publishingPeerEngine{admissionPeerEngine: admissionPeerEngine{h.engine}, updated: make(map[string][]egress.PortRange)}
+	a, err := New(h.cfg, e, h.resources)
+	mustOK(t, err)
+	h.agent = a
+	ctx := t.Context()
+	first, err := a.Create(ctx, h.request())
+	mustOK(t, err)
+	if !slices.Equal(e.created, []egress.PortRange{{8080, 8080}}) {
+		t.Fatalf("static application set not published: %v", e.created)
+	}
+	p := portPolicy(1, &HTTPPortPolicy{Mode: "allowlist", Ports: []int{8080, 9000}, Ranges: []PortRange{{3000, 3010}}})
+	e.fail = true
+	if err := a.ApplyPolicy(ctx, p); err == nil {
+		t.Fatal("acknowledged incomplete native update")
+	}
+	e.fail = false
+	mustOK(t, a.ApplyPolicy(ctx, p))
+	if !slices.Equal(e.updated[first.ID], []egress.PortRange{{8080, 8080}, {9000, 9000}, {3000, 3010}}) {
+		t.Fatalf("running guest did not gain allowed ports: %v", e.updated)
+	}
+	clear(e.updated)
+	mustOK(t, a.ApplyPolicy(ctx, p))
+	if len(e.updated) != 0 {
+		t.Fatal("replay changed an already applied generation")
+	}
+	mustOK(t, a.ApplyPolicy(ctx, portPolicy(2, &HTTPPortPolicy{Mode: "any_app"})))
+	second, err := a.Create(ctx, h.request())
+	mustOK(t, err)
+	if !slices.Equal(e.created, []egress.PortRange{{1, 65535}}) || !slices.Equal(e.updated[first.ID], e.created) || !slices.Equal(second.GuestPorts(), []int{core.EnvdPort}) {
+		t.Fatalf("any_app boot and live publication disagree: %v %v", e.created, e.updated)
+	}
+	mustOK(t, a.ApplyPolicy(ctx, portPolicy(3, &HTTPPortPolicy{Mode: "allowlist"})))
+	for _, id := range []string{first.ID, second.ID} {
+		if got, ok := e.updated[id]; !ok || len(got) != 0 {
+			t.Fatalf("empty allowlist retained inherited ports for %s: %v", id, got)
 		}
 	}
 }

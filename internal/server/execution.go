@@ -590,7 +590,7 @@ func (d *executionRouter) refreshAdmissionObserved(n *executionNode, info nodeag
 		info.PoolIdentity == "" || (n.info.PoolIdentity != "" && info.PoolIdentity != n.info.PoolIdentity) ||
 		info.NativeHomeIdentity == "" || (n.info.NativeHomeIdentity != "" && info.NativeHomeIdentity != n.info.NativeHomeIdentity) ||
 		info.PortMin != n.config.PortMin || info.PortMax != n.config.PortMax ||
-		!slices.Equal(info.HTTPPorts, n.info.HTTPPorts) ||
+		(!info.DynamicHTTPPorts && !slices.Equal(info.HTTPPorts, n.info.HTTPPorts)) ||
 		info.PolicyVersion != n.policyVersion || info.MaxInstances != n.config.MaxInstances || info.MaxSnapshots != n.maxSnapshots {
 		n.placement.info = nil
 		return false
@@ -610,8 +610,8 @@ func (d *executionRouter) refreshAdmissionObserved(n *executionNode, info nodeag
 		n.info.TemplateCatalog = slices.Clone(info.TemplateCatalog)
 		n.catalogGeneration = 0 // admission refreshes are not full owner observations
 	}
-	d.acceptPlacement(n, info, start, time.Now())
 	n.recordPortCapabilities(info, true)
+	d.acceptPlacement(n, info, start, time.Now())
 	n.info.Diagnostics = info.Diagnostics
 	n.info.RemoteHibernate = info.RemoteHibernate
 	n.capabilityObserved = true
@@ -634,7 +634,7 @@ func (d *executionRouter) recordObservation(n *executionNode, info nodeagent.Nod
 	if d.byID[n.config.ID] != n || info.Owner != n.info.Owner || info.RouteTag != n.info.RouteTag ||
 		!n.policyCustodyMatches(&info) ||
 		(n.info.PoolIdentity != "" && info.PoolIdentity != n.info.PoolIdentity) ||
-		(n.capabilityObserved && !slices.Equal(info.HTTPPorts, n.info.HTTPPorts)) ||
+		(n.capabilityObserved && !info.DynamicHTTPPorts && !slices.Equal(info.HTTPPorts, n.info.HTTPPorts)) ||
 		(n.info.NativeHomeIdentity != "" && info.NativeHomeIdentity != n.info.NativeHomeIdentity) ||
 		!d.acceptObservedProfile(n, info, cluster) {
 		if d.byID[n.config.ID] == n {
@@ -646,9 +646,7 @@ func (d *executionRouter) recordObservation(n *executionNode, info nodeagent.Nod
 	// an observation never replaces an existing owner, pool or native home.
 	n.info.PoolIdentity = info.PoolIdentity
 	n.info.NativeHomeIdentity = info.NativeHomeIdentity
-	if !n.capabilityObserved {
-		n.info.HTTPPorts = append([]int(nil), info.HTTPPorts...)
-	}
+	n.recordPortCapabilities(info, !n.capabilityObserved || info.PolicyVersion == n.info.PolicyVersion)
 	if info.TemplateCatalog != nil {
 		n.catalogGeneration = start.generation
 	}
@@ -669,9 +667,6 @@ func (d *executionRouter) recordObservation(n *executionNode, info nodeagent.Nod
 			n.heartbeat.ReadyTemplates = slices.Clone(info.Heartbeat.ReadyTemplates)
 		}
 	}
-	// Static capabilities belong to the validated owner, not its applied policy.
-	// An owner unavailable at startup must relearn them before policy convergence.
-	n.recordPortCapabilities(info, !n.capabilityObserved || info.PolicyVersion == n.info.PolicyVersion)
 	n.info.Diagnostics = info.Diagnostics
 	n.info.RemoteHibernate = info.RemoteHibernate
 	n.capabilityObserved = true
@@ -686,9 +681,17 @@ func (d *executionRouter) recordObservation(n *executionNode, info nodeagent.Nod
 // Full Info owns the export and static capabilities. An older policy
 // observation must not undo the port projection of an acknowledged update.
 func (n *executionNode) recordPortCapabilities(info nodeagent.NodeInfo, currentPolicy bool) {
-	n.info.DynamicHTTPPorts = info.DynamicHTTPPorts
 	n.info.SharedFSExports = maps.Clone(info.SharedFSExports)
 	if currentPolicy {
+		if !slices.Equal(n.info.HTTPPorts, info.HTTPPorts) {
+			// A direct peer owns no host pool allocation for these ports.
+			// Keep the resource sequence fence: a repeated sample or a stale
+			// hint must not revive placement from the old declaration.
+			n.info.HTTPPorts = slices.Clone(info.HTTPPorts)
+			n.placement.info = nil
+			n.placement.hint = nodeagent.PlacementCapacityHint{}
+		}
+		n.info.DynamicHTTPPorts = info.DynamicHTTPPorts
 		n.info.HTTPPortPolicy = nil
 		if info.HTTPPortPolicy != nil {
 			p := *info.HTTPPortPolicy

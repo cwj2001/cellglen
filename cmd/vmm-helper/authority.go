@@ -428,6 +428,7 @@ type state struct {
 	HostStoragePorts        []uint16                       `json:"hostStoragePorts,omitempty"`
 	CredentialBrokerPorts   []uint16                       `json:"credentialBrokerPorts,omitempty"`
 	PublishedTCP            []uint16                       `json:"publishedTCP,omitempty"`
+	PublishedTCPRanges      []egress.PortRange             `json:"publishedTCPRanges,omitempty"`
 	Audit                   firecracker.RunIdentity        `json:"audit"`
 	SpawnConfiguration      firecracker.SpawnConfiguration `json:"spawnConfiguration"`
 	SnapshotID              string                         `json:"snapshotID,omitempty"`

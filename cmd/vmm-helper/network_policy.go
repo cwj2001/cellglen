@@ -524,6 +524,7 @@ func compileNetworkForGen(c firecracker.JailConfig, index int, input firecracker
 		}
 	}
 	t.PublishedTCP = published
+	t.PublishedTCPRanges = input.PublishedTCPRanges
 	t.CredentialBrokerPorts = brokerPorts
 	t.Generation = generation
 	t.PreservePublished = generation > 1
@@ -1174,6 +1175,7 @@ func recordedNetworkPlan(c firecracker.JailConfig, s state, inventory []netip.Ad
 		return egress.RulesetPlan{}, err
 	}
 	t.PublishedTCP, t.CredentialBrokerPorts, t.Generation = s.PublishedTCP, slices.Clone(s.CredentialBrokerPorts), s.Receipt.Generation
+	t.PublishedTCPRanges = s.PublishedTCPRanges
 	t.PreservePublished = s.Receipt.Generation > 1
 	if !s.Policy.IPv6 {
 		t.Guest6, t.Gateway6, t.UplinkHost6, t.UplinkPeer6 = netip.Addr{}, netip.Addr{}, netip.Addr{}, netip.Addr{}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -88,9 +89,32 @@ func PrepareNetwork(ctx context.Context, helper, id string, slot int, request Ne
 	return DecodeNetworkPlan(data)
 }
 
+type publishedTCPRangesKey struct{}
+
+type networkPublication struct {
+	control uint16
+	ranges  []egress.PortRange
+}
+
+// WithPublishedTCPRanges binds the node's routing ceiling to a network start.
+// It is not part of the immutable workload egress capture.
+func WithPublishedTCPRanges(ctx context.Context, control uint16, ranges []egress.PortRange) context.Context {
+	return context.WithValue(ctx, publishedTCPRangesKey{}, networkPublication{control, slices.Clone(ranges)})
+}
+
+func PublishedTCPRangesFromContext(ctx context.Context) []egress.PortRange {
+	pub, _ := ctx.Value(publishedTCPRangesKey{}).(networkPublication)
+	return slices.Clone(pub.ranges)
+}
+
 // ApplyNetwork installs the exact captured declaration and guest-port DNAT.
 // Failure or response loss is not evidence that no namespace was created.
 func ApplyNetwork(ctx context.Context, helper, id string, slot int, plan NetworkPlan, guestPorts []uint16) (NetworkResult, error) {
+	if pub, ok := ctx.Value(publishedTCPRangesKey{}).(networkPublication); ok && plan.PublishedTCPRanges == nil {
+		// Bindings can include inherited ports revoked while a create was queued.
+		// Only the live ceiling and the separately authenticated control port apply.
+		guestPorts, plan.PublishedTCPRanges = []uint16{pub.control}, pub.ranges
+	}
 	if len(guestPorts) > egress.MaxRules {
 		return NetworkResult{}, errors.New("too many published ports")
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"math/bits"
+	"slices"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
@@ -27,6 +28,17 @@ func (s *sandboxGateway) placementLabels(templateID string, selector *LabelSelec
 	if selector == nil && len(ports) == 0 && len(tcp) == 0 && len(sharedDirs) == 0 {
 		return nil, nil
 	}
+	// Both inputs are canonical, distinct lists. A port declared for both
+	// protocols consumes only one guest mapping on a host-pool node.
+	legacyCount := len(ports)
+	for _, port := range tcp {
+		if legacyCount > nodeagent.PlacementMaxHTTPPorts {
+			break
+		}
+		if _, found := slices.BinarySearch(ports, int(port)); !found {
+			legacyCount++
+		}
+	}
 	s.router.mu.RLock()
 	defer s.router.mu.RUnlock()
 	scores := make(labelScores)
@@ -34,6 +46,9 @@ func (s *sandboxGateway) placementLabels(templateID string, selector *LabelSelec
 nodes:
 	for _, n := range s.router.byID {
 		if _, ok := n.templateFor(templateID); !ok && n.capabilityObserved {
+			continue
+		}
+		if !n.info.DynamicHTTPPorts && legacyCount > nodeagent.PlacementMaxHTTPPorts {
 			continue
 		}
 		for _, port := range ports {

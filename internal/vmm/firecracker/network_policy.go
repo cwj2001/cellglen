@@ -31,6 +31,10 @@ type NetworkPlan struct {
 	Restore               bool            `json:"restore,omitempty"`
 	HostStoragePorts      []uint16        `json:"hostStoragePorts,omitempty"`
 	CredentialBrokerPorts []uint16        `json:"credentialBrokerPorts,omitempty"`
+	// On net-update omission preserves both fields; supplying either replaces
+	// the entire publication, including an explicit empty set.
+	PublishedTCP       []uint16           `json:"publishedTCP,omitzero"`
+	PublishedTCPRanges []egress.PortRange `json:"publishedTCPRanges,omitzero"`
 }
 
 // NetworkReceipt records a completed application, not desired policy. Native
@@ -121,7 +125,7 @@ func objectFields(data []byte, allowed ...string) (map[string]json.RawMessage, e
 }
 
 func DecodeNetworkPlan(data []byte) (NetworkPlan, error) {
-	fields, err := objectFields(data, "policy", "hostStoragePorts", "credentialBrokerPorts", "restore")
+	fields, err := objectFields(data, "policy", "hostStoragePorts", "credentialBrokerPorts", "restore", "publishedTCP", "publishedTCPRanges")
 	if err != nil {
 		return NetworkPlan{}, err
 	}
@@ -130,6 +134,31 @@ func DecodeNetworkPlan(data []byte) (NetworkPlan, error) {
 		return NetworkPlan{}, err
 	}
 	result := NetworkPlan{Policy: p}
+	if raw, present := fields["publishedTCP"]; present {
+		if json.Unmarshal(raw, &result.PublishedTCP) != nil || len(result.PublishedTCP) > egress.MaxRules || slices.Contains(result.PublishedTCP, 0) {
+			return NetworkPlan{}, errors.New("invalid published ports")
+		}
+		slices.Sort(result.PublishedTCP)
+		result.PublishedTCP = slices.Compact(result.PublishedTCP)
+	}
+	if raw, present := fields["publishedTCPRanges"]; present {
+		// json.Unmarshal into [2]uint16 would silently discard extra endpoints.
+		var pairs [][]uint16
+		if json.Unmarshal(raw, &pairs) != nil || len(pairs) > egress.MaxRules {
+			return NetworkPlan{}, errors.New("invalid published port ranges")
+		}
+		ranges := make([]egress.PortRange, len(pairs))
+		for n, pair := range pairs {
+			if len(pair) != 2 {
+				return NetworkPlan{}, errors.New("invalid published port interval")
+			}
+			ranges[n] = egress.PortRange(pair)
+		}
+		result.PublishedTCPRanges, err = egress.NormalizePublishedTCPRanges(ranges)
+		if err != nil {
+			return NetworkPlan{}, err
+		}
+	}
 	if raw, present := fields["restore"]; present {
 		if json.Unmarshal(raw, &result.Restore) != nil {
 			return NetworkPlan{}, errors.New("invalid network restore intent")

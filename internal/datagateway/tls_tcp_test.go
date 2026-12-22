@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -61,6 +62,107 @@ func TestOptionalTCPTLSConfig(t *testing.T) {
 	defer cancel()
 	if conflict.Serve(ctx) == nil {
 		t.Fatal("HTTPS continued with a failed TCP bind")
+	}
+}
+
+// net.Pipe never buffers. Hold each interrupted Write just before it returns
+// so that permit ownership can be checked independently of socket teardown.
+type stalledTunnelConn struct {
+	net.Conn
+	entered, interrupted chan struct{}
+	resume               chan struct{}
+}
+
+func (c *stalledTunnelConn) Write(p []byte) (int, error) {
+	if c.entered == nil {
+		return c.Conn.Write(p)
+	}
+	close(c.entered)
+	n, err := c.Conn.Write(p)
+	close(c.interrupted)
+	<-c.resume
+	return n, err
+}
+
+type leasedTunnelTransport struct {
+	guest net.Conn
+	lease context.Context
+}
+
+func (l leasedTunnelTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	h := http.Header{"Upgrade": {guestproxy.TCPTunnelUpgradeProtocol}}
+	h.Set(guestproxy.HeaderTCPTunnelVersion, guestproxy.TCPTunnelProtocolVersion)
+	return &http.Response{StatusCode: http.StatusSwitchingProtocols, Header: h, Body: l.guest, Request: r.WithContext(l.lease)}, nil
+}
+
+func TestColocatedTLSRevocationInterruptsBlockedWrites(t *testing.T) {
+	ca := newCA(t)
+	files := ca.identity("tcp.example")
+	cert, err := tls.LoadX509KeyPair(files.CertFile, files.KeyFile)
+	must(t, err)
+	raw, downstream := net.Pipe()
+	defer downstream.Close()
+	outer := &stalledTunnelConn{Conn: raw}
+	defer outer.Close()
+	server := tls.Server(outer, &tls.Config{Certificates: []tls.Certificate{cert}, SessionTicketsDisabled: true})
+	client := tls.Client(downstream, &tls.Config{ServerName: "tcp.example", RootCAs: ca.roots})
+	handshake := make(chan error, 1)
+	go func() { handshake <- server.HandshakeContext(t.Context()) }()
+	must(t, client.HandshakeContext(t.Context()))
+	must(t, <-handshake)
+
+	upstream, guest := net.Pipe()
+	defer guest.Close()
+	inner := &stalledTunnelConn{Conn: upstream}
+	defer inner.Close()
+	for _, c := range []*stalledTunnelConn{outer, inner} {
+		c.entered, c.interrupted, c.resume = make(chan struct{}), make(chan struct{}), make(chan struct{})
+		defer func() {
+			select {
+			case <-c.resume:
+			default:
+				close(c.resume)
+			}
+		}()
+	}
+	lease, revoke := context.WithCancel(t.Context())
+	defer revoke()
+	target := forwardingOrigin{target: url.URL{Scheme: "http", Host: "guest"}, transport: leasedTunnelTransport{inner, lease}}
+	h := NewHandlerWithOptions(nil, HandlerOptions{MaxConcurrentTCPTunnels: 1})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.serveSignedTCP(t.Context(), server, guestproxy.TCPSNIAuth{SandboxID: "sandbox", Port: 3000}, target)
+	}()
+	go client.Write([]byte("request"))
+	go guest.Write([]byte("reply"))
+	for _, c := range []*stalledTunnelConn{outer, inner} {
+		select {
+		case <-c.entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("copy did not enter a blocked write")
+		}
+	}
+	revoke()
+	deadline := time.After(250 * time.Millisecond)
+	for _, c := range []*stalledTunnelConn{outer, inner} {
+		select {
+		case <-c.interrupted:
+		case <-deadline:
+			t.Fatal("revocation waited on a blocked tunnel write")
+		}
+		if h.tunnels.Active() != 1 {
+			t.Fatal("permit released before both copies exited")
+		}
+		close(c.resume)
+	}
+	select {
+	case <-done:
+		if h.tunnels.Active() != 0 {
+			t.Fatal("revoked tunnel retained its permit")
+		}
+	case <-deadline:
+		t.Fatal("revoked tunnel did not join both copies")
 	}
 }
 
