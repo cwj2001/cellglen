@@ -607,7 +607,7 @@ func TestDiskQuotaShrinkRetainsAllCacheReservations(t *testing.T) {
 				frame.totalBytes--
 				n, _ = openDiskNumeric(t, state, &smaller, frame, Guaranteed)
 			} else {
-				cfg := NodeResourceConfig{StateDir: state, MemoryPoolBytes: 8 << 30, Disk: &smaller}
+				cfg := NodeResourceConfig{StateDir: state, MemoryPolicy: MeasuredHeadroom, MemoryPoolBytes: 4 << 30, Disk: &smaller}
 				bad, err := openNodeResources(cfg, newDiskNumericReader(testDiskFrame()), time.Hour)
 				if err == nil {
 					bad.Close()
@@ -615,6 +615,19 @@ func TestDiskQuotaShrinkRetainsAllCacheReservations(t *testing.T) {
 				}
 				if !strings.Contains(err.Error(), "retaining all cache reservations") {
 					t.Fatalf("unsafe cache shrink failed for the wrong reason: %v", err)
+				}
+				// Read the committed ledger before another explicit assignment
+				// could hide a partially applied memory shrink.
+				db, err := OpenSQLiteWALReader(url.URL{Scheme: "file", Path: filepath.Join(state, "resources.sqlite")})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var mode MemoryPolicy
+				var pool int64
+				err = db.QueryRow("SELECT mode,pool FROM policy WHERE id=1").Scan(&mode, &pool)
+				db.Close()
+				if err != nil || mode != Guaranteed || pool != 8<<30 {
+					t.Fatalf("cache rejection partially committed memory policy %s/%d: %v", mode, pool, err)
 				}
 				n, _ = openDiskNumeric(t, state, original, testDiskFrame(), Guaranteed)
 				want = *original

@@ -48,6 +48,13 @@ func (q *QuotaTracker) remove(ino uint64, size int64) {
 	}
 }
 
-func (q *QuotaTracker) statfs() StatFS {
-	return StatFS{Bytes: max(q.bytes, q.maxBytes), FreeBytes: max(0, q.maxBytes-q.bytes), Inodes: max(q.inodes, q.maxInodes), FreeInodes: max(0, q.maxInodes-q.inodes)}
+func (q *QuotaTracker) statfs(readOnly bool) StatFS {
+	stats := StatFS{Bytes: max(q.bytes, q.maxBytes), Inodes: max(q.inodes, q.maxInodes)}
+	// Read-only trees need not have been scanned. Their uncharged contents
+	// are not evidence of writable space, even on a shared quota tracker.
+	if !readOnly {
+		stats.FreeBytes = max(0, q.maxBytes-q.bytes)
+		stats.FreeInodes = max(0, q.maxInodes-q.inodes)
+	}
+	return stats
 }

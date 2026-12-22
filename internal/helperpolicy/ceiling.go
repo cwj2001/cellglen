@@ -6,7 +6,61 @@ import (
 	"strings"
 
 	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
+
+// VerifyTransition binds both decoded policies to the helper's observed
+// digests using one host inventory. A change in host topology, an unrelated
+// policy file or a lost grant cannot be explained away as a control update.
+func VerifyTransition(old, next firecracker.JailConfig, hosts []netip.Addr, saved, current string) bool {
+	if requiresDrain(old, next) {
+		return false
+	}
+	before, err := old.NetworkTopology(1, hosts)
+	if err != nil {
+		return false
+	}
+	after, err := next.NetworkTopology(1, hosts)
+	if err != nil {
+		return false
+	}
+	previous, grants, err := egress.InspectCeiling(old.BoundCeiling(before))
+	if err != nil || previous != saved {
+		return false
+	}
+	proposed, expanded, err := egress.InspectCeiling(next.BoundCeiling(after))
+	if err != nil || proposed != current || !rulesCover(expanded, grants) {
+		return false
+	}
+	// The host control filter also covers infrastructure and explicit
+	// protected exceptions, independently of the namespace ruleset.
+	controls := func(c firecracker.JailConfig) []netip.Prefix {
+		ps := slices.Clip(c.ControlCIDRs)
+		for _, a := range c.ControlAddresses {
+			ps = append(ps, netip.PrefixFrom(a, a.BitLen()))
+		}
+		return ps
+	}
+	prior := controls(old)
+	slices.SortFunc(prior, netip.Prefix.Compare)
+	for _, p := range controls(next) {
+		for _, rules := range [][]egress.Rule{old.Egress.Infrastructure, old.Egress.ProtectedAllow} {
+			for _, r := range rules {
+				if !p.Overlaps(r.CIDR) {
+					continue
+				}
+				overlap := p
+				if r.CIDR.Bits() > p.Bits() {
+					overlap = r.CIDR
+				}
+				if !prefixCovered(overlap, prior) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
 
 // Compare normalized declarations, keeping each grant surface independent. A
 // wider workload rule cannot compensate for a lost resolver pin, protected
@@ -136,25 +190,27 @@ func protectionWithin(proposed, old []netip.Prefix) bool {
 	previous := append(egress.ProtectedPrefixes(), old...)
 	slices.SortFunc(previous, func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) })
 	for _, guard := range proposed {
-		cursor, last := guard.Addr(), prefixLast(guard)
-		covered := false
-		for _, p := range previous {
-			if cursor.Less(p.Addr()) {
-				break
-			}
-			if p.Contains(cursor) {
-				if p.Contains(last) {
-					covered = true
-					break
-				}
-				cursor = prefixLast(p).Next()
-			}
-		}
-		if !covered {
+		if !prefixCovered(guard, previous) {
 			return false
 		}
 	}
 	return true
+}
+
+func prefixCovered(guard netip.Prefix, previous []netip.Prefix) bool {
+	cursor, last := guard.Addr(), prefixLast(guard)
+	for _, p := range previous {
+		if cursor.Less(p.Addr()) {
+			break
+		}
+		if p.Contains(cursor) {
+			if p.Contains(last) {
+				return true
+			}
+			cursor = prefixLast(p).Next()
+		}
+	}
+	return false
 }
 
 func prefixLast(prefix netip.Prefix) netip.Addr {

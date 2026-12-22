@@ -655,13 +655,13 @@ func NewDomainDestinationPolicy(ceiling Ceiling, captured Captured, extraProtect
 	if err != nil {
 		return nil, err
 	}
-	extra, err := normalizePrefixes(extraProtected)
+	extra, err := normalizePrefixes(extraProtected, maxProtectionPrefixes)
 	if err != nil {
 		return nil, err
 	}
 	if len(extra) > 0 {
 		c.Protected = append(slices.Clone(c.Protected), extra...)
-		c.Protected, err = normalizePrefixes(c.Protected)
+		c.Protected, err = normalizePrefixes(c.Protected, maxProtectionPrefixes)
 		if err != nil {
 			return nil, err
 		}
@@ -738,7 +738,7 @@ func ReconstructDomainDestinationPolicyForTopology(captured Captured, extraProte
 	if captured.IPv6 != top.Guest6.IsValid() {
 		return nil, fmt.Errorf("IPv6 policy requires matching routed topology")
 	}
-	extra, err := normalizePrefixes(extraProtected)
+	extra, err := normalizePrefixes(extraProtected, maxProtectionPrefixes)
 	if err != nil {
 		return nil, err
 	}

@@ -2,6 +2,7 @@ package firecracker
 
 import (
 	"encoding/json"
+	"errors"
 	"math"
 	"net/netip"
 	"os"
@@ -9,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/cwj2001/cellglen/internal/egress"
 )
 
 func TestJailControlInventory(t *testing.T) {
@@ -56,6 +59,24 @@ func TestJailControlInventory(t *testing.T) {
 	c.ControlCIDRs = append(c.ControlCIDRs, c.ControlCIDRs[0])
 	if _, err := decode(c); err == nil {
 		t.Fatal("more than 64 prefixes accepted before deduplication")
+	}
+}
+
+func TestJailRejectsDerivedGrantExpansionBeforePublication(t *testing.T) {
+	c := policyConfig()
+	c.NetworkIPv6 = &RoutedIPv6{GuestPrefix: netip.MustParsePrefix("2001:db8:100::/48"), UplinkPrefix: netip.MustParsePrefix("2001:db8:200::/112")}
+	c.Egress = egress.Ceiling{Version: 1, Mode: egress.Allow, IPv6: egress.IPv6{Enabled: true}}
+	// Widely separated singletons split a broad IPv6 grant into more rules
+	// than can be represented, despite fitting every raw inventory limit.
+	for i := range 24 {
+		c.ControlAddresses = append(c.ControlAddresses, netip.AddrFrom16([16]byte{0x26, byte(i), 15: 1}))
+	}
+	data, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeJailConfig(data); !errors.Is(err, egress.ErrExpansion) {
+		t.Fatalf("uncompilable control inventory accepted: %v", err)
 	}
 }
 

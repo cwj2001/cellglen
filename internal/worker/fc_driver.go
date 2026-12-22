@@ -4,11 +4,12 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/netip"
 	"os"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/fctemplate"
-	"github.com/cwj2001/cellglen/internal/sharedfs"
+	"github.com/cwj2001/cellglen/internal/helperpolicy"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
@@ -69,6 +70,47 @@ func (d fcDriverAdapter) FirecrackerVersion(ctx context.Context) (string, error)
 
 var loadFCJailConfig = firecracker.LoadJailConfig
 
+// Policy publication replaces the root-owned inode. Revalidate only on a
+// change, while holding netMu, before any allocator can use the new range.
+func (f *Firecracker) refreshJailLocked() error {
+	if f.jail == nil {
+		return nil
+	}
+	info, err := os.Lstat(firecracker.JailConfigPath)
+	if err != nil {
+		return err
+	}
+	if prev := f.jailFile; prev != nil && os.SameFile(prev, info) && prev.ModTime() == info.ModTime() && prev.Mode() == info.Mode() && prev.Size() == info.Size() {
+		return nil
+	}
+	next, err := loadFCJailConfig(firecracker.JailConfigPath)
+	if err != nil {
+		return err
+	}
+	if !helperpolicy.SameAuthority(*f.jail, next) || next.Slots < f.maxSlots {
+		return errors.New("Firecracker jail authority changed; drain and reopen required")
+	}
+	f.jail, f.jailFile, f.maxSlots = &next, info, next.Slots
+	return nil
+}
+
+// EgressPolicy supplies evidence only. The agent independently binds this
+// projection to the digest returned by the privileged planner.
+func (f *Firecracker) EgressPolicy() (firecracker.JailConfig, []netip.Addr, error) {
+	f.netMu.Lock()
+	err := f.refreshJailLocked()
+	c := f.jail
+	f.netMu.Unlock()
+	if err != nil {
+		return firecracker.JailConfig{}, nil, err
+	}
+	if c == nil {
+		return firecracker.JailConfig{}, nil, errors.New("Firecracker jail authority unavailable")
+	}
+	hosts, err := helperpolicy.HostInventory(*c)
+	return *c, hosts, err
+}
+
 // NewFirecracker opens one or more operator-built pristine templates. The drive
 // path in each snapshot is the constant jail path, so templates are independent
 // of Home.
@@ -110,7 +152,7 @@ func NewFirecracker(c Config, resources *NodeResources) (*Firecracker, error) {
 	tr.DisableCompression = true
 	tr.DisableKeepAlives = true
 	w := &Worker{config: c, resources: resources, client: &http.Client{Transport: tr, Timeout: time.Duration(c.OperationTimeoutSeconds) * time.Second}}
-	f := &Firecracker{w: w, balloon: balloon, maxSlots: jail.Slots, mountGuestVolumes: true,
+	f := &Firecracker{w: w, balloon: balloon, jail: &jail, maxSlots: jail.Slots, mountGuestVolumes: true,
 		driver: fcDriverAdapter{&firecracker.Driver{Root: c.Home, Helper: c.Helper, DiskLimits: limits}}}
 	f.jailStateDir = jail.StateDir
 	f.configureGuestTransport(tr)
@@ -139,11 +181,9 @@ func NewFirecracker(c Config, resources *NodeResources) (*Firecracker, error) {
 		}
 	}
 	if c.SharedFS != nil {
-		manager, err := sharedfs.NewManager(*c.SharedFS)
-		if err != nil {
+		if err := f.ReloadSharedFS(*c.SharedFS); err != nil {
 			return nil, err
 		}
-		f.sharedFS.Store(manager)
 	}
 	return f, nil
 }

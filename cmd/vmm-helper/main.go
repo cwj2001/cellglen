@@ -257,7 +257,7 @@ func (h *authority) configureHostIPv6(n int) error {
 		if err != nil {
 			return err
 		}
-		guest6, _, host6, peer6 := slotIPv6(h.config, n)
+		guest6, _, host6, peer6 := h.config.SlotIPv6(n)
 		if native {
 			return configureHostIPv6Native(veth(n), guest6, host6, peer6)
 		}
@@ -351,7 +351,7 @@ func (h *authority) configureSlotNS(s state, warm bool, host, peer string, vmUID
 			if err != nil {
 				return err
 			}
-			_, gateway6, host6, peer6 := slotIPv6(h.config, n)
+			_, gateway6, host6, peer6 := h.config.SlotIPv6(n)
 			if native {
 				err = configureSlotIPv6Native(gateway6, host6, peer6)
 			} else {
@@ -763,7 +763,7 @@ func (h *authority) issueNetworkReceipt(s *state, out io.Writer, p namespaceProj
 	}
 	guest := firecracker.GuestNetwork{Slot: s.Index, PolicyDigest: s.Policy.Digest}
 	if s.Policy.IPv6 {
-		address, gateway, _, _ := slotIPv6(h.config, s.Index)
+		address, gateway, _, _ := h.config.SlotIPv6(s.Index)
 		guest.IPv6 = &firecracker.GuestIPv6{Address: netip.PrefixFrom(address, 64), Gateway: gateway}
 	}
 	return json.NewEncoder(out).Encode(firecracker.NetworkResult{Namespace: namespace(s.Index), Tap: "tap0", GuestMAC: "06:00:ac:1e:00:02", Guest: guest, Receipt: s.Receipt})

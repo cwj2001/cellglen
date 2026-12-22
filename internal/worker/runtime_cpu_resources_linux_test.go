@@ -156,7 +156,7 @@ func runtimeCPUSQLAuthority(t *testing.T, dir string) *NodeResources {
 
 func runtimeCPUEnrollSQL(t *testing.T, n *NodeResources) {
 	t.Helper()
-	if err := n.prepareRuntimeCPUPolicy(); err != nil {
+	if err := n.withPolicyTx(n.prepareRuntimeCPUPolicy); err != nil {
 		t.Fatal(err)
 	}
 	var pool int64
@@ -164,7 +164,7 @@ func runtimeCPUEnrollSQL(t *testing.T, n *NodeResources) {
 		t.Fatal(err)
 	}
 	if pool == 0 {
-		if err := n.assignRuntimeCPUPool(n.cfg.MemoryPoolBytes); err != nil {
+		if err := n.withPolicyTx(n.assignRuntimeCPUPool); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -274,7 +274,7 @@ func TestRuntimeCPUEnrollmentRequiresActualResidentDrain(t *testing.T) {
 			if !drained {
 				runtimeCPUSQLReservation(t, n, "existing")
 			}
-			err := n.prepareRuntimeCPUPolicy()
+			err := n.withPolicyTx(n.prepareRuntimeCPUPolicy)
 			if !drained {
 				if err == nil {
 					t.Fatal("enrolled a nonempty pool")
@@ -293,7 +293,7 @@ func TestRuntimeCPUEnrollmentRequiresActualResidentDrain(t *testing.T) {
 			if err = n.db.QueryRow("SELECT memory_mode,pool FROM policy WHERE id=1").Scan(&mode, &pool); err != nil || mode != string(MeasuredHeadroom) || pool != 4<<30 {
 				t.Fatalf("drained enrollment discarded memory policy: %s %d %v", mode, pool, err)
 			}
-			if err = n.validateRuntimeCPUPolicy(); err != nil {
+			if err = n.verifyRuntimeCPUPolicy(); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -324,7 +324,7 @@ func TestRuntimeCPUImmutablePolicyRejectsMismatchWithoutRewriting(t *testing.T) 
 				t.Fatal(err)
 			}
 			tc.change(n)
-			if err = n.prepareRuntimeCPUPolicy(); err == nil {
+			if err = n.withPolicyTx(n.prepareRuntimeCPUPolicy); err == nil {
 				t.Fatal("reinterpreted immutable original CPU policy")
 			}
 			var retained string
@@ -379,7 +379,7 @@ func TestRuntimeCPUEmptyCustodyRebindRequiresOriginalRootAndParentPolicy(t *test
 			if !tc.wantRebind {
 				n.cfg.RuntimeCPU.Weight++
 			}
-			err := n.prepareRuntimeCPUPolicy()
+			err := n.withPolicyTx(n.prepareRuntimeCPUPolicy)
 			if tc.wantRebind {
 				if err != nil {
 					t.Fatal(err)
@@ -552,7 +552,7 @@ func TestRuntimeCPUPlacementRequiresOriginalConfiguredReceiptAndOneAttempt(t *te
 
 func TestRuntimeCPUInterruptedEnrollmentStillBindsImmutablePolicy(t *testing.T) {
 	n := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "node"))
-	if err := n.prepareRuntimeCPUPolicy(); err != nil {
+	if err := n.withPolicyTx(n.prepareRuntimeCPUPolicy); err != nil {
 		t.Fatal(err)
 	}
 	var pool int64
@@ -560,18 +560,18 @@ func TestRuntimeCPUInterruptedEnrollmentStillBindsImmutablePolicy(t *testing.T) 
 		t.Fatalf("initial pool assignment was invented: pool=%d err=%v", pool, err)
 	}
 	n.cfg.RuntimeCPU.Weight++
-	if err := n.prepareRuntimeCPUPolicy(); err == nil {
+	if err := n.withPolicyTx(n.prepareRuntimeCPUPolicy); err == nil {
 		t.Fatal("interrupted enrollment silently rewrote explicit CPU policy")
 	}
-	if err := n.assignRuntimeCPUPool(8 << 30); err == nil {
+	if err := n.withPolicyTx(n.assignRuntimeCPUPool); err == nil {
 		t.Fatal("initial pool assignment reinterpreted immutable CPU policy")
 	}
 	n.cfg.RuntimeCPU.Weight--
-	if err := n.assignRuntimeCPUPool(8 << 30); err != nil {
+	if err := n.withPolicyTx(n.assignRuntimeCPUPool); err != nil {
 		t.Fatalf("original policy could not complete enrollment: %v", err)
 	}
 	n.cfg.RuntimeCPU.Weight++
-	if err := n.prepareRuntimeCPUPolicy(); err != nil {
+	if err := n.withPolicyTx(n.prepareRuntimeCPUPolicy); err != nil {
 		t.Fatalf("completed and drained enrollment rejected new limits: %v", err)
 	}
 	if err := n.verifyRuntimeCPUPolicy(); err != nil {
@@ -603,7 +603,7 @@ func TestRuntimeCPUCheckpointFailureRetainsVersionedEnrollment(t *testing.T) {
 	if err = n.checkpointRuntimeCPUPolicy(); err == nil {
 		t.Fatal("checkpoint ignored the original reader's retained WAL snapshot")
 	}
-	if err = n.validateRuntimeCPUPolicy(); err != nil {
+	if err = n.verifyRuntimeCPUPolicy(); err != nil {
 		t.Fatalf("checkpoint failure erased enabled enrollment: %v", err)
 	}
 	var mode string
@@ -638,7 +638,7 @@ func TestRuntimeCPUCopiedDatabaseCannotAdoptOriginalCustody(t *testing.T) {
 	if copied.identity != first.identity {
 		t.Fatal("fixture did not retain the copied pool UUID")
 	}
-	if err = copied.prepareRuntimeCPUPolicy(); err == nil {
+	if err = copied.withPolicyTx(copied.prepareRuntimeCPUPolicy); err == nil {
 		t.Fatal("copied database/pool UUID adopted original CPU custody")
 	}
 	record, err := copied.readRuntimeCPURun("original")
@@ -658,7 +658,7 @@ func TestRuntimeCPUClosePreservesUnsettledOriginalDatabaseState(t *testing.T) {
 		t.Fatal(err)
 	}
 	reopened := runtimeCPUSQLAuthority(t, dir)
-	if err := reopened.prepareRuntimeCPUPolicy(); err != nil {
+	if err := reopened.withPolicyTx(reopened.prepareRuntimeCPUPolicy); err != nil {
 		t.Fatal(err)
 	}
 	record, err := reopened.readRuntimeCPURun("original")

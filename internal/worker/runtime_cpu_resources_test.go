@@ -3,11 +3,69 @@
 package worker
 
 import (
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestResourcePoliciesCommitTogether(t *testing.T) {
+	n := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "node"))
+	n.cfg.Disk = testDiskConfig(t.TempDir())
+	monitor, frame, err := openDiskDomainMonitor(n.cfg.Disk.Root, n.cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer monitor.close()
+	n.disk = &diskQuotaResources{monitor: monitor, rootID: monitor.rootID, stateID: monitor.stateID, sameFS: monitor.sameFS}
+	n.reader = newDiskNumericReader(testDiskFrame())
+	apply := func() error {
+		return n.withPolicyTx(func(tx *sql.Tx) error { return n.prepareResourcePolicies(tx, frame) })
+	}
+	if err := apply(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.db.Exec(`INSERT INTO disk_cache(key,kind,owner,bytes,inodes,allocated_bytes,allocated_inodes,phase)
+		VALUES('retained','template',?,1024,8,0,0,'unknown')`, n.cfg.Disk.Root); err != nil {
+		t.Fatal(err)
+	}
+	check := func(pool int64, weight uint64, bytes, inodes int64) {
+		t.Helper()
+		var gotPool, gotBytes, gotInodes int64
+		var gotWeight uint64
+		err := n.db.QueryRow(`SELECT pool,cpu_weight,pool_bytes,cache_budget_inodes FROM policy CROSS JOIN disk_policy`).
+			Scan(&gotPool, &gotWeight, &gotBytes, &gotInodes)
+		if err != nil || gotPool != pool || gotWeight != weight || gotBytes != bytes || gotInodes != inodes {
+			t.Fatalf("persisted memory/CPU/disk/cache = %d/%d/%d/%d: %v", gotPool, gotWeight, gotBytes, gotInodes, err)
+		}
+	}
+	n.cfg.MemoryPoolBytes = 4 << 30
+	n.cfg.RuntimeCPU.Weight = 200
+	n.cfg.Disk.PoolBytes = 2 << 30
+	n.cfg.Disk.CacheBudgetInodes = 7
+	if err := apply(); err == nil || !strings.Contains(err.Error(), "retaining all cache reservations") {
+		t.Fatalf("expected retained-cache rejection: %v", err)
+	}
+	check(8<<30, 100, 4<<30, 64)
+	n.cfg.Disk.CacheBudgetInodes = 8
+	n.cfg.MemoryPoolBytes = 1 << 60
+	if err := apply(); err == nil || !strings.Contains(err.Error(), "current total memory limit") {
+		t.Fatalf("expected memory rejection: %v", err)
+	}
+	check(8<<30, 100, 4<<30, 64)
+	n.cfg.MemoryPoolBytes = 4 << 30
+	n.cfg.RuntimeCPU.Weight = 10001
+	if err := apply(); err == nil || !strings.Contains(err.Error(), "kernel bounds") {
+		t.Fatalf("expected CPU rejection: %v", err)
+	}
+	check(8<<30, 100, 4<<30, 64)
+	n.cfg.RuntimeCPU.Weight = 200
+	if err := apply(); err != nil {
+		t.Fatal(err)
+	}
+	check(4<<30, 200, 2<<30, 8)
+}
 
 func TestRuntimeCPUReopenPolicyChangesRequireDrainedAuthority(t *testing.T) {
 	for _, tc := range []struct {
@@ -39,7 +97,7 @@ func TestRuntimeCPUReopenPolicyChangesRequireDrainedAuthority(t *testing.T) {
 					n.cfg.RuntimeCPU.QuotaUS, n.cfg.RuntimeCPU.PeriodUS, n.cfg.RuntimeCPU.Weight = 150000, 125000, 200
 				}
 				wantRoot, wantPolicy := before, oldPolicy
-				err := n.prepareRuntimeCPUPolicy()
+				err := n.withPolicyTx(n.prepareRuntimeCPUPolicy)
 				if custody == "drained" {
 					if err != nil {
 						t.Fatal(err)
@@ -89,7 +147,7 @@ func TestRuntimeCPUDrainedReconfigurationChecksEachLimit(t *testing.T) {
 			runtimeCPUEnrollSQL(t, n)
 			old := *n.cfg.RuntimeCPU
 			tc.change(n.cfg.RuntimeCPU)
-			err := n.prepareRuntimeCPUPolicy()
+			err := n.withPolicyTx(n.prepareRuntimeCPUPolicy)
 			if tc.wantError == "" {
 				if err != nil {
 					t.Fatal(err)
@@ -114,7 +172,7 @@ func TestRuntimeCPUReconfigurationRefusesChangedAuthorityIdentity(t *testing.T) 
 		t.Fatal(err)
 	}
 	n.cfg.RuntimeCPU.Weight++
-	if err := n.prepareRuntimeCPUPolicy(); !errors.Is(err, errRuntimeCPUPolicyMismatch) {
+	if err := n.withPolicyTx(n.prepareRuntimeCPUPolicy); !errors.Is(err, errRuntimeCPUPolicyMismatch) {
 		t.Fatalf("reconfiguration with a changed database/lock receipt: %v", err)
 	}
 	var authority string

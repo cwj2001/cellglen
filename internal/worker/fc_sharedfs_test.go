@@ -54,6 +54,31 @@ func (d *fcSharedFSTestDriver) Restore(ctx context.Context, id string, snap fcSn
 	return d.fcRewindDriver.Restore(ctx, id, snap, disk, n, p)
 }
 
+func TestFirecrackerReloadSharedFSFromDisabled(t *testing.T) {
+	f := new(Firecracker)
+	defer f.CloseSharedFS()
+	mounts := []firecracker.SharedDirMountSpec{{Name: "docs", GuestPath: "/mnt/shared", ReadOnly: true}}
+	fcMust(t, f.ReloadSharedFS(sharedfs.Config{}))
+	if !errors.Is(f.validateSharedFS(mounts), sharedfs.ErrDisabled) {
+		t.Fatal("disabled worker allowed mounts")
+	}
+	cfg := sharedfs.Config{Enabled: true, Exports: []sharedfs.ExportConfig{sharedfs.DefaultExportConfig("docs", t.TempDir())}}
+	fcMust(t, f.ReloadSharedFS(cfg))
+	fcMust(t, f.validateSharedFS(mounts))
+	_, err := f.sharedFS.Load().NewServer("live", mounts)
+	fcMust(t, err)
+	fcMust(t, f.ReloadSharedFS(sharedfs.Config{}))
+	if !f.sharedFSActive("live") || !errors.Is(f.validateSharedFS(mounts), sharedfs.ErrDisabled) {
+		t.Fatal("disable must retire exports without retiring issued grants")
+	}
+	fcMust(t, f.ReloadSharedFS(cfg))
+	fcMust(t, f.validateSharedFS(mounts))
+	fcMust(t, f.stopSharedFSForVM("live"))
+	if f.sharedFSActive("live") {
+		t.Fatal("retained grant was not releasable after reload")
+	}
+}
+
 func TestFCSharedFSProvisionAndContinuation(t *testing.T) {
 	for _, tc := range []struct {
 		name                         string

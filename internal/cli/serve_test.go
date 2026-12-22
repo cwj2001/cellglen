@@ -25,8 +25,10 @@ import (
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/server"
+	"github.com/cwj2001/cellglen/internal/sharedfs"
 	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/testpg"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
@@ -445,6 +447,120 @@ func TestServeSIGHUPReload(t *testing.T) {
 	next, err := client.GetClientCertificate(nil)
 	if err != nil || first.Leaf.Equal(next.Leaf) {
 		t.Fatalf("mTLS client did not present renewed leaf: %v", err)
+	}
+}
+
+// A fresh journal needs only an empty native inventory. Exercise the real
+// agent, pinned manager and stream, without requiring KVM to run the CLI test.
+type serveExportEngine struct {
+	worker.Engine
+	cfg     worker.Config
+	manager *sharedfs.Manager
+}
+
+func (e serveExportEngine) Config() worker.Config { return e.cfg }
+func (e serveExportEngine) RunningIDs(context.Context) (map[string]bool, error) {
+	return map[string]bool{}, nil
+}
+func (e serveExportEngine) ReloadSharedFS(cfg sharedfs.Config) error { return e.manager.Reload(cfg) }
+
+func TestServeNodeSIGHUPReloadsOnlySharedFS(t *testing.T) {
+	dir := t.TempDir()
+	initial := nodeagent.Config{
+		ID: "node-a", ClusterID: "cluster", ControllerIdentity: "controller", TemplateID: "base",
+		StateDir: filepath.Join(dir, "state"), PortMin: 24000, PortMax: 24003,
+		Worker: worker.Config{Home: filepath.Join(dir, "home"), CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256, OperationTimeoutSeconds: 5},
+	}
+	if err := os.Mkdir(initial.Worker.Home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := writePrivateNodeServeConfig(t, dir, "node.json", initial)
+	resources, err := worker.NewNodeResources(worker.NodeResourceConfig{StateDir: filepath.Join(dir, "resources"), MemoryPoolBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resources.Close()
+	manager, err := sharedfs.NewManager(sharedfs.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	service, err := nodeagent.NewLocal(initial, serveExportEngine{cfg: initial.Worker, manager: manager}, resources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	agent := service.(*nodeagent.Agent)
+	done := make(chan error, 1)
+	stop := watchHostConfig(t.Context(), slog.New(slog.DiscardHandler), func() error {
+		return errors.New("unexpected periodic reload")
+	}, func() error {
+		err := reloadNodeSharedFS(path, initial, agent)
+		done <- err
+		return err
+	})
+	defer stop()
+	reload := func(wantErr bool, wantName string) {
+		t.Helper()
+		if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-done:
+			if (err != nil) != wantErr {
+				t.Fatalf("reload error = %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("SIGHUP did not reload exports")
+		}
+		info, err := service.Info(t.Context())
+		if err != nil || info.Heartbeat.CPUCount != initial.Worker.CPUCount ||
+			(wantName == "" && len(info.SharedFSExports) != 0) ||
+			(wantName != "" && (len(info.SharedFSExports) != 1 || !info.SharedFSExports[wantName])) {
+			t.Fatalf("wrong post-reload profile or grants: %v %v", info.SharedFSExports, err)
+		}
+	}
+	root := t.TempDir()
+	if err := os.WriteFile(root+"/file", []byte("retained"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	next := initial
+	next.Worker.CPUCount = 3
+	next.Worker.SharedFS = &sharedfs.Config{Enabled: true, Exports: []sharedfs.ExportConfig{sharedfs.DefaultExportConfig("docs", root)}}
+	writePrivateNodeServeConfig(t, dir, "node.json", next)
+	reload(false, "docs")
+	s, err := manager.NewServer("live", []firecracker.SharedDirMountSpec{{Name: "docs", GuestPath: "/mnt/docs", ReadOnly: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, guest := net.Pipe()
+	go s.ServeConn(host)
+	client := sharedfs.NewClient(guest)
+	defer client.Close()
+	if _, err := client.Hello("docs"); err != nil {
+		t.Fatal(err)
+	}
+	handle, err := client.Open("file", sharedfs.OpenFlagRdOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.Worker.SharedFS.Exports[0] = sharedfs.DefaultExportConfig("other", root+"/missing")
+	writePrivateNodeServeConfig(t, dir, "node.json", next)
+	reload(true, "docs")
+	next.Worker.SharedFS.Exports[0].HostPath = t.TempDir()
+	writePrivateNodeServeConfig(t, dir, "node.json", next)
+	reload(false, "other")
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	reload(true, "other")
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	writePrivateNodeServeConfig(t, dir, "node.json", initial)
+	reload(false, "")
+	if b, err := client.Read(handle, 0, 32); err != nil || string(b) != "retained" {
+		t.Fatalf("lost active sharedFS stream: %q, %v", b, err)
 	}
 }
 

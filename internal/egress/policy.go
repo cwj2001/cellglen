@@ -53,8 +53,8 @@ func validDigest(s string) bool {
 	return err == nil && len(b) == sha256.Size && hex.EncodeToString(b) == s
 }
 
-func normalizePrefixes(in []netip.Prefix) ([]netip.Prefix, error) {
-	if len(in) > MaxRules {
+func normalizePrefixes(in []netip.Prefix, limit int) ([]netip.Prefix, error) {
+	if len(in) > limit {
 		return nil, ErrExpansion
 	}
 	var out []netip.Prefix
@@ -121,13 +121,13 @@ func normalizeRequest(r Request, declaration bool) (Request, error) {
 		b := *r.Internet
 		r.Internet = &b
 	}
-	if r.AllowOut, err = normalizePrefixes(r.AllowOut); err != nil {
+	if r.AllowOut, err = normalizePrefixes(r.AllowOut, MaxRules); err != nil {
 		return Request{}, err
 	}
 	if r.AllowDomains, err = normalizeDomainPatterns(r.AllowDomains); err != nil {
 		return Request{}, err
 	}
-	if r.DenyOut, err = normalizePrefixes(r.DenyOut); err != nil {
+	if r.DenyOut, err = normalizePrefixes(r.DenyOut, MaxRules); err != nil {
 		return Request{}, err
 	}
 	if r.DenyDomains, err = normalizeDomainPatterns(r.DenyDomains); err != nil {
@@ -164,7 +164,11 @@ func normalizeCeiling(c Ceiling, declaration bool) (Ceiling, error) {
 	if c.Infrastructure, err = canonical(c.Infrastructure, declaration); err != nil {
 		return Ceiling{}, err
 	}
-	if c.Protected, err = normalizePrefixes(c.Protected); err != nil {
+	limit := maxProtectionPrefixes
+	if declaration {
+		limit = MaxRules
+	}
+	if c.Protected, err = normalizePrefixes(c.Protected, limit); err != nil {
 		return Ceiling{}, err
 	}
 	if len(c.DNSServers) > MaxResolvers {
@@ -251,6 +255,20 @@ func permitted(c Ceiling) ([]Rule, error) {
 		return nil, err
 	}
 	return canonical(appendRules(base, resolvers), false)
+}
+
+// InspectCeiling returns the same canonical identity and numeric grants used
+// by Resolve, without making a tenant request or creating a capture.
+func InspectCeiling(ceiling Ceiling) (string, []Rule, error) {
+	c, err := normalizeCeiling(ceiling, false)
+	if err != nil {
+		return "", nil, err
+	}
+	grants, err := permitted(c)
+	if err != nil {
+		return "", nil, err
+	}
+	return digest(c), grants, nil
 }
 
 func subset(a, b []Rule) error {

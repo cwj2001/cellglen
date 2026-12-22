@@ -165,12 +165,12 @@ func TestRoutedIPv6SlotPairsAndTopology(t *testing.T) {
 	c := networkConfig()
 	c.Egress.IPv6.Enabled = true
 	c.NetworkIPv6 = &firecracker.RoutedIPv6{GuestPrefix: netip.MustParsePrefix("2001:db8:100::/48"), UplinkPrefix: netip.MustParsePrefix("2001:db8:200::/112")}
-	guest, gateway, host, peer := slotIPv6(c, 32767)
+	guest, gateway, host, peer := c.SlotIPv6(32767)
 	if guest.String() != "2001:db8:100:7fff::2" || gateway.String() != "2001:db8:100:7fff::1" || host.String() != "2001:db8:200::fffe" || peer.String() != "2001:db8:200::ffff" {
 		t.Fatalf("slot addresses %s %s %s %s", guest, gateway, host, peer)
 	}
-	first, firstGateway, _, _ := slotIPv6(c, 1)
-	second, secondGateway, _, _ := slotIPv6(c, 2)
+	first, firstGateway, _, _ := c.SlotIPv6(1)
+	second, secondGateway, _, _ := c.SlotIPv6(2)
 	if first.String() != "2001:db8:100:1::2" || firstGateway.String() != "2001:db8:100:1::1" ||
 		second.String() != "2001:db8:100:2::2" || secondGateway.String() != "2001:db8:100:2::1" {
 		t.Fatal("distinct allocated slots did not receive their exact routed guest pairs")

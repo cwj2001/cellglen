@@ -153,7 +153,10 @@ func (f *Firecracker) rewindNetwork(ctx context.Context, i core.Instance, airGap
 	if err != nil {
 		return nil, err
 	}
-	if n.Vsock != airGapped || f.maxSlots > 0 && n.Index > f.maxSlots {
+	f.netMu.RLock()
+	maxSlots := f.maxSlots
+	f.netMu.RUnlock()
+	if n.Vsock != airGapped || maxSlots > 0 && n.Index > maxSlots {
 		return nil, errors.New("step snapshot network mode or slot mismatch")
 	}
 	if airGapped {
