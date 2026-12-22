@@ -229,6 +229,11 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(w, http.StatusForbidden, "sandbox TCP port is not exposed")
 		return
 	}
+	// A local DataTarget has checked the live credentials by this point.
+	// A remote target is only a route; the node has not yet seen the token.
+	if h.otlp != nil && target.Path == "" && !selection.PublicApp {
+		observability.MarkTraceAuthorized(targetCtx)
+	}
 	if selection.WebSocket || tcp {
 		w = guestproxy.BindUpgradeWriter(r.Context(), w)
 		if h.metrics != nil {
@@ -346,6 +351,11 @@ func modifyProxyResponse(response *http.Response) error {
 			state.recordForwardError()
 			return errors.New("unexpected protocol upgrade")
 		}
+	}
+	// Only an accepted upgrade or successful forwarding on the pinned
+	// relay proves access. Error replies may be pre-auth node refusals.
+	if state.target.Path != "" && response.StatusCode < 400 && !state.binding.Request().PublicApp {
+		observability.MarkTraceAuthorized(state.Context)
 	}
 	observeBody := state.forwardErrors != nil && response.StatusCode != http.StatusSwitchingProtocols && response.Body != nil && response.Body != http.NoBody
 	guestproxy.PrepareServiceUnavailableResponse(state.w, state.in, response)

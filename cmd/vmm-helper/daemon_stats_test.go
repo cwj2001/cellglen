@@ -118,6 +118,118 @@ func TestDaemonStatsRPC(t *testing.T) {
 	}
 }
 
+func TestDaemonStatsAdmission(t *testing.T) {
+	if os.Getegid() == 0 {
+		t.Skip("daemon peer authentication requires a nonzero GID")
+	}
+	policyPath := filepath.Join(t.TempDir(), "policy.json")
+	atomicWriteFile(t, policyPath, []byte("allowed"))
+	slots := t.TempDir()
+	srv := newDaemonServer(filepath.Join(shortSocketDir(t), "d.sock"), policyPath, nil)
+	// Even one lifecycle permit must be enough to serve list while all
+	// stats permits are held.
+	srv.sem = make(chan struct{}, 1)
+	srv.lockPolicy = func(path string) (io.Closer, error) { return unprivLockPolicy(path, false) }
+	srv.openAuth = func(*pidfdReaper) (*authority, error) {
+		files, err := os.Open(slots)
+		if err != nil {
+			return nil, err
+		}
+		return &authority{slots: files, config: testDaemonConfig(os.Geteuid()), slotFileCheck: allowSlotFile}, nil
+	}
+	entered := make(chan chan struct{})
+	stop := make(chan struct{})
+	srv.lockStatsPolicy = func(path string) (io.Closer, error) {
+		proceed := make(chan struct{})
+		select {
+		case entered <- proceed:
+		case <-stop:
+			return nil, errStatsUnavailable
+		}
+		select {
+		case <-proceed:
+			return unprivLockPolicy(path, false)
+		case <-stop:
+			return nil, errStatsUnavailable
+		}
+	}
+	sock := startTestDaemonServer(t, srv)
+	t.Cleanup(func() { close(stop) })
+
+	const timeout = 2 * time.Second
+	request := func(verb string, args []string) *net.UnixConn {
+		t.Helper()
+		conn, err := (&net.Dialer{Timeout: timeout}).Dial("unix", sock)
+		uffdMust(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		uffdMust(t, conn.SetDeadline(time.Now().Add(timeout)))
+		uffdMust(t, firecracker.WriteHelperRPCRequest(conn, firecracker.HelperRPCRequest{Verb: verb, Args: args}, nil))
+		return conn.(*net.UnixConn)
+	}
+	readResponse := func(conn *net.UnixConn) (firecracker.HelperRPCResponse, []byte) {
+		t.Helper()
+		defer conn.Close()
+		resp, out, fd, err := firecracker.ReadHelperRPCResponse(conn)
+		if fd != nil {
+			_ = fd.Close()
+		}
+		uffdMust(t, err)
+		// Wait for the server to finish handling the connection before
+		// starting a new request that depends on the released permit.
+		var trailing [1]byte
+		if n, err := conn.Read(trailing[:]); n != 0 || err != io.EOF {
+			t.Fatalf("expected EOF after response, got %d bytes, %v", n, err)
+		}
+		return resp, out
+	}
+	assertList := func() {
+		t.Helper()
+		if resp, _ := readResponse(request("list", nil)); !resp.OK {
+			t.Fatalf("list: %+v", resp)
+		}
+	}
+	assertList() // The stats path only uses an already initialized authority.
+
+	const statsLimit = 16
+	for round := range 2 {
+		var clients [statsLimit]*net.UnixConn
+		var release [statsLimit]chan struct{}
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		for i := range clients {
+			var args []string
+			if round == 0 && i == 0 {
+				args = []string{"--slot", "1"}
+			}
+			clients[i] = request(firecracker.HelperStatsVerb, args)
+			select {
+			case release[i] = <-entered:
+			case <-timer.C:
+				t.Fatalf("round %d: stats request %d did not enter dispatch", round+1, i+1)
+			}
+		}
+		resp, out := readResponse(request(firecracker.HelperStatsVerb, nil))
+		if resp.OK || resp.Error != "helper stats unavailable" || len(out) != 0 {
+			t.Fatalf("saturated stats: response=%+v, output=%q", resp, out)
+		}
+		assertList()
+
+		for i, conn := range clients {
+			// Release one at a time so an unrelated slot-index contention
+			// error cannot mask whether dispatch actually finishes.
+			close(release[i])
+			resp, out := readResponse(conn)
+			if round == 0 && i == 0 {
+				if resp.OK || resp.Error != "helper stats takes no arguments or input" || len(out) != 0 {
+					t.Fatalf("invalid stats: response=%+v, output=%q", resp, out)
+				}
+			} else if !resp.OK {
+				t.Fatalf("admitted stats: response=%+v, output=%q", resp, out)
+			}
+		}
+	}
+}
+
 func requireHelperStats(t *testing.T, h *authority, want firecracker.HelperStats) {
 	t.Helper()
 	var out bytes.Buffer

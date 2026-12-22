@@ -6,10 +6,27 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/phasetrace"
 )
+
+type httpTraceKey struct{}
+
+// MarkTraceAuthorized admits telemetry only; it never grants access. The
+// request and its child spans share the decision, including parallel batch
+// handlers and data-plane authorization that completes during forwarding.
+func MarkTraceAuthorized(ctx context.Context) {
+	if admitted, ok := ctx.Value(httpTraceKey{}).(*atomic.Bool); ok {
+		admitted.Store(true)
+	}
+}
+
+func traceAdmitted(ctx context.Context) bool {
+	admitted, ok := ctx.Value(httpTraceKey{}).(*atomic.Bool)
+	return !ok || admitted.Load() // non-HTTP operations have no request gate
+}
 
 // Span is an in-process operation. Its zero value is disabled. The child
 // context is also the one to propagate to the next service.
@@ -35,7 +52,7 @@ func (e *OTLPExporter) Start(ctx context.Context, name string) (context.Context,
 }
 
 func (s Span) End(ok bool) {
-	if s.exporter != nil {
+	if s.exporter != nil && traceAdmitted(s.ctx) {
 		s.exporter.RecordSpan(s.ctx, s.name, SpanKindInternal, s.start, time.Now(), spanStatus(ok), nil)
 	}
 }
@@ -51,7 +68,7 @@ func spanStatus(ok bool) int {
 // phases after an asynchronous admission response has already been sent.
 func (e *OTLPExporter) PhaseRecorder(ctx context.Context, name string, limit int, breakdown bool) *phasetrace.Recorder {
 	if e != nil {
-		if parent, ok := TraceContextFromContext(ctx); ok && parent.IsSampled() {
+		if parent, ok := TraceContextFromContext(ctx); ok && parent.IsSampled() && traceAdmitted(ctx) {
 			return phasetrace.NewObservedRecorder(name, limit, breakdown, func(category, phase string, start, end time.Time) {
 				child, err := ChildSpan(parent)
 				if err == nil {
@@ -97,7 +114,8 @@ func (w *spanWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return conn, rw, err
 }
 
-// HTTPHandler exports the actual W3C server span, not an unrelated root.
+// HTTPHandler propagates the W3C span independently of export admission.
+// Routes must call MarkTraceAuthorized after their own authentication checks.
 // A private relay must not append a second traceparent to a guest response.
 func (e *OTLPExporter) HTTPHandler(next http.Handler, respond bool) http.Handler {
 	if e == nil {
@@ -112,9 +130,14 @@ func (e *OTLPExporter) HTTPHandler(next http.Handler, respond bool) http.Handler
 			return
 		}
 		start := time.Now()
+		var admitted atomic.Bool
+		r = r.WithContext(context.WithValue(r.Context(), httpTraceKey{}, &admitted))
 		out := &spanWriter{ResponseWriter: w}
 		completed := false
 		defer func() {
+			if !admitted.Load() {
+				return
+			}
 			status := out.status
 			if status == 0 {
 				status = http.StatusOK

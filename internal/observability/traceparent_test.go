@@ -303,6 +303,26 @@ func TestTraceparentContextAndHTTPPropagation(t *testing.T) {
 	}
 }
 
+func TestProbeAndScrapeTraceSampling(t *testing.T) {
+	handler := TraceparentMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}), true)
+	for _, path := range []string{"/livez", "/readyz?verbose", "/healthz", "/metrics", "/v1/diagnostics/red/metrics", "/v1/diagnostics/failover/metrics"} {
+		for _, parent := range []string{"", "invalid", traceparentTestSampled} {
+			r := httptest.NewRequest(http.MethodGet, path, nil)
+			if parent != "" {
+				r.Header.Set(HeaderTraceparent, parent)
+			}
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			got, ok, err := ExtractTraceparent(w.Header())
+			if err != nil || !ok || got.IsSampled() != (parent == traceparentTestSampled) {
+				t.Fatalf("%s with parent %q: unexpected sampling decision %v, err=%v", path, parent, got, err)
+			}
+		}
+	}
+}
+
 func TestClusterEventLogRingBufferAndPagination(t *testing.T) {
 	var zero ClusterEventLog
 	for _, log := range []*ClusterEventLog{&zero, NewClusterEventLog(0), NewClusterEventLog(-1)} {

@@ -14,6 +14,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/observability"
 )
 
 // Intercept only Info at the authenticated node transport boundary. Execution
@@ -320,6 +321,9 @@ func TestObserveNodesSlowSiblingAndDirectoryChanges(t *testing.T) {
 		healthy.err = nil
 		started, stopped := make(chan struct{}), make(chan struct{})
 		nodes[0].service = &catalogInfoService{info: func(ctx context.Context) (nodeagent.NodeInfo, error) {
+			if tc, ok := observability.TraceContextFromContext(ctx); !ok || tc.IsSampled() {
+				t.Error("background Info needs an explicit unsampled trace")
+			}
 			close(started)
 			<-ctx.Done()
 			close(stopped)

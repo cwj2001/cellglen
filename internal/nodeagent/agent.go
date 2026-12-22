@@ -782,6 +782,9 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 		refuseRelay(w, r, problem.Message, problem.Status)
 		return
 	}
+	if !selection.PublicApp {
+		observability.MarkTraceAuthorized(r.Context())
+	}
 	r, finishStreamIO := guestproxy.BindStreamIO(w, r)
 	defer finishStreamIO()
 	if selection.WebSocket {
@@ -826,7 +829,7 @@ func (a *Agent) heartbeat(ctx context.Context) {
 	}
 	u, _ := endpoint(a.cfg.ControlPlaneURL)
 	u.Path = "/internal/nodes/heartbeat"
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(observability.WithUnsampledTrace(ctx), 10*time.Second)
 	defer cancel()
 	r, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(b))
 	if err != nil {

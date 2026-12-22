@@ -57,13 +57,13 @@ var (
 )
 
 // OTLPHeaders holds collector request headers. Formatting and direct slog
-// logging redact the entire map, including its keys. Also redact on output
-// when a containing config is serialized by a structured logger.
+// attributes redact the entire map, including keys. JSON encoding preserves
+// headers for private configuration files.
 type OTLPHeaders map[string]string
 
-func (OTLPHeaders) Format(w fmt.State, _ rune)   { _, _ = io.WriteString(w, "[REDACTED]") }
-func (OTLPHeaders) LogValue() slog.Value         { return slog.StringValue("[REDACTED]") }
-func (OTLPHeaders) MarshalJSON() ([]byte, error) { return []byte(`"[REDACTED]"`), nil }
+func (OTLPHeaders) String() string               { return "[REDACTED]" }
+func (h OTLPHeaders) Format(w fmt.State, _ rune) { _, _ = io.WriteString(w, h.String()) }
+func (h OTLPHeaders) LogValue() slog.Value       { return slog.StringValue(h.String()) }
 
 // OTLPConfig enables OTLP/HTTP JSON trace export. Headers and HeadersFile are
 // alternatives; HeadersFile contains a JSON object of strings, owned by the
@@ -80,8 +80,9 @@ type OTLPConfig struct {
 	FlushIntervalMs int         `json:"flushIntervalMs,omitempty"`
 }
 
-func (OTLPConfig) Format(w fmt.State, _ rune) { _, _ = io.WriteString(w, "OTLPConfig{[REDACTED]}") }
-func (OTLPConfig) LogValue() slog.Value       { return slog.StringValue("OTLPConfig{[REDACTED]}") }
+func (OTLPConfig) String() string               { return "OTLPConfig{[REDACTED]}" }
+func (c OTLPConfig) Format(w fmt.State, _ rune) { _, _ = io.WriteString(w, c.String()) }
+func (c OTLPConfig) LogValue() slog.Value       { return slog.StringValue(c.String()) }
 
 // Telemetry configuration must not echo potential secrets in decoder errors.
 // The caller also owns exact key matching, including for custom JSON codecs.
@@ -364,6 +365,9 @@ func (c *OTLPConfig) Open(defaultService string) (*OTLPExporter, error) {
 		ForceAttemptHTTP2:      true,
 		DisableCompression:     true,
 		IdleConnTimeout:        90 * time.Second,
+		TLSHandshakeTimeout:    otlpRequestTimeout,
+		MaxIdleConns:           4,
+		MaxIdleConnsPerHost:    2,
 		MaxResponseHeaderBytes: maxOTLPResponseBytes,
 	}
 	if endpoint.Scheme == "https" {
@@ -555,6 +559,7 @@ func writeOTLPBatch(ctx context.Context, client *http.Client, endpoint, service 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxOTLPResponseBytes))
 		return 0, fmt.Errorf("OTLP collector returned HTTP %d", resp.StatusCode)
 	}
 	if resp.ContentLength > maxOTLPResponseBytes {

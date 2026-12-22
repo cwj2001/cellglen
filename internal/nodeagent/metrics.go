@@ -9,6 +9,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/egressaudit"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"github.com/cwj2001/cellglen/internal/observability"
 )
 
 func (a *Agent) closeTelemetry() error {
@@ -47,6 +48,7 @@ func (a *Agent) serveMetrics(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "execution authorization denied", http.StatusForbidden)
 		return
 	}
+	observability.MarkTraceAuthorized(r.Context())
 	select {
 	case a.diagnosticSlots <- struct{}{}:
 		defer func() { <-a.diagnosticSlots }()

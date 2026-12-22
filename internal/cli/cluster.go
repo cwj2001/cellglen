@@ -1811,14 +1811,14 @@ func executeClusterNodeBundle(opts clusterNodeBundleOptions) (clusterNodeBundleR
 	}
 	controllerCfg.Nodes = updatedNodes
 	controllerCfg.MaxInstances = max(1, totalInstances)
-	if _, err := server.NormalizeConfigFields(controllerCfg); err != nil {
-		return res, "self_check_failed", 1
-	}
 	controllerBytes, err := json.MarshalIndent(controllerCfg, "", "  ")
 	if err != nil {
 		return res, "encode_failed", 1
 	}
 	controllerBytes = append(controllerBytes, '\n')
+	if _, err := validateControllerConfigBytes(controllerBytes); err != nil {
+		return res, "self_check_failed", 1
+	}
 
 	manifest := bundleManifest{
 		SchemaVersion: 1,
@@ -1854,9 +1854,6 @@ func executeClusterNodeBundle(opts clusterNodeBundleOptions) (clusterNodeBundleR
 	}
 	if err := writeAtomicFile(controllerCfgPath, controllerBytes, 0600); err != nil {
 		return res, "write_failed", 1
-	}
-	if _, err := server.Load(controllerCfgPath); err != nil {
-		return res, "self_check_failed", 1
 	}
 
 	cellglenBin := filepath.Join(opts.binDir, "cellglen")
@@ -1930,24 +1927,16 @@ func verifyGatewayConfigBytes(raw []byte) error {
 	return err
 }
 
+func validateControllerConfigBytes(raw []byte) (server.Config, error) {
+	cfg, err := server.DecodeConfig(raw)
+	if err != nil {
+		return cfg, err
+	}
+	return server.NormalizeConfigFields(cfg)
+}
+
 func verifyControllerConfigBytes(raw []byte) error {
-	tmpDir, err := os.MkdirTemp("", ".cellglen-ctrl-verify-*")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(tmpDir)
-	if err := os.Chmod(tmpDir, 0700); err != nil {
-		return err
-	}
-	p := filepath.Join(tmpDir, "controller.json")
-	if err := writeNewFile(p, raw, 0600); err != nil {
-		return err
-	}
-	cfg, err := server.Load(p)
-	if err != nil {
-		return err
-	}
-	cfg, err = server.NormalizeConfigFields(cfg)
+	cfg, err := validateControllerConfigBytes(raw)
 	if err != nil {
 		return err
 	}

@@ -15,6 +15,7 @@ type sandboxMetricsRuntime struct {
 	metrics *observability.SandboxMetrics
 	sink    *observability.SandboxMetricsSink
 	cancel  context.CancelFunc
+	done    chan struct{}
 }
 
 func (a *Agent) startSandboxMetrics() error {
@@ -33,11 +34,11 @@ func (a *Agent) startSandboxMetrics() error {
 		return err
 	}
 	ctx, cancel := context.WithCancel(a.lifeCtx)
-	r := &sandboxMetricsRuntime{metrics: observability.NewSandboxMetrics(a.cfg.ID, sink), sink: sink, cancel: cancel}
+	r := &sandboxMetricsRuntime{metrics: observability.NewSandboxMetrics(a.cfg.ID, sink), sink: sink, cancel: cancel, done: make(chan struct{})}
 	a.sandboxMetrics = r
 	source := sandboxMetricsSource{journal: a.journal.reader(), node: a.cfg.ID, incarnation: a.Incarnation(), home: a.cfg.Worker.Home, sample: a.resources.SampleSandboxCgroup}
-	interval := cfg.SampleInterval()
-	a.wg.Go(func() { r.run(ctx, source, interval) })
+	// Close joins the sampler with a deadline rather than holding up a.wg on host reads.
+	go r.run(ctx, source, cfg.SampleInterval())
 	return nil
 }
 
@@ -46,7 +47,17 @@ func (r *sandboxMetricsRuntime) Close(ctx context.Context) error {
 		return nil
 	}
 	r.cancel()
-	return r.sink.Close(ctx)
+	var waitErr error
+	select {
+	case <-r.done:
+	case <-ctx.Done():
+		waitErr = ctx.Err()
+	}
+	sinkErr := r.sink.Close(ctx)
+	if waitErr == nil || errors.Is(sinkErr, waitErr) {
+		return sinkErr
+	}
+	return errors.Join(waitErr, sinkErr)
 }
 
 func (r *sandboxMetricsRuntime) WritePrometheus(w io.Writer) error {
@@ -63,6 +74,7 @@ type sandboxMetricsSource struct {
 }
 
 func (r *sandboxMetricsRuntime) run(ctx context.Context, source sandboxMetricsSource, interval time.Duration) {
+	defer close(r.done)
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
@@ -71,19 +83,11 @@ func (r *sandboxMetricsRuntime) run(ctx context.Context, source sandboxMetricsSo
 			return
 		case <-timer.C:
 		}
-		// Only one sweep can be in flight. A stuck host kernel read cannot
-		// hold the agent's shutdown wait group or start a backlog of readers.
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			r.sweep(ctx, source)
-		}()
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return
-		case <-done:
-			timer.Reset(interval)
 		}
+		r.sweep(ctx, source)
+		timer.Reset(interval)
 	}
 }
 

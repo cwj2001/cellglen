@@ -21,10 +21,11 @@ import (
 )
 
 const (
-	daemonMaxConcurrentRPCs = 256
-	daemonReadTimeout       = 15 * time.Second
-	daemonWriteTimeout      = 15 * time.Second
-	daemonShutdownTimeout   = 15 * time.Second
+	daemonMaxConcurrentRPCs  = 256
+	daemonMaxConcurrentStats = 16
+	daemonReadTimeout        = 15 * time.Second
+	daemonWriteTimeout       = 15 * time.Second
+	daemonShutdownTimeout    = 15 * time.Second
 )
 
 // daemonVerbAllowed restricts RPC execution to non-streaming sandbox
@@ -116,8 +117,10 @@ type daemonServer struct {
 	sockDev uint64
 	sockIno uint64
 
-	sem chan struct{}
-	wg  sync.WaitGroup
+	readSem  chan struct{} // bounds workers before admission to either RPC budget
+	sem      chan struct{}
+	statsSem chan struct{}
+	wg       sync.WaitGroup
 }
 
 func defaultDaemonVerifyPeer(cred unix.Ucred, cfg firecracker.JailConfig) error {
@@ -139,7 +142,9 @@ func newDaemonServer(socketPath, policyPath string, reaper *pidfdReaper) *daemon
 		openAuth:        openAuthorityForDaemon,
 		verifyPeer:      defaultDaemonVerifyPeer,
 		chownSocket:     os.Chown,
+		readSem:         make(chan struct{}, daemonMaxConcurrentRPCs),
 		sem:             make(chan struct{}, daemonMaxConcurrentRPCs),
+		statsSem:        make(chan struct{}, daemonMaxConcurrentStats),
 	}
 }
 
@@ -389,6 +394,8 @@ func (d *daemonServer) cachedPeerConfig() (firecracker.JailConfig, policyFileSta
 
 func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn) {
 	defer conn.Close()
+	permit := d.readSem
+	defer func() { <-permit }()
 
 	cred, err := firecracker.PeerCredentials(conn)
 	if err != nil || cred.Gid == 0 {
@@ -427,6 +434,27 @@ func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn) {
 	if !daemonVerbAllowed(req.Verb) {
 		writeErr(fmt.Sprintf("unknown verb %q", req.Verb))
 		return
+	}
+
+	// Transfer the read permit to the selected RPC budget until the response
+	// is written. Saturated stats never wait for or take a lifecycle permit.
+	if req.Verb == firecracker.HelperStatsVerb {
+		select {
+		case d.statsSem <- struct{}{}:
+			<-permit
+			permit = d.statsSem
+		default:
+			writeErr(errStatsUnavailable.Error())
+			return
+		}
+	} else {
+		select {
+		case d.sem <- struct{}{}:
+			<-permit
+			permit = d.sem
+		case <-ctx.Done():
+			return
+		}
 	}
 
 	// Acquire LOCK_SH per request and release both authority ref and policyLock
@@ -508,7 +536,7 @@ func (d *daemonServer) serve(ctx context.Context, ln *net.UnixListener) error {
 			break
 		}
 		select {
-		case d.sem <- struct{}{}:
+		case d.readSem <- struct{}{}:
 		case <-ctx.Done():
 			_ = conn.Close()
 			continue
@@ -516,7 +544,6 @@ func (d *daemonServer) serve(ctx context.Context, ln *net.UnixListener) error {
 		d.wg.Add(1)
 		go func(c *net.UnixConn) {
 			defer d.wg.Done()
-			defer func() { <-d.sem }()
 			d.handleConn(ctx, c)
 		}(conn)
 	}

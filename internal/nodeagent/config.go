@@ -7,7 +7,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -120,6 +122,10 @@ type Config struct {
 	// This transient forwarding limit is not part of durable execution identity.
 	MaxConcurrentGuestRequests int `json:"maxConcurrentGuestRequests,omitempty"`
 }
+
+func (Config) String() string               { return "nodeagent.Config{[REDACTED]}" }
+func (c Config) Format(w fmt.State, _ rune) { _, _ = io.WriteString(w, c.String()) }
+func (c Config) LogValue() slog.Value       { return slog.StringValue(c.String()) }
 
 // Advertise the worker's pinned export policy, never its filesystem paths.
 func (c *Config) sharedFSExports() map[string]bool {

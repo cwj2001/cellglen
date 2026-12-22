@@ -6,9 +6,14 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
@@ -90,41 +95,109 @@ func TestSandboxMetricsSweepUsesOnlyOwnedLiveBindings(t *testing.T) {
 	}
 }
 
-func TestSandboxMetricsShutdownDoesNotWaitForAHostRead(t *testing.T) {
-	source, closeDB := sandboxMetricsTestSource(t)
-	defer closeDB()
-	insertSandboxMetricsBinding(t, source.journal, "live-id", "ready", source.node, source.incarnation, "live-id")
-	started := make(chan struct{})
-	unblock := make(chan struct{})
-	defer close(unblock)
-	source.sample = func(_ context.Context, _, _ string) (worker.SandboxCgroupMetrics, bool, error) {
-		close(started)
-		<-unblock
-		return worker.SandboxCgroupMetrics{}, true, nil
+func TestSandboxMetricsShutdownJoinsSweepBeforeClosingSink(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires the Linux JSONL sink")
 	}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	r := &sandboxMetricsRuntime{metrics: observability.NewSandboxMetrics(source.node, nil), cancel: cancel}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		r.run(ctx, source, time.Hour)
-	}()
-	deadline, stop := context.WithTimeout(t.Context(), 2*time.Second)
-	defer stop()
-	select {
-	case <-started:
-	case <-deadline.Done():
-		t.Fatal("initial sampler never read the live binding")
+	for _, parentCanceled := range []bool{false, true} {
+		name := "cancel-on-close"
+		if parentCanceled {
+			name = "lifetime-already-canceled"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				source, closeDB := sandboxMetricsTestSource(t)
+				defer closeDB()
+				insertSandboxMetricsBinding(t, source.journal, "live-id", "ready", source.node, source.incarnation, "live-id")
+				dir := t.TempDir()
+				if err := os.Chmod(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(dir, "samples.jsonl")
+				sink, err := observability.OpenSandboxMetricsSink(&observability.SandboxMetricsConfig{Enabled: true, JSONLPath: path})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer sink.Close(t.Context())
+
+				started, canceled, unblock := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				release := sync.OnceFunc(func() { close(unblock) })
+				defer release()
+				source.sample = func(ctx context.Context, _, _ string) (worker.SandboxCgroupMetrics, bool, error) {
+					close(started)
+					<-ctx.Done()
+					close(canceled)
+					<-unblock
+					return worker.SandboxCgroupMetrics{}, true, nil
+				}
+				life, cancelLife := context.WithCancel(t.Context())
+				defer cancelLife()
+				ctx, cancel := context.WithCancel(life)
+				defer cancel()
+				r := &sandboxMetricsRuntime{metrics: observability.NewSandboxMetrics(source.node, sink), sink: sink, cancel: cancel, done: make(chan struct{})}
+				go r.run(ctx, source, time.Hour)
+				<-started
+				if parentCanceled {
+					cancelLife()
+					<-canceled
+				}
+				closed := make(chan error, 1)
+				go func() { closed <- r.Close(t.Context()) }()
+				<-canceled
+				synctest.Wait()
+				select {
+				case err := <-closed:
+					t.Fatalf("shutdown returned while the host read was still active: %v", err)
+				default:
+				}
+				if !sink.Emit(observability.SandboxMetricsSample{SandboxID: "queued-before-close", TemplateID: "template-a", NodeID: source.node}) {
+					t.Fatal("shutdown stopped sink admission before the sweep exited")
+				}
+				release()
+				if err := <-closed; err != nil {
+					t.Fatal(err)
+				}
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var sample observability.SandboxMetricsSample
+				if err := json.Unmarshal(data, &sample); err != nil || sample.SandboxID != "queued-before-close" {
+					t.Fatalf("shutdown did not drain the queued record: %q, %v", data, err)
+				}
+			})
+		})
 	}
-	if err := r.Close(deadline); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-done:
-	case <-deadline.Done():
-		t.Fatal("shutdown waited on the host read")
-	}
+}
+
+func TestSandboxMetricsShutdownBoundsWaitForAHostRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		source, closeDB := sandboxMetricsTestSource(t)
+		defer closeDB()
+		insertSandboxMetricsBinding(t, source.journal, "live-id", "ready", source.node, source.incarnation, "live-id")
+		started, unblock := make(chan struct{}), make(chan struct{})
+		release := sync.OnceFunc(func() { close(unblock) })
+		defer release()
+		source.sample = func(context.Context, string, string) (worker.SandboxCgroupMetrics, bool, error) {
+			close(started)
+			<-unblock
+			return worker.SandboxCgroupMetrics{}, true, nil
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		r := &sandboxMetricsRuntime{metrics: observability.NewSandboxMetrics(source.node, nil), cancel: cancel, done: make(chan struct{})}
+		go r.run(ctx, source, time.Hour)
+		<-started
+		deadline, stop := context.WithTimeout(t.Context(), time.Second)
+		defer stop()
+		if err := r.Close(deadline); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdown with a stuck host read returned %v, want deadline exceeded", err)
+		}
+		release()
+		if err := r.Close(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func sandboxMetricsTestSource(t *testing.T) (sandboxMetricsSource, func()) {

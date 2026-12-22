@@ -23,6 +23,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/datagateway"
+	"github.com/cwj2001/cellglen/internal/observability"
 )
 
 var (
@@ -393,6 +394,7 @@ func (a *NodeRegistryAPI) RegisterRoutes(mux *http.ServeMux) {
 				reject(w, http.StatusForbidden, "controller certificate required")
 				return
 			}
+			observability.MarkTraceAuthorized(r.Context())
 			if r.URL.ForceQuery || (r.Method != http.MethodDelete && r.URL.RawQuery != "") {
 				reject(w, http.StatusBadRequest, "unexpected registry query")
 				return

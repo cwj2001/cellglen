@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -21,6 +23,36 @@ import (
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
+
+const maxControllerConfigBytes = 1 << 20
+
+// DecodeConfig validates serialized controller configuration with the same
+// size limit, strict JSON decoder and field checks as Load.
+func DecodeConfig(data []byte) (Config, error) {
+	if len(data) > maxControllerConfigBytes {
+		return Config{}, errors.New("configuration must be at most 1 MiB")
+	}
+	return decodeConfig(bytes.NewReader(data))
+}
+
+func decodeConfig(source io.Reader) (Config, error) {
+	var cfg Config
+	decoder := json.NewDecoder(source)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&cfg); err != nil {
+		return cfg, err
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		return cfg, errors.New("configuration must contain one JSON object")
+	}
+	if _, err := managementjson.Allowance(cfg.ManagementBodyTimeoutSeconds); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateTelemetry(); err != nil {
+		return cfg, err
+	}
+	return cfg, validateSchedulingConfig(cfg)
+}
 
 // Custom config decoders own key validation, including exact names and
 // uniqueness, even under an outer decoder using DisallowUnknownFields.
@@ -70,8 +102,9 @@ func (cfg Config) validateTelemetry() error {
 		if cfg.NodeResources.RuntimeCPU == nil {
 			return errors.New("sandboxMetrics requires delegated nodeResources.runtimeCPU")
 		}
-		if m.JSONLPath != "" && cfg.EventSink != nil && m.JSONLPath == cfg.EventSink.JSONLPath {
-			return errors.New("sandboxMetrics and eventSink require separate files")
+		if s := cfg.EventSink; m.JSONLPath != "" && s != nil && s.JSONLPath != "" &&
+			filepath.Dir(m.JSONLPath) == filepath.Dir(filepath.Clean(s.JSONLPath)) {
+			return errors.New("sandboxMetrics and eventSink JSONL require separate directories")
 		}
 	}
 	return nil

@@ -204,6 +204,7 @@ func (p *rewindProxy) call(ctx context.Context, id, action string, body any, wan
 	if err != nil {
 		return 0, err
 	}
+	nodeagent.InjectTraceparent(req)
 	req.Header.Set(nodeagent.HeaderClusterID, cfg.ClusterID)
 	req.Header.Set(nodeagent.HeaderNodeID, owner.NodeID)
 	req.Header.Set(nodeagent.HeaderIncarnation, owner.Incarnation)

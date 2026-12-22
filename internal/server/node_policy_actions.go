@@ -124,7 +124,7 @@ func policyActionView(action store.NodePolicyAction) nodePolicyActionView {
 }
 
 func (s *Server) adminNodePolicyAction(w http.ResponseWriter, r *http.Request) {
-	if !verifiedRole(r, s.cfg.ControllerIdentity) {
+	if !s.controllerAuthorized(r) {
 		reject(w, http.StatusForbidden, "controller certificate required")
 		return
 	}
@@ -164,7 +164,7 @@ func deliveryPolicy(p store.Policy) (nodeagent.NodePolicy, error) {
 }
 
 func (s *Server) adminNodePolicyUpdate(w http.ResponseWriter, r *http.Request) {
-	if !verifiedRole(r, s.cfg.ControllerIdentity) {
+	if !s.controllerAuthorized(r) {
 		reject(w, http.StatusForbidden, "controller certificate required")
 		return
 	}

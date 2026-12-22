@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -186,6 +187,94 @@ func TestSandboxMetricsJSONLRejectsUnsafeEntries(t *testing.T) {
 				t.Fatalf("unrelated file modified: %q, %v", data, err)
 			}
 		})
+	}
+}
+
+func TestSandboxMetricsJSONLChecksAncestorPermissions(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+		want bool
+	}{
+		{"group writable", 0770, false},
+		{"world writable", 0777, false},
+		{"sticky shared", 0777 | os.ModeSticky, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ancestor := sandboxMetricsTestDir(t)
+			private := filepath.Join(ancestor, "private")
+			if err := os.Mkdir(private, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(ancestor, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			b, err := openSandboxMetricsJSONL(filepath.Join(private, "samples.jsonl"), 256, 1)
+			if err != nil {
+				if tc.want {
+					t.Fatalf("safe sticky ancestor rejected: %v", err)
+				}
+				return
+			}
+			defer b.close()
+			if !tc.want {
+				t.Fatal("opened output below a writable non-sticky ancestor")
+			}
+		})
+	}
+}
+
+func TestSandboxMetricsJSONLRecoversAfterFailedRotationReopen(t *testing.T) {
+	path := filepath.Join(sandboxMetricsTestDir(t), "samples.jsonl")
+	b, err := openSandboxMetricsJSONL(path, 256, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.close()
+	sample := []SandboxMetricsSample{{SandboxID: "before-rotation", TemplateID: "template", NodeID: "node"}}
+	if err := b.write(t.Context(), sample); err != nil {
+		t.Fatal(err)
+	}
+	// Model a completed rename whose exclusive reopen fails because the active
+	// name has been occupied. Do not race a real rotate against a filesystem change.
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b.file = nil
+	if err := os.Symlink(path+".1", path); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.open(true); err == nil {
+		t.Fatal("reopened an untrusted name after rotation")
+	}
+	sample[0].SandboxID = "after-rotation"
+	if err := b.write(t.Context(), sample); err == nil {
+		t.Fatal("retry wrote through an untrusted active name")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.write(t.Context(), sample); err != nil {
+		t.Fatalf("write did not recover after the obstruction was removed: %v", err)
+	}
+	for name, id := range map[string]string{path: "after-rotation", path + ".1": "before-rotation"} {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got SandboxMetricsSample
+		if err := json.Unmarshal(data, &got); err != nil || got.SandboxID != id {
+			t.Fatalf("expected one intact record %q, got %q: %v", id, data, err)
+		}
+	}
+	if err := b.close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.write(t.Context(), sample); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("write after close returned %v, want os.ErrClosed", err)
 	}
 }
 

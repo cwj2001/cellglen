@@ -24,8 +24,9 @@ func (c Config) validateTelemetry() error {
 		if c.NodeResources.RuntimeCPU == nil {
 			return errors.New("sandboxMetrics requires delegated nodeResources.runtimeCPU")
 		}
-		if m.JSONLPath != "" && c.EventSink != nil && m.JSONLPath == c.EventSink.JSONLPath {
-			return errors.New("sandboxMetrics and eventSink require separate files")
+		if s := c.EventSink; m.JSONLPath != "" && s != nil && s.JSONLPath != "" &&
+			filepath.Dir(m.JSONLPath) == filepath.Dir(filepath.Clean(s.JSONLPath)) {
+			return errors.New("sandboxMetrics and eventSink JSONL require separate directories")
 		}
 	}
 	if role := c.MetricsIdentity; role != "" && (!identifier.MatchString(role) || role == c.ControllerIdentity || role == c.ID || slices.Contains(c.DataGatewayIdentities, role)) {

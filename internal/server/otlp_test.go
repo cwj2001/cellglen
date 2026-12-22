@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +17,116 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/observability"
 )
+
+func TestControllerTraceAdmission(t *testing.T) {
+	var mu sync.Mutex
+	var exported []string
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var batch struct {
+			ResourceSpans []struct {
+				ScopeSpans []struct{ Spans []struct{ Name string } }
+			}
+		}
+		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
+			t.Error(err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, rs := range batch.ResourceSpans {
+			for _, scope := range rs.ScopeSpans {
+				for _, span := range scope.Spans {
+					exported = append(exported, span.Name)
+				}
+			}
+		}
+		io.WriteString(w, `{}`)
+	}))
+	defer collector.Close()
+	cfg := registryControllerConfig(t, newControllerCA(t))
+	cfg.OTLP = &observability.OTLPConfig{Enabled: true, Endpoint: collector.URL, QueueSize: 8, BatchSize: 16, FlushIntervalMs: 60000}
+	app, err := New(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	f := serveRegistryController(t, app, nil)
+	defer f.server.Close()
+	parent, err := observability.NewTraceContext(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Even a caller-selected sampled trace must not bypass authentication.
+	for i := range 32 {
+		req := httptest.NewRequest("POST", "/v2/sandboxes", nil)
+		if i%2 == 0 {
+			req.Header.Set("traceparent", parent.String())
+		}
+		req.Header.Set("X-API-KEY", "invalid")
+		w := httptest.NewRecorder()
+		app.ServeHTTP(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthorized create returned %d", w.Code)
+		}
+	}
+	call := func(client *http.Client, method, path string, key, sampled bool, want int) http.Header {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), method, f.server.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if key {
+			req.Header.Set("X-API-KEY", f.key)
+		}
+		if sampled {
+			req.Header.Set("traceparent", parent.String())
+		}
+		if path == "/exec" {
+			req.Header.Set("E2b-Sandbox-Id", "unknown")
+			req.Header.Set("E2b-Sandbox-Port", strconv.Itoa(core.EnvdPort))
+			req.Header.Set("X-Access-Token", strings.Repeat("x", 48))
+		}
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		_, err = io.Copy(io.Discard, res.Body)
+		if err != nil || res.StatusCode != want {
+			t.Fatalf("%s %s: got %d, want %d, err=%v", method, path, res.StatusCode, want, err)
+		}
+		return res.Header
+	}
+	call(f.public, "GET", "/unknown", false, true, 404)
+	call(f.public, "POST", "/internal/nodes/node-a/drain", false, true, 403)
+	call(f.public, "POST", "/exec", false, true, 401)
+	call(f.public, "GET", "/livez", false, false, 200)
+	call(f.public, "GET", "/readyz?verbose", false, false, 503)
+	call(f.public, "GET", "/healthz", false, false, 204)
+	const scrape = "/v1/diagnostics/red/metrics"
+	header := call(f.public, "GET", scrape, true, false, 200)
+	if tc, ok, err := observability.ExtractTraceparent(header); err != nil || ok && tc.IsSampled() {
+		t.Fatalf("routine scrape unexpectedly sampled: %v, %v", tc, err)
+	}
+	// Legitimate failures must not be lost to a blanket status-code filter.
+	call(f.public, "GET", "/sandboxes/unknown", true, false, 404)
+	call(f.public, "GET", "/v2/cluster/events", true, false, 200)
+	call(f.admin, "GET", "/internal/nodes", false, false, 200)
+	call(f.admin, "GET", "/internal/nodes/registry", false, false, 200)
+	call(f.public, "GET", scrape, true, true, 200)
+	f.server.Close()
+	if err := app.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if lost := app.otlp.DroppedCount(); lost != 0 {
+		t.Fatalf("lost %d spans to noise", lost)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"GET /sandboxes/{id}", "GET /v2/cluster/events", "GET /internal/nodes", "GET /internal/nodes/registry", "GET " + scrape}
+	if !slices.Equal(exported, want) {
+		t.Fatalf("exported %q, want only authorized operations %q", exported, want)
+	}
+}
 
 func TestTraceLifecycleAndPhaseAncestry(t *testing.T) {
 	type span struct {
