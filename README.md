@@ -27,8 +27,8 @@
 
 ## Why CellGlen
 
-- **Minimal ops, zero Kubernetes:** No Kubernetes, etcd, or containerd. Start on one Linux KVM host with SQLite (`cellglen up`), or scale with PostgreSQL holding only cold policy and vault—execution nodes own live state locally, so controller or database outages don't disrupt running sessions via standalone gateways.
-- **Zero-trust isolation:** Each sandbox boots its own Linux kernel in a jailed Firecracker microVM with default-deny `nftables` egress, [host-side HTTPS credential brokering](docs/guides/credentials.md) (raw keys stay out of guest config), and optional NIC-less `virtio-vsock` mode.
+- **Minimal ops, zero Kubernetes:** No Kubernetes, etcd, or containerd. Start on one Linux KVM host with SQLite (`cellglen up`), or scale with PostgreSQL holding only cold policy and vault—execution nodes own live state locally, with built-in Prometheus metrics, W3C `traceparent` correlation, and redacted `debug bundle` triage.
+- **Zero-trust isolation & dynamic egress:** Each sandbox boots its own Linux kernel in a jailed Firecracker microVM with [dynamic per-sandbox `nftables` egress](docs/guides/egress.md) (default-deny) and kernel NFLOG audit, [host-side HTTPS credential brokering](docs/guides/credentials.md) (raw keys stay out of guest config), and optional NIC-less `virtio-vsock` mode.
 - **Stateful agent & RL workspaces:** Hibernate and wake with state intact, [rewind in place or branch checkpoints](docs/guides/checkpoints.md) for parallel rollouts, and [attach persistent volumes](docs/reference/api.md#live-workspace-volumes) live without restarting a prepared VM.
 - **Self-hosted with E2B SDKs:** Keep code, network boundaries, and compute on your own Linux `/dev/kvm` hardware while using the official [E2B Python and JS SDKs](docs/reference/compatibility.md) (`2.55.0`), CLI, or HTTP API.
 
