@@ -69,6 +69,8 @@ type sandboxGateway struct {
 	creating         atomic.Int64
 	idempotency      idempotencyStore
 	eventSink        *observability.AsyncEventSink
+	meterMu          sync.Mutex
+	metering         sync.WaitGroup
 	red              observability.REDMetrics
 
 	rewindTransportsMu     sync.Mutex
@@ -185,6 +187,10 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	}
 	if err == nil {
 		s.day2, err = s.newDay2Ops()
+		if err == nil {
+			s.day2.cfg.ListSandboxes = s.listDrainTargets
+			s.day2.cfg.Evictor.cfg.Backend = startupDrainBackend{NodeAgentDrainBackend{ResolveNode: s.router.drainingOwner}}
+		}
 	}
 	if err == nil && cfg.TemplateBuild != nil && cfg.TemplateBuild.Enabled {
 		s.templateBuilds, err = templatebuild.NewManager(*cfg.TemplateBuild, s.policy.db, s.syncTemplateToCluster, s.removeTemplateFromCluster)
@@ -226,6 +232,7 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 }
 
 func (s *Server) routes() http.Handler {
+	s.red.SetEventSink(s.eventSink)
 	mux := http.NewServeMux()
 	create := s.createAPI()
 	mux.HandleFunc("POST /v2/sandboxes", create)
@@ -270,7 +277,7 @@ func (s *Server) routes() http.Handler {
 	s.registerVolumeRoutes(mux)
 	s.registerDiagnosticRoutes(mux)
 	if s.day2 != nil {
-		s.day2.RegisterRoutes(mux, s.api, s.writeAPI)
+		s.day2.RegisterRoutes(mux, s.api, s.drainWriteAPI)
 	}
 	mux.HandleFunc("POST /v1/sandboxes/{id}/storage/refresh", s.api(s.refreshStorage))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
@@ -308,7 +315,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.handler.S
 func (s *Server) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
+		s.meterMu.Lock()
 		s.cancel()
+		s.meterMu.Unlock()
+		s.metering.Wait()
 		if s.failoverDone != nil {
 			<-s.failoverDone
 		}
@@ -318,7 +328,6 @@ func (s *Server) Close() error {
 		if s.directory != nil {
 			s.directory.Stop()
 		}
-		err = errors.Join(err, s.closeEventSink())
 		s.closeRewindTransports()
 		s.prewarms.close()
 		if s.templateBuilds != nil {
@@ -330,6 +339,7 @@ func (s *Server) Close() error {
 			<-s.policyDone
 		}
 		s.closeExecution()
+		err = errors.Join(err, s.closeEventSink())
 		if s.secrets != nil {
 			_ = s.secrets.Close()
 		}
@@ -783,6 +793,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		templateID: templateID, labels: labels, tolerations: request.Tolerations, p2c: s.cfg.PlacementP2C,
 		storage: placementStorage{Mode: storageMode, BindingID: bindingID},
 	}
+	entry := keyedEntry(r.Context())
 	for attempt := range maxCreateAttempts {
 		if r.Context().Err() != nil {
 			return
@@ -790,7 +801,9 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		var node *executionNode
 		var complete func()
 		selection := trace.Start(phasetrace.CategoryCreate, "placement")
-		if s.cfg.PlacementProfile == "capacity-v1" {
+		if entry != nil && entry.replaying {
+			node, complete, err = s.router.boundCreateNode(entry)
+		} else if s.cfg.PlacementProfile == "capacity-v1" {
 			node, complete, err = s.router.capacityCandidate(r.Context(), &placement)
 		} else {
 			node, complete, err = s.router.selectCandidate(r.Context(), templateID, true, tried[:attempt], labels, request.Tolerations)
@@ -806,17 +819,18 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 			complete()
 			continue
 		}
-		command, err := s.createRequestFor(r, node, templateID, seconds)
-		if err != nil {
-			complete()
-			reject(w, 503, "sandbox identity unavailable")
-			return
-		}
 		if lastErr == nil {
 			s.retryBudget.Deposit()
 		} else if !s.retryBudget.TryRetry() {
 			complete()
 			break
+		}
+		command, err := s.createRequestFor(r, node, templateID, seconds)
+		if err != nil {
+			complete()
+			recordWriteError(w, err)
+			reject(w, 503, "sandbox identity unavailable")
+			return
 		}
 		command.TemplateManifestSHA256 = observed.ManifestSHA256
 		command.StorageBindingID = bindingID
@@ -847,12 +861,15 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 			s.writeCreateResponse(w, r, instance, "create:"+command.OperationID)
 			return
 		}
-		if !node.isSpilloverRefusal(err) {
+		if entry != nil && entry.replaying || !node.isSpilloverRefusal(err) {
 			if needsOrphanReclaim(r.Context(), err) {
 				s.reclaimOrphanedExecution(node, command.ID)
 			}
 			s.creationError(w, err)
 			return
+		}
+		if entry != nil {
+			entry.recordRefusal(err)
 		}
 		var refusal *nodeagent.Error
 		if errors.As(err, &refusal) && refusal.Code == "node_capacity" {
@@ -934,7 +951,7 @@ func (s *sandboxGateway) kill(w http.ResponseWriter, r *http.Request) {
 		s.instanceError(w, err)
 		return
 	}
-	if s.eventSink != nil {
+	if s.eventSink != nil && !s.sharesEventSink(node) {
 		s.eventSink.Emit(observability.RuntimeEvent{Type: observability.EventSandboxDeleted, SandboxID: r.PathValue("id"), NodeID: node.config.ID})
 	}
 	w.WriteHeader(204)
@@ -1056,7 +1073,10 @@ func (s *sandboxGateway) restore(w http.ResponseWriter, r *http.Request) {
 func needsOrphanReclaim(reqCtx context.Context, err error) bool {
 	// A deterministic submission may be replaying an existing binding. Only
 	// anonymous creates prove ownership of a fresh ID for disconnect cleanup.
-	if reqCtx.Value(asyncIdentityKey{}) != nil {
+	if entry := keyedEntry(reqCtx); entry != nil {
+		if err != nil {
+			entry.recordRefusal(err)
+		}
 		return false
 	}
 	if err == nil {

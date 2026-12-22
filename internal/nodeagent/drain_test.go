@@ -38,6 +38,57 @@ func TestDrainInventoryIncludesProvisioning(t *testing.T) {
 	})
 }
 
+func TestDrainCancelOnlyWhileStartupStillOwnsBinding(t *testing.T) {
+	for _, phase := range []string{"queued", "starting", "running"} {
+		t.Run(phase, func(t *testing.T) {
+			h := asyncHarness(t, 41400, 41401)
+			ctx := t.Context()
+			release, err := h.resources.AcquireStartupSlot(ctx, 100000)
+			mustOK(t, err)
+			defer release()
+			q := h.request()
+			q.Async = true
+			i, err := h.agent.Create(ctx, q)
+			mustOK(t, err)
+			if phase != "queued" {
+				release()
+				awaitAsyncStart(t, h)
+			}
+			mustOK(t, h.client.ApplyPolicy(ctx, NodePolicy{Version: 2, Draining: true, MaxInstances: 2, MaxSnapshots: 2}))
+			inventory, err := h.client.Instances(ctx, CatalogRequest{Drain: true})
+			mustOK(t, err)
+			if len(inventory.Items) != 1 || inventory.Items[0].State == "running" {
+				t.Fatal("expected an in-flight startup at drain planning")
+			}
+			if err := h.client.CancelStartup(WithDrainPolicyVersion(ctx, 1), i.ID); !NotAccepted(err) {
+				t.Fatalf("stale drain cancelled work: %v", err)
+			}
+			if phase == "running" {
+				close(h.engine.release)
+				_, err := h.agent.WaitReady(ctx, i.ID)
+				mustOK(t, err)
+			}
+			err = h.client.CancelStartup(WithDrainPolicyVersion(ctx, 2), i.ID)
+			if phase == "running" {
+				if !errors.Is(err, ErrConflict) {
+					t.Fatalf("conditional cancellation accepted a completed startup: %v", err)
+				}
+				current, err := h.client.Instance(ctx, i.ID)
+				mustOK(t, err)
+				if current.State != "running" {
+					t.Fatal("late drain cancelled running guest")
+				}
+				mustOK(t, h.client.Remove(WithDrainPolicyVersion(ctx, 2), i.ID))
+			} else {
+				mustOK(t, err)
+			}
+			if _, err := h.agent.Instance(ctx, i.ID); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("drain retained guest: %v", err)
+			}
+		})
+	}
+}
+
 func TestDrainEvictionRequiresExactPolicy(t *testing.T) {
 	testServices(t, func(t *testing.T, h *harness, svc Service) {
 		ctx := t.Context()

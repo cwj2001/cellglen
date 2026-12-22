@@ -75,7 +75,18 @@ func (w *createCapture) WriteHeader(status int)         { w.status = status }
 func (*createCapture) SetReadDeadline(time.Time) error  { return nil }
 func (*createCapture) SetWriteDeadline(time.Time) error { return nil }
 
+// An unresolved dispatch outlives the flight that sent it. Never expire it
+// with a worker lease or evict it to make room for unrelated requests.
+type createOwner struct {
+	ownerNodeID, ownerIncarnation string
+	sandboxID, operationID        string
+}
+
 type createEntry struct {
+	createOwner
+	claimToken  string
+	replaying   bool
+	remote      bool
 	key         string
 	fingerprint [sha256.Size]byte
 	done        chan struct{}
@@ -116,6 +127,7 @@ func (c *idempotencyStore) join(ctx context.Context, key string, fingerprint [sh
 			c.maxEntries = 8192
 		}
 	}
+	var owner createOwner
 	for {
 		now := c.now()
 		for front := c.completed.Front(); front != nil && !now.Before(front.Value.(*createEntry).expires); front = c.completed.Front() {
@@ -137,21 +149,29 @@ func (c *idempotencyStore) join(ctx context.Context, key string, fingerprint [sh
 				return nil, nil
 			}
 		}
-		if e.cancel != nil && e.fingerprint == fingerprint {
-			e.waiters++
+		if e.fingerprint == fingerprint {
+			if e.cancel == nil && !e.completed() {
+				// Previous waiters may still be reading the failed response.
+				// Give the retry a new flight, not a mutable copy of its result.
+				owner = e.createOwner
+				break
+			}
+			if e.cancel != nil {
+				e.waiters++
+			}
 		}
 		c.mu.Unlock()
 		return e, nil
 	}
 	defer c.mu.Unlock()
-	if len(c.entries) >= c.maxEntries {
+	if owner.ownerNodeID == "" && len(c.entries) >= c.maxEntries {
 		if c.completed.Len() == 0 {
 			return nil, nil
 		}
 		c.evictOldest()
 	}
 	work, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	e := &createEntry{key: key, fingerprint: fingerprint, done: make(chan struct{}), waiters: 1, cancel: cancel}
+	e := &createEntry{createOwner: owner, key: key, fingerprint: fingerprint, done: make(chan struct{}), waiters: 1, cancel: cancel}
 	c.entries[key] = e
 	return e, work
 }
@@ -161,9 +181,8 @@ func (e *createEntry) completed() bool {
 }
 
 func (e *createEntry) capture(r *http.Request, next http.HandlerFunc) {
-	if asyncRequested(r) {
-		r = r.WithContext(context.WithValue(r.Context(), asyncIdentityKey{}, e))
-	}
+	e.replaying = e.ownerNodeID != ""
+	r = r.WithContext(context.WithValue(r.Context(), createEntryKey{}, e))
 	w := &createCapture{header: make(http.Header)}
 	next(w, r)
 	e.status, e.body, e.trace = w.status, w.Bytes(), w.header.Get(phaseTraceHeader)
@@ -199,30 +218,78 @@ func (s *sandboxGateway) runKeyedCreate(e *createEntry, r *http.Request, next ht
 	c := &s.idempotency
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if e.completed() && (s.wakeBaseCtx == nil || s.wakeBaseCtx.Err() == nil) {
+	if e.completed() {
 		e.expires = c.now().Add(10 * time.Minute)
 		c.completed.PushBack(e)
-	} else {
+	} else if e.ownerNodeID == "" {
 		delete(c.entries, e.key)
 	}
 	e.cancel = nil // Do not retain the request context in the replay cache.
 	close(e.done)
 }
 
-type asyncIdentityKey struct{}
+type createEntryKey struct{}
 
-// An empty controller cache must not mint a second subject at the same
-// authority. Bind the key to the operation and the exact body to its subject;
-// the node authenticates both against its original accepted command.
-func (s *sandboxGateway) createRequestFor(r *http.Request, node *executionNode, templateID string, seconds int) (nodeagent.CreateRequest, error) {
-	if entry, ok := r.Context().Value(asyncIdentityKey{}).(*createEntry); ok {
-		key := sha256.Sum256([]byte(entry.key))
-		op := "async-" + hex.EncodeToString(key[:])
-		id, err := core.ExecutionIDForOperation(node.info.RouteTag, false, op+":"+hex.EncodeToString(entry.fingerprint[:]))
-		return nodeagent.CreateRequest{ID: id, OperationID: op, TemplateID: templateID, TimeoutSeconds: seconds, Async: true}, err
+func keyedEntry(ctx context.Context) *createEntry {
+	e, _ := ctx.Value(createEntryKey{}).(*createEntry)
+	return e
+}
+
+// Replays do not compete for fresh placement. Even a full or draining node
+// can return its existing operation. A replacement incarnation cannot.
+func (d *executionRouter) boundCreateNode(e *createEntry) (*executionNode, func(), error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n := d.byID[e.ownerNodeID]
+	if n == nil || n.info.Owner.Incarnation != e.ownerIncarnation || d.closed {
+		return nil, nil, nodeagent.ErrNotFound
 	}
-	q, err := s.requestForTemplate(node, templateID, seconds)
-	q.Async = asyncRequested(r)
+	complete, err := d.trackSelection(n)
+	return n, complete, err
+}
+
+// A refusal of a later attempt (for example, a closed node) does not prove
+// that the original, ambiguous dispatch never executed.
+func (e *createEntry) recordRefusal(err error) {
+	var refusal *nodeagent.Error
+	if !e.replaying && nodeagent.NotAccepted(err) && errors.As(err, &refusal) &&
+		(!e.remote || refusal.AuthenticatedDisposition()) && !errors.Is(err, context.Canceled) &&
+		!errors.Is(err, context.DeadlineExceeded) && refusal.Code != "operation_conflict" {
+		e.createOwner = createOwner{}
+	}
+}
+
+// Both ordinary creates and snapshot creates pass here before node I/O. Sync
+// creates retain a unique operation per key lifetime. Async identities also
+// survive a cold controller cache at the same authority.
+func (s *sandboxGateway) createRequestFor(r *http.Request, node *executionNode, templateID string, seconds int) (nodeagent.CreateRequest, error) {
+	e := keyedEntry(r.Context())
+	async := asyncRequested(r)
+	if e != nil && e.replaying {
+		if e.ownerNodeID != node.config.ID || e.ownerIncarnation != node.info.Owner.Incarnation {
+			return nodeagent.CreateRequest{}, nodeagent.ErrNotFound
+		}
+		return nodeagent.CreateRequest{ID: e.sandboxID, OperationID: e.operationID, TemplateID: templateID, TimeoutSeconds: seconds, Async: async}, nil
+	}
+	var q nodeagent.CreateRequest
+	var err error
+	if e != nil && async {
+		key := sha256.Sum256([]byte(e.key))
+		op := "async-" + hex.EncodeToString(key[:])
+		q = nodeagent.CreateRequest{OperationID: op, TemplateID: templateID, TimeoutSeconds: seconds}
+		q.ID, err = core.ExecutionIDForOperation(node.info.RouteTag, false, op+":"+hex.EncodeToString(e.fingerprint[:]))
+	} else {
+		q, err = s.requestForTemplate(node, templateID, seconds)
+	}
+	q.Async = async
+	if err != nil || e == nil {
+		return q, err
+	}
+	e.remote = node.config.Address != ""
+	e.createOwner = createOwner{node.config.ID, node.info.Owner.Incarnation, q.ID, q.OperationID}
+	if s.idempotency.pg != nil {
+		err = s.idempotency.bindPostgres(r.Context(), e)
+	}
 	return q, err
 }
 

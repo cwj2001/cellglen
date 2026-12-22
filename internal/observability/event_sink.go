@@ -20,6 +20,8 @@ import (
 type EventType string
 
 const (
+	// EventSandboxAccepted records durable admission, not readiness.
+	EventSandboxAccepted EventType = "sandbox.accepted"
 	// EventSandboxCreated records creation of a sandbox.
 	EventSandboxCreated EventType = "sandbox.created"
 	// EventSandboxSuspended records suspension of a sandbox.

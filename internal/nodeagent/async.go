@@ -18,15 +18,33 @@ import (
 // All fields are protected by Agent.mu. queued includes reservations awaiting
 // COMMIT and workers awaiting a physical slot, not just the linked FIFO.
 type startupQueue struct {
+	queuedResources
 	byID        map[string]*sandboxStartup
 	volumes     map[string]bool
 	fifo        list.List
-	queued      int
 	workers     int
 	limit       int
 	waiters     int
 	maxWaiters  int
 	waitTimeout time.Duration
+}
+
+// This value is copied into the immutable placement envelope under Agent.mu.
+type queuedResources struct {
+	queued            int
+	queuedCPUMilli    int64
+	queuedMemoryBytes int64
+	queuedDiskBytes   int64
+	queuedInodes      int64
+	// Workers acquiring a slot are also visible in the planning FIFO;
+	// acquired slots are already charged in worker placement observations.
+	slotWaiters int
+	slottedCPU  int64
+}
+
+type startupDemand struct {
+	cpu, memory, disk, inodes int64
+	waitingSlot, hasSlot      bool
 }
 
 type sandboxStartup struct {
@@ -42,8 +60,8 @@ type sandboxStartup struct {
 // Keep the command and effective instance in the journal, not in a closure
 // retaining the HTTP request. Dynamic credentials deliberately never go to disk.
 type asyncCreate struct {
+	startupDemand
 	id, key, digest string
-	cpu             int64
 	snapshot        core.Snapshot
 	imported        *checkpointImport
 	storage         core.Storage
@@ -95,9 +113,16 @@ func (s *startupQueue) volumesReserved(mounts []VolumeAttachmentRequest) bool {
 	return false
 }
 
-func (s *startupQueue) reserve(req *CreateRequest) {
+func (s *startupQueue) reserve(req *CreateRequest, d startupDemand) {
 	if req.Async {
 		s.queued++
+		s.queuedCPUMilli += d.cpu
+		s.queuedMemoryBytes += d.memory
+		s.queuedDiskBytes += d.disk
+		s.queuedInodes += d.inodes
+		if d.hasSlot {
+			s.slottedCPU += d.cpu
+		}
 	}
 	if len(req.Volumes) != 0 && s.volumes == nil {
 		s.volumes = make(map[string]bool)
@@ -113,20 +138,46 @@ func (s *startupQueue) releaseVolumes(mounts []VolumeAttachmentRequest) {
 	}
 }
 
-func (a *Agent) asyncCapacityLocked(ctx context.Context, t TemplateInfo) bool {
-	if a.starts.queued >= a.cfg.MaxAsyncQueued {
-		return false
+func (a *Agent) releaseQueuedLocked(d startupDemand) {
+	s := &a.starts
+	s.queued--
+	s.queuedCPUMilli -= d.cpu
+	s.queuedMemoryBytes -= d.memory
+	s.queuedDiskBytes -= d.disk
+	s.queuedInodes -= d.inodes
+	if d.waitingSlot {
+		s.slotWaiters--
 	}
-	// AdmissionWithDisk sees the reservation FIFO, not the earlier planning
-	// queue. The placement snapshot includes both kinds of waiting work.
-	if p := a.resources.StartupOverflow(); p.Mode == "queue" && a.resources.ObservePlacementCapacity(ctx).Capacity.Waiting >= p.MaxQueued {
-		return false
+	if d.hasSlot {
+		s.slottedCPU -= d.cpu
 	}
-	var disk int64
-	if a.resources.DiskQuotaEnabled() {
-		disk = worker.SandboxDiskDemand(t.Profile.DiskSizeMB)
+	a.publishPlacementGateLocked()
+}
+
+func (a *Agent) asyncCapacityLocked(ctx context.Context, t TemplateInfo) (startupDemand, bool) {
+	s := &a.starts
+	if s.queued >= a.cfg.MaxAsyncQueued {
+		return startupDemand{}, false
 	}
-	return a.resources.AdmissionWithDisk(a.resources.StartupCPUDemand(t.Profile.CPUCount), int64(t.Profile.MemoryMB)<<20, disk, a.resources.SandboxHostInodeDemand()).Accepting
+	r := a.resources
+	if p := r.StartupOverflow(); p.Mode == "queue" && r.ObservePlacementCapacity(ctx).Capacity.Waiting >= p.MaxQueued {
+		return startupDemand{}, false
+	}
+	declared := int64(t.Profile.MemoryMB) << 20
+	d := startupDemand{
+		cpu: r.StartupCPUDemand(t.Profile.CPUCount), memory: worker.StartupMemoryDemand(declared, r.StartupMemoryPercent()),
+		inodes: r.SandboxHostInodeDemand(),
+	}
+	if r.DiskQuotaEnabled() {
+		d.disk = worker.SandboxDiskDemand(t.Profile.DiskSizeMB)
+	}
+	// Check per-sandbox limits once, then debit the exact per-job forecasts
+	// already promised. The worker's queue policy alone defers CPU checks.
+	budget := r.AdmissionWithDisk(d.cpu, declared, d.disk, d.inodes)
+	return d, budget.Accepting && budget.AvailableCPU >= d.cpu && s.queuedCPUMilli <= budget.AvailableCPU-d.cpu &&
+		s.queuedMemoryBytes <= budget.AvailableMemoryBytes-d.memory &&
+		s.queuedDiskBytes <= budget.AvailableDiskBytes-d.disk &&
+		s.queuedInodes <= budget.AvailableDiskInodes-d.inodes
 }
 
 func (a *Agent) enqueueLocked(start *sandboxStartup, job *asyncCreate) {
@@ -165,6 +216,11 @@ func (a *Agent) drainAsync() {
 		start.cancel = cancel
 		release := job.releaseSlot
 		job.releaseSlot = nil
+		if release == nil {
+			job.waitingSlot = true
+			a.starts.slotWaiters++
+			a.publishPlacementGateLocked()
+		}
 		a.mu.Unlock()
 		a.runAsync(ctx, job, start, release)
 		cancel()
@@ -207,9 +263,18 @@ func (a *Agent) runAsync(ctx context.Context, job *asyncCreate, start *sandboxSt
 		}
 	}()
 	a.mu.Lock()
-	if a.starts.byID[job.id] != start || start.job != job {
+	if a.waitAdmissionLocked(ctx, command{ID: job.id}) != "" || a.starts.byID[job.id] != start || start.job != job {
 		a.mu.Unlock() // DELETE or Close won while acquiring the slot.
 		return
+	}
+	if job.waitingSlot {
+		job.waitingSlot = false
+		a.starts.slotWaiters--
+		if release != nil {
+			job.hasSlot = true
+			a.starts.slottedCPU += job.cpu
+		}
+		a.publishPlacementGateLocked()
 	}
 	i, phase, err := a.journal.instance(job.id)
 	var q command
@@ -218,7 +283,7 @@ func (a *Agent) runAsync(ctx context.Context, job *asyncCreate, start *sandboxSt
 	case err != nil || phase != "queued" || i.Owner != a.owner(1) || i.ID != job.id:
 		code = "execution_failed"
 	case a.instanceExpired(i):
-		code = "instance_cancelled"
+		code = "expired"
 	case slotErr != nil:
 		code = "node_capacity"
 	case a.directPeer != nil && !a.queuedPortsAllowedLocked(i):
@@ -227,7 +292,7 @@ func (a *Agent) runAsync(ctx context.Context, job *asyncCreate, start *sandboxSt
 		code = "execution_failed"
 	}
 	if code != "" {
-		if err != nil || phase != "queued" || a.cancelQueuedLocked(i, code).Pending {
+		if err != nil || phase != "queued" || a.cancelQueuedLocked(i, code, 0).Pending {
 			// An uncertain write never grants permission to start or reuse
 			// the reservation. Explicit deletion/recovery can settle it.
 			a.dropQueuedLocked(job)
@@ -237,7 +302,12 @@ func (a *Agent) runAsync(ctx context.Context, job *asyncCreate, start *sandboxSt
 	}
 	started = true
 	start.job = nil
-	a.starts.queued--
+	a.releaseQueuedLocked(job.startupDemand)
+	// Close or a port revocation may have crossed the unlocked COMMIT.
+	// Settle the committed start without authorizing native work.
+	if a.closed || a.directPeer != nil && !a.queuedPortsAllowedLocked(i) || a.egressIntegrityFencedLocked(i.ID) {
+		start.cancel()
+	}
 	a.mu.Unlock()
 
 	defer egressbroker.ClearDynamicRoutes(job.credentials)
@@ -277,24 +347,41 @@ func (a *Agent) queuedPortsAllowedLocked(i core.Instance) bool {
 	return true
 }
 
+// Reuse the admission barrier: DELETE, expiry and the startup worker all
+// wait on the same subject before reading its phase. The caller holds mu on
+// entry and until it has applied the outcome, including on a failed COMMIT.
+func (a *Agent) queuedWriteLocked(id string, write func(*sql.Tx) error) error {
+	j := a.journal
+	done := make(chan struct{})
+	if j.admittingIDs == nil {
+		j.admittingIDs = make(map[string]chan struct{})
+	}
+	j.admittingIDs[id] = done
+	a.mu.Unlock()
+	err := j.batcher.Do(context.Background(), j.db, write)
+	a.mu.Lock()
+	delete(j.admittingIDs, id)
+	close(done)
+	return err
+}
+
 // Crossing this transaction is the only path from a queued binding to native
 // I/O. Recovery never makes this transition, even if a matching intent exists.
 func (a *Agent) claimQueuedLocked(job *asyncCreate, q *command) bool {
-	tx, err := a.journal.db.Begin()
-	if err != nil {
-		return false
-	}
-	defer tx.Rollback()
-	var raw []byte
-	if tx.QueryRow("SELECT payload FROM intents WHERE key=?", job.key).Scan(&raw) != nil || digestPayload(raw) != job.digest || json.Unmarshal(raw, q) != nil || q.Create == nil || !q.Create.Async || q.Create.ID != job.id || q.Key != job.key {
-		return false
-	}
-	var id string
-	if tx.QueryRow("UPDATE operations SET phase='pending' WHERE sid=? AND key=? AND digest=? AND phase='queued' RETURNING sid", job.id, job.key, job.digest).Scan(&id) != nil ||
-		tx.QueryRow("UPDATE bindings SET phase='starting' WHERE id=? AND phase='queued' RETURNING id", job.id).Scan(&id) != nil {
-		return false
-	}
-	return tx.Commit() == nil
+	return a.queuedWriteLocked(job.id, func(tx *sql.Tx) error {
+		var raw []byte
+		if err := tx.QueryRow("SELECT payload FROM intents WHERE key=?", job.key).Scan(&raw); err != nil {
+			return err
+		}
+		if digestPayload(raw) != job.digest || json.Unmarshal(raw, q) != nil || q.Create == nil || !q.Create.Async || q.Create.ID != job.id || q.Key != job.key {
+			return errors.New("invalid queued intent")
+		}
+		var id string
+		if err := tx.QueryRow("UPDATE operations SET phase='pending' WHERE sid=? AND key=? AND digest=? AND phase='queued' RETURNING sid", job.id, job.key, job.digest).Scan(&id); err != nil {
+			return err
+		}
+		return tx.QueryRow("UPDATE bindings SET phase='starting' WHERE id=? AND phase='queued' RETURNING id", job.id).Scan(&id)
+	}) == nil
 }
 
 func (a *Agent) finishStartupLocked(id string) {
@@ -320,17 +407,25 @@ func (a *Agent) dropQueuedLocked(job *asyncCreate) {
 		stop()
 	}
 	egressbroker.ClearDynamicRoutes(job.credentials)
-	a.starts.queued--
+	a.releaseQueuedLocked(job.startupDemand)
 	a.clearActiveLocked(job.id, job.snapshot.ID, true)
 	a.finishStartupLocked(job.id)
 }
 
-func (a *Agent) cancelStartingLocked(i core.Instance, start *sandboxStartup) bool {
+func (a *Agent) cancelStartingLocked(i core.Instance, start *sandboxStartup, startupOnly bool) bool {
 	tx, err := a.journal.db.Begin()
 	if err != nil {
 		return false
 	}
 	defer tx.Rollback()
+	// Ready publication uses the writer without mu. Check on the same cut as
+	// markCancelling so an old drain plan cannot remove a now-running guest.
+	if startupOnly {
+		var phase string
+		if tx.QueryRow("SELECT phase FROM bindings WHERE id=?", i.ID).Scan(&phase) != nil || phase != "starting" {
+			return false
+		}
+	}
 	// Preserve the cause even if native cleanup needs a later remove or the
 	// process exits. A failed boot also uses the cancelling phase.
 	out := response{Code: "instance_cancelled", NativeStarted: true, Pending: true}
@@ -354,21 +449,49 @@ func (start *sandboxStartup) waitRemoval(ctx context.Context) response {
 	return pending()
 }
 
+// CancelStartup is a drain-only conditional removal. It must never be
+// emulated with Instance followed by Remove: ready can win between calls.
+func (s *serviceMethods) CancelStartup(ctx context.Context, id string) error {
+	_, err := s.invoke(ctx, command{Operation: "cancelStartup", ID: id, Key: "remove:" + id, RequiredDrainPolicyVersion: RequiredDrainPolicyVersion(ctx)})
+	return err
+}
+
 func (a *Agent) closeStartupsLocked() {
-	for _, start := range a.starts.byID {
-		if start.job != nil {
-			a.dropQueuedLocked(start.job)
+	for id, start := range a.starts.byID {
+		// Close has already fenced new work, so wait even though ordinary
+		// waitAdmissionLocked callers now receive "closed".
+		for a.starts.byID[id] == start && start.job != nil {
+			done := a.journal.admittingIDs[id]
+			if done == nil {
+				a.dropQueuedLocked(start.job)
+				break
+			}
+			a.mu.Unlock()
+			<-done
+			a.mu.Lock()
 		}
 	}
 }
 
-func (a *Agent) cancelQueuedLocked(i core.Instance, code string) response {
-	tx, err := a.journal.db.Begin()
-	if err != nil {
-		return pending()
+func (a *Agent) cancelQueuedLocked(i core.Instance, code string, required uint64) response {
+	err := a.queuedWriteLocked(i.ID, func(tx *sql.Tx) error {
+		if required != 0 {
+			// The cordon can change while the queue waits for the writer.
+			var raw []byte
+			var policy NodePolicy
+			if err := tx.QueryRow("SELECT value FROM authority WHERE key='policy'").Scan(&raw); err != nil {
+				return err
+			}
+			if json.Unmarshal(raw, &policy) != nil || !policy.Draining || policy.Version != required {
+				return ErrConflict
+			}
+		}
+		return settleQueued(tx, i, code)
+	})
+	if err == ErrConflict {
+		return refused("policy_version_conflict")
 	}
-	defer tx.Rollback()
-	if settleQueued(tx, i, code) != nil || tx.Commit() != nil {
+	if err != nil {
 		return pending()
 	}
 	if start := a.starts.byID[i.ID]; start != nil {

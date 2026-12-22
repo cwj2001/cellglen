@@ -48,6 +48,11 @@ func TestAsyncEventSinkEmitNeverWaitsForBackend(t *testing.T) {
 		return nil
 	}}
 	sink := NewAsyncEventSink(backend, AsyncSinkOptions{QueueSize: capacity, BatchSize: 1})
+	var metrics REDMetrics
+	metrics.SetEventSink(sink)
+	if got := sampleValue(t, renderRED(t, &metrics), "cellglen_event_sink_dropped_total"); got != "0" {
+		t.Fatalf("initial dropped count = %s", got)
+	}
 	defer func() {
 		close(release)
 		if err := sink.Close(t.Context()); err != nil {
@@ -78,6 +83,9 @@ func TestAsyncEventSinkEmitNeverWaitsForBackend(t *testing.T) {
 	case accepted := <-result:
 		if dropped := sink.DroppedCount(); accepted != capacity || dropped != overflow {
 			t.Fatalf("accepted %d, dropped %d; want %d, %d", accepted, dropped, capacity, overflow)
+		}
+		if got := sampleValue(t, renderRED(t, &metrics), "cellglen_event_sink_dropped_total"); got != strconv.Itoa(overflow) {
+			t.Fatalf("scrape missed queue overflow: %s", got)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Emit blocked behind a stalled write")

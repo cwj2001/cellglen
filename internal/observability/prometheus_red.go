@@ -113,6 +113,7 @@ type REDMetrics struct {
 	ops        [len(operations)]operationMetrics
 	rejections [len(rejectionReasons)]atomic.Uint64
 
+	eventSink        atomic.Pointer[AsyncEventSink]
 	cacheHitRatio    atomic.Uint64
 	reclaimedBytes   atomic.Uint64
 	pressureBackoffs atomic.Uint64
@@ -120,6 +121,11 @@ type REDMetrics struct {
 	psiMemoryAvg10   atomic.Uint64
 	certNotAfter     atomic.Pointer[time.Time] // nil distinguishes unset from the epoch.
 	now              func() time.Time
+}
+
+// SetEventSink exposes the sink's live rejection count without taking ownership.
+func (m *REDMetrics) SetEventSink(sink *AsyncEventSink) {
+	m.eventSink.Store(sink)
 }
 
 // ObserveOperation records a duration and outcome, ignoring unknown operations.
@@ -237,6 +243,9 @@ func (m *REDMetrics) WritePrometheus(w io.Writer) error {
 	scalar := func(name, kind, help, value string) {
 		family(name, kind, help)
 		write(name, " ", value, "\n")
+	}
+	if sink := m.eventSink.Load(); sink != nil {
+		scalar("cellglen_event_sink_dropped_total", "counter", "Runtime events rejected by the asynchronous event sink.", strconv.FormatUint(sink.DroppedCount(), 10))
 	}
 	scalar("sandbox_shared_chunk_cache_hit_ratio", "gauge", "Fraction of shared chunk cache lookups that hit.", formatFloat(math.Float64frombits(m.cacheHitRatio.Load())))
 	scalar("sandbox_balloon_reclaimed_bytes", "gauge", "Bytes currently reclaimed by ballooning.", strconv.FormatUint(m.reclaimedBytes.Load(), 10))

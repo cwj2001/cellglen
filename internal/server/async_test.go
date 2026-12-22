@@ -2,10 +2,12 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +17,8 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/observability"
+	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 // The startup slot controls queued -> starting; the engine barrier controls
@@ -105,12 +109,17 @@ func TestAsyncCreateHTTPProgressAndConnect(t *testing.T) {
 		t.Run(tc.path, func(t *testing.T) {
 			f, engine, boot := asyncHTTPFixture(t, "node-a", 2, 0, tc.remote, tc.fail)
 			release := holdAsyncSlot(t, f)
-			started := time.Now()
-			w := submitAsync(f, tc.path, tc.prefer, "", `{}`)
-			elapsed := time.Since(started)
+			submitted := make(chan *httptest.ResponseRecorder, 1)
+			go func() { submitted <- submitAsync(f, tc.path, tc.prefer, "", `{}`) }()
+			var w *httptest.ResponseRecorder
+			select {
+			case w = <-submitted:
+			case <-time.After(2 * time.Second):
+				t.Fatal("admission waited for the held startup slot")
+			}
 			id := acceptedSandbox(t, w)
-			if elapsed >= 50*time.Millisecond || w.Header().Get("Preference-Applied") != tc.applied {
-				t.Fatalf("admission took %s, preference=%q", elapsed, w.Header().Get("Preference-Applied"))
+			if len(engine.entered) != 0 || w.Header().Get("Preference-Applied") != tc.applied {
+				t.Fatalf("before slot release: starts=%d preference=%q", len(engine.entered), w.Header().Get("Preference-Applied"))
 			}
 			check := func(path, want string) {
 				t.Helper()
@@ -158,6 +167,89 @@ func TestAsyncCreateHTTPProgressAndConnect(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAsyncLifecycleMetering(t *testing.T) {
+	for _, tc := range []struct{ remote, fail bool }{{}, {true, false}, {false, true}, {true, true}} {
+		t.Run(fmt.Sprintf("remote=%t/fail=%t", tc.remote, tc.fail), func(t *testing.T) {
+			f, engine, boot := asyncHTTPFixture(t, "node-a", 2, 0, tc.remote, tc.fail)
+			backend := &sandboxEventBackend{}
+			f.app.eventSink = observability.NewAsyncEventSink(backend, observability.AsyncSinkOptions{})
+			t.Cleanup(func() { f.app.closeEventSink() })
+			if !tc.remote {
+				f.app.wireEmbeddedEvents(f.app.router.nodes()[0].service)
+			}
+			release := holdAsyncSlot(t, f)
+			post := func() *httptest.ResponseRecorder {
+				return submitAsync(f, "/sandboxes", "respond-async", "meter", `{}`)
+			}
+			id := acceptedSandbox(t, post())
+			if acceptedSandbox(t, post()) != id {
+				t.Fatal("replay changed the metered sandbox")
+			}
+			release()
+			select {
+			case <-engine.entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("native start did not arrive")
+			}
+			boot()
+			waiter := f.app.router.nodes()[0].service.(interface {
+				WaitReady(context.Context, string) (core.Instance, error)
+			})
+			ready, err := waiter.WaitReady(t.Context(), id)
+			if tc.fail && (err == nil || ready.State != "failed") || !tc.fail && (err != nil || ready.State != "running") {
+				t.Fatalf("unexpected startup result: %s %v", ready.State, err)
+			}
+			f.app.metering.Wait()
+			want := []observability.EventType{observability.EventSandboxAccepted}
+			var syncID string
+			if !tc.fail {
+				syncID = requireKeyedCreate(t, submitAsync(f, "/sandboxes", "", "sync", `{}`))
+				f.request(f.public, "DELETE", "/sandboxes/"+syncID, "", nil, 204)
+				want = append(want, observability.EventSandboxCreated, observability.EventSandboxCreated, observability.EventSandboxDeleted)
+			}
+			if err := f.app.closeEventSink(); err != nil {
+				t.Fatal(err)
+			}
+			if len(backend.events) != len(want) {
+				t.Fatalf("events: %+v, want %v", backend.events, want)
+			}
+			for n, kind := range want {
+				event := backend.events[n]
+				if n == 2 {
+					id = syncID
+				}
+				if event.Type != kind || event.SandboxID != id || event.NodeID != "node-a" || event.Time.IsZero() {
+					t.Fatalf("wrong event %d: %+v", n, event)
+				}
+				if kind == observability.EventSandboxAccepted && (event.TemplateID != "test" || event.Resources.VCPUs != 1 || event.Resources.MemoryMB != 128 || event.Resources.DiskMB != 256) {
+					t.Fatalf("acceptance lost resource profile: %+v", event)
+				}
+			}
+		})
+	}
+}
+
+func TestActiveDrainCancelsQueuedCreate(t *testing.T) {
+	f := newControllerHTTPFixtureWithCapacity(t, nil, 2, 2)
+	holdAsyncSlot(t, f)
+	accepted := f.request(f.public, "POST", "/sandboxes?async=true", `{"envVars":{"PRIVATE":"retained"}}`, nil, 202)
+	id := accepted["sandboxID"].(string)
+	node, err := f.app.router.resolve(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := "/v2/nodes/" + node.config.ID + "/drain"
+	plan := f.request(f.public, "POST", path, `{"maxUnavailable":1,"dryRun":true}`, nil, 200)
+	if plan["terminated"] != float64(1) || f.request(f.public, "GET", "/v2/sandboxes/"+id, "", nil, 200)["state"] != "queued" {
+		t.Fatalf("dry run did not leave the planned startup queued: %v", plan)
+	}
+	result := f.request(f.public, "POST", path, `{"maxUnavailable":1}`, nil, 200)
+	if result["terminated"] != float64(1) || result["remaining"] != float64(0) || result["status"] != "completed" {
+		t.Fatalf("drain did not retire the queued guest: %v", result)
+	}
+	f.request(f.public, "GET", "/v2/sandboxes/"+id, "", nil, 404)
 }
 
 func TestAsyncPostgresCrossControllerReplay(t *testing.T) {
@@ -457,9 +549,54 @@ func TestAsyncIdempotencyAndIntent(t *testing.T) {
 	}
 }
 
+// The entire burst stays queued simultaneously. Supply enough physical
+// headroom for those promises, not the small controller fixture's 1 GiB.
+type burstResources int
+
+func (n burstResources) Observe(now time.Time) (worker.ResourceObservation, error) {
+	return worker.ResourceObservation{CPUTime: now, CPUCount: int(n), MemoryTotalBytes: 64 << 30, MemoryAvailableBytes: 48 << 30}, nil
+}
+
+func asyncBurstFixture(t *testing.T, slots int) (*controllerHTTPFixture, *asyncHTTPEngine) {
+	t.Helper()
+	cfg, state := newJournalHTTPNode(t, "test", 10)
+	cfg.PortMin, cfg.PortMax, cfg.MaxInstances = 41000, 41000+slots-1, slots
+	r, err := worker.NewNodeResourcesWithObservationSource(worker.NodeResourceConfig{
+		StateDir: filepath.Join(t.TempDir(), "pool"), MemoryPoolBytes: int64(slots) * 128 << 20,
+		StartupOverflow: &worker.StartupOverflowConfig{Mode: "queue", MaxQueued: slots, MaxWaitSeconds: 30},
+	}, burstResources(slots))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { r.Close() })
+	engine := &asyncHTTPEngine{controllerStateEngine: state, entered: make(chan string, slots), boot: make(chan struct{})}
+	svc, err := nodeagent.NewLocal(cfg, engine, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { svc.Close() })
+	requireControllerResourceReady(t, r, cfg.Worker)
+	info, err := svc.Info(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := newExecutionRouter(time.Minute)
+	c := core.NodeConfig{ID: cfg.ID, TemplateID: cfg.TemplateID, CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256,
+		PortMin: cfg.PortMin, PortMax: cfg.PortMax, MaxInstances: slots}
+	if err := d.install(&executionNode{config: c, info: info, heartbeat: info.Heartbeat, service: svc, seen: time.Now(),
+		policyVersion: info.PolicyVersion, maxSnapshots: info.MaxSnapshots, capabilityObserved: true}); err != nil {
+		t.Fatal(err)
+	}
+	f := &controllerHTTPFixture{t: t, key: "test-key", resources: r}
+	f.app = &Server{sandboxGateway: &sandboxGateway{router: d, wakeBaseCtx: t.Context(), apiKeyHash: sha256.Sum256([]byte(f.key)),
+		cfg: Config{ClusterID: cfg.ClusterID, TemplateID: cfg.TemplateID, Worker: cfg.Worker, ManagementBodyTimeoutSeconds: 2, DefaultStorageMode: "none", DefaultTimeoutSeconds: 300, MaxTimeoutSeconds: 600}}}
+	f.app.handler = f.app.routes()
+	return f, engine
+}
+
 func TestAsyncBatchAndConcurrentBurst(t *testing.T) {
 	const burst = 128
-	f, engine, _ := asyncHTTPFixture(t, "node-a", burst+2*MaxBatchItems, 0, false, false)
+	f, engine := asyncBurstFixture(t, burst+2*MaxBatchItems)
 	holdAsyncSlot(t, f)
 	const item = `{"op":"create","templateID":"test"}`
 	body := `{"items":[` + strings.Repeat(item+",", MaxBatchItems-1) + item + `]}`

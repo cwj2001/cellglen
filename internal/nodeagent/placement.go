@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"math"
 	"sort"
 	"sync/atomic"
 	"time"
@@ -73,9 +74,34 @@ func (a *Agent) observePlacement(ctx context.Context) (*placementSnapshot, worke
 			return s, worker.PlacementCapacityObservation{}
 		}
 		obs := a.resources.ObservePlacementCapacity(ctx)
-		if obs.ResourceSequence == 0 || s == a.infoEnvelope.current.Load() {
+		if obs.ResourceSequence == 0 {
 			return s, obs
 		}
+		if s == a.infoEnvelope.current.Load() {
+			s.queue.project(&obs)
+			return s, obs
+		}
+	}
+}
+
+// Pending is a subset of committed in the placement protocol. The worker's
+// observation is an owned copy; never change its physical reservation ledger.
+func (q queuedResources) project(obs *worker.PlacementCapacityObservation) {
+	if q.queued == 0 {
+		return
+	}
+	c := &obs.Capacity
+	c.Waiting += q.queued - min(q.slotWaiters, c.Waiting)
+	c.AvailableCPUMilli = remainingNonNegative(c.AvailableCPUMilli, q.queuedCPUMilli-q.slottedCPU)
+	charge := func(available, pending, committed *int64, demand int64) {
+		*available = remainingNonNegative(*available, demand)
+		*pending += min(demand, math.MaxInt64-*pending)
+		*committed += min(demand, math.MaxInt64-*committed)
+	}
+	charge(&c.AvailableMemoryBytes, &c.PendingMemoryBytes, &c.CommittedMemoryBytes, q.queuedMemoryBytes)
+	if d := c.Disk; d != nil {
+		charge(&d.AvailableBytes, &d.PendingBytes, &d.CommittedBytes, q.queuedDiskBytes)
+		charge(&d.AvailableInodes, &d.PendingInodes, &d.CommittedInodes, q.queuedInodes)
 	}
 }
 
@@ -387,6 +413,7 @@ func ValidatePlacementInfo(info NodeInfo) error {
 // count. All writers hold a.mu; Info never needs the journal or lifetime guard.
 // These observations remain advisory: execute rechecks current admission state.
 type placementSnapshot struct {
+	queue           queuedResources
 	info            *NodeInfo
 	templates       *agentTemplateCatalog
 	slots           int
@@ -417,8 +444,8 @@ func (a *Agent) publishPlacementGateLocked() {
 		return // Initialization publishes the complete envelope after recovery.
 	}
 	slots := a.placementSlotsLocked()
-	if slots != previous.slots || a.instanceCount != previous.activeInstances || a.closed != previous.closed || a.egressAdmissionFence != previous.admissionReason {
-		a.infoEnvelope.current.Store(&placementSnapshot{info: previous.info, templates: previous.templates, slots: slots, activeInstances: a.instanceCount, closed: a.closed, admissionReason: a.egressAdmissionFence})
+	if slots != previous.slots || a.instanceCount != previous.activeInstances || a.closed != previous.closed || a.egressAdmissionFence != previous.admissionReason || a.starts.queuedResources != previous.queue {
+		a.infoEnvelope.current.Store(&placementSnapshot{info: previous.info, templates: previous.templates, slots: slots, activeInstances: a.instanceCount, closed: a.closed, admissionReason: a.egressAdmissionFence, queue: a.starts.queuedResources})
 	}
 }
 
@@ -459,7 +486,7 @@ func (a *Agent) cacheInfoEnvelope() {
 			info.Placement.Catalog = &PlacementCatalog{Availability: "available", Epoch: a.catalogEpoch, Revision: max(uint64(1), a.catalogRevision), Complete: true}
 		}
 	}
-	a.infoEnvelope.current.Store(&placementSnapshot{info: &info, templates: templates, slots: a.placementSlotsLocked(), activeInstances: a.instanceCount, closed: a.closed, admissionReason: a.egressAdmissionFence})
+	a.infoEnvelope.current.Store(&placementSnapshot{info: &info, templates: templates, slots: a.placementSlotsLocked(), activeInstances: a.instanceCount, closed: a.closed, admissionReason: a.egressAdmissionFence, queue: a.starts.queuedResources})
 }
 
 func (a *Agent) copyInfoEnvelope(snapshot *placementSnapshot) NodeInfo {
@@ -511,7 +538,7 @@ func (a *Agent) routineInfo(ctx context.Context) response {
 		cpuDemand := a.resources.StartupCPUDemand(vcpus)
 		cpuAccepting := cpuDemand <= c.AvailableCPUMilli
 		if overflow.Mode == "queue" {
-			cpuAccepting = cpuDemand <= c.CapacityCPUMilli && c.Waiting < overflow.MaxQueued
+			cpuAccepting = cpuDemand <= c.CapacityCPUMilli-snapshot.queue.queuedCPUMilli && c.Waiting < overflow.MaxQueued
 		}
 		diskAccepting := true
 		if c.Disk != nil {

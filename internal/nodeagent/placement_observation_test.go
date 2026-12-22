@@ -29,6 +29,109 @@ func placementHintHarness(t *testing.T) *harness {
 	return h
 }
 
+func TestAsyncQueuedPlacementAndPhysicalAdmission(t *testing.T) {
+	for _, limit := range []string{"cpu", "memory", "disk", "inodes", "measured"} {
+		t.Run(limit, func(t *testing.T) {
+			ctx := t.Context()
+			root := t.TempDir()
+			source := &staticDiskObservationSource{obs: worker.ResourceObservation{
+				CPUCount: 4, MemoryTotalBytes: 16 << 30, MemoryAvailableBytes: 12 << 30,
+				Disk: &worker.DiskObservation{TotalBytes: 20 << 30, AvailableBytes: 10 << 30, TotalInodes: 100000, FreeInodes: 50000, SameFS: true,
+					StateTotalBytes: 20 << 30, StateAvailBytes: 10 << 30, StateTotalInodes: 100000, StateFreeInodes: 50000},
+			}}
+			cfg := worker.NodeResourceConfig{
+				StateDir: filepath.Join(root, "resources"), MemoryPolicy: worker.Guaranteed, MemoryPoolBytes: 1 << 30,
+				StartupOverflow: &worker.StartupOverflowConfig{Mode: "queue", MaxQueued: 16, MaxWaitSeconds: 10},
+				Disk: &worker.DiskQuotaConfig{Root: root, PoolBytes: 2 << 30, HeadroomBytes: 512 << 20, RecoveryReserveBytes: 512 << 20,
+					InodePool: 256, HeadroomInodes: 100, RecoveryReserveInodes: 100, MaxSandboxDiskBytes: 256 << 20,
+					MaxSandboxInodes: 65536, PerSandboxHostInodes: 32, CacheBudgetBytes: 1 << 30, CacheBudgetInodes: 64},
+			}
+			memory := int64(64 << 20)
+			switch limit {
+			case "cpu":
+				source.obs.CPUCount = 2
+			case "memory":
+				cfg.MemoryPoolBytes = 2 * memory
+			case "disk":
+				cfg.Disk.PoolBytes = 512 << 20
+			case "inodes":
+				cfg.Disk.InodePool = 64
+			case "measured":
+				memory = 22 << 20 // 33% of 64 MiB rounded up, per sandbox.
+				cfg.MemoryPolicy, cfg.StartupMemoryPercent, cfg.MemoryPoolBytes = worker.MeasuredHeadroom, 33, 2*memory
+			}
+			r, err := worker.NewNodeResourcesWithObservationSource(cfg, source)
+			mustOK(t, err)
+			t.Cleanup(func() { r.Close() })
+			h := newHarnessConfig(t, r, 41200, 41215)
+			h.engine.entered, h.engine.release = make(chan struct{}, 2), make(chan struct{})
+			h.start()
+			waitBalloonCapacity(t, h.agent)
+			// Keep jobs in the agent FIFO without charging the worker's CPU
+			// slots so both headroom projections can be checked independently.
+			h.agent.mu.Lock()
+			h.agent.starts.limit, h.agent.starts.workers = 1, 1
+			h.agent.mu.Unlock()
+			var hint *PlacementCapacityHint
+			h.client.SetPlacementHintObserver(func(got *PlacementCapacityHint, _ time.Duration) { hint = got })
+			check := func(n int64) {
+				t.Helper()
+				info, err := h.client.Info(ctx)
+				mustOK(t, err)
+				mustOK(t, ValidatePlacementInfo(info))
+				v := info.Placement.Capacity.Values
+				cpu := int64(source.obs.CPUCount)*1000 - n*1000
+				ram := cfg.MemoryPoolBytes - n*memory
+				if hint == nil || hint.Waiting != n || hint.AvailableCPUMilli != cpu || hint.AvailableMemoryBytes != ram ||
+					*v.Waiting != n || *v.AvailableCPUMilli != cpu || *v.AvailableMemoryBytes != ram ||
+					*v.PendingMemoryBytes != n*memory || *v.CommittedMemoryBytes != n*memory {
+					t.Fatalf("queued=%d hint=%+v; cpu=%d memory=%d pending=%d waiting=%d", n, hint, *v.AvailableCPUMilli, *v.AvailableMemoryBytes, *v.PendingMemoryBytes, *v.Waiting)
+				}
+				d := v.Disk
+				if d == nil || *d.PendingBytes != n*(256<<20) || *d.AvailableBytes != cfg.Disk.PoolBytes-n*(256<<20) ||
+					*d.PendingInodes != n*32 || *d.AvailableInodes != cfg.Disk.InodePool-n*32 {
+					t.Fatalf("queued=%d disk=%+v", n, d)
+				}
+			}
+			submit := func() (string, error) {
+				q := h.request()
+				q.Async = true
+				_, err := h.client.Create(ctx, q)
+				return q.ID, err
+			}
+			first, err := submit()
+			mustOK(t, err)
+			check(1)
+			second, err := submit()
+			mustOK(t, err)
+			check(2)
+			_, err = submit()
+			var refusal *Error
+			if !NotAccepted(err) || !errors.As(err, &refusal) || refusal.Code != "node_capacity" {
+				t.Fatalf("accepted beyond %s headroom: %v", limit, err)
+			}
+			check(2)
+			mustOK(t, h.client.Remove(ctx, first))
+			check(1)
+			replacement, err := submit()
+			mustOK(t, err)
+			check(2)
+			mustOK(t, h.client.Remove(ctx, second))
+			check(1)
+			h.agent.wg.Go(h.agent.drainAsync)
+			awaitAsyncStart(t, h)
+			hint = h.agent.placementHint()
+			if hint.Waiting != 0 || hint.AvailableMemoryBytes != cfg.MemoryPoolBytes || hint.ActiveStartupClaims != 1 {
+				t.Fatalf("handoff retained queued demand: %+v", hint)
+			}
+			close(h.engine.release)
+			waitIdlePhase(t, h.agent, replacement, "ready", time.Now().Add(3*time.Second))
+			mustOK(t, h.client.Remove(ctx, replacement))
+			check(0)
+		})
+	}
+}
+
 func TestCommandPlacementHints(t *testing.T) {
 	h := placementHintHarness(t)
 	ctx := t.Context()
