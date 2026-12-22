@@ -38,6 +38,9 @@ type journal struct {
 	createdOutcomes string
 	lock            *os.File
 	incarnation     string
+	// openJournal runs before the engine capability is known. A port-only
+	// mismatch must be settled by loadAuthority before admitting any work.
+	pendingPortCustody string
 	// Allows a journal-driver fault to report a lost commit acknowledgement.
 	// Production uses sql.Tx.Commit directly.
 	commitAdmission func(*sql.Tx) error
@@ -315,6 +318,11 @@ func openJournal(c Config, pool string) (*journal, error) {
 		if decoder.Decode(&trailing) != io.EOF {
 			return abort()
 		}
+		if !slices.Equal(previous.HTTPPorts, custody.HTTPPorts) {
+			j.pendingPortCustody = stored
+			previous.HTTPPorts = custody.HTTPPorts
+			identity = stored // Do not rewrite a host-pool node's pin.
+		}
 		if !reflect.DeepEqual(previous, custody) {
 			return abort()
 		}
@@ -391,6 +399,31 @@ func (j *journal) close() error {
 		}
 	}
 	return errors.Join(readErr, dbErr, dirErr, j.lock.Close())
+}
+
+// Keep the last accepted static declaration in the identity for old journals
+// and CreateResult's tamper check. Only a direct engine may replace this pin.
+func (a *Agent) settlePortCustody() error {
+	j := a.journal
+	if j.pendingPortCustody == "" {
+		return nil
+	}
+	if a.directPeer == nil {
+		return errors.New("agent journal unavailable or identity changed")
+	}
+	next, err := json.Marshal(journalCustodyFor(a.cfg, a.resources.Identity()))
+	if err != nil {
+		return err
+	}
+	result, err := j.db.Exec("UPDATE identity SET config=? WHERE id=1 AND incarnation=? AND config=?", string(next), j.incarnation, j.pendingPortCustody)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return errors.New("agent journal port custody changed")
+	}
+	j.pendingPortCustody = ""
+	return nil
 }
 
 func journalCustodyFor(c Config, pool string) journalCustody {

@@ -17,7 +17,10 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 )
 
-const DefaultMaxSandboxHTTPPorts = 16
+const (
+	DefaultMaxSandboxHTTPPorts = 128
+	legacyMaxSandboxHTTPPorts  = 16
+)
 
 // HTTPPortsMetadata optionally narrows a live execution's HTTP exposure. Its
 // value is a JSON array of guest ports; it never adds an execution mapping.
@@ -55,7 +58,7 @@ func normalizeSandboxHTTPPorts(ports []int, maxPorts int) ([]int, error) {
 	return ports, nil
 }
 
-func allowsSandboxHTTPPort(i *core.Instance, port int) bool {
+func allowsSandboxHTTPPort(i *core.Instance, port int, direct bool) bool {
 	raw, declared := i.Metadata[HTTPPortsMetadata]
 	if !declared {
 		return true
@@ -64,13 +67,17 @@ func allowsSandboxHTTPPort(i *core.Instance, port int) bool {
 	if json.Unmarshal([]byte(raw), &ports) != nil || ports == nil {
 		return false
 	}
-	ports, err := normalizeSandboxHTTPPorts(ports, DefaultMaxSandboxHTTPPorts)
+	limit := legacyMaxSandboxHTTPPorts
+	if direct {
+		limit = DefaultMaxSandboxHTTPPorts
+	}
+	ports, err := normalizeSandboxHTTPPorts(ports, limit)
 	if err != nil {
 		return false
 	}
 	allowed := false
 	for _, p := range ports {
-		if !i.HasGuestPort(p) {
+		if !direct && !i.HasGuestPort(p) {
 			return false
 		}
 		allowed = allowed || p == port

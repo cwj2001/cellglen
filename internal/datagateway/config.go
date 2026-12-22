@@ -22,6 +22,9 @@ type Config struct {
 	AllowedWebSocketOrigins []string            `json:"allowedWebSocketOrigins,omitempty"`
 	MaxConcurrentTCPTunnels int                 `json:"maxConcurrentTCPTunnels,omitempty"`
 	PublicTLS               PublicTLS           `json:"publicTls"`
+	TCPTLSListen            string              `json:"tcpTlsListen,omitempty"`
+	TCPDomain               string              `json:"tcpDomain,omitempty"`
+	TCPTLS                  *PublicTLS          `json:"tcpTls,omitempty"`
 	ClusterID               string              `json:"clusterId"`
 	GatewayIdentity         string              `json:"gatewayIdentity"`
 	TLS                     nodeagent.TLSFiles  `json:"tls"`

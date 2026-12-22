@@ -237,12 +237,15 @@ func ValidatePlacementInfo(info NodeInfo) error {
 	if !validEgressAdmissionReason(info.AdmissionReasonCode) || info.AdmissionReasonCode != "" && info.Heartbeat.Accepting {
 		return errors.New("invalid private admission reason")
 	}
+	if info.HTTPPortPolicy != nil && (!info.DynamicHTTPPorts || info.HTTPPortPolicy.Validate() != nil) {
+		return errors.New("invalid advertised HTTP port policy")
+	}
 	p := info.Placement
 	if p == nil {
 		return nil
 	}
 	invalid := errors.New("invalid capacity placement projection")
-	if p.Version != PlacementVersion || p.Capacity == nil || p.CreateGate == nil || p.Storage == nil || len(info.HTTPPorts) > PlacementMaxHTTPPorts || info.MaxInstances < 1 || info.MaxSnapshots < 1 {
+	if p.Version != PlacementVersion || p.Capacity == nil || p.CreateGate == nil || p.Storage == nil || !info.portsFitPlacement() || info.MaxInstances < 1 || info.MaxSnapshots < 1 {
 		return invalid
 	}
 	for n, port := range info.HTTPPorts {
@@ -397,6 +400,10 @@ func (a *Agent) publishPlacementGateLocked() {
 	}
 }
 
+func (info *NodeInfo) portsFitPlacement() bool {
+	return len(info.HTTPPorts) <= PlacementMaxHTTPPorts || info.DynamicHTTPPorts && len(info.HTTPPorts) <= maxPolicyPorts
+}
+
 func (a *Agent) cacheInfoEnvelope() {
 	p := a.cfg.Worker
 	info := NodeInfo{Owner: a.owner(1), Heartbeat: core.NodeHeartbeat{ID: a.cfg.ID, Incarnation: a.Incarnation(), TemplateID: a.cfg.TemplateID, CPUCount: p.CPUCount, MemoryMB: p.MemoryMB, DiskSizeMB: p.DiskSizeMB}, RouteTag: a.routeTag, PoolIdentity: a.resources.Identity(), NativeHomeIdentity: a.nativeHomeIdentity, PortMin: a.cfg.PortMin, PortMax: a.cfg.PortMax, HTTPPorts: append([]int(nil), a.cfg.HTTPPorts...), MaxInstances: a.policy.MaxInstances, MaxSnapshots: a.policy.MaxSnapshots, PolicyVersion: a.policy.Version, Diagnostics: true}
@@ -416,7 +423,9 @@ func (a *Agent) cacheInfoEnvelope() {
 	if hasCatalog {
 		info.TemplateCatalog = a.templateCatalogList()
 	}
-	if len(a.cfg.HTTPPorts) <= PlacementMaxHTTPPorts && len(a.storageBindings) <= PlacementMaxStorageBindings && len(info.TemplateCatalog) <= PlacementMaxCatalogEntries {
+	info.DynamicHTTPPorts = a.directPeer != nil
+	info.HTTPPortPolicy = a.policy.HTTPPortPolicy
+	if info.portsFitPlacement() && len(a.storageBindings) <= PlacementMaxStorageBindings && len(info.TemplateCatalog) <= PlacementMaxCatalogEntries {
 		ids := make([]string, 0, len(a.storageBindings))
 		for id := range a.storageBindings {
 			ids = append(ids, id)
@@ -437,6 +446,7 @@ func (a *Agent) copyInfoEnvelope(snapshot *placementSnapshot) NodeInfo {
 		info.Heartbeat.Hardware = &hardware
 	}
 	info.HTTPPorts = append([]int(nil), info.HTTPPorts...)
+	info.HTTPPortPolicy = info.HTTPPortPolicy.clone()
 	info.Heartbeat.ReadyTemplates = append([]string(nil), info.Heartbeat.ReadyTemplates...)
 	info.Conditions = append([]NodeConditionReport(nil), info.Conditions...)
 	if info.TemplateCatalog != nil {

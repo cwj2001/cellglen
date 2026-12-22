@@ -39,12 +39,15 @@ func TestDynamicHTTPPorts(t *testing.T) {
 	if _, err := NormalizeSandboxHTTPPorts(ports, 2); err == nil {
 		t.Error("accepted three distinct ports with a limit of two")
 	}
-	seventeen := []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17}
-	if got, err := NormalizeSandboxHTTPPorts(seventeen[:16], 0); err != nil || !slices.Equal(got, seventeen[:16]) {
-		t.Errorf("at default limit: %v, %v", got, err)
+	many := make([]int, DefaultMaxSandboxHTTPPorts+1)
+	for n := range many {
+		many[n] = n + 1
 	}
-	if _, err := NormalizeSandboxHTTPPorts(seventeen, 0); err == nil {
-		t.Error("accepted 17 distinct ports with the default limit")
+	if got, err := NormalizeSandboxHTTPPorts(many[:128], 0); err != nil || !slices.Equal(got, many[:128]) {
+		t.Errorf("at dynamic limit: %v, %v", got, err)
+	}
+	if _, err := NormalizeSandboxHTTPPorts(many, 0); err == nil {
+		t.Error("accepted an oversized sandbox declaration")
 	}
 }
 

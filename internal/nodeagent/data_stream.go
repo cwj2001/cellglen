@@ -43,12 +43,13 @@ type dataStreamGroup struct {
 }
 
 type dataStreamRegistration struct {
-	agent  *Agent
-	id     string
-	group  *dataStreamGroup
-	cancel context.CancelCauseFunc
-	stop   func() bool
-	once   sync.Once
+	agent     *Agent
+	guestPort int // zero for non-proxy streams, e.g. the credential broker
+	id        string
+	group     *dataStreamGroup
+	cancel    context.CancelCauseFunc
+	stop      func() bool
+	once      sync.Once
 }
 
 func (a *Agent) dataStreamGrantLocked(ctx context.Context, i core.Instance) (dataStreamGrant, error) {
@@ -87,9 +88,19 @@ func (a *Agent) installDataStreamGroupLocked(id string, grant dataStreamGrant, t
 	return group
 }
 
-func (a *Agent) attachDataStreamLocked(ctx context.Context, id string, group *dataStreamGroup) (context.Context, func()) {
+func (a *Agent) revokeDisallowedPortsLocked() {
+	for _, group := range a.dataStreams {
+		for stream := range group.streams {
+			if port := stream.guestPort; port != 0 && port != core.EnvdPort && !a.allowsAppPortLocked(port) {
+				stream.cancel(errDataStreamRevoked)
+			}
+		}
+	}
+}
+
+func (a *Agent) attachDataStreamLocked(ctx context.Context, id string, group *dataStreamGroup, port int) (context.Context, func()) {
 	streamCtx, cancel := context.WithCancelCause(ctx)
-	registration := &dataStreamRegistration{agent: a, id: id, group: group, cancel: cancel}
+	registration := &dataStreamRegistration{agent: a, id: id, group: group, cancel: cancel, guestPort: port}
 	registration.stop = context.AfterFunc(group.ctx, func() { cancel(context.Cause(group.ctx)) })
 	group.streams[registration] = struct{}{}
 	a.wg.Add(1)
@@ -99,6 +110,10 @@ func (a *Agent) attachDataStreamLocked(ctx context.Context, id string, group *da
 // registerDataStreamLocked follows the final gate and target validation in the
 // same critical section. No transition can slip between admission and custody.
 func (a *Agent) registerDataStreamLocked(ctx context.Context, i core.Instance) (context.Context, func(), error) {
+	return a.registerPortStreamLocked(ctx, i, 0)
+}
+
+func (a *Agent) registerPortStreamLocked(ctx context.Context, i core.Instance, port int) (context.Context, func(), error) {
 	grant, err := a.dataStreamGrantLocked(ctx, i)
 	if err != nil {
 		return nil, nil, err
@@ -114,7 +129,7 @@ func (a *Agent) registerDataStreamLocked(ctx context.Context, i core.Instance) (
 		}
 		group = a.installDataStreamGroupLocked(i.ID, grant, timer)
 	}
-	streamCtx, finish := a.attachDataStreamLocked(ctx, i.ID, group)
+	streamCtx, finish := a.attachDataStreamLocked(ctx, i.ID, group, port)
 	return streamCtx, finish, nil
 }
 

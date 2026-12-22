@@ -3,9 +3,12 @@ package nodeagent
 import (
 	"context"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
@@ -24,6 +27,8 @@ type DataClient struct {
 	base             url.URL
 	transport        *http.Transport
 	upgradeTransport *http.Transport
+	tcpRoute         context.Context
+	revokeTCP        context.CancelFunc
 }
 
 // TLS must negotiate HTTP/1.1 for an RFC 6455 upgrade, without disabling
@@ -49,10 +54,15 @@ func NewDataClient(c DataClientConfig) (*DataClient, error) {
 		return nil, err
 	}
 	t.DialContext = guestproxy.StreamDialContext(t.DialContext)
-	return &DataClient{cfg: c, base: *u, transport: t, upgradeTransport: newUpgradeTransport(t)}, nil
+	route, revoke := context.WithCancel(context.Background())
+	return &DataClient{cfg: c, base: *u, transport: t, upgradeTransport: newUpgradeTransport(t), tcpRoute: route, revokeTCP: revoke}, nil
 }
 
+// Directory replacement revokes tunnels without interrupting HTTP downloads.
+func (c *DataClient) TCPRouteContext() context.Context { return c.tcpRoute }
+
 func (c *DataClient) Close() error {
+	c.revokeTCP()
 	c.transport.CloseIdleConnections()
 	c.upgradeTransport.CloseIdleConnections()
 	return nil
@@ -63,16 +73,61 @@ func (c *DataClient) DataTarget(ctx context.Context, id, token string, guestPort
 }
 
 func dataTarget(ctx context.Context, base url.URL, transport, upgradeTransport *http.Transport, node, inc, cluster string, generation uint64, id, token string, guestPort int) (url.URL, http.RoundTripper, error) {
-	selected := guestproxy.TargetSelection(ctx, id, token, guestPort)
-	alternate := selected.SignedFile != nil && guestPort == core.EnvdPort || selected.PublicApp && guestPort != core.EnvdPort
-	if inc == "" || generation == 0 || !identifier.MatchString(id) || len(token) < 32 && !alternate || guestPort < 1 || guestPort > 65535 {
+	if inc == "" || generation == 0 || !identifier.MatchString(id) || guestPort < 1 || guestPort > 65535 {
 		return url.URL{}, nil, &Error{Code: "access_denied", Cleaned: true}
 	}
 	base.Path = "/v1/executions/" + id
+	if auth, signed := guestproxy.TCPSNIAuthFromContext(ctx); signed {
+		if token != "" || id != auth.SandboxID || guestPort != int(auth.Port) || guestPort == core.EnvdPort || time.Now().Unix() >= auth.ExpUnix {
+			return url.URL{}, nil, &Error{Code: "access_denied", Cleaned: true}
+		}
+		return base, &tcpSNIRelay{base: base, auth: auth, transport: upgradeTransport, node: node, inc: inc, cluster: cluster, generation: generation}, nil
+	}
+	selected := guestproxy.TargetSelection(ctx, id, token, guestPort)
+	alternate := selected.SignedFile != nil && guestPort == core.EnvdPort || selected.PublicApp && guestPort != core.EnvdPort
+	if len(token) < 32 && !alternate {
+		return url.URL{}, nil, &Error{Code: "access_denied", Cleaned: true}
+	}
 	return base, &dataTransport{
 		base: base, transport: transport, upgradeTransport: upgradeTransport,
 		node: node, inc: inc, cluster: cluster, generation: generation,
 		id: id, token: token, guestPort: guestPort, prefix: base.Path,
 		signedFile: selected.SignedFile, publicApp: selected.PublicApp,
 	}, nil
+}
+
+// Unlike an HTTP proxy, the signed transport can send only a bodyless upgrade
+// to the pinned owner. Never copy application headers or an incoming Host.
+type tcpSNIRelay struct {
+	base               url.URL
+	auth               guestproxy.TCPSNIAuth
+	transport          *http.Transport
+	node, inc, cluster string
+	generation         uint64
+}
+
+func validSNIUpgrade(r *http.Request, base url.URL, pinned guestproxy.TCPSNIAuth) bool {
+	auth, ok := guestproxy.TCPSNIAuthFromContext(r.Context())
+	base.Path += "/"
+	return ok && auth == pinned && time.Now().Unix() < auth.ExpUnix && *r.URL == base &&
+		r.Method == http.MethodGet && (r.Body == nil || r.Body == http.NoBody) && guestproxy.IsTCPTunnelUpgrade(r)
+}
+
+func (t *tcpSNIRelay) RoundTrip(r *http.Request) (*http.Response, error) {
+	if !validSNIUpgrade(r, t.base, t.auth) {
+		return nil, &Error{Code: "access_denied", Cleaned: true}
+	}
+	out, err := http.NewRequestWithContext(r.Context(), http.MethodGet, r.URL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	headers(out, t.node, t.inc, t.cluster, t.generation)
+	out.Header.Set("Connection", "Upgrade")
+	out.Header.Set("Upgrade", guestproxy.TCPTunnelUpgradeProtocol)
+	out.Header.Set(guestproxy.HeaderTCPTunnelVersion, guestproxy.TCPTunnelProtocolVersion)
+	out.Header.Set("E2b-Sandbox-Id", t.auth.SandboxID)
+	out.Header.Set("E2b-Sandbox-Port", strconv.Itoa(int(t.auth.Port)))
+	out.Header.Set(guestproxy.HeaderTCPSNIExp, strconv.FormatInt(t.auth.ExpUnix, 10))
+	out.Header.Set(guestproxy.HeaderTCPSNISig, hex.EncodeToString(t.auth.Signature[:]))
+	return t.transport.RoundTrip(out)
 }

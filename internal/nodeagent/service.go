@@ -144,7 +144,9 @@ type NodeInfo struct {
 	PoolIdentity               string                `json:"poolIdentity"`
 	NativeHomeIdentity         string                `json:"nativeHomeIdentity"`
 	PortMin, PortMax           int
-	HTTPPorts                  []int `json:"httpPorts,omitempty"`
+	HTTPPorts                  []int           `json:"httpPorts,omitempty"`
+	DynamicHTTPPorts           bool            `json:"dynamicHttpPorts,omitempty"`
+	HTTPPortPolicy             *HTTPPortPolicy `json:"httpPortPolicy,omitempty"`
 	MaxInstances, MaxSnapshots int
 	PolicyVersion              uint64
 	Quiescent                  bool
@@ -198,6 +200,8 @@ type NodePolicy struct {
 	Draining                   bool
 	MaxInstances, MaxSnapshots int
 	TieredDemotion             *TieredDemoterConfig `json:"tieredDemotion,omitempty"`
+	// Omission preserves a previously applied policy; an explicit {} resets it.
+	HTTPPortPolicy *HTTPPortPolicy `json:"httpPortPolicy,omitempty"`
 }
 
 type drainPolicyKey struct{}

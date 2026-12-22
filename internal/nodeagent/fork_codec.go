@@ -52,6 +52,11 @@ func (a *Agent) allowsGuestPorts(guests []int) bool {
 	if !core.ValidGuestPorts(guests) {
 		return false
 	}
+	// A policy change must not invalidate durable artifacts or prevent their
+	// retirement. Direct restores check the live ceiling at reservation time.
+	if a.directPeer != nil {
+		return true
+	}
 	for _, guest := range guests {
 		if guest == core.EnvdPort {
 			continue
@@ -74,7 +79,7 @@ func (a *Agent) validAllocatedPorts(ports []core.PortMapping) bool {
 		if !direct && (mapping.HostPort < a.cfg.PortMin || mapping.HostPort > a.cfg.PortMax) {
 			return false
 		}
-		if mapping.GuestPort != core.EnvdPort {
+		if a.directPeer == nil && mapping.GuestPort != core.EnvdPort {
 			if _, found := slices.BinarySearch(a.cfg.HTTPPorts, mapping.GuestPort); !found {
 				return false
 			}

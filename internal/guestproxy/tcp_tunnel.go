@@ -74,12 +74,26 @@ func IsTCPTunnelUpgrade(r *http.Request) bool {
 	return strings.EqualFold(upgrade, TCPTunnelUpgradeProtocol)
 }
 
-// ValidateTCPTunnelRequest requires a token even for selection before a live
-// binding is available. Check credentials before disclosing the allowed ports.
+// TCPPortExposed checks the ID-scoped sandbox grant, never an HTTP declaration.
+func TCPPortExposed(i *core.Instance, port uint16) bool {
+	var binding tcpBinding
+	return binding.authorize(i, int(port)) == nil
+}
+
+// ValidateTCPTunnelRequest checks credentials before disclosing allowed ports.
+// A signed selection, unlike an ordinary token selector, needs a live key.
 func ValidateTCPTunnelRequest(r *http.Request, policy TCPTunnelPolicy) (TCPTunnelRequest, *Error) {
 	req, problem := selectTCPTunnel(r, policy)
 	if problem != nil {
 		return TCPTunnelRequest{}, problem
+	}
+	if _, signed := TCPSNIAuthFromContext(r.Context()); signed {
+		if policy.Instance == nil && (policy.AccessToken == "" || policy.SandboxID == "") {
+			return TCPTunnelRequest{}, invalidCredentials()
+		}
+		if policy.Instance != nil && !TCPPortExposed(policy.Instance, req.TCPPort) {
+			return TCPTunnelRequest{}, &Error{http.StatusForbidden, "sandbox TCP port is not exposed"}
+		}
 	}
 	if !policy.AllowsPort(req.TCPPort) {
 		return TCPTunnelRequest{}, &Error{http.StatusForbidden, "sandbox TCP port is not exposed"}
@@ -115,13 +129,19 @@ func selectTCPTunnel(r *http.Request, policy TCPTunnelPolicy) (TCPTunnelRequest,
 			port = 0
 		}
 	}
-	token, _ := strictHeader(r.Header, "X-Access-Token")
-	if !isValidIdentifier(id) || strings.TrimSpace(token) == "" ||
-		policy.SandboxID != "" && policy.SandboxID != id ||
-		policy.AccessToken != "" && !MatchToken(policy.AccessToken, token) {
+	token, hasToken := strictHeader(r.Header, "X-Access-Token")
+	if !isValidIdentifier(id) || policy.SandboxID != "" && policy.SandboxID != id || policy.Instance != nil && policy.Instance.ID != id {
 		return TCPTunnelRequest{}, invalidCredentials()
 	}
-	if i := policy.Instance; i != nil && (i.ID != id || !MatchToken(i.AccessToken, token)) {
+	if auth, signed := TCPSNIAuthFromContext(r.Context()); signed {
+		now := time.Now()
+		if hasToken || auth.SandboxID != id || int(auth.Port) != port || !auth.validTarget() || now.Unix() >= auth.ExpUnix ||
+			policy.AccessToken != "" && VerifyTCPSNI(policy.AccessToken, auth, now) != nil ||
+			policy.Instance != nil && VerifyTCPSNI(policy.Instance.AccessToken, auth, now) != nil {
+			return TCPTunnelRequest{}, invalidCredentials()
+		}
+	} else if strings.TrimSpace(token) == "" || policy.AccessToken != "" && !MatchToken(policy.AccessToken, token) ||
+		policy.Instance != nil && !MatchToken(policy.Instance.AccessToken, token) {
 		return TCPTunnelRequest{}, invalidCredentials()
 	}
 	if port == 0 || port == core.EnvdPort {
@@ -363,7 +383,18 @@ type tcpTunnelResult struct {
 	err    error
 }
 
+// PumpTCPTunnel takes ownership of the TLS client and an already upgraded
+// owner stream. No HTTP handshake bytes are sent to the TLS-first client.
+func PumpTCPTunnel(ctx context.Context, client *tls.Conn, relay io.ReadWriteCloser, peer net.Conn, idle time.Duration) {
+	opts := TCPTunnelOptions{IdleTimeout: idle}
+	opts.pump(ctx, ctx, client, relay, nil, peer)
+}
+
 func (opts *TCPTunnelOptions) forward(ctx, caller context.Context, client, guest net.Conn, rw *bufio.ReadWriter) (TCPTunnelStats, error) {
+	return opts.pump(ctx, caller, client, guest, rw, nil)
+}
+
+func (opts *TCPTunnelOptions) pump(ctx, caller context.Context, client net.Conn, guest io.ReadWriteCloser, rw *bufio.ReadWriter, peer net.Conn) (TCPTunnelStats, error) {
 	t := tcpTunnel{limited: opts.MaxBytes > 0, idle: opts.IdleTimeout}
 	t.remaining.Store(opts.MaxBytes)
 	var ready chan struct{}
@@ -381,13 +412,22 @@ func (opts *TCPTunnelOptions) forward(ctx, caller context.Context, client, guest
 		result = t.watch(ctx, caller, ready, done, opts.HalfCloseTimeout)
 		reset := result.reason == TCPTunnelCloseRevoked
 		interruptConn(client, reset)
-		interruptConn(guest, reset)
+		if conn, ok := guest.(net.Conn); ok {
+			interruptConn(conn, reset)
+		} else {
+			_ = guest.Close()
+		}
 	})
-	if err := writeTCPTunnelHandshake(client, rw.Writer, opts.HandshakeWriteTimeout); err != nil {
-		done <- tcpTunnelResult{TCPTunnelCloseClientError, err}
+	var handshakeErr error
+	if rw != nil {
+		handshakeErr = writeTCPTunnelHandshake(client, rw.Writer, opts.HandshakeWriteTimeout)
+	}
+	if handshakeErr != nil {
+		done <- tcpTunnelResult{TCPTunnelCloseClientError, handshakeErr}
 	} else {
 		var input io.Reader = client
-		if n := rw.Reader.Buffered(); n != 0 {
+		if rw != nil && rw.Reader.Buffered() != 0 {
+			n := rw.Reader.Buffered()
 			// Never read through net/http beyond its prefetched bytes. A TCP
 			// half-close must not turn into request-context cancellation.
 			input = io.MultiReader(io.LimitReader(rw.Reader, int64(n)), client)
@@ -400,7 +440,15 @@ func (opts *TCPTunnelOptions) forward(ctx, caller context.Context, client, guest
 			done <- t.copy(guest, input, &t.toGuest, TCPTunnelCloseClientError, TCPTunnelCloseGuestError)
 		})
 		wg.Go(func() {
-			done <- t.copy(client, guest, &t.toClient, TCPTunnelCloseGuestError, TCPTunnelCloseClientError)
+			output := client
+			if peer != nil {
+				// Observe relay reset even when the client stops reading.
+				output = watchUpgrade(client, peer, ctx.Done(), true)
+				if closer, ok := client.(halfCloseStream); ok {
+					output = &halfCloseConn{Conn: output, halfCloser: closer}
+				}
+			}
+			done <- t.copy(output, guest, &t.toClient, TCPTunnelCloseGuestError, TCPTunnelCloseClientError)
 		})
 	}
 	wg.Wait()
@@ -459,7 +507,7 @@ var tcpTunnelBuffers = sync.Pool{New: func() any {
 	return &buf
 }}
 
-func (t *tcpTunnel) copy(dst net.Conn, src io.Reader, count *atomic.Int64, readError, writeError TCPTunnelCloseReason) tcpTunnelResult {
+func (t *tcpTunnel) copy(dst io.Writer, src io.Reader, count *atomic.Int64, readError, writeError TCPTunnelCloseReason) tcpTunnelResult {
 	buf := tcpTunnelBuffers.Get().(*[]byte)
 	defer tcpTunnelBuffers.Put(buf)
 	for {

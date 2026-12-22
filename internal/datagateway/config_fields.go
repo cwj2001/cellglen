@@ -43,6 +43,15 @@ func normalizeGatewayConfig(cfg *Config) (nodeDirectory, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cfg.TCPTLSListen != "" {
+		cfg.TCPDomain, _, err = TCPListenerEndpoint(cfg.TCPTLSListen, cfg.TCPDomain, cfg.SandboxDomain)
+		if err != nil {
+			return nil, err
+		}
+		if cfg.TCPTLS != nil && (cfg.TCPTLS.CertFile == "" || cfg.TCPTLS.KeyFile == "") {
+			return nil, errors.New("tcpTls requires certFile and keyFile")
+		}
+	}
 	cfg.PublicAppPorts, err = guestproxy.NormalizePublicAppPorts(cfg.PublicAppPorts)
 	if err != nil {
 		return nil, err
@@ -51,6 +60,27 @@ func normalizeGatewayConfig(cfg *Config) (nodeDirectory, error) {
 		return nil, err
 	}
 	return validateNodes(cfg.Nodes, nil, cfg.ClusterID, cfg.GatewayIdentity)
+}
+
+// TCPListenerEndpoint resolves the same public suffix and numeric listener
+// port for a gateway and its minting controller. Port zero is bind-only.
+func TCPListenerEndpoint(listen, domain, sandboxDomain string) (string, uint16, error) {
+	_, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return "", 0, errors.New("tcpTlsListen must be host:port")
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		return "", 0, errors.New("invalid tcpTlsListen port")
+	}
+	if domain == "" {
+		domain = sandboxDomain
+	}
+	domain, err = guestproxy.NormalizeSandboxDomain(domain)
+	if err != nil || domain == "" || len(domain) > 253-64 {
+		return "", 0, errors.New("tcpTlsListen requires a valid TCP or sandbox domain")
+	}
+	return domain, uint16(n), nil
 }
 
 // ValidateWebSocketOrigins applies the ingress grammar to each explicit grant.

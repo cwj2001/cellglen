@@ -10,9 +10,11 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/phasetrace"
 	"github.com/cwj2001/cellglen/internal/worker"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -30,6 +32,12 @@ func (a *Agent) loadAuthority(ctx context.Context) error {
 		}
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return errors.New("node policy unavailable")
+	}
+	if p := a.policy.HTTPPortPolicy; p != nil && (a.directPeer == nil || p.Validate() != nil) {
+		return errors.New("invalid persisted HTTP port policy")
+	}
+	if err := a.settlePortCustody(); err != nil {
+		return err
 	}
 	if a.policy.TieredDemotion == nil {
 		a.policy.TieredDemotion = a.cfg.TieredDemotion
@@ -145,7 +153,7 @@ func (a *Agent) waitAdmissionLocked(ctx context.Context, q command) string {
 // immutable catalog and custody, never a copy of Agent's locks or live caches.
 func (a *Agent) admissionChecksLocked() *Agent {
 	checks := &Agent{
-		cfg: a.cfg, engine: a.engine, storageBindings: a.storageBindings,
+		cfg: a.cfg, engine: a.engine, directPeer: a.directPeer, storageBindings: a.storageBindings,
 		journal: &journal{db: a.journal.reader(), incarnation: a.Incarnation()},
 	}
 	checks.catalogSnap.Store(a.catalogSnap.Load())
@@ -708,7 +716,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			}
 		}
 		if async {
-			if q.Operation == "create" && !a.validAsyncPorts(req) {
+			if a.directPeer == nil && q.Operation == "create" && !a.validAsyncPorts(req) {
 				return refused("invalid_request")
 			}
 			if !availableVolumes(ctx, volumeMgr, req.Volumes) {
@@ -869,11 +877,28 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			a.mu.Unlock()
 			return refused(reason)
 		}
+		// Planning dropped mu, so consult the current policy at reservation.
+		// Step forks and snapshot restores both carry the parent's metadata.
+		if a.directPeer != nil {
+			if q.Operation == "restore" {
+				if _, ok := req.Metadata[guestproxy.TCPPortsMetadata]; ok {
+					req.Metadata = maps.Clone(req.Metadata)
+					delete(req.Metadata, guestproxy.TCPPortsMetadata)
+				}
+			}
+			var valid bool
+			restoreGuests, valid = a.directGuestPortsLocked(req, restoreGuests)
+			if !valid {
+				a.mu.Unlock()
+				return refused("invalid_request")
+			}
+			count = len(restoreGuests)
+		}
 		ports := make([]core.PortMapping, count)
 		envdIndex := sort.SearchInts(a.cfg.HTTPPorts, core.EnvdPort)
 		for index := range ports {
 			guest := core.EnvdPort
-			if q.Operation == "restore" {
+			if restoreGuests != nil {
 				guest = restoreGuests[index]
 			} else if index < envdIndex {
 				guest = a.cfg.HTTPPorts[index]

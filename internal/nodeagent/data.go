@@ -17,6 +17,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
 )
 
@@ -78,7 +79,13 @@ func (a *Agent) trafficInstanceLocked(selected guestproxy.Request, owner core.Ex
 	if err != nil || i.Owner.NodeID != owner.NodeID || i.Owner.Incarnation != owner.Incarnation || i.Owner.Generation == 0 || (owner.Generation != 0 && i.Owner.Generation != owner.Generation) {
 		return core.Instance{}, "", &guestproxy.Error{Status: 401, Message: "invalid sandbox credentials"}
 	}
-	if problem := selected.CheckAccess(&i, a.cfg.PublicAppPorts); problem != nil {
+	var problem *guestproxy.Error
+	if a.directPeer != nil && selected.GuestPort != core.EnvdPort {
+		problem = selected.CheckDirectAccess(&i, a.cfg.PublicAppPorts, a.allowsAppPortLocked(selected.GuestPort))
+	} else {
+		problem = selected.CheckAccess(&i, a.cfg.PublicAppPorts)
+	}
+	if problem != nil {
 		return core.Instance{}, "", problem
 	}
 	return i, phase, nil
@@ -261,7 +268,44 @@ func (a *Agent) DataTarget(ctx context.Context, id, token string, guestPort int)
 		return url.URL{}, nil, e
 	}
 	a.recordActivity(id, 0)
+	if auth, signed := guestproxy.TCPSNIAuthFromContext(ctx); signed {
+		return t.target, &localSNITunnel{local: t, auth: auth}, nil
+	}
 	return t.target, t, nil
+}
+
+// A colocated gateway has no HTTP server connection to hijack. Perform the
+// same last-moment lease/owner/port check and hand off a lease-bound socket.
+type localSNITunnel struct {
+	local *localDataTransport
+	auth  guestproxy.TCPSNIAuth
+}
+
+func (s *localSNITunnel) RoundTrip(r *http.Request) (*http.Response, error) {
+	t := s.local
+	if !validSNIUpgrade(r, t.target, s.auth) {
+		return nil, &Error{Code: "access_denied", Cleaned: true}
+	}
+	selected := guestproxy.TargetSelection(r.Context(), t.id, "", t.guestPort)
+	ctx, _, finish, err := t.registerStream(r.Context(), selected, false)
+	if err != nil {
+		return nil, err
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	conn, err := firecracker.SlotPeerDialContext(nil)(dialCtx, "tcp", t.target.Host)
+	cancel()
+	if err != nil {
+		finish()
+		return nil, err
+	}
+	t.agent.recordActivity(t.id, 1)
+	body := newForwardingBody(ctx, conn, func() {
+		t.agent.recordActivity(t.id, -1)
+		finish()
+	})
+	h := http.Header{"Connection": {"Upgrade"}, "Upgrade": {guestproxy.TCPTunnelUpgradeProtocol}}
+	h.Set(guestproxy.HeaderTCPTunnelVersion, guestproxy.TCPTunnelProtocolVersion)
+	return &http.Response{StatusCode: http.StatusSwitchingProtocols, Header: h, Body: body, Request: r}, nil
 }
 
 type localDataTransport struct {
@@ -324,11 +368,11 @@ func (t *localDataTransport) registerStream(ctx context.Context, selected guestp
 		var streamCtx context.Context
 		var finish func()
 		if group != nil {
-			streamCtx, finish = a.attachDataStreamLocked(ctx, i.ID, group)
+			streamCtx, finish = a.attachDataStreamLocked(ctx, i.ID, group, t.guestPort)
 		} else if attempts == 2 {
 			// Two successive extensions raced preparation. Make progress
 			// under the lock using the same path as broker admission.
-			streamCtx, finish, err = a.registerDataStreamLocked(ctx, i)
+			streamCtx, finish, err = a.registerPortStreamLocked(ctx, i, t.guestPort)
 		}
 		a.mu.Unlock()
 
