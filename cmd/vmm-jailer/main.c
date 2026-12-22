@@ -46,6 +46,9 @@
 #ifndef CLOSE_RANGE_CLOEXEC
 #define CLOSE_RANGE_CLOEXEC (1U << 2)
 #endif
+#ifndef UMOUNT_NOFOLLOW
+#define UMOUNT_NOFOLLOW 8
+#endif
 #ifndef MOVE_MOUNT_F_EMPTY_PATH
 #define MOVE_MOUNT_F_EMPTY_PATH 0x04
 #endif
@@ -392,6 +395,128 @@ static void enter_jail(const struct jail_spec *s)
     check(execve(args[0], args, env), "exec firecracker");
 }
 
+// VMMV v1: magic, version, operation, slot, flags, EOF. fd 4 is the
+// pinned mount namespace; attach also inherits a private mount on fd 5.
+enum { VOL_ATTACH = 1, VOL_DETACH = 2, VOL_COLD = 1 };
+struct volume_request {
+    char magic[4];
+    uint8_t version, op, slot, flags;
+};
+_Static_assert(sizeof(struct volume_request) == 8, "unexpected volume wire layout");
+
+static struct volume_request read_volume_request(void)
+{
+    struct volume_request r;
+    char extra;
+    read_exact(&r, sizeof(r));
+    if (memcmp(r.magic, "VMMV", 4) || r.version != 1 ||
+        (r.op != VOL_ATTACH && r.op != VOL_DETACH) || r.slot >= MAX_VOLUME_SLOTS ||
+        (r.flags && (r.op != VOL_ATTACH || r.flags != VOL_COLD)) || read_some(&extra, 1))
+        fail("invalid volume request");
+    return r;
+}
+
+static int volume_dir(const char *path)
+{
+    int dir = absolute(path);
+    struct stat st;
+    check(fstat(dir, &st), "stat volume directory");
+    if (st.st_uid != 0 || (st.st_mode & 0022))
+        fail("untrusted volume directory");
+    return dir;
+}
+
+static void remove_attachment(int dir, const char *name, const char *path, int placeholder_only)
+{
+    struct stat st;
+    if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) < 0) {
+        if (errno == ENOENT)
+            return; // Already unlinked, e.g. retry after a lost reply.
+        check(-1, "stat attachment");
+    }
+    if (!S_ISREG(st.st_mode))
+        fail("invalid attachment");
+    int fd = beneath(dir, name, O_PATH, 0);
+    check(fstat(fd, &st), "stat pinned attachment");
+    if (!S_ISREG(st.st_mode))
+        fail("invalid pinned attachment");
+    if (placeholder_only) {
+        // Snapshot load also binds an unused slot's one-sector placeholder
+        // at /attachments/volN. Never replace an occupied slot.
+        int base = volume_dir("/volumes");
+        int other = beneath(base, name, O_PATH, 0);
+        struct stat blank;
+        check(fstat(other, &blank), "stat volume placeholder");
+        if (st.st_uid || st.st_size != 512 || st.st_ino != blank.st_ino || st.st_dev != blank.st_dev)
+            fail("occupied attachment");
+        check(close(other), "close placeholder");
+        check(close(base), "close volumes");
+    }
+    check(close(fd), "close attachment");
+    // Only an empty, root-owned target can be left after a prior unmount.
+    if (umount2(path, MNT_DETACH | UMOUNT_NOFOLLOW) &&
+        (errno != EINVAL || st.st_uid || st.st_size))
+        check(-1, "detach volume");
+    check(unlinkat(dir, name, 0), "unlink attachment");
+}
+
+// Cold boots bind the working image directly over /volumes/volN. Once the
+// same image is pinned at /attachments/volN, expose the original root-owned
+// jail file as a private sector before the monitor reopens /volumes/volN.
+static void cold_placeholder(const char *name, int source)
+{
+    int dir = volume_dir("/volumes");
+    int fd = beneath(dir, name, O_PATH, 0);
+    struct stat image, pinned;
+    check(fstat(fd, &image), "stat cold volume");
+    check(fstat(source, &pinned), "stat mounted image");
+    if (!S_ISREG(image.st_mode) || !image.st_uid || !image.st_gid ||
+        image.st_dev != pinned.st_dev || image.st_ino != pinned.st_ino)
+        fail("cold volume identity changed");
+    check(close(fd), "close cold volume");
+    char path[32];
+    check(snprintf(path, sizeof(path), "/volumes/%s", name), "cold volume path");
+    check(umount2(path, MNT_DETACH | UMOUNT_NOFOLLOW), "detach cold volume");
+    fd = beneath(dir, name, O_RDWR, 0);
+    check(fstat(fd, &pinned), "stat cold placeholder");
+    if (!S_ISREG(pinned.st_mode) || pinned.st_uid || pinned.st_nlink != 1 || pinned.st_size)
+        fail("invalid cold placeholder");
+    check(ftruncate(fd, 512), "size cold placeholder");
+    check(fchown(fd, 0, image.st_gid), "own cold placeholder");
+    check(fchmod(fd, 0660), "mode cold placeholder");
+    check(close(fd), "close cold placeholder");
+    check(close(dir), "close volumes");
+}
+
+static void live_volume(void)
+{
+    struct volume_request r = read_volume_request();
+    check(close(3), "close request");
+    check(setns(4, CLONE_NEWNS), "setns mount");
+    check(close(4), "close namespace");
+    check(mount("", "/", "", MS_REC | MS_PRIVATE, ""), "private mounts");
+    int dir = volume_dir("/attachments");
+    char path[] = "/attachments/vol0";
+    path[sizeof(path) - 2] += r.slot;
+    const char *name = path + sizeof("/attachments/") - 1;
+    remove_attachment(dir, name, path, r.op == VOL_ATTACH);
+    if (r.op == VOL_ATTACH) {
+        int target = beneath(dir, name, O_CREAT | O_EXCL | O_RDONLY, 0600);
+        if (syscall(SYS_move_mount, 5, "", target, "",
+                    MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH) < 0) {
+            int saved = errno;
+            check(unlinkat(dir, name, 0), "remove unused attachment");
+            errno = saved;
+            check(-1, "attach volume");
+        }
+        check(close(target), "close volume target");
+        if (r.flags & VOL_COLD)
+            cold_placeholder(name, 5);
+        check(close(5), "close volume source");
+    }
+    check(close(dir), "close attachments");
+}
+
 int main(int argc, char **argv)
 {
     (void)argv;
@@ -401,6 +526,15 @@ int main(int argc, char **argv)
         fail("requires root");
     umask(0022);
     authorize();
+    char magic[4];
+    ssize_t n;
+    do {
+        n = recv(3, magic, sizeof(magic), MSG_PEEK | MSG_WAITALL);
+    } while (n < 0 && errno == EINTR);
+    if (check(n, "peek request") == sizeof(magic) && !memcmp(magic, "VMMV", 4)) {
+        live_volume();
+        return 0;
+    }
     struct jail_spec spec = {0};
     read_spec(&spec); // The parent records durable custody before sending.
     check(close(3), "close request");
