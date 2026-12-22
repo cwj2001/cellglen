@@ -60,7 +60,7 @@ func TestFCStartupVolumeDrives(t *testing.T) {
 	}{
 		{"invalid path", "relative", 1, false},
 		{"missing slots", drive.HostPath, 0, false},
-		{"read-only", drive.HostPath, 1, true},
+		{"read-only missing slots", drive.HostPath, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f.validatedTemplate.VolumeSlots = tc.slots
@@ -103,6 +103,44 @@ func TestFCStartupVolumeDrives(t *testing.T) {
 	if mounts != 1 {
 		t.Fatalf("guest mount ran while disabled: %d", mounts)
 	}
+}
+
+func TestFCReadOnlyVolumeContinuations(t *testing.T) {
+	f, cycle, i := fcCycleFixture(t)
+	f.validatedTemplate.VolumeSlots = 2
+	f.SetGuestVolumeMounts(true)
+	drive := FCVolumeDrive{VolumeID: "cache", HostPath: "/images/cache", Slot: 1, ReadOnly: true}
+	ctx := WithVolumeDrives(t.Context(), []FCVolumeDrive{drive})
+	mounts := 0
+	next := f.w.client.Transport
+	f.w.client.Transport = suspensionTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/process.Process/Start" {
+			body, err := io.ReadAll(r.Body)
+			fcMust(t, err)
+			if strings.Contains(string(body), "mount -o ro -- '/dev/vdc' '/workspace'") {
+				mounts++
+			}
+		}
+		return next.RoundTrip(r)
+	})
+	check := func(wantMounts int) {
+		t.Helper()
+		if !reflect.DeepEqual(cycle.input.VolumePaths, []string{firecracker.JailVolumePlaceholder(0), drive.HostPath}) || mounts != wantMounts {
+			t.Fatalf("lost sparse read-only drive: paths %v, guest mounts %d", cycle.input.VolumePaths, mounts)
+		}
+	}
+	fcMust(t, f.Remove(ctx, i))
+	_, err := f.Provision(ctx, i, core.Storage{})
+	fcMust(t, err)
+	check(1)
+	snap, intent := fcHibernate(t, f, i, "sleep")
+	fcMust(t, f.RestoreSuspended(ctx, i, core.Storage{}, snap, intent))
+	check(2)
+	step := fcCycleSnapshot(i, "step")
+	_, _, err = f.CaptureStepInPlace(ctx, i, step.ID)
+	fcMust(t, err)
+	fcMust(t, f.RestoreStepInPlace(ctx, i, core.Storage{}, step))
+	check(3)
 }
 
 func TestFCSharedDriveSurvivesTemplateAndSnapshotRemoval(t *testing.T) {
@@ -294,7 +332,7 @@ func TestFCSupportsVolumeDrives(t *testing.T) {
 		t.Fatal("legacy snapshot advertises volume slots")
 	}
 	f.validatedTemplate.VolumeSlots = 1
-	if !f.SupportsVolumeDrives("legacy", 1, false) || f.SupportsVolumeDrives("legacy", 2, false) || f.SupportsVolumeDrives("legacy", 1, true) {
+	if !f.SupportsVolumeDrives("legacy", 1, false) || f.SupportsVolumeDrives("legacy", 2, false) || !f.SupportsVolumeDrives("legacy", 1, true) {
 		t.Fatal("single-template drive limits not enforced")
 	}
 	f.w.config.Templates = []TemplateConfig{{ID: "static"}}
@@ -304,12 +342,10 @@ func TestFCSupportsVolumeDrives(t *testing.T) {
 	f.dynamicTemplates = map[string]fcValidatedTemplate{"dynamic": dynamic}
 	if f.SupportsVolumeDrives("unknown", 1, false) || f.SupportsVolumeDrives("static", 2, false) ||
 		!f.SupportsVolumeDrives("dynamic", 2, false) || f.SupportsVolumeDrives("dynamic", -1, false) ||
-		f.SupportsVolumeDrives("dynamic", 2, true) {
+		!f.SupportsVolumeDrives("dynamic", 2, true) || f.SupportsVolumeDrives("dynamic", 3, true) {
 		t.Fatal("registered template drive limits not enforced")
 	}
 }
-
-const wantVolumeFlushPython = `import fcntl,os,sys; fd=os.open(sys.argv[1],os.O_RDONLY); fcntl.ioctl(fd,0x1261,0); os.close(fd)`
 
 func fcGuestVolumeFixture(t *testing.T, record func(string)) (*Firecracker, core.Instance) {
 	t.Helper()
@@ -371,9 +407,9 @@ func TestFCGuestVolumeDriveCommands(t *testing.T) {
 	const quotedPath = `'/data/a'"'"'$(touch${IFS}bad);*'`
 	rest := scripts[0]
 	for _, part := range []string{
-		"cg_prep_vol '/dev/vdb' '/sys/block/vdb/size' 32768",
+		"cg_prep_vol '/dev/vdb' '/sys/block/vdb/size' 32768 --setrw",
 		"mkdir -p -- '/workspace'", "mount -- '/dev/vdb' '/workspace'",
-		"cg_prep_vol '/dev/vdc' '/sys/block/vdc/size' 0",
+		"cg_prep_vol '/dev/vdc' '/sys/block/vdc/size' 0 --setro",
 		"mkdir -p -- " + quotedPath, "mount -o ro -- '/dev/vdc' " + quotedPath,
 	} {
 		var ok bool
@@ -419,7 +455,7 @@ func TestFCGuestVolumeMount(t *testing.T) {
 mkdir() { echo "mkdir $*"; }
 mount() { echo "mount $*"; }
 `
-	const mounted = "prep /dev/vdb /sys/block/vdb/size 32768\nmkdir -p -- /workspace\nmount -- /dev/vdb /workspace\n"
+	const mounted = "prep /dev/vdb /sys/block/vdb/size 32768 --setrw\nmkdir -p -- /workspace\nmount -- /dev/vdb /workspace\n"
 	const wrongDev = "/workspace: mounted from /dev/vdc, expected /dev/vdb\n"
 	drives := []FCVolumeDrive{{VolumeID: "one", HostPath: "/images/one", SizeBytes: 16 << 20}}
 	for _, tc := range []struct {
@@ -546,7 +582,7 @@ func TestFCAttachLiveVolume(t *testing.T) {
 			var calls strings.Builder
 			f, i := fcGuestVolumeFixtureWithExit(t, func(script string) int {
 				calls.WriteString("mount ")
-				if !strings.Contains(script, "cg_prep_vol '/dev/vdc' '/sys/block/vdc/size' 32768\n"+
+				if !strings.Contains(script, "cg_prep_vol '/dev/vdc' '/sys/block/vdc/size' 32768 --setro\n"+
 					"    mkdir -p -- '/workspace'\n    mount -o ro -- '/dev/vdc' '/workspace'") {
 					t.Fatalf("unexpected guest mount:\n%s", script)
 				}
@@ -583,8 +619,84 @@ func TestFCAttachLiveVolume(t *testing.T) {
 	}
 }
 
+func TestFCLiveVolumeLostMountACK(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		proofExit  int
+		cancel     bool
+		disconnect bool
+	}{
+		{name: "unmount confirmed"},
+		{name: "request canceled after mount", cancel: true},
+		{name: "device busy", proofExit: 1},
+		{name: "unmount ACK lost", cancel: true, disconnect: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var calls strings.Builder
+			f, i := fcGuestVolumeFixtureWithExit(t, func(script string) int {
+				if strings.Contains(script, "mount -- '/dev/vdc' '/data'") {
+					calls.WriteString("mount ")
+					return 0
+				}
+				if !strings.Contains(script, "cg_volume_mounted '/data' '/sys/block/vdc/dev'") || !strings.Contains(script, "umount -- '/data'") {
+					t.Fatalf("did not check the attached device and mount: %s", script)
+				}
+				calls.WriteString("unmount ")
+				return tc.proofExit
+			})
+			f.template, f.validatedTemplate.VolumeSlots, f.w.config.OperationTimeoutSeconds = "/template", 2, 5
+			guest := f.w.client.Transport
+			first := true
+			f.w.client.Transport = suspensionTransport(func(r *http.Request) (*http.Response, error) {
+				resp, err := guest.RoundTrip(r)
+				fcMust(t, err)
+				if first {
+					// The guest completed the mount, but its response never arrived.
+					first = false
+					if tc.cancel {
+						cancel()
+					}
+				} else {
+					if _, ok := r.Context().Deadline(); !ok || r.Context().Err() != nil {
+						t.Fatal("guest proof did not get a fresh bounded context")
+					}
+					if !tc.disconnect {
+						return resp, nil
+					}
+				}
+				resp.Body.Close()
+				return nil, io.ErrUnexpectedEOF
+			})
+			f.driver = &fcLiveVolumeTestDriver{
+				attach: func(context.Context, string, int, string, bool) error {
+					calls.WriteString("attach ")
+					return nil
+				},
+				detach: func(ctx context.Context, id string, slot int) error {
+					if id != i.ID || slot != 1 || ctx.Err() != nil {
+						t.Fatal("wrong rollback target or canceled rollback")
+					}
+					calls.WriteString("placeholder ")
+					return nil
+				},
+			}
+			err := f.AttachLiveVolume(ctx, i, FCVolumeDrive{Slot: 1, VolumeID: "work", HostPath: "/images/work", MountPath: "/data"})
+			uncertain := tc.proofExit != 0 || tc.disconnect
+			want := "attach mount unmount "
+			if !uncertain {
+				want += "placeholder "
+			}
+			if err == nil || errors.Is(err, ErrLiveVolumeRollback) != uncertain || calls.String() != want {
+				t.Fatalf("lost mount ACK: %v, calls %q; want uncertain=%v, %q", err, calls.String(), uncertain, want)
+			}
+		})
+	}
+}
+
 func TestFCMountGuestVolumeDrive(t *testing.T) {
-	const prep = "prep /dev/vdc /sys/block/vdc/size 32768\n"
+	const prep = "prep /dev/vdc /sys/block/vdc/size 32768 --setro\n"
 	const mounted = prep + "mkdir -p -- /workspace\nmount -o ro -- /dev/vdc /workspace\n"
 	for _, tc := range []struct {
 		name, mountinfo, want string
@@ -687,19 +799,25 @@ umount() { echo "umount $*"; return %d; }
 }
 
 func TestFCGuestVolumePrep(t *testing.T) {
-	// Use a regular file as the device and shell functions as the only guest tools.
+	// Use a regular file for the device and intercept only the Python ioctl
+	// boundary so the fallback still has to pack the native BLKROSET value.
+	python3, err := exec.LookPath("python3")
+	fcMust(t, err)
 	setup := strings.Replace(fcVolumeMountSetup, `[ -b "$dev" ]`, `[ -f "$dev" ]`, 1)
 	const blockdev = `blockdev() { echo "blockdev $*"; }`
-	const python = "python3\n-c\n" + wantVolumeFlushPython + "\ndisk\n"
+	const commands = "blockdev --flushbufs disk\nblockdev --setro disk\nblockdev --flushbufs disk\nblockdev --setrw disk\n"
+	const python = "flush\nBLKROSET 1\nflush\nBLKROSET 0\n"
 	for _, tc := range []struct {
 		name, tools, current, expected, output string
 		fail                                   bool
 	}{
-		{"settled", blockdev, "32768", "32768", "blockdev --flushbufs disk\n", false},
-		{"wrong capacity", blockdev, "2", "32768", "wait\nblockdev --flushbufs disk\n", false},
-		{"busybox", `busybox() { echo "busybox $*"; }`, "1", "0", "wait\nbusybox blockdev --flushbufs disk\n", false},
+		{"settled", blockdev, "32768", "32768", commands, false},
+		{"wrong capacity", blockdev, "2", "32768", "wait\n" + commands, false},
+		{"busybox", `busybox() { echo "busybox $*"; }`, "1", "0", "wait\n" + strings.ReplaceAll(commands, "blockdev", "busybox blockdev"), false},
 		{"python3", "", "1", "0", "wait\n" + python, false},
 		{"missing applet", `busybox() { return 1; }`, "2", "0", python, false},
+		{"unsupported mode", `blockdev() { [ "$1" = --flushbufs ]; }`, "2", "0", python, false},
+		{"cannot set mode", `blockdev() { [ "$1" = --flushbufs ]; }; python3() { return 1; }`, "2", "0", "", true},
 		{"timeout", `sleep() { :; }`, "1", "0", "disk: timed out waiting for capacity to settle\n", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -708,12 +826,26 @@ PATH=.
 : > disk
 echo "$1" > size
 sleep() { echo wait; echo 32768 > size; }
-python3() { printf '%s\n' python3 "$@"; }
+python3() {
+    [ "$1" = -c ] || return 1
+    shift
+    "$PYTHON" -c 'import fcntl, os, struct, sys
+def ioctl(fd, request, arg):
+    assert os.path.samestat(os.fstat(fd), os.stat("disk"))
+    if request == 0x1261 and arg == 0:
+        print("flush")
+    else:
+        assert request == 0x125d
+        print("BLKROSET", struct.unpack("i", arg)[0])
+fcntl.ioctl = ioctl
+exec(sys.argv.pop(1))' "$@"
+}
 ` + tc.tools + `
-cg_prep_vol disk size "$2"
+cg_prep_vol disk size "$2" --setro
+cg_prep_vol disk size "$2" --setrw
 `
 			cmd := exec.CommandContext(t.Context(), "/bin/sh", "-eu", "-c", script, "sh", tc.current, tc.expected)
-			cmd.Dir, cmd.Env = t.TempDir(), []string{}
+			cmd.Dir, cmd.Env = t.TempDir(), []string{"PYTHON=" + python3}
 			out, err := cmd.CombinedOutput()
 			if (err != nil) != tc.fail || string(out) != tc.output {
 				t.Fatalf("guest volume prep: %v, output %q, want %q", err, out, tc.output)

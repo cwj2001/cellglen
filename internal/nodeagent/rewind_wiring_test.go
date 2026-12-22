@@ -425,12 +425,27 @@ func TestAgentStepRewindWritableVolumes(t *testing.T) {
 	}
 	noIntent("step:" + i.ID + ":*")
 
+	attach()
+	clean, err := a.rewind.CaptureStep(ctx, CaptureStepRequest{Identity: id, Step: "clean"})
+	mustOK(t, err)
 	attach(ro)
 	step, err := a.rewind.CaptureStep(ctx, req)
 	mustOK(t, err)
 	if e.captured == "" || e.captured != step.Artifact.Meta["snapshotID"] {
 		t.Fatal("read-only volume prevented native capture")
 	}
+	rejectFork := func(name string) {
+		t.Helper()
+		result, err := a.StepForker().ForkFromStep(ctx, ForkFromStepRequest{SourceSandboxID: i.ID, StepName: name, Count: 1})
+		mustOK(t, err)
+		if result.Created != 0 || result.Failed != 1 || !errors.Is(result.Branches[0].Err, ErrRewindVolumesAttached) || e.starts != 1 {
+			t.Fatalf("step %q escaped volume fence: created=%d failed=%d", name, result.Created, result.Failed)
+		}
+	}
+	rejectFork(clean.Name) // A live read-only slot also fences older steps.
+	rejectFork(step.Name)
+	attach()
+	rejectFork(step.Name) // Detach cannot remove pages saved in the step.
 	attach(ro, rw)
 	rewind := RewindRequest{Identity: id, Step: step.Name}
 	if _, err := a.rewind.Rewind(ctx, rewind); !errors.Is(err, ErrRewindVolumesAttached) || e.restored != "" {

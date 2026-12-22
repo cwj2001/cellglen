@@ -82,6 +82,7 @@ if [[ -n "$envd_bin" ]]; then
 fi
 
 command -v "$go_bin" >/dev/null 2>&1 || { echo "error: go binary not found: $go_bin" >&2; exit 2; }
+command -v cc >/dev/null 2>&1 || { echo "error: cc not found" >&2; exit 2; }
 command -v tar >/dev/null 2>&1 || { echo "error: tar not found" >&2; exit 2; }
 command -v gzip >/dev/null 2>&1 || { echo "error: gzip not found" >&2; exit 2; }
 command -v sha256sum >/dev/null 2>&1 || { echo "error: sha256sum not found" >&2; exit 2; }
@@ -139,6 +140,10 @@ static_binaries=(
       -o "$stage_dir/bin/$name" "$pkg"
     chmod 0755 "$stage_dir/bin/$name"
   done
+
+  echo "Building vmm-jailer (linux/amd64)..."
+  cc -O2 -Wall -Wextra -Werror -s -o "$stage_dir/bin/vmm-jailer" ./cmd/vmm-jailer/main.c
+  chmod 0755 "$stage_dir/bin/vmm-jailer"
 )
 
 # Bundle Apache-2.0 license, notices, third-party attributions, operational systemd renderer, and offline fc-template assets.

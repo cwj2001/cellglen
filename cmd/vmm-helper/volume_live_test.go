@@ -85,19 +85,24 @@ int main(void) {
 // Exercise the actual C entry point, with a private pivoted root that has
 // neither a dynamic loader nor /proc. Both requests run outside a PID ns.
 func TestLiveVolumeJailerMount(t *testing.T) {
-	testuserns.Require(t, "-Urm")
+	const child = "VMM_HELPER_TEST_LIVE_VOLUME_MOUNT"
+	if os.Getenv(child) == "" {
+		testuserns.Require(t, "-Urm")
+		cmd := exec.Command("unshare", "-Urm", os.Args[0], "-test.run=^TestLiveVolumeJailerMount$")
+		cmd.Env = append(os.Environ(), child+"=1", "VMM_HELPER_TEST_MOUNT_NS=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("private live volume mount: %v: %s", err, out)
+		}
+		return
+	}
 	probe := compileJailer(t, `
 #define main jailer_main
 #include "main.c"
 #undef main
-#ifndef SYS_open_tree
-#define SYS_open_tree 428
-#endif
 int main(int argc, char **argv) {
     check(mount("", "/", "", MS_PRIVATE | MS_REC, ""), "make private");
     char dir[PATH_MAX];
     if (!getcwd(dir, sizeof(dir))) fail("locate test root");
-    int source = check(syscall(SYS_open_tree, AT_FDCWD, "image", 1 /* OPEN_TREE_CLONE */), "clone image");
     int ns = check(open("/proc/self/ns/mnt", O_RDONLY), "pin test namespace");
     check(mount(dir, dir, "", MS_BIND, ""), "bind jail");
     check(chdir(dir), "enter bind");
@@ -114,11 +119,12 @@ int main(int argc, char **argv) {
     // fd 3 and fd 4 carry the two authorized requests; preserve the second.
     int second = check(dup(4), "save detach");
     check(dup2(ns,4), "inherit namespace");
-    check(dup2(source,5), "inherit image");
     if (jailer_main(argc,argv)) fail("attach");
     struct stat st, img;
-    check(stat("attachments/vol7",&st), "mounted image");
-    check(stat("image",&img), "source image");
+    fd = check(open("attachments/vol7", O_RDWR), "Firecracker PATCH reopen");
+    check(fstat(fd,&st), "mounted image");
+    check(close(fd), "close image");
+    check(stat("staged-volumes/box/cache-fence-1.ext4",&img), "source image");
     if (st.st_ino != img.st_ino || st.st_dev != img.st_dev) fail("wrong image");
     check(dup2(second,3),"inherit detach");
     check(dup2(ns,4),"inherit namespace again");
@@ -129,12 +135,18 @@ int main(int argc, char **argv) {
     return 0;
 }`)
 	dir := t.TempDir()
-	uffdMust(t, os.WriteFile(filepath.Join(dir, "image"), make([]byte, 1024), 0600))
+	path := filepath.Join(dir, "staged-volumes", "box", "cache-fence-1.ext4")
+	uffdMust(t, os.MkdirAll(filepath.Dir(path), 0700))
+	uffdMust(t, os.WriteFile(path, make([]byte, 1024), 0600))
+	h := authority{config: firecracker.JailConfig{NodeUID: os.Geteuid()}}
+	source, err := h.cloneLiveVolumeImage("box", path, os.Getegid())
+	uffdMust(t, err)
+	defer source.Close()
 	attach, _ := volumeRequest(volumeAttach, 7, false)
 	detach, _ := volumeRequest(volumeDetach, 7, false)
-	cmd := exec.Command("unshare", "-Urm", probe)
+	cmd := exec.Command(probe)
 	cmd.Dir = dir
-	cmd.ExtraFiles = []*os.File{jailerRequest(t, attach[:]), jailerRequest(t, detach[:])}
+	cmd.ExtraFiles = []*os.File{jailerRequest(t, attach[:]), jailerRequest(t, detach[:]), source}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("live mount: %v: %s", err, out)
 	}
@@ -170,10 +182,29 @@ func TestLiveVolumeImageAuthority(t *testing.T) {
 	reject("box", link, os.Getegid())
 	uffdMust(t, os.Symlink(dir, filepath.Join(filepath.Dir(dir), "alias")))
 	reject("alias", filepath.Join(filepath.Dir(dir), "alias", filepath.Base(image)), os.Getegid())
-	outside := filepath.Join(base, "elsewhere", "staged-volumes", "box", filepath.Base(image))
-	uffdMust(t, os.MkdirAll(filepath.Dir(outside), 0700))
-	uffdMust(t, os.WriteFile(outside, make([]byte, 512), 0600))
-	reject("box", outside, os.Getegid())
+	custom := filepath.Join(t.TempDir(), "custom", "agent", "staged-volumes", "box", filepath.Base(image))
+	uffdMust(t, os.MkdirAll(filepath.Dir(custom), 0700))
+	uffdMust(t, os.WriteFile(custom, make([]byte, 512), 0600))
+	opened, err := h.openLiveVolumeImage("box", custom, os.Getegid())
+	uffdMust(t, err)
+	uffdMust(t, opened.Close())
+	for _, private := range []string{dir, filepath.Dir(dir)} {
+		uffdMust(t, os.Chmod(private, 0755))
+		reject("box", image, os.Getegid())
+		uffdMust(t, os.Chmod(private, 0700))
+	}
+	alias := filepath.Join(base, "staged-volumes")
+	uffdMust(t, os.Symlink(filepath.Dir(dir), alias))
+	reject("box", filepath.Join(alias, "box", filepath.Base(image)), os.Getegid())
+	uffdMust(t, os.Symlink(filepath.Join(base, "state"), filepath.Join(base, "linked-state")))
+	reject("box", filepath.Join(base, "linked-state", "staged-volumes", "box", filepath.Base(image)), os.Getegid())
+	other := filepath.Join(base, "not-staging", "box", filepath.Base(image))
+	uffdMust(t, os.MkdirAll(filepath.Dir(other), 0700))
+	uffdMust(t, os.WriteFile(other, make([]byte, 512), 0600))
+	reject("box", other, os.Getegid())
+	badName := filepath.Join(dir, "cache.ext4")
+	uffdMust(t, os.WriteFile(badName, make([]byte, 512), 0600))
+	reject("box", badName, os.Getegid())
 	uffdMust(t, os.Chmod(image, 0644))
 	reject("box", image, os.Getegid())
 	uffdMust(t, os.Chmod(image, 0600))
@@ -249,7 +280,7 @@ func TestLiveVolumeDispatchAndStateGuards(t *testing.T) {
 		slot int
 		path string
 	}{{0, "/other"}, {1, "/disk"}} {
-		if err := h.attachVolume("box", tc.slot, tc.path, false); err == nil || !strings.Contains(err.Error(), "already in use") {
+		if err := h.attachVolume("box", tc.slot, tc.path); err == nil || !strings.Contains(err.Error(), "already in use") {
 			t.Fatalf("image/slot collision: %v", err)
 		}
 	}
@@ -265,6 +296,29 @@ func TestLiveVolumeFailedCompensationRetainsCustody(t *testing.T) {
 	if !errors.Is(err, firecracker.ErrVolumeChangeUnknown) || !errors.Is(err, lost) || !released ||
 		!slices.Equal(saved.SpawnConfiguration.VolumePaths, []string{"/stage"}) {
 		t.Fatalf("lost custody: %v, unmounted=%v, paths=%v", err, released, saved.SpawnConfiguration.VolumePaths)
+	}
+}
+
+func TestLiveVolumeFailedRollbackSaveRetainsCustody(t *testing.T) {
+	refused := errors.New("PATCH refused")
+	writeErr := errors.New("cannot restore slot journal")
+	var saved state
+	err := switchVolume(state{}, 0, "/stage", func(_ context.Context, _, _ string, body any) error {
+		if body.(map[string]string)["path_on_host"] == firecracker.JailVolumeImage(0) {
+			return refused
+		}
+		return nil
+	}, func(bool) error { return nil }, func(next state) error {
+		if len(next.SpawnConfiguration.VolumePaths) == 0 {
+			return writeErr
+		}
+		saved = next
+		return nil
+	})
+	if !errors.Is(err, refused) || !errors.Is(err, writeErr) || !errors.Is(err, firecracker.ErrVolumeChangeUnknown) ||
+		!strings.HasPrefix(err.Error(), firecracker.ErrVolumeChangeUnknown.Error()) ||
+		!slices.Equal(saved.SpawnConfiguration.VolumePaths, []string{"/stage"}) {
+		t.Fatalf("lost uncertain slot disposition: %v, saved paths %v", err, saved.SpawnConfiguration.VolumePaths)
 	}
 }
 
