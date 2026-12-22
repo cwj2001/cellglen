@@ -10,13 +10,14 @@ import (
 	"io"
 	"os"
 
+	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"golang.org/x/sys/unix"
 )
 
 const (
 	bundleObjectName       = "bundle.tar.zst"
 	bundleManifestName     = "bundle.json"
-	maxBundleManifestBytes = 64 << 10
+	maxBundleManifestBytes = fctemplate.MaxManifestBytes + (64 << 10)
 )
 
 type ArtifactStore interface {
@@ -78,7 +79,8 @@ func readPublishedManifest(ctx context.Context, r io.Reader, templateID, buildID
 	if err := dec.Decode(&m); err != nil {
 		return BundleManifest{}, err
 	}
-	if err := dec.Decode(new(any)); err != io.EOF || limited.N == 0 {
+	if err := dec.Decode(new(any)); err != io.EOF || limited.N == 0 ||
+		m.TemplateManifest.Schema == fctemplate.Schema && maxBundleManifestBytes+1-limited.N > 64<<10 {
 		if ctx.Err() != nil {
 			return BundleManifest{}, ctx.Err()
 		}

@@ -23,19 +23,20 @@ import (
 const BundleSchema = "cellglen.template.bundle/1"
 
 const (
-	maxBundleBytes       = 5 << 40 // S3's maximum object size, also the expanded size ceiling.
-	maxTemplateJSONBytes = 1 << 16
-	tarBlockBytes        = 512
+	maxBundleBytes  = 5 << 40 // S3's maximum object size, also the expanded size ceiling.
+	maxAppJSONBytes = 1 << 16
+	tarBlockBytes   = 512
 )
 
 // The order is part of the manifest encoding and the order used by PackBundle.
 var bundleNames = [...]string{"manifest.json", "rootfs.ext4", "snapshot.mem", "snapshot.state", "template.json"}
 
 type BundleFile struct {
-	Name      string `json:"name"`
-	RawBytes  int64  `json:"rawBytes"`
-	RawSHA256 string `json:"rawSHA256"`
-	Mode      uint32 `json:"mode"`
+	Name       string `json:"name"`
+	RawBytes   int64  `json:"rawBytes"`
+	RawSHA256  string `json:"rawSHA256,omitempty"`  // JSON files and v2 restore artifacts
+	RootSHA256 string `json:"rootSHA256,omitempty"` // v3 restore artifacts only
+	Mode       uint32 `json:"mode"`
 }
 
 type BundleManifest struct {
@@ -69,7 +70,7 @@ func (m BundleManifest) Validate() error {
 	}
 	var expanded int64 = 2 * tarBlockBytes
 	for i, f := range m.Files {
-		if f.Name != names[i] || f.RawBytes < 1 || f.RawBytes > maxBundleBytes || f.Mode > 0777 || !bundleDigestOK(f.RawSHA256) {
+		if f.Name != names[i] || f.RawBytes < 1 || f.RawBytes > maxBundleBytes || f.Mode > 0777 {
 			return fmt.Errorf("invalid template bundle file metadata for %q", names[i])
 		}
 		expanded += tarBlockBytes + paddedTarSize(f.RawBytes)
@@ -78,10 +79,16 @@ func (m BundleManifest) Validate() error {
 		}
 		size, digest := templateArtifact(m.TemplateManifest, f.Name)
 		if size == 0 {
-			if f.RawBytes > maxTemplateJSONBytes {
-				return fmt.Errorf("template bundle file %q exceeds metadata size limit", f.Name)
+			if f.RawBytes > metadataLimit(m.TemplateManifest, f.Name) || !bundleDigestOK(f.RawSHA256) || f.RootSHA256 != "" {
+				return fmt.Errorf("invalid template bundle metadata for %q", f.Name)
 			}
-		} else if f.RawBytes != size || f.RawSHA256 != digest {
+			continue
+		}
+		raw, root := digest, ""
+		if m.TemplateManifest.Schema == fctemplate.SchemaV3 {
+			raw, root = "", digest
+		}
+		if f.RawBytes != size || f.RawSHA256 != raw || f.RootSHA256 != root {
 			return fmt.Errorf("template bundle file %q disagrees with Firecracker manifest", f.Name)
 		}
 	}
@@ -98,6 +105,13 @@ func bundleDigestOK(s string) bool {
 		}
 	}
 	return true
+}
+
+func metadataLimit(m fctemplate.Manifest, name string) int64 {
+	if name == "template.json" {
+		return m.ManifestLimit()
+	}
+	return maxAppJSONBytes
 }
 
 func templateArtifact(m fctemplate.Manifest, name string) (int64, string) {
@@ -209,7 +223,7 @@ func packBundleFile(ctx context.Context, dir *os.File, archive *tar.Writer, name
 	}
 	size := info.Size()
 	expectedSize, expectedDigest := templateArtifact(m, name)
-	if size < 1 || size > maxBundleBytes || (expectedSize == 0 && size > maxTemplateJSONBytes) {
+	if size < 1 || size > maxBundleBytes || (expectedSize == 0 && size > metadataLimit(m, name)) {
 		return BundleFile{}, errors.New("invalid template file size")
 	}
 	if expectedSize != 0 && size != expectedSize {
@@ -219,6 +233,17 @@ func packBundleFile(ctx context.Context, dir *os.File, archive *tar.Writer, name
 	// GNU permits large raw disks without hidden PAX extension records.
 	if err := archive.WriteHeader(&tar.Header{Name: name, Size: size, Mode: int64(mode), Typeflag: tar.TypeReg, Format: tar.FormatGNU}); err != nil {
 		return BundleFile{}, err
+	}
+	if expectedSize != 0 && m.Schema == fctemplate.SchemaV3 {
+		// Authenticate the bytes actually packed, not just the preflight inode.
+		// The archive itself still has its independent compressed SHA-256.
+		if err := fctemplate.VerifyStreamV3(ctx, io.TeeReader(file, archive), nil, size, expectedDigest); err != nil {
+			return BundleFile{}, err
+		}
+		if n, err := file.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+			return BundleFile{}, errors.New("template file changed during packing")
+		}
+		return BundleFile{Name: name, RawBytes: size, RootSHA256: expectedDigest, Mode: uint32(mode)}, nil
 	}
 	sha := sha256.New()
 	var manifestJSON bytes.Buffer
@@ -307,7 +332,7 @@ func UnpackBundle(ctx context.Context, src io.Reader, expected BundleManifest, d
 			return fctemplate.Manifest{}, err
 		}
 		created[i] = true
-		if err := unpackBundleFile(file, archive, f); err != nil {
+		if err := unpackBundleFile(ctx, file, archive, f); err != nil {
 			return fctemplate.Manifest{}, fmt.Errorf("unpack %q: %w", f.Name, err)
 		}
 		offset += paddedTarSize(f.RawBytes)
@@ -352,17 +377,22 @@ func UnpackBundle(ctx context.Context, src io.Reader, expected BundleManifest, d
 	return m, nil
 }
 
-func unpackBundleFile(file *os.File, archive io.Reader, expected BundleFile) (err error) {
+func unpackBundleFile(ctx context.Context, file *os.File, archive io.Reader, expected BundleFile) (err error) {
 	defer func() { err = errors.Join(err, file.Close()) }()
-	sha := sha256.New()
-	// The validated file list bounds inode creation. Cap the write itself as
-	// well as checking tar headers and the decoded stream length.
-	n, err := io.CopyN(io.MultiWriter(file, sha), archive, expected.RawBytes)
-	if err != nil {
-		return err
-	}
-	if n != expected.RawBytes || hex.EncodeToString(sha.Sum(nil)) != expected.RawSHA256 {
-		return errors.New("template file size or SHA256 mismatch")
+	// Cap the write itself as well as checking tar headers and decoded size.
+	if expected.RootSHA256 != "" {
+		if err := fctemplate.VerifyStreamV3(ctx, archive, file, expected.RawBytes, expected.RootSHA256); err != nil {
+			return err
+		}
+	} else {
+		sha := sha256.New()
+		n, err := io.CopyN(io.MultiWriter(file, sha), archive, expected.RawBytes)
+		if err != nil {
+			return err
+		}
+		if n != expected.RawBytes || hex.EncodeToString(sha.Sum(nil)) != expected.RawSHA256 {
+			return errors.New("template file size or SHA256 mismatch")
+		}
 	}
 	if err := file.Chmod(os.FileMode(expected.Mode)); err != nil {
 		return err

@@ -4,9 +4,9 @@
 package fctemplate
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -29,16 +29,17 @@ const MiB = int64(1 << 20)
 // Manifest is the complete supported restore artifact and machine identity.
 // Missing fields (including pre-v2 manifests) are refused, never inferred.
 type Manifest struct {
-	Schema              string             `json:"schema"`
-	VCPUs               int                `json:"vcpus"`
-	MemMiB              int                `json:"memMiB"`
-	DiskSizeMB          int                `json:"diskSizeMB"`
-	DrivePath           string             `json:"drivePath"`
-	VolumeSlots         int                `json:"volumeSlots,omitempty"`
-	Vsock               bool               `json:"vsock,omitempty"` // CID 3, no network interface in the snapshot.
-	FirecrackerSHA256   string             `json:"firecrackerSHA256"`
-	KernelSHA256        string             `json:"kernelSHA256"`
-	EnvdSHA256          string             `json:"envdSHA256"`
+	Schema            string `json:"schema"`
+	VCPUs             int    `json:"vcpus"`
+	MemMiB            int    `json:"memMiB"`
+	DiskSizeMB        int    `json:"diskSizeMB"`
+	DrivePath         string `json:"drivePath"`
+	VolumeSlots       int    `json:"volumeSlots,omitempty"`
+	Vsock             bool   `json:"vsock,omitempty"` // CID 3, no network interface in the snapshot.
+	FirecrackerSHA256 string `json:"firecrackerSHA256"`
+	KernelSHA256      string `json:"kernelSHA256"`
+	EnvdSHA256        string `json:"envdSHA256"`
+	// Restore pins are flat SHA-256 in v2 and canonical tree roots in v3.
 	RootfsSHA256        string             `json:"rootfsSHA256"`
 	RootfsBytes         int64              `json:"rootfsBytes"`
 	BaseImageSHA256     string             `json:"baseImageSHA256,omitempty"`
@@ -47,6 +48,10 @@ type Manifest struct {
 	SnapshotStateSHA256 string             `json:"snapshotStateSHA256"`
 	SnapshotStateBytes  int64              `json:"snapshotStateBytes"`
 	LifecycleHooks      LifecycleHooksJSON `json:"lifecycleHooks,omitempty"`
+	ChunkSize           int64              `json:"chunkSize,omitempty"`
+	RootfsChunks        string             `json:"rootfsChunks,omitempty"`
+	SnapshotMemChunks   string             `json:"snapshotMemChunks,omitempty"`
+	SnapshotStateChunks string             `json:"snapshotStateChunks,omitempty"`
 }
 
 // LifecycleHooksJSON preserves the optional guest policy as part of the pinned
@@ -71,7 +76,7 @@ func (h LifecycleHooksJSON) MarshalJSON() ([]byte, error) {
 }
 
 func (m Manifest) Validate() error {
-	if m.Schema != Schema || m.VCPUs < 1 || m.VCPUs > 32 || m.MemMiB < 128 || m.MemMiB > 1048576 || m.DiskSizeMB < 1 || int64(m.DiskSizeMB) > math.MaxInt64/MiB || m.RootfsBytes != int64(m.DiskSizeMB)*MiB || m.SnapshotMemBytes < 1 || m.SnapshotStateBytes < 1 || m.DrivePath != firecracker.JailDisk {
+	if (m.Schema != Schema && m.Schema != SchemaV3) || m.VCPUs < 1 || m.VCPUs > 32 || m.MemMiB < 128 || m.MemMiB > 1048576 || m.DiskSizeMB < 1 || int64(m.DiskSizeMB) > math.MaxInt64/MiB || m.RootfsBytes != int64(m.DiskSizeMB)*MiB || m.SnapshotMemBytes < 1 || m.SnapshotStateBytes < 1 || m.DrivePath != firecracker.JailDisk {
 		return errors.New("invalid Firecracker template schema or geometry; rebuild template with cellglen template build")
 	}
 	if m.VolumeSlots < 0 || m.VolumeSlots > firecracker.MaxVolumeSlots {
@@ -87,10 +92,32 @@ func (m Manifest) Validate() error {
 			return errors.New("invalid Firecracker template SHA256")
 		}
 	}
+	if m.Schema == Schema {
+		if m.ChunkSize != 0 || m.RootfsChunks != "" || m.SnapshotMemChunks != "" || m.SnapshotStateChunks != "" {
+			return errors.New("unexpected chunk table in v2 template")
+		}
+		return nil
+	}
+	for _, a := range m.artifacts() {
+		d := a.v3(m.ChunkSize)
+		root, err := d.root()
+		if err != nil || root != d.RootSHA256 {
+			return fmt.Errorf("invalid Firecracker template %s chunk table or SHA256 root", a.name)
+		}
+	}
 	return nil
 }
 
+// ManifestLimit bounds both incoming JSON and the worker's metadata reservation.
+func (m Manifest) ManifestLimit() int64 {
+	if m.Schema == SchemaV3 {
+		return MaxManifestBytes
+	}
+	return 1 << 16
+}
+
 // Identity hashes one canonical encoding, independent of source JSON formatting.
+// All v3-only fields are omitted from the original v2 encoding.
 func (m Manifest) Identity() (string, error) {
 	if err := m.Validate(); err != nil {
 		return "", err
@@ -114,18 +141,18 @@ func Read(dir string) (Manifest, error) {
 	if err != nil {
 		return m, err
 	}
-	if !info.Mode().IsRegular() || info.Size() < 1 || info.Size() > 1<<16 {
+	if !info.Mode().IsRegular() || info.Size() < 1 || info.Size() > MaxManifestBytes {
 		return m, errors.New("invalid Firecracker template manifest file")
 	}
-	b, err := io.ReadAll(io.LimitReader(file, 1<<16+1))
+	b, err := io.ReadAll(io.LimitReader(file, MaxManifestBytes+1))
 	if err != nil {
 		return m, err
 	}
-	if len(b) > 1<<16 {
-		return m, errors.New("Firecracker template manifest too large")
-	}
 	if err = json.Unmarshal(b, &m); err != nil {
 		return m, err
+	}
+	if int64(len(b)) > m.ManifestLimit() {
+		return m, errors.New("Firecracker template manifest too large")
 	}
 	return m, m.Validate()
 }
@@ -138,9 +165,7 @@ func (m Manifest) Measure(dir string) (Manifest, error) {
 
 // MeasureContext is Measure with cancellation between artifact reads.
 func (m Manifest) MeasureContext(ctx context.Context, dir string) (Manifest, error) {
-	measured, err := m.measureArtifacts(dir, func(path string) (artifactStamp, string, error) {
-		return measureFile(ctx, path, false, nil)
-	})
+	measured, err := m.measure(ctx, dir, false)
 	return measured.Manifest, err
 }
 
@@ -155,22 +180,37 @@ type MeasuredTemplate struct {
 
 // MeasureForBuild also records settled stamps for checking publication.
 func (m Manifest) MeasureForBuild(ctx context.Context, dir string) (MeasuredTemplate, error) {
+	return m.measure(ctx, dir, true)
+}
+
+func (m Manifest) measure(ctx context.Context, dir string, settle bool) (MeasuredTemplate, error) {
 	return m.measureArtifacts(dir, func(path string) (artifactStamp, string, error) {
-		return measureFile(ctx, path, true, nil)
+		return measureFile(ctx, path, settle, nil, m.Schema == SchemaV3)
 	})
 }
 
+// Each pass returns the file stamp and its integrity evidence: a flat SHA-256
+// for v2, or the canonical nonempty stripe records for v3.
 func (m Manifest) measureArtifacts(dir string, measure func(string) (artifactStamp, string, error)) (MeasuredTemplate, error) {
+	if m.Schema == SchemaV3 {
+		m.ChunkSize = ChunkSizeV3
+	}
 	result := MeasuredTemplate{Manifest: m}
 	artifacts := result.Manifest.artifacts()
 	err := startup.Check(len(artifacts), len(artifacts), func(i int) error {
 		a := artifacts[i]
-		stamp, digest, err := measure(filepath.Join(dir, a.name))
+		stamp, evidence, err := measure(filepath.Join(dir, a.name))
 		if err != nil {
 			return err
 		}
 		result.stamps[i] = stamp
-		*a.size, *a.digest = stamp.size, digest
+		*a.size = stamp.size
+		if m.Schema == SchemaV3 {
+			*a.chunks = evidence
+			*a.digest, err = a.v3(m.ChunkSize).root()
+			return err
+		}
+		*a.digest = evidence
 		return nil
 	})
 	if err != nil {
@@ -197,13 +237,18 @@ type artifact struct {
 	name   string
 	size   *int64
 	digest *string
+	chunks *string
+}
+
+func (a artifact) v3(chunkSize int64) ArtifactDigestV3 {
+	return ArtifactDigestV3{Bytes: *a.size, ChunkSize: chunkSize, Chunks: *a.chunks, RootSHA256: *a.digest}
 }
 
 func (m *Manifest) artifacts() [artifactCount]artifact {
 	return [artifactCount]artifact{
-		{"rootfs.ext4", &m.RootfsBytes, &m.RootfsSHA256},
-		{"snapshot.mem", &m.SnapshotMemBytes, &m.SnapshotMemSHA256},
-		{"snapshot.state", &m.SnapshotStateBytes, &m.SnapshotStateSHA256},
+		{"rootfs.ext4", &m.RootfsBytes, &m.RootfsSHA256, &m.RootfsChunks},
+		{"snapshot.mem", &m.SnapshotMemBytes, &m.SnapshotMemSHA256, &m.SnapshotMemChunks},
+		{"snapshot.state", &m.SnapshotStateBytes, &m.SnapshotStateSHA256, &m.SnapshotStateChunks},
 	}
 }
 
@@ -228,6 +273,21 @@ func (m Manifest) ValidateArtifactsContext(ctx context.Context, dir string) erro
 	if !info.IsDir() {
 		return errors.New("Firecracker template is not a directory")
 	}
+	if m.Schema == SchemaV3 {
+		artifacts := m.artifacts()
+		return startup.Check(len(artifacts), len(artifacts), func(i int) error {
+			a := artifacts[i]
+			f, err := openArtifact(filepath.Join(dir, a.name))
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			if err := verifyV3(ctx, f, *a.size, *a.digest, a.chunks); err != nil {
+				return fmt.Errorf("Firecracker template %s: %w", a.name, err)
+			}
+			return nil
+		})
+	}
 	return m.validateArtifacts(dir, func(path string) (int64, string, error) {
 		return measureContext(ctx, path)
 	})
@@ -249,16 +309,20 @@ func (m *Manifest) validateArtifacts(dir string, measure func(string) (int64, st
 }
 
 func measureContext(ctx context.Context, path string) (int64, string, error) {
-	stamp, digest, err := measureFile(ctx, path, false, nil)
+	stamp, digest, err := measureFile(ctx, path, false, nil, false)
 	return stamp.size, digest, err
 }
 
+func openArtifact(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+}
+
 // If dst is a fresh file, sparsify the source into it during measurement.
-func measureFile(ctx context.Context, path string, settle bool, dst *os.File) (artifactStamp, string, error) {
+func measureFile(ctx context.Context, path string, settle bool, dst *os.File, chunked bool) (artifactStamp, string, error) {
 	if err := ctx.Err(); err != nil {
 		return artifactStamp{}, "", err
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	f, err := openArtifact(path)
 	if err != nil {
 		return artifactStamp{}, "", err
 	}
@@ -273,8 +337,15 @@ func measureFile(ctx context.Context, path string, settle bool, dst *os.File) (a
 			return artifactStamp{}, "", err
 		}
 	}
-	h := sha256.New()
-	n, err := hashArtifact(ctx, h, f, before.size, dst)
+	var evidence string
+	n := before.size
+	if chunked {
+		evidence, err = measureChunksV3(ctx, f, before.size, dst)
+	} else {
+		h := sha256.New()
+		n, err = hashArtifact(ctx, h, f, before.size, dst)
+		evidence = hex.EncodeToString(h.Sum(nil))
+	}
 	if err != nil {
 		return artifactStamp{}, "", err
 	}
@@ -288,7 +359,7 @@ func measureFile(ctx context.Context, path string, settle bool, dst *os.File) (a
 		}
 		return artifactStamp{}, "", errors.New("template artifact changed during validation")
 	}
-	return stamp, hex.EncodeToString(h.Sum(nil)), nil
+	return stamp, evidence, nil
 }
 
 var hashBuffers = sync.Pool{New: func() any { return new([MiB]byte) }}
@@ -377,18 +448,7 @@ func copySparseChunk(dst *os.File, h hash.Hash, chunk []byte, off int64) error {
 }
 
 func zeroPage(p []byte) bool {
-	for len(p) >= 8 {
-		if binary.LittleEndian.Uint64(p) != 0 {
-			return false
-		}
-		p = p[8:]
-	}
-	for _, b := range p {
-		if b != 0 {
-			return false
-		}
-	}
-	return true
+	return bytes.Equal(p, zeroBlock[:len(p)])
 }
 
 type contextReader struct {

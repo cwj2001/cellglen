@@ -13,6 +13,8 @@ A template bundles an ext4 root filesystem, Firecracker VM state, and guest memo
 
 At startup, the worker validates every configured template against host Firecracker/kernel digests, artifact hashes/sizes (`rootfsBytes == diskSizeMB * 1048576`), and geometry (plus ext4 bytes and superblock inodes when `nodeResources.disk` is enabled via `--enable-disk-quota`). `diskSizeMB` is raw block-device size.
 
+New builds use `firecracker.template/3`. Its restore artifact hashes are SHA-256 tree roots, not `sha256sum` values. Workers verify nonzero pages in parallel and check that gaps contain only zeros. A dense copy still validates, but preserve holes when transferring large snapshots (for example, `cp --sparse=always`) for faster startup. Existing `firecracker.template/2` templates work without rebuilding. Use `--manifest-version 2` when building for older workers.
+
 ## Build a template
 
 Requires an `x86_64` Linux host with `/dev/kvm`, root-installed `vmm-helper`, and `/etc/cellglen/vmm-helper.json` ([single-host install](../getting-started/installation.md) or [cluster setup](../getting-started/cluster.md)). Assembling a fresh rootfs also requires **Docker or Podman** (Docker checked first), `tar`, and `mkfs.ext4` (not needed at sandbox runtime; XFS/ext4 required for disk quotas, btrfs supports reflinks without quotas).
@@ -58,6 +60,7 @@ cellglen template build --preset base --rootfs /path/to/prepared-rootfs.ext4 \
 | Flag | Meaning |
 | --- | --- |
 | `--out` | Required canonical absolute output path (must not contain `template.json`). |
+| `--manifest-version` | `3` (default, sparse integrity) or `2` (legacy whole-file SHA-256). |
 | `--preset` / `--image` | Built-in preset (`base`, `python`, `node`, `code-interpreter`) or custom OCI image (mutually exclusive). |
 | `--id` | Logical template ID (defaults to preset name or `base`). |
 | `--with-s3fs` | Install `s3fs-fuse` for S3 `/dataset` bindings (default off). |

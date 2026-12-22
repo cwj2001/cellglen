@@ -51,7 +51,7 @@ checkpoints.
 
 Choose a configured template with the native guest daemon at
 `/usr/local/bin/envd`. Build templates with `cellglen template build`; take
-`envdSHA256` from that template's `template.json` (`firecracker.template/2`).
+`envdSHA256` from that template's `template.json` (`firecracker.template/2` or `firecracker.template/3`).
 The watch checks compare it to the executable in
 the guest. The runner and
 [`first-sandbox.py`](../../docs/examples/first-sandbox.py) both create through

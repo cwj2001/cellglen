@@ -124,6 +124,11 @@ func newTemplateSyncFixture(t *testing.T, remote bool, wrapStore func(templatebu
 
 func (f templateSyncFixture) publish(t *testing.T, id, build string) TemplateSyncRequest {
 	t.Helper()
+	return f.publishSchema(t, id, build, fctemplate.Schema)
+}
+
+func (f templateSyncFixture) publishSchema(t *testing.T, id, build, schema string) TemplateSyncRequest {
+	t.Helper()
 	dir := t.TempDir()
 	root, err := os.Create(filepath.Join(dir, "rootfs.ext4"))
 	mustOK(t, err)
@@ -132,7 +137,7 @@ func (f templateSyncFixture) publish(t *testing.T, id, build string) TemplateSyn
 	mustOK(t, os.WriteFile(filepath.Join(dir, "snapshot.mem"), []byte("memory image "+build), 0600))
 	mustOK(t, os.WriteFile(filepath.Join(dir, "snapshot.state"), []byte("saved state"), 0600))
 	m, err := (fctemplate.Manifest{
-		Schema: fctemplate.Schema, VCPUs: 2, MemMiB: 128, DiskSizeMB: 1, DrivePath: firecracker.JailDisk,
+		Schema: schema, VCPUs: 2, MemMiB: 128, DiskSizeMB: 1, DrivePath: firecracker.JailDisk,
 		FirecrackerSHA256: testTemplateDigest("firecracker"), KernelSHA256: testTemplateDigest("kernel"), EnvdSHA256: testTemplateDigest("envd"),
 	}).Measure(dir)
 	mustOK(t, err)
@@ -481,6 +486,24 @@ func TestTemplateSyncRejectsTamperedBundle(t *testing.T) {
 	if !slices.EqualFunc(before.TemplateCatalog, after.TemplateCatalog, TemplateInfo.Equal) || !slices.Equal(before.Heartbeat.ReadyTemplates, after.Heartbeat.ReadyTemplates) || *before.Placement.Catalog != *after.Placement.Catalog || len(f.cacheEntries(t)) != 0 {
 		t.Fatalf("failed pull changed catalog or left staging: %+v; cache=%v", after, f.cacheEntries(t))
 	}
+}
+
+func TestTemplateSyncV3CacheIntegrity(t *testing.T) {
+	f := newTemplateSyncFixture(t, false, nil)
+	ctx := t.Context()
+	req := f.publishSchema(t, "sparse-app", "build-3", fctemplate.SchemaV3)
+	rc, bundle, err := f.store.OpenBundle(ctx, req.TemplateID, req.BuildID)
+	mustOK(t, err)
+	dir := f.agent.templateDir(bundle)
+	_, err = templatebuild.UnpackBundle(ctx, rc, bundle, dir)
+	mustOK(t, errors.Join(err, rc.Close()))
+	mustOK(t, validateCachedTemplate(ctx, dir, bundle))
+	root, err := os.OpenFile(filepath.Join(dir, "rootfs.ext4"), os.O_WRONLY, 0)
+	mustOK(t, err)
+	_, err = root.WriteAt([]byte{1}, 4096)
+	mustOK(t, errors.Join(err, root.Close()))
+	_, err = f.agent.SyncTemplate(ctx, req)
+	requireTemplateCode(t, err, "template_cache_invalid")
 }
 
 func TestTemplateSyncRevalidatesExistingCache(t *testing.T) {

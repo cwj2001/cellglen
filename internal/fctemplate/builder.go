@@ -42,6 +42,7 @@ var baseImagePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/@:+-]{0,255}
 // BuildOptions configures an in-process Firecracker template build.
 type BuildOptions struct {
 	Out                 string
+	ManifestVersion     int // 0 (default) and 3 select v3; 2 selects the legacy flat hash.
 	Helper              string
 	Envd                string
 	Source              string
@@ -71,6 +72,14 @@ type BuildOptions struct {
 	ReadyCmd          string
 }
 
+// ManifestSchema returns the wire schema for validated build options.
+func (o BuildOptions) ManifestSchema() string {
+	if o.ManifestVersion == 2 {
+		return Schema
+	}
+	return SchemaV3
+}
+
 // ValidBaseImageRef reports whether ref is empty or a safe Docker/OCI container reference.
 func ValidBaseImageRef(ref string) bool {
 	if ref == "" {
@@ -83,6 +92,9 @@ var buildArgName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
 
 // ValidateBuildOptions validates both the fixed VM geometry and optional build inputs.
 func ValidateBuildOptions(o BuildOptions) error {
+	if o.ManifestVersion != 0 && o.ManifestVersion != 2 && o.ManifestVersion != 3 {
+		return errors.New("template manifest version must be 2 or 3")
+	}
 	if o.DiskMiB < 1 || int64(o.DiskMiB) > (1<<63-1)/MiB || o.VCPUs < 1 || o.VCPUs > 32 || o.Memory < 128 || o.Memory > 1048576 {
 		return errors.New("invalid template CPU, memory or raw disk geometry")
 	}
@@ -449,8 +461,7 @@ func exportContainerTree(ctx context.Context, stderr io.Writer, useSudo bool, ru
 
 // Build builds (unless o.Rootfs is supplied) an Alpine/Debian+envd ext4 rootfs,
 // boots a temporary Firecracker VM as jail.NodeUID via the root-owned helper,
-// captures a pristine snapshot, and writes a verified firecracker.template/2
-// manifest to o.Out.
+// captures a pristine snapshot, and writes a verified manifest to o.Out.
 func Build(ctx context.Context, o BuildOptions) error {
 	_, err := BuildVerified(ctx, o)
 	return err
@@ -622,7 +633,7 @@ func build(ctx context.Context, o BuildOptions, measured *MeasuredTemplate) (err
 	if e = d.CreateSnapshot(ctx, id, capture); e != nil {
 		return e
 	}
-	meta := Manifest{Schema: Schema, VCPUs: o.VCPUs, MemMiB: o.Memory, DiskSizeMB: o.DiskMiB, DrivePath: firecracker.JailDisk, VolumeSlots: o.VolumeSlots, Vsock: o.Vsock}
+	meta := Manifest{Schema: o.ManifestSchema(), VCPUs: o.VCPUs, MemMiB: o.Memory, DiskSizeMB: o.DiskMiB, DrivePath: firecracker.JailDisk, VolumeSlots: o.VolumeSlots, Vsock: o.Vsock}
 	assets := []struct {
 		path   string
 		digest *string
@@ -656,10 +667,15 @@ func (m Manifest) copyArtifacts(ctx context.Context, out, vm, capture string) (M
 	// Use the same parallelism, stamp ordering and geometry checks as Measure.
 	measured, err := m.measureArtifacts(out, func(dst string) (artifactStamp, string, error) {
 		name := filepath.Base(dst)
+		dir, mode := capture, os.FileMode(firecracker.RestoreInputMode)
 		if name == "rootfs.ext4" {
-			return copyArtifactSparse(ctx, filepath.Join(vm, name), dst, 0444)
+			dir, mode = vm, 0444
 		}
-		return copyArtifactSparse(ctx, filepath.Join(capture, name), dst, firecracker.RestoreInputMode)
+		src := filepath.Join(dir, name)
+		if m.Schema == SchemaV3 {
+			return copyMeasuredArtifact(ctx, src, dst, mode, true)
+		}
+		return copyArtifactSparse(ctx, src, dst, mode)
 	})
 	if err != nil {
 		// Don't leave successful siblings blocking an exclusive-create retry.
@@ -673,9 +689,14 @@ func (m Manifest) copyArtifacts(ctx context.Context, out, vm, capture string) (M
 	return measured, err
 }
 
+// copyArtifactSparse preserves the single ordered SHA-256 pass for v2.
+func copyArtifactSparse(ctx context.Context, src, dst string, mode os.FileMode) (artifactStamp, string, error) {
+	return copyMeasuredArtifact(ctx, src, dst, mode, false)
+}
+
 // The digest comes from the source pass, but the stamp must belong to the
 // exact output inode we wrote, never a subsequent open of the destination.
-func copyArtifactSparse(ctx context.Context, src, dst string, mode os.FileMode) (stamp artifactStamp, digest string, err error) {
+func copyMeasuredArtifact(ctx context.Context, src, dst string, mode os.FileMode, chunked bool) (stamp artifactStamp, digest string, err error) {
 	if err := ctx.Err(); err != nil {
 		return artifactStamp{}, "", err
 	}
@@ -697,7 +718,7 @@ func copyArtifactSparse(ctx context.Context, src, dst string, mode os.FileMode) 
 		err = errors.Join(err, out.Close())
 	}()
 
-	source, digest, err := measureFile(ctx, src, true, out)
+	source, digest, err := measureFile(ctx, src, true, out, chunked)
 	if err != nil {
 		return artifactStamp{}, "", err
 	}
@@ -744,6 +765,9 @@ func (m *MeasuredTemplate) publish(ctx context.Context, o BuildOptions) error {
 	b, err := json.MarshalIndent(m.Manifest, "", "  ")
 	if err != nil {
 		return err
+	}
+	if int64(len(b)+1) > m.Manifest.ManifestLimit() {
+		return errors.New("Firecracker template manifest too large")
 	}
 	f, err := os.CreateTemp(o.Out, ".template-*.json")
 	if err != nil {

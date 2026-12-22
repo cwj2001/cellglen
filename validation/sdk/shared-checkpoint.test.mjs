@@ -55,7 +55,7 @@ function fixture() {
 function harness(overrides = {}) {
   const f = fixture();
   const context = {
-    ...f, sha, checks: [], need: (value, label) => { if (!value) throw new Error(label); },
+    ...f, sha, createHash, Buffer, checks: [], need: (value, label) => { if (!value) throw new Error(label); },
     ...overrides,
   };
   const functions = source.slice(source.indexOf('const runtimeFields ='), source.indexOf('async function runTargetContinuation()'));
@@ -75,6 +75,29 @@ test('complete manifest binds every runtime field without historical geometry/ha
   h.context.input.architecture = 'aarch64';
   h.context.proof.measuredRuntime.architecture = 'aarch64';
   assert.equal(h.validateExportProof(h.context.proof, h.context.state).architecture, 'aarch64');
+});
+
+test('v3 sparse roots bind the canonical chunk records without changing the runtime ABI', () => {
+  const h = harness();
+  const { input, proof } = h.context;
+  const t = input.templateManifest;
+  t.schema = 'firecracker.template/3';
+  t.chunkSize = 4 * 1048576;
+  const record = Buffer.alloc(48);
+  record.writeBigUInt64BE(BigInt(t.chunkSize), 8);
+  record.fill(1, 16);
+  t.snapshotMemChunks = record.toString('base64');
+  for (const name of ['rootfs', 'snapshotMem', 'snapshotState']) {
+    const header = Buffer.alloc(16);
+    header.writeBigUInt64BE(BigInt(t[name + 'Bytes']));
+    header.writeBigUInt64BE(BigInt(t.chunkSize), 8);
+    t[name + 'SHA256'] = sha(Buffer.concat([Buffer.from(t.schema + '\x00'), header, name === 'snapshotMem' ? record : Buffer.alloc(0)]));
+  }
+  input.templateManifestIdentity = sha(JSON.stringify(t));
+  input.templateManifest = Object.fromEntries(Object.entries(t).reverse());
+  assert.deepEqual(JSON.parse(JSON.stringify(h.templateRuntime())), proof.measuredRuntime);
+  delete input.templateManifest.snapshotMemChunks;
+  assert.throws(h.templateRuntime, /template_root_pin_required/);
 });
 
 test('missing, extra, old-schema, unsafe geometry and unpinned template inputs refuse', () => {

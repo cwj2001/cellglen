@@ -365,7 +365,7 @@ func (b FakeBuilder) Build(ctx context.Context, req BuildRequest, logf func(stri
 		return BuildArtifact{}, err
 	}
 	m := fctemplate.Manifest{
-		Schema: fctemplate.Schema, VCPUs: o.VCPUs, MemMiB: o.Memory,
+		Schema: o.ManifestSchema(), VCPUs: o.VCPUs, MemMiB: o.Memory,
 		DiskSizeMB: o.DiskMiB, DrivePath: firecracker.JailDisk,
 		FirecrackerSHA256: fakePin(b.FirecrackerSHA256, "1"),
 		KernelSHA256:      fakePin(b.KernelSHA256, "2"),

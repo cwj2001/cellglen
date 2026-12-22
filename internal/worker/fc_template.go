@@ -210,7 +210,7 @@ func validateFCCache(dir string, expected fctemplate.Manifest) error {
 	}
 	for _, file := range files {
 		if after, ok := stamp(file.path); ok && file.cacheable && file.before == after && fcStampSettled(after, time.Now()) {
-			fcVerifiedDigestCache.store(after, file.digest)
+			fcVerifiedDigestCache.store(after, expected.Schema == fctemplate.SchemaV3, file.digest)
 		}
 	}
 	return nil
@@ -226,7 +226,7 @@ func fcTemplateCacheBytes(m fctemplate.Manifest) (int64, error) {
 		return 0, errors.New("Firecracker template cache size overflows int64")
 	}
 	// Include bounded metadata overhead for template.json and directory entries.
-	total, ok = addInt64Checked(total, 64<<10)
+	total, ok = addInt64Checked(total, m.ManifestLimit())
 	if !ok {
 		return 0, errors.New("Firecracker template cache size overflows int64")
 	}

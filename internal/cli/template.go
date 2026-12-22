@@ -28,6 +28,7 @@ Subcommands:
 Build options:
   --id ID                Logical template identifier (default: preset name, or base)
   --out ABS_DIR          New template output directory; must not already contain template.json (required)
+  --manifest-version N   Integrity format: 3 (default, sparse) or 2 (legacy)
   --preset NAME          Built-in recipe preset: ` + templatePresetHelp + `
   --image IMAGE          Optional base Docker/OCI container image (passed as BASE_IMAGE build-arg; conflicts with --preset)
   --with-s3fs            Compile and install s3fs-fuse inside the guest (default: off; incompatible with browser)
@@ -75,6 +76,7 @@ var templateIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
 type templateBuildOptions struct {
 	id                  string
 	out                 string
+	manifestVersion     int
 	preset              string
 	image               string
 	browser             *fctemplate.BrowserPresetSpec
@@ -126,6 +128,7 @@ func parseTemplateBuildArgs(args []string) (templateBuildOptions, helpKind, erro
 	f := flags("template build")
 	f.StringVar(&o.id, "id", "", "")
 	f.StringVar(&o.out, "out", "", "")
+	f.IntVar(&o.manifestVersion, "manifest-version", 3, "")
 	f.StringVar(&o.preset, "preset", "", "")
 	f.StringVar(&o.image, "image", "", "")
 	f.BoolVar(&o.withS3FS, "with-s3fs", false, "")
@@ -231,6 +234,9 @@ func parseTemplateBuildArgs(args []string) (templateBuildOptions, helpKind, erro
 	} else if !idSet {
 		o.id = "base"
 	}
+	if o.manifestVersion != 2 && o.manifestVersion != 3 {
+		return o, helpNone, hintErr("--manifest-version must be 2 or 3")
+	}
 	if !validTemplateID(o.id) {
 		return o, helpNone, hintErr("--id must be a valid template identifier")
 	}
@@ -316,9 +322,9 @@ func writeTemplateBuildTable(out io.Writer, res templateBuildResult) error {
 		fmt.Fprintf(&b, "Dry-run template build plan for %q\n", res.ID)
 	} else {
 		fmt.Fprintf(&b, "Built and verified template %q in %s\n", res.ID, res.Dir)
-		fmt.Fprintf(&b, "  manifest schema:   %s\n", res.ManifestSchema)
 		fmt.Fprintf(&b, "  manifest identity: %s\n", res.ManifestIdentity)
 	}
+	fmt.Fprintf(&b, "  manifest schema:   %s\n", res.ManifestSchema)
 	fmt.Fprintf(&b, "  recipe source:     %s\n", res.SourceDir)
 	if res.EnvdBinary != "" {
 		fmt.Fprintf(&b, "  guest envd:        %s\n", res.EnvdBinary)
@@ -438,6 +444,7 @@ func executeTemplateBuild(ctx context.Context, opts templateBuildOptions, mode s
 	}
 	buildOpts := fctemplate.BuildOptions{
 		Out:                 opts.out,
+		ManifestVersion:     opts.manifestVersion,
 		Helper:              opts.helper,
 		Envd:                envdPath,
 		Source:              sourceDir,
@@ -480,6 +487,7 @@ func executeTemplateBuild(ctx context.Context, opts templateBuildOptions, mode s
 		SourceDir:       sourceDir,
 		EnvdBinary:      envdPath,
 		WorkerTemplate:  workerEntry,
+		ManifestSchema:  buildOpts.ManifestSchema(),
 	}
 	if p := opts.browser; p != nil {
 		res.BaseImage, res.ShmMiB, res.ChromiumFlags = p.BaseImage, p.ShmMiB, p.ChromiumFlags

@@ -242,6 +242,7 @@ func fcTemplateSnapshotBase(id string, t fctemplate.Manifest) fcSnapshotBase {
 	return fcSnapshotBase{
 		BaseSnapshotID: id, BaseMemSHA256: t.SnapshotMemSHA256, BaseMemBytes: t.SnapshotMemBytes,
 		BaseRootfsSHA256: t.RootfsSHA256, BaseRootfsBytes: t.RootfsBytes,
+		BaseChunkedV3: t.Schema == fctemplate.SchemaV3,
 	}
 }
 
@@ -506,7 +507,12 @@ func (f *Firecracker) ExportTemplateBaseCheckpoint(ctx context.Context, baseSnap
 	}
 	defer verified.close()
 	verifyState := func() error {
-		return fcVerifyFileSHA256(ctx, filepath.Join(dir, "snapshot.state"), t.SnapshotStateBytes, t.SnapshotStateSHA256)
+		in, err := openFCImage(filepath.Join(dir, "snapshot.state"), os.O_RDONLY, t.SnapshotStateBytes)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		return in.verifyTemplateDigest(ctx, t.SnapshotStateBytes, t.SnapshotStateSHA256, t.Schema == fctemplate.SchemaV3)
 	}
 	if err = verifyState(); err != nil {
 		return err
