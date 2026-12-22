@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 316" role="img" aria-labelledby="title description">
   <title id="title">How CellGlen works</title>
-  <desc id="description">CellGlen separates management traffic and live sandbox I/O. Applications using the official E2B SDKs, cellglen CLI, or HTTP API send management requests to apiUrl on the controller (backed by SQLite or PostgreSQL for policy and encrypted secrets vault only, with zero live sandbox rows) and sandbox I/O to sandboxUrl through the controller proxy or an optional standalone data gateway. Both paths reach the owning Linux KVM execution node, which runs jailed Firecracker microVMs through vmm-helper, owns local leases and snapshots, and enforces default-deny nftables egress plus host-side HTTPS credential brokering.</desc>
+  <desc id="description">CellGlen separates management traffic and live sandbox I/O. Applications using the official E2B SDKs, cellglen CLI, or HTTP API send management requests to apiUrl on the controller (backed by SQLite or PostgreSQL for cold policy, node registry, and encrypted secrets vault, with zero live VM rows) and sandbox I/O to sandboxUrl through the controller proxy or an optional standalone data gateway (HTTP, WebSocket, and optional TLS SNI TCP). Both paths reach the owning Linux KVM execution node, which runs jailed Firecracker microVMs through vmm-jailer, owns local leases, snapshots, and live volumes, and enforces default-deny nftables or air-gapped vsock isolation plus host-side HTTPS credential injection and opt-in sharedfs exports.</desc>
 
   <rect x="0.5" y="0.5" width="999" height="315" rx="14" fill="#0F1724" stroke="#3B5272"/>
 
@@ -21,7 +21,7 @@
       </g>
       <text x="48" y="31" font-size="11" font-weight="700" letter-spacing="0.6" fill="#ACBDD6">CLIENT</text>
       <text x="16" y="62" font-size="15" font-weight="700" fill="#E8F0FF">Your application</text>
-      <text x="16" y="84" font-size="11.5" fill="#E8F0FF">Official E2B SDKs (2.55.0)</text>
+      <text x="16" y="84" font-size="11.2" fill="#E8F0FF">E2B SDKs (Python / JS)</text>
       <text x="16" y="103" font-size="11.5" fill="#ACBDD6">cellglen CLI · HTTP API</text>
       <text x="16" y="122" font-size="10.5" fill="#ACBDD6">Separate auth per plane</text>
     </g>
@@ -55,12 +55,12 @@
     <!-- Column 2B: Policy Store -->
     <g transform="translate(332, 156)">
       <rect width="242" height="36" rx="8" fill="#1D2F4A" stroke="#3B5272" stroke-dasharray="4 3"/>
-      <g transform="translate(13, 9)" fill="none" stroke="#94BAFF" stroke-width="1.4">
+      <g transform="translate(12, 9)" fill="none" stroke="#94BAFF" stroke-width="1.4">
         <ellipse cx="8" cy="3.5" rx="6.5" ry="2.5" fill="#162235"/>
         <path d="M1.5 3.5v10.5c0 1.4 2.9 2.5 6.5 2.5s6.5-1.1 6.5-2.5V3.5"/>
         <path d="M1.5 8.8c0 1.4 2.9 2.5 6.5 2.5s6.5-1.1 6.5-2.5"/>
       </g>
-      <text x="35" y="22" font-size="11" font-weight="600" fill="#E8F0FF">SQLite / PostgreSQL<tspan dx="5" font-weight="400" fill="#ACBDD6">· policy &amp; vault</tspan></text>
+      <text x="33" y="22" font-size="10.5" font-weight="600" fill="#E8F0FF">SQLite / PG<tspan dx="4" font-weight="400" fill="#ACBDD6">· policy, registry &amp; vault</tspan></text>
     </g>
 
     <!-- Column 2C: Data Relay -->
@@ -70,7 +70,7 @@
       <text x="16" y="26" font-size="14.5" font-weight="700" fill="#E8F0FF">Data Relay</text>
       <text x="226" y="25" font-size="10.5" font-weight="600" text-anchor="end" fill="#ACBDD6">proxy / gateway</text>
       <text x="16" y="46" font-size="11.5" fill="#E8F0FF">Controller proxy or data-gateway</text>
-      <text x="16" y="64" font-size="11" fill="#ACBDD6">No policy DB · routes to owning node</text>
+      <text x="16" y="64" font-size="10.8" fill="#ACBDD6">HTTP, WebSocket &amp; optional TLS SNI</text>
     </g>
 
     <!-- Connectors: Middle -> Execution Node -->
@@ -101,20 +101,20 @@
       <g transform="translate(16, 59)">
         <rect width="272" height="70" rx="8" fill="#0F1724" stroke="#3B5272"/>
         <text x="12" y="22" font-size="12.5" font-weight="700" fill="#E8F0FF">Jailed Firecracker microVMs</text>
-        <text x="12" y="41" font-size="11" fill="#E8F0FF">Per-sandbox kernel, rootfs &amp; vmm-helper</text>
+        <text x="12" y="41" font-size="10.8" fill="#E8F0FF">Per-sandbox kernel, volumes &amp; vmm-jailer</text>
         <text x="12" y="57" font-size="10.5" fill="#ACBDD6">Local SQLite journal, leases, snapshots &amp; envd</text>
       </g>
 
       <!-- Inner Box 2: Host Security Boundary -->
       <g transform="translate(16, 139)">
         <rect width="272" height="63" rx="8" fill="#1D2F4A" stroke="#3B5272"/>
-        <text x="12" y="21" font-size="12.5" font-weight="700" fill="#E8F0FF">Host Egress &amp; Credential Broker</text>
-        <text x="12" y="39" font-size="11" fill="#E8F0FF">Default-deny nftables egress ceiling</text>
-        <text x="12" y="54" font-size="10.5" fill="#ACBDD6">Host-side HTTPS auth · no raw brokered keys</text>
+        <text x="12" y="21" font-size="12.5" font-weight="700" fill="#E8F0FF">Host Isolation &amp; Credential Broker</text>
+        <text x="12" y="39" font-size="10.8" fill="#E8F0FF">Default-deny nftables or air-gapped vsock</text>
+        <text x="12" y="54" font-size="10.5" fill="#ACBDD6">Host-side HTTPS auth · opt-in sharedfs exports</text>
       </g>
     </g>
 
     <!-- Footer -->
-    <text x="28" y="301" font-size="11.5" fill="#ACBDD6">Execution nodes own guest lifetimes and recovery state; PostgreSQL holds policy &amp; encrypted vault only (0 live sandbox rows).</text>
+    <text x="28" y="301" font-size="11.5" fill="#ACBDD6">Execution nodes own live sandbox state and recovery; PostgreSQL holds cold policy, node registry &amp; encrypted vault (0 live VM rows).</text>
   </g>
 </svg>

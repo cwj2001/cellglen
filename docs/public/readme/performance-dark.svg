@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 256" role="img" aria-labelledby="title description">
+  <title id="title">CellGlen measured KVM and bare-metal performance</title>
+  <desc id="description">Version-scoped CellGlen measurements from docs/operations/benchmarks.md: v0.7.0 single-node 32-vCPU KVM burst sanity reached 52.63 creates/s (64/64 ok, P50 890 ms, P99 1.21 s) on base-vsock and 39.83 creates/s (64/64 ok, P50 1.16 s, P99 1.60 s) on networked base-v050 with 316 ms live RW volume attach and 337 ms detach; v0.6.1 measured 116 ms P50 warm template create and 197 ms P50 same-slot rewind on a single node, plus 93.1 creates/s synchronous burst at c=64 and 100% admission through c=256 on a 48-vCPU two-node cluster; v0.1.0 bare-metal scale reached 4,989 active microVMs with 32 MiB dirty RAM each on 104 vCPU / 376 GiB, 2,592 ops/s direct exec across 500 VMs, and 461,892 creates over 24 hours with zero HTTP 500s.</desc>
+  <rect x="0.5" y="0.5" width="999" height="255" rx="14" fill="#0F1724" stroke="#3B5272"/>
+
+  <g font-family="Segoe UI,-apple-system,Helvetica Neue,Arial,sans-serif">
+    <text x="28" y="34" font-size="13" font-weight="700" letter-spacing="0.6" fill="#94BAFF">MEASURED PERFORMANCE</text>
+    <text x="972" y="34" font-size="12" text-anchor="end" fill="#ACBDD6">Version-scoped KVM &amp; bare-metal profiles · benchmark on your hardware</text>
+    <line x1="28" y1="48" x2="972" y2="48" stroke="#3B5272" stroke-width="1"/>
+
+    <!-- Card 1: v0.7.0 Burst (No NIC) -->
+    <g transform="translate(28, 64)">
+      <rect width="224" height="150" rx="10" fill="#162235" stroke="#3B5272"/>
+      <rect x="16" y="0" width="56" height="3.5" rx="1.75" fill="#94BAFF"/>
+      <text x="16" y="26" font-size="10.5" font-weight="700" letter-spacing="0.5" fill="#ACBDD6">v0.7.0 BURST · NO NIC</text>
+      <text x="16" y="64" font-size="29" font-weight="700" letter-spacing="-0.5" fill="#E8F0FF">52.6<tspan dx="7" font-size="12" font-weight="600" letter-spacing="0" fill="#94BAFF">creates/s</tspan></text>
+      <line x1="16" y1="78" x2="208" y2="78" stroke="#3B5272" stroke-width="1"/>
+      <text x="16" y="98" font-size="10.6" font-weight="600" fill="#E8F0FF">P50 890 ms · P99 1.21 s (64/64)</text>
+      <text x="16" y="117" font-size="10.5" fill="#ACBDD6">base-vsock · 0 guest netns</text>
+      <text x="16" y="135" font-size="10.5" fill="#ACBDD6">32 vCPU / 62.5 GiB KVM host</text>
+    </g>
+
+    <!-- Card 2: v0.7.0 Burst (Networked) & Live Volumes -->
+    <g transform="translate(268, 64)">
+      <rect width="224" height="150" rx="10" fill="#162235" stroke="#3B5272"/>
+      <rect x="16" y="0" width="56" height="3.5" rx="1.75" fill="#94BAFF"/>
+      <text x="16" y="26" font-size="10.5" font-weight="700" letter-spacing="0.5" fill="#ACBDD6">v0.7.0 NETNS &amp; VOLUMES</text>
+      <text x="16" y="64" font-size="29" font-weight="700" letter-spacing="-0.5" fill="#E8F0FF">39.8<tspan dx="7" font-size="12" font-weight="600" letter-spacing="0" fill="#94BAFF">creates/s</tspan></text>
+      <line x1="16" y1="78" x2="208" y2="78" stroke="#3B5272" stroke-width="1"/>
+      <text x="16" y="98" font-size="10.6" font-weight="600" fill="#E8F0FF">P50 1.16 s · P99 1.60 s (64/64)</text>
+      <text x="16" y="117" font-size="10.5" fill="#ACBDD6">Live RW vol: 316 ms attach</text>
+      <text x="16" y="135" font-size="10.5" fill="#ACBDD6">337 ms detach · same VMM PID</text>
+    </g>
+
+    <!-- Card 3: v0.6.1 Warm Start, Rewind & 2-Node -->
+    <g transform="translate(508, 64)">
+      <rect width="224" height="150" rx="10" fill="#162235" stroke="#3B5272"/>
+      <rect x="16" y="0" width="56" height="3.5" rx="1.75" fill="#5EEAD4"/>
+      <text x="16" y="26" font-size="10.5" font-weight="700" letter-spacing="0.5" fill="#ACBDD6">v0.6.1 WARM &amp; CLUSTER</text>
+      <text x="16" y="64" font-size="29" font-weight="700" letter-spacing="-0.5" fill="#E8F0FF">116<tspan dx="7" font-size="12" font-weight="600" letter-spacing="0" fill="#5EEAD4">ms P50</tspan></text>
+      <line x1="16" y1="78" x2="208" y2="78" stroke="#3B5272" stroke-width="1"/>
+      <text x="16" y="98" font-size="10.6" font-weight="600" fill="#E8F0FF">Warm create · 197 ms rewind</text>
+      <text x="16" y="117" font-size="10.5" fill="#ACBDD6">2-node (48 vCPU): 93.1/s sync</text>
+      <text x="16" y="135" font-size="10.5" fill="#ACBDD6">100% admitted through c=256</text>
+    </g>
+
+    <!-- Card 4: v0.1.0 Density & 24h Soak -->
+    <g transform="translate(748, 64)">
+      <rect width="224" height="150" rx="10" fill="#162235" stroke="#3B5272"/>
+      <rect x="16" y="0" width="56" height="3.5" rx="1.75" fill="#8DA6C7"/>
+      <text x="16" y="26" font-size="10.5" font-weight="700" letter-spacing="0.5" fill="#ACBDD6">v0.1.0 SCALE &amp; 24h SOAK</text>
+      <text x="16" y="64" font-size="27" font-weight="700" letter-spacing="-0.5" fill="#E8F0FF">4,989<tspan dx="6" font-size="12" font-weight="600" letter-spacing="0" fill="#8DA6C7">active VMs</tspan></text>
+      <line x1="16" y1="78" x2="208" y2="78" stroke="#3B5272" stroke-width="1"/>
+      <text x="16" y="98" font-size="10.6" font-weight="600" fill="#E8F0FF">32 MiB RAM · 2,592 ops/s exec</text>
+      <text x="16" y="117" font-size="10.5" fill="#ACBDD6">104 vCPU / 376 GiB bare metal</text>
+      <text x="16" y="135" font-size="10.5" fill="#ACBDD6">461,892 24h creates · 0 500s</text>
+    </g>
+
+    <text x="28" y="238" font-size="11.5" fill="#ACBDD6">Each card cites its exact release and hardware profile. Full matrices, caveats, and file/uffd sizing: docs/operations/benchmarks.md.</text>
+  </g>
+</svg>
