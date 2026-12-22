@@ -157,7 +157,7 @@ func (a *Agent) serveRewind(w http.ResponseWriter, r *http.Request) {
 		writeStepError(w, ErrDenied)
 		return
 	}
-	w, r = traceManagement(w, r, op)
+	w, r = a.traceManagement(w, r, op)
 	if err != nil {
 		writeStepError(w, err)
 		return

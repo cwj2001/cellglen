@@ -68,11 +68,20 @@ func (h Handler) ServeTCPTLSListener(ctx context.Context, listener net.Listener,
 				client, auth, node, err := h.handshakeTCP(ctx, conn, domain, config)
 				<-handshakes
 				if err != nil {
+					if h.metrics != nil {
+						h.metrics.tlsRejected.Add(1)
+					}
 					return
+				}
+				if h.metrics != nil {
+					h.metrics.tlsOK.Add(1)
 				}
 				h.serveSignedTCP(ctx, client, auth, node)
 			})
 		default:
+			if h.metrics != nil {
+				h.metrics.tlsRejected.Add(1)
+			}
 			conn.Close()
 		}
 	}
@@ -122,6 +131,16 @@ func (h Handler) serveSignedTCP(parent context.Context, client *tls.Conn, auth g
 			defer stop()
 		}
 	}
+	established := false
+	if h.metrics != nil {
+		defer func() {
+			if established {
+				h.metrics.tlsTunnels.Add(-1)
+			} else if parent.Err() == nil {
+				h.metrics.forward[forwardTLSSNI].Add(1)
+			}
+		}()
+	}
 	// Bound setup, not the lifetime of the upgraded stream. The node's live
 	// lease, revocation signals and the idle timer govern the latter.
 	timer := time.AfterFunc(10*time.Second, cancel)
@@ -157,6 +176,10 @@ func (h Handler) serveSignedTCP(parent context.Context, client *tls.Conn, auth g
 		// a stalled TLS client. Wake the pump's two-socket watcher directly.
 		stop := context.AfterFunc(resp.Request.Context(), cancel)
 		defer stop()
+	}
+	if h.metrics != nil {
+		h.metrics.tlsTunnels.Add(1)
+		established = true
 	}
 	guestproxy.PumpTCPTunnel(ctx, client, relay, peer, 5*time.Minute)
 }

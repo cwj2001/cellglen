@@ -97,6 +97,31 @@ func TestRecordAndBreakdown(t *testing.T) {
 	}
 }
 
+func TestObservedPhasesPreserveAbsoluteTimingAndBoundDelivery(t *testing.T) {
+	for _, retain := range []bool{false, true} {
+		start := time.Unix(1_700_000_000, 29)
+		var calls int
+		r := NewObservedRecorder("boot", 1, retain, func(category, name string, from, to time.Time) {
+			calls++
+			if category != CategoryCreate || name != "prepare" || !from.Equal(start) || !to.Equal(start.Add(1234*time.Nanosecond)) {
+				t.Errorf("wrong observed phase: %s/%s %v..%v", category, name, from, to)
+			}
+		})
+		r.Record(CategoryCreate, "prepare", start, 1234*time.Nanosecond)
+		r.Record(CategoryCreate, "load", start, 3*time.Microsecond)
+		if calls != 1 || r.Dropped() != 1 {
+			t.Fatalf("retain=%v: delivered %d, dropped %d", retain, calls, r.Dropped())
+		}
+		if retain {
+			if len(r.Spans()) != 1 || r.Breakdown()["create/load"] != 3 {
+				t.Error("export changed the legacy breakdown")
+			}
+		} else if len(r.Spans()) != 0 || len(r.Breakdown()) != 0 {
+			t.Error("stream-only recorder retained phase history")
+		}
+	}
+}
+
 func TestSpanLimits(t *testing.T) {
 	for _, tc := range []struct{ limit, want int }{{0, 256}, {-1, 256}, {math.MaxInt, 4096}} {
 		r := NewRecorder("limit", tc.limit)

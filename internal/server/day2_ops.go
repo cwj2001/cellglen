@@ -44,6 +44,7 @@ type Day2OpsConfig struct {
 }
 
 type Day2OpsHandler struct {
+	otlp   *observability.OTLPExporter
 	cfg    Day2OpsConfig
 	mu     sync.Mutex
 	active map[string]struct{}
@@ -59,7 +60,7 @@ func NewDay2OpsHandler(cfg Day2OpsConfig) (*Day2OpsHandler, error) {
 // RegisterRoutes requires authenticated wrappers. The write wrapper must also
 // install the management input allowance, as sandboxGateway.writeAPI does.
 func (h *Day2OpsHandler) RegisterRoutes(mux *http.ServeMux, readAPI, writeAPI func(http.HandlerFunc) http.HandlerFunc) {
-	mux.HandleFunc("POST /v2/nodes/{id}/drain", writeAPI(h.drain))
+	mux.HandleFunc("POST /v2/nodes/{id}/drain", writeAPI(h.otlp.TraceHandler("node.drain", h.drain)))
 	if h.cfg.ReadyNode != nil {
 		mux.HandleFunc("POST /v2/nodes/{id}/ready", writeAPI(h.ready))
 	}

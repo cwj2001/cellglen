@@ -379,7 +379,10 @@ func TestTeardownBackpressureAndClose(t *testing.T) {
 		defer release()
 		var finished []int
 		for _, n := range []int{1, 2} {
-			err := q.Enqueue(n, func() error { <-block; return nil }, nil, func() {
+			err := q.Enqueue(n, func() error { <-block; return nil }, nil, func(err error) {
+				if err != nil {
+					t.Errorf("successful slot %d completed with %v", n, err)
+				}
 				if q.IsInFlight(n) {
 					t.Errorf("slot %d still in flight at completion", n)
 				}
@@ -396,7 +399,12 @@ func TestTeardownBackpressureAndClose(t *testing.T) {
 				t.Error("inline teardown not registered")
 			}
 			return inline
-		}, nil, func() { finished = append(finished, 3) }); err != inline || q.IsInFlight(3) || !slices.Equal(finished, []int{3}) {
+		}, nil, func(err error) {
+			if err != inline {
+				t.Errorf("inline teardown completed with %v, want %v", err, inline)
+			}
+			finished = append(finished, 3)
+		}); err != inline || q.IsInFlight(3) || !slices.Equal(finished, []int{3}) {
 			t.Fatalf("backpressure: err=%v, finished=%v", err, finished)
 		}
 		next := make(chan error, 1)
@@ -413,7 +421,7 @@ func TestTeardownBackpressureAndClose(t *testing.T) {
 		}
 		for _, closed := range []*asyncTeardown{q, nil} {
 			called := false
-			err := closed.Enqueue(1, func() error { return inline }, nil, func() { called = true })
+			err := closed.Enqueue(1, func() error { return inline }, nil, func(err error) { called = err == inline })
 			if err != inline || !called || closed.IsInFlight(1) {
 				t.Fatalf("synchronous teardown: err=%v, onDone=%t", err, called)
 			}

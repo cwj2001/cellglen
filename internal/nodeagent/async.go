@@ -11,6 +11,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/phasetrace"
 	"github.com/cwj2001/cellglen/internal/volumes"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
@@ -66,6 +67,7 @@ type sandboxStartup struct {
 // retaining the HTTP request. Dynamic credentials deliberately never go to disk.
 type asyncCreate struct {
 	startupDemand
+	trace           *phasetrace.Recorder // bounded, never retains the request or its cancellation
 	id, key, digest string
 	snapshot        core.Snapshot
 	imported        *checkpointImport
@@ -283,6 +285,10 @@ func (a *Agent) asyncStartupSlot(ctx context.Context, cpu int64, expires time.Ti
 }
 
 func (a *Agent) runAsync(ctx context.Context, job *asyncCreate, start *sandboxStartup, release func()) {
+	if job.trace != nil {
+		ctx = phasetrace.WithRecorder(ctx, job.trace)
+		defer job.trace.Start("nodeagent", "async_startup").End()
+	}
 	var slotErr error
 	if release == nil {
 		release, slotErr = a.asyncStartupSlot(ctx, job.cpu, start.expiresAt)

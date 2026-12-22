@@ -249,10 +249,14 @@ func ExtractTraceparent(h http.Header) (TraceContext, bool, error) {
 // TraceparentMiddleware starts a server span. Only a valid inbound header
 // establishes ancestry; missing or malformed headers start fresh traces.
 func TraceparentMiddleware(next http.Handler, sampledDefault bool) http.Handler {
+	return traceparentMiddleware(next, sampledDefault, true)
+}
+
+func traceparentMiddleware(next http.Handler, sampledDefault, respond bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		inbound, ok, _ := ExtractTraceparent(r.Header)
 		span, err := startTraceSpan(inbound, ok, sampledDefault)
-		if err != nil || InjectTraceparent(w.Header(), span) != nil {
+		if err != nil || respond && InjectTraceparent(w.Header(), span) != nil {
 			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 			return
 		}

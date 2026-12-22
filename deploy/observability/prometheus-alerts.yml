@@ -1,0 +1,79 @@
+groups:
+  - name: cellglen.control-plane
+    rules:
+      - alert: CellGlenCreateFailures
+        expr: |
+          (sum by (instance) (rate(sandbox_operation_errors_total{job="cellglen-server",operation="create"}[5m]))
+          / sum by (instance) (rate(sandbox_operation_duration_seconds_count{job="cellglen-server",operation="create"}[5m])) > 0.05)
+          and on (instance)
+          (sum by (instance) (increase(sandbox_operation_duration_seconds_count{job="cellglen-server",operation="create"}[5m])) >= 20)
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: 'More than 5% of creates failed on {{ $labels.instance }}'
+          description: 'Check admission refusal reasons, placement capacity and the create trace before retrying.'
+      - alert: CellGlenRelocationFailed
+        expr: increase(cellglen_failover_relocations_failed_total[10m]) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: 'Failover relocation failed on {{ $labels.instance }}'
+          description: 'Check fencing, lease ownership and checkpoint availability. Do not force a second restore.'
+      - alert: CellGlenTelemetryLoss
+        expr: |
+          sum by (job, instance) (increase(cellglen_otlp_spans_dropped_total[5m])) > 0
+          or sum by (job, instance) (increase(cellglen_event_sink_dropped_total[5m])) > 0
+          or sum by (job, instance) (increase(cellglen_sandbox_metrics_dropped_total[5m])) > 0
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Telemetry loss on {{ $labels.job }} / {{ $labels.instance }}'
+          description: 'Check collector health, filesystem space, permissions and sampling rate before raising queue limits.'
+  - name: cellglen.runtime
+    rules:
+      - alert: CellGlenHelperSlotFailure
+        expr: |
+          increase(cellglen_vmm_helper_prepare_errors_total[10m]) > 0
+          or increase(cellglen_vmm_helper_teardown_errors_total[10m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: 'Slot preparation or teardown failed on {{ $labels.instance }}'
+          description: 'Inspect the local helper journal and held slots. Reaping a VMM does not release its slot.'
+      - alert: CellGlenSandboxCPUThrottled
+        expr: |
+          histogram_quantile(0.95, sum by (node_id, template_id, le)
+            (rate(cellglen_sandbox_cpu_throttled_ratio_bucket[10m]))) > 0.5
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Sustained CPU throttling for {{ $labels.template_id }} on {{ $labels.node_id }}'
+          description: 'Compare per-template CPU demand with the delegated quota and host headroom.'
+      - alert: CellGlenGatewayServerErrors
+        expr: |
+          (sum by (instance) (rate(cellglen_gateway_http_requests_total{status_class="5xx"}[5m]))
+          / sum by (instance) (rate(cellglen_gateway_http_requests_total[5m])) > 0.05)
+          and on (instance) (sum by (instance) (increase(cellglen_gateway_http_requests_total[5m])) >= 50)
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: 'More than 5% of gateway responses are 5xx on {{ $labels.instance }}'
+          description: 'Compare forwarding errors with guest responses and check the node relay.'
+  - name: cellglen.security
+    rules:
+      - alert: CellGlenEgressAuditUnavailable
+        expr: sandbox_node_egress_audit_persistence_available == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: 'Egress audit persistence unavailable on {{ $labels.instance }}'
+          description: 'Check the audit store write proof, storage capacity and permissions.'
+      - alert: CellGlenEgressAuditLoss
+        expr: |
+          increase(sandbox_node_egress_audit_queue_dropped_records_total[5m]) > 0
+          or increase(sandbox_node_egress_audit_decode_dropped_records_total[5m]) > 0
+          or increase(sandbox_node_egress_audit_store_dropped_records_total[5m]) > 0
+          or increase(sandbox_node_egress_audit_kernel_sequence_gaps_total[5m]) > 0
+          or increase(sandbox_node_egress_audit_unknown_intervals_total[5m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: 'Incomplete egress audit coverage on {{ $labels.instance }}'
+          description: 'Check queue pressure and kernel gaps. Do not interpret missing observations as allows.'

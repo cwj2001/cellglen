@@ -148,9 +148,11 @@ func TestAirGappedHelperCustodyThroughKillAndClean(t *testing.T) {
 	default:
 		t.Fatal("resume did not reach the jailed monitor")
 	}
+	h.telemetry = new(daemonTelemetry)
 	if err := dispatch("spawn", io.Discard, config, "--id", "foreign", "--slot", "1", "--no-nic"); err == nil || !strings.Contains(err.Error(), "already reserved") {
 		t.Fatalf("air-gapped spawn took occupied slot: %v", err)
 	}
+	requireHelperStats(t, &h, firecracker.HelperStats{Prepare: 1, PrepareErrors: 1, ActiveSlots: 1})
 	unlock, err = h.lockSlot(2)
 	uffdMust(t, err)
 	err = h.reserveSlot(state{ID: "owned", Index: 2})
@@ -179,7 +181,9 @@ func TestAirGappedHelperCustodyThroughKillAndClean(t *testing.T) {
 	if status.Alive || status.Slot != 1 || status.Run != run {
 		t.Fatalf("kill discarded custody before clean: %+v", status)
 	}
+	before := h.telemetry.teardown.Load()
 	uffdMust(t, dispatch("clean", io.Discard, "", owned...))
+	requireHelperStats(t, &h, firecracker.HelperStats{Prepare: 1, PrepareErrors: 1, Teardown: before + 1, TeardownErrors: before})
 	out.Reset()
 	uffdMust(t, dispatch("status", &out, "", "--id", "owned"))
 	status = firecracker.Status{}

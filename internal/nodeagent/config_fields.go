@@ -13,9 +13,33 @@ import (
 	"strings"
 )
 
+func (c Config) validateTelemetry() error {
+	if err := c.OTLP.Validate(); err != nil {
+		return err
+	}
+	if err := c.SandboxMetrics.Validate(); err != nil {
+		return err
+	}
+	if m := c.SandboxMetrics; m != nil && m.Enabled {
+		if c.NodeResources.RuntimeCPU == nil {
+			return errors.New("sandboxMetrics requires delegated nodeResources.runtimeCPU")
+		}
+		if m.JSONLPath != "" && c.EventSink != nil && m.JSONLPath == c.EventSink.JSONLPath {
+			return errors.New("sandboxMetrics and eventSink require separate files")
+		}
+	}
+	if role := c.MetricsIdentity; role != "" && (!identifier.MatchString(role) || role == c.ControllerIdentity || role == c.ID || slices.Contains(c.DataGatewayIdentities, role)) {
+		return errors.New("metricsIdentity requires a distinct metrics-only certificate role")
+	}
+	return nil
+}
+
 // NormalizeConfigFields applies node defaults and validates configuration fields
 // without opening transports, journals, storage credentials or engine resources.
 func NormalizeConfigFields(c Config, local bool) (Config, error) {
+	if err := c.validateTelemetry(); err != nil {
+		return c, err
+	}
 	if !local || c.ManagementBodyTimeoutSeconds != 0 {
 		if _, err := managementjson.Allowance(c.ManagementBodyTimeoutSeconds); err != nil {
 			return c, err
@@ -230,6 +254,12 @@ func validateTemplateCacheDir(c Config, cache string, localPaths bool) error {
 		c.Worker.Firecracker, c.Worker.Kernel, c.Worker.Helper, c.TLS.KeyFile, c.TLS.CertFile, c.TLS.CAFile, c.DynamicRulesKeyFile}
 	if c.EventSink != nil {
 		paths = append(paths, c.EventSink.JSONLPath)
+	}
+	if c.SandboxMetrics != nil {
+		paths = append(paths, c.SandboxMetrics.JSONLPath)
+	}
+	if c.OTLP != nil {
+		paths = append(paths, c.OTLP.HeadersFile, c.OTLP.CAFile)
 	}
 	for _, name := range []string{"agent.lock", "agent.sqlite", "agent.sqlite-wal", "agent.sqlite-shm", "agent.sqlite-journal",
 		"egress-audit.sqlite", "egress-audit.sqlite-journal", "outcomes", "checkpoint-downloads", "checkpoint-exports",

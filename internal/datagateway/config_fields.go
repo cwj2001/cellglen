@@ -18,6 +18,9 @@ import (
 // NormalizeConfigFields validates the listener and initial node directory
 // without reading TLS material or making clients.
 func NormalizeConfigFields(cfg Config) (Config, error) {
+	if _, err := parseMetricsAPIKey(cfg.MetricsAPIKeySHA256); err != nil {
+		return cfg, err
+	}
 	_, err := normalizeGatewayConfig(&cfg)
 	return cfg, err
 }

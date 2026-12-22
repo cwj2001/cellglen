@@ -383,6 +383,12 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 	}
 	newSlot := s.AirGapped && !s.Rewind
 	if newSlot {
+		// A no-NIC spawn acquires its own slot; networked VMs were
+		// counted by net-up and rewinds retain the same reservation.
+		if t := h.telemetry; t != nil {
+			t.prepare.Add(1)
+			defer t.finishPrepare(&result)
+		}
 		if _, err := h.load(s.Index); err == nil {
 			return errors.New("slot already reserved")
 		} else if !errors.Is(err, os.ErrNotExist) {
@@ -453,15 +459,7 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 		}
 		// Before process custody exists, undo only this request's reservation
 		// and jail. A preexisting tree was not created by this request.
-		if createdJail {
-			result = errors.Join(result, h.clean(record))
-			return
-		}
-		if err := h.unlinkSlotState(s.Index); err != nil {
-			result = errors.Join(result, err)
-		} else {
-			result = errors.Join(result, h.syncSlot(h.slots))
-		}
+		result = errors.Join(result, h.releaseAirGappedSlot(record, createdJail))
 	}()
 	vm, err := h.newVM(s.ID)
 	if err != nil {

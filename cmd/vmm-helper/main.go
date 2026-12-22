@@ -391,7 +391,16 @@ func (h *authority) enableRouteLocalnet(n int) error {
 	return os.WriteFile("/proc/sys/net/ipv4/conf/"+veth(n)+"/route_localnet", []byte("1\n"), 0)
 }
 
-func (h *authority) down(id string, n int) error {
+func (h *authority) down(id string, n int) (err error) {
+	var handedOff bool
+	if t := h.telemetry; t != nil {
+		t.teardown.Add(1)
+		defer func() {
+			if err != nil && !handedOff {
+				t.teardownErrors.Add(1)
+			}
+		}()
+	}
 	s, err := h.recordFor(id, n)
 	if err != nil {
 		return err
@@ -444,10 +453,16 @@ func (h *authority) down(id string, n int) error {
 		return err
 	}
 	h.teardownWG.Add(1)
+	// Completion reports deletion errors once, even when a full queue
+	// executes inline and Enqueue returns the same error to the caller.
+	handedOff = true
 	return h.teardown.Enqueue(n,
 		func() error { return h.detachSlotNS(n, nativeNet) },
 		func() error { return h.deleteSlotVeth(n, nativeNet) },
-		func() {
+		func(err error) {
+			if err != nil && h.telemetry != nil {
+				h.telemetry.teardownErrors.Add(1)
+			}
 			h.netnsPool.Notify()
 			h.teardownWG.Done()
 		})
@@ -523,7 +538,18 @@ func namespaceNATScript(plan egress.RulesetPlan, host, peer string, published, l
 
 // A stale entry is not custody. Only remove a broken pair if we can still
 // identify our own namespace; otherwise the cold path must prove absence.
-func (h *authority) claimWarmSlot(n int) (warmEntry, bool, error) {
+func (h *authority) claimWarmSlot(n int) (entry warmEntry, hit bool, err error) {
+	if t := h.telemetry; t != nil && h.netnsPool != nil {
+		defer func() {
+			if err == nil {
+				if hit {
+					t.warmPoolHits.Add(1)
+				} else {
+					t.warmPoolMisses.Add(1)
+				}
+			}
+		}()
+	}
 	warm, ok := h.netnsPool.Claim(n)
 	if !ok {
 		return warm, false, nil
@@ -543,6 +569,10 @@ func (h *authority) claimWarmSlot(n int) (warmEntry, bool, error) {
 }
 
 func (h *authority) up(id string, n int, published []uint16, input firecracker.NetworkPlan, out io.Writer) (err error) {
+	if t := h.telemetry; t != nil {
+		t.prepare.Add(1)
+		defer t.finishPrepare(&err)
+	}
 	if _, err := useNetlinkBackend(netBackendEnv); err != nil {
 		return err
 	}
@@ -670,6 +700,9 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 // outbound connections are severed immediately. Established inbound connections
 // survive even when the set of ports open to new connections changes.
 func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, out io.Writer) error {
+	if t := h.telemetry; t != nil {
+		t.netUpdate.Add(1)
+	}
 	host, peer, err := addresses(n)
 	if err != nil {
 		return err

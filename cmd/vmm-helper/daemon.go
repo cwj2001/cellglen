@@ -27,13 +27,13 @@ const (
 	daemonShutdownTimeout   = 15 * time.Second
 )
 
-// daemonVerbAllowed restricts RPC execution strictly to non-streaming,
-// node-callable sandbox lifecycle verbs. Administrative policy updates,
+// daemonVerbAllowed restricts RPC execution to non-streaming sandbox
+// lifecycle and read-only observation verbs. Administrative policy updates,
 // nested daemons, internal socketpair children, and streaming CLI readers are
 // unconditionally forbidden over the daemon socket.
 func daemonVerbAllowed(verb string) bool {
 	switch verb {
-	case "net-plan", "net-up", "net-update", "net-inspect", "net-down",
+	case firecracker.HelperStatsVerb, "net-plan", "net-up", "net-update", "net-inspect", "net-down",
 		"net-dns", "net-audit-open", "net-audit-rules", "audit-counters",
 		"spawn", "boot", "resume", "kill", "clean", "adopt", "vol-attach", "vol-detach",
 		"status", "list":
@@ -98,14 +98,16 @@ type daemonServer struct {
 
 	jailNS           jailNamespaces
 	teardown         *asyncTeardown
+	telemetry        daemonTelemetry
 	warmPoolEnabled  bool
 	warmPoolInterval time.Duration
 
 	// Overridable only in unit tests; production always uses strict root defaults.
-	lockPolicy  func(path string) (io.Closer, error)
-	openAuth    func(reaper *pidfdReaper) (*authority, error)
-	verifyPeer  func(cred unix.Ucred, cfg firecracker.JailConfig) error
-	chownSocket func(path string, uid, gid int) error
+	lockPolicy      func(path string) (io.Closer, error)
+	lockStatsPolicy func(path string) (io.Closer, error)
+	openAuth        func(reaper *pidfdReaper) (*authority, error)
+	verifyPeer      func(cred unix.Ucred, cfg firecracker.JailConfig) error
+	chownSocket     func(path string, uid, gid int) error
 
 	mu      sync.Mutex
 	cached  *cachedAuthority
@@ -133,10 +135,11 @@ func newDaemonServer(socketPath, policyPath string, reaper *pidfdReaper) *daemon
 		lockPolicy: func(path string) (io.Closer, error) {
 			return helperpolicy.Lock(path, false)
 		},
-		openAuth:    openAuthorityForDaemon,
-		verifyPeer:  defaultDaemonVerifyPeer,
-		chownSocket: os.Chown,
-		sem:         make(chan struct{}, daemonMaxConcurrentRPCs),
+		lockStatsPolicy: readOnlyPolicyLock,
+		openAuth:        openAuthorityForDaemon,
+		verifyPeer:      defaultDaemonVerifyPeer,
+		chownSocket:     os.Chown,
+		sem:             make(chan struct{}, daemonMaxConcurrentRPCs),
 	}
 }
 
@@ -220,6 +223,7 @@ func (d *daemonServer) acquireAuthority() (*cachedAuthority, error) {
 		return nil, err
 	}
 	fresh.jailNS = d.jailNS
+	fresh.telemetry = &d.telemetry
 	if d.teardown != nil && fresh.teardown == nil {
 		fresh.teardown = d.teardown
 	}
@@ -436,6 +440,9 @@ func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn) {
 		}
 	}()
 	err = func() error {
+		if req.Verb == firecracker.HelperStatsVerb {
+			return d.writeStats(cred, req.Args, input, &outBuf)
+		}
 		policyLock, err := d.lockPolicy(d.policyPath)
 		if err != nil {
 			return err

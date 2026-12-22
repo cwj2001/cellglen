@@ -268,6 +268,11 @@ func (req *CreateRequest) sharedMountPathsAvailable() bool {
 // Only their source is supplied by the pinned in-memory step catalog.
 func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestore) (result response) {
 	defer scrubCommandSecrets(&q)
+	if a.otlp != nil {
+		var span observability.Span
+		ctx, span = a.traceCommand(ctx, q.Operation)
+		defer func() { span.End(result.Code == "" && !result.Pending) }()
+	}
 	switch q.Operation {
 	case "create":
 		defer phasetrace.StartFromContext(ctx, phasetrace.CategoryCreate, "nodeagent").End()
@@ -1371,7 +1376,8 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		a.starts.byID[sid] = start
 		if async {
 			job := &asyncCreate{
-				id: sid, key: q.Key, digest: dg, startupDemand: demand,
+				trace: phasetrace.FromContext(ctx),
+				id:    sid, key: q.Key, digest: dg, startupDemand: demand,
 				snapshot: s, imported: imported, storage: storage,
 				credentials: validatedDynamicCreds, releaseSlot: releaseStartupSlot,
 			}

@@ -12,7 +12,6 @@ import (
 	"os"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -93,12 +92,7 @@ type AsyncSinkOptions struct {
 
 // AsyncEventSink forwards accepted events in order through one worker.
 type AsyncEventSink struct {
-	mu      sync.RWMutex
-	queue   chan RuntimeEvent // nil once closed, guarded by mu
-	dropped atomic.Uint64
-	cancel  context.CancelFunc
-	done    chan struct{}
-	err     error // published by closing done
+	queue *batchQueue[RuntimeEvent]
 }
 
 // NewAsyncEventSink starts a worker and takes ownership of backend.
@@ -112,105 +106,38 @@ func NewAsyncEventSink(backend Backend, opts AsyncSinkOptions) *AsyncEventSink {
 	if opts.FlushInterval <= 0 {
 		opts.FlushInterval = time.Second
 	}
-	queue := make(chan RuntimeEvent, opts.QueueSize)
-	ctx, cancel := context.WithCancel(context.Background())
-	s := &AsyncEventSink{queue: queue, cancel: cancel, done: make(chan struct{})}
-	go func() {
-		writeEventBatches(ctx, queue, backend, opts)
-		s.err = backend.Close()
-		cancel()
-		close(s.done)
-	}()
-	return s
+	write := func(ctx context.Context, batch []RuntimeEvent) error {
+		err := backend.Write(ctx, batch)
+		if err != nil && opts.OnError != nil {
+			opts.OnError(err)
+		}
+		return err
+	}
+	return &AsyncEventSink{queue: newBatchQueue(opts.QueueSize, opts.BatchSize, opts.FlushInterval, write, backend.Close)}
 }
 
 // Emit queues a snapshot without waiting for space, shutdown, or the backend.
 // It supplies the current UTC time when ev.Time is zero.
 func (s *AsyncEventSink) Emit(ev RuntimeEvent) bool {
-	// Only Close takes the write lock. Never wait behind it.
-	if s.mu.TryRLock() {
-		defer s.mu.RUnlock()
-		// A full or closed (nil) queue needs no timestamp or audit copy.
-		// The select still handles other emitters taking the last slot.
-		if len(s.queue) < cap(s.queue) {
-			if ev.Time.IsZero() {
-				ev.Time = time.Now().UTC()
-			}
-			if ev.Egress != nil {
-				audit := *ev.Egress
-				ev.Egress = &audit
-			}
-			select {
-			case s.queue <- ev:
-				return true
-			default:
-			}
+	return s.queue.offerPrepared(func() RuntimeEvent {
+		if ev.Time.IsZero() {
+			ev.Time = time.Now().UTC()
 		}
-	}
-	s.dropped.Add(1)
-	return false
+		if ev.Egress != nil {
+			audit := *ev.Egress
+			ev.Egress = &audit
+		}
+		return ev
+	})
 }
 
 // DroppedCount returns the number of events rejected by Emit.
-func (s *AsyncEventSink) DroppedCount() uint64 { return s.dropped.Load() }
+func (s *AsyncEventSink) DroppedCount() uint64 { return s.queue.rejected.Load() }
 
 // Close stops admission, flushes accepted events and returns the backend's
 // close error. If ctx expires, Close cancels the worker's writes and returns
 // ctx.Err(). Repeated calls wait for the same shutdown.
-func (s *AsyncEventSink) Close(ctx context.Context) error {
-	// A completed shutdown has a stable result even for an expired caller.
-	select {
-	case <-s.done:
-		return s.err
-	default:
-	}
-
-	s.mu.Lock()
-	if s.queue != nil {
-		close(s.queue)
-		s.queue = nil
-	}
-	s.mu.Unlock()
-
-	select {
-	case <-s.done:
-		return s.err
-	case <-ctx.Done():
-		s.cancel()
-		return ctx.Err()
-	}
-}
-
-func writeEventBatches(ctx context.Context, queue <-chan RuntimeEvent, backend Backend, opts AsyncSinkOptions) {
-	ticker := time.NewTicker(opts.FlushInterval)
-	defer ticker.Stop()
-	batch := make([]RuntimeEvent, 0, opts.BatchSize)
-	flush := func() {
-		if len(batch) == 0 {
-			return
-		}
-		if err := backend.Write(ctx, batch); err != nil && opts.OnError != nil {
-			opts.OnError(err)
-		}
-		clear(batch)
-		batch = batch[:0]
-	}
-	for ctx.Err() == nil {
-		select {
-		case ev, ok := <-queue:
-			if !ok {
-				flush()
-				return
-			}
-			batch = append(batch, ev)
-			if len(batch) == opts.BatchSize {
-				flush()
-			}
-		case <-ticker.C:
-			flush()
-		}
-	}
-}
+func (s *AsyncEventSink) Close(ctx context.Context) error { return s.queue.Close(ctx) }
 
 // JSONLFileBackend appends newline-delimited events to a rotating file.
 type JSONLFileBackend struct {

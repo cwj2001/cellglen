@@ -50,6 +50,7 @@ type authority struct {
 	// teardown finishes, even though the queue spans policy generations.
 	teardown    *asyncTeardown
 	teardownWG  sync.WaitGroup
+	telemetry   *daemonTelemetry
 	netnsPool   *netnsPool
 	hostIPCache *hostIPCache
 
@@ -1144,11 +1145,25 @@ func (h *authority) removeDeadJail(s state) error {
 }
 
 func (h *authority) clean(s state) error {
-	if err := h.removeDeadJail(s); err != nil {
-		return err
-	}
 	if !s.AirGapped {
-		return nil // net-down still owns the networked slot.
+		return h.removeDeadJail(s) // net-down still owns the networked slot.
+	}
+	return h.releaseAirGappedSlot(s, true)
+}
+
+func (h *authority) releaseAirGappedSlot(s state, createdJail bool) (err error) {
+	if t := h.telemetry; t != nil {
+		t.teardown.Add(1)
+		defer func() {
+			if err != nil {
+				t.teardownErrors.Add(1)
+			}
+		}()
+	}
+	if createdJail {
+		if err := h.removeDeadJail(s); err != nil {
+			return err
+		}
 	}
 	if err := h.unlinkSlotState(s.Index); err != nil {
 		return err

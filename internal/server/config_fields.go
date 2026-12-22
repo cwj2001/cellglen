@@ -56,6 +56,27 @@ func decodeConfigJSONFields(data []byte, fields map[string]any) error {
 	return nil
 }
 
+func (cfg Config) validateTelemetry() error {
+	if err := cfg.OTLP.Validate(); err != nil {
+		return err
+	}
+	if err := cfg.SandboxMetrics.Validate(); err != nil {
+		return err
+	}
+	if m := cfg.SandboxMetrics; m != nil && m.Enabled {
+		if len(cfg.Nodes) != 0 || cfg.NodeRegistry.enabled() {
+			return errors.New("configure sandboxMetrics on each remote execution node")
+		}
+		if cfg.NodeResources.RuntimeCPU == nil {
+			return errors.New("sandboxMetrics requires delegated nodeResources.runtimeCPU")
+		}
+		if m.JSONLPath != "" && cfg.EventSink != nil && m.JSONLPath == cfg.EventSink.JSONLPath {
+			return errors.New("sandboxMetrics and eventSink require separate files")
+		}
+	}
+	return nil
+}
+
 func validateSchedulingConfig(cfg Config) error {
 	for id, labels := range cfg.NodeLabels {
 		if !identifier.MatchString(id) {
@@ -112,6 +133,9 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 		return cfg, err
 	}
 	if err := cfg.NodeRegistry.validate(&cfg); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateTelemetry(); err != nil {
 		return cfg, err
 	}
 	if err := cfg.EventSink.validate(); err != nil {

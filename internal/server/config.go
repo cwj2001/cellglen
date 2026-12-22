@@ -6,6 +6,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/datagateway"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
@@ -13,57 +14,59 @@ import (
 // Config describes one controller and its operator-configured execution nodes.
 // An empty Nodes list selects the local engine unless the registry is enabled.
 type Config struct {
-	Listen                       string                       `json:"listen"`
-	DataDir                      string                       `json:"dataDir"`
-	PostgresDSNFile              string                       `json:"postgresDsnFile,omitempty"`
-	PostgresSchema               string                       `json:"postgresSchema,omitempty"`
-	PostgresTLSPolicy            string                       `json:"postgresTlsPolicy,omitempty"`
-	TemplateID                   string                       `json:"templateId"`
-	ManagementBodyTimeoutSeconds int                          `json:"managementBodyTimeoutSeconds"`
-	DefaultTimeoutSeconds        int                          `json:"defaultTimeoutSeconds"`
-	MaxTimeoutSeconds            int                          `json:"maxTimeoutSeconds"`
-	MaxInstances                 int                          `json:"maxInstances"`
-	MaxAsyncQueued               int                          `json:"maxAsyncQueued,omitempty"`
-	MaxSnapshots                 int                          `json:"maxSnapshots"`
-	MaxConcurrentGuestRequests   int                          `json:"maxConcurrentGuestRequests,omitempty"`
-	MaxConcurrentTCPTunnels      int                          `json:"maxConcurrentTCPTunnels,omitempty"`
-	Volumes                      *VolumesConfig               `json:"volumes,omitempty"`
-	AutoPauseRetentionSeconds    int                          `json:"autoPauseRetentionSeconds,omitempty"`
-	PortMin                      int                          `json:"portMin"`
-	PortMax                      int                          `json:"portMax"`
-	HTTPPorts                    []int                        `json:"httpPorts,omitempty"`
-	SandboxDomain                string                       `json:"sandboxDomain,omitempty"`
-	TCPTLSListen                 string                       `json:"tcpTlsListen,omitempty"`
-	TCPDomain                    string                       `json:"tcpDomain,omitempty"`
-	TCPTLS                       *datagateway.PublicTLS       `json:"tcpTls,omitempty"`
-	PublicAppPorts               []int                        `json:"publicAppPorts,omitempty"`
-	AllowedWebSocketOrigins      []string                     `json:"allowedWebSocketOrigins,omitempty"`
-	Worker                       worker.Config                `json:"worker"`
-	NodeResources                worker.NodeResourceConfig    `json:"nodeResources"`
-	APIKeySHA256                 string                       `json:"apiKeySha256"`
-	PreviousAPIKeySHA256         string                       `json:"previousApiKeySha256,omitempty"`
-	StorageBindings              []core.StorageBinding        `json:"storageBindings"`
-	CheckpointStore              *checkpointstore.Config      `json:"checkpointStore,omitempty"`
-	TemplateBuild                *templatebuild.Config        `json:"templateBuild,omitempty"`
-	EgressBroker                 *egressbroker.Config         `json:"egressBroker,omitempty"`
-	DefaultStorageBindingID      string                       `json:"defaultStorageBindingID"`
-	DefaultStorageMode           string                       `json:"defaultStorageMode,omitempty"`
-	ClusterID                    string                       `json:"clusterId,omitempty"`
-	ControllerIdentity           string                       `json:"controllerIdentity,omitempty"`
-	TLS                          *nodeagent.TLSFiles          `json:"tls,omitempty"`
-	Nodes                        []core.NodeConfig            `json:"nodes,omitempty"`
-	NodeLeaseSeconds             int                          `json:"nodeLeaseSeconds,omitempty"`
-	PlacementProfile             string                       `json:"placementProfile,omitempty"`
-	PlacementP2C                 bool                         `json:"placementP2C,omitempty"`
-	NodeLabels                   map[string]map[string]string `json:"nodeLabels,omitempty"`
-	NodeTaints                   map[string][]NodeTaint       `json:"nodeTaints,omitempty"`
-	BurstPressure                *BurstPressureConfig         `json:"burstPressure,omitempty"`
-	WriteGuard                   *WriteGuardConfig            `json:"writeGuard,omitempty"`
-	MaxConcurrentCreates         int                          `json:"maxConcurrentCreates,omitempty"`
-	NodeFailover                 *NodeFailoverConfig          `json:"nodeFailover,omitempty"`
-	PhaseTrace                   bool                         `json:"phaseTrace,omitempty"`
-	NodeRegistry                 *NodeRegistryConfig          `json:"nodeRegistry,omitempty"`
-	EventSink                    *EventSinkConfig             `json:"eventSink,omitempty"`
+	Listen                       string                              `json:"listen"`
+	DataDir                      string                              `json:"dataDir"`
+	PostgresDSNFile              string                              `json:"postgresDsnFile,omitempty"`
+	PostgresSchema               string                              `json:"postgresSchema,omitempty"`
+	PostgresTLSPolicy            string                              `json:"postgresTlsPolicy,omitempty"`
+	TemplateID                   string                              `json:"templateId"`
+	ManagementBodyTimeoutSeconds int                                 `json:"managementBodyTimeoutSeconds"`
+	DefaultTimeoutSeconds        int                                 `json:"defaultTimeoutSeconds"`
+	MaxTimeoutSeconds            int                                 `json:"maxTimeoutSeconds"`
+	MaxInstances                 int                                 `json:"maxInstances"`
+	MaxAsyncQueued               int                                 `json:"maxAsyncQueued,omitempty"`
+	MaxSnapshots                 int                                 `json:"maxSnapshots"`
+	MaxConcurrentGuestRequests   int                                 `json:"maxConcurrentGuestRequests,omitempty"`
+	MaxConcurrentTCPTunnels      int                                 `json:"maxConcurrentTCPTunnels,omitempty"`
+	Volumes                      *VolumesConfig                      `json:"volumes,omitempty"`
+	AutoPauseRetentionSeconds    int                                 `json:"autoPauseRetentionSeconds,omitempty"`
+	PortMin                      int                                 `json:"portMin"`
+	PortMax                      int                                 `json:"portMax"`
+	HTTPPorts                    []int                               `json:"httpPorts,omitempty"`
+	SandboxDomain                string                              `json:"sandboxDomain,omitempty"`
+	TCPTLSListen                 string                              `json:"tcpTlsListen,omitempty"`
+	TCPDomain                    string                              `json:"tcpDomain,omitempty"`
+	TCPTLS                       *datagateway.PublicTLS              `json:"tcpTls,omitempty"`
+	PublicAppPorts               []int                               `json:"publicAppPorts,omitempty"`
+	AllowedWebSocketOrigins      []string                            `json:"allowedWebSocketOrigins,omitempty"`
+	Worker                       worker.Config                       `json:"worker"`
+	NodeResources                worker.NodeResourceConfig           `json:"nodeResources"`
+	APIKeySHA256                 string                              `json:"apiKeySha256"`
+	PreviousAPIKeySHA256         string                              `json:"previousApiKeySha256,omitempty"`
+	StorageBindings              []core.StorageBinding               `json:"storageBindings"`
+	CheckpointStore              *checkpointstore.Config             `json:"checkpointStore,omitempty"`
+	TemplateBuild                *templatebuild.Config               `json:"templateBuild,omitempty"`
+	EgressBroker                 *egressbroker.Config                `json:"egressBroker,omitempty"`
+	DefaultStorageBindingID      string                              `json:"defaultStorageBindingID"`
+	DefaultStorageMode           string                              `json:"defaultStorageMode,omitempty"`
+	ClusterID                    string                              `json:"clusterId,omitempty"`
+	ControllerIdentity           string                              `json:"controllerIdentity,omitempty"`
+	TLS                          *nodeagent.TLSFiles                 `json:"tls,omitempty"`
+	Nodes                        []core.NodeConfig                   `json:"nodes,omitempty"`
+	NodeLeaseSeconds             int                                 `json:"nodeLeaseSeconds,omitempty"`
+	PlacementProfile             string                              `json:"placementProfile,omitempty"`
+	PlacementP2C                 bool                                `json:"placementP2C,omitempty"`
+	NodeLabels                   map[string]map[string]string        `json:"nodeLabels,omitempty"`
+	NodeTaints                   map[string][]NodeTaint              `json:"nodeTaints,omitempty"`
+	BurstPressure                *BurstPressureConfig                `json:"burstPressure,omitempty"`
+	WriteGuard                   *WriteGuardConfig                   `json:"writeGuard,omitempty"`
+	MaxConcurrentCreates         int                                 `json:"maxConcurrentCreates,omitempty"`
+	NodeFailover                 *NodeFailoverConfig                 `json:"nodeFailover,omitempty"`
+	PhaseTrace                   bool                                `json:"phaseTrace,omitempty"`
+	OTLP                         *observability.OTLPConfig           `json:"otlp,omitempty"`
+	SandboxMetrics               *observability.SandboxMetricsConfig `json:"sandboxMetrics,omitempty"`
+	NodeRegistry                 *NodeRegistryConfig                 `json:"nodeRegistry,omitempty"`
+	EventSink                    *EventSinkConfig                    `json:"eventSink,omitempty"`
 
 	hot *ServerHotReloader
 }

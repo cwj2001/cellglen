@@ -168,6 +168,7 @@ func TestColocatedTLSRevocationInterruptsBlockedWrites(t *testing.T) {
 
 func TestSignedTLSFirstGateway(t *testing.T) {
 	cfg, ca, nodeFiles := gatewayConfig(t)
+	cfg.MetricsAPIKeySHA256 = metricsTestDigest()
 	cfg.TCPTLSListen, cfg.SandboxDomain = "127.0.0.1:0", "apps.example"
 	cfg.TCPDomain = "tcp.example"
 	cfg.MaxConcurrentTCPTunnels = 1
@@ -286,6 +287,8 @@ func TestSignedTLSFirstGateway(t *testing.T) {
 	must(t, err)
 	defer first.Close()
 	echo(first)
+	const tlsActive = `cellglen_gateway_active_tcp_tunnels{transport="tls_sni"}`
+	requireGatewaySample(t, gatewayMetricsText(t, g.data.metrics), tlsActive, "1")
 	full, err := dial(host, tls.VersionTLS13)
 	must(t, err)
 	closed(full)
@@ -324,4 +327,13 @@ func TestSignedTLSFirstGateway(t *testing.T) {
 	if g.data.tunnels.Active() != 0 {
 		t.Fatal("leaked permit")
 	}
+	body := gatewayMetricsText(t, g.data.metrics)
+	requireGatewaySample(t, body, tlsActive, "0")
+	requireGatewaySample(t, body, `cellglen_gateway_tls_tcp_handshakes_total{result="ok"}`, "4")
+	const rejected = `cellglen_gateway_tls_tcp_handshakes_total{result="rejected"}`
+	// The final idle socket may or may not have been accepted before shutdown.
+	if !strings.Contains(body, rejected+" 6\n") {
+		requireGatewaySample(t, body, rejected, "5")
+	}
+	requireGatewaySample(t, body, `cellglen_gateway_upstream_forward_errors_total{transport="tls_sni"}`, "1")
 }

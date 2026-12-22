@@ -320,9 +320,13 @@ func (n *NodeResources) checkpointRuntimeCPUPolicy() error {
 }
 
 func (n *NodeResources) readRuntimeCPURun(sid string) (runtimeCPUResourceRun, error) {
+	return n.readRuntimeCPURunContext(context.Background(), sid)
+}
+
+func (n *NodeResources) readRuntimeCPURunContext(ctx context.Context, sid string) (runtimeCPUResourceRun, error) {
 	var record runtimeCPUResourceRun
 	var residentOwner string
-	err := n.readHandle().QueryRow("SELECT c.owner,c.operation,c.receipt,c.state,r.owner FROM runtime_cpu_run c JOIN resident r ON r.sid=c.sid WHERE c.sid=?", sid).Scan(&record.owner, &record.operation, &record.encoded, &record.state, &residentOwner)
+	err := n.readHandle().QueryRowContext(ctx, "SELECT c.owner,c.operation,c.receipt,c.state,r.owner FROM runtime_cpu_run c JOIN resident r ON r.sid=c.sid WHERE c.sid=?", sid).Scan(&record.owner, &record.operation, &record.encoded, &record.state, &residentOwner)
 	if err != nil {
 		return record, err
 	}

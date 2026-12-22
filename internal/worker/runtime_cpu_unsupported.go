@@ -2,7 +2,10 @@
 
 package worker
 
-import "os/exec"
+import (
+	"context"
+	"os/exec"
+)
 
 // RuntimeCPURoot is unavailable outside Linux; it never represents a successful
 // emulated containment domain.
@@ -44,3 +47,7 @@ func (*RuntimeCPURun) Status() (RuntimeCPUStatus, error) {
 func (*RuntimeCPURun) Retire() error { return ErrRuntimeCPUUnsupported }
 
 func (*RuntimeCPURun) Close() error { return ErrRuntimeCPUUnsupported }
+
+func (*RuntimeCPURun) sampleSandboxCgroup(context.Context, RuntimeCPUReceipt) (SandboxCgroupMetrics, bool, error) {
+	return SandboxCgroupMetrics{}, false, ErrRuntimeCPUUnsupported
+}
