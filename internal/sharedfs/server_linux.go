@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -29,28 +30,85 @@ func pinDir(p string) (int, error) {
 	})
 }
 
-func pinExport(c ExportConfig) (*export, error) {
+func pinExport(c ExportConfig, check func(*export) error) (*export, error) {
 	root, err := pinDir(c.HostPath)
 	if err != nil {
 		return nil, err
 	}
-	e := &export{root: root, cfg: c, quota: QuotaTracker{
-		maxBytes: c.MaxBytes, maxInodes: c.MaxInodes, maxOpenFiles: c.MaxOpenFiles, open: make(map[uint64]int),
-	}}
-	if err := e.scan(".", 0, 0, true); err != nil {
-		e.close()
-		return nil, err
+	e := &export{root: root, cfg: c}
+	if err := check(e); err != nil {
+		return nil, errors.Join(err, e.close())
+	}
+	if e.quota == nil {
+		e.quota = &QuotaTracker{maxBytes: c.MaxBytes, maxInodes: c.MaxInodes}
+	}
+	if !c.ReadOnly {
+		e.quota.open = make(map[uint64]int)
+		if err := e.scan(".", 0, 0, true); err != nil {
+			return nil, errors.Join(err, e.close())
+		}
 	}
 	return e, nil
 }
 
 func (e *export) close() error { return unix.Close(e.root) }
 
+func (e *export) checkOverlap(other *export, retiring bool) error {
+	if e.cfg.ReadOnly && other.cfg.ReadOnly && other.quota.open == nil && e.quota == nil {
+		return nil
+	}
+	var a, b unix.Statx_t
+	for _, root := range []struct {
+		fd int
+		st *unix.Statx_t
+	}{{e.root, &a}, {other.root, &b}} {
+		if err := unix.Statx(root.fd, "", unix.AT_EMPTY_PATH, unix.STATX_INO|unix.STATX_MNT_ID, root.st); err != nil {
+			return err
+		}
+	}
+
+	sameDevice := a.Dev_major == b.Dev_major && a.Dev_minor == b.Dev_minor
+	if sameDevice && a.Mask&b.Mask&unix.STATX_INO != 0 && a.Ino == b.Ino {
+		// A newly read-only view still holds files open on the writable
+		// tree. Share accounting until both views have released them.
+		if retiring && e.cfg.ReadOnly && other.quota.open != nil && (e.quota == nil || e.quota == other.quota) {
+			e.quota = other.quota
+			return nil
+		}
+		return fmt.Errorf("overlaps sharedfs export %q: %w", other.cfg.Name, unix.EBUSY)
+	}
+	if pathsOverlap(e.cfg.HostPath, other.cfg.HostPath) ||
+		sameDevice && (a.Mask&b.Mask&unix.STATX_MNT_ID == 0 || a.Mnt_id != b.Mnt_id) {
+		// Across mounts on the same filesystem, configured paths cannot
+		// rule out overlapping bind mount aliases.
+		return fmt.Errorf("overlaps sharedfs export %q: %w", other.cfg.Name, unix.EBUSY)
+	}
+
+	// Compare the trusted pins' current paths as well, in case a host
+	// directory has moved since its grant was issued. Never open these paths.
+	p, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", e.root))
+	if err != nil {
+		return err
+	}
+	q, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", other.root))
+	if err != nil {
+		return err
+	}
+	if pathsOverlap(p, q) {
+		return fmt.Errorf("overlaps sharedfs export %q: %w", other.cfg.Name, unix.EBUSY)
+	}
+	return nil
+}
+
 // Every guest path starts at the pinned root, even for descendants found
 // while scanning. Disallow nested mounts as well as symlinks and magic links.
 func (e *export) openAt(p string, flags int, mode uint32) (int, error) {
 	if !validPath(p) {
 		return -1, unix.EINVAL
+	}
+	// Files can be one component deeper than the deepest directory.
+	if depth := dirDepth(p); depth > maxDirDepth+1 || depth > maxDirDepth && flags&unix.O_DIRECTORY != 0 {
+		return -1, unix.EOVERFLOW
 	}
 	return unix.Openat2(e.root, p, &unix.OpenHow{
 		Flags: uint64(flags | unix.O_CLOEXEC), Mode: uint64(mode & 0777),
@@ -111,7 +169,7 @@ func (e *export) scan(dir string, depth, pathDelta int, account bool) error {
 				return err
 			}
 			if account {
-				if err := e.quota.scanEntry(fileBytes(&st), e.cfg.ReadOnly); err != nil {
+				if err := e.quota.scanEntry(fileBytes(&st)); err != nil {
 					return err
 				}
 			}
@@ -124,7 +182,12 @@ func (e *export) scan(dir string, depth, pathDelta int, account bool) error {
 	}
 }
 
-func dirDepth(p string) int { return strings.Count(p, "/") + 1 }
+func dirDepth(p string) int {
+	if p == "." {
+		return 0
+	}
+	return strings.Count(p, "/") + 1
+}
 
 func (e *export) checkMove(from, to string, mode uint32) error {
 	if mode&unix.S_IFMT != unix.S_IFDIR {
@@ -169,10 +232,16 @@ func (e *export) stat(p string, expectedInode uint64) (unix.Stat_t, error) {
 	}
 	defer unix.Close(fd)
 	st, err := statFD(fd)
-	if err == nil && expectedInode != 0 && st.Ino != expectedInode {
+	if err != nil {
+		return st, err
+	}
+	if st.Mode&unix.S_IFMT == unix.S_IFDIR && dirDepth(p) > maxDirDepth {
+		return st, unix.EOVERFLOW
+	}
+	if expectedInode != 0 && st.Ino != expectedInode {
 		return st, unix.ESTALE
 	}
-	return st, err
+	return st, nil
 }
 
 func attr(st *unix.Stat_t) Attr {
@@ -432,9 +501,9 @@ func (c *stream) open(r request, b *message) error {
 	if err != nil {
 		return err
 	}
-	// The shared export lock reserves this slot until publication. Failed
-	// opens never increment the count or need a compensating release.
-	if c.quota.openFiles >= c.quota.maxOpenFiles {
+	// Compare the tree's shared count against this grant's original policy.
+	// The quota lock reserves the slot until publication.
+	if c.quota.openFiles >= c.cfg.MaxOpenFiles {
 		return unix.EMFILE
 	}
 	st, err := c.stat(r.path, r.ExpectedInode)
@@ -474,7 +543,9 @@ func (c *stream) open(r request, b *message) error {
 	}
 	c.next++
 	c.handles[c.next] = handle{fd: fd, ino: st.Ino, appendMode: r.flags&OpenFlagAppend != 0}
-	c.quota.open[st.Ino]++
+	if c.quota.open != nil {
+		c.quota.open[st.Ino]++
+	}
 	c.quota.openFiles++
 	b.u64(c.next)
 	if create {
@@ -486,13 +557,15 @@ func (c *stream) open(r request, b *message) error {
 func (c *stream) release(id uint64) error {
 	h := c.handles[id]
 	delete(c.handles, id)
-	q := &c.quota
+	q := c.quota
 	q.openFiles--
-	q.open[h.ino]--
-	if q.open[h.ino] == 0 {
-		delete(q.open, h.ino)
-		if st, err := statFD(h.fd); err == nil && st.Nlink == 0 {
-			q.remove(st.Ino, fileBytes(&st))
+	if q.open != nil {
+		q.open[h.ino]--
+		if q.open[h.ino] == 0 {
+			delete(q.open, h.ino)
+			if st, err := statFD(h.fd); err == nil && st.Nlink == 0 {
+				q.remove(st.Ino, fileBytes(&st))
+			}
 		}
 	}
 	return unix.Close(h.fd)

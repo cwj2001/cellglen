@@ -90,8 +90,17 @@ func ResolveMemBackend(raw string, probe func() error) (MemBackend, string, erro
 	}
 }
 
+// MemBackendSetting preserves an explicit environment override (including
+// empty, which selects file). Only an explicit uffd or auto may opt into paging.
+func MemBackendSetting(configured string) string {
+	if override, set := os.LookupEnv(MemBackendEnv); set {
+		return override
+	}
+	return configured
+}
+
 func ResolveMemBackendFromEnv() (MemBackend, string, error) {
-	return ResolveMemBackend(os.Getenv(MemBackendEnv), nil)
+	return ResolveMemBackend(MemBackendSetting(""), nil)
 }
 
 // linux/userfaultfd.h. UNREGISTER and WAKE are _IOR, not _IOW.

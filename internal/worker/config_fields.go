@@ -11,13 +11,31 @@ import (
 
 // ValidateConfigFields checks a worker declaration without opening its files
 // or resource authority.
-func ValidateConfigFields(c Config) error { return validateFCConfig(c) }
+func ValidateConfigFields(c Config) error {
+	if err := c.validateMemBackend(); err != nil {
+		return err
+	}
+	return validateFCConfig(c)
+}
+
+func (c Config) validateMemBackend() error {
+	switch c.MemBackend {
+	case "", "file", "uffd", "auto":
+		return nil
+	}
+	return errors.New("worker.memBackend must be file, uffd or auto")
+}
 
 // ValidateTemplatesFields checks a worker's multi-template catalog declaration
 // without opening files. When requirePaths is true, every entry must declare a
 // canonical absolute non-root directory; when false, non-empty directories are
 // still strictly validated and checked for uniqueness.
 func ValidateTemplatesFields(c Config, requirePaths bool) error {
+	// Both local and remote node profiles pass through this field-only check,
+	// including single-template profiles without local runtime paths.
+	if err := c.validateMemBackend(); err != nil {
+		return err
+	}
 	if len(c.Templates) == 0 {
 		return nil
 	}

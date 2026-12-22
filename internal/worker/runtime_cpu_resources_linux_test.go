@@ -336,7 +336,7 @@ func TestRuntimeCPUImmutablePolicyRejectsMismatchWithoutRewriting(t *testing.T) 
 	}
 }
 
-func TestRuntimeCPUEmptyCustodyRebindRequiresOriginalPolicy(t *testing.T) {
+func TestRuntimeCPUEmptyCustodyRebindRequiresOriginalRootAndParentPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		change     func(*NodeResources)
@@ -376,6 +376,9 @@ func TestRuntimeCPUEmptyCustodyRebindRequiresOriginalPolicy(t *testing.T) {
 			if tc.change != nil {
 				tc.change(n)
 			}
+			if !tc.wantRebind {
+				n.cfg.RuntimeCPU.Weight++
+			}
 			err := n.prepareRuntimeCPUPolicy()
 			if tc.wantRebind {
 				if err != nil {
@@ -389,8 +392,9 @@ func TestRuntimeCPUEmptyCustodyRebindRequiresOriginalPolicy(t *testing.T) {
 				t.Fatal(err)
 			}
 			if !tc.wantRebind {
-				if after != before {
-					t.Fatal("rejected restart rewrote the original receipt")
+				var weight uint64
+				if err := n.db.QueryRow("SELECT cpu_weight FROM policy WHERE id=1").Scan(&weight); err != nil || weight != 100 || after != before {
+					t.Fatalf("rejected restart rewrote original receipt or weight: weight=%d, err=%v", weight, err)
 				}
 				return
 			}
@@ -561,6 +565,17 @@ func TestRuntimeCPUInterruptedEnrollmentStillBindsImmutablePolicy(t *testing.T) 
 	}
 	if err := n.assignRuntimeCPUPool(8 << 30); err == nil {
 		t.Fatal("initial pool assignment reinterpreted immutable CPU policy")
+	}
+	n.cfg.RuntimeCPU.Weight--
+	if err := n.assignRuntimeCPUPool(8 << 30); err != nil {
+		t.Fatalf("original policy could not complete enrollment: %v", err)
+	}
+	n.cfg.RuntimeCPU.Weight++
+	if err := n.prepareRuntimeCPUPolicy(); err != nil {
+		t.Fatalf("completed and drained enrollment rejected new limits: %v", err)
+	}
+	if err := n.verifyRuntimeCPUPolicy(); err != nil {
+		t.Fatalf("completed enrollment did not persist new limits: %v", err)
 	}
 }
 

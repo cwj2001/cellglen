@@ -3,10 +3,84 @@ package firecracker
 import (
 	"encoding/json"
 	"math"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 )
+
+func TestJailControlInventory(t *testing.T) {
+	c := policyConfig()
+	c.ControlAddresses = nil
+	p4 := netip.MustParsePrefix("198.51.100.0/24")
+	p6 := netip.MustParsePrefix("2001:db8:1234::/48")
+	c.ControlCIDRs = []netip.Prefix{p6, p4, p4}
+	decode := func(c JailConfig) (JailConfig, error) {
+		t.Helper()
+		raw, err := json.Marshal(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return DecodeJailConfig(raw)
+	}
+	got, err := decode(c)
+	if err != nil || !slices.Equal(got.ControlCIDRs, []netip.Prefix{p4, p6}) || len(got.ControlAddresses) != 0 {
+		t.Fatalf("CIDRs alone: %+v %v", got, err)
+	}
+	c.ControlAddresses = []netip.Addr{netip.MustParseAddr("::ffff:192.0.2.8"), netip.MustParseAddr("192.0.2.8")}
+	got, err = decode(c)
+	if err != nil || !slices.Equal(got.ControlAddresses, []netip.Addr{netip.MustParseAddr("192.0.2.8")}) || len(got.ControlCIDRs) != 2 {
+		t.Fatalf("mixed inventory: %+v %v", got, err)
+	}
+	c.ControlAddresses = nil
+	c.ControlCIDRs = nil
+	if _, err := decode(c); err == nil {
+		t.Fatal("empty inventory admitted")
+	}
+	for i := range 256 {
+		c.ControlAddresses = append(c.ControlAddresses, netip.AddrFrom4([4]byte{192, 0, 2, byte(i)}))
+	}
+	for i := range 64 {
+		c.ControlCIDRs = append(c.ControlCIDRs, netip.PrefixFrom(netip.AddrFrom4([4]byte{10, byte(i), 0, 0}), 16))
+	}
+	if _, err := decode(c); err != nil {
+		t.Fatalf("maximum inventory: %v", err)
+	}
+	tooMany := c
+	tooMany.ControlAddresses = append(tooMany.ControlAddresses, c.ControlAddresses[0])
+	if _, err := decode(tooMany); err == nil {
+		t.Fatal("more than 256 addresses accepted before deduplication")
+	}
+	c.ControlCIDRs = append(c.ControlCIDRs, c.ControlCIDRs[0])
+	if _, err := decode(c); err == nil {
+		t.Fatal("more than 64 prefixes accepted before deduplication")
+	}
+}
+
+func TestJailControlInventoryRequiresNumericCanonicalDestinations(t *testing.T) {
+	c := policyConfig()
+	c.ControlCIDRs = []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}
+	data, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reject := func(from, to string) {
+		t.Helper()
+		if _, err := DecodeJailConfig([]byte(strings.Replace(string(data), from, to, 1))); err == nil {
+			t.Fatalf("accepted %q", to)
+		}
+	}
+	for _, bad := range []string{"controller.example", "127.0.0.1:123", "224.0.0.1", "::ffff:224.0.0.1", "0.0.0.0", "::", "fe80::1%eth0", ""} {
+		reject("192.0.2.254", bad)
+	}
+	for _, bad := range []string{"controller.example/24", "198.51.100.1/24", "2001:db8::1/64", "198.51.100.0", "0.0.0.0/0", "::/0", "0.0.0.0/8", "::/16", "10.0.0.0/7", "2000::/15", "::ffff:10.0.0.0/104", "ff00::/16", "224.1.0.0/16", "2001:db8::%eth0/64", ""} {
+		reject("198.51.100.0/24", bad)
+	}
+	reject(`"controlCIDRs":`, `"controlCIDRs":[],"controlCIDRs":`)
+	reject(`"controlCIDRs":`, `"controlCidrs":`)
+}
 
 // A UID is a VMM identity only inside (base, base+slots]; slot 0 and the base
 // itself are never issued, so the boundary cannot alias another account.

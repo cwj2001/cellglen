@@ -1017,6 +1017,11 @@ func mainErr() error {
 		}
 	}()
 	current = h
+	if verb == "net-up" {
+		if err := h.refreshControlFilter(); err != nil {
+			return err
+		}
+	}
 	if verb == "net-audit" {
 		id, slot, err := parseAuditArgs(verb, os.Args[2:])
 		if err != nil {

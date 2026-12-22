@@ -6,6 +6,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/imagespec"
 	"github.com/cwj2001/cellglen/internal/sharedfs"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
 // MaxTemplates caps the number of validated templates a single node may hold,
@@ -46,8 +47,18 @@ type Config struct {
 	MemoryMB                int              `json:"memoryMB"`
 	DiskSizeMB              int              `json:"diskSizeMB"`
 	OperationTimeoutSeconds int              `json:"operationTimeoutSeconds"`
+	MemBackend              string           `json:"memBackend,omitempty"`
 	Balloon                 *FCBalloonConfig `json:"balloon,omitempty"`
 	SharedFS                *sharedfs.Config `json:"sharedFS,omitempty"`
+}
+
+// ConfigureMemBackend binds the operator default to this engine before startup
+// recovery. Never use Setenv: other engines and child processes must not inherit it.
+func (f *Firecracker) ConfigureMemBackend() {
+	configured := f.w.config.MemBackend
+	if configured != "" {
+		f.uffd.envLookup = func() string { return firecracker.MemBackendSetting(configured) }
+	}
 }
 
 func (c Config) normalized() Config {
@@ -97,6 +108,7 @@ func (c Config) Equal(other Config) bool {
 		c.MemoryMB == other.MemoryMB &&
 		c.DiskSizeMB == other.DiskSizeMB &&
 		c.OperationTimeoutSeconds == other.OperationTimeoutSeconds &&
+		c.MemBackend == other.MemBackend &&
 		(c.Balloon == other.Balloon || c.Balloon != nil && other.Balloon != nil && *c.Balloon == *other.Balloon) &&
 		(c.SharedFS == other.SharedFS || c.SharedFS != nil && other.SharedFS != nil &&
 			c.SharedFS.Enabled == other.SharedFS.Enabled && slices.Equal(c.SharedFS.Exports, other.SharedFS.Exports)) &&

@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -872,6 +873,128 @@ func TestMaterializeCorruptionAndBounds(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckpointStoreConfigJSON(t *testing.T) {
+	fields := []struct{ pascal, camel, value string }{
+		{"Endpoint", "endpoint", `"https://checkpoints.example"`},
+		{"Bucket", "bucket", `"private-checkpoints"`},
+		{"Region", "region", `"test-region"`},
+		{"Prefix", "prefix", `"node/checkpoints"`},
+		{"CredentialsFile", "credentialsFile", `"/private/operator.json"`},
+		{"CAFile", "caFile", `"/private/checkpoint-ca.pem"`},
+		{"Addresses", "addresses", `["192.0.2.15","2001:db8::15"]`},
+		{"MaxArchiveBytes", "maxArchiveBytes", `1073741824`},
+		{"PreallocateMaterializedArchive", "preallocateMaterializedArchive", `true`},
+		{"allowInsecureHttp", "allowInsecureHttp", `true`},
+		{"parallelZstdWorkers", "parallelZstdWorkers", `4`},
+	}
+	want := Config{
+		Endpoint: "https://checkpoints.example", Bucket: "private-checkpoints",
+		Region: "test-region", Prefix: "node/checkpoints",
+		CredentialsFile: "/private/operator.json", CAFile: "/private/checkpoint-ca.pem",
+		Addresses: []string{"192.0.2.15", "2001:db8::15"}, MaxArchiveBytes: 1 << 30,
+		PreallocateMaterializedArchive: true, AllowInsecureHTTP: true, ParallelZstdWorkers: 4,
+	}
+	for _, style := range []string{"pascal", "camel", "mixed"} {
+		t.Run(style, func(t *testing.T) {
+			var pairs []string
+			for i, field := range fields {
+				key := field.pascal
+				if style == "camel" || style == "mixed" && i%2 == 1 {
+					key = field.camel
+				}
+				pairs = append(pairs, strconv.Quote(key)+":"+field.value)
+			}
+			body := "{" + strings.Join(pairs, ",") + "}"
+			var cfg Config
+			if err := json.Unmarshal([]byte(body), &cfg); err != nil || !reflect.DeepEqual(cfg, want) {
+				t.Fatalf("direct config = %+v, err = %v", cfg, err)
+			}
+			var nested struct {
+				CheckpointStore *Config `json:"checkpointStore"`
+			}
+			d := json.NewDecoder(strings.NewReader(`{"checkpointStore":` + body + `}`))
+			d.DisallowUnknownFields()
+			if err := d.Decode(&nested); err != nil || nested.CheckpointStore == nil || !reflect.DeepEqual(*nested.CheckpointStore, want) {
+				t.Fatalf("nested config = %+v, err = %v", nested.CheckpointStore, err)
+			}
+		})
+	}
+
+	data, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacy map[string]json.RawMessage
+	if err := json.Unmarshal(data, &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if len(legacy) != len(fields) {
+		t.Fatalf("legacy JSON fields changed: %s", data)
+	}
+	for _, field := range fields {
+		if value := string(legacy[field.pascal]); value != field.value {
+			t.Errorf("legacy key %s = %s, want %s", field.pascal, value, field.value)
+		}
+		duplicate := func(first, second string) {
+			t.Helper()
+			body := fmt.Sprintf("{%q:%s,%q:%s}", first, field.value, second, field.value)
+			var cfg Config
+			if err := json.Unmarshal([]byte(body), &cfg); err == nil {
+				t.Errorf("accepted duplicate logical field: %s", body)
+			}
+		}
+		duplicate(field.pascal, field.pascal)
+		if field.pascal != field.camel {
+			duplicate(field.camel, field.camel)
+			duplicate(field.pascal, field.camel)
+			duplicate(field.camel, field.pascal)
+		}
+	}
+
+	cfg := Config{MaxArchiveBytes: 4096, Addresses: []string{"192.0.2.15"}}
+	if err := json.Unmarshal([]byte(`{"bucket":"private-checkpoints","addresses":null}`), &cfg); err != nil ||
+		cfg.Bucket != want.Bucket || cfg.MaxArchiveBytes != 4096 || cfg.Addresses != nil {
+		t.Fatalf("decoding did not preserve defaults or clear nullable addresses: %+v, %v", cfg, err)
+	}
+}
+
+func TestCheckpointStoreConfigJSONRejectsInvalidFields(t *testing.T) {
+	for _, test := range []struct{ name, data string }{
+		{"unknown", `{"unexpected":true}`},
+		{"unlisted case", `{"ENDPOINT":"https://checkpoints.example"}`},
+		{"unlisted acronym case", `{"cAFile":"/private/checkpoint-ca.pem"}`},
+		{"unlisted tagged case", `{"AllowInsecureHTTP":true}`},
+		{"escaped duplicate", `{"bucket":"one","\u0062ucket":"two"}`},
+		{"null scalar", `{"preallocateMaterializedArchive":null}`},
+		{"wrong scalar", `{"region":false}`},
+		{"wrong boolean", `{"allowInsecureHttp":"true"}`},
+		{"wrong array", `{"addresses":"192.0.2.15"}`},
+		{"wrong address element", `{"addresses":[17]}`},
+		{"null address element", `{"addresses":[null]}`},
+		{"integer overflow", `{"maxArchiveBytes":9223372036854775808}`},
+		{"worker integer overflow", `{"parallelZstdWorkers":9223372036854775808}`},
+		{"fractional integer", `{"maxArchiveBytes":1.5}`},
+		{"wrong object type", `[]`},
+		{"invalid syntax", `{"bucket":}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var direct Config
+			if err := json.Unmarshal([]byte(test.data), &direct); err == nil {
+				t.Fatalf("direct decoding accepted %s", test.data)
+			}
+			var nested struct {
+				CheckpointStore *Config `json:"checkpointStore"`
+			}
+			d := json.NewDecoder(strings.NewReader(`{"checkpointStore":` + test.data + `}`))
+			d.DisallowUnknownFields()
+			if err := d.Decode(&nested); err == nil {
+				t.Fatalf("strict nested decoding accepted %s", test.data)
+			}
+		})
+	}
+}
+
 func TestStrictTLSAndConfiguration(t *testing.T) {
 	f := newS3Fixture(t)
 	for _, mutate := range []func(*Config){func(c *Config) { c.Endpoint = strings.Replace(c.Endpoint, "https:", "http:", 1) }, func(c *Config) { c.Endpoint += "/foreign" }, func(c *Config) { c.Prefix = "../escape" }, func(c *Config) { c.Addresses = []string{"host.invalid"} }, func(c *Config) { c.MaxArchiveBytes = 0 }} {

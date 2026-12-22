@@ -596,7 +596,7 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 		return err
 	}
 	s := state{ID: id, Index: n, Policy: &input.Policy, Restore: input.Restore, HostStoragePorts: locals, CredentialBrokerPorts: brokerPorts,
-		PublishedTCP: published, PublishedTCPRanges: input.PublishedTCPRanges,
+		PublishedTCP: published, PublishedTCPRanges: input.PublishedTCPRanges, EgressAudit: new(h.config.AuditSettings()),
 		Receipt: firecracker.NetworkReceipt{Version: 1, Birth: rand.Text(), BootID: h.bootID, PolicyDigest: input.Policy.Digest, CompilerVersion: plan.CompilerVersion, PlanDigest: plan.Digest, Generation: 1}}
 	if useWarm {
 		s.Receipt.NamespaceDevice, s.Receipt.NamespaceInode = warm.nsDev, warm.nsIno
@@ -713,7 +713,7 @@ func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, o
 		return err
 	}
 	nextGen := s.Receipt.Generation + 1
-	plan, err := compileNetworkForGen(h.config, n, input, inventory, input.PublishedTCP, nextGen)
+	plan, err := compileNetworkForGen(s.withInstalledAudit(h.config), n, input, inventory, input.PublishedTCP, nextGen)
 	if err != nil {
 		return err
 	}

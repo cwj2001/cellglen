@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -493,7 +494,7 @@ func TestUnknownDiskAndCacheCustodySurvivesRestartAndBlocksOvercommit(t *testing
 		t.Fatal("disk-enrolled pool reopened without disk config")
 	}
 
-	// Reopening with explicit disk pool shrink must fail closed.
+	// Retained sandbox custody must prevent an explicit disk pool shrink.
 	shrunk := cloneDiskQuotaConfig(diskCfg)
 	shrunk.PoolBytes = 512 << 20
 	shrunk.MaxSandboxDiskBytes = 512 << 20
@@ -553,6 +554,210 @@ func TestUnknownDiskAndCacheCustodySurvivesRestartAndBlocksOvercommit(t *testing
 	}
 	if err = next.Finish(false, false); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDiskQuotaShrinkRetainsAllCacheReservations(t *testing.T) {
+	const cacheBytes, cacheInodes = 512 << 20, 32
+	for _, tc := range []struct {
+		name              string
+		byteGap, inodeGap int64
+	}{
+		{name: "exact fit"},
+		{name: "one byte short", byteGap: 1},
+		{name: "one inode short", inodeGap: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, state := t.TempDir(), filepath.Join(t.TempDir(), "state")
+			original := testDiskConfig(root)
+			first, _ := openDiskNumeric(t, state, original, testDiskFrame(), Guaranteed)
+			id := first.Identity()
+			if _, err := first.db.Exec(`INSERT INTO disk_cache
+				(key,kind,owner,bytes,inodes,allocated_bytes,allocated_inodes,phase) VALUES
+				('a','template',?,134217728,8,134217728,8,'committed'),
+				('b','snapshot',?,134217728,8,0,0,'unknown'),
+				('c','staging',?,134217728,8,0,0,'reserving'),
+				('d','snapshot',?,134217728,8,0,0,'removing')`, root, root, root, root); err != nil {
+				t.Fatal(err)
+			}
+			if err := first.Close(); err != nil {
+				t.Fatal(err)
+			}
+			smaller := *original
+			smaller.PoolBytes, smaller.InodePool = 2<<30, 128
+			smaller.CacheBudgetBytes, smaller.CacheBudgetInodes = cacheBytes-tc.byteGap, cacheInodes-tc.inodeGap
+			var n *NodeResources
+			var want DiskQuotaConfig
+			if tc.byteGap == 0 && tc.inodeGap == 0 {
+				frame := testDiskFrame()
+				frame.totalBytes, frame.availBytes = 4608<<20, 4<<30
+				frame.totalInodes, frame.freeInodes = 360, 336
+				frame.stateTotalBytes, frame.stateAvailBytes = frame.totalBytes, frame.availBytes
+				frame.stateTotalInodes, frame.stateFreeInodes = frame.totalInodes, frame.freeInodes
+				n, _ = openDiskNumeric(t, state, &smaller, frame, Guaranteed)
+				want = smaller
+				if _, err := n.ReserveCache(t.Context(), "extra", DiskCacheSnapshot, root, 1, 1); !errors.Is(err, ErrResourceUnavailable) {
+					t.Fatalf("retained reservations failed to consume the smaller budgets: %v", err)
+				}
+				if err := n.Close(); err != nil {
+					t.Fatal(err)
+				}
+				// The smaller policy is durable, so a subsequent physical
+				// drop below it still permits reopening to settle custody.
+				frame.totalBytes--
+				n, _ = openDiskNumeric(t, state, &smaller, frame, Guaranteed)
+			} else {
+				cfg := NodeResourceConfig{StateDir: state, MemoryPoolBytes: 8 << 30, Disk: &smaller}
+				bad, err := openNodeResources(cfg, newDiskNumericReader(testDiskFrame()), time.Hour)
+				if err == nil {
+					bad.Close()
+					t.Fatal("shrink discarded cache promises to fit smaller budgets")
+				}
+				if !strings.Contains(err.Error(), "retaining all cache reservations") {
+					t.Fatalf("unsafe cache shrink failed for the wrong reason: %v", err)
+				}
+				n, _ = openDiskNumeric(t, state, original, testDiskFrame(), Guaranteed)
+				want = *original
+			}
+			s := n.Status()
+			if n.Identity() != id || s.DiskPoolBytes != want.PoolBytes || s.DiskInodePool != want.InodePool ||
+				s.CacheBudgetBytes != want.CacheBudgetBytes || s.CacheBudgetInodes != want.CacheBudgetInodes ||
+				s.CommittedCacheBytes != cacheBytes || s.CommittedCacheInodes != cacheInodes {
+				t.Fatalf("pool identity, ceilings, or cache commitments changed unexpectedly: %+v", s)
+			}
+			keys, err := n.ListCacheKeys(root, "")
+			slices.Sort(keys)
+			if err != nil || !slices.Equal(keys, []string{"a", "b", "c", "d"}) {
+				t.Fatalf("cache custody changed: keys=%v err=%v", keys, err)
+			}
+		})
+	}
+}
+
+func TestDiskQuotaReopenPolicyRejectsUnsafeShrink(t *testing.T) {
+	for _, tc := range []struct {
+		name, custody, wantError string
+		replaceRoot              bool
+		change                   func(*DiskQuotaConfig, *diskFrame)
+	}{
+		{
+			name: "bytes with resident only", custody: "resident", wantError: "requires draining",
+			change: func(p *DiskQuotaConfig, _ *diskFrame) { p.PoolBytes-- },
+		},
+		{
+			name: "inodes with orphan disk reservation", custody: "disk orphan", wantError: "requires draining",
+			change: func(p *DiskQuotaConfig, _ *diskFrame) { p.InodePool-- },
+		},
+		{
+			name: "cache bytes with orphan runtime CPU intent", custody: "runtime CPU orphan", wantError: "requires draining",
+			change: func(p *DiskQuotaConfig, _ *diskFrame) { p.CacheBudgetBytes-- },
+		},
+		{
+			name: "cache inodes with resident only", custody: "resident", wantError: "requires draining",
+			change: func(p *DiskQuotaConfig, _ *diskFrame) { p.CacheBudgetInodes-- },
+		},
+		{
+			name: "per-sandbox limit with orphan disk reservation", custody: "disk orphan", wantError: "changing per-sandbox disk/inode limits",
+			change: func(p *DiskQuotaConfig, _ *diskFrame) { p.PerSandboxHostInodes-- },
+		},
+		{
+			name: "byte frame too small", custody: "drained", wantError: "backing filesystem total minus",
+			change: func(p *DiskQuotaConfig, df *diskFrame) {
+				p.PoolBytes = 2 << 30
+				df.totalBytes = 6<<30 - 1
+			},
+		},
+		{
+			name: "inode frame too small", custody: "drained", wantError: "backing filesystem total inodes",
+			change: func(p *DiskQuotaConfig, df *diskFrame) {
+				p.InodePool = 128
+				df.totalInodes = 391
+			},
+		},
+		{
+			name: "state frame too small", custody: "drained", wantError: "stateDir filesystem total capacity",
+			change: func(p *DiskQuotaConfig, df *diskFrame) {
+				p.PoolBytes--
+				df.sameFS, df.stateTotalBytes = false, 1<<30-1
+			},
+		},
+		{
+			name: "changed root path", custody: "drained", wantError: "root path differs",
+			change: func(p *DiskQuotaConfig, _ *diskFrame) {
+				p.PoolBytes--
+				p.Root = filepath.Dir(p.Root)
+			},
+		},
+		{
+			name: "replaced backing root", custody: "drained", wantError: "mount identity changed", replaceRoot: true,
+			change: func(p *DiskQuotaConfig, _ *diskFrame) { p.PoolBytes-- },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, state := t.TempDir(), filepath.Join(t.TempDir(), "state")
+			original := testDiskConfig(root)
+			n, _ := openDiskNumeric(t, state, original, testDiskFrame(), Guaranteed)
+			seedPolicyChangeCustody(t, n, tc.custody)
+			if err := n.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if tc.replaceRoot {
+				if err := os.Rename(root, root+"-original"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(root, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			next, frame := *original, testDiskFrame()
+			tc.change(&next, &frame)
+			cfg := NodeResourceConfig{StateDir: state, MemoryPoolBytes: 8 << 30, Disk: &next}
+			bad, err := openNodeResources(cfg, newDiskNumericReader(frame), time.Hour)
+			if err == nil {
+				bad.Close()
+				t.Fatal("unsafe disk policy change was accepted")
+			}
+			if !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("unsafe disk policy change failed for the wrong reason: %v", err)
+			}
+			db, err := OpenSQLiteWALReader(url.URL{Scheme: "file", Path: filepath.Join(state, "resources.sqlite")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			var stored DiskQuotaConfig
+			err = db.QueryRow(`SELECT pool_bytes,inode_pool,cache_budget_bytes,cache_budget_inodes FROM disk_policy WHERE id=1`).
+				Scan(&stored.PoolBytes, &stored.InodePool, &stored.CacheBudgetBytes, &stored.CacheBudgetInodes)
+			if err != nil || stored.PoolBytes != original.PoolBytes || stored.InodePool != original.InodePool ||
+				stored.CacheBudgetBytes != original.CacheBudgetBytes || stored.CacheBudgetInodes != original.CacheBudgetInodes {
+				t.Fatalf("rejected shrink changed persisted disk policy: %+v, %v", stored, err)
+			}
+		})
+	}
+}
+
+func TestDiskQuotaExpansionStillWorksWithRetainedSandbox(t *testing.T) {
+	root, state := t.TempDir(), filepath.Join(t.TempDir(), "state")
+	original := testDiskConfig(root)
+	first, _ := openDiskNumeric(t, state, original, testDiskFrame(), Guaranteed)
+	c, err := first.AcquireWithDisk(t.Context(), "retained", root, 500, 256<<20, 1<<30, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Finish(true, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	expanded := *original
+	expanded.PoolBytes, expanded.InodePool = 5<<30, 512
+	expanded.CacheBudgetBytes, expanded.CacheBudgetInodes = 3<<30, 128
+	reopened, _ := openDiskNumeric(t, state, &expanded, testDiskFrame(), Guaranteed)
+	s := reopened.Status()
+	if reopened.Identity() != first.Identity() || s.CommittedDiskBytes != 1<<30 || s.CommittedDiskInodes != 64 ||
+		s.DiskPoolBytes != 5<<30 || s.DiskInodePool != 512 || s.CacheBudgetBytes != 3<<30 || s.CacheBudgetInodes != 128 {
+		t.Fatalf("expansion changed identity or custody, or failed to increase ceilings: %+v", s)
 	}
 }
 

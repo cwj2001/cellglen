@@ -19,6 +19,7 @@ import (
 	"unsafe"
 
 	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/helperpolicy"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
 )
@@ -34,6 +35,7 @@ var identifier = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
 // existing test fixtures constructing literal &authority{...} keep working.
 type authority struct {
 	config                                          firecracker.JailConfig
+	legacyAudit                                     *firecracker.EgressAuditConfig
 	home, state, slots, vms, cgroup, binary, kernel *os.File
 	gid                                             int
 	bootID                                          string
@@ -224,6 +226,9 @@ func openAuthorityMode(requireSudoEnv bool, reaper *pidfdReaper) (_ *authority, 
 		return nil, err
 	}
 	if err = rootFile(h.state, true); err != nil {
+		return nil, err
+	}
+	if h.legacyAudit, err = helperpolicy.LegacyAudit(c.StateDir); err != nil {
 		return nil, err
 	}
 	var stateFS unix.Statfs_t
@@ -430,12 +435,22 @@ type state struct {
 	PublishedTCP            []uint16                       `json:"publishedTCP,omitempty"`
 	PublishedTCPRanges      []egress.PortRange             `json:"publishedTCPRanges,omitempty"`
 	Audit                   firecracker.RunIdentity        `json:"audit"`
+	EgressAudit             *firecracker.EgressAuditConfig `json:"egressAudit,omitempty"`
 	SpawnConfiguration      firecracker.SpawnConfiguration `json:"spawnConfiguration"`
 	SnapshotID              string                         `json:"snapshotID,omitempty"`
 	UFFD                    bool                           `json:"uffd,omitempty"`
 	Pager                   firecracker.RunIdentity        `json:"pager,omitzero"`
 	ExecutionStarted        bool                           `json:"executionStarted,omitempty"`
 	DomainLeases            *domainLeaseJournal            `json:"domainLeases,omitempty"`
+}
+
+// The NFLOG group and rate are part of the installed plan digest. Tuning
+// defaults must not orphan a live reader or invalidate its receipt.
+func (s state) withInstalledAudit(c firecracker.JailConfig) firecracker.JailConfig {
+	if s.EgressAudit != nil {
+		c.EgressAudit = s.EgressAudit
+	}
+	return c
 }
 
 func stateName(n int) string { return strconv.Itoa(n) + ".json" }
@@ -473,6 +488,9 @@ func (h *authority) loadSlot(n int, stamp *slotFileStamp) (state, error) {
 		*stamp = slotStamp(st)
 	}
 	err = json.NewDecoder(f).Decode(&s)
+	if s.Policy != nil && s.EgressAudit == nil {
+		s.EgressAudit = h.legacyAudit
+	}
 	if err == nil && (!identifier.MatchString(s.ID) || s.Index != n || s.UFFD && !firecracker.ValidSnapshotID(s.SnapshotID)) {
 		err = errors.New("invalid slot record")
 	}

@@ -80,31 +80,118 @@ func TestStartupMemoryForecastUnknownOvercommitReopensAndSettles(t *testing.T) {
 	}
 }
 
-func TestResourcePoolRejectsExplicitShrinkWithoutCommitments(t *testing.T) {
-	cfg := NodeResourceConfig{StateDir: filepath.Join(t.TempDir(), "node"), MemoryPoolBytes: 128 << 20}
-	n, err := openNodeResources(cfg, numericReader(), time.Hour)
-	if err != nil {
+func seedPolicyChangeCustody(t *testing.T, n *NodeResources, custody string) {
+	t.Helper()
+	var statement string
+	switch custody {
+	case "drained":
+		return
+	case "resident":
+		statement = `INSERT INTO resident(sid,bytes,charged,phase,owner) VALUES('held',67108864,0,'resident','/owned/home')`
+	case "disk orphan":
+		statement = "CREATE TABLE IF NOT EXISTS " + diskResidentDefinition + `;
+			PRAGMA foreign_keys=OFF;
+			INSERT INTO disk_resident(sid,owner,disk_bytes,disk_inodes,phase)
+			VALUES('orphan','/owned/home',1048576,16,'unknown');
+			PRAGMA foreign_keys=ON`
+	case "runtime CPU orphan":
+		statement = "CREATE TABLE IF NOT EXISTS " + runtimeCPUResourceRunDefinition + `;
+			PRAGMA foreign_keys=OFF;
+			INSERT INTO runtime_cpu_run VALUES('orphan','/owned/home','op','{}','intent');
+			PRAGMA foreign_keys=ON`
+	default:
+		t.Fatalf("unknown custody fixture %q", custody)
+	}
+	if _, err := n.db.Exec(statement); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.Close(); err != nil {
-		t.Fatal(err)
-	}
-	cfg.MemoryPoolBytes = 64 << 20
-	smaller, err := openNodeResources(cfg, numericReader(), time.Hour)
-	if smaller != nil {
-		smaller.Close()
-	}
-	if err == nil || !strings.Contains(err.Error(), "persisted pool") {
-		t.Fatalf("explicit shrink below persisted pool was accepted: %v", err)
-	}
-	cfg.MemoryPoolBytes = 0
-	reopened, err := openNodeResources(cfg, numericReader(), time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reopened.Close()
-	if reopened.Status().MemoryPoolBytes != 128<<20 {
-		t.Fatal("rejected shrink changed persisted pool")
+}
+
+func TestResourcePoolReopenWithExplicitMemoryChange(t *testing.T) {
+	const oldPool = 128 << 20
+	for _, tc := range []struct {
+		name, custody string
+		target, total int64
+		wantError     string
+	}{
+		{name: "drained shrink fits reduced frame", custody: "drained", target: 64 << 20, total: systemReserveBytes + 64<<20},
+		{name: "shrink exceeds frame", custody: "drained", target: 64 << 20, total: systemReserveBytes + 64<<20 - 1, wantError: "current total memory limit"},
+		{name: "expansion exceeds frame", custody: "drained", target: 192 << 20, total: systemReserveBytes + 192<<20 - 1, wantError: "current total memory limit"},
+		{name: "uncharged resident blocks shrink", custody: "resident", target: 64 << 20, wantError: "explicit drain"},
+		{name: "orphaned disk reservation blocks shrink", custody: "disk orphan", target: 64 << 20, wantError: "explicit drain"},
+		{name: "orphaned runtime CPU intent blocks shrink", custody: "runtime CPU orphan", target: 64 << 20, wantError: "explicit drain"},
+		{name: "occupied expansion still works", custody: "resident", target: 192 << 20, total: systemReserveBytes + 192<<20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := NodeResourceConfig{
+				StateDir: filepath.Join(t.TempDir(), "node"), MemoryPoolBytes: oldPool, MemoryPolicy: MeasuredHeadroom,
+			}
+			if tc.custody == "disk orphan" {
+				cfg.Disk = testDiskConfig(t.TempDir())
+			}
+			open := func(cfg NodeResourceConfig, total int64) (*NodeResources, error) {
+				r := newDiskNumericReader(testDiskFrame())
+				if total != 0 {
+					r.total, r.available = total, min(r.available, total)
+				}
+				return openNodeResources(cfg, r, time.Hour)
+			}
+			first, err := open(cfg, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { first.Close() })
+			id := first.Identity()
+			seedPolicyChangeCustody(t, first, tc.custody)
+			if err := first.Close(); err != nil {
+				t.Fatal(err)
+			}
+			cfg.MemoryPoolBytes = tc.target
+			changed, err := open(cfg, tc.total)
+			wantPool := int64(oldPool)
+			if tc.wantError != "" {
+				if err == nil {
+					changed.Close()
+					t.Fatal("unsafe memory pool change was accepted")
+				}
+				if !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("memory pool change failed for the wrong reason: %v", err)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantPool = tc.target
+				if changed.Identity() != id || changed.Status().MemoryPoolBytes != wantPool {
+					t.Fatalf("reopened with wrong pool or identity: %+v", changed.Status())
+				}
+				if err := changed.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg.MemoryPoolBytes = 0
+			reopened, err := open(cfg, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			status := reopened.Status()
+			if status.MemoryPoolBytes != wantPool || reopened.Identity() != id {
+				t.Fatalf("memory pool or identity changed on restart: %+v", status)
+			}
+			if tc.custody == "resident" && (status.TrackedResidents != 1 || status.CommittedMemoryBytes != 0) {
+				t.Fatalf("uncharged resident custody lost: %+v", status)
+			}
+			if tc.custody == "disk orphan" && (status.CommittedDiskBytes != 1<<20 || status.CommittedDiskInodes != 16) {
+				t.Fatalf("orphan disk custody lost: %+v", status)
+			}
+			if tc.custody == "runtime CPU orphan" {
+				var state string
+				if err := reopened.db.QueryRow("SELECT state FROM runtime_cpu_run WHERE sid='orphan'").Scan(&state); err != nil || state != "intent" {
+					t.Fatalf("orphan runtime CPU custody lost: state=%q err=%v", state, err)
+				}
+			}
+		})
 	}
 }
 

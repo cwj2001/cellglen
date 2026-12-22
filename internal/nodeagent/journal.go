@@ -38,8 +38,8 @@ type journal struct {
 	createdOutcomes string
 	lock            *os.File
 	incarnation     string
-	// openJournal runs before the engine capability is known. A port-only
-	// mismatch must be settled by loadAuthority before admitting any work.
+	// Defer the entire update if it includes ports: openJournal runs before
+	// the direct-peer capability is known.
 	pendingPortCustody string
 	// Allows a journal-driver fault to report a lost commit acknowledgement.
 	// Production uses sql.Tx.Commit directly.
@@ -209,12 +209,54 @@ func (j *journal) invalidateObservationAuthLocked() {
 	j.obsAuth = catalogCache[cachedObservationAuth]{}
 }
 
-// Journal custody binds the node's configured execution profile.
+// Keep the full accepted declaration for CreateResult's live tamper check.
+// Only openJournal may distinguish operator tuning from a new identity.
 type journalCustody struct {
 	ID, Cluster, Pool, Template, Controller string
 	Worker                                  worker.Config
 	PortMin, PortMax                        int
-	HTTPPorts                               []int `json:",omitempty"`
+	HTTPPorts                               []int  `json:",omitempty"`
+	CgroupRoot                              string `json:",omitempty"`
+}
+
+// Compare by exclusion: future execution settings stay pinned by default.
+// A catalog addition needs no binding scan. A changed or removed entry must
+// be unused by both live instances and retained snapshot forks.
+func (old journalCustody) compatible(db *sql.DB, next journalCustody) bool {
+	templates := old.Worker.Templates
+	old.Worker.Templates = next.Worker.Templates
+	old.Worker.OperationTimeoutSeconds = next.Worker.OperationTimeoutSeconds
+	old.Worker.Balloon = next.Worker.Balloon
+	old.Worker.SharedFS = next.Worker.SharedFS
+	old.Worker.MemBackend = next.Worker.MemBackend
+	old.PortMin, old.PortMax, old.HTTPPorts = next.PortMin, next.PortMax, next.HTTPPorts
+	if !reflect.DeepEqual(old, next) {
+		return false
+	}
+	var changed []string
+	for _, spec := range templates {
+		if !slices.Contains(next.Worker.Templates, spec) {
+			changed = append(changed, spec.ID)
+		}
+	}
+	if len(changed) == 0 {
+		return true
+	}
+	// Match templateRemovalRefusalLocked, checking all changes in one pass.
+	ids, err := json.Marshal(changed)
+	if err != nil {
+		return false
+	}
+	var inUse bool
+	err = db.QueryRow(`WITH dependencies AS (
+ 		SELECT CASE b.kind
+ 			WHEN 'instance' THEN json_extract(CAST(b.payload AS TEXT),'$.templateId')
+ 			WHEN 'snapshot' THEN json_extract(CAST(f.payload AS TEXT),'$.source.templateId')
+ 		END AS template FROM bindings b LEFT JOIN forks f ON f.id=b.id
+ 		WHERE b.phase NOT IN ('removed','cancelled')
+ 	) SELECT EXISTS(SELECT 1 FROM dependencies
+ 		WHERE template IS NULL OR template='' OR template IN (SELECT value FROM json_each(?)))`, string(ids)).Scan(&inUse)
+	return err == nil && !inUse
 }
 
 func randomID() string {
@@ -299,7 +341,10 @@ func openJournal(c Config, pool string) (*journal, error) {
 	}
 
 	custody := journalCustodyFor(c, pool)
-	encodedIdentity, _ := json.Marshal(custody)
+	encodedIdentity, e := json.Marshal(custody)
+	if e != nil {
+		return abort()
+	}
 	identity := string(encodedIdentity)
 	var inc, stored string
 	e = db.QueryRow("SELECT incarnation,config FROM identity WHERE id=1").Scan(&inc, &stored)
@@ -308,7 +353,9 @@ func openJournal(c Config, pool string) (*journal, error) {
 		if e != nil || inc == "" {
 			return abort()
 		}
-		var previous journalCustody
+		// v0.7.0 held the cgroup path only in the pool's runtimeCPU receipt.
+		// Its already-verified root becomes an explicit pin on first reopen.
+		previous := journalCustody{CgroupRoot: custody.CgroupRoot}
 		decoder := json.NewDecoder(strings.NewReader(stored))
 		decoder.DisallowUnknownFields()
 		if decoder.Decode(&previous) != nil {
@@ -318,13 +365,12 @@ func openJournal(c Config, pool string) (*journal, error) {
 		if decoder.Decode(&trailing) != io.EOF {
 			return abort()
 		}
-		if !slices.Equal(previous.HTTPPorts, custody.HTTPPorts) {
-			j.pendingPortCustody = stored
-			previous.HTTPPorts = custody.HTTPPorts
-			identity = stored // Do not rewrite a host-pool node's pin.
-		}
-		if !reflect.DeepEqual(previous, custody) {
+		if !previous.compatible(db, custody) {
 			return abort()
+		}
+		if previous.PortMin != custody.PortMin || previous.PortMax != custody.PortMax || !slices.Equal(previous.HTTPPorts, custody.HTTPPorts) {
+			j.pendingPortCustody = stored
+			identity = stored // Do not rewrite a host-pool node's pin.
 		}
 	}
 	// Validate full owner and declaration custody before adding read indexes.
@@ -341,10 +387,9 @@ func openJournal(c Config, pool string) (*journal, error) {
 		}
 		stored = identity
 	}
-	if stored != string(identity) {
-		// Remove only obsolete delivery metadata from a matching existing
-		// record; never initialize a new incarnation or drop live bindings.
-		result, err := db.Exec("UPDATE identity SET config=? WHERE id=1 AND incarnation=? AND config=?", string(identity), inc, stored)
+	if stored != identity {
+		// Publish the full new declaration without rotating execution ownership.
+		result, err := db.Exec("UPDATE identity SET config=? WHERE id=1 AND incarnation=? AND config=?", identity, inc, stored)
 		if err != nil {
 			return abort()
 		}
@@ -404,6 +449,11 @@ func (j *journal) close() error {
 // Keep the last accepted static declaration in the identity for old journals
 // and CreateResult's tamper check. Only a direct engine may replace this pin.
 func (a *Agent) settlePortCustody() error {
+	// This is the first authority check with the matched engine, before
+	// replaying queued work on either a standalone or embedded node.
+	if fc, ok := a.engine.(*worker.Firecracker); ok {
+		fc.ConfigureMemBackend()
+	}
 	j := a.journal
 	if j.pendingPortCustody == "" {
 		return nil
@@ -415,7 +465,10 @@ func (a *Agent) settlePortCustody() error {
 	if err != nil {
 		return err
 	}
-	result, err := j.db.Exec("UPDATE identity SET config=? WHERE id=1 AND incarnation=? AND config=?", string(next), j.incarnation, j.pendingPortCustody)
+	// Upgraded direct-peer nodes may still own legacy host allocations.
+	result, err := j.db.Exec(`UPDATE identity SET config=? WHERE id=1 AND incarnation=? AND config=?
+ 		AND NOT EXISTS(SELECT 1 FROM binding_ports WHERE host_port NOT BETWEEN ? AND ?)`,
+		string(next), j.incarnation, j.pendingPortCustody, a.cfg.PortMin, a.cfg.PortMax)
 	if err != nil {
 		return err
 	}
@@ -431,7 +484,11 @@ func journalCustodyFor(c Config, pool string) journalCustody {
 	execution.Templates = worker.NormalizeTemplates(c.Worker.Templates)
 	apps := append([]int(nil), c.HTTPPorts...)
 	slices.Sort(apps)
-	return journalCustody{ID: c.ID, Cluster: c.ClusterID, Pool: pool, Template: c.TemplateID, Controller: c.ControllerIdentity, Worker: execution, PortMin: c.PortMin, PortMax: c.PortMax, HTTPPorts: apps}
+	var root string
+	if cpu := c.NodeResources.RuntimeCPU; cpu != nil {
+		root = cpu.Root
+	}
+	return journalCustody{ID: c.ID, Cluster: c.ClusterID, Pool: pool, Template: c.TemplateID, Controller: c.ControllerIdentity, Worker: execution, PortMin: c.PortMin, PortMax: c.PortMax, HTTPPorts: apps, CgroupRoot: root}
 }
 
 func digest(c command) string {

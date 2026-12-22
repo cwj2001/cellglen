@@ -10,10 +10,10 @@ import (
 // excluding the export root. The lock covers stat, limit check, syscall and
 // accounting as one transaction across every session, not network I/O.
 type QuotaTracker struct {
-	mu                      sync.Mutex
-	bytes, inodes           int64
-	maxBytes, maxInodes     int64
-	openFiles, maxOpenFiles int
+	mu                  sync.Mutex
+	bytes, inodes       int64
+	maxBytes, maxInodes int64
+	openFiles           int
 	// An unlinked file still consumes storage until its last handle closes.
 	open map[uint64]int
 }
@@ -25,14 +25,12 @@ func (q *QuotaTracker) check(bytes, inodes int64) error {
 	return nil
 }
 
-func (q *QuotaTracker) scanEntry(size int64, readOnly bool) error {
+func (q *QuotaTracker) scanEntry(size int64) error {
 	if size < 0 || size > math.MaxInt64-q.bytes || q.inodes >= maxExportInodes {
 		return syscall.EOVERFLOW
 	}
-	if !readOnly {
-		if err := q.check(size, 1); err != nil {
-			return err
-		}
+	if err := q.check(size, 1); err != nil {
+		return err
 	}
 	q.bytes += size
 	q.inodes++

@@ -316,9 +316,10 @@ func TestRunDomainDNSQueryRefusesUnselectedNameAndProtectedIPWithoutLease(t *tes
 		t.Fatalf("unselected name hit upstream=%d or saved=%d", h.upstreamHit.Load(), h.saveCount.Load())
 	}
 
-	// 2. Protected destination (metadata 169.254.169.254 and operator-protected 198.18.1.2) -> REFUSED without kernel install.
-	for _, badIP := range [][4]byte{{169, 254, 169, 254}, {198, 18, 1, 2}, {203, 0, 113, 10}} {
+	// Static, operator and live control protections must all apply to old slots.
+	for _, badIP := range [][4]byte{{169, 254, 169, 254}, {198, 18, 1, 2}, {203, 0, 113, 10}, {198, 51, 100, 254}} {
 		h2 := newQueryTestHarness(t)
+		h2.cfg.ControlCIDRs = []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}
 		ip := badIP
 		h2.onUpstream = func(query []byte) ([]byte, error) {
 			return makeUpstreamAReply(query, ip, 60), nil

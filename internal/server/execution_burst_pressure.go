@@ -21,6 +21,24 @@ type BurstPressureConfig struct {
 	IdleEvictAfter time.Duration `json:"idleEvictAfter,omitempty"`
 }
 
+// UnmarshalJSON accepts duration strings as well as legacy nanosecond integers.
+func (c *BurstPressureConfig) UnmarshalJSON(data []byte) error {
+	next := *c
+	if err := decodeConfigJSONFields(data, map[string]any{
+		"softInFlight":   &next.SoftInFlight,
+		"hardInFlight":   &next.HardInFlight,
+		"maxPenaltyBps":  &next.MaxPenaltyBps,
+		"rateHalfLife":   &next.RateHalfLife,
+		"softRatePerSec": &next.SoftRatePerSec,
+		"hardRatePerSec": &next.HardRatePerSec,
+		"idleEvictAfter": &next.IdleEvictAfter,
+	}); err != nil {
+		return err
+	}
+	*c = next
+	return nil
+}
+
 func DefaultBurstPressureConfig() BurstPressureConfig {
 	return BurstPressureConfig{
 		SoftInFlight:   4,
