@@ -27,12 +27,12 @@
 
 ## Why CellGlen
 
-CellGlen is a **lightweight, low-ops, fast, and security-first** microVM sandbox runtime for AI coding agents and reinforcement learning—built to run directly on your Linux `/dev/kvm` hosts without Kubernetes or cloud lock-in.
+Running untrusted AI-generated code at scale forces an awkward choice: shared-kernel containers, heavy Kubernetes VM stacks, or sending code and compute budgets to a hosted cloud. CellGlen takes a different architectural path on your own Linux `/dev/kvm` hardware:
 
-- **Lightweight:** A lean Go control plane and minimal C jailer—no containerd, sidecars, or orchestration daemons competing for host memory. Built for high microVM density, on-demand paging, and automatic hibernation so idle workspaces stay inexpensive.
-- **Low-ops:** Zero Kubernetes, zero etcd, and **zero live VM rows in PostgreSQL**. Start on one host with embedded SQLite (`cellglen up`), or scale to an active-active cluster where execution nodes own live state locally—keeping existing sandboxes and standalone data gateways serving through controller or database outages.
-- **Fast & agent-native:** Engineered for tight agent and RL loops: sub-second template starts, in-place [rewind and parallel checkpoint branching](docs/guides/checkpoints.md), [live workspace volumes](docs/reference/api.md#live-workspace-volumes) without restarting a prepared VM, durable async burst queuing, and official [E2B SDK](docs/reference/compatibility.md) (`2.55.0`) compatibility.
-- **Secure by default:** Every sandbox boots its own Linux kernel inside a jailed Firecracker microVM with cgroup v2 resource limits, [default-deny `nftables` egress](docs/guides/egress.md), and [host-side HTTPS credential brokering](docs/guides/credentials.md) so raw API keys stay out of guest config—or omit the guest NIC entirely over `virtio-vsock`.
+- **Isolation that doesn't trust the guest:** Every sandbox boots its own Linux kernel inside a jailed Firecracker microVM with cgroup v2 resource limits. Outbound traffic is denied by default in host-kernel `nftables`, [host-side HTTPS credential brokering](docs/guides/credentials.md) keeps raw API keys out of guest config, and air-gapped workloads can omit the guest NIC entirely over `virtio-vsock`.
+- **Direct to KVM, without Kubernetes overhead:** No Kubernetes, etcd, or containerd sits between your workloads and the hypervisor. Start on one Linux host with embedded SQLite (`cellglen up`), or scale to a multi-node cluster where execution nodes own live sandbox state locally—PostgreSQL holds only cold policy, the node registry, and the encrypted vault, so controller or database outages do not disrupt running sessions served through standalone gateways.
+- **Stateful workspaces built for agent loops:** Go beyond disposable boot-and-destroy environments. Sandboxes can hibernate and wake with state intact, [rewind in place or branch from checkpoints](docs/guides/checkpoints.md) for parallel agent and RL rollouts, and [attach persistent workspace volumes](docs/reference/api.md#live-workspace-volumes) without restarting a prepared VM.
+- **Self-hosted sovereignty with E2B SDK ergonomics:** Keep proprietary code, internal network boundaries, and high-volume compute on infrastructure you control, while building with the official [E2B Python and JavaScript SDKs](docs/reference/compatibility.md) (`2.55.0`), the `cellglen` CLI, or the HTTP API.
 
 ## Quick start
 
