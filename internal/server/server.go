@@ -69,6 +69,7 @@ type sandboxGateway struct {
 	creating         atomic.Int64
 	idempotency      idempotencyStore
 	eventSink        *observability.AsyncEventSink
+	otlp             *observability.OTLPExporter
 	meterMu          sync.Mutex
 	metering         sync.WaitGroup
 	red              observability.REDMetrics
@@ -125,7 +126,6 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 			return nil, fmt.Errorf("writeGuard: %w", err)
 		}
 	}
-	s.initDataHandler()
 	if cfg.CheckpointStore != nil {
 		s.checkpoints, err = checkpointstore.Open(*cfg.CheckpointStore)
 		if err != nil {
@@ -152,10 +152,14 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 			if s.failoverLeases != nil {
 				_ = s.failoverLeases.Close()
 			}
-			_ = s.closeEventSink()
+			_ = s.closeTelemetry()
 			_ = s.policy.Close()
 		}
 	}()
+	if s.otlp, err = cfg.OTLP.Open("cellglen-server"); err != nil {
+		return nil, err
+	}
+	s.initDataHandler()
 	if s.eventSink, err = cfg.EventSink.open(); err != nil {
 		return nil, err
 	}
@@ -188,6 +192,7 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	if err == nil {
 		s.day2, err = s.newDay2Ops()
 		if err == nil {
+			s.day2.otlp = s.otlp
 			s.day2.cfg.ListSandboxes = s.listDrainTargets
 			s.day2.cfg.Evictor.cfg.Backend = startupDrainBackend{NodeAgentDrainBackend{ResolveNode: s.router.drainingOwner}}
 		}
@@ -217,7 +222,7 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	if tcpListener != nil {
 		s.background.Go(func() { s.runTCPTLSListener(loopCtx, tcpListener, tcpConfig) })
 	}
-	s.handler = WrapTraceparent(s.WithHealthProbes(s.routes()))
+	s.handler = s.otlp.HTTPHandler(s.WithHealthProbes(s.routes()), true)
 	go s.observeNodes(loopCtx)
 	s.background.Go(func() { s.refreshManagedTemplates(loopCtx) })
 	if s.volumes != nil {
@@ -290,7 +295,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /internal/nodes/{id}/sandboxes", s.adminNodeSandboxes)
 	mux.HandleFunc("GET /internal/nodes/{id}/policy", s.adminNodePolicy)
 	mux.HandleFunc("POST /internal/nodes/{id}/policy", s.managementInput(s.adminNodePolicyUpdate))
-	mux.HandleFunc("POST /internal/nodes/{id}/drain", s.managementInput(s.adminNodeState))
+	mux.HandleFunc("POST /internal/nodes/{id}/drain", s.managementInput(s.otlp.TraceHandler("node.drain", s.adminNodeState)))
 	mux.HandleFunc("POST /internal/nodes/{id}/ready", s.managementInput(s.adminNodeState))
 	mux.HandleFunc("GET /internal/node-policy-actions/{actionID}", s.adminNodePolicyAction)
 	// Explicit 501 for known E2B endpoints intentionally deferred past v0.1.0.
@@ -339,7 +344,7 @@ func (s *Server) Close() error {
 			<-s.policyDone
 		}
 		s.closeExecution()
-		err = errors.Join(err, s.closeEventSink())
+		err = errors.Join(err, s.closeTelemetry())
 		if s.secrets != nil {
 			_ = s.secrets.Close()
 		}
@@ -1179,6 +1184,9 @@ func Load(path string) (Config, error) {
 		return cfg, errors.New("configuration must contain one JSON object")
 	}
 	if _, err = managementjson.Allowance(cfg.ManagementBodyTimeoutSeconds); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateTelemetry(); err != nil {
 		return cfg, err
 	}
 	return cfg, validateSchedulingConfig(cfg)

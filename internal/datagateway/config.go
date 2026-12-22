@@ -21,6 +21,7 @@ type Config struct {
 	PublicAppPorts          []int               `json:"publicAppPorts,omitempty"`
 	AllowedWebSocketOrigins []string            `json:"allowedWebSocketOrigins,omitempty"`
 	MaxConcurrentTCPTunnels int                 `json:"maxConcurrentTCPTunnels,omitempty"`
+	MetricsAPIKeySHA256     string              `json:"metricsApiKeySha256,omitempty"`
 	PublicTLS               PublicTLS           `json:"publicTls"`
 	TCPTLSListen            string              `json:"tcpTlsListen,omitempty"`
 	TCPDomain               string              `json:"tcpDomain,omitempty"`
@@ -83,6 +84,9 @@ func Load(path string) (Config, error) {
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&cfg) != nil || decoder.Decode(new(any)) != io.EOF || limited.N == 0 {
 		return Config{}, errors.New("invalid gateway configuration")
+	}
+	if _, err := parseMetricsAPIKey(cfg.MetricsAPIKeySHA256); err != nil {
+		return Config{}, err
 	}
 	return cfg, nil
 }

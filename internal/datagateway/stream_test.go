@@ -218,6 +218,7 @@ func TestPublicHandlerScopedRevocationAfterHeadersAddsNoErrorFrame(t *testing.T)
 	observing := observingStreamTransport{transport: transport, contexts: contexts}
 	handlerDone := make(chan struct{})
 	handler := NewHandler(func(string) (DataTarget, error) { return forwardingOrigin{target: *target, transport: observing}, nil })
+	handler.metrics = &GatewayMetrics{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer close(handlerDone)
 		handler.ServeHTTP(w, r)
@@ -246,6 +247,9 @@ func TestPublicHandlerScopedRevocationAfterHeadersAddsNoErrorFrame(t *testing.T)
 	if calls.Load() != 1 {
 		t.Fatal("revocation retargeted or replayed application work")
 	}
+	body := gatewayMetricsText(t, handler.metrics)
+	requireGatewaySample(t, body, `cellglen_gateway_http_requests_total{method="GET",status_class="2xx"}`, "1")
+	requireGatewaySample(t, body, `cellglen_gateway_upstream_forward_errors_total{transport="http"}`, "0")
 }
 
 func TestPublicHandlerTransportFailureWithHeldUploadPreservesUnknownOutcome(t *testing.T) {

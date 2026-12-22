@@ -39,6 +39,10 @@ type Gateway struct {
 }
 
 func New(cfg Config) (*Gateway, error) {
+	metricsKey, err := parseMetricsAPIKey(cfg.MetricsAPIKeySHA256)
+	if err != nil {
+		return nil, err
+	}
 	initial, err := normalizeGatewayConfig(&cfg)
 	if err != nil {
 		return nil, err
@@ -78,6 +82,9 @@ func New(cfg Config) (*Gateway, error) {
 		MaxConcurrentTCPTunnels: cfg.MaxConcurrentTCPTunnels,
 	})
 	data.tunnelCtx, g.revokeTunnels = context.WithCancel(context.Background())
+	if cfg.MetricsAPIKeySHA256 != "" {
+		data.metrics = &GatewayMetrics{}
+	}
 	g.data = data
 	g.handler = observability.TraceparentMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if guestproxy.HasSelection(r) || guestproxy.HasHostSelection(r, data.policy.SandboxDomain) || guestproxy.IsTCPTunnelUpgrade(r) {
@@ -86,6 +93,11 @@ func New(cfg Config) (*Gateway, error) {
 		}
 		if r.Method == http.MethodGet {
 			switch r.URL.EscapedPath() {
+			case "/metrics":
+				if data.metrics != nil {
+					data.metrics.serveMetrics(w, r, &metricsKey)
+					return
+				}
 			case "/healthz":
 				w.WriteHeader(http.StatusNoContent)
 				return

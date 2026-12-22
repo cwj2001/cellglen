@@ -67,6 +67,16 @@ func (c *EventSinkConfig) open() (*observability.AsyncEventSink, error) {
 	}}), nil
 }
 
+func (s *sandboxGateway) closeTelemetry() error {
+	var err error
+	if s.otlp != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		err = s.otlp.Close(ctx)
+	}
+	return errors.Join(err, s.closeEventSink())
+}
+
 func (s *sandboxGateway) closeEventSink() error {
 	if s.eventSink == nil {
 		return nil
@@ -117,9 +127,21 @@ func (w *operationWriter) WriteHeader(status int) {
 }
 
 func (s *sandboxGateway) measure(op observability.Operation, next http.HandlerFunc) http.HandlerFunc {
+	name := string(op)
+	switch op {
+	case observability.OpHibernate:
+		name = "pause"
+	case observability.OpRestore:
+		name = "resume"
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		out := operationWriter{ResponseWriter: w}
+		if s.otlp != nil {
+			ctx, span := s.otlp.Start(r.Context(), name)
+			r = r.WithContext(ctx)
+			defer func() { span.End(out.ok) }()
+		}
 		next(&out, r)
 		s.red.ObserveOperation(op, time.Since(start), out.ok)
 	}

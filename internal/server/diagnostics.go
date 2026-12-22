@@ -51,11 +51,11 @@ func (w redWriter) Write(p []byte) (int, error) {
 
 func (s *Server) registerDiagnosticRoutes(mux *http.ServeMux) {
 	s.diagnosticSlots = make(chan struct{}, diagnosticConcurrency)
-	metrics := func(pattern string, write func(io.Writer) error) {
-		mux.HandleFunc(pattern, s.api(func(w http.ResponseWriter, _ *http.Request) {
+	metrics := func(pattern string, write func(context.Context, io.Writer) error) {
+		mux.HandleFunc(pattern, s.api(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
-			if err := write(w); err != nil {
+			if err := write(r.Context(), w); err != nil {
 				panic(http.ErrAbortHandler)
 			}
 		}))
@@ -68,17 +68,29 @@ func (s *Server) registerDiagnosticRoutes(mux *http.ServeMux) {
 			local, _ = n.service.(*nodeagent.Agent)
 		}
 	}
-	metrics("GET /v1/diagnostics/red/metrics", func(w io.Writer) error {
-		if err := s.red.WritePrometheus(redWriter{Writer: w}); err != nil || local == nil {
+	metrics("GET /v1/diagnostics/red/metrics", func(ctx context.Context, w io.Writer) error {
+		if err := s.red.WritePrometheus(redWriter{Writer: w}); err != nil {
 			return err
 		}
-		if m := local.REDMetrics(); m != nil {
-			return m.WritePrometheus(redWriter{Writer: w, node: true})
+		if s.otlp != nil {
+			if err := s.otlp.WritePrometheus(w); err != nil {
+				return err
+			}
 		}
-		return nil
+		if local == nil {
+			return nil
+		}
+		if m := local.REDMetrics(); m != nil {
+			if err := m.WritePrometheus(redWriter{Writer: w, node: true}); err != nil {
+				return err
+			}
+		}
+		return local.WriteRuntimeMetrics(ctx, w)
 	})
 	if s.failover != nil {
-		metrics("GET /v1/diagnostics/failover/metrics", s.failover.Metrics().WritePrometheus)
+		metrics("GET /v1/diagnostics/failover/metrics", func(_ context.Context, w io.Writer) error {
+			return s.failover.Metrics().WritePrometheus(w)
+		})
 	}
 	mux.HandleFunc("GET /v1/diagnostics/nodes/{nodeID}", s.api(s.diagnosticHandler("summary")))
 	mux.HandleFunc("GET /v1/diagnostics/nodes/{nodeID}/metrics", s.api(s.diagnosticHandler("metrics")))

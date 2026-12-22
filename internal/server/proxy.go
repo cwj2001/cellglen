@@ -32,6 +32,7 @@ func (s *sandboxGateway) initDataHandler() *datagateway.Handler {
 		SandboxDomain: s.cfg.SandboxDomain, PublicAppPorts: s.cfg.PublicAppPorts,
 		AllowedWebSocketOrigins: s.cfg.AllowedWebSocketOrigins,
 		MaxConcurrentTCPTunnels: s.cfg.MaxConcurrentTCPTunnels,
+		OTLP:                    s.otlp,
 	})
 	if s.dataHandler.CompareAndSwap(nil, &h) {
 		return &h

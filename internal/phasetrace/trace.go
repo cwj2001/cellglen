@@ -25,9 +25,11 @@ const (
 
 // Recorder retains a bounded prefix of completed spans. A nil recorder disables tracing.
 type Recorder struct {
-	name     string
-	epoch    time.Time
-	maxSpans int
+	name       string
+	epoch      time.Time
+	maxSpans   int
+	observe    func(category, name string, start, end time.Time)
+	streamOnly bool
 
 	mu          sync.Mutex
 	spans       []SpanRecord
@@ -54,6 +56,17 @@ func NewRecorder(name string, maxSpans int) *Recorder {
 		maxSpans = defaultSpans
 	}
 	return &Recorder{name: name, epoch: time.Now(), maxSpans: min(maxSpans, spanLimit)}
+}
+
+// NewObservedRecorder also delivers the bounded prefix to a concurrent-safe,
+// nonblocking observer. Keep absolute timestamps here, before conversion to
+// relative microseconds. Late worker completions need no request context.
+// When retain is false, no span slice or breakdown map is allocated.
+func NewObservedRecorder(name string, maxSpans int, retain bool, observe func(category, name string, start, end time.Time)) *Recorder {
+	r := NewRecorder(name, maxSpans)
+	r.observe = observe
+	r.streamOnly = !retain
+	return r
 }
 
 type recorderKey struct{}
@@ -112,9 +125,21 @@ func (r *Recorder) Record(cat, name string, start time.Time, dur time.Duration) 
 }
 
 func (r *Recorder) record(cat, name string, start, dur time.Duration, key string, value int64) {
-	us := max(dur.Microseconds(), 0)
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	if r.streamOnly {
+		if r.maxSpans == 0 {
+			r.dropped++
+			r.mu.Unlock()
+			return
+		}
+		r.maxSpans--
+		r.mu.Unlock()
+		at := r.epoch.Add(start)
+		r.observe(cat, name, at, at.Add(max(dur, 0)))
+		return
+	}
+	us := max(dur.Microseconds(), 0)
+	deliver := r.observe != nil && len(r.spans) < r.maxSpans
 	if r.spans == nil {
 		r.spans = make([]SpanRecord, 0, r.maxSpans)
 		r.totals = make(map[phase]int64, min(r.maxSpans, maxBreakdownKeys-1))
@@ -133,9 +158,14 @@ func (r *Recorder) record(cat, name string, start, dur time.Duration, key string
 	if !known && len(r.totals) >= maxBreakdownKeys-1 {
 		r.hasOther = true
 		r.otherMicros = addMicros(r.otherMicros, us)
-		return
+	} else {
+		r.totals[p] = addMicros(total, us)
 	}
-	r.totals[p] = addMicros(total, us)
+	r.mu.Unlock()
+	if deliver {
+		at := r.epoch.Add(start)
+		r.observe(cat, name, at, at.Add(max(dur, 0)))
+	}
 }
 
 func addMicros(sum, us int64) int64 { return sum + min(us, math.MaxInt64-sum) }

@@ -44,6 +44,8 @@ type Agent struct {
 	conditionSince               map[string]time.Time
 	eventSink                    atomic.Pointer[observability.AsyncEventSink]
 	ownsEventSink                bool // Guarded by mu.
+	otlp                         *observability.OTLPExporter
+	sandboxMetrics               *sandboxMetricsRuntime
 	redMetrics                   atomic.Pointer[observability.REDMetrics]
 	storageBindings              map[string]core.Storage
 	sharedFSMu                   sync.RWMutex    // Serializes reloads with full quiescence proofs; acquired before mu.
@@ -358,7 +360,14 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	if err == nil {
 		err = a.recoverAuthority(startup)
 	}
+	if err == nil {
+		a.otlp, err = c.OTLP.Open("cellglen-node-agent")
+	}
+	if err == nil {
+		err = a.startSandboxMetrics()
+	}
 	if err != nil {
+		_ = a.closeTelemetry()
 		clear(a.dynamicRulesKey)
 		_ = a.replaceEventSink(nil)
 		_ = a.closeVolumeStages()
@@ -480,6 +489,7 @@ func (a *Agent) syncREDMetrics() *observability.REDMetrics {
 	if m == nil {
 		return nil
 	}
+	m.SetEventSink(a.EventSink())
 	syncBalloonGauge(m, a.balloonController())
 	var avg10 float64
 	if psi := a.psiObservation.Load(); psi != nil && psi.snapshot.Supported {
@@ -495,8 +505,10 @@ func (a *Agent) syncREDMetrics() *observability.REDMetrics {
 	return m
 }
 
-func (a *Agent) Incarnation() string   { return a.journal.incarnation }
-func (a *Agent) Handler() http.Handler { return a.WithProbes(http.HandlerFunc(a.serveHTTP)) }
+func (a *Agent) Incarnation() string { return a.journal.incarnation }
+func (a *Agent) Handler() http.Handler {
+	return a.WithProbes(a.otlp.HTTPHandler(http.HandlerFunc(a.serveHTTP), false))
+}
 
 func scrubCommandSecrets(q *command) {
 	if q == nil {
@@ -561,6 +573,10 @@ func answer(w http.ResponseWriter, r response) {
 	json.NewEncoder(w).Encode(r)
 }
 func (a *Agent) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && r.URL.EscapedPath() == "/metrics" {
+		a.serveMetrics(w, r)
+		return
+	}
 	if strings.HasPrefix(r.URL.Path, "/v1/sandboxes/") {
 		a.serveRewind(w, r)
 		return
@@ -589,7 +605,7 @@ func (a *Agent) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	w, r = traceManagement(w, r, "commands")
+	w, r = a.traceManagement(w, r, "commands")
 	allowance, _ := managementjson.Allowance(a.cfg.ManagementBodyTimeoutSeconds)
 	r = managementjson.WithAllowance(r, allowance)
 	var q command
@@ -793,6 +809,10 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 		guestproxy.PrepareStreamResponse(r.Context(), w, nil)
 		http.Error(w, "execution relay unavailable", 502)
 	}}
+	if a.otlp != nil && selection.GuestPort == core.EnvdPort && (selection.Path == "/exec" || selection.Path == "/process.Process/Start") {
+		a.otlp.TraceHandler("exec", proxy.ServeHTTP)(w, r)
+		return
+	}
 	proxy.ServeHTTP(w, r)
 }
 func (a *Agent) heartbeat(ctx context.Context) {
@@ -928,7 +948,7 @@ func (a *Agent) Close() error {
 			a.heartbeatTransport.CloseIdleConnections()
 		}
 		a.guestTransport.CloseIdleConnections()
-		a.closeErr = errors.Join(a.replaceEventSink(nil), a.closeVolumeStages())
+		a.closeErr = errors.Join(a.closeTelemetry(), a.replaceEventSink(nil), a.closeVolumeStages())
 		if fc, ok := a.engine.(*worker.Firecracker); ok {
 			a.closeErr = errors.Join(a.closeErr, fc.CloseSharedFS())
 		}

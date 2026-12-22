@@ -16,10 +16,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/observability"
 )
 
 // DataTarget deliberately excludes node management and discovery capabilities.
@@ -70,11 +73,12 @@ type proxyStateKey struct{}
 // Each request owns its state for that entire lifetime.
 type proxyState struct {
 	context.Context
-	w         http.ResponseWriter
-	in        *http.Request
-	target    url.URL
-	transport http.RoundTripper
-	binding   guestproxy.OutboundBinding
+	w             http.ResponseWriter
+	in            *http.Request
+	target        url.URL
+	transport     http.RoundTripper
+	binding       guestproxy.OutboundBinding
+	forwardErrors *atomic.Uint64
 }
 
 func (s *proxyState) Value(key any) any {
@@ -97,6 +101,7 @@ type HandlerOptions struct {
 	PublicAppPorts          []int
 	AllowedWebSocketOrigins []string `json:"allowedWebSocketOrigins,omitempty"`
 	MaxConcurrentTCPTunnels int
+	OTLP                    *observability.OTLPExporter
 }
 
 type Handler struct {
@@ -104,6 +109,8 @@ type Handler struct {
 	policy    guestproxy.InspectOptions
 	tunnels   *guestproxy.TCPTunnelLimiter
 	tunnelCtx context.Context
+	metrics   *GatewayMetrics
+	otlp      *observability.OTLPExporter
 	invalid   bool
 }
 
@@ -123,11 +130,19 @@ func NewHandlerWithOptions(resolve Resolver, opts HandlerOptions) Handler {
 			AllowedWebSocketOrigins: slices.Clone(opts.AllowedWebSocketOrigins),
 		},
 		tunnels: guestproxy.NewTCPTunnelLimiter(limit),
+		otlp:    opts.OTLP,
 		invalid: domainErr != nil || portsErr != nil || limit < 0 || ValidateWebSocketOrigins(opts.AllowedWebSocketOrigins) != nil,
 	}
 }
 
 func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	var tracked *gatewayStatusWriter
+	if h.metrics != nil {
+		tracked = &gatewayStatusWriter{ResponseWriter: w}
+		start, method := time.Now(), r.Method
+		defer func() { h.metrics.observeHTTP(method, tracked.status, time.Since(start)) }()
+		w = tracked
+	}
 	if h.invalid {
 		reject(w, http.StatusServiceUnavailable, "invalid gateway configuration")
 		return
@@ -147,6 +162,16 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	selection := validated.Request()
+	var completed, streamFinished bool
+	if h.otlp != nil && selection.GuestPort == core.EnvdPort && (selection.Path == "/exec" || selection.Path == "/process.Process/Start") {
+		ctx, span := h.otlp.Start(r.Context(), "exec")
+		r = r.WithContext(ctx)
+		if tracked == nil {
+			tracked = &gatewayStatusWriter{ResponseWriter: w}
+			w = tracked
+		}
+		defer func() { span.End(completed && streamFinished && tracked.status/100 == 2) }()
+	}
 	if selection.WebSocket && r.ProtoMajor != 1 {
 		reject(w, http.StatusUpgradeRequired, "websocket upgrade requires HTTP/1.1")
 		return
@@ -172,7 +197,10 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r, finishStream := guestproxy.BindStreamIO(w, r)
-	defer finishStream()
+	defer func() {
+		finishStream()
+		streamFinished = true
+	}()
 	targetCtx := r.Context()
 	if tcp {
 		route := h.tunnelCtx
@@ -203,12 +231,29 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if selection.WebSocket || tcp {
 		w = guestproxy.BindUpgradeWriter(r.Context(), w)
+		if h.metrics != nil {
+			gauge := &h.metrics.webSockets
+			if tcp {
+				gauge = &h.metrics.httpTunnels
+			}
+			upgrade := &gatewayUpgradeWriter{ResponseWriter: w, status: tracked, active: gauge}
+			defer upgrade.finish()
+			w = upgrade
+		}
 	}
 	state := &proxyState{
 		Context: targetCtx, w: w, in: r,
 		target: target, transport: transport, binding: guestproxy.NewOutboundBinding(validated),
 	}
+	if h.metrics != nil {
+		i := forwardHTTP
+		if tcp {
+			i = forwardHTTPUpgrade
+		}
+		state.forwardErrors = &h.metrics.forward[i]
+	}
 	sharedProxy.ServeHTTP(w, r.WithContext(state))
+	completed = true
 }
 
 func rewriteProxyRequest(request *httputil.ProxyRequest) {
@@ -253,10 +298,18 @@ type proxyDispatchTransport struct{}
 func (proxyDispatchTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	state := r.Context().Value(proxyStateKey{}).(*proxyState)
 	resp, err := state.transport.RoundTrip(r)
-	if err == nil && resp != nil && resp.Request == nil {
+	if err != nil {
+		state.recordForwardError()
+	} else if resp != nil && resp.Request == nil {
 		resp.Request = r
 	}
 	return resp, err
+}
+
+func (s *proxyState) recordForwardError() {
+	if s.forwardErrors != nil && s.Err() == nil {
+		s.forwardErrors.Add(1)
+	}
 }
 
 func modifyProxyResponse(response *http.Response) error {
@@ -267,6 +320,7 @@ func modifyProxyResponse(response *http.Response) error {
 		body, err := io.ReadAll(response.Body)
 		response.Body.Close()
 		if err != nil {
+			state.recordForwardError()
 			return err
 		}
 		response.Body = io.NopCloser(bytes.NewReader(body))
@@ -276,19 +330,29 @@ func modifyProxyResponse(response *http.Response) error {
 		}
 	}
 	if response.StatusCode == http.StatusSwitchingProtocols {
+		if _, ok := response.Body.(io.ReadWriteCloser); !ok {
+			state.recordForwardError()
+			return errors.New("non-writable protocol upgrade")
+		}
 		selection := state.binding.Request()
 		upgrade := response.Header.Get("Upgrade")
 		if selection.IsTCPTunnel() {
 			if !strings.EqualFold(upgrade, guestproxy.TCPTunnelUpgradeProtocol) || response.Header.Get(guestproxy.HeaderTCPTunnelVersion) != guestproxy.TCPTunnelProtocolVersion {
+				state.recordForwardError()
 				return errors.New("unexpected TCP upgrade")
 			}
 			state.w.Header().Del("Connection")
 		} else if !selection.WebSocket || !strings.EqualFold(upgrade, "websocket") {
+			state.recordForwardError()
 			return errors.New("unexpected protocol upgrade")
 		}
 	}
+	observeBody := state.forwardErrors != nil && response.StatusCode != http.StatusSwitchingProtocols && response.Body != nil && response.Body != http.NoBody
 	guestproxy.PrepareServiceUnavailableResponse(state.w, state.in, response)
 	guestproxy.PrepareStreamResponse(state.in.Context(), state.w, response)
+	if observeBody {
+		response.Body = &gatewayUpstreamBody{ReadCloser: response.Body, ctx: state.Context, errors: state.forwardErrors}
+	}
 	return nil
 }
 

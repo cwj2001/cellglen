@@ -76,42 +76,45 @@ func (c *EventSinkConfig) open() (*observability.AsyncEventSink, error) {
 }
 
 type Config struct {
-	ID                           string                     `json:"id"`
-	StateDir                     string                     `json:"stateDir"`
-	Listen                       string                     `json:"listen"`
-	ControlPlaneURL              string                     `json:"controlPlaneUrl"`
-	ControllerIdentity           string                     `json:"controllerIdentity"`
-	DataGatewayIdentities        []string                   `json:"dataGatewayIdentities,omitempty"`
-	ClusterID                    string                     `json:"clusterId"`
-	TemplateID                   string                     `json:"templateId"`
-	TLS                          TLSFiles                   `json:"tls"`
-	Worker                       worker.Config              `json:"worker"`
-	NodeResources                worker.NodeResourceConfig  `json:"nodeResources"`
-	StorageBindings              []core.StorageBinding      `json:"storageBindings"`
-	CheckpointStore              *checkpointstore.Config    `json:"checkpointStore,omitempty"`
-	EnableRangeUFFDRestore       bool                       `json:"enableRangeUffdRestore,omitempty"`
-	SharedChunkCacheBytes        int64                      `json:"sharedChunkCacheBytes,omitempty"`
-	Volumes                      *VolumeNodeConfig          `json:"volumes,omitempty"`
-	TieredDemotion               *TieredDemoterConfig       `json:"tieredDemotion,omitempty"`
-	BalloonReclaim               *BalloonReclaimConfig      `json:"balloonReclaim,omitempty"`
-	PSI                          *PSIConfig                 `json:"psi,omitempty"`
-	Conditions                   *NodeConditionConfig       `json:"conditions,omitempty"`
-	EventSink                    *EventSinkConfig           `json:"eventSink,omitempty"`
-	TemplateStore                *templatebuild.StoreConfig `json:"templateStore,omitempty"`
-	TemplateCacheDir             string                     `json:"templateCacheDir,omitempty"`
-	EgressBroker                 *egressbroker.Config       `json:"egressBroker,omitempty"`
-	DynamicRulesKeyFile          string                     `json:"dynamicRulesKeyFile,omitempty"`
-	DynamicRulesKey              []byte                     `json:"-"`
-	HeartbeatIntervalSeconds     int                        `json:"heartbeatIntervalSeconds"`
-	ManagementBodyTimeoutSeconds int                        `json:"managementBodyTimeoutSeconds"`
-	PortMin                      int                        `json:"portMin"`
-	PortMax                      int                        `json:"portMax"`
-	HTTPPorts                    []int                      `json:"httpPorts,omitempty"`
-	PublicAppPorts               []int                      `json:"publicAppPorts,omitempty"`
-	MaxInstances                 int                        `json:"maxInstances"`
-	MaxAsyncQueued               int                        `json:"maxAsyncQueued,omitempty"`
-	MaxSnapshots                 int                        `json:"maxSnapshots"`
-	AutoPauseRetentionSeconds    int                        `json:"autoPauseRetentionSeconds,omitempty"`
+	ID                           string                              `json:"id"`
+	StateDir                     string                              `json:"stateDir"`
+	Listen                       string                              `json:"listen"`
+	ControlPlaneURL              string                              `json:"controlPlaneUrl"`
+	ControllerIdentity           string                              `json:"controllerIdentity"`
+	DataGatewayIdentities        []string                            `json:"dataGatewayIdentities,omitempty"`
+	MetricsIdentity              string                              `json:"metricsIdentity,omitempty"`
+	ClusterID                    string                              `json:"clusterId"`
+	TemplateID                   string                              `json:"templateId"`
+	TLS                          TLSFiles                            `json:"tls"`
+	Worker                       worker.Config                       `json:"worker"`
+	NodeResources                worker.NodeResourceConfig           `json:"nodeResources"`
+	StorageBindings              []core.StorageBinding               `json:"storageBindings"`
+	CheckpointStore              *checkpointstore.Config             `json:"checkpointStore,omitempty"`
+	EnableRangeUFFDRestore       bool                                `json:"enableRangeUffdRestore,omitempty"`
+	SharedChunkCacheBytes        int64                               `json:"sharedChunkCacheBytes,omitempty"`
+	Volumes                      *VolumeNodeConfig                   `json:"volumes,omitempty"`
+	TieredDemotion               *TieredDemoterConfig                `json:"tieredDemotion,omitempty"`
+	BalloonReclaim               *BalloonReclaimConfig               `json:"balloonReclaim,omitempty"`
+	PSI                          *PSIConfig                          `json:"psi,omitempty"`
+	Conditions                   *NodeConditionConfig                `json:"conditions,omitempty"`
+	EventSink                    *EventSinkConfig                    `json:"eventSink,omitempty"`
+	OTLP                         *observability.OTLPConfig           `json:"otlp,omitempty"`
+	SandboxMetrics               *observability.SandboxMetricsConfig `json:"sandboxMetrics,omitempty"`
+	TemplateStore                *templatebuild.StoreConfig          `json:"templateStore,omitempty"`
+	TemplateCacheDir             string                              `json:"templateCacheDir,omitempty"`
+	EgressBroker                 *egressbroker.Config                `json:"egressBroker,omitempty"`
+	DynamicRulesKeyFile          string                              `json:"dynamicRulesKeyFile,omitempty"`
+	DynamicRulesKey              []byte                              `json:"-"`
+	HeartbeatIntervalSeconds     int                                 `json:"heartbeatIntervalSeconds"`
+	ManagementBodyTimeoutSeconds int                                 `json:"managementBodyTimeoutSeconds"`
+	PortMin                      int                                 `json:"portMin"`
+	PortMax                      int                                 `json:"portMax"`
+	HTTPPorts                    []int                               `json:"httpPorts,omitempty"`
+	PublicAppPorts               []int                               `json:"publicAppPorts,omitempty"`
+	MaxInstances                 int                                 `json:"maxInstances"`
+	MaxAsyncQueued               int                                 `json:"maxAsyncQueued,omitempty"`
+	MaxSnapshots                 int                                 `json:"maxSnapshots"`
+	AutoPauseRetentionSeconds    int                                 `json:"autoPauseRetentionSeconds,omitempty"`
 
 	// MaxConcurrentGuestRequests bounds live node-to-guest requests; zero uses 64.
 	// This transient forwarding limit is not part of durable execution identity.
@@ -205,6 +208,9 @@ func decodeNodeConfig(source io.Reader) (Config, error) {
 	var extra any
 	if d.Decode(&extra) != io.EOF {
 		return c, errors.New("invalid node agent configuration")
+	}
+	if err := c.validateTelemetry(); err != nil {
+		return c, err
 	}
 	if c.AutoPauseRetentionSeconds < 0 {
 		return c, errors.New("autoPauseRetentionSeconds must not be negative")

@@ -99,6 +99,7 @@ func (s *Server) configureExecution(ctx context.Context) error {
 				TemplateID:                 cfg.TemplateID,
 				Worker:                     s.cfg.Worker,
 				NodeResources:              s.cfg.NodeResources,
+				SandboxMetrics:             s.cfg.SandboxMetrics,
 				CheckpointStore:            s.cfg.CheckpointStore,
 				EgressBroker:               s.cfg.EgressBroker,
 				StorageBindings:            s.cfg.StorageBindings,

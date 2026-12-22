@@ -205,7 +205,9 @@ func (s *sandboxGateway) autoResumeConnect(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	call := trace.Start("connect", "node_resume")
-	resumed, err := service.Resume(r.Context(), id, operation)
+	ctx, span := s.otlp.Start(r.Context(), "resume")
+	resumed, err := service.Resume(ctx, id, operation)
+	span.End(err == nil && completedSuspension(resumed, id, "running", node.info.Owner))
 	call.End()
 	if err != nil {
 		s.instanceError(w, err)

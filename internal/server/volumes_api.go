@@ -151,8 +151,8 @@ func (s *Server) registerVolumeRoutes(mux *http.ServeMux) {
 			reject(w, http.StatusNotImplemented, "persistent workspace volumes are disabled")
 		}
 	}
-	mux.HandleFunc("POST /v2/sandboxes/{id}/volumes/attach", s.writeAPI(live(s.attachSandboxVolume)))
-	mux.HandleFunc("POST /v2/sandboxes/{id}/volumes/detach", s.writeAPI(live(s.detachSandboxVolume)))
+	mux.HandleFunc("POST /v2/sandboxes/{id}/volumes/attach", s.writeAPI(s.otlp.TraceHandler("volume.attach", live(s.attachSandboxVolume))))
+	mux.HandleFunc("POST /v2/sandboxes/{id}/volumes/detach", s.writeAPI(s.otlp.TraceHandler("volume.detach", live(s.detachSandboxVolume))))
 	mux.HandleFunc("GET /v2/sandboxes/{id}/volumes", s.api(live(s.listSandboxVolumes)))
 }
 

@@ -28,7 +28,7 @@ type teardownJob struct {
 	slot   int
 	detach func() error
 	link   func() error
-	onDone func()
+	onDone func(error)
 	done   chan struct{}
 }
 
@@ -57,7 +57,7 @@ func newAsyncTeardown(workers, queueSize int) *asyncTeardown {
 				// Drop the namespace pins together so cleanup_net can reap
 				// peer veths in bulk before we check for stragglers.
 				batch := [32]teardownJob{first}
-				_ = first.detach()
+				detachErrs := [len(batch)]error{first.detach()}
 				n := 1
 			drain:
 				for n < len(batch) {
@@ -66,15 +66,15 @@ func newAsyncTeardown(workers, queueSize int) *asyncTeardown {
 						if !ok {
 							break drain
 						}
-						_ = job.detach()
+						detachErrs[n] = job.detach()
 						batch[n] = job
 						n++
 					default:
 						break drain
 					}
 				}
-				for _, job := range batch[:n] {
-					_ = t.finish(job)
+				for i, job := range batch[:n] {
+					_ = t.finish(job, detachErrs[i])
 				}
 			}
 		})
@@ -82,7 +82,7 @@ func newAsyncTeardown(workers, queueSize int) *asyncTeardown {
 	return t
 }
 
-func (t *asyncTeardown) Enqueue(slot int, detach, link func() error, onDone func()) error {
+func (t *asyncTeardown) Enqueue(slot int, detach, link func() error, onDone func(error)) error {
 	job := teardownJob{slot: slot, detach: detach, link: link, onDone: onDone}
 	if t == nil {
 		return t.run(job)
@@ -113,23 +113,20 @@ func (t *asyncTeardown) Enqueue(slot int, detach, link func() error, onDone func
 }
 
 func (t *asyncTeardown) run(job teardownJob) error {
-	err := job.detach()
-	if linkErr := t.finish(job); linkErr != nil {
-		return errors.Join(err, linkErr)
-	}
-	return err
+	return t.finish(job, job.detach())
 }
 
-func (t *asyncTeardown) finish(job teardownJob) error {
-	var err error
+func (t *asyncTeardown) finish(job teardownJob, err error) error {
 	if job.link != nil {
-		err = job.link()
+		if linkErr := job.link(); linkErr != nil {
+			err = errors.Join(err, linkErr)
+		}
 	}
 	if job.done != nil {
 		t.finishSlot(job.slot, job.done)
 	}
 	if job.onDone != nil {
-		job.onDone()
+		job.onDone(err)
 	}
 	return err
 }
@@ -217,6 +214,7 @@ type netnsPool struct {
 	activeUp    atomic.Int32
 	lastUpDone  atomic.Int64
 	lastSlot    atomic.Int64
+	depth       atomic.Uint64
 	wake        chan struct{}
 	stop        chan struct{}
 	refillDone  chan struct{}
@@ -312,6 +310,7 @@ func (p *netnsPool) Claim(slot int) (warmEntry, bool) {
 	entry, ok := p.warm[slot]
 	if ok {
 		delete(p.warm, slot)
+		p.depth.Store(uint64(len(p.warm)))
 	}
 	wake := ok && !p.closed
 	p.mu.Unlock()
@@ -471,6 +470,7 @@ func (p *netnsPool) warmOne(n int) (warmed, stopPass bool) {
 		return false, true
 	}
 	p.warm[n] = warmEntry{slot: n, nsDev: dev, nsIno: ino}
+	p.depth.Store(uint64(len(p.warm)))
 	p.mu.Unlock()
 	return true, false
 }

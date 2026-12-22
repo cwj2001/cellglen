@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -44,12 +45,14 @@ type RuntimeCPURoot struct {
 // original directory and is the clone3 cgroup FD, NOT a native ExtraFile.
 // There is no resource authority in this module.
 type RuntimeCPURun struct {
-	mu        sync.Mutex
-	root      *os.File
-	child     *os.File
-	receipt   RuntimeCPUReceipt
-	draining  bool
-	removeDir func(int, string) error // nil uses unlinkat(AT_REMOVEDIR)
+	mu                sync.Mutex
+	root              *os.File
+	child             *os.File
+	receipt           RuntimeCPUReceipt
+	draining          bool
+	removeDir         func(int, string) error // nil uses unlinkat(AT_REMOVEDIR)
+	telemetrySampling atomic.Bool
+	telemetryPrevious *sandboxCgroupCounters // Guarded by mu; lives only with this original run.
 }
 
 // OpenRuntimeCPURoot performs real Linux capability checks, not a qualification
@@ -384,6 +387,7 @@ func (r *RuntimeCPURun) retire(timeout, poll time.Duration, now func() time.Time
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.draining = true
+	r.telemetryPrevious = nil
 	if r.receipt.Retired {
 		return nil
 	}
@@ -462,6 +466,7 @@ func (r *RuntimeCPURun) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.draining = true
+	r.telemetryPrevious = nil
 	var childErr, rootErr error
 	if r.child != nil {
 		childErr = r.child.Close()
