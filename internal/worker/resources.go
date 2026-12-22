@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/url"
 	"os"
@@ -192,6 +193,18 @@ type NodeResources struct {
 	runtimeCPU              *runtimeCPUResources
 	resolveBackingDevice    func(string) (DeviceID, error)
 	ownerClosed             bool
+}
+
+// Called under mu or during exclusive recovery. Keep the original assignment
+// semantics, but report only the transition to fenced admission.
+func (n *NodeResources) latchLedgerErrLocked(err error) {
+	if err == nil {
+		return
+	}
+	if n.ledgerErr == nil {
+		slog.Warn("node resource ledger unavailable; admission fenced", "error", err)
+	}
+	n.ledgerErr = err
 }
 
 // SetBackingDeviceResolver overrides backing-device discovery for new runs.
@@ -493,7 +506,7 @@ func openNodeResources(c NodeResourceConfig, reader resourceReader, cadence time
 		if err = n.recoverRuntimeCPURuns(); err != nil {
 			// Recovery uncertainty is resident custody, not an invitation to
 			// create a replacement. Keep this authority available for settlement.
-			n.ledgerErr = err
+			n.latchLedgerErrLocked(err)
 		}
 	}
 	if n.cfg.StartupOverflow == nil {
@@ -974,7 +987,7 @@ func (w *resourceWaiter) readReservation(ctx context.Context, db residentReader)
 func (n *NodeResources) reservationErrorLocked(w *resourceWaiter, err error) {
 	w.err = err
 	if err != errMemoryGeometry && err != errDiskGeometry {
-		n.ledgerErr = err
+		n.latchLedgerErrLocked(err)
 	}
 }
 
@@ -1022,6 +1035,12 @@ func (n *NodeResources) probeReservation(w *resourceWaiter) {
 	}
 	n.drainLocked()
 	n.mu.Unlock()
+}
+
+// The pool already includes the resident's charge. Only reserve the excess
+// forecast; a smaller forecast cannot release an unsettled promise.
+func (w *resourceWaiter) memoryDebit(charged int64) int64 {
+	return max(0, w.memory-charged)
 }
 
 func (n *NodeResources) hardLimitLocked(w *resourceWaiter) error {
@@ -1109,8 +1128,7 @@ func (n *NodeResources) drainLocked() {
 			n.pending += w.memory
 			n.pendingDiskBytes += w.diskBytes
 			n.pendingDiskInodes += w.diskInodes
-			// Do not free any excess old charge until the replacement commits.
-			n.adjustCommitmentLocked(max(0, w.memory-r.charge), w.diskBytes-r.diskBytes, w.diskInodes-r.diskInodes, 0, 0)
+			n.adjustCommitmentLocked(w.memoryDebit(r.charge), w.diskBytes-r.diskBytes, w.diskInodes-r.diskInodes, 0, 0)
 			if !w.externalPersist {
 				n.acceptReservationLocked(w)
 			}
@@ -1136,6 +1154,12 @@ func (w *resourceWaiter) persist(tx *sql.Tx) error {
 		if err == nil && w.diskBytes != 0 {
 			_, err = tx.Exec("INSERT INTO disk_resident(sid,owner,disk_bytes,disk_inodes,allocated_bytes,allocated_inodes,guest_inodes,phase,reason) VALUES(?,?,?,?,0,0,?,'reserved','')", w.sid, w.owner, w.diskBytes, w.diskInodes, w.guestInodes)
 		}
+	} else if r.charge > w.memory {
+		// The larger durable charge already covers startup. Keep both custody
+		// reasons intact until the previous run is settled.
+		if w.guestInodes != 0 {
+			_, err = tx.Exec("UPDATE disk_resident SET guest_inodes=? WHERE sid=?", w.guestInodes, w.sid)
+		}
 	} else {
 		_, err = tx.Exec("UPDATE resident SET charged=?,phase='reserved',reason='' WHERE sid=?", w.memory, w.sid)
 		if err == nil && w.diskBytes != 0 {
@@ -1156,9 +1180,10 @@ func (n *NodeResources) adjustCommitmentLocked(memory, bytes, inodes, allocatedB
 
 func (n *NodeResources) acceptReservationLocked(w *resourceWaiter) {
 	r, credit := w.previous, w.credit
-	// A previously unseen durable row may have been charged at open. Existing
-	// disk allocations remain unchanged and are never forecast a second time.
-	n.adjustCommitmentLocked(min(w.memory, credit.charge)-r.charge, credit.diskBytes-r.diskBytes, credit.diskInodes-r.diskInodes, 0, 0)
+	// A row charged at open may not have been probed. Replace only the
+	// tentative debit with the one based on the transaction's actual row.
+	delta := w.memoryDebit(r.charge) - w.memoryDebit(credit.charge)
+	n.adjustCommitmentLocked(delta, credit.diskBytes-r.diskBytes, credit.diskInodes-r.diskInodes, 0, 0)
 	w.lease.previous, w.lease.newReservation = r, !r.exists
 	if n.knownResidents == nil {
 		n.knownResidents = make(map[string]bool)
@@ -1174,7 +1199,7 @@ func (n *NodeResources) persistAdmission(w *resourceWaiter) (*StartupClaim, erro
 		delete(n.claims, w.sid)
 		n.releasePendingLocked(w.lease)
 		r := w.credit
-		n.adjustCommitmentLocked(min(0, r.charge-w.memory), r.diskBytes-w.diskBytes, r.diskInodes-w.diskInodes, 0, 0)
+		n.adjustCommitmentLocked(-w.memoryDebit(r.charge), r.diskBytes-w.diskBytes, r.diskInodes-w.diskInodes, 0, 0)
 		n.reservationErrorLocked(w, err)
 	} else {
 		n.acceptReservationLocked(w)
@@ -1212,6 +1237,7 @@ type StartupClaim struct {
 	finished                        bool
 	startAttempted                  bool
 	runtimeCPUUnknown               bool
+	runtimeCPURetireBusy            bool
 	runtimeCPUOperation             string
 }
 
@@ -1258,7 +1284,7 @@ func (c *StartupClaim) BeginNative() error {
 	}
 	defer c.endOperation()
 	n := c.node
-	if c.finished || c.nativeIntent {
+	if c.finished || c.nativeIntent || c.runtimeCPURetireBusy {
 		n.mu.Unlock()
 		return errors.New("startup native intent already entered or finished")
 	}
@@ -1284,8 +1310,11 @@ func (c *StartupClaim) BeginNative() error {
 	if err == nil {
 		c.nativeIntent = true
 		c.pendingGuestInodes = 0
+	} else if errors.Is(err, errRuntimeCPURetireBusy) {
+		// The previous run already has a durable full charge, not a new intent.
+		c.runtimeCPURetireBusy = true
 	} else if err != errPreviousRun {
-		n.ledgerErr = err
+		n.latchLedgerErrLocked(err)
 	}
 	n.publishCapacityLocked()
 	n.mu.Unlock()
@@ -1357,7 +1386,7 @@ func (c *StartupClaim) Register(run RunIdentity, executable string) error {
 	if err == nil {
 		n.starting[c.sid] = &startingRun{identity: run, executable: executable, runtimeCPU: ownedRun}
 	} else if validated {
-		n.ledgerErr = err
+		n.latchLedgerErrLocked(err)
 	}
 	n.publishCapacityLocked()
 	n.mu.Unlock()
@@ -1413,8 +1442,10 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 	var err error
 	if remove {
 		removed, err = n.removeResident(c.sid, "")
-	} else {
-		charge, phase, reason := c.memory, "unknown", "startup-cleanup-pending"
+	} else if !c.runtimeCPURetireBusy {
+		// A busy previous run was already promoted by BeginNative. Do not
+		// overwrite its retirement reason with generic startup cleanup.
+		charge, phase, reason := max(c.memory, c.previous.charge), "unknown", "startup-cleanup-pending"
 		if ready {
 			phase, reason = "resident", ""
 			if n.cfg.MemoryPolicy == MeasuredHeadroom {
@@ -1449,7 +1480,9 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 	n.mu.Lock()
 	delete(n.claims, c.sid)
 	if err != nil {
-		n.ledgerErr = err
+		if !errors.Is(err, errRuntimeCPURetireBusy) {
+			n.latchLedgerErrLocked(err)
+		}
 	} else if remove {
 		n.forgetResidentLocked(c.sid, removed)
 	} else {
@@ -1694,7 +1727,7 @@ func (n *NodeResources) Status() NodeResourceStatus {
 	rows, err := n.readHandle().Query("SELECT sid,reason FROM resident WHERE reason!=''")
 	if err != nil {
 		s.Reason = "node resource ledger unavailable"
-		n.ledgerErr = err
+		n.latchLedgerErrLocked(err)
 		return s
 	}
 	defer rows.Close()
@@ -1702,7 +1735,7 @@ func (n *NodeResources) Status() NodeResourceStatus {
 		var sid, reason string
 		if err = rows.Scan(&sid, &reason); err != nil {
 			s.Reason = "node resource ledger unavailable"
-			n.ledgerErr = err
+			n.latchLedgerErrLocked(err)
 			return s
 		}
 		if s.PendingReasons == nil {
@@ -1712,7 +1745,7 @@ func (n *NodeResources) Status() NodeResourceStatus {
 	}
 	if rows.Err() != nil {
 		s.Reason = "node resource ledger unavailable"
-		n.ledgerErr = rows.Err()
+		n.latchLedgerErrLocked(rows.Err())
 	}
 	return s
 }
@@ -1747,7 +1780,7 @@ func (n *NodeResources) HasResponsibility() (bool, error) {
  (SELECT sql FROM sqlite_master WHERE type='table' AND name='resident'),
  (SELECT sql FROM sqlite_master WHERE type='table' AND name='policy'),
  (SELECT sql FROM sqlite_master WHERE type='table' AND name='metadata')`).Scan(&retained, &identity, &mode, &pool, &residentSQL, &policySQL, &metadataSQL); err != nil {
-		n.ledgerErr = err
+		n.latchLedgerErrLocked(err)
 		return true, errors.New("node resource custody unavailable")
 	}
 	if !resourceTableMatches(residentSQL, resourceResidentDefinition) || !resourceTableMatches(policySQL, policyDefinition) || !resourceTableMatches(metadataSQL, resourceMetadataDefinition) {
@@ -1762,7 +1795,7 @@ func (n *NodeResources) HasResponsibility() (bool, error) {
 			return true, err
 		}
 		if err := n.db.QueryRow("SELECT EXISTS(SELECT 1 FROM disk_resident) OR EXISTS(SELECT 1 FROM disk_cache WHERE kind!='template' OR phase!='committed')").Scan(&diskRetained); err != nil {
-			n.ledgerErr = err
+			n.latchLedgerErrLocked(err)
 			return true, errors.New("node disk resource custody unavailable")
 		}
 		diskRetained = diskRetained || n.committedDiskBytes != 0 || n.committedDiskInodes != 0 || n.pendingDiskBytes != 0 || n.pendingDiskInodes != 0
@@ -1801,8 +1834,8 @@ func (n *NodeResources) ConfirmAbsent(sid, owner string) error {
 	delete(n.removing, sid)
 	if err == nil {
 		n.forgetResidentLocked(sid, removed)
-	} else if err != errResidentOwner {
-		n.ledgerErr = err
+	} else if err != errResidentOwner && !errors.Is(err, errRuntimeCPURetireBusy) {
+		n.latchLedgerErrLocked(err)
 	}
 	n.publishCapacityLocked()
 	n.drainLocked()
@@ -1821,7 +1854,7 @@ func (n *NodeResources) residentIdentity(sid, owner string) (RunIdentity, bool, 
 	}
 	if err != nil {
 		n.mu.Lock()
-		n.ledgerErr = err
+		n.latchLedgerErrLocked(err)
 		n.publishCapacityLocked()
 		n.mu.Unlock()
 		return id, false, err

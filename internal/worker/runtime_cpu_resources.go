@@ -29,7 +29,10 @@ type RuntimeCPUConfig struct {
 	ScaleByVCPU bool   `json:"scaleByVcpu,omitempty"`
 }
 
+var errRuntimeCPURetireBusy = errors.New("runtime CPU cgroup retirement busy")
+
 const (
+	runtimeCPUCustodyUnknownReason     = "runtime-cpu-original-custody-unknown"
 	runtimeCPUResourcePolicyDefinition = "policy (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL CHECK(version=2), memory_mode TEXT NOT NULL, pool INTEGER NOT NULL, cpu_root_receipt TEXT NOT NULL, cpu_authority_receipt TEXT NOT NULL, cpu_quota_us INTEGER NOT NULL, cpu_period_us INTEGER NOT NULL, cpu_weight INTEGER NOT NULL)"
 	runtimeCPUResourceRunDefinition    = "runtime_cpu_run (sid TEXT PRIMARY KEY REFERENCES resident(sid) ON DELETE CASCADE, owner TEXT NOT NULL, operation TEXT NOT NULL UNIQUE, receipt TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('intent','configured','unknown','retired')))"
 )
@@ -406,17 +409,29 @@ func (n *NodeResources) recoverRuntimeCPURuns() error {
 	return unknown
 }
 
-func (n *NodeResources) promoteRuntimeCPUCharge(sid string) (int64, error) {
+func (n *NodeResources) promoteRuntimeCPUCharge(sid, reason string) (int64, error) {
 	var charged, maximum int64
 	err := n.batcher.Do(context.Background(), n.db, func(tx *sql.Tx) error {
 		if err := tx.QueryRow("SELECT charged,bytes FROM resident WHERE sid=?", sid).Scan(&charged, &maximum); err != nil {
 			return err
 		}
-		_, err := tx.Exec("UPDATE resident SET phase='unknown',reason='runtime-cpu-original-custody-unknown',charged=bytes WHERE sid=?", sid)
-		if err == nil && n.cfg.Disk != nil {
-			_, err = tx.Exec("UPDATE disk_resident SET phase='unknown',reason='runtime-cpu-original-custody-unknown' WHERE sid=?", sid)
+		result, err := tx.Exec("UPDATE resident SET phase='unknown',reason=?,charged=bytes WHERE sid=?", reason, sid)
+		if err != nil {
+			return err
 		}
-		return err
+		if affected, err := result.RowsAffected(); err != nil || affected != 1 {
+			return errors.New("runtimeCPU resident reservation missing during charge promotion")
+		}
+		if n.cfg.Disk != nil {
+			result, err = tx.Exec("UPDATE disk_resident SET phase='unknown',reason=? WHERE sid=?", reason, sid)
+			if err != nil {
+				return err
+			}
+			if affected, err := result.RowsAffected(); err != nil || affected != 1 {
+				return errors.New("runtimeCPU disk reservation missing during charge promotion")
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return 0, err
@@ -424,24 +439,39 @@ func (n *NodeResources) promoteRuntimeCPUCharge(sid string) (int64, error) {
 	return maximum - charged, nil
 }
 
+// Verified custody is still intact. Reserve the full promise for this SID
+// until the same handle can retire; only a failed promotion fences the node.
+func (n *NodeResources) runtimeCPURetireBusy(sid string, cause error) error {
+	delta, err := n.promoteRuntimeCPUCharge(sid, "runtime-cpu-retire-busy")
+	n.mu.Lock()
+	n.committed += delta
+	n.latchLedgerErrLocked(err)
+	n.publishCapacityLocked()
+	n.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return cause
+}
+
 // Only for exclusive open/recovery before the authority is published.
 func (n *NodeResources) runtimeCPUUnknownLocked(sid string, cause error) error {
-	delta, err := n.promoteRuntimeCPUCharge(sid)
+	delta, err := n.promoteRuntimeCPUCharge(sid, runtimeCPUCustodyUnknownReason)
 	n.committed += delta
-	n.ledgerErr = errors.Join(cause, err)
+	n.latchLedgerErrLocked(errors.Join(cause, err))
 	n.publishCapacityLocked()
 	return n.ledgerErr
 }
 
 func (n *NodeResources) runtimeCPUUnknown(sid string, cause error) error {
 	n.mu.Lock()
-	n.ledgerErr = cause
+	n.latchLedgerErrLocked(cause)
 	n.publishCapacityLocked()
 	n.mu.Unlock()
-	delta, err := n.promoteRuntimeCPUCharge(sid)
+	delta, err := n.promoteRuntimeCPUCharge(sid, runtimeCPUCustodyUnknownReason)
 	n.mu.Lock()
 	n.committed += delta
-	n.ledgerErr = errors.Join(cause, err)
+	n.latchLedgerErrLocked(errors.Join(cause, err))
 	n.publishCapacityLocked()
 	err = n.ledgerErr
 	n.mu.Unlock()
@@ -717,6 +747,9 @@ func (n *NodeResources) retireRuntimeCPURun(sid string) error {
 		return n.runtimeCPUUnknown(sid, errors.New("in-memory original runtimeCPU custody differs from its durable receipt"))
 	}
 	if err = run.Retire(); err != nil {
+		if errors.Is(err, errRuntimeCPURetireBusy) {
+			return n.runtimeCPURetireBusy(sid, err)
+		}
 		return n.runtimeCPUUnknown(sid, err)
 	}
 	if err = n.persistRuntimeCPUReceipt(sid, record.operation, record.encoded, run.Receipt(), "retired"); err != nil {

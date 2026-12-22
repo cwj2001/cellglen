@@ -314,9 +314,12 @@ func TestRuntimeCPUModuleRootIdentityDrift(t *testing.T) {
 }
 
 func TestRuntimeCPUModuleRetirementRequiresBothEmptySignals(t *testing.T) {
-	for _, test := range []struct{ procs, events string }{
-		{procs: "123\n", events: "populated 0\nfrozen 0\n"},
-		{procs: "", events: "populated 1\nfrozen 0\n"},
+	for _, test := range []struct {
+		procs, events string
+		busy          bool
+	}{
+		{procs: "123\n", events: "populated 0\nfrozen 0\n", busy: true},
+		{procs: "", events: "populated 1\nfrozen 0\n", busy: true},
 		{procs: "", events: "frozen 0\n"},
 		{procs: "", events: "populated 0\npopulated 1\n"},
 		{procs: "0\n", events: "populated 0\n"},
@@ -325,7 +328,9 @@ func TestRuntimeCPUModuleRetirementRequiresBothEmptySignals(t *testing.T) {
 		run, _, child := runtimeCPUTestObservation(t)
 		runtimeCPUTestWrite(t, child, "cgroup.procs", test.procs)
 		runtimeCPUTestWrite(t, child, "cgroup.events", test.events)
-		if err := run.Retire(); err == nil || run.Receipt().Retired || !run.draining {
+		// Even at the deadline, malformed controls must not be treated as busy.
+		err := run.retire(0, runtimeCPURetirePoll, time.Now, time.Sleep, nil)
+		if err == nil || errors.Is(err, errRuntimeCPURetireBusy) != test.busy || run.Receipt().Retired || !run.draining {
 			t.Fatalf("unsafe retirement: procs=%q events=%q err=%v", test.procs, test.events, err)
 		}
 	}
@@ -483,6 +488,7 @@ func TestRuntimeCPUModuleStatusRejectsUnknownEventsAndProcesses(t *testing.T) {
 }
 
 func TestRuntimeCPUModuleRetirementSettlementPolling(t *testing.T) {
+	const polls = int(runtimeCPURetireTimeout / runtimeCPURetirePoll)
 	t.Run("transient procs and populated settle", func(t *testing.T) {
 		run, _, child := runtimeCPUTestObservation(t)
 		runtimeCPUTestWrite(t, child, "cgroup.procs", "4242\n")
@@ -496,8 +502,8 @@ func TestRuntimeCPUModuleRetirementSettlementPolling(t *testing.T) {
 			runtimeCPURetirePoll,
 			func() time.Time { return cur },
 			func(d time.Duration) {
-				if d != runtimeCPURetirePoll {
-					t.Fatalf("unexpected sleep duration %v", d)
+				if sleeps == 0 && d != 5*time.Millisecond {
+					t.Fatalf("unexpected initial sleep duration %v", d)
 				}
 				cur = cur.Add(d)
 				sleeps++
@@ -574,10 +580,10 @@ func TestRuntimeCPUModuleRetirementSettlementPolling(t *testing.T) {
 				return nil
 			},
 		)
-		if err == nil || run.Receipt().Retired || !run.draining {
+		if !errors.Is(err, errRuntimeCPURetireBusy) || run.Receipt().Retired || !run.draining {
 			t.Fatalf("persistent populated did not fail closed: err=%v receipt=%+v draining=%v", err, run.Receipt(), run.draining)
 		}
-		if elapsed := cur.Sub(start); elapsed != runtimeCPURetireTimeout || sleeps != 50 || removes != 0 {
+		if elapsed := cur.Sub(start); elapsed != runtimeCPURetireTimeout || sleeps != polls || removes != 0 {
 			t.Fatalf("unexpected poll bounds: elapsed=%v sleeps=%d removes=%d", elapsed, sleeps, removes)
 		}
 	})
@@ -602,10 +608,10 @@ func TestRuntimeCPUModuleRetirementSettlementPolling(t *testing.T) {
 				return unix.EBUSY
 			},
 		)
-		if !errors.Is(err, unix.EBUSY) || run.Receipt().Retired || !run.draining {
+		if !errors.Is(err, errRuntimeCPURetireBusy) || !errors.Is(err, unix.EBUSY) || run.Receipt().Retired || !run.draining {
 			t.Fatalf("persistent EBUSY did not fail closed: err=%v receipt=%+v draining=%v", err, run.Receipt(), run.draining)
 		}
-		if elapsed := cur.Sub(start); elapsed != runtimeCPURetireTimeout || sleeps != 50 || removes != 51 {
+		if elapsed := cur.Sub(start); elapsed != runtimeCPURetireTimeout || sleeps != polls || removes != sleeps+1 {
 			t.Fatalf("unexpected EBUSY poll bounds: elapsed=%v sleeps=%d removes=%d", elapsed, sleeps, removes)
 		}
 	})
@@ -625,7 +631,7 @@ func TestRuntimeCPUModuleRetirementSettlementPolling(t *testing.T) {
 				},
 				func(int, string) error { return errno },
 			)
-			if !errors.Is(err, errno) || run.Receipt().Retired || sleeps != 0 {
+			if !errors.Is(err, errno) || errors.Is(err, errRuntimeCPURetireBusy) || run.Receipt().Retired || sleeps != 0 {
 				t.Fatalf("errno=%v should fail immediately: err=%v retired=%v sleeps=%d", errno, err, run.Receipt().Retired, sleeps)
 			}
 		}
@@ -657,7 +663,7 @@ func TestRuntimeCPUModuleRetirementSettlementPolling(t *testing.T) {
 				return nil
 			},
 		)
-		if err == nil || run.Receipt().Retired || sleeps != 1 || removes != 0 {
+		if err == nil || errors.Is(err, errRuntimeCPURetireBusy) || run.Receipt().Retired || sleeps != 1 || removes != 0 {
 			t.Fatalf("identity drift mid-poll did not fail immediately: err=%v retired=%v sleeps=%d removes=%d", err, run.Receipt().Retired, sleeps, removes)
 		}
 	})

@@ -233,7 +233,8 @@ func TestRuntimeCPUActualExternalPlacement(t *testing.T) {
 		_ = claim.Finish(true, false)
 		t.Fatal("second placement admitted after the single start attempt")
 	}
-	fd, err := syscall.Open(filepath.Join(root, placement.Name), syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	childPath := filepath.Join(root, placement.Name)
+	fd, err := syscall.Open(childPath, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		_ = claim.Finish(true, false)
 		t.Fatal(err)
@@ -263,14 +264,14 @@ func TestRuntimeCPUActualExternalPlacement(t *testing.T) {
 	}
 	_ = command.Process.Kill()
 	_ = command.Wait()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for resources.ConfirmAbsent(sid, filepath.Join(base, "placement-home")) != nil {
 		if time.Now().After(deadline) {
 			t.Fatal("externally placed original group did not retire after process exit")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if _, err = os.Lstat(placement.Path); !errors.Is(err, os.ErrNotExist) {
+	if _, err = os.Lstat(childPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("retired placement child remains: %v", err)
 	}
 }

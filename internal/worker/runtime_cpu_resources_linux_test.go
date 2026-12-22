@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"net/url"
 	"os"
@@ -594,6 +595,258 @@ func TestRuntimeCPUOriginalPendingIntentSurvivesRestartWithoutAdoption(t *testin
 	}
 	if admission := n.Admission(1, 1); admission.Accepting || admission.Reason != "node resource ledger unavailable" {
 		t.Fatalf("pending original intent did not fence admission: %+v", admission)
+	}
+}
+
+// Bind an ordinary directory to a real reservation and durable receipt. Only
+// the two control files needed for retirement are present; no process is run.
+func runtimeCPURetirementClaim(t *testing.T, disk bool) (*StartupClaim, *RuntimeCPURun, string) {
+	t.Helper()
+	n := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "node"))
+	root, path, id := runtimeCPUTestRoot(t)
+	n.cfg.RuntimeCPU.Root = path
+	n.runtimeCPU.receipt.RootPath, n.runtimeCPU.receipt.Root = path, id
+	n.cfg.MemoryPolicy, n.cfg.StartupMemoryPercent = MeasuredHeadroom, 25
+	n.frame = resourceFrame{at: time.Now(), capacity: 4000, freeCPU: 4000, memory: 16 << 30, memoryTotal: 32 << 30}
+	runtimeCPUEnrollSQL(t, n)
+	var diskBytes, inodes int64
+	if disk {
+		n.cfg.Disk, n.frame.disk = testDiskConfig(path), testDiskFrame()
+		_, err := n.db.Exec("CREATE TABLE " + diskResidentDefinition)
+		fcMust(t, err)
+		diskBytes, inodes = 1<<30, n.cfg.Disk.PerSandboxHostInodes
+	}
+	claim, err := n.AcquireWithDisk(t.Context(), "retiring", "/owned/home", 1000, 1<<30, diskBytes, inodes)
+	fcMust(t, err)
+	receipt := runtimeCPUSQLIntent(t, n, claim.sid)
+	encoded, err := runtimeCPUEncodeReceipt(receipt)
+	fcMust(t, err)
+	child := filepath.Join(path, receipt.Spec.Name)
+	fcMust(t, os.Mkdir(child, 0700))
+	dir, err := runtimeCPUOpenDirectory(child)
+	fcMust(t, err)
+	receipt.Child, err = runtimeCPUIdentity(dir)
+	fcMust(t, err)
+	receipt.Created, receipt.Configured = true, true
+	run := &RuntimeCPURun{root: root, child: dir, receipt: receipt}
+	fcMust(t, claim.completeRuntimeCPUCreation(run, nil, receipt.Spec.OperationID, encoded))
+	runtimeCPUTestWrite(t, child, "cgroup.procs", "")
+	runtimeCPUTestWrite(t, child, "cgroup.events", "populated 1\n")
+	return claim, run, child
+}
+
+func checkRuntimeCPURetireBusy(t *testing.T, n *NodeResources, sid string, run *RuntimeCPURun) {
+	t.Helper()
+	var phase, reason string
+	var charge int64
+	fcMust(t, n.db.QueryRow("SELECT phase,reason,charged FROM resident WHERE sid=?", sid).Scan(&phase, &reason, &charge))
+	if phase != "unknown" || reason != "runtime-cpu-retire-busy" || charge != 1<<30 || n.committed != charge {
+		t.Fatalf("busy resident: phase=%q reason=%q charge=%d committed=%d", phase, reason, charge, n.committed)
+	}
+	record, err := n.readRuntimeCPURun(sid)
+	if err != nil || record.state != "configured" || record.receipt != run.Receipt() || n.runtimeCPU.runs[sid] != run || !run.draining {
+		t.Fatalf("lost original custody: record=%+v err=%v", record, err)
+	}
+	var admission ResourceAdmission
+	if n.cfg.Disk == nil {
+		admission = n.Admission(500, 1<<30)
+	} else {
+		var bytes, inodes int64
+		fcMust(t, n.db.QueryRow("SELECT phase,reason,disk_bytes,disk_inodes FROM disk_resident WHERE sid=?", sid).Scan(&phase, &reason, &bytes, &inodes))
+		if phase != "unknown" || reason != "runtime-cpu-retire-busy" || bytes != 1<<30 || inodes != n.cfg.Disk.PerSandboxHostInodes || n.committedDiskBytes != bytes || n.committedDiskInodes != inodes {
+			t.Fatalf("busy disk reservation: phase=%q reason=%q bytes=%d inodes=%d", phase, reason, bytes, inodes)
+		}
+		admission = n.AdmissionWithDisk(500, 1<<30, bytes, inodes)
+	}
+	if n.ledgerErr != nil || !admission.Accepting || admission.AvailableMemoryBytes != n.cfg.MemoryPoolBytes-charge {
+		t.Fatalf("busy resident fenced or mischarged other work: ledger=%v admission=%+v", n.ledgerErr, admission)
+	}
+}
+
+func allowRuntimeCPURemoval(t *testing.T, run *RuntimeCPURun, child string) {
+	t.Helper()
+	// Unlike cgroupfs, a temp directory needs its ordinary control files
+	// unlinked before the original directory can be removed.
+	run.removeDir = func(fd int, name string) error {
+		fcMust(t, os.Remove(filepath.Join(child, "cgroup.procs")))
+		fcMust(t, os.Remove(filepath.Join(child, "cgroup.events")))
+		return unix.Unlinkat(fd, name, unix.AT_REMOVEDIR)
+	}
+}
+
+func TestRuntimeCPUConfirmAbsentBusyRetainsAndRefundsFullCharge(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		claim, run, child := runtimeCPURetirementClaim(t, false)
+		n, sid, owner := claim.node, claim.sid, run.Receipt().Spec.Home
+		fcMust(t, claim.Finish(true, true))
+		if n.committed != 0 {
+			t.Fatalf("ready measured resident still charged %d", n.committed)
+		}
+		start := time.Now()
+		err := n.ConfirmAbsent(sid, owner)
+		if !errors.Is(err, errRuntimeCPURetireBusy) || time.Since(start) != 2*time.Second {
+			t.Fatalf("populated timeout after %v: %v", time.Since(start), err)
+		}
+		checkRuntimeCPURetireBusy(t, n, sid, run)
+
+		// Even after populated clears, rmdir can still be busy. A second
+		// timeout must not debit the already promoted resident again.
+		runtimeCPUTestWrite(t, child, "cgroup.events", "populated 0\n")
+		run.removeDir = func(int, string) error { return unix.EBUSY }
+		err = n.ConfirmAbsent(sid, owner)
+		if !errors.Is(err, errRuntimeCPURetireBusy) || !errors.Is(err, unix.EBUSY) {
+			t.Fatalf("rmdir timeout lost busy classification or errno: %v", err)
+		}
+		checkRuntimeCPURetireBusy(t, n, sid, run)
+
+		allowRuntimeCPURemoval(t, run, child)
+		fcMust(t, n.ConfirmAbsent(sid, owner))
+		if _, err := os.Stat(child); !errors.Is(err, os.ErrNotExist) || !run.Receipt().Retired || n.runtimeCPU.runs[sid] != nil {
+			t.Fatalf("original child not retired on retry: %v", err)
+		}
+		var residents, receipts int
+		fcMust(t, n.db.QueryRow("SELECT (SELECT COUNT(*) FROM resident), (SELECT COUNT(*) FROM runtime_cpu_run)").Scan(&residents, &receipts))
+		if a := n.Admission(500, 1<<30); residents != 0 || receipts != 0 || n.committed != 0 || n.ledgerErr != nil || !a.Accepting || a.AvailableMemoryBytes != n.cfg.MemoryPoolBytes {
+			t.Fatalf("retry did not refund the full promise: residents=%d receipts=%d committed=%d ledger=%v admission=%+v", residents, receipts, n.committed, n.ledgerErr, a)
+		}
+	})
+}
+
+func TestRuntimeCPUBeginNativeBusyRetainsFullPromise(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		original, run, _ := runtimeCPURetirementClaim(t, true)
+		n, sid := original.node, original.sid
+		fcMust(t, original.Finish(true, true))
+		// The previous accepted birth has ended; only the group is draining.
+		_, err := n.db.Exec("UPDATE resident SET pid=?,start_ticks=1 WHERE sid=?", math.MaxInt32, sid)
+		fcMust(t, err)
+		claim, err := n.AcquireWithDisk(t.Context(), sid, run.Receipt().Spec.Home, 1000, 1<<30, original.diskBytes, original.diskInodes)
+		fcMust(t, err)
+		if n.committed != 256<<20 {
+			t.Fatalf("expected only the startup forecast, got %d", n.committed)
+		}
+		if err := claim.BeginNative(); !errors.Is(err, errRuntimeCPURetireBusy) || claim.nativeIntent || !claim.runtimeCPUUnknown {
+			t.Fatalf("busy previous group did not stop the new claim before intent: %v", err)
+		}
+		checkRuntimeCPURetireBusy(t, n, sid, run)
+		fcMust(t, claim.Finish(false, false))
+		if n.cpu != 0 || n.pending != 0 || n.claims[sid] != nil {
+			t.Fatal("failed claim retained startup resources")
+		}
+		checkRuntimeCPURetireBusy(t, n, sid, run)
+	})
+}
+
+func TestRuntimeCPUReacquireBusyKeepsPromotedCharge(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		original, run, child := runtimeCPURetirementClaim(t, true)
+		n, sid, owner := original.node, original.sid, run.Receipt().Spec.Home
+		fcMust(t, original.Finish(true, true))
+		_, err := n.db.Exec("UPDATE resident SET pid=?,start_ticks=1 WHERE sid=?", math.MaxInt32, sid)
+		fcMust(t, err)
+		if err := n.ConfirmAbsent(sid, owner); !errors.Is(err, errRuntimeCPURetireBusy) {
+			t.Fatalf("expected a busy original group: %v", err)
+		}
+		checkRuntimeCPURetireBusy(t, n, sid, run)
+
+		claim, err := n.AcquireWithDisk(t.Context(), sid, owner, 1000, 1<<30, original.diskBytes, original.diskInodes, 1024)
+		fcMust(t, err)
+		if n.pending != 256<<20 {
+			t.Fatalf("startup forecast changed to %d", n.pending)
+		}
+		checkRuntimeCPURetireBusy(t, n, sid, run)
+		var guest int64
+		fcMust(t, n.db.QueryRow("SELECT guest_inodes FROM disk_resident WHERE sid=?", sid).Scan(&guest))
+		if guest != 1024 {
+			t.Fatalf("reacquisition lost guest inode update: %d", guest)
+		}
+
+		// Observe both budgets while Retire holds the run lock, before the
+		// timeout could mask a premature refund by promoting the row again.
+		result := make(chan error, 1)
+		go func() { result <- claim.BeginNative() }()
+		time.Sleep(time.Second)
+		var charged int64
+		fcMust(t, n.db.QueryRow("SELECT charged FROM resident WHERE sid=?", sid).Scan(&charged))
+		if s := n.ObserveCapacity(t.Context()); charged != 1<<30 || s.CommittedMemoryBytes != charged || s.AvailableMemoryBytes != n.cfg.MemoryPoolBytes-charged {
+			t.Fatalf("retirement exposed unearned headroom: charged=%d capacity=%+v", charged, s)
+		}
+		if err := <-result; !errors.Is(err, errRuntimeCPURetireBusy) {
+			t.Fatalf("expected busy retirement during startup: %v", err)
+		}
+		checkRuntimeCPURetireBusy(t, n, sid, run)
+		fcMust(t, claim.Finish(false, false))
+		checkRuntimeCPURetireBusy(t, n, sid, run)
+
+		runtimeCPUTestWrite(t, child, "cgroup.events", "populated 0\n")
+		allowRuntimeCPURemoval(t, run, child)
+		fcMust(t, n.ConfirmAbsent(sid, owner))
+		if s := n.Status(); !run.Receipt().Retired || s.TrackedResidents != 0 || s.CommittedMemoryBytes != 0 || s.PendingMemoryBytes != 0 || s.CommittedDiskBytes != 0 || s.CommittedDiskInodes != 0 || n.ledgerErr != nil {
+			t.Fatalf("retirement did not settle the promoted reservation: %+v", s)
+		}
+	})
+}
+
+func TestRuntimeCPUFinishBusyDoesNotForgetResident(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		claim, run, _ := runtimeCPURetirementClaim(t, false)
+		// A no-effect Finish must still respect the durable group it finds.
+		if err := claim.Finish(false, false); !errors.Is(err, errRuntimeCPURetireBusy) {
+			t.Fatalf("busy removal returned %v", err)
+		}
+		checkRuntimeCPURetireBusy(t, claim.node, claim.sid, run)
+	})
+}
+
+func TestRuntimeCPURetireBusyPromotionFailureFencesAdmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		claim, run, _ := runtimeCPURetirementClaim(t, true)
+		n, sid, owner := claim.node, claim.sid, run.Receipt().Spec.Home
+		fcMust(t, claim.Finish(true, true))
+		_, err := n.db.Exec("CREATE TRIGGER fail_promotion BEFORE UPDATE ON disk_resident BEGIN SELECT RAISE(ABORT,'disk promotion failed'); END")
+		fcMust(t, err)
+		err = n.ConfirmAbsent(sid, owner)
+		if err == nil || n.ledgerErr == nil || !strings.Contains(n.ledgerErr.Error(), "disk promotion failed") || errors.Is(n.ledgerErr, errRuntimeCPURetireBusy) {
+			t.Fatalf("promotion error not latched: err=%v ledger=%v", err, n.ledgerErr)
+		}
+		var charge int64
+		fcMust(t, n.db.QueryRow("SELECT charged FROM resident WHERE sid=?", sid).Scan(&charge))
+		if charge != 0 || n.committed != 0 || n.runtimeCPU.runs[sid] != run {
+			t.Fatalf("failed promotion was not atomic: charge=%d committed=%d", charge, n.committed)
+		}
+		prior := n.ledgerErr
+		_, err = n.db.Exec("DROP TRIGGER fail_promotion")
+		fcMust(t, err)
+		if err = n.ConfirmAbsent(sid, owner); !errors.Is(err, errRuntimeCPURetireBusy) || n.ledgerErr != prior {
+			t.Fatalf("later busy retirement changed an existing fence: err=%v ledger=%v", err, n.ledgerErr)
+		}
+		if a := n.AdmissionWithDisk(500, 1<<30, claim.diskBytes, claim.diskInodes); a.Accepting || a.Reason != "node resource ledger unavailable" {
+			t.Fatalf("ledger failure did not fence admission: %+v", a)
+		}
+	})
+}
+
+func TestRuntimeCPUConfirmAbsentIdentityDriftFencesAndWarnsOnce(t *testing.T) {
+	claim, _, child := runtimeCPURetirementClaim(t, false)
+	n := claim.node
+	fcMust(t, claim.Finish(true, true))
+	fcMust(t, os.Rename(child, child+"-original"))
+	fcMust(t, os.Mkdir(child, 0700))
+
+	var logs strings.Builder
+	defer slog.SetDefault(slog.Default())
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	for range 2 {
+		err := n.ConfirmAbsent(claim.sid, "/owned/home")
+		if err == nil || errors.Is(err, errRuntimeCPURetireBusy) || n.ledgerErr == nil || n.committed != 1<<30 {
+			t.Fatalf("replaced group did not fence custody: err=%v ledger=%v committed=%d", err, n.ledgerErr, n.committed)
+		}
+	}
+	if a := n.Admission(500, 1<<30); a.Accepting || a.Reason != "node resource ledger unavailable" {
+		t.Fatalf("custody loss did not fence admission: %+v", a)
+	}
+	if got := logs.String(); strings.Count(got, "node resource ledger unavailable; admission fenced") != 1 || !strings.Contains(got, "level=WARN") || !strings.Contains(got, `error="runtime CPU child path identity changed"`) {
+		t.Fatalf("expected one structured custody warning, got %q", got)
 	}
 }
 
