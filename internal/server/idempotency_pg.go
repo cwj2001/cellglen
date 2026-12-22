@@ -165,6 +165,10 @@ func (s *sandboxGateway) postgresKeyedCreate(w http.ResponseWriter, r *http.Requ
 		req := r.WithContext(ctx)
 		req.Body = io.NopCloser(bytes.NewReader(raw))
 		e.capture(req, next)
+		// The capture writer is isolated from the outer write guard.
+		if e.bindErr != nil {
+			recordWriteError(w, e.bindErr)
+		}
 		if err := s.idempotency.finishPostgres(ctx, e, token); err != nil {
 			recordWriteError(w, err)
 			if !e.completed() {

@@ -13,7 +13,9 @@ import (
 )
 
 const (
-	defaultTerminalRetention      = 5 * time.Minute
+	// Keep operation results and binding tombstones beyond the controller's
+	// ten-minute keyed-create replay window, including lost replies.
+	defaultTerminalRetention      = 15 * time.Minute
 	defaultAbandonedStartingGrace = 2 * time.Minute
 	terminalPruneInterval         = 10 * time.Second
 	terminalPruneScanLimit        = 4096

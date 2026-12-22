@@ -336,34 +336,58 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 		reject(w, 400, err.Error())
 		return
 	}
-	selection := trace.Start(phasetrace.CategoryCreate, "placement")
-	node, err := s.router.resolve(snapshotID)
-	selection.End()
+	dynCreds, err := s.resolveNetworkRules(r.Context(), request.networkRules)
 	if err != nil {
-		s.instanceError(w, err)
+		reject(w, 400, err.Error())
 		return
 	}
-	// A snapshot has exactly one possible owner. Never move it to satisfy
-	// a selector, or silently ignore a hard constraint.
-	s.router.mu.RLock()
-	matches := request.NodeSelector == nil || request.NodeSelector.Matches(s.cfg.NodeLabels[node.config.ID])
-	allowed := s.router.byID[node.config.ID] == node && s.router.allowsScheduling(node, request.Tolerations)
-	sharedDirsAllowed := node.info.AllowsSharedDirs(request.SharedDirs)
-	s.router.mu.RUnlock()
-	if !sharedDirsAllowed {
-		reject(w, http.StatusConflict, "snapshot owner does not permit the requested shared directories")
-		return
-	}
-	if !matches {
-		s.creationError(w, ErrNoMatchingLabelNode)
-		return
-	}
-	if !allowed {
-		s.rejectCapacity(w, "no accepting execution node")
-		return
+	defer egressbroker.ClearDynamicRoutes(dynCreds)
+
+	selection := trace.Start(phasetrace.CategoryCreate, "placement")
+	var node *executionNode
+	if entry := keyedEntry(r.Context()); entry != nil && entry.replaying {
+		var complete func()
+		node, complete, err = s.router.boundCreateNode(entry)
+		selection.End()
+		if err != nil {
+			s.rejectCapacity(w, "snapshot owner unavailable")
+			return
+		}
+		defer complete()
+		if tag, ok := core.ExecutionIDTag(snapshotID); !ok || tag != node.info.RouteTag {
+			s.instanceError(w, nodeagent.ErrNotFound)
+			return
+		}
+	} else {
+		node, err = s.router.resolve(snapshotID)
+		selection.End()
+		if err != nil {
+			s.instanceError(w, err)
+			return
+		}
+		// Only fresh admissions compete for placement. A replay is already
+		// pinned to the same snapshot, request fingerprint and incarnation.
+		s.router.mu.RLock()
+		matches := request.NodeSelector == nil || request.NodeSelector.Matches(s.cfg.NodeLabels[node.config.ID])
+		allowed := s.router.byID[node.config.ID] == node && s.router.allowsScheduling(node, request.Tolerations)
+		sharedDirsAllowed := node.info.AllowsSharedDirs(request.SharedDirs)
+		s.router.mu.RUnlock()
+		if !sharedDirsAllowed {
+			reject(w, http.StatusConflict, "snapshot owner does not permit the requested shared directories")
+			return
+		}
+		if !matches {
+			s.creationError(w, ErrNoMatchingLabelNode)
+			return
+		}
+		if !allowed {
+			s.rejectCapacity(w, "no accepting execution node")
+			return
+		}
 	}
 	command, err := s.createRequestFor(r, node, "", seconds)
 	if err != nil {
+		recordWriteError(w, err)
 		reject(w, 503, "sandbox identity unavailable")
 		return
 	}
@@ -376,15 +400,7 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 	if routes := request.egress.RequestedCredentialRoutes(); len(routes) > 0 {
 		command.Egress = egress.Request{Native: &egress.Selection{Mode: egress.Deny, CredentialRoutes: routes}}
 	}
-	if len(request.networkRules) > 0 {
-		dynCreds, rErr := s.resolveNetworkRules(r.Context(), request.networkRules)
-		if rErr != nil {
-			reject(w, 400, rErr.Error())
-			return
-		}
-		defer egressbroker.ClearDynamicRoutes(dynCreds)
-		command.DynamicCredentials = egressbroker.CloneDynamicRoutes(dynCreds)
-	}
+	command.DynamicCredentials = dynCreds
 	var release func()
 	if s.router.burst != nil {
 		release = s.router.burst.Acquire(node.config.ID, time.Now())
@@ -395,8 +411,6 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 	if release != nil {
 		release()
 	}
-	egressbroker.ClearDynamicRoutes(command.DynamicCredentials)
-	command.DynamicCredentials = nil
 	if err != nil {
 		if needsOrphanReclaim(r.Context(), err) {
 			s.reclaimOrphanedExecution(node, command.ID)

@@ -231,6 +231,209 @@ func TestAsyncLifecycleMetering(t *testing.T) {
 	}
 }
 
+func TestDrainPlansOnlyCancellableStarts(t *testing.T) {
+	for _, async := range []bool{false, true} {
+		t.Run(fmt.Sprintf("async=%t", async), func(t *testing.T) {
+			f, engine, boot := asyncHTTPFixture(t, "node-a", 2, 0, true, false)
+			node := f.app.router.nodes()[0]
+			path := "/sandboxes"
+			if async {
+				path += "?async=true"
+			}
+			submitted := make(chan *httptest.ResponseRecorder, 1)
+			go func() { submitted <- submitAsync(f, path, "", "", `{}`) }()
+			var id string
+			select {
+			case id = <-engine.entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("startup never reached the engine")
+			}
+			ctx := nodeagent.WithDrainPolicyVersion(t.Context(), 2)
+			if err := node.service.ApplyPolicy(ctx, nodeagent.NodePolicy{Version: 2, Draining: true, MaxInstances: 2, MaxSnapshots: 4}); err != nil {
+				t.Fatal(err)
+			}
+			backend := startupDrainBackend{NodeAgentDrainBackend{ResolveNode: func(string) (nodeagent.Service, core.ExecutionOwner, error) {
+				return node.service, node.info.Owner, nil
+			}}}
+			evictor, err := NewNodeDrainEvictor(NodeDrainEvictorConfig{Backend: backend})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := DrainEvictionReport{Remaining: 1, Skipped: 1}
+			if async {
+				want = DrainEvictionReport{Terminated: 1}
+			}
+			for _, dry := range []bool{true, false} {
+				planCtx := context.WithValue(ctx, drainStartupsKey{}, make(map[string]bool))
+				targets, err := f.app.listDrainTargets(planCtx, node.config.ID)
+				if err != nil || len(targets) != 1 || targets[0].SandboxID != id {
+					t.Fatalf("drain inventory: %+v %v", targets, err)
+				}
+				got, err := evictor.Drain(planCtx, node.config.ID, targets, NodeDrainOptions{DryRun: dry}, nil)
+				if err != nil || got != want {
+					t.Fatalf("dry=%t: %+v %v, want %+v", dry, got, err, want)
+				}
+			}
+			boot()
+			if w := <-submitted; async {
+				if acceptedSandbox(t, w) != id {
+					t.Fatal("drain retired the wrong startup")
+				}
+			} else if requireKeyedCreate(t, w) != id {
+				t.Fatal("drain interfered with synchronous startup")
+			}
+		})
+	}
+}
+
+func TestIntentAndForkMetering(t *testing.T) {
+	for _, remote := range []bool{false, true} {
+		t.Run(fmt.Sprintf("remote=%t", remote), func(t *testing.T) {
+			f, _, boot := asyncHTTPFixture(t, "node-a", 5, 0, remote, false)
+			backend := &sandboxEventBackend{}
+			f.app.eventSink = observability.NewAsyncEventSink(backend, observability.AsyncSinkOptions{})
+			t.Cleanup(func() { f.app.closeEventSink() })
+			if !remote {
+				f.app.wireEmbeddedEvents(f.app.router.nodes()[0].service)
+			}
+			release := holdAsyncSlot(t, f)
+			post := func(async bool) string {
+				t.Helper()
+				path, status := "/v1/create-intents", 201
+				if async {
+					path, status = path+"?async=true", 202
+				}
+				body := asyncIntentBody(f, fmt.Sprintf("intent-%t", async))
+				result := f.request(f.public, "POST", path, body, nil, status)
+				replay := f.request(f.public, "POST", path, body, nil, status)
+				if replay["sandboxID"] != result["sandboxID"] {
+					t.Fatal("intent replay changed identity")
+				}
+				return result["sandboxID"].(string)
+			}
+			asyncID := post(true)
+			release()
+			boot()
+			waitHTTPAutoPause(t, f, asyncID, "running")
+			f.app.metering.Wait()
+			syncID := post(false)
+			wantCreated := map[string]int{syncID: 1, asyncID: 1}
+			fork := submitAsync(f, "/sandboxes/"+syncID+"/fork", "", "", `{"count":1}`)
+			var children []struct{ Sandbox struct{ SandboxID string } }
+			if fork.Code != 201 || json.Unmarshal(fork.Body.Bytes(), &children) != nil || len(children) != 1 || children[0].Sandbox.SandboxID == "" {
+				t.Fatalf("snapshot fork failed: status=%d", fork.Code)
+			}
+			wantCreated[children[0].Sandbox.SandboxID] = 1
+			if !remote {
+				path := "/v2/sandboxes/" + syncID + "/checkpoints/step"
+				f.request(f.public, "POST", path, `{"step":"base"}`, nil, 201)
+				w := submitAsync(f, path+"/fork", "", "", `{"step":"base","count":1}`)
+				var result forkStepResponse
+				if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Created != 1 {
+					t.Fatalf("step fork failed: status=%d created=%d failed=%d", w.Code, result.Created, result.Failed)
+				}
+				wantCreated[result.Branches[0].SandboxID] = 1
+			}
+			if err := f.app.closeEventSink(); err != nil {
+				t.Fatal(err)
+			}
+			accepted := 0
+			for _, e := range backend.events {
+				switch e.Type {
+				case observability.EventSandboxCreated:
+					wantCreated[e.SandboxID]--
+				case observability.EventSandboxAccepted:
+					if e.SandboxID != asyncID || e.Resources.MemoryMB != 128 {
+						t.Fatalf("wrong acceptance: %+v", e)
+					}
+					accepted++
+				}
+			}
+			if accepted != 1 {
+				t.Fatalf("async intent emitted %d acceptances", accepted)
+			}
+			for id, missing := range wantCreated {
+				if missing != 0 {
+					t.Fatalf("expected one creation for %s: %+v", id, backend.events)
+				}
+			}
+		})
+	}
+}
+
+type meterObservationNode struct {
+	nodeagent.Service
+	instance core.Instance
+	readyAt  time.Time
+	waits    int
+}
+
+func (n *meterObservationNode) Instance(ctx context.Context, id string) (core.Instance, error) {
+	i := n.instance
+	if !time.Now().Before(n.readyAt) {
+		i.State = "running"
+		i.ExpiresAt = time.Now().Add(time.Minute)
+	}
+	return i, nil
+}
+
+func (n *meterObservationNode) WaitReady(ctx context.Context, id string) (core.Instance, error) {
+	n.waits++
+	<-ctx.Done()
+	return core.Instance{}, ctx.Err()
+}
+
+func TestRemoteMeteringUsesStartupTimeoutNotClientWaiters(t *testing.T) {
+	for _, ready := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			app, _ := keyedCreateServer(t)
+			app.cfg.Worker.OperationTimeoutSeconds = 3
+			node := app.router.nodes()[0]
+			start := time.Now()
+			id, err := core.NewExecutionID(node.info.RouteTag, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			i := core.Instance{ID: id, Owner: node.info.Owner, State: "starting", ExpiresAt: start.Add(time.Hour)}
+			observe := &meterObservationNode{readyAt: start.Add(time.Hour)}
+			if ready {
+				i.ExpiresAt = start.Add(time.Second)
+				observe.readyAt = start.Add(2 * time.Second)
+			}
+			observe.instance = i
+			node.service = observe
+			backend := &sandboxEventBackend{}
+			app.eventSink = observability.NewAsyncEventSink(backend, observability.AsyncSinkOptions{})
+			app.meterCreate(&i, true)
+			app.metering.Wait()
+			elapsed := time.Since(start)
+			if err := app.closeEventSink(); err != nil {
+				t.Fatal(err)
+			}
+			if observe.waits != 0 || elapsed > 3*time.Second || !ready && elapsed != 3*time.Second {
+				t.Fatalf("client waits=%d metering duration=%s", observe.waits, elapsed)
+			}
+			if len(backend.events) == 0 || backend.events[0].Type != observability.EventSandboxAccepted ||
+				ready && (len(backend.events) != 2 || backend.events[1].Type != observability.EventSandboxCreated) ||
+				!ready && len(backend.events) != 1 {
+				t.Fatalf("ready=%t, events=%+v", ready, backend.events)
+			}
+		})
+	}
+}
+
+func TestFreshDefaultBindingIsCanonicalBeforeCapture(t *testing.T) {
+	s, service := keyedCreateServer(t)
+	s.cfg.DefaultStorageMode, s.cfg.DefaultStorageBindingID = "", "dataset"
+	s.bindings = map[string]core.Storage{"dataset": {}}
+	service.snapshots = make(map[string]core.Snapshot)
+	id := requireKeyedCreate(t, keyedCreate(t.Context(), s, "/sandboxes", "default", `{}`))
+	snapshot, err := service.Capture(t.Context(), id, "snapshot")
+	if err != nil || snapshot.StorageMode != "binding" || snapshot.StorageBindingID != "dataset" {
+		t.Fatalf("captured selection: mode=%q binding=%q err=%v", snapshot.StorageMode, snapshot.StorageBindingID, err)
+	}
+}
+
 func TestActiveDrainCancelsQueuedCreate(t *testing.T) {
 	f := newControllerHTTPFixtureWithCapacity(t, nil, 2, 2)
 	holdAsyncSlot(t, f)

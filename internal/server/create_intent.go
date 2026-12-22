@@ -373,15 +373,15 @@ func (s *sandboxGateway) postCreateIntent(w http.ResponseWriter, r *http.Request
 	submit := command
 	submit.TemplateManifestSHA256 = resolvedManifest
 	instance, createErr := s.router.createOnNode(r.Context(), locator.Owner.NodeID, service, submit)
+	if createErr == nil {
+		s.meterCreate(&instance, submit.Async)
+	}
 	if createErr == nil && submit.Async {
 		// The node already committed acceptance. Do not race a fast boot
 		// with another observation or disclose a provisional credential.
 		acceptedHeaders(w, r, "/v1/create-intents/"+locator.Descriptor)
 		s.writeCreateIntentStatus(w, locator, nodeagent.CreateResult{Acceptance: "accepted", State: "pending"}, http.StatusAccepted)
 		return
-	}
-	if createErr == nil {
-		s.sandboxCreated(&instance)
 	}
 	if s.createIntentRejection(w, createErr) {
 		return

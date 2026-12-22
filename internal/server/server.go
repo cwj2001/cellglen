@@ -473,6 +473,17 @@ func (s *sandboxGateway) createGuard(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *sandboxGateway) sandboxWriteAPI(op observability.Operation, next http.HandlerFunc) http.HandlerFunc {
+	if op == observability.OpCreate {
+		create := next
+		next = func(w http.ResponseWriter, r *http.Request) {
+			// Both fork routes meter only surviving children after the
+			// aggregate outcome is known. Remote agents own separate sinks.
+			if s.eventSink != nil && r.PathValue("id") != "" {
+				r = r.WithContext(nodeagent.WithForkEventSink(r.Context(), s.eventSink))
+			}
+			create(w, r)
+		}
+	}
 	return s.api(s.measure(op, s.guardWrite(s.writeGuard, next)))
 }
 
@@ -892,7 +903,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 func (s *sandboxGateway) selectFreshStorage(mode, bindingID string) (string, string, error) {
 	if mode == "" && bindingID == "" {
 		if s.cfg.DefaultStorageBindingID != "" {
-			bindingID = s.cfg.DefaultStorageBindingID
+			mode, bindingID = "binding", s.cfg.DefaultStorageBindingID
 		} else if s.cfg.DefaultStorageMode == "none" {
 			mode = "none"
 		} else {
