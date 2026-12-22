@@ -7,9 +7,11 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -80,13 +82,18 @@ func TestHTTPReconnectablePTY(t *testing.T) {
 		t.Fatalf("end of shell: %q, %v", tail, err)
 	}
 	// The final slave close can wake the pump just before Wait completes.
-	for s.shells.Len() != 0 || len(s.procs.list()) != 0 {
+	for len(s.procs.list()) != 0 {
 		select {
 		case <-ctx.Done():
 			t.Fatal("exited shell still registered")
 		case <-time.After(time.Millisecond):
 		}
 	}
+	if got := request("GET", "/pty/attach"+q+"&replay=true", "", 200); got != "28 92\r\n40 120\r\ngoodbye" {
+		t.Fatalf("post-exit replay: %q", got)
+	}
+	request("POST", "/pty/input"+q, "ignored", 409)
+	request("DELETE", "/pty"+q, "", 204)
 	request("GET", "/pty/attach"+q, "", 404)
 	q = create()
 	last := stream(q)
@@ -96,6 +103,130 @@ func TestHTTPReconnectablePTY(t *testing.T) {
 		t.Fatalf("closed shell still active: %v", err)
 	}
 	request("POST", "/pty/input"+q, "ignored", 404)
+}
+
+func TestHTTPPTYPreReservation(t *testing.T) {
+	s, h, user := newTestServer(t)
+	initTestServer(t, h, testTokenA, user, t.TempDir(), nil)
+	if err := s.shells.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s.shells = NewPTYSessionStore(PTYSessionStoreConfig{MaxSessions: 1})
+	post := func(cmd string) int {
+		return doReq(t, h, "POST", "/pty", testTokenA, strings.NewReader(cmd), nil).Code
+	}
+	if got := post(`{"process":{"cmd":"/no/such/executable"}}`); got != http.StatusNotFound {
+		t.Fatalf("failed start: %d", got)
+	}
+
+	// No command can reach cmd.Start until we release spawnMu. All but
+	// one request must already have failed admission at that point.
+	const clients = 12
+	status := make(chan int, clients)
+	s.procs.spawnMu.Lock()
+	for range clients {
+		go func() { status <- post(`{"process":{"cmd":"/bin/sh","args":["-c","read x"]}}`) }()
+	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for range clients - 1 {
+		select {
+		case got := <-status:
+			if got != http.StatusTooManyRequests {
+				t.Errorf("excess request: %d", got)
+			}
+		case <-timer.C:
+			s.procs.spawnMu.Unlock()
+			t.Fatal("excess requests reached the spawn lock")
+		}
+	}
+	s.procs.spawnMu.Unlock()
+	select {
+	case got := <-status:
+		if got != http.StatusCreated || len(s.procs.list()) != 1 {
+			t.Fatalf("reserved command did not run: %d", got)
+		}
+	case <-timer.C:
+		t.Fatal("reserved command stuck")
+	}
+}
+
+func TestHTTPPTYExitWithSlaveStillOpen(t *testing.T) {
+	s, h, user := newTestServer(t)
+	initTestServer(t, h, testTokenA, user, t.TempDir(), nil)
+	body := `{"process":{"cmd":"/bin/sh","args":["-c","stty -echo; tty; read x; printf tail"]}}`
+	rec := doReq(t, h, "POST", "/pty", testTokenA, strings.NewReader(body), nil)
+	var shell shellInfo
+	if rec.Code != 201 || json.Unmarshal(rec.Body.Bytes(), &shell) != nil {
+		t.Fatalf("create: %d %s", rec.Code, rec.Body)
+	}
+	a, err := s.shells.Attach(shell.ShellID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(a).ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, "/dev/pts/") {
+		t.Fatalf("slave: %q, %v", line, err)
+	}
+	a.Detach()
+	// Keep a second reference to the real slave past cmd.Wait. Neither the
+	// kernel nor the child will deliver an EOF to the master's blocked read.
+	slave, err := os.Open(strings.TrimSpace(line))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slave.Close()
+	procs := s.procs.list()
+	if len(procs) != 1 {
+		t.Fatalf("expected one running shell, got %d", len(procs))
+	}
+	proc, err := s.procs.lookup(&ProcessSelector{PID: &procs[0].PID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := "?shell_id=" + shell.ShellID
+	if rec := doReq(t, h, "POST", "/pty/input"+q, testTokenA, strings.NewReader("exit\n"), nil); rec.Code != 204 {
+		t.Fatalf("input: %d", rec.Code)
+	}
+	select {
+	case <-proc.doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("process teardown blocked waiting for the PTY pump")
+	}
+	out := doReq(t, h, "GET", "/pty/attach"+q+"&replay=true", testTokenA, nil, nil)
+	if out.Code != 200 || out.Body.String() != line+"tail" {
+		t.Fatalf("replay with inherited slave: %d %q", out.Code, out.Body)
+	}
+}
+
+func TestHTTPPTYFiftyShortCommands(t *testing.T) {
+	s, h, user := newTestServer(t)
+	initTestServer(t, h, testTokenA, user, t.TempDir(), nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var first string
+	for i := range 50 {
+		body := fmt.Sprintf(`{"process":{"cmd":"/bin/sh","args":["-c","printf command-%d"]}}`, i)
+		rec := doReq(t, h, "POST", "/pty", testTokenA, strings.NewReader(body), nil)
+		var shell shellInfo
+		if rec.Code != 201 || json.Unmarshal(rec.Body.Bytes(), &shell) != nil || shell.ShellID == "" {
+			t.Fatalf("command %d: %d %s", i, rec.Code, rec.Body)
+		}
+		if i == 0 {
+			first = shell.ShellID
+		}
+		req := httptest.NewRequestWithContext(ctx, "GET", "/pty/attach?shell_id="+shell.ShellID, nil)
+		req.Header.Set(accessTokenHeader, testTokenA)
+		out := httptest.NewRecorder()
+		h.ServeHTTP(out, req)
+		if out.Code != 200 || out.Body.String() != fmt.Sprintf("command-%d", i) || ctx.Err() != nil {
+			t.Fatalf("command %d output: %d %q (%v)", i, out.Code, out.Body, ctx.Err())
+		}
+	}
+	replay := doReq(t, h, "GET", "/pty/attach?shell_id="+first+"&replay=true", testTokenA, nil, nil)
+	if replay.Code != 200 || replay.Body.String() != "command-0" || s.shells.Len() != 50 {
+		t.Fatalf("retained %d sessions; first replay %d %q", s.shells.Len(), replay.Code, replay.Body)
+	}
 }
 
 func TestHTTPPTYDetachedReplayBound(t *testing.T) {

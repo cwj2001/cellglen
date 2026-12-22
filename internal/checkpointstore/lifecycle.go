@@ -7,7 +7,6 @@ import (
 	"errors"
 	"iter"
 	"regexp"
-	"sort"
 	"strings"
 	"time"
 
@@ -121,30 +120,112 @@ func (s *Store) HasPin(ctx context.Context, id, sandbox string) (bool, error) {
 	return s.hasObject(ctx, s.key("pins", pinPath(id, sandbox)))
 }
 
+func parsePinPath(path string) (string, string, error) {
+	id, name, split := strings.Cut(path, "/")
+	sandbox, found := strings.CutSuffix(name, ".json")
+	if !split || !found || !checkpointID.MatchString(id) || !pinSandboxID.MatchString(sandbox) {
+		return "", "", ErrCorrupt
+	}
+	return id, sandbox, nil
+}
+
+func (s *Store) scanPins(ctx context.Context, prefix string) iter.Seq2[Pin, error] {
+	return func(yield func(Pin, error) bool) {
+		root := s.prefix("pins")
+		for obj, err := range s.listObjects(ctx, prefix) {
+			if err != nil {
+				yield(Pin{}, err)
+				return
+			}
+			id, sandbox, err := parsePinPath(strings.TrimPrefix(obj.Key, root))
+			if err != nil {
+				yield(Pin{}, err)
+				return
+			}
+			pin, err := s.readPin(ctx, obj.Key, id, sandbox)
+			if err == ErrNotFound {
+				continue // The pin was removed after listing.
+			}
+			if !yield(pin, err) || err != nil {
+				return
+			}
+		}
+	}
+}
+
 func (s *Store) ListPins(ctx context.Context, id string) ([]Pin, error) {
 	if !checkpointID.MatchString(id) {
 		return nil, ErrInvalid
 	}
-	prefix := s.key("pins", id+"/")
 	var pins []Pin
-	for obj, err := range s.listObjects(ctx, prefix) {
-		if err != nil {
-			return nil, err
-		}
-		name, found := strings.CutSuffix(strings.TrimPrefix(obj.Key, prefix), ".json")
-		if !found || !pinSandboxID.MatchString(name) {
-			return nil, ErrCorrupt
-		}
-		pin, err := s.readPin(ctx, obj.Key, id, name)
-		if err == ErrNotFound {
-			continue // The pin was removed after listing.
-		}
+	for pin, err := range s.scanPins(ctx, s.key("pins", id+"/")) {
 		if err != nil {
 			return nil, err
 		}
 		pins = append(pins, pin)
 	}
 	return pins, nil
+}
+
+// NodePin includes the other pins on the same manifest so discovery can
+// recognize a pending handoff without listing the checkpoint a second time.
+// Peers is shared and read-only, and includes the source pin.
+type NodePin struct {
+	Pin
+	ManifestVersion    int
+	ParentCheckpointID string
+	Peers              []Pin
+}
+
+// ListNodePins makes one ordered pass over pins/. Only matching groups need
+// a manifest lookup; unrelated archives and private fork specs are not read.
+func (s *Store) ListNodePins(ctx context.Context, nodeID string) ([]NodePin, error) {
+	if nodeID == "" {
+		return nil, ErrInvalid
+	}
+	var result []NodePin
+	var group []Pin
+	var matches bool
+	flush := func() error {
+		if !matches {
+			return nil
+		}
+		id := group[0].CheckpointID
+		deleted, err := s.isTombstoned(ctx, id)
+		if err != nil || deleted {
+			return err
+		}
+		m, sha, err := s.readManifest(ctx, id)
+		if err != nil {
+			return err
+		}
+		for _, pin := range group {
+			if pin.ManifestSHA256 != sha {
+				return ErrConflict
+			}
+			if pin.NodeID == nodeID {
+				result = append(result, NodePin{Pin: pin, ManifestVersion: m.Version, ParentCheckpointID: m.ParentCheckpointID, Peers: group})
+			}
+		}
+		return nil
+	}
+	for pin, err := range s.scanPins(ctx, s.prefix("pins")) {
+		if err != nil {
+			return nil, err
+		}
+		if len(group) != 0 && pin.CheckpointID != group[0].CheckpointID {
+			if err := flush(); err != nil {
+				return nil, err
+			}
+			group, matches = nil, false
+		}
+		group = append(group, pin)
+		matches = matches || pin.NodeID == nodeID
+	}
+	if err := flush(); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 func (s *Store) readPin(ctx context.Context, key, id, sandbox string) (Pin, error) {
@@ -166,27 +247,50 @@ func (s *Store) List(ctx context.Context, opts ListOptions) (ListPage, error) {
 	if opts.Limit == 0 {
 		opts.Limit = 50
 	}
-	manifests, err := s.listCheckpointObjects(ctx, "manifests", "")
-	if err != nil {
-		return ListPage{}, err
-	}
-	tombstones, err := s.listCheckpointObjects(ctx, "tombstones", ".json")
-	if err != nil {
-		return ListPage{}, err
-	}
-	pins, err := s.countPins(ctx)
-	if err != nil {
-		return ListPage{}, err
-	}
-	ids := make([]string, 0, len(manifests))
-	for id := range manifests {
-		if _, deleted := tombstones[id]; !deleted && id > opts.Cursor {
-			ids = append(ids, id)
+	// Merge the two ordered listings only as far as the page's lookahead.
+	// Seek to the bare cursor, not cursor+".json": a-b.json precedes a.json.
+	manifests, tombstones := s.prefix("manifests"), s.prefix("tombstones")
+	next, stop := iter.Pull2(s.listObjectsAfter(ctx, tombstones, opts.Cursor, opts.Limit+1))
+	defer stop()
+	var deletedID string
+	var exhausted bool
+	page := ListPage{Items: make([]Summary, 0, opts.Limit)}
+	for obj, err := range s.listObjectsAfter(ctx, manifests, opts.Cursor, opts.Limit+1) {
+		if err != nil {
+			return ListPage{}, err
 		}
-	}
-	sort.Strings(ids)
-	page := ListPage{Items: make([]Summary, 0, min(opts.Limit, len(ids)))}
-	for _, id := range ids {
+		id := strings.TrimPrefix(obj.Key, manifests)
+		if !checkpointID.MatchString(id) {
+			return ListPage{}, ErrCorrupt
+		}
+		for !exhausted && deletedID < id {
+			tomb, err, ok := next()
+			if err != nil {
+				return ListPage{}, err
+			}
+			if !ok {
+				exhausted = true
+				break
+			}
+			deletedID, ok = strings.CutSuffix(strings.TrimPrefix(tomb.Key, tombstones), ".json")
+			if !ok || !checkpointID.MatchString(deletedID) {
+				return ListPage{}, ErrCorrupt
+			}
+		}
+		if deletedID == id {
+			continue
+		}
+		// '-' is the only allowed continuation byte sorting before '.'.
+		// A later tombstone for id itself may be hidden behind id-... .
+		if strings.HasPrefix(deletedID, id+"-") {
+			deleted, err := s.isTombstoned(ctx, id)
+			if err != nil {
+				return ListPage{}, err
+			}
+			if deleted {
+				continue
+			}
+		}
 		if len(page.Items) == opts.Limit {
 			page.NextCursor = page.Items[len(page.Items)-1].ID
 			break
@@ -204,11 +308,49 @@ func (s *Store) List(ctx context.Context, opts ListOptions) (ListPage, error) {
 		}
 		page.Items = append(page.Items, Summary{
 			ID: id, Version: m.Version, ManifestSHA256: sha, ArchiveBytes: m.Archive.Bytes, BaseArchiveBytes: baseBytes,
-			TotalBytes: m.Archive.Bytes + baseBytes, CreatedAt: manifests[id],
-			ParentCheckpointID: m.ParentCheckpointID, PinnedCount: pins[id], Pinned: pins[id] > 0,
+			TotalBytes: m.Archive.Bytes + baseBytes, CreatedAt: obj.LastModified.UTC(),
+			ParentCheckpointID: m.ParentCheckpointID,
 		})
 	}
+	if err := s.countPagePins(ctx, page.Items); err != nil {
+		return ListPage{}, err
+	}
 	return page, nil
+}
+
+// Seek directly to this page's pin directories. The slash is significant:
+// directory order can differ from ID order when one ID prefixes another.
+func (s *Store) countPagePins(ctx context.Context, items []Summary) error {
+	if len(items) == 0 {
+		return nil
+	}
+	byID := make(map[string]*Summary, len(items))
+	first, last := items[0].ID+"/", items[0].ID+"/"
+	for i := range items {
+		id := items[i].ID
+		dir := id + "/"
+		first, last = min(first, dir), max(last, dir)
+		byID[id] = &items[i]
+	}
+	prefix := s.prefix("pins")
+	for obj, err := range s.listObjectsAfter(ctx, prefix, first, len(items)+1) {
+		if err != nil {
+			return err
+		}
+		path := strings.TrimPrefix(obj.Key, prefix)
+		if path > last && !strings.HasPrefix(path, last) {
+			break
+		}
+		id, _, err := parsePinPath(path)
+		if err != nil {
+			return err
+		}
+		if item := byID[id]; item != nil {
+			item.PinnedCount++
+			item.Pinned = true
+		}
+	}
+	return nil
 }
 
 func (s *Store) Delete(ctx context.Context, id string) (Tombstone, error) {
@@ -271,12 +413,25 @@ func (s *Store) hasObject(ctx context.Context, key string) (bool, error) {
 }
 
 func (s *Store) listObjects(ctx context.Context, prefix string) iter.Seq2[minio.ObjectInfo, error] {
+	return s.listObjectsAfter(ctx, prefix, "", 0)
+}
+
+func (s *Store) listObjectsAfter(ctx context.Context, prefix, after string, maxKeys int) iter.Seq2[minio.ObjectInfo, error] {
 	return func(yield func(minio.ObjectInfo, error) bool) {
-		// Callers can stop at the first match or invalid entry. Cancel the SDK's
-		// producer if there are unconsumed objects or pages.
+		opts := minio.ListObjectsOptions{Prefix: prefix, Recursive: true, MaxKeys: maxKeys}
+		if after != "" {
+			opts.StartAfter = prefix + after
+		}
 		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		for obj := range s.client.ListObjects(ctx, s.config.Bucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
+		objects := s.client.ListObjects(ctx, s.config.Bucket, opts)
+		defer func() {
+			// On early exit the SDK sends a final cancellation error. Drain
+			// the channel even if a prefetched object filled its buffer.
+			cancel()
+			for range objects {
+			}
+		}()
+		for obj := range objects {
 			if obj.Err != nil {
 				yield(minio.ObjectInfo{}, safeError(ctx, obj.Err))
 				return
@@ -284,6 +439,9 @@ func (s *Store) listObjects(ctx context.Context, prefix string) iter.Seq2[minio.
 			if !strings.HasPrefix(obj.Key, prefix) {
 				yield(minio.ObjectInfo{}, ErrCorrupt)
 				return
+			}
+			if obj.Key <= opts.StartAfter {
+				continue // Some S3-compatible backends ignore StartAfter.
 			}
 			if !yield(obj, nil) {
 				return
@@ -320,10 +478,9 @@ func (s *Store) countPins(ctx context.Context) (map[string]int, error) {
 		if err != nil {
 			return nil, err
 		}
-		id, name, split := strings.Cut(strings.TrimPrefix(obj.Key, prefix), "/")
-		sandbox, found := strings.CutSuffix(name, ".json")
-		if !split || !found || !checkpointID.MatchString(id) || !pinSandboxID.MatchString(sandbox) {
-			return nil, ErrCorrupt
+		id, _, err := parsePinPath(strings.TrimPrefix(obj.Key, prefix))
+		if err != nil {
+			return nil, err
 		}
 		// Existence alone protects the checkpoint, even if the pin payload is corrupt.
 		counts[id]++

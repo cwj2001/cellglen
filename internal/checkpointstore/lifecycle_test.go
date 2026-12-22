@@ -5,12 +5,147 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 )
+
+func TestListPageAndNodePinScanBounds(t *testing.T) {
+	ctx := t.Context()
+	f := newS3Fixture(t)
+	var mu sync.Mutex
+	type listing struct{ prefix, after string }
+	var lists []listing
+	var pinReads int
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		mu.Lock()
+		if q.Get("list-type") == "2" && !q.Has("continuation-token") {
+			lists = append(lists, listing{q.Get("prefix"), q.Get("start-after")})
+		}
+		if r.Method == "GET" && strings.Contains(r.URL.Path, "/pins/") {
+			pinReads++
+		}
+		mu.Unlock()
+		f.serve(w, r)
+	}))
+	server.TLS = f.server.TLS.Clone()
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	f.config.Endpoint = server.URL
+	store := f.open(t)
+	archive := privateArchive(t, []byte("archive"))
+	for _, id := range []string{"a", "a-b", "a-c", "b", "c", "d"} {
+		r, err := store.Publish(ctx, id, archive, forkSpec())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.PutPin(ctx, checkpointTestPin(r, "first")); err != nil {
+			t.Fatal(err)
+		}
+		if id == "b" || id == "c" {
+			pin := checkpointTestPin(r, "other")
+			pin.NodeID = "another-node"
+			if err := store.PutPin(ctx, pin); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// S3 orders a-b.json before a.json, unlike the manifest IDs. Model a
+	// tombstone racing pin creation, and force SDK continuation requests.
+	f.mu.Lock()
+	f.listPageSize = 2
+	for _, id := range []string{"a-b", "d"} {
+		f.putObject(store.key("tombstones", id+".json"), []byte(`{}`))
+	}
+	f.mu.Unlock()
+	reset := func() {
+		mu.Lock()
+		lists, pinReads = nil, 0
+		mu.Unlock()
+	}
+	for _, tc := range []struct {
+		cursor, first, second, next string
+		count                       int
+	}{
+		{"", "a", "a-c", "a-c", 1},
+		{"a-c", "b", "c", "", 2},
+	} {
+		reset()
+		page, err := store.List(ctx, ListOptions{Cursor: tc.cursor, Limit: 2})
+		if err != nil || len(page.Items) != 2 || page.Items[0].ID != tc.first || page.Items[1].ID != tc.second ||
+			page.NextCursor != tc.next || page.Items[0].PinnedCount != tc.count || page.Items[1].PinnedCount != tc.count {
+			t.Fatalf("page after %q: %+v, %v", tc.cursor, page, err)
+		}
+		mu.Lock()
+		counts := make(map[string]int)
+		for _, l := range lists {
+			counts[l.prefix]++
+			switch l.prefix {
+			case store.prefix("pins"):
+				if l.after == "" {
+					t.Error("page restarted a bucket-wide pin scan")
+				}
+			case store.prefix("manifests"), store.prefix("tombstones"):
+				if tc.cursor != "" && l.after < l.prefix+tc.cursor {
+					t.Errorf("listing ignored cursor: %+v", l)
+				}
+			}
+		}
+		if counts[store.prefix("pins")] != 1 || counts[store.prefix("manifests")] != 1 || counts[store.prefix("tombstones")] != 1 || len(lists) != 3 || pinReads != 0 {
+			t.Errorf("page scans %+v, pin payload reads %d", lists, pinReads)
+		}
+		mu.Unlock()
+	}
+	reset()
+	found, err := store.ListNodePins(ctx, "test-node")
+	if err != nil || len(found) != 4 {
+		t.Fatalf("node pins: %+v, %v", found, err)
+	}
+	seen := make(map[string]bool)
+	for _, p := range found {
+		if p.NodeID != "test-node" || p.CheckpointID == "a-b" || p.CheckpointID == "d" || seen[p.CheckpointID] ||
+			p.ManifestVersion != 1 || p.CheckpointID == "b" && len(p.Peers) != 2 {
+			t.Fatalf("invalid discovered pin: %+v", p)
+		}
+		seen[p.CheckpointID] = true
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(lists) != 1 || lists[0] != (listing{store.prefix("pins"), ""}) || pinReads != 8 {
+		t.Fatalf("discovery scans %+v, pin payload reads %d", lists, pinReads)
+	}
+}
+
+func TestNodePinDiscoveryRejectsUntrustedPins(t *testing.T) {
+	f := newS3Fixture(t)
+	store := f.open(t)
+	ctx := t.Context()
+	receipt, err := store.Publish(ctx, "source", privateArchive(t, []byte("content")), forkSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := checkpointTestPin(receipt, "sandbox")
+	pin.ManifestSHA256 = digest([]byte("wrong manifest"))
+	if err := store.PutPin(ctx, pin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ListNodePins(ctx, pin.NodeID); !errors.Is(err, ErrConflict) {
+		t.Fatalf("mismatched manifest: %v", err)
+	}
+	f.mu.Lock()
+	key := store.key("pins", pinPath(receipt.ID, pin.SandboxID))
+	raw := f.objects[key]
+	f.putObject(key, append(raw[:len(raw)-1], []byte(`,"unknown":true}`)...))
+	f.mu.Unlock()
+	if _, err := store.ListNodePins(ctx, pin.NodeID); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("noncanonical pin: %v", err)
+	}
+}
 
 func TestConcurrentDifferentContentsOnlyOneCommit(t *testing.T) {
 	f := newS3Fixture(t)

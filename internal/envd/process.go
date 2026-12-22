@@ -674,6 +674,18 @@ func (pm *processManager) startProcess(opts startProcessOpts) (*managedProcess, 
 	}
 	cfg := req.Process
 	isPTY := req.PTY != nil
+	var session *PTYSession
+	if opts.shells != nil {
+		if err := opts.shells.reserve(opts.shellID); err != nil {
+			opts.procCancel()
+			return nil, nil, err
+		}
+		defer func() {
+			if session == nil {
+				opts.shells.release(opts.shellID)
+			}
+		}()
+	}
 
 	cwdRaw := ""
 	if cfg.Cwd != nil {
@@ -917,11 +929,10 @@ func (pm *processManager) startProcess(opts startProcessOpts) (*managedProcess, 
 		subscribers: make(map[*eventSubscriber]struct{}),
 	}
 	var initialSub *eventSubscriber
-	var session *PTYSession
 	if opts.shells != nil {
 		// Transfer the only PTY reader to the store. Closing the shell also
 		// cancels the process group, even if the shell ignores SIGHUP.
-		session, err = opts.shells.Create(opts.shellID, processPTY{ptyMaster, proc},
+		session, err = opts.shells.createReserved(opts.shellID, processPTY{ptyMaster, proc},
 			WithPTYResize(proc.resize), WithPTYOnClose(func() error { opts.procCancel(); return nil }))
 		if err != nil {
 			opts.procCancel()
@@ -1037,7 +1048,7 @@ func (pm *processManager) startProcess(opts startProcessOpts) (*managedProcess, 
 			}
 			// A blocked input writer may hold stdinMu until the master closes.
 			if session != nil {
-				_ = opts.shells.Remove(session.ID())
+				_ = session.FinishOutput()
 			} else {
 				_ = ptyMaster.Close()
 			}

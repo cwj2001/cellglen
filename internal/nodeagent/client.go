@@ -9,6 +9,7 @@ import (
 	"errors"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/diagnostics"
+	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"io"
 	"net"
@@ -78,6 +79,109 @@ func headers(r *http.Request, node, inc, cluster string, generation uint64) {
 	r.Header.Set(HeaderClusterID, cluster)
 	r.Header.Set(HeaderGeneration, strconv.FormatUint(generation, 10))
 }
+
+// A response is also a journal record with its own strict UnmarshalJSON.
+// Decode successful peer observations through a wire-only view instead.
+// Error dispositions confer authority (e.g. proof of non-acceptance), so
+// they must still pass the complete private codec before authentication.
+type peerResponse response
+
+func (out *peerResponse) UnmarshalJSON(data []byte) error {
+	type fields response
+	var wire struct {
+		Format int `json:"format"`
+		fields
+		Instance     *peerInstance  `json:"instance"`
+		Instances    []peerInstance `json:"instances"`
+		Snapshot     *peerSnapshot  `json:"snapshot"`
+		Snapshots    []peerSnapshot `json:"snapshots"`
+		CreateResult *struct {
+			createResultDTO
+			Instance *peerInstance `json:"instance"`
+		} `json:"createResult"`
+	}
+	if !uniquePersistedFields(data) || json.Unmarshal(data, &wire) != nil || wire.Format != 3 {
+		return errors.New("invalid peer response")
+	}
+	if wire.Code != "" {
+		return (*response)(out).UnmarshalJSON(data)
+	}
+	*out = peerResponse(wire.fields)
+	out.Instance = (*instanceDTO)(wire.Instance)
+	out.Snapshot = (*snapshotDTO)(wire.Snapshot)
+	if wire.CreateResult != nil {
+		out.CreateResult = &wire.CreateResult.createResultDTO
+		out.CreateResult.Instance = (*instanceDTO)(wire.CreateResult.Instance)
+	}
+	if wire.Instances != nil {
+		out.Instances = make([]instanceDTO, len(wire.Instances))
+		for i := range wire.Instances {
+			out.Instances[i] = instanceDTO(wire.Instances[i])
+		}
+	}
+	if wire.Snapshots != nil {
+		out.Snapshots = make([]snapshotDTO, len(wire.Snapshots))
+		for i := range wire.Snapshots {
+			out.Snapshots[i] = snapshotDTO(wire.Snapshots[i])
+		}
+	}
+	return nil
+}
+
+// Allow extensions to observations, not to captured security policies.
+type peerInstance instanceDTO
+type peerSnapshot snapshotDTO
+
+func (i *peerInstance) UnmarshalJSON(data []byte) error {
+	type fields instanceDTO
+	var value struct {
+		fields
+		Format      int             `json:"format"`
+		Observation json.RawMessage `json:"envdObservation"`
+		Egress      json.RawMessage `json:"egress"`
+	}
+	if json.Unmarshal(data, &value) != nil || value.Format != 3 {
+		return errors.New("invalid peer instance")
+	}
+	*i = peerInstance(value.fields)
+	if value.Observation != nil {
+		type observation core.EnvdObservation
+		if json.Unmarshal(value.Observation, (*observation)(&i.EnvdObservation)) != nil ||
+			!i.EnvdObservation.Valid() || i.EnvdObservation.Origin.SandboxID != i.ID {
+			return errors.New("invalid peer instance observation")
+		}
+	}
+	if i.StorageMode != "" && core.ValidateStorageMode(i.StorageMode, i.StorageBindingID) != nil {
+		return errors.New("invalid peer instance storage")
+	}
+	return decodePeerEgress(value.Egress, &i.Egress, i.AccessToken)
+}
+
+func (s *peerSnapshot) UnmarshalJSON(data []byte) error {
+	type fields snapshotDTO
+	var value struct {
+		fields
+		Egress json.RawMessage `json:"egress"`
+	}
+	if json.Unmarshal(data, &value) != nil {
+		return errors.New("invalid peer snapshot")
+	}
+	*s = peerSnapshot(value.fields)
+	if s.StorageMode != "" && core.ValidateStorageMode(s.StorageMode, s.StorageBindingID) != nil ||
+		s.StorageMode == "none" && (s.Endpoint != "" || s.Bucket != "") {
+		return errors.New("invalid peer snapshot storage")
+	}
+	return decodePeerEgress(value.Egress, &s.Egress, s.AccessToken)
+}
+
+func decodePeerEgress(raw json.RawMessage, policy *egress.Captured, token string) error {
+	if raw != nil && strictPersisted(raw, policy) != nil ||
+		(token != "" || policy.Version != 0) && egress.ValidateCaptured(*policy) != nil {
+		return errors.New("invalid peer egress policy")
+	}
+	return nil
+}
+
 func (c *Client) call(ctx context.Context, q command) (response, error) {
 	uncertain := func(code string) (response, error) {
 		if q.Operation == "diagnostics" || q.Operation == "egressAudit" || q.Operation == volumeListOperation {
@@ -158,9 +262,7 @@ func (c *Client) call(ctx context.Context, q command) (response, error) {
 		}
 	} else {
 		d := json.NewDecoder(body)
-		d.DisallowUnknownFields()
-		var extra any
-		if d.Decode(&out) != nil || d.Decode(&extra) != io.EOF {
+		if d.Decode((*peerResponse)(&out)) != nil || d.Decode(&struct{}{}) != io.EOF {
 			return uncertain("response_uncertain")
 		}
 	}

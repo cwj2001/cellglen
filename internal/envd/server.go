@@ -204,7 +204,7 @@ func NewServer(cfg Config) *Server {
 		cgroups:              cg,
 		metrics:              mc,
 		procs:                newProcessManager(cg),
-		shells:               NewPTYSessionStore(PTYSessionStoreConfig{}),
+		shells:               NewPTYSessionStore(PTYSessionStoreConfig{IdleTimeout: 30 * time.Minute, SweepInterval: time.Minute}),
 		watchers:             newWatcherRegistry(),
 		storageDir:           storageDir,
 		hostsPath:            hostsPath,

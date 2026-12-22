@@ -23,6 +23,8 @@ const (
 	ErrInvalidFailoverConfig failoverError = "invalid node failover configuration"
 	ErrUnpinnedCheckpoint    failoverError = "checkpoint is not pinned"
 	ErrCheckpointMissing     failoverError = "pinned checkpoint is missing"
+	ErrAmbiguousRecoveryHead failoverError = "ambiguous pinned recovery heads for sandbox"
+	ErrNonRelocatableStorage failoverError = "checkpoint storage is incomplete, node-local or has attached workspace volumes; automatic relocation refused"
 	ErrNoHealthyTarget       failoverError = "no healthy relocation target"
 	ErrRelocationLeaseHeld   failoverError = "relocation lease already held"
 )
@@ -54,6 +56,7 @@ type FailoverSandbox struct {
 	PendingReplacementID string
 	CheckpointPinned     bool
 	Metadata             map[string]string
+	recovery             *recoveryHead
 }
 
 // NodeHealthObserver returns immutable snapshots, one entry per node or
@@ -210,6 +213,7 @@ type PinUpdate struct {
 	OldNodeID            string
 	NewNodeID            string
 	LeaseToken           string
+	recovery             *recoveryHead
 }
 
 // CheckpointRelocator operates under a sandbox lease. Implementations must be
@@ -292,8 +296,9 @@ type NodeFailoverConfig struct {
 }
 
 type relocationBackoff struct {
-	delay       time.Duration
-	nextRetryAt time.Time
+	delay         time.Duration
+	nextRetryAt   time.Time
+	refusedDigest string // Permanent for this receipt, not a subsequent hibernation.
 }
 
 type failoverFence struct {
@@ -421,7 +426,11 @@ nodesLoop:
 		sandboxes, err := c.cfg.Observer.ListNodeSandboxes(ctx, n.NodeID)
 		if err != nil {
 			report(fmt.Errorf("list sandboxes on %s: %w", n.NodeID, err))
-			continue
+			// Discovery omits ambiguous histories. Independent, unambiguous
+			// sandboxes from the same completed scan can still be recovered.
+			if !errors.Is(err, ErrAmbiguousRecoveryHead) {
+				continue
+			}
 		}
 		if targets == nil && len(sandboxes) != 0 {
 			targets = slices.Clone(nodes)
@@ -456,7 +465,7 @@ func (c *NodeFailoverController) relocate(ctx context.Context, nodes []ObservedN
 	retry := fence.retries[sb.SandboxID]
 	fence.mu.Unlock()
 	started := c.cfg.Now()
-	if started.Before(retry.nextRetryAt) || ctx.Err() != nil {
+	if retry.refusedDigest != "" && retry.refusedDigest == sb.PinnedManifestSHA256 || started.Before(retry.nextRetryAt) || ctx.Err() != nil {
 		return nil
 	}
 	lease, acquired, err := c.cfg.Leases.TryAcquireRelocationLease(ctx, sb.SandboxID, sb.SourceNodeID, c.cfg.ControllerID, c.cfg.LeaseTTL)
@@ -484,16 +493,21 @@ func (c *NodeFailoverController) relocate(ctx context.Context, nodes []ObservedN
 		return nil
 	}
 	c.metrics.RelocationsFailed.Add(1)
-	// Saturate before multiplying so even a large configured cap cannot wrap.
-	switch {
-	case retry.delay == 0:
-		retry.delay = c.cfg.RetryBaseBackoff
-	case retry.delay > c.cfg.RetryMaxBackoff/2:
-		retry.delay = c.cfg.RetryMaxBackoff
-	default:
-		retry.delay *= 2
+	if errors.Is(err, ErrNonRelocatableStorage) {
+		retry = relocationBackoff{refusedDigest: sb.PinnedManifestSHA256}
+	} else {
+		// Saturate before multiplying so even a large configured cap cannot wrap.
+		switch {
+		case retry.delay == 0:
+			retry.delay = c.cfg.RetryBaseBackoff
+		case retry.delay > c.cfg.RetryMaxBackoff/2:
+			retry.delay = c.cfg.RetryMaxBackoff
+		default:
+			retry.delay *= 2
+		}
+		retry.refusedDigest = ""
+		retry.nextRetryAt = c.cfg.Now().Add(retry.delay)
 	}
-	retry.nextRetryAt = c.cfg.Now().Add(retry.delay)
 	fence.mu.Lock()
 	if fence.retries == nil {
 		fence.retries = make(map[string]relocationBackoff)
@@ -533,6 +547,9 @@ func (c *NodeFailoverController) restore(ctx context.Context, nodes []ObservedNo
 	}
 	if lease.Token == "" {
 		return errors.New("relocation lease has no token")
+	}
+	if strings.TrimSpace(sb.Metadata["volumes"]) != "" || sb.recovery != nil && sb.recovery.unsafeStorage {
+		return ErrNonRelocatableStorage
 	}
 	remaining := c.cfg.LeaseTTL
 	if !lease.ExpiresAt.IsZero() {
@@ -575,7 +592,7 @@ func (c *NodeFailoverController) restore(ctx context.Context, nodes []ObservedNo
 	return c.cfg.Relocator.UpdateActivePin(ctx, PinUpdate{
 		SandboxID: sb.SandboxID, ReplacementSandboxID: cmp.Or(result.ReplacementSandboxID, sb.SandboxID),
 		CheckpointID: sb.PinnedCheckpointID, ManifestSHA256: sb.PinnedManifestSHA256,
-		OldNodeID: sb.SourceNodeID, NewNodeID: target.NodeID, LeaseToken: lease.Token,
+		OldNodeID: sb.SourceNodeID, NewNodeID: target.NodeID, LeaseToken: lease.Token, recovery: sb.recovery,
 	})
 }
 

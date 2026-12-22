@@ -4,6 +4,7 @@
 package envd
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"io"
@@ -18,6 +19,7 @@ const DefaultPTYRingBufferSize = 256 * 1024
 var (
 	ErrPTYSessionNotFound = errors.New("PTY session not found")
 	ErrPTYSessionExists   = errors.New("PTY session already exists")
+	ErrPTYSessionLimit    = errors.New("too many active PTY sessions")
 	ErrPTYAlreadyAttached = errors.New("PTY session already attached")
 	ErrPTYDetached        = errors.New("PTY attachment detached")
 	ErrPTYSessionClosed   = errors.New("PTY session closed")
@@ -53,10 +55,12 @@ func (r *ptyRingBuffer) read(p []byte, offset uint64) int {
 }
 
 type PTYSessionStoreConfig struct {
-	RingBufferSize int
-	IdleTimeout    time.Duration
-	SweepInterval  time.Duration
-	Now            func() time.Time
+	MaxSessions     int // Running and starting processes; default 32.
+	MaxExitedReplay int // Retained output, in exit order; default 64.
+	RingBufferSize  int
+	IdleTimeout     time.Duration
+	SweepInterval   time.Duration
+	Now             func() time.Time
 }
 
 type PTYSessionOptions struct {
@@ -79,6 +83,8 @@ type PTYSessionStore struct {
 	cfg       PTYSessionStoreConfig
 	mu        sync.Mutex
 	sessions  map[string]*PTYSession // nil after Close
+	starting  map[string]bool        // reserved, not yet attachable
+	exited    list.List              // *PTYSession, oldest exit first
 	stop      chan struct{}
 	wg        sync.WaitGroup
 	closeOnce sync.Once
@@ -86,13 +92,19 @@ type PTYSessionStore struct {
 }
 
 func NewPTYSessionStore(cfg PTYSessionStoreConfig) *PTYSessionStore {
+	if cfg.MaxSessions <= 0 {
+		cfg.MaxSessions = 32
+	}
+	if cfg.MaxExitedReplay <= 0 {
+		cfg.MaxExitedReplay = 64
+	}
 	if cfg.RingBufferSize <= 0 {
 		cfg.RingBufferSize = DefaultPTYRingBufferSize
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	s := &PTYSessionStore{cfg: cfg, sessions: make(map[string]*PTYSession)}
+	s := &PTYSessionStore{cfg: cfg, sessions: make(map[string]*PTYSession), starting: make(map[string]bool)}
 	if cfg.IdleTimeout > 0 && cfg.SweepInterval > 0 {
 		s.stop = make(chan struct{})
 		s.wg.Go(func() {
@@ -111,25 +123,57 @@ func NewPTYSessionStore(cfg PTYSessionStoreConfig) *PTYSessionStore {
 	return s
 }
 
+// Reserve before opening the PTY or starting a child. A reservation is
+// consumed by createReserved or released on any earlier failure.
+func (s *PTYSessionStore) reserve(id string) error {
+	if id == "" {
+		return errors.New("shell ID is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sessions == nil {
+		return ErrPTYStoreClosed
+	}
+	if s.starting[id] || s.sessions[id] != nil {
+		return ErrPTYSessionExists
+	}
+	if len(s.starting)+len(s.sessions)-s.exited.Len() >= s.cfg.MaxSessions {
+		return ErrPTYSessionLimit
+	}
+	s.starting[id] = true
+	return nil
+}
+
+func (s *PTYSessionStore) release(id string) {
+	s.mu.Lock()
+	delete(s.starting, id)
+	s.mu.Unlock()
+}
+
 // Create takes ownership of pty on success. Its Close must interrupt pending I/O.
 func (s *PTYSessionStore) Create(shellID string, pty io.ReadWriteCloser, opts ...PTYSessionOption) (*PTYSession, error) {
-	if shellID == "" || pty == nil {
-		return nil, errors.New("shell ID and PTY are required")
+	if pty == nil {
+		return nil, errors.New("PTY is required")
 	}
+	if err := s.reserve(shellID); err != nil {
+		return nil, err
+	}
+	return s.createReserved(shellID, pty, opts...)
+}
+
+func (s *PTYSessionStore) createReserved(shellID string, pty io.ReadWriteCloser, opts ...PTYSessionOption) (*PTYSession, error) {
 	options := PTYSessionOptions{PTY: pty}
 	for _, opt := range opts {
 		opt(&options)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	delete(s.starting, shellID)
 	if s.sessions == nil {
 		return nil, ErrPTYStoreClosed
 	}
-	if s.sessions[shellID] != nil {
-		return nil, ErrPTYSessionExists
-	}
 	p := &PTYSession{
-		id: shellID, opts: options, now: s.cfg.Now, lastActiveAt: s.cfg.Now(),
+		store: s, id: shellID, opts: options, now: s.cfg.Now, lastActiveAt: s.cfg.Now(),
 		ring:    ptyRingBuffer{buf: make([]byte, s.cfg.RingBufferSize)},
 		done:    make(chan struct{}),
 		inputMu: newCtxLock(),
@@ -179,9 +223,6 @@ func (s *PTYSessionStore) attach(shellID string, exclusive, replay bool) (*PTYAt
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.closed {
-		return nil, ErrPTYSessionClosed
-	}
 	if exclusive && p.attached {
 		return nil, ErrPTYAlreadyAttached
 	}
@@ -197,24 +238,34 @@ func (s *PTYSessionStore) attach(shellID string, exclusive, replay bool) (*PTYAt
 	return a, nil
 }
 
+// Lifecycle transitions take the store lock before the session lock. Never
+// hold either while closing a descriptor, waiting for a pump or calling hooks.
+func (s *PTYSessionStore) retireLocked(p *PTYSession) {
+	delete(s.sessions, p.id)
+	if p.replay != nil {
+		s.exited.Remove(p.replay)
+		p.replay = nil
+	}
+	p.state = ptyRetired
+}
+
 func (s *PTYSessionStore) ExpireIdle(now time.Time) int {
 	if s.cfg.IdleTimeout <= 0 {
 		return 0
 	}
 	var expired []*PTYSession
 	s.mu.Lock()
-	for id, p := range s.sessions {
+	for _, p := range s.sessions {
 		p.mu.Lock()
 		if !p.attached && now.Sub(p.lastActiveAt) >= s.cfg.IdleTimeout {
-			p.closed = true
-			delete(s.sessions, id)
+			s.retireLocked(p)
 			expired = append(expired, p)
 		}
 		p.mu.Unlock()
 	}
 	s.mu.Unlock()
 	for _, p := range expired {
-		_ = p.Close()
+		_ = p.cleanup()
 	}
 	return len(expired)
 }
@@ -226,12 +277,15 @@ func (s *PTYSessionStore) Remove(shellID string) error {
 		return ErrPTYStoreClosed
 	}
 	p := s.sessions[shellID]
-	delete(s.sessions, shellID)
-	s.mu.Unlock()
 	if p == nil {
+		s.mu.Unlock()
 		return ErrPTYSessionNotFound
 	}
-	return p.Close()
+	p.mu.Lock()
+	s.retireLocked(p)
+	p.mu.Unlock()
+	s.mu.Unlock()
+	return p.cleanup()
 }
 
 func (s *PTYSessionStore) Close() error {
@@ -239,6 +293,7 @@ func (s *PTYSessionStore) Close() error {
 		s.mu.Lock()
 		sessions := s.sessions
 		s.sessions = nil
+		s.starting = nil
 		if s.stop != nil {
 			close(s.stop)
 		}
@@ -254,11 +309,20 @@ func (s *PTYSessionStore) Close() error {
 	return s.closeErr
 }
 
+type ptyState uint8
+
+const (
+	ptyRunning ptyState = iota
+	ptyExitedReplay
+	ptyRetired
+)
+
 type PTYSession struct {
-	id   string
-	opts PTYSessionOptions
-	now  func() time.Time
-	done chan struct{}
+	store *PTYSessionStore
+	id    string
+	opts  PTYSessionOptions
+	now   func() time.Time
+	done  chan struct{}
 
 	mu             sync.Mutex
 	cond           *sync.Cond
@@ -268,11 +332,14 @@ type PTYSession struct {
 	attached       bool
 	lastActiveAt   time.Time
 	readErr        error // pump stopped; retained output can still be attached and read
-	closed         bool  // explicit close prohibits new attachments
+	state          ptyState
+	replay         *list.Element // store.exited entry while in ptyExitedReplay
 
-	inputMu   *ctxLock
-	closeOnce sync.Once
-	closeErr  error
+	inputMu    *ctxLock
+	outputOnce sync.Once
+	outputErr  error
+	closeOnce  sync.Once
+	closeErr   error
 }
 
 func (s *PTYSession) ID() string            { return s.id }
@@ -286,10 +353,11 @@ func (s *PTYSession) pump() {
 		s.mu.Lock()
 		if n > 0 {
 			s.ring.write(buf[:n])
+			s.lastActiveAt = s.now()
 		}
 		if err != nil {
 			// Linux PTY masters report EIO when the last slave closes.
-			if s.closed || errors.Is(err, syscall.EIO) || errors.Is(err, os.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
+			if s.state != ptyRunning || errors.Is(err, syscall.EIO) || errors.Is(err, os.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
 				err = io.EOF
 			}
 			s.readErr = err
@@ -327,7 +395,7 @@ func (s *PTYSession) beginInput(ctx context.Context, a *PTYAttachment) error {
 	if a != nil && !a.current() {
 		return ErrPTYDetached
 	}
-	if s.closed || s.readErr != nil {
+	if s.state != ptyRunning || s.readErr != nil {
 		return ErrPTYSessionClosed
 	}
 	s.lastActiveAt = s.now()
@@ -392,15 +460,58 @@ func (s *PTYSession) resize(ctx context.Context, cols, rows uint32) error {
 	return s.opts.Resize(cols, rows)
 }
 
-func (s *PTYSession) Close() error {
+// FinishOutput releases the live slot at process exit without discarding
+// scrollback. A descendant may still hold the slave, so EOF is not guaranteed.
+func (p *PTYSession) FinishOutput() error {
+	s := p.store
+	var oldest *PTYSession
+	s.mu.Lock()
+	p.mu.Lock()
+	if s.sessions[p.id] == p && p.state == ptyRunning {
+		p.state = ptyExitedReplay
+		p.lastActiveAt = p.now()
+		p.replay = s.exited.PushBack(p)
+		if s.exited.Len() > s.cfg.MaxExitedReplay {
+			oldest = s.exited.Front().Value.(*PTYSession)
+			oldest.mu.Lock()
+			s.retireLocked(oldest)
+			oldest.mu.Unlock()
+		}
+	}
+	p.mu.Unlock()
+	s.mu.Unlock()
+	err := p.stopOutput()
+	if oldest != nil {
+		err = errors.Join(err, oldest.cleanup())
+	}
+	return err
+}
+
+func (p *PTYSession) stopOutput() error {
+	p.outputOnce.Do(func() {
+		// Interrupt both the pump and any writer holding inputMu before
+		// joining the pump. Its final read remains available to attachments.
+		p.outputErr = p.opts.PTY.Close()
+		<-p.done
+	})
+	return p.outputErr
+}
+
+func (p *PTYSession) Close() error {
+	s := p.store
+	s.mu.Lock()
+	p.mu.Lock()
+	if p.state != ptyRetired {
+		s.retireLocked(p)
+	}
+	p.mu.Unlock()
+	s.mu.Unlock()
+	return p.cleanup()
+}
+
+func (s *PTYSession) cleanup() error {
 	s.closeOnce.Do(func() {
-		s.mu.Lock()
-		s.closed = true
-		s.mu.Unlock()
-		// Close must also unblock a writer holding inputMu. The pump publishes
-		// any final bytes and wakes readers before signaling done.
-		s.closeErr = s.opts.PTY.Close()
-		<-s.done
+		s.closeErr = s.stopOutput()
 		if s.opts.OnClose != nil {
 			s.closeErr = errors.Join(s.closeErr, s.opts.OnClose())
 		}

@@ -5,9 +5,11 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/nodeagent/checkpointtest"
+	"github.com/cwj2001/cellglen/internal/volumes"
 )
 
 func TestControllerFailoverLifecycle(t *testing.T) {
@@ -151,6 +154,219 @@ func TestFailoverFencedCheckpointReplay(t *testing.T) {
 	stale := FailoverSandbox{SourceNodeID: "source", SandboxID: id, PinnedCheckpointID: receipt.ID, PinnedManifestSHA256: receipt.ManifestSHA256, PinnedManifestVersion: receipt.Version}
 	if err := c.cfg.Relocator.VerifyPinnedCheckpoint(ctx, stale); !errors.Is(err, ErrUnpinnedCheckpoint) {
 		t.Fatalf("stale listing authorized after pin transfer: %v", err)
+	}
+}
+
+type recoveryFixture struct {
+	a      *serverFailover
+	target *checkpointHTTPAuthority
+	id     string
+}
+
+func newRecoveryFixture(t *testing.T, store *checkpointstore.Store) recoveryFixture {
+	t.Helper()
+	router := newExecutionRouter(time.Minute)
+	source := checkpointHTTPNode("source", &checkpointHTTPAuthority{unavailable: true})
+	source.seen = time.Time{}
+	source.registryFencedAt = time.Now().Add(-time.Hour)
+	target := &checkpointHTTPAuthority{accepted: make(map[string]checkpointHTTPAccepted)}
+	for _, n := range []*executionNode{source, checkpointHTTPNode("target", target)} {
+		if err := router.install(n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id, err := core.NewExecutionID(source.info.RouteTag, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &NodeFailoverConfig{}
+	s := &Server{sandboxGateway: &sandboxGateway{cfg: Config{DefaultTimeoutSeconds: 60, NodeFailover: cfg}, router: router, checkpoints: store}}
+	s.failover, err = s.newNodeFailover(t.Context(), *cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return recoveryFixture{s.failover.cfg.Observer.(*serverFailover), target, id}
+}
+
+func (f recoveryFixture) pin(t *testing.T, r checkpointstore.Receipt, when time.Time) {
+	t.Helper()
+	err := f.a.checkpoints.PutPin(t.Context(), checkpointstore.Pin{Version: 1, SandboxID: f.id, NodeID: "source",
+		CheckpointID: r.ID, ManifestSHA256: r.ManifestSHA256, PinnedAt: when})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f recoveryFixture) publish(t *testing.T, base checkpointstore.Receipt, id string, modify func(*checkpointstore.ForkSpec)) checkpointstore.Receipt {
+	t.Helper()
+	_, spec, err := f.a.checkpoints.InspectFork(t.Context(), base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec.SourceID = f.id
+	spec.Origin = f.a.router.byID["source"].info.Owner
+	modify(&spec)
+	path := filepath.Join(t.TempDir(), "archive")
+	if err := checkpointtest.WriteArchive(t.Context(), path, []byte(`{"capture":"fixture"}`), []byte(id), false); err != nil {
+		t.Fatal(err)
+	}
+	r, err := f.a.checkpoints.Publish(t.Context(), id, path, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func TestFailoverAuthoritativeHead(t *testing.T) {
+	for _, kind := range []string{"ancestor", "adopted", "siblings", "independent"} {
+		t.Run(kind, func(t *testing.T) {
+			var mu sync.Mutex
+			objects := make(map[string][]byte)
+			var scans []string
+			cfg := checkpointtest.Start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				if q := r.URL.Query(); q.Get("list-type") == "2" {
+					scans = append(scans, q.Get("prefix"))
+				}
+				checkpointtest.ServeObjects(w, r, objects)
+			}))
+			store, err := checkpointstore.Open(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := newRecoveryFixture(t, store)
+			base := checkpointtest.Publish(t, store, "z-base", []byte("base"), nil)
+			desc, err := store.Inspect(t.Context(), base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			parent := &checkpointstore.ParentRef{CheckpointID: base.ID, BaseArchiveSHA256: desc.ArchiveSHA256, BaseArchiveBytes: desc.ArchiveBytes}
+			now := time.Now().UTC()
+			var head checkpointstore.Receipt
+			switch kind {
+			case "ancestor", "siblings":
+				// Neither lexical order nor a newer clock on the ancestor
+				// may win over a verified parent link.
+				head = checkpointtest.Publish(t, store, "a-child", []byte("child"), parent)
+				f.pin(t, base, now.Add(time.Hour))
+				if kind == "siblings" {
+					sibling := checkpointtest.Publish(t, store, "sibling", []byte("sibling"), parent)
+					f.pin(t, sibling, now.Add(2*time.Hour))
+				}
+			case "adopted":
+				// A prior failover retained the import; a later full
+				// hibernation has no incremental parent link to it.
+				_, spec, err := store.InspectFork(t.Context(), base)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.id, err = replacementID(f.a.router.byID["source"].info.RouteTag, spec.SourceID, base.ManifestSHA256)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.pin(t, base, now.Add(-time.Hour))
+				head = f.publish(t, base, "new-capture", func(*checkpointstore.ForkSpec) {})
+			case "independent":
+				f.pin(t, base, now.Add(-time.Hour))
+				head = checkpointtest.Publish(t, store, "unrelated", []byte("unrelated"), nil)
+			}
+			f.pin(t, head, now)
+			list, err := f.a.ListNodeSandboxes(t.Context(), "source")
+			mu.Lock()
+			if len(scans) != 1 || scans[0] != cfg.Prefix+"/v1/pins/" {
+				t.Errorf("discovery scans = %v", scans)
+			}
+			mu.Unlock()
+			if kind == "siblings" || kind == "independent" {
+				if !errors.Is(err, ErrAmbiguousRecoveryHead) || len(list) != 0 {
+					t.Fatalf("split heads: %+v, %v", list, err)
+				}
+				if err := f.a.failover.ReconcileOnce(t.Context()); !errors.Is(err, ErrAmbiguousRecoveryHead) || f.target.contacts != 0 {
+					t.Fatalf("ambiguous relocation: contacts=%d, %v", f.target.contacts, err)
+				}
+				return
+			}
+			if err != nil || len(list) != 1 || list[0].receipt() != head {
+				t.Fatalf("authoritative head: %+v, %v", list, err)
+			}
+			reconcileFailover(t, f.a.failover)
+			reconcileFailover(t, f.a.failover)
+			if f.target.creates != 1 || f.target.contacts != 1 {
+				t.Fatalf("duplicate recovery: creates=%d contacts=%d", f.target.creates, f.target.contacts)
+			}
+			for _, accepted := range f.target.accepted {
+				if accepted.receipt != head {
+					t.Fatalf("restored historical receipt: %+v", accepted.receipt)
+				}
+			}
+			if stale, err := f.a.ListNodeSandboxes(t.Context(), "source"); err != nil || len(stale) != 0 {
+				t.Fatalf("ancestor resurfaced after transfer: %+v, %v", stale, err)
+			}
+		})
+	}
+}
+
+func TestFailoverRefusesIncompleteStorage(t *testing.T) {
+	for _, kind := range []string{"metadata", "legacy-binding", "unknown-binding", "local-binding", "attached", "suspended-bound"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx := t.Context()
+			store, err := checkpointstore.Open(checkpointtest.New(t).Config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := newRecoveryFixture(t, store)
+			base := checkpointtest.Publish(t, store, "base", []byte("base"), nil)
+			r := f.publish(t, base, "head", func(spec *checkpointstore.ForkSpec) {
+				switch kind {
+				case "metadata":
+					spec.Metadata = map[string]string{"volumes": "workspace,cache"}
+				case "legacy-binding", "unknown-binding", "local-binding":
+					spec.StorageMode, spec.StorageBindingID = "binding", "data"
+					spec.Endpoint, spec.Bucket = "https://storage.example", "data"
+					if kind == "legacy-binding" {
+						spec.StorageMode = ""
+					}
+					if kind == "local-binding" {
+						spec.Endpoint = "https://" + core.HostAlias
+						f.a.bindings = map[string]core.Storage{"data": {Endpoint: spec.Endpoint, Bucket: spec.Bucket, Addresses: []string{"host"}}}
+					}
+				}
+			})
+			f.pin(t, r, time.Now().UTC())
+			if kind == "attached" || kind == "suspended-bound" {
+				catalog, err := volumes.OpenSQLiteStore(ctx, filepath.Join(t.TempDir(), "volumes.sqlite"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer catalog.Close()
+				manager, err := volumes.NewManager(volumes.ManagerConfig{Store: catalog})
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.a.volumes = &volumeAPI{manager: manager, store: catalog}
+				v, err := manager.Create(ctx, volumes.VolumeSpec{ID: "work", Name: "work", SizeMiB: 8})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, lease, err := manager.Attach(ctx, volumes.AttachSpec{VolumeID: v.ID, SandboxID: f.id, NodeID: "source"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if kind == "suspended-bound" {
+					if _, _, err := manager.PrepareSuspend(ctx, v.ID, f.id, lease.FenceToken); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := f.a.failover.ReconcileOnce(ctx); !errors.Is(err, ErrNonRelocatableStorage) {
+				t.Fatalf("unsafe restore was not refused: %v", err)
+			}
+			pins, err := store.ListPins(ctx, r.ID)
+			if err != nil || len(pins) != 1 || pins[0].SandboxID != f.id || f.target.contacts != 0 {
+				t.Fatalf("unsafe restore changed custody: %+v, %v, contacts=%d", pins, err, f.target.contacts)
+			}
+		})
 	}
 }
 

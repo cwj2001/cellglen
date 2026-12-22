@@ -5,11 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 type serverFailover struct {
@@ -117,51 +120,152 @@ func (a *serverFailover) pendingReplacement(source checkpointstore.Pin, pins []c
 	return pending, true
 }
 
+// Only immutable, non-secret evidence travels with a relocation. Do not put
+// the private fork (including credentials and guest environment) in a listing.
+type recoveryHead struct {
+	receipt       checkpointstore.Receipt
+	unsafeStorage bool
+	superseded    []checkpointstore.Pin
+}
+
+type recoveryCandidate struct {
+	pin          checkpointstore.Pin
+	parent       string
+	pending      string
+	template     string
+	manifest     int
+	adopted      bool
+	capturedHere bool
+	unsafe       bool
+}
+
+// A timestamp alone is not proof of lineage. A previous import can also
+// leave a retention pin unrelated to the new capture's incremental base.
+// Recognize it only by the exact deterministic replacement identity.
+func authoritativeHead(history []recoveryCandidate) (*recoveryCandidate, error) {
+	parents := make(map[string]bool)
+	var latestCapture time.Time
+	for i := range history {
+		c := &history[i]
+		if c.parent != "" {
+			parents[c.parent] = true
+		}
+		if c.capturedHere && c.pin.PinnedAt.After(latestCapture) {
+			latestCapture = c.pin.PinnedAt
+		}
+	}
+	var head *recoveryCandidate
+	for i := range history {
+		c := &history[i]
+		if parents[c.pin.CheckpointID] || c.adopted && c.pin.PinnedAt.Before(latestCapture) {
+			if c.pending != "" {
+				return nil, ErrAmbiguousRecoveryHead
+			}
+			continue
+		}
+		if head != nil {
+			return nil, ErrAmbiguousRecoveryHead
+		}
+		head = c
+	}
+	if head == nil {
+		return nil, ErrAmbiguousRecoveryHead
+	}
+	return head, nil
+}
+
 // A dead node cannot answer catalog RPCs. Discover only published, pinned
 // remote checkpoints whose sandbox still routes to this exact source.
 func (a *serverFailover) ListNodeSandboxes(ctx context.Context, nodeID string) ([]FailoverSandbox, error) {
-	var result []FailoverSandbox
-	opts := checkpointstore.ListOptions{Limit: 200}
-	for {
-		page, err := a.checkpoints.List(ctx, opts)
-		if err != nil {
-			return nil, err
+	pins, err := a.checkpoints.ListNodePins(ctx, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	histories := make(map[string][]recoveryCandidate)
+	var order []string
+	var lastID string
+	var spec checkpointstore.ForkSpec
+	for _, p := range pins {
+		n, err := a.router.resolve(p.SandboxID)
+		if err != nil || n.config.ID != nodeID {
+			continue
 		}
-		for _, item := range page.Items {
-			if !item.Pinned {
-				continue
-			}
-			pins, err := a.checkpoints.ListPins(ctx, item.ID)
+		history, seen := histories[p.SandboxID]
+		if seen && history == nil {
+			continue
+		}
+		pending, active := a.pendingReplacement(p.Pin, p.Peers)
+		if !active {
+			// A receiver with a pending source is not itself a source.
+			// Never fall back to an older pin for that same sandbox.
+			histories[p.SandboxID] = nil
+			continue
+		}
+		if !seen {
+			order = append(order, p.SandboxID)
+		}
+		if lastID != p.CheckpointID {
+			r := checkpointstore.Receipt{ID: p.CheckpointID, Version: p.ManifestVersion, ManifestSHA256: p.ManifestSHA256}
+			_, spec, err = a.checkpoints.InspectFork(ctx, r)
 			if err != nil {
 				return nil, err
 			}
-			for _, p := range pins {
-				if p.NodeID != nodeID || p.ManifestSHA256 != item.ManifestSHA256 {
-					continue
-				}
-				n, err := a.router.resolve(p.SandboxID)
-				if err != nil || n.config.ID != nodeID {
-					continue
-				}
-				pending, active := a.pendingReplacement(p, pins)
-				if !active {
-					continue
-				}
-				sb := FailoverSandbox{SandboxID: p.SandboxID, SourceNodeID: nodeID, CheckpointPinned: true,
-					PinnedCheckpointID: item.ID, PinnedManifestVersion: item.Version, PinnedManifestSHA256: p.ManifestSHA256, PendingReplacementID: pending}
-				desc, err := a.checkpoints.Inspect(ctx, sb.receipt())
-				if err != nil {
-					return nil, err
-				}
-				sb.TemplateID = desc.TemplateID
-				result = append(result, sb)
+			lastID = p.CheckpointID
+		}
+		adopted, _ := replacementID(n.info.RouteTag, spec.SourceID, p.ManifestSHA256)
+		histories[p.SandboxID] = append(history, recoveryCandidate{
+			pin: p.Pin, parent: p.ParentCheckpointID, pending: pending, manifest: p.ManifestVersion,
+			template: spec.TemplateID, unsafe: !a.relocatableStorage(spec), adopted: adopted == p.SandboxID,
+			capturedHere: spec.SourceID == p.SandboxID && spec.Origin.NodeID == nodeID,
+		})
+	}
+	result := make([]FailoverSandbox, 0, len(order))
+	var failures []error
+	for _, id := range order {
+		history := histories[id]
+		if history == nil {
+			continue
+		}
+		head, err := authoritativeHead(history)
+		if err != nil {
+			failures = append(failures, fmt.Errorf("%w: %s", err, id))
+			continue
+		}
+		sb := FailoverSandbox{SandboxID: id, SourceNodeID: nodeID, CheckpointPinned: true,
+			PinnedCheckpointID: head.pin.CheckpointID, PinnedManifestVersion: head.manifest,
+			PinnedManifestSHA256: head.pin.ManifestSHA256, PendingReplacementID: head.pending, TemplateID: head.template}
+		sb.recovery = &recoveryHead{receipt: sb.receipt(), unsafeStorage: head.unsafe}
+		for i := range history {
+			if &history[i] != head {
+				sb.recovery.superseded = append(sb.recovery.superseded, history[i].pin)
 			}
 		}
-		if page.NextCursor == "" {
-			return result, nil
-		}
-		opts.Cursor = page.NextCursor
+		result = append(result, sb)
 	}
+	return result, errors.Join(failures...)
+}
+
+// Fork metadata names volumes but cannot transfer workspace leases. A
+// business mount is portable only with an explicit, current shared binding;
+// a legacy default or host-local endpoint cannot identify the same data.
+func (a *serverFailover) relocatableStorage(spec checkpointstore.ForkSpec) bool {
+	if strings.TrimSpace(spec.Metadata["volumes"]) != "" {
+		return false
+	}
+	if spec.StorageMode == "none" {
+		return true // InspectFork has verified no binding, endpoint or bucket.
+	}
+	binding, ok := a.bindings[spec.StorageBindingID]
+	if spec.StorageMode != "binding" || !ok || binding.Endpoint != spec.Endpoint || binding.Bucket != spec.Bucket || worker.ValidateStorage(binding) != nil {
+		return false
+	}
+	for _, address := range binding.Addresses {
+		ip, err := netip.ParseAddr(address)
+		if err != nil || !ip.IsGlobalUnicast() {
+			return false
+		}
+	}
+	return true
 }
 
 func (sb FailoverSandbox) receipt() checkpointstore.Receipt {
@@ -195,14 +299,24 @@ func (a *serverFailover) VerifyPinnedCheckpoint(ctx context.Context, sb Failover
 	if err := a.checkSource(ctx, sb); err != nil {
 		return err
 	}
-	desc, err := a.checkpoints.Inspect(ctx, sb.receipt())
+	return a.verifyRecoveryFork(ctx, sb)
+}
+
+func (a *serverFailover) verifyRecoveryFork(ctx context.Context, sb FailoverSandbox) error {
+	desc, spec, err := a.checkpoints.InspectFork(ctx, sb.receipt())
 	if errors.Is(err, checkpointstore.ErrNotFound) {
 		return ErrCheckpointMissing
 	}
-	if err == nil && desc.TemplateID != sb.TemplateID {
+	if err != nil {
+		return err
+	}
+	if desc.TemplateID != sb.TemplateID {
 		return checkpointstore.ErrConflict
 	}
-	return err
+	if !a.relocatableStorage(spec) {
+		return ErrNonRelocatableStorage
+	}
+	return nil
 }
 
 func (a *serverFailover) SelectTarget(ctx context.Context, sb FailoverSandbox, nodes []ObservedNodeHealth) (ObservedNodeHealth, error) {
@@ -224,6 +338,30 @@ func (a *serverFailover) SelectTarget(ctx context.Context, sb FailoverSandbox, n
 
 func (a *serverFailover) RestoreSandbox(ctx context.Context, req RelocationRestoreRequest) (RelocationResult, error) {
 	sb := req.Sandbox
+	if strings.TrimSpace(sb.Metadata["volumes"]) != "" || sb.recovery != nil && sb.recovery.unsafeStorage {
+		return RelocationResult{}, ErrNonRelocatableStorage
+	}
+	if sb.recovery == nil || sb.recovery.receipt != sb.receipt() {
+		// A custom observer cannot attest to the immutable storage binding.
+		if err := a.verifyRecoveryFork(ctx, sb); err != nil {
+			return RelocationResult{}, err
+		}
+	}
+	// Live and suspended-bound attachments are catalog state, independent
+	// of ForkSpec. Check before reserving the replacement or contacting it.
+	if a.volumes != nil {
+		attachments, err := a.volumes.manager.ListNodeAttachments(ctx, sb.SourceNodeID)
+		if err != nil {
+			return RelocationResult{}, fmt.Errorf("check source workspace leases: %w", err)
+		}
+		for _, attachment := range attachments {
+			if attachment.SandboxID == sb.SandboxID {
+				return RelocationResult{}, ErrNonRelocatableStorage
+			}
+		}
+	} else if a.cfg.Volumes != nil && a.cfg.Volumes.Enabled {
+		return RelocationResult{}, ErrNonRelocatableStorage
+	}
 	n, err := a.router.checkpointReceiver(req.TargetNodeID)
 	if err != nil {
 		return RelocationResult{}, err
@@ -282,12 +420,36 @@ func (a *serverFailover) UpdateActivePin(ctx context.Context, update PinUpdate) 
 	if err := a.checkSource(ctx, sb); err != nil {
 		return err
 	}
-	held, err := a.leases.CheckLease(ctx, sb.SandboxID, sb.SourceNodeID, update.LeaseToken)
-	if err != nil {
-		return err
+	checkLease := func() error {
+		held, err := a.leases.CheckLease(ctx, sb.SandboxID, sb.SourceNodeID, update.LeaseToken)
+		if err != nil {
+			return err
+		}
+		if !held {
+			return ErrRelocationLeaseHeld
+		}
+		return nil
 	}
-	if !held {
-		return ErrRelocationLeaseHeld
+	// Remove superseded source pins first, after the receiver's ACK. A
+	// partial cleanup must leave the head and its pending handoff intact;
+	// otherwise the next sweep could resurrect an ancestor as a new head.
+	if update.recovery != nil {
+		for _, old := range update.recovery.superseded {
+			previous := FailoverSandbox{SandboxID: sb.SandboxID, SourceNodeID: sb.SourceNodeID,
+				PinnedCheckpointID: old.CheckpointID, PinnedManifestSHA256: old.ManifestSHA256}
+			if err := a.checkSource(ctx, previous); err != nil {
+				return err
+			}
+			if err := checkLease(); err != nil {
+				return err
+			}
+			if err := a.checkpoints.DeletePin(ctx, old.CheckpointID, sb.SandboxID); err != nil {
+				return err
+			}
+		}
+	}
+	if err := checkLease(); err != nil {
+		return err
 	}
 	// Deleting the original is the commit point; the replacement already
 	// protects the archive and remains discoverable if the reply is lost.
