@@ -15,6 +15,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -96,16 +97,17 @@ func sharedMountpoint(p string) (int, error) {
 }
 
 type sharedFuseMount struct {
-	path   string
+	spec   firecracker.SharedDirMountSpec
 	dev    *os.File
-	client *sharedfs.Client
+	fs     *sharedFuse
+	client *sharedfs.Client // changed only by the bootstrap/close holder of initLock
 	done   chan struct{}
 }
 
-func mountSharedFS(ctx context.Context, spec firecracker.SharedDirMountSpec) (io.Closer, error) {
+func openSharedFS(ctx context.Context, spec firecracker.SharedDirMountSpec) (*sharedfs.Client, bool, error) {
 	conn, err := dialSharedFS(ctx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	client := sharedfs.NewClient(conn)
 	stop := context.AfterFunc(ctx, func() { client.Close() })
@@ -115,9 +117,16 @@ func mountSharedFS(ctx context.Context, spec firecracker.SharedDirMountSpec) (io
 	}
 	if err != nil {
 		client.Close()
+		return nil, false, err
+	}
+	return client, ro || spec.ReadOnly, nil
+}
+
+func mountSharedFS(ctx context.Context, spec firecracker.SharedDirMountSpec) (sharedMount, error) {
+	client, ro, err := openSharedFS(ctx, spec)
+	if err != nil {
 		return nil, err
 	}
-	ro = ro || spec.ReadOnly
 	target, err := sharedMountpoint(spec.GuestPath)
 	if err != nil {
 		client.Close()
@@ -140,20 +149,41 @@ func mountSharedFS(ctx context.Context, spec firecracker.SharedDirMountSpec) (io
 		client.Close()
 		return nil, err
 	}
-	m := &sharedFuseMount{path: spec.GuestPath, dev: os.NewFile(uintptr(fd), "fuse"), client: client, done: make(chan struct{})}
 	fs := newSharedFuse(client, ro)
+	m := &sharedFuseMount{spec: spec, dev: os.NewFile(uintptr(fd), "fuse"), fs: fs, client: client, done: make(chan struct{})}
 	go func() {
 		defer close(m.done)
-		defer client.Close()
 		defer m.dev.Close()
 		fs.serve(m.dev)
+		fs.mu.Lock()
+		fs.stopped = true
+		fs.client.Close()
+		fs.mu.Unlock()
 	}()
 	return m, nil
 }
 
+func (m *sharedFuseMount) reconnect(ctx context.Context) error {
+	client, ro, err := openSharedFS(ctx, m.spec)
+	if err != nil {
+		return err
+	}
+	if ro != m.fs.readOnly {
+		client.Close()
+		return unix.EACCES
+	}
+	m.client.Close() // interrupt any RPC on the old stream before taking fs.mu
+	if err := m.fs.replaceClient(client); err != nil {
+		client.Close()
+		return err
+	}
+	m.client = client
+	return nil
+}
+
 func (m *sharedFuseMount) Close() error {
 	m.client.Close() // also interrupts an in-flight RPC
-	err := unix.Unmount(m.path, unix.MNT_DETACH|unix.UMOUNT_NOFOLLOW)
+	err := unix.Unmount(m.spec.GuestPath, unix.MNT_DETACH|unix.UMOUNT_NOFOLLOW)
 	m.dev.Close()
 	<-m.done
 	if err == unix.ENOENT || err == unix.EINVAL {
@@ -205,21 +235,43 @@ type fuseNode struct {
 	path        string // empty after unlink or replacement; handles remain usable
 }
 
-// One kernel reader owns this table and the corresponding RPC stream. IDs
-// are never reused, even when the host reuses an inode after FORGET.
+type fuseHandle struct {
+	node   *fuseNode
+	remote uint64
+}
+
+// One kernel reader owns the RPC stream between rebinds. Kernel-facing IDs
+// are never reused, even when a new host connection reuses its handle IDs.
 type sharedFuse struct {
+	mu                    sync.Mutex
 	client                *sharedfs.Client
 	readOnly, initialized bool
-	next                  uint64
+	stopped               bool
+	next, nextHandle      uint64
 	nodes                 map[uint64]*fuseNode
 	paths                 map[string]*fuseNode
-	handles               map[uint64]*fuseNode
+	handles               map[uint64]fuseHandle
 }
 
 func newSharedFuse(client *sharedfs.Client, ro bool) *sharedFuse {
 	root := &fuseNode{id: fuseRoot, path: "."}
 	return &sharedFuse{client: client, readOnly: ro, next: fuseRoot,
-		nodes: map[uint64]*fuseNode{fuseRoot: root}, paths: map[string]*fuseNode{".": root}, handles: make(map[uint64]*fuseNode)}
+		nodes: map[uint64]*fuseNode{fuseRoot: root}, paths: map[string]*fuseNode{".": root}, handles: make(map[uint64]fuseHandle)}
+}
+
+func (fs *sharedFuse) replaceClient(client *sharedfs.Client) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.stopped {
+		return net.ErrClosed
+	}
+	for _, h := range fs.handles {
+		h.node.opens--
+		fs.forget(h.node.id, 0)
+	}
+	clear(fs.handles)
+	fs.client = client
+	return nil
 }
 
 func (fs *sharedFuse) remember(path string, ino uint64) *fuseNode {
@@ -304,7 +356,7 @@ func (fs *sharedFuse) child(parent uint64, name []byte) (string, error) {
 
 // /dev/fuse preserves message boundaries. A reply (header and body) must be
 // one write. Direct I/O and zero cache lifetimes keep other sandboxes' changes
-// visible; a failed stream returns EIO rather than reconnecting stale handles.
+// visible; failed operations are never retried on a replacement stream.
 func (fs *sharedFuse) serve(dev io.ReadWriter) error {
 	in := make([]byte, sharedfs.MaxIOSize+4096)
 	out := make([]byte, fuseOutHeader+sharedfs.MaxIOSize)
@@ -319,7 +371,9 @@ func (fs *sharedFuse) serve(dev io.ReadWriter) error {
 		if n < fuseInHeader {
 			return unix.EPROTO
 		}
+		fs.mu.Lock()
 		reply, done := fs.dispatch(in[:n], out)
+		fs.mu.Unlock()
 		if len(reply) != 0 {
 			written, err := dev.Write(reply)
 			if errors.Is(err, unix.ENOENT) {
@@ -446,9 +500,10 @@ func (fs *sharedFuse) entry(out []byte, path string, a sharedfs.Attr) *fuseNode 
 
 func (fs *sharedFuse) opened(out []byte, n *fuseNode, h uint64, dir bool) {
 	n.opens++
-	fs.handles[h] = n
+	fs.nextHandle++
+	fs.handles[fs.nextHandle] = fuseHandle{node: n, remote: h}
 	clear(out[:16])
-	fuseABI.PutUint64(out, h)
+	fuseABI.PutUint64(out, fs.nextHandle)
 	if !dir {
 		fuseABI.PutUint32(out[8:], 1)
 	} // FOPEN_DIRECT_IO
@@ -534,16 +589,18 @@ func (fs *sharedFuse) operation(op uint32, id uint64, in, out []byte) (int, erro
 		if len(in) < 8 {
 			return 0, unix.EINVAL
 		}
-		h := fuseABI.Uint64(in)
-		if n == nil || fs.handles[h] != n {
+		key := fuseABI.Uint64(in)
+		handle := fs.handles[key]
+		if n == nil || handle.node != n {
 			return 0, unix.EBADF
 		}
+		h := handle.remote
 		switch op {
 		case fuseRelease, fuseReleasedir:
 			if len(in) != 24 {
 				return 0, unix.EINVAL
 			}
-			delete(fs.handles, h)
+			delete(fs.handles, key)
 			n.opens--
 			fs.forget(id, 0)
 			return 0, fs.client.Release(h)
@@ -659,8 +716,12 @@ func (fs *sharedFuse) attributes(op uint32, n *fuseNode, in, out []byte) (int, e
 			*dest = time.Unix(int64(fuseABI.Uint64(in[32+i*8:])), int64(ns)).UnixNano()
 		}
 	}
-	if h != 0 && fs.handles[h] != n {
-		return 0, unix.EBADF
+	if h != 0 {
+		handle := fs.handles[h]
+		if handle.node != n {
+			return 0, unix.EBADF
+		}
+		h = handle.remote
 	}
 	if h == 0 && n.path == "" {
 		return 0, unix.ESTALE

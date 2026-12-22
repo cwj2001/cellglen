@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/cwj2001/cellglen/internal/cli"
 )
 
 const sandboxVolumeTestKey = "test-management-volume-key"
@@ -70,10 +72,10 @@ func TestRunSandboxVolumeCommand(t *testing.T) {
 			config, _ := sandboxVolumeTestProfile(t, server, server.URL)
 			t.Setenv("CELLGLEN_CONFIG", filepath.Join(t.TempDir(), "missing.json"))
 			t.Setenv("CELLGLEN_PROFILE", "missing")
-			args := append([]string{"--config=" + config, "sandbox", "volumes"}, tc.args...)
+			args := append([]string{"--config=" + config, "sandbox", "volume"}, tc.args...)
 			args = append(args, "--profile", "test")
 			var out, diag bytes.Buffer
-			if got := runSandboxVolumeCommand(t.Context(), args, &out, &diag); got != 0 || diag.Len() != 0 {
+			if got := cli.Run(t.Context(), args, nil, &out, &diag); got != 0 || diag.Len() != 0 {
 				t.Fatalf("exit %d: %s", got, &diag)
 			}
 			var got, want any
@@ -104,7 +106,7 @@ func TestRunSandboxVolumeCommandConfigFallback(t *testing.T) {
 	t.Setenv("CELLGLEN_PROFILE", "")
 	t.Setenv("XDG_CONFIG_HOME", xdg)
 	var out, diag bytes.Buffer
-	if got := runSandboxVolumeCommand(t.Context(), []string{"list", "sandbox-1"}, &out, &diag); got != 0 || strings.TrimSpace(out.String()) != `{"volumes":[]}` {
+	if got := cli.Run(t.Context(), []string{"sandbox", "volume", "list", "sandbox-1"}, nil, &out, &diag); got != 0 || strings.TrimSpace(out.String()) != `{"volumes":[]}` {
 		t.Fatalf("default config/current profile failed: exit %d, %s", got, &diag)
 	}
 }
@@ -124,8 +126,8 @@ func TestRunSandboxVolumeCommandRejectsArgumentsBeforeConfig(t *testing.T) {
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			var out, diag bytes.Buffer
-			args = append([]string{"--config", filepath.Join(t.TempDir(), "missing.json")}, args...)
-			if got := runSandboxVolumeCommand(t.Context(), args, &out, &diag); got != 2 || out.Len() != 0 || !strings.Contains(diag.String(), "invalid_arguments:") || strings.Contains(diag.String(), privateValue) {
+			args = append([]string{"--config", filepath.Join(t.TempDir(), "missing.json"), "sandbox", "volume"}, args...)
+			if got := cli.Run(t.Context(), args, nil, &out, &diag); got != 2 || out.Len() != 0 || !strings.Contains(diag.String(), "invalid_arguments:") || strings.Contains(diag.String(), privateValue) {
 				t.Fatalf("exit %d, stdout=%q, stderr=%q", got, &out, &diag)
 			}
 		})
@@ -154,7 +156,7 @@ func TestRunSandboxVolumeCommandRefusal(t *testing.T) {
 			t.Setenv("CELLGLEN_CONFIG", config)
 			t.Setenv("CELLGLEN_PROFILE", "test")
 			var out, diag bytes.Buffer
-			got := runSandboxVolumeCommand(t.Context(), []string{"list", "sandbox-1"}, &out, &diag)
+			got := cli.Run(t.Context(), []string{"sandbox", "volume", "list", "sandbox-1"}, nil, &out, &diag)
 			if got != tc.exit || out.Len() != 0 || redirected.Load() || strings.Contains(diag.String(), sandboxVolumeTestKey) || !strings.Contains(diag.String(), fmt.Sprintf("HTTP %d", tc.status)) {
 				t.Fatalf("exit %d, stdout=%q, stderr=%q, redirected=%t", got, &out, &diag, redirected.Load())
 			}
@@ -178,11 +180,11 @@ func TestRunSandboxVolumeCommandRejectsPlainHTTPAndUnsafeKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{
-		{"--config", plainConfig, "--profile=test", "list", "sandbox-1"},
-		{"--config", tlsConfig, "--profile=test", "list", "sandbox-1"},
+		{"--config", plainConfig, "--profile=test", "sandbox", "volume", "list", "sandbox-1"},
+		{"--config", tlsConfig, "--profile=test", "sandbox", "volume", "list", "sandbox-1"},
 	} {
 		var out, diag bytes.Buffer
-		if got := runSandboxVolumeCommand(t.Context(), args, &out, &diag); got != 2 || out.Len() != 0 || requested.Load() || strings.Contains(diag.String(), sandboxVolumeTestKey) {
+		if got := cli.Run(t.Context(), args, nil, &out, &diag); got != 2 || out.Len() != 0 || requested.Load() || strings.Contains(diag.String(), sandboxVolumeTestKey) {
 			t.Fatalf("exit %d, stdout=%q, stderr=%q, requested=%t", got, &out, &diag, requested.Load())
 		}
 	}
@@ -202,7 +204,7 @@ func TestRunSandboxVolumeCommandRejectsOversizedResponse(t *testing.T) {
 	defer server.Close()
 	config, _ := sandboxVolumeTestProfile(t, server, server.URL)
 	var out, diag bytes.Buffer
-	got := runSandboxVolumeCommand(t.Context(), []string{"--config", config, "--profile=test", "list", "sandbox-1"}, &out, &diag)
+	got := cli.Run(t.Context(), []string{"--config", config, "--profile=test", "sandbox", "volume", "list", "sandbox-1"}, nil, &out, &diag)
 	if got != 8 || out.Len() != 0 || !strings.Contains(diag.String(), "size limit") {
 		t.Fatalf("exit %d, stdout size=%d, stderr=%q", got, out.Len(), &diag)
 	}

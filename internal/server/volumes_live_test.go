@@ -158,7 +158,11 @@ func TestSandboxLiveVolumeHTTPRefusals(t *testing.T) {
 		{"POST", "/detach", `{"volumeID":"work"}`},
 		{"GET", "", ""},
 	} {
-		callLiveVolumeHTTP(t, disabled, route.method, sandboxID, route.suffix, route.body, liveVolumeAPIKey, 404)
+		w := callLiveVolumeHTTP(t, disabled, route.method, sandboxID, route.suffix, route.body, liveVolumeAPIKey, http.StatusNotImplemented)
+		if !strings.Contains(w.Body.String(), "persistent workspace volumes are disabled") {
+			t.Fatalf("missing disabled-feature explanation: %s", w.Body)
+		}
+		callLiveVolumeHTTP(t, disabled, route.method, sandboxID, route.suffix, route.body, "", http.StatusUnauthorized)
 		callLiveVolumeHTTP(t, handler, route.method, sandboxID, route.suffix, route.body, "", 401)
 		callLiveVolumeHTTP(t, handler, route.method, sandboxID, route.suffix, route.body, "wrong-key", 401)
 		callLiveVolumeHTTP(t, handler, route.method, legacy, route.suffix, route.body, liveVolumeAPIKey, 501)

@@ -1,6 +1,7 @@
 package firecracker
 
 import (
+	"encoding/json"
 	"errors"
 	"path"
 	"regexp"
@@ -16,17 +17,17 @@ const (
 	MaxSharedDirMounts        = 8
 )
 
-// HostSharedFSUDSPath is the port-suffixed listener Firecracker dials, not
-// the control socket used for host-initiated CONNECT requests.
-func HostSharedFSUDSPath(stateDir, vmID string) (string, error) {
-	if !canonicalSharedPath(stateDir) {
-		return "", errors.New("invalid sharedfs state directory")
+// HostSharedFSUDSPath is the worker-owned listener mounted at JailSharedFSSock
+// in the monitor's private jail. The parent is the same directory as its disk.
+func HostSharedFSUDSPath(home, vmID string) (string, error) {
+	if !canonicalSharedPath(home) || !validID.MatchString(vmID) {
+		return "", errors.New("invalid sharedfs home directory or VM ID")
 	}
-	base, err := HostVsockUDSPath(stateDir, vmID)
-	if err != nil {
-		return "", err
+	socket := path.Join(home, "vms", vmID, SharedFSSocketName)
+	if len(socket) >= 4096 {
+		return "", errors.New("sharedfs socket path too long")
 	}
-	return GuestHostListenerPath(base, SharedFSVsockPort)
+	return socket, nil
 }
 
 // SharedDirMountSpec is the complete guest-visible grant. Host paths are
@@ -35,6 +36,19 @@ type SharedDirMountSpec struct {
 	Name      string `json:"name"`
 	GuestPath string `json:"guestPath"`
 	ReadOnly  bool   `json:"readOnly"`
+}
+
+func (s *SharedDirMountSpec) UnmarshalJSON(data []byte) error {
+	if _, err := objectFields(data, "name", "guestPath", "readOnly"); err != nil {
+		return err
+	}
+	type mountSpec SharedDirMountSpec
+	var decoded mountSpec
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*s = SharedDirMountSpec(decoded)
+	return nil
 }
 
 var sharedDirName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)

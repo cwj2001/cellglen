@@ -87,6 +87,8 @@ func main() {
 		checkFile("/volumes/vol1", placeholder)
 		checkFile("/attachments/vol0", string(attached))
 		checkFile("/attachments/vol1", placeholder)
+		checkFile("/attachments/vol2", strings.Repeat("z", 512))
+		checkFile("/attachments/vol3", placeholder)
 	} else {
 		checkFile("/attachments/vol1", "")
 	}
@@ -113,6 +115,21 @@ func main() {
 		checkFile("/volumes/vol0", string(attached))
 		checkFile("/volumes/vol1", placeholder)
 		checkFile("/attachments/vol0", "")
+	}
+	if strings.Contains(mode, "-sharedfs") {
+		const path = "/vsock/vsock.sock_49984"
+		var st unix.Stat_t
+		if err := unix.Stat(path, &st); err != nil || st.Mode != unix.S_IFSOCK|0660 || int(st.Gid) != os.Getgid() || int(st.Uid) == os.Getuid() {
+			log.Fatalf("incorrect mounted sharedfs socket: %+v (%v)", st, err)
+		}
+		connection, err := net.Dial("unix", path)
+		if err != nil {
+			log.Fatalf("slot cannot connect to sharedfs socket: %v", err)
+		}
+		connection.Close()
+		if err := os.Remove(path); err == nil {
+			log.Fatal("slot replaced the mounted sharedfs socket")
+		}
 	}
 	checkFile("/restore/snapshot.state", state)
 	checkFile("/restore/snapshot.mem", mem)

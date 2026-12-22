@@ -77,17 +77,67 @@ func TestHelperRejectsUnsafeUFFDSocket(t *testing.T) {
 				uffdMust(t, err)
 				defer vm.Close()
 				h.config.NodeUID++
-				if sock, err := h.uffdSocket(vm); err == nil {
+				if sock, err := h.vmSocket(vm, firecracker.UFFDSocketName); err == nil {
 					sock.Close()
 					t.Fatal("accepted foreign socket owner")
 				}
 				return
 			}
-			if disk, state, backend, err := h.spawnInputs(spawnSpec{ID: "vm", Snapshot: "snap", UFFD: true}); err == nil {
+			if disk, state, backend, _, err := h.spawnInputs(spawnSpec{ID: "vm", Snapshot: "snap", UFFD: true}); err == nil {
 				disk.Close()
 				state.Close()
 				backend.Close()
 				t.Fatal("accepted unsafe socket")
+			}
+		})
+	}
+}
+
+func TestHelperRejectsUnsafeSharedFSSocket(t *testing.T) {
+	for _, tc := range []string{"regular", "socket-symlink", "vm-symlink", "hardlink", "writable-parent", "foreign-owner"} {
+		t.Run(tc, func(t *testing.T) {
+			h, uffd := uffdFixture(t)
+			path := filepath.Join(filepath.Dir(uffd), "sharedfs.sock")
+			if tc == "regular" {
+				uffdMust(t, os.WriteFile(path, nil, 0600))
+			} else {
+				listenUFFD(t, path)
+			}
+			switch tc {
+			case "socket-symlink", "vm-symlink":
+				link := path
+				if tc == "vm-symlink" {
+					link = filepath.Dir(path)
+				}
+				uffdMust(t, os.Rename(link, link+"-other"))
+				uffdMust(t, os.Symlink(link+"-other", link))
+			case "hardlink":
+				uffdMust(t, os.Link(path, path+"-link"))
+			case "writable-parent":
+				uffdMust(t, os.Chmod(filepath.Dir(path), 0770))
+			case "foreign-owner":
+				if os.Geteuid() == 0 {
+					uffdMust(t, os.Chown(path, 65534, -1))
+					break
+				}
+				vm, err := os.Open(filepath.Dir(path))
+				uffdMust(t, err)
+				defer vm.Close()
+				h.config.NodeUID++
+				if sock, err := h.vmSocket(vm, firecracker.SharedFSSocketName); err == nil {
+					sock.Close()
+					t.Fatal("accepted foreign socket owner")
+				} else if !strings.Contains(err.Error(), "single-link socket") {
+					t.Fatalf("wrong rejection: %v", err)
+				}
+				return
+			}
+			spec := spawnSpec{ID: "vm", Configuration: firecracker.SpawnConfiguration{SharedFSSock: path}}
+			disk, _, _, shared, err := h.spawnInputs(spec)
+			if err == nil {
+				disk.Close()
+				shared.Close()
+				t.Fatal("accepted unsafe sharedfs socket")
 			}
 		})
 	}
@@ -102,7 +152,7 @@ func TestHelperRestorePinsOneRAMSource(t *testing.T) {
 			uffdMust(t, os.WriteFile(mem, []byte("RAM"), 0600))
 		}
 		spec := spawnSpec{ID: "vm", Snapshot: "snap", UFFD: true}
-		disk, state, backend, err := h.spawnInputs(spec)
+		disk, state, backend, _, err := h.spawnInputs(spec)
 		uffdMust(t, err)
 		disk.Close()
 		state.Close()
@@ -118,7 +168,7 @@ func TestHelperRestorePinsOneRAMSource(t *testing.T) {
 			}
 		}
 		spec.UFFD = false
-		disk, state, backend, err = h.spawnInputs(spec)
+		disk, state, backend, _, err = h.spawnInputs(spec)
 		if !withMem {
 			if !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("file restore without snapshot.mem: %v", err)
@@ -176,7 +226,7 @@ func TestJailUFFDSocketMount(t *testing.T) {
 	uffdMust(t, err)
 	defer home.Close()
 	h := &authority{home: home, config: testDaemonConfig(os.Geteuid())}
-	disk, state, sock, err := h.spawnInputs(spawnSpec{ID: "vm", Snapshot: "snap", UFFD: true})
+	disk, state, sock, _, err := h.spawnInputs(spawnSpec{ID: "vm", Snapshot: "snap", UFFD: true})
 	uffdMust(t, err)
 	defer disk.Close()
 	defer state.Close()

@@ -1195,6 +1195,9 @@ func authorizeSlotBoot(c firecracker.JailConfig, s state, inventory []netip.Addr
 	if s.AirGapped {
 		return authorizeAirGappedSlot(c, s)
 	}
+	if err := s.SpawnConfiguration.ValidateVsockPlacement(c.Home, s.ID, s.Index, false); err != nil {
+		return err
+	}
 	if s.Policy == nil {
 		return errors.New("network policy receipt missing or incompatible")
 	}
@@ -1259,7 +1262,7 @@ func helperFlagAllowed(verb, name string) bool {
 	case "kill":
 		return name == "id" || name == "slot" || name == "pid" || name == "start-ticks"
 	case "spawn":
-		return name == "id" || name == "slot" || name == "snapshot" || name == "group" || name == "uffd" || name == "no-nic" || name == "rewind"
+		return name == "id" || name == "slot" || name == "snapshot" || name == "group" || name == "uffd" || name == "shared-memfd" || name == "no-nic" || name == "rewind"
 	case "boot":
 		return name == "id" || name == "slot" || name == "mode"
 	case "resume":

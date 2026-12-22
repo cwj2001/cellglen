@@ -78,6 +78,23 @@ func (d *sharedMemfdRestoreDriver) RestoreWithUFFD(ctx context.Context, id strin
 	return run, nil
 }
 
+func TestFCDriverAdapterUsesHelperVersionAuthority(t *testing.T) {
+	dir := t.TempDir()
+	untrusted := filepath.Join(dir, "firecracker")
+	fcMust(t, os.WriteFile(untrusted, []byte("#!/bin/sh\nprintf 'Firecracker v1.19.0\\n'\n"), 0700))
+	config := filepath.Join(dir, "absent-helper-config.json")
+	old := firecracker.JailConfigPath
+	firecracker.JailConfigPath = config
+	t.Cleanup(func() { firecracker.JailConfigPath = old })
+	t.Setenv(firecracker.SharedMemfdEnv, "on")
+
+	f := &Firecracker{w: &Worker{config: Config{Firecracker: untrusted}}, driver: fcDriverAdapter{&firecracker.Driver{}}}
+	enabled, err := f.resolveSharedMemfdMode(t.Context())
+	if enabled || err == nil || !strings.Contains(err.Error(), config) {
+		t.Fatalf("worker probed the wrong authority: enabled=%t error=%v", enabled, err)
+	}
+}
+
 func TestFCSharedMemfdRestoreAndHibernate(t *testing.T) {
 	for _, tc := range []struct {
 		name, mode, version    string

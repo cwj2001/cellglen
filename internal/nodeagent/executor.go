@@ -13,6 +13,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/phasetrace"
+	"github.com/cwj2001/cellglen/internal/volumes"
 	"github.com/cwj2001/cellglen/internal/worker"
 	"maps"
 	"slices"
@@ -234,6 +235,27 @@ func (a *Agent) execute(ctx context.Context, q command) (out response) {
 	return a.executeWithStep(ctx, q, nil)
 }
 
+// Check after resolving inherited storage. A nested mount could hide an
+// existing workspace or make one grant's contents part of another mount.
+func (req *CreateRequest) sharedMountPathsAvailable() bool {
+	if len(req.SharedDirs) == 0 {
+		return true
+	}
+	if req.StorageBindingID != "" && worker.SharedDirOverlaps(req.SharedDirs, "/dataset") {
+		return false
+	}
+	for _, v := range req.Volumes {
+		path := v.MountPath
+		if path == "" {
+			path = volumes.DefaultMountPath
+		}
+		if worker.SharedDirOverlaps(req.SharedDirs, path) {
+			return false
+		}
+	}
+	return true
+}
+
 // Step forks use normal restore admission, execution and durable completion.
 // Only their source is supplied by the pinned in-memory step catalog.
 func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestore) (result response) {
@@ -329,6 +351,10 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	if a.closed {
 		a.mu.Unlock()
 		return refused("closed")
+	}
+	if q.Create != nil && !allowsSharedDirs(a.sharedFSExports, q.Create.SharedDirs) {
+		a.mu.Unlock()
+		return refused("shared_dirs_unavailable")
 	}
 	if q.Create != nil && len(q.Create.Volumes) > 0 {
 		if a.volumeMgr == nil {
@@ -649,6 +675,10 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 				a.mu.Unlock()
 				return pending()
 			}
+		}
+		if !req.sharedMountPathsAvailable() {
+			a.mu.Unlock()
+			return refused("shared_dirs_unavailable")
 		}
 		if len(req.Volumes) > 0 {
 			if a.starts.volumesReserved(req.Volumes) {
@@ -1348,6 +1378,9 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 				err = sessErr
 				break
 			}
+		}
+		if len(q.Create.SharedDirs) != 0 {
+			run = worker.WithSharedDirMounts(run, q.Create.SharedDirs)
 		}
 		if len(q.Create.Volumes) > 0 {
 			drives, attachErr := a.AttachSandboxVolumes(run, i.ID, q.Create.Volumes)

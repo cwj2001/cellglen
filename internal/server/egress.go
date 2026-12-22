@@ -6,6 +6,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
 func decodeEgressFields(fields map[string]json.RawMessage) (egress.Request, error) {
@@ -23,7 +24,7 @@ func decodeEgressFields(fields map[string]json.RawMessage) (egress.Request, erro
 }
 
 func (r *createRequest) UnmarshalJSON(data []byte) error {
-	fields, err := createIntentObject(data, "templateID", "storageBindingID", "storageMode", "volumeMounts", "volumes", "httpPorts", "tcpPorts", "metadata", "envVars", "timeout", "allow_internet_access", "network", "egress", "secure", "iam", "mcp", "autoPause", "autoPauseMemory", "autoResume", "nodeSelector", "tolerations", "deterministic")
+	fields, err := createIntentObject(data, "templateID", "storageBindingID", "storageMode", "volumeMounts", "volumes", "sharedDirs", "httpPorts", "tcpPorts", "metadata", "envVars", "timeout", "allow_internet_access", "network", "egress", "secure", "iam", "mcp", "autoPause", "autoPauseMemory", "autoResume", "nodeSelector", "tolerations", "deterministic")
 	if err != nil {
 		return err
 	}
@@ -34,6 +35,9 @@ func (r *createRequest) UnmarshalJSON(data []byte) error {
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&decoded); err != nil {
 		return err
+	}
+	if _, present := fields["sharedDirs"]; present && (decoded.SharedDirs == nil || firecracker.ValidateSharedDirMounts(decoded.SharedDirs) != nil) {
+		return errCreateIntentShape
 	}
 	if err := ValidateTolerations(decoded.Tolerations); err != nil {
 		return err

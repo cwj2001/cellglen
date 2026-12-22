@@ -485,32 +485,95 @@ func TestResumeUsesHelperCustody(t *testing.T) {
 	}
 }
 
+func TestSharedFSBootUsesSlotVsockInBothNetworkModes(t *testing.T) {
+	setDaemonExpectedUIDForTest(t, uint32(os.Geteuid()))
+	for _, airGapped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("air-gapped=%t", airGapped), func(t *testing.T) {
+			d, _, disk, _ := uffdRestoreFixture(t)
+			path := filepath.Join(d.Root, "vms/vm/sharedfs.sock")
+			listener, err := net.Listen("unix", path)
+			uffdMust(t, err)
+			defer listener.Close()
+			wantSpawn := []string{"--id", "vm", "--slot", "7"}
+			network := Network{Namespace: "cgvm-7"}
+			if airGapped {
+				network = Network{Slot: 7}
+				wantSpawn = append(wantSpawn, "--no-nic")
+			}
+			daemon, calls := startMockHelperDaemon(t, func(req HelperRPCRequest, input []byte) mockRPCResult {
+				switch req.Verb {
+				case "spawn":
+					want := fmt.Sprintf(`{"vcpus":1,"memoryMiB":64,"vsock":{"guest_cid":9,"uds_path":"/vsock/vsock.sock"},"sharedFSSock":%q}`, path)
+					if !reflect.DeepEqual(req.Args, wantSpawn) || string(input) != want {
+						t.Errorf("spawn args %v payload %s, want %v %s", req.Args, input, wantSpawn, want)
+					}
+					return mockRPCResult{resp: HelperRPCResponse{OK: true}, output: []byte(`{"PID":123,"StartTicks":456}`)}
+				case "boot":
+					if want := []string{"--id", "vm", "--slot", "7", "--mode", "cold"}; !reflect.DeepEqual(req.Args, want) {
+						t.Errorf("boot args %v, want %v", req.Args, want)
+					}
+				default:
+					t.Errorf("unexpected helper verb %q", req.Verb)
+				}
+				return mockRPCResult{resp: HelperRPCResponse{OK: true}}
+			})
+			t.Setenv(HelperDaemonSocketEnv, daemon)
+			m := Machine{VCPUs: 1, MemoryMiB: 64, SharedFSSock: path, Vsock: &VsockConfig{GuestCID: 9, UDSPath: "/vsock/vsock.sock"}}
+			run, err := d.Boot(t.Context(), "vm", m, disk, network, Placement{}, "")
+			if err != nil || run.PID != 123 || calls.Load() != 2 {
+				t.Fatalf("boot run=%+v calls=%d err=%v", run, calls.Load(), err)
+			}
+			m.Vsock.GuestCID = 3
+			if _, err := d.Boot(t.Context(), "vm", m, disk, network, Placement{}, ""); err == nil || calls.Load() != 2 {
+				t.Fatalf("boot with wrong CID reached helper: calls=%d err=%v", calls.Load(), err)
+			}
+			m.Vsock.GuestCID = 9
+			m.SharedFSSock = filepath.Join(d.Root, "vms/other/sharedfs.sock")
+			if _, err := d.Boot(t.Context(), "vm", m, disk, network, Placement{}, ""); err == nil || calls.Load() != 2 {
+				t.Fatalf("boot with another VM socket reached helper: calls=%d err=%v", calls.Load(), err)
+			}
+		})
+	}
+}
+
 func TestRewindKeepsExactHelperSlotUntilReplacement(t *testing.T) {
 	setDaemonExpectedUIDForTest(t, uint32(os.Geteuid()))
-	for _, mode := range []string{"network", "vsock-uffd"} {
+	for _, mode := range []string{"network", "vsock-uffd", "sharedfs-uffd"} {
 		t.Run(mode, func(t *testing.T) {
 			d, snap, disk, socket := uffdRestoreFixture(t)
 			snap.Rewind = true
 			network := Network{Namespace: "cgvm-7"}
-			if mode == "vsock-uffd" {
+			if mode != "network" {
 				uffdListener(t, socket)
 				network = Network{Slot: 7}
 				snap.Vsock = &VsockConfig{GuestCID: VsockMinGuestCID, UDSPath: JailVsockSock}
+				if mode == "sharedfs-uffd" {
+					snap.Vsock.GuestCID = 9
+					snap.SharedFSSock = filepath.Join(d.Root, "vms/vm/sharedfs.sock")
+					uffdListener(t, snap.SharedFSSock)
+				}
 			} else {
 				snap.Mem = filepath.Join(filepath.Dir(snap.State), "snapshot.mem")
 			}
-			daemon, calls := startMockHelperDaemon(t, func(req HelperRPCRequest, _ []byte) mockRPCResult {
+			daemon, calls := startMockHelperDaemon(t, func(req HelperRPCRequest, input []byte) mockRPCResult {
 				want := []string{"--id", "vm", "--slot", "7"}
 				var out []byte
 				switch req.Verb {
 				case "kill":
 				case "spawn":
-					if mode == "vsock-uffd" {
+					if mode != "network" {
 						want = append(want, "--no-nic")
 					}
 					want = append(want, "--snapshot", "snap", "--rewind")
-					if mode == "vsock-uffd" {
+					if mode != "network" {
 						want = append(want, "--uffd")
+					}
+					if mode == "sharedfs-uffd" {
+						var config SpawnConfiguration
+						if err := json.Unmarshal(input, &config); err != nil || config.SharedFSSock != snap.SharedFSSock ||
+							config.Vsock == nil || config.Vsock.GuestCID != 9 || config.Vsock.UDSPath != "/vsock/vsock.sock" {
+							t.Errorf("rewind lost the sharedfs socket or captured vsock placement: %s (%v)", input, err)
+						}
 					}
 					want = append(want, "--group", "placement")
 					out = []byte(`{"PID":123,"StartTicks":456}`)
@@ -532,7 +595,7 @@ func TestRewindKeepsExactHelperSlotUntilReplacement(t *testing.T) {
 			var run RunIdentity
 			var err error
 			p := Placement{Name: "placement"}
-			if mode == "vsock-uffd" {
+			if mode != "network" {
 				run, err = d.RestoreWithUFFD(t.Context(), "vm", snap, disk, network, p, socket)
 			} else {
 				run, err = d.Restore(t.Context(), "vm", snap, disk, network, p)

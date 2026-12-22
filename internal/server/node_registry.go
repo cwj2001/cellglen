@@ -49,8 +49,9 @@ type RegisteredNode struct {
 
 	// Desired execution policy is independent of the failover fence and
 	// directory revision. Zero means no policy has been published yet.
-	policyVersion uint64
-	draining      bool
+	policyVersion  uint64
+	draining       bool
+	httpPortPolicy string
 }
 
 func (n RegisteredNode) GatewayNode() datagateway.Node {
@@ -241,7 +242,7 @@ func (op registryMutation) apply(current, n RegisteredNode) (RegisteredNode, boo
 	case registryRegister:
 		if n.Incarnation == current.Incarnation {
 			if n.policyVersion <= current.policyVersion {
-				n.policyVersion, n.draining = current.policyVersion, current.draining
+				n.policyVersion, n.draining, n.httpPortPolicy = current.policyVersion, current.draining, current.httpPortPolicy
 			}
 			if n.FencedIncarnation == "" {
 				n.FencedIncarnation = current.FencedIncarnation

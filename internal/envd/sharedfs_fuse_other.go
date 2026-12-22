@@ -7,12 +7,11 @@ package envd
 
 import (
 	"context"
-	"io"
 	"syscall"
 
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
-func mountSharedFS(context.Context, firecracker.SharedDirMountSpec) (io.Closer, error) {
+func mountSharedFS(context.Context, firecracker.SharedDirMountSpec) (sharedMount, error) {
 	return nil, syscall.ENOSYS
 }

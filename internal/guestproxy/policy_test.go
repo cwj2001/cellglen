@@ -106,7 +106,7 @@ func TestInspectAcceptsDeclaredApplicationSelectorAndPath(t *testing.T) {
 }
 
 func TestInspectRejectsAdministrativeAndEncodedRoutes(t *testing.T) {
-	for _, pathname := range []string{"/init", "/freeze", "/bootstrap/storage-v1", "/broker", "/broker/ca", "/broker/other", "/%62roker/ca", "/broker/%63a", "/./broker/ca", "/broker//ca", "/files/../broker/ca", "/process.Process/../init", "/%252e%252e/init", "/files%5c..%5cinit", "/health%00", "/process.Process/Start%252fExtra"} {
+	for _, pathname := range []string{"/init", "/freeze", "/bootstrap/storage-v1", "/bootstrap/sharedfs-v1", "/bootstrap/%73haredfs-v1", "/broker", "/broker/ca", "/broker/other", "/%62roker/ca", "/broker/%63a", "/./broker/ca", "/broker//ca", "/files/../broker/ca", "/process.Process/../init", "/%252e%252e/init", "/files%5c..%5cinit", "/health%00", "/process.Process/Start%252fExtra"} {
 		t.Run(pathname, func(t *testing.T) {
 			for _, method := range []string{http.MethodPost, http.MethodGet} {
 				r := request(method, pathname)

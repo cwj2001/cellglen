@@ -175,6 +175,28 @@ func (s *serviceMethods) Snapshots(ctx context.Context, q CatalogRequest) (Snaps
 	}
 	return p, e
 }
+func (c *Client) AttachSandboxVolume(ctx context.Context, req LiveVolumeAttachRequest) (SandboxVolumeAttachment, error) {
+	r, err := c.call(ctx, command{Operation: volumeAttachOperation, ID: req.SandboxID,
+		VolumeID: req.VolumeID, VolumeMountPath: req.MountPath, VolumeReadOnly: req.ReadOnly})
+	if err != nil {
+		return SandboxVolumeAttachment{}, err
+	}
+	return *r.Volume, nil
+}
+
+func (c *Client) DetachSandboxVolume(ctx context.Context, req LiveVolumeDetachRequest) error {
+	_, err := c.call(ctx, command{Operation: volumeDetachOperation, ID: req.SandboxID, VolumeID: req.VolumeID})
+	return err
+}
+
+func (c *Client) ListSandboxVolumes(ctx context.Context, id string) ([]SandboxVolumeAttachment, error) {
+	r, err := c.call(ctx, command{Operation: volumeListOperation, ID: id})
+	if err != nil {
+		return nil, err
+	}
+	return *r.Volumes, nil
+}
+
 func (s *serviceMethods) Remove(ctx context.Context, id string) error {
 	_, e := s.invoke(ctx, command{Operation: "remove", ID: id, Key: "remove:" + id})
 	return e

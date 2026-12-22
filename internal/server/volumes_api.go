@@ -137,16 +137,23 @@ func openVolumeStore(ctx context.Context, cfg *Config) (volumes.Store, error) {
 }
 
 func (s *Server) registerVolumeRoutes(mux *http.ServeMux) {
-	if s.volumes == nil {
-		return
+	if s.volumes != nil {
+		mux.HandleFunc("POST /v2/volumes", s.writeAPI(s.volumes.create))
+		mux.HandleFunc("GET /v2/volumes", s.api(s.volumes.list))
+		mux.HandleFunc("GET /v2/volumes/{id}", s.api(s.volumes.get))
+		mux.HandleFunc("DELETE /v2/volumes/{id}", s.writeAPI(s.volumes.delete))
 	}
-	mux.HandleFunc("POST /v2/volumes", s.writeAPI(s.volumes.create))
-	mux.HandleFunc("GET /v2/volumes", s.api(s.volumes.list))
-	mux.HandleFunc("GET /v2/volumes/{id}", s.api(s.volumes.get))
-	mux.HandleFunc("DELETE /v2/volumes/{id}", s.writeAPI(s.volumes.delete))
-	mux.HandleFunc("POST /v2/sandboxes/{id}/volumes/attach", s.writeAPI(s.attachSandboxVolume))
-	mux.HandleFunc("POST /v2/sandboxes/{id}/volumes/detach", s.writeAPI(s.detachSandboxVolume))
-	mux.HandleFunc("GET /v2/sandboxes/{id}/volumes", s.api(s.listSandboxVolumes))
+	live := func(next http.HandlerFunc) http.HandlerFunc {
+		if s.volumes != nil {
+			return next
+		}
+		return func(w http.ResponseWriter, _ *http.Request) {
+			reject(w, http.StatusNotImplemented, "persistent workspace volumes are disabled")
+		}
+	}
+	mux.HandleFunc("POST /v2/sandboxes/{id}/volumes/attach", s.writeAPI(live(s.attachSandboxVolume)))
+	mux.HandleFunc("POST /v2/sandboxes/{id}/volumes/detach", s.writeAPI(live(s.detachSandboxVolume)))
+	mux.HandleFunc("GET /v2/sandboxes/{id}/volumes", s.api(live(s.listSandboxVolumes)))
 }
 
 func (s *Server) sandboxVolumeService(id string) (nodeagent.LiveVolumeService, error) {

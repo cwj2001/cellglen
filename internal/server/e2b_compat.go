@@ -348,7 +348,12 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 	s.router.mu.RLock()
 	matches := request.NodeSelector == nil || request.NodeSelector.Matches(s.cfg.NodeLabels[node.config.ID])
 	allowed := s.router.byID[node.config.ID] == node && s.router.allowsScheduling(node, request.Tolerations)
+	sharedDirsAllowed := node.info.AllowsSharedDirs(request.SharedDirs)
 	s.router.mu.RUnlock()
+	if !sharedDirsAllowed {
+		reject(w, http.StatusConflict, "snapshot owner does not permit the requested shared directories")
+		return
+	}
 	if !matches {
 		s.creationError(w, ErrNoMatchingLabelNode)
 		return
@@ -367,6 +372,7 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 	command.StorageMode = storageMode
 	command.StorageBindingID = bindingID
 	command.Volumes = request.Volumes
+	command.SharedDirs = request.SharedDirs
 	if routes := request.egress.RequestedCredentialRoutes(); len(routes) > 0 {
 		command.Egress = egress.Request{Native: &egress.Selection{Mode: egress.Deny, CredentialRoutes: routes}}
 	}

@@ -8,7 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"sync"
+	"slices"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
@@ -17,28 +17,27 @@ import (
 // BootstrapSharedFSRequest contains only grants. Neither host paths nor the
 // transport endpoint can be overridden by a bootstrap request.
 type BootstrapSharedFSRequest struct {
-	Mounts []firecracker.SharedDirMountSpec `json:"mounts"`
+	Mounts    []firecracker.SharedDirMountSpec `json:"mounts"`
+	Reconnect bool                             `json:"reconnect,omitempty"`
+}
+
+type sharedMount interface {
+	io.Closer
+	reconnect(context.Context) error
 }
 
 type sharedMountGroup struct {
-	mounts []io.Closer
-	stop   func() bool
+	specs  []firecracker.SharedDirMountSpec
+	mounts []sharedMount
 }
 
 func (g *sharedMountGroup) close() error {
-	if g.stop != nil {
-		g.stop()
-	}
 	var err error
 	for i := len(g.mounts) - 1; i >= 0; i-- {
 		err = errors.Join(err, g.mounts[i].Close())
 	}
 	return err
 }
-
-// Per-Server lifetime, serialized with identity rotation by initLock. A
-// shutdown hook removes the entry even on callers that only use Server.Close.
-var sharedMounts sync.Map // *Server -> *sharedMountGroup
 
 // HandleBootstrapSharedFS handles POST /bootstrap/sharedfs-v1 after /init.
 func (s *Server) HandleBootstrapSharedFS(w http.ResponseWriter, r *http.Request) {
@@ -84,11 +83,39 @@ func (s *Server) HandleBootstrapSharedFS(w http.ResponseWriter, r *http.Request)
 		fail(http.StatusUnauthorized)
 		return
 	}
-	if _, mounted := sharedMounts.Load(s); mounted || s.cfg.IsNotFC {
+	s.sharedFSMu.Lock()
+	defer s.sharedFSMu.Unlock()
+	if ctx.Err() != nil || s.shutdownCtx.Err() != nil {
+		fail(http.StatusServiceUnavailable)
+		return
+	}
+	// Firecracker templates may set IsNotFC to disable MMDS. Their
+	// configured VSOCK listener, not MMDS mode, advertises this transport.
+	if s.cfg.VsockPort == 0 {
 		fail(http.StatusConflict)
 		return
 	}
-	group := &sharedMountGroup{}
+	if group := s.sharedMounts; group != nil {
+		// A retained guest rebinds the same mounts after native resume. A
+		// bootstrap may never change its export names, paths or access mode.
+		if !req.Reconnect || !slices.Equal(group.specs, req.Mounts) {
+			fail(http.StatusConflict)
+			return
+		}
+		for _, mount := range group.mounts {
+			if err := mount.reconnect(ctx); err != nil {
+				fail(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if req.Reconnect {
+		fail(http.StatusConflict)
+		return
+	}
+	group := &sharedMountGroup{specs: req.Mounts}
 	for _, spec := range req.Mounts {
 		mount, err := mountSharedFS(ctx, spec)
 		if err != nil {
@@ -103,19 +130,17 @@ func (s *Server) HandleBootstrapSharedFS(w http.ResponseWriter, r *http.Request)
 		fail(http.StatusServiceUnavailable)
 		return
 	}
-	group.stop = context.AfterFunc(s.shutdownCtx, func() { s.ShutdownSharedFS() })
-	sharedMounts.Store(s, group)
+	s.sharedMounts = group
 	w.WriteHeader(http.StatusNoContent)
 }
 
 // ShutdownSharedFS detaches all mounts and waits for their FUSE readers.
 func (s *Server) ShutdownSharedFS() error {
-	if err := s.initLock.Acquire(context.Background()); err != nil {
-		return err
-	}
-	defer s.initLock.Release()
-	if v, ok := sharedMounts.LoadAndDelete(s); ok {
-		return v.(*sharedMountGroup).close()
+	s.sharedFSMu.Lock()
+	defer s.sharedFSMu.Unlock()
+	if group := s.sharedMounts; group != nil {
+		s.sharedMounts = nil
+		return group.close()
 	}
 	return nil
 }

@@ -915,6 +915,9 @@ func (f *Firecracker) forgetUFFD(id string, h *firecracker.UFFDHandler) bool {
 	if err := f.closeSharedMemfd(id); err != nil {
 		log.Printf("firecracker_shared_memfd_close id=%s error=%q", id, err)
 	}
+	if err := f.stopSharedFSForVM(id); err != nil {
+		log.Printf("firecracker_sharedfs_close id=%s error=%q", id, err)
+	}
 	delete(m.handlers, id)
 	return true
 }

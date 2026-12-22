@@ -13,11 +13,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/cli"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 )
 
 func TestTCPCommandManagementAndOutput(t *testing.T) {
+	type tcpEndpoint struct {
+		Host        string    `json:"host"`
+		Port        uint16    `json:"port"`
+		SandboxPort uint16    `json:"sandboxPort"`
+		TLS         bool      `json:"tls"`
+		ExpiresAt   time.Time `json:"expiresAt"`
+	}
 	id, _ := core.ExecutionIDForOperation("abcdefg", false, "cli")
 	exp := time.Now().UTC().Truncate(time.Second).Add(time.Minute)
 	host, err := guestproxy.MintTCPSNIHost("sandbox-secret", id, 6379, "tcp.example", exp)
@@ -47,6 +55,9 @@ func TestTCPCommandManagementAndOutput(t *testing.T) {
 	}))
 	defer api.Close()
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	write := func(name string, b []byte) string {
 		p := filepath.Join(dir, name)
 		if err := os.WriteFile(p, b, 0600); err != nil {
@@ -62,7 +73,7 @@ func TestTCPCommandManagementAndOutput(t *testing.T) {
 	run := func(want int, args ...string) string {
 		t.Helper()
 		var out, diag bytes.Buffer
-		exit := runTCPEndpoint(t.Context(), args, &out, &diag)
+		exit := cli.Run(t.Context(), append([]string{"tcp", "endpoint"}, args...), nil, &out, &diag)
 		if exit != want || strings.Contains(out.String()+diag.String(), "secret") || want != 0 && out.Len() != 0 {
 			t.Fatalf("exit %d want %d; leaked or unexpected output", exit, want)
 		}

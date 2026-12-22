@@ -18,8 +18,9 @@ import (
 // and the contents of the pinned leaf/key files are reloadable, not trust
 // roots, listener settings, the controller role, or cluster topology.
 type ServerHotReloader struct {
-	Cert *core.CertReloader
-	Keys *core.APIKeySet
+	Cert    *core.CertReloader
+	Keys    *core.APIKeySet
+	tcpCert *core.CertReloader
 
 	mu                      sync.Mutex
 	path, cluster, identity string
@@ -40,6 +41,12 @@ func NewServerHotReloader(path string, cfg *Config) (*ServerHotReloader, error) 
 			return nil, err
 		}
 		cfg.TLS = &files
+	}
+	if cfg.TCPTLS != nil {
+		h.tcpCert, err = core.NewServiceCertReloader(cfg.TCPTLS.CertFile, cfg.TCPTLS.KeyFile, nil)
+		if err != nil {
+			return nil, errors.New("invalid colocated TCP TLS identity")
+		}
 	}
 	cfg.hot = h
 	return h, nil
@@ -68,12 +75,16 @@ func (h *ServerHotReloader) Reload() error {
 	if _, err := NormalizeConfigFields(cfg); err != nil {
 		return errors.New("invalid controller reload configuration")
 	}
+	var tcpErr error
+	if h.tcpCert != nil {
+		tcpErr = h.tcpCert.Reload()
+	}
 	if h.Cert != nil {
 		if err := h.Cert.Reload(); err != nil {
-			return err
+			return errors.Join(err, tcpErr)
 		}
 	}
-	return h.Keys.ReloadFromHashes(cfg.APIKeySHA256, cfg.PreviousAPIKeySHA256)
+	return errors.Join(h.Keys.ReloadFromHashes(cfg.APIKeySHA256, cfg.PreviousAPIKeySHA256), tcpErr)
 }
 
 func (h *ServerHotReloader) Watch(ctx context.Context, interval time.Duration, hup <-chan os.Signal, onError func(error)) {

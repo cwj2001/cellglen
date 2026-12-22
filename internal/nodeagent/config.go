@@ -117,6 +117,20 @@ type Config struct {
 	// This transient forwarding limit is not part of durable execution identity.
 	MaxConcurrentGuestRequests int `json:"maxConcurrentGuestRequests,omitempty"`
 }
+
+// Advertise the worker's pinned export policy, never its filesystem paths.
+func (c *Config) sharedFSExports() map[string]bool {
+	cfg := c.Worker.SharedFS
+	if cfg == nil || !cfg.Enabled || len(cfg.Exports) == 0 {
+		return nil
+	}
+	exports := make(map[string]bool, len(cfg.Exports))
+	for _, export := range cfg.Exports {
+		exports[export.Name] = export.ReadOnly
+	}
+	return exports
+}
+
 type ClientConfig struct {
 	Address            string        `json:"address"`
 	TLS                TLSFiles      `json:"tls"`

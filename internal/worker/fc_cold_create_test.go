@@ -138,7 +138,7 @@ func TestFreshNetworkPlanMustMatchAdmission(t *testing.T) {
 			case "removed":
 				fcMust(t, f.Remove(t.Context(), i))
 			}
-			n, err := f.network(t.Context(), i, storage, variant == "restore")
+			n, err := f.network(t.Context(), i, storage, variant == "restore", 0)
 			fcMust(t, err)
 			if trace := string(fcBytes(t, os.Getenv("N1_CALLS"))); trace != want || (variant == "other-slot" && n.Index != 2) {
 				t.Fatalf("slot %d helper calls %q, want %q", n.Index, trace, want)

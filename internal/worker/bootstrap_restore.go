@@ -106,7 +106,9 @@ func (f *Firecracker) bootstrapRestoredGuest(ctx context.Context, sw *Worker, i 
 	req.SetBasicAuth("root", "")
 	client := *sw.client
 	client.CheckRedirect = stopEnvdRedirect
+	var previousRetention bool
 	if payload.Unfreeze {
+		previousRetention = *opts.retainOnThaw
 		*opts.retainOnThaw = true
 	}
 	res, err := client.Do(req)
@@ -119,8 +121,8 @@ func (f *Firecracker) bootstrapRestoredGuest(ctx context.Context, sw *Worker, i 
 	defer res.Body.Close()
 	if res.StatusCode == http.StatusNotFound || res.StatusCode == http.StatusNoContent && len(res.Header.Values(restoreBootstrapHeader)) == 0 {
 		// Only a definite downgrade leaves the legacy prerequisites frozen.
-		if payload.Unfreeze && opts.rewind {
-			*opts.retainOnThaw = false
+		if payload.Unfreeze {
+			*opts.retainOnThaw = previousRetention
 		}
 		return false, "", nil
 	}

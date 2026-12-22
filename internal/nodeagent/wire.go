@@ -9,6 +9,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/diagnostics"
 	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/cwj2001/cellglen/internal/worker"
 	"io"
 	"slices"
@@ -138,6 +139,11 @@ type command struct {
 	demotion       bool // Local only; reject a stale tier observation before admission.
 
 	RequiredDrainPolicyVersion uint64 `json:"requiredDrainPolicyVersion,omitempty"`
+
+	// Live volume commands use an exact wire shape, not the general envelope.
+	VolumeID        string `json:"-"`
+	VolumeMountPath string `json:"-"`
+	VolumeReadOnly  bool   `json:"-"`
 }
 
 func (q command) eviction() bool {
@@ -152,6 +158,9 @@ func validCommand(q command) bool {
 		return false
 	}
 	if q.Create != nil && q.Create.TemplateManifestSHA256 != "" && !validCheckpointDigest(q.Create.TemplateManifestSHA256) {
+		return false
+	}
+	if q.Create != nil && len(q.Create.SharedDirs) != 0 && (q.Operation != "create" && q.Operation != "restore" || firecracker.ValidateSharedDirMounts(q.Create.SharedDirs) != nil) {
 		return false
 	}
 	if q.Create != nil && q.Create.AdoptCheckpointPin && q.Operation != "checkpointRestore" {
@@ -190,6 +199,10 @@ func validCommand(q command) bool {
 		return false
 	}
 	switch q.Operation {
+	case volumeAttachOperation, volumeDetachOperation, volumeListOperation:
+		return q.Key == "" && q.Create == nil && q.Catalog == nil && q.Policy == nil &&
+			(q.Operation == volumeAttachOperation || q.VolumeMountPath == "" && !q.VolumeReadOnly) &&
+			(q.Operation != volumeListOperation || q.VolumeID == "")
 	case "templateSync":
 		return q.TemplateSync != nil && q.ID == "" && q.Key == "" && q.Create == nil && q.Catalog == nil && q.Policy == nil
 	case "templateRemove":
@@ -259,6 +272,10 @@ type response struct {
 	Diagnostic             *diagnostics.Node           `json:"diagnostic,omitempty"`
 	CreateResult           *createResultDTO            `json:"createResult,omitempty"`
 	Audit                  *EgressAuditResult          `json:"egressAudit,omitempty"`
+	VolumeSandboxID        string                      `json:"volumeSandboxID,omitempty"`
+	Volume                 *SandboxVolumeAttachment    `json:"volume,omitempty"`
+	Volumes                *[]SandboxVolumeAttachment  `json:"volumes,omitempty"`
+	VolumeDetached         string                      `json:"detached,omitempty"`
 }
 type Error struct {
 	Code                     string
@@ -292,6 +309,7 @@ func (e *Error) Is(target error) bool {
 		(target == ErrNotFound && e.Code == "not_found") ||
 		(target == ErrDenied && e.Code == "access_denied") ||
 		(target == ErrRewindVolumesAttached && e.Code == "writable_volumes_attached") ||
+		(target != nil && liveVolumeErrorTarget(e.Code) == target) ||
 		(target == ErrConflict && (e.Code == "operation_conflict" || e.Code == "policy_version_conflict" || e.Code == "template_in_use" || e.Code == "template_static_conflict" || e.Code == "writable_volumes_attached"))
 }
 

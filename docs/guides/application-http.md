@@ -2,7 +2,7 @@
 
 # Access an HTTP application in a sandbox
 
-Use the deployment's HTTPS data origin (`sandboxUrl`) — via explicit routing headers or `<port>-<sandboxID>.<sandboxDomain>` (`getHost`) — to reach an HTTP or RFC 6455 WebSocket service on an operator-declared guest port. By default, only the guest agent (`envd`, port `49983`) is accessible. Declared application ports require `X-Access-Token` unless listed in `publicAppPorts`; general raw TCP forwarding and HTTP `CONNECT` remain unsupported (`403`).
+Use the deployment's HTTPS data origin (`sandboxUrl`) — via explicit routing headers or `<port>-<sandboxID>.<sandboxDomain>` (`getHost`) — to reach an HTTP or RFC 6455 WebSocket service on an allowed guest port. By default, only the guest agent (`envd`, port `49983`) is accessible. Application ports require `X-Access-Token` unless listed in `publicAppPorts`. For non-HTTP applications, opt in with `tcpPorts` and use [TCP forwarding or native TLS](../reference/cli.md#raw-tcp-forwarding). HTTP `CONNECT` remains unsupported (`403`).
 
 ## Prerequisites
 
@@ -21,7 +21,7 @@ In a single-host deployment, add `httpPorts` at the top level of `sandboxd.json`
 - **Allowed ports**: unique integers `1..65535` (omit `49983`, added automatically). Firecracker helper supports up to 256 mappings/sandbox; `capacity-v1` placement supports at most 16 declared application ports per node.
 - **Capacity**: Firecracker nodes connect to each sandbox's private network peer on the declared guest port. No host port is reserved. Keep `portMin..portMax` configured for compatibility; specify `maxInstances` explicitly to avoid the legacy range-based default on `node-agent`.
 - **Public opt-in (`publicAppPorts`) & `sandboxDomain`**: configure `sandboxDomain` on the controller (and standalone `data-gateway`) to return `domain` on sandbox descriptors and route `<port>-<sandboxID>.<sandboxDomain>` requests. Add a subset of `httpPorts` (excluding `49983`) to `publicAppPorts` to permit unauthenticated browser/client access without `X-Access-Token`.
-- **Immutable per node**: `httpPorts` is pinned in the node journal; changing it requires a fresh replacement node.
+- **Live changes**: On direct-peer nodes, an operator can replace the port ceiling with an allowlist or `any_app` through [the node policy API](../reference/api.md#internal-operator-and-transport-routes). A narrower policy revokes access to removed ports. This does not change `publicAppPorts` or turn HTTP grants into TCP grants. Legacy host-port nodes retain their static list.
 
 ## Request routing and header isolation
 

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -210,7 +211,7 @@ func TestFCStepRewindKeepsNetworkCustody(t *testing.T) {
 			for step := range 2 {
 				d.setPage(1, 0xff)
 				fcMust(t, f.RestoreStepInPlace(t.Context(), i, core.Storage{}, snap))
-				if d.run == oldRun || d.process == nil || d.stopped != n.Index || d.removed != 0 || d.network != n || !d.input.Rewind {
+				if d.run == oldRun || d.process == nil || d.stopped != n.Index || d.removed != 0 || !reflect.DeepEqual(d.network, n) || !d.input.Rewind {
 					t.Fatalf("replacement lost slot custody: stop=%d remove=%d network=%+v run=%+v", d.stopped, d.removed, d.network, d.run)
 				}
 				if got, err := os.Stat(f.netPath(i.ID)); err != nil || !os.SameFile(record, got) {
@@ -403,7 +404,7 @@ func TestFCStepRewindRetainsReplacementAfterLostThawAck(t *testing.T) {
 			d.checkNetworkCalls(t, 0)
 			got, err := f.readNetwork(i.ID)
 			fcMust(t, err)
-			if got != n || f.w.resources.Status().CommittedMemoryBytes == 0 {
+			if !reflect.DeepEqual(got, n) || f.w.resources.Status().CommittedMemoryBytes == 0 {
 				t.Fatal("ack loss discarded live network or memory custody")
 			}
 			fcMust(t, f.Remove(t.Context(), i))

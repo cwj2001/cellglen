@@ -223,6 +223,9 @@ func serveNodeAgentConfig(ctx context.Context, path string) error {
 	}
 	cert, err := nodeagent.NewReloaderTLS(&c.TLS, c.ID)
 	if err != nil {
+		if fc, ok := engine.(*worker.Firecracker); ok {
+			_ = fc.CloseSharedFS()
+		}
 		return err
 	}
 	agent, err := nodeagent.New(c, engine, resources)

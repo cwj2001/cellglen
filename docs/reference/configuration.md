@@ -94,6 +94,7 @@ cellglen config check \
 | `portMin`, `portMax` | Required in local mode | Ordered legacy host-port range (`1024..65535`). Preserve the range on existing nodes. It does not limit Firecracker capacity. Unused in remote mode. |
 | `httpPorts` | Empty: envd-only | Embedded execution only: operator-declared guest HTTP ports, excluding envd `49983`, duplicates and values outside `1..65535`. Remote mode rejects a nonempty top-level list; configure the actual node. See [application HTTP](../guides/application-http.md). |
 | `sandboxDomain` | Empty (disabled) | Optional DNS suffix (never a URL or IP, max 253 chars) returned as `domain` in sandbox descriptors to enable `getHost` routing (`<port>-<sandboxID>.<sandboxDomain>`). |
+| `tcpTlsListen`, `tcpDomain`, `tcpTls` | Disabled without `tcpTlsListen` | Separate `host:port` listener for [native TLS endpoints](api.md#native-tls-endpoints). `tcpDomain` defaults to `sandboxDomain`. Provide wildcard DNS and a matching certificate for that suffix. Use `tcpTls: {"certFile":"/path/to/cert.pem","keyFile":"/path/to/key.pem"}` for a dedicated reloadable identity. |
 | `publicAppPorts` | Empty (all require `X-Access-Token`) | Optional operator opt-in list of distinct application ports (`1..65535`, excluding `49983`) accessible without `X-Access-Token`. In local mode, every port must be declared in `httpPorts`. |
 | `worker` | Required | Worker profile described below. CPU/RAM/disk and operation-timeout metadata are checked in both modes; local mode also opens the native files and runtime home. |
 | `nodeResources` | Required for local execution | Local resource pool. Remote execution nodes manage their own pools. |
@@ -157,7 +158,7 @@ The controller learns and pins the incarnation of an initialized node; you do no
 | `worker` | Required | Engine configuration and profile, exactly matching the configuration of the engine being opened. |
 | `nodeResources` | Required | Persistent resource pool shared by every template on this node. |
 | `storageBindings` | May be empty | Catalog of unique trusted bindings. Every entry is validated, even if the first request selects no binding. |
-| `httpPorts` | Empty: envd only | Operator-declared guest application HTTP ports in `1..65535`, excluding `49983` and duplicates. Recorded per sandbox at creation (immutable afterward). |
+| `httpPorts` | Empty: envd only | Default guest application ports in `1..65535`, excluding `49983` and duplicates. On direct-peer nodes the [live node policy](api.md#internal-operator-and-transport-routes) can override this list. |
 | `publicAppPorts` | Empty (all require `X-Access-Token`) | Optional subset of `httpPorts` (excluding `49983`) allowing unauthenticated application traffic on this node. |
 | `checkpointStore` | Omitted | Optional private host-side artifact backend. |
 | `templateStore`, `templateCacheDir` | Omitted | Optional shared bundle store (`{localDir\|s3, prefix?}`) and local cache directory used by live controller-to-node mTLS template sync (`POST /v3/templates`). |
@@ -215,6 +216,7 @@ Schema: [`internal/worker/config.go`](https://github.com/cwj2001/cellglen/blob/m
 | `templateDir` | Required when `templates` is omitted; must be empty when `templates` is set | Single-template mode: operator-built pristine template directory from `cellglen template build` (`template.json`, `rootfs.ext4`, `snapshot.mem`, `snapshot.state`, and optional `manifest.json`). Mutually exclusive with `templates`. |
 | `templates` | Optional (`1..32` entries); mutually exclusive with `templateDir` | Multi-template catalog (`{id, dir, cpuCount, memoryMB, diskSizeMB}`; local mode or each worker, rejected on remote controllers). Validates every template's hashes, geometry, and disk/inode ceilings at startup before materializing into `home/snapshots/template-<identity>`. |
 | `home` | Required | Private runtime home (`0700`) for VM directories, captures, network records, and suspension records. Must not be `/` or alias any template directory. |
+| `sharedFS` | Omitted or disabled | On an execution node, `{"enabled":true,"exports":[{"name":"corpus","hostPath":"/srv/corpus","readOnly":true}]}` makes a named directory available to explicit `sharedDirs` grants over vsock. Exports default to read-only. Only export dedicated directories; never include credentials or runtime state. Guests need FUSE support. |
 | `cpuCount` | Required | `1..32`. In single-template mode, equals the template's `vcpus`; in multi-template mode, baseline profile matching the default `templateId` entry when set. |
 | `memoryMB` | Required | `128..1048576`. In single-template mode, equals the template's `memMiB`; in multi-template mode, baseline profile matching the default `templateId` entry when set. Size for real host capacity, not this validation ceiling. |
 | `diskSizeMB` | Required | Positive raw root-device capacity in MiB matching `rootfsBytes / 1048576` of the template (or default entry). Usable filesystem space is lower; requires `nodeResources.disk` to enforce physical host disk and ext4 inode quotas. |
@@ -229,7 +231,7 @@ Set these variables on the execution process (`node-agent`, or the controller in
 | Variable | Default | Behavior |
 | --- | --- | --- |
 | `CELLGLEN_UFFD_HOTSET` | Enabled when unset | Set to `off` to disable template startup hot sets. Sealed sets hold up to `24 MiB` per template under a `256 MiB` node-wide LRU budget; cold faults still use the file-backed UFFD path. |
-| `CELLGLEN_FC_SHARED_MEMFD` | `off` when unset | `off` uses legacy capture. `auto` uses the shared-memfd path only with Firecracker `v1.19.0` or later and a supporting driver, otherwise falls back. `on` requires both and rejects unsupported configurations. Live `v1.19+` driver handoff is pending; `auto` fallback was verified on `v1.17.0`. |
+| `CELLGLEN_FC_SHARED_MEMFD` | `off` when unset | On UFFD restores, `auto` requests a live shared RAM descriptor with Firecracker `v1.19.0` or later and otherwise uses the legacy backend. `on` rejects unsupported versions. `off` keeps the legacy backend. |
 
 ## Node resource pools: `nodeResources`
 

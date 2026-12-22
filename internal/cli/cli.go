@@ -293,7 +293,13 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 		}
 		return runData(ctx, a, p, mode, out, diag)
 	}
+	if len(a) >= 2 && a[0] == "sandbox" && a[1] == "volume" {
+		return runSandboxVolumeCommand(ctx, a[2:], gf, out, diag)
+	}
 	if a[0] == "tcp" {
+		if len(a) >= 2 && a[1] == "endpoint" {
+			return runTCPEndpoint(ctx, a[2:], gf, out, diag)
+		}
 		return runTCP(ctx, a[1:], func() (profile, error) { return loadProfile(gf.config, gf.profile) }, input, mode, out, diag)
 	}
 	if mode == "jsonl" {

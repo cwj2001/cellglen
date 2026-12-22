@@ -1693,14 +1693,14 @@ func openUFFDDir(path string) (int, error) {
 	})
 }
 
-// ValidateUFFDSocket is shared by the node preflight and the helper. Each
-// side must stat its own pinned descriptors; the node's check grants no trust.
-func ValidateUFFDSocket(dir, sock *unix.Stat_t, nodeUID int) error {
+// ValidateVMSocket checks the pinned UFFD or shared directory listener and its
+// parent. The helper must run this independently of any node preflight.
+func ValidateVMSocket(dir, sock *unix.Stat_t, nodeUID int) error {
 	if sock.Mode&unix.S_IFMT != unix.S_IFSOCK || sock.Nlink != 1 || int(sock.Uid) != nodeUID {
-		return errors.New("UFFD input must be a node-owned single-link socket")
+		return errors.New("VM input must be a node-owned single-link socket")
 	}
 	if dir.Mode&unix.S_IFMT != unix.S_IFDIR || int(dir.Uid) != nodeUID || dir.Mode&0022 != 0 {
-		return errors.New("UFFD VM directory must be node-owned and not writable by others")
+		return errors.New("VM directory must be node-owned and not writable by others")
 	}
 	return nil
 }
@@ -1723,7 +1723,7 @@ func checkUFFDSocket(vmDir string, nodeUID int) error {
 	if err = unix.Fstat(fd, &sock); err != nil {
 		return err
 	}
-	return ValidateUFFDSocket(&parent, &sock, nodeUID)
+	return ValidateVMSocket(&parent, &sock, nodeUID)
 }
 
 func (d *Driver) UFFDSocketPath(id string) (string, error) {

@@ -47,13 +47,14 @@ type SpawnConfiguration struct {
 	VolumePaths    []string       `json:"volumePaths,omitempty"`
 	ReadOnlyDrives []string       `json:"readOnlyDrives,omitempty"`
 	Vsock          *VsockConfig   `json:"vsock,omitempty"`
+	SharedFSSock   string         `json:"sharedFSSock,omitempty"` // Worker-side socket; never passed to the monitor API.
 }
 
 func DecodeSpawnConfiguration(data []byte) (SpawnConfiguration, error) {
 	if len(data) > 64<<10 {
 		return SpawnConfiguration{}, errors.New("spawn configuration too large")
 	}
-	fields, err := objectFields(data, "vcpus", "memoryMiB", "bootArgs", "balloon", "volumeSlots", "volumePaths", "readOnlyDrives", "vsock")
+	fields, err := objectFields(data, "vcpus", "memoryMiB", "bootArgs", "balloon", "volumeSlots", "volumePaths", "readOnlyDrives", "vsock", "sharedFSSock")
 	if err != nil {
 		return SpawnConfiguration{}, err
 	}
@@ -111,8 +112,31 @@ func (c SpawnConfiguration) Validate(load bool, maximumMemoryMiB int64) error {
 			return errors.New("invalid jailed vsock socket path")
 		}
 	}
+	if c.SharedFSSock != "" && (!canonicalSharedPath(c.SharedFSSock) || c.Vsock == nil || c.Vsock.UDSPath != JailVsockSock) {
+		return errors.New("sharedfs requires a canonical listener path and the standard jailed vsock socket")
+	}
 	if c.Balloon != nil {
 		return c.Balloon.Validate(c.MemoryMiB)
+	}
+	return nil
+}
+
+// ValidateVsockPlacement binds a sharedfs listener and its guest CID to
+// the selected VM and slot. A legacy air-gapped VM retains guest CID 3.
+func (c SpawnConfiguration) ValidateVsockPlacement(home, id string, slot int, airGapped bool) error {
+	if c.SharedFSSock == "" {
+		if airGapped && (c.Vsock == nil || c.Vsock.GuestCID != VsockMinGuestCID || c.Vsock.UDSPath != JailVsockSock) {
+			return errors.New("air-gapped VMs require guest CID 3 and the standard jailed vsock socket")
+		}
+		return nil
+	}
+	expected, err := HostSharedFSUDSPath(home, id)
+	if err != nil || c.SharedFSSock != expected {
+		return errors.New("sharedfs socket must be the VM's canonical sharedfs.sock")
+	}
+	cid, err := SlotGuestCID(slot)
+	if err != nil || c.Vsock == nil || c.Vsock.GuestCID != cid || c.Vsock.UDSPath != JailVsockSock {
+		return errors.New("sharedfs requires the slot guest CID and the standard jailed vsock socket")
 	}
 	return nil
 }

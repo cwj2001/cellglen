@@ -14,6 +14,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/imagespec"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
 // CheckpointAdmission restricts first admission, not the identity of a restore.
@@ -32,24 +33,25 @@ type VolumeAttachmentRequest struct {
 }
 
 type CreateRequest struct {
-	Async                  bool                            `json:"async,omitempty"`
-	Egress                 egress.Request                  `json:"egress"`
-	DynamicCredentials     []egressbroker.DynamicRoute     `json:"dynamicCredentials,omitempty"`
-	ID                     string                          `json:"id,omitempty"`
-	OperationID            string                          `json:"operationId,omitempty"`
-	StorageBindingID       string                          `json:"storageBindingId"`
-	StorageMode            string                          `json:"storageMode,omitempty"`
-	TemplateID             string                          `json:"templateId"`
-	TemplateManifestSHA256 string                          `json:"templateManifestSHA256,omitempty"`
-	CheckpointAdmission    CheckpointAdmission             `json:"checkpointAdmission,omitempty"`
-	RestoreFidelity        checkpointstore.RestoreFidelity `json:"restoreFidelity,omitempty"`
-	AdoptCheckpointPin     bool                            `json:"adoptCheckpointPin,omitempty"`
-	TimeoutSeconds         int                             `json:"timeoutSeconds"`
-	AutoPause              bool                            `json:"autoPause,omitempty"`
-	Metadata               map[string]string               `json:"metadata,omitempty"`
-	EnvVars                map[string]string               `json:"envVars,omitempty"`
-	Deterministic          *DeterministicRolloutSpec       `json:"deterministic,omitempty"`
-	Volumes                []VolumeAttachmentRequest       `json:"volumes,omitempty"`
+	Async                  bool                             `json:"async,omitempty"`
+	Egress                 egress.Request                   `json:"egress"`
+	DynamicCredentials     []egressbroker.DynamicRoute      `json:"dynamicCredentials,omitempty"`
+	ID                     string                           `json:"id,omitempty"`
+	OperationID            string                           `json:"operationId,omitempty"`
+	StorageBindingID       string                           `json:"storageBindingId"`
+	StorageMode            string                           `json:"storageMode,omitempty"`
+	TemplateID             string                           `json:"templateId"`
+	TemplateManifestSHA256 string                           `json:"templateManifestSHA256,omitempty"`
+	CheckpointAdmission    CheckpointAdmission              `json:"checkpointAdmission,omitempty"`
+	RestoreFidelity        checkpointstore.RestoreFidelity  `json:"restoreFidelity,omitempty"`
+	AdoptCheckpointPin     bool                             `json:"adoptCheckpointPin,omitempty"`
+	TimeoutSeconds         int                              `json:"timeoutSeconds"`
+	AutoPause              bool                             `json:"autoPause,omitempty"`
+	Metadata               map[string]string                `json:"metadata,omitempty"`
+	EnvVars                map[string]string                `json:"envVars,omitempty"`
+	Deterministic          *DeterministicRolloutSpec        `json:"deterministic,omitempty"`
+	Volumes                []VolumeAttachmentRequest        `json:"volumes,omitempty"`
+	SharedDirs             []firecracker.SharedDirMountSpec `json:"sharedDirs,omitempty"`
 }
 
 // withRollout never writes through a caller's or a checkpoint's maps.
@@ -150,11 +152,12 @@ type NodeInfo struct {
 	MaxInstances, MaxSnapshots int
 	PolicyVersion              uint64
 	Quiescent                  bool
-	Diagnostics                bool           `json:"diagnostics"`
-	RemoteHibernate            bool           `json:"remoteHibernate,omitempty"`
-	TemplateCatalog            []TemplateInfo `json:"templateCatalog"`
-	Placement                  *PlacementInfo `json:"placement,omitempty"`
-	AdmissionReasonCode        string         `json:"admissionReasonCode,omitempty"`
+	Diagnostics                bool            `json:"diagnostics"`
+	RemoteHibernate            bool            `json:"remoteHibernate,omitempty"`
+	TemplateCatalog            []TemplateInfo  `json:"templateCatalog"`
+	Placement                  *PlacementInfo  `json:"placement,omitempty"`
+	AdmissionReasonCode        string          `json:"admissionReasonCode,omitempty"`
+	SharedFSExports            map[string]bool `json:"sharedFSExports,omitempty"`
 }
 
 var hardwareToken = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)

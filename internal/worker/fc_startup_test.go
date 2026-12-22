@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -563,11 +564,11 @@ func TestNetworkPublicationPreservesOpenRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	var old, current fcNetwork
-	if err := json.NewDecoder(reader).Decode(&old); err != nil || old != initial {
+	if err := json.NewDecoder(reader).Decode(&old); err != nil || !reflect.DeepEqual(old, initial) {
 		t.Fatalf("rewrite changed the already-open record: %+v %v", old, err)
 	}
 	raw, err := os.ReadFile(f.netPath("held"))
-	if err != nil || json.Unmarshal(raw, &current) != nil || current != complete {
+	if err != nil || json.Unmarshal(raw, &current) != nil || !reflect.DeepEqual(current, complete) {
 		t.Fatalf("replacement is not a complete record: %q %v", raw, err)
 	}
 }

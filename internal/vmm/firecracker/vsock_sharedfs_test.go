@@ -1,14 +1,15 @@
 package firecracker
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 )
 
 func TestSharedFSVsockPath(t *testing.T) {
-	got, err := HostSharedFSUDSPath("/state", "VM_1")
-	if err != nil || got != "/state/vms/VM_1/root"+JailSharedFSSock || JailSharedFSSock != "/vsock/vsock.sock_49984" || SharedFSVsockPort == DefaultEnvdVsockPort {
+	got, err := HostSharedFSUDSPath("/home/node", "VM_1")
+	if err != nil || got != "/home/node/vms/VM_1/sharedfs.sock" || JailSharedFSSock != "/vsock/vsock.sock_49984" || SharedFSVsockPort == DefaultEnvdVsockPort {
 		t.Fatalf("guest-initiated endpoint %q: %v", got, err)
 	}
 	for _, p := range []string{"", "/", "relative", "//state", "/tmp/..", "/tmp/", "/tmp//dir", "/tmp/./dir", "/bad dir", "/x\x00", "/x\\y"} {
@@ -20,6 +21,26 @@ func TestSharedFSVsockPath(t *testing.T) {
 		if _, err := HostSharedFSUDSPath("/state", id); err == nil {
 			t.Errorf("accepted VM ID %q", id)
 		}
+	}
+}
+
+func TestSharedDirMountJSONRejectsAmbiguousGrants(t *testing.T) {
+	for _, input := range []string{
+		`{"name":"data","guestPath":"/data","readOnly":true,"readOnly":false}`,
+		`{"name":"data","guestPath":"/data","ReadOnly":true}`,
+		`{"name":"data","guestPath":"/data","readOnly":null}`,
+		`{"name":"data","guestPath":"/data","hostPath":"/private"}`,
+		`null`,
+	} {
+		var mount SharedDirMountSpec
+		if err := json.Unmarshal([]byte(input), &mount); err == nil {
+			t.Errorf("accepted ambiguous grant: %s", input)
+		}
+	}
+	mount := SharedDirMountSpec{ReadOnly: true}
+	if err := json.Unmarshal([]byte(`{"name":"data","guestPath":"/data"}`), &mount); err != nil ||
+		mount != (SharedDirMountSpec{Name: "data", GuestPath: "/data"}) {
+		t.Fatalf("omitted readOnly must default to false: %+v (%v)", mount, err)
 	}
 }
 

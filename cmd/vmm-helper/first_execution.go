@@ -24,11 +24,14 @@ func authorizeAirGappedSlot(c firecracker.JailConfig, s state) error {
 	if _, err := c.VMMUID(s.Index); err != nil {
 		return err
 	}
-	vsock := s.SpawnConfiguration.Vsock
-	if s.Policy != nil || s.Receipt.Version != 0 || vsock == nil || vsock.GuestCID != firecracker.VsockMinGuestCID || vsock.UDSPath != firecracker.JailVsockSock {
-		return errors.New("air-gapped slots require guest CID 3, the standard jailed vsock socket, and no network receipt")
+	if s.Policy != nil || s.Receipt.Version != 0 {
+		return errors.New("air-gapped slots must not have a network receipt")
 	}
-	return nil
+	return s.SpawnConfiguration.ValidateVsockPlacement(c.Home, s.ID, s.Index, true)
+}
+
+func (s state) verifyRestoredVsock() bool {
+	return s.AirGapped || s.SpawnConfiguration.SharedFSSock != ""
 }
 
 func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s firstExecutionState, mode string, inventory []netip.Addr, api firstExecutionAPI) error {
@@ -58,7 +61,8 @@ func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s firstExe
 			load = firecracker.SnapshotLoadPayload(firecracker.MemBackendFile, "")
 		}
 		count := len(s.SpawnConfiguration.VolumePaths)
-		load["resume_vm"] = count == 0 && !s.AirGapped
+		verifyVsock := s.verifyRestoredVsock()
+		load["resume_vm"] = count == 0 && !verifyVsock
 		if s.AirGapped {
 			delete(load, "network_overrides")
 		}
@@ -68,6 +72,9 @@ func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s firstExe
 		// Restore the captured topology, switch only the provisioned slots,
 		// and then resume. No guest I/O can race against the drive switches.
 		for i := range count {
+			if !volumeSlotOccupied(s.SpawnConfiguration.VolumePaths, i) {
+				continue
+			}
 			id := firecracker.VolumeDriveID(i)
 			if err := api(ctx, http.MethodPatch, "/drives/"+id, map[string]string{
 				"drive_id": id, "path_on_host": firecracker.JailVolumeImage(i),
@@ -75,9 +82,9 @@ func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s firstExe
 				return err
 			}
 		}
-		if count == 0 || s.AirGapped {
-			// The air-gapped restore remains paused until boot verifies
-			// the captured device configuration.
+		if count == 0 || verifyVsock {
+			// Sharedfs and air-gapped restores remain paused until boot
+			// verifies the captured device configuration.
 			return nil
 		}
 		return resumeMonitor(ctx, api)
@@ -167,7 +174,9 @@ func handoffVsock(root *os.File, path string, uid, gid int) error {
 		return err
 	}
 	defer dir.Close()
-	// Stop replacements before pinning the socket; publish the directory last.
+	// Stop replacements before pinning the control socket; publish the
+	// directory last. The separately mounted sharedfs listener retains its
+	// node ownership and slot-group connect permission.
 	if err := setOwnerMode(dir, 0, 0, 0700); err != nil {
 		return err
 	}
@@ -236,8 +245,8 @@ func (h *authority) boot(peerGID int, s state, mode string) (result error) {
 		if err := executeFirstGuest(ctx, configuration, execution, mode, inventory, api); err != nil {
 			return err
 		}
-		if s.AirGapped && mode == "load" {
-			if err := verifyAirGappedRestore(ctx, client); err != nil {
+		if mode == "load" && s.verifyRestoredVsock() {
+			if err := verifyRestoreVsock(ctx, client, s.AirGapped, s.SpawnConfiguration.Vsock); err != nil {
 				return err
 			}
 			if err := resumeMonitor(ctx, api); err != nil {
@@ -288,7 +297,7 @@ func monitorMutation(client *http.Client) firstExecutionAPI {
 	}
 }
 
-func verifyAirGappedRestore(ctx context.Context, client *http.Client) error {
+func verifyRestoreVsock(ctx context.Context, client *http.Client, airGapped bool, expected *firecracker.VsockConfig) error {
 	// Firecracker v1.17 restores the vsock device, CID and jailed UDS
 	// from the snapshot; do not PUT a second vsock device.
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://firecracker/vm/config", nil)
@@ -306,9 +315,9 @@ func verifyAirGappedRestore(ctx context.Context, client *http.Client) error {
 	}
 	if response.StatusCode != http.StatusOK ||
 		json.NewDecoder(io.LimitReader(response.Body, 65536)).Decode(&configuration) != nil ||
-		len(configuration.Interfaces) != 0 || configuration.Vsock == nil ||
-		configuration.Vsock.GuestCID != firecracker.VsockMinGuestCID || configuration.Vsock.UDSPath != firecracker.JailVsockSock {
-		return errors.New("snapshot is not a standard air-gapped vsock VM")
+		(airGapped && len(configuration.Interfaces) != 0) || configuration.Vsock == nil ||
+		configuration.Vsock.GuestCID != expected.GuestCID || configuration.Vsock.UDSPath != expected.UDSPath {
+		return errors.New("snapshot does not match the slot's vsock configuration")
 	}
 	return nil
 }

@@ -6,6 +6,7 @@
 package envd
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -28,6 +29,7 @@ type fuseKernel struct {
 	t        *testing.T
 	conn     net.Conn
 	server   *sharedfs.Server
+	fuse     *sharedFuse
 	root     string
 	unique   uint64
 	response []byte
@@ -65,7 +67,7 @@ func newFuseKernel(t *testing.T, ro bool) *fuseKernel {
 		fs.serve(dev)
 	}()
 	t.Cleanup(func() { kernel.Close(); client.Close(); <-done })
-	return &fuseKernel{t: t, conn: kernel, server: s, root: root, response: make([]byte, 16+sharedfs.MaxIOSize)}
+	return &fuseKernel{t: t, conn: kernel, server: s, fuse: fs, root: root, response: make([]byte, 16+sharedfs.MaxIOSize)}
 }
 
 func (k *fuseKernel) call(op uint32, node uint64, body []byte, want syscall.Errno) []byte {
@@ -300,6 +302,29 @@ func TestSharedFSFUSEProtocolAndReadOnly(t *testing.T) {
 	k.call(1, 1, []byte("seed\x00"), unix.EIO)
 }
 
+func TestSharedFSRebindDoesNotAliasOldHandles(t *testing.T) {
+	k := newFuseKernel(t, false)
+	k.init()
+	node := fuseABI.Uint64(k.call(fuseLookup, fuseRoot, []byte("seed\x00"), 0))
+	old := fuseABI.Uint64(k.call(fuseOpen, node, make([]byte, 8), 0))
+
+	host, guest := net.Pipe()
+	go k.server.ServeConn(host)
+	client := sharedfs.NewClient(guest)
+	t.Cleanup(func() { _ = client.Close() })
+	if _, err := client.Hello("data"); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.fuse.replaceClient(client); err != nil {
+		t.Fatal(err)
+	}
+	current := fuseABI.Uint64(k.call(fuseOpen, node, make([]byte, 8), 0))
+	if got := string(k.call(fuseRead, node, fuseIO(current, 0, 2), 0)); got != "ok" {
+		t.Fatalf("new stream read %q", got)
+	}
+	k.call(fuseRead, node, fuseIO(old, 0, 2), unix.EBADF)
+}
+
 func TestSharedFSBootstrapGuards(t *testing.T) {
 	s, handler, user := newTestServer(t)
 	post := func(method, token, name, body string, want int) {
@@ -310,7 +335,7 @@ func TestSharedFSBootstrapGuards(t *testing.T) {
 			r.SetBasicAuth(name, "")
 		}
 		w := httptest.NewRecorder()
-		s.HandleBootstrapSharedFS(w, r)
+		handler.ServeHTTP(w, r)
 		if w.Code != want {
 			t.Fatalf("bootstrap: got %d, want %d", w.Code, want)
 		}
@@ -326,9 +351,55 @@ func TestSharedFSBootstrapGuards(t *testing.T) {
 		post(http.MethodPost, testTokenA, "root", body, 400)
 	}
 	post(http.MethodPost, testTokenA, "root", strings.Repeat("x", 256<<10+1), 413)
-	post(http.MethodPost, testTokenA, "root", valid, 409) // not Firecracker
+	post(http.MethodPost, testTokenA, "root", valid, 409) // no VSOCK
 	if err := s.ShutdownSharedFS(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type sharedMountProbe struct {
+	reconnected int
+	closed      int
+}
+
+func (m *sharedMountProbe) reconnect(context.Context) error {
+	m.reconnected++
+	return nil
+}
+
+func (m *sharedMountProbe) Close() error {
+	m.closed++
+	return nil
+}
+
+func TestSharedFSHandlerRebindsOnlyOriginalGrants(t *testing.T) {
+	// Firecracker images turn off MMDS but enable the envd VSOCK port.
+	s, handler, user := newTestServer(t, func(c *Config) {
+		c.IsNotFC, c.VsockPort = true, firecracker.DefaultEnvdVsockPort
+	})
+	initTestServer(t, handler, testTokenA, user, t.TempDir(), nil)
+	mount := &sharedMountProbe{}
+	s.sharedMounts = &sharedMountGroup{
+		specs:  []firecracker.SharedDirMountSpec{{Name: "data", GuestPath: "/mnt/data", ReadOnly: true}},
+		mounts: []sharedMount{mount},
+	}
+	post := func(path string, want int) {
+		t.Helper()
+		body := `{"reconnect":true,"mounts":[{"name":"data","guestPath":"` + path + `","readOnly":true}]}`
+		r := httptest.NewRequest(http.MethodPost, "/bootstrap/sharedfs-v1", strings.NewReader(body))
+		r.Header.Set(accessTokenHeader, testTokenA)
+		r.SetBasicAuth("root", "")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("rebind: got %d, want %d", w.Code, want)
+		}
+	}
+	post("/mnt/other", http.StatusConflict)
+	post("/mnt/data", http.StatusNoContent)
+	s.Close()
+	if mount.reconnected != 1 || mount.closed != 1 {
+		t.Fatalf("rebound %d times and closed %d times", mount.reconnected, mount.closed)
 	}
 }
 
