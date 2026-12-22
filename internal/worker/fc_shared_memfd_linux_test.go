@@ -96,15 +96,20 @@ func TestFCDriverAdapterUsesHelperVersionAuthority(t *testing.T) {
 }
 
 func TestFCSharedMemfdRestoreAndHibernate(t *testing.T) {
+	unsafeTHP := errors.New("unsafe shmem_enabled: khugepaged zero-collapse risk")
 	for _, tc := range []struct {
-		name, mode, version    string
-		shared, stream, reject bool
+		name, mode, version string
+		hostErr             error
+		shared, stream      bool
+		wantErr             string
 	}{
-		{"auto-diff", "auto", "v1.19.0", true, false, false},
-		{"on-diff", "on", "v1.19.0", true, false, false},
-		{"stream", "on", "v1.19.0", true, true, false},
-		{"legacy", "auto", "v1.17.0", false, false, false},
-		{"legacy-required", "on", "v1.17.0", false, false, true},
+		{"auto-diff", "auto", "v1.19.0", nil, true, false, ""},
+		{"on-diff", "on", "v1.19.0", nil, true, false, ""},
+		{"stream", "on", "v1.19.0", nil, true, true, ""},
+		{"legacy", "auto", "v1.17.0", nil, false, false, ""},
+		{"legacy-required", "on", "v1.17.0", nil, false, false, "1.19.0"},
+		{"unsafe-host", "auto", "v1.19.0", unsafeTHP, false, false, ""},
+		{"unsafe-host-required", "on", "v1.19.0", unsafeTHP, false, false, "khugepaged"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(firecracker.MemBackendEnv, "file")
@@ -113,6 +118,7 @@ func TestFCSharedMemfdRestoreAndHibernate(t *testing.T) {
 			ctx := t.Context()
 			fcMust(t, f.Remove(ctx, i))
 			pager := fcUseUFFDTestDriver(t, f)
+			f.uffd.checkSharedMemfdTHP = func() error { return tc.hostErr }
 			d := &sharedMemfdRestoreDriver{
 				sharedMemfdDriver: &sharedMemfdDriver{fcCycleDriver: cycle, version: tc.version},
 				fcUFFDRunKiller:   pager, t: t, f: f,
@@ -127,9 +133,9 @@ func TestFCSharedMemfdRestoreAndHibernate(t *testing.T) {
 				}{d, d, d}
 			}
 			_, err := f.Provision(ctx, i, core.Storage{})
-			if tc.reject {
-				if err == nil || !strings.Contains(err.Error(), "1.19.0") || d.restores != 0 || f.uffdHandler(i.ID) != nil || f.HasLiveSharedMemfd(i.ID) {
-					t.Fatalf("old VMM was not rejected before dispatch: restores=%d err=%v", d.restores, err)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || d.restores != 0 || f.uffdHandler(i.ID) != nil || f.HasLiveSharedMemfd(i.ID) {
+					t.Fatalf("unsafe restore was not rejected before dispatch: restores=%d err=%v", d.restores, err)
 				}
 				return
 			}
@@ -267,6 +273,7 @@ func TestFCSharedMemfdCaptureGate(t *testing.T) {
 		t.Run(tc.mode+"/"+tc.version+"/"+tc.want, func(t *testing.T) {
 			t.Setenv(firecracker.SharedMemfdEnv, tc.mode)
 			f, cycle, i := fcCycleFixture(t)
+			f.uffd.checkSharedMemfdTHP = func() error { return nil }
 			d := &sharedMemfdDriver{fcCycleDriver: cycle, version: tc.version}
 			if tc.noDriver {
 				// A current VMM without the driver's capture extension.
@@ -324,6 +331,7 @@ func TestFCSharedMemfdCaptureGate(t *testing.T) {
 func TestFCSharedMemfdStepsPreservePriorChanges(t *testing.T) {
 	t.Setenv(firecracker.SharedMemfdEnv, "on")
 	f, cycle, i := fcCycleFixture(t)
+	f.uffd.checkSharedMemfdTHP = func() error { return nil }
 	d := &sharedMemfdDriver{fcCycleDriver: cycle, version: "v1.19.0"}
 	f.driver = d
 	mem, err := firecracker.CreateSealedMemfd("steps", int64(len(d.ram)))
@@ -367,6 +375,7 @@ func TestFCCaptureHibernationWakeOrder(t *testing.T) {
 			t.Setenv(firecracker.SharedMemfdEnv, "")
 			if mode == "shared" {
 				t.Setenv(firecracker.SharedMemfdEnv, "on")
+				f.uffd.checkSharedMemfdTHP = func() error { return nil }
 				f.driver = &sharedMemfdDriver{fcCycleDriver: cycle, version: "v1.19.0"}
 				mem, err := firecracker.CreateSealedMemfd("wake", fcChunkTestSize)
 				fcMust(t, err)

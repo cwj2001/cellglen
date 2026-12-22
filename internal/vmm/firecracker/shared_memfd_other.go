@@ -25,6 +25,12 @@ func ResolveSharedMemfd(raw string, _ func() (string, error)) (bool, error) {
 	}
 }
 
+func ResolveSharedMemfdWithSafety(raw string, probe func() (string, error), _ func() error) (bool, error) {
+	return ResolveSharedMemfd(raw, probe)
+}
+
+func CheckSharedMemfdHostTHPSafety() error { return errors.ErrUnsupported }
+
 func ValidateSharedMemfd(*os.File, int64) error { return errors.ErrUnsupported }
 
 func StreamDirtyRangesFromMemfd(io.ReaderAt, []byte, int, func(int64, []byte) error) error {

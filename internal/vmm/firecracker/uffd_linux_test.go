@@ -271,12 +271,17 @@ func TestUFFDHandshakeRejectsInvalidInput(t *testing.T) {
 }
 
 func TestUFFDSharedMemfdHandoff(t *testing.T) {
-	size := int64(os.Getpagesize())
-	payload := uffdJSON(t, UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: uint64(size)})
-	path := uffdFile(t, 1, nil)
+	page := uint64(os.Getpagesize())
+	size := int64(4 * page)
+	region := func(host, offset, pages uint64) UFFDMemoryMapping {
+		return UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr + host*page, Offset: offset * page, Size: pages * page}
+	}
+	payload := uffdJSON(t, region(0, 0, 4))
+	path := uffdFile(t, 4, nil)
 	for _, tc := range []string{
 		"take", "close", "exit", "timeout", "bad-json", "missing", "one", "three",
 		"truncated", "extra-rights", "reversed", "unsealed", "wrong-size", "legacy",
+		"partial", "leading-gap", "gap", "alias", "overlap",
 	} {
 		t.Run(tc, func(t *testing.T) {
 			before := uffdFDCount(t)
@@ -321,6 +326,16 @@ func TestUFFDSharedMemfdHandoff(t *testing.T) {
 				rights[0], rights[1] = rights[1], rights[0]
 			case "bad-json":
 				body = []byte("[!")
+			case "partial":
+				body = uffdJSON(t, region(0, 0, 2))
+			case "leading-gap":
+				body = uffdJSON(t, region(0, 1, 3))
+			case "gap":
+				body = uffdJSON(t, region(0, 0, 1), region(8, 2, 2))
+			case "alias":
+				body = uffdJSON(t, region(0, 0, 2), region(8, 0, 2))
+			case "overlap":
+				body = uffdJSON(t, region(0, 0, 3), region(8, 2, 2))
 			case "timeout":
 				opts = append(opts, WithUFFDHandshakeTimeout(150*time.Millisecond))
 			}

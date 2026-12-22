@@ -164,6 +164,45 @@ func TestDriverRestoreWithUFFDDaemon(t *testing.T) {
 	}
 }
 
+func TestSharedMemfdRestoreReorderedPartition(t *testing.T) {
+	page := uint64(os.Getpagesize())
+	backing := uffdOpen(t, uffdFile(t, 3, map[int]byte{0: 0x11, 2: 0x22}))
+	mem, err := CreateSealedMemfd("guest", backing.Size())
+	uffdMust(t, err)
+	defer mem.Close()
+	ops := new(uffdRecorder)
+	sock := filepath.Join(t.TempDir(), UFFDSocketName)
+	h, err := StartUFFDHandler(sock, backing, UFFDOptions{ExpectSharedMemfd: true}, withUFFDOps(ops))
+	uffdMust(t, err)
+	defer h.Close()
+	pair := uffdSocketPair(t)
+	defer unix.Close(pair[1])
+	// The backing is contiguous, but host addresses are disjoint and reversed.
+	uffdSend(t, sock, uffdJSON(t,
+		UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Offset: 2 * page, Size: page},
+		UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr + 8*page, Size: 2 * page},
+	), pair[0], int(mem.Fd()))
+	uffdMust(t, unix.Close(pair[0]))
+	uffdWait(t, h.Ready())
+	uffdMust(t, h.Err())
+	guest := h.TakeSharedMemfd()
+	if guest == nil {
+		t.Fatal("missing guest RAM after valid handoff")
+	}
+	defer guest.Close()
+	uffdMust(t, ValidateSharedMemfd(guest, backing.Size()))
+
+	// Fault lookup must still use host order after checking backing order.
+	uffdSendEvents(t, pair[1], uffdFault(0), uffdFault(8))
+	uffdMust(t, unix.Shutdown(pair[1], unix.SHUT_WR))
+	uffdWait(t, h.Done())
+	uffdMust(t, h.Err())
+	uffdExpectCalls(t, ops.calls, "copy:0+1", "copy:8+1")
+	if ops.calls[0].data[0] != 0x22 || ops.calls[1].data[0] != 0x11 {
+		t.Fatal("faults read from the wrong backing offsets")
+	}
+}
+
 func TestDriverStaleUFFDSocketRequiresCleanup(t *testing.T) {
 	d := testDriver(t)
 	d.Root = shortSocketDir(t)

@@ -70,6 +70,12 @@ func ProbeFirecrackerVersion(ctx context.Context, binaryPath string) (string, er
 // ResolveSharedMemfd probes only when requested. The probe returns the output
 // of the configured binary's --version, or the running driver's equivalent.
 func ResolveSharedMemfd(raw string, probe func() (string, error)) (bool, error) {
+	return ResolveSharedMemfdWithSafety(raw, probe, nil)
+}
+
+// ResolveSharedMemfdWithSafety checks the host only after the VMM qualifies.
+// A nil check uses the local kernel and shmem THP policy.
+func ResolveSharedMemfdWithSafety(raw string, probe func() (string, error), checkSafety func() error) (bool, error) {
 	mode := strings.ToLower(strings.TrimSpace(raw))
 	switch mode {
 	case "", "off":
@@ -78,28 +84,87 @@ func ResolveSharedMemfd(raw string, probe func() (string, error)) (bool, error) 
 	default:
 		return false, fmt.Errorf("invalid %s %q (want off, auto or on)", SharedMemfdEnv, raw)
 	}
-	var banner string
-	err := errors.New("version probe unavailable")
-	if probe != nil {
-		banner, err = probe()
+	if err := checkSharedMemfdVersion(probe); err != nil {
+		if mode == "auto" {
+			return false, nil
+		}
+		return false, fmt.Errorf("%s=on requires Firecracker >= 1.19.0: %w", SharedMemfdEnv, err)
 	}
-	if err == nil {
-		line, _, _ := strings.Cut(strings.TrimSpace(banner), "\n")
-		if m := firecrackerBanner.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
-			major, e1 := strconv.ParseUint(m[1], 10, 32)
-			minor, e2 := strconv.ParseUint(m[2], 10, 32)
-			patch, e3 := strconv.ParseUint(m[3], 10, 32)
-			if e1 == nil && e2 == nil && e3 == nil && (major > 1 ||
-				major == 1 && (minor > 19 || minor == 19 && (patch > 0 || m[4] == ""))) {
-				return true, nil
+	if checkSafety == nil {
+		checkSafety = CheckSharedMemfdHostTHPSafety
+	}
+	if err := checkSafety(); err != nil {
+		if mode == "auto" {
+			return false, nil
+		}
+		return false, fmt.Errorf("%s=on: %w", SharedMemfdEnv, err)
+	}
+	return true, nil
+}
+
+func checkSharedMemfdVersion(probe func() (string, error)) error {
+	if probe == nil {
+		return errors.New("version probe unavailable")
+	}
+	banner, err := probe()
+	if err != nil {
+		return err
+	}
+	line, _, _ := strings.Cut(strings.TrimSpace(banner), "\n")
+	if m := firecrackerBanner.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+		major, e1 := strconv.ParseUint(m[1], 10, 32)
+		minor, e2 := strconv.ParseUint(m[2], 10, 32)
+		patch, e3 := strconv.ParseUint(m[3], 10, 32)
+		if e1 == nil && e2 == nil && e3 == nil && (major > 1 ||
+			major == 1 && (minor > 19 || minor == 19 && (patch > 0 || m[4] == ""))) {
+			return nil
+		}
+	}
+	return fmt.Errorf("unsupported version %q", line)
+}
+
+// CheckSharedMemfdHostTHPSafety rules out collapse of missing UFFD pages
+// behind the pager's back. The shmem policy can change between restores.
+func CheckSharedMemfdHostTHPSafety() error {
+	return checkSharedMemfdHostTHPSafety(unix.Uname, os.ReadFile)
+}
+
+func checkSharedMemfdHostTHPSafety(uname func(*unix.Utsname) error, readFile func(string) ([]byte, error)) error {
+	var uts unix.Utsname
+	if err := uname(&uts); err != nil {
+		return fmt.Errorf("Firecracker SharedMemfd THP safety: uname: %w", err)
+	}
+	release := unix.ByteSliceToString(uts.Release[:])
+	majorText, minorText, _ := strings.Cut(release, ".")
+	if i := strings.IndexAny(minorText, ".-+"); i >= 0 {
+		minorText = minorText[:i]
+	}
+	major, majorErr := strconv.ParseUint(majorText, 10, 32)
+	minor, minorErr := strconv.ParseUint(minorText, 10, 32)
+	if majorErr != nil || minorErr != nil {
+		return fmt.Errorf("Firecracker SharedMemfd THP safety: invalid kernel release %q", release)
+	}
+	if major > 6 || major == 6 && minor >= 4 {
+		return nil // Linux ac492b9c70ca
+	}
+
+	const path = "/sys/kernel/mm/transparent_hugepage/shmem_enabled"
+	const requirement = "Firecracker SharedMemfd on Linux < 6.4 requires " + path +
+		" set to [never] or [advise] to prevent khugepaged from collapsing missing pages to zero"
+	data, err := readFile(path)
+	if err != nil {
+		return fmt.Errorf("%s: %w", requirement, err)
+	}
+	// Only the bracketed token is active. Reject ambiguous selections too.
+	policy := strings.TrimSpace(string(data))
+	if strings.Count(policy, "[") == 1 && strings.Count(policy, "]") == 1 {
+		for mode := range strings.FieldsSeq(policy) {
+			if mode == "[never]" || mode == "[advise]" {
+				return nil
 			}
 		}
-		err = fmt.Errorf("unsupported version %q", line)
 	}
-	if mode == "auto" {
-		return false, nil
-	}
-	return false, fmt.Errorf("%s=on requires Firecracker >= 1.19.0: %w", SharedMemfdEnv, err)
+	return fmt.Errorf("%s; got %q", requirement, policy)
 }
 
 // ValidateSharedMemfd checks the received descriptor, not a path in the jail.
@@ -144,9 +209,8 @@ func CreateSealedMemfd(name string, sizeBytes int64) (*os.File, error) {
 func SnapshotLoadSharedMemfdPayload(uffdPath string) map[string]any {
 	payload := SnapshotLoadPayload(MemBackendUffd, uffdPath)
 	payload["mem_backend"].(map[string]string)["backend_type"] = "SharedMemfd"
-	// Before Linux 6.4 khugepaged can collapse unpopulated shmem holes
-	// behind the pager's back. Never opt this backend into transparent THP.
-	delete(payload, "huge_pages")
+	// Omitting this defaults to Snapshot, inheriting the guest's THP setting.
+	payload["huge_pages"] = "None"
 	return payload
 }
 

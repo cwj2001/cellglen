@@ -1319,6 +1319,7 @@ func TestFCUFFDSharedMemfdRegistrationFailureFencesRun(t *testing.T) {
 	f, _, i := fcCycleFixture(t)
 	fcMust(t, f.Remove(t.Context(), i))
 	d := fcUseUFFDTestDriver(t, f)
+	f.uffd.checkSharedMemfdTHP = func() error { return nil }
 	f.driver = struct {
 		*fcUFFDTestDriver
 		fcVersionDriver
