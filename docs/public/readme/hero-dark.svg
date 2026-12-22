@@ -1,28 +1,30 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 300" role="img" aria-labelledby="title description" style="--fg:#E8F0FF;--muted:#ACBDD6;--accent:#94BAFF;--border:#3B5272;--surface:#1C2D49">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 220" role="img" aria-labelledby="title description">
   <title id="title">CellGlen</title>
-  <desc id="description">Self-hosted MicroVM sandbox infrastructure for agent workloads. MicroVM sandboxes on your infrastructure, illustrated as separate geometric cells.</desc>
-  <g fill="none" stroke="var(--border)" stroke-width="1.2">
-    <path d="M586 80h58m-29-29v58M898 47h30m-15-15v30M915 245h35m-17-17v34"/>
-    <path d="m630 215 88-50m130 24 48 28" stroke-dasharray="4 6"/>
-    <circle cx="626" cy="217" r="4"/><circle cx="900" cy="219" r="4"/>
+  <desc id="description">CellGlen: Self-hosted Firecracker microVM sandboxes on Linux KVM, illustrated as separate geometric cells.</desc>
+  <g fill="none" stroke="#3B5272" stroke-width="1.2">
+    <path d="M620 56h44m-22-22v44M904 38h26m-13-13v26M916 184h28m-14-14v28"/>
+    <path d="m664 158 64-36m118 18 40 23" stroke-dasharray="4 6"/>
+    <circle cx="660" cy="160" r="3.5" fill="#1C2D49"/>
+    <circle cx="890" cy="165" r="3.5" fill="#1C2D49"/>
   </g>
-  <g font-family="Segoe UI,Helvetica Neue,Arial,sans-serif">
-    <text x="42" y="48" font-size="17" fill="var(--muted)">Self-hosted agent infrastructure</text>
-    <text x="36" y="140" font-size="88" font-weight="650" letter-spacing="-5" fill="var(--fg)">CellGlen</text>
-    <text x="42" y="192" font-size="27" font-weight="500" fill="var(--fg)">MicroVM sandboxes.</text>
-    <text x="42" y="228" font-size="27" font-weight="500" fill="var(--fg)">On your infrastructure.</text>
-    <text x="43" y="271" font-size="16" fill="var(--muted)">Isolated execution. Explicit ownership.</text>
+  <g font-family="Segoe UI,-apple-system,Helvetica Neue,Arial,sans-serif">
+    <text x="40" y="44" font-size="13.5" font-weight="700" letter-spacing="1.1" fill="#94BAFF">SELF-HOSTED MICROVM SANDBOXES</text>
+    <text x="36" y="122" font-size="76" font-weight="700" letter-spacing="-2.5" fill="#E8F0FF">CellGlen</text>
+    <text x="40" y="164" font-size="21" font-weight="500" fill="#E8F0FF">Firecracker microVMs on Linux KVM.</text>
+    <rect x="40" y="186" width="64" height="3.5" rx="1.75" fill="#94BAFF"/>
   </g>
-  <g transform="translate(710 46) scale(6)" stroke-linejoin="round">
-    <path d="M16 3 28 10v12L16 29 4 22V10Z" fill="var(--surface)" stroke="var(--accent)" stroke-width=".7"/>
-    <path d="m4 10 12 7 12-7M16 17v12" fill="none" stroke="var(--accent)" stroke-width=".6"/>
-    <path d="m10 7 12 7v7l-6 4" fill="none" stroke="var(--fg)" stroke-width="1.1"/>
-    <path d="m19 5 6 3.5" fill="none" stroke="var(--accent)" stroke-width="1.2"/>
+  <g transform="translate(722 24) scale(5.1)" stroke-linejoin="round">
+    <path d="M16 3 28 10v12L16 29 4 22V10Z" fill="#1C2D49" stroke="#94BAFF" stroke-width=".75"/>
+    <path d="m4 10 12 7 12-7M16 17v12" fill="none" stroke="#94BAFF" stroke-width=".65"/>
+    <path d="m10 7 12 7v7l-6 4" fill="none" stroke="#E8F0FF" stroke-width="1.1"/>
+    <path d="m19 5 6 3.5" fill="none" stroke="#94BAFF" stroke-width="1.25"/>
   </g>
-  <g transform="translate(594 170) scale(2.8)" fill="none" stroke="var(--accent)" stroke-width=".9" stroke-linejoin="round">
-    <path d="M16 3 28 10v12L16 29 4 22V10Z"/><path d="m4 10 12 7 12-7M16 17v12"/>
+  <g transform="translate(626 126) scale(2.3)" fill="none" stroke="#94BAFF" stroke-width=".95" stroke-linejoin="round">
+    <path d="M16 3 28 10v12L16 29 4 22V10Z"/>
+    <path d="m4 10 12 7 12-7M16 17v12"/>
   </g>
-  <g transform="translate(880 182) scale(2.15)" fill="var(--surface)" stroke="var(--muted)" stroke-width="1" stroke-linejoin="round">
-    <path d="M16 3 28 10v12L16 29 4 22V10Z"/><path d="m4 10 12 7 12-7M16 17v12" fill="none"/>
+  <g transform="translate(874 134) scale(1.85)" fill="#1C2D49" stroke="#ACBDD6" stroke-width="1" stroke-linejoin="round">
+    <path d="M16 3 28 10v12L16 29 4 22V10Z"/>
+    <path d="m4 10 12 7 12-7M16 17v12" fill="none"/>
   </g>
 </svg>
