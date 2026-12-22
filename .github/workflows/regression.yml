@@ -3,6 +3,16 @@ name: Regression
 on:
   pull_request:
     branches: [main]
+    paths-ignore:
+      - 'docs/**/*.md'
+      - 'docs/public/**'
+      - 'docs/.vitepress/**'
+      - 'README.md'
+      - 'ROADMAP.md'
+      - 'CHANGELOG.md'
+      - 'CONTRIBUTING.md'
+      - 'SECURITY.md'
+      - 'CODE_OF_CONDUCT.md'
   push:
     branches: [main]
     paths-ignore:
