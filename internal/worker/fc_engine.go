@@ -395,12 +395,11 @@ func (f *Firecracker) network(ctx context.Context, i core.Instance, s core.Stora
 	}
 	// The durable reservation, not the lock, owns the index from here on; the
 	// helper runs unlocked so concurrent creates do not serialize on netns setup.
-	guestPorts := make([]uint16, len(i.Ports))
-	for idx, p := range i.Ports {
-		if p.GuestPort < 1 || p.GuestPort > 65535 {
+	guestPorts, publishedRanges := f.publishedTCPRangesForPolicy(i.Ports, PublishedTCPRangesFromContext(ctx))
+	for _, p := range guestPorts {
+		if p == 0 {
 			return n, errors.New("invalid network port")
 		}
-		guestPorts[idx] = uint16(p.GuestPort)
 	}
 	cached := f.takeNetworkPlan(i.ID)
 	var plan firecracker.NetworkPlan
@@ -423,6 +422,7 @@ func (f *Firecracker) network(ctx context.Context, i core.Instance, s core.Stora
 	}
 	plan.Policy = i.Egress
 	plan.Restore = restore
+	plan.PublishedTCPRanges = publishedRanges
 	if i.Egress.HasBroker() {
 		var brokerPorts []uint16
 		if len(i.Egress.CredentialRoutes) > 0 {

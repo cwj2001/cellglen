@@ -870,7 +870,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 				a.mu.Unlock()
 				return refused("snapshot_binding_mismatch")
 			}
-			if a.hasWritableVolumesAttached(source.ID) {
+			if a.hasVolumesAttached(source.ID) {
 				a.mu.Unlock()
 				return refused("writable_volumes_attached")
 			}
@@ -1030,7 +1030,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		}
 		storage = a.storageBindings[i.StorageBindingID]
 		if q.Operation == "capture" {
-			if a.hasWritableVolumesAttached(i.ID) {
+			if a.hasVolumesAttached(i.ID) {
 				a.mu.Unlock()
 				return refused("writable_volumes_attached")
 			}
