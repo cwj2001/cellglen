@@ -53,6 +53,9 @@ func TestAirGappedFirecrackerFirstExecution(t *testing.T) {
 						"track_dirty_pages": true,
 						"resume_vm":         false,
 					}
+					if tc.backend == "SharedMemfd" {
+						want["huge_pages"] = "None"
+					}
 					if !reflect.DeepEqual(body, want) {
 						t.Errorf("snapshot load: got %v, want %v", body, want)
 					}
@@ -214,7 +217,7 @@ func TestSharedFSFirstExecutionKeepsRestoredDevicePaused(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/airgapped=%t", mode, airGapped), func(t *testing.T) {
 				s := state{ID: "vm", Index: slotID, AirGapped: airGapped, SpawnConfiguration: firecracker.SpawnConfiguration{
 					SharedFSSock: "/var/lib/node/vms/vm/sharedfs.sock",
-					Vsock:        &firecracker.VsockConfig{GuestCID: 9, UDSPath: "/vsock/vsock.sock"},
+					Vsock:        &firecracker.VsockConfig{GuestCID: firecracker.VsockMinGuestCID, UDSPath: "/vsock/vsock.sock"},
 				}}
 				if !airGapped {
 					plan, err := prepareNetwork(c, slotID, firecracker.NetworkRequest{}, inventory)
@@ -232,7 +235,7 @@ func TestSharedFSFirstExecutionKeepsRestoredDevicePaused(t *testing.T) {
 					switch path {
 					case "/vsock":
 						raw, err := json.Marshal(body)
-						if err != nil || string(raw) != `{"guest_cid":9,"uds_path":"/vsock/vsock.sock"}` {
+						if err != nil || string(raw) != `{"guest_cid":3,"uds_path":"/vsock/vsock.sock"}` {
 							t.Errorf("PUT /vsock = %s (%v)", raw, err)
 						}
 					case "/snapshot/load":
@@ -326,6 +329,9 @@ func assertSnapshotLoad(t *testing.T, body any, backend, path string, resume boo
 		"track_dirty_pages": true,
 		"resume_vm":         resume,
 		"network_overrides": []map[string]string{{"iface_id": "eth0", "host_dev_name": "tap0"}},
+	}
+	if backend == "SharedMemfd" {
+		want["huge_pages"] = "None"
 	}
 	if !reflect.DeepEqual(body, want) {
 		t.Errorf("PUT /snapshot/load = %v, want %v", body, want)
