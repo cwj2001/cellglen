@@ -45,11 +45,16 @@ func (n *NodeResources) SampleSandboxCgroup(ctx context.Context, sid, home strin
 	}
 	run := n.runtimeCPU.runs[sid]
 	n.mu.Unlock()
-	defer n.inflight.Done()
-	if run == nil {
-		return SandboxCgroupMetrics{}, false, nil
-	}
-	record, err := n.readRuntimeCPURunContext(ctx, sid)
+	// Release n.inflight as soon as the SQLite lookup finishes so a stalled
+	// host cgroupfs read cannot block NodeResources.Close() indefinitely;
+	// run.sampleSandboxCgroup coordinates with run.Close() via r.mu and dup'd FDs.
+	record, err := func() (runtimeCPUResourceRun, error) {
+		defer n.inflight.Done()
+		if run == nil {
+			return runtimeCPUResourceRun{}, sql.ErrNoRows
+		}
+		return n.readRuntimeCPURunContext(ctx, sid)
+	}()
 	if errors.Is(err, sql.ErrNoRows) {
 		return SandboxCgroupMetrics{}, false, nil
 	}
