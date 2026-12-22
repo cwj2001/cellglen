@@ -44,8 +44,8 @@ func (s artifactStamp) matches(path string) bool {
 }
 
 // As with the worker digest cache, don't trust a stamp while a subsequent
-// write can get the same coarse kernel timestamp. Wait *before* hashing, and
-// only for newly created build outputs, never for ordinary validation.
+// write can get the same coarse kernel timestamp. Settle build inputs before
+// hashing and new outputs before publication, never on ordinary validation.
 func (s *artifactStamp) settle(ctx context.Context) error {
 	const minAge = 25 * time.Millisecond
 	age := time.Since(time.Unix(s.ctime.Unix()))
