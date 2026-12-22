@@ -31,25 +31,32 @@ func authorizeAirGappedSlot(c firecracker.JailConfig, s state) error {
 	return nil
 }
 
-func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, mode string, inventory []netip.Addr, api firstExecutionAPI) error {
+func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s firstExecutionState, mode string, inventory []netip.Addr, api firstExecutionAPI) error {
 	if s.ExecutionStarted {
 		return errors.New("guest execution already started")
 	}
 	if mode != "cold" && mode != "load" || (mode == "load") != (s.SnapshotID != "") || s.UFFD && mode != "load" {
 		return errors.New("boot mode does not match recorded spawn")
 	}
+	if s.SharedMemfd && !s.UFFD {
+		return errors.New("SharedMemfd requires a UFFD snapshot load")
+	}
 	if err := s.SpawnConfiguration.Validate(mode == "load", c.MaxCaptureMiB); err != nil {
 		return err
 	}
-	if err := authorizeSlotBoot(c, s, inventory); err != nil {
+	if err := authorizeSlotBoot(c, s.state, inventory); err != nil {
 		return err
 	}
 	if mode == "load" {
-		backend := firecracker.MemBackendFile
-		if s.UFFD {
-			backend = firecracker.MemBackendUffd
+		var load map[string]any
+		switch {
+		case s.SharedMemfd:
+			load = firecracker.SnapshotLoadSharedMemfdPayload(firecracker.JailUFFDSock)
+		case s.UFFD:
+			load = firecracker.SnapshotLoadPayload(firecracker.MemBackendUffd, firecracker.JailUFFDSock)
+		default:
+			load = firecracker.SnapshotLoadPayload(firecracker.MemBackendFile, "")
 		}
-		load := firecracker.SnapshotLoadPayload(backend, firecracker.JailUFFDSock)
 		count := len(s.SpawnConfiguration.VolumePaths)
 		load["resume_vm"] = count == 0 && !s.AirGapped
 		if s.AirGapped {
@@ -221,8 +228,12 @@ func (h *authority) boot(peerGID int, s state, mode string) (result error) {
 	client := monitorClient(run)
 	defer client.CloseIdleConnections()
 	api := monitorMutation(client)
+	execution, err := h.loadFirstExecution(s)
+	if err != nil {
+		return err
+	}
 	return h.currentBootPolicy(func(configuration firecracker.JailConfig) error {
-		if err := executeFirstGuest(ctx, configuration, s, mode, inventory, api); err != nil {
+		if err := executeFirstGuest(ctx, configuration, execution, mode, inventory, api); err != nil {
 			return err
 		}
 		if s.AirGapped && mode == "load" {

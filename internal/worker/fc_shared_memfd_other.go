@@ -9,6 +9,10 @@ import (
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
+func (f *Firecracker) HasLiveSharedMemfd(string) bool { return false }
+
+func (f *Firecracker) closeSharedMemfd(string) error { return nil }
+
 func (f *Firecracker) resolveSharedMemfdMode(context.Context) (bool, error) {
 	return firecracker.ResolveSharedMemfd(os.Getenv(firecracker.SharedMemfdEnv), nil)
 }

@@ -3,12 +3,14 @@
 package firecracker
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"math/bits"
 	"os"
+	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -21,6 +23,49 @@ const SharedMemfdEnv = "CELLGLEN_FC_SHARED_MEMFD"
 
 // Only the banner identifies the VMM. Later lines list snapshot versions.
 var firecrackerBanner = regexp.MustCompile(`^(?:Firecracker\s+)?v?([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
+
+type firecrackerVersionStamp struct {
+	dev, ino uint64
+	size     int64
+	mtime    unix.Timespec
+}
+
+type firecrackerVersionEntry struct {
+	mu     sync.Mutex
+	stamp  firecrackerVersionStamp
+	banner string
+}
+
+var firecrackerVersions sync.Map // binary path -> *firecrackerVersionEntry
+
+// ProbeFirecrackerVersion runs --version once per installed binary. Serialize
+// cold probes for the same path, without blocking other installations.
+func ProbeFirecrackerVersion(ctx context.Context, binaryPath string) (string, error) {
+	v, ok := firecrackerVersions.Load(binaryPath)
+	if !ok {
+		v, _ = firecrackerVersions.LoadOrStore(binaryPath, new(firecrackerVersionEntry))
+	}
+	entry := v.(*firecrackerVersionEntry)
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	var st unix.Stat_t
+	if err := unix.Stat(binaryPath, &st); err != nil {
+		return "", fmt.Errorf("stat Firecracker binary: %w", err)
+	}
+	stamp := firecrackerVersionStamp{st.Dev, st.Ino, st.Size, st.Mtim}
+	if stamp == entry.stamp {
+		return entry.banner, nil
+	}
+	out, err := exec.CommandContext(ctx, binaryPath, "--version").Output()
+	if err != nil {
+		return "", fmt.Errorf("probe Firecracker version: %w", err)
+	}
+	entry.stamp, entry.banner = stamp, strings.TrimSpace(string(out))
+	return entry.banner, nil
+}
 
 // ResolveSharedMemfd probes only when requested. The probe returns the output
 // of the configured binary's --version, or the running driver's equivalent.
@@ -99,6 +144,9 @@ func CreateSealedMemfd(name string, sizeBytes int64) (*os.File, error) {
 func SnapshotLoadSharedMemfdPayload(uffdPath string) map[string]any {
 	payload := SnapshotLoadPayload(MemBackendUffd, uffdPath)
 	payload["mem_backend"].(map[string]string)["backend_type"] = "SharedMemfd"
+	// Before Linux 6.4 khugepaged can collapse unpopulated shmem holes
+	// behind the pager's back. Never opt this backend into transparent THP.
+	delete(payload, "huge_pages")
 	return payload
 }
 

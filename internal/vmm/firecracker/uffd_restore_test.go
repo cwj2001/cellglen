@@ -103,13 +103,19 @@ func TestDriverRestoreWithUFFDRejectsUnsafeInputs(t *testing.T) {
 
 func TestDriverRestoreWithUFFDDaemon(t *testing.T) {
 	setDaemonExpectedUIDForTest(t, uint32(os.Geteuid()))
-	for _, tc := range []string{"base", "diff", "air-gapped"} {
+	for _, tc := range []string{"base", "diff", "air-gapped", "shared-memfd"} {
 		t.Run(tc, func(t *testing.T) {
 			d, snap, disk, sock := uffdRestoreFixture(t)
 			uffdListener(t, sock)
 			network := Network{Namespace: "cgvm-7"}
 			wantInput := "{}"
-			if tc == "base" {
+			if tc == "shared-memfd" {
+				snap.SharedMemfd = true
+				snap.Mem = filepath.Join(filepath.Dir(snap.State), "snapshot.mem")
+				if _, err := d.Restore(t.Context(), "vm", snap, disk, network, Placement{}); err == nil || !strings.Contains(err.Error(), "UFFD") {
+					t.Fatalf("SharedMemfd without UFFD: %v", err)
+				}
+			} else if tc == "base" {
 				snap.ReadOnlyDrives = []string{"/images/base"}
 				snap.Vsock = &VsockConfig{GuestCID: 3, UDSPath: JailVsockSock}
 				wantInput = `{"readOnlyDrives":["/images/base"],"vsock":{"guest_cid":3,"uds_path":"/vsock/vsock.sock"}}`
@@ -129,7 +135,11 @@ func TestDriverRestoreWithUFFDDaemon(t *testing.T) {
 					if tc == "air-gapped" {
 						want = append(want, "--no-nic")
 					}
-					want = append(want, "--snapshot", "snap", "--uffd", "--group", "placement")
+					want = append(want, "--snapshot", "snap", "--uffd")
+					if tc == "shared-memfd" {
+						want = append(want, "--shared-memfd")
+					}
+					want = append(want, "--group", "placement")
 					if !slices.Equal(req.Args, want) || string(input) != wantInput {
 						t.Errorf("unexpected spawn authority: %v %q", req.Args, input)
 					}

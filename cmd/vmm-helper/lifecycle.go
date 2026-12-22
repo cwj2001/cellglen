@@ -31,6 +31,7 @@ type spawnSpec struct {
 	Index                   int
 	Snapshot, Cgroup        string
 	UFFD, AirGapped, Rewind bool
+	SharedMemfd             bool
 	Pager                   firecracker.RunIdentity
 	Configuration           firecracker.SpawnConfiguration
 }
@@ -42,6 +43,47 @@ func (s *state) recordSpawn(spec spawnSpec, run firecracker.RunIdentity) {
 	s.Pager = spec.Pager
 	s.ExecutionStarted = false
 	s.VMM = run
+}
+
+// The backend belongs to the particular jail, not the reusable network
+// reservation. Persist the opt-in as a root-only marker outside the guest
+// root before publishing the run. removeDeadJail retires it on rewind.
+const sharedMemfdMarker = "shared-memfd"
+
+type firstExecutionState struct {
+	state
+	SharedMemfd bool
+}
+
+func (h *authority) saveSpawn(vm *os.File, s *state, spec spawnSpec, run firecracker.RunIdentity) error {
+	s.recordSpawn(spec, run)
+	if spec.SharedMemfd {
+		marker, err := beneath(vm, sharedMemfdMarker, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0600)
+		if err != nil {
+			return err
+		}
+		if err := marker.Close(); err != nil {
+			return err
+		}
+	}
+	return h.save(*s)
+}
+
+func (h *authority) loadFirstExecution(s state) (firstExecutionState, error) {
+	record := firstExecutionState{state: s}
+	marker, err := beneath(h.vms, s.ID+"/"+sharedMemfdMarker, unix.O_PATH, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return record, nil
+	}
+	if err != nil {
+		return record, err
+	}
+	defer marker.Close()
+	if err := h.checkSlotFile(marker); err != nil {
+		return record, err
+	}
+	record.SharedMemfd = true
+	return record, nil
 }
 
 type captureFile struct {
@@ -316,6 +358,9 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 	if s.UFFD && s.Snapshot == "" {
 		return errors.New("--uffd requires --snapshot")
 	}
+	if s.SharedMemfd && !s.UFFD {
+		return errors.New("--shared-memfd requires --uffd")
+	}
 	if s.Rewind && (s.Snapshot == "" || s.Index < 1) {
 		return errors.New("rewind requires snapshot and exact slot")
 	}
@@ -558,8 +603,7 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 	}
 	// Custody is durable before the child is allowed to enter a namespace or
 	// execute any VMM code. A failed reply leaves a discoverable recorded run.
-	record.recordSpawn(s, r)
-	if err = h.save(record); err != nil {
+	if err = h.saveSpawn(vm, &record, s, r); err != nil {
 		_ = c.Process.Kill()
 		_ = c.Wait()
 		return err
@@ -974,6 +1018,7 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 	slot := f.Int("slot", 0, "")
 	snapshot := f.String("snapshot", "", "")
 	uffd := f.Bool("uffd", false, "")
+	sharedMemfd := f.Bool("shared-memfd", false, "")
 	noNIC := f.Bool("no-nic", false, "")
 	rewind := f.Bool("rewind", false, "")
 	pid := f.Int("pid", 0, "")
@@ -994,7 +1039,7 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 		if value.Name == "pid" || value.Name == "start-ticks" {
 			guardedKill = true
 		}
-		if !helperFlagAllowed(verb, value.Name) {
+		if !helperFlagAllowed(verb, value.Name) && !(verb == "spawn" && value.Name == "shared-memfd") {
 			invalidFlag = true
 		}
 	})
@@ -1129,7 +1174,10 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 		if *rewind && *slot < 1 {
 			return errors.New("rewind requires exact slot")
 		}
-		spec := spawnSpec{ID: *id, Snapshot: *snapshot, UFFD: *uffd, AirGapped: *noNIC, Rewind: *rewind, Cgroup: *group, Configuration: configuration}
+		spec := spawnSpec{
+			ID: *id, Snapshot: *snapshot, UFFD: *uffd, SharedMemfd: *sharedMemfd,
+			AirGapped: *noNIC, Rewind: *rewind, Cgroup: *group, Configuration: configuration,
+		}
 		if peerPID, ok := ctx.Value(spawnPeerPIDKey{}).(int); ok && spec.UFFD {
 			var alive bool
 			spec.Pager, alive, err = firecracker.ProcessIdentity(peerPID)

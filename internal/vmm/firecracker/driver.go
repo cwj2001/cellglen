@@ -77,6 +77,7 @@ type Snapshot struct {
 	ReadOnlyDrives []string
 	Vsock          *VsockConfig // Stage the socket for handoff; snapshot/load restores the device.
 	Rewind         bool         // Replace the dead monitor without relinquishing its helper slot.
+	SharedMemfd    bool         // UFFD restore with Firecracker's live guest RAM descriptor.
 }
 
 func (s Snapshot) spawnConfiguration() SpawnConfiguration {
@@ -131,6 +132,7 @@ type startOptions struct {
 	configuration SpawnConfiguration
 	snapshotID    string
 	uffd, rewind  bool
+	SharedMemfd   bool
 }
 
 // A path is not an image identity. Include ctime even when the caller restores
@@ -395,6 +397,9 @@ func (d *Driver) CloneRootfs(ctx context.Context, src, dst string, verified Veri
 
 // start materializes the per-VM disk and has the helper spawn the jailed VMM.
 func (d *Driver) start(ctx context.Context, id, rootfs string, n Network, p Placement, opts startOptions) (RunIdentity, error) {
+	if opts.SharedMemfd && (!opts.uffd || opts.snapshotID == "") {
+		return RunIdentity{}, errors.New("SharedMemfd requires a UFFD snapshot restore")
+	}
 	if err := opts.configuration.Validate(opts.snapshotID != "", 1<<31-1); err != nil {
 		return RunIdentity{}, err
 	}
@@ -458,6 +463,9 @@ func (d *Driver) start(ctx context.Context, id, rootfs string, n Network, p Plac
 		if opts.uffd {
 			args = append(args, "--uffd")
 		}
+		if opts.SharedMemfd {
+			args = append(args, "--shared-memfd")
+		}
 	}
 	if p.Name != "" {
 		args = append(args, "--group", p.Name)
@@ -501,7 +509,7 @@ func (d *Driver) Restore(ctx context.Context, id string, s Snapshot, rootfs stri
 		return RunIdentity{}, err
 	}
 	return d.start(ctx, id, rootfs, n, p, startOptions{
-		snapshotID: snapshot, rewind: s.Rewind, configuration: s.spawnConfiguration(),
+		snapshotID: snapshot, rewind: s.Rewind, SharedMemfd: s.SharedMemfd, configuration: s.spawnConfiguration(),
 	})
 }
 
@@ -523,7 +531,7 @@ func (d *Driver) RestoreWithUFFD(ctx context.Context, id string, s Snapshot, roo
 		return RunIdentity{}, fmt.Errorf("check UFFD socket: %w", err)
 	}
 	return d.start(ctx, id, rootfs, n, p, startOptions{
-		snapshotID: snapshot, uffd: true, rewind: s.Rewind, configuration: s.spawnConfiguration(),
+		snapshotID: snapshot, uffd: true, rewind: s.Rewind, SharedMemfd: s.SharedMemfd, configuration: s.spawnConfiguration(),
 	})
 }
 func (d *Driver) Pause(ctx context.Context, id string) error {
@@ -562,7 +570,7 @@ func (d *Driver) createSnapshot(ctx context.Context, id, dest, snapshotType stri
 		"snapshot_type":       snapshotType,
 		"snapshot_path":       jailOut + "/snapshot.state",
 		"mem_file_path":       jailOut + "/snapshot.mem",
-		"sync_snapshot_files": true,
+		"sync_snapshot_files": snapshotType != "Diff",
 	}); err != nil {
 		return err
 	}
@@ -586,6 +594,24 @@ func (d *Driver) State(ctx context.Context, id string) (string, error) {
 	}
 	return info.State, nil
 }
+
+func (d *Driver) jailConfig() (JailConfig, error) {
+	load := d.loadAPIJailConfig
+	if load == nil {
+		load = LoadJailConfig
+	}
+	return load(JailConfigPath)
+}
+
+// FirecrackerVersion probes the operator-selected VMM, not a binary on PATH.
+func (d *Driver) FirecrackerVersion(ctx context.Context) (string, error) {
+	config, err := d.jailConfig()
+	if err != nil {
+		return "", err
+	}
+	return ProbeFirecrackerVersion(ctx, config.Firecracker)
+}
+
 func (d *Driver) api(ctx context.Context, id, method, path string, body any) error {
 	_, err := d.call(ctx, id, method, path, body, 204)
 	return err
@@ -597,11 +623,7 @@ func (d *Driver) call(ctx context.Context, id, method, path string, body any, wa
 	if _, err := d.vm(id); err != nil {
 		return nil, err
 	}
-	load := d.loadAPIJailConfig
-	if load == nil {
-		load = LoadJailConfig
-	}
-	config, err := load(JailConfigPath)
+	config, err := d.jailConfig()
 	if err != nil {
 		return nil, err
 	}

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/cwj2001/cellglen/internal/egress"
@@ -28,6 +29,7 @@ func TestAirGappedFirecrackerFirstExecution(t *testing.T) {
 		{"cold", "", "", false, []string{"PUT /machine-config", "PUT /boot-source", "PUT /drives/rootfs", "PUT /entropy", "PUT /drives/vol0", "PUT /drives/vol1", "PUT /vsock", "PUT /actions"}},
 		{"load", "File", "/restore/snapshot.mem", false, []string{"PUT /snapshot/load", "PATCH /drives/vol0"}},
 		{"load", "Uffd", "/run/uffd.sock", true, []string{"PUT /snapshot/load", "PATCH /drives/vol0"}},
+		{"load", "SharedMemfd", "/run/uffd.sock", true, []string{"PUT /snapshot/load", "PATCH /drives/vol0"}},
 	} {
 		t.Run(tc.mode+tc.backend, func(t *testing.T) {
 			slot := state{ID: "owned", Index: 1, AirGapped: true, UFFD: tc.uffd, SpawnConfiguration: firecracker.SpawnConfiguration{
@@ -38,8 +40,9 @@ func TestAirGappedFirecrackerFirstExecution(t *testing.T) {
 			} else {
 				slot.SnapshotID = "captured"
 			}
+			execution := firstExecutionState{state: slot, SharedMemfd: tc.backend == "SharedMemfd"}
 			var requests []string
-			err := executeFirstGuest(t.Context(), c, slot, tc.mode, nil, func(_ context.Context, method, path string, body any) error {
+			err := executeFirstGuest(t.Context(), c, execution, tc.mode, nil, func(_ context.Context, method, path string, body any) error {
 				requests = append(requests, method+" "+path)
 				switch {
 				case path == "/snapshot/load":
@@ -72,6 +75,47 @@ func TestAirGappedFirecrackerFirstExecution(t *testing.T) {
 				t.Fatalf("requests=%v; expected %v: %v", requests, tc.want, err)
 			}
 		})
+	}
+}
+
+func TestSharedMemfdSpawnCustody(t *testing.T) {
+	h, _ := slotNetworkFixture(t)
+	var err error
+	h.vms, err = os.Open(t.TempDir())
+	uffdMust(t, err)
+	s := state{ID: "vm", Index: 1}
+	uffdMust(t, h.save(s))
+	for _, tc := range []struct {
+		verb, flags, want string
+	}{
+		{"spawn", "--shared-memfd", "requires --uffd"},
+		{"spawn", "--shared-memfd --snapshot snap", "requires --uffd"},
+		{"spawn", "--shared-memfd --uffd", "requires --snapshot"},
+		{"spawn", "--shared-memfd --uffd --snapshot snap", "network policy receipt missing"},
+		{"boot", "--shared-memfd --mode load", "flag not supported"},
+	} {
+		args := strings.Fields("--id vm --slot 1 " + tc.flags)
+		err := h.dispatchVerb(t.Context(), h.gid, tc.verb, args, func() ([]byte, error) { return []byte("{}"), nil }, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s %s: %v, want %q", tc.verb, tc.flags, err, tc.want)
+		}
+	}
+	// Reload the root-owned state as a separate boot invocation would.
+	// A same-slot replacement must not inherit the previous run's backend.
+	for _, shared := range []bool{true, false} {
+		vm, err := h.newVM(s.ID)
+		uffdMust(t, err)
+		spec := spawnSpec{Snapshot: "snap", UFFD: true, SharedMemfd: shared}
+		uffdMust(t, h.saveSpawn(vm, &s, spec, firecracker.RunIdentity{}))
+		uffdMust(t, vm.Close())
+		record, err := h.load(s.Index)
+		uffdMust(t, err)
+		execution, err := h.loadFirstExecution(record)
+		uffdMust(t, err)
+		if execution.SharedMemfd != shared || !execution.UFFD || execution.SnapshotID != "snap" {
+			t.Fatalf("wrong recorded load: %+v", execution)
+		}
+		uffdMust(t, h.removeDeadJail(record))
 	}
 }
 
@@ -122,7 +166,7 @@ func TestRootColdBootWritableDrivesAndEntropy(t *testing.T) {
 		VCPUs: 2, MemoryMiB: 96, VolumeSlots: 2,
 	}}
 	requests := make(map[string]any)
-	err = executeFirstGuest(t.Context(), c, slot, "cold", inventory, func(_ context.Context, method, path string, body any) error {
+	err = executeFirstGuest(t.Context(), c, firstExecutionState{state: slot}, "cold", inventory, func(_ context.Context, method, path string, body any) error {
 		if method != "PUT" {
 			t.Fatalf("unexpected request: %s %s", method, path)
 		}
@@ -188,7 +232,7 @@ func TestRootFirstExecutionOptionalDevices(t *testing.T) {
 			}
 			slot.SpawnConfiguration = cfg
 			var paths []string
-			err := executeFirstGuest(t.Context(), c, slot, mode, inventory, func(_ context.Context, method, path string, body any) error {
+			err := executeFirstGuest(t.Context(), c, firstExecutionState{state: slot}, mode, inventory, func(_ context.Context, method, path string, body any) error {
 				if method != "PUT" {
 					t.Fatalf("unexpected request: %s %s", method, path)
 				}
@@ -249,7 +293,7 @@ func TestRootRestoreReplacesVolumeImagesBeforeResume(t *testing.T) {
 			want = append(want, "PATCH /vm")
 		}
 		var requests []string
-		err := executeFirstGuest(t.Context(), c, slot, "load", inventory, func(_ context.Context, method, path string, body any) error {
+		err := executeFirstGuest(t.Context(), c, firstExecutionState{state: slot}, "load", inventory, func(_ context.Context, method, path string, body any) error {
 			requests = append(requests, method+" "+path)
 			switch path {
 			case "/snapshot/load":
@@ -283,6 +327,7 @@ func TestRootFirstExecutionRefusesCeilingNarrowedAfterSpawn(t *testing.T) {
 		{"cold", "cold", "", ""},
 		{"file", "load", "File", "/restore/snapshot.mem"},
 		{"uffd", "load", "Uffd", "/run/uffd.sock"},
+		{"shared", "load", "SharedMemfd", "/run/uffd.sock"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mode := tc.mode
@@ -295,10 +340,14 @@ func TestRootFirstExecutionRefusesCeilingNarrowedAfterSpawn(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			slot := state{ID: "owned", Index: 1, Policy: &input.Policy, Restore: mode == "load", SpawnConfiguration: firecracker.SpawnConfiguration{VCPUs: 2, MemoryMiB: 96, BootArgs: "console=ttyS0"}}
+			slot := firstExecutionState{state: state{
+				ID: "owned", Index: 1, Policy: &input.Policy, Restore: mode == "load",
+				SpawnConfiguration: firecracker.SpawnConfiguration{VCPUs: 2, MemoryMiB: 96, BootArgs: "console=ttyS0"},
+			}}
 			wantPaths := []string{"/machine-config", "/boot-source", "/drives/rootfs", "/network-interfaces/eth0", "/entropy", "/actions"}
 			if mode == "load" {
-				slot.recordSpawn(spawnSpec{Snapshot: "root-recorded-capture", UFFD: tc.backend == "Uffd"}, firecracker.RunIdentity{PID: 123})
+				slot.SharedMemfd = tc.backend == "SharedMemfd"
+				slot.recordSpawn(spawnSpec{Snapshot: "root-recorded-capture", UFFD: tc.backend == "Uffd" || slot.SharedMemfd}, firecracker.RunIdentity{PID: 123})
 				wantPaths = []string{"/snapshot/load"}
 			}
 			target := source
@@ -329,6 +378,13 @@ func TestRootFirstExecutionRefusesCeilingNarrowedAfterSpawn(t *testing.T) {
 				t.Fatalf("first execution: got %v (%v), want %v", paths, err, wantPaths)
 			}
 			count := len(paths)
+			if !slot.UFFD {
+				slot.SharedMemfd = true
+				if err := executeFirstGuest(t.Context(), source, slot, mode, inventory, api); err == nil || len(paths) != count {
+					t.Fatalf("%s without UFFD accepted SharedMemfd", mode)
+				}
+				slot.SharedMemfd = false
+			}
 			if mode == "cold" {
 				slot.UFFD = true
 				if err := executeFirstGuest(t.Context(), source, slot, mode, inventory, api); err == nil || len(paths) != count {
