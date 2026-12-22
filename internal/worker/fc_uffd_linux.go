@@ -38,9 +38,10 @@ type fcUFFDManager struct {
 	sharedMemfds   sync.Map // instance ID -> *fcSharedMemfd, retired with its handler
 	fallbackLogged atomic.Bool
 
-	envLookup func() string
-	probe     func() error
-	uffdOpts  []firecracker.UFFDOption
+	envLookup           func() string
+	probe               func() error
+	checkSharedMemfdTHP func() error
+	uffdOpts            []firecracker.UFFDOption
 }
 
 // Decide once, before any native effects or the choice of materialization.

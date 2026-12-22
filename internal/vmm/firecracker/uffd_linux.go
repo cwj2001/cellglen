@@ -154,7 +154,7 @@ type uffdRegion struct {
 	loaded, removed             []uint64
 }
 
-func uffdRegions(mappings []UFFDMemoryMapping, size int64) ([]uffdRegion, error) {
+func uffdRegions(mappings []UFFDMemoryMapping, size int64, options UFFDOptions) ([]uffdRegion, error) {
 	if len(mappings) == 0 || size <= 0 {
 		return nil, errors.New("empty UFFD mapping or backing")
 	}
@@ -181,12 +181,37 @@ func uffdRegions(mappings []UFFDMemoryMapping, size int64) ([]uffdRegion, error)
 		}
 		regions[i] = uffdRegion{base: m.BaseHostVirtAddr, end: m.BaseHostVirtAddr + m.Size, offset: m.Offset, pageSize: page}
 	}
+	if options.ExpectSharedMemfd {
+		if err := validateSharedMemfdPartition(regions, uint64(size)); err != nil {
+			return nil, err
+		}
+	}
 	for i := range regions {
 		r := &regions[i]
 		r.loaded = make([]uint64, ((r.end-r.base)/r.pageSize+63)/64)
 		r.removed = make([]uint64, len(r.loaded))
 	}
 	return regions, nil
+}
+
+// SharedMemfd must map every backing byte exactly once. Preserve the host
+// address order used for fault lookup; each interval is already in bounds.
+func validateSharedMemfdPartition(regions []uffdRegion, size uint64) error {
+	if len(regions) > 1 {
+		regions = slices.Clone(regions)
+		sort.Slice(regions, func(i, j int) bool { return regions[i].offset < regions[j].offset })
+	}
+	var next uint64
+	for _, r := range regions {
+		if r.offset != next {
+			return fmt.Errorf("SharedMemfd mapping starts at backing offset %d, want %d", r.offset, next)
+		}
+		next += r.end - r.base
+	}
+	if next != size {
+		return fmt.Errorf("SharedMemfd mappings cover %d of %d backing bytes", next, size)
+	}
+	return nil
 }
 
 func (r *uffdRegion) has(page uint64) bool { return r.loaded[page/64]&(1<<(page%64)) != 0 }
@@ -1327,7 +1352,7 @@ func (l *uffdSession) receiveMappings(buf []byte) error {
 		return errors.New("invalid UFFD mapping JSON")
 	}
 	l.partial = nil
-	regions, err := uffdRegions(mappings, l.backing.Size())
+	regions, err := uffdRegions(mappings, l.backing.Size(), l.options)
 	if err != nil {
 		return err
 	}

@@ -39,12 +39,17 @@ func TestResolveSharedMemfd(t *testing.T) {
 	} {
 		t.Run(tc.mode+"/"+strings.Split(tc.version, "\n")[0], func(t *testing.T) {
 			calls := 0
-			got, err := ResolveSharedMemfd(tc.mode, func() (string, error) {
+			got, err := ResolveSharedMemfdWithSafety(tc.mode, func() (string, error) {
 				calls++
 				if tc.version == "" {
 					return "", os.ErrNotExist
 				}
 				return tc.version, nil
+			}, func() error {
+				if !tc.enabled {
+					t.Fatal("checked host THP policy before selecting a supported VMM")
+				}
+				return nil
 			})
 			if got != tc.enabled || (err != nil) != tc.fail {
 				t.Fatalf("enabled=%v error=%v", got, err)
@@ -56,6 +61,76 @@ func TestResolveSharedMemfd(t *testing.T) {
 				t.Fatalf("missing version requirement: %v", err)
 			}
 		})
+	}
+}
+
+func TestSharedMemfdHostTHPSafety(t *testing.T) {
+	probe := func() (string, error) { return "Firecracker v1.19.0", nil }
+	for _, tc := range []struct {
+		name, release, policy string
+		readErr               error
+		skipSysfs, safe       bool
+	}{
+		{"never", "5.14.0-427.el9.x86_64", "always within_size advise [never] deny force\n", nil, false, true},
+		{"advise", "6.3.12", "always within_size [advise] never deny force", nil, false, true},
+		{"always", "6.3.99", "[always] within_size advise never deny force", nil, false, false},
+		{"within_size", "5.15.0", "always [within_size] advise never deny force", nil, false, false},
+		{"force", "6.3", "always within_size advise never deny [force]", nil, false, false},
+		{"unreadable", "6.1.0", "", os.ErrPermission, false, false},
+		{"unselected", "6.3.0", "always within_size advise never deny force", nil, false, false},
+		{"ambiguous", "6.3.0", "[never] [force]", nil, false, false},
+		{"unknown", "6.3.0", "never advise [unknown]", nil, false, false},
+		{"fixed", "6.4.0", "[always]", nil, true, true},
+		{"later-minor", "6.10.2-custom", "", os.ErrNotExist, true, true},
+		{"later-major", "7.0.0", "[force]", nil, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := func() error {
+				return checkSharedMemfdHostTHPSafety(func(uts *unix.Utsname) error {
+					copy(uts.Release[:], tc.release)
+					return nil
+				}, func(path string) ([]byte, error) {
+					if tc.skipSysfs || path != "/sys/kernel/mm/transparent_hugepage/shmem_enabled" {
+						t.Fatalf("unexpected sysfs read on %s: %s", tc.release, path)
+					}
+					return []byte(tc.policy), tc.readErr
+				})
+			}
+			for _, mode := range []string{"auto", "on"} {
+				enabled, err := ResolveSharedMemfdWithSafety(mode, probe, check)
+				if enabled != tc.safe || (err != nil) != (!tc.safe && mode == "on") {
+					t.Fatalf("%s: enabled=%t error=%v", mode, enabled, err)
+				}
+				if err != nil {
+					for _, detail := range []string{"6.4", "shmem_enabled", "khugepaged", "zero"} {
+						if !strings.Contains(err.Error(), detail) {
+							t.Errorf("missing %q in safety error: %v", detail, err)
+						}
+					}
+					if tc.readErr != nil && !errors.Is(err, tc.readErr) {
+						t.Errorf("lost sysfs error: %v", err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestSharedMemfdUnknownKernel(t *testing.T) {
+	for _, release := range []string{"", "6", "6.invalid", "invalid.4"} {
+		err := checkSharedMemfdHostTHPSafety(func(uts *unix.Utsname) error {
+			if release == "" {
+				return unix.EIO
+			}
+			copy(uts.Release[:], release)
+			return nil
+		}, func(string) ([]byte, error) {
+			t.Fatal("read sysfs for an unknown kernel")
+			return nil, nil
+		})
+		if err == nil || release == "" && !errors.Is(err, unix.EIO) {
+			t.Errorf("kernel release %q: %v", release, err)
+		}
 	}
 }
 
@@ -215,6 +290,7 @@ func TestSharedMemfdSnapshotLoadPayload(t *testing.T) {
 		want := map[string]any{
 			"snapshot_path":     jailState,
 			"mem_backend":       map[string]string{"backend_type": "SharedMemfd", "backend_path": tc.want},
+			"huge_pages":        "None",
 			"track_dirty_pages": true,
 			"resume_vm":         true,
 			"network_overrides": []map[string]string{{"iface_id": "eth0", "host_dev_name": "tap0"}},

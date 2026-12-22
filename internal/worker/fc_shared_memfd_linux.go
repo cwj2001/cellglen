@@ -71,12 +71,12 @@ func (f *Firecracker) closeSharedMemfd(id string) error {
 }
 
 func (f *Firecracker) resolveSharedMemfdMode(ctx context.Context) (bool, error) {
-	return firecracker.ResolveSharedMemfd(os.Getenv(firecracker.SharedMemfdEnv), func() (string, error) {
+	return firecracker.ResolveSharedMemfdWithSafety(os.Getenv(firecracker.SharedMemfdEnv), func() (string, error) {
 		if probe, ok := f.driver.(fcVersionDriver); ok {
 			return probe.FirecrackerVersion(ctx)
 		}
 		return firecracker.ProbeFirecrackerVersion(ctx, f.Config().Firecracker)
-	})
+	}, f.uffd.checkSharedMemfdTHP)
 }
 
 // A nil result selects the original capture path. After requesting state we
