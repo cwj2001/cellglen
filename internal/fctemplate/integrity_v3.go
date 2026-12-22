@@ -59,7 +59,7 @@ func rootHashV3(size int64) hash.Hash {
 }
 
 func (d ArtifactDigestV3) root() (string, error) {
-	if d.ChunkSize != ChunkSizeV3 || len(d.Chunks)%recordCharsV3 != 0 || len(d.Chunks) > MaxManifestBytes {
+	if d.Bytes < 1 || d.ChunkSize != ChunkSizeV3 || len(d.Chunks)%recordCharsV3 != 0 || len(d.Chunks) > MaxManifestBytes {
 		return "", errors.New("invalid Firecracker template chunk table")
 	}
 	h := rootHashV3(d.Bytes)
@@ -305,9 +305,19 @@ func (h *stripeHashV3) pages(p []byte, pos int64, dst *os.File, hole bool) error
 }
 
 // VerifyStreamV3 verifies exactly size bytes of a sequential bundle member.
-// If dst is a fresh file, also restore its sparse layout in the same pass.
+// If dst is supplied, replace its contents and restore the sparse layout.
 func VerifyStreamV3(ctx context.Context, src io.Reader, dst *os.File, size int64, root string) error {
+	if size < 1 {
+		return errMismatchV3
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if dst != nil {
+		// Zero runs are skipped, so no previous data may survive in the file.
+		if err := dst.Truncate(0); err != nil {
+			return err
+		}
 		if err := dst.Truncate(size); err != nil {
 			return err
 		}

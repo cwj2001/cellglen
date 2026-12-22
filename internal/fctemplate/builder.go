@@ -766,8 +766,12 @@ func (m *MeasuredTemplate) publish(ctx context.Context, o BuildOptions) error {
 	if err != nil {
 		return err
 	}
-	if int64(len(b)+1) > m.Manifest.ManifestLimit() {
-		return errors.New("Firecracker template manifest too large")
+	if int64(len(b))+1 > m.Manifest.ManifestLimit() {
+		// Indentation is optional; the publication newline is not.
+		b, err = m.Manifest.canonicalJSON()
+		if err != nil {
+			return err
+		}
 	}
 	f, err := os.CreateTemp(o.Out, ".template-*.json")
 	if err != nil {

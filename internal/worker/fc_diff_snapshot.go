@@ -624,7 +624,10 @@ func (b *fcVerifiedBase) unchanged() error {
 
 func (in *fcImage) verifyTemplateDigest(ctx context.Context, size int64, digest string, chunked bool) error {
 	if chunked {
-		return fctemplate.VerifyArtifactV3(ctx, in.File, size, digest)
+		if err := fctemplate.VerifyArtifactV3(ctx, in.File, size, digest); err != nil {
+			return err
+		}
+		return in.unchanged()
 	}
 	return in.verifySHA256(ctx, size, digest)
 }

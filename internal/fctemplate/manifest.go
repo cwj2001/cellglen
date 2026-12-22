@@ -75,7 +75,30 @@ func (h LifecycleHooksJSON) MarshalJSON() ([]byte, error) {
 	return []byte(h), nil
 }
 
+var errManifestTooLarge = errors.New("Firecracker template manifest too large")
+
 func (m Manifest) Validate() error {
+	_, err := m.canonicalJSON()
+	return err
+}
+
+// The worker publishes the compact identity bytes followed by a newline.
+// Reserve that byte even when the source JSON has no trailing newline.
+func (m Manifest) canonicalJSON() ([]byte, error) {
+	if err := m.validateFields(); err != nil {
+		return nil, err
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b))+1 > m.ManifestLimit() {
+		return nil, errManifestTooLarge
+	}
+	return b, nil
+}
+
+func (m Manifest) validateFields() error {
 	if (m.Schema != Schema && m.Schema != SchemaV3) || m.VCPUs < 1 || m.VCPUs > 32 || m.MemMiB < 128 || m.MemMiB > 1048576 || m.DiskSizeMB < 1 || int64(m.DiskSizeMB) > math.MaxInt64/MiB || m.RootfsBytes != int64(m.DiskSizeMB)*MiB || m.SnapshotMemBytes < 1 || m.SnapshotStateBytes < 1 || m.DrivePath != firecracker.JailDisk {
 		return errors.New("invalid Firecracker template schema or geometry; rebuild template with cellglen template build")
 	}
@@ -98,6 +121,10 @@ func (m Manifest) Validate() error {
 		}
 		return nil
 	}
+	// Reject oversized combined tables before decoding records or marshaling.
+	if len(m.RootfsChunks)+len(m.SnapshotMemChunks)+len(m.SnapshotStateChunks) > MaxManifestBytes {
+		return errManifestTooLarge
+	}
 	for _, a := range m.artifacts() {
 		d := a.v3(m.ChunkSize)
 		root, err := d.root()
@@ -119,10 +146,7 @@ func (m Manifest) ManifestLimit() int64 {
 // Identity hashes one canonical encoding, independent of source JSON formatting.
 // All v3-only fields are omitted from the original v2 encoding.
 func (m Manifest) Identity() (string, error) {
-	if err := m.Validate(); err != nil {
-		return "", err
-	}
-	b, err := json.Marshal(m)
+	b, err := m.canonicalJSON()
 	if err != nil {
 		return "", err
 	}
@@ -152,7 +176,7 @@ func Read(dir string) (Manifest, error) {
 		return m, err
 	}
 	if int64(len(b)) > m.ManifestLimit() {
-		return m, errors.New("Firecracker template manifest too large")
+		return m, errManifestTooLarge
 	}
 	return m, m.Validate()
 }
@@ -194,6 +218,9 @@ func (m Manifest) measure(ctx context.Context, dir string, settle bool) (Measure
 func (m Manifest) measureArtifacts(dir string, measure func(string) (artifactStamp, string, error)) (MeasuredTemplate, error) {
 	if m.Schema == SchemaV3 {
 		m.ChunkSize = ChunkSizeV3
+	} else {
+		m.ChunkSize = 0
+		m.RootfsChunks, m.SnapshotMemChunks, m.SnapshotStateChunks = "", "", ""
 	}
 	result := MeasuredTemplate{Manifest: m}
 	artifacts := result.Manifest.artifacts()
