@@ -65,6 +65,8 @@ func (a *Agent) describe(ctx context.Context, prove bool) response {
 	}
 	info.Heartbeat = h
 	info.HTTPPorts = append([]int(nil), a.cfg.HTTPPorts...)
+	info.DynamicHTTPPorts = a.directPeer != nil
+	info.HTTPPortPolicy = policy.HTTPPortPolicy.clone()
 	if prove {
 		a.mu.Lock()
 		defer a.mu.Unlock()
@@ -397,6 +399,14 @@ func (a *Agent) policyLocked(p *NodePolicy) response {
 		return refused("policy_version_conflict")
 	}
 	next := *p
+	if p.HTTPPortPolicy == nil {
+		next.HTTPPortPolicy = a.policy.HTTPPortPolicy
+	} else {
+		if a.directPeer == nil || p.HTTPPortPolicy.Validate() != nil {
+			return refused("invalid_policy")
+		}
+		next.HTTPPortPolicy = p.HTTPPortPolicy.clone()
+	}
 	if next.TieredDemotion == nil {
 		next.TieredDemotion = a.policy.TieredDemotion
 	}
@@ -424,6 +434,9 @@ func (a *Agent) policyLocked(p *NodePolicy) response {
 		return pending()
 	}
 	a.policy = next
+	if p.HTTPPortPolicy != nil {
+		a.revokeDisallowedPortsLocked()
+	}
 	if replacement != nil {
 		replacement.Start(a.lifeCtx)
 		a.demoter.Store(replacement)

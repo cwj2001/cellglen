@@ -1,0 +1,155 @@
+package datagateway
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptrace"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
+)
+
+// ServeTCPTLSListener owns listener. The owner, not this TLS terminator,
+// authenticates the MAC and grants access to the live execution.
+func (g *Gateway) ServeTCPTLSListener(ctx context.Context, listener net.Listener) error {
+	return g.data.ServeTCPTLSListener(ctx, listener, g.tcpDomain, g.tcpCert)
+}
+
+// ServeTCPTLSListener shares the HTTP upgrade budget and owner routing with
+// the colocated controller as well as the standalone data gateway.
+func (h Handler) ServeTCPTLSListener(ctx context.Context, listener net.Listener, domain string, cert *core.CertReloader) error {
+	defer listener.Close()
+	domain, err := guestproxy.NormalizeSandboxDomain(domain)
+	if err != nil || domain == "" || cert == nil || h.invalid || h.tunnels == nil {
+		return errors.New("invalid TCP TLS listener configuration")
+	}
+	config := &tls.Config{
+		MinVersion: tls.VersionTLS12, GetCertificate: cert.GetCertificate,
+		SessionTicketsDisabled: true,
+		CipherSuites: []uint16{
+			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+			tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256, tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+		},
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	if h.tunnelCtx != nil {
+		stop := context.AfterFunc(h.tunnelCtx, cancel)
+		defer stop()
+	}
+	var clients sync.WaitGroup
+	defer clients.Wait()
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { listener.Close() })
+	defer stop()
+	// Handshakes have their own bound; an unauthenticated slow client must
+	// not hold one of the shared application tunnel permits.
+	handshakes := make(chan struct{}, 128)
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return errors.New("gateway TCP TLS listener stopped")
+		}
+		select {
+		case handshakes <- struct{}{}:
+			clients.Go(func() {
+				defer conn.Close()
+				client, auth, node, err := h.handshakeTCP(ctx, conn, domain, config)
+				<-handshakes
+				if err != nil {
+					return
+				}
+				release, ok := h.tunnels.Acquire()
+				if !ok {
+					return
+				}
+				defer release()
+				serveSignedTCP(ctx, client, auth, node)
+			})
+		default:
+			conn.Close()
+		}
+	}
+}
+
+func (h Handler) handshakeTCP(ctx context.Context, conn net.Conn, domain string, config *tls.Config) (*tls.Conn, guestproxy.TCPSNIAuth, DataTarget, error) {
+	var auth guestproxy.TCPSNIAuth
+	var node DataTarget
+	initial := config.Clone()
+	initial.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		var err error
+		auth, err = guestproxy.ParseTCPSNIHost(hello.ServerName, domain, time.Now())
+		if err != nil {
+			return nil, err
+		}
+		node, err = h.resolve(auth.SandboxID)
+		if err != nil {
+			return nil, err
+		}
+		// PostgreSQL 17 direct negotiation requires the postgresql ALPN.
+		// Raw TLS clients that do not offer it need no ALPN negotiation.
+		if slices.Contains(hello.SupportedProtos, "postgresql") {
+			pg := config.Clone()
+			pg.NextProtos = []string{"postgresql"}
+			return pg, nil
+		}
+		return config, nil
+	}
+	client := tls.Server(conn, initial)
+	handshake, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	err := client.HandshakeContext(handshake)
+	return client, auth, node, err
+}
+
+func serveSignedTCP(parent context.Context, client *tls.Conn, auth guestproxy.TCPSNIAuth, node DataTarget) {
+	ctx, cancel := context.WithCancel(guestproxy.WithTCPSNIAuth(parent, auth))
+	defer cancel()
+	if pinned, ok := node.(interface{ TCPRouteContext() context.Context }); ok {
+		if route := pinned.TCPRouteContext(); route != nil {
+			stop := context.AfterFunc(route, cancel)
+			defer stop()
+		}
+	}
+	// Bound setup, not the lifetime of the upgraded stream. The node's live
+	// lease, revocation signals and the idle timer govern the latter.
+	timer := time.AfterFunc(10*time.Second, cancel)
+	defer timer.Stop()
+	target, transport, err := node.DataTarget(ctx, auth.SandboxID, "", int(auth.Port))
+	if err != nil {
+		return
+	}
+	var peer net.Conn
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { peer = info.Conn }})
+	target.Path += "/"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", guestproxy.TCPTunnelUpgradeProtocol)
+	req.Header.Set(guestproxy.HeaderTCPTunnelVersion, guestproxy.TCPTunnelProtocolVersion)
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		return
+	}
+	timer.Stop()
+	relay, ok := resp.Body.(io.ReadWriteCloser)
+	if !ok || resp.StatusCode != http.StatusSwitchingProtocols || !strings.EqualFold(resp.Header.Get("Upgrade"), guestproxy.TCPTunnelUpgradeProtocol) ||
+		resp.Header.Get(guestproxy.HeaderTCPTunnelVersion) != guestproxy.TCPTunnelProtocolVersion {
+		resp.Body.Close()
+		return
+	}
+	guestproxy.PumpTCPTunnel(ctx, client, relay, peer, 5*time.Minute)
+}

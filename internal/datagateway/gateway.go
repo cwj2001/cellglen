@@ -25,6 +25,10 @@ type Gateway struct {
 	listen        string
 	tls           *tls.Config
 	publicCert    *core.CertReloader
+	tcpListen     string
+	tcpDomain     string
+	tcpCert       *core.CertReloader
+	data          Handler
 	clientCert    *core.CertReloader
 	handler       http.Handler
 	clientConfig  nodeagent.DataClientConfig
@@ -53,6 +57,15 @@ func New(cfg Config) (*Gateway, error) {
 			ClusterID: cfg.ClusterID, GatewayIdentity: cfg.GatewayIdentity, Generation: 1, TLS: cfg.TLS,
 		},
 	}
+	if cfg.TCPTLSListen != "" {
+		g.tcpListen, g.tcpDomain, g.tcpCert = cfg.TCPTLSListen, cfg.TCPDomain, public
+		if cfg.TCPTLS != nil {
+			g.tcpCert, err = core.NewServiceCertReloader(cfg.TCPTLS.CertFile, cfg.TCPTLS.KeyFile, nil)
+			if err != nil {
+				return nil, errors.New("invalid gateway TCP TLS identity")
+			}
+		}
+	}
 	if cfg.NodeRegistry != nil && cfg.NodeRegistry.Enabled {
 		g.staticPins = slices.Clone(cfg.Nodes)
 	}
@@ -65,6 +78,7 @@ func New(cfg Config) (*Gateway, error) {
 		MaxConcurrentTCPTunnels: cfg.MaxConcurrentTCPTunnels,
 	})
 	data.tunnelCtx, g.revokeTunnels = context.WithCancel(context.Background())
+	g.data = data
 	g.handler = observability.TraceparentMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if guestproxy.HasSelection(r) || guestproxy.HasHostSelection(r, data.policy.SandboxDomain) || guestproxy.IsTCPTunnelUpgrade(r) {
 			data.ServeHTTP(w, r)
@@ -95,7 +109,11 @@ func (g *Gateway) WatchTLS(ctx context.Context, interval time.Duration, hup <-ch
 }
 
 func (g *Gateway) reloadTLS() error {
-	return errors.Join(g.publicCert.Reload(), g.clientCert.Reload())
+	var tcpErr error
+	if g.tcpCert != nil && g.tcpCert != g.publicCert {
+		tcpErr = g.tcpCert.Reload()
+	}
+	return errors.Join(g.publicCert.Reload(), g.clientCert.Reload(), tcpErr)
 }
 
 func (g *Gateway) resolve(id string) (DataTarget, error) {
@@ -136,6 +154,26 @@ func (g *Gateway) Serve(ctx context.Context) error {
 func (g *Gateway) ServeListener(ctx context.Context, listener net.Listener) error {
 	defer g.Close()
 	defer listener.Close()
+	if g.tcpListen == "" {
+		return g.serveHTTPS(ctx, listener)
+	}
+	tcp, err := net.Listen("tcp", g.tcpListen)
+	if err != nil {
+		return errors.New("cannot bind gateway TCP TLS listener")
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- g.ServeTCPTLSListener(ctx, tcp)
+		cancel()
+	}()
+	httpsErr := g.serveHTTPS(ctx, listener)
+	cancel()
+	return errors.Join(httpsErr, <-done)
+}
+
+func (g *Gateway) serveHTTPS(ctx context.Context, listener net.Listener) error {
 	server := &http.Server{Handler: g, TLSConfig: g.tls.Clone(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 32 << 10}
 	defer server.Close()
 	done := make(chan error, 1)

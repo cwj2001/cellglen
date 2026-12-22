@@ -27,6 +27,7 @@ type Request struct {
 	PublicApp       bool
 	webSocketOrigin string
 	tcp             *tcpBinding
+	tcpSNI          *TCPSNIAuth
 }
 
 // TargetSelection recovers the authentication mode pinned by the gateway.
@@ -36,7 +37,12 @@ func TargetSelection(ctx context.Context, id, token string, guestPort int) Reque
 	if s, ok := ctx.Value(streamIOKey{}).(*streamIO); ok {
 		selected.tcp = s.tcp
 	}
-	if token == "" {
+	if auth, ok := TCPSNIAuthFromContext(ctx); ok {
+		selected.tcpSNI = &auth
+		if selected.tcp == nil {
+			selected.tcp = &tcpBinding{}
+		}
+	} else if token == "" {
 		if auth, ok := SignedFileAuthFromContext(ctx); ok {
 			selected.SignedFile = &auth
 		} else {
@@ -50,11 +56,25 @@ func TargetSelection(ctx context.Context, id, token string, guestPort int) Reque
 // before either waking or forwarding. Callers must also fence the execution
 // owner and, before forwarding, check readiness and lease validity.
 func (r *Request) CheckAccess(i *core.Instance, publicAppPorts []int) *Error {
+	return r.checkAccess(i, publicAppPorts, false, false)
+}
+
+// CheckDirectAccess replaces only the immutable mapping check with the live
+// node decision. Authentication and sandbox-specific grants still apply.
+func (r *Request) CheckDirectAccess(i *core.Instance, publicAppPorts []int, allowed bool) *Error {
+	return r.checkAccess(i, publicAppPorts, true, allowed && validSandboxHTTPPort(r.GuestPort))
+}
+
+func (r *Request) checkAccess(i *core.Instance, publicAppPorts []int, direct, allowed bool) *Error {
 	if i.ID != r.ID {
 		return invalidCredentials()
 	}
 	var authorized bool
 	switch {
+	case r.tcpSNI != nil:
+		auth := *r.tcpSNI
+		authorized = r.tcp != nil && r.Token == "" && auth.SandboxID == i.ID && int(auth.Port) == r.GuestPort &&
+			VerifyTCPSNI(i.AccessToken, auth, time.Now()) == nil
 	case r.Token != "":
 		authorized = MatchToken(i.AccessToken, r.Token)
 		if !authorized && r.tcp == nil && validSandboxHTTPPort(r.GuestPort) && strings.HasPrefix(r.Token, "v2_") {
@@ -65,17 +85,20 @@ func (r *Request) CheckAccess(i *core.Instance, publicAppPorts []int) *Error {
 	case r.PublicApp && validSandboxHTTPPort(r.GuestPort):
 		_, authorized = slices.BinarySearch(publicAppPorts, r.GuestPort)
 	}
-	if !authorized || r.tcp != nil && r.Token == "" {
+	if !authorized || r.tcp != nil && r.Token == "" && r.tcpSNI == nil {
 		return invalidCredentials()
 	}
-	if !i.HasGuestPort(r.GuestPort) {
+	if !direct {
+		allowed = i.HasGuestPort(r.GuestPort)
+	}
+	if !allowed {
 		return &Error{http.StatusForbidden, "sandbox port is not exposed"}
 	}
 	if r.tcp != nil {
 		// The execution mapping establishes a route, not a TCP grant.
 		return r.tcp.authorize(i, r.GuestPort)
 	}
-	if validSandboxHTTPPort(r.GuestPort) && !allowsSandboxHTTPPort(i, r.GuestPort) {
+	if validSandboxHTTPPort(r.GuestPort) && !allowsSandboxHTTPPort(i, r.GuestPort, direct) {
 		return &Error{http.StatusForbidden, "sandbox port is not exposed"}
 	}
 	return nil
@@ -176,8 +199,17 @@ func InspectWithOptions(r *http.Request, escapedPath string, opts InspectOptions
 		if s, ok := r.Context().Value(streamIOKey{}).(*streamIO); ok && s.tcp != nil {
 			r.Header.Set(HeaderTCPTunnelVersion, TCPTunnelProtocolVersion)
 		}
+		if opts.AllowPublicAppHeader {
+			if problem := pinRelayTCPSNI(r); problem != nil {
+				return Request{}, problem
+			}
+		}
 		v, err := InspectTCPTunnel(r, opts.SandboxDomain)
-		return v.Request(), err
+		selected := v.Request()
+		if auth, ok := TCPSNIAuthFromContext(r.Context()); ok && err == nil {
+			selected.tcpSNI = &auth
+		}
+		return selected, err
 	}
 	v, err := inspectValidated(r, escapedPath, opts, opts.AllowPublicAppHeader)
 	if err == nil && v.req.WebSocket && v.req.webSocketOrigin != "" {
@@ -223,7 +255,7 @@ func InspectWithTargetOptions(r *http.Request, id, token string, guestPort int, 
 		// Only the local transport knows the resolved guest origin. It checks
 		// this address again under the same lock as lease registration.
 		s.tcp.target = r.URL
-		return Request{ID: id, Token: token, GuestPort: guestPort, tcp: s.tcp}, nil
+		return TargetSelection(r.Context(), id, token, guestPort), nil
 	}
 	_, hasToken := r.Header["X-Access-Token"]
 	return inspect(r, Request{ID: id, Token: token, GuestPort: guestPort}, escapedPath, opts, hasToken, false)

@@ -3,6 +3,7 @@ package server
 import (
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/datagateway"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
@@ -32,6 +33,9 @@ type Config struct {
 	PortMax                      int                          `json:"portMax"`
 	HTTPPorts                    []int                        `json:"httpPorts,omitempty"`
 	SandboxDomain                string                       `json:"sandboxDomain,omitempty"`
+	TCPTLSListen                 string                       `json:"tcpTlsListen,omitempty"`
+	TCPDomain                    string                       `json:"tcpDomain,omitempty"`
+	TCPTLS                       *datagateway.PublicTLS       `json:"tcpTls,omitempty"`
 	PublicAppPorts               []int                        `json:"publicAppPorts,omitempty"`
 	AllowedWebSocketOrigins      []string                     `json:"allowedWebSocketOrigins,omitempty"`
 	Worker                       worker.Config                `json:"worker"`

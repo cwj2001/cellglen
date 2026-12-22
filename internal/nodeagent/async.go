@@ -7,12 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
-	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/volumes"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
@@ -61,34 +59,13 @@ func (s *startupQueue) init(c Config) {
 }
 
 func (a *Agent) validAsyncPorts(req CreateRequest) bool {
-	if raw, ok := req.Metadata[guestproxy.HTTPPortsMetadata]; ok {
-		var ports []int
-		if json.Unmarshal([]byte(raw), &ports) != nil || ports == nil {
-			return false
-		}
-		ports, err := guestproxy.NormalizeSandboxHTTPPorts(ports, 0)
-		if err != nil {
-			return false
-		}
-		for _, p := range ports {
-			if _, ok := slices.BinarySearch(a.cfg.HTTPPorts, p); !ok {
-				return false
-			}
-		}
+	apps, ok := requestedAppPorts(req, PlacementMaxHTTPPorts)
+	if !ok {
+		return false
 	}
-	if grant, ok := req.Metadata[guestproxy.TCPPortsMetadata]; ok {
-		id, raw, _ := strings.Cut(grant, ":")
-		var ports []uint16
-		if id != req.ID || json.Unmarshal([]byte(raw), &ports) != nil || len(ports) == 0 {
+	for _, port := range apps {
+		if _, found := slices.BinarySearch(a.cfg.HTTPPorts, port); !found {
 			return false
-		}
-		if _, err := guestproxy.NormalizeTCPPorts(ports); err != nil {
-			return false
-		}
-		for _, p := range ports {
-			if _, ok := slices.BinarySearch(a.cfg.HTTPPorts, int(p)); !ok {
-				return false
-			}
 		}
 	}
 	return true
@@ -239,6 +216,8 @@ func (a *Agent) runAsync(ctx context.Context, job *asyncCreate, start *sandboxSt
 		code = "instance_cancelled"
 	case slotErr != nil:
 		code = "node_capacity"
+	case a.directPeer != nil && !a.queuedPortsAllowedLocked(i):
+		code = "instance_cancelled"
 	case a.egressIntegrityFencedLocked(i.ID) || !a.claimQueuedLocked(job, &q):
 		code = "execution_failed"
 	}
@@ -276,6 +255,15 @@ func (a *Agent) runAsync(ctx context.Context, job *asyncCreate, start *sandboxSt
 	if remove {
 		a.execute(a.lifeCtx, command{Operation: "remove", ID: job.id, Key: "remove:" + job.id, startupCleanup: true})
 	}
+}
+
+func (a *Agent) queuedPortsAllowedLocked(i core.Instance) bool {
+	for _, p := range i.Ports {
+		if p.GuestPort != core.EnvdPort && !a.allowsAppPortLocked(p.GuestPort) {
+			return false
+		}
+	}
+	return true
 }
 
 // Crossing this transaction is the only path from a queued binding to native
