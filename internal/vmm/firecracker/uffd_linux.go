@@ -556,6 +556,12 @@ type uffdCounters struct {
 	copyIoctls, zeroIoctls, prefetchPages, eexistCount, errors atomic.Uint64
 }
 
+// UFFDOptions selects the wire protocol before the listener is published.
+// The zero value accepts only a single userfaultfd.
+type UFFDOptions struct {
+	ExpectSharedMemfd bool
+}
+
 type UFFDHandler struct {
 	path        string
 	prefetch    int
@@ -566,7 +572,8 @@ type UFFDHandler struct {
 	closing     atomic.Bool
 	id          uint64
 	poller      *uffdPoller
-	err         error // published by closing done
+	err         error                   // published by closing done
+	sharedMemfd atomic.Pointer[os.File] // owned until taken or the session ends
 
 	// Only the poller writes these. Its fault lookups need no lock.
 	regionsMu sync.Mutex
@@ -661,6 +668,19 @@ func (h *UFFDHandler) Err() error {
 	default:
 		return nil
 	}
+}
+
+// TakeSharedMemfd transfers the guest RAM file once, after a successful
+// handshake. A caller racing teardown either owns the file or gets nil.
+func (h *UFFDHandler) TakeSharedMemfd() *os.File {
+	select {
+	case <-h.ready:
+		if !h.closing.Load() {
+			return h.sharedMemfd.Swap(nil)
+		}
+	default:
+	}
+	return nil
 }
 
 // Pin the thread group before checking start ticks. A missing or replaced
@@ -879,7 +899,8 @@ type uffdSession struct {
 	socket         os.FileInfo
 	phase          uffdPhase
 	fd             int // listener, then accepted connection, then userfaultfd
-	received       int // SCM_RIGHTS pending a complete mapping
+	received       int // userfaultfd pending a complete mapping
+	options        UFFDOptions
 	deadline       time.Time
 	partial        []byte
 	scratch        []byte
@@ -891,9 +912,14 @@ type uffdSession struct {
 	muted, peerEOF bool
 }
 
-// NewUFFDHandler takes ownership of backing on success. The caller must
-// provide a private parent directory; never replace an existing socket.
+// NewUFFDHandler starts an ordinary single-descriptor Uffd listener.
 func NewUFFDHandler(sockPath string, backing UFFDBacking, opts ...UFFDOption) (*UFFDHandler, error) {
+	return StartUFFDHandler(sockPath, backing, UFFDOptions{}, opts...)
+}
+
+// StartUFFDHandler takes ownership of backing on success. The caller must
+// provide a private parent directory; never replace an existing socket.
+func StartUFFDHandler(sockPath string, backing UFFDBacking, options UFFDOptions, opts ...UFFDOption) (*UFFDHandler, error) {
 	if backing == nil || backing.Size() <= 0 || sockPath == "" || sockPath[0] == '@' || strings.IndexByte(sockPath, 0) >= 0 {
 		return nil, errors.New("invalid UFFD socket path or backing")
 	}
@@ -921,7 +947,7 @@ func NewUFFDHandler(sockPath string, backing UFFDBacking, opts ...UFFDOption) (*
 		}
 		h.pidFD = fd
 	}
-	l := &uffdSession{UFFDHandler: h, backing: backing, fd: -1, received: -1}
+	l := &uffdSession{UFFDHandler: h, backing: backing, options: options, fd: -1, received: -1}
 	if err := l.listen(); err != nil {
 		return nil, errors.Join(err, l.cleanup())
 	}
@@ -962,6 +988,9 @@ func (l *uffdSession) listen() error {
 
 func (l *uffdSession) cleanup() error {
 	var err error
+	if mem := l.sharedMemfd.Swap(nil); mem != nil {
+		err = mem.Close()
+	}
 	for _, fd := range [...]int{l.fd, l.received, l.pidFD} {
 		if fd >= 0 {
 			err = errors.Join(err, unix.Close(fd))
@@ -1230,9 +1259,16 @@ func (l *uffdSession) handle(events uint32, buf []byte) error {
 // Account for every installed descriptor even on truncation or malformed
 // input. MSG_CMSG_CLOEXEC prevents inheritance between recvmsg and validation.
 func (l *uffdSession) receiveRights(oob []byte) error {
+	if len(oob) == 0 && l.received >= 0 {
+		return nil // continuation of a fragmented mapping, not another handoff
+	}
 	messages, err := unix.ParseSocketControlMessage(oob)
 	if err != nil {
 		return err
+	}
+	want := 1
+	if l.options.ExpectSharedMemfd {
+		want = 2
 	}
 	for _, msg := range messages {
 		fds, e := unix.ParseUnixRights(&msg)
@@ -1240,24 +1276,31 @@ func (l *uffdSession) receiveRights(oob []byte) error {
 			err = e
 			continue
 		}
-		for _, fd := range fds {
-			if l.received >= 0 {
+		if len(messages) != 1 || len(fds) != want || l.received >= 0 {
+			for _, fd := range fds {
 				unix.Close(fd)
-				err = errors.New("multiple UFFD descriptors")
-			} else {
-				l.received = fd
 			}
+			err = fmt.Errorf("UFFD handshake requires exactly %d descriptors in one handoff", want)
+			continue
+		}
+		// Firecracker sends [uffd] or [uffd, memfd]. Session cleanup owns
+		// both from here, including on validation and mapping errors.
+		l.received = fds[0]
+		if l.options.ExpectSharedMemfd {
+			mem := os.NewFile(uintptr(fds[1]), "firecracker-guest-ram")
+			l.sharedMemfd.Store(mem)
+			err = ValidateSharedMemfd(mem, l.backing.Size())
 		}
 	}
-	if l.received < 0 {
+	if err == nil && l.received < 0 {
 		return errors.New("missing UFFD descriptor")
 	}
 	return err
 }
 
 func (l *uffdSession) receiveMappings(buf []byte) error {
-	var oob [32]byte
-	n, oobn, flags, _, err := unix.Recvmsg(l.fd, buf[len(l.partial):], oob[:], unix.MSG_CMSG_CLOEXEC)
+	oob := make([]byte, unix.CmsgSpace(4*4))
+	n, oobn, flags, _, err := unix.Recvmsg(l.fd, buf[len(l.partial):], oob, unix.MSG_CMSG_CLOEXEC)
 	if err == unix.EAGAIN || err == unix.EINTR {
 		return nil
 	}

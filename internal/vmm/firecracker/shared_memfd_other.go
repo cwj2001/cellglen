@@ -3,6 +3,7 @@
 package firecracker
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -10,6 +11,10 @@ import (
 )
 
 const SharedMemfdEnv = "CELLGLEN_FC_SHARED_MEMFD"
+
+func ProbeFirecrackerVersion(context.Context, string) (string, error) {
+	return "", errors.ErrUnsupported
+}
 
 func ResolveSharedMemfd(raw string, _ func() (string, error)) (bool, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {

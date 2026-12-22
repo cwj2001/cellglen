@@ -15,6 +15,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"golang.org/x/sys/unix"
 )
 
 type sharedMemfdDriver struct {
@@ -41,6 +42,108 @@ func (d *sharedMemfdDriver) CreateSharedMemfdSnapshot(_ context.Context, _, dir 
 		bitmap[page/8] |= 1 << (page % 8)
 	}
 	return bitmap, os.WriteFile(filepath.Join(dir, "snapshot.state"), []byte("captured state"), 0600)
+}
+
+// The simulated VMM retains its original memfd so writes after the handshake
+// are visible to the worker only through the received SCM_RIGHTS duplicate.
+type sharedMemfdRestoreDriver struct {
+	*sharedMemfdDriver
+	fcUFFDRunKiller
+	t        *testing.T
+	f        *Firecracker
+	mem      *os.File
+	restores int
+}
+
+func (d *sharedMemfdRestoreDriver) RestoreWithUFFD(ctx context.Context, id string, s fcSnapshot, disk string, n fcNetwork, p RuntimeCPUPlacement, sock string) (fcRun, error) {
+	d.restores++
+	run, err := d.Restore(ctx, id, s, disk, n, p)
+	if err != nil {
+		return run, err
+	}
+	h := d.f.uffdHandler(id)
+	if h == nil || sock != h.SocketPath() {
+		d.t.Fatal("restore did not supply the worker's UFFD listener")
+	}
+	size := int64(len(d.ram))
+	var extra []int
+	if s.SharedMemfd {
+		d.mem, err = firecracker.CreateSealedMemfd("live-guest", size)
+		fcMust(d.t, err)
+		d.t.Cleanup(func() { d.mem.Close() })
+		extra = []int{int(d.mem.Fd())}
+	}
+	peer := fcUFFDPair(d.t, h, size, extra...)
+	d.t.Cleanup(func() { unix.Close(peer) })
+	return run, nil
+}
+
+func TestFCSharedMemfdRestoreAndHibernate(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, version    string
+		shared, stream, reject bool
+	}{
+		{"auto-diff", "auto", "v1.19.0", true, false, false},
+		{"on-diff", "on", "v1.19.0", true, false, false},
+		{"stream", "on", "v1.19.0", true, true, false},
+		{"legacy", "auto", "v1.17.0", false, false, false},
+		{"legacy-required", "on", "v1.17.0", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(firecracker.MemBackendEnv, "file")
+			t.Setenv(firecracker.SharedMemfdEnv, tc.mode)
+			f, cycle, i := fcCycleFixture(t)
+			ctx := t.Context()
+			fcMust(t, f.Remove(ctx, i))
+			pager := fcUseUFFDTestDriver(t, f)
+			d := &sharedMemfdRestoreDriver{
+				sharedMemfdDriver: &sharedMemfdDriver{fcCycleDriver: cycle, version: tc.version},
+				fcUFFDRunKiller:   pager, t: t, f: f,
+			}
+			f.driver = d
+			if !tc.stream {
+				// The v1.19 driver has no state-only capture operation.
+				f.driver = struct {
+					fcDriver
+					fcVersionDriver
+					fcUFFDRestoreDriver
+				}{d, d, d}
+			}
+			_, err := f.Provision(ctx, i, core.Storage{})
+			if tc.reject {
+				if err == nil || !strings.Contains(err.Error(), "1.19.0") || d.restores != 0 || f.uffdHandler(i.ID) != nil || f.HasLiveSharedMemfd(i.ID) {
+					t.Fatalf("old VMM was not rejected before dispatch: restores=%d err=%v", d.restores, err)
+				}
+				return
+			}
+			fcMust(t, err)
+			if d.restores != 1 || d.input.SharedMemfd != tc.shared || f.HasLiveSharedMemfd(i.ID) != tc.shared {
+				t.Fatalf("restores=%d snapshot=%+v live=%t", d.restores, d.input, f.HasLiveSharedMemfd(i.ID))
+			}
+			d.setPage(4, 0x76)
+			if d.mem != nil {
+				_, err = d.mem.WriteAt(d.ram, 0)
+				fcMust(t, err)
+				fcMust(t, d.mem.Close())
+			}
+			snap, _ := fcHibernate(t, f, i, "handoff")
+			if tc.stream {
+				if d.calls != 1 || d.lastType != "" {
+					t.Fatalf("streaming capture: bitmap calls=%d staged=%q", d.calls, d.lastType)
+				}
+			} else if d.calls != 0 || d.lastType != "Diff" {
+				t.Fatalf("expected normal Diff: bitmap calls=%d staged=%q", d.calls, d.lastType)
+			}
+			if f.HasLiveSharedMemfd(i.ID) || f.uffdHandler(i.ID) != nil || len(pager.fenced) != 0 {
+				t.Fatal("normal VM stop retained memory or fenced the run")
+			}
+			dir := filepath.Join(f.Config().Home, "snapshots", snap.ID)
+			m, err := readFCHibernation(dir)
+			fcMust(t, err)
+			backing := fcOpenTestChunks(t, filepath.Join(f.template, "snapshot.mem"), filepath.Join(dir, m.MemPayload.File), m.MemPayload, m.MemLogicalBytes)
+			fcCheckChunkBatches(t, backing, d.ram)
+		})
+	}
 }
 
 func TestFCSharedMemfdDiffMatchesStagedCapture(t *testing.T) {
@@ -141,7 +244,7 @@ func TestFCSharedMemfdCaptureGate(t *testing.T) {
 		{"auto", "v1.19.0", "shared", false, false},
 		{"on", "v1.19.0", "failed", false, false},
 		{"auto", "v1.19.0", "Diff", true, false},
-		{"on", "v1.19.0", "unsupported-driver", true, false},
+		{"on", "v1.19.0", "Diff", true, false},
 		{"auto", "v1.19.0", "Diff", false, true},
 	} {
 		t.Run(tc.mode+"/"+tc.version+"/"+tc.want, func(t *testing.T) {
@@ -178,11 +281,6 @@ func TestFCSharedMemfdCaptureGate(t *testing.T) {
 			case "unsupported":
 				if err == nil || !strings.Contains(err.Error(), "1.19.0") || d.calls != 0 || hasMem {
 					t.Fatalf("unsupported capture dispatched: %v", err)
-				}
-			case "unsupported-driver":
-				if !errors.Is(err, errors.ErrUnsupported) || !strings.Contains(err.Error(), "driver") ||
-					!strings.Contains(err.Error(), "SharedMemfd") || d.calls != 0 || hasMem || d.lastType != "" {
-					t.Fatalf("missing capture support: err=%v, shared=%d, staged=%q", err, d.calls, d.lastType)
 				}
 			case "failed":
 				if !errors.Is(err, d.fail) || d.calls != 1 || hasMem || d.lastType != "" {
