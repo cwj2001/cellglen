@@ -1,0 +1,355 @@
+// Copyright 2026 CellGlen contributors.
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build linux
+
+package envd
+
+import (
+	"encoding/binary"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/sharedfs"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"golang.org/x/sys/unix"
+)
+
+// Two independent pipes: kernel <-> real FUSE loop, and guest <-> real
+// CSFS server. No privileges, devices, external daemons or network required.
+type fuseKernel struct {
+	t        *testing.T
+	conn     net.Conn
+	server   *sharedfs.Server
+	root     string
+	unique   uint64
+	response []byte
+}
+
+func newFuseKernel(t *testing.T, ro bool) *fuseKernel {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.WriteFile(root+"/seed", []byte("ok"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	manager, err := sharedfs.NewManager(sharedfs.Config{Enabled: true, Exports: []sharedfs.ExportConfig{{Name: "data", HostPath: root, MaxBytes: 8, MaxInodes: 4, ReadOnly: ro}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { manager.Close() })
+	s, err := manager.NewServer("vm", []firecracker.SharedDirMountSpec{{Name: "data", GuestPath: "/mnt/data"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, guest := net.Pipe()
+	go s.ServeConn(host)
+	client := sharedfs.NewClient(guest)
+	effective, err := client.Hello("data")
+	if err != nil || effective != ro {
+		t.Fatalf("Hello: ro=%v err=%v", effective, err)
+	}
+	kernel, dev := net.Pipe()
+	fs := newSharedFuse(client, effective)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer client.Close()
+		defer dev.Close()
+		fs.serve(dev)
+	}()
+	t.Cleanup(func() { kernel.Close(); client.Close(); <-done })
+	return &fuseKernel{t: t, conn: kernel, server: s, root: root, response: make([]byte, 16+sharedfs.MaxIOSize)}
+}
+
+func (k *fuseKernel) call(op uint32, node uint64, body []byte, want syscall.Errno) []byte {
+	k.t.Helper()
+	k.unique++
+	b := make([]byte, 40+len(body))
+	binary.NativeEndian.PutUint32(b, uint32(len(b)))
+	binary.NativeEndian.PutUint32(b[4:], op)
+	binary.NativeEndian.PutUint64(b[8:], k.unique)
+	binary.NativeEndian.PutUint64(b[16:], node)
+	copy(b[40:], body)
+	if err := k.conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		k.t.Fatal(err)
+	}
+	if _, err := k.conn.Write(b); err != nil {
+		k.t.Fatal(err)
+	}
+	if op == 2 || op == 42 {
+		return nil
+	}
+	n, err := k.conn.Read(k.response)
+	if err != nil {
+		k.t.Fatalf("opcode %d: %v", op, err)
+	}
+	out := k.response[:n]
+	if n < 16 || binary.NativeEndian.Uint32(out) != uint32(n) || binary.NativeEndian.Uint64(out[8:]) != k.unique {
+		k.t.Fatalf("bad FUSE reply %x", out)
+	}
+	status := int32(binary.NativeEndian.Uint32(out[4:]))
+	if status != -int32(want) || (status != 0 && n != 16) {
+		k.t.Fatalf("opcode %d node %d: got %d, want %d", op, node, status, -int32(want))
+	}
+	return out[16:]
+}
+
+func (k *fuseKernel) init() {
+	k.t.Helper()
+	in := make([]byte, 64)
+	binary.NativeEndian.PutUint32(in, 7)
+	binary.NativeEndian.PutUint32(in[4:], 38)
+	binary.NativeEndian.PutUint32(in[8:], 1<<20)
+	binary.NativeEndian.PutUint32(in[12:], 0xffffffff)
+	out := k.call(26, 0, in, 0)
+	if len(out) != 64 || binary.NativeEndian.Uint32(out) != 7 || binary.NativeEndian.Uint32(out[4:]) != 31 || binary.NativeEndian.Uint32(out[20:]) != sharedfs.MaxIOSize || binary.NativeEndian.Uint32(out[12:])&(1<<16) != 0 {
+		k.t.Fatalf("invalid INIT reply %x", out)
+	}
+}
+
+func fuseFH(h uint64, size int) []byte {
+	in := make([]byte, size)
+	binary.NativeEndian.PutUint64(in, h)
+	return in
+}
+
+func fuseIO(h, off uint64, count uint32) []byte {
+	in := fuseFH(h, 40)
+	binary.NativeEndian.PutUint64(in[8:], off)
+	binary.NativeEndian.PutUint32(in[16:], count)
+	return in
+}
+
+func createBody(name string) []byte {
+	in := make([]byte, 16)
+	binary.NativeEndian.PutUint32(in, unix.O_CREAT|unix.O_EXCL|unix.O_RDWR|0x8000)
+	binary.NativeEndian.PutUint32(in[4:], unix.S_IFREG|06755)
+	return append(in, name+"\x00"...)
+}
+
+func TestSharedFSFUSERoundTrip(t *testing.T) {
+	k := newFuseKernel(t, false)
+	k.init()
+	u64 := binary.NativeEndian.Uint64
+	u32 := binary.NativeEndian.Uint32
+	seed := k.call(1, 1, []byte("seed\x00"), 0)
+	if len(seed) != 128 || u64(seed[48:]) != 2 {
+		t.Fatalf("LOOKUP %x", seed)
+	}
+	k.call(1, 1, []byte("missing\x00"), unix.ENOENT)
+	created := k.call(35, 1, createBody("item"), 0)
+	if len(created) != 144 || u32(created[100:])&07000 != 0 || u32(created[136:])&1 == 0 {
+		t.Fatalf("CREATE %x", created)
+	}
+	node, h := u64(created), u64(created[128:])
+	if node <= 1 || h == 0 {
+		t.Fatal("invalid inode or file handle")
+	}
+	written := k.call(16, node, append(fuseIO(h, 0, 6), "abcdef"...), 0)
+	if len(written) != 8 || u32(written) != 6 {
+		t.Fatalf("WRITE %x", written)
+	}
+	k.call(16, node, append(fuseIO(h, 6, 1), 'X'), unix.ENOSPC)
+	if data := k.call(15, node, fuseIO(h, 1, 10), 0); string(data) != "bcdef" {
+		t.Fatalf("READ %q", data)
+	}
+	k.call(25, node, fuseFH(h, 24), 0)
+	k.call(20, node, fuseFH(h, 16), 0)
+	dir := u64(k.call(27, 1, make([]byte, 8), 0))
+	seen := make(map[string]bool)
+	var cookie uint64
+	for range 8 {
+		page := k.call(28, 1, fuseIO(dir, cookie, 32), 0)
+		if len(page) == 0 {
+			break
+		}
+		if len(page) != 32 || u32(page[16:]) > 8 {
+			t.Fatalf("READDIR frame %x", page)
+		}
+		name := string(page[24 : 24+u32(page[16:])])
+		if seen[name] {
+			t.Fatalf("repeated %q", name)
+		}
+		seen[name] = true
+		cookie = u64(page[8:])
+	}
+	if !seen["seed"] || !seen["item"] {
+		t.Fatalf("READDIR: %v", seen)
+	}
+	k.call(29, 1, fuseFH(dir, 24), 0)
+	set := make([]byte, 88)
+	binary.NativeEndian.PutUint32(set, 1|8|32|64)
+	binary.NativeEndian.PutUint64(set[8:], h)
+	binary.NativeEndian.PutUint64(set[16:], 7)
+	binary.NativeEndian.PutUint64(set[40:], 123)
+	binary.NativeEndian.PutUint32(set[60:], 456)
+	binary.NativeEndian.PutUint32(set[68:], 07700)
+	k.call(4, node, set, unix.ENOSPC)
+	binary.NativeEndian.PutUint64(set[16:], 3)
+	attr := k.call(4, node, set, 0)
+	if len(attr) != 104 || u64(attr[24:]) != 3 || u64(attr[48:]) != 123 || u32(attr[68:]) != 456 || u32(attr[76:])&07777 != 0700 {
+		t.Fatalf("SETATTR: %x", attr)
+	}
+	k.call(12, 1, append(fuseFH(1, 8), "item\x00renamed\x00"...), 0)
+	k.call(1, 1, []byte("item\x00"), unix.ENOENT)
+	if got := u64(k.call(1, 1, []byte("renamed\x00"), 0)); got != node {
+		t.Fatalf("renamed node changed: %d", got)
+	}
+	if got := u64(k.call(3, node, make([]byte, 16), 0)[24:]); got != 3 {
+		t.Fatal("GETATTR after rename")
+	}
+	k.call(34, node, make([]byte, 8), 0)
+	k.call(18, node, fuseFH(h, 24), 0)
+	h = u64(k.call(14, node, make([]byte, 8), 0))
+	k.call(10, 1, []byte("renamed\x00"), 0)
+	k.call(3, node, make([]byte, 16), unix.ESTALE)
+	if data := k.call(15, node, fuseIO(h, 0, 8), 0); string(data) != "abc" {
+		t.Fatal("unlinked open handle lost")
+	}
+	k.call(18, node, fuseFH(h, 24), 0)
+	st := k.call(17, 1, nil, 0)
+	if len(st) != 80 || u64(st[24:]) != 4 || u64(st[32:]) != 3 || u32(st[40:]) != 4096 {
+		t.Fatalf("STATFS %x", st)
+	}
+	if _, err := os.Stat(k.root + "/renamed"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("host unlink: %v", err)
+	}
+	k.call(38, 0, nil, 0)
+}
+
+func TestSharedFSFUSEDirectoryRenameAndForget(t *testing.T) {
+	k := newFuseKernel(t, false)
+	k.init()
+	u64 := binary.NativeEndian.Uint64
+	mkdir := fuseFH(0755, 8)
+	dir := u64(k.call(9, 1, append(mkdir, "dir\x00"...), 0))
+	created := k.call(35, dir, createBody("child"), 0)
+	child, h := u64(created), u64(created[128:])
+	if u64(k.call(1, dir, []byte("child\x00"), 0)) != child {
+		t.Fatal("lookup changed inode")
+	}
+	k.call(2, child, fuseFH(1, 8), 0)
+	k.call(18, child, fuseFH(h, 24), 0)
+	k.call(3, child, make([]byte, 16), 0)
+	rename := fuseFH(1, 16)
+	binary.NativeEndian.PutUint32(rename[8:], unix.RENAME_NOREPLACE)
+	k.call(45, 1, append(rename, "dir\x00seed\x00"...), unix.EEXIST)
+	k.call(45, 1, append(rename, "dir\x00new\x00"...), 0)
+	k.call(3, child, make([]byte, 16), 0)
+	_, err := os.Stat(k.root + "/new/child")
+	if err != nil {
+		t.Fatal(err)
+	}
+	k.call(10, dir, []byte("child\x00"), 0)
+	k.call(11, 1, []byte("new\x00"), 0)
+	batch := make([]byte, 40)
+	binary.NativeEndian.PutUint32(batch, 2)
+	binary.NativeEndian.PutUint64(batch[8:], dir)
+	binary.NativeEndian.PutUint64(batch[16:], 1)
+	binary.NativeEndian.PutUint64(batch[24:], child)
+	binary.NativeEndian.PutUint64(batch[32:], 1)
+	k.call(42, 0, batch, 0)
+	k.call(3, child, make([]byte, 16), unix.ESTALE)
+	seed := u64(k.call(1, 1, []byte("seed\x00"), 0))
+	k.call(2, seed, fuseFH(1, 8), 0)
+	k.call(3, seed, make([]byte, 16), unix.ESTALE)
+	if seed == u64(k.call(1, 1, []byte("seed\x00"), 0)) {
+		t.Fatal("reused forgotten node ID")
+	}
+}
+
+func TestSharedFSFUSEProtocolAndReadOnly(t *testing.T) {
+	k := newFuseKernel(t, true)
+	k.call(1, 1, []byte("seed\x00"), unix.EPROTO)
+	k.call(26, 0, []byte{7}, unix.EPROTO)
+	if got := k.call(26, 0, fuseFH(8, 8), 0); len(got) != 8 || binary.NativeEndian.Uint32(got) != 7 {
+		t.Fatalf("major negotiation %x", got)
+	}
+	k.init()
+	k.call(26, 0, make([]byte, 16), unix.EPROTO)
+	for _, op := range []uint32{6, 8, 13, 22, 999} {
+		k.call(op, 1, nil, unix.ENOSYS)
+	}
+	for _, name := range []string{"", "..\x00", "a/b\x00", "a\x00b\x00", "missing-nul"} {
+		k.call(1, 1, []byte(name), unix.EINVAL)
+	}
+	node := binary.NativeEndian.Uint64(k.call(1, 1, []byte("seed\x00"), 0))
+	k.call(35, 1, createBody("file"), unix.EROFS)
+	k.call(4, node, make([]byte, 88), unix.EROFS)
+	k.call(10, 1, []byte("seed\x00"), unix.EROFS)
+	k.call(14, node, fuseFH(unix.O_WRONLY, 8), unix.EROFS)
+	k.call(34, node, fuseFH(unix.W_OK, 8), unix.EROFS)
+	h := binary.NativeEndian.Uint64(k.call(14, node, make([]byte, 8), 0))
+	k.call(16, node, append(fuseIO(h, 0, 1), 'x'), unix.EROFS)
+	k.call(15, node, fuseIO(h, 0, sharedfs.MaxIOSize+1), unix.EINVAL)
+	k.call(15, node, fuseFH(h, 8), unix.EINVAL)
+	if data := k.call(15, node, fuseIO(h, 0, 2), 0); string(data) != "ok" {
+		t.Fatal("read-only contents changed")
+	}
+	if err := k.server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	k.call(15, node, fuseIO(h, 0, 2), unix.EIO)
+	k.call(1, 1, []byte("seed\x00"), unix.EIO)
+}
+
+func TestSharedFSBootstrapGuards(t *testing.T) {
+	s, handler, user := newTestServer(t)
+	post := func(method, token, name, body string, want int) {
+		t.Helper()
+		r := httptest.NewRequest(method, "/bootstrap/sharedfs-v1", strings.NewReader(body))
+		r.Header.Set(accessTokenHeader, token)
+		if name != "" {
+			r.SetBasicAuth(name, "")
+		}
+		w := httptest.NewRecorder()
+		s.HandleBootstrapSharedFS(w, r)
+		if w.Code != want {
+			t.Fatalf("bootstrap: got %d, want %d", w.Code, want)
+		}
+	}
+	const valid = `{"mounts":[{"name":"data","guestPath":"/mnt/data"}]}`
+	post(http.MethodPost, testTokenA, "root", valid, 401)
+	initTestServer(t, handler, testTokenA, user, t.TempDir(), nil)
+	post(http.MethodGet, testTokenA, "root", valid, 405)
+	post(http.MethodPost, testTokenB, "root", valid, 401)
+	post(http.MethodPost, testTokenA, "", valid, 401)
+	post(http.MethodPost, testTokenA, "user", valid, 401)
+	for _, body := range []string{"null", "{}", valid + valid, `{"mounts":[]}`, `{"mounts":[{"hostPath":"/var","name":"x","guestPath":"/mnt"}]}`, `{"mounts":[{"name":"x","guestPath":"/etc/x"}]}`} {
+		post(http.MethodPost, testTokenA, "root", body, 400)
+	}
+	post(http.MethodPost, testTokenA, "root", strings.Repeat("x", 256<<10+1), 413)
+	post(http.MethodPost, testTokenA, "root", valid, 409) // not Firecracker
+	if err := s.ShutdownSharedFS(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSharedFSMountpointNoSymlinks(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	if err := os.Symlink(outside, root+"/alias"); err != nil {
+		t.Fatal(err)
+	}
+	if fd, err := sharedMountpoint(root + "/alias/hidden"); err == nil {
+		unix.Close(fd)
+		t.Fatal("followed mountpoint symlink")
+	}
+	if _, err := os.Stat(outside + "/hidden"); !os.IsNotExist(err) {
+		t.Fatal("wrote outside mountpoint")
+	}
+	fd, err := sharedMountpoint(root + "/a/b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	if st, err := os.Stat(root + "/a/b"); err != nil || !st.IsDir() {
+		t.Fatalf("mountpoint: %v", err)
+	}
+}
