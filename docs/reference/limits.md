@@ -2,7 +2,9 @@
 
 CellGlen targets Linux `x86_64` execution nodes with `/dev/kvm`. See [SDK compatibility](compatibility.md) for E2B method coverage, [benchmarks and sizing](../operations/benchmarks.md) for measured workloads, and the [roadmap](https://github.com/cwj2001/cellglen/blob/main/ROADMAP.md) for planned features.
 
-## What's in v0.6.1
+## What's in v0.7.0
+
+This release adds [live workspace volumes](api.md#live-workspace-volumes), [opt-in shared directories](api.md#create-request), [live direct-peer port policy](api.md#internal-operator-and-transport-routes), and [native TLS TCP endpoints](api.md#native-tls-endpoints). See the [live KVM results](../operations/benchmarks.md#v070-live-kvm) for what was exercised on Firecracker `v1.17.0`.
 
 | Area | Capability |
 | --- | --- |
@@ -25,11 +27,11 @@ CellGlen targets Linux `x86_64` execution nodes with `/dev/kvm`. See [SDK compat
 - **Host reboots (`runtimeCPU`):** Default provisioning (`cellglen init` and `cellglen cluster node-bundle`) enables `runtimeCPU`. Only fully drained nodes (`0` active reservations/runs) can reopen their CPU ledger across boots. Publish checkpoints before planned reboots (see [restore limits](../operations/backup-and-recovery.md#restore-node-metadata)).
 - **Filesystems:** Disk quota enrollment (`nodeResources.disk`) supports XFS, ext4, and tmpfs, not btrfs. Reflink support speeds up template copies independently of disk quotas.
 - **Storage:** [Live volume attachment](api.md#live-workspace-volumes) requires a free template drive slot. Step capture and rewind are refused (`409`) while writable volumes are attached. Shared directories require a named export on the execution node.
-- **Shared directories:** Restoring captured RAM requires the same grants and the original vsock slot to be available. A new sandbox must request its own grants; it does not inherit access from the snapshot. Reopen shared-file handles after suspension or rewind.
+- **Shared directories:** A same-sandbox wake can move to a different host slot and reconnect using its retained grants. A new sandbox must request its own grants; it does not inherit access from a capture. Reopen shared-file handles after suspension or rewind.
 - **Burst admission:** With no explicit `startupOverflow` policy, the startup buffer holds up to eight waves (`min(10,000, 8 * MaxConcurrentStarts)`) with a `2 s` target sojourn and `6 s` maximum wait before native startup. Explicit queue policies keep their configured behavior. Cross-node spillover allows at most two total attempts and only after a confirmed transient `NotAccepted` node refusal; it does not replay requests on transport errors or timeouts. Capacity `503`s include `Retry-After: 1`.
 - **Application ports and guest operations:** Requested `httpPorts` must fit the operator-defined node ceiling; they cannot be supplied through reserved `cellglen.httpPorts` metadata. The reconnectable PTY retains up to `256 KiB` per shell; bounded exec captures up to `4 MiB` per output stream. Tar extraction accepts only regular files and directories and bounds archive size, entry count, and path depth. Each snapshot/restore hook runs direct argv (no implicit shell), with a default `10 s` and maximum `60 s` timeout.
 - **Failover and fleet operations:** Dead-node relocation is opt-in (`NodeFailoverController`), requires published checkpoints, and is guarded by the `>= 55%` partition circuit breaker. Active drain must leave at least one healthy node; without S3, draining locally paused or hibernated sandboxes terminates them. Mixed-version rolling upgrades remain unsupported (see [rolling upgrades](#rolling-upgrades-and-strict-json)).
-- **Shared guest memory:** The opt-in `SharedMemfd` restore path requires Firecracker `v1.19.0` or later. See [Firecracker runtime settings](configuration.md#firecracker-runtime-environment).
+- **Shared guest memory:** The opt-in `SharedMemfd` restore path requires Firecracker `v1.19.0` or later and safe host THP settings. The live `v0.7.0` run verified fallback on `v1.17.0`; live `v1.19.x` upgrade qualification is still planned. See [Firecracker runtime settings](configuration.md#firecracker-runtime-environment).
 - **Protocol limits:** Raw TCP requires an authenticated tunnel or a [signed TLS endpoint](api.md#native-tls-endpoints) on ports opted in with `tcpPorts` at create time (never `49983`). HTTP `CONNECT` tunneling is not supported.
 - **Application layer:** Multi-tenant accounts, scoped tenant API keys, quotas, billing, tenant IAM, and workflow orchestration are outside CellGlen's scope; calling platforms build them on CellGlen's metering and audit events.
 

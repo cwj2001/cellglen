@@ -1,8 +1,30 @@
 # Benchmarks and capacity sizing
 
-This page records the **`v0.6.1`** live KVM feature checks, single-node release comparison, and two-node synchronous and asynchronous bursts, followed by **`v0.6.0`** and earlier results, including the `v0.1.0` bare-metal, HA, and soak baselines. MiB totals and per-VM means are independently rounded, and percentiles are shown as recorded. Benchmark on your own hardware to size production workloads.
+This page records **`v0.7.0`** live KVM feature checks and single-node burst results, followed by earlier release comparisons and the `v0.1.0` bare-metal, HA, and soak baselines. MiB totals and per-VM means are independently rounded; percentiles are shown as recorded. Benchmark on your own hardware to size production workloads.
 
 Benchmark harnesses live in [`validation/benchmarks/`](https://github.com/cwj2001/cellglen/blob/main/validation/benchmarks/README.md) — **destructive tests intended only for dedicated, disposable test deployments.**
+
+<a id="v070-live-kvm"></a>
+
+## v0.7.0 live KVM verification and single-node burst
+
+**22/22 feature checks passed** on `Node-HighMem` (32 vCPU / 62.5 GiB) with Firecracker `v1.17.0`, guest kernel `vmlinux-6.18.56`, native `vmm-jailer`, and resident `vmm-helper daemon`.
+
+| Track | Live result |
+| --- | --- |
+| W1 — Workspace volumes | Read-write attach **315.6 ms**, detach **337.4 ms**, Firecracker PID unchanged. Read-only writes failed with `Read-only file system`; cross-sandbox re-attach preserved data. A sparse-slot read-only volume survived hibernate (`204`) and resume (`200`). |
+| W2 — Shared directories | Air-gapped `base-vsock` (`NO_NIC`, no `eth0`) and networked `base-v050` shared read-only `datasets` and read-write `collab` over vsock. Symlink escape attempts failed; `tar`/`cp`/`mv`/`rm` worked; the 1 MiB byte quota returned `ENOSPC`. Reconnect survived step capture, and a CID-3 guest woke into a different slot with shared access intact. |
+| W3 — Gateway access | Static `[8080]` refused `8123` (`503`) and rejected `49983` (`400`). Live `any_app` policy reconciliation changed authenticated routing on the running sandbox from `403` to `200`; unauthenticated access stayed `401` and ranges including `49983` returned `400`. A signed, single-label SNI route passed `PING` / `+PONG_V070` without a local forwarder, rejected tampered SNI, and closed the open tunnel **51.4 ms** after sandbox delete. |
+| W4 — Shared memory | `CELLGLEN_FC_SHARED_MEMFD=auto` fell back to one-FD `Uffd` on Firecracker `v1.17.0`, preserving diff pause/resume. The two-FD `SharedMemfd` handoff, memory partition validation, explicit `"huge_pages":"None"`, and pre-6.4 host THP guard were covered by race-enabled tests, not a live `v1.19+` run. |
+
+### Single-node create burst (`c=64`)
+
+This is a burst sanity check, not a controlled release-to-release comparison. A dash means the metric was not reported.
+
+| Template | Successful creates | Errors | Creates/s | P50 (ms) | P99 (ms) | `delta_netns` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `base-vsock` | 64/64 | 0 | **52.63** | 889.9 | 1,213.3 | 0 |
+| `base-v050` (`netns`) | 64/64 | 0 | **39.83** | 1,164.4 | 1,603.5 | — |
 
 <a id="v061-live-kvm"></a>
 
@@ -197,6 +219,8 @@ All seven `v0.4.0` tracks passed on Firecracker `v1.17.0` (Go `1.27.2`, stripped
 > [!TIP]
 > **Heterogeneous nested-KVM pools**: Raw Firecracker snapshot load between `2.30 GHz` and `2.20 GHz` nested Intel KVM hosts failed with `Could not set TSC scaling within the snapshot` because the outer hypervisor did not expose `KVM_CAP_TSC_CONTROL`. Part B3 therefore used two TSC-identical hosts. On such hosts, group checkpoint/failover pools by CPU SKU and TSC frequency with `nodeLabels` / `nodeSelector` (see [limits](../reference/limits.md)).
 
+<a id="v031-memory-baseline"></a>
+
 ## v0.3.1 vs. v0.3.0 comparison (nested KVM)
 
 Measured apples-to-apples on a 32 vCPU / 62.5 GiB nested-KVM Linux host (Firecracker `v1.17.0`, template `base` `1 vCPU / 512 MiB RAM / 1,024 MiB rootfs.ext4`, default-deny Netlink `nf_tables` + NFLOG audit, `measured-headroom`, XFS `reflink=1`, resident `vmm-helper daemon`, stripped `20 KiB` C `vmm-jailer`; `strace -f` verified **`0` `nft`, `0` `ip`, `0` `cp`, and `0` Go `vmm-helper jail` forks**):
@@ -217,9 +241,9 @@ Measured apples-to-apples on a 32 vCPU / 62.5 GiB nested-KVM Linux host (Firecra
 | `HotChunkHint` prefetch (`FCSDC1`) | Pager fault service time (`32M` / `128M`) | `34.5 ms` / `30.4 ms` *(cold)* | **`19.6 ms`** / **`17.9 ms`** | **-43.2% / -41.1% fault time** |
 | 64-branch Tree-Fork (`SharedChunkCache`) | Cache hit / Compressed read / `verifyExec` P50 | `0%` / `1,096.6 MiB` / `3,230.3 ms` | **`98.79%`** / **`16.70 MiB`** / **`1,585.0 ms`** | **`65.7×` less disk I/O, `2.04×` P50** |
 | 25-round hibernate-wake stability | First-5 vs last-5 wake / Bundle / FDs | — | `377.6` vs `390.3 ms` / `11.7–13.7 MiB` / `0` leak | **Zero drift, zero bloat, zero leak** |
-| 500-VM idle density (`file` vs `uffd`) | FC PSS (`file` / `uffd`) & boot wall | `10.9` / `30.5 MiB/VM` | **`10.02`** (`50.55 s`) / **`30.59 MiB/VM`** (**`25.29 s`**) | **`2.00×` faster boot on `uffd`**\* |
+| 500-VM idle density (`file` vs `uffd`) | FC PSS (`file` / `uffd`) & boot wall | `10.9` / `30.5 MiB/VM` | **`10.02`** (`50.55 s`) / **`30.59 MiB/VM`** (**`25.29 s`**) | **`2.00×` faster boot on `uffd`** |
 
-*\*Memory trade-off note: `file` mode (`MAP_PRIVATE` on `snapshot.mem`) shares read-only page-cache pages across VMs (`10.02 MiB/VM` FC PSS at 500 VMs), whereas `uffd` (`UFFDIO_COPY`) populates private anonymous pages (`30.59 MiB/VM` FC PSS) while doubling concurrent create speed. Enabling `CELLGLEN_VMM_JAILER_MEMORY_MERGE=1` issues `prctl(PR_SET_MEMORY_MERGE, 1)` inside the C jailer for KSM deduplication on Linux `>= 6.4` kernels and degrades cleanly (`EINVAL` ignored, `0` errors) on older 5.14 kernels.*
+See [memory backend selection](#memory-backend-selection) for how to apply this historical comparison.
 
 ## v0.2.0 vs. v0.1.0 comparison (nested KVM)
 
@@ -349,6 +373,12 @@ Measured on `Node-HighMem` (32 vCPU / 62.5 GiB, `500` live `base` VMs, `maxConcu
 On cloud nested-KVM `node-2` (32 vCPU / 62 GiB), controlled `+1` stepping remained calm through `1,000` VMs (`r=14`, `68%` idle, `38.6 GiB` free), nudged at `1,001` (`r=45`), and triggered a sudden `VMRESUME` slowdown at `1,002` (`r=653`, `us=76%`, `id=1%`, L1 `kvm/exits` flat at `58k–62k/s`). Deleting 10 VMs (`1,009 → 999`) restored `r=8, id=69%`. Adding 50 cgroups (`nr_descendants=1,042`) at `992` VMs and setting `halt_poll_ns=0` had no effect; bare-metal KVM (`hypervisor_flags=0`) scaled linearly to `4,989` active VMs.
 
 </details>
+
+### Memory backend selection
+
+On Rocky Linux 9 / Linux `< 6.4`, prefer `file` for idle density. In the [500-VM `v0.3.1` comparison](#v031-memory-baseline), idle Firecracker PSS was **10.02 MiB/VM** with `file` versus **30.59 MiB/VM** with `uffd`. File-backed restore shares clean template pages, while UFFD faults populate private pages. These figures are workload-specific VMM PSS, not total host memory or new `v0.7.0` measurements.
+
+Choose `uffd` for burst creation, lazy diff-hibernation restore, or S3 range restore. Linux `>= 6.4` exposes KSM `PR_SET_MEMORY_MERGE`; Linux `>= 6.7` preserves the jailer's opt-in across `execve`. Measure again on a KSM-enabled host rather than assuming the older-kernel PSS figures still apply. See [runtime configuration](../reference/configuration.md#firecracker-memory-backend-selection).
 
 ### Guest forwarding limit
 

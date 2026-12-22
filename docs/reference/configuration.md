@@ -231,7 +231,19 @@ Set these variables on the execution process (`node-agent`, or the controller in
 | Variable | Default | Behavior |
 | --- | --- | --- |
 | `CELLGLEN_UFFD_HOTSET` | Enabled when unset | Set to `off` to disable template startup hot sets. Sealed sets hold up to `24 MiB` per template under a `256 MiB` node-wide LRU budget; cold faults still use the file-backed UFFD path. |
-| `CELLGLEN_FC_SHARED_MEMFD` | `off` when unset | On UFFD restores, `auto` requests a live shared RAM descriptor with Firecracker `v1.19.0` or later and otherwise uses the legacy backend. `on` rejects unsupported versions. `off` keeps the legacy backend. |
+| `CELLGLEN_FC_SHARED_MEMFD` | `off` when unset | On UFFD restores, `auto` requests shared RAM only with Firecracker `v1.19.0` or later and a safe host configuration; otherwise it uses legacy UFFD. `on` requires those preconditions. On Linux `< 6.4`, the active `shmem_enabled` THP policy must be `never` or `advise`. The `v0.7.0` live run verified fallback on Firecracker `v1.17.0`, not live `v1.19+` operation. |
+
+### Firecracker memory backend selection
+
+Set `CELLGLEN_FC_MEM_BACKEND` on the execution service:
+
+| Backend | When to choose it |
+| --- | --- |
+| `file` (default) | Prefer for idle density on Rocky Linux 9 / Linux `< 6.4`. It shares clean template pages; the [500-VM baseline](../operations/benchmarks.md#memory-backend-selection) measured **10.02 MiB/VM** idle Firecracker PSS. |
+| `uffd` | Prefer for create bursts, lazy diff-hibernation restore, or S3 range restore. The same baseline measured **30.59 MiB/VM** idle Firecracker PSS. Requires kernel-mode `userfaultfd` for the jailed VMM and a live pager. |
+| `auto` | Selects UFFD when available; falls back to `file` before dispatch if `userfaultfd` is unavailable or denied. Choose an explicit backend when planning around the idle-memory trade-off. |
+
+Linux `>= 6.4` exposes KSM `PR_SET_MEMORY_MERGE`. Set `CELLGLEN_VMM_JAILER_MEMORY_MERGE=1` on `vmm-helper` (the helper service in daemon mode) to opt in when the host has KSM; Linux `>= 6.7` preserves the jailer's setting across `execve`. This is separate from the `SharedMemfd` THP guard and is not a guarantee of lower PSS.
 
 ## Node resource pools: `nodeResources`
 
@@ -356,7 +368,8 @@ Every Firecracker VMM runs jailed by `vmm-helper` (there is no unjailed mode). T
 | `CELLGLEN_VMM_HELPER_SOCKET` | Unset (auto-discover `/run/cellglen/vmm-helper.sock`) | Set on `cellglen` (`local`/`node-agent`). When unset, installed helpers dial `/run/cellglen/vmm-helper.sock` and fall back automatically to `sudo -n vmm-helper` if absent (`ENOENT`/`ECONNREFUSED`). Setting a canonical absolute path requires that socket and **fails closed** if unreachable; setting `off`, `disabled`, `none`, or empty forces legacy `sudo -n`. |
 | `CELLGLEN_VMM_HELPER_WARM_POOL` | `min(32, slots/4)` | Set on `cellglen-vmm-helper.service`. Non-negative integer (clamped to `slots`; `0` disables) controlling the pool of fresh, never-reused blank slot network namespaces. Drained cleanly on policy reload and daemon shutdown. Teardown runs through a 4-worker bounded queue (256 entries) with per-slot `WaitSlot` fencing. |
 | `CELLGLEN_VMM_HELPER_NFT_BACKEND` | `netlink` | Set on `cellglen-vmm-helper.service`. Selects native Netlink `nf_tables` (`netlink`, default when unset) or legacy `nft` CLI subprocesses (`cli`). Invalid values fail closed. |
-| `CELLGLEN_FC_MEM_BACKEND` | `file` | Set on `cellglen` (`local`/`node-agent`). Selects Firecracker snapshot restore memory backend: `file` (default), `uffd` (Linux `userfaultfd` lazy page-in via jailed `/run/uffd.sock` without expanding local diff RAM files; requires kernel-mode `userfaultfd` for the unprivileged VMM and a live worker serving faults), or `auto` (falls back to `file` before dispatch if `userfaultfd` is unavailable or denied). |
+| `CELLGLEN_FC_MEM_BACKEND` | `file` | Set on `cellglen` (`local`/`node-agent`). See [Firecracker memory backend selection](#firecracker-memory-backend-selection). |
+| `CELLGLEN_VMM_JAILER_MEMORY_MERGE` | Off when unset | Set to `1` on `vmm-helper` to opt in to KSM anonymous-memory merging on supported kernels. See [memory backend selection](#firecracker-memory-backend-selection). |
 
 <details>
 <summary>Internal jail isolation, capture adoption, and vmm-helper CLI</summary>

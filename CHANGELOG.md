@@ -8,6 +8,43 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Further release plans are tracked in [ROADMAP.md](ROADMAP.md).
 
+## [0.7.0] - 2026-12-22
+
+CellGlen `v0.7.0` adds live workspace volume changes, opt-in shared directories, and dynamic application routing. The release also wires Firecracker `v1.19+` `SharedMemfd` into UFFD restore and diff capture. E2B creates remain synchronous by default, and this release does not require a Firecracker upgrade.
+
+### Added
+
+- **Live workspace volumes (W1):**
+  - `POST /v2/sandboxes/{id}/volumes/attach`, `GET /v2/sandboxes/{id}/volumes`, and `POST /v2/sandboxes/{id}/volumes/detach` operate on prepared template drive slots without restarting Firecracker. Attach supports read-write and read-only modes; detach preserves data for re-attachment.
+  - Guest block access is set with `BLKROSET` before mounting, including slot reuse and restore. Read-only attaches use `mount -o ro`; the disposable backing stage can still be opened read-write by the VMM. Sparse drive slot identities survive hibernation and resume.
+- **Opt-in `virtio-vsock` shared directories (W2):**
+  - Operators configure named `worker.sharedFS` exports; creates request `sharedDirs` by name and guest path. Pure-Go `/dev/fuse` 7.x mounts use `AF_VSOCK` (host CID `2`, port `49984`), including on guests with no NIC. The proxy confines path resolution to the export with `openat2` and enforces read-only grants and export quotas.
+  - The guest reconnects shared mounts after snapshot capture and before thaw. Guest CID `3` is local to each jail, so a same-sandbox wake can use a different host slot. A new sandbox does not inherit shared-directory grants from a capture.
+- **Dynamic gateway access (W3):**
+  - Controller-role `POST /internal/nodes/{id}/policy` sets a direct-peer node's `HTTPPortPolicy` to an allowlist or `any_app`, or restores the configured list. The node reconciles `nftables` `PublishedTCPRanges` for running sandboxes without restarting them. Explicit sandbox port grants still constrain routing; policy alone never grants unauthenticated access.
+  - `POST /v2/sandboxes/{id}/tcp-endpoint` and `cellglen tcp endpoint` mint short-lived TLS hostnames for opted-in `tcpPorts`. A TLS-first client connects directly using the returned SNI hostname; the listener terminates TLS and forwards plain TCP to the guest without a local forwarder. The stream remains bound to the live sandbox lease.
+- **Firecracker `v1.19+` `SharedMemfd` restore (W4):**
+  - `CELLGLEN_FC_SHARED_MEMFD=off|auto|on` gates the UFFD restore path. A supported VMM passes `[uffd, memfd]` via `SCM_RIGHTS`; CellGlen validates contiguous memory regions, requests `"huge_pages":"None"`, and checks host shmem THP policy before use on Linux `< 6.4`.
+  - Diff capture streams from the live memfd into `FCSDC1` without a raw RAM dump. `auto` falls back to one-descriptor `Uffd` when the preconditions are not met; `on` requires them. The live `v1.19.x` upgrade is not yet qualified.
+
+### Fixed
+
+- **Volume custody and packaging:** Fence forks against live and captured volumes, verify ambiguous guest mounts before rollback, and retain retryable custody when the helper outcome is uncertain. Package and install the native `vmm-jailer` beside `vmm-helper`.
+- **Shared-directory lifecycle:** Preserve guest inode and mount identity, translate Linux file-open flags, and reconnect after a lost capture acknowledgement before thawing the guest.
+- **Gateway policy and revocation:** Refresh routing and placement from live node policy, revalidate explicit grants when queued creates start, and revoke colocated TLS tunnels when the owning sandbox is deleted.
+
+### Performance and live verification
+
+- **Unit and integration:** `go test -race -count=1 ./...` passed **38/38 Go packages** (~8,000+ tests, zero races). `cmd/vmm-jailer/main.c` compiled with `cc -O2 -Wall -Wextra -Werror`. Race tests covered the two-FD handoff, contiguous partition validation, explicit `"huge_pages":"None"`, and pre-6.4 host THP safety.
+- **Single-node live KVM — `22/22` feature checks passed:** `Node-HighMem` (32 vCPU / 62.5 GiB), Firecracker `v1.17.0`, `vmlinux-6.18.56`, native `vmm-jailer`, and resident `vmm-helper daemon`.
+  - **W1:** Read-write attach **`315.6 ms`**, detach **`337.4 ms`**; Firecracker PID unchanged. Read-only writes returned `Read-only file system`; data persisted across re-attach to a different sandbox and sparse-slot read-only hibernate (`204`) and resume (`200`).
+  - **W2:** Air-gapped `base-vsock` (`NO_NIC`, no `eth0`) and networked `base-v050` shared `datasets` (read-only) and `collab` (read-write). The symlink escape was blocked (`Symbolic link loop`), `tar`/`cp`/`mv`/`rm` worked with `O_NOATIME` handling, and the `1 MiB` quota returned `ENOSPC`. Step capture reconnected vsock, and CID-3 wake into a different slot preserved access.
+  - **W3:** Static `[8080]` refused a request for `8123` (`503`); reserved port `49983` was rejected (`400`). After the `any_app` update, authenticated host routing to `8123` went from `403` to `200 OK` on an existing sandbox; unauthenticated requests still returned `401`, and a range including `49983` still returned `400`. The SNI hostname `t<base36>.<tcpDomain>` used a single 62-character label before the suffix. It carried `PING` / `+PONG_V070` directly; tampered SNI was rejected and delete revoked the open tunnel in **`51.4 ms`**.
+  - **W4:** On Firecracker `v1.17.0`, `auto` fell back to one-FD `Uffd`; diff pause and resume remained intact.
+- **Single-node `c=64` burst sanity:** `base-vsock` completed **`64/64`** at **`52.63 creates/s`**, P50 `889.9 ms`, P99 `1,213.3 ms`, `delta_netns=0`. `base-v050` (`netns`) completed **`64/64`** at **`39.83 creates/s`**, P50 `1,164.4 ms`, P99 `1,603.5 ms`. Both recorded zero errors.
+
+See the [live KVM benchmark results](docs/operations/benchmarks.md#v070-live-kvm), [runtime internals](docs/architecture/firecracker-runtime.md), and [project status and limits](docs/reference/limits.md).
+
 ## [0.6.1] - 2026-12-22
 
 CellGlen `v0.6.1` adds durable opt-in asynchronous sandbox creation, optimizes Firecracker UFFD restores, and keeps the existing network namespace during step rewind. Synchronous E2B creation remains the default.
@@ -308,7 +345,8 @@ Initial open-source release of CellGlen: self-hosted, E2B-compatible Firecracker
 - **Documentation & repeatable verification suites**:
   - Full operator and integration documentation under [`docs/`](docs/index.md), benchmark baselines in [`docs/operations/benchmarks.md`](docs/operations/benchmarks.md), repeatable harnesses in [`validation/benchmarks/`](validation/benchmarks/README.md), and the zero-trust demo in [`examples/zero-trust-demo/`](examples/zero-trust-demo/README.md).
 
-[Unreleased]: https://github.com/cwj2001/cellglen/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/cwj2001/cellglen/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/cwj2001/cellglen/releases/tag/v0.7.0
 [0.6.1]: https://github.com/cwj2001/cellglen/releases/tag/v0.6.1
 [0.6.0]: https://github.com/cwj2001/cellglen/releases/tag/v0.6.0
 [0.5.0]: https://github.com/cwj2001/cellglen/releases/tag/v0.5.0

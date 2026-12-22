@@ -18,7 +18,7 @@ export default defineConfig({
     logo: '/mark.svg',
     nav: [
       { text: 'Get started', link: '/getting-started/overview', activeMatch: '/getting-started/' },
-      { text: 'Guides', link: '/guides/commands-and-files', activeMatch: '/guides/|/concepts/' },
+      { text: 'Guides', link: '/guides/commands-and-files', activeMatch: '/guides/|/concepts/|/architecture/' },
       { text: 'Operations', link: '/operations/deployment', activeMatch: '/operations/' },
       { text: 'Reference', link: '/reference/api', activeMatch: '/reference/' }
     ],
@@ -32,6 +32,7 @@ export default defineConfig({
       ] },
       { text: 'Understand CellGlen', items: [
         { text: 'Architecture', link: '/concepts/architecture' },
+        { text: 'Firecracker runtime internals', link: '/architecture/firecracker-runtime' },
         { text: 'Lifecycle and outcomes', link: '/concepts/lifecycle' }
       ] },
       { text: 'Build an integration', items: [
@@ -74,7 +75,7 @@ export default defineConfig({
       pattern: 'https://github.com/cwj2001/cellglen/edit/main/docs/:path',
       text: 'Edit this page on GitHub'
     },
-    footer: { message: 'CellGlen v0.6.0 documentation · Apache-2.0' },
+    footer: { message: 'CellGlen documentation · Apache-2.0' },
     docFooter: { prev: 'Previous', next: 'Next' }
   }
 })
