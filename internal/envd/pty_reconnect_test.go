@@ -190,7 +190,7 @@ func TestPTYSessionSingleReaderAndHandoff(t *testing.T) {
 		if err := <-result; err != io.EOF {
 			t.Fatalf("blocked read after close: %v", err)
 		}
-		if _, err := store.Attach("shell"); err != ErrPTYSessionClosed {
+		if _, err := store.Attach("shell"); err != ErrPTYSessionNotFound {
 			t.Fatalf("attach to closed session: %v", err)
 		}
 	})
@@ -304,12 +304,18 @@ func TestPTYSessionIdleExpiry(t *testing.T) {
 			synctest.Wait()
 			now = now.Add(time.Minute - time.Nanosecond)
 			writeTestPTY(t, shell, "background output")
-			_ = shell.Close()
-			<-session.Done()
+			synctest.Wait()
+			now = now.Add(time.Minute - time.Nanosecond)
 			if store.ExpireIdle(now) != 0 || closed != 0 {
-				t.Fatal("expired before a full timeout since input")
+				t.Fatal("expired detached session still producing output")
 			}
-			if store.ExpireIdle(now.Add(time.Nanosecond)) != 1 || store.Len() != 0 || closed != 1 {
+			if err := session.FinishOutput(); err != nil {
+				t.Fatal(err)
+			}
+			if store.ExpireIdle(now.Add(time.Minute-time.Nanosecond)) != 0 {
+				t.Fatal("expired replay before a full timeout since exit")
+			}
+			if store.ExpireIdle(now.Add(time.Minute)) != 1 || store.Len() != 0 || closed != 1 {
 				t.Fatal("exited session not removed and closed at idle boundary")
 			}
 		})
@@ -344,6 +350,94 @@ func TestPTYSessionIdleExpiry(t *testing.T) {
 			}
 		})
 	})
+}
+
+func TestPTYFinishOutputUnblocksPumpAndRetainsReplay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store, session, shell := newTestPTYSession(t, PTYSessionStoreConfig{MaxSessions: 1})
+		writeTestPTY(t, shell, "detached tail")
+		// Leave the slave open, as a surviving descendant can do after Wait.
+		synctest.Wait()
+		done := make(chan error, 1)
+		go func() { done <- session.FinishOutput() }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("FinishOutput waited for an open slave")
+		}
+		select {
+		case <-session.Done():
+		default:
+			t.Fatal("output pump did not stop")
+		}
+		if _, err := session.Write([]byte("input")); err != ErrPTYSessionClosed {
+			t.Fatalf("input after exit: %v", err)
+		}
+		if err := session.Resize(80, 24); err != ErrPTYSessionClosed {
+			t.Fatalf("resize after exit: %v", err)
+		}
+		a := attachTestPTY(t, store)
+		if got, err := io.ReadAll(a); err != nil || string(got) != "detached tail" {
+			t.Fatalf("exit replay: %q, %v", got, err)
+		}
+		a.Detach()
+		if err := session.FinishOutput(); err != nil {
+			t.Fatal(err)
+		}
+		replay, err := store.AttachFromScrollbackStart("shell")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := io.ReadAll(replay); err != nil || string(got) != "detached tail" {
+			t.Fatalf("full replay: %q, %v", got, err)
+		}
+	})
+}
+
+func TestPTYReplayEvictedInExitOrder(t *testing.T) {
+	store := NewPTYSessionStore(PTYSessionStoreConfig{MaxSessions: 2, MaxExitedReplay: 2})
+	defer store.Close()
+	create := func(id string) *PTYSession {
+		t.Helper()
+		master, slave := net.Pipe()
+		t.Cleanup(func() { slave.Close() })
+		p, err := store.Create(id, master)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestPTY(t, slave, id)
+		return p
+	}
+	a, b := create("a"), create("b")
+	if err := b.FinishOutput(); err != nil {
+		t.Fatal(err)
+	}
+	c := create("c")
+	if err := a.FinishOutput(); err != nil {
+		t.Fatal(err)
+	}
+	live := create("live")
+	if err := c.FinishOutput(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Attach("b"); err != ErrPTYSessionNotFound {
+		t.Fatalf("oldest exit still attachable: %v", err)
+	}
+	for _, id := range []string{"a", "c"} {
+		reader, err := store.Attach(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := io.ReadAll(reader); err != nil || string(got) != id {
+			t.Fatalf("retained replay for %s: %q, %v", id, got, err)
+		}
+	}
+	if got, ok := store.Get("live"); !ok || got != live || store.Len() != 3 {
+		t.Fatal("replay eviction displaced a running session")
+	}
 }
 
 func TestPTYSessionStoreLifecycle(t *testing.T) {

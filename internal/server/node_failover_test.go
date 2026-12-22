@@ -406,6 +406,30 @@ func TestNodeFailoverBoundedConcurrency(t *testing.T) {
 	})
 }
 
+func TestNodeFailoverStorageRefusalIsTerminalForReceipt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFailoverTestCluster(1)
+		sb := &f.sandboxes[0]
+		sb.Metadata["volumes"] = "workspace"
+		c := newTestFailoverController(t, f.config("ctrl"))
+		if err := c.ReconcileOnce(t.Context()); !errors.Is(err, ErrNonRelocatableStorage) {
+			t.Fatalf("volume refusal: %v", err)
+		}
+		time.Sleep(time.Hour)
+		reconcileFailover(t, c)
+		if len(f.restores) != 0 || len(f.updates) != 0 || c.Metrics().Snapshot().RelocationsFailed != 1 {
+			t.Fatalf("unsafe receipt retried: %+v", c.Metrics().Snapshot())
+		}
+		f.requireLeasesFree(t)
+		delete(sb.Metadata, "volumes")
+		sb.PinnedCheckpointID, sb.PinnedManifestSHA256 = "new-head", strings.Repeat("a", 64)
+		reconcileFailover(t, c)
+		if len(f.restores) != 1 || f.restores[0].Sandbox.PinnedCheckpointID != "new-head" {
+			t.Fatal("a new checkpoint inherited the previous refusal")
+		}
+	})
+}
+
 func TestNodeFailoverRetryBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFailoverTestCluster(1)

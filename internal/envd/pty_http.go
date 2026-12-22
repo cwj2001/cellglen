@@ -129,6 +129,10 @@ func (s *Server) createShell(w http.ResponseWriter, r *http.Request) {
 		req:     &StartRequest{Process: req.Process, PTY: &PTY{Size: &req.PTYSize}},
 		procCtx: ctx, procCancel: cancel, shells: s.shells, shellID: id,
 	})
+	if err == ErrPTYSessionLimit {
+		writeJSONError(w, http.StatusTooManyRequests, err.Error())
+		return
+	}
 	if err != nil {
 		writeProcessError(w, err)
 		return
