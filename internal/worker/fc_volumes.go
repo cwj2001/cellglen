@@ -84,9 +84,6 @@ func fcVolumePaths(drives []FCVolumeDrive, maxSlots int) ([]string, error) {
 	paths := make([]string, last+1)
 	next := 0
 	for _, drive := range drives {
-		if drive.ReadOnly {
-			return nil, errors.New("Firecracker template volume slots do not support read-only attachments")
-		}
 		for next < drive.Slot {
 			paths[next] = firecracker.JailVolumePlaceholder(next)
 			next++
@@ -145,10 +142,10 @@ func VolumeDrivesFromContext(ctx context.Context) []FCVolumeDrive {
 }
 
 // SupportsVolumeDrives reports whether the validated template can accept the
-// requested images. PATCH can replace a backing file, not change its write mode.
-func (f *Firecracker) SupportsVolumeDrives(templateID string, count int, readOnly bool) bool {
+// requested images. The guest sets the access mode on each slot before mount.
+func (f *Firecracker) SupportsVolumeDrives(templateID string, count int, _ bool) bool {
 	slots, ok := f.volumeSlots(templateID)
-	return ok && count >= 0 && count <= slots && !readOnly
+	return ok && count >= 0 && count <= slots
 }
 
 func (f *Firecracker) volumeSlots(templateID string) (int, bool) {
@@ -219,15 +216,24 @@ func (f *Firecracker) AttachLiveVolume(ctx context.Context, i core.Instance, dri
 		return fmt.Errorf("attach Firecracker volume drive: %w", err)
 	}
 	err = ctx.Err()
-	if err == nil {
+	attempted := err == nil
+	if attempted {
 		err = f.mountGuestVolumeDrive(ctx, i, drive)
-	}
-	if err == nil {
-		return nil
+		if err == nil {
+			return nil
+		}
 	}
 	mountErr := fmt.Errorf("mount Firecracker volume in guest: %w", err)
 	rollbackCtx, cancel := f.w.operation(context.WithoutCancel(ctx))
 	defer cancel()
+	// Only a completed non-zero exit proves the mount script failed. A lost
+	// response can leave a mounted disk, even after the request was canceled.
+	var exit fcProcessExit
+	if attempted && !errors.As(err, &exit) {
+		if err := f.unmountGuestVolumeDrive(rollbackCtx, i, drive); err != nil {
+			return fmt.Errorf("%w: %w; verify guest unmount: %w", ErrLiveVolumeRollback, mountErr, err)
+		}
+	}
 	if err := driver.DetachVolume(rollbackCtx, i.ID, drive.Slot); err != nil {
 		return fmt.Errorf("%w: %w; restore placeholder: %w", ErrLiveVolumeRollback, mountErr, err)
 	}
@@ -285,8 +291,9 @@ const fcVolumeResumeSetup = `cg_resumed_mounted() {
 
 // Restore updates virtio capacity asynchronously. Once it settles, evict any
 // cached zeros from the template's one-sector placeholder before mounting.
+// BLKROSET persists across backing-file changes, so set it in both directions.
 const fcVolumeMountSetup = fcVolumeToolPath + `cg_prep_vol() {
-    dev=$1 sys=$2 want=$3 retries=250
+    dev=$1 sys=$2 want=$3 mode=$4 retries=250
     while :; do
         if [ -b "$dev" ] && [ -r "$sys" ] && read -r cur < "$sys"; then
             case "$want" in
@@ -301,13 +308,17 @@ const fcVolumeMountSetup = fcVolumeToolPath + `cg_prep_vol() {
         retries=$((retries - 1))
         sleep 0.02 2>/dev/null || sleep 1
     done
-    if command -v blockdev >/dev/null 2>&1; then
-        blockdev --flushbufs "$dev"
-    elif command -v busybox >/dev/null 2>&1 && busybox blockdev --flushbufs "$dev" 2>/dev/null; then
+    if command -v blockdev >/dev/null 2>&1 && blockdev --flushbufs "$dev" && blockdev "$mode" "$dev"; then
         return 0
-    else
-        python3 -c 'import fcntl,os,sys; fd=os.open(sys.argv[1],os.O_RDONLY); fcntl.ioctl(fd,0x1261,0); os.close(fd)' "$dev"
     fi
+    if command -v busybox >/dev/null 2>&1 && busybox blockdev --flushbufs "$dev" 2>/dev/null && busybox blockdev "$mode" "$dev" 2>/dev/null; then
+        return 0
+    fi
+    python3 -c 'import fcntl, os, struct, sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+fcntl.ioctl(fd, 0x1261, 0)
+fcntl.ioctl(fd, 0x125d, struct.pack("i", int(sys.argv[2] == "--setro")))
+os.close(fd)' "$dev" "$mode"
 }
 `
 
@@ -355,7 +366,11 @@ func (f *Firecracker) mountGuestVolumeDrive(ctx context.Context, i core.Instance
 }
 
 func appendFCVolumeMount(script *strings.Builder, drive FCVolumeDrive, dev, mount string) {
-	fmt.Fprintf(script, "    cg_prep_vol %s '/sys/block/%s/size' %d\n", dev, filepath.Base(drive.GuestDev), max(drive.SizeBytes/512, 0))
+	mode := "--setrw"
+	if drive.ReadOnly {
+		mode = "--setro"
+	}
+	fmt.Fprintf(script, "    cg_prep_vol %s '/sys/block/%s/size' %d %s\n", dev, filepath.Base(drive.GuestDev), max(drive.SizeBytes/512, 0), mode)
 	fmt.Fprintf(script, "    mkdir -p -- %s\n    mount", mount)
 	if drive.ReadOnly {
 		script.WriteString(" -o ro")

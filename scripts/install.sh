@@ -25,7 +25,7 @@ Options:
 Security notes:
   - This script never downloads executables or runs sudo silently.
   - Archive checksums AND internal SHA256SUMS are strictly verified before install.
-  - vmm-helper MUST be owned by root:root (mode 0755)
+  - vmm-helper and its sibling vmm-jailer MUST be owned by root:root (mode 0755)
     before running live Firecracker sandboxes.
 USAGE
 }
@@ -211,8 +211,10 @@ print_next_steps() {
   local step=1
   if [[ "$needs_root_helper" == "1" ]]; then
     echo "  ${step}. Install root-executed binaries root-owned (required before running sudo or live VMs):"
-    echo "       sudo install -o root -g root -m 0755 \"${bin_dir}/vmm-helper\" \"${helper_path}\""
-    echo "       sudo install -o root -g root -m 0755 \"${bin_dir}/cellglen\" \"${root_cellglen}\""
+    local bin
+    for bin in "${required_bins[@]}"; do
+      echo "       sudo install -o root -g root -m 0755 \"${bin_dir}/${bin}\" \"/usr/local/bin/${bin}\""
+    done
     step=$((step + 1))
   fi
   echo "  Quick guided bootstrap (use a dedicated non-root service account, e.g. SERVICE_USER=cellglen):"
@@ -373,11 +375,20 @@ required_bins=(
   cellglen
   vmm-helper
 )
+if [[ -e "$source_dir/bin/vmm-jailer" || -L "$source_dir/bin/vmm-jailer" ]]; then
+  required_bins+=(vmm-jailer)
+else
+  echo "WARNING: This older release lacks vmm-jailer; live volume changes are unavailable." >&2
+fi
 
 for bin in "${required_bins[@]}"; do
   p="$source_dir/bin/$bin"
   if [[ ! -f "$p" || -L "$p" ]]; then
     echo "error: release missing regular binary: bin/$bin" >&2
+    exit 1
+  fi
+  if ! grep -Eq "^[[:xdigit:]]{64} [ *](\\./)?bin/$bin\$" "$source_dir/SHA256SUMS"; then
+    echo "error: release binary not listed in SHA256SUMS: bin/$bin" >&2
     exit 1
   fi
 done
@@ -410,15 +421,18 @@ bin_dir="$prefix/bin"
 share_dir="$prefix/share/cellglen"
 
 needs_root_helper=0
+bin_install=(install -m 0755)
 if [[ "$(id -u)" -ne 0 ]]; then
   needs_root_helper=1
+else
+  bin_install+=(-o root -g root)
 fi
 
 if [[ "$dry_run" == "1" ]]; then
   echo ""
   echo "==> Dry-run install plan (no files written)"
   for bin in "${required_bins[@]}"; do
-    echo "  install -m 0755 $source_dir/bin/$bin -> $bin_dir/$bin"
+    echo "  ${bin_install[*]} $source_dir/bin/$bin -> $bin_dir/$bin"
   done
   if [[ "$has_envd" == "1" ]]; then
     echo "  install -m 0755 $source_dir/share/cellglen/envd -> $share_dir/envd"
@@ -438,7 +452,7 @@ echo ""
 echo "==> Installing CellGlen binaries to $bin_dir and assets to $share_dir"
 install -d -m 0755 "$bin_dir" "$share_dir/fc-template" "$share_dir/systemd"
 for bin in "${required_bins[@]}"; do
-  install -m 0755 "$source_dir/bin/$bin" "$bin_dir/$bin"
+  "${bin_install[@]}" "$source_dir/bin/$bin" "$bin_dir/$bin"
 done
 if [[ "$has_envd" == "1" ]]; then
   install -m 0755 "$source_dir/share/cellglen/envd" "$share_dir/envd"
@@ -456,7 +470,7 @@ install -m 0755 "$source_dir/operations/systemd/render.py" "$share_dir/systemd/r
 
 if [[ "$needs_root_helper" == "1" ]]; then
   echo ""
-  echo "WARNING: Installed as non-root UID $(id -u). vmm-helper"
+  echo "WARNING: Installed as non-root UID $(id -u). The installed binaries"
   echo "         MUST be root-owned (root:root, mode 0755) before running live VMs."
 fi
 

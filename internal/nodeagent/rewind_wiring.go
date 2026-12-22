@@ -130,19 +130,16 @@ func (a *Agent) ownsStepSnapshot(ref string) bool {
 }
 
 // A step restores the guest page cache, not the underlying volume images.
-func (b agentRewindBackend) rewindVolumes(id string, restore bool) ([]worker.FCVolumeDrive, error) {
+func (b agentRewindBackend) rewindVolumes(id string) ([]worker.FCVolumeDrive, error) {
 	defer b.sandboxLocks.RLock(id)()
-	if set := b.shard(id).volumes[id]; set != nil {
-		for n := range set.bindings {
-			if !set.bindings[n].ReadOnly {
-				return nil, ErrRewindVolumesAttached
-			}
-		}
-		if restore {
-			return set.drives(), nil
-		}
+	set := b.shard(id).volumes[id]
+	if set == nil {
+		return nil, nil
 	}
-	return nil, nil
+	if set.hasAttached(true) {
+		return nil, ErrRewindVolumesAttached
+	}
+	return set.drives(), nil
 }
 
 func (b agentRewindBackend) CaptureStep(ctx context.Context, id SandboxIdentity, step string) (StepArtifact, error) {
@@ -151,8 +148,8 @@ func (b agentRewindBackend) CaptureStep(ctx context.Context, id SandboxIdentity,
 		return StepArtifact{}, err
 	}
 	defer b.end(i.ID)
-	if _, err := b.rewindVolumes(i.ID, false); err != nil {
-		return StepArtifact{}, err
+	if b.hasWritableVolumesAttached(i.ID) {
+		return StepArtifact{}, ErrRewindVolumesAttached
 	}
 	// The active reservation excludes UpdateNetwork for this capture. Store
 	// the immutable, non-secret projection, never the dynamic credentials.
@@ -188,9 +185,12 @@ func (b agentRewindBackend) CaptureStep(ctx context.Context, id SandboxIdentity,
 	if err != nil {
 		return StepArtifact{}, errors.Join(err, b.removeStep(context.WithoutCancel(ctx), i.ID, snapID))
 	}
-	return StepArtifact{Ref: "step-" + snapID, SizeBytes: size, Meta: map[string]string{
-		"snapshotID": snapID, "engineRef": ref, "egress": string(policy),
-	}}, nil
+	meta := map[string]string{"snapshotID": snapID, "engineRef": ref, "egress": string(policy)}
+	// Detaching later cannot remove cached volume pages from this step.
+	if b.hasVolumesAttached(i.ID) {
+		meta["volumesAttached"] = "true"
+	}
+	return StepArtifact{Ref: "step-" + snapID, SizeBytes: size, Meta: meta}, nil
 }
 
 // Only the in-process forker can supply a pinned step instead of a catalog
@@ -203,7 +203,7 @@ type stepRestore struct {
 
 func (b agentRewindBackend) SpawnFromStep(ctx context.Context, spec ForkSpawnSpec) (SandboxIdentity, error) {
 	start := time.Now()
-	if b.hasWritableVolumesAttached(spec.Source.SandboxID) {
+	if spec.Artifact.Meta["volumesAttached"] == "true" || b.hasVolumesAttached(spec.Source.SandboxID) {
 		return SandboxIdentity{}, ErrRewindVolumesAttached
 	}
 	// The manager pins the step across all siblings. Do not take the source's
@@ -256,7 +256,7 @@ func (b agentRewindBackend) RestoreInPlace(ctx context.Context, id SandboxIdenti
 		return SandboxIdentity{}, err
 	}
 	defer b.end(i.ID)
-	drives, err := b.rewindVolumes(i.ID, true)
+	drives, err := b.rewindVolumes(i.ID)
 	if err != nil {
 		return SandboxIdentity{}, err
 	}

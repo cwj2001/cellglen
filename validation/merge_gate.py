@@ -47,6 +47,7 @@ EXCLUDED = {
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestHostIPCacheDirtyDuringFill"),
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestCurrentBootPolicyUsesOnlyDaemonHeldGeneration"),
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestJailUFFDSocketMount"),
+    ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestLiveVolumeJailerMount"),
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestJailerProcess/root"),
     ("github.com/cwj2001/cellglen/internal/helperpolicy", "TestLockTightensModeOnlyWhenNeeded"),
     # Unprivileged Linux hosts default vm.unprivileged_userfaultfd=0; exercised in root/KVM runs.

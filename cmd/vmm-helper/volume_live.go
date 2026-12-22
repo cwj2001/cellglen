@@ -27,7 +27,8 @@ func (h *authority) runVolAttach(args []string) error {
 	if err != nil {
 		return err
 	}
-	return h.attachVolume(id, slot, args[5], ro)
+	// --read-only describes guest policy, not the monitor's open mode.
+	return h.attachVolume(id, slot, args[5])
 }
 
 func (h *authority) runVolDetach(args []string) error {
@@ -47,35 +48,39 @@ func volumeArgs(args []string) (string, int, error) {
 }
 
 // The local and object drivers both create private, fenced working copies.
-// Only the node journal layouts provisioned alongside this helper's Home
-// (embedded, cluster, standalone), or Home itself, can supply live images.
+// The node's state directory is configurable; pin both private directories
+// in the staging suffix before inspecting or granting access to the image.
 var stagedVolumeName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}-fence-[1-9][0-9]{0,19}\.ext4$`)
 
 func (h *authority) openLiveVolumeImage(id, path string, uid int) (*os.File, error) {
 	dir, name := filepath.Dir(path), filepath.Base(path)
-	root := filepath.Dir(filepath.Dir(dir))
-	home := h.config.Home
-	base := filepath.Dir(home)
+	parent := filepath.Dir(dir)
 	if !filepath.IsAbs(path) || path != filepath.Clean(path) || !stagedVolumeName.MatchString(name) ||
-		dir != filepath.Join(root, "staged-volumes", id) ||
-		(root != home && root != filepath.Join(base, "data", "execution") && root != filepath.Join(base, "state") && root != filepath.Join(base, "node-journal")) {
+		filepath.Base(parent) != "staged-volumes" || filepath.Base(dir) != id {
 		return nil, errors.New("volume image outside sandbox staging tree")
 	}
-	stage, err := absolute(dir, unix.O_PATH|unix.O_DIRECTORY)
+	root, err := absolute(parent, unix.O_PATH|unix.O_DIRECTORY)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	stage, err := beneath(root, id, unix.O_PATH|unix.O_DIRECTORY, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer stage.Close()
-	st, err := statFile(stage)
-	if err != nil || int(st.Uid) != h.config.NodeUID || st.Mode&0777 != 0700 {
-		return nil, errors.New("volume staging directory must be private and node-owned")
+	for _, d := range []*os.File{root, stage} {
+		st, err := statFile(d)
+		if err != nil || int(st.Uid) != h.config.NodeUID || st.Mode&07777 != 0700 {
+			return nil, errors.New("volume staging directory must be private and node-owned")
+		}
 	}
 	pin, err := beneath(stage, name, unix.O_PATH, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer pin.Close()
-	st, err = statFile(pin)
+	st, err := statFile(pin)
 	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != h.config.NodeUID || st.Nlink != 1 || st.Size < 512 || st.Size%512 != 0 {
 		return nil, errors.New("invalid staged volume inode")
 	}
@@ -97,6 +102,17 @@ func (h *authority) openLiveVolumeImage(id, path string, uid int) (*os.File, err
 		return nil, errors.New("volume must be node-owned with slot group and mode 0660")
 	}
 	return image, nil
+}
+
+func (h *authority) cloneLiveVolumeImage(id, path string, uid int) (*os.File, error) {
+	img, err := h.openLiveVolumeImage(id, path, uid)
+	if err != nil {
+		return nil, err
+	}
+	defer img.Close()
+	// PATCH always reopens volN O_RDWR, just like boot. Read-only leases
+	// use a disposable stage and enforce read-only access inside the guest.
+	return cloneMount(img, false)
 }
 
 // Hold one pidfd across both proc lookups. Separate start-time reads alone
@@ -186,18 +202,18 @@ func volumeSlotOccupied(paths []string, slot int) bool {
 	return slot < len(paths) && paths[slot] != firecracker.JailVolumePlaceholder(slot)
 }
 
-func (h *authority) attachVolume(id string, slot int, imagePath string, readOnly bool) error {
+func (h *authority) attachVolume(id string, slot int, imagePath string) error {
 	if imagePath == "" {
 		return errors.New("volume image required")
 	}
-	return h.changeVolume(id, slot, imagePath, readOnly)
+	return h.changeVolume(id, slot, imagePath)
 }
 
 func (h *authority) detachVolume(id string, slot int) error {
-	return h.changeVolume(id, slot, "", false)
+	return h.changeVolume(id, slot, "")
 }
 
-func (h *authority) changeVolume(id string, slot int, path string, readOnly bool) error {
+func (h *authority) changeVolume(id string, slot int, path string) error {
 	return h.withID(id, 0, func(s state) error {
 		cfg := s.SpawnConfiguration
 		if !s.ExecutionStarted || slot < 0 || slot >= cfg.VolumeSlots || cfg.VolumeSlots > firecracker.MaxVolumeSlots || len(cfg.VolumePaths) > cfg.VolumeSlots {
@@ -239,12 +255,7 @@ func (h *authority) changeVolume(id string, slot int, path string, readOnly bool
 		}
 		var source *os.File
 		if path != "" {
-			img, err := h.openLiveVolumeImage(id, path, uid)
-			if err != nil {
-				return err
-			}
-			defer img.Close()
-			source, err = cloneMount(img, readOnly)
+			source, err = h.cloneLiveVolumeImage(id, path, uid)
 			if err != nil {
 				return err
 			}
@@ -321,7 +332,10 @@ func switchVolume(s state, slot int, path string, api firstExecutionAPI, mount f
 		if undo := errors.Join(reset, mount(false)); undo != nil {
 			return errors.Join(firecracker.ErrVolumeChangeUnknown, err, undo)
 		}
-		return errors.Join(err, save(s))
+		if restore := save(s); restore != nil {
+			return errors.Join(firecracker.ErrVolumeChangeUnknown, err, restore)
+		}
+		return err
 	}
 	if err := patch(firecracker.JailVolumePlaceholder(slot)); err != nil {
 		return err

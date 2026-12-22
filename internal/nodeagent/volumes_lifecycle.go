@@ -585,7 +585,7 @@ func (a *Agent) attachSandboxVolume(ctx context.Context, req LiveVolumeAttachReq
 			}
 		}
 		if err != nil && !errors.Is(err, worker.ErrLiveVolumeRollback) {
-			cleanup := a.finishLiveDetach(context.WithoutCancel(ctx), id, set, slot, true)
+			cleanup := a.finishLiveDetach(ctx, id, set, slot, true)
 			if cleanup == nil || len(set.bindings) == 0 {
 				return errors.Join(err, cleanup)
 			}
@@ -632,7 +632,7 @@ func (a *Agent) detachSandboxVolume(ctx context.Context, req LiveVolumeDetachReq
 					return errors.Join(volumes.ErrVolumeBusy, err)
 				}
 			}
-			return a.finishLiveDetach(context.WithoutCancel(ctx), req.SandboxID, op.set, n, b.abort)
+			return a.finishLiveDetach(ctx, req.SandboxID, op.set, n, b.abort)
 		}
 		return volumes.ErrAttachmentNotFound
 	})
@@ -641,6 +641,11 @@ func (a *Agent) detachSandboxVolume(ctx context.Context, req LiveVolumeDetachReq
 // A publication failure is retried without unmounting a second time. Keep
 // the slot reserved until the working copy and its exact fence are released.
 func (a *Agent) finishLiveDetach(ctx context.Context, id string, set *sandboxVolumes, n int, abort bool) error {
+	// Finish independently of the caller, but don't hold the sandbox lock
+	// indefinitely if the publication backend stops responding.
+	opTimeout := time.Duration(a.cfg.Worker.OperationTimeoutSeconds) * time.Second
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), max(2*opTimeout, time.Minute))
+	defer cancel()
 	b := &set.bindings[n]
 	b.detached, b.abort = true, abort
 	if err := a.saveVolumeSlots(ctx, id, set); err != nil && !abort {
@@ -686,11 +691,21 @@ func (a *Agent) emitVolumeEvent(kind observability.EventType, id, volumeID strin
 	}
 }
 
+func (a *Agent) hasVolumesAttached(id string) bool {
+	defer a.sandboxLocks.RLock(id)()
+	return a.shard(id).volumes[id].hasAttached(false)
+}
+
 func (a *Agent) hasWritableVolumesAttached(id string) bool {
 	defer a.sandboxLocks.RLock(id)()
-	if set := a.shard(id).volumes[id]; set != nil {
+	return a.shard(id).volumes[id].hasAttached(true)
+}
+
+func (set *sandboxVolumes) hasAttached(writableOnly bool) bool {
+	if set != nil {
 		for n := range set.bindings {
-			if !set.bindings[n].ReadOnly {
+			b := &set.bindings[n]
+			if !b.detached && (!writableOnly || !b.ReadOnly) {
 				return true
 			}
 		}
