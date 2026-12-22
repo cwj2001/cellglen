@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -36,7 +37,7 @@ func topologyProtection(t Topology) ([]netip.Prefix, error) {
 	if len(t.HostAddresses) == 0 || len(t.SlotNetworks) == 0 {
 		return nil, fmt.Errorf("topology inventory unavailable")
 	}
-	if len(t.HostAddresses) > MaxRules || len(t.SlotNetworks) > MaxRules || len(t.ControlAddresses) > MaxRules || len(t.PublishedTCP) > MaxRules || len(t.CredentialBrokerPorts) > MaxCredentialBrokerPorts {
+	if len(t.HostAddresses) > MaxRules || len(t.SlotNetworks) > MaxRules || len(t.ControlAddresses) > MaxRules || len(t.PublishedTCP) > MaxRules || len(t.PublishedTCPRanges) > MaxRules || len(t.CredentialBrokerPorts) > MaxCredentialBrokerPorts {
 		return nil, ErrExpansion
 	}
 	if t.Generation == 0 || t.Generation > 65535 || t.LogGroup == 0 || t.DenyEventsPerSecond == 0 || t.DenyEventsPerSecond > 10000 {
@@ -133,6 +134,35 @@ func Reconstruct(captured Captured, t Topology) (RulesetPlan, error) {
 	return renderProjection(captured, t)
 }
 
+// NormalizePublishedTCPRanges bounds declarations, not the number of covered
+// ports. A node may supply both singleton application ports and intervals.
+func NormalizePublishedTCPRanges(ranges []PortRange) ([]PortRange, error) {
+	if len(ranges) > MaxRules {
+		return nil, ErrExpansion
+	}
+	return ports(ranges)
+}
+
+func portExpression(ranges []PortRange) string {
+	var b strings.Builder
+	if len(ranges) > 1 {
+		b.WriteString("{ ")
+	}
+	for i, p := range ranges {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprint(&b, p[0])
+		if p[0] != p[1] {
+			fmt.Fprintf(&b, "-%d", p[1])
+		}
+	}
+	if len(ranges) > 1 {
+		b.WriteString(" }")
+	}
+	return b.String()
+}
+
 func renderProjection(captured Captured, t Topology) (RulesetPlan, error) {
 	workload, err := subtract(captured.Effective, captured.DNS)
 	if err != nil {
@@ -142,9 +172,19 @@ func renderProjection(captured Captured, t Topology) (RulesetPlan, error) {
 	if err != nil {
 		return RulesetPlan{}, err
 	}
-	published := slices.Clone(t.PublishedTCP)
-	slices.Sort(published)
-	published = slices.Compact(published)
+	var publishedMatch string
+	if len(t.PublishedTCPRanges) != 0 {
+		combined := make([]PortRange, 0, len(t.PublishedTCPRanges)+len(t.PublishedTCP))
+		combined = append(combined, t.PublishedTCPRanges...)
+		for _, p := range t.PublishedTCP {
+			combined = append(combined, PortRange{p, p})
+		}
+		merged, err := ports(combined)
+		if err != nil {
+			return RulesetPlan{}, err
+		}
+		publishedMatch = portExpression(merged)
+	}
 	var b strings.Builder
 	fmt.Fprintln(&b, "add table inet cellglen_egress\nflush table inet cellglen_egress\ntable inet cellglen_egress {")
 	fmt.Fprintln(&b, " counter denied_packets {}\n counter audit_suppressed {}\n counter allowed_flows {}")
@@ -303,10 +343,20 @@ func renderProjection(captured Captured, t Topology) (RulesetPlan, error) {
 	if captured.IPv6 {
 		fmt.Fprintf(&b, "  iifname \"uplink\" oifname \"tap0\" ct mark & 0xffff0000 == 0x%08x ct state related meta l4proto ipv6-icmp icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } accept\n", generation)
 	}
-	for _, p := range published {
-		fmt.Fprintf(&b, "  iifname \"uplink\" oifname \"tap0\" ip daddr %s ct direction original ct state new tcp dport %d ct mark set 0x%08x accept\n", t.Guest4, p, generation|65535)
+	publish := func(match string) {
+		fmt.Fprintf(&b, "  iifname \"uplink\" oifname \"tap0\" ip daddr %s ct direction original ct state new tcp dport %s ct mark set 0x%08x accept\n", t.Guest4, match, generation|65535)
 		if captured.IPv6 {
-			fmt.Fprintf(&b, "  iifname \"uplink\" oifname \"tap0\" ip6 saddr %s ip6 daddr %s ct direction original ct state new tcp dport %d ct mark set 0x%08x accept\n", t.UplinkHost6, t.Guest6, p, generation|65535)
+			fmt.Fprintf(&b, "  iifname \"uplink\" oifname \"tap0\" ip6 saddr %s ip6 daddr %s ct direction original ct state new tcp dport %s ct mark set 0x%08x accept\n", t.UplinkHost6, t.Guest6, match, generation|65535)
+		}
+	}
+	if publishedMatch != "" {
+		publish(publishedMatch)
+	} else {
+		// Keep single-port-only projections byte-identical for existing receipts.
+		published := slices.Clone(t.PublishedTCP)
+		slices.Sort(published)
+		for _, p := range slices.Compact(published) {
+			publish(strconv.Itoa(int(p)))
 		}
 	}
 	// Subsequent original-direction inbound packets retain the exact publication
@@ -319,7 +369,7 @@ func renderProjection(captured Captured, t Topology) (RulesetPlan, error) {
 	fmt.Fprintln(&b, "  iifname \"tap0\" jump denied\n }\n}")
 	fmt.Fprintln(&b, "add table arp cellglen_egress\nflush table arp cellglen_egress\ntable arp cellglen_egress {\n chain input {\n  type filter hook input priority 0; policy drop;\n  iifname != \"tap0\" accept")
 	fmt.Fprintf(&b, "  arp operation { request, reply } arp saddr ip %s arp daddr ip %s accept\n }\n}\n", t.Guest4, t.Gateway4)
-	plan := RulesetPlan{CompilerVersion: CompilerVersion, PolicyDigest: captured.Digest, NamespaceNFT: b.String(), Rules: identities, DomainSets: domainSets}
+	plan := RulesetPlan{CompilerVersion: CompilerVersion, PolicyDigest: captured.Digest, NamespaceNFT: b.String(), PublishedTCPMatch: publishedMatch, Rules: identities, DomainSets: domainSets}
 	plan.Digest = digest(plan)
 	return plan, nil
 }

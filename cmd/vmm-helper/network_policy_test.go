@@ -66,6 +66,59 @@ func TestStorageGrantsUseRootCeilingAndExactTranslation(t *testing.T) {
 	}
 }
 
+func TestLivePublishedPortsReplaceAndPreserve(t *testing.T) {
+	h, _ := slotNetworkFixture(t)
+	plan := slotPlan(t, h)
+	plan.PublishedTCP = []uint16{49983}
+	plan.PublishedTCPRanges = []egress.PortRange{{1, 65535}}
+	nftRequire(t, upSlot(h, "tenant", plan, io.Discard))
+	initial, err := h.load(1)
+	nftRequire(t, err)
+	requireNFTInspection(t, h, initial)
+	if !slices.Equal(initial.PublishedTCPRanges, plan.PublishedTCPRanges) {
+		t.Fatal("net-up dropped application ranges")
+	}
+	var script string
+	h.netOps.updateSlotNS = func(_ int, projection string) error {
+		script = projection
+		_, err := parseNamespaceNFTScript(script)
+		return err
+	}
+	plan.PublishedTCP = []uint16{8080, 49983}
+	plan.PublishedTCPRanges = []egress.PortRange{{9000, 9009}}
+	nftRequire(t, h.updateNet("tenant", 1, plan, io.Discard))
+	updated, err := h.load(1)
+	nftRequire(t, err)
+	requireNFTInspection(t, h, updated)
+	if updated.Receipt.Generation != 2 || updated.Receipt.Birth != initial.Receipt.Birth || updated.Receipt.PlanDigest == initial.Receipt.PlanDigest ||
+		!slices.Equal(updated.PublishedTCP, plan.PublishedTCP) || !slices.Equal(updated.PublishedTCPRanges, plan.PublishedTCPRanges) ||
+		!strings.Contains(script, "ct direction reply "+maskedPublished+" accept") ||
+		!strings.Contains(script, "tcp dport { 8080, 9000-9009, 49983 } ct mark set 0x0002ffff accept") ||
+		!strings.Contains(script, "tcp dport { 8080, 9000-9009, 49983 } dnat ip to 172.30.0.2;") {
+		t.Fatalf("incorrect live projection: %s", script)
+	}
+	plan.PublishedTCP, plan.PublishedTCPRanges = nil, nil
+	nftRequire(t, h.updateNet("tenant", 1, plan, io.Discard))
+	if !strings.Contains(script, "tcp dport { 8080, 9000-9009, 49983 } ct mark set 0x0003ffff accept") {
+		t.Fatal("egress-only update lost publication")
+	}
+	plan.PublishedTCP = []uint16{49983}
+	nftRequire(t, h.updateNet("tenant", 1, plan, io.Discard))
+	if strings.Contains(script, "9000") || strings.Contains(script, "8080") || !strings.Contains(script, "tcp dport 49983 ct mark set 0x0004ffff accept") {
+		t.Fatal("removed port still accepts new connections")
+	}
+	plan.PublishedTCPRanges = []egress.PortRange{{0, 100}}
+	if err := h.updateNet("tenant", 1, plan, io.Discard); err == nil {
+		t.Fatal("invalid update accepted")
+	}
+	last, err := h.load(1)
+	nftRequire(t, err)
+	if last.Receipt.Generation != 4 || len(last.PublishedTCPRanges) != 0 {
+		t.Fatal("failed update changed recorded state")
+	}
+	requireNFTInspection(t, h, last)
+}
+
 func TestNumericStorageAndDefaultDeny(t *testing.T) {
 	c := networkConfig()
 	inventory := []netip.Addr{netip.MustParseAddr("192.0.2.10")}

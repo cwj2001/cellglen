@@ -305,7 +305,9 @@ func (s *localSNITunnel) RoundTrip(r *http.Request) (*http.Response, error) {
 	})
 	h := http.Header{"Connection": {"Upgrade"}, "Upgrade": {guestproxy.TCPTunnelUpgradeProtocol}}
 	h.Set(guestproxy.HeaderTCPTunnelVersion, guestproxy.TCPTunnelProtocolVersion)
-	return &http.Response{StatusCode: http.StatusSwitchingProtocols, Header: h, Body: body, Request: r}, nil
+	// Unlike a remote upgrade there is no relay socket for the gateway to
+	// watch. Carry the final lease through the in-process upgrade handoff.
+	return &http.Response{StatusCode: http.StatusSwitchingProtocols, Header: h, Body: body, Request: r.WithContext(ctx)}, nil
 }
 
 type localDataTransport struct {

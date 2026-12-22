@@ -211,6 +211,7 @@ type Topology struct {
 	SlotNetworks          []netip.Prefix
 	ControlAddresses      []netip.Addr
 	PublishedTCP          []uint16
+	PublishedTCPRanges    []PortRange
 	CredentialBrokerPorts []uint16
 	Generation            uint32
 	PreservePublished     bool
@@ -251,8 +252,10 @@ type RulesetPlan struct {
 	PolicyDigest    string
 	Digest          string
 	NamespaceNFT    string
-	Rules           []RuleIdentity
-	DomainSets      []DomainSetSpec `json:",omitempty"`
+	// The helper reuses the filter's canonical dport expression for address-only DNAT.
+	PublishedTCPMatch string `json:",omitempty"`
+	Rules             []RuleIdentity
+	DomainSets        []DomainSetSpec `json:",omitempty"`
 }
 
 type RuleIdentity struct {

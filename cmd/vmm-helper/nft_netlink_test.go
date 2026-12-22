@@ -22,6 +22,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/testuserns"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/google/nftables"
+	"github.com/google/nftables/expr"
 	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/sys/unix"
 )
@@ -180,6 +181,64 @@ func domainNFTScenario(t *testing.T, generation uint32) (nftScenario, *egress.Do
 	script, err := namespaceNATScript(plan, host, peer, top.PublishedTCP, nil, nil, *s.Policy)
 	nftRequire(t, err)
 	return nftScenario{script, s}, dp
+}
+
+func publishedNFTScenario(t *testing.T, cfg firecracker.JailConfig, ranges []egress.PortRange) nftScenario {
+	t.Helper()
+	inv := []netip.Addr{netip.MustParseAddr("192.0.2.10")}
+	plan, err := prepareNetwork(cfg, 1, firecracker.NetworkRequest{}, inv)
+	nftRequire(t, err)
+	plan.PublishedTCPRanges = ranges
+	published := []uint16{49983}
+	rules, err := compileNetworkForGen(cfg, 1, plan, inv, published, 2)
+	nftRequire(t, err)
+	host, peer, err := addresses(1)
+	nftRequire(t, err)
+	script, err := namespaceNATScript(rules, host, peer, published, nil, nil, plan.Policy)
+	nftRequire(t, err)
+	return nftScenario{script, state{Index: 1, Policy: &plan.Policy, PublishedTCP: published, PublishedTCPRanges: ranges,
+		Receipt: firecracker.NetworkReceipt{Generation: 2, PolicyDigest: plan.Policy.Digest, PlanDigest: rules.Digest}}}
+}
+
+func TestPublishedTCPNamespaceRanges(t *testing.T) {
+	for _, tc := range []struct {
+		ranges []egress.PortRange
+		match  string
+	}{
+		{[]egress.PortRange{{1, 65535}}, "1-65535"},
+		{[]egress.PortRange{{9000, 9001}, {8080, 8080}, {9001, 9100}, {65535, 65535}}, "{ 8080, 9000-9100, 49983, 65535 }"},
+	} {
+		script := publishedNFTScenario(t, networkConfig(), tc.ranges).script
+		if strings.Count(script, "tcp dport "+tc.match) != 2 || !strings.Contains(script, "tcp dport "+tc.match+" dnat ip to 172.30.0.2;") {
+			t.Fatalf("filter and DNAT do not share one port-preserving match: %s", script)
+		}
+		spec, err := parseNamespaceNFTScript(script)
+		nftRequire(t, err)
+		natCount := 0
+		for _, rule := range spec.rules {
+			for _, e := range rule.Exprs {
+				if nat, ok := e.(*expr.NAT); ok {
+					natCount++
+					if nat.Type != expr.NATTypeDestNAT || nat.RegAddrMin == 0 || nat.RegProtoMin != 0 || nat.Specified {
+						t.Fatalf("DNAT rewrote destination port: %+v", nat)
+					}
+				}
+			}
+		}
+		if natCount != 1 {
+			t.Fatalf("got %d DNAT rules", natCount)
+		}
+		for _, bad := range []string{
+			strings.ReplaceAll(script, "dport "+tc.match, "dport 0-65535"),
+			strings.ReplaceAll(script, "dport "+tc.match, "dport 90-80"),
+			strings.Replace(script, tc.match+" dnat", "3000 dnat", 1),
+			strings.Replace(script, "dnat ip to 172.30.0.2;", "dnat ip to 172.30.0.2:443;", 1),
+		} {
+			if _, err := parseNamespaceNFTScript(bad); err == nil {
+				t.Fatal("accepted malformed or mismatched publication")
+			}
+		}
+	}
 }
 
 func TestNamespaceNFTParserFailsClosed(t *testing.T) {
@@ -394,6 +453,8 @@ func testNFTRulesetParity(t *testing.T) {
 	v6 := networkConfig()
 	v6.Egress.IPv6.Enabled = true
 	v6.NetworkIPv6 = &firecracker.RoutedIPv6{GuestPrefix: netip.MustParsePrefix("2001:db8:100::/48"), UplinkPrefix: netip.MustParsePrefix("2001:db8:200::/112")}
+	fresh("AnyApp", publishedNFTScenario(t, networkConfig(), []egress.PortRange{{1, 65535}}))
+	fresh("DualStackPublishedRanges", publishedNFTScenario(t, v6, []egress.PortRange{{3000, 3010}, {65534, 65535}}))
 	fresh("RoutedIPv6", allowlist(v6, []egress.Rule{
 		endpointRule("2001:db8:300::1", 443),
 		{CIDR: netip.MustParsePrefix("2001:db8:400::/64"), Protocol: egress.TCP, Ports: []egress.PortRange{{80, 80}}},

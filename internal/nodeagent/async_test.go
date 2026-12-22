@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -587,6 +588,60 @@ func TestAsyncRestartNeverReplaysQueuedCreate(t *testing.T) {
 	close(h.engine.release)
 	if _, err := h.client.Create(ctx, h.request()); err != nil {
 		t.Fatalf("restart leaked capacity: %v", err)
+	}
+}
+
+func TestQueuedDirectPeerRevalidatesOnlyExplicitGrants(t *testing.T) {
+	h := asyncHarness(t, 41100, 41109, 8080, 9000)
+	h.stop()
+	a := openPeerAgent(t, h)
+	ctx := t.Context()
+	release, err := h.resources.AcquireStartupSlot(ctx, 100000)
+	mustOK(t, err)
+	defer release()
+	q := h.request()
+	q.Async = true
+	q.Metadata[guestproxy.HTTPPortsMetadata] = `[8080]`
+	allowed, err := a.Create(ctx, q)
+	mustOK(t, err)
+	if !allowed.HasGuestPort(9000) {
+		t.Fatal("expected an inherited compatibility mapping")
+	}
+	q = h.request()
+	q.Async = true
+	q.Metadata[guestproxy.TCPPortsMetadata] = q.ID + `:[9000]`
+	revoked, err := a.Create(ctx, q)
+	mustOK(t, err)
+	mustOK(t, a.ApplyPolicy(ctx, portPolicy(1, &HTTPPortPolicy{Mode: "allowlist", Ports: []int{8080}})))
+	release()
+	waitIdlePhase(t, a, allowed.ID, "ready", time.Now().Add(3*time.Second))
+	waitIdlePhase(t, a, revoked.ID, "cancelled", time.Now().Add(3*time.Second))
+	if _, _, err := a.DataTarget(ctx, allowed.ID, allowed.AccessToken, 8080); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLegacyCreatePortCap(t *testing.T) {
+	ports := make([]int, PlacementMaxHTTPPorts+1)
+	for n := range ports {
+		ports[n] = 8000 + n
+	}
+	h := asyncHarness(t, 41100, 41299, ports...)
+	close(h.engine.release)
+	for _, async := range []bool{false, true} {
+		q := h.request()
+		q.Async = async
+		raw, _ := json.Marshal(ports)
+		q.Metadata[guestproxy.HTTPPortsMetadata] = string(raw)
+		if _, err := h.agent.Create(t.Context(), q); !NotAccepted(err) {
+			t.Fatalf("async=%v: accepted 17 explicit ports: %v", async, err)
+		}
+		raw, _ = json.Marshal(ports[:PlacementMaxHTTPPorts])
+		q.Metadata[guestproxy.HTTPPortsMetadata] = string(raw)
+		i, err := h.agent.Create(t.Context(), q)
+		mustOK(t, err)
+		waitIdlePhase(t, h.agent, i.ID, "ready", time.Now().Add(3*time.Second))
+		mustOK(t, h.agent.Remove(t.Context(), i.ID))
 	}
 }
 

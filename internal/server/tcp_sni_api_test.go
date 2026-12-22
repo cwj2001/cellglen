@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -46,6 +47,58 @@ func dialSignedTCP(t *testing.T, addr, host string, roots *x509.CertPool) *tls.C
 	}
 	c.SetDeadline(time.Now().Add(4 * time.Second))
 	return c
+}
+
+func TestDirectPeerRefreshReplacesStaticPortsAndRetiresOldCapacity(t *testing.T) {
+	for _, admission := range []bool{false, true} {
+		for _, direct := range []bool{false, true} {
+			t.Run(fmt.Sprintf("admission=%t/direct=%t", admission, direct), func(t *testing.T) {
+				d, nodes := capacityTestRouter(t, 1)
+				n := nodes[0]
+				n.info.DynamicHTTPPorts = direct
+				n.info.HTTPPorts = []int{8080}
+				info := n.info
+				info.HTTPPorts = []int{9000}
+				info.Placement = capacityTestProjection(info, n.placement.sequence, 7000)
+				var accepted bool
+				if admission {
+					accepted = d.refreshAdmission(n, info)
+				} else {
+					start, _ := d.beginObservation(n)
+					accepted = d.recordObservation(n, info, d.cluster, start)
+				}
+				info.HTTPPorts[0] = 9100
+				if accepted != direct || n.placement.info != nil || n.info.AllowsHTTPPort(9000) != direct || n.info.AllowsHTTPPort(8080) == direct {
+					t.Fatalf("refresh accepted=%t ports=%v stale placement=%t", accepted, n.info.HTTPPorts, n.placement.info != nil)
+				}
+				capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) {})
+				if n.placement.info == nil {
+					t.Fatal("fresh resource sequence did not restore placement")
+				}
+			})
+		}
+	}
+}
+
+func TestLegacyPortCapPlacement(t *testing.T) {
+	d, nodes := capacityTestRouter(t, 2)
+	ports := make([]int, nodeagent.PlacementMaxHTTPPorts+1)
+	for i := range ports {
+		ports[i] = 8000 + i
+	}
+	for i, n := range nodes {
+		n.info.DynamicHTTPPorts = i == 1
+		n.info.HTTPPorts = slices.Clone(ports)
+	}
+	s := &sandboxGateway{router: d}
+	for _, async := range []bool{false, true} {
+		for _, count := range []int{16, 17} {
+			scores, err := s.placementLabels("test", nil, ports[:count], nil, async, nil)
+			if err != nil || scores.allows(nodes[0]) != (count == 16) || !scores.allows(nodes[1]) {
+				t.Fatalf("async=%v count=%d: incorrect placement %v %v", async, count, scores, err)
+			}
+		}
+	}
 }
 
 func TestControllerNodeHTTPPortPolicy(t *testing.T) {

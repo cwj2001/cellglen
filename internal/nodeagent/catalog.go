@@ -392,7 +392,7 @@ func detachCatalogEgress(c *egress.Captured) {
 	c.ProtectedAllow = rules(c.ProtectedAllow)
 }
 
-func (a *Agent) policyLocked(p *NodePolicy) response {
+func (a *Agent) policyLocked(ctx context.Context, p *NodePolicy) response {
 	if p == nil || p.Version == 0 || p.MaxInstances < 1 || p.MaxSnapshots < 1 {
 		return refused("invalid_policy")
 	}
@@ -418,7 +418,7 @@ func (a *Agent) policyLocked(p *NodePolicy) response {
 	if p.Version == a.policy.Version {
 		current, _ := json.Marshal(a.policy)
 		if bytes.Equal(raw, current) {
-			return response{}
+			return a.reconcilePublishedPortsLocked(ctx)
 		}
 		return refused("policy_version_conflict")
 	}
@@ -431,7 +431,28 @@ func (a *Agent) policyLocked(p *NodePolicy) response {
 		}
 		next.TieredDemotion = &cfg
 	}
-	if _, err := a.journal.db.Exec("INSERT INTO authority VALUES('policy',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", raw); err != nil {
+	oldPorts, newPorts := a.policy.HTTPPortPolicy, next.HTTPPortPolicy
+	_, native := a.directPeer.(publishedPortEngine)
+	changed := newPorts != nil && (oldPorts == nil || oldPorts.Mode != newPorts.Mode ||
+		!slices.Equal(oldPorts.Ports, newPorts.Ports) || !slices.Equal(oldPorts.Ranges, newPorts.Ranges))
+	tx, err := a.journal.db.Begin()
+	if err != nil {
+		return pending()
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("INSERT INTO authority VALUES('policy',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", raw); err != nil {
+		return pending()
+	}
+	if native && changed {
+		// Queued guests have no namespace yet. They pick up this policy at
+		// dispatch, as do hibernated guests on their next network start.
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO authority(key,value)
+			SELECT 'publishTCP:' || id, '' FROM bindings WHERE kind='instance'
+			AND phase NOT IN ('queued','removed','cancelled','removing','cancelling','hibernated','remote-hibernated')`); err != nil {
+			return pending()
+		}
+	}
+	if tx.Commit() != nil {
 		return pending()
 	}
 	a.policy = next
@@ -443,7 +464,7 @@ func (a *Agent) policyLocked(p *NodePolicy) response {
 		a.demoter.Store(replacement)
 	}
 	a.cacheInfoEnvelope()
-	return response{}
+	return a.reconcilePublishedPortsLocked(ctx)
 }
 func (a *Agent) validInstanceMetadata(i core.Instance) bool {
 	tpl, ready := a.templateInfo(i.TemplateID)

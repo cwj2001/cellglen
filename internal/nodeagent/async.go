@@ -58,10 +58,15 @@ func (s *startupQueue) init(c Config) {
 	s.waitTimeout = asyncReadyWaitTimeout
 }
 
-func (a *Agent) validAsyncPorts(req CreateRequest) bool {
+func (a *Agent) validLegacyPorts(req CreateRequest) bool {
 	apps, ok := requestedAppPorts(req, PlacementMaxHTTPPorts)
-	if !ok {
+	if !ok || len(apps) > PlacementMaxHTTPPorts {
 		return false
+	}
+	// Synchronous legacy TCP opt-ins can include unmapped ports; the
+	// immutable host mapping still gates access. Queued starts require all.
+	if !req.Async {
+		return true
 	}
 	for _, port := range apps {
 		if _, found := slices.BinarySearch(a.cfg.HTTPPorts, port); !found {
@@ -258,8 +263,14 @@ func (a *Agent) runAsync(ctx context.Context, job *asyncCreate, start *sandboxSt
 }
 
 func (a *Agent) queuedPortsAllowedLocked(i core.Instance) bool {
-	for _, p := range i.Ports {
-		if p.GuestPort != core.EnvdPort && !a.allowsAppPortLocked(p.GuestPort) {
+	// The durable binding can also contain inherited compatibility mappings.
+	// Revoking one of those must not cancel an otherwise authorized request.
+	apps, ok := requestedAppPorts(CreateRequest{ID: i.ID, Metadata: i.Metadata}, maxPolicyPorts)
+	if !ok || len(apps) > maxPolicyPorts {
+		return false
+	}
+	for _, port := range apps {
+		if !a.allowsAppPortLocked(port) {
 			return false
 		}
 	}

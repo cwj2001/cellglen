@@ -70,12 +70,7 @@ func (h Handler) ServeTCPTLSListener(ctx context.Context, listener net.Listener,
 				if err != nil {
 					return
 				}
-				release, ok := h.tunnels.Acquire()
-				if !ok {
-					return
-				}
-				defer release()
-				serveSignedTCP(ctx, client, auth, node)
+				h.serveSignedTCP(ctx, client, auth, node)
 			})
 		default:
 			conn.Close()
@@ -113,7 +108,12 @@ func (h Handler) handshakeTCP(ctx context.Context, conn net.Conn, domain string,
 	return client, auth, node, err
 }
 
-func serveSignedTCP(parent context.Context, client *tls.Conn, auth guestproxy.TCPSNIAuth, node DataTarget) {
+func (h Handler) serveSignedTCP(parent context.Context, client *tls.Conn, auth guestproxy.TCPSNIAuth, node DataTarget) {
+	release, ok := h.tunnels.Acquire()
+	if !ok {
+		return
+	}
+	defer release() // PumpTCPTunnel joins both copies before returning.
 	ctx, cancel := context.WithCancel(guestproxy.WithTCPSNIAuth(parent, auth))
 	defer cancel()
 	if pinned, ok := node.(interface{ TCPRouteContext() context.Context }); ok {
@@ -150,6 +150,13 @@ func serveSignedTCP(parent context.Context, client *tls.Conn, auth guestproxy.TC
 		resp.Header.Get(guestproxy.HeaderTCPTunnelVersion) != guestproxy.TCPTunnelProtocolVersion {
 		resp.Body.Close()
 		return
+	}
+	if peer == nil && resp.Request != nil {
+		// The colocated upgrade carries the owner's lease on the accepted
+		// request. A closed guest socket alone cannot interrupt a write to
+		// a stalled TLS client. Wake the pump's two-socket watcher directly.
+		stop := context.AfterFunc(resp.Request.Context(), cancel)
+		defer stop()
 	}
 	guestproxy.PumpTCPTunnel(ctx, client, relay, peer, 5*time.Minute)
 }

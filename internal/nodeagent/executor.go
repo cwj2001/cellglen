@@ -325,6 +325,9 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 				return refused("policy_version_conflict")
 			}
 		}
+		if q.Operation == "resume" {
+			ctx = a.withPublishedTCPRanges(ctx)
+		}
 		return a.suspensionCommand(ctx, q)
 	}
 	if q.Operation == "updateNetwork" {
@@ -395,7 +398,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		return out
 	case "policy":
 		previous := a.tieredDemoter()
-		out := a.policyLocked(q.Policy)
+		out := a.policyLocked(ctx, q.Policy)
 		replaced := previous != nil && previous != a.tieredDemoter()
 		a.mu.Unlock()
 		if replaced {
@@ -528,6 +531,10 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			return refused("invalid_request")
 		}
 		req := *q.Create
+		if a.directPeer == nil && q.Operation == "create" && !a.validLegacyPorts(req) {
+			a.mu.Unlock()
+			return refused("invalid_request")
+		}
 		// Select once, including when a restore inherits its template from the
 		// fork. A replacement can fit the same startup slot but change artifacts.
 		var tpl TemplateInfo
@@ -745,13 +752,8 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 				return refused("closed")
 			}
 		}
-		if async {
-			if a.directPeer == nil && q.Operation == "create" && !a.validAsyncPorts(req) {
-				return refused("invalid_request")
-			}
-			if !availableVolumes(ctx, volumeMgr, req.Volumes) {
-				return refused("volumes_unavailable")
-			}
+		if async && !availableVolumes(ctx, volumeMgr, req.Volumes) {
+			return refused("volumes_unavailable")
 		}
 		if code := checkTemplate("template_unavailable"); code != "" {
 			return refused(code)
@@ -1397,6 +1399,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 				break
 			}
 		}
+		run = a.withPublishedTCPRanges(run)
 		if q.Create.Async && run.Err() != nil {
 			err = run.Err()
 			break

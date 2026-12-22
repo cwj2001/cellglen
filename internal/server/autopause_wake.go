@@ -160,7 +160,16 @@ func (w wakeDataTarget) wakeInstance(ctx context.Context, selected guestproxy.Re
 	if i.Owner != w.node.info.Owner {
 		return core.Instance{}, &guestproxy.Error{Status: http.StatusUnauthorized, Message: "invalid sandbox credentials"}
 	}
-	if problem := selected.CheckAccess(&i, w.s.cfg.PublicAppPorts); problem != nil {
+	var problem *guestproxy.Error
+	if core.IsDirectPortMappings(i.Ports) && selected.GuestPort != core.EnvdPort {
+		w.s.router.mu.RLock()
+		allowed := w.node.info.AllowsHTTPPort(selected.GuestPort)
+		w.s.router.mu.RUnlock()
+		problem = selected.CheckDirectAccess(&i, w.s.cfg.PublicAppPorts, allowed)
+	} else {
+		problem = selected.CheckAccess(&i, w.s.cfg.PublicAppPorts)
+	}
+	if problem != nil {
 		return core.Instance{}, problem
 	}
 	return i, nil

@@ -487,8 +487,13 @@ func parsePublishedGuestPorts(guestFlags, legacyHostFlags []string) ([]uint16, e
 
 func namespaceNATScript(plan egress.RulesetPlan, host, peer string, published, locals, brokerPorts []uint16, policy egress.Captured) (string, error) {
 	script := plan.NamespaceNFT + "add table inet cellglen_vmm\nflush table inet cellglen_vmm\ntable inet cellglen_vmm {\n chain prerouting { type nat hook prerouting priority dstnat; policy accept;\n"
-	for _, gp := range published {
-		script += fmt.Sprintf("iifname \"uplink\" ip daddr %s tcp dport %d dnat ip to 172.30.0.2:%d;\n", peer, gp, gp)
+	if plan.PublishedTCPMatch != "" {
+		// Translate only the address: the original destination port survives.
+		script += fmt.Sprintf("iifname \"uplink\" ip daddr %s tcp dport %s dnat ip to 172.30.0.2;\n", peer, plan.PublishedTCPMatch)
+	} else {
+		for _, gp := range published {
+			script += fmt.Sprintf("iifname \"uplink\" ip daddr %s tcp dport %d dnat ip to 172.30.0.2:%d;\n", peer, gp, gp)
+		}
 	}
 	// The guest reaches host-local storage at the constant gateway address baked
 	// into the template's /etc/hosts (guestHostAlias), so starts write no alias.
@@ -557,6 +562,12 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return e
 	}
+	if input.PublishedTCP != nil {
+		if len(published) != 0 {
+			return errors.New("conflicting published port declarations")
+		}
+		published = input.PublishedTCP
+	}
 	locals := input.HostStoragePorts
 	brokerPorts, err := effectiveBrokerPorts(input.Policy, input.CredentialBrokerPorts)
 	if err != nil {
@@ -584,7 +595,8 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 	if err != nil {
 		return err
 	}
-	s := state{ID: id, Index: n, Policy: &input.Policy, Restore: input.Restore, HostStoragePorts: locals, CredentialBrokerPorts: brokerPorts, PublishedTCP: published,
+	s := state{ID: id, Index: n, Policy: &input.Policy, Restore: input.Restore, HostStoragePorts: locals, CredentialBrokerPorts: brokerPorts,
+		PublishedTCP: published, PublishedTCPRanges: input.PublishedTCPRanges,
 		Receipt: firecracker.NetworkReceipt{Version: 1, Birth: rand.Text(), BootID: h.bootID, PolicyDigest: input.Policy.Digest, CompilerVersion: plan.CompilerVersion, PlanDigest: plan.Digest, Generation: 1}}
 	if useWarm {
 		s.Receipt.NamespaceDevice, s.Receipt.NamespaceInode = warm.nsDev, warm.nsIno
@@ -655,8 +667,8 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 
 // updateNet atomically replaces an existing live slot's egress ruleset and NAT
 // inside its network namespace, incrementing Receipt.Generation so revoked
-// outbound connections are severed immediately while preserving published ports
-// and storage aliases under the root ceiling.
+// outbound connections are severed immediately. Established inbound connections
+// survive even when the set of ports open to new connections changes.
 func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, out io.Writer) error {
 	host, peer, err := addresses(n)
 	if err != nil {
@@ -685,19 +697,27 @@ func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, o
 	if err != nil {
 		return err
 	}
-	// Preserve root-owned storage ports and published ports across runtime updates.
-	input.HostStoragePorts = slices.Clone(s.HostStoragePorts)
+	input.HostStoragePorts = s.HostStoragePorts
 	input.Restore = false
+	if input.PublishedTCP == nil && input.PublishedTCPRanges == nil {
+		// Egress-only updates must not drop a dynamically published port.
+		input.PublishedTCP, input.PublishedTCPRanges = s.PublishedTCP, s.PublishedTCPRanges
+	} else if input.Policy.Digest == s.Policy.Digest {
+		// Republish the existing capture without changing its broker listeners
+		// or treating a restored workload as a new egress admission.
+		input.CredentialBrokerPorts = s.CredentialBrokerPorts
+		input.Restore = s.Restore
+	}
 	brokerPorts, err := effectiveBrokerPorts(input.Policy, input.CredentialBrokerPorts)
 	if err != nil {
 		return err
 	}
 	nextGen := s.Receipt.Generation + 1
-	plan, err := compileNetworkForGen(h.config, n, input, inventory, s.PublishedTCP, nextGen)
+	plan, err := compileNetworkForGen(h.config, n, input, inventory, input.PublishedTCP, nextGen)
 	if err != nil {
 		return err
 	}
-	script, err := namespaceNATScript(plan, host, peer, s.PublishedTCP, s.HostStoragePorts, brokerPorts, input.Policy)
+	script, err := namespaceNATScript(plan, host, peer, input.PublishedTCP, s.HostStoragePorts, brokerPorts, input.Policy)
 	if err != nil {
 		return err
 	}
@@ -708,6 +728,7 @@ func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, o
 		return err
 	}
 	s.Policy = &input.Policy
+	s.PublishedTCP, s.PublishedTCPRanges = input.PublishedTCP, input.PublishedTCPRanges
 	s.CredentialBrokerPorts = brokerPorts
 	// Flushed cellglen_egress cleared every kernel domain set; discard prior
 	// leases so net-dns starts from a clean generation without stale entries.

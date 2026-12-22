@@ -91,6 +91,7 @@ type namespaceParser struct {
 	generation              uint32
 	group                   uint16
 	preserve                bool
+	published               []string
 }
 
 func parseNamespaceNFTScript(script string) (*namespaceRulesetSpec, error) {
@@ -243,6 +244,8 @@ func (p *namespaceParser) values(key nftables.SetDatatype, values ...[]byte) *nf
 	return p.anonymous(key, false, elems)
 }
 
+const publishedPortPattern = `([0-9]+(?:-[0-9]+)?|\{ [0-9, -]+ \})`
+
 var (
 	setLine         = regexp.MustCompile(`^set ([a-z0-9_]+) \{$`)
 	sizeLine        = regexp.MustCompile(`^size ([0-9]+)$`)
@@ -250,9 +253,9 @@ var (
 	limitLine       = regexp.MustCompile(`^limit rate ([0-9]+)/second burst ([0-9]+) packets log prefix "cg1:([0-9]+):0" group ([0-9]+) snaplen 128 queue-threshold 1 return$`)
 	guestSourceLine = regexp.MustCompile(`^meta nfproto ipv4 ip saddr != ([^ ]+) jump denied$`)
 	allowLine       = regexp.MustCompile(`^ct direction original (ip6?) daddr ([^ ]+) meta l4proto (tcp|udp) (tcp|udp) dport \{ ([0-9, -]+) \} ct mark set (0x[0-9a-f]{8}) counter name allowed_flows log prefix "(cg1:[0-9]+:[0-9]+)" group ([0-9]+) snaplen 128 queue-threshold 1 accept$`)
-	publishedLine   = regexp.MustCompile(`^iifname "uplink" oifname "tap0" ip daddr ([^ ]+) ct direction original ct state new tcp dport ([0-9]+) ct mark set (0x[0-9a-f]{8}) accept$`)
+	publishedLine   = regexp.MustCompile(`^iifname "uplink" oifname "tap0" ip daddr ([^ ]+) ct direction original ct state new tcp dport ` + publishedPortPattern + ` ct mark set (0x[0-9a-f]{8}) accept$`)
 	arpLine         = regexp.MustCompile(`^arp operation \{ request, reply \} arp saddr ip ([^ ]+) arp daddr ip ([^ ]+) accept$`)
-	dnatLine        = regexp.MustCompile(`^iifname "(tap0|uplink)" ip daddr ([^ ]+) (tcp|udp) dport ([0-9]+) dnat ip to ([^ ]+);$`)
+	dnatLine        = regexp.MustCompile(`^iifname "(tap0|uplink)" ip daddr ([^ ]+) (tcp|udp) dport ` + publishedPortPattern + ` dnat ip to ([^ ]+);$`)
 )
 
 func (p *namespaceParser) domainSets() {
