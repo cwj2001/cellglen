@@ -111,7 +111,8 @@ func (a *serverFailover) pendingReplacement(source checkpointstore.Pin, pins []c
 		targetTag, _ := core.ExecutionIDTag(p.SandboxID)
 		if id, _ := replacementID(targetTag, source.SandboxID, source.ManifestSHA256); id == p.SandboxID {
 			n, err := a.router.resolve(id)
-			if pending != "" || p.ManifestSHA256 != source.ManifestSHA256 || err != nil || n.config.ID != p.NodeID {
+			if pending != "" || p.ManifestSHA256 != source.ManifestSHA256 || p.AdoptedFrom != "" && p.AdoptedFrom != source.SandboxID ||
+				err != nil || n.config.ID != p.NodeID {
 				return "", false
 			}
 			pending = id
@@ -147,6 +148,9 @@ func authoritativeHead(history []recoveryCandidate) (*recoveryCandidate, error) 
 	var latestCapture time.Time
 	for i := range history {
 		c := &history[i]
+		if c.pin.AdoptedFrom != "" && !c.adopted {
+			return nil, ErrAmbiguousRecoveryHead
+		}
 		if c.parent != "" {
 			parents[c.parent] = true
 		}
@@ -212,7 +216,9 @@ func (a *serverFailover) ListNodeSandboxes(ctx context.Context, nodeID string) (
 			}
 			lastID = p.CheckpointID
 		}
-		adopted, _ := replacementID(n.info.RouteTag, spec.SourceID, p.ManifestSHA256)
+		// The immutable fork still names A after A -> B -> C. Authenticate
+		// the last hop against C's exact ID; old pins can prove only A -> B.
+		adopted, _ := replacementID(n.info.RouteTag, cmp.Or(p.AdoptedFrom, spec.SourceID), p.ManifestSHA256)
 		histories[p.SandboxID] = append(history, recoveryCandidate{
 			pin: p.Pin, parent: p.ParentCheckpointID, pending: pending, manifest: p.ManifestVersion,
 			template: spec.TemplateID, unsafe: !a.relocatableStorage(spec), adopted: adopted == p.SandboxID,
@@ -245,10 +251,15 @@ func (a *serverFailover) ListNodeSandboxes(ctx context.Context, nodeID string) (
 	return result, errors.Join(failures...)
 }
 
-// Fork metadata names volumes but cannot transfer workspace leases. A
-// business mount is portable only with an explicit, current shared binding;
-// a legacy default or host-local endpoint cannot identify the same data.
+// Neither user metadata nor an empty controller catalog can speak for a
+// remote agent. Only pre-workspace, unversioned bases with no execution
+// source are intrinsically lease-free; a sandbox capture needs evidence.
 func (a *serverFailover) relocatableStorage(spec checkpointstore.ForkSpec) bool {
+	if spec.WorkspaceLeases != checkpointstore.WorkspaceFree {
+		if _, execution := core.ExecutionIDTag(spec.SourceID); execution || spec.Version != 0 {
+			return false
+		}
+	}
 	if strings.TrimSpace(spec.Metadata["volumes"]) != "" {
 		return false
 	}
@@ -347,8 +358,8 @@ func (a *serverFailover) RestoreSandbox(ctx context.Context, req RelocationResto
 			return RelocationResult{}, err
 		}
 	}
-	// Live and suspended-bound attachments are catalog state, independent
-	// of ForkSpec. Check before reserving the replacement or contacting it.
+	// Additional veto for live or suspended-bound leases known locally,
+	// including attachments acquired after the immutable capture.
 	if a.volumes != nil {
 		attachments, err := a.volumes.manager.ListNodeAttachments(ctx, sb.SourceNodeID)
 		if err != nil {
@@ -396,7 +407,8 @@ func (a *serverFailover) RestoreSandbox(ctx context.Context, req RelocationResto
 		command.CheckpointAdmission = nodeagent.CheckpointReplayOnly
 	}
 	if sb.PendingReplacementID == "" {
-		pin := checkpointstore.Pin{Version: 1, CheckpointID: sb.PinnedCheckpointID, ManifestSHA256: sb.PinnedManifestSHA256, SandboxID: id, NodeID: req.TargetNodeID, PinnedAt: time.Now().UTC()}
+		pin := checkpointstore.Pin{Version: 1, CheckpointID: sb.PinnedCheckpointID, ManifestSHA256: sb.PinnedManifestSHA256,
+			SandboxID: id, NodeID: req.TargetNodeID, PinnedAt: time.Now().UTC(), AdoptedFrom: sb.SandboxID}
 		if err := a.checkpoints.PutPin(ctx, pin); err != nil {
 			return RelocationResult{}, err
 		}

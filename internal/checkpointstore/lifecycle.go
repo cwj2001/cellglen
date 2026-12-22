@@ -25,6 +25,9 @@ type Pin struct {
 	SandboxID      string    `json:"sandboxID"`
 	NodeID         string    `json:"nodeID"`
 	PinnedAt       time.Time `json:"pinnedAt"`
+	// Immediate predecessor on this manifest, not necessarily the fork's
+	// original source. Empty on capture pins and older handoffs.
+	AdoptedFrom string `json:"adoptedFrom,omitempty"`
 }
 
 type Tombstone struct {
@@ -68,7 +71,9 @@ func (s *Store) prefix(kind string) string {
 func pinPath(id, sandbox string) string { return id + "/" + sandbox + ".json" }
 
 func validPin(pin Pin) bool {
-	return pin.Version == lifecycleVersion && checkpointID.MatchString(pin.CheckpointID) && pinSandboxID.MatchString(pin.SandboxID) && sha256Hex.MatchString(pin.ManifestSHA256) && pin.NodeID != "" && !pin.PinnedAt.IsZero()
+	return pin.Version == lifecycleVersion && checkpointID.MatchString(pin.CheckpointID) && pinSandboxID.MatchString(pin.SandboxID) &&
+		sha256Hex.MatchString(pin.ManifestSHA256) && pin.NodeID != "" && !pin.PinnedAt.IsZero() &&
+		(pin.AdoptedFrom == "" || pin.AdoptedFrom != pin.SandboxID && pinSandboxID.MatchString(pin.AdoptedFrom))
 }
 
 func (s *Store) PutPin(ctx context.Context, pin Pin) error {
@@ -86,7 +91,7 @@ func (s *Store) PutPin(ctx context.Context, pin Pin) error {
 		if err != nil {
 			return err
 		}
-		if current.ManifestSHA256 != pin.ManifestSHA256 {
+		if current.ManifestSHA256 != pin.ManifestSHA256 || current.NodeID != pin.NodeID || current.AdoptedFrom != pin.AdoptedFrom {
 			return ErrConflict
 		}
 	} else if err != nil {

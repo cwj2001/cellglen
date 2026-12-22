@@ -81,32 +81,41 @@ func headers(r *http.Request, node, inc, cluster string, generation uint64) {
 }
 
 // A response is also a journal record with its own strict UnmarshalJSON.
-// Decode successful peer observations through a wire-only view instead.
-// Error dispositions confer authority (e.g. proof of non-acceptance), so
-// they must still pass the complete private codec before authentication.
+// Peer observations may grow on both successes and failures. Only a known
+// error envelope can confer authority (e.g. proof of non-acceptance).
 type peerResponse response
 
 func (out *peerResponse) UnmarshalJSON(data []byte) error {
+	var header struct {
+		Code string `json:"code"`
+	}
+	if !uniquePersistedFields(data) || json.Unmarshal(data, &header) != nil {
+		return errors.New("invalid peer response")
+	}
 	type fields response
 	var wire struct {
 		Format int `json:"format"`
 		fields
-		Instance     *peerInstance  `json:"instance"`
-		Instances    []peerInstance `json:"instances"`
-		Snapshot     *peerSnapshot  `json:"snapshot"`
-		Snapshots    []peerSnapshot `json:"snapshots"`
-		CreateResult *struct {
-			createResultDTO
-			Instance *peerInstance `json:"instance"`
-		} `json:"createResult"`
+		Instance      *peerInstance              `json:"instance"`
+		Instances     []peerInstance             `json:"instances"`
+		Snapshot      *peerSnapshot              `json:"snapshot"`
+		Snapshots     []peerSnapshot             `json:"snapshots"`
+		CreateResult  *peerCreateResult          `json:"createResult"`
+		PlacementHint *peerPlacementCapacityHint `json:"placementHint"`
 	}
-	if !uniquePersistedFields(data) || json.Unmarshal(data, &wire) != nil || wire.Format != 3 {
+	var err error
+	if header.Code == "" {
+		err = json.Unmarshal(data, &wire)
+	} else {
+		d := json.NewDecoder(bytes.NewReader(data))
+		d.DisallowUnknownFields()
+		err = d.Decode(&wire)
+	}
+	if err != nil || wire.Format != 3 {
 		return errors.New("invalid peer response")
 	}
-	if wire.Code != "" {
-		return (*response)(out).UnmarshalJSON(data)
-	}
 	*out = peerResponse(wire.fields)
+	out.PlacementHint = (*PlacementCapacityHint)(wire.PlacementHint)
 	out.Instance = (*instanceDTO)(wire.Instance)
 	out.Snapshot = (*snapshotDTO)(wire.Snapshot)
 	if wire.CreateResult != nil {
@@ -131,6 +140,22 @@ func (out *peerResponse) UnmarshalJSON(data []byte) error {
 // Allow extensions to observations, not to captured security policies.
 type peerInstance instanceDTO
 type peerSnapshot snapshotDTO
+type peerPlacementCapacityHint PlacementCapacityHint
+type peerCreateResult struct {
+	createResultDTO
+	Instance *peerInstance `json:"instance"`
+}
+
+// These observations have their own decode boundary so the envelope's
+// DisallowUnknownFields does not apply to peer extensions inside them.
+func (h *peerPlacementCapacityHint) UnmarshalJSON(data []byte) error {
+	return json.Unmarshal(data, (*PlacementCapacityHint)(h))
+}
+
+func (r *peerCreateResult) UnmarshalJSON(data []byte) error {
+	type fields peerCreateResult
+	return json.Unmarshal(data, (*fields)(r))
+}
 
 func (i *peerInstance) UnmarshalJSON(data []byte) error {
 	type fields instanceDTO

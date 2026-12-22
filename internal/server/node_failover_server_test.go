@@ -15,6 +15,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/nodeagent/checkpointtest"
 	"github.com/cwj2001/cellglen/internal/volumes"
@@ -159,18 +160,24 @@ func TestFailoverFencedCheckpointReplay(t *testing.T) {
 
 type recoveryFixture struct {
 	a      *serverFailover
+	source *executionNode
 	target *checkpointHTTPAuthority
 	id     string
 }
 
 func newRecoveryFixture(t *testing.T, store *checkpointstore.Store) recoveryFixture {
 	t.Helper()
+	return recoveryOnNodes(t, store, "source", "target")
+}
+
+func recoveryOnNodes(t *testing.T, store *checkpointstore.Store, from, to string) recoveryFixture {
+	t.Helper()
 	router := newExecutionRouter(time.Minute)
-	source := checkpointHTTPNode("source", &checkpointHTTPAuthority{unavailable: true})
+	source := checkpointHTTPNode(from, &checkpointHTTPAuthority{unavailable: true})
 	source.seen = time.Time{}
 	source.registryFencedAt = time.Now().Add(-time.Hour)
 	target := &checkpointHTTPAuthority{accepted: make(map[string]checkpointHTTPAccepted)}
-	for _, n := range []*executionNode{source, checkpointHTTPNode("target", target)} {
+	for _, n := range []*executionNode{source, checkpointHTTPNode(to, target)} {
 		if err := router.install(n); err != nil {
 			t.Fatal(err)
 		}
@@ -185,12 +192,12 @@ func newRecoveryFixture(t *testing.T, store *checkpointstore.Store) recoveryFixt
 	if err != nil {
 		t.Fatal(err)
 	}
-	return recoveryFixture{s.failover.cfg.Observer.(*serverFailover), target, id}
+	return recoveryFixture{s.failover.cfg.Observer.(*serverFailover), source, target, id}
 }
 
 func (f recoveryFixture) pin(t *testing.T, r checkpointstore.Receipt, when time.Time) {
 	t.Helper()
-	err := f.a.checkpoints.PutPin(t.Context(), checkpointstore.Pin{Version: 1, SandboxID: f.id, NodeID: "source",
+	err := f.a.checkpoints.PutPin(t.Context(), checkpointstore.Pin{Version: 1, SandboxID: f.id, NodeID: f.source.config.ID,
 		CheckpointID: r.ID, ManifestSHA256: r.ManifestSHA256, PinnedAt: when})
 	if err != nil {
 		t.Fatal(err)
@@ -204,8 +211,16 @@ func (f recoveryFixture) publish(t *testing.T, base checkpointstore.Receipt, id 
 		t.Fatal(err)
 	}
 	spec.SourceID = f.id
-	spec.Origin = f.a.router.byID["source"].info.Owner
-	modify(&spec)
+	spec.Origin = f.source.info.Owner
+	policy, err := egress.Resolve(egress.Ceiling{Version: 1, Mode: egress.Deny}, egress.Request{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec.Version, spec.Egress, spec.GuestPorts = 4, &policy, []int{core.EnvdPort}
+	spec.WorkspaceLeases = checkpointstore.WorkspaceFree
+	if modify != nil {
+		modify(&spec)
+	}
 	path := filepath.Join(t.TempDir(), "archive")
 	if err := checkpointtest.WriteArchive(t.Context(), path, []byte(`{"capture":"fixture"}`), []byte(id), false); err != nil {
 		t.Fatal(err)
@@ -266,7 +281,7 @@ func TestFailoverAuthoritativeHead(t *testing.T) {
 					t.Fatal(err)
 				}
 				f.pin(t, base, now.Add(-time.Hour))
-				head = f.publish(t, base, "new-capture", func(*checkpointstore.ForkSpec) {})
+				head = f.publish(t, base, "new-capture", nil)
 			case "independent":
 				f.pin(t, base, now.Add(-time.Hour))
 				head = checkpointtest.Publish(t, store, "unrelated", []byte("unrelated"), nil)
@@ -307,6 +322,154 @@ func TestFailoverAuthoritativeHead(t *testing.T) {
 	}
 }
 
+func TestFailoverChainedAdoptionThenFullHibernation(t *testing.T) {
+	ctx := t.Context()
+	store, err := checkpointstore.Open(checkpointtest.New(t).Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Each hop starts with a fresh controller and only the currently
+	// relevant nodes. No in-memory history or old route is available.
+	move := func(f recoveryFixture, r checkpointstore.Receipt) checkpointstore.Pin {
+		t.Helper()
+		reconcileFailover(t, f.a.failover)
+		pins, err := store.ListPins(ctx, r.ID)
+		if err != nil || len(pins) != 1 || pins[0].NodeID != f.target.owner.NodeID || pins[0].AdoptedFrom != f.id ||
+			f.target.contacts != 1 || f.target.accepted[pins[0].SandboxID].receipt != r {
+			t.Fatalf("handoff from %s: pins=%+v contacts=%d err=%v", f.source.config.ID, pins, f.target.contacts, err)
+		}
+		return pins[0]
+	}
+	base := checkpointtest.Publish(t, store, "base", []byte("base"), nil)
+	a := recoveryOnNodes(t, store, "node-a", "node-b")
+	original := a.publish(t, base, "z-original", nil)
+	a.pin(t, original, time.Now().UTC())
+	b := recoveryOnNodes(t, store, "node-b", "node-c")
+	b.id = move(a, original).SandboxID
+	imported := move(b, original)
+	c := recoveryOnNodes(t, store, "node-c", "node-d")
+	c.id = imported.SandboxID
+	head := c.publish(t, original, "a-full-on-c", nil)
+	c.pin(t, head, imported.PinnedAt.Add(time.Minute))
+	list, err := c.a.ListNodeSandboxes(ctx, "node-c")
+	if err != nil || len(list) != 1 || list[0].receipt() != head || list[0].SandboxID != c.id {
+		t.Fatalf("new full did not supersede the chained import: %+v, %v", list, err)
+	}
+
+	// A second independent full on C is not ordered by its timestamp.
+	divergent := c.publish(t, original, "another-full-on-c", nil)
+	c.pin(t, divergent, imported.PinnedAt.Add(2*time.Minute))
+	if err := c.a.failover.ReconcileOnce(ctx); !errors.Is(err, ErrAmbiguousRecoveryHead) || c.target.contacts != 0 {
+		t.Fatalf("divergent capture bypassed ambiguity: contacts=%d err=%v", c.target.contacts, err)
+	}
+	if err := store.DeletePin(ctx, divergent.ID, c.id); err != nil {
+		t.Fatal(err)
+	}
+	move(c, head)
+	if pins, err := store.ListPins(ctx, original.ID); err != nil || len(pins) != 0 {
+		t.Fatalf("old import resurfaced after moving C: %+v, %v", pins, err)
+	}
+}
+
+func TestFailoverRejectsUnverifiedAdoption(t *testing.T) {
+	ctx := t.Context()
+	store, err := checkpointstore.Open(checkpointtest.New(t).Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newRecoveryFixture(t, store)
+	base := checkpointtest.Publish(t, store, "base", []byte("base"), nil)
+	now := time.Now().UTC()
+	if err := store.PutPin(ctx, checkpointstore.Pin{Version: 1, CheckpointID: base.ID, ManifestSHA256: base.ManifestSHA256,
+		NodeID: "source", SandboxID: f.id, AdoptedFrom: "unrelated", PinnedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	f.pin(t, f.publish(t, base, "newer", nil), now.Add(time.Hour))
+	if err := f.a.failover.ReconcileOnce(ctx); !errors.Is(err, ErrAmbiguousRecoveryHead) || f.target.contacts != 0 {
+		t.Fatalf("unverified adoption suppressed a divergent head: contacts=%d err=%v", f.target.contacts, err)
+	}
+}
+
+func TestFailoverRequiresSourceWorkspaceEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		leases checkpointstore.WorkspaceLeases
+	}{
+		{"empty", checkpointstore.WorkspaceFree},
+		{"bound", checkpointstore.WorkspaceLeased},
+		{"unproven", ""},
+		{"unversioned-sandbox", ""},
+	} {
+		for _, catalog := range []string{"disabled", "independent"} {
+			t.Run(tc.name+"/"+catalog, func(t *testing.T) {
+				ctx := t.Context()
+				store, err := checkpointstore.Open(checkpointtest.New(t).Config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f := newRecoveryFixture(t, store)
+				base := checkpointtest.Publish(t, store, "base", []byte("base"), nil)
+				head := f.publish(t, base, "head", func(spec *checkpointstore.ForkSpec) {
+					spec.WorkspaceLeases = tc.leases
+					if tc.name == "unversioned-sandbox" {
+						spec.Version, spec.GuestPorts, spec.Egress = 0, nil, nil
+					}
+					spec.Metadata = map[string]string{"workspaceLeases": "absent"}
+				})
+				f.pin(t, head, time.Now().UTC())
+				if catalog == "independent" {
+					f.openVolumeCatalog(t)
+				}
+				list, err := f.a.ListNodeSandboxes(ctx, "source")
+				if err != nil || len(list) != 1 {
+					t.Fatalf("discover source: %+v, %v", list, err)
+				}
+				sb := list[0]
+				sb.recovery = nil // Custom listings cannot assert an empty workspace.
+				err = f.a.VerifyPinnedCheckpoint(ctx, sb)
+				if tc.leases == checkpointstore.WorkspaceFree {
+					if err != nil {
+						t.Fatal(err)
+					}
+					reconcileFailover(t, f.a.failover)
+					if f.target.creates != 1 {
+						t.Fatal("verified empty workspace did not relocate")
+					}
+					return
+				}
+				if !errors.Is(err, ErrNonRelocatableStorage) {
+					t.Fatalf("custom listing accepted unsafe workspace: %v", err)
+				}
+				if _, err := f.a.RestoreSandbox(ctx, RelocationRestoreRequest{Sandbox: sb, TargetNodeID: "target"}); !errors.Is(err, ErrNonRelocatableStorage) {
+					t.Fatalf("direct restore accepted unsafe workspace: %v", err)
+				}
+				if err := f.a.failover.ReconcileOnce(ctx); !errors.Is(err, ErrNonRelocatableStorage) {
+					t.Fatalf("automatic relocation accepted unsafe workspace: %v", err)
+				}
+				pins, err := store.ListPins(ctx, head.ID)
+				if err != nil || len(pins) != 1 || pins[0].SandboxID != f.id || f.target.contacts != 0 {
+					t.Fatalf("refusal changed custody: %+v, %v, contacts=%d", pins, err, f.target.contacts)
+				}
+			})
+		}
+	}
+}
+
+func (f recoveryFixture) openVolumeCatalog(t *testing.T) *volumes.Manager {
+	t.Helper()
+	catalog, err := volumes.OpenSQLiteStore(t.Context(), filepath.Join(t.TempDir(), "volumes.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { catalog.Close() })
+	manager, err := volumes.NewManager(volumes.ManagerConfig{Store: catalog})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.a.volumes = &volumeAPI{manager: manager, store: catalog}
+	return manager
+}
+
 func TestFailoverRefusesIncompleteStorage(t *testing.T) {
 	for _, kind := range []string{"metadata", "legacy-binding", "unknown-binding", "local-binding", "attached", "suspended-bound"} {
 		t.Run(kind, func(t *testing.T) {
@@ -335,16 +498,7 @@ func TestFailoverRefusesIncompleteStorage(t *testing.T) {
 			})
 			f.pin(t, r, time.Now().UTC())
 			if kind == "attached" || kind == "suspended-bound" {
-				catalog, err := volumes.OpenSQLiteStore(ctx, filepath.Join(t.TempDir(), "volumes.sqlite"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer catalog.Close()
-				manager, err := volumes.NewManager(volumes.ManagerConfig{Store: catalog})
-				if err != nil {
-					t.Fatal(err)
-				}
-				f.a.volumes = &volumeAPI{manager: manager, store: catalog}
+				manager := f.openVolumeCatalog(t)
 				v, err := manager.Create(ctx, volumes.VolumeSpec{ID: "work", Name: "work", SizeMiB: 8})
 				if err != nil {
 					t.Fatal(err)
