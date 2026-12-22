@@ -162,7 +162,7 @@ func TestFirecrackerAirGappedVsock(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		cid, want uint32
-	}{{"direct", 5, 5}, {"explicit", 11, 11}, {"slot", 0, 9}} {
+	}{{"direct", 5, 5}, {"explicit", 11, 11}, {"per-jail", 0, firecracker.VsockMinGuestCID}} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "vsock.sock")
 			ln, err := net.Listen("unix", path)
@@ -224,7 +224,7 @@ func TestFirecrackerAirGappedVsock(t *testing.T) {
 	}
 	i.ID = "missing"
 	if tr, mux, err := f.DialAirGappedVsockTransport(i, "/vsock.sock", 0); err == nil || tr != nil || mux != nil {
-		t.Fatal("derived CID without a slot reservation")
+		t.Fatal("opened a transport without a slot reservation")
 	}
 	if tr, mux, err := NewVsockHTTPTransport("/vsock.sock", firecracker.VsockHostCID); err == nil || tr != nil || mux != nil {
 		t.Fatal("accepted host CID as a guest")
@@ -278,7 +278,7 @@ func TestFCSharedFSBothNetworkModes(t *testing.T) {
 	if !f.usesVsock("offline") || f.usesVsock("networked") {
 		t.Fatal("sharedfs changed the envd transport")
 	}
-	h, _, err := a.Create("shared", uint32(os.O_RDWR), 0600)
+	h, _, err := a.Create("shared", sharedfs.OpenFlagRdWr, 0600)
 	fcMust(t, err)
 	_, err = a.Write(h, 0, []byte("same export"))
 	fcMust(t, err)
@@ -287,7 +287,7 @@ func TestFCSharedFSBothNetworkModes(t *testing.T) {
 	if _, err := a.Statfs(); err == nil {
 		t.Fatal("stopped VM retained a live session")
 	}
-	h, err = b.Open("shared", uint32(os.O_RDONLY))
+	h, err = b.Open("shared", sharedfs.OpenFlagRdOnly)
 	fcMust(t, err)
 	data, err := b.Read(h, 0, 32)
 	fcMust(t, err)

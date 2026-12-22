@@ -254,6 +254,52 @@ func (f *Firecracker) removeSnapshotDir(id string) error {
 	return os.RemoveAll(dir)
 }
 
+// Both live capture modes must undo dispatched transitions even if an ACK
+// is lost. Advance only after each prerequisite succeeds, so cleanup can
+// resume where the caller stopped without rebinding an already fresh mount.
+type captureRecovery struct {
+	f                          *Firecracker
+	i                          *core.Instance
+	paused, vsockReset, thawed bool
+}
+
+func (r *captureRecovery) resume(ctx context.Context) error {
+	if r.paused {
+		if err := r.f.driver.Resume(ctx, r.i.ID); err != nil {
+			return err
+		}
+		r.paused = false
+	}
+	if r.vsockReset {
+		// PUT /snapshot/create resets both envd and guest-initiated streams.
+		r.f.EvictVsock(r.i.ID)
+		n, err := r.f.readNetwork(r.i.ID)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if len(n.SharedDirs) != 0 {
+			if err := r.f.w.bootstrapSharedFS(ctx, *r.i, n.SharedDirs, true); err != nil {
+				return err
+			}
+		}
+		r.vsockReset = false
+	}
+	if err := r.f.Unfreeze(ctx, *r.i); err != nil {
+		return err
+	}
+	r.thawed = true
+	return nil
+}
+
+func (r *captureRecovery) unwind(cause *error) {
+	if r.thawed {
+		return
+	}
+	ctx, cancel := r.f.w.operation(context.Background())
+	defer cancel()
+	*cause = errors.Join(*cause, r.resume(ctx))
+}
+
 func (f *Firecracker) Capture(ctx context.Context, i core.Instance, id string) (ref string, err error) {
 	tpl, registered := f.pinTemplate(i.TemplateID)
 	defer f.releaseTemplate(tpl.cache)
@@ -311,19 +357,8 @@ func (f *Firecracker) Capture(ctx context.Context, i core.Instance, id string) (
 			return
 		}
 	}
-	// A dispatched freeze can take effect even if its acknowledgement is lost.
-	thawed := false
-	defer func() {
-		if thawed {
-			return
-		}
-		c, stop := f.w.operation(context.Background())
-		defer stop()
-		err = errors.Join(err, f.Unfreeze(c, i))
-		if err != nil {
-			ref = ""
-		}
-	}()
+	recovery := captureRecovery{f: f, i: &i}
+	defer recovery.unwind(&err)
 	freezeStarted = true
 	if err = f.w.freeze(ctx, i); err != nil {
 		return
@@ -333,15 +368,7 @@ func (f *Firecracker) Capture(ctx context.Context, i core.Instance, id string) (
 			return
 		}
 	}
-	paused := false
-	defer func() {
-		if paused {
-			c, stop := f.w.operation(context.Background())
-			defer stop()
-			err = errors.Join(err, f.driver.Resume(c, i.ID))
-		}
-	}()
-	paused = true
+	recovery.paused = true
 	if err = f.driver.Pause(ctx, i.ID); err != nil {
 		return
 	}
@@ -351,18 +378,14 @@ func (f *Firecracker) Capture(ctx context.Context, i core.Instance, id string) (
 	if err = f.markDirtyBitmapReset(i.ID); err != nil {
 		return
 	}
+	recovery.vsockReset = true
 	if err = f.driver.CreateSnapshot(ctx, i.ID, dir); err != nil {
 		return
 	}
-	if err = f.driver.Resume(ctx, i.ID); err != nil {
-		return
-	}
-	paused = false
 	// Publication happens only after both the VMM and workload have resumed.
-	if err = f.Unfreeze(ctx, i); err != nil {
+	if err = recovery.resume(ctx); err != nil {
 		return
 	}
-	thawed = true
 	if err = f.publishCaptureDescriptor(dir, i, fcCheckpointDescriptor{LifecycleHooks: rawHooks}); err != nil {
 		return
 	}

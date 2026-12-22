@@ -56,6 +56,30 @@ func TestSpawnConfigurationOptionalDevices(t *testing.T) {
 	}
 }
 
+func TestSharedFSVsockPlacementIndependentOfSlot(t *testing.T) {
+	const home = "/state"
+	socket, err := HostSharedFSUDSPath(home, "vm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := SpawnConfiguration{SharedFSSock: socket, Vsock: &VsockConfig{GuestCID: VsockMinGuestCID, UDSPath: JailVsockSock}}
+	for _, airGapped := range []bool{false, true} {
+		for _, slot := range []int{1, 7, 32767} {
+			if err := cfg.ValidateVsockPlacement(home, "vm", slot, airGapped); err != nil {
+				t.Fatalf("CID 3 on slot %d (air-gapped=%t): %v", slot, airGapped, err)
+			}
+		}
+		if err := cfg.ValidateVsockPlacement(home, "other", 7, airGapped); err == nil {
+			t.Fatal("accepted another VM's shared directory socket")
+		}
+		cfg.Vsock.GuestCID = 9
+		if err := cfg.ValidateVsockPlacement(home, "vm", 7, airGapped); err == nil {
+			t.Fatal("accepted a slot-derived shared directory CID")
+		}
+		cfg.Vsock.GuestCID = VsockMinGuestCID
+	}
+}
+
 func TestDriverPassesExplicitAirGappedSlotForColdAndFileRestore(t *testing.T) {
 	setDaemonExpectedUIDForTest(t, uint32(os.Geteuid()))
 	for _, mode := range []string{"cold", "load"} {

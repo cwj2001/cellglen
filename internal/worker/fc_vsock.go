@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"os"
 	"strings"
 
 	"github.com/cwj2001/cellglen/internal/core"
@@ -67,18 +66,7 @@ func (f *Firecracker) VsockTransport(id string) (*http.Transport, error) {
 		if err != nil {
 			return nil, err
 		}
-		cid := firecracker.VsockMinGuestCID
-		n, err := f.readNetwork(id)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-		if len(n.SharedDirs) != 0 {
-			cid, err = firecracker.SlotGuestCID(n.Index)
-			if err != nil {
-				return nil, err
-			}
-		}
-		tr, mux, err := NewVsockHTTPTransport(path, cid)
+		tr, mux, err := NewVsockHTTPTransport(path, firecracker.VsockMinGuestCID)
 		if err != nil {
 			return nil, err
 		}
@@ -143,8 +131,8 @@ func (f *Firecracker) AirGappedEligible(i core.Instance) bool {
 	return firecracker.AirGappedEligibility(f.AirGappedSpec(i))
 }
 
-// DialAirGappedVsockTransport selects the reserved slot's CID when guestCID
-// is zero. The HTTP transport opens streams lazily, without TCP fallback.
+// DialAirGappedVsockTransport uses the private jail's default guest CID
+// when guestCID is zero, after verifying the sandbox has a reservation.
 func (f *Firecracker) DialAirGappedVsockTransport(i core.Instance, udsPath string, guestCID uint32, opts ...firecracker.VsockOption) (*http.Transport, *firecracker.VsockMux, error) {
 	if ok, reason := firecracker.ClassifyAirGapped(f.AirGappedSpec(i)); !ok {
 		return nil, nil, fmt.Errorf("Firecracker instance is not air-gapped: %s", reason)
@@ -153,14 +141,10 @@ func (f *Firecracker) DialAirGappedVsockTransport(i core.Instance, udsPath strin
 		if !identifier.MatchString(i.ID) {
 			return nil, nil, errors.New("invalid instance ID")
 		}
-		slot, err := f.slotForInstance(i.ID)
-		if err != nil {
+		if _, err := f.slotForInstance(i.ID); err != nil {
 			return nil, nil, err
 		}
-		guestCID, err = firecracker.SlotGuestCID(slot)
-		if err != nil {
-			return nil, nil, err
-		}
+		guestCID = firecracker.VsockMinGuestCID
 	}
 	return NewVsockHTTPTransport(udsPath, guestCID, opts...)
 }

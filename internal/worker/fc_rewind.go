@@ -47,27 +47,12 @@ func (f *Firecracker) CaptureStepInPlace(ctx context.Context, i core.Instance, s
 			}
 		}
 	}()
-	// Freeze and pause may each succeed without returning an acknowledgement.
-	// Unwind in reverse order, independently of the caller's deadline.
-	thawed := false
-	defer func() {
-		if !thawed {
-			cleanup, stop := f.w.operation(context.Background())
-			defer stop()
-			err = errors.Join(err, f.Unfreeze(cleanup, i))
-		}
-	}()
+	recovery := captureRecovery{f: f, i: &i}
+	defer recovery.unwind(&err)
 	if err = f.w.freeze(ctx, i); err != nil {
 		return
 	}
-	resumed := false
-	defer func() {
-		if !resumed {
-			cleanup, stop := f.w.operation(context.Background())
-			defer stop()
-			err = errors.Join(err, f.driver.Resume(cleanup, i.ID))
-		}
-	}()
+	recovery.paused = true
 	if err = f.pauseVM(ctx, i.ID); err != nil {
 		return
 	}
@@ -77,17 +62,13 @@ func (f *Firecracker) CaptureStepInPlace(ctx context.Context, i core.Instance, s
 	if err = f.markDirtyBitmapReset(i.ID); err != nil {
 		return
 	}
+	recovery.vsockReset = true
 	if err = f.captureHibernation(ctx, i, dir, claim); err != nil {
 		return
 	}
-	if err = f.driver.Resume(ctx, i.ID); err != nil {
+	if err = recovery.resume(ctx); err != nil {
 		return
 	}
-	resumed = true
-	if err = f.Unfreeze(ctx, i); err != nil {
-		return
-	}
-	thawed = true
 	return "platform-" + snapshotID + ":capture", max(0, fcNonSharedSnapshotBytes(dir)), nil
 }
 
@@ -126,11 +107,10 @@ func (f *Firecracker) RestoreStepInPlace(ctx context.Context, i core.Instance, s
 	// operation keys so a subsequent ordinary pause can read that witness.
 	key := "step:" + snap.ID
 	witness := &suspensionWitness{Version: 2, Identity: suspensionIdentity(i), Phase: "restore-intent", Cycle: 1, FreezeKey: key, OperationKey: key, SnapshotID: snap.ID}
-	if retained != nil && (d.SharedFSGrant != sharedDirGrantDigest(retained.SharedDirs) ||
-		d.SharedFSSlot != 0 && d.SharedFSSlot != retained.Index) {
+	if retained != nil && d.SharedFSGrant != sharedDirGrantDigest(retained.SharedDirs) {
 		return errors.New("step snapshot shared directories do not match the sandbox")
 	}
-	if d.SharedFSSlot != 0 {
+	if d.SharedFSGrant != "" {
 		if retained != nil {
 			witness.SharedDirs, witness.SharedFSSlot = retained.SharedDirs, retained.Index
 			witness.Run, err = f.fcSuspensionRun(i)
@@ -145,7 +125,7 @@ func (f *Firecracker) RestoreStepInPlace(ctx context.Context, i core.Instance, s
 			}
 		} else {
 			// A failed replacement may have released the old slot. Only the
-			// exact authenticated rewind intent can reacquire it with grants.
+			// exact authenticated rewind intent can restore these grants.
 			witness, err = f.w.readSuspension(i)
 			if err != nil {
 				return err

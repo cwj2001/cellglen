@@ -922,7 +922,7 @@ func (f *Firecracker) reserveSlot(id string, n fcNetwork) (fcNetwork, error) {
 		}
 		if n.Index == 0 {
 			if required != 0 {
-				return n, errors.New("captured Firecracker shared directory slot is unavailable")
+				return n, errors.New("requested Firecracker slot is unavailable")
 			}
 			return n, errors.New("Firecracker network indices exhausted")
 		}
@@ -980,7 +980,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 	tpl, registered := f.pinTemplate(i.TemplateID)
 	defer f.releaseTemplate(tpl.cache)
 	stage := "validation"
-	owned, rewindEntered, sharedStarted := false, false, false
+	owned, rewindEntered := false, false
 	var claim *StartupClaim
 	category := phasetrace.CategoryCreate
 	if snap != nil {
@@ -1007,20 +1007,16 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 	defer func() {
 		span.End()
 		cleanup := true
-		if err != nil && sharedStarted {
-			if closeErr := f.stopSharedFSForVM(i.ID); closeErr != nil {
-				err = errors.Join(err, closeErr)
-				cleanup = false
-			}
-		}
 		if claim != nil {
 			err = errors.Join(err, claim.Finish(owned, err == nil || retain))
 		}
+		// Remove owns listener teardown. After a possibly dispatched thaw,
+		// the retained VM must keep both existing and new sharedfs streams.
 		if err != nil && (owned || rewindEntered) && !retain {
 			c, stop := f.w.operation(context.Background())
 			e := f.Remove(c, i)
 			stop()
-			cleanup = cleanup && e == nil
+			cleanup = e == nil
 			err = errors.Join(err, e)
 		} else if err != nil && retain {
 			cleanup = false
@@ -1048,13 +1044,12 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		}
 	}()
 	specs := sharedDirMounts(ctx)
-	sharedSlot := 0
 	if cont != nil {
 		if len(specs) != 0 && !slices.Equal(specs, cont.SharedDirs) {
 			err = errors.New("shared directory grants differ from the retained sandbox")
 			return
 		}
-		specs, sharedSlot = cont.SharedDirs, cont.SharedFSSlot
+		specs = cont.SharedDirs
 	}
 	if err = f.validateSharedFS(specs); err != nil {
 		return
@@ -1186,13 +1181,12 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		}
 		if !cold {
 			// The snapshot cannot grant access. The explicit or retained
-			// grants must match the mounted paths and access in captured RAM,
-			// and the jail must use the slot matching the captured VSOCK CID.
-			if d.SharedFSGrant != sharedDirGrantDigest(specs) || sharedSlot != 0 && d.SharedFSSlot != sharedSlot {
-				err = errors.New("snapshot shared directory grants or device slot do not match")
+			// grants must match the mounted paths and access in captured RAM.
+			// The recorded slot is historical, not a placement constraint.
+			if d.SharedFSGrant != sharedDirGrantDigest(specs) {
+				err = errors.New("snapshot shared directory grants do not match")
 				return
 			}
-			sharedSlot = d.SharedFSSlot
 			if d.VCPUs == 0 && mode == BootModeCold || d.VCPUs != 0 && (d.VCPUs != i.CPUCount || d.MemMiB != i.MemoryMB) {
 				err = errors.New("snapshot machine geometry mismatch")
 				return
@@ -1326,26 +1320,21 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 	if retained != nil {
 		n = *retained
 	} else if airGapped {
-		n, err = f.reserveSlot(i.ID, fcNetwork{Vsock: true, Index: sharedSlot})
+		n, err = f.reserveSlot(i.ID, fcNetwork{Vsock: true})
 	} else {
-		n, err = f.network(ctx, i, s, snap != nil && !cold, sharedSlot)
+		n, err = f.network(ctx, i, s, snap != nil && !cold, 0)
 	}
 	if err != nil {
 		return
 	}
 	input := fcSnapshot{VolumeSlots: tpl.manifest.VolumeSlots, VolumePaths: volumePaths, Rewind: retained != nil}
+	if airGapped || len(specs) != 0 {
+		input.Vsock = &firecracker.VsockConfig{GuestCID: firecracker.VsockMinGuestCID, UDSPath: firecracker.JailVsockSock}
+	}
 	if len(specs) != 0 {
-		var cid uint32
-		cid, err = firecracker.SlotGuestCID(n.Index)
-		if err != nil {
-			return
-		}
-		input.Vsock = &firecracker.VsockConfig{GuestCID: cid, UDSPath: firecracker.JailVsockSock}
 		if input.SharedFSSock, err = f.SharedFSUDSPath(i.ID); err != nil {
 			return
 		}
-	} else if airGapped {
-		input.Vsock = &firecracker.VsockConfig{GuestCID: firecracker.VsockMinGuestCID, UDSPath: firecracker.JailVsockSock}
 	}
 	// A same-base replacement inherits the existing pin without a GC window.
 	baseID := tpl.manifest.BaseImageSHA256
@@ -1435,7 +1424,6 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		if err = f.startSharedFSForVM(context.Background(), i.ID, specs); err != nil {
 			return
 		}
-		sharedStarted = true
 	}
 	if cold {
 		machine := firecracker.Machine{
@@ -1590,6 +1578,9 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 				return
 			}
 			cont.Run, cont.Phase = run, "running"
+			if len(specs) != 0 {
+				cont.SharedFSSlot = n.Index
+			}
 			if err = f.w.writeSuspension(i, cont); err != nil {
 				return
 			}

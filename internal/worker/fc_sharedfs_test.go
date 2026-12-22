@@ -59,11 +59,13 @@ func TestFCSharedFSProvisionAndContinuation(t *testing.T) {
 		name                         string
 		airGapped                    bool
 		spawnError, bootstrapRefusal bool
+		lostThawACK                  bool
 	}{
 		{name: "networked"},
 		{name: "air-gapped", airGapped: true},
 		{name: "spawn-failure", spawnError: true},
 		{name: "bootstrap-refusal", bootstrapRefusal: true},
+		{name: "lost-restore-thaw-ack", lostThawACK: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -85,7 +87,7 @@ func TestFCSharedFSProvisionAndContinuation(t *testing.T) {
 			driver := &fcSharedFSTestDriver{fcRewindDriver: &fcRewindDriver{fcCycleDriver: cycle}}
 			driver.beforeStart = func(socket string, vsock *firecracker.VsockConfig, n fcNetwork) {
 				t.Helper()
-				if socket != spawnSocket || vsock == nil || vsock.GuestCID != uint32(n.Index+2) || vsock.UDSPath != "/vsock/vsock.sock" ||
+				if socket != spawnSocket || vsock == nil || vsock.GuestCID != firecracker.VsockMinGuestCID || vsock.UDSPath != "/vsock/vsock.sock" ||
 					n.Vsock != tc.airGapped || (n.Namespace == "") != tc.airGapped {
 					t.Fatalf("invalid device attachment: socket=%q vsock=%+v network=%+v", socket, vsock, n)
 				}
@@ -106,11 +108,19 @@ func TestFCSharedFSProvisionAndContinuation(t *testing.T) {
 			}
 			f.driver = driver
 			initialized, bootstraps := false, 0
+			dropThawACK := false
 			guest := f.w.client.Transport
 			f.w.client.Transport = suspensionTransport(func(r *http.Request) (*http.Response, error) {
 				switch r.URL.Path {
 				case "/init":
 					initialized = true
+				case "/unfreeze":
+					if dropThawACK {
+						res, err := guest.RoundTrip(r)
+						fcMust(t, err)
+						res.Body.Close()
+						return nil, errors.New("lost thaw acknowledgement")
+					}
 				case "/bootstrap/sharedfs-v1":
 					var req struct {
 						Mounts    []firecracker.SharedDirMountSpec
@@ -197,6 +207,10 @@ func TestFCSharedFSProvisionAndContinuation(t *testing.T) {
 			snap, intent := fcHibernate(t, f, i, "shared-hibernate")
 			assertClosed(sessions[1])
 			assertNoSocket()
+			// A different sandbox has claimed the slot recorded at capture.
+			capturedSlot := driver.network.Index
+			_, err = f.reserveSlot("occupant", fcNetwork{Index: capturedSlot, Vsock: true})
+			fcMust(t, err)
 			fork := i
 			fork.ID, fork.AccessToken = "unrelated", strings.Repeat("b", 64)
 			if _, err := f.Restore(ctx, fork, core.Storage{}, snap); err == nil || !strings.Contains(err.Error(), "shared directory grants") {
@@ -206,8 +220,28 @@ func TestFCSharedFSProvisionAndContinuation(t *testing.T) {
 			if _, err := f.Restore(WithSharedDirMounts(ctx, mismatch), fork, core.Storage{}, snap); err == nil || !strings.Contains(err.Error(), "shared directory grants") {
 				t.Fatalf("fork accepted incompatible paths: %v", err)
 			}
-			fcMust(t, f.RestoreSuspended(ctx, i, core.Storage{}, snap, intent))
-			if len(sessions) != 3 || bootstraps != 4 {
+			dropThawACK = tc.lostThawACK
+			err = f.RestoreSuspended(ctx, i, core.Storage{}, snap, intent)
+			if tc.lostThawACK {
+				var failure *StartupError
+				if !errors.As(err, &failure) || failure.CleanupComplete() || !failure.NativeStarted() || cycle.process == nil || !f.sharedFSActive(i.ID) {
+					t.Fatalf("thaw uncertainty must retain the VM and its listener: %v", err)
+				}
+				_, err = sessions[2].Statfs()
+				fcMust(t, err)
+				reconnected := dialSharedFSTest(t, path)
+				_, err = reconnected.Hello("data")
+				fcMust(t, err)
+				fcMust(t, f.Remove(ctx, i))
+				assertClosed(reconnected)
+				assertNoSocket()
+				return
+			}
+			fcMust(t, err)
+			if driver.network.Index == capturedSlot || driver.network.Index == 0 {
+				t.Fatalf("restore did not move off occupied slot %d: %+v", capturedSlot, driver.network)
+			}
+			if len(sessions) != 3 || bootstraps != 5 {
 				t.Fatalf("continuation lost its grants, sessions=%d bootstraps=%d", len(sessions), bootstraps)
 			}
 			fcMust(t, f.Remove(ctx, i))
@@ -216,7 +250,7 @@ func TestFCSharedFSProvisionAndContinuation(t *testing.T) {
 			spawnSocket = filepath.Join(f.w.config.Home, "vms", fork.ID, "sharedfs.sock")
 			_, err = f.Restore(WithSharedDirMounts(ctx, mounts), fork, core.Storage{}, snap)
 			fcMust(t, err)
-			if len(sessions) != 4 || bootstraps != 5 {
+			if len(sessions) != 4 || bootstraps != 6 {
 				t.Fatal("compatible explicit fork did not establish independent access")
 			}
 			fcMust(t, f.Remove(ctx, fork))
@@ -225,6 +259,90 @@ func TestFCSharedFSProvisionAndContinuation(t *testing.T) {
 				t.Fatal("air-gapped shared-directory VM acquired a network namespace")
 			}
 		})
+	}
+}
+
+type sharedFSCaptureDriver struct {
+	*fcCycleDriver
+	lostACK error
+}
+
+func (d *sharedFSCaptureDriver) CreateSnapshot(ctx context.Context, id, dir string) error {
+	return errors.Join(d.fcCycleDriver.CreateSnapshot(ctx, id, dir), d.lostACK)
+}
+
+func (d *sharedFSCaptureDriver) CreateDiffSnapshot(ctx context.Context, id, dir string) error {
+	return errors.Join(d.fcCycleDriver.CreateDiffSnapshot(ctx, id, dir), d.lostACK)
+}
+
+func TestFCSharedFSReconnectBeforeCaptureThaw(t *testing.T) {
+	for _, step := range []bool{false, true} {
+		for _, failure := range []string{"none", "lost-snapshot-ack", "reconnect-refused"} {
+			t.Run(fmt.Sprintf("step=%t/%s", step, failure), func(t *testing.T) {
+				ctx := t.Context()
+				f, cycle, i := fcCycleFixture(t)
+				driver := &sharedFSCaptureDriver{fcCycleDriver: cycle}
+				if failure == "lost-snapshot-ack" {
+					driver.lostACK = errors.New("snapshot dispatched but acknowledgement lost")
+				}
+				f.driver = driver
+				n, err := f.readNetwork(i.ID)
+				fcMust(t, err)
+				n.SharedDirs = []firecracker.SharedDirMountSpec{{Name: "data", GuestPath: "/mnt/data", ReadOnly: true}}
+				fcMust(t, f.writeNetwork(i.ID, n))
+				manager, err := sharedfs.NewManager(sharedfs.Config{Enabled: true, Exports: []sharedfs.ExportConfig{sharedfs.DefaultExportConfig("data", t.TempDir())}})
+				fcMust(t, err)
+				fcMust(t, f.SetSharedFSManager(manager))
+				t.Cleanup(func() { fcMust(t, f.CloseSharedFS()) })
+				fcMust(t, f.startSharedFSForVM(ctx, i.ID, n.SharedDirs))
+				var events []string
+				guest := f.w.client.Transport
+				f.w.client.Transport = suspensionTransport(func(r *http.Request) (*http.Response, error) {
+					switch r.URL.Path {
+					case "/bootstrap/sharedfs-v1":
+						var req struct {
+							Mounts    []firecracker.SharedDirMountSpec
+							Reconnect bool
+						}
+						fcMust(t, json.NewDecoder(r.Body).Decode(&req))
+						if !req.Reconnect || !slices.Equal(req.Mounts, n.SharedDirs) || driver.state != "Running" || driver.lastType == "" {
+							t.Fatalf("reconnect outside resume window: %+v, state=%s, capture=%s", req, driver.state, driver.lastType)
+						}
+						events = append(events, "reconnect")
+						status := http.StatusNoContent
+						if failure == "reconnect-refused" {
+							status = http.StatusServiceUnavailable
+						}
+						return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+					case "/unfreeze":
+						events = append(events, "thaw")
+					}
+					return guest.RoundTrip(r)
+				})
+				var ref string
+				if step {
+					ref, _, err = f.CaptureStepInPlace(ctx, i, "live-step")
+				} else {
+					ref, err = f.Capture(ctx, i, "live")
+				}
+				switch failure {
+				case "reconnect-refused":
+					if err == nil || ref != "" || !slices.Contains(events, "reconnect") || slices.Contains(events, "thaw") {
+						t.Fatalf("thawed or published with disconnected mounts: %q %v %v", ref, events, err)
+					}
+					return
+				case "lost-snapshot-ack":
+					if !errors.Is(err, driver.lostACK) || ref != "" {
+						t.Fatalf("lost snapshot error: %q %v", ref, err)
+					}
+				default:
+					fcMust(t, err)
+				}
+				if !slices.Equal(events, []string{"reconnect", "thaw"}) {
+					t.Fatalf("capture recovery order: %v", events)
+				}
+			})
+		}
 	}
 }
 

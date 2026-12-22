@@ -133,7 +133,7 @@ func TestConfinedOperationsAndPinnedRoot(t *testing.T) {
 		if _, err := c.Lookup(p); err == nil {
 			t.Errorf("lookup %q", p)
 		}
-		if _, err := c.Open(p, unix.O_RDWR|unix.O_TRUNC); err == nil {
+		if _, err := c.Open(p, OpenFlagRdWr|OpenFlagTrunc); err == nil {
 			t.Errorf("opened %q", p)
 		}
 		if _, err := c.Setattr(p, 0, Changes{Valid: SetSize}); err == nil {
@@ -150,7 +150,7 @@ func TestConfinedOperationsAndPinnedRoot(t *testing.T) {
 		}
 	}
 	for _, p := range []string{"escape/new", "../new", "/new", "escape/../new", "link"} {
-		if _, _, err := c.Create(p, unix.O_RDWR, 0600); err == nil {
+		if _, _, err := c.Create(p, OpenFlagRdWr, 0600); err == nil {
 			t.Errorf("created %q", p)
 		}
 		if _, err := c.Mkdir(p, 0700); err == nil {
@@ -161,10 +161,10 @@ func TestConfinedOperationsAndPinnedRoot(t *testing.T) {
 		}
 	}
 	for _, typ := range []uint32{unix.S_IFLNK, unix.S_IFSOCK, unix.S_IFIFO, unix.S_IFBLK, unix.S_IFCHR, unix.S_IFDIR} {
-		_, _, err := c.Create("special", unix.O_RDWR, typ|0777)
+		_, _, err := c.Create("special", OpenFlagRdWr, typ|0777)
 		wantErr(t, err, unix.EPERM)
 	}
-	h, a, err := c.Create("new", unix.O_RDWR, 07777)
+	h, a, err := c.Create("new", OpenFlagRdWr, 07777)
 	must(t, err)
 	if a.Mode&07000 != 0 {
 		t.Fatal("privileged create")
@@ -206,15 +206,15 @@ func TestReadOnlyPolicies(t *testing.T) {
 		if !ro {
 			t.Fatal("host failed to communicate read-only grant")
 		}
-		h, err := c.Open("file", unix.O_RDONLY)
+		h, err := c.Open("file", OpenFlagRdOnly)
 		must(t, err)
-		for _, flags := range []uint32{unix.O_WRONLY, unix.O_RDWR, unix.O_TRUNC, unix.O_APPEND, unix.O_CREAT} {
+		for _, flags := range []uint32{OpenFlagWrOnly, OpenFlagRdWr, OpenFlagTrunc, OpenFlagAppend, OpenFlagCreate} {
 			_, err := c.Open("file", flags)
 			wantErr(t, err, unix.EROFS)
 		}
 		_, err = c.Write(h, 0, []byte("x"))
 		wantErr(t, err, unix.EROFS)
-		_, _, err = c.Create("new", unix.O_RDONLY, 0600)
+		_, _, err = c.Create("new", OpenFlagRdOnly, 0600)
 		wantErr(t, err, unix.EROFS)
 		_, err = c.Mkdir("dir", 0700)
 		wantErr(t, err, unix.EROFS)
@@ -248,11 +248,11 @@ func TestSharedQuotaTransactions(t *testing.T) {
 		}
 	}
 	check(8, 2)
-	ha, _, err := a.Create("a", unix.O_RDWR, 0600)
+	ha, _, err := a.Create("a", OpenFlagRdWr, 0600)
 	must(t, err)
-	hb, _, err := b.Create("b", unix.O_RDWR, 0600)
+	hb, _, err := b.Create("b", OpenFlagRdWr, 0600)
 	must(t, err)
-	_, _, err = a.Create("c", unix.O_RDWR, 0600)
+	_, _, err = a.Create("c", OpenFlagRdWr, 0600)
 	wantErr(t, err, unix.ENOSPC)
 	_, err = b.Mkdir("newdir", 0700)
 	wantErr(t, err, unix.ENOSPC)
@@ -283,7 +283,7 @@ func TestSharedQuotaTransactions(t *testing.T) {
 	must(t, b.Release(hb))
 	check(12, 4)
 	for _, p := range []string{"a", "b"} {
-		h, _, err := a.Create(p, unix.O_RDWR|unix.O_APPEND, 0600)
+		h, _, err := a.Create(p, OpenFlagRdWr|OpenFlagAppend, 0600)
 		must(t, err)
 		_, err = a.Write(h, 1000, []byte("abcd"))
 		must(t, err)
@@ -292,9 +292,116 @@ func TestSharedQuotaTransactions(t *testing.T) {
 	wantErr(t, b.Rename("a", "b", unix.RENAME_NOREPLACE), unix.EEXIST)
 	must(t, b.Rename("a", "b", 0))
 	check(8, 3)
-	_, err = a.Open("b", unix.O_WRONLY|unix.O_TRUNC)
+	_, err = a.Open("b", OpenFlagWrOnly|OpenFlagTrunc)
 	must(t, err)
 	check(12, 3)
+}
+
+func TestCheckedOpenAndSetattrAfterReplacement(t *testing.T) {
+	root := t.TempDir()
+	must(t, os.WriteFile(root+"/old", []byte("old"), 0600))
+	must(t, os.WriteFile(root+"/next", []byte("new data"), 0600))
+	m := manager(t, ExportConfig{Name: "data", HostPath: root, MaxBytes: 11, MaxOpenFiles: 1})
+	a, b := mount(t, m, "a", false), mount(t, m, "b", false)
+	old, err := a.Lookup("old")
+	must(t, err)
+	must(t, b.Rename("next", "old", 0))
+	next, err := b.Lookup("old")
+	must(t, err)
+	for _, flags := range []uint32{OpenFlagRdOnly, OpenFlagWrOnly | OpenFlagTrunc} {
+		_, err := a.Open("old", flags, old.Ino)
+		wantErr(t, err, unix.ESTALE)
+	}
+	changes := Changes{Valid: SetSize | SetMode | SetMtime, Size: 1, Mode: 0400, Mtime: 123}
+	_, err = a.Setattr("old", 0, changes, old.Ino)
+	wantErr(t, err, unix.ESTALE)
+	after, err := b.Lookup("old")
+	must(t, err)
+	st, err := b.Statfs()
+	must(t, err)
+	if after != next || st.FreeBytes != 3 {
+		t.Fatalf("stale request changed replacement or quota: before=%+v after=%+v stats=%+v", next, after, st)
+	}
+	_, err = a.Setattr("old", 0, Changes{Valid: SetSize, Size: 4}, next.Ino)
+	must(t, err)
+	h, err := a.Open("old", OpenFlagRdWr|OpenFlagTrunc, next.Ino)
+	must(t, err)
+	must(t, a.Release(h))
+	st, err = b.Statfs()
+	must(t, err)
+	if st.FreeBytes != 11 {
+		t.Fatalf("checked truncation leaked quota: %+v", st)
+	}
+	_, err = b.Open("old", 1<<31, 0)
+	wantErr(t, err, unix.EINVAL)
+}
+
+func TestOpenLimitSharedAcrossSandboxesNotExports(t *testing.T) {
+	m := manager(t, ExportConfig{Name: "data", HostPath: t.TempDir(), MaxOpenFiles: 1},
+		ExportConfig{Name: "other", HostPath: t.TempDir(), MaxOpenFiles: 2})
+	s, err := m.NewServer("one", append(grantFor("data", false), firecracker.SharedDirMountSpec{Name: "other", GuestPath: "/other"}))
+	must(t, err)
+	a, other := pipeClient(t, s), pipeClient(t, s)
+	_, err = a.Hello("data")
+	must(t, err)
+	_, err = other.Hello("other")
+	must(t, err)
+	b := mount(t, m, "two", false)
+	_, err = a.Open("missing", OpenFlagRdOnly)
+	wantErr(t, err, unix.ENOENT)
+	h, _, err := a.Create("file", OpenFlagRdWr, 0600)
+	must(t, err)
+	_, err = b.Open("file", OpenFlagRdOnly)
+	wantErr(t, err, unix.EMFILE)
+	for range 2 {
+		_, err = other.Open(".", OpenFlagDirectory)
+		must(t, err)
+	}
+	_, err = other.Open(".", OpenFlagDirectory)
+	wantErr(t, err, unix.EMFILE)
+	must(t, a.Release(h))
+	_, err = b.Open("file", OpenFlagRdOnly)
+	must(t, err)
+	must(t, m.StopSandbox("two"))
+	_, err = a.Open("file", OpenFlagRdOnly)
+	must(t, err)
+}
+
+func TestRuntimeDepthAndInodeLimitsSurviveRestart(t *testing.T) {
+	root := t.TempDir()
+	cfg := ExportConfig{Name: "data", HostPath: root, MaxInodes: 1_000_000}
+	tooMany := cfg
+	tooMany.MaxInodes++
+	if err := (Config{Exports: []ExportConfig{tooMany}}).Validate(); err == nil {
+		t.Fatal("configuration exceeds the startup inode scan limit")
+	}
+	m := manager(t, cfg)
+	c := mount(t, m, "vm", false)
+	var deep string
+	for range 128 {
+		deep = filepath.Join(deep, "d")
+		_, err := c.Mkdir(deep, 0700)
+		must(t, err)
+	}
+	_, err := c.Mkdir(deep+"/overflow", 0700)
+	wantErr(t, err, unix.EOVERFLOW)
+	for _, p := range []string{"tree", "tree/leaf"} {
+		_, err := c.Mkdir(p, 0700)
+		must(t, err)
+	}
+	wantErr(t, c.Rename("tree/leaf", deep+"/too-deep", 0), unix.EOVERFLOW)
+	wantErr(t, c.Rename("tree", filepath.Dir(deep)+"/tree", 0), unix.EOVERFLOW)
+	wantErr(t, c.Rename(deep, "tree", unix.RENAME_EXCHANGE), unix.EOVERFLOW)
+	must(t, c.Rename("tree", filepath.Dir(filepath.Dir(deep))+"/tree", 0))
+	h, _, err := c.Create("file", OpenFlagRdWr, 0600)
+	must(t, err)
+	must(t, c.Release(h))
+	must(t, c.Rename("file", deep+"/file", 0))
+	must(t, m.Close())
+	restarted := mount(t, manager(t, cfg), "again", false)
+	if _, err := restarted.Lookup(deep + "/file"); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestSessionIsolationLimitsAndDisconnect(t *testing.T) {
@@ -318,25 +425,24 @@ func TestSessionIsolationLimitsAndDisconnect(t *testing.T) {
 	wantErr(t, err, unix.EALREADY)
 	_, err = b.Hello("data")
 	must(t, err)
-	h, _, err := a.Create("file", unix.O_RDWR, 0600)
+	h, _, err := a.Create("file", OpenFlagRdWr, 0600)
 	must(t, err)
 	_, err = b.Read(h, 0, 1)
 	wantErr(t, err, unix.EBADF)
-	_, err = b.Open("file", unix.O_RDONLY)
+	_, err = b.Open("file", OpenFlagRdOnly)
 	wantErr(t, err, unix.EMFILE)
-	_, _, err = b.Create("extra", unix.O_RDWR, 0600)
+	_, _, err = b.Create("extra", OpenFlagRdWr, 0600)
 	wantErr(t, err, unix.EMFILE)
 	_, err = a.Lookup("extra")
 	wantErr(t, err, unix.ENOENT)
 	must(t, a.Release(h))
-	_, err = b.Open("file", unix.O_RDONLY)
+	_, err = b.Open("file", OpenFlagRdOnly)
 	must(t, err)
 	must(t, s.Close())
 	_, err = b.Statfs()
 	wantErr(t, err, unix.EIO)
-	if s.files.Load() != 0 {
-		t.Fatal("session retained handles")
-	}
+	_, err = mount(t, m, "replacement", false).Open("file", OpenFlagRdOnly)
+	must(t, err)
 	s, err = m.NewServer("vm", grantFor("private", false))
 	must(t, err)
 	for range MaxConnections {
@@ -431,7 +537,7 @@ func TestFrameBoundsAndValidation(t *testing.T) {
 	wantErr(t, err, unix.ENOENT)
 	d = c.call(frame(opUnlink))
 	wantErr(t, d.finish(), unix.EPROTO)
-	h, _, err := c.Create("file", unix.O_RDWR, 0600)
+	h, _, err := c.Create("file", OpenFlagRdWr, 0600)
 	must(t, err)
 	buf := bytes.Repeat([]byte{42}, MaxIOSize)
 	_, err = c.Write(h, 0, buf)
