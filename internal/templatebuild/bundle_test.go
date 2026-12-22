@@ -123,6 +123,70 @@ func TestTemplateBundleRoundTrip(t *testing.T) {
 	}
 }
 
+func TestTemplateBundleV3SparseRoundTrip(t *testing.T) {
+	dir, m, _, _ := fixtureTemplateBundle(t, true)
+	mem := filepath.Join(dir, "snapshot.mem")
+	f, err := os.OpenFile(mem, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const size = 12<<20 + 15
+	if _, err := f.WriteAt([]byte("tail"), size-4); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m.Schema = fctemplate.SchemaV3
+	m, err = m.Measure(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFixtureTemplateManifest(dir, m); err != nil {
+		t.Fatal(err)
+	}
+	var data bytes.Buffer
+	bundle, err := PackBundle(t.Context(), artifactTestTemplate, artifactTestBuild, dir, &data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := t.TempDir()
+	got, err := UnpackBundle(t.Context(), bytes.NewReader(data.Bytes()), bundle, dst)
+	if err != nil || got != m {
+		t.Fatalf("v3 round trip: %v, manifest match=%t", err, got == m)
+	}
+	raw, err := os.ReadFile(filepath.Join(dst, "snapshot.mem"))
+	if err != nil || len(raw) != size || string(raw[:15]) != "memory contents" || string(raw[size-4:]) != "tail" || !bytes.Equal(raw[15:size-4], make([]byte, size-19)) {
+		t.Fatalf("wrong extracted sparse contents: %v", err)
+	}
+	for _, mutate := range []func(*BundleFile){
+		func(f *BundleFile) { f.RootSHA256 = strings.Repeat("1", 64) },
+		func(f *BundleFile) { f.RawSHA256, f.RootSHA256 = f.RootSHA256, "" },
+		func(f *BundleFile) { f.RawSHA256 = f.RootSHA256 },
+	} {
+		bad := bundle
+		bad.Files = append([]BundleFile(nil), bundle.Files...)
+		mutate(&bad.Files[2])
+		if err := bad.Validate(); err == nil {
+			t.Fatal("bundle accepted substituted or ambiguous memory integrity pins")
+		}
+	}
+	// Even a correctly checksummed archive must not write data in a v3 gap.
+	var files []fixtureTarFile
+	for _, file := range bundle.Files {
+		body, err := os.ReadFile(filepath.Join(dir, file.Name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if file.Name == "snapshot.mem" {
+			body[7<<20] = 1
+		}
+		files = append(files, fixtureTarFile{tar.Header{Name: file.Name, Mode: int64(file.Mode), Typeflag: tar.TypeReg}, body})
+	}
+	changed, compressed := fixtureCompressTar(t, bundle, files, nil)
+	assertBundleUnpackRejected(t, changed, bytes.NewReader(compressed))
+}
+
 func TestTemplateBundleBindsExternalBaseAndVsock(t *testing.T) {
 	ctx := t.Context()
 	dir, template, legacy, _ := fixtureTemplateBundle(t, false)

@@ -42,11 +42,11 @@ const options = {};
 const checks = [];
 let input, state, sdk, source, target;
 
-async function privateJSON(path, withDigest = false) {
+async function privateJSON(path, withDigest = false, limit = 2 ** 20) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const s = await file.stat();
-    need(s.isFile() && s.uid === process.geteuid() && (s.mode & 0o777) === 0o600 && s.nlink === 1 && s.size <= 2 ** 20, 'owned_private_json_required');
+    need(s.isFile() && s.uid === process.geteuid() && (s.mode & 0o777) === 0o600 && s.nlink === 1 && s.size <= limit, 'owned_private_json_required');
     const bytes = await file.readFile();
     const data = JSON.parse(bytes.toString('utf8'));
     return withDigest ? { data, sha256: sha(bytes) } : data;
@@ -199,15 +199,42 @@ const exactFields = (value, fields) => value && typeof value === 'object' && !Ar
 const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const positiveBytes = value => Number.isSafeInteger(value) && value > 0;
 
+function verifyTemplateTree(t, name) {
+  const size = t[name + 'Bytes'];
+  const chunks = t[name + 'Chunks'] ?? '';
+  need(t.chunkSize === 4 * 1048576 && typeof chunks === 'string' && chunks.length % 64 === 0, 'canonical_template_chunks_required');
+  const records = Buffer.from(chunks, 'base64');
+  need(records.toString('base64') === chunks, 'canonical_template_chunks_required');
+  let end = 0;
+  for (let i = 0; i < records.length; i += 48) {
+    const off = Number(records.readBigUInt64BE(i));
+    const length = Number(records.readBigUInt64BE(i + 8));
+    need(off >= end && off < size && off % t.chunkSize === 0 && length === Math.min(t.chunkSize, size - off), 'canonical_template_chunks_required');
+    end = off + length;
+  }
+  const header = Buffer.alloc(16);
+  header.writeBigUInt64BE(BigInt(size));
+  header.writeBigUInt64BE(BigInt(t.chunkSize), 8);
+  need(createHash('sha256').update(t.schema + '\x00').update(header).update(records).digest('hex') === t[name + 'SHA256'], 'template_root_pin_required');
+}
+
 function templateRuntime() {
   const t = input.templateManifest;
-  need(exactFields(t, templateFields) && t.schema === 'firecracker.template/2', 'complete_firecracker_template_manifest_required');
+  const v3 = t?.schema === 'firecracker.template/3';
+  const fields = [...templateFields];
+  const artifacts = ['rootfs', 'snapshotMem', 'snapshotState'];
+  if (v3) {
+    fields.push('chunkSize');
+    for (const name of artifacts) if (t[name + 'Chunks']) fields.push(name + 'Chunks');
+  }
+  need(exactFields(t, fields) && (v3 || t.schema === 'firecracker.template/2'), 'complete_firecracker_template_manifest_required');
   need(Number.isSafeInteger(t.vcpus) && t.vcpus >= 1 && t.vcpus <= 32 && Number.isSafeInteger(t.memMiB) && t.memMiB >= 128 && t.memMiB <= 1048576 && positiveBytes(t.diskSizeMB) && positiveBytes(t.rootfsBytes) && t.rootfsBytes === t.diskSizeMB * 1048576 && positiveBytes(t.snapshotMemBytes) && positiveBytes(t.snapshotStateBytes) && t.drivePath === '/rootfs.ext4', 'verified_template_geometry_required');
   need(['firecrackerSHA256', 'kernelSHA256', 'envdSHA256', 'rootfsSHA256', 'snapshotMemSHA256', 'snapshotStateSHA256'].every(key => digest(t[key])), 'complete_template_sha256_pins_required');
   // Same typed field order as internal/fctemplate.Manifest; source JSON byte
   // formatting/order is not template identity. Parent validates actual cached
   // artifacts/binaries; this identity comparison alone is NOT authenticity.
-  const canonical = Object.fromEntries(templateFields.map(key => [key, t[key]]));
+  if (v3) for (const name of artifacts) verifyTemplateTree(t, name);
+  const canonical = Object.fromEntries(fields.map(key => [key, t[key]]));
   need(digest(input.templateManifestIdentity) && sha(JSON.stringify(canonical)) === input.templateManifestIdentity, 'retained_template_manifest_identity_required');
   need(['x86_64', 'aarch64'].includes(input.architecture), 'actual_runtime_architecture_required');
   return { architecture: input.architecture, format: 'firecracker.checkpoint/2', engineSHA256: t.firecrackerSHA256, firmwareSHA256: t.kernelSHA256, envdSHA256: t.envdSHA256, cpuCount: t.vcpus, memoryMB: t.memMiB, diskSizeMB: t.diskSizeMB, ramBytes: t.memMiB * 1048576 };
@@ -353,7 +380,7 @@ try {
   options.mode ??= 'full';
   need(['full', 'target-continuation'].includes(options.mode) && options.input && options.state, 'arguments');
   if (options.mode === 'full') need(['source-ready', 'capture-continue', 'publication-ready', 'delete-continue', 'source-deleted', 'restore-continue'].every(key => options[key]), 'arguments');
-  input = await privateJSON(options.input);
+  input = await privateJSON(options.input, false, 3 * 2 ** 20); // Includes up to 2 MiB of template metadata.
   input.apiUrl = origin(input.apiUrl); input.sandboxUrl = origin(input.sandboxUrl);
   need(input.apiUrl !== input.sandboxUrl, 'separate_management_data_origins');
   templateRuntime(); // Reject obsolete/missing template contracts before effects.

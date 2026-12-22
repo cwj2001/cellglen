@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
+	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/errgroup"
@@ -176,6 +177,7 @@ type fcSnapshotBase struct {
 	BaseMemBytes     int64  `json:"baseMemBytes,omitempty"`
 	BaseRootfsSHA256 string `json:"baseRootfsSHA256,omitempty"`
 	BaseRootfsBytes  int64  `json:"baseRootfsBytes,omitempty"`
+	BaseChunkedV3    bool   `json:"baseChunkedV3,omitempty"` // Absent on flat SHA-256 bases.
 }
 
 type fcHibernationMetadata struct {
@@ -529,28 +531,35 @@ func fcStampSettled(stamp fcFileStamp, now time.Time) bool {
 		now.Sub(time.Unix(stamp.ctimSec, stamp.ctimNs)) >= fcDigestCacheMinAge
 }
 
-type fcDigestCache struct {
-	mu      sync.RWMutex
-	entries map[fcFileStamp]string
+// Even for the same inode, a v3 tree root cannot authenticate a flat file
+// pin (notably a shared base drive), or vice versa.
+type fcDigestKey struct {
+	stamp   fcFileStamp
+	chunked bool
 }
 
-func (c *fcDigestCache) load(stamp fcFileStamp) (string, bool) {
+type fcDigestCache struct {
+	mu      sync.RWMutex
+	entries map[fcDigestKey]string
+}
+
+func (c *fcDigestCache) load(stamp fcFileStamp, chunked bool) (string, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	digest, ok := c.entries[stamp]
+	digest, ok := c.entries[fcDigestKey{stamp, chunked}]
 	return digest, ok
 }
 
-func (c *fcDigestCache) store(stamp fcFileStamp, digest string) {
+func (c *fcDigestCache) store(stamp fcFileStamp, chunked bool, digest string) {
 	const maxEntries = 256
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
-		c.entries = make(map[fcFileStamp]string)
+		c.entries = make(map[fcDigestKey]string)
 	} else if len(c.entries) >= maxEntries {
 		clear(c.entries)
 	}
-	c.entries[stamp] = digest
+	c.entries[fcDigestKey{stamp, chunked}] = digest
 }
 
 var fcVerifiedDigestCache fcDigestCache
@@ -613,6 +622,13 @@ func (b *fcVerifiedBase) unchanged() error {
 	return errors.Join(b.mem.unchanged(), b.rootfs.unchanged())
 }
 
+func (in *fcImage) verifyTemplateDigest(ctx context.Context, size int64, digest string, chunked bool) error {
+	if chunked {
+		return fctemplate.VerifyArtifactV3(ctx, in.File, size, digest)
+	}
+	return in.verifySHA256(ctx, size, digest)
+}
+
 func (b fcSnapshotBase) open(ctx context.Context, dir string) (*fcVerifiedBase, error) {
 	return b.openForRestore(ctx, dir, true)
 }
@@ -635,7 +651,7 @@ func (b fcSnapshotBase) openForRestore(ctx context.Context, dir string, includeM
 		}
 		stamp, cacheable := fcStampFromStat(&in.before)
 		if cacheable {
-			if cached, ok := fcVerifiedDigestCache.load(stamp); ok {
+			if cached, ok := fcVerifiedDigestCache.load(stamp, b.BaseChunkedV3); ok {
 				if err := ctx.Err(); err != nil {
 					in.Close()
 					return nil, err
@@ -647,23 +663,13 @@ func (b fcSnapshotBase) openForRestore(ctx context.Context, dir string, includeM
 				return in, nil
 			}
 		}
-		h := sha256.New()
 		fcBaseHashCalls.Add(1)
-		if err = fcCopyN(h, archiveContextReader{ctx, in}, size); err != nil {
-			in.Close()
-			return nil, err
-		}
-		actual := hex.EncodeToString(h.Sum(nil))
-		if actual != digest {
-			in.Close()
-			return nil, errors.New("Firecracker base digest mismatch")
-		}
-		if err = in.unchanged(); err != nil {
+		if err = in.verifyTemplateDigest(ctx, size, digest, b.BaseChunkedV3); err != nil {
 			in.Close()
 			return nil, err
 		}
 		if cacheable && fcStampSettled(stamp, time.Now()) {
-			fcVerifiedDigestCache.store(stamp, actual)
+			fcVerifiedDigestCache.store(stamp, b.BaseChunkedV3, digest)
 		}
 		return in, nil
 	}

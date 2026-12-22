@@ -485,10 +485,11 @@ Build and list Firecracker VM templates.
 
 Subcommands:
   template list
-  template build --out ABS_DIR [--preset NAME | --image IMAGE] [--id ID] [--with-s3fs] [--vcpus N] [--memory N] [--disk-size-mib N] [--volume-slots N] [--balloon] [--dry-run]
+  template build --out ABS_DIR [--manifest-version 2|3] [--preset NAME | --image IMAGE] [--id ID] [--with-s3fs] [--vcpus N] [--memory N] [--disk-size-mib N] [--volume-slots N] [--balloon] [--dry-run]
 
 Options (build):
   --out ABS_DIR        New template output directory (required)
+  --manifest-version N Integrity format: 3 (default, sparse) or 2 (legacy)
   --preset NAME        Built-in recipe preset: ` + templatePresetHelp + `
   --id ID              Logical template identifier (default: preset name, or base)
   --image IMAGE        Custom base OCI/Docker container image (conflicts with --preset)

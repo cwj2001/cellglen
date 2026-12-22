@@ -296,6 +296,56 @@ func TestTemplateBuildDryRunAndInProcessExecution(t *testing.T) {
 	}
 }
 
+func TestTemplateBuildManifestVersions(t *testing.T) {
+	dir, recipe, _, helper, envd := setupTemplateStubFixture(t, "")
+	orig := templateBuildFunc
+	t.Cleanup(func() { templateBuildFunc = orig })
+	templateBuildFunc = func(ctx context.Context, opts fctemplate.BuildOptions) error {
+		if err := writeValidSyntheticTemplate(opts); err != nil {
+			return err
+		}
+		m, err := fctemplate.Read(opts.Out)
+		if err != nil {
+			return err
+		}
+		m.Schema = opts.ManifestSchema()
+		m, err = m.MeasureContext(ctx, opts.Out)
+		if err != nil {
+			return err
+		}
+		data, err := json.Marshal(m)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(opts.Out, "template.json"), data, 0600)
+	}
+	for _, tc := range []struct{ flag, schema string }{
+		{"", fctemplate.SchemaV3}, {"2", fctemplate.Schema}, {"3", fctemplate.SchemaV3},
+		{"0", ""}, {"1", ""}, {"4", ""}, {"bad", ""},
+	} {
+		t.Run("version="+tc.flag, func(t *testing.T) {
+			dst := filepath.Join(dir, "tpl-"+tc.flag)
+			args := []string{"-o", "json", "template", "build", "--out", dst, "--source", recipe,
+				"--helper", helper, "--envd", envd, "--disk-size-mib", "1"}
+			if tc.flag != "" {
+				args = append(args, "--manifest-version", tc.flag)
+			}
+			var out, diag bytes.Buffer
+			code := Run(t.Context(), args, bytes.NewReader(nil), &out, &diag)
+			if tc.schema == "" {
+				if code != 2 || !strings.Contains(out.String(), `"invalid_arguments"`) {
+					t.Fatalf("invalid version: exit=%d %s %s", code, &out, &diag)
+				}
+				return
+			}
+			m, err := fctemplate.Read(dst)
+			if code != 0 || err != nil || m.Schema != tc.schema || !strings.Contains(out.String(), `"manifestSchema":"`+tc.schema+`"`) {
+				t.Fatalf("built schema %q, exit=%d, err=%v %s %s", m.Schema, code, err, &out, &diag)
+			}
+		})
+	}
+}
+
 func TestTemplateBuildRejectsTamperedArtifactsAndBadInputs(t *testing.T) {
 	origBuild := templateBuildFunc
 	t.Cleanup(func() { templateBuildFunc = origBuild })

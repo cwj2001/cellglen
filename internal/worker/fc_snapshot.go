@@ -222,7 +222,7 @@ func (f *Firecracker) sharedDrive(ctx context.Context, base string) (string, err
 	}
 	stamp, cacheable := fcStampFromStat(&st)
 	if cacheable {
-		if digest, ok := fcVerifiedDigestCache.load(stamp); ok && digest == base {
+		if digest, ok := fcVerifiedDigestCache.load(stamp, false); ok && digest == base {
 			return path, nil
 		}
 	}
@@ -230,7 +230,7 @@ func (f *Firecracker) sharedDrive(ctx context.Context, base string) (string, err
 		return "", err
 	}
 	if cacheable && fcStampSettled(stamp, time.Now()) {
-		fcVerifiedDigestCache.store(stamp, base)
+		fcVerifiedDigestCache.store(stamp, false, base)
 	}
 	return path, nil
 }
