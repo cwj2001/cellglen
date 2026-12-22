@@ -10,10 +10,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/cwj2001/cellglen/internal/startup"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
@@ -135,14 +137,59 @@ func (m Manifest) Measure(dir string) (Manifest, error) {
 
 // MeasureContext is Measure with cancellation between artifact reads.
 func (m Manifest) MeasureContext(ctx context.Context, dir string) (Manifest, error) {
-	for _, a := range m.artifacts() {
-		size, digest, err := measureContext(ctx, filepath.Join(dir, a.name))
+	measured, err := m.measureArtifacts(dir, func(path string) (artifactStamp, string, error) {
+		return measureFile(ctx, path, false)
+	})
+	return measured.Manifest, err
+}
+
+const artifactCount = 3
+
+// MeasuredTemplate binds a build's manifest to the files that were hashed.
+// The stamps are only for the immediate handoff, never a persistent cache.
+type MeasuredTemplate struct {
+	Manifest Manifest
+	stamps   [artifactCount]artifactStamp
+}
+
+// MeasureForBuild also records settled stamps for checking publication.
+func (m Manifest) MeasureForBuild(ctx context.Context, dir string) (MeasuredTemplate, error) {
+	return m.measureArtifacts(dir, func(path string) (artifactStamp, string, error) {
+		return measureFile(ctx, path, true)
+	})
+}
+
+func (m Manifest) measureArtifacts(dir string, measure func(string) (artifactStamp, string, error)) (MeasuredTemplate, error) {
+	result := MeasuredTemplate{Manifest: m}
+	artifacts := result.Manifest.artifacts()
+	err := startup.Check(len(artifacts), len(artifacts), func(i int) error {
+		a := artifacts[i]
+		stamp, digest, err := measure(filepath.Join(dir, a.name))
 		if err != nil {
-			return m, err
+			return err
 		}
-		*a.size, *a.digest = size, digest
+		result.stamps[i] = stamp
+		*a.size, *a.digest = stamp.size, digest
+		return nil
+	})
+	if err != nil {
+		return result, err
 	}
-	return m, m.Validate()
+	return result, result.Manifest.Validate()
+}
+
+// ArtifactsUnchanged checks the paths without following a replacement symlink.
+func (m *MeasuredTemplate) ArtifactsUnchanged(dir string) bool {
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	for i, a := range m.Manifest.artifacts() {
+		if !m.stamps[i].matches(filepath.Join(dir, a.name)) {
+			return false
+		}
+	}
+	return true
 }
 
 type artifact struct {
@@ -151,8 +198,12 @@ type artifact struct {
 	digest *string
 }
 
-func (m *Manifest) artifacts() []artifact {
-	return []artifact{{"rootfs.ext4", &m.RootfsBytes, &m.RootfsSHA256}, {"snapshot.mem", &m.SnapshotMemBytes, &m.SnapshotMemSHA256}, {"snapshot.state", &m.SnapshotStateBytes, &m.SnapshotStateSHA256}}
+func (m *Manifest) artifacts() [artifactCount]artifact {
+	return [artifactCount]artifact{
+		{"rootfs.ext4", &m.RootfsBytes, &m.RootfsSHA256},
+		{"snapshot.mem", &m.SnapshotMemBytes, &m.SnapshotMemSHA256},
+		{"snapshot.state", &m.SnapshotStateBytes, &m.SnapshotStateSHA256},
+	}
 }
 
 // ValidateArtifacts checks every restore input, including byte lengths. A cache
@@ -197,34 +248,87 @@ func (m *Manifest) validateArtifacts(dir string, measure func(string) (int64, st
 }
 
 func measureContext(ctx context.Context, path string) (int64, string, error) {
+	stamp, digest, err := measureFile(ctx, path, false)
+	return stamp.size, digest, err
+}
+
+func measureFile(ctx context.Context, path string, settle bool) (artifactStamp, string, error) {
 	if err := ctx.Err(); err != nil {
-		return 0, "", err
+		return artifactStamp{}, "", err
 	}
 	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return 0, "", err
+		return artifactStamp{}, "", err
 	}
 	defer f.Close()
-	before, err := f.Stat()
+	before, err := statArtifact(f)
 	if err != nil {
-		return 0, "", err
+		return artifactStamp{}, "", err
 	}
-	if !before.Mode().IsRegular() || before.Size() < 1 {
-		return 0, "", fmt.Errorf("invalid template artifact %s", path)
+	stamp := before
+	if settle {
+		if err := stamp.settle(ctx); err != nil {
+			return artifactStamp{}, "", err
+		}
 	}
 	h := sha256.New()
-	n, err := io.Copy(h, contextReader{ctx: ctx, reader: f})
+	n, err := hashArtifact(ctx, h, f, before.size)
 	if err != nil {
-		return 0, "", err
+		return artifactStamp{}, "", err
 	}
-	after, err := f.Stat()
+	after, err := statArtifact(f)
 	if err != nil {
-		return 0, "", err
+		return artifactStamp{}, "", err
 	}
-	if n != before.Size() || after.Size() != before.Size() || after.ModTime() != before.ModTime() {
-		return 0, "", errors.New("template artifact changed during validation")
+	if n != before.size || after != before {
+		return artifactStamp{}, "", errors.New("template artifact changed during validation")
 	}
-	return n, hex.EncodeToString(h.Sum(nil)), nil
+	return stamp, hex.EncodeToString(h.Sum(nil)), nil
+}
+
+var hashBuffers = sync.Pool{New: func() any { return new([MiB]byte) }}
+var zeroBlock [MiB]byte // read-only; never used as a read buffer
+
+type artifactReader interface {
+	io.ReaderAt
+	io.Seeker
+}
+
+// ReadAt is independent of the file offset changed by sparse seeks. If a
+// filesystem stops supporting them, read the unprocessed suffix exactly once.
+func hashArtifact(ctx context.Context, h hash.Hash, f artifactReader, size int64) (int64, error) {
+	var buf *[MiB]byte
+	var pos int64
+	for pos < size {
+		if err := ctx.Err(); err != nil {
+			return pos, err
+		}
+		data, end, err := nextDataRange(f, pos, size)
+		if err != nil {
+			return pos, err
+		}
+		for pos < end {
+			if err := ctx.Err(); err != nil {
+				return pos, err
+			}
+			var chunk []byte
+			if pos < data {
+				chunk = zeroBlock[:min(MiB, data-pos)]
+			} else {
+				if buf == nil {
+					buf = hashBuffers.Get().(*[MiB]byte)
+					defer hashBuffers.Put(buf)
+				}
+				chunk = buf[:min(MiB, end-pos)]
+				if _, err := f.ReadAt(chunk, pos); err != nil {
+					return pos, err
+				}
+			}
+			n, _ := h.Write(chunk)
+			pos += int64(n)
+		}
+	}
+	return pos, ctx.Err()
 }
 
 type contextReader struct {

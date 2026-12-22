@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/fctemplate"
@@ -96,6 +97,72 @@ func TestFirecrackerTemplateStagingOwnership(t *testing.T) {
 	}
 	if _, err := os.Lstat(stage); !os.IsNotExist(err) {
 		t.Fatalf("interrupted staging survived startup: %v", err)
+	}
+}
+
+func TestFirecrackerParallelTemplateCachePublication(t *testing.T) {
+	c, first := fcTemplateFixture(t, 4)
+	makeExt4File(t, filepath.Join(c.TemplateDir, "rootfs.ext4"), first.RootfsBytes, 512)
+	first, err := first.Measure(c.TemplateDir)
+	fcMust(t, err)
+	writeFCTemplateManifest(t, c.TemplateDir, first)
+	firstID, err := first.Identity()
+	fcMust(t, err)
+	parent := filepath.Join(c.Home, "snapshots")
+	fcMust(t, os.MkdirAll(parent, 0700))
+	cold := fcValidatedTemplate{identity: firstID, cacheDir: filepath.Join(parent, "template-"+firstID), manifest: first}
+
+	// A pre-existing cache that hasn't yet been charged to this authority.
+	spec, second, dest := quotaTemplateSpec(t, c)
+	secondID, err := second.Identity()
+	fcMust(t, err)
+	warm := fcValidatedTemplate{identity: secondID, cacheDir: dest, manifest: second}
+	fcMust(t, publishFCTemplateDirWithQuota(c.Home, spec.Dir, &warm, nil))
+	fcMust(t, os.Remove(filepath.Join(dest, "template.json")))
+	n, _ := openDiskNumeric(t, filepath.Join(t.TempDir(), "state"), testDiskConfig(c.Home), testDiskFrame(), Guaranteed)
+
+	// Neither validation can finish until both have entered. Force the later
+	// index to fail first, then invalidate the actual staged copy at index 0.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	staged, checkedWarm := make(chan struct{}), make(chan struct{})
+	validate := func(dir string, m fctemplate.Manifest) error {
+		if m == first {
+			close(staged)
+			select {
+			case <-checkedWarm:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			if err := os.Remove(filepath.Join(dir, "snapshot.state")); err != nil {
+				return err
+			}
+		} else {
+			select {
+			case <-staged:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			defer close(checkedWarm)
+		}
+		return validateFCCache(dir, m)
+	}
+	jobs := []fcTemplatePublication{{sourceDir: c.TemplateDir, entry: &cold}, {sourceDir: spec.Dir, entry: &warm}}
+	err = publishFCTemplatesWithQuota(c.Home, jobs, n, validate)
+	if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "snapshot.state") {
+		t.Fatalf("expected overlapping validation and the first template's error, got %v", err)
+	}
+	entries, err := os.ReadDir(parent)
+	fcMust(t, err)
+	if len(entries) != 1 || entries[0].Name() != filepath.Base(dest) {
+		t.Fatalf("staging cleanup changed existing cache or left partial files: %v", entries)
+	}
+	var phase string
+	fcMust(t, n.db.QueryRow("SELECT phase FROM disk_cache WHERE key=?", "template:"+secondID).Scan(&phase))
+	want, err := fcTemplateCacheBytes(second)
+	fcMust(t, err)
+	if s := n.Status(); phase != "unknown" || s.CommittedCacheBytes != want || s.CommittedCacheInodes != DefaultTemplateCacheHostInodes {
+		t.Fatalf("expected only the existing cache to retain unknown custody: %s, %d/%d", phase, s.CommittedCacheBytes, s.CommittedCacheInodes)
 	}
 }
 

@@ -110,6 +110,7 @@ type executableIdentity struct{ device, inode uint64 }
 type resourceWaiter struct {
 	ctx              context.Context
 	sid, owner       string
+	vcpus            int
 	cpu, memory      int64
 	declaredMemory   int64
 	diskBytes        int64
@@ -805,12 +806,12 @@ func (n *NodeResources) Acquire(ctx context.Context, sid, owner string, cpu, mem
 // and host inodes. An optional verified guest inode count is persisted with
 // the reservation, without charging it against the host inode pool.
 func (n *NodeResources) AcquireWithDisk(ctx context.Context, sid, owner string, cpu, memory, rootfsBytes, diskInodes int64, guestInodes ...int64) (*StartupClaim, error) {
-	return n.acquireWithDisk(ctx, sid, owner, cpu, memory, rootfsBytes, 0, diskInodes, guestInodes...)
+	return n.acquireWithDisk(ctx, sid, owner, 1, cpu, memory, rootfsBytes, 0, diskInodes, guestInodes...)
 }
 
 // Only the guest rootfs is geometry-limited. Queue and persist the entire
 // private reservation so overlays compete for the same physical headroom.
-func (n *NodeResources) acquireWithDisk(ctx context.Context, sid, owner string, cpu, memory, rootfsBytes, extraBytes, diskInodes int64, guestInodes ...int64) (*StartupClaim, error) {
+func (n *NodeResources) acquireWithDisk(ctx context.Context, sid, owner string, vcpus int, cpu, memory, rootfsBytes, extraBytes, diskInodes int64, guestInodes ...int64) (*StartupClaim, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -863,7 +864,7 @@ func (n *NodeResources) acquireWithDisk(ctx context.Context, sid, owner string, 
 		return nil, fmt.Errorf("%w: startup queue full", ErrResourceUnavailable)
 	}
 	w := &resourceWaiter{
-		ctx: ctx, sid: sid, owner: owner, cpu: cpu, memory: memory, declaredMemory: declaredMemory,
+		ctx: ctx, sid: sid, owner: owner, vcpus: vcpus, cpu: cpu, memory: memory, declaredMemory: declaredMemory,
 		diskBytes: diskBytes, diskInodes: diskInodes, guestInodes: guest,
 		externalPersist: true, waitWriter: waitWriter, probe: make(chan struct{}),
 		admitted: make(chan struct{}), done: make(chan struct{}),
@@ -1102,7 +1103,7 @@ func (n *NodeResources) drainLocked() {
 				n.reservationErrorLocked(w, err)
 				break
 			}
-			c := &StartupClaim{node: n, sid: w.sid, cpu: w.cpu, memory: w.memory, diskBytes: w.diskBytes, diskInodes: w.diskInodes, guestInodes: w.guestInodes}
+			c := &StartupClaim{node: n, sid: w.sid, vcpus: w.vcpus, cpu: w.cpu, memory: w.memory, diskBytes: w.diskBytes, diskInodes: w.diskInodes, guestInodes: w.guestInodes}
 			w.lease, n.claims[w.sid] = c, c
 			n.cpu += w.cpu
 			n.pending += w.memory
@@ -1201,6 +1202,7 @@ type StartupClaim struct {
 	opMu                            sync.Mutex
 	node                            *NodeResources
 	sid                             string
+	vcpus                           int // declared geometry, independent of the startup milliCPU forecast
 	cpu, memory                     int64
 	diskBytes, diskInodes           int64
 	guestInodes, pendingGuestInodes int64

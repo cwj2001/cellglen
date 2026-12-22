@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/startup"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
@@ -232,7 +233,9 @@ func hashFile(ctx context.Context, path string) (string, error) {
 	}
 	defer f.Close()
 	h := sha256.New()
-	if _, e = io.Copy(h, contextReader{ctx: ctx, reader: f}); e != nil {
+	buf := hashBuffers.Get().(*[MiB]byte)
+	defer hashBuffers.Put(buf)
+	if _, e = io.CopyBuffer(h, contextReader{ctx: ctx, reader: f}, buf[:]); e != nil {
 		return "", e
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
@@ -455,7 +458,25 @@ func exportContainerTree(ctx context.Context, stderr io.Writer, useSudo bool, ru
 // boots a temporary Firecracker VM as jail.NodeUID via the root-owned helper,
 // captures a pristine snapshot, and writes a verified firecracker.template/2
 // manifest to o.Out.
-func Build(ctx context.Context, o BuildOptions) (err error) {
+func Build(ctx context.Context, o BuildOptions) error {
+	_, err := BuildVerified(ctx, o)
+	return err
+}
+
+// ErrArtifactsChanged reports a failed integrity check during publication.
+var ErrArtifactsChanged = errors.New("template artifacts changed during build")
+
+// BuildVerified returns the measurement used to publish template.json so the
+// caller can verify the immediate handoff without hashing unchanged files again.
+func BuildVerified(ctx context.Context, o BuildOptions) (*MeasuredTemplate, error) {
+	var measured MeasuredTemplate
+	if err := build(ctx, o, &measured); err != nil {
+		return nil, err
+	}
+	return &measured, nil
+}
+
+func build(ctx context.Context, o BuildOptions, measured *MeasuredTemplate) (err error) {
 	if err := ValidateBuildOptions(o); err != nil {
 		return err
 	}
@@ -623,39 +644,72 @@ func Build(ctx context.Context, o BuildOptions) (err error) {
 		return e
 	}
 	meta := Manifest{Schema: Schema, VCPUs: o.VCPUs, MemMiB: o.Memory, DiskSizeMB: o.DiskMiB, DrivePath: firecracker.JailDisk, VolumeSlots: o.VolumeSlots, Vsock: o.Vsock}
-	for _, asset := range []struct {
+	assets := []struct {
 		path   string
 		digest *string
 	}{
 		{binary, &meta.FirecrackerSHA256}, {kernel, &meta.KernelSHA256},
 		{o.Envd, &meta.EnvdSHA256}, {o.BaseImageDiskPath, &meta.BaseImageSHA256},
-	} {
+	}
+	if e = startup.Check(len(assets), len(assets), func(i int) error {
+		asset := assets[i]
 		if asset.path == "" {
-			continue
+			return nil
 		}
-		*asset.digest, e = hashFile(ctx, asset.path)
-		if e != nil {
-			return e
-		}
+		digest, err := hashFile(ctx, asset.path)
+		*asset.digest = digest
+		return err
+	}); e != nil {
+		return e
 	}
-	meta, e = meta.MeasureContext(ctx, o.Out)
+	*measured, e = meta.MeasureForBuild(ctx, o.Out)
 	if e != nil {
 		return e
 	}
-	if e = WriteAppManifest(o); e != nil {
-		return e
-	}
-	if e = ctx.Err(); e != nil {
-		return e
-	}
-	b, e := json.MarshalIndent(meta, "", "  ")
-	if e != nil {
-		return e
-	}
-	if e = os.WriteFile(filepath.Join(o.Out, "template.json"), append(b, '\n'), 0644); e != nil {
+	if e = measured.publish(ctx, o); e != nil {
 		return e
 	}
 	fmt.Fprintf(stdout, "template ready: %s\n", o.Out)
+	return nil
+}
+
+func (m *MeasuredTemplate) publish(ctx context.Context, o BuildOptions) error {
+	if err := WriteAppManifest(o); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !m.ArtifactsUnchanged(o.Out) {
+		if err := m.Manifest.ValidateArtifactsContext(ctx, o.Out); err != nil {
+			return errors.Join(ErrArtifactsChanged, err)
+		}
+	}
+	b, err := json.MarshalIndent(m.Manifest, "", "  ")
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(o.Out, ".template-*.json")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(append(b, '\n'))
+	if err == nil {
+		err = f.Chmod(0644)
+	}
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	marker := filepath.Join(o.Out, "template.json")
+	if err := os.Rename(f.Name(), marker); err != nil {
+		return err
+	}
+	if !m.ArtifactsUnchanged(o.Out) {
+		if err := m.Manifest.ValidateArtifactsContext(ctx, o.Out); err != nil {
+			return errors.Join(ErrArtifactsChanged, err, os.Remove(marker))
+		}
+	}
 	return nil
 }
 

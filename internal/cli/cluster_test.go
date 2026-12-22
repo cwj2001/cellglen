@@ -143,6 +143,7 @@ func TestClusterEndToEndLifecycleDeploymentCheckAndLiveTLS(t *testing.T) {
 		"--advertise", "127.0.0.1:8443",
 		"--postgres-dsn-file", pgDSN,
 		"--tls-host", "ctrl.cluster.test",
+		"--vcpus", "4",
 	}, "table", &out, &diag)
 	if exit != 0 {
 		t.Fatalf("cluster init failed: exit=%d out=%s diag=%s", exit, out.String(), diag.String())
@@ -203,7 +204,7 @@ func TestClusterEndToEndLifecycleDeploymentCheckAndLiveTLS(t *testing.T) {
 		t.Fatalf("gateway-bundle with 0 nodes should fail: exit=%d out=%s", exit, out.String())
 	}
 
-	// 4. Generate 2 node bundles (worker-1 with R1 disk quota, worker-2 default).
+	// 4. Generate two node bundles with scaled and explicitly flat CPU quotas.
 	w1Bundle := filepath.Join(root, "worker-1.tar.gz")
 	out.Reset()
 	diag.Reset()
@@ -237,6 +238,7 @@ func TestClusterEndToEndLifecycleDeploymentCheckAndLiveTLS(t *testing.T) {
 		"--advertise", "127.0.0.1:9444",
 		"--node-dir", "/srv/cellglen-node",
 		"--max-instances", "8",
+		"--cpu-quota-us", "175000",
 		"--out", w2Bundle,
 	}, "json", &out, &diag)
 	if exit != 0 {
@@ -364,6 +366,16 @@ func TestClusterEndToEndLifecycleDeploymentCheckAndLiveTLS(t *testing.T) {
 		w1Cfg.NodeResources.RuntimeCPU == nil || w1Cfg.NodeResources.RuntimeCPU.Root != "/sys/fs/cgroup/cellglen-workload" ||
 		w1Cfg.TLS.CertFile != filepath.Join(w1Dir, "tls", "node.crt") {
 		t.Fatalf("worker-1 paths not cleanly rewritten: %+v", w1Cfg)
+	}
+	if p := w1Cfg.NodeResources.RuntimeCPU; w1Cfg.Worker.CPUCount != 4 || !p.ScaleByVCPU || p.QuotaUS != 100000 || p.PeriodUS != 100000 {
+		t.Fatalf("worker-1 did not get a per-vCPU base quota: %+v", p)
+	}
+	w2Cfg, err := nodeagent.Load(filepath.Join(w2Dir, "config", "node-agent.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := w2Cfg.NodeResources.RuntimeCPU; p == nil || p.ScaleByVCPU || p.QuotaUS != 175000 {
+		t.Fatalf("worker-2 lost its explicit flat quota: %+v", p)
 	}
 	helperRaw, err := os.ReadFile(filepath.Join(w1Dir, "config", "vmm-helper.json"))
 	if err != nil {

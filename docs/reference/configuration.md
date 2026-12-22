@@ -288,10 +288,12 @@ Enforces per-sandbox running CPU limits inside an operator-delegated cgroup-v2 w
 | Field | Requirement |
 | --- | --- |
 | `root` | Canonical absolute delegated workload subtree (must match `vmm-helper.json` `cgroupRoot`); CPU controller enabled for children, finite parent `cpu.max`, no management processes. |
-| `quotaUS` | Per-run CPU ceiling in microseconds (`>= 1000`, `<= int64 max`); `quotaUS / periodUS` cannot exceed parent ratio. |
+| `quotaUS` | CPU quota in microseconds (`>= 1000`, `<= int64 max`); `quotaUS / periodUS` cannot exceed the parent ratio. |
+| `scaleByVcpu` | Optional, defaults to `false` (one flat `quotaUS` per sandbox). When `true`, each new run gets `quotaUS` times its vCPU count, capped at the delegated parent's capacity. Existing runs keep their original limits. |
 | `periodUS` | Period in microseconds (`1000..1000000`, no default). |
 | `weight` | Relative CPU share (`1..10000`); sets share only, not an absolute floor. |
 
+- **Generated defaults**: `cellglen init` and `cellglen cluster node-bundle` set `scaleByVcpu: true` and `quotaUS` equal to `--cpu-period-us` (default `100000`). For example, a four-vCPU sandbox gets `400000 100000` if the parent allows it. Passing `--cpu-quota-us` sets a flat limit for every sandbox; explicit `0` uses the default template's vCPU count times the period as that flat limit.
 - **Enrollment & recovery**: enroll only on a fresh or drained pool. A fully drained node can reopen after a host reboot or cgroup recreation with the same authority and CPU policy. Any remaining reservation or CPU run requires the original boot and delegated root. Never wipe state directories to bypass this check.
 - **Release & helper delegation**: uncertain launches hold resources until the VMM exits and its cgroup is removed. `vmm-helper` places Firecracker VMMs into per-sandbox workload cgroups while keeping network helpers in the management cgroup.
 

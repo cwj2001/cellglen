@@ -122,7 +122,8 @@ Options:
   --slots N                     Jailed VMM network/UID slots (default: 64)
   --vmm-state-dir PATH          Root-owned nosuid,noexec helper stateDir (default: /var/lib/cellglen-vmm)
   --cgroup-root PATH            Delegated cgroup v2 subtree (default: /sys/fs/cgroup/cellglen-workload)
-  --cpu-quota-us N              Per-sandbox cgroup v2 cpu.max quota us (default: vcpus * cpu-period-us)
+  --cpu-quota-us N              Fixed quota us per sandbox (omit: one CPU period per vCPU;
+                                0: fixed quota based on the default template's vCPUs)
   --cpu-period-us N             Per-sandbox cgroup v2 cpu.max period us 1000..1000000 (default: 100000)
   --cpu-weight N                Per-sandbox cgroup v2 cpu.weight 1..10000 (default: 100)
   --memory-pool-mb N            Guaranteed RAM pool MiB (default: 4096)
@@ -310,6 +311,7 @@ type clusterNodeBundleOptions struct {
 	vmmStateDir      string
 	cgroupRoot       string
 	cpuQuotaUS       uint64
+	cpuQuotaExplicit bool
 	cpuPeriodUS      uint64
 	cpuWeight        uint64
 	memoryPoolMB     int
@@ -1389,8 +1391,11 @@ func parseClusterNodeBundleArgs(args []string) (clusterNodeBundleOptions, helpKi
 		return o, helpNone, hintErr("unexpected positional argument")
 	}
 	f.Visit(func(fl *flag.Flag) {
-		if fl.Name == "listen" {
+		switch fl.Name {
+		case "listen":
 			o.listenExplicit = true
+		case "cpu-quota-us":
+			o.cpuQuotaExplicit = true
 		}
 	})
 
@@ -1540,10 +1545,7 @@ func executeClusterNodeBundle(opts clusterNodeBundleOptions) (clusterNodeBundleR
 	if opts.memoryPoolMB < state.MemoryMB || opts.memoryPoolMB > 16*1024*1024 {
 		return res, "invalid_arguments", 2
 	}
-	resolvedCPUQuota := opts.cpuQuotaUS
-	if resolvedCPUQuota == 0 {
-		resolvedCPUQuota = uint64(state.VCPUs) * opts.cpuPeriodUS
-	}
+	resolvedCPUQuota := resolveCPUQuota(opts.cpuQuotaUS, opts.cpuPeriodUS, state.VCPUs, opts.cpuQuotaExplicit)
 	if resolvedCPUQuota < 1000 || resolvedCPUQuota > math.MaxInt64 {
 		return res, "invalid_arguments", 2
 	}
@@ -1648,10 +1650,11 @@ func executeClusterNodeBundle(opts clusterNodeBundleOptions) (clusterNodeBundleR
 		StartupCPUMilliPerVCPU: 1000,
 		StartupMemoryPercent:   100,
 		RuntimeCPU: &worker.RuntimeCPUConfig{
-			Root:     opts.cgroupRoot,
-			QuotaUS:  resolvedCPUQuota,
-			PeriodUS: opts.cpuPeriodUS,
-			Weight:   opts.cpuWeight,
+			Root:        opts.cgroupRoot,
+			QuotaUS:     resolvedCPUQuota,
+			PeriodUS:    opts.cpuPeriodUS,
+			Weight:      opts.cpuWeight,
+			ScaleByVCPU: !opts.cpuQuotaExplicit,
 		},
 	}
 	if opts.enableDiskQuota {

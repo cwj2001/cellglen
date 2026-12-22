@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -153,7 +154,7 @@ func TestInitGeneratesStrictSingleHostDeployment(t *testing.T) {
 	if len(cfg.Worker.Templates) != 1 || cfg.Worker.Templates[0].ID != "agent-base" || cfg.Worker.Templates[0].CPUCount != 2 || cfg.Worker.Templates[0].MemoryMB != 1024 || cfg.Worker.Templates[0].DiskSizeMB != 2048 {
 		t.Fatalf("unexpected worker.templates: %+v", cfg.Worker.Templates)
 	}
-	if cfg.NodeResources.RuntimeCPU == nil || cfg.NodeResources.RuntimeCPU.Root != "/sys/fs/cgroup/cellglen-workload" || cfg.NodeResources.RuntimeCPU.QuotaUS != 200000 || cfg.NodeResources.RuntimeCPU.PeriodUS != 100000 || cfg.NodeResources.RuntimeCPU.Weight != 100 {
+	if cfg.NodeResources.RuntimeCPU == nil || cfg.NodeResources.RuntimeCPU.Root != "/sys/fs/cgroup/cellglen-workload" || !cfg.NodeResources.RuntimeCPU.ScaleByVCPU || cfg.NodeResources.RuntimeCPU.QuotaUS != 100000 || cfg.NodeResources.RuntimeCPU.PeriodUS != 100000 || cfg.NodeResources.RuntimeCPU.Weight != 100 {
 		t.Fatalf("runtimeCPU not enrolled with expected cgroup/quota defaults: %+v", cfg.NodeResources.RuntimeCPU)
 	}
 	if cfg.NodeResources.Disk == nil || cfg.NodeResources.Disk.Root != filepath.Join(target, "home") {
@@ -193,6 +194,9 @@ func TestInitGeneratesStrictSingleHostDeployment(t *testing.T) {
 		t.Fatalf("vmm-helper cgroupRoot %q != sandboxd runtimeCPU.root %q", jail.CgroupRoot, cfg.NodeResources.RuntimeCPU.Root)
 	}
 	joinedSteps := strings.Join(res.NextSteps, "\n")
+	if res.CPUQuotaUS != 200000 || !strings.Contains(joinedSteps, "cpu.max=800000 100000") {
+		t.Fatalf("wrong default template or delegated quota: %d, %s", res.CPUQuotaUS, joinedSteps)
+	}
 	for _, want := range []string{"artifacts fetch", "host setup", "doctor", "template build", "--storage-mode none", "cgroup.subtree_control", "cpu.max"} {
 		if !strings.Contains(joinedSteps, want) {
 			t.Fatalf("init nextSteps missing %q:\n%s", want, joinedSteps)
@@ -315,6 +319,41 @@ func TestInitGeneratesStrictSingleHostDeployment(t *testing.T) {
 		t.Fatalf("role mTLS request failed: err=%v resp=%v", err, resp2)
 	}
 	resp2.Body.Close()
+}
+
+func TestInitRuntimeCPUQuotaFlags(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		args         []string
+		scale        bool
+		base, parent uint64
+	}{
+		{"default", nil, true, 100000, 800000},
+		{"custom period", []string{"--vcpus", "4", "--cpu-period-us", "75000"}, true, 75000, 2400000},
+		{"explicit", []string{"--vcpus", "8", "--cpu-quota-us", "125000"}, false, 125000, 1000000},
+		{"explicit zero", []string{"--vcpus", "2", "--cpu-quota-us=0"}, false, 200000, 1600000},
+		{"saturated parent", []string{"--vcpus", "8", "--cpu-quota-us", "9223372036854775807"}, false, math.MaxInt64, math.MaxInt64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{"--dir", t.TempDir(), "--node-uid", "1000"}, tc.args...)
+			opts, _, err := parseInitArgs(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := buildInitNodeResources(opts, filepath.Join(opts.dir, "resources"), filepath.Join(opts.dir, "home"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := cfg.RuntimeCPU
+			encoded, err := json.Marshal(p)
+			if err != nil || p == nil || p.QuotaUS != tc.base || p.ScaleByVCPU != tc.scale || bytes.Contains(encoded, []byte(`"scaleByVcpu"`)) != tc.scale {
+				t.Fatalf("generated runtimeCPU: %s, %v", encoded, err)
+			}
+			if quota, period := computeNodeParentCPUMax(p, opts.maxInstances, opts.vcpus); quota != tc.parent || period != p.PeriodUS {
+				t.Fatalf("delegated cpu.max = %d %d, want %d %d", quota, period, tc.parent, p.PeriodUS)
+			}
+		})
+	}
 }
 
 func TestInitRefusesOverwriteAndUnsafeTargets(t *testing.T) {

@@ -396,8 +396,8 @@ func locateTemplateRecipe(explicit, exe string, browser bool) (string, error) {
 // templateExecutableFunc is overridden only in unit tests for bundled envd auto-detection.
 var templateExecutableFunc = os.Executable
 
-// templateBuildFunc is overridden only in unit tests to exercise in-process builds without Docker/KVM.
-var templateBuildFunc = fctemplate.Build
+// A non-nil override has no trusted measurement and requires full validation.
+var templateBuildFunc func(context.Context, fctemplate.BuildOptions) error
 
 func locateEnvd(explicit string) (string, error) {
 	return locateEnvdForExe(explicit, "")
@@ -508,19 +508,22 @@ func executeTemplateBuild(ctx context.Context, opts templateBuildOptions, mode s
 		buildOpts.Stdout = io.Discard
 		buildOpts.Stderr = io.Discard
 	}
-	if err := templateBuildFunc(ctx, buildOpts); err != nil {
+	var measured *fctemplate.MeasuredTemplate
+	if templateBuildFunc == nil {
+		measured, err = fctemplate.BuildVerified(ctx, buildOpts)
+	} else {
+		err = templateBuildFunc(ctx, buildOpts)
+	}
+	if errors.Is(err, fctemplate.ErrArtifactsChanged) {
+		return templateBuildResult{}, "invalid_template_artifacts", 1
+	}
+	if err != nil {
 		return templateBuildResult{}, "template_build_failed", 1
 	}
 
-	manifest, err := fctemplate.Read(opts.out)
-	if err != nil {
-		return templateBuildResult{}, "invalid_template_manifest", 1
-	}
-	if manifest.VCPUs != opts.vcpus || manifest.MemMiB != opts.memory || manifest.DiskSizeMB != opts.diskSizeMiB {
-		return templateBuildResult{}, "template_geometry_mismatch", 1
-	}
-	if err := manifest.ValidateArtifacts(opts.out); err != nil {
-		return templateBuildResult{}, "invalid_template_artifacts", 1
+	manifest, code := readBuiltTemplate(opts, measured)
+	if code != "" {
+		return templateBuildResult{}, code, 1
 	}
 	identity, err := manifest.Identity()
 	if err != nil {
@@ -529,4 +532,20 @@ func executeTemplateBuild(ctx context.Context, opts templateBuildOptions, mode s
 	res.ManifestSchema = manifest.Schema
 	res.ManifestIdentity = identity
 	return res, "", 0
+}
+
+func readBuiltTemplate(opts templateBuildOptions, measured *fctemplate.MeasuredTemplate) (fctemplate.Manifest, string) {
+	manifest, err := fctemplate.Read(opts.out)
+	if err != nil || measured != nil && manifest != measured.Manifest {
+		return fctemplate.Manifest{}, "invalid_template_manifest"
+	}
+	if manifest.VCPUs != opts.vcpus || manifest.MemMiB != opts.memory || manifest.DiskSizeMB != opts.diskSizeMiB {
+		return fctemplate.Manifest{}, "template_geometry_mismatch"
+	}
+	if measured == nil || !measured.ArtifactsUnchanged(opts.out) {
+		if err := manifest.ValidateArtifacts(opts.out); err != nil {
+			return fctemplate.Manifest{}, "invalid_template_artifacts"
+		}
+	}
+	return manifest, ""
 }

@@ -12,9 +12,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"golang.org/x/sys/unix"
 )
 
 func setupTemplateStubFixture(t *testing.T, _ string) (dir, recipeDir, unusedStub, helperFile, envdFile string) {
@@ -87,6 +89,108 @@ func writeValidSyntheticTemplate(opts fctemplate.BuildOptions) error {
 		return err
 	}
 	return os.WriteFile(filepath.Join(opts.Out, "template.json"), b, 0644)
+}
+
+func TestReadBuiltTemplateChecksMeasurement(t *testing.T) {
+	fixture := func(t *testing.T) (templateBuildOptions, *fctemplate.MeasuredTemplate) {
+		t.Helper()
+		opts := templateBuildOptions{out: t.TempDir(), vcpus: 1, memory: 128, diskSizeMiB: 1}
+		if err := writeValidSyntheticTemplate(fctemplate.BuildOptions{
+			Out: opts.out, VCPUs: opts.vcpus, Memory: opts.memory, DiskMiB: opts.diskSizeMiB,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		m, err := fctemplate.Read(opts.out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		measured, err := m.MeasureForBuild(t.Context(), opts.out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return opts, &measured
+	}
+
+	t.Run("unchanged skips reads and metadata change rehashes", func(t *testing.T) {
+		opts, measured := fixture(t)
+		fd, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unix.Close(fd)
+		for _, name := range []string{"rootfs.ext4", "snapshot.mem", "snapshot.state"} {
+			if _, err := unix.InotifyAddWatch(fd, filepath.Join(opts.out, name), unix.IN_OPEN); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got, code := readBuiltTemplate(opts, measured); code != "" || got != measured.Manifest {
+			t.Fatalf("unchanged template: %+v, %s", got, code)
+		}
+		var events [4096]byte
+		if n, err := unix.Read(fd, events[:]); !errors.Is(err, unix.EAGAIN) {
+			t.Fatalf("reopened measured artifacts: event bytes=%d err=%v", n, err)
+		}
+
+		// A changed stamp is not itself corruption. Recheck the actual bytes.
+		past := time.Unix(1000, 0)
+		if err := os.Chtimes(filepath.Join(opts.out, "snapshot.state"), past, past); err != nil {
+			t.Fatal(err)
+		}
+		if got, code := readBuiltTemplate(opts, measured); code != "" || got != measured.Manifest {
+			t.Fatalf("metadata-only change: %+v, %s", got, code)
+		}
+		if n, err := unix.Read(fd, events[:]); err != nil || n <= 0 {
+			t.Fatalf("changed stamp did not trigger validation: event bytes=%d err=%v", n, err)
+		}
+	})
+
+	t.Run("same size and restored mtime", func(t *testing.T) {
+		opts, measured := fixture(t)
+		path := filepath.Join(opts.out, "snapshot.mem")
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, bytes.Repeat([]byte{'x'}, int(info.Size())), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		if _, code := readBuiltTemplate(opts, measured); code != "invalid_template_artifacts" {
+			t.Fatalf("tampered snapshot returned %q", code)
+		}
+	})
+
+	t.Run("symlink to measured inode", func(t *testing.T) {
+		opts, measured := fixture(t)
+		path := filepath.Join(opts.out, "rootfs.ext4")
+		if err := os.Rename(path, path+".old"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(path+".old", path); err != nil {
+			t.Fatal(err)
+		}
+		if _, code := readBuiltTemplate(opts, measured); code != "invalid_template_artifacts" {
+			t.Fatalf("symlinked artifact returned %q", code)
+		}
+	})
+
+	t.Run("different valid manifest", func(t *testing.T) {
+		opts, measured := fixture(t)
+		changed := measured.Manifest
+		changed.KernelSHA256 = strings.Repeat("b", 64)
+		data, err := json.Marshal(changed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(opts.out, "template.json"), data, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, code := readBuiltTemplate(opts, measured); code != "invalid_template_manifest" {
+			t.Fatalf("substituted manifest returned %q", code)
+		}
+	})
 }
 
 func TestTemplateBuildDryRunAndInProcessExecution(t *testing.T) {

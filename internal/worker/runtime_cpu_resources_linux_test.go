@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/url"
 	"os"
@@ -180,9 +181,14 @@ func runtimeCPUSQLReservation(t *testing.T, n *NodeResources, sid string) {
 
 func runtimeCPUSQLIntent(t *testing.T, n *NodeResources, sid string) RuntimeCPUReceipt {
 	t.Helper()
-	operation := "1234567890abcdef1234567890abcdef"
+	return runtimeCPUSQLIntentWithQuota(t, n, sid, n.cfg.RuntimeCPU.QuotaUS)
+}
+
+func runtimeCPUSQLIntentWithQuota(t *testing.T, n *NodeResources, sid string, quota uint64) RuntimeCPUReceipt {
+	t.Helper()
+	operation := digestBytes([]byte(sid))[:32]
 	r := n.runtimeCPU.receipt
-	r.Spec = RuntimeCPURunSpec{Name: "run-" + operation, PoolID: n.identity, Home: "/owned/home", OperationID: operation, Limit: RuntimeCPULimit{QuotaUS: n.cfg.RuntimeCPU.QuotaUS, PeriodUS: n.cfg.RuntimeCPU.PeriodUS}, Weight: n.cfg.RuntimeCPU.Weight}
+	r.Spec = RuntimeCPURunSpec{Name: "run-" + operation, PoolID: n.identity, Home: "/owned/home", OperationID: operation, Limit: RuntimeCPULimit{QuotaUS: quota, PeriodUS: n.cfg.RuntimeCPU.PeriodUS}, Weight: n.cfg.RuntimeCPU.Weight}
 	encoded, err := runtimeCPUEncodeReceipt(r)
 	if err != nil {
 		t.Fatal(err)
@@ -191,6 +197,155 @@ func runtimeCPUSQLIntent(t *testing.T, n *NodeResources, sid string) RuntimeCPUR
 		t.Fatal(err)
 	}
 	return r
+}
+
+func TestRuntimeCPUStartupClaimQuota(t *testing.T) {
+	parent := RuntimeCPULimit{QuotaUS: 1200000, PeriodUS: 100000}
+	for _, tc := range []struct {
+		name          string
+		scale         bool
+		vcpus         int
+		quota, period uint64
+		parent        RuntimeCPULimit
+		want          uint64
+	}{
+		{"flat 1c", false, 1, 150000, 100000, parent, 150000},
+		{"flat 8c", false, 8, 150000, 100000, parent, 150000},
+		{"unspecified geometry", true, 0, 100000, 100000, parent, 100000},
+		{"1c", true, 1, 100000, 100000, parent, 100000},
+		{"2c", true, 2, 100000, 100000, parent, 200000},
+		{"4c", true, 4, 100000, 100000, parent, 400000},
+		{"8c", true, 8, 100000, 100000, parent, 800000},
+		{"16c capped to 12c", true, 16, 100000, 100000, parent, 1200000},
+		{"half core per vCPU", true, 4, 35000, 70000, parent, 140000},
+		{"unequal periods round down", true, 8, 100000, 100000, RuntimeCPULimit{250001, 60000}, 416668},
+		{"minimum", true, 2, 1000, 1000, RuntimeCPULimit{1000, 1000}, 1000},
+		{"wide products", true, 8, math.MaxInt64 / 2, 100000, RuntimeCPULimit{math.MaxInt64 - 1, 100000}, math.MaxInt64 - 1},
+		{"wide quotient", true, 32, math.MaxInt64 / 2, 1000000, RuntimeCPULimit{math.MaxInt64, 1000}, math.MaxInt64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "node"))
+			p := n.cfg.RuntimeCPU
+			p.QuotaUS, p.PeriodUS, p.ScaleByVCPU = tc.quota, tc.period, tc.scale
+			n.runtimeCPU.receipt.ParentLimit = tc.parent
+			n.runtimeCPU.root.limit = tc.parent
+			fcMust(t, n.validateRuntimeCPUCeiling())
+			runtimeCPUEnrollSQL(t, n)
+			n.cfg.StartupMemoryPercent = 100
+			n.frame = resourceFrame{at: time.Now(), capacity: 4000, freeCPU: 4000, memory: 16 << 30, memoryTotal: 32 << 30}
+			// Keep startup demand constant: it must not determine the run quota.
+			claim, err := n.acquireWithDisk(t.Context(), "sandbox", "/owned/home", tc.vcpus, 500, 128<<20, 0, 0, 0)
+			fcMust(t, err)
+			// The SQL fixture has a closed root. CreateRun validates the actual
+			// spec before this refusal, leaving the durable pre-mkdir intent.
+			if err := claim.BeginNative(); err == nil || !strings.Contains(err.Error(), "root closed") {
+				t.Fatalf("expected a valid intent to reach the closed root: %v", err)
+			}
+			record, err := n.readRuntimeCPURun(claim.sid)
+			fcMust(t, err)
+			if got := record.receipt.Spec.Limit; got != (RuntimeCPULimit{tc.want, tc.period}) || record.state != "intent" {
+				t.Fatalf("persisted %s limit %+v, want %d %d", record.state, got, tc.want, tc.period)
+			}
+			fcMust(t, claim.Finish(false, false))
+		})
+	}
+}
+
+func TestRuntimeCPUScaledQuotaClampsToFirecrackerMaximum(t *testing.T) {
+	p := RuntimeCPUConfig{QuotaUS: 100000, PeriodUS: 100000}
+	vcpus := maxFirecrackerVCPUs + 1
+	// Leave enough parent capacity that only the vCPU limit can cap the quota.
+	parent := RuntimeCPULimit{QuotaUS: uint64(vcpus) * p.QuotaUS, PeriodUS: p.PeriodUS}
+	limit := RuntimeCPULimit{QuotaUS: p.scaledQuotaUS(parent, vcpus), PeriodUS: p.PeriodUS}
+	if want := maxFirecrackerVCPUs * p.QuotaUS; limit.QuotaUS != want {
+		t.Fatalf("scaled quota for %d vCPUs = %d, want %d", vcpus, limit.QuotaUS, want)
+	}
+	if !p.matchesRunLimit(limit, parent) {
+		t.Fatalf("scaled limit %+v rejected by readback", limit)
+	}
+}
+
+func TestRuntimeCPUHeterogeneousRecovery(t *testing.T) {
+	// Use the same ordinary-file observation seam as the recovery tests, with
+	// independent child identities and the real SQLite policy and run ledger.
+	_, path, id := runtimeCPUTestRoot(t)
+	boot, err := runtimeCPUReadBootID()
+	fcMust(t, err)
+	root := RuntimeCPUReceipt{BootID: boot, RootPath: path, Root: id, ParentLimit: RuntimeCPULimit{1200000, 100000}}
+	runtimeCPUTestWrite(t, path, "cpu.max", "1200000 100000\n")
+	state := filepath.Join(t.TempDir(), "node")
+	open := func(scale bool) *NodeResources {
+		t.Helper()
+		n := runtimeCPUSQLAuthority(t, state)
+		n.cfg.RuntimeCPU.Root, n.cfg.RuntimeCPU.ScaleByVCPU = path, scale
+		n.runtimeCPU.root = runtimeCPURecoveryTestRoot(t, root)
+		n.runtimeCPU.receipt = n.runtimeCPU.root.Receipt()
+		runtimeCPUEnrollSQL(t, n)
+		fcMust(t, n.verifyRuntimeCPUPolicy())
+		return n
+	}
+	first := open(true)
+	originals := make(map[string]RuntimeCPUReceipt)
+	for sid, quota := range map[string]uint64{"one": 100000, "eight": 800000} {
+		runtimeCPUSQLReservation(t, first, sid)
+		r := runtimeCPUSQLIntentWithQuota(t, first, sid, quota)
+		encoded, err := runtimeCPUEncodeReceipt(r)
+		fcMust(t, err)
+		child := filepath.Join(path, r.Spec.Name)
+		fcMust(t, os.Mkdir(child, 0700))
+		dir, err := runtimeCPUOpenDirectory(child)
+		fcMust(t, err)
+		r.Child, err = runtimeCPUIdentity(dir)
+		fcMust(t, dir.Close())
+		fcMust(t, err)
+		runtimeCPUTestWrite(t, child, "cgroup.type", "domain\n")
+		runtimeCPUTestWrite(t, child, "cpu.max", fmt.Sprintf("%d 100000\n", quota))
+		runtimeCPUTestWrite(t, child, "cpu.weight", "100\n")
+		r.Created, r.Configured = true, true
+		fcMust(t, first.persistRuntimeCPUReceipt(sid, r.Spec.OperationID, encoded, r, "configured"))
+		originals[sid] = r
+	}
+	fcMust(t, first.db.Close())
+
+	// Reopen with scaling disabled and enabled again. Neither switch may
+	// reinterpret a live run, change the base policy, or repair child drift.
+	for _, scale := range []bool{false, true} {
+		n := open(scale)
+		fcMust(t, n.recoverRuntimeCPURuns())
+		for sid, want := range originals {
+			run := n.runtimeCPU.runs[sid]
+			if run == nil || run.Receipt() != want {
+				t.Fatalf("scale=%t: original %s receipt not recovered", scale, sid)
+			}
+			fcMust(t, run.verifyConfiguration())
+		}
+		if scale {
+			runtimeCPUTestWrite(t, filepath.Join(path, originals["eight"].Spec.Name), "cpu.max", "100000 100000\n")
+			if err := n.runtimeCPU.runs["eight"].verifyConfiguration(); err == nil {
+				t.Fatal("accepted a live 8c child reset to the flat quota")
+			}
+		}
+		fcMust(t, n.closeRuntimeCPU())
+		fcMust(t, n.db.Close())
+	}
+}
+
+func TestRuntimeCPURejectsImpossibleReceiptLimits(t *testing.T) {
+	n := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "node"))
+	n.cfg.RuntimeCPU.ScaleByVCPU = true
+	runtimeCPUEnrollSQL(t, n)
+	runtimeCPUSQLReservation(t, n, "original")
+	r := runtimeCPUSQLIntent(t, n, "original")
+	for _, limit := range []RuntimeCPULimit{{99999, 100000}, {100001, 100000}, {500000, 100000}, {200000, 99999}} {
+		r.Spec.Limit = limit
+		encoded, err := runtimeCPUEncodeReceipt(r)
+		fcMust(t, err)
+		_, err = n.db.Exec("UPDATE runtime_cpu_run SET receipt=? WHERE sid='original'", encoded)
+		fcMust(t, err)
+		if _, err := n.readRuntimeCPURun("original"); err == nil {
+			t.Fatalf("accepted impossible original limit %+v", limit)
+		}
+	}
 }
 
 type runtimeCPUCountingReader struct {

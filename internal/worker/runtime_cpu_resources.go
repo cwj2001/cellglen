@@ -18,13 +18,15 @@ import (
 
 // RuntimeCPUConfig is an explicit per-run ceiling under a preexisting exclusively
 // delegated cgroup-v2 domain. No quota, period, weight or controller is defaulted.
-// Enrollment is permanent. Only a fully drained authority may change its CPU
-// ceiling or rebind its kernel root receipt after a reboot.
+// Enrollment is permanent. Only a fully drained authority may change its base
+// limits or rebind its kernel root receipt after a reboot. ScaleByVCPU affects
+// new runs only; each original receipt retains its exact effective limit.
 type RuntimeCPUConfig struct {
-	Root     string `json:"root"`
-	QuotaUS  uint64 `json:"quotaUS"`
-	PeriodUS uint64 `json:"periodUS"`
-	Weight   uint64 `json:"weight"`
+	Root        string `json:"root"`
+	QuotaUS     uint64 `json:"quotaUS"`
+	PeriodUS    uint64 `json:"periodUS"`
+	Weight      uint64 `json:"weight"`
+	ScaleByVCPU bool   `json:"scaleByVcpu,omitempty"`
 }
 
 const (
@@ -80,6 +82,42 @@ func (n *NodeResources) validateRuntimeCPUCeiling() error {
 		return errors.New("runtimeCPU ceiling exceeds original delegated parent capacity")
 	}
 	return nil
+}
+
+// validateRuntimeCPUCeiling ensures one base quota fits. Convert the parent
+// to the child's period, rounding down, without overflowing either product.
+func (p *RuntimeCPUConfig) scaledQuotaUS(parent RuntimeCPULimit, vcpus int) uint64 {
+	if vcpus <= 1 {
+		return p.QuotaUS
+	}
+	if vcpus > maxFirecrackerVCPUs {
+		vcpus = maxFirecrackerVCPUs
+	}
+	ceiling := uint64(math.MaxInt64)
+	hi, lo := bits.Mul64(parent.QuotaUS, p.PeriodUS)
+	if hi < parent.PeriodUS { // otherwise the quotient doesn't fit in uint64
+		equivalent, _ := bits.Div64(hi, lo, parent.PeriodUS)
+		ceiling = min(ceiling, max(1000, equivalent))
+	}
+	hi, lo = bits.Mul64(uint64(vcpus), p.QuotaUS)
+	if hi != 0 {
+		return ceiling
+	}
+	return min(lo, ceiling)
+}
+
+// Scaling can be toggled between launches without changing the pool policy.
+// Accept only a possible whole-vCPU multiple or the exact capped limit.
+// Recovery and live registration also verify the original child's readback.
+func (p *RuntimeCPUConfig) matchesRunLimit(limit, parent RuntimeCPULimit) bool {
+	if limit.PeriodUS != p.PeriodUS || limit.QuotaUS < p.QuotaUS {
+		return false
+	}
+	if limit.QuotaUS == p.QuotaUS {
+		return true
+	}
+	upper := p.scaledQuotaUS(parent, maxFirecrackerVCPUs)
+	return limit.QuotaUS == upper || limit.QuotaUS < upper && limit.QuotaUS%p.QuotaUS == 0
 }
 
 func (n *NodeResources) validateRuntimeCPUCapacity() error {
@@ -296,7 +334,10 @@ func (n *NodeResources) readRuntimeCPURun(sid string) (runtimeCPUResourceRun, er
 	}
 	r, root, p := record.receipt, n.runtimeCPU.receipt, n.cfg.RuntimeCPU
 	token, tokenErr := hex.DecodeString(record.operation)
-	if tokenErr != nil || len(token) != 16 || hex.EncodeToString(token) != record.operation || record.owner != residentOwner || r.Spec.OperationID != record.operation || r.Spec.Name != "run-"+record.operation || r.Spec.PoolID != n.identity || r.Spec.Home != record.owner || r.Spec.Limit != (RuntimeCPULimit{QuotaUS: p.QuotaUS, PeriodUS: p.PeriodUS}) || r.Spec.Weight != p.Weight || r.BootID != root.BootID || r.RootPath != root.RootPath || r.Root != root.Root || r.ParentLimit != root.ParentLimit {
+	if tokenErr != nil || len(token) != 16 || hex.EncodeToString(token) != record.operation || record.owner != residentOwner ||
+		r.Spec.OperationID != record.operation || r.Spec.Name != "run-"+record.operation || r.Spec.PoolID != n.identity || r.Spec.Home != record.owner ||
+		!p.matchesRunLimit(r.Spec.Limit, root.ParentLimit) || r.Spec.Weight != p.Weight ||
+		r.BootID != root.BootID || r.RootPath != root.RootPath || r.Root != root.Root || r.ParentLimit != root.ParentLimit {
 		return record, errors.New("original runtimeCPU receipt does not match its exact pool, SID/home operation and root policy")
 	}
 	if !r.Created && (r.Configured || r.Retired || r.Child != (RuntimeCPUDirectoryIdentity{})) || r.Configured && (r.Retired || r.Child.Inode == 0) {
@@ -443,7 +484,11 @@ func (c *StartupClaim) beginRuntimeCPUNative() error {
 	}
 	p := n.cfg.RuntimeCPU
 	receipt := n.runtimeCPU.receipt
-	receipt.Spec = RuntimeCPURunSpec{Name: "run-" + operation, PoolID: n.identity, Home: owner, OperationID: operation, Limit: RuntimeCPULimit{QuotaUS: p.QuotaUS, PeriodUS: p.PeriodUS}, Weight: p.Weight}
+	quota := p.QuotaUS
+	if p.ScaleByVCPU {
+		quota = p.scaledQuotaUS(receipt.ParentLimit, c.vcpus)
+	}
+	receipt.Spec = RuntimeCPURunSpec{Name: "run-" + operation, PoolID: n.identity, Home: owner, OperationID: operation, Limit: RuntimeCPULimit{QuotaUS: quota, PeriodUS: p.PeriodUS}, Weight: p.Weight}
 	encoded, err := runtimeCPUEncodeReceipt(receipt)
 	if err != nil {
 		return err
