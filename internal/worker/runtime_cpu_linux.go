@@ -22,7 +22,7 @@ import (
 
 const (
 	runtimeCPUReadLimit     = 64 << 10
-	runtimeCPURetireTimeout = 250 * time.Millisecond
+	runtimeCPURetireTimeout = 2 * time.Second
 	runtimeCPURetirePoll    = 5 * time.Millisecond
 )
 
@@ -44,11 +44,12 @@ type RuntimeCPURoot struct {
 // original directory and is the clone3 cgroup FD, NOT a native ExtraFile.
 // There is no resource authority in this module.
 type RuntimeCPURun struct {
-	mu       sync.Mutex
-	root     *os.File
-	child    *os.File
-	receipt  RuntimeCPUReceipt
-	draining bool
+	mu        sync.Mutex
+	root      *os.File
+	child     *os.File
+	receipt   RuntimeCPUReceipt
+	draining  bool
+	removeDir func(int, string) error // nil uses unlinkat(AT_REMOVEDIR)
 }
 
 // OpenRuntimeCPURoot performs real Linux capability checks, not a qualification
@@ -376,7 +377,7 @@ func (r *RuntimeCPURun) status() (RuntimeCPUStatus, error) {
 // EBUSY). No kill, recursive removal, migration or foreign adoption.
 // Failure retains the handle and receipt for recovery, including partial creates.
 func (r *RuntimeCPURun) Retire() error {
-	return r.retire(runtimeCPURetireTimeout, runtimeCPURetirePoll, time.Now, time.Sleep, nil)
+	return r.retire(runtimeCPURetireTimeout, runtimeCPURetirePoll, time.Now, time.Sleep, r.removeDir)
 }
 
 func (r *RuntimeCPURun) retire(timeout, poll time.Duration, now func() time.Time, sleep func(time.Duration), removeDir func(int, string) error) error {
@@ -409,7 +410,7 @@ func (r *RuntimeCPURun) retire(timeout, poll time.Duration, now func() time.Time
 		}
 		remaining := deadline.Sub(now())
 		if remaining <= 0 {
-			return err
+			return fmt.Errorf("%w: %w", errRuntimeCPURetireBusy, err)
 		}
 		wait := poll
 		if wait <= 0 || wait > remaining {

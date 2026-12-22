@@ -318,6 +318,83 @@ func TestStartupMemoryForecastPreservesGeometryAndReadyRelease(t *testing.T) {
 	}
 }
 
+func TestStartupMemoryForecastReacquireAfterReopen(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		oldPercent int
+		failWrite  bool
+	}{
+		{"larger prior charge", 100, false},
+		{"smaller prior charge", 10, false},
+		{"rollback with unprobed credit", 10, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "node")
+			open := func(percent int) *NodeResources {
+				t.Helper()
+				reader := numericReader()
+				n, err := openNodeResources(NodeResourceConfig{
+					StateDir: dir, MemoryPolicy: MeasuredHeadroom,
+					MemoryPoolBytes: 8 << 30, StartupMemoryPercent: percent,
+				}, reader, time.Hour)
+				if err != nil {
+					t.Fatal(err)
+				}
+				n.mu.Lock()
+				n.frame = reader.sample(time.Now(), n.starting)
+				n.mu.Unlock()
+				return n
+			}
+			first := open(tc.oldPercent)
+			finishResource(t, acquireResource(t, first, "prior", 1000, 1<<30), true, false)
+			if err := first.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Open charges the row, but with ample headroom the first waiter
+			// does not discover its credit until the write transaction.
+			n := open(25)
+			defer n.Close()
+			prior := StartupMemoryDemand(1<<30, tc.oldPercent)
+			const forecast = 256 << 20
+			check := func(want, pending int64) {
+				t.Helper()
+				var charged int64
+				if err := n.readHandle().QueryRow("SELECT charged FROM resident WHERE sid='prior'").Scan(&charged); err != nil {
+					t.Fatal(err)
+				}
+				if s := n.Status(); charged != want || s.CommittedMemoryBytes != want || s.PendingMemoryBytes != pending {
+					t.Fatalf("want charge=%d pending=%d; got durable=%d status=%+v", want, pending, charged, s)
+				}
+			}
+			if tc.failWrite {
+				if _, err := n.db.Exec("CREATE TRIGGER fail_reservation BEFORE UPDATE ON resident BEGIN SELECT RAISE(ABORT,'reservation failed'); END"); err != nil {
+					t.Fatal(err)
+				}
+				if c, err := n.Acquire(t.Context(), "prior", "/owned/home", 1000, 1<<30); c != nil || err == nil || !strings.Contains(err.Error(), "reservation failed") {
+					t.Fatalf("expected failed reacquisition: claim=%v err=%v", c, err)
+				}
+				check(prior, 0)
+				return
+			}
+			c := acquireResource(t, n, "prior", 1000, 1<<30)
+			check(max(prior, forecast), forecast)
+			finishResource(t, c, false, false)
+			check(prior, 0)
+
+			// Subsequent waiters probe the known resident before admission.
+			c = acquireResource(t, n, "prior", 1000, 1<<30)
+			check(max(prior, forecast), forecast)
+			finishResource(t, c, true, false)
+			check(max(prior, forecast), 0)
+
+			c = acquireResource(t, n, "prior", 1000, 1<<30)
+			finishResource(t, c, true, true)
+			check(0, 0)
+		})
+	}
+}
+
 func TestStartupMemoryForecastConfigValidation(t *testing.T) {
 	for _, mode := range []MemoryPolicy{Guaranteed, MeasuredHeadroom} {
 		for _, percent := range []int{0, 1, 10, 100, 101, -1} {

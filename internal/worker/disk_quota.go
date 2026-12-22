@@ -587,7 +587,7 @@ func (n *NodeResources) ReserveCache(ctx context.Context, key string, kind DiskC
 		return nil, fmt.Errorf("%w: disk cache key %q already has active or unsettled custody (%s)", ErrResourceUnavailable, key, existingPhase)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		n.ledgerErr = err
+		n.latchLedgerErrLocked(err)
 		return nil, err
 	}
 	if !n.frame.disk.observed {
@@ -620,7 +620,7 @@ func (n *NodeResources) ReserveCache(ctx context.Context, key string, kind DiskC
 		return nil, fmt.Errorf("%w: insufficient host cache or physical inode budget", ErrResourceUnavailable)
 	}
 	if _, err = n.db.Exec("INSERT INTO disk_cache(key,kind,owner,bytes,inodes,allocated_bytes,allocated_inodes,phase,reason) VALUES(?,?,?,?,?,0,0,'reserving','')", key, string(kind), owner, bytes, inodes); err != nil {
-		n.ledgerErr = err
+		n.latchLedgerErrLocked(err)
 		return nil, err
 	}
 	n.committedCacheBytes = saturatingAdd(n.committedCacheBytes, bytes)
@@ -662,7 +662,7 @@ func (c *DiskCacheClaim) Shrink(actualBytes int64) error {
 	err := n.db.QueryRow("SELECT bytes, allocated_bytes, phase FROM disk_cache WHERE key=?", c.key).Scan(&oldBytes, &oldAllocBytes, &phase)
 	if err != nil {
 		if !errors.Is(err, sql.ErrNoRows) {
-			n.ledgerErr = err
+			n.latchLedgerErrLocked(err)
 		}
 		return err
 	}
@@ -681,7 +681,7 @@ func (c *DiskCacheClaim) Shrink(actualBytes int64) error {
 	bytesDelta := oldBytes - newBytes
 	unconsumedDelta := (oldBytes - oldAllocBytes) - (newBytes - newAllocBytes)
 	if _, err = n.db.Exec("UPDATE disk_cache SET bytes=?, allocated_bytes=? WHERE key=?", newBytes, newAllocBytes, c.key); err != nil {
-		n.ledgerErr = err
+		n.latchLedgerErrLocked(err)
 		return err
 	}
 	n.committedCacheBytes = saturatingSub(n.committedCacheBytes, bytesDelta)
@@ -720,11 +720,11 @@ func (c *DiskCacheClaim) Commit(allocatedBytes, allocatedInodes int64) error {
 	}
 	var oldAllocBytes, oldAllocInodes int64
 	if err := n.db.QueryRow("SELECT allocated_bytes,allocated_inodes FROM disk_cache WHERE key=?", c.key).Scan(&oldAllocBytes, &oldAllocInodes); err != nil {
-		n.ledgerErr = err
+		n.latchLedgerErrLocked(err)
 		return err
 	}
 	if _, err := n.db.Exec("UPDATE disk_cache SET allocated_bytes=?,allocated_inodes=?,phase='committed',reason='' WHERE key=?", allocatedBytes, allocatedInodes, c.key); err != nil {
-		n.ledgerErr = err
+		n.latchLedgerErrLocked(err)
 		return err
 	}
 	n.unconsumedDiskBytes = saturatingSub(n.unconsumedDiskBytes, allocatedBytes-oldAllocBytes)
@@ -767,11 +767,11 @@ func (c *DiskCacheClaim) MarkUnknown(reason string) error {
 			c.settled = true
 			return nil
 		}
-		n.ledgerErr = err
+		n.latchLedgerErrLocked(err)
 		return err
 	}
 	if _, err := n.db.Exec("UPDATE disk_cache SET allocated_bytes=0,allocated_inodes=0,phase='unknown',reason=? WHERE key=?", reason, c.key); err != nil {
-		n.ledgerErr = err
+		n.latchLedgerErrLocked(err)
 		return err
 	}
 	// Restore conservative full unconsumed promise U = B on UNKNOWN custody.
@@ -822,14 +822,14 @@ func (n *NodeResources) MarkCacheUnknown(key, owner, reason string) error {
 		return nil
 	}
 	if err != nil {
-		n.ledgerErr = err
+		n.latchLedgerErrLocked(err)
 		return err
 	}
 	if actualOwner != owner {
 		return errors.New("disk cache reservation owner mismatch")
 	}
 	if _, err = n.db.Exec("UPDATE disk_cache SET allocated_bytes=0,allocated_inodes=0,phase='unknown',reason=? WHERE key=?", reason, key); err != nil {
-		n.ledgerErr = err
+		n.latchLedgerErrLocked(err)
 		return err
 	}
 	n.unconsumedDiskBytes = saturatingAdd(n.unconsumedDiskBytes, oldAllocBytes)
@@ -946,14 +946,14 @@ func (n *NodeResources) confirmCacheAbsentLocked(key, owner string) error {
 		return nil
 	}
 	if err != nil {
-		n.ledgerErr = err
+		n.latchLedgerErrLocked(err)
 		return err
 	}
 	if actualOwner != owner {
 		return errors.New("disk cache reservation owner mismatch")
 	}
 	if _, err = n.db.Exec("DELETE FROM disk_cache WHERE key=?", key); err != nil {
-		n.ledgerErr = err
+		n.latchLedgerErrLocked(err)
 		return err
 	}
 	n.committedCacheBytes = saturatingSub(n.committedCacheBytes, bytes)
@@ -996,7 +996,7 @@ func (c *StartupClaim) SetResidentGuestInodes(guestInodes int64) error {
 	})
 	n.mu.Lock()
 	if err != nil {
-		n.ledgerErr = err
+		n.latchLedgerErrLocked(err)
 		n.publishCapacityLocked()
 	} else {
 		c.guestInodes = guestInodes
