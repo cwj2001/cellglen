@@ -105,6 +105,104 @@ func TestMeasureContextSparseAndDenseFiles(t *testing.T) {
 	}
 }
 
+func checkSparseCopy(t *testing.T, src string, mode os.FileMode) string {
+	t.Helper()
+	dst := filepath.Join(t.TempDir(), filepath.Base(src))
+	stamp, digest, err := copyArtifactSparse(t.Context(), src, dst, mode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("copy differs from source (got %d bytes, want %d)", len(got), len(want))
+	}
+	sum := sha256.Sum256(got)
+	if stamp.size != int64(len(want)) || digest != hex.EncodeToString(sum[:]) || info.Mode().Perm() != mode {
+		t.Fatalf("copy = (%d, %s, %o), want (%d, %x, %o)", stamp.size, digest, info.Mode().Perm(), len(want), sum, mode)
+	}
+	return dst
+}
+
+func TestCopyArtifactSparseTails(t *testing.T) {
+	const size = 47<<10 + 13
+	for _, tc := range []struct {
+		name string
+		last int
+	}{
+		{"nonzero final byte", size - 1},
+		{"zero tail", 4095},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := filepath.Join(t.TempDir(), "snapshot.state")
+			data := make([]byte, size)
+			data[0], data[tc.last] = 1, 2
+			if err := os.WriteFile(src, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			checkSparseCopy(t, src, firecracker.RestoreInputMode)
+		})
+	}
+}
+
+func TestCopyArtifactSparseExistingHoles(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "rootfs.ext4")
+	f, err := os.Create(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := f.Truncate(5 * MiB); err != nil {
+		t.Fatal(err)
+	}
+	for _, off := range []int64{MiB + 7, 3*MiB + 11} {
+		if _, err := f.WriteAt([]byte("extent"), off); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkSparseCopy(t, src, 0444)
+}
+
+func TestCopyArtifactSparseRefusesExistingDestination(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "source"), filepath.Join(dir, "snapshot.mem")
+	if err := os.WriteFile(src, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := copyArtifactSparse(t.Context(), src, dst, 0444); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("copy over symlink: %v", err)
+	}
+	if got, err := os.ReadFile(dst); err != nil || string(got) != "original" {
+		t.Fatalf("symlink or target changed: %q, %v", got, err)
+	}
+}
+
+func TestCopyArtifactSparseCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "snapshot.mem")
+	if _, _, err := copyArtifactSparse(ctx, filepath.Join(dir, "missing"), dst, 0444); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled copy: %v", err)
+	}
+	if _, err := os.Lstat(dst); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("canceled copy left an output: %v", err)
+	}
+}
+
 func templateArtifacts(t *testing.T) (string, Manifest) {
 	t.Helper()
 	dir := t.TempDir()
@@ -124,12 +222,22 @@ func TestMeasureContextRequiresMatchingGeometry(t *testing.T) {
 	if _, err := m.MeasureContext(t.Context(), dir); err == nil {
 		t.Fatal("measurement accepted a rootfs shorter than the requested disk")
 	}
+	if _, err := m.copyArtifacts(t.Context(), t.TempDir(), dir, dir); err == nil {
+		t.Fatal("copy accepted a rootfs shorter than the requested disk")
+	}
 }
 
 func TestPublishRejectsReplacedArtifact(t *testing.T) {
-	dir, m := templateArtifacts(t)
-	measured, err := m.MeasureForBuild(t.Context(), dir)
+	capture, m := templateArtifacts(t)
+	dir, vm := t.TempDir(), t.TempDir()
+	if err := os.Rename(filepath.Join(capture, "rootfs.ext4"), filepath.Join(vm, "rootfs.ext4")); err != nil {
+		t.Fatal(err)
+	}
+	measured, err := m.copyArtifacts(t.Context(), dir, vm, capture)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := measured.Manifest.ValidateArtifactsContext(t.Context(), dir); err != nil {
 		t.Fatal(err)
 	}
 	replacement := filepath.Join(dir, "replacement")

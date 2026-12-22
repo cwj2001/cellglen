@@ -25,6 +25,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/startup"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"golang.org/x/sys/unix"
 )
 
 const BuilderVMIDPrefix = "template-builder-"
@@ -213,14 +214,6 @@ func maybeSudoCmd(ctx context.Context, useSudo bool, name string, args ...string
 
 func runMaybeSudo(ctx context.Context, stdout, stderr io.Writer, useSudo bool, name string, args ...string) error {
 	c := maybeSudoCmd(ctx, useSudo, name, args...)
-	c.Stdout = stdout
-	c.Stderr = stderr
-	return c.Run()
-}
-
-func runCommand(ctx context.Context, stdout, stderr io.Writer, name string, args ...string) error {
-	c := exec.CommandContext(ctx, name, args...)
-	c.WaitDelay = 5 * time.Second
 	c.Stdout = stdout
 	c.Stderr = stderr
 	return c.Run()
@@ -629,20 +622,6 @@ func build(ctx context.Context, o BuildOptions, measured *MeasuredTemplate) (err
 	if e = d.CreateSnapshot(ctx, id, capture); e != nil {
 		return e
 	}
-	for _, name := range []string{"snapshot.mem", "snapshot.state"} {
-		if e = runCommand(ctx, stdout, stderr, "cp", "--reflink=auto", "--sparse=always", "--", filepath.Join(capture, name), filepath.Join(o.Out, name)); e != nil {
-			return e
-		}
-		if e = os.Chmod(filepath.Join(o.Out, name), firecracker.RestoreInputMode); e != nil {
-			return e
-		}
-	}
-	if e = runCommand(ctx, stdout, stderr, "cp", "--reflink=auto", "--sparse=always", "--", filepath.Join(root, "vms", id, "rootfs.ext4"), filepath.Join(o.Out, "rootfs.ext4")); e != nil {
-		return e
-	}
-	if e = os.Chmod(filepath.Join(o.Out, "rootfs.ext4"), 0444); e != nil {
-		return e
-	}
 	meta := Manifest{Schema: Schema, VCPUs: o.VCPUs, MemMiB: o.Memory, DiskSizeMB: o.DiskMiB, DrivePath: firecracker.JailDisk, VolumeSlots: o.VolumeSlots, Vsock: o.Vsock}
 	assets := []struct {
 		path   string
@@ -662,7 +641,7 @@ func build(ctx context.Context, o BuildOptions, measured *MeasuredTemplate) (err
 	}); e != nil {
 		return e
 	}
-	*measured, e = meta.MeasureForBuild(ctx, o.Out)
+	*measured, e = meta.copyArtifacts(ctx, o.Out, filepath.Join(root, "vms", id), capture)
 	if e != nil {
 		return e
 	}
@@ -671,6 +650,83 @@ func build(ctx context.Context, o BuildOptions, measured *MeasuredTemplate) (err
 	}
 	fmt.Fprintf(stdout, "template ready: %s\n", o.Out)
 	return nil
+}
+
+func (m Manifest) copyArtifacts(ctx context.Context, out, vm, capture string) (MeasuredTemplate, error) {
+	// Use the same parallelism, stamp ordering and geometry checks as Measure.
+	measured, err := m.measureArtifacts(out, func(dst string) (artifactStamp, string, error) {
+		name := filepath.Base(dst)
+		if name == "rootfs.ext4" {
+			return copyArtifactSparse(ctx, filepath.Join(vm, name), dst, 0444)
+		}
+		return copyArtifactSparse(ctx, filepath.Join(capture, name), dst, firecracker.RestoreInputMode)
+	})
+	if err != nil {
+		// Don't leave successful siblings blocking an exclusive-create retry.
+		for i, a := range measured.Manifest.artifacts() {
+			path := filepath.Join(out, a.name)
+			if measured.stamps[i].matches(path) {
+				_ = os.Remove(path)
+			}
+		}
+	}
+	return measured, err
+}
+
+// The digest comes from the source pass, but the stamp must belong to the
+// exact output inode we wrote, never a subsequent open of the destination.
+func copyArtifactSparse(ctx context.Context, src, dst string, mode os.FileMode) (stamp artifactStamp, digest string, err error) {
+	if err := ctx.Err(); err != nil {
+		return artifactStamp{}, "", err
+	}
+	// Skipped pages must start out empty. Don't allow another open for writing
+	// while the copy is in progress or truncate an existing link.
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return artifactStamp{}, "", err
+	}
+	defer func() {
+		if err != nil {
+			// Never unlink a replacement on cancellation or a failed copy.
+			created, statErr := out.Stat()
+			current, pathErr := os.Lstat(dst)
+			if statErr == nil && pathErr == nil && os.SameFile(created, current) {
+				_ = os.Remove(dst)
+			}
+		}
+		err = errors.Join(err, out.Close())
+	}()
+
+	source, digest, err := measureFile(ctx, src, true, out)
+	if err != nil {
+		return artifactStamp{}, "", err
+	}
+	// Age the last write before granting access. Chmod changes ctime, not
+	// mtime, so a write during finalization must not become part of our stamp.
+	written, err := statArtifact(out)
+	if err != nil {
+		return artifactStamp{}, "", err
+	}
+	if err := written.settle(ctx); err != nil {
+		return artifactStamp{}, "", err
+	}
+	if err := out.Chmod(mode); err != nil {
+		return artifactStamp{}, "", err
+	}
+	if err := out.Sync(); err != nil {
+		return artifactStamp{}, "", err
+	}
+	stamp, err = statArtifact(out)
+	if err != nil {
+		return artifactStamp{}, "", err
+	}
+	if stamp.size != source.size || stamp.mtime != written.mtime {
+		return artifactStamp{}, "", fmt.Errorf("%w: %s", ErrArtifactsChanged, dst)
+	}
+	if err := stamp.settle(ctx); err != nil {
+		return artifactStamp{}, "", err
+	}
+	return stamp, digest, ctx.Err()
 }
 
 func (m *MeasuredTemplate) publish(ctx context.Context, o BuildOptions) error {

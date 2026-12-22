@@ -6,6 +6,7 @@ package fctemplate
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -138,7 +139,7 @@ func (m Manifest) Measure(dir string) (Manifest, error) {
 // MeasureContext is Measure with cancellation between artifact reads.
 func (m Manifest) MeasureContext(ctx context.Context, dir string) (Manifest, error) {
 	measured, err := m.measureArtifacts(dir, func(path string) (artifactStamp, string, error) {
-		return measureFile(ctx, path, false)
+		return measureFile(ctx, path, false, nil)
 	})
 	return measured.Manifest, err
 }
@@ -155,7 +156,7 @@ type MeasuredTemplate struct {
 // MeasureForBuild also records settled stamps for checking publication.
 func (m Manifest) MeasureForBuild(ctx context.Context, dir string) (MeasuredTemplate, error) {
 	return m.measureArtifacts(dir, func(path string) (artifactStamp, string, error) {
-		return measureFile(ctx, path, true)
+		return measureFile(ctx, path, true, nil)
 	})
 }
 
@@ -248,11 +249,12 @@ func (m *Manifest) validateArtifacts(dir string, measure func(string) (int64, st
 }
 
 func measureContext(ctx context.Context, path string) (int64, string, error) {
-	stamp, digest, err := measureFile(ctx, path, false)
+	stamp, digest, err := measureFile(ctx, path, false, nil)
 	return stamp.size, digest, err
 }
 
-func measureFile(ctx context.Context, path string, settle bool) (artifactStamp, string, error) {
+// If dst is a fresh file, sparsify the source into it during measurement.
+func measureFile(ctx context.Context, path string, settle bool, dst *os.File) (artifactStamp, string, error) {
 	if err := ctx.Err(); err != nil {
 		return artifactStamp{}, "", err
 	}
@@ -272,7 +274,7 @@ func measureFile(ctx context.Context, path string, settle bool) (artifactStamp, 
 		}
 	}
 	h := sha256.New()
-	n, err := hashArtifact(ctx, h, f, before.size)
+	n, err := hashArtifact(ctx, h, f, before.size, dst)
 	if err != nil {
 		return artifactStamp{}, "", err
 	}
@@ -281,6 +283,9 @@ func measureFile(ctx context.Context, path string, settle bool) (artifactStamp, 
 		return artifactStamp{}, "", err
 	}
 	if n != before.size || after != before {
+		if dst != nil {
+			return artifactStamp{}, "", fmt.Errorf("%w: %s", ErrArtifactsChanged, path)
+		}
 		return artifactStamp{}, "", errors.New("template artifact changed during validation")
 	}
 	return stamp, hex.EncodeToString(h.Sum(nil)), nil
@@ -296,7 +301,14 @@ type artifactReader interface {
 
 // ReadAt is independent of the file offset changed by sparse seeks. If a
 // filesystem stops supporting them, read the unprocessed suffix exactly once.
-func hashArtifact(ctx context.Context, h hash.Hash, f artifactReader, size int64) (int64, error) {
+func hashArtifact(ctx context.Context, h hash.Hash, f artifactReader, size int64, dst *os.File) (int64, error) {
+	if dst != nil {
+		// Preserve trailing holes and avoid speculative allocation past EOF
+		// when writing disjoint data runs on XFS.
+		if err := dst.Truncate(size); err != nil {
+			return 0, err
+		}
+	}
 	var buf *[MiB]byte
 	var pos int64
 	for pos < size {
@@ -324,11 +336,59 @@ func hashArtifact(ctx context.Context, h hash.Hash, f artifactReader, size int64
 					return pos, err
 				}
 			}
-			n, _ := h.Write(chunk)
-			pos += int64(n)
+			if dst != nil && pos >= data {
+				if err := copySparseChunk(dst, h, chunk, pos); err != nil {
+					return pos, err
+				}
+			} else {
+				h.Write(chunk)
+			}
+			pos += int64(len(chunk))
 		}
 	}
 	return pos, ctx.Err()
+}
+
+// CreateSnapshot can allocate every zero page. Coalesce adjacent pages so
+// dense data still takes just one positional write per MiB. WriteAt skips
+// both the source holes and the zero runs without changing the logical hash.
+func copySparseChunk(dst *os.File, h hash.Hash, chunk []byte, off int64) error {
+	const page = 4 << 10
+	end := min(len(chunk), page-int(off%page))
+	zero := zeroPage(chunk[:end])
+	for start := 0; start < len(chunk); {
+		for end < len(chunk) {
+			next := min(end+page, len(chunk))
+			if zeroPage(chunk[end:next]) != zero {
+				break
+			}
+			end = next
+		}
+		run := chunk[start:end]
+		if zero {
+			run = zeroBlock[:len(run)]
+		} else if _, err := dst.WriteAt(run, off+int64(start)); err != nil {
+			return err
+		}
+		h.Write(run)
+		start, end, zero = end, min(end+page, len(chunk)), !zero
+	}
+	return nil
+}
+
+func zeroPage(p []byte) bool {
+	for len(p) >= 8 {
+		if binary.LittleEndian.Uint64(p) != 0 {
+			return false
+		}
+		p = p[8:]
+	}
+	for _, b := range p {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 type contextReader struct {
