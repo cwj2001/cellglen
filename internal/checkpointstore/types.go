@@ -52,6 +52,15 @@ type RuntimeIdentity struct {
 	BaseImageSHA256 string `json:"baseImageSHA256,omitempty"`
 }
 
+// WorkspaceLeases is the source agent's observation at the capture cut.
+// The zero value means no observation, not an empty set of leases.
+type WorkspaceLeases string
+
+const (
+	WorkspaceFree   WorkspaceLeases = "absent"
+	WorkspaceLeased WorkspaceLeases = "present"
+)
+
 // ForkSpec serializes captured secrets. Origin is audit identity, not execution
 // permission. Version 4 adds immutable egress to the version 3 observation.
 type ForkSpec struct {
@@ -70,6 +79,21 @@ type ForkSpec struct {
 	GuestPorts       []int                `json:"guestPorts,omitempty"`
 	EnvdObservation  core.EnvdObservation `json:"envdObservation,omitzero"`
 	Egress           *egress.Captured     `json:"egress,omitempty"`
+	WorkspaceLeases  WorkspaceLeases      `json:"-"`
+}
+
+// Bind lease evidence to the same content digest without opening any of the
+// frozen fork codecs to new fields. Version still identifies the inner fork.
+type forkFields ForkSpec
+
+type captureSpecV1 struct {
+	CaptureVersion  int             `json:"captureVersion"`
+	WorkspaceLeases WorkspaceLeases `json:"workspaceLeases"`
+	Fork            forkFields      `json:"fork"`
+}
+
+func (s ForkSpec) validWorkspaceLeases() bool {
+	return s.WorkspaceLeases == "" || s.Version == 4 && (s.WorkspaceLeases == WorkspaceFree || s.WorkspaceLeases == WorkspaceLeased)
 }
 
 // The historical shape is frozen: adding fields to ForkSpec cannot authorize
@@ -94,37 +118,55 @@ func (s ForkSpec) MarshalJSON() ([]byte, error) {
 	if s.Version < 4 && s.Egress != nil || s.Version == 4 && (s.Egress == nil || egress.ValidateCaptured(*s.Egress) != nil) {
 		return nil, ErrCorrupt
 	}
-	if s.Version < 3 && !s.EnvdObservation.IsZero() {
+	if s.Version < 3 && !s.EnvdObservation.IsZero() || !s.validWorkspaceLeases() {
 		return nil, ErrCorrupt
 	}
-	type fields ForkSpec
-	return json.Marshal(fields(s))
+	if s.WorkspaceLeases != "" {
+		return json.Marshal(captureSpecV1{1, s.WorkspaceLeases, forkFields(s)})
+	}
+	return json.Marshal(forkFields(s))
 }
 
-func (s *ForkSpec) UnmarshalJSON(data []byte) error {
+func forkMembers(data []byte) map[string]json.RawMessage {
 	// Select the original schema before decoding its fields. Reject duplicate
 	// declarations rather than letting JSON's last-key-wins rule select a codec.
 	d := json.NewDecoder(bytes.NewReader(data))
 	if token, err := d.Token(); err != nil || token != json.Delim('{') {
-		return ErrCorrupt
+		return nil
 	}
 	members := make(map[string]json.RawMessage)
 	for d.More() {
 		token, err := d.Token()
 		key, ok := token.(string)
 		if err != nil || !ok {
-			return ErrCorrupt
+			return nil
 		}
 		if _, duplicate := members[key]; duplicate {
-			return ErrCorrupt
+			return nil
 		}
 		var raw json.RawMessage
 		if d.Decode(&raw) != nil {
-			return ErrCorrupt
+			return nil
 		}
 		members[key] = raw
 	}
 	if token, err := d.Token(); err != nil || token != json.Delim('}') {
+		return nil
+	}
+	return members
+}
+
+func (s *ForkSpec) UnmarshalJSON(data []byte) error {
+	members := forkMembers(data)
+	var leases WorkspaceLeases
+	if captureVersion, ok := members["captureVersion"]; ok {
+		if len(members) != 3 || string(captureVersion) != "1" || json.Unmarshal(members["workspaceLeases"], &leases) != nil || leases == "" {
+			return ErrCorrupt
+		}
+		data = members["fork"]
+		members = forkMembers(data)
+	}
+	if members == nil {
 		return ErrCorrupt
 	}
 	version := 0
@@ -151,13 +193,11 @@ func (s *ForkSpec) UnmarshalJSON(data []byte) error {
 		}
 		decoded = ForkSpec{SourceID: old.SourceID, Origin: old.Origin, AccessToken: old.AccessToken, StorageBindingID: old.StorageBindingID, StorageMode: old.StorageMode, Endpoint: old.Endpoint, Bucket: old.Bucket, TemplateID: old.TemplateID, Metadata: old.Metadata, EnvVars: old.EnvVars, Runtime: old.Runtime, Version: old.Version, GuestPorts: old.GuestPorts}
 	} else {
-		type fields ForkSpec
-		var current fields
-		if decodeStrict(data, &current) != nil {
+		if decodeStrict(data, (*forkFields)(&decoded)) != nil || decoded.Version != version {
 			return ErrCorrupt
 		}
-		decoded = ForkSpec(current)
 	}
+	decoded.WorkspaceLeases = leases
 	if !validSpec(decoded) {
 		return ErrCorrupt
 	}

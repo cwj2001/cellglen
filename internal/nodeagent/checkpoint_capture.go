@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"time"
+
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
@@ -27,7 +29,14 @@ func (a *Agent) captureRecordContext(ctx context.Context, snapshot core.Snapshot
 	}
 	var raw []byte
 	var source forkDTO
-	if a.journal.db.QueryRowContext(ctx, "SELECT payload FROM forks WHERE id=?", snapshot.ID).Scan(&raw) != nil || json.Unmarshal(raw, &source) != nil || source.ID != snapshot.SourceID || source.AccessToken != snapshot.AccessToken || source.StorageBindingID != snapshot.StorageBindingID || source.StorageMode != snapshot.StorageMode {
+	// Reproof may run after a resume, live attach/detach or source removal.
+	// Preserve the original observation (including historical absence of one).
+	var retained bool
+	var leases checkpointstore.WorkspaceLeases
+	err := a.journal.db.QueryRowContext(ctx, `SELECT f.payload, c.id IS NOT NULL,
+		COALESCE(json_extract(CAST(c.payload AS TEXT), '$.spec.workspaceLeases'), '')
+		FROM forks f LEFT JOIN checkpoint_captures c ON c.id=f.id WHERE f.id=?`, snapshot.ID).Scan(&raw, &retained, &leases)
+	if err != nil || json.Unmarshal(raw, &source) != nil || source.ID != snapshot.SourceID || source.AccessToken != snapshot.AccessToken || source.StorageBindingID != snapshot.StorageBindingID || source.StorageMode != snapshot.StorageMode {
 		return record, errors.New("captured private fork identity unavailable")
 	}
 	if !a.allowsGuestPorts(source.GuestPorts) {
@@ -36,10 +45,56 @@ func (a *Agent) captureRecordContext(ctx context.Context, snapshot core.Snapshot
 	if evidence.Runtime.CPUCount != source.CPUCount || evidence.Runtime.MemoryMB != source.MemoryMB || evidence.Runtime.DiskSizeMB != source.DiskSizeMB || evidence.Runtime.RAMBytes < 1 || evidence.Runtime.Architecture == "" || evidence.Runtime.Format == "" || !validCheckpointDigest(evidence.Runtime.EngineSHA256) || !validCheckpointDigest(evidence.Runtime.FirmwareSHA256) {
 		return record, errors.New("captured runtime differs from accepted private fork")
 	}
+	if !retained {
+		if a.sandboxLocks == nil {
+			return record, errors.New("read-only reproof lacks original capture")
+		}
+		leases = a.captureWorkspaceLeases(ctx, source.ID)
+	}
 	record.Evidence = *evidence
-	record.Spec = checkpointstore.ForkSpec{Egress: &source.Egress, SourceID: source.ID, Origin: source.Owner, EnvdObservation: source.EnvdObservation, AccessToken: source.AccessToken, StorageBindingID: source.StorageBindingID, StorageMode: source.StorageMode, Endpoint: snapshot.Endpoint, Bucket: snapshot.Bucket, TemplateID: source.TemplateID, Metadata: source.Metadata, EnvVars: source.EnvVars, Runtime: evidence.Runtime, Version: 4, GuestPorts: append([]int(nil), source.GuestPorts...)}
+	record.Spec = checkpointstore.ForkSpec{
+		Version: 4, SourceID: source.ID, Origin: source.Owner, AccessToken: source.AccessToken,
+		StorageBindingID: source.StorageBindingID, StorageMode: source.StorageMode, Endpoint: snapshot.Endpoint, Bucket: snapshot.Bucket,
+		TemplateID: source.TemplateID, Metadata: source.Metadata, EnvVars: source.EnvVars, Runtime: evidence.Runtime,
+		GuestPorts: source.GuestPorts, EnvdObservation: source.EnvdObservation, Egress: &source.Egress, WorkspaceLeases: leases,
+	}
 	return record, nil
 }
+
+// First capture holds a.mu and reserves this SID against live volume changes.
+// The shard also covers a prior lease manager and pending detach cleanup. A
+// failed catalog read must not prevent hibernation or certify an empty set.
+func (a *Agent) captureWorkspaceLeases(ctx context.Context, id string) checkpointstore.WorkspaceLeases {
+	unlock := a.sandboxLocks.RLock(id)
+	set := a.shard(id).volumes[id]
+	bound := set != nil && len(set.bindings) != 0
+	unlock()
+	if bound {
+		return checkpointstore.WorkspaceLeased
+	}
+	if a.volumeMgr == nil {
+		// A disabled agent cannot grant a new lease. A configured but
+		// missing manager or retained slots from an earlier run are unknown.
+		var slots bool
+		if a.cfg.Volumes != nil || a.journal.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM authority WHERE key=?)", "volume-slots:"+id).Scan(&slots) != nil || slots {
+			return ""
+		}
+		return checkpointstore.WorkspaceFree
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
+	defer cancel()
+	attachments, err := a.volumeMgr.ListNodeAttachments(ctx, a.cfg.ID)
+	if err != nil {
+		return ""
+	}
+	for _, attachment := range attachments {
+		if attachment.SandboxID == id {
+			return checkpointstore.WorkspaceLeased
+		}
+	}
+	return checkpointstore.WorkspaceFree
+}
+
 func putCapturedCheckpoint(tx *sql.Tx, id string, record capturedCheckpoint) error {
 	encoded, err := json.Marshal(record)
 	if err != nil {

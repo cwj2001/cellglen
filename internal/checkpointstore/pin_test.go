@@ -63,6 +63,46 @@ func TestPinKeyValidation(t *testing.T) {
 	}
 }
 
+func TestPinAdoptionIsImmutableAcrossRetries(t *testing.T) {
+	f := newS3Fixture(t)
+	store := f.open(t)
+	ctx := t.Context()
+	r, err := store.Publish(ctx, "adopted", privateArchive(t, []byte("checkpoint")), forkSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := checkpointTestPin(r, "replacement")
+	pin.AdoptedFrom = "predecessor"
+	if err := store.PutPin(ctx, pin); err != nil {
+		t.Fatal(err)
+	}
+	retry := pin
+	retry.PinnedAt = pin.PinnedAt.Add(time.Hour)
+	if err := store.PutPin(ctx, retry); err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []struct {
+		from string
+		want error
+	}{
+		{"", ErrConflict}, {"unrelated", ErrConflict}, {"replacement", ErrInvalid}, {"bad/path", ErrInvalid},
+	} {
+		retry.AdoptedFrom = change.from
+		if err := store.PutPin(ctx, retry); !errors.Is(err, change.want) {
+			t.Fatalf("adoption from %q: %v", change.from, err)
+		}
+	}
+	retry = pin
+	retry.NodeID = "other-node"
+	if err := store.PutPin(ctx, retry); !errors.Is(err, ErrConflict) {
+		t.Fatalf("changed pin owner: %v", err)
+	}
+	pins, err := store.ListNodePins(ctx, pin.NodeID)
+	if err != nil || len(pins) != 1 || pins[0].Pin != pin {
+		t.Fatalf("lost original adoption: %+v, %v", pins, err)
+	}
+}
+
 func TestCheckpointPinTombstoneAndList(t *testing.T) {
 	ctx := context.Background()
 	f := newS3Fixture(t)

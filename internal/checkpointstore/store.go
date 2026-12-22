@@ -169,7 +169,7 @@ func validSpec(spec ForkSpec) bool {
 	if spec.Version < 4 && spec.Egress != nil || spec.Version == 4 && (spec.Egress == nil || egress.ValidateCaptured(*spec.Egress) != nil) {
 		return false
 	}
-	if core.ValidateStorageMode(spec.StorageMode, spec.StorageBindingID) != nil {
+	if !spec.validWorkspaceLeases() || core.ValidateStorageMode(spec.StorageMode, spec.StorageBindingID) != nil {
 		return false
 	}
 	if spec.StorageMode == "none" {
