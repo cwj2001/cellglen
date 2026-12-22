@@ -17,7 +17,8 @@ import (
 const (
 	bundleObjectName       = "bundle.tar.zst"
 	bundleManifestName     = "bundle.json"
-	maxBundleManifestBytes = fctemplate.MaxManifestBytes + (64 << 10)
+	bundleEnvelopeBytes    = 64 << 10 // File metadata and other fields outside templateManifest.
+	maxBundleManifestBytes = fctemplate.MaxManifestBytes + bundleEnvelopeBytes
 )
 
 type ArtifactStore interface {
@@ -79,8 +80,8 @@ func readPublishedManifest(ctx context.Context, r io.Reader, templateID, buildID
 	if err := dec.Decode(&m); err != nil {
 		return BundleManifest{}, err
 	}
-	if err := dec.Decode(new(any)); err != io.EOF || limited.N == 0 ||
-		m.TemplateManifest.Schema == fctemplate.Schema && maxBundleManifestBytes+1-limited.N > 64<<10 {
+	if err := dec.Decode(new(any)); err != io.EOF ||
+		maxBundleManifestBytes+1-limited.N > m.TemplateManifest.ManifestLimit()+bundleEnvelopeBytes {
 		if ctx.Err() != nil {
 			return BundleManifest{}, ctx.Err()
 		}

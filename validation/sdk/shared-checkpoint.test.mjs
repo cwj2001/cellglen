@@ -77,27 +77,62 @@ test('complete manifest binds every runtime field without historical geometry/ha
   assert.equal(h.validateExportProof(h.context.proof, h.context.state).architecture, 'aarch64');
 });
 
-test('v3 sparse roots bind the canonical chunk records without changing the runtime ABI', () => {
-  const h = harness();
-  const { input, proof } = h.context;
+function pinV3(input, counts) {
   const t = input.templateManifest;
   t.schema = 'firecracker.template/3';
   t.chunkSize = 4 * 1048576;
-  const record = Buffer.alloc(48);
-  record.writeBigUInt64BE(BigInt(t.chunkSize), 8);
-  record.fill(1, 16);
-  t.snapshotMemChunks = record.toString('base64');
   for (const name of ['rootfs', 'snapshotMem', 'snapshotState']) {
+    const size = t[name + 'Bytes'];
+    const records = Buffer.alloc(48 * (counts[name] ?? 0), 1);
+    for (let i = 0; i < records.length; i += 48) {
+      const off = i / 48 * t.chunkSize;
+      records.writeBigUInt64BE(BigInt(off), i);
+      records.writeBigUInt64BE(BigInt(Math.min(t.chunkSize, size - off)), i + 8);
+    }
+    if (records.length) t[name + 'Chunks'] = records.toString('base64');
     const header = Buffer.alloc(16);
-    header.writeBigUInt64BE(BigInt(t[name + 'Bytes']));
+    header.writeBigUInt64BE(BigInt(size));
     header.writeBigUInt64BE(BigInt(t.chunkSize), 8);
-    t[name + 'SHA256'] = sha(Buffer.concat([Buffer.from(t.schema + '\x00'), header, name === 'snapshotMem' ? record : Buffer.alloc(0)]));
+    t[name + 'SHA256'] = sha(Buffer.concat([Buffer.from(t.schema + '\x00'), header, records]));
   }
   input.templateManifestIdentity = sha(JSON.stringify(t));
-  input.templateManifest = Object.fromEntries(Object.entries(t).reverse());
+}
+
+test('v3 sparse roots bind the canonical chunk records without changing the runtime ABI', () => {
+  const h = harness();
+  const { input, proof } = h.context;
+  pinV3(input, { snapshotMem: 1 });
+  input.templateManifest = Object.fromEntries(Object.entries(input.templateManifest).reverse());
   assert.deepEqual(JSON.parse(JSON.stringify(h.templateRuntime())), proof.measuredRuntime);
   delete input.templateManifest.snapshotMemChunks;
   assert.throws(h.templateRuntime, /template_root_pin_required/);
+});
+
+test('v3 template byte limit includes all chunk tables and the publication newline', () => {
+  const h = harness();
+  const { input } = h.context;
+  const t = input.templateManifest;
+  t.memMiB = 131072;
+  t.snapshotMemBytes = t.memMiB * 1048576;
+  t.snapshotStateBytes = 1048576;
+  const counts = { snapshotMem: 32755, snapshotState: 1 };
+  pinV3(input, counts);
+  assert.equal(Buffer.byteLength(JSON.stringify(t)) + 1, 2 * 1048576);
+  assert.equal(h.templateRuntime().ramBytes, t.snapshotMemBytes);
+
+  // One more decimal digit, still with valid records and a matching identity.
+  t.snapshotStateBytes *= 10;
+  pinV3(input, counts);
+  assert.throws(h.templateRuntime, /template_manifest_size_limit_required/);
+});
+
+test('v3 rejects an oversized individual chunk table before decoding it', () => {
+  const h = harness();
+  const { input } = h.context;
+  input.templateManifest.memMiB = 262144;
+  input.templateManifest.snapshotMemBytes = 262144 * 1048576;
+  pinV3(input, { snapshotMem: 32769 });
+  assert.throws(h.templateRuntime, /canonical_template_chunks_required/);
 });
 
 test('missing, extra, old-schema, unsafe geometry and unpinned template inputs refuse', () => {

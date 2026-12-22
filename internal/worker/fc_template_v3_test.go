@@ -11,6 +11,23 @@ import (
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
+func TestVerifyTemplateDigestV3ChecksOriginalInodeStamp(t *testing.T) {
+	c, m := fcTemplateFixture(t, 1)
+	m.Schema = fctemplate.SchemaV3
+	m, err := m.Measure(c.TemplateDir)
+	fcMust(t, err)
+	path := filepath.Join(c.TemplateDir, "snapshot.mem")
+	in, err := openFCImage(path, os.O_RDONLY, m.SnapshotMemBytes)
+	fcMust(t, err)
+	defer in.Close()
+	// The bytes and both stats inside VerifyArtifactV3 still agree, but the
+	// file acquired another link between admission and verification.
+	fcMust(t, os.Link(path, path+".link"))
+	if err := in.verifyTemplateDigest(t.Context(), m.SnapshotMemBytes, m.SnapshotMemSHA256, true); err == nil {
+		t.Fatal("verified an image whose link count changed since open")
+	}
+}
+
 func TestFirecrackerMixedTemplatePublication(t *testing.T) {
 	ctx := t.Context()
 	c, small, large := multiTemplateConfigFixture(t)

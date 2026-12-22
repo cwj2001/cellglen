@@ -42,6 +42,106 @@ func TestManifestV2WireIdentity(t *testing.T) {
 	}
 }
 
+func TestManifestPublicationLimit(t *testing.T) {
+	for _, schema := range []string{Schema, SchemaV3} {
+		t.Run(schema, func(t *testing.T) {
+			dir, meta := templateArtifacts(t)
+			meta.Schema = schema
+			meta.LifecycleHooks = `{"pad":""}`
+			measured, err := meta.MeasureForBuild(t.Context(), dir)
+			requireV3(t, err)
+			m := &measured.Manifest
+			b, err := json.Marshal(m)
+			requireV3(t, err)
+			pad := strings.Repeat("x", int(m.ManifestLimit())-len(b)-1)
+			m.LifecycleHooks = LifecycleHooksJSON(`{"pad":"` + pad + `"}`)
+			requireV3(t, m.Validate())
+			requireV3(t, measured.publish(t.Context(), BuildOptions{Out: dir}))
+			path := filepath.Join(dir, "template.json")
+			published, err := os.ReadFile(path)
+			requireV3(t, err)
+			if int64(len(published)) != m.ManifestLimit() || published[len(published)-1] != '\n' {
+				t.Fatalf("expected a newline-terminated manifest at the limit, got %d bytes", len(published))
+			}
+			got, err := Read(dir)
+			requireV3(t, err)
+			if got != *m {
+				t.Fatal("publication changed the manifest")
+			}
+
+			// The compact input fits exactly, but publishing it would add one byte.
+			m.LifecycleHooks = LifecycleHooksJSON(`{"pad":"` + pad + `x"}`)
+			b, err = json.Marshal(m)
+			requireV3(t, err)
+			requireV3(t, os.WriteFile(path, b, 0600))
+			if _, err := Read(dir); !errors.Is(err, errManifestTooLarge) {
+				t.Fatalf("accepted unpublishable input: %v", err)
+			}
+			if _, err := m.Measure(dir); !errors.Is(err, errManifestTooLarge) {
+				t.Fatalf("measured unpublishable manifest: %v", err)
+			}
+			if _, err := m.Identity(); !errors.Is(err, errManifestTooLarge) {
+				t.Fatalf("assigned identity to oversized manifest: %v", err)
+			}
+		})
+	}
+}
+
+func TestManifestV3AggregateChunkLimit(t *testing.T) {
+	dir, m := templateArtifacts(t)
+	m.Schema = SchemaV3
+	m, err := m.Measure(dir)
+	requireV3(t, err)
+	// Two individually valid 1 MiB tables plus one nonempty state stripe.
+	const stripes = MaxManifestBytes / (2 * recordCharsV3)
+	var r recordV3
+	r[16] = 1
+	table := make([]byte, 0, stripes*len(r))
+	for i := range stripes {
+		r.setRange(int64(i)*ChunkSizeV3, ChunkSizeV3)
+		table = append(table, r[:]...)
+	}
+	d := ArtifactDigestV3{Bytes: stripes * ChunkSizeV3, ChunkSize: ChunkSizeV3, Chunks: base64.StdEncoding.EncodeToString(table)}
+	root, err := d.root()
+	requireV3(t, err)
+	m.DiskSizeMB, m.MemMiB = int(d.Bytes/MiB), int(d.Bytes/MiB)
+	m.RootfsBytes, m.RootfsChunks, m.RootfsSHA256 = d.Bytes, d.Chunks, root
+	m.SnapshotMemBytes, m.SnapshotMemChunks, m.SnapshotMemSHA256 = d.Bytes, d.Chunks, root
+	if err := m.Validate(); !errors.Is(err, errManifestTooLarge) {
+		t.Fatalf("aggregate chunk overflow: %v", err)
+	}
+}
+
+func TestMeasureV3AsV2(t *testing.T) {
+	dir, meta := templateArtifacts(t)
+	requireV3(t, os.WriteFile(filepath.Join(dir, "rootfs.ext4"), bytes.Repeat([]byte{1}, int(MiB)), 0600))
+	want, err := meta.Measure(dir)
+	requireV3(t, err)
+	meta.Schema = SchemaV3
+	m, err := meta.Measure(dir)
+	requireV3(t, err)
+	m.Schema = Schema
+	got, err := m.Measure(dir)
+	requireV3(t, err)
+	if got != want {
+		t.Fatal("remeasurement did not restore the original flat v2 manifest")
+	}
+}
+
+func TestV3RejectsNonpositiveSizes(t *testing.T) {
+	for _, size := range []int64{0, -1} {
+		d := ArtifactDigestV3{Bytes: size, ChunkSize: ChunkSizeV3}
+		if _, err := d.root(); err == nil {
+			t.Fatalf("accepted %d-byte artifact", size)
+		}
+		// Supply the otherwise matching empty-tree root, not a bad digest.
+		root := hex.EncodeToString(rootHashV3(size).Sum(nil))
+		if err := VerifyStreamV3(t.Context(), bytes.NewReader(nil), nil, size, root); err == nil {
+			t.Fatalf("accepted %d-byte stream", size)
+		}
+	}
+}
+
 func TestManifestV3CanonicalTree(t *testing.T) {
 	dir, m := templateArtifacts(t)
 	m.Schema = SchemaV3

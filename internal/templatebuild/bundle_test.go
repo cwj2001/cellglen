@@ -123,6 +123,45 @@ func TestTemplateBundleRoundTrip(t *testing.T) {
 	}
 }
 
+func TestTemplateBundleV2AtPublicationLimit(t *testing.T) {
+	dir, m, _, _ := fixtureTemplateBundle(t, false)
+	m.LifecycleHooks = `{"pad":""}`
+	b, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.LifecycleHooks = fctemplate.LifecycleHooksJSON(`{"pad":"` + strings.Repeat("x", int(m.ManifestLimit())-len(b)-1) + `"}`)
+	b, err = json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "template.json"), append(b, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	var archive bytes.Buffer
+	bundle, err := PackBundle(ctx, artifactTestTemplate, artifactTestBuild, dir, &archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "bundle.tar.zst")
+	if err := os.WriteFile(path, archive.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenStore(StoreConfig{LocalDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Publish(ctx, bundle.TemplateID, bundle.BuildID, bundle, path); err != nil {
+		t.Fatal(err)
+	}
+	assertStoredBundle(t, store, bundle, archive.Bytes())
+	got, err := UnpackBundle(ctx, &archive, bundle, t.TempDir())
+	if err != nil || got != m {
+		t.Fatalf("maximum-size v2 manifest did not round-trip: %v", err)
+	}
+}
+
 func TestTemplateBundleV3SparseRoundTrip(t *testing.T) {
 	dir, m, _, _ := fixtureTemplateBundle(t, true)
 	mem := filepath.Join(dir, "snapshot.mem")

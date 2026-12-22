@@ -11,6 +11,32 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestVerifyStreamV3ReplacesPopulatedFile(t *testing.T) {
+	dir, meta := templateArtifacts(t)
+	meta.Schema = SchemaV3
+	data := make([]byte, 2*MiB+17)
+	data[MiB+1] = 42
+	requireV3(t, os.WriteFile(filepath.Join(dir, "snapshot.mem"), data, 0600))
+	m, err := meta.Measure(dir)
+	requireV3(t, err)
+	dst, err := os.CreateTemp(t.TempDir(), "snapshot-*")
+	requireV3(t, err)
+	defer dst.Close()
+	_, err = dst.Write(bytes.Repeat([]byte{0xff}, len(data)))
+	requireV3(t, err)
+	requireV3(t, VerifyStreamV3(t.Context(), bytes.NewReader(data), dst, m.SnapshotMemBytes, m.SnapshotMemSHA256))
+	got, err := os.ReadFile(dst.Name())
+	requireV3(t, err)
+	if !bytes.Equal(got, data) {
+		t.Fatal("stale bytes survived in a restored hole")
+	}
+	var st unix.Stat_t
+	requireV3(t, unix.Fstat(int(dst.Fd()), &st))
+	if st.Blocks*512 >= st.Size/2 {
+		t.Fatalf("restored file not sparse: allocated=%d size=%d", st.Blocks*512, st.Size)
+	}
+}
+
 func TestV3SparseCaptureAndTamper(t *testing.T) {
 	for _, tc := range []struct {
 		name           string

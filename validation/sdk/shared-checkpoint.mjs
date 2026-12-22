@@ -202,7 +202,7 @@ const positiveBytes = value => Number.isSafeInteger(value) && value > 0;
 function verifyTemplateTree(t, name) {
   const size = t[name + 'Bytes'];
   const chunks = t[name + 'Chunks'] ?? '';
-  need(t.chunkSize === 4 * 1048576 && typeof chunks === 'string' && chunks.length % 64 === 0, 'canonical_template_chunks_required');
+  need(t.chunkSize === 4 * 1048576 && typeof chunks === 'string' && chunks.length <= 2 * 1048576 && chunks.length % 64 === 0, 'canonical_template_chunks_required');
   const records = Buffer.from(chunks, 'base64');
   need(records.toString('base64') === chunks, 'canonical_template_chunks_required');
   let end = 0;
@@ -234,8 +234,9 @@ function templateRuntime() {
   // formatting/order is not template identity. Parent validates actual cached
   // artifacts/binaries; this identity comparison alone is NOT authenticity.
   if (v3) for (const name of artifacts) verifyTemplateTree(t, name);
-  const canonical = Object.fromEntries(fields.map(key => [key, t[key]]));
-  need(digest(input.templateManifestIdentity) && sha(JSON.stringify(canonical)) === input.templateManifestIdentity, 'retained_template_manifest_identity_required');
+  const canonical = JSON.stringify(Object.fromEntries(fields.map(key => [key, t[key]])));
+  need(Buffer.byteLength(canonical) + 1 <= (v3 ? 2 * 1048576 : 65536), 'template_manifest_size_limit_required');
+  need(digest(input.templateManifestIdentity) && sha(canonical) === input.templateManifestIdentity, 'retained_template_manifest_identity_required');
   need(['x86_64', 'aarch64'].includes(input.architecture), 'actual_runtime_architecture_required');
   return { architecture: input.architecture, format: 'firecracker.checkpoint/2', engineSHA256: t.firecrackerSHA256, firmwareSHA256: t.kernelSHA256, envdSHA256: t.envdSHA256, cpuCount: t.vcpus, memoryMB: t.memMiB, diskSizeMB: t.diskSizeMB, ramBytes: t.memMiB * 1048576 };
 }
