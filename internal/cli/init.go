@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"math"
@@ -67,7 +68,8 @@ Options:
   --slots N                     Jailed VMM network/UID slots (default: 64)
   --vmm-state-dir ABS_PATH      Root-owned nosuid,noexec helper stateDir (default: /var/lib/cellglen-vmm)
   --cgroup-root ABS_PATH        Delegated cgroup v2 subtree (default: /sys/fs/cgroup/cellglen-workload)
-  --cpu-quota-us N              Per-sandbox cgroup v2 cpu.max quota us (default: vcpus * cpu-period-us)
+  --cpu-quota-us N              Fixed quota us per sandbox (omit: one CPU period per vCPU;
+                                0: fixed quota based on the default template's vCPUs)
   --cpu-period-us N             Per-sandbox cgroup v2 cpu.max period us 1000..1000000 (default: 100000)
   --cpu-weight N                Per-sandbox cgroup v2 cpu.weight 1..10000 (default: 100)
   --control-address IP          Repeatable control-plane IP for vmm-helper.json (default: 127.0.0.1)
@@ -123,6 +125,7 @@ type initOptions struct {
 	vmmStateDir        string
 	cgroupRoot         string
 	cpuQuotaUS         uint64
+	cpuQuotaExplicit   bool
 	cpuPeriodUS        uint64
 	cpuWeight          uint64
 	controlAddresses   []netip.Addr
@@ -187,6 +190,18 @@ func validSystemdExecPath(p string) bool {
 		}
 	}
 	return true
+}
+
+// Omission selects a per-vCPU base. An explicit zero keeps the old
+// auto-sized, but flat, quota for the deployment's default template.
+func resolveCPUQuota(quota, period uint64, vcpus int, explicit bool) uint64 {
+	if !explicit {
+		return period
+	}
+	if quota == 0 {
+		return uint64(vcpus) * period
+	}
+	return quota
 }
 
 func parseInitArgs(args []string) (initOptions, helpKind, error) {
@@ -327,10 +342,13 @@ func parseInitArgs(args []string) (initOptions, helpKind, error) {
 	if *cpuPeriodUS < 1000 || *cpuPeriodUS > 1000000 || *cpuWeight < 1 || *cpuWeight > 10000 {
 		return o, helpNone, errInput
 	}
-	resolvedCPUQuota := *cpuQuotaUS
-	if resolvedCPUQuota == 0 {
-		resolvedCPUQuota = uint64(*vcpus) * (*cpuPeriodUS)
-	}
+	cpuQuotaExplicit := false
+	f.Visit(func(fl *flag.Flag) {
+		if fl.Name == "cpu-quota-us" {
+			cpuQuotaExplicit = true
+		}
+	})
+	resolvedCPUQuota := resolveCPUQuota(*cpuQuotaUS, *cpuPeriodUS, *vcpus, cpuQuotaExplicit)
 	if resolvedCPUQuota < 1000 || resolvedCPUQuota > math.MaxInt64 {
 		return o, helpNone, errInput
 	}
@@ -486,6 +504,7 @@ func parseInitArgs(args []string) (initOptions, helpKind, error) {
 		vmmStateDir:        *vmmStateDir,
 		cgroupRoot:         *cgroupRoot,
 		cpuQuotaUS:         resolvedCPUQuota,
+		cpuQuotaExplicit:   cpuQuotaExplicit,
 		cpuPeriodUS:        *cpuPeriodUS,
 		cpuWeight:          *cpuWeight,
 		controlAddresses:   controls,
@@ -518,10 +537,11 @@ func buildInitNodeResources(opts initOptions, resourcesDir, homeDir string) (wor
 		StartupCPUMilliPerVCPU: 1000,
 		StartupMemoryPercent:   100,
 		RuntimeCPU: &worker.RuntimeCPUConfig{
-			Root:     opts.cgroupRoot,
-			QuotaUS:  opts.cpuQuotaUS,
-			PeriodUS: opts.cpuPeriodUS,
-			Weight:   opts.cpuWeight,
+			Root:        opts.cgroupRoot,
+			QuotaUS:     opts.cpuQuotaUS,
+			PeriodUS:    opts.cpuPeriodUS,
+			Weight:      opts.cpuWeight,
+			ScaleByVCPU: !opts.cpuQuotaExplicit,
 		},
 	}
 	if opts.enableDiskQuota {
@@ -607,7 +627,7 @@ func writeInitTable(out io.Writer, res initResult) error {
 	fmt.Fprintf(&b, "  local CA certificate: %s\n", res.CAFile)
 	fmt.Fprintf(&b, "  management origin:    %s\n", res.ManagementOrigin)
 	fmt.Fprintf(&b, "  default template:     %s (%s)\n", res.TemplateID, res.TemplateDir)
-	fmt.Fprintf(&b, "  runtime CPU cgroup:   %s (cpu.max=%d %d, weight=%d)\n", res.CgroupRoot, res.CPUQuotaUS, res.CPUPeriodUS, res.CPUWeight)
+	fmt.Fprintf(&b, "  runtime CPU cgroup:   %s (default template cpu.max=%d %d, weight=%d)\n", res.CgroupRoot, res.CPUQuotaUS, res.CPUPeriodUS, res.CPUWeight)
 	fmt.Fprintf(&b, "  egress policy:        %s (NFLOG audit group %d)\n", res.EgressMode, res.EgressAuditGroup)
 	fmt.Fprintf(&b, "  R1 disk quota:        %t\n", res.DiskQuotaEnabled)
 	fmt.Fprintln(&b, "\nNext steps (run privileged host steps explicitly as root):")
@@ -853,10 +873,8 @@ func executeInit(opts initOptions) (initResult, string, string, int) {
 	rootCellglenBin := filepath.Join(filepath.Dir(opts.helperPath), "cellglen")
 	cellglenBin := filepath.Join(opts.binDir, "cellglen")
 	artifactsDir := filepath.Dir(opts.firecrackerPath)
-	parentQuotaUS := uint64(opts.maxInstances) * opts.cpuQuotaUS
-	if opts.cpuQuotaUS > math.MaxInt64/uint64(opts.maxInstances) {
-		parentQuotaUS = math.MaxInt64
-	}
+	parentQuotaUS, _ := computeNodeParentCPUMax(nodeRes.RuntimeCPU, opts.maxInstances, opts.vcpus)
+	defaultQuotaUS, _ := computeNodeParentCPUMax(nodeRes.RuntimeCPU, 1, opts.vcpus)
 	createCmd := fmt.Sprintf("%s --config %s sandbox create --template %s --storage-mode none", cellglenBin, clientProfilePath, opts.templateID)
 	if defaultProfilePath != "" {
 		createCmd = fmt.Sprintf("%s sandbox create --storage-mode none", cellglenBin)
@@ -886,7 +904,7 @@ func executeInit(opts initOptions) (initResult, string, string, int) {
 		CAFile:             caCertPath,
 		ServerCertFile:     serverCertPath,
 		CgroupRoot:         opts.cgroupRoot,
-		CPUQuotaUS:         opts.cpuQuotaUS,
+		CPUQuotaUS:         defaultQuotaUS,
 		CPUPeriodUS:        opts.cpuPeriodUS,
 		CPUWeight:          opts.cpuWeight,
 		DiskQuotaEnabled:   opts.enableDiskQuota,

@@ -328,7 +328,7 @@ func TestOverlayDiskQuotaSeparatesRootfsFromPrivateStorage(t *testing.T) {
 	cfg.PoolBytes = cfg.MaxSandboxDiskBytes + extra
 	n, _ := openDiskNumeric(t, filepath.Join(root, "state"), cfg, testDiskFrame(), Guaranteed)
 	acquire := func(rootfs, private int64) (*StartupClaim, error) {
-		return n.acquireWithDisk(t.Context(), "vm", root, 500, 256<<20, rootfs, private, cfg.PerSandboxHostInodes+2, cfg.MaxSandboxInodes)
+		return n.acquireWithDisk(t.Context(), "vm", root, 1, 500, 256<<20, rootfs, private, cfg.PerSandboxHostInodes+2, cfg.MaxSandboxInodes)
 	}
 	if a := n.AdmissionWithDisk(500, 256<<20, cfg.MaxSandboxDiskBytes+1, cfg.PerSandboxHostInodes); a.Accepting || !strings.Contains(a.Reason, "maxSandboxDiskBytes") {
 		t.Fatalf("oversized rootfs advertised despite free physical capacity: %+v", a)
@@ -1695,6 +1695,26 @@ func TestMultiTemplateLoadValidatesEveryRootfsQuotaAndCachesWithoutDoubleCharge(
 		t.Fatalf("multi-template load exceeding aggregate cache budget was not refused cleanly: %v", err)
 	}
 
+	// Either entry fits alone. ID order ("large" before "small"), not the
+	// input slice or goroutine scheduling, determines which one is committed.
+	ordered := testDiskConfig(base)
+	ordered.CacheBudgetBytes = largeCacheB
+	nOrdered, _ := openDiskNumeric(t, filepath.Join(base, "state-ordered"), ordered, testDiskFrame(), Guaranteed)
+	cfg := makeCfg(filepath.Join(base, "home-ordered"))
+	if _, err := loadFCTemplatesWithQuota(cfg, nOrdered); !errors.Is(err, ErrResourceUnavailable) {
+		t.Fatalf("second template was not refused: %v", err)
+	}
+	largeID, err := largeManifest.Identity()
+	fcMust(t, err)
+	largeDest := filepath.Join(cfg.Home, "snapshots", "template-"+largeID)
+	fcMust(t, validateFCCache(largeDest, largeManifest))
+	if s := nOrdered.Status(); s.CommittedCacheBytes != largeCacheB || s.CommittedCacheInodes != DefaultTemplateCacheHostInodes {
+		t.Fatalf("wrong admitted prefix: %d bytes, %d inodes", s.CommittedCacheBytes, s.CommittedCacheInodes)
+	}
+	if pending, err := nOrdered.HasResponsibility(); err != nil || pending {
+		t.Fatalf("quota refusal left a pending claim: %v, %v", pending, err)
+	}
+
 	// 4. Valid multi-template quota publishes both templates, charges exact sum once, and reloads idempotently.
 	okCfg := testDiskConfig(base)
 	okCfg.MaxSandboxDiskBytes = 4 << 20
@@ -1713,6 +1733,16 @@ func TestMultiTemplateLoadValidatesEveryRootfsQuotaAndCachesWithoutDoubleCharge(
 	wantCacheInodes := 2 * DefaultTemplateCacheHostInodes
 	if st := nOK.Status(); st.CommittedCacheBytes != wantCacheBytes || st.CommittedCacheInodes != wantCacheInodes {
 		t.Fatalf("unexpected multi-template cache charges: got bytes=%d inodes=%d, want bytes=%d inodes=%d", st.CommittedCacheBytes, st.CommittedCacheInodes, wantCacheBytes, wantCacheInodes)
+	}
+	// A new authority must reserve a shared identity just once, even when
+	// different source directories provide that identity under two IDs.
+	aliasCfg := makeCfg(filepath.Join(base, "home-alias"))
+	aliasCfg.Templates[0] = aliasCfg.Templates[1]
+	aliasCfg.Templates[0].ID, aliasCfg.Templates[0].Dir = "alias", largeDest
+	nAlias, _ := openDiskNumeric(t, filepath.Join(base, "state-alias"), ordered, testDiskFrame(), Guaranteed)
+	aliases, err := loadFCTemplatesWithQuota(aliasCfg, nAlias)
+	if err != nil || len(aliases) != 2 || aliases[0].cacheDir != aliases[1].cacheDir || nAlias.Status().CommittedCacheBytes != largeCacheB {
+		t.Fatalf("shared identity could not reuse a single reservation: %v", err)
 	}
 	loaded2, err := loadFCTemplatesWithQuota(makeCfg(multiHome), nOK)
 	if err != nil || len(loaded2) != 2 || loaded2[0].cacheDir != loaded1[0].cacheDir || loaded2[1].cacheDir != loaded1[1].cacheDir {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -95,6 +96,35 @@ func multiTemplateConfigFixture(t *testing.T) (Config, fctemplate.Manifest, fcte
 		},
 	}
 	return c, mSmall, mLarge
+}
+
+func TestNewFirecrackerWarnsAboutUndersizedFlatQuota(t *testing.T) {
+	c, _, _ := multiTemplateConfigFixture(t)
+	load, logger := loadFCJailConfig, slog.Default()
+	t.Cleanup(func() {
+		loadFCJailConfig = load
+		slog.SetDefault(logger)
+	})
+	loadFCJailConfig = func(string) (firecracker.JailConfig, error) {
+		return firecracker.JailConfig{Home: c.Home, Firecracker: c.Firecracker, Kernel: c.Kernel, NodeUID: os.Getuid(), StateDir: c.Home, CgroupRoot: "/delegated/workloads", Slots: 1}, nil
+	}
+	for _, tc := range []struct {
+		quota       uint64
+		scale, warn bool
+	}{
+		{100000, false, true},
+		{200000, false, false},
+		{100000, true, false},
+	} {
+		var logs strings.Builder
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+		p := &RuntimeCPUConfig{Root: "/delegated/workloads", QuotaUS: tc.quota, PeriodUS: 100000, Weight: 100, ScaleByVCPU: tc.scale}
+		_, err := NewFirecracker(c, &NodeResources{cfg: NodeResourceConfig{RuntimeCPU: p}})
+		fcMust(t, err)
+		if got := strings.Contains(logs.String(), "scaleByVcpu: true"); got != tc.warn || got && !strings.Contains(logs.String(), "maxVCPUs=2") {
+			t.Fatalf("warning for %+v: %q", p, logs.String())
+		}
+	}
 }
 
 func TestFirecrackerMultiTemplateConfigValidation(t *testing.T) {

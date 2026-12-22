@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/netip"
 	"os"
@@ -143,6 +144,16 @@ func NewFirecracker(c Config, resources *NodeResources) (*Firecracker, error) {
 	loaded, e := loadFCTemplatesWithQuota(c, resources)
 	if e != nil {
 		return nil, e
+	}
+	if p := resources.cfg.RuntimeCPU; p != nil && !p.ScaleByVCPU {
+		maxVCPUs := 0
+		for i := range loaded {
+			maxVCPUs = max(maxVCPUs, loaded[i].manifest.VCPUs)
+		}
+		if maxVCPUs > 1 && p.PeriodUS > p.QuotaUS/uint64(maxVCPUs) {
+			slog.Warn("Flat runtimeCPU quota throttles multi-vCPU templates; set scaleByVcpu: true for a per-vCPU quota or raise quotaUS",
+				"maxVCPUs", maxVCPUs, "quotaUS", p.QuotaUS, "periodUS", p.PeriodUS)
+		}
 	}
 	var limits firecracker.RootfsLimits
 	if diskCfg, ok := resources.DiskQuota(); ok {

@@ -153,7 +153,7 @@ func validateFCConfig(c Config) error {
 	if c.Balloon != nil && (c.Balloon.AmountMiB < 0 || c.Balloon.StatsPollingIntervalS < 0) {
 		return errors.New("negative balloon amount or polling interval")
 	}
-	if c.CPUCount < 1 || c.CPUCount > 32 || c.MemoryMB < 128 || c.MemoryMB > 1048576 || c.DiskSizeMB < 1 || int64(c.DiskSizeMB) > math.MaxInt64/fctemplate.MiB || c.OperationTimeoutSeconds < 1 || c.OperationTimeoutSeconds > 3600 {
+	if c.CPUCount < 1 || c.CPUCount > maxFirecrackerVCPUs || c.MemoryMB < 128 || c.MemoryMB > 1048576 || c.DiskSizeMB < 1 || int64(c.DiskSizeMB) > math.MaxInt64/fctemplate.MiB || c.OperationTimeoutSeconds < 1 || c.OperationTimeoutSeconds > 3600 {
 		return errors.New("invalid Firecracker resources or timeout")
 	}
 	for _, p := range []string{c.Firecracker, c.Kernel, c.Helper, c.Home} {
@@ -239,7 +239,7 @@ func (f *Firecracker) instanceBootMode(i core.Instance, tpl fcValidatedTemplate,
 	// capacity promise. The actual request still goes through node admission.
 	plan, err := f.ResolveBootSpec(i.TemplateID, RuntimeSpecRequest{
 		VCPUs: i.CPUCount, MemMiB: i.MemoryMB, DiskMiB: i.DiskSizeMB,
-		AllowColdBoot: true, MaxVCPUs: 32, MaxMemMiB: 1048576,
+		AllowColdBoot: true, MaxVCPUs: maxFirecrackerVCPUs, MaxMemMiB: 1048576,
 	})
 	if err != nil {
 		return "", err
@@ -1286,7 +1286,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 			}
 		}
 	}
-	claim, err = f.w.resources.acquireWithDisk(ctx, i.ID, f.Config().Home, f.w.resources.StartupCPUDemand(i.CPUCount), int64(i.MemoryMB)<<20, rootfsBytes, extraBytes, diskInodes, int64(rootfsGeom.InodesCount))
+	claim, err = f.w.resources.acquireWithDisk(ctx, i.ID, f.w.config.Home, i.CPUCount, f.w.resources.StartupCPUDemand(i.CPUCount), int64(i.MemoryMB)<<20, rootfsBytes, extraBytes, diskInodes, int64(rootfsGeom.InodesCount))
 	if err != nil {
 		return
 	}

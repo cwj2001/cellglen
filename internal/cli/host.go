@@ -609,19 +609,22 @@ func detectDeploymentRole(dir string, lstat func(string) (fileMeta, error)) (str
 }
 
 func computeNodeParentCPUMax(rt *worker.RuntimeCPUConfig, maxInstances, vcpus int) (uint64, uint64) {
+	quota, period := uint64(100000), uint64(100000)
 	if rt != nil {
-		period := rt.PeriodUS
-		quota := rt.QuotaUS
-		maxInst := max(1, maxInstances)
-		if quota > math.MaxInt64/uint64(maxInst) {
+		quota, period = rt.QuotaUS, rt.PeriodUS
+		if !rt.ScaleByVCPU {
+			vcpus = 1
+		}
+	}
+	// Size the parent for maxInstances of the default template, not just
+	// maxInstances single-vCPU runs when the configured quota is per vCPU.
+	for _, factor := range [...]int{max(1, vcpus), max(1, maxInstances)} {
+		if quota > math.MaxInt64/uint64(factor) {
 			return math.MaxInt64, period
 		}
-		return uint64(maxInst) * quota, period
+		quota *= uint64(factor)
 	}
-	period := uint64(100000)
-	v := max(1, vcpus)
-	maxInst := max(1, maxInstances)
-	return uint64(maxInst) * uint64(v) * period, period
+	return quota, period
 }
 
 const vmmHelperSystemdUnitName = "cellglen-vmm-helper.service"

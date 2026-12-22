@@ -9,6 +9,8 @@ import (
 	"github.com/cwj2001/cellglen/internal/fctemplate"
 )
 
+const maxFirecrackerVCPUs = 32
+
 // ValidateConfigFields checks a worker declaration without opening its files
 // or resource authority.
 func ValidateConfigFields(c Config) error {
@@ -55,7 +57,7 @@ func ValidateTemplatesFields(c Config, requirePaths bool) error {
 			return errors.New("duplicate Firecracker template identifier")
 		}
 		seenIDs[t.ID] = true
-		if t.CPUCount < 1 || t.CPUCount > 32 || t.MemoryMB < 128 || t.MemoryMB > 1048576 || t.DiskSizeMB < 1 || int64(t.DiskSizeMB) > math.MaxInt64/fctemplate.MiB {
+		if t.CPUCount < 1 || t.CPUCount > maxFirecrackerVCPUs || t.MemoryMB < 128 || t.MemoryMB > 1048576 || t.DiskSizeMB < 1 || int64(t.DiskSizeMB) > math.MaxInt64/fctemplate.MiB {
 			return errors.New("invalid Firecracker template resources")
 		}
 		if requirePaths || t.Dir != "" {

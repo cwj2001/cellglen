@@ -24,6 +24,8 @@ import (
 // never by template ID, path, or the operator's original file.
 var fcRootfsCache firecracker.RootfsCache
 
+const parallelTemplates = 4 // each template hashes three large artifacts
+
 type fcValidatedTemplate struct {
 	id          string
 	cache       *fcTemplateCache
@@ -75,7 +77,6 @@ func loadFCTemplatesWithQuota(c Config, resources *NodeResources) ([]fcValidated
 		return check()
 	}
 
-	const parallelTemplates = 4 // each template hashes three large artifacts
 	validated := make([]fcValidatedTemplate, len(specs))
 	err := startup.Check(len(specs), parallelTemplates, func(idx int) error {
 		spec := specs[idx]
@@ -136,11 +137,19 @@ func loadFCTemplatesWithQuota(c Config, resources *NodeResources) ([]fcValidated
 	if err := reconcileFCTemplateCache(c.Home, specs, validated, resources); err != nil {
 		return nil, err
 	}
-	// Keep cache validation inside each ordered reserve/publish/commit sequence.
+	// Every source was checked above, but aliases share one immutable cache
+	// identity. A second reserve cannot reuse a still-pending first claim.
+	jobs := make([]fcTemplatePublication, 0, len(validated))
+	seen := make(map[string]bool, len(validated))
 	for idx := range validated {
-		if err := publishFCTemplateDirWithQuota(c.Home, specs[idx].Dir, &validated[idx], resources); err != nil {
-			return nil, err
+		entry := &validated[idx]
+		if !seen[entry.identity] {
+			seen[entry.identity] = true
+			jobs = append(jobs, fcTemplatePublication{sourceDir: specs[idx].Dir, entry: entry})
 		}
+	}
+	if err := publishFCTemplatesWithQuota(c.Home, jobs, resources, validateFCCache); err != nil {
+		return nil, err
 	}
 	return validated, nil
 }
@@ -377,25 +386,53 @@ func reconcileFCTemplateCache(home string, specs []TemplateConfig, static []fcVa
 	return nil
 }
 
+type fcTemplatePublication struct {
+	sourceDir string
+	entry     *fcValidatedTemplate
+	claim     *DiskCacheClaim
+}
+
 func publishFCTemplateDirWithQuota(home, sourceDir string, t *fcValidatedTemplate, resources *NodeResources) error {
-	m, dest := t.manifest, t.cacheDir
-	parent := filepath.Dir(dest)
-	dir, err := lockFCTemplateParent(parent, unix.LOCK_SH)
+	return publishFCTemplatesWithQuota(home, []fcTemplatePublication{{sourceDir: sourceDir, entry: t}}, resources, validateFCCache)
+}
+
+func publishFCTemplatesWithQuota(home string, jobs []fcTemplatePublication, resources *NodeResources, validate func(string, fctemplate.Manifest) error) error {
+	// Exclude reconciliation from the first reservation through the last
+	// publisher's cleanup. Concurrent publishers can share this directory FD.
+	dir, err := lockFCTemplateParent(filepath.Join(home, "snapshots"), unix.LOCK_SH)
 	if err != nil {
 		return err
 	}
 	defer dir.Close()
-	var cacheClaim *DiskCacheClaim
-	if resources != nil && resources.DiskQuotaEnabled() {
-		cacheBytes, err := fcTemplateCacheBytes(m)
-		if err != nil {
-			return err
-		}
-		cacheClaim, err = resources.ReserveCache(context.Background(), "template:"+t.identity, DiskCacheTemplate, home, cacheBytes, DefaultTemplateCacheHostInodes)
-		if err != nil {
-			return err
+
+	// Admit in catalog order. Even on refusal, publish the admitted prefix:
+	// each job settles its own claim and any earlier error takes precedence.
+	var reserveErr error
+	if resources.DiskQuotaEnabled() {
+		for i := range jobs {
+			t := jobs[i].entry
+			var size int64
+			size, reserveErr = fcTemplateCacheBytes(t.manifest)
+			if reserveErr == nil {
+				jobs[i].claim, reserveErr = resources.ReserveCache(context.Background(), "template:"+t.identity, DiskCacheTemplate, home, size, DefaultTemplateCacheHostInodes)
+			}
+			if reserveErr != nil {
+				jobs = jobs[:i]
+				break
+			}
 		}
 	}
+	if err := startup.Check(len(jobs), parallelTemplates, func(i int) error {
+		return jobs[i].publish(dir, resources, validate)
+	}); err != nil {
+		return err
+	}
+	return reserveErr
+}
+
+func (job *fcTemplatePublication) publish(dir *os.File, resources *NodeResources, validate func(string, fctemplate.Manifest) error) error {
+	m, dest := job.entry.manifest, job.entry.cacheDir
+	parent, sourceDir, cacheClaim := dir.Name(), job.sourceDir, job.claim
 	published, created := false, false
 	staging := ""
 	defer func() {
@@ -424,9 +461,9 @@ func publishFCTemplateDirWithQuota(home, sourceDir string, t *fcValidatedTemplat
 			}
 		}
 	}()
-	_, err = os.Lstat(dest)
+	_, err := os.Lstat(dest)
 	if err == nil {
-		if err = validateFCCache(dest, m); err != nil {
+		if err = validate(dest, m); err != nil {
 			return fmt.Errorf("refusing invalid Firecracker template cache: %w", err)
 		}
 		if resources.DiskQuotaEnabled() {
@@ -488,7 +525,7 @@ func publishFCTemplateDirWithQuota(home, sourceDir string, t *fcValidatedTemplat
 	}
 	// Validate the actual copies too: source files may have changed since their
 	// first validation, and no incomplete copy may become a published entry.
-	if err = validateFCCache(staging, m); err != nil {
+	if err = validate(staging, m); err != nil {
 		return err
 	}
 	if err = syncFCPath(staging); err != nil {
@@ -498,7 +535,7 @@ func publishFCTemplateDirWithQuota(home, sourceDir string, t *fcValidatedTemplat
 	// may use the winner only after checking its entire artifact set themselves.
 	err = unix.Renameat2(unix.AT_FDCWD, staging, unix.AT_FDCWD, dest, unix.RENAME_NOREPLACE)
 	if errors.Is(err, unix.EEXIST) {
-		if err = validateFCCache(dest, m); err != nil {
+		if err = validate(dest, m); err != nil {
 			return fmt.Errorf("refusing invalid concurrent Firecracker template cache: %w", err)
 		}
 		if resources.DiskQuotaEnabled() {

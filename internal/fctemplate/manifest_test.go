@@ -1,8 +1,12 @@
 package fctemplate
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,7 +16,97 @@ import (
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
-func TestValidateArtifactsParallelAndOrdered(t *testing.T) {
+func TestMeasureContextParallelAndOrdered(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan string, 3)
+		release, root := make(chan struct{}), make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			_, err := (Manifest{}).measureArtifacts("template", func(path string) (artifactStamp, string, error) {
+				name := filepath.Base(path)
+				started <- name
+				<-release
+				if name == "rootfs.ext4" {
+					<-root
+				}
+				return artifactStamp{}, "", errors.New(name)
+			})
+			done <- err
+		}()
+		synctest.Wait()
+		if len(started) != 3 {
+			t.Errorf("only %d artifact reads in flight", len(started))
+		}
+		close(release)
+		synctest.Wait()
+		close(root)
+		if err := <-done; err == nil || err.Error() != "rootfs.ext4" {
+			t.Fatalf("first measurement error = %v, want rootfs.ext4", err)
+		}
+	})
+
+	dir := t.TempDir()
+	if _, err := (Manifest{}).MeasureContext(t.Context(), dir); !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "rootfs.ext4") {
+		t.Fatalf("first missing artifact = %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := (Manifest{}).MeasureContext(ctx, dir); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled measurement = %v", err)
+	}
+}
+
+func TestMeasureContextSparseAndDenseFiles(t *testing.T) {
+	const size = 2*MiB + 12345
+	for _, tc := range []struct {
+		name    string
+		offsets []int64
+	}{
+		{"leading hole", []int64{size - 1}},
+		{"middle hole", []int64{0, size - 1}},
+		{"trailing hole", []int64{0}},
+		{"all holes", nil},
+		{"dense", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "snapshot.mem")
+			f, err := os.Create(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			if err := f.Truncate(size); err != nil {
+				t.Fatal(err)
+			}
+			for i, offset := range tc.offsets {
+				if _, err := f.WriteAt([]byte{byte(i + 1)}, offset); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.name == "dense" {
+				if _, err := f.Write(bytes.Repeat([]byte{0xab}, int(size))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sum := sha256.Sum256(data)
+			want := hex.EncodeToString(sum[:])
+			n, digest, err := measureContext(t.Context(), path)
+			if err != nil || n != int64(len(data)) || digest != want {
+				t.Fatalf("measured (%d, %s, %v), want (%d, %s)", n, digest, err, len(data), want)
+			}
+			if got, err := hashFile(t.Context(), path); err != nil || got != want {
+				t.Fatalf("asset hash = %s, %v, want %s", got, err, want)
+			}
+		})
+	}
+}
+
+func templateArtifacts(t *testing.T) (string, Manifest) {
+	t.Helper()
 	dir := t.TempDir()
 	pin := strings.Repeat("a", 64)
 	m := Manifest{Schema: Schema, VCPUs: 1, MemMiB: 128, DiskSizeMB: 1, DrivePath: firecracker.JailDisk, FirecrackerSHA256: pin, KernelSHA256: pin, EnvdSHA256: pin}
@@ -21,6 +115,74 @@ func TestValidateArtifactsParallelAndOrdered(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	return dir, m
+}
+
+func TestMeasureContextRequiresMatchingGeometry(t *testing.T) {
+	dir, m := templateArtifacts(t)
+	m.DiskSizeMB++
+	if _, err := m.MeasureContext(t.Context(), dir); err == nil {
+		t.Fatal("measurement accepted a rootfs shorter than the requested disk")
+	}
+}
+
+func TestPublishRejectsReplacedArtifact(t *testing.T) {
+	dir, m := templateArtifacts(t)
+	measured, err := m.MeasureForBuild(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := filepath.Join(dir, "replacement")
+	if err := os.WriteFile(replacement, []byte{3}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, filepath.Join(dir, "snapshot.state")); err != nil {
+		t.Fatal(err)
+	}
+	if err := measured.publish(t.Context(), BuildOptions{Out: dir}); !errors.Is(err, ErrArtifactsChanged) {
+		t.Fatalf("publishing replaced snapshot: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "template.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("publication marker should not exist after rejection: %v", err)
+	}
+}
+
+type cancelAfterPublication struct {
+	context.Context
+	cancel context.CancelFunc
+	marker string
+}
+
+func (c cancelAfterPublication) Err() error {
+	if _, err := os.Lstat(c.marker); err == nil {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestPublishRemovesMarkerWhenRevalidationFails(t *testing.T) {
+	dir, m := templateArtifacts(t)
+	m, err := m.MeasureContext(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Without reusable stamps, both checks must validate the artifacts.
+	measured := MeasuredTemplate{Manifest: m}
+	marker := filepath.Join(dir, "template.json")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err = measured.publish(cancelAfterPublication{ctx, cancel, marker}, BuildOptions{Out: dir})
+	if !errors.Is(err, ErrArtifactsChanged) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("publishing with canceled revalidation: %v", err)
+	}
+	if _, err := os.Lstat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("publication marker should not exist after failed revalidation: %v", err)
+	}
+}
+
+func TestValidateArtifactsParallelAndOrdered(t *testing.T) {
+	dir, m := templateArtifacts(t)
+	pin := m.FirecrackerSHA256
 	m, err := m.Measure(dir)
 	if err != nil {
 		t.Fatal(err)
