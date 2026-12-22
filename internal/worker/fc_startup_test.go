@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -683,6 +684,89 @@ func TestReserveNetworkCachesAndReleasesSlotsAndRemovePassesSlot(t *testing.T) {
 	}
 	if _, err := f.reserveNetwork("sb-full"); err == nil || err.Error() != "Firecracker network indices exhausted" {
 		t.Fatalf("reserve beyond slot limit: %v", err)
+	}
+}
+
+func TestReserveSlotRefreshesValidatedLiveExpansion(t *testing.T) {
+	home := t.TempDir()
+	fcMust(t, os.Mkdir(filepath.Join(home, "networks"), 0700))
+	path := filepath.Join(home, "vmm-helper.json")
+	oldPath, oldLoad := firecracker.JailConfigPath, loadFCJailConfig
+	t.Cleanup(func() { firecracker.JailConfigPath, loadFCJailConfig = oldPath, oldLoad })
+	firecracker.JailConfigPath = path
+	// The fixture is owned by the test user, not the privileged installer.
+	loadFCJailConfig = func(path string) (firecracker.JailConfig, error) {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return firecracker.JailConfig{}, err
+		}
+		return firecracker.DecodeJailConfig(raw)
+	}
+	c := firecracker.JailConfig{Home: home, NodeUID: 1004, UIDBase: 2000000, Slots: 2, StateDir: "/run/cellglen-vmm", CgroupRoot: "/sys/fs/cgroup/node", Firecracker: "/opt/firecracker", Kernel: "/opt/kernel", MaxCaptureMiB: 64, ControlAddresses: []netip.Addr{netip.MustParseAddr("192.0.2.10")}}
+	publish := func(c firecracker.JailConfig) {
+		t.Helper()
+		raw, err := json.Marshal(c)
+		fcMust(t, err)
+		fcMust(t, os.WriteFile(path+".next", raw, 0600))
+		fcMust(t, os.Rename(path+".next", path))
+	}
+	publish(c)
+	initial, err := loadFCJailConfig(path)
+	fcMust(t, err)
+	f := &Firecracker{w: &Worker{config: Config{Home: home}}, jail: &initial, maxSlots: initial.Slots}
+	fcMust(t, f.ReserveBuildSlots(2, 2))
+	first, err := f.reserveNetwork("first")
+	fcMust(t, err)
+	if first.Index != 1 {
+		t.Fatalf("unexpected initial slot %d", first.Index)
+	}
+	if _, err = f.reserveNetwork("full"); err == nil {
+		t.Fatal("builder slot was reused")
+	}
+	for _, bad := range []firecracker.JailConfig{
+		func() firecracker.JailConfig { b := c; b.Slots = 5; b.UIDBase++; return b }(),
+		func() firecracker.JailConfig { b := c; b.Slots = 32768; return b }(),
+	} {
+		publish(bad)
+		if _, err := f.reserveNetwork("invalid"); err == nil {
+			t.Fatal("unvalidated expansion authorized a new slot")
+		}
+	}
+	c.Slots = 6
+	publish(c)
+	n, err := f.reserveSlot("specific", fcNetwork{Index: 6})
+	fcMust(t, err)
+	if n.Index != 6 {
+		t.Fatalf("expanded explicit slot not honored: %d", n.Index)
+	}
+	type result struct {
+		n   fcNetwork
+		err error
+	}
+	results := make(chan result, 3)
+	for i := range cap(results) {
+		go func() {
+			n, err := f.reserveSlot(fmt.Sprintf("new-%d", i), fcNetwork{Vsock: i%2 == 0})
+			results <- result{n, err}
+		}()
+	}
+	seen := make(map[int]bool)
+	for range cap(results) {
+		got := <-results
+		fcMust(t, got.err)
+		if index := got.n.Index; index < 3 || index > 5 || seen[index] {
+			t.Fatalf("expanded range collided with existing custody: %d", index)
+		} else {
+			seen[index] = true
+		}
+	}
+	if _, err = f.reserveNetwork("overflow"); err == nil {
+		t.Fatal("expanded capacity exceeded")
+	}
+	c.Slots = 1
+	publish(c)
+	if _, err = f.reserveNetwork("shrunk"); err == nil || !strings.Contains(err.Error(), "drain") {
+		t.Fatalf("live shrink reinterpreted existing assignments: %v", err)
 	}
 }
 

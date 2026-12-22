@@ -75,6 +75,49 @@ func TestLargeControlInventoryKeepsExactNetworkBoundaries(t *testing.T) {
 	}
 }
 
+func TestFullDisjointControlInventoryCompiles(t *testing.T) {
+	c := networkConfig()
+	c.ControlAddresses = nil
+	c.Egress.Mode = egress.Allowlist
+	c.Egress.IPv6.Enabled = true
+	c.NetworkIPv6 = &firecracker.RoutedIPv6{GuestPrefix: netip.MustParsePrefix("2001:db8:100::/48"), UplinkPrefix: netip.MustParsePrefix("2001:db8:200::/112")}
+	var hosts []netip.Addr
+	for i := range 256 {
+		c.ControlAddresses = append(c.ControlAddresses, netip.AddrFrom4([4]byte{198, 51, byte(i), 1}))
+		c.Egress.Protected = append(c.Egress.Protected, netip.PrefixFrom(netip.AddrFrom4([4]byte{198, 52, byte(i), 1}), 32))
+		hosts = append(hosts, netip.AddrFrom4([4]byte{192, 0, byte(i), 1}))
+	}
+	for i := range 64 {
+		c.ControlCIDRs = append(c.ControlCIDRs, netip.PrefixFrom(netip.AddrFrom4([4]byte{203, 0, byte(i), 0}), 28))
+	}
+	for _, dest := range []string{"198.51.255.1", "198.51.255.2", "198.52.255.1", "192.0.255.1", "203.0.63.15", "203.0.63.16"} {
+		c.Egress.Rules = append(c.Egress.Rules, endpointRule(dest, 443))
+	}
+	data, err := json.Marshal(c)
+	nftRequire(t, err)
+	c, err = firecracker.DecodeJailConfig(data)
+	nftRequire(t, err)
+	request := firecracker.NetworkRequest{Request: egress.Request{Internet: new(true)}}
+	plan, err := prepareNetwork(c, 1, request, hosts)
+	nftRequire(t, err)
+	compiled, err := compileNetwork(c, c.Slots, plan, hosts, nil)
+	nftRequire(t, err)
+	for _, a := range []string{"198.51.255.1", "198.52.255.1", "192.0.255.1", "203.0.63.15"} {
+		if egress.EffectiveAllowsIP(plan.Policy.Effective, netip.MustParseAddr(a), egress.TCP, 443) {
+			t.Fatalf("lost protection for %s", a)
+		}
+	}
+	for _, a := range []string{"198.51.255.2", "203.0.63.16"} {
+		if !strings.Contains(compiled.NamespaceNFT, "daddr "+a+"/32 ") {
+			t.Fatalf("overprotected neighbor %s", a)
+		}
+	}
+	top, err := networkTopology(c, c.Slots, hosts)
+	nftRequire(t, err)
+	_, err = egress.NewDomainDestinationPolicyForTopology(c.Egress, plan.Policy, top)
+	nftRequire(t, err)
+}
+
 func TestDaemonReloadProtectsNewPlansAndKeepsInstalledAudit(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "policy.json")

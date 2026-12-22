@@ -210,6 +210,11 @@ func TestReadOnlyPolicies(t *testing.T) {
 		if !ro {
 			t.Fatal("host failed to communicate read-only grant")
 		}
+		stats, err := c.Statfs()
+		must(t, err)
+		if stats.FreeBytes != 0 || stats.FreeInodes != 0 {
+			t.Fatalf("read-only grant advertised writable capacity: %+v", stats)
+		}
 		h, err := c.Open("file", OpenFlagRdOnly)
 		must(t, err)
 		for _, flags := range []uint32{OpenFlagWrOnly, OpenFlagRdWr, OpenFlagTrunc, OpenFlagAppend, OpenFlagCreate} {
@@ -262,6 +267,11 @@ func TestReadOnlySkipsStartupScanButConfinesRuntime(t *testing.T) {
 		MaxBytes: 1, MaxInodes: 1, MaxOpenFiles: 1,
 	})
 	a, b := mount(t, m, "a", true), mount(t, m, "b", true)
+	stats, err := a.Statfs()
+	must(t, err)
+	if stats.FreeBytes != 0 || stats.FreeInodes != 0 || stats.Bytes != 1 || stats.Inodes != 1 {
+		t.Fatalf("unscanned tree advertised its limits as free space: %+v", stats)
+	}
 	h, err := a.Open(deep+"/file", OpenFlagRdOnly)
 	must(t, err)
 	data, err := a.Read(h, 0, 7)

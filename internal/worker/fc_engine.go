@@ -97,6 +97,7 @@ type Firecracker struct {
 	BaseStore           *templatebuild.BaseStore
 	jailStateDir        string
 	vsocks              map[string]*fcGuestVsock // guarded by netMu; nil entry means evicted
+	sharedFSMu          sync.Mutex               // Manager creation, replacement and shutdown.
 	sharedFS            atomic.Pointer[sharedfs.Manager]
 	w                   *Worker
 	driver              fcDriver
@@ -121,6 +122,8 @@ type Firecracker struct {
 	templateCaches   map[string]*fcTemplateCache
 
 	netMu                      sync.RWMutex
+	jail                       *firecracker.JailConfig
+	jailFile                   os.FileInfo
 	maxSlots                   int
 	buildSlotMin, buildSlotMax int
 	nextSlot                   int
@@ -778,6 +781,9 @@ func (f *Firecracker) releaseNetworkIndex(id string, index int) {
 func (f *Firecracker) ReserveBuildSlots(first, last int) error {
 	f.netMu.Lock()
 	defer f.netMu.Unlock()
+	if err := f.refreshJailLocked(); err != nil {
+		return err
+	}
 	if first <= 1 || last < first || last > f.maxSlots || f.buildSlotMin != 0 {
 		return errors.New("template build slots exceed Firecracker jail capacity")
 	}
@@ -864,6 +870,9 @@ func (f *Firecracker) reserveSlot(id string, n fcNetwork) (fcNetwork, error) {
 		if err = f.scanNetworksLocked(dir); err != nil {
 			return n, err
 		}
+	}
+	if err := f.refreshJailLocked(); err != nil {
+		return n, err
 	}
 	maxSlots := f.maxSlots
 	if maxSlots <= 0 || maxSlots > 32767 {

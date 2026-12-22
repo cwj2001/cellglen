@@ -471,102 +471,18 @@ func openNodeResources(c NodeResourceConfig, reader resourceReader, cadence time
 			return fail(err)
 		}
 	}
-	if n.runtimeCPU != nil {
-		err = n.prepareRuntimeCPUPolicy()
-	} else {
-		_, err = n.db.Exec("CREATE TABLE IF NOT EXISTS " + resourcePolicyDefinition + "; CREATE TABLE IF NOT EXISTS " + resourceResidentDefinition)
-	}
+	err = n.withPolicyTx(func(tx *sql.Tx) error {
+		return n.prepareResourcePolicies(tx, initialDiskFrame)
+	})
 	if err != nil {
-		db.Close()
-		return fail(err)
-	}
-	var mode string
-	var pool int64
-	policyMode := "mode"
-	if n.runtimeCPU != nil {
-		policyMode = "memory_mode"
-	}
-	err = db.QueryRow("SELECT "+policyMode+",pool FROM policy WHERE id=1").Scan(&mode, &pool)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		db.Close()
-		return fail(err)
-	}
-	if n.runtimeCPU != nil && err == nil && pool == 0 {
-		var retained int
-		if err = db.QueryRow("SELECT (SELECT COUNT(*) FROM resident)+(SELECT COUNT(*) FROM runtime_cpu_run)").Scan(&retained); err != nil || retained != 0 {
-			db.Close()
-			return fail(errors.New("runtimeCPU initial pool assignment has unexpected retained custody"))
-		}
-		// Enrollment already bound the CPU policy to the original database
-		// authority. Only the initial memory-pool assignment remains.
-		err = sql.ErrNoRows
-	}
-	// Read policy before the first sampler call: legacy readers must refuse the
-	// CPU-aware schema rather than observing or serving an enabled authority.
-	n.frame = reader.sample(time.Now(), n.starting)
-	if c.Disk != nil && !n.frame.disk.observed {
-		n.frame.disk = initialDiskFrame
-	}
-	// A real CPU delta still needs two observations before admission.
-	if err == nil {
-		if err = n.reopenMemoryPolicy(policyMode, mode, pool); err != nil {
-			db.Close()
-			return fail(err)
-		}
-	} else if errors.Is(err, sql.ErrNoRows) {
-		pool = c.MemoryPoolBytes
-		if pool == 0 {
-			pool = n.frame.memory - systemReserveBytes
-		}
-		if pool <= 0 {
-			db.Close()
-			return fail(errors.New("initial node memory headroom does not exceed 4GiB system reserve; configure an assigned pool only with adequate headroom"))
-		}
-		if pool > n.frame.memoryTotal-systemReserveBytes {
-			db.Close()
-			return fail(errors.New("initial assigned memory pool exceeds total memory limit minus reserve"))
-		}
-		n.cfg.MemoryPoolBytes = pool
-		if n.runtimeCPU != nil {
-			err = n.assignRuntimeCPUPool(pool)
-		} else {
-			_, err = n.db.Exec("INSERT INTO policy(id,mode,pool) VALUES(1,?,?)", string(c.MemoryPolicy), pool)
-		}
-		if err != nil {
-			db.Close()
-			return fail(err)
-		}
-	} else {
-		db.Close()
-		return fail(err)
-	}
-	if err = db.QueryRow("SELECT COALESCE(SUM(charged),0) FROM resident").Scan(&n.committed); err != nil {
 		db.Close()
 		return fail(err)
 	}
 	if c.Disk != nil {
-		if err = n.prepareDiskQuotaPolicy(); err != nil {
-			db.Close()
-			return fail(err)
-		}
-		if err = n.loadDiskCommitments(); err != nil {
-			db.Close()
-			return fail(err)
-		}
 		if err = n.checkpointDiskPolicy(); err != nil {
 			db.Close()
 			return fail(err)
 		}
-	} else {
-		if err = n.refuseEnrolledDiskWithoutConfig(); err != nil {
-			db.Close()
-			return fail(err)
-		}
-	}
-	n.identity, err = persistentIdentity(db)
-	if err != nil {
-		db.Close()
-		return fail(err)
 	}
 	if n.runtimeCPU != nil {
 		if err = n.checkpointRuntimeCPUPolicy(); err != nil {
@@ -596,7 +512,97 @@ func openNodeResources(c NodeResourceConfig, reader resourceReader, cadence time
 	return n, nil
 }
 
-func (n *NodeResources) reopenMemoryPolicy(modeColumn, oldMode string, oldPool int64) error {
+type policyDB interface {
+	QueryRow(string, ...any) *sql.Row
+	Exec(string, ...any) (sql.Result, error)
+}
+
+// The ledger is opened with _txlock=immediate. Enrollment, drain checks,
+// policy replacements and commitment reads share one snapshot and commit.
+// A later rejection (including an over-budget cache) rolls back every policy.
+func (n *NodeResources) withPolicyTx(apply func(*sql.Tx) error) error {
+	tx, err := n.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := apply(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (n *NodeResources) prepareResourcePolicies(tx *sql.Tx, initialDiskFrame diskFrame) error {
+	policyMode := "mode"
+	if n.runtimeCPU != nil {
+		policyMode = "memory_mode"
+		if err := n.prepareRuntimeCPUPolicy(tx); err != nil {
+			return err
+		}
+	} else if _, err := tx.Exec("CREATE TABLE IF NOT EXISTS " + resourcePolicyDefinition + "; CREATE TABLE IF NOT EXISTS " + resourceResidentDefinition); err != nil {
+		return err
+	}
+	var mode string
+	var pool int64
+	err := tx.QueryRow("SELECT "+policyMode+",pool FROM policy WHERE id=1").Scan(&mode, &pool)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if n.runtimeCPU != nil && err == nil && pool == 0 {
+		var retained int
+		if err = tx.QueryRow("SELECT (SELECT COUNT(*) FROM resident)+(SELECT COUNT(*) FROM runtime_cpu_run)").Scan(&retained); err != nil || retained != 0 {
+			return errors.New("runtimeCPU initial pool assignment has unexpected retained custody")
+		}
+		err = sql.ErrNoRows
+	}
+	// Legacy readers must refuse the CPU-aware schema before sampling.
+	n.frame = n.reader.sample(time.Now(), n.starting)
+	if n.cfg.Disk != nil && !n.frame.disk.observed {
+		n.frame.disk = initialDiskFrame
+	}
+	if err == nil {
+		if err = n.reopenMemoryPolicy(tx, policyMode, mode, pool); err != nil {
+			return err
+		}
+	} else {
+		pool = n.cfg.MemoryPoolBytes
+		if pool == 0 {
+			pool = n.frame.memory - systemReserveBytes
+		}
+		if pool <= 0 {
+			return errors.New("initial node memory headroom does not exceed 4GiB system reserve; configure an assigned pool only with adequate headroom")
+		}
+		if pool > n.frame.memoryTotal-systemReserveBytes {
+			return errors.New("initial assigned memory pool exceeds total memory limit minus reserve")
+		}
+		n.cfg.MemoryPoolBytes = pool
+		if n.runtimeCPU != nil {
+			err = n.assignRuntimeCPUPool(tx)
+		} else {
+			_, err = tx.Exec("INSERT INTO policy(id,mode,pool) VALUES(1,?,?)", string(n.cfg.MemoryPolicy), pool)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err = tx.QueryRow("SELECT COALESCE(SUM(charged),0) FROM resident").Scan(&n.committed); err != nil {
+		return err
+	}
+	if n.cfg.Disk != nil {
+		if err = n.prepareDiskQuotaPolicy(tx); err != nil {
+			return err
+		}
+		if err = n.loadDiskCommitments(tx); err != nil {
+			return err
+		}
+	} else if err = refuseEnrolledDiskWithoutConfig(tx); err != nil {
+		return err
+	}
+	n.identity, err = persistentIdentity(tx)
+	return err
+}
+
+func (n *NodeResources) reopenMemoryPolicy(tx *sql.Tx, modeColumn, oldMode string, oldPool int64) error {
 	mode, pool := string(n.cfg.MemoryPolicy), n.cfg.MemoryPoolBytes
 	// An unchanged pool may exceed the current limit or have outstanding debt.
 	// Preserve that custody across reopen so absence can still be settled.
@@ -611,7 +617,7 @@ func (n *NodeResources) reopenMemoryPolicy(modeColumn, oldMode string, oldPool i
 	}
 	update := "UPDATE policy SET " + modeColumn + "=?,pool=? WHERE id=1 AND " + modeColumn + "=? AND pool=?"
 	if pool < oldPool || mode != oldMode {
-		changed, err := n.updateDrainedPolicy(update, "", mode, pool, oldMode, oldPool)
+		changed, err := updateDrainedPolicy(tx, update, "", mode, pool, oldMode, oldPool)
 		if err != nil {
 			return err
 		}
@@ -620,7 +626,7 @@ func (n *NodeResources) reopenMemoryPolicy(modeColumn, oldMode string, oldPool i
 		}
 		return nil
 	}
-	result, err := n.db.Exec(update, mode, pool, oldMode, oldPool)
+	result, err := tx.Exec(update, mode, pool, oldMode, oldPool)
 	if err != nil {
 		return err
 	}
@@ -633,12 +639,7 @@ func (n *NodeResources) reopenMemoryPolicy(modeColumn, oldMode string, oldPool i
 // updateDrainedPolicy is only for exclusive open. An immediate transaction
 // holds the schema stable from optional-table discovery through the UPDATE.
 // Test each ledger independently: an orphan still represents custody.
-func (n *NodeResources) updateDrainedPolicy(update, requiredTable string, args ...any) (bool, error) {
-	tx, err := n.db.Begin()
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
+func updateDrainedPolicy(tx policyDB, update, requiredTable string, args ...any) (bool, error) {
 	var disk, cpu bool
 	if err := tx.QueryRow(`SELECT
 		EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name='disk_resident' COLLATE NOCASE),
@@ -659,7 +660,7 @@ func (n *NodeResources) updateDrainedPolicy(update, requiredTable string, args .
 	if changed, err := result.RowsAffected(); err != nil || changed != 1 {
 		return false, err
 	}
-	return true, tx.Commit()
+	return true, nil
 }
 
 var poolUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
@@ -668,7 +669,7 @@ var poolUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][
 // It remains unchanged by policy changes, restarts, and normal authority Close.
 func (n *NodeResources) Identity() string { return n.identity }
 
-func persistentIdentity(db *sql.DB) (string, error) {
+func persistentIdentity(db policyDB) (string, error) {
 	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS " + resourceMetadataDefinition); err != nil {
 		return "", errors.New("cannot open node resource identity metadata")
 	}
@@ -1755,7 +1756,7 @@ func (n *NodeResources) HasResponsibility() (bool, error) {
 	}
 	var diskRetained bool
 	if n.cfg.Disk != nil {
-		if err := n.validateDiskSchema(); err != nil {
+		if err := validateDiskSchema(n.db); err != nil {
 			return true, err
 		}
 		if err := n.db.QueryRow("SELECT EXISTS(SELECT 1 FROM disk_resident) OR EXISTS(SELECT 1 FROM disk_cache WHERE kind!='template' OR phase!='committed')").Scan(&diskRetained); err != nil {

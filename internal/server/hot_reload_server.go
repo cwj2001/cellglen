@@ -12,6 +12,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/sharedfs"
 )
 
 // ServerHotReloader owns the controller's live credentials. Only key hashes
@@ -58,6 +59,48 @@ func (h *ServerHotReloader) ValidAPIKey(values []string) bool {
 }
 
 func (h *ServerHotReloader) Reload() error {
+	return h.reload(nil)
+}
+
+// ReloadLocalConfig is the controller's SIGHUP path. Periodic credential
+// rotation never scans exports, and remote nodes own their own host policies.
+func (s *Server) ReloadLocalConfig() error {
+	if s.cfg.hot == nil {
+		return errors.New("controller hot reload unavailable")
+	}
+	if len(s.cfg.Nodes) != 0 || s.cfg.NodeRegistry.enabled() {
+		return s.cfg.hot.Reload()
+	}
+	return s.cfg.hot.reload(s.reloadSharedFS)
+}
+
+func (s *Server) reloadSharedFS(cfg *sharedfs.Config) error {
+	s.router.mu.RLock()
+	n := s.router.byID["local"]
+	s.router.mu.RUnlock()
+	if n == nil {
+		return errors.New("local execution node unavailable")
+	}
+	agent, ok := n.service.(*nodeagent.Agent)
+	if !ok {
+		return errors.New("local execution agent unavailable")
+	}
+	if err := agent.ReloadSharedFS(cfg); err != nil {
+		return err
+	}
+	// Supersede any pre-reload observation. A later generation wins as usual.
+	if start, ok := s.router.beginObservation(n); ok {
+		info, err := agent.Info(context.Background())
+		if err != nil {
+			s.router.observationFailed(n, start)
+			return err
+		}
+		s.router.recordObservation(n, info, s.cfg.ClusterID, start)
+	}
+	return nil
+}
+
+func (h *ServerHotReloader) reload(reloadExports func(*sharedfs.Config) error) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	data, err := core.ReadPrivateReloadFile(h.path)
@@ -72,7 +115,7 @@ func (h *ServerHotReloader) Reload() error {
 		return errors.New("invalid controller reload configuration")
 	}
 	// Normalize validates both hashes before any credential is published.
-	if _, err := NormalizeConfigFields(cfg); err != nil {
+	if _, err := NormalizeConfigFields(cfg); err != nil || reloadExports != nil && (len(cfg.Nodes) != 0 || cfg.NodeRegistry.enabled()) {
 		return errors.New("invalid controller reload configuration")
 	}
 	var tcpErr error
@@ -84,7 +127,12 @@ func (h *ServerHotReloader) Reload() error {
 			return errors.Join(err, tcpErr)
 		}
 	}
-	return errors.Join(h.Keys.ReloadFromHashes(cfg.APIKeySHA256, cfg.PreviousAPIKeySHA256), tcpErr)
+	keyErr := h.Keys.ReloadFromHashes(cfg.APIKeySHA256, cfg.PreviousAPIKeySHA256)
+	var exportErr error
+	if reloadExports != nil {
+		exportErr = reloadExports(cfg.Worker.SharedFS)
+	}
+	return errors.Join(keyErr, tcpErr, exportErr)
 }
 
 func (h *ServerHotReloader) Watch(ctx context.Context, interval time.Duration, hup <-chan os.Signal, onError func(error)) {

@@ -445,7 +445,7 @@ func (c *stream) dispatch(r request, b *message) error {
 	case opFsync:
 		return unix.Fsync(h.fd)
 	case opStatfs:
-		b.fixed(c.quota.statfs())
+		b.fixed(c.quota.statfs(c.readOnly))
 	case opRelease:
 		return c.release(r.handle)
 	default:

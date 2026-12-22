@@ -33,7 +33,7 @@ func watchCredentials(ctx context.Context, log *slog.Logger, watch func(context.
 	go func() {
 		defer close(done)
 		watch(ctx, time.Minute, hup, func(error) {
-			log.Warn("credential reload failed; retaining last valid credentials")
+			log.Warn("local reload failed; retaining last valid settings for failed components")
 		})
 	}()
 	return func() {
@@ -41,6 +41,29 @@ func watchCredentials(ctx context.Context, log *slog.Logger, watch func(context.
 		cancel()
 		<-done
 	}
+}
+
+// The timer rotates credentials only. A SIGHUP also applies host-local
+// exports, serially with rotation and before the serving role shuts down.
+func watchHostConfig(ctx context.Context, log *slog.Logger, rotate, onSignal func() error) func() {
+	return watchCredentials(ctx, log, func(ctx context.Context, interval time.Duration, hup <-chan os.Signal, report func(error)) {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			var err error
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				err = rotate()
+			case <-hup:
+				err = onSignal()
+			}
+			if err != nil {
+				report(err)
+			}
+		}
+	})
 }
 
 func runServe(ctx context.Context, args []string, out, diag io.Writer) int {
@@ -143,7 +166,7 @@ func serveController(ctx context.Context, args []string, out io.Writer, logger *
 		return err
 	}
 	defer app.Close()
-	defer watchCredentials(ctx, logger, hot.Watch)()
+	defer watchHostConfig(ctx, logger, hot.Reload, app.ReloadLocalConfig)()
 	listener, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return err
@@ -234,8 +257,18 @@ func serveNodeAgentConfig(ctx context.Context, path string) error {
 	}
 	defer agent.Close()
 	agent.InitHardware()
-	defer watchCredentials(ctx, slog.Default(), cert.Watch)()
+	defer watchHostConfig(ctx, slog.Default(), cert.Reload, func() error {
+		return errors.Join(cert.Reload(), reloadNodeSharedFS(path, c, agent))
+	})()
 	return agent.Run(ctx)
+}
+
+func reloadNodeSharedFS(path string, startup nodeagent.Config, agent *nodeagent.Agent) error {
+	cfg, err := nodeagent.Load(path)
+	if err != nil || cfg.ID != startup.ID || cfg.ClusterID != startup.ClusterID || cfg.ControllerIdentity != startup.ControllerIdentity {
+		return errors.New("invalid node reload configuration")
+	}
+	return agent.ReloadSharedFS(cfg.Worker.SharedFS)
 }
 
 func serveGateway(ctx context.Context, args []string, out io.Writer, logger *slog.Logger) error {

@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
 )
@@ -99,6 +102,17 @@ func Replace(path string, input io.Reader, initial bool) error {
 		return err
 	}
 	defer lock.Close()
+	hosts, err := HostInventory(proposed)
+	if err != nil {
+		return err
+	}
+	topology, err := proposed.NetworkTopology(1, hosts)
+	if err != nil {
+		return err
+	}
+	if err := egress.ValidateTopologyCeiling(proposed.Egress, topology); err != nil {
+		return err
+	}
 	directory := filepath.Dir(path)
 	pinned, err := open(directory, unix.O_RDONLY|unix.O_DIRECTORY, 0)
 	if err != nil {
@@ -163,15 +177,52 @@ func Replace(path string, input io.Reader, initial bool) error {
 	return publishPolicy(pinned, path, previous, data, old, proposed)
 }
 
+// HostInventory supplies the local projection for publication and transition
+// checks. It is never installation authority: both custody digests must match
+// the privileged helper, which observes its own locked inventory at net-up.
+func HostInventory(c firecracker.JailConfig) ([]netip.Addr, error) {
+	addresses, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, err
+	}
+	hosts := make([]netip.Addr, 0, min(len(addresses), egress.MaxRules))
+	slots := netip.MustParsePrefix("10.200.0.0/16")
+	for _, address := range addresses {
+		ip, ok := address.(*net.IPNet)
+		if !ok {
+			return nil, errors.New("invalid host interface address")
+		}
+		a, ok := netip.AddrFromSlice(ip.IP)
+		if !ok {
+			return nil, errors.New("invalid host IP")
+		}
+		a = a.Unmap()
+		// These slot addresses already have node-wide guards. Don't charge
+		// every active guest against the host inventory budget.
+		if slots.Contains(a) || a.IsLinkLocalUnicast() || c.NetworkIPv6 != nil && c.NetworkIPv6.UplinkPrefix.Contains(a) {
+			continue
+		}
+		hosts = append(hosts, a)
+	}
+	if len(hosts) > egress.MaxRules {
+		return nil, errors.New("host address inventory outside bounds")
+	}
+	return hosts, nil
+}
+
 func requiresDrain(old, proposed firecracker.JailConfig) bool {
+	return !SameAuthority(old, proposed) || proposed.Slots < old.Slots ||
+		proposed.MaxCaptureMiB < old.MaxCaptureMiB || !ceilingCovers(proposed.Egress, old.Egress)
+}
+
+// SameAuthority excludes every change that would reinterpret an existing slot.
+func SameAuthority(old, proposed firecracker.JailConfig) bool {
 	sameIPv6 := old.NetworkIPv6 == proposed.NetworkIPv6 ||
 		old.NetworkIPv6 != nil && proposed.NetworkIPv6 != nil && *old.NetworkIPv6 == *proposed.NetworkIPv6
-	return old.UIDBase != proposed.UIDBase || old.NodeUID != proposed.NodeUID ||
-		old.Home != proposed.Home || old.Firecracker != proposed.Firecracker ||
-		old.Kernel != proposed.Kernel || old.CgroupRoot != proposed.CgroupRoot ||
-		old.StateDir != proposed.StateDir || !sameIPv6 ||
-		proposed.Slots < old.Slots || proposed.MaxCaptureMiB < old.MaxCaptureMiB ||
-		!ceilingCovers(proposed.Egress, old.Egress)
+	return old.UIDBase == proposed.UIDBase && old.NodeUID == proposed.NodeUID &&
+		old.Home == proposed.Home && old.Firecracker == proposed.Firecracker &&
+		old.Kernel == proposed.Kernel && old.CgroupRoot == proposed.CgroupRoot &&
+		old.StateDir == proposed.StateDir && sameIPv6
 }
 
 func readPolicy(path string) ([]byte, error) {

@@ -11,12 +11,14 @@ import (
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/observability"
+	"github.com/cwj2001/cellglen/internal/sharedfs"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/volumes"
 	"github.com/cwj2001/cellglen/internal/worker"
 	"golang.org/x/sync/singleflight"
 	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"strconv"
@@ -44,6 +46,7 @@ type Agent struct {
 	ownsEventSink                bool // Guarded by mu.
 	redMetrics                   atomic.Pointer[observability.REDMetrics]
 	storageBindings              map[string]core.Storage
+	sharedFSMu                   sync.RWMutex    // Serializes reloads with full quiescence proofs; acquired before mu.
 	sharedFSExports              map[string]bool // Immutable name -> read-only ceiling, never host paths.
 	checkpoints                  *checkpointstore.Store
 	rangeReaders                 sync.Map // sandbox ID -> *checkpointstore.RangeChunkReader
@@ -390,6 +393,48 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	return a, nil
 }
 
+// ReloadSharedFS publishes only export names and access modes, and only after
+// the engine has successfully pinned the new generation. A nil policy disables
+// new grants without revoking grants issued to existing sandboxes.
+func (a *Agent) ReloadSharedFS(cfg *sharedfs.Config) error {
+	a.sharedFSMu.Lock()
+	defer a.sharedFSMu.Unlock()
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return net.ErrClosed
+	}
+	a.wg.Add(1)
+	a.mu.Unlock()
+	defer a.wg.Done()
+
+	engine, ok := a.engine.(interface{ ReloadSharedFS(sharedfs.Config) error })
+	if !ok {
+		return sharedfs.ErrDisabled
+	}
+	c := a.cfg
+	c.Worker.SharedFS = cfg
+	if c.TemplateCacheDir != "" {
+		if err := validateTemplateCacheDir(c, c.TemplateCacheDir, true); err != nil {
+			return err
+		}
+	}
+	var policy sharedfs.Config
+	if cfg != nil {
+		policy = *cfg
+	}
+	// Scanning a new writable export must not hold the admission mutex.
+	if err := engine.ReloadSharedFS(policy); err != nil {
+		return err
+	}
+	exports := c.sharedFSExports()
+	a.mu.Lock()
+	a.sharedFSExports = exports
+	a.cacheInfoEnvelope()
+	a.mu.Unlock()
+	return nil
+}
+
 // SetEventSink swaps the destination before draining a config-owned sink.
 // Injected sinks remain the caller's responsibility.
 func (a *Agent) SetEventSink(sink *observability.AsyncEventSink) {
@@ -638,6 +683,12 @@ func (a *Agent) dispatch(ctx context.Context, q command, o *core.ExecutionOwner)
 	}
 	if isLiveVolumeOperation(q.Operation) {
 		return a.executeLiveVolumeCommand(run, q, o)
+	}
+	// Unlike routine Info, a full proof reads the export map directly
+	// between its two admission-lock sections.
+	if q.Operation == "proof" {
+		a.sharedFSMu.RLock()
+		defer a.sharedFSMu.RUnlock()
 	}
 	out = a.execute(run, q)
 	// Only the delivery copy carries feedback, never a journaled result.

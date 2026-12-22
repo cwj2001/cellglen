@@ -162,7 +162,7 @@ func testNetlinkSlot(t *testing.T, warm, ipv6 bool) {
 		s.Receipt.NamespaceDevice, s.Receipt.NamespaceInode, err = namespaceIdentity(n)
 		nftRequire(t, err)
 	}
-	guest6, gateway6, host6, peer6 := slotIPv6(cfg, n)
+	guest6, gateway6, host6, peer6 := cfg.SlotIPv6(n)
 	if ipv6 {
 		nftRequire(t, h.configureHostIPv6(n))
 	}

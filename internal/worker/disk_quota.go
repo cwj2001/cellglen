@@ -237,9 +237,9 @@ func (n *NodeResources) closeDiskQuota() error {
 	return n.disk.monitor.close()
 }
 
-func (n *NodeResources) refuseEnrolledDiskWithoutConfig() error {
+func refuseEnrolledDiskWithoutConfig(tx *sql.Tx) error {
 	var count int
-	if err := n.db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('disk_policy','disk_resident','disk_cache')").Scan(&count); err != nil {
+	if err := tx.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('disk_policy','disk_resident','disk_cache')").Scan(&count); err != nil {
 		return err
 	}
 	if count != 0 {
@@ -248,14 +248,14 @@ func (n *NodeResources) refuseEnrolledDiskWithoutConfig() error {
 	return nil
 }
 
-func (n *NodeResources) prepareDiskQuotaPolicy() error {
+func (n *NodeResources) prepareDiskQuotaPolicy(tx *sql.Tx) error {
 	var statement string
-	err := n.db.QueryRow("SELECT sql FROM sqlite_master WHERE type='table' AND name='disk_policy'").Scan(&statement)
+	err := tx.QueryRow("SELECT sql FROM sqlite_master WHERE type='table' AND name='disk_policy'").Scan(&statement)
 	if err == nil {
 		if !resourceTableMatches(statement, diskPolicyDefinition) {
 			return errors.New("disk quota policy schema is unavailable or changed")
 		}
-		return n.reopenDiskQuotaPolicy()
+		return n.reopenDiskQuotaPolicy(tx)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
@@ -263,10 +263,10 @@ func (n *NodeResources) prepareDiskQuotaPolicy() error {
 	// Enrollment requires a fresh or drained pool so no untracked residents
 	// exist outside disk/inode accounting.
 	var residents, extraTables int
-	if err := n.db.QueryRow("SELECT COUNT(*) FROM resident").Scan(&residents); err != nil {
+	if err := tx.QueryRow("SELECT COUNT(*) FROM resident").Scan(&residents); err != nil {
 		return err
 	}
-	if err := n.db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('disk_resident','disk_cache')").Scan(&extraTables); err != nil {
+	if err := tx.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('disk_resident','disk_cache')").Scan(&extraTables); err != nil {
 		return err
 	}
 	if residents != 0 || extraTables != 0 {
@@ -276,11 +276,6 @@ func (n *NodeResources) prepareDiskQuotaPolicy() error {
 	if err := n.checkDiskConfigFitsFrame(p, n.frame.disk); err != nil {
 		return err
 	}
-	tx, err := n.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	if _, err = tx.Exec("CREATE TABLE " + diskPolicyDefinition + "; CREATE TABLE " + diskResidentDefinition + "; CREATE TABLE " + diskCacheDefinition); err != nil {
 		return err
 	}
@@ -304,7 +299,7 @@ func (n *NodeResources) prepareDiskQuotaPolicy() error {
 		p.CacheBudgetBytes, p.CacheBudgetInodes); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return nil
 }
 
 func (n *NodeResources) checkDiskConfigFitsFrame(p *DiskQuotaConfig, df diskFrame) error {
@@ -325,8 +320,8 @@ func (n *NodeResources) checkDiskConfigFitsFrame(p *DiskQuotaConfig, df diskFram
 	return nil
 }
 
-func (n *NodeResources) reopenDiskQuotaPolicy() error {
-	if err := n.validateDiskSchema(); err != nil {
+func (n *NodeResources) reopenDiskQuotaPolicy(tx *sql.Tx) error {
+	if err := validateDiskSchema(tx); err != nil {
 		return err
 	}
 	var (
@@ -342,7 +337,7 @@ func (n *NodeResources) reopenDiskQuotaPolicy() error {
 		maxSandboxDisk, maxSandboxInodes, perSandboxInodes int64
 		cacheBudgetBytes, cacheBudgetInodes                int64
 	)
-	err := n.db.QueryRow(`SELECT
+	err := tx.QueryRow(`SELECT
 		version,root_path,root_dev,root_ino,root_fsid0,root_fsid1,root_fs_type,
 		state_dev,state_ino,state_fsid0,state_fsid1,state_fs_type,same_fs,
 		pool_bytes,headroom_bytes,recovery_reserve_bytes,
@@ -397,7 +392,7 @@ func (n *NodeResources) reopenDiskQuotaPolicy() error {
 	if shrank {
 		// The reservation ceilings, not allocated blocks or artifact phase,
 		// determine whether existing cache promises fit the smaller budgets.
-		changed, err := n.updateDrainedPolicy(update+`
+		changed, err := updateDrainedPolicy(tx, update+`
 			AND (SELECT COALESCE(SUM(bytes),0)<=? AND COALESCE(SUM(inodes),0)<=? FROM disk_cache)`,
 			"disk_resident", append(args, p.CacheBudgetBytes, p.CacheBudgetInodes)...)
 		if err != nil {
@@ -412,7 +407,7 @@ func (n *NodeResources) reopenDiskQuotaPolicy() error {
 	if tightensLimits {
 		update += " AND (SELECT COUNT(*) FROM disk_resident)=0"
 	}
-	result, err := n.db.Exec(update, args...)
+	result, err := tx.Exec(update, args...)
 	if err != nil {
 		return err
 	}
@@ -422,36 +417,36 @@ func (n *NodeResources) reopenDiskQuotaPolicy() error {
 	return nil
 }
 
-func (n *NodeResources) validateDiskSchema() error {
+func validateDiskSchema(db policyDB) error {
 	for _, table := range []struct{ name, def string }{
 		{"disk_policy", diskPolicyDefinition},
 		{"disk_resident", diskResidentDefinition},
 		{"disk_cache", diskCacheDefinition},
 	} {
 		var stmt string
-		if err := n.db.QueryRow("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", table.name).Scan(&stmt); err != nil || !resourceTableMatches(stmt, table.def) {
+		if err := db.QueryRow("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", table.name).Scan(&stmt); err != nil || !resourceTableMatches(stmt, table.def) {
 			return errors.New("disk quota ledger schema is unavailable or changed")
 		}
 	}
 	return nil
 }
 
-func (n *NodeResources) loadDiskCommitments() error {
+func (n *NodeResources) loadDiskCommitments(tx *sql.Tx) error {
 	// Every resident row on a disk-enrolled pool must have matching disk_resident custody.
 	var orphans int
-	if err := n.db.QueryRow("SELECT COUNT(*) FROM resident r LEFT JOIN disk_resident d ON d.sid=r.sid WHERE d.sid IS NULL").Scan(&orphans); err != nil {
+	if err := tx.QueryRow("SELECT COUNT(*) FROM resident r LEFT JOIN disk_resident d ON d.sid=r.sid WHERE d.sid IS NULL").Scan(&orphans); err != nil {
 		return err
 	}
 	if orphans != 0 {
 		return errors.New("resident custody missing matching disk quota reservation")
 	}
 	var resBytes, resInodes, resUnconsumedBytes, resUnconsumedInodes int64
-	if err := n.db.QueryRow("SELECT COALESCE(SUM(disk_bytes),0), COALESCE(SUM(disk_inodes),0), COALESCE(SUM(disk_bytes-allocated_bytes),0), COALESCE(SUM(disk_inodes-allocated_inodes),0) FROM disk_resident").
+	if err := tx.QueryRow("SELECT COALESCE(SUM(disk_bytes),0), COALESCE(SUM(disk_inodes),0), COALESCE(SUM(disk_bytes-allocated_bytes),0), COALESCE(SUM(disk_inodes-allocated_inodes),0) FROM disk_resident").
 		Scan(&resBytes, &resInodes, &resUnconsumedBytes, &resUnconsumedInodes); err != nil {
 		return err
 	}
 	var cacheBytes, cacheInodes, cacheUnconsumedBytes, cacheUnconsumedInodes int64
-	if err := n.db.QueryRow("SELECT COALESCE(SUM(bytes),0), COALESCE(SUM(inodes),0), COALESCE(SUM(bytes-allocated_bytes),0), COALESCE(SUM(inodes-allocated_inodes),0) FROM disk_cache").
+	if err := tx.QueryRow("SELECT COALESCE(SUM(bytes),0), COALESCE(SUM(inodes),0), COALESCE(SUM(bytes-allocated_bytes),0), COALESCE(SUM(inodes-allocated_inodes),0) FROM disk_cache").
 		Scan(&cacheBytes, &cacheInodes, &cacheUnconsumedBytes, &cacheUnconsumedInodes); err != nil {
 		return err
 	}

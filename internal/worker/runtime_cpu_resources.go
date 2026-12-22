@@ -104,28 +104,28 @@ func runtimeCPUEncodeReceipt(receipt RuntimeCPUReceipt) (string, error) {
 // replacing the policy table rather than leaving a legacy-readable mode alias.
 // It never deletes an enabled schema on failure. Tests may exercise this SQL seam
 // with receipts as data; only the constructor opens a real kernel root.
-func (n *NodeResources) prepareRuntimeCPUPolicy() error {
-	if _, err := n.db.Exec("CREATE TABLE IF NOT EXISTS " + resourceResidentDefinition); err != nil {
+func (n *NodeResources) prepareRuntimeCPUPolicy(tx *sql.Tx) error {
+	if _, err := tx.Exec("CREATE TABLE IF NOT EXISTS " + resourceResidentDefinition); err != nil {
 		return err
 	}
 	var residentSQL string
-	if err := n.db.QueryRow("SELECT sql FROM sqlite_master WHERE type='table' AND name='resident'").Scan(&residentSQL); err != nil || !resourceTableMatches(residentSQL, resourceResidentDefinition) {
+	if err := tx.QueryRow("SELECT sql FROM sqlite_master WHERE type='table' AND name='resident'").Scan(&residentSQL); err != nil || !resourceTableMatches(residentSQL, resourceResidentDefinition) {
 		return errors.New("runtimeCPU resident schema is unavailable or changed")
 	}
 	var statement string
-	err := n.db.QueryRow("SELECT sql FROM sqlite_master WHERE type='table' AND name='policy'").Scan(&statement)
+	err := tx.QueryRow("SELECT sql FROM sqlite_master WHERE type='table' AND name='policy'").Scan(&statement)
 	if err == nil && resourceTableMatches(statement, runtimeCPUResourcePolicyDefinition) {
-		return n.validateRuntimeCPUPolicy()
+		return n.checkRuntimeCPUPolicy(tx, true)
 	}
 	fresh := errors.Is(err, sql.ErrNoRows)
 	if !fresh && (err != nil || !resourceTableMatches(statement, resourcePolicyDefinition)) {
 		return errors.New("runtimeCPU cannot enroll an unrecognized policy schema")
 	}
 	var residents, cpuTables int
-	if err := n.db.QueryRow("SELECT COUNT(*) FROM resident").Scan(&residents); err != nil {
+	if err := tx.QueryRow("SELECT COUNT(*) FROM resident").Scan(&residents); err != nil {
 		return err
 	}
-	if err := n.db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name='runtime_cpu_run'").Scan(&cpuTables); err != nil {
+	if err := tx.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name='runtime_cpu_run'").Scan(&cpuTables); err != nil {
 		return err
 	}
 	if residents != 0 || cpuTables != 0 {
@@ -134,7 +134,7 @@ func (n *NodeResources) prepareRuntimeCPUPolicy() error {
 	mode := string(n.cfg.MemoryPolicy)
 	var pool int64
 	if !fresh {
-		err = n.db.QueryRow("SELECT mode,pool FROM policy WHERE id=1").Scan(&mode, &pool)
+		err = tx.QueryRow("SELECT mode,pool FROM policy WHERE id=1").Scan(&mode, &pool)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -143,11 +143,6 @@ func (n *NodeResources) prepareRuntimeCPUPolicy() error {
 	if err != nil {
 		return err
 	}
-	tx, err := n.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	if !fresh {
 		if _, err = tx.Exec("DROP TABLE policy"); err != nil {
 			return err
@@ -160,16 +155,16 @@ func (n *NodeResources) prepareRuntimeCPUPolicy() error {
 	if _, err = tx.Exec("INSERT INTO policy(id,version,memory_mode,pool,cpu_root_receipt,cpu_authority_receipt,cpu_quota_us,cpu_period_us,cpu_weight) VALUES(1,2,?,?,?,?,?,?,?)", mode, pool, root, n.runtimeCPU.authority, p.QuotaUS, p.PeriodUS, p.Weight); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return nil
 }
 
-// The CPU/root/authority policy is already durable, even if the initial memory
-// observation failed. Never replace it while completing the first assignment.
-func (n *NodeResources) assignRuntimeCPUPool(pool int64) error {
-	if err := n.verifyRuntimeCPUPolicy(); err != nil {
+// An interrupted enrollment may already have a durable CPU/root/authority
+// policy. Never replace it while completing the first memory assignment.
+func (n *NodeResources) assignRuntimeCPUPool(tx *sql.Tx) error {
+	if err := n.checkRuntimeCPUPolicy(tx, false); err != nil {
 		return err
 	}
-	result, err := n.db.Exec("UPDATE policy SET memory_mode=?,pool=? WHERE id=1 AND pool=0", string(n.cfg.MemoryPolicy), pool)
+	result, err := tx.Exec("UPDATE policy SET memory_mode=?,pool=? WHERE id=1 AND pool=0", string(n.cfg.MemoryPolicy), n.cfg.MemoryPoolBytes)
 	if err != nil {
 		return err
 	}
@@ -183,29 +178,25 @@ var errRuntimeCPUPolicyMismatch = errors.New("runtimeCPU policy, boot, root iden
 
 // Only exclusive reopen may repair a mismatch. Live custody and launch checks
 // must compare the policy without adopting or overwriting a changed ledger.
-func (n *NodeResources) validateRuntimeCPUPolicy() error {
-	return n.checkRuntimeCPUPolicy(true)
-}
-
 func (n *NodeResources) verifyRuntimeCPUPolicy() error {
-	return n.checkRuntimeCPUPolicy(false)
+	return n.checkRuntimeCPUPolicy(n.readHandle(), false)
 }
 
-func (n *NodeResources) checkRuntimeCPUPolicy(allowDrainedChange bool) error {
+func (n *NodeResources) checkRuntimeCPUPolicy(db policyDB, allowDrainedChange bool) error {
 	current, err := n.runtimeCPUAuthorityReceipt()
 	if err != nil || current != n.runtimeCPU.authority {
 		return errors.New("original runtimeCPU database or authority lock identity changed")
 	}
 	for _, table := range []struct{ name, definition string }{{"policy", runtimeCPUResourcePolicyDefinition}, {"runtime_cpu_run", runtimeCPUResourceRunDefinition}} {
 		var statement string
-		if err := n.readHandle().QueryRow("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", table.name).Scan(&statement); err != nil || !resourceTableMatches(statement, table.definition) {
+		if err := db.QueryRow("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", table.name).Scan(&statement); err != nil || !resourceTableMatches(statement, table.definition) {
 			return errors.New("runtimeCPU policy or original run schema is unavailable or changed")
 		}
 	}
 	var version int
 	var root, authority string
 	var quota, period, weight uint64
-	err = n.readHandle().QueryRow("SELECT version,cpu_root_receipt,cpu_authority_receipt,cpu_quota_us,cpu_period_us,cpu_weight FROM policy WHERE id=1").Scan(&version, &root, &authority, &quota, &period, &weight)
+	err = db.QueryRow("SELECT version,cpu_root_receipt,cpu_authority_receipt,cpu_quota_us,cpu_period_us,cpu_weight FROM policy WHERE id=1").Scan(&version, &root, &authority, &quota, &period, &weight)
 	if err != nil {
 		return err
 	}
@@ -248,7 +239,7 @@ func (n *NodeResources) checkRuntimeCPUPolicy(allowDrainedChange bool) error {
 	}
 	// A zero pool is interrupted first enrollment, not a drained assignment.
 	// Reboot recovery can still rebind its root, but not change its limits.
-	changed, err := n.updateDrainedPolicy(`UPDATE policy
+	changed, err := updateDrainedPolicy(db, `UPDATE policy
 		SET cpu_root_receipt=?,cpu_quota_us=?,cpu_period_us=?,cpu_weight=?
 		WHERE id=1 AND version=2 AND cpu_root_receipt=? AND cpu_authority_receipt=?
 		AND cpu_quota_us=? AND cpu_period_us=? AND cpu_weight=? AND (pool>0 OR ?)`, "runtime_cpu_run",

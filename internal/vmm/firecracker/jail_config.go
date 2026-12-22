@@ -137,6 +137,15 @@ func DecodeJailConfig(data []byte) (JailConfig, error) {
 	if _, err := c.CaptureLimitBytes(); err != nil {
 		return JailConfig{}, err
 	}
+	// All slots are covered by the same network prefixes. Preflight their
+	// full derived inventory here; publication also includes live host IPs.
+	topology, err := c.NetworkTopology(1, nil)
+	if err != nil {
+		return JailConfig{}, err
+	}
+	if err := egress.ValidateTopologyCeiling(c.Egress, topology); err != nil {
+		return JailConfig{}, err
+	}
 	return c, nil
 }
 

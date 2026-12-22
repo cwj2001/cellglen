@@ -69,95 +69,11 @@ func (r *deadlineInput) Read(p []byte) (int, error) {
 	}
 }
 
-func slotIPv6(c firecracker.JailConfig, index int) (guest, gateway, host, peer netip.Addr) {
-	if c.NetworkIPv6 == nil {
-		return
-	}
-	g := c.NetworkIPv6.GuestPrefix.Addr().As16()
-	g[6] = byte(index >> 8)
-	g[7] = byte(index)
-	g[15] = 1
-	gateway = netip.AddrFrom16(g)
-	g[15] = 2
-	guest = netip.AddrFrom16(g)
-	u := c.NetworkIPv6.UplinkPrefix.Addr().As16()
-	u[14] = byte(index * 2 >> 8)
-	u[15] = byte(index * 2)
-	host = netip.AddrFrom16(u)
-	u[15] |= 1
-	peer = netip.AddrFrom16(u)
-	return
-}
-
 func networkTopology(c firecracker.JailConfig, index int, hostAddresses []netip.Addr) (egress.Topology, error) {
 	if _, err := c.VMMUID(index); err != nil {
 		return egress.Topology{}, err
 	}
-	control, err := c.ControlInventory()
-	if err != nil {
-		return egress.Topology{}, err
-	}
-	host, _, err := addresses(index)
-	if err != nil {
-		return egress.Topology{}, err
-	}
-	t := egress.Topology{Guest4: netip.MustParseAddr("172.30.0.2"), Gateway4: netip.MustParseAddr(guestHostAlias), HostAddresses: slices.Clone(hostAddresses), SlotNetworks: []netip.Prefix{netip.MustParsePrefix("172.30.0.0/30"), netip.MustParsePrefix("10.200.0.0/16")}, Generation: 1, LogGroup: 42, DenyEventsPerSecond: 100}
-	t.ControlAddresses = control
-	// SlotNetworks is the compiler's protected-prefix inventory, including
-	// for live DNS leases reconstructed from an older captured policy.
-	t.SlotNetworks = append(t.SlotNetworks, c.ControlCIDRs...)
-	t.HostAddresses = append(t.HostAddresses, netip.MustParseAddr(host))
-	settings := c.AuditSettings()
-	t.LogGroup = settings.Group
-	t.DenyEventsPerSecond = settings.DeniedEventsPerSecond
-	if c.NetworkIPv6 != nil {
-		t.Guest6, t.Gateway6, t.UplinkHost6, t.UplinkPeer6 = slotIPv6(c, index)
-		t.HostAddresses = append(t.HostAddresses, t.UplinkHost6)
-		t.SlotNetworks = append(t.SlotNetworks, c.NetworkIPv6.GuestPrefix, c.NetworkIPv6.UplinkPrefix)
-	}
-	// The compiler bounds the combined protection inventory, not only the
-	// individual declarations. Collapse exact siblings/covered prefixes when
-	// necessary, never truncate or widen a control network to fit the bound.
-	if len(c.Egress.Protected)+len(t.SlotNetworks)+len(t.HostAddresses)+len(control)+4 > egress.MaxRules {
-		for _, a := range control {
-			t.SlotNetworks = append(t.SlotNetworks, netip.PrefixFrom(a, a.BitLen()))
-		}
-		compacted := compactProtection(t.SlotNetworks)
-		t.ControlAddresses, t.SlotNetworks = control[:0], compacted[:0]
-		for _, p := range compacted {
-			if p.IsSingleIP() && len(t.ControlAddresses) < egress.MaxRules {
-				t.ControlAddresses = append(t.ControlAddresses, p.Addr())
-			} else {
-				t.SlotNetworks = append(t.SlotNetworks, p)
-			}
-		}
-	}
-	return t, nil
-}
-
-func compactProtection(prefixes []netip.Prefix) []netip.Prefix {
-	slices.SortFunc(prefixes, netip.Prefix.Compare)
-	out := prefixes[:0]
-outer:
-	for _, p := range prefixes {
-		for len(out) > 0 {
-			last := out[len(out)-1]
-			if last.Contains(p.Addr()) {
-				continue outer
-			}
-			if last.Bits() != p.Bits() || p.Bits() <= 1 {
-				break
-			}
-			parent := netip.PrefixFrom(last.Addr(), last.Bits()-1).Masked()
-			if !parent.Contains(p.Addr()) {
-				break
-			}
-			out = out[:len(out)-1]
-			p = parent
-		}
-		out = append(out, p)
-	}
-	return out
+	return c.NetworkTopology(index, hostAddresses)
 }
 
 func isSlotVethName(name string) bool {
@@ -428,34 +344,6 @@ func hostAddresses() ([]netip.Addr, error) {
 	return current.hostAddresses()
 }
 
-func boundCeiling(c firecracker.JailConfig, t egress.Topology) egress.Ceiling {
-	result := c.Egress
-	result.Protected = slices.Clone(result.Protected)
-	// All slots, not only this guest's addresses, are lateral protection. Omit
-	// redundant inventory entries so new private veths do not change ceiling identity.
-	guards := append(egress.ProtectedPrefixes(), result.Protected...)
-	add := func(p netip.Prefix) {
-		for _, q := range guards {
-			if q.Bits() <= p.Bits() && q.Contains(p.Addr()) {
-				return
-			}
-		}
-		result.Protected = append(result.Protected, p)
-		guards = append(guards, p)
-	}
-	for _, p := range t.SlotNetworks {
-		add(p)
-	}
-	for _, a := range append(slices.Clone(t.HostAddresses), t.ControlAddresses...) {
-		add(netip.PrefixFrom(a, a.BitLen()))
-	}
-	add(netip.PrefixFrom(t.Gateway4, 32))
-	if t.Gateway6.IsValid() {
-		add(netip.PrefixFrom(t.Gateway6, 128))
-	}
-	return result
-}
-
 func effectiveBrokerPorts(policy egress.Captured, requested []uint16) ([]uint16, error) {
 	if !policy.HasBroker() {
 		if len(requested) > 0 {
@@ -512,7 +400,7 @@ func prepareNetwork(c firecracker.JailConfig, index int, request firecracker.Net
 			add(a, endpoint.Port)
 		}
 	}
-	policy, err := egress.Resolve(boundCeiling(c, t), r)
+	policy, err := egress.Resolve(c.BoundCeiling(t), r)
 	if err != nil {
 		return firecracker.NetworkPlan{}, err
 	}
@@ -554,7 +442,7 @@ func compileNetworkForGen(c firecracker.JailConfig, index int, input firecracker
 	if err != nil {
 		return egress.RulesetPlan{}, err
 	}
-	ceiling := boundCeiling(c, t)
+	ceiling := c.BoundCeiling(t)
 	if err := authorizeNetworkPlan(ceiling, input); err != nil {
 		return egress.RulesetPlan{}, err
 	}
@@ -1254,7 +1142,7 @@ func authorizeSlotBoot(c firecracker.JailConfig, s state, inventory []netip.Addr
 	if err != nil {
 		return err
 	}
-	return authorizeNetworkPlan(boundCeiling(c, topology), firecracker.NetworkPlan{Policy: *s.Policy, Restore: s.Restore})
+	return authorizeNetworkPlan(c.BoundCeiling(topology), firecracker.NetworkPlan{Policy: *s.Policy, Restore: s.Restore})
 }
 
 func (h *authority) inspectNetworkBeforeBoot(s state) error {

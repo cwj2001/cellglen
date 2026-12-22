@@ -120,6 +120,15 @@ func TestDeclarationBounds(t *testing.T) {
 		t.Fatal("too many raw port ranges")
 	}
 	c := ceiling(Allow)
+	c.Protected = make([]netip.Prefix, MaxRules+1)
+	for i := range c.Protected {
+		c.Protected[i] = netip.MustParsePrefix("192.0.2.0/24")
+	}
+	raw, _ = json.Marshal(c)
+	if _, err := DecodeCeiling(raw); err == nil {
+		t.Fatal("derived headroom leaked into operator declarations")
+	}
+	c.Protected = nil
 	c.DNSServers = make([]netip.Addr, MaxResolvers+1)
 	for i := range c.DNSServers {
 		c.DNSServers[i] = netip.MustParseAddr("192.0.2.53")

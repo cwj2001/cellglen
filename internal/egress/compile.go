@@ -8,6 +8,14 @@ import (
 	"strings"
 )
 
+// A full declaration, host inventory and control inventory have independent
+// bounds. Allow two slot-local host addresses, the slot networks (including
+// control CIDRs), both gateways and the two routed IPv6 uplink endpoints.
+const (
+	maxTopologyHosts      = MaxRules + 2
+	maxProtectionPrefixes = MaxRules + maxTopologyHosts + MaxRules + MaxRules + 4
+)
+
 func topologyProtection(t Topology) ([]netip.Prefix, error) {
 	if !t.Guest4.IsValid() || !t.Guest4.Is4() || t.Guest4.IsUnspecified() || !t.Guest4.IsGlobalUnicast() {
 		return nil, fmt.Errorf("exact IPv4 guest required")
@@ -37,7 +45,7 @@ func topologyProtection(t Topology) ([]netip.Prefix, error) {
 	if len(t.HostAddresses) == 0 || len(t.SlotNetworks) == 0 {
 		return nil, fmt.Errorf("topology inventory unavailable")
 	}
-	if len(t.HostAddresses) > MaxRules || len(t.SlotNetworks) > MaxRules || len(t.ControlAddresses) > MaxRules || len(t.PublishedTCP) > MaxRules || len(t.PublishedTCPRanges) > MaxRules || len(t.CredentialBrokerPorts) > MaxCredentialBrokerPorts {
+	if len(t.HostAddresses) > maxTopologyHosts || len(t.SlotNetworks) > MaxRules || len(t.ControlAddresses) > MaxRules || len(t.PublishedTCP) > MaxRules || len(t.PublishedTCPRanges) > MaxRules || len(t.CredentialBrokerPorts) > MaxCredentialBrokerPorts {
 		return nil, ErrExpansion
 	}
 	if t.Generation == 0 || t.Generation > 65535 || t.LogGroup == 0 || t.DenyEventsPerSecond == 0 || t.DenyEventsPerSecond > 10000 {
@@ -87,6 +95,22 @@ func topologyProtection(t Topology) ([]netip.Prefix, error) {
 	return ps, nil
 }
 
+// ValidateTopologyCeiling preflights the same protection inventory and grant
+// expansion as Compile, independently of a particular guest request.
+func ValidateTopologyCeiling(ceiling Ceiling, t Topology) error {
+	ps, err := topologyProtection(t)
+	if err != nil {
+		return err
+	}
+	ceiling.Protected = append(slices.Clip(ceiling.Protected), ps...)
+	c, err := normalizeCeiling(ceiling, false)
+	if err != nil {
+		return err
+	}
+	_, err = permitted(c)
+	return err
+}
+
 // Compile returns one complete, deterministic namespace filter transaction.
 // It cannot run nft, enter a namespace, attach a reader, or establish custody.
 // The helper must install before boot and require an independently attached
@@ -99,18 +123,10 @@ func Compile(ceiling Ceiling, captured Captured, t Topology) (RulesetPlan, error
 	if captured.IPv6 != t.Guest6.IsValid() {
 		return RulesetPlan{}, fmt.Errorf("IPv6 policy requires matching routed topology")
 	}
-	c, err := normalizeCeiling(ceiling, false)
-	if err != nil {
-		return RulesetPlan{}, err
-	}
-	// Adding topology protection may make a capture incompatible, never silently
-	// narrow it. Admission must resolve with this same authoritative inventory.
-	c.Protected = append(c.Protected, ps...)
-	c.Protected, err = normalizePrefixes(c.Protected)
-	if err != nil {
-		return RulesetPlan{}, err
-	}
-	if err = CheckRestore(c, captured); err != nil {
+	// CheckRestore normalizes the combined inventory. Adding protection may
+	// invalidate a capture, never silently narrow it.
+	ceiling.Protected = append(slices.Clip(ceiling.Protected), ps...)
+	if err = CheckRestore(ceiling, captured); err != nil {
 		return RulesetPlan{}, err
 	}
 	return renderProjection(captured, t)

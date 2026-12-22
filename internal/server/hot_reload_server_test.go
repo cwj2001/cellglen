@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/sharedfs"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
@@ -177,6 +179,64 @@ func TestHotReloadRejectsInvalidConfiguration(t *testing.T) {
 	if h.Reload() == nil || h.Keys.Authorize("new") || !h.Keys.Authorize("old") {
 		t.Fatal("insecure config changed active keys")
 	}
+}
+
+type controllerReloadEngine struct {
+	*controllerStateEngine
+	manager *sharedfs.Manager
+}
+
+func (e controllerReloadEngine) ReloadSharedFS(cfg sharedfs.Config) error {
+	return e.manager.Reload(cfg)
+}
+
+func TestControllerReloadUpdatesOnlyColocatedPlacement(t *testing.T) {
+	node, state := newJournalHTTPNode(t, "test", 5)
+	node.ID, node.PortMin, node.PortMax = "local", 12000, 12001
+	m, err := sharedfs.NewManager(sharedfs.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	f := newJournalHTTPFixture(t, node, controllerReloadEngine{state, m}, false, httptest.NewServer)
+	cfg, path := reloadConfig(t, nil)
+	hot, err := NewServerHotReloader(path, &cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.app.cfg.hot = hot
+	check := func(enabled bool) {
+		t.Helper()
+		router := f.app.router
+		router.mu.RLock()
+		defer router.mu.RUnlock()
+		exports := router.byID["local"].info.SharedFSExports
+		if exports["docs"] != enabled || (!enabled && len(exports) != 0) {
+			t.Fatalf("controller cached stale export policy: %v", exports)
+		}
+	}
+	cfg.Worker.SharedFS = &sharedfs.Config{Enabled: true, Exports: []sharedfs.ExportConfig{sharedfs.DefaultExportConfig("docs", t.TempDir())}}
+	writeReloadConfig(t, path, cfg)
+	if err := hot.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	if err := f.app.ReloadLocalConfig(); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	cfg.Worker.SharedFS.Exports[0].HostPath += "/missing"
+	writeReloadConfig(t, path, cfg)
+	if err := f.app.ReloadLocalConfig(); err == nil {
+		t.Fatal("controller accepted unavailable export")
+	}
+	check(true)
+	cfg.Worker.SharedFS = nil
+	writeReloadConfig(t, path, cfg)
+	if err := f.app.ReloadLocalConfig(); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
 }
 
 func TestHotReloadSignalAndTicker(t *testing.T) {

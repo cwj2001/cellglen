@@ -47,9 +47,30 @@ func sharedDirGrantDigest(mounts []firecracker.SharedDirMountSpec) string {
 // SetSharedFSManager transfers ownership of m to the worker. Install before
 // admitting VMs; passing nil revokes all grants and detaches the manager.
 func (f *Firecracker) SetSharedFSManager(m *sharedfs.Manager) error {
+	f.sharedFSMu.Lock()
+	defer f.sharedFSMu.Unlock()
 	if old := f.sharedFS.Swap(m); old != nil && old != m {
 		return old.Close()
 	}
+	return nil
+}
+
+// ReloadSharedFS changes future grants without detaching existing listeners,
+// even when the new policy disables exports entirely.
+func (f *Firecracker) ReloadSharedFS(cfg sharedfs.Config) error {
+	f.sharedFSMu.Lock()
+	defer f.sharedFSMu.Unlock()
+	if m := f.sharedFS.Load(); m != nil {
+		return m.Reload(cfg)
+	}
+	if !cfg.Enabled {
+		return cfg.Validate()
+	}
+	m, err := sharedfs.NewManager(cfg)
+	if err != nil {
+		return err
+	}
+	f.sharedFS.Store(m)
 	return nil
 }
 
