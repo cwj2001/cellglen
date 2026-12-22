@@ -275,6 +275,15 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	if ctx.Err() != nil {
 		return refused("request_cancelled")
 	}
+	// A distinct wire operation makes older agents fail closed rather than
+	// interpreting a conditional drain cancellation as unconditional Remove.
+	startupOnly := q.Operation == "cancelStartup"
+	if startupOnly {
+		if q.RequiredDrainPolicyVersion == 0 || q.Key != "remove:"+q.ID {
+			return refused("invalid_request")
+		}
+		q.Operation = "remove"
+	}
 	if !validCommand(q) {
 		return refused("invalid_request")
 	}
@@ -517,6 +526,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	var storage core.Storage
 	var validatedDynamicCreds []egressbroker.DynamicRoute
 	var releaseStartupSlot func()
+	var demand startupDemand
 	defer func() {
 		egressbroker.ClearDynamicRoutes(validatedDynamicCreds)
 		if releaseStartupSlot != nil {
@@ -856,9 +866,17 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			a.mu.Unlock()
 			return pending()
 		}
-		if a.instanceCount >= a.policy.MaxInstances || !a.canAllocatePortsLocked(count) || async && !a.asyncCapacityLocked(ctx, tpl) {
+		if a.instanceCount >= a.policy.MaxInstances || !a.canAllocatePortsLocked(count) {
 			a.mu.Unlock()
 			return refused("node_capacity")
+		}
+		if async {
+			demand, ok = a.asyncCapacityLocked(ctx, tpl)
+			if !ok {
+				a.mu.Unlock()
+				return refused("node_capacity")
+			}
+			demand.hasSlot = releaseStartupSlot != nil
 		}
 		if len(req.Volumes) > 0 && (volumeMgr != a.volumeMgr || a.starts.volumesReserved(req.Volumes)) {
 			a.mu.Unlock()
@@ -965,7 +983,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	case "capture", "refresh", "remove":
 		var err error
 		i, phase, err = a.journal.instance(q.ID)
-		if errors.Is(err, sql.ErrNoRows) && q.Operation == "remove" && a.acceptsID(q.ID, false) {
+		if errors.Is(err, sql.ErrNoRows) && q.Operation == "remove" && !startupOnly && a.acceptsID(q.ID, false) {
 			out := a.cancelNoEffect(q.ID, "instance", q.Key, dg, true)
 			a.mu.Unlock()
 			return out
@@ -995,9 +1013,20 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			defer a.observeOperation(observability.OpDelete, time.Now(), &result)
 		}
 		if q.Operation == "remove" && phase == "queued" {
-			out := a.cancelQueuedLocked(i, "instance_cancelled")
+			code := "instance_cancelled"
+			if q.expiry {
+				code = "expired"
+			}
+			out := a.cancelQueuedLocked(i, code, required)
 			a.mu.Unlock()
 			return out
+		}
+		if startupOnly {
+			start := a.starts.byID[i.ID]
+			if phase != "starting" || start == nil || start.cancel == nil || start.job != nil || !a.active[i.ID] {
+				a.mu.Unlock()
+				return refused("operation_conflict")
+			}
 		}
 		if q.Operation == "remove" && a.ambiguousAdmissions[i.ID] && !a.active[i.ID] {
 			out := a.cancelNoEffect(i.ID, "instance", q.Key, dg, false)
@@ -1008,7 +1037,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		if a.active[i.ID] {
 			if q.Operation == "remove" && !q.expiry {
 				if start := a.starts.byID[i.ID]; start != nil && start.cancel != nil && start.job == nil && (phase == "starting" || phase == "ready") {
-					cancelled := a.cancelStartingLocked(i, start)
+					cancelled := a.cancelStartingLocked(i, start, startupOnly)
 					a.mu.Unlock()
 					if !cancelled {
 						return pending()
@@ -1227,7 +1256,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	}
 	reserve := func() {
 		if starting {
-			a.starts.reserve(q.Create)
+			a.starts.reserve(q.Create, demand)
 			a.instanceCount++
 			a.reservedPorts[i.ID] = i.Ports
 			if a.directPeer == nil {
@@ -1272,6 +1301,8 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		admitCh := make(chan struct{})
 		if j.admittingKeys == nil {
 			j.admittingKeys = make(map[string]journalAdmission)
+		}
+		if j.admittingIDs == nil {
 			j.admittingIDs = make(map[string]chan struct{})
 		}
 		j.admittingKeys[q.Key] = journalAdmission{done: admitCh, templateID: i.TemplateID}
@@ -1291,7 +1322,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	}
 	if commitErr != nil {
 		if async {
-			a.starts.queued--
+			a.releaseQueuedLocked(demand)
 		}
 		if starting {
 			a.starts.releaseVolumes(q.Create.Volumes)
@@ -1319,7 +1350,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		a.starts.byID[sid] = start
 		if async {
 			job := &asyncCreate{
-				id: sid, key: q.Key, digest: dg, cpu: a.resources.StartupCPUDemand(i.CPUCount),
+				id: sid, key: q.Key, digest: dg, startupDemand: demand,
 				snapshot: s, imported: imported, storage: storage,
 				credentials: validatedDynamicCreds, releaseSlot: releaseStartupSlot,
 			}

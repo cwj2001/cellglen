@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -131,6 +133,213 @@ func TestIdempotencyReplay(t *testing.T) {
 		defer peer.Close()
 		check(t, f.app, peer, f.key)
 	})
+}
+
+// Lose the response *after* the real journal has accepted the command. A
+// retry must still find the owner even if it has no capacity for new work.
+type lostCreateReply struct {
+	nodeagent.Service
+	before func(nodeagent.CreateRequest)
+	first  nodeagent.CreateRequest
+	calls  int
+	err    error
+}
+
+func (n *lostCreateReply) Create(ctx context.Context, q nodeagent.CreateRequest) (core.Instance, error) {
+	n.calls++
+	if n.calls == 1 {
+		n.first = q
+		n.before(q)
+	}
+	i, err := n.Service.Create(ctx, q)
+	if err == nil && n.calls == 1 {
+		return core.Instance{}, n.err
+	}
+	if q.ID != n.first.ID || q.OperationID != n.first.OperationID {
+		return core.Instance{}, errors.New("retry changed the execution identity")
+	}
+	return i, err
+}
+
+func TestKeyedCreateLostResponseKeepsOwner(t *testing.T) {
+	for _, async := range []bool{false, true} {
+		for _, failure := range []error{io.ErrUnexpectedEOF, context.DeadlineExceeded, context.Canceled, &nodeagent.Error{Code: "transport_uncertain", Pending: true}} {
+			t.Run(fmt.Sprintf("async=%t/%v", async, failure), func(t *testing.T) {
+				f, engine, boot := asyncHTTPFixture(t, "owner", 1, 0, false, false)
+				boot()
+				d := f.app.router
+				owner := d.nodes()[0]
+				f.app.idempotency.maxEntries = 1
+				lost := &lostCreateReply{Service: owner.service, err: failure, before: func(q nodeagent.CreateRequest) {
+					entry := f.app.idempotency.entries["key"]
+					if entry.ownerNodeID != owner.config.ID || entry.ownerIncarnation != owner.info.Owner.Incarnation ||
+						entry.sandboxID != q.ID || entry.operationID != q.OperationID || q.OperationID == "" {
+						t.Error("dispatch preceded owner binding")
+					}
+				}}
+				owner.service = lost
+				path, want := "/sandboxes", 201
+				if async {
+					path, want = "/sandboxes?async=true", 202
+				}
+				post := func(key, body string, status int) *httptest.ResponseRecorder {
+					t.Helper()
+					w := submitAsync(f, path, "", key, body)
+					if w.Code != status {
+						t.Fatalf("POST %s: %d %s, want %d", key, w.Code, w.Body, status)
+					}
+					return w
+				}
+				post("key", `{}`, 502)
+				waitHTTPAutoPause(t, f, lost.first.ID, "running")
+				d.mu.Lock()
+				owner.draining = true
+				d.updateEligible(owner)
+				d.mu.Unlock()
+				alternate, _, start := asyncHTTPFixture(t, "alternate", 1, 0, false, false)
+				start()
+				second := alternate.app.router.nodes()[0]
+				counted := &keyedCreateNode{e2bCompatMockService: &e2bCompatMockService{owner: second.info.Owner, instances: make(map[string]core.Instance)}}
+				if err := d.install(&executionNode{config: second.config, service: counted, info: second.info, heartbeat: second.heartbeat,
+					seen: time.Now(), policyVersion: 1, maxSnapshots: 4, capabilityObserved: true}); err != nil {
+					t.Fatal(err)
+				}
+				post("key", `{ }`, 409)
+				post("other", `{}`, 503) // An unresolved owner is not a FIFO eviction candidate.
+				incarnation := owner.info.Owner.Incarnation
+				owner.info.Owner.Incarnation = "replacement"
+				post("key", `{}`, 503)
+				owner.info.Owner.Incarnation = incarnation
+				recovered := post("key", `{}`, want)
+				var result struct{ SandboxID string }
+				if json.Unmarshal(recovered.Body.Bytes(), &result) != nil || result.SandboxID != lost.first.ID ||
+					post("key", `{}`, want).Body.String() != recovered.Body.String() || counted.calls.Load() != 0 || len(engine.entered) != 1 {
+					t.Fatalf("retry changed custody: id=%s starts=%d alternate=%d", result.SandboxID, len(engine.entered), counted.calls.Load())
+				}
+			})
+		}
+	}
+}
+
+func TestKeyedCreatePostgresLostReply(t *testing.T) {
+	for _, async := range []bool{false, true} {
+		t.Run(fmt.Sprintf("async=%t", async), func(t *testing.T) {
+			var first atomic.Int32
+			var calls [2]atomic.Int32
+			var controller atomic.Pointer[Server]
+			f := newControllerHTTPFixtureWithCapacity(t, func(index int, next http.Handler) http.Handler {
+				return interceptObserverOperation(next, "create", func(w http.ResponseWriter, r *http.Request) {
+					calls[index].Add(1)
+					if !first.CompareAndSwap(0, int32(index+1)) {
+						next.ServeHTTP(w, r)
+						return
+					}
+					app := controller.Load()
+					var owner, incarnation, id, op string
+					err := app.idempotency.pg.QueryRowContext(r.Context(), `SELECT owner_node_id, owner_incarnation, sandbox_id, operation_id
+						FROM cellglen_create_idempotency WHERE key='lost' AND state='pending'`).Scan(&owner, &incarnation, &id, &op)
+					if err != nil || owner != app.cfg.Nodes[index].ID || incarnation == "" || id == "" || op == "" {
+						t.Errorf("dispatch preceded PostgreSQL binding: %v owner=%s", err, owner)
+					}
+					accepted := &intentDeadlineRecorder{ResponseRecorder: httptest.NewRecorder(), writer: w}
+					next.ServeHTTP(accepted, r)
+					var result struct {
+						Code     string
+						Instance struct{ ID string }
+					}
+					if accepted.Code != http.StatusOK || json.Unmarshal(accepted.Body.Bytes(), &result) != nil || result.Code != "" || result.Instance.ID != id {
+						t.Errorf("node did not accept bound sandbox: status=%d code=%s", accepted.Code, result.Code)
+					}
+					w.WriteHeader(http.StatusGatewayTimeout)
+				})
+			}, 2, 1)
+			app := f.app
+			controller.Store(app)
+			path, want := "/sandboxes", 201
+			if async {
+				path, want = "/sandboxes?async=true", 202
+			}
+			const body = `{"envVars":{"PRIVATE":"retained"}}`
+			if w := submitAsync(f, path, "", "lost", body); w.Code != 502 {
+				t.Fatalf("lost response: %d %s", w.Code, w.Body)
+			}
+			var id string
+			if err := app.idempotency.pg.QueryRow(`SELECT sandbox_id FROM cellglen_create_idempotency WHERE key='lost'`).Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			waitHTTPAutoPause(t, f, id, "running")
+			peer, err := New(t.Context(), privatePublicationConfig(t, app.cfg))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+			other := &controllerHTTPFixture{app: peer, key: f.key}
+			if w := submitAsync(other, path, "", "lost", `{}`); w.Code != 409 {
+				t.Fatalf("changed request: %d", w.Code)
+			}
+			owner, err := peer.router.resolve(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			peer.router.mu.Lock()
+			owner.draining = true
+			peer.router.updateEligible(owner)
+			peer.router.mu.Unlock()
+			// A successful unrelated claim runs the expired-row sweeper.
+			requireKeyedCreate(t, submitAsync(other, "/sandboxes", "", "unrelated", body))
+			before := [2]int32{calls[0].Load(), calls[1].Load()}
+			w := submitAsync(other, path, "", "lost", body)
+			var got struct{ SandboxID string }
+			if w.Code != want || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.SandboxID != id {
+				t.Fatalf("cross-controller retry: %d id=%s want %s", w.Code, got.SandboxID, id)
+			}
+			before[first.Load()-1]++
+			if replay := submitAsync(f, path, "", "lost", body); replay.Body.String() != w.Body.String() ||
+				calls[0].Load() != before[0] || calls[1].Load() != before[1] {
+				t.Fatal("retry did not replay only the original owner's result")
+			}
+		})
+	}
+}
+
+func TestPostgresBoundCreateLeaseTakeover(t *testing.T) {
+	f := newControllerHTTPFixture(t)
+	c := &f.app.idempotency
+	ctx := t.Context()
+	e := &createEntry{key: "bound", fingerprint: sha256.Sum256([]byte(`{}`))}
+	if claimed, err := c.claimPostgres(ctx, e, "first", time.Minute); !claimed || err != nil {
+		t.Fatalf("first claim: %t %v", claimed, err)
+	}
+	e.createOwner = createOwner{"node-a", "first-birth", "sandbox-a", "op-a"}
+	if err := c.bindPostgres(ctx, e); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a controller crash after binding, with no finalization call.
+	if _, err := c.pg.Exec(`UPDATE cellglen_create_idempotency SET expires_at=now() WHERE key='bound'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.claimPostgres(ctx, &createEntry{key: e.key}, "wrong", time.Minute); err != errIdempotencyConflict {
+		t.Fatalf("lease expiry lost fingerprint: %v", err)
+	}
+	retry := &createEntry{key: e.key, fingerprint: e.fingerprint}
+	if claimed, err := c.claimPostgres(ctx, retry, "second", time.Minute); err != nil || !claimed || retry.createOwner != e.createOwner {
+		t.Fatalf("lease takeover lost owner: %+v %v", retry.createOwner, err)
+	}
+	e.ownerNodeID = "other"
+	if err := c.bindPostgres(ctx, e); err == nil {
+		t.Fatal("stale controller rebound the dispatch")
+	}
+	retry.status = 201
+	if err := c.finishPostgres(ctx, retry, "second"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.pg.Exec(`UPDATE cellglen_create_idempotency SET expires_at=now() WHERE key='bound'`); err != nil {
+		t.Fatal(err)
+	}
+	fresh := &createEntry{key: e.key}
+	if claimed, err := c.claimPostgres(ctx, fresh, "third", time.Minute); err != nil || !claimed || fresh.createOwner != (createOwner{}) {
+		t.Fatalf("completed TTL retained stale owner: %+v %v", fresh.createOwner, err)
+	}
 }
 
 func TestIdempotencyPostgresPending(t *testing.T) {

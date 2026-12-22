@@ -51,6 +51,12 @@ func (s *Server) TLSConfig() (*tls.Config, error) {
 	return nodeagent.ServerTLS(*s.cfg.TLS)
 }
 
+func (s *Server) wireEmbeddedEvents(service nodeagent.Service) {
+	if s.eventSink != nil {
+		service.(*nodeagent.Agent).SetEventSink(s.eventSink)
+	}
+}
+
 func (s *Server) configureExecution(ctx context.Context) error {
 	if len(s.cfg.Nodes) != 0 {
 		if err := s.joinDirectory(ctx); err != nil {
@@ -122,6 +128,7 @@ func (s *Server) configureExecution(ctx context.Context) error {
 				resources.Close()
 				return e
 			}
+			s.wireEmbeddedEvents(service)
 			s.localResources = resources
 		} else {
 			service, e = s.remoteClient(cfg, "")
@@ -241,6 +248,54 @@ func (s *Server) configureExecution(ctx context.Context) error {
 	}
 	return nil
 }
+
+// Carry the planner's observed state through the bounded eviction workers.
+// A later Instance read cannot tell whether a running guest was already
+// running when the drain planned a termination.
+type drainStartupsKey struct{}
+
+type startupDrainBackend struct{ NodeAgentDrainBackend }
+
+func (b startupDrainBackend) Terminate(ctx context.Context, nodeID, id string) error {
+	startups, _ := ctx.Value(drainStartupsKey{}).(map[string]bool)
+	if !startups[id] {
+		return b.NodeAgentDrainBackend.Terminate(ctx, nodeID, id)
+	}
+	service, _, err := b.resolve(ctx, nodeID)
+	if err != nil {
+		return err
+	}
+	canceller, ok := service.(interface {
+		CancelStartup(context.Context, string) error
+	})
+	if !ok {
+		return nodeagent.ErrConflict
+	}
+	return canceller.CancelStartup(ctx, id)
+}
+
+func (s *Server) listDrainTargets(ctx context.Context, id string) ([]DrainSandbox, error) {
+	items, err := s.drainSandboxes(ctx, id)
+	startups, _ := ctx.Value(drainStartupsKey{}).(map[string]bool)
+	if startups != nil {
+		for n := range items {
+			item := &items[n]
+			if item.State == "queued" || item.State == "starting" {
+				startups[item.SandboxID] = true
+				item.Skip, item.Pausable = false, false
+			}
+		}
+	}
+	return items, err
+}
+
+func (s *Server) drainWriteAPI(next http.HandlerFunc) http.HandlerFunc {
+	return s.writeAPI(func(w http.ResponseWriter, r *http.Request) {
+		ctx := context.WithValue(r.Context(), drainStartupsKey{}, make(map[string]bool))
+		next(w, r.WithContext(ctx))
+	})
+}
+
 func validateNodeInfo(cfg core.NodeConfig, info nodeagent.NodeInfo, cluster string) error {
 	if err := nodeagent.ValidatePlacementInfo(info); err != nil {
 		return err

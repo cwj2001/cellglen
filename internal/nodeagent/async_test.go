@@ -24,8 +24,13 @@ import (
 
 func asyncHarness(t *testing.T, low, high int, ports ...int) *harness {
 	t.Helper()
+	return asyncHarnessCPU(t, 1000, low, high, ports...)
+}
+
+func asyncHarnessCPU(t *testing.T, cpu int64, low, high int, ports ...int) *harness {
+	t.Helper()
 	r, err := worker.NewNodeResourcesWithObservationSource(worker.NodeResourceConfig{
-		StateDir: filepath.Join(t.TempDir(), "pool"), MemoryPoolBytes: 1 << 30,
+		StateDir: filepath.Join(t.TempDir(), "pool"), MemoryPoolBytes: 1 << 30, StartupCPUMilliPerVCPU: cpu,
 		StartupOverflow: &worker.StartupOverflowConfig{Mode: "queue", MaxQueued: 8, MaxWaitSeconds: 10},
 	}, overflowObservation{})
 	mustOK(t, err)
@@ -525,12 +530,156 @@ func TestAsyncFailedBootAndWaitLimits(t *testing.T) {
 	}
 }
 
+func TestQueuedPlacementCountsWorkerWaitOnce(t *testing.T) {
+	h := asyncHarness(t, 41320, 41323)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	release, err := h.resources.AcquireStartupSlot(ctx, 100000)
+	mustOK(t, err)
+	defer release()
+	q := h.request()
+	q.Async = true
+	i, err := h.client.Create(ctx, q)
+	mustOK(t, err)
+	for h.resources.ObservePlacementCapacity(ctx).Capacity.Waiting != 1 {
+		if ctx.Err() != nil {
+			t.Fatal("worker did not reach the planning FIFO")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	info, err := h.client.Info(ctx)
+	mustOK(t, err)
+	v := info.Placement.Capacity.Values
+	if *v.Waiting != 1 || *v.AvailableCPUMilli != 0 || *v.PendingMemoryBytes != 64<<20 {
+		t.Fatalf("overlapping startup queues: waiting=%d cpu=%d memory=%d", *v.Waiting, *v.AvailableCPUMilli, *v.PendingMemoryBytes)
+	}
+	mustOK(t, h.client.Remove(ctx, i.ID))
+}
+
+func TestQueuedJournalTransitionsReleaseAgentLock(t *testing.T) {
+	for _, path := range []string{"claim/delete", "cancel/claim", "claim/close", "claim/failure", "cancel/failure"} {
+		t.Run(path, func(t *testing.T) {
+			h := asyncHarness(t, 41330, 41331)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			a := h.agent
+			release, err := h.resources.AcquireStartupSlot(ctx, 100000)
+			mustOK(t, err)
+			defer release()
+			q := createIntentRequest(h)
+			q.Async = true
+			i, err := a.Create(ctx, q)
+			mustOK(t, err)
+			if strings.HasSuffix(path, "failure") {
+				phase := "starting"
+				if path == "cancel/failure" {
+					phase = "cancelled"
+				}
+				_, err := a.journal.db.Exec(`CREATE TRIGGER fail_transition BEFORE UPDATE ON bindings WHEN NEW.phase='` + phase + `' BEGIN SELECT RAISE(FAIL,'transition failed'); END`)
+				mustOK(t, err)
+			}
+			// Lease the sole writer. The transition must block in the batcher
+			// while WAL readers and unrelated agent operations can still run.
+			writer, err := a.journal.db.Conn(ctx)
+			mustOK(t, err)
+			defer writer.Close()
+			waits := a.journal.db.Stats().WaitCount
+			removed := make(chan error, 1)
+			remove := func() { removed <- a.Remove(ctx, i.ID) }
+			if strings.HasPrefix(path, "cancel/") {
+				go remove()
+			} else {
+				release()
+			}
+			for a.journal.db.Stats().WaitCount == waits {
+				if ctx.Err() != nil {
+					t.Fatal("queued transition never reached writer")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			read := make(chan error, 1)
+			go func() {
+				got, err := a.Instance(ctx, i.ID)
+				if err == nil && got.State != "queued" {
+					err = fmt.Errorf("uncommitted handoff exposed %q", got.State)
+				}
+				read <- err
+			}()
+			select {
+			case err := <-read:
+				mustOK(t, err)
+			case <-time.After(time.Second):
+				t.Fatal("agent lock held while waiting for SQLite")
+			}
+			switch path {
+			case "claim/delete":
+				short, stop := context.WithTimeout(ctx, 30*time.Millisecond)
+				err := a.Remove(short, i.ID)
+				stop()
+				if err == nil || short.Err() != context.DeadlineExceeded {
+					t.Fatalf("DELETE did not wait for the claim: %v", err)
+				}
+				go remove()
+			case "claim/close":
+				go func() { removed <- a.Close() }()
+				for {
+					a.mu.Lock()
+					closing := a.closed
+					a.mu.Unlock()
+					if closing {
+						break
+					}
+					if ctx.Err() != nil {
+						t.Fatal("Close blocked before fencing admission")
+					}
+					time.Sleep(time.Millisecond)
+				}
+			case "cancel/claim", "cancel/failure":
+				release()
+			}
+			mustOK(t, writer.Close())
+			if path == "claim/failure" {
+				waitIdlePhase(t, a, i.ID, "removed", time.Now().Add(time.Second))
+				if result := lookupCreateResult(t, a, q, true, "accepted", "failed"); result.Code != "execution_failed" {
+					t.Fatalf("failed claim: %v", result)
+				}
+			} else {
+				select {
+				case err := <-removed:
+					if path == "cancel/failure" {
+						requirePending(t, err)
+						awaitAsyncStart(t, h)
+						close(h.engine.release)
+						waitIdlePhase(t, a, i.ID, "ready", time.Now().Add(2*time.Second))
+						mustOK(t, a.Remove(ctx, i.ID))
+					} else {
+						mustOK(t, err)
+					}
+				case <-ctx.Done():
+					t.Fatal("transition waiter stranded")
+				}
+			}
+			a.mu.Lock()
+			reserved := a.starts.queuedResources
+			a.mu.Unlock()
+			if reserved != (queuedResources{}) {
+				t.Fatalf("unbalanced transition: %+v", reserved)
+			}
+			h.engine.mu.Lock()
+			defer h.engine.mu.Unlock()
+			if len(h.engine.live) != 0 || (path != "claim/delete" && path != "cancel/failure" && h.engine.starts != 0) {
+				t.Fatalf("unexpected native effects: starts=%d live=%d", h.engine.starts, len(h.engine.live))
+			}
+		})
+	}
+}
+
 func TestAsyncQueuedExpirationUnblocksTraffic(t *testing.T) {
 	h := asyncHarness(t, 41120, 41121, 8080)
 	release, err := h.resources.AcquireStartupSlot(t.Context(), 100000)
 	mustOK(t, err)
 	defer release()
-	q := h.request()
+	q := createIntentRequest(h)
 	q.Async, q.TimeoutSeconds = true, 1
 	i, err := h.agent.Create(t.Context(), q)
 	mustOK(t, err)
@@ -540,7 +689,10 @@ func TestAsyncQueuedExpirationUnblocksTraffic(t *testing.T) {
 	expectAsyncData(t, envd, 502)
 	expectAsyncData(t, app, 410)
 	waitAsyncParked(t, h.agent, 0)
-	waitIdlePhase(t, h.agent, i.ID, "cancelled", time.Now().Add(2*time.Second))
+	waitIdlePhase(t, h.agent, i.ID, "removed", time.Now().Add(2*time.Second))
+	if result := lookupCreateResult(t, h.client, q, true, "accepted", "failed"); result.Code != "expired" {
+		t.Fatalf("queue deadline reported as %q", result.Code)
+	}
 	if len(h.engine.entered) != 0 {
 		t.Fatal("expired queue entry started")
 	}
@@ -567,7 +719,7 @@ func TestAsyncRestartNeverReplaysQueuedCreate(t *testing.T) {
 	h.stop() // discard process-local jobs while the durable admission remains
 	expectAsyncData(t, parked, 503)
 	waitAsyncParked(t, old, 0)
-	if len(old.starts.byID) != 0 || old.starts.workers != 0 || old.starts.queued != 0 {
+	if len(old.starts.byID) != 0 || old.starts.workers != 0 || old.starts.queuedResources != (queuedResources{}) {
 		t.Fatal("shutdown retained startup work")
 	}
 	release()
@@ -592,7 +744,7 @@ func TestAsyncRestartNeverReplaysQueuedCreate(t *testing.T) {
 }
 
 func TestQueuedDirectPeerRevalidatesOnlyExplicitGrants(t *testing.T) {
-	h := asyncHarness(t, 41100, 41109, 8080, 9000)
+	h := asyncHarnessCPU(t, 500, 41100, 41109, 8080, 9000) // Two queued guests share one CPU.
 	h.stop()
 	a := openPeerAgent(t, h)
 	ctx := t.Context()
