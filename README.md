@@ -27,12 +27,10 @@
 
 ## Why CellGlen
 
-Running untrusted AI-generated code at scale forces an awkward choice: shared-kernel containers, heavy Kubernetes VM stacks, or sending code and compute budgets to a hosted cloud. CellGlen takes a different architectural path on your own Linux `/dev/kvm` hardware:
-
-- **Isolation that doesn't trust the guest:** Every sandbox boots its own Linux kernel inside a jailed Firecracker microVM with cgroup v2 resource limits. Outbound traffic is denied by default in host-kernel `nftables`, [host-side HTTPS credential brokering](docs/guides/credentials.md) keeps raw API keys out of guest config, and air-gapped workloads can omit the guest NIC entirely over `virtio-vsock`.
-- **Direct to KVM, without Kubernetes overhead:** No Kubernetes, etcd, or containerd sits between your workloads and the hypervisor. Start on one Linux host with embedded SQLite (`cellglen up`), or scale to a multi-node cluster where execution nodes own live sandbox state locally—PostgreSQL holds only cold policy, the node registry, and the encrypted vault, so controller or database outages do not disrupt running sessions served through standalone gateways.
-- **Stateful workspaces built for agent loops:** Go beyond disposable boot-and-destroy environments. Sandboxes can hibernate and wake with state intact, [rewind in place or branch from checkpoints](docs/guides/checkpoints.md) for parallel agent and RL rollouts, and [attach persistent workspace volumes](docs/reference/api.md#live-workspace-volumes) without restarting a prepared VM.
-- **Self-hosted sovereignty with E2B SDK ergonomics:** Keep proprietary code, internal network boundaries, and high-volume compute on infrastructure you control, while building with the official [E2B Python and JavaScript SDKs](docs/reference/compatibility.md) (`2.55.0`), the `cellglen` CLI, or the HTTP API.
+- **Minimal ops, zero Kubernetes:** No Kubernetes, etcd, or containerd. Start on one Linux KVM host with SQLite (`cellglen up`), or scale with PostgreSQL holding only cold policy and vault—execution nodes own live state locally, so controller or database outages don't disrupt running sessions via standalone gateways.
+- **Zero-trust isolation:** Each sandbox boots its own Linux kernel in a jailed Firecracker microVM with default-deny `nftables` egress, [host-side HTTPS credential brokering](docs/guides/credentials.md) (raw keys stay out of guest config), and optional NIC-less `virtio-vsock` mode.
+- **Stateful agent & RL workspaces:** Hibernate and wake with state intact, [rewind in place or branch checkpoints](docs/guides/checkpoints.md) for parallel rollouts, and [attach persistent volumes](docs/reference/api.md#live-workspace-volumes) live without restarting a prepared VM.
+- **Self-hosted with E2B SDKs:** Keep code, network boundaries, and compute on your own Linux `/dev/kvm` hardware while using the official [E2B Python and JS SDKs](docs/reference/compatibility.md) (`2.55.0`), CLI, or HTTP API.
 
 ## Quick start
 
