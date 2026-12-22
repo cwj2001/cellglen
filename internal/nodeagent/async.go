@@ -36,6 +36,11 @@ type queuedResources struct {
 	queuedMemoryBytes int64
 	queuedDiskBytes   int64
 	queuedInodes      int64
+	// Native startup and the worker's physical claims overlap. Count all
+	// create/restore starts so a concurrent sync claim cannot mask an async one.
+	startingMemoryBytes int64
+	startingDiskBytes   int64
+	startingInodes      int64
 	// Workers acquiring a slot are also visible in the planning FIFO;
 	// acquired slots are already charged in worker placement observations.
 	slotWaiters int
@@ -154,30 +159,61 @@ func (a *Agent) releaseQueuedLocked(d startupDemand) {
 	a.publishPlacementGateLocked()
 }
 
+func (a *Agent) startupDemand(t TemplateInfo) startupDemand {
+	r := a.resources
+	d := startupDemand{
+		cpu: r.StartupCPUDemand(t.Profile.CPUCount), memory: worker.StartupMemoryDemand(int64(t.Profile.MemoryMB)<<20, r.StartupMemoryPercent()),
+		inodes: r.SandboxHostInodeDemand(),
+	}
+	if r.DiskQuotaEnabled() {
+		d.disk = worker.SandboxDiskDemand(t.Profile.DiskSizeMB)
+	}
+	return d
+}
+
+func (s *startupQueue) beginStarting(d startupDemand) {
+	s.startingMemoryBytes += d.memory
+	s.startingDiskBytes += d.disk
+	s.startingInodes += d.inodes
+}
+
+func (a *Agent) endStarting(d startupDemand) {
+	a.mu.Lock()
+	a.starts.startingMemoryBytes -= d.memory
+	a.starts.startingDiskBytes -= d.disk
+	a.starts.startingInodes -= d.inodes
+	a.publishPlacementGateLocked()
+	a.mu.Unlock()
+}
+
 func (a *Agent) asyncCapacityLocked(ctx context.Context, t TemplateInfo) (startupDemand, bool) {
 	s := &a.starts
 	if s.queued >= a.cfg.MaxAsyncQueued {
 		return startupDemand{}, false
 	}
 	r := a.resources
-	if p := r.StartupOverflow(); p.Mode == "queue" && r.ObservePlacementCapacity(ctx).Capacity.Waiting >= p.MaxQueued {
-		return startupDemand{}, false
+	d := a.startupDemand(t)
+	budget := r.AdmissionWithDisk(d.cpu, int64(t.Profile.MemoryMB)<<20, d.disk, d.inodes)
+	if !budget.Accepting {
+		return d, false
 	}
-	declared := int64(t.Profile.MemoryMB) << 20
-	d := startupDemand{
-		cpu: r.StartupCPUDemand(t.Profile.CPUCount), memory: worker.StartupMemoryDemand(declared, r.StartupMemoryPercent()),
-		inodes: r.SandboxHostInodeDemand(),
+	// Use one worker cut for pending claims and the available headroom they
+	// already debit. Project exactly the same outstanding promises as Info.
+	obs := r.ObservePlacementCapacity(ctx)
+	if obs.ResourceSequence == 0 {
+		return d, false
 	}
-	if r.DiskQuotaEnabled() {
-		d.disk = worker.SandboxDiskDemand(t.Profile.DiskSizeMB)
+	s.project(&obs)
+	c := &obs.Capacity
+	if p := r.StartupOverflow(); p.Mode == "queue" {
+		if d.cpu > budget.CapacityCPU || c.Waiting >= p.MaxQueued {
+			return d, false
+		}
+	} else if budget.AvailableCPU < d.cpu || s.queuedCPUMilli > budget.AvailableCPU-d.cpu {
+		return d, false
 	}
-	// Check per-sandbox limits once, then debit the exact per-job forecasts
-	// already promised. The worker's queue policy alone defers CPU checks.
-	budget := r.AdmissionWithDisk(d.cpu, declared, d.disk, d.inodes)
-	return d, budget.Accepting && budget.AvailableCPU >= d.cpu && s.queuedCPUMilli <= budget.AvailableCPU-d.cpu &&
-		s.queuedMemoryBytes <= budget.AvailableMemoryBytes-d.memory &&
-		s.queuedDiskBytes <= budget.AvailableDiskBytes-d.disk &&
-		s.queuedInodes <= budget.AvailableDiskInodes-d.inodes
+	return d, d.memory <= c.AvailableMemoryBytes &&
+		(c.Disk == nil || d.disk <= c.Disk.AvailableBytes && d.inodes <= c.Disk.AvailableInodes)
 }
 
 func (a *Agent) enqueueLocked(start *sandboxStartup, job *asyncCreate) {
@@ -288,8 +324,14 @@ func (a *Agent) runAsync(ctx context.Context, job *asyncCreate, start *sandboxSt
 		code = "node_capacity"
 	case a.directPeer != nil && !a.queuedPortsAllowedLocked(i):
 		code = "instance_cancelled"
-	case a.egressIntegrityFencedLocked(i.ID) || !a.claimQueuedLocked(job, &q):
+	case a.egressIntegrityFencedLocked(i.ID):
 		code = "execution_failed"
+	default:
+		if claimErr := a.claimQueuedLocked(job, i, &q); claimErr == errStartupExpired {
+			code = "expired"
+		} else if claimErr != nil {
+			code = "execution_failed"
+		}
 	}
 	if code != "" {
 		if err != nil || phase != "queued" || a.cancelQueuedLocked(i, code, 0).Pending {
@@ -302,6 +344,7 @@ func (a *Agent) runAsync(ctx context.Context, job *asyncCreate, start *sandboxSt
 	}
 	started = true
 	start.job = nil
+	a.starts.beginStarting(job.startupDemand)
 	a.releaseQueuedLocked(job.startupDemand)
 	// Close or a port revocation may have crossed the unlocked COMMIT.
 	// Settle the committed start without authorizing native work.
@@ -316,7 +359,7 @@ func (a *Agent) runAsync(ctx context.Context, job *asyncCreate, start *sandboxSt
 	i.State = "starting"
 	out := a.runAdmitted(ctx, q, i, job.snapshot, admittedOperation{
 		storage: job.storage, imported: job.imported, credentials: job.credentials,
-		related: job.snapshot.ID, accepted: pending(),
+		related: job.snapshot.ID, accepted: pending(), demand: job.startupDemand,
 	})
 	// Only a committed cancellation permits rollback of uncertain effects.
 	// The durable cancellation reaper also owns this work across crashes.
@@ -365,10 +408,15 @@ func (a *Agent) queuedWriteLocked(id string, write func(*sql.Tx) error) error {
 	return err
 }
 
+var errStartupExpired = errors.New("queued startup expired")
+
 // Crossing this transaction is the only path from a queued binding to native
 // I/O. Recovery never makes this transition, even if a matching intent exists.
-func (a *Agent) claimQueuedLocked(job *asyncCreate, q *command) bool {
+func (a *Agent) claimQueuedLocked(job *asyncCreate, i core.Instance, q *command) error {
 	return a.queuedWriteLocked(job.id, func(tx *sql.Tx) error {
+		if a.instanceExpired(i) {
+			return errStartupExpired
+		}
 		var raw []byte
 		if err := tx.QueryRow("SELECT payload FROM intents WHERE key=?", job.key).Scan(&raw); err != nil {
 			return err
@@ -381,7 +429,7 @@ func (a *Agent) claimQueuedLocked(job *asyncCreate, q *command) bool {
 			return err
 		}
 		return tx.QueryRow("UPDATE bindings SET phase='starting' WHERE id=? AND phase='queued' RETURNING id", job.id).Scan(&id)
-	}) == nil
+	})
 }
 
 func (a *Agent) finishStartupLocked(id string) {
@@ -447,6 +495,15 @@ func (start *sandboxStartup) waitRemoval(ctx context.Context) response {
 	case <-ctx.Done():
 	}
 	return pending()
+}
+
+// DrainAsyncStarting is a drain-inventory-only state. Older agents' plain
+// "starting" does not prove a conditional cancellation is available.
+const DrainAsyncStarting = "async-starting"
+
+func (a *Agent) cancellableStartupLocked(id string) bool {
+	start := a.starts.byID[id]
+	return start != nil && start.cancel != nil && start.job == nil && a.active[id]
 }
 
 // CancelStartup is a drain-only conditional removal. It must never be

@@ -439,6 +439,49 @@ func TestQueuedVolumeReservationRejectsSyncCreate(t *testing.T) {
 	mustOK(t, h.agent.Remove(ctx, i.ID))
 }
 
+func TestAsyncOverflowUsesProjectedWaitingNotFreeCPU(t *testing.T) {
+	for _, mode := range []string{"queue", "reject"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			r, err := worker.NewNodeResourcesWithObservationSource(worker.NodeResourceConfig{
+				StateDir: filepath.Join(t.TempDir(), "pool"), MemoryPoolBytes: 1 << 30,
+				StartupOverflow: &worker.StartupOverflowConfig{Mode: mode, MaxQueued: 2, MaxWaitSeconds: 10},
+			}, overflowObservation{})
+			mustOK(t, err)
+			t.Cleanup(func() { r.Close() })
+			h := newHarnessPorts(t, r, 41153, 41157)
+			claim, err := r.Acquire(ctx, "busy", "/owned/home", 1000, 1<<20)
+			mustOK(t, err)
+			defer claim.Finish(false, false)
+			if mode == "queue" {
+				release, err := r.AcquireStartupSlot(ctx, 1000)
+				mustOK(t, err)
+				defer release()
+			}
+			for n := 0; n <= 2; n++ {
+				info, err := h.client.Info(ctx)
+				mustOK(t, err)
+				want := mode == "queue" && n < 2
+				v := info.Placement.Capacity.Values
+				if info.Heartbeat.Accepting != want || *v.Waiting != int64(n) || *v.AvailableCPUMilli != 0 {
+					t.Fatalf("depth=%d: accepting=%t waiting=%d available=%d", n, info.Heartbeat.Accepting, *v.Waiting, *v.AvailableCPUMilli)
+				}
+				q := h.request()
+				q.Async = true
+				_, err = h.agent.Create(ctx, q)
+				if !want {
+					if !NotAccepted(err) {
+						t.Fatalf("exhausted %s policy admitted the request: %v", mode, err)
+					}
+					break
+				}
+				mustOK(t, err)
+				defer func() { mustOK(t, h.agent.Remove(ctx, q.ID)) }()
+			}
+		})
+	}
+}
+
 func TestAsyncFullPlanningFIFORefusesBeforeAdmission(t *testing.T) {
 	h := asyncHarness(t, 41160, 41160)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
@@ -674,6 +717,113 @@ func TestQueuedJournalTransitionsReleaseAgentLock(t *testing.T) {
 	}
 }
 
+func TestAsyncExpiryBehindJournalWriter(t *testing.T) {
+	for _, afterCommit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("afterCommit=%t", afterCommit), func(t *testing.T) {
+			checkAsyncClaimExpiry(t, afterCommit)
+		})
+	}
+}
+
+func checkAsyncClaimExpiry(t *testing.T, afterCommit bool) {
+	t.Helper()
+	h := asyncHarness(t, 41118, 41118)
+	a := h.agent
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	release, err := h.resources.AcquireStartupSlot(ctx, 100000)
+	mustOK(t, err)
+	defer release()
+	q := createIntentRequest(h)
+	q.Async = true
+	i, err := a.Create(ctx, q)
+	mustOK(t, err)
+	writer, err := a.journal.db.Conn(ctx)
+	mustOK(t, err)
+	defer writer.Close()
+	waits := a.journal.db.Stats().WaitCount
+	release()
+	for a.journal.db.Stats().WaitCount == waits {
+		if ctx.Err() != nil {
+			t.Fatal("claim did not wait for SQLite")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if afterCommit {
+		// The claim commits on the writer, then blocks reacquiring mu.
+		// Cross the deadline after the transaction's own check succeeded.
+		a.mu.Lock()
+		err = writer.Close()
+		for err == nil {
+			var phase string
+			err = a.journal.reader().QueryRowContext(ctx, "SELECT phase FROM bindings WHERE id=?", i.ID).Scan(&phase)
+			if phase == "starting" {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		setWallTime(a, i.ExpiresAt)
+		a.mu.Unlock()
+		mustOK(t, err)
+	} else {
+		setWallTime(a, i.ExpiresAt)
+		mustOK(t, writer.Close())
+	}
+	waitIdlePhase(t, a, i.ID, "removed", time.Now().Add(time.Second))
+	result := lookupCreateResult(t, h.client, q, true, "accepted", "failed")
+	if result.Code != "expired" || len(h.engine.entered) != 0 {
+		t.Fatalf("expired claim: %+v, starts=%d", result, len(h.engine.entered))
+	}
+	info, err := a.Info(ctx)
+	mustOK(t, err)
+	if info.Heartbeat.ActiveInstances != 0 || *info.Placement.Capacity.Values.PendingMemoryBytes != 0 {
+		t.Fatal("expired claim retained its reservation")
+	}
+}
+
+func TestCreateResultWaitsForQueuedSettlement(t *testing.T) {
+	h := asyncHarness(t, 41119, 41119)
+	ctx := t.Context()
+	release, err := h.resources.AcquireStartupSlot(ctx, 100000)
+	mustOK(t, err)
+	defer release()
+	q := createIntentRequest(h)
+	q.Async = true
+	a := h.agent
+	i, err := a.Create(ctx, q)
+	mustOK(t, err)
+	// Hold the actual post-COMMIT cut until the lookup has had a chance
+	// to see the durable failure with the old in-memory reservations.
+	a.mu.Lock()
+	start := a.starts.byID[i.ID]
+	done := make(chan struct{})
+	a.journal.admittingIDs[i.ID] = done
+	tx, err := a.journal.db.Begin()
+	mustOK(t, err)
+	mustOK(t, settleQueued(tx, i, "expired"))
+	mustOK(t, tx.Commit())
+	a.mu.Unlock()
+	finish := sync.OnceFunc(func() {
+		a.mu.Lock()
+		delete(a.journal.admittingIDs, i.ID)
+		close(done)
+		a.dropQueuedLocked(start.job)
+		a.releaseAdmission(i.ID, "instance")
+		a.mu.Unlock()
+	})
+	defer finish()
+	short, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer cancel()
+	lookup := CreateResultRequest{ID: i.ID, OperationID: q.OperationID}
+	if got, err := a.CreateResult(short, lookup); err == nil || short.Err() != context.DeadlineExceeded {
+		t.Fatalf("lookup crossed an unsettled commit: %+v %v", got, err)
+	}
+	finish()
+	if got := lookupCreateResult(t, h.client, q, true, "accepted", "failed"); got.Code != "expired" {
+		t.Fatalf("settled failure: %+v", got)
+	}
+}
+
 func TestAsyncQueuedExpirationUnblocksTraffic(t *testing.T) {
 	h := asyncHarness(t, 41120, 41121, 8080)
 	release, err := h.resources.AcquireStartupSlot(t.Context(), 100000)
@@ -695,6 +845,34 @@ func TestAsyncQueuedExpirationUnblocksTraffic(t *testing.T) {
 	}
 	if len(h.engine.entered) != 0 {
 		t.Fatal("expired queue entry started")
+	}
+}
+
+func TestAsyncTerminalReplaySurvivesControllerWindow(t *testing.T) {
+	h := asyncHarness(t, 41122, 41122)
+	ctx := t.Context()
+	q := h.request()
+	q.Async, q.OperationID = true, "async-"+strings.Repeat("a", 64)
+	close(h.engine.release)
+	i, err := h.agent.Create(ctx, q)
+	mustOK(t, err)
+	_, err = h.agent.WaitReady(ctx, i.ID)
+	mustOK(t, err)
+	mustOK(t, h.agent.Remove(ctx, i.ID))
+	now := time.Now()
+	setWallTime(h.agent, now)
+	h.agent.pruneTerminalEntities()
+	setWallTime(h.agent, now.Add(10*time.Minute))
+	h.agent.pruneTerminalEntities()
+	if _, err := h.client.Create(ctx, q); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("retired operation admitted again during controller replay: %v", err)
+	}
+	setWallTime(h.agent, now.Add(16*time.Minute))
+	h.agent.pruneTerminalEntities()
+	var count int
+	mustOK(t, h.agent.journal.db.QueryRow("SELECT count(*) FROM operations WHERE sid=?", i.ID).Scan(&count))
+	if count != 0 {
+		t.Fatal("terminal operation not reclaimed after retention")
 	}
 }
 

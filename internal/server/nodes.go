@@ -280,7 +280,7 @@ func (s *Server) listDrainTargets(ctx context.Context, id string) ([]DrainSandbo
 	if startups != nil {
 		for n := range items {
 			item := &items[n]
-			if item.State == "queued" || item.State == "starting" {
+			if item.State == "queued" || item.State == nodeagent.DrainAsyncStarting {
 				startups[item.SandboxID] = true
 				item.Skip, item.Pausable = false, false
 			}

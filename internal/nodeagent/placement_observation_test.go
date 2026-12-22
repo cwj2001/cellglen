@@ -49,7 +49,10 @@ func TestAsyncQueuedPlacementAndPhysicalAdmission(t *testing.T) {
 			memory := int64(64 << 20)
 			switch limit {
 			case "cpu":
-				source.obs.CPUCount = 2
+				// Queue policy defers CPU until dispatch, but the projected
+				// planning FIFO must still refuse the third promise.
+				source.obs.CPUCount = 1
+				cfg.StartupOverflow.MaxQueued = 2
 			case "memory":
 				cfg.MemoryPoolBytes = 2 * memory
 			case "disk":
@@ -80,7 +83,10 @@ func TestAsyncQueuedPlacementAndPhysicalAdmission(t *testing.T) {
 				mustOK(t, err)
 				mustOK(t, ValidatePlacementInfo(info))
 				v := info.Placement.Capacity.Values
-				cpu := int64(source.obs.CPUCount)*1000 - n*1000
+				cpu := max(0, int64(source.obs.CPUCount)*1000-n*1000)
+				if limit == "cpu" && info.Heartbeat.Accepting != (n < 2) {
+					t.Fatalf("queue depth %d: accepting=%t", n, info.Heartbeat.Accepting)
+				}
 				ram := cfg.MemoryPoolBytes - n*memory
 				if hint == nil || hint.Waiting != n || hint.AvailableCPUMilli != cpu || hint.AvailableMemoryBytes != ram ||
 					*v.Waiting != n || *v.AvailableCPUMilli != cpu || *v.AvailableMemoryBytes != ram ||
@@ -105,11 +111,15 @@ func TestAsyncQueuedPlacementAndPhysicalAdmission(t *testing.T) {
 			second, err := submit()
 			mustOK(t, err)
 			check(2)
-			_, err = submit()
-			var refusal *Error
-			if !NotAccepted(err) || !errors.As(err, &refusal) || refusal.Code != "node_capacity" {
-				t.Fatalf("accepted beyond %s headroom: %v", limit, err)
+			refused := func() {
+				t.Helper()
+				_, err := submit()
+				var refusal *Error
+				if !NotAccepted(err) || !errors.As(err, &refusal) || refusal.Code != "node_capacity" {
+					t.Fatalf("accepted beyond %s headroom: %v", limit, err)
+				}
 			}
+			refused()
 			check(2)
 			mustOK(t, h.client.Remove(ctx, first))
 			check(1)
@@ -120,10 +130,33 @@ func TestAsyncQueuedPlacementAndPhysicalAdmission(t *testing.T) {
 			check(1)
 			h.agent.wg.Go(h.agent.drainAsync)
 			awaitAsyncStart(t, h)
-			hint = h.agent.placementHint()
-			if hint.Waiting != 0 || hint.AvailableMemoryBytes != cfg.MemoryPoolBytes || hint.ActiveStartupClaims != 1 {
-				t.Fatalf("handoff retained queued demand: %+v", hint)
+			// The engine is between the journal claim and its physical claim.
+			// The same headroom must remain visible on both sides of Acquire.
+			handoff := func() {
+				t.Helper()
+				hint = h.agent.placementHint()
+				info, err := h.client.Info(ctx)
+				mustOK(t, err)
+				v := info.Placement.Capacity.Values
+				d := v.Disk
+				if hint.Waiting != 0 || hint.AvailableMemoryBytes != cfg.MemoryPoolBytes-memory || hint.ActiveStartupClaims != 1 ||
+					*v.PendingMemoryBytes != memory || *v.CommittedMemoryBytes != memory || *v.AvailableMemoryBytes != cfg.MemoryPoolBytes-memory ||
+					*d.PendingBytes != 256<<20 || *d.CommittedBytes != 256<<20 || *d.AvailableBytes != cfg.Disk.PoolBytes-256<<20 ||
+					*d.PendingInodes != 32 || *d.CommittedInodes != 32 || *d.AvailableInodes != cfg.Disk.InodePool-32 {
+					t.Fatalf("handoff: hint=%+v pending RAM=%d disk=%d inodes=%d", hint, *v.PendingMemoryBytes, *d.PendingBytes, *d.PendingInodes)
+				}
+				if limit != "cpu" {
+					other, err := submit()
+					mustOK(t, err)
+					refused()
+					mustOK(t, h.client.Remove(ctx, other))
+				}
 			}
+			handoff()
+			claim, err := r.AcquireWithDisk(ctx, replacement, h.cfg.Worker.Home, 1000, 64<<20, 256<<20, 32)
+			mustOK(t, err)
+			handoff()
+			mustOK(t, claim.Finish(false, false))
 			close(h.engine.release)
 			waitIdlePhase(t, h.agent, replacement, "ready", time.Now().Add(3*time.Second))
 			mustOK(t, h.client.Remove(ctx, replacement))

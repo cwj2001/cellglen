@@ -85,8 +85,10 @@ type createOwner struct {
 type createEntry struct {
 	createOwner
 	claimToken  string
+	bindErr     error
 	replaying   bool
 	remote      bool
+	terminal    bool // The owner settled this dispatch; retain its failure like a success.
 	key         string
 	fingerprint [sha256.Size]byte
 	done        chan struct{}
@@ -177,7 +179,7 @@ func (c *idempotencyStore) join(ctx context.Context, key string, fingerprint [sh
 }
 
 func (e *createEntry) completed() bool {
-	return e.status == http.StatusCreated || e.status == http.StatusAccepted
+	return e.terminal || e.status == http.StatusCreated || e.status == http.StatusAccepted
 }
 
 func (e *createEntry) capture(r *http.Request, next http.HandlerFunc) {
@@ -241,7 +243,12 @@ func (d *executionRouter) boundCreateNode(e *createEntry) (*executionNode, func(
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	n := d.byID[e.ownerNodeID]
-	if n == nil || n.info.Owner.Incarnation != e.ownerIncarnation || d.closed {
+	if n == nil || d.closed {
+		return nil, nil, nodeagent.ErrNotFound
+	}
+	if birth := n.info.Owner.Incarnation; birth != e.ownerIncarnation {
+		// A missing or incomplete observation isn't evidence of replacement.
+		e.terminal = n.capabilityObserved && birth != "" && n.info.Owner.NodeID == e.ownerNodeID && n.info.Heartbeat.Incarnation == birth
 		return nil, nil, nodeagent.ErrNotFound
 	}
 	complete, err := d.trackSelection(n)
@@ -252,9 +259,17 @@ func (d *executionRouter) boundCreateNode(e *createEntry) (*executionNode, func(
 // that the original, ambiguous dispatch never executed.
 func (e *createEntry) recordRefusal(err error) {
 	var refusal *nodeagent.Error
-	if !e.replaying && nodeagent.NotAccepted(err) && errors.As(err, &refusal) &&
-		(!e.remote || refusal.AuthenticatedDisposition()) && !errors.Is(err, context.Canceled) &&
-		!errors.Is(err, context.DeadlineExceeded) && refusal.Code != "operation_conflict" {
+	if !errors.As(err, &refusal) || refusal.Pending || !refusal.CleanupComplete() ||
+		e.remote && !refusal.AuthenticatedDisposition() || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
+	// A journaled startup can fail before the native creator is called.
+	// A placement refusal, in contrast, only describes this attempt.
+	if refusal.NativeStarted() || refusal.Code == "execution_failed" || refusal.Code == "storage_busy" ||
+		refusal.Code == "instance_cancelled" || refusal.Code == "expired" || refusal.Code == "not_found" ||
+		!e.replaying && refusal.Code == "operation_conflict" {
+		e.terminal = true
+	} else if !e.replaying {
 		e.createOwner = createOwner{}
 	}
 }
@@ -265,6 +280,10 @@ func (e *createEntry) recordRefusal(err error) {
 func (s *sandboxGateway) createRequestFor(r *http.Request, node *executionNode, templateID string, seconds int) (nodeagent.CreateRequest, error) {
 	e := keyedEntry(r.Context())
 	async := asyncRequested(r)
+	if e != nil {
+		// A new flight (including PostgreSQL takeover) only inherits identity.
+		e.remote = node.config.Address != ""
+	}
 	if e != nil && e.replaying {
 		if e.ownerNodeID != node.config.ID || e.ownerIncarnation != node.info.Owner.Incarnation {
 			return nodeagent.CreateRequest{}, nodeagent.ErrNotFound
@@ -285,10 +304,14 @@ func (s *sandboxGateway) createRequestFor(r *http.Request, node *executionNode, 
 	if err != nil || e == nil {
 		return q, err
 	}
-	e.remote = node.config.Address != ""
 	e.createOwner = createOwner{node.config.ID, node.info.Owner.Incarnation, q.ID, q.OperationID}
 	if s.idempotency.pg != nil {
-		err = s.idempotency.bindPostgres(r.Context(), e)
+		if err = s.idempotency.bindPostgres(r.Context(), e); err != nil {
+			// No command was dispatched. Finalization may delete only our own
+			// claim, even if the UPDATE succeeded but its reply was lost.
+			e.createOwner = createOwner{}
+			e.bindErr = err
+		}
 	}
 	return q, err
 }

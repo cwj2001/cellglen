@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -85,38 +84,40 @@ func (s *sandboxGateway) meterCreate(i *core.Instance, async bool) {
 	if err != nil || node.info.Owner != i.Owner {
 		return
 	}
-	waiter, ok := node.service.(interface {
-		WaitReady(context.Context, string) (core.Instance, error)
-	})
-	if !ok {
-		return
-	}
-	// A remote agent has its own event destination. Observe its authoritative
-	// readiness, independent of HTTP disconnects or a subsequent connect.
-	owner, expires := i.Owner, i.ExpiresAt
+	// Instance is a non-parking owner read. Metering must not reserve one
+	// of the bounded WaitReady slots needed by connect and guest traffic.
+	// The guest lease starts afresh at ready, not at submission.
+	owner := i.Owner
 	s.meterMu.Lock()
 	defer s.meterMu.Unlock()
 	if s.wakeBaseCtx.Err() != nil {
 		return
 	}
+	ctx, cancel := context.WithTimeout(s.wakeBaseCtx, time.Duration(s.cfg.Worker.OperationTimeoutSeconds)*time.Second)
 	s.metering.Go(func() {
-		ctx, cancel := context.WithDeadline(s.wakeBaseCtx, expires)
 		defer cancel()
+		delay := 25 * time.Millisecond
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
 		for {
-			ready, err := waiter.WaitReady(ctx, event.SandboxID)
-			if err == nil && ready.ID == event.SandboxID && ready.Owner == owner && ready.State == "running" {
-				s.eventSink.Emit(event)
-				return
-			}
-			// The node bounds individual waits more tightly than long boots.
-			var refusal *nodeagent.Error
-			if !errors.As(err, &refusal) || refusal.Code != "startup_wait_unavailable" {
-				return
-			}
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(time.Second):
+			case <-timer.C:
+			}
+			current, err := node.service.Instance(ctx, event.SandboxID)
+			if err != nil || current.ID != event.SandboxID || current.Owner != owner {
+				return
+			}
+			switch current.State {
+			case "running":
+				s.eventSink.Emit(event)
+				return
+			case "queued", "starting":
+				delay = min(2*delay, 250*time.Millisecond)
+				timer.Reset(delay)
+			default:
+				return
 			}
 		}
 	})

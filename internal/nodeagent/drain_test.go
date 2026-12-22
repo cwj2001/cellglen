@@ -57,8 +57,12 @@ func TestDrainCancelOnlyWhileStartupStillOwnsBinding(t *testing.T) {
 			mustOK(t, h.client.ApplyPolicy(ctx, NodePolicy{Version: 2, Draining: true, MaxInstances: 2, MaxSnapshots: 2}))
 			inventory, err := h.client.Instances(ctx, CatalogRequest{Drain: true})
 			mustOK(t, err)
-			if len(inventory.Items) != 1 || inventory.Items[0].State == "running" {
-				t.Fatal("expected an in-flight startup at drain planning")
+			want := "queued"
+			if phase != "queued" {
+				want = DrainAsyncStarting
+			}
+			if len(inventory.Items) != 1 || inventory.Items[0].State != want {
+				t.Fatalf("expected a cancellable %s at drain planning: %+v", want, inventory.Items)
 			}
 			if err := h.client.CancelStartup(WithDrainPolicyVersion(ctx, 1), i.ID); !NotAccepted(err) {
 				t.Fatalf("stale drain cancelled work: %v", err)

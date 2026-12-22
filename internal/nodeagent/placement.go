@@ -87,7 +87,7 @@ func (a *Agent) observePlacement(ctx context.Context) (*placementSnapshot, worke
 // Pending is a subset of committed in the placement protocol. The worker's
 // observation is an owned copy; never change its physical reservation ledger.
 func (q queuedResources) project(obs *worker.PlacementCapacityObservation) {
-	if q.queued == 0 {
+	if q.queued == 0 && q.startingMemoryBytes == 0 {
 		return
 	}
 	c := &obs.Capacity
@@ -98,10 +98,15 @@ func (q queuedResources) project(obs *worker.PlacementCapacityObservation) {
 		*pending += min(demand, math.MaxInt64-*pending)
 		*committed += min(demand, math.MaxInt64-*committed)
 	}
-	charge(&c.AvailableMemoryBytes, &c.PendingMemoryBytes, &c.CommittedMemoryBytes, q.queuedMemoryBytes)
+	// Queued work cannot have a worker claim yet. Only the starting bucket
+	// overlaps physical pending bytes/inodes, including during ledger I/O.
+	charge(&c.AvailableMemoryBytes, &c.PendingMemoryBytes, &c.CommittedMemoryBytes,
+		q.queuedMemoryBytes+remainingNonNegative(q.startingMemoryBytes, c.PendingMemoryBytes))
 	if d := c.Disk; d != nil {
-		charge(&d.AvailableBytes, &d.PendingBytes, &d.CommittedBytes, q.queuedDiskBytes)
-		charge(&d.AvailableInodes, &d.PendingInodes, &d.CommittedInodes, q.queuedInodes)
+		charge(&d.AvailableBytes, &d.PendingBytes, &d.CommittedBytes,
+			q.queuedDiskBytes+remainingNonNegative(q.startingDiskBytes, d.PendingBytes))
+		charge(&d.AvailableInodes, &d.PendingInodes, &d.CommittedInodes,
+			q.queuedInodes+remainingNonNegative(q.startingInodes, d.PendingInodes))
 	}
 }
 
@@ -538,7 +543,7 @@ func (a *Agent) routineInfo(ctx context.Context) response {
 		cpuDemand := a.resources.StartupCPUDemand(vcpus)
 		cpuAccepting := cpuDemand <= c.AvailableCPUMilli
 		if overflow.Mode == "queue" {
-			cpuAccepting = cpuDemand <= c.CapacityCPUMilli-snapshot.queue.queuedCPUMilli && c.Waiting < overflow.MaxQueued
+			cpuAccepting = cpuDemand <= c.CapacityCPUMilli && c.Waiting < overflow.MaxQueued
 		}
 		diskAccepting := true
 		if c.Disk != nil {

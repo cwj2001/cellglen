@@ -19,6 +19,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 type keyedCreateNode struct {
@@ -299,6 +300,121 @@ func TestKeyedCreatePostgresLostReply(t *testing.T) {
 				t.Fatal("retry did not replay only the original owner's result")
 			}
 		})
+	}
+}
+
+type failingKeyedNode struct {
+	nodeagent.Service
+	failure error
+	calls   int
+}
+
+func (n *failingKeyedNode) Create(ctx context.Context, req nodeagent.CreateRequest) (core.Instance, error) {
+	n.calls++
+	if n.failure != nil {
+		return core.Instance{}, n.failure
+	}
+	return n.Service.Create(ctx, req)
+}
+
+func TestKeyedTerminalFailureRetention(t *testing.T) {
+	s, service := keyedCreateServer(t)
+	now := time.Now()
+	s.idempotency.now = func() time.Time { return now }
+	s.idempotency.maxEntries = 2
+	node := s.router.nodes()[0]
+	failed := &failingKeyedNode{Service: service, failure: &nodeagent.Error{Code: "execution_failed", Started: true, Cleaned: true}}
+	node.service = failed
+	post := func(key, body string, status int) {
+		t.Helper()
+		if w := keyedCreate(t.Context(), s, "/sandboxes", key, body); w.Code != status {
+			t.Fatalf("%s: got %d, want %d: %s", key, w.Code, status, w.Body)
+		}
+	}
+	post("first", `{}`, 502)
+	post("second", `{}`, 502)
+	now = now.Add(9 * time.Minute)
+	post("first", `{}`, 502)
+	post("first", `{ }`, 409)
+	if failed.calls != 2 {
+		t.Fatal("terminal replay dispatched a new operation")
+	}
+	post("third", `{}`, 502) // Only completed flights can make room.
+	failed.failure = nil
+	post("first", `{}`, 201)
+	post("third", `{}`, 502)
+	now = now.Add(10 * time.Minute)
+	post("third", `{ }`, 201)
+}
+
+func TestKeyedAmbiguityRequiresAuthoritativeSettlement(t *testing.T) {
+	s, service := keyedCreateServer(t)
+	node := s.router.nodes()[0]
+	node.config.Address = "https://node.example"
+	failed := &failingKeyedNode{Service: service, failure: io.ErrUnexpectedEOF}
+	node.service = failed
+	s.idempotency.maxEntries = 1
+	now := time.Now()
+	s.idempotency.now = func() time.Time { return now }
+	post := func(key string) int { return keyedCreate(t.Context(), s, "/sandboxes", key, `{}`).Code }
+	for _, err := range []error{io.ErrUnexpectedEOF, &nodeagent.Error{Code: "execution_failed", Started: true, Cleaned: true}, &nodeagent.Error{Code: "execution_failed", Pending: true, Cleaned: true}} {
+		failed.failure = err
+		if post("bound") != 502 {
+			t.Fatal("unexpected uncertain dispatch status")
+		}
+		now = now.Add(time.Hour)
+		if post("other") != 503 {
+			t.Fatal("unverified disposition released the bound key")
+		}
+	}
+	if failed.calls != 3 {
+		t.Fatalf("expected three attempts at the same owner, got %d", failed.calls)
+	}
+	node.info.Owner.Incarnation, node.info.Heartbeat.Incarnation = "new-birth", "new-birth"
+	node.info.RouteTag = core.ExecutionRouteTag(node.config.ID, "new-birth", s.router.cluster)
+	if post("bound") != 503 || failed.calls != 3 {
+		t.Fatal("retry dispatched on a replacement incarnation")
+	}
+	now = now.Add(10 * time.Minute)
+	failed.failure = nil
+	if post("other") != 201 {
+		t.Fatal("confirmed incarnation replacement pinned the key forever")
+	}
+}
+
+func TestKeyedPostgresTerminalFailureRetention(t *testing.T) {
+	var calls atomic.Int32
+	f := newControllerHTTPFixtureWithEngine(t, func(_ int, next http.Handler) http.Handler {
+		return interceptObserverOperation(next, "create", func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			next.ServeHTTP(w, r)
+		})
+	}, 1, 2, nil, nil, func(e *controllerStateEngine, _ *worker.NodeResources) worker.Engine {
+		return &settledIntentFailureEngine{controllerStateEngine: e}
+	})
+	post := func(key, body string, status int) {
+		t.Helper()
+		if w := submitAsync(f, "/sandboxes", "", key, body); w.Code != status {
+			t.Fatalf("%s: %d, want %d: %s", key, w.Code, status, w.Body)
+		}
+	}
+	const body = `{"envVars":{"PRIVATE":"retained"}}`
+	post("first", body, 502)
+	post("first", body, 502)
+	post("first", `{}`, 409)
+	db := f.app.idempotency.pg
+	var retained bool
+	if err := db.QueryRow(`SELECT state='completed' AND expires_at > now() AND owner_node_id<>'' AND operation_id<>''
+		FROM cellglen_create_idempotency WHERE key='first'`).Scan(&retained); err != nil || !retained || calls.Load() != 1 {
+		t.Fatalf("terminal owner replay: retained=%t calls=%d err=%v", retained, calls.Load(), err)
+	}
+	if _, err := db.Exec(`UPDATE cellglen_create_idempotency SET expires_at=now() WHERE key='first'`); err != nil {
+		t.Fatal(err)
+	}
+	post("second", body, 502)
+	var count int
+	if err := db.QueryRow(`SELECT count(*) FROM cellglen_create_idempotency WHERE key='first'`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("failed creates did not reap expired rows: %d %v", count, err)
 	}
 }
 

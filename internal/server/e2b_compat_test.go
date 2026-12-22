@@ -410,6 +410,81 @@ func doE2BReq(t *testing.T, srv *httptest.Server, apiKey, method, path, body str
 	return resp, data
 }
 
+type lostRestoreReply struct {
+	nodeagent.Service
+	first nodeagent.CreateRequest
+	calls int
+}
+
+func (n *lostRestoreReply) RestoreSandbox(ctx context.Context, snapshotID string, q nodeagent.CreateRequest) (core.Instance, error) {
+	n.calls++
+	i, err := n.Service.RestoreSandbox(ctx, snapshotID, q)
+	if n.calls == 1 && err == nil {
+		n.first = q
+		return core.Instance{}, io.ErrUnexpectedEOF
+	}
+	return i, err
+}
+
+func TestKeyedSnapshotValidationAndOwnerReplay(t *testing.T) {
+	for _, state := range []string{"full", "draining"} {
+		t.Run(state, func(t *testing.T) {
+			f, _, boot := asyncHTTPFixture(t, "node-a", 2, 0, false, false)
+			boot()
+			node := f.app.router.nodes()[0]
+			source := requireKeyedCreate(t, submitAsync(f, "/sandboxes", "", "", `{}`))
+			snapshot, err := node.service.Capture(t.Context(), source, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			lost := &lostRestoreReply{Service: node.service}
+			node.service = lost
+			post := func(body string) *httptest.ResponseRecorder {
+				return submitAsync(f, "/sandboxes", "", "restore", body)
+			}
+			prefix := `{"templateID":"` + snapshot.ID + `"`
+			invalid := prefix + `,"network":{"rules":{"api.example.com":[{"transform":{"headers":{"Authorization":"${e2b.secrets.missing}"}}}]}}}`
+			if w := post(invalid); w.Code != 400 || !strings.Contains(w.Body.String(), "secret") || lost.calls != 0 {
+				t.Fatalf("invalid restore: %d %s, calls=%d", w.Code, w.Body, lost.calls)
+			}
+			body := prefix + `}`
+			if w := post(body); w.Code != 502 || lost.first.ID == "" {
+				t.Fatalf("invalid request retained a binding or dispatch failed: %d %s", w.Code, w.Body)
+			}
+			f.app.router.mu.Lock()
+			node.draining = state == "draining"
+			node.heartbeat.Accepting = state != "full"
+			node.heartbeat.ActiveInstances = node.config.MaxInstances
+			f.app.router.updateEligible(node)
+			f.app.router.mu.Unlock()
+			if id := requireKeyedCreate(t, post(body)); id != lost.first.ID || lost.calls != 2 || node.outstanding != 0 {
+				t.Fatalf("restore replay changed identity or leaked a selection: id=%s calls=%d outstanding=%d", id, lost.calls, node.outstanding)
+			}
+		})
+	}
+}
+
+func TestKeyedSnapshotBindFailureReportsStoreError(t *testing.T) {
+	f := newControllerHTTPFixtureWithCapacity(t, nil, 1, 2)
+	id := f.create(201)["sandboxID"].(string)
+	snapshot, err := f.app.router.nodes()[0].service.Capture(t.Context(), id, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := f.app.idempotency.pg
+	if _, err := db.Exec(`ALTER TABLE cellglen_create_idempotency ADD CHECK (owner_node_id='')`); err != nil {
+		t.Fatal(err)
+	}
+	guard := newTestAIMDWriteGuard(t, AIMDWriteGuardConfig{TargetRTT: time.Hour})
+	r := httptest.NewRequestWithContext(t.Context(), "POST", "/sandboxes", strings.NewReader(`{"templateID":"`+snapshot.ID+`"}`))
+	r.Header.Set("Idempotency-Key", "bind-error")
+	w := httptest.NewRecorder()
+	f.app.managementInput(guard.WrapWriteHandler(f.app.withCreateIdempotency(f.app.create)))(w, r)
+	if w.Code != 503 || guard.Snapshot().Decreases != 1 {
+		t.Fatalf("bind failure hidden from write guard: %d %s %+v", w.Code, w.Body, guard.Snapshot())
+	}
+}
+
 func TestCreateRejectsHTTPPortsMetadata(t *testing.T) {
 	srv, _, key := newE2BCompatServer(t)
 	resp, body := doE2BReq(t, srv, key, "POST", "/v2/sandboxes", `{"metadata":{"cellglen.httpPorts":"[8080]"}}`)

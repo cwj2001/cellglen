@@ -213,6 +213,14 @@ func (a *Agent) observeOperation(op observability.Operation, start time.Time, ou
 // The checkpoint command owns the entire import and its nested restore.
 type checkpointRestoreMetricKey struct{}
 
+type forkEventSinkKey struct{}
+
+// WithForkEventSink identifies the gateway that will publish the surviving
+// children of a fork. It is process-local and never part of the wire intent.
+func WithForkEventSink(ctx context.Context, sink *observability.AsyncEventSink) context.Context {
+	return context.WithValue(ctx, forkEventSinkKey{}, sink)
+}
+
 func (a *Agent) execute(ctx context.Context, q command) (out response) {
 	// Expiry work starts its timer only after rechecking the deadline.
 	if !q.expiry {
@@ -381,6 +389,12 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	switch q.Operation {
 	case "createResult":
 		lookup := *q.CreateResult
+		// A queued settlement commits off-lock. Wait for both its journal
+		// outcome and the corresponding release of active/port reservations.
+		if code := a.waitAdmissionLocked(ctx, command{ID: lookup.ID}); code != "" {
+			a.mu.Unlock()
+			return refused(code)
+		}
 		lookup.Expected = lookup.Expected.withRollout(nil)
 		out := a.createResultLocked(lookup)
 		a.mu.Unlock()
@@ -400,6 +414,14 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		return response{Reconcile: &report}
 	case "instance", "snapshot", "instances", "snapshots":
 		out := a.readLocked(ctx, q)
+		if q.Operation == "instances" && q.Catalog != nil && q.Catalog.Drain {
+			for n := range out.Instances {
+				i := &out.Instances[n]
+				if i.State == "starting" && a.cancellableStartupLocked(i.ID) {
+					i.State = DrainAsyncStarting
+				}
+			}
+		}
 		a.mu.Unlock()
 		if ctx.Err() != nil {
 			return refused("request_cancelled")
@@ -877,6 +899,8 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 				return refused("node_capacity")
 			}
 			demand.hasSlot = releaseStartupSlot != nil
+		} else {
+			demand = a.startupDemand(tpl)
 		}
 		if len(req.Volumes) > 0 && (volumeMgr != a.volumeMgr || a.starts.volumesReserved(req.Volumes)) {
 			a.mu.Unlock()
@@ -1021,12 +1045,9 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			a.mu.Unlock()
 			return out
 		}
-		if startupOnly {
-			start := a.starts.byID[i.ID]
-			if phase != "starting" || start == nil || start.cancel == nil || start.job != nil || !a.active[i.ID] {
-				a.mu.Unlock()
-				return refused("operation_conflict")
-			}
+		if startupOnly && (phase != "starting" || !a.cancellableStartupLocked(i.ID)) {
+			a.mu.Unlock()
+			return refused("operation_conflict")
 		}
 		if q.Operation == "remove" && a.ambiguousAdmissions[i.ID] && !a.active[i.ID] {
 			out := a.cancelNoEffect(i.ID, "instance", q.Key, dg, false)
@@ -1359,6 +1380,8 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			a.mu.Unlock()
 			return response{Instance: accepted.Instance}
 		}
+		a.starts.beginStarting(demand)
+		a.publishPlacementGateLocked()
 	}
 	removing := q.Operation == "remove" || q.Operation == "removeSnapshot"
 	if removing {
@@ -1370,11 +1393,12 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	a.mu.Unlock()
 	return a.runAdmitted(ctx, q, i, s, admittedOperation{
 		storage: storage, imported: imported, importedPhase: importedPhase, credentials: validatedDynamicCreds,
-		related: related, phase: phase, accepted: accepted,
+		related: related, phase: phase, accepted: accepted, demand: demand,
 	})
 }
 
 type admittedOperation struct {
+	demand         startupDemand
 	storage        core.Storage
 	imported       *checkpointImport
 	importedPhase  string
@@ -1406,6 +1430,10 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	var attached, dispatched bool
 	switch q.Operation {
 	case "create", "restore":
+		if q.Create.Async && a.instanceExpired(i) {
+			err = errStartupExpired
+			break
+		}
 		if len(validatedDynamicCreds) > 0 {
 			if _, sessErr := a.setSandboxBrokerSession(i.ID, i.Egress.CredentialRoutes, validatedDynamicCreds); sessErr != nil {
 				err = sessErr
@@ -1431,9 +1459,15 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 			}
 		}
 		run = a.withPublishedTCPRanges(run)
-		if q.Create.Async && run.Err() != nil {
-			err = run.Err()
-			break
+		if q.Create.Async {
+			if a.instanceExpired(i) {
+				err = errStartupExpired
+				break
+			}
+			if run.Err() != nil {
+				err = run.Err()
+				break
+			}
 		}
 		if q.Operation == "create" {
 			dispatched = true
@@ -1516,6 +1550,11 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 			err = a.resources.ConfirmCacheAbsent("snapshot:"+s.ID, a.entityHome(s.ID))
 		}
 	}
+	if starting {
+		// The engine has returned (or staging failed before dispatch).
+		// Retained residents now belong solely to the worker ledger.
+		a.endStarting(op.demand)
+	}
 	if q.Operation == "capture" && err == nil && (ref == "" || (captureRuntimeRequired && captureEvidence == nil)) {
 		err = errors.New("capture completion/runtime evidence unavailable")
 	}
@@ -1545,6 +1584,9 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	if starting && err != nil && (q.Create.Async || len(q.Create.Volumes) != 0 || imported != nil && a.cfg.EnableRangeUFFDRestore) {
 		if !dispatched {
 			out = refused("execution_failed")
+			if err == errStartupExpired {
+				out.Code = "expired"
+			}
 		}
 		if attached && (out.CleanupConfirmed || !out.NativeStarted) {
 			if a.releaseSandboxVolumes(run, i.ID, false, !out.NativeStarted) != nil {
@@ -1775,7 +1817,9 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	}
 	ready := starting && finalErr == nil && err == nil && phase == "ready"
 	if ready {
-		a.emitSandboxEvent(observability.EventSandboxCreated, i)
+		if q.Operation != "restore" || ctx.Value(forkEventSinkKey{}) != a.EventSink() {
+			a.emitSandboxEvent(observability.EventSandboxCreated, i)
+		}
 		a.configureBalloon(run, i)
 	}
 	a.mu.Lock()
