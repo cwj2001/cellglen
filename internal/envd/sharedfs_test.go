@@ -6,9 +6,11 @@
 package envd
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -35,13 +37,13 @@ type fuseKernel struct {
 	response []byte
 }
 
-func newFuseKernel(t *testing.T, ro bool) *fuseKernel {
+func newTestSharedFuse(t *testing.T, ro bool, limit int) (*sharedFuse, *sharedfs.Server, string) {
 	t.Helper()
 	root := t.TempDir()
 	if err := os.WriteFile(root+"/seed", []byte("ok"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	manager, err := sharedfs.NewManager(sharedfs.Config{Enabled: true, Exports: []sharedfs.ExportConfig{{Name: "data", HostPath: root, MaxBytes: 8, MaxInodes: 4, ReadOnly: ro}}})
+	manager, err := sharedfs.NewManager(sharedfs.Config{Enabled: true, Exports: []sharedfs.ExportConfig{{Name: "data", HostPath: root, MaxBytes: 8, MaxInodes: 4, MaxOpenFiles: limit, ReadOnly: ro}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,8 +59,15 @@ func newFuseKernel(t *testing.T, ro bool) *fuseKernel {
 	if err != nil || effective != ro {
 		t.Fatalf("Hello: ro=%v err=%v", effective, err)
 	}
+	t.Cleanup(func() { client.Close() })
+	return newSharedFuse(client, effective), s, root
+}
+
+func newFuseKernel(t *testing.T, ro bool) *fuseKernel {
+	t.Helper()
+	fs, s, root := newTestSharedFuse(t, ro, 0)
+	client := fs.client
 	kernel, dev := net.Pipe()
-	fs := newSharedFuse(client, effective)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -134,6 +143,136 @@ func createBody(name string) []byte {
 	binary.NativeEndian.PutUint32(in, unix.O_CREAT|unix.O_EXCL|unix.O_RDWR|0x8000)
 	binary.NativeEndian.PutUint32(in[4:], unix.S_IFREG|06755)
 	return append(in, name+"\x00"...)
+}
+
+func TestSharedFSFUSEOpenFlags(t *testing.T) {
+	k := newFuseKernel(t, false)
+	k.init()
+	node := fuseABI.Uint64(k.call(fuseLookup, fuseRoot, []byte("seed\x00"), 0))
+	const hints = unix.O_NOATIME | unix.O_DIRECT | unix.O_NONBLOCK | unix.O_LARGEFILE | unix.O_CLOEXEC | unix.O_NOFOLLOW
+	for _, flags := range []uint32{unix.O_NOATIME, unix.O_DIRECT, 0x8000, 0x20000, hints | unix.O_SYNC, hints | unix.O_DSYNC} {
+		in := make([]byte, 8)
+		fuseABI.PutUint32(in, flags)
+		h := fuseABI.Uint64(k.call(fuseOpen, node, in, 0))
+		if data := k.call(fuseRead, node, fuseIO(h, 0, 2), 0); string(data) != "ok" {
+			t.Fatalf("flags %#x: read %q", flags, data)
+		}
+		k.call(fuseRelease, node, fuseFH(h, 24), 0)
+	}
+	for _, flags := range []uint32{unix.O_PATH, unix.O_ACCMODE, 1 << 31} {
+		in := make([]byte, 8)
+		fuseABI.PutUint32(in, flags)
+		k.call(fuseOpen, node, in, unix.EINVAL)
+	}
+	create := createBody("file")
+	fuseABI.PutUint32(create, unix.O_PATH|unix.O_CREAT)
+	k.call(fuseCreate, fuseRoot, create, unix.EINVAL)
+	fuseABI.PutUint32(create, hints|unix.O_CREAT|unix.O_EXCL|unix.O_APPEND|unix.O_RDWR)
+	out := k.call(fuseCreate, fuseRoot, create, 0)
+	id, h := fuseABI.Uint64(out), fuseABI.Uint64(out[128:])
+	for _, ch := range []byte("ab") {
+		k.call(fuseWrite, id, append(fuseIO(h, 0, 1), ch), 0)
+	}
+	if data := k.call(fuseRead, id, fuseIO(h, 0, 2), 0); string(data) != "ab" {
+		t.Fatalf("append was not preserved: %q", data)
+	}
+	k.call(fuseRelease, id, fuseFH(h, 24), 0)
+	k.call(fuseCreate, fuseRoot, create, unix.EEXIST)
+}
+
+func TestSharedFSFUSEStaleInodeBeforeMutation(t *testing.T) {
+	k := newFuseKernel(t, false)
+	k.init()
+	id := fuseABI.Uint64(k.call(fuseLookup, fuseRoot, []byte("seed\x00"), 0))
+	host, guest := net.Pipe()
+	go k.server.ServeConn(host)
+	other := sharedfs.NewClient(guest)
+	defer other.Close()
+	if _, err := other.Hello("data"); err != nil {
+		t.Fatal(err)
+	}
+	h, _, err := other.Create("new", sharedfs.OpenFlagRdWr, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = other.Write(h, 0, []byte("safe")); err != nil {
+		t.Fatal(err)
+	}
+	if err = other.Rename("new", "seed", 0); err != nil {
+		t.Fatal(err)
+	}
+	open := make([]byte, 8)
+	fuseABI.PutUint32(open, unix.O_WRONLY|unix.O_TRUNC)
+	k.call(fuseOpen, id, open, unix.ESTALE)
+	set := make([]byte, 88)
+	fuseABI.PutUint32(set, sharedfs.SetMode|sharedfs.SetSize|sharedfs.SetMtime)
+	k.call(fuseSetattr, id, set, unix.ESTALE)
+	if data, err := other.Read(h, 0, 4); err != nil || string(data) != "safe" {
+		t.Fatalf("stale mutation touched replacement: %q, %v", data, err)
+	}
+	fresh := fuseABI.Uint64(k.call(fuseLookup, fuseRoot, []byte("seed\x00"), 0))
+	if fresh == id {
+		t.Fatal("replacement retained stale node identity")
+	}
+	k.call(fuseOpen, fresh, open, 0)
+	if data, err := other.Read(h, 0, 4); err != nil || len(data) != 0 {
+		t.Fatalf("verified truncate: %q, %v", data, err)
+	}
+}
+
+// The kernel discarded the request after dispatch. It will send neither a
+// FORGET nor a RELEASE for the successful reply it never consumed.
+type interruptedFuseDevice struct {
+	*bytes.Reader
+	status int32
+}
+
+func (d *interruptedFuseDevice) Write(p []byte) (int, error) {
+	d.status = int32(fuseABI.Uint32(p[4:]))
+	return 0, &os.PathError{Op: "write", Path: "/dev/fuse", Err: unix.ENOENT}
+}
+
+func TestSharedFSFUSEInterruptedReplies(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		op   uint32
+		body []byte
+	}{
+		{"lookup", fuseLookup, []byte("seed\x00")},
+		{"open", fuseOpen, make([]byte, 8)},
+		{"opendir", fuseOpendir, make([]byte, 8)},
+		{"create", fuseCreate, createBody("file")},
+		{"mkdir", fuseMkdir, append(fuseFH(0755, 8), "sub\x00"...)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, _, _ := newTestSharedFuse(t, false, 1)
+			fs.initialized = true
+			a, err := fs.client.Lookup("seed")
+			if err != nil {
+				t.Fatal(err)
+			}
+			seed := fs.remember("seed", a.Ino)
+			in := make([]byte, fuseInHeader+len(tc.body))
+			fuseABI.PutUint32(in, uint32(len(in)))
+			fuseABI.PutUint32(in[4:], tc.op)
+			node := uint64(fuseRoot)
+			if tc.op == fuseOpen {
+				node = seed.id
+			}
+			fuseABI.PutUint64(in[16:], node)
+			copy(in[fuseInHeader:], tc.body)
+			dev := &interruptedFuseDevice{Reader: bytes.NewReader(in), status: -1}
+			if err := fs.serve(dev); err != io.EOF || dev.status != 0 {
+				t.Fatalf("interrupted successful reply: status=%d, loop error=%v", dev.status, err)
+			}
+			if len(fs.handles) != 0 || len(fs.nodes) != 2 || len(fs.paths) != 2 || seed.refs != 1 || seed.opens != 0 || fs.nodes[fuseRoot].opens != 0 {
+				t.Fatalf("interrupted reply leaked a reference or handle: nodes=%v handles=%v seed=%+v", fs.nodes, fs.handles, seed)
+			}
+			if _, err := fs.client.Open("seed", sharedfs.OpenFlagRdOnly); err != nil {
+				t.Fatalf("remote handle not released: %v", err)
+			}
+		})
+	}
 }
 
 func TestSharedFSFUSERoundTrip(t *testing.T) {
@@ -302,29 +441,6 @@ func TestSharedFSFUSEProtocolAndReadOnly(t *testing.T) {
 	k.call(1, 1, []byte("seed\x00"), unix.EIO)
 }
 
-func TestSharedFSRebindDoesNotAliasOldHandles(t *testing.T) {
-	k := newFuseKernel(t, false)
-	k.init()
-	node := fuseABI.Uint64(k.call(fuseLookup, fuseRoot, []byte("seed\x00"), 0))
-	old := fuseABI.Uint64(k.call(fuseOpen, node, make([]byte, 8), 0))
-
-	host, guest := net.Pipe()
-	go k.server.ServeConn(host)
-	client := sharedfs.NewClient(guest)
-	t.Cleanup(func() { _ = client.Close() })
-	if _, err := client.Hello("data"); err != nil {
-		t.Fatal(err)
-	}
-	if err := k.fuse.replaceClient(client); err != nil {
-		t.Fatal(err)
-	}
-	current := fuseABI.Uint64(k.call(fuseOpen, node, make([]byte, 8), 0))
-	if got := string(k.call(fuseRead, node, fuseIO(current, 0, 2), 0)); got != "ok" {
-		t.Fatalf("new stream read %q", got)
-	}
-	k.call(fuseRead, node, fuseIO(old, 0, 2), unix.EBADF)
-}
-
 func TestSharedFSBootstrapGuards(t *testing.T) {
 	s, handler, user := newTestServer(t)
 	post := func(method, token, name, body string, want int) {
@@ -357,19 +473,15 @@ func TestSharedFSBootstrapGuards(t *testing.T) {
 	}
 }
 
+// Use the real reconnect path but no device unmount for the pipe-backed kernel.
 type sharedMountProbe struct {
-	reconnected int
-	closed      int
-}
-
-func (m *sharedMountProbe) reconnect(context.Context) error {
-	m.reconnected++
-	return nil
+	*sharedFuseMount
+	closed int
 }
 
 func (m *sharedMountProbe) Close() error {
 	m.closed++
-	return nil
+	return m.client.Close()
 }
 
 func TestSharedFSHandlerRebindsOnlyOriginalGrants(t *testing.T) {
@@ -378,14 +490,27 @@ func TestSharedFSHandlerRebindsOnlyOriginalGrants(t *testing.T) {
 		c.IsNotFC, c.VsockPort = true, firecracker.DefaultEnvdVsockPort
 	})
 	initTestServer(t, handler, testTokenA, user, t.TempDir(), nil)
-	mount := &sharedMountProbe{}
+	k := newFuseKernel(t, true)
+	k.init()
+	node := fuseABI.Uint64(k.call(fuseLookup, fuseRoot, []byte("seed\x00"), 0))
+	old := fuseABI.Uint64(k.call(fuseOpen, node, make([]byte, 8), 0))
+	spec := firecracker.SharedDirMountSpec{Name: "data", GuestPath: "/mnt/data", ReadOnly: true}
+	dials := 0
+	mount := &sharedMountProbe{sharedFuseMount: &sharedFuseMount{
+		spec: spec, fs: k.fuse, client: k.fuse.client,
+		dial: func(context.Context) (net.Conn, error) {
+			dials++
+			host, guest := net.Pipe()
+			go k.server.ServeConn(host)
+			return guest, nil
+		},
+	}}
 	s.sharedMounts = &sharedMountGroup{
-		specs:  []firecracker.SharedDirMountSpec{{Name: "data", GuestPath: "/mnt/data", ReadOnly: true}},
+		specs:  []firecracker.SharedDirMountSpec{spec},
 		mounts: []sharedMount{mount},
 	}
-	post := func(path string, want int) {
+	post := func(body string, want int) {
 		t.Helper()
-		body := `{"reconnect":true,"mounts":[{"name":"data","guestPath":"` + path + `","readOnly":true}]}`
 		r := httptest.NewRequest(http.MethodPost, "/bootstrap/sharedfs-v1", strings.NewReader(body))
 		r.Header.Set(accessTokenHeader, testTokenA)
 		r.SetBasicAuth("root", "")
@@ -395,11 +520,32 @@ func TestSharedFSHandlerRebindsOnlyOriginalGrants(t *testing.T) {
 			t.Fatalf("rebind: got %d, want %d", w.Code, want)
 		}
 	}
-	post("/mnt/other", http.StatusConflict)
-	post("/mnt/data", http.StatusNoContent)
+	const mounts = `"mounts":[{"name":"data","guestPath":"/mnt/data","readOnly":true}]}`
+	for _, change := range [][2]string{{"\"data\"", "\"other\""}, {"/mnt/data", "/mnt/other"}, {"true", "false"}} {
+		post("{"+strings.Replace(mounts, change[0], change[1], 1), http.StatusConflict)
+	}
+	if dials != 0 {
+		t.Fatal("changed grants reached transport")
+	}
+	for n, body := range []string{"{" + mounts, "{" + mounts, `{"reconnect":true,` + mounts} {
+		previous := mount.client
+		post(body, http.StatusNoContent)
+		if dials != n+1 || mount.closed != 0 {
+			t.Fatalf("dials=%d unmounts=%d", dials, mount.closed)
+		}
+		if _, err := previous.Statfs(); err == nil {
+			t.Fatal("old stream still active")
+		}
+		current := fuseABI.Uint64(k.call(fuseOpen, node, make([]byte, 8), 0))
+		if got := string(k.call(fuseRead, node, fuseIO(current, 0, 2), 0)); got != "ok" {
+			t.Fatalf("new stream read %q", got)
+		}
+		k.call(fuseRead, node, fuseIO(old, 0, 2), unix.EBADF)
+		old = current
+	}
 	s.Close()
-	if mount.reconnected != 1 || mount.closed != 1 {
-		t.Fatalf("rebound %d times and closed %d times", mount.reconnected, mount.closed)
+	if mount.closed != 1 {
+		t.Fatalf("closed %d times", mount.closed)
 	}
 }
 

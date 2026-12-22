@@ -121,22 +121,19 @@ func (c SpawnConfiguration) Validate(load bool, maximumMemoryMiB int64) error {
 	return nil
 }
 
-// ValidateVsockPlacement binds a sharedfs listener and its guest CID to
-// the selected VM and slot. A legacy air-gapped VM retains guest CID 3.
-func (c SpawnConfiguration) ValidateVsockPlacement(home, id string, slot int, airGapped bool) error {
-	if c.SharedFSSock == "" {
-		if airGapped && (c.Vsock == nil || c.Vsock.GuestCID != VsockMinGuestCID || c.Vsock.UDSPath != JailVsockSock) {
-			return errors.New("air-gapped VMs require guest CID 3 and the standard jailed vsock socket")
+// ValidateVsockPlacement binds the listener to this VM. Each jail owns its
+// userspace vsock socket, so a captured guest CID is independent of the slot.
+func (c SpawnConfiguration) ValidateVsockPlacement(home, id string, _ int, airGapped bool) error {
+	if c.SharedFSSock != "" {
+		expected, err := HostSharedFSUDSPath(home, id)
+		if err != nil || c.SharedFSSock != expected {
+			return errors.New("sharedfs socket must be the VM's canonical sharedfs.sock")
 		}
-		return nil
 	}
-	expected, err := HostSharedFSUDSPath(home, id)
-	if err != nil || c.SharedFSSock != expected {
-		return errors.New("sharedfs socket must be the VM's canonical sharedfs.sock")
-	}
-	cid, err := SlotGuestCID(slot)
-	if err != nil || c.Vsock == nil || c.Vsock.GuestCID != cid || c.Vsock.UDSPath != JailVsockSock {
-		return errors.New("sharedfs requires the slot guest CID and the standard jailed vsock socket")
+	if airGapped || c.SharedFSSock != "" {
+		if c.Vsock == nil || c.Vsock.GuestCID != VsockMinGuestCID || c.Vsock.UDSPath != JailVsockSock {
+			return errors.New("air-gapped and sharedfs VMs require guest CID 3 and the standard jailed vsock socket")
+		}
 	}
 	return nil
 }

@@ -96,9 +96,9 @@ func (s *Server) HandleBootstrapSharedFS(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if group := s.sharedMounts; group != nil {
-		// A retained guest rebinds the same mounts after native resume. A
-		// bootstrap may never change its export names, paths or access mode.
-		if !req.Reconnect || !slices.Equal(group.specs, req.Mounts) {
+		// A repeated bootstrap (including a lost ACK) refreshes the streams
+		// in place. It must never add, remove or change a mounted grant.
+		if !slices.Equal(group.specs, req.Mounts) {
 			fail(http.StatusConflict)
 			return
 		}

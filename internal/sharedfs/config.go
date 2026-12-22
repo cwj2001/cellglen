@@ -12,7 +12,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
@@ -25,6 +24,7 @@ const (
 	DefaultMaxInodes    = 10000
 	DefaultMaxOpenFiles = 256
 	MaxConnections      = 16
+	maxExportInodes     = 1_000_000
 )
 
 type Config struct {
@@ -79,7 +79,7 @@ func (c ExportConfig) validate() error {
 	if !firecracker.ValidSharedDirName(c.Name) || !canonical(c.HostPath) {
 		return errors.New("invalid sharedfs export name or host path")
 	}
-	if c.MaxBytes < 0 || c.MaxInodes < 0 || c.MaxOpenFiles < 0 {
+	if c.MaxBytes < 0 || c.MaxInodes < 0 || c.MaxInodes > maxExportInodes || c.MaxOpenFiles < 0 {
 		return errors.New("invalid sharedfs limit")
 	}
 	return nil
@@ -179,11 +179,9 @@ func (m *Manager) validateMountsLocked(specs []firecracker.SharedDirMountSpec, s
 // Server is a single sandbox's capability set. Admission and shutdown share
 // a lock so a newly accepted stream can never outlive its export roots.
 type Server struct {
-	owner    *Manager
-	id       string
-	grants   map[string]grant
-	maxFiles int
-	files    atomic.Int64
+	owner  *Manager
+	id     string
+	grants map[string]grant
 
 	pauseMu       sync.Mutex
 	mu            sync.Mutex
@@ -280,9 +278,6 @@ func (m *Manager) newServerLocked(id string, specs []firecracker.SharedDirMountS
 	for _, spec := range specs {
 		e := m.exports[spec.Name]
 		s.grants[spec.Name] = grant{e, spec.ReadOnly || e.cfg.ReadOnly}
-		if s.maxFiles == 0 || e.cfg.MaxOpenFiles < s.maxFiles {
-			s.maxFiles = e.cfg.MaxOpenFiles
-		}
 	}
 	m.servers[id] = s
 	return s, nil

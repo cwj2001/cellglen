@@ -98,20 +98,21 @@ func sharedMountpoint(p string) (int, error) {
 
 type sharedFuseMount struct {
 	spec   firecracker.SharedDirMountSpec
+	dial   func(context.Context) (net.Conn, error)
 	dev    *os.File
 	fs     *sharedFuse
 	client *sharedfs.Client // changed only by the bootstrap/close holder of initLock
 	done   chan struct{}
 }
 
-func openSharedFS(ctx context.Context, spec firecracker.SharedDirMountSpec) (*sharedfs.Client, bool, error) {
-	conn, err := dialSharedFS(ctx)
+func (m *sharedFuseMount) openClient(ctx context.Context) (*sharedfs.Client, bool, error) {
+	conn, err := m.dial(ctx)
 	if err != nil {
 		return nil, false, err
 	}
 	client := sharedfs.NewClient(conn)
 	stop := context.AfterFunc(ctx, func() { client.Close() })
-	ro, err := client.Hello(spec.Name)
+	ro, err := client.Hello(m.spec.Name)
 	if !stop() {
 		err = ctx.Err()
 	}
@@ -119,11 +120,12 @@ func openSharedFS(ctx context.Context, spec firecracker.SharedDirMountSpec) (*sh
 		client.Close()
 		return nil, false, err
 	}
-	return client, ro || spec.ReadOnly, nil
+	return client, ro || m.spec.ReadOnly, nil
 }
 
 func mountSharedFS(ctx context.Context, spec firecracker.SharedDirMountSpec) (sharedMount, error) {
-	client, ro, err := openSharedFS(ctx, spec)
+	m := &sharedFuseMount{spec: spec, dial: dialSharedFS}
+	client, ro, err := m.openClient(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -150,7 +152,7 @@ func mountSharedFS(ctx context.Context, spec firecracker.SharedDirMountSpec) (sh
 		return nil, err
 	}
 	fs := newSharedFuse(client, ro)
-	m := &sharedFuseMount{spec: spec, dev: os.NewFile(uintptr(fd), "fuse"), fs: fs, client: client, done: make(chan struct{})}
+	m.dev, m.fs, m.client, m.done = os.NewFile(uintptr(fd), "fuse"), fs, client, make(chan struct{})
 	go func() {
 		defer close(m.done)
 		defer m.dev.Close()
@@ -164,7 +166,7 @@ func mountSharedFS(ctx context.Context, spec firecracker.SharedDirMountSpec) (sh
 }
 
 func (m *sharedFuseMount) reconnect(ctx context.Context) error {
-	client, ro, err := openSharedFS(ctx, m.spec)
+	client, ro, err := m.openClient(ctx)
 	if err != nil {
 		return err
 	}
@@ -377,8 +379,11 @@ func (fs *sharedFuse) serve(dev io.ReadWriter) error {
 		if len(reply) != 0 {
 			written, err := dev.Write(reply)
 			if errors.Is(err, unix.ENOENT) {
+				if len(reply) > fuseOutHeader {
+					fs.interrupted(fuseABI.Uint32(in[4:]), reply[fuseOutHeader:])
+				}
 				continue
-			} // interrupted request
+			}
 			if err != nil {
 				return err
 			}
@@ -390,6 +395,34 @@ func (fs *sharedFuse) serve(dev io.ReadWriter) error {
 			return nil
 		}
 	}
+}
+
+// The kernel will not send RELEASE or FORGET for an interrupted reply. Use
+// its kernel-facing IDs: a concurrent rebind may already have retired the
+// handle, and a new stream can reuse the remote ID.
+func (fs *sharedFuse) interrupted(op uint32, body []byte) {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	switch op {
+	case fuseOpen, fuseOpendir:
+		_ = fs.release(fuseABI.Uint64(body))
+	case fuseCreate:
+		_ = fs.release(fuseABI.Uint64(body[128:]))
+		fallthrough
+	case fuseLookup, fuseMkdir:
+		fs.forget(fuseABI.Uint64(body), 1)
+	}
+}
+
+func (fs *sharedFuse) release(key uint64) error {
+	h, ok := fs.handles[key]
+	if !ok {
+		return unix.EBADF
+	}
+	delete(fs.handles, key)
+	h.node.opens--
+	fs.forget(h.node.id, 0)
+	return fs.client.Release(h.remote)
 }
 
 func (fs *sharedFuse) dispatch(in, out []byte) ([]byte, bool) {
@@ -509,6 +542,46 @@ func (fs *sharedFuse) opened(out []byte, n *fuseNode, h uint64, dir bool) {
 	} // FOPEN_DIRECT_IO
 }
 
+func fuseOpenFlags(flags uint32) (uint32, error) {
+	// On 64-bit Linux x/sys exposes O_LARGEFILE as zero, but FUSE can
+	// still supply the kernel bit (amd64 0x8000, arm64 0x20000). Each
+	// value is O_NOFOLLOW on the other ABI. Neither belongs on the wire.
+	const local = unix.O_NOATIME | unix.O_LARGEFILE | unix.O_DIRECT | unix.O_NONBLOCK |
+		unix.O_CLOEXEC | unix.O_NOFOLLOW | 0x8000 | 0x20000
+	flags &^= local
+	var wire uint32
+	switch flags & unix.O_ACCMODE {
+	case unix.O_RDONLY:
+		wire = sharedfs.OpenFlagRdOnly
+	case unix.O_WRONLY:
+		wire = sharedfs.OpenFlagWrOnly
+	case unix.O_RDWR:
+		wire = sharedfs.OpenFlagRdWr
+	default:
+		return 0, unix.EINVAL
+	}
+	flags &^= unix.O_ACCMODE
+	// O_SYNC includes O_DSYNC on Linux. Consume full flags first.
+	for _, pair := range [...]struct{ linux, csfs uint32 }{
+		{unix.O_SYNC, sharedfs.OpenFlagSync},
+		{unix.O_DSYNC, sharedfs.OpenFlagDSync},
+		{unix.O_APPEND, sharedfs.OpenFlagAppend},
+		{unix.O_TRUNC, sharedfs.OpenFlagTrunc},
+		{unix.O_CREAT, sharedfs.OpenFlagCreate},
+		{unix.O_EXCL, sharedfs.OpenFlagExcl},
+		{unix.O_DIRECTORY, sharedfs.OpenFlagDirectory},
+	} {
+		if flags&pair.linux == pair.linux {
+			wire |= pair.csfs
+			flags &^= pair.linux
+		}
+	}
+	if flags != 0 { // Includes O_PATH, which cannot yield an I/O handle.
+		return 0, unix.EINVAL
+	}
+	return wire, nil
+}
+
 func (fs *sharedFuse) operation(op uint32, id uint64, in, out []byte) (int, error) {
 	n := fs.nodes[id]
 	if fs.readOnly {
@@ -538,7 +611,11 @@ func (fs *sharedFuse) operation(op uint32, id uint64, in, out []byte) (int, erro
 		case fuseLookup:
 			a, err = fs.client.Lookup(p)
 		case fuseCreate:
-			h, a, err = fs.client.Create(p, fuseABI.Uint32(in), fuseABI.Uint32(in[4:]))
+			flags, flagErr := fuseOpenFlags(fuseABI.Uint32(in))
+			if flagErr != nil {
+				return 0, flagErr
+			}
+			h, a, err = fs.client.Create(p, flags, fuseABI.Uint32(in[4:]))
 		case fuseMkdir:
 			a, err = fs.client.Mkdir(p, fuseABI.Uint32(in))
 		default:
@@ -572,14 +649,17 @@ func (fs *sharedFuse) operation(op uint32, id uint64, in, out []byte) (int, erro
 		if n == nil || n.path == "" {
 			return 0, unix.ESTALE
 		}
-		flags := fuseABI.Uint32(in)
-		if fs.readOnly && flags&(unix.O_ACCMODE|unix.O_TRUNC|unix.O_APPEND|unix.O_CREAT) != 0 {
+		flags, err := fuseOpenFlags(fuseABI.Uint32(in))
+		if err != nil {
+			return 0, err
+		}
+		if fs.readOnly && flags&(sharedfs.OpenFlagAccessMode|sharedfs.OpenFlagTrunc|sharedfs.OpenFlagAppend|sharedfs.OpenFlagCreate) != 0 {
 			return 0, unix.EROFS
 		}
 		if op == fuseOpendir {
-			flags = unix.O_DIRECTORY | unix.O_RDONLY
+			flags = sharedfs.OpenFlagDirectory | sharedfs.OpenFlagRdOnly
 		}
-		h, err := fs.client.Open(n.path, flags)
+		h, err := fs.client.Open(n.path, flags, n.ino)
 		if err != nil {
 			return 0, err
 		}
@@ -600,10 +680,7 @@ func (fs *sharedFuse) operation(op uint32, id uint64, in, out []byte) (int, erro
 			if len(in) != 24 {
 				return 0, unix.EINVAL
 			}
-			delete(fs.handles, key)
-			n.opens--
-			fs.forget(id, 0)
-			return 0, fs.client.Release(h)
+			return 0, fs.release(key)
 		case fuseFlush:
 			if len(in) != 24 {
 				return 0, unix.EINVAL
@@ -729,7 +806,7 @@ func (fs *sharedFuse) attributes(op uint32, n *fuseNode, in, out []byte) (int, e
 	var a sharedfs.Attr
 	var err error
 	if op == fuseSetattr {
-		a, err = fs.client.Setattr(n.path, h, changes)
+		a, err = fs.client.Setattr(n.path, h, changes, n.ino)
 	} else {
 		a, err = fs.client.Getattr(n.path, h)
 	}

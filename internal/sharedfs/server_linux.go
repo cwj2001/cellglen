@@ -10,12 +10,15 @@ import (
 	"net"
 	"os"
 	"path"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
 
 const noLinks = unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS
+
+const maxDirDepth = 128 // The export root is depth zero.
 
 // Only trusted, canonical configuration paths are absolute. Never fall back
 // to openat on kernels without openat2, including during the initial scan.
@@ -31,8 +34,10 @@ func pinExport(c ExportConfig) (*export, error) {
 	if err != nil {
 		return nil, err
 	}
-	e := &export{root: root, cfg: c, quota: QuotaTracker{maxBytes: c.MaxBytes, maxInodes: c.MaxInodes, open: make(map[uint64]int)}}
-	if err := e.scan(".", 0); err != nil {
+	e := &export{root: root, cfg: c, quota: QuotaTracker{
+		maxBytes: c.MaxBytes, maxInodes: c.MaxInodes, maxOpenFiles: c.MaxOpenFiles, open: make(map[uint64]int),
+	}}
+	if err := e.scan(".", 0, 0, true); err != nil {
 		e.close()
 		return nil, err
 	}
@@ -56,6 +61,9 @@ func (e *export) openAt(p string, flags int, mode uint32) (int, error) {
 // mkdirat/unlinkat/renameat2 have no resolve flags. Pin their parent with
 // openat2 and give the *at syscall only a single, non-special leaf component.
 func (e *export) parent(p string) (int, string, error) {
+	if len(p) >= MaxPathSize {
+		return -1, "", unix.ENAMETOOLONG
+	}
 	if !validPath(p) || p == "." {
 		return -1, "", unix.EINVAL
 	}
@@ -63,8 +71,10 @@ func (e *export) parent(p string) (int, string, error) {
 	return fd, path.Base(p), err
 }
 
-func (e *export) scan(dir string, depth int) error {
-	if depth > 128 {
+// Scan existing names at their prospective depth and path length. A rename
+// preflight must not count the subtree a second time against the export.
+func (e *export) scan(dir string, depth, pathDelta int, account bool) error {
+	if depth > maxDirDepth {
 		return unix.EOVERFLOW
 	}
 	fd, err := e.openAt(dir, unix.O_RDONLY|unix.O_DIRECTORY, 0)
@@ -86,6 +96,9 @@ func (e *export) scan(dir string, depth int) error {
 			if dir != "." {
 				p = dir + "/" + name
 			}
+			if len(p)+pathDelta >= MaxPathSize {
+				return unix.ENAMETOOLONG
+			}
 			// O_PATH|O_NOFOLLOW counts a symlink itself, never its target.
 			child, err := e.openAt(p, unix.O_PATH|unix.O_NOFOLLOW, 0)
 			if err != nil {
@@ -97,16 +110,31 @@ func (e *export) scan(dir string, depth int) error {
 			if err != nil {
 				return err
 			}
-			if err := e.quota.scanEntry(fileBytes(&st), e.cfg.ReadOnly); err != nil {
-				return err
+			if account {
+				if err := e.quota.scanEntry(fileBytes(&st), e.cfg.ReadOnly); err != nil {
+					return err
+				}
 			}
 			if st.Mode&unix.S_IFMT == unix.S_IFDIR {
-				if err := e.scan(p, depth+1); err != nil {
+				if err := e.scan(p, depth+1, pathDelta, account); err != nil {
 					return err
 				}
 			}
 		}
 	}
+}
+
+func dirDepth(p string) int { return strings.Count(p, "/") + 1 }
+
+func (e *export) checkMove(from, to string, mode uint32) error {
+	if mode&unix.S_IFMT != unix.S_IFDIR {
+		return nil
+	}
+	depth, growth := dirDepth(to), len(to)-len(from)
+	if depth <= dirDepth(from) && growth <= 0 {
+		return nil
+	}
+	return e.scan(from, depth, growth, false)
 }
 
 func fileBytes(st *unix.Stat_t) int64 {
@@ -134,13 +162,17 @@ func statFD(fd int) (unix.Stat_t, error) {
 	return st, nil
 }
 
-func (e *export) stat(p string) (unix.Stat_t, error) {
+func (e *export) stat(p string, expectedInode uint64) (unix.Stat_t, error) {
 	fd, err := e.openAt(p, unix.O_PATH, 0)
 	if err != nil {
 		return unix.Stat_t{}, err
 	}
 	defer unix.Close(fd)
-	return statFD(fd)
+	st, err := statFD(fd)
+	if err == nil && expectedInode != 0 && st.Ino != expectedInode {
+		return st, unix.ESTALE
+	}
+	return st, err
 }
 
 func attr(st *unix.Stat_t) Attr {
@@ -149,8 +181,8 @@ func attr(st *unix.Stat_t) Attr {
 		Atime: st.Atim.Nano(), Mtime: st.Mtim.Nano(), Ctime: st.Ctim.Nano()}
 }
 
-// Check the type with O_PATH before opening for I/O. O_TRUNC is never sent
-// to the kernel here: only truncate a verified regular file under the quota lock.
+// stat checked the guest inode on an O_PATH fd. Recheck that identity on
+// the I/O fd itself before any mutation, including truncation, or publication.
 func (e *export) openExisting(p string, flags int, expected *unix.Stat_t) (int, error) {
 	fd, err := e.openAt(p, flags|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_NOFOLLOW, 0)
 	if err != nil {
@@ -164,6 +196,7 @@ func (e *export) openExisting(p string, flags int, expected *unix.Stat_t) (int, 
 		unix.Close(fd)
 		return -1, err
 	}
+	*expected = st
 	return fd, nil
 }
 
@@ -177,7 +210,6 @@ type handle struct {
 // this stream and can never refer to a file from another grant or session.
 type stream struct {
 	grant
-	server  *Server
 	handles map[uint64]handle
 	next    uint64
 }
@@ -186,7 +218,7 @@ func (s *Server) serve(conn net.Conn) error {
 	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		return err
 	}
-	c := stream{server: s, handles: make(map[uint64]handle)}
+	c := stream{handles: make(map[uint64]handle)}
 	defer func() {
 		if c.export != nil {
 			c.quota.mu.Lock()
@@ -253,7 +285,7 @@ func (c *stream) dispatch(r request, b *message) error {
 		case opCreate, opMkdir, opUnlink, opRmdir, opRename, opWrite, opSetattr:
 			return unix.EROFS
 		case opOpen:
-			if r.flags&(unix.O_ACCMODE|unix.O_TRUNC|unix.O_CREAT|unix.O_APPEND) != 0 {
+			if r.flags&(OpenFlagAccessMode|OpenFlagTrunc|OpenFlagCreate|OpenFlagAppend) != 0 {
 				return unix.EROFS
 			}
 		}
@@ -269,7 +301,7 @@ func (c *stream) dispatch(r request, b *message) error {
 		if ok {
 			st, err = statFD(h.fd)
 		} else {
-			st, err = c.stat(r.path)
+			st, err = c.stat(r.path, r.ExpectedInode)
 		}
 		if err != nil {
 			return err
@@ -327,11 +359,14 @@ func (c *stream) dispatch(r request, b *message) error {
 		if err := c.quota.check(0, 1); err != nil {
 			return err
 		}
+		if dirDepth(r.path) > maxDirDepth {
+			return unix.EOVERFLOW
+		}
 		if err := unix.Mkdirat(fd, name, r.mode&0777); err != nil {
 			return err
 		}
 		c.quota.inodes++
-		st, err := c.stat(r.path)
+		st, err := c.stat(r.path, 0)
 		if err != nil {
 			return err
 		}
@@ -350,34 +385,59 @@ func (c *stream) dispatch(r request, b *message) error {
 	return nil
 }
 
-func (c *stream) open(r request, b *message) error {
-	const allowed = unix.O_ACCMODE | unix.O_APPEND | unix.O_CLOEXEC | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_TRUNC | unix.O_SYNC | unix.O_DSYNC | 0x8000 // Linux O_LARGEFILE
-	flags := r.flags
-	create := r.op == opCreate
+// Creation, truncation and append are separate transactions under quota.mu.
+// In particular, never pass O_TRUNC to openat2, even for unchecked opens.
+func hostOpenFlags(flags uint32, create bool) (int, error) {
+	allowed := OpenFlagAccessMode | OpenFlagAppend | OpenFlagTrunc | OpenFlagSync | OpenFlagDSync
 	if create {
-		if typ := r.mode & unix.S_IFMT; typ != 0 && typ != unix.S_IFREG {
-			return unix.EPERM
-		}
-		if flags&unix.O_DIRECTORY != 0 {
-			return unix.EINVAL
-		}
-		flags &^= unix.O_CREAT | unix.O_EXCL
+		allowed |= OpenFlagCreate | OpenFlagExcl
+	} else {
+		allowed |= OpenFlagDirectory
 	}
-	if flags&^allowed != 0 || flags&unix.O_ACCMODE == unix.O_ACCMODE || (flags&unix.O_TRUNC != 0 && flags&unix.O_ACCMODE == unix.O_RDONLY) {
-		return unix.EINVAL
+	if flags&^allowed != 0 {
+		return 0, unix.EINVAL
 	}
-	if c.server.files.Add(1) > int64(c.server.maxFiles) {
-		c.server.files.Add(-1)
+	var host int
+	switch flags & OpenFlagAccessMode {
+	case OpenFlagRdOnly:
+		if flags&OpenFlagTrunc != 0 {
+			return 0, unix.EINVAL
+		}
+		host = unix.O_RDONLY
+	case OpenFlagWrOnly:
+		host = unix.O_WRONLY
+	case OpenFlagRdWr:
+		host = unix.O_RDWR
+	default:
+		return 0, unix.EINVAL
+	}
+	if flags&OpenFlagDirectory != 0 {
+		host |= unix.O_DIRECTORY
+	}
+	if flags&OpenFlagSync != 0 {
+		host |= unix.O_SYNC
+	}
+	if flags&OpenFlagDSync != 0 {
+		host |= unix.O_DSYNC
+	}
+	return host, nil
+}
+
+func (c *stream) open(r request, b *message) error {
+	create := r.op == opCreate
+	if typ := r.mode & unix.S_IFMT; create && typ != 0 && typ != unix.S_IFREG {
+		return unix.EPERM
+	}
+	openFlags, err := hostOpenFlags(r.flags, create)
+	if err != nil {
+		return err
+	}
+	// The shared export lock reserves this slot until publication. Failed
+	// opens never increment the count or need a compensating release.
+	if c.quota.openFiles >= c.quota.maxOpenFiles {
 		return unix.EMFILE
 	}
-	registered := false
-	defer func() {
-		if !registered {
-			c.server.files.Add(-1)
-		}
-	}()
-	openFlags := int(flags & (unix.O_ACCMODE | unix.O_DIRECTORY | unix.O_SYNC | unix.O_DSYNC))
-	st, err := c.stat(r.path)
+	st, err := c.stat(r.path, r.ExpectedInode)
 	var fd int
 	switch {
 	case create && errors.Is(err, unix.ENOENT):
@@ -392,18 +452,18 @@ func (c *stream) open(r request, b *message) error {
 		st, err = statFD(fd)
 	case err != nil:
 		return err
-	case create && r.flags&unix.O_EXCL != 0:
+	case create && r.flags&OpenFlagExcl != 0:
 		return unix.EEXIST
-	case st.Mode&unix.S_IFMT == unix.S_IFDIR && flags&unix.O_DIRECTORY == 0:
+	case st.Mode&unix.S_IFMT == unix.S_IFDIR && r.flags&OpenFlagDirectory == 0:
 		return unix.EISDIR
 	default:
 		fd, err = c.openExisting(r.path, openFlags, &st)
 		if err != nil {
 			return err
 		}
-		if flags&unix.O_TRUNC != 0 {
+		if r.flags&OpenFlagTrunc != 0 {
 			err = c.truncate(fd, st.Size, 0)
-			if err == nil {
+			if err == nil && create {
 				st, err = statFD(fd)
 			}
 		}
@@ -413,9 +473,9 @@ func (c *stream) open(r request, b *message) error {
 		return err
 	}
 	c.next++
-	c.handles[c.next] = handle{fd: fd, ino: st.Ino, appendMode: flags&unix.O_APPEND != 0}
+	c.handles[c.next] = handle{fd: fd, ino: st.Ino, appendMode: r.flags&OpenFlagAppend != 0}
 	c.quota.open[st.Ino]++
-	registered = true
+	c.quota.openFiles++
 	b.u64(c.next)
 	if create {
 		b.fixed(attr(&st))
@@ -426,8 +486,8 @@ func (c *stream) open(r request, b *message) error {
 func (c *stream) release(id uint64) error {
 	h := c.handles[id]
 	delete(c.handles, id)
-	c.server.files.Add(-1)
 	q := &c.quota
+	q.openFiles--
 	q.open[h.ino]--
 	if q.open[h.ino] == 0 {
 		delete(q.open, h.ino)
@@ -504,7 +564,7 @@ func (c *stream) changeName(r request) error {
 		return err
 	}
 	defer unix.Close(parent)
-	st, err := c.stat(r.path)
+	st, err := c.stat(r.path, 0)
 	if err != nil {
 		return err
 	}
@@ -527,9 +587,17 @@ func (c *stream) changeName(r request) error {
 		return err
 	}
 	defer unix.Close(to)
-	replaced, statErr := c.stat(r.target)
+	replaced, statErr := c.stat(r.target, 0)
 	if statErr != nil && !errors.Is(statErr, unix.ENOENT) {
 		return statErr
+	}
+	if err := c.checkMove(r.path, r.target, st.Mode); err != nil {
+		return err
+	}
+	if r.flags == unix.RENAME_EXCHANGE {
+		if err := c.checkMove(r.target, r.path, replaced.Mode); err != nil {
+			return err
+		}
 	}
 	if err := unix.Renameat2(parent, name, to, leaf, uint(r.flags)); err != nil {
 		return err

@@ -43,6 +43,22 @@ const (
 	opRelease
 )
 
+// OPEN and CREATE carry CSFS bits, never the guest's native O_* values.
+// The low two bits select the access mode; 3 is invalid.
+const (
+	OpenFlagRdOnly     uint32 = 0
+	OpenFlagWrOnly     uint32 = 1
+	OpenFlagRdWr       uint32 = 2
+	OpenFlagAccessMode        = OpenFlagWrOnly | OpenFlagRdWr
+	OpenFlagAppend     uint32 = 1 << 2
+	OpenFlagTrunc      uint32 = 1 << 3
+	OpenFlagCreate     uint32 = 1 << 4
+	OpenFlagExcl       uint32 = 1 << 5
+	OpenFlagDirectory  uint32 = 1 << 6
+	OpenFlagSync       uint32 = 1 << 7
+	OpenFlagDSync      uint32 = 1 << 8
+)
+
 type Attr struct {
 	Ino                    uint64
 	Size, Blocks           int64
@@ -208,6 +224,7 @@ type request struct {
 	op                opcode
 	path, target      string
 	handle            uint64
+	ExpectedInode     uint64 // Optional trailing field on OPEN and path SETATTR; zero is unchecked.
 	offset            int64
 	flags, mode, size uint32
 	data              []byte
@@ -250,6 +267,9 @@ func decodeRequest(op opcode, d decoder) (request, error) {
 	case opStatfs:
 	default:
 		return r, syscall.ENOSYS
+	}
+	if (op == opOpen || op == opSetattr && r.handle == 0) && len(d.data) != 0 {
+		r.ExpectedInode = d.u64()
 	}
 	if err := d.finish(); err != nil {
 		return r, err

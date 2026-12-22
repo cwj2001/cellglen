@@ -81,7 +81,12 @@ func (c *Client) Getattr(path string, handle uint64) (Attr, error) {
 	return c.attr(b)
 }
 
-func (c *Client) Setattr(path string, handle uint64, changes Changes) (Attr, error) {
+// Setattr checks an optional nonzero inode for path-based changes. A handle
+// already pins its inode, even after the original name has been replaced.
+func (c *Client) Setattr(path string, handle uint64, changes Changes, expectedInode ...uint64) (Attr, error) {
+	if len(expectedInode) > 1 {
+		return Attr{}, syscall.EINVAL
+	}
 	if len(path) > MaxPathSize {
 		return Attr{}, syscall.ENAMETOOLONG
 	}
@@ -91,16 +96,27 @@ func (c *Client) Setattr(path string, handle uint64, changes Changes) (Attr, err
 		b.text(path)
 	}
 	b.fixed(changes)
+	if handle == 0 && len(expectedInode) == 1 {
+		b.u64(expectedInode[0])
+	}
 	return c.attr(b)
 }
 
-func (c *Client) Open(path string, flags uint32) (uint64, error) {
+// Open accepts CSFS OpenFlag bits and an optional inode from Lookup. Omit
+// the inode or pass zero for an unchecked open by name.
+func (c *Client) Open(path string, flags uint32, expectedInode ...uint64) (uint64, error) {
+	if len(expectedInode) > 1 {
+		return 0, syscall.EINVAL
+	}
 	if len(path) > MaxPathSize {
 		return 0, syscall.ENAMETOOLONG
 	}
 	b := frame(opOpen)
 	b.text(path)
 	b.u32(flags)
+	if len(expectedInode) == 1 {
+		b.u64(expectedInode[0])
+	}
 	d := c.call(b)
 	h := d.u64()
 	return h, d.finish()
