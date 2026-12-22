@@ -57,8 +57,8 @@ func (e *controllerStateEngine) Provision(_ context.Context, i core.Instance, st
 	if core.ValidateStorageMode(i.StorageMode, i.StorageBindingID) != nil || i.StorageMode == "none" && !storage.Empty() {
 		return core.LifecycleResult{}, errors.New("contradictory storage selection")
 	}
-	envdPort, hasEnvd := i.HostPort(core.EnvdPort)
-	if storage.CredentialsFile != e.storage[i.StorageBindingID].CredentialsFile || (!e.allowEmptyEnv && i.EnvVars["PRIVATE"] != "retained") || i.AccessToken == "" || !hasEnvd || envdPort < 1024 || core.ValidatePortMappings(i.Ports) != nil {
+	envdPort, reserved := i.HostPort(core.EnvdPort)
+	if storage.CredentialsFile != e.storage[i.StorageBindingID].CredentialsFile || (!e.allowEmptyEnv && i.EnvVars["PRIVATE"] != "retained") || i.AccessToken == "" || reserved && envdPort < 1024 || core.ValidateGuestPortMappings(i.Ports) != nil {
 		return core.LifecycleResult{}, errors.New("private execution inputs missing")
 	}
 	if _, ok := e.live[i.ID]; ok {

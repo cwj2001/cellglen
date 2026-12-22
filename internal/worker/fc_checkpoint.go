@@ -40,6 +40,8 @@ type fcCheckpointDescriptor struct {
 	TemplateID      string                        `json:"templateID,omitempty"`
 	BaseImageSHA256 string                        `json:"baseImageSHA256,omitempty"`
 	Vsock           bool                          `json:"vsock,omitempty"`
+	SharedFSSlot    int                           `json:"sharedFSSlot,omitempty"`
+	SharedFSGrant   string                        `json:"sharedFSGrant,omitempty"`
 	VCPUs           int                           `json:"vcpus,omitempty"`
 	MemMiB          int                           `json:"memMiB,omitempty"`
 	Sizes           map[string]int64              `json:"sizes"`
@@ -58,6 +60,13 @@ func (d fcCheckpointDescriptor) valid() bool {
 		}
 	}
 	if d.BaseImageSHA256 != "" && !validSHA256(d.BaseImageSHA256) {
+		return false
+	}
+	if d.SharedFSGrant != "" {
+		if _, err := firecracker.SlotGuestCID(d.SharedFSSlot); err != nil || !validSHA256(d.SharedFSGrant) {
+			return false
+		}
+	} else if d.SharedFSSlot != 0 {
 		return false
 	}
 	if (d.VCPUs != 0 || d.MemMiB != 0) && (d.VCPUs < 1 || d.VCPUs > 32 || d.MemMiB < 128 || d.MemMiB > 1048576) {
@@ -115,12 +124,15 @@ func (f *Firecracker) writeCaptureDescriptor(dir string, i core.Instance, sizes 
 func (f *Firecracker) publishCaptureDescriptor(dir string, i core.Instance, d fcCheckpointDescriptor) error {
 	// The installed template may have changed or been retired since boot.
 	// Preserve the actual devices, including after a paused-agent restart.
-	var slot fcNetwork
-	if err := readFCJSON(f.netPath(i.ID), &slot); err != nil && !os.IsNotExist(err) {
+	slot, err := f.readNetwork(i.ID)
+	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	d.SourceID, d.TemplateID = i.ID, i.TemplateID
 	d.BaseImageSHA256, d.Vsock = slot.BaseImageSHA256, slot.Vsock
+	if len(slot.SharedDirs) != 0 {
+		d.SharedFSSlot, d.SharedFSGrant = slot.Index, sharedDirGrantDigest(slot.SharedDirs)
+	}
 	d.VCPUs, d.MemMiB = i.CPUCount, i.MemoryMB
 	if err := d.write(dir); err != nil {
 		return err

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/fctemplate"
+	"github.com/cwj2001/cellglen/internal/sharedfs"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
@@ -17,6 +18,7 @@ type fcDriverAdapter struct{ *firecracker.Driver }
 var _ fcUFFDRestoreDriver = fcDriverAdapter{}
 var _ fcCustodyDriver = fcDriverAdapter{}
 var _ fcRewindStopper = fcDriverAdapter{}
+var _ fcLiveVolumeDriver = fcDriverAdapter{}
 
 func (n fcNetwork) driverNetwork() firecracker.Network {
 	if n.Vsock {
@@ -51,6 +53,18 @@ func (d fcDriverAdapter) Alive(id string) (fcRun, bool, error) {
 }
 func (d fcDriverAdapter) KillSlot(ctx context.Context, id string, slot int) error {
 	return d.Driver.KillSlot(ctx, id, slot)
+}
+
+func (d fcDriverAdapter) AttachVolume(ctx context.Context, id string, slot int, hostPath string, readOnly bool) error {
+	return d.Driver.AttachVolume(ctx, id, slot, hostPath, readOnly)
+}
+
+func (d fcDriverAdapter) DetachVolume(ctx context.Context, id string, slot int) error {
+	return d.Driver.DetachVolume(ctx, id, slot)
+}
+
+func (d fcDriverAdapter) FirecrackerVersion(ctx context.Context) (string, error) {
+	return d.Driver.FirecrackerVersion(ctx)
 }
 
 var loadFCJailConfig = firecracker.LoadJailConfig
@@ -123,6 +137,13 @@ func NewFirecracker(c Config, resources *NodeResources) (*Firecracker, error) {
 			f.templates[entry.id] = entry
 			f.templateOrder = append(f.templateOrder, entry.id)
 		}
+	}
+	if c.SharedFS != nil {
+		manager, err := sharedfs.NewManager(*c.SharedFS)
+		if err != nil {
+			return nil, err
+		}
+		f.sharedFS.Store(manager)
 	}
 	return f, nil
 }

@@ -6,11 +6,10 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strings"
-	"sync"
 
 	"github.com/cwj2001/cellglen/internal/core"
-	"github.com/cwj2001/cellglen/internal/sharedfs"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
@@ -68,7 +67,18 @@ func (f *Firecracker) VsockTransport(id string) (*http.Transport, error) {
 		if err != nil {
 			return nil, err
 		}
-		tr, mux, err := NewVsockHTTPTransport(path, firecracker.VsockMinGuestCID)
+		cid := firecracker.VsockMinGuestCID
+		n, err := f.readNetwork(id)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		if len(n.SharedDirs) != 0 {
+			cid, err = firecracker.SlotGuestCID(n.Index)
+			if err != nil {
+				return nil, err
+			}
+		}
+		tr, mux, err := NewVsockHTTPTransport(path, cid)
 		if err != nil {
 			return nil, err
 		}
@@ -153,52 +163,4 @@ func (f *Firecracker) DialAirGappedVsockTransport(i core.Instance, udsPath strin
 		}
 	}
 	return NewVsockHTTPTransport(udsPath, guestCID, opts...)
-}
-
-// Shared directories use guest-initiated streams on both NIC and no-NIC
-// guests. Never register one in f.vsocks: that map selects envd's transport.
-var fcSharedFSManagers sync.Map // *Firecracker -> *sharedfs.Manager
-
-// SetSharedFSManager transfers ownership to this engine. Install before
-// admitting VMs; passing nil revokes all grants and detaches the manager.
-func (f *Firecracker) SetSharedFSManager(m *sharedfs.Manager) error {
-	var old any
-	if m == nil {
-		old, _ = fcSharedFSManagers.LoadAndDelete(f)
-	} else {
-		old, _ = fcSharedFSManagers.Swap(f, m)
-	}
-	if prev, ok := old.(*sharedfs.Manager); ok && prev != m {
-		return prev.Close()
-	}
-	return nil
-}
-
-func (f *Firecracker) SharedFSUDSPath(vmID string) (string, error) {
-	return firecracker.HostSharedFSUDSPath(f.jailStateDir, vmID)
-}
-
-// vmCtx must outlive provisioning. Either cancellation or stopSharedFSForVM
-// closes every connection and releases the port-suffixed socket.
-func (f *Firecracker) startSharedFSForVM(vmCtx context.Context, vmID string, specs []firecracker.SharedDirMountSpec) error {
-	if len(specs) == 0 {
-		return nil
-	}
-	v, ok := fcSharedFSManagers.Load(f)
-	if !ok {
-		return sharedfs.ErrDisabled
-	}
-	path, err := f.SharedFSUDSPath(vmID)
-	if err != nil {
-		return err
-	}
-	_, err = v.(*sharedfs.Manager).ServeSandbox(vmCtx, vmID, path, specs)
-	return err
-}
-
-func (f *Firecracker) stopSharedFSForVM(vmID string) error {
-	if v, ok := fcSharedFSManagers.Load(f); ok {
-		return v.(*sharedfs.Manager).StopSandbox(vmID)
-	}
-	return nil
 }

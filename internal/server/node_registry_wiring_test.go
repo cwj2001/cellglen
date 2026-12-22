@@ -152,7 +152,7 @@ func TestRegistryRefreshExecution(t *testing.T) {
 	f.request(f.admin, "PUT", "/internal/nodes/node-a/labels", `{"expectedRevision":1,"labels":{"zone":"east"}}`, nil, 200)
 	pollDirectory(t, app, 2)
 	create("west", 503)
-	scores, err := app.placementLabels("test", &LabelSelector{MatchLabels: map[string]string{"zone": "east"}})
+	scores, err := app.placementLabels("test", &LabelSelector{MatchLabels: map[string]string{"zone": "east"}}, nil, nil, false, nil)
 	if _, ok := scores[node]; err != nil || !ok {
 		t.Fatalf("relabel lost active owner: %v", err)
 	}
@@ -387,7 +387,7 @@ func TestRegistryPostgresServerRefreshAndStaticPrecedence(t *testing.T) {
 		Taints: []NodeTaint{{Key: "dynamic", Effect: TaintEffectNoSchedule}}})
 	f.request(f.admin, "POST", "/internal/nodes/node-a/fence", `{"incarnation":"`+static.info.Owner.Incarnation+`"}`, nil, 200)
 	pollDirectory(t, b, 3)
-	scores, err := b.placementLabels("test", &LabelSelector{MatchLabels: map[string]string{"zone": "static"}})
+	scores, err := b.placementLabels("test", &LabelSelector{MatchLabels: map[string]string{"zone": "static"}}, nil, nil, false, nil)
 	b.router.mu.RLock()
 	draining := static.draining
 	b.router.mu.RUnlock()

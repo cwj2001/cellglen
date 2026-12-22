@@ -121,6 +121,7 @@ cellglen node registry -o json
 | `sandbox get\|list\|delete` | Inspect (`get ID`), filter/paginate (`list --limit --next-token --order --state --filter-template`), or remove (`delete ID`). |
 | `sandbox connect\|timeout` | Get/resume handle (`connect ID [--seconds N]`; omitted `--seconds` preserves lease) or extend-only lease update (`timeout ID --seconds N`, `1..86400`). |
 | `sandbox suspend\|pause\|hibernate\|resume` | Same-ID suspension and resume (`suspend ID --level resident\|hibernate\|remote`; `hibernate ID [--level hibernate\|remote]`). |
+| `sandbox volume attach SID VOLUME_ID [--mount-path PATH] [--read-only]` · `sandbox volume detach SID VOLUME_ID` · `sandbox volume list SID` | Manage [live workspace volumes](api.md#live-workspace-volumes) with the management profile. Close files before detaching. |
 | `snapshot list\|get\|create\|restore\|delete` | Local full snapshots (`list [--sandbox SID]`, `create SID`, `restore ID [--credential NAME] [--request-file FILE]`, `delete ID`). Restores create a new sandbox and require a fresh `--credential` grant for static routes. |
 | `checkpoint publish\|get\|restore\|list\|delete\|gc` | Shared S3 checkpoints (`publish SNAPSHOT_ID`, `get ID --manifest-sha256 HEX [--node ID]`, `restore ID`, `list [--limit N] [--cursor ID]`, `delete ID`, and direct S3 `gc` — see full flags below and [checkpoint API](api.md#shared-full-checkpoints)). |
 | `secret create\|update\|list\|get\|delete` | Vault CRUD using `--value-file FILE` or `--value-stdin` (strips one trailing LF/CRLF; returns metadata only; never pass secrets as CLI arguments). |
@@ -181,6 +182,8 @@ fi
 ssh -o ProxyCommand="cellglen tcp forward $SID 22 --stdio" user@sandbox
 cellglen tcp forward "$SID" 5432 --listen 127.0.0.1:15432
 ```
+
+For a TLS-first client, `cellglen tcp endpoint "$SID" --port 6379 --ttl-seconds 60` uses the management profile to mint a [native TLS endpoint](api.md#native-tls-endpoints). Use `-o json` for connection details. Treat the hostname as a credential, not a permanent address.
 
 ## Connection profile, output modes, and exit codes
 

@@ -26,6 +26,7 @@ type jailSpec struct {
 	Placeholders, VolumeImages                                  [firecracker.MaxVolumeSlots]int
 	UFFD                                                        bool
 	ReadOnlyDrives                                              [firecracker.MaxReadOnlyDrives]int `json:",omitzero"`
+	SharedFSSock                                                int                                `json:",omitempty"`
 	Vsock                                                       bool                               `json:",omitempty"`
 	AirGapped                                                   bool                               `json:",omitempty"`
 	DevDir                                                      bool                               `json:",omitempty"` // Devices[0] is the entire private tree.
@@ -106,6 +107,9 @@ func (s jailSpec) validateDescriptors() error {
 		}
 	} else if !valid(s.State) || !valid(s.Backend) {
 		return errors.New("invalid jail restore descriptors")
+	}
+	if s.SharedFSSock != 0 && (!s.Vsock || !valid(s.SharedFSSock)) {
+		return errors.New("invalid inherited sharedfs socket fd")
 	}
 	if s.AirGapped && (!s.Vsock || s.Devices[1] != 0) {
 		return errors.New("invalid air-gapped jail network descriptors")
@@ -273,6 +277,11 @@ func enterJail(s jailSpec) error {
 			return err
 		}
 		dir.Close()
+		if s.SharedFSSock != 0 {
+			if err := mountJailFile(root, s.SharedFSSock, firecracker.JailSharedFSSock[1:]); err != nil {
+				return err
+			}
+		}
 	}
 	out, err := mkdir(root, "out", 0700, 0, 0)
 	if err != nil {

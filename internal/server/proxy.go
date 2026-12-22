@@ -3,13 +3,16 @@ package server
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/datagateway"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
 )
 
 func (s *sandboxGateway) resolveDataTarget(id string) (datagateway.DataTarget, error) {
@@ -36,45 +39,99 @@ func (s *sandboxGateway) initDataHandler() *datagateway.Handler {
 	return s.dataHandler.Load()
 }
 
-// ServeTCPTLSListener runs the optional colocated listener. Reuse only the
-// public certificate, never the controller's client-auth/TLS role policy.
-func (s *Server) ServeTCPTLSListener(ctx context.Context, listener net.Listener) error {
+type tcpTLSConfig struct {
+	domain string
+	cert   *core.CertReloader
+	watch  bool
+}
+
+func (s *Server) tcpTLSConfig() (tcpTLSConfig, error) {
 	domain, _, err := datagateway.TCPListenerEndpoint(s.cfg.TCPTLSListen, s.cfg.TCPDomain, s.cfg.SandboxDomain)
+	if err != nil {
+		return tcpTLSConfig{}, err
+	}
+	// Reuse the pinned certificate, never the controller's client-auth policy.
+	if h := s.cfg.hot; h != nil {
+		if s.cfg.TCPTLS != nil && h.tcpCert != nil {
+			return tcpTLSConfig{domain: domain, cert: h.tcpCert}, nil
+		}
+		if s.cfg.TCPTLS == nil && h.Cert != nil {
+			return tcpTLSConfig{domain: domain, cert: h.Cert}, nil
+		}
+	}
+	var cert *core.CertReloader
+	if files := s.cfg.TCPTLS; files != nil {
+		cert, err = core.NewServiceCertReloader(files.CertFile, files.KeyFile, nil)
+	} else if s.cfg.TLS != nil {
+		files := *s.cfg.TLS
+		cert, err = nodeagent.NewReloaderTLS(&files, s.cfg.ControllerIdentity)
+	} else {
+		return tcpTLSConfig{}, errors.New("colocated TCP listener requires a TLS identity")
+	}
+	if err != nil {
+		return tcpTLSConfig{}, errors.New("invalid colocated TCP TLS identity")
+	}
+	return tcpTLSConfig{domain: domain, cert: cert, watch: true}, nil
+}
+
+func (s *Server) openTCPTLSListener() (net.Listener, tcpTLSConfig, error) {
+	if s.cfg.TCPTLSListen == "" {
+		return nil, tcpTLSConfig{}, nil
+	}
+	cfg, err := s.tcpTLSConfig()
+	if err != nil {
+		return nil, tcpTLSConfig{}, err
+	}
+	listener, err := net.Listen("tcp", s.cfg.TCPTLSListen)
+	if err != nil {
+		return nil, tcpTLSConfig{}, errors.New("cannot bind colocated TCP TLS listener")
+	}
+	host, _, _ := net.SplitHostPort(s.cfg.TCPTLSListen)
+	s.cfg.TCPTLSListen = net.JoinHostPort(host, strconv.Itoa(listener.Addr().(*net.TCPAddr).Port))
+	return listener, cfg, nil
+}
+
+func (s *Server) runTCPTLSListener(ctx context.Context, listener net.Listener, cfg tcpTLSConfig) {
+	if err := s.serveTCPTLSListener(ctx, listener, cfg); err != nil {
+		slog.Error("colocated TCP TLS listener failed", "error", err)
+	}
+}
+
+// ServeTCPTLSListener serves on a caller-provided listener instead of binding one.
+func (s *Server) ServeTCPTLSListener(ctx context.Context, listener net.Listener) error {
+	cfg, err := s.tcpTLSConfig()
 	if err != nil {
 		listener.Close()
 		return err
 	}
-	var cert *core.CertReloader
-	if s.cfg.TCPTLS == nil && s.cfg.hot != nil {
-		cert = s.cfg.hot.Cert
-	}
+	return s.serveTCPTLSListener(ctx, listener, cfg)
+}
+
+func (s *Server) serveTCPTLSListener(ctx context.Context, listener net.Listener, cfg tcpTLSConfig) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if s.wakeBaseCtx != nil {
 		stop := context.AfterFunc(s.wakeBaseCtx, cancel)
 		defer stop()
 	}
-	if cert == nil {
-		files := s.cfg.TCPTLS
-		if files == nil && s.cfg.TLS != nil {
-			files = &datagateway.PublicTLS{CertFile: s.cfg.TLS.CertFile, KeyFile: s.cfg.TLS.KeyFile}
-		}
-		if files == nil {
-			listener.Close()
-			return errors.New("colocated TCP listener requires a TLS identity")
-		}
-		cert, err = core.NewServiceCertReloader(files.CertFile, files.KeyFile, nil)
-		if err != nil {
-			listener.Close()
-			return errors.New("invalid colocated TCP TLS identity")
-		}
-		go cert.Watch(ctx, time.Minute, nil, nil)
+	if cfg.watch {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			cfg.cert.Watch(ctx, time.Minute, nil, func(err error) {
+				slog.Warn("colocated TCP TLS reload failed", "error", err)
+			})
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
 	}
 	h := s.dataHandler.Load()
 	if h == nil {
 		h = s.initDataHandler()
 	}
-	return h.ServeTCPTLSListener(ctx, listener, domain, cert)
+	return h.ServeTCPTLSListener(ctx, listener, cfg.domain, cfg.cert)
 }
 
 // Only pre-forwarding readiness refusals are retryable. Never add a retry

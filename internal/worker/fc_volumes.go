@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -203,6 +204,13 @@ func (f *Firecracker) AttachLiveVolume(ctx context.Context, i core.Instance, dri
 	driver, drive, err := f.liveVolume(ctx, i, drive)
 	if err != nil {
 		return err
+	}
+	n, err := f.readNetwork(i.ID)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if SharedDirOverlaps(n.SharedDirs, drive.MountPath) {
+		return fmt.Errorf("%w: volume path overlaps a shared directory", volumes.ErrInvalidInput)
 	}
 	if err := driver.AttachVolume(ctx, i.ID, drive.Slot, drive.HostPath, drive.ReadOnly); err != nil {
 		if errors.Is(err, firecracker.ErrVolumeChangeUnknown) {

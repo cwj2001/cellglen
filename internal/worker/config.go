@@ -5,6 +5,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/imagespec"
+	"github.com/cwj2001/cellglen/internal/sharedfs"
 )
 
 // MaxTemplates caps the number of validated templates a single node may hold,
@@ -46,6 +47,7 @@ type Config struct {
 	DiskSizeMB              int              `json:"diskSizeMB"`
 	OperationTimeoutSeconds int              `json:"operationTimeoutSeconds"`
 	Balloon                 *FCBalloonConfig `json:"balloon,omitempty"`
+	SharedFS                *sharedfs.Config `json:"sharedFS,omitempty"`
 }
 
 func (c Config) normalized() Config {
@@ -53,6 +55,11 @@ func (c Config) normalized() Config {
 	if c.Balloon != nil {
 		balloon := *c.Balloon
 		c.Balloon = &balloon
+	}
+	if c.SharedFS != nil {
+		cfg := *c.SharedFS
+		cfg.Exports = slices.Clone(cfg.Exports)
+		c.SharedFS = &cfg
 	}
 	return c
 }
@@ -91,6 +98,8 @@ func (c Config) Equal(other Config) bool {
 		c.DiskSizeMB == other.DiskSizeMB &&
 		c.OperationTimeoutSeconds == other.OperationTimeoutSeconds &&
 		(c.Balloon == other.Balloon || c.Balloon != nil && other.Balloon != nil && *c.Balloon == *other.Balloon) &&
+		(c.SharedFS == other.SharedFS || c.SharedFS != nil && other.SharedFS != nil &&
+			c.SharedFS.Enabled == other.SharedFS.Enabled && slices.Equal(c.SharedFS.Exports, other.SharedFS.Exports)) &&
 		slices.Equal(NormalizeTemplates(c.Templates), NormalizeTemplates(other.Templates))
 }
 

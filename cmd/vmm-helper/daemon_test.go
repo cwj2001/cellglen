@@ -269,6 +269,48 @@ func TestDaemonServerRejectsForbiddenVerbs(t *testing.T) {
 	}
 }
 
+func TestDaemonDispatchesLiveVolumesAndSharedMemfdSpawn(t *testing.T) {
+	dir := t.TempDir()
+	policy := filepath.Join(dir, "policy.json")
+	atomicWriteFile(t, policy, []byte(`{"gen":1}`))
+	slots := filepath.Join(dir, "slots")
+	uffdMust(t, os.Mkdir(slots, 0700))
+	record, err := json.Marshal(state{ID: "vm", Index: 1, SpawnConfiguration: firecracker.SpawnConfiguration{VolumeSlots: 1}})
+	uffdMust(t, err)
+	uffdMust(t, os.WriteFile(filepath.Join(slots, "1.json"), record, 0600))
+
+	srv := newDaemonServer(filepath.Join(shortSocketDir(t), "d.sock"), policy, nil)
+	srv.lockPolicy = func(path string) (io.Closer, error) { return unprivLockPolicy(path, false) }
+	srv.verifyPeer = func(cred unix.Ucred, cfg firecracker.JailConfig) error {
+		if int(cred.Uid) != cfg.NodeUID {
+			return errors.New("unexpected peer UID")
+		}
+		return nil
+	}
+	srv.openAuth = func(reaper *pidfdReaper) (*authority, error) {
+		files, err := os.Open(slots)
+		if err != nil {
+			return nil, err
+		}
+		return &authority{slots: files, config: testDaemonConfig(os.Geteuid()), reaper: reaper, slotFileCheck: allowSlotFile}, nil
+	}
+	sock := startTestDaemonServer(t, srv)
+	for _, tc := range []struct {
+		verb, args, input, want string
+	}{
+		{"vol-attach", "--id vm --slot 0 --image /tmp/disk --read-only", "", "guest not started"},
+		{"vol-detach", "--id vm --slot 0", "", "guest not started"},
+		{"spawn", "--id vm --slot 1 --no-nic --shared-memfd", `{}`, "requires --uffd"},
+		{"spawn", "--id vm --slot 1 --no-nic --snapshot snap --uffd --shared-memfd", `{"vsock":{"guest_cid":3,"uds_path":"/vsock/vsock.sock"}}`, "slot already reserved"},
+		{"boot", "--id vm --slot 1 --mode load --shared-memfd", "", "flag not supported"},
+	} {
+		result, _, err := rawDaemonRPC(sock, tc.verb, strings.Fields(tc.args), []byte(tc.input))
+		if err != nil || result.OK || !strings.Contains(result.Error, tc.want) {
+			t.Errorf("%s %s: %+v (%v), want %q", tc.verb, tc.args, result, err, tc.want)
+		}
+	}
+}
+
 func TestDaemonServerPolicyLockAndReload(t *testing.T) {
 	if os.Getegid() == 0 {
 		t.Skip("test expects non-zero GID peer")

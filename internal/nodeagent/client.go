@@ -37,6 +37,8 @@ var _ NetworkUpdateService = (*Client)(nil)
 var _ NetworkUpdateService = (*Agent)(nil)
 var _ TemplateSyncService = (*Client)(nil)
 var _ TemplateSyncService = (*Agent)(nil)
+var _ LiveVolumeService = (*Client)(nil)
+var _ LiveVolumeService = (*Agent)(nil)
 
 func NewClient(c ClientConfig) (*Client, error) {
 	if !identifier.MatchString(c.NodeID) || c.ClusterID == "" || c.ControllerIdentity == "" || c.ControllerIdentity == c.NodeID || c.Worker.CPUCount < 1 || c.Worker.MemoryMB < 1 || c.Worker.DiskSizeMB < 1 || c.Worker.OperationTimeoutSeconds < 1 {
@@ -78,7 +80,7 @@ func headers(r *http.Request, node, inc, cluster string, generation uint64) {
 }
 func (c *Client) call(ctx context.Context, q command) (response, error) {
 	uncertain := func(code string) (response, error) {
-		if q.Operation == "diagnostics" || q.Operation == "egressAudit" {
+		if q.Operation == "diagnostics" || q.Operation == "egressAudit" || q.Operation == volumeListOperation {
 			return response{}, &Error{Code: code, Cleaned: true}
 		}
 		return pending(), &Error{Code: code, Pending: true, Started: true}
@@ -141,20 +143,28 @@ func (c *Client) call(ctx context.Context, q command) (response, error) {
 	}
 	var out response
 	maxBytes := int64(2<<20) + 1
-	if q.Operation == "diagnostics" || q.Operation == "egressAudit" {
+	liveVolume := isLiveVolumeOperation(q.Operation)
+	switch {
+	case liveVolume:
+		maxBytes = maxLiveVolumeResponseBytes + 1
+	case q.Operation == "diagnostics" || q.Operation == "egressAudit":
 		maxBytes = diagnostics.MaxResponseBytes + 1
 	}
 	body := &io.LimitedReader{R: res.Body, N: maxBytes}
-	d := json.NewDecoder(body)
-	d.DisallowUnknownFields()
-	var extra any
-	if d.Decode(&out) != nil || d.Decode(&extra) != io.EOF {
-		return uncertain("response_uncertain")
+	if liveVolume {
+		out, e = decodeLiveVolumeResponse(body, q)
+		if e != nil {
+			return uncertain("response_uncertain")
+		}
+	} else {
+		d := json.NewDecoder(body)
+		d.DisallowUnknownFields()
+		var extra any
+		if d.Decode(&out) != nil || d.Decode(&extra) != io.EOF {
+			return uncertain("response_uncertain")
+		}
 	}
-	if (q.Operation == "diagnostics" || q.Operation == "egressAudit") && maxBytes-body.N > diagnostics.MaxResponseBytes {
-		return uncertain("response_uncertain")
-	}
-	if q.Operation != "diagnostics" && q.Operation != "egressAudit" && maxBytes-body.N > 2<<20 {
+	if body.N == 0 {
 		return uncertain("response_uncertain")
 	}
 	if (q.Operation == "info" || q.Operation == "proof") && out.Info != nil && validateInfoResponse(out, int(maxBytes-body.N)) != nil {

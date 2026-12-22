@@ -23,7 +23,7 @@ Sandboxes & Templates:
   sandbox           Create, inspect, suspend, step, rewind, and delete sandboxes
   exec              Run and manage commands inside a sandbox
   file              Read, write, list, and manage files inside a sandbox
-  tcp               Forward local TCP or stdio to a sandbox raw TCP port
+  tcp               Forward TCP or mint a short-lived native TLS endpoint
   snapshot          Create, inspect, restore, and delete local snapshots
   checkpoint        Manage and restore shared checkpoints
   volumes           Create, list, inspect, and delete writable volumes
@@ -528,6 +528,7 @@ Subcommands:
   sandbox step        SID STEP [--overwrite]
   sandbox steps       SID
   sandbox rewind      SID STEP
+` + sandboxVolumeHelp + `
 ` + rolloutHelp + `
   sandbox delete      ID
 
@@ -558,11 +559,20 @@ All sandbox subcommands (including protocol-level create-intent and receipts):
   sandbox step SID STEP [--overwrite]
   sandbox steps SID
   sandbox rewind SID STEP
+` + sandboxVolumeHelp + `
 ` + rolloutHelp + `
   sandbox delete ID [--receipt NEW_FILE]
 `
 
+const sandboxVolumeHelp = `  sandbox volume attach SID VOLUME_ID [--mount-path PATH] [--read-only]
+  sandbox volume detach SID VOLUME_ID
+  sandbox volume list SID`
+
 const tcpHelp = `Usage: cellglen tcp forward SID PORT [--listen ADDR | --stdio] [--handle FILE]
+       cellglen tcp endpoint SID --port PORT [--ttl-seconds 300] [-o json]
+
+The endpoint command uses the management profile to mint a TLS hostname.
+Treat it as a bearer credential; its lifetime must be 10 to 3600 seconds.
 
 Forward local TCP connections to a sandbox port. Opt in to each port with
 tcpPorts when creating the sandbox. By default, the command uses the cached
@@ -573,6 +583,7 @@ handle from 'sandbox create' or 'sandbox connect'. Use --handle FILE to override
 
 Examples:
   cellglen tcp forward SID 8080 --listen 127.0.0.1:8080
+  cellglen tcp endpoint SID --port 6379 --ttl-seconds 60
   ssh -o ProxyCommand="cellglen tcp forward SID 22 --stdio" user@SID
 `
 

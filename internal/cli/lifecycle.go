@@ -48,6 +48,8 @@ type createRequest struct {
 	Timeout          int               `json:"timeout,omitempty"`
 	AutoPause        *bool             `json:"autoPause,omitempty"`
 	TCPPorts         []uint16          `json:"tcpPorts,omitempty"`
+	HTTPPorts        json.RawMessage   `json:"httpPorts,omitempty"`
+	SharedDirs       json.RawMessage   `json:"sharedDirs,omitempty"`
 	Metadata         map[string]string `json:"metadata,omitempty"`
 	EnvVars          map[string]string `json:"envVars,omitempty"`
 	Internet         json.RawMessage   `json:"allow_internet_access,omitempty"`

@@ -74,6 +74,9 @@ func (i *instanceDTO) UnmarshalJSON(data []byte) error {
 	return nil
 }
 func (q command) MarshalJSON() ([]byte, error) {
+	if isLiveVolumeOperation(q.Operation) {
+		return marshalLiveVolumeCommand(q)
+	}
 	if q.Operation == "lifetimeSet" || q.Timeout != nil {
 		if !validCommand(q) {
 			return nil, errors.New("invalid lifetime command")
@@ -93,6 +96,9 @@ func (q *command) UnmarshalJSON(data []byte) error {
 	}
 	if json.Unmarshal(data, &header) != nil {
 		return errors.New("invalid persisted command")
+	}
+	if isLiveVolumeOperation(header.Operation) {
+		return unmarshalLiveVolumeCommand(data, q, header.Operation)
 	}
 	if header.Format == 3 && header.Operation == "lifetimeSet" {
 		var value lifetimeCommandWire

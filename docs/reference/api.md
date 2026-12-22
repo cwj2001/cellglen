@@ -102,6 +102,8 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 - **`templateID`**: ID of a prebuilt template (`404` if all nodes are observed and none holds it; `503` if availability is unknown or no matching node can accept work). Omission uses controller `templateId`, or returns `400` if there is no default. A snapshot ID restores on its owning node into a new identity, inheriting the captured workload policy, `metadata`, and `envVars` (newly supplied `metadata` and `envVars` are validated but ignored on snapshot restore).
 - **`storageMode` / `storageBindingID`**: `"none"` (no binding ID), `"binding"` + `storageBindingID`, or omit both to select `defaultStorageBindingID` if configured, else `"none"` if `defaultStorageMode: "none"` (emitted by `cellglen init` and `cellglen cluster init`), else `400`.
 - **`volumeMounts`**: alternative to `storageMode` and `storageBindingID`. A nonempty array must contain one `{"name":"<binding ID>","path":"/dataset"}` entry selecting a configured read-only dataset binding.
+- **`sharedDirs`**: request up to eight named exports, for example `[{"name":"corpus","guestPath":"/mnt/corpus","readOnly":true}]`. Paths must be absolute, canonical, and non-overlapping. Do not supply a host path. Omitting `readOnly` requests write access. A missing export, disabled sharing, or write request on a read-only export returns `409`; malformed mounts return `400`. A `base-vsock` guest with no other network requirements stays air-gapped.
+- **`httpPorts`**: restrict this sandbox to the specified application ports within the node policy. An empty array blocks all application HTTP traffic. Port `49983` is reserved for `envd`.
 - **`timeout`**: integer seconds (`1..maxTimeoutSeconds`, hard ceiling `86400`); omission uses `defaultTimeoutSeconds`.
 - **`deterministic`**: optional `{"seed":1,"fixedClockUnix":0}`. The node supplies `CELLGLEN_ROLLOUT_SEED` and `CELLGLEN_FIXED_CLOCK_UNIX` to the workload and records both values in sandbox metadata. Unknown options return `400`.
 - **`tolerations`**: optional array of up to 32 rules, for example `[{"key":"pool","value":"gpu","effect":"NoSchedule"}]`. A node must match a toleration for every `NoSchedule` taint. `PreferNoSchedule` lowers preference instead. The default operator is `Equal`; `Exists` matches any value and requires the value to be omitted or empty. Tolerations do not override unhealthy node conditions.
@@ -110,6 +112,18 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 - **`tcpPorts`**: optional array of distinct guest ports (`1..65535`, excluding `49983`) exposed through the authenticated [raw TCP tunnel](#raw-tcp-tunnels-tcpports). The grant is bound to the new sandbox ID: snapshots and forks do not inherit it, and snapshot restore cannot set it (`400`).
 - **E2B SDK fields**: `secure` and `autoPauseMemory` are accepted. Non-null `iam` or `mcp` and enabled or malformed `autoResume` (no-op `false`, `null`, and `{"enabled": false}` are accepted) return `400`.
 - **Retries and `Idempotency-Key`**: without a key, each `POST /sandboxes` or `POST /v2/sandboxes` is independent, so set SDK `retries: 0` and do not retry after a lost reply. With a caller-generated key (`1..128` printable ASCII characters, else `400`), identical request bytes and create mode replay the original `201` or `202` response; a different body or mode returns `409`. Failures are not cached as successful admissions. Controllers sharing a PostgreSQL schema (`postgresDsnFile`) share the replay for `10m`, including across restarts. Without PostgreSQL, the cache is local to one controller process (`10m`, up to `8,192` keys). Do not rely on deduplication after expiry or eviction.
+
+### Live workspace volumes
+
+Use the management API key. Enable volumes and build the template with enough `--volume-slots` before starting the sandbox.
+
+| Method and path | Request and result |
+| --- | --- |
+| `POST /v2/sandboxes/{id}/volumes/attach` | `{"volumeID":"work","mountPath":"/mnt/work","readOnly":false}` → `201` with the attachment and slot. The default mount path is `/workspace`. |
+| `GET /v2/sandboxes/{id}/volumes` | `200` with `{"volumes":[...]}` in slot order. |
+| `POST /v2/sandboxes/{id}/volumes/detach` | `{"volumeID":"work"}` → `200` with `{"detached":true}`. Detaching does not delete the volume. |
+
+Close open files before detaching. Busy mounts and conflicting leases return `409`. A disabled or unsupported live-volume service returns `501`.
 
 ### Asynchronous create and readiness
 
@@ -399,7 +413,7 @@ Allowed normalized paths (internal `/init`, `/bootstrap/network-v1`, `/bootstrap
 
 ### Declared application HTTP (`httpPorts`)
 
-- When a node's immutable `httpPorts` includes a guest port (e.g. `8080`), target it via `E2b-Sandbox-Port: 8080` or `Host: 8080-<sandboxID>.<sandboxDomain>`. The relay strips platform headers (`E2b-Sandbox-Id`, `E2b-Sandbox-Port`, `X-Access-Token`, `X-API-KEY`, node authority headers), rewrites `Host`, and preserves application `Authorization`.
+- When both the node policy and the sandbox allow a guest port (e.g. `8080`), target it via `E2b-Sandbox-Port: 8080` or `Host: 8080-<sandboxID>.<sandboxDomain>`. The relay strips platform headers (`E2b-Sandbox-Id`, `E2b-Sandbox-Port`, `X-Access-Token`, `X-API-KEY`, node authority headers), rewrites `Host`, and preserves application `Authorization`.
 - **Public application ports**: ports additionally listed in `publicAppPorts` (excluding `49983`) allow unauthenticated access without `X-Access-Token`; all other declared ports require `X-Access-Token`.
 - **WebSockets**: validated RFC 6455 WebSocket upgrades (`GET`, `Upgrade: websocket`, `Connection: upgrade`, `Sec-WebSocket-Version: 13`, 16-byte base64 `Sec-WebSocket-Key`, no request body) are forwarded on declared `httpPorts`. HTTP `CONNECT` and invalid/non-WebSocket upgrades return `403`.
 - Active HTTP, Connect, and WebSocket streams on both `envd` and app targets follow committed `endAt` and close on expiry, delete, capture, suspension, storage refresh, ambiguous lease commits, or network integrity failures. Data requests wake suspended sandboxes only when created with `autoPause: true`.
@@ -422,6 +436,12 @@ X-Access-Token: <envdAccessToken>
 - **Auth and policy**: `X-Access-Token` is always required (`publicAppPorts` and `httpPorts` never grant TCP access). Missing or wrong tokens return `401`; ports outside `tcpPorts`, `49983`, and malformed upgrades return `403`.
 - **Lifetime**: half-close is preserved in both directions. Tunnels close on lease expiry, delete, suspension, or route changes, and an `autoPause` sandbox is woken by a tunnel request.
 
+### Native TLS endpoints
+
+With a TCP TLS listener configured, send `POST /v2/sandboxes/{id}/tcp-endpoint` with the management key and `{"port":6379,"ttlSeconds":300}`. The port must be in the running sandbox's `tcpPorts` and allowed by its node. Lifetime is `10..3600` seconds (default `300`). The `200` response contains `host`, `port`, `sandboxPort`, `expiresAt`, and `tls: true`.
+
+Connect with TLS from the first byte, using the returned hostname as SNI. The gateway terminates TLS and forwards raw bytes to the sandbox. The hostname is a short-lived bearer credential: keep it out of logs and use trusted DNS. The node still enforces the live sandbox lease and port policy.
+
 ## Internal operator and transport routes
 
 Internal routes require verified TLS 1.3 role-mTLS certificates (never `X-API-KEY`):
@@ -431,7 +451,8 @@ Internal routes require verified TLS 1.3 role-mTLS certificates (never `X-API-KE
 | `POST /internal/nodes/heartbeat` | Node role + matching `clusterId`/node/incarnation headers |
 | `GET /internal/nodes` | Controller role: registered nodes, incarnations, leases, and `accepting` state (`cellglen node list`) |
 | `GET /internal/nodes/{id}/sandboxes` | Controller role, no query parameters: `200` `{nodeId, items}`; `404` for an unknown node, `503` if its catalog cannot be read. |
-| `GET /internal/nodes/{id}/policy` | Controller role: joined desired policy `{id, incarnation, revision, state, maxInstances, maxSnapshots}` (`cellglen node policy get`) |
+| `GET /internal/nodes/{id}/policy` | Controller role: joined desired policy `{id, incarnation, revision, state, maxInstances, maxSnapshots, httpPortPolicy?}` (`cellglen node policy get`) |
+| `POST /internal/nodes/{id}/policy` | Controller role: update a direct-peer node's application ports with `{"httpPortPolicy":{"mode":"allowlist","ports":[6379],"ranges":[{"min":3000,"max":3009}]}}`. Mode `any_app` permits any application port except `49983`; `{"httpPortPolicy":{}}` restores the configured list. This does not grant public access. |
 | `POST /internal/nodes/{id}/drain` | Controller role: strict 5-field CAS policy action `{actionId, incarnation, expectedRevision, maxInstances, maxSnapshots}` (`cellglen node drain`) |
 | `POST /internal/nodes/{id}/ready` | Controller role: same 5-field CAS body + fresh lease requirement (`cellglen node ready`) |
 | `GET /internal/node-policy-actions/{actionId}` | Controller role: durable `decision`, historical `application`, and current `relevance` (`cellglen node action`) |

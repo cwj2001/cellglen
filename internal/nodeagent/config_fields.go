@@ -28,6 +28,16 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 		return c, err
 	}
 	c.Worker.Templates = worker.NormalizeTemplates(c.Worker.Templates)
+	if cfg := c.Worker.SharedFS; cfg != nil {
+		if err := cfg.Validate(); err != nil {
+			return c, err
+		}
+		// The private journal and the admission projection must describe
+		// the same immutable grants as the worker's pinned export manager.
+		cloned := *cfg
+		cloned.Exports = slices.Clone(cfg.Exports)
+		c.Worker.SharedFS = &cloned
+	}
 	if len(c.Worker.Templates) == 0 {
 		if !identifier.MatchString(c.TemplateID) {
 			return c, errors.New("invalid node agent identity or profile")
@@ -228,6 +238,11 @@ func validateTemplateCacheDir(c Config, cache string, localPaths bool) error {
 	}
 	for _, spec := range c.Worker.Templates {
 		paths = append(paths, spec.Dir)
+	}
+	if cfg := c.Worker.SharedFS; cfg != nil && cfg.Enabled {
+		for _, export := range cfg.Exports {
+			paths = append(paths, export.HostPath)
+		}
 	}
 	if c.TemplateStore != nil {
 		paths = append(paths, c.TemplateStore.LocalDir)

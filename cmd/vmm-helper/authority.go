@@ -1002,24 +1002,36 @@ func (h *authority) openReadOnlyImage(path string) (*os.File, error) {
 	return os.Open(fdPath(int(pin.Fd())))
 }
 
-// Resolve the disk and optional listener relative to the same VM inode,
+// Resolve the disk and optional listeners relative to the same VM inode,
 // even if the node renames the directory during spawn.
-func (h *authority) spawnInputs(s spawnSpec) (disk, snapState, backend *os.File, err error) {
+func (h *authority) spawnInputs(s spawnSpec) (disk, snapState, backend, sharedFS *os.File, err error) {
 	vm, err := beneath(h.home, "vms/"+s.ID, unix.O_PATH|unix.O_DIRECTORY, 0)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	defer vm.Close()
 	disk, err = h.input(vm, "rootfs.ext4", false)
-	if err != nil || s.Snapshot == "" {
-		return disk, nil, nil, err
-	}
-	snapState, backend, err = h.restoreInputs(vm, s.Snapshot, s.UFFD)
 	if err != nil {
-		disk.Close()
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
-	return disk, snapState, backend, nil
+	if s.Configuration.SharedFSSock != "" {
+		sharedFS, err = h.vmSocket(vm, firecracker.SharedFSSocketName)
+		if err != nil {
+			disk.Close()
+			return nil, nil, nil, nil, err
+		}
+	}
+	if s.Snapshot != "" {
+		snapState, backend, err = h.restoreInputs(vm, s.Snapshot, s.UFFD)
+		if err != nil {
+			disk.Close()
+			if sharedFS != nil {
+				sharedFS.Close()
+			}
+			return nil, nil, nil, nil, err
+		}
+	}
+	return disk, snapState, backend, sharedFS, nil
 }
 
 // Pin exactly one RAM source. In particular a diff restore has no memory
@@ -1035,7 +1047,7 @@ func (h *authority) restoreInputs(vm *os.File, snapshot string, uffd bool) (snap
 		return nil, nil, err
 	}
 	if uffd {
-		backend, err = h.uffdSocket(vm)
+		backend, err = h.vmSocket(vm, firecracker.UFFDSocketName)
 	} else {
 		backend, err = h.input(dir, "snapshot.mem", true)
 	}
@@ -1046,18 +1058,19 @@ func (h *authority) restoreInputs(vm *os.File, snapshot string, uffd bool) (snap
 	return snapState, backend, nil
 }
 
-func (h *authority) uffdSocket(vm *os.File) (*os.File, error) {
+// The name is a helper constant, never a host path from the spawn request.
+func (h *authority) vmSocket(vm *os.File, name string) (*os.File, error) {
 	dir, err := statFile(vm)
 	if err != nil {
 		return nil, err
 	}
-	sock, err := beneath(vm, firecracker.UFFDSocketName, unix.O_PATH, 0)
+	sock, err := beneath(vm, name, unix.O_PATH, 0)
 	if err != nil {
-		return nil, fmt.Errorf("open UFFD socket: %w", err)
+		return nil, fmt.Errorf("open %s: %w", name, err)
 	}
 	st, err := statFile(sock)
 	if err == nil {
-		err = firecracker.ValidateUFFDSocket(&dir, &st, h.config.NodeUID)
+		err = firecracker.ValidateVMSocket(&dir, &st, h.config.NodeUID)
 	}
 	if err != nil {
 		sock.Close()

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -119,16 +120,21 @@ func TestSharedMemfdSpawnCustody(t *testing.T) {
 	}
 }
 
-func TestAirGappedLoadRequiresCapturedNICFreeVsockConfiguration(t *testing.T) {
+func TestLoadRequiresCapturedVsockConfiguration(t *testing.T) {
 	for _, tc := range []struct {
 		name, config string
+		cid          uint32
+		gapped       bool
 		valid        bool
 	}{
-		{"matching", `{"network-interfaces":[],"vsock":{"guest_cid":3,"uds_path":"/vsock/vsock.sock"}}`, true},
-		{"missing", `{"network-interfaces":[]}`, false},
-		{"wrong path", `{"vsock":{"guest_cid":3,"uds_path":"/vsock/other"}}`, false},
-		{"wrong CID", `{"vsock":{"guest_cid":7,"uds_path":"/vsock/vsock.sock"}}`, false},
-		{"has NIC", `{"network-interfaces":[{"iface_id":"eth0","host_dev_name":"tap0"}],"vsock":{"guest_cid":3,"uds_path":"/vsock/vsock.sock"}}`, false},
+		{"legacy matching", `{"network-interfaces":[],"vsock":{"guest_cid":3,"uds_path":"/vsock/vsock.sock"}}`, 3, true, true},
+		{"missing", `{"network-interfaces":[]}`, 3, true, false},
+		{"wrong path", `{"vsock":{"guest_cid":3,"uds_path":"/vsock/other"}}`, 3, true, false},
+		{"legacy wrong CID", `{"vsock":{"guest_cid":7,"uds_path":"/vsock/vsock.sock"}}`, 3, true, false},
+		{"unexpected NIC", `{"network-interfaces":[{"iface_id":"eth0","host_dev_name":"tap0"}],"vsock":{"guest_cid":3,"uds_path":"/vsock/vsock.sock"}}`, 3, true, false},
+		{"networked sharedfs matching", `{"network-interfaces":[{"iface_id":"eth0","host_dev_name":"tap0"}],"vsock":{"guest_cid":9,"uds_path":"/vsock/vsock.sock"}}`, 9, false, true},
+		{"air-gapped sharedfs matching", `{"network-interfaces":[],"vsock":{"guest_cid":9,"uds_path":"/vsock/vsock.sock"}}`, 9, true, true},
+		{"networked sharedfs wrong CID", `{"network-interfaces":[{"iface_id":"eth0","host_dev_name":"tap0"}],"vsock":{"guest_cid":3,"uds_path":"/vsock/vsock.sock"}}`, 9, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			run, err := os.Open(shortSocketDir(t))
@@ -148,7 +154,8 @@ func TestAirGappedLoadRequiresCapturedNICFreeVsockConfiguration(t *testing.T) {
 			go func() { _ = server.Serve(listener) }()
 			client := monitorClient(run)
 			defer client.CloseIdleConnections()
-			if err := verifyAirGappedRestore(t.Context(), client); (err == nil) != tc.valid {
+			expected := &firecracker.VsockConfig{GuestCID: tc.cid, UDSPath: "/vsock/vsock.sock"}
+			if err := verifyRestoreVsock(t.Context(), client, tc.gapped, expected); (err == nil) != tc.valid {
 				t.Fatalf("monitor configuration accepted=%t, want=%t (%v)", err == nil, tc.valid, err)
 			}
 		})
@@ -195,6 +202,56 @@ func TestRootColdBootWritableDrivesAndEntropy(t *testing.T) {
 	}
 	if !reflect.DeepEqual(requests["/actions"], map[string]any{"action_type": "InstanceStart"}) {
 		t.Errorf("unexpected PUT /actions: %v", requests["/actions"])
+	}
+}
+
+func TestSharedFSFirstExecutionKeepsRestoredDevicePaused(t *testing.T) {
+	c := networkConfig()
+	const slotID = 7
+	inventory := []netip.Addr{netip.MustParseAddr("192.0.2.10")}
+	for _, airGapped := range []bool{false, true} {
+		for _, mode := range []string{"cold", "load"} {
+			t.Run(fmt.Sprintf("%s/airgapped=%t", mode, airGapped), func(t *testing.T) {
+				s := state{ID: "vm", Index: slotID, AirGapped: airGapped, SpawnConfiguration: firecracker.SpawnConfiguration{
+					SharedFSSock: "/var/lib/node/vms/vm/sharedfs.sock",
+					Vsock:        &firecracker.VsockConfig{GuestCID: 9, UDSPath: "/vsock/vsock.sock"},
+				}}
+				if !airGapped {
+					plan, err := prepareNetwork(c, slotID, firecracker.NetworkRequest{}, inventory)
+					uffdMust(t, err)
+					s.Policy = &plan.Policy
+				}
+				if mode == "cold" {
+					s.SpawnConfiguration.VCPUs, s.SpawnConfiguration.MemoryMiB = 1, 64
+				} else {
+					s.SnapshotID = "captured"
+				}
+				var requests []string
+				err := executeFirstGuest(t.Context(), c, firstExecutionState{state: s}, mode, inventory, func(_ context.Context, method, path string, body any) error {
+					requests = append(requests, method+" "+path)
+					switch path {
+					case "/vsock":
+						raw, err := json.Marshal(body)
+						if err != nil || string(raw) != `{"guest_cid":9,"uds_path":"/vsock/vsock.sock"}` {
+							t.Errorf("PUT /vsock = %s (%v)", raw, err)
+						}
+					case "/snapshot/load":
+						if load := body.(map[string]any); load["resume_vm"] != false {
+							t.Errorf("shared guest may resume with incompatible vsock: %v", load)
+						}
+					}
+					return nil
+				})
+				uffdMust(t, err)
+				if mode == "load" {
+					if want := []string{"PUT /snapshot/load"}; !reflect.DeepEqual(requests, want) {
+						t.Fatalf("restored devices were reconfigured, or guest was resumed: %v", requests)
+					}
+				} else if len(requests) < 2 || !reflect.DeepEqual(requests[len(requests)-2:], []string{"PUT /vsock", "PUT /actions"}) {
+					t.Fatalf("cold guest started without a slot-specific vsock: %v", requests)
+				}
+			})
+		}
 	}
 }
 
@@ -284,11 +341,11 @@ func TestRootRestoreReplacesVolumeImagesBeforeResume(t *testing.T) {
 	}
 	slot := state{ID: "owned", Index: 1, Policy: &input.Policy, Restore: true}
 	slot.recordSpawn(spawnSpec{Snapshot: "captured", Configuration: firecracker.SpawnConfiguration{
-		VolumeSlots: 3, VolumePaths: []string{"/host/one", "/host/two"},
+		VolumeSlots: 3, VolumePaths: []string{"/host/one", firecracker.JailVolumePlaceholder(1), "/host/three"},
 	}}, firecracker.RunIdentity{PID: 123})
 	rejected := errors.New("drive rejected")
 	for _, fail := range []bool{false, true} {
-		want := []string{"PUT /snapshot/load", "PATCH /drives/vol0", "PATCH /drives/vol1"}
+		want := []string{"PUT /snapshot/load", "PATCH /drives/vol0", "PATCH /drives/vol2"}
 		if !fail {
 			want = append(want, "PATCH /vm")
 		}
@@ -298,13 +355,13 @@ func TestRootRestoreReplacesVolumeImagesBeforeResume(t *testing.T) {
 			switch path {
 			case "/snapshot/load":
 				assertSnapshotLoad(t, body, "File", "/restore/snapshot.mem", false)
-			case "/drives/vol0", "/drives/vol1":
+			case "/drives/vol0", "/drives/vol2":
 				id := path[len("/drives/"):]
 				expected := map[string]string{"drive_id": id, "path_on_host": "/attachments/" + id}
 				if !reflect.DeepEqual(body, expected) {
 					t.Errorf("%s: got %v, want %v", path, body, expected)
 				}
-				if fail && id == "vol1" {
+				if fail && id == "vol2" {
 					return rejected
 				}
 			case "/vm":

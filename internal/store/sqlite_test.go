@@ -261,7 +261,11 @@ func TestOpenLocalLifecyclePolicyAndRestart(t *testing.T) {
 	}
 
 	// Reopen the existing policy as a v1 database, without the template tables.
-	if _, err := s.db.ExecContext(ctx, `DROP TABLE managed_template_names; DROP TABLE managed_templates; UPDATE schema_version SET version=1`); err != nil {
+	if _, err := s.db.ExecContext(ctx, `DROP TABLE managed_template_names; DROP TABLE managed_templates;
+ALTER TABLE node_policy DROP COLUMN http_port_policy;
+ALTER TABLE node_policy_actions DROP COLUMN request_http_port_policy;
+ALTER TABLE node_policy_actions DROP COLUMN policy_http_port_policy;
+UPDATE schema_version SET version=1`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -286,7 +290,7 @@ func TestOpenLocalLifecyclePolicyAndRestart(t *testing.T) {
 	}
 	defer reopened.Close()
 	var version int
-	if err := reopened.db.QueryRowContext(ctx, "SELECT version FROM schema_version WHERE singleton=1").Scan(&version); err != nil || version != 2 {
+	if err := reopened.db.QueryRowContext(ctx, "SELECT version FROM schema_version WHERE singleton=1").Scan(&version); err != nil || version != 3 {
 		t.Fatalf("SQLite schema upgrade: version=%d, err=%v", version, err)
 	}
 	got, err := reopened.NodePolicy(ctx, "local")

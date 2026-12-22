@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
 // All callers supply fixed stages/reasons; identities and budget metadata are
@@ -58,15 +59,17 @@ func logSuspensionFailure(ctx context.Context, i core.Instance, key, stage, reas
 // the envd freeze ACK here permits pause redelivery without contacting a paused
 // guest, and prevents adoption of an externally paused execution.
 type suspensionWitness struct {
-	Version          int         `json:"version"`
-	Identity         string      `json:"identity"`
-	Run              RunIdentity `json:"run"`
-	Cycle            uint64      `json:"cycle"`
-	Phase            string      `json:"phase"`
-	SnapshotID       string      `json:"snapshotId,omitempty"`
-	FreezeKey        string      `json:"freezeKey"`
-	OperationKey     string      `json:"operationKey"`
-	FrozenEnvdSHA256 string      `json:"frozenEnvdSHA256,omitempty"`
+	Version          int                              `json:"version"`
+	Identity         string                           `json:"identity"`
+	Run              RunIdentity                      `json:"run"`
+	Cycle            uint64                           `json:"cycle"`
+	Phase            string                           `json:"phase"`
+	SnapshotID       string                           `json:"snapshotId,omitempty"`
+	FreezeKey        string                           `json:"freezeKey"`
+	OperationKey     string                           `json:"operationKey"`
+	FrozenEnvdSHA256 string                           `json:"frozenEnvdSHA256,omitempty"`
+	SharedDirs       []firecracker.SharedDirMountSpec `json:"sharedDirs,omitempty"`
+	SharedFSSlot     int                              `json:"sharedFSSlot,omitempty"`
 }
 
 func suspensionIdentity(i core.Instance) string {
@@ -109,6 +112,15 @@ func suspensionIdentityV1(i core.Instance) (string, bool) {
 }
 
 func validSuspensionWitnessIdentity(i core.Instance, record *suspensionWitness) bool {
+	if len(record.SharedDirs) == 0 {
+		if record.SharedFSSlot != 0 {
+			return false
+		}
+	} else if record.Version == 1 || firecracker.ValidateSharedDirMounts(record.SharedDirs) != nil {
+		return false
+	} else if _, err := firecracker.SlotGuestCID(record.SharedFSSlot); err != nil {
+		return false
+	}
 	if record.Version == 1 {
 		if record.FrozenEnvdSHA256 != "" {
 			return false
@@ -166,10 +178,10 @@ func (w *Worker) readSuspension(i core.Instance) (*suspensionWitness, error) {
 	defer f.Close()
 	var record suspensionWitness
 	stat, err := f.Stat()
-	if err != nil || stat.Size() > 16<<10 {
+	if err != nil || stat.Size() > maxSharedFSMetadataBytes {
 		return nil, errors.New("invalid suspension execution evidence size")
 	}
-	d := json.NewDecoder(io.LimitReader(f, 16<<10))
+	d := json.NewDecoder(io.LimitReader(f, maxSharedFSMetadataBytes))
 	d.DisallowUnknownFields()
 	if d.Decode(&record) != nil || record.Cycle == 0 || !validSuspensionWitnessIdentity(i, &record) || record.Run.PID <= 1 || record.Run.StartTicks == 0 || record.FreezeKey == "" || record.OperationKey == "" {
 		return nil, errors.New("suspension execution evidence mismatch")

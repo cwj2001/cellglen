@@ -81,6 +81,8 @@ type Server struct {
 	initialized    atomic.Bool
 	storageClaimed atomic.Bool
 	initLock       *ctxLock
+	sharedFSMu     sync.Mutex
+	sharedMounts   *sharedMountGroup // guarded by sharedFSMu
 	tokens         tokenStore
 	restoreHook    atomic.Pointer[restoreHook]
 
@@ -245,6 +247,7 @@ func (s *Server) pid1ReapLoop() {
 func (s *Server) Close() {
 	s.reapOnce.Do(func() { close(s.reapStop) })
 	s.shutdownCancel()
+	_ = s.ShutdownSharedFS()
 	s.watchers.closeAll()
 	s.procs.shutdownAll()
 	_ = s.shells.Close()
@@ -375,6 +378,8 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleStorageBootstrap(w, r)
+	case "/bootstrap/sharedfs-v1":
+		s.HandleBootstrapSharedFS(w, r)
 	case "/bootstrap/network-v1":
 		if r.Method != http.MethodPost {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")

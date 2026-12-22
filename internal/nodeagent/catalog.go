@@ -67,6 +67,7 @@ func (a *Agent) describe(ctx context.Context, prove bool) response {
 	info.HTTPPorts = append([]int(nil), a.cfg.HTTPPorts...)
 	info.DynamicHTTPPorts = a.directPeer != nil
 	info.HTTPPortPolicy = policy.HTTPPortPolicy.clone()
+	info.SharedFSExports = maps.Clone(a.sharedFSExports)
 	if prove {
 		a.mu.Lock()
 		defer a.mu.Unlock()

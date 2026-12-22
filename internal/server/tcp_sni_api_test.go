@@ -11,13 +11,135 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/datagateway"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/worker"
 )
+
+type policyDirectPeerEngine struct{ *controllerStateEngine }
+
+func (e policyDirectPeerEngine) DirectPeerAddr(string) (netip.Addr, error) {
+	return netip.AddrFrom4([4]byte{127, 0, 0, 1}), nil
+}
+
+func dialSignedTCP(t *testing.T, addr, host string, roots *x509.CertPool) *tls.Conn {
+	t.Helper()
+	// The fixture CA signs loopback, not the ephemeral bearer hostname.
+	// Still verify the peer against the pinned CA while sending signed SNI.
+	c, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", addr, &tls.Config{
+		ServerName: host, InsecureSkipVerify: true,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			_, err := cs.PeerCertificates[0].Verify(x509.VerifyOptions{Roots: roots, DNSName: "127.0.0.1"})
+			return err
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetDeadline(time.Now().Add(4 * time.Second))
+	return c
+}
+
+func TestControllerNodeHTTPPortPolicy(t *testing.T) {
+	f := newControllerHTTPFixtureWithEngine(t, nil, 1, 1, func(cfg *Config) {
+		cfg.TCPTLSListen, cfg.TCPDomain = "127.0.0.1:0", "apps.example"
+	}, func(_ int, cfg *nodeagent.Config) {
+		cfg.HTTPPorts = []int{8080}
+	}, func(e *controllerStateEngine, _ *worker.NodeResources) worker.Engine {
+		return policyDirectPeerEngine{e}
+	})
+	const path = "/internal/nodes/node-a/policy"
+	const create = "/v2/sandboxes"
+	const anyApp = `{"httpPortPolicy":{"mode":"any_app"}}`
+	const rangeOnly = `{"httpPortPolicy":{"mode":"allowlist","ranges":[{"min":3000,"max":3009}]}}`
+	createSandbox := func(ports string, want int) string {
+		t.Helper()
+		v := f.request(f.public, "POST", create, `{"envVars":{"PRIVATE":"retained"},`+ports+`}`, nil, want)
+		id, _ := v["sandboxID"].(string)
+		return id
+	}
+	f.request(f.public, "POST", path, anyApp, nil, 403)
+	f.request(f.admin, "POST", path, `{"httpPortPolicy":{"mode":"allowlist","ranges":[{"min":49982,"max":49984}]}}`, nil, 400)
+	createSandbox(`"tcpPorts":[6379]`, 503)
+	createSandbox(`"httpPorts":[3000]`, 503)
+	f.request(f.admin, "POST", path, anyApp, nil, 204)
+	createSandbox(`"tcpPorts":[49983]`, 400)
+	createSandbox(`"httpPorts":[49983]`, 400)
+	backend, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	if backend.Addr().(*net.TCPAddr).Port == core.EnvdPort {
+		// Leave the reserved port bound until the test has its application port.
+		backend, err = net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer backend.Close()
+	}
+	port := backend.Addr().(*net.TCPAddr).Port
+	go func() {
+		conn, err := backend.Accept()
+		if err == nil {
+			defer conn.Close()
+			conn.SetDeadline(time.Now().Add(5 * time.Second))
+			io.Copy(conn, conn)
+		}
+	}()
+	id := createSandbox(fmt.Sprintf(`"tcpPorts":[6379,%d],"httpPorts":[3000]`, port), 201)
+	endpoint := create + "/" + id + "/tcp-endpoint"
+	issued := f.request(f.public, "POST", endpoint, fmt.Sprintf(`{"port":%d}`, port), nil, 200)
+	tcpAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(issued["port"].(float64))))
+	c := dialSignedTCP(t, tcpAddr, issued["host"].(string), f.public.Transport.(*http.Transport).TLSClientConfig.RootCAs)
+	defer c.Close()
+	if _, err := io.WriteString(c, "PING"); err != nil {
+		t.Fatal(err)
+	}
+	var reply [4]byte
+	if _, err := io.ReadFull(c, reply[:]); err != nil || string(reply[:]) != "PING" {
+		t.Fatalf("dynamic direct-peer relay: %q, %v", reply, err)
+	}
+
+	f.state(0, "drain")
+	before := f.request(f.admin, "GET", path, "", nil, 200)
+	f.request(f.admin, "POST", path, rangeOnly, nil, 204)
+	var netErr net.Error
+	if _, err := c.Read(reply[:]); err == nil || errors.As(err, &netErr) && netErr.Timeout() {
+		t.Fatalf("policy revocation did not close the live relay: %v", err)
+	}
+	after := f.request(f.admin, "GET", path, "", nil, 200)
+	if after["state"] != "draining" || after["maxInstances"] != before["maxInstances"] ||
+		after["maxSnapshots"] != before["maxSnapshots"] || after["revision"] != before["revision"].(float64)+1 {
+		t.Fatalf("port-only update changed unrelated policy: before=%v after=%v", before, after)
+	}
+	f.request(f.public, "POST", endpoint, `{"port":6379}`, nil, 403)
+	f.request(f.public, "DELETE", create+"/"+id, "", nil, 204)
+	f.state(0, "ready")
+	createSandbox(`"tcpPorts":[6379]`, 503)
+	createSandbox(`"httpPorts":[3010]`, 503)
+	id = createSandbox(`"httpPorts":[3000],"tcpPorts":[3009]`, 201)
+	f.request(f.public, "DELETE", create+"/"+id, "", nil, 204)
+	f.request(f.admin, "POST", path, `{"httpPortPolicy":{}}`, nil, 204)
+	createSandbox(`"httpPorts":[3000]`, 503)
+	createSandbox(`"httpPorts":[8080]`, 201)
+
+	if err := f.app.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if probe, err := net.DialTimeout("tcp", tcpAddr, time.Second); err == nil {
+		probe.Close()
+		t.Fatal("controller shutdown left its colocated TCP listener open")
+	}
+}
 
 func TestMintTCPEndpointAndRelay(t *testing.T) {
 	for _, remote := range []bool{false, true} {
@@ -52,13 +174,34 @@ func TestMintTCPEndpointAndRelay(t *testing.T) {
 			cfg.HTTPPorts = []int{6379, 6380}
 			cfg.PortMin = backend.Addr().(*net.TCPAddr).Port
 			cfg.PortMax = cfg.PortMin + 2
-			f := newJournalHTTPFixture(t, cfg, engine, remote, httptest.NewServer)
+			ca := newControllerCA(t)
+			files := ca.identity(t, "public-tcp")
+			reload, reloadPath := reloadConfig(t, nil)
+			reload.TCPDomain, reload.TCPTLSListen = "apps.example", "127.0.0.1:0"
+			reload.TCPTLS = &datagateway.PublicTLS{CertFile: files.CertFile, KeyFile: files.KeyFile}
+			reload.APIKeySHA256 = fmtHash("test-api-key")
+			writeReloadConfig(t, reloadPath, reload)
+			hot, err := NewServerHotReloader(reloadPath, &reload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var listener net.Listener
+			done := make(chan error, 1)
+			f := newJournalHTTPFixture(t, cfg, engine, remote, func(handler http.Handler) *httptest.Server {
+				app := handler.(*Server)
+				app.cfg.TCPTLSListen, app.cfg.TCPTLS, app.cfg.hot = reload.TCPTLSListen, reload.TCPTLS, hot
+				var tcpConfig tcpTLSConfig
+				listener, tcpConfig, err = app.openTCPTLSListener()
+				if err != nil {
+					t.Fatal(err)
+				}
+				go func() { done <- app.serveTCPTLSListener(ctx, listener, tcpConfig) }()
+				return httptest.NewServer(handler)
+			})
 			created := f.request(f.public, "POST", "/v2/sandboxes", `{"tcpPorts":[6379,9000]}`, nil, 201)
 			id, token := created["sandboxID"].(string), created["envdAccessToken"].(string)
-			mux := http.NewServeMux()
-			mux.HandleFunc("POST /v2/sandboxes/{id}/tcp-endpoint", f.app.mintTCPEndpoint)
-			api := httptest.NewServer(mux)
-			defer api.Close()
 			type result struct {
 				Host              string
 				Port, SandboxPort int
@@ -67,12 +210,12 @@ func TestMintTCPEndpointAndRelay(t *testing.T) {
 			}
 			mint := func(sid, key, body string, status int) result {
 				t.Helper()
-				r, err := http.NewRequest("POST", api.URL+"/v2/sandboxes/"+sid+"/tcp-endpoint", strings.NewReader(body))
+				r, err := http.NewRequest("POST", f.server.URL+"/v2/sandboxes/"+sid+"/tcp-endpoint", strings.NewReader(body))
 				if err != nil {
 					t.Fatal(err)
 				}
 				r.Header.Set("X-API-KEY", key)
-				res, err := api.Client().Do(r)
+				res, err := f.public.Do(r)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -92,16 +235,6 @@ func TestMintTCPEndpointAndRelay(t *testing.T) {
 			}
 			const valid = `{"port":6379}`
 			mint(id, "bad", valid, 401)
-			mint(id, f.key, valid, 503)
-			listener, err := net.Listen("tcp4", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer listener.Close()
-			ca := newControllerCA(t)
-			files := ca.identity(t, "public-tcp")
-			f.app.cfg.TCPTLS = &datagateway.PublicTLS{CertFile: files.CertFile, KeyFile: files.KeyFile}
-			f.app.cfg.TCPTLSListen = listener.Addr().String()
 			mint("missing", f.key, valid, 404)
 			for _, body := range []string{`{}`, `{"port":0}`, `{"port":49983}`, `{"port":65536}`, `{"port":6379,"ttlSeconds":9}`, `{"port":6379,"ttlSeconds":3601}`, `{"port":6379,"extra":1}`} {
 				mint(id, f.key, body, 400)
@@ -119,25 +252,11 @@ func TestMintTCPEndpointAndRelay(t *testing.T) {
 			if err != nil || guestproxy.VerifyTCPSNI(token, auth, time.Now()) != nil || auth.SandboxID != id || auth.Port != 6379 || !e.TLS || e.Port != listener.Addr().(*net.TCPAddr).Port || e.SandboxPort != 6379 || e.ExpiresAt.Unix() != auth.ExpUnix || time.Until(e.ExpiresAt) < 297*time.Second {
 				t.Fatal("invalid native endpoint")
 			}
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			done := make(chan error, 1)
-			go func() { done <- f.app.ServeTCPTLSListener(ctx, listener) }()
 			roots := x509.NewCertPool()
 			roots.AppendCertsFromPEM(ca.root)
 			dial := func(host string) *tls.Conn {
 				t.Helper()
-				// The existing fixture certificate pins loopback; send the signed
-				// SNI while verifying that fixture identity against its test CA.
-				c, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", listener.Addr().String(), &tls.Config{ServerName: host, InsecureSkipVerify: true, VerifyConnection: func(cs tls.ConnectionState) error {
-					_, err := cs.PeerCertificates[0].Verify(x509.VerifyOptions{Roots: roots, DNSName: "127.0.0.1"})
-					return err
-				}})
-				if err != nil {
-					t.Fatal(err)
-				}
-				c.SetDeadline(time.Now().Add(4 * time.Second))
-				return c
+				return dialSignedTCP(t, listener.Addr().String(), host, roots)
 			}
 			closed := func(c *tls.Conn) {
 				t.Helper()
@@ -168,6 +287,11 @@ func TestMintTCPEndpointAndRelay(t *testing.T) {
 			}
 			c := live()
 			defer c.Close()
+			first := c.ConnectionState().PeerCertificates[0].SerialNumber
+			ca.identity(t, "public-tcp")
+			if err := hot.Reload(); err != nil {
+				t.Fatal(err)
+			}
 			const payload = "\x00\xffbinary\r\n"
 			if _, err := io.WriteString(c, payload); err != nil {
 				t.Fatal(err)
@@ -179,6 +303,9 @@ func TestMintTCPEndpointAndRelay(t *testing.T) {
 				t.Fatalf("reply after TLS FIN: %q %v", b, err)
 			}
 			c = live()
+			if c.ConnectionState().PeerCertificates[0].SerialNumber.Cmp(first) == 0 {
+				t.Fatal("new TLS connection retained the old listener certificate")
+			}
 			f.request(f.public, "DELETE", "/sandboxes/"+id, "", nil, 204)
 			closed(c)
 			mint(id, f.key, valid, 404)

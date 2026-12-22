@@ -263,16 +263,20 @@ func (m *fcHibernationMetadata) validate() error {
 }
 
 func readFCJSON(path string, dst any) error {
+	return readFCJSONLimit(path, dst, fcDiffMaxMetaBytes)
+}
+
+func readFCJSONLimit(path string, dst any, limit int64) error {
 	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
 	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() < 1 || info.Size() > fcDiffMaxMetaBytes {
+	if err != nil || !info.Mode().IsRegular() || info.Size() < 1 || info.Size() > limit {
 		return errors.New("invalid Firecracker metadata file")
 	}
-	r := &io.LimitedReader{R: file, N: fcDiffMaxMetaBytes + 1}
+	r := &io.LimitedReader{R: file, N: limit + 1}
 	d := json.NewDecoder(r)
 	d.DisallowUnknownFields()
 	if d.Decode(dst) != nil || d.Decode(new(any)) != io.EOF || r.N == 0 {

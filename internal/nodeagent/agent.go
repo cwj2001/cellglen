@@ -44,6 +44,7 @@ type Agent struct {
 	ownsEventSink                bool // Guarded by mu.
 	redMetrics                   atomic.Pointer[observability.REDMetrics]
 	storageBindings              map[string]core.Storage
+	sharedFSExports              map[string]bool // Immutable name -> read-only ceiling, never host paths.
 	checkpoints                  *checkpointstore.Store
 	rangeReaders                 sync.Map // sandbox ID -> *checkpointstore.RangeChunkReader
 	sandboxLocks                 *ShardedSandboxLocks
@@ -130,7 +131,14 @@ func NewLocal(c Config, e worker.Engine, r *worker.NodeResources) (Service, erro
 	return a, nil
 }
 
-func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (*Agent, error) {
+func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_ *Agent, resultErr error) {
+	if fc, ok := e.(*worker.Firecracker); ok {
+		defer func() {
+			if resultErr != nil {
+				resultErr = errors.Join(resultErr, fc.CloseSharedFS())
+			}
+		}()
+	}
 	startup := context.Background()
 	if !local || c.ManagementBodyTimeoutSeconds != 0 {
 		if _, err := managementjson.Allowance(c.ManagementBodyTimeoutSeconds); err != nil {
@@ -200,6 +208,7 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (*
 	}
 	a := &Agent{cfg: c, engine: e, resources: r, journal: j, storageBindings: bindings, active: make(map[string]bool), restoreRefs: make(map[string]int), heartbeatTransport: t, guestTransport: newGuestTransport(c.MaxConcurrentGuestRequests), templates: templates, templateList: templateList, hasCatalog: hasCatalog}
 	a.cfg.DynamicRulesKey = nil // The agent retains only its private, wipeable copy.
+	a.sharedFSExports = c.sharedFSExports()
 	a.starts.init(c)
 	a.redMetrics.Store(&observability.REDMetrics{})
 	a.sandboxLocks = NewShardedSandboxLocks(DefaultSandboxLockShards)
@@ -596,7 +605,8 @@ func (a *Agent) dispatch(ctx context.Context, q command, o *core.ExecutionOwner)
 	if q.Operation == "diagnostics" {
 		return a.diagnosticCommand(ctx, q, o)
 	}
-	if o != nil && q.Operation != "info" && q.Operation != "proof" {
+	// Live volume operations fence the current binding while reserving it.
+	if o != nil && q.Operation != "info" && q.Operation != "proof" && !isLiveVolumeOperation(q.Operation) {
 		a.mu.Lock()
 		expected := a.owner(1)
 		switch q.Operation {
@@ -625,6 +635,9 @@ func (a *Agent) dispatch(ctx context.Context, q command, o *core.ExecutionOwner)
 	started := time.Now()
 	if o == nil && q.eviction() {
 		q.RequiredDrainPolicyVersion = RequiredDrainPolicyVersion(ctx)
+	}
+	if isLiveVolumeOperation(q.Operation) {
+		return a.executeLiveVolumeCommand(run, q, o)
 	}
 	out = a.execute(run, q)
 	// Only the delivery copy carries feedback, never a journaled result.
@@ -865,6 +878,9 @@ func (a *Agent) Close() error {
 		}
 		a.guestTransport.CloseIdleConnections()
 		a.closeErr = errors.Join(a.replaceEventSink(nil), a.closeVolumeStages())
+		if fc, ok := a.engine.(*worker.Firecracker); ok {
+			a.closeErr = errors.Join(a.closeErr, fc.CloseSharedFS())
+		}
 		if a.volumeStore != nil {
 			a.closeErr = errors.Join(a.closeErr, a.volumeStore.Close())
 		}

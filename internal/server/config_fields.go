@@ -138,6 +138,14 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	if remote && len(cfg.Worker.Templates) != 0 {
 		return cfg, errors.New("configure worker.templates on each remote execution node")
 	}
+	if cfg.Worker.SharedFS != nil {
+		if remote && cfg.Worker.SharedFS.Enabled {
+			return cfg, errors.New("configure worker.sharedFS on each remote execution node")
+		}
+		if err := cfg.Worker.SharedFS.Validate(); err != nil {
+			return cfg, err
+		}
+	}
 	if err := worker.ValidateTemplatesFields(cfg.Worker, false); err != nil {
 		return cfg, err
 	}
@@ -187,6 +195,21 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	cfg.SandboxDomain, err = guestproxy.NormalizeSandboxDomain(cfg.SandboxDomain)
 	if err != nil {
 		return cfg, err
+	}
+	if cfg.TCPTLSListen != "" {
+		cfg.TCPDomain, _, err = datagateway.TCPListenerEndpoint(cfg.TCPTLSListen, cfg.TCPDomain, cfg.SandboxDomain)
+		if err != nil {
+			return cfg, err
+		}
+		if cfg.TCPTLS != nil {
+			if cfg.TCPTLS.CertFile == "" || cfg.TCPTLS.KeyFile == "" {
+				return cfg, errors.New("tcpTls requires certFile and keyFile")
+			}
+		} else if cfg.TLS == nil {
+			return cfg, errors.New("colocated TCP listener requires a TLS identity")
+		}
+	} else if cfg.TCPDomain != "" || cfg.TCPTLS != nil {
+		return cfg, errors.New("tcpDomain and tcpTls require tcpTlsListen")
 	}
 	cfg.PublicAppPorts, err = guestproxy.NormalizePublicAppPorts(cfg.PublicAppPorts)
 	if err != nil {

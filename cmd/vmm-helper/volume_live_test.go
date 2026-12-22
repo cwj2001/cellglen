@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -230,12 +231,18 @@ func TestLiveVolumeDispatchAndStateGuards(t *testing.T) {
 			t.Fatalf("invalid args: %v", args)
 		}
 	}
-	if err := h.runVolAttach([]string{"--id", "box", "--slot", "1", "--image", "/image", "--read-only"}); err == nil || !strings.Contains(err.Error(), "not started") {
+	call := func(verb string, args ...string) error {
+		return h.dispatchVerb(t.Context(), h.gid, verb, args, func() ([]byte, error) {
+			t.Fatal("live volume CLI unexpectedly read stdin")
+			return nil, nil
+		}, io.Discard)
+	}
+	if err := call("vol-attach", "--id", "box", "--slot", "1", "--image", "/image", "--read-only"); err == nil || !strings.Contains(err.Error(), "not started") {
 		t.Fatalf("unstarted VM: %v", err)
 	}
 	s.ExecutionStarted = true
 	uffdMust(t, h.save(s))
-	if err := h.runVolDetach([]string{"--id", "box", "--slot", "2"}); err == nil || !strings.Contains(err.Error(), "slot") {
+	if err := call("vol-detach", "--id", "box", "--slot", "2"); err == nil || !strings.Contains(err.Error(), "slot") {
 		t.Fatalf("slot beyond template: %v", err)
 	}
 	for _, tc := range []struct {

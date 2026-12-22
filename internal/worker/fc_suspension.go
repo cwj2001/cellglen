@@ -111,6 +111,13 @@ func (f *Firecracker) pauseResident(ctx context.Context, i core.Instance, intent
 			cycle = record.Cycle + 1
 		}
 		record = &suspensionWitness{Version: 2, Identity: suspensionIdentity(i), Run: run, Cycle: cycle, Phase: "freeze-intent", FreezeKey: intent.FreezeKey, OperationKey: intent.OperationKey}
+		n, err := f.readNetwork(i.ID)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if len(n.SharedDirs) != 0 {
+			record.SharedDirs, record.SharedFSSlot = n.SharedDirs, n.Index
+		}
 		if portable {
 			t, terr := f.templateIdentityFor(i.TemplateID)
 			if terr != nil {
@@ -140,6 +147,11 @@ func (f *Firecracker) pauseResident(ctx context.Context, i core.Instance, intent
 	}
 	if record.Phase != "pause-intent" {
 		return errors.New("another suspension transition remains unsettled")
+	}
+	if len(record.SharedDirs) != 0 {
+		if err = f.setSharedFSPaused(i.ID, true); err != nil {
+			return err
+		}
 	}
 	// PATCH /vm Paused is idempotent on an already paused VMM.
 	if err = f.pauseVM(ctx, i.ID); err != nil {
@@ -181,6 +193,9 @@ func (f *Firecracker) ProveResidentRunning(ctx context.Context, i core.Instance)
 		return err
 	}
 	if err := f.fcVMState(ctx, i, "Running"); err != nil {
+		return err
+	}
+	if err := f.proveSharedFS(i.ID); err != nil {
 		return err
 	}
 	return f.w.expect(ctx, i, http.MethodGet, "/health", i.AccessToken, nil, http.StatusNoContent)
@@ -225,18 +240,39 @@ func (f *Firecracker) ResumeResident(ctx context.Context, i core.Instance, stora
 			return err
 		}
 	}
+	if record.Phase != "resume-intent" && record.Phase != "thaw-intent" && record.Phase != "running" {
+		return errors.New("another suspension transition remains unsettled")
+	}
+	reconnect := len(record.SharedDirs) != 0 && !f.sharedFSActive(i.ID)
+	if reconnect {
+		if err = f.validateSharedFS(record.SharedDirs); err != nil {
+			return err
+		}
+		if err = f.setSharedFSPaused(i.ID, false); err != nil {
+			return err
+		}
+		defer func() {
+			if err != nil {
+				err = errors.Join(err, f.setSharedFSPaused(i.ID, true))
+			}
+		}()
+	}
 	if record.Phase == "resume-intent" {
 		// PATCH /vm Resumed is idempotent on a running VMM.
 		if err = f.driver.Resume(ctx, i.ID); err != nil {
 			return err
 		}
+	}
+	if reconnect {
+		if err = f.w.bootstrapSharedFS(ctx, i, record.SharedDirs, true); err != nil {
+			return err
+		}
+	}
+	if record.Phase == "resume-intent" {
 		record.Phase = "thaw-intent"
 		if err = f.w.writeSuspension(i, record); err != nil {
 			return err
 		}
-	}
-	if record.Phase != "thaw-intent" && record.Phase != "running" {
-		return errors.New("another suspension transition remains unsettled")
 	}
 	if record.Phase == "thaw-intent" {
 		if err = f.Unfreeze(ctx, i); err != nil {
@@ -475,6 +511,9 @@ func (f *Firecracker) ProveSuspensionRunning(ctx context.Context, i core.Instanc
 	}
 	if record == nil || record.Run != run || record.Phase != "running" || record.OperationKey != intent.OperationKey || record.FreezeKey != intent.FreezeKey {
 		return core.LifecycleResult{}, errors.New("Firecracker resume and workload thaw completion are not proven")
+	}
+	if len(record.SharedDirs) != 0 && !f.sharedFSActive(i.ID) {
+		return core.LifecycleResult{}, errors.New("Firecracker shared directory listener unavailable")
 	}
 	ctx, cancel := f.w.suspensionOperation(ctx, i)
 	defer cancel()

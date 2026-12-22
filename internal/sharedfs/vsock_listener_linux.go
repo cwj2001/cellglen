@@ -22,7 +22,7 @@ func (m *Manager) ServeSandbox(ctx context.Context, sandboxID, socketPath string
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	s, err := m.newServerLocked(sandboxID, specs)
+	s, err := m.newServerLocked(sandboxID, specs, true)
 	if err != nil {
 		return nil, err
 	}
@@ -33,7 +33,7 @@ func (m *Manager) ServeSandbox(ctx context.Context, sandboxID, socketPath string
 	}
 	s.mu.Lock()
 	s.closeListener = cleanup
-	s.wg.Add(1)
+	s.acceptDone = make(chan struct{})
 	s.stopCancel = context.AfterFunc(ctx, func() { s.Close() })
 	s.mu.Unlock()
 	go s.accept(ln)
@@ -42,7 +42,7 @@ func (m *Manager) ServeSandbox(ctx context.Context, sandboxID, socketPath string
 
 func (s *Server) accept(ln net.Listener) {
 	defer s.Close()
-	defer s.wg.Done()
+	defer close(s.acceptDone)
 	for {
 		conn, err := ln.Accept()
 		if err != nil {

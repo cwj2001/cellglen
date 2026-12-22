@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"os"
 	"regexp"
@@ -33,6 +34,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/phasetrace"
 	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -187,7 +189,15 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	if err == nil && cfg.TemplateBuild != nil && cfg.TemplateBuild.Enabled {
 		s.templateBuilds, err = templatebuild.NewManager(*cfg.TemplateBuild, s.policy.db, s.syncTemplateToCluster, s.removeTemplateFromCluster)
 	}
+	var tcpListener net.Listener
+	var tcpConfig tcpTLSConfig
+	if err == nil {
+		tcpListener, tcpConfig, err = s.openTCPTLSListener()
+	}
 	if err != nil {
+		if s.templateBuilds != nil {
+			_ = s.templateBuilds.Close()
+		}
 		s.closeExecution()
 		if s.volumes != nil {
 			_ = s.volumes.store.Close()
@@ -198,6 +208,9 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	loopCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
 	s.wakeBaseCtx = loopCtx
+	if tcpListener != nil {
+		s.background.Go(func() { s.runTCPTLSListener(loopCtx, tcpListener, tcpConfig) })
+	}
 	s.handler = WrapTraceparent(s.WithHealthProbes(s.routes()))
 	go s.observeNodes(loopCtx)
 	s.background.Go(func() { s.refreshManagedTemplates(loopCtx) })
@@ -221,6 +234,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/create-intents", s.sandboxWriteAPI(observability.OpCreate, s.postCreateIntent))
 	mux.HandleFunc("GET /v1/create-intents/{descriptor}", s.api(s.getCreateIntent))
 	mux.HandleFunc("POST /v2/sandboxes/{id}/connect", s.api(s.connect))
+	mux.HandleFunc("POST /v2/sandboxes/{id}/tcp-endpoint", s.mintTCPEndpoint)
 	mux.HandleFunc("POST /v2/sandboxes/{id}/prewarm", s.managementInput(s.prewarm))
 	mux.HandleFunc("POST /sandboxes/{id}/timeout", s.api(s.setTimeout))
 	mux.HandleFunc("GET /sandboxes/{id}", s.api(s.info))
@@ -268,6 +282,7 @@ func (s *Server) routes() http.Handler {
 	}
 	mux.HandleFunc("GET /internal/nodes/{id}/sandboxes", s.adminNodeSandboxes)
 	mux.HandleFunc("GET /internal/nodes/{id}/policy", s.adminNodePolicy)
+	mux.HandleFunc("POST /internal/nodes/{id}/policy", s.managementInput(s.adminNodePolicyUpdate))
 	mux.HandleFunc("POST /internal/nodes/{id}/drain", s.managementInput(s.adminNodeState))
 	mux.HandleFunc("POST /internal/nodes/{id}/ready", s.managementInput(s.adminNodeState))
 	mux.HandleFunc("GET /internal/node-policy-actions/{actionID}", s.adminNodePolicyAction)
@@ -478,20 +493,21 @@ func mapsValid(values map[string]string, env bool) bool {
 }
 
 type createRequest struct {
-	TemplateID       string            `json:"templateID"`
-	StorageBindingID string            `json:"storageBindingID"`
-	StorageMode      string            `json:"storageMode,omitempty"`
-	VolumeMounts     []volumeMount     `json:"volumeMounts,omitempty"`
-	Volumes          volumeAttachments `json:"volumes,omitempty"`
-	HTTPPorts        []int             `json:"httpPorts,omitempty"`
-	TCPPorts         []uint16          `json:"tcpPorts,omitempty"`
-	Tolerations      []Toleration      `json:"tolerations,omitempty"`
-	Metadata         map[string]string `json:"metadata"`
-	EnvVars          map[string]string `json:"envVars"`
-	Timeout          *int              `json:"timeout"`
-	AllowInternet    *bool             `json:"allow_internet_access"`
-	Network          json.RawMessage   `json:"network"`
-	Egress           json.RawMessage   `json:"egress"`
+	TemplateID       string                           `json:"templateID"`
+	StorageBindingID string                           `json:"storageBindingID"`
+	StorageMode      string                           `json:"storageMode,omitempty"`
+	VolumeMounts     []volumeMount                    `json:"volumeMounts,omitempty"`
+	Volumes          volumeAttachments                `json:"volumes,omitempty"`
+	SharedDirs       []firecracker.SharedDirMountSpec `json:"sharedDirs,omitempty"`
+	HTTPPorts        []int                            `json:"httpPorts,omitempty"`
+	TCPPorts         []uint16                         `json:"tcpPorts,omitempty"`
+	Tolerations      []Toleration                     `json:"tolerations,omitempty"`
+	Metadata         map[string]string                `json:"metadata"`
+	EnvVars          map[string]string                `json:"envVars"`
+	Timeout          *int                             `json:"timeout"`
+	AllowInternet    *bool                            `json:"allow_internet_access"`
+	Network          json.RawMessage                  `json:"network"`
+	Egress           json.RawMessage                  `json:"egress"`
 	egress           egress.Request
 	networkRules     map[string][]e2bNetworkRule
 	NodeSelector     *LabelSelector                      `json:"nodeSelector,omitempty"`
@@ -625,6 +641,8 @@ func (s *sandboxGateway) operationError(w http.ResponseWriter, err error, messag
 		reject(w, 401, "invalid sandbox credentials")
 	case errors.Is(err, nodeagent.ErrNotFound) || errors.As(err, &execution) && execution.Code == "expired":
 		reject(w, 404, "sandbox not found")
+	case errors.As(err, &execution) && execution.Code == "shared_dirs_unavailable" && nodeagent.NotAccepted(err):
+		reject(w, http.StatusConflict, "requested shared directories are not available on this node")
 	case errors.As(err, &execution) && execution.Code == "template_manifest_mismatch":
 		reject(w, http.StatusConflict, "template generation changed")
 	case errors.Is(err, nodeagent.ErrRewindVolumesAttached):
@@ -743,15 +761,11 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 	var lastErr error
 	var tried [maxCreateAttempts]*executionNode
 	async := asyncRequested(r)
-	requiredPorts := request.HTTPPorts
-	if async && len(request.TCPPorts) != 0 {
-		requiredPorts = make([]int, len(request.HTTPPorts), len(request.HTTPPorts)+len(request.TCPPorts))
-		copy(requiredPorts, request.HTTPPorts)
-		for _, port := range request.TCPPorts {
-			requiredPorts = append(requiredPorts, int(port))
-		}
+	labels, err := s.placementLabels(templateID, request.NodeSelector, request.HTTPPorts, request.TCPPorts, async, request.SharedDirs)
+	if len(request.SharedDirs) != 0 && len(labels) == 0 {
+		reject(w, http.StatusConflict, "no eligible node permits the requested shared directories")
+		return
 	}
-	labels, err := s.placementLabels(templateID, request.NodeSelector, requiredPorts...)
 	if err != nil {
 		s.creationError(w, err)
 		return
@@ -808,6 +822,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		command.StorageBindingID = bindingID
 		command.StorageMode = storageMode
 		command.Volumes = request.Volumes
+		command.SharedDirs = request.SharedDirs
 		command.Deterministic = request.Deterministic
 		command.Metadata, command.EnvVars = request.Metadata, request.EnvVars
 		if len(request.TCPPorts) != 0 {

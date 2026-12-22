@@ -73,6 +73,7 @@ func TestFCStartupVolumeDrives(t *testing.T) {
 		})
 	}
 	f.validatedTemplate.VolumeSlots = 2
+	drive.Slot = 1 // slot zero was detached while the application was running
 	ctx := WithVolumeDrives(t.Context(), []FCVolumeDrive{drive})
 	mounts := 0
 	next := f.w.client.Transport
@@ -82,7 +83,7 @@ func TestFCStartupVolumeDrives(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			if strings.Contains(string(body), "mount -- '/dev/vdb' '/workspace'") {
+			if strings.Contains(string(body), "mount -- '/dev/vdc' '/workspace'") {
 				mounts++
 			}
 		}
@@ -91,7 +92,7 @@ func TestFCStartupVolumeDrives(t *testing.T) {
 	f.SetGuestVolumeMounts(true)
 	_, err := f.Provision(ctx, i, core.Storage{})
 	fcMust(t, err)
-	if driver.input.VolumeSlots != 2 || !reflect.DeepEqual(driver.input.VolumePaths, []string{drive.HostPath}) || mounts != 1 {
+	if driver.input.VolumeSlots != 2 || !reflect.DeepEqual(driver.input.VolumePaths, []string{firecracker.JailVolumePlaceholder(0), drive.HostPath}) || mounts != 1 {
 		t.Fatalf("startup drives = (%d, %v), mounts = %d", driver.input.VolumeSlots, driver.input.VolumePaths, mounts)
 	}
 	fcMust(t, f.Remove(t.Context(), i))

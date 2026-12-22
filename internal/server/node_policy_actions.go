@@ -3,9 +3,11 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"time"
 
@@ -68,10 +70,11 @@ func decodeNodePolicyAction(raw json.RawMessage) (store.NodePolicyActionRequest,
 }
 
 type nodePolicyActionPolicy struct {
-	Revision     uint64 `json:"revision"`
-	Draining     bool   `json:"draining"`
-	MaxInstances int    `json:"maxInstances"`
-	MaxSnapshots int    `json:"maxSnapshots"`
+	Revision       uint64          `json:"revision"`
+	Draining       bool            `json:"draining"`
+	MaxInstances   int             `json:"maxInstances"`
+	MaxSnapshots   int             `json:"maxSnapshots"`
+	HTTPPortPolicy json.RawMessage `json:"httpPortPolicy,omitempty"`
 }
 
 type nodePolicyActionView struct {
@@ -91,10 +94,11 @@ type nodePolicyActionView struct {
 }
 
 type nodePolicyActionInput struct {
-	ExpectedRevision uint64 `json:"expectedRevision"`
-	State            string `json:"state"`
-	MaxInstances     int    `json:"maxInstances"`
-	MaxSnapshots     int    `json:"maxSnapshots"`
+	ExpectedRevision uint64          `json:"expectedRevision"`
+	State            string          `json:"state"`
+	MaxInstances     int             `json:"maxInstances"`
+	MaxSnapshots     int             `json:"maxSnapshots"`
+	HTTPPortPolicy   json.RawMessage `json:"httpPortPolicy,omitempty"`
 }
 
 func policyActionView(action store.NodePolicyAction) nodePolicyActionView {
@@ -103,11 +107,11 @@ func policyActionView(action store.NodePolicyAction) nodePolicyActionView {
 		ActionID: request.ActionID, ClusterID: request.ClusterID, NodeID: request.NodeID,
 		Incarnation: request.Incarnation, Generation: action.Owner.Generation,
 		PoolIdentity: action.PoolIdentity, NativeHomeIdentity: action.NativeHomeIdentity,
-		Request:  nodePolicyActionInput{request.ExpectedRevision, request.State, request.MaxInstances, request.MaxSnapshots},
+		Request:  nodePolicyActionInput{request.ExpectedRevision, request.State, request.MaxInstances, request.MaxSnapshots, json.RawMessage(request.HTTPPortPolicy)},
 		Decision: action.Decision, Reason: action.Reason, Application: "unknown", Relevance: "not_applicable",
 	}
 	if action.Decision == "committed" {
-		view.Policy = &nodePolicyActionPolicy{action.Policy.Version, action.Policy.Draining, action.Policy.MaxInstances, action.Policy.MaxSnapshots}
+		view.Policy = &nodePolicyActionPolicy{action.Policy.Version, action.Policy.Draining, action.Policy.MaxInstances, action.Policy.MaxSnapshots, json.RawMessage(action.Policy.HTTPPortPolicy)}
 		view.Relevance = "superseded"
 		if action.Current {
 			view.Relevance = "current"
@@ -141,6 +145,120 @@ func (s *Server) adminNodePolicyAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, policyActionView(action))
+}
+
+func decodeHTTPPortPolicy(raw string) (*nodeagent.HTTPPortPolicy, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	var policy nodeagent.HTTPPortPolicy
+	if err := json.Unmarshal([]byte(raw), &policy); err != nil || policy.Validate() != nil {
+		return nil, errors.New("invalid stored HTTP port policy")
+	}
+	return &policy, nil
+}
+
+func deliveryPolicy(p store.Policy) (nodeagent.NodePolicy, error) {
+	ports, err := decodeHTTPPortPolicy(p.HTTPPortPolicy)
+	return nodeagent.NodePolicy{Version: p.Version, Draining: p.Draining, MaxInstances: p.MaxInstances, MaxSnapshots: p.MaxSnapshots, HTTPPortPolicy: ports}, err
+}
+
+func (s *Server) adminNodePolicyUpdate(w http.ResponseWriter, r *http.Request) {
+	if !verifiedRole(r, s.cfg.ControllerIdentity) {
+		reject(w, http.StatusForbidden, "controller certificate required")
+		return
+	}
+	var body struct {
+		HTTPPortPolicy *nodeagent.HTTPPortPolicy `json:"httpPortPolicy"`
+	}
+	if decode(w, r, &body) != nil || body.HTTPPortPolicy == nil || body.HTTPPortPolicy.Validate() != nil {
+		reject(w, http.StatusBadRequest, "valid httpPortPolicy required")
+		return
+	}
+	id := r.PathValue("id")
+	d := s.router
+	d.mu.RLock()
+	n := d.byID[id]
+	if n == nil {
+		d.mu.RUnlock()
+		reject(w, http.StatusNotFound, "node not found")
+		return
+	}
+	if !n.capabilityObserved {
+		d.mu.RUnlock()
+		reject(w, http.StatusServiceUnavailable, "node capabilities unavailable")
+		return
+	}
+	if !n.info.DynamicHTTPPorts {
+		d.mu.RUnlock()
+		reject(w, http.StatusConflict, "node does not support dynamic ports")
+		return
+	}
+	registered, incarnation := n.registered, n.info.Owner.Incarnation
+	d.mu.RUnlock()
+	raw, _ := json.Marshal(body.HTTPPortPolicy)
+	if registered {
+		if err := s.updateRegisteredPortPolicy(r.Context(), n, string(raw)); err != nil {
+			rejectNodeReady(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	// Build the partial update from durable desired state. A retry after a
+	// lost storage acknowledgement must not require the previous cache revision.
+	view, err := s.policy.db.ReadNodePolicy(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			err = nodeagent.ErrNotFound
+		}
+		rejectNodeReady(w, err)
+		return
+	}
+	if view.Incarnation != incarnation || view.State != core.NodeReady && view.State != core.NodeDraining {
+		rejectNodeReady(w, store.ErrOwnerMismatch)
+		return
+	}
+	s.decideAndApplyNodePolicy(w, r, store.NodePolicyActionRequest{
+		ActionID: "app-ports-" + rand.Text(), ClusterID: s.cfg.ClusterID, NodeID: id, Incarnation: incarnation,
+		State: view.State, ExpectedRevision: view.Policy.Version, MaxInstances: view.Policy.MaxInstances, MaxSnapshots: view.Policy.MaxSnapshots,
+		HTTPPortPolicy: string(raw),
+	})
+}
+
+func (s *Server) updateRegisteredPortPolicy(ctx context.Context, n *executionNode, policy string) error {
+	s.policy.mu.Lock()
+	snap, err := s.readDrainSnapshot(ctx, n.config.ID)
+	if err != nil {
+		s.policy.mu.Unlock()
+		return err
+	}
+	if snap.target.node != n || snap.registration.NodeID == "" || snap.version >= math.MaxInt64 {
+		s.policy.mu.Unlock()
+		return ErrNodeRegistryConflict
+	}
+	row := snap.registration
+	row.policyVersion, row.httpPortPolicy = snap.version+1, policy
+	row, err = s.registryAPI.cfg.Store.RegisterNode(ctx, row)
+	if err != nil {
+		s.policy.mu.Unlock()
+		return err
+	}
+	d := s.router
+	d.mu.Lock()
+	if snap.target.matches(d) {
+		d.projectRegistryPolicy(n, row)
+	}
+	d.mu.Unlock()
+	s.policy.mu.Unlock()
+	s.applyPendingPolicy(ctx, row.NodeID)
+	d.mu.RLock()
+	applied := snap.target.matches(d) && n.info.PolicyVersion == row.policyVersion && n.policyVersion == row.policyVersion
+	d.mu.RUnlock()
+	if !applied {
+		return errPolicyPending
+	}
+	return nil
 }
 
 func (s *Server) decideAndApplyNodePolicy(w http.ResponseWriter, r *http.Request, request store.NodePolicyActionRequest) {
@@ -204,7 +322,7 @@ func (s *Server) decideAndApplyNodePolicy(w http.ResponseWriter, r *http.Request
 		return
 	}
 	applied := s.applyCommittedPolicy(r.Context(), target, action)
-	if !action.Policy.Draining && !applied {
+	if (!action.Policy.Draining || request.HTTPPortPolicy != "") && !applied {
 		reject(w, http.StatusServiceUnavailable, "node policy not yet applied")
 		return
 	}
@@ -214,7 +332,11 @@ func (s *Server) decideAndApplyNodePolicy(w http.ResponseWriter, r *http.Request
 // applyCommittedPolicy releases policy.mu after projecting the decision and
 // before contacting the pinned owner.
 func (s *Server) applyCommittedPolicy(ctx context.Context, target nodePolicyTarget, action store.NodePolicyAction) bool {
-	policy := nodeagent.NodePolicy{Version: action.Policy.Version, Draining: action.Policy.Draining, MaxInstances: action.Policy.MaxInstances, MaxSnapshots: action.Policy.MaxSnapshots}
+	policy, err := deliveryPolicy(action.Policy)
+	if err != nil {
+		s.policy.mu.Unlock()
+		return false
+	}
 	apply := false
 	recordApplied := false
 	s.router.mu.Lock()
@@ -229,18 +351,18 @@ func (s *Server) applyCommittedPolicy(ctx context.Context, target nodePolicyTarg
 			validateNodeInfo(target.config, n.info, action.Request.ClusterID) == nil
 		// Only this exact current payload's prior ACK can avoid redelivery.
 		// Expected PG pins or newer NodeInfo are not application evidence.
-		if observed && !action.Applied && !n.policyUnknown && n.policyVersion == policy.Version && n.draining == policy.Draining &&
+		if observed && !action.Applied && !n.policyUnknown && n.policyVersion == policy.Version && n.draining == policy.Draining && n.policyPortJSON == action.Policy.HTTPPortPolicy &&
 			n.maxSnapshots == policy.MaxSnapshots && n.info.PolicyVersion == policy.Version &&
 			n.info.MaxInstances == policy.MaxInstances && n.info.MaxSnapshots == policy.MaxSnapshots {
 			action.Applied, recordApplied = true, true
 		}
 		if n.policyUnknown || n.policyPoolIdentity != action.PoolIdentity || n.policyNativeHomeIdentity != action.NativeHomeIdentity ||
-			n.policyVersion != policy.Version || n.draining != policy.Draining || n.maxSnapshots != policy.MaxSnapshots {
+			n.policyVersion != policy.Version || n.draining != policy.Draining || n.maxSnapshots != policy.MaxSnapshots || n.policyPortJSON != action.Policy.HTTPPortPolicy {
 			n.placement.info = nil
 		}
 		n.policyPoolIdentity, n.policyNativeHomeIdentity = action.PoolIdentity, action.NativeHomeIdentity
 		n.policyUnknown = false
-		n.policyVersion, n.draining, n.maxSnapshots = policy.Version, policy.Draining, policy.MaxSnapshots
+		n.policyVersion, n.draining, n.maxSnapshots, n.policyPortJSON = policy.Version, policy.Draining, policy.MaxSnapshots, action.Policy.HTTPPortPolicy
 		s.router.updateEligible(n)
 		// Delivery still requires actual observed owner/custody/profile proof.
 		// Never populate observed NodeInfo from the expected PG pins.

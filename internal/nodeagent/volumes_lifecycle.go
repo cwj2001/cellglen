@@ -443,6 +443,10 @@ func (a *Agent) AttachSandboxVolumes(ctx context.Context, id string, specs []Vol
 	return set.drives(), nil
 }
 
+func liveVolumePathsOverlap(a, b string) bool {
+	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+}
+
 type liveVolumeSession struct {
 	instance core.Instance
 	engine   liveVolumeEngine
@@ -453,7 +457,7 @@ type liveVolumeSession struct {
 // Reserve the same active bit as suspend/remove/rewind before taking the
 // shard lock. Never acquire mu while holding the shard: capture holds mu
 // while checking for writable volumes.
-func (a *Agent) withLiveVolumes(ctx context.Context, id, attaching string, fn func(context.Context, liveVolumeSession) error) error {
+func (a *Agent) withLiveVolumes(ctx context.Context, id, attaching string, fence *core.ExecutionOwner, fn func(context.Context, liveVolumeSession) error) error {
 	if err := volumes.ValidateSandboxID(id); err != nil {
 		return err
 	}
@@ -466,11 +470,16 @@ func (a *Agent) withLiveVolumes(ctx context.Context, id, attaching string, fn fu
 	if err != nil {
 		a.mu.Unlock()
 		if errors.Is(err, sql.ErrNoRows) {
+			if fence != nil && *fence != a.owner(1) {
+				return errLiveVolumeOwnerMismatch
+			}
 			return ErrNotFound
 		}
 		return err
 	}
 	switch {
+	case fence != nil && *fence != i.Owner:
+		err = errLiveVolumeOwnerMismatch
 	case bindingTerminal(phase) || a.instanceExpired(i) || i.Owner.Generation == 0 || i.Owner != a.owner(i.Owner.Generation):
 		err = ErrNotFound
 	case phase != "ready" || a.active[id] || a.egressIntegrityFencedLocked(id):
@@ -521,6 +530,10 @@ func (a *Agent) withLiveVolumes(ctx context.Context, id, attaching string, fn fu
 }
 
 func (a *Agent) AttachSandboxVolume(ctx context.Context, req LiveVolumeAttachRequest) (SandboxVolumeAttachment, error) {
+	return a.attachSandboxVolume(ctx, req, nil)
+}
+
+func (a *Agent) attachSandboxVolume(ctx context.Context, req LiveVolumeAttachRequest, fence *core.ExecutionOwner) (SandboxVolumeAttachment, error) {
 	mounts, err := volumes.ValidateVolumeMounts([]volumes.VolumeMountSpec{{VolumeID: req.VolumeID, MountPath: req.MountPath, ReadOnly: req.ReadOnly}})
 	if err != nil {
 		return SandboxVolumeAttachment{}, err
@@ -528,13 +541,12 @@ func (a *Agent) AttachSandboxVolume(ctx context.Context, req LiveVolumeAttachReq
 	mount := mounts[0]
 	var result SandboxVolumeAttachment
 	id := req.SandboxID
-	err = a.withLiveVolumes(ctx, id, req.VolumeID, func(ctx context.Context, op liveVolumeSession) error {
+	err = a.withLiveVolumes(ctx, id, req.VolumeID, fence, func(ctx context.Context, op liveVolumeSession) error {
 		set := op.set
 		// Bindings stay in slot order, so the first hole is also the insertion index.
 		slot := 0
 		for _, b := range set.bindings {
-			if b.VolumeID == mount.VolumeID || b.MountPath == mount.MountPath ||
-				strings.HasPrefix(b.MountPath, mount.MountPath+"/") || strings.HasPrefix(mount.MountPath, b.MountPath+"/") {
+			if b.VolumeID == mount.VolumeID || liveVolumePathsOverlap(b.MountPath, mount.MountPath) {
 				return volumes.ErrVolumeBusy
 			}
 			if b.slot == slot {
@@ -599,10 +611,14 @@ func (a *Agent) AttachSandboxVolume(ctx context.Context, req LiveVolumeAttachReq
 }
 
 func (a *Agent) DetachSandboxVolume(ctx context.Context, req LiveVolumeDetachRequest) error {
+	return a.detachSandboxVolume(ctx, req, nil)
+}
+
+func (a *Agent) detachSandboxVolume(ctx context.Context, req LiveVolumeDetachRequest, fence *core.ExecutionOwner) error {
 	if err := volumes.ValidateVolumeID(req.VolumeID); err != nil {
 		return err
 	}
-	return a.withLiveVolumes(ctx, req.SandboxID, "", func(ctx context.Context, op liveVolumeSession) error {
+	return a.withLiveVolumes(ctx, req.SandboxID, "", fence, func(ctx context.Context, op liveVolumeSession) error {
 		for n := range op.set.bindings {
 			b := &op.set.bindings[n]
 			if b.VolumeID != req.VolumeID {
@@ -647,8 +663,12 @@ func (a *Agent) finishLiveDetach(ctx context.Context, id string, set *sandboxVol
 }
 
 func (a *Agent) ListSandboxVolumes(ctx context.Context, id string) ([]SandboxVolumeAttachment, error) {
+	return a.listSandboxVolumes(ctx, id, nil)
+}
+
+func (a *Agent) listSandboxVolumes(ctx context.Context, id string, fence *core.ExecutionOwner) ([]SandboxVolumeAttachment, error) {
 	var result []SandboxVolumeAttachment
-	err := a.withLiveVolumes(ctx, id, "", func(_ context.Context, op liveVolumeSession) error {
+	err := a.withLiveVolumes(ctx, id, "", fence, func(_ context.Context, op liveVolumeSession) error {
 		result = make([]SandboxVolumeAttachment, 0, len(op.set.bindings))
 		for _, b := range op.set.bindings {
 			if !b.detached && b.State == volumes.AttachmentStateAttached && b.staged != nil {

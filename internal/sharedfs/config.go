@@ -32,6 +32,22 @@ type Config struct {
 	Exports []ExportConfig `json:"exports"`
 }
 
+// Validate checks the operator configuration without opening any export.
+func (c Config) Validate() error {
+	for i, e := range c.Exports {
+		if err := e.validate(); err != nil {
+			return fmt.Errorf("sharedfs export %q: %w", e.Name, err)
+		}
+		for _, prev := range c.Exports[:i] {
+			p, q := e.HostPath, prev.HostPath
+			if e.Name == prev.Name || p == q || strings.HasPrefix(p, q+"/") || strings.HasPrefix(q, p+"/") {
+				return errors.New("duplicate or nested sharedfs export")
+			}
+		}
+	}
+	return nil
+}
+
 type ExportConfig struct {
 	Name         string `json:"name"`
 	HostPath     string `json:"hostPath"`
@@ -59,13 +75,17 @@ func (c *ExportConfig) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func (c *ExportConfig) normalize() error {
+func (c ExportConfig) validate() error {
 	if !firecracker.ValidSharedDirName(c.Name) || !canonical(c.HostPath) {
 		return errors.New("invalid sharedfs export name or host path")
 	}
 	if c.MaxBytes < 0 || c.MaxInodes < 0 || c.MaxOpenFiles < 0 {
 		return errors.New("invalid sharedfs limit")
 	}
+	return nil
+}
+
+func (c ExportConfig) withDefaults() ExportConfig {
 	if c.MaxBytes == 0 {
 		c.MaxBytes = DefaultMaxBytes
 	}
@@ -75,7 +95,7 @@ func (c *ExportConfig) normalize() error {
 	if c.MaxOpenFiles == 0 {
 		c.MaxOpenFiles = DefaultMaxOpenFiles
 	}
-	return nil
+	return c
 }
 
 func canonical(p string) bool {
@@ -104,6 +124,9 @@ type Manager struct {
 }
 
 func NewManager(cfg Config) (*Manager, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
 	m := &Manager{}
 	if !cfg.Enabled {
 		return m, nil
@@ -111,29 +134,45 @@ func NewManager(cfg Config) (*Manager, error) {
 	m.exports = make(map[string]*export, len(cfg.Exports))
 	m.servers = make(map[string]*Server)
 	for _, c := range cfg.Exports {
-		if err := m.addExport(c); err != nil {
-			m.Close()
-			return nil, fmt.Errorf("sharedfs export %q: %w", c.Name, err)
+		e, err := pinExport(c.withDefaults())
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("sharedfs export %q: %w", c.Name, err), m.Close())
 		}
+		m.exports[c.Name] = e
 	}
 	return m, nil
 }
 
-func (m *Manager) addExport(c ExportConfig) error {
-	if err := c.normalize(); err != nil {
+// ValidateMounts checks requested grants against the pinned operator policy.
+// Worker admission rejects requested writes rather than silently clamping them.
+func (m *Manager) ValidateMounts(specs []firecracker.SharedDirMountSpec) error {
+	if len(specs) == 0 {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.validateMountsLocked(specs, true)
+}
+
+func (m *Manager) validateMountsLocked(specs []firecracker.SharedDirMountSpec, strict bool) error {
+	if m.servers == nil {
+		return ErrDisabled
+	}
+	if err := firecracker.ValidateSharedDirMounts(specs); err != nil {
 		return err
 	}
-	for _, other := range m.exports {
-		p := other.cfg.HostPath
-		if c.Name == other.cfg.Name || p == c.HostPath || strings.HasPrefix(p, c.HostPath+"/") || strings.HasPrefix(c.HostPath, p+"/") {
-			return errors.New("duplicate or nested sharedfs export")
+	for _, spec := range specs {
+		e := m.exports[spec.Name]
+		switch {
+		case e == nil:
+			if !strict {
+				return syscall.EACCES
+			}
+			return fmt.Errorf("sharedfs export %q unavailable: %w", spec.Name, syscall.EACCES)
+		case strict && !spec.ReadOnly && e.cfg.ReadOnly:
+			return fmt.Errorf("sharedfs export %q is read-only: %w", spec.Name, syscall.EROFS)
 		}
 	}
-	e, err := pinExport(c)
-	if err != nil {
-		return err
-	}
-	m.exports[c.Name] = e
 	return nil
 }
 
@@ -146,9 +185,12 @@ type Server struct {
 	maxFiles int
 	files    atomic.Int64
 
+	pauseMu       sync.Mutex
 	mu            sync.Mutex
+	paused        bool
 	conns         map[net.Conn]struct{}
-	wg            sync.WaitGroup
+	streams       sync.WaitGroup
+	acceptDone    chan struct{}
 	closeListener func() error
 	stopCancel    func() bool
 	once          sync.Once
@@ -158,14 +200,14 @@ type Server struct {
 func (s *Server) admit(conn net.Conn) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.conns == nil {
+	if s.conns == nil || s.paused {
 		return net.ErrClosed
 	}
 	if len(s.conns) >= MaxConnections {
 		return syscall.EMFILE
 	}
 	s.conns[conn] = struct{}{}
-	s.wg.Add(1)
+	s.streams.Add(1)
 	return nil
 }
 
@@ -179,7 +221,7 @@ func (s *Server) ServeConn(conn net.Conn) error {
 }
 
 func (s *Server) run(conn net.Conn) error {
-	defer s.wg.Done()
+	defer s.streams.Done()
 	err := s.serve(conn)
 	conn.Close()
 	s.mu.Lock()
@@ -203,7 +245,10 @@ func (s *Server) Close() error {
 		for conn := range conns {
 			conn.Close()
 		}
-		s.wg.Wait()
+		if s.acceptDone != nil {
+			<-s.acceptDone
+		}
+		s.streams.Wait()
 		s.owner.mu.Lock()
 		delete(s.owner.servers, s.id)
 		s.owner.mu.Unlock()
@@ -218,17 +263,14 @@ var sandboxIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 func (m *Manager) NewServer(sandboxID string, specs []firecracker.SharedDirMountSpec) (*Server, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.newServerLocked(sandboxID, specs)
+	return m.newServerLocked(sandboxID, specs, false)
 }
 
-func (m *Manager) newServerLocked(id string, specs []firecracker.SharedDirMountSpec) (*Server, error) {
-	if m.servers == nil {
-		return nil, ErrDisabled
-	}
+func (m *Manager) newServerLocked(id string, specs []firecracker.SharedDirMountSpec, strict bool) (*Server, error) {
 	if !sandboxIDPattern.MatchString(id) || len(specs) == 0 {
 		return nil, syscall.EINVAL
 	}
-	if err := firecracker.ValidateSharedDirMounts(specs); err != nil {
+	if err := m.validateMountsLocked(specs, strict); err != nil {
 		return nil, err
 	}
 	if m.servers[id] != nil {
@@ -237,9 +279,6 @@ func (m *Manager) newServerLocked(id string, specs []firecracker.SharedDirMountS
 	s := &Server{owner: m, id: id, grants: make(map[string]grant, len(specs)), conns: make(map[net.Conn]struct{})}
 	for _, spec := range specs {
 		e := m.exports[spec.Name]
-		if e == nil {
-			return nil, syscall.EACCES
-		}
 		s.grants[spec.Name] = grant{e, spec.ReadOnly || e.cfg.ReadOnly}
 		if s.maxFiles == 0 || e.cfg.MaxOpenFiles < s.maxFiles {
 			s.maxFiles = e.cfg.MaxOpenFiles
@@ -247,6 +286,48 @@ func (m *Manager) newServerLocked(id string, specs []firecracker.SharedDirMountS
 	}
 	m.servers[id] = s
 	return s, nil
+}
+
+// SetSandboxPaused revokes all streams while a VM is suspended. The listener
+// inode must stay bound because the live jail has a bind mount of that inode.
+func (m *Manager) SetSandboxPaused(id string, paused bool) error {
+	m.mu.Lock()
+	s := m.servers[id]
+	m.mu.Unlock()
+	if s == nil {
+		return net.ErrClosed
+	}
+	s.pauseMu.Lock()
+	defer s.pauseMu.Unlock()
+	s.mu.Lock()
+	if s.conns == nil {
+		s.mu.Unlock()
+		return net.ErrClosed
+	}
+	s.paused = paused
+	if paused {
+		for conn := range s.conns {
+			conn.Close()
+		}
+	}
+	s.mu.Unlock()
+	if paused {
+		s.streams.Wait()
+	}
+	return nil
+}
+
+// SandboxActive reports whether the sandbox still has a live, unpaused grant.
+func (m *Manager) SandboxActive(id string) bool {
+	m.mu.Lock()
+	s := m.servers[id]
+	m.mu.Unlock()
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.conns != nil && !s.paused
 }
 
 func (m *Manager) StopSandbox(id string) error {

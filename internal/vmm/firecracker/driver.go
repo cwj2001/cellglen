@@ -36,6 +36,7 @@ type Machine struct {
 	Balloon        *BalloonConfig
 	ReadOnlyDrives []string
 	Vsock          *VsockConfig
+	SharedFSSock   string
 }
 type Network struct {
 	// Slot with no Namespace and a Vsock device requests an air-gapped VM.
@@ -76,6 +77,7 @@ type Snapshot struct {
 	VolumePaths    []string
 	ReadOnlyDrives []string
 	Vsock          *VsockConfig // Stage the socket for handoff; snapshot/load restores the device.
+	SharedFSSock   string       // The snapshot must contain the matching slot's vsock device.
 	Rewind         bool         // Replace the dead monitor without relinquishing its helper slot.
 	SharedMemfd    bool         // UFFD restore with Firecracker's live guest RAM descriptor.
 }
@@ -83,7 +85,7 @@ type Snapshot struct {
 func (s Snapshot) spawnConfiguration() SpawnConfiguration {
 	return SpawnConfiguration{
 		VolumeSlots: s.VolumeSlots, VolumePaths: s.VolumePaths,
-		ReadOnlyDrives: s.ReadOnlyDrives, Vsock: s.Vsock,
+		ReadOnlyDrives: s.ReadOnlyDrives, Vsock: s.Vsock, SharedFSSock: s.SharedFSSock,
 	}
 }
 
@@ -410,26 +412,26 @@ func (d *Driver) start(ctx context.Context, id, rootfs string, n Network, p Plac
 	if !filepath.IsAbs(rootfs) || !filepath.IsAbs(d.Helper) {
 		return RunIdentity{}, errors.New("helper and rootfs must be absolute")
 	}
-	var verified VerifiedRootfs
-	if d.DiskLimits.MaxDiskBytes > 0 || d.DiskLimits.MaxInodes > 0 {
-		verified, err = d.rootfs.Verify(rootfs, 0, d.DiskLimits)
-		if err != nil {
-			return RunIdentity{}, err
-		}
-	}
 	airGapped := n.Slot != 0 && n.Namespace == "" && opts.configuration.Vsock != nil
 	index := n.Slot
 	if airGapped {
 		if index < 1 || index > 32767 {
 			return RunIdentity{}, errors.New("invalid air-gapped network slot")
 		}
-		if opts.configuration.Vsock.GuestCID != VsockMinGuestCID || opts.configuration.Vsock.UDSPath != JailVsockSock {
-			return RunIdentity{}, errors.New("air-gapped VMs require guest CID 3 and the standard jailed vsock socket")
-		}
 	} else {
 		index, err = strconv.Atoi(strings.TrimPrefix(n.Namespace, "cgvm-"))
 		if err != nil || n.Namespace != fmt.Sprintf("cgvm-%d", index) || index < 1 || index > 32767 {
 			return RunIdentity{}, errors.New("invalid network namespace")
+		}
+	}
+	if err := opts.configuration.ValidateVsockPlacement(d.Root, id, index, airGapped); err != nil {
+		return RunIdentity{}, err
+	}
+	var verified VerifiedRootfs
+	if d.DiskLimits.MaxDiskBytes > 0 || d.DiskLimits.MaxInodes > 0 {
+		verified, err = d.rootfs.Verify(rootfs, 0, d.DiskLimits)
+		if err != nil {
+			return RunIdentity{}, err
 		}
 	}
 	if err = os.MkdirAll(filepath.Dir(v.Dir), 0700); err != nil {
@@ -497,7 +499,7 @@ func stderr(err error) string {
 func (d *Driver) Boot(ctx context.Context, id string, m Machine, rootfs string, n Network, p Placement, args string) (r RunIdentity, err error) {
 	return d.start(ctx, id, rootfs, n, p, startOptions{configuration: SpawnConfiguration{
 		VCPUs: m.VCPUs, MemoryMiB: m.MemoryMiB, BootArgs: args, VolumeSlots: m.VolumeSlots, Balloon: m.Balloon,
-		VolumePaths: m.VolumePaths, ReadOnlyDrives: m.ReadOnlyDrives, Vsock: m.Vsock,
+		VolumePaths: m.VolumePaths, ReadOnlyDrives: m.ReadOnlyDrives, Vsock: m.Vsock, SharedFSSock: m.SharedFSSock,
 	}})
 }
 func (d *Driver) Restore(ctx context.Context, id string, s Snapshot, rootfs string, n Network, p Placement) (RunIdentity, error) {

@@ -113,8 +113,7 @@ func (s *Server) configureExecution(ctx context.Context) error {
 				local.TemplateStore = &build.Store
 				if fc := build.Firecracker; build.Backend == "firecracker" && build.Builder == nil && fc != nil {
 					if err := engine.ReserveBuildSlots(fc.SlotMin, fc.SlotMax); err != nil {
-						resources.Close()
-						return err
+						return errors.Join(err, engine.CloseSharedFS(), resources.Close())
 					}
 				}
 			}
@@ -203,15 +202,19 @@ func (s *Server) configureExecution(ctx context.Context) error {
 			service.Close()
 			return errors.New("registered node owner or policy custody mismatch")
 		}
-		policy := view.Policy
+		policy, err := deliveryPolicy(view.Policy)
+		if err != nil {
+			service.Close()
+			return err
+		}
 		applied := false
 		if available {
 			applyCtx, cancel := context.WithTimeout(ctx, observationTimeout)
-			e = service.ApplyPolicy(applyCtx, nodeagent.NodePolicy{Version: policy.Version, Draining: policy.Draining, MaxInstances: policy.MaxInstances, MaxSnapshots: policy.MaxSnapshots})
+			e = service.ApplyPolicy(applyCtx, policy)
 			cancel()
 			applied = e == nil
 		}
-		*n = executionNode{config: cfg, info: info, service: service, draining: policy.Draining, policyVersion: policy.Version, maxSnapshots: policy.MaxSnapshots, policyPoolIdentity: view.PoolIdentity, policyNativeHomeIdentity: view.NativeHomeIdentity, slot: -1, capabilityObserved: available, observationGeneration: observationStart.generation}
+		*n = executionNode{config: cfg, info: info, service: service, draining: policy.Draining, policyVersion: policy.Version, maxSnapshots: policy.MaxSnapshots, policyPortJSON: view.Policy.HTTPPortPolicy, policyPoolIdentity: view.PoolIdentity, policyNativeHomeIdentity: view.NativeHomeIdentity, slot: -1, capabilityObserved: available, observationGeneration: observationStart.generation}
 		if available {
 			n.info.Heartbeat = observedHeartbeat(info.Heartbeat)
 			n.heartbeat = n.info.Heartbeat
@@ -220,6 +223,9 @@ func (s *Server) configureExecution(ctx context.Context) error {
 		if applied {
 			n.info.PolicyVersion = policy.Version
 			n.info.MaxInstances, n.info.MaxSnapshots = policy.MaxInstances, policy.MaxSnapshots
+			if policy.HTTPPortPolicy != nil {
+				n.info.HTTPPortPolicy = policy.HTTPPortPolicy
+			}
 		} else {
 			n.info.PolicyVersion = 0
 		}
@@ -429,7 +435,7 @@ func (s *Server) adminNodePolicy(w http.ResponseWriter, r *http.Request) {
 		if snap.Draining {
 			view.State = core.NodeDraining
 		}
-		view.Policy = store.Policy{Version: snap.version, MaxInstances: snap.target.config.MaxInstances, MaxSnapshots: snap.maxSnapshots}
+		view.Policy = store.Policy{Version: snap.version, MaxInstances: snap.target.config.MaxInstances, MaxSnapshots: snap.maxSnapshots, HTTPPortPolicy: snap.registration.httpPortPolicy}
 	} else {
 		view, err = s.policy.db.ReadNodePolicy(r.Context(), id)
 	}
@@ -451,13 +457,14 @@ func (s *Server) adminNodePolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	// The joined store view is durable desired policy, not node application proof.
 	writeJSON(w, 200, struct {
-		ID           string `json:"id"`
-		Incarnation  string `json:"incarnation"`
-		Revision     uint64 `json:"revision"`
-		State        string `json:"state"`
-		MaxInstances int    `json:"maxInstances"`
-		MaxSnapshots int    `json:"maxSnapshots"`
-	}{view.NodeID, view.Incarnation, view.Policy.Version, view.State, view.Policy.MaxInstances, view.Policy.MaxSnapshots})
+		ID             string          `json:"id"`
+		Incarnation    string          `json:"incarnation"`
+		Revision       uint64          `json:"revision"`
+		State          string          `json:"state"`
+		MaxInstances   int             `json:"maxInstances"`
+		MaxSnapshots   int             `json:"maxSnapshots"`
+		HTTPPortPolicy json.RawMessage `json:"httpPortPolicy,omitempty"`
+	}{view.NodeID, view.Incarnation, view.Policy.Version, view.State, view.Policy.MaxInstances, view.Policy.MaxSnapshots, json.RawMessage(view.Policy.HTTPPortPolicy)})
 }
 func (s *Server) adminNodeState(w http.ResponseWriter, r *http.Request) {
 	if !verifiedRole(r, s.cfg.ControllerIdentity) {

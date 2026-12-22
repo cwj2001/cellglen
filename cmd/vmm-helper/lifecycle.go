@@ -260,7 +260,8 @@ func jailCommand(exe string, jailer *os.File, files []*os.File) *exec.Cmd {
 
 // VMMJ v1: 64-byte big-endian header (magic, version, flags, ID length,
 // path length, UID, 12 descriptors), then raw ID and root path bytes.
-// Optional arrays follow in order: placeholders, volume images, RO drives.
+// Optional descriptors follow in order: placeholders, volume images, RO drives,
+// sharedfs socket.
 const (
 	jailFlagUFFD        = 1 << 0
 	jailFlagMemoryMerge = 1 << 1
@@ -269,6 +270,7 @@ const (
 	jailFlagVsock       = 1 << 4
 	jailFlagRODrives    = 1 << 5
 	jailFlagDevDir      = 1 << 6
+	jailFlagSharedFS    = 1 << 7
 )
 
 // jailerMemoryMerge reports the CELLGLEN_VMM_JAILER_MEMORY_MERGE opt-in to
@@ -297,6 +299,9 @@ func encodeJailSpecBinary(s jailSpec, memoryMerge bool) ([]byte, error) {
 		size += 4 * len(s.ReadOnlyDrives)
 	} else if s.ReadOnlyDrives[1] != 0 {
 		return nil, errors.New("missing first read-only drive")
+	}
+	if s.SharedFSSock != 0 {
+		size += 4
 	}
 	buf := make([]byte, 64, size)
 	copy(buf, "VMMJ")
@@ -346,6 +351,10 @@ func encodeJailSpecBinary(s jailSpec, memoryMerge bool) ([]byte, error) {
 			buf = binary.BigEndian.AppendUint32(buf, uint32(fd))
 		}
 	}
+	if s.SharedFSSock != 0 {
+		buf[5] |= jailFlagSharedFS
+		buf = binary.BigEndian.AppendUint32(buf, uint32(s.SharedFSSock))
+	}
 	return buf, nil
 }
 
@@ -369,6 +378,8 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 		if err := authorizeAirGappedSlot(h.config, record); err != nil {
 			return err
 		}
+	} else if err := s.Configuration.ValidateVsockPlacement(h.config.Home, s.ID, s.Index, false); err != nil {
+		return err
 	}
 	newSlot := s.AirGapped && !s.Rewind
 	if newSlot {
@@ -407,11 +418,14 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 	if err != nil {
 		return err
 	}
-	disk, snapState, backend, err := h.spawnInputs(s)
+	disk, snapState, backend, sharedFS, err := h.spawnInputs(s)
 	if err != nil {
 		return err
 	}
 	defer disk.Close()
+	if sharedFS != nil {
+		defer sharedFS.Close()
+	}
 	if snapState != nil {
 		defer snapState.Close()
 		defer backend.Close()
@@ -523,6 +537,16 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 		fd *int
 	}{{root, false, &spec.Root}, {outDir, false, &spec.Out}, {disk, false, &spec.Disk}, {h.binary, true, &spec.Binary}} {
 		if *source.fd, err = addMount(source.f, source.ro); err != nil {
+			return err
+		}
+	}
+	if sharedFS != nil {
+		// The slot needs connect permission, not ownership. Pass only the
+		// detached mount of the pinned listener, not its host directory.
+		if err = setSocketOwnerMode(sharedFS, h.config.NodeUID, uid, 0660); err != nil {
+			return err
+		}
+		if spec.SharedFSSock, err = addMount(sharedFS, true); err != nil {
 			return err
 		}
 	}
@@ -659,7 +683,10 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 func (h *authority) stageVolumeMounts(vm *os.File, s spawnSpec, uid int, spec *jailSpec, mount func(*os.File, bool) (int, error)) error {
 	paths, load := s.Configuration.VolumePaths, s.Snapshot != ""
 	for i := range s.Configuration.VolumeSlots {
-		if i < len(paths) {
+		// A live detach can leave a hole before another drive. Its jailed
+		// placeholder is a slot marker, never a host image to open.
+		occupied := volumeSlotOccupied(paths, i)
+		if occupied {
 			f, err := h.openVolumeImage(paths[i], uid)
 			if err != nil {
 				return err
@@ -690,7 +717,7 @@ func (h *authority) stageVolumeMounts(vm *os.File, s spawnSpec, uid int, spec *j
 		if err == nil {
 			spec.Placeholders[i], err = mount(f, false)
 		}
-		if err == nil && load && i >= len(paths) {
+		if err == nil && load && !occupied {
 			// A previously restored guest can snapshot a drive after PATCH
 			// changed its path to /attachments/volN. Keep that path mapped
 			// even if this restore does not attach a volume to that slot.
@@ -1012,6 +1039,12 @@ func mainErr() error {
 }
 
 func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, args []string, readInput func() ([]byte, error), out io.Writer) error {
+	switch verb {
+	case "vol-attach":
+		return h.runVolAttach(args)
+	case "vol-detach":
+		return h.runVolDetach(args)
+	}
 	f := flag.NewFlagSet(verb, flag.ContinueOnError)
 	f.SetOutput(io.Discard)
 	id := f.String("id", "", "")
@@ -1039,7 +1072,7 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 		if value.Name == "pid" || value.Name == "start-ticks" {
 			guardedKill = true
 		}
-		if !helperFlagAllowed(verb, value.Name) && !(verb == "spawn" && value.Name == "shared-memfd") {
+		if !helperFlagAllowed(verb, value.Name) {
 			invalidFlag = true
 		}
 	})

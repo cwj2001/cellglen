@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"sort"
@@ -66,6 +67,7 @@ type executionNode struct {
 	registryFencedAt time.Time
 	policyVersion    uint64
 	maxSnapshots     int
+	policyPortJSON   string
 	// Expected PG custody is authorization, never a substitute for observed Info.
 	policyPoolIdentity       string
 	policyNativeHomeIdentity string
@@ -139,6 +141,7 @@ func (d *executionRouter) install(n *executionNode) error {
 	// This envelope changes with policy application; it is not an original wire
 	// reply. Keep versioned placement only in its separately validated authority.
 	n.info.Placement = nil
+	n.recordPortCapabilities(n.info, true)
 	if n.capabilityObserved {
 		n.setInfoConditions(n.info.Conditions)
 		n.info.Conditions = nil
@@ -608,6 +611,7 @@ func (d *executionRouter) refreshAdmissionObserved(n *executionNode, info nodeag
 		n.catalogGeneration = 0 // admission refreshes are not full owner observations
 	}
 	d.acceptPlacement(n, info, start, time.Now())
+	n.recordPortCapabilities(info, true)
 	n.info.Diagnostics = info.Diagnostics
 	n.info.RemoteHibernate = info.RemoteHibernate
 	n.capabilityObserved = true
@@ -667,6 +671,7 @@ func (d *executionRouter) recordObservation(n *executionNode, info nodeagent.Nod
 	}
 	// Static capabilities belong to the validated owner, not its applied policy.
 	// An owner unavailable at startup must relearn them before policy convergence.
+	n.recordPortCapabilities(info, !n.capabilityObserved || info.PolicyVersion == n.info.PolicyVersion)
 	n.info.Diagnostics = info.Diagnostics
 	n.info.RemoteHibernate = info.RemoteHibernate
 	n.capabilityObserved = true
@@ -677,6 +682,22 @@ func (d *executionRouter) recordObservation(n *executionNode, info nodeagent.Nod
 	d.updateEligible(n)
 	return true
 }
+
+// Full Info owns the export and static capabilities. An older policy
+// observation must not undo the port projection of an acknowledged update.
+func (n *executionNode) recordPortCapabilities(info nodeagent.NodeInfo, currentPolicy bool) {
+	n.info.DynamicHTTPPorts = info.DynamicHTTPPorts
+	n.info.SharedFSExports = maps.Clone(info.SharedFSExports)
+	if currentPolicy {
+		n.info.HTTPPortPolicy = nil
+		if info.HTTPPortPolicy != nil {
+			p := *info.HTTPPortPolicy
+			p.Ports, p.Ranges = slices.Clone(p.Ports), slices.Clone(p.Ranges)
+			n.info.HTTPPortPolicy = &p
+		}
+	}
+}
+
 func (d *executionRouter) resolve(id string) (*executionNode, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -794,7 +815,13 @@ func (d *executionRouter) pendingPolicy(id string) (nodePolicyTarget, nodeagent.
 	n.applyingPolicy = true
 	target := captureNodePolicyTarget(n)
 	target.pending = true
-	return target, nodeagent.NodePolicy{Version: n.policyVersion, Draining: n.draining, MaxInstances: n.config.MaxInstances, MaxSnapshots: n.maxSnapshots}, true
+	ports, err := decodeHTTPPortPolicy(n.policyPortJSON)
+	if err != nil {
+		n.applyingPolicy = false
+		d.blockPolicyNode(n)
+		return nodePolicyTarget{}, nodeagent.NodePolicy{}, false
+	}
+	return target, nodeagent.NodePolicy{Version: n.policyVersion, Draining: n.draining, MaxInstances: n.config.MaxInstances, MaxSnapshots: n.maxSnapshots, HTTPPortPolicy: ports}, true
 }
 func (d *executionRouter) finishPolicy(target nodePolicyTarget, p nodeagent.NodePolicy, err error) {
 	d.mu.Lock()
@@ -812,6 +839,9 @@ func (d *executionRouter) finishPolicy(target nodePolicyTarget, p nodeagent.Node
 	}
 	n.info.PolicyVersion = p.Version
 	n.info.MaxInstances, n.info.MaxSnapshots = p.MaxInstances, p.MaxSnapshots
+	if p.HTTPPortPolicy != nil {
+		n.info.HTTPPortPolicy = p.HTTPPortPolicy
+	}
 	// Application never renews seen or invents a fresh capacity observation.
 	d.updateEligible(n)
 }

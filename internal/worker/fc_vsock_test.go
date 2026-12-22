@@ -232,7 +232,8 @@ func TestFirecrackerAirGappedVsock(t *testing.T) {
 }
 
 func TestFCSharedFSBothNetworkModes(t *testing.T) {
-	f := &Firecracker{jailStateDir: t.TempDir()}
+	home := t.TempDir()
+	f := &Firecracker{w: &Worker{config: Config{Home: home}}, jailStateDir: t.TempDir()}
 	ctx := t.Context()
 	specs := []firecracker.SharedDirMountSpec{{Name: "data", GuestPath: "/workspace/shared"}}
 	fcMust(t, f.startSharedFSForVM(ctx, "networked", nil))
@@ -253,13 +254,16 @@ func TestFCSharedFSBothNetworkModes(t *testing.T) {
 		t.Helper()
 		path, err := f.SharedFSUDSPath(id)
 		fcMust(t, err)
+		if want := filepath.Join(home, "vms", id, "sharedfs.sock"); path != want {
+			t.Fatalf("host listener path = %s, want %s", path, want)
+		}
 		fcMust(t, os.MkdirAll(filepath.Dir(path), 0700))
 		specs[0].ReadOnly = ro
 		fcMust(t, f.startSharedFSForVM(ctx, id, specs))
 		dir, err := os.Open(filepath.Dir(path))
 		fcMust(t, err)
 		defer dir.Close()
-		conn, err := net.Dial("unix", fmt.Sprintf("/proc/self/fd/%d/vsock.sock_49984", dir.Fd()))
+		conn, err := net.Dial("unix", fmt.Sprintf("/proc/self/fd/%d/%s", dir.Fd(), filepath.Base(path)))
 		fcMust(t, err)
 		c := sharedfs.NewClient(conn)
 		t.Cleanup(func() { c.Close() })

@@ -161,7 +161,7 @@ func TestCLIHelpListsSandboxNetworkAndAllGroupsRenderHelp(t *testing.T) {
 			t.Fatalf("%s --help missing Usage header: %q", g, out.String())
 		}
 		if g == "sandbox" {
-			for _, cmd := range []string{"sandbox network set", "sandbox step ", "sandbox steps ", "sandbox rewind ", "sandbox batch ", "sandbox fork-step "} {
+			for _, cmd := range []string{"sandbox network set", "sandbox step ", "sandbox steps ", "sandbox rewind ", "sandbox batch ", "sandbox fork-step ", "sandbox volume attach ", "sandbox volume detach ", "sandbox volume list "} {
 				if !strings.Contains(out.String(), cmd) {
 					t.Fatalf("sandbox --help must document %q: %q", cmd, out.String())
 				}
@@ -173,6 +173,9 @@ func TestCLIHelpListsSandboxNetworkAndAllGroupsRenderHelp(t *testing.T) {
 					t.Fatalf("node --help must document %q: %q", cmd, out.String())
 				}
 			}
+		}
+		if g == "tcp" && !strings.Contains(out.String(), "tcp endpoint SID --port PORT") {
+			t.Fatalf("tcp --help missing native TLS command: %q", out.String())
 		}
 		if g == "tcp" && !strings.Contains(out.String(), `ProxyCommand="cellglen tcp forward SID 22 --stdio"`) {
 			t.Fatalf("tcp --help missing SSH example: %q", out.String())

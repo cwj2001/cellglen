@@ -71,7 +71,8 @@ struct open_how { uint64_t flags, mode, resolve; };
 #define RESOLVE_NO_MAGICLINKS 0x02
 #endif
 
-// VMMJ v1: network byte order, ID and path bytes, optional volumes, optional RO drives, EOF.
+// VMMJ v1: network byte order, ID and path bytes, optional volumes, optional RO drives,
+// optional sharedfs socket fd, EOF.
 // Keep in sync with encodeJailSpecBinary in cmd/vmm-helper/lifecycle.go.
 #define JAIL_FLAG_UFFD (1U << 0)
 #define JAIL_FLAG_MEMORY_MERGE (1U << 1)
@@ -80,6 +81,7 @@ struct open_how { uint64_t flags, mode, resolve; };
 #define JAIL_FLAG_VSOCK (1U << 4)
 #define JAIL_FLAG_RO_DRIVES (1U << 5)
 #define JAIL_FLAG_DEV_DIR (1U << 6)
+#define JAIL_FLAG_SHAREDFS (1U << 7)
 #define MAX_VOLUME_SLOTS 8
 #define MAX_RO_DRIVES 2
 struct header {
@@ -95,7 +97,7 @@ struct jail_spec {
     uid_t uid;
     int uffd, memory_merge, root, out, disk, binary, kernel, backend, state, netns, devices[4];
     int placeholders[MAX_VOLUME_SLOTS], images[MAX_VOLUME_SLOTS];
-    int air_gapped, vsock, dev_dir, ro_drives[MAX_RO_DRIVES];
+    int air_gapped, vsock, dev_dir, ro_drives[MAX_RO_DRIVES], sharedfs;
     char id[65], root_path[PATH_MAX];
 };
 
@@ -172,9 +174,7 @@ static void read_spec(struct jail_spec *s)
 {
     struct header h;
     read_exact(&h, sizeof(h));
-    if (memcmp(h.magic, "VMMJ", 4) || h.version != 1 ||
-        (h.flags & ~(JAIL_FLAG_UFFD | JAIL_FLAG_MEMORY_MERGE | JAIL_FLAG_VOLUMES |
-                     JAIL_FLAG_AIR_GAPPED | JAIL_FLAG_VSOCK | JAIL_FLAG_RO_DRIVES | JAIL_FLAG_DEV_DIR)))
+    if (memcmp(h.magic, "VMMJ", 4) || h.version != 1)
         fail("invalid request header");
     size_t id_len = ntohs(h.id_len), path_len = ntohl(h.path_len);
     if (!id_len || id_len >= sizeof(s->id) || !path_len || path_len >= sizeof(s->root_path))
@@ -231,6 +231,13 @@ static void read_spec(struct jail_spec *s)
         read_exact(drives, sizeof(drives));
         s->ro_drives[0] = required_fd(drives[0]);
         s->ro_drives[1] = drives[1] ? required_fd(drives[1]) : 0;
+    }
+    if (h.flags & JAIL_FLAG_SHAREDFS) {
+        uint32_t socket;
+        if (!s->vsock)
+            fail("sharedfs requires vsock");
+        read_exact(&socket, sizeof(socket));
+        s->sharedfs = required_fd(socket);
     }
     char extra;
     if (read_some(&extra, 1))
@@ -328,8 +335,11 @@ static void enter_jail(const struct jail_spec *s)
     attach(s->root, dest, "attach jail root");
     int root = absolute(s->root_path);
     jail_devices(root, s);
-    if (s->vsock)
+    if (s->vsock) {
         jail_dir(root, "vsock", 0700, s->uid);
+        if (s->sharedfs)
+            jail_file(root, s->sharedfs, "vsock/vsock.sock_49984");
+    }
     jail_dir(root, "run", 0711, s->uid);
     jail_dir(root, "proc", 0555, 0);
     jail_file(root, s->binary, "firecracker");

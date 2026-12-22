@@ -126,6 +126,36 @@ func (f *Firecracker) RestoreStepInPlace(ctx context.Context, i core.Instance, s
 	// operation keys so a subsequent ordinary pause can read that witness.
 	key := "step:" + snap.ID
 	witness := &suspensionWitness{Version: 2, Identity: suspensionIdentity(i), Phase: "restore-intent", Cycle: 1, FreezeKey: key, OperationKey: key, SnapshotID: snap.ID}
+	if retained != nil && (d.SharedFSGrant != sharedDirGrantDigest(retained.SharedDirs) ||
+		d.SharedFSSlot != 0 && d.SharedFSSlot != retained.Index) {
+		return errors.New("step snapshot shared directories do not match the sandbox")
+	}
+	if d.SharedFSSlot != 0 {
+		if retained != nil {
+			witness.SharedDirs, witness.SharedFSSlot = retained.SharedDirs, retained.Index
+			witness.Run, err = f.fcSuspensionRun(i)
+			if err != nil {
+				return err
+			}
+			if err := f.validateSharedFS(witness.SharedDirs); err != nil {
+				return err
+			}
+			if err := f.w.writeSuspension(i, witness); err != nil {
+				return err
+			}
+		} else {
+			// A failed replacement may have released the old slot. Only the
+			// exact authenticated rewind intent can reacquire it with grants.
+			witness, err = f.w.readSuspension(i)
+			if err != nil {
+				return err
+			}
+			if witness == nil || witness.Phase != "restore-intent" || witness.OperationKey != key ||
+				witness.SnapshotID != snap.ID || len(witness.SharedDirs) == 0 {
+				return errors.New("step snapshot has no retained shared directory grants")
+			}
+		}
+	}
 	_, err = f.startVM(ctx, i, s, &snap, witness, retained)
 	return err
 }

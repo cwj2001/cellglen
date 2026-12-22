@@ -16,6 +16,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/datagateway"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
 )
 
 func TestCreateTCPPorts(t *testing.T) {
@@ -45,18 +46,22 @@ func TestCreateTCPPortsWithNodeSelector(t *testing.T) {
 	for _, n := range nodes {
 		n.service = &e2bCompatMockService{owner: n.info.Owner, instances: make(map[string]core.Instance), snapshots: make(map[string]core.Snapshot)}
 	}
+	capacityObserve(t, d, nodes[1], func(info *nodeagent.NodeInfo) {
+		info.DynamicHTTPPorts = true
+		info.HTTPPortPolicy = &nodeagent.HTTPPortPolicy{Mode: "any_app"}
+	})
 	srv := controlPlaneHTTP(t, d, Config{
 		NodeLabels: map[string]map[string]string{"node-01": {"zone": "east"}},
 		PhaseTrace: true,
 	})
 	const selector = `"nodeSelector":{"matchLabels":{"zone":"east"}}`
-	resp, body := doE2BReq(t, srv, "test-key", "POST", "/v2/sandboxes", `{`+selector+`,"tcpPorts":[9000,8080]}`)
+	resp, body := doE2BReq(t, srv, "test-key", "POST", "/v2/sandboxes", `{`+selector+`,"httpPorts":[3000],"tcpPorts":[6379,8080]}`)
 	var created struct{ SandboxID string }
 	if resp.StatusCode != 201 || json.Unmarshal(body, &created) != nil {
 		t.Fatalf("create: %d %s", resp.StatusCode, body)
 	}
 	inst, err := nodes[1].service.Instance(t.Context(), created.SandboxID)
-	if err != nil || inst.Metadata[guestproxy.TCPPortsMetadata] != created.SandboxID+`:[8080,9000]` {
+	if err != nil || inst.Metadata[guestproxy.TCPPortsMetadata] != created.SandboxID+`:[6379,8080]` {
 		t.Fatalf("missing normalized TCP grant on selected node: %v", err)
 	}
 
@@ -83,6 +88,47 @@ func TestCreateTCPPortsWithNodeSelector(t *testing.T) {
 	defer resp.Body.Close()
 	if trace := resp.Header.Get(phaseTraceHeader); resp.StatusCode != 201 || !strings.Contains(trace, `"create/node_restore"`) {
 		t.Fatalf("restore: %d trace=%s", resp.StatusCode, trace)
+	}
+}
+
+func TestControllerPlacesDynamicAppPorts(t *testing.T) {
+	d, nodes := capacityTestRouter(t, 2)
+	for _, n := range nodes {
+		n.service = &e2bCompatMockService{owner: n.info.Owner, instances: make(map[string]core.Instance)}
+	}
+	capacityObserve(t, d, nodes[0], func(info *nodeagent.NodeInfo) {
+		info.DynamicHTTPPorts = true
+		info.HTTPPortPolicy = &nodeagent.HTTPPortPolicy{Mode: "allowlist"}
+	})
+	capacityObserve(t, d, nodes[1], func(info *nodeagent.NodeInfo) {
+		info.DynamicHTTPPorts = true
+		info.HTTPPortPolicy = &nodeagent.HTTPPortPolicy{Mode: "allowlist", Ports: []int{6379}, Ranges: []nodeagent.PortRange{{Min: 3000, Max: 3009}}}
+	})
+	srv := controlPlaneHTTP(t, d, Config{PlacementProfile: "capacity-v1"})
+	for _, tc := range []struct {
+		body string
+		code int
+	}{
+		{`{"httpPorts":[3000],"tcpPorts":[6379]}`, 201},
+		{`{"httpPorts":[6379],"tcpPorts":[3009]}`, 201},
+		{`{"httpPorts":[3010],"tcpPorts":[6379]}`, 503},
+		{`{"httpPorts":[3000],"tcpPorts":[6380]}`, 503},
+		{`{"httpPorts":[49983]}`, 400},
+		{`{"tcpPorts":[49983]}`, 400},
+	} {
+		resp, body := doE2BReq(t, srv, "test-key", "POST", "/v2/sandboxes", tc.body)
+		if resp.StatusCode != tc.code {
+			t.Fatalf("%s: status=%d, want %d: %s", tc.body, resp.StatusCode, tc.code, body)
+		}
+		if tc.code == 201 {
+			var created struct{ SandboxID string }
+			if err := json.Unmarshal(body, &created); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := nodes[1].service.Instance(t.Context(), created.SandboxID); err != nil {
+				t.Fatalf("%s did not reach the node whose policy allows both declarations: %v", tc.body, err)
+			}
+		}
 	}
 }
 

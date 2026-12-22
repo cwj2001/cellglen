@@ -5,11 +5,11 @@ import (
 	"errors"
 	"math"
 	"math/bits"
-	"slices"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
 const (
@@ -23,8 +23,8 @@ const (
 // before either placement profile samples owners or retries a refusal.
 type labelScores map[*executionNode]int
 
-func (s *sandboxGateway) placementLabels(templateID string, selector *LabelSelector, ports ...int) (labelScores, error) {
-	if selector == nil && len(ports) == 0 {
+func (s *sandboxGateway) placementLabels(templateID string, selector *LabelSelector, ports []int, tcp []uint16, async bool, sharedDirs []firecracker.SharedDirMountSpec) (labelScores, error) {
+	if selector == nil && len(ports) == 0 && len(tcp) == 0 && len(sharedDirs) == 0 {
 		return nil, nil
 	}
 	s.router.mu.RLock()
@@ -37,9 +37,17 @@ nodes:
 			continue
 		}
 		for _, port := range ports {
-			if _, ok := slices.BinarySearch(n.info.HTTPPorts, port); !ok {
+			if !n.info.AllowsHTTPPort(port) {
 				continue nodes
 			}
+		}
+		for _, port := range tcp {
+			if port == core.EnvdPort || (async || n.info.DynamicHTTPPorts) && !n.info.AllowsHTTPPort(int(port)) {
+				continue nodes
+			}
+		}
+		if !n.info.AllowsSharedDirs(sharedDirs) {
+			continue
 		}
 		candidates++
 		labels := s.cfg.NodeLabels[n.config.ID]

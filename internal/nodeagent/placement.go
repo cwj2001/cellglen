@@ -6,11 +6,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
 	"sort"
 	"sync/atomic"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
@@ -228,6 +230,21 @@ func ValidateTemplateCatalog(info NodeInfo) error {
 	return nil
 }
 
+// AllowsSharedDirs checks the complete set on one node. A legacy or disabled
+// node advertises no names; a missing entry must not look like a writable one.
+func (info *NodeInfo) AllowsSharedDirs(mounts []firecracker.SharedDirMountSpec) bool {
+	return allowsSharedDirs(info.SharedFSExports, mounts)
+}
+
+func allowsSharedDirs(exports map[string]bool, mounts []firecracker.SharedDirMountSpec) bool {
+	for _, mount := range mounts {
+		if ro, ok := exports[mount.Name]; !ok || ro && !mount.ReadOnly {
+			return false
+		}
+	}
+	return true
+}
+
 // ValidatePlacementInfo validates the typed projection, not its freshness at a
 // particular controller. Legacy peers remain identifiable by a nil projection.
 func ValidatePlacementInfo(info NodeInfo) error {
@@ -236,6 +253,11 @@ func ValidatePlacementInfo(info NodeInfo) error {
 	}
 	if !validEgressAdmissionReason(info.AdmissionReasonCode) || info.AdmissionReasonCode != "" && info.Heartbeat.Accepting {
 		return errors.New("invalid private admission reason")
+	}
+	for name := range info.SharedFSExports {
+		if !firecracker.ValidSharedDirName(name) {
+			return errors.New("invalid advertised shared directory")
+		}
 	}
 	if info.HTTPPortPolicy != nil && (!info.DynamicHTTPPorts || info.HTTPPortPolicy.Validate() != nil) {
 		return errors.New("invalid advertised HTTP port policy")
@@ -423,6 +445,7 @@ func (a *Agent) cacheInfoEnvelope() {
 	if hasCatalog {
 		info.TemplateCatalog = a.templateCatalogList()
 	}
+	info.SharedFSExports = a.sharedFSExports
 	info.DynamicHTTPPorts = a.directPeer != nil
 	info.HTTPPortPolicy = a.policy.HTTPPortPolicy
 	if info.portsFitPlacement() && len(a.storageBindings) <= PlacementMaxStorageBindings && len(info.TemplateCatalog) <= PlacementMaxCatalogEntries {
@@ -447,6 +470,7 @@ func (a *Agent) copyInfoEnvelope(snapshot *placementSnapshot) NodeInfo {
 	}
 	info.HTTPPorts = append([]int(nil), info.HTTPPorts...)
 	info.HTTPPortPolicy = info.HTTPPortPolicy.clone()
+	info.SharedFSExports = maps.Clone(info.SharedFSExports)
 	info.Heartbeat.ReadyTemplates = append([]string(nil), info.Heartbeat.ReadyTemplates...)
 	info.Conditions = append([]NodeConditionReport(nil), info.Conditions...)
 	if info.TemplateCatalog != nil {

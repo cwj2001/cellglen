@@ -187,7 +187,7 @@ func (d *executionRouter) reconcilePolicyViews(targets []nodePolicyTarget, rows 
 			continue
 		}
 		if view.Policy.Version == n.policyVersion {
-			if view.Policy.Draining != n.draining || view.Policy.MaxSnapshots != n.maxSnapshots {
+			if view.Policy.Draining != n.draining || view.Policy.MaxSnapshots != n.maxSnapshots || view.Policy.HTTPPortPolicy != n.policyPortJSON {
 				d.blockPolicyNode(n)
 			}
 			continue
@@ -195,6 +195,7 @@ func (d *executionRouter) reconcilePolicyViews(targets []nodePolicyTarget, rows 
 		n.policyVersion = view.Policy.Version
 		n.draining = view.Policy.Draining
 		n.maxSnapshots = view.Policy.MaxSnapshots
+		n.policyPortJSON = view.Policy.HTTPPortPolicy
 		// Keep any previous exact applied ACK. A newly learned desired tuple
 		// does not prove application; pendingPolicy must obtain its own ACK.
 		d.updateEligible(n)

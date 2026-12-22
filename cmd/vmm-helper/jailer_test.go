@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/testuserns"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
@@ -111,6 +112,8 @@ func TestEncodeJailSpecRejectsInvalidInput(t *testing.T) {
 		"airgap-tun":      func(s *jailSpec) { s.AirGapped, s.Vsock = true, true },
 		"airgap-no-vsock": func(s *jailSpec) { s.AirGapped, s.Devices[1] = true, 0 },
 		"airgap-stdin":    func(s *jailSpec) { s.AirGapped, s.Vsock, s.Devices[1], s.NetNS = true, true, 0, 0 },
+		"shared-no-vsock": func(s *jailSpec) { s.SharedFSSock = 16 },
+		"shared-control":  func(s *jailSpec) { s.Vsock, s.SharedFSSock = true, 3 },
 		"ro-gap":          func(s *jailSpec) { s.ReadOnlyDrives[1] = 16 },
 		"ro-control":      func(s *jailSpec) { s.ReadOnlyDrives[0] = 3 },
 		"ro-negative":     func(s *jailSpec) { s.ReadOnlyDrives = [2]int{16, -1} },
@@ -161,10 +164,10 @@ func TestJailerProtocolRoundTrip(t *testing.T) {
 int main(void) {
     struct jail_spec s = {0};
     read_spec(&s);
-    printf("%s %s %u %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d",
+    printf("%s %s %u %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d",
            s.id, s.root_path, s.uid, s.uffd, s.memory_merge, s.root, s.out, s.disk, s.binary,
            s.kernel, s.backend, s.state, s.netns, s.devices[0], s.devices[1], s.devices[2], s.devices[3],
-           s.air_gapped, s.vsock, s.ro_drives[0], s.ro_drives[1]);
+           s.air_gapped, s.vsock, s.ro_drives[0], s.ro_drives[1], s.sharedfs);
     return 0;
 }`)
 	for _, mode := range []string{"boot", "file", "uffd", "merge-boot", "merge-uffd", "vsock", "airgap", "shared-uffd"} {
@@ -178,6 +181,8 @@ int main(void) {
 			s.ReadOnlyDrives = [2]int{18, 19}
 			if mode == "airgap" {
 				s.NetNS = -1
+			} else {
+				s.SharedFSSock = 20
 			}
 		}
 		flags := uintptr(unix.CLONE_NEWNS | unix.CLONE_NEWPID)
@@ -198,8 +203,8 @@ int main(void) {
 		cmd := exec.Command(decoder)
 		cmd.ExtraFiles = []*os.File{jailerRequest(t, data)}
 		out, err := cmd.CombinedOutput()
-		want := fmt.Sprintf("%s %s %d %d %d 4 5 6 7 8 %d %d %d 10 %d 12 13 %d %d %d %d", s.ID, s.RootPath, s.UID, btoi(s.UFFD), btoi(merge), s.Backend, s.State,
-			s.NetNS, s.Devices[1], btoi(s.AirGapped), btoi(s.Vsock), s.ReadOnlyDrives[0], s.ReadOnlyDrives[1])
+		want := fmt.Sprintf("%s %s %d %d %d 4 5 6 7 8 %d %d %d 10 %d 12 13 %d %d %d %d %d", s.ID, s.RootPath, s.UID, btoi(s.UFFD), btoi(merge), s.Backend, s.State,
+			s.NetNS, s.Devices[1], btoi(s.AirGapped), btoi(s.Vsock), s.ReadOnlyDrives[0], s.ReadOnlyDrives[1], s.SharedFSSock)
 		if err != nil || string(out) != want {
 			t.Fatalf("%s round trip: %v: got %q want %q", mode, err, out, want)
 		}
@@ -525,7 +530,9 @@ func TestJailerProcess(t *testing.T) {
 			value  byte
 			reason string
 		}{
-			{0, 'X', "invalid request header"}, {4, 2, "invalid request header"}, {5, 128, "invalid request header"},
+			{0, 'X', "invalid request header"}, {4, 2, "invalid request header"},
+			{5, jailFlagUFFD | jailFlagSharedFS, "sharedfs requires vsock"},
+			{5, jailFlagUFFD | jailFlagSharedFS | jailFlagVsock, "truncated request"},
 			{5, jailFlagAirGapped | jailFlagVsock, "invalid air-gapped network descriptors"},
 			{7, 0, "invalid request lengths"}, {7, 65, "invalid request lengths"}, {8, 1, "invalid request lengths"},
 			{64, '/', "invalid jail id"}, {65, 0, "invalid jail id"}, {64 + len(testJailSpec().ID), 'x', "invalid jail path"},
@@ -662,11 +669,13 @@ func TestJailerExecve(t *testing.T) {
 	ns := jailNamespaces{dev: startDevTemplates(devices)}
 	defer ns.close()
 	for _, mode := range []string{"cold", "file", "file-go", "uffd", "volumes", "airgap", "airgap-shared", "airgap-go",
-		"cold-dev", "cold-dev-go", "file-dev", "file-dev-go", "airgap-dev", "airgap-dev-go"} {
+		"cold-dev", "cold-dev-go", "file-dev", "file-dev-go", "airgap-dev", "airgap-dev-go",
+		"cold-sharedfs", "cold-sharedfs-go", "airgap-sharedfs", "airgap-sharedfs-go"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := shortSocketDir(t)
 			airGapped := strings.HasPrefix(mode, "airgap")
-			s := jailSpec{ID: mode, UID: 12345, RootPath: filepath.Join(dir, "root"), UFFD: mode == "uffd", Vsock: airGapped, AirGapped: airGapped}
+			sharedFS := strings.Contains(mode, "-sharedfs")
+			s := jailSpec{ID: mode, UID: 12345, RootPath: filepath.Join(dir, "root"), UFFD: mode == "uffd", Vsock: airGapped || sharedFS, AirGapped: airGapped}
 			out := filepath.Join(dir, "out")
 			uffdMust(t, os.Mkdir(s.RootPath, 0755))
 			uffdMust(t, os.Mkdir(out, 0755))
@@ -725,6 +734,25 @@ func TestJailerExecve(t *testing.T) {
 					s.Backend = mount(marker("memory"), true)
 				}
 			}
+			var listener *net.UnixListener
+			if sharedFS {
+				path := filepath.Join(dir, firecracker.SharedFSSocketName)
+				listener = listenUFFD(t, path)
+				vm, err := os.Open(dir)
+				uffdMust(t, err)
+				defer vm.Close()
+				h := authority{config: firecracker.JailConfig{NodeUID: os.Geteuid()}}
+				pin, err := h.vmSocket(vm, firecracker.SharedFSSocketName)
+				uffdMust(t, err)
+				defer pin.Close()
+				// Replace the pathname after pinning; neither permission
+				// changes nor the jail mount should follow it.
+				uffdMust(t, os.Rename(path, path+".old"))
+				uffdMust(t, os.WriteFile(path, nil, 0600))
+				uffdMust(t, setSocketOwnerMode(pin, os.Geteuid(), s.UID, 0660))
+				s.SharedFSSock, err = mountFile(pin, true)
+				uffdMust(t, err)
+			}
 			if mode == "volumes" || airGapped {
 				vm, err := os.Open(dir)
 				uffdMust(t, err)
@@ -737,6 +765,10 @@ func TestJailerExecve(t *testing.T) {
 				spawn := spawnSpec{Configuration: firecracker.SpawnConfiguration{VolumeSlots: 2, VolumePaths: []string{image}}}
 				if mode == "volumes" {
 					spawn.Snapshot = "captured"
+					last := filepath.Join(dir, "last")
+					uffdMust(t, os.WriteFile(last, bytes.Repeat([]byte{'z'}, 512), 0600))
+					spawn.Configuration.VolumeSlots = 4
+					spawn.Configuration.VolumePaths = []string{image, firecracker.JailVolumePlaceholder(1), last}
 				}
 				uffdMust(t, h.stageVolumeMounts(vm, spawn, s.UID, &s, mountFile))
 			}
@@ -776,6 +808,16 @@ func TestJailerExecve(t *testing.T) {
 			got, err := cmd.CombinedOutput()
 			if want := fmt.Sprintf("%s %d %d", mode, s.UID, s.UID); err != nil || string(got) != want {
 				t.Fatalf("jailer execve: %v: got %q, want %q", err, got, want)
+			}
+			if listener != nil {
+				uffdMust(t, listener.SetDeadline(time.Now().Add(time.Second)))
+				conn, err := listener.AcceptUnix()
+				uffdMust(t, err)
+				conn.Close()
+				target := filepath.Join(s.RootPath, firecracker.JailSharedFSSock[1:])
+				if st, err := os.Lstat(target); err != nil || !st.Mode().IsRegular() {
+					t.Fatalf("sharedfs socket mount escaped the private jail: %v (%v)", st, err)
+				}
 			}
 		})
 	}
