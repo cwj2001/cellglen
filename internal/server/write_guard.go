@@ -58,6 +58,29 @@ type WriteGuardConfig struct {
 	TargetRTT    time.Duration `json:"targetRTT,omitempty"`
 }
 
+// UnmarshalJSON accepts duration strings as well as legacy nanosecond integers.
+func (cfg *WriteGuardConfig) UnmarshalJSON(data []byte) error {
+	next := *cfg
+	if err := decodeConfigJSONFields(data, map[string]any{
+		"mode":                 &next.Mode,
+		"maxConcurrentWrites":  &next.MaxConcurrentWrites,
+		"writesPerSecond":      &next.WritesPerSecond,
+		"burst":                &next.Burst,
+		"maxStoreWriteLatency": &next.MaxStoreWriteLatency,
+		"latencyWindowSize":    &next.LatencyWindowSize,
+		"minLatencySamples":    &next.MinLatencySamples,
+		"latencyOpenDuration":  &next.LatencyOpenDuration,
+		"minLimit":             &next.MinLimit,
+		"initialLimit":         &next.InitialLimit,
+		"maxLimit":             &next.MaxLimit,
+		"targetRTT":            &next.TargetRTT,
+	}); err != nil {
+		return err
+	}
+	*cfg = next
+	return nil
+}
+
 type WriteGuardMetrics struct {
 	Allowed         uint64
 	ShedConcurrency uint64

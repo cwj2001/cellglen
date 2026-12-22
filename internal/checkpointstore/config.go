@@ -6,6 +6,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -20,6 +22,96 @@ import (
 
 var checkpointID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 var sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// UnmarshalJSON accepts the original field names and their documented
+// camelCase aliases without letting one spelling override another.
+func (c *Config) UnmarshalJSON(data []byte) error {
+	d := json.NewDecoder(bytes.NewReader(data))
+	if token, err := d.Token(); err != nil || token != json.Delim('{') {
+		return errors.New("checkpoint store configuration must be a JSON object")
+	}
+
+	next := *c
+	seen := make(map[any]struct{})
+	for d.More() {
+		token, err := d.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := token.(string)
+		if !ok {
+			return errors.New("invalid checkpoint store configuration key")
+		}
+		field := checkpointConfigField(&next, key)
+		if field == nil {
+			return fmt.Errorf("checkpoint store configuration: unknown field %q", key)
+		}
+		// Aliases of the same logical field share the same destination.
+		if _, duplicate := seen[field]; duplicate {
+			return fmt.Errorf("duplicate checkpoint store configuration field %q", key)
+		}
+		seen[field] = struct{}{}
+
+		if addresses, ok := field.(*[]string); ok {
+			err = decodeConfigAddresses(d, addresses)
+		} else {
+			err = d.Decode(&nonNullConfigField{field})
+		}
+		if err != nil {
+			return fmt.Errorf("checkpoint store configuration field %q: %w", key, err)
+		}
+	}
+	if token, err := d.Token(); err != nil || token != json.Delim('}') {
+		return errors.New("invalid checkpoint store configuration object")
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return errors.New("unexpected content after checkpoint store configuration")
+	}
+	*c = next
+	return nil
+}
+
+type nonNullConfigField struct {
+	target any
+}
+
+func (v *nonNullConfigField) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(data, []byte("null")) {
+		return errors.New("null is not allowed")
+	}
+	return json.Unmarshal(data, v.target)
+}
+
+func decodeConfigAddresses(d *json.Decoder, target *[]string) error {
+	token, err := d.Token()
+	if err != nil {
+		return err
+	}
+	if token == nil {
+		*target = nil
+		return nil
+	}
+	if token != json.Delim('[') {
+		return errors.New("expected an array of strings")
+	}
+	addresses := []string{}
+	for d.More() {
+		token, err := d.Token()
+		if err != nil {
+			return err
+		}
+		address, ok := token.(string)
+		if !ok {
+			return errors.New("expected a string address")
+		}
+		addresses = append(addresses, address)
+	}
+	if token, err := d.Token(); err != nil || token != json.Delim(']') {
+		return errors.New("invalid address array")
+	}
+	*target = addresses
+	return nil
+}
 
 func endpointURL(value string, allowInsecureHTTP bool) (*url.URL, bool) {
 	u, err := url.Parse(value)

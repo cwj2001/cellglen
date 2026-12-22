@@ -40,7 +40,7 @@ func (c Config) Validate() error {
 		}
 		for _, prev := range c.Exports[:i] {
 			p, q := e.HostPath, prev.HostPath
-			if e.Name == prev.Name || p == q || strings.HasPrefix(p, q+"/") || strings.HasPrefix(q, p+"/") {
+			if e.Name == prev.Name || pathsOverlap(p, q) {
 				return errors.New("duplicate or nested sharedfs export")
 			}
 		}
@@ -102,10 +102,15 @@ func canonical(p string) bool {
 	return filepath.IsAbs(p) && p != "/" && filepath.Clean(p) == p && !strings.ContainsAny(p, "\x00\\")
 }
 
+func pathsOverlap(p, q string) bool {
+	return p == q || strings.HasPrefix(p, q+"/") || strings.HasPrefix(q, p+"/")
+}
+
 type export struct {
 	cfg   ExportConfig
 	root  int
-	quota QuotaTracker
+	quota *QuotaTracker
+	refs  int // Sandbox grants, guarded by Manager.mu.
 }
 
 type grant struct {
@@ -113,34 +118,123 @@ type grant struct {
 	readOnly bool
 }
 
-// A Manager pins each export once. All sandboxes using it share the same
-// quota and namespace lock, including during an initial or repeated Hello.
+// A Manager pins the operator's exports. All sandboxes granted the same
+// export share its quota and namespace lock.
 type Manager struct {
 	mu       sync.Mutex
-	exports  map[string]*export
+	exports  map[string]*export       // nil when disabled
+	pinned   map[ExportConfig]*export // current exports and retired ones with grants
 	servers  map[string]*Server
+	closed   bool
 	once     sync.Once
 	closeErr error
 }
 
 func NewManager(cfg Config) (*Manager, error) {
-	if err := cfg.Validate(); err != nil {
+	m := &Manager{}
+	if err := m.Reload(cfg); err != nil {
 		return nil, err
 	}
-	m := &Manager{}
-	if !cfg.Enabled {
-		return m, nil
-	}
-	m.exports = make(map[string]*export, len(cfg.Exports))
-	m.servers = make(map[string]*Server)
-	for _, c := range cfg.Exports {
-		e, err := pinExport(c.withDefaults())
-		if err != nil {
-			return nil, errors.Join(fmt.Errorf("sharedfs export %q: %w", c.Name, err), m.Close())
-		}
-		m.exports[c.Name] = e
-	}
 	return m, nil
+}
+
+// Reload replaces the host-local export policy for future sandbox grants.
+// Existing grants keep their roots and policy, even across disable and
+// reconnect. Identical effective configs reuse their pins and quotas. An
+// overlapping replacement involving a writable export must wait for its
+// conflicting grants to close, except that a new read-only view of the same
+// tree can share the live writable export's accounting.
+func (m *Manager) Reload(cfg Config) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return net.ErrClosed
+	}
+	if !cfg.Enabled {
+		m.replaceExportsLocked(nil)
+		return nil
+	}
+
+	next := make(map[string]*export, len(cfg.Exports))
+	for _, c := range cfg.Exports {
+		if e := m.pinned[c.withDefaults()]; e != nil {
+			next[c.Name] = e
+		}
+	}
+	for _, c := range cfg.Exports {
+		if next[c.Name] != nil {
+			continue
+		}
+		e, err := pinExport(c.withDefaults(), func(e *export) error {
+			// Check both the proposed generation and any other live grants.
+			for _, other := range next {
+				if err := e.checkOverlap(other, false); err != nil {
+					return err
+				}
+			}
+			for _, other := range m.pinned {
+				if other.refs != 0 && next[other.cfg.Name] != other {
+					if err := e.checkOverlap(other, true); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			err = fmt.Errorf("sharedfs export %q: %w", c.Name, err)
+			for _, staged := range next {
+				if m.pinned[staged.cfg] == nil {
+					err = errors.Join(err, staged.close())
+				}
+			}
+			return err
+		}
+		next[c.Name] = e
+	}
+	m.replaceExportsLocked(next)
+	return nil
+}
+
+func (m *Manager) replaceExportsLocked(next map[string]*export) {
+	old := m.exports
+	m.exports = next
+	if m.pinned == nil && len(next) != 0 {
+		m.pinned = make(map[ExportConfig]*export, len(next))
+	}
+	for _, e := range next {
+		m.pinned[e.cfg] = e
+	}
+	for _, e := range old {
+		// The swap is complete; report cleanup errors when closing the
+		// manager rather than presenting the applied reload as failed.
+		if err := m.closeUnusedLocked(e); err != nil {
+			m.closeErr = errors.Join(m.closeErr, err)
+		}
+	}
+}
+
+func (m *Manager) closeUnusedLocked(e *export) error {
+	if e.refs != 0 || m.exports[e.cfg.Name] == e {
+		return nil
+	}
+	delete(m.pinned, e.cfg)
+	return e.close()
+}
+
+func (m *Manager) removeServerLocked(s *Server) error {
+	delete(m.servers, s.id)
+	var err error
+	for _, g := range s.grants {
+		g.refs--
+		if closeErr := m.closeUnusedLocked(g.export); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}
+	return err
 }
 
 // ValidateMounts checks requested grants against the pinned operator policy.
@@ -155,7 +249,7 @@ func (m *Manager) ValidateMounts(specs []firecracker.SharedDirMountSpec) error {
 }
 
 func (m *Manager) validateMountsLocked(specs []firecracker.SharedDirMountSpec, strict bool) error {
-	if m.servers == nil {
+	if m.exports == nil {
 		return ErrDisabled
 	}
 	if err := firecracker.ValidateSharedDirMounts(specs); err != nil {
@@ -248,7 +342,7 @@ func (s *Server) Close() error {
 		}
 		s.streams.Wait()
 		s.owner.mu.Lock()
-		delete(s.owner.servers, s.id)
+		s.closeErr = errors.Join(s.closeErr, s.owner.removeServerLocked(s))
 		s.owner.mu.Unlock()
 	})
 	return s.closeErr
@@ -277,7 +371,11 @@ func (m *Manager) newServerLocked(id string, specs []firecracker.SharedDirMountS
 	s := &Server{owner: m, id: id, grants: make(map[string]grant, len(specs)), conns: make(map[net.Conn]struct{})}
 	for _, spec := range specs {
 		e := m.exports[spec.Name]
+		e.refs++
 		s.grants[spec.Name] = grant{e, spec.ReadOnly || e.cfg.ReadOnly}
+	}
+	if m.servers == nil {
+		m.servers = make(map[string]*Server)
 	}
 	m.servers[id] = s
 	return s, nil
@@ -340,12 +438,13 @@ func (m *Manager) Close() error {
 		m.mu.Lock()
 		servers := m.servers
 		m.servers = nil
+		m.closed = true
+		m.replaceExportsLocked(nil)
 		m.mu.Unlock()
 		for _, s := range servers {
-			m.closeErr = errors.Join(m.closeErr, s.Close())
-		}
-		for _, e := range m.exports {
-			m.closeErr = errors.Join(m.closeErr, e.close())
+			if err := s.Close(); err != nil {
+				m.closeErr = errors.Join(m.closeErr, err)
+			}
 		}
 	})
 	return m.closeErr

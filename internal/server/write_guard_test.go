@@ -7,7 +7,11 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -41,6 +45,138 @@ func expectWriteShed(t *testing.T, g *WriteGuard, reason WriteGuardShedReason, r
 	}
 	if shed.Reason != reason || shed.RetryAfter != retry || shed.HTTPStatus() != 503 || shed.Message == "" {
 		t.Fatalf("shed reason=%q retry=%v status=%d message=%q, want %q for %v", shed.Reason, shed.RetryAfter, shed.HTTPStatus(), shed.Message, reason, retry)
+	}
+}
+
+func TestWriteGuardConfigJSON(t *testing.T) {
+	want := WriteGuardConfig{
+		Mode: "aimd", MaxConcurrentWrites: 3, WritesPerSecond: 2.5, Burst: 4,
+		MaxStoreWriteLatency: 1500 * time.Millisecond, LatencyWindowSize: 8, MinLatencySamples: 5,
+		LatencyOpenDuration: 2 * time.Minute, MinLimit: 1, InitialLimit: 2, MaxLimit: 7,
+		TargetRTT: 500 * time.Millisecond,
+	}
+	prefix := `{"mode":"aimd","maxConcurrentWrites":3,"writesPerSecond":2.5,"burst":4,
+		"latencyWindowSize":8,"minLatencySamples":5,"minLimit":1,"initialLimit":2,"maxLimit":7,`
+	for _, test := range []struct{ name, durations string }{
+		{"strings", `"maxStoreWriteLatency":"1.5s","latencyOpenDuration":"2m","targetRTT":"500ms"`},
+		{"integers", `"maxStoreWriteLatency":1500000000,"latencyOpenDuration":120000000000,"targetRTT":500000000`},
+		{"mixed", `"maxStoreWriteLatency":"1.5s","latencyOpenDuration":120000000000,"targetRTT":"500ms"`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := prefix + test.durations + `}`
+			var direct WriteGuardConfig
+			if err := json.Unmarshal([]byte(body), &direct); err != nil || !reflect.DeepEqual(direct, want) {
+				t.Fatalf("direct write guard = %+v, err = %v", direct, err)
+			}
+			var cfg Config
+			d := json.NewDecoder(strings.NewReader(`{"writeGuard":` + body + `}`))
+			d.DisallowUnknownFields()
+			if err := d.Decode(&cfg); err != nil || cfg.WriteGuard == nil || !reflect.DeepEqual(*cfg.WriteGuard, want) {
+				t.Fatalf("nested write guard = %+v, err = %v", cfg.WriteGuard, err)
+			}
+
+			encoded, err := json.Marshal(cfg.WriteGuard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			type legacyWriteGuardConfig WriteGuardConfig
+			var legacy legacyWriteGuardConfig
+			if err := json.Unmarshal(encoded, &legacy); err != nil || !reflect.DeepEqual(WriteGuardConfig(legacy), want) {
+				t.Fatalf("legacy decoder could not read %s: %+v, %v", encoded, legacy, err)
+			}
+		})
+	}
+
+	now := time.Unix(1700000000, 0)
+	cfg := WriteGuardConfig{Mode: "aimd", Now: func() time.Time { return now }}
+	if err := json.Unmarshal([]byte(`{"targetRTT":9223372036854775807,"latencyOpenDuration":-9223372036854775808}`), &cfg); err != nil ||
+		cfg.TargetRTT != time.Duration(math.MaxInt64) || cfg.LatencyOpenDuration != time.Duration(math.MinInt64) ||
+		cfg.Mode != "aimd" || cfg.Now == nil || cfg.Now() != now {
+		t.Fatalf("nanosecond limits or preconfigured fields changed: %+v, %v", cfg, err)
+	}
+}
+
+func TestWriteGuardConfigJSONRejectsInvalidFields(t *testing.T) {
+	for _, field := range []string{"maxStoreWriteLatency", "latencyOpenDuration", "targetRTT"} {
+		for _, value := range []string{
+			`"1.5"`, `"not-a-duration"`, `"9223372036854775808ns"`, `9223372036854775808`,
+			`-9223372036854775809`, `1.5`, `1e3`, `true`, `null`, `{}`,
+		} {
+			t.Run(field+"/"+value, func(t *testing.T) {
+				var cfg WriteGuardConfig
+				if err := json.Unmarshal([]byte(`{"`+field+`":`+value+`}`), &cfg); err == nil {
+					t.Fatal("accepted malformed or out-of-range duration")
+				}
+			})
+		}
+	}
+	for _, test := range []struct{ name, data string }{
+		{"unknown", `{"targetRttTypo":"500ms"}`},
+		{"wrong case", `{"TargetRTT":"500ms"}`},
+		{"programmatic clock", `{"now":null}`},
+		{"duplicate duration", `{"targetRTT":"5ms","targetRTT":5000000}`},
+		{"escaped duplicate", `{"burst":2,"\u0062urst":3}`},
+		{"null scalar", `{"burst":null}`},
+		{"wrong scalar", `{"mode":true}`},
+		{"integer overflow", `{"minLimit":9223372036854775808}`},
+		{"invalid nested duration", `{"latencyOpenDuration":"2minutes"}`},
+		{"wrong object type", `[]`},
+		{"invalid syntax", `{"targetRTT":}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var cfg Config
+			d := json.NewDecoder(strings.NewReader(`{"writeGuard":` + test.data + `}`))
+			d.DisallowUnknownFields()
+			if err := d.Decode(&cfg); err == nil {
+				t.Fatalf("strict nested decoding accepted %s", test.data)
+			}
+		})
+	}
+}
+
+func TestLoadControllerConfigWithMixedJSONFormats(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "controller.json")
+	body := `{
+		"managementBodyTimeoutSeconds": 2,
+		"checkpointStore": {"endpoint":"https://checkpoints.example","Bucket":"private-checkpoints","maxArchiveBytes":4096},
+		"writeGuard": {"mode":"static","maxStoreWriteLatency":"1.5s","latencyOpenDuration":500000000},
+		"burstPressure": {"rateHalfLife":1500000000,"idleEvictAfter":"2m"}
+	}`
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store := cfg.CheckpointStore; store == nil || store.Endpoint != "https://checkpoints.example" ||
+		store.Bucket != "private-checkpoints" || store.MaxArchiveBytes != 4096 {
+		t.Fatalf("loaded checkpoint store = %+v", store)
+	}
+	if guard := cfg.WriteGuard; guard == nil || guard.Mode != "static" ||
+		guard.MaxStoreWriteLatency != 1500*time.Millisecond || guard.LatencyOpenDuration != 500*time.Millisecond {
+		t.Fatalf("loaded write guard = %+v", guard)
+	}
+	if pressure := cfg.BurstPressure; pressure == nil ||
+		pressure.RateHalfLife != 1500*time.Millisecond || pressure.IdleEvictAfter != 2*time.Minute {
+		t.Fatalf("loaded burst pressure = %+v", pressure)
+	}
+
+	for _, test := range []struct{ name, config string }{
+		{"outer unknown", strings.Replace(body, `"managementBodyTimeoutSeconds"`, `"unexpected"`, 1)},
+		{"nested unknown", strings.Replace(body, `"rateHalfLife"`, `"unknown"`, 1)},
+		{"checkpoint alias conflict", strings.Replace(body, `"Bucket":`, `"bucket":"other","Bucket":`, 1)},
+		{"trailing object", body + `{}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "controller.json")
+			if err := os.WriteFile(path, []byte(test.config), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(path); err == nil {
+				t.Fatalf("accepted invalid controller configuration: %s", test.config)
+			}
+		})
 	}
 }
 

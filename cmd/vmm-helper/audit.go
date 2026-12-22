@@ -262,7 +262,7 @@ func (h *authority) openAudit(id string, index int, recordPID bool) (firecracker
 		if open == nil {
 			open = openSlotNFLOG
 		}
-		socket, err = open(index, h.config.AuditSettings().Group)
+		socket, err = open(index, s.withInstalledAudit(h.config).AuditSettings().Group)
 		if err != nil || !recordPID {
 			return err
 		}

@@ -110,6 +110,10 @@ func TestDisabledAndConfig(t *testing.T) {
 			t.Fatalf("accepted overlapping exports: %+v", other)
 		}
 	}
+	must(t, m.Reload(Config{Enabled: true, Exports: []ExportConfig{DefaultExportConfig("data", root)}}))
+	c := mount(t, m, "enabled", true)
+	_, err = c.Lookup("file")
+	must(t, err)
 }
 
 func TestConfinedOperationsAndPinnedRoot(t *testing.T) {
@@ -231,6 +235,73 @@ func TestReadOnlyPolicies(t *testing.T) {
 			t.Fatal("read-only file changed")
 		}
 	}
+}
+
+func TestReadOnlySkipsStartupScanButConfinesRuntime(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	deep := strings.Repeat("d/", maxDirDepth-1) + "d"
+	overflow := deep + "/overflow"
+	must(t, os.MkdirAll(root+"/"+overflow, 0700))
+	must(t, os.WriteFile(root+"/"+overflow+"/hidden", []byte("hidden"), 0600))
+	must(t, os.WriteFile(root+"/"+deep+"/file", []byte("allowed"), 0600))
+	must(t, os.Truncate(root+"/"+deep+"/file", DefaultMaxBytes+1))
+	must(t, os.WriteFile(outside+"/secret", []byte("outside"), 0600))
+	must(t, os.Symlink(outside, root+"/link"))
+	must(t, os.Link(outside+"/secret", root+"/hard"))
+	must(t, unix.Mkfifo(root+"/pipe", 0600))
+
+	alias := outside + "/alias"
+	must(t, os.Symlink(root, alias))
+	if m, err := NewManager(Config{Enabled: true, Exports: []ExportConfig{DefaultExportConfig("data", alias)}}); err == nil {
+		m.Close()
+		t.Fatal("read-only export followed a symlink while pinning its root")
+	}
+
+	m := manager(t, ExportConfig{
+		Name: "data", HostPath: root, ReadOnly: true,
+		MaxBytes: 1, MaxInodes: 1, MaxOpenFiles: 1,
+	})
+	a, b := mount(t, m, "a", true), mount(t, m, "b", true)
+	h, err := a.Open(deep+"/file", OpenFlagRdOnly)
+	must(t, err)
+	data, err := a.Read(h, 0, 7)
+	must(t, err)
+	if string(data) != "allowed" {
+		t.Fatalf("file at the depth boundary: %q", data)
+	}
+	_, err = b.Open(deep, OpenFlagDirectory)
+	wantErr(t, err, unix.EMFILE)
+	must(t, a.Release(h))
+	h, err = b.Open(deep, OpenFlagDirectory)
+	must(t, err)
+	must(t, b.Release(h))
+
+	for _, p := range []string{overflow, overflow + "/hidden"} {
+		_, err := a.Lookup(p)
+		wantErr(t, err, unix.EOVERFLOW)
+		_, err = a.Open(p, OpenFlagRdOnly)
+		wantErr(t, err, unix.EOVERFLOW)
+	}
+	_, err = a.Open(overflow, OpenFlagDirectory)
+	wantErr(t, err, unix.EOVERFLOW)
+	for p, want := range map[string]error{
+		"../secret": unix.EINVAL, "link/secret": unix.ELOOP, "hard": unix.EPERM, "pipe": unix.EPERM,
+	} {
+		_, err := a.Lookup(p)
+		wantErr(t, err, want)
+		_, err = a.Open(p, OpenFlagRdOnly)
+		wantErr(t, err, want)
+	}
+
+	// With ample quota, the same pre-existing depth still prevents
+	// writable startup. The read-only pass did not inspect the subtree.
+	writable, err := NewManager(Config{Enabled: true, Exports: []ExportConfig{{
+		Name: "data", HostPath: root, MaxBytes: 2 * DefaultMaxBytes,
+	}}})
+	if writable != nil {
+		t.Cleanup(func() { must(t, writable.Close()) })
+	}
+	wantErr(t, err, unix.EOVERFLOW)
 }
 
 func TestSharedQuotaTransactions(t *testing.T) {
@@ -455,7 +526,8 @@ func TestSessionIsolationLimitsAndDisconnect(t *testing.T) {
 }
 
 func TestRawSocketLifetime(t *testing.T) {
-	m := manager(t, ExportConfig{Name: "data", HostPath: t.TempDir()})
+	c := ExportConfig{Name: "data", HostPath: t.TempDir(), MaxBytes: 16}
+	m := manager(t, c)
 	dir := filepath.Join(t.TempDir(), strings.Repeat("d", 128))
 	must(t, os.Mkdir(dir, 0700))
 	path := dir + "/vsock.sock_49984"
@@ -509,6 +581,11 @@ func TestRawSocketLifetime(t *testing.T) {
 	if _, err := m.ServeSandbox(t.Context(), "vm", alias+"/sock", grantFor("data", false)); err == nil {
 		t.Fatal("followed socket parent symlink")
 	}
+
+	// The two failing binds must not retain grants that prevent a writable
+	// policy change for this tree once the last real listener is stopped.
+	c.MaxBytes++
+	must(t, m.Reload(Config{Enabled: true, Exports: []ExportConfig{c}}))
 }
 
 func TestFrameBoundsAndValidation(t *testing.T) {

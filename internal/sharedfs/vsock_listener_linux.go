@@ -28,8 +28,7 @@ func (m *Manager) ServeSandbox(ctx context.Context, sandboxID, socketPath string
 	}
 	ln, cleanup, err := listenSocket(socketPath)
 	if err != nil {
-		delete(m.servers, sandboxID)
-		return nil, err
+		return nil, errors.Join(err, m.removeServerLocked(s))
 	}
 	s.mu.Lock()
 	s.closeListener = cleanup

@@ -38,7 +38,8 @@ type JailConfig struct {
 	CgroupRoot       string             `json:"cgroupRoot"`
 	StateDir         string             `json:"stateDir"`
 	MaxCaptureMiB    int64              `json:"maxCaptureMiB"`
-	ControlAddresses []netip.Addr       `json:"controlAddresses"`
+	ControlAddresses []netip.Addr       `json:"controlAddresses,omitempty"`
+	ControlCIDRs     []netip.Prefix     `json:"controlCIDRs,omitempty"`
 	Egress           egress.Ceiling     `json:"egress,omitzero"`
 	NetworkIPv6      *RoutedIPv6        `json:"networkIPv6,omitempty"`
 	EgressAudit      *EgressAuditConfig `json:"egressAudit,omitempty"`
@@ -86,7 +87,7 @@ func (c JailConfig) AuditSettings() EgressAuditConfig {
 }
 
 func DecodeJailConfig(data []byte) (JailConfig, error) {
-	fields, err := objectFields(data, "uidBase", "slots", "nodeUID", "home", "firecracker", "kernel", "cgroupRoot", "stateDir", "maxCaptureMiB", "egress", "networkIPv6", "egressAudit", "controlAddresses")
+	fields, err := objectFields(data, "uidBase", "slots", "nodeUID", "home", "firecracker", "kernel", "cgroupRoot", "stateDir", "maxCaptureMiB", "egress", "networkIPv6", "egressAudit", "controlAddresses", "controlCIDRs")
 	if err != nil {
 		return JailConfig{}, err
 	}
@@ -98,6 +99,8 @@ func DecodeJailConfig(data []byte) (JailConfig, error) {
 	if err != nil {
 		return JailConfig{}, err
 	}
+	slices.SortFunc(c.ControlCIDRs, netip.Prefix.Compare)
+	c.ControlCIDRs = slices.Compact(c.ControlCIDRs)
 	c.Egress = egress.Ceiling{Version: egress.SchemaVersion, Mode: egress.Deny}
 	if raw, ok := fields["egress"]; ok {
 		c.Egress, err = egress.DecodeCeiling(raw)
@@ -137,19 +140,27 @@ func DecodeJailConfig(data []byte) (JailConfig, error) {
 	return c, nil
 }
 
-// ControlInventory is operator-owned numeric identity for every controller,
-// node-management and data-gateway endpoint. Missing inventory is not an empty
-// protected set; callers must keep admission closed until it is available.
+// ControlInventory validates both parts of the operator's numeric inventory
+// and returns the canonical individual addresses. Callers must also protect
+// ControlCIDRs, which may be the entire inventory.
 func (c JailConfig) ControlInventory() ([]netip.Addr, error) {
-	if len(c.ControlAddresses) == 0 || len(c.ControlAddresses) > 64 {
-		return nil, errors.New("complete controlAddresses inventory required (1..64 addresses)")
+	if len(c.ControlAddresses)+len(c.ControlCIDRs) == 0 || len(c.ControlAddresses) > 256 || len(c.ControlCIDRs) > 64 {
+		return nil, errors.New("nonempty control inventory required (up to 256 addresses and 64 CIDRs)")
+	}
+	for _, p := range c.ControlCIDRs {
+		a := p.Addr()
+		if !p.IsValid() || p != p.Masked() || a.Is4In6() || a.IsUnspecified() || a.IsMulticast() ||
+			p.Bits() < 8 || a.Is6() && p.Bits() < 16 {
+			return nil, errors.New("invalid control CIDR: canonical IPv4 /8 or IPv6 /16 or more specific required")
+		}
 	}
 	addresses := slices.Clone(c.ControlAddresses)
 	for i, address := range addresses {
-		if !address.IsValid() || address.Zone() != "" || address.IsUnspecified() || address.IsMulticast() {
+		a := address.Unmap()
+		if !a.IsValid() || address.Zone() != "" || a.IsUnspecified() || a.IsMulticast() {
 			return nil, errors.New("invalid control endpoint address")
 		}
-		addresses[i] = address.Unmap()
+		addresses[i] = a
 	}
 	slices.SortFunc(addresses, netip.Addr.Compare)
 	return slices.Compact(addresses), nil

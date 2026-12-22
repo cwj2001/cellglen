@@ -1,4 +1,4 @@
-// Package helperpolicy owns the fixed root policy lock and drained atomic updates.
+// Package helperpolicy owns the fixed root policy lock and atomic updates.
 package helperpolicy
 
 import (
@@ -80,8 +80,8 @@ func bounded(input io.Reader) ([]byte, error) {
 }
 
 // Replace publishes validated policy from a root-only administrator entrypoint.
-// Initial additionally permits an absent/legacy policy, never retained slot records.
-// Both old and proposed state directories must be drained under the fixed lock.
+// Bootstrap, structural changes and narrower ceilings require drained state
+// under the fixed lock; live updates retain the existing slot custody.
 func Replace(path string, input io.Reader, initial bool) error {
 	if os.Getuid() != 0 || os.Geteuid() != 0 {
 		return errors.New("real UID and effective UID 0 required")
@@ -121,35 +121,57 @@ func Replace(path string, input io.Reader, initial bool) error {
 			return err
 		}
 	}
-	oldState := ""
-	if origin != nil {
-		if initial {
-			var legacy struct {
-				StateDir string `json:"stateDir"`
+	var old firecracker.JailConfig
+	var oldState string
+	needsDrain := initial
+	switch {
+	case !initial:
+		old, err = firecracker.DecodeJailConfig(origin)
+		if err != nil {
+			return errors.New("current policy invalid; drained bootstrap requires --initial")
+		}
+		oldState = old.StateDir
+		needsDrain = requiresDrain(old, proposed)
+	case origin != nil:
+		var legacy struct {
+			StateDir string `json:"stateDir"`
+		}
+		if json.Unmarshal(origin, &legacy) != nil || legacy.StateDir == "/" || !filepath.IsAbs(legacy.StateDir) || filepath.Clean(legacy.StateDir) != legacy.StateDir {
+			return errors.New("previous state authority cannot be established")
+		}
+		oldState = legacy.StateDir
+	}
+	if needsDrain {
+		if oldState != "" && oldState != proposed.StateDir {
+			if err := drained(oldState); err != nil {
+				return err
 			}
-			if json.Unmarshal(origin, &legacy) != nil || !filepath.IsAbs(legacy.StateDir) || filepath.Clean(legacy.StateDir) != legacy.StateDir {
-				return errors.New("previous state authority cannot be established")
-			}
-			oldState = legacy.StateDir
-		} else {
-			old, err := firecracker.DecodeJailConfig(origin)
-			if err != nil {
-				return errors.New("current policy invalid; drained bootstrap requires --initial")
-			}
-			oldState = old.StateDir
+		}
+		err = drained(proposed.StateDir)
+	} else {
+		// Live publication still requires protected state authority, but
+		// leaves the records and locks that establish slot custody alone.
+		var slots *os.File
+		slots, err = openStateSlots(proposed.StateDir)
+		if slots != nil {
+			slots.Close()
 		}
 	}
-	if oldState != "" {
-		if err := drained(oldState); err != nil {
-			return err
-		}
+	if err != nil {
+		return err
 	}
-	if proposed.StateDir != oldState {
-		if err := drained(proposed.StateDir); err != nil {
-			return err
-		}
-	}
-	return publish(pinned, path, previous, data)
+	return publishPolicy(pinned, path, previous, data, old, proposed)
+}
+
+func requiresDrain(old, proposed firecracker.JailConfig) bool {
+	sameIPv6 := old.NetworkIPv6 == proposed.NetworkIPv6 ||
+		old.NetworkIPv6 != nil && proposed.NetworkIPv6 != nil && *old.NetworkIPv6 == *proposed.NetworkIPv6
+	return old.UIDBase != proposed.UIDBase || old.NodeUID != proposed.NodeUID ||
+		old.Home != proposed.Home || old.Firecracker != proposed.Firecracker ||
+		old.Kernel != proposed.Kernel || old.CgroupRoot != proposed.CgroupRoot ||
+		old.StateDir != proposed.StateDir || !sameIPv6 ||
+		proposed.Slots < old.Slots || proposed.MaxCaptureMiB < old.MaxCaptureMiB ||
+		!ceilingCovers(proposed.Egress, old.Egress)
 }
 
 func readPolicy(path string) ([]byte, error) {
@@ -164,43 +186,72 @@ func readPolicy(path string) ([]byte, error) {
 	return bounded(file)
 }
 
-func drained(stateDir string) error {
+// openStateSlots pins the protected slot directory, if it exists.
+func openStateSlots(stateDir string) (*os.File, error) {
 	directory, err := open(stateDir, unix.O_RDONLY|unix.O_DIRECTORY, 0)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer directory.Close()
 	if _, err := protected(directory, true); err != nil {
-		return err
+		return nil, err
 	}
-	slots, err := open(filepath.Join(stateDir, "slots"), unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	fd, err := unix.Openat(int(directory.Fd()), "slots", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
+		return nil, err
+	}
+	slots := os.NewFile(uintptr(fd), filepath.Join(stateDir, "slots"))
+	if _, err := protected(slots, true); err != nil {
+		slots.Close()
+		return nil, err
+	}
+	return slots, nil
+}
+
+func drained(stateDir string) error {
+	slots, err := openStateSlots(stateDir)
+	if err != nil || slots == nil {
 		return err
 	}
 	defer slots.Close()
-	if _, err := protected(slots, true); err != nil {
-		return err
-	}
 	return recordsAbsent(slots)
 }
 
 func recordsAbsent(slots *os.File) error {
-	entries, err := slots.ReadDir(-1)
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".lock") {
-			return errors.New("policy replacement requires no helper slot records")
+	for {
+		entries, err := slots.ReadDir(64)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".lock") {
+				return errors.New("policy replacement requires no helper slot records")
+			}
+			// Lock files persist after their last user. Only an unlocked file
+			// is drain evidence; the exclusive policy lock prevents new users.
+			fd, err := unix.Openat(int(slots.Fd()), entry.Name(), unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+			if err != nil {
+				return err
+			}
+			err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
+			closeErr := unix.Close(fd)
+			if errors.Is(err, unix.EWOULDBLOCK) {
+				return errors.New("policy replacement requires no active helper slot locks")
+			}
+			if err := errors.Join(err, closeErr); err != nil {
+				return err
+			}
 		}
 	}
-	return nil
 }
 
 func publish(pinned *os.File, path string, previous, data []byte) error {

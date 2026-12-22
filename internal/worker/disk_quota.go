@@ -375,34 +375,51 @@ func (n *NodeResources) reopenDiskQuotaPolicy() error {
 		sameFS != wantSameFS {
 		return errors.New("backing storage root or stateDir mount identity changed; original custody retained")
 	}
-	// Never allow explicit operator shrink below persisted pool/cache ceilings.
-	if p.PoolBytes < poolBytes || p.InodePool < inodePool || p.CacheBudgetBytes < cacheBudgetBytes || p.CacheBudgetInodes < cacheBudgetInodes {
-		return errors.New("explicit disk or cache pool is smaller than persisted pool; operator shrink is not allowed")
-	}
-	var trackedResidents int
-	if err := n.db.QueryRow("SELECT COUNT(*) FROM disk_resident").Scan(&trackedResidents); err != nil {
-		return err
-	}
-	if trackedResidents > 0 && (p.MaxSandboxDiskBytes < maxSandboxDisk || p.MaxSandboxInodes < maxSandboxInodes || p.PerSandboxHostInodes != perSandboxInodes) {
-		return errors.New("changing per-sandbox disk/inode limits requires draining tracked disk residents")
-	}
-	expanded := p.PoolBytes > poolBytes || p.InodePool > inodePool || p.CacheBudgetBytes > cacheBudgetBytes || p.CacheBudgetInodes > cacheBudgetInodes ||
+	shrank := p.PoolBytes < poolBytes || p.InodePool < inodePool || p.CacheBudgetBytes < cacheBudgetBytes || p.CacheBudgetInodes < cacheBudgetInodes
+	budgetChanged := p.PoolBytes != poolBytes || p.InodePool != inodePool || p.CacheBudgetBytes != cacheBudgetBytes || p.CacheBudgetInodes != cacheBudgetInodes ||
 		p.HeadroomBytes != headroomBytes || p.RecoveryReserveBytes != recoveryBytes || p.HeadroomInodes != headroomInodes || p.RecoveryReserveInodes != recoveryInodes
-	if expanded {
+	if budgetChanged {
 		if err := n.checkDiskConfigFitsFrame(p, n.frame.disk); err != nil {
 			return err
 		}
 	}
-	_, err = n.db.Exec(`UPDATE disk_policy SET
+	update := `UPDATE disk_policy SET
 		pool_bytes=?,headroom_bytes=?,recovery_reserve_bytes=?,
 		inode_pool=?,headroom_inodes=?,recovery_reserve_inodes=?,
 		max_sandbox_disk_bytes=?,max_sandbox_inodes=?,per_sandbox_host_inodes=?,
-		cache_budget_bytes=?,cache_budget_inodes=? WHERE id=1`,
+		cache_budget_bytes=?,cache_budget_inodes=? WHERE id=1`
+	args := []any{
 		p.PoolBytes, p.HeadroomBytes, p.RecoveryReserveBytes,
 		p.InodePool, p.HeadroomInodes, p.RecoveryReserveInodes,
 		p.MaxSandboxDiskBytes, p.MaxSandboxInodes, p.PerSandboxHostInodes,
-		p.CacheBudgetBytes, p.CacheBudgetInodes)
-	return err
+		p.CacheBudgetBytes, p.CacheBudgetInodes,
+	}
+	if shrank {
+		// The reservation ceilings, not allocated blocks or artifact phase,
+		// determine whether existing cache promises fit the smaller budgets.
+		changed, err := n.updateDrainedPolicy(update+`
+			AND (SELECT COALESCE(SUM(bytes),0)<=? AND COALESCE(SUM(inodes),0)<=? FROM disk_cache)`,
+			"disk_resident", append(args, p.CacheBudgetBytes, p.CacheBudgetInodes)...)
+		if err != nil {
+			return err
+		}
+		if !changed {
+			return errors.New("disk or cache pool shrink requires draining tracked sandboxes and retaining all cache reservations within the new budgets")
+		}
+		return nil
+	}
+	tightensLimits := p.MaxSandboxDiskBytes < maxSandboxDisk || p.MaxSandboxInodes < maxSandboxInodes || p.PerSandboxHostInodes != perSandboxInodes
+	if tightensLimits {
+		update += " AND (SELECT COUNT(*) FROM disk_resident)=0"
+	}
+	result, err := n.db.Exec(update, args...)
+	if err != nil {
+		return err
+	}
+	if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+		return errors.New("changing per-sandbox disk/inode limits requires draining tracked disk residents")
+	}
+	return nil
 }
 
 func (n *NodeResources) validateDiskSchema() error {

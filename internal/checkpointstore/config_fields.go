@@ -9,6 +9,35 @@ import (
 	"github.com/minio/minio-go/v7/pkg/s3utils"
 )
 
+func checkpointConfigField(config *Config, key string) any {
+	switch key {
+	case "Endpoint", "endpoint":
+		return &config.Endpoint
+	case "Bucket", "bucket":
+		return &config.Bucket
+	case "Region", "region":
+		return &config.Region
+	case "Prefix", "prefix":
+		return &config.Prefix
+	case "CredentialsFile", "credentialsFile":
+		return &config.CredentialsFile
+	case "CAFile", "caFile":
+		return &config.CAFile
+	case "Addresses", "addresses":
+		return &config.Addresses
+	case "MaxArchiveBytes", "maxArchiveBytes":
+		return &config.MaxArchiveBytes
+	case "PreallocateMaterializedArchive", "preallocateMaterializedArchive":
+		return &config.PreallocateMaterializedArchive
+	case "allowInsecureHttp":
+		return &config.AllowInsecureHTTP
+	case "parallelZstdWorkers":
+		return &config.ParallelZstdWorkers
+	default:
+		return nil
+	}
+}
+
 // ValidateConfigFields checks only declared host-store fields; it does not read
 // credentials, system trust, a CA file, or contact the object backend.
 func ValidateConfigFields(config Config) error {

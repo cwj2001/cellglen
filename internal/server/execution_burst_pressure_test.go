@@ -1,12 +1,95 @@
 package server
 
 import (
+	"encoding/json"
 	"math"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 )
+
+func TestBurstPressureConfigJSON(t *testing.T) {
+	want := BurstPressureConfig{
+		SoftInFlight: 2, HardInFlight: 8, MaxPenaltyBps: 1200,
+		RateHalfLife: 1500 * time.Millisecond, SoftRatePerSec: 2.5, HardRatePerSec: 6.5,
+		IdleEvictAfter: 2 * time.Minute,
+	}
+	prefix := `{"softInFlight":2,"hardInFlight":8,"maxPenaltyBps":1200,"softRatePerSec":2.5,"hardRatePerSec":6.5,`
+	for _, test := range []struct{ name, durations string }{
+		{"strings", `"rateHalfLife":"1.5s","idleEvictAfter":"2m"`},
+		{"integers", `"rateHalfLife":1500000000,"idleEvictAfter":120000000000`},
+		{"mixed", `"rateHalfLife":1500000000,"idleEvictAfter":"2m"`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := prefix + test.durations + `}`
+			var direct BurstPressureConfig
+			if err := json.Unmarshal([]byte(body), &direct); err != nil || direct != want {
+				t.Fatalf("direct burst pressure = %+v, err = %v", direct, err)
+			}
+			var cfg Config
+			d := json.NewDecoder(strings.NewReader(`{"burstPressure":` + body + `}`))
+			d.DisallowUnknownFields()
+			if err := d.Decode(&cfg); err != nil || cfg.BurstPressure == nil || *cfg.BurstPressure != want {
+				t.Fatalf("nested burst pressure = %+v, err = %v", cfg.BurstPressure, err)
+			}
+
+			encoded, err := json.Marshal(cfg.BurstPressure)
+			if err != nil {
+				t.Fatal(err)
+			}
+			type legacyBurstPressureConfig BurstPressureConfig
+			var legacy legacyBurstPressureConfig
+			if err := json.Unmarshal(encoded, &legacy); err != nil || BurstPressureConfig(legacy) != want {
+				t.Fatalf("legacy decoder could not read %s: %+v, %v", encoded, legacy, err)
+			}
+		})
+	}
+
+	cfg := BurstPressureConfig{SoftInFlight: 3}
+	if err := json.Unmarshal([]byte(`{"rateHalfLife":"9223372036854775807ns","idleEvictAfter":-9223372036854775808}`), &cfg); err != nil ||
+		cfg.RateHalfLife != time.Duration(math.MaxInt64) || cfg.IdleEvictAfter != time.Duration(math.MinInt64) || cfg.SoftInFlight != 3 {
+		t.Fatalf("duration limits or preconfigured fields changed: %+v, %v", cfg, err)
+	}
+}
+
+func TestBurstPressureConfigJSONRejectsInvalidFields(t *testing.T) {
+	for _, field := range []string{"rateHalfLife", "idleEvictAfter"} {
+		for _, value := range []string{
+			`""`, `"2minutes"`, `"-9223372036854775809ns"`, `9223372036854775808`,
+			`-9223372036854775809`, `1.5`, `1e3`, `false`, `null`, `[]`,
+		} {
+			t.Run(field+"/"+value, func(t *testing.T) {
+				var cfg BurstPressureConfig
+				if err := json.Unmarshal([]byte(`{"`+field+`":`+value+`}`), &cfg); err == nil {
+					t.Fatal("accepted malformed or out-of-range duration")
+				}
+			})
+		}
+	}
+	for _, test := range []struct{ name, data string }{
+		{"unknown", `{"rateHalflifeTypo":"500ms"}`},
+		{"wrong case", `{"RateHalfLife":"500ms"}`},
+		{"duplicate duration", `{"idleEvictAfter":"2m","idleEvictAfter":120000000000}`},
+		{"escaped duplicate", `{"softInFlight":2,"soft\u0049nFlight":3}`},
+		{"null scalar", `{"softInFlight":null}`},
+		{"wrong scalar", `{"maxPenaltyBps":true}`},
+		{"integer overflow", `{"maxPenaltyBps":18446744073709551616}`},
+		{"invalid nested duration", `{"rateHalfLife":"one second"}`},
+		{"wrong object type", `"500ms"`},
+		{"invalid syntax", `{"rateHalfLife":}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var cfg Config
+			d := json.NewDecoder(strings.NewReader(`{"burstPressure":` + test.data + `}`))
+			d.DisallowUnknownFields()
+			if err := d.Decode(&cfg); err == nil {
+				t.Fatalf("strict nested decoding accepted %s", test.data)
+			}
+		})
+	}
+}
 
 func TestBurstPressureConfig(t *testing.T) {
 	defaults := BurstPressureConfig{

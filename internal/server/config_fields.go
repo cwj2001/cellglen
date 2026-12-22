@@ -1,11 +1,14 @@
 package server
 
 import (
+	"bytes"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"slices"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/datagateway"
@@ -18,6 +21,40 @@ import (
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
+
+// Custom config decoders own key validation, including exact names and
+// uniqueness, even under an outer decoder using DisallowUnknownFields.
+func decodeConfigJSONFields(data []byte, fields map[string]any) error {
+	values, err := decodeStrictJSONObject(data)
+	if err != nil {
+		return err
+	}
+	for key, raw := range values {
+		field, ok := fields[key]
+		if !ok {
+			return fmt.Errorf("json: unknown field %q", key)
+		}
+		if bytes.Equal(raw, []byte("null")) {
+			return fmt.Errorf("configuration field %q cannot be null", key)
+		}
+		if duration, ok := field.(*time.Duration); ok && raw[0] == '"' {
+			var text string
+			if err := json.Unmarshal(raw, &text); err != nil {
+				return fmt.Errorf("configuration field %q: %w", key, err)
+			}
+			value, err := time.ParseDuration(text)
+			if err != nil {
+				return fmt.Errorf("configuration field %q: invalid duration", key)
+			}
+			*duration = value
+			continue
+		}
+		if err := json.Unmarshal(raw, field); err != nil {
+			return fmt.Errorf("configuration field %q: %w", key, err)
+		}
+	}
+	return nil
+}
 
 func validateSchedulingConfig(cfg Config) error {
 	for id, labels := range cfg.NodeLabels {

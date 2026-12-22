@@ -153,8 +153,21 @@ func openAuthorityForDaemon(reaper *pidfdReaper) (*authority, error) {
 		h.close()
 		return nil, err
 	}
+	if err := h.refreshControlFilter(); err != nil {
+		h.close()
+		return nil, err
+	}
 	h.hostIPCache = newHostIPCache(h.protectedHostPrefixes(), h.listHostInterfaceAddrs)
 	return h, nil
+}
+
+// Refresh before publishing a new authority. This guard is host-wide: older
+// namespaces keep their immutable receipts and cannot retain a route to a new
+// control address. Serialize with host ruleset observations and CLI writers.
+func (h *authority) refreshControlFilter() error {
+	return h.withHostNFTLock(unix.LOCK_EX, func() error {
+		return helperpolicy.InstallControlFilter(h.config)
+	})
 }
 
 // Callers hold d.policyPath's shared lock through acquisition and dispatch.

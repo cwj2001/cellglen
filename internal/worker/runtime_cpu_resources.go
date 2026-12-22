@@ -18,8 +18,8 @@ import (
 
 // RuntimeCPUConfig is an explicit per-run ceiling under a preexisting exclusively
 // delegated cgroup-v2 domain. No quota, period, weight or controller is defaulted.
-// Enrollment is permanent. Only a fully drained authority may rebind its
-// kernel root receipt after a reboot.
+// Enrollment is permanent. Only a fully drained authority may change its CPU
+// ceiling or rebind its kernel root receipt after a reboot.
 type RuntimeCPUConfig struct {
 	Root     string `json:"root"`
 	QuotaUS  uint64 `json:"quotaUS"`
@@ -72,12 +72,19 @@ func validateRuntimeCPUConfig(c NodeResourceConfig) error {
 	return nil
 }
 
-func (n *NodeResources) validateRuntimeCPUCapacity() error {
+func (n *NodeResources) validateRuntimeCPUCeiling() error {
 	p, parent := n.cfg.RuntimeCPU, n.runtimeCPU.receipt.ParentLimit
 	lh, ll := bits.Mul64(p.QuotaUS, parent.PeriodUS)
 	rh, rl := bits.Mul64(parent.QuotaUS, p.PeriodUS)
 	if parent.QuotaUS == 0 || parent.PeriodUS == 0 || lh > rh || lh == rh && ll > rl {
 		return errors.New("runtimeCPU ceiling exceeds original delegated parent capacity")
+	}
+	return nil
+}
+
+func (n *NodeResources) validateRuntimeCPUCapacity() error {
+	if err := n.validateRuntimeCPUCeiling(); err != nil {
+		return err
 	}
 	reader, ok := n.reader.(interface {
 		configureRuntimeCPUAccounting(*RuntimeCPURoot) error
@@ -159,7 +166,7 @@ func (n *NodeResources) prepareRuntimeCPUPolicy() error {
 // The CPU/root/authority policy is already durable, even if the initial memory
 // observation failed. Never replace it while completing the first assignment.
 func (n *NodeResources) assignRuntimeCPUPool(pool int64) error {
-	if err := n.validateRuntimeCPUPolicy(); err != nil {
+	if err := n.verifyRuntimeCPUPolicy(); err != nil {
 		return err
 	}
 	result, err := n.db.Exec("UPDATE policy SET memory_mode=?,pool=? WHERE id=1 AND pool=0", string(n.cfg.MemoryPolicy), pool)
@@ -172,9 +179,19 @@ func (n *NodeResources) assignRuntimeCPUPool(pool int64) error {
 	return nil
 }
 
-var errRuntimeCPUPolicyMismatch = errors.New("runtimeCPU immutable policy, boot, root identity or parent limit differs; original custody retained")
+var errRuntimeCPUPolicyMismatch = errors.New("runtimeCPU policy, boot, root identity or parent limit differs; original custody retained")
 
+// Only exclusive reopen may repair a mismatch. Live custody and launch checks
+// must compare the policy without adopting or overwriting a changed ledger.
 func (n *NodeResources) validateRuntimeCPUPolicy() error {
+	return n.checkRuntimeCPUPolicy(true)
+}
+
+func (n *NodeResources) verifyRuntimeCPUPolicy() error {
+	return n.checkRuntimeCPUPolicy(false)
+}
+
+func (n *NodeResources) checkRuntimeCPUPolicy(allowDrainedChange bool) error {
 	current, err := n.runtimeCPUAuthorityReceipt()
 	if err != nil || current != n.runtimeCPU.authority {
 		return errors.New("original runtimeCPU database or authority lock identity changed")
@@ -197,36 +214,49 @@ func (n *NodeResources) validateRuntimeCPUPolicy() error {
 		return err
 	}
 	p := n.cfg.RuntimeCPU
-	if version != 2 || authority != n.runtimeCPU.authority || n.runtimeCPU.receipt.RootPath != p.Root || quota != p.QuotaUS || period != p.PeriodUS || weight != p.Weight {
+	if version != 2 || authority != n.runtimeCPU.authority || n.runtimeCPU.receipt.RootPath != p.Root {
 		return errRuntimeCPUPolicyMismatch
 	}
-	if root == expected {
+	sameLimits := quota == p.QuotaUS && period == p.PeriodUS && weight == p.Weight
+	if root == expected && sameLimits {
 		return nil
 	}
-	var original RuntimeCPUReceipt
-	if err := json.Unmarshal([]byte(root), &original); err != nil {
+	if !allowDrainedChange {
 		return errRuntimeCPUPolicyMismatch
 	}
-	canonical, err := runtimeCPUEncodeReceipt(original)
-	if err != nil || canonical != root || original.BootID == "" || original.BootID == n.runtimeCPU.receipt.BootID || original.Root.Inode == 0 {
-		return errRuntimeCPUPolicyMismatch
+	if root != expected {
+		var original RuntimeCPUReceipt
+		if err := json.Unmarshal([]byte(root), &original); err != nil {
+			return errRuntimeCPUPolicyMismatch
+		}
+		canonical, err := runtimeCPUEncodeReceipt(original)
+		if err != nil || canonical != root || original.BootID == "" || original.BootID == n.runtimeCPU.receipt.BootID || original.Root.Inode == 0 {
+			return errRuntimeCPUPolicyMismatch
+		}
+		// A reboot may change the boot ID, device and inode, but must not
+		// reinterpret the original path, parent limit or any other receipt field.
+		original.BootID, original.Root = n.runtimeCPU.receipt.BootID, n.runtimeCPU.receipt.Root
+		if original != n.runtimeCPU.receipt {
+			return errRuntimeCPUPolicyMismatch
+		}
 	}
-	// A reboot may change the boot ID, device and inode, but must not
-	// reinterpret the original path, parent limit or any other receipt field.
-	original.BootID, original.Root = n.runtimeCPU.receipt.BootID, n.runtimeCPU.receipt.Root
-	if original != n.runtimeCPU.receipt {
-		return errRuntimeCPUPolicyMismatch
+	if err := validateRuntimeCPUConfig(n.cfg); err != nil {
+		return err
 	}
-	// Check custody and replace the exact policy we just validated atomically.
-	result, err := n.db.Exec(`UPDATE policy SET cpu_root_receipt=?
+	if err := n.validateRuntimeCPUCeiling(); err != nil {
+		return err
+	}
+	// A zero pool is interrupted first enrollment, not a drained assignment.
+	// Reboot recovery can still rebind its root, but not change its limits.
+	changed, err := n.updateDrainedPolicy(`UPDATE policy
+		SET cpu_root_receipt=?,cpu_quota_us=?,cpu_period_us=?,cpu_weight=?
 		WHERE id=1 AND version=2 AND cpu_root_receipt=? AND cpu_authority_receipt=?
-		AND cpu_quota_us=? AND cpu_period_us=? AND cpu_weight=?
-		AND (SELECT COUNT(*) FROM resident)=0 AND (SELECT COUNT(*) FROM runtime_cpu_run)=0`,
-		expected, root, authority, quota, period, weight)
+		AND cpu_quota_us=? AND cpu_period_us=? AND cpu_weight=? AND (pool>0 OR ?)`, "runtime_cpu_run",
+		expected, p.QuotaUS, p.PeriodUS, p.Weight, root, authority, quota, period, weight, sameLimits)
 	if err != nil {
 		return err
 	}
-	if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+	if !changed {
 		return errRuntimeCPUPolicyMismatch
 	}
 	return nil
@@ -395,7 +425,7 @@ func (c *StartupClaim) unknownRuntimeCPU(cause error) error {
 
 func (c *StartupClaim) beginRuntimeCPUNative() error {
 	n := c.node
-	if err := n.validateRuntimeCPUPolicy(); err != nil {
+	if err := n.verifyRuntimeCPUPolicy(); err != nil {
 		if c.newReservation {
 			// This claim has neither a native intent nor a group operation.
 			// BeginNative fences admission but allows its own no-effect Finish.
@@ -565,7 +595,7 @@ func (c *StartupClaim) launchNative(cmd *exec.Cmd) (RuntimeCPUPlacement, error) 
 		err = errors.New("native Start requires the persisted Configured original runtimeCPU receipt")
 	}
 	if err == nil {
-		err = n.validateRuntimeCPUPolicy()
+		err = n.verifyRuntimeCPUPolicy()
 	}
 	if err == nil {
 		if cmd == nil {
@@ -621,7 +651,7 @@ func (n *NodeResources) retireRuntimeCPURun(sid string) error {
 	if err != nil {
 		return n.runtimeCPUUnknown(sid, err)
 	}
-	if err := n.validateRuntimeCPUPolicy(); err != nil {
+	if err := n.verifyRuntimeCPUPolicy(); err != nil {
 		return n.runtimeCPUUnknown(sid, err)
 	}
 	if record.receipt.Retired {
