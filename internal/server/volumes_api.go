@@ -144,6 +144,144 @@ func (s *Server) registerVolumeRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v2/volumes", s.api(s.volumes.list))
 	mux.HandleFunc("GET /v2/volumes/{id}", s.api(s.volumes.get))
 	mux.HandleFunc("DELETE /v2/volumes/{id}", s.writeAPI(s.volumes.delete))
+	mux.HandleFunc("POST /v2/sandboxes/{id}/volumes/attach", s.writeAPI(s.attachSandboxVolume))
+	mux.HandleFunc("POST /v2/sandboxes/{id}/volumes/detach", s.writeAPI(s.detachSandboxVolume))
+	mux.HandleFunc("GET /v2/sandboxes/{id}/volumes", s.api(s.listSandboxVolumes))
+}
+
+func (s *Server) sandboxVolumeService(id string) (nodeagent.LiveVolumeService, error) {
+	node, err := s.router.resolve(id)
+	if err != nil {
+		return nil, err
+	}
+	service, ok := node.service.(nodeagent.LiveVolumeService)
+	if !ok {
+		return nil, nodeagent.ErrLiveVolumesUnsupported
+	}
+	return service, nil
+}
+
+func liveVolumeError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, nodeagent.ErrNotFound):
+		reject(w, http.StatusNotFound, "sandbox not found")
+	case errors.Is(err, volumes.ErrAttachmentNotFound):
+		reject(w, http.StatusNotFound, "sandbox volume attachment not found")
+	case errors.Is(err, nodeagent.ErrConflict), errors.Is(err, volumes.ErrStaleFenceToken), errors.Is(err, volumes.ErrQuotaExceeded):
+		reject(w, http.StatusConflict, "sandbox volume operation conflicts with current state")
+	case errors.Is(err, nodeagent.ErrLiveVolumesUnsupported):
+		reject(w, http.StatusNotImplemented, "live sandbox volumes are not supported by this node")
+	default:
+		volumeError(w, err)
+	}
+}
+
+// Disallow duplicate keys and nulls, especially readOnly:null silently
+// becoming a writable attachment. The sandbox identity comes only from the URL.
+func decodeLiveVolume(w http.ResponseWriter, r *http.Request, attach bool) (nodeagent.VolumeAttachmentRequest, error) {
+	var body nodeagent.VolumeAttachmentRequest
+	var raw json.RawMessage
+	if err := decode(w, r, &raw); err != nil {
+		return body, err
+	}
+	fields, err := decodeStrictJSONObject(raw)
+	if err != nil {
+		return body, err
+	}
+	for k, v := range fields {
+		if bytes.Equal(v, []byte("null")) {
+			return body, volumes.ErrInvalidInput
+		}
+		switch k {
+		case "volumeID", "volumeId":
+			if body.VolumeID != "" || json.Unmarshal(v, &body.VolumeID) != nil || volumes.ValidateVolumeID(body.VolumeID) != nil {
+				return body, volumes.ErrInvalidInput
+			}
+		case "readOnly":
+			if !attach || json.Unmarshal(v, &body.ReadOnly) != nil {
+				return body, volumes.ErrInvalidInput
+			}
+		case "mountPath":
+			if !attach || json.Unmarshal(v, &body.MountPath) != nil {
+				return body, volumes.ErrInvalidInput
+			}
+		default:
+			return body, volumes.ErrInvalidInput
+		}
+	}
+	if body.VolumeID == "" {
+		return body, volumes.ErrInvalidInput
+	}
+	return body, nil
+}
+
+func (s *Server) attachSandboxVolume(w http.ResponseWriter, r *http.Request) {
+	body, err := decodeLiveVolume(w, r, true)
+	if err != nil {
+		liveVolumeError(w, volumes.ErrInvalidInput)
+		return
+	}
+	if body.MountPath == "" {
+		body.MountPath = volumes.DefaultMountPath
+	}
+	if err := volumes.ValidateMountPath(body.MountPath); err != nil {
+		liveVolumeError(w, err)
+		return
+	}
+
+	id := r.PathValue("id")
+	service, err := s.sandboxVolumeService(id)
+	if err != nil {
+		liveVolumeError(w, err)
+		return
+	}
+	attachment, err := service.AttachSandboxVolume(r.Context(), nodeagent.LiveVolumeAttachRequest{
+		SandboxID: id, VolumeID: body.VolumeID, MountPath: body.MountPath, ReadOnly: body.ReadOnly,
+	})
+	if err != nil {
+		liveVolumeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, attachment)
+}
+
+func (s *Server) detachSandboxVolume(w http.ResponseWriter, r *http.Request) {
+	body, err := decodeLiveVolume(w, r, false)
+	if err != nil {
+		liveVolumeError(w, volumes.ErrInvalidInput)
+		return
+	}
+
+	id := r.PathValue("id")
+	service, err := s.sandboxVolumeService(id)
+	if err == nil {
+		err = service.DetachSandboxVolume(r.Context(), nodeagent.LiveVolumeDetachRequest{SandboxID: id, VolumeID: body.VolumeID})
+	}
+	if err != nil {
+		liveVolumeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"detached": true})
+}
+
+func (s *Server) listSandboxVolumes(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	service, err := s.sandboxVolumeService(id)
+	if err != nil {
+		liveVolumeError(w, err)
+		return
+	}
+	attachments, err := service.ListSandboxVolumes(r.Context(), id)
+	if err != nil {
+		liveVolumeError(w, err)
+		return
+	}
+	if attachments == nil {
+		attachments = []nodeagent.SandboxVolumeAttachment{}
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Volumes []nodeagent.SandboxVolumeAttachment `json:"volumes"`
+	}{Volumes: attachments})
 }
 
 func volumeError(w http.ResponseWriter, err error) {

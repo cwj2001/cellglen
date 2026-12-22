@@ -765,3 +765,316 @@ func TestVolumeCustodyAcrossRestart(t *testing.T) {
 	}
 	checkVolumeMarker(t, filepath.Join(root, "images", "volumes", "zeta", "image.ext4"), "uncommitted")
 }
+
+type liveTestEngine struct {
+	*volumeEngine
+	slots                int
+	attached, detached   []worker.FCVolumeDrive
+	attachErr, detachErr error
+}
+
+func (e *liveTestEngine) SupportsLiveVolumeAttach(string) (int, bool) {
+	return e.slots, e.slots > 0
+}
+
+func (e *liveTestEngine) AttachLiveVolume(_ context.Context, _ core.Instance, d worker.FCVolumeDrive) error {
+	e.attached = append(e.attached, d)
+	return e.attachErr
+}
+
+func (e *liveTestEngine) DetachLiveVolume(_ context.Context, _ core.Instance, d worker.FCVolumeDrive) error {
+	e.detached = append(e.detached, d)
+	return e.detachErr
+}
+
+func TestLiveVolumesSparseSuspendRewindAndRecovery(t *testing.T) {
+	ctx := t.Context()
+	h, base := autoPauseHarness(t, 13000, 13009)
+	e := &liveTestEngine{volumeEngine: &volumeEngine{suspensionStateEngine: base}, slots: 2}
+	manager, catalog := openTestVolumeManager(t, t.TempDir(), nil)
+	h.cfg.Volumes = &VolumeNodeConfig{Manager: manager}
+	for _, id := range []string{"boot", "cache", "extra"} {
+		_, err := manager.Create(ctx, volumes.VolumeSpec{ID: id, Name: id, SizeMiB: 1})
+		mustOK(t, err)
+	}
+	s := startRemoteSuspensionHarness(t, h, e, true)
+	q := h.request()
+	q.Volumes = []VolumeAttachmentRequest{{VolumeID: "boot"}}
+	i, err := s.Create(ctx, q)
+	mustOK(t, err)
+	boot := e.drives[0]
+	writeVolumeMarker(t, boot.HostPath, "first writer")
+	attach := func(volume, path string, ro bool) (SandboxVolumeAttachment, error) {
+		return h.agent.AttachSandboxVolume(ctx, LiveVolumeAttachRequest{SandboxID: i.ID, VolumeID: volume, MountPath: path, ReadOnly: ro})
+	}
+	detach := func(volume string) error {
+		return h.agent.DetachSandboxVolume(ctx, LiveVolumeDetachRequest{SandboxID: i.ID, VolumeID: volume})
+	}
+	check := func(want ...SandboxVolumeAttachment) {
+		t.Helper()
+		got, err := h.agent.ListSandboxVolumes(ctx, i.ID)
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("list: %+v, %v; want %+v", got, err, want)
+		}
+	}
+	first := SandboxVolumeAttachment{VolumeID: "boot", MountPath: "/workspace"}
+	check(first)
+	for _, tc := range []struct{ id, path string }{{"boot", "/data"}, {"cache", "/workspace"}, {"cache", "/workspace/nested"}} {
+		if _, err := attach(tc.id, tc.path, false); !errors.Is(err, volumes.ErrVolumeBusy) {
+			t.Fatalf("overlap %+v: %v", tc, err)
+		}
+	}
+	if _, err := attach("cache", "/etc", true); !errors.Is(err, volumes.ErrInvalidInput) {
+		t.Fatalf("reserved path: %v", err)
+	}
+	if _, err := attach("missing", "/data", false); !errors.Is(err, volumes.ErrNotFound) {
+		t.Fatalf("unknown volume: %v", err)
+	}
+	second, err := attach("cache", "/data/cache", true)
+	mustOK(t, err)
+	if second != (SandboxVolumeAttachment{VolumeID: "cache", MountPath: "/data/cache", ReadOnly: true, Slot: 1}) || len(e.attached) != 1 {
+		t.Fatalf("second attachment: %+v, host: %+v", second, e.attached)
+	}
+	cache := e.attached[0]
+	lease, err := catalog.GetAttachment(ctx, "cache", i.ID)
+	mustOK(t, err)
+	if lease.State != volumes.AttachmentStateAttached || cache.FenceToken != lease.FenceToken || cache.Slot != 1 || !cache.ReadOnly || cache.SizeBytes != 1<<20 {
+		t.Fatalf("fenced drive %+v vs lease %+v", cache, lease)
+	}
+	if _, err := attach("extra", "/mnt", false); !errors.Is(err, volumes.ErrVolumeBusy) {
+		t.Fatalf("slot limit: %v", err)
+	}
+	if v, err := catalog.GetVolume(ctx, "extra"); err != nil || v.Revision != 1 {
+		t.Fatalf("full VM reserved extra: %+v %v", v, err)
+	}
+	stepReq := CaptureStepRequest{Identity: rewindIdentity(i), Step: "sparse"}
+	if _, err := h.agent.rewind.CaptureStep(ctx, stepReq); !errors.Is(err, ErrRewindVolumesAttached) {
+		t.Fatalf("captured step while writable: %v", err)
+	}
+	e.detachErr = errors.New("guest busy")
+	if err := detach("boot"); !errors.Is(err, volumes.ErrVolumeBusy) {
+		t.Fatalf("busy detach: %v", err)
+	}
+	check(first, second)
+	checkVolumeMarker(t, boot.HostPath, "first writer")
+	if l, err := catalog.GetAttachment(ctx, "boot", i.ID); err != nil || l.FenceToken != boot.FenceToken {
+		t.Fatalf("lost busy lease: %+v %v", l, err)
+	}
+	e.detachErr = nil
+	mustOK(t, detach("boot"))
+	if last := e.detached[len(e.detached)-1]; last != boot {
+		t.Fatalf("detached wrong drive: %+v", last)
+	}
+	check(second)
+	if err := detach("boot"); !errors.Is(err, volumes.ErrAttachmentNotFound) {
+		t.Fatalf("missing binding: %v", err)
+	}
+	if _, err := os.Stat(boot.HostPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("released stage: %v", err)
+	}
+	if _, err := catalog.GetAttachment(ctx, "boot", i.ID); !errors.Is(err, volumes.ErrAttachmentNotFound) {
+		t.Fatalf("released lease: %v", err)
+	}
+	step, err := h.agent.rewind.CaptureStep(ctx, stepReq)
+	mustOK(t, err)
+	_, err = h.agent.rewind.Rewind(ctx, RewindRequest{Identity: stepReq.Identity, Step: step.Name})
+	mustOK(t, err)
+	if !slices.Equal(e.drives, []worker.FCVolumeDrive{cache}) {
+		t.Fatalf("rewind changed sparse slot: %+v", e.drives)
+	}
+	if _, err := attach("extra", "/data", false); !errors.Is(err, volumes.ErrVolumeBusy) {
+		t.Fatalf("overlapping parent: %v", err)
+	}
+	_, err = h.agent.Suspend(ctx, i.ID, "hibernate", "sleep")
+	mustOK(t, err)
+	if _, err := attach("extra", "/mnt", false); !errors.Is(err, ErrConflict) {
+		t.Fatalf("attach while suspended: %v", err)
+	}
+	if err := detach("cache"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("detach while suspended: %v", err)
+	}
+	if _, err := h.agent.ListSandboxVolumes(ctx, i.ID); !errors.Is(err, ErrConflict) {
+		t.Fatalf("list while suspended: %v", err)
+	}
+	h.stop()
+	startRemoteSuspensionHarness(t, h, e, true)
+	_, err = h.agent.Resume(ctx, i.ID, "resume")
+	mustOK(t, err)
+	if !slices.Equal(e.drives, []worker.FCVolumeDrive{cache}) {
+		t.Fatalf("resume renumbered /dev/vdc: %+v", e.drives)
+	}
+	check(second)
+	again, err := attach("boot", "", false)
+	mustOK(t, err)
+	if again != first || e.attached[1].FenceToken <= boot.FenceToken {
+		t.Fatalf("hole reuse: %+v %+v", again, e.attached)
+	}
+	checkVolumeMarker(t, e.attached[1].HostPath, "first writer")
+	check(first, second)
+	h.stop()
+	startRemoteSuspensionHarness(t, h, e, true)
+	check(first, second)
+	mustOK(t, detach("boot"))
+	mustOK(t, h.agent.Remove(ctx, i.ID))
+	if _, err := catalog.GetAttachment(ctx, "cache", i.ID); !errors.Is(err, volumes.ErrAttachmentNotFound) {
+		t.Fatalf("sparse cleanup kept lease: %v", err)
+	}
+	if _, err := os.Stat(cache.HostPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("sparse cleanup kept stage: %v", err)
+	}
+	if _, err := h.agent.ListSandboxVolumes(ctx, i.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("removed VM: %v", err)
+	}
+}
+
+type liveVolumeFaults struct {
+	volumes.Store
+	volumes.Driver
+	stageErr, confirmErr, publishErr error
+}
+
+func (b *liveVolumeFaults) Stage(ctx context.Context, v volumes.Volume, token uint64, dir string) (*volumes.StagedVolume, error) {
+	if b.stageErr != nil {
+		return nil, b.stageErr
+	}
+	return b.Driver.Stage(ctx, v, token, dir)
+}
+
+func (b *liveVolumeFaults) ConfirmAttach(ctx context.Context, id, box string, token uint64, now time.Time) (volumes.Attachment, error) {
+	if b.confirmErr != nil {
+		return volumes.Attachment{}, b.confirmErr
+	}
+	return b.Store.ConfirmAttach(ctx, id, box, token, now)
+}
+
+func (b *liveVolumeFaults) SyncAndRelease(ctx context.Context, stage *volumes.StagedVolume) error {
+	if b.publishErr != nil {
+		return b.publishErr
+	}
+	return b.Driver.SyncAndRelease(ctx, stage)
+}
+
+func TestLiveVolumeRollbackAndObjectPublication(t *testing.T) {
+	ctx := t.Context()
+	h, base := autoPauseHarness(t, 13000, 13009)
+	e := &liveTestEngine{volumeEngine: &volumeEngine{suspensionStateEngine: base}, slots: 2}
+	store, err := volumes.NewSQLiteStore(filepath.Join(t.TempDir(), "store.sqlite"))
+	mustOK(t, err)
+	t.Cleanup(func() { store.Close() })
+	driver, err := volumes.NewObjectStoreDriver(volumes.ObjectStoreDriverConfig{Client: volumes.NewMemoryObjectClient(), ScratchDir: t.TempDir(), SkipFormat: true})
+	mustOK(t, err)
+	faults := &liveVolumeFaults{Store: store, Driver: driver}
+	manager, err := volumes.NewManager(volumes.ManagerConfig{Store: faults, Driver: faults})
+	mustOK(t, err)
+	for _, id := range []string{"work", "other"} {
+		_, err = manager.Create(ctx, volumes.VolumeSpec{ID: id, Name: id, SizeMiB: 1})
+		mustOK(t, err)
+	}
+	h.cfg.Volumes = &VolumeNodeConfig{Manager: manager}
+	s := startRemoteSuspensionHarness(t, h, e, true)
+	i, err := s.Create(ctx, h.request())
+	mustOK(t, err)
+	attach := LiveVolumeAttachRequest{SandboxID: i.ID, VolumeID: "work"}
+	detach := LiveVolumeDetachRequest{SandboxID: i.ID, VolumeID: "work"}
+	failure := errors.New("injected failure")
+	for _, failAt := range []*error{&faults.stageErr, &faults.confirmErr, &e.attachErr} {
+		*failAt = failure
+		if _, err := h.agent.AttachSandboxVolume(ctx, attach); !errors.Is(err, failure) {
+			t.Fatalf("lost failure: %v", err)
+		}
+		*failAt = nil
+		if _, err := store.GetAttachment(ctx, "work", i.ID); !errors.Is(err, volumes.ErrAttachmentNotFound) {
+			t.Fatalf("lease leaked: %v", err)
+		}
+		if entries, err := os.ReadDir(h.agent.volumeStageDir(i.ID)); len(entries) != 0 || err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("stage leaked: %v %v", entries, err)
+		}
+	}
+	if len(e.attached) != 1 {
+		t.Fatalf("unconfirmed image reached engine: %+v", e.attached)
+	}
+	e.attachErr = worker.ErrLiveVolumeRollback
+	if _, err := h.agent.AttachSandboxVolume(ctx, attach); !errors.Is(err, worker.ErrLiveVolumeRollback) {
+		t.Fatalf("rollback failure: %v", err)
+	}
+	_, err = store.GetAttachment(ctx, "work", i.ID)
+	mustOK(t, err)
+	e.attachErr = nil
+	mustOK(t, h.agent.DetachSandboxVolume(ctx, detach))
+	_, err = h.agent.AttachSandboxVolume(ctx, attach)
+	mustOK(t, err)
+	stage := e.attached[len(e.attached)-1]
+	writeVolumeMarker(t, stage.HostPath, "published object")
+	_, err = h.agent.AttachSandboxVolume(ctx, LiveVolumeAttachRequest{SandboxID: i.ID, VolumeID: "other", MountPath: "/mnt/other"})
+	mustOK(t, err)
+	other := e.attached[len(e.attached)-1]
+	writeVolumeMarker(t, other.HostPath, "other stage")
+	faults.publishErr = failure
+	if err := h.agent.DetachSandboxVolume(ctx, detach); !errors.Is(err, failure) {
+		t.Fatalf("sync failure: %v", err)
+	}
+	checkVolumeMarker(t, stage.HostPath, "published object")
+	lease, err := store.GetAttachment(ctx, "work", i.ID)
+	mustOK(t, err)
+	if lease.FenceToken != stage.FenceToken {
+		t.Fatalf("wrong publication fence: %+v", lease)
+	}
+	count := len(e.detached)
+	faults.publishErr = nil
+	mustOK(t, h.agent.DetachSandboxVolume(ctx, detach))
+	if len(e.detached) != count {
+		t.Fatalf("unmounted twice after publication failure: %+v", e.detached)
+	}
+	checkVolumeMarker(t, other.HostPath, "other stage")
+	if lease, err := store.GetAttachment(ctx, "other", i.ID); err != nil || lease.FenceToken != other.FenceToken {
+		t.Fatalf("unrelated volume released: %+v %v", lease, err)
+	}
+	_, err = h.agent.AttachSandboxVolume(ctx, attach)
+	mustOK(t, err)
+	checkVolumeMarker(t, e.attached[len(e.attached)-1].HostPath, "published object")
+	mustOK(t, s.Remove(ctx, i.ID))
+}
+
+func TestLiveVolumeSandboxFences(t *testing.T) {
+	ctx := t.Context()
+	h, base := autoPauseHarness(t, 13000, 13009)
+	e := &liveTestEngine{volumeEngine: &volumeEngine{suspensionStateEngine: base}}
+	s := startRemoteSuspensionHarness(t, h, e, true)
+	store := installTestVolumes(t, h.agent, "work")
+	i, err := s.Create(ctx, h.request())
+	mustOK(t, err)
+	check := func(id string, want error) {
+		t.Helper()
+		_, err := h.agent.AttachSandboxVolume(ctx, LiveVolumeAttachRequest{SandboxID: id, VolumeID: "work"})
+		if !errors.Is(err, want) {
+			t.Fatalf("admission returned %v, want %v", err, want)
+		}
+	}
+	check(i.ID, ErrLiveVolumesUnsupported)
+	e.slots = 1
+	check(h.request().ID, ErrNotFound)
+	rewind := agentRewindBackend{h.agent}
+	_, err = rewind.begin(rewindIdentity(i), false)
+	mustOK(t, err)
+	check(i.ID, ErrConflict)
+	rewind.end(i.ID)
+	setWallTime(h.agent, i.ExpiresAt)
+	check(i.ID, ErrNotFound)
+	h.agent.wallNow.Store(nil)
+	_, err = h.agent.Suspend(ctx, i.ID, "resident", "pause")
+	mustOK(t, err)
+	check(i.ID, ErrConflict)
+	_, err = h.agent.Resume(ctx, i.ID, "wake")
+	mustOK(t, err)
+	e.removeErr = true
+	requirePending(t, s.Remove(ctx, i.ID))
+	check(i.ID, ErrConflict)
+	e.removeErr = false
+	mustOK(t, s.Remove(ctx, i.ID))
+	check(i.ID, ErrNotFound)
+	v, err := store.GetVolume(ctx, "work")
+	mustOK(t, err)
+	if v.Revision != 1 || len(e.attached) != 0 {
+		t.Fatalf("refused requests acquired custody: %+v %+v", v, e.attached)
+	}
+}
