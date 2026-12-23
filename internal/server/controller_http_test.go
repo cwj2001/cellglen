@@ -593,8 +593,8 @@ func TestControllerExplicitNoneAndLegacyDefaults(t *testing.T) {
 	}
 	legacy := f.create(201)
 	li, err := f.app.owned(context.Background(), legacy["sandboxID"].(string))
-	if err != nil || li.StorageMode != "" || li.StorageBindingID != "dataset-a" {
-		t.Fatalf("omission changed the legacy default: %+v %v", li, err)
+	if err != nil || li.StorageMode != "binding" || li.StorageBindingID != "dataset-a" {
+		t.Fatalf("omission changed the canonical default binding: %+v %v", li, err)
 	}
 	none := f.request(f.public, "POST", "/v2/sandboxes", `{"templateID":"test","storageMode":"none","envVars":{"PRIVATE":"retained"}}`, nil, 201)
 	id, token := none["sandboxID"].(string), none["envdAccessToken"].(string)
